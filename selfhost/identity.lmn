@@ -38,6 +38,7 @@ fn own() -> List[(Str, Bytes)] {
         ("exhaust.lmn", embed_bytes("exhaust.lmn")),
         ("exports.lmn", embed_bytes("exports.lmn")),
         ("explain.lmn", embed_bytes("explain.lmn")),
+        ("fetched.lmn", embed_bytes("fetched.lmn")),
         ("ffi.lmn", embed_bytes("ffi.lmn")),
         ("floats.lmn", embed_bytes("floats.lmn")),
         ("fmt.lmn", embed_bytes("fmt.lmn")),

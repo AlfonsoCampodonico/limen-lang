@@ -1,0 +1,104 @@
+// C libraries the compiler gets for itself when it builds for a target:
+// each is an archive at a pinned address with a pinned sha256, downloaded
+// with `curl` the first time a build needs it, unpacked with `tar`, built
+// if it comes as source, and kept in the build cache under `fetched/`. A
+// changed pin has another name there, and a build adds the directory to
+// its flags, so nothing made with the old library is used with the new.
+//
+// LIMEN_MIRROR names another place to download from, for a network that
+// does not reach the pinned one: the archive's file name follows it, and
+// what it gives has to have the same sha256.
+use gitdeps
+use hash
+use paths
+
+pub struct Library {
+    // "OpenSSL 3.5.10 for linux-arm64", for messages
+    pub what: Str,
+    // the directory it is kept as, one for each target
+    pub name: Str,
+    // a .tar.gz and its sha256
+    pub url: Str,
+    pub sha256: Str,
+    // the commands that make the library in the directory given, where the
+    // archive was unpacked; none when it comes built
+    pub make: fn(Str) -> List[List[Str]],
+    // a file of the directory that is there once it is whole
+    pub file: Str,
+}
+
+// Where libraries are kept: the cache directory, as commands name it and,
+// with `at`, as the Fs does; and what LIMEN_MIRROR says.
+pub struct Store {
+    pub dir: Str,
+    pub at: fn(Str) -> Str,
+    pub mirror: Str,
+}
+
+// The directory `lib` is in once `get` has said Ok. Its name has the start
+// of the sha256.
+pub fn dir(self: Store, lib: Library) -> Str {
+    paths.concat(self.dir, "fetched/{lib.name}-{lib.sha256.slice(0, 16)}")
+}
+
+pub fn has(self: Store, fs: Fs, lib: Library) -> Bool {
+    fs.exists((self.at)(paths.concat(self.dir(lib), lib.file)))
+}
+
+// Have `lib` in its directory, getting it when it is not there; `say` is
+// told before a download starts. Another build may be getting it too: each
+// works in a directory of its own (`nonce` names it), moved into place in
+// one step. Err says what went wrong, a line of its own.
+pub fn get(self: Store, fs: Fs, exec: Exec, lib: Library, nonce: Str, say: fn(Str)) -> Result[(), Str] {
+    if self.has(fs, lib) {
+        return Ok(())
+    }
+    let tmp = paths.concat(self.dir, "fetched/tmp-" + nonce)
+    gitdeps.make_dirs(fs, (self.at)(paths.concat(tmp, "got")))
+    let made = self.make_in(fs, exec, lib, tmp, say)
+    let put = made.flat_map(|_| {
+        let _ = fs.rename((self.at)(paths.concat(tmp, "got")), (self.at)(self.dir(lib)))
+        if self.has(fs, lib) { Ok(()) } else { Err("limen: cannot keep {lib.what} in {self.dir(lib)}\n") }
+    })
+    gitdeps.remove_all(fs, (self.at)(tmp))
+    put
+}
+
+fn make_in(self: Store, fs: Fs, exec: Exec, lib: Library, tmp: Str, say: fn(Str)) -> Result[(), Str] {
+    let url = if self.mirror == "" {
+        lib.url
+    } else {
+        let slash = if self.mirror.ends_with("/") { "" } else { "/" }
+        self.mirror + slash + paths.basename(lib.url)
+    }
+    let archive = paths.concat(tmp, "archive.tar.gz")
+    say("limen: downloading {lib.what} ({url})\n")
+    run(exec, ["curl", "-fsSL", "--retry", "2", "--connect-timeout", "20", "-o", archive, url]).map_error(|e| "limen: cannot download {lib.what}: {e}\n")?
+    let at = (self.at)(archive)
+    let got = match fs.info(at).flat_map(|i| fs.read_at(at, 0, i.size)) {
+        Ok(b) => hash.sha256_hex(b),
+        Err(e) => {
+            return Err("limen: cannot read {archive}: {e}\n")
+        },
+    }
+    if got != lib.sha256 {
+        return Err("limen: {url} is not {lib.what}: its sha256 is {got}, not {lib.sha256}\n")
+    }
+    let into = paths.concat(tmp, "got")
+    for argv in [["tar", "-xzf", archive, "-C", into]] + (lib.make)(into) {
+        run(exec, argv).map_error(|e| "limen: cannot unpack or build {lib.what}: {e}\n")?
+    }
+    Ok(())
+}
+
+// Run a command; Err is what it said, or that it is not there.
+fn run(exec: Exec, argv: List[Str]) -> Result[(), Str] {
+    match exec.run(argv[0], argv.skip(1)) {
+        Ok(r) if r.code == 0 => Ok(()),
+        Ok(r) if r.code != 127 => {
+            let said = (r.stdout + r.stderr).trim()
+            Err(if said == "" { "`{argv[0]}` failed with status {r.code}" } else { said })
+        },
+        _ => Err("`{argv[0]}` is not on the PATH"),
+    }
+}

@@ -16,6 +16,7 @@
 //   readlink      where /var/db/xcode_select_link points (macOS): that link
 //                 is outside any Fs grant
 //   pkg-config    finds OpenSSL, for a program that may use TLS
+//   curl, tar     get a target's OpenSSL (fetched.lmn)
 //
 // and reads these variables through the Env: CC, PATH, LIMEN_CACHE,
 // XDG_CACHE_HOME, HOME, DEVELOPER_DIR, LIMEN_OPENSSL, and those the key
@@ -23,6 +24,7 @@
 // MACOSX_DEPLOYMENT_TARGET). The C compiler sees only the variables the
 // Env grants, where the OCaml compiler passes its whole environment.
 use disk
+use fetched
 use gitdeps
 use hash
 use par
@@ -42,7 +44,7 @@ pub struct Setting {
 }
 
 pub fn setting(env: Env, place: disk.Place) -> Setting {
-    let names = ["CC", "PATH", "LIMEN_CACHE", "XDG_CACHE_HOME", "HOME", "DEVELOPER_DIR", "LIMEN_OPENSSL", "LIBRARY_PATH", "CPATH", "C_INCLUDE_PATH", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "LIMEN_STAMP", "LIMEN_JOBS", "LIMEN_UNITS", "LIMEN_BACKEND"]
+    let names = ["CC", "PATH", "LIMEN_CACHE", "XDG_CACHE_HOME", "HOME", "DEVELOPER_DIR", "LIMEN_OPENSSL", "LIBRARY_PATH", "CPATH", "C_INCLUDE_PATH", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "LIMEN_STAMP", "LIMEN_JOBS", "LIMEN_UNITS", "LIMEN_BACKEND", "LIMEN_MIRROR"]
     let mut vars: Map[Str, Str] = map()
     for n in names {
         vars[n] = env.get(n) ?? ""
@@ -92,13 +94,43 @@ fn link_end(self: Setting, dev: Bool) -> List[Str] {
     }
 }
 
-// What stops a program that may use TLS from being built for a target:
-// this machine's OpenSSL is not the target's, so it has to be said where
-// that is. A compiler LIMEN_TARGET_CC names may find its own.
-fn lacks_tls(self: Setting, fs: Fs) -> Option[Str] {
+// The OpenSSL a build for a target downloads: None when LIMEN_TARGET_LIBS
+// has one, or LIMEN_TARGET_CC names the compiler, which may find its own.
+fn own_openssl(self: Setting, fs: Fs) -> Option[fetched.Library] {
     match self.target {
-        Some(t) if t.chosen && (t.root == "" || !fs.exists(self.in_fs(t.root + "/include/openssl/ssl.h"))) => Some("limen: this program may use TLS, so a build for {t.name} links OpenSSL for {t.name}: {t.libs_help()}\n"),
+        Some(t) if t.chosen && (t.root == "" || !fs.exists(self.in_fs(t.root + "/include/openssl/ssl.h"))) => t.openssl(),
         _ => None,
+    }
+}
+
+// Where downloaded libraries are kept: the build cache's directory, also
+// with LIMEN_CACHE=off, which is about what is compiled. None when there
+// is none the Fs reaches.
+fn store(self: Setting, fs: Fs) -> Option[fetched.Store] {
+    let named = self.var("LIMEN_CACHE")
+    match self.cache_dir_named(fs, if named == "off" { "" } else { named }) {
+        Some(dir) if paths.is_relative(self.in_fs(dir)) => Some(fetched.Store { dir, at: |p| self.in_fs(p), mirror: self.var("LIMEN_MIRROR") }),
+        _ => None,
+    }
+}
+
+fn has_openssl(self: Setting, fs: Fs) -> Bool {
+    match (self.own_openssl(fs), self.store(fs)) {
+        (Some(lib), Some(s)) => s.has(fs, lib),
+        (Some(_), None) => false,
+        _ => true,
+    }
+}
+
+// Have what a program that may use TLS links: a target's OpenSSL.
+fn get_openssl(self: Builder) -> Result[(), Str] {
+    let (n, fs) = (self.setting, self.fs)
+    match n.own_openssl(fs) {
+        Some(lib) => match n.store(fs) {
+            Some(s) => s.get(fs, self.exec, lib, self.nonce, self.say),
+            None => Err("limen: this program may use TLS, and there is no cache directory to keep {lib.what} in: set LIMEN_CACHE or HOME, or LIMEN_TARGET_LIBS to where the target's OpenSSL is\n"),
+        },
+        None => Ok(()),
     }
 }
 
@@ -113,11 +145,14 @@ fn words(s: Str) -> List[Str] {
 // $LIMEN_OPENSSL, then pkg-config with the usual Homebrew prefixes
 // searched first, then the system's. The script also checks each choice
 // by compiling a small program; this takes the first one available.
-fn openssl(self: Setting, exec: Exec) -> (List[Str], List[Str]) {
-    // a target's own is with its other libraries, where every command for
-    // it looks
+fn openssl(self: Setting, fs: Fs, exec: Exec) -> (List[Str], List[Str]) {
+    let plain = ["-lssl", "-lcrypto"]
     if self.target.is_some() {
-        return ([], ["-lssl", "-lcrypto"])
+        return match (self.own_openssl(fs), self.store(fs)) {
+            (Some(lib), Some(s)) => (["-I" + s.dir(lib) + "/include"], ["-L" + s.dir(lib) + "/lib"] + plain),
+            // with its other libraries, where every command for it looks
+            _ => ([], plain),
+        }
     }
     let prefix = self.var("LIMEN_OPENSSL")
     if prefix != "" {
@@ -139,11 +174,11 @@ fn openssl(self: Setting, exec: Exec) -> (List[Str], List[Str]) {
 // The C text to compile, with the extra compiler and linker flags: a
 // program that may use TLS gets the TLS core (`tls_text`) pasted in ahead
 // of the runtime, and is linked with OpenSSL.
-pub fn prepare(self: Setting, exec: Exec, c_text: Str, tls_text: Str) -> (Str, List[Str], List[Str]) {
+pub fn prepare(self: Setting, fs: Fs, exec: Exec, c_text: Str, tls_text: Str) -> (Str, List[Str], List[Str]) {
     if !c_text.starts_with(tls_marker()) {
         return (c_text, [], [])
     }
-    let (cflags, libs) = self.openssl(exec)
+    let (cflags, libs) = self.openssl(fs, exec)
     ("#ifndef _GNU_SOURCE\n#define _GNU_SOURCE\n#endif\n#define LIMEN_TLS 1\n" + tls_text + c_text, cflags, libs)
 }
 
@@ -233,9 +268,11 @@ pub fn command(self: Setting, dev: Bool, cflags: List[Str], libs: List[Str], c_f
 
 pub fn cache_dir(self: Setting, fs: Fs) -> Option[Str] {
     let named = self.var("LIMEN_CACHE")
-    if named == "off" {
-        return None
-    }
+    if named == "off" { None } else { self.cache_dir_named(fs, named) }
+}
+
+// The directory LIMEN_CACHE names, or with "" the usual one.
+fn cache_dir_named(self: Setting, fs: Fs, named: Str) -> Option[Str] {
     if named != "" {
         return Some(named)
     }
@@ -372,7 +409,7 @@ pub fn take(self: Builder, k: Kept, exe: Str) -> Option[Str] {
         let _ = fs.touch(n.in_fs(paths.concat(d, "used")))
         return Some(n.place.absolute(program))
     }
-    let (cflags, tls_libs) = if k.tls { n.openssl(self.exec) } else { ([], []) }
+    let (cflags, tls_libs) = if k.tls { n.openssl(self.fs, self.exec) } else { ([], []) }
     let linked = match self.link_flags(k.libs) {
         Ok(fs) => fs,
         Err(_) => {
@@ -526,6 +563,10 @@ pub struct Builder {
     pub ui_gtk: Str,
     // a program of tests, which are given no window to open
     pub tests: Bool,
+    // where to say that a library is being downloaded, and what names a
+    // download's own files
+    pub say: fn(Str),
+    pub nonce: Str,
 }
 
 // The flags every compile shares.
@@ -1918,12 +1959,12 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
             made.push((o, key))
         }
     }
-    if tls && n.lacks_tls(fs).is_some() {
-        // the whole-program build says so
+    if tls && !n.has_openssl(fs) {
+        // the whole-program build gets it, or says why it cannot
         return None
     }
     // the runtime, compiled once
-    let (tls_cflags, tls_libs) = if tls { n.openssl(exec) } else { ([], []) }
+    let (tls_cflags, tls_libs) = if tls { n.openssl(fs, exec) } else { ([], []) }
     let rt_argv = |c: Str, o: Str| n.compiler() + self.opt() + tls_cflags + c_flags() + ["-c", "-o", o, c]
     let rt_text = object_mode() + (if tls { tls_defines() + self.tls_text } else { "" }) + self.runtime
     let rt_key = self.cache_key(rt_text, rt_argv("prog.c", "prog.o")) + ".o"
@@ -2076,14 +2117,9 @@ fn compile(self: Builder, c_text: Str, text: Str, cflags: List[Str], all_libs: L
 fn compile_c(self: Builder, c_text: Str, libs: List[Str], exe: Str) -> Result[Option[Kept], Str] {
     let (n, exec, fs) = (self.setting, self.exec, self.fs)
     if c_text.starts_with(tls_marker()) {
-        match n.lacks_tls(fs) {
-            Some(m) => {
-                return Err(m)
-            },
-            None => {},
-        }
+        self.get_openssl()?
     }
-    let (text, tls_flags, tls_libs) = n.prepare(exec, c_text, self.tls_text)
+    let (text, tls_flags, tls_libs) = n.prepare(fs, exec, c_text, self.tls_text)
     // (LIMEN_FUZZ says which runtime, and is in the cache's keys)
     let cflags = tls_flags + if self.fuzz { ["-DLIMEN_FUZZ"] } else { [] }
     let all_libs = tls_libs + self.link_flags(libs)?
@@ -2133,7 +2169,7 @@ pub fn build_kept(self: Builder, c_text: Str, libs: List[Str], exe: Str) -> Resu
     match self.compile_c(c_text, libs, exe) {
         Ok(k) => Ok(k),
         // most likely an OpenSSL made for another C library
-        Err(m) if c_text.starts_with(tls_marker()) && m.contains("undefined symbol") => match self.setting.target {
+        Err(m) if c_text.starts_with(tls_marker()) && m.contains("undefined symbol") && self.setting.own_openssl(self.fs).is_none() => match self.setting.target {
             Some(t) => Err(m + "limen: the program links OpenSSL, which has to be one built for {t.libc()}: {t.libs_help()}\n"),
             None => Err(m),
         },

@@ -17,8 +17,10 @@
 // build_wasm). LIMEN_TARGET_CC can name a clang with a WASI sysroot, such
 // as wasi-sdk's: "/opt/wasi-sdk/bin/clang --target=wasm32-wasip1".
 //
-// Libraries besides the C library (OpenSSL, those of `foreign` blocks) come
-// from $LIMEN_TARGET_LIBS/NAME/include and lib, NAME the target's.
+// Libraries besides the C library come from $LIMEN_TARGET_LIBS/NAME/include
+// and lib, NAME the target's. OpenSSL, when it is not there, is one built
+// for the target that the compiler downloads (`openssl`).
+use fetched
 
 pub struct Target {
     // "linux-arm64", what --target and messages call it
@@ -91,6 +93,26 @@ pub fn named(name: Str, exec: Exec, env: Env) -> Result[Target, Str] {
     }
     // Zig turns UBSan on where there is no -O; overflow wraps in Limen's C
     Ok({ t with cc: ["zig", "cc", "-target", triple, "-fno-sanitize=undefined"], libs: more })
+}
+
+// The OpenSSL Limen gets for a target: static libraries this repository
+// builds and releases (dev/openssl), pinned by their sha256.
+pub fn openssl(self: Target) -> Option[fetched.Library] {
+    let lines = embed("../dev/openssl/openssl.txt").split("\n")
+    let field = |name: Str| match lines.find(|l| l.starts_with(name + "=")) {
+        Some(l) if l.len() > name.len() + 1 => Some(l.slice(name.len() + 1, l.len())),
+        _ => None,
+    }
+    let (version, build, sha256) = (field("version")?, field("build")?, field(self.name)?)
+    let release = "openssl-{version}-{build}"
+    Some(fetched.Library {
+        what: "OpenSSL {version} for {self.name}",
+        name: "openssl-" + self.name,
+        url: "https://github.com/alfonsocampodonico/limen-lang/releases/download/{release}/{release}-{self.name}.tar.gz",
+        sha256,
+        make: |_| [],
+        file: "include/openssl/ssl.h",
+    })
 }
 
 // Whether the target is WebAssembly: one process with one thread, no C

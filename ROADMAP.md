@@ -693,11 +693,10 @@ of it breaks code, so it can land in a 1.x.
 - Building for another platform (done). `limen build --target
   linux-arm64` (or `linux-x86_64`, both static, so they run in an empty
   image; `-gnu` for glibc; `macos-arm64`) makes that platform's program
-  from any machine, with `zig cc` as the C compiler and
-  `LIMEN_TARGET_LIBS` for the target's OpenSSL and foreign libraries.
-  Next: Limen getting OpenSSL for a target itself, so a program that uses
-  TLS needs no setup, and an allocator for the static targets as fast as
-  glibc's.
+  from any machine, with `zig cc` as the C compiler. A program that uses
+  TLS gets an OpenSSL built for the target, which `limen` downloads and
+  checks; `LIMEN_TARGET_LIBS` has the target's foreign libraries. Next:
+  an allocator for the static targets as fast as glibc's.
 - Interfaces with default methods: a method written once over the others,
   which a type may still write for itself (done): an interface method with
   a body, reached through a bound or a `dyn` value.
