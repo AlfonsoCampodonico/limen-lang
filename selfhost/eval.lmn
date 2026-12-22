@@ -135,6 +135,7 @@ fn what_rhs(r: ir.Rhs) -> Option[Str] {
             "exec" => Some("the Exec capability"),
             "foreign" => Some("the Foreign capability"),
             "signals" => Some("the Signals capability"),
+            "ui" => Some("the Ui capability"),
             _ => Some("the {f} capability"),
         },
         Prim(name, _, _, _) if name == "chan_recv" || name == "chan_close" => Some("channels"),

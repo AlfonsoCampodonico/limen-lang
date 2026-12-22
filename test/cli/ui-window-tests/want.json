@@ -1,0 +1,55 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "ui-check-calls-c",
+      "run": [
+        "limen",
+        "check",
+        "every.lmn"
+      ],
+      "exit": 0,
+      "stdout": "ok\ncalls C: module `ui` (standard library, trusted by src/std/limen.toml): limen_ui\n"
+    },
+    {
+      "name": "ui-tests-need-no-toolkit",
+      "run": [
+        "env",
+        "PKG_CONFIG_LIBDIR=/nonexistent",
+        "limen",
+        "test",
+        "every.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "1 test, 0 failed"
+      ]
+    },
+    {
+      "name": "ui-example",
+      "run": [
+        "limen",
+        "test",
+        "@TEST@/../examples/todo_app.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "2 tests, 0 failed"
+      ]
+    },
+    {
+      "name": "ui-grant-form",
+      "run": [
+        "limen",
+        "run",
+        "every.lmn",
+        "--grant",
+        "ui=yes"
+      ],
+      "exit": 2,
+      "stderr_has": [
+        "ui grant: write ui=window"
+      ]
+    }
+  ]
+}

@@ -105,12 +105,12 @@ pub fn brought_by(d: Dep) -> Str {
 
 // what [grants] can grant the program
 fn grant_kinds() -> List[Str] {
-    ["net", "fs", "listen", "env", "exec", "foreign"]
+    ["net", "fs", "listen", "env", "exec", "foreign", "ui"]
 }
 
 // what `caps` can grant a dependency
 pub fn cap_grants() -> List[Str] {
-    ["net", "fs", "listen", "stdout", "stderr", "clock", "rand", "stdin", "env", "exec", "signals"]
+    ["net", "fs", "listen", "stdout", "stderr", "clock", "rand", "stdin", "env", "exec", "signals", "ui"]
 }
 
 // ---------- the TOML subset ----------

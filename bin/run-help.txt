@@ -10,6 +10,7 @@ Capability grants
   --grant env=NAME|*
   --grant exec=PROGRAM[ ARGS|ARGS...]|*
   --grant foreign=LIB[,LIB...]|*
+  --grant ui=window
 
   Repeat --grant to add entries. You can also set grants in limen.toml.
   Stdout, Stderr, Stdin, Clock, Rand and Signals are always available.
