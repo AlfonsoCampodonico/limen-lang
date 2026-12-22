@@ -1,0 +1,207 @@
+use quic
+
+// QUIC over 127.0.0.1: echoed streams, straight and through a relay that
+// loses, doubles and reorders datagrams, one-way streams, resets, errors at
+// the end of a connection, and datagrams that are no part of one.
+fn outcome[T](r: Result[T, IoError]) -> Str {
+    match r {
+        Ok(_) => "ok",
+        Err(e) => "{e}",
+    }
+}
+
+fn all_of(s: quic.Stream) -> Result[Bytes, IoError] {
+    let mut out = bytes([])
+    while let Some(b) = s.read()? {
+        out.push_all(b)
+    }
+    Ok(out)
+}
+
+// Two-way streams are echoed; a one-way one is answered on another, with
+// its length. "bye" closes the connection, "reset" gives the stream up.
+fn serve(c: quic.Connection) {
+    let _ = group g {
+        while let Ok(s) = c.accept() {
+            g.go(|| {
+                defer s.release()
+                let got = all_of(s) ?? bytes([])
+                match got.to_str() {
+                    "bye" => c.close(7, "as asked"),
+                    "reset" => s.reset(9),
+                    _ if s.two_way() => {
+                        let _ = s.write(got)
+                        let _ = s.finish()
+                        let _ = s.flush()
+                    },
+                    _ => if let Ok(back) = c.open_uni() {
+                        let _ = back.write("{got.len()}".to_bytes())
+                        let _ = back.finish()
+                        let _ = back.flush()
+                        back.release()
+                    },
+                }
+                0
+            })
+        }
+    }
+}
+
+fn echo(c: quic.Connection, n: Int) -> Result[Bool, IoError] {
+    let s = c.open()?
+    defer s.release()
+    let mut data = bytes_of(0, n)
+    for i in 0..<n {
+        data[i] = i * 7 & 255
+    }
+    let back = group g {
+        g.go(|| {
+            let _ = s.write(data)
+            let _ = s.finish()
+            Ok(bytes([]))
+        })
+        g.go(|| all_of(s))
+    }
+    match back[1] {
+        Ok(b) => Ok(b == data),
+        Err(e) => Err(e),
+    }
+}
+
+fn say_to(c: quic.Connection, word: Str) -> Result[Bytes, IoError] {
+    let s = c.open()?
+    s.write(word.to_bytes())?
+    s.finish()?
+    let r = all_of(s)
+    s.release()
+    r
+}
+
+// Carry datagrams between one client and `to`, losing one in `lose`,
+// sending one in 11 twice, and holding one in 7 back until the next.
+fn relay(root: Root, l: UdpListener, to: UdpConn, lose: Int, stop: Chan[()]) {
+    let client: Chan[UdpPeer] = channel(1)
+    let mix = |n: Int, d: Bytes, held: Option[Bytes], put: fn(Bytes)| {
+        if n % lose == lose - 1 {
+            return held
+        }
+        if n % 7 == 5 && held.is_none() {
+            return Some(d)
+        }
+        put(d)
+        if n % 11 == 3 {
+            put(d)
+        }
+        if let Some(h) = held {
+            put(h)
+        }
+        None
+    }
+    let _ = group g until stop.recv() {
+        g.go(|| {
+            let mut n = 0
+            let mut held: Option[Bytes] = None
+            while let Ok((d, from)) = l.recv() {
+                if n == 0 {
+                    client.send(from)
+                }
+                held = mix(n, d, held, |b| {
+                    let _ = to.send(b)
+                })
+                n = n + 1
+            }
+        })
+        g.go(|| {
+            if let Some(peer) = client.recv() {
+                let mut n = 0
+                let mut held: Option[Bytes] = None
+                while let Ok(d) = to.recv() {
+                    held = mix(n, d, held, |b| {
+                        let _ = peer.send(b)
+                    })
+                    n = n + 1
+                }
+            }
+        })
+    }
+    l.close()
+    to.close()
+}
+
+// Datagrams from no connection: what is answered, and that the server lives.
+fn strangers(root: Root, at: Str) -> Result[Str, IoError] {
+    let u = root.net.udp(at)?
+    let mut out: List[Str] = []
+    // a version it does not speak: version negotiation, offering version 1
+    let mut hello = bytes([0xc0, 0x0a, 0x0a, 0x0a, 0x0a, 4, 1, 2, 3, 4, 2, 8, 9])
+    hello.push_all(bytes_of(0, 1200 - hello.len()))
+    u.send(hello)?
+    let r = u.recv_within(root.clock, 2000)?
+    out.push("version {r.slice(1, 5) == bytes_of(0, 4)} {r.slice(5, 13) == bytes([2, 8, 9, 4, 1, 2, 3, 4])} {r.slice(13, 17) == bytes([0, 0, 0, 1])}")
+    // small, garbled or empty: nothing
+    for d in [bytes([]), bytes([0xc0]), hello.slice(0, 100), bytes([0xc0, 0, 0, 0, 1, 255]), bytes([0xc0, 0, 0, 0, 1, 8, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0x44, 0x9e]) + bytes_of(9, 1182)] {
+        u.send(d)?
+    }
+    out.push(outcome(u.recv_within(root.clock, 100)))
+    // a short packet for a connection it does not know: a stateless reset
+    u.send(bytes([0x40]) + bytes_of(5, 99))?
+    let reset = u.recv_within(root.clock, 2000)?
+    out.push("reset {reset.len() >= 21 && reset.len() < 100}")
+    u.close()
+    Ok(out.join(", "))
+}
+
+fn talk(root: Root, at: Str) -> Result[(), IoError] {
+    let say = |s: Str| root.stdout.print(s)
+    let c = quic.connect(root.net, root.clock, root.rand, at, ["other", "echo"])?
+    say("protocol {c.protocol()}")
+    let sizes = [0, 1, 1200, 100000, 1000000]
+    say("echo {group g { for n in sizes { g.go(|| echo(c, n)) } }}")
+    let up = c.open_uni()?
+    say("one way {outcome(up.read())}")
+    up.write(bytes_of(1, 5000))?
+    up.finish()?
+    let down = c.accept()?
+    say("answer {down.two_way()} {(all_of(down)?).to_str()}")
+    up.release()
+    down.release()
+    say("reset {outcome(say_to(c, "reset"))}")
+    say("waits {outcome(c.accept_within(20))}")
+    say("strangers {strangers(root, at)}")
+    say("bye {outcome(say_to(c, "bye"))}")
+    say("ended {c.ended_code()} {outcome(c.open())}")
+    c.close()
+    // the same through a bad network
+    let l = root.listen.udp("127.0.0.1:0")?
+    let to = root.net.udp(at)?
+    let stop: Chan[()] = channel(0)
+    let _ = group g {
+        g.go(|| relay(root, l, to, 13, stop))
+        g.go(|| {
+            match quic.connect(root.net, root.clock, root.rand, "127.0.0.1:{l.port()}", ["echo"]) {
+                Err(e) => say("lossy connect: {e}"),
+                Ok(c) => {
+                    let sizes = [1, 1200, 50000, 200000]
+                    say("lossy {group h { for n in sizes { h.go(|| echo(c, n)) } }}")
+                    c.close()
+                },
+            }
+            stop.close()
+        })
+    }
+    Ok(())
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let e = quic.listen(root.listen, root.clock, root.rand, "127.0.0.1:0", root.fs.read("server.pem")?, root.fs.read("server-key.pem")?, ["echo"])?
+    let _ = group g {
+        g.go(|| {
+            let _ = e.serve(serve)
+        })
+        g.go(|| {
+            root.stdout.print(outcome(talk(root, "127.0.0.1:{e.port()}")))
+            e.close()
+        })
+    }
+    Ok(())
+}

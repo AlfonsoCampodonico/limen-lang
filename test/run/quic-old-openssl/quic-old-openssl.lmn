@@ -1,0 +1,18 @@
+use http3
+
+// OpenSSL has what QUIC needs of TLS since 3.5: with an older one the
+// program builds and says so when it asks for HTTP/3.
+fn says[T](r: Result[T, IoError]) -> Bool {
+    match r {
+        Ok(_) => false,
+        Err(e) => "{e}".starts_with("Failed(\"quic: needs OpenSSL 3.5 or later, and this is "),
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let cert = root.fs.read("server.pem")?
+    let key = root.fs.read("server-key.pem")?
+    root.stdout.print("{says(http3.listen(root.listen, root.clock, root.rand, "127.0.0.1:0", cert, key))}")
+    root.stdout.print("{says(http3.connect(root.net, root.clock, root.rand, "127.0.0.1:9"))}")
+    Ok(())
+}
