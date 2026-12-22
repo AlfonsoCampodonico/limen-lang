@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "postgres-plain-text.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0201",
+  "says": "expected `postgres.Query`, found `Str`"
+}

@@ -2701,28 +2701,16 @@ fn db_module(c: typecheck.Checked, recv: ast.Expr, gens: List[Gen]) -> Option[In
     }
 }
 
-// `sql.all$N(self: Db, q: Query)` (postgres's `(self: Db, text: Str,
-// params: List[Value])`), or `one$N`: the query's rows, read by `reader`.
+// `sql.all$N(self: Db, q: Query)`, or `one$N`: the query's rows, read by
+// `reader`; postgres's is the same.
 fn all_or_one(g: Gen, w: Str, m: Str, t: types.Ty, reader: Str) -> ast.Item {
     let db = written(g, TNamed(jf(g, "Db"), [])) ?? te(g, TyUnit)
-    let values = written(g, TList(TNamed(jf(g, "Value"), []))) ?? te(g, TyUnit)
-    let str_t = te(g, TyName("Str", []))
+    let q = written(g, TNamed(jf(g, "Query"), [])) ?? te(g, TyUnit)
     let query = if m == "all" { "query" } else { "query_one" }
-    // sql's take a Query, a tagged string; postgres's the text and the
-    // parameters
-    let takes_query = g.structs.contains(jf(g, "Query"))
-    let args = if takes_query { [var(g, "q")] } else { [var(g, "text"), var(g, "params")] }
-    let rows = try_(g, ex(g, EMethod(var(g, "self"), query, g.sp, args)))
+    let rows = try_(g, ex(g, EMethod(var(g, "self"), query, g.sp, [var(g, "q")])))
     let helper = if m == "all" { "rows_as" } else { "row_as" }
     let body = only(g, call(g, jf(g, helper), [rows, var(g, reader)]))
     let held = if m == "all" { TList(t) } else { TNamed("Option", [t]) }
     let ret = written(g, TNamed("Result", [held, TNamed("IoError", [])])) ?? te(g, TyUnit)
-    if takes_query {
-        let q = written(g, TNamed(jf(g, "Query"), [])) ?? te(g, TyUnit)
-        return fn_item(g, w, [param(g, "self", db), param(g, "q", q)], ret, body)
-    }
-    // `params` defaults to `[]` as on the method it stands for, so a call
-    // that left it out still fits
-    let params = { param(g, "params", values) with default: Some(ex(g, EList([]))) }
-    fn_item(g, w, [param(g, "self", db), param(g, "text", str_t), params], ret, body)
+    fn_item(g, w, [param(g, "self", db), param(g, "q", q)], ret, body)
 }

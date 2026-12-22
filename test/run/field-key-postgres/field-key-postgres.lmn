@@ -6,9 +6,9 @@ struct Row {
 }
 
 fn copy(pg: postgres.Db) -> Result[Int, IoError] {
-    let rows: List[Row] = pg.all("SELECT id, \"full-name\" FROM t")?
-    let one: Option[Row] = pg.one("SELECT * FROM t WHERE id = $1", [postgres.Int(1)])?
-    pg.exec("INSERT INTO t VALUES ($1, $2)", postgres.values(Row { id: 2, full_name: "b" }))?
+    let rows: List[Row] = pg.all(postgres"SELECT id, \"full-name\" FROM t")?
+    let one: Option[Row] = pg.one(postgres"SELECT * FROM t WHERE id = {1}")?
+    pg.exec(postgres.raw("INSERT INTO t VALUES ($1, $2)", postgres.values(Row { id: 2, full_name: "b" })))?
     Ok(rows.len() + (one.map(|r| r.id) ?? 0))
 }
 

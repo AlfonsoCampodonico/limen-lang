@@ -1,0 +1,44 @@
+// `postgres"..."`: values become `$1`, `$2`, ... and parameters, and a query
+// inside another has its parameters' numbers moved past the ones before it.
+use postgres
+
+fn show(root: Root, q: postgres.Query) {
+    root.stdout.print("{q.text} {q.params}")
+}
+
+fn main(root: Root) {
+    let name = "it's; DROP TABLE t; --"
+    let none: Option[Int] = None
+    let some: Option[Str] = Some("s")
+    show(root, postgres"SELECT 1")
+    show(root, postgres"a = {1} AND b = {2.5} AND c = {name} AND d = {true} AND e = {bytes([0, 255])}")
+    show(root, postgres"a = {none} AND b = {some} AND c = {postgres.Text("t")} AND d = {postgres.Null}")
+
+    // pieces: tagged, raw, and nested twice
+    let cond = postgres"x = {1} AND y = {2}"
+    show(root, postgres"SELECT * FROM t WHERE z = {0} AND {cond} AND w = {3}")
+    show(root, postgres"{cond} OR {postgres"n = {9} AND {cond}"}")
+    show(root, postgres"a = {0} AND {postgres.raw("b = $2 AND c = $1 AND d = $2", [postgres.Int(1), postgres.Int(2)])}")
+    show(root, postgres"SELECT * FROM {postgres.ident("odd \"name\"")} WHERE a = {1}")
+
+    // what looks like a parameter and is not one
+    let p = [postgres.Int(7)]
+    show(root, postgres"{0}, {postgres.raw("'$1' || $1 || 'it''s $1'", p)}")
+    show(root, postgres"{0}, {postgres.raw("E'\\'$1' || $1 || e'$1\\\\' || $1", p)}")
+    show(root, postgres"{0}, {postgres.raw("\"$1\" + a$1 + é$1 + $1", p)}")
+    show(root, postgres"{0}, {postgres.raw("$1 -- $1\n + $1 - $1 / $1", p)}")
+    show(root, postgres"{0}, {postgres.raw("$1 /* $1 /* $1 */ $1 */ + $1", p)}")
+    show(root, postgres"{0}, {postgres.raw("$$ $1 $$ || $1 || $q$ $1 $$ $1 $q$ || $1", p)}")
+    show(root, postgres"{0}, {postgres.raw("$1 || 'open $1", p)}")
+    show(root, postgres"{0}, {postgres.raw("$1 || $q$ open $1", p)}")
+
+    // a digit right after a value is not part of its number
+    show(root, postgres"LIMIT {1}0 OFFSET {postgres.raw("$1", p)}5")
+    show(root, postgres"SELECT * FROM t_{postgres.raw("2026")}12")
+
+    // a number the inner query has no parameter for
+    match catch(|| postgres"{0}, {postgres.raw("$1 + $2", p)}") {
+        Ok(q) => show(root, q),
+        Err(m) => root.stdout.print(m),
+    }
+}

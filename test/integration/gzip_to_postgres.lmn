@@ -27,7 +27,7 @@ fn flush(db: postgres.Db, b: Batch) -> Batch {
         params = params + postgres.values(r)
         marks.push("(${2 * i + 1}, ${2 * i + 2})")
     }
-    match db.exec("INSERT INTO lines (level, took) VALUES {marks.join(", ")}", params) {
+    match db.exec(postgres.raw("INSERT INTO lines (level, took) VALUES {marks.join(", ")}", params)) {
         Ok(_) => Batch { rows: [], written: b.written + b.rows.len() },
         Err(e) => panic("insert: {e}"),
     }
@@ -35,7 +35,7 @@ fn flush(db: postgres.Db, b: Batch) -> Batch {
 
 fn main(root: Root) -> Result[(), IoError] {
     let db = postgres.connect(root.net, root.rand, "postgres://app:secret@localhost:PGTLSPORT/app")?
-    db.exec("DROP TABLE IF EXISTS lines; CREATE TABLE lines (level TEXT NOT NULL, took INT NOT NULL)")?
+    db.exec(postgres"DROP TABLE IF EXISTS lines; CREATE TABLE lines (level TEXT NOT NULL, took INT NOT NULL)")?
     let start = Batch { rows: [], written: 0 }
     let done = db.transaction(|| stream.fold_gzip_lines(root.fs, "big.log.gz", start, |b, line| {
         let mut next = { b with rows: b.rows + [parse(line)] }
@@ -45,7 +45,7 @@ fn main(root: Root) -> Result[(), IoError] {
         next
     }))?
     let last = flush(db, done)
-    let count = db.query_one("SELECT count(*) AS n, count(*) FILTER (WHERE level = 'ERROR') AS errors FROM lines")?
+    let count = db.query_one(postgres"SELECT count(*) AS n, count(*) FILTER (WHERE level = 'ERROR') AS errors FROM lines")?
     root.stdout.print("wrote {last.written} rows; the table has {count.map(|r| r.int("n")) ?? None} rows, {count.map(|r| r.int("errors")) ?? None} errors")
     Ok(())
 }
