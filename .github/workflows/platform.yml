@@ -72,6 +72,11 @@ jobs:
       - name: Program tests
         run: python3 test/run.py --limen _build/limen --asan --tsan --shard ${{ matrix.shard }}/3
 
+      # as `limen run` and `limen test` build them: machine code from the
+      # compiler's own backend
+      - name: Program tests, development builds
+        run: python3 test/run.py --limen _build/limen --dir test/run --dev --no-eval --shard ${{ matrix.shard }}/3
+
       - name: Keep what this run used
         if: github.ref == 'refs/heads/main' && !cancelled()
         run: |
