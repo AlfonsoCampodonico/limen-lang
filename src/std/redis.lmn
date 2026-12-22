@@ -22,6 +22,14 @@
 // One connection.
 pub struct Client {
     conn: Conn,
+    // changes whether a command's reply is still to come, and returns what
+    // it was: 0, or 1 from when a command is sent until its reply is read.
+    // It stays 1 when that is cut short (the task cancelled, the connection
+    // lost), since the reply would be read as the next command's. Every
+    // copy of the `Client` shares it.
+    waits: fn(Int) -> Int,
+    // connects again, for a pool
+    again: fn() -> Result[Client, IoError],
 }
 
 // A reply, as Redis sends it.
@@ -48,7 +56,8 @@ pub fn connect(net: Net, address: Str, password: Str = "", user: Str = "") -> Re
     let hostport = if rest.ends_with("/") { rest.slice(0, rest.len() - 1) } else { rest }
     let target = if hostport.contains("]:") || (!hostport.starts_with("[") && hostport.contains(":")) { hostport } else { hostport + ":6379" }
     let conn = if tls { net.connect_tls(target)? } else { net.connect(target)? }
-    let c = Client { conn }
+    let waiting = atomic(0)
+    let c = Client { conn, waits: |n| waiting.swap(n), again: || connect(net, address, password, user) }
     if password != "" {
         let words = if user == "" { ["AUTH", password] } else { ["AUTH", user, password] }
         match c.run(words) {
@@ -64,6 +73,7 @@ pub fn connect(net: Net, address: Str, password: Str = "", user: Str = "") -> Re
 
 // Close the connection.
 pub fn close(self: Client) {
+    let _ = (self.waits)(1)
     self.conn.close()
 }
 
@@ -146,11 +156,15 @@ pub fn run(self: Client, words: List[Str]) -> Result[Reply, IoError] {
         out.push_all(w.to_bytes())
         out.push_all("\r\n".to_bytes())
     }
+    if (self.waits)(1) == 1 {
+        return Err(Failed("redis: the connection is running another command, was closed, or was cut off in the middle of one"))
+    }
     self.conn.write(out.to_str())?
     let mut buf = bytes([])
     while true {
         match parse(buf, 0) {
             Some((reply, _)) => {
+                let _ = (self.waits)(0)
                 return match reply {
                     Problem(m) => Err(Failed("redis: {m}")),
                     r => Ok(r),
@@ -242,14 +256,35 @@ pub fn pool(net: Net, address: Str, size: PoolSize, password: Str = "", user: St
 }
 
 // Run `body` with a connection from `pool`, waiting for one when all are
-// in use; it goes back when `body` returns or panics.
+// in use; it goes back when `body` returns or panics. One that comes back
+// in the middle of a command (its task was cancelled, the connection lost)
+// is closed, and replaced when it is next wanted.
 pub fn using[T](pool: Chan[Client], body: fn(Client) -> Result[T, IoError]) -> Result[T, IoError] {
-    let c = match pool.recv() {
+    let mut c = match pool.recv() {
         Some(x) => x,
         None => {
             return Err(Failed("redis: the pool is closed"))
         },
     }
-    defer pool.send(c)
+    defer give_back(pool, c)
+    if c.is_cut() {
+        c = (c.again)()?
+    }
     body(c)
+}
+
+fn give_back(pool: Chan[Client], c: Client) {
+    let cut = c.is_cut()
+    pool.send(c)
+    if cut {
+        c.conn.close()
+    }
+}
+
+// Whether a command was left without its reply, for a connection only this
+// task has.
+fn is_cut(self: Client) -> Bool {
+    let was = (self.waits)(1)
+    let _ = (self.waits)(was)
+    was == 1
 }

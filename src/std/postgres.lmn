@@ -34,7 +34,24 @@ use url
 // One connection.
 pub struct Db {
     conn: Conn,
+    // what the connection is doing: one of the numbers below, kept in an
+    // `Atomic` that every copy of the `Db` shares
+    state: fn() -> Int,
+    // changes the state to the one given, and returns the one before
+    move_to: fn(Int) -> Int,
+    // connects again, for a pool
+    again: fn() -> Result[Db, IoError],
 }
+
+// Between statements, outside a transaction and inside one.
+fn ready() -> Int { 0 }
+
+fn in_transaction() -> Int { 1 }
+
+// In the middle of a statement; it stays so when the statement is cut short
+// (its task cancelled, the connection lost), since what the server sends
+// next would be read as the answer to another one.
+fn busy() -> Int { 2 }
 
 // One value: a parameter, or a column of a row. A `bool` column reads as
 // `Int(1)` or `Int(0)`, `bytea` as `Blob`, the integer types as `Int`,
@@ -173,7 +190,8 @@ pub fn connect(net: Net, rand: Rand, address: Str, weak_login: Bool = false) -> 
             },
         }
     }
-    let db = Db { conn }
+    let state = atomic(ready())
+    let db = Db { conn, state: || state.get(), move_to: |s| state.swap(s), again: || connect(net, rand, address, weak_login) }
     match db.log_in(rand, user, password, database, weak_login) {
         Ok(_) => Ok(db),
         Err(e) => {
@@ -301,7 +319,9 @@ fn log_in(self: Db, rand: Rand, user: Str, password: Str, database: Str, weak_lo
 
 // Close the connection.
 pub fn close(self: Db) {
-    let _ = self.send(message(88, bytes([])))
+    if (self.move_to)(busy()) != busy() {
+        let _ = self.send(message(88, bytes([])))
+    }
     self.conn.close()
 }
 
@@ -436,6 +456,9 @@ pub fn transaction[T](self: Db, body: fn() -> Result[T, IoError]) -> Result[T, I
 // it goes as one simple query; with them, as Parse, Bind, Describe,
 // Execute and Sync, every value in text form.
 fn run(self: Db, text: Str, params: List[Value]) -> Result[(List[Row], Int), IoError] {
+    if (self.move_to)(busy()) == busy() {
+        return Err(Failed("postgres: the connection is running another statement, was closed, or was cut off in the middle of one"))
+    }
     if params.is_empty() {
         self.send(message(81, cstr(text)))?
     } else {
@@ -489,8 +512,9 @@ fn run(self: Db, text: Str, params: List[Value]) -> Result[(List[Row], Int), IoE
                     failed = Some(server_error(m))
                 }
             },
-            // 'Z': ready again
+            // 'Z': ready again, with 'I' outside a transaction
             90 => {
+                let _ = (self.move_to)(if m.data[0] == 73 { ready() } else { in_transaction() })
                 return match failed {
                     Some(e) => Err(e),
                     None => Ok((rows, changed)),
@@ -865,16 +889,33 @@ pub fn pool(net: Net, rand: Rand, address: Str, size: PoolSize, weak_login: Bool
 }
 
 // Run `body` with a connection from `pool`, waiting for one when all are
-// in use; it goes back when `body` returns or panics.
+// in use; it goes back when `body` returns or panics. One that comes back
+// in the middle of a statement (its task was cancelled, the connection
+// lost) or of a transaction is closed, which rolls the transaction back,
+// and replaced when it is next wanted.
 pub fn using[T](pool: Chan[Db], body: fn(Db) -> Result[T, IoError]) -> Result[T, IoError] {
-    let db = match pool.recv() {
+    let mut db = match pool.recv() {
         Some(d) => d,
         None => {
             return Err(Failed("postgres: the pool is closed"))
         },
     }
-    defer pool.send(db)
+    defer give_back(pool, db)
+    if (db.state)() == busy() {
+        db = (db.again)()?
+    }
     body(db)
+}
+
+fn give_back(pool: Chan[Db], db: Db) {
+    let whole = (db.state)() == ready()
+    if !whole {
+        let _ = (db.move_to)(busy())
+    }
+    pool.send(db)
+    if !whole {
+        db.conn.close()
+    }
 }
 
 // ---------- rows ----------
