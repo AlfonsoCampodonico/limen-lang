@@ -263,7 +263,8 @@ fn summary(s: State, n: Int) -> Str {
         return "Listing pods..."
     }
     let bad = s.pods.count(|p| !well(p))
-    "{n} of {s.pods.len()} pods, {if bad == 0 { "all well" } else { "{bad} not well" }}"
+    let all = "{s.pods.len()} pods, {if bad == 0 { "all well" } else { "{bad} not well" }}"
+    if n == s.pods.len() { all } else { "{all}, {n} shown" }
 }
 
 fn view(s: State) -> ui.Node[Msg] {
@@ -271,7 +272,7 @@ fn view(s: State) -> ui.Node[Msg] {
     let keys = pods.map(|p| p.key)
     let at = s.picked.flat_map(|k| list.index_of(keys, k))
     let (title, body) = match s.picked {
-        None => ("", "Pick a pod to see its containers and events."),
+        None => ("No pod picked", "Pick a pod to see its containers and events."),
         Some(k) => match s.pods.find(|p| p.key == k) {
             Some(p) => (k, detail(s, p)),
             None => (k, "This pod is gone."),
@@ -367,7 +368,6 @@ fn keep(clock: Clock, follow: Follow, path: Str, inbox: Chan[Msg], change: fn(ku
             Err(e) => {
                 inbox.send(trouble(match e {
                     Failed(why) | Denied(why) => why,
-                    _ => "{e}",
                 }))
                 clock.sleep(3000)
             },
@@ -430,15 +430,15 @@ test "pods come, change and go" {
     let mut t = ui.start(empty(180000), view, step)
     assert(t.shows("Listing pods..."))
     t.tell(Pods(kube.Listed([a_pod("web", "running", 0), a_pod("api", "running", 1)])))
-    assert(t.shows("2 of 2 pods, all well"))
+    assert(t.shows("2 pods, all well"))
     assert(t.shows("shop/api   Running 1/1, 1 restart"))
     t.tell(Pods(kube.Modified(a_pod("api", "CrashLoopBackOff", 2))))
     assert(t.shows("⚠ shop/api   CrashLoopBackOff 0/1, 2 restarts"))
     assert(t.choose("Not well"))
-    assert(t.shows("1 of 2 pods, 1 not well"))
+    assert(t.shows("2 pods, 1 not well, 1 shown"))
     assert(!t.shows("shop/web   Running 1/1"))
     t.tell(Pods(kube.Deleted(a_pod("api", "running", 0))))
-    assert(t.shows("0 of 1 pods, all well"))
+    assert(t.shows("1 pods, all well, 0 shown"))
 }
 
 test "the picked pod stays picked while the list moves" {
@@ -450,7 +450,7 @@ test "the picked pod stays picked while the list moves" {
     assert(t.shows("shop/web"))
     assert(detail(t.state, t.state.pods[1]).contains("2m ago  ⚠ BackOff (x4): restarting"))
     assert(t.enter("Filter by name, namespace or status", "API"))
-    assert(t.shows("1 of 2 pods, all well"))
+    assert(t.shows("2 pods, all well, 1 shown"))
     t.tell(Pods(kube.Deleted(a_pod("web", "running", 0))))
     assert(t.shows("This pod is gone."))
 }
@@ -460,5 +460,5 @@ test "a failed watch says why" {
     t.tell(PodsTrouble("connection refused"))
     assert(t.shows("Trying again: connection refused"))
     t.tell(Pods(kube.Listed([])))
-    assert(t.shows("0 of 0 pods, all well"))
+    assert(t.shows("0 pods, all well"))
 }
