@@ -84,6 +84,34 @@ test "minimum and maximum are refined types, checked as they are read" {
     assert_eq(p + 1, 8081)
 }
 
+test "a pattern is a refined type, which matches where the schema's does" {
+    let ok: Result[crontab.CronTabSpec, Str] = json.decode(`{"cronSpec": "*/5 * * * *", "image": "x"}`)
+    assert(ok.is_ok())
+    let bad: Result[crontab.CronTabSpec, Str] = json.decode(`{"cronSpec": "hourly", "image": "x"}`)
+    assert_eq(bad.err(), Some("`cronSpec`: expected a string that matches `^(\\d+|\\*)(/\\d+)?(\\s+(\\d+|\\*)(/\\d+)?)\{4\}$`"))
+    let t: pets.Tag = "v12"
+    assert_eq(t.len(), 3)
+    assert(pets.Tag.from("xv12").is_err())
+    assert(pets.Short.from("abc").is_ok())
+    assert(pets.Short.from("ab1").is_err())
+    assert(pets.Short.from("abcdefghi").is_err())
+    assert(pets.Plan.from("free").is_ok() && pets.Plan.from("pro-team").is_ok())
+    assert(pets.Plan.from("freed").is_err())
+    // open at both ends, at the end, at the start
+    assert(pets.Slug.from("--ab1\n--").is_ok())
+    assert(pets.Slug.from("a1").is_err())
+    assert(pets.Prefixed.from("acme/é").is_ok())
+    assert(pets.Prefixed.from("x/acme/").is_err())
+    assert(pets.Suffixed.from("a.json").is_ok() && pets.Suffixed.from("a.yaml").is_ok())
+    assert(pets.Suffixed.from("a.json.gz").is_err())
+    assert(pets.Loose.from("axx").is_ok() && pets.Loose.from("xxb").is_ok())
+    assert(pets.Loose.from("xax").is_err())
+    assert(pets.Priced.from("US$5").is_ok())
+    assert(pets.Folded.from("YES").is_ok())
+    assert(pets.Folded.from("yes!").is_err())
+    assert(pets.Quoted.from("`\"a\"").is_ok())
+}
+
 test "a client's parameters are typed as properties are" {
     assert(shop.Limit.from(101).is_err())
     let id: shop.ItemId = 7

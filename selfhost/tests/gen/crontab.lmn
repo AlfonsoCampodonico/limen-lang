@@ -25,8 +25,7 @@ pub fn path(self: CronTab) -> Str {
 
 pub struct CronTabSpec {
     // When to run, in cron's syntax.
-    // Pattern: ^(\d+|\*)(/\d+)?(\s+(\d+|\*)(/\d+)?){4}$
-    pub cron_spec: Str @key("cronSpec"),
+    pub cron_spec: CronTabSpecCronSpec @key("cronSpec"),
     pub image: Str,
     // Default: 1.
     pub replicas: Option[CronTabSpecReplicas],
@@ -41,9 +40,11 @@ pub struct CronTabSpec {
     pub timeout: Option[CronTabSpecTimeout],
 }
 
-pub fn cron_tab_spec(cron_spec: Str, image: Str, replicas: Option[CronTabSpecReplicas] = None, concurrency_policy: Option[Str] = None, max_surge: Option[k8s.IntOrString] = None, labels: Option[Map[Str, Str]] = None, env: Option[List[CronTabSpecEnvItem]] = None, config: Option[json.Value] = None, timeout: Option[CronTabSpecTimeout] = None) -> CronTabSpec {
+pub fn cron_tab_spec(cron_spec: CronTabSpecCronSpec, image: Str, replicas: Option[CronTabSpecReplicas] = None, concurrency_policy: Option[Str] = None, max_surge: Option[k8s.IntOrString] = None, labels: Option[Map[Str, Str]] = None, env: Option[List[CronTabSpecEnvItem]] = None, config: Option[json.Value] = None, timeout: Option[CronTabSpecTimeout] = None) -> CronTabSpec {
     CronTabSpec { cron_spec, image, replicas, concurrency_policy, max_surge, labels, env, config, timeout }
 }
+
+pub type CronTabSpecCronSpec = Str where matches `^(\d+|\*)(/\d+)?(\s+(\d+|\*)(/\d+)?){4}$`
 
 pub type CronTabSpecReplicas = Int where 1..=10
 
