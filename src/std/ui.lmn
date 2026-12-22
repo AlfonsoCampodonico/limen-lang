@@ -374,6 +374,10 @@ pub fn run[S, M](ui: Ui, title: Str, first: S, inbox: Chan[M], view: fn(S) -> No
                     if id == -1 {
                         ready = true
                         None
+                    } else if id == -3 {
+                        // Enter in a field, which may be ahead of what the
+                        // window shows: the state has all that was typed
+                        entered(view(state))
                     } else {
                         // the view has the last word on what a widget holds
                         dirty = true
@@ -398,6 +402,19 @@ pub fn run[S, M](ui: Ui, title: Str, first: S, inbox: Chan[M], view: fn(S) -> No
         }
     }
     Ok(state)
+}
+
+// The message of the button Enter presses, if it can be used.
+fn entered[M](n: Node[M]) -> Option[M] {
+    for (x, on) in all(n, true) {
+        match x {
+            DefaultButton(_, m) if on => {
+                return Some(m)
+            },
+            _ => {},
+        }
+    }
+    None
 }
 
 fn flush(mut o: Out) {

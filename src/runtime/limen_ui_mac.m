@@ -66,6 +66,12 @@ static LimenWindow *ui_target;
   }
 }
 - (void)controlTextDidChange:(NSNotification *)n { [self did:0 text:((NSTextField *)n.object).stringValue.UTF8String]; }
+// Enter in a field while the button it presses shows as not for use: what
+// was just typed may change that, so the program says
+- (BOOL)control:(NSControl *)c textView:(NSTextView *)t doCommandBySelector:(SEL)s {
+  if (s == @selector(insertNewline:)) ui_event(-3, 0, 0, "");
+  return NO;
+}
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)t { return (NSInteger)self.rows.count; }
 - (NSView *)tableView:(NSTableView *)t viewForTableColumn:(NSTableColumn *)c row:(NSInteger)i {
   NSTableCellView *v = [t makeViewWithIdentifier:@"row" owner:nil];

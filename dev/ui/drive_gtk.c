@@ -1,9 +1,11 @@
 /* limen_ui_gtk.c with a hand that works its widgets (dev/ui/drive.sh).
-   UI_SCRIPT holds steps, "MS OP;...", MS from the start of the program. KIND
-   is a widget's letter in the backend and N counts those of a kind:
-     cKINDN press    tKINDN TEXT type    kKINDN tick    oKINDN I choose
-     wKINDN I pick a row    e Enter in the first field
-     p a picture, to UI_SHOT-0.png, UI_SHOT-1.png, ...    q the close button */
+   UI_SCRIPT holds steps, "MS OP;...", MS from the start of the program, or
+   later when the window is behind. KIND is a widget's letter in the backend
+   and N counts those of a kind:
+     cKINDN press    tKINDN TEXT type    xKINDN TEXT type and Enter at once
+     kKINDN tick    oKINDN I choose    wKINDN I pick a row
+     e Enter in the first field    p a picture, to UI_SHOT-0.png, UI_SHOT-1.png, ...
+     q the close button */
 #include "../../src/runtime/limen_ui_gtk.c"
 #include <fcntl.h>
 #include <stdio.h>
@@ -35,10 +37,11 @@ static gboolean act(gpointer data) {
   }
   switch (c[0]) {
     case 'c': g_signal_emit_by_name(u->inner, "clicked"); break;
-    case 't': {
+    case 'x': case 't': {
       int at = gtk_editable_get_position(GTK_EDITABLE(u->inner));
       gtk_editable_insert_text(GTK_EDITABLE(u->inner), text, -1, &at);
       gtk_editable_set_position(GTK_EDITABLE(u->inner), at);
+      if (c[0] == 'x') act("e");
       break;
     }
     case 'k': gtk_check_button_set_active(GTK_CHECK_BUTTON(u->inner), !gtk_check_button_get_active(GTK_CHECK_BUTTON(u->inner))); break;
@@ -50,16 +53,37 @@ static gboolean act(gpointer data) {
   }
   return G_SOURCE_REMOVE;
 }
+/* Each step comes its time after the one before, and once the window shows
+   what that one did (or after 5 s, should it change nothing), so a slow
+   machine works the same. */
+static char *left;
+static gint64 acted;
+static long before;
+static gboolean waits;
+static gboolean tick(gpointer d) {
+  (void)d;
+  gint64 now = g_get_monotonic_time();
+  if (!*left) return G_SOURCE_REMOVE;
+  char *op;
+  long ms = strtol(left, &op, 10);
+  if (now - acted < (ms - before) * 1000 || (waits && ui_acked <= acted && now - acted < 5000000)) return G_SOURCE_CONTINUE;
+  if (!ui_window || !ui_acked) return G_SOURCE_CONTINUE;
+  char *end = strchr(op, ';');
+  left = end ? end + 1 : op + strlen(op);
+  if (end) *end = 0;
+  before = ms;
+  waits = op[1] != 'p' && op[1] != 'q';
+  acted = g_get_monotonic_time();
+  act(op + 1);
+  return G_SOURCE_CONTINUE;
+}
 __attribute__((constructor)) static void drive(void) {
   char *s = getenv("UI_SCRIPT"), *shot_name = getenv("UI_SHOT"), f[4096];
   for (int i = 0; i < 8 && shot_name; i++) {
     snprintf(f, sizeof f, "%s-%d.png", shot_name, i);
     shots[i] = open(f, O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
   }
-  s = strdup(s ? s : "");
-  for (char *p = strtok(s, ";"); p; p = strtok(NULL, ";")) {
-    char *op;
-    long ms = strtol(p, &op, 10);
-    g_timeout_add((guint)ms, act, op + 1);
-  }
+  left = strdup(s ? s : "");
+  acted = g_get_monotonic_time();
+  g_timeout_add(10, tick, NULL);
 }

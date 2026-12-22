@@ -66,11 +66,11 @@ static void ui_did(Ui *u, int64_t value, const char *text) {
 static void on_click(GtkButton *b, gpointer u) { (void)b; ui_did(u, 0, ""); }
 static void on_type(GtkEditable *e, gpointer u) { ui_did(u, 0, gtk_editable_get_text(e)); }
 /* not through the button's own activation, which shows it pressed for a
-   quarter of a second first, while the user types on */
+   quarter of a second first, while the user types on; and whether it can be
+   used is the program's to say, since what was just typed may change that */
 static void on_enter(GtkEntry *e, gpointer d) {
   (void)e; (void)d;
-  Ui *u = g_hash_table_lookup(ui_all, GINT_TO_POINTER(ui_default));
-  if (u && gtk_widget_is_sensitive(u->outer)) ui_did(u, 0, "");
+  ui_event(-3, 0, 0, "");
 }
 static void on_check(GtkCheckButton *b, gpointer u) { ui_did(u, gtk_check_button_get_active(b), ""); }
 static void on_choice(GObject *d, GParamSpec *p, gpointer u) {
