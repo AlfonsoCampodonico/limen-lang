@@ -1,0 +1,52 @@
+// functions JavaScript passes
+struct Item {
+    name: Str,
+    price: Float,
+}
+
+type Percent = Int where 0..=100
+
+// `items` with the price `f` gives each
+@export
+fn priced(items: List[Item], f: fn(Item, Int) -> Float) -> List[Item] {
+    items.with_index().map(|q| Item { name: q.1.name, price: f(q.1, q.0) })
+}
+
+// One that waits for what `ask` promises, at most `ms`.
+@export
+fn first(clock: Clock, ms: Int, asks: List[Str], ask: fn(Str) -> Result[Str, Str]) -> Option[Result[Str, Str]] {
+    let r = group g until clock.after(ms) {
+        for a in asks {
+            g.go(|| ask(a))
+        }
+    }
+    r.find(|x| x.is_some()) ?? None
+}
+
+@export
+fn each(out: Stdout, n: Int, tell: fn(Percent)) {
+    for k in 0..<n {
+        let i = k + 1
+        out.print("step {i}")
+        tell(Percent.from(i * 100 / n) ?? 0)
+    }
+}
+
+// a panic in `f` is a value here
+@export
+fn caught(f: fn() -> Int) -> Str {
+    match catch(f) {
+        Ok(n) => "{n}",
+        Err(e) => "caught: {e}",
+    }
+}
+
+@export
+fn sorted(xs: List[Str], key: fn(Str) -> Int) -> List[Str] {
+    xs.sort_by(key)
+}
+
+@export
+fn plain(n: Int, f: fn(Int) -> Int) -> Int {
+    f(n) + 1
+}

@@ -2236,7 +2236,7 @@ pub fn build_kept(self: Builder, c_text: Str, libs: List[Str], exe: Str) -> Resu
 
 // The runtime's functions a program calls to make tasks or to wait.
 fn waiting(lib: Bool) -> List[Str] {
-    ["w_group_new", "w_chan_", "w_select", "w_shared_", "w_update_begin", "w_stop_requested", "w_signal_on", "w_spawn"] + (if lib { ["Cap_sleep(", "Cap_net_", "Cap_conn_"] } else { [] })
+    ["w_group_new", "w_chan_", "w_select", "w_shared_", "w_update_begin", "w_stop_requested", "w_signal_on", "w_spawn"] + (if lib { ["Cap_sleep(", "Cap_net_", "Cap_conn_", "w_js_ask("] } else { [] })
 }
 
 // The C functions `c_text` calls through `foreign`, or std's sql.
