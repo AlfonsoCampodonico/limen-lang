@@ -27,7 +27,7 @@ cd "$tmp"
 ( sleep 60; kill $$ 2>/dev/null ) &
 clock=$!
 sh "$root/dev/ui/drive.sh" "$limen" "$root/examples/todo_app.lmn" \
-  "3000 tf0 one;3500 e;4000 tf0 two;4500 e;5000 tf0 three;5500 e;6000 kk0;6500 cb1;7500 q" --grant fs=. || { echo "ui: the program failed"; exit 1; }
+  "3000 tf0 one;3500 e;4000 tf0 two;4500 e;5000 xf0 three;6000 kk0;6500 cb1;7500 q" --grant fs=. || { echo "ui: the program failed"; exit 1; }
 kill $clock 2>/dev/null || true
 got=$(cat todo.json)
 want='[{"text":"two","done":false},{"text":"three","done":false}]'
