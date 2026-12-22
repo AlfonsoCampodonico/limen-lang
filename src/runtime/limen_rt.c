@@ -350,6 +350,9 @@ W_RT void w_catch_init(WCatch *c) {
   c->objs.prev = c->objs.next = &c->objs;
   WCatch **slot = w_catch_slot();
   c->prev = slot ? *slot : NULL;
+#if defined(LIMEN_WASM) && !defined(LIMEN_WASM_NO_TASKS)
+  c->cl = w_cl_top;
+#endif
 }
 /* Normal exit: what the boundary allocated and still lives now belongs to
    the enclosing boundary, or to nobody. */
@@ -3376,6 +3379,14 @@ W_RT void w_catch_release(WCatch *c) {
   }
 }
 
+/* the signals `on` listens for */
+enum { W_ON_SIGS = 3 };
+static const char *const w_on_names[W_ON_SIGS] = { "SIGHUP", "SIGUSR1", "SIGUSR2" };
+static int w_signal_of(WStr *name, const char *where) {
+  for (int i = 0; i < W_ON_SIGS; i++)
+    if ((int64_t)strlen(w_on_names[i]) == name->len && memcmp(w_on_names[i], name->data, (size_t)name->len) == 0) return i;
+  w_panic_c("signals: `on` listens for SIGHUP, SIGUSR1 or SIGUSR2 (SIGTERM and SIGINT come through stop_requested)", where);
+}
 #ifndef LIMEN_WASM
 /* ---------- signals ----------
    `root.signals.stop_requested()`: a channel that closes at the first
@@ -3470,9 +3481,7 @@ W_RT WChan *w_stop_requested(size_t esz) {
    (SIGHUP ends it), and a signal the program was started ignoring (nohup)
    stays ignored. The handler writes the signal's number to a pipe; one
    thread reads it and hands a () to each channel for it. */
-enum { W_ON_SIGS = 3 };
 static const int w_on_sigs[W_ON_SIGS] = { SIGHUP, SIGUSR1, SIGUSR2 };
-static const char *const w_on_names[W_ON_SIGS] = { "SIGHUP", "SIGUSR1", "SIGUSR2" };
 static WChan **w_on_chs[W_ON_SIGS];
 static int64_t w_on_n[W_ON_SIGS], w_on_cap[W_ON_SIGS];
 static int w_on_installed[W_ON_SIGS];
@@ -3523,10 +3532,7 @@ static void *w_on_thread(void *arg) {
   }
 }
 W_RT WChan *w_signal_on(WStr *name, size_t esz, const char *where) {
-  int i = 0;
-  while (i < W_ON_SIGS && !((int64_t)strlen(w_on_names[i]) == name->len && memcmp(w_on_names[i], name->data, (size_t)name->len) == 0)) i++;
-  if (i == W_ON_SIGS)
-    w_panic_c("signals: `on` listens for SIGHUP, SIGUSR1 or SIGUSR2 (SIGTERM and SIGINT come through stop_requested)", where);
+  int i = w_signal_of(name, where);
   pthread_mutex_lock(&w_stop_mu);
   if (w_on_pipe[0] < 0) {
     if (pipe(w_on_pipe) != 0) {
@@ -3709,6 +3715,45 @@ W_RT int w_select(WSelOp *ops, int n, int has_default, const char *where) {
   if (ops[i].send && !ops[i].ok) { w_sel_drop_sends(ops, n); w_panic_c("send on a closed channel", where); }
   return i;
 }
+/* "host:port", host of [A-Za-z0-9.-], port 0..65535 (same rules as the
+   interpreter); or "[ipv6]:port", the host kept with its brackets. */
+W_RT int w_parse_addr(WStr *a, char *host, size_t hn, int *port) {
+  if (a->len > 0 && a->data[0] == '[') {
+    int64_t close = -1;
+    for (int64_t i = 1; i < a->len; i++) if (a->data[i] == ']') { close = i; break; }
+    if (close < 2 || close + 2 >= a->len || a->data[close + 1] != ':' || (size_t)close + 2 > hn || a->len - close - 2 > 5) return 0;
+    char inner[64];
+    if (close - 1 >= (int64_t)sizeof inner) return 0;
+    memcpy(inner, a->data + 1, (size_t)(close - 1)); inner[close - 1] = 0;
+    struct in6_addr probe;
+    if (inet_pton(AF_INET6, inner, &probe) != 1) return 0;
+    int p = 0;
+    for (int64_t i = close + 2; i < a->len; i++) {
+      if (a->data[i] < '0' || a->data[i] > '9') return 0;
+      p = p * 10 + (a->data[i] - '0');
+    }
+    if (p > 65535) return 0;
+    memcpy(host, a->data, (size_t)close + 1); host[close + 1] = 0; lower_ascii(host);
+    *port = p;
+    return 1;
+  }
+  int64_t colon = -1;
+  for (int64_t i = 0; i < a->len; i++) if (a->data[i] == ':') { if (colon >= 0) return 0; colon = i; }
+  if (colon <= 0 || colon >= a->len - 1 || a->len - colon - 1 > 5 || (size_t)colon >= hn) return 0;
+  for (int64_t i = 0; i < colon; i++) {
+    char ch = a->data[i];
+    if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '-')) return 0;
+  }
+  int p = 0;
+  for (int64_t i = colon + 1; i < a->len; i++) {
+    if (a->data[i] < '0' || a->data[i] > '9') return 0;
+    p = p * 10 + (a->data[i] - '0');
+  }
+  if (p > 65535) return 0;
+  memcpy(host, a->data, (size_t)colon); host[colon] = 0; lower_ascii(host);
+  *port = p;
+  return 1;
+}
 #ifndef LIMEN_WASM /* the poller, sockets, TLS and waiting for stdin: the WebAssembly build has its own (end of this file) */
 int w_poll_fd = -1;
 pthread_once_t w_poll_once = PTHREAD_ONCE_INIT;
@@ -3881,45 +3926,6 @@ W_RT void w_nonblock(int fd) {
 #endif
 }
 
-/* "host:port", host of [A-Za-z0-9.-], port 0..65535 (same rules as the
-   interpreter); or "[ipv6]:port", the host kept with its brackets. */
-W_RT int w_parse_addr(WStr *a, char *host, size_t hn, int *port) {
-  if (a->len > 0 && a->data[0] == '[') {
-    int64_t close = -1;
-    for (int64_t i = 1; i < a->len; i++) if (a->data[i] == ']') { close = i; break; }
-    if (close < 2 || close + 2 >= a->len || a->data[close + 1] != ':' || (size_t)close + 2 > hn || a->len - close - 2 > 5) return 0;
-    char inner[64];
-    if (close - 1 >= (int64_t)sizeof inner) return 0;
-    memcpy(inner, a->data + 1, (size_t)(close - 1)); inner[close - 1] = 0;
-    struct in6_addr probe;
-    if (inet_pton(AF_INET6, inner, &probe) != 1) return 0;
-    int p = 0;
-    for (int64_t i = close + 2; i < a->len; i++) {
-      if (a->data[i] < '0' || a->data[i] > '9') return 0;
-      p = p * 10 + (a->data[i] - '0');
-    }
-    if (p > 65535) return 0;
-    memcpy(host, a->data, (size_t)close + 1); host[close + 1] = 0; lower_ascii(host);
-    *port = p;
-    return 1;
-  }
-  int64_t colon = -1;
-  for (int64_t i = 0; i < a->len; i++) if (a->data[i] == ':') { if (colon >= 0) return 0; colon = i; }
-  if (colon <= 0 || colon >= a->len - 1 || a->len - colon - 1 > 5 || (size_t)colon >= hn) return 0;
-  for (int64_t i = 0; i < colon; i++) {
-    char ch = a->data[i];
-    if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '-')) return 0;
-  }
-  int p = 0;
-  for (int64_t i = colon + 1; i < a->len; i++) {
-    if (a->data[i] < '0' || a->data[i] > '9') return 0;
-    p = p * 10 + (a->data[i] - '0');
-  }
-  if (p > 65535) return 0;
-  memcpy(host, a->data, (size_t)colon); host[colon] = 0; lower_ascii(host);
-  *port = p;
-  return 1;
-}
 W_RT int w_resolve(const char *h, struct in_addr *out) {
   if (strcmp(h, "localhost") == 0) { out->s_addr = htonl(INADDR_LOOPBACK); return 1; }
   if (inet_pton(AF_INET, h, out) == 1) return 1;
@@ -4877,7 +4883,7 @@ W_RT WStr *w_block_str(WBlock *b) {
   if (slot && *slot) w_hdr_link(&(*slot)->objs, (WHdr *)s - 1);
   return s;
 }
-#ifndef LIMEN_WASM /* the blocking-call pool and SQL statements: the WebAssembly build has its own (end of this file) */
+#ifndef LIMEN_WASM /* the blocking-call pool: the WebAssembly build has its own (end of this file) */
 W_RT void *w_bl_thread(void *arg) {
   (void)arg;
   pthread_mutex_lock(&w_bl_mu);
@@ -4993,6 +4999,7 @@ W_RT void w_block_wait(WBlock *b) {
   }
   b->pooled = 0;
 }
+#endif /* !LIMEN_WASM */
 /* ---------- SQL statements ----------
    The std sql module runs each statement as one blocking call
    (limen_sql_run): w_sql_core (limen_sql.h) on the pool, with the SQLite
@@ -5032,7 +5039,6 @@ W_RT WStr *w_sql_open(const void *const *api, WStr *root, WStr *name, int64_t fl
   free(o.p);
   return s;
 }
-#endif /* !LIMEN_WASM */
 /* The int64 or double at byte `at` of Bytes (the machine's order), and a
    Float's bits: for the sql module's results and parameters. */
 W_RT int64_t w_bytes_int(WStr *b, int64_t at, const char *where) {
@@ -5895,13 +5901,20 @@ __attribute__((noinline)) W_RT WCatch **w_catch_slot(void) {
 }
 W_RT void w_mark_unwinding(void) { w_self()->current->unwinding = 1; }
 
-/* A panic or a cancellation leaves for c: an update between here and there
-   (it began under c or a boundary around it) lets go of its Shared. */
+/* A panic or a cancellation leaves for c. An update between here and there
+   (it began under c or a boundary around it) lets go of its Shared, and what
+   the frames own is dropped. Without tasks only the first is done: what the
+   frames made is then on the boundary's list. */
+#ifndef LIMEN_WASM_NO_TASKS
+WCl *w_cl_top;
+#endif
 W_RT void w_wasm_abandon(WCatch *c) {
   WWorker *w = w_self();
   WFiber *f = w ? w->current : NULL;
-  if (!f || !f->in_update || f->upd_catch != c) return;
-  w_update_end(&f->upd);
+  if (f && f->in_update && f->upd_catch == c) w_update_end(&f->upd);
+#ifndef LIMEN_WASM_NO_TASKS
+  while (w_cl_top != c->cl) w_cl_run(w_cl_top);
+#endif
 }
 
 /* ---- the fibers' stacks ---- */
@@ -5965,6 +5978,8 @@ __attribute__((noinline)) static int w_wasm_resume(WFiber *f) {
   char *sp = w_wasm_sp();
   w_wasm_sp_min = f->map ? f->map + W_WASM_ROOM : NULL;
   w_wasm_sp_set((char *)f->sp);
+  WCl *cl = w_cl_top;
+  w_cl_top = f->cl;
   if (f->saved.end) { w_asy_state = 2; w_asy_start_rewind(&f->saved); }
   f->entry(f->arg);
   int ended = w_asy_state != 1;
@@ -5972,6 +5987,8 @@ __attribute__((noinline)) static int w_wasm_resume(WFiber *f) {
     w_asy_stop_unwind();
     w_asy_state = 0;
   }
+  f->cl = w_cl_top;
+  w_cl_top = cl;
   w_wasm_sp_set(sp);
   w_wasm_sp_min = NULL;
   if (!ended) {
@@ -6116,7 +6133,7 @@ W_RT void w_prof_start(const char *const *names, int64_t *calls, int64_t *sample
 
 /* No signal comes to a WebAssembly program: channels nothing sends on. */
 W_RT WChan *w_stop_requested(size_t esz) { return w_chan_new(0, esz, NULL, NULL, "stop_requested"); }
-W_RT WChan *w_signal_on(WStr *name, size_t esz, const char *where) { (void)name; return w_chan_new(1, esz, NULL, NULL, where); }
+W_RT WChan *w_signal_on(WStr *name, size_t esz, const char *where) { (void)w_signal_of(name, where); return w_chan_new(1, esz, NULL, NULL, where); }
 
 /* stdin: one reader, so no lock, and a read that blocks */
 char *w_in_buf;
@@ -6145,17 +6162,54 @@ W_RT WStr *w_crypto(int64_t op, WStr *a, WStr *b, WStr *c, WStr *d) {
 }
 
 /* sockets and TLS */
-W_WASM_REFUSE(WIo, Cap_listen_on, (WCap *l, WStr *addr))
-W_WASM_REFUSE(WIo, Cap_listen_on_tls, (WCap *l, WStr *addr, WStr *cert, WStr *key))
+/* What a capability refuses is refused as it is everywhere, with Denied; what
+   it grants, WebAssembly has nothing to do with: Failed. */
+static WIo w_wasm_addr(WCap *c, WStr *addr, bool udp, const char *what) {
+  char h[256], m[400]; int port;
+  if (w_revoked(c)) { snprintf(m, sizeof m, "%s: revoked", what); return io_err(1, m); }
+  if (!w_parse_addr(addr, h, sizeof h, &port)) return io_err(2, "address must be HOST:PORT");
+  if (!(udp ? net_permits_udp(c, h, port) : net_permits(c, h, port))) {
+    snprintf(m, sizeof m, "%s: %s:%d%s is not granted", what, h, port, udp ? "/udp" : "");
+    return io_err(1, m);
+  }
+  snprintf(m, sizeof m, "%s: there are no sockets in WebAssembly", what);
+  return io_err(2, m);
+}
+W_RT WIo Cap_listen_on(WCap *l, WStr *addr) { return w_wasm_addr(l, addr, false, "listen"); }
+W_RT WIo Cap_listen_on_tls(WCap *l, WStr *addr, WStr *cert, WStr *key) { (void)cert; (void)key; return w_wasm_addr(l, addr, false, "listen"); }
+W_RT WIo Cap_listen_udp(WCap *l, WStr *addr) { return w_wasm_addr(l, addr, true, "listen"); }
+W_RT WIo Cap_net_connect(WCap *n, WStr *addr) { return w_wasm_addr(n, addr, false, "net"); }
+W_RT WIo Cap_net_connect_tls(WCap *n, WStr *addr) { return w_wasm_addr(n, addr, false, "net"); }
+W_RT WIo w_net_connect_tls(WCap *n, WStr *addr, int offer) { (void)offer; return w_wasm_addr(n, addr, false, "net"); }
+W_RT WIo Cap_net_udp(WCap *n, WStr *addr) { return w_wasm_addr(n, addr, true, "net"); }
+static WIo w_wasm_no_tls(WCap *n) { return w_revoked(n) ? io_err(1, "net: revoked") : io_err(2, "tls: there are no sockets in WebAssembly"); }
+W_RT WIo Cap_net_trusting(WCap *n, WStr *pem) { (void)pem; return w_wasm_no_tls(n); }
+W_RT WIo Cap_net_presenting(WCap *n, WStr *cert, WStr *key) { (void)cert; (void)key; return w_wasm_no_tls(n); }
+W_RT WIo Cap_net_offering(WCap *n, L_Str *protos) { (void)protos; return w_wasm_no_tls(n); }
+W_RT void *w_tls_client_dup(void *v) { return v; }
+W_RT void w_tls_client_drop(void *v) { (void)v; }
+static WIo w_wasm_exec(WCap *x, WStr *prog_s, L_Str *args) {
+  if (w_revoked(x)) return io_err(1, "exec: revoked");
+  if (memchr(prog_s->data, 0, (size_t)prog_s->len)) return io_err(2, "exec: the program name contains a NUL byte");
+  for (int64_t i = 0; i < args->len; i++)
+    if (memchr(args->data[i]->data, 0, (size_t)args->data[i]->len)) return io_err(2, "exec: an argument contains a NUL byte");
+  char *prog = w_strndup(prog_s->data, (size_t)prog_s->len);
+  char **argv = (char **)w_raw(sizeof(char *) * (size_t)(args->len + 1));
+  for (int64_t i = 0; i < args->len; i++) argv[i] = w_strndup(args->data[i]->data, (size_t)args->data[i]->len);
+  argv[args->len] = NULL;
+  WBuf b; buf_init(&b);
+  int kind = 1;
+  buf_puts(&b, "exec: `"); buf_puts(&b, prog);
+  if (exec_permits(x, prog, argv, args->len)) { kind = 2; buf_puts(&b, "`: WebAssembly runs no other programs"); }
+  else buf_puts(&b, exec_permits(x, prog, NULL, -1) ? "` is not granted with these arguments" : "` is not granted");
+  for (int64_t i = 0; i < args->len; i++) free(argv[i]);
+  free(argv); free(prog);
+  WIo r = { kind, NULL, buf_take(&b), NULL };
+  return r;
+}
+W_RT WIo Cap_exec_run(WCap *x, WStr *prog_s, L_Str *args) { return w_wasm_exec(x, prog_s, args); }
+W_RT WIo Cap_exec_replace(WCap *x, WStr *prog_s, L_Str *args) { return w_wasm_exec(x, prog_s, args); }
 W_WASM_REFUSE(WIo, Cap_accept, (WCap *l))
-W_WASM_REFUSE(WIo, Cap_net_connect, (WCap *n, WStr *addr))
-W_WASM_REFUSE(WIo, Cap_net_connect_tls, (WCap *n, WStr *addr))
-W_WASM_REFUSE(WIo, Cap_net_trusting, (WCap *n, WStr *pem))
-W_WASM_REFUSE(WIo, Cap_net_presenting, (WCap *n, WStr *cert, WStr *key))
-W_WASM_REFUSE(WIo, Cap_net_offering, (WCap *n, L_Str *protos))
-W_WASM_REFUSE(WIo, w_net_connect_tls, (WCap *n, WStr *addr, int offer))
-W_WASM_REFUSE(WIo, Cap_net_udp, (WCap *n, WStr *addr))
-W_WASM_REFUSE(WIo, Cap_listen_udp, (WCap *l, WStr *addr))
 W_WASM_REFUSE(WIo, Cap_udp_recv, (WCap *c))
 W_WASM_REFUSE(WIo, Cap_udp_recv_within, (WCap *c, WCap *clock, int64_t ms))
 W_WASM_REFUSE(WIo, Cap_udp_recv_from, (WCap *c))
@@ -6174,12 +6228,6 @@ W_WASM_REFUSE(WIo, Cap_conn_write_until, (WCap *c, WStr *s, int64_t at, int64_t 
 W_WASM_REFUSE(void, Cap_sock_close, (WCap *c))
 W_WASM_REFUSE(void, w_sock_release_fd, (int fd))
 W_WASM_REFUSE(void, w_tls_release, (WCap *c))
-W_WASM_REFUSE(void *, w_tls_client_dup, (void *v))
-W_WASM_REFUSE(void, w_tls_client_drop, (void *v))
-/* programs, blocking C calls, SQL */
-W_WASM_REFUSE(WIo, Cap_exec_run, (WCap *x, WStr *prog_s, L_Str *args))
-W_WASM_REFUSE(WIo, Cap_exec_replace, (WCap *x, WStr *prog_s, L_Str *args))
-W_WASM_REFUSE(void, w_block_wait, (WBlock *b))
-W_WASM_REFUSE(WStr *, w_sql_run, (const void *const *api, int64_t db, WStr *text, WStr *params, int64_t mode))
-W_WASM_REFUSE(WStr *, w_sql_open, (const void *const *api, WStr *root, WStr *name, int64_t flags))
+/* a C call that blocks blocks the program: there is one thread */
+W_RT void w_block_wait(WBlock *b) { b->run(b); b->pooled = 0; }
 #endif /* LIMEN_WASM */

@@ -36,8 +36,9 @@ pub fn tls_marker() -> Str {
 }
 
 // Follows the runtime in a program where no task can be cancelled.
+// WebAssembly keeps the checks: they are also what sees a stack overflow.
 pub fn no_checkpoints() -> Str {
-    "/* no group here has a deadline, so no task is ever cancelled */\n#undef W_CHECK\n#define W_CHECK() do \{ } while (0)"
+    "/* no group here has a deadline, so no task is ever cancelled */\n#ifndef LIMEN_WASM\n#undef W_CHECK\n#define W_CHECK() do \{ } while (0)\n#undef W_CHECK_FAR\n#define W_CHECK_FAR(n) do \{ } while (0)\n#endif"
 }
 
 // A `dyn` vtable to define: its key, the boxed type, its methods.
@@ -2458,7 +2459,7 @@ fn cell_decl(mut self: Cg, ind: Str, v: ir.Var, on: Bool) {
     self.line(ind, "uint8_t{self.vol(v)} {var(v)}_o = {if on { 1 } else { 0 }};")
     let n = self.cname(v.ty)
     let x = var(v)
-    self.line(ind, "WCl {x}_cl __attribute__((cleanup(w_cl_run))) = \{ (void*)&{x}, (uint8_t*)&{x}_o, w_dp_{n} };")
+    self.line(ind, "W_CL({x}, w_dp_{n});")
 }
 
 fn set_owned(mut self: Cg, ind: Str, v: ir.Var, on: Bool) {
@@ -2945,7 +2946,7 @@ fn stmt(mut self: Cg, ind: Str, s: ir.Stmt) {
                         if owns_memory(sl.ty) {
                             self.add_cell_ty(sl.ty)
                             let n = self.cname(sl.ty)
-                            self.line(ind, "  WCl {k}_cl __attribute__((cleanup(w_cl_run))) = \{ (void*)&{k}, (uint8_t*)&{k}_o, w_dp_{n} };")
+                            self.line(ind, "  W_CL({k}, w_dp_{n});")
                         }
                     }
                     self.stmt(ind + "  ", s)
@@ -3276,7 +3277,7 @@ fn plain_loop(mut self: Cg, ind: Str, idx: Int, body: List[ir.Stmt]) {
             let xa = self.atom(f.x)
             self.line(ind, "        for (int64_t k_ = 0; k_ < m_; k_++) d_[k_] = {xa};")
             self.line(ind, "        {var(f.v)}->len += m_; {var(f.i)} += m_; o_ += m_;")
-            self.line(ind, "        W_CHECK();")
+            self.line(ind, "        W_CHECK_FAR(m_);")
             self.line(ind, "      }")
             self.line(ind, "    }")
             self.line(ind, "  } else \{")

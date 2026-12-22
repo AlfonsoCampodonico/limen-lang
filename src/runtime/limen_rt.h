@@ -87,13 +87,24 @@ typedef struct WCatch {
   int unwinding;                   /* a panic is unwinding to this boundary */
   int cancel;                      /* it is the task's cancellation, not a panic (msg is NULL) */
   struct _Unwind_Exception uexc;   /* in the boundary's frame, which unwinding does not touch */
+  void *cl;                        /* WebAssembly: the innermost WCl when the boundary was set up */
 } WCatch;
 
 /* An owned local: its value, whether it still owns it, and how to drop it.
-   Generated code gives every local that owns memory one of these with
-   __attribute__((cleanup)), so unwinding after a panic drops it. */
+   Generated code gives every local that owns memory one of these (W_CL)
+   with __attribute__((cleanup)), so unwinding after a panic drops it.
+   Nothing unwinds WebAssembly's stack for C, so a build that has tasks for
+   it links them together, and w_wasm_unwind runs those above a boundary. */
+#if defined(LIMEN_WASM) && !defined(LIMEN_WASM_NO_TASKS)
+typedef struct WCl { void *v; uint8_t *o; void (*d)(void *); struct WCl *up; } WCl;
+extern WCl *w_cl_top;
+static inline void w_cl_run(WCl *c) { w_cl_top = c->up; if (*c->o) { *c->o = 0; c->d(c->v); } }
+#define W_CL(x, drop) WCl x##_cl __attribute__((cleanup(w_cl_run))) = { (void *)&x, (uint8_t *)&x##_o, drop, w_cl_top }; w_cl_top = &x##_cl
+#else
 typedef struct { void *v; uint8_t *o; void (*d)(void *); } WCl;
 static inline void w_cl_run(WCl *c) { if (*c->o) { *c->o = 0; c->d(c->v); } }
+#define W_CL(x, drop) WCl x##_cl __attribute__((cleanup(w_cl_run))) = { (void *)&x, (uint8_t *)&x##_o, drop }
+#endif
 W_RT WCatch **w_catch_slot(void);  /* the current fiber's innermost boundary, or NULL outside fibers */
 W_RT void w_mark_unwinding(void);  /* the current fiber's cancellation is unwinding it */
 W_RT void w_update_waits(void);  /* a wait refused in update's function: panic */
@@ -584,14 +595,15 @@ static inline void w_raw_drop(void *p) { free(*(void **)p); }
 #define LIMEN_LIST_SORT(L, T, P)                                                               \
   static inline L *L##_sort(L *l) {                                                           \
     int64_t n = l->len;                                                                       \
-    T *a __attribute__((cleanup(w_raw_drop))) = (T *)w_raw(sizeof(T) * (size_t)(n ? n : 1));  \
-    T *b __attribute__((cleanup(w_raw_drop))) = (T *)w_raw(sizeof(T) * (size_t)(n ? n : 1));  \
+    uint8_t a_o = 1, b_o = 1;                                                                 \
+    T *a = (T *)w_raw(sizeof(T) * (size_t)(n ? n : 1)); W_CL(a, w_raw_drop);                  \
+    T *b = (T *)w_raw(sizeof(T) * (size_t)(n ? n : 1)); W_CL(b, w_raw_drop);                  \
     if (n) memcpy(a, l->data, sizeof(T) * (size_t)n);                                         \
     for (int64_t w = 1; w < n; w *= 2) {                                                      \
-      W_CHECK();                                                                              \
+      W_CHECK_FAR(n);                                                                         \
       int64_t merges = 0;                                                                     \
       for (int64_t lo = 0; lo < n; lo += 2 * w) {                                             \
-        if ((++merges & 4095) == 0) W_CHECK();                                                \
+        if ((++merges & 4095) == 0) W_CHECK_FAR(4096);                                        \
         int64_t mid = lo + w < n ? lo + w : n, hi = lo + 2 * w < n ? lo + 2 * w : n;          \
         int64_t i = lo, j = mid, k = lo;                                                      \
         /* a branch, not a select: a select makes each step wait for the     \
@@ -1154,6 +1166,7 @@ struct WFiber {
   int poolable;                         /* its stack is the default size: it can go back to a worker's pool */
   struct WCap *cb_foreign;              /* in a foreign call: its Foreign, for callbacks that take one */
 #ifdef LIMEN_WASM
+  WCl *cl;                              /* its innermost WCl while it is switched out */
   struct { char *cur, *end; } saved;    /* what a switched-out fiber keeps of its wasm frames (w_wasm_resume) */
   char *save; size_t save_cap;
   void *upd; WCatch *upd_catch;         /* the Shared whose update runs, and the boundary around it (w_wasm_abandon) */
@@ -1348,6 +1361,8 @@ extern int64_t w_stopping;
 __attribute__((noinline, cold)) W_RT void w_checkpoint(void);
 #ifndef LIMEN_WASM
 #define W_CHECK() do { if (__builtin_expect(__atomic_load_n(&w_stopping, __ATOMIC_RELAXED) != 0, 0)) w_checkpoint(); } while (0)
+/* a check in a loop of the runtime's, after about n steps of a loop */
+#define W_CHECK_FAR(n) W_CHECK()
 #else
 /* WebAssembly has one thread and no guard pages. A task that computes for
    long would hold up the deadlines, so now and then the check rings the
@@ -1364,8 +1379,10 @@ __attribute__((noinline, cold)) W_RT void w_wasm_tick(void);
     if (__builtin_expect(w_stopping != 0, 0)) w_checkpoint(); \
     if (__builtin_expect(w_wasm_sp() < w_wasm_sp_min, 0)) w_wasm_stack_over(); \
   } while (0)
+#define W_CHECK_FAR(n) do { int64_t far_ = (n); w_wasm_ticks -= far_ < w_wasm_ticks ? (int32_t)far_ : w_wasm_ticks; W_CHECK(); } while (0)
 #else   /* no groups to cancel and only main's stack, which traps at its end */
 #define W_CHECK() do { } while (0)
+#define W_CHECK_FAR(n) do { } while (0)
 #endif
 #endif
 LIMEN_LIST_SORT(L_Int, int64_t, Int)
