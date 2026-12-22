@@ -501,8 +501,8 @@ decided, and built, before it, though none breaks a program written today:
   parameter and `html"<p>{name}</p>"` escapes `name` (the new `html`
   module). The `sql` functions take only a `sql.Query`, from a tagged
   string or from `sql.raw(text, params)` for SQL built at run time, so
-  injection cannot be written by accident. Not yet: the same for
-  `postgres`, which still takes the text and its parameters.
+  injection cannot be written by accident. `postgres` does the same with
+  `postgres"..."` and `postgres.raw`.
 
 ## Less to write, and what a service needs
 

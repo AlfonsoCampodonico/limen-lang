@@ -1,0 +1,7 @@
+use postgres
+
+fn f(db: postgres.Db, name: Str) {
+    let r = db.exec("DELETE FROM t WHERE name = '{name}'")
+}
+
+fn main() {}
