@@ -79,6 +79,9 @@ pub enum Node[M] {
     Disabled(Node[M]),
     // the window's menus, and what it shows: around the whole view only
     Menus(List[Menu[M]], Node[M]),
+    // a picture, a PNG or JPEG file's bytes, no larger than it is, and what
+    // it shows in words, for a screen reader or when it cannot be read
+    Image(Bytes, Str),
     ..
 }
 
@@ -115,12 +118,13 @@ struct Face {
     hint: Str,
     value: Int,
     items: List[Str],
+    data: Bytes,
     grow: Bool,
     off: Bool,
 }
 
 fn plain(kind: Str) -> Face {
-    Face { kind: kind, text: "", hint: "", value: 0, items: [], grow: false, off: false }
+    Face { kind: kind, text: "", hint: "", value: 0, items: [], data: bytes([]), grow: false, off: false }
 }
 
 fn face[M](n: Node[M]) -> Face {
@@ -141,6 +145,7 @@ fn face[M](n: Node[M]) -> Face {
         Grow(x) => { face(x) with grow: true },
         Disabled(x) => { face(x) with off: true },
         Menus(_, x) => face(x),
+        Image(data, s) => { plain("i") with text: s, data: data },
     }
 }
 
@@ -240,6 +245,9 @@ fn dress(mut o: Out, id: Int, a: Face, b: Face) {
         } else {
             op(mut o, ["T", "{id}", "{seq}", b.text])
         }
+    }
+    if a.data != b.data {
+        op(mut o, ["P", "{id}", b.data.to_str()])
     }
     if a.hint != b.hint {
         op(mut o, ["H", "{id}", b.hint])

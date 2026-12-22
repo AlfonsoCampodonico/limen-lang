@@ -4301,6 +4301,7 @@ fn main(root: Root) -> Result[(), IoError] {
 | `Choice(texts, chosen, fn(Int) -> M)` | one of several, by index |
 | `Progress(x)` | a bar, from 0.0 to 1.0 |
 | `Rows(texts, chosen, fn(Int) -> M)` | lines to pick one from; `chosen` is an `Option[Int]`. Only the lines in sight have widgets, so there can be many thousands |
+| `Image(data, text)` | a picture: `data` is a PNG or JPEG file's bytes, from `embed_bytes`, `Fs.read_bytes` or a request. It is as large as it is in pixels, or smaller, in its shape, where there is less room. `text` says what it shows, for screen readers, and stands in its place when `data` is not a picture. Other formats may work on one platform and not on the other |
 | `Grow(node)` | the node, taking the space its column or row has left; several share it |
 | `Disabled(node)` | the node, shown but not for use |
 
@@ -4446,7 +4447,7 @@ A change that needs any of these waits for 2.0.
 The core language is close to complete; what is missing is mostly around it.
 
 - Platforms: no Windows (fibers, the poller and the sandbox are macOS and Linux only); `limen build --target` makes programs for Linux and for macOS on Apple silicon, not for Intel Macs, and WebAssembly (section 17), without C libraries but SQLite, sockets or more than one thread; `limen test` and `limen run` are for this machine only.
-- Desktop windows (`ui`, section 19) are experimental: no dialogs for folders, images, drawing, clipboard or second window, and on Linux no X11 or screen readers.
+- Desktop windows (`ui`, section 19) are experimental: no dialogs for folders, drawing, clipboard or second window, and on Linux no X11 or screen readers.
 - Standard library: no compatibility normal forms (NFKC, NFKD) or locale-specific case rules in `unicode`; no compression or connection balancing in `grpc`.
 - Tooling: `limen fmt --edition` waits for a second edition to move to.
 - Distribution: releases for macOS on Apple silicon (Homebrew) and Linux on x86-64 and arm64 (a signed apt repository, `.deb`s and tarballs).

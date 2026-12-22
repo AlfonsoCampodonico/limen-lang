@@ -1,4 +1,5 @@
 // Every widget of the std `ui` module, worked without a window.
+use base64
 use ui
 
 struct App {
@@ -36,12 +37,19 @@ fn view(a: App) -> ui.Node[Msg] {
             ui.Choice(["one", "two"], a.pick, |i| Pick(i)),
         ]),
         ui.Check("On", a.on, |b| On(b)),
+        ui.Image(dot(), "a dot"),
+        ui.Image("no picture".to_bytes(), "a broken picture"),
         ui.Progress(a.n.to_float() / 10.0),
         ui.Scroll(ui.Label("picked {a.pick}")),
         ui.Grow(ui.Rows(names, a.row, |i| Row(i))),
         ui.Text(a.log),
         ui.DefaultButton("Reset", Named("")),
     ]))
+}
+
+// a red pixel, as a PNG
+fn dot() -> Bytes {
+    base64.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==") ?? bytes([])
 }
 
 fn step(mut a: App, m: Msg) {
@@ -65,6 +73,7 @@ fn main(root: Root) {
 
 test "every widget" {
     let mut t = ui.start(App { n: 1, name: "", on: false, pick: 0, row: None, log: "" }, view, step)
+    assert(t.shows("a dot"))
     assert(t.click("Add 1"))
     assert(t.shows("Add 2"))
     assert(!t.click("Not now"))
