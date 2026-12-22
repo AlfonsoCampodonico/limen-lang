@@ -45,7 +45,13 @@ fn view(t: Todo) -> ui.Node[Msg] {
     }
     let add = ui.DefaultButton("Add", Add)
     let clear = ui.Button("Clear done", ClearDone)
-    ui.Column([
+    let none = left == t.items.len()
+    let sweep = ui.Item("Clear Done", "shift+D", ClearDone)
+    let menus = [
+        ui.Menu { title: "View", entries: ["All", "To Do", "Done"].with_index().map(|x| ui.Tick(x.1, "{x.0 + 1}", t.show == x.0, Show(x.0))) },
+        ui.Menu { title: "List", entries: [if none { ui.Off(sweep) } else { sweep }] },
+    ]
+    ui.Menus(menus, ui.Column([
         ui.Row([
             ui.Grow(ui.Field(t.draft, "What needs doing?", |s| Typed(s))),
             if t.draft.trim() == "" { ui.Disabled(add) } else { add },
@@ -54,9 +60,9 @@ fn view(t: Todo) -> ui.Node[Msg] {
         ui.Row([
             ui.Choice(["All", "To do", "Done"], t.show, |i| Show(i)),
             ui.Grow(ui.Label(if t.trouble != "" { t.trouble } else { "{left} to do" })),
-            if left == t.items.len() { ui.Disabled(clear) } else { clear },
+            if none { ui.Disabled(clear) } else { clear },
         ]),
-    ])
+    ]))
 }
 
 fn step(mut t: Todo, m: Msg) {
@@ -121,7 +127,8 @@ test "add, tick and clear" {
     assert(t.shows("2 to do"))
     assert(t.click("buy milk"))
     assert(t.shows("1 to do"))
-    assert(t.click("Clear done"))
+    assert(t.menu("Clear Done"))
+    assert(!t.menu("Clear Done"))
     assert_eq(t.state.items, [Item { text: "call Ana", done: false }])
 }
 
