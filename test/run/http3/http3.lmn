@@ -117,7 +117,7 @@ fn calls(c: http3.Client, clock: Clock, say: fn(Str)) -> Result[(), IoError] {
     say("exchange: {status} {out} {x.trailers().map(|h| "{h.name}={h.value}")}")
     x.end()
     // tasks stopped at any moment leave the connection usable
-    for i in 0..<100 {
+    for i in 0..<300 {
         let _ = group g until clock.after(i % 4) {
             g.go(|| outcome(c.get("/forever")))
             g.go(|| outcome(c.request("POST", "/up", [], bytes_of(1, 900))))

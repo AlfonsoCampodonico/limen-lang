@@ -1,0 +1,186 @@
+use quic
+
+// QUIC over a path of the test's own: a relay that carries no datagram above
+// a size, and after a while calls on the server from another port, as a NAT
+// does that forgot the connection. With `swap` it sends every second
+// datagram ahead of the one before it.
+fn relay(l: UdpListener, before: UdpConn, after: UdpConn, most: Int, move_at: Int, swap: Bool, stop: Chan[()]) {
+    let client: Chan[UdpPeer] = channel(1)
+    let now = atomic(0)
+    let _ = group g until stop.recv() {
+        g.go(|| {
+            // the answers, of the address in use
+            let Some(p) = client.recv() else {
+                return
+            }
+            let _ = group h {
+                for (u, i) in [(before, 0), (after, 1)] {
+                    h.go(|| {
+                        while let Ok(d) = u.recv() {
+                            if d.len() <= most && now.get() == i {
+                                let _ = p.send(d)
+                            }
+                        }
+                        0
+                    })
+                }
+            }
+        })
+        let mut count = 0
+        let mut held: List[Bytes] = []
+        while let Ok((d, p)) = l.recv() {
+            count = count + 1
+            if count == 1 {
+                client.send(p)
+            }
+            if count == move_at {
+                now.set(1)
+            }
+            if swap && held.is_empty() {
+                held = [d]
+                continue
+            }
+            for d in ([d] + held).filter(|d| d.len() <= most) {
+                let _ = if now.get() == 0 { before.send(d) } else { after.send(d) }
+            }
+            held = []
+        }
+    }
+}
+
+// Two-way streams are echoed; `seen` gets the client's addresses.
+fn echo(c: quic.Connection, seen: Shared[List[Str]]) {
+    let note = || {
+        let at = c.address()
+        let _ = seen.update(|xs| if xs.contains(at) { xs } else { xs + [at] })
+    }
+    let _ = group g {
+        while let Ok(s) = c.accept() {
+            g.go(|| {
+                defer s.release()
+                note()
+                while let Ok(Some(b)) = s.read() {
+                    if s.write(b).is_err() {
+                        break
+                    }
+                }
+                let _ = s.finish()
+                let _ = s.flush()
+                note()
+                0
+            })
+        }
+    }
+}
+
+fn whole(c: quic.Connection, n: Int) -> Result[Bool, IoError] {
+    let s = c.open()?
+    defer s.release()
+    let mut data = bytes_of(0, n)
+    for i in 0..<n {
+        data[i] = i * 7 & 255
+    }
+    let mut back = bytes([])
+    let _ = group g {
+        g.go(|| {
+            let _ = s.write(data)
+            let _ = s.finish()
+            0
+        })
+        while let Ok(Some(b)) = s.read() {
+            back.push_all(b)
+        }
+    }
+    Ok(back == data)
+}
+
+// Echo through a relay, and how many addresses the server saw.
+fn through(root: Root, most: Int, move_at: Int) -> Result[Str, IoError] {
+    let clock = root.clock
+    let e = quic.listen(root.listen, clock, root.rand, "127.0.0.1:0", root.fs.read("server.pem")?, root.fs.read("server-key.pem")?, ["echo"])?
+    let l = root.listen.udp("127.0.0.1:0")?
+    let (before, after) = (root.net.udp("127.0.0.1:{e.port()}")?, root.net.udp("127.0.0.1:{e.port()}")?)
+    let seen: Shared[List[Str]] = shared([])
+    let stop: Chan[()] = channel(0)
+    let mut out = ""
+    let _ = group g {
+        g.go(|| {
+            let _ = e.serve(|c| echo(c, seen))
+        })
+        g.go(|| relay(l, before, after, most, move_at, false, stop))
+        out = match quic.connect(root.net, clock, root.rand, "127.0.0.1:{l.port()}", ["echo"]) {
+            Ok(c) => {
+                let sizes = [1000000, 10, 300000]
+                let got = sizes.map(|n| whole(c, n))
+                c.close()
+                "{got}"
+            },
+            Err(x) => "{x}",
+        }
+        stop.close()
+        e.close()
+    }
+    Ok("{out}, from {seen.get().len()}")
+}
+
+// Streams given up as soon as they are open, whose end may overtake their
+// beginning: how many the server stops writing on.
+fn overtaken(root: Root) -> Result[Str, IoError] {
+    let clock = root.clock
+    let e = quic.listen(root.listen, clock, root.rand, "127.0.0.1:0", root.fs.read("server.pem")?, root.fs.read("server-key.pem")?, ["pour"])?
+    let l = root.listen.udp("127.0.0.1:0")?
+    let (before, after) = (root.net.udp("127.0.0.1:{e.port()}")?, root.net.udp("127.0.0.1:{e.port()}")?)
+    let stop: Chan[()] = channel(0)
+    let ended: Chan[()] = channel(100)
+    let mut n = 0
+    let _ = group g {
+        g.go(|| {
+            let _ = e.serve(|c| {
+                let _ = group h {
+                    while let Ok(s) = c.accept() {
+                        h.go(|| {
+                            defer s.release()
+                            while s.write(bytes_of(1, 1000)).is_ok() {}
+                            ended.send(())
+                        })
+                    }
+                }
+            })
+        })
+        g.go(|| relay(l, before, after, 65535, 0, true, stop))
+        if let Ok(c) = quic.connect(root.net, clock, root.rand, "127.0.0.1:{l.port()}", ["pour"]) {
+            for _ in 0..<50 {
+                if let Ok(s) = c.open() {
+                    let _ = s.write(bytes_of(1, 10))
+                    s.cancel(5)
+                }
+            }
+            let enough: Chan[()] = channel(0)
+            let _ = group h until enough.recv() {
+                // the client looks after what was lost while a task waits
+                h.go(|| c.accept().is_ok())
+                let _ = group k until clock.after(5000) {
+                    while n < 50 {
+                        let _ = ended.recv()
+                        n = n + 1
+                    }
+                }
+                enough.close()
+            }
+            c.close()
+        }
+        stop.close()
+        e.close()
+    }
+    Ok("{n}")
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    root.stdout.print("any size: {through(root, 65535, 0)?}")
+    root.stdout.print("small ones: {through(root, 1300, 0)?}")
+    root.stdout.print("the least: {through(root, 1200, 0)?}")
+    root.stdout.print("moved: {through(root, 65535, 200)?}")
+    root.stdout.print("moved early: {through(root, 1400, 12)?}")
+    root.stdout.print("overtaken: {overtaken(root)?}")
+    Ok(())
+}

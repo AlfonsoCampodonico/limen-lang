@@ -4,7 +4,8 @@
    and N counts those of a kind:
      cKINDN press    tKINDN TEXT type    xKINDN TEXT type and Enter at once
      kKINDN tick    oKINDN I choose    wKINDN I pick a row
-     m I choose line I of the menus
+     m I choose line I of the menus    b I press button I of the toolbar
+     s I go to place I of the sidebar
      e Enter in the first field    p a picture, to UI_SHOT-0.png, UI_SHOT-1.png, ...
      q the close button; pN and qN are for the Nth window, 0 the first
    A file dialog is worked by UI_PICK, "PATH;PATH;...", one for each in turn:
@@ -43,6 +44,18 @@ static gboolean act(gpointer data) {
     char name[40];
     snprintf(name, sizeof name, "menu.i%d", atoi(c + 1));
     if (!gtk_widget_activate_action(ui_window, name, NULL)) fprintf(stderr, "ui drive: no menu line %s\n", c + 1);
+    return G_SOURCE_REMOVE;
+  }
+  if (c[0] == 'b') {
+    GPtrArray *all = g_object_get_data(G_OBJECT(gtk_window_get_titlebar(GTK_WINDOW(ui_window))), "limen-tools");
+    guint i = (guint)atoi(c + 1);
+    if (all && i < all->len && GTK_IS_BUTTON(all->pdata[i]) && gtk_widget_get_sensitive(all->pdata[i])) g_signal_emit_by_name(all->pdata[i], "clicked");
+    else fprintf(stderr, "ui drive: no button %s\n", c + 1);
+    return G_SOURCE_REMOVE;
+  }
+  if (c[0] == 's') {
+    GtkListBox *l = GTK_LIST_BOX(ui_win_of(ui_window)->side);
+    gtk_list_box_select_row(l, gtk_list_box_get_row_at_index(l, atoi(c + 1)));
     return G_SOURCE_REMOVE;
   }
   if (c[1] && c[0] != 'p' && c[0] != 'q') {

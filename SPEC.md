@@ -2804,7 +2804,7 @@ A module missing from the list may take nothing. `limen caps FILE --all` shows w
 - The built-in methods of the capabilities themselves (`Net.get`, `Fs.read`, `Listen.on`, ...), written in C in the native runtime. They are where the grants are enforced (host allowlists, the fs root, read-only), so there is nothing below them to check them against; they are covered by the tests.
 - The built-in methods of plain values (`Str`, `List`, `Map`, channels, ...). They take no capability, so they cannot do I/O.
 - The std modules' source. It is embedded in the compiler, not fetched, so it is as trustworthy as the compiler binary; the manifest check makes sure that what it can do stays what it declares.
-- The C libraries that std modules trusted in the manifest's `[trust]` declare in `foreign` blocks (SQLite for `sql`). Their calls need no `Foreign`, and the declarations are private to the module; the module wraps every call and keeps SQLite inside the `Fs` grant (see `sql` below). A standard library module that is not trusted cannot call C. Trusted modules may also declare the runtime's own helper library, `foreign "limen"`, which no other code may: `limen_copy(p, n)` copies C memory into `Bytes`, and a handle table (`limen_handle_new`, `_acquire`, `_release`, `_close`) keeps C pointers out of Limen values. `limen_eprint(s)` writes `s` and a newline to stderr, as `Stderr.print` does; Stderr is always granted, so it gives a module nothing a program lacks, and `http` uses it for what a server cannot return, a handler's panic. A trusted module's values hold a random id from that table instead of a `Handle`, since any code can write `Handle { addr: ... }` but no code can turn an id into a pointer; an unknown or closed id is an error, and a pointer is freed only once no use of it is in progress.
+- The C libraries that std modules trusted in the manifest's `[trust]` declare in `foreign` blocks (SQLite for `sql`). Their calls need no `Foreign`, and the declarations are private to the module; the module wraps every call and keeps SQLite inside the `Fs` grant (see `sql` below). A standard library module that is not trusted cannot call C. Trusted modules may also declare the runtime's own helper library, `foreign "limen"`, which no other code may: `limen_copy(p, n)` copies C memory into `Bytes`, and a handle table (`limen_handle_new`, `_acquire`, `_release`, `_close`) keeps C pointers out of Limen values. `limen_eprint(s)` writes `s` and a newline to stderr, as `Stderr.print` does; Stderr is always granted, so it gives a module nothing a program lacks, and `http` uses it for what a server cannot return, a handler's panic. `limen_hold(1)` keeps a task that is being cancelled from stopping at a checkpoint, though not at a wait, until `limen_hold(-1)`: for changes to state that tasks share, which must not stop halfway. A trusted module's values hold a random id from that table instead of a `Handle`, since any code can write `Handle { addr: ... }` but no code can turn an id into a pointer; an unknown or closed id is an error, and a pointer is freed only once no use of it is in progress.
 - Callbacks. `http.serve(l, n, handler)` calls `handler` inside std code; the handler carries only the capabilities its closure captured from your code, which appear in your signatures, not std's.
 
 ### errors
@@ -3487,7 +3487,7 @@ HPACK, HTTP/2's header compression (RFC 7541), in Limen, as the `http2` module u
 
 ### http3
 
-An HTTP/3 client and server (RFC 9114), written in Limen over QUIC (RFC 9000, 9001 and 9002), so over UDP and always encrypted. Requests and responses are `http2`'s types, so one handler can answer both protocols. The TLS handshake inside QUIC is OpenSSL's, which has what it takes since 3.5: a program linked with an older one builds, and `connect` and `listen` give `Err(Failed("quic: needs OpenSSL 3.5 or later, and this is ..."))`.
+An HTTP/3 client and server (RFC 9114), written in Limen over QUIC (RFC 9000, 9001 and 9002), so over UDP and always encrypted. Requests and responses are `http2`'s types, so one handler can answer both protocols. The TLS handshake inside QUIC is OpenSSL's, of any version Limen builds with.
 
 ```
 use http2
@@ -3511,7 +3511,9 @@ let e = http3.server().serve_forever(l, |r| http2.text(200, "hello {r.path}"))
 - `http3.server() -> Server` holds the limits: `wait_ms` (30 s) for one wait on the client, `max_conns` (10,000) connections at once, `max_streams` (128) requests at once on each, `max_body` (64 MB) for a body read whole, `log_panics` and `stop_ms` (25 s) as in `http2`. Change them with `with`. `s.serve_forever(l, handler)` calls a `fn(http2.Request) -> http2.Response` for each request, in a task of its own, and returns the error that stopped it; `s.serve_calls_forever(l, handler)` takes a `fn(Call) -> Result[(), IoError]`, whose `Call` is used as `http2`'s is. `s.serve_until(l, stop, handler)` and `s.serve_calls_until(l, stop, handler)` stop cleanly: no new connection is taken, each client gets GOAWAY, requests under way finish, and what is left after `stop_ms` is cut off.
 - A browser asks over TCP first, and moves to HTTP/3 when a response says it can: `http3.alt_svc(port, max_age = 86400)` is the `alt-svc` header to add to the responses of the HTTP/1.1 or HTTP/2 server on the same port number.
 - What a client sends that HTTP/3 or QUIC does not allow ends the request or the connection, with the code the protocol gives it, and never panics. Until a client has shown that it receives at its address, the server sends it no more than three times what it sent.
-- Not supported: server push, priorities (ignored), CONNECT, 0-RTT, HTTP datagrams, and a client that moves to another address during a connection, which has to connect again.
+- A connection goes on when the client's address changes. The server follows a client whose NAT gave it another port, or that moved to another network, once it has shown that it receives there. A client of this module moves when it gets no answers and the system would now reach the server from another address of the machine's, as after a change of Wi-Fi.
+- What is sent keeps to what the network takes: the window grows as CUBIC's does (RFC 9438) and is spread over the round trip, and datagrams grow from 1,200 bytes to what the path carries, up to 8,952.
+- Not supported: server push, priorities (ignored), CONNECT, 0-RTT and HTTP datagrams.
 
 ### qpack
 
@@ -4326,10 +4328,13 @@ fn main(root: Root) -> Result[(), IoError] {
 | `Progress(x)` | a bar, from 0.0 to 1.0 |
 | `Rows(texts, chosen, fn(Int) -> M)` | lines to pick one from; `chosen` is an `Option[Int]`. Only the lines in sight have widgets, so there can be many thousands |
 | `Image(data, text)` | a picture: `data` is a PNG or JPEG file's bytes, from `embed_bytes`, `Fs.read_bytes` or a request. It is as large as it is in pixels, or smaller, in its shape, where there is less room. `text` says what it shows, for screen readers, and stands in its place when `data` is not a picture. Other formats may work on one platform and not on the other |
+| `IconButton(icon, text, msg)` | a button that is a small picture; `text` says what it does, for screen readers and under the pointer |
 | `Grow(node)` | the node, taking the space its column or row has left; several share it |
 | `Disabled(node)` | the node, shown but not for use |
 
 | `Menus(menus, node)` | the node, and the window's menus: around the whole view only |
+| `Toolbar(tools, node)` | the node, and buttons at the top of the window: around the whole view only |
+| `Sidebar(places, at, fn(Int) -> M, node)` | the node, and beside it a list of places to go, `at` the one it is at, by index: around the whole view only |
 | `Windows(node, windows)` | the node, and other windows beside this one: around the whole view only |
 
 `Node` may gain variants (`..`, section 18).
@@ -4344,6 +4349,18 @@ ui.Menus([
 ```
 
 On macOS every program has the application's own menu (Hide, Quit), Edit (Undo, Redo, Cut, Copy, Paste, Select All) and Window (Close, Minimize), with their usual keys. A menu titled File goes before Edit and the others before Window, and one titled Edit or Window adds its lines to the end of the one there is. On Linux the menus are a bar at the top of the window, with only what the program gives.
+
+**Toolbar and sidebar.** A `ui.Tool[M]` is `Action(icon, text, msg)`, `NoAction(icon, text)`, shown but not for use, or `Space`, room between groups; `Tool` may gain variants. A `ui.Place` is `{ icon: ui.Icon, title: Str, count: Str }`, `count` a small text at the line's end or `""`. `Menus`, `Toolbar` and `Sidebar` go around each other in any order, in each window its own. The view has the last word here too: a sidebar shows the place the state is at, not the one clicked. On macOS the user can hide the sidebar and set its width.
+
+A `ui.Icon` is one of the platform's own small pictures, SF Symbols on macOS and the icon theme's on Linux, so the two differ in detail: `Plus`, `Minus`, `Trash`, `Pencil`, `Reload`, `Lens`, `Gear`, `Folder`, `Document`, `Import`, `Export`, `Copies`, `Back`, `Forward`, `Up`, `Down`, `Play`, `Pause`, `Stop`, `Done`, `Cross`, `Circle`, `Star`, `House`, `Person`, `Clock`, `Bell`, `Info`, `Warning`, `Bullets`, `Grid`, `Package`, `Server`, `Terminal`, `Lock`. `Icon` may gain variants.
+
+```
+ui.Toolbar([ui.Action(ui.Plus, "New item", New), ui.Space, ui.Action(ui.Trash, "Delete", Delete)],
+    ui.Sidebar([
+        ui.Place { icon: ui.Bullets, title: "All", count: "{a.items.len()}" },
+        ui.Place { icon: ui.Star, title: "Marked", count: "" },
+    ], a.at, |i| Go(i), ui.Column([...])))
+```
 
 **Files.** Under `--grant ui=files` a program can ask its user for a file, and gets that file and nothing else of the disk, whatever `Fs` it was granted: picking the file is what grants it.
 
@@ -4380,7 +4397,7 @@ ui.Windows(list_of(a), a.open.map(|id| ui.Window {
 }))
 ```
 
-**Tests.** `ui.start(first, view, step)` runs the same three without a window, a display or a grant. `t.click(text)`, `t.enter(hint, text)` and `t.choose(text)` do what a user would to the first widget that matches and can be used, and give `false` when there is none; `t.menu(text)` chooses a line of the menus; `t.close_window(title)` presses the close button of a window beside the first; all of them look at every window, the first one first; `t.tell(msg)` is a message from a task, `t.shows(text)` whether some widget shows exactly that, and `t.state` the state.
+**Tests.** `ui.start(first, view, step)` runs the same three without a window, a display or a grant. `t.click(text)`, `t.enter(hint, text)` and `t.choose(text)` do what a user would to the first widget that matches and can be used, and give `false` when there is none; `click` presses the toolbar's buttons too and `choose` goes to the sidebar's places; `t.menu(text)` chooses a line of the menus; `t.close_window(title)` presses the close button of a window beside the first; all of them look at every window, the first one first; `t.tell(msg)` is a message from a task, `t.shows(text)` whether some widget shows exactly that, and `t.state` the state.
 
 ```
 test "clicking" {

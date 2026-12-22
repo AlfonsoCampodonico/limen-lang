@@ -1493,6 +1493,10 @@ fn rhs_into(mut self: Cg, ind: Str, dst: Str, t: types.Ty, r: ir.Rhs) {
                 ("limen_fuzz", [what, b]) => self.set(ind, dst, "w_fuzz({what}, {b})"),
                 ("limen_fuzz_bytes", [what, i]) => self.set(ind, dst, "w_fuzz_bytes({what}, {i})"),
                 ("limen_float_from_bits", [n]) => self.set(ind, dst, "w_float_from_bits({n})"),
+                ("limen_hold", [n]) => {
+                    self.line(ind, "w_current()->hold += (int)({n});")
+                    self.set(ind, dst, "0")
+                },
                 ("limen_eprint", [x]) => {
                     self.line(ind, "Cap_eprint({x}, true);")
                     self.set(ind, dst, "0")

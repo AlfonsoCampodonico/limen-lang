@@ -7,7 +7,6 @@
     "fs=@TEST@/tls:ro"
   ],
   "args": [],
-  "openssl": ">=3.5",
   "stdout": "protocol echo\necho [Ok(true), Ok(true), Ok(true), Ok(true), Ok(true)]\none way Failed(\"quic: the stream is closed\")\nanswer false 5000\nreset Failed(\"quic: the peer reset the stream (code 9)\")\nwaits Failed(\"quic: timed out\")\nstrangers Ok(\"version true true true, Failed(\\\"timed out after 100 ms\\\"), reset true\")\nbye Failed(\"quic: the peer closed the connection (error 7: as asked)\")\nended Some(7) Failed(\"quic: the peer closed the connection (error 7: as asked)\")\nlossy [Ok(true), Ok(true), Ok(true), Ok(true)]\nok\n",
   "stderr": "",
   "exit": 0

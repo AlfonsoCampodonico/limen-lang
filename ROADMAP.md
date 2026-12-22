@@ -936,7 +936,7 @@ frames can hang or crash the program, and the debug backend does better.
   - TLS on both: OpenSSL built for each target, or the platform's own
     (Security.framework on iOS).
 - Desktop windows: the std `ui` module (AppKit on macOS, GTK 4 on Linux
-  under Wayland) is in, experimental, with menus, images, several windows, file
+  under Wayland) is in, experimental, with menus, toolbars, sidebars, images, several windows, file
   dialogs that grant the file picked and screen readers. Next for it:
   drawing, the clipboard, the desktop's dark style and fonts on Linux
   (through a helper outside the sandbox, as for screen readers), and a
@@ -948,14 +948,12 @@ frames can hang or crash the program, and the debug backend does better.
   notifications, the photo library, the keychain, push).
 - HTTP/3 is done: UDP sockets as a capability (`Net.udp` and
   `Listen.udp`, under `/udp` grants), QUIC over them, written in Limen with
-  the TLS handshake in OpenSSL 3.5 or later (`quic`), and HTTP/3 with
-  QPACK's static table (`http3`, `qpack`), whose handlers are `http2`'s.
-  Left for later:
-  - Faster transfers over long or lossy paths: CUBIC (it has NewReno), and
-    finding out when a path takes packets larger than 1200 bytes.
-  - A client that changes address during a connection (a phone, a NAT that
-    forgets), which now has to connect again.
-  - OpenSSL older than 3.5, which Ubuntu 24.04 and Debian 12 have.
+  the TLS handshake in OpenSSL (`quic`), and HTTP/3 with QPACK's static
+  table (`http3`, `qpack`), whose handlers are `http2`'s. It has CUBIC,
+  finds the datagram size a path takes and goes on when a client changes
+  address. Left for later: a congestion control that does not take every
+  loss for a full queue, for paths that lose 1% or more by themselves
+  (BBR).
 - MySQL is done, with MariaDB: `mysql` in the standard library, used as
   `postgres` is, with a pool that replaces connections the server closed,
   statements that stay prepared between runs, and MariaDB's `ed25519`

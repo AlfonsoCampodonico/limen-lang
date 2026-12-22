@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The http3 module against another implementation, aioquic: each as the
-client of the other. Needs OpenSSL 3.5 or later, and aioquic from PyPI.
+client of the other. Needs aioquic from PyPI.
 
   python3 test/http3/interop.py PATH_TO_LIMEN
 """

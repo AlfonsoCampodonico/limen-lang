@@ -36,6 +36,16 @@ static void act(const char *c) {
     else fprintf(stderr, "ui drive: no menu line %s\n", c + 1);
     return;
   }
+  if (c[0] == 'b') {
+    for (NSToolbarItem *it in ui_window.toolbar.items)
+      if (it.action == @selector(tool:) && it.tag == atoi(c + 1) && it.enabled) { [NSApp sendAction:it.action to:it.target from:it]; return; }
+    fprintf(stderr, "ui drive: no button %s\n", c + 1);
+    return;
+  }
+  if (c[0] == 's') {
+    [ui_wins[@0].side selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)atoi(c + 1)] byExtendingSelection:NO];
+    return;
+  }
   if (strcmp(c, "e") == 0) c = "ef0";
   LimenUi *u = nil;
   NSString *text = @"";

@@ -1,0 +1,13 @@
+{
+  "kind": "tsan",
+  "file": "quic-path.lmn",
+  "grants": [
+    "net=127.0.0.1/udp",
+    "listen=127.0.0.1/udp",
+    "fs=@TEST@/tls:ro"
+  ],
+  "args": [],
+  "stdout": "any size: [Ok(true), Ok(true), Ok(true)], from 1\nsmall ones: [Ok(true), Ok(true), Ok(true)], from 1\nthe least: [Ok(true), Ok(true), Ok(true)], from 1\nmoved: [Ok(true), Ok(true), Ok(true)], from 2\nmoved early: [Ok(true), Ok(true), Ok(true)], from 2\novertaken: 50\n",
+  "stderr": "",
+  "exit": 0
+}
