@@ -695,8 +695,10 @@ of it breaks code, so it can land in a 1.x.
   image; `-gnu` for glibc; `macos-arm64`) makes that platform's program
   from any machine, with `zig cc` as the C compiler. A program that uses
   TLS gets an OpenSSL built for the target, which `limen` downloads and
-  checks; `LIMEN_TARGET_LIBS` has the target's foreign libraries. Next:
-  an allocator for the static targets as fast as glibc's.
+  checks; `LIMEN_TARGET_LIBS` has the target's foreign libraries. The
+  static programs allocate with mimalloc (src/runtime/mimalloc.c), as the
+  C library's own allocator served a quarter of the HTTP requests per
+  second glibc's did.
 - Interfaces with default methods: a method written once over the others,
   which a type may still write for itself (done): an interface method with
   a body, reached through a bound or a `dyn` value.

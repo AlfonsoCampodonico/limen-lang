@@ -54,6 +54,11 @@ fn with_files(text: Str) -> Str {
     text.replace("#include \"limen_ui_files.h\"\n", embed("../src/runtime/limen_ui_files.h"))
 }
 
+// The allocator of static Linux programs (native.lmn, allocator).
+pub fn mimalloc() -> Str {
+    embed("../src/runtime/mimalloc.c")
+}
+
 // The language specification, SPEC.md, for `limen_spec` and the
 // `limen://spec` resource of the MCP server (selfhost/mcp.lmn), as the
 // OCaml compiler builds it into spec_text.ml.
