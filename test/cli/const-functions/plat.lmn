@@ -3,6 +3,7 @@ fn system() -> Str {
     match platform.os {
         Linux => "linux",
         MacOS => panic("no macOS here"),
+        Wasi => "wasi",
     }
 }
 

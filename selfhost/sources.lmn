@@ -29,6 +29,11 @@ pub fn runtime_header() -> Str {
     embed("../src/runtime/limen_core_inline.h") + embed("../src/runtime/limen_rt.h")
 }
 
+// The JavaScript side of a WebAssembly library (selfhost/exports.lmn).
+pub fn wasm_js() -> Str {
+    embed("../src/runtime/limen_wasm.js")
+}
+
 // The TLS core, pasted in ahead of the runtime when a program may use TLS.
 pub fn tls() -> Str {
     embed("../src/runtime/limen_tls.h")

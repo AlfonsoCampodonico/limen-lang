@@ -53,15 +53,17 @@ fi
 
 sh bootstrap/build.sh
 mkdir -p _build/wasm
-LIMEN_STAMP=off LIMEN_CACHE=off _build/limen build selfhost/limen.lmn --emit-c -o _build/wasm/limen > /dev/null
+LIMEN_STAMP=off LIMEN_CACHE=off _build/limen build --target wasi-wasm32 selfhost/limen.lmn --emit-c -o _build/wasm/limen > /dev/null
 # The flags: the native build's (-fwrapv -ffp-contract=off), wasm
 # exception handling for the runtime's setjmp/longjmp panics, WASI's
 # emulated signal, process clocks and getpid (the hash seed's fallback
 # mixes in the pid), a 64 MB stack (the compiler recurses as deep as the
 # program nests) and memory up to 4 GB. --stack-first puts the stack below
 # the data, so running past it traps instead of overwriting globals.
-"$CLANG" --target=wasm32-wasip1 --sysroot="$WASI_SYSROOT" -O2 -DLIMEN_WASM \
-  -fwrapv -ffp-contract=off -w \
+# LIMEN_WASM_NO_CATCH: what the compiler's own frames own when it catches a
+# panic (one in a program it evaluates) is not freed, which halves the size.
+"$CLANG" --target=wasm32-wasip1 --sysroot="$WASI_SYSROOT" -O2 -DLIMEN_WASM -DLIMEN_WASM_NO_TASKS -DLIMEN_WASM_NO_CATCH \
+  -fwrapv -ffp-contract=off -fblocks -w \
   -mexception-handling -mllvm -wasm-enable-sjlj \
   -D_WASI_EMULATED_SIGNAL -D_WASI_EMULATED_PROCESS_CLOCKS -D_WASI_EMULATED_GETPID \
   -Wl,-z,stack-size=67108864 -Wl,--stack-first -Wl,--max-memory=4294967296 \

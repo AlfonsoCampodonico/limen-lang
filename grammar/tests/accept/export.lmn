@@ -1,0 +1,23 @@
+@export
+fn add(a: Int, b: Int = 1) -> Int {
+    a + b
+}
+
+@os("wasi")
+@export
+@deprecated("use add")
+pub fn sum(xs: List[Int]) -> Int {
+    xs.sum()
+}
+
+@arch("wasm32")
+fn page() -> Int { 65536 }
+
+@const
+@export
+fn table() -> List[Int] {
+    [1, 2]
+}
+
+@export @const
+pub fn other() -> Str { "x" }

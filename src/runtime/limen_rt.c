@@ -549,6 +549,9 @@ W_RT void w_catch_init(WCatch *c) {
   c->objs.prev = c->objs.next = &c->objs;
   WCatch **slot = w_catch_slot();
   c->prev = slot ? *slot : NULL;
+#ifdef W_CL_CHAIN
+  c->cl = w_cl_top;
+#endif
 }
 /* Normal exit: what the boundary allocated and still lives now belongs to
    the enclosing boundary, or to nobody. */
@@ -651,8 +654,10 @@ __attribute__((noreturn)) W_RT void w_unwind_to(WCatch **slot, WCatch *c) {
   c->unwinding = 1;
   memset(&c->uexc, 0, sizeof c->uexc);
   c->uexc.exception_class = 0x56454c4150414e43ULL; /* "LIMENPANC" */
-#ifndef LIMEN_WASM   /* no unwinder in the WebAssembly build: the plain jump */
+#ifndef LIMEN_WASM
   _Unwind_ForcedUnwind(&c->uexc, w_unwind_stop, c);
+#else   /* no unwinder in the WebAssembly build: the plain jump, after what a cleanup must do */
+  w_wasm_abandon(c);
 #endif
   _longjmp(c->jb, 1);
 }
@@ -2785,7 +2790,6 @@ W_RT int64_t w_deadline_ms(int64_t ms) {
   return w_mono_ns() + ms * 1000000;
 }
 
-#ifndef LIMEN_WASM /* the timer thread, and sleeping: the WebAssembly build has its own (end of this file) */
 W_RT void w_tm_swap(int64_t i, int64_t j) {
   WTimer *t = w_tm_heap[i]; w_tm_heap[i] = w_tm_heap[j]; w_tm_heap[j] = t;
   w_tm_heap[i]->pos = i; w_tm_heap[j]->pos = j;
@@ -2813,6 +2817,7 @@ W_RT void w_tm_unlink(WTimer *t) {
   __atomic_store_n(&w_tm_count, w_tm_n, __ATOMIC_SEQ_CST);
 }
 
+#ifndef LIMEN_WASM /* the timer thread: in the WebAssembly build the scheduler rings the timers (end of this file) */
 W_RT void *w_timer_thread(void *arg) {
   (void)arg;
   pthread_mutex_lock(&w_tm_mu);
@@ -2845,8 +2850,11 @@ W_RT void w_tm_start(void) {
   pthread_create(&th, NULL, w_timer_thread, NULL);
   pthread_detach(th);
 }
+#endif /* !LIMEN_WASM */
 W_RT void w_tm_add(WTimer *t) {
+#ifndef LIMEN_WASM
   if (!w_virtual) pthread_once(&w_tm_once, w_tm_start);   /* on virtual time, idle workers ring the timers */
+#endif
   pthread_mutex_lock(&w_tm_mu);
   t->seq = w_tm_seq++;
   if (w_tm_n == w_tm_cap) {
@@ -2856,7 +2864,9 @@ W_RT void w_tm_add(WTimer *t) {
   t->pos = w_tm_n; w_tm_heap[w_tm_n++] = t;
   w_tm_up(t->pos);
   __atomic_store_n(&w_tm_count, w_tm_n, __ATOMIC_SEQ_CST);
+#ifndef LIMEN_WASM
   if (t->pos == 0) pthread_cond_signal(&w_tm_cv);   /* a new earliest deadline */
+#endif
   pthread_mutex_unlock(&w_tm_mu);
 }
 /* Virtual time: ring the earliest timer (of two due together, the one set
@@ -2907,8 +2917,17 @@ W_RT int w_nap(int64_t ms) {
 }
 
 /* Clock.sleep(ms): park until the time has passed. */
+#ifndef LIMEN_WASM_NO_TASKS
 W_RT void Cap_sleep(int64_t ms) { if (w_nap(ms) < 0) w_cancel_unwind(); }
-#endif /* !LIMEN_WASM */
+#else   /* no other task to run meanwhile */
+W_RT void Cap_sleep(int64_t ms) {
+  if (ms <= 0) return;
+  fflush(stdout);
+  if (w_virtual) { w_vnow_ns += ms * 1000000; return; }
+  struct timespec ts = { (time_t)(ms / 1000), (long)(ms % 1000) * 1000000 };
+  while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+}
+#endif
 pthread_mutex_t w_out_mu = PTHREAD_MUTEX_INITIALIZER;
 __thread int w_out_locked;
 size_t w_held;
@@ -3039,10 +3058,14 @@ W_RT void w_out_unhold(void) {
   }
   w_out_unlock();
 }
-#ifndef LIMEN_WASM /* groups and channels: the WebAssembly build has its own (end of this file) */
 W_RT void w_group_deadline(void *p) { w_group_cancel((WGroup *)p); }
 /* ordered: 0 for `group g interleaved` */
+static void (*w_group_abandon)(WGroup *g);
+static void (*w_group_forget)(WGroup *g);
 W_RT WGroup *w_group_new(int ordered) {
+  /* through pointers, so that a program without groups does not hold the
+     code of joining one (in the WebAssembly build, of switching stacks) */
+  w_group_abandon = w_group_cleanup; w_group_forget = w_group_release_tasks;
   WGroup *g = (WGroup *)w_alloc_k(sizeof(WGroup), WK_GROUP);
   memset(g, 0, sizeof *g);
   g->rc = 1; g->cap = 8;
@@ -3230,7 +3253,9 @@ W_RT void w_task_entry(void *p) {
    thread can see them. */
 /* keep: the task's result goes in the group's list (false for a task that returns ()) */
 W_RT void w_spawn(WGroup *g, WClo *fn, void (*run)(WTask *), size_t slot, bool keep) {
+#ifndef LIMEN_WASM   /* one thread there */
   pthread_once(&w_pool_once, w_pool_start);
+#endif
   Clo_share(fn);
   __atomic_fetch_add(&w_tasks_started, 1, __ATOMIC_RELAXED);
   WTask *t = (WTask *)w_alloc(sizeof(WTask) + slot);
@@ -3540,7 +3565,6 @@ W_RT int w_chan_shut(WChan *c) {
   return 1;
 }
 
-#endif /* !LIMEN_WASM */
 W_RT void w_catch_release(WCatch *c) {
   WHdr *end = &c->objs;
   /* 1. nothing abandoned may be freed by the decrements below */
@@ -3554,7 +3578,7 @@ W_RT void w_catch_release(WCatch *c) {
       WChan *ch = (WChan *)o;
       if (ch->edrop) for (int64_t i = 0; i < ch->len; i++) ch->edrop(ch->buf + ((ch->head + i) % ch->cap) * ch->esz);
     }
-    if (h->kind == WK_GROUP) w_group_cleanup((WGroup *)o); /* its tasks still run: let them finish */
+    if (h->kind == WK_GROUP) w_group_abandon((WGroup *)o); /* its tasks still run: let them finish */
   }
   /* 3. free them */
   while (end->next != end) {
@@ -3578,7 +3602,7 @@ W_RT void w_catch_release(WCatch *c) {
       }
       case WK_GROUP: {
         WGroup *g = (WGroup *)o;
-        w_group_release_tasks(g);
+        w_group_forget(g);
         pthread_mutex_destroy(&g->mu);
         free(g->tasks);
         w_free(o);
@@ -3589,6 +3613,14 @@ W_RT void w_catch_release(WCatch *c) {
   }
 }
 
+/* the signals `on` listens for */
+enum { W_ON_SIGS = 3 };
+static const char *const w_on_names[W_ON_SIGS] = { "SIGHUP", "SIGUSR1", "SIGUSR2" };
+static int w_signal_of(WStr *name, const char *where) {
+  for (int i = 0; i < W_ON_SIGS; i++)
+    if ((int64_t)strlen(w_on_names[i]) == name->len && memcmp(w_on_names[i], name->data, (size_t)name->len) == 0) return i;
+  w_panic_c("signals: `on` listens for SIGHUP, SIGUSR1 or SIGUSR2 (SIGTERM and SIGINT come through stop_requested)", where);
+}
 #ifndef LIMEN_WASM
 /* ---------- signals ----------
    `root.signals.stop_requested()`: a channel that closes at the first
@@ -3683,9 +3715,7 @@ W_RT WChan *w_stop_requested(size_t esz) {
    (SIGHUP ends it), and a signal the program was started ignoring (nohup)
    stays ignored. The handler writes the signal's number to a pipe; one
    thread reads it and hands a () to each channel for it. */
-enum { W_ON_SIGS = 3 };
 static const int w_on_sigs[W_ON_SIGS] = { SIGHUP, SIGUSR1, SIGUSR2 };
-static const char *const w_on_names[W_ON_SIGS] = { "SIGHUP", "SIGUSR1", "SIGUSR2" };
 static WChan **w_on_chs[W_ON_SIGS];
 static int64_t w_on_n[W_ON_SIGS], w_on_cap[W_ON_SIGS];
 static int w_on_installed[W_ON_SIGS];
@@ -3736,10 +3766,7 @@ static void *w_on_thread(void *arg) {
   }
 }
 W_RT WChan *w_signal_on(WStr *name, size_t esz, const char *where) {
-  int i = 0;
-  while (i < W_ON_SIGS && !((int64_t)strlen(w_on_names[i]) == name->len && memcmp(w_on_names[i], name->data, (size_t)name->len) == 0)) i++;
-  if (i == W_ON_SIGS)
-    w_panic_c("signals: `on` listens for SIGHUP, SIGUSR1 or SIGUSR2 (SIGTERM and SIGINT come through stop_requested)", where);
+  int i = w_signal_of(name, where);
   pthread_mutex_lock(&w_stop_mu);
   if (w_on_pipe[0] < 0) {
     if (pipe(w_on_pipe) != 0) {
@@ -3786,7 +3813,8 @@ W_RT void w_stop_release(void) {
   pthread_mutex_unlock(&w_stop_mu);
 }
 
-/* select, the poller, sockets, TLS and waiting for stdin: the WebAssembly build has its own (end of this file) */
+#endif /* !LIMEN_WASM */
+
 /* Try one operation with its channel locked. Returns 1 if done; *wake gets
    a waiter to wake (w_ch_wake) after unlocking. A send on a closed channel returns -1. */
 W_RT int w_sel_try(WSelOp *op, WChWait **wake) {
@@ -3921,6 +3949,46 @@ W_RT int w_select(WSelOp *ops, int n, int has_default, const char *where) {
   if (ops[i].send && !ops[i].ok) { w_sel_drop_sends(ops, n); w_panic_c("send on a closed channel", where); }
   return i;
 }
+/* "host:port", host of [A-Za-z0-9.-], port 0..65535 (same rules as the
+   interpreter); or "[ipv6]:port", the host kept with its brackets. */
+W_RT int w_parse_addr(WStr *a, char *host, size_t hn, int *port) {
+  if (a->len > 0 && a->data[0] == '[') {
+    int64_t close = -1;
+    for (int64_t i = 1; i < a->len; i++) if (a->data[i] == ']') { close = i; break; }
+    if (close < 2 || close + 2 >= a->len || a->data[close + 1] != ':' || (size_t)close + 2 > hn || a->len - close - 2 > 5) return 0;
+    char inner[64];
+    if (close - 1 >= (int64_t)sizeof inner) return 0;
+    memcpy(inner, a->data + 1, (size_t)(close - 1)); inner[close - 1] = 0;
+    struct in6_addr probe;
+    if (inet_pton(AF_INET6, inner, &probe) != 1) return 0;
+    int p = 0;
+    for (int64_t i = close + 2; i < a->len; i++) {
+      if (a->data[i] < '0' || a->data[i] > '9') return 0;
+      p = p * 10 + (a->data[i] - '0');
+    }
+    if (p > 65535) return 0;
+    memcpy(host, a->data, (size_t)close + 1); host[close + 1] = 0; lower_ascii(host);
+    *port = p;
+    return 1;
+  }
+  int64_t colon = -1;
+  for (int64_t i = 0; i < a->len; i++) if (a->data[i] == ':') { if (colon >= 0) return 0; colon = i; }
+  if (colon <= 0 || colon >= a->len - 1 || a->len - colon - 1 > 5 || (size_t)colon >= hn) return 0;
+  for (int64_t i = 0; i < colon; i++) {
+    char ch = a->data[i];
+    if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '-')) return 0;
+  }
+  int p = 0;
+  for (int64_t i = colon + 1; i < a->len; i++) {
+    if (a->data[i] < '0' || a->data[i] > '9') return 0;
+    p = p * 10 + (a->data[i] - '0');
+  }
+  if (p > 65535) return 0;
+  memcpy(host, a->data, (size_t)colon); host[colon] = 0; lower_ascii(host);
+  *port = p;
+  return 1;
+}
+#ifndef LIMEN_WASM /* the poller, sockets, TLS and waiting for stdin: the WebAssembly build has its own (end of this file) */
 int w_poll_fd = -1;
 pthread_once_t w_poll_once = PTHREAD_ONCE_INIT;
 WFdState w_fds[W_MAX_FD];
@@ -4092,45 +4160,6 @@ W_RT void w_nonblock(int fd) {
 #endif
 }
 
-/* "host:port", host of [A-Za-z0-9.-], port 0..65535 (same rules as the
-   interpreter); or "[ipv6]:port", the host kept with its brackets. */
-W_RT int w_parse_addr(WStr *a, char *host, size_t hn, int *port) {
-  if (a->len > 0 && a->data[0] == '[') {
-    int64_t close = -1;
-    for (int64_t i = 1; i < a->len; i++) if (a->data[i] == ']') { close = i; break; }
-    if (close < 2 || close + 2 >= a->len || a->data[close + 1] != ':' || (size_t)close + 2 > hn || a->len - close - 2 > 5) return 0;
-    char inner[64];
-    if (close - 1 >= (int64_t)sizeof inner) return 0;
-    memcpy(inner, a->data + 1, (size_t)(close - 1)); inner[close - 1] = 0;
-    struct in6_addr probe;
-    if (inet_pton(AF_INET6, inner, &probe) != 1) return 0;
-    int p = 0;
-    for (int64_t i = close + 2; i < a->len; i++) {
-      if (a->data[i] < '0' || a->data[i] > '9') return 0;
-      p = p * 10 + (a->data[i] - '0');
-    }
-    if (p > 65535) return 0;
-    memcpy(host, a->data, (size_t)close + 1); host[close + 1] = 0; lower_ascii(host);
-    *port = p;
-    return 1;
-  }
-  int64_t colon = -1;
-  for (int64_t i = 0; i < a->len; i++) if (a->data[i] == ':') { if (colon >= 0) return 0; colon = i; }
-  if (colon <= 0 || colon >= a->len - 1 || a->len - colon - 1 > 5 || (size_t)colon >= hn) return 0;
-  for (int64_t i = 0; i < colon; i++) {
-    char ch = a->data[i];
-    if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '-')) return 0;
-  }
-  int p = 0;
-  for (int64_t i = colon + 1; i < a->len; i++) {
-    if (a->data[i] < '0' || a->data[i] > '9') return 0;
-    p = p * 10 + (a->data[i] - '0');
-  }
-  if (p > 65535) return 0;
-  memcpy(host, a->data, (size_t)colon); host[colon] = 0; lower_ascii(host);
-  *port = p;
-  return 1;
-}
 W_RT int w_resolve(const char *h, struct in_addr *out) {
   if (strcmp(h, "localhost") == 0) { out->s_addr = htonl(INADDR_LOOPBACK); return 1; }
   if (inet_pton(AF_INET, h, out) == 1) return 1;
@@ -5088,7 +5117,7 @@ W_RT WStr *w_block_str(WBlock *b) {
   if (slot && *slot) w_hdr_link(&(*slot)->objs, (WHdr *)s - 1);
   return s;
 }
-#ifndef LIMEN_WASM /* the blocking-call pool and SQL statements: the WebAssembly build has its own (end of this file) */
+#ifndef LIMEN_WASM /* the blocking-call pool: the WebAssembly build has its own (end of this file) */
 W_RT void *w_bl_thread(void *arg) {
   (void)arg;
   pthread_mutex_lock(&w_bl_mu);
@@ -5204,6 +5233,7 @@ W_RT void w_block_wait(WBlock *b) {
   }
   b->pooled = 0;
 }
+#endif /* !LIMEN_WASM */
 /* ---------- SQL statements ----------
    The std sql module runs each statement as one blocking call
    (limen_sql_run): w_sql_core (limen_sql.h) on the pool, with the SQLite
@@ -5243,7 +5273,6 @@ W_RT WStr *w_sql_open(const void *const *api, WStr *root, WStr *name, int64_t fl
   free(o.p);
   return s;
 }
-#endif /* !LIMEN_WASM */
 /* The int64 or double at byte `at` of Bytes (the machine's order), and a
    Float's bits: for the sql module's results and parameters. */
 W_RT int64_t w_bytes_int(WStr *b, int64_t at, const char *where) {
@@ -5677,6 +5706,9 @@ W_RT WShared *w_update_begin(WShared *s, const char *where) {
   WFiber *f = w_current();
   f->in_update = 1;
   f->upd_where = where;
+#ifdef LIMEN_WASM
+  f->upd = s; f->upd_catch = f->catch_top;
+#endif
   return s;
 }
 W_RT void w_update_end(void *p) {
@@ -6331,17 +6363,25 @@ W_RT WIo Cap_net_get(WCap *n, WStr *url_s) {
 
 #ifdef LIMEN_WASM
 /* ---------- the WebAssembly build ----------
-   With LIMEN_WASM (dev/wasm/build.sh) the runtime is built for wasm32-wasip1,
-   which has one thread and no way to switch stacks. main runs directly on
-   the wasm stack as the only fiber, so panics, `catch`, printing, files,
-   the clock and random numbers work as they do natively, with two
-   differences: a panic jumps to its boundary (longjmp, which the build turns
-   into a wasm exception) without running the cleanups of the frames it
-   leaves, so deferred code does not run then and the boundary's list frees
-   what those frames owned (w_catch_release); and stdin is a plain blocking
-   read. Whatever needs another fiber, a thread or more of the operating
-   system panics instead, naming the runtime function: tasks, groups,
-   channels, select, sockets, TLS, programs, blocking C calls and SQL. */
+   With LIMEN_WASM the runtime is built for wasm32-wasip1, which has one
+   thread. A panic jumps to its boundary (longjmp, which the build turns into
+   a wasm exception) without running the cleanups of the frames it leaves:
+   the boundary's list frees what those frames owned (w_catch_release),
+   deferred code has boundaries of its own, and w_wasm_abandon does the rest.
+   stdin is a plain blocking read. What needs a socket, another program or a
+   thread panics, naming the runtime function.
+
+   Tasks. WebAssembly cannot switch stacks, so a fiber that waits takes its
+   frames apart and puts them back when it goes on: Binaryen's Asyncify pass
+   (`wasm-opt --asyncify`) rewrites every function a wait can happen under so
+   that it can save its locals and return, and be called again and continue
+   where it was. The two sides are w_wasm_switch, in the fiber, and
+   w_wasm_resume, in the scheduler, which is a loop at the bottom of the
+   stack. They import the module "asyncify", which the pass replaces. A
+   program that starts no task and waits for none is built with
+   LIMEN_WASM_NO_TASKS and needs no pass.
+   C's own stack, in linear memory, is a separate one for each task, of
+   w_stack_size bytes: other fibers hold pointers into it. */
 
 __attribute__((noreturn)) static void w_wasm_refuse(const char *name) {
   char m[128];
@@ -6350,19 +6390,9 @@ __attribute__((noreturn)) static void w_wasm_refuse(const char *name) {
 }
 #define W_WASM_REFUSE(ret, name, params) W_RT ret name params { w_wasm_refuse(#name); }
 
-/* main, the one fiber */
 static WWorker w_wasm_worker;
 static WFiber w_wasm_main;
 WFiber *w_main_fiber;
-W_RT void w_run(void (*entry)(void *), void *arg) {
-  w_wasm_main.entry = entry; w_wasm_main.arg = arg;
-  w_main_fiber = &w_wasm_main;
-  w_wasm_worker.current = &w_wasm_main;
-  w_self_tls = &w_wasm_worker; w_stk_get()->self = &w_wasm_worker;
-  entry(arg);
-  w_wasm_worker.current = NULL;
-}
-W_RT void w_main_finished(void) { __atomic_store_n(&w_main_done, 1, __ATOMIC_RELEASE); }
 W_RT WFiber *w_current(void) { return w_self()->current; }
 __attribute__((noinline)) W_RT WCatch **w_catch_slot(void) {
   WWorker *w = w_self();
@@ -6370,23 +6400,268 @@ __attribute__((noinline)) W_RT WCatch **w_catch_slot(void) {
   return &w->current->catch_top;
 }
 W_RT void w_mark_unwinding(void) { w_self()->current->unwinding = 1; }
+
+/* A panic or a cancellation leaves for c. An update between here and there
+   (it began under c or a boundary around it) lets go of its Shared, and what
+   the frames own is dropped. */
+#ifdef W_CL_CHAIN
+WCl *w_cl_top;
+#endif
+W_RT void w_wasm_abandon(WCatch *c) {
+  WWorker *w = w_self();
+  WFiber *f = w ? w->current : NULL;
+  if (f && f->in_update && f->upd_catch == c) w_update_end(&f->upd);
+#ifdef W_CL_CHAIN
+  while (w_cl_top != c->cl) w_cl_run(w_cl_top);
+#endif
+}
+
+/* clang 22 and later leave the exception's tag to the C library, which may
+   not have it yet */
+#if defined(__clang_major__) && __clang_major__ >= 22
+__asm__(".tagtype __c_longjmp i32\n.weak __c_longjmp\n__c_longjmp:\n");
+#endif
+__attribute__((noinline)) W_RT int w_guarded(WCatch *c, int (^body)(void)) {
+  WCatch **slot = w_catch_slot();
+  if (_setjmp(c->jb)) return -1;
+  if (slot) *slot = c;
+  return body();
+}
+W_RT void w_guard_end(WCatch *c) {
+  WCatch **slot = w_catch_slot();
+  if (slot) *slot = c->prev;
+  w_catch_end(c);
+}
+/* What clang's blocks ask of their runtime: no block outlives the call it is
+   made for, so none is copied. */
+void *_NSConcreteStackBlock[32];
+void _Block_object_assign(void *to, const void *from, const int flags) { (void)to; (void)from; (void)flags; }
+void _Block_object_dispose(const void *o, const int flags) { (void)o; (void)flags; }
+
+/* ---- the fibers' stacks ---- */
+
+char *w_wasm_sp_min;   /* the running task's stack ends here, less room for the runtime's own frames; NULL in main */
+#define W_WASM_ROOM 16384
+static inline void w_wasm_sp_set(char *p) { __asm__ volatile("local.get %0\nglobal.set __stack_pointer" : : "r"(p)); }
+__attribute__((noreturn, noinline, cold)) W_RT void w_wasm_stack_over(void) {
+  w_wasm_sp_min = NULL;
+  fflush(stdout);
+  fprintf(stderr, "panic: stack overflow\n  --> a task, whose stack is %zu KB (LIMEN_STACK_KB sets it)\n", w_wasm_worker.current->want / 1024);
+  _exit(1);
+}
+
+W_RT WFiber *w_fiber_new(void (*entry)(void *), void *arg, size_t size) {
+  WFiber *f = (WFiber *)w_alloc(sizeof(WFiber));
+  memset(f, 0, sizeof *f);
+  f->entry = entry; f->arg = arg; f->want = size;
+  return f;
+}
+/* A few finished tasks' stacks are kept for the next: linked by their first word. */
+W_RT void w_fiber_free(void *p) {
+  WFiber *f = (WFiber *)p;
+  WWorker *w = &w_wasm_worker;
+  if (f->map) {
+    if (w->npool < 16 && f->map_size == w_stack_size) { *(char **)f->map = w->pool; w->pool = f->map; w->npool++; }
+    else free(f->map);
+  }
+  free(f->save);
+  w_free(f);
+}
+static void w_wasm_stack(WFiber *f) {
+  WWorker *w = &w_wasm_worker;
+  if (w->pool && f->want == w_stack_size) { f->map = w->pool; w->pool = *(char **)f->map; w->npool--; }
+  else f->map = (char *)w_raw(f->want);
+  f->map_size = f->want;
+  f->sp = (void *)((uintptr_t)(f->map + f->want) & ~(uintptr_t)15);
+}
+
+#ifndef LIMEN_WASM_NO_TASKS
+#define W_ASYNCIFY(name) __attribute__((import_module("asyncify"), import_name(#name))) extern
+W_ASYNCIFY(start_unwind) void w_asy_start_unwind(void *);
+W_ASYNCIFY(stop_unwind) void w_asy_stop_unwind(void);
+W_ASYNCIFY(start_rewind) void w_asy_start_rewind(void *);
+W_ASYNCIFY(stop_rewind) void w_asy_stop_rewind(void);
+static int w_asy_state;   /* 1: frames are being taken apart; 2: put back */
+/* where frames are saved as they are taken apart; what they took is then
+   copied into the fiber. Untouched pages cost nothing. */
+static char w_asy_buf[4 << 20] __attribute__((aligned(16)));
+static struct { char *cur, *end; } w_asy;
+
+/* In a fiber: back to the scheduler. Returns when the fiber goes on. */
+__attribute__((noinline)) static void w_wasm_switch(void) {
+  if (w_asy_state == 2) { w_asy_state = 0; w_asy_stop_rewind(); return; }
+  w_asy_state = 1;
+  w_asy.cur = w_asy_buf; w_asy.end = w_asy_buf + sizeof w_asy_buf;
+  w_asy_start_unwind(&w_asy);
+}
+/* In the scheduler: run f until it waits or ends. Returns whether it ended. */
+__attribute__((noinline)) static int w_wasm_resume(WFiber *f) {
+  char *sp = w_wasm_sp();
+  w_wasm_sp_min = f->map ? f->map + W_WASM_ROOM : NULL;
+  w_wasm_sp_set((char *)f->sp);
+  WCl *cl = w_cl_top;
+  w_cl_top = f->cl;
+  if (f->saved.end) { w_asy_state = 2; w_asy_start_rewind(&f->saved); }
+  f->entry(f->arg);
+  int ended = w_asy_state != 1;
+  if (!ended) {
+    w_asy_stop_unwind();
+    w_asy_state = 0;
+  }
+  f->cl = w_cl_top;
+  w_cl_top = cl;
+  w_wasm_sp_set(sp);
+  w_wasm_sp_min = NULL;
+  if (!ended) {
+    size_t n = (size_t)(w_asy.cur - w_asy_buf);
+    if (n > f->save_cap) { free(f->save); f->save = (char *)w_raw(n); f->save_cap = n; }
+    memcpy(f->save, w_asy_buf, n);
+    f->saved.cur = f->save + n; f->saved.end = f->save + f->save_cap;
+  }
+  return ended;
+}
+#else   /* nothing waits, so nothing switches */
+static void w_wasm_switch(void) { w_wasm_refuse("tasks"); }
+static int w_wasm_resume(WFiber *f) { f->entry(f->arg); return 1; }
+#endif
+
+/* ---- the scheduler ---- */
+
+/* fibers run in the order they became runnable */
+int64_t w_wasm_queued;
+W_RT void w_ready(WFiber *f) {
+  f->next = NULL;
+  if (w_global_tail) w_global_tail->next = f; else w_global_head = f;
+  w_global_tail = f;
+  w_wasm_queued++;
+}
+W_RT void w_park(void (*after)(void *), void *arg) {
+  WWorker *w = &w_wasm_worker;
+  WFiber *f = w->current;
+  if (f->in_cb) w_fatal_c(W_CB_WAIT, f->in_cb);
+  w->after = after; w->after_arg = arg;
+  f->sp = w_wasm_sp();
+  if (w_prof_calls) f->prof = w_prof_get();
+  w_wasm_switch();
+}
+W_RT void w_prepare_park(void) { w_current()->park_state = W_PARKING; }
+W_RT void w_park_commit(void *p) {
+  WFiber *f = (WFiber *)p;
+  if (f->park_state == W_PARKING) f->park_state = W_PARKED;
+  else { f->park_state = W_RUNNING; w_ready(f); }   /* woken before it finished parking */
+}
+W_RT void w_park_now(void) { w_park(w_park_commit, w_current()); }
+static void w_yield_after(void *p) { w_ready((WFiber *)p); }
+W_RT void w_yield(void) {
+  WFiber *f = w_current();
+  if (!f || f->in_cb || f->in_update) return;
+  w_park(w_yield_after, f);
+}
+W_RT void w_wake(WFiber *f) {
+  int old = f->park_state;
+  f->park_state = W_NOTIFIED;
+  if (old == W_PARKED) { f->park_state = W_RUNNING; w_ready(f); }
+}
+/* Ring the timers that are due. Returns how long until the next, in ns, 0
+   when one rang, or -1 when there is none. */
+static int64_t w_wasm_timers(void) {
+  int rang = 0;
+  while (w_tm_n > 0) {
+    WTimer *t = w_tm_heap[0];
+    int64_t d = t->at - w_mono_ns();
+    if (d > 0) return rang ? 0 : d;
+    w_tm_unlink(t);
+    rang = 1;
+    if (t->fire) t->fire(t->arg);
+    else { WFiber *f = t->f; if (w_tok_claim(t->sel, t->idx)) w_wake(f); }
+  }
+  return rang ? 0 : -1;
+}
+int32_t w_wasm_ticks;
+static int32_t w_wasm_every = 1024;   /* checks between looks at the clock: about a millisecond of them */
+static int64_t w_wasm_looked;
+W_RT void w_wasm_tick(void) {
+  w_wasm_ticks = w_wasm_every;
+  if (w_tm_n == 0 || w_virtual) return;
+  int64_t now = w_mono_ns(), d = now - w_wasm_looked;
+  w_wasm_looked = now;
+  if (d < 500000 && w_wasm_every < 1 << 20) w_wasm_every *= 2;
+  else if (d > 2000000 && w_wasm_every > 64) w_wasm_every /= 2;
+  (void)w_wasm_timers();
+}
+/* Run what can run. Returns 0 once main has ended, *done is set or it is
+   past `until` (when that is not 0); otherwise how long until the next
+   timer, in ns, or -1 when nothing is left that could wake a task. */
+static int64_t w_wasm_run(const int32_t *done, int64_t until) {
+  WWorker *w = &w_wasm_worker;
+  for (;;) {
+    if ((done && *done) || (until && w_mono_ns() > until)) return 0;
+    /* now and then the timers first, so tasks that never stop waking each
+       other do not hold up a deadline */
+    if (w_tm_n > 0 && !w_virtual && ++w->tick % W_GLOBAL_EVERY == 0) (void)w_wasm_timers();
+    WFiber *f = w_global_head;
+    if (!f) {
+      fflush(stdout);
+      if (w_virtual) { if (w_tm_advance()) continue; return -1; }
+      int64_t d = w_wasm_timers();
+      if (d == 0) continue;
+      return d;
+    }
+    w_global_head = f->next;
+    if (!f->next) w_global_tail = NULL;
+    f->next = NULL;
+    w_wasm_queued--;
+#ifndef LIMEN_WASM_NO_TASKS
+    if (!f->map && f != w_main_fiber) w_wasm_stack(f);
+#endif
+    w->current = f;
+    if (w_prof_calls) w_prof_set(f->prof);
+    int ended = w_wasm_resume(f);
+    w->current = NULL;
+    if (ended) {
+      if (f == w_main_fiber) return 0;
+      w_fiber_free(f);
+      continue;
+    }
+    void (*a)(void *) = w->after;
+    w->after = NULL;
+    a(w->after_arg);
+  }
+}
+static void w_wasm_start(void) {
+  /* a task's stack holds only what C keeps in memory: the locals WebAssembly
+     itself holds are elsewhere */
+  w_stack_size = 256 * 1024;
+  const char *e = getenv("LIMEN_STACK_KB");
+  if (e && atol(e) > 0) w_stack_size = (size_t)atol(e) * 1024;
+  if (w_stack_size < 2 * W_WASM_ROOM) w_stack_size = 2 * W_WASM_ROOM;
+  w_self_tls = &w_wasm_worker; w_stk_get()->self = &w_wasm_worker;
+}
+W_RT void w_run(void (*entry)(void *), void *arg) {
+  w_wasm_start();
+  w_main_fiber = &w_wasm_main;
+  w_wasm_main.entry = entry; w_wasm_main.arg = arg;
+  w_wasm_main.sp = w_wasm_sp() - 1024;   /* main has the rest of the program's own stack */
+  w_ready(&w_wasm_main);
+  for (;;) {
+    int64_t d = w_wasm_run(NULL, 0);
+    if (d == 0) break;
+    if (d < 0) w_fatal_c("all tasks are blocked (deadlock)", "every task is waiting");
+    struct timespec ts = { (time_t)(d / 1000000000), (long)(d % 1000000000) };
+    nanosleep(&ts, NULL);
+  }
+  free(w_wasm_main.save);
+}
+W_RT void w_main_finished(void) { w_main_done = 1; }
+
+/* the profiler has no timer to sample with: it counts calls */
 W_RT void w_prof_start(const char *const *names, int64_t *calls, int64_t *samples, int32_t n) {
-  (void)names; (void)samples; (void)n;
-  w_prof_calls = calls;   /* counts calls; there is no timer to sample with */
+  w_prof_names = names; w_prof_calls = calls; w_prof_samples = samples; w_prof_n = n;
 }
 
-/* Nothing can wake a fiber that waits: every wait is refused. */
-W_RT void w_prepare_park(void) { w_wasm_refuse("w_prepare_park"); }
-W_RT void w_park_now(void) { w_wasm_refuse("w_park_now"); }
-W_RT void w_park(void (*after)(void *), void *arg) { (void)after; (void)arg; w_wasm_refuse("w_park"); }
-W_RT void w_wake(WFiber *f) { (void)f; w_wasm_refuse("w_wake"); }
-
-/* Clock.sleep: the thread sleeps, as there is nothing else to run */
-W_RT void Cap_sleep(int64_t ms) {
-  if (ms <= 0) return;
-  struct timespec ts = { (time_t)(ms / 1000), (long)(ms % 1000) * 1000000 };
-  while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
-}
+/* No signal comes to a WebAssembly program: channels nothing sends on. */
+W_RT WChan *w_stop_requested(size_t esz) { return w_chan_new(0, esz, NULL, NULL, "stop_requested"); }
+W_RT WChan *w_signal_on(WStr *name, size_t esz, const char *where) { (void)w_signal_of(name, where); return w_chan_new(1, esz, NULL, NULL, where); }
 
 /* stdin: one reader, so no lock, and a read that blocks */
 char *w_in_buf;
@@ -6414,43 +6689,55 @@ W_RT WStr *w_crypto(int64_t op, WStr *a, WStr *b, WStr *c, WStr *d) {
   WStr *s = Str_new((int64_t)strlen(m) + 1); s->data[0] = 1; memcpy(s->data + 1, m, strlen(m)); return s;
 }
 
-/* tasks and groups */
-W_WASM_REFUSE(WGroup *, w_group_new, (int ordered))
-W_WASM_REFUSE(WGroup *, w_group_new_until, (int64_t ms, int ordered))
-W_WASM_REFUSE(WGroup *, w_group_new_until_recv, (WChan *c, int ordered))
-W_WASM_REFUSE(WChan *, w_stop_requested, (size_t esz))
-W_WASM_REFUSE(WChan *, w_signal_on, (WStr *name, size_t esz, const char *where))
-W_WASM_REFUSE(void, w_group_cancel, (WGroup *g))
-W_WASM_REFUSE(void, w_scope_push, (WScope *sc, WGroup *g))
-W_WASM_REFUSE(void, w_scope_pop, (WScope *sc))
-W_WASM_REFUSE(void, w_scope_land, (WCatch *c, WScope *sc))
-W_WASM_REFUSE(void, w_spawn, (WGroup *g, WClo *fn, void (*run)(WTask *), size_t slot, bool keep))
-W_WASM_REFUSE(void, w_group_wait, (WGroup *g, int cancellable))
-W_WASM_REFUSE(void, w_group_cleanup, (WGroup *g))
-W_WASM_REFUSE(void, w_group_release_tasks, (WGroup *g))
-W_WASM_REFUSE(void, w_group_reraise, (WGroup *g))
-W_WASM_REFUSE(void, Group_drop, (WGroup *g))
-/* channels and select */
-W_WASM_REFUSE(WChan *, w_chan_new, (int64_t cap, size_t esz, void (*edrop)(void *), void (*eshare)(void *), const char *where))
-W_WASM_REFUSE(void, Chan_drop, (WChan *c))
-W_WASM_REFUSE(void, Chan_show, (WBuf *b, WChan *c, bool top))
-W_WASM_REFUSE(WChWait *, w_chq_pop_live, (WChWait **h, WChWait **t))
-W_WASM_REFUSE(void, w_chan_send, (WChan *c, void *v, const char *where))
-W_WASM_REFUSE(bool, w_chan_recv, (WChan *c, void *out))
-W_WASM_REFUSE(void, w_chan_close, (WChan *c, const char *where))
-W_WASM_REFUSE(int, w_select, (WSelOp *ops, int n, int has_default, const char *where))
 /* sockets and TLS */
-W_WASM_REFUSE(WIo, Cap_listen_on, (WCap *l, WStr *addr))
-W_WASM_REFUSE(WIo, Cap_listen_on_tls, (WCap *l, WStr *addr, WStr *cert, WStr *key))
+/* What a capability refuses is refused as it is everywhere, with Denied; what
+   it grants, WebAssembly has nothing to do with: Failed. */
+static WIo w_wasm_addr(WCap *c, WStr *addr, bool udp, const char *what) {
+  char h[256], m[400]; int port;
+  if (w_revoked(c)) { snprintf(m, sizeof m, "%s: revoked", what); return io_err(1, m); }
+  if (!w_parse_addr(addr, h, sizeof h, &port)) return io_err(2, "address must be HOST:PORT");
+  if (!(udp ? net_permits_udp(c, h, port) : net_permits(c, h, port))) {
+    snprintf(m, sizeof m, "%s: %s:%d%s is not granted", what, h, port, udp ? "/udp" : "");
+    return io_err(1, m);
+  }
+  snprintf(m, sizeof m, "%s: there are no sockets in WebAssembly", what);
+  return io_err(2, m);
+}
+W_RT WIo Cap_listen_on(WCap *l, WStr *addr) { return w_wasm_addr(l, addr, false, "listen"); }
+W_RT WIo Cap_listen_on_tls(WCap *l, WStr *addr, WStr *cert, WStr *key) { (void)cert; (void)key; return w_wasm_addr(l, addr, false, "listen"); }
+W_RT WIo Cap_listen_udp(WCap *l, WStr *addr) { return w_wasm_addr(l, addr, true, "listen"); }
+W_RT WIo Cap_net_connect(WCap *n, WStr *addr) { return w_wasm_addr(n, addr, false, "net"); }
+W_RT WIo Cap_net_connect_tls(WCap *n, WStr *addr) { return w_wasm_addr(n, addr, false, "net"); }
+W_RT WIo w_net_connect_tls(WCap *n, WStr *addr, int offer) { (void)offer; return w_wasm_addr(n, addr, false, "net"); }
+W_RT WIo Cap_net_udp(WCap *n, WStr *addr) { return w_wasm_addr(n, addr, true, "net"); }
+static WIo w_wasm_no_tls(WCap *n) { return w_revoked(n) ? io_err(1, "net: revoked") : io_err(2, "tls: there are no sockets in WebAssembly"); }
+W_RT WIo Cap_net_trusting(WCap *n, WStr *pem) { (void)pem; return w_wasm_no_tls(n); }
+W_RT WIo Cap_net_presenting(WCap *n, WStr *cert, WStr *key) { (void)cert; (void)key; return w_wasm_no_tls(n); }
+W_RT WIo Cap_net_offering(WCap *n, L_Str *protos) { (void)protos; return w_wasm_no_tls(n); }
+W_RT void *w_tls_client_dup(void *v) { return v; }
+W_RT void w_tls_client_drop(void *v) { (void)v; }
+static WIo w_wasm_exec(WCap *x, WStr *prog_s, L_Str *args) {
+  if (w_revoked(x)) return io_err(1, "exec: revoked");
+  if (memchr(prog_s->data, 0, (size_t)prog_s->len)) return io_err(2, "exec: the program name contains a NUL byte");
+  for (int64_t i = 0; i < args->len; i++)
+    if (memchr(args->data[i]->data, 0, (size_t)args->data[i]->len)) return io_err(2, "exec: an argument contains a NUL byte");
+  char *prog = w_strndup(prog_s->data, (size_t)prog_s->len);
+  char **argv = (char **)w_raw(sizeof(char *) * (size_t)(args->len + 1));
+  for (int64_t i = 0; i < args->len; i++) argv[i] = w_strndup(args->data[i]->data, (size_t)args->data[i]->len);
+  argv[args->len] = NULL;
+  WBuf b; buf_init(&b);
+  int kind = 1;
+  buf_puts(&b, "exec: `"); buf_puts(&b, prog);
+  if (exec_permits(x, prog, argv, args->len)) { kind = 2; buf_puts(&b, "`: WebAssembly runs no other programs"); }
+  else buf_puts(&b, exec_permits(x, prog, NULL, -1) ? "` is not granted with these arguments" : "` is not granted");
+  for (int64_t i = 0; i < args->len; i++) free(argv[i]);
+  free(argv); free(prog);
+  WIo r = { kind, NULL, buf_take(&b), NULL };
+  return r;
+}
+W_RT WIo Cap_exec_run(WCap *x, WStr *prog_s, L_Str *args) { return w_wasm_exec(x, prog_s, args); }
+W_RT WIo Cap_exec_replace(WCap *x, WStr *prog_s, L_Str *args) { return w_wasm_exec(x, prog_s, args); }
 W_WASM_REFUSE(WIo, Cap_accept, (WCap *l))
-W_WASM_REFUSE(WIo, Cap_net_connect, (WCap *n, WStr *addr))
-W_WASM_REFUSE(WIo, Cap_net_connect_tls, (WCap *n, WStr *addr))
-W_WASM_REFUSE(WIo, Cap_net_trusting, (WCap *n, WStr *pem))
-W_WASM_REFUSE(WIo, Cap_net_presenting, (WCap *n, WStr *cert, WStr *key))
-W_WASM_REFUSE(WIo, Cap_net_offering, (WCap *n, L_Str *protos))
-W_WASM_REFUSE(WIo, w_net_connect_tls, (WCap *n, WStr *addr, int offer))
-W_WASM_REFUSE(WIo, Cap_net_udp, (WCap *n, WStr *addr))
-W_WASM_REFUSE(WIo, Cap_listen_udp, (WCap *l, WStr *addr))
 W_WASM_REFUSE(WIo, Cap_udp_recv, (WCap *c))
 W_WASM_REFUSE(WIo, Cap_udp_recv_within, (WCap *c, WCap *clock, int64_t ms))
 W_WASM_REFUSE(WIo, Cap_udp_recv_from, (WCap *c))
@@ -6469,12 +6756,99 @@ W_WASM_REFUSE(WIo, Cap_conn_write_until, (WCap *c, WStr *s, int64_t at, int64_t 
 W_WASM_REFUSE(void, Cap_sock_close, (WCap *c))
 W_WASM_REFUSE(void, w_sock_release_fd, (int fd))
 W_WASM_REFUSE(void, w_tls_release, (WCap *c))
-W_WASM_REFUSE(void *, w_tls_client_dup, (void *v))
-W_WASM_REFUSE(void, w_tls_client_drop, (void *v))
-/* programs, blocking C calls, SQL */
-W_WASM_REFUSE(WIo, Cap_exec_run, (WCap *x, WStr *prog_s, L_Str *args))
-W_WASM_REFUSE(WIo, Cap_exec_replace, (WCap *x, WStr *prog_s, L_Str *args))
-W_WASM_REFUSE(void, w_block_wait, (WBlock *b))
-W_WASM_REFUSE(WStr *, w_sql_run, (const void *const *api, int64_t db, WStr *text, WStr *params, int64_t mode))
-W_WASM_REFUSE(WStr *, w_sql_open, (const void *const *api, WStr *root, WStr *name, int64_t flags))
+/* a C call that blocks blocks the program: there is one thread */
+W_RT void w_block_wait(WBlock *b) { b->run(b); b->pooled = 0; }
+
+#ifdef LIMEN_WASM_LIB
+/* ---- a library: functions JavaScript calls ----
+   A program with `@export` functions is built without a main. JavaScript
+   (limen_wasm.js) writes a call's arguments into memory from limen_alloc,
+   starts it with limen_call, and runs the scheduler with limen_run until the
+   call's state says it is over; a call is a task, so several can be under
+   way at once. w_export_run, which cgen writes, reads the arguments, calls
+   the function and writes its result. Values cross as bytes: numbers little
+   endian, a Str or Bytes its length (32 bits) then its bytes, a list its
+   length then its items, a struct its fields, an enum its variant (32 bits)
+   then what it holds. */
+typedef struct { const char *p, *end; } WIn;
+static void w_in(WIn *in, void *to, size_t n) {
+  if ((size_t)(in->end - in->p) < n) w_panic_c("a call from JavaScript ends early", "?");
+  memcpy(to, in->p, n);
+  in->p += n;
+}
+static inline uint32_t w_in_len32(WIn *in) { uint32_t n; w_in(in, &n, 4); return n; }
+static WStr *w_in_str(WIn *in) {
+  uint32_t n = w_in_len32(in);
+  if ((size_t)(in->end - in->p) < n) w_panic_c("a call from JavaScript ends early", "?");
+  WStr *s = Str_from(in->p, (int64_t)n);
+  in->p += n;
+  return s;
+}
+static inline void w_out(WBuf *b, const void *p, size_t n) { buf_putn(b, (const char *)p, (int64_t)n); }
+static void w_out_len32(WBuf *b, int64_t n) {
+  if (n > INT32_MAX) w_panic_c("too long to give to JavaScript", "?");
+  uint32_t k = (uint32_t)n;
+  w_out(b, &k, 4);
+}
+static void w_out_str(WBuf *b, WStr *s) { w_out_len32(b, s->len); w_out(b, s->data, (size_t)s->len); }
+
+/* A call. JavaScript reads the first three fields. */
+typedef struct {
+  int32_t state;             /* 0: under way; 1: returned, `out` is the result; 2: panicked, `out` is the message, a NUL and the place */
+  char *out; int32_t out_len;
+  int32_t fn; char *in; int32_t in_len;
+  WBuf buf;                  /* the result as it is written */
+} WExport;
+static void w_export_run(int32_t fn, WIn *in, WBuf *out);
+
+static void w_export_entry(void *p) {
+  WExport *x = (WExport *)p;
+  WCatch c;
+  w_catch_init(&c);
+  c.prev = NULL;
+  WCatch **slot = w_catch_slot();
+  if (_setjmp(c.jb) == 0) {
+    WCatch *guard __attribute__((cleanup(w_catch_land))) = &c;
+    *slot = &c;
+    WIn in = { x->in, x->in + x->in_len };
+    buf_init(&x->buf);
+    w_export_run(x->fn, &in, &x->buf);
+    *slot = NULL;
+    w_catch_release(&c);
+    x->out = x->buf.p; x->out_len = (int32_t)x->buf.len;
+    x->state = 1;
+  } else {
+    w_catch_release(&c);
+    free(x->buf.p);
+    size_t m = strlen(c.msg), w = strlen(c.where);
+    x->out = (char *)w_raw(m + 1 + w); x->out_len = (int32_t)(m + 1 + w);
+    memcpy(x->out, c.msg, m + 1); memcpy(x->out + m + 1, c.where, w);
+    free(c.msg); free(c.where);
+    x->state = 2;
+  }
+  fflush(stdout);
+}
+#define W_EXPORT(name) __attribute__((export_name(#name))) name
+void W_EXPORT(limen_init)(void) { w_init(0, NULL); w_wasm_start(); }
+void *W_EXPORT(limen_alloc)(int32_t n) { return w_raw((size_t)n); }
+/* `in` is the call's from here on */
+WExport *W_EXPORT(limen_call)(int32_t fn, char *in, int32_t len) {
+  WExport *x = (WExport *)w_raw(sizeof *x);
+  memset(x, 0, sizeof *x);
+  x->fn = fn; x->in = in; x->in_len = len;
+  size_t stack = w_stack_size > 1 << 20 ? w_stack_size : 1 << 20;
+  w_ready(w_fiber_new(w_export_entry, x, stack));
+  return x;
+}
+/* Runs what can run, until x (if given) is over or about ms have passed
+   (if not 0). Returns how many ms until something can run again, 0 when
+   it can now, or -1 when nothing will. */
+double W_EXPORT(limen_run)(const WExport *x, double ms) {
+  int64_t d = w_wasm_run(x ? &x->state : NULL, ms > 0 ? w_mono_ns() + (int64_t)(ms * 1e6) : 0);
+  return d > 0 ? (double)d / 1e6 : (double)d;
+}
+void W_EXPORT(limen_end)(WExport *x) { free(x->in); free(x->out); free(x); }
+/* for tests: how many objects are alive */
+double W_EXPORT(limen_live)(void) { return (double)w_live(); }
+#endif
 #endif /* LIMEN_WASM */

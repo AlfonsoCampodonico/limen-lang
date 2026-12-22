@@ -38,8 +38,9 @@ pub fn tls_marker() -> Str {
 }
 
 // Follows the runtime in a program where no task can be cancelled.
+// WebAssembly keeps the checks: they are also what sees a stack overflow.
 pub fn no_checkpoints() -> Str {
-    "/* no group here has a deadline, so no task is ever cancelled */\n#undef W_CHECK\n#define W_CHECK() do \{ } while (0)"
+    "/* no group here has a deadline, so no task is ever cancelled */\n#ifndef LIMEN_WASM\n#undef W_CHECK\n#define W_CHECK() do \{ } while (0)\n#undef W_CHECK_FAR\n#define W_CHECK_FAR(n) do \{ } while (0)\n#endif"
 }
 
 // A `dyn` vtable to define: its key, the boxed type, its methods.
@@ -107,6 +108,9 @@ struct Cg {
     chan_tys: List[types.Ty],
     dyns: List[DynBox],
     // types of owned locals, which need a drop-through-pointer function
+    // what `catch` returns, with the type inside its Ok, once per C name
+    catch_tys: List[(types.Ty, types.Ty)],
+    catch_names: Map[Str, Bool],
     cell_tys: List[types.Ty],
     // the C names of cell_tys, so a new local's type is found in one lookup
     cell_names: Map[Str, Bool],
@@ -137,6 +141,18 @@ struct Cg {
     // longjmps back into the function, and the deferred body (and the
     // cleanups after it) must see their latest values and owned flags
     vols: List[Int],
+    // for WebAssembly: what a `defer` or a deadline guards is a block
+    // (clang's), called by the one function that calls setjmp, w_guarded.
+    // A call of setjmp gives every call in its function a handler of its
+    // own there, and the code grew with the square of the function's length
+    // (a `main` of 700 lines was 15 MB).
+    wasm: Bool,
+    // the current function has a guard; and the code being written is in
+    // such a block, where leaving it takes a code (w_guarded)
+    guarded: Bool,
+    in_block: Bool,
+    // the loops around it inside the block
+    block_loops: Int,
     // the function's locals that hold no reference of their own (own.views)
     views: List[Int],
     pure: Map[Str, pure.Info],
@@ -1444,29 +1460,12 @@ fn rhs_into(mut self: Cg, ind: Str, dst: Str, t: types.Ty, r: ir.Rhs) {
         },
         Catch(clo, rt) => {
             // run the closure under a panic boundary: Ok(value), or Err(message)
-            let fv = var(atom_var(clo))
-            let ct = self.ctype(rt)
-            let ok = self.mk_enum(t, 0, ["r_"])
-            let err = self.mk_enum(t, 1, ["m_"])
-            self.line(ind, "\{")
-            self.line(ind, "  WCatch c_;")
-            self.line(ind, "  w_catch_init(&c_);")
-            self.line(ind, "  WCatch **slot_ = w_catch_slot();")
-            self.line(ind, "  if (_setjmp(c_.jb) == 0) \{")
-            self.line(ind, "    WCatch *guard_ __attribute__((cleanup(w_catch_land))) = &c_;")
-            self.line(ind, "    *slot_ = &c_;")
-            self.line(ind, "    {ct} r_ = (({ct} (*)(WClo*))({fv})->fn)({fv});")
-            self.line(ind, "    *slot_ = c_.prev;")
-            self.line(ind, "    w_catch_end(&c_);")
-            self.line(ind, "    {dst} = {ok};")
-            self.line(ind, "  } else \{")
-            self.line(ind, "    w_catch_release(&c_);")
-            self.line(ind, "    if (c_.cancel) w_cancel_unwind();   /* a cancellation passes through `catch` */")
-            self.line(ind, "    WStr *m_ = Str_from(c_.msg, (int64_t)strlen(c_.msg));")
-            self.line(ind, "    free(c_.msg); free(c_.where);")
-            self.line(ind, "    {dst} = {err};")
-            self.line(ind, "  }")
-            self.line(ind, "}")
+            let n = self.cname(t)
+            if self.catch_names.get(n).is_none() {
+                self.catch_names[n] = true
+                self.catch_tys.push((t, rt))
+            }
+            self.line(ind, "{dst} = w_try_{n}({var(atom_var(clo))});")
         },
         CallC(cs, args, _, sp) if cs.lib == "limen" => {
             // the runtime's own helpers (ffi.runtime_fns)
@@ -2549,7 +2548,13 @@ fn owns_memory(t: types.Ty) -> Bool {
 // A `mut` parameter is never volatile: its pointer never changes, and
 // writes through it reach memory before any call that can panic.
 fn vol(self: Cg, v: ir.Var) -> Str {
-    if intset.mem(self.vols, v.id) && !v.by_ref { " volatile" } else { "" }
+    if intset.mem(self.vols, v.id) && !v.by_ref { self.shared_word() } else { "" }
+}
+
+// How a local that guarded statements and those around them both use is
+// declared.
+fn shared_word(self: Cg) -> Str {
+    if self.wasm { " __block" } else { " volatile" }
 }
 
 // Note that owned locals of type `t` need w_dp_<CName>.
@@ -2574,7 +2579,7 @@ fn cell_decl(mut self: Cg, ind: Str, v: ir.Var, on: Bool) {
     self.line(ind, "uint8_t{self.vol(v)} {var(v)}_o = {if on { 1 } else { 0 }};")
     let n = self.cname(v.ty)
     let x = var(v)
-    self.line(ind, "WCl {x}_cl __attribute__((cleanup(w_cl_run))) = \{ (void*)&{x}, (uint8_t*)&{x}_o, w_dp_{n} };")
+    self.line(ind, "W_CL({x}, w_dp_{n});")
 }
 
 fn set_owned(mut self: Cg, ind: Str, v: ir.Var, on: Bool) {
@@ -2986,7 +2991,51 @@ fn loop_body(mut self: Cg, ind: Str, idx: Int, body: List[ir.Stmt]) {
     // a cancellation checkpoint first, on every iteration (W_CHECK in the
     // runtime), so a cancelled task stops in code that never waits
     self.line(ind, "W_CHECK();")
+    self.block_loops = self.block_loops + 1
     self.stmts(ind, body)
+    self.block_loops = self.block_loops - 1
+}
+
+// What a guard's boundary does when a panic or a cancellation lands on it:
+// the deferred body, then on it goes.
+fn guard_landed(mut self: Cg, ind: Str, g: Str, handler: List[ir.Stmt]) {
+    self.line(ind, "    w_catch_end(&{g});")
+    self.line(ind, "    int cancel_ = {g}.cancel;")
+    self.line(ind, "    char m_[1024] = \"\", w_[512] = \"\";")
+    self.line(ind, "    if (!cancel_) \{ snprintf(m_, sizeof m_, \"%s\", {g}.msg); snprintf(w_, sizeof w_, \"%s\", {g}.where); free({g}.msg); free({g}.where); }")
+    self.stmts(ind + "    ", handler)
+    self.line(ind, "    if (cancel_) w_cancel_unwind();")
+    self.line(ind, "    w_panic_c(m_, w_);")
+}
+
+// The guarded statements `body` as a block, called: `{g}code` is then how
+// it was left, -1 for a panic or a cancellation (w_guarded, limen_rt.h).
+fn block(mut self: Cg, ind: Str, g: Str, body: List[ir.Stmt]) {
+    let (in_block, loops) = (self.in_block, self.block_loops)
+    self.in_block = true
+    self.block_loops = 0
+    self.line(ind, "  int {g}code = w_guarded(&{g}, ^int(void) \{")
+    self.stmts(ind + "    ", body)
+    self.line(ind, "    return 0;")
+    self.line(ind, "  });")
+    self.in_block = in_block
+    self.block_loops = loops
+}
+
+// After such a block: go where a `return`, `break` or `continue` in it was
+// going.
+fn leave(mut self: Cg, ind: Str, g: Str, body: List[ir.Stmt]) {
+    let ways = leaves(body)
+    if ways.contains("return") {
+        self.line(ind, "  if ({g}code == 1) return {if self.in_block { "1" } else { "ret_" }};")
+    }
+    let out = self.in_block && self.block_loops == 0
+    if ways.contains("break") {
+        self.line(ind, "  if ({g}code == 2) {if out { "return 2" } else { "break" }};")
+    }
+    if ways.contains("continue") {
+        self.line(ind, "  if ({g}code == 3) {if out { "return 3" } else { "continue" }};")
+    }
 }
 
 fn stmt(mut self: Cg, ind: Str, s: ir.Stmt) {
@@ -3063,11 +3112,12 @@ fn stmt(mut self: Cg, ind: Str, s: ir.Stmt) {
                     for sl in slots {
                         let k = "k{sl.sid}_"
                         let ct = self.ctype(sl.ty)
-                        self.line(ind, "  {ct} {k}; uint8_t {k}_o = 0;")
+                        let sh = if self.wasm && self.guarded { " __block" } else { "" }
+                        self.line(ind, "  {ct}{sh} {k}; uint8_t{sh} {k}_o = 0;")
                         if owns_memory(sl.ty) {
                             self.add_cell_ty(sl.ty)
                             let n = self.cname(sl.ty)
-                            self.line(ind, "  WCl {k}_cl __attribute__((cleanup(w_cl_run))) = \{ (void*)&{k}, (uint8_t*)&{k}_o, w_dp_{n} };")
+                            self.line(ind, "  W_CL({k}, w_dp_{n});")
                         }
                     }
                     self.stmt(ind + "  ", s)
@@ -3077,12 +3127,12 @@ fn stmt(mut self: Cg, ind: Str, s: ir.Stmt) {
                 _ => self.plain_loop(ind, idx, body),
             }
         },
-        Break => self.line(ind, "break;"),
-        Continue => self.line(ind, "continue;"),
+        Break => self.line(ind, if self.in_block && self.block_loops == 0 { "return 2;" } else { "break;" }),
+        Continue => self.line(ind, if self.in_block && self.block_loops == 0 { "return 3;" } else { "continue;" }),
         Return(x) => {
             self.release_moved(ind, [x])
             let a = self.atom(x)
-            self.line(ind, "return {a};")
+            self.line(ind, if self.in_block { "\{ ret_ = {a}; return 1; }" } else { "return {a};" })
         },
         Drop(v) => {
             if is_scalar(v.ty) {
@@ -3102,6 +3152,18 @@ fn stmt(mut self: Cg, ind: Str, s: ir.Stmt) {
             // allocated stays with the enclosing boundary: an outer
             // variable may now point at it.
             let g = "g{n}_"
+            if self.wasm {
+                self.line(ind, "\{")
+                self.line(ind, "  WCatch {g}; WCatch *const {g}p = &{g};")
+                self.line(ind, "  w_catch_init({g}p);")
+                self.block(ind, g, body)
+                self.line(ind, "  if ({g}code < 0) \{")
+                self.guard_landed(ind, g, handler)
+                self.line(ind, "  }")
+                self.leave(ind, g, body)
+                self.line(ind, "}")
+                return
+            }
             self.line(ind, "\{")
             self.line(ind, "  WCatch {g};")
             self.line(ind, "  w_catch_init(&{g});")
@@ -3111,13 +3173,7 @@ fn stmt(mut self: Cg, ind: Str, s: ir.Stmt) {
             self.line(ind, "    if ({g}slot) *{g}slot = &{g};")
             self.stmts(ind + "    ", body)
             self.line(ind, "  } else \{")
-            self.line(ind, "    w_catch_end(&{g});")
-            self.line(ind, "    int cancel_ = {g}.cancel;")
-            self.line(ind, "    char m_[1024] = \"\", w_[512] = \"\";")
-            self.line(ind, "    if (!cancel_) \{ snprintf(m_, sizeof m_, \"%s\", {g}.msg); snprintf(w_, sizeof w_, \"%s\", {g}.where); free({g}.msg); free({g}.where); }")
-            self.stmts(ind + "    ", handler)
-            self.line(ind, "    if (cancel_) w_cancel_unwind();")
-            self.line(ind, "    w_panic_c(m_, w_);")
+            self.guard_landed(ind, g, handler)
             self.line(ind, "  }")
             self.line(ind, "}")
         },
@@ -3131,6 +3187,16 @@ fn stmt(mut self: Cg, ind: Str, s: ir.Stmt) {
             let ga = self.atom(g)
             self.line(ind, "\{")
             self.line(ind, "  WScope {b}sc; w_scope_push(&{b}sc, {ga});")
+            if self.wasm {
+                self.line(ind, "  WCatch {b}; WCatch *const {b}p = &{b};")
+                self.line(ind, "  w_catch_init({b}p);")
+                self.block(ind, b, body)
+                self.line(ind, "  if ({b}code < 0) w_scope_land(&{b}, &{b}sc); else w_guard_end({b}p);")
+                self.line(ind, "  w_scope_pop(&{b}sc);")
+                self.leave(ind, b, body)
+                self.line(ind, "}")
+                return
+            }
             self.line(ind, "  WCatch {b};")
             self.line(ind, "  w_catch_init(&{b});")
             self.line(ind, "  WCatch **{b}slot = w_catch_slot();")
@@ -3146,6 +3212,10 @@ fn stmt(mut self: Cg, ind: Str, s: ir.Stmt) {
         },
         GuardEnd(n) => {
             let g = "g{n}_"
+            if self.wasm {
+                self.line(ind, "w_guard_end({g}p);")
+                return
+            }
             self.line(ind, "if ({g}slot) *{g}slot = {g}.prev;")
             self.line(ind, "w_catch_end(&{g});")
         },
@@ -3398,7 +3468,7 @@ fn plain_loop(mut self: Cg, ind: Str, idx: Int, body: List[ir.Stmt]) {
             let xa = self.atom(f.x)
             self.line(ind, "        for (int64_t k_ = 0; k_ < m_; k_++) d_[k_] = {xa};")
             self.line(ind, "        {var(f.v)}->len += m_; {var(f.i)} += m_; o_ += m_;")
-            self.line(ind, "        W_CHECK();")
+            self.line(ind, "        W_CHECK_FAR(m_);")
             self.line(ind, "      }")
             self.line(ind, "    }")
             self.line(ind, "  } else \{")
@@ -3445,7 +3515,7 @@ fn signature(mut self: Cg, f: ir.Fn) -> Str {
     let mut ps: List[Str] = if f.is_closure { ["WClo* self_"] } else { [] }
     for v in f.params {
         let ct = self.ctype(v.ty)
-        ps.push(if v.by_ref { "{ct}* {var_name(v)}" } else { "{ct}{self.vol(v)} {var(v)}" })
+        ps.push(if v.by_ref { "{ct}* {var_name(v)}" } else { "{ct}{if self.wasm && self.vol(v) != "" { " in_" } else { self.vol(v) + " " }}{var(v)}" })
     }
     let rt = self.ctype(f.ret)
     "{if self.exported.contains(f.fname) { "" } else { "static " }}{rt} {f.fname}({if ps.is_empty() { "void" } else { ps.join(", ") }})"
@@ -3508,6 +3578,33 @@ fn guard_vols(body: List[ir.Stmt]) -> List[Int] {
     vols_in([], body)
 }
 
+// The ways out of `ss` besides its end: "return", and "break" and
+// "continue" of a loop around it.
+fn leaves(ss: List[ir.Stmt]) -> List[Str] {
+    let mut found: List[Str] = []
+    for s in ss {
+        found = found + match s {
+            Return(_) => ["return"],
+            Break => ["break"],
+            Continue => ["continue"],
+            If(_, a, b) | Guard(_, a, b) => leaves(a) + leaves(b),
+            Scope(_, b) => leaves(b),
+            Loop(b) => leaves(b).filter(|w| w == "return"),
+            _ => [],
+        }
+    }
+    found.distinct()
+}
+
+fn has_guard(ss: List[ir.Stmt]) -> Bool {
+    ss.any(|s| match s {
+        Guard(..) | Scope(..) => true,
+        If(_, a, b) => has_guard(a) || has_guard(b),
+        Loop(b) => has_guard(b),
+        _ => false,
+    })
+}
+
 fn vols_in(acc: List[Int], ss: List[ir.Stmt]) -> List[Int] {
     ss.fold(acc, |acc, s| match s {
         Guard(_, h, b) => {
@@ -3528,6 +3625,9 @@ fn vols_in(acc: List[Int], ss: List[ir.Stmt]) -> List[Int] {
 
 fn fn_body(mut self: Cg, f: ir.Fn) {
     self.vols = guard_vols(f.body)
+    self.guarded = has_guard(f.body)
+    self.in_block = false
+    self.block_loops = 0
     self.views = f.views
     // slots and deadline scopes are numbered in each function
     (self.plan, self.slot) = pure.plan(self.pure, f, 0)
@@ -3536,6 +3636,19 @@ fn fn_body(mut self: Cg, f: ir.Fn) {
     self.slotted = []
     let sig = self.signature(f)
     self.put(sig + " \{\n")
+    if self.wasm && self.guarded {
+        // a parameter cannot be a block's: a local with its value is
+        for v in f.params {
+            if self.vol(v) != "" {
+                let ct = self.ctype(v.ty)
+                self.put("  {ct} __block {var(v)} = in_{var(v)};\n")
+            }
+        }
+        if leaves(f.body).contains("return") {
+            let ct = self.ctype(f.ret)
+            self.put("  {ct} __block ret_;\n")
+        }
+    }
     // parameters are owned by the function (`mut` ones, and those it only
     // borrows, by the caller)
     for v in f.params {
@@ -4370,8 +4483,8 @@ fn quoted(s: Str) -> Str {
 // and the built-in methods'), so panics can say where they happened;
 // `runtime` is the whole runtime (limen_sandbox.h, limen_core_inline.h,
 // limen_rt.h, limen_sql.h, limen_core.h, limen_rt.c).
-pub fn program(ro: lower.Ro, files: List[diag.Source], prog: ir.Program, runtime: Str, coverage: Bool) -> Str {
-    program_of(ro, files, diag.starts(files), prog, runtime, coverage, false, [], map())
+pub fn program(ro: lower.Ro, files: List[diag.Source], prog: ir.Program, runtime: Str, coverage: Bool, wasm: Bool = false) -> Str {
+    program_of(ro, files, diag.starts(files), prog, runtime, coverage, false, [], map(), wasm)
 }
 
 // One unit of a development build: its functions, those in `exported`
@@ -4380,10 +4493,10 @@ pub fn program(ro: lower.Ro, files: List[diag.Source], prog: ir.Program, runtime
 // test binary's.
 // `starts` is diag.starts(files), which a build of many units works out once.
 pub fn unit_program(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], prog: ir.Program, runtime: Str, externs: List[ir.Fn], exported: Map[Str, Bool]) -> Str {
-    program_of(ro, files, starts, prog, runtime, false, true, externs, exported)
+    program_of(ro, files, starts, prog, runtime, false, true, externs, exported, false)
 }
 
-fn program_of(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], prog: ir.Program, runtime: Str, coverage: Bool, unit: Bool, extern_fns: List[ir.Fn], exported: Map[Str, Bool]) -> Str {
+fn program_of(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], prog: ir.Program, runtime: Str, coverage: Bool, unit: Bool, extern_fns: List[ir.Fn], exported: Map[Str, Bool], wasm: Bool) -> Str {
     let mut c = Cg {
         ro,
         exported,
@@ -4405,6 +4518,8 @@ fn program_of(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], p
         inrange: [],
         chan_tys: [],
         dyns: [],
+        catch_tys: [],
+        catch_names: map(),
         cell_tys: [],
         cell_names: map(),
         cmp_tys: [],
@@ -4420,6 +4535,10 @@ fn program_of(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], p
         simds: [],
         bjobs: [],
         vols: [],
+        wasm,
+        guarded: false,
+        in_block: false,
+        block_loops: 0,
         views: [],
         pure: pure.analyse(prog),
         plan: pure.no_plan(),
@@ -4481,6 +4600,12 @@ fn program_of(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], p
         let n = c.cname(t)
         dynbuf.push("static void w_dp_{n}(void* p) \{ {n}_drop(*({ct}*)p); }\n")
     }
+    // `catch`: a function of its own, since a call of setjmp keeps the C
+    // compiler from optimizing the function it is in (and in WebAssembly
+    // makes every call there check for it)
+    for (t, rt) in c.catch_tys {
+        dynbuf.push(try_fn(mut c, t, rt))
+    }
     for d in c.dyns {
         let ct = c.ctype(d.ty)
         let cn = c.cname(d.ty)
@@ -4539,7 +4664,7 @@ fn program_of(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], p
         let n = c.cname(t)
         tasks.push("static void wtask_{n}(WTask* t) \{\n  {ct} r = (({ct} (*)(WClo*))t->fn->fn)(t->fn);\n  {share}\n  memcpy(t->slot, &r, sizeof r);\n  Clo_drop(t->fn);\n}\n")
     }
-    let main = if unit && prog.main == "" && prog.tests.is_empty() && prog.benches.is_empty() { "" } else { c.main_fn(prog) }
+    let main = if !prog.exports.is_empty() { c.exports_c(prog) } else if unit && prog.main == "" && prog.tests.is_empty() && prog.benches.is_empty() { "" } else { c.main_fn(prog) }
     // callback wrappers, after the prototypes of the functions they call
     let mut cbdefs: List[Str] = []
     for w in c.wrappers {
@@ -4580,6 +4705,215 @@ fn program_of(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], p
     let program = if ro.lines { program.map(pin_lines) } else { program }
     let never_stops = if unit || program.any(|part| part.contains("w_group_new_until")) { [] } else { [no_checkpoints()] }
     (if c.tls { tls_marker() } else { "" }) + ([runtime] + never_stops + program).join("\n")
+}
+
+// ---------- a WebAssembly library ----------
+
+// The functions that read and write the values an exported function takes
+// and returns, by C name, as they are found.
+struct Crossing {
+    names: Map[Str, Bool],
+    protos: List[Str],
+    defs: List[Str],
+}
+
+// Instead of `main`: w_export_run, which JavaScript's calls reach through
+// the runtime ("a library", limen_rt.c), and what it reads and writes
+// values with. limen_wasm.js has the other side of each.
+fn exports_c(mut self: Cg, prog: ir.Program) -> Str {
+    let mut x = Crossing { names: map(), protos: [], defs: [] }
+    let mut run: List[Str] = []
+    for (i, name) in prog.exports.with_index() {
+        let f = prog.fns.find(|f| f.fname == name) ?? panic("exports_c: no " + name)
+        run.push("    case {i}: \{")
+        for (k, v) in f.params.with_index() {
+            let ct = self.ctype(v.ty)
+            run.push("      {ct} a{k} = {self.dec(mut x, v.ty)};")
+        }
+        let call = "{name}({f.params.with_index().map(|q| "a{q.0}").join(", ")})"
+        let ct = self.ctype(f.ret)
+        run.push("      {ct} r = {call};")
+        run.push("      (void)r;")
+        for s in self.enc(mut x, f.ret, "r") {
+            run.push("      " + s)
+        }
+        if !is_scalar(f.ret) {
+            run.push("      {self.cname(f.ret)}_drop(r);")
+        }
+        run.push("      break; }")
+    }
+    let body = ["static void w_export_run(int32_t fn, WIn* in, WBuf* out) \{", "  (void)in; (void)out;", "  switch (fn) \{"] + run + ["  }", "}"]
+    (x.protos + x.defs + body).map(|l| l + "\n").join("")
+}
+
+// The C expression that reads a value of type `t` from `in`.
+fn dec(mut self: Cg, mut x: Crossing, t: types.Ty) -> Str {
+    match t {
+        TStr | TBytes => {
+            return "w_in_str(in)"
+        },
+        TUnit => {
+            return "0"
+        },
+        TCap(c) => {
+            return "Cap_root_field(NULL, {c_string(c.to_lower())})"
+        },
+        _ => {},
+    }
+    let n = self.cname(t)
+    let ct = self.ctype(t)
+    if x.names.contains("dec " + n) {
+        return "w_dec_{n}(in)"
+    }
+    x.names["dec " + n] = true
+    x.protos.push("static {ct} w_dec_{n}(WIn* in);")
+    let mut b: List[Str] = []
+    match t {
+        TList(e) => {
+            b.push("uint32_t n = w_in_len32(in);")
+            b.push("{ct} v = {n}_new(n < 4096 ? n : 4096);")
+            b.push("for (uint32_t i = 0; i < n; i++) {n}_push_u(&v, {self.dec(mut x, e)});")
+            b.push("return v;")
+        },
+        TArray(e, TLen(k)) => {
+            b.push("{ct} v; memset(&v, 0, sizeof v);")
+            b.push("for (int64_t i = 0; i < {k}; i++) v.a[i] = {self.dec(mut x, e)};")
+            b.push("return v;")
+        },
+        TMap(k, v) => {
+            let _ = self.hash_prefix(k)
+            let kt = self.ctype(k)
+            let vt = self.ctype(v)
+            b.push("uint32_t n = w_in_len32(in);")
+            b.push("{ct} m = {n}_new();")
+            b.push("for (uint32_t i = 0; i < n; i++) \{ {kt} k = {self.dec(mut x, k)}; {vt} v = {self.dec(mut x, v)}; {n}_put(&m, k, v); }")
+            b.push("return m;")
+        },
+        TNamed(..) if self.is_enum(t) => {
+            b.push("switch (w_in_len32(in)) \{")
+            for (k, v) in self.variants_of(t).with_index() {
+                b.push("  case {k}: \{")
+                for (i, pt) in v.1.with_index() {
+                    let pc = self.ctype(pt)
+                    b.push("    {pc} p{i} = {self.dec(mut x, pt)};")
+                }
+                b.push("    return {self.mk_enum(t, k, v.1.with_index().map(|q| "p{q.0}"))}; }")
+            }
+            b.push("}")
+            b.push("w_panic_c(\"no such variant\", \"?\");")
+        },
+        TNamed(..) => {
+            b.push("{ct} v; memset(&v, 0, sizeof v);")
+            for (i, f) in self.fields_of(t).with_index() {
+                b.push("v.f{i} = {self.dec(mut x, f.1)};")
+            }
+            b.push("return v;")
+        },
+        // a number or a Bool, as C lays it out
+        _ => {
+            b.push("{ct} v; w_in(in, &v, sizeof v); return v;")
+        },
+    }
+    let head = ["static {ct} w_dec_{n}(WIn* in) \{"]
+    x.defs.push((head + b.map(|l| "  " + l)).join("\n") + "\n}")
+    "w_dec_{n}(in)"
+}
+
+// The C statements that write `e`, of type `t`, to `out`.
+fn enc(mut self: Cg, mut x: Crossing, t: types.Ty, e: Str) -> List[Str] {
+    match t {
+        TStr | TBytes => {
+            return ["w_out_str(out, {e});"]
+        },
+        TUnit => {
+            return []
+        },
+        _ if is_scalar(t) && !self.is_enum(t) && match t {
+            TNamed(..) | TArray(..) => false,
+            _ => true,
+        } => {
+            return ["w_out(out, &{e}, sizeof {e});"]
+        },
+        // an error crosses as its message
+        TDyn("Error", []) => {
+            return ["\{ WStr* m_ = ((WStr* (*)(WDyn*))({e})->vt->m[0])({e}); w_out_str(out, m_); Str_drop(m_); }"]
+        },
+        _ => {},
+    }
+    let n = self.cname(t)
+    let ct = self.ctype(t)
+    if x.names.contains("enc " + n) {
+        return ["w_enc_{n}(out, {e});"]
+    }
+    x.names["enc " + n] = true
+    x.protos.push("static void w_enc_{n}(WBuf* out, {ct} v);")
+    let mut b: List[Str] = []
+    match t {
+        TList(e) => {
+            b.push("w_out_len32(out, v->len);")
+            b.push("for (int64_t i = 0; i < v->len; i++) \{ {self.enc(mut x, e, "v->data[i]").join(" ")} }")
+        },
+        TArray(e, TLen(k)) => {
+            b.push("for (int64_t i = 0; i < {k}; i++) \{ {self.enc(mut x, e, "v.a[i]").join(" ")} }")
+        },
+        TMap(k, u) => {
+            b.push("w_out_len32(out, v->len);")
+            b.push("for (int64_t i = 0; i < v->n; i++) if (v->live[i]) \{ {(self.enc(mut x, k, "v->keys[i]") + self.enc(mut x, u, "v->vals[i]")).join(" ")} }")
+        },
+        TNamed(..) if self.is_enum(t) => {
+            b.push("int32_t k = {self.tag_expr(t, "v")};")
+            b.push("w_out(out, &k, 4);")
+            b.push("switch (k) \{")
+            for (k, v) in self.variants_of(t).with_index() {
+                if v.1.is_empty() {
+                    continue
+                }
+                b.push("  case {k}: \{")
+                for (i, pt) in v.1.with_index() {
+                    let pc = self.ctype(pt)
+                    b.push("    {pc} p{i} = {self.payload_expr(t, "v", k, i)};")
+                    for s in self.enc(mut x, pt, "p{i}") {
+                        b.push("    " + s)
+                    }
+                    b.push("    (void)p{i};")
+                }
+                b.push("    break; }")
+            }
+            b.push("}")
+        },
+        _ => {
+            for (i, f) in self.fields_of(t).with_index() {
+                b = b + self.enc(mut x, f.1, "v.f{i}")
+            }
+        },
+    }
+    let head = ["static void w_enc_{n}(WBuf* out, {ct} v) \{", "  (void)v;"]
+    x.defs.push((head + b.map(|l| "  " + l)).join("\n") + "\n}")
+    ["w_enc_{n}(out, {e});"]
+}
+
+fn try_fn(mut c: Cg, t: types.Ty, rt: types.Ty) -> Str {
+    let ct = c.ctype(rt)
+    let n = c.cname(t)
+    "static W_NOINLINE {c.ctype(t)} w_try_{n}(WClo* f_) \{
+  WCatch c_;
+  w_catch_init(&c_);
+  WCatch **slot_ = w_catch_slot();
+  if (_setjmp(c_.jb) == 0) \{
+    WCatch *guard_ __attribute__((cleanup(w_catch_land))) = &c_;
+    *slot_ = &c_;
+    {ct} r_ = (({ct} (*)(WClo*))f_->fn)(f_);
+    *slot_ = c_.prev;
+    w_catch_end(&c_);
+    return {c.mk_enum(t, 0, ["r_"])};
+  }
+  w_catch_release(&c_);
+  if (c_.cancel) w_cancel_unwind();   /* a cancellation passes through `catch` */
+  WStr *m_ = Str_from(c_.msg, (int64_t)strlen(c_.msg));
+  free(c_.msg); free(c_.where);
+  return {c.mk_enum(t, 1, ["m_"])};
+}
+"
 }
 
 // `main` of the C program: a test binary's, or the one that runs the

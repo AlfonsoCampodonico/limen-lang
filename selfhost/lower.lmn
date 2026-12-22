@@ -3099,9 +3099,9 @@ fn lower_fn(mut self: Lx, job: Job) -> ir.Fn {
 
 // The checked program (its prelude, then its own items, as the checker
 // returned them) in the IR. With `tests`, the program is its tests and
-// benchmarks instead of `main`.
-pub fn lower_program(checked_prelude: List[ast.Item], user_items: List[ast.Item], cx: env.Cx, st: env.State, tests: Bool, lines: Bool, profile: Bool = false) -> (ir.Program, Ro) {
-    let (p, ro, _) = lower_unit(declare(checked_prelude, user_items, cx, st, lines, profile), tests, None)
+// benchmarks instead of `main`; with `exports`, those functions.
+pub fn lower_program(checked_prelude: List[ast.Item], user_items: List[ast.Item], cx: env.Cx, st: env.State, tests: Bool, lines: Bool, profile: Bool = false, exports: List[Str] = []) -> (ir.Program, Ro) {
+    let (p, ro, _) = lower_unit(declare(checked_prelude, user_items, cx, st, lines, profile), tests, None, None, None, exports)
     (p, ro)
 }
 
@@ -3226,7 +3226,7 @@ pub fn unit_fns(self: Decls, u: Str, roots: Option[List[Str]]) -> List[Str] {
 //
 // With `roots` and neither, those functions and all they reach, for the
 // compiler to run (selfhost/consts.lmn).
-pub fn lower_unit(ds: Decls, tests: Bool, unit: Option[Str], roots: Option[List[Str]] = None, part: Option[List[(Str, Str, List[(Str, types.Ty)])]] = None) -> (ir.Program, Ro, Uses) {
+pub fn lower_unit(ds: Decls, tests: Bool, unit: Option[Str], roots: Option[List[Str]] = None, part: Option[List[(Str, Str, List[(Str, types.Ty)])]] = None, exports: List[Str] = []) -> (ir.Program, Ro, Uses) {
     let ro = ds.ro
     let prelude_fns = ds.prelude_fns
     let mut lx = Lx { ro, instances: map(), queue: [], next_job: 0, out: [], counter: 0, job: "", used: map(), vars: 0, guards: 0, cur: new_frame([], TUnit), parents: [], pure_fns: [], unit, prelude_fns, externs: [], extern_names: [], shared_part: part.is_some(), requests: [] }
@@ -3254,11 +3254,15 @@ pub fn lower_unit(ds: Decls, tests: Bool, unit: Option[Str], roots: Option[List[
     for (_, name, targs) in part ?? [] {
         let _ = lx.instance(name, targs)
     }
-    let main_decl = if tests || (unit.is_none() && roots.is_some()) { None } else { lx.ro.fns.get("main") }
+    let main_decl = if tests || !exports.is_empty() || (unit.is_none() && roots.is_some()) { None } else { lx.ro.fns.get("main") }
     let mut main = ""
     if main_decl.is_some() && lx.mine("main") {
         let c = lx.instance("main", [])
         main = c
+    }
+    let mut exported: List[Str] = []
+    for n in exports {
+        exported.push(lx.instance(n, []))
     }
     // a unit: each of its functions with no type parameters, as written
     if unit.is_none() {
@@ -3313,7 +3317,7 @@ pub fn lower_unit(ds: Decls, tests: Bool, unit: Option[Str], roots: Option[List[
         Some(d) => !d.params.is_empty(),
         None => false,
     }
-    (ir.Program { fns: lx.out, main, main_takes_root: takes_root, main_ret, tests: test_names, benches: bench_names, types: lx.ro.subst }, lx.ro, Uses { externs: lx.externs, calls: lx.extern_names, requests: lx.requests, made: lx.queue.map(|j| j.decl.name) })
+    (ir.Program { fns: lx.out, main, main_takes_root: takes_root, main_ret, tests: test_names, benches: bench_names, exports: exported, types: lx.ro.subst }, lx.ro, Uses { externs: lx.externs, calls: lx.extern_names, requests: lx.requests, made: lx.queue.map(|j| j.decl.name) })
 }
 
 // A type as text that decode_ty reads back: the cache entry of a unit of

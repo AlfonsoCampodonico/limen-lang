@@ -257,7 +257,8 @@ pub struct ObjectMeta {
 | `@field(n)`, `@field(n, kind)` | a named struct field, or an enum variant with at most one value | the field's or variant's number in protobuf (section 19, protobuf), and how it writes a number, `sint`, `fixed`, `sfixed` or `float`, not on a variant without a value: 1 to 536870911 and not 19000 to 19999 on a field or a variant with a value (a oneof's), 0 to 2147483647 on another variant (E0128 otherwise), unique within its struct or enum (E0124; a variant without one has its index) |
 | `@encode`, `@decode` | a function with a body that is not a method, at most one of the two | the function converts a type to (`@encode`) or from (`@decode`) its representation in json, yaml, sql and protobuf (section 19, json); no arguments |
 | `@const` | a function with a body, no parameters and no type parameters, that is not `main` | the compiler runs it, and a call gives the value it had (section 14); no arguments |
-| `@os("linux", ...)`, `@arch("arm64", ...)` | a function or method, struct, enum, interface, test, bench or fuzz test, or a `foreign` block | the platforms the item is for: systems of `linux` and `macos`, processors of `x86_64` and `arm64`, each named at most once; another word is E0128 (Platforms, below) |
+| `@export` | a function with a body that is not a method | a WebAssembly build makes the function callable from JavaScript (section 17, WebAssembly); no arguments. Elsewhere it changes nothing |
+| `@os("linux", ...)`, `@arch("arm64", ...)` | a function or method, struct, enum, interface, test, bench or fuzz test, or a `foreign` block | the platforms the item is for: systems of `linux`, `macos` and `wasi`, processors of `x86_64`, `arm64` and `wasm32`, each named at most once; another word is E0128 (Platforms, below) |
 | `@derive(name, ...)` | a struct or an enum, not a C struct | what the compiler checks or writes for the type (Derive, below): `eq`, `ord`, `hash`, `show`, `default`, `shape`, at least one, each at most once (E0128); another name is E0131 |
 
 A use of a deprecated item from another file than the one that declares it is warning W0003, "`load` is deprecated: use load_all", at the name as written: a call or a function used as a value, a type in a signature, a struct literal or pattern, a field read or set, a method call, a variant built or matched, an interface as a bound or `dyn`, an alias. Each written use is reported once. Uses inside the declaring file are not reported, so a module can keep using what it retires; `limen check --json` carries the warning like any other, and the program builds and runs the same.
@@ -284,13 +285,14 @@ fn backend() -> Str {
     match platform.os {
         Linux => "epoll",
         MacOS => "kqueue",
+        Wasi => "timers",
     }
 }
 ```
 
-- `@os` names systems, `linux` and `macos`; `@arch` names processors, `x86_64` and `arm64`. An item with both is for those systems on those processors. An item with neither is for every platform. On a `foreign` block they apply to each declaration in it, which may narrow them with its own.
+- `@os` names systems, `linux`, `macos` and `wasi`; `@arch` names processors, `x86_64`, `arm64` and `wasm32`. WebAssembly is the system `wasi` on the processor `wasm32`, and neither goes with another: `@os("wasi")` alone says it, and `@arch("arm64")` is for Linux and macOS. An item with both is for those systems on those processors. An item with neither is for every platform. On a `foreign` block they apply to each declaration in it, which may narrow them with its own.
 - A method without its own is for the platforms of its receiver's type.
-- `platform.os` and `platform.arch` are the platform the program is built for, values of the prelude's `enum Os { Linux, MacOS }` and `enum Arch { X86_64, Arm64 }`. A local variable or module named `platform` hides them.
+- `platform.os` and `platform.arch` are the platform the program is built for, values of the prelude's `enum Os { Linux, MacOS, Wasi }` and `enum Arch { X86_64, Arm64, Wasm32 }`. A local variable or module named `platform` hides them.
 - **Checking.** Every platform's code is checked, whatever machine the compiler runs on. An item is used (called, named as a type, built, matched, a method called) only in code that runs on no other platforms than it is for: an item marked the same or narrower, or a branch that only runs there. The branches that narrow are the `then` of an `if` whose condition is `platform.os == V` or `!=`, or `platform.arch` compared the same way, or such comparisons joined with `&&` (any other part of the `&&` changes nothing), with `!` before it swapping the two; the `else` of such an `if` when the whole condition is one comparison; and each arm of a `match platform.os` or `match platform.arch`, for the variants its pattern names (`_` and a name: those the arms before it left). Another use is E0160, at the use.
 - **One declaration per platform.** A function may be declared more than once when the declarations' platforms do not overlap. They have the same signature (E0161), so a call made where several of them can run is checked against any one; a call is fine where the platforms it runs on are all covered by one of them or another. Any other name declared twice is E0106 as before.
 - **Building.** A build keeps the items for the platform it is made for, the machine `limen` runs on or the one `limen build --target` names (section 17), and leaves the rest out, as if they were not written; in a narrowed branch or arm that cannot run there, the code is left out too (it would panic, and never runs). So a program uses a foreign function that only one system's C library has without failing to link on the other. `limen run`, `test` and `eval` build the same way. `limen check`, the editor and `limen caps` see every platform's items; `limen caps` says which platforms a function is for. A test or bench for other platforms is not run, and `limen test` says it was skipped.
@@ -2325,6 +2327,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0331 | a foreign function used as a value instead of called |
 | E0332 | a callback passed to C that is not a top-level function |
 | E0333 | a foreign function given a `Foreign` narrowed with `only` to other libraries |
+| E0334 | an `@export` function JavaScript could not call: a type that does not cross, a capability a page does not have, a type or `mut` parameter, or a name used twice |
 | E0401 | module not found, or a qualified name without `use` |
 | E0402 | item, field or method is not `pub` |
 | E0403 | module has no such item |
@@ -2454,6 +2457,7 @@ upat       = "_" | IDENT | tuplepat ;
   | `linux-arm64`, `linux-x86_64` | a static Linux program: one file, with its C library (musl) in it, that runs on any distribution and in an empty (`FROM scratch`) image |
   | `linux-arm64-gnu`, `linux-x86_64-gnu` | a Linux program that uses the machine's glibc, 2.28 or later (Debian 10, RHEL 8) |
   | `macos-arm64` | a macOS program for Apple silicon |
+  | `wasi-wasm32` | a WebAssembly module: a library for JavaScript when the program has `@export` functions, or else a command (WebAssembly, below) |
 
   A container platform's names mean the same targets: `linux/arm64`, `linux/amd64`, `linux-amd64`. The C is compiled with [Zig](https://ziglang.org)'s C compiler, `zig cc`, which has every target's C library in it, so `zig` on the PATH (`brew install zig`) is all it needs; on a Mac, `macos-arm64` uses the Mac's own `cc`. `LIMEN_TARGET_CC` names another compiler and its flags instead (`LIMEN_TARGET_CC=aarch64-linux-gnu-gcc`). `CC` and `LIMEN_OPENSSL` are for this machine and are not used. The static targets allocate with musl's allocator, which is slower than glibc's: a program that allocates all the time (parsing and writing JSON) took about a third longer, so choose `-gnu` when that matters more than one file that runs anywhere. `--dev`, `--profile` and `--emit-c` work with a target; `LIMEN_BACKEND=native` is ignored.
 
@@ -2484,6 +2488,56 @@ upat       = "_" | IDENT | tuplepat ;
   ```
 
   A client that checks servers against the public certificate authorities needs their certificates in the image too, which `scratch` has not: `gcr.io/distroless/static` and `alpine` do. The first build for a target also builds its C library, and takes 20 to 30 seconds.
+- **WebAssembly.** `limen build --target wasi-wasm32 FILE` compiles the program with Zig to a `.wasm` file for WASI (preview 1). A program that waits (it uses `group`, channels, timers, `Shared` or `select`) also needs Binaryen's `wasm-opt` on the PATH (`brew install binaryen`, `npm install -g binaryen`), which makes a function able to stop and go on. `LIMEN_TARGET_CC` names another clang with a WASI C library, `"/opt/wasi-sdk/bin/clang --target=wasm32-wasip1"`.
+
+  With no `@export` function the program is a command: it has its `main`, and a WASI host that has WebAssembly's exceptions runs it with the grants after its name, `wasmtime -W exceptions=y --dir . app.wasm --grant fs=. -- ARGS`.
+
+  With one or more, it is a library: `main` is left out, and beside `app.wasm` the build writes `app.js`, an ES module that loads it in a browser, Node or a bundler with nothing installed, and `app.d.ts`, its TypeScript types.
+
+  ```
+  // An item for sale.
+  struct Item { name: Str, price: Float, tags: List[Str] }
+
+  @export
+  fn total(items: List[Item], code: Str = "") -> Result[Float, Str] { ... }
+
+  @export
+  fn countdown(clock: Clock, out: Stdout, from: Int) { ... }
+  ```
+
+  ```ts
+  import { load } from "./app.js";
+
+  const app = await load();
+  const r = app.total([{ name: "tea", price: 4.5, tags: [] }]);
+  if (r.ok) console.log(r.value); else console.log(r.error);
+  await app.countdown(app.root.clock, app.root.stdout, 3);
+  ```
+
+  A function keeps its name, without its module (two the same are E0334), and its doc comment. Values are copied on the way in and out, and checked on the way in: a wrong one is a `TypeError` or `RangeError` that says where (`total: items[0].price should be a number, not "4"`).
+
+  | Limen | TypeScript |
+  |---|---|
+  | `Int`, `Int8` to `Int32`, `UInt8` to `UInt32` | `number`, an integer of that range. An `Int` past 2^53, which a number does not hold exactly, is a `RangeError` either way: return it as a `Str` or a `UInt64` |
+  | `UInt64` | `bigint` |
+  | `Float`, `Float32` | `number` |
+  | `Bool`, `Str`, `Bytes`, `()` | `boolean`, `string`, `Uint8Array`, `undefined` |
+  | `List[T]`, `Array[T, N]` | `T[]` |
+  | `Map[K, V]` | `Map<K, V>`; `K` is `Str`, `Bool` or an integer |
+  | `(A, B)` | `[A, B]` |
+  | `Option[T]` | `T \| null`; not an `Option` of an `Option` |
+  | `Result[T, E]` | `{ ok: true, value: T } \| { ok: false, error: E }` |
+  | a struct | an interface with its fields, by their `@key` or name. Code in the function's file must be able to name every field |
+  | an enum whose variants hold nothing | its variants' names, `"Red" \| "Green"` |
+  | another enum | `{ tag: "Circle", value: number } \| { tag: "Empty" }`; `value` is a tuple for a variant with several |
+  | a refined type | its base, and only as a result: take the base and make one with `from` |
+  | `dyn Error` | its message, a `string`, and only as a result |
+
+  Anything else (a function, a channel, a type or `mut` parameter) is E0334. So is a capability other than `Stdout`, `Stderr`, `Clock` and `Rand`, which a function takes as a parameter of its own and JavaScript passes from `app.root`. `load(source, { stdout, stderr })` takes functions that get each line printed, the console's without them. A parameter with a literal default may be left out.
+
+  A function that takes a capability returns a promise, and its tasks run beside the page's own work and other calls. One that takes none runs to its end at once. A panic is a `LimenPanic`, thrown or the promise's, with the message and `where` in the source; the program goes on. One that runs out of stack or memory stops the program for good: calls after it throw, and `load` makes a new one.
+
+  A WebAssembly program has one thread: tasks take turns, giving way where they wait. It has no C libraries, so a program that calls `foreign` functions or uses `sql` is refused; no sockets or processes, so `Net`, `Listen` and `Exec` calls return `Denied` or `Failed`; no OpenSSL, for what `crypto` takes from it; and `stop_requested()` and `signals` never send. A task's stack is 256 KB (`LIMEN_STACK_KB` changes it for a command) and an exported call's at least 1 MB.
 - **Debugging.** A development build's C marks every Limen statement with `#line N "file.lmn"`, on every C line the statement becomes, and is compiled with `-g`, so lldb, gdb, the sanitizers and crash traces show Limen files and lines: `breakpoint set --file app.lmn --line 15` stops there, and a crash in C called from Limen shows the chain of Limen calls that led to it (`bt` in lldb: `wf_deep(...) at app.lmn:7`). The code the compiler adds between functions shows as `<generated>`. On macOS the debug information is collected next to the binary (`app.dSYM`, by `dsymutil`), and such a build is not taken from or put in the build cache, whose binaries' debug maps would name object files that are gone. A variable's C name is its Limen name and a number (`total_15`), in every build, so a debugger shows `total_15 = 42` rather than an anonymous slot; the compiler's own temporaries show as `t_12` and the like. `limen build --emit-c --dev` writes the marked C; an optimised build's C has no marks.
 - **Profiling.** `limen build --profile` (and `limen run --profile`) builds a program that reports where its CPU time went when it exits, to stderr: for each function, its own CPU time (not counting the functions it calls), its share, and how many times it was called, the busiest first. Every function counts its calls and marks itself as running; a timer samples the running function about every millisecond of CPU, and the CPU the process used (from `getrusage`) is shared out by the samples. A task that waits counts nothing while it waits, and a task switch keeps each task's function apart. Counting calls costs time: a function called millions of times runs slower than unprofiled (fib(36), 48 million calls: 0.42 s against 0.30 s). Time in the runtime and in C outside any Limen function shows as `(runtime and C)`.
 - **Coverage.** `limen test --coverage FILE` runs the tests native, in a development build whose statements record that they ran, and then says which lines of the program's own functions (not its tests, not the standard library, not the conversions the compiler writes) they ran: a line counts when a statement or a block's value the program wrote starts on it. It prints the share per file and the lines that did not run, as ranges (`not run: 51-53, 88`); with `--json` the result has a `coverage` list of files with `lines`, `ran` and `missed`. It cannot be combined with `--bench`. The test binary lists the places that ran on stderr at exit (a panicking test's too), one `limen-coverage: OFFSET FILE` line each, and `limen test` takes them out of what it reports; a test that crashes without exiting (a stack overflow) counts nothing. `limen build --coverage FILE --emit-c` gives the same C.
@@ -4284,7 +4338,7 @@ A change that needs any of these waits for 2.0.
 
 The core language is close to complete; what is missing is mostly around it.
 
-- Platforms: no Windows (fibers, the poller and the sandbox are macOS and Linux only); `limen build --target` makes programs for Linux and for macOS on Apple silicon, not for Intel Macs, and `limen test` and `limen run` are for this machine only; no WebAssembly target for programs (the compiler itself is built to WebAssembly, for the playground).
+- Platforms: no Windows (fibers, the poller and the sandbox are macOS and Linux only); `limen build --target` makes programs for Linux and for macOS on Apple silicon, not for Intel Macs, and WebAssembly (section 17), without C libraries, sockets or more than one thread; `limen test` and `limen run` are for this machine only.
 - Desktop windows (`ui`, section 19) are experimental: no menus of the program's own, file dialogs, images, drawing, clipboard or second window, and on Linux no X11 or screen readers.
 - Standard library: no compatibility normal forms (NFKC, NFKD) or locale-specific case rules in `unicode`; no compression or connection balancing in `grpc`.
 - Tooling: `limen fmt --edition` waits for a second edition to move to.
