@@ -1,9 +1,9 @@
 // QUIC version 1 (RFC 9000, 9001 and 9002), the transport HTTP/3 runs on,
 // written in Limen over UDP sockets: packets and their protection, streams,
-// flow control, loss recovery and congestion control. OpenSSL (3.5 or
-// later) does the TLS 1.3 handshake, so trust and certificates work as they
-// do for `Net.connect_tls`. Experimental: it may change in any release
-// (SPEC.md section 20).
+// flow control, loss recovery, congestion control (CUBIC) and clients that
+// change address. OpenSSL does the TLS 1.3 handshake, so trust and
+// certificates work as they do for `Net.connect_tls`. Experimental: it may
+// change in any release (SPEC.md section 20).
 //
 //   let c = quic.connect(root.net, root.clock, root.rand, "example.com:443", ["h3"])?
 //   let s = c.open()?
@@ -34,8 +34,7 @@
 // them, and any waiting task serves the timers. A server's connection has a task
 // that does both.
 //
-// What it does not do: 0-RTT, moving a connection to another network path,
-// datagrams (RFC 9221), and packets larger than 1200 bytes.
+// What it does not do: 0-RTT and datagrams (RFC 9221).
 use hash
 
 foreign "limen" {
@@ -43,6 +42,7 @@ foreign "limen" {
     fn limen_quic_conn(c: UdpConn, op: Int, id: Int, level: Int, a: Bytes, b: Bytes, d: Bytes) -> Bytes
     fn limen_quic_listener(l: UdpListener, op: Int, id: Int, level: Int, a: Bytes, b: Bytes, d: Bytes) -> Bytes
     fn limen_eprint(s: Str)
+    fn limen_hold(n: Int)
 }
 
 // ---------- bytes ----------
@@ -396,10 +396,14 @@ struct Params {
     streams_uni: Int,
     ack_exp: Int,
     ack_delay: Int,
+    // connection IDs of the peer's it keeps at once
+    ids: Int,
+    // it stays where it is: do not call on it from another address
+    still: Bool,
 }
 
 fn no_params() -> Params {
-    Params { odcid: None, iscid: None, rscid: None, reset_token: None, idle_ms: 0, max_udp: 65527, max_data: 0, own_bidi: 0, peer_bidi: 0, uni: 0, streams_bidi: 0, streams_uni: 0, ack_exp: 3, ack_delay: 25 }
+    Params { odcid: None, iscid: None, rscid: None, reset_token: None, idle_ms: 0, max_udp: 65527, max_data: 0, own_bidi: 0, peer_bidi: 0, uni: 0, streams_bidi: 0, streams_uni: 0, ack_exp: 3, ack_delay: 25, ids: 2, still: false }
 }
 
 fn write_params(p: Params) -> Bytes {
@@ -417,9 +421,10 @@ fn write_params(p: Params) -> Bytes {
         put_var(mut out, var_len(v))
         put_var(mut out, v)
     }
-    // no moving to another network path
-    put_var(mut out, 12)
-    put_var(mut out, 0)
+    if p.still {
+        put_var(mut out, 12)
+        put_var(mut out, 0)
+    }
     out
 }
 
@@ -454,7 +459,9 @@ fn read_params(b: Bytes, from_server: Bool) -> Result[Params, Str] {
                 15 => { p.iscid = Some(v) },
                 _ => { p.rscid = Some(v) },
             }
-        } else if id >= 1 && id <= 14 && id != 12 && id != 13 {
+        } else if id == 12 {
+            p.still = true
+        } else if id >= 1 && id <= 14 && id != 13 {
             let mut vr = reader(v)
             let x = vr.var()
             if vr.bad || vr.left() > 0 {
@@ -482,6 +489,7 @@ fn read_params(b: Bytes, from_server: Bool) -> Result[Params, Str] {
                 9 => { p.streams_uni = x },
                 10 => { p.ack_exp = x },
                 11 => { p.ack_delay = x },
+                14 => { p.ids = x },
                 _ => {},
             }
         }
@@ -623,10 +631,10 @@ fn put(mut self: Inflow, off: Int, data: Bytes) {
     }
 }
 
-// The most pieces kept after a gap. A window of whole packets is fewer;
-// more are made to cost this end time.
-fn max_pieces() -> Int {
-    4096
+// The most pieces kept after a gap in a window of this size. A window of
+// whole packets is fewer; more are made to cost this end time.
+fn max_pieces(window: Int) -> Int {
+    (window / 512).max(4096)
 }
 
 fn append(mut self: Inflow, data: Bytes) {
@@ -714,8 +722,12 @@ enum Item {
     Stop(Int),
     Done,
     Retire(Int),
-    PathResponse(Bytes),
+    NewId(Int),
+    // what tests a path, which is not sent again when it is lost
+    Aside,
     Ping,
+    // a packet of this many bytes, to see if the path takes it
+    Probe(Int),
 }
 
 struct Sent {
@@ -777,6 +789,10 @@ struct Flow {
     queued: Bool,
     inp: Inflow,
     in_max: Int,
+    // how far ahead of what was read the peer may send, and when it was
+    // last told so
+    in_window: Int,
+    in_at: Int,
     // the largest offset seen, and the stream's end (-1 before it is known)
     high: Int,
     size: Int,
@@ -790,6 +806,34 @@ struct Flow {
     released: Bool,
 }
 
+// How the congestion window grows: CUBIC (RFC 9438), with a slow start that
+// ends when round trips get longer (HyStart++, RFC 9406).
+struct Growth {
+    window: Int,
+    threshold: Int,
+    // the window that was too large, when growing back to it began (0 for
+    // not yet), and how many ms later it is reached
+    top: Int,
+    since: Int,
+    reach: Int,
+    // the window Reno would have, and the part of a byte that is left over
+    reno: Float,
+    rest: Float,
+    // slow start's round: the packet number that ends it, its shortest
+    // round trip and how many were measured, and the round before's
+    round: Int,
+    low: Int,
+    seen: Int,
+    before: Int,
+    // rounds since they got longer, and the round trip that was (0 for not)
+    wary: Int,
+    wary_low: Int,
+}
+
+fn growth() -> Growth {
+    Growth { window: 10 * datagram_size(), threshold: 1 << 40, top: 0, since: 0, reach: 0, reno: 0.0, rest: 0.0, round: 0, low: 1 << 40, seen: 0, before: 0, wary: 0, wary_low: 0 }
+}
+
 struct Core {
     server: Bool,
     // hand the handshake messages of a level to TLS, for what happened
@@ -801,6 +845,13 @@ struct Core {
     spare: List[(Int, Bytes)],
     retired_to: Int,
     scid: Bytes,
+    // this end's IDs, each with the token of its stateless reset: `scid`
+    // first (a server's are all there from the start); so many were told to the peer, which has done
+    // with these, and used the last of them
+    ids: List[(Bytes, Bytes)],
+    ids_told: Int,
+    ids_gone: List[Int],
+    id_used: Bytes,
     odcid: Bytes,
     retry_scid: Option[Bytes],
     reset_token: Option[Bytes],
@@ -822,6 +873,28 @@ struct Core {
     validated: Bool,
     alpn: Str,
     peer: Option[Params],
+    // the network path in use: the address of the peer's that a server's
+    // task has under this number, 0 at first and always for a client
+    path: Int,
+    // another the peer now sends from (-1 for none), being tested: what it
+    // must send back, when that was sent (the first time, and again when
+    // `trial_at` comes) and how often, and the bytes received from it and
+    // sent to it
+    trial: Int,
+    trial_data: Bytes,
+    trial_from: Int,
+    trial_at: Int,
+    trial_n: Int,
+    trial_in: Int,
+    trial_out: Int,
+    trial_new: Bool,
+    // answers to the peer's own tests: the path, what to send back and how
+    // large the datagram may be
+    answers: List[(Int, Bytes, Int)],
+    // random bytes
+    chance: fn(Int) -> Bytes,
+    // a client that gets no answer: its address may have changed
+    stuck: Bool,
     // bytes received from and sent to an address that is not validated
     bytes_in: Int,
     bytes_out: Int,
@@ -831,12 +904,25 @@ struct Core {
     rtt_min: Int,
     ptos: Int,
     // congestion control
-    window: Int,
-    threshold: Int,
+    grow: Growth,
     flying: Int,
     recovery_at: Int,
-    // the window and threshold before the last cut
-    uncut: (Int, Int),
+    acked_at: Int,
+    // how the window was before the last cut
+    uncut: Option[Growth],
+    // pacing: the bytes that may leave now, as of when, and when more may
+    // while something waits for that (0 for not)
+    credit: Int,
+    credit_at: Int,
+    paced_at: Int,
+    // the largest datagram the path is known to take; the smallest it is
+    // known not to, the one being tried (0 for none) and how often it was
+    // lost, and when to look for a larger one
+    mtu: Int,
+    mtu_bad: Int,
+    mtu_try: Int,
+    mtu_lost: Int,
+    mtu_at: Int,
     // packets arrive out of order by up to this many and this long
     reorder: Int,
     slack: Int,
@@ -845,6 +931,8 @@ struct Core {
     out_max: Int,
     out_sum: Int,
     in_max: Int,
+    in_window: Int,
+    in_at: Int,
     in_sum: Int,
     in_read: Int,
     streams: Map[Int, Flow],
@@ -886,6 +974,9 @@ struct Core {
     alarm: Int,
 }
 
+// The room a stream and the connection start with. It doubles while the
+// peer uses it up in less than two round trips, up to eight times for a
+// stream and four for the connection.
 fn stream_window() -> Int {
     1048576
 }
@@ -894,13 +985,21 @@ fn conn_window() -> Int {
     4194304
 }
 
-// The most data a stream keeps that is not acknowledged.
+// The least data a stream keeps that is not acknowledged, before it makes
+// who writes wait.
 fn stream_buffer() -> Int {
     1048576
 }
 
+// The datagrams every path must carry.
 fn datagram_size() -> Int {
     1200
+}
+
+// The largest worth trying: 9,000 bytes less the headers around it, which
+// networks inside a data centre carry.
+fn largest_datagram() -> Int {
+    8952
 }
 
 fn idle_limit() -> Int {
@@ -911,7 +1010,7 @@ fn my_params(streams: Int) -> Params {
     { no_params() with idle_ms: idle_limit(), max_udp: 65527, max_data: conn_window(), own_bidi: stream_window(), peer_bidi: stream_window(), uni: stream_window(), streams_bidi: streams, streams_uni: 16 }
 }
 
-fn new_core(server: Bool, tls: fn(Int, Bytes) -> Bytes, scid: Bytes, dcid: Bytes, odcid: Bytes, streams: Int, now: Int) -> Core {
+fn new_core(server: Bool, tls: fn(Int, Bytes) -> Bytes, ids: List[(Bytes, Bytes)], dcid: Bytes, odcid: Bytes, chance: fn(Int) -> Bytes, streams: Int, now: Int) -> Core {
     let (client_keys, server_keys) = initial_keys(odcid)
     let mut first = space()
     first.rx = Some(if server { client_keys } else { server_keys })
@@ -923,7 +1022,11 @@ fn new_core(server: Bool, tls: fn(Int, Bytes) -> Bytes, scid: Bytes, dcid: Bytes
         dcid_seq: 0,
         spare: [],
         retired_to: 0,
-        scid,
+        scid: ids[0].0,
+        ids,
+        ids_told: 1,
+        ids_gone: [],
+        id_used: ids[0].0,
         odcid,
         retry_scid: None,
         reset_token: None,
@@ -941,22 +1044,44 @@ fn new_core(server: Bool, tls: fn(Int, Bytes) -> Bytes, scid: Bytes, dcid: Bytes
         validated: !server,
         alpn: "",
         peer: None,
+        path: 0,
+        trial: -1,
+        trial_data: empty(),
+        trial_from: 0,
+        trial_at: 0,
+        trial_n: 0,
+        trial_in: 0,
+        trial_out: 0,
+        trial_new: false,
+        answers: [],
+        chance,
+        stuck: false,
         bytes_in: 0,
         bytes_out: 0,
         rtt: 0,
         rtt_var: 0,
         rtt_min: 0,
         ptos: 0,
-        window: 10 * datagram_size(),
-        threshold: 1 << 40,
+        grow: growth(),
         flying: 0,
         recovery_at: -1,
-        uncut: (0, 0),
+        acked_at: now,
+        uncut: None,
+        credit: 0,
+        credit_at: 0,
+        paced_at: 0,
+        mtu: datagram_size(),
+        mtu_bad: 0,
+        mtu_try: 0,
+        mtu_lost: 0,
+        mtu_at: 0,
         reorder: 3,
         slack: 1,
         out_max: 0,
         out_sum: 0,
         in_max: conn_window(),
+        in_window: conn_window(),
+        in_at: now,
         in_sum: 0,
         in_read: 0,
         streams: map(),
@@ -1063,6 +1188,7 @@ fn handshake(mut self: Core, sp: Int, data: Bytes) {
                     self.confirmed = true
                     self.due.push(Done)
                 }
+                self.tell_ids()
             },
             _ => {
                 self.fail(256 + alert, body.to_str())
@@ -1115,8 +1241,8 @@ fn discard(mut self: Core, sp: Int) {
 
 // ---------- receiving ----------
 
-// A datagram arrived.
-fn receive(mut self: Core, d: Bytes, now: Int) {
+// A datagram arrived, from the peer's address number `path`.
+fn receive(mut self: Core, d: Bytes, now: Int, path: Int = 0) {
     if self.error != "" {
         self.echoes = self.echoes + 1
         if self.last_words.is_some() && self.echoes & (self.echoes - 1) == 0 {
@@ -1125,14 +1251,17 @@ fn receive(mut self: Core, d: Bytes, now: Int) {
         return
     }
     self.bytes_in = self.bytes_in + d.len()
-    self.packets(d, now)
+    if path == self.trial {
+        self.trial_in = self.trial_in + d.len()
+    }
+    self.packets(d, now, path)
     // the handshake's messages may have brought the keys of packets that
     // were ahead of them
     while !self.held.is_empty() && self.error == "" {
         let again = self.held
         self.held = []
         for p in again {
-            self.packets(p, now)
+            self.packets(p, now, path)
         }
         if self.held.len() >= again.len() {
             break
@@ -1140,16 +1269,16 @@ fn receive(mut self: Core, d: Bytes, now: Int) {
     }
 }
 
-fn packets(mut self: Core, d: Bytes, now: Int) {
+fn packets(mut self: Core, d: Bytes, now: Int, path: Int) {
     let mut at = 0
     while at < d.len() && self.error == "" {
         let Some(h) = head_at(d, at) else {
             return
         }
         match h.kind {
-            Initial => self.packet(d, h, 0, now),
-            Handshake => self.packet(d, h, 1, now),
-            OneRtt => self.packet(d, h, 2, now),
+            Initial => self.packet(d, h, 0, now, path),
+            Handshake => self.packet(d, h, 1, now, path),
+            OneRtt => self.packet(d, h, 2, now, path),
             Retry => self.retried(d, h),
             Negotiation => {
                 // a server that speaks none of this end's versions; one
@@ -1188,7 +1317,7 @@ fn retried(mut self: Core, d: Bytes, h: Head) {
     self.spaces[0].crypto_out.sent = 0
 }
 
-fn packet(mut self: Core, d: Bytes, h: Head, sp: Int, now: Int) {
+fn packet(mut self: Core, d: Bytes, h: Head, sp: Int, now: Int, path: Int) {
     let Some(keys) = self.spaces[sp].rx else {
         // ahead of its keys, or after they were dropped
         if sp > 0 && !self.ready && self.held.len() < 16 {
@@ -1258,7 +1387,10 @@ fn packet(mut self: Core, d: Bytes, h: Head, sp: Int, now: Int) {
         self.validated = true
         self.discard(0)
     }
-    let asks = self.frames(body, sp, now)
+    if sp == 2 && path == self.path {
+        self.id_used = h.dcid
+    }
+    let asks = self.frames(body, sp, now, h.dcid, path, d.len())
     if self.error != "" || self.spaces[sp].rx.is_none() {
         return
     }
@@ -1270,6 +1402,9 @@ fn packet(mut self: Core, d: Bytes, h: Head, sp: Int, now: Int) {
     if pn > largest {
         self.spaces[sp].largest = pn
         self.spaces[sp].largest_at = now
+        if self.server && sp == 2 && path != self.path && path != self.trial {
+            self.try_path(path, h.dcid, d.len())
+        }
     }
     if asks {
         self.spaces[sp].unacked = self.spaces[sp].unacked + 1
@@ -1299,8 +1434,90 @@ fn turn(mut self: Core, asked: Bool) {
     }
 }
 
-// Handle a packet's frames. Do they ask for an acknowledgement?
-fn frames(mut self: Core, b: Bytes, sp: Int, now: Int) -> Bool {
+// The peer sends from another address: a NAT forgot the connection, or the
+// client moved to another network. Test that the client receives there
+// before sending it more than it sent (RFC 9000, section 9).
+fn try_path(mut self: Core, path: Int, id: Bytes, n: Int) {
+    self.trial = path
+    self.trial_data = (self.chance)(8)
+    self.trial_from = 0
+    self.trial_at = self.now
+    self.trial_n = 0
+    self.trial_in = n
+    self.trial_out = 0
+    // it uses another ID there, so that no one can tell that it is the same
+    // client: do as it does
+    self.trial_new = id != self.id_used && !self.spare.is_empty()
+}
+
+// The peer received the test of its new address: use that from now on.
+fn moved(mut self: Core) {
+    self.path = self.trial
+    self.trial = -1
+    self.trial_at = 0
+    if self.trial_new && !self.spare.is_empty() {
+        self.next_id()
+    }
+    self.afresh()
+    self.measure((self.now - self.trial_from).max(0), 0)
+}
+
+// Send to another ID of the peer's.
+fn next_id(mut self: Core) {
+    self.owe(Retire(self.dcid_seq))
+    self.dcid_seq = self.spare[0].0
+    self.dcid = self.spare[0].1
+    self.spare = self.spare.skip(1)
+}
+
+// What was known of the path is of no use on another, and what was on its
+// way is lost, most likely.
+fn afresh(mut self: Core) {
+    self.grow = { growth() with round: self.spaces[2].next }
+    self.uncut = None
+    self.recovery_at = self.now
+    self.rtt = 0
+    self.ptos = 0
+    self.credit = 0
+    self.credit_at = 0
+    self.mtu = datagram_size()
+    self.mtu_bad = 0
+    self.mtu_try = 0
+    self.mtu_lost = 0
+    self.mtu_at = 0
+    let sent = self.spaces[2].sent
+    self.spaces[2].sent = map()
+    self.spaces[2].given_up = []
+    self.spaces[2].loss_at = 0
+    self.flying = 0
+    for pn in sent.keys() {
+        if let Some(s) = sent.get(pn) {
+            self.resend(s, 2)
+        }
+    }
+    self.settle_low(2)
+    self.owe(Ping)
+}
+
+// Tell the peer other IDs of this end's, for it to use when it moves, as
+// many as it keeps.
+fn tell_ids(mut self: Core) {
+    let most = (self.peer ?? no_params()).ids.min(4)
+    while !self.server && self.ids.len() - self.ids_gone.len() < most && self.ids.len() < 100 {
+        // nobody asks a client for a stateless reset, so its tokens mean
+        // nothing
+        self.ids.push(((self.chance)(cid_len()), (self.chance)(16)))
+    }
+    while self.ids_told < self.ids.len() && self.ids_told - self.ids_gone.len() < most {
+        self.owe(NewId(self.ids_told))
+        self.ids_told = self.ids_told + 1
+    }
+}
+
+// Handle a packet's frames; it came to this end's ID `id` from the path
+// `path`, in a datagram of `size` bytes. Do they ask for an
+// acknowledgement?
+fn frames(mut self: Core, b: Bytes, sp: Int, now: Int, id: Bytes, path: Int, size: Int) -> Bool {
     let mut r = reader(b)
     let mut asks = false
     while r.left() > 0 && self.error == "" {
@@ -1348,7 +1565,7 @@ fn frames(mut self: Core, b: Bytes, sp: Int, now: Int) -> Bool {
                         return asks
                     }
                     self.spaces[sp].crypto_in.put(off, data)
-                    if self.spaces[sp].crypto_in.later.len() > max_pieces() {
+                    if self.spaces[sp].crypto_in.later.len() > max_pieces(65536) {
                         self.fail(13, "quic: the handshake comes in too many pieces")
                         return asks
                     }
@@ -1424,18 +1641,25 @@ fn frames(mut self: Core, b: Bytes, sp: Int, now: Int) -> Bool {
                 }
             },
             25 => {
-                // this end gives out one connection ID, so none can go
-                let _ = r.var()
-                self.fail(10, "quic: the peer retired the connection's only ID")
+                let n = r.var()
+                if !r.bad && (n >= self.ids_told || self.ids[n].0 == id) {
+                    self.fail(10, "quic: the peer retired a connection ID it does not have, or uses")
+                } else if !r.bad && !self.ids_gone.contains(n) {
+                    self.ids_gone.push(n)
+                    self.tell_ids()
+                }
             },
             26 => {
                 let data = r.take(8)
-                if !r.bad && self.due.len() < 64 {
-                    self.due.push(PathResponse(data))
+                if !r.bad && self.answers.len() < 4 {
+                    self.answers.push((path, data, 3 * size))
                 }
             },
             27 => {
-                let _ = r.take(8)
+                let data = r.take(8)
+                if !r.bad && self.trial >= 0 && self.trial_n > 0 && data == self.trial_data {
+                    self.moved()
+                }
             },
             28 | 29 => {
                 let code = r.var()
@@ -1490,10 +1714,7 @@ fn on_new_id(mut self: Core, seq: Int, prior: Int, cid: Bytes) {
         }
         self.spare = self.spare.filter(|p| p.0 >= prior)
         if self.dcid_seq < prior && !self.spare.is_empty() {
-            self.owe(Retire(self.dcid_seq))
-            self.dcid_seq = self.spare[0].0
-            self.dcid = self.spare[0].1
-            self.spare = self.spare.skip(1)
+            self.next_id()
         }
     }
     if self.spare.len() > 1 || self.due.len() > 1000 {
@@ -1531,7 +1752,7 @@ fn on_ack(mut self: Core, mut r: Reader, sp: Int, ecn: Bool, now: Int) {
     let mut i = 0
     let mut late: List[Int] = []
     // was the window in use? Only then does it grow
-    let full = self.flying * 2 >= self.window
+    let full = self.flying * 2 >= self.grow.window
     while true {
         let mut pn = hi
         let low = self.spaces[sp].low
@@ -1580,7 +1801,11 @@ fn on_ack(mut self: Core, mut r: Reader, sp: Int, ecn: Bool, now: Int) {
     }
     if let Some(s) = newest {
         let p = self.peer ?? no_params()
-        self.measure((now - s.at).max(0), if sp == 2 { ((delay.min(1 << 40) << p.ack_exp) / 1000).min(p.ack_delay) } else { 0 })
+        let ms = (now - s.at).max(0)
+        if sp == 2 {
+            self.round_trip(ms, largest)
+        }
+        self.measure(ms, if sp == 2 { ((delay.min(1 << 40) << p.ack_exp) / 1000).min(p.ack_delay) } else { 0 })
     }
     if !late.is_empty() {
         self.only_late(sp, late)
@@ -1588,6 +1813,7 @@ fn on_ack(mut self: Core, mut r: Reader, sp: Int, ecn: Bool, now: Int) {
     if !any {
         return
     }
+    self.acked_at = now
     self.settle_low(sp)
     if self.confirmed || self.server || sp > 0 {
         self.ptos = 0
@@ -1602,11 +1828,10 @@ fn only_late(mut self: Core, sp: Int, late: List[Int]) {
     self.spaces[sp].given_up = self.spaces[sp].given_up.filter(|pn| !late.contains(pn))
     self.reorder = (self.reorder * 2).min(64)
     self.slack = (self.slack * 2).min(self.rtt.max(1))
-    if self.uncut.0 > self.window && self.spaces[sp].given_up.is_empty() {
-        self.window = self.uncut.0
-        self.threshold = self.uncut.1
+    if let Some(g) = self.uncut && g.window > self.grow.window && self.spaces[sp].given_up.is_empty() {
+        self.grow = g
     }
-    self.uncut = (0, 0)
+    self.uncut = None
 }
 
 // Keep `low` a number no larger than any packet's still on its way.
@@ -1635,14 +1860,98 @@ fn measure(mut self: Core, ms: Int, delay: Int) {
     self.rtt = ((7 * self.rtt + took) / 8).max(1)
 }
 
-fn on_acked(mut self: Core, s: Sent, sp: Int, full: Bool) {
-    if s.at > self.recovery_at && full {
-        if self.window < self.threshold {
-            self.window = self.window + s.size
-        } else {
-            self.window = self.window + (datagram_size() * s.size / self.window).max(1)
+// `n` more bytes arrived, so the congestion window may grow, if it was
+// `full`.
+fn widen(mut self: Core, n: Int, full: Bool) {
+    let w = self.grow.window
+    if !full {
+        // time in which the window was not used does not count
+        if self.grow.since > 0 {
+            self.grow.since = self.grow.since + (self.now - self.acked_at).max(0)
         }
-        self.window = self.window.min(16777216)
+        return
+    }
+    if w >= 16777216 {
+        return
+    }
+    if w < self.grow.threshold {
+        self.grow.window = w + (if self.grow.wary > 0 { n / 4 } else { n })
+        return
+    }
+    if self.grow.since == 0 {
+        self.grow.since = self.now.max(1)
+        self.grow.reno = w.to_float()
+        self.grow.rest = 0.0
+        let below = (self.grow.top - w).max(0)
+        self.grow.reach = (cube_root(below.to_float() / self.mtu.to_float() / 0.4) * 1000.0).to_int()
+        self.grow.top = self.grow.top.max(w)
+    }
+    let mss = self.mtu.to_float()
+    let part = n.to_float() / w.to_float()
+    let t = (self.now - self.grow.since + self.rtt - self.grow.reach).to_float() / 1000.0
+    // where the curve is a round trip from now, but no more than half as
+    // much again
+    let to = (self.grow.top + (0.4 * t * t * t * mss).to_int()).min(w * 3 / 2).max(w)
+    // as fast as Reno at least, whose cuts are deeper
+    self.grow.reno = self.grow.reno + (if self.grow.reno < self.grow.top.to_float() { 0.53 } else { 1.0 }) * mss * part
+    let curve = w.to_float() + (to - w).to_float() * part
+    let add = (if curve > self.grow.reno { curve } else { self.grow.reno }) - w.to_float() + self.grow.rest
+    let whole = add.to_int().max(0)
+    self.grow.rest = if whole > 0 { add - whole.to_float() } else { add }
+    self.grow.window = w + whole
+}
+
+fn cube_root(x: Float) -> Float {
+    if x <= 0.0 {
+        return 0.0
+    }
+    let mut y = if x > 1.0 { x.sqrt() } else { 1.0 }
+    for _ in 0..<40 {
+        y = (2.0 * y + x / (y * y)) / 3.0
+    }
+    y
+}
+
+// Slow start watches the round trips, one of `ms` for packet `pn`: when a
+// round's shortest is longer than the round's before, a queue builds up on
+// the path, so the window grows more slowly, and after five such rounds
+// slow start is over.
+fn round_trip(mut self: Core, ms: Int, pn: Int) {
+    if self.grow.window >= self.grow.threshold {
+        return
+    }
+    if pn >= self.grow.round {
+        self.grow.round = self.spaces[2].next
+        self.grow.before = if self.grow.seen > 0 { self.grow.low } else { 0 }
+        self.grow.low = 1 << 40
+        self.grow.seen = 0
+        if self.grow.wary > 0 {
+            self.grow.wary = self.grow.wary + 1
+            if self.grow.wary > 5 {
+                self.grow.threshold = self.grow.window
+                return
+            }
+        }
+    }
+    self.grow.low = self.grow.low.min(ms)
+    self.grow.seen = self.grow.seen + 1
+    if self.grow.seen < 8 {
+        return
+    }
+    if self.grow.wary > 0 {
+        if self.grow.low < self.grow.wary_low {
+            // it was not a queue
+            self.grow.wary = 0
+        }
+    } else if self.grow.before > 0 && self.grow.low >= self.grow.before + (self.grow.before / 8).max(4).min(16) {
+        self.grow.wary = 1
+        self.grow.wary_low = self.grow.low
+    }
+}
+
+fn on_acked(mut self: Core, s: Sent, sp: Int, full: Bool) {
+    if s.at > self.recovery_at {
+        self.widen(s.size, full)
     }
     for i in s.items {
         match i {
@@ -1661,7 +1970,7 @@ fn on_acked(mut self: Core, s: Sent, sp: Int, full: Bool) {
                     }
                     let need = self.streams[id].need
                     let o = self.streams[id].out
-                    if (need > 0 && self.streams[id].room() >= need) || o.done_to() >= o.end() {
+                    if (need > 0 && self.room(id) >= need) || o.done_to() >= o.end() {
                         self.streams[id].need = 0
                         self.wakes.push(id * 2 + 1)
                     }
@@ -1674,7 +1983,14 @@ fn on_acked(mut self: Core, s: Sent, sp: Int, full: Bool) {
                     self.reap(id)
                 }
             },
-            MaxData | MaxStream(_) | MaxStreams(_) | Stop(_) | Done | Retire(_) | PathResponse(_) | Ping => {},
+            Probe(n) => {
+                if n > self.mtu && self.mtu_bad > n {
+                    self.mtu = n
+                }
+                self.mtu_try = 0
+                self.mtu_lost = 0
+            },
+            MaxData | MaxStream(_) | MaxStreams(_) | Stop(_) | Done | Retire(_) | NewId(_) | Aside | Ping => {},
         }
     }
 }
@@ -1693,7 +2009,7 @@ fn resend(mut self: Core, s: Sent, sp: Int) {
                     self.want(id)
                 }
             },
-            Acked(_) | Ping | PathResponse(_) => {},
+            Acked(_) | Ping | Aside | Probe(_) => {},
             MaxStream(id) | Reset(id) | Stop(id) if !self.streams.contains(id) => {},
             _ => self.owe(i),
         }
@@ -1713,18 +2029,26 @@ fn find_lost(mut self: Core, sp: Int, now: Int) {
             if pn <= acked - self.reorder || s.at + wait <= now {
                 self.spaces[sp].sent.remove(pn)
                 self.flying = self.flying - s.size
-                lost.push(s)
-                self.spaces[sp].given_up.push(pn)
+                match s.items {
+                    // too large for the path, most likely, which says
+                    // nothing of how full it is
+                    [Probe(n)] => self.too_large(n),
+                    [Aside] => {},
+                    _ => {
+                        lost.push(s)
+                        self.spaces[sp].given_up.push(pn)
+                    },
+                }
             } else if self.spaces[sp].loss_at == 0 || s.at + wait < self.spaces[sp].loss_at {
                 self.spaces[sp].loss_at = s.at + wait
             }
         }
         pn = pn + 1
     }
+    self.settle_low(sp)
     if lost.is_empty() {
         return
     }
-    self.settle_low(sp)
     if self.spaces[sp].given_up[0] < acked - 1000 || self.spaces[sp].given_up.len() > 64 {
         // too long ago to have been only late
         let recent = self.spaces[sp].given_up.filter(|pn| pn >= acked - 1000)
@@ -1736,14 +2060,53 @@ fn find_lost(mut self: Core, sp: Int, now: Int) {
     let last = lost[lost.len() - 1].at
     if last > self.recovery_at {
         self.recovery_at = now
-        self.uncut = (self.window, self.threshold)
-        self.window = (self.window / 2).max(2 * datagram_size())
-        self.threshold = self.window
+        self.uncut = Some(self.grow)
+        let w = self.grow.window
+        // a window smaller than at the last loss: others want room too
+        self.grow.top = if w < self.grow.top { w * 17 / 20 } else { w }
+        self.grow.window = (w * 7 / 10).max(2 * self.mtu)
+        self.grow.threshold = self.grow.window
+        self.grow.since = 0
     }
     // nothing got through for a long while: start over slowly
     if last - lost[0].at > 3 * self.pto(sp) && lost.len() > 2 {
-        self.window = 2 * datagram_size()
+        self.grow.window = 2 * self.mtu
+        self.grow.since = 0
     }
+}
+
+// A datagram of `n` bytes that was to try the path was lost.
+fn too_large(mut self: Core, n: Int) {
+    self.mtu_try = 0
+    self.mtu_lost = self.mtu_lost + 1
+    if self.mtu_lost >= 3 {
+        self.mtu_lost = 0
+        self.mtu_bad = self.mtu_bad.min(n)
+    }
+}
+
+// The size to try the path with next, or 0 (RFC 8899). The sizes most
+// networks have come first: 1,500 bytes less the headers of IPv6 and of
+// IPv4, then 9,000. Between those that work and those that do not, halfway.
+fn next_size(mut self: Core) -> Int {
+    if self.now < self.mtu_at {
+        return 0
+    }
+    if self.mtu_bad == 0 {
+        self.mtu_bad = (self.peer ?? no_params()).max_udp + 1
+    }
+    for n in [1452, 1472, largest_datagram()] {
+        if self.mtu < n && self.mtu_bad > n {
+            return n
+        }
+    }
+    if self.mtu < 1472 && self.mtu_bad - self.mtu > 16 {
+        return (self.mtu + self.mtu_bad) / 2
+    }
+    // paths change: look again later
+    self.mtu_bad = 0
+    self.mtu_at = self.now + 600000
+    0
 }
 
 // How long to wait for an acknowledgement before asking for one.
@@ -1794,6 +2157,12 @@ fn next_time(self: Core) -> Int {
             at = at.min(s.ack_at)
         }
     }
+    if self.paced_at > 0 {
+        at = at.min(self.paced_at)
+    }
+    if self.trial >= 0 {
+        at = at.min(self.trial_at)
+    }
     let (probe, _) = self.next_probe()
     if probe > 0 { at.min(probe) } else { at }
 }
@@ -1810,6 +2179,10 @@ fn on_time(mut self: Core, now: Int) {
         // a request may take longer than the connection may idle
         self.owe(Ping)
     }
+    if self.trial >= 0 && self.trial_n >= 3 && self.trial_at <= now {
+        // nobody there answers: stay with the address that works
+        self.trial = -1
+    }
     let mut early = false
     for sp in [0, 1, 2] {
         if self.spaces[sp].loss_at > 0 && self.spaces[sp].loss_at <= now {
@@ -1823,6 +2196,15 @@ fn on_time(mut self: Core, now: Int) {
     let (at, sp) = self.next_probe()
     if at > 0 && at <= now {
         self.ptos = self.ptos + 1
+        if !self.server && self.ptos > 1 && self.confirmed && !(self.peer ?? no_params()).still {
+            self.stuck = true
+        }
+        if self.ptos > 1 && self.mtu > datagram_size() {
+            // the path may take only smaller datagrams now
+            self.mtu = datagram_size()
+            self.mtu_bad = 0
+            self.mtu_at = now + 60000
+        }
         self.spaces[sp].probes = 2
         self.spaces[sp].last_at = now
         // the oldest packets' content is the best thing to ask with
@@ -1857,18 +2239,19 @@ fn new_stream(self: Core, id: Int) -> Flow {
         1 => p.uni,
         _ => p.own_bidi,
     }
-    Flow { sends: k != 3, receives: k != 1, out: outflow(), out_max, need: 0, fin: false, fin_sent: false, fin_acked: false, reset: -1, reset_acked: false, queued: false, inp: inflow(), in_max: stream_window(), high: 0, size: -1, peer_reset: -1, stopped: -1, stop: 0, ignored: false, released: false }
+    Flow { sends: k != 3, receives: k != 1, out: outflow(), out_max, need: 0, fin: false, fin_sent: false, fin_acked: false, reset: -1, reset_acked: false, queued: false, inp: inflow(), in_max: stream_window(), in_window: stream_window(), in_at: self.now, high: 0, size: -1, peer_reset: -1, stopped: -1, stop: 0, ignored: false, released: false }
 }
 
 // Is `id` a stream this end may send on? If not, the peer is wrong to speak
-// of it so, and the connection ends.
+// of it so, and the connection ends. One the peer opens starts here too:
+// what it says of a stream may overtake the stream's first data.
 fn sendable(mut self: Core, id: Int) -> Bool {
     let k = self.kind_of(id)
     if k == 3 || (k < 2 && id >> 2 >= self.opened[k]) {
         self.fail(5, "quic: a frame about stream {id}, which this end does not send on")
         return false
     }
-    k == 2 || self.streams.contains(id)
+    if k == 2 { self.receivable(id) } else { self.streams.contains(id) }
 }
 
 // Is `id` a stream that is still being received? One the peer opens starts
@@ -1911,7 +2294,7 @@ fn on_data(mut self: Core, id: Int, off: Int, data: Bytes, fin: Bool) {
     }
     let before = self.streams[id].inp.held
     self.streams[id].inp.put(off, data)
-    if self.streams[id].inp.later.len() > max_pieces() {
+    if self.streams[id].inp.later.len() > max_pieces(self.streams[id].in_window) {
         self.fail(1, "quic: stream {id} comes in too many pieces")
         return
     }
@@ -1972,15 +2355,31 @@ fn ignore(mut self: Core, id: Int) {
 // The connection's data was read: make room for more when half is used.
 fn read_more(mut self: Core, n: Int) {
     self.in_read = self.in_read + n
-    if self.in_max - self.in_read < conn_window() / 2 {
-        self.in_max = self.in_read + conn_window()
+    if self.in_max - self.in_read < self.in_window / 2 {
+        if self.soon(self.in_at) {
+            self.in_window = (self.in_window * 2).min(4 * conn_window())
+        }
+        self.in_at = self.now
+        self.in_max = self.in_read + self.in_window
         self.owe(MaxData)
     }
 }
 
-// Room for the application to write.
-fn room(self: Flow) -> Int {
-    stream_buffer() - (self.out.end() - self.out.done_to())
+// Was it less than two round trips ago? A window half used in that time
+// is what holds the peer back.
+fn soon(self: Core, at: Int) -> Bool {
+    self.now - at < 2 * self.rtt
+}
+
+// Room for the application to write on a stream: for what the network has
+// under way, and as much again.
+fn room(self: Core, id: Int) -> Int {
+    let o = self.streams[id].out
+    self.keep() - (o.end() - o.done_to())
+}
+
+fn keep(self: Core) -> Int {
+    (2 * self.grow.window).max(stream_buffer()).min(8 * stream_buffer())
 }
 
 // Everything this end wrote was acknowledged, or given up.
@@ -2083,11 +2482,16 @@ fn put_item(mut self: Core, mut out: Bytes, i: Item) {
             out.push(25)
             put_var(mut out, n)
         },
-        PathResponse(d) => {
-            out.push(27)
-            out.push_all(d)
+        NewId(n) => {
+            let (id, token) = self.ids[n]
+            out.push(24)
+            put_var(mut out, n)
+            put_var(mut out, 0)
+            out.push(id.len())
+            out.push_all(id)
+            out.push_all(token)
         },
-        Acked(_) | Crypto(_, _) | Data(_, _, _, _) | Ping => out.push(1),
+        Acked(_) | Crypto(_, _) | Data(_, _, _, _) | Ping | Aside | Probe(_) => out.push(1),
     }
 }
 
@@ -2172,8 +2576,9 @@ fn draft(mut self: Core, sp: Int, pn_len: Int, room: Int, may: Bool, now: Int) -
             items.push(Crypto(lo, hi))
         }
         if sp == 2 {
+            // the longest of these frames is a NEW_CONNECTION_ID, of 35 bytes
             let mut used = 0
-            while used < self.due.len() && room - out.len() > 40 {
+            while used < self.due.len() && room - out.len() > 48 {
                 let i = self.due[used]
                 used = used + 1
                 let gone = match i {
@@ -2307,6 +2712,7 @@ fn finish(mut self: Core, d: Draft, now: Int) -> Bytes {
         }
         self.spaces[sp].probes = (self.spaces[sp].probes - 1).max(0)
         self.flying = self.flying + packet.len()
+        self.credit = self.credit - packet.len()
     }
     if sp == 2 {
         self.phase_sent = self.phase_sent + 1
@@ -2314,9 +2720,46 @@ fn finish(mut self: Core, d: Draft, now: Int) -> Bytes {
     packet
 }
 
+// The bytes that may leave in a round trip: more than the window, for it to
+// be used and to grow.
+fn speed(self: Core) -> Int {
+    let w = self.grow.window
+    if w < self.grow.threshold { 2 * w } else { w * 5 / 4 }
+}
+
+// A window that left at once would overflow the queues on its way, so it is
+// spread over the round trip: time gives credit, and sending uses it.
+fn earn(mut self: Core, now: Int) {
+    self.paced_at = 0
+    if self.rtt == 0 {
+        return
+    }
+    let ms = (now - self.credit_at).max(0)
+    // tasks wake up a little late, so two ms may leave together
+    let most = (2 * self.speed() / self.rtt).max(10 * self.mtu)
+    self.credit = if ms > 1000 { most } else { (self.credit + self.speed() * ms / self.rtt).min(most) }
+    self.credit_at = now
+}
+
+// A datagram that is only there to be large, when the path is to be tried
+// and there is enough to send for a larger one to help.
+fn trial(mut self: Core, now: Int) -> Option[Bytes] {
+    if !self.confirmed || self.mtu_try > 0 || self.queue.is_empty() || self.paced_at > 0 {
+        return None
+    }
+    let n = self.next_size()
+    if n == 0 || self.flying + n > self.grow.window {
+        return None
+    }
+    let mut payload = bytes_of(0, n - self.overhead(2, 4))
+    payload[0] = 1
+    self.mtu_try = n
+    Some(self.finish(Draft { sp: 2, pn: self.spaces[2].next, pn_len: 4, payload, items: [Probe(n)] }, now))
+}
+
 // The next datagram, or None when nothing is to be sent now.
 fn datagram(mut self: Core, now: Int) -> Option[Bytes] {
-    let mut limit = datagram_size()
+    let mut limit = self.mtu
     if !self.validated {
         // no more than three times what came, to an address that may be
         // someone else's
@@ -2325,7 +2768,11 @@ fn datagram(mut self: Core, now: Int) -> Option[Bytes] {
             return None
         }
     }
-    let may = self.flying + datagram_size() <= self.window
+    let mut may = self.flying + limit <= self.grow.window
+    if may && self.credit < limit && self.rtt > 0 {
+        may = false
+        self.paced_at = now + ((limit - self.credit) * self.rtt / self.speed()).max(1)
+    }
     let mut drafts: List[Draft] = []
     let mut room = limit
     for sp in [0, 1, 2] {
@@ -2366,8 +2813,72 @@ fn datagram(mut self: Core, now: Int) -> Option[Bytes] {
     Some(out)
 }
 
-// The datagrams to send now, at most 16 at a time.
-fn transmit(mut self: Core, now: Int) -> List[Bytes] {
+// The datagrams that test paths, and answer the peer's tests, each with its
+// path. They are as large as every path must carry, where they may be.
+fn asides(mut self: Core, now: Int) -> List[(Int, Bytes)] {
+    let mut out: List[(Int, Bytes)] = []
+    let test = self.trial >= 0 && self.trial_at <= now && self.trial_n < 3
+    if (self.answers.is_empty() && !test) || !self.ready || self.spaces[2].tx.is_none() {
+        return out
+    }
+    let mut todo = self.answers
+    self.answers = []
+    if test && !todo.any(|a| a.0 == self.trial) {
+        todo.push((self.trial, empty(), datagram_size()))
+    }
+    let own = self.dcid
+    let mut tested = false
+    for (path, data, most) in todo {
+        let mut limit = most.min(datagram_size())
+        let mut payload = empty()
+        if !data.is_empty() {
+            payload.push(27)
+            payload.push_all(data)
+        }
+        if path == self.trial {
+            limit = limit.min(3 * self.trial_in - self.trial_out)
+            if test && !tested {
+                tested = true
+                payload.push(26)
+                payload.push_all(self.trial_data)
+            }
+            if self.trial_new && !self.spare.is_empty() {
+                self.dcid = self.spare[0].1
+            }
+            if limit < self.overhead(2, 4) + payload.len() {
+                // too much for what came from there
+                self.dcid = own
+                continue
+            }
+        }
+        payload.push_all(bytes_of(0, (limit - self.overhead(2, 4) - payload.len()).max(0)))
+        let d = self.finish(Draft { sp: 2, pn: self.spaces[2].next, pn_len: 4, payload, items: [Aside] }, now)
+        self.dcid = own
+        if path == self.trial {
+            self.trial_out = self.trial_out + d.len()
+        }
+        out.push((path, d))
+    }
+    if tested {
+        self.trial_n = self.trial_n + 1
+        if self.trial_from == 0 {
+            self.trial_from = now
+        }
+        self.trial_at = now + (2 * self.pto(2)).max(200) * self.trial_n
+    }
+    out
+}
+
+// The datagrams to send now, some 16 at a time, each with the path it takes.
+fn transmit(mut self: Core, now: Int) -> List[(Int, Bytes)] {
+    let mut out: List[(Int, Bytes)] = if self.error == "" { self.asides(now) } else { [] }
+    for d in self.datagrams(now) {
+        out.push((self.path, d))
+    }
+    out
+}
+
+fn datagrams(mut self: Core, now: Int) -> List[Bytes] {
     let mut out: List[Bytes] = []
     if let Some(f) = self.closing {
         self.closing = None
@@ -2393,11 +2904,15 @@ fn transmit(mut self: Core, now: Int) -> List[Bytes] {
         // long before the cipher's limit (RFC 9001, 6.6)
         self.turn(false)
     }
+    self.earn(now)
     while out.len() < 16 {
         match self.datagram(now) {
             Some(d) => out.push(d),
             None => { break },
         }
+    }
+    if let Some(d) = self.trial(now) {
+        out.push(d)
     }
     out
 }
@@ -2411,9 +2926,12 @@ struct Got {
     n: Int,
     data: Bytes,
     why: Str,
-    out: List[Bytes],
+    // datagrams to send, each with the number of the path it takes
+    out: List[(Int, Bytes)],
     // when to look at the connection again
     at: Int,
+    // a client gets no answers: see if this machine's address changed
+    stuck: Bool,
 }
 
 fn got(n: Int) -> Got {
@@ -2421,7 +2939,7 @@ fn got(n: Int) -> Got {
 }
 
 fn got_data(n: Int, data: Bytes) -> Got {
-    Got { n, data, why: "", out: [], at: 0 }
+    Got { n, data, why: "", out: [], at: 0, stuck: false }
 }
 
 fn fault(why: Str) -> Got {
@@ -2431,9 +2949,23 @@ fn fault(why: Str) -> Got {
 // The connection as its tasks reach it, through functions that capture the
 // channels it needs (a struct cannot hold them, E0305).
 struct Hub {
-    // take the connection, change it, put it back and wake whom it concerns
-    with: fn(fn(mut Core) -> Got) -> Got,
-    send: fn(Bytes) -> Result[(), IoError],
+    // take the connection, change it, put it back and wake whom it concerns.
+    // The datagrams to send go to one task at a time, so that they leave in
+    // their order: until it has said that it is done, with `rest`, the
+    // others get none. It is told apart by a `ticket`, takes the next ones
+    // with it until there are none, and calls `drop` if it stops before.
+    with: fn(fn(mut Core) -> Got, Int) -> Got,
+    ticket: fn() -> Int,
+    drop: fn(Int),
+    // give up a stream with a code, or put it back among those that arrived
+    // with -1. This takes no turn at the connection: a task that is being
+    // cancelled could not wait for it. The next task that has one does it.
+    leave: fn(Int, Int),
+    // send to the peer's address of a number, and that address
+    send: fn(Int, Bytes) -> Result[(), IoError],
+    whence: fn(Int) -> Str,
+    // take the address this machine now has, if that changed
+    move: fn() -> Bool,
     shut: fn(),
     // the wake-up channel of a key: make it, signal it, wait for it at most
     // so many ms, drop it. A client's waiting tasks take turns to read the
@@ -2453,30 +2985,50 @@ pub struct Connection {
     clock: Clock,
     server: Bool,
     hub: Hub,
-    // the other side's address
-    peer: Str,
 }
 
 // One step on a connection: `f`, and what follows from it. A task may be
 // cancelled at any call or loop round, which would leave the connection
-// half changed for the others; what a `defer` does runs to its end.
-fn step(mut c: Core, mut g: Got, f: fn(mut Core) -> Got, now: Int) {
-    defer {
-        c.now = now
-        g = f(mut c)
-        g.out = c.transmit(now)
-        g.at = c.next_time()
-        if c.alarm < 0 {
-            c.alarm = g.at
-        } else if g.at < c.alarm {
-            c.alarm = g.at
-            c.wakes.push(-2)
+// half changed for the others, so `limen_hold` puts that off. `busy`
+// is the ticket of the task that sends, 0 for none, and `me` this one's;
+// `left` are the streams that tasks gave up.
+fn step(mut c: Core, mut g: Got, f: fn(mut Core) -> Got, now: Int, busy: Atomic, me: Int, left: Shared[List[(Int, Int)]]) {
+    limen_hold(1)
+    defer limen_hold(-1)
+    c.now = now
+    let gone = left.get()
+    if !gone.is_empty() {
+        let _ = left.update(|xs| xs.skip(gone.len()))
+        for (id, code) in gone {
+            if code >= 0 {
+                c.release(id, code)
+            } else if c.streams.contains(id) {
+                c.arrived = [id] + c.arrived
+                c.wakes.push(-1)
+            }
         }
+    }
+    g = f(mut c)
+    // the last words leave at once: the socket may be closed after them
+    if busy.get() == me || busy.compare_and_set(0, me) || c.closing.is_some() {
+        g.out = c.transmit(now)
+        if g.out.is_empty() {
+            let _ = busy.compare_and_set(me, 0)
+        }
+    }
+    g.at = c.next_time()
+    g.stuck = c.stuck
+    c.stuck = false
+    if c.alarm < 0 {
+        c.alarm = g.at
+    } else if g.at < c.alarm {
+        c.alarm = g.at
+        c.wakes.push(-2)
     }
 }
 
 // A connection's hub around its state.
-fn hub_of(core: Core, clock: Clock, send: fn(Bytes) -> Result[(), IoError], read: Option[fn(Int) -> Result[Option[Bytes], IoError]], shut: fn(), poke: fn()) -> Hub {
+fn hub_of(core: Core, clock: Clock, send: fn(Int, Bytes) -> Result[(), IoError], whence: fn(Int) -> Str, move: fn() -> Bool, read: Option[fn(Int) -> Result[Option[Bytes], IoError]], shut: fn(), poke: fn()) -> Hub {
     let cell: Chan[Core] = channel(1)
     cell.send(core)
     let chans: Shared[Map[Int, Chan[()]]] = shared(map())
@@ -2498,8 +3050,11 @@ fn hub_of(core: Core, clock: Clock, send: fn(Bytes) -> Result[(), IoError], read
             None => (),
         }
     }
+    let busy = atomic(0)
+    let tickets = atomic(0)
+    let left: Shared[List[(Int, Int)]] = shared([])
     Hub {
-        with: |f| {
+        with: |f, me| {
             // nothing may stand between taking the connection and the `defer`
             // that gives it back: the task may be cancelled at any call
             let mut g = got(0)
@@ -2508,6 +3063,8 @@ fn hub_of(core: Core, clock: Clock, send: fn(Bytes) -> Result[(), IoError], read
             }
             let mut c = taken
             defer {
+                limen_hold(1)
+                defer limen_hold(-1)
                 let wakes = c.wakes
                 c.wakes = []
                 cell.send(c)
@@ -2515,10 +3072,22 @@ fn hub_of(core: Core, clock: Clock, send: fn(Bytes) -> Result[(), IoError], read
                     wake(k)
                 }
             }
-            step(mut c, mut g, f, clock.now_ms())
+            step(mut c, mut g, f, clock.now_ms(), busy, me, left)
             g
         },
+        ticket: || tickets.add(1),
+        drop: |me| {
+            if busy.compare_and_set(me, 0) {
+                // what the others left for this task
+                poke()
+            }
+        },
+        leave: |id, code| {
+            let _ = left.update(|xs| xs + [(id, code)])
+        },
         send,
+        whence,
+        move,
         shut,
         open: |k| {
             if !chans.get().contains(k) {
@@ -2566,25 +3135,24 @@ fn hub_of(core: Core, clock: Clock, send: fn(Bytes) -> Result[(), IoError], read
 
 // Do `f` on the connection, then send what is to be sent.
 fn act(self: Connection, f: fn(mut Core) -> Got) -> Got {
-    let first = (self.hub.with)(f)
-    let mut g = first
-    while true {
-        for d in g.out {
+    let me = (self.hub.ticket)()
+    defer (self.hub.drop)(me)
+    let mut g = (self.hub.with)(f, me)
+    let first = g
+    while !g.out.is_empty() {
+        for (path, d) in g.out {
             // a datagram that cannot be sent is a lost one, unless nobody
             // listens there
-            if let Err(Failed(m)) = (self.hub.send)(d) && !self.server && m.contains("refused") {
+            if let Err(Failed(m)) = (self.hub.send)(path, d) && !self.server && m.contains("refused") {
                 let _ = (self.hub.with)(|mut c: Core| {
                     c.heard(Err(Failed(m)))
                     got(0)
-                })
+                }, me)
                 // look again at once
                 return { first with at: 0 }
             }
         }
-        if g.out.len() < 16 {
-            break
-        }
-        g = (self.hub.with)(|mut c: Core| got(0))
+        g = (self.hub.with)(|mut c: Core| got(0), me)
     }
     { first with at: g.at }
 }
@@ -2601,10 +3169,16 @@ fn until(self: Connection, key: Int, by: By, f: fn(mut Core) -> Got) -> Result[G
         }
         let g = self.act(|mut c: Core| {
             // a server's connection has a task that keeps the time
-            if !server {
-                c.on_time(c.now)
+            if server {
+                return f(mut c)
             }
-            f(mut c)
+            c.on_time(c.now)
+            let a = f(mut c)
+            if a.n == -2 {
+                // this task waits, and keeps it from now on
+                c.alarm = -1
+            }
+            a
         })
         if g.n > -2 {
             if key < 0 {
@@ -2615,6 +3189,13 @@ fn until(self: Connection, key: Int, by: By, f: fn(mut Core) -> Got) -> Result[G
         }
         if late {
             return Err(Failed("quic: timed out"))
+        }
+        if g.stuck && (self.hub.move)() {
+            let _ = self.act(|mut c: Core| {
+                c.left()
+                got(0)
+            })
+            continue
         }
         let now = self.clock.now_ms()
         let left = by.map(|t| (t - now).max(1)) ?? 3600000
@@ -2634,11 +3215,20 @@ fn heard(mut self: Core, r: Result[Option[Bytes], IoError]) {
     match r {
         Ok(Some(d)) => self.receive(d, self.now),
         Ok(None) => {},
-        // nobody listens there; once connected, it may pass
-        Err(Failed(m)) if m.contains("refused") && self.ready => {},
+        // nobody listens there, or there is no network; once connected, it
+        // may pass
+        Err(Failed(m)) if self.ready && ["refused", "unreachable", "is down", "No route"].any(|w| m.contains(w)) => {},
         Err(Failed(m)) => self.over("quic: {m}"),
         Err(e) => self.over("quic: {e}"),
     }
+}
+
+// This end, a client, has another address now.
+fn left(mut self: Core) {
+    if !self.spare.is_empty() {
+        self.next_id()
+    }
+    self.afresh()
 }
 
 // The answer of a step on a connection that has ended.
@@ -2651,10 +3241,10 @@ pub fn protocol(self: Connection) -> Str {
     self.act(|mut c: Core| got_data(0, c.alpn.to_bytes())).data.to_str()
 }
 
-// The other side's address: `ip:port` for a server's connection, the
-// address it was given for a client's.
+// The other side's address: `ip:port` for a server's connection, which
+// changes when the client moves; for a client's, the address it was given.
 pub fn address(self: Connection) -> Str {
-    self.peer
+    (self.hub.whence)(self.act(|mut c: Core| got(c.path)).n)
 }
 
 // End the connection, with an application's error code (0 for none) and a
@@ -2710,6 +3300,13 @@ pub fn open_within(self: Connection, ms: Int) -> Result[Stream, IoError] {
 }
 
 fn start(self: Connection, k: Int, by: By) -> Result[Stream, IoError] {
+    // the stream is there before this task knows it, and it may be cancelled
+    // in between
+    let made = atomic(-1)
+    defer if made.get() >= 0 {
+        (self.hub.leave)(made.get(), 0)
+        (self.hub.wake)(-2)
+    }
     let g = self.until(-3, by, |mut c: Core| {
         if let Some(d) = dead(c) {
             return d
@@ -2722,8 +3319,10 @@ fn start(self: Connection, k: Int, by: By) -> Result[Stream, IoError] {
         c.streams[id] = c.new_stream(id)
         c.talks = c.talks + 1 - k
         c.opened[k] = n + 1
+        made.set(id)
         got(id)
     })?
+    made.set(-1)
     Ok(Stream { conn: self, id: g.n, by })
 }
 
@@ -2738,14 +3337,21 @@ pub fn accept_within(self: Connection, ms: Int) -> Result[Stream, IoError] {
 }
 
 fn accept_by(self: Connection, by: By) -> Result[Stream, IoError] {
+    let made = atomic(-1)
+    defer if made.get() >= 0 {
+        (self.hub.leave)(made.get(), -1)
+        (self.hub.wake)(-2)
+    }
     let g = self.until(-1, by, |mut c: Core| {
         if c.arrived.is_empty() {
             return dead(c) ?? got(-2)
         }
         let id = c.arrived[0]
         c.arrived = c.arrived.skip(1)
+        made.set(id)
         got(id)
     })?
+    made.set(-1)
     Ok(Stream { conn: self, id: g.n, by: None })
 }
 
@@ -2786,9 +3392,13 @@ pub fn read(self: Stream) -> Result[Option[Bytes], IoError] {
         }
         let data = c.streams[id].inp.take()
         c.read_more(n)
-        let to = c.streams[id].inp.got + stream_window()
-        if c.streams[id].size < 0 && to - c.streams[id].in_max >= stream_window() / 2 {
-            c.streams[id].in_max = to
+        let f = c.streams[id]
+        if f.size < 0 && f.in_max - f.inp.got <= f.in_window / 2 {
+            if c.soon(f.in_at) {
+                c.streams[id].in_window = (f.in_window * 2).min(8 * stream_window())
+            }
+            c.streams[id].in_at = c.now
+            c.streams[id].in_max = f.inp.got + c.streams[id].in_window
             c.owe(MaxStream(id))
         }
         got_data(1, data)
@@ -2807,11 +3417,11 @@ pub fn write(self: Stream, data: Bytes) -> Result[(), IoError] {
             if let Some(e) = c.unwritable(id) {
                 return e
             }
-            let room = c.streams[id].room()
+            let room = c.room(id)
             let n = data.len() - from
-            if room < n.min(stream_buffer() / 4) {
+            if room < n.min(c.keep() / 4) {
                 // not for every packet that arrives: in larger steps
-                c.streams[id].need = n.min(stream_buffer() / 4)
+                c.streams[id].need = n.min(c.keep() / 4)
                 return got(-2)
             }
             let n = n.min(room)
@@ -2917,12 +3527,22 @@ pub fn release(self: Stream) {
 // `release`, giving up what is unfinished both ways with `code`.
 pub fn cancel(self: Stream, code: Int) {
     let id = self.id
-    let _ = self.conn.act(|mut c: Core| {
-        c.release(id, code)
-        got(0)
-    })
+    (self.conn.hub.leave)(id, code)
     (self.conn.hub.forget)(id * 2)
     (self.conn.hub.forget)(id * 2 + 1)
+    self.conn.settle()
+}
+
+// See to what `leave` left, now if this task may still wait, and if not have
+// the one that waits for packets do it.
+fn settle(self: Connection) {
+    let mut done = false
+    defer if !done {
+        // the task is being cancelled
+        (self.hub.wake)(-2)
+    }
+    let _ = self.act(|mut c: Core| got(0))
+    done = true
 }
 
 // ---------- a client ----------
@@ -2950,21 +3570,25 @@ pub fn connect(net: Net, clock: Clock, rand: Rand, addr: Str, alpn: List[Str], m
     let host = if name.starts_with("[") { name.slice(1, name.len() - 1) } else { name }
     let scid = rand.bytes(cid_len())
     let dcid = rand.bytes(16)
-    let params = write_params({ my_params(16) with iscid: Some(scid) })
+    let params = write_params({ my_params(16) with iscid: Some(scid), still: true })
     let r = limen_quic_conn(u, 1, 0, 0, host.to_bytes(), offer, params)
     if r[0] != 0 {
         u.close()
         return Err(Failed(r.slice(1, r.len()).to_str()))
     }
     let now = clock.now_ms()
-    let mut core = new_core(false, |level, data| limen_quic_conn(u, 5, 0, level, data, empty(), empty()), scid, dcid, dcid, 16, now)
+    let mut core = new_core(false, |level, data| limen_quic_conn(u, 5, 0, level, data, empty(), empty()), [(scid, empty())], dcid, dcid, |n| rand.bytes(n), 16, now)
     core.handshake(0, empty())
-    let hub = hub_of(core, clock, |d| u.send(d), Some(|wait| match u.recv_within(clock, wait) {
+    let hub = hub_of(core, clock, |_, d| u.send(d), |_| addr, || limen_quic_conn(u, 7, 0, 0, empty(), empty(), empty()) == bytes([0, 1]), Some(|wait| match u.recv_within(clock, wait) {
         Ok(d) => Ok(Some(d)),
         Err(Failed(m)) if m.starts_with("timed out") => Ok(None),
         Err(e) => Err(e),
-    }), || u.close(), || ())
-    let c = Connection { clock, server: false, hub, peer: addr }
+    }), || u.close(), || {
+        // cut short the wait of the task that reads, which knows only of
+        // what was to be done when it began
+        let _ = limen_quic_conn(u, 6, 0, 0, empty(), empty(), empty())
+    })
+    let c = Connection { clock, server: false, hub }
     match c.until(-4, Some(now + ms), |mut k: Core| dead(k) ?? got(if k.ready { 0 } else { -2 })) {
         Ok(_) => Ok(c),
         Err(e) => {
@@ -3038,7 +3662,7 @@ fn answer(self: Endpoint, stop: Option[Chan[()]], cut: Chan[()], stop_ms: Int, f
     let ending: Chan[()] = channel(0)
     let shut: Chan[()] = channel(0)
     let done: Chan[()] = channel(0)
-    let gone: Chan[(Bytes, Bytes)] = channel(256)
+    let gone: Chan[List[Bytes]] = channel(1024)
     let live = atomic(0)
     let stopping = atomic(0)
     let mut failed: Option[IoError] = None
@@ -3073,8 +3697,8 @@ fn answer(self: Endpoint, stop: Option[Chan[()]], cut: Chan[()], stop_ms: Int, f
             }
         })
         group conns interleaved until cut.recv() {
-            // each connection's inbox, under both its IDs
-            let mut table: Map[Bytes, Chan[Bytes]] = map()
+            // each connection's inbox, under all its IDs
+            let mut table: Map[Bytes, Chan[Come]] = map()
             let mut count = 0
             while true {
                 let (d, from) = match l.recv() {
@@ -3090,9 +3714,8 @@ fn answer(self: Endpoint, stop: Option[Chan[()]], cut: Chan[()], stop_ms: Int, f
                 while more {
                     select {
                         ids = gone.recv() => {
-                            if let Some((a, b)) = ids {
-                                table.remove(a)
-                                table.remove(b)
+                            for id in ids ?? [] {
+                                table.remove(id)
                             }
                         },
                         _ => { more = false },
@@ -3104,7 +3727,7 @@ fn answer(self: Endpoint, stop: Option[Chan[()]], cut: Chan[()], stop_ms: Int, f
                 if let Some(inbox) = table.get(h.dcid) {
                     // a full inbox loses packets, as a full network does
                     select {
-                        inbox.send(d) => (),
+                        inbox.send((Some(from), d)) => (),
                         _ => (),
                     }
                     continue
@@ -3126,42 +3749,72 @@ fn answer(self: Endpoint, stop: Option[Chan[()]], cut: Chan[()], stop_ms: Int, f
                     let _ = from.send(v)
                     continue
                 }
-                if h.kind != Initial || h.dcid.len() < 8 || table.len() >= 2 * self.max_conns || stopping.get() == 1 {
+                if h.kind != Initial || h.dcid.len() < 8 || live.get() >= self.max_conns || stopping.get() == 1 {
                     continue
                 }
                 count = count + 1
                 let id = count
-                let scid = self.rand.bytes(cid_len())
+                // all the IDs it will ever give the client, so that this
+                // table has them before they are used
+                let ids = (0..<8).map(|_| {
+                    let c = self.rand.bytes(cid_len())
+                    (c, self.reset_token(c))
+                })
+                let scid = ids[0].0
                 let odcid = h.dcid
-                let inbox: Chan[Bytes] = channel(512)
-                let params = write_params({ my_params(self.max_streams) with odcid: Some(odcid), iscid: Some(scid), reset_token: Some(self.reset_token(scid)) })
+                let inbox: Chan[Come] = channel(512)
+                let params = write_params({ my_params(self.max_streams) with odcid: Some(odcid), iscid: Some(scid), reset_token: Some(ids[0].1) })
                 let r = limen_quic_listener(l, 3, id, 0, empty(), empty(), params)
                 if r[0] != 0 {
                     continue
                 }
-                let core = new_core(true, |level, data| limen_quic_listener(l, 5, id, level, data, empty(), empty()), scid, h.scid, odcid, self.max_streams, self.clock.now_ms())
-                let hub = hub_of(core, self.clock, |p| from.send(p), None, || (), || select {
+                let core = new_core(true, |level, data| limen_quic_listener(l, 5, id, level, data, empty(), empty()), ids, h.scid, odcid, |n| self.rand.bytes(n), self.max_streams, self.clock.now_ms())
+                // the client's addresses, by number: a few at a time
+                let places: Shared[List[(Int, UdpPeer)]] = shared([(0, from)])
+                let count = atomic(1)
+                let at = |path: Int| places.get().find(|p| p.0 == path)
+                let hub = hub_of(core, self.clock, |path, p| match at(path) {
+                    Some((_, to)) => to.send(p),
+                    None => Ok(()),
+                }, |path| at(path).map(|p| p.1.address()) ?? "", || false, None, || (), || select {
                     // a full inbox wakes its task anyway
-                    inbox.send(empty()) => (),
+                    inbox.send((None, empty())) => (),
                     _ => (),
                 })
-                let c = Connection { clock: self.clock, server: true, hub, peer: from.address() }
-                table[odcid] = inbox
-                table[scid] = inbox
-                inbox.send(d)
+                let c = Connection { clock: self.clock, server: true, hub }
+                let mut names = [odcid]
+                for (id, _) in ids {
+                    names.push(id)
+                }
+                for id in names {
+                    table[id] = inbox
+                }
+                inbox.send((Some(from), d))
                 let _ = live.add(1)
                 conns.go(|| {
                     defer {
                         let _ = limen_quic_listener(l, 4, id, 0, empty(), empty(), empty())
                         select {
-                            gone.send((odcid, scid)) => (),
+                            gone.send(names) => (),
                             _ => (),
                         }
                         if live.add(-1) == 0 && stopping.get() == 1 {
                             l.close()
                         }
                     }
-                    c.serve_one(inbox, shut, ending, self.end_code, |k| f(k, told))
+                    c.serve_one(inbox, |peer, used| {
+                        let name = peer.address()
+                        let known = places.get()
+                        match known.find(|p| p.1.address() == name) {
+                            Some((n, _)) => n,
+                            None => {
+                                let n = count.add(1) - 1
+                                let kept = if known.len() < 8 { known } else { known.filter(|p| used.contains(p.0)) }
+                                let _ = places.update(|_| kept + [(n, peer)])
+                                n
+                            },
+                        }
+                    }, shut, ending, self.end_code, |k| f(k, told))
                 })
             }
             shut.close()
@@ -3191,13 +3844,18 @@ fn forgotten(self: Endpoint, d: Bytes, cid: Bytes, from: UdpPeer) {
     let _ = from.send(r)
 }
 
+// What a server's connection gets: a datagram and who sent it, or None to
+// look at the time again.
+type Come = (Option[UdpPeer], Bytes)
+
 // Run a server's connection: its packets, its time and `f`.
+// `place` numbers an address the client sent from, given those in use;
 // `shut` closes when the socket has, and `ending` when time is up.
-fn serve_one(self: Connection, inbox: Chan[Bytes], shut: Chan[()], ending: Chan[()], code: Int, f: fn(Connection)) {
+fn serve_one(self: Connection, inbox: Chan[Come], place: fn(UdpPeer, List[Int]) -> Int, shut: Chan[()], ending: Chan[()], code: Int, f: fn(Connection)) {
     let over: Chan[()] = channel(0)
     let _ = group g interleaved {
         g.go(|| {
-            self.drive(inbox, shut)
+            self.drive(inbox, place, shut)
             over.close()
         })
         g.go(|| select {
@@ -3218,14 +3876,14 @@ fn serve_one(self: Connection, inbox: Chan[Bytes], shut: Chan[()], ending: Chan[
     }
 }
 
-fn drive(self: Connection, inbox: Chan[Bytes], shut: Chan[()]) {
-    let mut batch: List[Bytes] = []
+fn drive(self: Connection, inbox: Chan[Come], place: fn(UdpPeer, List[Int]) -> Int, shut: Chan[()]) {
+    let mut batch: List[Come] = []
     while true {
         let come = batch
         let g = self.act(|mut c: Core| {
-            for d in come {
-                if !d.is_empty() {
-                    c.receive(d, c.now)
+            for (from, d) in come {
+                if let Some(peer) = from {
+                    c.receive(d, c.now, place(peer, [c.path, c.trial]))
                 }
             }
             c.on_time(c.now)
@@ -3238,7 +3896,7 @@ fn drive(self: Connection, inbox: Chan[Bytes], shut: Chan[()]) {
         batch = []
         let mut closed = false
         select {
-            d = inbox.recv() => batch.push(d ?? empty()),
+            d = inbox.recv() => batch.push(d ?? (None, empty())),
             _s = shut.recv() => { closed = true },
             self.clock.after((g.at - self.clock.now_ms()).max(0)) => (),
         }
@@ -3252,7 +3910,7 @@ fn drive(self: Connection, inbox: Chan[Bytes], shut: Chan[()]) {
         let mut more = !batch.is_empty()
         while more && batch.len() < 64 {
             select {
-                d = inbox.recv() => batch.push(d ?? empty()),
+                d = inbox.recv() => batch.push(d ?? (None, empty())),
                 _ => { more = false },
             }
         }

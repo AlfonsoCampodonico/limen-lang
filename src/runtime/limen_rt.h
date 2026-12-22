@@ -1025,6 +1025,7 @@ struct WCap {
   char *root; bool ro;        /* Fs: realpath of root, NULL = not granted */
   int fd; int port;           /* Listener, Conn, UdpConn, UdpListener: the socket */
   int64_t inflight; int closing; /* operations in progress; close requested */
+  int poked;  /* a UDP read's wait is to end early (w_quic, op 6) */
   int reading, writing;          /* a task is in a read (or accept) / a write that has had to wait */
   void *tls;                     /* Listener: its SSL_CTX; Conn: its VTls (NULL for plain TCP); UdpConn, UdpListener: its VQuic, VQuicServer once QUIC runs over it */
   void *client;                  /* Net, and a Conn or UdpConn opened through it: the VTlsClient its TLS clients use (`trusting`, `presenting`, `offering`), NULL for the default */
@@ -1228,6 +1229,7 @@ struct WFiber {
   WScope *scopes;                       /* deadline scopes it is in, innermost first (under wlock) */
   const char *in_cb;                    /* in a callback from C: where the callback is declared */
   int unwinding;                        /* its cancellation is unwinding it: checkpoints let defers finish */
+  int hold;                             /* so are they while this is over 0 (limen_hold): what must not stop halfway */
   int32_t prof;                         /* `--profile`: the function it was in when it switched out */
   int in_update;                        /* running the function of a Shared's update: it must not wait */
   const char *upd_where;                /* where that update was called */

@@ -36,6 +36,7 @@ use quic
 // The runtime's line to stderr, for a handler that panicked (as in http).
 foreign "limen" {
     fn limen_eprint(s: Str)
+    fn limen_hold(n: Int)
 }
 
 // HTTP/3's error codes (RFC 9114, section 8.1) that are used here.
@@ -469,25 +470,30 @@ pub fn connect(net: Net, clock: Clock, rand: Rand, address: Str) -> Result[Clien
         // whichever task comes first does it for all
         if busy.compare_and_set(0, 1) {
             defer busy.set(0)
+            // what it takes from the connection it must also keep, so not
+            // stop halfway when it is cancelled, except where it waits, with
+            // nothing in hand
+            limen_hold(1)
+            defer limen_hold(-1)
             while let Ok(s) = conn.accept_within(0) {
                 let _ = streams.update(|xs| xs + [(s, -1)])
             }
-            let now = streams.get()
-            let mut after: List[(quic.Stream, Int)] = []
-            for (s, kind) in now {
-                after.push((s, tend_stream(conn, s, kind, |b| ctl.update(|c| control_frames(c, b, false)))))
+            for (s, _) in streams.get() {
+                tend_stream(conn, s, streams, |b| ctl.update(|c| control_frames(c, b, false)))
             }
-            streams.set(after.filter(|x| x.1 != -2))
         }
         ctl.get().goaway
     } })
 }
 
-// Read what there is on a stream the server opened, without waiting; its
-// kind, once known, or -2 when done with it.
-fn tend_stream(conn: quic.Connection, s: quic.Stream, kind: Int, take: fn(Bytes) -> Control) -> Int {
-    let mut k = kind
+// Read what there is on `s`, a stream the server opened, without waiting.
+// `streams` has its kind, once known (-1 before), until it is done with.
+fn tend_stream(conn: quic.Connection, s: quic.Stream, streams: Shared[List[(quic.Stream, Int)]], take: fn(Bytes) -> Control) {
+    let done = || {
+        let _ = streams.update(|xs| xs.filter(|x| x.0.id != s.id))
+    }
     while true {
+        let mut k = streams.get().find(|x| x.0.id == s.id).map(|x| x.1) ?? -2
         match s.within(0).read() {
             Ok(Some(b)) => {
                 let mut rest = b
@@ -497,35 +503,39 @@ fn tend_stream(conn: quic.Connection, s: quic.Stream, kind: Int, take: fn(Bytes)
                     let (t, at) = quic.varint_at(b, 0) ?? (33, b.len())
                     k = t
                     rest = b.slice(at, b.len())
+                    let _ = streams.update(|xs| xs.map(|x| if x.0.id == s.id { (s, t) } else { x }))
                 }
                 if s.two_way() || k == 1 {
+                    done()
                     conn.close(creation_error(), "http3: the server opened a stream it may not")
-                    return -2
+                    return
                 }
                 if k == 0 {
                     let c = take(rest)
                     if c.code != 0 {
+                        done()
                         conn.close(c.code, "http3: {c.why}")
-                        return -2
+                        return
                     }
                 } else if k > 3 {
+                    done()
                     s.stop(creation_error())
                     s.release()
-                    return -2
+                    return
                 }
             },
             Ok(None) => {
+                done()
                 if k >= 0 && k <= 3 {
                     conn.close(closed_critical(), "http3: the server closed a stream it needs")
                 }
                 s.release()
-                return -2
+                return
             },
             // nothing more yet, or the connection is over
-            Err(_) => { return k },
+            Err(_) => { return },
         }
     }
-    k
 }
 
 // End the connection. Requests still waiting end with an error.
@@ -631,18 +641,23 @@ fn start(self: Client, method: Str, path: Str, headers: List[http.Header], ms: I
     if (self.tend)() >= 0 {
         return Err(Failed("http3: the server is going away: no new requests"))
     }
-    let s = if ms > 0 { self.conn.open_within(ms) } else { self.conn.open() }.map_error(|e| timed(e, ms))?
+    let s = match if ms > 0 { self.conn.open_within(ms) } else { self.conn.open() } {
+        Ok(s) => s,
+        Err(e) => { return Err(timed(e, ms)) },
+    }
+    // the task may be cancelled before the caller has it
+    let mut ready = false
+    defer if !ready {
+        s.cancel(request_cancelled())
+    }
     let x = Exchange { msg: message(self.conn, s, false), stream: s, method, ms }
-    match s.write(frame(1, qpack.encode(fields))) {
-        Ok(_) => {},
-        Err(e) => {
-            x.end()
-            return Err(timed(e, ms))
-        },
+    if let Err(e) = s.write(frame(1, qpack.encode(fields))) {
+        return Err(timed(e, ms))
     }
     if last {
         x.close_send()?
     }
+    ready = true
     Ok(x)
 }
 
