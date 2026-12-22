@@ -983,7 +983,7 @@ W_RT void w_dyn_kids(void *o);
 
 /* ---------- capabilities ---------- */
 
-enum { CAP_ROOT, CAP_NET, CAP_FS, CAP_STDOUT, CAP_CLOCK, CAP_LISTEN, CAP_LISTENER, CAP_CONN, CAP_RAND, CAP_STDIN, CAP_ENV, CAP_EXEC, CAP_FOREIGN, CAP_STDERR, CAP_REVOKER, CAP_SIGNALS, CAP_UDP_CONN, CAP_UDP_LISTENER, CAP_UDP_PEER };
+enum { CAP_ROOT, CAP_NET, CAP_FS, CAP_STDOUT, CAP_CLOCK, CAP_LISTEN, CAP_LISTENER, CAP_CONN, CAP_RAND, CAP_STDIN, CAP_ENV, CAP_EXEC, CAP_FOREIGN, CAP_STDERR, CAP_REVOKER, CAP_SIGNALS, CAP_UDP_CONN, CAP_UDP_LISTENER, CAP_UDP_PEER, CAP_UI };
 typedef struct WCap WCap;
 /* A revocation switch (`x.revocable()`): once `off`, every capability made
    from it, narrowed from those or obtained through them, is withdrawn.
@@ -1323,6 +1323,14 @@ W_RT void w_yield(void);
    Any other fault goes to the handler that was there before (the default,
    or a sanitizer's). */
 extern WFiber *w_main_fiber;
+/* A program with windows (the std `ui` module) links the platform's
+   backend (limen_ui_gtk.c, limen_ui_mac.m), which puts its hooks here
+   before main. Under a ui grant, `connect` runs before the sandbox is
+   entered, `loop` on the process's first thread, which macOS keeps for
+   windows, while Limen's tasks run on others; `loop` returns after `done`. */
+typedef struct { void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); } WUiHooks;
+extern const WUiHooks *w_ui_hooks;
+W_RT bool Cap_ui_allows(WCap *c, WStr *what);
 #ifndef LIMEN_WASM
 extern struct sigaction w_old_segv, w_old_bus;
 W_RT void w_stack_fault(int sig, siginfo_t *si, void *uc);

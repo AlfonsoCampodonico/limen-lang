@@ -148,9 +148,71 @@ pub fn prepare(self: Setting, exec: Exec, c_text: Str, tls_text: Str) -> (Str, L
 }
 
 // Libraries named by `foreign "lib"` blocks, linked as -l<lib>; the C
-// library itself is always linked.
-pub fn link_flags(libs: List[Str]) -> List[Str] {
-    libs.filter(|l| l != "c").map(|l| "-l" + l)
+// library itself is always linked. The std `ui` module's is not a library
+// but the platform's backend, compiled here (ui_flags).
+fn link_flags(self: Builder, libs: List[Str]) -> Result[List[Str], Str] {
+    let plain = libs.filter(|l| l != "c" && l != ui_lib()).map(|l| "-l" + l)
+    if libs.contains(ui_lib()) { self.ui_flags().map(|fs| fs + plain) } else { Ok(plain) }
+}
+
+// The library name of the std `ui` module's foreign block.
+pub fn ui_lib() -> Str {
+    "limen_ui"
+}
+
+// What a program with windows is linked with: the platform's backend
+// (src/runtime/limen_ui_mac.m, limen_ui_gtk.c), compiled once and kept in
+// the build cache, and the toolkit it calls, AppKit or GTK 4. Err says
+// what is missing. Tests hold no capabilities, so theirs opens nothing and
+// needs no toolkit.
+pub fn ui_flags(self: Builder) -> Result[List[Str], Str] {
+    let (n, exec, fs) = (self.setting, self.exec, self.fs)
+    if n.target.is_some() {
+        return Err("limen: a program that uses `ui` is built on the platform it is for: --target has no AppKit or GTK 4 to link\n")
+    }
+    let mac = host(exec).starts_with("Darwin")
+    let ask = |what: Str| match exec.run("pkg-config", [what, "gtk4"]) {
+        Ok(r) if r.code == 0 => Some(words(r.stdout)),
+        _ => None,
+    }
+    let (text, ext, cflags, libs) = if self.tests {
+        ("int limen_ui_open(void) \{ return 1; }\nvoid limen_ui_apply(void) \{}\nvoid limen_ui_close(void) \{}\n", ".c", [], [])
+    } else if mac {
+        (self.ui_mac, ".m", ["-fobjc-arc"], ["-framework", "AppKit"])
+    } else {
+        match (ask("--cflags"), ask("--libs")) {
+            (Some(cflags), Some(libs)) => (self.ui_gtk, ".c", cflags, libs),
+            _ => {
+                return Err("limen: a program that uses `ui` is built with GTK 4, and pkg-config does not find it; install its development files (Debian and Ubuntu: libgtk-4-dev, Fedora: gtk4-devel, Arch: gtk4)\n")
+            },
+        }
+    }
+    let argv = |c: Str, o: Str| [n.cc(), "-O2", "-w"] + cflags + ["-c", "-o", o, c]
+    let key = self.cache_key(text, argv("ui" + ext, "ui.o"))
+    let dir = match self.usable_cache() {
+        Some(d) if n.make_dirs(fs, n.in_fs(d)) => d,
+        _ => {
+            let t = n.var("TMPDIR")
+            if t == "" { "/tmp" } else { t }
+        },
+    }
+    let o = paths.concat(dir, key + ".o")
+    if fs.exists(n.in_fs(o)) {
+        let _ = fs.touch(n.in_fs(o))
+        return Ok([o] + libs)
+    }
+    // under names of its own until it is whole
+    let own = paths.concat(dir, "ui-" + key)
+    if !self.write(own + ext, text) {
+        return Err("limen: cannot write {own}{ext}\n")
+    }
+    let made = n.run_cc(exec, argv(own + ext, own + ".o.tmp"))
+    let _ = fs.remove(n.in_fs(own + ext))
+    made?
+    if fs.rename(n.in_fs(own + ".o.tmp"), n.in_fs(o)).is_err() {
+        return Err("limen: cannot write {o}\n")
+    }
+    Ok([o] + libs)
 }
 
 // The compiler's command line, as argv: -O3, or -O0 for a development
@@ -311,7 +373,13 @@ pub fn take(self: Builder, k: Kept, exe: Str) -> Option[Str] {
         return Some(n.place.absolute(program))
     }
     let (cflags, tls_libs) = if k.tls { n.openssl(self.exec) } else { ([], []) }
-    if self.dev || self.context(n.command(false, cflags, tls_libs + link_flags(k.libs), "prog.c", "prog")) != k.context {
+    let linked = match self.link_flags(k.libs) {
+        Ok(fs) => fs,
+        Err(_) => {
+            return None
+        },
+    }
+    if self.dev || self.context(n.command(false, cflags, tls_libs + linked, "prog.c", "prog")) != k.context {
         return None
     }
     let cached = paths.concat(dir, k.key)
@@ -453,6 +521,11 @@ pub struct Builder {
     pub runtime: Str,
     pub header: Str,
     pub tls_text: Str,
+    // the std `ui` module's backends
+    pub ui_mac: Str,
+    pub ui_gtk: Str,
+    // a program of tests, which are given no window to open
+    pub tests: Bool,
 }
 
 // The flags every compile shares.
@@ -1895,7 +1968,7 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
 // dsymutil runs only when `dsym`.
 pub fn link_units(self: Builder, objs: List[Str], tls_libs: List[Str], libs: List[Str], exe: Str, dsym: Bool) -> Result[(), Str] {
     let n = self.setting
-    n.run_cc(self.exec, n.compiler() + self.opt() + ["-o", exe] + objs + tls_libs + link_flags(libs) + n.link_end(self.dev))?
+    n.run_cc(self.exec, n.compiler() + self.opt() + ["-o", exe] + objs + tls_libs + self.link_flags(libs)? + n.link_end(self.dev))?
     if dsym {
         let _ = self.exec.run("/usr/bin/dsymutil", [exe])
     }
@@ -1914,7 +1987,8 @@ pub fn run_units(self: Builder, objs: List[Str], tls_libs: List[Str], libs: List
         },
     }
     let context = self.context(["-O0", "-g", "--"] + libs)
-    let name = hash.md5_hex((["limen units run 1"] + objs + [context]).join("\0").to_bytes())
+    let ui = if libs.contains(ui_lib()) { self.ui_flags()? } else { [] }
+    let name = hash.md5_hex((["limen units run 1"] + objs + ui + [context]).join("\0").to_bytes())
     let kept = Some(Kept { key: name, context, run: true, tls: false, libs })
     let d = paths.concat(dir, name + ".run")
     let exe = paths.concat(d, "program")
@@ -2012,7 +2086,7 @@ fn compile_c(self: Builder, c_text: Str, libs: List[Str], exe: Str) -> Result[Op
     let (text, tls_flags, tls_libs) = n.prepare(exec, c_text, self.tls_text)
     // (LIMEN_FUZZ says which runtime, and is in the cache's keys)
     let cflags = tls_flags + if self.fuzz { ["-DLIMEN_FUZZ"] } else { [] }
-    let all_libs = tls_libs + link_flags(libs)
+    let all_libs = tls_libs + self.link_flags(libs)?
     let dir = match n.cache_dir(fs) {
         // only a cache the Fs reaches: outside it, every build compiles
         Some(d) if !paths.is_relative(n.in_fs(d)) => {

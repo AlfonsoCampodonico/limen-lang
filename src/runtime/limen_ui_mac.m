@@ -1,0 +1,557 @@
+// The std `ui` module's windows on macOS: AppKit. Compiled only for
+// programs that use the module (selfhost/native.lmn, ui_flags), apart from
+// the program and the runtime, and linked with it.
+//
+// AppKit runs on the process's first thread alone; Limen's tasks run on
+// others. What they call here, the events they get back and the operations
+// on widgets are those of limen_ui_gtk.c, which describes them.
+#import <AppKit/AppKit.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct { void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); } WUiHooks;
+extern const WUiHooks *w_ui_hooks;
+typedef void (*UiEvent)(int64_t id, int64_t seq, int64_t value, const char *text);
+
+static pthread_mutex_t ui_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t ui_cv = PTHREAD_COND_INITIALIZER;
+static BOOL ui_wanted, ui_over, ui_isopen;   // under ui_mu
+static NSString *ui_name;                    // too: the first window's title
+static UiEvent ui_event;
+static BOOL ui_applying;
+static NSWindow *ui_window;
+static uint64_t ui_acked, ui_nth;   // when, and which window this is
+
+// A widget: what stands in the window, and the part that holds the text or
+// the rows, inside a scroll view for some kinds.
+@interface LimenUi : NSObject <NSTextFieldDelegate, NSTableViewDataSource, NSTableViewDelegate>
+@property int ident;
+@property char kind;
+@property BOOL grow, off;
+@property int64_t seq;
+@property NSView *outer, *inner;
+@property NSLayoutConstraint *whole;   // a Scroll's height, that of what it holds
+@property NSMutableArray<NSString *> *rows;
+@property NSMutableArray<LimenUi *> *kids;
+@property (weak) LimenUi *box;
+@property NSMutableArray<NSLayoutConstraint *> *place;
+@end
+static NSMutableDictionary<NSNumber *, LimenUi *> *ui_all;
+
+// The window, and what the menus do.
+@interface LimenWindow : NSObject <NSWindowDelegate, NSApplicationDelegate>
+@end
+static LimenWindow *ui_target;
+
+// Views whose first line is at the top, as in a page.
+@interface LimenPage : NSView
+@end
+@implementation LimenPage
+- (BOOL)isFlipped { return YES; }
+@end
+
+@implementation LimenUi
+- (void)did:(int64_t)value text:(const char *)text {
+  if (ui_applying) return;
+  if (self.kind != 'b') self.seq++;   // a click changes nothing
+  ui_event(self.ident, self.seq, value, text);
+}
+- (void)act:(id)sender {
+  switch (self.kind) {
+    case 'k': [self did:((NSButton *)sender).state == NSControlStateValueOn text:""]; break;
+    case 'o': [self did:((NSPopUpButton *)sender).indexOfSelectedItem text:""]; break;
+    default: [self did:0 text:""];
+  }
+}
+- (void)controlTextDidChange:(NSNotification *)n { [self did:0 text:((NSTextField *)n.object).stringValue.UTF8String]; }
+- (NSInteger)numberOfRowsInTableView:(NSTableView *)t { return (NSInteger)self.rows.count; }
+- (NSView *)tableView:(NSTableView *)t viewForTableColumn:(NSTableColumn *)c row:(NSInteger)i {
+  NSTableCellView *v = [t makeViewWithIdentifier:@"row" owner:nil];
+  if (!v) {
+    v = [[NSTableCellView alloc] init];
+    v.identifier = @"row";
+    NSTextField *l = [NSTextField labelWithString:@""];
+    l.lineBreakMode = NSLineBreakByTruncatingTail;
+    l.translatesAutoresizingMaskIntoConstraints = NO;
+    [v addSubview:l];
+    v.textField = l;
+    [NSLayoutConstraint activateConstraints:@[
+      [l.leadingAnchor constraintEqualToAnchor:v.leadingAnchor constant:2],
+      [l.trailingAnchor constraintEqualToAnchor:v.trailingAnchor constant:-2],
+      [l.centerYAnchor constraintEqualToAnchor:v.centerYAnchor]]];
+  }
+  v.textField.stringValue = self.rows[(NSUInteger)i];
+  return v;
+}
+- (void)tableViewSelectionDidChange:(NSNotification *)n { [self did:((NSTableView *)self.inner).selectedRow text:""]; }
+@end
+
+@implementation LimenWindow
+- (BOOL)windowShouldClose:(NSWindow *)w { ui_event(0, 0, 0, ""); return NO; }   // the program closes it
+// Quit, from the menu, the Dock or a logout: the window closes and the
+// program ends as it sees fit
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)a {
+  if (ui_window) ui_event(0, 0, 0, "");
+  return NSTerminateCancel;
+}
+- (BOOL)applicationSupportsSecureRestorableState:(NSApplication *)a { return YES; }
+@end
+
+// ---------- widgets ----------
+
+static NSScrollView *scrolled(NSView *x, BOOL frame) {
+  NSScrollView *s = [[NSScrollView alloc] init];
+  s.hasVerticalScroller = YES;
+  s.autohidesScrollers = YES;
+  s.borderType = frame ? NSBezelBorder : NSNoBorder;
+  s.drawsBackground = frame;
+  s.documentView = x;
+  if (frame) {
+    [s.heightAnchor constraintGreaterThanOrEqualToConstant:120].active = YES;
+    [s.widthAnchor constraintGreaterThanOrEqualToConstant:120].active = YES;
+  }
+  return s;
+}
+static void ui_new(int ident, char kind) {
+  LimenUi *u = [[LimenUi alloc] init];
+  u.ident = ident;
+  u.kind = kind;
+  u.kids = [NSMutableArray array];
+  u.place = [NSMutableArray array];
+  NSView *x;
+  switch (kind) {
+    case 'c': case 'r': x = [[NSView alloc] init]; break;
+    case 's': {
+      LimenPage *page = [[LimenPage alloc] init];
+      page.translatesAutoresizingMaskIntoConstraints = NO;
+      NSScrollView *s = scrolled(page, NO);
+      [NSLayoutConstraint activateConstraints:@[
+        [page.topAnchor constraintEqualToAnchor:s.contentView.topAnchor],
+        [page.leadingAnchor constraintEqualToAnchor:s.contentView.leadingAnchor],
+        [page.trailingAnchor constraintEqualToAnchor:s.contentView.trailingAnchor]]];
+      // as tall as what it holds, while there is room
+      NSLayoutConstraint *whole = [s.heightAnchor constraintEqualToAnchor:page.heightAnchor];
+      whole.priority = NSLayoutPriorityDefaultLow;
+      whole.active = YES;
+      u.whole = whole;
+      u.inner = page;
+      x = s;
+      break;
+    }
+    case 'h': case 'l': {
+      NSTextField *l = [NSTextField wrappingLabelWithString:@""];
+      l.selectable = kind == 'l';
+      if (kind == 'h') l.font = [NSFont boldSystemFontOfSize:NSFont.systemFontSize * 1.3];
+      x = l;
+      break;
+    }
+    case 't': {
+      NSScrollView *s = [NSTextView scrollableTextView];
+      s.borderType = NSBezelBorder;
+      s.autohidesScrollers = YES;
+      [s.heightAnchor constraintGreaterThanOrEqualToConstant:120].active = YES;
+      [s.widthAnchor constraintGreaterThanOrEqualToConstant:120].active = YES;
+      NSTextView *t = s.documentView;
+      t.editable = NO;
+      t.richText = NO;
+      t.textContainerInset = NSMakeSize(2, 6);
+      t.font = [NSFont monospacedSystemFontOfSize:NSFont.smallSystemFontSize weight:NSFontWeightRegular];
+      u.inner = t;
+      x = s;
+      break;
+    }
+    case 'b': x = [NSButton buttonWithTitle:@"" target:u action:@selector(act:)]; break;
+    case 'k':
+      x = [NSButton checkboxWithTitle:@"" target:u action:@selector(act:)];
+      ((NSButton *)x).lineBreakMode = NSLineBreakByTruncatingTail;
+      break;
+    case 'f': {
+      NSTextField *f = [NSTextField textFieldWithString:@""];
+      f.delegate = u;
+      f.cell.scrollable = YES;
+      f.cell.usesSingleLineMode = YES;
+      [f.widthAnchor constraintGreaterThanOrEqualToConstant:120].active = YES;
+      x = f;
+      break;
+    }
+    case 'o': {
+      NSPopUpButton *p = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+      p.target = u;
+      p.action = @selector(act:);
+      p.autoenablesItems = NO;
+      u.rows = [NSMutableArray array];
+      x = p;
+      break;
+    }
+    case 'p': {
+      NSProgressIndicator *p = [[NSProgressIndicator alloc] init];
+      p.indeterminate = NO;
+      p.minValue = 0;
+      p.maxValue = 1000;
+      x = p;
+      break;
+    }
+    default: {   // 'w'
+      NSTableView *t = [[NSTableView alloc] init];
+      NSTableColumn *c = [[NSTableColumn alloc] initWithIdentifier:@"text"];
+      c.resizingMask = NSTableColumnAutoresizingMask;
+      [t addTableColumn:c];
+      t.headerView = nil;
+      t.columnAutoresizingStyle = NSTableViewUniformColumnAutoresizingStyle;
+      t.allowsEmptySelection = YES;
+      t.allowsMultipleSelection = NO;
+      u.rows = [NSMutableArray array];
+      t.dataSource = u;
+      t.delegate = u;
+      u.inner = t;
+      x = scrolled(t, YES);
+    }
+  }
+  x.translatesAutoresizingMaskIntoConstraints = NO;
+  u.outer = x;
+  if (!u.inner) u.inner = x;
+  // only a widget that says so takes the space left
+  BOOL small = strchr("bko", kind) != NULL, line = small || strchr("lhfp", kind);
+  if (line) [x setContentHuggingPriority:NSLayoutPriorityRequired - 1 forOrientation:NSLayoutConstraintOrientationVertical];
+  if (strchr("lhk", kind)) [x setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+  ui_all[@(ident)] = u;
+}
+static LimenUi *ui_get(NSString *ident) { return ui_all[@(ident.intValue)]; }
+
+// Where a container's children stand, said again after each change of them:
+// one after the other, 8 points apart, and those that grow share alike what
+// the rest leave.
+static void ui_arrange(LimenUi *box) {
+  [NSLayoutConstraint deactivateConstraints:box.place];
+  [box.place removeAllObjects];
+  NSView *in = box.inner, *last = nil;
+  NSMutableArray<NSLayoutConstraint *> *cs = box.place;
+  if (box.kind == 's') {
+    for (LimenUi *k in box.kids) [cs addObjectsFromArray:@[
+      [k.outer.topAnchor constraintEqualToAnchor:in.topAnchor],
+      [k.outer.bottomAnchor constraintEqualToAnchor:in.bottomAnchor],
+      [k.outer.leadingAnchor constraintEqualToAnchor:in.leadingAnchor],
+      [k.outer.trailingAnchor constraintEqualToAnchor:in.trailingAnchor]]];
+    [NSLayoutConstraint activateConstraints:cs];
+    return;
+  }
+  BOOL row = box.kind == 'r';
+  LimenUi *grown = nil;
+  for (LimenUi *k in box.kids) {
+    NSView *v = k.outer;
+    BOOL small = strchr("bko", k.kind) != NULL, line = small || strchr("lhfp", k.kind);
+    // one that grows does not hold on to its own size
+    if (small) [v setContentHuggingPriority:row && k.grow ? 1 : NSLayoutPriorityRequired - 1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+    // nor does a Scroll that grows downwards ask for the height of what it holds
+    k.whole.active = row || !k.grow;
+    if (row) {
+      [cs addObject:last ? [v.leadingAnchor constraintEqualToAnchor:last.trailingAnchor constant:8] : [v.leadingAnchor constraintEqualToAnchor:in.leadingAnchor]];
+      if (line) {
+        [cs addObject:[v.centerYAnchor constraintEqualToAnchor:in.centerYAnchor]];
+        [cs addObject:[v.topAnchor constraintGreaterThanOrEqualToAnchor:in.topAnchor]];
+      } else {
+        [cs addObject:[v.topAnchor constraintEqualToAnchor:in.topAnchor]];
+        [cs addObject:[v.bottomAnchor constraintEqualToAnchor:in.bottomAnchor]];
+      }
+      if (k.grow && grown) [cs addObject:[v.widthAnchor constraintEqualToAnchor:grown.outer.widthAnchor]];
+    } else {
+      [cs addObject:last ? [v.topAnchor constraintEqualToAnchor:last.bottomAnchor constant:8] : [v.topAnchor constraintEqualToAnchor:in.topAnchor]];
+      [cs addObject:[v.leadingAnchor constraintEqualToAnchor:in.leadingAnchor]];
+      [cs addObject:small ? [v.trailingAnchor constraintLessThanOrEqualToAnchor:in.trailingAnchor] : [v.trailingAnchor constraintEqualToAnchor:in.trailingAnchor]];
+      if (k.grow && grown) [cs addObject:[v.heightAnchor constraintEqualToAnchor:grown.outer.heightAnchor]];
+    }
+    // the rest keep to what they need, though not at the price of the window
+    if (!k.grow) {
+      NSLayoutConstraint *least = row ? [v.widthAnchor constraintEqualToConstant:0] : [v.heightAnchor constraintEqualToConstant:0];
+      least.priority = 20;
+      [cs addObject:least];
+    }
+    if (k.grow && !grown) grown = k;
+    last = v;
+  }
+  if (last) {
+    NSLayoutConstraint *end = row ? [last.trailingAnchor constraintEqualToAnchor:in.trailingAnchor] : [last.bottomAnchor constraintEqualToAnchor:in.bottomAnchor];
+    // with nothing to take it, the space left is after the last
+    if (!grown) {
+      [cs addObject:row ? [last.trailingAnchor constraintLessThanOrEqualToAnchor:in.trailingAnchor] : [last.bottomAnchor constraintLessThanOrEqualToAnchor:in.bottomAnchor]];
+      end.priority = 30;
+    }
+    [cs addObject:end];
+  }
+  [NSLayoutConstraint activateConstraints:cs];
+}
+static void ui_forget(LimenUi *u) {
+  for (LimenUi *k in u.kids) ui_forget(k);
+  [ui_all removeObjectForKey:@(u.ident)];
+}
+
+static void ui_text(LimenUi *u, NSString *s, BOOL more) {
+  switch (u.kind) {
+    case 'b': case 'k': ((NSButton *)u.inner).title = s; break;
+    case 'f': {
+      NSTextField *f = (NSTextField *)u.inner;
+      NSText *e = f.currentEditor;   // the cursor stays where it is
+      NSRange at = e ? e.selectedRange : NSMakeRange(0, 0);
+      f.stringValue = s;
+      if (e) e.selectedRange = NSMakeRange(MIN(NSMaxRange(at), s.length), 0);
+      break;
+    }
+    case 't': {
+      // it stays at its end as it grows, unless the user has scrolled up
+      NSTextView *t = (NSTextView *)u.inner;
+      BOOL end = NSMaxY(t.visibleRect) >= NSMaxY(t.bounds) - 24;
+      NSTextStorage *all = t.textStorage;
+      NSAttributedString *new = [[NSAttributedString alloc] initWithString:s attributes:@{ NSFontAttributeName: t.font, NSForegroundColorAttributeName: NSColor.textColor }];
+      if (more) [all appendAttributedString:new];
+      else [all setAttributedString:new];
+      if (end) [t scrollRangeToVisible:NSMakeRange(all.length, 0)];
+      break;
+    }
+    case 'h': case 'l': ((NSTextField *)u.inner).stringValue = s; break;
+  }
+}
+static void ui_value(LimenUi *u, NSInteger v) {
+  switch (u.kind) {
+    case 'b': ((NSButton *)u.inner).keyEquivalent = v ? @"\r" : @""; break;   // Enter presses it
+    case 'k': ((NSButton *)u.inner).state = v ? NSControlStateValueOn : NSControlStateValueOff; break;
+    case 'o': [(NSPopUpButton *)u.inner selectItemAtIndex:v < (NSInteger)u.rows.count ? v : -1]; break;
+    case 'p': ((NSProgressIndicator *)u.inner).doubleValue = (double)v; break;
+    case 'w': {
+      NSTableView *t = (NSTableView *)u.inner;
+      if (v < 0 || v >= (NSInteger)u.rows.count) [t deselectAll:nil];
+      else [t selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)v] byExtendingSelection:NO];
+      break;
+    }
+  }
+}
+static void ui_rows(LimenUi *u, NSUInteger at, NSUInteger gone, NSArray<NSString *> *new) {
+  [u.rows replaceObjectsInRange:NSMakeRange(at, gone) withObjectsFromArray:new];
+  if (u.kind == 'w') {
+    NSTableView *t = (NSTableView *)u.inner;
+    [t beginUpdates];
+    [t removeRowsAtIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(at, gone)] withAnimation:NSTableViewAnimationEffectNone];
+    [t insertRowsAtIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(at, new.count)] withAnimation:NSTableViewAnimationEffectNone];
+    [t endUpdates];
+    return;
+  }
+  // a menu of its own, since the button's own calls drop a repeated title
+  NSMenu *m = [[NSMenu alloc] init];
+  m.autoenablesItems = NO;
+  for (NSString *s in u.rows) [m addItem:[[NSMenuItem alloc] initWithTitle:s action:nil keyEquivalent:@""]];
+  ((NSPopUpButton *)u.inner).menu = m;
+}
+
+// ---------- operations ----------
+
+// what a container is not for use, nothing in it is
+static void ui_usable(LimenUi *u) {
+  BOOL yes = YES;
+  for (LimenUi *b = u; b; b = b.box) yes = yes && !b.off;
+  if ([u.inner isKindOfClass:NSControl.class]) ((NSControl *)u.inner).enabled = yes;
+  for (LimenUi *k in u.kids) ui_usable(k);
+}
+static void ui_do(NSArray<NSString *> *f) {
+  unichar op = [f[0] characterAtIndex:0];
+  if (op == 'N') { ui_new(f[1].intValue, (char)[f[2] characterAtIndex:0]); return; }
+  LimenUi *u = ui_get(f[1]);
+  if (!u) return;
+  switch (op) {
+    case 'T': if (u.kind != 'f' || f[2].longLongValue >= u.seq) ui_text(u, f[3], NO); break;
+    case 'V': if (f[2].longLongValue >= u.seq) ui_value(u, f[3].integerValue); break;
+    case 'A': ui_text(u, f[2], YES); break;
+    case 'H': ((NSTextField *)u.inner).placeholderString = f[2]; break;
+    case 'R': ui_rows(u, (NSUInteger)f[2].integerValue, (NSUInteger)f[3].integerValue, [f subarrayWithRange:NSMakeRange(4, f.count - 4)]); break;
+    case 'E': u.off = !f[2].boolValue; ui_usable(u); break;
+    case 'G': u.grow = f[2].boolValue; if (u.box) ui_arrange(u.box); break;
+    case 'I': {
+      LimenUi *k = ui_get(f[2]);
+      if (!k) break;
+      [u.kids insertObject:k atIndex:MIN((NSUInteger)f[3].integerValue, u.kids.count)];
+      k.box = u;
+      [u.inner addSubview:k.outer];
+      ui_arrange(u);
+      ui_usable(k);
+      break;
+    }
+    case 'D': {
+      LimenUi *k = ui_get(f[2]);
+      if (!k) break;
+      ui_forget(k);
+      [u.kids removeObjectIdenticalTo:k];
+      [k.outer removeFromSuperview];
+      ui_arrange(u);
+      break;
+    }
+    case 'C': {
+      NSView *page = [[NSView alloc] init], *v = u.outer;
+      for (LimenUi *old in ui_all.allValues) if (old.outer.superview == ui_window.contentView) ui_forget(old);
+      ui_window.contentView = page;
+      [page addSubview:v];
+      [NSLayoutConstraint activateConstraints:@[
+        [v.topAnchor constraintEqualToAnchor:page.topAnchor constant:12],
+        [v.leadingAnchor constraintEqualToAnchor:page.leadingAnchor constant:12],
+        [v.trailingAnchor constraintEqualToAnchor:page.trailingAnchor constant:-12],
+        [v.bottomAnchor constraintEqualToAnchor:page.bottomAnchor constant:-12]]];
+      if (!ui_window.visible) {
+        [ui_window makeKeyAndOrderFront:nil];
+        [NSApp activateIgnoringOtherApps:YES];
+      }
+      break;
+    }
+  }
+}
+// The next batch may come. No more than 120 a second are asked for, so a
+// program that changes all the time leaves the window time to draw.
+static void ui_ack(void) {
+  uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), next = ui_acked + NSEC_PER_SEC / 120, nth = ui_nth;
+  dispatch_block_t ack = ^{
+    if (!ui_window || ui_nth != nth) return;
+    ui_acked = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    ui_event(-1, 0, 0, "");
+  };
+  if (now >= next) ack();
+  else dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(next - now)), dispatch_get_main_queue(), ack);
+}
+static NSString *ui_string(const char *p, size_t len) {
+  NSString *s = [[NSString alloc] initWithBytes:p length:len encoding:NSUTF8StringEncoding];
+  // what is not UTF-8 is shown as Latin-1 rather than not at all
+  return s ?: [[NSString alloc] initWithBytes:p length:len encoding:NSISOLatin1StringEncoding] ?: @"";
+}
+static void ui_batch(char *ops, size_t len) {
+  if (ui_window) {
+    ui_applying = YES;
+    char *p = ops, *end = ops + len;
+    while (p < end) {
+      long n = strtol(p, &p, 10);
+      p++;
+      NSMutableArray<NSString *> *f = [NSMutableArray array];
+      for (long i = 0; i < n; i++) {
+        size_t k = strtoul(p, &p, 10);
+        p++;
+        [f addObject:ui_string(p, k)];
+        p += k;
+      }
+      ui_do(f);
+    }
+    ui_applying = NO;
+    ui_ack();
+  }
+  free(ops);
+}
+static void ui_begin(NSString *title, UiEvent event) {
+  ui_event = event;
+  ui_nth++;
+  ui_window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 720, 480)
+                                          styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
+                                            backing:NSBackingStoreBuffered defer:NO];
+  ui_window.releasedWhenClosed = NO;
+  ui_window.restorable = NO;
+  ui_window.tabbingMode = NSWindowTabbingModeDisallowed;
+  ui_window.title = title;
+  ui_window.delegate = ui_target;
+  [ui_window center];
+}
+static void ui_end(void) {
+  ui_applying = YES;   // a widget that goes says nothing
+  [ui_window orderOut:nil];
+  [ui_window close];
+  ui_window = nil;
+  [ui_all removeAllObjects];
+  ui_applying = NO;
+}
+
+// ---------- from Limen's tasks ----------
+
+// 0, or 1 when there is a window already
+int limen_ui_open(const char *title, UiEvent event) {
+  pthread_mutex_lock(&ui_mu);
+  BOOL busy = ui_isopen;
+  if (!busy) {
+    NSString *t = ui_string(title, strlen(title));
+    if (!ui_wanted) ui_name = t;
+    ui_isopen = ui_wanted = YES;
+    dispatch_async(dispatch_get_main_queue(), ^{ ui_begin(t, event); });
+    pthread_cond_signal(&ui_cv);
+  }
+  pthread_mutex_unlock(&ui_mu);
+  return busy;
+}
+void limen_ui_apply(const char *ops, int64_t len) {
+  char *own = malloc((size_t)len + 1);
+  if (!own) abort();
+  memcpy(own, ops, (size_t)len);
+  own[len] = 0;
+  dispatch_async(dispatch_get_main_queue(), ^{ ui_batch(own, (size_t)len); });
+}
+// another can be opened at once: the first thread takes these in order
+void limen_ui_close(void) {
+  pthread_mutex_lock(&ui_mu);
+  ui_isopen = NO;
+  dispatch_async(dispatch_get_main_queue(), ^{ ui_end(); });
+  pthread_mutex_unlock(&ui_mu);
+}
+
+// ---------- the first thread ----------
+
+// The menus every program has: without them Command-Q, and copy and paste
+// in a field, do nothing.
+static void ui_menus(void) {
+  NSMenu *bar = [[NSMenu alloc] init];
+  NSString *name = NSProcessInfo.processInfo.processName;
+  NSMenu *app = [[NSMenu alloc] initWithTitle:name];
+  [app addItemWithTitle:[@"Hide " stringByAppendingString:name] action:@selector(hide:) keyEquivalent:@"h"];
+  [app addItem:NSMenuItem.separatorItem];
+  [app addItemWithTitle:[@"Quit " stringByAppendingString:name] action:@selector(terminate:) keyEquivalent:@"q"];
+  NSMenu *edit = [[NSMenu alloc] initWithTitle:@"Edit"];
+  [edit addItemWithTitle:@"Undo" action:NSSelectorFromString(@"undo:") keyEquivalent:@"z"];
+  [edit addItemWithTitle:@"Redo" action:NSSelectorFromString(@"redo:") keyEquivalent:@"Z"];
+  [edit addItem:NSMenuItem.separatorItem];
+  [edit addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
+  [edit addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
+  [edit addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
+  [edit addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
+  NSMenu *window = [[NSMenu alloc] initWithTitle:@"Window"];
+  [window addItemWithTitle:@"Close" action:@selector(performClose:) keyEquivalent:@"w"];
+  [window addItemWithTitle:@"Minimize" action:@selector(performMiniaturize:) keyEquivalent:@"m"];
+  for (NSMenu *m in @[app, edit, window]) {
+    NSMenuItem *it = [[NSMenuItem alloc] init];
+    it.submenu = m;
+    [bar addItem:it];
+  }
+  NSApp.mainMenu = bar;
+  NSApp.windowsMenu = window;
+}
+static void ui_connect(int sandboxed) { (void)sandboxed; }
+static void ui_run(void) {
+  pthread_mutex_lock(&ui_mu);
+  while (!ui_wanted && !ui_over) pthread_cond_wait(&ui_cv, &ui_mu);
+  BOOL over = !ui_wanted;
+  pthread_mutex_unlock(&ui_mu);
+  if (over) return;
+  @autoreleasepool {
+    // `limen run` builds a file called `program`: the menus say the title
+    if (ui_name.length) NSProcessInfo.processInfo.processName = ui_name;
+    [NSApplication sharedApplication];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+    ui_all = [NSMutableDictionary dictionary];
+    ui_target = [[LimenWindow alloc] init];
+    NSApp.delegate = ui_target;
+    ui_menus();
+    [NSApp run];
+  }
+}
+static void ui_done(void) {
+  pthread_mutex_lock(&ui_mu);
+  ui_over = YES;
+  if (ui_wanted) dispatch_async(dispatch_get_main_queue(), ^{
+    [NSApp stop:nil];
+    // stop is looked at after an event
+    [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0 context:nil subtype:0 data1:0 data2:0] atStart:YES];
+  });
+  pthread_cond_signal(&ui_cv);
+  pthread_mutex_unlock(&ui_mu);
+}
+static const WUiHooks ui_hooks = { ui_connect, ui_run, ui_done };
+__attribute__((constructor)) static void ui_register(void) { w_ui_hooks = &ui_hooks; }

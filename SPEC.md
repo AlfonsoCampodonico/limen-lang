@@ -105,7 +105,7 @@ Statements are separated by a newline or `;`. Two statements on one line without
 | `Handle` | `{ addr: Int }` | From the prelude: an opaque C pointer, for foreign functions (section 9). |
 | `FileInfo` | `{ size: Int, modified_ms: Int, is_file: Bool, is_dir: Bool, .. }` | From the prelude; returned by `Fs.info`. It may gain fields (section 18). |
 | `Template[V]` | `{ parts: List[Str], values: List[V] }` | From the prelude; what a tagged string gives its tag (section 2). |
-| `Root`, `Net`, `Fs`, `Stdout`, `Stderr`, `Clock`, `Listen`, `Listener`, `Conn`, `UdpConn`, `UdpListener`, `UdpPeer`, `Rand`, `Stdin`, `Env`, `Exec`, `Foreign`, `Signals` | capabilities | Cannot be created by programs; can be passed, returned and stored in struct fields, enum payloads and collections (section 9). |
+| `Root`, `Net`, `Fs`, `Stdout`, `Stderr`, `Clock`, `Listen`, `Listener`, `Conn`, `UdpConn`, `UdpListener`, `UdpPeer`, `Rand`, `Stdin`, `Env`, `Exec`, `Foreign`, `Signals`, `Ui` | capabilities | Cannot be created by programs; can be passed, returned and stored in struct fields, enum payloads and collections (section 9). |
 | user `struct` and `enum` | | Optionally generic (section 4). |
 
 There is no separate character type: a character is a `Str` holding one UTF-8 code point, and its number an `Int`. `s.chars()` gives them as a `List[Str]`, `for c in s.chars() { ... }` visits them, `s.bytes()` gives the bytes (section 11), and the `unicode` module the code points, full case mapping, case folding and the normal forms NFC and NFD (section 19). One type for text keeps the API small; `len()` still counts bytes.
@@ -1111,6 +1111,7 @@ Memory is managed by reference counting, natively, with no garbage collector (`a
 | `root.listen` | `Listen` | only with `--grant listen=HOST[:PORT]` (repeatable); with `/udp` after it, for UDP (section 10) |
 | `root.exec` | `Exec` | only with `--grant exec=PROGRAM` (repeatable), `--grant 'exec=PROGRAM ARGS\|ARGS...'` (that program with arguments starting with one of those, below) or `--grant exec=*` |
 | `root.foreign` | `Foreign` | only with `--grant foreign=LIB` (repeatable, or several at once: `foreign=z,sqlite3`) or `--grant foreign=*`: calls into C libraries |
+| `root.ui` | `Ui` | windows on the desktop, only with `--grant ui=window`: the `ui` module (section 19), experimental |
 
 `root.args()` is the `List[Str]` of command-line arguments after `--`: `limen run app.lmn -- a b`.
 
@@ -1348,6 +1349,8 @@ What the kernel enforces:
 | Reading files | under the `Fs` directory; system locations (`/usr`, `/System`, `/Library`, `/etc`, `/dev`, Homebrew's prefix, ...: libraries, time zones, TLS certificates); the temporary directory with `Exec`. Not home directories, other users' files or anything else |
 | Network | nothing unless `Net` or `Listen` is granted; then TCP to and from any host and port, and UDP only with a `/udp` grant: sending to the ports the `net` entries name, or to any port if one names none or if `listen` has a `/udp` entry (a listener answers whoever it hears from), and binding the ports the `listen` entries name, or any if one names none. The kernel sees ports, not hosts. On Linux this takes kernel 7.2, and a program with `Net` or `Listen` may then also send to port 53, since the C library looks names up over UDP itself; on an older kernel UDP is as open as TCP. On macOS a `listen` entry with port 0 lets the process bind any UDP port |
 | Starting programs | only if `Exec` is granted, and then (unless it is granted `*`) only the granted programs' files, resolved through `PATH` when the process starts, and programs in system locations (`/usr`, `/bin`, `/sbin`, `/System`, `/Library`, Homebrew's prefix, `/Applications/Xcode.app` and the developer directory the C compiler comes from, as `DEVELOPER_DIR` or `xcode-select` names it: the whole app bundle it is in, so an Xcode installed under another name (`Xcode-beta.app`) works too, or itself under `/Library/Developer`, and nothing when it is anywhere else; `/usr`, `/bin`, `/sbin`, `/lib`, `/opt` on Linux), which the granted programs may start in turn. Never a file under a directory the program can write (the `Fs` directory unless it is read-only, and the temporary directory), even when that directory lies inside a system location such as Homebrew's prefix, `/usr/local` or `/opt`, unless a grant names that file: on macOS nothing under those directories starts but the granted programs' own files; on Linux, where rules only add rights, a system location that holds one of those directories (or lies inside one) loses execute as a whole, so only the granted programs' files start from it. When a writable `Fs` directory holds system locations (`fs=/`, as the self-hosted compiler is granted), the OS's own program directories still start programs if only root can change them (`/bin`, `/sbin`, `/usr/bin`, `/usr/sbin`, `/usr/lib`, `/usr/libexec` and the Command Line Tools' `usr/bin` and `usr/libexec` on macOS; `/usr/bin`, `/usr/sbin`, `/usr/lib*`, `/usr/libexec`, `/bin`, `/sbin`, `/lib*` on Linux): the program is not running as root, nor on Linux with a capability that gets past file permissions (`CAP_CHOWN`, `CAP_DAC_OVERRIDE`, `CAP_FOWNER`, `CAP_SYS_ADMIN`); the directory and every directory above it, on its path as named (where a symbolic link must be root's too) and on its real path, are owned by root, writable by neither group nor others nor (through an ACL) the program; no writable directory lies inside it; and when a writable directory holds it, everything inside it is root's and writable by no one else, or it lies on a file system mounted read-only (macOS's sealed system volume). Whatever cannot be checked (an unreadable directory, another file system inside it, more than 50,000 entries) leaves it unsealed. So nothing an admin can rename (Xcode in `/Applications`) starts programs there. A started program inherits the sandbox: it can read system locations (that developer directory too) and the `Fs` directory, and list (not read) the directories above the current one, which shells need |
+
+A program granted `ui=window` that uses the `ui` module gets a little more on Linux: its connection to the Wayland compositor, made before the restriction since a program without `Net` cannot open a socket afterwards, and reading and writing the graphics devices (`/dev/dri`). The desktop's D-Bus services stay out of reach (section 19, `ui`). On macOS nothing is added.
 
 What stays in Limen's own checks, not the kernel's: which hosts and TCP ports `Net` and `Listen` allow (the kernel allows all TCP once either is granted), and which hosts for UDP, which of the programs in system locations `Exec` may run and with which arguments, which variables `Env` shows, `Fs`'s refusal of `..` and absolute paths (the kernel sees only the resolved file), and everything inside the process: C code with the foreign grant can still read and corrupt the program's own memory, and through it every capability the program holds.
 
@@ -1998,6 +2001,7 @@ fn main(root: Root) {
 | `Fs` | `under(dir)`, `read_only()` | `Fs` |
 | `Fs` | `full_path(path)` | `Result[Str, IoError]`: the absolute path, checked as for writing (the file need not exist, its directory must), with the directory part resolved to its real path, for handing to C or another program |
 | `Fs` | `is_read_only()` | `Bool`; an ungranted `Fs` is read-only |
+| `Ui` | `allows(what)` | `Bool`: whether `what` is granted, `"window"` being all there is |
 | `Net`, `Fs`, `Listen`, `Exec`, `Env`, `Foreign` | `revocable()` | `(T, Revoker)`: a copy that the `Revoker` can withdraw (section 9) |
 | `Revoker` | `revoke()` | `()`: withdraws the copy, what was narrowed from it, and closes the sockets opened through it |
 | `Revoker` | `is_revoked()` | `Bool` |
@@ -2680,11 +2684,11 @@ roots = ["../assets"]
 ```
 
 - `[package]` takes `name`, and optionally `version`, `description`, `edition` (the edition the package's files are written in, `"2027"` when it names none) and `limen` (the oldest release it builds with); section 20 has the last two.
-- `[grants]` takes `net`, `fs`, `listen`, `env`, `exec` and `foreign`, each a string or a list of strings written exactly like the text after `--grant KIND=` (`exec = ["git status|log", "make"]`; an empty argument prefix or prefixes for `*` are E0321). `limen caps` lists them, narrowing included (`grant exec=git status|log`, `"grants"` in `--json`). `fs` takes one directory, relative to limen.toml, with an optional `:ro`. Stdout, Stderr, Stdin, Clock, Rand and Signals are always granted, so listing them is an error. Flags on the command line add to these grants.
+- `[grants]` takes `net`, `fs`, `listen`, `env`, `exec`, `foreign` and `ui`, each a string or a list of strings written exactly like the text after `--grant KIND=` (`exec = ["git status|log", "make"]`; an empty argument prefix or prefixes for `*` are E0321). `limen caps` lists them, narrowing included (`grant exec=git status|log`, `"grants"` in `--json`). `fs` takes one directory, relative to limen.toml, with an optional `:ro`. Stdout, Stderr, Stdin, Clock, Rand and Signals are always granted, so listing them is an error. Flags on the command line add to these grants.
 - Grants belong to the program being run: only the limen.toml found for the main file is read for them. A dependency's own limen.toml never grants anything, so adding or updating a dependency cannot widen what the program may do. A dependency gets capabilities in exactly one way: your code passes them to it, and only of the kinds its `caps` allow. `[grants]` decides what reaches `main`; `caps` decides which of those may cross into each dependency.
 - `[embed] roots` lists directories, relative to limen.toml, whose files the program's own files may `embed` besides those of its package (section 11). Each must exist and be a directory, links followed (E0321 otherwise). Like grants, they belong to the program: a dependency embeds only its own directory's files, and a dependency whose limen.toml has an `[embed]` table is E0321. Embedding reads files at compile time, not at run time, so a root grants the program nothing when it runs; it only decides what can be built into it.
 - A dependency is a directory holding `NAME.lmn`, plus any modules that file uses from the same directory. It cannot be named `std`, which is the standard library's prefix (E0321).
-- `caps` lists what the dependency may use: `net` (Net, Conn and UdpConn), `listen` (Listen, Listener, Conn, UdpListener and UdpPeer), `fs`, `stdout`, `stderr`, `stdin`, `clock`, `rand`, `env`, `exec`, `signals`. The default is none. No dependency can take `Root`, and `caps` cannot give `foreign` (E0321); for a dependency named in `[trust] foreign`, `"foreign=LIB"` (`"foreign=z,sqlite3"`) limits the C libraries it may reach (section 9).
+- `caps` lists what the dependency may use: `net` (Net, Conn and UdpConn), `listen` (Listen, Listener, Conn, UdpListener and UdpPeer), `fs`, `stdout`, `stderr`, `stdin`, `clock`, `rand`, `env`, `exec`, `signals`, `ui`. The default is none. No dependency can take `Root`, and `caps` cannot give `foreign` (E0321); for a dependency named in `[trust] foreign`, `"foreign=LIB"` (`"foreign=z,sqlite3"`) limits the C libraries it may reach (section 9).
 - `[trust] foreign = ["name", ...]` names the dependencies, and the packages they bring, that may call C: declare foreign blocks and take `Foreign`. Calling C is full trust, since C code is outside every capability check, so it is a separate, explicit list rather than one more cap, and only the program's limen.toml can hold it. An untrusted dependency that calls C is E0320. limen.lock gets a line per trusted dependency that calls C, `foreign NAME LIB,LIB`, written on the first build; when an update makes the dependency declare a library the line does not have, the build stops (E0324) until you review it and delete the line.
 - Limen has no ambient authority, so a function can only use a capability that reaches it as a parameter. The checker therefore knows everything a dependency can ever do from its signatures, and rejects the program (E0320) if a dependency's function takes a capability it was not granted, counting those held by the structs and enums it takes (the note names the field, `through Ctx.fs`). Granting is still only an upper bound: at run time the dependency gets exactly the capabilities you pass it, which can be narrowed with `only` and `under`.
 - A dependency is a local directory (`path`) or a git repository (`git`) at a `tag` or a `commit` (lowercase hex, at least 7 characters). The URL is `https://`, `http://`, `ssh://`, `git://`, `file://` or `user@host:path`. No registry holds the code: the URL is the name of the source, and the package index (below) only points at URLs.
@@ -2772,6 +2776,7 @@ The standard library is checked like a dependency. `src/std/limen.toml` lists th
 | `metrics` | `clock`, for `instrument` alone, which times requests; trusted with the same helper for a `Float`'s bits, to keep one in an `Atomic`, and with the runtime's own numbers (tasks, memory, CPU time, descriptors) for `runtime` |
 | `trace` | `clock` (a span's times), `rand` (its ids) and `net` (`otlp_http`, `otlp_grpc` and a span's `request`), and what a Logger holds (`stdout`, `stderr`, `fs`), for `span.logger`; nothing trusted |
 | `otlp` | `net` (`over_http`, `over_grpc`), `clock` (the times of metrics and log records), and what a Logger holds (`stdout`, `stderr`, `fs`), for `logs.logger`; nothing trusted |
+| `ui` | `ui`; trusted with C, the backend that comes with it for each platform (below) |
 
 A module missing from the list may take nothing. `limen caps FILE --all` shows what each std function takes. What stays trusted, and why:
 
@@ -4177,6 +4182,72 @@ let report = arena.run(|| summarize(json.parse(body)))
 - `http` and `http2` run each request's handler (`fn(Request) -> Response`) in one. Handlers that hold the connection or the call (`serve_stream`, `serve_calls`) are not, since they may last; they can call `arena.run` for each piece of work.
 - It pays off where much is made and then dropped: on a 4-core x86-64 Linux VM, an http handler that parses and rewrites JSON took 18% less CPU time with 200 records and 29% less with 1,000, and as much as before for a small request.
 
+### ui
+
+Windows on the desktop, made of the platform's own widgets: AppKit on macOS, GTK 4 on Linux. **Experimental**: it is outside the promise of section 20 and may change in any release.
+
+```
+use ui
+
+struct App { clicks: Int, name: Str }
+enum Msg { Clicked, Named(Str) }
+
+fn view(a: App) -> ui.Node[Msg] {
+    ui.Column([
+        ui.Button("Clicked {a.clicks} times", Clicked),
+        ui.Field(a.name, "Your name", |s| Named(s)),
+    ])
+}
+
+fn step(mut a: App, m: Msg) {
+    match m {
+        Clicked => { a.clicks = a.clicks + 1 },
+        Named(s) => { a.name = s },
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let inbox: Chan[Msg] = channel(8)
+    let end = ui.run(root.ui, "Hello", App { clicks: 0, name: "" }, inbox, view, step)?
+    root.stdout.print("bye {end.name}")
+    Ok(())
+}
+```
+
+- `ui.run(ui, title, first, inbox, view, step) -> Result[S, IoError]` shows a window until the user closes it, and gives the last state. `view(state)` says what the window shows and `step(mut state, msg)` changes the state for each message; both are ordinary functions, pure when written so. After a step the new view is compared with the last one and only what differs changes on screen, so the cursor, the focus and how far a list is scrolled stay. A widget is kept where the new view has one of the same kind in the same place.
+- `inbox` brings messages from other tasks: that is how slow work, or a clock, reaches the window. The window's changes wait while `step` runs, so slow work belongs in a task. Closing `inbox` closes the window, and so does cancelling the task that called `run`. Changes are gathered: the window is brought up to date at most 120 times a second, however many messages come.
+- The view has the last word on what a widget holds. A `Field` shows its text, so a `step` that ignores a change puts the old text back, and one that stores it in capitals shows capitals. Letters typed while a step runs are not lost: their messages come first.
+- `Err(Denied)` without the grant, and `Err(Failed)` where there is no display or a window is open already: a program has one at a time, and at most 32 over its life (section 9, Kept callbacks).
+
+| `ui.Node[M]` | Shows |
+| --- | --- |
+| `Column(nodes)`, `Row(nodes)` | the nodes one above the other, or side by side |
+| `Scroll(node)` | the node, scrolling up and down when it is too tall |
+| `Label(text)`, `Heading(text)` | text |
+| `Text(text)` | text in a fixed-width font that scrolls, such as a log: it stays at its end as it grows, unless the user has scrolled up |
+| `Button(text, msg)`, `DefaultButton(text, msg)` | a button that sends `msg`; Enter in a field presses the default one |
+| `Field(text, hint, fn(Str) -> M)` | one line of text to edit |
+| `Check(text, on, fn(Bool) -> M)` | a box to tick |
+| `Choice(texts, chosen, fn(Int) -> M)` | one of several, by index |
+| `Progress(x)` | a bar, from 0.0 to 1.0 |
+| `Rows(texts, chosen, fn(Int) -> M)` | lines to pick one from; `chosen` is an `Option[Int]`. Only the lines in sight have widgets, so there can be many thousands |
+| `Grow(node)` | the node, taking the space its column or row has left; several share it |
+| `Disabled(node)` | the node, shown but not for use |
+
+`Node` may gain variants (`..`, section 18).
+
+**Tests.** `ui.start(first, view, step)` runs the same three without a window, a display or a grant. `t.click(text)`, `t.enter(hint, text)` and `t.choose(text)` do what a user would to the first widget that matches and can be used, and give `false` when there is none; `t.tell(msg)` is a message from a task, `t.shows(text)` whether some widget shows exactly that, and `t.state` the state.
+
+```
+test "clicking" {
+    let mut t = ui.start(App { clicks: 0, name: "" }, view, step)
+    assert(t.click("Clicked 0 times"))
+    assert(t.shows("Clicked 1 times"))
+}
+```
+
+**Platforms.** The window lives on the process's first thread, as both toolkits require, and Limen's tasks on the others. Only a program that uses the module is linked with a toolkit. `limen build --target` refuses one, since the other platform's toolkit is not here to link. On macOS that needs the command line tools Limen already needs; on Linux the GTK 4 development files to build (`libgtk-4-dev`) and the library to run, and a Wayland session: X11 is not supported inside the sandbox. Also on Linux, since the desktop's D-Bus services are outside the sandbox, a window does not reach screen readers and does not follow the desktop's dark style or fonts yet.
+
 ## 20. Stability and editions
 
 Limen 1.0 comes with one promise: **a program that builds with 1.0 builds with every 1.x release, and does the same thing.** "Builds" means that `limen check`, `build`, `run` and `test` accept it, with the same limen.toml and limen.lock. "The same thing" means what this document says the program does. Where this document says something is unspecified, it stays unspecified. The rest of this section says what the promise covers, its few exceptions, and how the language changes anyway: through deprecations, editions, and a 2.0 that is not planned.
@@ -4206,6 +4277,7 @@ Only the latest minor release gets patch releases, security fixes included. A fi
 - Performance: speed, memory use, binary size and build time. A release may be faster or slower, though a slower one is treated as a bug.
 - `limen eval` and the playground, which run a subset of the language and may change what they refuse.
 - Which platforms releases are built for (section 21).
+- What is marked experimental: the `ui` module and its capability `Ui` (section 19).
 
 ### Exceptions
 
@@ -4267,6 +4339,7 @@ A change that needs any of these waits for 2.0.
 The core language is close to complete; what is missing is mostly around it.
 
 - Platforms: no Windows (fibers, the poller and the sandbox are macOS and Linux only); `limen build --target` makes programs for Linux and for macOS on Apple silicon, not for Intel Macs, and WebAssembly (section 17), without C libraries, sockets or more than one thread; `limen test` and `limen run` are for this machine only.
+- Desktop windows (`ui`, section 19) are experimental: no menus of the program's own, file dialogs, images, drawing, clipboard or second window, and on Linux no X11 or screen readers.
 - Standard library: no compatibility normal forms (NFKC, NFKD) or locale-specific case rules in `unicode`; no compression or connection balancing in `grpc`.
 - Tooling: `limen fmt --edition` waits for a second edition to move to.
 - Distribution: releases for macOS on Apple silicon (Homebrew) and Linux on x86-64 and arm64 (a signed apt repository, `.deb`s and tarballs).

@@ -1,0 +1,497 @@
+// Windows on the desktop, made of the platform's own widgets: AppKit on
+// macOS, GTK 4 on Linux under Wayland. Experimental: it may change in any
+// release (SPEC.md section 20).
+//
+//   struct App { clicks: Int, name: Str }
+//   enum Msg { Clicked, Named(Str) }
+//
+//   fn view(a: App) -> ui.Node[Msg] {
+//       ui.Column([
+//           ui.Button("Clicked {a.clicks} times", Clicked),
+//           ui.Field(a.name, "Your name", |s| Named(s)),
+//       ])
+//   }
+//
+//   fn step(mut a: App, m: Msg) {
+//       match m {
+//           Clicked => { a.clicks = a.clicks + 1 },
+//           Named(s) => { a.name = s },
+//       }
+//   }
+//
+//   let end = ui.run(root.ui, "Hello", App { clicks: 0, name: "" }, channel(8), view, step)
+//
+// The program is a state, a `view` that says what the window shows for it,
+// and a `step` that changes it for each message. `view` runs after every
+// step, and only what differs from the last view changes on screen. Tasks
+// send messages on the channel, which is how slow work reaches the window:
+// `step` holds the window's updates up while it runs, so it does none.
+//
+// Windows need a grant, `--grant ui=window`; without it `run` gives
+// Err(Denied(...)). `start` runs the same three without a window, for tests.
+use list
+
+foreign "limen_ui" {
+    fn limen_ui_open(title: Str, event: Kept[fn(Int, Int, Int, Str)]) -> Int32
+    fn limen_ui_apply(ops: Str, len: Int)
+    fn limen_ui_close()
+}
+
+// What a window shows. `M` is the program's message type: a widget holds
+// the message it sends, or a function that makes one from what the user did.
+pub enum Node[M] {
+    // one above the other; fields, texts and lists are as wide as the column
+    Column(List[Node[M]]),
+    // side by side
+    Row(List[Node[M]]),
+    // scrolls what does not fit
+    Scroll(Node[M]),
+    Label(Str),
+    Heading(Str),
+    // text to read, in a fixed-width font, that keeps its end in sight
+    Text(Str),
+    Button(Str, M),
+    // the button Enter presses too, from a field
+    DefaultButton(Str, M),
+    // one line of text: what it holds, a hint while it is empty, and the
+    // message for each change
+    Field(Str, Str, fn(Str) -> M),
+    Check(Str, Bool, fn(Bool) -> M),
+    // one of several: the choices and the chosen one's index
+    Choice(List[Str], Int, fn(Int) -> M),
+    // from 0.0 to 1.0
+    Progress(Float),
+    // lines to pick from, any number: only those in sight have widgets
+    Rows(List[Str], Option[Int], fn(Int) -> M),
+    // takes the space its column or row has left
+    Grow(Node[M]),
+    // shown, but not for use now
+    Disabled(Node[M]),
+    ..
+}
+
+// ---------- a node as the backends know it ----------
+
+// A node without its messages: what is compared and sent.
+struct Face {
+    // the letter the backends know the widget by
+    kind: Str,
+    text: Str,
+    hint: Str,
+    value: Int,
+    items: List[Str],
+    grow: Bool,
+    off: Bool,
+}
+
+fn plain(kind: Str) -> Face {
+    Face { kind: kind, text: "", hint: "", value: 0, items: [], grow: false, off: false }
+}
+
+fn face[M](n: Node[M]) -> Face {
+    match n {
+        Column(_) => plain("c"),
+        Row(_) => plain("r"),
+        Scroll(_) => plain("s"),
+        Label(s) => { plain("l") with text: s },
+        Heading(s) => { plain("h") with text: s },
+        Text(s) => { plain("t") with text: s },
+        Button(s, _) => { plain("b") with text: s },
+        DefaultButton(s, _) => { plain("b") with text: s, value: 1 },
+        Field(s, hint, _) => { plain("f") with text: s, hint: hint },
+        Check(s, on, _) => { plain("k") with text: s, value: if on { 1 } else { 0 } },
+        Choice(items, i, _) => { plain("o") with items: items, value: i },
+        Progress(x) => { plain("p") with value: thousandths(x) },
+        Rows(items, i, _) => { plain("w") with items: items, value: i ?? -1 },
+        Grow(x) => { face(x) with grow: true },
+        Disabled(x) => { face(x) with off: true },
+    }
+}
+
+fn thousandths(x: Float) -> Int {
+    if x > 0.0 {
+        if x < 1.0 { (x * 1000.0).to_int() } else { 1000 }
+    } else { 0 }
+}
+
+fn children[M](n: Node[M]) -> List[Node[M]] {
+    match n {
+        Column(xs) | Row(xs) => xs,
+        Scroll(x) => [x],
+        Grow(x) | Disabled(x) => children(x),
+        _ => [],
+    }
+}
+
+// The widget itself, out of what only places it.
+fn core[M](n: Node[M]) -> Node[M] {
+    match n {
+        Grow(x) | Disabled(x) => core(x),
+        _ => n,
+    }
+}
+
+// A node on screen: its widget's number, and what the widget shows, which
+// the user may have changed since the view said it.
+struct Shown[M] {
+    id: Int,
+    node: Node[M],
+    face: Face,
+    kids: List[Shown[M]],
+}
+
+// What the user changed in a widget: its text and value now, and how many
+// changes there have been.
+struct Live {
+    text: Str,
+    value: Int,
+    seq: Int,
+}
+
+// ---------- from one view to the next ----------
+
+// The changes to make on screen, and what is known of the widgets.
+struct Out {
+    ops: List[Str],
+    next: Int,
+    live: Map[Int, Live],
+}
+
+// An operation: how many fields, then each as its length and its bytes.
+fn op(mut o: Out, fields: List[Str]) {
+    o.ops.push("{fields.len()}:")
+    for f in fields {
+        o.ops.push("{f.len()}:")
+        o.ops.push(f)
+    }
+}
+
+// What the widget shows now: the view's last word, or the user's.
+fn now(o: Out, id: Int, f: Face) -> Face {
+    match o.live.get(id) {
+        Some(l) if f.kind == "f" => { f with text: l.text },
+        Some(l) => { f with value: l.value },
+        None => f,
+    }
+}
+
+// Bring widget `id` from showing `a` to showing `b`. A change of what the
+// user can change too carries the number of the user's last change known
+// here: the backend leaves the widget alone when there has been a later
+// one, whose event is on its way.
+fn dress(mut o: Out, id: Int, a: Face, b: Face) {
+    let seq = o.live.get(id).map(|l| l.seq) ?? 0
+    if a.items != b.items {
+        // only the part that differs
+        let most = a.items.len().min(b.items.len())
+        let mut head = 0
+        while head < most && a.items[head] == b.items[head] {
+            head = head + 1
+        }
+        let mut tail = 0
+        while tail < most - head && a.items[a.items.len() - 1 - tail] == b.items[b.items.len() - 1 - tail] {
+            tail = tail + 1
+        }
+        let gone = a.items.len() - head - tail
+        op(mut o, ["R", "{id}", "{head}", "{gone}"] + b.items.take(b.items.len() - tail).skip(head))
+    }
+    if a.text != b.text {
+        // a log grows at its end
+        if b.kind == "t" && b.text.starts_with(a.text) {
+            op(mut o, ["A", "{id}", b.text.slice(a.text.len(), b.text.len())])
+        } else {
+            op(mut o, ["T", "{id}", "{seq}", b.text])
+        }
+    }
+    if a.hint != b.hint {
+        op(mut o, ["H", "{id}", b.hint])
+    }
+    // changed rows can move the selection
+    if a.value != b.value || a.items != b.items {
+        op(mut o, ["V", "{id}", "{seq}", "{b.value}"])
+    }
+    if a.off != b.off {
+        op(mut o, ["E", "{id}", if b.off { "0" } else { "1" }])
+    }
+    if a.grow != b.grow {
+        op(mut o, ["G", "{id}", if b.grow { "1" } else { "0" }])
+    }
+    match o.live.get(id) {
+        Some(l) => {
+            o.live[id] = Live { text: b.text, value: b.value, seq: l.seq }
+        },
+        None => {},
+    }
+}
+
+fn make[M](n: Node[M], mut o: Out) -> Shown[M] {
+    o.next = o.next + 1
+    let id = o.next
+    let f = face(n)
+    op(mut o, ["N", "{id}", f.kind])
+    dress(mut o, id, plain(f.kind), f)
+    let mut kids: List[Shown[M]] = []
+    for (i, c) in children(n).with_index() {
+        let s = make(c, mut o)
+        op(mut o, ["I", "{id}", "{s.id}", "{i}"])
+        kids.push(s)
+    }
+    Shown { id: id, node: core(n), face: f, kids: kids }
+}
+
+fn forget[M](s: Shown[M], mut o: Out) {
+    o.live.remove(s.id)
+    for k in s.kids {
+        forget(k, mut o)
+    }
+}
+
+// A widget is kept where the new view has one of the same kind in the same
+// place; `s` and `n` are of one kind.
+fn change[M](s: Shown[M], n: Node[M], mut o: Out) -> Shown[M] {
+    let f = face(n)
+    let was = now(o, s.id, s.face)
+    if was != f {
+        dress(mut o, s.id, was, f)
+    }
+    let want = children(n)
+    let mut kids: List[Shown[M]] = []
+    for (i, c) in want.with_index() {
+        if i < s.kids.len() && s.kids[i].face.kind == face(c).kind {
+            kids.push(change(s.kids[i], c, mut o))
+            continue
+        }
+        if i < s.kids.len() {
+            op(mut o, ["D", "{s.id}", "{s.kids[i].id}"])
+            forget(s.kids[i], mut o)
+        }
+        let k = make(c, mut o)
+        op(mut o, ["I", "{s.id}", "{k.id}", "{i}"])
+        kids.push(k)
+    }
+    for k in s.kids.skip(want.len()) {
+        op(mut o, ["D", "{s.id}", "{k.id}"])
+        forget(k, mut o)
+    }
+    Shown { id: s.id, node: core(n), face: f, kids: kids }
+}
+
+// The whole window: another kind of node at the top replaces it.
+fn redraw[M](shown: Option[Shown[M]], n: Node[M], mut o: Out) -> Shown[M] {
+    match shown {
+        Some(s) if s.face.kind == face(n).kind => change(s, n, mut o),
+        _ => {
+            match shown {
+                Some(s) => forget(s, mut o),
+                None => {},
+            }
+            let s = make(n, mut o)
+            op(mut o, ["C", "{s.id}"])
+            s
+        },
+    }
+}
+
+fn find[M](s: Shown[M], id: Int) -> Option[Node[M]] {
+    if s.id == id {
+        return Some(s.node)
+    }
+    for k in s.kids {
+        match find(k, id) {
+            Some(n) => {
+                return Some(n)
+            },
+            None => {},
+        }
+    }
+    None
+}
+
+// The message for what the user did to widget `id`; None when the view no
+// longer has it.
+fn said[M](shown: Shown[M], id: Int, seq: Int, value: Int, text: Str, mut o: Out) -> Option[M] {
+    let n = find(shown, id)?
+    match n {
+        Button(_, m) | DefaultButton(_, m) => {
+            return Some(m)
+        },
+        _ => {},
+    }
+    o.live[id] = Live { text: text, value: value, seq: seq }
+    match n {
+        Field(_, _, f) => Some(f(text)),
+        Check(_, _, f) => Some(f(value != 0)),
+        Choice(_, _, f) => Some(f(value)),
+        Rows(items, _, f) if value >= 0 && value < items.len() => Some(f(value)),
+        _ => None,
+    }
+}
+
+// ---------- the window ----------
+
+// Show a window titled `title` until the user closes it, or until `inbox`
+// is closed, and give the last state. `inbox` brings messages from other
+// tasks. One window at a time. Err(Denied) without the grant, Err(Failed)
+// where there is no display.
+pub fn run[S, M](ui: Ui, title: Str, first: S, inbox: Chan[M], view: fn(S) -> Node[M], step: fn(mut S, M)) -> Result[S, IoError] {
+    if !ui.allows("window") {
+        return Err(Denied("ui: windows are not granted (--grant ui=window)"))
+    }
+    let events: Chan[(Int, Int, Int, Str)] = channel(16)
+    match limen_ui_open(title, events).to_int() {
+        0 => {},
+        _ => {
+            return Err(Failed("ui: a window is already open"))
+        },
+    }
+    // however this ends, a cancelled task included, the window goes
+    defer limen_ui_close()
+    let mut state = first
+    let mut o = Out { ops: [], next: 0, live: map() }
+    let mut shown = redraw(None, view(state), mut o)
+    flush(mut o)
+    // the window has taken in the last changes; until then steps gather
+    let mut ready = false
+    let mut dirty = false
+    while true {
+        if dirty && ready {
+            shown = redraw(Some(shown), view(state), mut o)
+            dirty = false
+            if !o.ops.is_empty() {
+                flush(mut o)
+                ready = false
+            }
+        }
+        let msg = select {
+            e = events.recv() => match e {
+                Some((id, seq, value, text)) => {
+                    if id == 0 {
+                        return Ok(state)
+                    }
+                    if id == -2 {
+                        return Err(Failed("ui: " + text))
+                    }
+                    if id == -1 {
+                        ready = true
+                        None
+                    } else {
+                        // the view has the last word on what a widget holds
+                        dirty = true
+                        said(shown, id, seq, value, text, mut o)
+                    }
+                },
+                None => None,
+            },
+            m = inbox.recv() => match m {
+                Some(m) => Some(m),
+                None => {
+                    return Ok(state)
+                },
+            },
+        }
+        match msg {
+            Some(m) => {
+                step(mut state, m)
+                dirty = true
+            },
+            None => {},
+        }
+    }
+    Ok(state)
+}
+
+fn flush(mut o: Out) {
+    let s = o.ops.join("")
+    o.ops = []
+    limen_ui_apply(s, s.len())
+}
+
+// ---------- without a window, for tests ----------
+
+// A program under test: its state, and what its window would show.
+pub struct Trial[S, M] {
+    pub state: S,
+    view: fn(S) -> Node[M],
+    step: fn(mut S, M),
+}
+
+// Start a program without a window, to test it: `limen test` needs no
+// display and no grant.
+//
+//   let mut t = ui.start(App { clicks: 0, name: "" }, view, step)
+//   assert(t.click("Clicked 0 times"))
+//   assert_eq(t.state.clicks, 1)
+//   assert(t.shows("Clicked 1 times"))
+pub fn start[S, M](first: S, view: fn(S) -> Node[M], step: fn(mut S, M)) -> Trial[S, M] {
+    Trial { state: first, view: view, step: step }
+}
+
+// Every widget in the window, in order, with whether it can be used.
+fn all[M](n: Node[M], on: Bool) -> List[(Node[M], Bool)] {
+    let on = on && !face(n).off
+    let mut out = [(core(n), on)]
+    for c in children(n) {
+        out = out + all(c, on)
+    }
+    out
+}
+
+// A message from a task, or from anywhere.
+pub fn tell[S, M](mut self: Trial[S, M], m: M) {
+    let step = self.step
+    step(mut self.state, m)
+}
+
+// Do what `pick` finds in the first widget it knows, among those in use.
+fn act[S, M](mut self: Trial[S, M], pick: fn(Node[M]) -> Option[M]) -> Bool {
+    let v = self.view
+    for (n, on) in all(v(self.state), true) {
+        if !on {
+            continue
+        }
+        match pick(n) {
+            Some(m) => {
+                self.tell(m)
+                return true
+            },
+            None => {},
+        }
+    }
+    false
+}
+
+// Press the button, or tick or untick the box, that says `text`; false
+// when there is none in use.
+pub fn click[S, M](mut self: Trial[S, M], text: Str) -> Bool {
+    self.act(|n| match n {
+        Button(s, m) | DefaultButton(s, m) if s == text => Some(m),
+        Check(s, on, f) if s == text => Some(f(!on)),
+        _ => None,
+    })
+}
+
+// Put `text` in the field with this hint.
+pub fn enter[S, M](mut self: Trial[S, M], hint: Str, text: Str) -> Bool {
+    self.act(|n| match n {
+        Field(_, h, f) if h == hint => Some(f(text)),
+        _ => None,
+    })
+}
+
+// Choose the choice, or pick the row, that says `text`.
+pub fn choose[S, M](mut self: Trial[S, M], text: Str) -> Bool {
+    self.act(|n| match n {
+        Choice(items, _, f) | Rows(items, _, f) => list.index_of(items, text).map(|i| f(i)),
+        _ => None,
+    })
+}
+
+// Whether some widget shows exactly `text`: a label, a button, what a
+// field holds, a row.
+pub fn shows[S, M](self: Trial[S, M], text: Str) -> Bool {
+    let v = self.view
+    all(v(self.state), true).any(|x| {
+        let f = face(x.0)
+        f.text == text && f.kind != "c" && f.kind != "r" && f.kind != "s" || f.items.contains(text)
+    })
+}
