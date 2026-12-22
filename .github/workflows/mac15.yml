@@ -1,0 +1,64 @@
+# Temporary: development builds on macOS 15. Removed before merging.
+name: mac15
+on:
+  push:
+    branches: [claude/project-thread-qbeuxn]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  mac15:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-14]
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+        with:
+          name: limen-macOS-ARM64
+          run-id: 51153362154
+          github-token: ${{ github.token }}
+          path: old
+      - name: What is here
+        run: |
+          sw_vers; cc --version; ld -v 2>&1 | head -3; ls /Applications | grep Xcode
+          chmod +x old/limen
+      - name: Before
+        run: |
+          export LIMEN_CACHE=$RUNNER_TEMP/c0
+          python3 test/run.py --limen old/limen --dir test/run --dev --no-eval xc-panic std-trace contracts-module mut-run-cancel panic-past-closures time-within || true
+          old/limen build --dev test/run/xc-panic/xc-panic.lmn -o before
+          objdump --unwind-info before | grep -B2 -A40 "LSDA descriptors" | head -80 || true
+          ./before 2>&1 | head -5
+      - name: Build three compilers
+        run: |
+          mkdir -p v
+          emit() { LIMEN_STAMP=off LIMEN_CACHE=off old/limen build --emit-c selfhost/limen.lmn -o v/$1 >/dev/null; }
+          emit named
+          # b: the names, but places given by the section
+          python3 - <<'P'
+          p='selfhost/macho.lmn'; s=open(p).read()
+          s=s.replace("rel(mut rs, b.len(), data_of[i], false, 3, true, 0)\n            u64(mut b, 0)","rel(mut rs, b.len(), 4, false, 3, false, 0)\n            u64(mut b, except_at + c.lsda)")
+          s=s.replace("personality: Int)","personality: Int, except_at: Int)").replace("syms.data_of, personality)","syms.data_of, personality, except_at)")
+          open(p,'w').write(s)
+          P
+          emit section
+          git checkout selfhost/macho.lmn
+          for x in named section; do OPT=-O0 sh dev/compiler-c.sh bin v/$x.c v/$x.exe & done; wait
+      - name: After
+        run: |
+          for x in named section; do
+            echo "== $x"
+            export LIMEN_CACHE=$RUNNER_TEMP/c-$x
+            python3 test/run.py --limen v/$x.exe --dir test/run --dev --no-eval xc-panic std-trace contracts-module mut-run-cancel panic-past-closures time-within || true
+          done
+          LIMEN_CACHE=$RUNNER_TEMP/c-named v/named.exe build --dev test/run/xc-panic/xc-panic.lmn -o after
+          objdump --unwind-info after | grep -A40 "LSDA descriptors" | head -60 || true
+      - name: The whole suite, as development builds
+        run: |
+          export LIMEN_CACHE=$RUNNER_TEMP/c-named
+          python3 test/run.py --limen v/named.exe --dir test/run --dev --no-eval
+          python3 test/run.py --limen v/named.exe test-fuzz
