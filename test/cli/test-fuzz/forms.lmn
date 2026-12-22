@@ -1,0 +1,37 @@
+@derive(shape)
+struct P {
+    name: Str,
+    at: (Int8, UInt64),
+    tags: Map[Str, Option[Bool]],
+    f: Float,
+    kids: List[P],
+}
+
+@derive(shape)
+enum E {
+    Num(Int),
+    Add(E, E),
+    Neg(E),
+}
+
+fn size(e: E) -> Int {
+    match e {
+        Num(_) => 1,
+        Neg(x) => 1 + size(x),
+        Add(x, y) => size(x) + size(y),
+    }
+}
+
+fuzz "caps" (fs: Fs, clock: virtual Clock) for all (name: Str) from [embed("forms.lmn")] {
+    clock.sleep(1000)
+    let _ = fs.write("x", name)
+    assert_eq(fs.read("x"), Ok(name))
+}
+
+fuzz "types that hold themselves" for all (p: P, e: E, b: Bytes) {
+    assert(p.kids.len() < 2 || size(e) < 3)
+}
+
+test "values of them" for all (e: E) {
+    assert(size(e) < 4)
+}

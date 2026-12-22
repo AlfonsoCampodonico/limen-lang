@@ -257,7 +257,7 @@ fn main(root: Root) -> Int {
         ["eval", file, "--", ..xs] => eval_cmd(cx, root, file, xs),
         ["build", ..rest] => {
             let mut file: Option[Str] = None
-            let mut m = Mode { target: None, on: None, dev: false, emit_c: false, tests: false, profile: false, coverage: false, for_run: false, for_test: false, bench: false, pattern: None, json: false }
+            let mut m = Mode { target: None, on: None, dev: false, emit_c: false, tests: false, profile: false, coverage: false, for_run: false, for_test: false, bench: false, fuzz: false, pattern: None, json: false }
             let mut i = 0
             while i < rest.len() {
                 let a = rest[i]
@@ -1019,6 +1019,8 @@ struct Mode {
     for_run: Bool,
     for_test: Bool,
     bench: Bool,
+    // `limen test --fuzz`
+    fuzz: Bool,
     pattern: Option[Str],
     json: Bool,
 }
@@ -1028,6 +1030,8 @@ struct Mode {
 // and its name.
 struct Listed {
     bench: Bool,
+    // a fuzz test, one of the tests
+    fuzz: Bool,
     index: Int,
     takes_fs: Bool,
     name: Str,
@@ -1052,7 +1056,7 @@ fn listed_tests(items: List[ast.Item], m: Mode) -> List[Listed] {
                             None => true,
                         }
                         if chosen {
-                            found.push(Listed { bench, index: k, takes_fs: fs, name })
+                            found.push(Listed { bench, fuzz: d.fuzz.is_some(), index: k, takes_fs: fs, name })
                         }
                         k = k + 1
                     },
@@ -1101,7 +1105,7 @@ struct Built {
 fn built(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, need: Str) -> Result[Built, Int] {
     let (out, err, fs) = (cx.out, cx.err, cx.fs)
     let n = { native.setting(env, cx.place) with target: m.on }
-    let builder = native.Builder { setting: n, exec, fs, dev: m.dev, runtime: sources.runtime(), header: sources.runtime_header(), tls_text: sources.tls() }
+    let builder = native.Builder { setting: n, exec, fs, dev: m.dev, fuzz: m.fuzz, runtime: sources.runtime(), header: sources.runtime_header(), tls_text: sources.tls() }
     let exe = output(file, m)
     // an unchanged program's build is found by its stamp, without its C
     let slot = if stamped(m) { cx.stamps.slot(fs, "build", stamp_flags(m) + target.key(m.on, env), file) } else { cx.stamps.no_slot(fs, file) }
@@ -1186,7 +1190,7 @@ fn unchecked() -> Int {
 fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, need: Str, slot: stamp.Slot, f: Front, plan: Option[Plan]) -> Result[Built, Int] {
     let (out, err, fs) = (cx.out, cx.err, cx.fs)
     let n = { native.setting(env, cx.place) with target: m.on }
-    let builder = native.Builder { setting: n, exec, fs, dev: m.dev, runtime: sources.runtime(), header: sources.runtime_header(), tls_text: sources.tls() }
+    let builder = native.Builder { setting: n, exec, fs, dev: m.dev, fuzz: m.fuzz, runtime: sources.runtime(), header: sources.runtime_header(), tls_text: sources.tls() }
     let exe = output(file, m)
     if !f.errors.is_empty() {
         if m.json {
@@ -1411,7 +1415,7 @@ fn stamped(m: Mode) -> Bool {
 // stamp's key; where the binary goes is not one of them.
 fn stamp_flags(m: Mode) -> List[Str] {
     let on = |b: Bool, name: Str| if b { [name] } else { [] }
-    on(m.dev, "dev") + on(m.tests, "tests") + on(m.profile, "profile") + on(m.for_run, "for-run") + on(m.for_test, "for-test") + on(m.bench, "bench") + on(m.json, "json") + match m.pattern {
+    on(m.dev, "dev") + on(m.tests, "tests") + on(m.profile, "profile") + on(m.for_run, "for-run") + on(m.for_test, "for-test") + on(m.bench, "bench") + on(m.fuzz, "fuzz") + on(m.json, "json") + match m.pattern {
         Some(t) => ["select", t],
         None => [],
     }
@@ -1419,20 +1423,20 @@ fn stamp_flags(m: Mode) -> List[Str] {
 
 // A listed test as the stamp keeps it, and back.
 fn listed_words(t: Listed) -> List[Str] {
-    ["{t.bench}", "{t.index}", "{t.takes_fs}", t.name]
+    ["{t.bench}", "{t.index}", "{t.takes_fs}", t.name, "{t.fuzz}"]
 }
 
 fn listed_of(words: List[Str]) -> Option[List[Listed]] {
     let mut out: List[Listed] = []
     let mut i = 0
-    while i + 3 < words.len() {
+    while i + 4 < words.len() {
         match words[i + 1].parse_int() {
-            Some(index) => out.push(Listed { bench: words[i] == "true", index, takes_fs: words[i + 2] == "true", name: words[i + 3] }),
+            Some(index) => out.push(Listed { bench: words[i] == "true", fuzz: words[i + 4] == "true", index, takes_fs: words[i + 2] == "true", name: words[i + 3] }),
             None => {
                 return None
             },
         }
-        i = i + 4
+        i = i + 5
     }
     if i == words.len() { Some(out) } else { None }
 }
@@ -2700,7 +2704,7 @@ fn run_cmd(cx: Ctx, root: Root, args: List[Str]) -> Int {
     // one fs grant: a --grant fs=... flag replaces limen.toml's
     let fs_grants = gs.filter(|g| g.starts_with("fs="))
     let gs = gs.filter(|g| !g.starts_with("fs=")) + fs_grants.take(1).map(|_| fs_grants[fs_grants.len() - 1])
-    let m = Mode { target: Some(scratch(cx, root.env, root.rand, "limen-native-") + "/program"), on: None, dev: true, emit_c: false, tests: false, profile, coverage: false, for_run: true, for_test: false, bench: false, pattern: None, json: false }
+    let m = Mode { target: Some(scratch(cx, root.env, root.rand, "limen-native-") + "/program"), on: None, dev: true, emit_c: false, tests: false, profile, coverage: false, for_run: true, for_test: false, bench: false, fuzz: false, pattern: None, json: false }
     let b = match built(cx, root.exec, root.env, root.rand, file, m, "") {
         Ok(b) => b,
         Err(code) => {
@@ -2753,17 +2757,22 @@ fn remove_tree(fs: Fs, dir: Str) {
 struct TestOpts {
     // (budget in nanoseconds, fixed count or 0)
     bench: Option[(Int, Int)],
+    // the same for each fuzz test, with --fuzz
+    fuzz: Option[(Int, Int)],
     pattern: Option[Str],
     json: Bool,
     coverage: Bool,
     // what `--seed` gave: every test binary gets it, so a test's `rand: Rand`
     // and a property test's inputs repeat
     seed: Int,
+    // `--seed` was given; without it fuzzing takes a new one each time
+    seeded: Bool,
 }
 
-// `--bench-time`: `1s`, `500ms`, `2m`, or `100x` for an exact count.
-fn parse_bench_time(s: Str) -> Result[(Int, Int), Str] {
-    let bad = "bad --bench-time " + s
+// `--bench-time` and `--fuzz-time` (`flag`): `1s`, `500ms`, `2m`, or
+// `100x` for an exact count.
+fn parse_time(flag: Str, s: Str) -> Result[(Int, Int), Str] {
+    let bad = "bad {flag} " + s
     let num = |k: Str| match k.parse_float() {
         Some(f) if f > 0.0 => Ok(f),
         _ => Err(bad),
@@ -2781,14 +2790,14 @@ fn parse_bench_time(s: Str) -> Result[(Int, Int), Str] {
     } else if s.ends_with("m") {
         Ok(((num(cut(1))? * 60000000000.0).to_int(), 0))
     } else {
-        Err("--bench-time takes a duration such as 1s or 200ms, or a count such as 100x, not " + s)
+        Err("{flag} takes a duration such as 1s or 200ms, or a count such as 100x, not " + s)
     }
 }
 
 fn test_args(cx: Ctx, root: Root, args: List[Str]) -> Int {
     let err = cx.err
     let mut file: Option[Str] = None
-    let mut o = TestOpts { bench: None, pattern: None, json: false, coverage: false, seed: 0 }
+    let mut o = TestOpts { bench: None, fuzz: None, pattern: None, json: false, coverage: false, seed: 0, seeded: false }
     let mut i = 0
     while i < args.len() {
         let a = args[i]
@@ -2799,7 +2808,17 @@ fn test_args(cx: Ctx, root: Root, args: List[Str]) -> Int {
         } else if a == "--bench" {
             o.bench = Some(o.bench ?? (1000000000, 0))
         } else if a == "--bench-time" && more {
-            o.bench = match parse_bench_time(args[i + 1]) {
+            o.bench = match parse_time(a, args[i + 1]) {
+                Ok(b) => Some(b),
+                Err(m) => {
+                    return die_usage(err, m)
+                },
+            }
+            i = i + 1
+        } else if a == "--fuzz" {
+            o.fuzz = Some(o.fuzz ?? (10000000000, 0))
+        } else if a == "--fuzz-time" && more {
+            o.fuzz = match parse_time(a, args[i + 1]) {
                 Ok(b) => Some(b),
                 Err(m) => {
                     return die_usage(err, m)
@@ -2814,6 +2833,7 @@ fn test_args(cx: Ctx, root: Root, args: List[Str]) -> Int {
         } else if a == "--coverage" {
             o.coverage = true
         } else if a == "--seed" && more {
+            o.seeded = true
             o.seed = match args[i + 1].parse_int() {
                 Some(n) => n,
                 None => {
@@ -2821,8 +2841,8 @@ fn test_args(cx: Ctx, root: Root, args: List[Str]) -> Int {
                 },
             }
             i = i + 1
-        } else if a == "--bench-time" || a == "--run" || a == "--seed" {
-            return die_usage(err, "--bench-time, --run and --seed need a value")
+        } else if a == "--bench-time" || a == "--fuzz-time" || a == "--run" || a == "--seed" {
+            return die_usage(err, "--bench-time, --fuzz-time, --run and --seed need a value")
         } else if a.len() > 1 && a.starts_with("-") {
             return die_usage(err, "unknown test option " + a)
         } else if file.is_none() {
@@ -2831,6 +2851,9 @@ fn test_args(cx: Ctx, root: Root, args: List[Str]) -> Int {
             return die_usage(err, "test takes one FILE")
         }
         i = i + 1
+    }
+    if o.fuzz.is_some() && (o.bench.is_some() || o.coverage) {
+        return die_usage(err, "--fuzz builds the program to say which of its code runs: leave out {if o.coverage { "--coverage" } else { "--bench" }}")
     }
     match file {
         Some(f) => test_cmd(cx, root, f, o),
@@ -2863,6 +2886,7 @@ fn test_project(cx: Ctx, root: Root, o: TestOpts) -> Int {
     let mut order: List[(Str, Bool)] = []
     let mut tests: List[(Str, (Str, Result[(), (Str, Str)], Int))] = []
     let mut benches: List[(Str, (Str, Result[BenchResult, (Str, Str)]))] = []
+    let mut fuzzed: List[(Str, Fuzzed)] = []
     for file in files {
         if !cx.fs.exists(cx.place.locate(file)) {
             err.print("limen: {file}: No such file or directory")
@@ -2891,7 +2915,7 @@ fn test_project(cx: Ctx, root: Root, o: TestOpts) -> Int {
             continue
         }
         let dir = scratch(cx, root.env, root.rand, "limen-native-")
-        let m = Mode { target: Some(dir + "/program"), on: None, dev: o.bench.is_none(), emit_c: false, tests: true, profile: false, coverage: false, for_run: false, for_test: true, bench: o.bench.is_some(), pattern: o.pattern, json: o.json }
+        let m = Mode { target: Some(dir + "/program"), on: None, dev: o.bench.is_none() && o.fuzz.is_none(), emit_c: false, tests: true, profile: false, coverage: false, for_run: false, for_test: true, bench: o.bench.is_some(), fuzz: o.fuzz.is_some(), pattern: o.pattern, json: o.json }
         if listed_tests(f.loaded.items, m).is_empty() {
             remove_tree(cx.fs, cx.place.locate(dir))
             continue
@@ -2900,7 +2924,10 @@ fn test_project(cx: Ctx, root: Root, o: TestOpts) -> Int {
         let code = match built {
             Ok(b) => {
                 let mut ran: Map[Str, Bool] = map()
-                let (ts, bs) = run_listed(cx, root, o, b, mut ran)
+                let (ts, bs, fs) = run_listed(cx, root, o, file, b, mut ran)
+                for t in fs {
+                    fuzzed.push((file, t))
+                }
                 for t in ts {
                     tests.push((file, t))
                 }
@@ -2918,14 +2945,14 @@ fn test_project(cx: Ctx, root: Root, o: TestOpts) -> Int {
         }
     }
     let total = clock.now_ms() - start
-    let failed = tests.count(|t| t.1.1.is_err()) + benches.count(|t| t.1.1.is_err()) + broken.len()
-    let passed = tests.len() + benches.len() + broken.len() - failed
+    let failed = tests.count(|t| t.1.1.is_err()) + benches.count(|t| t.1.1.is_err()) + fuzzed.count(|t| t.1.result.is_err()) + broken.len()
+    let passed = tests.len() + benches.len() + fuzzed.len() + broken.len() - failed
     let secs = |ms: Int| "{ms.to_float() / 1000.0}"
     if o.json {
         let es = broken.map(|b| "\{\"file\":{diag.jstr(b.0)}," + diag.list_to_json(b.1, b.2).slice(1, diag.list_to_json(b.1, b.2).len()))
         let ts = tests.map(|t| test_json(t.0, t.1))
         let bs = benches.map(|t| bench_json(t.0, t.1))
-        out.print("\{\"errors\":[{es.join(",")}],\"tests\":[{ts.join(",")}],\"benches\":[{bs.join(",")}],\"passed\":{passed},\"failed\":{failed},\"seconds\":{secs(total)}}")
+        out.print("\{\"errors\":[{es.join(",")}],\"tests\":[{ts.join(",")}],\"benches\":[{bs.join(",")}]{fuzz_field(o, fuzzed)},\"passed\":{passed},\"failed\":{failed},\"seconds\":{secs(total)}}")
     } else {
         for (file, ok) in order {
             if ok {
@@ -2941,10 +2968,11 @@ fn test_project(cx: Ctx, root: Root, o: TestOpts) -> Int {
         for t in benches {
             say_bench(out, width, t.0, t.1)
         }
+        say_fuzzed(out, fuzzed)
         if order.is_empty() {
             out.print(if o.pattern.is_none() { "no tests" } else { "no tests match" })
         } else {
-            out.write("{count_of(tests.len() - tests.count(|t| skipped_test(t.1.0).is_some()), "test")}{if benches.is_empty() { "" } else { ", " + count_of(benches.len(), "bench") }} in {count(order.len(), "file")}, {failed} failed{skipped_note(tests.map(|t| t.1.0))} ({fmt_ms(total)})\n")
+            out.write("{count_of(tests.len() - tests.count(|t| skipped_test(t.1.0).is_some()), "test")}{if benches.is_empty() { "" } else { ", " + count_of(benches.len(), "bench") }}{fuzzed_note(fuzzed.len())} in {count(order.len(), "file")}, {failed} failed{skipped_note(tests.map(|t| t.1.0))} ({fmt_ms(total)})\n")
         }
     }
     if failed == 0 { 0 } else { 1 }
@@ -2991,17 +3019,17 @@ fn test_cmd(cx: Ctx, root: Root, file: Str, o: TestOpts) -> Int {
     }
     let start = root.clock.now_ms()
     let dir = scratch(cx, root.env, root.rand, "limen-native-")
-    let m = Mode { target: Some(dir + "/program"), on: None, dev: o.bench.is_none(), emit_c: false, tests: true, profile: false, coverage: o.coverage, for_run: false, for_test: true, bench: o.bench.is_some(), pattern: o.pattern, json: o.json }
+    let m = Mode { target: Some(dir + "/program"), on: None, dev: o.bench.is_none() && o.fuzz.is_none(), emit_c: false, tests: true, profile: false, coverage: o.coverage, for_run: false, for_test: true, bench: o.bench.is_some(), fuzz: o.fuzz.is_some(), pattern: o.pattern, json: o.json }
     let b = built(cx, root.exec, root.env, root.rand, file, m, "test")
     let code = match b {
-        Ok(b) => run_tests(cx, root, o, b, start),
+        Ok(b) => run_tests(cx, root, o, file, b, start),
         Err(code) => code,
     }
     remove_tree(cx.fs, cx.place.locate(dir))
     code
 }
 
-fn run_tests(cx: Ctx, root: Root, o: TestOpts, b: Built, start: Int) -> Int {
+fn run_tests(cx: Ctx, root: Root, o: TestOpts, file: Str, b: Built, start: Int) -> Int {
     let (out, clock) = (cx.out, root.clock)
     if b.listed.is_empty() {
         if o.json {
@@ -3012,10 +3040,11 @@ fn run_tests(cx: Ctx, root: Root, o: TestOpts, b: Built, start: Int) -> Int {
         return 0
     }
     let mut ran: Map[Str, Bool] = map()
-    let (tests, benches) = run_listed(cx, root, o, b, mut ran)
+    let (tests, benches, found) = run_listed(cx, root, o, file, b, mut ran)
+    let fuzzed = found.map(|f| ("", f))
     let total = clock.now_ms() - start
-    let failed = tests.count(|t| t.1.is_err()) + benches.count(|t| t.1.is_err())
-    let passed = tests.len() + benches.len() - failed
+    let failed = tests.count(|t| t.1.is_err()) + benches.count(|t| t.1.is_err()) + found.count(|f| f.result.is_err())
+    let passed = tests.len() + benches.len() + found.len() - failed
     let report = if o.coverage { Some(coverage.report(b.items, b.files, ran)) } else { None }
     let secs = |ms: Int| "{ms.to_float() / 1000.0}"
     if o.json {
@@ -3025,7 +3054,7 @@ fn run_tests(cx: Ctx, root: Root, o: TestOpts, b: Built, start: Int) -> Int {
             Some(r) => ",\"coverage\":" + coverage.to_json(r),
             None => "",
         }
-        out.print("\{\"tests\":[{ts.join(",")}],\"benches\":[{bs.join(",")}],\"passed\":{passed},\"failed\":{failed},\"seconds\":{secs(total)}{cov_json}}")
+        out.print("\{\"tests\":[{ts.join(",")}],\"benches\":[{bs.join(",")}]{fuzz_field(o, fuzzed)},\"passed\":{passed},\"failed\":{failed},\"seconds\":{secs(total)}{cov_json}}")
     } else {
         for t in tests {
             say_test(out, "", t)
@@ -3034,7 +3063,8 @@ fn run_tests(cx: Ctx, root: Root, o: TestOpts, b: Built, start: Int) -> Int {
         for t in benches {
             say_bench(out, width, "", t)
         }
-        out.write("{count_of(tests.len() - tests.count(|t| skipped_test(t.0).is_some()), "test")}{if benches.is_empty() { "" } else { ", " + count_of(benches.len(), "bench") }}, {failed} failed{skipped_note(tests.map(|t| t.0))} ({fmt_ms(total)})\n")
+        say_fuzzed(out, fuzzed)
+        out.write("{count_of(tests.len() - tests.count(|t| skipped_test(t.0).is_some()), "test")}{if benches.is_empty() { "" } else { ", " + count_of(benches.len(), "bench") }}{fuzzed_note(fuzzed.len())}, {failed} failed{skipped_note(tests.map(|t| t.0))} ({fmt_ms(total)})\n")
         match report {
             Some(r) => out.write(coverage.to_text(r)),
             None => {},
@@ -3125,17 +3155,280 @@ fn say_fail(out: Stdout, name: Str, e: (Str, Str)) {
     }
 }
 
+// ---------- fuzz tests ----------
+//
+// A fuzz test's process is started as `fuzz N DIR WORKER NS EXECS CORPUS`,
+// with files in DIR that it and this runner share (limen_rt.c, fuzz tests).
+// Plain `limen test` starts one with no time to fuzz, for the inputs saved
+// beside the program; --fuzz then starts one for each core, on the corpus
+// the build cache keeps for the test.
+
+struct FuzzResult {
+    inputs: Int,
+    ms: Int,
+    // how many the corpus gained
+    kept: Int,
+}
+
+struct Fuzzed {
+    name: Str,
+    // as a test's: its message and where
+    result: Result[FuzzResult, (Str, Str)],
+    // the file a failing input was written to, else ""
+    saved: Str,
+}
+
+// Where the inputs of the fuzz test `name` of `file` are saved: a
+// directory named for it in testdata/fuzz/FILE beside the file. A space is
+// a `_`, and what a file name should not hold a `%` and its number.
+fn fuzz_dir(file: Str, name: Str) -> Str {
+    let digits = "0123456789ABCDEF"
+    let mut out = ""
+    for b in name.bytes() {
+        let plain = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || (b == 46 && out != "")
+        out = out + if plain { b.to_char() } else if b == 32 { "_" } else { "%" + digits.slice(b / 16, b / 16 + 1) + digits.slice(b % 16, b % 16 + 1) }
+    }
+    let stem = paths.basename(file)
+    let stem = if stem.ends_with(".lmn") { stem.slice(0, stem.len() - 4) } else { stem }
+    let dir = "testdata/fuzz/{stem}/{if out == "" { "%" } else { out }}"
+    if paths.basename(file) == file { dir } else { paths.concat(paths.dirname(file), dir) }
+}
+
+fn length_first(s: Str) -> Str {
+    let n = s.len()
+    bytes([n % 256, n / 256 % 256, n / 65536 % 256, n / 16777216 % 256]).to_str() + s
+}
+
+// The inputs saved in `dir`, by path.
+fn saved_inputs(cx: Ctx, dir: Str) -> List[(Str, Str)] {
+    let at = |p: Str| cx.place.locate(p)
+    if !cx.fs.is_dir(at(dir)) {
+        return []
+    }
+    let names = (cx.fs.list(at(dir)) ?? []).sort().filter(|n| !n.starts_with(".") && !cx.fs.is_dir(at(paths.concat(dir, n))))
+    let mut out: List[(Str, Str)] = []
+    for n in names {
+        match cx.fs.read(at(paths.concat(dir, n))) {
+            Ok(text) => out.push((paths.concat(dir, n), text)),
+            Err(e) => cx.err.print("limen: cannot read {paths.concat(dir, n)}: {e}"),
+        }
+    }
+    out
+}
+
+// A directory for one fuzz test's processes, with its saved inputs in it.
+fn fuzz_scratch(cx: Ctx, root: Root, saved: List[(Str, Str)]) -> Str {
+    let dir = scratch(cx, root.env, root.rand, "limen-fuzz-")
+    let seeds = saved.map(|s| length_first(s.0) + length_first(s.1)).join("")
+    let _ = cx.fs.write(cx.place.locate(paths.concat(dir, "seeds")), seeds)
+    dir
+}
+
+// What worker `k` left in `dir`: its state (1: an input was being tried;
+// 2: it says that one fails), how many inputs it tried and kept, and the
+// input.
+fn fuzz_state(cx: Ctx, dir: Str, k: Int) -> (Int, Int, Int, Str) {
+    let at = cx.place.locate(paths.concat(dir, "at-{k}"))
+    match cx.fs.read_at(at, 0, 48) {
+        Ok(b) if b.len() == 48 => {
+            let input = match cx.fs.read_at(at, 48, b.i64_le(32)) {
+                Ok(d) if b.i64_le(0) != 0 => d.to_str(),
+                _ => "",
+            }
+            (b.i64_le(0), b.i64_le(8), b.i64_le(16), input)
+        },
+        _ => (0, 0, 0, ""),
+    }
+}
+
+// A fuzz test as a test: its own inputs, the saved ones and a property
+// test's.
+fn run_fuzz_test(cx: Ctx, root: Root, o: TestOpts, file: Str, exe: Str, t: Listed, mut ran: Map[Str, Bool]) -> Result[(), (Str, Str)] {
+    let saved = saved_inputs(cx, fuzz_dir(file, t.name))
+    let dir = fuzz_scratch(cx, root, saved)
+    let (code, text) = run_binary(cx, root, exe, ["fuzz", "{t.index}", dir, "0", "0", "0", ""], t.takes_fs, o, mut ran)
+    let (state, _, _, input) = fuzz_state(cx, dir, 0)
+    remove_tree(cx.fs, cx.place.locate(dir))
+    if code == 0 {
+        return Ok(())
+    }
+    let (m, at) = failure(text)
+    if state != 1 {
+        return Err((m, at))
+    }
+    // an input that ended the process, which could not say so itself
+    let which = match saved.find(|s| s.1 == input) {
+        Some(s) => " saved in {s.0}",
+        None => if input.len() > 200 { "" } else { " " + diag.jstr(input) },
+    }
+    Err(("{m} (with the input{which})", at))
+}
+
+// How many cores: LIMEN_JOBS, or what the system says.
+fn cores(root: Root) -> Int {
+    let given = (root.env.get("LIMEN_JOBS") ?? "").parse_int() ?? 0
+    if given > 0 {
+        return given
+    }
+    let said = match root.exec.run("getconf", ["_NPROCESSORS_ONLN"]) {
+        Ok(r) if r.code == 0 => r.stdout.parse_int() ?? 1,
+        _ => 1,
+    }
+    said.max(1).min(64)
+}
+
+// The file the build cache keeps the test's corpus in, or "" without one.
+fn corpus_file(cx: Ctx, root: Root, file: Str, name: Str) -> Str {
+    let n = native.setting(root.env, cx.place)
+    match n.reached_cache(cx.fs) {
+        Some(d) => {
+            let dir = paths.concat(d, "fuzz")
+            if n.make_dirs(cx.fs, n.in_fs(dir)) {
+                let key = hash.md5_hex((cx.place.absolute(cx.place.locate(file)) + "\0" + name).to_bytes())
+                cx.place.absolute(n.in_fs(paths.concat(dir, key)))
+            } else { "" }
+        },
+        None => "",
+    }
+}
+
+// `--fuzz` for one test, for `budget` nanoseconds with a worker on each
+// core, or, for an exact count of inputs, `fixed` of them with one, so that
+// `--seed` repeats it.
+fn fuzz_one(cx: Ctx, root: Root, o: TestOpts, file: Str, exe: Str, t: Listed, budget: Int, fixed: Int) -> Fuzzed {
+    let clock = root.clock
+    let start = clock.now_ms()
+    let home = fuzz_dir(file, t.name)
+    let dir = fuzz_scratch(cx, root, saved_inputs(cx, home))
+    let corpus = corpus_file(cx, root, file, t.name)
+    let workers = if fixed > 0 { 1 } else { cores(root) }
+    let seed = if o.seeded { o.seed } else { root.rand.int(0, 1 << 40) }
+    let running = atomic(workers)
+    let shown = |st: List[(Int, Int, Int, Str)]| (st.fold(0, |n, s| n + s.1), st.fold(0, |n, s| n + s.2))
+    let states = || {
+        let mut st: List[(Int, Int, Int, Str)] = []
+        for k in 0..<workers {
+            st.push(fuzz_state(cx, dir, k))
+        }
+        st
+    }
+    let ends = group g {
+        for k in 0..<workers {
+            g.go(|| {
+                let mut none: Map[Str, Bool] = map()
+                let r = run_binary(cx, root, exe, ["fuzz", "{t.index}", dir, "{k}", "{budget}", "{fixed}", corpus], t.takes_fs, { o with seed: seed + k }, mut none)
+                if r.0 != 0 {
+                    // one that ended on its own cannot tell the others
+                    let _ = cx.fs.append(cx.place.locate(paths.concat(dir, "stop")), "x")
+                }
+                let _ = running.add(-1)
+                r
+            })
+        }
+        g.go(|| {
+            // how it goes, every three seconds
+            let mut said = start
+            while running.get() > 0 {
+                clock.sleep(50)
+                let now = clock.now_ms()
+                if now - said >= 3000 && !o.json {
+                    said = now
+                    let (inputs, kept) = shown(states())
+                    cx.err.print("fuzz  {t.name}: {(now - start) / 1000}s, {inputs} inputs ({per_second(inputs, now - start)}/s), {kept} new")
+                }
+            }
+            (0, "")
+        })
+    }
+    let ms = clock.now_ms() - start
+    let st = states()
+    let (inputs, kept) = shown(st)
+    remove_tree(cx.fs, cx.place.locate(dir))
+    // a failure made as small as it gets, before one that ended a process
+    let failed = ends.with_index().filter(|e| e.0 < workers && e.1.0 != 0).sort_by(|e| 0 - st[e.0].0)
+    if failed.is_empty() {
+        return Fuzzed { name: t.name, result: Ok(FuzzResult { inputs, ms, kept }), saved: "" }
+    }
+    let (k, (_, text)) = failed[0]
+    let (state, _, _, input) = st[k]
+    let (m, at) = failure(text)
+    let result = Err((if state == 1 { "fuzz test failed: {m}" } else { m }, at))
+    if state == 0 {
+        return Fuzzed { name: t.name, result, saved: "" }
+    }
+    let path = paths.concat(home, hash.md5_hex(input.to_bytes()).slice(0, 16))
+    let n = native.setting(root.env, cx.place)
+    let wrote = n.make_dirs(cx.fs, cx.place.locate(home)) && cx.fs.write(cx.place.locate(path), input).is_ok()
+    if !wrote {
+        cx.err.print("limen: cannot write {path}")
+    }
+    Fuzzed { name: t.name, result, saved: if wrote { path } else { "" } }
+}
+
+fn per_second(n: Int, ms: Int) -> Int {
+    n * 1000 / ms.max(1)
+}
+
+fn say_fuzzed(out: Stdout, fuzzed: List[(Str, Fuzzed)]) {
+    let name = |f: (Str, Fuzzed)| if f.0 == "" { f.1.name } else { f.0 + ": " + f.1.name }
+    let width = fuzzed.fold(0, |w, f| w.max(name(f).len()))
+    for f in fuzzed {
+        match f.1.result {
+            Ok(r) => out.write("fuzz  {name(f)}{spaces(width - name(f).len())} {pad_left("{r.inputs}", 12)} inputs {pad_left("{per_second(r.inputs, r.ms)}", 9)}/s {pad_left("{r.kept}", 6)} new ({fmt_ms(r.ms)})\n"),
+            Err(e) => {
+                say_fail(out, name(f), e)
+                if f.1.saved != "" {
+                    out.write("      saved in {f.1.saved}: `limen test` tries it from now on\n")
+                }
+            },
+        }
+    }
+}
+
+// ", 2 fuzzed" after the count of tests.
+fn fuzzed_note(n: Int) -> Str {
+    if n == 0 { "" } else { ", {n} fuzzed" }
+}
+
+// `"fuzz": [...]` of the JSON report, with --fuzz.
+fn fuzz_field(o: TestOpts, fuzzed: List[(Str, Fuzzed)]) -> Str {
+    if o.fuzz.is_none() {
+        return ""
+    }
+    let one = |f: (Str, Fuzzed)| "\{" + file_field(f.0) + "\"name\":{diag.jstr(f.1.name)}" + (match f.1.result {
+        Ok(r) => ",\"ok\":true,\"inputs\":{r.inputs},\"new\":{r.kept},\"seconds\":{r.ms.to_float() / 1000.0}",
+        Err(e) => fail_json(e),
+    }) + (if f.1.saved == "" { "" } else { ",\"saved\":{diag.jstr(f.1.saved)}" }) + "}"
+    ",\"fuzz\":[{fuzzed.map(one).join(",")}]"
+}
+
 // Run the tests `b` lists, and with --bench its benchmarks, each in a
 // process of its own: each test's name, result and milliseconds, and each
-// benchmark's name and result.
-fn run_listed(cx: Ctx, root: Root, o: TestOpts, b: Built, mut ran: Map[Str, Bool]) -> (List[(Str, Result[(), (Str, Str)], Int)], List[(Str, Result[BenchResult, (Str, Str)])]) {
+// benchmark's name and result. With --fuzz, then fuzz each fuzz test that
+// passed as a test.
+fn run_listed(cx: Ctx, root: Root, o: TestOpts, file: Str, b: Built, mut ran: Map[Str, Bool]) -> (List[(Str, Result[(), (Str, Str)], Int)], List[(Str, Result[BenchResult, (Str, Str)])], List[Fuzzed]) {
     let clock = root.clock
     let mut tests: List[(Str, Result[(), (Str, Str)], Int)] = []
     for t in b.listed.filter(|t| !t.bench) {
         let t0 = clock.now_ms()
-        let (code, text) = run_binary(cx, root, b.path, ["{t.index}"], t.takes_fs, o, mut ran)
-        let ms = clock.now_ms() - t0
-        tests.push((t.name, if code == 0 { Ok(()) } else { Err(failure(text)) }, ms))
+        let r = if t.fuzz {
+            run_fuzz_test(cx, root, o, file, b.path, t, mut ran)
+        } else {
+            let (code, text) = run_binary(cx, root, b.path, ["{t.index}"], t.takes_fs, o, mut ran)
+            if code == 0 { Ok(()) } else { Err(failure(text)) }
+        }
+        tests.push((t.name, r, clock.now_ms() - t0))
+    }
+    let mut fuzzed: List[Fuzzed] = []
+    match o.fuzz {
+        Some((budget, fixed)) => {
+            for t in b.listed.filter(|t| t.fuzz) {
+                if tests.any(|r| r.0 == t.name && r.1.is_ok()) {
+                    fuzzed.push(fuzz_one(cx, root, o, file, b.path, t, budget, fixed))
+                }
+            }
+        },
+        None => {},
     }
     let mut benches: List[(Str, Result[BenchResult, (Str, Str)])] = []
     let (budget, fixed) = o.bench ?? (0, 0)
@@ -3153,7 +3446,7 @@ fn run_listed(cx: Ctx, root: Root, o: TestOpts, b: Built, mut ran: Map[Str, Bool
             }))
         }
     }
-    (tests, benches)
+    (tests, benches, fuzzed)
 }
 
 // Run the test binary `exe` with `args` (plus an fs grant to a fresh

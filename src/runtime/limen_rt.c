@@ -685,8 +685,8 @@ W_RT WStr *Str_replace(WStr *s, WStr *a, WStr *b) {
   L_Str_drop(parts);
   return r;
 }
-W_RT bool Str_starts(WStr *s, WStr *p) { return p->len <= s->len && memcmp(s->data, p->data, (size_t)p->len) == 0; }
-W_RT bool Str_ends(WStr *s, WStr *p) { return p->len <= s->len && memcmp(s->data + s->len - p->len, p->data, (size_t)p->len) == 0; }
+W_RT bool Str_starts(WStr *s, WStr *p) { w_fuzz_text(s, p); return p->len <= s->len && memcmp(s->data, p->data, (size_t)p->len) == 0; }
+W_RT bool Str_ends(WStr *s, WStr *p) { w_fuzz_text(s, p); return p->len <= s->len && memcmp(s->data + s->len - p->len, p->data, (size_t)p->len) == 0; }
 W_RT bool Str_parse_int(WStr *s, int64_t *out) { return lc_parse_int(s->data, (size_t)s->len, out); }
 
 /* Byte offsets, clamped to the string. */
@@ -5128,6 +5128,272 @@ W_RT WStr *w_runtime_stats(void) {
   v[9] = w_start_ms;
   return Str_from((const char *)v, sizeof v);
 }
+/* ---------- fuzz tests ----------
+   What std's `prop.fuzz` asks of the runner, through `limen_fuzz` and
+   `limen_fuzz_bytes`. The runner (selfhost/limen.lmn, `fuzz_args`) starts a
+   fuzz test as `PROGRAM fuzz N DIR WORKER NS EXECS CORPUS`, and w_fuzz_start
+   opens its files before the sandbox closes everything else:
+     DIR/seeds         the inputs saved beside the program: a name, then the
+                       input, each a 4-byte length (little-endian) and bytes
+     DIR/at-WORKER     a shared page the runner reads when the process has
+                       ended, however it did: six int64s (see WFuzzAt), then
+                       the input under test
+     DIR/stop          a byte, not 0 once a worker has failed; the runner
+                       makes the file longer when one ended without saying so
+     CORPUS            what earlier runs kept, inputs as in `seeds` without
+                       names; what this one keeps is added as it is found
+   NS and EXECS are how long to go on (0: only the test). Started any other
+   way, a test finds no files and does not fuzz.
+   Which code an input ran: the C compiler, with -fsanitize-coverage, calls
+   __sanitizer_cov_trace_pc in every block of the program's C (the runtime
+   is not compiled with it). A block counts as new the first time an input
+   runs it, and each time one runs it many more times than any before. */
+#ifndef LIMEN_WASM
+enum { W_FUZZ_MOST = 1 << 20, W_FUZZ_HANG = 10 };
+typedef struct {
+  int64_t state;    /* 1: an input is being tried; 2: it failed, and is as small as it gets */
+  int64_t execs, kept, total, len, ms;
+  char data[W_FUZZ_MOST];
+} WFuzzAt;
+typedef struct { char *p; int64_t n; int64_t *at; } WFuzzPack;
+static WFuzzAt *w_fuzz_at;
+static volatile char *w_fuzz_stop;
+static WFuzzPack w_fuzz_seeds, w_fuzz_kept;
+static int w_fuzz_fd = -1, w_fuzz_stop_fd = -1, w_fuzz_first;
+static int64_t w_fuzz_t0, w_fuzz_ns, w_fuzz_most, w_fuzz_fresh;
+static int64_t w_fuzz_now(void) {   /* the real clock: a test may run on virtual time */
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+static int w_fuzz_open(const char *dir, const char *name, const char *more, int flags) {
+  char path[4096];
+  if (snprintf(path, sizeof path, "%s/%s%s", dir, name, more) >= (int)sizeof path) return -1;
+  return open(path, flags | O_CLOEXEC, 0600);
+}
+static void w_fuzz_read(int fd, WFuzzPack *k) {
+  struct stat st;
+  if (fd < 0 || fstat(fd, &st) != 0 || st.st_size <= 0) return;
+  k->p = (char *)w_raw((size_t)st.st_size);
+  int64_t have = 0;
+  while (have < (int64_t)st.st_size) {
+    ssize_t r = pread(fd, k->p + have, (size_t)((int64_t)st.st_size - have), (off_t)have);
+    if (r <= 0) break;
+    have += r;
+  }
+  int64_t room = 0;
+  /* one cut short, by a run that was stopped, ends it */
+  for (int64_t at = 0; at + 4 <= have;) {
+    uint32_t n; memcpy(&n, k->p + at, 4);
+    if ((int64_t)n > have - at - 4) break;
+    if (k->n == room) { room = room ? 2 * room : 64; k->at = (int64_t *)w_realloc(k->at, sizeof(int64_t) * (size_t)room); }
+    k->at[k->n++] = at;
+    at += 4 + (int64_t)n;
+  }
+}
+static void *w_fuzz_map(int fd, size_t n) {
+  struct stat st;
+  if (fd < 0 || fstat(fd, &st) != 0 || (st.st_size < (off_t)n && ftruncate(fd, (off_t)n) != 0)) return NULL;
+  void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  return p == MAP_FAILED ? NULL : p;
+}
+/* every second: how far it is, for the runner; and, without --fuzz too, one input that takes
+   W_FUZZ_HANG of them ends the process as a failure */
+static void w_fuzz_tick(int sig) {
+  (void)sig;
+  static int64_t last = -1;
+  static int same;
+  w_fuzz_at->ms = (w_fuzz_now() - w_fuzz_t0) / 1000000;
+  int64_t now = __atomic_load_n(&w_fuzz_at->execs, __ATOMIC_RELAXED);
+  same = __atomic_load_n(&w_fuzz_at->state, __ATOMIC_RELAXED) == 1 && now == last ? same + 1 : 0;
+  last = now;
+  struct stat st;
+  if (fstat(w_fuzz_stop_fd, &st) == 0 && st.st_size > 1) *w_fuzz_stop = 1;
+  if (same >= W_FUZZ_HANG) {
+    const char *m = "panic: the test did not finish in 10 seconds\n";
+    ssize_t k = write(2, m, strlen(m)); (void)k;
+    _exit(1);
+  }
+}
+W_RT void w_fuzz_start(const char *dir, const char *worker, int64_t ns, int64_t execs, const char *corpus) {
+  int fd = w_fuzz_open(dir, "seeds", "", O_RDONLY);
+  w_fuzz_read(fd, &w_fuzz_seeds);
+  if (fd >= 0) close(fd);
+  w_fuzz_at = (WFuzzAt *)w_fuzz_map(w_fuzz_open(dir, "at-", worker, O_RDWR | O_CREAT), sizeof(WFuzzAt));
+  w_fuzz_stop_fd = w_fuzz_open(dir, "stop", "", O_RDWR | O_CREAT);
+  w_fuzz_stop = (volatile char *)w_fuzz_map(w_fuzz_stop_fd, 1);
+  w_fuzz_t0 = w_fuzz_now();
+  w_fuzz_first = strcmp(worker, "0") == 0;
+  if (!w_fuzz_at || !w_fuzz_stop) return;
+  struct sigaction sa; memset(&sa, 0, sizeof sa);
+  sa.sa_handler = w_fuzz_tick; sa.sa_flags = SA_RESTART;
+  sigemptyset(&sa.sa_mask);
+  sigaction(SIGALRM, &sa, NULL);
+  struct itimerval t; memset(&t, 0, sizeof t);
+  t.it_interval.tv_sec = 1; t.it_value.tv_sec = 1;
+  setitimer(ITIMER_REAL, &t, NULL);
+  if (ns <= 0 && execs <= 0) return;
+  w_fuzz_ns = ns; w_fuzz_most = execs;
+  if (*corpus) {
+    w_fuzz_fd = open(corpus, O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    w_fuzz_read(w_fuzz_fd, &w_fuzz_kept);
+  }
+}
+#ifdef LIMEN_FUZZ
+/* how often each block ran for this input, which ran at all, and the counts
+   (by powers of two) seen for any input so far */
+enum { W_FUZZ_BLOCKS = 1 << 16, W_FUZZ_INTS = 256, W_FUZZ_TEXTS = 64, W_FUZZ_TEXT = 64 };
+static uint8_t w_fuzz_ran[W_FUZZ_BLOCKS], w_fuzz_seen[W_FUZZ_BLOCKS];
+static uint32_t w_fuzz_hit[W_FUZZ_BLOCKS], w_fuzz_nhit;
+static int64_t w_fuzz_ints[W_FUZZ_INTS][2];
+static struct { uint8_t la, lb; char d[2 * W_FUZZ_TEXT]; } w_fuzz_texts[W_FUZZ_TEXTS];
+static uint32_t w_fuzz_ntext;
+static int w_fuzz_on;   /* the body is running */
+/* where a block is, the same in every run of the program */
+static inline uint32_t w_fuzz_place(void *pc) {
+  uint64_t x = (uint64_t)((intptr_t)pc - (intptr_t)&w_fuzz_start) * 0x9E3779B97F4A7C15ULL;
+  return (uint32_t)(x >> 48);
+}
+void __sanitizer_cov_trace_pc(void) {
+  if (!w_fuzz_on) return;
+  uint32_t i = w_fuzz_place(__builtin_return_address(0));
+  uint8_t c = __atomic_load_n(&w_fuzz_ran[i], __ATOMIC_RELAXED);
+  if (c == 0) {
+    uint32_t k = __atomic_fetch_add(&w_fuzz_nhit, 1, __ATOMIC_RELAXED);
+    if (k < W_FUZZ_BLOCKS) w_fuzz_hit[k] = i;
+  }
+  if (c < 255) __atomic_store_n(&w_fuzz_ran[i], (uint8_t)(c + 1), __ATOMIC_RELAXED);
+}
+static inline void w_fuzz_int(void *pc, int64_t a, int64_t b) {
+  if (a == b || !w_fuzz_on) return;
+  uint32_t i = w_fuzz_place(pc) % W_FUZZ_INTS;
+  __atomic_store_n(&w_fuzz_ints[i][0], a, __ATOMIC_RELAXED);
+  __atomic_store_n(&w_fuzz_ints[i][1], b, __ATOMIC_RELAXED);
+}
+#define W_FUZZ_CMP(name, type) \
+  void __sanitizer_cov_trace_cmp##name(type a, type b) { w_fuzz_int(__builtin_return_address(0), (int64_t)a, (int64_t)b); } \
+  void __sanitizer_cov_trace_const_cmp##name(type a, type b) { w_fuzz_int(__builtin_return_address(0), (int64_t)a, (int64_t)b); }
+W_FUZZ_CMP(1, uint8_t)
+W_FUZZ_CMP(2, uint16_t)
+W_FUZZ_CMP(4, int32_t)
+W_FUZZ_CMP(8, int64_t)
+void __sanitizer_cov_trace_cmpf(float a, float b) { (void)a; (void)b; }
+void __sanitizer_cov_trace_cmpd(double a, double b) { (void)a; (void)b; }
+void __sanitizer_cov_trace_switch(uint64_t v, uint64_t *cases) {
+  if (w_fuzz_on && cases[0] > 0) w_fuzz_int(__builtin_return_address(0), (int64_t)v, (int64_t)cases[2 + (uint64_t)w_fuzz_at->execs % cases[0]]);
+}
+void w_fuzz_text(WStr *a, WStr *b) {
+  if (!w_fuzz_on || a->len == 0 || b->len == 0 || b->len > W_FUZZ_TEXT) return;
+  /* of a long text, as much as the other has */
+  int64_t la = a->len <= W_FUZZ_TEXT ? a->len : b->len;
+  if (la == b->len && memcmp(a->data, b->data, (size_t)la) == 0) return;
+  uint32_t k = __atomic_fetch_add(&w_fuzz_ntext, 1, __ATOMIC_RELAXED) % W_FUZZ_TEXTS;
+  w_fuzz_texts[k].la = (uint8_t)la; w_fuzz_texts[k].lb = (uint8_t)b->len;
+  memcpy(w_fuzz_texts[k].d, a->data, (size_t)la);
+  memcpy(w_fuzz_texts[k].d + W_FUZZ_TEXT, b->data, (size_t)b->len);
+}
+static void w_fuzz_measure(void) {
+  uint32_t n = w_fuzz_nhit < W_FUZZ_BLOCKS ? w_fuzz_nhit : W_FUZZ_BLOCKS;
+  for (uint32_t k = 0; k < n; k++) {
+    uint32_t i = w_fuzz_hit[k];
+    uint8_t c = w_fuzz_ran[i];
+    if (c == 0) continue;   /* listed twice, by two threads */
+    w_fuzz_ran[i] = 0;
+    uint8_t size = c >= 128 ? 128 : c >= 32 ? 64 : c >= 16 ? 32 : c >= 8 ? 16 : c >= 4 ? 8 : c == 3 ? 4 : c;
+    if (w_fuzz_seen[i] & size) continue;
+    w_fuzz_seen[i] |= size;
+    w_fuzz_fresh++;
+  }
+  w_fuzz_nhit = 0;
+}
+#endif
+static void w_fuzz_input(WStr *b) {
+  int64_t n = b->len < W_FUZZ_MOST ? b->len : W_FUZZ_MOST;
+  memcpy(w_fuzz_at->data, b->data, (size_t)n);
+  w_fuzz_at->len = n;
+}
+/* What prop.lmn asks, by number. */
+W_RT int64_t w_fuzz(int64_t what, WStr *b) {
+  switch (what) {
+    case 0: return w_fuzz_ns > 0 || w_fuzz_most > 0;
+    case 1:   /* go on? */
+      if (*w_fuzz_stop) return 0;
+      if (w_fuzz_most > 0) return w_fuzz_at->execs < w_fuzz_most;
+      return w_fuzz_now() - w_fuzz_t0 < w_fuzz_ns;
+    case 2:   /* this input next */
+      if (!w_fuzz_at) return 0;
+      w_fuzz_input(b);
+      w_fuzz_fresh = 0;
+      __atomic_store_n(&w_fuzz_at->state, 1, __ATOMIC_RELEASE);
+#ifdef LIMEN_FUZZ
+      w_fuzz_on = 1;
+#endif
+      return 0;
+    case 3:   /* it is done */
+      if (!w_fuzz_at) return 0;
+#ifdef LIMEN_FUZZ
+      w_fuzz_on = 0;
+      w_fuzz_measure();
+#endif
+      w_fuzz_at->execs++;
+      __atomic_store_n(&w_fuzz_at->state, 0, __ATOMIC_RELEASE);
+      return 0;
+    case 4: return w_fuzz_seeds.n / 2;
+    case 5: return w_fuzz_kept.n;
+    case 6: return w_fuzz_fresh;   /* how much the last input ran for the first time */
+    case 7:   /* start the corpus again: one worker does */
+      return w_fuzz_first && w_fuzz_fd >= 0 && ftruncate(w_fuzz_fd, 0) == 0;
+    case 8: {   /* keep this input: one write, so that workers do not mix theirs */
+      w_fuzz_at->kept++;
+      if (w_fuzz_fd < 0) return 0;
+      char *p = (char *)w_raw((size_t)b->len + 4);
+      uint32_t n = (uint32_t)b->len;
+      memcpy(p, &n, 4); memcpy(p + 4, b->data, (size_t)b->len);
+      ssize_t k = write(w_fuzz_fd, p, (size_t)b->len + 4); (void)k;
+      free(p);
+      return 0;
+    }
+    case 9: return w_fuzz_at->execs;
+    case 10: return (w_fuzz_now() - w_fuzz_t0) / 1000000;
+    case 11:   /* this input fails */
+      w_fuzz_input(b);
+      w_fuzz_at->state = 2;
+      *w_fuzz_stop = 1;
+      return 0;
+  }
+  return 0;
+}
+static WStr *w_fuzz_item(WFuzzPack *k, int64_t i) {
+  if (i < 0 || i >= k->n) return Str_new(0);
+  uint32_t n; memcpy(&n, k->p + k->at[i], 4);
+  return Str_from(k->p + k->at[i] + 4, (int64_t)n);
+}
+W_RT WStr *w_fuzz_bytes(int64_t what, int64_t i) {
+  if (what == 0) return w_fuzz_item(&w_fuzz_seeds, i);
+  if (what == 1) return w_fuzz_item(&w_fuzz_kept, i);
+#ifdef LIMEN_FUZZ
+  if (what == 2) {   /* two integers the body compared */
+    int64_t *p = w_fuzz_ints[(uint64_t)i % W_FUZZ_INTS];
+    return p[0] == p[1] ? Str_new(0) : Str_from((const char *)p, 16);
+  }
+  if (what == 3) {   /* two texts: the first's length, and both */
+    int k = (int)((uint64_t)i % W_FUZZ_TEXTS);
+    int la = w_fuzz_texts[k].la, lb = w_fuzz_texts[k].lb;
+    if (la == 0) return Str_new(0);
+    char d[1 + 2 * W_FUZZ_TEXT];
+    d[0] = (char)la;
+    memcpy(d + 1, w_fuzz_texts[k].d, (size_t)la);
+    memcpy(d + 1 + la, w_fuzz_texts[k].d + W_FUZZ_TEXT, (size_t)lb);
+    return Str_from(d, 1 + la + lb);
+  }
+#endif
+  return Str_new(0);
+}
+#else
+W_RT void w_fuzz_start(const char *dir, const char *worker, int64_t ns, int64_t execs, const char *corpus) { (void)dir; (void)worker; (void)ns; (void)execs; (void)corpus; }
+W_RT int64_t w_fuzz(int64_t what, WStr *b) { (void)what; (void)b; return 0; }
+W_RT WStr *w_fuzz_bytes(int64_t what, int64_t i) { (void)what; (void)i; return Str_new(0); }
+#endif
 W_RT WAtomic *w_atomic_new(int64_t v) {
   WAtomic *a = (WAtomic *)w_alloc_k(sizeof(WAtomic), WK_PLAIN);
   a->rc = 1;

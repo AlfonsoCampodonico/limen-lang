@@ -766,8 +766,14 @@ of it breaks code, so it can land in a 1.x.
   built.
 - Fuzzing in `limen test`: a `fuzz` item beside `test` and `bench`,
   whose inputs the runner makes and mutates, keeping a corpus of what
-  found new paths, as Go's `go test -fuzz` does. The fuzzers in `fuzz/`
-  are programs of their own today. It builds on the property tests above.
+  found new paths, as Go's `go test -fuzz` does. It builds on the
+  property tests above. Done: `fuzz "parse" for all (s: Str) from ["a=1"]
+  { ... }` runs as a property test under `limen test`, and `limen test
+  --fuzz [--fuzz-time 1m]` then changes inputs guided by the branches they
+  run and the values the program compares, on every core. It shrinks a
+  failing input and saves it in `testdata/fuzz`, where `limen test` tries
+  it again. `fuzz/readers.lmn` is written this way; the other fuzzers in
+  `fuzz/` are still programs of their own.
 - Code from a schema: a command that writes typed Limen structs from a
   CustomResourceDefinition or an OpenAPI description, as the `k8s`
   package was generated from Kubernetes's. An operator's own resources

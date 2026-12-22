@@ -2268,7 +2268,7 @@ fn refine_bound(p: Parser) -> Parsed[Option[Int]] {
 fn parse_item(p: Parser, number: Int) -> Parsed[ast.Item] {
     let t = p.tok()
     match (t.kind, p.next_kind()) {
-        (Ident(kind), StrLit(_)) if kind == "test" || kind == "bench" => {
+        (Ident(kind), StrLit(_)) if kind == "test" || kind == "bench" || kind == "fuzz" => {
             let (d, p) = parse_test(p, kind, number)?
             Ok((IFn(d), p))
         },
@@ -2309,6 +2309,10 @@ fn parse_test(p: Parser, kind: Str, number: Int) -> Parsed[ast.FnDecl] {
     // a property test: `for all (xs: List[Int], n: Int)`, inputs the runner makes up
     let is_forall = p.is_kw("for") && is_ident(p.next_kind(), "all") && is_symbol(p.kind_at(p.pos + 2), "(")
     let (forall, p) = if is_forall { parse_forall(p, kind)? } else { ([], p) }
+    if kind == "fuzz" && !is_forall {
+        return Err(error("E0003", p.span(), "a fuzz test names the inputs the runner makes up, as in `fuzz \"{name}\" for all (s: Str) \{ ... }`"))
+    }
+    let (fuzz, p) = if kind == "fuzz" { parse_seeds(p, forall)? } else { (None, p) }
     let (table, p) = if kind == "test" && forall.is_empty() && p.is_kw("for") { parse_table(p)? } else { (None, p) }
     let (body, p) = parse_block(p)?
     let d = ast.FnDecl {
@@ -2320,6 +2324,7 @@ fn parse_test(p: Parser, kind: Str, number: Int) -> Parsed[ast.FnDecl] {
         body,
         test: Some(name),
         bench: kind == "bench",
+        fuzz,
         virtual: params.any(|x| x.virtual),
         table,
         forall,
@@ -2369,6 +2374,32 @@ fn parse_forall(p: Parser, kind: Str) -> Parsed[List[ast.Param]] {
         return Err(error("E0003", start, "a property test names at least one input, as in `for all (xs: List[Int])`"))
     }
     Ok((inputs, p))
+}
+
+// What a fuzz test starts from: `from ["{}", "[1]"]`, values of its input,
+// written in place, with several inputs a tuple each. `from` is a name
+// everywhere else. None written is an empty list.
+fn parse_seeds(p: Parser, inputs: List[ast.Param]) -> Parsed[Option[ast.Expr]] {
+    if !p.is_word("from") {
+        return Ok((Some(ast.Expr { desc: EList([]), span: p.span(), id: 0 }), p))
+    }
+    let (seeds, p) = parse_expr_ns(p.skip())?
+    match seeds.desc {
+        EList(xs) => {
+            let n = inputs.len()
+            for x in xs {
+                let fits = n == 1 || (match x.desc {
+                    EStruct(name, ..) => name == ast.tuple_name(n),
+                    _ => false,
+                })
+                if !fits {
+                    return Err(error("E0003", x.span, "a starting input here is a tuple of {n}, one part for each of {inputs.map(|i| "`{i.name}`").join(", ")}"))
+                }
+            }
+            Ok((Some(seeds), p))
+        },
+        _ => Err(error("E0003", seeds.span, "a fuzz test lists the inputs it starts from in place, as in `from [\"\", \"a b\"]`")),
+    }
 }
 
 fn forall_input(p: Parser) -> Parsed[ast.Param] {
@@ -2442,6 +2473,7 @@ fn parse_fn(p: Parser) -> Parsed[ast.Item] {
         body,
         test: None,
         bench: false,
+        fuzz: None,
         virtual: false,
         table: None,
         forall: [],
@@ -2804,6 +2836,7 @@ fn foreign_fn(p: Parser, lib: Str, public: Bool, blocking: Bool) -> Parsed[ast.I
         body: ast.Block { stmts: [], tail: None, span: { name.span with hi } },
         test: None,
         bench: false,
+        fuzz: None,
         virtual: false,
         table: None,
         forall: [],

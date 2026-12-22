@@ -26,7 +26,7 @@ isep    ::= ws "," ws | sp "\n" ws
 stsep   ::= sp (";" | "\n") ws
 
 # ---------- items ----------
-top      ::= use | plat (dep asep)? ("pub" sp1)? (fn | struct | enum | interface | alias) | plat (der asep (dep asep)? | dep asep der asep) ("pub" sp1)? (struct | enum) | plat (conv asep (dep asep)? | dep asep conv asep) ("pub" sp1)? convfn | plat (xport asep (dep asep)? | dep asep xport asep) ("pub" sp1)? convfn | plat (const asep (dep asep)? | dep asep const asep) ("pub" sp1)? constfn | plat (const asep xport asep | xport asep const asep) (dep asep)? ("pub" sp1)? constfn | plat (test | bench | foreign)
+top      ::= use | plat (dep asep)? ("pub" sp1)? (fn | struct | enum | interface | alias) | plat (der asep (dep asep)? | dep asep der asep) ("pub" sp1)? (struct | enum) | plat (conv asep (dep asep)? | dep asep conv asep) ("pub" sp1)? convfn | plat (xport asep (dep asep)? | dep asep xport asep) ("pub" sp1)? convfn | plat (const asep (dep asep)? | dep asep const asep) ("pub" sp1)? constfn | plat (const asep xport asep | xport asep const asep) (dep asep)? ("pub" sp1)? constfn | plat (test | fuzz | bench | foreign)
 use      ::= "use" sp1 ident ("/" ident)* (sp1 "as" sp1 ident)?
 # another name for a type: `type Pair[T] = (T, T)`
 alias    ::= "type" sp1 ident sp generics? sp "=" sp type (sp "where" sp1 refine)?
@@ -38,7 +38,10 @@ imethod  ::= "fn" sp1 ident sp "(" ws ("mut" sp1)? "self" (isep mparam)* (ws ","
 # a parameter that may be `mut`, in an interface method or a foreign function
 # (after `...` too, which the checker refuses, E0330)
 mparam   ::= ("mut" sp1)? param
-test     ::= "test" sp1 plainstr sp tparams? ("for" sp1 (ident sp1 | upat sp) "in" sp1 "[" ws args ws "]" sp)? block
+test     ::= "test" sp1 plainstr sp tparams? ("for" sp1 (ident sp1 | upat sp) "in" sp1 "[" ws args ws "]" sp | forall)? block
+# a property test: `for all (xs: List[Int])`, inputs the runner makes up; a fuzz test may say what it starts from
+forall   ::= "for" sp1 "all" sp "(" ws param (isep param)* (ws ",")? ws ")" sp
+fuzz     ::= "fuzz" sp1 plainstr sp tparams? forall ("from" sp "[" ws (args ws)? "]" sp)? block
 bench    ::= "bench" sp1 plainstr sp tparams? block
 tparams  ::= "(" ws (tparam (isep tparam)* (ws ",")?)? ws ")" sp
 # `clock: virtual Clock`: a clock on virtual time

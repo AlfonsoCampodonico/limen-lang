@@ -75,7 +75,7 @@ pub fn calls(fs: Fs, place: disk.Place, file: Str, roots: Option[List[Str]], tex
     // and only the functions that say it are walked
     let says = |sp: ast.Span| text.slice(sp.lo, sp.hi).contains("embed")
     let some = items.filter(|i| match i {
-        IFn(d) => says(d.body.span) || (d.table.map(|t| says(t.cases.span)) ?? false),
+        IFn(d) => says(d.body.span) || (d.table.map(|t| says(t.cases.span)) ?? false) || (d.fuzz.map(|e| says(e.span)) ?? false),
         _ => false,
     })
     for e in some.flat_map(walk.item) {

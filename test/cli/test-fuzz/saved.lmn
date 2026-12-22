@@ -1,0 +1,11 @@
+fuzz "two inputs" for all (n: Int, s: Str) {
+    assert(n != 123456789 || s != "é\n")
+}
+
+fuzz "raw" for all (b: Bytes) {
+    assert(b.len() != 5 || b[0] != 255)
+}
+
+fuzz "stale" for all (n: Int) {
+    let _ = n
+}

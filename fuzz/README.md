@@ -12,8 +12,10 @@ The runtime's readers, written in Limen:
 - `regexes.lmn` compiles mutated patterns and searches random text with them. Nothing may panic or take long, and the results must hold together: `matches` agrees with the pattern between `\A` and `\z`, a match's offsets name its text, `find_all` gives matches in order without overlaps, `split` and `replace` put the text back together, an escaped string matches itself, and `(?:p)`, `(p)` and `p|p` find what `p` finds.
 - `inflate.lmn` compresses data at random levels and damages the result: gzip, zlib and deflate must give back what went in and refuse a maximum one byte short, damaged streams must give an error or data within the maximum, and `fold_gunzip` must agree with `gunzip`. With a grant of `test/zoneinfo`, it damages TZif zone files too, which must give a zone or an error, and the zone must answer about any moment and local time without a panic.
 - `ws/frames.lmn` upgrades connections to a WebSocket server that echoes, and sends masked frames in random sizes and fragments, with pings and a close. Untouched, every message must come back whole and every ping get its pong; damaged, the server must never panic or hang and must send only well-formed frames; a message in 200,000 one-byte fragments must not take long. It is in a directory of its own, where `use http` is the standard library's and not `http.lmn`.
+- `readers.lmn` is written as fuzz tests (`fuzz "..." for all (...)`), which `limen test --fuzz` runs with inputs guided by the code they reach. TOML, HPACK, protobuf and gRPC's percent encoding must never panic on what they read, and must print what they accept back to text or bytes that they read as the same value.
 
 ```bash
+limen test fuzz/readers.lmn --fuzz --fuzz-time 1m
 limen build fuzz/json.lmn -o /tmp/fj && /tmp/fj --seed 1 -- 300000
 limen build fuzz/yaml.lmn -o /tmp/fy && /tmp/fy --grant fs=test/yaml-suite:ro --seed 1 -- 1000000
 limen build fuzz/http.lmn -o /tmp/fh && /tmp/fh --grant listen=127.0.0.1:0 --grant net=127.0.0.1 --seed 1 -- 20000

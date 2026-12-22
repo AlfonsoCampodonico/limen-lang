@@ -1879,7 +1879,7 @@ fn unique_tests(mut st: env.State, sigs: List[Fn]) {
     for f in sigs {
         match f.decl.test {
             Some(n) => {
-                let kind = if f.decl.bench { "bench" } else { "test" }
+                let kind = if f.decl.bench { "bench" } else { "test" }  // a fuzz test runs as a test, and shares their names
                 if seen.contains((kind, n)) {
                     st.report(diag.error("E0106", f.decl.span, "{kind} \"{n}\" is defined more than once"))
                 } else {
