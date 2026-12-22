@@ -1373,11 +1373,11 @@ W_RT void Cap_revoke(WCap *k) {
 char **g_hosts;
 int g_nhosts;
 char *g_fs_root;
-bool g_ui;
+bool g_ui, g_ui_files;
 const WUiHooks *w_ui_hooks;
 W_RT bool Cap_ui_allows(WCap *c, WStr *what) {
   (void)c;
-  return g_ui && what->len == 6 && memcmp(what->data, "window", 6) == 0;
+  return (g_ui && what->len == 6 && memcmp(what->data, "window", 6) == 0) || (g_ui_files && what->len == 5 && memcmp(what->data, "files", 5) == 0);
 }
 bool g_fs_ro;
 char **g_listen;
@@ -1493,6 +1493,7 @@ static WUdpPorts w_udp_ports(char **grants, int n, int *ports) {
 #endif
 W_RT void w_init(int argc, char **argv) {
 #ifndef LIMEN_WASM   /* WebAssembly has no sockets, no descriptor limit and no sandbox to enter */
+  if (w_ui_hooks && argc > 0 && strcmp(argv[0], W_UI_FILES) == 0) w_ui_hooks->files(1);
   signal(SIGPIPE, SIG_IGN);   /* a peer closing a socket is an error value, not a crash */
   {
     struct rlimit rl;
@@ -1558,13 +1559,16 @@ W_RT void w_init(int argc, char **argv) {
       g_listen[g_nlisten++] = w_strdup(g + 7);
     } else if (strcmp(g, "ui=window") == 0) {
       g_ui = true;
+    } else if (strcmp(g, "ui=files") == 0) {
+      g_ui_files = true;
     } else if (strncmp(g, "ui=", 3) == 0) {
-      w_usage("ui grant: write ui=window");
+      w_usage("ui grant: write ui=window or ui=files");
     } else w_usage("unknown grant");
   }
   /* restrict the whole process to the grants (limen_sandbox.h), before any
      thread starts; --no-sandbox turns it off, for debugging */
 #ifndef LIMEN_WASM
+  if (g_ui_files && w_ui_hooks) w_ui_hooks->files(0);
   if (g_ui && w_ui_hooks) w_ui_hooks->connect(!g_no_sandbox);   /* the display, which the sandbox puts out of reach */
   if (!g_no_sandbox) {
     int *out = (int *)w_raw(sizeof(int) * (size_t)(g_nhosts + g_nlisten + 1));

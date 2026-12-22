@@ -28,13 +28,23 @@
 // `step` holds the window's updates up while it runs, so it does none.
 //
 // Windows need a grant, `--grant ui=window`; without it `run` gives
-// Err(Denied(...)). `start` runs the same three without a window, for tests.
+// Err(Denied(...)). `open_file`, `edit_file` and `save_file` ask the user for
+// a file, under `--grant ui=files`, and give the program that file alone.
+// `start` runs the same three without a window, for tests.
 use list
 
 foreign "limen_ui" {
     fn limen_ui_open(title: Str, event: Kept[fn(Int, Int, Int, Str)]) -> Int32
     fn limen_ui_apply(ops: Str, len: Int)
     fn limen_ui_close()
+    blocking fn limen_ui_pick(kind: Str, title: Str, name: Str, kinds: Str) -> Int
+    fn limen_ui_file_kind(id: Int) -> Str
+    fn limen_ui_file_text(id: Int) -> Str
+    fn limen_ui_file_size(id: Int) -> Int
+    blocking fn limen_ui_file_read(id: Int, mut to: Bytes, n: Int) -> Int
+    blocking fn limen_ui_file_write(id: Int, from: Bytes, n: Int) -> Int
+    fn limen_ui_file_close(id: Int)
+    fn limen_ui_why(e: Int) -> Str
 }
 
 // What a window shows. `M` is the program's message type: a widget holds
@@ -510,6 +520,89 @@ fn flush(mut o: Out) {
     let s = o.ops.join("")
     o.ops = []
     limen_ui_apply(s, s.len())
+}
+
+// ---------- files the user picks ----------
+
+// A file the user picked in a dialog: what a program may touch of the disk
+// because its user pointed at it, whatever `Fs` it was granted.
+pub struct File {
+    ui: Ui,
+    id: Int,
+    name: Str,
+}
+
+// Ask for a file to read, or None when the user picks none. The dialog is
+// the platform's; `title` says what it is for, and `kinds` the endings to
+// show, as in ["txt", "md"], or [] for every file. The task waits until the
+// user is done, so ask from a task of its own and send the window a message.
+pub fn open_file(ui: Ui, title: Str, kinds: List[Str]) -> Result[Option[File], IoError] {
+    pick(ui, "o", title, "", kinds)
+}
+
+// The same, for a file to change too: `write` works on it.
+pub fn edit_file(ui: Ui, title: Str, kinds: List[Str]) -> Result[Option[File], IoError] {
+    pick(ui, "e", title, "", kinds)
+}
+
+// Ask where to save, suggesting `name`. The file is there afterwards, empty
+// if it is new; the dialog has asked about replacing one that exists, which
+// keeps what it holds until `write`.
+pub fn save_file(ui: Ui, title: Str, name: Str) -> Result[Option[File], IoError] {
+    pick(ui, "s", title, name, [])
+}
+
+fn pick(ui: Ui, kind: Str, title: Str, name: Str, kinds: List[Str]) -> Result[Option[File], IoError] {
+    if !ui.allows("files") {
+        return Err(Denied("ui: files the user picks are not granted (--grant ui=files)"))
+    }
+    let id = limen_ui_pick(kind, title, name, kinds.join("\n"))
+    let (kind, text) = (limen_ui_file_kind(id), limen_ui_file_text(id))
+    if kind == "f" {
+        Ok(Some(File { ui: ui, id: id, name: text }))
+    } else if kind == "n" {
+        Ok(None)
+    } else {
+        Err(Failed("ui: " + text))
+    }
+}
+
+// Its name, without the folder it is in.
+pub fn name(self: File) -> Str {
+    self.name
+}
+
+// All of it, as `Fs.read` gives a file.
+pub fn read(self: File) -> Result[Str, IoError] {
+    self.read_bytes().map(|b| b.to_str())
+}
+
+pub fn read_bytes(self: File) -> Result[Bytes, IoError] {
+    let mut b = bytes_of(0, self.count(limen_ui_file_size(self.id))?)
+    let n = b.len()
+    let got = self.count(limen_ui_file_read(self.id, mut b, n))?
+    b.truncate(got)
+    Ok(b)
+}
+
+// Put `text` in the place of what the file holds. It is written where it
+// is: a program that stops halfway leaves part of both.
+pub fn write(self: File, text: Str) -> Result[(), IoError] {
+    self.write_bytes(text.to_bytes())
+}
+
+pub fn write_bytes(self: File, b: Bytes) -> Result[(), IoError] {
+    self.count(limen_ui_file_write(self.id, b, b.len()))?
+    Ok(())
+}
+
+// Give it back; reading and writing it are errors from then on.
+pub fn close(self: File) {
+    limen_ui_file_close(self.id)
+}
+
+fn count(self: File, n: Int) -> Result[Int, IoError] {
+    if n < 0 { Err(Failed("{self.name}: {limen_ui_why(-n)}")) } else { Ok(n) }
 }
 
 // ---------- without a window, for tests ----------

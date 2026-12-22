@@ -2735,8 +2735,8 @@ fn check_grants(fs: Fs, place: disk.Place, gs: List[Str]) -> Result[List[Str], S
             }
             foreign = foreign + libs
         } else if kind == "ui" {
-            if v != "window" {
-                return Err("ui grant: write ui=window")
+            if v != "window" && v != "files" {
+                return Err("ui grant: write ui=window or ui=files")
             }
         } else if kind == "seed" {
             if v.parse_int().is_none() {

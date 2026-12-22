@@ -1,7 +1,9 @@
 #!/bin/sh
 # The std `ui` module in a real window: the to-do example, built with the
 # platform's toolkit and worked by a script (dev/ui/drive.sh) inside the
-# sandbox, must leave the list it was given. The examples' own tests too.
+# sandbox, must leave the list it was given. Two items of it come from a file
+# outside the folder the program was granted, picked in the platform's dialog,
+# and a copy goes to another; the last dialog is cancelled. The examples' own tests too.
 #   sh test/ui.sh LIMEN
 # On Linux it needs GTK 4's development files and weston, whose headless
 # backend is the Wayland session.
@@ -23,15 +25,20 @@ if [ "$(uname -s)" = Linux ]; then
     sleep 0.1
   done
 fi
-cd "$tmp"
-( sleep 60; kill $$ 2>/dev/null ) &
+mkdir "$tmp/work" "$tmp/else"
+printf 'four\n- [x] five\n' > "$tmp/else/more.txt"
+export UI_PICK="$tmp/else/more.txt;$tmp/else/copy.md;"
+cd "$tmp/work"
+( sleep 60; kill $$ ) > /dev/null 2>&1 &
 clock=$!
 sh "$root/dev/ui/drive.sh" "$limen" "$root/examples/todo_app.lmn" \
-  "3000 tf0 one;3500 e;4000 tf0 two;4500 e;5000 xf0 three;6000 kk0;6500 m6;7500 q" --grant fs=. || { echo "ui: the program failed"; exit 1; }
+  "3000 tf0 one;3500 e;4000 tf0 two;4500 e;5000 xf0 three;6000 kk0;6500 m10;7000 m1;7500 m2;8000 m1;8500 q" --grant fs=. || { echo "ui: the program failed"; exit 1; }
 kill $clock 2>/dev/null || true
 got=$(cat todo.json)
-want='[{"text":"two","done":false},{"text":"three","done":false}]'
+want='[{"text":"two","done":false},{"text":"three","done":false},{"text":"four","done":false},{"text":"five","done":true}]'
 [ "$got" = "$want" ] || { echo "ui: got $got"; echo "ui: want $want"; exit 1; }
+want=$(printf -- '- [ ] two\n- [ ] three\n- [ ] four\n- [x] five')
+[ "$(cat ../else/copy.md)" = "$want" ] || { echo "ui: the copy is"; cat ../else/copy.md; exit 1; }
 # the examples' own tests, which open no window
 for p in todo_app pods; do
   "$limen" test "$root/examples/$p.lmn" || exit 1
