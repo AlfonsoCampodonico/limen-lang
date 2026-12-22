@@ -1378,6 +1378,10 @@ fn rhs_into(mut self: Cg, ind: Str, dst: Str, t: types.Ty, r: ir.Rhs) {
                     self.line(ind, "Cap_eprint({x}, true);")
                     self.set(ind, dst, "0")
                 },
+                ("limen_arena_open" | "limen_arena_close", []) => {
+                    self.line(ind, "w_{cs.sym.slice("limen_".len(), cs.sym.len())}();")
+                    self.set(ind, dst, "0")
+                },
                 ("limen_crypto", [op, x1, x2, x3, x4]) => {
                     self.tls = true
                     self.set(ind, dst, "w_crypto({op}, {x1}, {x2}, {x3}, {x4})")

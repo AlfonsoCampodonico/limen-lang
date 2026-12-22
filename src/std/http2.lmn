@@ -42,6 +42,7 @@
 // refuses), and upgrading an HTTP/1.1 connection to h2c. A frame the
 // protocol does not allow ends the connection with GOAWAY and an
 // `Err(Failed("http2: ..."))` for every request on it.
+use arena
 use hpack
 use http
 
@@ -1346,7 +1347,7 @@ fn answer(call: Call, handler: fn(Request) -> Response) -> Result[(), IoError] {
         },
         Err(e) => { return Err(e) },
     }
-    let r = match catch(|| handler(req)) {
+    let r = match catch(|| arena.run(|| handler(req))) {
         Ok(r) => r,
         Err(msg) => {
             report_panic(call, msg)

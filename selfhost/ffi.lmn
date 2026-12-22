@@ -262,6 +262,8 @@ fn runtime_fns() -> List[(Str, List[CTy], CTy)] {
         ("limen_runtime_stats", [], Bytes),
         ("limen_crypto", [Int, Bytes, Bytes, Bytes, Bytes], Bytes),
         ("limen_eprint", [Str], Unit),
+        ("limen_arena_open", [], Unit),
+        ("limen_arena_close", [], Unit),
     ]
 }
 

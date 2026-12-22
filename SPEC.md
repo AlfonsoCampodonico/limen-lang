@@ -1088,7 +1088,7 @@ A `mut` parameter (section 4) does not share a value. It lets one call change on
 
 The native backend implements this with reference counting and copy-on-write. A value is copied only if it is shared at the moment it is mutated. A value's last use moves it rather than retaining it, so in-place updates are the normal case.
 
-Memory is managed by reference counting, natively, with no garbage collector: a value is freed as soon as the last reference to it goes, and freeing a long chain (a list of a million `Option[Node]`s, lists nested as deep, a chain of `dyn` values) takes constant stack. So do the other walks over a whole value: printing it, comparing it with `==`, ordering it (`<`, `sort`, `min`, `max`), hashing it as a map key and sharing it with another task (sending it on a channel, putting it in a `Shared`, capturing it in a task). Natively each recurses only a few dozen levels and keeps the rest on a list of its own, on the heap, so a value as deep as it is long, such as an enum list built a million `Cons`es deep, cannot overflow a task's stack; the output, the answers and the hashes are the same as a recursive walk's, and `==` and `<` still stop at the first difference. Because values are copied, not shared, a value cannot contain itself, so reference counting frees everything, with one exception: the only things that are shared rather than copied are a `Shared` and a channel (section 10), and through them a cycle can be built: a `Shared[List[fn() -> Int]]` holding a closure that captured that same `Shared`, or a channel whose buffer holds a value that captured the channel. Nothing collects such a cycle, so it stays allocated until the program exits. To avoid one, do not put into a `Shared` or a channel anything that holds that same `Shared` or channel; pass the `Shared` or channel to the code that needs it as a parameter instead of capturing it in a value stored inside it.
+Memory is managed by reference counting, natively, with no garbage collector (`arena.run`, section 19, groups the memory of one piece of work, and changes none of this): a value is freed as soon as the last reference to it goes, and freeing a long chain (a list of a million `Option[Node]`s, lists nested as deep, a chain of `dyn` values) takes constant stack. So do the other walks over a whole value: printing it, comparing it with `==`, ordering it (`<`, `sort`, `min`, `max`), hashing it as a map key and sharing it with another task (sending it on a channel, putting it in a `Shared`, capturing it in a task). Natively each recurses only a few dozen levels and keeps the rest on a list of its own, on the heap, so a value as deep as it is long, such as an enum list built a million `Cons`es deep, cannot overflow a task's stack; the output, the answers and the hashes are the same as a recursive walk's, and `==` and `<` still stop at the first difference. Because values are copied, not shared, a value cannot contain itself, so reference counting frees everything, with one exception: the only things that are shared rather than copied are a `Shared` and a channel (section 10), and through them a cycle can be built: a `Shared[List[fn() -> Int]]` holding a closure that captured that same `Shared`, or a channel whose buffer holds a value that captured the channel. Nothing collects such a cycle, so it stays allocated until the program exits. To avoid one, do not put into a `Shared` or a channel anything that holds that same `Shared` or channel; pass the `Shared` or channel to the code that needs it as a parameter instead of capturing it in a value stored inside it.
 
 ## 9. Capabilities
 
@@ -2592,6 +2592,7 @@ The standard library is checked like a dependency. `src/std/limen.toml` lists th
 | Module | May take |
 | --- | --- |
 | `json`, `list`, `text`, `format`, `regex`, `errors`, `hex`, `base64`, `hash`, `csv`, `url`, `flags`, `compress`, `unicode`, `hpack`, `collections`, `toml`, `bigint`, `decimal`, `shape`, `prop` | nothing: pure |
+| `arena` | nothing; trusted with the runtime's own helpers that open and close an arena, which change where values are kept and nothing a program can see |
 | `http` | `net` (Net, Conn) and `listen` (Listener, Conn); trusted with the runtime's own helper that writes a line to stderr, for a handler that panicked |
 | `time` | `clock` and `fs`, for `within` and `load_zone` alone |
 | `sql` | `fs` (the database file's directory); trusted with C (`[trust] foreign = ["sql"]`) to call SQLite |
@@ -3993,6 +3994,25 @@ What a property test (section 12) runs. A test with `for all` calls it; a progra
 | `written(t: shape.Type, v: shape.Value) -> Str` | a value as Limen writes it, `Point { x: 1, y: 0 }`, `Some("a")`, `map([("k", true)])` |
 
 - A value is made from a list of choices, each a number below some bound, drawn from the seed. Making it smaller works on the choices: deleting runs of them and lowering each toward 0, keeping a change when the value it makes still fails, so the smallest failing value is found for any type with a shape.
+
+### arena
+
+Memory for one piece of work, such as a reconcile, a batch or a parsed document.
+
+| Item | Meaning |
+| --- | --- |
+| `run[T](f: fn() -> T) -> T` | calls `f` and returns what it returns. The small values `f` makes are kept together, and their memory is reused as one when `f` has returned and none of them is left |
+
+```
+let report = arena.run(|| summarize(json.parse(body)))
+```
+
+- It changes where values are kept, never what they are: a program gives the same results with and without it.
+- Nothing has to stay inside, so there is nothing to check. The result, and whatever `f` puts in a `Shared`, sends on a channel or gives a task, lives as long as it is used, and the free memory around it goes to the next arena.
+- It is per task: tasks that `f` starts allocate as usual. Calls nest, `f` may wait, and a panic, a cancellation or an early `return` closes the arena on the way out.
+- A block over about 500 bytes, such as a long string or a large list's items, is allocated as usual, inside or out.
+- `http` and `http2` run each request's handler (`fn(Request) -> Response`) in one. Handlers that hold the connection or the call (`serve_stream`, `serve_calls`) are not, since they may last; they can call `arena.run` for each piece of work.
+- It pays off where much is made and then dropped: on a 4-core x86-64 Linux VM, an http handler that parses and rewrites JSON took 18% less CPU time with 200 records and 29% less with 1,000, and as much as before for a small request.
 
 ## 20. Stability and editions
 
