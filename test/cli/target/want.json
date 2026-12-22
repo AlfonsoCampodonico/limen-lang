@@ -144,6 +144,37 @@
       "stderr": ""
     },
     {
+      "name": "a static program for this machine",
+      "when": "zig version",
+      "run": [
+        "sh",
+        "-c",
+        "limen build --target linux-$(uname -m | sed s/aarch64/arm64/) plat.lmn -o static"
+      ],
+      "only": "linux",
+      "exit": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    {
+      "name": "allocates with mimalloc, not musl's malloc",
+      "when": "zig version",
+      "only": "linux",
+      "run": [
+        "./static"
+      ],
+      "env": {
+        "MIMALLOC_VERBOSE": "1"
+      },
+      "exit": 0,
+      "stdout_has": [
+        "linux code"
+      ],
+      "stderr_has": [
+        "mimalloc: v"
+      ]
+    },
+    {
       "name": "for macOS",
       "when": "zig version",
       "run": [
