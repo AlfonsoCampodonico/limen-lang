@@ -60,7 +60,7 @@ class In {
 const int = {
   write(out, v) {
     if (typeof v !== "number") throw new Mismatch("an integer", v);
-    if (!Number.isSafeInteger(v)) throw new Mismatch("an integer a number holds exactly", v, true);
+    if (!Number.isSafeInteger(v)) throw new Mismatch(Number.isInteger(v) ? "an integer less than 2^53 from 0" : "an integer", v, true);
     const at = out.room(8);
     out.view.setUint32(at, v >>> 0, true);
     out.view.setInt32(at + 4, Math.floor(v / 4294967296), true);
@@ -68,7 +68,7 @@ const int = {
   read(from) {
     const at = from.skip(8);
     const v = from.view.getInt32(at + 4, true) * 4294967296 + from.view.getUint32(at, true);
-    if (!Number.isSafeInteger(v)) throw new Mismatch("an integer a number holds exactly", from.view.getBigInt64(at, true), true);
+    if (!Number.isSafeInteger(v)) throw new Mismatch("an integer less than 2^53 from 0", from.view.getBigInt64(at, true), true);
     return v;
   },
 };
@@ -318,7 +318,7 @@ const start = async (source, { stdout = (l) => console.log(l), stderr = (l) => c
     fd_prestat_get: () => BADF,
     fd_close: () => SUCCESS,
     sched_yield: () => SUCCESS,
-    proc_exit(code) { throw new LimenPanic(`the program exited with status ${code}`); },
+    proc_exit(code) { throw new Error(`the program exited with status ${code}`); },
   };
   const imports = {};
   for (const { module: from, name, kind } of WebAssembly.Module.imports(module)) {
@@ -333,10 +333,10 @@ const start = async (source, { stdout = (l) => console.log(l), stderr = (l) => c
     try {
       return f();
     } catch (e) {
-      dead = e;
       for (const s of streams) s.end();
-      const said = lines.length > 0 ? lines[lines.length - 1][1] : "";
-      const err = e instanceof LimenPanic ? e : new LimenPanic(e instanceof RangeError ? "stack overflow" : e.message, said.trim().replace(/^--> /, ""), { cause: e });
+      const said = lines.map(([, l]) => l).filter((l) => l.startsWith("panic: ")).pop();
+      const err = new LimenPanic(said ? said.slice(7) : e instanceof RangeError ? "stack overflow" : e.message, "", { cause: e });
+      dead = err;
       for (const c of calls.values()) c.reject(err);
       calls.clear();
       setTimeout(say, 0);

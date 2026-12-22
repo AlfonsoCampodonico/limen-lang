@@ -2095,7 +2095,7 @@ pub fn build_wasm(self: Builder, c_text: Str, exe: Str, lib: Bool) -> Result[(),
         Some(t) => !t.chosen,
         None => false,
     }
-    let flags = (if self.dev { ["-O1"] } else { ["-O2"] }) + ["-DLIMEN_WASM"] + (if waits { [] } else { ["-DLIMEN_WASM_NO_TASKS"] }) + (if lib { ["-DLIMEN_WASM_LIB", "-mexec-model=reactor"] } else { [] }) + ["-fwrapv", "-ffp-contract=off", "-fblocks", "-w", "-mexception-handling", "-mllvm", "-wasm-enable-sjlj", "-mllvm", "-wasm-use-legacy-eh=" + (if lib || waits { "true" } else { "false" }), "-D_WASI_EMULATED_SIGNAL", "-D_WASI_EMULATED_PROCESS_CLOCKS", "-D_WASI_EMULATED_GETPID"]
+    let flags = (if self.dev { ["-O1"] } else { ["-O2"] }) + ["-DLIMEN_WASM"] + (if waits { [] } else { ["-DLIMEN_WASM_NO_TASKS"] }) + (if program.contains("w_try_") || program.contains("w_guarded(") { [] } else { ["-DLIMEN_WASM_NO_CATCH"] }) + (if lib { ["-DLIMEN_WASM_LIB", "-mexec-model=reactor"] } else { [] }) + ["-fwrapv", "-ffp-contract=off", "-fblocks", "-w", "-mexception-handling", "-mllvm", "-wasm-enable-sjlj", "-mllvm", "-wasm-use-legacy-eh=" + (if lib || waits { "true" } else { "false" }), "-D_WASI_EMULATED_SIGNAL", "-D_WASI_EMULATED_PROCESS_CLOCKS", "-D_WASI_EMULATED_GETPID"]
     // the stack below the data, so that one too deep stops the program
     // instead of overwriting it: Zig does this itself
     let link = (if own { ["-Wl,--stack-first"] } else { [] }) + ["-Wl,-z,stack-size=8388608", "-Wl,--max-memory=4294901760", if self.dev { "-Wl,-S" } else { "-Wl,-s" }] + (if own { ["-lsetjmp"] } else { [] }) + ["-lwasi-emulated-signal", "-lwasi-emulated-process-clocks", "-lwasi-emulated-getpid", "-lm"]

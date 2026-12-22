@@ -227,7 +227,8 @@ fn type_name(mut self: Writer, n: Str) -> Str {
         None => {},
     }
     let mut x = env.short(n)
-    if self.taken.contains(x) {
+    // the main file's types keep their names
+    if self.taken.contains(x) || (x != n && (self.cx.structs.contains(x) || self.cx.enums.contains(x))) {
         x = n.replace(".", "_").replace("/", "_")
     }
     while self.taken.contains(x) {

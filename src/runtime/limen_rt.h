@@ -93,9 +93,14 @@ typedef struct WCatch {
 /* An owned local: its value, whether it still owns it, and how to drop it.
    Generated code gives every local that owns memory one of these (W_CL)
    with __attribute__((cleanup)), so unwinding after a panic drops it.
-   Nothing unwinds WebAssembly's stack for C, so a build that has tasks for
-   it links them together, and w_wasm_unwind runs those above a boundary. */
-#if defined(LIMEN_WASM) && !defined(LIMEN_WASM_NO_TASKS)
+   Nothing unwinds WebAssembly's stack for C, so a build for it links them
+   together, and w_wasm_abandon runs those above a boundary: unless the
+   program has no task and never catches (LIMEN_WASM_NO_CATCH), when a panic
+   ends it. */
+#if defined(LIMEN_WASM) && !(defined(LIMEN_WASM_NO_TASKS) && defined(LIMEN_WASM_NO_CATCH))
+#define W_CL_CHAIN
+#endif
+#ifdef W_CL_CHAIN
 typedef struct WCl { void *v; uint8_t *o; void (*d)(void *); struct WCl *up; } WCl;
 extern WCl *w_cl_top;
 static inline void w_cl_run(WCl *c) { w_cl_top = c->up; if (*c->o) { *c->o = 0; c->d(c->v); } }

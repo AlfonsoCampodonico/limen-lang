@@ -26,7 +26,7 @@ isep    ::= ws "," ws | sp "\n" ws
 stsep   ::= sp (";" | "\n") ws
 
 # ---------- items ----------
-top      ::= use | plat (dep asep)? ("pub" sp1)? (fn | struct | enum | interface | alias) | plat (der asep (dep asep)? | dep asep der asep) ("pub" sp1)? (struct | enum) | plat (conv asep (dep asep)? | dep asep conv asep) ("pub" sp1)? convfn | plat (test | bench | foreign)
+top      ::= use | plat (dep asep)? ("pub" sp1)? (fn | struct | enum | interface | alias) | plat (der asep (dep asep)? | dep asep der asep) ("pub" sp1)? (struct | enum) | plat (conv asep (dep asep)? | dep asep conv asep) ("pub" sp1)? convfn | plat (xport asep (dep asep)? | dep asep xport asep) ("pub" sp1)? convfn | plat (test | bench | foreign)
 use      ::= "use" sp1 ident ("/" ident)* (sp1 "as" sp1 ident)?
 # another name for a type: `type Pair[T] = (T, T)`
 alias    ::= "type" sp1 ident sp generics? sp "=" sp type (sp "where" sp1 refine)?
@@ -85,13 +85,14 @@ vpay     ::= ident sp "(" ws type (isep type)* (ws ",")? ws ")"
 vone     ::= ident sp "(" ws type (ws ",")? ws ")"
 
 # ---------- attributes ----------
-# Only the nine the compiler knows: `@deprecated("msg")` before a
+# Only the ten the compiler knows: `@deprecated("msg")` before a
 # declaration (on its line or the lines above), a field or a variant;
 # `@key("k")` before a field, each with one plain one-line
 # string; `@field(n)` before a field or a variant with at most one value,
 # with one integer and, except on a variant without a value, a kind;
 # `@encode` or `@decode`, without arguments, before a function that is not a
-# method; `@derive(...)` before a struct or an enum, with the names of what
+# method; `@export`, without arguments, before such a function too;
+# `@derive(...)` before a struct or an enum, with the names of what
 # the compiler writes for it, each at most once (which a grammar does not
 # count); `@tag(...)` after a field's type, with plain one-line strings. On a field or a variant they go before its name or after its type
 # or payload, on that line. Each at most once, in any order.
@@ -100,8 +101,9 @@ vone     ::= ident sp "(" ws type (ws ",")? ws ")"
 # processors it is for; each at most once (which a grammar does not count)
 plat     ::= (pattr asep)*
 pattr    ::= "@os(" ws osw (isep osw)* (ws ",")? ws ")" | "@arch(" ws archw (isep archw)* (ws ",")? ws ")"
-osw      ::= "\"linux\"" | "\"macos\""
-archw    ::= "\"x86_64\"" | "\"arm64\""
+osw      ::= "\"linux\"" | "\"macos\"" | "\"wasi\""
+archw    ::= "\"x86_64\"" | "\"arm64\"" | "\"wasm32\""
+xport    ::= "@export"
 dep      ::= "@deprecated(" fkey ")"
 key      ::= "@key(" fkey ")"
 fnum     ::= "@field(" ws int (isep kind)? (ws ",")? ws ")"

@@ -1,0 +1,66 @@
+// E0334: what JavaScript could not call.
+use other
+
+struct Box[T] { v: T }
+
+type Port = Int where 1..=65535
+
+@export
+fn generic[T](x: T) -> T {
+    x
+}
+
+@export
+fn changes(mut n: Int) {
+    n = n + 1
+}
+
+@export
+fn takes_fn(f: fn(Int) -> Int) -> Int {
+    f(1)
+}
+
+@export
+fn takes_net(net: Net, fs: Fs) {}
+
+@export
+fn takes_port(p: Port) -> Port {
+    p
+}
+
+@export
+fn twice(o: Option[Option[Int]], u: List[()]) {}
+
+@export
+fn floats(m: Map[Float, Int]) {}
+
+@export
+fn hidden(s: other.Secret) -> other.Secret {
+    s
+}
+
+@export
+fn holds(b: Box[fn() -> Int]) {}
+
+@export
+fn gives(clock: Clock) -> Clock {
+    clock
+}
+
+@export
+fn fails(e: dyn Error) -> dyn Error {
+    e
+}
+
+@export
+fn then() {}
+
+@export
+fn same() {}
+
+@export
+fn fine(out: Stdout, err: Stderr, clock: Clock, rand: Rand, b: Box[Option[Int]], h: other.Shown) -> Result[(), dyn Error] {
+    Ok(())
+}
+
+fn main(root: Root) {}

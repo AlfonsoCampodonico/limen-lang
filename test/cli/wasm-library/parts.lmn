@@ -1,0 +1,9 @@
+// a type of the same name as the main file's
+pub struct Item {
+    pub part: Int,
+}
+
+@export
+pub fn part(n: Int) -> Item {
+    Item { part: n }
+}

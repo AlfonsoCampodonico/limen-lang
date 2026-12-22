@@ -1,0 +1,9 @@
+{
+  "kind": "errs",
+  "file": "export-place.lmn",
+  "grants": [],
+  "args": [],
+  "codes": [
+    "E0126"
+  ]
+}

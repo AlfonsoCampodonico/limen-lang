@@ -350,7 +350,7 @@ W_RT void w_catch_init(WCatch *c) {
   c->objs.prev = c->objs.next = &c->objs;
   WCatch **slot = w_catch_slot();
   c->prev = slot ? *slot : NULL;
-#if defined(LIMEN_WASM) && !defined(LIMEN_WASM_NO_TASKS)
+#ifdef W_CL_CHAIN
   c->cl = w_cl_top;
 #endif
 }
@@ -5903,16 +5903,15 @@ W_RT void w_mark_unwinding(void) { w_self()->current->unwinding = 1; }
 
 /* A panic or a cancellation leaves for c. An update between here and there
    (it began under c or a boundary around it) lets go of its Shared, and what
-   the frames own is dropped. Without tasks only the first is done: what the
-   frames made is then on the boundary's list. */
-#ifndef LIMEN_WASM_NO_TASKS
+   the frames own is dropped. */
+#ifdef W_CL_CHAIN
 WCl *w_cl_top;
 #endif
 W_RT void w_wasm_abandon(WCatch *c) {
   WWorker *w = w_self();
   WFiber *f = w ? w->current : NULL;
   if (f && f->in_update && f->upd_catch == c) w_update_end(&f->upd);
-#ifndef LIMEN_WASM_NO_TASKS
+#ifdef W_CL_CHAIN
   while (w_cl_top != c->cl) w_cl_run(w_cl_top);
 #endif
 }
