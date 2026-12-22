@@ -43,6 +43,10 @@ pub struct Db {
     // the last AUTO_INCREMENT value, and how to set it
     last: fn() -> Int,
     set_last: fn(Int) -> (),
+    // the numbers of the statements the server keeps prepared, by their
+    // parameters' kinds and their text, and how to set them
+    kept: fn() -> Map[Str, Bytes],
+    keep: fn(Map[Str, Bytes]) -> (),
     // connects again, for a pool
     again: fn() -> Result[Db, IoError],
 }
@@ -195,12 +199,15 @@ pub fn connect(net: Net, rand: Rand, address: Str, weak_login: Bool = false) -> 
     }
     let state = atomic(ready())
     let last = atomic(0)
+    let kept: Shared[Map[Str, Bytes]] = shared(map())
     Ok(Db {
         conn,
         state: || state.get(),
         move_to: |s| state.swap(s),
         last: || last.get(),
         set_last: |n| last.set(n),
+        kept: || kept.get(),
+        keep: |m| kept.set(m),
         again: || connect(net, rand, address, weak_login),
     })
 }
@@ -259,11 +266,13 @@ fn can_many_prepared_results() -> Int { 0x40000 }
 
 fn can_plugins() -> Int { 0x80000 }
 
-// The two logins this client knows: MySQL's since 8.0, and the one before,
-// which is still MariaDB's.
+// The logins this client knows: MySQL's since 8.0, the one before, which is
+// still MariaDB's unless a user is given another, and MariaDB's better one.
 fn sha2() -> Str { "caching_sha2_password" }
 
 fn native() -> Str { "mysql_native_password" }
+
+fn ed25519() -> Str { "client_ed25519" }
 
 fn run(self: Login, conn: Conn) -> Result[(), IoError] {
     let mut r = reader(conn)
@@ -366,13 +375,13 @@ fn finish(self: Login, mut r: Reader, first: Str, first_nonce: Bytes) -> Result[
             254 => {
                 let mut c = Cursor { data: p, at: 1 }
                 plugin = c.zero_ended()
-                nonce = c.take(20)
+                nonce = c.take(if plugin == ed25519() { 32 } else { 20 })
                 if plugin == native() && !self.allows_native() {
                     return Err(weak("a {native()} login"))
                 }
-                if plugin != native() && plugin != sha2() {
+                if ![native(), sha2(), ed25519()].contains(plugin) {
                     let name = if plugin == "" { "the login of MySQL 4.0" } else { "`{plugin}`" }
-                    return Err(Failed("mysql: the server asks for {name}, a login this client does not know ({sha2()}, {native()})"))
+                    return Err(Failed("mysql: the server asks for {name}, a login this client does not know ({sha2()}, {native()}, {ed25519()})"))
                 }
                 r.send(self.proof(plugin, nonce))?
             },
@@ -413,12 +422,16 @@ fn finish(self: Login, mut r: Reader, first: Str, first_nonce: Bytes) -> Result[
 }
 
 // What proves to the server that the client knows the password, for this
-// connection's nonce. An empty password is proved with nothing.
+// connection's nonce. An empty password is proved with nothing, but for
+// `client_ed25519`, which signs with it all the same.
 fn proof(self: Login, plugin: Str, nonce: Bytes) -> Bytes {
+    let password = self.password.to_bytes()
+    if plugin == ed25519() {
+        return sign(password, nonce)
+    }
     if self.password == "" {
         return bytes([])
     }
-    let password = self.password.to_bytes()
     if plugin == native() {
         // SHA1(password) ^ SHA1(nonce + SHA1(SHA1(password)))
         let once = hash.sha1(password)
@@ -569,6 +582,357 @@ fn der_value(b: Bytes, at: Int, kind: Int) -> Option[(Bytes, Int)] {
     Some((b.slice(from, from + len), from + len))
 }
 
+// ---------- MariaDB's ed25519 login ----------
+//
+// An Ed25519 signature (RFC 8032) of the server's nonce, but that the secret
+// is the password, of any length, where the standard has 32 random bytes;
+// so `crypto.sign`, which is OpenSSL's, cannot make it. This is TweetNaCl's
+// way of doing it: slow (milliseconds) and short, and what it does and which
+// memory it reads do not depend on the secret.
+
+fn sign(password: Bytes, message: Bytes) -> Bytes {
+    let secret = sha512(password)
+    let mut a = secret.slice(0, 32)
+    a[0] = a[0] & 248
+    a[31] = a[31] & 127 | 64
+    let public = point_bytes(times_base(a))
+    let r = reduced(sha512(secret.slice(32, 64) + message).to_list())
+    let first = point_bytes(times_base(r))
+    let h = reduced(sha512(first + public + message).to_list())
+    // r + h * a
+    let mut x = (0..<64).map(|i| if i < 32 { r[i] } else { 0 })
+    for i in 0..<32 {
+        for j in 0..<32 {
+            x[i + j] = x[i + j] + h[i] * a[j]
+        }
+    }
+    first + reduced(x)
+}
+
+// The number whose 64 digits in base 256 are `digits`, the lowest first and
+// each of any size, modulo the order of the curve's base point.
+fn reduced(digits: List[Int]) -> Bytes {
+    let order = [237, 211, 245, 92, 26, 99, 18, 88, 214, 156, 247, 162, 222, 249, 222, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16]
+    let mut x = digits
+    for k in 0..<32 {
+        let i = 63 - k
+        let mut carry = 0
+        for j in i - 32..<i - 12 {
+            x[j] = x[j] + carry - 16 * x[i] * order[j - (i - 32)]
+            carry = (x[j] + 128) >> 8
+            x[j] = x[j] - (carry << 8)
+        }
+        x[i - 12] = x[i - 12] + carry
+        x[i] = 0
+    }
+    let mut carry = 0
+    let top = x[31] >> 4
+    for j in 0..<32 {
+        x[j] = x[j] + carry - top * order[j]
+        carry = x[j] >> 8
+        x[j] = x[j] & 255
+    }
+    for j in 0..<32 {
+        x[j] = x[j] - carry * order[j]
+    }
+    let mut out = bytes_of(0, 32)
+    for i in 0..<32 {
+        x[i + 1] = x[i + 1] + (x[i] >> 8)
+        out[i] = x[i] & 255
+    }
+    out
+}
+
+// A number modulo 2^255 - 19: 16 digits in base 65536, the lowest first,
+// each of which may be out of its range until `carried`.
+struct Field {
+    d: Array[Int, 16],
+}
+
+fn zero() -> Field { Field { d: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] } }
+
+fn one() -> Field { Field { d: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] } }
+
+fn plus(a: Field, b: Field) -> Field {
+    let mut o = a
+    for i in 0..<16 {
+        o.d[i] = a.d[i] + b.d[i]
+    }
+    o
+}
+
+fn minus(a: Field, b: Field) -> Field {
+    let mut o = a
+    for i in 0..<16 {
+        o.d[i] = a.d[i] - b.d[i]
+    }
+    o
+}
+
+fn carried(a: Field) -> Field {
+    let mut o = a
+    for i in 0..<15 {
+        let c = o.d[i] >> 16
+        o.d[i] = o.d[i] - (c << 16)
+        o.d[i + 1] = o.d[i + 1] + c
+    }
+    let c = o.d[15] >> 16
+    o.d[15] = o.d[15] - (c << 16)
+    o.d[0] = o.d[0] + 38 * c
+    o
+}
+
+fn times(a: Field, b: Field) -> Field {
+    let mut o = zero()
+    for i in 0..<16 {
+        // the digits past the 16th are worth 38 times those 16 below
+        let mut n = 0
+        for j in 0..<i + 1 {
+            n = n + a.d[j] * b.d[i - j]
+        }
+        let mut high = 0
+        for j in i + 1..<16 {
+            high = high + a.d[j] * b.d[16 + i - j]
+        }
+        o.d[i] = n + 38 * high
+    }
+    carried(carried(o))
+}
+
+// 1 / a, as a^(2^255 - 21).
+fn inverse(a: Field) -> Field {
+    let mut c = a
+    for k in 0..<254 {
+        c = times(c, c)
+        let bit = 253 - k
+        if bit != 2 && bit != 4 {
+            c = times(c, a)
+        }
+    }
+    c
+}
+
+// `a` when `pick` is 0 and `b` when it is 1, without a branch.
+fn either(a: Field, b: Field, pick: Int) -> Field {
+    let mut o = a
+    for i in 0..<16 {
+        o.d[i] = a.d[i] ^ -pick & (a.d[i] ^ b.d[i])
+    }
+    o
+}
+
+// The 32 bytes of `a`, between 0 and 2^255 - 20.
+fn field_bytes(a: Field) -> Bytes {
+    let mut t = carried(carried(carried(a)))
+    for _ in 0..<2 {
+        // t - (2^255 - 19), which is taken if it is not below 0
+        let mut m = zero()
+        m.d[0] = t.d[0] - 0xffed
+        for i in 1..<15 {
+            m.d[i] = t.d[i] - 0xffff - (m.d[i - 1] >> 16 & 1)
+            m.d[i - 1] = m.d[i - 1] & 0xffff
+        }
+        m.d[15] = t.d[15] - 0x7fff - (m.d[14] >> 16 & 1)
+        let below = m.d[15] >> 16 & 1
+        m.d[14] = m.d[14] & 0xffff
+        t = either(t, m, 1 - below)
+    }
+    let mut out = bytes_of(0, 32)
+    for i in 0..<16 {
+        out[2 * i] = t.d[i] & 255
+        out[2 * i + 1] = t.d[i] >> 8 & 255
+    }
+    out
+}
+
+// A point of the curve, as X / Z, Y / Z and T = X * Y / Z.
+struct Point {
+    x: Field,
+    y: Field,
+    z: Field,
+    t: Field,
+}
+
+fn add_points(p: Point, q: Point) -> Point {
+    // twice the curve's constant d
+    let d2 = Field { d: [0xf159, 0x26b2, 0x9b94, 0xebd6, 0xb156, 0x8283, 0x149a, 0xe0, 0xd130, 0xeef3, 0x80f2, 0x198e, 0xfce7, 0x56df, 0xd9dc, 0x2406] }
+    let a = times(minus(p.y, p.x), minus(q.y, q.x))
+    let b = times(plus(p.x, p.y), plus(q.x, q.y))
+    let c = times(times(p.t, q.t), d2)
+    let half = times(p.z, q.z)
+    let d = plus(half, half)
+    let e = minus(b, a)
+    let f = minus(d, c)
+    let g = plus(d, c)
+    let h = plus(b, a)
+    Point { x: times(e, f), y: times(h, g), z: times(g, f), t: times(e, h) }
+}
+
+fn either_point(p: Point, q: Point, pick: Int) -> Point {
+    Point { x: either(p.x, q.x, pick), y: either(p.y, q.y, pick), z: either(p.z, q.z, pick), t: either(p.t, q.t, pick) }
+}
+
+// The curve's base point, `n` times.
+fn times_base(n: Bytes) -> Point {
+    let x = Field { d: [0xd51a, 0x8f25, 0x2d60, 0xc956, 0xa7b2, 0x9525, 0xc760, 0x692c, 0xdc5c, 0xfdd6, 0xe231, 0xc0a4, 0x53fe, 0xcd6e, 0x36d3, 0x2169] }
+    let y = Field { d: [0x6658, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666] }
+    let mut p = Point { x: zero(), y: one(), z: one(), t: zero() }
+    let mut q = Point { x, y, z: one(), t: times(x, y) }
+    for k in 0..<256 {
+        let i = 255 - k
+        let bit = n[i / 8] >> (i % 8) & 1
+        // q is always p and the base point
+        let low = either_point(p, q, bit)
+        let high = either_point(q, p, bit)
+        let sum = add_points(high, low)
+        let double = add_points(low, low)
+        p = either_point(double, sum, bit)
+        q = either_point(sum, double, bit)
+    }
+    p
+}
+
+fn point_bytes(p: Point) -> Bytes {
+    let z = inverse(p.z)
+    let mut out = field_bytes(times(p.y, z))
+    out[31] = out[31] ^ (field_bytes(times(p.x, z))[0] & 1) << 7
+    out
+}
+
+// SHA-512 (FIPS 180-4).
+fn sha512(data: Bytes) -> Bytes {
+    let k = [
+        w(0x428a2f98, 0xd728ae22),
+        w(0x71374491, 0x23ef65cd),
+        w(0xb5c0fbcf, 0xec4d3b2f),
+        w(0xe9b5dba5, 0x8189dbbc),
+        w(0x3956c25b, 0xf348b538),
+        w(0x59f111f1, 0xb605d019),
+        w(0x923f82a4, 0xaf194f9b),
+        w(0xab1c5ed5, 0xda6d8118),
+        w(0xd807aa98, 0xa3030242),
+        w(0x12835b01, 0x45706fbe),
+        w(0x243185be, 0x4ee4b28c),
+        w(0x550c7dc3, 0xd5ffb4e2),
+        w(0x72be5d74, 0xf27b896f),
+        w(0x80deb1fe, 0x3b1696b1),
+        w(0x9bdc06a7, 0x25c71235),
+        w(0xc19bf174, 0xcf692694),
+        w(0xe49b69c1, 0x9ef14ad2),
+        w(0xefbe4786, 0x384f25e3),
+        w(0x0fc19dc6, 0x8b8cd5b5),
+        w(0x240ca1cc, 0x77ac9c65),
+        w(0x2de92c6f, 0x592b0275),
+        w(0x4a7484aa, 0x6ea6e483),
+        w(0x5cb0a9dc, 0xbd41fbd4),
+        w(0x76f988da, 0x831153b5),
+        w(0x983e5152, 0xee66dfab),
+        w(0xa831c66d, 0x2db43210),
+        w(0xb00327c8, 0x98fb213f),
+        w(0xbf597fc7, 0xbeef0ee4),
+        w(0xc6e00bf3, 0x3da88fc2),
+        w(0xd5a79147, 0x930aa725),
+        w(0x06ca6351, 0xe003826f),
+        w(0x14292967, 0x0a0e6e70),
+        w(0x27b70a85, 0x46d22ffc),
+        w(0x2e1b2138, 0x5c26c926),
+        w(0x4d2c6dfc, 0x5ac42aed),
+        w(0x53380d13, 0x9d95b3df),
+        w(0x650a7354, 0x8baf63de),
+        w(0x766a0abb, 0x3c77b2a8),
+        w(0x81c2c92e, 0x47edaee6),
+        w(0x92722c85, 0x1482353b),
+        w(0xa2bfe8a1, 0x4cf10364),
+        w(0xa81a664b, 0xbc423001),
+        w(0xc24b8b70, 0xd0f89791),
+        w(0xc76c51a3, 0x0654be30),
+        w(0xd192e819, 0xd6ef5218),
+        w(0xd6990624, 0x5565a910),
+        w(0xf40e3585, 0x5771202a),
+        w(0x106aa070, 0x32bbd1b8),
+        w(0x19a4c116, 0xb8d2d0c8),
+        w(0x1e376c08, 0x5141ab53),
+        w(0x2748774c, 0xdf8eeb99),
+        w(0x34b0bcb5, 0xe19b48a8),
+        w(0x391c0cb3, 0xc5c95a63),
+        w(0x4ed8aa4a, 0xe3418acb),
+        w(0x5b9cca4f, 0x7763e373),
+        w(0x682e6ff3, 0xd6b2b8a3),
+        w(0x748f82ee, 0x5defb2fc),
+        w(0x78a5636f, 0x43172f60),
+        w(0x84c87814, 0xa1f0ab72),
+        w(0x8cc70208, 0x1a6439ec),
+        w(0x90befffa, 0x23631e28),
+        w(0xa4506ceb, 0xde82bde9),
+        w(0xbef9a3f7, 0xb2c67915),
+        w(0xc67178f2, 0xe372532b),
+        w(0xca273ece, 0xea26619c),
+        w(0xd186b8c7, 0x21c0c207),
+        w(0xeada7dd6, 0xcde0eb1e),
+        w(0xf57d4f7f, 0xee6ed178),
+        w(0x06f067aa, 0x72176fba),
+        w(0x0a637dc5, 0xa2c898a6),
+        w(0x113f9804, 0xbef90dae),
+        w(0x1b710b35, 0x131c471b),
+        w(0x28db77f5, 0x23047d84),
+        w(0x32caab7b, 0x40c72493),
+        w(0x3c9ebe0a, 0x15c9bebc),
+        w(0x431d67c4, 0x9c100d4c),
+        w(0x4cc5d4be, 0xcb3e42b6),
+        w(0x597f299c, 0xfc657e2a),
+        w(0x5fcb6fab, 0x3ad6faec),
+        w(0x6c44198c, 0x4a475817),
+    ]
+    let mut h = [
+        w(0x6a09e667, 0xf3bcc908),
+        w(0xbb67ae85, 0x84caa73b),
+        w(0x3c6ef372, 0xfe94f82b),
+        w(0xa54ff53a, 0x5f1d36f1),
+        w(0x510e527f, 0xade682d1),
+        w(0x9b05688c, 0x2b3e6c1f),
+        w(0x1f83d9ab, 0xfb41bd6b),
+        w(0x5be0cd19, 0x137e2179),
+    ]
+    let mut b = data
+    b.push(128)
+    b.push_all(bytes_of(0, (240 - b.len() % 128) % 128 + 16))
+    b.put_i64_be(b.len() - 8, data.len() * 8)
+    let mut at = 0
+    while at < b.len() {
+        let mut m = (0..<16).map(|i| b.i64_be(at + i * 8))
+        for i in 16..<80 {
+            let x = m[i - 15]
+            let y = m[i - 2]
+            let s0 = turn(x, 1) ^ turn(x, 8) ^ x.shift_right_unsigned(7)
+            let s1 = turn(y, 19) ^ turn(y, 61) ^ y.shift_right_unsigned(6)
+            m.push(m[i - 16] + s0 + m[i - 7] + s1)
+        }
+        let mut v = h
+        for i in 0..<80 {
+            let s1 = turn(v[4], 14) ^ turn(v[4], 18) ^ turn(v[4], 41)
+            let choice = v[4] & v[5] ^ ~v[4] & v[6]
+            let t1 = v[7] + s1 + choice + k[i] + m[i]
+            let s0 = turn(v[0], 28) ^ turn(v[0], 34) ^ turn(v[0], 39)
+            let most = v[0] & v[1] ^ v[0] & v[2] ^ v[1] & v[2]
+            v = [t1 + s0 + most, v[0], v[1], v[2], v[3] + t1, v[4], v[5], v[6]]
+        }
+        for i in 0..<8 {
+            h[i] = h[i] + v[i]
+        }
+        at = at + 128
+    }
+    let mut out = bytes_of(0, 64)
+    for i in 0..<8 {
+        out.put_i64_be(i * 8, h[i])
+    }
+    out
+}
+
+// A 64-bit word from its halves, and one turned right by `n` bits.
+fn w(high: Int, low: Int) -> Int { high << 32 | low }
+
+fn turn(x: Int, n: Int) -> Int { x.shift_right_unsigned(n) | x << (64 - n) }
+
 // ---------- running statements ----------
 
 // Run a statement and return the number of rows it changed (for an UPDATE,
@@ -631,17 +995,48 @@ pub fn transaction[T](self: Db, body: fn() -> Result[T, IoError]) -> Result[T, I
 }
 
 // The rows of a statement and how many rows it changed. Without parameters
-// it goes as text (COM_QUERY); with them it is prepared, run once and
-// closed, the values in binary.
+// it goes as text (COM_QUERY); with them it is prepared and run, the values
+// in binary, and stays prepared for the next time the connection runs it.
 fn run(self: Db, text: Str, params: List[Value]) -> Result[(List[Row], Int), IoError] {
-    let was = self.start()?
+    let mut was = self.start()?
+    // a kept statement means what it meant when it was prepared, so one
+    // that may change that (`USE`, `SET sql_mode`) makes the server forget
+    let plain = is_plain(text)
+    let mut closing = if plain { bytes([]) } else { self.forget() }
     let mut r = reader(self.conn)
+    let mut stale = false
     if params.is_empty() {
-        r.send(bytes([3]) + text.to_bytes())?
-        return self.answer(mut r, false, was)
+        let query = bytes([3]) + text.to_bytes()
+        self.conn.write((closing + packets(query, 0)).to_str())?
+        r.next = after(query, 0)
+        return self.answer(mut r, false, was, mut stale)
     }
-    r.send(bytes([22]) + text.to_bytes())?
-    let p = r.packet()?
+    let call = execute(params)
+    let name = kinds(params) + text
+    if let Some(k) = (self.kept)().get(name) {
+        r.send(bytes([23]) + k + call)?
+        let found = self.answer(mut r, true, was, mut stale)
+        if !stale {
+            return found
+        }
+        // the server lost it, or a table it uses changed too much: it did
+        // not run, and is prepared again
+        was = self.start()?
+        let mut kept = (self.kept)()
+        kept.remove(name)
+        (self.keep)(kept)
+        closing = close_statement(k)
+    }
+    let prepare = bytes([22]) + text.to_bytes()
+    self.conn.write((closing + packets(prepare, 0)).to_str())?
+    r.next = after(prepare, 0)
+    let mut p = r.packet()?
+    if number_of(p) == too_many_prepared() && !(self.kept)().is_empty() {
+        // the server's limit is for all its connections; make room
+        self.conn.write((self.forget() + packets(prepare, 0)).to_str())?
+        r.next = after(prepare, 0)
+        p = r.packet()?
+    }
     if !p.is_empty() && p[0] == 255 {
         self.done(was)
         return Err(server_error(p))
@@ -653,29 +1048,127 @@ fn run(self: Db, text: Str, params: List[Value]) -> Result[(List[Row], Int), IoE
     let id = c.take(4)
     let columns = c.int(2)
     let wanted = c.int(2)
-    // what the parameters and the columns are; the columns come again with
-    // the rows, and the parameters' types are the server's guess
-    for n in [wanted, columns] {
-        if n > 0 {
-            for _ in 0..<n + 1 {
-                let _ = r.packet()?
-            }
+    // what the parameters are, as the server guesses, and the columns, which
+    // come again with the rows
+    let mut keeps = plain && !text.contains("@") && text.len() <= longest_kept() && wanted == params.len()
+    for i in 0..<wanted {
+        let guess = column(r.packet()?).kind
+        keeps = keeps && !settled_by_value(guess, params[i])
+    }
+    if wanted > 0 {
+        let _ = r.packet()?
+    }
+    if columns > 0 {
+        for _ in 0..<columns + 1 {
+            let _ = r.packet()?
         }
     }
-    let close = packets(bytes([25]) + id, 0)
+    // The statement that leaves, this one or the oldest kept, is closed once
+    // the server has answered: in one write, so that the next statement
+    // does not wait for this one's end to arrive.
+    let mut leaving = close_statement(id)
+    if keeps {
+        leaving = bytes([])
+        let mut kept = (self.kept)()
+        if kept.len() >= most_kept() {
+            let oldest = kept.keys()[0]
+            leaving = close_statement(kept[oldest])
+            kept.remove(oldest)
+        }
+        kept[name] = id
+        (self.keep)(kept)
+    }
     if wanted != params.len() {
-        self.conn.write(close.to_str())?
+        self.conn.write(leaving.to_str())?
         self.done(was)
         return Err(Failed("mysql: the statement has {wanted} `?` for its {params.len()} parameter{if params.len() == 1 { "" } else { "s" }}"))
     }
-    // the server closes the statement once it has answered: one write, so
-    // that the next statement does not wait for this one's end to arrive
-    let call = execute(id, params)
-    let mut out = packets(call, 0)
-    out.push_all(close)
-    self.conn.write(out.to_str())?
-    r.next = after(call, 0)
-    self.answer(mut r, true, was)
+    let full = bytes([23]) + id + call
+    self.conn.write((packets(full, 0) + leaving).to_str())?
+    r.next = after(full, 0)
+    self.answer(mut r, true, was, mut stale)
+}
+
+// How many statements a connection keeps prepared. The server allows 16382
+// in all, unless it is told otherwise.
+fn most_kept() -> Int { 64 }
+
+// A longer text is prepared each time, so as not to hold it.
+fn longest_kept() -> Int { 16384 }
+
+// Whether `text` is one statement that changes at most rows and the
+// transaction. Any other may change what a kept statement means, and one that
+// calls a procedure must not be tried again when it says it is stale: the
+// procedure may have run in part.
+fn is_plain(text: Str) -> Bool {
+    let t = text.trim()
+    let b = t.to_bytes()
+    let mut n = 0
+    while n < b.len() && n < 10 && (b[n] | 32) >= 97 && (b[n] | 32) <= 122 {
+        n = n + 1
+    }
+    let first = t.slice(0, n).to_lower()
+    // a `;` in a quoted text counts too, which only costs time
+    !t.contains(";") && ["select", "insert", "update", "delete", "replace", "with", "show", "start", "begin", "commit", "rollback", "savepoint", "release"].contains(first)
+}
+
+// The kinds of the parameters, a letter each. The server settles a `?`'s
+// type when it prepares the statement and turns later values into it (a text
+// into the number 0, say), so a statement is kept for each.
+fn kinds(params: List[Value]) -> Str {
+    let mut out = bytes([])
+    for p in params {
+        out.push(match p {
+            Null => 110,
+            Int(_) => 105,
+            Unsigned(_) => 117,
+            Float(_) => 102,
+            Text(_) => 116,
+            Blob(_) => 98,
+        })
+    }
+    out.push(32)
+    out.to_str()
+}
+
+// Whether `p` is a text for a `?` the server took for a number or a time.
+// MySQL 8 reads a number or a date out of a text where it guessed one, and
+// from then on gives what is computed from it that type: after '1.5',
+// `SELECT ? + 1` is a decimal for '1' too.
+fn settled_by_value(guess: Int, p: Value) -> Bool {
+    let given = match p {
+        Text(_) => true,
+        Blob(_) => true,
+        _ => false,
+    }
+    given && (guess <= 19 && guess != type_null() && guess != type_varchar() || guess == type_newdecimal())
+}
+
+// What tells the server to close every statement it keeps for this
+// connection, which keeps none from now on.
+fn forget(self: Db) -> Bytes {
+    let mut out = bytes([])
+    for k in (self.kept)().values() {
+        out.push_all(close_statement(k))
+    }
+    (self.keep)(map())
+    out
+}
+
+fn close_statement(id: Bytes) -> Bytes {
+    packets(bytes([25]) + id, 0)
+}
+
+// Errors that say a prepared statement did not run and has to be prepared
+// again (ER_UNKNOWN_STMT_HANDLER, ER_NEED_REPREPARE), and that the server
+// holds as many as it may.
+fn is_stale(code: Int) -> Bool { code == 1243 || code == 1615 }
+
+fn too_many_prepared() -> Int { 1461 }
+
+// The number of the error `p` is, or 0 when it is none.
+fn number_of(p: Bytes) -> Int {
+    if p.len() >= 3 && p[0] == 255 { p.u16_le(1).to_int() } else { 0 }
 }
 
 // Take the connection for a statement; the state it was in is given back to
@@ -692,8 +1185,9 @@ fn done(self: Db, state: Int) {
     let _ = (self.move_to)(state)
 }
 
-// COM_STMT_EXECUTE: which parameters are NULL, their types, their values.
-fn execute(id: Bytes, params: List[Value]) -> Bytes {
+// What COM_STMT_EXECUTE says after the statement's number: which parameters
+// are NULL, their types, their values.
+fn execute(params: List[Value]) -> Bytes {
     let mut nulls = bytes_of(0, (params.len() + 7) / 8)
     let mut types = bytes([])
     let mut values = bytes([])
@@ -729,7 +1223,7 @@ fn execute(id: Bytes, params: List[Value]) -> Bytes {
         }
     }
     // no cursor, run once, and the types follow
-    bytes([23]) + id + bytes([0, 1, 0, 0, 0]) + nulls + bytes([1]) + types + values
+    bytes([0, 1, 0, 0, 0]) + nulls + bytes([1]) + types + values
 }
 
 // Status bits the server sends when a statement ends.
@@ -739,8 +1233,9 @@ fn status_more() -> Int { 8 }
 
 // Read a statement's whole answer: for each result (a text can hold several
 // statements, and a procedure can give several) the rows, or how many rows
-// changed.
-fn answer(self: Db, mut r: Reader, binary: Bool, was: Int) -> Result[(List[Row], Int), IoError] {
+// changed. `stale` says that the statement was not run, having to be
+// prepared again.
+fn answer(self: Db, mut r: Reader, binary: Bool, was: Int, mut stale: Bool) -> Result[(List[Row], Int), IoError] {
     let mut rows: List[Row] = []
     let mut state = was
     while true {
@@ -759,6 +1254,7 @@ fn answer(self: Db, mut r: Reader, binary: Bool, was: Int) -> Result[(List[Row],
             }
             c.int(2)
         } else if p[0] == 255 {
+            stale = is_stale(number_of(p))
             self.done(state)
             return Err(server_error(p))
         } else if p[0] == 251 {
@@ -817,9 +1313,13 @@ fn type_time() -> Int { 11 }
 
 fn type_year() -> Int { 13 }
 
+fn type_varchar() -> Int { 15 }
+
 fn type_bit() -> Int { 16 }
 
 fn type_json() -> Int { 245 }
+
+fn type_newdecimal() -> Int { 246 }
 
 fn type_blob() -> Int { 252 }
 
@@ -1272,7 +1772,8 @@ fn answers(self: Db) -> Bool {
         let was = self.start()?
         let mut r = reader(self.conn)
         r.send(bytes([14]))?
-        self.answer(mut r, false, was)
+        let mut stale = false
+        self.answer(mut r, false, was, mut stale)
     }
     ping().is_ok()
 }
