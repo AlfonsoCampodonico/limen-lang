@@ -3,7 +3,7 @@
 // tagged at sets it to the tag's version (dev/release/release.sh refuses a
 // tag it does not match), so between releases it is the last one out.
 pub fn version() -> Str {
-    "0.9.6"
+    "0.9.7"
 }
 
 // The editions this compiler checks, oldest first, each with the release
