@@ -55,6 +55,8 @@ fn rel(mut b: Bytes, at: Int, sym: Int, pcrel: Bool, log: Int, ext: Bool, typ: I
 // the global ones defined here, then the undefined ones.
 struct Symbols {
     index: List[Int],
+    // of each code's language-specific data, by the code's number
+    data_of: List[Int],
     table: Bytes,
     names: Bytes,
     locals: Int,
@@ -62,9 +64,11 @@ struct Symbols {
     undefined: Int,
 }
 
-// `starts`: each section's address in the object, by number.
+// `starts`: each section's address in the object, by number. The
+// language-specific data of each function gets a name, as clang gives it.
 fn symbols(o: obj.Obj, starts: List[Int]) -> Symbols {
     let mut index: List[Int] = o.syms.map(|_| 0)
+    let mut data_of: List[Int] = o.codes.map(|_| 0)
     let mut table = bytes([])
     // no name is at 0
     let mut names = bytes([0])
@@ -91,8 +95,26 @@ fn symbols(o: obj.Obj, starts: List[Int]) -> Symbols {
             u16(mut table, 0)
             u64(mut table, if pass == 2 { 0 } else { starts[s.sect] + s.value })
         }
+        if pass > 0 {
+            continue
+        }
+        for (i, c) in o.codes.with_index() {
+            if c.lsda < 0 {
+                continue
+            }
+            data_of[i] = next
+            next = next + 1
+            counts[0] = counts[0] + 1
+            u32(mut table, names.len())
+            names.push_all("GCC_except_table{i}".to_bytes())
+            names.push(0)
+            u8(mut table, 14)
+            u8(mut table, 4)
+            u16(mut table, 0)
+            u64(mut table, starts[4] + c.lsda)
+        }
     }
-    Symbols { index, table, names, locals: counts[0], globals: counts[1], undefined: counts[2] }
+    Symbols { index, data_of, table, names, locals: counts[0], globals: counts[1], undefined: counts[2] }
 }
 
 // The relocations of the text and of the data.
@@ -129,11 +151,13 @@ fn relocations(o: obj.Obj, index: List[Int]) -> (Bytes, Bytes) {
 
 // The compact unwind entries: each function's address and length, how its
 // frame is laid out (UNWIND_ARM64_MODE_FRAME, no other registers saved),
-// its personality routine and its language-specific data.
-fn unwind(o: obj.Obj, except_at: Int, personality: Int) -> (Bytes, Bytes) {
+// its personality routine and its language-specific data. That goes by
+// its symbol: Apple's linker before macOS 26's loses the offset of a place
+// given by its section, and takes the section's first for every function.
+fn unwind(o: obj.Obj, data_of: List[Int], personality: Int) -> (Bytes, Bytes) {
     let mut b = bytes([])
     let mut rs = bytes([])
-    for c in o.codes {
+    for (i, c) in o.codes.with_index() {
         rel(mut rs, b.len(), 1, false, 3, false, 0)
         u64(mut b, c.start)
         u32(mut b, c.len)
@@ -142,8 +166,8 @@ fn unwind(o: obj.Obj, except_at: Int, personality: Int) -> (Bytes, Bytes) {
         if c.lsda >= 0 {
             rel(mut rs, b.len(), personality, false, 3, true, 0)
             u64(mut b, 0)
-            rel(mut rs, b.len(), 4, false, 3, false, 0)
-            u64(mut b, except_at + c.lsda)
+            rel(mut rs, b.len(), data_of[i], false, 3, true, 0)
+            u64(mut b, 0)
         } else {
             u64(mut b, 0)
             u64(mut b, 0)
@@ -175,10 +199,10 @@ pub fn write(o: obj.Obj) -> Bytes {
     let data_at = round(const_at + o.rodata.len(), 16)
     let except_at = round(data_at + o.data.len(), 16)
     let unwind_at = round(except_at + o.except.len(), 16)
-    let syms = symbols(o, [0, 0, const_at, data_at])
+    let syms = symbols(o, [0, 0, const_at, data_at, except_at])
     let (rtext, rdata) = relocations(o, syms.index)
     let personality = o.by_name.get("__gcc_personality_v0").map(|i| syms.index[i]) ?? 0
-    let (entries, runwind) = unwind(o, except_at, personality)
+    let (entries, runwind) = unwind(o, syms.data_of, personality)
     let mut sections = [
         Section { name: "__text", segment: "__TEXT", data: o.text, align: 2, flags: 0x80000400, relocs: rtext },
         Section { name: "__const", segment: "__TEXT", data: o.rodata, align: 4, flags: 0, relocs: bytes([]) },
