@@ -108,6 +108,8 @@ W_TLS_FN void *w_alloc_k(size_t n, int kind);
 static inline void w_set_kids(void *o, void (*k)(void *)) { ((WHdr *)o - 1)->kids = k; }
 W_RT void *w_alloc(size_t n);
 W_TLS_FN void w_free(void *p);
+W_TLS_FN void w_arena_open(void);
+W_TLS_FN void w_arena_close(void);
 /* Free an object whose count has reached zero: drop what it refers to
    (its kids function), then free it, by kind. Dropping a child that dies
    too does not recurse: the child is queued and the outermost call frees
@@ -1160,6 +1162,7 @@ struct WFiber {
   WFiber *next;
   int park_state;                       /* W_RUNNING, W_PARKING, W_PARKED or W_NOTIFIED */
   WCatch *catch_top;                    /* innermost panic boundary */
+  struct WArena *arena;                 /* the arena it has open, innermost (limen_rt.c) */
   int cancelled;                        /* its group cancelled it: stop at the next wait */
   int wlock;                            /* guards wait */
   struct WSel *wait;                    /* the token of the wait it is parked in, if cancellable */

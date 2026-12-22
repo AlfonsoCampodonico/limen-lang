@@ -3,6 +3,7 @@
 // be streamed in chunks both ways. The client speaks TLS for https:// URLs
 // (Net.connect_tls); the server speaks TLS when its listener came from
 // Listen.on_tls, with nothing else to change.
+use arena
 use compress
 use format
 use hex
@@ -983,7 +984,7 @@ pub fn end_body(c: Conn) -> Result[(), IoError] {
 // True if it was answered.
 pub fn handle(c: Conn, handler: fn(Request) -> Response) -> Bool {
     let r = match read_request(c) {
-        Ok(req) => sendable(match catch(|| handler(req)) {
+        Ok(req) => sendable(match catch(|| arena.run(|| handler(req))) {
             Ok(r) => r,
             Err(msg) => failed(req, msg, None),
         }),
@@ -1032,7 +1033,7 @@ fn conn_loop(c: Conn, limits: Option[Server], told: Told, handler: fn(Request) -
         }
         match read_message(c, buf, limits, head_by) {
             Ok(Some((req, rest))) => {
-                let r = sendable(match catch(|| handler(req)) {
+                let r = sendable(match catch(|| arena.run(|| handler(req))) {
                     Ok(r) => r,
                     Err(msg) => failed(req, msg, limits),
                 })

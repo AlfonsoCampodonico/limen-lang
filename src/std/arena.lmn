@@ -1,0 +1,26 @@
+// Memory for one piece of work, such as a reconcile, a batch or a parsed
+// document: what it allocates lies together and is given back at once.
+//
+//     let report = arena.run(|| summarize(json.parse(body)))
+//
+// It changes where values are kept, never what they are: a program does the
+// same with and without it. Use it around work that makes many small values
+// and drops them all by the end. The http servers already run each request's
+// handler in one.
+
+foreign "limen" {
+    fn limen_arena_open()
+    fn limen_arena_close()
+}
+
+// What `f` returns, with the small values it makes allocated together.
+//
+// Nothing has to stay inside: the result, and whatever `f` puts in a
+// `Shared`, sends on a channel or gives a task, lives on as long as it is
+// used. Tasks that `f` starts allocate as usual. Calls can be nested, `f`
+// may wait, and a panic or a cancellation passes through.
+pub fn run[T](f: fn() -> T) -> T {
+    limen_arena_open()
+    defer limen_arena_close()
+    f()
+}

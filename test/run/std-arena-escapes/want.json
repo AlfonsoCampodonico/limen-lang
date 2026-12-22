@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "std-arena-escapes.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "25338725 16 267 true\n",
+  "stderr": "",
+  "exit": 0
+}
