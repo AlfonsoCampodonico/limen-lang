@@ -82,7 +82,21 @@ pub enum Node[M] {
     // a picture, a PNG or JPEG file's bytes, no larger than it is, and what
     // it shows in words, for a screen reader or when it cannot be read
     Image(Bytes, Str),
+    // what the program's window shows, and the windows there are beside it:
+    // around the whole view only
+    Windows(Node[M], List[Window[M]]),
     ..
+}
+
+// A window beside the first. It is there while the view has it: `key` says
+// which one it is from one view to the next, and `close` is the message for
+// its close button, which the program answers by leaving it out, or not.
+pub struct Window[M] {
+    pub key: Str,
+    pub title: Str,
+    pub close: M,
+    // its menus too, with a `Menus` around it
+    pub content: Node[M],
 }
 
 // A menu: its title and what is in it.
@@ -144,7 +158,7 @@ fn face[M](n: Node[M]) -> Face {
         Rows(items, i, _) => { plain("w") with items: items, value: i ?? -1 },
         Grow(x) => { face(x) with grow: true },
         Disabled(x) => { face(x) with off: true },
-        Menus(_, x) => face(x),
+        Menus(_, x) | Windows(x, _) => face(x),
         Image(data, s) => { plain("i") with text: s, data: data },
     }
 }
@@ -159,7 +173,7 @@ fn children[M](n: Node[M]) -> List[Node[M]] {
     match n {
         Column(xs) | Row(xs) => xs,
         Scroll(x) => [x],
-        Grow(x) | Disabled(x) | Menus(_, x) => children(x),
+        Grow(x) | Disabled(x) | Menus(_, x) | Windows(x, _) => children(x),
         _ => [],
     }
 }
@@ -167,7 +181,7 @@ fn children[M](n: Node[M]) -> List[Node[M]] {
 // The widget itself, out of what only places it.
 fn core[M](n: Node[M]) -> Node[M] {
     match n {
-        Grow(x) | Disabled(x) | Menus(_, x) => core(x),
+        Grow(x) | Disabled(x) | Menus(_, x) | Windows(x, _) => core(x),
         _ => n,
     }
 }
@@ -196,8 +210,6 @@ struct Out {
     ops: List[Str],
     next: Int,
     live: Map[Int, Live],
-    // the menus' fields, as last sent
-    menus: List[Str],
 }
 
 // An operation: how many fields, then each as its length and its bytes.
@@ -322,8 +334,8 @@ fn change[M](s: Shown[M], n: Node[M], mut o: Out) -> Shown[M] {
     Shown { id: s.id, node: core(n), face: f, kids: kids }
 }
 
-// The whole window: another kind of node at the top replaces it.
-fn redraw[M](shown: Option[Shown[M]], n: Node[M], mut o: Out) -> Shown[M] {
+// All of window `win`: another kind of node at the top replaces it.
+fn redraw[M](win: Int, shown: Option[Shown[M]], n: Node[M], mut o: Out) -> Shown[M] {
     match shown {
         Some(s) if s.face.kind == face(n).kind => change(s, n, mut o),
         _ => {
@@ -332,7 +344,7 @@ fn redraw[M](shown: Option[Shown[M]], n: Node[M], mut o: Out) -> Shown[M] {
                 None => {},
             }
             let s = make(n, mut o)
-            op(mut o, ["C", "{s.id}"])
+            op(mut o, ["C", "{win}", "{s.id}"])
             s
         },
     }
@@ -353,10 +365,88 @@ fn find[M](s: Shown[M], id: Int) -> Option[Node[M]] {
     None
 }
 
+// A window on screen: its number, 0 for the first, its key and title, its
+// menus' fields and what it shows.
+struct Pane[M] {
+    id: Int,
+    key: Str,
+    title: Str,
+    menus: List[Str],
+    shown: Shown[M],
+}
+
+// The first window's content, and the other windows, one for each key.
+fn windows[M](n: Node[M]) -> (Node[M], List[Window[M]]) {
+    match n {
+        Windows(x, ws) => {
+            let mut one: List[Window[M]] = []
+            for w in ws {
+                if !one.any(|x| x.key == w.key) {
+                    one.push(w)
+                }
+            }
+            (x, one)
+        },
+        // the other way round, the same
+        Menus(ms, x) => {
+            let (x, ws) = windows(x)
+            (Menus(ms, x), ws)
+        },
+        _ => (n, []),
+    }
+}
+
+fn draw[M](panes: List[Pane[M]], n: Node[M], mut o: Out) -> List[Pane[M]] {
+    let (x, ws) = windows(n)
+    for p in panes.skip(1) {
+        if !ws.any(|w| w.key == p.key) {
+            op(mut o, ["X", "{p.id}"])
+            forget(p.shown, mut o)
+        }
+    }
+    let mut out = [pane(panes.get(0), 0, "", "", x, mut o)]
+    for w in ws {
+        let was = panes.skip(1).filter(|p| p.key == w.key).get(0)
+        let id = match was {
+            Some(p) => p.id,
+            None => {
+                o.next = o.next + 1
+                o.next
+            },
+        }
+        if was.map(|p| p.title) != Some(w.title) {
+            op(mut o, ["W", "{id}", w.title])
+        }
+        out.push(pane(was, id, w.key, w.title, w.content, mut o))
+    }
+    out
+}
+
+fn pane[M](was: Option[Pane[M]], id: Int, key: Str, title: Str, n: Node[M], mut o: Out) -> Pane[M] {
+    let fields = menus(n).flat_map(|c| c.fields)
+    if fields != (was.map(|p| p.menus) ?? []) {
+        op(mut o, ["M", "{id}"] + fields)
+    }
+    Pane { id: id, key: key, title: title, menus: fields, shown: redraw(id, was.map(|p| p.shown), n, mut o) }
+}
+
+// What the state's view has in window `id` now.
+fn content[M](panes: List[Pane[M]], id: Int, n: Node[M]) -> Option[Node[M]] {
+    if id == 0 { Some(windows(n).0) } else { window(panes, id, n).map(|w| w.content) }
+}
+
+fn window[M](panes: List[Pane[M]], id: Int, n: Node[M]) -> Option[Window[M]] {
+    let p = panes.filter(|p| p.id == id).get(0)?
+    windows(n).1.filter(|w| w.key == p.key).get(0)
+}
+
 // The message for what the user did to widget `id`; None when the view no
 // longer has it.
-fn said[M](shown: Shown[M], id: Int, seq: Int, value: Int, text: Str, mut o: Out) -> Option[M] {
-    let n = find(shown, id)?
+fn said[M](panes: List[Pane[M]], id: Int, seq: Int, value: Int, text: Str, mut o: Out) -> Option[M] {
+    let n = panes.flat_map(|p| match find(p.shown, id) {
+        Some(n) => [n],
+        None => [],
+    }).get(0)?
     match n {
         Button(_, m) | DefaultButton(_, m) => {
             return Some(m)
@@ -412,15 +502,6 @@ fn menus[M](n: Node[M]) -> List[Choosable[M]] {
     }
 }
 
-// The menus, when they differ from what the window has.
-fn put_menus[M](n: Node[M], mut o: Out) {
-    let fields = menus(n).flat_map(|c| c.fields)
-    if fields != o.menus {
-        o.menus = fields
-        op(mut o, ["M"] + fields)
-    }
-}
-
 // The message of the line that was number `i` and says `text`, if it still
 // does and can be used.
 fn chosen[M](n: Node[M], i: Int, text: Str) -> Option[M] {
@@ -432,7 +513,7 @@ fn chosen[M](n: Node[M], i: Int, text: Str) -> Option[M] {
 
 // Show a window titled `title` until the user closes it, or until `inbox`
 // is closed, and give the last state. `inbox` brings messages from other
-// tasks. One window at a time. Err(Denied) without the grant, Err(Failed)
+// tasks. One `run` at a time; `Windows` in the view shows more windows. Err(Denied) without the grant, Err(Failed)
 // where there is no display.
 pub fn run[S, M](ui: Ui, title: Str, first: S, inbox: Chan[M], view: fn(S) -> Node[M], step: fn(mut S, M)) -> Result[S, IoError] {
     if !ui.allows("window") {
@@ -448,19 +529,15 @@ pub fn run[S, M](ui: Ui, title: Str, first: S, inbox: Chan[M], view: fn(S) -> No
     // however this ends, a cancelled task included, the window goes
     defer limen_ui_close()
     let mut state = first
-    let mut o = Out { ops: [], next: 0, live: map(), menus: [] }
-    let v = view(state)
-    put_menus(v, mut o)
-    let mut shown = redraw(None, v, mut o)
+    let mut o = Out { ops: [], next: 0, live: map() }
+    let mut panes = draw([], view(state), mut o)
     flush(mut o)
     // the window has taken in the last changes; until then steps gather
     let mut ready = false
     let mut dirty = false
     while true {
         if dirty && ready {
-            let v = view(state)
-            put_menus(v, mut o)
-            shown = redraw(Some(shown), v, mut o)
+            panes = draw(panes, view(state), mut o)
             dirty = false
             if !o.ops.is_empty() {
                 flush(mut o)
@@ -470,7 +547,7 @@ pub fn run[S, M](ui: Ui, title: Str, first: S, inbox: Chan[M], view: fn(S) -> No
         let msg = select {
             e = events.recv() => match e {
                 Some((id, seq, value, text)) => {
-                    if id == 0 {
+                    if id == 0 && value == 0 {
                         return Ok(state)
                     }
                     if id == -2 {
@@ -479,16 +556,18 @@ pub fn run[S, M](ui: Ui, title: Str, first: S, inbox: Chan[M], view: fn(S) -> No
                     if id == -1 {
                         ready = true
                         None
+                    } else if id == 0 {
+                        window(panes, value, view(state)).map(|w| w.close)
                     } else if id == -3 {
                         // Enter in a field, which may be ahead of what the
                         // window shows: the state has all that was typed
-                        entered(view(state))
+                        content(panes, value, view(state)).flat_map(|n| entered(n))
                     } else if id == -4 {
-                        chosen(view(state), value, text)
+                        content(panes, seq, view(state)).flat_map(|n| chosen(n, value, text))
                     } else {
                         // the view has the last word on what a widget holds
                         dirty = true
-                        said(shown, id, seq, value, text, mut o)
+                        said(panes, id, seq, value, text, mut o)
                     }
                 },
                 None => None,
@@ -633,7 +712,7 @@ pub fn start[S, M](first: S, view: fn(S) -> Node[M], step: fn(mut S, M)) -> Tria
     Trial { state: first, view: view, step: step }
 }
 
-// Every widget in the window, in order, with whether it can be used.
+// Every widget of a window, in order, with whether it can be used.
 fn all[M](n: Node[M], on: Bool) -> List[(Node[M], Bool)] {
     let on = on && !face(n).off
     let mut out = [(core(n), on)]
@@ -641,6 +720,12 @@ fn all[M](n: Node[M], on: Bool) -> List[(Node[M], Bool)] {
         out = out + all(c, on)
     }
     out
+}
+
+// The same for all the windows.
+fn everything[M](n: Node[M]) -> List[(Node[M], Bool)] {
+    let (x, ws) = windows(n)
+    all(x, true) + ws.flat_map(|w| all(w.content, true))
 }
 
 // A message from a task, or from anywhere.
@@ -652,7 +737,7 @@ pub fn tell[S, M](mut self: Trial[S, M], m: M) {
 // Do what `pick` finds in the first widget it knows, among those in use.
 fn act[S, M](mut self: Trial[S, M], pick: fn(Node[M]) -> Option[M]) -> Bool {
     let v = self.view
-    for (n, on) in all(v(self.state), true) {
+    for (n, on) in everything(v(self.state)) {
         if !on {
             continue
         }
@@ -689,7 +774,8 @@ pub fn enter[S, M](mut self: Trial[S, M], hint: Str, text: Str) -> Bool {
 // is not for use.
 pub fn menu[S, M](mut self: Trial[S, M], text: Str) -> Bool {
     let v = self.view
-    for c in menus(v(self.state)) {
+    let (x, ws) = windows(v(self.state))
+    for c in menus(x) + ws.flat_map(|w| menus(w.content)) {
         match c.msg {
             Some(m) if c.fields[1] == text => {
                 self.tell(m)
@@ -699,6 +785,19 @@ pub fn menu[S, M](mut self: Trial[S, M], text: Str) -> Bool {
         }
     }
     false
+}
+
+// Press the close button of the window beside the first that is titled
+// `title`; false when there is none.
+pub fn close_window[S, M](mut self: Trial[S, M], title: Str) -> Bool {
+    let v = self.view
+    match windows(v(self.state)).1.filter(|w| w.title == title).get(0) {
+        Some(w) => {
+            self.tell(w.close)
+            true
+        },
+        None => false,
+    }
 }
 
 // Choose the choice, or pick the row, that says `text`.
@@ -713,7 +812,7 @@ pub fn choose[S, M](mut self: Trial[S, M], text: Str) -> Bool {
 // field holds, a row.
 pub fn shows[S, M](self: Trial[S, M], text: Str) -> Bool {
     let v = self.view
-    all(v(self.state), true).any(|x| {
+    everything(v(self.state)).any(|x| {
         let f = face(x.0)
         f.text == text && f.kind != "c" && f.kind != "r" && f.kind != "s" || f.items.contains(text)
     })

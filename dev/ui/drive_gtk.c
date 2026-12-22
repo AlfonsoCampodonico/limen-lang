@@ -6,7 +6,7 @@
      kKINDN tick    oKINDN I choose    wKINDN I pick a row
      m I choose line I of the menus
      e Enter in the first field    p a picture, to UI_SHOT-0.png, UI_SHOT-1.png, ...
-     q the close button
+     q the close button; pN and qN are for the Nth window, 0 the first
    A file dialog is worked by UI_PICK, "PATH;PATH;...", one for each in turn:
    the file to pick, or "" to cancel. A picture of it goes to UI_SHOT-pick.png. */
 #include "../../src/runtime/limen_ui_gtk.c"
@@ -20,7 +20,12 @@ static Ui *nth(char k, int n) {
   }
   return NULL;
 }
-static void picture(void) {
+/* window n, in the order they opened */
+static GtkWidget *window(int n) {
+  for (int i = 0; i < 100000; i++) if (ui_win(i) && n-- == 0) return ui_win(i)->window;
+  return ui_window;
+}
+static void picture(GtkWidget *ui_window) {
   int w = gtk_widget_get_width(ui_window), h = gtk_widget_get_height(ui_window);
   GtkSnapshot *s = gtk_snapshot_new();
   gdk_paintable_snapshot(gtk_widget_paintable_new(ui_window), s, w, h);
@@ -33,15 +38,15 @@ static void picture(void) {
 static gboolean act(gpointer data) {
   char *c = data, *text = "";
   Ui *u = NULL;
-  if (c[0] == 'e') c = "ef0";
+  if (strcmp(c, "e") == 0) c = "ef0";
   if (c[0] == 'm') {
     char name[40];
     snprintf(name, sizeof name, "menu.i%d", atoi(c + 1));
     if (!gtk_widget_activate_action(ui_window, name, NULL)) fprintf(stderr, "ui drive: no menu line %s\n", c + 1);
     return G_SOURCE_REMOVE;
   }
-  if (c[1]) {
-    text = c + 3 + (c[3] == ' ');
+  if (c[1] && c[0] != 'p' && c[0] != 'q') {
+    text = c[3] ? c + 3 + (c[3] == ' ') : "";
     if (!(u = nth(c[1], c[2] - '0'))) { fprintf(stderr, "ui drive: no widget for %s\n", c); return G_SOURCE_REMOVE; }
   }
   switch (c[0]) {
@@ -50,15 +55,15 @@ static gboolean act(gpointer data) {
       int at = gtk_editable_get_position(GTK_EDITABLE(u->inner));
       gtk_editable_insert_text(GTK_EDITABLE(u->inner), text, -1, &at);
       gtk_editable_set_position(GTK_EDITABLE(u->inner), at);
-      if (c[0] == 'x') act("e");
+      if (c[0] == 'x') act((char[]){ 'e', c[1], c[2], 0 });
       break;
     }
     case 'k': gtk_check_button_set_active(GTK_CHECK_BUTTON(u->inner), !gtk_check_button_get_active(GTK_CHECK_BUTTON(u->inner))); break;
     case 'o': gtk_drop_down_set_selected(GTK_DROP_DOWN(u->inner), (guint)atoi(text)); break;
     case 'w': gtk_single_selection_set_selected(GTK_SINGLE_SELECTION(gtk_list_view_get_model(GTK_LIST_VIEW(u->inner))), (guint)atoi(text)); break;
     case 'e': g_signal_emit_by_name(gtk_editable_get_delegate(GTK_EDITABLE(u->inner)), "activate"); break;
-    case 'p': picture(); break;
-    case 'q': gtk_window_close(GTK_WINDOW(ui_window)); break;
+    case 'p': picture(window(c[1] ? c[1] - '0' : 0)); break;
+    case 'q': gtk_window_close(GTK_WINDOW(window(c[1] ? c[1] - '0' : 0))); break;
   }
   return G_SOURCE_REMOVE;
 }
@@ -81,13 +86,13 @@ static gboolean tick(gpointer d) {
   if (op[1] == 'm' && now - acted < 20000000) {
     char name[16];
     snprintf(name, sizeof name, "i%d", atoi(op + 2));
-    if (!ui_acts || !g_action_group_get_action_enabled(ui_acts, name)) return G_SOURCE_CONTINUE;
+    if (!ui_win(0)->acts || !g_action_group_get_action_enabled(ui_win(0)->acts, name)) return G_SOURCE_CONTINUE;
   }
   char *end = strchr(op, ';');
   left = end ? end + 1 : op + strlen(op);
   if (end) *end = 0;
   before = ms;
-  waits = op[1] != 'p' && op[1] != 'q';
+  waits = op[1] != 'p' && strcmp(op + 1, "q") != 0;
   acted = g_get_monotonic_time();
   act(op + 1);
   return G_SOURCE_CONTINUE;
@@ -126,9 +131,7 @@ static gboolean pick(gpointer data) {
       set = TRUE;
       return G_SOURCE_CONTINUE;
     }
-    ui_window = w;
-    picture();
-    ui_window = NULL;
+    picture(w);
     gboolean some = *picks && *picks != ';';
     picks = end ? end + 1 : picks + strlen(picks);
     set = FALSE;
