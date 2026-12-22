@@ -248,7 +248,7 @@ pub fn skip_string(bs: List[Int], i: Int) -> Option[Int] {
 }
 
 // The index just past the `}` that closes a brace opened before `i`.
-fn skip_braces(bs: List[Int], i: Int) -> Option[Int] {
+pub fn skip_braces(bs: List[Int], i: Int) -> Option[Int] {
     let n = bs.len()
     let mut j = i
     let mut depth = 0

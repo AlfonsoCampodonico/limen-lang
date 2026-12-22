@@ -518,6 +518,113 @@ fn fmt_float(x: Float, prec: Int, percent: Bool) -> Str {
     if percent { (x * 100.0).to_fixed(prec) + "%" } else { x.to_fixed(prec) }
 }
 
+// `x` with one digit before the point, `prec` after it (0 to 30) and an
+// exponent of at least two digits, `1.235e+04`, rounded as `to_fixed`
+// rounds: exactly, ties to even. When `digits` is not 0 it is how many
+// digits to keep instead, without the zeros at the end. `kind` is the
+// exponent's letter.
+//
+// It works on every digit `x` has: one that is not whole is `m / 2^e`,
+// which is `m * 5^e / 10^e`, so its digits are those of `m * 5^e`.
+fn fmt_sci(x: Float, prec: Int, digits: Int, kind: Str) -> Str {
+    let a = x.abs()
+    if x != x || a == a + a && a != 0.0 {
+        return x.to_fixed(0)
+    }
+    // the sign -0.0 has too
+    let sign = if x.to_fixed(0).starts_with("-") { "-" } else { "" }
+    let mut m = a
+    let mut e = 0
+    // past 2^53 every Float is whole
+    while m < 9007199254740992.0 && m != m.to_int().to_float() {
+        m = m * 2.0
+        e = e + 1
+    }
+    let mut ds = m.to_fixed(0)
+    if e > 0 {
+        // the product in base 10^9, lowest first
+        let base = 1000000000
+        let mut limbs: List[Int] = []
+        let mut rest = m.to_int()
+        while rest > 0 {
+            limbs.push(rest % base)
+            rest = rest / base
+        }
+        let mut left = e
+        while left > 0 {
+            let mut by = 1
+            // 5^13 and a limb multiply within an Int
+            let mut k = left.min(13)
+            left = left - k
+            while k > 0 {
+                by = by * 5
+                k = k - 1
+            }
+            let mut carry = 0
+            for i in 0..<limbs.len() {
+                let t = limbs[i] * by + carry
+                limbs[i] = t % base
+                carry = t / base
+            }
+            while carry > 0 {
+                limbs.push(carry % base)
+                carry = carry / base
+            }
+        }
+        let mut out: List[Str] = []
+        let mut i = limbs.len() - 1
+        while i >= 0 {
+            let t = limbs[i].to_str()
+            out.push(if i == limbs.len() - 1 { t } else { "000000000".slice(t.len(), 9) + t })
+            i = i - 1
+        }
+        ds = out.join("")
+    }
+    // the first digit's power of ten
+    let mut power = if a == 0.0 { 0 } else { ds.len() - 1 - e }
+    let keep = if digits > 0 { digits } else { prec.max(0).min(30) + 1 }
+    let mut kept = ds
+    if ds.len() > keep {
+        let bs = ds.bytes()
+        // past half, or half exactly after an odd digit
+        let mut up = bs[keep] > 53
+        if bs[keep] == 53 {
+            up = bs[keep - 1] % 2 == 1
+            for i in keep + 1..<bs.len() {
+                if bs[i] != 48 {
+                    up = true
+                }
+            }
+        }
+        kept = ds.slice(0, keep)
+        if up {
+            // the nines at the end turn to zeros and the digit before them
+            // goes up by one
+            let mut k = keep
+            while k > 0 && bs[k - 1] == 57 {
+                k = k - 1
+            }
+            let zeros = "0000000000000000000000000000000"
+            if k == 0 {
+                kept = "1" + zeros.slice(0, keep - 1)
+                power = power + 1
+            } else {
+                kept = ds.slice(0, k - 1) + (bs[k - 1] - 47).to_str() + zeros.slice(0, keep - k)
+            }
+        }
+    }
+    if digits > 0 {
+        while kept.len() > 1 && kept.ends_with("0") {
+            kept = kept.slice(0, kept.len() - 1)
+        }
+    } else {
+        kept = kept + "0000000000000000000000000000000".slice(kept.len(), keep.max(kept.len()))
+    }
+    let point = if kept.len() > 1 { "." + kept.slice(1, kept.len()) } else { "" }
+    let p = power.abs()
+    sign + kept.slice(0, 1) + point + kind + (if power < 0 { "-" } else { "+" }) + (if p < 10 { "0" } else { "" }) + p.to_str()
+}
+
 // `text` laid out as a spec says: for a `number`, a `+` before one that is
 // not negative (`plus`) and `sep` between groups of `every` digits; then
 // zeros after the sign (`zero`), or `fill` to `width` code points, on the

@@ -763,6 +763,40 @@ fn interpolation(p: Parser, src: Str, at: Int) -> Parsed[ast.Expr] {
     if found.is_some() && code.trim() == "" {
         return Err(error("E0007", ast.Span { file: p.file, lo: at, hi: at + code.len() }, "empty interpolation before the format spec"))
     }
+    let (e, p) = interpolated(p, code, at, if found.is_none() { "`\}` to close the interpolation" } else { "`:` and a format spec, or `\}`" })?
+    match found {
+        None => Ok((e, p)),
+        Some(f) => {
+            let text = f.1
+            let ssp = ast.Span { file: p.file, lo: at + f.2, hi: at + f.2 + text.len() }
+            let spec = match fmtspec.parse(text) {
+                Ok(spec) => spec,
+                Err(m) => {
+                    return Err(error("E0150", ssp, m).note(fmtspec.forms()))
+                },
+            }
+            // the spec's text, then the width's code and the precision's,
+            // those there are
+            let mut args = [mk(EStr([SPLit(text)]), ssp)]
+            let mut p = p
+            for code in [spec.width_code, spec.prec_code] {
+                match code {
+                    Some(c) => {
+                        let (x, next) = interpolated(p, c.text, ssp.lo + c.at, "`\}` to close the format spec's code")?
+                        args.push(x)
+                        p = next
+                    },
+                    None => {},
+                }
+            }
+            Ok((mk(EMethod(e, "fmt$", ssp, args), merge(e.span, ssp)), p))
+        },
+    }
+}
+
+// The expression that is all of `code`, found at `at` in the file; `after`
+// is what may follow it.
+fn interpolated(p: Parser, code: Str, at: Int, after: Str) -> Parsed[ast.Expr] {
     let toks = match lexer.lex_at(code, at) {
         Ok(toks) => toks,
         Err(e) => {
@@ -772,22 +806,9 @@ fn interpolation(p: Parser, src: Str, at: Int) -> Parsed[ast.Expr] {
     // its own tokens, but the file's count of `?.`
     let (e, sub) = parse_expr(Parser { toks, pos: 0, safes: p.safes, file: p.file, depth: p.depth, src: p.src, lazy: false })?
     if !sub.at_end() {
-        return Err(sub.expected(if found.is_none() { "`\}` to close the interpolation" } else { "`:` and a format spec, or `\}`" }))
+        return Err(sub.expected(after))
     }
-    match found {
-        None => Ok((e, { p with safes: sub.safes })),
-        Some(f) => {
-            let text = f.1
-            let ssp = ast.Span { file: p.file, lo: at + f.2, hi: at + f.2 + text.len() }
-            match fmtspec.parse(text) {
-                Ok(_) => {},
-                Err(m) => {
-                    return Err(error("E0150", ssp, m).note(fmtspec.forms()))
-                },
-            }
-            Ok((mk(EMethod(e, "fmt$", ssp, [mk(EStr([SPLit(text)]), ssp)]), merge(e.span, ssp)), { p with safes: sub.safes }))
-        },
-    }
+    Ok((e, { p with safes: sub.safes }))
 }
 
 fn lex_error(e: lexer.LexError, file: Int) -> ParseError {

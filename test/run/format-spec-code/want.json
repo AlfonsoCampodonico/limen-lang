@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "format-spec-code.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[ada     ] [     ada] [***ada***] [00000042] [ada     ]\n[1234.568] [    1,234.57] [ +1234.6] [ 50.000%] [______ff]\n[     price] [ada   ] [ ada]\n[ada] [ada] [-7] [1235] [0.500000000000000000000000000000]\n  value\n  width\n  precision\n[    1.00]\n[   2.500] [   2.500e+00]\n[\"a.......|\", \"bcd.....|\"]\n<td>     &lt;b&gt;</td>\n       1|\n",
+  "stderr": "",
+  "exit": 0
+}

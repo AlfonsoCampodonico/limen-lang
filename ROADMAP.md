@@ -494,7 +494,8 @@ decided, and built, before it, though none breaks a program written today:
 - Formatting inside interpolation (done): `"{total:.2}"`, `"{n:>8}"`,
   `"{id:x}"`, `"{n:,}"`, `"{r:.1%}"`, checked against the value's type at
   compile time (E0150). In 1.0 because it fixes what `:` means inside a
-  string's braces. Not yet: widths from a variable, scientific notation.
+  string's braces. A width or a precision can be code, `"{name:<{w}}"`,
+  and `"{x:.3e}"` writes an exponent.
 - Tagged strings (done): a string literal handed to a function in pieces,
   the text apart from the values, as JavaScript's tagged templates do, so
   `sql"select * from users where id = {id}"` makes a statement with a

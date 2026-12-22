@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "format-spec-width-type.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0201",
+  "says": "expected `Int`, found `Str`"
+}

@@ -1,0 +1,44 @@
+use html
+
+fn say(out: Stdout, what: Str, n: Int) -> Int {
+    out.print("  {what}")
+    n
+}
+
+struct Column {
+    title: Str,
+    width: Int,
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let name = "ada"
+    let w = 8
+    let places = 3
+    let x = 1234.56789
+    let col = Column { title: "price", width: 10 }
+    out.print("[{name:<{w}}] [{name:>{w}}] [{name:*^{w + 1}}] [{42:0{w}}] [{name:{w}}]")
+    out.print("[{x:.{places}}] [{x:>{w + 4},.{places - 1}}] [{x:+{w}.1}] [{0.5:{w}.{places}%}] [{255:_>{w}x}]")
+    out.print("[{col.title:>{col.width}}] [{name:<{[4, 6].max() ?? 0}}] [{name:>{"ab}c".len()}}]")
+    // a width too small, or below zero, keeps the text whole; a precision
+    // stays within 0 to 30
+    out.print("[{name:>{1}}] [{name:>{0 - 5}}] [{-7:0{0 - 5}}] [{x:.{0 - 2}}] [{0.5:.{99}}]")
+    // the value first, then the width, then the precision
+    let line = "{say(out, "value", 1).to_float():{say(out, "width", 8)}.{say(out, "precision", 2)}}"
+    out.print("[{line}]")
+    let f: Float32 = 2.5
+    out.print("[{f:{w}.{places}}] [{f:{w + 4}.{places}e}]")
+    // in a closure, a tagged string and a multi-line one
+    out.print("{["a", "bcd"].map(|n| "{n:.<{w}}|")}")
+    out.print(html"<td>{"<b>":>{w}}</td>".to_str())
+    out.print("""
+        {1:>{
+            w
+        }}|
+        """)
+}
+
+test "a width from code" {
+    let w = 5
+    assert_eq("{1:>{w}}", "    1")
+}
