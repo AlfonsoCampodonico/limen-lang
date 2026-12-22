@@ -35,6 +35,7 @@ fn own() -> List[(Str, Bytes)] {
         ("eval_prims.lmn", embed_bytes("eval_prims.lmn")),
         ("eval_value.lmn", embed_bytes("eval_value.lmn")),
         ("exhaust.lmn", embed_bytes("exhaust.lmn")),
+        ("exports.lmn", embed_bytes("exports.lmn")),
         ("explain.lmn", embed_bytes("explain.lmn")),
         ("ffi.lmn", embed_bytes("ffi.lmn")),
         ("floats.lmn", embed_bytes("floats.lmn")),

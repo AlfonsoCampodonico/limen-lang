@@ -5917,6 +5917,28 @@ W_RT void w_wasm_abandon(WCatch *c) {
 #endif
 }
 
+/* clang 22 and later leave the exception's tag to the C library, which may
+   not have it yet */
+#if defined(__clang_major__) && __clang_major__ >= 22
+__asm__(".tagtype __c_longjmp i32\n.weak __c_longjmp\n__c_longjmp:\n");
+#endif
+__attribute__((noinline)) W_RT int w_guarded(WCatch *c, int (^body)(void)) {
+  WCatch **slot = w_catch_slot();
+  if (_setjmp(c->jb)) return -1;
+  if (slot) *slot = c;
+  return body();
+}
+W_RT void w_guard_end(WCatch *c) {
+  WCatch **slot = w_catch_slot();
+  if (slot) *slot = c->prev;
+  w_catch_end(c);
+}
+/* What clang's blocks ask of their runtime: no block outlives the call it is
+   made for, so none is copied. */
+void *_NSConcreteStackBlock[32];
+void _Block_object_assign(void *to, const void *from, const int flags) { (void)to; (void)from; (void)flags; }
+void _Block_object_dispose(const void *o, const int flags) { (void)o; (void)flags; }
+
 /* ---- the fibers' stacks ---- */
 
 char *w_wasm_sp_min;   /* the running task's stack ends here, less room for the runtime's own frames; NULL in main */
@@ -5940,7 +5962,7 @@ W_RT void w_fiber_free(void *p) {
   WFiber *f = (WFiber *)p;
   WWorker *w = &w_wasm_worker;
   if (f->map) {
-    if (w->npool < 16) { *(char **)f->map = w->pool; w->pool = f->map; w->npool++; }
+    if (w->npool < 16 && f->map_size == w_stack_size) { *(char **)f->map = w->pool; w->pool = f->map; w->npool++; }
     else free(f->map);
   }
   free(f->save);
@@ -5948,7 +5970,7 @@ W_RT void w_fiber_free(void *p) {
 }
 static void w_wasm_stack(WFiber *f) {
   WWorker *w = &w_wasm_worker;
-  if (w->pool) { f->map = w->pool; w->pool = *(char **)f->map; w->npool--; }
+  if (w->pool && f->want == w_stack_size) { f->map = w->pool; w->pool = *(char **)f->map; w->npool--; }
   else f->map = (char *)w_raw(f->want);
   f->map_size = f->want;
   f->sp = (void *)((uintptr_t)(f->map + f->want) & ~(uintptr_t)15);
@@ -6068,11 +6090,13 @@ W_RT void w_wasm_tick(void) {
   else if (d > 2000000 && w_wasm_every > 64) w_wasm_every /= 2;
   (void)w_wasm_timers();
 }
-/* Run what can run. Returns 0 once main has ended, otherwise how long until
-   the next timer, in ns, or -1 when nothing is left that could wake a task. */
-static int64_t w_wasm_run(void) {
+/* Run what can run. Returns 0 once main has ended, *done is set or it is
+   past `until` (when that is not 0); otherwise how long until the next
+   timer, in ns, or -1 when nothing is left that could wake a task. */
+static int64_t w_wasm_run(const int32_t *done, int64_t until) {
   WWorker *w = &w_wasm_worker;
   for (;;) {
+    if ((done && *done) || (until && w_mono_ns() > until)) return 0;
     /* now and then the timers first, so tasks that never stop waking each
        other do not hold up a deadline */
     if (w_tm_n > 0 && !w_virtual && ++w->tick % W_GLOBAL_EVERY == 0) (void)w_wasm_timers();
@@ -6088,7 +6112,9 @@ static int64_t w_wasm_run(void) {
     if (!f->next) w_global_tail = NULL;
     f->next = NULL;
     w_wasm_queued--;
+#ifndef LIMEN_WASM_NO_TASKS
     if (!f->map && f != w_main_fiber) w_wasm_stack(f);
+#endif
     w->current = f;
     if (w_prof_calls) w_prof_set(f->prof);
     int ended = w_wasm_resume(f);
@@ -6103,7 +6129,7 @@ static int64_t w_wasm_run(void) {
     a(w->after_arg);
   }
 }
-W_RT void w_run(void (*entry)(void *), void *arg) {
+static void w_wasm_start(void) {
   /* a task's stack holds only what C keeps in memory: the locals WebAssembly
      itself holds are elsewhere */
   w_stack_size = 256 * 1024;
@@ -6111,12 +6137,15 @@ W_RT void w_run(void (*entry)(void *), void *arg) {
   if (e && atol(e) > 0) w_stack_size = (size_t)atol(e) * 1024;
   if (w_stack_size < 2 * W_WASM_ROOM) w_stack_size = 2 * W_WASM_ROOM;
   w_self_tls = &w_wasm_worker; w_stk_get()->self = &w_wasm_worker;
+}
+W_RT void w_run(void (*entry)(void *), void *arg) {
+  w_wasm_start();
   w_main_fiber = &w_wasm_main;
   w_wasm_main.entry = entry; w_wasm_main.arg = arg;
   w_wasm_main.sp = w_wasm_sp() - 1024;   /* main has the rest of the program's own stack */
   w_ready(&w_wasm_main);
   for (;;) {
-    int64_t d = w_wasm_run();
+    int64_t d = w_wasm_run(NULL, 0);
     if (d == 0) break;
     if (d < 0) w_fatal_c("all tasks are blocked (deadlock)", "every task is waiting");
     struct timespec ts = { (time_t)(d / 1000000000), (long)(d % 1000000000) };
@@ -6230,4 +6259,97 @@ W_WASM_REFUSE(void, w_sock_release_fd, (int fd))
 W_WASM_REFUSE(void, w_tls_release, (WCap *c))
 /* a C call that blocks blocks the program: there is one thread */
 W_RT void w_block_wait(WBlock *b) { b->run(b); b->pooled = 0; }
+
+#ifdef LIMEN_WASM_LIB
+/* ---- a library: functions JavaScript calls ----
+   A program with `@export` functions is built without a main. JavaScript
+   (limen_wasm.js) writes a call's arguments into memory from limen_alloc,
+   starts it with limen_call, and runs the scheduler with limen_run until the
+   call's state says it is over; a call is a task, so several can be under
+   way at once. w_export_run, which cgen writes, reads the arguments, calls
+   the function and writes its result. Values cross as bytes: numbers little
+   endian, a Str or Bytes its length (32 bits) then its bytes, a list its
+   length then its items, a struct its fields, an enum its variant (32 bits)
+   then what it holds. */
+typedef struct { const char *p, *end; } WIn;
+static void w_in(WIn *in, void *to, size_t n) {
+  if ((size_t)(in->end - in->p) < n) w_panic_c("a call from JavaScript ends early", "?");
+  memcpy(to, in->p, n);
+  in->p += n;
+}
+static inline uint32_t w_in_len32(WIn *in) { uint32_t n; w_in(in, &n, 4); return n; }
+static WStr *w_in_str(WIn *in) {
+  uint32_t n = w_in_len32(in);
+  if ((size_t)(in->end - in->p) < n) w_panic_c("a call from JavaScript ends early", "?");
+  WStr *s = Str_from(in->p, (int64_t)n);
+  in->p += n;
+  return s;
+}
+static inline void w_out(WBuf *b, const void *p, size_t n) { buf_putn(b, (const char *)p, (int64_t)n); }
+static void w_out_len32(WBuf *b, int64_t n) {
+  if (n > INT32_MAX) w_panic_c("too long to give to JavaScript", "?");
+  uint32_t k = (uint32_t)n;
+  w_out(b, &k, 4);
+}
+static void w_out_str(WBuf *b, WStr *s) { w_out_len32(b, s->len); w_out(b, s->data, (size_t)s->len); }
+
+/* A call. JavaScript reads the first three fields. */
+typedef struct {
+  int32_t state;             /* 0: under way; 1: returned, `out` is the result; 2: panicked, `out` is the message, a NUL and the place */
+  char *out; int32_t out_len;
+  int32_t fn; char *in; int32_t in_len;
+  WBuf buf;                  /* the result as it is written */
+} WExport;
+static void w_export_run(int32_t fn, WIn *in, WBuf *out);
+
+static void w_export_entry(void *p) {
+  WExport *x = (WExport *)p;
+  WCatch c;
+  w_catch_init(&c);
+  c.prev = NULL;
+  WCatch **slot = w_catch_slot();
+  if (_setjmp(c.jb) == 0) {
+    WCatch *guard __attribute__((cleanup(w_catch_land))) = &c;
+    *slot = &c;
+    WIn in = { x->in, x->in + x->in_len };
+    buf_init(&x->buf);
+    w_export_run(x->fn, &in, &x->buf);
+    *slot = NULL;
+    w_catch_release(&c);
+    x->out = x->buf.p; x->out_len = (int32_t)x->buf.len;
+    x->state = 1;
+  } else {
+    w_catch_release(&c);
+    free(x->buf.p);
+    size_t m = strlen(c.msg), w = strlen(c.where);
+    x->out = (char *)w_raw(m + 1 + w); x->out_len = (int32_t)(m + 1 + w);
+    memcpy(x->out, c.msg, m + 1); memcpy(x->out + m + 1, c.where, w);
+    free(c.msg); free(c.where);
+    x->state = 2;
+  }
+  fflush(stdout);
+}
+#define W_EXPORT(name) __attribute__((export_name(#name))) name
+void W_EXPORT(limen_init)(void) { w_init(0, NULL); w_wasm_start(); }
+void *W_EXPORT(limen_alloc)(int32_t n) { return w_raw((size_t)n); }
+/* `in` is the call's from here on */
+WExport *W_EXPORT(limen_call)(int32_t fn, char *in, int32_t len) {
+  WExport *x = (WExport *)w_raw(sizeof *x);
+  memset(x, 0, sizeof *x);
+  x->fn = fn; x->in = in; x->in_len = len;
+  size_t stack = w_stack_size > 1 << 20 ? w_stack_size : 1 << 20;
+  w_ready(w_fiber_new(w_export_entry, x, stack));
+  return x;
+}
+/* Runs what can run, until x (if given) is over or about ms have passed
+   (if not 0). Returns how many ms until something can run again, 0 when
+   it can now, or -1 when nothing will. */
+double W_EXPORT(limen_run)(const WExport *x, double ms) {
+  int64_t d = w_wasm_run(x ? &x->state : NULL, ms > 0 ? w_mono_ns() + (int64_t)(ms * 1e6) : 0);
+  return d > 0 ? (double)d / 1e6 : (double)d;
+}
+void W_EXPORT(limen_end)(WExport *x) { free(x->in); free(x->out); free(x); }
+/* for tests: how many objects are alive */
+double W_EXPORT(limen_live)(void) { return (double)w_live(); }
+#endif
 #endif /* LIMEN_WASM */

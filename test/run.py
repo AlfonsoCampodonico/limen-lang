@@ -57,7 +57,8 @@ alive; --asan builds with AddressSanitizer and UBSan, as CI does.
 another platform (`limen build --target NAME`), and --runner CMD runs them
 (`qemu-aarch64`, for one this machine can't run itself); those that link a
 foreign library are left out, and with no LIMEN_TARGET_LIBS those that may
-use TLS.
+use TLS. --target wasi-wasm32 runs what a WebAssembly program can do, under
+wasmtime ($WASMTIME); it needs wasm-opt too.
 
   python3 test/run.py [--limen PATH] [--asan] [--tsan] [--target NAME [--runner CMD]] [--shard K/N] [-j N] [PREFIX...]
 
@@ -134,6 +135,7 @@ class Runner:
         target = shutil.which(opts.limen) or opts.limen
         os.symlink(os.path.abspath(target), os.path.join(bindir, "limen"))
         self.steps_env = dict(self.env, PATH=bindir + os.pathsep + self.env.get("PATH", ""))
+        self.wasmtime = os.environ.get("WASMTIME", "wasmtime")
         self.native_env = dict(self.env)
         self.target = ["--target", opts.target] if opts.target else []
         self.runner = shlex.split(opts.runner or "")
@@ -174,6 +176,19 @@ class Runner:
         if code != 0:
             return None, "build failed (exit %d): %s%s" % (code, out[:400], err[:800])
         return exe, None
+
+    def run_wasm(self, case, want):
+        """The case as WebAssembly, as run_native gives it."""
+        exe = os.path.join(self.tmp, os.path.basename(case) + ".wasm")
+        code, out, err = self.sh([self.limen, "build", "--dev", "--target", WASM, want["file"], "-o", exe], case, self.env, timeout=3 * TIMEOUT)
+        if code != 0:
+            return None, "build failed (exit %d): %s%s" % (code, out[:400], err[:800])
+        argv = [self.wasmtime, "run", "-W", "exceptions=y,max-wasm-stack=8000000", "--dir", "/"]
+        for k, v in dict(want.get("env") or {}, LIMEN_LEAKCHECK="1").items():
+            argv += ["--env", "%s=%s" % (k, v)]
+        r = self.sh(argv + [exe] + grant_flags(want) + ["--"] + want.get("args", []), case, self.env, want.get("stdin_cmd"))
+        os.remove(exe)
+        return r, None
 
     def run_native(self, case, want, env, tag, extra_env=None):
         exe, problem = self.build(case, want, env, tag)
@@ -297,14 +312,17 @@ class Runner:
                 problems.append("tsan: exit %d, stdout %r, stderr %r" % (code, out[:400], err[:800]))
             return problems
         # built and run natively, and (but for refusals) through eval
-        r, problem = self.run_native(case, want, self.native_env, "bin")
-        if problem and self.target and ("links foreign libraries" in problem or "this program may use TLS" in problem):
+        if self.opts.target == WASM:
+            r, problem = self.run_wasm(case, want)
+        else:
+            r, problem = self.run_native(case, want, self.native_env, "bin")
+        if problem and self.target and ("links foreign libraries" in problem or "this program may use TLS" in problem or "has no C libraries" in problem):
             self.left_out += 1
             return []
         if problem:
             return [problem]
         ncode, nout, nerr = r
-        ev = self.run_eval(case, want) if not self.opts.no_eval else None
+        ev = self.run_eval(case, want) if not (self.opts.no_eval or self.opts.target == WASM) else None
         if kind == "same":
             if ev is not None:
                 ecode, eout, eerr = ev
@@ -516,6 +534,24 @@ def grant_flags(want):
     return flags
 
 
+# What a WebAssembly program does differently, so these cases say nothing of
+# it: it has one thread, a read of stdin that stops every task, no OpenSSL,
+# and no /etc/localtime; and a WASI host does not follow an absolute link.
+WASM = "wasi-wasm32"
+NOT_WASM = ["cancel-checkpoints", "stdin-all", "stdin-cancel", "stdin-lines", "stdin-ready", "crypto-vectors", "time-zones-system", "fs-links"]
+
+
+def for_wasm(path):
+    """Whether the case in this directory runs as WebAssembly: a program that only computes, or
+    uses the files, clock and streams WASI has."""
+    if os.path.basename(path) in NOT_WASM:
+        return False
+    with open(os.path.join(path, "want.json"), "rb") as f:
+        want = json.loads(f.read().decode("utf-8", "surrogateescape"))
+    needs = [g.split("=")[0] for g in want.get("grants", [])]
+    return want["kind"] in ("out", "exits", "panics", "same") and "server" not in want and not any(g in ("net", "listen", "exec", "foreign") for g in needs)
+
+
 def first_diff(a, b):
     la, lb = a.split("\n"), b.split("\n")
     for n, (x, y) in enumerate(zip(la, lb), 1):
@@ -548,6 +584,8 @@ def main():
     names = sorted(where)
     if opts.prefixes:
         names = [n for n in names if any(n.startswith(p) for p in opts.prefixes)]
+    if opts.target == WASM:
+        names = [n for n in names if for_wasm(where[n])]
     if opts.shard:
         k, n_ = (int(x) for x in opts.shard.split("/"))
         names = names[k - 1 :: n_]

@@ -1,0 +1,583 @@
+// `@export` functions (SPEC 21, WebAssembly): what may cross between Limen
+// and JavaScript, and what a build for `wasi-wasm32` writes next to the
+// .wasm file, NAME.js (an ES module that loads it) and NAME.d.ts (its
+// types).
+//
+// A value crosses as bytes: cgen.lmn writes the C that reads the arguments
+// and writes the result (Cg.exports_c), and src/runtime/limen_wasm.js has
+// the other side of each type. The module this writes only names them:
+//
+//   const Point = type(() => struct([["x", float], ["y", float]]));
+//   ...
+//   fn(0, "far", [["p", Point]], bool)
+use ast
+use diag
+use doc
+use env
+use types
+
+// ---------- which functions, and what may cross ----------
+
+// The program's own `@export` functions, in order. A dependency's are not
+// this program's to export.
+pub fn exported(items: List[ast.Item], outside: List[Str]) -> List[ast.FnDecl] {
+    items.flat_map(|i| match i {
+        IFn(d) if d.export.is_some() && !outside.contains(module_of(d.name)) => [d],
+        _ => [],
+    })
+}
+
+fn module_of(name: Str) -> Str {
+    match name.last_index_of(".") {
+        Some(i) => name.slice(0, i),
+        None => "",
+    }
+}
+
+// The capabilities JavaScript can hand a function: those a page has.
+fn grants() -> List[Str] {
+    ["Stdout", "Stderr", "Clock", "Rand"]
+}
+
+// E0334: an `@export` function JavaScript could not call.
+pub fn check(cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
+    let mut names: Map[Str, Str] = map()
+    for d in exported(items, cx.outside) {
+        if cx.path_of(d.span.file).starts_with("<std>/") {
+            continue
+        }
+        let name = env.short(d.name)
+        let sig = match cx.fns.get(d.name) {
+            Some(s) => s,
+            None => {
+                continue
+            },
+        }
+        let refuse = |at: ast.Span, what: Str, note: Str| diag.error("E0334", at, what).note(note)
+        if !d.generics.is_empty() || !sig.gen.is_empty() {
+            st.report(refuse(d.span, "`{name}` cannot be exported: it has type parameters", "JavaScript calls one function: export one for each type, `@export fn {name}_ints(xs: List[Int])`"))
+            continue
+        }
+        if ["root", "then"].contains(name) {
+            st.report(refuse(d.span, "a function named `{name}` cannot be exported", if name == "root" { "`root` holds the capabilities JavaScript passes" } else { "JavaScript would take what holds it for a promise" }))
+        }
+        match names.get(name) {
+            Some(other) if other != d.name || d.plat.is_none() => st.report(refuse(d.span, "two exported functions are named `{name}`", "JavaScript sees one name for each function, without its module: rename one of `{other}` and `{d.name}`")),
+            _ => {},
+        }
+        names[name] = d.name
+        for (p, t) in d.params.zip(sig.params) {
+            if p.mutable {
+                st.report(refuse(p.span, "`{name}` cannot be exported: `{p.name}` is a `mut` parameter", "a value is copied on its way in, so JavaScript would not see the change: return the new value"))
+                continue
+            }
+            match st.subst.repr(t) {
+                TCap(c) if grants().contains(c) => {
+                    continue
+                },
+                TCap(c) => {
+                    st.report(refuse(p.ty.span, "`{name}` cannot be exported: JavaScript has no {c} to give it", "an exported function takes {grants().take(3).join(", ")} or Rand; what else it needs, take as values"))
+                    continue
+                },
+                _ => {},
+            }
+            match crosses(cx, st, t, true, d.span.file, []) {
+                Some(why) => st.report(refuse(p.ty.span, "`{name}` cannot be exported: {st.show(t)} does not cross from JavaScript", why)),
+                None => {},
+            }
+        }
+        let at = match d.ret {
+            Some(r) => r.span,
+            None => d.span,
+        }
+        let ret = st.subst.repr(sig.ret)
+        if ret != TUnit {
+            match crosses(cx, st, ret, false, d.span.file, []) {
+                Some(why) => st.report(refuse(at, "`{name}` cannot be exported: {st.show(ret)} does not cross to JavaScript", why)),
+                None => {},
+            }
+        }
+    }
+}
+
+fn is_unit(st: env.State, t: types.Ty) -> Bool {
+    st.subst.repr(t) == TUnit
+}
+
+// Why a value of type `t` cannot cross, `inward` for from JavaScript; None
+// when it can. `file`: the exported function's, whose code must see every
+// field. `seen`: the named types this one is in.
+fn crosses(cx: env.Cx, st: env.State, t: types.Ty, inward: Bool, file: Int, seen: List[types.Ty]) -> Option[Str] {
+    let t = st.subst.repr(t)
+    let within = |x: types.Ty| crosses(cx, st, x, inward, file, seen)
+    match t {
+        TInt | TFloat | TFloat32 | TBool | TStr | TBytes | TFixed(..) => None,
+        TUnit => Some("`()` is no value there: leave it out"),
+        TRefined(n, b) => if inward {
+            Some("JavaScript could pass any {st.show(b)}: take {st.show(b)}, and make one with `{n}.from`, which checks it")
+        } else {
+            None
+        },
+        TList(a) | TArray(a, _) => within(a),
+        TMap(k, v) => match st.subst.repr(k) {
+            TInt | TBool | TStr | TFixed(..) => within(v),
+            _ => Some("a Map crosses when its keys are numbers, Str or Bool, which JavaScript's Map compares by value"),
+        },
+        TNamed("Option", [a]) => match st.subst.repr(a) {
+            TNamed("Option", _) | TUnit => Some("None is `null` in JavaScript, so an Option of {st.show(a)} would look the same for two values"),
+            _ => within(a),
+        },
+        TNamed("Result", [a, e]) => {
+            let one = |x: types.Ty| if is_unit(st, x) { None } else { within(x) }
+            match one(a) {
+                Some(w) => Some(w),
+                None => one(e),
+            }
+        },
+        TNamed("Handle", []) => Some("a Handle is an address, which means nothing there"),
+        TNamed(n, args) => {
+            if seen.contains(t) {
+                return None
+            }
+            // a type that holds itself in ever larger ones is E0117
+            if seen.len() > 60 {
+                return None
+            }
+            let inside = |xs: List[types.Ty]| {
+                for x in xs {
+                    match crosses(cx, st, x, inward, file, seen + [t]) {
+                        Some(w) => {
+                            return Some(w)
+                        },
+                        None => {},
+                    }
+                }
+                None
+            }
+            match cx.structs.get(n) {
+                Some(s) => {
+                    if s.foreign.is_some() {
+                        return Some("`{n}` is a C struct")
+                    }
+                    if !ast.is_tuple_name(n) && s.span.file != cx.prelude_file {
+                        match s.fields.find(|f| !ast.shows(s, file, f.name)) {
+                            Some(f) => {
+                                return Some("field `{f.name}` of `{n}` is private, and JavaScript would see it")
+                            },
+                            None => {},
+                        }
+                    }
+                    let sub = s.generics.zip(args)
+                    return inside((cx.sfields.get(n) ?? []).map(|f| st.subst.subst(sub, f.1)))
+                },
+                None => {},
+            }
+            match cx.enums.get(n) {
+                Some(e) => {
+                    let sub = e.generics.zip(args)
+                    inside((cx.variants.get(n) ?? []).flat_map(|v| v.1).map(|x| st.subst.subst(sub, x)))
+                },
+                None => Some("`{n}` is not a type JavaScript has"),
+            }
+        },
+        TDyn("Error", []) => if inward { Some("take the message, a Str") } else { None },
+        TCap(c) => Some("{c} is a capability: an exported function takes it as a parameter of its own, and never gives it back"),
+        TFn(..) => Some("a function does not cross: call it on this side, and pass what it gives"),
+        TChan(_) | TAtomic | TShared(_) => Some("tasks share it, and JavaScript is not one of them: pass the values"),
+        TSimd(..) => Some("pass its lanes, as an Array"),
+        _ => Some("JavaScript has no value like it"),
+    }
+}
+
+// ---------- the module and its types ----------
+
+struct Writer {
+    cx: env.Cx,
+    st: env.State,
+    // the JavaScript name of each named type, and the names taken
+    names: Map[Str, Str],
+    taken: Map[Str, Bool],
+    // the types with their arguments whose converter is written, by name
+    made: Map[Str, Str],
+    consts: List[Str],
+    // the types' declarations, for the .d.ts
+    declared: Map[Str, Bool],
+    decls: List[Str],
+}
+
+fn writer(cx: env.Cx, st: env.State) -> Writer {
+    let mut taken: Map[Str, Bool] = map()
+    for n in builtin_names() {
+        taken[n] = true
+    }
+    Writer { cx, st, names: map(), taken, made: map(), consts: [], declared: map(), decls: [] }
+}
+
+// What a type's name must not hide: JavaScript's own the declarations use,
+// and those every module declares.
+fn builtin_names() -> List[Str] {
+    ["Map", "Array", "Promise", "Uint8Array", "Error", "URL", "Response", "ArrayBuffer", "WebAssembly", "Result", "Stdout", "Stderr", "Clock", "Rand", "Root", "Options", "App", "LimenPanic", "Object", "String", "Number", "Boolean", "Symbol", "Function", "Date", "RegExp", "BigInt", "Record", "Partial", "Readonly"]
+}
+
+fn type_name(mut self: Writer, n: Str) -> Str {
+    match self.names.get(n) {
+        Some(x) => {
+            return x
+        },
+        None => {},
+    }
+    let mut x = env.short(n)
+    if self.taken.contains(x) {
+        x = n.replace(".", "_").replace("/", "_")
+    }
+    while self.taken.contains(x) {
+        x = x + "_"
+    }
+    self.taken[x] = true
+    self.names[n] = x
+    x
+}
+
+// The fields of a struct as JavaScript names them: a field's key outside
+// Limen, or its name.
+fn keys(s: ast.StructDecl) -> List[Str] {
+    s.fields.map(ast.field_key)
+}
+
+// The converter of type `t`: an expression over limen_wasm.js's.
+fn converter(mut self: Writer, t: types.Ty) -> Str {
+    let t = self.st.subst.repr(t)
+    match t {
+        TInt => "int",
+        TFloat => "float",
+        TFloat32 => "float32",
+        TBool => "bool",
+        TStr => "str",
+        TBytes => "bytes",
+        TUnit => "unit",
+        TFixed(sg, n) => "{if sg { "int" } else { "uint" }}{n}",
+        TRefined(_, b) => self.converter(b),
+        TList(a) => "list({self.converter(a)})",
+        TArray(a, n) => "array({self.converter(a)}, {self.length(n)})",
+        TMap(k, v) => {
+            let kc = self.converter(k)
+            "mapOf({kc}, {self.converter(v)})"
+        },
+        TNamed("Option", [a]) => "option({self.converter(a)})",
+        TNamed("Result", [a, e]) => {
+            let ac = self.converter(a)
+            "result({ac}, {self.converter(e)})"
+        },
+        TDyn(..) => "str",
+        TNamed(n, args) if ast.is_tuple_name(n) => {
+            let mut xs: List[Str] = []
+            for a in args {
+                xs.push(self.converter(a))
+            }
+            "tuple([{xs.join(", ")}])"
+        },
+        TNamed(n, args) => {
+            let shown = self.st.show(t)
+            match self.made.get(shown) {
+                Some(x) => {
+                    return x
+                },
+                None => {},
+            }
+            let base = self.type_name(n)
+            let name = "$" + (if args.is_empty() { base } else { "{base}_{self.made.len()}" })
+            self.made[shown] = name
+            let body = match self.cx.structs.get(n) {
+                Some(s) => {
+                    let sub = s.generics.zip(args)
+                    let mut fs: List[Str] = []
+                    for (k, f) in keys(s).zip(self.cx.sfields.get(n) ?? []) {
+                        fs.push("[{diag.jstr(k)}, {self.converter(self.st.subst.subst(sub, f.1))}]")
+                    }
+                    "struct([{fs.join(", ")}])"
+                },
+                None => {
+                    let e = self.cx.enums[n]
+                    let sub = e.generics.zip(args)
+                    let vs = self.cx.variants.get(n) ?? []
+                    if vs.all(|v| v.1.is_empty()) {
+                        "names([{vs.map(|v| diag.jstr(v.0)).join(", ")}])"
+                    } else {
+                        let mut out: List[Str] = []
+                        for v in vs {
+                            let mut xs = [diag.jstr(v.0)]
+                            for p in v.1 {
+                                xs.push(self.converter(self.st.subst.subst(sub, p)))
+                            }
+                            out.push("[{xs.join(", ")}]")
+                        }
+                        "variants([{out.join(", ")}])"
+                    }
+                },
+            }
+            self.consts.push("const {name} = type({diag.jstr(shown)}, () => {body});")
+            name
+        },
+        _ => panic("exports: no converter for {self.st.show(t)}"),
+    }
+}
+
+fn length(self: Writer, n: types.Ty) -> Int {
+    match self.st.subst.repr(n) {
+        TLen(k) => k,
+        _ => 0,
+    }
+}
+
+// Type `t` in TypeScript, declaring the types it names.
+fn typed(mut self: Writer, t: types.Ty) -> Str {
+    let t = self.st.subst.repr(t)
+    match t {
+        TInt | TFloat | TFloat32 => "number",
+        TFixed(false, 64) => "bigint",
+        TFixed(..) => "number",
+        TBool => "boolean",
+        TStr => "string",
+        TBytes => "Uint8Array",
+        TUnit => "undefined",
+        TRefined(_, b) => self.typed(b),
+        TList(a) | TArray(a, _) => {
+            let x = self.typed(a)
+            if x.contains(" ") && !x.ends_with("]") && !x.ends_with(">") || x.contains(" | ") { "({x})[]" } else { x + "[]" }
+        },
+        TMap(k, v) => {
+            let kx = self.typed(k)
+            "Map<{kx}, {self.typed(v)}>"
+        },
+        TNamed("Option", [a]) => self.typed(a) + " | null",
+        TNamed("Result", [a, e]) => {
+            let ax = self.typed(a)
+            "Result<{ax}, {self.typed(e)}>"
+        },
+        TDyn(..) => "string",
+        TCap(c) => c,
+        TParam(g) => g,
+        TNamed(n, args) => {
+            let mut xs: List[Str] = []
+            for a in args {
+                xs.push(self.typed(a))
+            }
+            if ast.is_tuple_name(n) {
+                return "[{xs.join(", ")}]"
+            }
+            self.declare(n)
+            let name = self.type_name(n)
+            if xs.is_empty() { name } else { "{name}<{xs.join(", ")}>" }
+        },
+        _ => "unknown",
+    }
+}
+
+// Declare struct or enum `n`, as it is written: with its type parameters.
+fn declare(mut self: Writer, n: Str) {
+    if self.declared.contains(n) {
+        return
+    }
+    self.declared[n] = true
+    let name = self.type_name(n)
+    let head = |gen: List[Str]| if gen.is_empty() { name } else { "{name}<{gen.join(", ")}>" }
+    match self.cx.structs.get(n) {
+        Some(s) => {
+            let mut out = self.comment(s.span, "") + "export interface {head(s.generics)} \{\n"
+            for (f, t) in s.fields.zip(self.cx.sfields.get(n) ?? []) {
+                out = out + self.comment(f.span, "  ") + "  {property(ast.field_key(f))}: {self.typed(t.1)};\n"
+            }
+            self.decls.push(out + "}\n")
+            return
+        },
+        None => {},
+    }
+    let e = self.cx.enums[n]
+    let vs = self.cx.variants.get(n) ?? []
+    let plain = vs.all(|v| v.1.is_empty())
+    let mut out = self.comment(e.span, "") + "export type {head(e.generics)} ="
+    for (v, d) in vs.zip(e.variants) {
+        let mut xs: List[Str] = []
+        for p in v.1 {
+            xs.push(self.typed(p))
+        }
+        let value = match xs {
+            [] => "",
+            [x] => "; value: {x}",
+            _ => "; value: [{xs.join(", ")}]",
+        }
+        out = out + "\n" + self.comment(d.span, "  ") + "  | " + (if plain { diag.jstr(v.0) } else { "\{ tag: {diag.jstr(v.0)}{value} }" })
+    }
+    self.decls.push(out + ";\n")
+}
+
+// The doc comment above `sp`, as JSDoc at `ind`; "" when it has none.
+fn comment(self: Writer, sp: ast.Span, ind: Str) -> Str {
+    let text = self.cx.text_of(sp.file)
+    // one that follows others on its line has none of its own
+    let line = text.slice(0, sp.lo).last_index_of("\n").map(|i| i + 1) ?? 0
+    let before = text.slice(line, sp.lo)
+    if before.contains("\{") || before.contains(",") {
+        return ""
+    }
+    let c = doc.doc_above(text, text.bytes(), sp.lo).replace("*/", "* /")
+    if c.trim() == "" {
+        return ""
+    }
+    match c.split("\n") {
+        [l] => "{ind}/** {l} */\n",
+        ls => "{ind}/**\n" + ls.map(|l| ind + (if l == "" { " *" } else { " * " + l }) + "\n").join("") + "{ind} */\n",
+    }
+}
+
+fn is_name(s: Str) -> Bool {
+    let b = s.bytes()
+    !b.is_empty() && !(b[0] >= 48 && b[0] <= 57) && b.all(|c| c == 95 || (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57))
+}
+
+fn property(k: Str) -> Str {
+    if is_name(k) { k } else { diag.jstr(k) }
+}
+
+// A parameter's name: JavaScript's reserved words get a `_`.
+fn param(n: Str) -> Str {
+    let reserved = ["arguments", "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "enum", "eval", "export", "extends", "false", "finally", "for", "function", "if", "implements", "import", "in", "instanceof", "interface", "let", "new", "null", "package", "private", "protected", "public", "return", "static", "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while", "with", "yield"]
+    if reserved.contains(n) { n + "_" } else { n }
+}
+
+// A parameter's default as JavaScript; None for one that has to be given
+// there.
+fn constant(e: ast.Expr) -> Option[Str] {
+    match e.desc {
+        EInt(n) if n.abs() < 1 << 53 => Some("{n}"),
+        EFloat(x) if x - x == 0.0 => Some("{x}"),
+        EBool(b) => Some("{b}"),
+        EStr([]) => Some("\"\""),
+        EStr([SPLit(s)]) => Some(diag.jstr(s)),
+        EList([]) => Some("[]"),
+        EVar("None") => Some("null"),
+        EUn(Neg, x) => constant(x).map(|s| "-" + s),
+        _ => None,
+    }
+}
+
+struct Param {
+    name: Str,
+    ty: types.Ty,
+    default: Option[Str],
+}
+
+fn params(cx: env.Cx, st: env.State, d: ast.FnDecl) -> List[Param] {
+    let sig = cx.fns[d.name]
+    let ps = d.params.zip(sig.params).map(|p| Param {
+        name: param(p.0.name),
+        ty: p.1,
+        default: match (p.0.default, st.subst.repr(p.1)) {
+            (Some(_), TFixed(false, 64)) => None,
+            (Some(e), _) => constant(e),
+            (None, _) => None,
+        },
+    })
+    // only the last parameters can be left out
+    let mut out: List[Param] = []
+    let mut all = true
+    for p in ps.reverse() {
+        all = all && p.default.is_some()
+        out.push(if all { p } else { { p with default: None } })
+    }
+    out.reverse()
+}
+
+fn is_cap(st: env.State, t: types.Ty) -> Bool {
+    match st.subst.repr(t) {
+        TCap(_) => true,
+        _ => false,
+    }
+}
+
+// NAME.js: `runtime` (src/runtime/limen_wasm.js), the converters the
+// functions need, and `load`. `wasm` is the .wasm file's name.
+pub fn javascript(cx: env.Cx, st: env.State, fns: List[ast.FnDecl], runtime: Str, wasm: Str) -> Str {
+    let mut w = writer(cx, st)
+    let mut calls: List[Str] = []
+    for (i, d) in fns.with_index() {
+        let ps = params(cx, st, d)
+        let mut xs: List[Str] = []
+        for p in ps {
+            let c = match st.subst.repr(p.ty) {
+                TCap(c) => "root.{c.to_lower()}",
+                _ => w.converter(p.ty),
+            }
+            xs.push("[{diag.jstr(p.name)}, {c}{match p.default {
+                Some(v) => ", " + v,
+                None => "",
+            }}]")
+        }
+        let ret = w.converter(cx.fns[d.name].ret)
+        let waits = ps.any(|p| is_cap(st, p.ty))
+        let name = env.short(d.name)
+        calls.push("    {name}: {if waits { "limen.later" } else { "limen.now" }}({i}, {diag.jstr(name)}, [{xs.join(", ")}], {ret}),")
+    }
+    let head = "// Written by `limen build --target wasi-wasm32`: do not edit.\n"
+    let consts = w.consts.map(|l| l + "\n").join("")
+    let load = ["/** Loads the program: `source` is where its .wasm file is, or its bytes. */", "export async function load(source = new URL({diag.jstr(wasm)}, import.meta.url), options = \{}) \{", "  const limen = await start(source, options);", "  return Object.freeze(\{", "    root,"] + calls + ["  });", "}"]
+    head + runtime + "\n" + consts + (if consts == "" { "" } else { "\n" }) + load.map(|l| l + "\n").join("")
+}
+
+// NAME.d.ts.
+pub fn typescript(cx: env.Cx, st: env.State, fns: List[ast.FnDecl], wasm: Str) -> Str {
+    let mut w = writer(cx, st)
+    let mut app: List[Str] = []
+    for d in fns {
+        let ps = params(cx, st, d)
+        let mut xs: List[Str] = []
+        for p in ps {
+            xs.push("{p.name}{if p.default.is_some() { "?" } else { "" }}: {w.typed(p.ty)}")
+        }
+        let ret = st.subst.repr(cx.fns[d.name].ret)
+        let r = if ret == TUnit { "void" } else { w.typed(ret) }
+        let waits = ps.any(|p| is_cap(st, p.ty))
+        app.push(w.comment(d.span, "  ") + "  {env.short(d.name)}({xs.join(", ")}): {if waits { "Promise<{r}>" } else { r }};\n")
+    }
+    "// Written by `limen build --target wasi-wasm32`: do not edit.\n\n" + w.decls.map(|x| x + "\n").join("") + fixed_types(wasm) + "/** The program's exported functions. */\nexport interface App \{\n  /** The capabilities to pass to the functions that take one. */\n  readonly root: Root;\n" + app.join("") + "}\n"
+}
+
+// What every .d.ts declares.
+fn fixed_types(wasm: Str) -> Str {
+    "/** What a function that can fail returns. */
+export type Result<T, E> = \{ ok: true; value: T } | \{ ok: false; error: E };
+
+declare const capability: unique symbol;
+/** Lets a function write to `Options.stdout`. */
+export interface Stdout \{ readonly [capability]: \"Stdout\" }
+/** Lets a function write to `Options.stderr`. */
+export interface Stderr \{ readonly [capability]: \"Stderr\" }
+/** Lets a function read the time and wait. */
+export interface Clock \{ readonly [capability]: \"Clock\" }
+/** Lets a function make random numbers. */
+export interface Rand \{ readonly [capability]: \"Rand\" }
+
+export interface Root \{
+  readonly stdout: Stdout;
+  readonly stderr: Stderr;
+  readonly clock: Clock;
+  readonly rand: Rand;
+}
+
+export interface Options \{
+  /** Gets each line the program prints; the console's log without it. */
+  stdout?: (line: string) => void;
+  /** Gets each line of its errors; the console's error without it. */
+  stderr?: (line: string) => void;
+}
+
+/** A panic in the program: `where` is the place in its source. */
+export class LimenPanic extends Error \{
+  readonly where: string;
+}
+
+/** Loads the program: `source` is where its .wasm file is, or its bytes; {wasm} next to this module without it. */
+export function load(source?: URL | string | Response | BufferSource | WebAssembly.Module, options?: Options): Promise<App>;
+
+"
+}

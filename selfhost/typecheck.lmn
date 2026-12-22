@@ -12,6 +12,7 @@ use checker
 use deriving
 use diag
 use env
+use exports
 use exhaust
 use ffi
 use phases
@@ -338,6 +339,7 @@ fn checking(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: L
             check_main(mut st, f.decl, f.sig)
         }
     }
+    exports.check(cx, mut st, items)
     let t0 = phases.mark(tm, name + ": declarations", t0)
     // the bodies; the built-in methods written in Limen only when called,
     // with those they call

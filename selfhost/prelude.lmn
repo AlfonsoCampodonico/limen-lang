@@ -28,14 +28,16 @@ fn cause(self: WrappedError) -> Option[dyn Error] \{ Some(self.inner) }
 fn str_message(s: Str) -> Str \{ s }
 fn ioerror_message(e: IoError) -> Str \{ match e \{ Denied(m) => \"denied: \{m}\", Failed(m) => m } }
 fn no_cause[T](x: T) -> Option[dyn Error] \{ None }
-enum Os \{ Linux, MacOS }
-enum Arch \{ X86_64, Arm64 }
+enum Os \{ Linux, MacOS, Wasi }
+enum Arch \{ X86_64, Arm64, Wasm32 }
 fn platform_os() -> Os \{ Linux }
 fn platform_arch() -> Arch \{ X86_64 }
 fn platform_os_linux() -> Os \{ Linux }
 fn platform_os_macos() -> Os \{ MacOS }
+fn platform_os_wasi() -> Os \{ Wasi }
 fn platform_arch_x86_64() -> Arch \{ X86_64 }
 fn platform_arch_arm64() -> Arch \{ Arm64 }
+fn platform_arch_wasm32() -> Arch \{ Wasm32 }
 fn platform_elsewhere[T]() -> T \{ panic(\"code for another platform\") }
 "
 }

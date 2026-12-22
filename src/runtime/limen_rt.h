@@ -105,6 +105,15 @@ typedef struct { void *v; uint8_t *o; void (*d)(void *); } WCl;
 static inline void w_cl_run(WCl *c) { if (*c->o) { *c->o = 0; c->d(c->v); } }
 #define W_CL(x, drop) WCl x##_cl __attribute__((cleanup(w_cl_run))) = { (void *)&x, (uint8_t *)&x##_o, drop }
 #endif
+#ifdef LIMEN_WASM
+/* What a `defer` or a deadline guards is a block there (cgen.lmn, Cg.wasm):
+   run under boundary c, which is set up. How it was left: 0 at its end, 1, 2
+   and 3 by a return, break or continue, -1 when c caught a panic or a
+   cancellation. Left any other way than that, its boundary is the block's to
+   take down (w_guard_end). */
+W_RT int w_guarded(WCatch *c, int (^body)(void));
+W_RT void w_guard_end(WCatch *c);
+#endif
 W_RT WCatch **w_catch_slot(void);  /* the current fiber's innermost boundary, or NULL outside fibers */
 W_RT void w_mark_unwinding(void);  /* the current fiber's cancellation is unwinding it */
 W_RT void w_update_waits(void);  /* a wait refused in update's function: panic */

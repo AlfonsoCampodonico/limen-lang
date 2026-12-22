@@ -377,6 +377,9 @@ pub struct FnDecl {
     pub plat: Option[(Plat, List[Span])],
     // `@encode` or `@decode`: which, and the attribute's span (SPEC 19, json)
     pub convert: Option[(Str, Span)],
+    // `@export`: a WebAssembly build makes it callable from JavaScript
+    // (selfhost/exports.lmn); the attribute's span
+    pub export: Option[Span],
 }
 
 pub struct Field {
@@ -614,11 +617,17 @@ pub struct Plat {
 // listed, with the variants of the prelude's `Os` and `Arch` that stand for
 // them.
 pub fn plat_oses() -> List[(Str, Str)] {
-    [("linux", "Linux"), ("macos", "MacOS")]
+    [("linux", "Linux"), ("macos", "MacOS"), ("wasi", "Wasi")]
 }
 
 pub fn plat_arches() -> List[(Str, Str)] {
-    [("x86_64", "X86_64"), ("arm64", "Arm64")]
+    [("x86_64", "X86_64"), ("arm64", "Arm64"), ("wasm32", "Wasm32")]
+}
+
+// Whether there is such a platform: WebAssembly is a processor and a
+// system of its own, `wasi` on `wasm32`.
+fn plat_exists(os: Str, arch: Str) -> Bool {
+    (os == "wasi") == (arch == "wasm32")
 }
 
 // Every platform: what an item without `@os` or `@arch` is for.
@@ -643,9 +652,14 @@ pub fn plat_arch_list(p: Plat) -> List[Str] {
     if p.arch.is_empty() { plat_arches().map(|a| a.0) } else { p.arch.filter(|a| a != "-") }
 }
 
+// The platforms `p` is for, one by one.
+fn plat_each(p: Plat) -> List[(Str, Str)] {
+    plat_os_list(p).flat_map(|o| plat_arch_list(p).filter(|a| plat_exists(o, a)).map(|a| (o, a)))
+}
+
 // Whether every platform `a` is for is one `b` is for too.
 pub fn plat_within(a: Plat, b: Plat) -> Bool {
-    plat_os_list(a).all(|o| plat_os_list(b).contains(o)) && plat_arch_list(a).all(|x| plat_arch_list(b).contains(x))
+    plat_each(a).all(|x| plat_has(b, x.0, x.1))
 }
 
 // The platforms both `a` and `b` are for; a list left empty in the result
@@ -653,15 +667,21 @@ pub fn plat_within(a: Plat, b: Plat) -> Bool {
 pub fn plat_meet(a: Plat, b: Plat) -> Plat {
     let os = plat_os_list(a).filter(|o| plat_os_list(b).contains(o))
     let arch = plat_arch_list(a).filter(|x| plat_arch_list(b).contains(x))
+    let (os, arch) = if plat_each(Plat { os: word_list(os), arch: word_list(arch) }).is_empty() { ([], []) } else { (os, arch) }
     // none in common: "-", a word no platform has, since an empty list is all
     let os = if os.is_empty() { ["-"] } else if os.len() == plat_oses().len() { [] } else { os }
     let arch = if arch.is_empty() { ["-"] } else if arch.len() == plat_arches().len() { [] } else { arch }
     Plat { os, arch }
 }
 
+// `words`, or a word no platform has when there are none.
+fn word_list(words: List[Str]) -> List[Str] {
+    if words.is_empty() { ["-"] } else { words }
+}
+
 // Whether `a` and `b` share no platform.
 pub fn plat_apart(a: Plat, b: Plat) -> Bool {
-    plat_os_list(a).all(|o| !plat_os_list(b).contains(o)) || plat_arch_list(a).all(|x| !plat_arch_list(b).contains(x))
+    plat_each(a).all(|x| !plat_has(b, x.0, x.1))
 }
 
 pub fn plat_is_any(p: Plat) -> Bool {
@@ -678,15 +698,13 @@ pub fn plat_has(p: Plat, os: Str, arch: Str) -> Bool {
 pub fn plat_missing(ps: List[Plat], ctx: Plat) -> Option[Plat] {
     let mut os: List[Str] = []
     let mut arch: List[Str] = []
-    for o in plat_os_list(ctx) {
-        for a in plat_arch_list(ctx) {
-            if !ps.any(|p| plat_has(p, o, a)) {
-                if !os.contains(o) {
-                    os.push(o)
-                }
-                if !arch.contains(a) {
-                    arch.push(a)
-                }
+    for (o, a) in plat_each(ctx) {
+        if !ps.any(|p| plat_has(p, o, a)) {
+            if !os.contains(o) {
+                os.push(o)
+            }
+            if !arch.contains(a) {
+                arch.push(a)
             }
         }
     }
@@ -694,7 +712,7 @@ pub fn plat_missing(ps: List[Plat], ctx: Plat) -> Option[Plat] {
         return None
     }
     // say the processors only when a system is missing on some of them
-    let whole = os.all(|o| plat_arch_list(ctx).all(|a| !ps.any(|p| plat_has(p, o, a))))
+    let whole = plat_each(ctx).filter(|x| os.contains(x.0)).all(|x| !ps.any(|p| plat_has(p, x.0, x.1)))
     let arch = if whole || arch.len() == plat_arches().len() { [] } else { arch }
     let os = if os.len() == plat_oses().len() && !arch.is_empty() { [] } else { os }
     Some(Plat { os, arch })
