@@ -1,0 +1,277 @@
+// arm64 machine code for the debug backend: an encoder for the
+// instructions selfhost/asm.lmn asks for, written into a byte buffer. Every
+// instruction is one little-endian 32-bit word. Registers are numbered as
+// the hardware numbers them; 31 is sp where an instruction can name it.
+//
+// x16 and x17, which the calling convention leaves to the linker between
+// functions, are this encoder's own: an offset or a constant too big for an
+// instruction goes through them.
+
+fn word(mut b: Bytes, x: Int) {
+    b.push(x & 255)
+    b.push((x >> 8) & 255)
+    b.push((x >> 16) & 255)
+    b.push((x >> 24) & 255)
+}
+
+pub fn patch(mut b: Bytes, at: Int, x: Int) {
+    b.put_u32_le(at, (x & 4294967295).to_uint32())
+}
+
+fn ip0() -> Int { 16 }
+
+fn ip1() -> Int { 17 }
+
+fn zr() -> Int { 31 }
+
+// dn = Rn and Rd, the low ten bits of most instructions.
+fn nd(n: Int, d: Int) -> Int {
+    (n << 5) | d
+}
+
+// ---------- moves ----------
+
+// d = m
+pub fn mov(mut b: Bytes, d: Int, m: Int) {
+    if d == m {
+        return
+    }
+    if d == 31 || m == 31 {
+        // to or from sp: add d, m, #0
+        word(mut b, 0x91000000 | nd(m, d))
+    } else {
+        word(mut b, 0xAA0003E0 | (m << 16) | d)
+    }
+}
+
+// d = x: movz (or movn, for a negative number), then a movk for each other
+// 16 bits that are not all zeros (ones).
+pub fn mov_imm(mut b: Bytes, d: Int, x: Int) {
+    let skip = if x < 0 { 65535 } else { 0 }
+    let mut first = true
+    for k in 0..<4 {
+        let part = (x >> (16 * k)) & 65535
+        if part != skip {
+            if first {
+                let (op, v) = if x < 0 { (0x92800000, part ^ 65535) } else { (0xD2800000, part) }
+                word(mut b, op | (k << 21) | (v << 5) | d)
+                first = false
+            } else {
+                word(mut b, 0xF2800000 | (k << 21) | (part << 5) | d)
+            }
+        }
+    }
+    if first {
+        // 0 or -1
+        word(mut b, (if x < 0 { 0x92800000 } else { 0xD2800000 }) | d)
+    }
+}
+
+// d = n + x, for a constant; either register may be sp
+pub fn add_imm(mut b: Bytes, d: Int, n: Int, x: Int) {
+    let (op, v) = if x < 0 { (0xD1000000, -x) } else { (0x91000000, x) }
+    if v >= 0 && v < 4096 {
+        word(mut b, op | (v << 10) | nd(n, d))
+    } else if v >= 0 && v < 16777216 {
+        word(mut b, op | (1 << 22) | ((v >> 12) << 10) | nd(n, d))
+        if v & 4095 != 0 {
+            word(mut b, op | ((v & 4095) << 10) | nd(d, d))
+        }
+    } else {
+        mov_imm(mut b, ip1(), x)
+        // add d, n, x17, uxtx
+        word(mut b, 0x8B206000 | (ip1() << 16) | nd(n, d))
+    }
+}
+
+// compare n with a constant
+pub fn cmp_imm(mut b: Bytes, n: Int, x: Int) {
+    if x >= 0 && x < 4096 {
+        word(mut b, 0xF1000000 | (x << 10) | nd(n, zr()))
+    } else if x < 0 && x > -4096 {
+        // cmn
+        word(mut b, 0xB1000000 | (-x << 10) | nd(n, zr()))
+    } else {
+        mov_imm(mut b, ip1(), x)
+        alu(mut b, 0xEB000000, zr(), n, ip1())
+    }
+}
+
+// ---------- memory ----------
+
+// A load or store of 1 << `log` bytes at [base + disp]. `scaled` is the
+// instruction with an unsigned offset counted in items, `near` the one
+// with a signed offset of 9 bits.
+fn access(mut b: Bytes, scaled: Int, near: Int, log: Int, t: Int, base: Int, disp: Int) {
+    let size = 1 << log
+    if disp >= 0 && disp % size == 0 && disp / size < 4096 {
+        word(mut b, scaled | ((disp / size) << 10) | nd(base, t))
+    } else if disp >= -256 && disp < 256 {
+        word(mut b, near | ((disp & 511) << 12) | nd(base, t))
+    } else {
+        add_imm(mut b, ip0(), base, disp)
+        word(mut b, scaled | nd(ip0(), t))
+    }
+}
+
+fn log2(size: Int) -> Int {
+    match size {
+        8 => 3,
+        4 => 2,
+        2 => 1,
+        _ => 0,
+    }
+}
+
+// t = the `size` bytes at [base + disp], sign- or zero-extended to 64 bits
+pub fn load_n(mut b: Bytes, t: Int, base: Int, disp: Int, size: Int, signed: Bool) {
+    let log = log2(size)
+    let opc = if signed && size < 8 { 2 } else { 1 }
+    let op = (log << 30) | (opc << 22)
+    access(mut b, 0x39000000 | op, 0x38000000 | op, log, t, base, disp)
+}
+
+// the low `size` bytes of t to [base + disp]
+pub fn store_n(mut b: Bytes, base: Int, disp: Int, t: Int, size: Int) {
+    let log = log2(size)
+    access(mut b, 0x39000000 | (log << 30), 0x38000000 | (log << 30), log, t, base, disp)
+}
+
+// The same for the float register v, of 8 or 4 bytes.
+pub fn load_f(mut b: Bytes, v: Int, base: Int, disp: Int, size: Int) {
+    let log = log2(size)
+    access(mut b, 0x3D400000 | (log << 30), 0x3C400000 | (log << 30), log, v, base, disp)
+}
+
+pub fn store_f(mut b: Bytes, base: Int, disp: Int, v: Int, size: Int) {
+    let log = log2(size)
+    access(mut b, 0x3D000000 | (log << 30), 0x3C000000 | (log << 30), log, v, base, disp)
+}
+
+// Add src to the 64 bits at [base] atomically; src = the old value.
+pub fn fetch_add(mut b: Bytes, base: Int, src: Int) {
+    let top = b.len()
+    // ldaxr x17, [base]; add x16, x17, src; stlxr w8, x16, [base]; cbnz w8
+    word(mut b, 0xC85FFC00 | nd(base, ip1()))
+    alu(mut b, 0x8B000000, ip0(), ip1(), src)
+    word(mut b, 0xC800FC00 | (8 << 16) | nd(base, ip0()))
+    word(mut b, 0x35000000 | ((((top - b.len()) / 4) & 524287) << 5) | 8)
+    mov(mut b, src, ip1())
+}
+
+// ---------- arithmetic ----------
+
+pub fn op_add() -> Int { 0x8B000000 }
+
+pub fn op_sub() -> Int { 0xCB000000 }
+
+pub fn op_and() -> Int { 0x8A000000 }
+
+pub fn op_or() -> Int { 0xAA000000 }
+
+pub fn op_xor() -> Int { 0xCA000000 }
+
+// d = n op m
+pub fn alu(mut b: Bytes, op: Int, d: Int, n: Int, m: Int) {
+    word(mut b, op | (m << 16) | nd(n, d))
+}
+
+pub fn cmp(mut b: Bytes, n: Int, m: Int) {
+    alu(mut b, 0xEB000000, zr(), n, m)
+}
+
+pub fn mul(mut b: Bytes, d: Int, n: Int, m: Int) {
+    alu(mut b, 0x9B007C00, d, n, m)
+}
+
+// q = n / m, r = the remainder; signed, both apart from n and m
+pub fn divmod(mut b: Bytes, q: Int, r: Int, n: Int, m: Int) {
+    alu(mut b, 0x9AC00C00, q, n, m)
+    // msub r, q, m, n
+    alu(mut b, 0x9B008000 | (n << 10), r, q, m)
+}
+
+pub fn neg(mut b: Bytes, d: Int) {
+    alu(mut b, 0xCB000000, d, zr(), d)
+}
+
+// d = d >> n, logical
+pub fn lsr(mut b: Bytes, d: Int, n: Int) {
+    alu(mut b, 0x9AC02400, d, d, n)
+}
+
+// d = 1 if the condition holds, else 0
+pub fn cset(mut b: Bytes, cond: Int, d: Int) {
+    word(mut b, 0x9A9F07E0 | ((cond ^ 1) << 12) | d)
+}
+
+// ---------- control ----------
+
+// b target, 0 until bound: returns its place
+pub fn jump(mut b: Bytes) -> Int {
+    let at = b.len()
+    word(mut b, 0x14000000)
+    at
+}
+
+// A jump when the condition holds, which reaches as far as `b`: the
+// opposite condition skips it.
+pub fn jump_if(mut b: Bytes, cond: Int) -> Int {
+    word(mut b, 0x54000040 | (cond ^ 1))
+    jump(mut b)
+}
+
+pub fn bind(mut b: Bytes, at: Int, target: Int) {
+    patch(mut b, at, 0x14000000 | (((target - at) / 4) & 67108863))
+}
+
+// bl: the linker fills it in
+pub fn call(mut b: Bytes) -> Int {
+    let at = b.len()
+    word(mut b, 0x94000000)
+    at
+}
+
+// adrp d; then `add d, d, #0` or `ldr d, [d]`: the page and the offset in
+// it for the linker, 4 bytes apart
+pub fn page(mut b: Bytes, d: Int, load: Bool) -> Int {
+    let at = b.len()
+    word(mut b, 0x90000000 | d)
+    word(mut b, (if load { 0xF9400000 } else { 0x91000000 }) | nd(d, d))
+    at
+}
+
+// brk: a place that is never reached
+pub fn trap(mut b: Bytes) {
+    word(mut b, 0xD4207D00)
+}
+
+// stp x29, x30, [sp, -16]!; mov x29, sp: what elf.eh_frame describes
+pub fn prologue(mut b: Bytes) {
+    word(mut b, 0xA9BF7BFD)
+    word(mut b, 0x910003FD)
+}
+
+// sub sp, sp, frame, in two instructions so any frame fits in the place
+// kept for it
+pub fn frame(mut b: Bytes) -> Int {
+    let at = b.len()
+    word(mut b, 0)
+    word(mut b, 0)
+    at
+}
+
+pub fn patch_frame(mut b: Bytes, at: Int, size: Int) {
+    if size >= 16777216 {
+        panic("a function's locals take {size} bytes, more than the debug backend's 16 MB")
+    }
+    patch(mut b, at, 0xD1400000 | ((size >> 12) << 10) | nd(31, 31))
+    patch(mut b, at + 4, 0xD1000000 | ((size & 4095) << 10) | nd(31, 31))
+}
+
+// mov sp, x29; ldp x29, x30, [sp], 16; ret
+pub fn epilogue(mut b: Bytes) {
+    word(mut b, 0x910003BF)
+    word(mut b, 0xA8C17BFD)
+    word(mut b, 0xD65F03C0)
+}

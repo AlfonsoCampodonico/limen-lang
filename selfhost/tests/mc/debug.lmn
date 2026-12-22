@@ -1,0 +1,34 @@
+struct P {
+    x: Int,
+    name: Str,
+}
+
+enum Shape {
+    Dot,
+    Circle(Float),
+    Rect(Int, Int),
+}
+
+enum Tree {
+    Leaf,
+    Node(Int, Tree, Tree),
+}
+
+fn deep(n: Int, mut acc: List[Int]) -> Int {
+    acc.push(n)
+    let p = P { x: n * 2, name: "p{n}" }
+    let s = Rect(n, 7)
+    let t = Node(n, Leaf, Leaf)
+    if n == 0 {
+        let total = acc.len() + p.x
+        return total
+    }
+    let r = deep(n - 1, mut acc)
+    r + 1
+}
+
+fn main(root: Root) {
+    let mut xs: List[Int] = []
+    let k = deep(3, mut xs)
+    root.stdout.print("{k}")
+}

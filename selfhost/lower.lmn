@@ -281,7 +281,7 @@ fn emit_all(mut self: Lx, ss: List[ir.Stmt]) {
 }
 
 fn tmp(mut self: Lx, ty: types.Ty, rhs: ir.Rhs) -> ir.Atom {
-    let v = self.fresh_var("t", ty)
+    let v = self.fresh_var("$t", ty)
     self.emit(Let(v, rhs))
     V(v)
 }
@@ -861,10 +861,10 @@ fn wrapper(mut self: Lx, ty: types.Ty, make: fn(List[ir.Atom]) -> ir.Rhs) -> Str
         TFn(ps, r) => {
             let mut params: List[ir.Var] = []
             for t in ps {
-                let v = self.fresh_var("a", t)
+                let v = self.fresh_var("$a", t)
                 params.push(v)
             }
-            let res = self.fresh_var("r", r)
+            let res = self.fresh_var("$r", r)
             let body = [Let(res, make(params.map(|v| V(v)))), Return(V(res))]
             self.lift(params, r, body)
         },
@@ -890,14 +890,14 @@ fn fn_wrapper(mut self: Lx, ty: types.Ty, c: Str) -> Str {
     for t in ps {
         let v = match t {
             TMut(a) => {
-                let v = self.fresh_var("a", a)
+                let v = self.fresh_var("$a", a)
                 { v with by_ref: true }
             },
-            _ => self.fresh_var("a", t),
+            _ => self.fresh_var("$a", t),
         }
         params.push(v)
     }
-    let res = self.fresh_var("r", r)
+    let res = self.fresh_var("$r", r)
     let args = params.map(|v| if v.by_ref { ByPlace(v, []) } else { ByValue(V(v)) })
     let body = [Let(res, CallMut(c, args)), Return(V(res))]
     self.lift(params, r, body)
@@ -969,7 +969,7 @@ pub fn lower(mut self: Lx, e: ast.Expr) -> ir.Atom {
         },
         EBin(op, a, b) if op == And || op == Or => {
             let x = self.lower(a)
-            let r = self.fresh_var("b", TBool)
+            let r = self.fresh_var("$b", TBool)
             self.emit(Decl(r))
             let saved = self.open()
             let y = self.lower(b)
@@ -984,7 +984,7 @@ pub fn lower(mut self: Lx, e: ast.Expr) -> ir.Atom {
             // only then
             let x = self.lower(a)
             let at = self.tyof(a)
-            let r = self.fresh_var("v", ty)
+            let r = self.fresh_var("$v", ty)
             self.emit(Decl(r))
             let has = self.tmp(TBool, IsTag(x, at, 0))
             let saved = self.open()
@@ -1049,7 +1049,7 @@ pub fn lower(mut self: Lx, e: ast.Expr) -> ir.Atom {
         ETry(x, c) => self.lower_try(x, c),
         EIf(c, b, other) => {
             let ca = self.lower(c)
-            let r = self.fresh_var("if", ty)
+            let r = self.fresh_var("$if", ty)
             self.emit(Decl(r))
             self.lower_if(r, ca, b, other, Some(c))
             V(r)
@@ -1070,7 +1070,7 @@ pub fn lower(mut self: Lx, e: ast.Expr) -> ir.Atom {
                 TNamed("Option", [t]) => t,
                 _ => TUnit,
             }
-            let r = self.fresh_var("safe", ty)
+            let r = self.fresh_var("$safe", ty)
             self.emit(Decl(r))
             let has = self.tmp(TBool, IsTag(a, bt, 0))
             let saved = self.open()
@@ -1113,7 +1113,7 @@ pub fn lower(mut self: Lx, e: ast.Expr) -> ir.Atom {
                     a
                 },
             }
-            let v = self.fresh_var("with", bt)
+            let v = self.fresh_var("$with", bt)
             self.emit(Let(v, Use(b)))
             for p in vals {
                 self.emit(Mutate(v, [PField(p.0)], MSet(p.1)))
@@ -1931,7 +1931,7 @@ fn no_arm_matched(mut self: Lx, sp: ast.Span) {
 fn lower_match(mut self: Lx, e: ast.Expr, s: ast.Expr, arms: List[ast.Arm], ty: types.Ty) -> ir.Atom {
     let sa = self.lower(s)
     let st = self.tyof(s)
-    let r = self.fresh_var("m", ty)
+    let r = self.fresh_var("$m", ty)
     self.emit(Decl(r))
     if arms.all(|a| a.guard.is_none()) {
         self.match_chain(e, sa, st, r, arms)
@@ -1942,7 +1942,7 @@ fn lower_match(mut self: Lx, e: ast.Expr, s: ast.Expr, arms: List[ast.Arm], ty: 
     // each arm only while none has been found. Then run that arm's body.
     // Each arm's bindings are made again for its body; this keeps the code
     // linear in the number of arms.
-    let k = self.fresh_var("arm", TInt)
+    let k = self.fresh_var("$arm", TInt)
     self.emit(Let(k, Use(AInt(-1))))
     for (i, arm) in arms.with_index() {
         if i == 0 {
@@ -2085,7 +2085,7 @@ fn lower_select(mut self: Lx, e: ast.Expr, arms: List[ast.SelArm], ty: types.Ty)
     }
     let has_default = arms.any(|a| is_default(a.op))
     let k = self.tmp(TInt, Select(id, ops, has_default, e.span))
-    let r = self.fresh_var("s", ty)
+    let r = self.fresh_var("$s", ty)
     self.emit(Decl(r))
     // number the channel arms; `_` is -1
     let mut n = 0
@@ -2157,7 +2157,7 @@ fn select_body(mut self: Lx, id: Int, i: Int, r: ir.Var, a: ast.SelArm) {
         SelRecv(b, ch) => {
             // always take the value out, so an unnamed one is released
             let ot = types.opt(chan_elem(self.tyof(ch)))
-            let v = self.fresh_var(b.map(|n| n.text) ?? "got", ot)
+            let v = self.fresh_var(b.map(|n| n.text) ?? "$got", ot)
             self.emit(Let(v, SelGot(id, i, ot)))
             match b {
                 Some(n) => self.bind(n.text, v),
@@ -2420,7 +2420,7 @@ fn lower_method(mut self: Lx, e: ast.Expr, recv: ast.Expr, name: Str, args: List
             let ra = self.lower_arg(recv, [f])
             let ca = self.lower(f)
             let c = self.tmp(TBool, IsTag(ra, rt, 0))
-            let r = self.fresh_var("u", ty)
+            let r = self.fresh_var("$u", ty)
             self.emit(Decl(r))
             let ut = match ty {
                 TNamed(_, [u]) => u,
@@ -2441,7 +2441,7 @@ fn lower_method(mut self: Lx, e: ast.Expr, recv: ast.Expr, name: Str, args: List
             let ra = self.lower_arg(recv, [f])
             let ca = self.lower(f)
             let c = self.tmp(TBool, IsTag(ra, rt, 1))
-            let r = self.fresh_var("u", ty)
+            let r = self.fresh_var("$u", ty)
             self.emit(Decl(r))
             let ut = match ty {
                 TNamed(_, [_, u]) => u,
@@ -2509,7 +2509,7 @@ fn lower_fused(mut self: Lx, recv: ast.Expr, name: Str, args: List[ast.Expr], ty
         ("fold", [init, f]) => {
             let ia = self.lower(init)
             let p = self.prepare(f)
-            let acc = self.fresh_var("acc", ty)
+            let acc = self.fresh_var("$acc", ty)
             self.emit(Let(acc, Use(ia)))
             let (x, saved) = self.for_start(src, src_ty, sp)
             self.run_stages(V(x), elem(src_ty), prepared, FoldInto(acc, p), ty)
@@ -2518,7 +2518,7 @@ fn lower_fused(mut self: Lx, recv: ast.Expr, name: Str, args: List[ast.Expr], ty
         },
         (_, [f]) => {
             let p = self.prepare(f)
-            let out = self.fresh_var("out", ty)
+            let out = self.fresh_var("$out", ty)
             self.emit(Let(out, MkList(ty, [])))
             let (x, saved) = self.for_start(src, src_ty, sp)
             let terminal = if name == "map" { MapInto(out, p) } else { FilterInto(out, p) }
@@ -2655,16 +2655,16 @@ fn for_start(mut self: Lx, la: ir.Atom, lty: types.Ty, sp: ast.Span) -> (ir.Var,
         TList(t) | TArray(t, _) => t,
         _ => TUnit,
     }
-    let it = self.fresh_var("it", lty)
+    let it = self.fresh_var("$it", lty)
     self.emit(Let(it, Use(la)))
-    let i = self.fresh_var("i", TInt)
+    let i = self.fresh_var("$i", TInt)
     self.emit(Let(i, Use(AInt(0))))
     let saved = self.open()
     let n = self.tmp(TInt, Prim("list_len", lty, [V(it)], sp))
     let c = self.tmp(TBool, Bin(Ge, TInt, V(i), n, sp))
     let brk = self.break_block()
     self.emit(If(c, brk, []))
-    let x = self.fresh_var("x", elt)
+    let x = self.fresh_var("$x", elt)
     // i < len was checked just above, on a snapshot nothing else can change
     self.emit(Let(x, Get(V(it), lty, [PIndexU(V(i))])))
     self.emit(Set(i, Bin(Add, TInt, V(i), AInt(1), sp), false))
@@ -2806,7 +2806,7 @@ fn lower_defer(mut self: Lx, d: ast.Block, rest: List[ast.Stmt], tail: Option[as
         Some(e) => self.tyof(e),
         None => TUnit,
     }
-    let r = self.fresh_var("dr", rt)
+    let r = self.fresh_var("$dr", rt)
     self.emit(Decl(r))
     let saved = self.open()
     self.lower_defer_body(fr)
@@ -2949,9 +2949,9 @@ fn lower_stmt(mut self: Lx, s: ast.Stmt) {
             let sp = range.span
             let la = self.lower_arg(lo, [hi])
             let ha = self.lower(hi)
-            let i = self.fresh_var("i", TInt)
+            let i = self.fresh_var("$i", TInt)
             self.emit(Let(i, Use(la)))
-            let h = self.fresh_var("hi", TInt)
+            let h = self.fresh_var("$hi", TInt)
             self.emit(Let(h, Use(ha)))
             let saved = self.open()
             let c = self.tmp(TBool, Bin(Ge, TInt, V(i), V(h), sp))
@@ -2989,7 +2989,7 @@ fn lower_stmt(mut self: Lx, s: ast.Stmt) {
                 _ => TUnit,
             }
             let ot = TNamed("Option", [elt])
-            let it = self.fresh_var("it", lty)
+            let it = self.fresh_var("$it", lty)
             self.emit(Let(it, Use(la)))
             let saved = self.open()
             let o = self.tmp(ot, CallDyn(0, [], ot, ByPlace(it, []), []))
@@ -3024,7 +3024,7 @@ fn lower_stmt(mut self: Lx, s: ast.Stmt) {
         SYield(e) => {
             // a mark gen.lmn splits the function at; it never reaches ownership
             let a = self.lower(e)
-            let v = self.fresh_var("yielded", TUnit)
+            let v = self.fresh_var("$yielded", TUnit)
             self.emit(Let(v, Prim("$yield", self.tyof(e), [a], s.span)))
         },
     }

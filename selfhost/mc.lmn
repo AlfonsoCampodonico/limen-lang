@@ -1,4 +1,4 @@
-// The debug backend: x86-64 machine code straight from the IR that
+// The debug backend: x86-64 or arm64 machine code straight from the IR that
 // selfhost/cgen.lmn writes as C, for development builds. Nothing is
 // optimised. Every variable lives in a stack slot; each statement loads
 // what it needs into scratch registers and stores what it makes. Every
@@ -15,6 +15,7 @@
 // the C beside a unit stays as it was. A function the backend cannot
 // write yet (one with `defer`, a `select`, or a closure's body) is left to
 // cgen whole: a fallback.
+use asm
 use ast
 use diag
 use exhaust
@@ -79,6 +80,12 @@ struct Mc {
     // it moves or drops the value, so only the landing pad acts on one.
     flag_at: Map[Int, Int],
     flagged: List[ir.Var],
+    // for the debugger: the function's rows and its named variables, and
+    // over the whole unit the number of each file and type
+    rows: List[obj.Row],
+    named: List[(ir.Var, Loc)],
+    file_at: Map[Int, Int],
+    type_at: Map[Str, Int],
 }
 
 fn rax() -> Int { 0 }
@@ -160,14 +167,14 @@ fn native_ok(f: ir.Fn) -> Bool {
 // names the functions other units call, which get global symbols.
 // `tag` goes on the thunks' names: the same thunk text may make different
 // C in another program (its types, its `dyn` tables).
-pub fn unit(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], fns: List[ir.Fn], exported: Map[Str, Bool], tag: Str) -> Unit {
+pub fn unit(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], fns: List[ir.Fn], exported: Map[Str, Bool], tag: Str, machine: Str) -> Unit {
     let mut m = Mc {
         tag,
         ro,
         files,
         starts,
         lay: layout.new(ro),
-        o: obj.new(),
+        o: obj.new(machine),
         side: [],
         thunks: map(),
         cstrs: map(),
@@ -183,6 +190,10 @@ pub fn unit(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], fns
         glue_able: map(),
         flag_at: map(),
         flagged: [],
+        rows: [],
+        named: [],
+        file_at: map(),
+        type_at: map(),
     }
     let mut natives: List[ir.Fn] = []
     for f in fns {
@@ -216,6 +227,9 @@ fn bind_var(mut self: Mc, v: ir.Var) -> Loc {
             let off = if v.by_ref { self.slot(TInt) } else { self.slot(v.ty) }
             let l = Loc { off, by_ref: v.by_ref }
             self.slots[v.id] = l
+            if self.ro.lines {
+                self.named.push((v, l))
+            }
             l
         },
     }
@@ -226,7 +240,7 @@ fn bind_var(mut self: Mc, v: ir.Var) -> Loc {
 fn place_of(mut self: Mc, v: ir.Var, scratch: Int) -> (Int, Int) {
     let l = self.bind_var(v)
     if l.by_ref {
-        x64.load(mut self.o.text, scratch, rbp(), l.off)
+        asm.load(mut self.o, scratch, rbp(), l.off)
         (scratch, 0)
     } else {
         (rbp(), l.off)
@@ -240,8 +254,8 @@ fn copy(mut self: Mc, db: Int, doff: Int, sb: Int, soff: Int, size: Int) {
     while at < size {
         let left = size - at
         let n = if left >= 8 { 8 } else if left >= 4 { 4 } else if left >= 2 { 2 } else { 1 }
-        x64.load_n(mut self.o.text, rax(), sb, soff + at, n, false)
-        x64.store_n(mut self.o.text, db, doff + at, rax(), n)
+        asm.load_n(mut self.o, rax(), sb, soff + at, n, false)
+        asm.store_n(mut self.o, db, doff + at, rax(), n)
         at = at + n
     }
 }
@@ -306,8 +320,7 @@ fn lit(mut self: Mc, s: Str) -> Int {
 
 // rax = the address of a local symbol.
 fn address(mut self: Mc, r: Int, sym: Int) {
-    let at = x64.lea_rip(mut self.o.text, r)
-    obj.reloc(mut self.o, obj.text(), at, sym, obj.pc32(), -4)
+    asm.lea_sym(mut self.o, r, sym)
 }
 
 // `"file:line:col"`, as cgen.where writes it.
@@ -332,7 +345,7 @@ fn atom_to(mut self: Mc, a: ir.Atom, t: types.Ty, base: Int, off: Int) {
         } else if self.glue_ok(v.ty) {
             let (sb, so) = self.place_of(v, r11())
             self.copy(base, off, sb, so, size)
-            x64.lea(mut self.o.text, rdi(), base, off)
+            asm.lea(mut self.o, rdi(), base, off)
             self.glue_call(v.ty, false)
         } else {
             // a thunk makes the new reference: t's dup
@@ -344,26 +357,26 @@ fn atom_to(mut self: Mc, a: ir.Atom, t: types.Ty, base: Int, off: Int) {
             self.copy(base, off, rbp(), tmp, size)
         },
         AInt(n) => {
-            x64.mov_imm(mut self.o.text, rax(), n)
-            x64.store_n(mut self.o.text, base, off, rax(), size)
+            asm.mov_imm(mut self.o, rax(), n)
+            asm.store_n(mut self.o, base, off, rax(), size)
         },
         AFloat(x) => {
             let bits = if t == TFloat32 { float32_bits(x) } else { float_bits(x) }
-            x64.mov_imm(mut self.o.text, rax(), bits)
-            x64.store_n(mut self.o.text, base, off, rax(), size)
+            asm.mov_imm(mut self.o, rax(), bits)
+            asm.store_n(mut self.o, base, off, rax(), size)
         },
         ABool(b) => {
-            x64.mov_imm(mut self.o.text, rax(), if b { 1 } else { 0 })
-            x64.store_n(mut self.o.text, base, off, rax(), size)
+            asm.mov_imm(mut self.o, rax(), if b { 1 } else { 0 })
+            asm.store_n(mut self.o, base, off, rax(), size)
         },
         AUnit => {
-            x64.mov_imm(mut self.o.text, rax(), 0)
-            x64.store_n(mut self.o.text, base, off, rax(), size)
+            asm.mov_imm(mut self.o, rax(), 0)
+            asm.store_n(mut self.o, base, off, rax(), size)
         },
         AStr(s) => {
             let i = self.lit(s)
             self.address(rax(), i)
-            x64.store(mut self.o.text, base, off, rax())
+            asm.store(mut self.o, base, off, rax())
         },
     }
 }
@@ -386,38 +399,47 @@ enum Arg {
 }
 
 // Call the C function `name` with `args`, its result of type `rt` stored
-// at db + doff (System V AMD64).
+// at db + doff.
 fn call(mut self: Mc, name: Str, args: List[Arg], rt: types.Ty, db: Int, doff: Int) {
-    // each argument in a slot of its own first, then classified
-    let mut placed: List[(Int, types.Ty, layout.Class)] = []
+    // each argument in a slot of its own first, then into the registers or
+    // the stack, as the machine's C passes it
+    let mut placed: List[(Int, types.Ty)] = []
     for a in args {
         match a {
             Val(x, t) => {
                 let s = self.slot(t)
                 self.atom_to(x, t, rbp(), s)
-                let c = self.lay.class(t)
-                placed.push((s, t, c))
+                placed.push((s, t))
             },
             Addr(v) => {
                 let s = self.slot(TInt)
                 let l = self.bind_var(v)
                 if l.by_ref {
-                    x64.load(mut self.o.text, rax(), rbp(), l.off)
+                    asm.load(mut self.o, rax(), rbp(), l.off)
                 } else {
-                    x64.lea(mut self.o.text, rax(), rbp(), l.off)
+                    asm.lea(mut self.o, rax(), rbp(), l.off)
                 }
-                x64.store(mut self.o.text, rbp(), s, rax())
-                placed.push((s, TInt, Regs([false])))
+                asm.store(mut self.o, rbp(), s, rax())
+                placed.push((s, TInt))
             },
             Where(sp) => {
                 let s = self.slot(TInt)
                 let i = self.where(sp)
                 self.address(rax(), i)
-                x64.store(mut self.o.text, rbp(), s, rax())
-                placed.push((s, TInt, Regs([false])))
+                asm.store(mut self.o, rbp(), s, rax())
+                placed.push((s, TInt))
             },
         }
     }
+    if self.o.arm {
+        self.call_arm(name, placed, rt, db, doff)
+    } else {
+        self.call_x64(name, placed, rt, db, doff)
+    }
+}
+
+// System V AMD64.
+fn call_x64(mut self: Mc, name: Str, placed: List[(Int, types.Ty)], rt: types.Ty, db: Int, doff: Int) {
     let ints = x64.int_args()
     let rclass = self.lay.class(rt)
     let sret = match rclass {
@@ -429,7 +451,8 @@ fn call(mut self: Mc, name: Str, args: List[Arg], rt: types.Ty, db: Int, doff: I
     // register or stack, in order
     let mut in_regs: List[(Int, types.Ty, List[Bool])] = []
     let mut on_stack: List[(Int, types.Ty)] = []
-    for (s, t, c) in placed {
+    for (s, t) in placed {
+        let c = self.lay.class(t)
         match c {
             Regs(cls) => {
                 let wi = cls.filter(|x| !x).len()
@@ -451,7 +474,7 @@ fn call(mut self: Mc, name: Str, args: List[Arg], rt: types.Ty, db: Int, doff: I
     }
     let area = round(area, 16)
     if area > 0 {
-        x64.sub_imm(mut self.o.text, rsp(), area)
+        asm.sub_imm(mut self.o, rsp(), area)
         let mut at = 0
         for (s, t) in on_stack {
             let n = round(self.size_of(t), 8)
@@ -465,23 +488,23 @@ fn call(mut self: Mc, name: Str, args: List[Arg], rt: types.Ty, db: Int, doff: I
         if cls.len() == 1 && layout_scalar(t) {
             // a scalar: extended to the whole register, as C expects
             if t == TFloat32 {
-                x64.load_f32(mut self.o.text, rf, rbp(), s)
+                asm.load_f32(mut self.o, rf, rbp(), s)
                 rf = rf + 1
             } else if cls[0] {
-                x64.load_f64(mut self.o.text, rf, rbp(), s)
+                asm.load_f64(mut self.o, rf, rbp(), s)
                 rf = rf + 1
             } else {
                 let (n, signed) = int_kind(t)
-                x64.load_n(mut self.o.text, ints[ri], rbp(), s, n, signed)
+                asm.load_n(mut self.o, ints[ri], rbp(), s, n, signed)
                 ri = ri + 1
             }
         } else {
             for (k, sse) in cls.with_index() {
                 if sse {
-                    x64.load_f64(mut self.o.text, rf, rbp(), s + 8 * k)
+                    asm.load_f64(mut self.o, rf, rbp(), s + 8 * k)
                     rf = rf + 1
                 } else {
-                    x64.load(mut self.o.text, ints[ri], rbp(), s + 8 * k)
+                    asm.load(mut self.o, ints[ri], rbp(), s + 8 * k)
                     ri = ri + 1
                 }
             }
@@ -490,27 +513,177 @@ fn call(mut self: Mc, name: Str, args: List[Arg], rt: types.Ty, db: Int, doff: I
     if sret {
         // the result's address: a slot of our own, copied after
         let tmp = self.slot(rt)
-        x64.lea(mut self.o.text, rdi(), rbp(), tmp)
+        asm.lea(mut self.o, rdi(), rbp(), tmp)
         self.emit_call(name)
         let n_ = self.size_of(rt)
         self.copy(db, doff, rbp(), tmp, n_)
     } else {
         self.emit_call(name)
         if area > 0 {
-            x64.add_imm(mut self.o.text, rsp(), area)
+            asm.add_imm(mut self.o, rsp(), area)
         }
         self.store_result(rt, rclass, db, doff)
         return
     }
     if area > 0 {
-        x64.add_imm(mut self.o.text, rsp(), area)
+        asm.add_imm(mut self.o, rsp(), area)
+    }
+}
+
+// AAPCS64, and Apple's variant of it: at most four floats of one size in
+// v registers, a struct of up to 16 bytes in x registers, a larger one by
+// the address of a copy; what does not fit in the registers left goes on
+// the stack whole, and nothing after it of its kind takes a register. A
+// result in memory is written where x8 says.
+fn call_arm(mut self: Mc, name: Str, placed: List[(Int, types.Ty)], rt: types.Ty, db: Int, doff: Int) {
+    let mut ni = 0
+    let mut nf = 0
+    let mut in_regs: List[(Int, types.Ty, layout.ArmClass, Int)] = []
+    // slot, type, by its address, where in the stack's area
+    let mut on_stack: List[(Int, types.Ty, Bool, Int)] = []
+    let mut area = 0
+    for (s, t) in placed {
+        let c = self.lay.arm_class(t)
+        let by_address = match c {
+            ByAddress => true,
+            _ => false,
+        }
+        let fits = match c {
+            Ints(n) => ni + n <= 8,
+            Floats(n, _) => nf + n <= 8,
+            ByAddress => ni < 8,
+        }
+        if fits {
+            match c {
+                Ints(n) => {
+                    in_regs.push((s, t, c, ni))
+                    ni = ni + n
+                },
+                Floats(n, _) => {
+                    in_regs.push((s, t, c, nf))
+                    nf = nf + n
+                },
+                ByAddress => {
+                    in_regs.push((s, t, c, ni))
+                    ni = ni + 1
+                },
+            }
+        } else {
+            match c {
+                Floats(..) => {
+                    nf = 8
+                },
+                _ => {
+                    ni = 8
+                },
+            }
+            let (at, next) = self.stack_place(t, by_address, area)
+            on_stack.push((s, t, by_address, at))
+            area = next
+        }
+    }
+    let area = round(area, 16)
+    if area > 0 {
+        asm.sub_imm(mut self.o, rsp(), area)
+        for (s, t, by_address, at) in on_stack {
+            if by_address {
+                asm.lea(mut self.o, rax(), rbp(), s)
+                asm.store(mut self.o, rsp(), at, rax())
+            } else {
+                let n = self.size_of(t)
+                self.copy(rsp(), at, rbp(), s, n)
+            }
+        }
+    }
+    for (s, t, c, k) in in_regs {
+        self.to_regs(s, t, c, k)
+    }
+    let rclass = self.lay.arm_class(rt)
+    let i = obj.sym(mut self.o, name)
+    match rclass {
+        ByAddress => {
+            let tmp = self.slot(rt)
+            asm.lea(mut self.o, asm.result_place(), rbp(), tmp)
+            asm.call(mut self.o, i)
+            let n = self.size_of(rt)
+            self.copy(db, doff, rbp(), tmp, n)
+        },
+        _ => {
+            asm.call(mut self.o, i)
+            self.from_regs(rt, rclass, 0, db, doff)
+        },
+    }
+    if area > 0 {
+        asm.add_imm(mut self.o, rsp(), area)
+    }
+}
+
+// Where on the stack an argument of type `t` goes, `area` bytes in, and
+// where the next can start. Each takes whole eightbytes, but for Apple's,
+// where a scalar takes its own size.
+fn stack_place(mut self: Mc, t: types.Ty, by_address: Bool, area: Int) -> (Int, Int) {
+    let n = if by_address { 8 } else { self.size_of(t) }
+    if self.o.apple && !by_address && layout_scalar(t) {
+        let at = round(area, n)
+        return (at, at + n)
+    }
+    let at = round(area, 8)
+    (at, at + round(n, 8))
+}
+
+// The value of type `t` at rbp + s, into the arm64 registers of its class
+// from number `k`.
+fn to_regs(mut self: Mc, s: Int, t: types.Ty, c: layout.ArmClass, k: Int) {
+    match c {
+        Ints(n) => if n == 1 && layout_scalar(t) {
+            // extended to the whole register, as Apple's C expects
+            let (size, signed) = int_kind(t)
+            asm.load_n(mut self.o, asm.arg(k), rbp(), s, size, signed)
+        } else {
+            for i in 0..<n {
+                asm.load(mut self.o, asm.arg(k + i), rbp(), s + 8 * i)
+            }
+        },
+        Floats(n, size) => {
+            for i in 0..<n {
+                if size == 8 {
+                    asm.load_f64(mut self.o, k + i, rbp(), s + 8 * i)
+                } else {
+                    asm.load_f32(mut self.o, k + i, rbp(), s + 4 * i)
+                }
+            }
+        },
+        ByAddress => asm.lea(mut self.o, asm.arg(k), rbp(), s),
+    }
+}
+
+// And from them to base + off, which only the value's own bytes change.
+fn from_regs(mut self: Mc, t: types.Ty, c: layout.ArmClass, k: Int, base: Int, off: Int) {
+    match c {
+        Ints(n) => if n == 1 && layout_scalar(t) {
+            asm.store_n(mut self.o, base, off, asm.arg(k), int_kind(t).0)
+        } else {
+            let size = self.size_of(t)
+            for i in 0..<n {
+                self.store_part(base, off + 8 * i, asm.arg(k + i), (size - 8 * i).min(8))
+            }
+        },
+        Floats(n, size) => {
+            for i in 0..<n {
+                if size == 8 {
+                    asm.store_f64(mut self.o, base, off + 8 * i, k + i)
+                } else {
+                    asm.store_f32(mut self.o, base, off + 4 * i, k + i)
+                }
+            }
+        },
+        ByAddress => {},
     }
 }
 
 fn emit_call(mut self: Mc, name: Str) {
     let s = obj.sym(mut self.o, name)
-    let at = x64.call_rel(mut self.o.text)
-    obj.reloc(mut self.o, obj.text(), at, s, obj.plt32(), -4)
+    asm.call_c(mut self.o, s)
 }
 
 // The size and signedness of an integer-like scalar.
@@ -530,11 +703,11 @@ fn store_result(mut self: Mc, rt: types.Ty, c: layout.Class, base: Int, off: Int
         Regs(cls) => {
             if cls.len() == 1 && layout_scalar(rt) {
                 if rt == TFloat32 {
-                    x64.store_f32(mut self.o.text, base, off, 0)
+                    asm.store_f32(mut self.o, base, off, 0)
                 } else if cls[0] {
-                    x64.store_f64(mut self.o.text, base, off, 0)
+                    asm.store_f64(mut self.o, base, off, 0)
                 } else {
-                    x64.store_n(mut self.o.text, base, off, rax(), int_kind(rt).0)
+                    asm.store_n(mut self.o, base, off, rax(), int_kind(rt).0)
                 }
                 return
             }
@@ -546,9 +719,9 @@ fn store_result(mut self: Mc, rt: types.Ty, c: layout.Class, base: Int, off: Int
                 let n = (size - 8 * k).min(8)
                 if sse {
                     if n == 8 {
-                        x64.store_f64(mut self.o.text, base, off + 8 * k, rf)
+                        asm.store_f64(mut self.o, base, off + 8 * k, rf)
                     } else {
-                        x64.store_f32(mut self.o.text, base, off + 8 * k, rf)
+                        asm.store_f32(mut self.o, base, off + 8 * k, rf)
                     }
                     rf = rf + 1
                 } else {
@@ -568,11 +741,11 @@ fn store_part(mut self: Mc, base: Int, off: Int, r: Int, n: Int) {
     while at < n {
         let left = n - at
         let k = if left >= 8 { 8 } else if left >= 4 { 4 } else if left >= 2 { 2 } else { 1 }
-        x64.store_n(mut self.o.text, base, off + at, r, k)
+        asm.store_n(mut self.o, base, off + at, r, k)
         if at + k < n {
             // shift the next bytes down: r >>= 8k (logical)
-            x64.mov_imm(mut self.o.text, rcx(), 8 * k)
-            x64.shift_cl(mut self.o.text, 5, r)
+            asm.mov_imm(mut self.o, rcx(), 8 * k)
+            asm.shr_cl(mut self.o, r)
         }
         at = at + k
     }
@@ -833,11 +1006,11 @@ fn load_atom(mut self: Mc, a: ir.Atom, r: Int) {
         V(v) | VB(v) | VDup(v) => {
             let (b, o) = self.place_of(v, r11())
             let (n, signed) = int_kind(v.ty)
-            x64.load_n(mut self.o.text, r, b, o, n, signed)
+            asm.load_n(mut self.o, r, b, o, n, signed)
         },
-        AInt(n) => x64.mov_imm(mut self.o.text, r, n),
-        ABool(b) => x64.mov_imm(mut self.o.text, r, if b { 1 } else { 0 }),
-        _ => x64.mov_imm(mut self.o.text, r, 0),
+        AInt(n) => asm.mov_imm(mut self.o, r, n),
+        ABool(b) => asm.mov_imm(mut self.o, r, if b { 1 } else { 0 }),
+        _ => asm.mov_imm(mut self.o, r, 0),
     }
 }
 
@@ -853,54 +1026,53 @@ fn rhs_to(mut self: Mc, r: ir.Rhs, t: types.Ty, base: Int, off: Int) {
             self.load_atom(b, rcx())
             self.bin_int(op)
             let n_ = self.size_of(t)
-            x64.store_n(mut self.o.text, base, off, rax(), n_)
+            asm.store_n(mut self.o, base, off, rax(), n_)
         },
         Bin(op, TBool, a, b, _) if native_cmp(op) => {
             self.load_atom(a, rax())
             self.load_atom(b, rcx())
             self.bin_int(op)
-            x64.store_n(mut self.o.text, base, off, rax(), 1)
+            asm.store_n(mut self.o, base, off, rax(), 1)
         },
         Bin(op, TInt, a, b, sp) if op == Div || op == Mod => {
             // w_div, w_mod: 0 panics, -1 can't overflow
             self.load_atom(b, rcx())
-            x64.test(mut self.o.text, rcx())
-            let nonzero = x64.jcc(mut self.o.text, x64.cc_ne())
+            asm.test(mut self.o, rcx())
+            let nonzero = asm.jcc(mut self.o, x64.cc_ne())
             let msg = self.cstr("division by zero")
             self.address(rdi(), msg)
             let w = self.where(sp)
             self.address(x64.rsi(), w)
             self.emit_call("w_panic_c")
-            x64.bind(mut self.o.text, nonzero, self.o.text.len())
+            asm.bind(mut self.o, nonzero, self.o.text.len())
             self.load_atom(b, rcx())
             self.load_atom(a, rax())
-            x64.cmp_imm(mut self.o.text, rcx(), -1)
-            let plain = x64.jcc(mut self.o.text, x64.cc_ne())
+            asm.cmp_imm(mut self.o, rcx(), -1)
+            let plain = asm.jcc(mut self.o, x64.cc_ne())
             if op == Div {
-                x64.neg(mut self.o.text, rax())
+                asm.neg(mut self.o, rax())
             } else {
-                x64.mov_imm(mut self.o.text, rax(), 0)
+                asm.mov_imm(mut self.o, rax(), 0)
             }
-            let done = x64.jmp(mut self.o.text)
-            x64.bind(mut self.o.text, plain, self.o.text.len())
-            x64.cqo(mut self.o.text)
-            x64.idiv(mut self.o.text, rcx())
+            let done = asm.jmp(mut self.o)
+            asm.bind(mut self.o, plain, self.o.text.len())
+            asm.divmod(mut self.o)
             if op == Mod {
-                x64.mov(mut self.o.text, rax(), rdx())
+                asm.mov(mut self.o, rax(), rdx())
             }
-            x64.bind(mut self.o.text, done, self.o.text.len())
-            x64.store(mut self.o.text, base, off, rax())
+            asm.bind(mut self.o, done, self.o.text.len())
+            asm.store(mut self.o, base, off, rax())
         },
         Flip(a) => {
             self.load_atom(a, rax())
-            x64.mov_imm(mut self.o.text, rcx(), 1)
-            x64.alu(mut self.o.text, x64.op_xor(), rax(), rcx())
-            x64.store_n(mut self.o.text, base, off, rax(), 1)
+            asm.mov_imm(mut self.o, rcx(), 1)
+            asm.alu(mut self.o, x64.op_xor(), rax(), rcx())
+            asm.store_n(mut self.o, base, off, rax(), 1)
         },
         Negate(TInt, a) => {
             self.load_atom(a, rax())
-            x64.neg(mut self.o.text, rax())
-            x64.store(mut self.o.text, base, off, rax())
+            asm.neg(mut self.o, rax())
+            asm.store(mut self.o, base, off, rax())
         },
         _ => if !self.shape_rhs(r, t, base, off) {
             self.rhs_thunk(r, t, base, off)
@@ -925,14 +1097,14 @@ fn native_cmp(op: ast.BinOp) -> Bool {
 // rax = rax op rcx, wrapping, comparisons giving 0 or 1.
 fn bin_int(mut self: Mc, op: ast.BinOp) {
     match op {
-        Add => x64.alu(mut self.o.text, x64.op_add(), rax(), rcx()),
-        Sub => x64.alu(mut self.o.text, x64.op_sub(), rax(), rcx()),
-        Mul => x64.imul(mut self.o.text, rax(), rcx()),
-        BitAnd => x64.alu(mut self.o.text, x64.op_and(), rax(), rcx()),
-        BitOr => x64.alu(mut self.o.text, x64.op_or(), rax(), rcx()),
-        BitXor => x64.alu(mut self.o.text, x64.op_xor(), rax(), rcx()),
+        Add => asm.alu(mut self.o, x64.op_add(), rax(), rcx()),
+        Sub => asm.alu(mut self.o, x64.op_sub(), rax(), rcx()),
+        Mul => asm.imul(mut self.o, rax(), rcx()),
+        BitAnd => asm.alu(mut self.o, x64.op_and(), rax(), rcx()),
+        BitOr => asm.alu(mut self.o, x64.op_or(), rax(), rcx()),
+        BitXor => asm.alu(mut self.o, x64.op_xor(), rax(), rcx()),
         _ => {
-            x64.alu(mut self.o.text, x64.op_cmp(), rax(), rcx())
+            asm.alu(mut self.o, x64.op_cmp(), rax(), rcx())
             let cc = match op {
                 Eq => x64.cc_e(),
                 Ne => x64.cc_ne(),
@@ -941,7 +1113,7 @@ fn bin_int(mut self: Mc, op: ast.BinOp) {
                 Gt => x64.cc_g(),
                 _ => x64.cc_ge(),
             }
-            x64.setcc(mut self.o.text, cc, rax())
+            asm.setcc(mut self.o, cc, rax())
         },
     }
 }
@@ -955,7 +1127,7 @@ fn assign(mut self: Mc, v: ir.Var, r: ir.Rhs) {
     if l.by_ref {
         let tmp = self.slot(v.ty)
         self.rhs_to(r, v.ty, rbp(), tmp)
-        x64.load(mut self.o.text, r10(), rbp(), l.off)
+        asm.load(mut self.o, r10(), rbp(), l.off)
         let n_ = self.size_of(v.ty)
         self.copy(r10(), 0, rbp(), tmp, n_)
     } else {
@@ -969,7 +1141,7 @@ fn drop_var(mut self: Mc, v: ir.Var) {
     }
     if self.glue_ok(v.ty) {
         let (b, o) = self.place_of(v, r11())
-        x64.lea(mut self.o.text, rdi(), b, o)
+        asm.lea(mut self.o, rdi(), b, o)
         self.glue_call(v.ty, true)
         return
     }
@@ -984,13 +1156,12 @@ fn drop_var(mut self: Mc, v: ir.Var) {
 // w_checkpoint.
 fn checkpoint(mut self: Mc) {
     let s = obj.sym(mut self.o, "w_stopping")
-    let at = x64.load_rip(mut self.o.text, rax())
-    obj.reloc(mut self.o, obj.text(), at, s, obj.got32(), -4)
-    x64.load(mut self.o.text, rax(), rax(), 0)
-    x64.test(mut self.o.text, rax())
-    let skip = x64.jcc(mut self.o.text, x64.cc_e())
+    asm.load_got(mut self.o, rax(), s)
+    asm.load(mut self.o, rax(), rax(), 0)
+    asm.test(mut self.o, rax())
+    let skip = asm.jcc(mut self.o, x64.cc_e())
     self.emit_call("w_checkpoint")
-    x64.bind(mut self.o.text, skip, self.o.text.len())
+    asm.bind(mut self.o, skip, self.o.text.len())
 }
 
 fn stmts(mut self: Mc, ss: List[ir.Stmt]) {
@@ -1038,16 +1209,16 @@ fn stmt(mut self: Mc, s: ir.Stmt) {
         },
         If(c, a, b) => {
             self.load_atom(c, rax())
-            x64.test(mut self.o.text, rax())
-            let to_else = x64.jcc(mut self.o.text, x64.cc_e())
+            asm.test(mut self.o, rax())
+            let to_else = asm.jcc(mut self.o, x64.cc_e())
             self.stmts(a)
             if b.is_empty() {
-                x64.bind(mut self.o.text, to_else, self.o.text.len())
+                asm.bind(mut self.o, to_else, self.o.text.len())
             } else {
-                let to_end = x64.jmp(mut self.o.text)
-                x64.bind(mut self.o.text, to_else, self.o.text.len())
+                let to_end = asm.jmp(mut self.o)
+                asm.bind(mut self.o, to_else, self.o.text.len())
                 self.stmts(b)
-                x64.bind(mut self.o.text, to_end, self.o.text.len())
+                asm.bind(mut self.o, to_end, self.o.text.len())
             }
         },
         Loop(body) => {
@@ -1055,24 +1226,24 @@ fn stmt(mut self: Mc, s: ir.Stmt) {
             self.loops.push(LoopAt { top, breaks: [] })
             self.checkpoint()
             self.stmts(body)
-            let back = x64.jmp(mut self.o.text)
-            x64.bind(mut self.o.text, back, top)
+            let back = asm.jmp(mut self.o)
+            asm.bind(mut self.o, back, top)
             let l = self.loops[self.loops.len() - 1]
             self.loops.truncate(self.loops.len() - 1)
             for at in l.breaks {
-                x64.bind(mut self.o.text, at, self.o.text.len())
+                asm.bind(mut self.o, at, self.o.text.len())
             }
         },
         Break => {
-            let at = x64.jmp(mut self.o.text)
+            let at = asm.jmp(mut self.o)
             let k = self.loops.len() - 1
             let mut l = self.loops[k]
             l.breaks.push(at)
             self.loops[k] = l
         },
         Continue => {
-            let at = x64.jmp(mut self.o.text)
-            x64.bind(mut self.o.text, at, self.loops[self.loops.len() - 1].top)
+            let at = asm.jmp(mut self.o)
+            asm.bind(mut self.o, at, self.loops[self.loops.len() - 1].top)
         },
         Return(a) => {
             self.release_moved([a])
@@ -1082,7 +1253,7 @@ fn stmt(mut self: Mc, s: ir.Stmt) {
             self.set_owned(v, false)
             self.drop_var(v)
         },
-        Line(_) => {},
+        Line(sp) => self.row(sp),
         // fallbacks only (needs_c)
         Guard(..) | GuardEnd(_) | Scope(..) => panic("mc: a boundary in a native function"),
     }
@@ -1092,55 +1263,61 @@ fn stmt(mut self: Mc, s: ir.Stmt) {
 // pointer.
 fn ret(mut self: Mc, a: ir.Atom) {
     let t = self.fret
-    let c = self.lay.class(t)
     let tmp = self.slot(t)
     self.atom_to(a, t, rbp(), tmp)
+    if self.o.arm {
+        match self.lay.arm_class(t) {
+            ByAddress => {
+                asm.load(mut self.o, r10(), rbp(), self.sret)
+                let n = self.size_of(t)
+                self.copy(r10(), 0, rbp(), tmp, n)
+            },
+            c => self.to_regs(tmp, t, c, 0),
+        }
+        asm.epilogue(mut self.o)
+        return
+    }
+    let c = self.lay.class(t)
     match c {
         Memory => {
-            x64.load(mut self.o.text, r10(), rbp(), self.sret)
+            asm.load(mut self.o, r10(), rbp(), self.sret)
             let n_ = self.size_of(t)
             self.copy(r10(), 0, rbp(), tmp, n_)
-            x64.load(mut self.o.text, rax(), rbp(), self.sret)
+            asm.load(mut self.o, rax(), rbp(), self.sret)
         },
         Regs(cls) => {
             if cls.len() == 1 && layout_scalar(t) {
                 if t == TFloat32 {
-                    x64.load_f32(mut self.o.text, 0, rbp(), tmp)
+                    asm.load_f32(mut self.o, 0, rbp(), tmp)
                 } else if cls[0] {
-                    x64.load_f64(mut self.o.text, 0, rbp(), tmp)
+                    asm.load_f64(mut self.o, 0, rbp(), tmp)
                 } else {
                     let (n, signed) = int_kind(t)
-                    x64.load_n(mut self.o.text, rax(), rbp(), tmp, n, signed)
+                    asm.load_n(mut self.o, rax(), rbp(), tmp, n, signed)
                 }
             } else {
                 let mut ri = 0
                 let mut rf = 0
                 for (k, sse) in cls.with_index() {
                     if sse {
-                        x64.load_f64(mut self.o.text, rf, rbp(), tmp + 8 * k)
+                        asm.load_f64(mut self.o, rf, rbp(), tmp + 8 * k)
                         rf = rf + 1
                     } else {
-                        x64.load(mut self.o.text, if ri == 0 { rax() } else { rdx() }, rbp(), tmp + 8 * k)
+                        asm.load(mut self.o, if ri == 0 { rax() } else { rdx() }, rbp(), tmp + 8 * k)
                         ri = ri + 1
                     }
                 }
             }
         },
     }
-    x64.epilogue(mut self.o.text)
+    asm.epilogue(mut self.o)
 }
 
 // ---------- functions ----------
 
-fn function(mut self: Mc, f: ir.Fn, global: Bool) {
-    self.slots = map()
-    self.used = 0
-    self.loops = []
-    self.flag_at = map()
-    self.flagged = []
-    self.fret = f.ret
-    let start = self.o.text.len()
-    x64.prologue(mut self.o.text, 0)
+// The parameters: from their registers into slots; those passed on the
+// stack stay there, above the return address.
+fn params_x64(mut self: Mc, f: ir.Fn) {
     let ints = x64.int_args()
     let rclass = self.lay.class(f.ret)
     let mut ni = 0
@@ -1148,13 +1325,11 @@ fn function(mut self: Mc, f: ir.Fn, global: Bool) {
     match rclass {
         Memory => {
             self.sret = self.slot(TInt)
-            x64.store(mut self.o.text, rbp(), self.sret, rdi())
+            asm.store(mut self.o, rbp(), self.sret, rdi())
             ni = 1
         },
         _ => {},
     }
-    // parameters: from their registers into slots; those passed on the
-    // stack stay there, above the return address
     let mut stack_at = 16
     for v in f.params {
         let t = if v.by_ref { TInt } else { v.ty }
@@ -1169,22 +1344,22 @@ fn function(mut self: Mc, f: ir.Fn, global: Bool) {
                 self.slots[v.id] = Loc { off, by_ref: v.by_ref }
                 if cls.len() == 1 && layout_scalar(t) {
                     if t == TFloat32 {
-                        x64.store_f32(mut self.o.text, rbp(), off, nf)
+                        asm.store_f32(mut self.o, rbp(), off, nf)
                         nf = nf + 1
                     } else if cls[0] {
-                        x64.store_f64(mut self.o.text, rbp(), off, nf)
+                        asm.store_f64(mut self.o, rbp(), off, nf)
                         nf = nf + 1
                     } else {
-                        x64.store(mut self.o.text, rbp(), off, ints[ni])
+                        asm.store(mut self.o, rbp(), off, ints[ni])
                         ni = ni + 1
                     }
                 } else {
                     for (k, sse) in cls.with_index() {
                         if sse {
-                            x64.store_f64(mut self.o.text, rbp(), off + 8 * k, nf)
+                            asm.store_f64(mut self.o, rbp(), off + 8 * k, nf)
                             nf = nf + 1
                         } else {
-                            x64.store(mut self.o.text, rbp(), off + 8 * k, ints[ni])
+                            asm.store(mut self.o, rbp(), off + 8 * k, ints[ni])
                             ni = ni + 1
                         }
                     }
@@ -1196,26 +1371,104 @@ fn function(mut self: Mc, f: ir.Fn, global: Bool) {
             },
         }
     }
+}
+
+fn params_arm(mut self: Mc, f: ir.Fn) {
+    match self.lay.arm_class(f.ret) {
+        ByAddress => {
+            self.sret = self.slot(TInt)
+            asm.store(mut self.o, rbp(), self.sret, asm.result_place())
+        },
+        _ => {},
+    }
+    let mut ni = 0
+    let mut nf = 0
+    let mut area = 0
+    for v in f.params {
+        let t = if v.by_ref { TInt } else { v.ty }
+        let c = self.lay.arm_class(t)
+        let by_address = match c {
+            ByAddress => true,
+            _ => false,
+        }
+        let fits = match c {
+            Ints(n) => ni + n <= 8,
+            Floats(n, _) => nf + n <= 8,
+            ByAddress => ni < 8,
+        }
+        if fits {
+            let off = if by_address { self.slot(TInt) } else { self.slot(t) }
+            // a copy's address is read through, as a `mut` parameter's
+            self.slots[v.id] = Loc { off, by_ref: v.by_ref || by_address }
+            match c {
+                Ints(n) => {
+                    for i in 0..<n {
+                        asm.store(mut self.o, rbp(), off + 8 * i, asm.arg(ni + i))
+                    }
+                    ni = ni + n
+                },
+                Floats(n, _) => {
+                    self.from_regs(t, c, nf, rbp(), off)
+                    nf = nf + n
+                },
+                ByAddress => {
+                    asm.store(mut self.o, rbp(), off, asm.arg(ni))
+                    ni = ni + 1
+                },
+            }
+        } else {
+            match c {
+                Floats(..) => {
+                    nf = 8
+                },
+                _ => {
+                    ni = 8
+                },
+            }
+            let (at, next) = self.stack_place(t, by_address, area)
+            self.slots[v.id] = Loc { off: 16 + at, by_ref: v.by_ref || by_address }
+            area = next
+        }
+    }
+}
+
+fn function(mut self: Mc, f: ir.Fn, global: Bool) {
+    self.slots = map()
+    self.used = 0
+    self.loops = []
+    self.flag_at = map()
+    self.flagged = []
+    self.rows = []
+    self.named = []
+    self.fret = f.ret
+    let start = self.o.text.len()
+    let frame = asm.prologue(mut self.o)
+    if self.o.arm {
+        self.params_arm(f)
+    } else {
+        self.params_x64(f)
+    }
     // every flag starts cleared (the code that does it comes last, once
     // the flags are known), then the parameters the function owns are
     // set (`mut` ones, and those it only borrows, the caller owns)
-    let to_init = x64.jmp(mut self.o.text)
+    let to_init = asm.jmp(mut self.o)
     let resume = self.o.text.len()
     for v in f.params {
         self.set_owned(v, !f.borrowed.contains(v.id))
     }
     self.checkpoint()
     self.stmts(f.body)
-    x64.ud2(mut self.o.text)
-    x64.bind(mut self.o.text, to_init, self.o.text.len())
+    asm.trap(mut self.o)
+    let after = self.o.text.len()
+    asm.bind(mut self.o, to_init, after)
     let flags = self.flagged
     for v in flags {
         self.set_flag(v, false)
     }
-    let back = x64.jmp(mut self.o.text)
-    x64.bind(mut self.o.text, back, resume)
+    let back = asm.jmp(mut self.o)
+    asm.bind(mut self.o, back, resume)
     let mut lsda = -1
-    let mut frame_at: List[Int] = [start + 7]
+    let mut frame_at: List[Int] = [frame]
     if !flags.is_empty() {
         let body_end = self.o.text.len()
         frame_at.push(self.landing_pad(flags))
@@ -1224,10 +1477,192 @@ fn function(mut self: Mc, f: ir.Fn, global: Bool) {
     // the frame's size, now known, into the prologue's `sub rsp` (and the
     // landing pad's)
     for at in frame_at {
-        x64.patch32(mut self.o.text, at, round(self.used, 16))
+        asm.patch_frame(mut self.o, at, round(self.used, 16))
     }
     let _ = obj.define(mut self.o, f.fname, obj.text(), start, self.o.text.len() - start, global, true)
     self.o.codes.push(obj.Code { start, len: self.o.text.len() - start, lsda })
+    self.describe(f, start, after)
+}
+
+// ---------- what a debugger reads ----------
+
+// The code that follows is the statement at `sp`'s line.
+fn row(mut self: Mc, sp: ast.Span) {
+    let file = match self.file_at.get(sp.file) {
+        Some(n) => n,
+        None => {
+            self.o.debug.files.push(diag.path_of(self.files, sp.file))
+            let n = self.o.debug.files.len()
+            self.file_at[sp.file] = n
+            n
+        },
+    }
+    let (line, _) = diag.line_col_in(self.files, self.starts, sp.file, sp.lo)
+    let at = self.o.text.len()
+    match self.rows.last() {
+        Some(r) if r.file == file && r.line == line => {},
+        Some(r) if r.at == at => {
+            self.rows[self.rows.len() - 1] = obj.Row { at, file, line }
+        },
+        _ => self.rows.push(obj.Row { at, file, line }),
+    }
+}
+
+// The function's lines and variables. The code before its first
+// statement, and what comes after its last (from `after` on: the flags'
+// start, the landing pad), counts as its first line.
+fn describe(mut self: Mc, f: ir.Fn, start: Int, after: Int) {
+    let first = match self.rows.get(0) {
+        Some(r) => r,
+        // code the compiler made
+        None => {
+            return
+        },
+    }
+    let mut rows = [obj.Row { at: start, file: first.file, line: first.line }]
+    rows = rows + self.rows
+    if rows[rows.len() - 1].line != first.line {
+        rows.push(obj.Row { at: after, file: first.file, line: first.line })
+    }
+    let mut vars: List[obj.DVar] = []
+    let mut seen: Map[Str, Int] = map()
+    let mut named: List[(ir.Var, Loc)] = []
+    for p in f.params {
+        match self.slots.get(p.id) {
+            Some(l) if self.ro.lines => named.push((p, l)),
+            _ => {},
+        }
+    }
+    named = named + self.named
+    for (v, l) in named {
+        // the compiler's own temporaries have a `$` in their names
+        if v.name == "" || v.name.contains("$") {
+            continue
+        }
+        // a name bound again (another arm, a shadowing `let`) is told
+        // apart by a number: `x`, then `x_2`
+        let n = (seen.get(v.name) ?? 0) + 1
+        seen[v.name] = n
+        let ty = self.dtype(v.ty)
+        vars.push(obj.DVar {
+            name: if n == 1 { v.name } else { "{v.name}_{n}" },
+            ty,
+            off: l.off,
+            by_ref: l.by_ref,
+            param: f.params.any(|p| p.id == v.id),
+        })
+    }
+    self.o.debug.fns.push(obj.DFn { name: f.fname, start, len: self.o.text.len() - start, rows, vars })
+}
+
+fn new_dtype(mut self: Mc, d: obj.DType) -> Int {
+    self.o.debug.types.push(d)
+    self.o.debug.types.len() - 1
+}
+
+// A type's number, described the first time it is asked for.
+fn dtype(mut self: Mc, t: types.Ty) -> Int {
+    let k = lower.show(t)
+    match self.type_at.get(k) {
+        Some(i) => {
+            return i
+        },
+        None => {},
+    }
+    // DW_ATE_signed 5, unsigned 7, float 4, boolean 2, signed_char 6
+    let scalar = match t {
+        TInt => Some((5, 8)),
+        TFloat => Some((4, 8)),
+        TFloat32 => Some((4, 4)),
+        TBool => Some((2, 1)),
+        TUnit => Some((7, 1)),
+        TFixed(signed, b) => Some((if signed { 5 } else { 7 }, b / 8)),
+        _ => None,
+    }
+    if let Some((enc, size)) = scalar {
+        let i = self.new_dtype(Base(k, enc, size))
+        self.type_at[k] = i
+        return i
+    }
+    // its number is known before its parts', which may hold it again
+    let i = self.new_dtype(Record(k, 0, []))
+    match t {
+        TNamed(..) if self.lay.is_enum(t) => {
+            let int = self.dtype(TInt)
+            let vs = lower.variants(self.ro, t)
+            let tags = self.new_dtype(Tags(vs.map(|v| v.0), int))
+            let boxed = self.lay.is_boxed(t)
+            let mut size = self.lay.shape(t).size
+            if boxed {
+                let body = self.new_dtype(Record(k, 0, []))
+                self.o.debug.types[i] = Pointer(body)
+                self.type_at[k] = i
+                size = self.lay.box_size(t)
+                self.o.debug.types[body] = Record(k, size, self.variants(t, vs, tags))
+            } else {
+                self.type_at[k] = i
+                self.o.debug.types[i] = Record(k, size, self.variants(t, vs, tags))
+            }
+        },
+        TNamed(..) => {
+            self.type_at[k] = i
+            let names = lower.field_types(self.ro, t).map(|f| f.0)
+            let mut fields: List[(Str, Int, Int)] = []
+            for (n, f) in self.lay.fields(t).with_index() {
+                fields.push((names[n], f.offset, self.dtype(f.ty)))
+            }
+            self.o.debug.types[i] = Record(k, self.lay.shape(t).size, fields)
+        },
+        TStr | TList(_) => {
+            // a pointer to a count, a length, and the contents
+            self.type_at[k] = i
+            let int = self.dtype(TInt)
+            let (elem, cap, data) = match t {
+                TList(e) => (self.dtype(e), 16, 24),
+                _ => (self.char(), 24, 16),
+            }
+            let to = self.new_dtype(Pointer(elem))
+            let body = self.new_dtype(Record(k, 32, [("len", 8, int), ("cap", cap, int), ("data", data, to)]))
+            self.o.debug.types[i] = Pointer(body)
+        },
+        _ => {
+            // nothing more is said of the rest than its size
+            self.type_at[k] = i
+            self.o.debug.types[i] = Record(k, self.lay.shape(t).size, [])
+        },
+    }
+    i
+}
+
+fn char(mut self: Mc) -> Int {
+    match self.type_at.get("char") {
+        Some(i) => i,
+        None => {
+            let i = self.new_dtype(Base("char", 6, 1))
+            self.type_at["char"] = i
+            i
+        },
+    }
+}
+
+// An enum's tag, and what each variant holds, under the variant's name.
+fn variants(mut self: Mc, t: types.Ty, vs: List[(Str, List[types.Ty])], tags: Int) -> List[(Str, Int, Int)] {
+    let mut out = [("tag", self.lay.tag_offset(t), tags)]
+    for (k, v) in vs.with_index() {
+        if v.1.is_empty() {
+            continue
+        }
+        let mut fields: List[(Str, Int, Int)] = []
+        let held = self.lay.payload(t, k)
+        for (n, f) in held.with_index() {
+            fields.push(("_{n}", f.offset - held[0].offset, self.dtype(f.ty)))
+        }
+        let last = held[held.len() - 1]
+        let size = last.offset + self.lay.shape(last.ty).size - held[0].offset
+        let s = self.new_dtype(Record(v.0, size, fields))
+        out.push((v.0, held[0].offset, s))
+    }
+    out
 }
 
 // ---------- owned locals: landing pads drop them after a panic ----------
@@ -1256,8 +1691,8 @@ fn set_flag(mut self: Mc, v: ir.Var, on: Bool) {
             at
         },
     }
-    x64.mov_imm(mut self.o.text, rax(), if on { 1 } else { 0 })
-    x64.store_n(mut self.o.text, rbp(), at, rax(), 1)
+    asm.mov_imm(mut self.o, rax(), if on { 1 } else { 0 })
+    asm.store_n(mut self.o, rbp(), at, rax(), 1)
 }
 
 fn set_owned(mut self: Mc, v: ir.Var, on: Bool) {
@@ -1282,22 +1717,22 @@ fn release_moved(mut self: Mc, xs: List[ir.Atom]) {
 // then go on unwinding. Returns the place of the frame size in its
 // `sub rsp`.
 fn landing_pad(mut self: Mc, flags: List[ir.Var]) -> Int {
-    x64.mov(mut self.o.text, rsp(), rbp())
-    let frame_at = x64.sub_rsp32(mut self.o.text)
+    let frame_at = asm.reframe(mut self.o)
+    asm.take_exception(mut self.o)
     let exc = self.slot(TInt)
-    x64.store(mut self.o.text, rbp(), exc, rax())
+    asm.store(mut self.o, rbp(), exc, rax())
     for v in flags {
         let at = self.flag_at[v.id]
-        x64.load_n(mut self.o.text, rax(), rbp(), at, 1, false)
-        x64.test(mut self.o.text, rax())
-        let skip = x64.jcc(mut self.o.text, x64.cc_e())
+        asm.load_n(mut self.o, rax(), rbp(), at, 1, false)
+        asm.test(mut self.o, rax())
+        let skip = asm.jcc(mut self.o, x64.cc_e())
         self.set_flag(v, false)
         self.drop_var(v)
-        x64.bind(mut self.o.text, skip, self.o.text.len())
+        asm.bind(mut self.o, skip, self.o.text.len())
     }
-    x64.load(mut self.o.text, rdi(), rbp(), exc)
+    asm.load(mut self.o, rdi(), rbp(), exc)
     self.emit_call("_Unwind_Resume")
-    x64.ud2(mut self.o.text)
+    asm.trap(mut self.o)
     frame_at
 }
 
@@ -1419,45 +1854,45 @@ fn glue_name(mut self: Mc, t: types.Ty, kind: Int) -> Str {
 // One more reference to the counted object whose address is in rdi: as
 // w_rc_inc, counts below 0 being shared ones (atomic) and 0 immortal.
 fn rc_inc(mut self: Mc) {
-    x64.load(mut self.o.text, rax(), rdi(), 0)
-    x64.test(mut self.o.text, rax())
-    let not_plain = x64.jcc(mut self.o.text, x64.cc_le())
-    x64.add_imm(mut self.o.text, rax(), 1)
-    x64.store(mut self.o.text, rdi(), 0, rax())
-    let done = x64.jmp(mut self.o.text)
-    x64.bind(mut self.o.text, not_plain, self.o.text.len())
-    let immortal = x64.jcc(mut self.o.text, x64.cc_e())
-    x64.mov_imm(mut self.o.text, rcx(), -1)
-    x64.lock_xadd(mut self.o.text, rdi(), 0, rcx())
+    asm.load(mut self.o, rax(), rdi(), 0)
+    asm.test(mut self.o, rax())
+    let not_plain = asm.jcc(mut self.o, x64.cc_le())
+    asm.add_imm(mut self.o, rax(), 1)
+    asm.store(mut self.o, rdi(), 0, rax())
+    let done = asm.jmp(mut self.o)
+    asm.bind(mut self.o, not_plain, self.o.text.len())
+    let immortal = asm.jcc(mut self.o, x64.cc_e())
+    asm.mov_imm(mut self.o, rcx(), -1)
+    asm.fetch_add(mut self.o, rdi(), rcx())
     let end = self.o.text.len()
-    x64.bind(mut self.o.text, done, end)
-    x64.bind(mut self.o.text, immortal, end)
+    asm.bind(mut self.o, done, end)
+    asm.bind(mut self.o, immortal, end)
 }
 
 // One reference fewer to the counted object whose address is in rdi,
 // freed by `free` when that was the last (w_rc_dec).
 fn rc_dec(mut self: Mc, free: Str) {
-    x64.load(mut self.o.text, rax(), rdi(), 0)
-    x64.test(mut self.o.text, rax())
-    let not_plain = x64.jcc(mut self.o.text, x64.cc_le())
-    x64.mov(mut self.o.text, rcx(), rax())
-    x64.sub_imm(mut self.o.text, rcx(), 1)
-    x64.store(mut self.o.text, rdi(), 0, rcx())
-    x64.cmp_imm(mut self.o.text, rax(), 1)
-    let kept = x64.jcc(mut self.o.text, x64.cc_ne())
-    let to_free = x64.jmp(mut self.o.text)
-    x64.bind(mut self.o.text, not_plain, self.o.text.len())
-    let immortal = x64.jcc(mut self.o.text, x64.cc_e())
-    x64.mov_imm(mut self.o.text, rcx(), 1)
-    x64.lock_xadd(mut self.o.text, rdi(), 0, rcx())
-    x64.cmp_imm(mut self.o.text, rcx(), -1)
-    let shared_kept = x64.jcc(mut self.o.text, x64.cc_ne())
-    x64.bind(mut self.o.text, to_free, self.o.text.len())
+    asm.load(mut self.o, rax(), rdi(), 0)
+    asm.test(mut self.o, rax())
+    let not_plain = asm.jcc(mut self.o, x64.cc_le())
+    asm.mov(mut self.o, rcx(), rax())
+    asm.sub_imm(mut self.o, rcx(), 1)
+    asm.store(mut self.o, rdi(), 0, rcx())
+    asm.cmp_imm(mut self.o, rax(), 1)
+    let kept = asm.jcc(mut self.o, x64.cc_ne())
+    let to_free = asm.jmp(mut self.o)
+    asm.bind(mut self.o, not_plain, self.o.text.len())
+    let immortal = asm.jcc(mut self.o, x64.cc_e())
+    asm.mov_imm(mut self.o, rcx(), 1)
+    asm.fetch_add(mut self.o, rdi(), rcx())
+    asm.cmp_imm(mut self.o, rcx(), -1)
+    let shared_kept = asm.jcc(mut self.o, x64.cc_ne())
+    asm.bind(mut self.o, to_free, self.o.text.len())
     self.emit_call(free)
     let end = self.o.text.len()
-    x64.bind(mut self.o.text, kept, end)
-    x64.bind(mut self.o.text, immortal, end)
-    x64.bind(mut self.o.text, shared_kept, end)
+    asm.bind(mut self.o, kept, end)
+    asm.bind(mut self.o, immortal, end)
+    asm.bind(mut self.o, shared_kept, end)
 }
 
 // Every glue helper asked for, each a local function taking the value's
@@ -1490,11 +1925,10 @@ fn write_glue(mut self: Mc) {
 }
 
 fn glue_fn(mut self: Mc, name: Str, t: types.Ty, drop: Bool) {
-    let start = self.o.text.len()
-    x64.prologue(mut self.o.text, 16)
+    let start = self.begin_fn(16)
     let free = self.rc_free(t)
     if free != "" {
-        x64.load(mut self.o.text, rdi(), rdi(), 0)
+        asm.load(mut self.o, rdi(), rdi(), 0)
         if drop {
             self.rc_dec(free)
         } else {
@@ -1502,7 +1936,7 @@ fn glue_fn(mut self: Mc, name: Str, t: types.Ty, drop: Bool) {
         }
     } else {
         // the value's address, kept across the calls
-        x64.store(mut self.o.text, rbp(), -8, rdi())
+        asm.store(mut self.o, rbp(), -8, rdi())
         let is_enum = self.lay.is_enum(t)
         if is_enum {
             let mut ends: List[Int] = []
@@ -1511,22 +1945,22 @@ fn glue_fn(mut self: Mc, name: Str, t: types.Ty, drop: Bool) {
                 if fs.is_empty() {
                     continue
                 }
-                x64.load(mut self.o.text, rax(), rbp(), -8)
-                x64.load_n(mut self.o.text, rax(), rax(), 0, 4, true)
-                x64.cmp_imm(mut self.o.text, rax(), k)
-                let next = x64.jcc(mut self.o.text, x64.cc_ne())
+                asm.load(mut self.o, rax(), rbp(), -8)
+                asm.load_n(mut self.o, rax(), rax(), 0, 4, true)
+                asm.cmp_imm(mut self.o, rax(), k)
+                let next = asm.jcc(mut self.o, x64.cc_ne())
                 for f in fs {
-                    x64.load(mut self.o.text, rax(), rbp(), -8)
-                    x64.lea(mut self.o.text, rdi(), rax(), f.offset)
+                    asm.load(mut self.o, rax(), rbp(), -8)
+                    asm.lea(mut self.o, rdi(), rax(), f.offset)
                     self.glue_call(f.ty, drop)
                 }
-                ends.push(x64.jmp(mut self.o.text))
-                x64.bind(mut self.o.text, next, self.o.text.len())
+                ends.push(asm.jmp(mut self.o))
+                asm.bind(mut self.o, next, self.o.text.len())
                 let _ = v
             }
             let end = self.o.text.len()
             for at in ends {
-                x64.bind(mut self.o.text, at, end)
+                asm.bind(mut self.o, at, end)
             }
         } else {
             let fs = match t {
@@ -1538,14 +1972,14 @@ fn glue_fn(mut self: Mc, name: Str, t: types.Ty, drop: Bool) {
             }
             for f in fs {
                 if !layout_scalar(f.ty) {
-                    x64.load(mut self.o.text, rax(), rbp(), -8)
-                    x64.lea(mut self.o.text, rdi(), rax(), f.offset)
+                    asm.load(mut self.o, rax(), rbp(), -8)
+                    asm.lea(mut self.o, rdi(), rax(), f.offset)
                     self.glue_call(f.ty, drop)
                 }
             }
         }
     }
-    x64.epilogue(mut self.o.text)
+    asm.epilogue(mut self.o)
     let _ = obj.define(mut self.o, name, obj.text(), start, self.o.text.len() - start, false, true)
     self.o.codes.push(obj.code(start, self.o.text.len() - start))
 }
@@ -1556,33 +1990,32 @@ fn kids_fn(mut self: Mc, name: Str, t: types.Ty) {
         TList(e) => e,
         _ => panic("mc.kids_fn"),
     }
-    let start = self.o.text.len()
-    x64.prologue(mut self.o.text, 16)
+    let start = self.begin_fn(16)
     if !layout_scalar(e) {
-        x64.store(mut self.o.text, rbp(), -8, rdi())
-        x64.mov_imm(mut self.o.text, rax(), 0)
-        x64.store(mut self.o.text, rbp(), -16, rax())
+        asm.store(mut self.o, rbp(), -8, rdi())
+        asm.mov_imm(mut self.o, rax(), 0)
+        asm.store(mut self.o, rbp(), -16, rax())
         let top = self.o.text.len()
-        x64.load(mut self.o.text, rax(), rbp(), -8)
-        x64.load(mut self.o.text, rcx(), rbp(), -16)
-        x64.load(mut self.o.text, rdx(), rax(), 8)
-        x64.alu(mut self.o.text, x64.op_cmp(), rcx(), rdx())
-        let out = x64.jcc(mut self.o.text, x64.cc_ge())
-        x64.load(mut self.o.text, rax(), rax(), 24)
+        asm.load(mut self.o, rax(), rbp(), -8)
+        asm.load(mut self.o, rcx(), rbp(), -16)
+        asm.load(mut self.o, rdx(), rax(), 8)
+        asm.alu(mut self.o, x64.op_cmp(), rcx(), rdx())
+        let out = asm.jcc(mut self.o, x64.cc_ge())
+        asm.load(mut self.o, rax(), rax(), 24)
         let es = self.size_of(e)
-        x64.mov_imm(mut self.o.text, rdx(), es)
-        x64.imul(mut self.o.text, rcx(), rdx())
-        x64.alu(mut self.o.text, x64.op_add(), rax(), rcx())
-        x64.mov(mut self.o.text, rdi(), rax())
+        asm.mov_imm(mut self.o, rdx(), es)
+        asm.imul(mut self.o, rcx(), rdx())
+        asm.alu(mut self.o, x64.op_add(), rax(), rcx())
+        asm.mov(mut self.o, rdi(), rax())
         self.glue_call(e, true)
-        x64.load(mut self.o.text, rcx(), rbp(), -16)
-        x64.add_imm(mut self.o.text, rcx(), 1)
-        x64.store(mut self.o.text, rbp(), -16, rcx())
-        let back = x64.jmp(mut self.o.text)
-        x64.bind(mut self.o.text, back, top)
-        x64.bind(mut self.o.text, out, self.o.text.len())
+        asm.load(mut self.o, rcx(), rbp(), -16)
+        asm.add_imm(mut self.o, rcx(), 1)
+        asm.store(mut self.o, rbp(), -16, rcx())
+        let back = asm.jmp(mut self.o)
+        asm.bind(mut self.o, back, top)
+        asm.bind(mut self.o, out, self.o.text.len())
     }
-    x64.epilogue(mut self.o.text)
+    asm.epilogue(mut self.o)
     let _ = obj.define(mut self.o, name, obj.text(), start, self.o.text.len() - start, false, true)
     self.o.codes.push(obj.code(start, self.o.text.len() - start))
 }
@@ -1597,45 +2030,48 @@ fn mk_list(mut self: Mc, t: types.Ty, xs: List[ir.Atom], base: Int, off: Int) {
     let es = self.size_of(e)
     let cap = xs.len().max(4)
     let at = self.slot(TInt)
-    x64.mov_imm(mut self.o.text, rdi(), 32)
-    x64.mov_imm(mut self.o.text, x64.rsi(), 2)
+    asm.mov_imm(mut self.o, rdi(), 32)
+    asm.mov_imm(mut self.o, x64.rsi(), 2)
     self.emit_call("w_alloc_k")
-    x64.store(mut self.o.text, rbp(), at, rax())
+    asm.store(mut self.o, rbp(), at, rax())
     let kids = self.glue_name(t, 2)
     let ks = obj.sym(mut self.o, kids)
     self.address(rcx(), ks)
-    x64.store(mut self.o.text, rax(), -8, rcx())
-    x64.mov_imm(mut self.o.text, rcx(), 1)
-    x64.store(mut self.o.text, rax(), 0, rcx())
-    x64.mov_imm(mut self.o.text, rcx(), 0)
-    x64.store(mut self.o.text, rax(), 8, rcx())
-    x64.mov_imm(mut self.o.text, rcx(), cap)
-    x64.store(mut self.o.text, rax(), 16, rcx())
-    x64.mov_imm(mut self.o.text, rdi(), cap * es)
+    asm.store(mut self.o, rax(), -8, rcx())
+    asm.mov_imm(mut self.o, rcx(), 1)
+    asm.store(mut self.o, rax(), 0, rcx())
+    asm.mov_imm(mut self.o, rcx(), 0)
+    asm.store(mut self.o, rax(), 8, rcx())
+    asm.mov_imm(mut self.o, rcx(), cap)
+    asm.store(mut self.o, rax(), 16, rcx())
+    asm.mov_imm(mut self.o, rdi(), cap * es)
     self.emit_call("w_alloc")
-    x64.load(mut self.o.text, rcx(), rbp(), at)
-    x64.store(mut self.o.text, rcx(), 24, rax())
+    asm.load(mut self.o, rcx(), rbp(), at)
+    asm.store(mut self.o, rcx(), 24, rax())
     let tmp = self.slot(e)
     for (i, x) in xs.with_index() {
         self.atom_to(x, e, rbp(), tmp)
-        x64.load(mut self.o.text, r10(), rbp(), at)
-        x64.load(mut self.o.text, r10(), r10(), 24)
+        asm.load(mut self.o, r10(), rbp(), at)
+        asm.load(mut self.o, r10(), r10(), 24)
         self.copy(r10(), i * es, rbp(), tmp, es)
     }
-    x64.load(mut self.o.text, r10(), rbp(), at)
-    x64.mov_imm(mut self.o.text, rax(), xs.len())
-    x64.store(mut self.o.text, r10(), 8, rax())
-    x64.store(mut self.o.text, base, off, r10())
+    asm.load(mut self.o, r10(), rbp(), at)
+    asm.mov_imm(mut self.o, rax(), xs.len())
+    asm.store(mut self.o, r10(), 8, rax())
+    asm.store(mut self.o, base, off, r10())
 }
 
+// The start of a helper that `asm.call_c` calls.
 fn begin_fn(mut self: Mc, frame: Int) -> Int {
     let start = self.o.text.len()
-    x64.prologue(mut self.o.text, frame)
+    let at = asm.prologue(mut self.o)
+    asm.patch_frame(mut self.o, at, frame)
+    asm.take_args(mut self.o)
     start
 }
 
 fn end_fn(mut self: Mc, name: Str, start: Int) {
-    x64.epilogue(mut self.o.text)
+    asm.epilogue(mut self.o)
     let _ = obj.define(mut self.o, name, obj.text(), start, self.o.text.len() - start, false, true)
     self.o.codes.push(obj.code(start, self.o.text.len() - start))
 }
@@ -1650,8 +2086,8 @@ fn elem_of(t: types.Ty) -> types.Ty {
 // rcx = rcx * the constant n (rdx too)
 fn times(mut self: Mc, r: Int, n: Int) {
     if n != 1 {
-        x64.mov_imm(mut self.o.text, rdx(), n)
-        x64.imul(mut self.o.text, r, rdx())
+        asm.mov_imm(mut self.o, rdx(), n)
+        asm.imul(mut self.o, r, rdx())
     }
 }
 
@@ -1661,46 +2097,46 @@ fn push_fn(mut self: Mc, name: Str, t: types.Ty) {
     let e = elem_of(t)
     let es = self.size_of(e)
     let start = self.begin_fn(16)
-    x64.store(mut self.o.text, rbp(), -8, rdi())
-    x64.store(mut self.o.text, rbp(), -16, x64.rsi())
-    x64.load(mut self.o.text, rax(), rdi(), 0)
-    x64.load(mut self.o.text, rcx(), rax(), 0)
-    x64.cmp_imm(mut self.o.text, rcx(), 1)
-    let unique = x64.jcc(mut self.o.text, x64.cc_e())
+    asm.store(mut self.o, rbp(), -8, rdi())
+    asm.store(mut self.o, rbp(), -16, x64.rsi())
+    asm.load(mut self.o, rax(), rdi(), 0)
+    asm.load(mut self.o, rcx(), rax(), 0)
+    asm.cmp_imm(mut self.o, rcx(), 1)
+    let unique = asm.jcc(mut self.o, x64.cc_e())
     let copy = self.glue_name(t, 4)
     self.emit_call(copy)
-    x64.bind(mut self.o.text, unique, self.o.text.len())
-    x64.load(mut self.o.text, rax(), rbp(), -8)
-    x64.load(mut self.o.text, rax(), rax(), 0)
-    x64.load(mut self.o.text, rcx(), rax(), 8)
-    x64.load(mut self.o.text, rdx(), rax(), 16)
-    x64.alu(mut self.o.text, x64.op_cmp(), rcx(), rdx())
-    let room = x64.jcc(mut self.o.text, x64.cc_ne())
+    asm.bind(mut self.o, unique, self.o.text.len())
+    asm.load(mut self.o, rax(), rbp(), -8)
+    asm.load(mut self.o, rax(), rax(), 0)
+    asm.load(mut self.o, rcx(), rax(), 8)
+    asm.load(mut self.o, rdx(), rax(), 16)
+    asm.alu(mut self.o, x64.op_cmp(), rcx(), rdx())
+    let room = asm.jcc(mut self.o, x64.cc_ne())
     // grow: twice the room
-    x64.alu(mut self.o.text, x64.op_add(), rdx(), rdx())
-    x64.store(mut self.o.text, rax(), 16, rdx())
-    x64.mov(mut self.o.text, x64.rsi(), rdx())
-    x64.mov_imm(mut self.o.text, rdx(), es)
-    x64.imul(mut self.o.text, x64.rsi(), rdx())
-    x64.load(mut self.o.text, rdi(), rax(), 24)
+    asm.alu(mut self.o, x64.op_add(), rdx(), rdx())
+    asm.store(mut self.o, rax(), 16, rdx())
+    asm.mov(mut self.o, x64.rsi(), rdx())
+    asm.mov_imm(mut self.o, rdx(), es)
+    asm.imul(mut self.o, x64.rsi(), rdx())
+    asm.load(mut self.o, rdi(), rax(), 24)
     self.emit_call("w_brealloc")
-    x64.load(mut self.o.text, rcx(), rbp(), -8)
-    x64.load(mut self.o.text, rcx(), rcx(), 0)
-    x64.store(mut self.o.text, rcx(), 24, rax())
-    x64.bind(mut self.o.text, room, self.o.text.len())
-    x64.load(mut self.o.text, r11(), rbp(), -8)
-    x64.load(mut self.o.text, r11(), r11(), 0)
-    x64.load(mut self.o.text, rcx(), r11(), 8)
+    asm.load(mut self.o, rcx(), rbp(), -8)
+    asm.load(mut self.o, rcx(), rcx(), 0)
+    asm.store(mut self.o, rcx(), 24, rax())
+    asm.bind(mut self.o, room, self.o.text.len())
+    asm.load(mut self.o, r11(), rbp(), -8)
+    asm.load(mut self.o, r11(), r11(), 0)
+    asm.load(mut self.o, rcx(), r11(), 8)
     self.times(rcx(), es)
-    x64.load(mut self.o.text, r10(), r11(), 24)
-    x64.alu(mut self.o.text, x64.op_add(), r10(), rcx())
-    x64.load(mut self.o.text, r11(), rbp(), -16)
+    asm.load(mut self.o, r10(), r11(), 24)
+    asm.alu(mut self.o, x64.op_add(), r10(), rcx())
+    asm.load(mut self.o, r11(), rbp(), -16)
     self.copy(r10(), 0, r11(), 0, es)
-    x64.load(mut self.o.text, r11(), rbp(), -8)
-    x64.load(mut self.o.text, r11(), r11(), 0)
-    x64.load(mut self.o.text, rax(), r11(), 8)
-    x64.add_imm(mut self.o.text, rax(), 1)
-    x64.store(mut self.o.text, r11(), 8, rax())
+    asm.load(mut self.o, r11(), rbp(), -8)
+    asm.load(mut self.o, r11(), r11(), 0)
+    asm.load(mut self.o, rax(), r11(), 8)
+    asm.add_imm(mut self.o, rax(), 1)
+    asm.store(mut self.o, r11(), 8, rax())
     self.end_fn(name, start)
 }
 
@@ -1710,68 +2146,68 @@ fn copy_fn(mut self: Mc, name: Str, t: types.Ty) {
     let e = elem_of(t)
     let es = self.size_of(e)
     let start = self.begin_fn(32)
-    x64.store(mut self.o.text, rbp(), -8, rdi())
-    x64.load(mut self.o.text, rax(), rdi(), 0)
-    x64.load(mut self.o.text, rax(), rax(), 8)
-    x64.cmp_imm(mut self.o.text, rax(), 4)
-    let big = x64.jcc(mut self.o.text, x64.cc_ge())
-    x64.mov_imm(mut self.o.text, rax(), 4)
-    x64.bind(mut self.o.text, big, self.o.text.len())
-    x64.store(mut self.o.text, rbp(), -16, rax())
-    x64.mov_imm(mut self.o.text, rdi(), 32)
-    x64.mov_imm(mut self.o.text, x64.rsi(), 2)
+    asm.store(mut self.o, rbp(), -8, rdi())
+    asm.load(mut self.o, rax(), rdi(), 0)
+    asm.load(mut self.o, rax(), rax(), 8)
+    asm.cmp_imm(mut self.o, rax(), 4)
+    let big = asm.jcc(mut self.o, x64.cc_ge())
+    asm.mov_imm(mut self.o, rax(), 4)
+    asm.bind(mut self.o, big, self.o.text.len())
+    asm.store(mut self.o, rbp(), -16, rax())
+    asm.mov_imm(mut self.o, rdi(), 32)
+    asm.mov_imm(mut self.o, x64.rsi(), 2)
     self.emit_call("w_alloc_k")
-    x64.store(mut self.o.text, rbp(), -24, rax())
+    asm.store(mut self.o, rbp(), -24, rax())
     let kids = self.glue_name(t, 2)
     let ks = obj.sym(mut self.o, kids)
     self.address(rcx(), ks)
-    x64.store(mut self.o.text, rax(), -8, rcx())
-    x64.mov_imm(mut self.o.text, rcx(), 1)
-    x64.store(mut self.o.text, rax(), 0, rcx())
-    x64.mov_imm(mut self.o.text, rcx(), 0)
-    x64.store(mut self.o.text, rax(), 8, rcx())
-    x64.load(mut self.o.text, rcx(), rbp(), -16)
-    x64.store(mut self.o.text, rax(), 16, rcx())
-    x64.load(mut self.o.text, rdi(), rbp(), -16)
+    asm.store(mut self.o, rax(), -8, rcx())
+    asm.mov_imm(mut self.o, rcx(), 1)
+    asm.store(mut self.o, rax(), 0, rcx())
+    asm.mov_imm(mut self.o, rcx(), 0)
+    asm.store(mut self.o, rax(), 8, rcx())
+    asm.load(mut self.o, rcx(), rbp(), -16)
+    asm.store(mut self.o, rax(), 16, rcx())
+    asm.load(mut self.o, rdi(), rbp(), -16)
     self.times(rdi(), es)
     self.emit_call("w_alloc")
-    x64.load(mut self.o.text, rcx(), rbp(), -24)
-    x64.store(mut self.o.text, rcx(), 24, rax())
+    asm.load(mut self.o, rcx(), rbp(), -24)
+    asm.store(mut self.o, rcx(), 24, rax())
     // each item, with a reference of its own
-    x64.mov_imm(mut self.o.text, rax(), 0)
-    x64.store(mut self.o.text, rbp(), -32, rax())
+    asm.mov_imm(mut self.o, rax(), 0)
+    asm.store(mut self.o, rbp(), -32, rax())
     let top = self.o.text.len()
-    x64.load(mut self.o.text, rax(), rbp(), -8)
-    x64.load(mut self.o.text, rax(), rax(), 0)
-    x64.load(mut self.o.text, rcx(), rbp(), -32)
-    x64.load(mut self.o.text, rdx(), rax(), 8)
-    x64.alu(mut self.o.text, x64.op_cmp(), rcx(), rdx())
-    let out = x64.jcc(mut self.o.text, x64.cc_ge())
+    asm.load(mut self.o, rax(), rbp(), -8)
+    asm.load(mut self.o, rax(), rax(), 0)
+    asm.load(mut self.o, rcx(), rbp(), -32)
+    asm.load(mut self.o, rdx(), rax(), 8)
+    asm.alu(mut self.o, x64.op_cmp(), rcx(), rdx())
+    let out = asm.jcc(mut self.o, x64.cc_ge())
     self.times(rcx(), es)
-    x64.load(mut self.o.text, r11(), rax(), 24)
-    x64.alu(mut self.o.text, x64.op_add(), r11(), rcx())
-    x64.load(mut self.o.text, r10(), rbp(), -24)
-    x64.load(mut self.o.text, r10(), r10(), 24)
-    x64.alu(mut self.o.text, x64.op_add(), r10(), rcx())
+    asm.load(mut self.o, r11(), rax(), 24)
+    asm.alu(mut self.o, x64.op_add(), r11(), rcx())
+    asm.load(mut self.o, r10(), rbp(), -24)
+    asm.load(mut self.o, r10(), r10(), 24)
+    asm.alu(mut self.o, x64.op_add(), r10(), rcx())
     self.copy(r10(), 0, r11(), 0, es)
     if !layout_scalar(e) {
-        x64.mov(mut self.o.text, rdi(), r10())
+        asm.mov(mut self.o, rdi(), r10())
         self.glue_call(e, false)
     }
-    x64.load(mut self.o.text, rcx(), rbp(), -32)
-    x64.add_imm(mut self.o.text, rcx(), 1)
-    x64.store(mut self.o.text, rbp(), -32, rcx())
-    let back = x64.jmp(mut self.o.text)
-    x64.bind(mut self.o.text, back, top)
-    x64.bind(mut self.o.text, out, self.o.text.len())
-    x64.load(mut self.o.text, r10(), rbp(), -24)
-    x64.store(mut self.o.text, r10(), 8, rdx())
+    asm.load(mut self.o, rcx(), rbp(), -32)
+    asm.add_imm(mut self.o, rcx(), 1)
+    asm.store(mut self.o, rbp(), -32, rcx())
+    let back = asm.jmp(mut self.o)
+    asm.bind(mut self.o, back, top)
+    asm.bind(mut self.o, out, self.o.text.len())
+    asm.load(mut self.o, r10(), rbp(), -24)
+    asm.store(mut self.o, r10(), 8, rdx())
     // the old list: one reference fewer; the variable: the new one
-    x64.load(mut self.o.text, rdi(), rbp(), -8)
+    asm.load(mut self.o, rdi(), rbp(), -8)
     self.glue_call(t, true)
-    x64.load(mut self.o.text, rax(), rbp(), -24)
-    x64.load(mut self.o.text, rcx(), rbp(), -8)
-    x64.store(mut self.o.text, rcx(), 0, rax())
+    asm.load(mut self.o, rax(), rbp(), -24)
+    asm.load(mut self.o, rcx(), rbp(), -8)
+    asm.store(mut self.o, rcx(), 0, rax())
     self.end_fn(name, start)
 }
 
@@ -1790,8 +2226,8 @@ fn native_push(mut self: Mc, v: ir.Var, steps: List[ir.Step], m: ir.Mutation) ->
     let tmp = self.slot(e)
     self.atom_to(a, e, rbp(), tmp)
     let (b, o) = self.place_of(v, r11())
-    x64.lea(mut self.o.text, rdi(), b, o)
-    x64.lea(mut self.o.text, x64.rsi(), rbp(), tmp)
+    asm.lea(mut self.o, rdi(), b, o)
+    asm.lea(mut self.o, x64.rsi(), rbp(), tmp)
     let name = self.glue_name(v.ty, 3)
     self.emit_call(name)
     true
@@ -1828,15 +2264,15 @@ fn format(mut self: Mc, ps: List[ir.IPart], base: Int, off: Int) -> Bool {
     let _ = self.slot(TInt)
     let _ = self.slot(TInt)
     let buf = self.slot(TInt)
-    x64.lea(mut self.o.text, rdi(), rbp(), buf)
+    asm.lea(mut self.o, rdi(), rbp(), buf)
     self.emit_call("buf_init")
     for p in ps {
         match p {
             IStr(s) => {
                 let c = self.cstr(s)
-                x64.lea(mut self.o.text, rdi(), rbp(), buf)
+                asm.lea(mut self.o, rdi(), rbp(), buf)
                 self.address(x64.rsi(), c)
-                x64.mov_imm(mut self.o.text, rdx(), s.to_bytes().len())
+                asm.mov_imm(mut self.o, rdx(), s.to_bytes().len())
                 self.emit_call("buf_putn")
             },
             IVal(a, t) | IValQ(a, t) => {
@@ -1852,22 +2288,22 @@ fn format(mut self: Mc, ps: List[ir.IPart], base: Int, off: Int) -> Bool {
                 let tmp = self.slot(t)
                 self.atom_to(a2, t, rbp(), tmp)
                 if t == TFloat {
-                    x64.load_f64(mut self.o.text, 0, rbp(), tmp)
+                    asm.load_f64(mut self.o, 0, rbp(), tmp)
                 } else if t == TFloat32 {
-                    x64.load_f32(mut self.o.text, 0, rbp(), tmp)
+                    asm.load_f32(mut self.o, 0, rbp(), tmp)
                 } else {
                     let (n, signed) = int_kind(t)
-                    x64.load_n(mut self.o.text, x64.rsi(), rbp(), tmp, n, signed)
+                    asm.load_n(mut self.o, x64.rsi(), rbp(), tmp, n, signed)
                 }
-                x64.lea(mut self.o.text, rdi(), rbp(), buf)
-                x64.mov_imm(mut self.o.text, if t == TFloat || t == TFloat32 { x64.rsi() } else { rdx() }, top)
+                asm.lea(mut self.o, rdi(), rbp(), buf)
+                asm.mov_imm(mut self.o, if t == TFloat || t == TFloat32 { x64.rsi() } else { rdx() }, top)
                 self.emit_call(show_fn(t))
             },
         }
     }
-    x64.lea(mut self.o.text, rdi(), rbp(), buf)
+    asm.lea(mut self.o, rdi(), rbp(), buf)
     self.emit_call("buf_take")
-    x64.store(mut self.o.text, base, off, rax())
+    asm.store(mut self.o, base, off, rax())
     true
 }
 
@@ -1876,7 +2312,7 @@ fn format(mut self: Mc, ps: List[ir.IPart], base: Int, off: Int) -> Bool {
 // r11 = the address of variable `v`'s value.
 fn addr_of(mut self: Mc, v: ir.Var) {
     let (b, o) = self.place_of(v, r11())
-    x64.lea(mut self.o.text, r11(), b, o)
+    asm.lea(mut self.o, r11(), b, o)
 }
 
 fn atom_var(a: ir.Atom) -> Option[ir.Var] {
@@ -1889,7 +2325,7 @@ fn atom_var(a: ir.Atom) -> Option[ir.Var] {
 // After a field's bytes were copied to base + off: its own reference.
 fn dup_at(mut self: Mc, t: types.Ty, base: Int, off: Int) {
     if !layout_scalar(t) {
-        x64.lea(mut self.o.text, rdi(), base, off)
+        asm.lea(mut self.o, rdi(), base, off)
         self.glue_call(t, false)
     }
 }
@@ -1936,10 +2372,10 @@ fn load_index(mut self: Mc, a: ir.Atom) {
     match a {
         V(v) | VB(v) | VDup(v) => {
             let (b, o) = self.place_of(v, rcx())
-            x64.load(mut self.o.text, rax(), b, o)
+            asm.load(mut self.o, rax(), b, o)
         },
-        AInt(n) => x64.mov_imm(mut self.o.text, rax(), n),
-        _ => x64.mov_imm(mut self.o.text, rax(), 0),
+        AInt(n) => asm.mov_imm(mut self.o, rax(), n),
+        _ => asm.mov_imm(mut self.o, rax(), 0),
     }
 }
 
@@ -1951,7 +2387,7 @@ fn walk(mut self: Mc, t: types.Ty, steps: List[ir.Step]) -> types.Ty {
             PField(i) => {
                 let f = self.lay.fields(u)[i]
                 if f.offset != 0 {
-                    x64.add_imm(mut self.o.text, r11(), f.offset)
+                    asm.add_imm(mut self.o, r11(), f.offset)
                 }
                 u = f.ty
             },
@@ -1963,14 +2399,14 @@ fn walk(mut self: Mc, t: types.Ty, steps: List[ir.Step]) -> types.Ty {
                 }
                 if list {
                     // the list's data
-                    x64.load(mut self.o.text, r11(), r11(), 0)
-                    x64.load(mut self.o.text, r11(), r11(), 24)
+                    asm.load(mut self.o, r11(), r11(), 0)
+                    asm.load(mut self.o, r11(), r11(), 24)
                 }
                 self.load_index(a)
                 let es = self.size_of(e)
-                x64.mov_imm(mut self.o.text, rcx(), es)
-                x64.imul(mut self.o.text, rax(), rcx())
-                x64.alu(mut self.o.text, x64.op_add(), r11(), rax())
+                asm.mov_imm(mut self.o, rcx(), es)
+                asm.imul(mut self.o, rax(), rcx())
+                asm.alu(mut self.o, x64.op_add(), r11(), rax())
                 u = e
             },
             _ => panic("mc.walk"),
@@ -1991,9 +2427,9 @@ fn follow(mut self: Mc, v: ir.Var, path: List[Hop]) {
     for h in path {
         match h {
             Off(n) => if n != 0 {
-                x64.add_imm(mut self.o.text, r11(), n)
+                asm.add_imm(mut self.o, r11(), n)
             },
-            Deref => x64.load(mut self.o.text, r11(), r11(), 0),
+            Deref => asm.load(mut self.o, r11(), r11(), 0),
         }
     }
 }
@@ -2085,16 +2521,16 @@ fn pat(mut self: Mc, v: ir.Var, path: List[Hop], t: types.Ty, p: ast.Pat, mut fa
         PInt(n) => {
             self.follow(v, path)
             let (size, signed) = int_kind(t)
-            x64.load_n(mut self.o.text, rax(), r11(), 0, size, signed)
-            x64.mov_imm(mut self.o.text, rcx(), n)
-            x64.alu(mut self.o.text, x64.op_cmp(), rax(), rcx())
-            fails.push(x64.jcc(mut self.o.text, x64.cc_ne()))
+            asm.load_n(mut self.o, rax(), r11(), 0, size, signed)
+            asm.mov_imm(mut self.o, rcx(), n)
+            asm.alu(mut self.o, x64.op_cmp(), rax(), rcx())
+            fails.push(asm.jcc(mut self.o, x64.cc_ne()))
         },
         PBool(b) => {
             self.follow(v, path)
-            x64.load_n(mut self.o.text, rax(), r11(), 0, 1, false)
-            x64.cmp_imm(mut self.o.text, rax(), if b { 1 } else { 0 })
-            fails.push(x64.jcc(mut self.o.text, x64.cc_ne()))
+            asm.load_n(mut self.o, rax(), r11(), 0, 1, false)
+            asm.cmp_imm(mut self.o, rax(), if b { 1 } else { 0 })
+            fails.push(asm.jcc(mut self.o, x64.cc_ne()))
         },
         PVariant(_, vn, args) => {
             let k = lower.tag_of(self.ro, t, vn)
@@ -2102,9 +2538,9 @@ fn pat(mut self: Mc, v: ir.Var, path: List[Hop], t: types.Ty, p: ast.Pat, mut fa
             let body = if boxed { path + [Deref] } else { path }
             let toff = self.lay.tag_offset(t)
             self.follow(v, body)
-            x64.load_n(mut self.o.text, rax(), r11(), toff, 4, true)
-            x64.cmp_imm(mut self.o.text, rax(), k)
-            fails.push(x64.jcc(mut self.o.text, x64.cc_ne()))
+            asm.load_n(mut self.o, rax(), r11(), toff, 4, true)
+            asm.cmp_imm(mut self.o, rax(), k)
+            fails.push(asm.jcc(mut self.o, x64.cc_ne()))
             let fs = self.lay.payload(t, k)
             for (q, f) in exhaust.fill_rest(args, fs.len()).zip(fs) {
                 self.pat(v, body + [Off(f.offset)], f.ty, q, mut fails)
@@ -2131,9 +2567,9 @@ fn pat(mut self: Mc, v: ir.Var, path: List[Hop], t: types.Ty, p: ast.Pat, mut fa
             let (before, rest, _) = exhaust.list_parts(ps)
             let k = before.len()
             self.follow(v, path + [Deref])
-            x64.load(mut self.o.text, rax(), r11(), 8)
-            x64.cmp_imm(mut self.o.text, rax(), k)
-            fails.push(x64.jcc(mut self.o.text, if rest.is_none() { x64.cc_ne() } else { x64.cc_l() }))
+            asm.load(mut self.o, rax(), r11(), 8)
+            asm.cmp_imm(mut self.o, rax(), k)
+            fails.push(asm.jcc(mut self.o, if rest.is_none() { x64.cc_ne() } else { x64.cc_l() }))
             let es = self.size_of(el)
             for (i, q) in before.with_index() {
                 self.pat(v, path + [Deref, Off(24), Deref, Off(i * es)], el, q, mut fails)
@@ -2148,16 +2584,16 @@ fn pat(mut self: Mc, v: ir.Var, path: List[Hop], t: types.Ty, p: ast.Pat, mut fa
                 } else {
                     let mut here: List[Int] = []
                     self.pat(v, path, t, q, mut here)
-                    oks.push(x64.jmp(mut self.o.text))
+                    oks.push(asm.jmp(mut self.o))
                     let at = self.o.text.len()
                     for j in here {
-                        x64.bind(mut self.o.text, j, at)
+                        asm.bind(mut self.o, j, at)
                     }
                 }
             }
             let at = self.o.text.len()
             for j in oks {
-                x64.bind(mut self.o.text, j, at)
+                asm.bind(mut self.o, j, at)
             }
         },
         PStr(_) => panic("mc.pat: Str"),
@@ -2180,8 +2616,8 @@ fn shape_rhs(mut self: Mc, r: ir.Rhs, t: types.Ty, base: Int, off: Int) -> Bool 
                 },
             }
             if xs.is_empty() {
-                x64.mov_imm(mut self.o.text, rax(), 0)
-                x64.store_n(mut self.o.text, base, off, rax(), 1)
+                asm.mov_imm(mut self.o, rax(), 0)
+                asm.store_n(mut self.o, base, off, rax(), 1)
                 return true
             }
             let fs = self.lay.fields(st)
@@ -2198,14 +2634,14 @@ fn shape_rhs(mut self: Mc, r: ir.Rhs, t: types.Ty, base: Int, off: Int) -> Bool 
             // zeroed first: the union's other bytes are never read, but
             // the value then is the same every time
             let size = round(self.size_of(et), 8)
-            x64.mov_imm(mut self.o.text, rax(), 0)
+            asm.mov_imm(mut self.o, rax(), 0)
             let mut at = 0
             while at < size {
-                x64.store(mut self.o.text, base, off + at, rax())
+                asm.store(mut self.o, base, off + at, rax())
                 at = at + 8
             }
-            x64.mov_imm(mut self.o.text, rax(), k)
-            x64.store_n(mut self.o.text, base, off, rax(), 4)
+            asm.mov_imm(mut self.o, rax(), k)
+            asm.store_n(mut self.o, base, off, rax(), 4)
             let fs = self.lay.payload(et, k)
             for (x, f) in xs.zip(fs) {
                 self.atom_to(x, f.ty, base, off + f.offset)
@@ -2230,10 +2666,10 @@ fn shape_rhs(mut self: Mc, r: ir.Rhs, t: types.Ty, base: Int, off: Int) -> Bool 
             let boxed = self.lay.is_boxed(et)
             self.follow(v, if boxed { [Deref] } else { [] })
             let toff = self.lay.tag_offset(et)
-            x64.load_n(mut self.o.text, rax(), r11(), toff, 4, true)
-            x64.cmp_imm(mut self.o.text, rax(), k)
-            x64.setcc(mut self.o.text, x64.cc_e(), rax())
-            x64.store_n(mut self.o.text, base, off, rax(), 1)
+            asm.load_n(mut self.o, rax(), r11(), toff, 4, true)
+            asm.cmp_imm(mut self.o, rax(), k)
+            asm.setcc(mut self.o, x64.cc_e(), rax())
+            asm.store_n(mut self.o, base, off, rax(), 1)
             true
         },
         Payload(a, et, k, i) => {
@@ -2275,8 +2711,8 @@ fn shape_rhs(mut self: Mc, r: ir.Rhs, t: types.Ty, base: Int, off: Int) -> Bool 
             true
         },
         Prim("list_len" | "array_len", TArray(_, TLen(n)), _, _) => {
-            x64.mov_imm(mut self.o.text, rax(), n)
-            x64.store(mut self.o.text, base, off, rax())
+            asm.mov_imm(mut self.o, rax(), n)
+            asm.store(mut self.o, base, off, rax())
             true
         },
         Prim("list_len" | "str_len" | "bytes_len", _, [a], _) => {
@@ -2287,8 +2723,8 @@ fn shape_rhs(mut self: Mc, r: ir.Rhs, t: types.Ty, base: Int, off: Int) -> Bool 
                 },
             }
             self.follow(v, [Deref])
-            x64.load(mut self.o.text, rax(), r11(), 8)
-            x64.store(mut self.o.text, base, off, rax())
+            asm.load(mut self.o, rax(), r11(), 8)
+            asm.store(mut self.o, base, off, rax())
             true
         },
         PatTest(a, pt, p) => {
@@ -2303,15 +2739,15 @@ fn shape_rhs(mut self: Mc, r: ir.Rhs, t: types.Ty, base: Int, off: Int) -> Bool 
             }
             let mut fails: List[Int] = []
             self.pat(v, [], pt, p, mut fails)
-            x64.mov_imm(mut self.o.text, rax(), 1)
-            let done = x64.jmp(mut self.o.text)
+            asm.mov_imm(mut self.o, rax(), 1)
+            let done = asm.jmp(mut self.o)
             let at = self.o.text.len()
             for j in fails {
-                x64.bind(mut self.o.text, j, at)
+                asm.bind(mut self.o, j, at)
             }
-            x64.mov_imm(mut self.o.text, rax(), 0)
-            x64.bind(mut self.o.text, done, self.o.text.len())
-            x64.store_n(mut self.o.text, base, off, rax(), 1)
+            asm.mov_imm(mut self.o, rax(), 0)
+            asm.bind(mut self.o, done, self.o.text.len())
+            asm.store_n(mut self.o, base, off, rax(), 1)
             true
         },
         _ => false,

@@ -59,8 +59,15 @@ fn contents(self: Layout, t: types.Ty) -> List[types.Ty] {
     }
 }
 
+// The size from which an enum is boxed though it does not hold itself.
+fn large() -> Int { 128 }
+
 // An enum that holds itself by value is boxed: a pointer to a counted
-// object (cgen.compute_boxed).
+// object (cgen.compute_boxed). So is a large one without type parameters
+// (a syntax tree's item, a protocol's message): lists of them are copied,
+// filtered and passed on, and each copy would retain every part it holds.
+// One with type parameters is not (`Option[T]`, `Result[T, E]`), which
+// mostly wraps a value for a moment.
 pub fn is_boxed(mut self: Layout, t: types.Ty) -> Bool {
     if !self.is_enum(t) {
         return false
@@ -91,6 +98,13 @@ pub fn is_boxed(mut self: Layout, t: types.Ty) -> Bool {
         todo = next + todo
     }
     self.boxed[k] = found
+    if !found {
+        found = match t {
+            TNamed(_, []) => self.enum_body(t).1.size >= large(),
+            _ => false,
+        }
+        self.boxed[k] = found
+    }
     found
 }
 
@@ -304,4 +318,73 @@ pub fn class(mut self: Layout, t: types.Ty) -> Class {
         cls.push(!inside.is_empty() && inside.all(|x| x.1))
     }
     Regs(cls)
+}
+
+// ---------- the C calling convention: arm64 (AAPCS64) ----------
+
+pub enum ArmClass {
+    // so many x registers
+    Ints(Int),
+    // so many v registers, each with a float of this size
+    Floats(Int, Int),
+    // the address of a copy; for a result, written where x8 says
+    ByAddress,
+}
+
+// Whether `t` is made of floats alone, whose sizes go to `out`: up to four
+// of one size are passed in v registers.
+fn all_floats(mut self: Layout, t: types.Ty, mut out: List[Int]) -> Bool {
+    if out.len() > 4 {
+        return false
+    }
+    match t {
+        TFloat => {
+            out.push(8)
+            true
+        },
+        TFloat32 => {
+            out.push(4)
+            true
+        },
+        TArray(e, TLen(n)) => {
+            for _ in 0..<n.max(1).min(5) {
+                if !self.all_floats(e, mut out) {
+                    return false
+                }
+            }
+            true
+        },
+        TNamed(..) => {
+            if self.is_enum(t) {
+                return false
+            }
+            for f in self.fields(t) {
+                if !self.all_floats(f.ty, mut out) {
+                    return false
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+pub fn arm_class(mut self: Layout, t: types.Ty) -> ArmClass {
+    match t {
+        TNamed(..) | TArray(..) | TFloat | TFloat32 => {},
+        // the backend leaves functions that pass vectors to C
+        TSimd(..) => {
+            return ByAddress
+        },
+        _ => {
+            return Ints(1)
+        },
+    }
+    let mut sizes: List[Int] = []
+    let floats = self.all_floats(t, mut sizes)
+    if floats && !sizes.is_empty() && sizes.len() <= 4 && sizes.all(|x| x == sizes[0]) {
+        return Floats(sizes.len(), sizes[0])
+    }
+    let s = self.shape(t)
+    if s.size > 16 { ByAddress } else { Ints((s.size + 7) / 8) }
 }
