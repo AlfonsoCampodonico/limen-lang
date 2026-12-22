@@ -46,12 +46,17 @@ pub fn ui_mac() -> Str {
 }
 
 pub fn ui_gtk() -> Str {
-    with_files(embed("../src/runtime/limen_ui_gtk.c"))
+    with_files(embed("../src/runtime/limen_ui_gtk.c")).replace("#include \"limen_ui_reader.h\"\n", embed("../src/runtime/limen_ui_reader.h"))
 }
 
 // The part they share, in the place of the line that includes it.
 fn with_files(text: Str) -> Str {
     text.replace("#include \"limen_ui_files.h\"\n", embed("../src/runtime/limen_ui_files.h"))
+}
+
+// The allocator of static Linux programs (native.lmn, allocator).
+pub fn mimalloc() -> Str {
+    embed("../src/runtime/mimalloc.c")
 }
 
 // The language specification, SPEC.md, for `limen_spec` and the

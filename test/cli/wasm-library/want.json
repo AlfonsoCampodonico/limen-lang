@@ -94,7 +94,7 @@
         "shop.d.ts"
       ],
       "exit": 0,
-      "stdout": "// Written by `limen build --target wasi-wasm32`: do not edit.\n\n/** a type of the same name as the main file's */\nexport interface parts_Item {\n  part: number;\n}\n\n/** An item for sale. */\nexport interface Item {\n  name: string;\n  /** In dollars. */\n  \"unit-price\": number;\n  tags: string[];\n}\n\nexport type Shape =\n  /** Its radius. */\n  | { tag: \"Circle\"; value: number }\n  | { tag: \"Rect\"; value: [number, number] }\n  | { tag: \"Empty\" };\n\nexport type Color =\n  | \"Red\"\n  | \"Green\";\n\nexport interface Tree {\n  value: number;\n  kids: Tree[];\n}\n\nexport interface Page<T> {\n  items: T[];\n  next: number | null;\n}\n\n/** What a function that can fail returns. */\nexport type Result<T, E> = { ok: true; value: T } | { ok: false; error: E };\n\ndeclare const capability: unique symbol;\n/** Lets a function write to `Options.stdout`. */\nexport interface Stdout { readonly [capability]: \"Stdout\" }\n/** Lets a function write to `Options.stderr`. */\nexport interface Stderr { readonly [capability]: \"Stderr\" }\n/** Lets a function read the time and wait. */\nexport interface Clock { readonly [capability]: \"Clock\" }\n/** Lets a function make random numbers. */\nexport interface Rand { readonly [capability]: \"Rand\" }\n/** Lets a function make HTTP requests, to any host. */\nexport interface Net { readonly [capability]: \"Net\" }\n\nexport interface Root {\n  readonly stdout: Stdout;\n  readonly stderr: Stderr;\n  readonly clock: Clock;\n  readonly rand: Rand;\n  readonly net: Net;\n}\n\nexport interface Options {\n  /** Gets each line the program prints; the console's log without it. */\n  stdout?: (line: string) => void;\n  /** Gets each line of its errors; the console's error without it. */\n  stderr?: (line: string) => void;\n  /** Makes the program's HTTP requests; the page's fetch, without its cookies, if there is none. */\n  fetch?: (url: string, init: RequestInit) => Promise<Response>;\n}\n\n/** A panic in the program: `where` is the place in its source. */\nexport class LimenPanic extends Error {\n  readonly where: string;\n}\n\n/** Loads the program: `source` is where its .wasm file is, or its bytes; shop.wasm next to this module without it. */\nexport function load(source?: URL | string | Response | BufferSource | WebAssembly.Module, options?: Options): Promise<App>;\n\n/** The program's exported functions. */\nexport interface App {\n  /** The capabilities to pass to the functions that take one. */\n  readonly root: Root;\n  part(n: number): parts_Item;\n  /**\n   * What the items cost together.\n   *\n   * `code` halves it.\n   */\n  total(items: Item[], code?: string): Result<number, string>;\n  shapes(s: Shape, c: Color, t: Tree): [Shape, Color, Tree];\n  pages(p: Page<Item>, q: Page<parts_Item>): [Page<Item>, Page<parts_Item>];\n  numbers(a: number, b: bigint, c: number, d: Uint8Array, e: number[], f: Map<number, boolean[]>, g: string | null): [number, bigint, number, Uint8Array, number[], Map<number, boolean[]>, string | null];\n  add(a: number, b: number): number;\n  port(n: number): Result<number, string>;\n  at(xs: number[], i: number): number;\n  nest(n: number): number;\n  /** Prints from `new` down to 1. */\n  countdown(clock: Clock, out: Stdout, new_: number): Promise<void>;\n  first(clock: Clock, waits: number[]): Promise<(number | null)[]>;\n  /** one per platform is one function */\n  system(): string;\n  /** The compiler ran it, for the platform the program is built for. */\n  built(): Map<string, string>;\n}\n"
+      "stdout": "// Written by `limen build --target wasi-wasm32`: do not edit.\n\n/** a type of the same name as the main file's */\nexport interface parts_Item {\n  part: number;\n}\n\n/** An item for sale. */\nexport interface Item {\n  name: string;\n  /** In dollars. */\n  \"unit-price\": number;\n  tags: string[];\n}\n\nexport type Shape =\n  /** Its radius. */\n  | { tag: \"Circle\"; value: number }\n  | { tag: \"Rect\"; value: [number, number] }\n  | { tag: \"Empty\" };\n\nexport type Color =\n  | \"Red\"\n  | \"Green\";\n\nexport interface Tree {\n  value: number;\n  kids: Tree[];\n}\n\nexport interface Page<T> {\n  items: T[];\n  next: number | null;\n}\n\n/** What a function that can fail returns. */\nexport type Result<T, E> = { ok: true; value: T } | { ok: false; error: E };\n\ndeclare const capability: unique symbol;\n/** Lets a function write to `Options.stdout`. */\nexport interface Stdout { readonly [capability]: \"Stdout\" }\n/** Lets a function write to `Options.stderr`. */\nexport interface Stderr { readonly [capability]: \"Stderr\" }\n/** Lets a function read the time and wait. */\nexport interface Clock { readonly [capability]: \"Clock\" }\n/** Lets a function make random numbers. */\nexport interface Rand { readonly [capability]: \"Rand\" }\n/** Lets a function make HTTP requests and open WebSockets, to any host. */\nexport interface Net { readonly [capability]: \"Net\" }\n/** Lets a function read and write the files kept as `Options.files`. */\nexport interface Fs { readonly [capability]: \"Fs\" }\n\nexport interface Root {\n  readonly stdout: Stdout;\n  readonly stderr: Stderr;\n  readonly clock: Clock;\n  readonly rand: Rand;\n  readonly net: Net;\n  readonly fs: Fs;\n}\n\nexport interface Options {\n  /** Gets each line the program prints; the console's log without it. */\n  stdout?: (line: string) => void;\n  /** Gets each line of its errors; the console's error without it. */\n  stderr?: (line: string) => void;\n  /** Makes the program's HTTP requests; the page's fetch, without its cookies, if there is none. */\n  fetch?: (url: string, init: RequestInit) => Promise<Response>;\n  /** Opens its WebSockets; without it, `new WebSocket`. */\n  webSocket?: (url: string, protocols: string[]) => WebSocket;\n  /** The name under which the browser keeps the program's files between visits; the .wasm file's without it. */\n  files?: string;\n}\n\n/** A panic in the program: `where` is the place in its source. */\nexport class LimenPanic extends Error {\n  readonly where: string;\n}\n\n/** Loads the program: `source` is where its .wasm file is, or its bytes; shop.wasm next to this module without it. */\nexport function load(source?: URL | string | Response | BufferSource | WebAssembly.Module, options?: Options): Promise<App>;\n\n/** The program's exported functions. */\nexport interface App {\n  /** The capabilities to pass to the functions that take one. */\n  readonly root: Root;\n  part(n: number): parts_Item;\n  /**\n   * What the items cost together.\n   *\n   * `code` halves it.\n   */\n  total(items: Item[], code?: string): Result<number, string>;\n  shapes(s: Shape, c: Color, t: Tree): [Shape, Color, Tree];\n  pages(p: Page<Item>, q: Page<parts_Item>): [Page<Item>, Page<parts_Item>];\n  numbers(a: number, b: bigint, c: number, d: Uint8Array, e: number[], f: Map<number, boolean[]>, g: string | null): [number, bigint, number, Uint8Array, number[], Map<number, boolean[]>, string | null];\n  add(a: number, b: number): number;\n  port(n: number): Result<number, string>;\n  at(xs: number[], i: number): number;\n  nest(n: number): number;\n  /** Prints from `new` down to 1. */\n  countdown(clock: Clock, out: Stdout, new_: number): Promise<void>;\n  first(clock: Clock, waits: number[]): Promise<(number | null)[]>;\n  /** one per platform is one function */\n  system(): string;\n  /** The compiler ran it, for the platform the program is built for. */\n  built(): Map<string, string>;\n}\n"
     },
     {
       "name": "called from node",
@@ -130,7 +130,59 @@
         "net.mjs"
       ],
       "exit": 0,
-      "stdout": "get: 200 hello\nput: 201 PUT é, a body\nheaders: tea! text/plain\nhead: 200 \nmoved: 302 \nzipped: 200 6000 bytes\nlarge: 200 3000000 bytes\nnone: 204 \nother: 404 no such page\ncut: false\nno server: false\nnot granted: denied: net: 127.0.0.1:PORT is not granted\ngranted: 200 hello\nanother way to write the host: net: write 2130706433:PORT as 127.0.0.1:PORT\nNet.get: 200 hello\nboth: 200 hello\nboth: 404 no such page\nwithin: timed out after 50 ms\nlines: 3\nprinted: line 1, line 2, line 3\nin pieces: HTTP/1.1 200 OK\nno answer: timed out after 50 ms\nnot HTTP: net: a connection in WebAssembly carries an HTTP/1.1 request, and this is not one\nnot a path: net: a connection in WebAssembly carries an HTTP/1.1 request, and this is not one\nhalf: net: a connection in WebAssembly is read after its request is written\ntwice: net: a connection in WebAssembly carries one HTTP request\nupgrade: net: fetch cannot send a request with an Upgrade header\nleft alive: 0\nown fetch: 200 GET https://api.example.com/a manual\n",
+      "stdout": "get: 200 hello\nput: 201 PUT é, a body\nheaders: tea! text/plain\nhead: 200 \nmoved: 302 \nzipped: 200 6000 bytes\nlarge: 200 3000000 bytes\nnone: 204 \nother: 404 no such page\ncut: false\nno server: false\nnot granted: denied: net: 127.0.0.1:PORT is not granted\ngranted: 200 hello\nanother way to write the host: net: write 2130706433:PORT as 127.0.0.1:PORT\nNet.get: 200 hello\nboth: 200 hello\nboth: 404 no such page\nwithin: timed out after 50 ms\nlines: 3\nprinted: line 1, line 2, line 3\nin pieces: HTTP/1.1 200 OK\nno answer: timed out after 50 ms\nnot HTTP: net: a connection in WebAssembly carries an HTTP/1.1 request, and this is not one\nnot a path: net: a connection in WebAssembly carries an HTTP/1.1 request, and this is not one\nhalf: net: a connection in WebAssembly is read after its request is written\ntwice: net: a connection in WebAssembly carries one HTTP request\nupgrade: net: not a WebSocket's request: it is a GET with a Sec-WebSocket-Key\nleft alive: 0\nown fetch: 200 GET https://api.example.com/a manual\n",
+      "stderr": ""
+    },
+    {
+      "name": "functions from JavaScript: a library that takes some",
+      "when": "command -v zig && command -v wasm-opt && command -v node",
+      "run": [
+        "limen",
+        "build",
+        "--target",
+        "wasi-wasm32",
+        "calls.lmn",
+        "-o",
+        "calls.wasm"
+      ],
+      "exit": 0,
+      "stderr": ""
+    },
+    {
+      "name": "called, side by side, throwing and promising",
+      "when": "command -v zig && command -v wasm-opt && command -v node",
+      "run": [
+        "node",
+        "calls.mjs"
+      ],
+      "exit": 0,
+      "stdout": "priced: [{\"name\":\"tea\",\"price\":8},{\"name\":\"pot\",\"price\":41}]\nsorted: [\"a\",\"bb\",\"ccc\"]\nmany: 199990000\ncalls the program again: 32\npromises, side by side: {\"ok\":true,\"value\":\"a!\"}\nno wait: {\"ok\":false,\"error\":\"none\"}\none that is late: null\nin order: step 1, 25%, step 2, 50%, step 3, 75%, step 4, 100%\ncaught: caught: no such luck\nthrown: LimenPanic: mine (RangeError)\nrejected: LimenPanic: why (why)\nnot a function: TypeError: plain: f should be a function, not 2\na wrong result: LimenPanic: plain: f's result should be an integer, not \"x\" (TypeError)\na promise where none is waited for: LimenPanic: plain: f returned a promise: only a function that takes a capability waits for one (TypeError)\na wrong promise: LimenPanic: first: ask's result.value should be a string, not 1 (TypeError)\nand goes on: 2\nleft alive: 0\n",
+      "stderr": ""
+    },
+    {
+      "name": "a library that opens WebSockets",
+      "when": "command -v zig && command -v wasm-opt && command -v node",
+      "run": [
+        "limen",
+        "build",
+        "--target",
+        "wasi-wasm32",
+        "sockets.lmn",
+        "-o",
+        "sockets.wasm"
+      ],
+      "exit": 0,
+      "stderr": ""
+    },
+    {
+      "name": "over the page's",
+      "when": "command -v zig && command -v wasm-opt && command -v node",
+      "run": [
+        "node",
+        "sockets.mjs"
+      ],
+      "exit": 0,
+      "stdout": "echo: {\"ok\":true,\"value\":[\"hello\",\"é\",\"\",\"300 bytes\",\"70000 bytes\",\"200000 bytes of binary\",\"closed 1000 bye\"]}\na code of its own: {\"ok\":true,\"value\":[\"0 bytes of binary\",\"closed 4001 bye\"]}\na code a page may not give: {\"ok\":true,\"value\":[\"0 bytes of binary\",\"closed 1005 \"]}\nnews: {\"ok\":true,\"value\":4}\nheard: [\"one\",\"two é\",\"three\",\"closed 1001 bye\"]\ngot: one\ncut: {\"ok\":true,\"value\":1}\nrefused: {\"ok\":false,\"error\":\"net: no WebSocket at ws://127.0.0.1:PORT/no\"}\nnobody there: {\"ok\":false,\"error\":\"net: no WebSocket at ws://127.0.0.1:1/\"}\nnot granted: {\"ok\":false,\"error\":\"denied: net: example.com:80 is not granted\"}\nflood: {\"ok\":true}\nleft alive: 0\nthe page's own: {\"ok\":false,\"error\":\"net: asked for ws://127.0.0.1:PORT/ []\"}\nan error alone: {\"ok\":false,\"error\":\"net: no WebSocket at ws://127.0.0.1:PORT/\"}\n",
       "stderr": ""
     },
     {
@@ -158,6 +210,32 @@
       ],
       "exit": 0,
       "stdout": "[{\"ok\":true,\"value\":[{\"word\":\"b\",\"times\":3},{\"word\":\"a\",\"times\":2}]},{\"ok\":true,\"value\":[{\"word\":\"it's;\",\"times\":1},{\"word\":\"x\",\"times\":1}]}] true 1\n",
+      "stderr": ""
+    },
+    {
+      "name": "a library that takes Fs",
+      "when": "command -v zig && command -v wasm-opt && command -v node && command -v curl",
+      "run": [
+        "limen",
+        "build",
+        "--target",
+        "wasi-wasm32",
+        "kept.lmn",
+        "-o",
+        "kept.wasm"
+      ],
+      "exit": 0,
+      "stderr": ""
+    },
+    {
+      "name": "its files, visit after visit",
+      "when": "command -v zig && command -v wasm-opt && command -v node && command -v curl",
+      "run": [
+        "node",
+        "kept.mjs"
+      ],
+      "exit": 0,
+      "stdout": "files: make: done\nfiles: make again: fs: `d`: File exists\nfiles: write: done\nfiles: append: done\nfiles: read: hello, files\nfiles: part: fil\nfiles: copy: done\nfiles: rename: done\nfiles: moved: hello, files\nfiles: gone: fs: `d/a.txt` does not exist\nfiles: shorter: done\nfiles: read: hi\nfiles: not empty: fs: `e`: Directory not empty\nfiles: a file is no directory: fs: `b.txt/x` does not exist\nfiles: outside: denied: fs: path escapes the granted directory\nfiles: under: hi\nfiles: read only: denied: fs: this capability is read-only\nfiles: info: 12 true true\nfiles: list: b.txt e\nadd: {\"ok\":true,\"value\":2}\nside by side: {\"ok\":true,\"value\":5}\nleft alive: 0\nkept as: limen:kept\nagain: {\"ok\":true,\"value\":[\"one\",\"it's two\",\"x\",\"y\",\"z\"]}\nanother name: 0\ntwo pages: [25,25]\nin the middle: notes.db,notes.db-journal\nafter it: [25,{\"ok\":true,\"value\":\"ok\"}]\na failed one: [{\"ok\":false,\"error\":\"changed its mind\"},25]\nin another's transaction: {\"ok\":false,\"error\":\"sql: database is locked\"}\nfull: Error: the program's files could not be kept: QuotaExceededError\nthen not: [100000]\nlarger and smaller: [{\"ok\":true},{\"ok\":true}]\nblocks: 6\nread back: [40000,null]\none: true\nthe other: Error: the program's files could not be kept: another page changed them\nwhole: [{\"ok\":true,\"value\":\"ok\"},{\"ok\":true,\"value\":\"ok\"}]\nin memory: [{\"ok\":true,\"value\":1},{\"ok\":true,\"value\":2}]\n",
       "stderr": ""
     },
     {

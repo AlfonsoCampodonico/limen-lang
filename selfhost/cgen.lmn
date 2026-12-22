@@ -3712,6 +3712,20 @@ fn contents(self: Cg, t: types.Ty) -> List[types.Ty] {
     }
 }
 
+// Whether `r` is C that any program may link: it names no function of the
+// program, no foreign one, and nothing of the runtime's that needs OpenSSL
+// (where `prim` and `call_c` set `tls`).
+pub fn stands_alone(r: ir.Rhs) -> Bool {
+    match r {
+        // the runtime's own functions (call_c)
+        CallC(cs, _, [], _) => cs.trusted && ["limen_copy", "limen_handle_new", "limen_handle_acquire", "limen_handle_release", "limen_handle_close", "limen_bytes_int", "limen_bytes_float", "limen_float_bits", "limen_float_from_bits", "limen_runtime_stats", "limen_eprint", "limen_arena_open", "limen_arena_close"].contains(cs.sym),
+        Call(..) | CallMut(..) | MkClosure(..) | MkDyn(..) | CallC(..) | Static(..) => false,
+        Prim("cap_get" | "cap_start_tls" | "cap_connect_tls" | "cap_trusting" | "cap_presenting" | "cap_on_tls", _, _, _) => false,
+        Prim("cap_offering", TCap("Net"), _, _) => false,
+        _ => true,
+    }
+}
+
 // The enums that are pointers to a counted object (layout.is_boxed).
 fn compute_boxed(mut self: Cg) {
     let mut boxed: List[Str] = []
@@ -4703,13 +4717,15 @@ struct Crossing {
     names: Map[Str, Bool],
     protos: List[Str],
     defs: List[Str],
+    // what calls a function of JavaScript's, by its type
+    fns: Map[Str, Str],
 }
 
 // Instead of `main`: w_export_run, which JavaScript's calls reach through
 // the runtime ("a library", limen_rt.c), and what it reads and writes
 // values with. limen_wasm.js has the other side of each.
 fn exports_c(mut self: Cg, prog: ir.Program) -> Str {
-    let mut x = Crossing { names: map(), protos: [], defs: [] }
+    let mut x = Crossing { names: map(), protos: [], defs: [], fns: map() }
     let mut run: List[Str] = []
     for (i, name) in prog.exports.with_index() {
         let f = prog.fns.find(|f| f.fname == name) ?? panic("exports_c: no " + name)
@@ -4745,6 +4761,12 @@ fn dec(mut self: Cg, mut x: Crossing, t: types.Ty) -> Str {
         },
         TCap(c) => {
             return "Cap_root_field(NULL, {c_string(c.to_lower())})"
+        },
+        _ => {},
+    }
+    match t {
+        TFn(ps, r) => {
+            return self.dec_fn(mut x, ps, r)
         },
         _ => {},
     }
@@ -4805,6 +4827,44 @@ fn dec(mut self: Cg, mut x: Crossing, t: types.Ty) -> Str {
     let head = ["static {ct} w_dec_{n}(WIn* in) \{"]
     x.defs.push((head + b.map(|l| "  " + l)).join("\n") + "\n}")
     "w_dec_{n}(in)"
+}
+
+// A function of JavaScript's, as a closure: calling it writes the arguments,
+// waits for JavaScript to call the function (w_js_ask) and reads what it
+// returned.
+fn dec_fn(mut self: Cg, mut x: Crossing, ps: List[types.Ty], r: types.Ty) -> Str {
+    // every function type has the same C name
+    let mut key = self.cname(r)
+    for p in ps {
+        key = key + " " + self.cname(p)
+    }
+    let name = match x.fns.get(key) {
+        Some(n) => {
+            return "w_js_fn_new(in, (void*){n})"
+        },
+        None => "w_js_fn_{x.fns.len()}",
+    }
+    x.fns[key] = name
+    let ct = self.ctype(r)
+    let mut params = ["WClo* f"]
+    for (i, p) in ps.with_index() {
+        let pc = self.ctype(p)
+        params.push("{pc} a{i}")
+    }
+    let head = "static {ct} {name}({params.join(", ")})"
+    x.protos.push(head + ";")
+    let mut b = ["WBuf b; buf_init(&b);", "WBuf* out = &b; (void)out;"]
+    for (i, p) in ps.with_index() {
+        b = b + self.enc(mut x, p, "a{i}")
+        b.push(if is_scalar(p) { "(void)a{i};" } else { "{self.cname(p)}_drop(a{i});" })
+    }
+    b.push("WIn got; WIn* in = &got;")
+    b.push("char* held = w_js_ask(f, &b, in);")
+    b.push("{ct} r = {self.dec(mut x, r)};")
+    b.push("free(held);")
+    b.push("return r;")
+    x.defs.push(([head + " \{"] + b.map(|l| "  " + l)).join("\n") + "\n}")
+    "w_js_fn_new(in, (void*){name})"
 }
 
 // The C statements that write `e`, of type `t`, to `out`.

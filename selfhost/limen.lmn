@@ -1108,7 +1108,7 @@ struct Built {
 fn built(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, need: Str) -> Result[Built, Int] {
     let (out, err, fs) = (cx.out, cx.err, cx.fs)
     let n = { native.setting(env, cx.place) with target: m.on }
-    let builder = native.Builder { setting: n, exec, fs, dev: m.dev, fuzz: m.fuzz, runtime: sources.runtime(), header: sources.runtime_header(), tls_text: sources.tls(), ui_mac: sources.ui_mac(), ui_gtk: sources.ui_gtk(), tests: m.for_test, say: |s| err.write(s), nonce: "{rand.int(0, 1 << 30)}-{rand.int(0, 1 << 30)}" }
+    let builder = native.Builder { setting: n, exec, fs, dev: m.dev, fuzz: m.fuzz, runtime: sources.runtime(), header: sources.runtime_header(), tls_text: sources.tls(), ui_mac: sources.ui_mac(), ui_gtk: sources.ui_gtk(), mimalloc: sources.mimalloc(), tests: m.for_test, say: |s| err.write(s), nonce: "{rand.int(0, 1 << 30)}-{rand.int(0, 1 << 30)}" }
     let exe = output(file, m)
     // an unchanged program's build is found by its stamp, without its C
     let slot = if stamped(m) { cx.stamps.slot(fs, "build", stamp_flags(m) + target.key(m.on, env), file) } else { cx.stamps.no_slot(fs, file) }
@@ -1199,7 +1199,7 @@ fn unchecked() -> Int {
 fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, need: Str, slot: stamp.Slot, f: Front, plan: Option[Plan]) -> Result[Built, Int] {
     let (out, err, fs) = (cx.out, cx.err, cx.fs)
     let n = { native.setting(env, cx.place) with target: m.on }
-    let builder = native.Builder { setting: n, exec, fs, dev: m.dev, fuzz: m.fuzz, runtime: sources.runtime(), header: sources.runtime_header(), tls_text: sources.tls(), ui_mac: sources.ui_mac(), ui_gtk: sources.ui_gtk(), tests: m.for_test, say: |s| err.write(s), nonce: "{rand.int(0, 1 << 30)}-{rand.int(0, 1 << 30)}" }
+    let builder = native.Builder { setting: n, exec, fs, dev: m.dev, fuzz: m.fuzz, runtime: sources.runtime(), header: sources.runtime_header(), tls_text: sources.tls(), ui_mac: sources.ui_mac(), ui_gtk: sources.ui_gtk(), mimalloc: sources.mimalloc(), tests: m.for_test, say: |s| err.write(s), nonce: "{rand.int(0, 1 << 30)}-{rand.int(0, 1 << 30)}" }
     let exe = output(file, m)
     if !f.errors.is_empty() {
         if m.json {
@@ -1327,11 +1327,15 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, ne
         }
         let ds = lower.declare(c.prelude, c.items, c.cx, c.state, true, false)
         let starts = diag.starts(f.files)
-        let how = if backend == "native" { (machine, us.part, cx.place.absolute(cx.place.cwd)) } else { ("", "", "") }
+        let how = if backend == "native" {
+            Machine { name: machine, tag: "_" + hash.md5_hex(("thunks 2\0" + machine + "\0" + identity.digest()).to_bytes()).slice(0, 8), types: lower.type_digests(ds.ro), dir: cx.place.absolute(cx.place.cwd) }
+        } else {
+            Machine { name: "", tag: "", types: map(), dir: "" }
+        }
         let part = if backend == "native" { "native\0" + machine + "\0" + us.part } else { us.part }
         let objs = builder.unit_objects(units, part, |u, roots| if skipped.contains(u) { None } else {
             Some(unit_c(ds, f.files, starts, m.tests && u == "", u, roots, how))
-        }, |requests| part_c(ds, f.files, starts, requests, how), tmp)
+        }, |requests| part_c(ds, f.files, starts, requests, how), |fns| thunks_c(ds, f.files, starts, fns), tmp)
         gitdeps.remove_all(fs, cx.place.locate(tmp))
         let t0 = phases.mark(cx.tm, "units", t0)
         if objs.is_none() && !skipped.is_empty() {
@@ -2523,14 +2527,24 @@ fn file_digest(text: Str, bodies: List[(Int, Int)], placed: List[(Int, Int)], ge
     (u.finish_hex(), q.finish_hex(), refused)
 }
 
+// What the debug backend makes code for; `name` is "" when a build does not
+// use it.
+struct Machine {
+    name: Str,
+    // on the names of its thunks: the compiler that made their C
+    tag: Str,
+    // the program's types' digests (lower.type_digests), which are in the
+    // names too
+    types: Map[Str, Str],
+    // the directory a debugger finds the files in
+    dir: Str,
+}
+
 // A unit's C, as unit_c in src/native.ml makes it: lowered alone, with
 // the other units' functions it calls declared, repeated pure calls
 // reused within it and ownership placed by the plain convention (every
 // parameter owned: borrowing is not known across units).
-// `machine`: with the debug backend, the machine, the shared part's digest
-// (units_of), which the thunks' names carry, since their C depends on the
-// program's types, and the directory a debugger finds the files in.
-fn unit_c(ds: lower.Decls, files: List[diag.Source], starts: List[List[Int]], tests: Bool, u: Str, roots: Option[List[Str]], machine: (Str, Str, Str)) -> native.UnitC {
+fn unit_c(ds: lower.Decls, files: List[diag.Source], starts: List[List[Int]], tests: Bool, u: Str, roots: Option[List[Str]], machine: Machine) -> native.UnitC {
     let (prog, ro, uses) = lower.lower_unit(ds, tests, Some(u), roots)
     let mut exported: Map[Str, Bool] = map()
     for f in uses.externs {
@@ -2541,7 +2555,7 @@ fn unit_c(ds: lower.Decls, files: List[diag.Source], starts: List[List[Int]], te
     }
     // sharing repeated calls makes the program faster, not the build: the
     // debug backend goes without
-    let prog = if machine.0 == "" { pure.cse(prog, false) } else { prog }
+    let prog = if machine.name == "" { pure.cse(prog, false) } else { prog }
     let prog = { prog with fns: prog.fns.map(own.function) }
     let mut calls: Map[Str, Bool] = map()
     for n in uses.calls {
@@ -2551,21 +2565,22 @@ fn unit_c(ds: lower.Decls, files: List[diag.Source], starts: List[List[Int]], te
     for r in uses.requests {
         requests[lower.encode_request(r)] = true
     }
-    if machine.0 != "" {
-        return native_c(ro, files, starts, prog, uses, exported, machine, 1, None)
+    if machine.name != "" {
+        return native_c(ro, files, starts, prog, uses, exported, machine, 1, roots.is_some(), None)
     }
-    native.UnitC { c: cgen.unit_program(ro, files, starts, prog, sources.runtime(), uses.externs, exported), calls: calls.keys().sort(), requests: requests.keys().sort(), objs: [], thunks: || "", thunk_names: [] }
+    native.UnitC { c: [cgen.unit_program(ro, files, starts, prog, sources.runtime(), uses.externs, exported)], calls: calls.keys().sort(), requests: requests.keys().sort(), objs: [], thunks: [] }
 }
 
 // A unit's functions by the debug backend, which writes what it can; the
-// rest is C beside it: thunks, named by their text, which any unit may
-// share, and the functions left to C whole. `cores`: so many objects,
-// written at once.
-fn native_c(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], prog: ir.Program, uses: lower.Uses, exported: Map[Str, Bool], machine: (Str, Str, Str), cores: Int, keep: Option[List[Str]]) -> native.UnitC {
-    let tag = "_" + hash.md5_hex(("thunks\0" + machine.1).to_bytes()).slice(0, 8)
+// rest is C beside it: the functions left to C whole, and thunks, named by
+// their text and their types. A thunk that stands alone (cgen.stands_alone)
+// is the same C in every program that has it, so all of them share it, from
+// the cache; one that names the program's functions goes with the unit's C.
+// `cores`: so many objects, written at once.
+fn native_c(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], prog: ir.Program, uses: lower.Uses, exported: Map[Str, Bool], machine: Machine, cores: Int, lib: Bool, keep: Option[List[Str]]) -> native.UnitC {
     let parts = par.tasks((0..<cores).map(|k| k), |k| {
-        let m = mc.unit(ro, files, starts, prog.fns, exported, tag, machine.0, k, cores)
-        let o = { m.obj with debug: { m.obj.debug with dir: machine.2 } }
+        let m = mc.unit(ro, files, starts, prog.fns, exported, machine.tag, machine.types, machine.name, k, cores)
+        let o = { m.obj with debug: { m.obj.debug with dir: machine.dir } }
         let written = if o.apple { macho.write(o) } else { elf.write(o) }
         (written.to_str(), m.side, m.natives)
     })
@@ -2581,9 +2596,11 @@ fn native_c(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], pro
             }
         }
     }
-    // a thunk that makes a closure with captures stays with the
-    // closure's function, whose C defines the closure's environment
-    let shared = |f: ir.Fn| f.fname.starts_with("wth_") && !makes_env(f.body)
+    // (only this unit knows its generators' frames)
+    let shared = |f: ir.Fn| f.fname.starts_with("wth_") && f.body.all(|s| match s {
+        Let(_, r) => cgen.stands_alone(r),
+        _ => true,
+    }) && !"{f.params.map(|v| v.ty)} {f.ret}".contains(lower.frame_prefix())
     let thunks = left.filter(shared)
     let whole = left.filter(|f| !shared(f))
     let mut beside = exported
@@ -2592,18 +2609,58 @@ fn native_c(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], pro
     for f in (if keep.is_some() { thunks } else { left }) + natives {
         beside[f.fname] = true
     }
+    // the C of `fns`, and with `entry` of `main` or the test binary's. Only
+    // what it names is declared in it: it is then the same text however the
+    // rest of the program changes, and its object is kept
+    let c_of = |fns: List[ir.Fn], entry: Bool| {
+        let p = if entry { { prog with fns } } else { { prog with fns, main: "", tests: [], benches: [] } }
+        let mut names: Map[Str, Bool] = map()
+        for f in fns {
+            ir.named(f.body, mut names)
+        }
+        for t in p.tests + p.benches {
+            names[t.cname] = true
+        }
+        names[p.main] = true
+        let defined = fns.map(|f| f.fname)
+        let others = uses.externs + natives + whole.filter(|f| !defined.contains(f.fname))
+        weak_thunks(cgen.unit_program(ro, files, starts, p, sources.runtime(), others.filter(|f| names.contains(f.fname)), beside))
+    }
+    let entry = prog.main != "" || !prog.tests.is_empty() || !prog.benches.is_empty()
     // with nothing left for C (no fallbacks or entry), the unit is its
-    // objects alone
-    let alone = whole.is_empty() && prog.main == "" && prog.tests.is_empty() && prog.benches.is_empty()
-    let side = if alone { "" } else { cgen.unit_program(ro, files, starts, { prog with fns: whole }, sources.runtime(), uses.externs + natives + thunks, beside) }
-    let tc = || if thunks.is_empty() { "" } else { weak_thunks(cgen.unit_program(ro, files, starts, { prog with fns: thunks, main: "", tests: [], benches: [] }, sources.runtime(), uses.externs + natives + whole, beside)) }
+    // objects alone. A library's unit has other functions in each program,
+    // so each it leaves to C is a file of its own
+    let mut side: List[Str] = []
+    if lib {
+        for f in whole.filter(|f| !f.fname.starts_with("wth_")) {
+            side.push(c_of([f], false))
+        }
+        let calling = whole.filter(|f| f.fname.starts_with("wth_"))
+        if !calling.is_empty() {
+            side.push(c_of(calling, false))
+        }
+    } else if !whole.is_empty() {
+        side.push(c_of(whole, false))
+    }
+    if entry {
+        side.push(c_of([], true))
+    }
     let asked = match keep {
         // the shared part's: what stays a function others can call when its
         // C is split
         Some(ks) => ks + left.map(|f| f.fname),
         None => sorted_set(uses.requests.map(lower.encode_request)),
     }
-    native.UnitC { c: side, calls: sorted_set(uses.calls), requests: asked, objs: parts.map(|p| p.0), thunks: tc, thunk_names: thunks.map(|f| f.fname).sort() }
+    native.UnitC { c: side, calls: sorted_set(uses.calls), requests: asked, objs: parts.map(|p| p.0), thunks }
+}
+
+// The C of thunks of the program that stand alone, from any of its units.
+fn thunks_c(ds: lower.Decls, files: List[diag.Source], starts: List[List[Int]], fns: List[ir.Fn]) -> Str {
+    let mut exported: Map[Str, Bool] = map()
+    for f in fns {
+        exported[f.fname] = true
+    }
+    weak_thunks(cgen.unit_program(ds.ro, files, starts, ir.Program { fns, main: "", main_takes_root: false, main_ret: TUnit, tests: [], benches: [], exports: [], types: ds.ro.subst }, sources.runtime(), [], exported))
 }
 
 fn sorted_set(xs: List[Str]) -> List[Str] {
@@ -2612,13 +2669,6 @@ fn sorted_set(xs: List[Str]) -> List[Str] {
         out[x] = true
     }
     out.keys().sort()
-}
-
-fn makes_env(ss: List[ir.Stmt]) -> Bool {
-    ss.any(|s| match s {
-        Let(_, MkClosure(_, _, xs)) | Init(_, MkClosure(_, _, xs)) | Set(_, MkClosure(_, _, xs), _) => !xs.is_empty(),
-        _ => false,
-    })
 }
 
 // The thunks' definitions made weak: two units' C may each have the same
@@ -2631,7 +2681,7 @@ fn weak_thunks(c: Str) -> Str {
 // the instances the units request (lower.encode_request) and what they
 // reach, every other function another unit's; with the names of the
 // functions the units call (UnitC.requests), which stay external.
-fn part_c(ds: lower.Decls, files: List[diag.Source], starts: List[List[Int]], requests: List[Str], machine: (Str, Str, Str)) -> Option[native.UnitC] {
+fn part_c(ds: lower.Decls, files: List[diag.Source], starts: List[List[Int]], requests: List[Str], machine: Machine) -> Option[native.UnitC] {
     let mut part: List[(Str, Str, List[(Str, types.Ty)])] = []
     for r in requests {
         part.push(lower.decode_request(r)?)
@@ -2641,17 +2691,17 @@ fn part_c(ds: lower.Decls, files: List[diag.Source], starts: List[List[Int]], re
     for f in uses.externs {
         exported[f.fname] = true
     }
-    let prog = if machine.0 == "" { pure.cse(prog, false) } else { prog }
+    let prog = if machine.name == "" { pure.cse(prog, false) } else { prog }
     let prog = { prog with fns: prog.fns.map(own.function) }
     let mut calls: Map[Str, Bool] = map()
     for n in uses.calls {
         calls[n] = true
     }
     let keep = part.map(|r| if r.2.is_empty() { lower.c_name(r.1) } else { lower.unit_instance_name(lower.c_name(r.1), r.0) })
-    if machine.0 != "" {
-        return Some(native_c(ro, files, starts, prog, uses, exported, machine, 4, Some(keep)))
+    if machine.name != "" {
+        return Some(native_c(ro, files, starts, prog, uses, exported, machine, 4, false, Some(keep)))
     }
-    Some(native.UnitC { c: cgen.unit_program(ro, files, starts, prog, sources.runtime(), uses.externs, exported), calls: calls.keys().sort(), requests: keep, objs: [], thunks: || "", thunk_names: [] })
+    Some(native.UnitC { c: [cgen.unit_program(ro, files, starts, prog, sources.runtime(), uses.externs, exported)], calls: calls.keys().sort(), requests: keep, objs: [], thunks: [] })
 }
 
 // ---------- run, test, new: what bin/main.ml did ----------

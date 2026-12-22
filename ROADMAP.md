@@ -696,8 +696,10 @@ of it breaks code, so it can land in a 1.x.
   image; `-gnu` for glibc; `macos-arm64`) makes that platform's program
   from any machine, with `zig cc` as the C compiler. A program that uses
   TLS gets an OpenSSL built for the target, which `limen` downloads and
-  checks; `LIMEN_TARGET_LIBS` has the target's foreign libraries. Next:
-  an allocator for the static targets as fast as glibc's.
+  checks; `LIMEN_TARGET_LIBS` has the target's foreign libraries. The
+  static programs allocate with mimalloc (src/runtime/mimalloc.c), as the
+  C library's own allocator served a quarter of the HTTP requests per
+  second glibc's did.
 - Interfaces with default methods: a method written once over the others,
   which a type may still write for itself (done): an interface method with
   a body, reached through a bound or a `dyn` value.
@@ -887,15 +889,17 @@ Done:
   4.6 s to 0.95 s.
 - The debug backend is the default for development builds on Linux and
   macOS; `LIMEN_BACKEND=c` goes back to C.
+- What the debug backend leaves to the C compiler is kept across programs.
+  Each piece is named by its text and by the definitions of its types, no
+  longer by the program, and a library function left to C whole is an
+  object of its own. A new program that uses `http` and `json` after
+  others did compiles no C and builds in 0.31 s (0.50 s before), and a
+  clean build of the compiler itself went from 7 s to 5.5 s.
 
 Next, in order:
 
 - Keep the declarations' check between builds, and load modules from a
   cache of their own.
-- Cache the standard library's pieces across programs. A program that
-  uses `http` and `json` compiles them every time, where Go's build
-  cache keeps them. A unit of the standard library holds only what the
-  program calls, so this means making it not depend on the program.
 - Prefer clang for dev builds where both C compilers are installed. On
   Linux it compiles Limen's dev C about 1.6x faster than gcc, and it can
   use the precompiled header.
@@ -911,9 +915,10 @@ frames can hang or crash the program, and the debug backend does better.
 
 - Windows. Fibers, the poller and the sandbox are macOS and Linux only.
 - WebAssembly: programs build with `--target wasi-wasm32`, with TypeScript
-  bindings for `@export` functions, HTTP through `fetch`, and SQLite (SPEC
-  17). Left: functions passed from JavaScript, WebSockets, and a database
-  that a page keeps between visits.
+  bindings for `@export` functions, functions passed from JavaScript, HTTP
+  through `fetch`, WebSockets, SQLite, and files the browser keeps between
+  visits (SPEC 17). Left: databases too large to hold in memory (the
+  origin's private file system, from a worker).
 - Limen inside iOS and Android apps, as the part under a native UI written
   in Swift or Kotlin (networking, storage, sync, protobuf and gRPC). The
   fibers already have arm64 code and the poller kqueue and epoll, so it
@@ -931,11 +936,11 @@ frames can hang or crash the program, and the debug backend does better.
   - TLS on both: OpenSSL built for each target, or the platform's own
     (Security.framework on iOS).
 - Desktop windows: the std `ui` module (AppKit on macOS, GTK 4 on Linux
-  under Wayland) is in, experimental, with menus and file dialogs that grant
-  the file picked. Next for it: images and drawing, more than one window,
-  screen readers and the desktop's settings on Linux (D-Bus inside the
-  sandbox needs Landlock's rules for Unix sockets), and a release out of
-  its experimental state.
+  under Wayland) is in, experimental, with menus, images, several windows, file
+  dialogs that grant the file picked and screen readers. Next for it:
+  drawing, the clipboard, the desktop's dark style and fonts on Linux
+  (through a helper outside the sandbox, as for screen readers), and a
+  release out of its experimental state.
 - A native UI for phones written in Limen, after Limen runs there: calling
   Objective-C and Swift (UIKit) and Java and Kotlin (JNI) without
   hand-written C, UI events through `Kept` callbacks, and capabilities
@@ -952,9 +957,9 @@ frames can hang or crash the program, and the debug backend does better.
     forgets), which now has to connect again.
   - OpenSSL older than 3.5, which Ubuntu 24.04 and Debian 12 have.
 - MySQL is done, with MariaDB: `mysql` in the standard library, used as
-  `postgres` is, with a pool that replaces connections the server closed.
-  Left for later: keeping statements prepared between runs, which would
-  save a round trip each time, and MariaDB's `ed25519` login.
+  `postgres` is, with a pool that replaces connections the server closed,
+  statements that stay prepared between runs, and MariaDB's `ed25519`
+  login.
 - Lower-level code. Limen stays a reference-counted language without raw
   pointers: calling C, under the `Foreign` capability, stays the way to go
   lower.

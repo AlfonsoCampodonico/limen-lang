@@ -69,7 +69,7 @@ fn main(root: Root) -> Int {
     let arm = args.contains("arm64")
     let mac = args.contains("macos")
     let machine = if mac { "Darwin arm64" } else if arm { "Linux aarch64" } else { "Linux x86_64" }
-    let u = mc.unit(ro, files, starts, prog.fns, every, "", machine)
+    let u = mc.unit(ro, files, starts, prog.fns, every, "", map(), machine)
     let mut exported: Map[Str, Bool] = map()
     for f in u.side + u.natives {
         exported[f.fname] = true

@@ -1,0 +1,36 @@
+let wasm;
+const instantiate = WebAssembly.instantiate;
+WebAssembly.instantiate = async (...a) => {
+  const i = await instantiate(...a);
+  if (i.exports?.limen_live) wasm ??= i.exports;
+  return i;
+};
+const { load } = await import("./calls.js");
+const lines = [];
+const app = await load(undefined, { stdout: (l) => lines.push(l) });
+const { clock, stdout } = app.root;
+const say = (what, x) => console.log(`${what}: ${typeof x === "string" ? x : JSON.stringify(x)}`);
+const fails = async (what, f) => { try { say(what, await f()); } catch (e) { say(what, `${e.name}: ${e.message}${e.cause ? ` (${e.cause.name ?? e.cause})` : ""}`); } };
+const wait = (ms, v) => new Promise((ok) => setTimeout(ok, ms, v));
+
+const alive = wasm.limen_live();
+say("priced", app.priced([{ name: "tea", price: 4 }, { name: "pot", price: 20 }], (item, i) => item.price * 2 + i));
+say("sorted", app.sorted(["ccc", "a", "bb"], (s) => s.length));
+say("many", app.priced(Array.from({ length: 20000 }, () => ({ name: "", price: 1 })), (x, i) => i).reduce((n, x) => n + x.price, 0));
+say("calls the program again", app.plain(3, (n) => app.plain(n, (m) => m * 10)));
+const t = performance.now();
+say("promises, side by side", await app.first(clock, 1000, ["a", "b", "c"], async (q) => (await wait(20, { ok: true, value: `${q}!` }))));
+say("no wait", await app.first(clock, 1000, ["now"], () => ({ ok: false, error: "none" })));
+say("one that is late", await app.first(clock, 30, ["late"], () => wait(200, { ok: true, value: "late" })));
+await app.each(stdout, 4, (p) => { lines.push(`${p}%`); });
+say("in order", lines.join(", "));
+say("caught", app.caught(() => { throw new Error("no such luck"); }));
+await fails("thrown", () => app.plain(1, () => { throw new RangeError("mine"); }));
+await fails("rejected", () => app.first(clock, 1000, ["x"], () => Promise.reject("why")));
+await fails("not a function", () => app.plain(1, 2));
+await fails("a wrong result", () => app.plain(1, () => "x"));
+await fails("a promise where none is waited for", () => app.plain(1, async () => 1));
+await fails("a wrong promise", () => app.first(clock, 1000, ["x"], async () => ({ ok: true, value: 1 })));
+say("and goes on", app.plain(1, (n) => n));
+await wait(250);
+say("left alive", wasm.limen_live() - alive);

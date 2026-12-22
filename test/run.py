@@ -175,8 +175,8 @@ class Runner:
         try:
             p = subprocess.run(argv, cwd=cwd, env=env, stdin=stdin, capture_output=True, timeout=timeout)
             code, out, err = p.returncode, p.stdout, p.stderr
-        except subprocess.TimeoutExpired:
-            code, out, err = -999, b"", b"timed out"
+        except subprocess.TimeoutExpired as e:
+            code, out, err = -999, e.stdout or b"", (e.stderr or b"") + b"timed out"
         if feeder is not None:
             feeder.stdout.close()
             feeder.wait()

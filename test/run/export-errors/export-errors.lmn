@@ -16,12 +16,17 @@ fn changes(mut n: Int) {
 }
 
 @export
-fn takes_fn(f: fn(Int) -> Int) -> Int {
+fn takes_fn(f: fn(Int) -> Int, g: fn(fn() -> Int), h: fn(Clock) -> Int, p: fn() -> Port, m: fn(mut Int)) -> Int {
     f(1)
 }
 
 @export
-fn takes_listen(listen: Listen, fs: Fs) {}
+fn gives_fn() -> fn(Int) -> Int {
+    |n| n
+}
+
+@export
+fn takes_listen(listen: Listen, exec: Exec) {}
 
 @export
 fn takes_port(p: Port) -> Port {
@@ -59,7 +64,7 @@ fn then() {}
 fn same() {}
 
 @export
-fn fine(out: Stdout, err: Stderr, clock: Clock, rand: Rand, b: Box[Option[Int]], h: other.Shown) -> Result[(), dyn Error] {
+fn fine(out: Stdout, err: Stderr, clock: Clock, rand: Rand, fs: Fs, f: fn(Port, dyn Error) -> Result[(), Str], b: Box[Option[Int]], h: other.Shown) -> Result[(), dyn Error] {
     Ok(())
 }
 

@@ -64,6 +64,60 @@ def sha(b):
     return hashlib.sha256(b).digest()
 
 
+P = 2 ** 255 - 19
+ORDER = 2 ** 252 + 27742317777372353535851937790883648493
+D = -121665 * pow(121666, -1, P) % P
+BASE = (15112221349535400772501151409588531511454012693041857206046113283949847762202, 4 * pow(5, -1, P) % P)
+
+
+def add(p, q):
+    (a, b), (c, d) = p, q
+    t = D * a * b * c * d % P
+    return (a * d + c * b) * pow(1 + t, -1, P) % P, (b * d + a * c) * pow(1 - t, -1, P) % P
+
+
+def times(n):
+    r, q = (0, 1), BASE
+    while n:
+        if n & 1:
+            r = add(r, q)
+        q = add(q, q)
+        n >>= 1
+    return (r[1] | (r[0] & 1) << 255).to_bytes(32, "little")
+
+
+def number(b):
+    return int.from_bytes(b, "little")
+
+
+def signature(password, nonce):
+    """MariaDB's client_ed25519: Ed25519 with the password as the secret."""
+    h = hashlib.sha512(password).digest()
+    a = number(h[:32]) & ((1 << 254) - 8) | 1 << 254
+    r = number(hashlib.sha512(h[32:] + nonce).digest()) % ORDER
+    first = times(r)
+    k = number(hashlib.sha512(first + times(a) + nonce).digest())
+    return first + ((r + k * a) % ORDER).to_bytes(32, "little")
+
+
+def kept(c, m, state):
+    """`select kept ?`, which the client is to keep prepared: each answer is
+    how many times it was prepared so far. Its third run is refused as MySQL
+    refuses a statement whose tables changed."""
+    if m[0] == 22:
+        state["id"] += 1
+        c.send(b"\0" + struct.pack("<IHHBH", state["id"], 1, 1, 0, 0), column(b"?", 253), eof(), column(b"n", 3), eof())
+        return
+    if m[1:5] != struct.pack("<I", state["id"]):
+        c.send(err(1243, b"HY000", b"unknown statement"))
+        return
+    state["runs"] += 1
+    if state["runs"] == 3:
+        c.send(err(1615, b"HY000", b"prepare it again"))
+    else:
+        c.send(b"\x01", column(b"n", 3), eof(), b"\0\0" + struct.pack("<i", state["id"] - 9), eof())
+
+
 def serve(sock):
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     c = Client(sock)
@@ -79,8 +133,12 @@ def serve(sock):
         want = bytes(a ^ b for a, b in zip(once, hashlib.sha1(NONCE[::-1] + hashlib.sha1(once).digest()).digest()))
         c.send(ok() if got == want else err(1045, b"28000", b"wrong proof"))
     elif user == b"unknown":
-        c.send(b"\xfeclient_ed25519\0" + NONCE + b"\0")
+        c.send(b"\xfedialog\0" + NONCE + b"\0")
         return
+    elif user == b"signs":
+        nonce = bytes(range(200, 232))
+        c.send(b"\xfeclient_ed25519\0" + nonce + b"\0")
+        c.send(ok() if c.read() == signature(PASSWORD, nonce) else err(1045, b"28000", b"wrong proof"))
     else:
         want = bytes(a ^ b for a, b in zip(sha(PASSWORD), sha(sha(sha(PASSWORD)) + NONCE)))
         if proof != want or rest != b"app\0caching_sha2_password\0":
@@ -90,6 +148,8 @@ def serve(sock):
             c.send(b"\x01\x04")
             return
         c.send(b"\x01\x03", ok())
+    state = {"id": 9, "runs": 0}
+    closed = []
     while True:
         m = c.read()
         if m[0] == 1:
@@ -98,6 +158,9 @@ def serve(sock):
             c.send(ok())
         elif m[0] == 3:
             text = m[1:]
+            if text == b"use other":
+                c.send(ok(len(closed)))
+                continue
             if text == b"rows":
                 wide = b"w" * 300
                 c.send(b"\x04", column(b"n", 3), column(b"u", 8, 32), column(b"t", 253, 0, 255), column(b"b", 252),
@@ -114,6 +177,10 @@ def serve(sock):
                 return
             else:
                 c.send(err(1064, b"42000", b"no such statement"))
+        elif m == b"\x16select kept ?" or m[0] == 23:
+            kept(c, m, state)
+        elif m[0] == 25:
+            closed.append(m[1:])
         elif m[0] == 22:
             wanted = m.count(b"?")
             c.send(b"\0" + struct.pack("<IHHBH", 5, 2, wanted, 0, 0), *[column(b"?", 253)] * wanted, eof(),

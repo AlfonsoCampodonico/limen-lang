@@ -12,7 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct { void (*files)(int helper); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); } WUiHooks;
+typedef struct { void (*help)(const char *name); void (*files)(void); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); } WUiHooks;
 extern const WUiHooks *w_ui_hooks;
 #include "limen_ui_files.h"
 typedef void (*UiEvent)(int64_t id, int64_t seq, int64_t value, const char *text);
@@ -23,7 +23,7 @@ static BOOL ui_wanted, ui_over, ui_isopen;   // under ui_mu
 static NSString *ui_name;                    // too: the first window's title
 static UiEvent ui_event;
 static BOOL ui_applying;
-static NSWindow *ui_window;
+static NSWindow *ui_window;   // the first, number 0
 static uint64_t ui_acked, ui_nth;   // when, and which window this is
 
 // A widget: what stands in the window, and the part that holds the text or
@@ -34,7 +34,7 @@ static uint64_t ui_acked, ui_nth;   // when, and which window this is
 @property BOOL grow, off;
 @property int64_t seq;
 @property NSView *outer, *inner;
-@property NSLayoutConstraint *whole;   // a Scroll's height, that of what it holds
+@property NSLayoutConstraint *whole;   // a Scroll's height, that of what it holds; an Image's, from its width
 @property NSMutableArray<NSString *> *rows;
 @property NSMutableArray<LimenUi *> *kids;
 @property (weak) LimenUi *box;
@@ -42,7 +42,24 @@ static uint64_t ui_acked, ui_nth;   // when, and which window this is
 @end
 static NSMutableDictionary<NSNumber *, LimenUi *> *ui_all;
 
-// The window, and what the menus do.
+// A window, and its menus as they came: the program has one menu bar, with
+// those of the window in front, or the first window's when it has none.
+@interface LimenWin : NSObject
+@property int ident;
+@property NSWindow *window;
+@property NSArray<NSString *> *menus;
+@end
+@implementation LimenWin
+@end
+static NSMutableDictionary<NSNumber *, LimenWin *> *ui_wins;
+static int ui_front;   // whose menus are in the bar
+static void ui_bar(LimenWin *w);
+static LimenWin *ui_win_of(NSWindow *x) {
+  for (LimenWin *w in ui_wins.allValues) if (w.window == x) return w;
+  return nil;
+}
+
+// What the windows do, and the menus.
 @interface LimenWindow : NSObject <NSWindowDelegate, NSApplicationDelegate>
 @end
 static LimenWindow *ui_target;
@@ -52,6 +69,13 @@ static LimenWindow *ui_target;
 @end
 @implementation LimenPage
 - (BOOL)isFlipped { return YES; }
+@end
+
+// An image, or the words for it, which then give the size.
+@interface LimenPicture : NSImageView
+@end
+@implementation LimenPicture
+- (NSSize)intrinsicContentSize { return self.image ? super.intrinsicContentSize : NSMakeSize(NSViewNoIntrinsicMetric, NSViewNoIntrinsicMetric); }
 @end
 
 @implementation LimenUi
@@ -71,7 +95,8 @@ static LimenWindow *ui_target;
 // Enter in a field while the button it presses shows as not for use: what
 // was just typed may change that, so the program says
 - (BOOL)control:(NSControl *)c textView:(NSTextView *)t doCommandBySelector:(SEL)s {
-  if (s == @selector(insertNewline:)) ui_event(-3, 0, 0, "");
+  LimenWin *w = ui_win_of(c.window);
+  if (w && s == @selector(insertNewline:)) ui_event(-3, 0, w.ident, "");
   return NO;
 }
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)t { return (NSInteger)self.rows.count; }
@@ -97,14 +122,22 @@ static LimenWindow *ui_target;
 @end
 
 @implementation LimenWindow
-- (BOOL)windowShouldClose:(NSWindow *)w { ui_event(0, 0, 0, ""); return NO; }   // the program closes it
+- (BOOL)windowShouldClose:(NSWindow *)x {   // the program closes it
+  LimenWin *w = ui_win_of(x);
+  if (w) ui_event(0, 0, w.ident, "");
+  return NO;
+}
+- (void)windowDidBecomeKey:(NSNotification *)n {
+  LimenWin *w = ui_win_of(n.object);
+  if (w) ui_bar(w);
+}
 // Quit, from the menu, the Dock or a logout: the window closes and the
 // program ends as it sees fit
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)a {
   if (ui_window) ui_event(0, 0, 0, "");
   return NSTerminateCancel;
 }
-- (void)chosen:(NSMenuItem *)it { ui_event(-4, 0, it.tag, ((NSString *)it.representedObject).UTF8String); }
+- (void)chosen:(NSMenuItem *)it { ui_event(-4, ui_front, it.tag, ((NSString *)it.representedObject).UTF8String); }
 - (BOOL)applicationSupportsSecureRestorableState:(NSApplication *)a { return YES; }
 @end
 
@@ -194,6 +227,17 @@ static void ui_new(int ident, char kind) {
       x = p;
       break;
     }
+    case 'i': {
+      NSImageView *v = [[LimenPicture alloc] init];
+      v.imageScaling = NSImageScaleProportionallyDown;
+      v.imageAlignment = NSImageAlignCenter;
+      v.accessibilityRole = NSAccessibilityImageRole;
+      // it gives way to the window, both ways, and before a label does
+      [v setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow - 10 forOrientation:NSLayoutConstraintOrientationHorizontal];
+      [v setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow - 10 forOrientation:NSLayoutConstraintOrientationVertical];
+      x = v;
+      break;
+    }
     case 'p': {
       NSProgressIndicator *p = [[NSProgressIndicator alloc] init];
       p.indeterminate = NO;
@@ -222,10 +266,46 @@ static void ui_new(int ident, char kind) {
   u.outer = x;
   if (!u.inner) u.inner = x;
   // only a widget that says so takes the space left
-  BOOL small = strchr("bko", kind) != NULL, line = small || strchr("lhfp", kind);
+  BOOL small = strchr("bkoi", kind) != NULL, line = small || strchr("lhfp", kind);
   if (line) [x setContentHuggingPriority:NSLayoutPriorityRequired - 1 forOrientation:NSLayoutConstraintOrientationVertical];
   if (strchr("lhk", kind)) [x setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
   ui_all[@(ident)] = u;
+}
+// How an image's height goes with its width: as in the picture, though one
+// that grows is only as tall as that at most, or, growing downwards, as tall
+// as its place, and the picture is in the middle.
+static void ui_shape(LimenUi *u) {
+  NSImageView *v = (NSImageView *)u.inner;
+  NSSize z = v.image ? v.image.size : NSZeroSize;
+  BOOL down = u.grow && u.box && u.box.kind != 'r';
+  u.whole.active = NO;
+  u.whole = nil;
+  [v setContentHuggingPriority:down ? 1 : NSLayoutPriorityRequired - 1 forOrientation:NSLayoutConstraintOrientationVertical];
+  if (down || z.width <= 0) return;
+  u.whole = u.grow ? [v.heightAnchor constraintLessThanOrEqualToAnchor:v.widthAnchor multiplier:z.height / z.width]
+                   : [v.heightAnchor constraintEqualToAnchor:v.widthAnchor multiplier:z.height / z.width];
+  u.whole.priority = NSLayoutPriorityRequired - 1;
+  u.whole.active = YES;
+}
+// A file's bytes, or the words for it when they are not a picture.
+static void ui_picture(LimenUi *u, const char *data, size_t len) {
+  NSImageView *v = (NSImageView *)u.inner;
+  NSImage *m = len ? [[NSImage alloc] initWithData:[NSData dataWithBytes:data length:len]] : nil;
+  NSImageRep *r = m.representations.firstObject;
+  // a pixel is a point, whatever density the file says it has
+  if (r.pixelsWide > 0 && r.pixelsHigh > 0) m.size = NSMakeSize(r.pixelsWide, r.pixelsHigh);
+  v.image = m;
+  ui_shape(u);
+  for (NSView *k in [v.subviews copy]) if ([k isKindOfClass:NSTextField.class]) [k removeFromSuperview];
+  if (m) return;
+  NSTextField *l = [NSTextField wrappingLabelWithString:v.accessibilityLabel ?: @""];
+  l.translatesAutoresizingMaskIntoConstraints = NO;
+  [v addSubview:l];
+  [NSLayoutConstraint activateConstraints:@[
+    [l.topAnchor constraintEqualToAnchor:v.topAnchor],
+    [l.bottomAnchor constraintEqualToAnchor:v.bottomAnchor],
+    [l.leadingAnchor constraintEqualToAnchor:v.leadingAnchor],
+    [l.trailingAnchor constraintEqualToAnchor:v.trailingAnchor]]];
 }
 static LimenUi *ui_get(NSString *ident) { return ui_all[@(ident.intValue)]; }
 
@@ -250,11 +330,13 @@ static void ui_arrange(LimenUi *box) {
   LimenUi *grown = nil;
   for (LimenUi *k in box.kids) {
     NSView *v = k.outer;
-    BOOL small = strchr("bko", k.kind) != NULL, line = small || strchr("lhfp", k.kind);
+    BOOL small = strchr("bkoi", k.kind) != NULL, line = small || strchr("lhfp", k.kind);
     // one that grows does not hold on to its own size
-    if (small) [v setContentHuggingPriority:row && k.grow ? 1 : NSLayoutPriorityRequired - 1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+    BOOL fills = k.grow && (row || k.kind == 'i');
+    if (small) [v setContentHuggingPriority:fills ? 1 : NSLayoutPriorityRequired - 1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+    if (k.kind == 'i') ui_shape(k);
     // nor does a Scroll that grows downwards ask for the height of what it holds
-    k.whole.active = row || !k.grow;
+    if (k.kind == 's') k.whole.active = row || !k.grow;
     if (row) {
       [cs addObject:last ? [v.leadingAnchor constraintEqualToAnchor:last.trailingAnchor constant:8] : [v.leadingAnchor constraintEqualToAnchor:in.leadingAnchor]];
       if (line) {
@@ -268,7 +350,7 @@ static void ui_arrange(LimenUi *box) {
     } else {
       [cs addObject:last ? [v.topAnchor constraintEqualToAnchor:last.bottomAnchor constant:8] : [v.topAnchor constraintEqualToAnchor:in.topAnchor]];
       [cs addObject:[v.leadingAnchor constraintEqualToAnchor:in.leadingAnchor]];
-      [cs addObject:small ? [v.trailingAnchor constraintLessThanOrEqualToAnchor:in.trailingAnchor] : [v.trailingAnchor constraintEqualToAnchor:in.trailingAnchor]];
+      [cs addObject:small && !fills ? [v.trailingAnchor constraintLessThanOrEqualToAnchor:in.trailingAnchor] : [v.trailingAnchor constraintEqualToAnchor:in.trailingAnchor]];
       if (k.grow && grown) [cs addObject:[v.heightAnchor constraintEqualToAnchor:grown.outer.heightAnchor]];
     }
     // the rest keep to what they need, though not at the price of the window
@@ -285,7 +367,7 @@ static void ui_arrange(LimenUi *box) {
     // with nothing to take it, the space left is after the last
     if (!grown) {
       [cs addObject:row ? [last.trailingAnchor constraintLessThanOrEqualToAnchor:in.trailingAnchor] : [last.bottomAnchor constraintLessThanOrEqualToAnchor:in.bottomAnchor]];
-      end.priority = 30;
+      end.priority = 10;   // below `least`: a Row before it does not take that space
     }
     [cs addObject:end];
   }
@@ -319,6 +401,10 @@ static void ui_text(LimenUi *u, NSString *s, BOOL more) {
       break;
     }
     case 'h': case 'l': ((NSTextField *)u.inner).stringValue = s; break;
+    case 'i':
+      u.inner.accessibilityLabel = s;
+      for (NSView *k in u.inner.subviews) if ([k isKindOfClass:NSTextField.class]) ((NSTextField *)k).stringValue = s;
+      break;
   }
 }
 static void ui_value(LimenUi *u, NSInteger v) {
@@ -429,17 +515,94 @@ static void ui_menus(NSArray<NSString *> *f) {
     [ui_added addObject:it];
   }
 }
+// The menus for when `w` is in front.
+static void ui_bar(LimenWin *w) {
+  if (w.menus.count < 2) w = ui_wins[@0];
+  ui_front = w.ident;
+  ui_menus(w.menus ?: @[@"M"]);
+}
 
-static void ui_do(NSArray<NSString *> *f) {
+// ---------- windows ----------
+
+static void ui_win_new(int ident, NSString *title, CGFloat width, CGFloat height) {
+  LimenWin *w = [[LimenWin alloc] init];
+  NSWindow *x = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, width, height)
+                                            styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
+                                              backing:NSBackingStoreBuffered defer:NO];
+  x.releasedWhenClosed = NO;
+  x.restorable = NO;
+  x.tabbingMode = NSWindowTabbingModeDisallowed;
+  x.title = title;
+  x.delegate = ui_target;
+  w.ident = ident;
+  w.window = x;
+  if (ident) {   // a step down from the first, and further where one stands already
+    NSPoint at = NSMakePoint(NSMinX(ui_window.frame), NSMaxY(ui_window.frame));
+    for (BOOL taken = YES; taken;) {
+      at = NSMakePoint(at.x + 30, at.y - 30);
+      taken = NO;
+      for (LimenWin *o in ui_wins.allValues) taken = taken || (fabs(NSMinX(o.window.frame) - at.x) < 15 && fabs(NSMaxY(o.window.frame) - at.y) < 15);
+    }
+    [x setFrameTopLeftPoint:at];
+  } else {
+    [x center];
+    ui_window = x;
+  }
+  ui_wins[@(ident)] = w;
+}
+// What is in it, whose widgets go.
+static void ui_empty(LimenWin *w) {
+  for (LimenUi *u in ui_all.allValues) if (u.outer.superview == w.window.contentView) ui_forget(u);
+}
+static void ui_win_end(LimenWin *w) {
+  ui_empty(w);
+  w.window.delegate = nil;
+  [w.window orderOut:nil];
+  [w.window close];
+  [ui_wins removeObjectForKey:@(w.ident)];
+  if (ui_front == w.ident && w.ident) ui_bar(ui_wins[@0]);
+}
+static void ui_show(LimenWin *w, LimenUi *u) {
+  if (!u) return;
+  NSView *page = [[NSView alloc] init], *v = u.outer;
+  ui_empty(w);
+  w.window.contentView = page;
+  [page addSubview:v];
+  [NSLayoutConstraint activateConstraints:@[
+    [v.topAnchor constraintEqualToAnchor:page.topAnchor constant:12],
+    [v.leadingAnchor constraintEqualToAnchor:page.leadingAnchor constant:12],
+    [v.trailingAnchor constraintEqualToAnchor:page.trailingAnchor constant:-12],
+    [v.bottomAnchor constraintEqualToAnchor:page.bottomAnchor constant:-12]]];
+  if (!w.window.visible) {
+    [w.window makeKeyAndOrderFront:nil];
+    if (!w.ident) [NSApp activateIgnoringOtherApps:YES];
+  }
+}
+
+// raw is the third field, as it came
+static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
   unichar op = [f[0] characterAtIndex:0];
   if (op == 'N') { ui_new(f[1].intValue, (char)[f[2] characterAtIndex:0]); return; }
-  if (op == 'M') { ui_menus(f); return; }
+  if (op == 'W' || op == 'X' || op == 'M' || op == 'C') {   // a window's
+    LimenWin *w = ui_wins[@(f[1].intValue)];
+    if (op == 'W') { if (w) w.window.title = f[2]; else ui_win_new(f[1].intValue, f[2], 480, 360); }
+    else if (!w) return;
+    else if (op == 'X') ui_win_end(w);
+    else if (op == 'C') ui_show(w, ui_get(f[2]));
+    else {
+      w.menus = [@[@"M"] arrayByAddingObjectsFromArray:[f subarrayWithRange:NSMakeRange(2, f.count - 2)]];
+      LimenWin *front = ui_win_of(NSApp.keyWindow);
+      ui_bar(front ?: ui_wins[@(ui_front)] ?: w);
+    }
+    return;
+  }
   LimenUi *u = ui_get(f[1]);
   if (!u) return;
   switch (op) {
     case 'T': if (u.kind != 'f' || f[2].longLongValue >= u.seq) ui_text(u, f[3], NO); break;
     case 'V': if (f[2].longLongValue >= u.seq) ui_value(u, f[3].integerValue); break;
     case 'A': ui_text(u, f[2], YES); break;
+    case 'P': ui_picture(u, raw, len); break;
     case 'H': ((NSTextField *)u.inner).placeholderString = f[2]; break;
     case 'R': ui_rows(u, (NSUInteger)f[2].integerValue, (NSUInteger)f[3].integerValue, [f subarrayWithRange:NSMakeRange(4, f.count - 4)]); break;
     case 'E': u.off = !f[2].boolValue; ui_usable(u); break;
@@ -461,22 +624,6 @@ static void ui_do(NSArray<NSString *> *f) {
       [u.kids removeObjectIdenticalTo:k];
       [k.outer removeFromSuperview];
       ui_arrange(u);
-      break;
-    }
-    case 'C': {
-      NSView *page = [[NSView alloc] init], *v = u.outer;
-      for (LimenUi *old in ui_all.allValues) if (old.outer.superview == ui_window.contentView) ui_forget(old);
-      ui_window.contentView = page;
-      [page addSubview:v];
-      [NSLayoutConstraint activateConstraints:@[
-        [v.topAnchor constraintEqualToAnchor:page.topAnchor constant:12],
-        [v.leadingAnchor constraintEqualToAnchor:page.leadingAnchor constant:12],
-        [v.trailingAnchor constraintEqualToAnchor:page.trailingAnchor constant:-12],
-        [v.bottomAnchor constraintEqualToAnchor:page.bottomAnchor constant:-12]]];
-      if (!ui_window.visible) {
-        [ui_window makeKeyAndOrderFront:nil];
-        [NSApp activateIgnoringOtherApps:YES];
-      }
       break;
     }
   }
@@ -506,13 +653,16 @@ static void ui_batch(char *ops, size_t len) {
       long n = strtol(p, &p, 10);
       p++;
       NSMutableArray<NSString *> *f = [NSMutableArray array];
+      const char *raw = NULL;
+      size_t raw_len = 0;
       for (long i = 0; i < n; i++) {
         size_t k = strtoul(p, &p, 10);
         p++;
-        [f addObject:ui_string(p, k)];
+        if (i == 2) { raw = p; raw_len = k; }
+        [f addObject:i == 2 && [f[0] isEqualToString:@"P"] ? @"" : ui_string(p, k)];
         p += k;
       }
-      ui_do(f);
+      ui_do(f, raw, raw_len);
     }
     ui_applying = NO;
     ui_ack();
@@ -522,21 +672,13 @@ static void ui_batch(char *ops, size_t len) {
 static void ui_begin(NSString *title, UiEvent event) {
   ui_event = event;
   ui_nth++;
-  ui_window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 720, 480)
-                                          styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
-                                            backing:NSBackingStoreBuffered defer:NO];
-  ui_window.releasedWhenClosed = NO;
-  ui_window.restorable = NO;
-  ui_window.tabbingMode = NSWindowTabbingModeDisallowed;
-  ui_window.title = title;
-  ui_window.delegate = ui_target;
-  [ui_window center];
+  ui_win_new(0, title, 720, 480);
 }
 static void ui_end(void) {
   ui_applying = YES;   // a widget that goes says nothing
-  [ui_window orderOut:nil];
-  [ui_window close];
+  for (LimenWin *w in [ui_wins.allValues sortedArrayUsingComparator:^(LimenWin *a, LimenWin *b) { return b.ident < a.ident ? NSOrderedAscending : NSOrderedDescending; }]) ui_win_end(w);
   ui_window = nil;
+  ui_front = 0;
   [ui_all removeAllObjects];
   ui_menus(@[@"M"]);
   ui_applying = NO;
@@ -616,6 +758,7 @@ static void ui_run(void) {
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
     ui_all = [NSMutableDictionary dictionary];
+    ui_wins = [NSMutableDictionary dictionary];
     ui_target = [[LimenWindow alloc] init];
     NSApp.delegate = ui_target;
     ui_main_menu();
@@ -676,5 +819,6 @@ static void ui_files_dialog(const UiAsk *a) {
 }
 static void ui_files_show(const UiAsk *a) { dispatch_async(dispatch_get_main_queue(), ^{ ui_files_dialog(a); }); }
 
-static const WUiHooks ui_hooks = { ui_files, ui_connect, ui_run, ui_done };
+static void ui_help(const char *name) { (void)name; ui_files_help(); }
+static const WUiHooks ui_hooks = { ui_help, ui_files_start, ui_connect, ui_run, ui_done };
 __attribute__((constructor)) static void ui_register(void) { w_ui_hooks = &ui_hooks; }

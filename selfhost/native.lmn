@@ -27,6 +27,7 @@ use disk
 use fetched
 use gitdeps
 use hash
+use ir
 use par
 use paths
 use target
@@ -196,10 +197,25 @@ pub fn prepare(self: Setting, fs: Fs, exec: Exec, c_text: Str, tls_text: Str) ->
 
 // Libraries named by `foreign "lib"` blocks, linked as -l<lib>; the C
 // library itself is always linked. The std `ui` module's is not a library
-// but the platform's backend, compiled here (ui_flags).
+// but the platform's backend, compiled here (ui_flags), and a static
+// target's programs have an allocator before the C library's.
 fn link_flags(self: Builder, libs: List[Str]) -> Result[List[Str], Str] {
-    let plain = libs.filter(|l| l != "c" && l != ui_lib()).map(|l| "-l" + l)
+    let plain = self.allocator()? + libs.filter(|l| l != "c" && l != ui_lib()).map(|l| "-l" + l)
     if libs.contains(ui_lib()) { self.ui_flags().map(|fs| fs + plain) } else { Ok(plain) }
+}
+
+// The allocator of a static Linux target (src/runtime/mimalloc.c), compiled
+// once: its malloc, free and the rest take the place of musl's, for the C
+// libraries a program links too. It leaves huge pages to the system's
+// setting, as glibc does: asking for them, mimalloc's default, makes a
+// small server take 20 MB instead of 2. -Os is as fast here as -O3, and
+// 65 KB smaller. Not with LIMEN_TARGET_CC, whose C
+// library we do not know.
+fn allocator(self: Builder) -> Result[List[Str], Str] {
+    match self.setting.target {
+        Some(t) if t.is_static() => self.object("mimalloc", self.mimalloc, ".c", ["-Os", "-w", "-DNDEBUG", "-DMI_MALLOC_OVERRIDE", "-DMI_LIBC_MUSL", "-DMI_NO_THP", "-fvisibility=hidden", "-fno-builtin-malloc", "-ftls-model=local-exec"]).map(|o| [o]),
+        _ => Ok([]),
+    }
 }
 
 // The library name of the std `ui` module's foreign block.
@@ -218,7 +234,7 @@ fn no_ui() -> Str {
 // what is missing. Tests hold no capabilities, so theirs opens nothing and
 // needs no toolkit.
 pub fn ui_flags(self: Builder) -> Result[List[Str], Str] {
-    let (n, exec, fs) = (self.setting, self.exec, self.fs)
+    let (n, exec) = (self.setting, self.exec)
     if n.target.is_some() {
         return Err("limen: a program that uses `ui` is built on the platform it is for: --target has no AppKit or GTK 4 to link\n")
     }
@@ -239,8 +255,17 @@ pub fn ui_flags(self: Builder) -> Result[List[Str], Str] {
             },
         }
     }
-    let argv = |c: Str, o: Str| [n.cc(), "-O2", "-w"] + cflags + ["-c", "-o", o, c]
-    let key = self.cache_key(text, argv("ui" + ext, "ui.o"))
+    self.object("ui", text, ext, ["-O2", "-w"] + cflags).map(|o| [o] + libs)
+}
+
+// C of the runtime's that is not part of the program's: compile `text`
+// with `flags` once and keep the object in the build cache, or without one
+// in the temporary directory. Gives the object's path; `name` is for the
+// files on the way there.
+fn object(self: Builder, name: Str, text: Str, ext: Str, flags: List[Str]) -> Result[Str, Str] {
+    let (n, exec, fs) = (self.setting, self.exec, self.fs)
+    let argv = |c: Str, o: Str| n.compiler() + flags + ["-c", "-o", o, c]
+    let key = self.cache_key(text, argv(name + ext, name + ".o"))
     let dir = match self.usable_cache() {
         Some(d) if n.make_dirs(fs, n.in_fs(d)) => d,
         _ => {
@@ -251,10 +276,10 @@ pub fn ui_flags(self: Builder) -> Result[List[Str], Str] {
     let o = paths.concat(dir, key + ".o")
     if fs.exists(n.in_fs(o)) {
         let _ = fs.touch(n.in_fs(o))
-        return Ok([o] + libs)
+        return Ok(o)
     }
     // under names of its own until it is whole
-    let own = paths.concat(dir, "ui-" + key)
+    let own = paths.concat(dir, "{name}-{key}-{self.nonce}")
     if !self.write(own + ext, text) {
         return Err("limen: cannot write {own}{ext}\n")
     }
@@ -264,7 +289,7 @@ pub fn ui_flags(self: Builder) -> Result[List[Str], Str] {
     if fs.rename(n.in_fs(own + ".o.tmp"), n.in_fs(o)).is_err() {
         return Err("limen: cannot write {o}\n")
     }
-    Ok([o] + libs)
+    Ok(o)
 }
 
 // The compiler's command line, as argv: -O3, or -O0 for a development
@@ -578,6 +603,8 @@ pub struct Builder {
     // the std `ui` module's backends
     pub ui_mac: Str,
     pub ui_gtk: Str,
+    // the allocator of static targets
+    pub mimalloc: Str,
     // a program of tests, which are given no window to open
     pub tests: Bool,
     // where to say that a library is being downloaded, and what names a
@@ -1599,17 +1626,17 @@ pub struct Unit {
 // the shared part it requests (lower.encode_request), as unit_c in
 // src/native.ml gives them.
 pub struct UnitC {
-    pub c: Str,
+    // one C file, several or none; the shared part's is one, or none
+    pub c: List[Str],
     pub calls: List[Str],
     pub requests: List[Str],
     // the debug backend's objects for the unit's functions
     // (selfhost/mc.lmn), or none: `c` is then all of it
     pub objs: List[Str],
-    // the C of the thunks the object calls, made only when the cache has
-    // none of them, (any unit's object may have
-    // made the same ones), and their names
-    pub thunks: fn() -> Str,
-    pub thunk_names: List[Str],
+    // the thunks the object calls that stand alone: made C only when the
+    // cache does not have them, since another unit's or another program's
+    // object may call the same ones
+    pub thunks: List[ir.Fn],
 }
 
 // A unit or the shared part: its objects, from the cache (`texts` empty)
@@ -1625,9 +1652,10 @@ struct Got {
     line: Str,
     calls: List[Str],
     requests: List[Str],
-    // the thunks its object calls, and their C when the unit was made now
+    // the thunks its object calls, and what they are when the unit was
+    // made now
     thunks: List[Str],
-    thunk_c: fn() -> Str,
+    thunk_fns: List[ir.Fn],
 }
 
 // A unit's entry: `tls` or `-` and its objects, then the functions of
@@ -1638,9 +1666,9 @@ fn unit_line(t: Bool, keys: List[Str], calls: List[Str], requests: List[Str], th
 }
 
 // Where the cache says which object has a thunk (the debug backend's): a
-// line `tls KEY` or `- KEY`.
-fn thunk_entry(udir: Str, name: Str) -> Str {
-    paths.concat(udir, "thunk-" + name)
+// line `tls KEY` or `- KEY`. `ctx`: the C compiler that makes it, and how.
+fn thunk_entry(udir: Str, ctx: Str, name: Str) -> Str {
+    paths.concat(udir, "thunk-" + name + "-" + hash.md5_hex(ctx.to_bytes()).slice(0, 8))
 }
 
 // The unit a function of the program belongs to: its module, "" for the
@@ -1654,7 +1682,7 @@ fn unit_of_fn(name: Str) -> Str {
 
 // A unit (or the shared part) as its entry left it, while the cache has
 // its objects.
-fn unit_entry(self: Builder, dir: Str, entry: Str) -> Option[Got] {
+fn unit_entry(self: Builder, dir: Str, entry: Str, ctx: Str) -> Option[Got] {
     let (n, fs) = (self.setting, self.fs)
     let lines = match fs.read(n.in_fs(entry)) {
         Ok(t) => t.split("\n"),
@@ -1692,7 +1720,7 @@ fn unit_entry(self: Builder, dir: Str, entry: Str) -> Option[Got] {
     // its thunks' objects must be in the cache too
     let udir = paths.concat(dir, "units")
     for t in thunks {
-        let at = thunk_entry(udir, t)
+        let at = thunk_entry(udir, ctx, t)
         let key = match fs.read(n.in_fs(at)) {
             Ok(l) => l.split(" ").skip(1).join(""),
             Err(_) => "",
@@ -1701,7 +1729,7 @@ fn unit_entry(self: Builder, dir: Str, entry: Str) -> Option[Got] {
             return None
         }
     }
-    Some(Got { objs, texts: [], blobs: [], tls: words[0] == "tls", entry, line: "", calls, requests, thunks, thunk_c: || "" })
+    Some(Got { objs, texts: [], blobs: [], tls: words[0] == "tls", entry, line: "", calls, requests, thunks, thunk_fns: [] })
 }
 
 // A piece's C with its static functions `static inline`. gcc at -O0 makes
@@ -1717,31 +1745,31 @@ fn inlined(c: Str) -> Str {
 fn unit_got(self: Builder, made: UnitC, entry: Str, split: Bool, decls: Str, ctx: Str, dir: Str) -> Option[Got] {
     // a unit's C is the same with TLS or without: the runtime has it,
     // and the program links OpenSSL (prepare)
-    let c = made.c
+    let cs = made.c
     let blobs = made.objs.map(|o| (o, hash.md5_hex(o.to_bytes()) + ".o"))
-    if c == "" && !blobs.is_empty() {
+    if cs.is_empty() && !blobs.is_empty() {
         // the debug backend's objects alone
         let names = blobs.map(|x| x.1)
         let requests = if split { [] } else { made.requests }
-        let line = unit_line(false, names, made.calls, requests, made.thunk_names)
-        return Some(Got { objs: names.map(|k| paths.concat(dir, k)), texts: [], blobs, tls: false, entry, line, calls: made.calls, requests, thunks: made.thunk_names, thunk_c: made.thunks })
+        let line = unit_line(false, names, made.calls, requests, made.thunks.map(|f| f.fname))
+        return Some(Got { objs: names.map(|k| paths.concat(dir, k)), texts: [], blobs, tls: false, entry, line, calls: made.calls, requests, thunks: made.thunks.map(|f| f.fname), thunk_fns: made.thunks })
     }
-    let t = c.starts_with(tls_marker())
-    let c = if t { c.slice(tls_marker().len(), c.len()) } else { c }
-    if !c.starts_with(self.runtime) {
+    let t = cs.any(|c| c.starts_with(tls_marker()))
+    let cs = cs.map(|c| if c.starts_with(tls_marker()) { c.slice(tls_marker().len(), c.len()) } else { c })
+    if !cs.all(|c| c.starts_with(self.runtime)) {
         return None
     }
-    let c = c.slice(self.runtime.len(), c.len())
+    let cs = cs.map(|c| c.slice(self.runtime.len(), c.len()))
     let pieces = if split {
         let keep = made.requests
-        match split_program(c, dev_piece_lines(), keep) {
+        match split_program(cs[0], dev_piece_lines(), keep) {
             Some((_, ps)) => ps,
             None => {
                 return None
             },
         }
     } else {
-        [c]
+        cs
     }
     let texts = pieces.map(|p| {
         let text = decls + inlined(p)
@@ -1749,8 +1777,8 @@ fn unit_got(self: Builder, made: UnitC, entry: Str, split: Bool, decls: Str, ctx
     })
     let names = texts.map(|x| x.1) + blobs.map(|x| x.1)
     let objs = names.map(|k| paths.concat(dir, k))
-    let line = unit_line(t, names, made.calls, if split { [] } else { made.requests }, made.thunk_names)
-    Some(Got { objs, texts, blobs, tls: t, entry, line, calls: made.calls, requests: if split { [] } else { made.requests }, thunks: made.thunk_names, thunk_c: made.thunks })
+    let line = unit_line(t, names, made.calls, if split { [] } else { made.requests }, made.thunks.map(|f| f.fname))
+    Some(Got { objs, texts, blobs, tls: t, entry, line, calls: made.calls, requests: if split { [] } else { made.requests }, thunks: made.thunks.map(|f| f.fname), thunk_fns: made.thunks })
 }
 
 // Put the objects the debug backend made for `g` in the cache.
@@ -1773,9 +1801,10 @@ fn keep_blobs(self: Builder, g: Got, dir: Str, tmp: Str) -> Bool {
 // library's unit (None: this program can't be built this way), and the
 // libraries TLS needs (OpenSSL's, when a unit may use it). The generic
 // instances and the prelude's functions are the shared part's, whose C
-// `part` gives from the units' requests, split into pieces. None when the
+// `part` gives from the units' requests, split into pieces; `thunks` gives
+// the C of some of the debug backend's thunks. None when the
 // program builds as one instead. As unit_objects in src/native.ml.
-pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str, Option[List[Str]]) -> Option[UnitC], part: fn(List[Str]) -> Option[UnitC], tmp: Str) -> Option[(List[Str], List[Str])] {
+pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str, Option[List[Str]]) -> Option[UnitC], part: fn(List[Str]) -> Option[UnitC], thunks: fn(List[ir.Fn]) -> Str, tmp: Str) -> Option[(List[Str], List[Str])] {
     let (n, exec, fs) = (self.setting, self.exec, self.fs)
     let dir = self.usable_cache()?
     let udir = paths.concat(dir, "units")
@@ -1820,7 +1849,7 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
                     None => u.key,
                 }
                 let entry = paths.concat(udir, hash.md5_hex((name + "\0" + key + "\0" + ctx).to_bytes()))
-                match self.unit_entry(dir, entry) {
+                match self.unit_entry(dir, entry, ctx) {
                     Some(g) => {
                         done[name] = g
                     },
@@ -1882,7 +1911,7 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
             break
         }
         let entry = paths.concat(udir, "part-" + hash.md5_hex(("part\0" + program + "\0" + keys.join("\0") + "\0" + ctx).to_bytes()))
-        let g = match self.unit_entry(dir, entry) {
+        let g = match self.unit_entry(dir, entry, ctx) {
             Some(g) => g,
             None => {
                 // its requests are the names of the functions to keep
@@ -1909,18 +1938,17 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
         Some(g) => plan.push(g),
         None => {},
     }
-    // the debug backend's thunks: each from the object the cache names, or
-    // compiled from the C of the first unit made now that has it
+    // the debug backend's thunks: each from the object the cache names,
+    // whichever program made it, or compiled now
     let mut covered: Map[Str, Str] = map()
-    let mut thunk_got = Got { objs: [], texts: [], blobs: [], tls: false, entry: "", line: "", calls: [], requests: [], thunks: [], thunk_c: || "" }
+    let mut thunk_got = Got { objs: [], texts: [], blobs: [], tls: false, entry: "", line: "", calls: [], requests: [], thunks: [], thunk_fns: [] }
     let mut indexed: List[(Str, Str)] = []
     for g in plan {
-        let mut missing = false
         for t in g.thunks {
             if covered.contains(t) {
                 continue
             }
-            let at = thunk_entry(udir, t)
+            let at = thunk_entry(udir, ctx, t)
             let line = match fs.read(n.in_fs(at)) {
                 Ok(l) => l,
                 Err(_) => "",
@@ -1933,31 +1961,44 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
                 if line.starts_with("tls ") {
                     thunk_got.tls = true
                 }
-            } else {
-                missing = true
             }
         }
-        if !missing {
-            continue
+    }
+    let mut left: List[ir.Fn] = []
+    let mut taken: Map[Str, Bool] = map()
+    for g in plan {
+        for f in g.thunk_fns {
+            if !covered.contains(f.fname) && !taken.contains(f.fname) {
+                taken[f.fname] = true
+                left.push(f)
+            }
         }
-        let c = (g.thunk_c)()
+    }
+    // a few dozen to a C file: each file repeats what its types need
+    let size = ((left.len() + 3) / 4).max(8).min(48)
+    let made_now = par.tasks(left.chunks(size), |fns| {
+        let c = thunks(fns)
         let t = c.starts_with(tls_marker())
         let c = if t { c.slice(tls_marker().len(), c.len()) } else { c }
         if !c.starts_with(self.runtime) {
             return None
         }
         let text = decls + inlined(c.slice(self.runtime.len(), c.len()))
-        let key = hash.md5_hex((text + "\0" + ctx).to_bytes()) + ".o"
+        Some((t, text, hash.md5_hex((text + "\0" + ctx).to_bytes()) + ".o", fns.map(|f| f.fname)))
+    })
+    for m in made_now {
+        let (t, text, key, names) = m?
         thunk_got.texts.push((text, key))
         if t {
             thunk_got.tls = true
         }
-        for x in g.thunks {
-            if !covered.contains(x) {
-                covered[x] = key
-                indexed.push((x, (if t { "tls" } else { "-" }) + " " + key))
-            }
+        for x in names {
+            covered[x] = key
+            indexed.push((x, (if t { "tls" } else { "-" }) + " " + key))
         }
+    }
+    if plan.any(|g| g.thunks.any(|t| !covered.contains(t))) {
+        return None
     }
     let mut thunk_objs: Map[Str, Bool] = map()
     for k in covered.values() {
@@ -2027,7 +2068,7 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
     }
     // the entries after their objects, each whole: a build that reads one
     // finds every object it names
-    let entries = plan.filter(|g| g.entry != "" && (!g.texts.is_empty() || !g.blobs.is_empty())).map(|g| (g.entry, g.line)) + indexed.map(|x| (thunk_entry(udir, x.0), x.1))
+    let entries = plan.filter(|g| g.entry != "" && (!g.texts.is_empty() || !g.blobs.is_empty())).map(|g| (g.entry, g.line)) + indexed.map(|x| (thunk_entry(udir, ctx, x.0), x.1))
     if !par.map(entries, |e| self.publish_text(e.0, e.1, tmp)).all(|ok| ok) {
         return None
     }
@@ -2236,7 +2277,7 @@ pub fn build_kept(self: Builder, c_text: Str, libs: List[Str], exe: Str) -> Resu
 
 // The runtime's functions a program calls to make tasks or to wait.
 fn waiting(lib: Bool) -> List[Str] {
-    ["w_group_new", "w_chan_", "w_select", "w_shared_", "w_update_begin", "w_stop_requested", "w_signal_on", "w_spawn"] + (if lib { ["Cap_sleep(", "Cap_net_", "Cap_conn_"] } else { [] })
+    ["w_group_new", "w_chan_", "w_select", "w_shared_", "w_update_begin", "w_stop_requested", "w_signal_on", "w_spawn"] + (if lib { ["Cap_sleep(", "Cap_net_", "Cap_conn_", "w_js_ask("] } else { [] })
 }
 
 // The C functions `c_text` calls through `foreign`, or std's sql.

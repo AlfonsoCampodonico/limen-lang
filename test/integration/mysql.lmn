@@ -72,6 +72,27 @@ fn check(root: Root, port: Str) -> Result[(), IoError] {
         out.print("{n} bytes {r.map(|r| r.blob("blob")) == Some(Some(long))}")
     }
 
+    // a statement stays prepared until something may change what it means
+    let prepared = || db.query(mysql"SHOW SESSION STATUS LIKE 'Com_stmt_prepare'").map(|r| r[0].text("Value").flat_map(|n| n.parse_int()))
+    let before = prepared()?
+    for i in 0..<100 {
+        db.query(mysql"SELECT n FROM many WHERE id = {i}")?
+    }
+    let after = prepared()?
+    out.print("prepared {(after ?? 0) - (before ?? 0)} time for 100 runs")
+    db.exec(mysql"DROP TABLE IF EXISTS changing; CREATE TABLE changing (a INT); INSERT INTO changing VALUES (7)")?
+    let read = || db.query(mysql"SELECT * FROM changing WHERE a = {7}").map(|r| r.map(|r| r.values))
+    out.print("{read()} {read()}")
+    // from another connection, which this one does not hear of
+    admin.exec(mysql"ALTER TABLE changing ADD b TEXT")?
+    out.print("{read()}")
+    for i in 0..<150 {
+        db.query(mysql.raw("SELECT ? + {i}", [mysql.Int(i)]))?
+    }
+    out.print("{read()}")
+    // the server settles a `?`'s type by the first value, but not for the next
+    out.print("{["1", "1.5", "x", "1"].map(|v| db.query(mysql"SELECT {v} + 1 AS n") == mysql.connect(root.net, root.rand, address).flat_map(|c| c.query(mysql"SELECT {v} + 1 AS n")))}")
+
     // transactions
     let r: Result[Int, IoError] = db.transaction(|| {
         db.exec(mysql"DELETE FROM samples")?
@@ -116,6 +137,14 @@ fn main(root: Root) -> Result[(), IoError] {
     for (name, port) in [("mysql", "MYSQLPORT"), ("mariadb", "MARIAPORT")] {
         root.stdout.print("-- {name}")
         check(root, port)?
+        if name == "mariadb" {
+            let at = "localhost:{port}/app"
+            let admin = mysql.connect(root.net, root.rand, "mysql://root:root@{at}")?
+            admin.exec(mysql"CREATE OR REPLACE USER signs IDENTIFIED VIA ed25519 USING PASSWORD('p@ss'); GRANT ALL ON app.* TO signs")?
+            for tls in ["", "?ssl-mode=disabled"] {
+                root.stdout.print("ed25519: {login(root, "mysql://signs:p%40ss@{at}{tls}", false)} {login(root, "mysql://signs:nope@{at}{tls}", false)}")
+            }
+        }
     }
     Ok(())
 }

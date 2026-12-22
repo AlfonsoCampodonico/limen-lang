@@ -1,0 +1,7 @@
+use http
+use json
+
+fn main(root: Root) {
+    let r = http.json(202, json.encode([7, 8, 9]))
+    root.stdout.print("{r.status} {r.body}")
+}
