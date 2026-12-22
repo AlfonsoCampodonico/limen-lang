@@ -1084,7 +1084,7 @@ fn ffi_arg(mut self: Cg, variadic: Bool, t: ffi.CTy, v: Str, wh: Str) -> Str {
             let i = self.kept_sig(ps)
             "vkt{i}_[w_kept_slot({v}, {wh})]"
         },
-        Unit | Fn(..) => "0",
+        Unit | Fn(..) | Cap(_) => "0",
     }
 }
 
@@ -1500,6 +1500,10 @@ fn rhs_into(mut self: Cg, ind: Str, dst: Str, t: types.Ty, r: ir.Rhs) {
                 ("limen_crypto", [op, x1, x2, x3, x4]) => {
                     self.tls = true
                     self.set(ind, dst, "w_crypto({op}, {x1}, {x2}, {x3}, {x4})")
+                },
+                ("limen_quic_conn" | "limen_quic_listener", [sock, op, id, level, x1, x2, x3]) => {
+                    self.tls = true
+                    self.set(ind, dst, "w_quic({sock}, {op}, {id}, {level}, {x1}, {x2}, {x3})")
                 },
                 ("limen_handle_acquire" | "limen_handle_release" | "limen_handle_close", [id]) => self.set(ind, dst, "({hd})\{ w_{cs.sym.slice("limen_".len(), cs.sym.len())}({id}) }"),
                 _ => panic("cgen: runtime helper " + cs.sym),

@@ -996,8 +996,8 @@ struct WCap {
   int fd; int port;           /* Listener, Conn, UdpConn, UdpListener: the socket */
   int64_t inflight; int closing; /* operations in progress; close requested */
   int reading, writing;          /* a task is in a read (or accept) / a write that has had to wait */
-  void *tls;                     /* Listener: its SSL_CTX; Conn: its VTls (NULL for plain TCP) */
-  void *client;                  /* Net, and a Conn opened through it: the VTlsClient its TLS clients use (`trusting`, `presenting`, `offering`), NULL for the default */
+  void *tls;                     /* Listener: its SSL_CTX; Conn: its VTls (NULL for plain TCP); UdpConn, UdpListener: its VQuic, VQuicServer once QUIC runs over it */
+  void *client;                  /* Net, and a Conn or UdpConn opened through it: the VTlsClient its TLS clients use (`trusting`, `presenting`, `offering`), NULL for the default */
   char *alpn; int nalpn;         /* Listen: the protocols its TLS listeners agree on (`offering`), in ALPN's wire form, or NULL */
   WRevoke *rv;                   /* the switch that can withdraw it (Revoker: its own), or NULL */
   void *to;                      /* UdpPeer: its WUdpTo */
@@ -1757,6 +1757,7 @@ W_RT char *w_alpn_wire(L_Str *protos, int *n, const char **err);
 W_RT WIo Cap_conn_start_tls(WCap *c, WStr *host);
 W_RT WIo Cap_fs_read_at(WCap *fs, WStr *rel, int64_t off, int64_t n);
 W_RT WStr *w_crypto(int64_t op, WStr *a, WStr *b, WStr *c, WStr *d);
+W_RT WStr *w_quic(WCap *s, int64_t op, int64_t id, int64_t level, WStr *a, WStr *b, WStr *c);
 /* `--profile`: a sampling CPU profile. Every function counts its calls and
    says it is the thread's current one (W_PROF, at its start, restored as it
    leaves); a timer samples the current function every millisecond of CPU,

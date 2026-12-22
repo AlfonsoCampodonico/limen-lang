@@ -549,40 +549,48 @@ static void vtls_free(VTls *t) {
    the public key a (out: one byte, 1 or 0), 6 gives the X25519 public key
    of the private key a, 7 agrees a shared secret from the private key a
    and the peer's public key b (refusing the all-zero result of a
-   low-order point). 0 and *out (malloc'd) on success, -1 and err on
-   failure. */
+   low-order point). QUIC's (RFC 9001) are 8, seal with AES-GCM, and 9,
+   open (as 1 and 2, with a 16 or 32-byte key), 10, the 5-byte mask that
+   hides a packet's number (a: the key, b: the 16-byte sample, c: one byte,
+   0 for AES and 1 for ChaCha20), and 11, HKDF-Expand (a: the secret, b:
+   the info, c: the length wanted, then 0 for SHA-256 or 1 for SHA-384). 0
+   and *out (malloc'd) on success, -1 and err on failure. */
 #include <openssl/evp.h>
+#include <openssl/hmac.h>
 static int vcrypto(int op, const unsigned char *a, size_t an, const unsigned char *b, size_t bn,
                    const unsigned char *c, size_t cn, const unsigned char *d, size_t dn,
                    unsigned char **out, size_t *outn, char *err, size_t en) {
   *out = NULL; *outn = 0;
-  if (op == 1 || op == 2) {
-    if (an != 32) { snprintf(err, en, "crypto: a key is 32 bytes, not %zu", an); return -1; }
+  if (op == 1 || op == 2 || op == 8 || op == 9) {
+    const EVP_CIPHER *cipher = op <= 2 ? EVP_chacha20_poly1305() : an == 16 ? EVP_aes_128_gcm() : EVP_aes_256_gcm();
+    const char *name = op <= 2 ? "ChaCha20-Poly1305" : "AES-GCM";
+    int seal = op == 1 || op == 8;
+    if (an != 32 && !(op >= 8 && an == 16)) { snprintf(err, en, op <= 2 ? "crypto: a key is 32 bytes, not %zu" : "crypto: a key is 16 or 32 bytes, not %zu", an); return -1; }
     if (bn != 12) { snprintf(err, en, "crypto: a nonce is 12 bytes, not %zu", bn); return -1; }
-    if (op == 2 && dn < 16) { snprintf(err, en, "crypto: the message is shorter than its tag"); return -1; }
+    if (!seal && dn < 16) { snprintf(err, en, "crypto: the message is shorter than its tag"); return -1; }
     /* OpenSSL takes an int length: refuse what it cannot take whole, so
        nothing is left unencrypted or uninitialised */
     if (cn > (size_t)INT_MAX || dn > (size_t)INT_MAX - 32) { snprintf(err, en, "crypto: at most 2 GB at a time"); return -1; }
-    size_t textn = op == 1 ? dn : dn - 16;
+    size_t textn = seal ? dn : dn - 16;
     unsigned char *o = (unsigned char *)malloc(textn + 16 + 1);
     EVP_CIPHER_CTX *x = EVP_CIPHER_CTX_new();
     int len = 0, ok = o && x;
-    ok = ok && EVP_CipherInit_ex(x, EVP_chacha20_poly1305(), NULL, NULL, NULL, op == 1) == 1;
+    ok = ok && EVP_CipherInit_ex(x, cipher, NULL, NULL, NULL, seal) == 1;
     ok = ok && EVP_CIPHER_CTX_ctrl(x, EVP_CTRL_AEAD_SET_IVLEN, 12, NULL) == 1;
-    ok = ok && EVP_CipherInit_ex(x, NULL, NULL, a, b, op == 1) == 1;
+    ok = ok && EVP_CipherInit_ex(x, NULL, NULL, a, b, seal) == 1;
     ok = ok && (cn == 0 || EVP_CipherUpdate(x, NULL, &len, c, (int)cn) == 1);
     ok = ok && (textn == 0 || (EVP_CipherUpdate(x, o, &len, d, (int)textn) == 1 && (size_t)len == textn));
-    if (ok && op == 2) ok = EVP_CIPHER_CTX_ctrl(x, EVP_CTRL_AEAD_SET_TAG, 16, (void *)(d + textn)) == 1;
+    if (ok && !seal) ok = EVP_CIPHER_CTX_ctrl(x, EVP_CTRL_AEAD_SET_TAG, 16, (void *)(d + textn)) == 1;
     int fin = ok ? EVP_CipherFinal_ex(x, o + textn, &len) : 0;
-    if (ok && op == 1 && fin == 1) ok = EVP_CIPHER_CTX_ctrl(x, EVP_CTRL_AEAD_GET_TAG, 16, o + textn) == 1;
+    if (ok && seal && fin == 1) ok = EVP_CIPHER_CTX_ctrl(x, EVP_CTRL_AEAD_GET_TAG, 16, o + textn) == 1;
     if (x) EVP_CIPHER_CTX_free(x);
     if (!ok || fin != 1) {
       free(o);
-      if (ok && op == 2) snprintf(err, en, "crypto: the message was changed, or the key, nonce or associated data is not the one it was sealed with");
-      else snprintf(err, en, "crypto: ChaCha20-Poly1305 failed");
+      if (ok && !seal) snprintf(err, en, "crypto: the message was changed, or the key, nonce or associated data is not the one it was sealed with");
+      else snprintf(err, en, "crypto: %s failed", name);
       return -1;
     }
-    *out = o; *outn = op == 1 ? textn + 16 : textn;
+    *out = o; *outn = seal ? textn + 16 : textn;
     return 0;
   }
   if (op == 3 || op == 6) {
@@ -644,6 +652,298 @@ static int vcrypto(int op, const unsigned char *a, size_t an, const unsigned cha
     *out = o; *outn = 32;
     return 0;
   }
+  if (op == 10) {
+    int chacha = cn == 1 && c[0] == 1;
+    if (bn != 16 || (an != 32 && (chacha || an != 16))) { snprintf(err, en, "crypto: a header key is 16 or 32 bytes and its sample 16"); return -1; }
+    unsigned char block[32], zero[5] = {0};
+    int len = 0;
+    EVP_CIPHER_CTX *x = EVP_CIPHER_CTX_new();
+    unsigned char *o = (unsigned char *)malloc(5);
+    int ok = x && o;
+    if (chacha)   /* the sample is the block counter, then the nonce, as OpenSSL takes them */
+      ok = ok && EVP_EncryptInit_ex(x, EVP_chacha20(), NULL, a, b) == 1 && EVP_EncryptUpdate(x, block, &len, zero, 5) == 1 && len == 5;
+    else
+      ok = ok && EVP_EncryptInit_ex(x, an == 16 ? EVP_aes_128_ecb() : EVP_aes_256_ecb(), NULL, a, NULL) == 1
+              && EVP_CIPHER_CTX_set_padding(x, 0) == 1 && EVP_EncryptUpdate(x, block, &len, b, 16) == 1 && len == 16;
+    if (x) EVP_CIPHER_CTX_free(x);
+    if (!ok) { free(o); ERR_clear_error(); snprintf(err, en, "crypto: cannot make the header's mask"); return -1; }
+    memcpy(o, block, 5);
+    *out = o; *outn = 5;
+    return 0;
+  }
+  if (op == 11) {
+    const EVP_MD *md = cn == 2 && c[1] == 1 ? EVP_sha384() : EVP_sha256();
+    size_t want = cn == 2 ? c[0] : 0, hn = (size_t)EVP_MD_size(md);
+    if (want == 0 || an > INT_MAX || bn > 256) { snprintf(err, en, "crypto: HKDF-Expand of the wrong size"); return -1; }
+    unsigned char *o = (unsigned char *)malloc(want), t[EVP_MAX_MD_SIZE], in[EVP_MAX_MD_SIZE + 256 + 1];
+    int ok = o != NULL;
+    size_t have = 0, tn = 0;
+    for (unsigned char i = 1; ok && have < want; i++) {
+      unsigned int m = 0;
+      memcpy(in, t, tn);
+      if (bn) memcpy(in + tn, b, bn);
+      in[tn + bn] = i;
+      ok = HMAC(md, a, (int)an, in, tn + bn + 1, t, &m) != NULL && m == hn;
+      tn = hn;
+      size_t k = want - have < hn ? want - have : hn;
+      if (ok) memcpy(o + have, t, k);
+      have += k;
+    }
+    OPENSSL_cleanse(t, sizeof t);
+    OPENSSL_cleanse(in, sizeof in);
+    if (!ok) { free(o); ERR_clear_error(); snprintf(err, en, "crypto: HKDF-Expand failed"); return -1; }
+    *out = o; *outn = want;
+    return 0;
+  }
   snprintf(err, en, "crypto: unknown operation %d", op);
   return -1;
+}
+
+
+/* ---------- the TLS handshake of a QUIC connection ----------
+
+   QUIC (the quic module, in Limen) carries TLS 1.3's handshake messages in
+   its own packets and encrypts with the secrets the handshake agrees on.
+   OpenSSL does the handshake alone, through SSL_set_quic_tls_cbs (3.5 or
+   later): nothing here touches a socket. A step hands it the peer's
+   messages of one level and gives back what happened, as a list of events,
+   each a kind, a level (OpenSSL's: 0 initial, 2 handshake, 3 application),
+   a 3-byte length and that many bytes:
+
+     1  handshake messages to send, at the level
+     2  the secret the peer's packets of the level are protected with, and
+     3  the one for this end's: a byte for the cipher suite (1 AES-128-GCM,
+        2 AES-256-GCM, 3 ChaCha20-Poly1305), then the secret
+     4  the peer's transport parameters
+     5  a TLS alert to close the connection with: one byte
+     6  the handshake is done: the protocol agreed on (ALPN)
+     7  it failed: why */
+typedef struct VQuicBuf { unsigned char *p; size_t n, cap; } VQuicBuf;
+typedef struct VQuic {
+  struct VQuic *next;   /* a server's: the next in its table */
+  int64_t id;
+  SSL *ssl;
+  int server, done, failed;
+  int rl, wl;           /* the levels read and written now */
+  VQuicBuf in[4];       /* what came at each level and was not read */
+  size_t lent;          /* bytes of in[rl] OpenSSL is reading */
+  VQuicBuf ev;          /* the events of this step */
+  unsigned char *tp;    /* our transport parameters: OpenSSL keeps the pointer */
+} VQuic;
+/* A server's: its context, and its connections by the id quic gives each */
+typedef struct VQuicServer { SSL_CTX *ctx; pthread_mutex_t mu; VQuic *table[256]; } VQuicServer;
+
+static int vquic_put(VQuicBuf *b, const void *p, size_t n) {
+  if (b->n + n > b->cap) {
+    size_t cap = b->cap ? b->cap : 1024;
+    while (cap < b->n + n) cap *= 2;
+    unsigned char *q = (unsigned char *)realloc(b->p, cap);
+    if (!q) return 0;
+    b->p = q; b->cap = cap;
+  }
+  if (n) memcpy(b->p + b->n, p, n);
+  b->n += n;
+  return 1;
+}
+static int vquic_event(VQuic *q, int kind, int level, const void *a, size_t an, const void *b, size_t bn) {
+  size_t n = an + bn;
+  if (n > 0xffffff) return 0;
+  unsigned char h[5] = { (unsigned char)kind, (unsigned char)level, (unsigned char)(n >> 16), (unsigned char)(n >> 8), (unsigned char)n };
+  return vquic_put(&q->ev, h, 5) && vquic_put(&q->ev, a, an) && vquic_put(&q->ev, b, bn);
+}
+static void vquic_free(VQuic *q) {
+  if (!q) return;
+  SSL_free(q->ssl);
+  for (int i = 0; i < 4; i++) free(q->in[i].p);
+  if (q->ev.p) OPENSSL_cleanse(q->ev.p, q->ev.cap);
+  free(q->ev.p);
+  free(q->tp);
+  free(q);
+}
+static void vquic_server_free(VQuicServer *s) {
+  if (!s) return;
+  for (int i = 0; i < 256; i++)
+    for (VQuic *q = s->table[i], *n; q; q = n) { n = q->next; vquic_free(q); }
+  SSL_CTX_free(s->ctx);
+  pthread_mutex_destroy(&s->mu);
+  free(s);
+}
+
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
+#include <openssl/core_dispatch.h>
+static int vquic_cb_send(SSL *s, const unsigned char *buf, size_t n, size_t *used, void *arg) {
+  (void)s;
+  VQuic *q = (VQuic *)arg;
+  if (!vquic_event(q, 1, q->wl, buf, n, NULL, 0)) return 0;
+  *used = n;
+  return 1;
+}
+static int vquic_cb_recv(SSL *s, const unsigned char **buf, size_t *n, void *arg) {
+  (void)s;
+  VQuic *q = (VQuic *)arg;
+  q->lent = q->in[q->rl].n;
+  *buf = q->in[q->rl].p;
+  *n = q->lent;
+  return 1;
+}
+static int vquic_cb_release(SSL *s, size_t n, void *arg) {
+  (void)s;
+  VQuic *q = (VQuic *)arg;
+  VQuicBuf *b = &q->in[q->rl];
+  if (n > b->n) return 0;
+  memmove(b->p, b->p + n, b->n - n);
+  b->n -= n;
+  return 1;
+}
+static int vquic_cb_secret(SSL *s, uint32_t level, int write, const unsigned char *secret, size_t n, void *arg) {
+  VQuic *q = (VQuic *)arg;
+  if (level > 3) return 0;
+  const SSL_CIPHER *c = SSL_get_pending_cipher(s);
+  if (!c) c = SSL_get_current_cipher(s);
+  unsigned id = c ? SSL_CIPHER_get_protocol_id(c) : 0;
+  if (id < 0x1301 || id > 0x1303) return 0;
+  unsigned char suite = (unsigned char)(id - 0x1300);
+  if (write) q->wl = (int)level; else q->rl = (int)level;
+  return vquic_event(q, write ? 3 : 2, (int)level, &suite, 1, secret, n);
+}
+static int vquic_cb_params(SSL *s, const unsigned char *p, size_t n, void *arg) {
+  (void)s;
+  return vquic_event((VQuic *)arg, 4, 0, p, n, NULL, 0);
+}
+static int vquic_cb_alert(SSL *s, unsigned char code, void *arg) {
+  (void)s;
+  return vquic_event((VQuic *)arg, 5, 0, &code, 1, NULL, 0);
+}
+static const OSSL_DISPATCH vquic_cbs[] = {
+  { OSSL_FUNC_SSL_QUIC_TLS_CRYPTO_SEND, (void (*)(void))vquic_cb_send },
+  { OSSL_FUNC_SSL_QUIC_TLS_CRYPTO_RECV_RCD, (void (*)(void))vquic_cb_recv },
+  { OSSL_FUNC_SSL_QUIC_TLS_CRYPTO_RELEASE_RCD, (void (*)(void))vquic_cb_release },
+  { OSSL_FUNC_SSL_QUIC_TLS_YIELD_SECRET, (void (*)(void))vquic_cb_secret },
+  { OSSL_FUNC_SSL_QUIC_TLS_GOT_TRANSPORT_PARAMS, (void (*)(void))vquic_cb_params },
+  { OSSL_FUNC_SSL_QUIC_TLS_ALERT, (void (*)(void))vquic_cb_alert },
+  { 0, NULL }
+};
+/* Is the OpenSSL that is loaded (not only the one compiled against) new
+   enough? */
+static int vquic_ok(char *err, size_t en) { (void)err; (void)en; return 1; }
+static VQuic *vquic_new(SSL *ssl, int server, const unsigned char *tp, size_t tn, char *err, size_t en) {
+  VQuic *q = (VQuic *)calloc(1, sizeof *q);
+  if (q) { q->ssl = ssl; q->server = server; q->tp = (unsigned char *)malloc(tn ? tn : 1); }
+  if (!q || !q->tp) { if (q) vquic_free(q); else SSL_free(ssl); snprintf(err, en, "quic: out of memory"); return NULL; }
+  if (tn) memcpy(q->tp, tp, tn);
+  if (server) SSL_set_accept_state(ssl); else SSL_set_connect_state(ssl);
+  if (SSL_set_quic_tls_cbs(ssl, vquic_cbs, q) != 1 || SSL_set_quic_tls_transport_params(ssl, q->tp, tn) != 1) {
+    vquic_free(q); vtls_queue_err(err, en, "cannot start a QUIC handshake");
+    return NULL;
+  }
+  return q;
+}
+#else
+static int vquic_ok(char *err, size_t en) {
+  snprintf(err, en, "quic: needs OpenSSL 3.5 or later, and this is %s", OpenSSL_version(OPENSSL_VERSION));
+  char *v = strstr(err, "and this is OpenSSL ");   /* "OpenSSL 3.0.13 30 Jan 2024": the number alone */
+  if (v) {
+    v += 12;
+    memmove(v, v + 8, strlen(v + 8) + 1);
+    v[strcspn(v, " ")] = 0;
+  }
+  return 0;
+}
+static VQuic *vquic_new(SSL *ssl, int server, const unsigned char *tp, size_t tn, char *err, size_t en) {
+  (void)server; (void)tp; (void)tn;
+  SSL_free(ssl); vquic_ok(err, en);
+  return NULL;
+}
+#endif
+
+/* A client's handshake: with's trust and certificate (NULL: the default),
+   the server checked against host, offering the protocols in alpn (wire
+   form) and the transport parameters in tp. NULL with err set on failure. */
+static VQuic *vquic_client(const VTlsClient *with, const char *host, const unsigned char *alpn, size_t an, const unsigned char *tp, size_t tn, char *err, size_t en) {
+  if (!vquic_ok(err, en)) return NULL;
+  VTls *t = vtls_client(with, -1, host, 1, err, en);
+  if (!t) return NULL;
+  SSL *ssl = t->ssl;
+  pthread_mutex_destroy(&t->mu);
+  free(t);
+  if (SSL_set_alpn_protos(ssl, alpn, (unsigned)an) != 0) { SSL_free(ssl); vtls_queue_err(err, en, "cannot set the protocols to offer"); return NULL; }
+  return vquic_new(ssl, 0, tp, tn, err, en);
+}
+static int vquic_alpn_must(SSL *s, const unsigned char **out, unsigned char *outlen, const unsigned char *in, unsigned int inlen, void *arg) {
+  /* QUIC has no connection without a protocol agreed on (RFC 9001, 8.1) */
+  int r = vtls_alpn_select(s, out, outlen, in, inlen, arg);
+  return r == SSL_TLSEXT_ERR_OK ? r : SSL_TLSEXT_ERR_ALERT_FATAL;
+}
+static VQuicServer *vquic_server(const char *cert, size_t cl, const char *key, size_t kl, const unsigned char *alpn, size_t an, char *err, size_t en) {
+  if (!vquic_ok(err, en)) return NULL;
+  if (!an) { snprintf(err, en, "quic: a server needs a protocol to agree on"); return NULL; }
+  SSL_CTX *c = vtls_server_ctx(cert, cl, key, kl, alpn, an, err, en);
+  if (!c) return NULL;
+  VQuicServer *s = (VQuicServer *)calloc(1, sizeof *s);
+  if (!s) { SSL_CTX_free(c); snprintf(err, en, "quic: out of memory"); return NULL; }
+  SSL_CTX_set_alpn_select_cb(c, vquic_alpn_must, SSL_CTX_get_ex_data(c, vtls_alpn_index));
+  s->ctx = c;
+  pthread_mutex_init(&s->mu, NULL);
+  return s;
+}
+/* The server's connection id, taken out of its table when take is 1 */
+static VQuic *vquic_find(VQuicServer *s, int64_t id, int take) {
+  pthread_mutex_lock(&s->mu);
+  VQuic **at = &s->table[(uint64_t)id % 256];
+  while (*at && (*at)->id != id) at = &(*at)->next;
+  VQuic *q = *at;
+  if (q && take) *at = q->next;
+  pthread_mutex_unlock(&s->mu);
+  return q;
+}
+static int vquic_accept(VQuicServer *s, int64_t id, const unsigned char *tp, size_t tn, char *err, size_t en) {
+  SSL *ssl = SSL_new(s->ctx);
+  if (!ssl) { vtls_queue_err(err, en, "cannot start a session"); return 0; }
+  VQuic *q = vquic_new(ssl, 1, tp, tn, err, en);
+  if (!q) return 0;
+  q->id = id;
+  pthread_mutex_lock(&s->mu);
+  q->next = s->table[(uint64_t)id % 256];
+  s->table[(uint64_t)id % 256] = q;
+  pthread_mutex_unlock(&s->mu);
+  return 1;
+}
+
+/* Hand the n bytes at p, which came at level, to the handshake and take it
+   as far as it goes: its events are in q->ev. One task at a time. */
+static void vquic_step(VQuic *q, int level, const unsigned char *p, size_t n) {
+  q->ev.n = 0;
+  if (q->failed) return;
+  ERR_clear_error();
+  char why[300] = "";
+  int ok = level >= 0 && level < 4 && vquic_put(&q->in[level], p, n);
+  if (ok && !q->done) {
+    int r = SSL_do_handshake(q->ssl);
+    if (r == 1) {
+      const unsigned char *a = NULL; unsigned an = 0;
+      SSL_get0_alpn_selected(q->ssl, &a, &an);
+      q->done = 1;
+      ok = vquic_event(q, 6, 0, a, a ? an : 0, NULL, 0);
+    } else {
+      int e = SSL_get_error(q->ssl, r);
+      if (e != SSL_ERROR_WANT_READ && e != SSL_ERROR_WANT_WRITE) {
+        VTls t = { .ssl = q->ssl, .server = q->server };
+        errno = 0;
+        vtls_fail(&t, e, why, sizeof why);
+        ok = 0;
+      }
+    }
+  }
+  if (ok && q->done && q->in[q->rl].n) {
+    /* after the handshake: a client's session tickets */
+    char c;
+    int r = SSL_read(q->ssl, &c, 1), e = r > 0 ? SSL_ERROR_SSL : SSL_get_error(q->ssl, r);
+    if (e != SSL_ERROR_WANT_READ && e != SSL_ERROR_WANT_WRITE) { snprintf(why, sizeof why, "tls: a message out of place after the handshake"); ok = 0; }
+  }
+  ERR_clear_error();
+  if (!ok) {
+    q->failed = 1;
+    if (!why[0]) snprintf(why, sizeof why, "tls: the handshake failed");
+    (void)vquic_event(q, 7, 0, why, strlen(why), NULL, 0);
+  }
 }
