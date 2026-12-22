@@ -6,7 +6,9 @@
      kKINDN tick    oKINDN I choose    wKINDN I pick a row
      m I choose line I of the menus
      e Enter in the first field    p a picture, to UI_SHOT-0.png, UI_SHOT-1.png, ...
-     q the close button */
+     q the close button
+   A file dialog is worked by UI_PICK, "PATH;PATH;...", one for each in turn:
+   the file to pick, or "" to cancel. A picture of it goes to UI_SHOT-pick.png. */
 #include "../../src/runtime/limen_ui_gtk.c"
 #include <fcntl.h>
 #include <stdio.h>
@@ -75,6 +77,12 @@ static gboolean tick(gpointer d) {
   long ms = strtol(left, &op, 10);
   if (now - acted < (ms - before) * 1000 || (waits && ui_acked <= acted && now - acted < 5000000)) return G_SOURCE_CONTINUE;
   if (!ui_window || !ui_acked) return G_SOURCE_CONTINUE;
+  /* a line that cannot be used may be waiting for a dialog's end */
+  if (op[1] == 'm' && now - acted < 20000000) {
+    char name[16];
+    snprintf(name, sizeof name, "i%d", atoi(op + 2));
+    if (!ui_acts || !g_action_group_get_action_enabled(ui_acts, name)) return G_SOURCE_CONTINUE;
+  }
   char *end = strchr(op, ';');
   left = end ? end + 1 : op + strlen(op);
   if (end) *end = 0;
@@ -84,7 +92,62 @@ static gboolean tick(gpointer d) {
   act(op + 1);
   return G_SOURCE_CONTINUE;
 }
-__attribute__((constructor)) static void drive(void) {
+/* ---------- in the helper that shows file dialogs ---------- */
+static char *picks;
+static gint64 seen;
+G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+static gboolean pick(gpointer data) {
+  static gboolean set;
+  GListModel *all = gtk_window_get_toplevels();
+  for (guint i = 0; i < g_list_model_get_n_items(all); i++) {
+    GtkWidget *w = g_list_model_get_item(all, i);
+    g_object_unref(w);
+    if (!GTK_IS_FILE_CHOOSER(w) || !gtk_widget_get_mapped(w)) continue;
+    char *end = strchr(picks, ';');
+    if (!seen) seen = g_get_monotonic_time();
+    /* it reads the folder in the background */
+    if (g_get_monotonic_time() - seen < (set ? 1600000 : 800000)) return G_SOURCE_CONTINUE;
+    if (!set) {
+      if (end) *end = 0;
+      if (*picks) {
+        GFile *f = g_file_new_for_path(picks);
+        gboolean save = gtk_file_chooser_get_action(GTK_FILE_CHOOSER(w)) == GTK_FILE_CHOOSER_ACTION_SAVE;
+        GFile *dir = g_file_get_parent(f);
+        if (save) {
+          char *name = g_file_get_basename(f);
+          gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(w), dir, NULL);
+          gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(w), name);
+          g_free(name);
+        } else gtk_file_chooser_set_file(GTK_FILE_CHOOSER(w), f, NULL);
+        g_object_unref(dir);
+        g_object_unref(f);
+      }
+      if (end) *end = ';';
+      set = TRUE;
+      return G_SOURCE_CONTINUE;
+    }
+    ui_window = w;
+    picture();
+    ui_window = NULL;
+    gboolean some = *picks && *picks != ';';
+    picks = end ? end + 1 : picks + strlen(picks);
+    set = FALSE;
+    seen = 0;
+    gtk_dialog_response(GTK_DIALOG(w), some ? GTK_RESPONSE_ACCEPT : GTK_RESPONSE_CANCEL);
+    return G_SOURCE_CONTINUE;
+  }
+  return G_SOURCE_CONTINUE;
+}
+G_GNUC_END_IGNORE_DEPRECATIONS
+__attribute__((constructor)) static void drive(int argc, char **argv) {
+  if (argc > 0 && strcmp(argv[0], UI_FILES_NAME) == 0) {
+    char f[4096], *to = getenv("UI_SHOT");
+    snprintf(f, sizeof f, "%s-pick.png", to ? to : "/dev/null");
+    for (int i = 0; i < 8; i++) shots[i] = open(f, O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
+    picks = strdup(getenv("UI_PICK") ? getenv("UI_PICK") : "");
+    g_timeout_add(50, pick, NULL);
+    return;
+  }
   char *s = getenv("UI_SCRIPT"), *shot_name = getenv("UI_SHOT"), f[4096];
   for (int i = 0; i < 8 && shot_name; i++) {
     snprintf(f, sizeof f, "%s-%d.png", shot_name, i);

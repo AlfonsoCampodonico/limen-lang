@@ -1111,7 +1111,7 @@ Memory is managed by reference counting, natively, with no garbage collector (`a
 | `root.listen` | `Listen` | only with `--grant listen=HOST[:PORT]` (repeatable); with `/udp` after it, for UDP (section 10) |
 | `root.exec` | `Exec` | only with `--grant exec=PROGRAM` (repeatable), `--grant 'exec=PROGRAM ARGS\|ARGS...'` (that program with arguments starting with one of those, below) or `--grant exec=*` |
 | `root.foreign` | `Foreign` | only with `--grant foreign=LIB` (repeatable, or several at once: `foreign=z,sqlite3`) or `--grant foreign=*`: calls into C libraries |
-| `root.ui` | `Ui` | windows on the desktop, only with `--grant ui=window`: the `ui` module (section 19), experimental |
+| `root.ui` | `Ui` | windows on the desktop, only with `--grant ui=window`, and files its user picks in a dialog, only with `--grant ui=files`: the `ui` module (section 19), experimental |
 
 `root.args()` is the `List[Str]` of command-line arguments after `--`: `limen run app.lmn -- a b`.
 
@@ -1350,7 +1350,7 @@ What the kernel enforces:
 | Network | nothing unless `Net` or `Listen` is granted; then TCP to and from any host and port, and UDP only with a `/udp` grant: sending to the ports the `net` entries name, or to any port if one names none or if `listen` has a `/udp` entry (a listener answers whoever it hears from), and binding the ports the `listen` entries name, or any if one names none. The kernel sees ports, not hosts. On Linux this takes kernel 7.2, and a program with `Net` or `Listen` may then also send to port 53, since the C library looks names up over UDP itself; on an older kernel UDP is as open as TCP. On macOS a `listen` entry with port 0 lets the process bind any UDP port |
 | Starting programs | only if `Exec` is granted, and then (unless it is granted `*`) only the granted programs' files, resolved through `PATH` when the process starts, and programs in system locations (`/usr`, `/bin`, `/sbin`, `/System`, `/Library`, Homebrew's prefix, `/Applications/Xcode.app` and the developer directory the C compiler comes from, as `DEVELOPER_DIR` or `xcode-select` names it: the whole app bundle it is in, so an Xcode installed under another name (`Xcode-beta.app`) works too, or itself under `/Library/Developer`, and nothing when it is anywhere else; `/usr`, `/bin`, `/sbin`, `/lib`, `/opt` on Linux), which the granted programs may start in turn. Never a file under a directory the program can write (the `Fs` directory unless it is read-only, and the temporary directory), even when that directory lies inside a system location such as Homebrew's prefix, `/usr/local` or `/opt`, unless a grant names that file: on macOS nothing under those directories starts but the granted programs' own files; on Linux, where rules only add rights, a system location that holds one of those directories (or lies inside one) loses execute as a whole, so only the granted programs' files start from it. When a writable `Fs` directory holds system locations (`fs=/`, as the self-hosted compiler is granted), the OS's own program directories still start programs if only root can change them (`/bin`, `/sbin`, `/usr/bin`, `/usr/sbin`, `/usr/lib`, `/usr/libexec` and the Command Line Tools' `usr/bin` and `usr/libexec` on macOS; `/usr/bin`, `/usr/sbin`, `/usr/lib*`, `/usr/libexec`, `/bin`, `/sbin`, `/lib*` on Linux): the program is not running as root, nor on Linux with a capability that gets past file permissions (`CAP_CHOWN`, `CAP_DAC_OVERRIDE`, `CAP_FOWNER`, `CAP_SYS_ADMIN`); the directory and every directory above it, on its path as named (where a symbolic link must be root's too) and on its real path, are owned by root, writable by neither group nor others nor (through an ACL) the program; no writable directory lies inside it; and when a writable directory holds it, everything inside it is root's and writable by no one else, or it lies on a file system mounted read-only (macOS's sealed system volume). Whatever cannot be checked (an unreadable directory, another file system inside it, more than 50,000 entries) leaves it unsealed. So nothing an admin can rename (Xcode in `/Applications`) starts programs there. A started program inherits the sandbox: it can read system locations (that developer directory too) and the `Fs` directory, and list (not read) the directories above the current one, which shells need |
 
-A program granted `ui=window` that uses the `ui` module gets a little more on Linux: its connection to the Wayland compositor, made before the restriction since a program without `Net` cannot open a socket afterwards, and reading and writing the graphics devices (`/dev/dri`). The desktop's D-Bus services stay out of reach (section 19, `ui`). On macOS nothing is added.
+A program granted `ui=window` that uses the `ui` module gets a little more on Linux: its connection to the Wayland compositor, made before the restriction since a program without `Net` cannot open a socket afterwards, and reading and writing the graphics devices (`/dev/dri`). The desktop's D-Bus services stay out of reach (section 19, `ui`). On macOS nothing is added. One granted `ui=files` starts itself once more before the restriction: that second process stays outside it, runs none of the program's code, and only shows the file dialogs the program asks for and passes back, opened, the files the user picks.
 
 What stays in Limen's own checks, not the kernel's: which hosts and TCP ports `Net` and `Listen` allow (the kernel allows all TCP once either is granted), and which hosts for UDP, which of the programs in system locations `Exec` may run and with which arguments, which variables `Env` shows, `Fs`'s refusal of `..` and absolute paths (the kernel sees only the resolved file), and everything inside the process: C code with the foreign grant can still read and corrupt the program's own memory, and through it every capability the program holds.
 
@@ -2001,7 +2001,7 @@ fn main(root: Root) {
 | `Fs` | `under(dir)`, `read_only()` | `Fs` |
 | `Fs` | `full_path(path)` | `Result[Str, IoError]`: the absolute path, checked as for writing (the file need not exist, its directory must), with the directory part resolved to its real path, for handing to C or another program |
 | `Fs` | `is_read_only()` | `Bool`; an ungranted `Fs` is read-only |
-| `Ui` | `allows(what)` | `Bool`: whether `what` is granted, `"window"` being all there is |
+| `Ui` | `allows(what)` | `Bool`: whether `what` is granted, `"window"` or `"files"` |
 | `Net`, `Fs`, `Listen`, `Exec`, `Env`, `Foreign` | `revocable()` | `(T, Revoker)`: a copy that the `Revoker` can withdraw (section 9) |
 | `Revoker` | `revoke()` | `()`: withdraws the copy, what was narrowed from it, and closes the sockets opened through it |
 | `Revoker` | `is_revoked()` | `Bool` |
@@ -4319,6 +4319,30 @@ ui.Menus([
 
 On macOS every program has the application's own menu (Hide, Quit), Edit (Undo, Redo, Cut, Copy, Paste, Select All) and Window (Close, Minimize), with their usual keys. A menu titled File goes before Edit and the others before Window, and one titled Edit or Window adds its lines to the end of the one there is. On Linux the menus are a bar at the top of the window, with only what the program gives.
 
+**Files.** Under `--grant ui=files` a program can ask its user for a file, and gets that file and nothing else of the disk, whatever `Fs` it was granted: picking the file is what grants it.
+
+| Item | Meaning |
+| --- | --- |
+| `open_file(ui, title, kinds) -> Result[Option[File], IoError]` | the platform's dialog to pick a file to read; `None` when the user picks none. `kinds` are the endings to show, as in `["txt", "md"]`, or `[]` for every file |
+| `edit_file(ui, title, kinds)` | the same, for a file to write too |
+| `save_file(ui, title, name)` | the dialog to save under a name, `name` suggested. A new file is there afterwards, empty; one that exists keeps what it holds until `write` |
+| `f.name()` | the file's name, without its folder |
+| `f.read()`, `f.read_bytes()` | all of it: `Result[Str, IoError]`, `Result[Bytes, IoError]` |
+| `f.write(text)`, `f.write_bytes(bytes)` | `Result[(), IoError]`: puts that in the place of what it held. It is written where it is, so a program that stops halfway leaves part of both |
+| `f.close()` | gives it back; using it is an error from then on |
+
+The task that asks waits until the user is done, so it is not `step` that asks but a task, which sends the window a message with the outcome (`examples/todo_app.lmn` does). Dialogs show one at a time, a second one waiting for the first; cancelling the task leaves its dialog up, and what is picked in it is dropped. The dialogs work without a window too, in a program that only asks for files. `Err(Denied)` without the grant, `Err(Failed)` where there is no display or the file cannot be opened.
+
+```
+fn add_from(desk: Ui, inbox: Chan[Msg]) -> Result[(), IoError] {
+    if let Some(f) = ui.open_file(desk, "Add the items of a list", ["txt", "md"])? {
+        defer f.close()
+        inbox.send(Added(f.read()?))
+    }
+    Ok(())
+}
+```
+
 **Tests.** `ui.start(first, view, step)` runs the same three without a window, a display or a grant. `t.click(text)`, `t.enter(hint, text)` and `t.choose(text)` do what a user would to the first widget that matches and can be used, and give `false` when there is none; `t.menu(text)` chooses a line of the menus; `t.tell(msg)` is a message from a task, `t.shows(text)` whether some widget shows exactly that, and `t.state` the state.
 
 ```
@@ -4422,7 +4446,7 @@ A change that needs any of these waits for 2.0.
 The core language is close to complete; what is missing is mostly around it.
 
 - Platforms: no Windows (fibers, the poller and the sandbox are macOS and Linux only); `limen build --target` makes programs for Linux and for macOS on Apple silicon, not for Intel Macs, and WebAssembly (section 17), without C libraries but SQLite, sockets or more than one thread; `limen test` and `limen run` are for this machine only.
-- Desktop windows (`ui`, section 19) are experimental: no file dialogs, images, drawing, clipboard or second window, and on Linux no X11 or screen readers.
+- Desktop windows (`ui`, section 19) are experimental: no dialogs for folders, images, drawing, clipboard or second window, and on Linux no X11 or screen readers.
 - Standard library: no compatibility normal forms (NFKC, NFKD) or locale-specific case rules in `unicode`; no compression or connection balancing in `grpc`.
 - Tooling: `limen fmt --edition` waits for a second edition to move to.
 - Distribution: releases for macOS on Apple silicon (Homebrew) and Linux on x86-64 and arm64 (a signed apt repository, `.deb`s and tarballs).

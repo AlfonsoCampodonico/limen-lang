@@ -42,8 +42,9 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-typedef struct { void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); } WUiHooks;
+typedef struct { void (*files)(int helper); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); } WUiHooks;
 extern const WUiHooks *w_ui_hooks;
+#include "limen_ui_files.h"
 typedef void (*UiEvent)(int64_t id, int64_t seq, int64_t value, const char *text);
 
 /* a widget: what stands in the window, and the part that holds the text or
@@ -57,6 +58,7 @@ static UiEvent ui_event;
 static gboolean ui_failed, ui_applying;
 static GtkWidget *ui_window, *ui_page, *ui_bar;   /* the bar, when there are menus, is over the content in the page */
 static GtkEventController *ui_keys;
+static GActionGroup *ui_acts;   /* the menus' lines, held by the window */
 static GHashTable *ui_all;
 static GMainLoop *ui_loop;
 static gint64 ui_acked;   /* when, and the timer of the next */
@@ -401,7 +403,7 @@ static void ui_menus(char **f, int n) {
   if (ui_keys) gtk_widget_remove_controller(ui_window, ui_keys);
   ui_bar = NULL;
   ui_keys = NULL;
-  if (!n) { gtk_widget_insert_action_group(ui_window, "menu", NULL); return; }
+  if (!n) { ui_acts = NULL; gtk_widget_insert_action_group(ui_window, "menu", NULL); return; }
   ui_keys = gtk_shortcut_controller_new();
   gtk_widget_add_controller(ui_window, ui_keys);
   GSimpleActionGroup *acts = g_simple_action_group_new();
@@ -413,7 +415,8 @@ static void ui_menus(char **f, int n) {
     g_menu_append_submenu(bar, title, G_MENU_MODEL(m));
     g_object_unref(m);
   }
-  gtk_widget_insert_action_group(ui_window, "menu", G_ACTION_GROUP(acts));
+  ui_acts = G_ACTION_GROUP(acts);
+  gtk_widget_insert_action_group(ui_window, "menu", ui_acts);
   g_object_unref(acts);
   ui_bar = gtk_popover_menu_bar_new_from_model(G_MENU_MODEL(bar));
   g_object_unref(bar);
@@ -597,5 +600,56 @@ static void ui_done(void) {
   pthread_cond_signal(&ui_cv);
   pthread_mutex_unlock(&ui_mu);
 }
-static const WUiHooks ui_hooks = { ui_connect, ui_run, ui_done };
+
+/* ---------- the helper that shows file dialogs ---------- */
+
+static void ui_files_loop(void) {
+  /* its own name: the desktop's list of recent files says who opened one */
+  char *self = g_file_read_link("/proc/self/exe", NULL), *name = g_path_get_basename(self ? self : "limen");
+  g_set_prgname(name);
+  g_set_application_name(name);
+  ui_failed = !gtk_init_check();
+  g_main_loop_run(g_main_loop_new(NULL, FALSE));
+}
+G_GNUC_BEGIN_IGNORE_DEPRECATIONS   /* GtkFileDialog, which replaces it, takes GTK 4.10 */
+static void on_picked(GtkNativeDialog *d, int response, gpointer data) {
+  (void)data;
+  GFile *f = response == GTK_RESPONSE_ACCEPT ? gtk_file_chooser_get_file(GTK_FILE_CHOOSER(d)) : NULL;
+  char *path = f ? g_file_get_path(f) : NULL;
+  ui_files_picked(path, f && !path ? "the file is not on this computer" : NULL);
+  g_free(path);
+  g_clear_object(&f);
+  g_object_unref(d);
+}
+static gboolean ui_files_dialog(gpointer data) {
+  const UiAsk *a = data;
+  if (ui_failed) {
+    ui_files_picked(NULL, "no display: a dialog needs a Wayland session (WAYLAND_DISPLAY and XDG_RUNTIME_DIR)");
+    return G_SOURCE_REMOVE;
+  }
+  char *title = g_utf8_make_valid(a->title, -1), *name = g_utf8_make_valid(a->name, -1);
+  gboolean save = a->kind == 's';
+  GtkFileChooserNative *d = gtk_file_chooser_native_new(title, NULL, save ? GTK_FILE_CHOOSER_ACTION_SAVE : GTK_FILE_CHOOSER_ACTION_OPEN, NULL, NULL);
+  if (save) gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(d), name);
+  if (*a->kinds) {
+    char **k = g_strsplit(a->kinds, "\n", -1), *all = g_strjoinv(", .", k), *label = g_strconcat(".", all, NULL);
+    GtkFileFilter *f = gtk_file_filter_new();
+    gtk_file_filter_set_name(f, label);
+    for (int i = 0; k[i]; i++) gtk_file_filter_add_suffix(f, k[i]);
+    gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(d), f);
+    g_object_unref(f);
+    g_free(label);
+    g_free(all);
+    g_strfreev(k);
+  }
+  g_signal_connect(d, "response", G_CALLBACK(on_picked), NULL);
+  gtk_native_dialog_show(GTK_NATIVE_DIALOG(d));
+  g_free(title);
+  g_free(name);
+  return G_SOURCE_REMOVE;
+}
+G_GNUC_END_IGNORE_DEPRECATIONS
+static void ui_files_show(const UiAsk *a) { g_idle_add(ui_files_dialog, (gpointer)a); }
+
+static const WUiHooks ui_hooks = { ui_files, ui_connect, ui_run, ui_done };
 __attribute__((constructor)) static void ui_register(void) { w_ui_hooks = &ui_hooks; }

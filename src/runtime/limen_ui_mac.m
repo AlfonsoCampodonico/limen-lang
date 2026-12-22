@@ -6,13 +6,15 @@
 // others. What they call here, the events they get back and the operations
 // on widgets are those of limen_ui_gtk.c, which describes them.
 #import <AppKit/AppKit.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct { void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); } WUiHooks;
+typedef struct { void (*files)(int helper); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); } WUiHooks;
 extern const WUiHooks *w_ui_hooks;
+#include "limen_ui_files.h"
 typedef void (*UiEvent)(int64_t id, int64_t seq, int64_t value, const char *text);
 
 static pthread_mutex_t ui_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -631,5 +633,48 @@ static void ui_done(void) {
   pthread_cond_signal(&ui_cv);
   pthread_mutex_unlock(&ui_mu);
 }
-static const WUiHooks ui_hooks = { ui_connect, ui_run, ui_done };
+
+// ---------- the helper that shows file dialogs ----------
+
+// An application with no icon in the Dock and no menus of its own.
+static void ui_files_loop(void) {
+  @autoreleasepool {
+    [NSApplication sharedApplication];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    ui_main_menu();   // the keys for copy and paste in the name's field
+    [NSApp run];
+  }
+}
+static void ui_files_dialog(const UiAsk *a) {
+  NSString *title = ui_string(a->title, strlen(a->title));
+  NSMutableArray<UTType *> *types = [NSMutableArray array];
+  if (*a->kinds)
+    for (NSString *k in [ui_string(a->kinds, strlen(a->kinds)) componentsSeparatedByString:@"\n"]) {
+      UTType *t = [UTType typeWithFilenameExtension:k];
+      if (t) [types addObject:t];
+    }
+  NSSavePanel *p;
+  if (a->kind == 's') {
+    p = [NSSavePanel savePanel];
+    p.nameFieldStringValue = ui_string(a->name, strlen(a->name));
+  } else {
+    NSOpenPanel *o = [NSOpenPanel openPanel];
+    o.canChooseDirectories = NO;
+    o.canChooseFiles = YES;
+    p = o;
+  }
+  p.message = title;
+  p.canCreateDirectories = YES;
+  p.extensionHidden = NO;
+  if (types.count) p.allowedContentTypes = types;
+  // it belongs to no window of this process, so it stands over the others
+  p.level = NSModalPanelWindowLevel;
+  [NSApp activateIgnoringOtherApps:YES];
+  [p beginWithCompletionHandler:^(NSModalResponse r) {
+    ui_files_picked(r == NSModalResponseOK ? p.URL.fileSystemRepresentation : NULL, NULL);
+  }];
+}
+static void ui_files_show(const UiAsk *a) { dispatch_async(dispatch_get_main_queue(), ^{ ui_files_dialog(a); }); }
+
+static const WUiHooks ui_hooks = { ui_files, ui_connect, ui_run, ui_done };
 __attribute__((constructor)) static void ui_register(void) { w_ui_hooks = &ui_hooks; }

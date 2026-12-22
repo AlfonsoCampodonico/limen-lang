@@ -1,5 +1,6 @@
 // limen_ui_mac.m with a hand that works its widgets: drive_gtk.c's steps.
 #import "../../src/runtime/limen_ui_mac.m"
+#include <objc/runtime.h>
 #include <fcntl.h>
 #include <unistd.h>
 static int shots[8], shot;   // opened before the sandbox
@@ -69,6 +70,8 @@ static void tick(void) {
   long ms = strtol(left, &op, 10);
   if (since < (uint64_t)(ms - before) * NSEC_PER_MSEC || (waits && ui_acked <= acted && since < 5 * NSEC_PER_SEC)) return;
   if (!ui_window || !ui_acked) return;
+  // a line that cannot be used may be waiting for a dialog's end
+  if (op[1] == 'm' && since < 20 * NSEC_PER_SEC && !line(NSApp.mainMenu, atoi(op + 2)).enabled) return;
   char *end = strchr(op, ';');
   left = end ? end + 1 : op + strlen(op);
   if (end) *end = 0;
@@ -77,7 +80,44 @@ static void tick(void) {
   acted = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
   act(op + 1);
 }
-__attribute__((constructor)) static void drive(void) {
+// ---------- in the helper that shows file dialogs ----------
+static char *picks;
+static NSURL *picked;   // what an open panel says was picked: a program cannot select in one
+static NSURL *said_url(id self, SEL op) { return picked; }
+static void pick(void) {
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * (int64_t)NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ pick(); });
+  static uint64_t seen;
+  uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+  for (NSWindow *w in NSApp.windows) {
+    if (![w isKindOfClass:NSSavePanel.class] || !w.visible) continue;
+    NSSavePanel *p = (NSSavePanel *)w;
+    if (!seen) seen = now;
+    if (now - seen < NSEC_PER_SEC) return;
+    char *end = strchr(picks, ';');
+    if (end) *end = 0;
+    NSString *path = @(picks);
+    picks = end ? end + 1 : picks + strlen(picks);
+    seen = 0;
+    if (!path.length) { [p cancel:nil]; return; }
+    picked = [NSURL fileURLWithPath:path];
+    if (![p isKindOfClass:NSOpenPanel.class]) {
+      p.directoryURL = picked.URLByDeletingLastPathComponent;
+      p.nameFieldStringValue = picked.lastPathComponent;
+      [p ok:nil];
+    } else {
+      method_setImplementation(class_getInstanceMethod(p.class, @selector(URL)), (IMP)said_url);
+      p.directoryURL = picked;
+      [p ok:nil];
+    }
+    return;
+  }
+}
+__attribute__((constructor)) static void drive(int argc, char **argv) {
+  if (argc > 0 && strcmp(argv[0], UI_FILES_NAME) == 0) {
+    picks = strdup(getenv("UI_PICK") ?: "");
+    dispatch_async(dispatch_get_main_queue(), ^{ pick(); });
+    return;
+  }
   char *s = getenv("UI_SCRIPT"), *shot_name = getenv("UI_SHOT"), f[4096];
   for (int i = 0; i < 8 && shot_name; i++) {
     snprintf(f, sizeof f, "%s-%d.png", shot_name, i);
