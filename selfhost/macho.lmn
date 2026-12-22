@@ -1,0 +1,286 @@
+// An object (selfhost/obj.lmn) as a Mach-O object file for macOS on arm64.
+// Unwinding goes by compact unwind entries rather than an `.eh_frame`:
+// every function of the debug backend keeps the caller's frame pointer and
+// return address the same way and saves nothing else, which is the one
+// shape a compact entry says by itself.
+use dwarf
+use obj
+
+fn u8(mut b: Bytes, x: Int) {
+    b.push(x & 255)
+}
+
+fn u16(mut b: Bytes, x: Int) {
+    u8(mut b, x)
+    u8(mut b, x >> 8)
+}
+
+fn u32(mut b: Bytes, x: Int) {
+    u16(mut b, x & 65535)
+    u16(mut b, (x >> 16) & 65535)
+}
+
+fn u64(mut b: Bytes, x: Int) {
+    u32(mut b, x & 4294967295)
+    u32(mut b, (x >> 32) & 4294967295)
+}
+
+// A name in 16 bytes, padded with zeros.
+fn name16(mut b: Bytes, s: Str) {
+    b.push_all(s.to_bytes())
+    for _ in s.len()..<16 {
+        b.push(0)
+    }
+}
+
+struct Section {
+    name: Str,
+    segment: Str,
+    data: Bytes,
+    // as a power of two
+    align: Int,
+    flags: Int,
+    relocs: Bytes,
+}
+
+// A relocation: 32 bits of address, then the symbol's index (or, with
+// `ext` false, the section's number), whether it is relative to its place,
+// the size as a power of two, and the type.
+fn rel(mut b: Bytes, at: Int, sym: Int, pcrel: Bool, log: Int, ext: Bool, typ: Int) {
+    u32(mut b, at)
+    u32(mut b, sym | ((if pcrel { 1 } else { 0 }) << 24) | (log << 25) | ((if ext { 1 } else { 0 }) << 27) | (typ << 28))
+}
+
+// Each symbol with its place in the file's symbol table: the local ones,
+// the global ones defined here, then the undefined ones.
+struct Symbols {
+    index: List[Int],
+    table: Bytes,
+    names: Bytes,
+    locals: Int,
+    globals: Int,
+    undefined: Int,
+}
+
+// `starts`: each section's address in the object, by number.
+fn symbols(o: obj.Obj, starts: List[Int]) -> Symbols {
+    let mut index: List[Int] = o.syms.map(|_| 0)
+    let mut table = bytes([])
+    // no name is at 0
+    let mut names = bytes([0])
+    let mut counts = [0, 0, 0]
+    let mut next = 0
+    for pass in 0..<3 {
+        for (i, s) in o.syms.with_index() {
+            let of = if s.sect == obj.undef() { 2 } else if s.global { 1 } else { 0 }
+            if of != pass {
+                continue
+            }
+            index[i] = next
+            next = next + 1
+            counts[pass] = counts[pass] + 1
+            u32(mut table, names.len())
+            // C's names have a `_` before them; `l` starts a name that is
+            // the object's own
+            let first = if pass == 0 { "l" } else { "_" }
+            names.push_all((first + s.name).to_bytes())
+            names.push(0)
+            // N_SECT, N_EXT; undefined is N_UNDF | N_EXT
+            u8(mut table, [14, 15, 1][pass])
+            u8(mut table, s.sect)
+            u16(mut table, 0)
+            u64(mut table, if pass == 2 { 0 } else { starts[s.sect] + s.value })
+        }
+    }
+    Symbols { index, table, names, locals: counts[0], globals: counts[1], undefined: counts[2] }
+}
+
+// The relocations of the text and of the data.
+fn relocations(o: obj.Obj, index: List[Int]) -> (Bytes, Bytes) {
+    let mut text = bytes([])
+    let mut data = bytes([])
+    for r in o.relocs {
+        let k = r.kind
+        // BRANCH26, PAGE21, PAGEOFF12, GOT_LOAD_PAGE21, GOT_LOAD_PAGEOFF12,
+        // UNSIGNED
+        let (typ, pcrel, log) = if k == obj.plt32() {
+            (2, true, 2)
+        } else if k == obj.page() {
+            (3, true, 2)
+        } else if k == obj.page_off() {
+            (4, false, 2)
+        } else if k == obj.got_page() {
+            (5, true, 2)
+        } else if k == obj.got_off() {
+            (6, false, 2)
+        } else if k == obj.abs64() {
+            (0, false, 3)
+        } else {
+            panic("macho: relocation {k}")
+        }
+        if r.sect == obj.text() {
+            rel(mut text, r.at, index[r.sym], pcrel, log, true, typ)
+        } else {
+            rel(mut data, r.at, index[r.sym], pcrel, log, true, typ)
+        }
+    }
+    (text, data)
+}
+
+// The compact unwind entries: each function's address and length, how its
+// frame is laid out (UNWIND_ARM64_MODE_FRAME, no other registers saved),
+// its personality routine and its language-specific data.
+fn unwind(o: obj.Obj, except_at: Int, personality: Int) -> (Bytes, Bytes) {
+    let mut b = bytes([])
+    let mut rs = bytes([])
+    for c in o.codes {
+        rel(mut rs, b.len(), 1, false, 3, false, 0)
+        u64(mut b, c.start)
+        u32(mut b, c.len)
+        // UNWIND_HAS_LSDA
+        u32(mut b, 0x04000000 | (if c.lsda >= 0 { 0x40000000 } else { 0 }))
+        if c.lsda >= 0 {
+            rel(mut rs, b.len(), personality, false, 3, true, 0)
+            u64(mut b, 0)
+            rel(mut rs, b.len(), 4, false, 3, false, 0)
+            u64(mut b, except_at + c.lsda)
+        } else {
+            u64(mut b, 0)
+            u64(mut b, 0)
+        }
+    }
+    (b, rs)
+}
+
+// Debug information with the code's addresses in place, and relocations
+// against the code's section.
+fn in_code(data: Bytes, places: List[(Int, Int)]) -> (Bytes, Bytes) {
+    let mut b = data
+    let mut rs = bytes([])
+    for (at, code) in places {
+        rel(mut rs, at, 1, false, 3, false, 0)
+        for i in 0..<8 {
+            b[at + i] = (code >> (8 * i)) & 255
+        }
+    }
+    (b, rs)
+}
+
+// The Mach-O file of `o`.
+pub fn write(o: obj.Obj) -> Bytes {
+    // the sections by number: 1 __text, 2 __const, 3 __data (obj's own
+    // numbers), 4 the language-specific data, 5 the unwind entries
+    let round = |x: Int, a: Int| (x + a - 1) / a * a
+    let const_at = round(o.text.len(), 16)
+    let data_at = round(const_at + o.rodata.len(), 16)
+    let except_at = round(data_at + o.data.len(), 16)
+    let unwind_at = round(except_at + o.except.len(), 16)
+    let syms = symbols(o, [0, 0, const_at, data_at])
+    let (rtext, rdata) = relocations(o, syms.index)
+    let personality = o.by_name.get("__gcc_personality_v0").map(|i| syms.index[i]) ?? 0
+    let (entries, runwind) = unwind(o, except_at, personality)
+    let mut sections = [
+        Section { name: "__text", segment: "__TEXT", data: o.text, align: 2, flags: 0x80000400, relocs: rtext },
+        Section { name: "__const", segment: "__TEXT", data: o.rodata, align: 4, flags: 0, relocs: bytes([]) },
+        Section { name: "__data", segment: "__DATA", data: o.data, align: 4, flags: 0, relocs: rdata },
+        Section { name: "__gcc_except_tab", segment: "__TEXT", data: o.except, align: 2, flags: 0, relocs: bytes([]) },
+        Section { name: "__compact_unwind", segment: "__LD", data: entries, align: 3, flags: 0x02000000, relocs: runwind },
+    ]
+    let mut addrs = [0, const_at, data_at, except_at, unwind_at]
+    let mut size = unwind_at + entries.len()
+    if !o.debug.fns.is_empty() {
+        // S_ATTR_DEBUG. Offsets between these sections are not relocated:
+        // dsymutil and the debugger read each object's on their own.
+        let d = dwarf.sections(o.debug, o.text.len(), true)
+        let (info, rinfo) = in_code(d.info, d.info_code)
+        let (line, rline) = in_code(d.line, d.line_code)
+        for (name, data, relocs) in [("__debug_abbrev", d.abbrev, bytes([])), ("__debug_info", info, rinfo), ("__debug_line", line, rline)] {
+            sections.push(Section { name, segment: "__DWARF", data, align: 0, flags: 0x02000000, relocs })
+            addrs.push(size)
+            size = size + data.len()
+        }
+    }
+    let segment_size = 72 + 80 * sections.len()
+    let commands = segment_size + 24 + 24 + 80
+    let content = round(32 + commands, 16)
+    // after the contents: the relocations, the symbols, the names
+    let mut at = round(content + size, 8)
+    let mut out = bytes([])
+    // MH_MAGIC_64, CPU_TYPE_ARM64, MH_OBJECT
+    u32(mut out, 0xFEEDFACF)
+    u32(mut out, 0x0100000C)
+    u32(mut out, 0)
+    u32(mut out, 1)
+    u32(mut out, 4)
+    u32(mut out, commands)
+    u32(mut out, 0)
+    u32(mut out, 0)
+    // LC_SEGMENT_64: one unnamed segment holds every section of an object
+    u32(mut out, 25)
+    u32(mut out, segment_size)
+    name16(mut out, "")
+    u64(mut out, 0)
+    u64(mut out, size)
+    u64(mut out, content)
+    u64(mut out, size)
+    u32(mut out, 7)
+    u32(mut out, 7)
+    u32(mut out, sections.len())
+    u32(mut out, 0)
+    for (i, s) in sections.with_index() {
+        name16(mut out, s.name)
+        name16(mut out, s.segment)
+        u64(mut out, addrs[i])
+        u64(mut out, s.data.len())
+        u32(mut out, content + addrs[i])
+        u32(mut out, s.align)
+        let n = s.relocs.len() / 8
+        u32(mut out, if n == 0 { 0 } else { at })
+        u32(mut out, n)
+        u32(mut out, s.flags)
+        u32(mut out, 0)
+        u32(mut out, 0)
+        u32(mut out, 0)
+        at = at + s.relocs.len()
+    }
+    // LC_BUILD_VERSION: macOS 11, the first on arm64
+    u32(mut out, 50)
+    u32(mut out, 24)
+    u32(mut out, 1)
+    u32(mut out, 11 << 16)
+    u32(mut out, 11 << 16)
+    u32(mut out, 0)
+    // LC_SYMTAB
+    let count = syms.locals + syms.globals + syms.undefined
+    u32(mut out, 2)
+    u32(mut out, 24)
+    u32(mut out, at)
+    u32(mut out, count)
+    u32(mut out, at + syms.table.len())
+    u32(mut out, syms.names.len())
+    // LC_DYSYMTAB: which symbols are local, defined here and undefined
+    u32(mut out, 11)
+    u32(mut out, 80)
+    u32(mut out, 0)
+    u32(mut out, syms.locals)
+    u32(mut out, syms.locals)
+    u32(mut out, syms.globals)
+    u32(mut out, syms.locals + syms.globals)
+    u32(mut out, syms.undefined)
+    for _ in 0..<12 {
+        u32(mut out, 0)
+    }
+    for (i, s) in sections.with_index() {
+        while out.len() < content + addrs[i] {
+            out.push(0)
+        }
+        out.push_all(s.data)
+    }
+    obj.align(mut out, 8)
+    for s in sections {
+        out.push_all(s.relocs)
+    }
+    out.push_all(syms.table)
+    out.push_all(syms.names)
+    out
+}

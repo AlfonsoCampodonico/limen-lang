@@ -26,6 +26,17 @@ pub fn abs64() -> Int { 3 }
 // load of an address the dynamic linker fills in (data of another object)
 pub fn got32() -> Int { 4 }
 
+// arm64's address of a symbol in two instructions: its page, relative to
+// the instruction's (page), then the offset in that page (page_off); the
+// same for the symbol's GOT entry (got_page, got_off).
+pub fn page() -> Int { 5 }
+
+pub fn page_off() -> Int { 6 }
+
+pub fn got_page() -> Int { 7 }
+
+pub fn got_off() -> Int { 8 }
+
 pub struct Sym {
     pub name: Str,
     pub sect: Int,
@@ -59,7 +70,53 @@ pub fn code(start: Int, len: Int) -> Code {
     Code { start, len, lsda: -1 }
 }
 
+// Debug information (selfhost/dwarf.lmn). A type, by its index in
+// `types`: a scalar with its DWARF encoding and size; a pointer to a type;
+// a struct with its size and its fields' names, offsets and types; an
+// enum's tag, with the variants' names and the integer type it is.
+pub enum DType {
+    Base(Str, Int, Int),
+    Pointer(Int),
+    Record(Str, Int, List[(Str, Int, Int)]),
+    Tags(List[Str], Int),
+}
+
+// A parameter or a local: its type, and where it is from the frame
+// pointer, or for a `mut` parameter where its address is.
+pub struct DVar {
+    pub name: Str,
+    pub ty: Int,
+    pub off: Int,
+    pub by_ref: Bool,
+    pub param: Bool,
+}
+
+// From `at` in the code on, the code is line `line` of file `file`
+// (counted from 1).
+pub struct Row {
+    pub at: Int,
+    pub file: Int,
+    pub line: Int,
+}
+
+pub struct DFn {
+    pub name: Str,
+    pub start: Int,
+    pub len: Int,
+    pub rows: List[Row],
+    pub vars: List[DVar],
+}
+
+pub struct Debug {
+    pub files: List[Str],
+    pub types: List[DType],
+    pub fns: List[DFn],
+}
+
 pub struct Obj {
+    // the machine: arm64, else x86-64, and whether it runs macOS
+    pub arm: Bool,
+    pub apple: Bool,
     pub text: Bytes,
     pub rodata: Bytes,
     pub data: Bytes,
@@ -73,10 +130,12 @@ pub struct Obj {
     pub pers: Int,
     // a symbol's index by its name
     pub by_name: Map[Str, Int],
+    pub debug: Debug,
 }
 
-pub fn new() -> Obj {
-    Obj { text: bytes([]), rodata: bytes([]), data: bytes([]), syms: [], relocs: [], codes: [], except: bytes([]), pers: -1, by_name: map() }
+// An empty object for `machine`, as `uname -sm` names it.
+pub fn new(machine: Str) -> Obj {
+    Obj { arm: machine == "Linux aarch64" || machine == "Darwin arm64", apple: machine.starts_with("Darwin"), text: bytes([]), rodata: bytes([]), data: bytes([]), syms: [], relocs: [], codes: [], except: bytes([]), pers: -1, by_name: map(), debug: Debug { files: [], types: [], fns: [] } }
 }
 
 // The index of the symbol `name`, added as undefined if it is new.

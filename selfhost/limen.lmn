@@ -48,6 +48,7 @@ use loader
 use lexer
 use lower
 use lsp
+use macho
 use mc
 use mcp
 use native
@@ -1294,8 +1295,9 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, ne
         let nonce = "{rand.int(0, 1 << 30)}-{rand.int(0, 1 << 30)}"
         let tmp = exe + ".units-" + nonce
         // LIMEN_BACKEND=native: the units' functions as machine code
-        // (selfhost/mc.lmn), Linux x86-64 only for now
-        let backend = if n.var("LIMEN_BACKEND") == "native" && m.on.is_none() && native.host(exec) == "Linux x86_64" { "native" } else { "c" }
+        // (selfhost/mc.lmn)
+        let machine = if n.var("LIMEN_BACKEND") == "native" { native_for(m.on, exec, env) } else { "" }
+        let backend = if machine != "" { "native" } else { "c" }
         let (m0, k0) = match plan {
             Some(p) => (p.memo, p.known),
             None => (map(), map()),
@@ -1309,7 +1311,7 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, ne
         let us = units_of(f.loaded.items, f.loaded.files, f.loaded, m.tests, kept_values.merge(unit_values(f.consts)), mut memo, mut known)
         // a unit's object depends on the backend that made it (the keys
         // checking is skipped by stay as they are)
-        let units = if backend == "native" { us.units.map(|u| { u with key: "native\0" + u.key }) } else { us.units }
+        let units = if backend == "native" { us.units.map(|u| { u with key: "native\0" + machine + "\0" + u.key }) } else { us.units }
         let skipped = match plan {
             Some(p) => p.skipped,
             None => map(),
@@ -1317,7 +1319,7 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, ne
         let ds = lower.declare(c.prelude, c.items, c.cx, c.state, true, false)
         let starts = diag.starts(f.files)
         let objs = builder.unit_objects(units, us.part, |u, roots| if skipped.contains(u) { None } else {
-            Some(unit_c(ds, f.files, starts, m.tests && u == "", u, roots, if backend == "native" { us.part } else { "" }))
+            Some(unit_c(ds, f.files, starts, m.tests && u == "", u, roots, if backend == "native" { (machine, us.part) } else { ("", "") }))
         }, |requests| part_c(ds, f.files, starts, requests), tmp)
         gitdeps.remove_all(fs, cx.place.locate(tmp))
         let t0 = phases.mark(cx.tm, "units", t0)
@@ -1966,13 +1968,17 @@ fn units_of(items: List[ast.Item], files: List[diag.Source], loaded: loader.Prog
         match i {
             IFn(d) => {
                 let u = unit_name(d.name)
-                let mut fs = own.get(u) ?? map()
-                fs[d.span.file] = true
-                own[u] = fs
+                if !own.contains(u) {
+                    own[u] = map()
+                }
+                own[u][d.span.file] = true
                 let sp = d.body.span
                 let whole = (d.span.lo, d.span.hi.max(sp.hi))
                 if d.generics.is_empty() {
-                    bodies[sp.file] = (bodies.get(sp.file) ?? []) + [(sp.lo, sp.hi)]
+                    if !bodies.contains(sp.file) {
+                        bodies[sp.file] = []
+                    }
+                    bodies[sp.file].push((sp.lo, sp.hi))
                 } else {
                     generic[d.span.file] = (generic.get(d.span.file) ?? []) + [whole]
                 }
@@ -2355,6 +2361,17 @@ fn keep_checked(fs: Fs, n: native.Setting, p: Plan, us: Units, f: Front, used: L
     let _ = fs.write(n.in_fs(r), lines.join("\n") + "\n")
 }
 
+// The machine a build is for, as the debug backend names it (`uname
+// -sm`'s words), or "" when it makes no code for it.
+fn native_for(on: Option[target.Target], exec: Exec, env: Env) -> Str {
+    match target.platform(on, exec, env) {
+        ("macos", "arm64") => "Darwin arm64",
+        ("linux", "arm64") => "Linux aarch64",
+        ("linux", "x86_64") => "Linux x86_64",
+        _ => "",
+    }
+}
+
 // The program's interface as the units see it, one digest per file: its
 // tokens, with the bodies of the functions without type parameters
 // (`bodies`, by file) left out. A comment or a blank line changes nothing,
@@ -2470,9 +2487,9 @@ fn file_digest(text: Str, bodies: List[(Int, Int)], placed: List[(Int, Int)], ge
 // the other units' functions it calls declared, repeated pure calls
 // reused within it and ownership placed by the plain convention (every
 // parameter owned: borrowing is not known across units).
-// `machine`: with the debug backend, the shared part's digest (units_of),
+// `machine`: with the debug backend, the machine and the shared part's digest (units_of),
 // which the thunks' names carry: their C depends on the program's types.
-fn unit_c(ds: lower.Decls, files: List[diag.Source], starts: List[List[Int]], tests: Bool, u: Str, roots: Option[List[Str]], machine: Str) -> native.UnitC {
+fn unit_c(ds: lower.Decls, files: List[diag.Source], starts: List[List[Int]], tests: Bool, u: Str, roots: Option[List[Str]], machine: (Str, Str)) -> native.UnitC {
     let (prog, ro, uses) = lower.lower_unit(ds, tests, Some(u), roots)
     let mut exported: Map[Str, Bool] = map()
     for f in uses.externs {
@@ -2483,7 +2500,7 @@ fn unit_c(ds: lower.Decls, files: List[diag.Source], starts: List[List[Int]], te
     }
     // sharing repeated calls makes the program faster, not the build: the
     // debug backend goes without
-    let prog = if machine == "" { pure.cse(prog, false) } else { prog }
+    let prog = if machine.0 == "" { pure.cse(prog, false) } else { prog }
     let prog = { prog with fns: prog.fns.map(own.function) }
     let mut calls: Map[Str, Bool] = map()
     for n in uses.calls {
@@ -2493,11 +2510,11 @@ fn unit_c(ds: lower.Decls, files: List[diag.Source], starts: List[List[Int]], te
     for r in uses.requests {
         requests[lower.encode_request(r)] = true
     }
-    if machine != "" {
+    if machine.0 != "" {
         // the debug backend writes what it can; the rest is C beside it:
         // thunks, named by their text, which any unit may share, and the
         // functions left to C whole
-        let m = mc.unit(ro, files, starts, prog.fns, exported, "_" + hash.md5_hex(("thunks\0" + machine).to_bytes()).slice(0, 8))
+        let m = mc.unit(ro, files, starts, prog.fns, exported, "_" + hash.md5_hex(("thunks\0" + machine.1).to_bytes()).slice(0, 8), machine.0)
         // a thunk that makes a closure with captures stays with the
         // closure's function, whose C defines the closure's environment
         let shared = |f: ir.Fn| f.fname.starts_with("wth_") && !makes_env(f.body)
@@ -2512,7 +2529,8 @@ fn unit_c(ds: lower.Decls, files: List[diag.Source], starts: List[List[Int]], te
         let alone = whole.is_empty() && prog.main == "" && prog.tests.is_empty() && prog.benches.is_empty()
         let side = if alone { "" } else { cgen.unit_program(ro, files, starts, { prog with fns: whole }, sources.runtime(), uses.externs + m.natives + thunks, beside) }
         let tc = || if thunks.is_empty() { "" } else { weak_thunks(cgen.unit_program(ro, files, starts, { prog with fns: thunks, main: "", tests: [], benches: [] }, sources.runtime(), uses.externs + m.natives + whole, beside)) }
-        return native.UnitC { c: side, calls: calls.keys().sort(), requests: requests.keys().sort(), obj: elf.write(elf.x86_64(), m.obj).to_str(), thunks: tc, thunk_names: thunks.map(|f| f.fname).sort() }
+        let written = if m.obj.apple { macho.write(m.obj) } else { elf.write(m.obj) }
+        return native.UnitC { c: side, calls: calls.keys().sort(), requests: requests.keys().sort(), obj: written.to_str(), thunks: tc, thunk_names: thunks.map(|f| f.fname).sort() }
     }
     native.UnitC { c: cgen.unit_program(ro, files, starts, prog, sources.runtime(), uses.externs, exported), calls: calls.keys().sort(), requests: requests.keys().sort(), obj: "", thunks: || "", thunk_names: [] }
 }

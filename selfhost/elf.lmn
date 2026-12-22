@@ -1,6 +1,7 @@
 // An object (selfhost/obj.lmn) as an ELF relocatable file for Linux, on
 // x86-64 or arm64, with an `.eh_frame` so a panic can unwind through the
 // debug backend's functions as it does through C's.
+use dwarf
 use obj
 
 pub fn x86_64() -> Int { 62 }
@@ -193,11 +194,21 @@ fn reloc_type(machine: Int, kind: Int) -> Int {
             1
         }
     } else {
-        // R_AARCH64_PREL32, R_AARCH64_CALL26, R_AARCH64_ABS64
+        // R_AARCH64_PREL32, R_AARCH64_CALL26, R_AARCH64_ADR_PREL_PG_HI21,
+        // R_AARCH64_ADD_ABS_LO12_NC, R_AARCH64_ADR_GOT_PAGE,
+        // R_AARCH64_LD64_GOT_LO12_NC, R_AARCH64_ABS64
         if kind == obj.pc32() {
             261
         } else if kind == obj.plt32() {
             283
+        } else if kind == obj.page() {
+            275
+        } else if kind == obj.page_off() {
+            277
+        } else if kind == obj.got_page() {
+            311
+        } else if kind == obj.got_off() {
+            312
         } else {
             257
         }
@@ -210,18 +221,19 @@ fn rela(mut b: Bytes, at: Int, sym: Int, typ: Int, addend: Int) {
     u64(mut b, addend)
 }
 
-// The ELF file of `o` for `machine`.
-pub fn write(machine: Int, o: obj.Obj) -> Bytes {
+// The ELF file of `o`.
+pub fn write(o: obj.Obj) -> Bytes {
+    let machine = if o.arm { aarch64() } else { x86_64() }
     let (eh, eh_places) = eh_frame(machine, o.codes, o.pers)
     // symbols: the null one, one per section that can be relocated
-    // against (.text, .rodata, .data, .gcc_except_table), then the
-    // locals, then the globals
+    // against (.text, .rodata, .data, .gcc_except_table, .debug_abbrev,
+    // .debug_line), then the locals, then the globals
     let mut strtab = bytes([0])
     let mut syms = bytes([])
     for _ in 0..<24 {
         syms.push(0)
     }
-    for s in [1, 2, 3, 12] {
+    for s in if o.debug.fns.is_empty() { [1, 2, 3, 12] } else { [1, 2, 3, 12, 13, 15] } {
         u32(mut syms, 0)
         u8(mut syms, 3)
         u8(mut syms, 0)
@@ -230,7 +242,7 @@ pub fn write(machine: Int, o: obj.Obj) -> Bytes {
         u64(mut syms, 0)
     }
     let mut index: List[Int] = o.syms.map(|_| 0)
-    let mut next = 5
+    let mut next = if o.debug.fns.is_empty() { 5 } else { 7 }
     let mut first_global = 0
     for pass in [false, true] {
         if pass {
@@ -269,10 +281,26 @@ pub fn write(machine: Int, o: obj.Obj) -> Bytes {
         // pcrel to a section's symbol + the offset there
         rela(mut reh, at, sect, reloc_type(machine, obj.pc32()), off)
     }
+    let d = dwarf.sections(o.debug, o.text.len(), o.arm)
+    // R_X86_64_64 and R_X86_64_32, R_AARCH64_ABS64 and R_AARCH64_ABS32
+    let (word, half) = if o.arm { (257, 258) } else { (1, 10) }
+    let mut rinfo = bytes([])
+    rela(mut rinfo, d.info_abbrev, 5, half, 0)
+    rela(mut rinfo, d.info_line, 6, half, 0)
+    for (at, code) in d.info_code {
+        rela(mut rinfo, at, 1, word, code)
+    }
+    let mut rline = bytes([])
+    for (at, code) in d.line_code {
+        rela(mut rline, at, 1, word, code)
+    }
     // the sections, in order; their indexes are fixed: 1 .text, 2 .rodata,
     // 3 .data, 4 .eh_frame, 5-7 the relocations, 8 .symtab, 9 .strtab,
-    // 10 .shstrtab, 11 .note.GNU-stack, 12 .gcc_except_table
-    let sections = [
+    // 10 .shstrtab, 11 .note.GNU-stack, 12 .gcc_except_table, and
+    // with debug information 13 .debug_abbrev, 14 .debug_info,
+    // 15 .debug_line, 16 and 17 their relocations
+    let debug = !o.debug.fns.is_empty()
+    let mut sections = [
         Section { name: ".text", kind: 1, flags: 6, data: o.text, link: 0, info: 0, align: 16, entsize: 0 },
         Section { name: ".rodata", kind: 1, flags: 2, data: o.rodata, link: 0, info: 0, align: 16, entsize: 0 },
         Section { name: ".data", kind: 1, flags: 3, data: o.data, link: 0, info: 0, align: 16, entsize: 0 },
@@ -286,6 +314,15 @@ pub fn write(machine: Int, o: obj.Obj) -> Bytes {
         Section { name: ".note.GNU-stack", kind: 1, flags: 0, data: bytes([]), link: 0, info: 0, align: 1, entsize: 0 },
         Section { name: ".gcc_except_table", kind: 1, flags: 2, data: o.except, link: 0, info: 0, align: 4, entsize: 0 },
     ]
+    if debug {
+        sections = sections + [
+            Section { name: ".debug_abbrev", kind: 1, flags: 0, data: d.abbrev, link: 0, info: 0, align: 1, entsize: 0 },
+            Section { name: ".debug_info", kind: 1, flags: 0, data: d.info, link: 0, info: 0, align: 1, entsize: 0 },
+            Section { name: ".debug_line", kind: 1, flags: 0, data: d.line, link: 0, info: 0, align: 1, entsize: 0 },
+            Section { name: ".rela.debug_info", kind: 4, flags: 64, data: rinfo, link: 8, info: 14, align: 8, entsize: 24 },
+            Section { name: ".rela.debug_line", kind: 4, flags: 64, data: rline, link: 8, info: 15, align: 8, entsize: 24 },
+        ]
+    }
     let mut shstr = bytes([0])
     let mut names: List[Int] = []
     for s in sections {

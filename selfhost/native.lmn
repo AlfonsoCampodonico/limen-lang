@@ -94,6 +94,18 @@ fn link_end(self: Setting, dev: Bool) -> List[Str] {
     }
 }
 
+// A linker faster than the usual one of binutils, for a development build
+// on Linux, where linking is a good part of the time after an edit: the
+// first of these on the PATH. Not for a C compiler we know nothing of, and
+// not on macOS, whose own linker is fast and the only one that signs.
+fn fast_linker(self: Setting, fs: Fs) -> Option[Str] {
+    if self.target.is_some() || !["", "cc", "gcc", "clang"].contains(self.var("CC")) || !fs.exists(self.in_fs("/proc/self")) {
+        return None
+    }
+    let dirs = self.var("PATH").split(":").filter(|d| d != "")
+    ["mold", "lld", "gold"].find(|l| dirs.any(|d| fs.exists(self.in_fs(paths.concat(d, "ld." + l)))))
+}
+
 // The OpenSSL a build for a target downloads: None when LIMEN_TARGET_LIBS
 // has one, or LIMEN_TARGET_CC names the compiler, which may find its own.
 fn own_openssl(self: Setting, fs: Fs) -> Option[fetched.Library] {
@@ -205,7 +217,7 @@ pub fn ui_flags(self: Builder) -> Result[List[Str], Str] {
     if n.target.is_some() {
         return Err("limen: a program that uses `ui` is built on the platform it is for: --target has no AppKit or GTK 4 to link\n")
     }
-    let mac = host(exec).starts_with("Darwin")
+    let mac = target.uname(exec)[0] == "Darwin"
     let ask = |what: Str| match exec.run("pkg-config", [what, "gtk4"]) {
         Ok(r) if r.code == 0 => Some(words(r.stdout)),
         _ => None,
@@ -2009,7 +2021,14 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
 // dsymutil runs only when `dsym`.
 pub fn link_units(self: Builder, objs: List[Str], tls_libs: List[Str], libs: List[Str], exe: Str, dsym: Bool) -> Result[(), Str] {
     let n = self.setting
-    n.run_cc(self.exec, n.compiler() + self.opt() + ["-o", exe] + objs + tls_libs + self.link_flags(libs)? + n.link_end(self.dev))?
+    let flags = self.link_flags(libs)?
+    let link = |more: List[Str]| n.run_cc(self.exec, n.compiler() + self.opt() + more + ["-o", exe] + objs + tls_libs + flags + n.link_end(self.dev))
+    // a linker the C compiler does not know, or that can't link this,
+    // leaves it to the usual one
+    match n.fast_linker(self.fs) {
+        Some(l) if self.dev && link(["-fuse-ld=" + l]).is_ok() => {},
+        _ => link([])?,
+    }
     if dsym {
         let _ = self.exec.run("/usr/bin/dsymutil", [exe])
     }
@@ -2374,14 +2393,5 @@ fn prune_runs(self: Setting, fs: Fs, dir: Str) {
         if time(name) < recent {
             gitdeps.remove_all(fs, paths.concat(at, name))
         }
-    }
-}
-
-// The machine the build runs on, as `uname -sm` names it ("Linux x86_64"),
-// or "" when uname fails.
-pub fn host(exec: Exec) -> Str {
-    match exec.run("uname", ["-sm"]) {
-        Ok(r) if r.code == 0 => r.stdout.trim(),
-        _ => "",
     }
 }

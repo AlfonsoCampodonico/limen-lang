@@ -869,14 +869,20 @@ Done:
   longer retains and releases it, in release builds and so in the
   compiler itself. With `LIMEN_BACKEND=native` the program above builds
   clean in about 1.65 s, and an edit in about 0.44 s.
+- The debug backend makes arm64 code too, for Linux (ELF) and macOS
+  (Mach-O), and writes debug information (DWARF 4): files, lines and
+  variables, structs, enums, lists and strings included.
+- An edit takes about 0.32 s with it. A development link on Linux uses
+  mold, lld or gold when one is on the PATH; an enum of 128 bytes or more
+  without type parameters is a pointer to a counted object, so the
+  compiler's lists of declarations copy cheaply; and a loop over a local
+  list reads its items in place.
 
 Next, in order:
 
-- Finish the debug backend: DWARF line tables, so debuggers and crash
-  traces show Limen files and lines, as the `#line` directives do;
-  closures without the C fallback, which made an edit to the compiler
-  itself slower than through C when it was measured; then on by default on Linux x86-64; then arm64, ELF and
-  Mach-O.
+- The debug backend on by default for development builds, on Linux and
+  macOS; closures without the C fallback, which made an edit to the
+  compiler itself slower than through C when it was measured.
 - Keep the declarations' check between builds, and load modules from a
   cache of their own.
 - Cache the standard library's pieces across programs. A program that
