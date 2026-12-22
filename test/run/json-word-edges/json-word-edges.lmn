@@ -1,0 +1,84 @@
+// json reads and writes text 8 bytes at a time and has a short way for the
+// common numbers, small strings and repeated keys: each against the plain way.
+use json
+
+// `s` as JSON, one character at a time.
+fn plain(s: Str) -> Str {
+    let mut out = "\""
+    for c in s.chars() {
+        out = out + (if c == "\"" || c == "\\" { "\\" + c } else if c == "\n" { "\\n" } else if c == "\u{1}" { "\\u0001" } else { c })
+    }
+    out + "\""
+}
+
+fn strings() -> Int {
+    let mut wrong = 0
+    // every length around one and two words, with each kind of character at
+    // each place
+    for n in 0..<19 {
+        for at in 0..<n + 1 {
+            for c in ["", "é", "日", "😀", "\"", "\\", "\n", "\u{1}", "\u{7f}"] {
+                let s = "abcdefghijklmnopqrstu".slice(0, at) + c + "ABCDEFGHIJKLMNOPQRSTU".slice(at, n)
+                let text = plain(s)
+                let list = json.Arr([json.Str(s), json.Obj([json.field(s, json.Str(s))])])
+                if json.quote(s) != text || json.stringify(list) != "[{text},\{{text}:{text}}]" {
+                    wrong = wrong + 1
+                }
+                if json.parse(text) != Ok(json.Str(s)) || json.parse("[{text},\{{text}:{text}}]") != Ok(list) {
+                    wrong = wrong + 1
+                }
+            }
+        }
+    }
+    wrong
+}
+
+fn nested() -> Int {
+    let mut wrong = 0
+    for n in [1, 2, 22, 23, 24, 25, 26, 27, 60, 512] {
+        let mut open = ""
+        let mut close = ""
+        for i in 0..<n {
+            open = open + (if i % 2 == 0 { "[1," } else { "\{\"a\":\"é\",\"b\":" })
+            close = (if i % 2 == 0 { ",[]]" } else { ",\"c\":\{}}" }) + close
+        }
+        let text = open + "null" + close
+        // one more level inside is too deep for 512
+        match json.parse(text) {
+            Ok(v) => if json.stringify(v) != text { wrong = wrong + 1 },
+            Err(_) => if n < 512 { wrong = wrong + 1 },
+        }
+    }
+    wrong
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print("strings wrong: {strings()}")
+    out.print("nested wrong: {nested()}")
+    // the same keys in many objects, some with a repeated one or an escape
+    let mut rows: List[Str] = []
+    for i in 0..<100 {
+        rows.push("\{\"id\":{i},\"name\":\"n{i}\",\"a-longer-key\":true,\"\\u0069\":{i % 7}}")
+    }
+    let text = "[" + rows.join(",") + "]"
+    match json.parse(text) {
+        Ok(v) => {
+            let last = v.at(99) ?? json.Null
+            out.print("{json.stringify(last)} {json.stringify(v) == text.replace("\\u0069", "i")}")
+        },
+        Err(e) => out.print(e),
+    }
+    rows.push("\{\"id\":1,\"name\":2,\"\\u0069d\":3}")
+    out.print("{json.parse("[" + rows.join(",") + "]")}".slice(0, 60))
+    let mut many: List[Str] = []
+    for i in 0..<200 {
+        many.push("\"k{i}\":{i}")
+    }
+    out.print("{json.parse("\{" + many.join(",") + "}").is_ok()}")
+    many.push("\"k77\":0")
+    out.print("{json.parse("\{" + many.join(",") + "}")}")
+    for n in ["0", "-0", "0.1", "-0.001", "0.0009", "1.5", "123456.789", "99999999.999999", "100000000.5", "0.30000000000000004", "123456789012345.6", "1234567890123456.7", "1e22", "1e23", "1.7976931348623157e308", "5e-324", "9223372036854775807", "9223372036854775808", "-9223372036854775808", "0.000001", "1.0", "2.50", "1e400"] {
+        out.print("{n} {match json.parse(n) { Ok(v) => json.stringify(v), Err(e) => e }}")
+    }
+}

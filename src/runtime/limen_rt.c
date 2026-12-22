@@ -11,11 +11,14 @@
    malloc and free than on anything else. A block's class is its size in
    steps of 16 bytes, the header included, or 0 when it is too large to
    keep. Each is an ordinary malloc block, so it does not matter which
-   thread frees it, and what a thread keeps is bounded (W_POOL_KEEP bytes of
-   each class) and given back when the thread ends. The sanitizers see every
+   thread frees it, and what a thread keeps is bounded (W_POOL_KEEP bytes in
+   all, and one block of each class past that) and given back when the
+   thread ends. The bound is a few MB so that dropping a tree of thousands
+   of values and building the next one, as a program reading one JSON
+   document after another does, needs no malloc. The sanitizers see every
    allocation: with them nothing is kept. */
 #define W_POOL_CLASSES 32
-#define W_POOL_KEEP 65536
+#define W_POOL_KEEP (4 << 20)
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
 #define W_POOL_ON 0
 #elif defined(__has_feature)
@@ -76,7 +79,7 @@ typedef struct WStacks {
   WShareItem *sh; WEqItem *eq; WShowItem *show, *show_tmp; char *text; WCmpItem *cmp; WHashItem *hash;
   int64_t sh_cap, eq_cap, show_cap, show_tmp_cap, text_cap, cmp_cap, hash_cap;
   char *buf_spare; int64_t buf_spare_cap;   /* a WBuf's block, kept for the next buf_init */
-  WHdr *pool[W_POOL_CLASSES + 1]; int32_t pool_n[W_POOL_CLASSES + 1];   /* freed blocks, see w_alloc_k */
+  WHdr *pool[W_POOL_CLASSES + 1]; int64_t pool_n;   /* freed blocks, see w_alloc_k, and how many steps of 16 bytes they are */
   WHdr *rel_queue; int rel_busy;            /* w_release's */
   WWorker *self;                            /* w_self_tls, for w_alloc_k: one thread-local read, not two */
   struct WArena *arena;                     /* the one the running task has open: set on every switch */
@@ -305,7 +308,7 @@ W_TLS_FN void *w_alloc_k(size_t n, int kind) {
   if (c && s->arena) { h = w_arena_block(s->arena, c); c = -c; }
   else
 #endif
-  if (c && (h = s->pool[c])) { s->pool[c] = h->next; s->pool_n[c]--; }
+  if (c && (h = s->pool[c])) { s->pool[c] = h->next; s->pool_n -= (int64_t)c; }
   else {
     h = (WHdr *)malloc(c ? c * 16 : size);
     if (!h) w_oom();
@@ -328,7 +331,7 @@ static inline void w_free_block(WStacks *s, WHdr *h) {
 #if W_ARENA_ON
   if (c < 0) { w_arena_free(s, h); return; }
 #endif
-  if (c && s->pool_n[c] < W_POOL_KEEP / 16 / c) { h->next = s->pool[c]; s->pool[c] = h; s->pool_n[c]++; }
+  if (c && (s->pool_n < W_POOL_KEEP / 16 || !s->pool[c])) { h->next = s->pool[c]; s->pool[c] = h; s->pool_n += c; }
   else free(h);
 }
 static inline void w_free_buf(WStacks *s, void *p) { if (p) w_free_block(s, (WHdr *)p - 1); }
@@ -1020,14 +1023,6 @@ W_RT void Bytes_reserve(WStr **p, int64_t n, const char *where) {
   if (n > INT64_MAX - (*p)->len) w_oom();
   Bytes_own(p, (*p)->len + n);
 }
-W_RT int64_t Bytes_at(WStr *s, int64_t i, const char *where) {
-  if (i < 0 || i >= s->len) {
-    char m[LC_MSG_MAX];
-    lc_msg_bytes_index(m, sizeof m, i, s->len);
-    w_panic_c(m, where);
-  }
-  return (int64_t)(unsigned char)s->data[i];
-}
 /* The characters (UTF-8 code points) of a string, each as a string. */
 W_RT L_Str *Str_chars(WStr *s) {
   L_Str *out = L_Str_new(s->len);
@@ -1116,6 +1111,7 @@ W_RT bool w_list_contains(void *l, void *x, int64_t kind) {
   return kind ? L_Str_contains((L_Str *)l, *(WStr **)x) : L_Int_contains((L_Int *)l, *(int64_t *)x);
 }
 W_RT void w_bytes_push(WStr **p, int64_t v, const char *where) { Bytes_push(p, v, where); }
+W_RT int64_t w_bytes_at(WStr *s, int64_t i, const char *where) { return Bytes_at(s, i, where); }
 W_RT void w_bytes_set(WStr **p, int64_t i, int64_t v, const char *where) { Bytes_set(p, i, v, where); }
 W_RT void w_list_truncate(void **p, int64_t n, const char *where, const WElem *e) {
   WListAny *l = (WListAny *)*p;
