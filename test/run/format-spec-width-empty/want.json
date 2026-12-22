@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "format-spec-width-empty.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0150",
+  "says": "the width in `>{}` is empty"
+}

@@ -2550,22 +2550,25 @@ fn is_template_lit(st: env.State, lit: ast.Expr) -> Bool {
     }
 }
 
-// `{v:spec}` (fmtspec.lmn), as the parser writes it: `v.fmt$("spec")`.
+// `{v:spec}` (fmtspec.lmn), as the parser writes it:
+// `v.fmt$("spec")`, with the code of the spec's width and precision, those
+// it has, as more arguments.
 fn is_spec(st: env.State, x: ast.Expr) -> Bool {
     match env.form(st.rewrites, x) {
-        EMethod(_, "fmt$", _, [_]) => true,
+        EMethod(_, "fmt$", _, _) => true,
         _ => false,
     }
 }
 
 // `{v:spec}`: `v` is checked, the spec checked against its type, and `x`
 // becomes the call that formats it, `$fmt_pad(text, ...)`, whose text is
-// `$fmt_radix(n, ...)` for an integer kind, `$fmt_float(x, ...)` for a
-// precision or `%`, and else `"{v}"`.
+// `$fmt_radix(n, ...)` for an integer kind, `$fmt_sci(x, ...)` for `e` or
+// `E`, `$fmt_float(x, ...)` for a precision or `%`, and else `"{v}"`. The
+// value is computed first, then the width's code, then the precision's.
 fn check_spec(mut st: env.State, cx: env.Cx, fx: env.Fx, x: ast.Expr) {
-    let (v, ssp, spec) = match env.form(st.rewrites, x) {
-        EMethod(v, _, ssp, [a]) => match a.desc {
-            EStr([SPLit(spec)]) => (v, ssp, spec),
+    let (v, ssp, spec, codes) = match env.form(st.rewrites, x) {
+        EMethod(v, _, ssp, [a, ..codes]) => match a.desc {
+            EStr([SPLit(spec)]) => (v, ssp, spec, codes),
             _ => {
                 return
             },
@@ -2589,6 +2592,9 @@ fn check_spec(mut st: env.State, cx: env.Cx, fx: env.Fx, x: ast.Expr) {
             st.set_type(x, TStr)
             return
         },
+    }
+    for code in codes {
+        expect(mut st, cx, fx, code, TInt)
     }
     let lit = |mut st: env.State, d: ast.ExprDesc, ty: types.Ty| {
         let n = st.node(d, ssp)
@@ -2624,9 +2630,35 @@ fn check_spec(mut st: env.State, cx: env.Cx, fx: env.Fx, x: ast.Expr) {
             st.report(diag.error("E0150", ssp, "{lead}format spec `{spec}` needs {what}, but this value is `{st.show(t)}`").note(fmtspec.forms()))
         },
         (_, None) => {
-            let text = if sp.kind == "%" || sp.prec.is_some() {
-                let a = conv(mut st, TFloat, "to_float")
-                let p = lit(mut st, EInt(sp.prec ?? 0), TInt)
+            // with two pieces of code the calls nest the wrong way round
+            // (the precision's inside the width's), so the value and the
+            // width are named first, to run in the order they are written
+            let named = codes.len() == 2
+            let name = |mut st: env.State, n: Str, ty: types.Ty| {
+                let x = st.node(EVar(n), ssp)
+                st.set_type(x, ty)
+                x
+            }
+            let width = match sp.width_code {
+                Some(_) => if named { name(mut st, "$w", TInt) } else { codes[0] },
+                None => lit(mut st, EInt(sp.width), TInt),
+            }
+            let prec = |mut st: env.State| match sp.prec_code {
+                Some(_) => codes[codes.len() - 1],
+                None => lit(mut st, EInt(sp.prec ?? 0), TInt),
+            }
+            let float = |mut st: env.State| if named { name(mut st, "$v", TFloat) } else { conv(mut st, TFloat, "to_float") }
+            let text = if fmtspec.is_sci(sp.kind) {
+                let a = float(mut st)
+                let p = prec(mut st)
+                // without a precision, the digits the value prints with
+                let digits = if fmtspec.has_prec(sp) { 0 } else if rt == TFloat32 { 6 } else { 15 }
+                let d = lit(mut st, EInt(digits), TInt)
+                let k = lit(mut st, EStr([SPLit(sp.kind)]), TStr)
+                call(mut st, "$fmt_sci", [a, p, d, k])
+            } else if sp.kind == "%" || fmtspec.has_prec(sp) {
+                let a = float(mut st)
+                let p = prec(mut st)
                 let pc = lit(mut st, EBool(sp.kind == "%"), TBool)
                 call(mut st, "$fmt_float", [a, p, pc])
             } else if sp.kind != "" {
@@ -2645,7 +2677,7 @@ fn check_spec(mut st: env.State, cx: env.Cx, fx: env.Fx, x: ast.Expr) {
                 }
                 lit(mut st, EStr([SPExpr(v)]), TStr)
             }
-            let every = if sp.kind == "" || sp.kind == "%" { 3 } else { 4 }
+            let every = if fmtspec.is_radix(sp.kind) { 4 } else { 3 }
             let args = [
                 text,
                 lit(mut st, EBool(cls != Textual), TBool),
@@ -2655,10 +2687,18 @@ fn check_spec(mut st: env.State, cx: env.Cx, fx: env.Fx, x: ast.Expr) {
                 lit(mut st, EBool(sp.zero), TBool),
                 lit(mut st, EStr([SPLit(sp.fill)]), TStr),
                 lit(mut st, EStr([SPLit(sp.align)]), TStr),
-                lit(mut st, EInt(sp.width), TInt),
+                width,
             ]
             let c = call(mut st, "$fmt_pad", args)
-            st.rewrite(x, env.form(st.rewrites, c))
+            if named {
+                // a precision needs a float, so the value is one
+                let value = conv(mut st, TFloat, "to_float")
+                let bind_v = ast.Stmt { desc: SLet(false, "$v", v.span, None, value), span: ssp }
+                let bind_w = ast.Stmt { desc: SLet(false, "$w", codes[0].span, None, codes[0]), span: ssp }
+                st.rewrite(x, EBlock(ast.Block { stmts: [bind_v, bind_w], tail: Some(c), span: ssp }))
+            } else {
+                st.rewrite(x, env.form(st.rewrites, c))
+            }
         },
     }
     st.set_type(x, TStr)

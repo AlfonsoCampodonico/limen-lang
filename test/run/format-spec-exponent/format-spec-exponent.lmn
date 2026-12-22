@@ -1,0 +1,12 @@
+fn main(root: Root) {
+    let out = root.stdout
+    let x = 12345.678
+    let f: Float32 = 0.1
+    let zero = 0.0
+    out.print("[{x:.3e}] [{x:e}] [{x:E}] [{x:.0e}] [{-x:12.2e}] [{x:012.2e}] [{x:+.1E}] [{x:<12.1e}]")
+    out.print("[{1.0:e}] [{0.0:e}] [{-0.0:.2e}] [{f:e}] [{f:.10e}] [{1.0 / 3.0:e}]")
+    // ties go to even, as `to_fixed` rounds, and nines carry
+    out.print("[{2.5:.0e}] [{3.5:.0e}] [{0.125:.1e}] [{9.996:.2e}] [{999999.0:.3e}] [{2.5000001:.0e}]")
+    out.print("[{6.02214076e23:.4e}] [{1.7976931348623157e308:.16e}] [{5e-324:.5e}] [{1e-300:e}] [{0.1:.30e}]")
+    out.print("[{1.0 / zero:e}] [{-1.0 / zero:.2e}] [{zero / zero:E}]")
+}

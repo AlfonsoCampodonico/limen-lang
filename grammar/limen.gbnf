@@ -266,7 +266,10 @@ ucode5  ::= [1-9a-fA-F] hex hex hex hex | "0" ucode4
 ucode6  ::= "10" hex hex hex hex | "0" ucode5
 interp  ::= "{" ws expr ws (":" fspec)? "}"
 # a format spec, `[[fill]align][+][0][width][,|_][.precision][kind]`:
-# `{total:.2}`, `{n:>8}`, `{id:08x}`, `{t:*^9}`
-fspec   ::= ([^}\n]? [<>^])? "+"? "0"? [0-9]* [,_]? ("." [0-9]+)? [xXob%]?
+# `{total:.2}`, `{n:>8}`, `{id:08x}`, `{t:*^9}`, `{x:.3e}`; a width or a
+# precision may be code in braces, `{name:<{w}}`
+fspec   ::= ([^{}\n]? [<>^])? "+"? "0"? ([0-9]* | fcode) ([,_]? fprec? [xXob%]? | fprec? [eE])
+fprec   ::= "." ([0-9]+ | fcode)
+fcode   ::= "{" ws expr ws "}"
 # a tagged string, a name right before a string: `sql"SELECT * FROM t WHERE id = {id}"`
 tagged  ::= ident string

@@ -1,13 +1,15 @@
-// Format specs in interpolation: the `.2` of `"{total:.2}"`, as
-// src/fmtspec.ml has them.
+// Format specs in interpolation: the `.2` of `"{total:.2}"`.
 //
 //     spec  = [[fill] align] ["+"] ["0"] [width] ["," | "_"] ["." precision] [kind]
-//     align = "<" | ">" | "^"        kind = "x" | "X" | "o" | "b" | "%"
+//     align = "<" | ">" | "^"        kind = "x" | "X" | "o" | "b" | "e" | "E" | "%"
+//
+// The width and the precision are digits, or an `Int`'s code in braces:
+// `{name:<{w}}`, `{x:.{places}}`.
 //
 // The parser splits the spec off the code (`split`) and refuses one that
 // does not parse (`parse`, E0150); the checker checks it against the
 // value's type (`refusal`) and writes calls of the built-in functions
-// `$fmt_pad`, `$fmt_radix` and `$fmt_float` (src/std/methods.lmn).
+// `$fmt_pad`, `$fmt_radix`, `$fmt_float` and `$fmt_sci` (src/std/methods.lmn).
 use lexer
 
 pub struct Spec {
@@ -18,11 +20,26 @@ pub struct Spec {
     pub plus: Bool,
     pub zero: Bool,
     pub width: Int,
+    // the width's code, when it is one in braces (`width` is then 0)
+    pub width_code: Option[Code],
     // "", "," or "_"
     pub sep: Str,
+    // None too when the precision is code, `prec_code`
     pub prec: Option[Int],
-    // "", "x", "X", "o", "b" or "%"
+    pub prec_code: Option[Code],
+    // "", "x", "X", "o", "b", "e", "E" or "%"
     pub kind: Str,
+}
+
+// The code of a width or a precision, and its offset in the spec.
+pub struct Code {
+    pub text: Str,
+    pub at: Int,
+}
+
+// Whether the spec gives a precision, as a number or as code.
+pub fn has_prec(sp: Spec) -> Bool {
+    sp.prec.is_some() || sp.prec_code.is_some()
 }
 
 // Where the spec starts in an interpolation's code: just after its first
@@ -64,7 +81,7 @@ pub fn split(code: Str) -> Option[(Str, Str, Int)] {
 }
 
 pub fn forms() -> Str {
-    "a spec is `[[fill]align][+][0][width][,|_][.precision][kind]`: align `<`, `>` or `^`, kind `x`, `X`, `o`, `b` or `%`, as in `\{total:.2}`, `\{n:>8}`, `\{id:08x}`, `\{n:,}`, `\{ratio:.1%}`"
+    "a spec is `[[fill]align][+][0][width][,|_][.precision][kind]`: align `<`, `>` or `^`, kind `x`, `X`, `o`, `b`, `e`, `E` or `%`, as in `\{total:.2}`, `\{n:>8}`, `\{id:08x}`, `\{n:,}`, `\{ratio:.1%}`, `\{x:.3e}`; a width or precision can be code in braces, `\{name:<\{w}}`"
 }
 
 // The length in bytes of the UTF-8 code point starting with byte `c`.
@@ -74,6 +91,28 @@ fn cp_len(c: Int) -> Int {
 
 fn is_align(c: Int) -> Bool {
     c == 60 || c == 62 || c == 94
+}
+
+// The number at byte `i` of a spec, a width or a precision: its digits, or
+// its code when it is in braces, and the index after it.
+fn number(s: Str, bs: List[Int], i: Int) -> (Str, Option[Code], Int) {
+    if i < bs.len() && bs[i] == 123 {
+        if let Some(j) = lexer.skip_braces(bs, i + 1) {
+            return ("", Some(Code { text: s.slice(i + 1, j - 1), at: i + 1 }), j)
+        }
+    }
+    let mut j = i
+    while j < bs.len() && bs[j] >= 48 && bs[j] <= 57 {
+        j = j + 1
+    }
+    (s.slice(i, j), None, j)
+}
+
+fn is_empty_code(c: Option[Code]) -> Bool {
+    match c {
+        Some(c) => c.text.trim() == "",
+        None => false,
+    }
 }
 
 pub fn parse(s: Str) -> Result[Spec, Str] {
@@ -86,7 +125,7 @@ pub fn parse(s: Str) -> Result[Spec, Str] {
     let mut align = ""
     let mut i = 0
     let k = cp_len(bs[0]).min(n)
-    if k < n && is_align(bs[k]) {
+    if k < n && bs[0] != 123 && is_align(bs[k]) {
         fill = s.slice(0, k)
         align = s.slice(k, k + 1)
         i = k + 1
@@ -102,29 +141,18 @@ pub fn parse(s: Str) -> Result[Spec, Str] {
     if zero {
         i = i + 1
     }
-    let wlo = i
-    while i < n && bs[i] >= 48 && bs[i] <= 57 {
-        i = i + 1
-    }
-    let width = s.slice(wlo, i)
+    let (width, width_code, after_width) = number(s, bs, i)
+    i = after_width
     let mut sep = ""
     if i < n && (bs[i] == 44 || bs[i] == 95) {
         sep = s.slice(i, i + 1)
         i = i + 1
     }
     let dot = i < n && bs[i] == 46
-    if dot {
-        i = i + 1
-    }
-    let plo = i
-    if dot {
-        while i < n && bs[i] >= 48 && bs[i] <= 57 {
-            i = i + 1
-        }
-    }
-    let prec = s.slice(plo, i)
+    let (prec, prec_code, after_prec) = if dot { number(s, bs, i + 1) } else { ("", None, i) }
+    i = after_prec
     let mut kind = ""
-    if i < n && "xXob%".contains(s.slice(i, i + 1)) {
+    if i < n && "xXobeE%".contains(s.slice(i, i + 1)) {
         kind = s.slice(i, i + 1)
         i = i + 1
     }
@@ -137,21 +165,40 @@ pub fn parse(s: Str) -> Result[Spec, Str] {
     if width.len() > 4 {
         return Err("the width in `{s}` is over 9999")
     }
-    if dot && prec == "" {
+    if is_empty_code(width_code) {
+        return Err("the width in `{s}` is empty")
+    }
+    if is_empty_code(prec_code) {
+        return Err("the precision in `{s}` is empty")
+    }
+    if dot && prec == "" && prec_code.is_none() {
         return Err("`.` in `{s}` is not followed by a precision")
     }
     if dot && (prec.len() > 2 || (prec.parse_int() ?? 0) > 30) {
         return Err("the precision in `{s}` is over 30")
     }
-    if dot && kind != "" && kind != "%" {
+    if sep != "" && is_sci(kind) {
+        return Err("`{s}` groups digits with `{sep}`, but `{kind}` writes one digit before the point")
+    }
+    if dot && is_radix(kind) {
         return Err("`{s}` gives a precision to an integer kind")
     }
-    if sep == "," && kind != "" && kind != "%" {
+    if sep == "," && is_radix(kind) {
         let base = if kind == "b" { "2" } else if kind == "o" { "8" } else { "16" }
         return Err("`{s}` groups digits of base {base} with `,`; use `_`, which groups them by four")
     }
-    let p = if dot { Some(prec.parse_int() ?? 0) } else { None }
-    Ok(Spec { fill, align, plus, zero, width: width.parse_int() ?? 0, sep, prec: p, kind })
+    let p = if dot && prec_code.is_none() { Some(prec.parse_int() ?? 0) } else { None }
+    Ok(Spec { fill, align, plus, zero, width: width.parse_int() ?? 0, width_code, sep, prec: p, prec_code, kind })
+}
+
+// The kinds that write an integer.
+pub fn is_radix(kind: Str) -> Bool {
+    kind != "" && "xXob".contains(kind)
+}
+
+// The kinds that write a float with an exponent.
+pub fn is_sci(kind: Str) -> Bool {
+    kind == "e" || kind == "E"
 }
 
 // The kinds of value a spec tells apart.
@@ -161,14 +208,19 @@ pub enum Number {
     Textual,
 }
 
+// The kinds that need a float.
+fn is_float(kind: Str) -> Bool {
+    kind == "%" || is_sci(kind)
+}
+
 // What the spec asks of a value of class `c`, if it cannot have it: the
 // words for the error.
 pub fn refusal(sp: Spec, c: Number) -> Option[Str] {
     let float = "a `Float` or a `Float32`"
     match c {
-        Whole => if sp.prec.is_some() || sp.kind == "%" { Some(float) } else { None },
-        Fractional => if sp.kind != "" && sp.kind != "%" { Some("an integer") } else { None },
-        Textual => if sp.kind == "%" || sp.prec.is_some() {
+        Whole => if has_prec(sp) || is_float(sp.kind) { Some(float) } else { None },
+        Fractional => if is_radix(sp.kind) { Some("an integer") } else { None },
+        Textual => if is_float(sp.kind) || has_prec(sp) {
             Some(float)
         } else if sp.kind != "" {
             Some("an integer")
@@ -184,11 +236,11 @@ pub fn refusal(sp: Spec, c: Number) -> Option[Str] {
 // message: `a precision`, `` `x` ``, `` `+` ``.
 pub fn part(sp: Spec, c: Number) -> Str {
     match c {
-        Whole => if sp.kind == "%" { "`%`" } else { "a precision" },
+        Whole => if is_float(sp.kind) { "`{sp.kind}`" } else { "a precision" },
         Fractional => "`{sp.kind}`",
-        Textual => if sp.kind == "%" {
-            "`%`"
-        } else if sp.prec.is_some() {
+        Textual => if is_float(sp.kind) {
+            "`{sp.kind}`"
+        } else if has_prec(sp) {
             "a precision"
         } else if sp.kind != "" {
             "`{sp.kind}`"

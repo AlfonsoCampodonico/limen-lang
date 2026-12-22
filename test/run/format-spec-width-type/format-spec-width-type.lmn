@@ -1,0 +1,4 @@
+fn main(root: Root) {
+    let w = "8"
+    root.stdout.print("{1:>{w}}")
+}
