@@ -111,9 +111,10 @@ jobs:
           python3 test/lsp_rename.py $L
 
       # limen build --target with Zig, which PyPI has as a wheel: the target
-      # case, and a sixth of the program tests built static (musl) and run
+      # case, and a sixth of the program tests built static (musl) for this
+      # machine and run
       - name: Cross builds
-        if: runner.os == 'Linux' && runner.arch == 'X64'
+        if: runner.os == 'Linux'
         timeout-minutes: 15
         run: |
           python3 -m venv "$RUNNER_TEMP/zig"
@@ -121,7 +122,7 @@ jobs:
           PATH=$(dirname "$(find "$RUNNER_TEMP/zig" -path '*/ziglang/zig' -type f)"):$PATH
           export PATH
           python3 test/run.py --limen _build/limen target
-          python3 test/run.py --limen _build/limen --dir test/run --target linux-x86_64 --no-eval --shard 1/6
+          python3 test/run.py --limen _build/limen --dir test/run --target linux-${{ runner.arch == 'ARM64' && 'arm64' || 'x86_64' }} --no-eval --shard 1/6
 
       # limen build --target wasi-wasm32: a library called from Node, a
       # command, and a fifth of the program tests run under wasmtime
