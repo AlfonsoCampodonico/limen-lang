@@ -42,11 +42,16 @@ pub fn tls() -> Str {
 // The std `ui` module's backends, compiled on their own for a program that
 // uses it (native.lmn, ui_flags).
 pub fn ui_mac() -> Str {
-    embed("../src/runtime/limen_ui_mac.m")
+    with_files(embed("../src/runtime/limen_ui_mac.m"))
 }
 
 pub fn ui_gtk() -> Str {
-    embed("../src/runtime/limen_ui_gtk.c")
+    with_files(embed("../src/runtime/limen_ui_gtk.c"))
+}
+
+// The part they share, in the place of the line that includes it.
+fn with_files(text: Str) -> Str {
+    text.replace("#include \"limen_ui_files.h\"\n", embed("../src/runtime/limen_ui_files.h"))
 }
 
 // The language specification, SPEC.md, for `limen_spec` and the

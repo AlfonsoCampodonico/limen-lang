@@ -1,7 +1,11 @@
 // A to-do list in a window of its own, kept in todo.json. The `ui` module
 // is experimental: on macOS the widgets are AppKit's, on Linux GTK's.
 //
-//   limen run examples/todo_app.lmn --grant ui=window --grant fs=.
+//   limen run examples/todo_app.lmn --grant ui=window --grant ui=files --grant fs=.
+//
+// The File menu adds a list from any text file and saves a copy anywhere,
+// though the program can reach neither: the user picks the file, and
+// `ui=files` lets it have that one.
 //
 // The list is a value, `view` says what the window shows for it and `step`
 // changes it: neither can touch the file or the window, so the tests at the
@@ -19,8 +23,10 @@ struct Todo {
     draft: Str,
     // 0 all, 1 to do, 2 done
     show: Int,
-    // what went wrong with the file
+    // what went wrong with a file
     trouble: Str,
+    // a file dialog is showing
+    asking: Bool,
 }
 
 enum Msg {
@@ -30,6 +36,11 @@ enum Msg {
     Delete(Int),
     Show(Int),
     ClearDone,
+    AddFrom,
+    SaveCopy,
+    // what came of asking
+    Added(Str),
+    NothingAdded(Str),
 }
 
 fn view(t: Todo) -> ui.Node[Msg] {
@@ -47,7 +58,9 @@ fn view(t: Todo) -> ui.Node[Msg] {
     let clear = ui.Button("Clear done", ClearDone)
     let none = left == t.items.len()
     let sweep = ui.Item("Clear Done", "shift+D", ClearDone)
+    let files = [ui.Item("Add From File...", "O", AddFrom), ui.Item("Save a Copy...", "shift+S", SaveCopy)]
     let menus = [
+        ui.Menu { title: "File", entries: if t.asking { files.map(|x| ui.Off(x)) } else { files } },
         ui.Menu { title: "View", entries: ["All", "To Do", "Done"].with_index().map(|x| ui.Tick(x.1, "{x.0 + 1}", t.show == x.0, Show(x.0))) },
         ui.Menu { title: "List", entries: [if none { ui.Off(sweep) } else { sweep }] },
     ]
@@ -79,7 +92,33 @@ fn step(mut t: Todo, m: Msg) {
         Delete(i) => { t.items = t.items.take(i) + t.items.skip(i + 1) },
         Show(i) => { t.show = i },
         ClearDone => { t.items = t.items.filter(|x| !x.done) },
+        AddFrom | SaveCopy => { t.asking = true },
+        Added(text) => {
+            t.items = t.items + from_text(text)
+            t.asking = false
+        },
+        NothingAdded(why) => {
+            t.trouble = why
+            t.asking = false
+        },
     }
+}
+
+// A line for each item, as Markdown writes a list with boxes to tick.
+fn to_text(items: List[Item]) -> Str {
+    items.map(|x| "- [{if x.done { "x" } else { " " }}] {x.text}\n").join("")
+}
+
+// That back, or any list with an item on each line.
+fn from_text(text: Str) -> List[Item] {
+    text.lines().map(|line| {
+        let mut s = line.trim()
+        if s.starts_with("- ") {
+            s = s.slice(2, s.len()).trim()
+        }
+        let boxed = s.starts_with("[ ]") || s.starts_with("[x]")
+        Item { text: if boxed { s.slice(3, s.len()).trim() } else { s }, done: s.starts_with("[x]") }
+    }).filter(|x| x.text != "")
 }
 
 fn load(fs: Fs, path: Str) -> Result[List[Item], IoError] {
@@ -95,25 +134,63 @@ fn save(fs: Fs, path: Str, items: List[Item]) -> Result[(), IoError] {
     fs.rename(path + ".new", path)
 }
 
+// The text of a file the user picks, added to the list.
+fn add_from(desk: Ui) -> Result[Msg, IoError] {
+    match ui.open_file(desk, "Add the items of a list", ["txt", "md"])? {
+        Some(f) => {
+            defer f.close()
+            f.read().map(|text| Added(text))
+        },
+        None => Ok(NothingAdded("")),
+    }
+}
+
+fn save_copy(desk: Ui, items: List[Item]) -> Result[Msg, IoError] {
+    if let Some(f) = ui.save_file(desk, "Save a copy of the list", "todo.md")? {
+        defer f.close()
+        f.write(to_text(items))?
+    }
+    Ok(NothingAdded(""))
+}
+
 fn main(root: Root) -> Result[(), IoError] {
     let (fs, path) = (root.fs, "todo.json")
-    let first = Todo { items: load(fs, path)?, draft: "", show: 0, trouble: "" }
+    let first = Todo { items: load(fs, path)?, draft: "", show: 0, trouble: "", asking: false }
     let inbox: Chan[Msg] = channel(0)
-    ui.run(root.ui, "To do", first, inbox, view, |mut t: Todo, m: Msg| {
-        let before = t.items
-        step(mut t, m)
-        if t.items != before {
-            t.trouble = match save(fs, path, t.items) {
-                Ok(_) => "",
-                Err(e) => "not saved: {e}",
+    // a dialog waits for the user, so a task asks and not the window's
+    let asks: Chan[(Msg, List[Item])] = channel(1)
+    let closed: Chan[()] = channel(0)
+    let end: Shared[Result[(), IoError]] = shared(Ok(()))
+    let _ = group g until closed.recv() {
+        g.go(|| {
+            while let Some((what, items)) = asks.recv() {
+                let done = if what == AddFrom { add_from(root.ui) } else { save_copy(root.ui, items) }
+                inbox.send(match done {
+                    Ok(m) => m,
+                    Err(e) => NothingAdded("{e}"),
+                })
             }
-        }
-    })?
-    Ok(())
+        })
+        end.set(ui.run(root.ui, "To do", first, inbox, view, |mut t: Todo, m: Msg| {
+            let before = t.items
+            step(mut t, m)
+            if m == AddFrom || m == SaveCopy {
+                asks.send((m, t.items))
+            }
+            if t.items != before {
+                t.trouble = match save(fs, path, t.items) {
+                    Ok(_) => "",
+                    Err(e) => "not saved: {e}",
+                }
+            }
+        }).map(|_| ()))
+        closed.close()
+    }
+    end.get()
 }
 
 fn start(items: List[Item]) -> ui.Trial[Todo, Msg] {
-    ui.start(Todo { items: items, draft: "", show: 0, trouble: "" }, view, step)
+    ui.start(Todo { items: items, draft: "", show: 0, trouble: "", asking: false }, view, step)
 }
 
 test "add, tick and clear" {
@@ -138,4 +215,21 @@ test "a filtered list deletes the right one" {
     assert(!t.shows("a"))
     assert(t.click("Delete"))
     assert_eq(t.state.items, [Item { text: "a", done: true }])
+}
+
+test "a copy reads back" {
+    let items = [Item { text: "a", done: true }, Item { text: "b", done: false }]
+    assert_eq(from_text(to_text(items)), items)
+    assert_eq(from_text("milk\n\n  - eggs\n").map(|x| x.text), ["milk", "eggs"])
+}
+
+test "one dialog at a time" {
+    let mut t = start([])
+    assert(t.menu("Add From File..."))
+    assert(!t.menu("Save a Copy..."))
+    t.tell(Added("- [x] a\n- [ ] b\n"))
+    assert(t.shows("1 to do"))
+    assert(t.menu("Save a Copy..."))
+    t.tell(NothingAdded("no room"))
+    assert(t.shows("no room"))
 }

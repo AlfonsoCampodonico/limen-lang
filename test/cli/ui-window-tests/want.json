@@ -34,7 +34,7 @@
       ],
       "exit": 0,
       "stdout_has": [
-        "2 tests, 0 failed"
+        "4 tests, 0 failed"
       ]
     },
     {
@@ -48,7 +48,7 @@
       ],
       "exit": 2,
       "stderr_has": [
-        "ui grant: write ui=window"
+        "ui grant: write ui=window or ui=files"
       ]
     }
   ]
