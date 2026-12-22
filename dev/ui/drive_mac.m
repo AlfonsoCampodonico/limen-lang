@@ -25,9 +25,10 @@ static void act(const char *c) {
   }
   switch (c[0]) {
     case 'c': case 'k': [(NSButton *)u.inner performClick:nil]; break;
-    case 't':
+    case 'x': case 't':
       if (!((NSTextField *)u.inner).currentEditor) [ui_window makeFirstResponder:u.inner];
       [(NSTextView *)((NSTextField *)u.inner).currentEditor insertText:text replacementRange:NSMakeRange(NSNotFound, 0)];
+      if (c[0] == 'x') act("e");
       break;
     case 'o': [(NSPopUpButton *)u.inner selectItemAtIndex:text.intValue]; [u act:u.inner]; break;
     case 'w': [(NSTableView *)u.inner selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)text.intValue] byExtendingSelection:NO]; break;
@@ -41,16 +42,34 @@ static void act(const char *c) {
     case 'q': [ui_window performClose:nil]; break;
   }
 }
+// one step after another, as in drive_gtk.c
+static char *left;
+static uint64_t acted;
+static long before;
+static BOOL waits;
+static void tick(void) {
+  if (!*left) return;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * (int64_t)NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ tick(); });
+  uint64_t since = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - acted;
+  char *op;
+  long ms = strtol(left, &op, 10);
+  if (since < (uint64_t)(ms - before) * NSEC_PER_MSEC || (waits && ui_acked <= acted && since < 5 * NSEC_PER_SEC)) return;
+  if (!ui_window || !ui_acked) return;
+  char *end = strchr(op, ';');
+  left = end ? end + 1 : op + strlen(op);
+  if (end) *end = 0;
+  before = ms;
+  waits = op[1] != 'p' && op[1] != 'q';
+  acted = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+  act(op + 1);
+}
 __attribute__((constructor)) static void drive(void) {
   char *s = getenv("UI_SCRIPT"), *shot_name = getenv("UI_SHOT"), f[4096];
   for (int i = 0; i < 8 && shot_name; i++) {
     snprintf(f, sizeof f, "%s-%d.png", shot_name, i);
     shots[i] = open(f, O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
   }
-  s = strdup(s ? s : "");
-  for (char *p = strtok(s, ";"); p; p = strtok(NULL, ";")) {
-    char *op;
-    long ms = strtol(p, &op, 10);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, ms * (int64_t)NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ act(op + 1); });
-  }
+  left = strdup(s ? s : "");
+  acted = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+  dispatch_async(dispatch_get_main_queue(), ^{ tick(); });
 }
