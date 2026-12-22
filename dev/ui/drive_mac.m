@@ -82,8 +82,19 @@ static void tick(void) {
 }
 // ---------- in the helper that shows file dialogs ----------
 static char *picks;
-static NSURL *picked;   // what an open panel says was picked: a program cannot select in one
+static NSURL *picked;   // what a panel says was picked: a program can select nothing in one, nor press its button
 static NSURL *said_url(id self, SEL op) { return picked; }
+// the panel is another process's: only cancel: ends it, so its end is made to say OK
+static void answers(Class c) {
+  Method m = class_getInstanceMethod(c, @selector(beginWithCompletionHandler:));
+  void (*was)(id, SEL, id) = (void (*)(id, SEL, id))method_getImplementation(m);
+  IMP now = imp_implementationWithBlock(^(id p, void (^then)(NSModalResponse)) {
+    was(p, @selector(beginWithCompletionHandler:), ^(NSModalResponse r) { then(picked ? NSModalResponseOK : r); });
+  });
+  if (!class_addMethod(c, @selector(beginWithCompletionHandler:), now, method_getTypeEncoding(m))) method_setImplementation(m, now);
+  m = class_getInstanceMethod(c, @selector(URL));
+  if (!class_addMethod(c, @selector(URL), (IMP)said_url, method_getTypeEncoding(m))) method_setImplementation(m, (IMP)said_url);
+}
 static void pick(void) {
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * (int64_t)NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ pick(); });
   static uint64_t seen;
@@ -98,23 +109,16 @@ static void pick(void) {
     NSString *path = @(picks);
     picks = end ? end + 1 : picks + strlen(picks);
     seen = 0;
-    if (!path.length) { [p cancel:nil]; return; }
-    picked = [NSURL fileURLWithPath:path];
-    if (![p isKindOfClass:NSOpenPanel.class]) {
-      p.directoryURL = picked.URLByDeletingLastPathComponent;
-      p.nameFieldStringValue = picked.lastPathComponent;
-      [p ok:nil];
-    } else {
-      method_setImplementation(class_getInstanceMethod(p.class, @selector(URL)), (IMP)said_url);
-      p.directoryURL = picked;
-      [p ok:nil];
-    }
+    picked = path.length ? [NSURL fileURLWithPath:path] : nil;
+    [p cancel:nil];
     return;
   }
 }
 __attribute__((constructor)) static void drive(int argc, char **argv) {
   if (argc > 0 && strcmp(argv[0], UI_FILES_NAME) == 0) {
     picks = strdup(getenv("UI_PICK") ?: "");
+    answers(NSOpenPanel.class);   // before the class it is one of
+    answers(NSSavePanel.class);
     dispatch_async(dispatch_get_main_queue(), ^{ pick(); });
     return;
   }

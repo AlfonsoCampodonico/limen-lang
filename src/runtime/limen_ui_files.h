@@ -309,6 +309,7 @@ int64_t limen_ui_file_read(int64_t id, char *to, int64_t n) {
 int64_t limen_ui_file_write(int64_t id, const char *from, int64_t n) {
   int fd = ui_files_fd(id);
   if (fd < 0) return -errno;
+  if ((fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY) { close(fd); return -EBADF; }   /* writing nothing too */
   int64_t at = 0;
   while (at < n) {
     ssize_t r = pwrite(fd, from + at, (size_t)(n - at < (1 << 30) ? n - at : (1 << 30)), (off_t)at);
