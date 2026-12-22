@@ -53,8 +53,8 @@ fn abbrevs() -> Bytes {
     // forms: addr 1, data2 5, data8 7, string 8, data1 11, udata 15,
     // ref4 19, sec_offset 23, exprloc 24, flag_present 25
     let kinds: List[(Int, Bool, List[(Int, Int)])] = [
-        // 1 compile unit: language, name, stmt_list, low_pc, high_pc
-        (17, true, [(19, 5), (3, 8), (16, 23), (17, 1), (18, 7)]),
+        // 1 compile unit: language, name, comp_dir, stmt_list, low_pc, high_pc
+        (17, true, [(19, 5), (3, 8), (27, 8), (16, 23), (17, 1), (18, 7)]),
         // 2 function: name, file, line, low_pc, high_pc, frame_base, external
         (46, true, [(3, 8), (58, 15), (59, 15), (17, 1), (18, 7), (64, 24), (63, 25)]),
         // 3 parameter, 4 local: name, type, location
@@ -72,6 +72,8 @@ fn abbrevs() -> Bytes {
         (4, true, [(11, 11), (73, 19)]),
         // 10 enumerator: name, value
         (40, false, [(3, 8), (28, 15)]),
+        // 11 function with a result: type, then as 2
+        (46, true, [(73, 19), (3, 8), (58, 15), (59, 15), (17, 1), (18, 7), (64, 24), (63, 25)]),
     ]
     let mut b = bytes([])
     for (i, (tag, children, attrs)) in kinds.with_index() {
@@ -177,6 +179,9 @@ pub fn sections(d: obj.Debug, len: Int, arm: Bool) -> Sections {
     b.push(1)
     u16(mut b, 12)
     text(mut b, d.files.get(0) ?? "limen")
+    // without it Apple's linker takes the object to have no debug
+    // information when the name is relative
+    text(mut b, d.dir)
     let info_line = b.len()
     u32(mut b, 0)
     info_code.push((b.len(), 0))
@@ -228,7 +233,14 @@ pub fn sections(d: obj.Debug, len: Int, arm: Bool) -> Sections {
         }
     }
     for f in d.fns {
-        b.push(2)
+        match f.ret {
+            Some(t) => {
+                b.push(11)
+                refs.push((b.len(), t))
+                u32(mut b, 0)
+            },
+            None => b.push(2),
+        }
         text(mut b, f.name)
         let r = f.rows.get(0) ?? obj.Row { at: 0, file: 1, line: 1 }
         elf.uleb(mut b, r.file)

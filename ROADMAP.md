@@ -884,11 +884,11 @@ Done:
   edit takes 0.31 s (Go: 1.9 to 2.5 s, and 0.27 to 0.35 s). The compiler's
   own development build went from 50 s to 7 s, and an edit to it from
   4.6 s to 0.95 s.
+- The debug backend is the default for development builds on Linux and
+  macOS; `LIMEN_BACKEND=c` goes back to C.
 
 Next, in order:
 
-- The debug backend on by default for development builds, on Linux and
-  macOS.
 - Keep the declarations' check between builds, and load modules from a
   cache of their own.
 - Cache the standard library's pieces across programs. A program that
