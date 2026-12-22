@@ -12,7 +12,7 @@ then harden it, then promise not to break it.
 This file is the plan. The design doc keeps the reasons and the history of
 what was done; its older lists of what was missing point here.
 
-Updated 2026-12-18, after 0.9.0.
+Updated 2026-12-22, after 0.9.5.
 
 ## 0.4: a server you can leave running (done, 0.4.0)
 
@@ -461,9 +461,9 @@ book and SPEC.md describe 1.0 exactly.
   commands and their `--json`, foreign blocks), what it does not (message
   wording, new warnings, the emitted C, performance, `limen eval`), its
   two exceptions (soundness and security fixes), how long a deprecation
-  lasts, and what an edition may and may not change. Both compilers read
+  lasts, and what an edition may and may not change. The compiler reads
   `edition = "2027"` in limen.toml, 1.0's and the default, a package's
-  own and a dependency's, and refuse a later one (E0327). A package's
+  own and a dependency's, and refuses a later one (E0327). A package's
   `limen = "1.2"` names the oldest release it builds with, and an older
   compiler refuses it (E0327); `limen --version` prints the release, which
   selfhost/release.lmn holds and release.sh checks against the tag. The
@@ -475,7 +475,7 @@ book and SPEC.md describe 1.0 exactly.
 The syntax and the meaning of types are fixed by the promise, so these are
 decided, and built, before it, though none breaks a program written today:
 
-- Range and refinement types (done for integers and `Str` lengths):
+- Range and refinement types (done):
   `type Port = Int where 1..=65535` is a type of its own, a literal is
   checked at compile time (E0140), any other value through
   `Port.from(n) -> Result[Port, Str]`, and `json`, `yaml` and `toml`
@@ -526,15 +526,14 @@ of it breaks code, so it can land in a 1.x.
   conversions only for JSON, YAML, TOML, protobuf and SQL rows; a type
   should be able to ask for the others the same way (`@derive(...)`:
   equality, hashing, ordering, printing, a default), and a library should be
-  able to add its own. Both compilers have to agree on what is
-  generated, so the generated code is shown by a command, not hidden.
+  able to add its own. The generated code is shown by a command, not hidden.
   Done in part: `@derive(eq, ord, hash, show, default)` on a struct or
   an enum. Equality, ordering, map keys and printing were already
   structural on every type, so `eq`, `ord` and `hash` write nothing: they
   are promises checked where the type is declared (E0132). `show` writes
   `to_str`, and `default` the value `default()` makes where the type is
-  expected (E0133). `limen derive FILE` prints what was written, the same
-  from both compilers. A library adds its own conversion without a
+  expected (E0133). `limen derive FILE` prints what was written. A library
+  adds its own conversion without a
   derive of its own: `@derive(shape)` writes the type's shape, a
   `shape.Of[T]` (its description, a function to a `shape.Value` and one
   back), `shape.of()` gives it where the type is expected, and the
@@ -554,7 +553,7 @@ of it breaks code, so it can land in a 1.x.
   fail stands in a condition, joined to others by `&&`, or in a `let` whose
   `else` must leave (E0216): `if let Some((_, dep)) = deps.find(...) { ... }`,
   `while let Some(job) = jobs.pop() { ... }`, `let [name, url] =
-  line.split(" ") else { return Err(...) }`. Both compilers keep them as
+  line.split(" ") else { return Err(...) }`. The compiler keeps them as
   written for `fmt` and the language server, and turn them into the
   `match` they stand for when the program loads, so nothing after the
   loader changed. `limen lint` reports a `match` one of them would say
@@ -583,18 +582,14 @@ of it breaks code, so it can land in a 1.x.
   withdraws a file's lints until it is saved again.
 - Incremental checking. `check`, `build` and the language server keep
   what they checked for each module, keyed by its source and the
-  interfaces of what it uses, and check again only what changed. It
-  matters most for the language server, which now runs the self-hosted
-  checker, about 4 times slower than the OCaml one was.
-  Done, the first step: with `LIMEN_PHASES=1` both compilers say how long
-  each phase of a command took (SPEC.md section 17); the times are not
-  written down here yet. Done, the second: a front-end stamp on disk
+  interfaces of what it uses, and check again only what changed.
+  Done, the first step: with `LIMEN_PHASES=1` the compiler says how long
+  each phase of a command took (SPEC.md section 17). Done, the second: a
+  front-end stamp on disk
   for the whole program (`selfhost/stamp.lmn`), on by default
   (`LIMEN_STAMP=off` turns it off), so that `check`, `build` and `run`
   on an unchanged program neither parse nor check it: an unchanged
-  rebuild of a 60,000-line program takes 0.01 s instead of 0.5 s. It is
-  only in the compiler written in Limen, a deliberate exception to
-  every change going into both compilers, beside `eval` and `lint`.
+  rebuild of a 60,000-line program takes 0.01 s instead of 0.5 s.
   `limen test` without `--bench` still runs in full. Done, the third:
   the language server checks each module's function bodies again only
   when the module's text or the program's declarations changed
@@ -609,8 +604,12 @@ of it breaks code, so it can land in a 1.x.
   half as long; what is left is loading (copying the cached parses and
   renaming), which a per-module cache in the loader would take next.
   Every program test also checks the program twice into one cache and
-  expects the same diagnostics both times. `check` and `build` keep the
-  whole-program stamp.
+  expects the same diagnostics both times. Done, the fourth: a
+  development build (`run`, `test`, `build --dev`) parses and checks only
+  the modules that changed, and keeps the rest from the build cache. A
+  one-line edit to a 200-module, 73,000-line program rebuilds in under
+  0.8 s on a 4-core Linux VM (Faster builds, below). `check` and a
+  release `build` keep the whole-program stamp.
 - Time and numbers. Time zones, read from the system's database (the
   sandbox already allows reading it), with local dates, offsets and
   formatting. A `Decimal` for money, and integers that do not overflow.
@@ -663,7 +662,7 @@ of it breaks code, so it can land in a 1.x.
   OpenTelemetry collector; and metrics of the runtime itself
   (`reg.runtime()`: tasks, heap objects, threads, and the process's memory,
   CPU time and descriptors under the names Prometheus clients use), from a
-  runtime helper both compilers know.
+  runtime helper.
 - Clean shutdown: a server told to stop finishes what it is doing. Done:
   `root.signals.stop_requested()`, a channel that closes at the first
   SIGTERM or SIGINT, and `group g until ch.recv()`, which a channel stops
@@ -676,7 +675,7 @@ of it breaks code, so it can land in a 1.x.
   told to stop, under `http`'s `serve_stream_until`.
   Done, other signals: `root.signals.on("SIGHUP")` (or `SIGUSR1`,
   `SIGUSR2`), a channel that gets a `()` at each one, for reading the
-  configuration again, in both compilers.
+  configuration again.
 - Modules in directories. Done: `use util/strings` is
   `util/strings.lmn` from the package's root (the main file's directory,
   or a dependency's), used as `strings`; a module in a subdirectory finds
@@ -784,7 +783,7 @@ of it breaks code, so it can land in a 1.x.
   Zig's `comptime` and C++'s `constexpr` build lookup tables and check
   configuration while building. A pure function, which can use no
   capability, is already safe to run in the compiler; `limen eval`
-  interprets IR, so both compilers have a way to run it. Decide first:
+  interprets IR, so the compiler has a way to run it. Decide first:
   which calls are run (marked with an attribute, or every pure call on
   constants), and the limits on time and memory.
 - Arenas: memory for one request or one reconcile, freed at once when it
@@ -810,63 +809,70 @@ of it breaks code, so it can land in a 1.x.
 - Maybe: a data-oriented compiler, as Zig's is: the program held in
   flat arrays indexed by integers instead of a tree of nodes, so a pass
   reads memory in order and allocates little. The compiler written in
-  Limen checks about 4 times slower than the OCaml one (0.44 s against
-  0.10 s on itself). Only if compile time becomes what holds Limen back:
-  it is a rewrite of both compilers' front ends.
+  Limen checks about 4 times slower than the OCaml one it replaced did
+  (0.44 s against 0.10 s on itself). Only if compile time becomes what
+  holds Limen back: it is a rewrite of the compiler's front end.
 
 ## Faster builds
 
 The goal is builds faster than Go's. bench/suite measures Limen, Go and
 Rust building the same programs, and splits Limen's time into the front
-end and the C compiler (bench/suite/RESULTS.md has the numbers). The front
-end is fast: about 1 s for 73,000 lines with the OCaml compiler
-(the compiler written in Limen, which is the one installed, is slower
-there; see the data-oriented compiler above). Nearly all the rest is the
-C compiler, and Go is still about 5x faster on a clean build and 10x faster
-on an incremental one. So the work is in what Limen hands to the C
-compiler, and then in not handing it a C compiler at all for debug builds.
+end and the C compiler (bench/suite/RESULTS.md has the full run of
+2026-12-18, from before the units and kept checks below). On 2026-12-22,
+on a 4-core x86-64 Linux VM with gcc 13, the 200-module, 73,000-line
+program took:
 
-- The list and map functions each type gets are `static inline` (done).
+| | clean | one-line edit | nothing changed |
+|---|---|---|---|
+| Limen, development build | 13.3 s | 0.78 s | 0.54 s |
+| Limen, release build | 25.1 s | 5.2 s | 0.02 s |
+| Go 1.27, `-N -l` | 1.9 s | 0.27 s | 0.06 s |
+
+So an edit is about 3x behind Go and a clean build about 7x. The front end
+is about 3 s of a clean build, and the C compiler nearly all the rest.
+
+Done:
+
+- The list and map functions each type gets are `static inline`.
   They were plain `static`, and gcc at -O0 compiles every one of them in
   every piece, whether the piece uses it or not (clang skips the unused
-  ones). A 200-module program's dev build on Linux went from 91 s to
-  11 s, with release builds unchanged.
+  ones). The program's dev build on Linux went from 91 s to 11 s.
+- A development build is made of units: each module is lowered and
+  compiled on its own, and an edit inside its functions compiles that
+  module alone (SPEC.md section 17).
+- A development build keeps what it parsed and checked, so an edit checks
+  only the module it is in.
+- A debug backend of our own, the first stage: `LIMEN_BACKEND=native`
+  writes a development build's functions as x86-64 machine code straight
+  from the lowered IR, with no register allocator, on Linux only. What it
+  cannot do yet goes through C, function by function. Panics and
+  cancelled tasks unwind through its frames and drop what they hold. With
+  it the same program's clean build takes 2.9 s, and an edit 0.48 s (one
+  run each, on the machine above). It is off by default. Release builds stay on C at -O3.
+
+Next, in order:
+
+- Finish the debug backend: DWARF line tables, so debuggers and crash
+  traces show Limen files and lines, as the `#line` directives do;
+  closures without the C fallback, which made an edit to the compiler
+  itself slower than through C when it was measured; then on by default on Linux x86-64; then arm64, ELF and
+  Mach-O.
+- Keep the declarations' check between builds, and load modules from a
+  cache of their own.
 - Cache the standard library's pieces across programs. A program that
   uses `http` and `json` compiles them every time, where Go's build
-  cache keeps them. Pieces are already cut by module and cached by their
-  text, so this means the standard library's pieces must not depend on
-  the program around them.
-- Prefer clang for dev builds where both compilers are installed. On
+  cache keeps them. A unit of the standard library holds only what the
+  program calls, so this means making it not depend on the program.
+- Prefer clang for dev builds where both C compilers are installed. On
   Linux it compiles Limen's dev C about 1.6x faster than gcc, and it can
   use the precompiled header.
 - Smaller dev C. A dev build's C is about twice the size of a release
   build's (a `#line` for nearly every line, and checks the optimiser
   would remove), and the size is what the C compiler pays for at -O0.
-- tcc for dev builds, as a stopgap. With a 30-line shim for the GCC
-  builtins it lacks (bench/suite/tcc), TinyCC compiles the 200-module
-  program's dev build in 3.6 s, against 10.7 s with gcc, and the
-  compiler itself in 6 s against 26 s. Its programs run about 1.5x
-  slower than gcc -O0. But a panic that unwinds through
-  tcc-compiled frames can hang or crash the program, so it can't be the
-  default until panics stop depending on unwind tables.
-- A debug backend of our own: machine code for x86-64 and arm64
-  straight from the lowered IR, with no optimisation, for `limen run`,
-  `limen test` and `build --dev`. Release builds stay on C at -O3, which
-  keeps the run-time speed and cross-compilation. Go, Zig and Jai split
-  their builds the same way. Linking the objects stays with the system
-  linker at first. What it takes:
-  - an instruction selector and a simple register allocator (linear scan
-    or none: values live in stack slots, as at -O0) for each target;
-  - the C calling convention for calls into the runtime, which stays C,
-    compiled once and kept in the build cache as it is today;
-  - unwind tables (`.eh_frame` / compact unwind) and `cleanup`-style
-    drops, so panics unwind as they do through C; or panics that don't
-    unwind, which tcc needs too;
-  - DWARF line tables, so debuggers and crash traces still show Limen
-    files and lines, as the `#line` directives do now;
-  - object files (ELF and Mach-O) per module, cached like the pieces are.
-  Do the cheaper steps above first and measure again: if a dev build is
-  then within 2x of Go's, this can wait.
+
+tcc for dev builds was measured and left: it compiles this program 3 to 4x
+faster than gcc (bench/suite/tcc), but a panic that unwinds through its
+frames can hang or crash the program, and the debug backend does better.
 
 ## After 1.0
 
