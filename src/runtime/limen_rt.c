@@ -7211,6 +7211,46 @@ static void w_out_len32(WBuf *b, int64_t n) {
 }
 static void w_out_str(WBuf *b, WStr *s) { w_out_len32(b, s->len); w_out(b, s->data, (size_t)s->len); }
 
+/* A function JavaScript passed: a closure that holds the number JavaScript
+   knows it by. Calling it hands JavaScript the arguments and puts the task
+   aside, and JavaScript calls the function once the program is not running:
+   it may call the program again, or return a promise. */
+W_JS(call) int32_t w_js_call(int32_t fn, const char *p, int32_t n);     /* the call's number */
+W_JS(answer) int32_t w_js_answer(int32_t id);                           /* the length of what it returned, -1 when it has not yet, or -2 when it threw (w_js_error) */
+W_JS(take) void w_js_take(int32_t id, char *to);
+typedef struct { WClo base; int32_t id; } WJsFn;
+static inline WClo *w_js_fn_new(WIn *in, void *fn) {
+  WJsFn *f = (WJsFn *)w_alloc_k(sizeof *f, WK_PLAIN);
+  memset(f, 0, sizeof *f);
+  f->base.rc = 1; f->base.fn = fn; f->id = (int32_t)w_in_len32(in);
+  return (WClo *)f;
+}
+/* Calls k with the arguments in b, which it frees. `in` reads what k
+   returned from the memory this gives, to free after. It lets go of k only
+   by itself panicking or being cancelled. */
+static char *w_js_ask(WClo *k, WBuf *b, WIn *in) {
+  int32_t id = w_js_call(((WJsFn *)k)->id, b->p, (int32_t)b->len), n;
+  free(b->p);
+  while ((n = w_js_answer(id)) == -1)
+    if (w_wait_fd_until(id, 0, 0) == -2) {
+      w_js_close(id);
+      w_update_waits();
+      w_cancel_unwind();
+    }
+  if (n < 0) {
+    char m[600];
+    int32_t l = w_js_error(id, m, (int32_t)sizeof m - 1);
+    m[l] = 0;
+    w_js_close(id);
+    w_panic_c(m, "?");
+  }
+  char *p = (char *)w_raw((size_t)n + 1);
+  w_js_take(id, p);
+  w_js_close(id);
+  in->p = p; in->end = p + n;
+  return p;
+}
+
 /* A call. JavaScript reads the first three fields. */
 typedef struct {
   int32_t state;             /* 0: under way; 1: returned, `out` is the result; 2: panicked, `out` is the message, a NUL and the place */
@@ -7254,6 +7294,8 @@ void W_EXPORT(limen_init)(void) {
      net.only narrows it */
   g_hosts = (char **)w_raw(sizeof(char *));
   g_hosts[g_nhosts++] = w_strdup("*");
+  /* and root.fs the files the page keeps, which limen_wasm.js has */
+  g_fs_root = w_strdup("/");
   w_wasm_start();
 }
 void *W_EXPORT(limen_alloc)(int32_t n) { return w_raw((size_t)n); }
