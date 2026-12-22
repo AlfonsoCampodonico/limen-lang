@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "format-spec-exponent-groups.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0150",
+  "says": "`,e` groups digits with `,`, but `e` writes one digit before the point"
+}

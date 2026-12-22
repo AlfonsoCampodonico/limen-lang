@@ -94,7 +94,7 @@ jobs:
   tools:
     needs: build
     runs-on: ${{ inputs.os }}
-    timeout-minutes: 40
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@v7
 
@@ -161,11 +161,17 @@ jobs:
 
       # A real window, worked by a script. macOS's has to be drawn on a
       # screen, which the runners may not have: there it is only built.
+      # apart from the tests that use it: on a slow mirror the 180 packages
+      # alone can take ten minutes
+      - name: GTK
+        if: runner.os == 'Linux'
+        timeout-minutes: 25
+        run: sudo apt-get install -y libgtk-4-dev weston dbus at-spi2-core
+
       - name: Windows
         timeout-minutes: 10
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
-            sudo apt-get install -y libgtk-4-dev weston dbus at-spi2-core
             sh test/ui.sh _build/limen
           else
             _build/limen build examples/todo_app.lmn -o todo_app
