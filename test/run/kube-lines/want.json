@@ -1,0 +1,12 @@
+{
+  "kind": "out",
+  "file": "kube-lines.lmn",
+  "grants": [
+    "net=127.0.0.1",
+    "listen=127.0.0.1:0"
+  ],
+  "args": [],
+  "stdout": "GET /api/v1/namespaces/shop/pods/web-0/log?follow=true auth=- accept=application/json, */* type=- body=\nGET /api/v1/namespaces/shop/pods/web-0/log?follow=true auth=- accept=application/json, */* type=- body=\nGET /api/v1/namespaces/shop/pods/web-0/log?container=x auth=- accept=application/json, */* type=- body=\nGET /bad auth=- accept=application/json, */* type=- body=\nOk((200, \"\"))\nOk((200, \"\"))\nOk((400, \"container x is not valid for pod web-0\"))\nOk((502, \"no such thing\"))\n[\"one\", \"\", \"two\", \"three\", \"one\", \"\", \"two\"]\n",
+  "stderr": "",
+  "exit": 0
+}
