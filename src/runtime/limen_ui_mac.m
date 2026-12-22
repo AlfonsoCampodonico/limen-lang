@@ -143,12 +143,22 @@ static LimenWindow *ui_target;
 
 // ---------- widgets ----------
 
+// A list's or a text's own ground: rounded, a shade off the window's.
+static void ui_ground(NSScrollView *s) {
+  s.borderType = NSNoBorder;
+  s.drawsBackground = YES;
+  s.backgroundColor = NSColor.quaternarySystemFillColor;
+  s.wantsLayer = YES;
+  s.layer.cornerRadius = 10;
+  s.layer.masksToBounds = YES;
+}
 static NSScrollView *scrolled(NSView *x, BOOL frame) {
   NSScrollView *s = [[NSScrollView alloc] init];
   s.hasVerticalScroller = YES;
   s.autohidesScrollers = YES;
-  s.borderType = frame ? NSBezelBorder : NSNoBorder;
-  s.drawsBackground = frame;
+  s.borderType = NSNoBorder;
+  s.drawsBackground = NO;
+  if (frame) ui_ground(s);
   s.documentView = x;
   if (frame) {
     [s.heightAnchor constraintGreaterThanOrEqualToConstant:120].active = YES;
@@ -173,7 +183,8 @@ static void ui_new(int ident, char kind) {
         [page.topAnchor constraintEqualToAnchor:s.contentView.topAnchor],
         [page.leadingAnchor constraintEqualToAnchor:s.contentView.leadingAnchor],
         [page.trailingAnchor constraintEqualToAnchor:s.contentView.trailingAnchor]]];
-      // as tall as what it holds, while there is room
+      // as tall as what it holds, while there is room, and never gone
+      [s.heightAnchor constraintGreaterThanOrEqualToConstant:60].active = YES;
       NSLayoutConstraint *whole = [s.heightAnchor constraintEqualToAnchor:page.heightAnchor];
       whole.priority = NSLayoutPriorityDefaultLow;
       whole.active = YES;
@@ -191,14 +202,15 @@ static void ui_new(int ident, char kind) {
     }
     case 't': {
       NSScrollView *s = [NSTextView scrollableTextView];
-      s.borderType = NSBezelBorder;
+      ui_ground(s);
       s.autohidesScrollers = YES;
       [s.heightAnchor constraintGreaterThanOrEqualToConstant:120].active = YES;
       [s.widthAnchor constraintGreaterThanOrEqualToConstant:120].active = YES;
       NSTextView *t = s.documentView;
       t.editable = NO;
       t.richText = NO;
-      t.textContainerInset = NSMakeSize(2, 6);
+      t.drawsBackground = NO;
+      t.textContainerInset = NSMakeSize(6, 10);
       t.font = [NSFont monospacedSystemFontOfSize:NSFont.smallSystemFontSize weight:NSFontWeightRegular];
       u.inner = t;
       x = s;
@@ -252,6 +264,8 @@ static void ui_new(int ident, char kind) {
       c.resizingMask = NSTableColumnAutoresizingMask;
       [t addTableColumn:c];
       t.headerView = nil;
+      t.style = NSTableViewStyleInset;
+      t.backgroundColor = NSColor.clearColor;
       t.columnAutoresizingStyle = NSTableViewUniformColumnAutoresizingStyle;
       t.allowsEmptySelection = YES;
       t.allowsMultipleSelection = NO;
@@ -263,6 +277,8 @@ static void ui_new(int ident, char kind) {
     }
   }
   x.translatesAutoresizingMaskIntoConstraints = NO;
+  // the large ones are the capsules, which the system draws at this size
+  if (strchr("bfo", kind)) ((NSControl *)x).controlSize = NSControlSizeLarge;
   u.outer = x;
   if (!u.inner) u.inner = x;
   // only a widget that says so takes the space left
@@ -310,8 +326,8 @@ static void ui_picture(LimenUi *u, const char *data, size_t len) {
 static LimenUi *ui_get(NSString *ident) { return ui_all[@(ident.intValue)]; }
 
 // Where a container's children stand, said again after each change of them:
-// one after the other, 8 points apart, and those that grow share alike what
-// the rest leave.
+// one after the other, 8 points apart in a Row and 12 in a Column, and those
+// that grow share alike what the rest leave.
 static void ui_arrange(LimenUi *box) {
   [NSLayoutConstraint deactivateConstraints:box.place];
   [box.place removeAllObjects];
@@ -348,7 +364,7 @@ static void ui_arrange(LimenUi *box) {
       }
       if (k.grow && grown) [cs addObject:[v.widthAnchor constraintEqualToAnchor:grown.outer.widthAnchor]];
     } else {
-      [cs addObject:last ? [v.topAnchor constraintEqualToAnchor:last.bottomAnchor constant:8] : [v.topAnchor constraintEqualToAnchor:in.topAnchor]];
+      [cs addObject:last ? [v.topAnchor constraintEqualToAnchor:last.bottomAnchor constant:12] : [v.topAnchor constraintEqualToAnchor:in.topAnchor]];
       [cs addObject:[v.leadingAnchor constraintEqualToAnchor:in.leadingAnchor]];
       [cs addObject:small && !fills ? [v.trailingAnchor constraintLessThanOrEqualToAnchor:in.trailingAnchor] : [v.trailingAnchor constraintEqualToAnchor:in.trailingAnchor]];
       if (k.grow && grown) [cs addObject:[v.heightAnchor constraintEqualToAnchor:grown.outer.heightAnchor]];
@@ -534,6 +550,10 @@ static void ui_win_new(int ident, NSString *title, CGFloat width, CGFloat height
   x.tabbingMode = NSWindowTabbingModeDisallowed;
   x.title = title;
   x.delegate = ui_target;
+  // with a toolbar, though it has nothing in it, the title bar is the tall one
+  x.toolbar = [[NSToolbar alloc] initWithIdentifier:@"limen"];
+  x.toolbar.displayMode = NSToolbarDisplayModeIconOnly;
+  x.toolbarStyle = NSWindowToolbarStyleUnified;
   w.ident = ident;
   w.window = x;
   if (ident) {   // a step down from the first, and further where one stands already
@@ -569,10 +589,10 @@ static void ui_show(LimenWin *w, LimenUi *u) {
   w.window.contentView = page;
   [page addSubview:v];
   [NSLayoutConstraint activateConstraints:@[
-    [v.topAnchor constraintEqualToAnchor:page.topAnchor constant:12],
-    [v.leadingAnchor constraintEqualToAnchor:page.leadingAnchor constant:12],
-    [v.trailingAnchor constraintEqualToAnchor:page.trailingAnchor constant:-12],
-    [v.bottomAnchor constraintEqualToAnchor:page.bottomAnchor constant:-12]]];
+    [v.topAnchor constraintEqualToAnchor:page.topAnchor constant:20],
+    [v.leadingAnchor constraintEqualToAnchor:page.leadingAnchor constant:20],
+    [v.trailingAnchor constraintEqualToAnchor:page.trailingAnchor constant:-20],
+    [v.bottomAnchor constraintEqualToAnchor:page.bottomAnchor constant:-20]]];
   if (!w.window.visible) {
     [w.window makeKeyAndOrderFront:nil];
     if (!w.ident) [NSApp activateIgnoringOtherApps:YES];
@@ -672,7 +692,7 @@ static void ui_batch(char *ops, size_t len) {
 static void ui_begin(NSString *title, UiEvent event) {
   ui_event = event;
   ui_nth++;
-  ui_win_new(0, title, 720, 480);
+  ui_win_new(0, title, 720, 540);
 }
 static void ui_end(void) {
   ui_applying = YES;   // a widget that goes says nothing
