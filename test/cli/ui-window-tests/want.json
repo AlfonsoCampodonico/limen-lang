@@ -26,6 +26,18 @@
       ]
     },
     {
+      "name": "ui-more-windows",
+      "run": [
+        "limen",
+        "test",
+        "two.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "1 test, 0 failed"
+      ]
+    },
+    {
       "name": "ui-example",
       "run": [
         "limen",

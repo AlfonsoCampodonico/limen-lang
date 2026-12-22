@@ -23,7 +23,7 @@ static BOOL ui_wanted, ui_over, ui_isopen;   // under ui_mu
 static NSString *ui_name;                    // too: the first window's title
 static UiEvent ui_event;
 static BOOL ui_applying;
-static NSWindow *ui_window;
+static NSWindow *ui_window;   // the first, number 0
 static uint64_t ui_acked, ui_nth;   // when, and which window this is
 
 // A widget: what stands in the window, and the part that holds the text or
@@ -42,7 +42,24 @@ static uint64_t ui_acked, ui_nth;   // when, and which window this is
 @end
 static NSMutableDictionary<NSNumber *, LimenUi *> *ui_all;
 
-// The window, and what the menus do.
+// A window, and its menus as they came: the program has one menu bar, with
+// those of the window in front, or the first window's when it has none.
+@interface LimenWin : NSObject
+@property int ident;
+@property NSWindow *window;
+@property NSArray<NSString *> *menus;
+@end
+@implementation LimenWin
+@end
+static NSMutableDictionary<NSNumber *, LimenWin *> *ui_wins;
+static int ui_front;   // whose menus are in the bar
+static void ui_bar(LimenWin *w);
+static LimenWin *ui_win_of(NSWindow *x) {
+  for (LimenWin *w in ui_wins.allValues) if (w.window == x) return w;
+  return nil;
+}
+
+// What the windows do, and the menus.
 @interface LimenWindow : NSObject <NSWindowDelegate, NSApplicationDelegate>
 @end
 static LimenWindow *ui_target;
@@ -78,7 +95,8 @@ static LimenWindow *ui_target;
 // Enter in a field while the button it presses shows as not for use: what
 // was just typed may change that, so the program says
 - (BOOL)control:(NSControl *)c textView:(NSTextView *)t doCommandBySelector:(SEL)s {
-  if (s == @selector(insertNewline:)) ui_event(-3, 0, 0, "");
+  LimenWin *w = ui_win_of(c.window);
+  if (w && s == @selector(insertNewline:)) ui_event(-3, 0, w.ident, "");
   return NO;
 }
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)t { return (NSInteger)self.rows.count; }
@@ -104,14 +122,22 @@ static LimenWindow *ui_target;
 @end
 
 @implementation LimenWindow
-- (BOOL)windowShouldClose:(NSWindow *)w { ui_event(0, 0, 0, ""); return NO; }   // the program closes it
+- (BOOL)windowShouldClose:(NSWindow *)x {   // the program closes it
+  LimenWin *w = ui_win_of(x);
+  if (w) ui_event(0, 0, w.ident, "");
+  return NO;
+}
+- (void)windowDidBecomeKey:(NSNotification *)n {
+  LimenWin *w = ui_win_of(n.object);
+  if (w) ui_bar(w);
+}
 // Quit, from the menu, the Dock or a logout: the window closes and the
 // program ends as it sees fit
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)a {
   if (ui_window) ui_event(0, 0, 0, "");
   return NSTerminateCancel;
 }
-- (void)chosen:(NSMenuItem *)it { ui_event(-4, 0, it.tag, ((NSString *)it.representedObject).UTF8String); }
+- (void)chosen:(NSMenuItem *)it { ui_event(-4, ui_front, it.tag, ((NSString *)it.representedObject).UTF8String); }
 - (BOOL)applicationSupportsSecureRestorableState:(NSApplication *)a { return YES; }
 @end
 
@@ -489,12 +515,87 @@ static void ui_menus(NSArray<NSString *> *f) {
     [ui_added addObject:it];
   }
 }
+// The menus for when `w` is in front.
+static void ui_bar(LimenWin *w) {
+  if (w.menus.count < 2) w = ui_wins[@0];
+  ui_front = w.ident;
+  ui_menus(w.menus ?: @[@"M"]);
+}
+
+// ---------- windows ----------
+
+static void ui_win_new(int ident, NSString *title, CGFloat width, CGFloat height) {
+  LimenWin *w = [[LimenWin alloc] init];
+  NSWindow *x = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, width, height)
+                                            styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
+                                              backing:NSBackingStoreBuffered defer:NO];
+  x.releasedWhenClosed = NO;
+  x.restorable = NO;
+  x.tabbingMode = NSWindowTabbingModeDisallowed;
+  x.title = title;
+  x.delegate = ui_target;
+  w.ident = ident;
+  w.window = x;
+  if (ident) {   // a step down from the first, and further where one stands already
+    NSPoint at = NSMakePoint(NSMinX(ui_window.frame), NSMaxY(ui_window.frame));
+    for (BOOL taken = YES; taken;) {
+      at = NSMakePoint(at.x + 30, at.y - 30);
+      taken = NO;
+      for (LimenWin *o in ui_wins.allValues) taken = taken || (fabs(NSMinX(o.window.frame) - at.x) < 15 && fabs(NSMaxY(o.window.frame) - at.y) < 15);
+    }
+    [x setFrameTopLeftPoint:at];
+  } else {
+    [x center];
+    ui_window = x;
+  }
+  ui_wins[@(ident)] = w;
+}
+// What is in it, whose widgets go.
+static void ui_empty(LimenWin *w) {
+  for (LimenUi *u in ui_all.allValues) if (u.outer.superview == w.window.contentView) ui_forget(u);
+}
+static void ui_win_end(LimenWin *w) {
+  ui_empty(w);
+  w.window.delegate = nil;
+  [w.window orderOut:nil];
+  [w.window close];
+  [ui_wins removeObjectForKey:@(w.ident)];
+  if (ui_front == w.ident && w.ident) ui_bar(ui_wins[@0]);
+}
+static void ui_show(LimenWin *w, LimenUi *u) {
+  if (!u) return;
+  NSView *page = [[NSView alloc] init], *v = u.outer;
+  ui_empty(w);
+  w.window.contentView = page;
+  [page addSubview:v];
+  [NSLayoutConstraint activateConstraints:@[
+    [v.topAnchor constraintEqualToAnchor:page.topAnchor constant:12],
+    [v.leadingAnchor constraintEqualToAnchor:page.leadingAnchor constant:12],
+    [v.trailingAnchor constraintEqualToAnchor:page.trailingAnchor constant:-12],
+    [v.bottomAnchor constraintEqualToAnchor:page.bottomAnchor constant:-12]]];
+  if (!w.window.visible) {
+    [w.window makeKeyAndOrderFront:nil];
+    if (!w.ident) [NSApp activateIgnoringOtherApps:YES];
+  }
+}
 
 // raw is the third field, as it came
 static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
   unichar op = [f[0] characterAtIndex:0];
   if (op == 'N') { ui_new(f[1].intValue, (char)[f[2] characterAtIndex:0]); return; }
-  if (op == 'M') { ui_menus(f); return; }
+  if (op == 'W' || op == 'X' || op == 'M' || op == 'C') {   // a window's
+    LimenWin *w = ui_wins[@(f[1].intValue)];
+    if (op == 'W') { if (w) w.window.title = f[2]; else ui_win_new(f[1].intValue, f[2], 480, 360); }
+    else if (!w) return;
+    else if (op == 'X') ui_win_end(w);
+    else if (op == 'C') ui_show(w, ui_get(f[2]));
+    else {
+      w.menus = [@[@"M"] arrayByAddingObjectsFromArray:[f subarrayWithRange:NSMakeRange(2, f.count - 2)]];
+      LimenWin *front = ui_win_of(NSApp.keyWindow);
+      ui_bar(front ?: ui_wins[@(ui_front)] ?: w);
+    }
+    return;
+  }
   LimenUi *u = ui_get(f[1]);
   if (!u) return;
   switch (op) {
@@ -523,22 +624,6 @@ static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
       [u.kids removeObjectIdenticalTo:k];
       [k.outer removeFromSuperview];
       ui_arrange(u);
-      break;
-    }
-    case 'C': {
-      NSView *page = [[NSView alloc] init], *v = u.outer;
-      for (LimenUi *old in ui_all.allValues) if (old.outer.superview == ui_window.contentView) ui_forget(old);
-      ui_window.contentView = page;
-      [page addSubview:v];
-      [NSLayoutConstraint activateConstraints:@[
-        [v.topAnchor constraintEqualToAnchor:page.topAnchor constant:12],
-        [v.leadingAnchor constraintEqualToAnchor:page.leadingAnchor constant:12],
-        [v.trailingAnchor constraintEqualToAnchor:page.trailingAnchor constant:-12],
-        [v.bottomAnchor constraintEqualToAnchor:page.bottomAnchor constant:-12]]];
-      if (!ui_window.visible) {
-        [ui_window makeKeyAndOrderFront:nil];
-        [NSApp activateIgnoringOtherApps:YES];
-      }
       break;
     }
   }
@@ -587,21 +672,13 @@ static void ui_batch(char *ops, size_t len) {
 static void ui_begin(NSString *title, UiEvent event) {
   ui_event = event;
   ui_nth++;
-  ui_window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 720, 480)
-                                          styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
-                                            backing:NSBackingStoreBuffered defer:NO];
-  ui_window.releasedWhenClosed = NO;
-  ui_window.restorable = NO;
-  ui_window.tabbingMode = NSWindowTabbingModeDisallowed;
-  ui_window.title = title;
-  ui_window.delegate = ui_target;
-  [ui_window center];
+  ui_win_new(0, title, 720, 480);
 }
 static void ui_end(void) {
   ui_applying = YES;   // a widget that goes says nothing
-  [ui_window orderOut:nil];
-  [ui_window close];
+  for (LimenWin *w in [ui_wins.allValues sortedArrayUsingComparator:^(LimenWin *a, LimenWin *b) { return b.ident < a.ident ? NSOrderedAscending : NSOrderedDescending; }]) ui_win_end(w);
   ui_window = nil;
+  ui_front = 0;
   [ui_all removeAllObjects];
   ui_menus(@[@"M"]);
   ui_applying = NO;
@@ -681,6 +758,7 @@ static void ui_run(void) {
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
     ui_all = [NSMutableDictionary dictionary];
+    ui_wins = [NSMutableDictionary dictionary];
     ui_target = [[LimenWindow alloc] init];
     NSApp.delegate = ui_target;
     ui_main_menu();

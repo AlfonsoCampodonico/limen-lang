@@ -1,0 +1,59 @@
+// More than one window: each open number has its own.
+use ui
+
+struct App {
+    text: Str,
+    open: List[Int],
+    next: Int,
+}
+
+enum Msg {
+    Open,
+    Close(Int),
+    Typed(Str),
+    Clear,
+}
+
+fn view(a: App) -> ui.Node[Msg] {
+    ui.Windows(
+        ui.Menus([ui.Menu { title: "File", entries: [ui.Item("New Window", "N", Open)] }], ui.Column([
+            ui.Field(a.text, "Text", |s| Typed(s)),
+            ui.Button("Open", Open),
+            ui.Label("{a.open.len()} open"),
+        ])),
+        a.open.map(|i| ui.Window { key: "{i}", title: "Window {i}: {a.text}", close: Close(i), content: ui.Column([
+            ui.Label("Number {i} says {a.text}"),
+            ui.Field(a.text, "In {i}", |s| Typed(s)),
+            ui.DefaultButton("Clear", Clear),
+        ]) }),
+    )
+}
+
+fn step(mut a: App, m: Msg) {
+    match m {
+        Open => {
+            a.open.push(a.next)
+            a.next = a.next + 1
+        },
+        Close(i) => { a.open = a.open.filter(|x| x != i) },
+        Typed(s) => { a.text = s },
+        Clear => { a.text = "" },
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let a = ui.run(root.ui, "First", App { text: "hi", open: [], next: 1 }, channel(0), view, step)?
+    root.stdout.print("{a}")
+    Ok(())
+}
+
+test "windows" {
+    let mut t = ui.start(App { text: "hi", open: [], next: 1 }, view, step)
+    assert(!t.close_window("Window 1: hi"))
+    assert(t.click("Open"))
+    assert(t.menu("New Window"))
+    assert(t.enter("In 2", "yo"))
+    assert(t.shows("Number 1 says yo"))
+    assert(t.close_window("Window 1: yo"))
+    assert_eq(t.state.open, [2])
+}

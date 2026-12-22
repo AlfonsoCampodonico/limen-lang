@@ -4287,7 +4287,7 @@ fn main(root: Root) -> Result[(), IoError] {
 - `ui.run(ui, title, first, inbox, view, step) -> Result[S, IoError]` shows a window until the user closes it, and gives the last state. `view(state)` says what the window shows and `step(mut state, msg)` changes the state for each message; both are ordinary functions, pure when written so. After a step the new view is compared with the last one and only what differs changes on screen, so the cursor, the focus and how far a list is scrolled stay. A widget is kept where the new view has one of the same kind in the same place.
 - `inbox` brings messages from other tasks: that is how slow work, or a clock, reaches the window. The window's changes wait while `step` runs, so slow work belongs in a task. Closing `inbox` closes the window, and so does cancelling the task that called `run`. Changes are gathered: the window is brought up to date at most 120 times a second, however many messages come.
 - The view has the last word on what a widget holds. A `Field` shows its text, so a `step` that ignores a change puts the old text back, and one that stores it in capitals shows capitals. Letters typed while a step runs are not lost: their messages come first.
-- `Err(Denied)` without the grant, and `Err(Failed)` where there is no display or a window is open already: a program has one at a time, and at most 32 over its life (section 9, Kept callbacks).
+- `Err(Denied)` without the grant, and `Err(Failed)` where there is no display or a window is open already: a program has one `run` at a time, and at most 32 over its life (section 9, Kept callbacks). That one can show more windows (Windows, below).
 
 | `ui.Node[M]` | Shows |
 | --- | --- |
@@ -4306,6 +4306,7 @@ fn main(root: Root) -> Result[(), IoError] {
 | `Disabled(node)` | the node, shown but not for use |
 
 | `Menus(menus, node)` | the node, and the window's menus: around the whole view only |
+| `Windows(node, windows)` | the node, and other windows beside this one: around the whole view only |
 
 `Node` may gain variants (`..`, section 18).
 
@@ -4344,7 +4345,18 @@ fn add_from(desk: Ui, inbox: Chan[Msg]) -> Result[(), IoError] {
 }
 ```
 
-**Tests.** `ui.start(first, view, step)` runs the same three without a window, a display or a grant. `t.click(text)`, `t.enter(hint, text)` and `t.choose(text)` do what a user would to the first widget that matches and can be used, and give `false` when there is none; `t.menu(text)` chooses a line of the menus; `t.tell(msg)` is a message from a task, `t.shows(text)` whether some widget shows exactly that, and `t.state` the state.
+**Windows.** A `ui.Window[M]` is `{ key: Str, title: Str, close: M, content: Node[M] }`, and is there while the view has it: a `step` opens a window by changing the state, and the view shows it for that state. `key` says which window it is from one view to the next (a key given twice counts once), so its title and content can change while it stays. Its close button sends `close`, and the window goes when the view leaves it out; until then it stays. Closing the first window ends `run`, and the others go with it. A window's `content` can have `Menus` of its own. macOS has one menu bar, with the menus of the window in front, or the first window's when that one has none.
+
+```
+ui.Windows(list_of(a), a.open.map(|id| ui.Window {
+    key: id,
+    title: a.items[id].name,
+    close: Closed(id),
+    content: details(a.items[id]),
+}))
+```
+
+**Tests.** `ui.start(first, view, step)` runs the same three without a window, a display or a grant. `t.click(text)`, `t.enter(hint, text)` and `t.choose(text)` do what a user would to the first widget that matches and can be used, and give `false` when there is none; `t.menu(text)` chooses a line of the menus; `t.close_window(title)` presses the close button of a window beside the first; all of them look at every window, the first one first; `t.tell(msg)` is a message from a task, `t.shows(text)` whether some widget shows exactly that, and `t.state` the state.
 
 ```
 test "clicking" {
@@ -4447,7 +4459,7 @@ A change that needs any of these waits for 2.0.
 The core language is close to complete; what is missing is mostly around it.
 
 - Platforms: no Windows (fibers, the poller and the sandbox are macOS and Linux only); `limen build --target` makes programs for Linux and for macOS on Apple silicon, not for Intel Macs, and WebAssembly (section 17), without C libraries but SQLite, sockets or more than one thread; `limen test` and `limen run` are for this machine only.
-- Desktop windows (`ui`, section 19) are experimental: no dialogs for folders, drawing, clipboard or second window, and on Linux no X11 or screen readers.
+- Desktop windows (`ui`, section 19) are experimental: no dialogs for folders, drawing or clipboard, and on Linux no X11 or screen readers.
 - Standard library: no compatibility normal forms (NFKC, NFKD) or locale-specific case rules in `unicode`; no compression or connection balancing in `grpc`.
 - Tooling: `limen fmt --edition` waits for a second edition to move to.
 - Distribution: releases for macOS on Apple silicon (Homebrew) and Linux on x86-64 and arm64 (a signed apt repository, `.deb`s and tarballs).

@@ -9,8 +9,13 @@ static LimenUi *nth(char k, int n) {
     if (ui_all[i].kind == k && n-- == 0) return ui_all[i];
   return nil;
 }
-static void picture(void) {
-  NSView *v = ui_window.contentView.superview ?: ui_window.contentView;   // the title bar too
+// window n, in the order they opened
+static NSWindow *window(int n) {
+  NSArray<NSNumber *> *all = [ui_wins.allKeys sortedArrayUsingSelector:@selector(compare:)];
+  return n < (int)all.count ? ui_wins[all[(NSUInteger)n]].window : ui_window;
+}
+static void picture(NSWindow *w) {
+  NSView *v = w.contentView.superview ?: w.contentView;   // the title bar too
   NSBitmapImageRep *r = [v bitmapImageRepForCachingDisplayInRect:v.bounds];
   [v cacheDisplayInRect:v.bounds toBitmapImageRep:r];
   NSData *d = [r representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
@@ -31,30 +36,31 @@ static void act(const char *c) {
     else fprintf(stderr, "ui drive: no menu line %s\n", c + 1);
     return;
   }
-  if (c[0] == 'e') c = "ef0";
+  if (strcmp(c, "e") == 0) c = "ef0";
   LimenUi *u = nil;
   NSString *text = @"";
-  if (c[1]) {
-    text = @(c + 3 + (c[3] == ' '));
+  if (c[1] && c[0] != 'p' && c[0] != 'q') {
+    text = c[3] ? @(c + 3 + (c[3] == ' ')) : @"";
     if (!(u = nth(c[1], c[2] - '0'))) { fprintf(stderr, "ui drive: no widget for %s\n", c); return; }
   }
   switch (c[0]) {
     case 'c': case 'k': [(NSButton *)u.inner performClick:nil]; break;
     case 'x': case 't':
-      if (!((NSTextField *)u.inner).currentEditor) [ui_window makeFirstResponder:u.inner];
+      if (!((NSTextField *)u.inner).currentEditor) [u.inner.window makeFirstResponder:u.inner];
       [(NSTextView *)((NSTextField *)u.inner).currentEditor insertText:text replacementRange:NSMakeRange(NSNotFound, 0)];
-      if (c[0] == 'x') act("e");
+      if (c[0] == 'x') act((char[]){ 'e', c[1], c[2], 0 });
       break;
     case 'o': [(NSPopUpButton *)u.inner selectItemAtIndex:text.intValue]; [u act:u.inner]; break;
     case 'w': [(NSTableView *)u.inner selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)text.intValue] byExtendingSelection:NO]; break;
     case 'e': {
-      NSEvent *e = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:ui_window.windowNumber context:nil
+      NSWindow *x = u.inner.window;
+      NSEvent *e = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:x.windowNumber context:nil
                                   characters:@"\r" charactersIgnoringModifiers:@"\r" isARepeat:NO keyCode:36];
-      if (![ui_window performKeyEquivalent:e]) [ui_window sendEvent:e];
+      if (![x performKeyEquivalent:e]) [x sendEvent:e];
       break;
     }
-    case 'p': picture(); break;
-    case 'q': [ui_window performClose:nil]; break;
+    case 'p': picture(window(c[1] ? c[1] - '0' : 0)); break;
+    case 'q': [window(c[1] ? c[1] - '0' : 0) performClose:nil]; break;
   }
 }
 // one step after another, as in drive_gtk.c
@@ -76,7 +82,7 @@ static void tick(void) {
   left = end ? end + 1 : op + strlen(op);
   if (end) *end = 0;
   before = ms;
-  waits = op[1] != 'p' && op[1] != 'q';
+  waits = op[1] != 'p' && strcmp(op + 1, "q") != 0;
   acted = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
   act(op + 1);
 }
