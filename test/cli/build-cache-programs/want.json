@@ -1,0 +1,91 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "run": [
+        "chmod",
+        "+x",
+        "cc.sh"
+      ],
+      "exit": 0
+    },
+    {
+      "run": [
+        "limen",
+        "run",
+        "a.lmn"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache",
+        "LIMEN_BACKEND": "native",
+        "CC": "@CASE@/cc.sh",
+        "CC_LOG": "@CASE@/compiled"
+      },
+      "exit": 0,
+      "stdout": "200 [{\"x\":1,\"y\":2},{\"x\":3,\"y\":4}] [Point { x: 1, y: 2 }, Point { x: 3, y: 4 }]\n() Some(Point { x: 3, y: 4 }) true\n"
+    },
+    {
+      "name": "another program's type of the same name is not taken for this one's",
+      "run": [
+        "limen",
+        "run",
+        "b.lmn"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache",
+        "LIMEN_BACKEND": "native",
+        "CC": "@CASE@/cc.sh",
+        "CC_LOG": "@CASE@/compiled"
+      },
+      "exit": 0,
+      "stdout": "200 [{\"x\":1,\"y\":\"two\",\"z\":0.5},{\"x\":3,\"y\":\"four\",\"z\":1.5}] [Point { x: 1, y: \"two\", z: 0.5 }, Point { x: 3, y: \"four\", z: 1.5 }]\n() Some(Point { x: 3, y: \"four\", z: 1.5 }) true\n"
+    },
+    {
+      "run": [
+        "limen",
+        "run",
+        "c.lmn"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache",
+        "LIMEN_BACKEND": "native",
+        "CC": "@CASE@/cc.sh",
+        "CC_LOG": "@CASE@/compiled"
+      },
+      "exit": 0,
+      "stdout": "201 [5,6]\n"
+    },
+    {
+      "run": [
+        "sh",
+        "-c",
+        "rm compiled 2>/dev/null; true"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "a program that uses what others have used compiles no C",
+      "run": [
+        "limen",
+        "run",
+        "d.lmn"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache",
+        "LIMEN_BACKEND": "native",
+        "CC": "@CASE@/cc.sh",
+        "CC_LOG": "@CASE@/compiled"
+      },
+      "exit": 0,
+      "stdout": "202 [7,8,9]\n"
+    },
+    {
+      "run": [
+        "sh",
+        "-c",
+        "test ! -e compiled"
+      ],
+      "exit": 0
+    }
+  ]
+}

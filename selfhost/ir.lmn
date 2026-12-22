@@ -253,6 +253,41 @@ pub struct Program {
     pub types: types.Subst,
 }
 
+// The functions `ss` names, by C name, added to `out`: those it calls, those
+// whose closures or `dyn` tables it makes, and those it passes to C.
+pub fn named(ss: List[Stmt], mut out: Map[Str, Bool]) {
+    for s in ss {
+        match s {
+            Let(_, r) | Init(_, r) | Set(_, r, _) => named_rhs(r, mut out),
+            If(_, a, b) | Guard(_, a, b) => {
+                named(a, mut out)
+                named(b, mut out)
+            },
+            Loop(b) | Scope(_, b) => named(b, mut out),
+            _ => {},
+        }
+    }
+}
+
+fn named_rhs(r: Rhs, mut out: Map[Str, Bool]) {
+    match r {
+        Call(f, _) | CallMut(f, _) | MkClosure(f, _, _) => {
+            out[f] = true
+        },
+        MkDyn(_, _, _, ms) => {
+            for m in ms {
+                out[m.fname] = true
+            }
+        },
+        CallC(_, _, cbs, _) => {
+            for c in cbs {
+                out[c.cname] = true
+            }
+        },
+        _ => {},
+    }
+}
+
 // The atoms of an rhs that are consumed (ownership moves).
 pub fn consumed(r: Rhs) -> List[Atom] {
     match r {
