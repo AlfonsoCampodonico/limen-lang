@@ -4764,7 +4764,7 @@ fn enc(mut self: Cg, mut x: Crossing, t: types.Ty, e: Str) -> List[Str] {
 fn try_fn(mut c: Cg, t: types.Ty, rt: types.Ty) -> Str {
     let ct = c.ctype(rt)
     let n = c.cname(t)
-    "static __attribute__((noinline)) {c.ctype(t)} w_try_{n}(WClo* f_) \{
+    "static W_NOINLINE {c.ctype(t)} w_try_{n}(WClo* f_) \{
   WCatch c_;
   w_catch_init(&c_);
   WCatch **slot_ = w_catch_slot();

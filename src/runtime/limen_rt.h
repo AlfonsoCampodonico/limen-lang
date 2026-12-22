@@ -82,6 +82,9 @@ typedef struct WHdr { struct WHdr *prev, *next; int32_t kind, size_class; void (
 /* kids: drops what the object refers to, without freeing the object; used
    when a panic abandons it. */
 enum { WK_BUF, WK_PLAIN, WK_LIST, WK_MAP, WK_CAP, WK_CHAN, WK_GROUP };
+/* a word, so that a definition's name is still the one before its first
+   bracket (native.lmn, name_of) */
+#define W_NOINLINE __attribute__((noinline))
 typedef struct WCatch {
   jmp_buf jb; struct WCatch *prev; char *msg; char *where; WHdr objs;
   int unwinding;                   /* a panic is unwinding to this boundary */

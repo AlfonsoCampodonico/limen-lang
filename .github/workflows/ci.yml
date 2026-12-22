@@ -154,6 +154,29 @@ jobs:
           python3 test/run.py --limen _build/limen target
           python3 test/run.py --limen _build/limen --dir test/run --target linux-x86_64 --no-eval --shard 1/6
 
+      # limen build --target wasi-wasm32: a library called from Node, a
+      # command, and a fifth of the program tests run under wasmtime
+      - name: WebAssembly
+        if: runner.os == 'Linux' && runner.arch == 'X64'
+        timeout-minutes: 15
+        run: |
+          cd "$RUNNER_TEMP"
+          gh=https://github.com
+          curl -sSfL -o wasmtime.tar.xz $gh/bytecodealliance/wasmtime/releases/download/v40.0.0/wasmtime-v40.0.0-x86_64-linux.tar.xz
+          curl -sSfL -o binaryen.tar.gz $gh/WebAssembly/binaryen/releases/download/version_125/binaryen-version_125-x86_64-linux.tar.gz
+          sha256sum -c - <<'SUMS'
+          cbf4cc21d78c53bbde2bc8d3b37c97cec84e63044fa2e4b793afab1b831dc67f  wasmtime.tar.xz
+          7c3bc16599c8274a04d34a504fe4be2047884f900e0e2da2f6fb9cd667183be4  binaryen.tar.gz
+          SUMS
+          tar xf wasmtime.tar.xz
+          tar xf binaryen.tar.gz
+          PATH=$PWD/wasmtime-v40.0.0-x86_64-linux:$PWD/binaryen-version_125/bin:$PATH
+          PATH=$(dirname "$(find "$RUNNER_TEMP/zig" -path '*/ziglang/zig' -type f)"):$PATH
+          export PATH
+          cd "$GITHUB_WORKSPACE"
+          python3 test/run.py --limen _build/limen wasm-library
+          python3 test/run.py --limen _build/limen --dir test/run --target wasi-wasm32 --shard 1/5
+
       - name: limen mcp
         timeout-minutes: 10
         working-directory: test
