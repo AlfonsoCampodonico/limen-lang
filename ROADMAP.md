@@ -689,9 +689,15 @@ of it breaks code, so it can land in a 1.x.
   same signature (E0161). The compiler checks every platform's code
   wherever it runs, `limen caps` and `limen doc` say which platforms an
   item is for, a build keeps only its own platform's code, and `limen
-  test` reports the tests for other platforms as skipped. Next, with
-  cross-compilation: a `--target` that builds another platform's code
-  (LIMEN_PLATFORM already prunes for one, for tests).
+  test` reports the tests for other platforms as skipped.
+- Building for another platform (done). `limen build --target
+  linux-arm64` (or `linux-x86_64`, both static, so they run in an empty
+  image; `-gnu` for glibc; `macos-arm64`) makes that platform's program
+  from any machine, with `zig cc` as the C compiler and
+  `LIMEN_TARGET_LIBS` for the target's OpenSSL and foreign libraries.
+  Next: Limen getting OpenSSL for a target itself, so a program that uses
+  TLS needs no setup, and an allocator for the static targets as fast as
+  glibc's.
 - Interfaces with default methods: a method written once over the others,
   which a type may still write for itself (done): an interface method with
   a body, reached through a bound or a `dyn` value.
@@ -876,7 +882,7 @@ frames can hang or crash the program, and the debug backend does better.
 ## After 1.0
 
 - Windows. Fibers, the poller and the sandbox are macOS and Linux only.
-- Cross-compilation and a WebAssembly target.
+- A WebAssembly target.
 - Limen inside iOS and Android apps, as the part under a native UI written
   in Swift or Kotlin (networking, storage, sync, protobuf and gRPC). The
   fibers already have arm64 code and the poller kqueue and epoll, so it

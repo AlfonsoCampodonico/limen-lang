@@ -1,0 +1,60 @@
+@os("linux")
+fn only_linux() -> Str {
+    "linux code"
+}
+
+@os("macos")
+fn only_mac() -> Str {
+    "mac code"
+}
+
+@os("linux")
+fn page() -> Int {
+    4096
+}
+
+@os("macos")
+fn page() -> Int {
+    16384
+}
+
+@os("linux")
+struct Epoll {
+    fd: Int,
+}
+
+fn wait(self: Epoll) -> Int {
+    self.fd
+}
+
+fn describe() -> Str {
+    match platform.os {
+        Linux => only_linux(),
+        MacOS => only_mac(),
+    }
+}
+
+fn main(root: Root) {
+    root.stdout.print(describe())
+    root.stdout.print("{page()}")
+    if platform.os == Linux {
+        let e = Epoll { fd: 3 }
+        root.stdout.print("{e.wait()}")
+    } else {
+        root.stdout.print(only_mac())
+    }
+    let arch = match platform.arch {
+        X86_64 => "x86_64",
+        Arm64 => "arm64",
+    }
+    root.stdout.print(arch)
+}
+
+@os("macos")
+test "mac only" {
+    assert(only_mac() == "mac code")
+}
+
+test "everywhere" {
+    assert(page() > 0)
+}

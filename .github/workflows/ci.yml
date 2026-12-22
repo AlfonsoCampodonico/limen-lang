@@ -141,6 +141,19 @@ jobs:
           python3 test/lsp_cases.py $L
           python3 test/lsp_rename.py $L
 
+      # limen build --target with Zig, which PyPI has as a wheel: the target
+      # case, and a sixth of the program tests built static (musl) and run
+      - name: Cross builds
+        if: runner.os == 'Linux' && runner.arch == 'X64'
+        timeout-minutes: 15
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install -q ziglang==0.17.1
+          PATH=$(dirname "$(find "$RUNNER_TEMP/zig" -path '*/ziglang/zig' -type f)"):$PATH
+          export PATH
+          python3 test/run.py --limen _build/limen target
+          python3 test/run.py --limen _build/limen --dir test/run --target linux-x86_64 --no-eval --shard 1/6
+
       - name: limen mcp
         timeout-minutes: 10
         working-directory: test
