@@ -564,7 +564,7 @@ pub fn transform(mut vars: Int, frame_name: Str, key: Str, f: ir.Fn, elt: types.
     let stv = fresh(mut o, "state", TInt)
     let nowhere_chain = chain(mut o, st.codes, stv, 0)
     let next_body = [Loop([Let(stv, Get(V(self_), frame, [PField(0)]))] + nowhere_chain)]
-    let next = ir.Fn { fname: "wn_" + f.fname, params: [self_], captures: [], is_closure: false, borrowed: [], ret: option(elt), body: next_body }
+    let next = ir.Fn { fname: "wn_" + f.fname, params: [self_], captures: [], is_closure: false, borrowed: [], views: [], ret: option(elt), body: next_body }
     // the function itself: the frame in state 0, its parameters in it
     let mut parts: List[(ir.Var, ir.Stmt)] = []
     for id in held {

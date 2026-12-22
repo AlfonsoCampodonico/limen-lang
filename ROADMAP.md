@@ -797,10 +797,13 @@ of it breaks code, so it can land in a 1.x.
   are counts of steps, not time, so a program compiles everywhere or
   nowhere. A plain call of a pure function on constants is still made
   when the program runs.
-- Arenas: memory for one request or one reconcile, freed at once when it
-  ends instead of value by value, as Zig and Odin do. Cheap for web
-  handlers and predictable on small machines. Limen counts references, so
-  this needs a way to keep a value made in an arena from outliving it.
+- Arenas: memory for one request or one reconcile, kept together and
+  reused as one when it ends, as Zig and Odin do. Done: `arena.run(|| ...)`
+  (SPEC.md section 19), and `http` and `http2` run each request's handler
+  in one. Values are still counted, so one that outlives its arena just
+  stays, and no rule is needed to keep it inside. An http handler that
+  rewrites a JSON body of 1,000 records takes 29% less CPU time; a small
+  request takes as much as before.
 - SIMD: vector types of fixed width (`Vec[Float32, 8]`), with the
   arithmetic on them compiled to the machine's vector instructions, as
   Zig's `@Vector` does, for hashing, parsing and compression. Done:
@@ -860,6 +863,13 @@ Done:
   cancelled tasks unwind through its frames and drop what they hold. With
   it the same program's clean build takes 2.9 s, and an edit 0.48 s (one
   run each, on the machine above). It is off by default. Release builds stay on C at -O3.
+- The front end uses every core in a development build: modules are
+  parsed, renamed and checked beside each other, and what lowering reads
+  of the program is prepared once for all units. A local that only reads
+  part of a value kept elsewhere (a loop's item, a pattern's payload) no
+  longer retains and releases it, in release builds and so in the
+  compiler itself. With `LIMEN_BACKEND=native` the program above builds
+  clean in about 1.65 s, and an edit in about 0.44 s.
 
 Next, in order:
 

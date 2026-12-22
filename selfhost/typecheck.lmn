@@ -15,6 +15,7 @@ use env
 use exports
 use exhaust
 use ffi
+use par
 use phases
 use platforms
 use prelude
@@ -244,9 +245,9 @@ pub fn check_program_timed(tm: Option[phases.Timer], name: Str, items: List[ast.
 // the files `skip` are not checked (an earlier build checked them as they
 // are, against the same declarations, and its objects stand for them), and
 // the built-in methods those bodies called, `used`, are checked as if
-// called.
-pub fn check_program_skipping(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: List[diag.Source], next_id: Int, methods: Str, forwarders: List[Str], outside: List[Str], skip: Map[Int, Bool], used: List[Str]) -> Checked {
-    checking(tm, name, items, files, next_id, methods, forwarders, outside, None, skip, used)
+// called. `tasks`: whether the bodies are checked on every core.
+pub fn check_program_skipping(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: List[diag.Source], next_id: Int, methods: Str, forwarders: List[Str], outside: List[Str], skip: Map[Int, Bool], used: List[Str], tasks: Bool = false) -> Checked {
+    checking(tm, name, items, files, next_id, methods, forwarders, outside, None, skip, used, tasks)
 }
 
 // `check_program` for the language server while the user types: every
@@ -257,7 +258,7 @@ pub fn check_file(tm: Option[phases.Timer], items: List[ast.Item], files: List[d
     checking(tm, "check", items, files, next_id, methods, forwarders, outside, Some(only), map(), [])
 }
 
-fn checking(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: List[diag.Source], next_id: Int, methods: Str, forwarders: List[Str], outside: List[Str], only: Option[Int], skip: Map[Int, Bool], used: List[Str]) -> Checked {
+fn checking(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: List[diag.Source], next_id: Int, methods: Str, forwarders: List[Str], outside: List[Str], only: Option[Int], skip: Map[Int, Bool], used: List[Str], tasks: Bool = false) -> Checked {
     let t0 = phases.now(tm)
     let prelude_file = files.len()
     let methods_file = prelude_file + 1
@@ -348,8 +349,26 @@ fn checking(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: L
         Some(k) => f.decl.span.file == k,
         None => !(f.decl.generics.is_empty() && skip.contains(f.decl.span.file)),
     }
-    for f in sigs {
-        if f.decl.foreign.is_none() && !builtin(f) && wanted(f) {
+    let bodies = sigs.filter(|f| f.decl.foreign.is_none() && !builtin(f) && wanted(f))
+    let files_of = if tasks { by_file(bodies) } else { [] }
+    if files_of.len() > 1 {
+        // each file's on its own (a function's body tells nothing about
+        // another's), then what they found put together, in order
+        let start = st
+        let parts = par.tasks(files_of.with_index(), |x| {
+            let mut st = start.apart(x.0 + 1)
+            let mut ds = ds
+            for f in x.1 {
+                check_one(cx, mut st, mut ds, f)
+            }
+            st.settle()
+            st
+        })
+        for p in parts {
+            st.join(p)
+        }
+    } else {
+        for f in bodies {
             check_one(cx, mut st, mut ds, f)
         }
     }
@@ -447,9 +466,26 @@ fn checking(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: L
         Some(k) if item_file(i) != k => i,
         _ => rewritten_item(rw, i),
     }
-    let done = Checked { items: loaded.map(rewrite), diags: in_order(cx, st.diags), state: st, infos, cx, prelude: pre.map(|i| rewritten_item(rw, i)) }
+    let done = Checked { items: par.map(loaded, rewrite, tasks), diags: in_order(cx, st.diags), state: st, infos, cx, prelude: pre.map(|i| rewritten_item(rw, i)) }
     let _ = phases.mark(tm, name + ": summary", t0)
     done
+}
+
+// `fs` by file, the files in the order they first come.
+fn by_file(fs: List[Fn]) -> List[List[Fn]] {
+    let mut at: Map[Int, Int] = map()
+    let mut out: List[List[Fn]] = []
+    for f in fs {
+        let k = f.decl.span.file
+        match at.get(k) {
+            Some(i) => out[i].push(f),
+            None => {
+                at[k] = out.len()
+                out.push([f])
+            },
+        }
+    }
+    out
 }
 
 // The type parameters in a type, added to `acc` in the order met.

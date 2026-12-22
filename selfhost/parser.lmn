@@ -2957,13 +2957,14 @@ pub fn parse_file(src: Str, file: Int, first_id: Int) -> Result[(ast.File, Int),
 // A development build parses so the modules whose bodies an earlier build
 // checked (selfhost/limen.lmn, `dev_load`).
 pub fn parse_file_lazy(src: Str, file: Int, first_id: Int, lazy: Bool) -> Result[(ast.File, Int), ParseError] {
-    let f = parse_tokens(src, file, lazy)?
+    let f = parse_unnumbered(src, file, lazy)?
     let mut next = first_id
     let f = ids.file(f, mut next)
     Ok((f, next))
 }
 
-fn parse_tokens(src: Str, file: Int, lazy: Bool) -> Result[ast.File, ParseError] {
+// A file before its expressions are numbered (ids.file).
+pub fn parse_unnumbered(src: Str, file: Int, lazy: Bool) -> Result[ast.File, ParseError] {
     let toks = match lexer.lex(src) {
         Ok(toks) => toks,
         Err(e) => {

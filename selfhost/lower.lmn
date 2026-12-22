@@ -811,7 +811,7 @@ fn stub(self: Lx, c: Str, name: Str, targs: List[(Str, types.Ty)]) -> ir.Fn {
         let p = d.params[i]
         params.push(ir.Var { id: i + 1, name: p.name, ty: resolve(env, p.ty), by_ref: p.mutable })
     }
-    ir.Fn { fname: c, params, captures: [], is_closure: false, borrowed: [], ret, body: [] }
+    ir.Fn { fname: c, params, captures: [], is_closure: false, borrowed: [], views: [], ret, body: [] }
 }
 
 // The C name of function `name` instantiated with `targs`, queued to be
@@ -850,7 +850,7 @@ fn instance(mut self: Lx, name: Str, targs: List[(Str, types.Ty)]) -> Str {
 fn lift(mut self: Lx, params: List[ir.Var], ret: types.Ty, body: List[ir.Stmt]) -> Str {
     self.counter = self.counter + 1
     let name = "wl{self.counter}_{self.job}"
-    self.out.push(ir.Fn { fname: name, params, captures: [], is_closure: true, borrowed: [], ret, body })
+    self.out.push(ir.Fn { fname: name, params, captures: [], is_closure: true, borrowed: [], views: [], ret, body })
     name
 }
 
@@ -2705,7 +2705,7 @@ fn lower_closure(mut self: Lx, ps: List[ast.ClosureParam], body: ast.Expr, ty: t
     let fbody = self.cur.buf
     self.cur = self.parents[0]
     self.parents = self.parents.skip(1)
-    self.out.push(ir.Fn { fname: name, params, captures: caps.map(|c| c.1), is_closure: true, borrowed: [], ret: rt, body: fbody })
+    self.out.push(ir.Fn { fname: name, params, captures: caps.map(|c| c.1), is_closure: true, borrowed: [], views: [], ret: rt, body: fbody })
     self.tmp(ty, MkClosure(name, ty, caps.map(|c| V(c.0))))
 }
 
@@ -3057,7 +3057,7 @@ fn lower_fn(mut self: Lx, job: Job) -> ir.Fn {
     match self.ro.consts.get(d.name) {
         Some(v) if d.konst.is_some() => {
             let x = ir.Var { id: 1, name: "", ty: ret, by_ref: false }
-            return ir.Fn { fname: job.cname, params: [], captures: [], is_closure: false, borrowed: [], ret, body: [Let(x, Static(ret, v)), Return(V(x))] }
+            return ir.Fn { fname: job.cname, params: [], captures: [], is_closure: false, borrowed: [], views: [], ret, body: [Let(x, Static(ret, v)), Return(V(x))] }
         },
         _ => {},
     }
@@ -3092,7 +3092,7 @@ fn lower_fn(mut self: Lx, job: Job) -> ir.Fn {
     }
     let a = self.lower_block_inner(d.body)
     self.emit(Return(a))
-    let f = ir.Fn { fname: job.cname, params, captures: [], is_closure: false, borrowed: [], ret, body: self.cur.buf }
+    let f = ir.Fn { fname: job.cname, params, captures: [], is_closure: false, borrowed: [], views: [], ret, body: self.cur.buf }
     self.cur = new_frame([], TUnit)
     f
 }
@@ -3101,7 +3101,7 @@ fn lower_fn(mut self: Lx, job: Job) -> ir.Fn {
 // returned them) in the IR. With `tests`, the program is its tests and
 // benchmarks instead of `main`; with `exports`, those functions.
 pub fn lower_program(checked_prelude: List[ast.Item], user_items: List[ast.Item], cx: env.Cx, st: env.State, tests: Bool, lines: Bool, profile: Bool = false, exports: List[Str] = []) -> (ir.Program, Ro) {
-    let (p, ro, _) = lower_unit(checked_prelude, user_items, cx, st, tests, lines, profile, None, None, None, exports)
+    let (p, ro, _) = lower_unit(declare(checked_prelude, user_items, cx, st, lines, profile), tests, None, None, None, exports)
     (p, ro)
 }
 
@@ -3117,19 +3117,20 @@ pub struct Uses {
     pub made: List[Str],
 }
 
-// The program, or with `unit` one unit of a development build: that
-// module's functions with no type parameters, and the instances and
-// prelude functions they use, with the other units' functions it calls
-// (the third result).
-//
-// A unit of the standard library or a dependency has only its `roots` (the
-// functions other units call) and what they reach. With `part`, the
-// shared part: those instances (each one's key, function and type
-// arguments) and what they reach, every other function another unit's.
-//
-// With `roots` and neither, those functions and all they reach, for the
-// compiler to run (selfhost/consts.lmn).
-pub fn lower_unit(checked_prelude: List[ast.Item], user_items: List[ast.Item], cx: env.Cx, st: env.State, tests: Bool, lines: Bool, profile: Bool, unit: Option[Str], roots: Option[List[Str]] = None, part: Option[List[(Str, Str, List[(Str, types.Ty)])]] = None, exports: List[Str] = []) -> (ir.Program, Ro, Uses) {
+// What every unit's lowering reads of the whole program: its declarations
+// by name, and the names a unit starts from, so that a build of many units
+// goes over the items once and not once per unit (`declare`).
+pub struct Decls {
+    pub ro: Ro,
+    prelude_fns: Map[Str, Bool],
+    // each unit's functions with no type parameters, tests and foreign
+    // functions left out, in the order they are written
+    plain: Map[Str, List[Str]],
+    // the tests and benchmarks, in order
+    tests: List[ast.FnDecl],
+}
+
+pub fn declare(checked_prelude: List[ast.Item], user_items: List[ast.Item], cx: env.Cx, st: env.State, lines: Bool, profile: Bool) -> Decls {
     let mut fns: Map[Str, ast.FnDecl] = map()
     let mut structs: Map[Str, ast.StructDecl] = map()
     let mut enums: Map[Str, ast.EnumDecl] = map()
@@ -3178,6 +3179,56 @@ pub fn lower_unit(checked_prelude: List[ast.Item], user_items: List[ast.Item], c
             _ => {},
         }
     }
+    let mut plain: Map[Str, List[Str]] = map()
+    let mut tests: List[ast.FnDecl] = []
+    for i in user_items {
+        match i {
+            IFn(d) => if d.test.is_some() {
+                tests.push(d)
+            } else if d.generics.is_empty() && d.foreign.is_none() {
+                let u = unit_name(d.name)
+                if !plain.contains(u) {
+                    plain[u] = []
+                }
+                plain[u].push(d.name)
+            },
+            _ => {},
+        }
+    }
+    Decls { ro, prelude_fns, plain, tests }
+}
+
+// The functions of unit `u` other units may call: those with no type
+// parameters, or of a library's unit, those that are its `roots`.
+pub fn unit_fns(self: Decls, u: Str, roots: Option[List[Str]]) -> List[Str] {
+    let all = self.plain.get(u) ?? []
+    match roots {
+        None => all,
+        Some(rs) => {
+            let mut root: Map[Str, Bool] = map()
+            for r in rs {
+                root[r] = true
+            }
+            all.filter(|n| root.contains(n))
+        },
+    }
+}
+
+// The program, or with `unit` one unit of a development build: that
+// module's functions with no type parameters, and the instances and
+// prelude functions they use, with the other units' functions it calls
+// (the third result).
+//
+// A unit of the standard library or a dependency has only its `roots` (the
+// functions other units call) and what they reach. With `part`, the
+// shared part: those instances (each one's key, function and type
+// arguments) and what they reach, every other function another unit's.
+//
+// With `roots` and neither, those functions and all they reach, for the
+// compiler to run (selfhost/consts.lmn).
+pub fn lower_unit(ds: Decls, tests: Bool, unit: Option[Str], roots: Option[List[Str]] = None, part: Option[List[(Str, Str, List[(Str, types.Ty)])]] = None, exports: List[Str] = []) -> (ir.Program, Ro, Uses) {
+    let ro = ds.ro
+    let prelude_fns = ds.prelude_fns
     let mut lx = Lx { ro, instances: map(), queue: [], next_job: 0, out: [], counter: 0, job: "", used: map(), vars: 0, guards: 0, cur: new_frame([], TUnit), parents: [], pure_fns: [], unit, prelude_fns, externs: [], extern_names: [], shared_part: part.is_some(), requests: [] }
     let field = |p: ast.Param| match p.ty.desc {
         TyName("Fs", _) => "fs",
@@ -3187,22 +3238,16 @@ pub fn lower_unit(checked_prelude: List[ast.Item], user_items: List[ast.Item], c
     let mut test_names: List[ir.Test] = []
     let mut bench_names: List[ir.Test] = []
     if tests {
-        for i in user_items {
-            match i {
-                IFn(d) if d.test.is_some() && !d.bench => {
-                    let c = lx.instance(d.name, [])
-                    test_names.push(ir.Test { cname: c, fields: d.params.map(field), virtual: d.virtual })
-                },
-                _ => {},
+        for d in ds.tests {
+            if !d.bench {
+                let c = lx.instance(d.name, [])
+                test_names.push(ir.Test { cname: c, fields: d.params.map(field), virtual: d.virtual })
             }
         }
-        for i in user_items {
-            match i {
-                IFn(d) if d.test.is_some() && d.bench => {
-                    let c = lx.instance(d.name, [])
-                    bench_names.push(ir.Test { cname: c, fields: d.params.map(field), virtual: false })
-                },
-                _ => {},
+        for d in ds.tests {
+            if d.bench {
+                let c = lx.instance(d.name, [])
+                bench_names.push(ir.Test { cname: c, fields: d.params.map(field), virtual: false })
             }
         }
     }
@@ -3220,24 +3265,20 @@ pub fn lower_unit(checked_prelude: List[ast.Item], user_items: List[ast.Item], c
         exported.push(lx.instance(n, []))
     }
     // a unit: each of its functions with no type parameters, as written
-    let mut root: Map[Str, Bool] = map()
-    for r in roots ?? [] {
-        root[r] = true
-    }
     if unit.is_none() {
         for r in roots ?? [] {
             let _ = lx.instance(r, [])
         }
     }
-    if unit.is_some() && part.is_none() {
-        for i in user_items {
-            match i {
-                IFn(d) if d.generics.is_empty() && d.test.is_none() && d.foreign.is_none() && (if roots.is_some() { root.contains(d.name) } else { lx.mine(d.name) && !lx.prelude_fns.contains(d.name) }) && d.name != "main" => {
-                    let _ = lx.instance(d.name, [])
-                },
-                _ => {},
+    match unit {
+        Some(u) if part.is_none() => {
+            for n in ds.unit_fns(u, roots) {
+                if n != "main" && (roots.is_some() || !lx.prelude_fns.contains(n)) {
+                    let _ = lx.instance(n, [])
+                }
             }
-        }
+        },
+        _ => {},
     }
     while lx.next_job < lx.queue.len() {
         let job = lx.queue[lx.next_job]

@@ -1,0 +1,77 @@
+// Values made in an arena that outlive it: results, values in a Shared, on
+// a channel and in tasks, from many tasks at once, with panics and nested
+// arenas. `keep` holds some of every round, so arenas are used again with
+// survivors in them.
+use arena
+
+struct Rec { id: Int, name: Str, tags: List[Str], sub: Map[Str, Int] }
+
+fn make(i: Int) -> Rec {
+    let mut tags = []
+    for k in 0..<(i % 9) { tags.push("tag-{i}-{k}") }
+    let mut sub = map()
+    for k in 0..<(i % 5) { sub["k{k}"] = i + k }
+    Rec { id: i, name: "rec {i}", tags, sub }
+}
+
+fn sum(r: Rec) -> Int {
+    let mut n = r.id + r.name.len()
+    for t in r.tags { n = n + t.len() }
+    for (k, v) in r.sub.entries() { n = n + k.len() + v }
+    n
+}
+
+fn work(i: Int, keep: Shared[List[Rec]], out: Chan[Rec]) -> List[Rec] {
+    let rs = (0..<200).map(|k| make(i + k))
+    if i % 3 == 0 {
+        let _ = keep.update(|l| push_new(l, rs[i % 200]))
+    }
+    out.send(rs[(i * 7) % 200])
+    let sums = group g {
+        for k in 0..<3 { g.go(|| sum(rs[k * 50])) }
+    }
+    let inner = arena.run(|| arena.run(|| rs.take(20).map(|r| { r with name: "{r.name}!" })))
+    if i % 50 == 17 { panic("odd {i}") }
+    if sums.len() == 3 { inner.take(2) } else { [] }
+}
+
+fn push_new(l: List[Rec], r: Rec) -> List[Rec] {
+    let mut m = l
+    if m.len() >= 500 { m = m.skip(250) }
+    m.push(r)
+    m
+}
+
+fn main(root: Root) {
+    let keep: Shared[List[Rec]] = shared([])
+    let out: Chan[Rec] = channel(16)
+    let rounds = 100
+    let total = atomic(0)
+    let panics = atomic(0)
+    let _ = group g {
+        g.go(|| {
+            while let Some(r) = out.recv() { let _ = total.add(sum(r)) }
+        })
+        g.go(|| {
+            let _ = group w {
+                for t in 0..<8 {
+                    w.go(|| {
+                        let mut last: List[Rec] = []
+                        for i in 0..<rounds {
+                            match catch(|| arena.run(|| work(t * 1000 + i, keep, out))) {
+                                Ok(rs) => {
+                                    for r in last { let _ = total.add(sum(r)) }
+                                    last = rs
+                                },
+                                Err(_) => { let _ = panics.add(1) },
+                            }
+                        }
+                    })
+                }
+            }
+            out.close()
+        })
+    }
+    let kept = keep.get()
+    root.stdout.print("{total.get()} {panics.get()} {kept.len()} {kept.all(|r| r == make(r.id))}")
+}

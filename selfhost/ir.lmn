@@ -223,6 +223,9 @@ pub struct Fn {
     // the parameters and captures the function only borrows (own.borrows):
     // the caller, or the closure, keeps their values
     pub borrowed: List[Int],
+    // the locals that stand for a part of a value kept elsewhere (own.views):
+    // read where it is, neither retained nor released
+    pub views: List[Int],
     pub ret: types.Ty,
     pub body: List[Stmt],
 }

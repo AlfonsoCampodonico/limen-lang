@@ -463,14 +463,15 @@ fn checked(fs: Fs, place: disk.Place, p: loader.Program, tm: Option[phases.Timer
 }
 
 // `checked`, but the bodies in the files `skip` stay unchecked
-// (typecheck.check_program_skipping).
-fn checked_with(fs: Fs, place: disk.Place, p: loader.Program, tm: Option[phases.Timer], skip: Map[Int, Bool], used: List[Str]) -> Front {
+// (typecheck.check_program_skipping); `tasks`: they are checked on every
+// core.
+fn checked_with(fs: Fs, place: disk.Place, p: loader.Program, tm: Option[phases.Timer], skip: Map[Int, Bool], used: List[Str], tasks: Bool = false) -> Front {
     let std = sources.std()
     let methods = std.get("methods.lmn") ?? ""
     if !p.diags.is_empty() {
         return Front { loaded: p, checked: None, files: p.files, errors: p.diags.filter(|d| !d.warning), warnings: p.diags.filter(|d| d.warning), all: p.diags, consts: map(), reached: [] }
     }
-    let c = typecheck.check_program_skipping(tm, "check", p.items, p.files, p.next_id, methods, p.forwarders, p.packages.map(|x| x.0), skip, used)
+    let c = typecheck.check_program_skipping(tm, "check", p.items, p.files, p.next_id, methods, p.forwarders, p.packages.map(|x| x.0), skip, used, tasks)
     let files = p.files + [diag.Source { path: prelude.file_name(), text: prelude.text() }, diag.Source { path: prelude.methods_name(), text: methods }, diag.Source { path: "<std>/limen.toml", text: std.get("limen.toml") ?? "" }]
     // `json.encode`, `json.decode`, `yaml.encode`, `yaml.decode`, toml's and the
     // sql module's row conversions get their conversions written once the
@@ -504,7 +505,7 @@ fn checked_with(fs: Fs, place: disk.Place, p: loader.Program, tm: Option[phases.
             Some(x) => {
                 let _ = phases.mark(tm, "derive", t1)
                 let p = { p with items: x.items, next_id: x.next_id }
-                (p, typecheck.check_program_skipping(tm, "recheck", p.items, p.files, p.next_id, methods, p.forwarders, p.packages.map(|x| x.0), skip, used))
+                (p, typecheck.check_program_skipping(tm, "recheck", p.items, p.files, p.next_id, methods, p.forwarders, p.packages.map(|x| x.0), skip, used, tasks))
             },
         },
         _ => (p, c),
@@ -1304,9 +1305,11 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, ne
             Some(p) => p.skipped,
             None => map(),
         }
+        let ds = lower.declare(c.prelude, c.items, c.cx, c.state, true, false)
+        let starts = diag.starts(f.files)
         let objs = builder.unit_objects(units, us.part, |u, roots| if skipped.contains(u) { None } else {
-            Some(unit_c(c, f.files, m.tests && u == "", u, roots, if backend == "native" { us.part } else { "" }))
-        }, |requests| part_c(c, f.files, requests), tmp)
+            Some(unit_c(ds, f.files, starts, m.tests && u == "", u, roots, if backend == "native" { us.part } else { "" }))
+        }, |requests| part_c(ds, f.files, starts, requests), tmp)
         gitdeps.remove_all(fs, cx.place.locate(tmp))
         let t0 = phases.mark(cx.tm, "units", t0)
         if objs.is_none() && !skipped.is_empty() {
@@ -1322,6 +1325,9 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, ne
                 let _ = phases.mark(cx.tm, "link", t0)
                 return match made {
                     Ok((path, kept)) => {
+                        if !m.for_run && !m.tests && n.var("LIMEN_LEAKCHECK") == "" {
+                            leave(exec, (f, c, ds, us, starts))
+                        }
                         match (entry, kept) {
                             (Some(e), Some(k)) => cx.stamps.program_write(fs, e, k),
                             _ => {},
@@ -1401,6 +1407,15 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, ne
             Err(1)
         },
     }
+}
+
+// End a build that is done, with status 0, without freeing what it `held`:
+// the checked program is millions of small objects, and giving them back
+// one by one took a tenth of a build. `true` takes this process's place;
+// where there is none, the build ends as usual.
+fn leave[T](exec: Exec, held: T) {
+    let _ = exec.replace("true", [])
+    let _ = held
 }
 
 // Whether a build like `m` has a front-end stamp (selfhost/stamp.lmn): one
@@ -2221,7 +2236,7 @@ fn dev_load(cx: Ctx, n: native.Setting, file: Str, git: gitdeps.Git, tests: Bool
         })
     }
     let _ = phases.noted(tm, "plan", t0, "{skipped.len()} units kept")
-    let f = checked_with(fs, place, { p with items }, tm, skip, used)
+    let f = checked_with(fs, place, { p with items }, tm, skip, used, true)
     // with nothing left unchecked, all of them ran
     let ran = if skipped.is_empty() { Ran { context: "", values: map(), files: map() } } else { ran }
     Ok((f, Some(Plan { record, skipped, used, memo, known, ran })))
@@ -2448,25 +2463,18 @@ fn file_digest(text: Str, bodies: List[(Int, Int)], placed: List[(Int, Int)], ge
 // parameter owned: borrowing is not known across units).
 // `machine`: with the debug backend, the shared part's digest (units_of),
 // which the thunks' names carry: their C depends on the program's types.
-fn unit_c(c: typecheck.Checked, files: List[diag.Source], tests: Bool, u: Str, roots: Option[List[Str]], machine: Str) -> native.UnitC {
-    let (prog, ro, uses) = lower.lower_unit(c.prelude, c.items, c.cx, c.state, tests, true, false, Some(u), roots)
+fn unit_c(ds: lower.Decls, files: List[diag.Source], starts: List[List[Int]], tests: Bool, u: Str, roots: Option[List[Str]], machine: Str) -> native.UnitC {
+    let (prog, ro, uses) = lower.lower_unit(ds, tests, Some(u), roots)
     let mut exported: Map[Str, Bool] = map()
     for f in uses.externs {
         exported[f.fname] = true
     }
-    let mut root: Map[Str, Bool] = map()
-    for r in roots ?? [] {
-        root[r] = true
+    for n in ds.unit_fns(u, roots) {
+        exported[lower.c_name(n)] = true
     }
-    for i in c.items {
-        match i {
-            IFn(d) if d.generics.is_empty() && unit_name(d.name) == u && (roots.is_none() || root.contains(d.name)) => {
-                exported[lower.c_name(d.name)] = true
-            },
-            _ => {},
-        }
-    }
-    let prog = pure.cse(prog, false)
+    // sharing repeated calls makes the program faster, not the build: the
+    // debug backend goes without
+    let prog = if machine == "" { pure.cse(prog, false) } else { prog }
     let prog = { prog with fns: prog.fns.map(own.function) }
     let mut calls: Map[Str, Bool] = map()
     for n in uses.calls {
@@ -2480,7 +2488,7 @@ fn unit_c(c: typecheck.Checked, files: List[diag.Source], tests: Bool, u: Str, r
         // the debug backend writes what it can; the rest is C beside it:
         // thunks, named by their text, which any unit may share, and the
         // functions left to C whole
-        let m = mc.unit(ro, files, prog.fns, exported, "_" + hash.md5_hex(("thunks\0" + machine).to_bytes()).slice(0, 8))
+        let m = mc.unit(ro, files, starts, prog.fns, exported, "_" + hash.md5_hex(("thunks\0" + machine).to_bytes()).slice(0, 8))
         // a thunk that makes a closure with captures stays with the
         // closure's function, whose C defines the closure's environment
         let shared = |f: ir.Fn| f.fname.starts_with("wth_") && !makes_env(f.body)
@@ -2493,11 +2501,11 @@ fn unit_c(c: typecheck.Checked, files: List[diag.Source], tests: Bool, u: Str, r
         // with nothing left for C (no fallbacks or entry), the unit is its
         // object alone
         let alone = whole.is_empty() && prog.main == "" && prog.tests.is_empty() && prog.benches.is_empty()
-        let side = if alone { "" } else { cgen.unit_program(ro, files, { prog with fns: whole }, sources.runtime(), uses.externs + m.natives + thunks, beside) }
-        let tc = || if thunks.is_empty() { "" } else { weak_thunks(cgen.unit_program(ro, files, { prog with fns: thunks, main: "", tests: [], benches: [] }, sources.runtime(), uses.externs + m.natives + whole, beside)) }
+        let side = if alone { "" } else { cgen.unit_program(ro, files, starts, { prog with fns: whole }, sources.runtime(), uses.externs + m.natives + thunks, beside) }
+        let tc = || if thunks.is_empty() { "" } else { weak_thunks(cgen.unit_program(ro, files, starts, { prog with fns: thunks, main: "", tests: [], benches: [] }, sources.runtime(), uses.externs + m.natives + whole, beside)) }
         return native.UnitC { c: side, calls: calls.keys().sort(), requests: requests.keys().sort(), obj: elf.write(elf.x86_64(), m.obj).to_str(), thunks: tc, thunk_names: thunks.map(|f| f.fname).sort() }
     }
-    native.UnitC { c: cgen.unit_program(ro, files, prog, sources.runtime(), uses.externs, exported), calls: calls.keys().sort(), requests: requests.keys().sort(), obj: "", thunks: || "", thunk_names: [] }
+    native.UnitC { c: cgen.unit_program(ro, files, starts, prog, sources.runtime(), uses.externs, exported), calls: calls.keys().sort(), requests: requests.keys().sort(), obj: "", thunks: || "", thunk_names: [] }
 }
 
 fn makes_env(ss: List[ir.Stmt]) -> Bool {
@@ -2517,12 +2525,12 @@ fn weak_thunks(c: Str) -> Str {
 // the instances the units request (lower.encode_request) and what they
 // reach, every other function another unit's; with the names of the
 // functions the units call (UnitC.requests), which stay external.
-fn part_c(c: typecheck.Checked, files: List[diag.Source], requests: List[Str]) -> Option[native.UnitC] {
+fn part_c(ds: lower.Decls, files: List[diag.Source], starts: List[List[Int]], requests: List[Str]) -> Option[native.UnitC] {
     let mut part: List[(Str, Str, List[(Str, types.Ty)])] = []
     for r in requests {
         part.push(lower.decode_request(r)?)
     }
-    let (prog, ro, uses) = lower.lower_unit(c.prelude, c.items, c.cx, c.state, false, true, false, Some(""), None, Some(part))
+    let (prog, ro, uses) = lower.lower_unit(ds, false, Some(""), None, Some(part))
     let mut exported: Map[Str, Bool] = map()
     for f in uses.externs {
         exported[f.fname] = true
@@ -2534,7 +2542,7 @@ fn part_c(c: typecheck.Checked, files: List[diag.Source], requests: List[Str]) -
         calls[n] = true
     }
     let keep = part.map(|r| if r.2.is_empty() { lower.c_name(r.1) } else { lower.unit_instance_name(lower.c_name(r.1), r.0) })
-    Some(native.UnitC { c: cgen.unit_program(ro, files, prog, sources.runtime(), uses.externs, exported), calls: calls.keys().sort(), requests: keep, obj: "", thunks: || "", thunk_names: [] })
+    Some(native.UnitC { c: cgen.unit_program(ro, files, starts, prog, sources.runtime(), uses.externs, exported), calls: calls.keys().sort(), requests: keep, obj: "", thunks: || "", thunk_names: [] })
 }
 
 // ---------- run, test, new: what bin/main.ml did ----------
