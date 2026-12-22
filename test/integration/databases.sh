@@ -40,13 +40,13 @@ docker run -d --name limen-it-pg-tls -e POSTGRES_USER=app -e POSTGRES_PASSWORD=s
   sh -c 'cp /certs/server.crt /certs/server.key /tmp/ && chown postgres /tmp/server.* && chmod 600 /tmp/server.key && exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/server.crt -c ssl_key_file=/tmp/server.key' >/dev/null
 docker run -d --name limen-it-redis-tls -v "$out:/certs:ro" -p "127.0.0.1:$rdt:6380" redis:7 \
   redis-server --port 0 --tls-port 6380 --tls-cert-file /certs/server.crt --tls-key-file /certs/server.key --tls-ca-cert-file /certs/ca.pem --tls-auth-clients no >/dev/null
-# started with room for a statement of more than one packet (16 MB)
+# $4: more options. Started with room for a statement of more than one packet (16 MB)
 mysql() {
   docker run -d --name "$1" -e MYSQL_ROOT_PASSWORD=root -e MYSQL_USER=app -e MYSQL_PASSWORD=secret -e MYSQL_DATABASE=app -v "$out:/certs:ro" -p "127.0.0.1:$2:3306" "$3" \
-    --ssl-ca=/certs/ca.pem --ssl-cert=/certs/server.crt --ssl-key=/certs/server.key --max-allowed-packet=64M >/dev/null
+    --ssl-ca=/certs/ca.pem --ssl-cert=/certs/server.crt --ssl-key=/certs/server.key --max-allowed-packet=64M $4 >/dev/null
 }
-mysql limen-it-mysql "$my" mysql:8.4
-mysql limen-it-mariadb "$maria" mariadb:11.4
+mysql limen-it-mysql "$my" mysql:8.4 ""
+mysql limen-it-mariadb "$maria" mariadb:11.4 --plugin-load-add=auth_ed25519
 for c in limen-it-pg limen-it-pg-tls; do
   i=0
   until docker exec $c pg_isready -U app -h 127.0.0.1 >/dev/null 2>&1; do

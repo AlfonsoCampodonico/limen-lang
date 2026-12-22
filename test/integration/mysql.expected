@@ -11,6 +11,11 @@ Some(Sample { id: 3, note: Some("x'; DROP TABLE samples; -- \\"), ratio: 1.5, bl
 rows 16384
 16777200 bytes true
 17000000 bytes true
+prepared 1 time for 100 runs
+Ok([[Int(7)]]) Ok([[Int(7)]])
+Ok([[Int(7), Null]])
+Ok([[Int(7), Null]])
+[true, true, true, true]
 nested: Err(Failed("mysql: a transaction is already open on this connection"))
 Err(Failed("no")) 3
 pool 20 of 20
@@ -28,7 +33,14 @@ Some(Sample { id: 3, note: Some("x'; DROP TABLE samples; -- \\"), ratio: 1.5, bl
 rows 16384
 16777200 bytes true
 17000000 bytes true
+prepared 1 time for 100 runs
+Ok([[Int(7)]]) Ok([[Int(7)]])
+Ok([[Int(7), Null]])
+Ok([[Int(7), Null]])
+[true, true, true, true]
 nested: Err(Failed("mysql: a transaction is already open on this connection"))
 Err(Failed("no")) 3
 pool 20 of 20
 after losing connections 8 of 8
+ed25519: ok Failed("mysql: Access denied for user 'signs'
+ed25519: ok Failed("mysql: Access denied for user 'signs'

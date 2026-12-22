@@ -953,9 +953,9 @@ frames can hang or crash the program, and the debug backend does better.
     forgets), which now has to connect again.
   - OpenSSL older than 3.5, which Ubuntu 24.04 and Debian 12 have.
 - MySQL is done, with MariaDB: `mysql` in the standard library, used as
-  `postgres` is, with a pool that replaces connections the server closed.
-  Left for later: keeping statements prepared between runs, which would
-  save a round trip each time, and MariaDB's `ed25519` login.
+  `postgres` is, with a pool that replaces connections the server closed,
+  statements that stay prepared between runs, and MariaDB's `ed25519`
+  login.
 - Lower-level code. Limen stays a reference-counted language without raw
   pointers: calling C, under the `Foreign` capability, stays the way to go
   lower.
