@@ -136,9 +136,9 @@ an empty image (it needs [Zig](https://ziglang.org), which carries each
 target's C library).
 
 **Tooling.** One `limen` command builds, runs, tests (including property
-tests and examples in doc comments), formats, lints, documents and serves a
-language server. `limen check` and `limen test` with no file cover the whole
-project.
+tests, fuzz tests and examples in doc comments), formats, lints, documents
+and serves a language server. `limen check` and `limen test` with no file
+cover the whole project.
 
 **Written in itself.** The compiler is written in Limen (`selfhost/`), and
 builds from a C seed with nothing but a C compiler.

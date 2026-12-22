@@ -1,0 +1,7 @@
+fuzz "never ends" for all (s: Str) from ["han"] {
+    let mut n = 0
+    while s.starts_with("hang") {
+        n = n + 1
+        keep(n)
+    }
+}
