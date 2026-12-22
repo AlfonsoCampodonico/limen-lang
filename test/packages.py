@@ -609,14 +609,16 @@ for name, caps, why in [("http", ["net", "listen", "clock"], "server time limits
                         ("redis", ["net"], ""),
                         ("kube", ["net", "fs", "env", "exec", "clock"], "the service account and the API server's address, a kubeconfig's exec plugin"),
                         ("http2", ["net", "listen", "clock"], "the server, deadlines"),
+                        ("quic", ["net", "listen", "clock", "rand"], "timers, keys and ids"),
+                        ("http3", ["net", "listen", "clock", "rand"], "as quic, which it runs on"),
                         ("metrics", ["clock"], "instrument's timings"),
                         ("trace", ["net", "clock", "rand", "stdout", "stderr", "fs"], "exporters, span times, ids, span.logger"),
                         ("otlp", ["net", "clock", "stdout", "stderr", "fs"], "exporters, times, logs.logger"),
                         ("ui", ["ui", "foreign=limen_ui"], "windows, their backends")]:
     got = deps.get(name, {}).get("caps", [])
     ok("std-manifest-" + name, got == caps, "%s: %s, want %s (%s)" % (name, got, caps, why))
-ok("std-manifest-trust", manifest.get("trust", {}).get("foreign") == ["sql", "crypto", "protobuf", "http", "http2", "metrics", "prop", "arena", "ui"], repr(manifest.get("trust")))
-with_caps = {"http", "sql", "time", "log", "path", "uuid", "postgres", "redis", "stream", "websocket", "crypto", "kube", "http2", "grpc", "metrics", "trace", "otlp", "ui"}
+ok("std-manifest-trust", manifest.get("trust", {}).get("foreign") == ["sql", "crypto", "protobuf", "http", "http2", "metrics", "prop", "arena", "ui", "quic", "http3"], repr(manifest.get("trust")))
+with_caps = {"http", "sql", "time", "log", "path", "uuid", "postgres", "redis", "stream", "websocket", "crypto", "kube", "http2", "quic", "http3", "grpc", "metrics", "trace", "otlp", "ui"}
 ok("std-manifest-pure", all(n in with_caps or not d.get("caps") for n, d in deps.items()), "the others are pure")
 # the real standard library checks against it, with no limen.toml of the program's
 put("std/main.lmn", "use http\nuse json\n\nfn main(root: Root) {\n    root.stdout.print(http.reason(200))\n}\n")

@@ -4502,6 +4502,8 @@ static WCap *w_udp_cap(int kind, int fd, WCap *from) {
   if (getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &n, &nl) == 0 && n < want) setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &want, sizeof want);
   WCap *c = cap_new(kind);
   c->fd = fd;
+  /* the Net's trust and certificate, for QUIC over it */
+  if (kind == CAP_UDP_CONN && from->client) c->client = w_tls_client_dup(from->client);
   w_rv_inherit(c, from);
   return c;
 }
@@ -4628,6 +4630,8 @@ W_RT WStr *Cap_udp_address(WCap *peer) {
 #ifdef LIMEN_TLS
 W_RT void w_tls_release(WCap *c) {
   if (c->kind == CAP_LISTENER) SSL_CTX_free((SSL_CTX *)c->tls);
+  else if (c->kind == CAP_UDP_CONN) vquic_free((VQuic *)c->tls);
+  else if (c->kind == CAP_UDP_LISTENER) vquic_server_free((VQuicServer *)c->tls);
   else vtls_free((VTls *)c->tls);
   c->tls = NULL;
 }
@@ -4743,6 +4747,69 @@ W_RT WStr *w_crypto(int64_t op, WStr *a, WStr *b, WStr *c, WStr *d) {
   free(out);
   return s;
 }
+/* The quic module's runtime helper: the TLS handshakes of the connection
+   over a UdpConn, or of those over a UdpListener, told apart by id (see
+   limen_tls.h). op 1 starts a client's (a: the host to check the server
+   against, b: ALPN in wire form, c: transport parameters) and 2 a server's
+   (a: certificate, b: key, c: ALPN); 3 starts the server's handshake id
+   (c: transport parameters) and 4 ends it. 5 is a step: a holds the peer's
+   messages of the level, and the events come back. A status byte is first,
+   0 for success and 1 for an error message. */
+static WStr *w_status(int bad, const void *p, size_t n) {
+  WStr *s = Str_new((int64_t)n + 1);
+  s->data[0] = (char)bad;
+  if (n) memcpy(s->data + 1, p, n);
+  return s;
+}
+/* datagrams go out whole or not at all (RFC 9000, section 14) */
+static void w_udp_whole(int fd) {
+  int one = 1;
+#if defined(IP_MTU_DISCOVER) && defined(IP_PMTUDISC_PROBE)
+  int probe = IP_PMTUDISC_PROBE;
+  setsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &probe, sizeof probe);
+#elif defined(IP_DONTFRAG)
+  setsockopt(fd, IPPROTO_IP, IP_DONTFRAG, &one, sizeof one);
+#endif
+#ifdef IPV6_DONTFRAG
+  setsockopt(fd, IPPROTO_IPV6, IPV6_DONTFRAG, &one, sizeof one);
+#endif
+  (void)one;
+  /* one socket carries every stream, so a burst must fit; the system caps
+     what it gives */
+  int room = 4 << 20;
+  setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &room, sizeof room);
+  setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &room, sizeof room);
+}
+W_RT WStr *w_quic(WCap *s, int64_t op, int64_t id, int64_t level, WStr *a, WStr *b, WStr *c) {
+  char err[400] = "";
+  bool server = s->kind == CAP_UDP_LISTENER;
+  int fd = w_sock_enter(s);
+  if (fd < 0) return w_status(1, "socket is closed", 16);
+  WStr *r = NULL;
+  if ((op == 1 && !server) || (op == 2 && server)) {
+    if (s->tls) snprintf(err, sizeof err, "quic: the socket already has its handshake");
+    else if (server) s->tls = vquic_server(a->data, (size_t)a->len, b->data, (size_t)b->len, (const unsigned char *)c->data, (size_t)c->len, err, sizeof err);
+    else if (a->len <= 0 || a->len >= 256 || memchr(a->data, 0, (size_t)a->len)) snprintf(err, sizeof err, "quic: no server name to check");
+    else {
+      char h[256];
+      memcpy(h, a->data, (size_t)a->len); h[a->len] = 0;
+      s->tls = vquic_client((VTlsClient *)s->client, h, (const unsigned char *)b->data, (size_t)b->len, (const unsigned char *)c->data, (size_t)c->len, err, sizeof err);
+    }
+    if (!err[0]) w_udp_whole(fd);
+  } else if (!s->tls) snprintf(err, sizeof err, "quic: the socket has no handshake");
+  else if (op == 3 && server) (void)vquic_accept((VQuicServer *)s->tls, id, (const unsigned char *)c->data, (size_t)c->len, err, sizeof err);
+  else if (op == 4 && server) vquic_free(vquic_find((VQuicServer *)s->tls, id, 1));
+  else if (op == 5) {
+    VQuic *q = server ? vquic_find((VQuicServer *)s->tls, id, 0) : (VQuic *)s->tls;
+    if (q) {
+      vquic_step(q, (int)level, (const unsigned char *)a->data, (size_t)a->len);
+      r = w_status(0, q->ev.p, q->ev.n);
+    } else snprintf(err, sizeof err, "quic: the connection has no handshake");
+  } else snprintf(err, sizeof err, "quic: unknown operation %d", (int)op);
+  w_sock_leave(s);
+  if (r) return r;
+  return err[0] ? w_status(1, err, strlen(err)) : w_status(0, NULL, 0);
+}
 /* Conn.start_tls(host): a client TLS handshake on a connection that is
    already open, for protocols that start TLS inside plain TCP (Postgres's
    SSLRequest, Redis behind a proxy, SMTP's STARTTLS). The server's
@@ -4834,6 +4901,11 @@ W_RT WIo Cap_conn_start_tls(WCap *c, WStr *host) { (void)c; (void)host; return i
 W_RT WStr *w_crypto(int64_t op, WStr *a, WStr *b, WStr *c, WStr *d) {
   (void)op; (void)a; (void)b; (void)c; (void)d;
   const char *m = "crypto: this program was built without OpenSSL";
+  WStr *s = Str_new((int64_t)strlen(m) + 1); s->data[0] = 1; memcpy(s->data + 1, m, strlen(m)); return s;
+}
+W_RT WStr *w_quic(WCap *u, int64_t op, int64_t id, int64_t level, WStr *a, WStr *b, WStr *c) {
+  (void)u; (void)op; (void)id; (void)level; (void)a; (void)b; (void)c;
+  const char *m = "quic: this program was built without OpenSSL";
   WStr *s = Str_new((int64_t)strlen(m) + 1); s->data[0] = 1; memcpy(s->data + 1, m, strlen(m)); return s;
 }
 W_RT WIo Cap_listen_on_tls(WCap *l, WStr *addr, WStr *cert, WStr *key) {
@@ -6745,6 +6817,7 @@ W_WASM_REFUSE(WIo, Cap_udp_recv_from_within, (WCap *c, WCap *clock, int64_t ms))
 W_WASM_REFUSE(WIo, Cap_udp_send, (WCap *c, WStr *s))
 W_WASM_REFUSE(WStr *, Cap_udp_address, (WCap *peer))
 W_WASM_REFUSE(void, w_udp_to_free, (void *to))
+W_WASM_REFUSE(WStr *, w_quic, (WCap *u, int64_t op, int64_t id, int64_t level, WStr *a, WStr *b, WStr *c))
 W_WASM_REFUSE(WStr *, Cap_conn_protocol, (WCap *c))
 W_WASM_REFUSE(WIo, Cap_conn_start_tls, (WCap *c, WStr *host))
 W_WASM_REFUSE(WIo, Cap_conn_read, (WCap *c))

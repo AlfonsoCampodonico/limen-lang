@@ -1,0 +1,1115 @@
+// An HTTP/3 client and server (RFC 9114), written in Limen over QUIC (the
+// `quic` module), so over UDP, always encrypted. Requests and responses are
+// `http2`'s types, so one handler can answer both protocols.
+//
+//   let c = http3.connect(root.net, root.clock, root.rand, "api.example.com:443")?
+//   let r = c.get("/v1/items")?
+//   root.stdout.print("{r.status} {r.body.to_str()}")
+//   c.close()
+//
+// The grant is `net=api.example.com:443/udp`. A server answers each request
+// in a task of its own; with `listen=0.0.0.0:443/udp`:
+//
+//   let l = http3.listen(root.listen, root.clock, root.rand, "0.0.0.0:443", cert, key)?
+//   let e = http3.server().serve_forever(l, |r| http2.text(200, r.path))
+//
+// A browser asks over TCP first, and moves to HTTP/3 once a response there
+// says it can: serve HTTP/2 or HTTP/1.1 on the same port, and add the
+// header `http3.alt_svc(443)` gives to its responses.
+//
+// Several tasks may use one client at once: each request is a stream of its
+// own, and a lost packet holds back only the streams it carried. A
+// connection that nothing happens on for 30 seconds ends, without a word to
+// the client, whose next request is then an `Err`; one with a request under
+// way stays open.
+//
+// What it does: requests and responses with bodies and trailers, SETTINGS,
+// GOAWAY both ways, and header compression with QPACK's static table (see
+// `qpack`). What it does not: server push (deprecated in practice, and never
+// asked for), priorities (ignored), CONNECT, and datagrams.
+use arena
+use http
+use http2
+use qpack
+use quic
+
+// The runtime's line to stderr, for a handler that panicked (as in http).
+foreign "limen" {
+    fn limen_eprint(s: Str)
+}
+
+// HTTP/3's error codes (RFC 9114, section 8.1) that are used here.
+fn no_error() -> Int { 256 }
+
+fn internal_error() -> Int { 258 }
+
+fn creation_error() -> Int { 259 }
+
+fn closed_critical() -> Int { 260 }
+
+fn frame_unexpected() -> Int { 261 }
+
+fn frame_error() -> Int { 262 }
+
+fn excessive_load() -> Int { 263 }
+
+fn id_error() -> Int { 264 }
+
+fn settings_error() -> Int { 265 }
+
+fn missing_settings() -> Int { 266 }
+
+fn request_rejected() -> Int { 267 }
+
+fn request_cancelled() -> Int { 268 }
+
+fn message_error() -> Int { 270 }
+
+fn decompression_failed() -> Int { 512 }
+
+// The largest header block read, in bytes.
+fn max_block() -> Int { 65536 }
+
+// The header that tells a client HTTP/3 is spoken on this UDP port, for
+// `max_age` seconds: for the responses of the HTTP/1.1 or HTTP/2 server
+// beside it.
+pub fn alt_svc(port: Int, max_age: Int = 86400) -> http.Header {
+    http.Header { name: "alt-svc", value: "h3=\":{port}\"; ma={max_age}" }
+}
+
+// ---------- frames ----------
+
+fn frame(kind: Int, body: Bytes) -> Bytes {
+    let mut out = quic.varint(kind)
+    out.push_all(quic.varint(body.len()))
+    out.push_all(body)
+    out
+}
+
+// The first frame of a control stream, after the stream's type (0): the
+// largest header list this end takes. No dynamic table is the default.
+fn hello() -> Bytes {
+    let mut s = quic.varint(6)
+    s.push_all(quic.varint(262144))
+    bytes([0]) + frame(4, s)
+}
+
+// What comes next in a message.
+enum Piece {
+    Fields(List[(Str, Str)]),
+    Data(Bytes),
+    End,
+    // what is not yet whole
+    More,
+    // an error of the whole connection
+    Wrong(Int, Str),
+}
+
+// One message, a request or a response, as it is read.
+struct Reading {
+    buf: Bytes,
+    // the bytes of a DATA frame still to come
+    left: Int,
+    // the head has come, and the trailers
+    begun: Bool,
+    done: Bool,
+    // the stream ended
+    over: Bool,
+    head: List[(Str, Str)],
+    trailers: List[http.Header],
+    // the size of the body so far
+    size: Int,
+    // what the last step found
+    out: Piece,
+}
+
+// A stream with the message being read off it. A struct cannot hold the
+// `Shared` state (E0305), so it is reached through a function.
+struct Message {
+    conn: quic.Connection,
+    stream: quic.Stream,
+    step: fn(fn(Reading) -> Reading) -> Reading,
+    // the body's size so far was checked against a content-length
+    server: Bool,
+}
+
+fn message(conn: quic.Connection, stream: quic.Stream, server: Bool) -> Message {
+    let st = shared(Reading { buf: bytes([]), left: 0, begun: false, done: false, over: false, head: [], trailers: [], size: 0, out: More })
+    Message { conn, stream, step: |f| st.update(f), server }
+}
+
+// Take the next piece off what was read of a message.
+fn advance(r: Reading) -> Reading {
+    let mut n = r
+    n.out = More
+    while true {
+        if n.left > 0 {
+            if n.buf.is_empty() {
+                if n.over {
+                    n.out = Wrong(frame_error(), "the stream ended inside a frame")
+                }
+                return n
+            }
+            let k = n.left.min(n.buf.len())
+            n.out = Data(n.buf.slice(0, k))
+            n.buf = n.buf.slice(k, n.buf.len())
+            n.left = n.left - k
+            n.size = n.size + k
+            return n
+        }
+        if n.buf.is_empty() && n.over {
+            n.out = End
+            return n
+        }
+        let whole = match quic.varint_at(n.buf, 0) {
+            Some((kind, p)) => quic.varint_at(n.buf, p).map(|x| (kind, x.0, x.1)),
+            None => None,
+        }
+        let Some((kind, len, at)) = whole else {
+            if n.over {
+                n.out = Wrong(frame_error(), "the stream ended inside a frame")
+            }
+            return n
+        }
+        if kind == 0 {
+            if !n.begun || n.done {
+                n.out = Wrong(frame_unexpected(), "a DATA frame out of place")
+                return n
+            }
+            n.buf = n.buf.slice(at, n.buf.len())
+            n.left = len
+            continue
+        }
+        if [2, 3, 4, 5, 6, 7, 8, 9, 13].contains(kind) {
+            n.out = Wrong(frame_unexpected(), "a frame of type {kind} on a request's stream")
+            return n
+        }
+        if kind == 1 && n.done {
+            n.out = Wrong(frame_unexpected(), "headers after the trailers")
+            return n
+        }
+        if len > max_block() {
+            n.out = Wrong(excessive_load(), "a frame of type {kind} with {len} bytes")
+            return n
+        }
+        if n.buf.len() - at < len {
+            if n.over {
+                n.out = Wrong(frame_error(), "the stream ended inside a frame")
+            }
+            return n
+        }
+        let body = n.buf.slice(at, at + len)
+        n.buf = n.buf.slice(at + len, n.buf.len())
+        if kind == 1 {
+            n.out = match qpack.decode(body) {
+                Ok(fs) => Fields(fs),
+                Err(m) => Wrong(decompression_failed(), m),
+            }
+            return n
+        }
+        // a frame of a type nobody knows is skipped
+    }
+    n
+}
+
+// The next piece of the message, waited for.
+fn next(self: Message, s: quic.Stream) -> Result[Piece, IoError] {
+    while true {
+        match (self.step)(advance).out {
+            More => match s.read().map_error(|e| reset_error(s, e))? {
+                Some(b) => {
+                    let _ = (self.step)(|r| {
+                        let mut n = r
+                        n.buf = if n.buf.is_empty() { b } else { n.buf + b }
+                        n
+                    })
+                },
+                None => {
+                    let _ = (self.step)(|r| { r with over: true })
+                },
+            },
+            Wrong(code, why) => {
+                self.conn.close(code, "http3: {why}")
+                return Err(Failed("http3: {why}"))
+            },
+            p => { return Ok(p) },
+        }
+    }
+    Ok(End)
+}
+
+// Why a stream's read failed: the name of the code the peer gave it up with.
+fn reset_error(s: quic.Stream, e: IoError) -> IoError {
+    match s.given_up() {
+        Some(code) => Failed("http3: the peer gave the stream up ({error_name(code)})"),
+        None => e,
+    }
+}
+
+fn error_name(code: Int) -> Str {
+    let names = ["H3_NO_ERROR", "H3_GENERAL_PROTOCOL_ERROR", "H3_INTERNAL_ERROR", "H3_STREAM_CREATION_ERROR", "H3_CLOSED_CRITICAL_STREAM", "H3_FRAME_UNEXPECTED", "H3_FRAME_ERROR", "H3_EXCESSIVE_LOAD", "H3_ID_ERROR", "H3_SETTINGS_ERROR", "H3_MISSING_SETTINGS", "H3_REQUEST_REJECTED", "H3_REQUEST_CANCELLED", "H3_REQUEST_INCOMPLETE", "H3_MESSAGE_ERROR", "H3_CONNECT_ERROR", "H3_VERSION_FALLBACK"]
+    if code < 256 { "error {code}" } else { names.get(code - 256) ?? "error {code}" }
+}
+
+// The message itself is malformed: only its stream ends.
+fn malformed(self: Message, why: Str) -> IoError {
+    self.stream.reset(message_error())
+    self.stream.stop(message_error())
+    Failed("http3: {why}")
+}
+
+// The message's head: the fields of its first header block, or of the one
+// after a response's informational ones.
+fn head(self: Message, s: quic.Stream) -> Result[List[(Str, Str)], IoError] {
+    let st = (self.step)(|r| r)
+    if st.begun {
+        return Ok(st.head)
+    }
+    while true {
+        match self.next(s)? {
+            Fields(fs) => {
+                let interim = !self.server && fs.any(|f| f.0 == ":status" && f.1.len() == 3 && f.1.starts_with("1"))
+                if !interim {
+                    let _ = (self.step)(|r| { r with begun: true, head: fs })
+                    return Ok(fs)
+                }
+            },
+            _ => { break },
+        }
+    }
+    Err(self.malformed(if self.server { "the client sent no request" } else { "the server ended the stream without a response" }))
+}
+
+// The next piece of the body, or None at its end. `length` is what
+// content-length says (-1 for nothing).
+fn body(self: Message, s: quic.Stream, length: Int) -> Result[Option[Bytes], IoError] {
+    while true {
+        match self.next(s)? {
+            Data(b) => {
+                if length >= 0 && (self.step)(|r| r).size > length {
+                    return Err(self.malformed("the body is longer than content-length says"))
+                }
+                return Ok(Some(b))
+            },
+            Fields(fs) => {
+                if fs.any(|f| f.0.starts_with(":") || !field_name(f.0) || !field_value(f.1)) {
+                    return Err(self.malformed("the trailers are malformed"))
+                }
+                let _ = (self.step)(|r| { r with done: true, trailers: fs.map(|f| http.Header { name: f.0, value: f.1 }) })
+            },
+            _ => {
+                if length >= 0 && (self.step)(|r| r).size != length {
+                    return Err(self.malformed("the body is not as long as content-length says"))
+                }
+                return Ok(None)
+            },
+        }
+    }
+    Ok(None)
+}
+
+fn trailers(self: Message) -> List[http.Header] {
+    (self.step)(|r| r).trailers
+}
+
+// ---------- control streams ----------
+
+// What came on the peer's control stream.
+struct Control {
+    buf: Bytes,
+    settled: Bool,
+    // the first stream the peer will not answer, -1 before a GOAWAY
+    goaway: Int,
+    // an error of the connection: its code, 0 for none
+    code: Int,
+    why: Str,
+}
+
+fn control() -> Control {
+    Control { buf: bytes([]), settled: false, goaway: -1, code: 0, why: "" }
+}
+
+// Read the frames in `more`. `server`: this end is one.
+fn control_frames(c: Control, more: Bytes, server: Bool) -> Control {
+    let mut n = c
+    n.buf = n.buf + more
+    let wrong = |code: Int, why: Str| { n with code, why }
+    while true {
+        let Some((kind, p)) = quic.varint_at(n.buf, 0) else {
+            return n
+        }
+        let Some((len, at)) = quic.varint_at(n.buf, p) else {
+            return n
+        }
+        if !n.settled && kind != 4 {
+            return wrong(missing_settings(), "the control stream does not start with SETTINGS")
+        }
+        if [0, 1, 2, 5, 6, 8, 9].contains(kind) || (kind == 4 && n.settled) || (kind == 13 && !server) {
+            return wrong(frame_unexpected(), "a frame of type {kind} on the control stream")
+        }
+        if len > max_block() {
+            return wrong(excessive_load(), "a frame of type {kind} with {len} bytes")
+        }
+        if n.buf.len() - at < len {
+            return n
+        }
+        let body = n.buf.slice(at, at + len)
+        n.buf = n.buf.slice(at + len, n.buf.len())
+        if kind == 4 {
+            n.settled = true
+            let mut i = 0
+            let mut seen: List[Int] = []
+            while i < body.len() {
+                let id = quic.varint_at(body, i)
+                let value = quic.varint_at(body, id.map(|x| x.1) ?? body.len())
+                let (Some((key, _)), Some((_, end))) = (id, value) else {
+                    return { n with code: frame_error(), why: "a malformed SETTINGS frame" }
+                }
+                if [0, 2, 3, 4, 5].contains(key) || seen.contains(key) {
+                    return { n with code: settings_error(), why: "setting {key} is out of place" }
+                }
+                seen.push(key)
+                i = end
+            }
+        } else if kind == 7 || kind == 3 || kind == 13 {
+            let id = match quic.varint_at(body, 0) {
+                Some((id, end)) if end == body.len() => id,
+                _ => { return { n with code: frame_error(), why: "a malformed frame of type {kind}" } },
+            }
+            if kind == 7 {
+                if (n.goaway >= 0 && id > n.goaway) || (!server && id & 3 != 0) {
+                    return { n with code: id_error(), why: "a GOAWAY of {id}" }
+                }
+                n.goaway = id
+            }
+        }
+    }
+    n
+}
+
+// ---------- fields ----------
+
+fn connection_header(name: Str) -> Bool {
+    ["connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade"].contains(name)
+}
+
+// A field name in lower case, of the bytes a token has.
+fn field_name(name: Str) -> Bool {
+    !name.is_empty() && name.bytes().all(|c| c >= 97 && c <= 122 || c >= 48 && c <= 57 || [33, 35, 36, 37, 38, 39, 42, 43, 45, 46, 94, 95, 96, 124, 126].contains(c))
+}
+
+fn field_value(v: Str) -> Bool {
+    !v.contains("\r") && !v.contains("\n") && !v.contains("\0")
+}
+
+// Headers as they are sent, or what HTTP/3 has no place for.
+fn checked(headers: List[http.Header]) -> Result[List[(Str, Str)], IoError] {
+    let mut fields: List[(Str, Str)] = []
+    for h in headers {
+        let name = h.name.to_lower()
+        if connection_header(name) || (name == "te" && h.value.trim().to_lower() != "trailers") {
+            return Err(Failed("http3: the `{h.name}` header has no place in HTTP/3"))
+        }
+        if !field_name(name) {
+            return Err(Failed("http3: `{h.name}` is not a header name"))
+        }
+        if !field_value(h.value) {
+            return Err(Failed("http3: the `{h.name}` header's value has a line break or a NUL"))
+        }
+        fields.push((name, h.value))
+    }
+    Ok(fields)
+}
+
+// The content-length among a head's fields: -1 without one, -2 for one that
+// is not a length.
+fn length_of(fields: List[(Str, Str)]) -> Int {
+    let mut length = -1
+    for (name, value) in fields {
+        if name == "content-length" {
+            let ok = !value.is_empty() && value.len() < 19 && value.bytes().all(|c| c >= 48 && c <= 57)
+            let n = if ok { value.parse_int() ?? -2 } else { -2 }
+            if n < 0 || (length >= 0 && n != length) {
+                return -2
+            }
+            length = n
+        }
+    }
+    length
+}
+
+// ---------- a client ----------
+
+// One connection to a server.
+pub struct Client {
+    conn: quic.Connection,
+    authority: Str,
+    // read what the server said on its control stream: the first stream it
+    // will not answer, -1 if it answers all
+    tend: fn() -> Int,
+}
+
+// Connect to `address` (`host:port`): the server's certificate is checked
+// as for `Net.connect_tls`, through `net`'s trust. An `Err` after 10
+// seconds without an answer: a network that drops UDP gives none, and
+// `http2.connect` is what to try then.
+pub fn connect(net: Net, clock: Clock, rand: Rand, address: Str) -> Result[Client, IoError] {
+    let conn = quic.connect(net, clock, rand, address, ["h3"])?
+    match conn.open_uni() {
+        Ok(s) => s.write(hello())?,
+        Err(e) => {
+            conn.close()
+            return Err(e)
+        },
+    }
+    let ctl = shared(control())
+    let streams: Shared[List[(quic.Stream, Int)]] = shared([])
+    let busy = atomic(0)
+    Ok(Client { conn, authority: address, tend: || {
+        // whichever task comes first does it for all
+        if busy.compare_and_set(0, 1) {
+            defer busy.set(0)
+            while let Ok(s) = conn.accept_within(0) {
+                let _ = streams.update(|xs| xs + [(s, -1)])
+            }
+            let now = streams.get()
+            let mut after: List[(quic.Stream, Int)] = []
+            for (s, kind) in now {
+                after.push((s, tend_stream(conn, s, kind, |b| ctl.update(|c| control_frames(c, b, false)))))
+            }
+            streams.set(after.filter(|x| x.1 != -2))
+        }
+        ctl.get().goaway
+    } })
+}
+
+// Read what there is on a stream the server opened, without waiting; its
+// kind, once known, or -2 when done with it.
+fn tend_stream(conn: quic.Connection, s: quic.Stream, kind: Int, take: fn(Bytes) -> Control) -> Int {
+    let mut k = kind
+    while true {
+        match s.within(0).read() {
+            Ok(Some(b)) => {
+                let mut rest = b
+                if k == -1 {
+                    // a stream's type comes whole in its first packet in
+                    // practice, and one that does not is not worth waiting for
+                    let (t, at) = quic.varint_at(b, 0) ?? (33, b.len())
+                    k = t
+                    rest = b.slice(at, b.len())
+                }
+                if s.two_way() || k == 1 {
+                    conn.close(creation_error(), "http3: the server opened a stream it may not")
+                    return -2
+                }
+                if k == 0 {
+                    let c = take(rest)
+                    if c.code != 0 {
+                        conn.close(c.code, "http3: {c.why}")
+                        return -2
+                    }
+                } else if k > 3 {
+                    s.stop(creation_error())
+                    s.release()
+                    return -2
+                }
+            },
+            Ok(None) => {
+                if k >= 0 && k <= 3 {
+                    conn.close(closed_critical(), "http3: the server closed a stream it needs")
+                }
+                s.release()
+                return -2
+            },
+            // nothing more yet, or the connection is over
+            Err(_) => { return k },
+        }
+    }
+    k
+}
+
+// End the connection. Requests still waiting end with an error.
+pub fn close(self: Client) {
+    self.conn.close(no_error(), "http3: the connection is closed")
+}
+
+// Send a request and wait for the whole response. `path` is the request
+// target (`/items?page=2`). As with `http2`, the headers of HTTP/1.1 that
+// are about the connection are refused, an error status is a response like
+// any other, and `Err` is for a request that got none.
+pub fn request(self: Client, method: Str, path: Str, headers: List[http.Header], body: Bytes) -> Result[http2.Response, IoError] {
+    self.exchange(method, path, headers, body, 0)
+}
+
+// A GET of `path`, with no body.
+pub fn get(self: Client, path: Str, headers: List[http.Header] = []) -> Result[http2.Response, IoError] {
+    self.exchange("GET", path, headers, bytes([]), 0)
+}
+
+// `request`, giving up after `ms` milliseconds: the stream is then given up
+// and the result is `Err(Failed("http3: timed out after MS ms"))`. The
+// connection stays usable.
+pub fn request_within(self: Client, ms: Int, method: Str, path: Str, headers: List[http.Header], body: Bytes) -> Result[http2.Response, IoError] {
+    self.exchange(method, path, headers, body, ms.max(1))
+}
+
+fn exchange(self: Client, method: Str, path: Str, headers: List[http.Header], body: Bytes, ms: Int) -> Result[http2.Response, IoError] {
+    let x = self.start(method, path, headers, ms, body.is_empty())?
+    defer x.end()
+    if body.len() <= 65536 {
+        // it fits what a new stream takes, so this does not wait
+        let _ = x.send(body)
+        let _ = x.close_send()
+        return x.whole()
+    }
+    // the server may answer before it has read it all, so read meanwhile;
+    // if it stops reading, its response says why
+    let mut r: Result[http2.Response, IoError] = Err(Failed("http3: no response"))
+    let _ = group g {
+        g.go(|| {
+            if x.send(body).is_ok() {
+                let _ = x.close_send()
+            }
+            0
+        })
+        r = x.whole()
+        if r.is_err() {
+            // nothing will read the rest
+            x.stream.reset(request_cancelled())
+        }
+    }
+    r
+}
+
+// The whole response.
+fn whole(self: Exchange) -> Result[http2.Response, IoError] {
+    let (status, headers) = self.head()?
+    let mut body = bytes([])
+    while let Some(b) = self.read()? {
+        body.push_all(b)
+    }
+    Ok(http2.respond(status, headers, body, self.trailers()))
+}
+
+// ---------- exchanges ----------
+
+// A request whose body is sent, and whose response is read, as they go. Open
+// one with `open` (or `open_within`), and end it with `end` once done with
+// it, however it went. One task may send while another reads.
+//
+//   let x = c.open("POST", "/chat", [])?
+//   defer x.end()
+//   x.send("hello".to_bytes())?
+//   x.close_send()?
+//   let (status, headers) = x.head()?
+//   while let Some(piece) = x.read()? { ... }
+//   let trailers = x.trailers()
+pub struct Exchange {
+    msg: Message,
+    stream: quic.Stream,
+    method: Str,
+    // the time limit given to `open_within`, for its message; 0 for none
+    ms: Int,
+}
+
+// Start a request with `headers` and a body to be sent with `send`.
+pub fn open(self: Client, method: Str, path: Str, headers: List[http.Header]) -> Result[Exchange, IoError] {
+    self.start(method, path, headers, 0, false)
+}
+
+// `open`, with every wait of the exchange ending `ms` milliseconds from now:
+// a wait still going then is `Err(Failed("http3: timed out after MS ms"))`.
+pub fn open_within(self: Client, ms: Int, method: Str, path: Str, headers: List[http.Header]) -> Result[Exchange, IoError] {
+    self.start(method, path, headers, ms.max(1), false)
+}
+
+fn start(self: Client, method: Str, path: Str, headers: List[http.Header], ms: Int, last: Bool) -> Result[Exchange, IoError] {
+    if !field_value(method) || method.is_empty() || !field_value(path) || path.is_empty() {
+        return Err(Failed("http3: a request needs a method and a path, on one line each"))
+    }
+    let fields = [(":method", method), (":scheme", "https"), (":authority", self.authority), (":path", path)] + checked(headers)?
+    if (self.tend)() >= 0 {
+        return Err(Failed("http3: the server is going away: no new requests"))
+    }
+    let s = if ms > 0 { self.conn.open_within(ms) } else { self.conn.open() }.map_error(|e| timed(e, ms))?
+    let x = Exchange { msg: message(self.conn, s, false), stream: s, method, ms }
+    match s.write(frame(1, qpack.encode(fields))) {
+        Ok(_) => {},
+        Err(e) => {
+            x.end()
+            return Err(timed(e, ms))
+        },
+    }
+    if last {
+        x.close_send()?
+    }
+    Ok(x)
+}
+
+// The error of a wait that ran out of time, with the limit it was given.
+fn timed(e: IoError, ms: Int) -> IoError {
+    match e {
+        Failed(m) if m == "quic: timed out" => Failed("http3: timed out after {ms} ms"),
+        other => other,
+    }
+}
+
+// Send a piece of the body, as the server takes it.
+pub fn send(self: Exchange, data: Bytes) -> Result[(), IoError] {
+    if data.is_empty() { Ok(()) } else { put(self.stream, data).map_error(|e| timed(e, self.ms)) }
+}
+
+// `data` in a DATA frame.
+fn put(s: quic.Stream, data: Bytes) -> Result[(), IoError] {
+    if data.len() <= 16384 {
+        return s.write(frame(0, data))
+    }
+    s.write(bytes([0]) + quic.varint(data.len()))?
+    s.write(data)
+}
+
+// End the body: the server sees the end of the request.
+pub fn close_send(self: Exchange) -> Result[(), IoError] {
+    self.stream.finish()
+}
+
+// Wait for the response's head: its status and headers.
+pub fn head(self: Exchange) -> Result[(Int, List[http.Header]), IoError] {
+    let fields = self.msg.head(self.stream).map_error(|e| timed(e, self.ms))?
+    let status = match fields[0] {
+        (":status", v) if v.len() == 3 => v.parse_int() ?? 0,
+        _ => 0,
+    }
+    let rest = fields.skip(1)
+    if status < 200 || rest.any(|f| !field_name(f.0) || !field_value(f.1) || connection_header(f.0)) || length_of(rest) == -2 {
+        return Err(self.msg.malformed("the response's head is malformed"))
+    }
+    Ok((status, rest.map(|f| http.Header { name: f.0, value: f.1 })))
+}
+
+// The next piece of the response's body, as it came, or None at its end
+// (when `trailers` has them). Waits for the head first.
+pub fn read(self: Exchange) -> Result[Option[Bytes], IoError] {
+    let (status, _) = self.head()?
+    // a response to HEAD, and a 304, say how long a body would have been
+    let bare = self.method == "HEAD" || status == 304
+    let length = if bare { -1 } else { length_of(self.msg.head(self.stream)?) }
+    self.msg.body(self.stream, length).map_error(|e| timed(e, self.ms))
+}
+
+// The header fields that came after the response's body, once `read` gave
+// None; none before.
+pub fn trailers(self: Exchange) -> List[http.Header] {
+    self.msg.trailers()
+}
+
+// Done with the exchange: what is still being sent or received is given up.
+pub fn end(self: Exchange) {
+    self.stream.cancel(request_cancelled())
+}
+
+// ---------- a server ----------
+
+// A UDP address where HTTP/3 connections are answered.
+pub struct Endpoint {
+    point: quic.Endpoint,
+}
+
+// Listen on `address` ("0.0.0.0:443", or port 0 for a free one); `cert` and
+// `key` are PEM text, as for `Listen.on_tls`.
+pub fn listen(listen: Listen, clock: Clock, rand: Rand, address: Str, cert: Str, key: Str) -> Result[Endpoint, IoError] {
+    Ok(Endpoint { point: quic.listen(listen, clock, rand, address, cert, key, ["h3"])? })
+}
+
+pub fn port(self: Endpoint) -> Int {
+    self.point.port()
+}
+
+// Stop answering at once: connections still open fail.
+pub fn close(self: Endpoint) {
+    self.point.close()
+}
+
+// Limits for a server's connections; `0` turns a time limit off. Make one
+// with `server()`.
+pub struct Server {
+    // one wait, of a handler, for more of a request's body or for the
+    // client to take more of the response
+    pub wait_ms: Int,
+    // connections at once, and requests handled at once on each
+    pub max_conns: Int,
+    pub max_streams: Int,
+    // the body read before a handler of whole requests is called
+    pub max_body: Int,
+    // write `http.panic_line` to stderr when a handler panics
+    pub log_panics: Bool,
+    // `serve_until`, from being told to stop to the last connection cut off
+    pub stop_ms: Int,
+    ..
+}
+
+// The default limits: 30 s for one wait, 10000 connections, 128 requests at
+// once on each, bodies of 64 MB, handler panics written to stderr, and 25 s
+// to stop.
+pub fn server() -> Server {
+    Server { wait_ms: 30000, max_conns: 10000, max_streams: 128, max_body: 67108864, log_panics: true, stop_ms: 25000 }
+}
+
+// Answer requests until the listener is closed or fails, each in its own
+// task: the body is read whole, then `handler` gives the response. A handler
+// that panics is a 500. Returns the error that stopped it.
+pub fn serve_forever(self: Server, l: Endpoint, handler: fn(http2.Request) -> http2.Response) -> IoError {
+    self.serve_calls_forever(l, |call| answer(call, handler))
+}
+
+// `serve_forever` for handlers that read the request and write the response
+// as they go. A handler that returns an error, panics or does not finish its
+// response gives the stream up.
+pub fn serve_calls_forever(self: Server, l: Endpoint, handler: fn(Call) -> Result[(), IoError]) -> IoError {
+    let never: Chan[()] = channel(0)
+    match self.serve_calls_until(l, never, handler) {
+        Ok(_) => Failed("http3: the listener is closed"),
+        Err(e) => e,
+    }
+}
+
+// `serve_forever` until `stop` closes: a server that stops cleanly.
+//
+//   let stop = root.signals.stop_requested()
+//   http3.server().serve_until(l, stop, handler)?
+//
+// Then new connections are not answered, each open one is sent GOAWAY and
+// refuses requests that start after it, requests under way finish, and each
+// connection closes once its last one has. What is left after `stop_ms` is
+// cancelled. Returns once every connection has ended.
+pub fn serve_until(self: Server, l: Endpoint, stop: Chan[()], handler: fn(http2.Request) -> http2.Response) -> Result[(), IoError] {
+    self.serve_calls_until(l, stop, |call| answer(call, handler))
+}
+
+// `serve_until` for handlers that read and write as they go. One whose
+// stream has no end of its own captures `stop` too and ends it there, or is
+// cut off after `stop_ms`.
+pub fn serve_calls_until(self: Server, l: Endpoint, stop: Chan[()], handler: fn(Call) -> Result[(), IoError]) -> Result[(), IoError] {
+    let point = { l.point with max_conns: self.max_conns, max_streams: self.max_streams, end_code: no_error() }
+    point.serve_until(stop, self.stop_ms, |c, told| self.run_conn(c, told, handler))
+}
+
+// One request being answered: its head, its body as it arrives, and the
+// response as the handler writes it. One task may read while another sends.
+pub struct Call {
+    // its body and trailers are empty: `read` and `trailers` have them
+    pub request: http2.Request,
+    msg: Message,
+    stream: quic.Stream,
+    length: Int,
+    server: Server,
+    // the response so far: 0 nothing, 1 its head, 2 whole. Move it on from
+    // one to another, and say whether it was there.
+    sent: fn(Int, Int) -> Bool,
+}
+
+fn run_conn(self: Server, c: quic.Connection, told: Chan[()], handler: fn(Call) -> Result[(), IoError]) {
+    let Ok(ctl) = c.open_uni() else {
+        return
+    }
+    if ctl.write(hello()).is_err() {
+        return
+    }
+    let running = atomic(0)
+    // the first stream not taken, and the first refused after a GOAWAY
+    let next_id = atomic(0)
+    let refuse = atomic(1 << 62)
+    // the streams of each kind the client opened, which may be one
+    let seen: Shared[List[Int]] = shared([])
+    let over: Chan[()] = channel(0)
+    let _ = group g interleaved {
+        g.go(|| {
+            select {
+                _t = told.recv() => (),
+                _o = over.recv() => { return },
+            }
+            let id = next_id.get()
+            refuse.set(id)
+            let _ = ctl.write(frame(7, quic.varint(id)))
+            if running.get() == 0 {
+                let _ = ctl.within(1000).flush()
+                c.close(no_error())
+            }
+        })
+        while let Ok(s) = c.accept() {
+            if !s.two_way() {
+                g.go(|| client_stream(c, s, |k| {
+                    let before = seen.get()
+                    let _ = seen.update(|xs| if xs.contains(k) { xs } else { xs + [k] })
+                    !before.contains(k)
+                }))
+                continue
+            }
+            if s.id >= refuse.get() {
+                // safe to send again on another connection
+                s.cancel(request_rejected())
+                continue
+            }
+            if s.id >= next_id.get() {
+                next_id.set(s.id + 4)
+            }
+            let _ = running.add(1)
+            g.go(|| {
+                self.run_call(c, s, handler)
+                if running.add(-1) == 0 && refuse.get() < 1 << 62 {
+                    c.close(no_error())
+                }
+            })
+        }
+        over.close()
+    }
+}
+
+// A one-way stream of the client's. `first`: is it the first of its kind?
+fn client_stream(c: quic.Connection, s: quic.Stream, first: fn(Int) -> Bool) {
+    defer s.release()
+    let mut buf = bytes([])
+    let mut kind = -1
+    let mut ctl = control()
+    while true {
+        match s.read() {
+            Ok(Some(b)) => {
+                if kind < 0 {
+                    buf.push_all(b)
+                    let Some((k, at)) = quic.varint_at(buf, 0) else {
+                        continue
+                    }
+                    kind = k
+                    if k == 1 || (k <= 3 && !first(k)) {
+                        c.close(creation_error(), "http3: the client opened a stream it may not")
+                        return
+                    }
+                    if k > 3 {
+                        // of a kind nobody knows
+                        s.stop(creation_error())
+                        return
+                    }
+                    buf = buf.slice(at, buf.len())
+                } else {
+                    buf = b
+                }
+                // with no dynamic table, QPACK's streams have nothing to say
+                if kind == 0 {
+                    ctl = control_frames(ctl, buf, true)
+                    if ctl.code != 0 {
+                        c.close(ctl.code, "http3: {ctl.why}")
+                        return
+                    }
+                }
+            },
+            Ok(None) => {
+                if kind >= 0 {
+                    c.close(closed_critical(), "http3: the client closed a stream it needs")
+                }
+                return
+            },
+            Err(_) => { return },
+        }
+    }
+}
+
+// Read a request's head and call the handler.
+fn run_call(self: Server, c: quic.Connection, s: quic.Stream, handler: fn(Call) -> Result[(), IoError]) {
+    let msg = message(c, s, true)
+    let (request, length) = match msg.head(self.timed(s)) {
+        Ok(fields) => match request_of(fields) {
+            Ok(x) => x,
+            Err(m) => {
+                let _ = msg.malformed(m)
+                s.release()
+                return
+            },
+        },
+        Err(_) => {
+            s.cancel(request_cancelled())
+            return
+        },
+    }
+    let sent = atomic(0)
+    let call = Call { request, msg, stream: s, length, server: self, sent: |from, to| sent.compare_and_set(from, to) }
+    match catch(|| handler(call)) {
+        Ok(_) => {},
+        Err(m) => call.report_panic(m),
+    }
+    if sent.get() < 2 {
+        s.cancel(internal_error())
+        return
+    }
+    // the client has its response; the rest of the request is not wanted
+    s.stop(no_error())
+    let _ = self.timed(s).flush()
+    s.release()
+}
+
+fn timed(self: Server, s: quic.Stream) -> quic.Stream {
+    if self.wait_ms > 0 { s.within(self.wait_ms) } else { s }
+}
+
+// The request a head's fields are, and its content-length (-1 without one),
+// or what is wrong with them (RFC 9114, sections 4.2 and 4.3).
+fn request_of(fields: List[(Str, Str)]) -> Result[(http2.Request, Int), Str] {
+    let mut pseudo: Map[Str, Str] = map()
+    let mut headers: List[http.Header] = []
+    let mut cookies: List[Str] = []
+    for (name, value) in fields {
+        if !field_value(value) {
+            return Err("a value with a line break or a NUL")
+        }
+        if name.starts_with(":") {
+            if !headers.is_empty() || !cookies.is_empty() || pseudo.contains(name) || ![":method", ":path", ":scheme", ":authority"].contains(name) {
+                return Err("`{name}` is out of place")
+            }
+            pseudo[name] = value
+        } else if !field_name(name) || connection_header(name) || (name == "te" && value != "trailers") {
+            return Err("`{name}` has no place in HTTP/3")
+        } else if name == "cookie" {
+            // a client may send each cookie in a field of its own
+            cookies.push(value)
+        } else {
+            headers.push(http.Header { name, value })
+        }
+    }
+    let length = length_of(fields)
+    if length == -2 {
+        return Err("a bad content-length")
+    }
+    if !cookies.is_empty() {
+        headers.push(http.Header { name: "cookie", value: cookies.join("; ") })
+    }
+    let method = pseudo.get(":method") ?? ""
+    let path = pseudo.get(":path") ?? ""
+    let scheme = pseudo.get(":scheme") ?? ""
+    if method == "" || scheme == "" || (!path.starts_with("/") && path != "*") {
+        return Err("a head without :method, :scheme or :path")
+    }
+    let host = http.find_header(headers, "host")
+    let authority = pseudo.get(":authority") ?? (host ?? "")
+    if authority == "" || (host ?? authority) != authority {
+        return Err("a head without one :authority")
+    }
+    let r = http2.new_request(method, path, headers, bytes([]))
+    Ok(({ r with scheme, authority }, length))
+}
+
+// Read the whole request, then send the handler's response.
+fn answer(call: Call, handler: fn(http2.Request) -> http2.Response) -> Result[(), IoError] {
+    let body = match call.body() {
+        Ok(b) => b,
+        Err(Failed(m)) if m == too_large() => {
+            return call.send_response(http2.text(413, "the request body is too large\n"))
+        },
+        Err(e) => { return Err(e) },
+    }
+    let req = { call.request with body, trailers: call.trailers() }
+    let r = match catch(|| arena.run(|| handler(req))) {
+        Ok(r) => r,
+        Err(m) => {
+            call.report_panic(m)
+            http2.text(500, "internal error\n")
+        },
+    }
+    let good = r.status >= 200 && r.status <= 999 && checked(r.headers).is_ok() && checked(r.trailers).is_ok()
+    call.send_response(if good { r } else { http2.text(500, "internal error\n") })
+}
+
+fn report_panic(self: Call, m: Str) {
+    if self.server.log_panics {
+        limen_eprint(http.panic_line(self.request.method, self.request.path, m))
+    }
+}
+
+fn too_large() -> Str {
+    "http3: the request body is too large"
+}
+
+fn send_response(self: Call, r: http2.Response) -> Result[(), IoError] {
+    let bare = r.status == 204 || r.status == 304
+    let mut headers = r.headers
+    if !bare && http.find_header(headers, "content-length").is_none() {
+        headers.push(http.Header { name: "content-length", value: "{r.body.len()}" })
+    }
+    self.send_head(r.status, headers)?
+    if !bare && self.request.method != "HEAD" {
+        self.send(r.body)?
+    }
+    self.finish(r.trailers)
+}
+
+// The next piece of the request's body, or None at its end. Reading gives
+// the client room to send more.
+pub fn read(self: Call) -> Result[Option[Bytes], IoError] {
+    self.msg.body(self.server.timed(self.stream), self.length).map_error(|e| waited(e, "for the request's body"))
+}
+
+fn waited(e: IoError, what: Str) -> IoError {
+    match e {
+        Failed(m) if m == "quic: timed out" => Failed("http3: timed out waiting {what}"),
+        other => other,
+    }
+}
+
+// The rest of the request's body, whole: an `Err` when it is larger than
+// the server's `max_body`.
+pub fn body(self: Call) -> Result[Bytes, IoError] {
+    if self.length > self.server.max_body {
+        return Err(Failed(too_large()))
+    }
+    let mut out = bytes([])
+    while let Some(b) = self.read()? {
+        out.push_all(b)
+        if out.len() > self.server.max_body {
+            return Err(Failed(too_large()))
+        }
+    }
+    Ok(out)
+}
+
+// The header fields that came after the request's body, once it is read.
+pub fn trailers(self: Call) -> List[http.Header] {
+    self.msg.trailers()
+}
+
+// Send the response's head. Once, before `send` and `finish`.
+pub fn send_head(self: Call, status: Int, headers: List[http.Header] = []) -> Result[(), IoError] {
+    if status < 200 || status > 999 {
+        return Err(Failed("http3: {status} is not a response's status"))
+    }
+    let fields = [(":status", "{status}")] + checked(headers)?
+    if !(self.sent)(0, 1) {
+        return Err(Failed("http3: the response's head was already sent"))
+    }
+    self.server.timed(self.stream).write(frame(1, qpack.encode(fields))).map_error(gone)
+}
+
+// Send a piece of the response's body, as the client takes it.
+pub fn send(self: Call, data: Bytes) -> Result[(), IoError] {
+    if !(self.sent)(1, 1) {
+        return Err(self.not_ready())
+    }
+    if data.is_empty() { Ok(()) } else { put(self.server.timed(self.stream), data).map_error(gone) }
+}
+
+fn gone(e: IoError) -> IoError {
+    waited(e, "for the client to take the response")
+}
+
+fn not_ready(self: Call) -> IoError {
+    Failed(if (self.sent)(0, 0) { "http3: the response's head comes before its body" } else { "http3: the response is already finished" })
+}
+
+// End the response, with trailers or without.
+pub fn finish(self: Call, trailers: List[http.Header] = []) -> Result[(), IoError] {
+    let fields = checked(trailers)?
+    if !(self.sent)(1, 2) {
+        return Err(self.not_ready())
+    }
+    if !fields.is_empty() {
+        self.server.timed(self.stream).write(frame(1, qpack.encode(fields))).map_error(gone)?
+    }
+    self.stream.finish()
+}
