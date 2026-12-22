@@ -1301,9 +1301,8 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, ne
         let t0 = phases.now(cx.tm)
         let nonce = "{rand.int(0, 1 << 30)}-{rand.int(0, 1 << 30)}"
         let tmp = exe + ".units-" + nonce
-        // LIMEN_BACKEND=native: the units' functions as machine code
-        // (selfhost/mc.lmn)
-        let machine = if n.var("LIMEN_BACKEND") == "native" { native_for(n, m.on, exec, env) } else { "" }
+        // the units' functions as machine code (selfhost/mc.lmn)
+        let machine = if wants_native(n, m.on) { native_for(n, m.on, exec, env) } else { "" }
         let backend = if machine != "" { "native" } else { "c" }
         let (m0, k0) = match plan {
             Some(p) => (p.memo, p.known),
@@ -1317,15 +1316,18 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, ne
         }
         let us = units_of(f.loaded.items, f.loaded.files, f.loaded, m.tests, kept_values.merge(unit_values(f.consts)), mut memo, mut known)
         // a unit's object depends on the backend that made it (the keys
-        // checking is skipped by stay as they are)
-        let units = if backend == "native" { us.units.map(|u| { u with key: "native\0" + machine + "\0" + u.key }) } else { us.units }
+        // checking is skipped by stay as they are), and the program's own
+        // on the directory a debugger finds their files in
+        let units = if backend == "native" {
+            us.units.map(|u| { u with key: "native\0" + machine + "\0" + (if u.lib { "" } else { cx.place.cwd + "\0" }) + u.key })
+        } else { us.units }
         let skipped = match plan {
             Some(p) => p.skipped,
             None => map(),
         }
         let ds = lower.declare(c.prelude, c.items, c.cx, c.state, true, false)
         let starts = diag.starts(f.files)
-        let how = if backend == "native" { (machine, us.part) } else { ("", "") }
+        let how = if backend == "native" { (machine, us.part, cx.place.absolute(cx.place.cwd)) } else { ("", "", "") }
         let part = if backend == "native" { "native\0" + machine + "\0" + us.part } else { us.part }
         let objs = builder.unit_objects(units, part, |u, roots| if skipped.contains(u) { None } else {
             Some(unit_c(ds, f.files, starts, m.tests && u == "", u, roots, how))
@@ -2382,6 +2384,18 @@ fn keep_checked(fs: Fs, n: native.Setting, p: Plan, us: Units, f: Front, used: L
     let _ = fs.write(n.in_fs(r), lines.join("\n") + "\n")
 }
 
+// Whether a development build's functions are made machine code by the
+// debug backend: LIMEN_BACKEND says ("native" or "c"), and otherwise they
+// are for this machine, with a C compiler known to be its own (a wrapper
+// may add a sanitizer, which has to see every function's C).
+fn wants_native(n: native.Setting, on: Option[target.Target]) -> Bool {
+    match n.var("LIMEN_BACKEND") {
+        "native" => true,
+        "" => on.is_none() && ["", "cc", "gcc", "clang"].contains(n.var("CC")),
+        _ => false,
+    }
+}
+
 // The machine a build is for, as the debug backend names it (`uname
 // -sm`'s words), or "" when it makes no code for it. Where LIMEN_PLATFORM
 // stands in for the machine, the code is still this machine's C compiler's,
@@ -2513,9 +2527,10 @@ fn file_digest(text: Str, bodies: List[(Int, Int)], placed: List[(Int, Int)], ge
 // the other units' functions it calls declared, repeated pure calls
 // reused within it and ownership placed by the plain convention (every
 // parameter owned: borrowing is not known across units).
-// `machine`: with the debug backend, the machine and the shared part's digest (units_of),
-// which the thunks' names carry: their C depends on the program's types.
-fn unit_c(ds: lower.Decls, files: List[diag.Source], starts: List[List[Int]], tests: Bool, u: Str, roots: Option[List[Str]], machine: (Str, Str)) -> native.UnitC {
+// `machine`: with the debug backend, the machine, the shared part's digest
+// (units_of), which the thunks' names carry, since their C depends on the
+// program's types, and the directory a debugger finds the files in.
+fn unit_c(ds: lower.Decls, files: List[diag.Source], starts: List[List[Int]], tests: Bool, u: Str, roots: Option[List[Str]], machine: (Str, Str, Str)) -> native.UnitC {
     let (prog, ro, uses) = lower.lower_unit(ds, tests, Some(u), roots)
     let mut exported: Map[Str, Bool] = map()
     for f in uses.externs {
@@ -2546,11 +2561,12 @@ fn unit_c(ds: lower.Decls, files: List[diag.Source], starts: List[List[Int]], te
 // rest is C beside it: thunks, named by their text, which any unit may
 // share, and the functions left to C whole. `cores`: so many objects,
 // written at once.
-fn native_c(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], prog: ir.Program, uses: lower.Uses, exported: Map[Str, Bool], machine: (Str, Str), cores: Int, keep: Option[List[Str]]) -> native.UnitC {
+fn native_c(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], prog: ir.Program, uses: lower.Uses, exported: Map[Str, Bool], machine: (Str, Str, Str), cores: Int, keep: Option[List[Str]]) -> native.UnitC {
     let tag = "_" + hash.md5_hex(("thunks\0" + machine.1).to_bytes()).slice(0, 8)
     let parts = par.tasks((0..<cores).map(|k| k), |k| {
         let m = mc.unit(ro, files, starts, prog.fns, exported, tag, machine.0, k, cores)
-        let written = if m.obj.apple { macho.write(m.obj) } else { elf.write(m.obj) }
+        let o = { m.obj with debug: { m.obj.debug with dir: machine.2 } }
+        let written = if o.apple { macho.write(o) } else { elf.write(o) }
         (written.to_str(), m.side, m.natives)
     })
     let natives = parts.flat_map(|p| p.2)
@@ -2615,7 +2631,7 @@ fn weak_thunks(c: Str) -> Str {
 // the instances the units request (lower.encode_request) and what they
 // reach, every other function another unit's; with the names of the
 // functions the units call (UnitC.requests), which stay external.
-fn part_c(ds: lower.Decls, files: List[diag.Source], starts: List[List[Int]], requests: List[Str], machine: (Str, Str)) -> Option[native.UnitC] {
+fn part_c(ds: lower.Decls, files: List[diag.Source], starts: List[List[Int]], requests: List[Str], machine: (Str, Str, Str)) -> Option[native.UnitC] {
     let mut part: List[(Str, Str, List[(Str, types.Ty)])] = []
     for r in requests {
         part.push(lower.decode_request(r)?)

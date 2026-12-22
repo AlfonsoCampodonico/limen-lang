@@ -67,6 +67,31 @@ pub enum Node[M] {
     Grow(Node[M]),
     // shown, but not for use now
     Disabled(Node[M]),
+    // the window's menus, and what it shows: around the whole view only
+    Menus(List[Menu[M]], Node[M]),
+    ..
+}
+
+// A menu: its title and what is in it.
+pub struct Menu[M] {
+    pub title: Str,
+    pub entries: List[Entry[M]],
+}
+
+// A line of a menu.
+pub enum Entry[M] {
+    // its text, the keys that choose it from anywhere in the window, and its
+    // message. The keys are one letter, digit or sign, with the platform's
+    // command key: "S" is Command-S on macOS and Ctrl+S on Linux, "shift+S"
+    // and "alt+S" ask for those too, and "" is for none
+    Item(Str, Str, M),
+    // the same, with a tick or without
+    Tick(Str, Str, Bool, M),
+    // shown, but not for use now
+    Off(Entry[M]),
+    // a line between others
+    Line,
+    Submenu(Menu[M]),
     ..
 }
 
@@ -105,6 +130,7 @@ fn face[M](n: Node[M]) -> Face {
         Rows(items, i, _) => { plain("w") with items: items, value: i ?? -1 },
         Grow(x) => { face(x) with grow: true },
         Disabled(x) => { face(x) with off: true },
+        Menus(_, x) => face(x),
     }
 }
 
@@ -118,7 +144,7 @@ fn children[M](n: Node[M]) -> List[Node[M]] {
     match n {
         Column(xs) | Row(xs) => xs,
         Scroll(x) => [x],
-        Grow(x) | Disabled(x) => children(x),
+        Grow(x) | Disabled(x) | Menus(_, x) => children(x),
         _ => [],
     }
 }
@@ -126,7 +152,7 @@ fn children[M](n: Node[M]) -> List[Node[M]] {
 // The widget itself, out of what only places it.
 fn core[M](n: Node[M]) -> Node[M] {
     match n {
-        Grow(x) | Disabled(x) => core(x),
+        Grow(x) | Disabled(x) | Menus(_, x) => core(x),
         _ => n,
     }
 }
@@ -155,6 +181,8 @@ struct Out {
     ops: List[Str],
     next: Int,
     live: Map[Int, Live],
+    // the menus' fields, as last sent
+    menus: List[Str],
 }
 
 // An operation: how many fields, then each as its length and its bytes.
@@ -327,6 +355,61 @@ fn said[M](shown: Shown[M], id: Int, seq: Int, value: Int, text: Str, mut o: Out
     }
 }
 
+// ---------- menus ----------
+
+// A line of the menus as the backends know it, and its message. The kinds:
+// "<" begins a menu and ">" ends it, "i" is an item, "k" one with a tick or
+// a place for it, and "-" a line.
+struct Choosable[M] {
+    // kind, text, keys, and "u" when it can be used and "t" when ticked
+    fields: List[Str],
+    msg: Option[M],
+}
+
+fn listed[M](m: Menu[M]) -> List[Choosable[M]] {
+    let mut out = [Choosable { fields: ["<", m.title, "", "u"], msg: None }]
+    for e in m.entries {
+        out = out + entry(e, true)
+    }
+    out.push(Choosable { fields: [">", "", "", ""], msg: None })
+    out
+}
+
+fn entry[M](e: Entry[M], on: Bool) -> List[Choosable[M]] {
+    let can = if on { "u" } else { "" }
+    let msg = |m: M| if on { Some(m) } else { None }
+    match e {
+        Item(text, keys, m) => [Choosable { fields: ["i", text, keys, can], msg: msg(m) }],
+        Tick(text, keys, ticked, m) => [Choosable { fields: ["k", text, keys, if ticked { can + "t" } else { can }], msg: msg(m) }],
+        Off(x) => entry(x, false),
+        Line => [Choosable { fields: ["-", "", "", ""], msg: None }],
+        Submenu(m) => listed(m),
+    }
+}
+
+fn menus[M](n: Node[M]) -> List[Choosable[M]] {
+    match n {
+        Menus(ms, _) => ms.flat_map(listed),
+        _ => [],
+    }
+}
+
+// The menus, when they differ from what the window has.
+fn put_menus[M](n: Node[M], mut o: Out) {
+    let fields = menus(n).flat_map(|c| c.fields)
+    if fields != o.menus {
+        o.menus = fields
+        op(mut o, ["M"] + fields)
+    }
+}
+
+// The message of the line that was number `i` and says `text`, if it still
+// does and can be used.
+fn chosen[M](n: Node[M], i: Int, text: Str) -> Option[M] {
+    let c = menus(n).get(i)?
+    if c.fields[1] == text { c.msg } else { None }
+}
+
 // ---------- the window ----------
 
 // Show a window titled `title` until the user closes it, or until `inbox`
@@ -347,15 +430,19 @@ pub fn run[S, M](ui: Ui, title: Str, first: S, inbox: Chan[M], view: fn(S) -> No
     // however this ends, a cancelled task included, the window goes
     defer limen_ui_close()
     let mut state = first
-    let mut o = Out { ops: [], next: 0, live: map() }
-    let mut shown = redraw(None, view(state), mut o)
+    let mut o = Out { ops: [], next: 0, live: map(), menus: [] }
+    let v = view(state)
+    put_menus(v, mut o)
+    let mut shown = redraw(None, v, mut o)
     flush(mut o)
     // the window has taken in the last changes; until then steps gather
     let mut ready = false
     let mut dirty = false
     while true {
         if dirty && ready {
-            shown = redraw(Some(shown), view(state), mut o)
+            let v = view(state)
+            put_menus(v, mut o)
+            shown = redraw(Some(shown), v, mut o)
             dirty = false
             if !o.ops.is_empty() {
                 flush(mut o)
@@ -378,6 +465,8 @@ pub fn run[S, M](ui: Ui, title: Str, first: S, inbox: Chan[M], view: fn(S) -> No
                         // Enter in a field, which may be ahead of what the
                         // window shows: the state has all that was typed
                         entered(view(state))
+                    } else if id == -4 {
+                        chosen(view(state), value, text)
                     } else {
                         // the view has the last word on what a widget holds
                         dirty = true
@@ -493,6 +582,22 @@ pub fn enter[S, M](mut self: Trial[S, M], hint: Str, text: Str) -> Bool {
         Field(_, h, f) if h == hint => Some(f(text)),
         _ => None,
     })
+}
+
+// Choose the menus' line that says `text`; false when there is none or it
+// is not for use.
+pub fn menu[S, M](mut self: Trial[S, M], text: Str) -> Bool {
+    let v = self.view
+    for c in menus(v(self.state)) {
+        match c.msg {
+            Some(m) if c.fields[1] == text => {
+                self.tell(m)
+                return true
+            },
+            _ => {},
+        }
+    }
+    false
 }
 
 // Choose the choice, or pick the row, that says `text`.

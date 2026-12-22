@@ -10,7 +10,8 @@
    An event is (widget, change, value, text): widget 0 is the window's close
    button, -1 says that a batch of operations is done and the next may come,
    -2 that there is no window, and why. Otherwise it is a widget's number,
-   how many changes the user has made to it, and what it holds now.
+   how many changes the user has made to it, and what it holds now. -3 is
+   Enter in a field, and -4 a line of the menus: its number and its text.
 
    A batch is operations one after the other, each a count of fields, then
    each field's length and bytes: "3:1:N1:74:text". Widgets have numbers the
@@ -24,7 +25,12 @@
      R id at gone rows...    replace rows
      E id 0|1                usable, G id 0|1  takes the space left
      I parent id at          put it in a container, D parent id  destroy it
-     C id                    the window's content */
+     C id                    the window's content
+     M (kind text keys state)...
+                             the menus, whole: a line each, of kind "<" for a
+                             menu and ">" for its end, "i" an item, "k" one
+                             that can be ticked, "-" a line between; state has
+                             "u" when it can be used and "t" when it is ticked */
 #define _GNU_SOURCE
 #include <gtk/gtk.h>
 #include <errno.h>
@@ -49,7 +55,8 @@ static pthread_cond_t ui_cv = PTHREAD_COND_INITIALIZER;
 static gboolean ui_wanted, ui_over, ui_isopen;   /* under ui_mu */
 static UiEvent ui_event;
 static gboolean ui_failed, ui_applying;
-static GtkWidget *ui_window;
+static GtkWidget *ui_window, *ui_page, *ui_bar;   /* the bar, when there are menus, is over the content in the page */
+static GtkEventController *ui_keys;
 static GHashTable *ui_all;
 static GMainLoop *ui_loop;
 static gint64 ui_acked;   /* when, and the timer of the next */
@@ -314,7 +321,8 @@ static gboolean ui_close(gpointer d) {
   (void)d;
   ui_applying = TRUE;   /* a widget that goes says nothing */
   if (ui_window) gtk_window_destroy(GTK_WINDOW(ui_window));
-  ui_window = NULL;
+  ui_window = ui_page = ui_bar = NULL;
+  ui_keys = NULL;
   ui_default = 0;
   if (ui_all) g_hash_table_remove_all(ui_all);
   if (ui_waiting) g_source_remove(ui_waiting);
@@ -322,8 +330,99 @@ static gboolean ui_close(gpointer d) {
   ui_applying = FALSE;
   return G_SOURCE_REMOVE;
 }
+/* ---------- menus ---------- */
+
+static void on_menu(GSimpleAction *a, GVariant *v, gpointer text) {
+  (void)v;
+  /* the program says what is ticked */
+  ui_event(-4, 0, atoi(g_action_get_name(G_ACTION(a)) + 1), text);
+}
+/* "shift+S" as GTK writes it, or NULL */
+static char *ui_accel(const char *keys) {
+  gboolean shift = FALSE, alt = FALSE;
+  for (;; ) {
+    if (g_ascii_strncasecmp(keys, "shift+", 6) == 0 && keys[6]) { shift = TRUE; keys += 6; }
+    else if (g_ascii_strncasecmp(keys, "alt+", 4) == 0 && keys[4]) { alt = TRUE; keys += 4; }
+    else break;
+  }
+  gunichar c = g_utf8_get_char_validated(keys, -1);
+  if (!*keys || c == (gunichar)-1 || c == (gunichar)-2 || *g_utf8_next_char(keys)) return NULL;
+  return gtk_accelerator_name(gdk_unicode_to_keyval(g_unichar_tolower(c)),
+                              GDK_CONTROL_MASK | (shift ? GDK_SHIFT_MASK : 0) | (alt ? GDK_ALT_MASK : 0));
+}
+/* the lines from *i to the menu's end, those between two "-" a section */
+static GMenu *ui_menu(char **f, int n, int *i, GSimpleActionGroup *acts) {
+  GMenu *menu = g_menu_new(), *part = g_menu_new();
+  for (; *i < n; (*i)++) {
+    char **e = f + *i * 4;
+    if (e[0][0] == '>') break;
+    if (e[0][0] == '-') {
+      g_menu_append_section(menu, NULL, G_MENU_MODEL(part));
+      g_object_unref(part);
+      part = g_menu_new();
+      continue;
+    }
+    /* an underscore in GTK's text is for a key */
+    char **parts = g_strsplit(e[1], "_", -1), *text = g_strjoinv("__", parts);
+    g_strfreev(parts);
+    if (e[0][0] == '<') {
+      (*i)++;
+      GMenu *sub = ui_menu(f, n, i, acts);
+      g_menu_append_submenu(part, text, G_MENU_MODEL(sub));
+      g_object_unref(sub);
+    } else {
+      char name[32], full[40];
+      snprintf(name, sizeof name, "i%d", *i);
+      snprintf(full, sizeof full, "menu.%s", name);
+      GSimpleAction *a = e[0][0] == 'k' ? g_simple_action_new_stateful(name, NULL, g_variant_new_boolean(strchr(e[3], 't') != NULL)) : g_simple_action_new(name, NULL);
+      g_simple_action_set_enabled(a, strchr(e[3], 'u') != NULL);
+      g_signal_connect_data(a, "activate", G_CALLBACK(on_menu), g_strdup(e[1]), (GClosureNotify)(void (*)(void))g_free, 0);
+      g_action_map_add_action(G_ACTION_MAP(acts), G_ACTION(a));
+      g_object_unref(a);
+      GMenuItem *it = g_menu_item_new(text, full);
+      char *accel = ui_accel(e[2]);
+      if (accel) {
+        g_menu_item_set_attribute(it, "accel", "s", accel);
+        gtk_shortcut_controller_add_shortcut(GTK_SHORTCUT_CONTROLLER(ui_keys),
+          gtk_shortcut_new(gtk_shortcut_trigger_parse_string(accel), gtk_named_action_new(full)));
+      }
+      g_free(accel);
+      g_menu_append_item(part, it);
+      g_object_unref(it);
+    }
+    g_free(text);
+  }
+  g_menu_append_section(menu, NULL, G_MENU_MODEL(part));
+  g_object_unref(part);
+  return menu;
+}
+static void ui_menus(char **f, int n) {
+  if (ui_bar) gtk_box_remove(GTK_BOX(ui_page), ui_bar);
+  if (ui_keys) gtk_widget_remove_controller(ui_window, ui_keys);
+  ui_bar = NULL;
+  ui_keys = NULL;
+  if (!n) { gtk_widget_insert_action_group(ui_window, "menu", NULL); return; }
+  ui_keys = gtk_shortcut_controller_new();
+  gtk_widget_add_controller(ui_window, ui_keys);
+  GSimpleActionGroup *acts = g_simple_action_group_new();
+  GMenu *bar = g_menu_new();
+  for (int i = 0; i < n; i++) {
+    char *title = f[i * 4 + 1];
+    i++;
+    GMenu *m = ui_menu(f, n, &i, acts);
+    g_menu_append_submenu(bar, title, G_MENU_MODEL(m));
+    g_object_unref(m);
+  }
+  gtk_widget_insert_action_group(ui_window, "menu", G_ACTION_GROUP(acts));
+  g_object_unref(acts);
+  ui_bar = gtk_popover_menu_bar_new_from_model(G_MENU_MODEL(bar));
+  g_object_unref(bar);
+  gtk_box_prepend(GTK_BOX(ui_page), ui_bar);
+}
+
 static void ui_do(char **f, int n) {
   if (f[0][0] == 'N') { ui_new(atoi(f[1]), f[2][0]); return; }
+  if (f[0][0] == 'M') { ui_menus(f + 1, (n - 1) / 4); return; }
   Ui *u = ui_get(f[1]);
   if (!u) return;
   switch (f[0][0]) {
@@ -344,9 +443,13 @@ static void ui_do(char **f, int n) {
     case 'I': ui_insert(u, ui_get(f[2]), atoi(f[3])); break;
     case 'D': { Ui *k = ui_get(f[2]); if (k) ui_delete(u, k); break; }
     case 'C': {
-      GtkWidget *old = gtk_window_get_child(GTK_WINDOW(ui_window));
-      if (old) ui_forget(old);
-      gtk_window_set_child(GTK_WINDOW(ui_window), u->outer);
+      GtkWidget *old = gtk_widget_get_last_child(ui_page);
+      if (old && old != ui_bar) {
+        ui_forget(old);
+        gtk_box_remove(GTK_BOX(ui_page), old);
+      }
+      gtk_widget_set_vexpand(u->outer, TRUE);
+      gtk_box_append(GTK_BOX(ui_page), u->outer);
       gtk_widget_set_margin_top(u->outer, 12);
       gtk_widget_set_margin_bottom(u->outer, 12);
       gtk_widget_set_margin_start(u->outer, 12);
@@ -408,6 +511,8 @@ static gboolean ui_begin(gpointer data) {
     ui_window = gtk_window_new();
     gtk_window_set_title(GTK_WINDOW(ui_window), b->title);
     gtk_window_set_default_size(GTK_WINDOW(ui_window), 720, 480);
+    ui_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_window_set_child(GTK_WINDOW(ui_window), ui_page);
     g_signal_connect(ui_window, "close-request", G_CALLBACK(on_close), NULL);
   }
   g_free(b->title);
