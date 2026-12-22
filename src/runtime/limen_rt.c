@@ -5560,19 +5560,33 @@ static inline uint32_t w_fuzz_place(void *pc) {
   uint64_t x = (uint64_t)((intptr_t)pc - (intptr_t)&w_fuzz_start) * 0x9E3779B97F4A7C15ULL;
   return (uint32_t)(x >> 48);
 }
-void __sanitizer_cov_trace_pc(void) {
-  if (!w_fuzz_on) return;
-  uint32_t i = w_fuzz_place(__builtin_return_address(0));
+static inline uint8_t w_fuzz_mark(uint32_t i) {
   uint8_t c = __atomic_load_n(&w_fuzz_ran[i], __ATOMIC_RELAXED);
   if (c == 0) {
     uint32_t k = __atomic_fetch_add(&w_fuzz_nhit, 1, __ATOMIC_RELAXED);
     if (k < W_FUZZ_BLOCKS) w_fuzz_hit[k] = i;
   }
+  return c;
+}
+void __sanitizer_cov_trace_pc(void) {
+  if (!w_fuzz_on) return;
+  uint32_t i = w_fuzz_place(__builtin_return_address(0));
+  uint8_t c = w_fuzz_mark(i);
   if (c < 255) __atomic_store_n(&w_fuzz_ran[i], (uint8_t)(c + 1), __ATOMIC_RELAXED);
 }
+/* How a comparison came out (less, equal, more) counts as a block does: the
+   C compiler turns `a == 1 && b > 2` into one block with no branch between
+   the two, and an input that gets the first right would look like any other. */
+static inline void w_fuzz_order(uint32_t i, int less, int equal) {
+  i = (i + (less ? 0x5851u : equal ? 0xB0A3u : 0xF4F5u)) % W_FUZZ_BLOCKS;
+  if (w_fuzz_mark(i) == 0) __atomic_store_n(&w_fuzz_ran[i], 1, __ATOMIC_RELAXED);
+}
 static inline void w_fuzz_int(void *pc, int64_t a, int64_t b) {
-  if (a == b || !w_fuzz_on) return;
-  uint32_t i = w_fuzz_place(pc) % W_FUZZ_INTS;
+  if (!w_fuzz_on) return;
+  uint32_t i = w_fuzz_place(pc);
+  w_fuzz_order(i, a < b, a == b);
+  if (a == b) return;
+  i %= W_FUZZ_INTS;
   __atomic_store_n(&w_fuzz_ints[i][0], a, __ATOMIC_RELAXED);
   __atomic_store_n(&w_fuzz_ints[i][1], b, __ATOMIC_RELAXED);
 }
@@ -5583,8 +5597,8 @@ W_FUZZ_CMP(1, uint8_t)
 W_FUZZ_CMP(2, uint16_t)
 W_FUZZ_CMP(4, int32_t)
 W_FUZZ_CMP(8, int64_t)
-void __sanitizer_cov_trace_cmpf(float a, float b) { (void)a; (void)b; }
-void __sanitizer_cov_trace_cmpd(double a, double b) { (void)a; (void)b; }
+void __sanitizer_cov_trace_cmpf(float a, float b) { if (w_fuzz_on) w_fuzz_order(w_fuzz_place(__builtin_return_address(0)), a < b, a == b); }
+void __sanitizer_cov_trace_cmpd(double a, double b) { if (w_fuzz_on) w_fuzz_order(w_fuzz_place(__builtin_return_address(0)), a < b, a == b); }
 void __sanitizer_cov_trace_switch(uint64_t v, uint64_t *cases) {
   if (w_fuzz_on && cases[0] > 0) w_fuzz_int(__builtin_return_address(0), (int64_t)v, (int64_t)cases[2 + (uint64_t)w_fuzz_at->execs % cases[0]]);
 }
@@ -5678,12 +5692,17 @@ W_RT WStr *w_fuzz_bytes(int64_t what, int64_t i) {
   if (what == 0) return w_fuzz_item(&w_fuzz_seeds, i);
   if (what == 1) return w_fuzz_item(&w_fuzz_kept, i);
 #ifdef LIMEN_FUZZ
-  if (what == 2) {   /* two integers the body compared */
-    int64_t *p = w_fuzz_ints[(uint64_t)i % W_FUZZ_INTS];
-    return p[0] == p[1] ? Str_new(0) : Str_from((const char *)p, 16);
+  if (what == 2) {   /* two integers the body compared: the first kept from the i'th place on */
+    for (uint64_t k = 0; k < W_FUZZ_INTS; k++) {
+      int64_t *p = w_fuzz_ints[((uint64_t)i + k) % W_FUZZ_INTS];
+      if (p[0] != p[1]) return Str_from((const char *)p, 16);
+    }
+    return Str_new(0);
   }
   if (what == 3) {   /* two texts: the first's length, and both */
-    int k = (int)((uint64_t)i % W_FUZZ_TEXTS);
+    uint32_t n = w_fuzz_ntext < W_FUZZ_TEXTS ? w_fuzz_ntext : W_FUZZ_TEXTS;
+    if (n == 0) return Str_new(0);
+    int k = (int)((uint64_t)i % n);
     int la = w_fuzz_texts[k].la, lb = w_fuzz_texts[k].lb;
     if (la == 0) return Str_new(0);
     char d[1 + 2 * W_FUZZ_TEXT];
