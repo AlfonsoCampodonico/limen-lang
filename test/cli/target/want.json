@@ -1,0 +1,201 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "an unknown target names the ones there are",
+      "run": [
+        "limen",
+        "build",
+        "--target",
+        "windows-x86_64",
+        "plat.lmn"
+      ],
+      "exit": 2,
+      "stderr_has": [
+        "unknown target windows-x86_64: the targets are linux-arm64, linux-x86_64,"
+      ]
+    },
+    {
+      "name": "no Zig: how to get it",
+      "run": [
+        "limen",
+        "build",
+        "--target",
+        "linux-arm64",
+        "plat.lmn"
+      ],
+      "env": {
+        "PATH": "/nonexistent"
+      },
+      "exit": 2,
+      "stderr_has": [
+        "building for linux-arm64 needs Zig",
+        "LIMEN_TARGET_CC"
+      ]
+    },
+    {
+      "name": "LIMEN_TARGET_CC compiles for the target (here, this machine's compiler)",
+      "run": [
+        "limen",
+        "build",
+        "--target",
+        "linux-arm64",
+        "plat.lmn",
+        "-o",
+        "other"
+      ],
+      "env": {
+        "LIMEN_TARGET_CC": "cc -w"
+      },
+      "exit": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    {
+      "name": "with the target's code",
+      "run": [
+        "./other"
+      ],
+      "exit": 0,
+      "stdout": "linux code\n4096\n3\narm64\n"
+    },
+    {
+      "name": "a container platform's name; a build for another target is not the one kept",
+      "run": [
+        "limen",
+        "build",
+        "--target",
+        "linux/amd64",
+        "plat.lmn",
+        "-o",
+        "other"
+      ],
+      "env": {
+        "LIMEN_TARGET_CC": "cc -w"
+      },
+      "exit": 0
+    },
+    {
+      "name": "which has its own code",
+      "run": [
+        "./other"
+      ],
+      "exit": 0,
+      "stdout": "linux code\n4096\n3\nx86_64\n"
+    },
+    {
+      "name": "--emit-c needs no compiler",
+      "run": [
+        "limen",
+        "build",
+        "--emit-c",
+        "--target",
+        "macos-arm64",
+        "plat.lmn",
+        "-o",
+        "mac"
+      ],
+      "env": {
+        "PATH": "/nonexistent"
+      },
+      "exit": 0
+    },
+    {
+      "name": "Zig builds for Linux on arm64",
+      "when": "zig version",
+      "run": [
+        "limen",
+        "build",
+        "--target",
+        "linux-arm64",
+        "plat.lmn",
+        "-o",
+        "arm"
+      ],
+      "exit": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    {
+      "name": "an arm64 ELF file",
+      "when": "zig version",
+      "run": [
+        "python3",
+        "-c",
+        "import sys; b=open('arm','rb').read(20); print(b[:4], b[18])"
+      ],
+      "exit": 0,
+      "stdout": "b'\\x7fELF' 183\n"
+    },
+    {
+      "name": "a development build",
+      "when": "zig version",
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "--target",
+        "linux-arm64",
+        "plat.lmn",
+        "-o",
+        "armdev"
+      ],
+      "exit": 0,
+      "stderr": ""
+    },
+    {
+      "name": "for macOS",
+      "when": "zig version",
+      "run": [
+        "limen",
+        "build",
+        "--target",
+        "macos-arm64",
+        "plat.lmn",
+        "-o",
+        "mac"
+      ],
+      "exit": 0,
+      "stderr": ""
+    },
+    {
+      "name": "TLS needs the target's OpenSSL",
+      "when": "zig version",
+      "run": [
+        "limen",
+        "build",
+        "--target",
+        "linux-arm64",
+        "tls.lmn"
+      ],
+      "env": {
+        "LIMEN_TARGET_LIBS": ""
+      },
+      "exit": 1,
+      "stderr_has": [
+        "links OpenSSL for linux-arm64: set LIMEN_TARGET_LIBS"
+      ],
+      "stderr_lacks": [
+        "bug in limen"
+      ]
+    },
+    {
+      "name": "and says where it looked",
+      "when": "zig version",
+      "run": [
+        "limen",
+        "build",
+        "--target",
+        "linux-arm64",
+        "tls.lmn"
+      ],
+      "env": {
+        "LIMEN_TARGET_LIBS": "/nonexistent"
+      },
+      "exit": 1,
+      "stderr_has": [
+        "looked in /nonexistent/linux-arm64/include and /nonexistent/linux-arm64/lib"
+      ]
+    }
+  ]
+}

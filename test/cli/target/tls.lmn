@@ -1,0 +1,6 @@
+fn main(root: Root) {
+    match root.net.get("https://example.com/") {
+        Ok(r) => root.stdout.print("{r.status}"),
+        Err(e) => root.stdout.print("{e}"),
+    }
+}

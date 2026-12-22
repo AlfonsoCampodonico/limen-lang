@@ -25,6 +25,7 @@
 #include <openssl/err.h>
 #include <openssl/pem.h>
 #include <openssl/x509v3.h>
+#include <dirent.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <string.h>
@@ -81,6 +82,22 @@ static void vtls_client_common(SSL_CTX *c) {
   SSL_CTX_set_verify(c, SSL_VERIFY_PEER, NULL);
 }
 
+/* Whether `dir` is a store OpenSSL can look certificates up in: files named
+   by hash, "4042bcee.0". A distroless image has the default directory with
+   only the bundle in it. */
+static int vtls_hashed_dir(const char *dir) {
+  DIR *d = opendir(dir);
+  if (!d) return 0;
+  int found = 0;
+  struct dirent *e;
+  while (!found && (e = readdir(d))) {
+    size_t n = strlen(e->d_name);
+    found = n > 2 && e->d_name[n - 2] == '.' && e->d_name[n - 1] >= '0' && e->d_name[n - 1] <= '9';
+  }
+  closedir(d);
+  return found;
+}
+
 static void vtls_client_init(void) {
   SSL_CTX *c = SSL_CTX_new(TLS_client_method());
   if (!c) { vtls_queue_err(vtls_client_err, sizeof vtls_client_err, "cannot set up TLS"); return; }
@@ -92,11 +109,11 @@ static void vtls_client_init(void) {
   }
   /* The store OpenSSL was built with may not exist on this machine (a
      release binary linked against Homebrew's OpenSSL, run without
-     Homebrew). Then use the system's bundle, unless the environment names
+     Homebrew, or a static one from another distribution). Then use the system's bundle, unless the environment names
      a store. */
   if (!getenv("SSL_CERT_FILE") && !getenv("SSL_CERT_DIR") &&
       access(X509_get_default_cert_file(), R_OK) != 0 &&
-      access(X509_get_default_cert_dir(), R_OK) != 0) {
+      !vtls_hashed_dir(X509_get_default_cert_dir())) {
     static const char *const bundles[] = {
       "/etc/ssl/cert.pem",                      /* macOS, Alpine, BSDs */
       "/etc/ssl/certs/ca-certificates.crt",     /* Debian, Ubuntu */
