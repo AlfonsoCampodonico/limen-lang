@@ -4559,7 +4559,8 @@ fn program_of(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], p
         protos.push("static unsigned char w_cov_[{c.cov_at.len().max(1)}];\n")
     }
     let mut envs: List[Str] = []
-    for f in prog.fns {
+    // another object's closure may be made here: the debug backend's
+    for f in extern_fns + prog.fns {
         if f.captures.is_empty() {
             continue
         }

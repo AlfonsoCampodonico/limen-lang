@@ -1597,9 +1597,9 @@ pub struct UnitC {
     pub c: Str,
     pub calls: List[Str],
     pub requests: List[Str],
-    // the debug backend's object for the unit's functions (selfhost/mc.lmn),
-    // or empty: `c` is then all of it
-    pub obj: Str,
+    // the debug backend's objects for the unit's functions
+    // (selfhost/mc.lmn), or none: `c` is then all of it
+    pub objs: List[Str],
     // the C of the thunks the object calls, made only when the cache has
     // none of them, (any unit's object may have
     // made the same ones), and their names
@@ -1699,18 +1699,27 @@ fn unit_entry(self: Builder, dir: Str, entry: Str) -> Option[Got] {
     Some(Got { objs, texts: [], blobs: [], tls: words[0] == "tls", entry, line: "", calls, requests, thunks, thunk_c: || "" })
 }
 
+// A piece's C with its static functions `static inline`. gcc at -O0 makes
+// code for a static function nothing calls, but not for an inline one, and
+// a unit's C has each of its types' functions (its drop, show, equality),
+// most of which it never calls.
+fn inlined(c: Str) -> Str {
+    c.split("\n").map(|l| if l.starts_with("static ") && l.ends_with(") \{") && !l.starts_with("static inline ") && !l.contains(" = ") { "static inline " + l.slice(7, l.len()) } else { l }).join("\n")
+}
+
 // A unit's C, or the part's split into pieces (keeping the functions its
 // `requests` name), ready to compile.
 fn unit_got(self: Builder, made: UnitC, entry: Str, split: Bool, decls: Str, ctx: Str, dir: Str) -> Option[Got] {
     // a unit's C is the same with TLS or without: the runtime has it,
     // and the program links OpenSSL (prepare)
     let c = made.c
-    if c == "" && made.obj != "" {
-        // the debug backend's object alone
-        let blobs = [(made.obj, hash.md5_hex(made.obj.to_bytes()) + ".o")]
+    let blobs = made.objs.map(|o| (o, hash.md5_hex(o.to_bytes()) + ".o"))
+    if c == "" && !blobs.is_empty() {
+        // the debug backend's objects alone
         let names = blobs.map(|x| x.1)
-        let line = unit_line(false, names, made.calls, made.requests, made.thunk_names)
-        return Some(Got { objs: names.map(|k| paths.concat(dir, k)), texts: [], blobs, tls: false, entry, line, calls: made.calls, requests: made.requests, thunks: made.thunk_names, thunk_c: made.thunks })
+        let requests = if split { [] } else { made.requests }
+        let line = unit_line(false, names, made.calls, requests, made.thunk_names)
+        return Some(Got { objs: names.map(|k| paths.concat(dir, k)), texts: [], blobs, tls: false, entry, line, calls: made.calls, requests, thunks: made.thunk_names, thunk_c: made.thunks })
     }
     let t = c.starts_with(tls_marker())
     let c = if t { c.slice(tls_marker().len(), c.len()) } else { c }
@@ -1730,10 +1739,9 @@ fn unit_got(self: Builder, made: UnitC, entry: Str, split: Bool, decls: Str, ctx
         [c]
     }
     let texts = pieces.map(|p| {
-        let text = decls + p
+        let text = decls + inlined(p)
         (text, hash.md5_hex((text + "\0" + ctx).to_bytes()) + ".o")
     })
-    let blobs = if made.obj == "" { [] } else { [(made.obj, hash.md5_hex(made.obj.to_bytes()) + ".o")] }
     let names = texts.map(|x| x.1) + blobs.map(|x| x.1)
     let objs = names.map(|k| paths.concat(dir, k))
     let line = unit_line(t, names, made.calls, if split { [] } else { made.requests }, made.thunk_names)
@@ -1873,7 +1881,11 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
             Some(g) => g,
             None => {
                 // its requests are the names of the functions to keep
-                self.unit_got(part(requests)?, entry, true, decls, ctx, dir)?
+                let g = self.unit_got(part(requests)?, entry, true, decls, ctx, dir)?
+                if !self.keep_blobs(g, dir, tmp) {
+                    return None
+                }
+                g
             },
         }
         part_keys = keys
@@ -1929,7 +1941,7 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
         if !c.starts_with(self.runtime) {
             return None
         }
-        let text = decls + c.slice(self.runtime.len(), c.len())
+        let text = decls + inlined(c.slice(self.runtime.len(), c.len()))
         let key = hash.md5_hex((text + "\0" + ctx).to_bytes()) + ".o"
         thunk_got.texts.push((text, key))
         if t {

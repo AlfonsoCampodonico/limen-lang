@@ -195,6 +195,15 @@ pub fn neg(mut b: Bytes, d: Int) {
     alu(mut b, 0xCB000000, d, zr(), d)
 }
 
+// d = d << n, and d >> n keeping the sign
+pub fn lsl(mut b: Bytes, d: Int, n: Int) {
+    alu(mut b, 0x9AC02000, d, d, n)
+}
+
+pub fn asr(mut b: Bytes, d: Int, n: Int) {
+    alu(mut b, 0x9AC02800, d, d, n)
+}
+
 // d = d >> n, logical
 pub fn lsr(mut b: Bytes, d: Int, n: Int) {
     alu(mut b, 0x9AC02400, d, d, n)
@@ -230,6 +239,24 @@ pub fn call(mut b: Bytes) -> Int {
     let at = b.len()
     word(mut b, 0x94000000)
     at
+}
+
+// Copy n words from [s + soff] to [d + doff], 8 bytes a turn, with the
+// registers t and f for the places, c for the count and x16 for the word.
+pub fn copy_words(mut b: Bytes, d: Int, doff: Int, s: Int, soff: Int, n: Int, t: Int, f: Int, c: Int) {
+    add_imm(mut b, f, s, soff)
+    add_imm(mut b, t, d, doff)
+    mov_imm(mut b, c, n)
+    // ldr x16, [f], #8; str x16, [t], #8; subs c, c, #1; b.ne back
+    word(mut b, 0xF8408400 | (f << 5) | 16)
+    word(mut b, 0xF8008400 | (t << 5) | 16)
+    word(mut b, 0xF1000400 | (c << 5) | c)
+    word(mut b, 0x54000001 | ((-3 & 0x7FFFF) << 5))
+}
+
+// blr r
+pub fn call_reg(mut b: Bytes, r: Int) {
+    word(mut b, 0xD63F0000 | (r << 5))
 }
 
 // adrp d; then `add d, d, #0` or `ldr d, [d]`: the page and the offset in

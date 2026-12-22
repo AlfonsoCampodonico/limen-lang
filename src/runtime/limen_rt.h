@@ -829,6 +829,36 @@ __attribute__((noreturn)) W_RT void w_panic_key(WBuf *key, const char *where);
   }                                                                                           \
   static inline V M##_at(M *m, K k, const char *where) { return VN##_dup(*M##_slot(m, k, where)); }
 
+/* ---------- lists and maps by description ----------
+   What the debug backend (selfhost/mc.lmn) calls in place of the functions
+   above, which only C can instantiate: one function for every element type,
+   told its size and how to copy, drop and share a value at an address
+   (NULL: its bytes are all there is to it). The objects are the same. */
+typedef struct { int64_t size; void (*dup)(void *), (*drop)(void *), (*share)(void *), (*kids)(void *); } WElem;
+/* kind: a key's hash and ==, 0 an Int's (or any 8-byte integer's), 1 a Str's */
+typedef struct { WElem k, v; int64_t kind; void (*kids)(void *); } WPair;
+W_RT void w_each(void *p, int64_t n, size_t size, void (*f)(void *));
+W_RT bool w_str_same(WStr *a, WStr *b);
+W_RT void w_share_one(int64_t *rc);
+W_RT void w_share_deep(int64_t *rc, void (*kids)(void *));
+W_RT void w_list_share_kids(void *l, const WElem *e);
+W_RT void *w_list_slice(void *l, int64_t from, int64_t to, const WElem *e);
+W_RT void *w_list_concat(void *a, void *b, const WElem *e);
+W_RT void *w_list_reverse(void *l, const WElem *e);
+W_RT bool w_list_contains(void *l, void *x, int64_t kind);  /* kind as WPair's */
+W_RT void w_bytes_push(WStr **p, int64_t v, const char *where);
+W_RT void w_bytes_set(WStr **p, int64_t i, int64_t v, const char *where);
+W_RT void w_list_truncate(void **p, int64_t n, const char *where, const WElem *e);
+W_RT void *w_map_new(const WPair *t);
+W_RT void w_map_kids(void *m, const WPair *t);
+W_RT void w_map_share_kids(void *m, const WPair *t);
+W_RT void w_map_unique(void **p, const WPair *t);
+W_RT void *w_map_get(void *m, void *k, const WPair *t);
+W_RT void *w_map_slot(void *m, void *k, const char *where, const WPair *t);
+W_RT void w_map_put(void **p, void *k, void *v, const WPair *t);
+W_RT void w_map_remove(void **p, void *k, const WPair *t);
+W_RT void *w_map_list(void *m, const WElem *item, int64_t part, const WPair *t);
+
 typedef struct L_Int L_Int;
 typedef struct L_Str L_Str;
 LIMEN_LIST_STRUCT(L_Int, int64_t)

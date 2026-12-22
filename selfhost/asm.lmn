@@ -168,6 +168,19 @@ pub fn store_f32(mut o: obj.Obj, base: Int, disp: Int, x: Int) {
     }
 }
 
+// Copy n words from [sb + soff] to [db + doff], which don't overlap;
+// clobbers rdi, rsi and rcx.
+pub fn copy_words(mut o: obj.Obj, db: Int, doff: Int, sb: Int, soff: Int, n: Int) {
+    if o.arm {
+        a64.copy_words(mut o.text, reg(db), doff, reg(sb), soff, n, reg(x64.rdi()), reg(x64.rsi()), reg(x64.rcx()))
+    } else {
+        x64.lea(mut o.text, x64.rsi(), sb, soff)
+        x64.lea(mut o.text, x64.rdi(), db, doff)
+        x64.mov_imm(mut o.text, x64.rcx(), n)
+        x64.rep_movsq(mut o.text)
+    }
+}
+
 // ---------- arithmetic ----------
 
 // dst = dst op src, or a compare of the two (x64.op_...)
@@ -265,6 +278,23 @@ pub fn shr_cl(mut o: obj.Obj, dst: Int) {
     }
 }
 
+// dst = dst << rcx, and dst >> rcx keeping the sign; rcx is below 64
+pub fn shl_cl(mut o: obj.Obj, dst: Int) {
+    if o.arm {
+        a64.lsl(mut o.text, reg(dst), reg(x64.rcx()))
+    } else {
+        x64.shift_cl(mut o.text, 4, dst)
+    }
+}
+
+pub fn sar_cl(mut o: obj.Obj, dst: Int) {
+    if o.arm {
+        a64.asr(mut o.text, reg(dst), reg(x64.rcx()))
+    } else {
+        x64.shift_cl(mut o.text, 7, dst)
+    }
+}
+
 // dst = 1 if the condition holds, else 0
 pub fn setcc(mut o: obj.Obj, cc: Int, dst: Int) {
     if o.arm {
@@ -313,13 +343,23 @@ pub fn call(mut o: obj.Obj, sym: Int) {
     }
 }
 
-// Call `sym` with up to three arguments in rdi, rsi and rdx; its result
-// is in rax.
+// Call the function whose address is in r, its arguments in C's registers.
+pub fn call_reg(mut o: obj.Obj, r: Int) {
+    if o.arm {
+        a64.call_reg(mut o.text, reg(r))
+    } else {
+        x64.call_reg(mut o.text, r)
+    }
+}
+
+// Call `sym` with up to four arguments in rdi, rsi, rdx and rcx; its
+// result is in rax.
 pub fn call_c(mut o: obj.Obj, sym: Int) {
     if o.arm {
         a64.mov(mut o.text, 0, reg(x64.rdi()))
         a64.mov(mut o.text, 1, reg(x64.rsi()))
         a64.mov(mut o.text, 2, reg(x64.rdx()))
+        a64.mov(mut o.text, 3, reg(x64.rcx()))
     }
     call(mut o, sym)
     if o.arm {
