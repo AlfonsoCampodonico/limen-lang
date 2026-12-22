@@ -4272,9 +4272,22 @@ fn main(root: Root) -> Result[(), IoError] {
 | `Grow(node)` | the node, taking the space its column or row has left; several share it |
 | `Disabled(node)` | the node, shown but not for use |
 
+| `Menus(menus, node)` | the node, and the window's menus: around the whole view only |
+
 `Node` may gain variants (`..`, section 18).
 
-**Tests.** `ui.start(first, view, step)` runs the same three without a window, a display or a grant. `t.click(text)`, `t.enter(hint, text)` and `t.choose(text)` do what a user would to the first widget that matches and can be used, and give `false` when there is none; `t.tell(msg)` is a message from a task, `t.shows(text)` whether some widget shows exactly that, and `t.state` the state.
+**Menus.** A `ui.Menu[M]` is `{ title: Str, entries: List[ui.Entry[M]] }`, and an entry is `Item(text, keys, msg)`, `Tick(text, keys, on, msg)` with a tick or room for one, `Off(entry)`, shown but not for use, `Line`, or `Submenu(menu)`; `Entry` may gain variants. `keys` is one letter, digit or sign, pressed with the platform's command key from anywhere in the window: `"S"` is Command-S on macOS and Ctrl+S on Linux. `"shift+S"` and `"alt+S"` ask for those keys too, and `""` is for none. Like the rest of the view the menus follow the state: a line that is chosen sends its message only if the menus of the state at that moment still have it, and for use.
+
+```
+ui.Menus([
+    ui.Menu { title: "File", entries: [ui.Item("Save", "S", Save)] },
+    ui.Menu { title: "View", entries: [ui.Tick("Done items", "", a.done, ShowDone(!a.done))] },
+], ui.Column([...]))
+```
+
+On macOS every program has the application's own menu (Hide, Quit), Edit (Undo, Redo, Cut, Copy, Paste, Select All) and Window (Close, Minimize), with their usual keys. A menu titled File goes before Edit and the others before Window, and one titled Edit or Window adds its lines to the end of the one there is. On Linux the menus are a bar at the top of the window, with only what the program gives.
+
+**Tests.** `ui.start(first, view, step)` runs the same three without a window, a display or a grant. `t.click(text)`, `t.enter(hint, text)` and `t.choose(text)` do what a user would to the first widget that matches and can be used, and give `false` when there is none; `t.menu(text)` chooses a line of the menus; `t.tell(msg)` is a message from a task, `t.shows(text)` whether some widget shows exactly that, and `t.state` the state.
 
 ```
 test "clicking" {
@@ -4377,7 +4390,7 @@ A change that needs any of these waits for 2.0.
 The core language is close to complete; what is missing is mostly around it.
 
 - Platforms: no Windows (fibers, the poller and the sandbox are macOS and Linux only); `limen build --target` makes programs for Linux and for macOS on Apple silicon, not for Intel Macs, and WebAssembly (section 17), without C libraries but SQLite, sockets or more than one thread; `limen test` and `limen run` are for this machine only.
-- Desktop windows (`ui`, section 19) are experimental: no menus of the program's own, file dialogs, images, drawing, clipboard or second window, and on Linux no X11 or screen readers.
+- Desktop windows (`ui`, section 19) are experimental: no file dialogs, images, drawing, clipboard or second window, and on Linux no X11 or screen readers.
 - Standard library: no compatibility normal forms (NFKC, NFKD) or locale-specific case rules in `unicode`; no compression or connection balancing in `grpc`.
 - Tooling: `limen fmt --edition` waits for a second edition to move to.
 - Distribution: releases for macOS on Apple silicon (Homebrew) and Linux on x86-64 and arm64 (a signed apt repository, `.deb`s and tarballs).
