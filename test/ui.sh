@@ -1,7 +1,7 @@
 #!/bin/sh
 # The std `ui` module in a real window: the to-do example, built with the
 # platform's toolkit and worked by a script (dev/ui/drive.sh) inside the
-# sandbox, must leave the list it was given.
+# sandbox, must leave the list it was given. The examples' own tests too.
 #   sh test/ui.sh LIMEN
 # On Linux it needs GTK 4's development files and weston, whose headless
 # backend is the Wayland session.
@@ -32,4 +32,8 @@ kill $clock 2>/dev/null || true
 got=$(cat todo.json)
 want='[{"text":"two","done":false},{"text":"three","done":false}]'
 [ "$got" = "$want" ] || { echo "ui: got $got"; echo "ui: want $want"; exit 1; }
+# the examples' own tests, which open no window
+for p in todo_app pods; do
+  "$limen" test "$root/examples/$p.lmn" || exit 1
+done
 echo "ui: ok"
