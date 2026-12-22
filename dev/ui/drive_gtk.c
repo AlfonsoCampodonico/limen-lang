@@ -4,6 +4,7 @@
    and N counts those of a kind:
      cKINDN press    tKINDN TEXT type    xKINDN TEXT type and Enter at once
      kKINDN tick    oKINDN I choose    wKINDN I pick a row
+     m I choose line I of the menus
      e Enter in the first field    p a picture, to UI_SHOT-0.png, UI_SHOT-1.png, ...
      q the close button */
 #include "../../src/runtime/limen_ui_gtk.c"
@@ -31,6 +32,12 @@ static gboolean act(gpointer data) {
   char *c = data, *text = "";
   Ui *u = NULL;
   if (c[0] == 'e') c = "ef0";
+  if (c[0] == 'm') {
+    char name[40];
+    snprintf(name, sizeof name, "menu.i%d", atoi(c + 1));
+    if (!gtk_widget_activate_action(ui_window, name, NULL)) fprintf(stderr, "ui drive: no menu line %s\n", c + 1);
+    return G_SOURCE_REMOVE;
+  }
   if (c[1]) {
     text = c + 3 + (c[3] == ' ');
     if (!(u = nth(c[1], c[2] - '0'))) { fprintf(stderr, "ui drive: no widget for %s\n", c); return G_SOURCE_REMOVE; }

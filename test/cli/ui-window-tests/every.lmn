@@ -21,7 +21,13 @@ enum Msg {
 
 fn view(a: App) -> ui.Node[Msg] {
     let names = ["apple", "banana", "mango"].filter(|s| s.contains(a.name))
-    ui.Column([
+    ui.Menus([
+        ui.Menu { title: "File", entries: [
+            ui.Item("Add", "N", Add),
+            ui.Line,
+            ui.Submenu(ui.Menu { title: "More", entries: [ui.Tick("Ticked", "shift+T", a.on, On(!a.on)), ui.Off(ui.Item("Never", "", Add))] }),
+        ] },
+    ], ui.Column([
         ui.Heading("Every widget"),
         ui.Row([
             ui.Button("Add {a.n}", Add),
@@ -35,7 +41,7 @@ fn view(a: App) -> ui.Node[Msg] {
         ui.Grow(ui.Rows(names, a.row, |i| Row(i))),
         ui.Text(a.log),
         ui.DefaultButton("Reset", Named("")),
-    ])
+    ]))
 }
 
 fn step(mut a: App, m: Msg) {
@@ -74,6 +80,12 @@ test "every widget" {
     t.tell(Line("a\n"))
     t.tell(Line("b\n"))
     assert(t.shows("a\nb\n"))
+    assert(t.menu("Add"))
+    assert(t.shows("Add 3"))
+    assert(t.menu("Ticked"))
+    assert(!t.state.on)
+    assert(!t.menu("Never"))
+    assert(!t.menu("File"))
     assert(t.click("Reset"))
     assert(t.shows("apple"))
 }

@@ -930,7 +930,7 @@ frames can hang or crash the program, and the debug backend does better.
   - TLS on both: OpenSSL built for each target, or the platform's own
     (Security.framework on iOS).
 - Desktop windows: the std `ui` module (AppKit on macOS, GTK 4 on Linux
-  under Wayland) is in, experimental. Next for it: menus, file dialogs
+  under Wayland) is in, experimental, menus included. Next for it: file dialogs
   that grant the file picked, images and drawing, more than one window,
   screen readers and the desktop's settings on Linux (D-Bus inside the
   sandbox needs Landlock's rules for Unix sockets), and a release out of
