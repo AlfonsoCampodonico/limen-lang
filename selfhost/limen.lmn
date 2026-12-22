@@ -65,6 +65,7 @@ use scaffold
 use schemagen
 use sources
 use stamp
+use target
 use text
 use typecheck
 use types
@@ -247,12 +248,24 @@ fn main(root: Root) -> Int {
         ["eval", file, "--", ..xs] => eval_cmd(cx, root, file, xs),
         ["build", ..rest] => {
             let mut file: Option[Str] = None
-            let mut m = Mode { target: None, dev: false, emit_c: false, tests: false, profile: false, coverage: false, for_run: false, for_test: false, bench: false, pattern: None, json: false }
+            let mut m = Mode { target: None, on: None, dev: false, emit_c: false, tests: false, profile: false, coverage: false, for_run: false, for_test: false, bench: false, pattern: None, json: false }
             let mut i = 0
             while i < rest.len() {
                 let a = rest[i]
                 if a == "-o" && i + 1 < rest.len() {
                     m.target = Some(rest[i + 1])
+                    i = i + 2
+                    continue
+                }
+                if a == "--target" && i + 1 < rest.len() {
+                    match target.named(rest[i + 1], root.exec, root.env) {
+                        Ok(t) => {
+                            m.on = Some(t)
+                        },
+                        Err(e) => {
+                            return die_usage(err, e)
+                        },
+                    }
                     i = i + 2
                     continue
                 }
@@ -950,6 +963,8 @@ fn default_output(file: Str) -> Str {
 //               --json, errors go to stdout as `check --json` writes them.
 struct Mode {
     target: Option[Str],
+    // the platform `--target` names; None for this machine
+    on: Option[target.Target],
     dev: Bool,
     emit_c: Bool,
     tests: Bool,
@@ -1039,11 +1054,11 @@ struct Built {
 // once there is something to build.
 fn built(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, need: Str) -> Result[Built, Int] {
     let (out, err, fs) = (cx.out, cx.err, cx.fs)
-    let n = native.setting(env, cx.place)
+    let n = { native.setting(env, cx.place) with target: m.on }
     let builder = native.Builder { setting: n, exec, fs, dev: m.dev, runtime: sources.runtime(), header: sources.runtime_header(), tls_text: sources.tls() }
     let exe = m.target ?? default_output(file)
     // an unchanged program's build is found by its stamp, without its C
-    let slot = if stamped(m) { cx.stamps.slot(fs, "build", stamp_flags(m) + platform_flag(env), file) } else { cx.stamps.no_slot(fs, file) }
+    let slot = if stamped(m) { cx.stamps.slot(fs, "build", stamp_flags(m) + target.key(m.on, env), file) } else { cx.stamps.no_slot(fs, file) }
     match slot.read() {
         Some(e) => match again(cx, builder, e, exe) {
             Some(r) => {
@@ -1060,7 +1075,7 @@ fn built(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, need: St
     // finds mistakes: the warnings are for `check`, `check --strict` and
     // the editor
     let (loaded, plan) = if units_build(n, m) && env.get("LIMEN_KEEP_CHECKED") != Some("0") { dev_load(cx, n, file, git, m.tests)? } else { (load_with(err, fs, cx.place, file, m.dev, git, cx.tm)?, None) }
-    let (pf, plan) = on_platform(cx, exec, env, file, git, loaded, plan)
+    let (pf, plan) = on_platform(cx, exec, env, m.on, file, git, loaded, plan)
     let mut f = pf
     if m.dev {
         f.warnings = []
@@ -1087,11 +1102,11 @@ fn says_platform(f: Front) -> Bool {
     f.loaded.files.any(|s| s.text.contains("platform.") || s.text.contains("@os") || s.text.contains("@arch"))
 }
 
-// The program `f` (checked for every platform) as a build for this machine
+// The program `f` (checked for every platform) as a build for `on` (this machine)
 // sees it: loaded again in full, what other platforms are for left out
 // (selfhost/prune.lmn) and checked again. The warnings stay those of the
 // whole program.
-fn on_platform(cx: Ctx, exec: Exec, env: Env, file: Str, git: gitdeps.Git, f: Front, plan: Option[Plan]) -> (Front, Option[Plan]) {
+fn on_platform(cx: Ctx, exec: Exec, env: Env, on: Option[target.Target], file: Str, git: gitdeps.Git, f: Front, plan: Option[Plan]) -> (Front, Option[Plan]) {
     if !f.errors.is_empty() || !says_platform(f) {
         return (f, plan)
     }
@@ -1099,7 +1114,7 @@ fn on_platform(cx: Ctx, exec: Exec, env: Env, file: Str, git: gitdeps.Git, f: Fr
     if !p.diags.is_empty() || !platforms.mentioned(p.items) {
         return (if p.diags.is_empty() { checked(cx.fs, cx.place, p, cx.tm) } else { f }, None)
     }
-    let (os, arch) = prune.host(exec, env)
+    let (os, arch) = target.platform(on, exec, env)
     let pr = prune.for_platform(p.items, os, arch, p.next_id)
     let g = checked(cx.fs, cx.place, { p with items: pr.items, next_id: pr.next_id }, cx.tm)
     if !g.errors.is_empty() {
@@ -1124,7 +1139,7 @@ fn unchecked() -> Int {
 // `built` once `file` is loaded and checked as `f`, its stamp `slot`.
 fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, need: Str, slot: stamp.Slot, f: Front, plan: Option[Plan]) -> Result[Built, Int] {
     let (out, err, fs) = (cx.out, cx.err, cx.fs)
-    let n = native.setting(env, cx.place)
+    let n = { native.setting(env, cx.place) with target: m.on }
     let builder = native.Builder { setting: n, exec, fs, dev: m.dev, runtime: sources.runtime(), header: sources.runtime_header(), tls_text: sources.tls() }
     let exe = m.target ?? default_output(file)
     if !f.errors.is_empty() {
@@ -1172,9 +1187,16 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, ne
     if need != "" && !has_cc(fs, cx.place, n) {
         return Err(need_cc(err, n, need))
     }
+    match m.on {
+        Some(t) if !m.emit_c && !has_cc(fs, cx.place, n) => {
+            err.print(t.need())
+            return Err(2)
+        },
+        _ => {},
+    }
     // a build made before is found by what its C is made from, without
     // lowering the program or generating the C (selfhost/stamp.lmn)
-    let entry = if stamped(m) && !m.emit_c { cx.stamps.program_entry(fs, f.loaded, stamp_flags(m) + platform_flag(env)) } else { None }
+    let entry = if stamped(m) && !m.emit_c { cx.stamps.program_entry(fs, f.loaded, stamp_flags(m) + target.key(m.on, env)) } else { None }
     let earlier = match entry {
         Some(e) => cx.stamps.program_read(fs, e),
         None => None,
@@ -1205,7 +1227,7 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, ne
         let tmp = exe + ".units-" + nonce
         // LIMEN_BACKEND=native: the units' functions as machine code
         // (selfhost/mc.lmn), Linux x86-64 only for now
-        let backend = if n.var("LIMEN_BACKEND") == "native" && native.host(exec) == "Linux x86_64" { "native" } else { "c" }
+        let backend = if n.var("LIMEN_BACKEND") == "native" && m.on.is_none() && native.host(exec) == "Linux x86_64" { "native" } else { "c" }
         let (m0, k0) = match plan {
             Some(p) => (p.memo, p.known),
             None => (map(), map()),
@@ -1220,7 +1242,9 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, ne
             Some(p) => p.skipped,
             None => map(),
         }
-        let objs = builder.unit_objects(units, us.part, |u, roots| if skipped.contains(u) { None } else { Some(unit_c(c, f.files, m.tests && u == "", u, roots, if backend == "native" { us.part } else { "" })) }, |requests| part_c(c, f.files, requests), tmp)
+        let objs = builder.unit_objects(units, us.part, |u, roots| if skipped.contains(u) { None } else {
+            Some(unit_c(c, f.files, m.tests && u == "", u, roots, if backend == "native" { us.part } else { "" }))
+        }, |requests| part_c(c, f.files, requests), tmp)
         gitdeps.remove_all(fs, cx.place.locate(tmp))
         let t0 = phases.mark(cx.tm, "units", t0)
         if objs.is_none() && !skipped.is_empty() {
@@ -1246,8 +1270,7 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, ne
                         Ok(Built { path, listed, items: f.loaded.items, files: f.files })
                     },
                     Err(msg) => {
-                        err.write(msg)
-                        err.print("limen: the C compiler failed (this is a bug in limen)")
+                        cc_failed(err, msg)
                         Err(1)
                     },
                 }
@@ -1287,8 +1310,7 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, ne
             Ok(Built { path, listed, items: f.loaded.items, files: f.files })
         },
         Err(msg) => {
-            err.write(msg)
-            err.print("limen: the C compiler failed (this is a bug in limen)")
+            cc_failed(err, msg)
             Err(1)
         },
     }
@@ -1308,15 +1330,6 @@ fn stamp_flags(m: Mode) -> List[Str] {
     let on = |b: Bool, name: Str| if b { [name] } else { [] }
     on(m.dev, "dev") + on(m.tests, "tests") + on(m.profile, "profile") + on(m.for_run, "for-run") + on(m.for_test, "for-test") + on(m.bench, "bench") + on(m.json, "json") + match m.pattern {
         Some(t) => ["select", t],
-        None => [],
-    }
-}
-
-// LIMEN_PLATFORM, which builds another platform's code (prune.host): its
-// builds are not this machine's.
-fn platform_flag(env: Env) -> List[Str] {
-    match env.get("LIMEN_PLATFORM") {
-        Some(p) => ["platform", p],
         None => [],
     }
 }
@@ -1391,6 +1404,16 @@ fn has_cc(fs: Fs, place: disk.Place, n: native.Setting) -> Bool {
         let p = place.locate(paths.concat(d, name))
         fs.exists(p) && !fs.is_dir(p)
     })
+}
+
+// A build the C compiler did not finish. Limen's C always compiles, so
+// that is a bug in Limen, unless the message is Limen's own: what the
+// machine lacks (native.lmn).
+fn cc_failed(err: Stderr, msg: Str) {
+    err.write(msg)
+    if !msg.split("\n").any(|l| l.starts_with("limen: ")) {
+        err.print("limen: the C compiler failed (this is a bug in limen)")
+    }
 }
 
 fn need_cc(err: Stderr, n: native.Setting, what: Str) -> Int {
@@ -1753,7 +1776,7 @@ fn eval_cmd(cx: Ctx, root: Root, file: Str, args: List[Str]) -> Int {
         report(cx.err, f)
         return 1
     }
-    let (f, _) = on_platform(cx, root.exec, root.env, file, cx.git, f, None)
+    let (f, _) = on_platform(cx, root.exec, root.env, None, file, cx.git, f, None)
     if !f.errors.is_empty() {
         report(cx.err, f)
         return 1
@@ -2516,7 +2539,7 @@ fn run_cmd(cx: Ctx, root: Root, args: List[Str]) -> Int {
     // one fs grant: a --grant fs=... flag replaces limen.toml's
     let fs_grants = gs.filter(|g| g.starts_with("fs="))
     let gs = gs.filter(|g| !g.starts_with("fs=")) + fs_grants.take(1).map(|_| fs_grants[fs_grants.len() - 1])
-    let m = Mode { target: Some(scratch(cx, root.env, root.rand, "limen-native-") + "/program"), dev: true, emit_c: false, tests: false, profile, coverage: false, for_run: true, for_test: false, bench: false, pattern: None, json: false }
+    let m = Mode { target: Some(scratch(cx, root.env, root.rand, "limen-native-") + "/program"), on: None, dev: true, emit_c: false, tests: false, profile, coverage: false, for_run: true, for_test: false, bench: false, pattern: None, json: false }
     let b = match built(cx, root.exec, root.env, root.rand, file, m, "") {
         Ok(b) => b,
         Err(code) => {
@@ -2707,7 +2730,7 @@ fn test_project(cx: Ctx, root: Root, o: TestOpts) -> Int {
             continue
         }
         let dir = scratch(cx, root.env, root.rand, "limen-native-")
-        let m = Mode { target: Some(dir + "/program"), dev: o.bench.is_none(), emit_c: false, tests: true, profile: false, coverage: false, for_run: false, for_test: true, bench: o.bench.is_some(), pattern: o.pattern, json: o.json }
+        let m = Mode { target: Some(dir + "/program"), on: None, dev: o.bench.is_none(), emit_c: false, tests: true, profile: false, coverage: false, for_run: false, for_test: true, bench: o.bench.is_some(), pattern: o.pattern, json: o.json }
         if listed_tests(f.loaded.items, m).is_empty() {
             remove_tree(cx.fs, cx.place.locate(dir))
             continue
@@ -2807,7 +2830,7 @@ fn test_cmd(cx: Ctx, root: Root, file: Str, o: TestOpts) -> Int {
     }
     let start = root.clock.now_ms()
     let dir = scratch(cx, root.env, root.rand, "limen-native-")
-    let m = Mode { target: Some(dir + "/program"), dev: o.bench.is_none(), emit_c: false, tests: true, profile: false, coverage: o.coverage, for_run: false, for_test: true, bench: o.bench.is_some(), pattern: o.pattern, json: o.json }
+    let m = Mode { target: Some(dir + "/program"), on: None, dev: o.bench.is_none(), emit_c: false, tests: true, profile: false, coverage: o.coverage, for_run: false, for_test: true, bench: o.bench.is_some(), pattern: o.pattern, json: o.json }
     let b = built(cx, root.exec, root.env, root.rand, file, m, "test")
     let code = match b {
         Ok(b) => run_tests(cx, root, o, b, start),

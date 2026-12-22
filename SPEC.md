@@ -292,7 +292,7 @@ fn backend() -> Str {
 - `platform.os` and `platform.arch` are the platform the program is built for, values of the prelude's `enum Os { Linux, MacOS }` and `enum Arch { X86_64, Arm64 }`. A local variable or module named `platform` hides them.
 - **Checking.** Every platform's code is checked, whatever machine the compiler runs on. An item is used (called, named as a type, built, matched, a method called) only in code that runs on no other platforms than it is for: an item marked the same or narrower, or a branch that only runs there. The branches that narrow are the `then` of an `if` whose condition is `platform.os == V` or `!=`, or `platform.arch` compared the same way, or such comparisons joined with `&&` (any other part of the `&&` changes nothing), with `!` before it swapping the two; the `else` of such an `if` when the whole condition is one comparison; and each arm of a `match platform.os` or `match platform.arch`, for the variants its pattern names (`_` and a name: those the arms before it left). Another use is E0160, at the use.
 - **One declaration per platform.** A function may be declared more than once when the declarations' platforms do not overlap. They have the same signature (E0161), so a call made where several of them can run is checked against any one; a call is fine where the platforms it runs on are all covered by one of them or another. Any other name declared twice is E0106 as before.
-- **Building.** A build keeps the items for the platform it is made for, the machine `limen` runs on, and leaves the rest out, as if they were not written; in a narrowed branch or arm that cannot run there, the code is left out too (it would panic, and never runs). So a program uses a foreign function that only one system's C library has without failing to link on the other. `limen run`, `test` and `eval` build the same way. `limen check`, the editor and `limen caps` see every platform's items; `limen caps` says which platforms a function is for. A test or bench for other platforms is not run, and `limen test` says it was skipped.
+- **Building.** A build keeps the items for the platform it is made for, the machine `limen` runs on or the one `limen build --target` names (section 17), and leaves the rest out, as if they were not written; in a narrowed branch or arm that cannot run there, the code is left out too (it would panic, and never runs). So a program uses a foreign function that only one system's C library has without failing to link on the other. `limen run`, `test` and `eval` build the same way. `limen check`, the editor and `limen caps` see every platform's items; `limen caps` says which platforms a function is for. A test or bench for other platforms is not run, and `limen test` says it was skipped.
 
 ### Derive
 
@@ -2373,6 +2373,43 @@ upat       = "_" | IDENT | tuplepat ;
 - **Which compiler.** Every command (`run`, `test`, `check`, `caps`, `derive`, `build`, `fmt`, `lint`, `doc`, `gen`, `new`, `spec`, `explain`, `eval`, `mcp`, the package commands `update`, `remove` and `deps`, the package index commands `search`, `add` and `index entry`, and the language server, `lsp`) runs the compiler written in Limen (`selfhost/limen.lmn`): the `limen` a release installs is that compiler, built from one generated C file with nothing but a C compiler. For one release, a `limen-lsp` installed beside it runs `limen lsp`, for editors set up with that name. Built that way (`-DLIMEN_TOOL`), it reads every argument as its own and holds every file, variable and program, with no operating-system sandbox, as code that ships with Limen. It is built from a C seed (`bootstrap/build.sh`), and is the only compiler: the OCaml one it was held to, byte for byte, is retired. It checks `run`'s grants before building, builds the development build kept in the cache and becomes it with `Exec.replace`, the grants, `--seed`, `--no-sandbox` and the arguments after `--` passed on; with no C compiler it interprets the program as `eval` does. `test` builds the test binary and runs each test `--run` and `--bench` select in a process of its own, `--coverage` included. The MCP server runs an agent's programs (`limen_run`, `limen_test`) with the `limen` that handed it `mcp`.
 - **Running.** `limen run FILE` builds the program as a development build (below) and runs it, with the grants, `--seed`, `--no-sandbox` and `-- ARGS` it was given; the build is kept in the build cache and run where it is, so running an unchanged program again starts at once. `limen test FILE` builds the tests the same way. Where there is no C compiler (`cc`, or the one `CC` names, is not on the PATH), `limen run` says so on stderr and hands the program to the self-hosted compiler's `eval` (below), which interprets its IR or refuses what it cannot run; with no self-hosted compiler either, and for `limen test`, it stops with an error. `--native` is the default and still accepted. `--interp`, which ran the OCaml interpreter until 0.9, is an error now, saying so.
 - `limen build FILE` compiles the program's C with optimisation (`-O3`), for the binary you ship. `limen build --dev`, `limen run` and `limen test` compile it without (`-O0`), which builds faster and runs slower; `limen test --bench` always builds optimised, so benchmarks measure the program you ship. Unoptimised code uses more stack per call, so very deep recursion reaches a task's stack limit sooner.
+- **Building for another platform.** `limen build --target NAME FILE` makes a program for another system or processor than this machine's, with that platform's `@os` and `@arch` code (section 4, Platforms):
+
+  | NAME | what it makes |
+  |---|---|
+  | `linux-arm64`, `linux-x86_64` | a static Linux program: one file, with its C library (musl) in it, that runs on any distribution and in an empty (`FROM scratch`) image |
+  | `linux-arm64-gnu`, `linux-x86_64-gnu` | a Linux program that uses the machine's glibc, 2.28 or later (Debian 10, RHEL 8) |
+  | `macos-arm64` | a macOS program for Apple silicon |
+
+  A container platform's names mean the same targets: `linux/arm64`, `linux/amd64`, `linux-amd64`. The C is compiled with [Zig](https://ziglang.org)'s C compiler, `zig cc`, which has every target's C library in it, so `zig` on the PATH (`brew install zig`) is all it needs; on a Mac, `macos-arm64` uses the Mac's own `cc`. `LIMEN_TARGET_CC` names another compiler and its flags instead (`LIMEN_TARGET_CC=aarch64-linux-gnu-gcc`). `CC` and `LIMEN_OPENSSL` are for this machine and are not used. The static targets allocate with musl's allocator, which is slower than glibc's: a program that allocates all the time (parsing and writing JSON) took about a third longer, so choose `-gnu` when that matters more than one file that runs anywhere. `--dev`, `--profile` and `--emit-c` work with a target; `LIMEN_BACKEND=native` is ignored.
+
+  A program that may use TLS links OpenSSL, and one with `foreign` blocks their libraries, and these have to be the target's. `LIMEN_TARGET_LIBS` names a directory with a directory for each target, named as in the table, that has `include` and `lib` in it; a static target needs static libraries (`libssl.a`, `libcrypto.a`) built for musl, which Alpine packages:
+
+  ```
+  for arch in arm64 amd64; do
+    dir=targets/linux-$(echo $arch | sed s/amd64/x86_64/)
+    mkdir -p $dir/include $dir/lib
+    docker run --rm --platform linux/$arch -v "$PWD/$dir:/out" alpine sh -c \
+      'apk add openssl-dev openssl-libs-static && cp -r /usr/include/openssl /out/include/ && cp /usr/lib/libssl.a /usr/lib/libcrypto.a /out/lib/'
+  done
+  export LIMEN_TARGET_LIBS=$PWD/targets
+  ```
+
+  An image for both processors is then a build for each and a Dockerfile that copies the right one, with nothing compiled in the image (`docker buildx build --platform linux/arm64,linux/amd64 .`):
+
+  ```
+  limen build --target linux-arm64 app.lmn -o app-arm64
+  limen build --target linux-amd64 app.lmn -o app-amd64
+  ```
+
+  ```
+  FROM scratch
+  ARG TARGETARCH
+  COPY app-$TARGETARCH /app
+  ENTRYPOINT ["/app"]
+  ```
+
+  A client that checks servers against the public certificate authorities needs their certificates in the image too, which `scratch` has not: `gcr.io/distroless/static` and `alpine` do. The first build for a target also builds its C library, and takes 20 to 30 seconds.
 - **Debugging.** A development build's C marks every Limen statement with `#line N "file.lmn"`, on every C line the statement becomes, and is compiled with `-g`, so lldb, gdb, the sanitizers and crash traces show Limen files and lines: `breakpoint set --file app.lmn --line 15` stops there, and a crash in C called from Limen shows the chain of Limen calls that led to it (`bt` in lldb: `wf_deep(...) at app.lmn:7`). The code the compiler adds between functions shows as `<generated>`. On macOS the debug information is collected next to the binary (`app.dSYM`, by `dsymutil`), and such a build is not taken from or put in the build cache, whose binaries' debug maps would name object files that are gone. A variable's C name is its Limen name and a number (`total_15`), in every build, so a debugger shows `total_15 = 42` rather than an anonymous slot; the compiler's own temporaries show as `t_12` and the like. `limen build --emit-c --dev` writes the marked C; an optimised build's C has no marks.
 - **Profiling.** `limen build --profile` (and `limen run --profile`) builds a program that reports where its CPU time went when it exits, to stderr: for each function, its own CPU time (not counting the functions it calls), its share, and how many times it was called, the busiest first. Every function counts its calls and marks itself as running; a timer samples the running function about every millisecond of CPU, and the CPU the process used (from `getrusage`) is shared out by the samples. A task that waits counts nothing while it waits, and a task switch keeps each task's function apart. Counting calls costs time: a function called millions of times runs slower than unprofiled (fib(36), 48 million calls: 0.42 s against 0.30 s). Time in the runtime and in C outside any Limen function shows as `(runtime and C)`.
 - **Coverage.** `limen test --coverage FILE` runs the tests native, in a development build whose statements record that they ran, and then says which lines of the program's own functions (not its tests, not the standard library, not the conversions the compiler writes) they ran: a line counts when a statement or a block's value the program wrote starts on it. It prints the share per file and the lines that did not run, as ranges (`not run: 51-53, 88`); with `--json` the result has a `coverage` list of files with `lines`, `ran` and `missed`. It cannot be combined with `--bench`. The test binary lists the places that ran on stderr at exit (a panicking test's too), one `limen-coverage: OFFSET FILE` line each, and `limen test` takes them out of what it reports; a test that crashes without exiting (a stack overflow) counts nothing. `limen build --coverage FILE --emit-c` gives the same C.
@@ -4083,7 +4120,7 @@ A change that needs any of these waits for 2.0.
 
 The core language is close to complete; what is missing is mostly around it.
 
-- Platforms: no Windows (fibers, the poller and the sandbox are macOS and Linux only); no cross-compilation, and no WebAssembly target for programs (the compiler itself is built to WebAssembly, for the playground).
+- Platforms: no Windows (fibers, the poller and the sandbox are macOS and Linux only); `limen build --target` makes programs for Linux and for macOS on Apple silicon, not for Intel Macs, and `limen test` and `limen run` are for this machine only; no WebAssembly target for programs (the compiler itself is built to WebAssembly, for the playground).
 - Standard library: no compatibility normal forms (NFKC, NFKD) or locale-specific case rules in `unicode`; no compression or connection balancing in `grpc`.
 - Tooling: `limen test` has no fuzzing that keeps a corpus (property tests are section 12), and `limen fmt --edition` waits for a second edition to move to.
 - Distribution: releases for macOS on Apple silicon (Homebrew) and Linux on x86-64 and arm64 (a signed apt repository, `.deb`s and tarballs).

@@ -53,7 +53,13 @@ refuses the program (tasks, C calls, capabilities the playground lacks).
 Natively, the leak check runs (LIMEN_LEAKCHECK=1) and must find nothing
 alive; --asan builds with AddressSanitizer and UBSan, as CI does.
 
-  python3 test/run.py [--limen PATH] [--asan] [--tsan] [--shard K/N] [-j N] [PREFIX...]
+--target NAME builds the `out`, `exits`, `panics` and `same` programs for
+another platform (`limen build --target NAME`), and --runner CMD runs them
+(`qemu-aarch64`, for one this machine can't run itself); those that link a
+foreign library are left out, and with no LIMEN_TARGET_LIBS those that may
+use TLS.
+
+  python3 test/run.py [--limen PATH] [--asan] [--tsan] [--target NAME [--runner CMD]] [--shard K/N] [-j N] [PREFIX...]
 
 test/run was exported from the OCaml compiler's suite, which is gone: a
 new case is a new directory, written by hand like test/cli's.
@@ -64,6 +70,7 @@ import hashlib
 import concurrent.futures
 import json
 import os
+import shlex
 import shutil
 import socket
 import subprocess
@@ -106,6 +113,7 @@ class Runner:
         self.limen = opts.limen
         self.tmp = tmp
         self.opts = opts
+        self.left_out = 0
         self.env = dict(os.environ, LIMEN_STAMP="off")
         # TLS programs trust only the test CA
         self.env["SSL_CERT_FILE"] = os.path.join(HERE, "tls", "ca.pem")
@@ -127,6 +135,8 @@ class Runner:
         os.symlink(os.path.abspath(target), os.path.join(bindir, "limen"))
         self.steps_env = dict(self.env, PATH=bindir + os.pathsep + self.env.get("PATH", ""))
         self.native_env = dict(self.env)
+        self.target = ["--target", opts.target] if opts.target else []
+        self.runner = shlex.split(opts.runner or "")
         if opts.asan:
             self.native_env["CC"] = cc_wrapper(tmp, ["-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"])
         self.tsan_env = dict(self.env, CC=cc_wrapper(tmp, ["-O1", "-g", "-fsanitize=thread"]))
@@ -160,7 +170,7 @@ class Runner:
         exe = os.path.join(self.tmp, "%s.%s" % (os.path.basename(case), tag))
         # a build from a cold cache, sanitized, beside other cases, can
         # take longer than a program may run
-        code, out, err = self.sh([self.limen, "build", want["file"], "-o", exe], case, env, timeout=3 * TIMEOUT)
+        code, out, err = self.sh([self.limen, "build", want["file"], "-o", exe] + self.target, case, env, timeout=3 * TIMEOUT)
         if code != 0:
             return None, "build failed (exit %d): %s%s" % (code, out[:400], err[:800])
         return exe, None
@@ -169,7 +179,7 @@ class Runner:
         exe, problem = self.build(case, want, env, tag)
         if problem:
             return None, problem
-        argv = [exe] + grant_flags(want) + ["--"] + want.get("args", [])
+        argv = self.runner + [exe] + grant_flags(want) + ["--"] + want.get("args", [])
         # No fake stacks for use-after-return: tasks run on stacks of their
         # own that ASan is not told about, and on arm64 Linux the fake
         # stacks made deep programs 60 times slower (deep-walks: 224 s,
@@ -288,6 +298,9 @@ class Runner:
             return problems
         # built and run natively, and (but for refusals) through eval
         r, problem = self.run_native(case, want, self.native_env, "bin")
+        if problem and self.target and ("links foreign libraries" in problem or "this program may use TLS" in problem):
+            self.left_out += 1
+            return []
         if problem:
             return [problem]
         ncode, nout, nerr = r
@@ -518,6 +531,8 @@ def main():
     ap.add_argument("--dir", action="append", help="a directory of cases (default: test/run and test/cli)")
     ap.add_argument("--asan", action="store_true", help="build with AddressSanitizer and UBSan")
     ap.add_argument("--tsan", action="store_true", help="also run the ThreadSanitizer cases")
+    ap.add_argument("--target", help="build the programs for this platform (limen build --target)")
+    ap.add_argument("--runner", help="with --target: the command that runs a program built for it")
     ap.add_argument("--no-eval", action="store_true", help="skip limen eval")
     ap.add_argument("--shard", help="K/N: only every Nth case, from the Kth (CI splits a run across machines)")
     ap.add_argument("-j", type=int, default=os.cpu_count() or 4)
@@ -553,7 +568,7 @@ def main():
                 if problems:
                     failed += 1
                     print("FAIL %s: %s" % (n, "\n    ".join(problems)), flush=True)
-        print("%d cases, %d failed" % (len(names), failed))
+        print("%d cases, %d failed" % (len(names), failed) + (", %d left out (they link libraries)" % runner.left_out if runner.left_out else ""))
         sys.exit(1 if failed else 0)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
