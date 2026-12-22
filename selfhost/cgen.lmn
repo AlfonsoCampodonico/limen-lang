@@ -137,6 +137,8 @@ struct Cg {
     // longjmps back into the function, and the deferred body (and the
     // cleanups after it) must see their latest values and owned flags
     vols: List[Int],
+    // the function's locals that hold no reference of their own (own.views)
+    views: List[Int],
     pure: Map[Str, pure.Info],
     // pure calls the current function keeps across a loop
     plan: pure.Plan,
@@ -413,39 +415,10 @@ fn lit(mut self: Cg, s: Str) -> Str {
     }
 }
 
-// Where each line of `text` starts.
-fn line_starts(text: Str) -> List[Int] {
-    let mut starts = [0]
-    for (i, b) in text.bytes().with_index() {
-        if b == 10 {
-            starts.push(i + 1)
-        }
-    }
-    starts
-}
-
 // The line and column of offset `off` in file `file`, as Source.line_col
 // counts them; a file with no text is all one line.
 fn line_col(self: Cg, file: Int, off: Int) -> (Int, Int) {
-    let st = match self.starts.get(file) {
-        Some(st) => st,
-        None => {
-            return (1, off + 1)
-        },
-    }
-    let o = off.min(self.files[file].text.len())
-    // the last line starting at or before o
-    let mut lo = 0
-    let mut hi = st.len() - 1
-    while lo < hi {
-        let mid = (lo + hi + 1) / 2
-        if st[mid] <= o {
-            lo = mid
-        } else {
-            hi = mid - 1
-        }
-    }
-    (lo + 1, o - st[lo] + 1)
+    diag.line_col_in(self.files, self.starts, file, off)
 }
 
 // `"file:line:col"`, the place a panic reports.
@@ -728,6 +701,27 @@ fn walk(mut self: Cg, root: Str, rty: types.Ty, steps: List[ir.Step]) -> (Str, t
         }
     }
     (e, t)
+}
+
+// The value a Use, a Get or a Payload reads, where it is, and its type.
+fn part_of(mut self: Cg, r: ir.Rhs) -> (Str, types.Ty) {
+    match r {
+        Get(root, rty, steps) => {
+            let steps = match (root, steps) {
+                (V(v) | VDup(v) | VB(v), [PIndex(V(i), _), ..rest]) if self.inrange.contains((v.id, i.id)) => [PIndexU(V(i))] + rest,
+                _ => steps,
+            }
+            let ra = self.atom(root)
+            self.walk(ra, rty, steps)
+        },
+        Payload(x, ety, k, i) => {
+            let a = self.atom(x)
+            let e = self.payload_expr(ety, a, k, i)
+            (e, self.variants_of(ety)[k].1[i])
+        },
+        Use(x) => (self.atom(x), ir.atom_ty(x)),
+        _ => panic("part_of"),
+    }
 }
 
 // The C condition for value `e` of type `t` matching pattern `p`.
@@ -1601,21 +1595,9 @@ fn rhs_into(mut self: Cg, ind: Str, dst: Str, t: types.Ty, r: ir.Rhs) {
             self.line(ind, "  {dst} = (WClo*)e_;")
             self.line(ind, "}")
         },
-        Get(root, rty, steps) => {
-            let steps = match (root, steps) {
-                (V(v) | VDup(v) | VB(v), [PIndex(V(i), _), ..rest]) if self.inrange.contains((v.id, i.id)) => [PIndexU(V(i))] + rest,
-                _ => steps,
-            }
-            let ra = self.atom(root)
-            let (e, ft) = self.walk(ra, rty, steps)
-            let d = self.dup_of(ft, e)
-            self.set(ind, dst, d)
-        },
-        Payload(x, ety, k, i) => {
-            let pt = self.variants_of(ety)[k].1[i]
-            let a = self.atom(x)
-            let pe = self.payload_expr(ety, a, k, i)
-            let d = self.dup_of(pt, pe)
+        Get(..) | Payload(..) => {
+            let (e, pt) = self.part_of(r)
+            let d = self.dup_of(pt, e)
             self.set(ind, dst, d)
         },
         IsTag(x, ety, k) => {
@@ -3008,6 +2990,12 @@ fn loop_body(mut self: Cg, ind: Str, idx: Int, body: List[ir.Stmt]) {
 
 fn stmt(mut self: Cg, ind: Str, s: ir.Stmt) {
     match s {
+        // read where it is: no reference, so nothing to release (own.views)
+        Let(v, r) if intset.mem(self.views, v.id) => {
+            let ct = self.ctype(v.ty)
+            let (e, _) = self.part_of(r)
+            self.line(ind, "{ct}{self.vol(v)} {var(v)} = {e};")
+        },
         Let(v, r) => {
             let ct = self.ctype(v.ty)
             self.line(ind, "{ct}{self.vol(v)} {var(v)};")
@@ -3539,6 +3527,7 @@ fn vols_in(acc: List[Int], ss: List[ir.Stmt]) -> List[Int] {
 
 fn fn_body(mut self: Cg, f: ir.Fn) {
     self.vols = guard_vols(f.body)
+    self.views = f.views
     // slots and deadline scopes are numbered in each function
     (self.plan, self.slot) = pure.plan(self.pure, f, 0)
     self.scopes = 0
@@ -3578,6 +3567,7 @@ fn fn_body(mut self: Cg, f: ir.Fn) {
     self.stmts("  ", f.body)
     self.put("  w_unreachable();\n}\n\n")
     self.vols = []
+    self.views = []
     self.plan = pure.no_plan()
 }
 
@@ -4380,18 +4370,19 @@ fn quoted(s: Str) -> Str {
 // `runtime` is the whole runtime (limen_sandbox.h, limen_core_inline.h,
 // limen_rt.h, limen_sql.h, limen_core.h, limen_rt.c).
 pub fn program(ro: lower.Ro, files: List[diag.Source], prog: ir.Program, runtime: Str, coverage: Bool) -> Str {
-    program_of(ro, files, prog, runtime, coverage, false, [], map())
+    program_of(ro, files, diag.starts(files), prog, runtime, coverage, false, [], map())
 }
 
 // One unit of a development build: its functions, those in `exported`
 // without `static`, declaring `externs`, the other units' functions it
 // calls. A unit has `main` only when it is the main file's or makes the
 // test binary's.
-pub fn unit_program(ro: lower.Ro, files: List[diag.Source], prog: ir.Program, runtime: Str, externs: List[ir.Fn], exported: Map[Str, Bool]) -> Str {
-    program_of(ro, files, prog, runtime, false, true, externs, exported)
+// `starts` is diag.starts(files), which a build of many units works out once.
+pub fn unit_program(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], prog: ir.Program, runtime: Str, externs: List[ir.Fn], exported: Map[Str, Bool]) -> Str {
+    program_of(ro, files, starts, prog, runtime, false, true, externs, exported)
 }
 
-fn program_of(ro: lower.Ro, files: List[diag.Source], prog: ir.Program, runtime: Str, coverage: Bool, unit: Bool, extern_fns: List[ir.Fn], exported: Map[Str, Bool]) -> Str {
+fn program_of(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], prog: ir.Program, runtime: Str, coverage: Bool, unit: Bool, extern_fns: List[ir.Fn], exported: Map[Str, Bool]) -> Str {
     let mut c = Cg {
         ro,
         exported,
@@ -4399,7 +4390,7 @@ fn program_of(ro: lower.Ro, files: List[diag.Source], prog: ir.Program, runtime:
         cov_ids: map(),
         cov_at: [],
         files,
-        starts: files.map(|f| line_starts(f.text)),
+        starts,
         prof_ids: map(),
         names: map(),
         types: [],
@@ -4428,6 +4419,7 @@ fn program_of(ro: lower.Ro, files: List[diag.Source], prog: ir.Program, runtime:
         simds: [],
         bjobs: [],
         vols: [],
+        views: [],
         pure: pure.analyse(prog),
         plan: pure.no_plan(),
         slot: 0,

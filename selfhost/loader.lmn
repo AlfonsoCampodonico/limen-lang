@@ -19,6 +19,7 @@ use forwarders
 use gitdeps
 use ids
 use package
+use par
 use parser
 use paths
 use phases
@@ -158,6 +159,12 @@ struct Setup {
     // the modules (by path) whose bodies of functions without type
     // parameters are skipped, not parsed (`load_lazy`)
     lazy: Map[Str, Bool],
+    // whether each module gets its own block of ids rather than the ids
+    // after those of the module before, and whether the modules a file uses
+    // are parsed on every core, which that makes possible (a development
+    // build)
+    blocks: Bool,
+    tasks: Bool,
 }
 
 // The modules found so far, the files read, the problems. Modules are
@@ -180,6 +187,18 @@ struct Loading {
     parses: Map[Str, Parsed],
 }
 
+// A module `visit` found and has yet to parse: its key in `mods`, its file,
+// and how the `use` that found it named it.
+struct Fresh {
+    key: Str,
+    path: Str,
+    rel: Str,
+    text: Str,
+    from_dep: Bool,
+    name: Str,
+    file: Int,
+}
+
 // Load the program whose main file is `path`, a path relative to
 // `place.cwd` inside what `fs` grants, or absolute. `std` holds the
 // standard library's sources (each file of src/std by name); `git`, the
@@ -199,10 +218,11 @@ pub fn load_timed(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, git:
 // `load_timed`, but the modules `lazy` names (by path, as the program's
 // files give it) are parsed without the bodies of their functions that
 // have no type parameters (parser.parse_file_lazy): a development build
-// whose earlier build checked them (selfhost/limen.lmn, `dev_load`).
+// whose earlier build checked them (selfhost/limen.lmn, `dev_load`). The
+// modules a file uses are parsed on every core.
 pub fn load_lazy(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, git: Option[gitdeps.Git], tm: Option[phases.Timer], lazy: Map[Str, Bool]) -> Program {
     match fs.read(place.locate(path)) {
-        Ok(text) => loaded(fs, std, place, path, text, git, tm, map(), None, true, lazy),
+        Ok(text) => loaded(fs, std, place, path, text, git, tm, map(), None, true, lazy, true),
         Err(e) => failed([], [diag.error("E0401", diag.nowhere(), "cannot read {path}: {e}")]),
     }
 }
@@ -460,7 +480,7 @@ fn with_regex(items: List[ast.Item], uses: List[ast.Use]) -> List[ast.Use] {
     }
 }
 
-fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, git: Option[gitdeps.Git], tm: Option[phases.Timer], overlay: Map[Str, Str], cache: Option[Cache], packages: Bool, lazy: Map[Str, Bool]) -> Program {
+fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, git: Option[gitdeps.Git], tm: Option[phases.Timer], overlay: Map[Str, Str], cache: Option[Cache], packages: Bool, lazy: Map[Str, Bool], tasks: Bool = false) -> Program {
     let t0 = phases.now(tm)
     let mut files = [diag.Source { path, text }]
     // the package around the file, as a build loads it
@@ -530,7 +550,7 @@ fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, g
         None => None,
     }
     let trusted = std_manifest.map(|m| m.trust) ?? []
-    let setup = Setup { place, deps, std_names, root, tm, overlay, cache, lazy }
+    let setup = Setup { place, deps, std_names, root, tm, overlay, cache, lazy, blocks: tasks || cache.is_some(), tasks }
     let (f, next_id) = match parser.parse_file(text, 0, 1) {
         Ok(parsed) => parsed,
         Err(e) => {
@@ -581,27 +601,40 @@ fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, g
     }
     let mut renamed: Option[Renamed] = None
     let mut embeds_seen: List[Input] = []
-    for m in if reused { [main] } else { order } {
-        if m.file == 0 && !reused && st.errors.is_empty() {
-            renamed = Some(Renamed { mods: which, start: loading.next_id, warned: loading.warnings.len(), items, after: st, embeds: embeds_seen })
-        }
-        st = check_aliases(st, m)
+    let one = |st: rename.State, m: rename.Module| {
         let dirs = embed_dirs(m, deps, root, manifest)
         let src = loading.files[m.file].text
         let calls = embeds.calls(fs, place, m.path, dirs, src, m.items)
-        for c in calls {
-            inputs.push(Embed(m.path, dirs, c))
-            if m.file != 0 {
-                embeds_seen.push(Embed(m.path, dirs, c))
-            }
-        }
         let cx = rename.Context { module: m, mods: view(m, named, loading.resolved), own: rename.own_items(m.items), gens: [], found: embeds.found(calls), trusted, olds: [] }
-        for i in m.items {
-            let (copies, after) = expand_table(st, src, i)
-            st = after
-            for copy in copies {
-                let renamed = rename.item(mut st, cx, copy)
-                items.push(renamed)
+        renamed_module(st, cx, src, calls.map(|c| Embed(m.path, dirs, c)))
+    }
+    // on every core each module gets a state of its own, and ids from the
+    // upper half of its file's block; modules with errors are renamed again
+    // one after the other, so what one reports another does not repeat
+    let alone = { st with warnings: [] }
+    let apart = if tasks { par.tasks(order, |m| one({ alone with next_id: m.file * block() + block() / 2 }, m)) } else { [] }
+    if tasks && apart.all(|r| r.state.errors.is_empty()) {
+        for r in apart {
+            inputs = inputs + r.embeds
+            for i in r.items {
+                items.push(i)
+            }
+            st = { st with embedded: st.embedded + r.state.embedded, warnings: st.warnings + r.state.warnings, alias_uses: r.state.alias_uses + st.alias_uses }
+        }
+        st.next_id = loading.files.len() * block()
+    } else {
+        for m in if reused { [main] } else { order } {
+            if m.file == 0 && !reused && st.errors.is_empty() {
+                renamed = Some(Renamed { mods: which, start: loading.next_id, warned: loading.warnings.len(), items, after: st, embeds: embeds_seen })
+            }
+            let r = one(st, m)
+            st = r.state
+            inputs = inputs + r.embeds
+            if m.file != 0 {
+                embeds_seen = embeds_seen + r.embeds
+            }
+            for i in r.items {
+                items.push(i)
             }
         }
     }
@@ -617,6 +650,27 @@ fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, g
     let names = promoted.map(rename.item_name)
     let _ = phases.mark(tm, "rename", t0)
     Program { items: items + promoted, diags: [], warnings: st.warnings, files: loading.files, packages, std_modules, embedded: st.embedded, manifest, std_manifest, next_id, forwarders: names, alias_uses: st.alias_uses, inputs: Some(inputs), cache: Cache { parses: loading.parses, renamed: if reused { setup.cache.flat_map(|c| c.renamed) } else { renamed } } }
+}
+
+struct RenamedModule {
+    items: List[ast.Item],
+    embeds: List[Input],
+    // after its items
+    state: rename.State,
+}
+
+fn renamed_module(st: rename.State, cx: rename.Context, src: Str, embeds: List[Input]) -> RenamedModule {
+    let mut st = check_aliases(st, cx.module)
+    let mut items: List[ast.Item] = []
+    for i in cx.module.items {
+        let (copies, after) = expand_table(st, src, i)
+        st = after
+        for copy in copies {
+            let renamed = rename.item(mut st, cx, copy)
+            items.push(renamed)
+        }
+    }
+    RenamedModule { items, embeds, state: st }
 }
 
 // The modules found, by key, each with the name the program shows it by.
@@ -887,6 +941,7 @@ pub fn same_file(fs: Fs, place: disk.Place, a: Str, b: Str) -> Bool {
 fn visit(fs: Fs, std: Map[Str, Str], setup: Setup, loading: Loading, m: rename.Module) -> Result[Loading, (List[diag.Source], diag.Diag)] {
     let dir = if rename.is_std(m) { "" } else { paths.dirname(m.path) }
     let mut l = loading
+    let mut fresh: List[Fresh] = []
     // two uses that give one name to two modules
     let mut seen: List[(Str, Str)] = []
     for u in m.uses {
@@ -940,43 +995,64 @@ fn visit(fs: Fs, std: Map[Str, Str], setup: Setup, loading: Loading, m: rename.M
                 if l.mods.contains(key) {
                     continue
                 }
+                if fresh.any(|x| x.key == key) {
+                    continue
+                }
                 let file = l.files.len()
                 l.files.push(diag.Source { path: p, text })
-                let first = if setup.cache.is_some() { file * block() } else { l.next_id }
-                let ck = p + "\0{file}"
-                let hit = match setup.cache.flat_map(|c| c.parses.get(ck)) {
-                    Some(x) if x.text == text && x.first == first => Some((x.parsed, x.next)),
-                    _ => None,
-                }
-                let (f, next_id) = match hit {
-                    Some(x) => x,
-                    None => match parser.parse_file_lazy(text, file, first, setup.lazy.contains(p)) {
-                        Ok(parsed) => {
-                            l.parsed = l.parsed + 1
-                            parsed
-                        },
-                        Err(e) => {
-                            return Err((l.files, from_parse(e)))
-                        },
-                    },
-                }
-                if setup.cache.is_some() {
-                    l.parses[ck] = Parsed { text, parsed: f, first, next: next_id }
-                }
-                // tests and main belong to the program being run, not its modules
-                let items = f.items.filter(|i| match i {
-                    IFn(d) => d.test.is_none(),
-                    _ => true,
-                })
-                let package = if from_dep { Some(path) } else if std_file { None } else { m.package }
-                let root = if std_file { "" } else if from_dep { paths.dirname(p) } else { m.root }
-                let dir = if std_file || from_dep { "" } else { paths.dirname(rel) }
-                let module = rename.new_module(rel, p, file, items, with_regex(items, f.uses), root, if dir == "." { "" } else { dir }, package, from_dep)
-                l.mods[key] = module
-                l.next_id = l.next_id.max(next_id)
-                l = visit(fs, std, setup, l, module)?
+                fresh.push(Fresh { key, path: p, rel, text, from_dep, name: path, file })
             },
         }
+    }
+    // the modules seen here for the first time: each parsed (on every core
+    // when `tasks`), then what they use in turn
+    let parsed = par.tasks(fresh, |x| {
+        let ck = x.path + "\0{x.file}"
+        let first = x.file * block()
+        match setup.cache.flat_map(|c| c.parses.get(ck)) {
+            Some(y) if y.text == x.text && y.first == first => Ok((y.parsed, y.next, false)),
+            _ if setup.blocks => parser.parse_file_lazy(x.text, x.file, first, setup.lazy.contains(x.path)).map(|r| (r.0, r.1, true)),
+            _ => parser.parse_unnumbered(x.text, x.file, setup.lazy.contains(x.path)).map(|f| (f, 0, true)),
+        }
+    }, setup.tasks)
+    let mut modules: List[rename.Module] = []
+    for (x, r) in fresh.zip(parsed) {
+        let (f, next_id, now) = match r {
+            Ok(r) => r,
+            Err(e) => {
+                return Err((l.files, from_parse(e)))
+            },
+        }
+        if now {
+            l.parsed = l.parsed + 1
+        }
+        let mut next_id = next_id
+        let f = if setup.blocks {
+            f
+        } else {
+            // numbered after the modules before it
+            next_id = l.next_id
+            ids.file(f, mut next_id)
+        }
+        if setup.cache.is_some() {
+            l.parses[x.path + "\0{x.file}"] = Parsed { text: x.text, parsed: f, first: x.file * block(), next: next_id }
+        }
+        // tests and main belong to the program being run, not its modules
+        let items = f.items.filter(|i| match i {
+            IFn(d) => d.test.is_none(),
+            _ => true,
+        })
+        let std_file = x.path.starts_with("<std>")
+        let package = if x.from_dep { Some(x.name) } else if std_file { None } else { m.package }
+        let root = if std_file { "" } else if x.from_dep { paths.dirname(x.path) } else { m.root }
+        let dir = if std_file || x.from_dep { "" } else { paths.dirname(x.rel) }
+        let module = rename.new_module(x.rel, x.path, x.file, items, with_regex(items, f.uses), root, if dir == "." { "" } else { dir }, package, x.from_dep)
+        l.mods[x.key] = module
+        l.next_id = l.next_id.max(next_id)
+        modules.push(module)
+    }
+    for x in modules {
+        l = visit(fs, std, setup, l, x)?
     }
     Ok(l)
 }

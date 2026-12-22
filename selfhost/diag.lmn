@@ -85,6 +85,46 @@ pub fn line_col(files: List[Source], file: Int, off: Int) -> (Int, Int) {
     (line, col)
 }
 
+// Where each line of each file starts, for `line_col_in`.
+pub fn starts(files: List[Source]) -> List[List[Int]] {
+    files.map(|f| {
+        let mut at = [0]
+        let bs = f.text.bytes()
+        let n = bs.len()
+        let mut i = 0
+        while i < n {
+            if bs[i] == 10 {
+                at.push(i + 1)
+            }
+            i = i + 1
+        }
+        at
+    })
+}
+
+// `line_col` by `starts(files)`: for a caller with many places to find.
+pub fn line_col_in(files: List[Source], starts: List[List[Int]], file: Int, off: Int) -> (Int, Int) {
+    let st = match starts.get(file) {
+        Some(st) => st,
+        None => {
+            return (1, off + 1)
+        },
+    }
+    let o = off.min(files[file].text.len())
+    // the last line starting at or before o
+    let mut lo = 0
+    let mut hi = st.len() - 1
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        if st[mid] <= o {
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+    }
+    (lo + 1, o - st[lo] + 1)
+}
+
 fn line_text(files: List[Source], file: Int, line: Int) -> Str {
     match files.get(file) {
         Some(s) => s.text.split("\n").get(line - 1) ?? "",

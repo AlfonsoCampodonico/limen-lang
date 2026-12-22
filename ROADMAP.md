@@ -863,6 +863,13 @@ Done:
   cancelled tasks unwind through its frames and drop what they hold. With
   it the same program's clean build takes 2.9 s, and an edit 0.48 s (one
   run each, on the machine above). It is off by default. Release builds stay on C at -O3.
+- The front end uses every core in a development build: modules are
+  parsed, renamed and checked beside each other, and what lowering reads
+  of the program is prepared once for all units. A local that only reads
+  part of a value kept elsewhere (a loop's item, a pattern's payload) no
+  longer retains and releases it, in release builds and so in the
+  compiler itself. With `LIMEN_BACKEND=native` the program above builds
+  clean in about 1.65 s, and an edit in about 0.44 s.
 
 Next, in order:
 

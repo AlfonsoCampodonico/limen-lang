@@ -22,3 +22,18 @@ pub fn map[T, U](xs: List[T], f: fn(T) -> U, tasks: Bool = true) -> List[U] {
     }
     parts.flat_map(|p| p)
 }
+
+// `map` for a short list of long jobs, each worth a task of its own: a
+// module to parse, a unit to lower.
+pub fn tasks[T, U](xs: List[T], f: fn(T) -> U, tasks: Bool = true) -> List[U] {
+    if !tasks || xs.len() < 2 {
+        return xs.map(f)
+    }
+    let size = (xs.len() + 47) / 48
+    let parts = group g {
+        for chunk in xs.chunks(size) {
+            g.go(|| chunk.map(f))
+        }
+    }
+    parts.flat_map(|p| p)
+}
