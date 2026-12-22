@@ -1127,7 +1127,7 @@ fn built(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, need: St
     // a development build (`build --dev`, `run`, `test`) skips what only
     // finds mistakes: the warnings are for `check`, `check --strict` and
     // the editor
-    let (loaded, plan) = if units_build(n, m) && env.get("LIMEN_KEEP_CHECKED") != Some("0") { dev_load(cx, m.on, n, file, git, m.tests)? } else { (load_with(err, fs, cx.place, file, m.dev, git, cx.tm)?, None) }
+    let (loaded, plan) = if units_build(n, m) && env.get("LIMEN_KEEP_CHECKED") != Some("0") { dev_load(cx, m.on, target.key(m.on, env), n, file, git, m.tests)? } else { (load_with(err, fs, cx.place, file, m.dev, git, cx.tm)?, None) }
     let pf = if plan.is_some() { loaded } else { on_platform(cx, m.on, file, git, loaded) }
     let mut f = pf
     if m.dev {
@@ -1179,7 +1179,7 @@ fn narrowed(cx: Ctx, on: Option[target.Target], p: loader.Program) -> Option[loa
     }
     let (os, arch) = (cx.platform)(on)
     let pr = prune.for_platform(p.items, os, arch, p.next_id)
-    Some({ p with items: pr.items, next_id: pr.next_id })
+    Some({ p with items: pr.items, next_id: pr.next_id, only: os + "/" + arch })
 }
 
 // Whether a build is made of units (native.unit_objects): a development
@@ -2024,7 +2024,7 @@ fn units_of(items: List[ast.Item], files: List[diag.Source], loaded: loader.Prog
             _ => {},
         }
     }
-    let around = identity.digest() + "\0" + read.join("\0") + "\0" + (if tests { "tests" } else { "" })
+    let around = identity.digest() + "\0" + read.join("\0") + "\0" + (if tests { "tests" } else { "" }) + "\0" + loaded.only
     let mut ids: List[Str] = []
     for f in files {
         ids.push(file_id(f, mut known))
@@ -2170,15 +2170,15 @@ fn checked_magic() -> Str {
 // then checked but for the bodies of the units it can leave unchecked. A
 // program that says something of platforms is checked for all of them, then
 // as the build's own sees it (`narrowed`), which is what comes back and
-// what the record is of.
-fn dev_load(cx: Ctx, on: Option[target.Target], n: native.Setting, file: Str, git: gitdeps.Git, tests: Bool) -> Result[(Front, Option[Plan]), Int] {
+// what the record is of. `key`: the target's (target.key).
+fn dev_load(cx: Ctx, on: Option[target.Target], key: List[Str], n: native.Setting, file: Str, git: gitdeps.Git, tests: Bool) -> Result[(Front, Option[Plan]), Int] {
     let (fs, place, tm) = (cx.fs, cx.place, cx.tm)
     if !fs.exists(place.locate(file)) {
         cx.err.print("limen: {file}: No such file or directory")
         return Err(2)
     }
     let t0 = phases.now(tm)
-    let record = n.reached_cache(fs).map(|d| paths.concat(d, "checked/" + hash.md5_hex((checked_magic() + "\0" + identity.digest() + "\0" + place.locate(file) + "\0" + (if tests { "tests" } else { "" })).to_bytes())))
+    let record = n.reached_cache(fs).map(|d| paths.concat(d, "checked/" + hash.md5_hex((checked_magic() + "\0" + identity.digest() + "\0" + place.locate(file) + "\0" + (if tests { "tests" } else { "" }) + "\0" + key.join("\0")).to_bytes())))
     // the record: `u UNIT\tDIGEST`, `f PATH\tID`, `d ID\tUNIT\tPART\tREFUSED`
     // (`interface_digest`), `b METHOD`, and of the `@const` functions
     // `c CONTEXT`, `v UNIT\tDIGEST`, `r PATH\tID` (`Ran`)

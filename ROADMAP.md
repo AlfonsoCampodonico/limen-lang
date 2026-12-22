@@ -882,7 +882,7 @@ Done:
   generic instances no longer wait for the C compiler, and it writes them
   on every core. The program above builds clean in about 1.4 s, and an
   edit takes 0.31 s (Go: 1.9 to 2.5 s, and 0.27 to 0.35 s). The compiler's
-  own development build went from 50 s to 16 s, and an edit to it from
+  own development build went from 50 s to 7 s, and an edit to it from
   4.6 s to 0.95 s.
 
 Next, in order:
