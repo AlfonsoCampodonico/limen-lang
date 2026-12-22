@@ -28,7 +28,14 @@ fn view(a: App) -> ui.Node[Msg] {
             ui.Line,
             ui.Submenu(ui.Menu { title: "More", entries: [ui.Tick("Ticked", "shift+T", a.on, On(!a.on)), ui.Off(ui.Item("Never", "", Add))] }),
         ] },
-    ], ui.Column([
+    ], ui.Toolbar([
+        ui.Action(ui.Plus, "One more", Add),
+        ui.Space,
+        ui.NoAction(ui.Lock, "Locked"),
+    ], ui.Sidebar([
+        ui.Place { icon: ui.House, title: "Home", count: "" },
+        ui.Place { icon: ui.Gear, title: "Settings", count: "{a.n}" },
+    ], a.pick, |i| Pick(i), ui.Column([
         ui.Heading("Every widget"),
         ui.Row([
             ui.Button("Add {a.n}", Add),
@@ -43,8 +50,8 @@ fn view(a: App) -> ui.Node[Msg] {
         ui.Scroll(ui.Label("picked {a.pick}")),
         ui.Grow(ui.Rows(names, a.row, |i| Row(i))),
         ui.Text(a.log),
-        ui.DefaultButton("Reset", Named("")),
-    ]))
+        ui.Row([ui.DefaultButton("Reset", Named("")), ui.IconButton(ui.Trash, "Empty the log", Line(""))]),
+    ]))))
 }
 
 // a red pixel, as a PNG
@@ -59,7 +66,9 @@ fn step(mut a: App, m: Msg) {
         On(b) => { a.on = b },
         Pick(i) => { a.pick = i },
         Row(i) => { a.row = Some(i) },
-        Line(s) => { a.log = a.log + s },
+        Line(s) => {
+            a.log = if s == "" { "" } else { a.log + s }
+        },
     }
 }
 
@@ -89,12 +98,20 @@ test "every widget" {
     t.tell(Line("a\n"))
     t.tell(Line("b\n"))
     assert(t.shows("a\nb\n"))
+    assert(t.click("Empty the log"))
+    assert(!t.shows("a\nb\n"))
     assert(t.menu("Add"))
     assert(t.shows("Add 3"))
     assert(t.menu("Ticked"))
     assert(!t.state.on)
     assert(!t.menu("Never"))
     assert(!t.menu("File"))
+    assert(t.click("One more"))
+    assert(t.shows("Add 4"))
+    assert(!t.click("Locked"))
+    assert(t.choose("Home"))
+    assert(t.shows("picked 0"))
+    assert(!t.choose("Nowhere"))
     assert(t.click("Reset"))
     assert(t.shows("apple"))
 }

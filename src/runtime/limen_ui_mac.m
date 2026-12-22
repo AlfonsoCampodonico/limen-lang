@@ -42,14 +42,85 @@ static uint64_t ui_acked, ui_nth;   // when, and which window this is
 @end
 static NSMutableDictionary<NSNumber *, LimenUi *> *ui_all;
 
+// The first of an icon's two names is Apple's.
+static NSImage *ui_icon(NSString *names, NSString *text) {
+  return [NSImage imageWithSystemSymbolName:[names componentsSeparatedByString:@" "].firstObject accessibilityDescription:text];
+}
+
 // A window, and its menus as they came: the program has one menu bar, with
-// those of the window in front, or the first window's when it has none.
-@interface LimenWin : NSObject
+// those of the window in front, or the first window's when it has none. Its
+// toolbar's fields too, four to a button, and its sidebar's, three to a
+// place, which is beside the page in a split view when there is one.
+@interface LimenWin : NSObject <NSToolbarDelegate, NSTableViewDataSource, NSTableViewDelegate>
 @property int ident;
 @property NSWindow *window;
-@property NSArray<NSString *> *menus;
+@property NSView *page;
+@property NSArray<NSString *> *menus, *tools, *places;
+@property NSTableView *side;
 @end
 @implementation LimenWin
+- (NSArray<NSToolbarItemIdentifier> *)toolbarDefaultItemIdentifiers:(NSToolbar *)t {
+  NSMutableArray *ids = [NSMutableArray array];
+  if (self.side) [ids addObjectsFromArray:@[NSToolbarToggleSidebarItemIdentifier, NSToolbarSidebarTrackingSeparatorItemIdentifier]];
+  [ids addObject:NSToolbarFlexibleSpaceItemIdentifier];
+  for (NSUInteger i = 0; i * 4 < self.tools.count; i++)
+    [ids addObject:[self.tools[i * 4] isEqual:@"-"] ? NSToolbarSpaceItemIdentifier : [NSString stringWithFormat:@"%lu", (unsigned long)i]];
+  return ids;
+}
+- (NSArray<NSToolbarItemIdentifier> *)toolbarAllowedItemIdentifiers:(NSToolbar *)t { return [self toolbarDefaultItemIdentifiers:t]; }
+- (NSToolbarItem *)toolbar:(NSToolbar *)t itemForItemIdentifier:(NSToolbarItemIdentifier)name willBeInsertedIntoToolbar:(BOOL)now {
+  NSUInteger i = (NSUInteger)name.integerValue;
+  if (i * 4 + 3 >= self.tools.count) return nil;
+  NSToolbarItem *it = [[NSToolbarItem alloc] initWithItemIdentifier:name];
+  it.image = ui_icon(self.tools[i * 4 + 1], self.tools[i * 4 + 2]);
+  it.label = it.toolTip = self.tools[i * 4 + 2];
+  it.bordered = YES;
+  it.autovalidates = NO;   // the program says what can be used
+  it.tag = (NSInteger)i;
+  it.target = self;
+  it.action = @selector(tool:);
+  it.enabled = [self.tools[i * 4 + 3] containsString:@"u"];   // after the action, which turns it on
+  return it;
+}
+- (void)tool:(NSToolbarItem *)it { ui_event(-5, self.ident, it.tag, it.label.UTF8String); }
+- (NSInteger)numberOfRowsInTableView:(NSTableView *)t { return (NSInteger)self.places.count / 3; }
+- (NSView *)tableView:(NSTableView *)t viewForTableColumn:(NSTableColumn *)c row:(NSInteger)i {
+  NSTableCellView *v = [t makeViewWithIdentifier:@"place" owner:nil];
+  NSTextField *count;
+  if (!v) {
+    v = [[NSTableCellView alloc] init];
+    v.identifier = @"place";
+    NSImageView *image = [[NSImageView alloc] init];
+    NSTextField *text = [NSTextField labelWithString:@""];
+    count = [NSTextField labelWithString:@""];
+    count.textColor = NSColor.secondaryLabelColor;
+    count.tag = 1;
+    text.lineBreakMode = NSLineBreakByTruncatingTail;
+    [text setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [text setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+    for (NSView *k in @[image, text, count]) {
+      k.translatesAutoresizingMaskIntoConstraints = NO;
+      [v addSubview:k];
+      [k.centerYAnchor constraintEqualToAnchor:v.centerYAnchor].active = YES;
+    }
+    [NSLayoutConstraint activateConstraints:@[
+      [image.leadingAnchor constraintEqualToAnchor:v.leadingAnchor constant:2],
+      [image.widthAnchor constraintEqualToConstant:20],
+      [text.leadingAnchor constraintEqualToAnchor:image.trailingAnchor constant:6],
+      [count.leadingAnchor constraintEqualToAnchor:text.trailingAnchor constant:6],
+      [count.trailingAnchor constraintEqualToAnchor:v.trailingAnchor constant:-4]]];
+    v.imageView = image;
+    v.textField = text;
+  } else count = [v viewWithTag:1];
+  v.imageView.image = ui_icon(self.places[(NSUInteger)i * 3], nil);
+  v.textField.stringValue = self.places[(NSUInteger)i * 3 + 1];
+  count.stringValue = self.places[(NSUInteger)i * 3 + 2];
+  return v;
+}
+- (void)tableViewSelectionDidChange:(NSNotification *)n {
+  NSInteger i = self.side.selectedRow;
+  if (!ui_applying && i >= 0) ui_event(-6, self.ident, i, self.places[(NSUInteger)i * 3 + 1].UTF8String);
+}
 @end
 static NSMutableDictionary<NSNumber *, LimenWin *> *ui_wins;
 static int ui_front;   // whose menus are in the bar
@@ -81,7 +152,7 @@ static LimenWindow *ui_target;
 @implementation LimenUi
 - (void)did:(int64_t)value text:(const char *)text {
   if (ui_applying) return;
-  if (self.kind != 'b') self.seq++;   // a click changes nothing
+  if (self.kind != 'b' && self.kind != 'a') self.seq++;   // a click changes nothing
   ui_event(self.ident, self.seq, value, text);
 }
 - (void)act:(id)sender {
@@ -216,6 +287,16 @@ static void ui_new(int ident, char kind) {
       x = s;
       break;
     }
+    case 'a': {
+      NSButton *b = [NSButton buttonWithTitle:@"" target:u action:@selector(act:)];
+      b.bordered = NO;
+      b.imagePosition = NSImageOnly;
+      b.contentTintColor = NSColor.secondaryLabelColor;
+      [b.widthAnchor constraintGreaterThanOrEqualToConstant:24].active = YES;
+      [b.heightAnchor constraintGreaterThanOrEqualToConstant:24].active = YES;
+      x = b;
+      break;
+    }
     case 'b': x = [NSButton buttonWithTitle:@"" target:u action:@selector(act:)]; break;
     case 'k':
       x = [NSButton checkboxWithTitle:@"" target:u action:@selector(act:)];
@@ -282,7 +363,7 @@ static void ui_new(int ident, char kind) {
   u.outer = x;
   if (!u.inner) u.inner = x;
   // only a widget that says so takes the space left
-  BOOL small = strchr("bkoi", kind) != NULL, line = small || strchr("lhfp", kind);
+  BOOL small = strchr("abkoi", kind) != NULL, line = small || strchr("lhfp", kind);
   if (line) [x setContentHuggingPriority:NSLayoutPriorityRequired - 1 forOrientation:NSLayoutConstraintOrientationVertical];
   if (strchr("lhk", kind)) [x setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
   ui_all[@(ident)] = u;
@@ -346,7 +427,7 @@ static void ui_arrange(LimenUi *box) {
   LimenUi *grown = nil;
   for (LimenUi *k in box.kids) {
     NSView *v = k.outer;
-    BOOL small = strchr("bkoi", k.kind) != NULL, line = small || strchr("lhfp", k.kind);
+    BOOL small = strchr("abkoi", k.kind) != NULL, line = small || strchr("lhfp", k.kind);
     // one that grows does not hold on to its own size
     BOOL fills = k.grow && (row || k.kind == 'i');
     if (small) [v setContentHuggingPriority:fills ? 1 : NSLayoutPriorityRequired - 1 forOrientation:NSLayoutConstraintOrientationHorizontal];
@@ -396,6 +477,7 @@ static void ui_forget(LimenUi *u) {
 
 static void ui_text(LimenUi *u, NSString *s, BOOL more) {
   switch (u.kind) {
+    case 'a': u.inner.toolTip = u.inner.accessibilityLabel = s; break;
     case 'b': case 'k': ((NSButton *)u.inner).title = s; break;
     case 'f': {
       NSTextField *f = (NSTextField *)u.inner;
@@ -538,6 +620,86 @@ static void ui_bar(LimenWin *w) {
   ui_menus(w.menus ?: @[@"M"]);
 }
 
+// ---------- toolbar and sidebar ----------
+
+// A toolbar of its own, or, while only what can be used changes, the same.
+static void ui_tools(LimenWin *w, NSArray<NSString *> *f) {
+  NSArray<NSString *> *was = w.tools;
+  BOOL same = was && was.count == f.count;
+  for (NSUInteger i = 0; same && i < f.count; i++) same = i % 4 == 3 || [was[i] isEqual:f[i]];
+  w.tools = f;
+  if (same) {
+    for (NSToolbarItem *it in w.window.toolbar.items)
+      if (it.action == @selector(tool:)) it.enabled = [f[(NSUInteger)it.tag * 4 + 3] containsString:@"u"];
+    return;
+  }
+  // toolbars of one name show the same buttons
+  static int nth;
+  NSToolbar *t = [[NSToolbar alloc] initWithIdentifier:[NSString stringWithFormat:@"limen-%d", nth++]];
+  t.displayMode = NSToolbarDisplayModeIconOnly;
+  t.allowsUserCustomization = NO;
+  t.delegate = w;
+  w.window.toolbar = t;
+}
+static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
+  NSRect frame = w.window.frame;
+  BOOL had = w.side != nil;
+  NSArray<NSString *> *was = w.places;
+  w.places = f;
+  if (had != (f.count > 0)) {
+    w.side = nil;
+    [w.page removeFromSuperview];
+    if (f.count) {
+      NSTableView *t = [[NSTableView alloc] init];
+      [t addTableColumn:[[NSTableColumn alloc] initWithIdentifier:@"place"]];
+      t.headerView = nil;
+      t.style = NSTableViewStyleSourceList;
+      t.rowSizeStyle = NSTableViewRowSizeStyleDefault;   // as the user has it in System Settings
+      t.backgroundColor = NSColor.clearColor;
+      t.columnAutoresizingStyle = NSTableViewUniformColumnAutoresizingStyle;
+      t.allowsMultipleSelection = NO;
+      t.allowsEmptySelection = YES;
+      t.accessibilityLabel = @"Sidebar";
+      t.dataSource = w;
+      t.delegate = w;
+      w.side = t;
+      NSScrollView *s = [[NSScrollView alloc] init];
+      s.drawsBackground = NO;
+      s.hasVerticalScroller = YES;
+      s.autohidesScrollers = YES;
+      s.documentView = t;
+      NSViewController *a = [[NSViewController alloc] init], *b = [[NSViewController alloc] init];
+      a.view = s;
+      b.view = w.page;
+      NSSplitViewController *split = [[NSSplitViewController alloc] init];
+      NSSplitViewItem *side = [NSSplitViewItem sidebarWithViewController:a];
+      side.minimumThickness = 170;
+      side.maximumThickness = 320;
+      [split addSplitViewItem:side];
+      [split addSplitViewItem:[NSSplitViewItem splitViewItemWithViewController:b]];
+      // the sidebar goes up beside the title
+      w.window.styleMask |= NSWindowStyleMaskFullSizeContentView;
+      w.window.contentViewController = split;
+      [split.splitView setPosition:200 ofDividerAtIndex:0];
+    } else {
+      w.window.contentViewController = nil;
+      w.window.styleMask &= ~NSWindowStyleMaskFullSizeContentView;
+      w.page.translatesAutoresizingMaskIntoConstraints = YES;
+      w.window.contentView = w.page;
+    }
+    // a new content brings a size of its own
+    [w.window setFrame:frame display:YES];
+    // the toolbar has the sidebar's button
+    NSArray<NSString *> *tools = w.tools ?: @[];
+    w.tools = nil;
+    ui_tools(w, tools);
+  }
+  if (!f.count) return;
+  if (![was isEqual:f]) [w.side reloadData];
+  if (at >= 0 && at < (NSInteger)f.count / 3) [w.side selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)at] byExtendingSelection:NO];
+  else [w.side deselectAll:nil];
+}
+
 // ---------- windows ----------
 
 static void ui_win_new(int ident, NSString *title, CGFloat width, CGFloat height) {
@@ -550,12 +712,11 @@ static void ui_win_new(int ident, NSString *title, CGFloat width, CGFloat height
   x.tabbingMode = NSWindowTabbingModeDisallowed;
   x.title = title;
   x.delegate = ui_target;
-  // with a toolbar, though it has nothing in it, the title bar is the tall one
-  x.toolbar = [[NSToolbar alloc] initWithIdentifier:@"limen"];
-  x.toolbar.displayMode = NSToolbarDisplayModeIconOnly;
   x.toolbarStyle = NSWindowToolbarStyleUnified;
   w.ident = ident;
   w.window = x;
+  w.page = [[NSView alloc] init];
+  x.contentView = w.page;
   if (ident) {   // a step down from the first, and further where one stands already
     NSPoint at = NSMakePoint(NSMinX(ui_window.frame), NSMaxY(ui_window.frame));
     for (BOOL taken = YES; taken;) {
@@ -569,10 +730,12 @@ static void ui_win_new(int ident, NSString *title, CGFloat width, CGFloat height
     ui_window = x;
   }
   ui_wins[@(ident)] = w;
+  // with a toolbar, though it has nothing in it, the title bar is the tall one
+  ui_tools(w, @[]);
 }
 // What is in it, whose widgets go.
 static void ui_empty(LimenWin *w) {
-  for (LimenUi *u in ui_all.allValues) if (u.outer.superview == w.window.contentView) ui_forget(u);
+  for (LimenUi *u in ui_all.allValues) if (u.outer.superview == w.page) ui_forget(u);
 }
 static void ui_win_end(LimenWin *w) {
   ui_empty(w);
@@ -584,16 +747,21 @@ static void ui_win_end(LimenWin *w) {
 }
 static void ui_show(LimenWin *w, LimenUi *u) {
   if (!u) return;
-  NSView *page = [[NSView alloc] init], *v = u.outer;
+  NSView *page = w.page, *v = u.outer;
   ui_empty(w);
-  w.window.contentView = page;
+  for (NSView *k in [page.subviews copy]) [k removeFromSuperview];
   [page addSubview:v];
+  // clear of the title and toolbar, which a window with a sidebar has over it
+  NSLayoutGuide *safe = page.safeAreaLayoutGuide;
   [NSLayoutConstraint activateConstraints:@[
-    [v.topAnchor constraintEqualToAnchor:page.topAnchor constant:20],
-    [v.leadingAnchor constraintEqualToAnchor:page.leadingAnchor constant:20],
-    [v.trailingAnchor constraintEqualToAnchor:page.trailingAnchor constant:-20],
-    [v.bottomAnchor constraintEqualToAnchor:page.bottomAnchor constant:-20]]];
+    [v.topAnchor constraintEqualToAnchor:safe.topAnchor constant:20],
+    [v.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20],
+    [v.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-20],
+    [v.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-20]]];
   if (!w.window.visible) {
+    // typing goes to the first field, not to the sidebar
+    for (NSNumber *i in [ui_all.allKeys sortedArrayUsingSelector:@selector(compare:)])
+      if (ui_all[i].kind == 'f' && ui_all[i].outer.window == w.window) { w.window.initialFirstResponder = ui_all[i].inner; break; }
     [w.window makeKeyAndOrderFront:nil];
     if (!w.ident) [NSApp activateIgnoringOtherApps:YES];
   }
@@ -603,12 +771,14 @@ static void ui_show(LimenWin *w, LimenUi *u) {
 static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
   unichar op = [f[0] characterAtIndex:0];
   if (op == 'N') { ui_new(f[1].intValue, (char)[f[2] characterAtIndex:0]); return; }
-  if (op == 'W' || op == 'X' || op == 'M' || op == 'C') {   // a window's
+  if (op == 'W' || op == 'X' || op == 'M' || op == 'C' || op == 'B' || op == 'S') {   // a window's
     LimenWin *w = ui_wins[@(f[1].intValue)];
     if (op == 'W') { if (w) w.window.title = f[2]; else ui_win_new(f[1].intValue, f[2], 480, 360); }
     else if (!w) return;
     else if (op == 'X') ui_win_end(w);
     else if (op == 'C') ui_show(w, ui_get(f[2]));
+    else if (op == 'B') ui_tools(w, [f subarrayWithRange:NSMakeRange(2, f.count - 2)]);
+    else if (op == 'S') ui_side(w, f.count > 2 ? f[2].integerValue : -1, f.count > 2 ? [f subarrayWithRange:NSMakeRange(3, f.count - 3)] : @[]);
     else {
       w.menus = [@[@"M"] arrayByAddingObjectsFromArray:[f subarrayWithRange:NSMakeRange(2, f.count - 2)]];
       LimenWin *front = ui_win_of(NSApp.keyWindow);
@@ -623,7 +793,9 @@ static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
     case 'V': if (f[2].longLongValue >= u.seq) ui_value(u, f[3].integerValue); break;
     case 'A': ui_text(u, f[2], YES); break;
     case 'P': ui_picture(u, raw, len); break;
-    case 'H': ((NSTextField *)u.inner).placeholderString = f[2]; break;
+    case 'H':
+      if (u.kind == 'a') { ((NSButton *)u.inner).image = ui_icon(f[2], nil); break; }
+      ((NSTextField *)u.inner).placeholderString = f[2]; break;
     case 'R': ui_rows(u, (NSUInteger)f[2].integerValue, (NSUInteger)f[3].integerValue, [f subarrayWithRange:NSMakeRange(4, f.count - 4)]); break;
     case 'E': u.off = !f[2].boolValue; ui_usable(u); break;
     case 'G': u.grow = f[2].boolValue; if (u.box) ui_arrange(u.box); break;

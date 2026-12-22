@@ -50,12 +50,11 @@ fn view(t: Todo) -> ui.Node[Msg] {
         if t.show == 0 || (t.show == 2) == x.done {
             rows.push(ui.Row([
                 ui.Grow(ui.Check(x.text, x.done, |on| Tick(i, on))),
-                ui.Button("Delete", Delete(i)),
+                ui.IconButton(ui.Cross, "Delete", Delete(i)),
             ]))
         }
     }
     let add = ui.DefaultButton("Add", Add)
-    let clear = ui.Button("Clear done", ClearDone)
     let none = left == t.items.len()
     let sweep = ui.Item("Clear Done", "shift+D", ClearDone)
     let files = [ui.Item("Add From File...", "O", AddFrom), ui.Item("Save a Copy...", "shift+S", SaveCopy)]
@@ -64,18 +63,25 @@ fn view(t: Todo) -> ui.Node[Msg] {
         ui.Menu { title: "View", entries: ["All", "To Do", "Done"].with_index().map(|x| ui.Tick(x.1, "{x.0 + 1}", t.show == x.0, Show(x.0))) },
         ui.Menu { title: "List", entries: [if none { ui.Off(sweep) } else { sweep }] },
     ]
-    ui.Menus(menus, ui.Column([
+    let tools = [
+        if t.asking { ui.NoAction(ui.Import, "Add from file") } else { ui.Action(ui.Import, "Add from file", AddFrom) },
+        if t.asking { ui.NoAction(ui.Export, "Save a copy") } else { ui.Action(ui.Export, "Save a copy", SaveCopy) },
+        ui.Space,
+        if none { ui.NoAction(ui.Trash, "Clear done") } else { ui.Action(ui.Trash, "Clear done", ClearDone) },
+    ]
+    let places = [
+        ui.Place { icon: ui.Bullets, title: "All", count: "{t.items.len()}" },
+        ui.Place { icon: ui.Circle, title: "To do", count: "{left}" },
+        ui.Place { icon: ui.Done, title: "Done", count: "{t.items.len() - left}" },
+    ]
+    ui.Menus(menus, ui.Toolbar(tools, ui.Sidebar(places, t.show, |i| Show(i), ui.Column([
         ui.Row([
             ui.Grow(ui.Field(t.draft, "What needs doing?", |s| Typed(s))),
             if t.draft.trim() == "" { ui.Disabled(add) } else { add },
         ]),
         ui.Grow(ui.Scroll(ui.Column(rows))),
-        ui.Row([
-            ui.Choice(["All", "To do", "Done"], t.show, |i| Show(i)),
-            ui.Grow(ui.Label(if t.trouble != "" { t.trouble } else { "{left} to do" })),
-            if none { ui.Disabled(clear) } else { clear },
-        ]),
-    ]))
+        ui.Label(if t.trouble != "" { t.trouble } else { "{left} to do" }),
+    ]))))
 }
 
 fn step(mut t: Todo, m: Msg) {

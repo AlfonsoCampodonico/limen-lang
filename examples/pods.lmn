@@ -331,11 +331,12 @@ fn view(s: State) -> ui.Node[Msg] {
     if !turns.contains(s.page) {
         turns.push(s.page)
     }
-    ui.Column([
-        ui.Row([
-            ui.Grow(ui.Field(s.find, "Filter by name, namespace or status", |t| Find(t))),
-            ui.Choice(["All", "Not well"], s.show, |i| Show(i)),
-        ]),
+    let places = [
+        ui.Place { icon: ui.Package, title: "All", count: "{s.pods.len()}" },
+        ui.Place { icon: ui.Warning, title: "Not well", count: "{s.pods.count(|p| !well(p))}" },
+    ]
+    ui.Sidebar(places, s.show, |i| Show(i), ui.Column([
+        ui.Field(s.find, "Filter by name, namespace or status", |t| Find(t)),
         ui.Grow(ui.Rows(pods.map(line), at, |i| Pick(keys[i]))),
         ui.Row([
             ui.Grow(ui.Heading(s.picked ?? "No pod picked")),
@@ -343,7 +344,7 @@ fn view(s: State) -> ui.Node[Msg] {
         ]),
         ui.Grow(ui.Text(body)),
         ui.Label(summary(s, pods.len())),
-    ])
+    ]))
 }
 
 // ---------- what changes it ----------
