@@ -697,6 +697,83 @@ pub fn variants(ro: Ro, t: types.Ty) -> List[(Str, List[types.Ty])] {
     }
 }
 
+// A digest per struct and enum of the program: of its definition and of
+// those of every type it holds, so that two programs whose digests agree lay
+// the type out, copy it, compare it and show it alike. The debug backend
+// names its C by them (mc.thunk_named).
+pub fn type_digests(ro: Ro) -> Map[Str, Str] {
+    let mut w = Digests { ro, order: map(), low: map(), stack: [], text: map(), holds: map(), out: map() }
+    for n in ro.structs.keys() + ro.enums.keys() {
+        if !w.order.contains(n) {
+            w.visit(n)
+        }
+    }
+    w.out
+}
+
+// Types that hold each other are found together (Tarjan's strongly
+// connected components) and share a digest.
+struct Digests {
+    ro: Ro,
+    order: Map[Str, Int],
+    low: Map[Str, Int],
+    stack: List[Str],
+    text: Map[Str, Str],
+    holds: Map[Str, List[Str]],
+    out: Map[Str, Str],
+}
+
+fn visit(mut self: Digests, n: Str) {
+    let at = self.order.len()
+    self.order[n] = at
+    self.low[n] = at
+    self.stack.push(n)
+    let gens = if self.ro.structs.contains(n) { self.ro.structs[n].generics } else { self.ro.enums[n].generics }
+    let t = TNamed(n, gens.with_index().map(|g| TNamed("${g.0}", [])))
+    let text = if self.ro.structs.contains(n) { "struct {n} {field_types(self.ro, t)}" } else { "enum {n} {variants(self.ro, t)}" }
+    let holds = names_in(text).filter(|m| self.ro.structs.contains(m) || self.ro.enums.contains(m))
+    for m in holds {
+        if !self.order.contains(m) {
+            self.visit(m)
+            self.low[n] = self.low[n].min(self.low[m])
+        } else if !self.out.contains(m) {
+            self.low[n] = self.low[n].min(self.order[m])
+        }
+    }
+    self.text[n] = text
+    self.holds[n] = holds
+    if self.low[n] != at {
+        return
+    }
+    let first = index_of(n, self.stack)
+    let together = self.stack.skip(first)
+    self.stack.truncate(first)
+    // what each holds beyond them, digested before it
+    let parts = together.map(|m| self.text[m] + self.holds[m].map(|h| "\0" + (self.out.get(h) ?? "")).join(""))
+    let d = hash.md5_hex(parts.sort().join("\0\0").to_bytes())
+    for m in together {
+        self.out[m] = d
+    }
+}
+
+// What the names of generators' frames start with: structs lowering makes,
+// which the program's declarations do not have.
+pub fn frame_prefix() -> Str {
+    "#gen_"
+}
+
+// The structs and enums `text`, some types printed, names.
+pub fn names_in(text: Str) -> List[Str] {
+    let mut out: List[Str] = []
+    for p in text.split("TNamed(\"").skip(1) {
+        let n = p.slice(0, p.index_of("\"") ?? 0)
+        if !out.contains(n) {
+            out.push(n)
+        }
+    }
+    out
+}
+
 fn index_of(x: Str, l: List[Str]) -> Int {
     for (i, y) in l.with_index() {
         if y == x {
@@ -3297,7 +3374,7 @@ pub fn lower_unit(ds: Decls, tests: Bool, unit: Option[Str], roots: Option[List[
                 TDyn("Iter", [t]) => t,
                 _ => panic("generator result"),
             }
-            let frame_name = "#gen_" + job.cname
+            let frame_name = frame_prefix() + job.cname
             let made = gen.transform(mut lx.vars, frame_name, show(f.ret), f, elt)
             lx.ro.structs[frame_name] = prelude.numbered(frame_name, made.fields.len())
             lx.out.push(made.next)

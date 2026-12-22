@@ -1,0 +1,17 @@
+use http
+use json
+
+struct Point {
+    x: Int,
+    y: Str,
+    z: Float,
+}
+
+fn main(root: Root) {
+    let ps = [Point { x: 1, y: "two", z: 0.5 }, Point { x: 3, y: "four", z: 1.5 }]
+    let r = http.json(200, json.encode(ps))
+    root.stdout.print("{r.status} {r.body} {ps}")
+    let ch: Chan[Point] = channel(1)
+    let sent = ch.send(ps[1])
+    root.stdout.print("{sent} {ch.recv()} {ps.contains(Point { x: 3, y: "four", z: 1.5 })}")
+}

@@ -49,6 +49,8 @@ struct LoopAt {
 
 struct Mc {
     tag: Str,
+    // the program's types' digests (lower.type_digests), for the same
+    types: Map[Str, Str],
     ro: lower.Ro,
     files: List[diag.Source],
     // diag.starts(files)
@@ -177,11 +179,13 @@ fn native_ok(f: ir.Fn) -> Bool {
 // names the functions other units call, which get global symbols.
 // With `every` and `of`, only one function in so many, from the `every`th
 // on: a unit written on several cores.
-// `tag` goes on the thunks' names: the same thunk text may make different
-// C in another program (its types, its `dyn` tables).
-pub fn unit(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], fns: List[ir.Fn], exported: Map[Str, Bool], tag: Str, machine: Str, every: Int = 0, of: Int = 1) -> Unit {
+// `tag` goes on the thunks' names, and `types`, the digests of the program's
+// types (lower.type_digests), into them: the same thunk text makes different
+// C with other types or another compiler.
+pub fn unit(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], fns: List[ir.Fn], exported: Map[Str, Bool], tag: Str, types: Map[Str, Str], machine: Str, every: Int = 0, of: Int = 1) -> Unit {
     let mut m = Mc {
         tag,
+        types,
         ro,
         files,
         starts,
@@ -838,13 +842,15 @@ fn result_var(id: Int, t: types.Ty) -> ir.Var {
 }
 
 // The name of a thunk: from its text, which has no variable names or
-// places in it.
+// places in it, and the definitions of the types it names. Programs whose
+// types agree so share its C.
 fn thunk_named(mut self: Mc, f: ir.Fn) -> Str {
     let key = "{f.params}\0{f.borrowed}\0{f.ret}\0{f.body}"
     match self.thunks.get(key) {
         Some(n) => n,
         None => {
-            let n = "wth_" + hash.md5_hex(key.to_bytes()).slice(0, 16) + self.tag
+            let types = lower.names_in(key).map(|n| self.types.get(n) ?? "")
+            let n = "wth_" + hash.md5_hex((key + "\0" + types.join("\0")).to_bytes()).slice(0, 24) + self.tag
             self.thunks[key] = n
             self.side.push({ f with fname: n })
             n
