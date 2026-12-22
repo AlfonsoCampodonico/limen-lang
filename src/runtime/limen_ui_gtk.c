@@ -22,6 +22,7 @@
                              alone if they have changed it since `change`
      A id text               more text at the end
      H id text               the hint of an empty field
+     P id data               a picture: a PNG or JPEG file's bytes, as they are
      R id at gone rows...    replace rows
      E id 0|1                usable, G id 0|1  takes the space left
      I parent id at          put it in a container, D parent id  destroy it
@@ -151,6 +152,134 @@ static GtkStringList *rows_of(Ui *u) {
   return GTK_STRING_LIST(gtk_single_selection_get_model(GTK_SINGLE_SELECTION(m)));
 }
 
+/* A row's layout. A GtkBox gives each child the width it wants for the
+   height of the row, so beside something tall a text that wraps is squeezed
+   into a narrow column, and a picture shrinks to a line's height, with room
+   to spare. Here each has the width it wants, or its share of less, those
+   that grow share what is left, and the heights follow from that. */
+typedef struct { GtkLayoutManager parent; } LimenRow;
+typedef struct { GtkLayoutManagerClass parent; } LimenRowClass;
+G_DEFINE_TYPE(LimenRow, limen_row, GTK_TYPE_LAYOUT_MANAGER)
+enum { ROW_GAP = 8 };
+/* the children's widths in a row so wide, or the widest they want (-1) */
+static GtkRequestedSize *row_widths(GtkWidget *w, int width, int *count) {
+  int n = 0, grow = 0;
+  for (GtkWidget *k = gtk_widget_get_first_child(w); k; k = gtk_widget_get_next_sibling(k)) n++;
+  GtkRequestedSize *s = g_new0(GtkRequestedSize, n + 1);
+  n = 0;
+  for (GtkWidget *k = gtk_widget_get_first_child(w); k; k = gtk_widget_get_next_sibling(k)) {
+    if (!gtk_widget_should_layout(k)) continue;
+    s[n].data = k;
+    gtk_widget_measure(k, GTK_ORIENTATION_HORIZONTAL, -1, &s[n].minimum_size, &s[n].natural_size, NULL, NULL);
+    if (width >= 0) width -= s[n].minimum_size + (n ? ROW_GAP : 0);
+    else s[n].minimum_size = s[n].natural_size;
+    grow += gtk_widget_get_hexpand(k);
+    n++;
+  }
+  *count = n;
+  if (width <= 0 || !n) return s;
+  width = gtk_distribute_natural_allocation(width, (guint)n, s);
+  for (int i = 0; i < n && grow; i++)
+    if (gtk_widget_get_hexpand(s[i].data)) {
+      int more = width / grow--;
+      s[i].minimum_size += more;
+      width -= more;
+    }
+  return s;
+}
+static GtkSizeRequestMode row_mode(GtkLayoutManager *m, GtkWidget *w) { (void)m; (void)w; return GTK_SIZE_REQUEST_HEIGHT_FOR_WIDTH; }
+static void row_measure(GtkLayoutManager *m, GtkWidget *w, GtkOrientation o, int across, int *least, int *natural, int *b, int *c) {
+  (void)m;
+  int n, low = 0, want = 0;
+  if (o == GTK_ORIENTATION_HORIZONTAL) {
+    GtkRequestedSize *s = row_widths(w, 0, &n);   /* as narrow as they can be */
+    for (int i = 0; i < n; i++) {
+      low += s[i].minimum_size + (i ? ROW_GAP : 0);
+      want += s[i].natural_size + (i ? ROW_GAP : 0);
+    }
+    g_free(s);
+  } else {
+    GtkRequestedSize *s = row_widths(w, across, &n);
+    for (int i = 0; i < n; i++) {
+      int a, e;
+      gtk_widget_measure(s[i].data, o, s[i].minimum_size, &a, &e, NULL, NULL);
+      low = MAX(low, a);
+      want = MAX(want, e);
+    }
+    g_free(s);
+  }
+  *least = low;
+  *natural = want;
+  *b = *c = -1;
+}
+static void row_allocate(GtkLayoutManager *m, GtkWidget *w, int width, int height, int baseline) {
+  (void)m; (void)baseline;
+  int n, x = 0;
+  gboolean back = gtk_widget_get_direction(w) == GTK_TEXT_DIR_RTL;
+  GtkRequestedSize *s = row_widths(w, width, &n);
+  for (int i = 0; i < n; i++) {
+    int own = s[i].minimum_size;
+    gtk_widget_size_allocate(s[i].data, &(GtkAllocation){ back ? width - x - own : x, 0, own, height }, -1);
+    x += own + ROW_GAP;
+  }
+  g_free(s);
+}
+static void limen_row_init(LimenRow *r) { (void)r; }
+static void limen_row_class_init(LimenRowClass *c) {
+  GtkLayoutManagerClass *l = GTK_LAYOUT_MANAGER_CLASS(c);
+  l->get_request_mode = row_mode;
+  l->measure = row_measure;
+  l->allocate = row_allocate;
+}
+
+/* A picture as large as it is, or smaller, in its shape, where there is less
+   room. A GtkPicture asks for the height it would have as wide as its place,
+   however small it is. */
+typedef struct { GtkWidget parent; GdkTexture *t; } LimenImage;
+typedef struct { GtkWidgetClass parent; } LimenImageClass;
+G_DEFINE_TYPE(LimenImage, limen_image, GTK_TYPE_WIDGET)
+static GtkSizeRequestMode image_mode(GtkWidget *w) { (void)w; return GTK_SIZE_REQUEST_HEIGHT_FOR_WIDTH; }
+static void image_measure(GtkWidget *w, GtkOrientation o, int across, int *least, int *natural, int *b, int *c) {
+  GdkTexture *t = ((LimenImage *)w)->t;
+  gboolean wide = o == GTK_ORIENTATION_HORIZONTAL;
+  int size = !t ? 0 : wide ? gdk_texture_get_width(t) : gdk_texture_get_height(t);
+  int other = !t ? 0 : wide ? gdk_texture_get_height(t) : gdk_texture_get_width(t);
+  *natural = across >= 0 && across < other ? (int)((gint64)size * across / other) : size;
+  *least = MIN(*natural, 32);   /* never quite gone from a window that is full */
+  *b = *c = -1;
+}
+static void image_draw(GtkWidget *w, GtkSnapshot *s) {
+  GdkTexture *t = ((LimenImage *)w)->t;
+  if (!t) return;
+  double tw = gdk_texture_get_width(t), th = gdk_texture_get_height(t), ww = gtk_widget_get_width(w), wh = gtk_widget_get_height(w);
+  if (ww <= 0 || wh <= 0) return;   /* GTK cannot draw to no size, and drops the rest with it */
+  double by = MIN(1.0, MIN(ww / tw, wh / th));
+  gtk_snapshot_append_texture(s, t, &GRAPHENE_RECT_INIT((float)((ww - tw * by) / 2), (float)((wh - th * by) / 2), (float)(tw * by), (float)(th * by)));
+}
+static void image_gone(GObject *o) {
+  g_clear_object(&((LimenImage *)o)->t);
+  G_OBJECT_CLASS(limen_image_parent_class)->finalize(o);
+}
+static void limen_image_init(LimenImage *i) { (void)i; }
+static void limen_image_class_init(LimenImageClass *c) {
+  GtkWidgetClass *w = GTK_WIDGET_CLASS(c);
+  w->get_request_mode = image_mode;
+  w->measure = image_measure;
+  w->snapshot = image_draw;
+  G_OBJECT_CLASS(c)->finalize = image_gone;
+  gtk_widget_class_set_accessible_role(w, GTK_ACCESSIBLE_ROLE_IMG);
+}
+/* a file's bytes, or the words for it when they are not a picture */
+static void ui_picture(Ui *u, const char *data, size_t len) {
+  GBytes *b = g_bytes_new(data, len);
+  GdkTexture *t = gdk_texture_new_from_bytes(b, NULL);
+  g_clear_object(&((LimenImage *)u->inner)->t);
+  ((LimenImage *)u->inner)->t = t;
+  gtk_widget_queue_resize(u->inner);
+  gtk_widget_set_visible(u->inner, t != NULL);
+  gtk_widget_set_visible(gtk_widget_get_next_sibling(u->inner), !t);
+  g_bytes_unref(b);
+}
 static void ui_new(int id, char kind) {
   Ui *u = g_new0(Ui, 1);
   u->id = id;
@@ -158,7 +287,10 @@ static void ui_new(int id, char kind) {
   GtkWidget *x = NULL;
   switch (kind) {
     case 'c': x = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8); break;
-    case 'r': x = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8); break;
+    case 'r':
+      x = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+      gtk_widget_set_layout_manager(x, g_object_new(limen_row_get_type(), NULL));
+      break;
     case 's':   /* up and down: what is inside is as wide as the window lets it */
       x = scrolled(NULL, 0);
       gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(x), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
@@ -207,6 +339,15 @@ static void ui_new(int id, char kind) {
       g_signal_connect(x, "notify::selected", G_CALLBACK(on_choice), u);
       break;
     case 'p': x = gtk_progress_bar_new(); break;
+    case 'i':
+      x = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+      u->inner = g_object_new(limen_image_get_type(), NULL);
+      gtk_widget_set_hexpand(u->inner, TRUE);
+      gtk_widget_set_hexpand_set(x, TRUE);   /* that is for in here */
+      gtk_box_append(GTK_BOX(x), u->inner);
+      gtk_box_append(GTK_BOX(x), gtk_label_new(""));
+      gtk_label_set_wrap(GTK_LABEL(gtk_widget_get_last_child(x)), TRUE);
+      break;
     default: {   /* 'w' */
       GtkSingleSelection *m = gtk_single_selection_new(G_LIST_MODEL(gtk_string_list_new(NULL)));
       gtk_single_selection_set_autoselect(m, FALSE);
@@ -243,13 +384,16 @@ static void ui_place(Ui *u) {
   char in = box ? box->kind : 0;
   gtk_widget_set_hexpand(u->outer, u->grow && in == 'r');
   gtk_widget_set_vexpand(u->outer, u->grow && in == 'c');
-  gboolean small = strchr("bko", u->kind) != NULL, line = small || strchr("lhfp", u->kind);
-  gtk_widget_set_halign(u->outer, in == 'c' && small ? GTK_ALIGN_START : GTK_ALIGN_FILL);
+  gboolean small = strchr("bkoi", u->kind) != NULL, line = small || strchr("lhfp", u->kind);
+  /* a picture that grows has the whole width to grow into */
+  gtk_widget_set_halign(u->outer, in == 'c' && small && !(u->kind == 'i' && u->grow) ? GTK_ALIGN_START : GTK_ALIGN_FILL);
   gtk_widget_set_valign(u->outer, in == 'r' && line ? GTK_ALIGN_CENTER : GTK_ALIGN_FILL);
 }
 static void ui_insert(Ui *p, Ui *u, int at) {
   if (p->kind == 's') {
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(p->outer), u->outer);
+    /* as tall as it would be: a picture could be less, and would shrink and not scroll */
+    gtk_scrollable_set_vscroll_policy(GTK_SCROLLABLE(gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(p->outer))), GTK_SCROLL_NATURAL);
   } else {
     GtkWidget *before = NULL, *k = gtk_widget_get_first_child(p->outer);
     for (int i = 0; i < at && k; i++) { before = k; k = gtk_widget_get_next_sibling(k); }
@@ -301,6 +445,10 @@ static void ui_text(Ui *u, const char *s, gboolean more) {
       break;
     }
     case 'l': case 'h': gtk_label_set_text(GTK_LABEL(u->inner), s); break;
+    case 'i':
+      gtk_accessible_update_property(GTK_ACCESSIBLE(u->inner), GTK_ACCESSIBLE_PROPERTY_LABEL, s, -1);
+      gtk_label_set_text(GTK_LABEL(gtk_widget_get_next_sibling(u->inner)), s);
+      break;
   }
 }
 static void ui_value(Ui *u, int64_t v) {
@@ -423,7 +571,8 @@ static void ui_menus(char **f, int n) {
   gtk_box_prepend(GTK_BOX(ui_page), ui_bar);
 }
 
-static void ui_do(char **f, int n) {
+/* raw is the third field, as it came */
+static void ui_do(char **f, int n, const char *raw, size_t len) {
   if (f[0][0] == 'N') { ui_new(atoi(f[1]), f[2][0]); return; }
   if (f[0][0] == 'M') { ui_menus(f + 1, (n - 1) / 4); return; }
   Ui *u = ui_get(f[1]);
@@ -432,6 +581,7 @@ static void ui_do(char **f, int n) {
     case 'T': if (u->kind != 'f' || atoll(f[2]) >= u->seq) ui_text(u, f[3], FALSE); break;
     case 'V': if (atoll(f[2]) >= u->seq) ui_value(u, atoll(f[3])); break;
     case 'A': ui_text(u, f[2], TRUE); break;
+    case 'P': ui_picture(u, raw, len); break;
     case 'H': gtk_entry_set_placeholder_text(GTK_ENTRY(u->inner), f[2]); break;
     case 'R': {
       /* GTK keeps the row at the top where it is, which would hide a new
@@ -479,14 +629,16 @@ static gboolean ui_batch(gpointer data) {
   while (p < end) {
     int n = (int)strtol(p, &p, 10);
     p++;
-    char **f = g_new0(char *, n + 1);
+    char **f = g_new0(char *, n + 1), *raw = NULL;
+    size_t raw_len = 0;
     for (int i = 0; i < n; i++) {
       size_t len = strtoul(p, &p, 10);
       p++;
-      f[i] = g_utf8_make_valid(p, (gssize)len);
+      if (i == 2) { raw = p; raw_len = len; }
+      f[i] = i == 2 && f[0][0] == 'P' ? g_strdup("") : g_utf8_make_valid(p, (gssize)len);
       p += len;
     }
-    if (ui_window) ui_do(f, n);
+    if (ui_window) ui_do(f, n, raw, raw_len);
     g_strfreev(f);
   }
   if (ui_window) {
