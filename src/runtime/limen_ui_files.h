@@ -31,7 +31,7 @@
 #include <mach-o/dyld.h>
 #endif
 extern char **environ;
-#define UI_FILES_NAME "limen-ui-files"   /* the helper's argv[0]; limen_rt.c knows it too */
+#define UI_FILES_NAME "limen-ui-files"   /* the helper's argv[0] */
 #define UI_FILES_MAX (1 << 20)           /* a request or an answer, in bytes */
 
 static int ui_files_put(int fd, const void *p, size_t n) {
@@ -208,10 +208,6 @@ static void ui_files_start(void) {
   posix_spawn_file_actions_destroy(&f);
   close(up[1]);
   close(up[2]);
-}
-static void ui_files(int helper) {
-  if (helper) ui_files_help();
-  ui_files_start();
 }
 
 /* What was picked, by number. A number is never used again, so a file that

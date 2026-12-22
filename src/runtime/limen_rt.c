@@ -1493,7 +1493,7 @@ static WUdpPorts w_udp_ports(char **grants, int n, int *ports) {
 #endif
 W_RT void w_init(int argc, char **argv) {
 #ifndef LIMEN_WASM   /* WebAssembly has no sockets, no descriptor limit and no sandbox to enter */
-  if (w_ui_hooks && argc > 0 && strcmp(argv[0], W_UI_FILES) == 0) w_ui_hooks->files(1);
+  if (w_ui_hooks && argc > 0 && strncmp(argv[0], W_UI_HELP, strlen(W_UI_HELP)) == 0) w_ui_hooks->help(argv[0]);
   signal(SIGPIPE, SIG_IGN);   /* a peer closing a socket is an error value, not a crash */
   {
     struct rlimit rl;
@@ -1568,7 +1568,7 @@ W_RT void w_init(int argc, char **argv) {
   /* restrict the whole process to the grants (limen_sandbox.h), before any
      thread starts; --no-sandbox turns it off, for debugging */
 #ifndef LIMEN_WASM
-  if (g_ui_files && w_ui_hooks) w_ui_hooks->files(0);
+  if (g_ui_files && w_ui_hooks) w_ui_hooks->files();
   if (g_ui && w_ui_hooks) w_ui_hooks->connect(!g_no_sandbox);   /* the display, which the sandbox puts out of reach */
   if (!g_no_sandbox) {
     int *out = (int *)w_raw(sizeof(int) * (size_t)(g_nhosts + g_nlisten + 1));

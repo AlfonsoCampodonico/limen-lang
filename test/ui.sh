@@ -5,8 +5,9 @@
 # outside the folder the program was granted, picked in the platform's dialog,
 # and a copy goes to another; the last dialog is cancelled. The examples' own tests too.
 #   sh test/ui.sh LIMEN
-# On Linux it needs GTK 4's development files and weston, whose headless
-# backend is the Wayland session.
+# On Linux it needs GTK 4's development files, weston, whose headless
+# backend is the Wayland session, and dbus and at-spi2-core for the screen
+# reader's part (test/ui_reader.sh).
 set -e
 limen=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -39,6 +40,10 @@ want='[{"text":"two","done":false},{"text":"three","done":false},{"text":"four",
 [ "$got" = "$want" ] || { echo "ui: got $got"; echo "ui: want $want"; exit 1; }
 want=$(printf -- '- [ ] two\n- [ ] three\n- [ ] four\n- [x] five')
 [ "$(cat ../else/copy.md)" = "$want" ] || { echo "ui: the copy is"; cat ../else/copy.md; exit 1; }
+# screen readers, over a D-Bus session of their own
+if [ -n "$weston" ]; then
+  dbus-run-session -- sh "$root/test/ui_reader.sh" "$limen" 2> "$tmp/bus.log" || { cat "$tmp/bus.log"; exit 1; }
+fi
 # the examples' own tests, which open no window
 for p in todo_app pods; do
   "$limen" test "$root/examples/$p.lmn" || exit 1

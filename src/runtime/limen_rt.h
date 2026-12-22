@@ -1355,15 +1355,17 @@ W_RT void w_yield(void);
 extern WFiber *w_main_fiber;
 /* A program with windows (the std `ui` module) links the platform's
    backend (limen_ui_gtk.c, limen_ui_mac.m), which puts its hooks here
-   before main. Under `ui=files`, `files(0)` starts the program once more,
-   named W_UI_FILES, to show file dialogs from outside the sandbox: there
-   `files(1)` does it, and does not return (limen_ui_files.h). Under
-   `ui=window`, `connect` runs before the sandbox is
-   entered, `loop` on the process's first thread, which macOS keeps for
-   windows, while Limen's tasks run on others; `loop` returns after `done`. */
-typedef struct { void (*files)(int helper); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); } WUiHooks;
+   before main. Under `ui=files`, `files` starts the program once more to
+   show file dialogs from outside the sandbox (limen_ui_files.h), and on
+   Linux `connect` does to reach screen readers (limen_ui_reader.h): each
+   helper is named W_UI_HELP and what it is for, and there `help` does the
+   work and does not return. Under `ui=window`, `connect` runs before the
+   sandbox is entered, `loop` on the process's first thread, which macOS
+   keeps for windows, while Limen's tasks run on others; `loop` returns after
+   `done`. */
+typedef struct { void (*help)(const char *name); void (*files)(void); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); } WUiHooks;
 extern const WUiHooks *w_ui_hooks;
-#define W_UI_FILES "limen-ui-files"
+#define W_UI_HELP "limen-ui-"
 W_RT bool Cap_ui_allows(WCap *c, WStr *what);
 #ifndef LIMEN_WASM
 extern struct sigaction w_old_segv, w_old_bus;
