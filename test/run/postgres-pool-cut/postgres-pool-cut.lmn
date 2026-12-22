@@ -1,0 +1,35 @@
+// A query cancelled midway leaves its answer on the connection: the pool must
+// not lend that connection again, or the next query reads the old answer.
+use postgres
+
+fn texts(r: Result[List[postgres.Row], IoError]) -> Str {
+    match r {
+        Ok(rows) => rows.map(|r| r.text("v") ?? "").join(","),
+        Err(e) => "{e}",
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let address = "postgres://app@127.0.0.1:{root.args()[0]}/app?sslmode=disable"
+    let pool = postgres.pool(root.net, root.rand, address, 1)?
+    let cut = group g until root.clock.after(100) {
+        g.go(|| texts(postgres.using(pool, |c| c.query(postgres"slow one"))))
+    }
+    out.print("{cut}")
+    for i in 0..<3 {
+        out.print(texts(postgres.using(pool, |c| c.query(postgres.raw("next {i}")))))
+    }
+    // a connection the server ended, and one with a transaction left open
+    out.print(texts(postgres.using(pool, |c| c.query(postgres"die"))))
+    out.print(texts(postgres.using(pool, |c| c.query(postgres"after it died"))))
+    out.print(texts(postgres.using(pool, |c| c.query(postgres"BEGIN"))))
+    out.print(texts(postgres.using(pool, |c| c.query(postgres"after BEGIN"))))
+    // the same on a connection of one's own
+    let db = postgres.connect(root.net, root.rand, address)?
+    let _ = group g until root.clock.after(100) {
+        g.go(|| texts(db.query(postgres"slow two")))
+    }
+    out.print(texts(db.query(postgres"next")))
+    Ok(())
+}

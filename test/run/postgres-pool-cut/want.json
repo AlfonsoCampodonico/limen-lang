@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "postgres-pool-cut.lmn",
+  "server": "python3 server.py",
+  "grants": ["net=127.0.0.1"],
+  "args": ["@PORT@"],
+  "stdout": "[None]\nnext 0\nnext 1\nnext 2\nFailed(\"postgres: the server closed the connection\")\nafter it died\nBEGIN\nafter BEGIN\nFailed(\"postgres: the connection is running another statement, was closed, or was cut off in the middle of one\")\n",
+  "stderr": "",
+  "exit": 0
+}

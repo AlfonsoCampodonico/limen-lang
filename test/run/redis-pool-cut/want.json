@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "redis-pool-cut.lmn",
+  "server": "python3 server.py",
+  "grants": ["net=127.0.0.1"],
+  "args": ["@PORT@"],
+  "stdout": "[None]\nOk(Bulk(\"next 0\"))\nOk(Bulk(\"next 1\"))\nErr(Failed(\"redis: the server closed the connection\"))\nOk(Bulk(\"after it died\"))\nErr(Failed(\"redis: the connection is running another command, was closed, or was cut off in the middle of one\"))\n",
+  "stderr": "",
+  "exit": 0
+}
