@@ -25,7 +25,9 @@ cleanup() {
 }
 trap cleanup EXIT
 docker rm -f $all >/dev/null 2>&1 || true
-# a CA and a certificate for localhost
+# a CA and a certificate for localhost, which the servers read as users of
+# their own
+chmod 755 "$out"
 (cd "$out" &&
   openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.pem -days 1 -subj "/CN=limen test ca" 2>/dev/null &&
   openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr -subj "/CN=localhost" 2>/dev/null &&
