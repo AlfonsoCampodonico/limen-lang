@@ -58,6 +58,9 @@ pub struct Program {
     // what the load asked of the disk besides reading `files`, in order;
     // None when it stopped before that was all known
     pub inputs: Option[List[Input]],
+    // the one platform whose code this is ("macos/arm64"), once the other
+    // platforms' is left out; "" for the whole program
+    pub only: Str,
     // with `load_overlay`, what the next load may take again
     pub cache: Cache,
 }
@@ -136,7 +139,7 @@ pub enum Input {
 }
 
 fn failed(files: List[diag.Source], diags: List[diag.Diag]) -> Program {
-    Program { items: [], diags, warnings: [], files, packages: [], std_modules: [], embedded: [], manifest: None, std_manifest: None, next_id: 0, forwarders: [], alias_uses: [], inputs: None, cache: no_cache() }
+    Program { items: [], diags, warnings: [], files, packages: [], std_modules: [], embedded: [], manifest: None, std_manifest: None, next_id: 0, forwarders: [], alias_uses: [], inputs: None, only: "", cache: no_cache() }
 }
 
 // What finding modules needs, the same for the whole load.
@@ -649,7 +652,7 @@ fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, g
     let (promoted, next_id) = forwarders.forwarders(items, next_id)
     let names = promoted.map(rename.item_name)
     let _ = phases.mark(tm, "rename", t0)
-    Program { items: items + promoted, diags: [], warnings: st.warnings, files: loading.files, packages, std_modules, embedded: st.embedded, manifest, std_manifest, next_id, forwarders: names, alias_uses: st.alias_uses, inputs: Some(inputs), cache: Cache { parses: loading.parses, renamed: if reused { setup.cache.flat_map(|c| c.renamed) } else { renamed } } }
+    Program { items: items + promoted, diags: [], warnings: st.warnings, files: loading.files, packages, std_modules, embedded: st.embedded, manifest, std_manifest, next_id, forwarders: names, alias_uses: st.alias_uses, inputs: Some(inputs), only: "", cache: Cache { parses: loading.parses, renamed: if reused { setup.cache.flat_map(|c| c.renamed) } else { renamed } } }
 }
 
 struct RenamedModule {

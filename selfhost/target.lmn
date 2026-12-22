@@ -171,6 +171,11 @@ pub fn platform(on: Option[Target], exec: Exec, env: Env) -> (Str, Str) {
         },
         None => {},
     }
+    machine(exec)
+}
+
+// This machine's system and processor.
+pub fn machine(exec: Exec) -> (Str, Str) {
     let words = uname(exec)
     let m = if words.len() > 1 { words[1] } else { "" }
     (if words[0] == "Darwin" { "macos" } else { "linux" }, if m == "arm64" || m == "aarch64" { "arm64" } else { "x86_64" })

@@ -877,12 +877,18 @@ Done:
   without type parameters is a pointer to a counted object, so the
   compiler's lists of declarations copy cheaply; and a loop over a local
   list reads its items in place.
+- The debug backend writes closures, changes through `mut` arguments,
+  boxed enums and most operations on lists and maps itself, so the
+  generic instances no longer wait for the C compiler, and it writes them
+  on every core. The program above builds clean in about 1.4 s, and an
+  edit takes 0.31 s (Go: 1.9 to 2.5 s, and 0.27 to 0.35 s). The compiler's
+  own development build went from 50 s to 7 s, and an edit to it from
+  4.6 s to 0.95 s.
 
 Next, in order:
 
 - The debug backend on by default for development builds, on Linux and
-  macOS; closures without the C fallback, which made an edit to the
-  compiler itself slower than through C when it was measured.
+  macOS.
 - Keep the declarations' check between builds, and load modules from a
   cache of their own.
 - Cache the standard library's pieces across programs. A program that

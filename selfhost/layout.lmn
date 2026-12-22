@@ -210,6 +210,13 @@ pub fn fields(mut self: Layout, t: types.Ty) -> List[Field] {
     tys.with_index().map(|x| Field { offset: offs[x.0], ty: x.1 })
 }
 
+// A closure's object with captures of these types, after its WClo (four
+// words): where each is, and the object's size.
+pub fn env(mut self: Layout, tys: List[types.Ty]) -> (List[Int], Int) {
+    let (offs, s) = self.place([TInt, TInt, TInt, TInt] + tys)
+    (offs.skip(4), s.size)
+}
+
 // The offset of an enum's tag: 0 in the value, or 8 in a boxed enum's
 // object (after its count).
 pub fn tag_offset(mut self: Layout, t: types.Ty) -> Int {
