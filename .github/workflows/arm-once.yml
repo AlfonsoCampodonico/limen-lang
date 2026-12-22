@@ -1,0 +1,44 @@
+name: arm-once
+on: pull_request
+jobs:
+  arm:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            _build/seed
+            _build/limen
+            _build/limen.c
+          key: bootstrap-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: bootstrap-${{ runner.os }}-${{ runner.arch }}-
+      - run: (sudo apt-get update || true) && sudo apt-get install -y libssl-dev libsqlite3-dev pkg-config clang wrk
+      - run: sh bootstrap/build.sh
+      - run: |
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install -q ziglang==0.17.1
+          dirname "$(find "$RUNNER_TEMP/zig" -path '*/ziglang/zig' -type f)" >> "$GITHUB_PATH"
+      - name: speed
+        run: |
+          L=$PWD/_build/limen; mkdir b; cd b; nproc
+          old="zig cc -target aarch64-linux-musl -fno-sanitize=undefined -lunwind -Wl,-z,stack-size=2097152"
+          for p in json http; do
+            src=../bench/suite/$p/$p.lmn
+            $L build --target linux-arm64 $src -o $p-static
+            LIMEN_TARGET_CC="$old" $L build --target linux-arm64 $src -o $p-before
+            $L build $src -o $p-glibc
+          done
+          for i in 1 2 3 4 5; do for x in before static glibc; do
+            python3 -c "import subprocess,time,sys; t=time.time(); subprocess.run([sys.argv[1]],check=True,stdout=subprocess.DEVNULL); print(sys.argv[1], round(time.time()-t,3))" ./json-$x
+          done; done
+          for i in 1 2; do for x in before static glibc; do
+            LIMEN_THREADS=2 taskset -c 0,1 ./http-$x --grant listen=127.0.0.1:8099 -- 127.0.0.1:8099 & P=$!
+            sleep 1; echo "http-$x"; taskset -c 2,3 wrk -t2 -c64 -d5s --latency http://127.0.0.1:8099/json | grep -E "99%|Requests/sec"
+            grep VmHWM /proc/$P/status; kill $P; wait $P || true
+          done; done
+      - name: every program test, static
+        run: |
+          python3 test/run.py --limen _build/limen target
+          python3 test/run.py --limen _build/limen --dir test/run --target linux-arm64 --no-eval
