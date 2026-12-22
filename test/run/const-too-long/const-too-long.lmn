@@ -1,0 +1,13 @@
+// Stopped by a count of steps, whatever the machine
+@const
+fn forever() -> Int {
+    let mut n = 0
+    while true {
+        n = n + 1
+    }
+    n
+}
+
+fn main(root: Root) {
+    root.stdout.print("{forever()}")
+}

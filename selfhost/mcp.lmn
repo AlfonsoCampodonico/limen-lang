@@ -7,6 +7,7 @@
 // wrote cannot touch files or the network.
 use ast
 use caps
+use consts
 use diag
 use disk
 use env
@@ -400,7 +401,8 @@ fn analyze(sv: Server, src: Str) -> Analysis {
         _ => true,
     })
     let program = refs.Program { files, state: c.state, items: own, alias_uses: p.alias_uses }
-    Analysis { loaded: Some(p), checked: Some(c), program: Some(program), diags: p.warnings + c.diags, files }
+    let found = if c.diags.all(|d| d.warning) { consts.problems(p, c, files) } else { [] }
+    Analysis { loaded: Some(p), checked: Some(c), program: Some(program), diags: found + p.warnings + c.diags, files }
 }
 
 fn truncate(s: Str) -> Str {

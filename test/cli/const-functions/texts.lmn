@@ -1,0 +1,3 @@
+pub fn all() -> Str {
+    embed("words.txt").trim()
+}

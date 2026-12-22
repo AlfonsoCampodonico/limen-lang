@@ -1,0 +1,202 @@
+// The `@const` functions of a checked program, run by the compiler
+// (SPEC.md section 14): each is lowered with what it calls, as `limen eval`
+// lowers a program, and selfhost/eval.lmn runs the IR. What one gives goes
+// in the checker's state, where lowering finds it (`Ro.consts`) and puts it
+// in place of the function's body.
+//
+// A value depends on more than its function's own text, so what a build
+// keeps of a unit is keyed by the values in it too (`Made.digests`), and
+// what a development build leaves unchecked by the files the functions
+// that ran are in (`Made.files`).
+use ast
+use diag
+use eval
+use eval_value
+use floats
+use hash
+use loader
+use lower
+use own
+use platforms
+use pure
+use typecheck
+
+// What running them gave.
+pub struct Made {
+    // the values, by function
+    pub values: Map[Str, eval_value.Value],
+    // what is wrong: E0163
+    pub diags: List[diag.Diag],
+    // a digest of each value
+    pub digests: Map[Str, Str],
+    // the files of the functions that ran
+    pub files: List[Int],
+}
+
+// The most a value may have: numbers, texts and other parts, and bytes of
+// text. It is data of the program, written out in its C.
+fn max_parts() -> Int {
+    1000000
+}
+
+fn max_text() -> Int {
+    16 * 1024 * 1024
+}
+
+// The `@const` functions of `items`, but for those in the files `skip`,
+// whose bodies are left out (`limen build --dev`).
+pub fn of(items: List[ast.Item], skip: Map[Int, Bool]) -> List[ast.FnDecl] {
+    let mut out: List[ast.FnDecl] = []
+    for i in items {
+        match i {
+            IFn(d) if d.konst.is_some() && !skip.contains(d.span.file) => out.push(d),
+            _ => {},
+        }
+    }
+    out
+}
+
+// Run `decls`, `@const` functions of the program `c`, which has no errors.
+pub fn run(c: typecheck.Checked, files: List[diag.Source], decls: List[ast.FnDecl]) -> Made {
+    let mut made = Made { values: map(), diags: [], digests: map(), files: [] }
+    if decls.is_empty() {
+        return made
+    }
+    let (prog, ro, uses) = lower.lower_unit(c.prelude, c.items, c.cx, c.state, false, true, false, None, Some(decls.map(|d| d.name)))
+    let prog = own.program(pure.cse(prog, false), false)
+    let results = eval.constants(prog, ro, files, decls.map(|d| lower.c_name(d.name)))
+    for (d, r) in decls.zip(results) {
+        match r {
+            Ok(v) => match too_big(v) {
+                Some(why) => made.diags.push(diag.error("E0163", d.span, "the value of `{d.name}` is too large to keep in the program: {why}")),
+                None => {
+                    made.values[d.name] = v
+                    made.digests[d.name] = digest(v)
+                },
+            },
+            // what is wrong is in another of them, which says so
+            Err(f) if f.inner => {},
+            Err(f) => {
+                let g = if f.panicked {
+                    diag.error("E0163", d.span, "`{d.name}` panicked when the compiler ran it: {f.why}")
+                } else {
+                    diag.error("E0163", d.span, "the compiler cannot run `{d.name}`: {f.why}")
+                }
+                made.diags.push(if f.place == "" { g } else { g.note("at {f.place}") })
+            },
+        }
+    }
+    let mut at: Map[Str, Int] = map()
+    for i in c.items {
+        match i {
+            IFn(d) => {
+                at[d.name] = d.span.file
+            },
+            _ => {},
+        }
+    }
+    let mut seen: Map[Int, Bool] = map()
+    for n in uses.made {
+        match at.get(n) {
+            Some(f) => {
+                seen[f] = true
+            },
+            None => {},
+        }
+    }
+    made.files = seen.keys().sort()
+    made
+}
+
+// What is wrong with the `@const` functions of a program that has no other
+// problem, for the editor and the agent server, which do not build it.
+// Those of a program that says something of platforms are left to the
+// commands, as `limen check` runs them as they are on this machine, and so
+// are those of one that uses a module whose conversions only the commands
+// write.
+pub fn problems(p: loader.Program, c: typecheck.Checked, files: List[diag.Source]) -> List[diag.Diag] {
+    let decls = of(c.items, map())
+    let written = ["json", "yaml", "toml", "protobuf", "grpc", "shape", "sql", "postgres"]
+    if decls.is_empty() || platforms.mentioned(p.items) || p.std_modules.any(|m| written.contains(m.1)) {
+        return []
+    }
+    run(c, files, decls).diags
+}
+
+// Why a value is more than a program may keep, if it is.
+fn too_big(v: eval_value.Value) -> Option[Str] {
+    let mut parts = 0
+    let mut text = 0
+    let mut todo = [v]
+    while !todo.is_empty() {
+        parts = parts + 1
+        match todo.pop() ?? VUnit {
+            VText(s) => {
+                text = text + s.len()
+            },
+            VBytes(b) => {
+                text = text + b.len()
+            },
+            VList(xs) | VRec(xs) | VTag(_, xs) => {
+                if xs.len() > max_parts() {
+                    parts = parts + xs.len()
+                } else {
+                    for x in xs {
+                        todo.push(x)
+                    }
+                }
+            },
+            VMap(m) => {
+                for (k, x) in m.values() {
+                    todo.push(k)
+                    todo.push(x)
+                }
+            },
+            _ => {},
+        }
+        if parts > max_parts() {
+            return Some("more than {max_parts()} values")
+        }
+        if text > max_text() {
+            return Some("more than {max_text() / (1024 * 1024)} MiB of text")
+        }
+    }
+    None
+}
+
+// A digest of a value: two are the same only when the values are, floats
+// to the last bit.
+fn digest(v: eval_value.Value) -> Str {
+    let mut out: List[Str] = []
+    say(v, mut out)
+    hash.md5_hex(out.join(" ").to_bytes())
+}
+
+fn say(v: eval_value.Value, mut out: List[Str]) {
+    match v {
+        VInt(n) | VUInt(n) => out.push("{n}"),
+        VFloat(x) => out.push(floats.hex(x)),
+        VFloat32(x) => out.push(floats.hex(x.to_float())),
+        VBool(b) => out.push("{b}"),
+        VUnit => out.push("()"),
+        VText(s) => out.push("s{s.len()}:{s}"),
+        VBytes(b) => out.push("b{b.len()}:{b.to_str()}"),
+        VList(xs) | VRec(xs) => all(xs, "[{xs.len()}", mut out),
+        VTag(k, xs) => all(xs, "{k}<{xs.len()}", mut out),
+        VMap(m) => {
+            out.push("m{m.len()}")
+            for (k, x) in m.values() {
+                say(k, mut out)
+                say(x, mut out)
+            }
+        },
+        VClo(..) | VDyn(..) | VCap(_) | VRef(_) => panic("consts: a value that cannot be kept"),
+    }
+}
+
+fn all(xs: List[eval_value.Value], head: Str, mut out: List[Str]) {
+    out.push(head)
+    for x in xs {
+        say(x, mut out)
+    }
+}

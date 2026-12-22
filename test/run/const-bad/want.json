@@ -1,0 +1,14 @@
+{
+  "kind": "errs",
+  "file": "const-bad.lmn",
+  "grants": [],
+  "args": [],
+  "codes": [
+    "E0162",
+    "E0162",
+    "E0162",
+    "E0162",
+    "E0162",
+    "E0162"
+  ]
+}

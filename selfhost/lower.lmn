@@ -20,6 +20,7 @@
 use ast
 use builtins
 use env
+use eval_value
 use exhaust
 use ffi
 use free
@@ -60,6 +61,8 @@ pub struct Ro {
     pub refined: List[(Str, types.Ty)],
     // and what each allows
     pub refines: Map[Str, ast.Refine],
+    // the values of the `@const` functions the compiler has run, by name
+    pub consts: Map[Str, eval_value.Value],
 }
 
 // A `defer` being lowered: its body, the names in scope at the defer, the
@@ -3050,6 +3053,14 @@ fn lower_fn(mut self: Lx, job: Job) -> ir.Fn {
         Some(te) => resolve(env + self.ro.refined, te),
         None => TUnit,
     }
+    // a `@const` function the compiler has run: its value
+    match self.ro.consts.get(d.name) {
+        Some(v) if d.konst.is_some() => {
+            let x = ir.Var { id: 1, name: "", ty: ret, by_ref: false }
+            return ir.Fn { fname: job.cname, params: [], captures: [], is_closure: false, borrowed: [], ret, body: [Let(x, Static(ret, v)), Return(V(x))] }
+        },
+        _ => {},
+    }
     self.cur = new_frame(env, ret)
     self.parents = []
     let mut params: List[ir.Var] = []
@@ -3102,6 +3113,8 @@ pub struct Uses {
     pub externs: List[ir.Fn],
     pub calls: List[Str],
     pub requests: List[(Str, Str, List[(Str, types.Ty)])],
+    // the functions lowered, by their Limen names
+    pub made: List[Str],
 }
 
 // The program, or with `unit` one unit of a development build: that
@@ -3113,6 +3126,9 @@ pub struct Uses {
 // functions other units call) and what they reach. With `part`, the
 // shared part: those instances (each one's key, function and type
 // arguments) and what they reach, every other function another unit's.
+//
+// With `roots` and neither, those functions and all they reach, for the
+// compiler to run (selfhost/consts.lmn).
 pub fn lower_unit(checked_prelude: List[ast.Item], user_items: List[ast.Item], cx: env.Cx, st: env.State, tests: Bool, lines: Bool, profile: Bool, unit: Option[Str], roots: Option[List[Str]] = None, part: Option[List[(Str, Str, List[(Str, types.Ty)])]] = None) -> (ir.Program, Ro, Uses) {
     let mut fns: Map[Str, ast.FnDecl] = map()
     let mut structs: Map[Str, ast.StructDecl] = map()
@@ -3152,7 +3168,7 @@ pub fn lower_unit(checked_prelude: List[ast.Item], user_items: List[ast.Item], c
             ctors[v] = first_owner[v]
         }
     }
-    let ro = Ro { lines, profile, fns, structs, enums, ctors, types: st.types, insts: st.insts, defaults: st.defaults, vias: st.vias, nested: st.nested, subst: st.subst, ifaces: cx.ifaces, iface_gen: cx.iface_gen, refined, refines }
+    let ro = Ro { lines, profile, fns, structs, enums, ctors, types: st.types, insts: st.insts, defaults: st.defaults, vias: st.vias, nested: st.nested, subst: st.subst, ifaces: cx.ifaces, iface_gen: cx.iface_gen, refined, refines, consts: st.consts }
     let mut prelude_fns: Map[Str, Bool] = map()
     for i in checked_prelude {
         match i {
@@ -3193,7 +3209,7 @@ pub fn lower_unit(checked_prelude: List[ast.Item], user_items: List[ast.Item], c
     for (_, name, targs) in part ?? [] {
         let _ = lx.instance(name, targs)
     }
-    let main_decl = if tests { None } else { lx.ro.fns.get("main") }
+    let main_decl = if tests || (unit.is_none() && roots.is_some()) { None } else { lx.ro.fns.get("main") }
     let mut main = ""
     if main_decl.is_some() && lx.mine("main") {
         let c = lx.instance("main", [])
@@ -3203,6 +3219,11 @@ pub fn lower_unit(checked_prelude: List[ast.Item], user_items: List[ast.Item], c
     let mut root: Map[Str, Bool] = map()
     for r in roots ?? [] {
         root[r] = true
+    }
+    if unit.is_none() {
+        for r in roots ?? [] {
+            let _ = lx.instance(r, [])
+        }
     }
     if unit.is_some() && part.is_none() {
         for i in user_items {
@@ -3251,7 +3272,7 @@ pub fn lower_unit(checked_prelude: List[ast.Item], user_items: List[ast.Item], c
         Some(d) => !d.params.is_empty(),
         None => false,
     }
-    (ir.Program { fns: lx.out, main, main_takes_root: takes_root, main_ret, tests: test_names, benches: bench_names, types: lx.ro.subst }, lx.ro, Uses { externs: lx.externs, calls: lx.extern_names, requests: lx.requests })
+    (ir.Program { fns: lx.out, main, main_takes_root: takes_root, main_ret, tests: test_names, benches: bench_names, types: lx.ro.subst }, lx.ro, Uses { externs: lx.externs, calls: lx.extern_names, requests: lx.requests, made: lx.queue.map(|j| j.decl.name) })
 }
 
 // A type as text that decode_ty reads back: the cache entry of a unit of

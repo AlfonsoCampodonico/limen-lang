@@ -594,7 +594,7 @@ fn same_each_time(self: Planner, l: Int, a: ir.Atom) -> (Bool, Planner) {
     let mut pl = self
     pl.loops[l].memo[v.id] = false
     let kind_ok = match r {
-        Use(_) | Bin(..) | Negate(..) | Flip(_) | Get(..) | Payload(..) | IsTag(..) | PatTest(..) | Format(_) | MkStruct(..) | MkEnum(..) | MkList(..) | MkClosure(..) => true,
+        Use(_) | Bin(..) | Negate(..) | Flip(_) | Get(..) | Payload(..) | IsTag(..) | PatTest(..) | Format(_) | MkStruct(..) | MkEnum(..) | MkList(..) | MkClosure(..) | Static(..) => true,
         Call(..) | Prim(..) => pure_rhs(pl.pure, pl.clos, r),
         _ => false,
     }

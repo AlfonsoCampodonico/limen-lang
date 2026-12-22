@@ -1,0 +1,5 @@
+use words
+
+fn main(root: Root) {
+    root.stdout.print(words.longest())
+}
