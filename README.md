@@ -158,7 +158,7 @@ python3 test/run.py --limen _build/limen --asan --tsan
 program test natively under AddressSanitizer (the concurrent ones under
 ThreadSanitizer too) and through `limen eval` where it can; CI also runs
 the language server, MCP, sandbox, package and grammar checks
-(`.github/workflows/ci.yml`). `sh selfhost/check.sh` holds `lint`, `gen`
+(`.github/workflows/platform.yml`). `sh selfhost/check.sh` holds `lint`, `gen`
 and `eval` to what is written down, and `dev/linux/run.sh` runs the tests
 in a Linux container. Releasing is
 described in [dev/release/README.md](dev/release/README.md).
