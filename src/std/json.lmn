@@ -92,72 +92,134 @@ pub fn as_list(self: Value) -> Option[List[Value]] {
 
 // Compact JSON text for `v`. JSON has no infinity or NaN, so those numbers
 // are written as `null`, as JavaScript does; every other number is written
-// in the fewest digits that read back as the same Float. The arrays and
-// objects being written are tracked in a list rather than by recursion, so
-// a deep value costs no stack.
+// in the fewest digits that read back as the same Float.
 pub fn stringify(v: Value) -> Str {
-    let mut out: List[Str] = []
-    // the open ones, outermost first; slots from `depth` on are spare
-    let mut open: List[Writing] = []
-    let mut depth = 0
-    let mut next = v
-    let mut going = true
-    while going {
-        match next {
-            Null => out.push("null"),
-            Bool(b) => out.push(b.to_str()),
-            Num(x) => out.push(num_text(x)),
-            Int(n) => out.push(n.to_str()),
-            Str(s) => out.push(quote(s)),
-            Arr(items) => {
-                out.push("[")
-                let w = Writing { obj: false, items, fields: [], at: 0 }
-                if depth < open.len() {
-                    open[depth] = w
-                } else {
-                    open.push(w)
-                }
-                depth = depth + 1
-            },
-            Obj(fields) => {
-                out.push("\{")
-                let w = Writing { obj: true, items: [], fields, at: 0 }
-                if depth < open.len() {
-                    open[depth] = w
-                } else {
-                    open.push(w)
-                }
-                depth = depth + 1
-            },
-        }
-        // the next value to write, closing each array and object that has
-        // none left
-        going = false
-        while depth > 0 && !going {
-            let d = depth - 1
-            let at = open[d].at
-            let n = if open[d].obj { open[d].fields.len() } else { open[d].items.len() }
-            if at < n {
-                if at > 0 {
-                    out.push(",")
-                }
-                if open[d].obj {
-                    out.push(quote(open[d].fields[at].key) + ":")
-                    next = open[d].fields[at].value
-                } else {
-                    next = open[d].items[at]
-                }
-                open[d].at = at + 1
-                going = true
-            } else {
-                out.push(if open[d].obj { "\}" } else { "]" })
-                // let go of the finished one's items now, not when its slot is reused
-                open[d] = Writing { obj: false, items: [], fields: [], at: 0 }
-                depth = d
+    let mut b = bytes_of(0, 240)
+    let at = put(mut b, 0, v, 0)
+    finished(mut b, at)
+}
+
+// The writers below put text into `b` from position `at` on and give the
+// position after it, where `b` has at least 2 bytes more for what comes
+// next: `room` makes it so. A writer may leave anything after its text.
+
+// The first `at` bytes of `b` as text, without much unused room behind it.
+fn finished(mut b: Bytes, at: Int) -> Str {
+    if at < b.len() / 4 * 3 {
+        return b.slice(0, at).to_str()
+    }
+    b.truncate(at)
+    b.to_str()
+}
+
+// Makes `b` at least `need` bytes long.
+fn room(mut b: Bytes, need: Int) {
+    if need > b.len() {
+        grow(mut b, need)
+    }
+}
+
+fn grow(mut b: Bytes, need: Int) {
+    b.push_all(bytes_of(0, need.max(b.len() * 2) - b.len()))
+}
+
+// How many arrays and objects inside each other `put` writes by recursion.
+// Deeper ones go to `put_deep`, so a deep value costs no more stack.
+fn put_levels() -> Int {
+    24
+}
+
+fn put(mut b: Bytes, at: Int, v: Value, depth: Int) -> Int {
+    match v {
+        Str(s) => put_str_at(mut b, at, s),
+        Int(n) => put_int_at(mut b, at, n),
+        Num(x) => put_num(mut b, at, x),
+        Null => {
+            room(mut b, at + 10)
+            b.put_i32_le(at, 0x6c6c756e.to_int32())
+            at + 4
+        },
+        Bool(t) => {
+            room(mut b, at + 10)
+            b.put_i32_le(at, if t { 0x65757274 } else { 0x736c6166 }.to_int32())
+            b[at + 4] = 101
+            if t { at + 4 } else { at + 5 }
+        },
+        Arr(items) => {
+            if depth == put_levels() {
+                return put_deep(mut b, at, v)
             }
+            room(mut b, at + 4)
+            b[at] = 91
+            let mut to = at + 1
+            for x in items {
+                to = put(mut b, to, x, depth + 1)
+                b[to] = 44
+                to = to + 1
+            }
+            // the last comma's place, or the one after `[`
+            to = if items.is_empty() { to } else { to - 1 }
+            b[to] = 93
+            room(mut b, to + 3)
+            to + 1
+        },
+        Obj(fields) => {
+            if depth == put_levels() {
+                return put_deep(mut b, at, v)
+            }
+            room(mut b, at + 4)
+            b[at] = 123
+            let mut to = at + 1
+            for f in fields {
+                to = put_str_at(mut b, to, f.key)
+                b[to] = 58
+                to = put(mut b, to + 1, f.value, depth + 1)
+                b[to] = 44
+                to = to + 1
+            }
+            to = if fields.is_empty() { to } else { to - 1 }
+            b[to] = 125
+            room(mut b, to + 3)
+            to + 1
+        },
+    }
+}
+
+// As `put`, for an array or object, with the ones being written tracked in a
+// list rather than by recursion.
+fn put_deep(mut b: Bytes, from: Int, v: Value) -> Int {
+    let mut at = from
+    // the open ones, outermost first
+    let mut open: List[Writing] = []
+    at = begin(mut b, at, v, mut open)
+    while !open.is_empty() {
+        let d = open.len() - 1
+        let i = open[d].at
+        let obj = open[d].obj
+        let n = if obj { open[d].fields.len() } else { open[d].items.len() }
+        if i == n {
+            b[at] = if obj { 125 } else { 93 }
+            at = at + 1
+            room(mut b, at + 4)
+            open.truncate(d)
+            continue
+        }
+        if i > 0 {
+            b[at] = 44
+            at = at + 1
+        }
+        open[d].at = i + 1
+        if obj {
+            let f = open[d].fields[i]
+            at = put_str_at(mut b, at, f.key)
+            b[at] = 58
+            at = begin(mut b, at + 1, f.value, mut open)
+        } else {
+            let x = open[d].items[i]
+            at = begin(mut b, at, x, mut open)
         }
     }
-    out.join("")
+    at
 }
 
 // An array or object being written, and the position of its next item.
@@ -166,6 +228,208 @@ struct Writing {
     items: List[Value],
     fields: List[Field],
     at: Int,
+}
+
+// Writes `v`, or when it is an array or object only its bracket, adding it
+// to `open`.
+fn begin(mut b: Bytes, at: Int, v: Value, mut open: List[Writing]) -> Int {
+    match v {
+        Arr(items) => open.push(Writing { obj: false, items, fields: [], at: 0 }),
+        Obj(fields) => open.push(Writing { obj: true, items: [], fields, at: 0 }),
+        _ => { return put(mut b, at, v, 0) },
+    }
+    room(mut b, at + 5)
+    b[at] = if open[open.len() - 1].obj { 123 } else { 91 }
+    at + 1
+}
+
+// `s` as a string literal. Its bytes are copied 8 at a time and looked at on
+// the way; from the first one that needs an escape, `put_escaped` goes on.
+fn put_str_at(mut b: Bytes, at: Int, s: Str) -> Int {
+    let bs = s.to_bytes()
+    let n = bs.len()
+    room(mut b, at + n + 12)
+    b[at] = 34
+    let to = at + 1
+    if n < 8 {
+        let w = few_bytes(bs, n)
+        let bits = n * 8
+        // spaces past its end, which need no escape
+        if stops(w | (0x2020202020202020 << bits)) == 0 {
+            // with the closing quote
+            b.put_i64_le(to, w | (34 << bits))
+            return to + n + 1
+        }
+        return put_escaped(mut b, to, bs, 0)
+    }
+    let mut i = 0
+    while i < n - 8 {
+        let w = bs.i64_le(i)
+        if stops(w) != 0 {
+            return put_escaped(mut b, to + i, bs, i)
+        }
+        b.put_i64_le(to + i, w)
+        i = i + 8
+    }
+    let w = bs.i64_le(n - 8)
+    if stops(w) != 0 {
+        return put_escaped(mut b, to + i, bs, i)
+    }
+    b.put_i64_le(to + n - 8, w)
+    b[to + n] = 34
+    to + n + 1
+}
+
+// All `n` bytes of `bs`, fewer than 8, as an Int with the first one lowest.
+fn few_bytes(bs: Bytes, n: Int) -> Int {
+    if n >= 4 {
+        (bs.i32_le(0).to_int() & 0xffffffff) | ((bs.i32_le(n - 4).to_int() & 0xffffffff) << ((n - 4) * 8))
+    } else if n > 0 {
+        let mid = n / 2
+        bs[0] | (bs[mid] << (mid * 8)) | (bs[n - 1] << ((n - 1) * 8))
+    } else {
+        0
+    }
+}
+
+// The bytes of `bs` from `from` on, escaped, and the closing quote.
+fn put_escaped(mut b: Bytes, at: Int, bs: Bytes, from: Int) -> Int {
+    let n = bs.len()
+    let mut to = at
+    let mut i = from
+    while i < n {
+        room(mut b, to + 10)
+        let c = bs[i]
+        let short = if c == 34 || c == 92 {
+            c
+        } else if c == 10 {
+            110
+        } else if c == 13 {
+            114
+        } else if c == 9 {
+            116
+        } else {
+            0
+        }
+        if short != 0 {
+            b[to] = 92
+            b[to + 1] = short
+            to = to + 2
+        } else if c < 32 {
+            b.put_i32_le(to, 0x3030755c.to_int32())
+            let low = c & 15
+            b[to + 4] = 48 + (c >> 4)
+            b[to + 5] = if low < 10 { 48 + low } else { 87 + low }
+            to = to + 6
+        } else {
+            b[to] = c
+            to = to + 1
+        }
+        i = i + 1
+    }
+    room(mut b, to + 3)
+    b[to] = 34
+    to + 1
+}
+
+fn put_text_at(mut b: Bytes, at: Int, text: Str) -> Int {
+    let bs = text.to_bytes()
+    room(mut b, at + bs.len() + 2)
+    for i in 0..<bs.len() {
+        b[at + i] = bs[i]
+    }
+    at + bs.len()
+}
+
+// `n` in decimal.
+fn put_int_at(mut b: Bytes, at: Int, n: Int) -> Int {
+    room(mut b, at + 24)
+    if n >= 0 {
+        return put_digits(mut b, at, n, 1)
+    }
+    // the smallest Int has no positive
+    if n == -n {
+        return put_text_at(mut b, at, n.to_str())
+    }
+    b[at] = 45
+    put_digits(mut b, at + 1, -n, 1)
+}
+
+// `n`, 0 or more, in at least `width` digits, which `b` has room for.
+fn put_digits(mut b: Bytes, at: Int, n: Int, width: Int) -> Int {
+    let mut k = 1
+    let mut top = 10
+    while k < 18 && n >= top {
+        k = k + 1
+        top = top * 10
+    }
+    if n >= top {
+        k = 19
+    }
+    k = k.max(width)
+    let mut i = at + k
+    let mut m = n
+    while i > at {
+        let q = m / 10
+        i = i - 1
+        b[i] = 48 + m - q * 10
+        m = q
+    }
+    at + k
+}
+
+// The powers of ten that Floats hold exactly and short decimals use.
+fn tens(k: Int) -> Float {
+    match k {
+        0 => 1.0,
+        1 => 10.0,
+        2 => 100.0,
+        3 => 1000.0,
+        4 => 10000.0,
+        5 => 100000.0,
+        6 => 1000000.0,
+        7 => 10000000.0,
+        8 => 100000000.0,
+        9 => 1000000000.0,
+        10 => 10000000000.0,
+        11 => 100000000000.0,
+        12 => 1000000000000.0,
+        13 => 10000000000000.0,
+        14 => 100000000000000.0,
+        _ => 1000000000000000.0,
+    }
+}
+
+fn put_num(mut b: Bytes, at: Int, x: Float) -> Int {
+    let a = x.abs()
+    // Most decimals people write are `m / 10^k` with few digits. When that
+    // division gives back `a`, and `m` has at most 15 digits, no other
+    // number that short reads back as `a`, and dividing two whole numbers
+    // that Floats hold exactly rounds as reading the text does.
+    if a >= 0.001 && a < 100000000.0 {
+        let mut unit = 1
+        for k in 0..<7 {
+            let p = tens(k)
+            let m = (a * p + 0.5).to_int()
+            if m.to_float() / p == a {
+                room(mut b, at + 32)
+                let mut to = at
+                if x < 0.0 {
+                    b[to] = 45
+                    to = to + 1
+                }
+                let whole = m / unit
+                to = put_digits(mut b, to, whole, 1)
+                if k > 0 {
+                    b[to] = 46
+                    to = put_digits(mut b, to + 1, m - whole * unit, k)
+                }
+                return to
+            }
+            unit = unit * 10
+        }
+    }
+    put_text_at(mut b, at, num_text(x))
 }
 
 fn num_text(x: Float) -> Str {
@@ -299,47 +563,60 @@ fn digits_text(m: Int, e: Int) -> Str {
 
 // `s` as a JSON string literal, with quotes.
 pub fn quote(s: Str) -> Str {
-    // the string's own bytes, not a list of them (`bytes()` copies each byte into an Int)
-    let bs = s.to_bytes()
-    let mut out = "\""
-    let mut start = 0
-    let mut i = 0
-    while i < bs.len() {
-        let b = bs[i]
-        let esc = if b == 34 {
-            "\\\""
-        } else if b == 92 {
-            "\\\\"
-        } else if b == 10 {
-            "\\n"
-        } else if b == 13 {
-            "\\r"
-        } else if b == 9 {
-            "\\t"
-        } else if b < 32 {
-            "\\u00" + hex.encode(bytes([b]))
-        } else {
-            ""
+    let mut b = bytes_of(0, s.len() + 16)
+    let at = put_str_at(mut b, 0, s)
+    b.slice(0, at).to_str()
+}
+
+// Eight bytes at once, as an Int with the first byte lowest: the top bit
+// of each byte that is `"`, `\` or a control character. A byte above the
+// first such one may be marked wrongly, so only the lowest mark counts.
+fn stops(w: Int) -> Int {
+    let ones = 0x0101010101010101
+    // a byte becomes negative when it was 0 for the first two and below 32
+    // for the last; a byte from 128 on, part of a longer character, never counts
+    let quotes = (w ^ 0x2222222222222222) - ones
+    let slashes = (w ^ 0x5c5c5c5c5c5c5c5c) - ones
+    let controls = w - (ones << 5)
+    (quotes | slashes | controls) & (w ^ -1) & (ones << 7)
+}
+
+// The position, 0 to 7, of the lowest marked byte of `m`, which is not 0.
+fn first_mark(m: Int) -> Int {
+    let below = (m - 1) & (m ^ -1)
+    // its lowest bit is set in that byte and each one before it: count them
+    (((below & 0x0101010101010101) * 0x0101010101010101) >> 56) - 1
+}
+
+// The first byte from `i` on that is `"`, `\` or a control character, or
+// the length when there is none.
+fn plain_end(bs: Bytes, i: Int) -> Int {
+    let last = bs.len() - 8
+    let mut j = i
+    while j <= last {
+        let m = stops(bs.i64_le(j))
+        if m != 0 {
+            return j + first_mark(m)
         }
-        if esc != "" {
-            out = out + s.slice(start, i) + esc
-            start = i + 1
-        }
-        i = i + 1
+        j = j + 8
     }
-    out + s.slice(start, bs.len()) + "\""
+    plain_tail(bs, j)
+}
+
+// `plain_end` for the last few bytes.
+fn plain_tail(bs: Bytes, i: Int) -> Int {
+    let mut j = i
+    while j < bs.len() && bs[j] >= 32 && bs[j] != 34 && bs[j] != 92 {
+        j = j + 1
+    }
+    j
 }
 
 // ---------- parsing ----------
 
-struct Parsed {
-    value: Value,
-    pos: Int,
-}
-
 struct Text {
     s: Str,
-    bs: List[Int],
+    bs: Bytes,
 }
 
 // Parse JSON text. The error says what was expected and at which byte.
@@ -352,148 +629,281 @@ pub fn parse(s: Str) -> Result[Value, Str] {
     parse_within(s, 512)
 }
 
-// `parse` with at most `limit` arrays and objects inside each other.
-fn parse_within(s: Str, limit: Int) -> Result[Value, Str] {
-    let t = Text { s, bs: s.bytes() }
-    let p = value(t, skip(t, 0), limit)?
-    let end = skip(t, p.pos)
-    if end < t.bs.len() {
-        return Err(fail("end of input", end))
-    }
-    Ok(p.value)
-}
-
 fn fail(what: Str, at: Int) -> Str {
     "expected {what} at byte {at}"
 }
 
-fn skip(t: Text, i: Int) -> Int {
+// Where the spaces and line ends from `i` on stop.
+fn skip(bs: Bytes, i: Int) -> Int {
+    // most often there is one space, or none
+    if i + 1 < bs.len() && bs[i] == 32 && bs[i + 1] > 32 {
+        return i + 1
+    }
     let mut j = i
-    while j < t.bs.len() && (t.bs[j] == 32 || t.bs[j] == 9 || t.bs[j] == 10 || t.bs[j] == 13) {
+    while j < bs.len() {
+        let b = bs[j]
+        if b > 32 || (b != 32 && b != 10 && b != 13 && b != 9) {
+            break
+        }
         j = j + 1
     }
     j
 }
 
-fn lit(t: Text, i: Int, word: Str, v: Value) -> Result[Parsed, Str] {
-    if t.s.slice(i, i + word.len()) == word {
-        Ok(Parsed { value: v, pos: i + word.len() })
-    } else {
-        Err(fail("a value", i))
-    }
+fn is(bs: Bytes, i: Int, b: Int) -> Bool {
+    i < bs.len() && bs[i] == b
 }
 
-// An array or object the parser is inside: its items so far, or for an
-// object its members so far and the key of the member whose value comes
-// next. `id` tells its keys from other objects' in the map of keys.
-struct Open {
+// An array or object around the one the parser is in. Its items so far are
+// in the parser's `arrs` or `objs`.
+struct Outer {
     obj: Bool,
-    items: List[Value],
-    fields: List[Field],
     key: Str,
     id: Int,
+    marks: Int,
 }
 
-// The value starting at byte `i`. Arrays and objects are tracked in a list
-// rather than by recursion, so deep nesting costs no stack; more than
-// `limit` of them inside each other is an error.
-fn value(t: Text, i: Int, limit: Int) -> Result[Parsed, Str] {
-    // the open ones, outermost first; slots from `depth` on are spare
-    let mut open: List[Open] = []
+// Keys seen before, by hash, so that a key many objects have is one Str
+// they share rather than one each.
+struct Keys {
+    // the first 8 bytes, 0 past its end
+    head: List[Int],
+    text: List[Str],
+}
+
+fn no_keys() -> Keys {
+    let mut head: List[Int] = []
+    let mut text: List[Str] = []
+    for _ in 0..<64 {
+        head.push(0)
+        text.push("")
+    }
+    Keys { head, text }
+}
+
+// The key from `at` to `end` in the text, which has no escapes, and its
+// mark: one bit, by its hash. A key too near the end of the text to hash is
+// given every bit.
+fn key_text(s: Str, bs: Bytes, at: Int, end: Int, mut keys: Keys, mut mark: Int) -> Str {
+    let len = end - at
+    mark = -1
+    if at + 8 > bs.len() {
+        return s.slice(at, end)
+    }
+    let w = bs.i64_le(at)
+    let head = if len >= 8 { w } else { w & ((1 << (len * 8)) - 1) }
+    let tail = if len > 8 { bs.i64_le(end - 8) } else { 0 }
+    let slot = ((head + tail * 31 + len) * 0x1e3779b97f4a7c15).shift_right_unsigned(58)
+    mark = 1 << slot
+    if keys.text.is_empty() {
+        return s.slice(at, end)
+    }
+    if keys.head[slot] == head && keys.text[slot].len() == len && (len <= 8 || same(keys.text[slot].to_bytes(), bs, at)) {
+        return keys.text[slot]
+    }
+    let name = s.slice(at, end)
+    keys.head[slot] = head
+    keys.text[slot] = name
+    name
+}
+
+// `parse` with at most `limit` arrays and objects inside each other. They
+// are tracked in lists rather than by recursion, so deep nesting costs no
+// stack.
+fn parse_within(s: Str, limit: Int) -> Result[Value, Str] {
+    let bs = s.to_bytes()
+    let n = bs.len()
+    // the items of the open arrays, and of the open objects, innermost last
+    let mut arrs: List[List[Value]] = []
+    let mut objs: List[List[Field]] = []
+    // what is around the innermost one
+    let mut around: List[Outer] = []
     let mut depth = 0
-    // the keys of objects with many members, by object
-    let mut seen: Map[(Int, Str), Bool] = map()
+    // The innermost one: whether it is an object, and if so the key of the
+    // member whose value comes next, a number that tells its keys from
+    // other objects' in `seen`, and the marks of its keys so far.
+    let mut obj = false
+    let mut key = ""
+    let mut id = 0
+    let mut marks = 0
+    // the keys of objects with many members, by object: none, or one map
+    let mut seen: List[Map[(Int, Str), Bool]] = []
+    let mut keys = Keys { head: [], text: [] }
     let mut opened = 0
-    let mut j = i
+    let mut j = skip(bs, 0)
     let mut want_key = false
     while true {
         if want_key {
-            let k = key(t, j)?
-            let name = k.value.as_str() ?? ""
-            let d = depth - 1
-            let id = open[d].id
-            // a few keys are compared one by one, more through the map
-            let n = open[d].fields.len()
-            let many = n >= few_keys()
-            if n == few_keys() {
-                for f in open[d].fields {
-                    seen[(id, f.key)] = true
+            if j >= n || bs[j] != 34 {
+                return Err(fail("a string key", j))
+            }
+            let at = j
+            let end = plain_end(bs, j + 1)
+            let mut mark = -1
+            if end < n && bs[end] == 34 {
+                key = key_text(s, bs, at + 1, end, mut keys, mut mark)
+                j = end + 1
+            } else {
+                let mut k = j + 1
+                key = string(s, bs, mut k)?
+                j = k
+            }
+            if j >= n || bs[j] != 58 {
+                j = skip(bs, j)
+                if !is(bs, j, 58) {
+                    return Err(fail("`:`", j))
                 }
             }
-            if (!many && has_key(open[d].fields, name)) || (many && seen.contains((id, name))) {
-                return Err("duplicate key `{name}` at byte {j}")
+            if (marks & mark) != 0 || objs[objs.len() - 1].len() >= few_keys() {
+                if repeated(objs[objs.len() - 1], key, id, mut seen) {
+                    return Err("duplicate key `{key}` at byte {at}")
+                }
             }
-            if many {
-                seen[(id, name)] = true
+            marks = marks | mark
+            j = j + 1
+            if j < n && bs[j] <= 32 {
+                j = skip(bs, j)
             }
-            open[d].key = name
-            j = k.pos
         }
-        if j >= t.bs.len() {
+        if j >= n {
             return Err(fail("a value", j))
         }
-        let b = t.bs[j]
-        let mut done = if b == 91 || b == 123 {
+        let b = bs[j]
+        let mut done = if b == 34 {
+            let at = j + 1
+            let end = plain_end(bs, at)
+            if end < n && bs[end] == 34 {
+                j = end + 1
+                Str(s.slice(at, end))
+            } else {
+                let mut k = at
+                let text = string(s, bs, mut k)?
+                j = k
+                Str(text)
+            }
+        } else if b == 91 || b == 123 {
             if depth == limit {
                 return Err("nested deeper than {limit} at byte {j}")
             }
-            let k = skip(t, j + 1)
-            if b == 91 && k < t.bs.len() && t.bs[k] == 93 {
-                Parsed { value: Arr([]), pos: k + 1 }
-            } else if b == 123 && k < t.bs.len() && t.bs[k] == 125 {
-                Parsed { value: Obj([]), pos: k + 1 }
+            let k = skip(bs, j + 1)
+            if b == 91 && is(bs, k, 93) {
+                j = k + 1
+                Arr([])
+            } else if b == 123 && is(bs, k, 125) {
+                j = k + 1
+                Obj([])
             } else {
-                opened = opened + 1
-                let o = Open { obj: b == 123, items: [], fields: [], key: "", id: opened }
-                if depth < open.len() {
-                    open[depth] = o
-                } else {
-                    open.push(o)
-                }
+                around.push(Outer { obj, key, id, marks })
                 depth = depth + 1
-                want_key = b == 123
+                opened = opened + 1
+                obj = b == 123
+                id = opened
+                marks = 0
+                want_key = obj
+                if obj {
+                    objs.push([])
+                    if opened == 4 {
+                        keys = no_keys()
+                    }
+                } else {
+                    arrs.push([])
+                }
                 j = k
                 continue
             }
         } else {
-            scalar(t, j)?
+            let mut m = 0
+            let mut places = 0
+            let end = short_number(bs, j, mut m, mut places)
+            if end > 0 {
+                j = end
+                if places == 0 { Int(m) } else { Num(m.to_float() / tens(places)) }
+            } else if word_at(bs, j, 0x65757274) {
+                j = j + 4
+                Bool(true)
+            } else if b == 102 && word_at(bs, j + 1, 0x65736c61) {
+                j = j + 5
+                Bool(false)
+            } else if word_at(bs, j, 0x6c6c756e) {
+                j = j + 4
+                Null
+            } else {
+                let mut k = j
+                let v = long_number(s, bs, mut k)?
+                j = k
+                v
+            }
         }
         // `done` is a whole value: add it to the array or object it is in,
         // and close each one that ends after it
         while true {
+            if j < n && bs[j] <= 32 {
+                j = skip(bs, j)
+            }
             if depth == 0 {
+                if j < n {
+                    return Err(fail("end of input", j))
+                }
                 return Ok(done)
             }
-            let d = depth - 1
-            let k = skip(t, done.pos)
-            let more = k < t.bs.len() && t.bs[k] == 44
-            if open[d].obj {
-                open[d].fields.push(Field { key: open[d].key, value: done.value })
-                if !more && (k >= t.bs.len() || t.bs[k] != 125) {
-                    return Err(fail("`,` or `\}`", k))
-                }
-                if !more {
-                    done = Parsed { value: Obj(open[d].fields), pos: k + 1 }
-                }
+            let next = if j < n { bs[j] } else { 0 }
+            if obj {
+                objs[objs.len() - 1].push(Field { key, value: done })
             } else {
-                open[d].items.push(done.value)
-                if !more && (k >= t.bs.len() || t.bs[k] != 93) {
-                    return Err(fail("`,` or `]`", k))
-                }
-                if !more {
-                    done = Parsed { value: Arr(open[d].items), pos: k + 1 }
-                }
+                arrs[arrs.len() - 1].push(done)
             }
-            if more {
-                want_key = open[d].obj
-                j = skip(t, k + 1)
+            if next == 44 {
+                want_key = obj
+                j = j + 1
+                if j < n && bs[j] <= 32 {
+                    j = skip(bs, j)
+                }
                 break
             }
-            depth = d
+            if obj {
+                if next != 125 {
+                    return Err(fail("`,` or `\}`", j))
+                }
+                done = Obj(objs.pop() ?? [])
+            } else {
+                if next != 93 {
+                    return Err(fail("`,` or `]`", j))
+                }
+                done = Arr(arrs.pop() ?? [])
+            }
+            j = j + 1
+            depth = depth - 1
+            obj = around[depth].obj
+            key = around[depth].key
+            id = around[depth].id
+            marks = around[depth].marks
+            around.truncate(depth)
         }
     }
     // not reached: the loop ends only by returning, but a `while` has no value
     Err(fail("a value", j))
+}
+
+// Whether object `id`, whose members so far are `fields`, has `key` among
+// them. A few keys are compared one by one, more through the map `seen`.
+fn repeated(fields: List[Field], key: Str, id: Int, mut seen: List[Map[(Int, Str), Bool]]) -> Bool {
+    let n = fields.len()
+    if n < few_keys() {
+        return has_key(fields, key)
+    }
+    if seen.is_empty() {
+        seen.push(map())
+    }
+    if n == few_keys() {
+        for f in fields {
+            seen[0][(id, f.key)] = true
+        }
+    }
+    if seen[0].contains((id, key)) {
+        return true
+    }
+    seen[0][(id, key)] = true
+    false
 }
 
 // How many members an object has before its keys go into the map of keys
@@ -511,46 +921,84 @@ fn has_key(fields: List[Field], name: Str) -> Bool {
     false
 }
 
-// An object member's key at byte `j` and the `:` after it: where its value
-// starts.
-fn key(t: Text, j: Int) -> Result[Parsed, Str] {
-    if j >= t.bs.len() || t.bs[j] != 34 {
-        return Err(fail("a string key", j))
+// Whether `key`, of more than 8 bytes, is what `bs` holds from `at` on.
+fn same(key: Bytes, bs: Bytes, at: Int) -> Bool {
+    let last = key.len() - 8
+    let mut i = 0
+    while i < last {
+        if key.i64_le(i) != bs.i64_le(at + i) {
+            return false
+        }
+        i = i + 8
     }
-    let k = string(t, j + 1)?
-    let c = skip(t, k.pos)
-    if c >= t.bs.len() || t.bs[c] != 58 {
-        return Err(fail("`:`", c))
-    }
-    Ok(Parsed { value: k.value, pos: skip(t, c + 1) })
+    key.i64_le(last) == bs.i64_le(at + last)
 }
 
-// A string, number, `true`, `false` or `null` at byte `j`.
-fn scalar(t: Text, j: Int) -> Result[Parsed, Str] {
-    let b = t.bs[j]
-    if b == 34 {
-        string(t, j + 1)
-    } else if b == 116 {
-        lit(t, j, "true", Bool(true))
-    } else if b == 102 {
-        lit(t, j, "false", Bool(false))
-    } else if b == 110 {
-        lit(t, j, "null", Null)
-    } else {
-        number(t, j)
-    }
+// Whether the 4 bytes at `i` are `word`, its first byte lowest.
+fn word_at(bs: Bytes, i: Int, word: Int) -> Bool {
+    i + 4 <= bs.len() && bs.i32_le(i).to_int() == word
 }
 
-fn is_digit(t: Text, j: Int) -> Bool {
-    j < t.bs.len() && t.bs[j] >= 48 && t.bs[j] <= 57
+fn is_digit(bs: Bytes, j: Int) -> Bool {
+    j < bs.len() && bs[j] >= 48 && bs[j] <= 57
 }
 
 // The digits from `j` on: where they stop.
-fn digits(t: Text, j: Int) -> Int {
+fn digits(bs: Bytes, j: Int) -> Int {
     let mut k = j
-    while is_digit(t, k) {
+    while is_digit(bs, k) {
         k = k + 1
     }
+    k
+}
+
+// Where the number at `j` ends, when it has at most 15 digits and no
+// exponent: it is `m / 10^places`. Both of those are whole numbers a Float
+// holds exactly, so dividing them rounds once, as reading the text does.
+// 0 for any other number and for what is not one, which `long_number` reads.
+fn short_number(bs: Bytes, j: Int, mut m: Int, mut places: Int) -> Int {
+    let n = bs.len()
+    let neg = bs[j] == 45
+    let start = if neg { j + 1 } else { j }
+    let mut k = start
+    let mut v = 0
+    let mut after = 0
+    while k < n {
+        let d = bs[k] - 48
+        if d < 0 || d > 9 {
+            after = d + 48
+            break
+        }
+        v = v * 10 + d
+        k = k + 1
+    }
+    let whole = k - start
+    if whole == 0 || (whole > 1 && bs[start] == 48) || whole > 15 {
+        return 0
+    }
+    if after == 46 {
+        let point = k
+        k = k + 1
+        after = 0
+        while k < n {
+            let d = bs[k] - 48
+            if d < 0 || d > 9 {
+                after = d + 48
+                break
+            }
+            v = v * 10 + d
+            k = k + 1
+        }
+        places = k - point - 1
+        if places == 0 || whole + places > 15 {
+            return 0
+        }
+    }
+    // `-0` keeps its sign as a Float
+    if after == 101 || after == 69 || (neg && v == 0) {
+        return 0
+    }
+    m = if neg { -v } else { v }
     k
 }
 
@@ -560,58 +1008,61 @@ fn digits(t: Text, j: Int) -> Int {
 // (`1e999`) is an error; one too small to tell from zero reads as 0. One
 // longer than 400 characters is an error too, so a huge literal can't cost
 // much time or memory: no Float needs that many digits.
-fn number(t: Text, i: Int) -> Result[Parsed, Str] {
+fn long_number(s: Str, bs: Bytes, mut at: Int) -> Result[Value, Str] {
+    let i = at
     let mut j = i
-    if j < t.bs.len() && t.bs[j] == 45 {
+    if is(bs, j, 45) {
         j = j + 1
     }
-    if !is_digit(t, j) {
+    if !is_digit(bs, j) {
         return Err(fail("a value", i))
     }
-    j = if t.bs[j] == 48 { j + 1 } else { digits(t, j) }
+    j = if bs[j] == 48 { j + 1 } else { digits(bs, j) }
     let whole = j
-    if j < t.bs.len() && t.bs[j] == 46 {
-        if !is_digit(t, j + 1) {
+    if is(bs, j, 46) {
+        if !is_digit(bs, j + 1) {
             return Err(fail("a digit after `.`", j + 1))
         }
-        j = digits(t, j + 1)
+        j = digits(bs, j + 1)
     }
-    if j < t.bs.len() && (t.bs[j] == 101 || t.bs[j] == 69) {
+    if is(bs, j, 101) || is(bs, j, 69) {
         let mut k = j + 1
-        if k < t.bs.len() && (t.bs[k] == 43 || t.bs[k] == 45) {
+        if is(bs, k, 43) || is(bs, k, 45) {
             k = k + 1
         }
-        if !is_digit(t, k) {
+        if !is_digit(bs, k) {
             return Err(fail("a digit in the exponent", k))
         }
-        j = digits(t, k)
+        j = digits(bs, k)
     }
     if j - i > 400 {
         return Err("number longer than 400 characters at byte {i}")
     }
+    at = j
+    let text = s.slice(i, j)
     // a whole number that fits an Int stays exact; `-0` keeps its sign as a Float
-    if whole == j && t.s.slice(i, j) != "-0" {
-        match t.s.slice(i, j).parse_int() {
-            Some(n) => { return Ok(Parsed { value: Int(n), pos: j }) },
+    if whole == j && text != "-0" {
+        match text.parse_int() {
+            Some(n) => { return Ok(Int(n)) },
             None => (),
         }
     }
-    let x = t.s.slice(i, j).parse_float() ?? { return Err(fail("a number", i)) }
+    let x = text.parse_float() ?? { return Err(fail("a number", i)) }
     if x - x != 0.0 {
         return Err(fail("a number within Float's range", i))
     }
-    Ok(Parsed { value: Num(x), pos: j })
+    Ok(Num(x))
 }
 
 // Four hex digits at `i`, or -1.
-fn hex_at(t: Text, i: Int) -> Int {
-    if i + 4 > t.bs.len() {
+fn hex_at(bs: Bytes, i: Int) -> Int {
+    if i + 4 > bs.len() {
         return -1
     }
     let mut n = 0
     let mut k = 0
     while k < 4 {
-        let d = hex.digit(t.bs[i + k])
+        let d = hex.digit(bs[i + k])
         if d < 0 {
             return -1
         }
@@ -621,65 +1072,70 @@ fn hex_at(t: Text, i: Int) -> Int {
     n
 }
 
-// A string body starting after its opening quote.
-fn string(t: Text, i: Int) -> Result[Parsed, Str] {
-    let mut out = ""
-    let mut start = i
-    let mut j = i
-    while j < t.bs.len() {
-        let b = t.bs[j]
+// The string whose text starts at `at`, after its opening quote; `at` ends
+// up after the closing one.
+fn string(s: Str, bs: Bytes, mut at: Int) -> Result[Str, Str] {
+    let n = bs.len()
+    let mut out = bytes([])
+    let mut j = at
+    while true {
+        let start = j
+        j = plain_end(bs, j)
+        out.push_all(bs.slice(start, j))
+        if j >= n {
+            return Err(fail("a closing `\"`", j))
+        }
+        let b = bs[j]
         if b == 34 {
-            return Ok(Parsed { value: Str(out + t.s.slice(start, j)), pos: j + 1 })
-        } else if b < 32 {
+            at = j + 1
+            return Ok(out.to_str())
+        }
+        if b < 32 {
             return Err(fail("no control characters in a string", j))
-        } else if b == 92 {
-            out = out + t.s.slice(start, j)
-            if j + 1 >= t.bs.len() {
-                return Err(fail("an escape", j))
+        }
+        if j + 1 >= n {
+            return Err(fail("an escape", j))
+        }
+        let e = bs[j + 1]
+        j = j + 2
+        if e == 34 || e == 92 || e == 47 {
+            out.push(e)
+        } else if e == 110 {
+            out.push(10)
+        } else if e == 116 {
+            out.push(9)
+        } else if e == 114 {
+            out.push(13)
+        } else if e == 98 {
+            out.push(8)
+        } else if e == 102 {
+            out.push(12)
+        } else if e == 117 {
+            let mut c = hex_at(bs, j)
+            if c < 0 {
+                return Err(fail("four hex digits", j))
             }
-            let e = t.bs[j + 1]
-            j = j + 2
-            if e == 34 || e == 92 || e == 47 {
-                out = out + e.to_char()
-            } else if e == 110 {
-                out = out + "\n"
-            } else if e == 116 {
-                out = out + "\t"
-            } else if e == 114 {
-                out = out + "\r"
-            } else if e == 98 {
-                out = out + 8.to_char()
-            } else if e == 102 {
-                out = out + 12.to_char()
-            } else if e == 117 {
-                let mut c = hex_at(t, j)
-                if c < 0 {
-                    return Err(fail("four hex digits", j))
+            j = j + 4
+            // a surrogate pair; half of one alone is no character, and a
+            // Str holds only characters
+            let mut paired = false
+            if c >= 55296 && c <= 56319 && is(bs, j, 92) && is(bs, j + 1, 117) {
+                let lo = hex_at(bs, j + 2)
+                if lo >= 56320 && lo <= 57343 {
+                    c = 65536 + (c - 55296) * 1024 + (lo - 56320)
+                    j = j + 6
+                    paired = true
                 }
-                j = j + 4
-                // a surrogate pair; half of one alone is no character, and a
-                // Str holds only characters
-                let mut paired = false
-                if c >= 55296 && c <= 56319 && j + 6 <= t.bs.len() && t.bs[j] == 92 && t.bs[j + 1] == 117 {
-                    let lo = hex_at(t, j + 2)
-                    if lo >= 56320 && lo <= 57343 {
-                        c = 65536 + (c - 55296) * 1024 + (lo - 56320)
-                        j = j + 6
-                        paired = true
-                    }
-                }
-                if !paired && c >= 55296 && c <= 57343 {
-                    return Err("lone surrogate {t.s.slice(j - 6, j)} at byte {j - 6}")
-                }
-                out = out + c.to_char()
-            } else {
-                return Err(fail("a valid escape", j - 2))
             }
-            start = j
+            if !paired && c >= 55296 && c <= 57343 {
+                return Err("lone surrogate {s.slice(j - 6, j)} at byte {j - 6}")
+            }
+            out.push_all(c.to_char().to_bytes())
         } else {
-            j = j + 1
+            return Err(fail("a valid escape", j - 2))
         }
     }
+    // not reached, as in `parse_within`
     Err(fail("a closing `\"`", j))
 }
 

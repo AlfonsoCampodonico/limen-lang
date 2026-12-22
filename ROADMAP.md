@@ -143,8 +143,8 @@ happens here.
   `json.encode` on a deep value (done: natively ordering and hashing keep the
   rest on a work stack as `==` does, with the same answers and hashes; the
   interpreter's walks already fit OCaml's growing stack; `json.stringify`
-  writes with a list rather than recursion, and no longer takes quadratic
-  time on a deep value; the conversions `json.encode` and `json.decode`
+  writes a couple of dozen levels by recursion and the rest with a list, and
+  no longer takes quadratic time on a deep value; the conversions `json.encode` and `json.decode`
   write for a type that holds itself encode in pieces left for later and
   decode a step at a time, so they no longer recurse once per level).
 - The JSON edges: a lone `\ud800`, duplicate keys, a nesting limit, numbers
