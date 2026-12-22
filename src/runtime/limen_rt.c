@@ -2981,7 +2981,7 @@ W_RT void w_cancel_fiber(WFiber *f) { w_interrupt_fiber(f, 1); }
 int64_t w_stopping;
 __attribute__((noinline, cold)) W_RT void w_checkpoint(void) {
   WWorker *w = w_self();
-  if (!w || !w->current || w->current->in_cb || w->current->unwinding) return;
+  if (!w || !w->current || w->current->in_cb || w->current->unwinding || w->current->hold > 0) return;
   if (w_is_cancelled()) w_cancel_unwind();
 }
 pthread_mutex_t w_tm_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -4791,6 +4791,7 @@ static WIo w_udp_recv(WCap *c, WUdpTo *from, int64_t at, int64_t ms) {
     if (n >= 0) { r = io_ok(Str_from(buf, n)); break; }
     if (e == EINTR) continue;
     if (e != EAGAIN && e != EWOULDBLOCK) { r = io_err(2, strerror(e)); break; }
+    if (at && __atomic_exchange_n(&c->poked, 0, __ATOMIC_SEQ_CST)) { r = w_timed_out(ms); break; }
     int wr = w_sock_claim(&c->reading, &held) ? w_wait_fd_until(fd, 0, at) : -1;
     if (wr == -2) { cancelled = 1; break; }
     if (wr == -4) { r = w_timed_out(ms); break; }
@@ -4990,8 +4991,11 @@ W_RT WStr *w_crypto(int64_t op, WStr *a, WStr *b, WStr *c, WStr *d) {
    against, b: ALPN in wire form, c: transport parameters) and 2 a server's
    (a: certificate, b: key, c: ALPN); 3 starts the server's handshake id
    (c: transport parameters) and 4 ends it. 5 is a step: a holds the peer's
-   messages of the level, and the events come back. A status byte is first,
-   0 for success and 1 for an error message. */
+   messages of the level, and the events come back. 6 ends the wait of a
+   recv_within under way, or of the next, as if its time were up, and 7 moves
+   a client's socket to the address this machine now has, if that changed
+   (then a byte 1 comes back). A status byte is first, 0 for success and 1
+   for an error message. */
 static WStr *w_status(int bad, const void *p, size_t n) {
   WStr *s = Str_new((int64_t)n + 1);
   s->data[0] = (char)bad;
@@ -5017,13 +5021,38 @@ static void w_udp_whole(int fd) {
   setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &room, sizeof room);
   setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &room, sizeof room);
 }
+/* This machine left the network the socket was connected from (a laptop that
+   changed its Wi-Fi): connect it again, from the address the system would
+   take now. 1 when it did, 0 when that is the one it has. */
+static int w_udp_move(int fd) {
+  union { struct sockaddr a; struct sockaddr_in v4; struct sockaddr_in6 v6; } peer, had, has;
+  socklen_t pn = sizeof peer, hn = sizeof had, n = sizeof has;
+  if (getpeername(fd, &peer.a, &pn) != 0 || getsockname(fd, &had.a, &hn) != 0) return 0;
+  int t = socket(peer.a.sa_family, SOCK_DGRAM, 0);
+  if (t < 0) return 0;
+  int ok = connect(t, &peer.a, pn) == 0 && getsockname(t, &has.a, &n) == 0 && has.a.sa_family == had.a.sa_family;
+  close(t);
+  if (!ok) return 0;
+  if (had.a.sa_family == AF_INET ? had.v4.sin_addr.s_addr == has.v4.sin_addr.s_addr : memcmp(&had.v6.sin6_addr, &has.v6.sin6_addr, sizeof has.v6.sin6_addr) == 0) return 0;
+  struct sockaddr none;
+  memset(&none, 0, sizeof none);
+  none.sa_family = AF_UNSPEC;
+  (void)connect(fd, &none, sizeof none);   /* macOS does it, and calls it an error */
+  return connect(fd, &peer.a, pn) == 0;
+}
 W_RT WStr *w_quic(WCap *s, int64_t op, int64_t id, int64_t level, WStr *a, WStr *b, WStr *c) {
   char err[400] = "";
   bool server = s->kind == CAP_UDP_LISTENER;
   int fd = w_sock_enter(s);
   if (fd < 0) return w_status(1, "socket is closed", 16);
   WStr *r = NULL;
-  if ((op == 1 && !server) || (op == 2 && server)) {
+  if (op == 6) {
+    __atomic_store_n(&s->poked, 1, __ATOMIC_SEQ_CST);
+    w_fd_wake_all(fd);
+  } else if (op == 7 && !server) {
+    char moved = (char)w_udp_move(fd);
+    r = w_status(0, &moved, 1);
+  } else if ((op == 1 && !server) || (op == 2 && server)) {
     if (s->tls) snprintf(err, sizeof err, "quic: the socket already has its handshake");
     else if (server) s->tls = vquic_server(a->data, (size_t)a->len, b->data, (size_t)b->len, (const unsigned char *)c->data, (size_t)c->len, err, sizeof err);
     else if (a->len <= 0 || a->len >= 256 || memchr(a->data, 0, (size_t)a->len)) snprintf(err, sizeof err, "quic: no server name to check");
