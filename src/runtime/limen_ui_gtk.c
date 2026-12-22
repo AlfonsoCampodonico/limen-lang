@@ -46,9 +46,10 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-typedef struct { void (*files)(int helper); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); } WUiHooks;
+typedef struct { void (*help)(const char *name); void (*files)(void); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); } WUiHooks;
 extern const WUiHooks *w_ui_hooks;
 #include "limen_ui_files.h"
+#include "limen_ui_reader.h"
 typedef void (*UiEvent)(int64_t id, int64_t seq, int64_t value, const char *text);
 
 /* a widget: what stands in the window, and the part that holds the text or
@@ -768,7 +769,9 @@ static void ui_connect(int sandboxed) {
     /* what GTK would ask the desktop's services for, over sockets it cannot
        open here, it does without */
     setenv("GSETTINGS_BACKEND", "memory", 1);
-    setenv("GTK_A11Y", "none", 1);
+    ui_reader_start();
+    setenv("GTK_A11Y", ur_to >= 0 ? "atspi" : "none", 1);
+    if (ur_to >= 0) setenv("AT_SPI_BUS_ADDRESS", UI_READER_AT, 1);
   }
   const char *name = getenv("WAYLAND_DISPLAY"), *dir = getenv("XDG_RUNTIME_DIR");
   if (getenv("WAYLAND_SOCKET")) return;
@@ -785,6 +788,15 @@ static void ui_connect(int sandboxed) {
   setenv("WAYLAND_SOCKET", s, 1);
   setenv("GDK_BACKEND", "wayland", 1);
 }
+/* The program's name: a screen reader says it, the desktop groups windows by
+   it, and its list of recent files says who opened one. */
+static void ui_named(void) {
+  char *self = g_file_read_link("/proc/self/exe", NULL), *name = g_path_get_basename(self ? self : "limen");
+  g_set_prgname(name);
+  g_set_application_name(name);
+  g_free(name);
+  g_free(self);
+}
 static void ui_run(void) {
   pthread_mutex_lock(&ui_mu);
   while (!ui_wanted && !ui_over) pthread_cond_wait(&ui_cv, &ui_mu);
@@ -792,6 +804,8 @@ static void ui_run(void) {
   ui_loop = g_main_loop_new(NULL, FALSE);
   pthread_mutex_unlock(&ui_mu);
   if (over) return;
+  ui_named();
+  if (ur_to >= 0 && !ui_reader_there()) setenv("GTK_A11Y", "none", 1);
   ui_failed = !gtk_init_check();
   ui_all = g_hash_table_new_full(NULL, NULL, NULL, ui_free);
   ui_wins = g_hash_table_new_full(NULL, NULL, NULL, ui_win_free);
@@ -808,10 +822,7 @@ static void ui_done(void) {
 /* ---------- the helper that shows file dialogs ---------- */
 
 static void ui_files_loop(void) {
-  /* its own name: the desktop's list of recent files says who opened one */
-  char *self = g_file_read_link("/proc/self/exe", NULL), *name = g_path_get_basename(self ? self : "limen");
-  g_set_prgname(name);
-  g_set_application_name(name);
+  ui_named();
   ui_failed = !gtk_init_check();
   g_main_loop_run(g_main_loop_new(NULL, FALSE));
 }
@@ -855,5 +866,9 @@ static gboolean ui_files_dialog(gpointer data) {
 G_GNUC_END_IGNORE_DEPRECATIONS
 static void ui_files_show(const UiAsk *a) { g_idle_add(ui_files_dialog, (gpointer)a); }
 
-static const WUiHooks ui_hooks = { ui_files, ui_connect, ui_run, ui_done };
+static void ui_help(const char *name) {
+  if (strcmp(name, UI_READER_NAME) == 0) ui_reader_help();
+  ui_files_help();
+}
+static const WUiHooks ui_hooks = { ui_help, ui_files_start, ui_connect, ui_run, ui_done };
 __attribute__((constructor)) static void ui_register(void) { w_ui_hooks = &ui_hooks; }

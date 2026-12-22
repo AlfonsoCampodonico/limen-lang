@@ -165,7 +165,7 @@ jobs:
         timeout-minutes: 10
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
-            sudo apt-get install -y libgtk-4-dev weston
+            sudo apt-get install -y libgtk-4-dev weston dbus at-spi2-core
             sh test/ui.sh _build/limen
           else
             _build/limen build examples/todo_app.lmn -o todo_app

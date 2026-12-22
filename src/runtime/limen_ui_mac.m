@@ -12,7 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct { void (*files)(int helper); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); } WUiHooks;
+typedef struct { void (*help)(const char *name); void (*files)(void); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); } WUiHooks;
 extern const WUiHooks *w_ui_hooks;
 #include "limen_ui_files.h"
 typedef void (*UiEvent)(int64_t id, int64_t seq, int64_t value, const char *text);
@@ -819,5 +819,6 @@ static void ui_files_dialog(const UiAsk *a) {
 }
 static void ui_files_show(const UiAsk *a) { dispatch_async(dispatch_get_main_queue(), ^{ ui_files_dialog(a); }); }
 
-static const WUiHooks ui_hooks = { ui_files, ui_connect, ui_run, ui_done };
+static void ui_help(const char *name) { (void)name; ui_files_help(); }
+static const WUiHooks ui_hooks = { ui_help, ui_files_start, ui_connect, ui_run, ui_done };
 __attribute__((constructor)) static void ui_register(void) { w_ui_hooks = &ui_hooks; }
