@@ -696,6 +696,40 @@ pub fn refused(self: Subst, p: Policy, t: Ty) -> Option[Found] {
     None
 }
 
+// Whether `t` holds a variable, linked or not.
+fn has_var(t: Ty) -> Bool {
+    match t {
+        TVar(_) => true,
+        TList(a) | TGroup(a) | TChan(a) | TShared(a) | TMut(a) => has_var(a),
+        TArray(a, b) | TSimd(a, b) | TMap(a, b) => has_var(a) || has_var(b),
+        TFn(ps, r) => ps.any(has_var) || has_var(r),
+        TNamed(_, xs) | TDyn(_, xs) => xs.any(has_var),
+        _ => false,
+    }
+}
+
+// `t` with every linked variable replaced by what it stands for, so it
+// means the same without the links. Unlinked variables stay.
+pub fn settled(self: Subst, t: Ty) -> Ty {
+    if !has_var(t) {
+        return t
+    }
+    match self.repr(t) {
+        TList(a) => TList(self.settled(a)),
+        TArray(a, n) => TArray(self.settled(a), self.settled(n)),
+        TSimd(a, n) => TSimd(self.settled(a), self.settled(n)),
+        TDyn(i, xs) => TDyn(i, xs.map(|x| self.settled(x))),
+        TChan(a) => TChan(self.settled(a)),
+        TShared(a) => TShared(self.settled(a)),
+        TMap(k, v) => TMap(self.settled(k), self.settled(v)),
+        TGroup(a) => TGroup(self.settled(a)),
+        TFn(ps, r) => TFn(ps.map(|x| self.settled(x)), self.settled(r)),
+        TMut(a) => TMut(self.settled(a)),
+        TNamed(n, args) => TNamed(n, args.map(|x| self.settled(x))),
+        other => other,
+    }
+}
+
 // `t` for code generation: the type parameters of `env` replaced by their
 // types, and whatever is still unknown, an unlinked variable or a
 // parameter `env` does not give, taken as `()`. The result holds no TVar

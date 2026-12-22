@@ -50,6 +50,8 @@ struct Mc {
     tag: Str,
     ro: lower.Ro,
     files: List[diag.Source],
+    // diag.starts(files)
+    starts: List[List[Int]],
     lay: layout.Layout,
     o: obj.Obj,
     side: List[ir.Fn],
@@ -158,11 +160,12 @@ fn native_ok(f: ir.Fn) -> Bool {
 // names the functions other units call, which get global symbols.
 // `tag` goes on the thunks' names: the same thunk text may make different
 // C in another program (its types, its `dyn` tables).
-pub fn unit(ro: lower.Ro, files: List[diag.Source], fns: List[ir.Fn], exported: Map[Str, Bool], tag: Str) -> Unit {
+pub fn unit(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], fns: List[ir.Fn], exported: Map[Str, Bool], tag: Str) -> Unit {
     let mut m = Mc {
         tag,
         ro,
         files,
+        starts,
         lay: layout.new(ro),
         o: obj.new(),
         side: [],
@@ -309,7 +312,7 @@ fn address(mut self: Mc, r: Int, sym: Int) {
 
 // `"file:line:col"`, as cgen.where writes it.
 fn where(mut self: Mc, sp: ast.Span) -> Int {
-    let (l, c) = diag.line_col(self.files, sp.file, sp.lo)
+    let (l, c) = diag.line_col_in(self.files, self.starts, sp.file, sp.lo)
     self.cstr("{diag.path_of(self.files, sp.file)}:{l}:{c}")
 }
 
@@ -334,7 +337,7 @@ fn atom_to(mut self: Mc, a: ir.Atom, t: types.Ty, base: Int, off: Int) {
         } else {
             // a thunk makes the new reference: t's dup
             let p = param(1, v.ty, false)
-            let f = ir.Fn { fname: "", params: [p], captures: [], is_closure: false, borrowed: [1], ret: v.ty, body: [Let(result_var(2, v.ty), Use(VDup(p))), Return(V(result_var(2, v.ty)))] }
+            let f = ir.Fn { fname: "", params: [p], captures: [], is_closure: false, borrowed: [1], views: [], ret: v.ty, body: [Let(result_var(2, v.ty), Use(VDup(p))), Return(V(result_var(2, v.ty)))] }
             let name = self.thunk_named(f)
             let tmp = self.slot(t)
             self.call(name, [Val(V(v), v.ty)], v.ty, rbp(), tmp)
@@ -810,7 +813,7 @@ fn rhs_thunk(mut self: Mc, r: ir.Rhs, t: types.Ty, base: Int, off: Int) {
     let mut th = new_th()
     let r2 = th_rhs(mut th, r)
     let res = result_var(th.params.len() + 1, t)
-    let f = ir.Fn { fname: "", params: th.params, captures: [], is_closure: false, borrowed: th.borrowed, ret: t, body: [Let(res, r2), Return(V(res))] }
+    let f = ir.Fn { fname: "", params: th.params, captures: [], is_closure: false, borrowed: th.borrowed, views: [], ret: t, body: [Let(res, r2), Return(V(res))] }
     let name = self.thunk_named(f)
     self.call(name, th.args, t, base, off)
 }
@@ -971,7 +974,7 @@ fn drop_var(mut self: Mc, v: ir.Var) {
         return
     }
     let p = param(1, v.ty, false)
-    let f = ir.Fn { fname: "", params: [p], captures: [], is_closure: false, borrowed: [], ret: TUnit, body: [Drop(p), Return(AUnit)] }
+    let f = ir.Fn { fname: "", params: [p], captures: [], is_closure: false, borrowed: [], views: [], ret: TUnit, body: [Drop(p), Return(AUnit)] }
     let name = self.thunk_named(f)
     let tmp = self.slot(TUnit)
     self.call(name, [Val(V(v), v.ty)], TUnit, rbp(), tmp)
@@ -1028,7 +1031,7 @@ fn stmt(mut self: Mc, s: ir.Stmt) {
             let p = th_place(mut th, v)
             let steps2 = th_steps(mut th, steps)
             let m2 = th_mutation(mut th, m)
-            let f = ir.Fn { fname: "", params: th.params, captures: [], is_closure: false, borrowed: th.borrowed, ret: TUnit, body: [Mutate(p, steps2, m2), Return(AUnit)] }
+            let f = ir.Fn { fname: "", params: th.params, captures: [], is_closure: false, borrowed: th.borrowed, views: [], ret: TUnit, body: [Mutate(p, steps2, m2), Return(AUnit)] }
             let name = self.thunk_named(f)
             let tmp = self.slot(TUnit)
             self.call(name, th.args, TUnit, rbp(), tmp)

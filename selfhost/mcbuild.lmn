@@ -61,12 +61,13 @@ fn main(root: Root) -> Int {
     for f in prog.fns {
         every[f.fname] = true
     }
-    let u = mc.unit(ro, files, prog.fns, every, "")
+    let starts = diag.starts(files)
+    let u = mc.unit(ro, files, starts, prog.fns, every, "")
     let mut exported: Map[Str, Bool] = map()
     for f in u.side + u.natives {
         exported[f.fname] = true
     }
-    let side = cgen.unit_program(ro, files, { prog with fns: u.side }, "#define W_RT\n" + sources.runtime(), u.natives, exported)
+    let side = cgen.unit_program(ro, files, starts, { prog with fns: u.side }, "#define W_RT\n" + sources.runtime(), u.natives, exported)
     let dir = args[2]
     let o = elf.write(elf.x86_64(), u.obj)
     let w1 = fs.write(dir + "/native.o", o.to_str())
