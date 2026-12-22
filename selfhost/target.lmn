@@ -1,0 +1,152 @@
+// What a build is for: a system and a processor, as `@os` and `@arch` name
+// them (SPEC 4, Platforms), and how C is compiled for them. A command works
+// it out once, from `limen build --target NAME` (`named`) or from the
+// machine the compiler runs on (`machine`), and passes it on: pruning
+// another platform's code, compiling and linking, and the keys of what the
+// caches keep all read it here.
+//
+// A target other than this machine's own needs a C compiler that makes its
+// code and the target's C library to link. Zig (`zig cc`) is both, for
+// every target from every machine, so it is what `--target` runs; macOS
+// programs built on a Mac use the Mac's own compiler. LIMEN_TARGET_CC names
+// another compiler. Linux programs are linked statically with musl, so that
+// one file runs in any image, an empty one too; `-gnu` after the name links
+// the machine's glibc instead.
+//
+// Libraries besides the C library (OpenSSL, those of `foreign` blocks) come
+// from $LIMEN_TARGET_LIBS/NAME/include and lib, NAME the target's.
+
+pub struct Target {
+    // "linux-arm64", what --target and messages call it
+    pub name: Str,
+    pub os: Str,
+    pub arch: Str,
+    // the C compiler and the flags that make it compile for the target
+    pub cc: List[Str],
+    // what every link for it ends with
+    pub libs: List[Str],
+    // where its libraries are, "" when not said
+    pub root: Str,
+    // whether `cc` is Limen's choice, not LIMEN_TARGET_CC's
+    pub chosen: Bool,
+}
+
+pub fn names() -> List[Str] {
+    ["linux-arm64", "linux-x86_64", "linux-arm64-gnu", "linux-x86_64-gnu", "macos-arm64"]
+}
+
+// The variables a target reads; a build's stamp includes them.
+pub fn vars() -> List[Str] {
+    ["LIMEN_TARGET_CC", "LIMEN_TARGET_LIBS"]
+}
+
+// `name` as `names` spells it: a container platform's name (linux/arm64,
+// linux/amd64, and linux-amd64 from a Dockerfile's TARGETOS and TARGETARCH)
+// means the same target.
+fn canonical(name: Str) -> Str {
+    let parts = name.replace("/", "-").split("-").map(|p| match p {
+        "amd64" => "x86_64",
+        "aarch64" => "arm64",
+        _ => p,
+    })
+    parts.join("-")
+}
+
+// The target `--target` names; Err says which there are.
+pub fn named(name: Str, exec: Exec, env: Env) -> Result[Target, Str] {
+    let known = canonical(name)
+    if !names().contains(known) {
+        return Err("unknown target {name}: the targets are {names().join(", ")}")
+    }
+    let parts = known.split("-")
+    let (os, arch) = (parts[0], parts[1])
+    let libs = env.get("LIMEN_TARGET_LIBS") ?? ""
+    let root = if libs == "" { "" } else { libs + "/" + known }
+    let t = Target { name: known, os, arch, cc: [], libs: [], root, chosen: true }
+    match env.get("LIMEN_TARGET_CC") {
+        Some(c) if c.trim() != "" => {
+            return Ok({ t with cc: c.split(" ").filter(|w| w != ""), chosen: false })
+        },
+        _ => {},
+    }
+    if os == "macos" && uname(exec)[0] == "Darwin" {
+        return Ok({ t with cc: ["cc", "-arch", arch] })
+    }
+    let cpu = if arch == "arm64" { "aarch64" } else { arch }
+    let (triple, more) = if os == "macos" {
+        (cpu + "-macos", [])
+    } else if parts.len() > 2 {
+        // glibc 2.28 and later: Debian 10, RHEL 8
+        (cpu + "-linux-gnu.2.28", ["-lunwind"])
+    } else {
+        // musl gives a thread 128 KB of stack unless the program asks
+        (cpu + "-linux-musl", ["-lunwind", "-Wl,-z,stack-size=2097152"])
+    }
+    // Zig turns UBSan on where there is no -O; overflow wraps in Limen's C
+    Ok({ t with cc: ["zig", "cc", "-target", triple, "-fno-sanitize=undefined"], libs: more })
+}
+
+// The words of `uname -sm` ("Linux x86_64", "Darwin arm64"); [""] when it
+// fails.
+pub fn uname(exec: Exec) -> List[Str] {
+    match exec.run("uname", ["-sm"]) {
+        Ok(o) if o.code == 0 => o.stdout.trim().split(" "),
+        _ => [""],
+    }
+}
+
+// The system and processor a build is for: the target's, or this
+// machine's. LIMEN_PLATFORM ("macos/arm64") stands in for the machine, for
+// tests of another platform's code; it changes nothing else.
+pub fn platform(on: Option[Target], exec: Exec, env: Env) -> (Str, Str) {
+    match on {
+        Some(t) => {
+            return (t.os, t.arch)
+        },
+        None => {},
+    }
+    match env.get("LIMEN_PLATFORM") {
+        Some(p) => match p.index_of("/") {
+            Some(i) => {
+                return (p.slice(0, i), p.slice(i + 1, p.len()))
+            },
+            None => {},
+        },
+        None => {},
+    }
+    let words = uname(exec)
+    let m = if words.len() > 1 { words[1] } else { "" }
+    (if words[0] == "Darwin" { "macos" } else { "linux" }, if m == "arm64" || m == "aarch64" { "arm64" } else { "x86_64" })
+}
+
+// What a build for `on` adds to the key of what a cache keeps of it.
+pub fn key(on: Option[Target], env: Env) -> List[Str] {
+    match on {
+        Some(t) => ["target", t.name] + vars().map(|v| v + "=" + (env.get(v) ?? "")),
+        None => match env.get("LIMEN_PLATFORM") {
+            Some(p) => ["platform", p],
+            None => [],
+        },
+    }
+}
+
+// How to get the C compiler a target needs, for when it is not there.
+pub fn need(self: Target) -> Str {
+    if !self.chosen {
+        "limen: `{self.cc[0]}` (LIMEN_TARGET_CC) is not on the PATH"
+    } else if self.cc[0] == "zig" {
+        "limen: building for {self.name} needs Zig, whose C compiler and C libraries it uses, and `zig` is not on the PATH: install it (brew install zig, or ziglang.org/download), or set LIMEN_TARGET_CC to a C compiler for {self.name}"
+    } else {
+        "limen: building for {self.name} needs a C compiler, and `{self.cc[0]}` is not on the PATH"
+    }
+}
+
+// Where to put the libraries a target's programs link, for when they are
+// not there.
+pub fn libs_help(self: Target) -> Str {
+    if self.root == "" {
+        "set LIMEN_TARGET_LIBS to a directory that has {self.name}/include and {self.name}/lib in it (limen spec, section 17, Building for another platform)"
+    } else {
+        "looked in {self.root}/include and {self.root}/lib"
+    }
+}
