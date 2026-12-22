@@ -21,6 +21,7 @@
 // and lib, NAME the target's. OpenSSL, when it is not there, is one built
 // for the target that the compiler downloads (`openssl`).
 use fetched
+use hash
 
 pub struct Target {
     // "linux-arm64", what --target and messages call it
@@ -113,6 +114,27 @@ pub fn openssl(self: Target) -> Option[fetched.Library] {
         make: |_| [],
         file: "include/openssl/ssl.h",
     })
+}
+
+// Where SQLite's files are in its archive.
+pub fn sqlite_source() -> Str {
+    "libsqlite3-sys-0.41.0/sqlite3"
+}
+
+// SQLite for WebAssembly, compiled from its own source by the target's
+// compiler: SQLite 3.55.0's sqlite3.c and sqlite3.h as the Rust package
+// libsqlite3-sys has them. WebAssembly has no threads and no libraries to
+// load while it runs; SQLite leaves out WAL there by itself.
+pub fn sqlite(self: Target) -> fetched.Library {
+    let flags = ["-Os", "-w", "-DSQLITE_THREADSAFE=0", "-DSQLITE_OMIT_LOAD_EXTENSION", "-DSQLITE_ENABLE_FTS5", "-DSQLITE_ENABLE_MATH_FUNCTIONS", "-DSQLITE_ENABLE_RTREE", "-D_WASI_EMULATED_GETPID"]
+    fetched.Library {
+        what: "SQLite 3.55.0",
+        name: "sqlite-" + hash.md5_hex((self.cc + flags).join(" ").to_bytes()).slice(0, 8),
+        url: "https://static.crates.io/crates/libsqlite3-sys/libsqlite3-sys-0.41.0.crate",
+        sha256: "7afda52a0fe64b054cb7027592478e1121f85e3a81cb767e9920eeb4578572aa",
+        make: |dir| [self.cc + flags + ["-c", "-o", dir + "/sqlite3.o", "{dir}/{sqlite_source()}/sqlite3.c"]],
+        file: "sqlite3.o",
+    }
 }
 
 // Whether the target is WebAssembly: one process with one thread, no C

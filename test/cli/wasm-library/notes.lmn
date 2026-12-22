@@ -1,0 +1,44 @@
+// SQLite in a library: a database in memory for a call
+use sql
+
+struct Word {
+    word: Str,
+    times: Int,
+}
+
+fn counted(text: Str, most: Int) -> Result[List[Word], IoError] {
+    let db = sql.memory()?
+    defer {
+        let _ = db.close()
+    }
+    db.exec(sql"CREATE TABLE words (word TEXT)")?
+    db.transaction(|| {
+        for w in text.split(" ") {
+            db.exec(sql"INSERT INTO words VALUES ({w})")?
+        }
+        Ok(())
+    })?
+    let rows = db.query(sql"SELECT word, count(*) AS times FROM words GROUP BY word ORDER BY times DESC, word LIMIT {most}")?
+    Ok(rows.map(|r| Word { word: r.text("word") ?? "", times: r.int("times") ?? 0 }))
+}
+
+// the words of `text` said most
+@export
+fn top(text: Str, most: Int = 2) -> Result[List[Word], Str] {
+    match counted(text, most) {
+        Ok(words) => Ok(words),
+        Err(e) => Err(e.message()),
+    }
+}
+
+// whether a query that would take minutes stops at its deadline
+@export
+fn slow(clock: Clock) -> Bool {
+    let r = group g until clock.after(50) {
+        g.go(|| match sql.memory() {
+            Ok(db) => db.query(sql"WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 1000000000) SELECT count(*) FROM c").is_ok(),
+            Err(_) => false,
+        })
+    }
+    r[0].is_none()
+}

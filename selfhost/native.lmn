@@ -1125,6 +1125,10 @@ fn item_defines(t: Str) -> Option[Str] {
     if first.starts_with("#define ") {
         return named(leading_ident(after("#define ")))
     }
+    // a C function's declaration (cgen's), which the program calls as vf_NAME
+    if first.starts_with("extern W_FOREIGN(") {
+        return named("vf_" + leading_ident(after("extern W_FOREIGN(")))
+    }
     if first.starts_with("LIMEN_") {
         return match first.index_of("(") {
             Some(k) => named(leading_ident(first.slice(k + 1, first.len()).trim())),
@@ -2215,24 +2219,45 @@ pub fn build_kept(self: Builder, c_text: Str, libs: List[Str], exe: Str) -> Resu
 
 // The runtime's functions a program calls to make tasks or to wait.
 fn waiting(lib: Bool) -> List[Str] {
-    ["w_group_new", "w_chan_", "w_select", "w_shared_", "w_update_begin", "w_stop_requested", "w_signal_on", "w_spawn"] + (if lib { ["Cap_sleep("] } else { [] })
+    ["w_group_new", "w_chan_", "w_select", "w_shared_", "w_update_begin", "w_stop_requested", "w_signal_on", "w_spawn"] + (if lib { ["Cap_sleep(", "Cap_net_", "Cap_conn_"] } else { [] })
 }
 
 // The C functions `c_text` calls through `foreign`, or std's sql.
 fn c_calls(c_text: Str) -> List[Str] {
-    let start = "extern void vf_"
-    c_text.split("\n").filter(|l| l.starts_with(start)).map(|l| l.slice(start.len(), l.index_of("(void)") ?? l.len()))
+    let start = "extern W_FOREIGN("
+    c_text.split("\n").filter(|l| l.starts_with(start) && l.ends_with(");")).map(|l| l.slice(start.len(), l.len() - 2))
+}
+
+// SQLite for a WebAssembly build: the flags that find its header and the
+// ones that link it.
+fn wasm_sqlite(self: Builder) -> Result[(List[Str], List[Str]), Str] {
+    let n = self.setting
+    // C converts between a foreign block's types and the header's
+    let with = |include: Str, lib: Str| (["-DLIMEN_WASM_SQLITE", "-I" + include, "-Wno-int-conversion", "-Wno-incompatible-pointer-types"], [lib])
+    let t = n.target ?? { return Err("limen: SQLite is built for WebAssembly alone\n") }
+    if t.root != "" && self.fs.exists(n.in_fs(t.root + "/include/sqlite3.h")) {
+        return Ok(with(t.root + "/include", t.root + "/lib/libsqlite3.a"))
+    }
+    let lib = t.sqlite()
+    match n.store(self.fs) {
+        Some(s) => {
+            s.get(self.fs, self.exec, lib, self.nonce, self.say)?
+            Ok(with(s.dir(lib) + "/" + target.sqlite_source(), s.dir(lib) + "/" + lib.file))
+        },
+        None => Err("limen: this program uses SQLite, and there is no cache directory to keep {lib.what} in: set LIMEN_CACHE or HOME, or LIMEN_TARGET_LIBS to where it is\n"),
+    }
 }
 
 // Compile `c_text` for WebAssembly to `exe`; `lib`: a library, whose
 // functions JavaScript calls. Err holds what is wrong.
 pub fn build_wasm(self: Builder, c_text: Str, exe: Str, lib: Bool) -> Result[(), Str] {
     let (n, fs) = (self.setting, self.fs)
-    let calls = c_calls(c_text)
+    let (sql, calls) = c_calls(c_text).partition(|c| c.starts_with("sqlite3_"))
     if !calls.is_empty() {
         let some = calls.take(3).map(|c| "`" + c + "`").join(", ") + (if calls.len() > 3 { ", ..." } else { "" })
-        return Err("limen: a WebAssembly build has no C libraries, and this program calls them: {some}{if calls.any(|c| c.starts_with("sqlite3_")) { " (std `sql` is SQLite)" } else { "" }}\n")
+        return Err("limen: a WebAssembly build has no C libraries but SQLite, and this program calls them: {some}\n")
     }
+    let (sql_flags, sql_libs) = if sql.is_empty() { ([], []) } else { self.wasm_sqlite()? }
     // what follows the runtime is the program's
     let last = "#endif /* LIMEN_WASM */\n"
     let program = match c_text.last_index_of(last) {
@@ -2244,11 +2269,11 @@ pub fn build_wasm(self: Builder, c_text: Str, exe: Str, lib: Bool) -> Result[(),
         Some(t) => !t.chosen,
         None => false,
     }
-    let flags = (if self.dev { ["-O1"] } else { ["-O2"] }) + ["-DLIMEN_WASM"] + (if waits { [] } else { ["-DLIMEN_WASM_NO_TASKS"] }) + (if program.contains("w_try_") || program.contains("w_guarded(") { [] } else { ["-DLIMEN_WASM_NO_CATCH"] }) + (if lib { ["-DLIMEN_WASM_LIB", "-mexec-model=reactor"] } else { [] }) + ["-fwrapv", "-ffp-contract=off", "-fblocks", "-w", "-mexception-handling", "-mllvm", "-wasm-enable-sjlj", "-mllvm", "-wasm-use-legacy-eh=" + (if lib || waits { "true" } else { "false" }), "-D_WASI_EMULATED_SIGNAL", "-D_WASI_EMULATED_PROCESS_CLOCKS", "-D_WASI_EMULATED_GETPID"]
+    let flags = (if self.dev { ["-O1"] } else { ["-O2"] }) + ["-DLIMEN_WASM"] + (if waits { [] } else { ["-DLIMEN_WASM_NO_TASKS"] }) + (if program.contains("w_try_") || program.contains("w_guarded(") { [] } else { ["-DLIMEN_WASM_NO_CATCH"] }) + (if lib { ["-DLIMEN_WASM_LIB", "-mexec-model=reactor"] } else { [] }) + ["-fwrapv", "-ffp-contract=off", "-fblocks", "-w", "-mexception-handling", "-mllvm", "-wasm-enable-sjlj", "-mllvm", "-wasm-use-legacy-eh=" + (if lib || waits { "true" } else { "false" }), "-D_WASI_EMULATED_SIGNAL", "-D_WASI_EMULATED_PROCESS_CLOCKS", "-D_WASI_EMULATED_GETPID"] + sql_flags
     // the stack below the data, so that one too deep stops the program
     // instead of overwriting it: Zig does this itself
     let link = (if own { ["-Wl,--stack-first"] } else { [] }) + ["-Wl,-z,stack-size=8388608", "-Wl,--max-memory=4294901760", if self.dev { "-Wl,-S" } else { "-Wl,-s" }] + (if own { ["-lsetjmp"] } else { [] }) + ["-lwasi-emulated-signal", "-lwasi-emulated-process-clocks", "-lwasi-emulated-getpid", "-lm"]
-    let argv = |c_file: Str, out: Str| n.compiler() + flags + ["-o", out, c_file] + link
+    let argv = |c_file: Str, out: Str| n.compiler() + flags + ["-o", out, c_file] + sql_libs + link
     // the features by name: with -all, a new Binaryen writes what no browser
     // reads yet (compact imports, in 133)
     let features = ["bulk-memory", "exception-handling", "multivalue", "mutable-globals", "nontrapping-float-to-int", "reference-types", "sign-ext", "simd"].map(|f| "--enable-" + f)

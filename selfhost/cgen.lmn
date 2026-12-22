@@ -1888,7 +1888,7 @@ fn call_c(mut self: Cg, ind: Str, dst: Str, t: types.Ty, cs: ffi.CSig, args: Lis
     }
     let rt = self.ffi_ctype(cs.ret)
     let proto = "{rt} (*)({if ptys.is_empty() { "void" } else { ptys.join(", ") + if cs.fixed.is_some() { ", ..." } else { "" } }})"
-    let call = "(({proto})vf_{cs.sym})({cargs.join(", ")})"
+    let call = "W_FOREIGN_AS({proto}, vf_{cs.sym})({cargs.join(", ")})"
     if cs.blocking {
         return self.blocking_call(ind, dst, t, cs, fields, outs, backs, call)
     }
@@ -4679,7 +4679,7 @@ fn program_of(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], p
     let lits = c.lit_order.map(|p| "static WStr {p.0} = \{ 0, {p.1.len()}, (char*){c_string(p.1)} };\n")
     // each foreign C function under a private name, bound to its symbol by
     // an asm label, so it clashes with no header's declaration of it
-    let mut externs = c.csyms.map(|sym| "extern void vf_{sym}(void) __asm__(W_CSYM(\"{sym}\"));\n")
+    let mut externs = c.csyms.map(|sym| "extern W_FOREIGN({sym});\n")
     // the SQLite functions limen_sql_run calls, in the order of its table
     if c.sql_api {
         externs.push("static const void *const w_sql_api[] = \{ {ffi.sql_syms().map(|sym| "(const void *)vf_" + sym).join(", ")} };\n")

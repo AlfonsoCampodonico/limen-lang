@@ -566,9 +566,11 @@ def grant_flags(want):
 
 # What a WebAssembly program does differently, so these cases say nothing of
 # it: it has one thread, a read of stdin that stops every task, no OpenSSL,
-# and no /etc/localtime; and a WASI host does not follow an absolute link.
+# and no /etc/localtime; a WASI host does not follow an absolute link; and it
+# has no file locks or shared memory, so SQLite has no WAL there, and two
+# connections to a file do not wait for each other.
 WASM = "wasi-wasm32"
-NOT_WASM = ["cancel-checkpoints", "stdin-all", "stdin-cancel", "stdin-lines", "stdin-ready", "crypto-vectors", "time-zones-system", "fs-links"]
+NOT_WASM = ["cancel-checkpoints", "stdin-all", "stdin-cancel", "stdin-lines", "stdin-ready", "crypto-vectors", "time-zones-system", "fs-links", "sql-wal", "sql-busy-cancel"]
 
 
 def for_wasm(path):

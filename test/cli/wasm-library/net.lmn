@@ -1,0 +1,95 @@
+// HTTP from a library: `http` over the page's fetch
+use http
+use time
+
+struct Got {
+    status: Int,
+    body: Str,
+    headers: Map[Str, Str],
+}
+
+fn got(r: Result[http.Response, IoError]) -> Result[Got, Str] {
+    match r {
+        Ok(r) => {
+            let mut headers: Map[Str, Str] = map()
+            for h in r.headers {
+                headers[h.name] = h.value
+            }
+            Ok(Got { status: r.status, body: r.body, headers })
+        },
+        Err(e) => Err(e.message()),
+    }
+}
+
+@export
+fn get(net: Net, url: Str) -> Result[Got, Str] {
+    got(http.get(net, url))
+}
+
+@export
+fn send(net: Net, method: Str, url: Str, kind: Str, body: Str) -> Result[Got, Str] {
+    got(http.request(net, method, url, [http.Header { name: "X-Kind", value: kind }], body))
+}
+
+// a function that may only reach `host`
+@export
+fn only(net: Net, host: Str, url: Str) -> Result[Got, Str] {
+    got(http.get(net.only(host), url))
+}
+
+@export
+fn builtin(net: Net, url: Str) -> Result[Str, Str] {
+    match net.get(url) {
+        Ok(r) => Ok("{r.status} {r.body}"),
+        Err(e) => Err(e.message()),
+    }
+}
+
+@export
+fn both(net: Net, a: Str, b: Str) -> List[Result[Got, Str]] {
+    group g {
+        for url in [a, b] {
+            g.go(|| got(http.get(net, url)))
+        }
+    }
+}
+
+@export
+fn within(net: Net, clock: Clock, ms: Int, url: Str) -> Result[Got, Str] {
+    got(time.within(clock, ms, || http.get(net, url)))
+}
+
+// the first `most` lines, each printed as it arrives
+@export
+fn lines(net: Net, out: Stdout, url: Str, most: Int) -> Int {
+    let n = atomic(0)
+    let _ = http.request_lines(net, "GET", url, [], "", |l| {
+        out.print(l)
+        n.add(1) < most
+    })
+    n.get()
+}
+
+// what a connection carries
+@export
+fn raw(net: Net, clock: Clock, addr: Str, pieces: List[Str]) -> Str {
+    let c = match net.connect(addr) {
+        Ok(c) => c,
+        Err(e) => {
+            return e.message()
+        },
+    }
+    defer c.close()
+    for p in pieces {
+        match c.write(p) {
+            Ok(_) => {},
+            Err(e) => {
+                return e.message()
+            },
+        }
+    }
+    match c.read_within(clock, 50) {
+        Ok(s) => s.split("\r\n")[0],
+        Err(e) => e.message(),
+    }
+}
