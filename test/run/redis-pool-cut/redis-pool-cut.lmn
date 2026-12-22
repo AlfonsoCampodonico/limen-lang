@@ -1,0 +1,23 @@
+// A command cancelled midway leaves its reply on the connection: the pool
+// must not lend that connection again, or the next command reads the old reply.
+use redis
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let address = "127.0.0.1:{root.args()[0]}"
+    let pool = redis.pool(root.net, address, 1)?
+    let cut = group g until root.clock.after(100) {
+        g.go(|| redis.using(pool, |c| c.run(["ECHO", "slow"])))
+    }
+    out.print("{cut}")
+    for word in ["next 0", "next 1", "die", "after it died"] {
+        out.print("{redis.using(pool, |c| c.run(["ECHO", word]))}")
+    }
+    // the same on a connection of one's own
+    let c = redis.connect(root.net, address)?
+    let _ = group g until root.clock.after(100) {
+        g.go(|| c.run(["ECHO", "slow"]))
+    }
+    out.print("{c.run(["ECHO", "next"])}")
+    Ok(())
+}
