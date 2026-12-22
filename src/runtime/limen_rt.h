@@ -1153,6 +1153,11 @@ struct WFiber {
   size_t want;                          /* the stack size it asked for: the stack is mapped when it first runs */
   int poolable;                         /* its stack is the default size: it can go back to a worker's pool */
   struct WCap *cb_foreign;              /* in a foreign call: its Foreign, for callbacks that take one */
+#ifdef LIMEN_WASM
+  struct { char *cur, *end; } saved;    /* what a switched-out fiber keeps of its wasm frames (w_wasm_resume) */
+  char *save; size_t save_cap;
+  void *upd; WCatch *upd_catch;         /* the Shared whose update runs, and the boundary around it (w_wasm_abandon) */
+#endif
 #ifdef W_ASAN
   const void *asan_bottom; size_t asan_size;
 #endif
@@ -1187,8 +1192,8 @@ W_RT void w_frame_init(void **frame, WFiber *f);
 #define W_FRAME_WORDS 7
 W_RT void w_frame_init(void **frame, WFiber *f);
 #elif defined(LIMEN_WASM)
-/* WebAssembly cannot switch stacks: main runs on the wasm stack, and there
-   are no other fibers (see "the WebAssembly build" in limen_rt.c) */
+/* WebAssembly cannot switch stacks: a waiting fiber's frames are unwound and
+   rebuilt (see "the WebAssembly build" in limen_rt.c) */
 #else
 #error "Limen fibers need arm64 or x86_64"
 #endif
@@ -1240,6 +1245,11 @@ W_RT void w_fiber_free(void *p);
 W_RT void w_fiber_stack(WFiber *f);
 W_RT void w_wake_one(void);
 W_RT void w_ready(WFiber *f);
+#ifdef LIMEN_WASM
+extern int64_t w_wasm_queued;  /* fibers ready to run */
+static inline uint32_t w_rq_len(WWorker *w) { (void)w; return (uint32_t)w_wasm_queued; }
+W_RT void w_wasm_abandon(WCatch *c);
+#endif
 W_RT WFiber *w_take(WWorker *w);
 W_RT WFiber *w_steal(WWorker *me, WWorker *v, int steal_next);
 W_RT void w_global_push(WFiber *first, WFiber *last, int64_t n);
@@ -1336,7 +1346,28 @@ W_RT void w_cancel_fiber(WFiber *f);
    once landed, makes them look again (w_scope_land). */
 extern int64_t w_stopping;
 __attribute__((noinline, cold)) W_RT void w_checkpoint(void);
+#ifndef LIMEN_WASM
 #define W_CHECK() do { if (__builtin_expect(__atomic_load_n(&w_stopping, __ATOMIC_RELAXED) != 0, 0)) w_checkpoint(); } while (0)
+#else
+/* WebAssembly has one thread and no guard pages. A task that computes for
+   long would hold up the deadlines, so now and then the check rings the
+   timers that are due, and it looks at how much of the task's stack is left */
+__asm__(".globaltype __stack_pointer, i32\n");
+static inline char *w_wasm_sp(void) { char *p; __asm__ volatile("global.get __stack_pointer\nlocal.set %0" : "=r"(p)); return p; }
+#ifndef LIMEN_WASM_NO_TASKS
+extern char *w_wasm_sp_min;
+extern int32_t w_wasm_ticks;
+__attribute__((noreturn, noinline, cold)) W_RT void w_wasm_stack_over(void);
+__attribute__((noinline, cold)) W_RT void w_wasm_tick(void);
+#define W_CHECK() do { \
+    if (__builtin_expect(--w_wasm_ticks < 0, 0)) w_wasm_tick(); \
+    if (__builtin_expect(w_stopping != 0, 0)) w_checkpoint(); \
+    if (__builtin_expect(w_wasm_sp() < w_wasm_sp_min, 0)) w_wasm_stack_over(); \
+  } while (0)
+#else   /* no groups to cancel and only main's stack, which traps at its end */
+#define W_CHECK() do { } while (0)
+#endif
+#endif
 LIMEN_LIST_SORT(L_Int, int64_t, Int)
 LIMEN_LIST_SORT(L_Str, WStr *, Str)
 static inline int w_tok_claim(WSel *tok, int idx) {
