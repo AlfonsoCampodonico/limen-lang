@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "const-says-where.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0163",
+  "says": "at const-says-where.lmn:3:9"
+}

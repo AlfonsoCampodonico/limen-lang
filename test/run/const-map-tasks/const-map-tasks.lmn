@@ -1,0 +1,30 @@
+// The table of a constant map is filled on its first use: here by many
+// tasks at once.
+@const
+fn names() -> Map[Int, Str] {
+    let mut m: Map[Int, Str] = map()
+    for i in 0..<500 {
+        m[i * 3] = "n{i}"
+    }
+    m
+}
+
+fn main(root: Root) {
+    let ch = channel(32)
+    group g {
+        for i in 0..<32 {
+            g.go(|| {
+                let mut n = 0
+                for k in 0..<500 {
+                    n = n + names()[k * 3].len()
+                }
+                ch.send(n + i * 0)
+            })
+        }
+    }
+    let mut total = 0
+    for _ in 0..<32 {
+        total = total + (ch.recv() ?? 0)
+    }
+    root.stdout.print("{total}")
+}

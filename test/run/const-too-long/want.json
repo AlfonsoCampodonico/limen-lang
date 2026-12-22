@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "const-too-long.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0163",
+  "says": "takes more than"
+}

@@ -1,0 +1,228 @@
+// What each kind of value is once the compiler has worked it out
+// (SPEC.md section 14, `@const`).
+enum Shape {
+    Dot,
+    Circle(Float),
+    Rect(Int, Int),
+    Named(Str, Int),
+}
+
+enum Tree {
+    Leaf,
+    Node(Tree, Int, Tree),
+}
+
+struct Point {
+    x: Int,
+    y: Int,
+}
+
+struct Nothing {}
+
+struct Config {
+    name: Str,
+    at: Point,
+    ports: List[Int],
+    by_name: Map[Str, List[Int]],
+    shape: Option[Shape],
+    tree: Tree,
+}
+
+struct Pair[A, B] {
+    a: A,
+    b: B,
+}
+
+type Port = Int where 1..=65535
+
+@const
+fn small() -> Int {
+    let mut n = 1
+    for i in 1..<21 {
+        n = n * i
+    }
+    n
+}
+
+@const
+fn least() -> Int {
+    -9223372036854775807 - 1
+}
+
+@const
+fn floats() -> List[Float] {
+    [0.1 + 0.2, 1.0 / 3.0, -0.0, 1.0 / 0.0, -1.0 / 0.0, 5e-324]
+}
+
+@const
+fn not_a_number() -> Float {
+    0.0 / 0.0
+}
+
+@const
+fn third() -> Float32 {
+    1.0.to_float32() / 3.0.to_float32()
+}
+
+@const
+fn fixed() -> (Int8, UInt8, UInt64, UInt32) {
+    ((-128).to_int8(), 255.to_uint8(), (-1).to_uint64(), 4000000000.to_uint32())
+}
+
+@const
+fn text() -> Str {
+    let mut parts: List[Str] = []
+    for i in 0..<5 {
+        parts.push("{i}\"\\\n")
+    }
+    "é" + parts.join(",")
+}
+
+@const
+fn nul() -> Bytes {
+    let mut b = bytes([0, 0, 0, 0])
+    b[1] = 7
+    b[3] = 255
+    b
+}
+
+@const
+fn squares() -> List[Int] {
+    (0..<100).map(|x| x * x)
+}
+
+@const
+fn empty() -> (List[Int], Map[Str, Int], Str, Nothing, ()) {
+    ([], map(), "", Nothing {}, ())
+}
+
+@const
+fn words() -> Map[Str, Int] {
+    let mut m: Map[Str, Int] = map()
+    for (i, w) in "the quick brown fox jumps over the lazy dog".split(" ").with_index() {
+        m[w] = i
+    }
+    m
+}
+
+@const
+fn many() -> Map[Int, Point] {
+    let mut m: Map[Int, Point] = map()
+    for i in 0..<1000 {
+        m[i * 7] = Point { x: i, y: -i }
+    }
+    m
+}
+
+@const
+fn shapes() -> List[Shape] {
+    [Dot, Circle(1.5), Rect(3, 4), Named("hexagon", 6)]
+}
+
+fn grow(n: Int) -> Tree {
+    if n == 0 { Leaf } else { Node(grow(n - 1), n, grow(n - 1)) }
+}
+
+fn sum(t: Tree) -> Int {
+    match t {
+        Leaf => 0,
+        Node(l, n, r) => sum(l) + n + sum(r),
+    }
+}
+
+@const
+fn tree() -> Tree {
+    grow(6)
+}
+
+@const
+fn grid() -> Array[Array[Int, 3], 2] {
+    let a: Array[Int, 3] = [1, 2, 3]
+    let b: Array[Int, 3] = [4, 5, 6]
+    let g: Array[Array[Int, 3], 2] = [a, b]
+    g
+}
+
+@const
+fn lanes() -> Simd[Float, 4] {
+    let a: Simd[Float, 4] = [1.0, 2.0, 3.0, 4.0]
+    a * a
+}
+
+@const
+fn port() -> Port {
+    8080
+}
+
+@const
+fn pair() -> Pair[List[Str], Option[Int]] {
+    Pair { a: ["x", "y"], b: Some(3) }
+}
+
+@const
+fn result() -> Result[Int, Str] {
+    match "x1".parse_int() {
+        Some(n) => Ok(n),
+        None => Err("not a number"),
+    }
+}
+
+// one calls others
+@const
+fn ports() -> Map[Str, List[Int]] {
+    let mut m: Map[Str, List[Int]] = map()
+    m["web"] = [80, 443]
+    m["none"] = []
+    m
+}
+
+@const
+fn config() -> Config {
+    Config { name: text().slice(0, 2), at: many()[14], ports: [8080, 443], by_name: ports(), shape: Some(shapes()[3]), tree: Node(Leaf, 9, tree()) }
+}
+
+@const
+fn checked() {
+    assert(config().ports.len() == 2)
+}
+
+fn show(s: Shape) -> Str {
+    match s {
+        Dot => "dot",
+        Circle(r) => "circle {r}",
+        Rect(w, h) => "rect {w}x{h}",
+        Named(name, sides) => "{name} {sides}",
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print("{small()} {least()}")
+    out.print("{floats()} {not_a_number()} {third()}")
+    out.print("{fixed()}")
+    out.print(text())
+    out.print("{nul().to_list()} {squares().len()} {squares()[99]}")
+    let (a, b, c, _, _) = empty()
+    out.print("{a.len()} {b.len()} {b.get("x")} {c.len()}")
+    out.print("{words()} {words()["fox"]} {words().get("cat")}")
+    out.print("{many().len()} {many()[6993].y} {many().contains(5)}")
+    out.print(shapes().map(show).join(", "))
+    out.print("{sum(tree())} {grid()[1][2]} {lanes()[3]} {port()}")
+    out.print("{pair().a} {pair().b} {result()}")
+    out.print("{config().name} {config().at.y} {config().ports} {config().by_name} {sum(config().tree)}")
+    checked()
+
+    // a changed copy leaves the value as it was, however often it is asked
+    for _ in 0..<3 {
+        let mut xs = squares()
+        xs[0] = 42
+        xs.push(1)
+        let mut m = words()
+        m["cat"] = 1
+        m.remove("fox")
+        let mut n = config()
+        n.by_name["web"] = []
+        n.ports.push(1)
+        out.print("{xs[0]} {xs.len()} {squares()[0]} {squares().len()} {m.len()} {m.contains("fox")} {words().len()} {words().contains("fox")} {n.by_name["web"].len()} {config().by_name["web"].len()} {config().ports.len()}")
+    }
+}

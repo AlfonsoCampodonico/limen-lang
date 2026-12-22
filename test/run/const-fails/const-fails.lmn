@@ -1,0 +1,64 @@
+fn half(n: Int) -> Int {
+    if n % 2 == 1 {
+        panic("{n} is odd")
+    }
+    n / 2
+}
+
+@const
+fn odd() -> Int {
+    half(7)
+}
+
+@const
+fn uses_odd() -> Int {
+    odd() + 1
+}
+
+fn down(n: Int) -> Int {
+    down(n + 1) + 1
+}
+
+@const
+fn deep() -> Int {
+    down(0)
+}
+
+@const
+fn one() -> Int {
+    two()
+}
+
+@const
+fn two() -> Int {
+    one()
+}
+
+@const
+fn tasks() -> Int {
+    group g {
+        g.go(|| 1)
+    }
+    1
+}
+
+@const
+fn outside() -> Int {
+    let xs = [1, 2, 3]
+    let mut n = 3
+    xs[n]
+}
+
+@const
+fn wide() -> List[Int] {
+    0..<2000000
+}
+
+@const
+fn check() {
+    assert(1 + 1 == 3)
+}
+
+fn main(root: Root) {
+    root.stdout.print("{odd()}")
+}

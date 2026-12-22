@@ -122,6 +122,10 @@ What each file does, in pipeline order:
 - `sources.lmn` is the standard library's sources and the C runtime,
   embedded from `src/std` and `src/runtime` when the compiler is built, as
   `src/dune` builds them into the OCaml compiler.
+- `consts.lmn` runs a program's `@const` functions with `eval.lmn` once the
+  program checks (SPEC.md section 14). Their values go in the checker's
+  state; lowering makes each such function's body its value (`Rhs.Static`),
+  which `cgen.lmn` writes as static data that is never freed.
 - `eval.lmn` is the second way out of the compiler, beside `cgen.lmn`:
   `limen eval FILE` runs the program by interpreting the IR C generation
   would get (lowered with `Line` marks, `pure.cse`, `own.program`), for

@@ -1,0 +1,9 @@
+{
+  "kind": "tsan",
+  "file": "const-map-tasks.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "60480\n",
+  "stderr": "",
+  "exit": 0
+}

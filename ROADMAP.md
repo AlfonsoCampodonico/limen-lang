@@ -784,14 +784,13 @@ of it breaks code, so it can land in a 1.x.
   credentials its `security` names (an `Auth` per security scheme:
   bearer, basic, API key) and decoding a documented error body into
   `ApiError.Failed`.
-- Evaluation at compile time. Today only `embed` runs at compile time,
-  and pure calls on constants are not evaluated (SPEC.md section 14).
-  Zig's `comptime` and C++'s `constexpr` build lookup tables and check
-  configuration while building. A pure function, which can use no
-  capability, is already safe to run in the compiler; `limen eval`
-  interprets IR, so the compiler has a way to run it. Decide first:
-  which calls are run (marked with an attribute, or every pure call on
-  constants), and the limits on time and memory.
+- Evaluation at compile time: done, with `@const` on a function without
+  parameters (SPEC.md section 14). The compiler runs it, by interpreting
+  its IR as `limen eval` does, and its value is data in the program; a
+  panic is a compile error, so it checks configuration too. The limits
+  are counts of steps, not time, so a program compiles everywhere or
+  nowhere. A plain call of a pure function on constants is still made
+  when the program runs.
 - Arenas: memory for one request or one reconcile, freed at once when it
   ends instead of value by value, as Zig and Odin do. Cheap for web
   handlers and predictable on small machines. Limen counts references, so

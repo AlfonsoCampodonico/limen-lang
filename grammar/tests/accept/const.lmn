@@ -1,0 +1,14 @@
+@const
+fn table() -> List[Int] {
+    [1, 2, 3]
+}
+
+@const
+@deprecated("use table")
+pub fn old() -> Int { 1 }
+
+@deprecated("use table")
+@const
+fn check() {
+    assert(true)
+}
