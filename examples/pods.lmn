@@ -1,5 +1,5 @@
 // A cluster's pods in a window of its own, kept up to date by watches: pick
-// one to read its containers and events. The `ui` module is experimental:
+// one to read its containers, events and logs. The `ui` module is experimental:
 // on macOS the widgets are AppKit's, on Linux GTK's.
 //
 // With a kubeconfig, whose directory and API server are the grants:
@@ -14,8 +14,8 @@
 //   limen run examples/pods.lmn --grant ui=window --grant net=127.0.0.1:8001 \
 //     -- http://127.0.0.1:8001 [NAMESPACE]
 //
-// It only ever lists and watches. A task for each collection sends what
-// changes to the window; `view` and `step` hold no capabilities, so the
+// It only ever reads. A task for each collection, and one for the log picked,
+// sends what changes to the window; `view` and `step` hold no capabilities, so the
 // tests at the end need no cluster and no display.
 use json
 use kube
@@ -53,6 +53,13 @@ struct Event {
     count: Int,
 }
 
+// What is shown of the picked pod.
+enum Page {
+    About,
+    // a container's log, or that of its run before the last restart
+    Log(Str, Bool),
+}
+
 struct State {
     pods: List[Pod],
     events: List[Event],
@@ -61,6 +68,10 @@ struct State {
     // 0 all, 1 those that are not well
     show: Int,
     picked: Option[Str],
+    page: Page,
+    // the log's last lines, and how reading it ended
+    log: Str,
+    log_end: Str,
     now_ms: Int,
     // the first list has arrived
     listed: Bool,
@@ -73,6 +84,10 @@ enum Msg {
     Find(Str),
     Show(Int),
     Pick(Str),
+    Turn(Page),
+    // a line of the log at this path, and its end
+    LogLine(Str, Str),
+    LogEnd(Str, Str),
     Time(Int),
     Pods(kube.Change),
     Events(kube.Change),
@@ -255,6 +270,39 @@ fn shown(s: State) -> List[Pod] {
     if s.show == 0 { bad + good } else { bad }
 }
 
+fn pages(p: Option[Pod]) -> List[Page] {
+    let mut out: List[Page] = [About]
+    for c in p.map(|p| p.containers) ?? [] {
+        out.push(Log(c.name, false))
+        if c.restarts > 0 {
+            out.push(Log(c.name, true))
+        }
+    }
+    out
+}
+
+fn page_name(p: Page) -> Str {
+    match p {
+        About => "Containers and events",
+        Log(c, false) => "Log of {c}",
+        Log(c, true) => "Log of {c} before its restart",
+    }
+}
+
+// Where the log to show is read, None when none is shown.
+fn log_path(s: State) -> Option[Str] {
+    let key = s.picked?
+    let i = key.index_of("/")?
+    let (ns, name) = (key.slice(0, i), key.slice(i + 1, key.len()))
+    match s.page {
+        About => None,
+        Log(c, before) => {
+            let which = if before { "previous=true" } else { "follow=true" }
+            Some("/api/v1/namespaces/{ns}/pods/{name}/log?container={c}&tailLines=1000&{which}")
+        },
+    }
+}
+
 fn summary(s: State, n: Int) -> Str {
     if s.pods_trouble != "" {
         return "Trying again: {s.pods_trouble}"
@@ -271,12 +319,17 @@ fn view(s: State) -> ui.Node[Msg] {
     let pods = shown(s)
     let keys = pods.map(|p| p.key)
     let at = s.picked.flat_map(|k| list.index_of(keys, k))
-    let (title, body) = match s.picked {
-        None => ("No pod picked", "Pick a pod to see its containers and events."),
-        Some(k) => match s.pods.find(|p| p.key == k) {
-            Some(p) => (k, detail(s, p)),
-            None => (k, "This pod is gone."),
-        },
+    let pod = s.picked.flat_map(|k| s.pods.find(|p| p.key == k))
+    let body = match (s.page, pod) {
+        (Log(_, _), _) => s.log + s.log_end,
+        (About, Some(p)) => detail(s, p),
+        (About, None) if s.picked.is_some() => "This pod is gone.",
+        _ => "Pick a pod to see its containers, events and logs.",
+    }
+    // the log of a pod that is gone can still be read
+    let mut turns = pages(pod)
+    if !turns.contains(s.page) {
+        turns.push(s.page)
     }
     ui.Column([
         ui.Row([
@@ -284,7 +337,10 @@ fn view(s: State) -> ui.Node[Msg] {
             ui.Choice(["All", "Not well"], s.show, |i| Show(i)),
         ]),
         ui.Grow(ui.Rows(pods.map(line), at, |i| Pick(keys[i]))),
-        ui.Heading(title),
+        ui.Row([
+            ui.Grow(ui.Heading(s.picked ?? "No pod picked")),
+            ui.Choice(turns.map(page_name), list.index_of(turns, s.page) ?? 0, |i| Turn(turns[i])),
+        ]),
         ui.Grow(ui.Text(body)),
         ui.Label(summary(s, pods.len())),
     ])
@@ -327,11 +383,38 @@ fn events_after(events: List[Event], c: kube.Change) -> List[Event] {
     }
 }
 
+// The most of a log that is kept.
+fn log_max() -> Int {
+    200000
+}
+
 fn step(mut s: State, m: Msg) {
+    let was = log_path(s)
     match m {
         Find(t) => { s.find = t },
         Show(i) => { s.show = i },
-        Pick(k) => { s.picked = Some(k) },
+        Pick(k) => {
+            if s.picked != Some(k) {
+                s.picked = Some(k)
+                s.page = About
+            }
+        },
+        Turn(p) => { s.page = p },
+        // what was on its way from the log before is dropped
+        LogLine(path, line) => {
+            if was == Some(path) {
+                s.log = s.log + line + "\n"
+                if s.log.len() > log_max() {
+                    let half = s.log.slice(s.log.len() - log_max() / 2, s.log.len())
+                    s.log = half.slice((half.index_of("\n") ?? -1) + 1, half.len())
+                }
+            }
+        },
+        LogEnd(path, why) => {
+            if was == Some(path) {
+                s.log_end = why
+            }
+        },
         Time(ms) => { s.now_ms = ms },
         Pods(c) => {
             s.pods = pods_after(s.pods, c)
@@ -345,15 +428,20 @@ fn step(mut s: State, m: Msg) {
         PodsTrouble(why) => { s.pods_trouble = why },
         EventsTrouble(why) => { s.events_trouble = why },
     }
+    if log_path(s) != was {
+        s.log = ""
+        s.log_end = ""
+    }
 }
 
 fn empty(now_ms: Int) -> State {
-    State { pods: [], events: [], find: "", show: 0, picked: None, now_ms: now_ms, listed: false, pods_trouble: "", events_trouble: "" }
+    State { pods: [], events: [], find: "", show: 0, picked: None, page: About, log: "", log_end: "", now_ms: now_ms, listed: false, pods_trouble: "", events_trouble: "" }
 }
 
 // ---------- the cluster ----------
 
 type Follow = fn(mut kube.Cursor, fn(kube.Change) -> Bool) -> Result[(), IoError]
+type Lines = fn(Str, fn(Str) -> Bool) -> Result[(Int, Str), IoError]
 
 // Follow a collection for as long as the window is open: what fails is
 // said and tried again from where it was.
@@ -366,11 +454,42 @@ fn keep(clock: Clock, follow: Follow, path: Str, inbox: Chan[Msg], change: fn(ku
         }) {
             Ok(_) => {},
             Err(e) => {
-                inbox.send(trouble(match e {
-                    Failed(why) | Denied(why) => why,
-                }))
+                inbox.send(trouble(why(e)))
                 clock.sleep(3000)
             },
+        }
+    }
+}
+
+fn why(e: IoError) -> Str {
+    match e {
+        Failed(why) | Denied(why) => why,
+    }
+}
+
+// Read the log at each path that arrives, until the next one does; "" is
+// for none.
+fn read_logs(lines: Lines, want: Chan[Str], inbox: Chan[Msg]) {
+    let next = shared(want.recv() ?? "")
+    while true {
+        let path = next.get()
+        let another: Chan[()] = channel(0)
+        let _ = group g until another.recv() {
+            g.go(|| {
+                if path != "" {
+                    let end = match lines(path, |line| {
+                        inbox.send(LogLine(path, line))
+                        true
+                    }) {
+                        Ok((status, _)) if status < 300 => "(the log ends here)",
+                        Ok((status, message)) => "{status}: {message}",
+                        Err(e) => why(e),
+                    }
+                    inbox.send(LogEnd(path, end))
+                }
+            })
+            next.set(want.recv() ?? "")
+            another.close()
         }
     }
 }
@@ -381,34 +500,48 @@ fn main(root: Root) -> Result[(), IoError] {
         return Err(Failed("usage: [CONTEXT | http://PROXY [NAMESPACE]]"))
     }
     let (from, ns) = (args.get(0) ?? "", args.get(1) ?? "")
-    let follow: Follow = if from.starts_with("http://") {
+    let (follow, lines) = if from.starts_with("http://") {
         let k = kube.proxy(root.net, from)
-        |mut c: kube.Cursor, f: fn(kube.Change) -> Bool| {
+        (|mut c: kube.Cursor, f: fn(kube.Change) -> Bool| {
             let mut k = k
             k.follow(mut c, f)
-        }
+        }, |path: Str, f: fn(Str) -> Bool| {
+            let mut k = k
+            k.lines(path, f)
+        })
     } else {
         let k = kube.from_config_exec(root.fs.read_only(), "config", from, root.net, root.exec, root.clock)?
-        |mut c: kube.Cursor, f: fn(kube.Change) -> Bool| {
+        (|mut c: kube.Cursor, f: fn(kube.Change) -> Bool| {
             let mut k = k
             k.follow(mut c, f)
-        }
+        }, |path: Str, f: fn(Str) -> Bool| {
+            let mut k = k
+            k.lines(path, f)
+        })
     }
     let base = if ns == "" { "/api/v1" } else { "/api/v1/namespaces/{ns}" }
     let clock = root.clock
     let inbox: Chan[Msg] = channel(64)
+    let want: Chan[Str] = channel(16)
     let closed: Chan[()] = channel(0)
     let end: Shared[Result[(), IoError]] = shared(Ok(()))
     let _ = group g until closed.recv() {
         g.go(|| keep(clock, follow, base + "/pods", inbox, |c| Pods(c), |e| PodsTrouble(e)))
         g.go(|| keep(clock, follow, base + "/events", inbox, |c| Events(c), |e| EventsTrouble(e)))
+        g.go(|| read_logs(lines, want, inbox))
         g.go(|| {
             while true {
                 clock.sleep(5000)
                 inbox.send(Time(clock.now_ms()))
             }
         })
-        end.set(ui.run(root.ui, "Pods", empty(clock.now_ms()), inbox, view, step).map(|_| ()))
+        end.set(ui.run(root.ui, "Pods", empty(clock.now_ms()), inbox, view, |mut s: State, m: Msg| {
+            let was = log_path(s)
+            step(mut s, m)
+            if log_path(s) != was {
+                want.send(log_path(s) ?? "")
+            }
+        }).map(|_| ()))
         closed.close()
     }
     end.get()
@@ -453,6 +586,25 @@ test "the picked pod stays picked while the list moves" {
     assert(t.shows("2 pods, all well, 1 shown"))
     t.tell(Pods(kube.Deleted(a_pod("web", "running", 0))))
     assert(t.shows("This pod is gone."))
+}
+
+test "a log is that of the page shown" {
+    let mut t = ui.start(empty(0), view, step)
+    t.tell(Pods(kube.Listed([a_pod("web", "running", 0), a_pod("api", "running", 1)])))
+    assert(t.choose("shop/api   Running 1/1, 1 restart"))
+    assert(t.choose("Log of app"))
+    let path = log_path(t.state) ?? ""
+    assert_eq(path, "/api/v1/namespaces/shop/pods/api/log?container=app&tailLines=1000&follow=true")
+    t.tell(LogLine(path, "one"))
+    t.tell(LogLine("/another", "not this"))
+    t.tell(LogEnd(path, "(the log ends here)"))
+    assert(t.shows("one\n(the log ends here)"))
+    assert(t.choose("Log of app before its restart"))
+    t.tell(LogLine(path, "late"))
+    assert_eq(t.state.log, "")
+    assert(t.choose("shop/web   Running 1/1"))
+    assert(t.shows("Containers and events"))
+    assert(!t.shows("Log of app before its restart"))
 }
 
 test "a failed watch says why" {

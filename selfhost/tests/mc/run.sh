@@ -10,7 +10,9 @@ top=$(cd "$here/../../.." && pwd)
 limen=$1
 f=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
 shift 2
-dir=$(cd "$(mktemp -d)" && pwd -P)
+dir=$(mktemp -d)
+[ -n "$dir" ] || exit 1
+dir=$(cd "$dir" && pwd -P)
 trap 'rm -rf "$dir"' EXIT
 cc=cc
 run=

@@ -102,6 +102,7 @@ static LimenWindow *ui_target;
   if (ui_window) ui_event(0, 0, 0, "");
   return NSTerminateCancel;
 }
+- (void)chosen:(NSMenuItem *)it { ui_event(-4, 0, it.tag, ((NSString *)it.representedObject).UTF8String); }
 - (BOOL)applicationSupportsSecureRestorableState:(NSApplication *)a { return YES; }
 @end
 
@@ -358,9 +359,79 @@ static void ui_usable(LimenUi *u) {
   if ([u.inner isKindOfClass:NSControl.class]) ((NSControl *)u.inner).enabled = yes;
   for (LimenUi *k in u.kids) ui_usable(k);
 }
+// ---------- the program's menus ----------
+
+static NSMutableArray<NSMenuItem *> *ui_added;   // to the menus every program has
+static void ui_menu(NSMenu *m, NSArray<NSString *> *f, NSUInteger *i, BOOL ours) {
+  for (; *i * 4 + 4 < f.count; (*i)++) {
+    NSString *kind = f[*i * 4 + 1], *text = f[*i * 4 + 2], *keys = f[*i * 4 + 3].lowercaseString, *state = f[*i * 4 + 4];
+    if ([kind isEqual:@">"]) return;
+    NSMenuItem *it;
+    if ([kind isEqual:@"-"]) it = NSMenuItem.separatorItem;
+    else it = [[NSMenuItem alloc] initWithTitle:text action:nil keyEquivalent:@""];
+    if ([kind isEqual:@"<"]) {
+      NSMenu *sub = [[NSMenu alloc] initWithTitle:text];
+      sub.autoenablesItems = NO;
+      (*i)++;
+      ui_menu(sub, f, i, YES);
+      it.submenu = sub;
+    } else if (![kind isEqual:@"-"]) {
+      it.representedObject = text;
+      it.tag = (NSInteger)*i;
+      it.target = ui_target;
+      // in a menu every program has, what can be used is asked for: one
+      // without an action cannot
+      BOOL use = [state containsString:@"u"];
+      it.action = use ? @selector(chosen:) : nil;
+      it.enabled = use;
+      it.state = [state containsString:@"t"] ? NSControlStateValueOn : NSControlStateValueOff;
+      NSEventModifierFlags with = NSEventModifierFlagCommand;
+      for (;;) {
+        if ([keys hasPrefix:@"shift+"] && keys.length > 6) { with |= NSEventModifierFlagShift; keys = [keys substringFromIndex:6]; }
+        else if ([keys hasPrefix:@"alt+"] && keys.length > 4) { with |= NSEventModifierFlagOption; keys = [keys substringFromIndex:4]; }
+        else break;
+      }
+      if (keys.length && [keys rangeOfComposedCharacterSequenceAtIndex:0].length == keys.length) {
+        it.keyEquivalent = keys;
+        it.keyEquivalentModifierMask = with;
+      }
+    }
+    [m addItem:it];
+    if (!ours) [ui_added addObject:it];
+  }
+}
+// File goes before Edit, the others before Window; lines for a menu every
+// program has go at its end.
+static void ui_menus(NSArray<NSString *> *f) {
+  NSMenu *bar = NSApp.mainMenu;
+  for (NSMenuItem *it in ui_added) [it.menu removeItem:it];
+  ui_added = [NSMutableArray array];
+  for (NSUInteger i = 0; i * 4 + 4 < f.count; i++) {
+    NSString *title = f[i * 4 + 2];
+    i++;
+    NSMenu *m = nil;
+    for (NSMenuItem *it in bar.itemArray) if ([it.submenu.title isEqual:title]) m = it.submenu;
+    if (m) {
+      NSMenuItem *line = NSMenuItem.separatorItem;
+      [m addItem:line];
+      [ui_added addObject:line];
+      ui_menu(m, f, &i, NO);
+      continue;
+    }
+    m = [[NSMenu alloc] initWithTitle:title];
+    m.autoenablesItems = NO;
+    ui_menu(m, f, &i, YES);
+    NSMenuItem *it = [[NSMenuItem alloc] init];
+    it.submenu = m;
+    [bar insertItem:it atIndex:[title isEqual:@"File"] ? 1 : bar.numberOfItems - 1];
+    [ui_added addObject:it];
+  }
+}
+
 static void ui_do(NSArray<NSString *> *f) {
   unichar op = [f[0] characterAtIndex:0];
   if (op == 'N') { ui_new(f[1].intValue, (char)[f[2] characterAtIndex:0]); return; }
+  if (op == 'M') { ui_menus(f); return; }
   LimenUi *u = ui_get(f[1]);
   if (!u) return;
   switch (op) {
@@ -465,6 +536,7 @@ static void ui_end(void) {
   [ui_window close];
   ui_window = nil;
   [ui_all removeAllObjects];
+  ui_menus(@[@"M"]);
   ui_applying = NO;
 }
 
@@ -503,7 +575,7 @@ void limen_ui_close(void) {
 
 // The menus every program has: without them Command-Q, and copy and paste
 // in a field, do nothing.
-static void ui_menus(void) {
+static void ui_main_menu(void) {
   NSMenu *bar = [[NSMenu alloc] init];
   NSString *name = NSProcessInfo.processInfo.processName;
   NSMenu *app = [[NSMenu alloc] initWithTitle:name];
@@ -544,7 +616,7 @@ static void ui_run(void) {
     ui_all = [NSMutableDictionary dictionary];
     ui_target = [[LimenWindow alloc] init];
     NSApp.delegate = ui_target;
-    ui_menus();
+    ui_main_menu();
     [NSApp run];
   }
 }

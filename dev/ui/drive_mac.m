@@ -15,7 +15,21 @@ static void picture(void) {
   NSData *d = [r representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
   if (shot < 8 && write(shots[shot++], d.bytes, d.length) < 0) perror("picture");
 }
+static NSMenuItem *line(NSMenu *m, NSInteger tag) {
+  for (NSMenuItem *it in m.itemArray) {
+    if (it.representedObject && it.tag == tag) return it;
+    NSMenuItem *in = it.submenu ? line(it.submenu, tag) : nil;
+    if (in) return in;
+  }
+  return nil;
+}
 static void act(const char *c) {
+  if (c[0] == 'm') {
+    NSMenuItem *it = line(NSApp.mainMenu, atoi(c + 1));
+    if (it) [it.menu performActionForItemAtIndex:[it.menu indexOfItem:it]];
+    else fprintf(stderr, "ui drive: no menu line %s\n", c + 1);
+    return;
+  }
   if (c[0] == 'e') c = "ef0";
   LimenUi *u = nil;
   NSString *text = @"";

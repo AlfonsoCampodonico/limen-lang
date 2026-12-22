@@ -1643,7 +1643,8 @@ fn describe(mut self: Mc, f: ir.Fn, start: Int, after: Int) {
             param: f.params.any(|p| p.id == v.id),
         })
     }
-    self.o.debug.fns.push(obj.DFn { name: f.fname, start, len: self.o.text.len() - start, rows, vars })
+    let ret = if f.ret == TUnit { None } else { Some(self.dtype(f.ret)) }
+    self.o.debug.fns.push(obj.DFn { name: f.fname, start, len: self.o.text.len() - start, rows, vars, ret })
 }
 
 fn new_dtype(mut self: Mc, d: obj.DType) -> Int {

@@ -100,7 +100,7 @@
       "env": {
         "LIMEN_CACHE": "@CASE@/own-cache",
         "LIMEN_PHASES": "1",
-        "LIMEN_BACKEND": "native"
+        "LIMEN_BACKEND": "c"
       },
       "exit": 0,
       "stdout": "13 3\n"
