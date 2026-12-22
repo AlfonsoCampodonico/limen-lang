@@ -43,6 +43,8 @@ pub struct Db {
     // the last AUTO_INCREMENT value, and how to set it
     last: fn() -> Int,
     set_last: fn(Int) -> (),
+    // connects again, for a pool
+    again: fn() -> Result[Db, IoError],
 }
 
 // Between statements, outside a transaction and inside one.
@@ -193,7 +195,14 @@ pub fn connect(net: Net, rand: Rand, address: Str, weak_login: Bool = false) -> 
     }
     let state = atomic(ready())
     let last = atomic(0)
-    Ok(Db { conn, state: || state.get(), move_to: |s| state.swap(s), last: || last.get(), set_last: |n| last.set(n) })
+    Ok(Db {
+        conn,
+        state: || state.get(),
+        move_to: |s| state.swap(s),
+        last: || last.get(),
+        set_last: |n| last.set(n),
+        again: || connect(net, rand, address, weak_login),
+    })
 }
 
 // Whether the address asks for a plain connection: `ssl-mode=disabled`. Any
@@ -1216,21 +1225,13 @@ fn counted(b: Bytes) -> Bytes {
 // waits for one.
 pub type PoolSize = Int where 1..
 
-// Connections, each lent to one task at a time by `using`.
-pub struct Pool {
-    // a place in the pool: its connection, or None when that one was lost
-    take: fn() -> Option[Option[Db]],
-    give: fn(Option[Db]) -> (),
-    dial: fn() -> Result[Db, IoError],
-}
-
-// `size` connections to `address`, open from the start.
-pub fn pool(net: Net, rand: Rand, address: Str, size: PoolSize, weak_login: Bool = false) -> Result[Pool, IoError] {
-    let c: Chan[Option[Db]] = channel(size)
+// `size` connections, each lent to one task at a time by `using`.
+pub fn pool(net: Net, rand: Rand, address: Str, size: PoolSize, weak_login: Bool = false) -> Result[Chan[Db], IoError] {
+    let c: Chan[Db] = channel(size)
     for _ in 0..<size {
-        c.send(Some(connect(net, rand, address, weak_login)?))
+        c.send(connect(net, rand, address, weak_login)?)
     }
-    Ok(Pool { take: || c.recv(), give: |d| c.send(d), dial: || connect(net, rand, address, weak_login) })
+    Ok(c)
 }
 
 // Run `body` with a connection from `pool`, waiting for one when all are
@@ -1240,41 +1241,28 @@ pub fn pool(net: Net, rand: Rand, address: Str, size: PoolSize, weak_login: Bool
 // replaced when it is gone. One that comes back in the middle of a statement
 // (its task was cancelled) or of a transaction is closed, which rolls the
 // transaction back, and replaced when it is next wanted.
-pub fn using[T](pool: Pool, body: fn(Db) -> Result[T, IoError]) -> Result[T, IoError] {
-    let mut held = match (pool.take)() {
+pub fn using[T](pool: Chan[Db], body: fn(Db) -> Result[T, IoError]) -> Result[T, IoError] {
+    let mut db = match pool.recv() {
         Some(d) => d,
         None => {
             return Err(Failed("mysql: the pool is closed"))
         },
     }
-    defer give_back(pool, held)
-    match held {
-        Some(d) => {
-            if !d.answers() {
-                held = None
-                d.conn.close()
-            }
-        },
-        None => {},
-    }
-    let db = match held {
-        Some(d) => d,
-        None => {
-            let d = (pool.dial)()?
-            held = Some(d)
-            d
-        },
+    defer give_back(pool, db)
+    if !db.answers() {
+        db = (db.again)()?
     }
     body(db)
 }
 
-fn give_back(pool: Pool, held: Option[Db]) {
-    match held {
-        Some(d) if (d.state)() != ready() => {
-            (pool.give)(None)
-            d.conn.close()
-        },
-        _ => (pool.give)(held),
+fn give_back(pool: Chan[Db], db: Db) {
+    let whole = (db.state)() == ready()
+    if !whole {
+        db.done(busy())
+    }
+    pool.send(db)
+    if !whole {
+        db.conn.close()
     }
 }
 
