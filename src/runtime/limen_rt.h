@@ -193,7 +193,14 @@ W_RT WStr *Str_from(const char *p, int64_t len);
 static inline WStr *Str_dup(WStr *s) { w_rc_inc(&s->rc); return s; }
 static inline void Str_drop(WStr *s) { if (w_rc_dec(&s->rc)) w_free(s); }
 static inline void Str_share(WStr *s) { w_rc_share(&s->rc); }
-static inline bool Str_eq(WStr *a, WStr *b) { return a->len == b->len && memcmp(a->data, b->data, (size_t)a->len) == 0; }
+/* `limen test --fuzz` builds with LIMEN_FUZZ: texts the program compares are
+   told to the fuzzer, which tries one in the other's place. */
+#ifdef LIMEN_FUZZ
+void w_fuzz_text(WStr *a, WStr *b);
+#else
+#define w_fuzz_text(a, b) ((void)0)
+#endif
+static inline bool Str_eq(WStr *a, WStr *b) { w_fuzz_text(a, b); return a->len == b->len && memcmp(a->data, b->data, (size_t)a->len) == 0; }
 W_RT int Str_cmp(WStr *a, WStr *b);
 W_RT WStr *Str_concat(WStr *a, WStr *b);
 
@@ -625,6 +632,9 @@ static inline void w_raw_drop(void *p) { free(*(void **)p); }
    cannot be chosen to collide without knowing the key. */
 extern uint64_t g_hash_k0, g_hash_k1;
 W_RT void w_seed_hash(void);
+/* Held while the tables of a `@const` function's maps are filled, once. */
+W_RT void w_const_lock(void);
+W_RT void w_const_unlock(void);
 #define W_ROTL(x, b) (uint64_t)(((x) << (b)) | ((x) >> (64 - (b))))
 #define W_SIPROUND                                                          \
   do {                                                                      \
@@ -703,6 +713,16 @@ __attribute__((noreturn)) W_RT void w_panic_key(WBuf *key, const char *where);
     m->icap = icap;                                                                           \
     for (int64_t i = 0; i < icap; i++) m->idx[i] = -1;                                        \
     uint64_t mask = (uint64_t)icap - 1;                                                       \
+    for (int64_t j = 0; j < m->n; j++) {                                                      \
+      uint64_t h = KN##_hash(m->keys[j]) & mask;                                              \
+      while (m->idx[h] >= 0) h = (h + 1) & mask;                                              \
+      m->idx[h] = j;                                                                          \
+    }                                                                                         \
+  }                                                                                           \
+  /* fill the table of a map that is the program's data (`@const`) */                         \
+  static inline void M##_index(M *m) {                                                        \
+    uint64_t mask = (uint64_t)m->icap - 1;                                                    \
+    for (int64_t i = 0; i < m->icap; i++) m->idx[i] = -1;                                     \
     for (int64_t j = 0; j < m->n; j++) {                                                      \
       uint64_t h = KN##_hash(m->keys[j]) & mask;                                              \
       while (m->idx[h] >= 0) h = (h + 1) & mask;                                              \
@@ -1363,6 +1383,10 @@ extern pthread_cond_t w_tm_cv;
 extern WTimer **w_tm_heap;
 extern int64_t w_tm_n, w_tm_cap, w_tm_seq;
 extern pthread_once_t w_tm_once;
+/* fuzz tests (std's prop module, `limen test --fuzz`) */
+W_RT void w_fuzz_start(const char *dir, const char *worker, int64_t ns, int64_t execs, const char *corpus);
+W_RT int64_t w_fuzz(int64_t what, WStr *b);
+W_RT WStr *w_fuzz_bytes(int64_t what, int64_t i);
 W_RT int64_t w_mono_ns(void);
 W_RT int64_t w_deadline_ms(int64_t ms);
 W_RT void w_tm_swap(int64_t i, int64_t j);

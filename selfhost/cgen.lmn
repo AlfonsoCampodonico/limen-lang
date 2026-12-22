@@ -16,6 +16,8 @@
 use ast
 use builtins
 use diag
+use eval_prims
+use eval_value
 use exhaust
 use ffi
 use floats
@@ -153,6 +155,10 @@ struct Cg {
     mut_self: List[Str],
     // the C of the function bodies, in pieces
     out: List[Str],
+    // the values of `@const` functions those bodies leave room for: which
+    // piece of `out`, the variable that gets it, its type and the value.
+    // How a type is laid out is known only once every body is written.
+    values: List[(Int, Str, types.Ty, eval_value.Value)],
 }
 
 fn show(t: types.Ty) -> Str {
@@ -510,6 +516,120 @@ fn atoms(mut self: Cg, xs: List[ir.Atom]) -> List[Str] {
         out.push(s)
     }
     out
+}
+
+// ---------- values the compiler worked out ----------
+
+// The C that gives `dst` the value `v` of type `t`, which a `@const`
+// function returned when the compiler ran it: data of the program, made
+// when it is compiled, counted as never freed (`rc` 0, as a string
+// literal), so a write to it copies it first. Only a map's table waits for
+// the first use, since where a key goes in it depends on the process's
+// hash key.
+fn static_value(mut self: Cg, dst: Str, t: types.Ty, v: eval_value.Value) -> Str {
+    let mut defs: List[Str] = []
+    let mut maps: List[Str] = []
+    let init = self.static_init(t, v, mut defs, mut maps)
+    let ct = self.ctype(t)
+    let mut out = defs
+    out.push("static {ct} k_ = {init};")
+    if !maps.is_empty() {
+        out.push("static int kready_;")
+        out.push("if (!__atomic_load_n(&kready_, __ATOMIC_ACQUIRE)) \{")
+        out.push("  w_const_lock();")
+        out.push("  if (!kready_) \{ {maps.join(" ")} __atomic_store_n(&kready_, 1, __ATOMIC_RELEASE); }")
+        out.push("  w_const_unlock();")
+        out.push("}")
+    }
+    out.push("{dst} = k_;")
+    "  \{\n" + out.map(|l| "    " + l + "\n").join("") + "  }\n"
+}
+
+// An initializer of a static variable of type `t` holding `v`, a constant
+// expression of C. What it points to is defined first, in `defs`; `maps`
+// gets the statements that fill the maps' tables.
+fn static_init(mut self: Cg, t: types.Ty, v: eval_value.Value, mut defs: List[Str], mut maps: List[Str]) -> Str {
+    match (t, v) {
+        (TInt, VInt(n)) => int_lit(n),
+        (TFixed(true, _), VInt(n)) => int_lit(n),
+        (TFixed(false, b), VUInt(n)) | (TFixed(false, b), VInt(n)) => "UINT64_C({eval_prims.uint_text(eval_value.wrap(n, b), b)})",
+        (TFloat, VFloat(x)) => float_lit(x),
+        (TFloat32, VFloat32(x)) => "(float)" + float_lit(x.to_float()),
+        (TBool, VBool(b)) => if b { "1" } else { "0" },
+        (TUnit, _) => "0",
+        (TStr, VText(s)) => "&" + self.lit(s),
+        (TBytes, VBytes(b)) => "&" + self.lit(b.to_str()),
+        (TSimd(l, _), VList(xs)) => "\{ {self.static_all(l, xs, mut defs, mut maps)} }",
+        (TArray(_, _), VList([])) => "\{0}",
+        (TArray(e, _), VList(xs)) => "\{ \{ {self.static_all(e, xs, mut defs, mut maps)} } }",
+        (TList(e), VList(xs)) => {
+            let et = self.ctype(e)
+            let items = self.static_all(e, xs, mut defs, mut maps)
+            let n = xs.len()
+            let k = defs.len()
+            defs.push("static {et} k{k}_[{n.max(1)}] = \{ {if n == 0 { "0" } else { items }} };")
+            defs.push("static {self.cname(t)} k{k + 1}_ = \{ 0, {n}, {n}, k{k}_ };")
+            "&k{k + 1}_"
+        },
+        (TMap(kt, vt), VMap(m)) => {
+            let es = m.values()
+            let ks = self.static_all(kt, es.map(|e| e.0), mut defs, mut maps)
+            let vs = self.static_all(vt, es.map(|e| e.1), mut defs, mut maps)
+            let kc = self.ctype(kt)
+            let vc = self.ctype(vt)
+            let n = es.len()
+            let size = n.max(1)
+            // its table, a power of two at least twice its entries
+            let mut table = 16
+            while table < 2 * n {
+                table = table * 2
+            }
+            let k = defs.len()
+            let none = n == 0
+            let name = self.cname(t)
+            defs.push("static {kc} k{k}_[{size}]" + (if none { ";" } else { " = \{ {ks} };" }))
+            defs.push("static {vc} k{k + 1}_[{size}]" + (if none { ";" } else { " = \{ {vs} };" }))
+            defs.push("static uint8_t k{k + 2}_[{size}] = \{ {es.map(|_| "1").join(", ")}{if none { "0" } else { "" }} };")
+            defs.push("static int64_t k{k + 3}_[{table}];")
+            defs.push("static {name} k{k + 4}_ = \{ 0, {n}, {n}, {n}, {table}, k{k}_, k{k + 1}_, k{k + 2}_, k{k + 3}_ };")
+            maps.push("{name}_index(&k{k + 4}_);")
+            "&k{k + 4}_"
+        },
+        (_, VTag(tag, ps)) => {
+            let tys = self.variants_of(t)[tag].1
+            let mut fs: List[Str] = []
+            for (i, p) in ps.with_index() {
+                let x = self.static_init(tys[i], p, mut defs, mut maps)
+                fs.push(".f{i} = {x}")
+            }
+            let payload = if fs.is_empty() { "" } else { ", .u = \{ .v{tag} = \{ {fs.join(", ")} } }" }
+            if self.is_boxed(t) {
+                let k = defs.len()
+                defs.push("static struct {self.cname(t)}_box k{k}_ = \{ .rc = 0, .tag = {tag}{payload} };")
+                "&k{k}_"
+            } else {
+                "\{ .tag = {tag}{payload} }"
+            }
+        },
+        (_, VRec([])) => "\{0}",
+        (_, VRec(xs)) => {
+            let fts = self.fields_of(t)
+            let mut fs: List[Str] = []
+            for (i, x) in xs.with_index() {
+                fs.push(self.static_init(fts[i].1, x, mut defs, mut maps))
+            }
+            "\{ {fs.join(", ")} }"
+        },
+        _ => panic("cgen: a value of type {show(t)} the compiler worked out"),
+    }
+}
+
+fn static_all(mut self: Cg, t: types.Ty, vs: List[eval_value.Value], mut defs: List[Str], mut maps: List[Str]) -> Str {
+    let mut out: List[Str] = []
+    for v in vs {
+        out.push(self.static_init(t, v, mut defs, mut maps))
+    }
+    out.join(", ")
 }
 
 // ---------- enum helpers ----------
@@ -1373,6 +1493,8 @@ fn rhs_into(mut self: Cg, ind: Str, dst: Str, t: types.Ty, r: ir.Rhs) {
                 ("limen_bytes_float", [b, at]) => self.set(ind, dst, "w_bytes_float({b}, {at}, {self.where(sp)})"),
                 ("limen_float_bits", [x]) => self.set(ind, dst, "w_float_bits({x})"),
                 ("limen_runtime_stats", []) => self.set(ind, dst, "w_runtime_stats()"),
+                ("limen_fuzz", [what, b]) => self.set(ind, dst, "w_fuzz({what}, {b})"),
+                ("limen_fuzz_bytes", [what, i]) => self.set(ind, dst, "w_fuzz_bytes({what}, {i})"),
                 ("limen_float_from_bits", [n]) => self.set(ind, dst, "w_float_from_bits({n})"),
                 ("limen_eprint", [x]) => {
                     self.line(ind, "Cap_eprint({x}, true);")
@@ -1452,6 +1574,13 @@ fn rhs_into(mut self: Cg, ind: Str, dst: Str, t: types.Ty, r: ir.Rhs) {
             self.line(ind, "  l_->len = {args.len()};")
             self.line(ind, "  {dst} = l_;")
             self.line(ind, "}")
+        },
+        Static(ty, v) => {
+            // names its types now, so that they are defined
+            let _ = self.ctype(ty)
+            let _ = self.cname(ty)
+            self.values.push((self.out.len(), dst, ty, v))
+            self.put("")
         },
         MkClosure(fname, _, []) => {
             self.line(ind, "\{")
@@ -4311,6 +4440,7 @@ fn program_of(ro: lower.Ro, files: List[diag.Source], prog: ir.Program, runtime:
             [] => false,
         }).map(|f| f.fname),
         out: [],
+        values: [],
     }
     if ro.profile {
         for (i, f) in prog.fns.with_index() {
@@ -4321,7 +4451,6 @@ fn program_of(ro: lower.Ro, files: List[diag.Source], prog: ir.Program, runtime:
     for f in prog.fns {
         c.fn_body(f)
     }
-    let bodies = c.out.join("")
     let mut protos: List[Str] = []
     for f in extern_fns + prog.fns {
         let sig = c.signature(f)
@@ -4429,6 +4558,11 @@ fn program_of(ro: lower.Ro, files: List[diag.Source], prog: ir.Program, runtime:
         cbdefs.push(d)
     }
     let defs = c.type_defs()
+    for (at, dst, t, v) in c.values {
+        let text = c.static_value(dst, t, v)
+        c.out[at] = text
+    }
+    let bodies = c.out.join("")
     let mut tys = defs.map(|l| l + "\n")
     for s in c.cstructs {
         let fields = s.fields.with_index().map(|q| {
@@ -4528,7 +4662,7 @@ fn main_fn(mut self: Cg, prog: ir.Program) -> Str {
             m.push("  static const int32_t at_[{(2 * at.len()).max(2)}] = \{ {ats} };")
             m.push("  w_cov_start(files_, at_, w_cov_, {at.len()});")
         }
-        m = m + ["  if (argc < 2) return 2;", "  if (strcmp(argv[1], \"bench\") == 0) \{", "    if (argc < 5) return 2;", "    wtest_bench_ = 1;", "    wtest_index_ = atoi(argv[2]);", "    wbench_budget_ = atoll(argv[3]);", "    wbench_fixed_ = atoll(argv[4]);", "    w_init(argc - 4, argv + 4);   /* then `--grant fs=DIR` for a bench that takes Fs */", "  } else \{", "    wtest_index_ = atoi(argv[1]);"]
+        m = m + ["  int fuzz_ = 1;", "  if (argc < 2) return 2;", "  if (strcmp(argv[1], \"bench\") == 0) \{", "    if (argc < 5) return 2;", "    wtest_bench_ = 1;", "    wtest_index_ = atoi(argv[2]);", "    wbench_budget_ = atoll(argv[3]);", "    wbench_fixed_ = atoll(argv[4]);", "    w_init(argc - 4, argv + 4);   /* then `--grant fs=DIR` for a bench that takes Fs */", "  } else if (strcmp(argv[1], \"fuzz\") == 0) \{", "    if (argc < 8) return 2;", "    wtest_index_ = atoi(argv[2]);", "    w_fuzz_start(argv[3], argv[4], atoll(argv[5]), atoll(argv[6]), argv[7]);", "    fuzz_ = 7;", "  } else \{", "    wtest_index_ = atoi(argv[1]);", "  }", "  if (!wtest_bench_) \{"]
         // a test that takes `clock: virtual Clock` runs on virtual time,
         // from before any thread starts
         let virtual = prog.tests.with_index().filter(|q| {
@@ -4538,7 +4672,7 @@ fn main_fn(mut self: Cg, prog: ir.Program) -> Str {
         if !virtual.is_empty() {
             m.push("    switch (wtest_index_) \{ {virtual.join(" ")} w_virtual_start(); }")
         }
-        m = m + ["    w_init(argc - 1, argv + 1);   /* `--grant fs=DIR` for a test that takes Fs */", "  }", "  w_run(wtest_entry_, NULL);", "  fflush(stdout);", "  w_leakcheck();", "  return 0;", "}"]
+        m = m + ["    w_init(argc - fuzz_, argv + fuzz_);   /* `--grant fs=DIR` for a test that takes Fs */", "  }", "  w_run(wtest_entry_, NULL);", "  fflush(stdout);", "  w_leakcheck();", "  return 0;", "}"]
     } else {
         // main runs as the main fiber, so it can wait on groups, channels
         // and sockets

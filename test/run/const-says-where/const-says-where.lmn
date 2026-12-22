@@ -1,0 +1,15 @@
+fn half(n: Int) -> Int {
+    if n % 2 == 1 {
+        panic("{n} is odd")
+    }
+    n / 2
+}
+
+@const
+fn odd() -> Int {
+    half(7)
+}
+
+fn main(root: Root) {
+    root.stdout.print("{odd()}")
+}

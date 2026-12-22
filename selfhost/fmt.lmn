@@ -1468,13 +1468,24 @@ fn is_clock(t: ast.TyExpr) -> Bool {
 fn test_item(mut self: F, d: ast.FnDecl, name: Str) {
     self.new_line(0)
     let title = if d.span.lo < self.bs.len() && self.bs[d.span.lo] == 96 { self.slice(d.span) } else { "\"" + escape(name) + "\"" }
-    self.add((if d.bench { "bench" } else { "test" }) + " " + title + " ")
+    self.add(ast.test_word(d) + " " + title + " ")
     if !d.params.is_empty() {
         let cap = |p: ast.Param| p.name + ": " + (if d.virtual && is_clock(p.ty) { "virtual " } else { "" }) + ty(p.ty)
         self.add("(" + d.params.map(cap).join(", ") + ") ")
     }
     if !d.forall.is_empty() {
         self.add("for all (" + d.forall.map(|p| p.name + ": " + ty(p.ty)).join(", ") + ") ")
+    }
+    match d.fuzz {
+        Some(e) => match e.desc {
+            EList([]) => {},
+            _ => {
+                self.add("from ")
+                self.head(0, e)
+                self.add(" ")
+            },
+        },
+        None => {},
     }
     match d.table {
         Some(t) => {
@@ -1616,7 +1627,7 @@ fn attr_spans(it: ast.Item) -> List[ast.Span] {
 
 fn own_attr_spans(it: ast.Item) -> List[ast.Span] {
     match it {
-        IFn(d) => [d.deprecated.map(|x| x.1), d.convert.map(|x| x.1)].flat_map(|o| o.map(|s| [s]) ?? []).sort_by(|s| s.lo),
+        IFn(d) => [d.deprecated.map(|x| x.1), d.convert.map(|x| x.1), d.konst].flat_map(|o| o.map(|s| [s]) ?? []).sort_by(|s| s.lo),
         IStruct(s) => [s.deprecated.map(|x| x.1), s.derive.map(|x| x.1)].flat_map(|o| o.map(|s| [s]) ?? []).sort_by(|s| s.lo),
         IEnum(e) => [e.deprecated.map(|x| x.1), e.derive.map(|x| x.1)].flat_map(|o| o.map(|s| [s]) ?? []).sort_by(|s| s.lo),
         _ => deprecated_of(it).map(|x| [x.1]) ?? [],

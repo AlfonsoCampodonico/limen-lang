@@ -130,10 +130,15 @@ OTLP, and a `kube` client with watches, work queues and leader election.
 `limen gen` writes typed Limen from an OpenAPI description or a Kubernetes
 CRD, with an HTTP client if you ask for one.
 
+**Images without a build stage.** `limen build --target linux-arm64 app.lmn`
+makes a static Linux binary from a Mac or any Linux machine, ready to copy into
+an empty image (it needs [Zig](https://ziglang.org), which carries each
+target's C library).
+
 **Tooling.** One `limen` command builds, runs, tests (including property
-tests and examples in doc comments), formats, lints, documents and serves a
-language server. `limen check` and `limen test` with no file cover the whole
-project.
+tests, fuzz tests and examples in doc comments), formats, lints, documents
+and serves a language server. `limen check` and `limen test` with no file
+cover the whole project.
 
 **Written in itself.** The compiler is written in Limen (`selfhost/`), and
 builds from a C seed with nothing but a C compiler.

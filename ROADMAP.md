@@ -689,9 +689,15 @@ of it breaks code, so it can land in a 1.x.
   same signature (E0161). The compiler checks every platform's code
   wherever it runs, `limen caps` and `limen doc` say which platforms an
   item is for, a build keeps only its own platform's code, and `limen
-  test` reports the tests for other platforms as skipped. Next, with
-  cross-compilation: a `--target` that builds another platform's code
-  (LIMEN_PLATFORM already prunes for one, for tests).
+  test` reports the tests for other platforms as skipped.
+- Building for another platform (done). `limen build --target
+  linux-arm64` (or `linux-x86_64`, both static, so they run in an empty
+  image; `-gnu` for glibc; `macos-arm64`) makes that platform's program
+  from any machine, with `zig cc` as the C compiler and
+  `LIMEN_TARGET_LIBS` for the target's OpenSSL and foreign libraries.
+  Next: Limen getting OpenSSL for a target itself, so a program that uses
+  TLS needs no setup, and an allocator for the static targets as fast as
+  glibc's.
 - Interfaces with default methods: a method written once over the others,
   which a type may still write for itself (done): an interface method with
   a body, reached through a bound or a `dyn` value.
@@ -760,8 +766,14 @@ of it breaks code, so it can land in a 1.x.
   built.
 - Fuzzing in `limen test`: a `fuzz` item beside `test` and `bench`,
   whose inputs the runner makes and mutates, keeping a corpus of what
-  found new paths, as Go's `go test -fuzz` does. The fuzzers in `fuzz/`
-  are programs of their own today. It builds on the property tests above.
+  found new paths, as Go's `go test -fuzz` does. It builds on the
+  property tests above. Done: `fuzz "parse" for all (s: Str) from ["a=1"]
+  { ... }` runs as a property test under `limen test`, and `limen test
+  --fuzz [--fuzz-time 1m]` then changes inputs guided by the branches they
+  run and the values the program compares, on every core. It shrinks a
+  failing input and saves it in `testdata/fuzz`, where `limen test` tries
+  it again. `fuzz/readers.lmn` is written this way; the other fuzzers in
+  `fuzz/` are still programs of their own.
 - Code from a schema: a command that writes typed Limen structs from a
   CustomResourceDefinition or an OpenAPI description, as the `k8s`
   package was generated from Kubernetes's. An operator's own resources
@@ -778,14 +790,13 @@ of it breaks code, so it can land in a 1.x.
   credentials its `security` names (an `Auth` per security scheme:
   bearer, basic, API key) and decoding a documented error body into
   `ApiError.Failed`.
-- Evaluation at compile time. Today only `embed` runs at compile time,
-  and pure calls on constants are not evaluated (SPEC.md section 14).
-  Zig's `comptime` and C++'s `constexpr` build lookup tables and check
-  configuration while building. A pure function, which can use no
-  capability, is already safe to run in the compiler; `limen eval`
-  interprets IR, so the compiler has a way to run it. Decide first:
-  which calls are run (marked with an attribute, or every pure call on
-  constants), and the limits on time and memory.
+- Evaluation at compile time: done, with `@const` on a function without
+  parameters (SPEC.md section 14). The compiler runs it, by interpreting
+  its IR as `limen eval` does, and its value is data in the program; a
+  panic is a compile error, so it checks configuration too. The limits
+  are counts of steps, not time, so a program compiles everywhere or
+  nowhere. A plain call of a pure function on constants is still made
+  when the program runs.
 - Arenas: memory for one request or one reconcile, kept together and
   reused as one when it ends, as Zig and Odin do. Done: `arena.run(|| ...)`
   (SPEC.md section 19), and `http` and `http2` run each request's handler
@@ -880,7 +891,7 @@ frames can hang or crash the program, and the debug backend does better.
 ## After 1.0
 
 - Windows. Fibers, the poller and the sandbox are macOS and Linux only.
-- Cross-compilation and a WebAssembly target.
+- A WebAssembly target.
 - Limen inside iOS and Android apps, as the part under a native UI written
   in Swift or Kotlin (networking, storage, sync, protobuf and gRPC). The
   fibers already have arm64 code and the poller kqueue and epoll, so it

@@ -171,6 +171,7 @@ fn rhs(self: Printer, r: ir.Rhs) -> Str {
             "dyn {show(t)} {key} {atom(a)} [{entries}]"
         },
         Select(n, ops, dflt, sp) => "select {n} [" + ops.map(sel).join("; ") + "] default={dflt} {self.span(sp)}",
+        Static(t, _) => "static {show(t)}",
         SelGot(n, i, t) => "selgot {n} {i}: {show(t)}",
         Catch(c, t) => "catch {atom(c)}: {show(t)}",
         CallDyn(k, ps, rt, recv, args) => "calldyn #{k} ({types_of(ps)}) -> {show(rt)} {self.arg(recv)}({self.args(args)})",

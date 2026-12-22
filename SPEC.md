@@ -29,7 +29,7 @@ fn parse_names(body: Str) -> List[Str] {   // no capabilities: cannot do I/O
 - **Comments:** `//` to the end of the line. There are no block comments.
 - **Doc comments:** the `//` lines directly above an item, a struct field, an enum variant or an interface method, with no blank line in between, document it. The comment block at the very top of a file, followed by a blank line, documents the module. `limen doc` reads them; there is no special marker.
 - **Identifiers:** `[A-Za-z_][A-Za-z0-9_]*`. By convention types and enum variants start with an uppercase letter, everything else lowercase. Patterns rely on this (section 7).
-- **Keywords:** `fn let mut if else match for in while return struct enum true false group break continue pub use interface dyn select defer`. `type`, `test`, `bench`, `foreign`, `until`, `interleaved` and `with` are words only where they start their construct, so they stay usable as names: a field can be called `type`.
+- **Keywords:** `fn let mut if else match for in while return struct enum true false group break continue pub use interface dyn select defer`. `type`, `test`, `bench`, `fuzz`, `foreign`, `until`, `interleaved` and `with` are words only where they start their construct, so they stay usable as names: a field can be called `type`.
 - **Integers:** decimal digits, `_` allowed as a separator (`1_000_000`); hex after `0x` (`0xff`, `0xFF_00`) and binary after `0b` (`0b1010`), with `_` too. A literal must fit in an `Int`: up to `9223372036854775807`, or `0x7fff_ffff_ffff_ffff` (E0005). A hex or binary literal with no digits, or a digit its base does not have (`0b102`), is E0005 too.
 - **Floats:** digits with a fraction (`1.5`), an exponent (`1e9`, `2.5E-3`), or both. `_` is allowed. There is no leading-dot form (`.5`).
 - **Strings:** `"..."`, may span lines. Escapes: `\n \t \r \\ \" \{ \} \0`, and `\u{...}` with 1 to 6 hex digits for a Unicode character, written as its UTF-8 bytes (`"caf\u{e9}"` is `"café"`). A code point past `10ffff`, or from `d800` to `dfff` (reserved for UTF-16), is not a character. Any other escape is error E0006.
@@ -256,7 +256,8 @@ pub struct ObjectMeta {
 | `@tag("word", ...)` | a named struct field | a library's own words for the field, one or more plain strings, none empty and none twice (E0128). The compiler gives them no meaning: the field's shape carries them (Derive, below, and section 19, `shape`), where a library reads them. A library names its words after itself, `@tag("table.skip", "table.width=12")`, so that two libraries' do not meet |
 | `@field(n)`, `@field(n, kind)` | a named struct field, or an enum variant with at most one value | the field's or variant's number in protobuf (section 19, protobuf), and how it writes a number, `sint`, `fixed`, `sfixed` or `float`, not on a variant without a value: 1 to 536870911 and not 19000 to 19999 on a field or a variant with a value (a oneof's), 0 to 2147483647 on another variant (E0128 otherwise), unique within its struct or enum (E0124; a variant without one has its index) |
 | `@encode`, `@decode` | a function with a body that is not a method, at most one of the two | the function converts a type to (`@encode`) or from (`@decode`) its representation in json, yaml, sql and protobuf (section 19, json); no arguments |
-| `@os("linux", ...)`, `@arch("arm64", ...)` | a function or method, struct, enum, interface, test or bench, or a `foreign` block | the platforms the item is for: systems of `linux` and `macos`, processors of `x86_64` and `arm64`, each named at most once; another word is E0128 (Platforms, below) |
+| `@const` | a function with a body, no parameters and no type parameters, that is not `main` | the compiler runs it, and a call gives the value it had (section 14); no arguments |
+| `@os("linux", ...)`, `@arch("arm64", ...)` | a function or method, struct, enum, interface, test, bench or fuzz test, or a `foreign` block | the platforms the item is for: systems of `linux` and `macos`, processors of `x86_64` and `arm64`, each named at most once; another word is E0128 (Platforms, below) |
 | `@derive(name, ...)` | a struct or an enum, not a C struct | what the compiler checks or writes for the type (Derive, below): `eq`, `ord`, `hash`, `show`, `default`, `shape`, at least one, each at most once (E0128); another name is E0131 |
 
 A use of a deprecated item from another file than the one that declares it is warning W0003, "`load` is deprecated: use load_all", at the name as written: a call or a function used as a value, a type in a signature, a struct literal or pattern, a field read or set, a method call, a variant built or matched, an interface as a bound or `dyn`, an alias. Each written use is reported once. Uses inside the declaring file are not reported, so a module can keep using what it retires; `limen check --json` carries the warning like any other, and the program builds and runs the same.
@@ -292,7 +293,7 @@ fn backend() -> Str {
 - `platform.os` and `platform.arch` are the platform the program is built for, values of the prelude's `enum Os { Linux, MacOS }` and `enum Arch { X86_64, Arm64 }`. A local variable or module named `platform` hides them.
 - **Checking.** Every platform's code is checked, whatever machine the compiler runs on. An item is used (called, named as a type, built, matched, a method called) only in code that runs on no other platforms than it is for: an item marked the same or narrower, or a branch that only runs there. The branches that narrow are the `then` of an `if` whose condition is `platform.os == V` or `!=`, or `platform.arch` compared the same way, or such comparisons joined with `&&` (any other part of the `&&` changes nothing), with `!` before it swapping the two; the `else` of such an `if` when the whole condition is one comparison; and each arm of a `match platform.os` or `match platform.arch`, for the variants its pattern names (`_` and a name: those the arms before it left). Another use is E0160, at the use.
 - **One declaration per platform.** A function may be declared more than once when the declarations' platforms do not overlap. They have the same signature (E0161), so a call made where several of them can run is checked against any one; a call is fine where the platforms it runs on are all covered by one of them or another. Any other name declared twice is E0106 as before.
-- **Building.** A build keeps the items for the platform it is made for, the machine `limen` runs on, and leaves the rest out, as if they were not written; in a narrowed branch or arm that cannot run there, the code is left out too (it would panic, and never runs). So a program uses a foreign function that only one system's C library has without failing to link on the other. `limen run`, `test` and `eval` build the same way. `limen check`, the editor and `limen caps` see every platform's items; `limen caps` says which platforms a function is for. A test or bench for other platforms is not run, and `limen test` says it was skipped.
+- **Building.** A build keeps the items for the platform it is made for, the machine `limen` runs on or the one `limen build --target` names (section 17), and leaves the rest out, as if they were not written; in a narrowed branch or arm that cannot run there, the code is left out too (it would panic, and never runs). So a program uses a foreign function that only one system's C library has without failing to link on the other. `limen run`, `test` and `eval` build the same way. `limen check`, the editor and `limen caps` see every platform's items; `limen caps` says which platforms a function is for. A test or bench for other platforms is not run, and `limen test` says it was skipped.
 
 ### Derive
 
@@ -1351,7 +1352,7 @@ What stays in Limen's own checks, not the kernel's: which hosts and TCP ports `N
 How:
 
 - macOS: a sandbox profile (`sandbox_init`), allowing by default and denying the above. It also refuses Apple events and LaunchServices opens, so the program cannot have another application act for it. Mach services stay reachable, as for every process.
-- Linux: Landlock (kernel 5.13 or later) for files, on kernels with Landlock ABI 4 or later for TCP, and with ABI 10 (kernel 7.2) for UDP, plus a seccomp filter that, without `Net` or `Listen`, allows only Unix sockets and refuses io_uring, and without `Exec` refuses `execve`; it also refuses x32 system calls. It has been run on arm64 Linux (kernel 7.0, and 7.3 for the UDP rules); on x86-64 it compiles but has not been run on a real kernel.
+- Linux: Landlock (kernel 5.13 or later) for files, on kernels with Landlock ABI 4 or later for TCP, and with ABI 10 (kernel 7.2) for UDP, plus a seccomp filter that, without `Net` or `Listen`, refuses every socket, Unix ones included (one could reach another program, such as a Docker daemon, and act with its authority), but for a Unix `socketpair`, which connects only to itself, and refuses io_uring, and without `Exec` refuses `execve`; it also refuses x32 system calls. It has been run on arm64 Linux (kernel 7.0, and 7.3 for the UDP rules); on x86-64 it compiles but has not been run on a real kernel.
 - A system without a sandbox (another OS, a Linux kernel without Landlock or seccomp filters, an emulator) runs the program without one, silently, as before. A sandbox that exists but cannot be entered stops the program with a message naming `--no-sandbox`.
 - `limen test` runs native tests in the sandbox too (a test that takes `fs: Fs` gets its temporary directory).
 
@@ -2094,6 +2095,36 @@ test "points" (fs: Fs) for all (p: Point, name: Str) {
 - The inputs come from a seed, so a run repeats: the same inputs, the same failure. The seed is 0 unless `limen test --seed N` gives another, which also seeds every test's `rand: Rand`.
 - A property test is built as a test that takes `rand: Rand` (unless it takes one) and calls the standard library's `prop.check` (section 19), so a file with one uses `prop` and `shape` without writing it.
 
+### Fuzz tests
+
+A property test tries values at random. A fuzz test also learns from its runs: it keeps the inputs that reach new code and changes those again, which finds what 100 random values do not, such as the one header that makes a parser panic.
+
+```
+fuzz "parse" for all (s: Str) from ["a=1", "a = \"b\""] {
+    if let Ok(doc) = parse(s) {
+        assert_eq(parse(doc.to_str()), Ok(doc))
+    }
+}
+```
+
+- `fuzz "name" (caps) for all (name: Type, ...) from [seed, ...] { ... }` is a top-level item like `test`. The capabilities and the inputs are a property test's, with the same rules; `for all` is required. `from` is optional and lists inputs to start from, in place: values of the input's type, or a tuple with one part for each input when there are several. Anything else is E0003, or a type error at the seed.
+- **`limen test`** runs a fuzz test as a test: on the inputs `from` lists, then on the inputs saved beside the file (below), then on 100 inputs as a property test. That is about as quick as a property test, and repeats.
+- **`limen test --fuzz`** runs the tests, then fuzzes each fuzz test that passed, for 10 seconds each. `--fuzz-time 1m` gives another time, and `--fuzz-time 1000x` a count of inputs; either implies `--fuzz`. `--run TEXT` picks the tests. It works on one core per worker, on as many as the machine has (`LIMEN_JOBS=N` for N); with a count it uses one worker, so with `--seed N` it repeats. Without `--seed`, each run takes a new seed. `--bench` and `--coverage` are refused beside it.
+- **How it looks.** The program is built optimised, and its C says which branches run and which numbers and texts it compares (the C compiler's `-fsanitize-coverage`, in gcc and clang). The program's own code and the standard library's Limen code are followed, the C runtime is not. An input that ran a branch no other had, or ran one more often, is kept, and the next inputs are made by changing kept ones: a value changed a little, a part taken from another input, or a number or text the program compared put in. Inputs change as values of their types, so every one is well formed. The kept inputs, the corpus, are written to the build cache, and the next run starts from them.
+- **What fails.** A failed `assert`, any panic, a stack overflow, a crash, and an input that takes more than 10 seconds. A panic's input is made smaller while it still fails, as a property test's is. The input is then saved in `testdata/fuzz/FILE/NAME/` beside the program, where FILE is the file's name without `.lmn` and NAME the test's, with `_` for a space and `%XX` for other characters but letters, digits, `-` and `_`. From then on `limen test` tries it first; commit it with the fix.
+
+  ```
+  FAIL  behind a word
+        fuzz test failed for s = "magicabc=" (input 5120): boom
+        --> conf.lmn:10:6
+        saved in testdata/fuzz/conf/behind_a_word/0a59755119c894cf: `limen test` tries it from now on
+  ```
+
+- **Saved inputs** are files to read and to write by hand, under any name. When the test has one input and it is `Str` or `Bytes`, the file is that text or those bytes. Otherwise each line is an input, `xs = [0, 0]`, in the order the test names them, as Limen writes the value. A file that is not one of the test's inputs, because the inputs have changed since, fails the test, which says so.
+- Every input runs in the same process, so a fuzz test that takes `fs: Fs` sees the files earlier inputs left, and its virtual clock goes on.
+- A passing test's line says how many inputs it ran, how many a second, and how many were new: `fuzz  parse   412345 inputs   41234/s   87 new (10.0s)`. Progress goes to stderr every 3 seconds. With `--json`, `--fuzz` adds `"fuzz": [{"name", "ok", "inputs", "new", "seconds"} or {"name", "ok", "message", "where", "saved"?}]`.
+- A fuzz test counts as a test, so its name must be unique among tests (E0106).
+
 ### Examples in comments
 
 A fenced block in a `//` comment is an example, and `limen test` runs it as a test:
@@ -2160,7 +2191,42 @@ Other uses of purity change nothing a program can observe. A pure call (to a pur
 
 A call with a `mut` argument (section 4) writes to the caller's place, so it is never reused or kept, in a loop or a block, whatever the function, and it counts as a change of that place for the calls around it.
 
-Pure calls on constants are not evaluated at compile time, beyond what the C compiler does itself, and results are never remembered across calls: write a cache yourself, as a `Map` you pass along, where one is worth it.
+Results are never remembered across calls: write a cache yourself, as a `Map` you pass along, where one is worth it. Nor is a call run while the program compiles, beyond what the C compiler does itself, unless its function says so.
+
+### Functions the compiler runs
+
+`@const` on a function asks the compiler to run it, once, while the program compiles. Its value is part of the program, as a string literal is, and a call gives that value:
+
+```
+@const
+fn squares() -> List[Int] {
+    (0..<256).map(|n| n * n)
+}
+
+fn load() -> Result[Config, Str] {
+    json.decode(embed("config.json"))
+}
+
+@const
+fn config() -> Config {
+    match load() {
+        Ok(c) => c,
+        Err(e) => panic("config.json: {e}"),
+    }
+}
+```
+
+The first is a table that costs nothing when the program runs. The second is a file read with `embed` and checked while the program compiles: a wrong one is a build that fails, not a program that does.
+
+- **What may be marked.** A function with no parameters and no type parameters, other than `main`, whose result is data: a function, a capability, a channel, an `Atomic`, a `Shared` or a `dyn` value anywhere in its type is E0162. With no parameter it has no capability (section 9), so nothing it does can be seen or can depend on when or where it runs. A result of `()` is fine: such a function only checks, with `assert`.
+- **What it may do.** Anything a pure function may, calling any function and any module, but tasks, channels, `select` and C (E0163 when it comes to one of them).
+- **The value** is the one a call would have given had the program run the function, bit for bit. It is shared, not built again: a call takes the same time however large the value is, and a copy that is then changed leaves it as it was, as with any value (section 5).
+- **A panic is an error** (E0163), with its message and where it happened. It is one even if nothing calls the function: every `@const` function of the program and its modules is run, by `limen check` as well as by a build. The editor runs them when a file is saved.
+- **One may call another**, which is run first; a value that depends on itself is E0163.
+- **Limits.** A count, not a time or an amount of memory, so that a program compiles on every machine or on none: each function has 5,000,000 steps, where a step is about one operation, and one on a whole text, list or map counts by its size, and 1200 calls inside one another; and its value may have 1,000,000 parts (numbers, texts, structs, entries) and 16 MiB of text. Past one of them is E0163. A later release may raise a limit, and never lowers one.
+- **Platforms.** It is run as part of the program for the platform it is built for, so `platform.os` in it is that platform, also when `--target` names another one than this machine. `limen check` runs it as for this machine.
+
+Without `@const` the same function gives the same value when it is called; the attribute changes only when the work is done, and when a panic is found.
 
 ## 15. Errors
 
@@ -2216,6 +2282,8 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0151 | a value in a tagged string that the tag does not take and that cannot be lifted into the type it takes, or a tag whose value type is not known |
 | E0160 | an item for fewer platforms than the code using it runs on, outside a branch narrowed to them (section 4, Platforms) |
 | E0161 | declarations of one function for different platforms with different signatures |
+| E0162 | `@const` on a function that takes parameters or type parameters, on `main`, or on one whose result is not data (section 14) |
+| E0163 | a `@const` function that gave the compiler no value: it panicked, went past a limit, used tasks, channels or C, or depends on itself (section 14) |
 | E0201 | type mismatch |
 | E0202 | misuse of `?` |
 | E0203 | `if` without `else` produces a value |
@@ -2282,7 +2350,7 @@ A panic unwinds the stack up to the boundary: everything the abandoned code owne
 EBNF. `NL` is a newline, as described in section 2. `UPPER` is an `IDENT` that starts with a capital letter. A character-level version for constrained decoding, with the newline rules spelled out, is in [grammar/limen.gbnf](grammar/limen.gbnf). `{ x }` means zero or more, and `[ x ]` means optional.
 
 ```
-program    = { "use" IDENT | { attr } [ "pub" ] ( fn | struct | enum | interface | alias ) | test | bench | foreign } ;
+program    = { "use" IDENT | { attr } [ "pub" ] ( fn | struct | enum | interface | alias ) | test | bench | fuzz | foreign } ;
 attr       = "@" IDENT "(" literal { "," literal } ")" ;   (* no space after "@"; section 4 lists the set *)
            | "@derive" "(" IDENT { "," IDENT } [ "," ] ")" ;   (* before a struct or an enum *)
 literal    = STRING | INT | "true" | "false" ;  (* a STRING on one line, without interpolation *)
@@ -2292,7 +2360,9 @@ range      = bound ( ".." | "..=" bound | "..<" bound ) | ( "..=" | "..<" ) boun
 bound      = [ "-" ] INT ;
 foreign    = "foreign" STRING "{" { { attr } [ "pub" ] [ "blocking" ] "fn" IDENT "(" [ fnparams ] ")" [ "->" type ] ( NL | ";" ) } "}" ;
 interface  = "interface" IDENT [ generics ] "{" { "fn" IDENT "(" [ "mut" ] "self" { "," fnparam } ")" [ "->" type ] ( "," | NL ) } "}" ;
-test       = "test" STRING [ "(" [ tparams ] ")" ] [ "for" ( IDENT | tuplepat ) "in" "[" expr { "," expr } [ "," ] "]" ] block ;
+test       = "test" STRING [ "(" [ tparams ] ")" ] [ "for" ( IDENT | tuplepat ) "in" "[" expr { "," expr } [ "," ] "]" | forall ] block ;
+forall     = "for" "all" "(" param { "," param } [ "," ] ")" ;
+fuzz       = "fuzz" STRING [ "(" [ tparams ] ")" ] forall [ "from" "[" expr { "," expr } [ "," ] "]" ] block ;
 bench      = "bench" STRING [ "(" [ params ] ")" ] block ;
 fn         = "fn" IDENT [ bgenerics ] "(" [ fnparams ] ")" [ "->" type ] { ( "requires" | "ensures" ) expr_ns } block ;
 bgenerics  = "[" IDENT [ ":" bound { "+" bound } ] { "," IDENT [ ":" bound { "+" bound } ] } "]" ;
@@ -2373,6 +2443,43 @@ upat       = "_" | IDENT | tuplepat ;
 - **Which compiler.** Every command (`run`, `test`, `check`, `caps`, `derive`, `build`, `fmt`, `lint`, `doc`, `gen`, `new`, `spec`, `explain`, `eval`, `mcp`, the package commands `update`, `remove` and `deps`, the package index commands `search`, `add` and `index entry`, and the language server, `lsp`) runs the compiler written in Limen (`selfhost/limen.lmn`): the `limen` a release installs is that compiler, built from one generated C file with nothing but a C compiler. For one release, a `limen-lsp` installed beside it runs `limen lsp`, for editors set up with that name. Built that way (`-DLIMEN_TOOL`), it reads every argument as its own and holds every file, variable and program, with no operating-system sandbox, as code that ships with Limen. It is built from a C seed (`bootstrap/build.sh`), and is the only compiler: the OCaml one it was held to, byte for byte, is retired. It checks `run`'s grants before building, builds the development build kept in the cache and becomes it with `Exec.replace`, the grants, `--seed`, `--no-sandbox` and the arguments after `--` passed on; with no C compiler it interprets the program as `eval` does. `test` builds the test binary and runs each test `--run` and `--bench` select in a process of its own, `--coverage` included. The MCP server runs an agent's programs (`limen_run`, `limen_test`) with the `limen` that handed it `mcp`.
 - **Running.** `limen run FILE` builds the program as a development build (below) and runs it, with the grants, `--seed`, `--no-sandbox` and `-- ARGS` it was given; the build is kept in the build cache and run where it is, so running an unchanged program again starts at once. `limen test FILE` builds the tests the same way. Where there is no C compiler (`cc`, or the one `CC` names, is not on the PATH), `limen run` says so on stderr and hands the program to the self-hosted compiler's `eval` (below), which interprets its IR or refuses what it cannot run; with no self-hosted compiler either, and for `limen test`, it stops with an error. `--native` is the default and still accepted. `--interp`, which ran the OCaml interpreter until 0.9, is an error now, saying so.
 - `limen build FILE` compiles the program's C with optimisation (`-O3`), for the binary you ship. `limen build --dev`, `limen run` and `limen test` compile it without (`-O0`), which builds faster and runs slower; `limen test --bench` always builds optimised, so benchmarks measure the program you ship. Unoptimised code uses more stack per call, so very deep recursion reaches a task's stack limit sooner.
+- **Building for another platform.** `limen build --target NAME FILE` makes a program for another system or processor than this machine's, with that platform's `@os` and `@arch` code (section 4, Platforms):
+
+  | NAME | what it makes |
+  |---|---|
+  | `linux-arm64`, `linux-x86_64` | a static Linux program: one file, with its C library (musl) in it, that runs on any distribution and in an empty (`FROM scratch`) image |
+  | `linux-arm64-gnu`, `linux-x86_64-gnu` | a Linux program that uses the machine's glibc, 2.28 or later (Debian 10, RHEL 8) |
+  | `macos-arm64` | a macOS program for Apple silicon |
+
+  A container platform's names mean the same targets: `linux/arm64`, `linux/amd64`, `linux-amd64`. The C is compiled with [Zig](https://ziglang.org)'s C compiler, `zig cc`, which has every target's C library in it, so `zig` on the PATH (`brew install zig`) is all it needs; on a Mac, `macos-arm64` uses the Mac's own `cc`. `LIMEN_TARGET_CC` names another compiler and its flags instead (`LIMEN_TARGET_CC=aarch64-linux-gnu-gcc`). `CC` and `LIMEN_OPENSSL` are for this machine and are not used. The static targets allocate with musl's allocator, which is slower than glibc's: a program that allocates all the time (parsing and writing JSON) took about a third longer, so choose `-gnu` when that matters more than one file that runs anywhere. `--dev`, `--profile` and `--emit-c` work with a target; `LIMEN_BACKEND=native` is ignored.
+
+  A program that may use TLS links OpenSSL, and one with `foreign` blocks their libraries, and these have to be the target's. `LIMEN_TARGET_LIBS` names a directory with a directory for each target, named as in the table, that has `include` and `lib` in it; a static target needs static libraries (`libssl.a`, `libcrypto.a`) built for musl, which Alpine packages:
+
+  ```
+  for arch in arm64 amd64; do
+    dir=targets/linux-$(echo $arch | sed s/amd64/x86_64/)
+    mkdir -p $dir/include $dir/lib
+    docker run --rm --platform linux/$arch -v "$PWD/$dir:/out" alpine sh -c \
+      'apk add openssl-dev openssl-libs-static && cp -r /usr/include/openssl /out/include/ && cp /usr/lib/libssl.a /usr/lib/libcrypto.a /out/lib/'
+  done
+  export LIMEN_TARGET_LIBS=$PWD/targets
+  ```
+
+  An image for both processors is then a build for each and a Dockerfile that copies the right one, with nothing compiled in the image (`docker buildx build --platform linux/arm64,linux/amd64 .`):
+
+  ```
+  limen build --target linux-arm64 app.lmn -o app-arm64
+  limen build --target linux-amd64 app.lmn -o app-amd64
+  ```
+
+  ```
+  FROM scratch
+  ARG TARGETARCH
+  COPY app-$TARGETARCH /app
+  ENTRYPOINT ["/app"]
+  ```
+
+  A client that checks servers against the public certificate authorities needs their certificates in the image too, which `scratch` has not: `gcr.io/distroless/static` and `alpine` do. The first build for a target also builds its C library, and takes 20 to 30 seconds.
 - **Debugging.** A development build's C marks every Limen statement with `#line N "file.lmn"`, on every C line the statement becomes, and is compiled with `-g`, so lldb, gdb, the sanitizers and crash traces show Limen files and lines: `breakpoint set --file app.lmn --line 15` stops there, and a crash in C called from Limen shows the chain of Limen calls that led to it (`bt` in lldb: `wf_deep(...) at app.lmn:7`). The code the compiler adds between functions shows as `<generated>`. On macOS the debug information is collected next to the binary (`app.dSYM`, by `dsymutil`), and such a build is not taken from or put in the build cache, whose binaries' debug maps would name object files that are gone. A variable's C name is its Limen name and a number (`total_15`), in every build, so a debugger shows `total_15 = 42` rather than an anonymous slot; the compiler's own temporaries show as `t_12` and the like. `limen build --emit-c --dev` writes the marked C; an optimised build's C has no marks.
 - **Profiling.** `limen build --profile` (and `limen run --profile`) builds a program that reports where its CPU time went when it exits, to stderr: for each function, its own CPU time (not counting the functions it calls), its share, and how many times it was called, the busiest first. Every function counts its calls and marks itself as running; a timer samples the running function about every millisecond of CPU, and the CPU the process used (from `getrusage`) is shared out by the samples. A task that waits counts nothing while it waits, and a task switch keeps each task's function apart. Counting calls costs time: a function called millions of times runs slower than unprofiled (fib(36), 48 million calls: 0.42 s against 0.30 s). Time in the runtime and in C outside any Limen function shows as `(runtime and C)`.
 - **Coverage.** `limen test --coverage FILE` runs the tests native, in a development build whose statements record that they ran, and then says which lines of the program's own functions (not its tests, not the standard library, not the conversions the compiler writes) they ran: a line counts when a statement or a block's value the program wrote starts on it. It prints the share per file and the lines that did not run, as ranges (`not run: 51-53, 88`); with `--json` the result has a `coverage` list of files with `lines`, `ran` and `missed`. It cannot be combined with `--bench`. The test binary lists the places that ran on stderr at exit (a panicking test's too), one `limen-coverage: OFFSET FILE` line each, and `limen test` takes them out of what it reports; a test that crashes without exiting (a stack overflow) counts nothing. `limen build --coverage FILE --emit-c` gives the same C.
@@ -3985,15 +4092,17 @@ pub fn write[T](rows: List[T], s: shape.Of[T]) -> Result[Str, Str] {
 
 ### prop
 
-What a property test (section 12) runs. A test with `for all` calls it; a program can too.
+What a property test and a fuzz test (section 12) run. A test with `for all` calls it; a program can too.
 
 | Item | Meaning |
 | --- | --- |
 | `check[T](seed: Int, names: List[Str], s: shape.Of[T], body: fn(T)) -> Str` | runs `body` on `cases()` values of `T` made up from `seed`, growing in size, and on a failure (a panic, caught) makes the value smaller while it still fails. Returns `""`, or what failed: `property failed for xs = [0, 0] (case 24 of 100): assertion failed: 1 != 2`, where `names` name the parts of the value (`T` is nested pairs `(A, (B, C))` for several) |
+| `fuzz[T](seed: Int, names: List[Str], s: shape.Of[T], body: fn(T), seeds: List[T]) -> Str` | what a fuzz test runs: `body` on `seeds`, then as `check` does, with the message `fuzz test failed for ...`. It looks further only under `limen test --fuzz`; anywhere else it does no more than this |
 | `cases() -> Int` | how many values `check` tries: 100 |
 | `written(t: shape.Type, v: shape.Value) -> Str` | a value as Limen writes it, `Point { x: 1, y: 0 }`, `Some("a")`, `map([("k", true)])` |
+| `read(t: shape.Type, text: Str) -> Option[shape.Value]` | the value of type `t` that `text` writes as `written` does, or `None` |
 
-- A value is made from a list of choices, each a number below some bound, drawn from the seed. Making it smaller works on the choices: deleting runs of them and lowering each toward 0, keeping a change when the value it makes still fails, so the smallest failing value is found for any type with a shape.
+- A value is made from a list of choices, each a number below some bound, drawn from the seed. Making it smaller works on the choices: deleting runs of them and lowering each toward 0, keeping a change when the value it makes still fails, so the smallest failing value is found for any type with a shape. A type that holds itself (`struct Part { parts: List[Part] }`) is made a few levels deep.
 
 ### arena
 
@@ -4103,9 +4212,9 @@ A change that needs any of these waits for 2.0.
 
 The core language is close to complete; what is missing is mostly around it.
 
-- Platforms: no Windows (fibers, the poller and the sandbox are macOS and Linux only); no cross-compilation, and no WebAssembly target for programs (the compiler itself is built to WebAssembly, for the playground).
+- Platforms: no Windows (fibers, the poller and the sandbox are macOS and Linux only); `limen build --target` makes programs for Linux and for macOS on Apple silicon, not for Intel Macs, and `limen test` and `limen run` are for this machine only; no WebAssembly target for programs (the compiler itself is built to WebAssembly, for the playground).
 - Standard library: no compatibility normal forms (NFKC, NFKD) or locale-specific case rules in `unicode`; no compression or connection balancing in `grpc`.
-- Tooling: `limen test` has no fuzzing that keeps a corpus (property tests are section 12), and `limen fmt --edition` waits for a second edition to move to.
+- Tooling: `limen fmt --edition` waits for a second edition to move to.
 - Distribution: releases for macOS on Apple silicon (Homebrew) and Linux on x86-64 and arm64 (a signed apt repository, `.deb`s and tarballs).
 - Language: conversions the compiler writes only for JSON, YAML, TOML, protobuf and SQL rows; a library writes any other over a type's shape (`@derive(shape)`), with its own words on fields (`@tag`).
 - A backend other than C: `LIMEN_BACKEND=native` makes a development build's functions machine code directly, on Linux x86-64 only, without line information for a debugger. It is experimental and off by default. Release builds are C, compiled by the system's compiler.

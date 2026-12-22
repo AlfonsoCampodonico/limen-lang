@@ -9,31 +9,6 @@ use platforms
 use typecheck
 use walk
 
-// The machine the compiler runs on, from `uname -sm` ("Linux x86_64",
-// "Darwin arm64"), as `@os` and `@arch` name it. LIMEN_PLATFORM
-// ("macos/arm64") stands in for it, for tests of another platform's code.
-pub fn host(exec: Exec, env: Env) -> (Str, Str) {
-    match env.get("LIMEN_PLATFORM") {
-        Some(p) => match p.index_of("/") {
-            Some(i) => {
-                return (p.slice(0, i), p.slice(i + 1, p.len()))
-            },
-            None => {},
-        },
-        None => {},
-    }
-    match exec.run("uname", ["-sm"]) {
-        Ok(o) if o.code == 0 => {
-            let parts = o.stdout.trim().split(" ")
-            let os = if parts[0] == "Darwin" { "macos" } else { "linux" }
-            let m = if parts.len() > 1 { parts[1] } else { "" }
-            let arch = if m == "arm64" || m == "aarch64" { "arm64" } else { "x86_64" }
-            (os, arch)
-        },
-        _ => ("linux", "x86_64"),
-    }
-}
-
 pub struct Pruned {
     pub items: List[ast.Item],
     pub next_id: Int,
@@ -81,7 +56,7 @@ pub fn for_platform(items: List[ast.Item], os: Str, arch: Str, next_id: Int) -> 
                     let name = d.test ?? ""
                     tests.push(name)
                     let plat = ast.plat_text(ast.plat_of(d.plat))
-                    kept.push(IFn({ d with test: Some(name + "\t" + plat), body: ast.Block { stmts: [], tail: None, span: d.body.span }, table: None, forall: [], params: [], virtual: false, plat: None }))
+                    kept.push(IFn({ d with test: Some(name + "\t" + plat), fuzz: None, body: ast.Block { stmts: [], tail: None, span: d.body.span }, table: None, forall: [], params: [], virtual: false, plat: None }))
                 },
                 _ => {},
             }

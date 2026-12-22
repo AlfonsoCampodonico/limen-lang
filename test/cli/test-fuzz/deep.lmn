@@ -1,0 +1,14 @@
+fn deep(n: Int) -> Int {
+    if n == 0 { 0 } else { (keep_it(deep(n + 1)) + n) % 7 }
+}
+
+fn keep_it(n: Int) -> Int {
+    keep(n)
+    n
+}
+
+fuzz "stack" for all (s: Str) {
+    if s.starts_with("go") {
+        assert(deep(1) == 0)
+    }
+}

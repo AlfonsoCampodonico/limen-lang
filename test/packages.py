@@ -614,7 +614,7 @@ for name, caps, why in [("http", ["net", "listen", "clock"], "server time limits
                         ("otlp", ["net", "clock", "stdout", "stderr", "fs"], "exporters, times, logs.logger")]:
     got = deps.get(name, {}).get("caps", [])
     ok("std-manifest-" + name, got == caps, "%s: %s, want %s (%s)" % (name, got, caps, why))
-ok("std-manifest-trust", manifest.get("trust", {}).get("foreign") == ["sql", "crypto", "protobuf", "http", "http2", "metrics", "arena"], repr(manifest.get("trust")))
+ok("std-manifest-trust", manifest.get("trust", {}).get("foreign") == ["sql", "crypto", "protobuf", "http", "http2", "metrics", "prop", "arena"], repr(manifest.get("trust")))
 with_caps = {"http", "sql", "time", "log", "path", "uuid", "postgres", "redis", "stream", "websocket", "crypto", "kube", "http2", "grpc", "metrics", "trace", "otlp"}
 ok("std-manifest-pure", all(n in with_caps or not d.get("caps") for n, d in deps.items()), "the others are pure")
 # the real standard library checks against it, with no limen.toml of the program's
