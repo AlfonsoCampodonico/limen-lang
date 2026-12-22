@@ -62,6 +62,9 @@ say("flood", await app.flood(net, rand, `${url}/flood`, 40));
 say("left alive", wasm.limen_live() - alive);
 const own = await load(undefined, { webSocket: (u, protocols) => { throw new Error(`asked for ${u} ${JSON.stringify(protocols)}`); } });
 say("the page's own", await own.listen(own.root.net, own.root.rand, url, () => {}));
+// some versions of Node say `error` alone when there is no connection
+const mute = await load(undefined, { webSocket: () => { const s = { close() {} }; setTimeout(() => s.onerror({}), 5); return s; } });
+say("an error alone", await mute.listen(mute.root.net, mute.root.rand, url, () => {}));
 server.close();
 server.closeAllConnections();
 process.exit(0);

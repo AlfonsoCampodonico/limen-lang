@@ -380,7 +380,15 @@ class Connection {
       this.messages.push(typeof data === "string" ? frame(1, encoder.encode(data)) : frame(2, new Uint8Array(data)));
       this.ready();
     };
+    // Some versions of Node say `error` and no `close` when there is no connection.
+    s.onerror = () => {
+      if (this.open || this.ended) return;
+      this.fail(refuse(`no WebSocket at ${url}`));
+      this.ended = true;
+      this.ready();
+    };
     s.onclose = ({ code, reason }) => {
+      if (this.ended) return;
       if (!this.open) this.fail(refuse(`no WebSocket at ${url}`));   // a page is not told why
       else if (code === 1005) this.messages.push(frame(8, new Uint8Array(0)));
       else if (code !== 1006) this.messages.push(frame(8, joined(Uint8Array.of(code >> 8, code & 255), encoder.encode(reason))));
