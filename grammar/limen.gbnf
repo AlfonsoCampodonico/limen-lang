@@ -268,7 +268,8 @@ interp  ::= "{" ws expr ws (":" fspec)? "}"
 # a format spec, `[[fill]align][+][0][width][,|_][.precision][kind]`:
 # `{total:.2}`, `{n:>8}`, `{id:08x}`, `{t:*^9}`, `{x:.3e}`; a width or a
 # precision may be code in braces, `{name:<{w}}`
-fspec   ::= ([^{}\n]? [<>^])? "+"? "0"? ([0-9]* | fcode) [,_]? ("." ([0-9]+ | fcode))? [xXobeE%]?
+fspec   ::= ([^{}\n]? [<>^])? "+"? "0"? ([0-9]* | fcode) ([,_]? fprec? [xXob%]? | fprec? [eE])
+fprec   ::= "." ([0-9]+ | fcode)
 fcode   ::= "{" ws expr ws "}"
 # a tagged string, a name right before a string: `sql"SELECT * FROM t WHERE id = {id}"`
 tagged  ::= ident string
