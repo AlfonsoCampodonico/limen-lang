@@ -62,7 +62,7 @@ pub fn run(c: typecheck.Checked, files: List[diag.Source], decls: List[ast.FnDec
     if decls.is_empty() {
         return made
     }
-    let (prog, ro, uses) = lower.lower_unit(c.prelude, c.items, c.cx, c.state, false, true, false, None, Some(decls.map(|d| d.name)))
+    let (prog, ro, uses) = lower.lower_unit(lower.declare(c.prelude, c.items, c.cx, c.state, true, false), false, None, Some(decls.map(|d| d.name)))
     let prog = own.program(pure.cse(prog, false), false)
     let results = eval.constants(prog, ro, files, decls.map(|d| lower.c_name(d.name)))
     for (d, r) in decls.zip(results) {

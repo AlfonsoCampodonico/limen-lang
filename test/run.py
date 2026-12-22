@@ -51,7 +51,8 @@ directory (test/), for the repository's own test data.
 `out`, `exits` and `panics` are also run through `limen eval`, unless it
 refuses the program (tasks, C calls, capabilities the playground lacks).
 Natively, the leak check runs (LIMEN_LEAKCHECK=1) and must find nothing
-alive; --asan builds with AddressSanitizer and UBSan, as CI does.
+alive; --asan builds with AddressSanitizer and UBSan, as CI does, and --dev
+makes development builds in place of release ones.
 
 --target NAME builds the `out`, `exits`, `panics` and `same` programs for
 another platform (`limen build --target NAME`), and --runner CMD runs them
@@ -59,7 +60,7 @@ another platform (`limen build --target NAME`), and --runner CMD runs them
 foreign library are left out, and with no LIMEN_TARGET_LIBS those that may
 use TLS.
 
-  python3 test/run.py [--limen PATH] [--asan] [--tsan] [--target NAME [--runner CMD]] [--shard K/N] [-j N] [PREFIX...]
+  python3 test/run.py [--limen PATH] [--asan] [--tsan] [--dev] [--target NAME [--runner CMD]] [--shard K/N] [-j N] [PREFIX...]
 
 test/run was exported from the OCaml compiler's suite, which is gone: a
 new case is a new directory, written by hand like test/cli's.
@@ -170,7 +171,7 @@ class Runner:
         exe = os.path.join(self.tmp, "%s.%s" % (os.path.basename(case), tag))
         # a build from a cold cache, sanitized, beside other cases, can
         # take longer than a program may run
-        code, out, err = self.sh([self.limen, "build", want["file"], "-o", exe] + self.target, case, env, timeout=3 * TIMEOUT)
+        code, out, err = self.sh([self.limen, "build"] + (["--dev"] if self.opts.dev else []) + [want["file"], "-o", exe] + self.target, case, env, timeout=3 * TIMEOUT)
         if code != 0:
             return None, "build failed (exit %d): %s%s" % (code, out[:400], err[:800])
         return exe, None
@@ -533,6 +534,7 @@ def main():
     ap.add_argument("--tsan", action="store_true", help="also run the ThreadSanitizer cases")
     ap.add_argument("--target", help="build the programs for this platform (limen build --target)")
     ap.add_argument("--runner", help="with --target: the command that runs a program built for it")
+    ap.add_argument("--dev", action="store_true", help="build with --dev, as `limen run` and `limen test` do")
     ap.add_argument("--no-eval", action="store_true", help="skip limen eval")
     ap.add_argument("--shard", help="K/N: only every Nth case, from the Kth (CI splits a run across machines)")
     ap.add_argument("-j", type=int, default=os.cpu_count() or 4)

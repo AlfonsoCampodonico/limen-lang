@@ -212,7 +212,8 @@ fn compiler_id(self: Builder) -> Str {
     let name = self.setting.cc()
     let candidates = if name.contains("/") { [name] } else { self.setting.var("PATH").split(":").filter(|d| d != "").map(|d| paths.concat(d, name)) }
     let mut dev = self.setting.var("DEVELOPER_DIR")
-    if dev == "" {
+    // (no /var/db, no Xcode: on Linux nothing is started to find that out)
+    if dev == "" && self.fs.is_dir(self.setting.in_fs("/var/db")) {
         dev = match self.exec.run("readlink", ["/var/db/xcode_select_link"]) {
             Ok(r) if r.code == 0 => r.stdout.trim(),
             _ => "",
@@ -1609,6 +1610,21 @@ fn unit_got(self: Builder, made: UnitC, entry: Str, split: Bool, decls: Str, ctx
     Some(Got { objs, texts, blobs, tls: t, entry, line, calls: made.calls, requests: if split { [] } else { made.requests }, thunks: made.thunk_names, thunk_c: made.thunks })
 }
 
+// Put the objects the debug backend made for `g` in the cache.
+fn keep_blobs(self: Builder, g: Got, dir: Str, tmp: Str) -> Bool {
+    let (n, fs) = (self.setting, self.fs)
+    for (o, key) in g.blobs {
+        let at = paths.concat(dir, key)
+        if fs.exists(n.in_fs(at)) {
+            // used now, as unit_entry touches what it finds
+            let _ = fs.touch(n.in_fs(at))
+        } else if !self.publish_text(at, o, tmp) {
+            return false
+        }
+    }
+    true
+}
+
 // The objects of a build made of `units`, the runtime's first, each from
 // the cache or made from the C `make` gives for it, with its roots for a
 // library's unit (None: this program can't be built this way), and the
@@ -1669,9 +1685,17 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
                 }
                 done_roots[name] = roots ?? []
             }
-            let texts = par.map(missing, |m| make(m.0, m.1))
+            // the object the debug backend made goes into the cache here too,
+            // so hashing and writing it happens on every core
+            let gots = par.tasks(missing, |m| match make(m.0, m.1) {
+                Some(u) => match self.unit_got(u, m.2, false, decls, ctx, dir) {
+                    Some(g) if self.keep_blobs(g, dir, tmp) => Some(g),
+                    _ => None,
+                },
+                None => None,
+            })
             for (k, m) in missing.with_index() {
-                let g = self.unit_got(texts[k]?, m.2, false, decls, ctx, dir)?
+                let g = gots[k]?
                 done[m.0] = g
             }
             for name in round.map(|r| r.0) {
@@ -1805,15 +1829,6 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
             tls = true
         }
         objs = objs + g.objs
-        for (o, key) in g.blobs {
-            let at = paths.concat(dir, key)
-            if fs.exists(n.in_fs(at)) {
-                // used now, as unit_entry touches what it finds
-                let _ = fs.touch(n.in_fs(at))
-            } else if !self.publish_text(at, o, tmp) {
-                return None
-            }
-        }
         for (text, key) in g.texts {
             let at = paths.concat(dir, key)
             if fs.exists(n.in_fs(at)) {
@@ -1865,15 +1880,9 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
     }
     // the entries after their objects, each whole: a build that reads one
     // finds every object it names
-    for g in plan {
-        if g.entry != "" && (!g.texts.is_empty() || !g.blobs.is_empty()) && !self.publish_text(g.entry, g.line, tmp) {
-            return None
-        }
-    }
-    for (t, line) in indexed {
-        if !self.publish_text(thunk_entry(udir, t), line, tmp) {
-            return None
-        }
+    let entries = plan.filter(|g| g.entry != "" && (!g.texts.is_empty() || !g.blobs.is_empty())).map(|g| (g.entry, g.line)) + indexed.map(|x| (thunk_entry(udir, x.0), x.1))
+    if !par.map(entries, |e| self.publish_text(e.0, e.1, tmp)).all(|ok| ok) {
+        return None
     }
     let most = if 2 * objs.len() > 1000 { 2 * objs.len() } else { 1000 }
     n.prune_by(fs, dir, |x| x.ends_with(".o") && x.index_of(".") == Some(x.len() - 2), most)
