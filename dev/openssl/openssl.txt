@@ -1,0 +1,14 @@
+# The OpenSSL `limen build --target` links into programs that use TLS: which
+# source, and the archive of each target's static libraries built from it
+# (dev/openssl/build.sh), an asset of this repository's release
+# openssl-VERSION-BUILD. A target's line is its archive's sha256. The
+# compiler embeds this file (selfhost/target.lmn).
+version=3.5.10
+build=1
+zig=0.17.1
+source=809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
+linux-arm64=7c0521a5953089bb09bc1bb0af30784c29b08366d893fff5dfe4adff53ccba43
+linux-x86_64=778572d64e072fecd8966f39ea8dd73e61314fcfc699b5e91f50116c23349ce3
+linux-arm64-gnu=ad774221ff1ab2e7f3cdaabe045830c70698c8e497d92d89ae011d2e152954ed
+linux-x86_64-gnu=663a858f8ea390b6af5996d8d90b5ab9be59c76b89c22463df5c476fbabc365a
+macos-arm64=eced829d36cd0d5198a540fb043b7d74b513bf95587b7914e1972a1ff2d8fdb4
