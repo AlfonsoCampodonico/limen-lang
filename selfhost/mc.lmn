@@ -64,7 +64,12 @@ struct Mc {
     lits: Map[Str, Int],
     // the function being written
     slots: Map[Int, Loc],
+    // the bytes of the frame in use, the most that were, and those that stay
+    // in use after the statement being written: its other slots are taken
+    // again by the next
     used: Int,
+    peak: Int,
+    kept: Int,
     loops: List[LoopAt],
     rets: List[Int],
     sret: Int,
@@ -73,7 +78,12 @@ struct Mc {
     // drops), those written, and whether a type has glue at all
     glue: Map[Str, (types.Ty, Int)],
     glue_done: Map[Str, Bool],
-    glue_able: Map[Str, Bool],
+    // the captures of the unit's closures, by function; the functions that
+    // drop and share a closure's captures (name -> captures, glue kind)
+    captures: Map[Str, List[types.Ty]],
+    env_glue: Map[Str, (List[types.Ty], Int)],
+    // the runtime's descriptions of element types and maps (WElem, WPair)
+    elems: Map[Str, Int],
     // the function's owned locals: each one's flag (does it still own its
     // value?) by variable id, in a slot of its own, and the variables in
     // the order their flags were made. Normal code clears a flag before
@@ -157,7 +167,7 @@ fn simd_vars(ss: List[ir.Stmt]) -> Bool {
 }
 
 fn native_ok(f: ir.Fn) -> Bool {
-    !f.is_closure && f.captures.is_empty() && !has_simd(f.ret) && !f.params.any(|v| has_simd(v.ty)) && !needs_c(f.body) && !simd_vars(f.body)
+    !has_simd(f.ret) && !f.captures.any(|v| has_simd(v.ty)) && !f.params.any(|v| has_simd(v.ty)) && !needs_c(f.body) && !simd_vars(f.body)
 }
 
 // ---------- the unit ----------
@@ -165,9 +175,11 @@ fn native_ok(f: ir.Fn) -> Bool {
 // The machine code of `fns`, the functions of one unit (or a whole
 // program), with the thunks and fallbacks cgen writes beside it. `exported`
 // names the functions other units call, which get global symbols.
+// With `every` and `of`, only one function in so many, from the `every`th
+// on: a unit written on several cores.
 // `tag` goes on the thunks' names: the same thunk text may make different
 // C in another program (its types, its `dyn` tables).
-pub fn unit(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], fns: List[ir.Fn], exported: Map[Str, Bool], tag: Str, machine: Str) -> Unit {
+pub fn unit(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], fns: List[ir.Fn], exported: Map[Str, Bool], tag: Str, machine: Str, every: Int = 0, of: Int = 1) -> Unit {
     let mut m = Mc {
         tag,
         ro,
@@ -181,13 +193,17 @@ pub fn unit(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], fns
         lits: map(),
         slots: map(),
         used: 0,
+        peak: 0,
+        kept: 0,
         loops: [],
         rets: [],
         sret: 0,
         fret: TUnit,
         glue: map(),
         glue_done: map(),
-        glue_able: map(),
+        captures: map(),
+        env_glue: map(),
+        elems: map(),
         flag_at: map(),
         flagged: [],
         rows: [],
@@ -197,6 +213,14 @@ pub fn unit(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], fns
     }
     let mut natives: List[ir.Fn] = []
     for f in fns {
+        if !f.captures.is_empty() {
+            m.captures[f.fname] = f.captures.map(|v| v.ty)
+        }
+    }
+    for (k, f) in fns.with_index() {
+        if k % of != every {
+            continue
+        }
         if native_ok(f) {
             // global even when no other unit calls it: the C beside it may
             m.function(f, true)
@@ -217,14 +241,22 @@ fn slot(mut self: Mc, t: types.Ty) -> Int {
     // can always be stored into it
     let size = round(s.size, 8)
     self.used = round(self.used + size, s.align.max(8))
+    self.peak = self.peak.max(self.used)
     -self.used
+}
+
+// A slot for the rest of the function: a variable's, or its flag's.
+fn lasting(mut self: Mc, t: types.Ty) -> Int {
+    let at = self.slot(t)
+    self.kept = self.used
+    at
 }
 
 fn bind_var(mut self: Mc, v: ir.Var) -> Loc {
     match self.slots.get(v.id) {
         Some(l) => l,
         None => {
-            let off = if v.by_ref { self.slot(TInt) } else { self.slot(v.ty) }
+            let off = if v.by_ref { self.lasting(TInt) } else { self.lasting(v.ty) }
             let l = Loc { off, by_ref: v.by_ref }
             self.slots[v.id] = l
             if self.ro.lines {
@@ -251,6 +283,11 @@ fn place_of(mut self: Mc, v: ir.Var, scratch: Int) -> (Int, Int) {
 // own size) from one place to another through rax.
 fn copy(mut self: Mc, db: Int, doff: Int, sb: Int, soff: Int, size: Int) {
     let mut at = 0
+    if size >= 64 {
+        // clobbers rdi, rsi and rcx too
+        at = size / 8 * 8
+        asm.copy_words(mut self.o, db, doff, sb, soff, size / 8)
+    }
     while at < size {
         let left = size - at
         let n = if left >= 8 { 8 } else if left >= 4 { 4 } else if left >= 2 { 2 } else { 1 }
@@ -342,19 +379,11 @@ fn atom_to(mut self: Mc, a: ir.Atom, t: types.Ty, base: Int, off: Int) {
         VDup(v) => if layout_scalar(v.ty) {
             let (sb, so) = self.place_of(v, r11())
             self.copy(base, off, sb, so, size)
-        } else if self.glue_ok(v.ty) {
+        } else {
             let (sb, so) = self.place_of(v, r11())
             self.copy(base, off, sb, so, size)
             asm.lea(mut self.o, rdi(), base, off)
-            self.glue_call(v.ty, false)
-        } else {
-            // a thunk makes the new reference: t's dup
-            let p = param(1, v.ty, false)
-            let f = ir.Fn { fname: "", params: [p], captures: [], is_closure: false, borrowed: [1], views: [], ret: v.ty, body: [Let(result_var(2, v.ty), Use(VDup(p))), Return(V(result_var(2, v.ty)))] }
-            let name = self.thunk_named(f)
-            let tmp = self.slot(t)
-            self.call(name, [Val(V(v), v.ty)], v.ty, rbp(), tmp)
-            self.copy(base, off, rbp(), tmp, size)
+            self.glue_call(v.ty, 0)
         },
         AInt(n) => {
             asm.mov_imm(mut self.o, rax(), n)
@@ -390,22 +419,53 @@ fn layout_scalar(t: types.Ty) -> Bool {
 
 // ---------- calls ----------
 
-// An argument: a value of a type, a place (its variable's address), or a
-// place a panic reports.
+// An argument of a call.
 enum Arg {
+    // a value of a type
     Val(ir.Atom, types.Ty),
+    // a variable's address
     Addr(ir.Var),
+    // the address of a place inside one, made its own on the way
+    Path(ir.Var, List[ir.Step]),
+    // a place a panic reports
     Where(ast.Span),
+    // the word in a slot of the frame, and a slot's address
+    Word(Int),
+    At(Int),
+    // the address of a symbol of this object
+    Data(Int),
 }
 
 // Call the C function `name` with `args`, its result of type `rt` stored
-// at db + doff.
+// at db + doff. No name: the function of the closure that is the first
+// argument.
 fn call(mut self: Mc, name: Str, args: List[Arg], rt: types.Ty, db: Int, doff: Int) {
     // each argument in a slot of its own first, then into the registers or
     // the stack, as the machine's C passes it
     let mut placed: List[(Int, types.Ty)] = []
+    // the values before the places, so that a value that names a place is
+    // retained before the place is made unique
+    let mut paths: List[(Int, ir.Var, List[ir.Step])] = []
     for a in args {
         match a {
+            Path(v, steps) => {
+                let s = self.slot(TInt)
+                paths.push((s, v, steps))
+                placed.push((s, TInt))
+            },
+            Word(s) => placed.push((s, TInt)),
+            At(at) => {
+                let s = self.slot(TInt)
+                asm.lea(mut self.o, rax(), rbp(), at)
+                asm.store(mut self.o, rbp(), s, rax())
+                placed.push((s, TInt))
+            },
+            Data(i) => {
+                let s = self.slot(TInt)
+                self.address(rax(), i)
+                asm.store(mut self.o, rbp(), s, rax())
+                placed.push((s, TInt))
+            },
             Val(x, t) => {
                 let s = self.slot(t)
                 self.atom_to(x, t, rbp(), s)
@@ -431,11 +491,28 @@ fn call(mut self: Mc, name: Str, args: List[Arg], rt: types.Ty, db: Int, doff: I
             },
         }
     }
+    for (s, v, steps) in paths {
+        self.addr_of(v)
+        let _ = self.walk(v.ty, steps, true)
+        asm.store(mut self.o, rbp(), s, r11())
+    }
     if self.o.arm {
         self.call_arm(name, placed, rt, db, doff)
     } else {
         self.call_x64(name, placed, rt, db, doff)
     }
+}
+
+// The call itself, with everything in its place.
+fn call_target(mut self: Mc, name: Str, placed: List[(Int, types.Ty)]) {
+    if name != "" {
+        let i = obj.sym(mut self.o, name)
+        asm.call(mut self.o, i)
+        return
+    }
+    asm.load(mut self.o, r11(), rbp(), placed[0].0)
+    asm.load(mut self.o, r11(), r11(), 8)
+    asm.call_reg(mut self.o, r11())
 }
 
 // System V AMD64.
@@ -514,11 +591,11 @@ fn call_x64(mut self: Mc, name: Str, placed: List[(Int, types.Ty)], rt: types.Ty
         // the result's address: a slot of our own, copied after
         let tmp = self.slot(rt)
         asm.lea(mut self.o, rdi(), rbp(), tmp)
-        self.emit_call(name)
+        self.call_target(name, placed)
         let n_ = self.size_of(rt)
         self.copy(db, doff, rbp(), tmp, n_)
     } else {
-        self.emit_call(name)
+        self.call_target(name, placed)
         if area > 0 {
             asm.add_imm(mut self.o, rsp(), area)
         }
@@ -599,17 +676,16 @@ fn call_arm(mut self: Mc, name: Str, placed: List[(Int, types.Ty)], rt: types.Ty
         self.to_regs(s, t, c, k)
     }
     let rclass = self.lay.arm_class(rt)
-    let i = obj.sym(mut self.o, name)
     match rclass {
         ByAddress => {
             let tmp = self.slot(rt)
             asm.lea(mut self.o, asm.result_place(), rbp(), tmp)
-            asm.call(mut self.o, i)
+            self.call_target(name, placed)
             let n = self.size_of(rt)
             self.copy(db, doff, rbp(), tmp, n)
         },
         _ => {
-            asm.call(mut self.o, i)
+            self.call_target(name, placed)
             self.from_regs(rt, rclass, 0, db, doff)
         },
     }
@@ -1139,17 +1215,9 @@ fn drop_var(mut self: Mc, v: ir.Var) {
     if layout_scalar(v.ty) {
         return
     }
-    if self.glue_ok(v.ty) {
-        let (b, o) = self.place_of(v, r11())
-        asm.lea(mut self.o, rdi(), b, o)
-        self.glue_call(v.ty, true)
-        return
-    }
-    let p = param(1, v.ty, false)
-    let f = ir.Fn { fname: "", params: [p], captures: [], is_closure: false, borrowed: [], views: [], ret: TUnit, body: [Drop(p), Return(AUnit)] }
-    let name = self.thunk_named(f)
-    let tmp = self.slot(TUnit)
-    self.call(name, [Val(V(v), v.ty)], TUnit, rbp(), tmp)
+    let (b, o) = self.place_of(v, r11())
+    asm.lea(mut self.o, rdi(), b, o)
+    self.glue_call(v.ty, 1)
 }
 
 // The cancellation checkpoint (W_CHECK): when w_stopping is not 0, call
@@ -1166,7 +1234,9 @@ fn checkpoint(mut self: Mc) {
 
 fn stmts(mut self: Mc, ss: List[ir.Stmt]) {
     for s in ss {
+        self.kept = self.used
         self.stmt(s)
+        self.used = self.kept
     }
 }
 
@@ -1195,7 +1265,7 @@ fn stmt(mut self: Mc, s: ir.Stmt) {
         },
         Mutate(v, steps, m) => {
             self.release_moved(ir.mut_atoms(m))
-            if self.native_push(v, steps, m) {
+            if self.mutate(v, steps, m) {
                 return
             }
             let mut th = new_th()
@@ -1209,6 +1279,7 @@ fn stmt(mut self: Mc, s: ir.Stmt) {
         },
         If(c, a, b) => {
             self.load_atom(c, rax())
+            self.used = self.kept
             asm.test(mut self.o, rax())
             let to_else = asm.jcc(mut self.o, x64.cc_e())
             self.stmts(a)
@@ -1435,14 +1506,20 @@ fn params_arm(mut self: Mc, f: ir.Fn) {
 fn function(mut self: Mc, f: ir.Fn, global: Bool) {
     self.slots = map()
     self.used = 0
+    self.peak = 0
+    self.kept = 0
     self.loops = []
     self.flag_at = map()
     self.flagged = []
     self.rows = []
     self.named = []
     self.fret = f.ret
+    // a closure's function takes the closure first
+    let me = ir.Var { id: -1, name: "$self", ty: TInt, by_ref: false }
+    let f = if f.is_closure { { f with params: [me] + f.params } } else { f }
     let start = self.o.text.len()
     let frame = asm.prologue(mut self.o)
+    self.place_flags(f.params + f.captures, f.body)
     if self.o.arm {
         self.params_arm(f)
     } else {
@@ -1453,7 +1530,21 @@ fn function(mut self: Mc, f: ir.Fn, global: Bool) {
     // set (`mut` ones, and those it only borrows, the caller owns)
     let to_init = asm.jmp(mut self.o)
     let resume = self.o.text.len()
-    for v in f.params {
+    if !f.captures.is_empty() {
+        // the captures, each with a reference of its own unless borrowed
+        let (offs, _) = self.lay.env(f.captures.map(|v| v.ty))
+        for (i, v) in f.captures.with_index() {
+            let l = self.bind_var(v)
+            let n = self.size_of(v.ty)
+            let at = self.slots[me.id].off
+            asm.load(mut self.o, r11(), rbp(), at)
+            self.copy(rbp(), l.off, r11(), offs[i], n)
+            if !f.borrowed.contains(v.id) {
+                self.dup_at(v.ty, rbp(), l.off)
+            }
+        }
+    }
+    for v in f.params + f.captures {
         self.set_owned(v, !f.borrowed.contains(v.id))
     }
     self.checkpoint()
@@ -1477,7 +1568,7 @@ fn function(mut self: Mc, f: ir.Fn, global: Bool) {
     // the frame's size, now known, into the prologue's `sub rsp` (and the
     // landing pad's)
     for at in frame_at {
-        asm.patch_frame(mut self.o, at, round(self.used, 16))
+        asm.patch_frame(mut self.o, at, round(self.peak, 16))
     }
     let _ = obj.define(mut self.o, f.fname, obj.text(), start, self.o.text.len() - start, global, true)
     self.o.codes.push(obj.Code { start, len: self.o.text.len() - start, lsda })
@@ -1681,15 +1772,34 @@ fn owns(v: ir.Var) -> Bool {
     }
 }
 
+// The flags of the owned variables among `vs` and of those the statements
+// declare. They get their slots before anything else does: a flag is read
+// by the landing pad from the function's start on, so its slot can't be
+// one that held a statement's temporary first.
+fn place_flags(mut self: Mc, vs: List[ir.Var], ss: List[ir.Stmt]) {
+    for v in vs {
+        if owns(v) && !self.flag_at.contains(v.id) {
+            self.flag_at[v.id] = self.lasting(TBool)
+            self.flagged.push(v)
+        }
+    }
+    for s in ss {
+        match s {
+            Let(v, _) | Init(v, _) | Set(v, _, _) | Decl(v) => self.place_flags([v], []),
+            If(_, a, b) => {
+                self.place_flags([], a)
+                self.place_flags([], b)
+            },
+            Loop(b) => self.place_flags([], b),
+            _ => {},
+        }
+    }
+}
+
 fn set_flag(mut self: Mc, v: ir.Var, on: Bool) {
     let at = match self.flag_at.get(v.id) {
         Some(at) => at,
-        None => {
-            let at = self.slot(TBool)
-            self.flag_at[v.id] = at
-            self.flagged.push(v)
-            at
-        },
+        None => panic("no flag for {v.name}_{v.id}"),
     }
     asm.mov_imm(mut self.o, rax(), if on { 1 } else { 0 })
     asm.store_n(mut self.o, rbp(), at, rax(), 1)
@@ -1776,11 +1886,11 @@ fn uleb(mut b: Bytes, x: Int) {
 // ---------- drop and dup glue ----------
 
 // The runtime function that frees a counted object of type `t` when its
-// count runs out, or "" when `t` is not a pointer to one. Every counted
-// object starts with its count.
+// count runs out, or "" when `t` is not a pointer to one freed so. Every
+// counted object starts with its count.
 fn rc_free(mut self: Mc, t: types.Ty) -> Str {
     match t {
-        TStr | TBytes => "w_free",
+        TStr | TBytes | TAtomic => "w_free",
         TList(_) | TMap(..) => "w_release",
         TNamed(..) => {
             let b = self.lay.is_boxed(t)
@@ -1790,64 +1900,43 @@ fn rc_free(mut self: Mc, t: types.Ty) -> Str {
     }
 }
 
-// Whether the backend writes `t`'s drop and dup itself: scalars, counted
-// pointers, and structs, enums and short arrays of those.
-fn glue_ok(mut self: Mc, t: types.Ty) -> Bool {
-    if layout_scalar(t) {
-        return true
+// The runtime function that drops a value of type `t`, a pointer to a
+// counted object it frees in its own way, or "".
+fn rc_drop(t: types.Ty) -> Str {
+    match t {
+        TFn(..) => "Clo_drop",
+        TCap(_) => "Cap_drop",
+        TDyn(..) => "Dyn_drop",
+        TChan(_) => "Chan_drop",
+        TGroup(_) => "Group_drop",
+        TShared(_) => "Shared_drop",
+        _ => "",
     }
-    let f = self.rc_free(t)
-    if f != "" {
-        return true
-    }
-    let k = lower.show(t)
-    match self.glue_able.get(k) {
-        Some(b) => {
-            return b
-        },
-        None => {},
-    }
-    let ok = match t {
-        TNamed(..) => {
-            let e = self.lay.is_enum(t)
-            let mut tys: List[types.Ty] = []
-            if e {
-                for v in lower.variants(self.ro, t) {
-                    tys = tys + v.1
-                }
-            } else {
-                tys = lower.field_types(self.ro, t).map(|x| x.1)
-            }
-            let mut all = true
-            for u in tys {
-                if !self.glue_ok(u) {
-                    all = false
-                }
-            }
-            all
-        },
-        TArray(e, TLen(n)) if n <= 8 => self.glue_ok(e),
-        _ => false,
-    }
-    self.glue_able[k] = ok
-    ok
 }
 
-// Call the drop (or dup) glue of `t` on the value whose address is in
-// rdi; the glue is written with the unit's other code.
-fn glue_call(mut self: Mc, t: types.Ty, drop: Bool) {
-    let name = self.glue_name(t, if drop { 1 } else { 0 })
+// Call the glue of `t` of a kind (glue_name) on the value whose address
+// is in rdi; the glue is written with the unit's other code.
+fn glue_call(mut self: Mc, t: types.Ty, kind: Int) {
+    let name = self.glue_name(t, kind)
     self.emit_call(name)
 }
 
-// The name of a glue helper of `t`: its dup (kind 0), its drop (1), or,
-// for a list type, the function that drops its items when a panic
-// abandons it (2).
+// The name of a glue helper of `t`: 0 its dup, 1 its drop, 2 the function
+// that drops what its object holds (w_set_kids), 3 a list's push, 4 a
+// list's copy, 5 its share, 6 the function that shares what its object
+// holds.
 fn glue_name(mut self: Mc, t: types.Ty, kind: Int) -> Str {
-    let name = "mcg_" + ["u", "d", "k", "p", "c"][kind] + hash.md5_hex(lower.show(t).to_bytes()).slice(0, 16)
+    let name = "mcg_" + ["u", "d", "k", "p", "c", "s", "h"][kind] + hash.md5_hex(lower.show(t).to_bytes()).slice(0, 16)
     if !self.glue.contains(name) {
         self.glue[name] = (t, kind)
     }
+    name
+}
+
+// The same for the captures of closure function `f`.
+fn env_glue_name(mut self: Mc, f: Str, tys: List[types.Ty], kind: Int) -> Str {
+    let name = "mce_" + ["u", "d"][kind.min(1)] + (if kind == 5 { "s" } else { "" }) + f
+    self.env_glue[name] = (tys, kind)
     name
 }
 
@@ -1898,6 +1987,14 @@ fn rc_dec(mut self: Mc, free: Str) {
 // Every glue helper asked for, each a local function taking the value's
 // address in rdi; writing one may ask for more.
 fn write_glue(mut self: Mc) {
+    for n in self.env_glue.keys().sort() {
+        let (tys, kind) = self.env_glue[n]
+        let start = self.begin_fn(16)
+        asm.store(mut self.o, rbp(), -8, rdi())
+        let (offs, _) = self.lay.env(tys)
+        self.glue_parts(offs.zip(tys).map(|x| layout.Field { offset: x.0, ty: x.1 }), kind)
+        self.end_fn(n, start)
+    }
     while true {
         let mut todo: List[Str] = []
         for n in self.glue.keys().sort() {
@@ -1917,79 +2014,148 @@ fn write_glue(mut self: Mc) {
                 self.push_fn(n, t)
             } else if kind == 4 {
                 self.copy_fn(n, t)
+            } else if kind == 6 {
+                self.share_kids_fn(n, t)
             } else {
-                self.glue_fn(n, t, kind == 1)
+                self.glue_fn(n, t, kind)
             }
         }
     }
 }
 
-fn glue_fn(mut self: Mc, name: Str, t: types.Ty, drop: Bool) {
+// The glue of a kind on each of the parts `fs` of what [rbp - 8] points
+// to.
+fn glue_parts(mut self: Mc, fs: List[layout.Field], kind: Int) {
+    for f in fs {
+        if !layout_scalar(f.ty) {
+            asm.load(mut self.o, rax(), rbp(), -8)
+            asm.lea(mut self.o, rdi(), rax(), f.offset)
+            self.glue_call(f.ty, kind)
+        }
+    }
+}
+
+// The same on the payload of the enum (its body, if boxed) there.
+fn glue_payload(mut self: Mc, t: types.Ty, kind: Int) {
+    let toff = self.lay.tag_offset(t)
+    let mut ends: List[Int] = []
+    for (k, _) in lower.variants(self.ro, t).with_index() {
+        let fs = self.lay.payload(t, k).filter(|f| !layout_scalar(f.ty))
+        if fs.is_empty() {
+            continue
+        }
+        asm.load(mut self.o, rax(), rbp(), -8)
+        asm.load_n(mut self.o, rax(), rax(), toff, 4, true)
+        asm.cmp_imm(mut self.o, rax(), k)
+        let next = asm.jcc(mut self.o, x64.cc_ne())
+        self.glue_parts(fs, kind)
+        ends.push(asm.jmp(mut self.o))
+        asm.bind(mut self.o, next, self.o.text.len())
+    }
+    let end = self.o.text.len()
+    for at in ends {
+        asm.bind(mut self.o, at, end)
+    }
+}
+
+// Dup (0), drop (1) or share (5): the value's address in rdi.
+fn glue_fn(mut self: Mc, name: Str, t: types.Ty, kind: Int) {
     let start = self.begin_fn(16)
     let free = self.rc_free(t)
-    if free != "" {
+    let own = rc_drop(t)
+    if free != "" || own != "" {
         asm.load(mut self.o, rdi(), rdi(), 0)
-        if drop {
-            self.rc_dec(free)
-        } else {
+        if kind == 0 {
             self.rc_inc()
+        } else if kind == 1 {
+            if own != "" {
+                self.emit_call(own)
+            } else {
+                self.rc_dec(free)
+            }
+        } else {
+            match t {
+                TFn(..) => self.emit_call("Clo_share"),
+                TDyn(..) => self.emit_call("Dyn_share"),
+                TGroup(_) => {},
+                TList(_) | TMap(..) | TNamed(..) => {
+                    let kids = self.glue_name(t, 6)
+                    let ks = obj.sym(mut self.o, kids)
+                    self.address(x64.rsi(), ks)
+                    self.emit_call("w_share_deep")
+                },
+                _ => self.emit_call("w_share_one"),
+            }
         }
     } else {
         // the value's address, kept across the calls
         asm.store(mut self.o, rbp(), -8, rdi())
         let is_enum = self.lay.is_enum(t)
         if is_enum {
-            let mut ends: List[Int] = []
-            for (k, v) in lower.variants(self.ro, t).with_index() {
-                let fs = self.lay.payload(t, k).filter(|f| !layout_scalar(f.ty))
-                if fs.is_empty() {
-                    continue
-                }
-                asm.load(mut self.o, rax(), rbp(), -8)
-                asm.load_n(mut self.o, rax(), rax(), 0, 4, true)
-                asm.cmp_imm(mut self.o, rax(), k)
-                let next = asm.jcc(mut self.o, x64.cc_ne())
-                for f in fs {
-                    asm.load(mut self.o, rax(), rbp(), -8)
-                    asm.lea(mut self.o, rdi(), rax(), f.offset)
-                    self.glue_call(f.ty, drop)
-                }
-                ends.push(asm.jmp(mut self.o))
-                asm.bind(mut self.o, next, self.o.text.len())
-                let _ = v
-            }
-            let end = self.o.text.len()
-            for at in ends {
-                asm.bind(mut self.o, at, end)
-            }
+            self.glue_payload(t, kind)
         } else {
-            let fs = match t {
-                TArray(e, TLen(n)) => {
+            match t {
+                TArray(e, TLen(n)) => if !layout_scalar(e) {
                     let es = self.size_of(e)
-                    (0..<n).map(|i| layout.Field { offset: i * es, ty: e })
+                    asm.mov_imm(mut self.o, x64.rsi(), n)
+                    asm.mov_imm(mut self.o, rdx(), es)
+                    let g = self.glue_name(e, kind)
+                    let gs = obj.sym(mut self.o, g)
+                    self.address(rcx(), gs)
+                    self.emit_call("w_each")
                 },
-                _ => self.lay.fields(t),
-            }
-            for f in fs {
-                if !layout_scalar(f.ty) {
-                    asm.load(mut self.o, rax(), rbp(), -8)
-                    asm.lea(mut self.o, rdi(), rax(), f.offset)
-                    self.glue_call(f.ty, drop)
-                }
+                _ => {
+                    let fs = self.lay.fields(t)
+                    self.glue_parts(fs, kind)
+                },
             }
         }
     }
-    asm.epilogue(mut self.o)
-    let _ = obj.define(mut self.o, name, obj.text(), start, self.o.text.len() - start, false, true)
-    self.o.codes.push(obj.code(start, self.o.text.len() - start))
+    self.end_fn(name, start)
 }
 
-// A list's kids function (w_set_kids): drops each of its items.
+// What frees what an object holds (w_set_kids): a list's items, a map's
+// keys and values, a boxed enum's payload.
 fn kids_fn(mut self: Mc, name: Str, t: types.Ty) {
-    let e = match t {
-        TList(e) => e,
-        _ => panic("mc.kids_fn"),
+    match t {
+        TList(e) => self.list_kids_fn(name, e),
+        TMap(..) => self.described_fn(name, t, "w_map_kids"),
+        _ => {
+            let start = self.begin_fn(16)
+            asm.store(mut self.o, rbp(), -8, rdi())
+            self.glue_payload(t, 1)
+            self.end_fn(name, start)
+        },
     }
+}
+
+fn share_kids_fn(mut self: Mc, name: Str, t: types.Ty) {
+    match t {
+        TList(e) => self.described_fn(name, e, "w_list_share_kids"),
+        TMap(..) => self.described_fn(name, t, "w_map_share_kids"),
+        _ => {
+            let start = self.begin_fn(16)
+            asm.store(mut self.o, rbp(), -8, rdi())
+            self.glue_payload(t, 5)
+            self.end_fn(name, start)
+        },
+    }
+}
+
+// A function of an object that calls the runtime's `f` with it and the
+// description of `t`.
+fn described_fn(mut self: Mc, name: Str, t: types.Ty, f: Str) {
+    let start = self.begin_fn(16)
+    let d = match t {
+        TMap(k, v) if f != "w_list_share_kids" => self.pair(k, v),
+        _ => self.elem(t),
+    }
+    self.address(x64.rsi(), d)
+    self.emit_call(f)
+    self.end_fn(name, start)
+}
+
+fn list_kids_fn(mut self: Mc, name: Str, e: types.Ty) {
     let start = self.begin_fn(16)
     if !layout_scalar(e) {
         asm.store(mut self.o, rbp(), -8, rdi())
@@ -2007,7 +2173,7 @@ fn kids_fn(mut self: Mc, name: Str, t: types.Ty) {
         asm.imul(mut self.o, rcx(), rdx())
         asm.alu(mut self.o, x64.op_add(), rax(), rcx())
         asm.mov(mut self.o, rdi(), rax())
-        self.glue_call(e, true)
+        self.glue_call(e, 1)
         asm.load(mut self.o, rcx(), rbp(), -16)
         asm.add_imm(mut self.o, rcx(), 1)
         asm.store(mut self.o, rbp(), -16, rcx())
@@ -2015,9 +2181,77 @@ fn kids_fn(mut self: Mc, name: Str, t: types.Ty) {
         asm.bind(mut self.o, back, top)
         asm.bind(mut self.o, out, self.o.text.len())
     }
-    asm.epilogue(mut self.o)
-    let _ = obj.define(mut self.o, name, obj.text(), start, self.o.text.len() - start, false, true)
-    self.o.codes.push(obj.code(start, self.o.text.len() - start))
+    self.end_fn(name, start)
+}
+
+// ---------- the runtime's descriptions of types ----------
+
+// A word of .data: the address of `name`, or 0.
+fn word_of(mut self: Mc, name: Str) {
+    if name != "" {
+        let i = obj.sym(mut self.o, name)
+        obj.reloc(mut self.o, obj.data(), self.o.data.len(), i, obj.abs64(), 0)
+    }
+    x64.u64(mut self.o.data, 0)
+}
+
+// The words of a WElem (limen_rt.h) for elements of type `t`.
+fn elem_words(mut self: Mc, t: types.Ty) {
+    let mut names = ["", "", "", ""]
+    if !layout_scalar(t) {
+        names = [self.glue_name(t, 0), self.glue_name(t, 1), self.glue_name(t, 5), ""]
+    }
+    names[3] = self.glue_name(TList(t), 2)
+    let n = self.size_of(t)
+    x64.u64(mut self.o.data, n)
+    for x in names {
+        self.word_of(x)
+    }
+}
+
+fn elem(mut self: Mc, t: types.Ty) -> Int {
+    let k = lower.show(t)
+    match self.elems.get(k) {
+        Some(i) => i,
+        None => {
+            obj.align(mut self.o.data, 8)
+            let at = self.o.data.len()
+            self.elem_words(t)
+            let i = obj.define(mut self.o, ".Le{self.elems.len()}", obj.data(), at, 40, false, false)
+            self.elems[k] = i
+            i
+        },
+    }
+}
+
+// Whether the runtime's described maps know keys of this type.
+fn key_kind(t: types.Ty) -> Option[Int] {
+    match t {
+        TInt => Some(0),
+        TStr => Some(1),
+        _ => None,
+    }
+}
+
+// The WPair of maps from `kt` to `vt`.
+fn pair(mut self: Mc, kt: types.Ty, vt: types.Ty) -> Int {
+    let t = TMap(kt, vt)
+    let k = lower.show(t)
+    match self.elems.get(k) {
+        Some(i) => i,
+        None => {
+            obj.align(mut self.o.data, 8)
+            let at = self.o.data.len()
+            self.elem_words(kt)
+            self.elem_words(vt)
+            x64.u64(mut self.o.data, key_kind(kt) ?? 0)
+            let kids = self.glue_name(t, 2)
+            self.word_of(kids)
+            let i = obj.define(mut self.o, ".Le{self.elems.len()}", obj.data(), at, 96, false, false)
+            self.elems[k] = i
+            i
+        },
+    }
 }
 
 // A list literal, as L_new and its pushes make it: the list object
@@ -2192,7 +2426,7 @@ fn copy_fn(mut self: Mc, name: Str, t: types.Ty) {
     self.copy(r10(), 0, r11(), 0, es)
     if !layout_scalar(e) {
         asm.mov(mut self.o, rdi(), r10())
-        self.glue_call(e, false)
+        self.glue_call(e, 0)
     }
     asm.load(mut self.o, rcx(), rbp(), -32)
     asm.add_imm(mut self.o, rcx(), 1)
@@ -2204,32 +2438,112 @@ fn copy_fn(mut self: Mc, name: Str, t: types.Ty) {
     asm.store(mut self.o, r10(), 8, rdx())
     // the old list: one reference fewer; the variable: the new one
     asm.load(mut self.o, rdi(), rbp(), -8)
-    self.glue_call(t, true)
+    self.glue_call(t, 1)
     asm.load(mut self.o, rax(), rbp(), -24)
     asm.load(mut self.o, rcx(), rbp(), -8)
     asm.store(mut self.o, rcx(), 0, rax())
     self.end_fn(name, start)
 }
 
-// `xs.push(x)` on a list variable: the item into a slot, then the push
-// glue. False when the backend leaves it to a thunk.
-fn native_push(mut self: Mc, v: ir.Var, steps: List[ir.Step], m: ir.Mutation) -> Bool {
-    let (a, e) = match (steps, m, v.ty) {
-        ([], MPush(a), TList(e)) => (a, e),
+// An atom that is only read: the variable's own bytes, with no reference
+// made.
+fn raw(a: ir.Atom) -> ir.Atom {
+    match a {
+        VDup(v) => V(v),
+        _ => a,
+    }
+}
+
+// The value of atom `a`, in a slot of its own.
+fn atom_slot(mut self: Mc, a: ir.Atom, t: types.Ty) -> Int {
+    let s = self.slot(t)
+    self.atom_to(a, t, rbp(), s)
+    s
+}
+
+// A slot with the address of the place `steps` lead to from `v`, whose
+// lists and maps on the way are made its own.
+fn place(mut self: Mc, v: ir.Var, steps: List[ir.Step]) -> Int {
+    let s = self.slot(TInt)
+    self.addr_of(v)
+    let _ = self.walk(v.ty, steps, true)
+    asm.store(mut self.o, rbp(), s, r11())
+    s
+}
+
+// A call of the runtime for its effect.
+fn run(mut self: Mc, name: Str, args: List[Arg]) {
+    let tmp = self.slot(TUnit)
+    self.call(name, args, TUnit, rbp(), tmp)
+}
+
+// A mutation of a place, or false when the backend leaves it to a thunk.
+fn mutate(mut self: Mc, v: ir.Var, steps: List[ir.Step], m: ir.Mutation) -> Bool {
+    let t = match self.steps_to(v.ty, steps) {
+        Some(t) => t,
+        None => {
+            return false
+        },
+    }
+    match (m, t) {
+        (MSet(a), _) => {
+            let tmp = self.atom_slot(a, t)
+            let p = self.place(v, steps)
+            if !layout_scalar(t) {
+                asm.load(mut self.o, rdi(), rbp(), p)
+                self.glue_call(t, 1)
+            }
+            asm.load(mut self.o, r11(), rbp(), p)
+            let n = self.size_of(t)
+            self.copy(r11(), 0, rbp(), tmp, n)
+        },
+        (MPush(a), TList(e)) if !has_simd(e) => {
+            let tmp = self.atom_slot(a, e)
+            if steps.is_empty() {
+                let (b, o) = self.place_of(v, r11())
+                asm.lea(mut self.o, rdi(), b, o)
+            } else {
+                let p = self.place(v, steps)
+                asm.load(mut self.o, rdi(), rbp(), p)
+            }
+            asm.lea(mut self.o, x64.rsi(), rbp(), tmp)
+            let name = self.glue_name(t, 3)
+            self.emit_call(name)
+        },
+        (MTruncate(a, sp), TList(e)) => {
+            let d = self.elem(e)
+            self.run("w_list_truncate", [Path(v, steps), Val(raw(a), TInt), Where(sp), Data(d)])
+        },
+        (MPut(k, x), TMap(kt, vt)) if key_kind(kt).is_some() => {
+            let ks = self.atom_slot(k, kt)
+            let xs = self.atom_slot(x, vt)
+            let d = self.pair(kt, vt)
+            self.run("w_map_put", [Path(v, steps), At(ks), At(xs), Data(d)])
+        },
+        (MBytes("push" | "set" | "push_all" | "truncate" | "clear" | "reserve", _, _), TBytes) => {
+            let (name, xs, sp) = match m {
+                MBytes(n, xs, sp) => (n, xs, sp),
+                _ => panic("mc.mutate"),
+            }
+            let f = if name == "push" || name == "set" { "w_bytes_" } else { "Bytes_" }
+            self.run(f + name, [Path(v, steps)] + xs.map(|x| Val(raw(x), ir.atom_ty(x))) + [Where(sp)])
+            // the arguments are only read: a moved one is dropped after
+            for x in xs {
+                match x {
+                    V(w) => self.drop_var(w),
+                    _ => {},
+                }
+            }
+        },
+        (MRemove(k), TMap(kt, vt)) if key_kind(kt).is_some() => {
+            let ks = self.atom_slot(k, kt)
+            let d = self.pair(kt, vt)
+            self.run("w_map_remove", [Path(v, steps), At(ks), Data(d)])
+        },
         _ => {
             return false
         },
     }
-    if has_simd(e) || !self.glue_ok(e) {
-        return false
-    }
-    let tmp = self.slot(e)
-    self.atom_to(a, e, rbp(), tmp)
-    let (b, o) = self.place_of(v, r11())
-    asm.lea(mut self.o, rdi(), b, o)
-    asm.lea(mut self.o, x64.rsi(), rbp(), tmp)
-    let name = self.glue_name(v.ty, 3)
-    self.emit_call(name)
     true
 }
 
@@ -2326,44 +2640,25 @@ fn atom_var(a: ir.Atom) -> Option[ir.Var] {
 fn dup_at(mut self: Mc, t: types.Ty, base: Int, off: Int) {
     if !layout_scalar(t) {
         asm.lea(mut self.o, rdi(), base, off)
-        self.glue_call(t, false)
+        self.glue_call(t, 0)
     }
 }
 
-// Where a path of steps leads (a field, or an element by an index known
-// to be in range), into r11, or false when the backend can't follow it.
-fn steps_ok(mut self: Mc, t: types.Ty, steps: List[ir.Step]) -> Bool {
+// The type of the place a path of steps leads to from a value of type
+// `t`, or None when the backend can't follow it.
+fn steps_to(self: Mc, t: types.Ty, steps: List[ir.Step]) -> Option[types.Ty] {
     let mut u = t
     for s in steps {
-        match s {
-            PField(i) => {
-                let st = self.lay.is_enum(u)
-                if st {
-                    return false
-                }
-                match u {
-                    TNamed(..) => {
-                        u = lower.field_types(self.ro, u)[i].1
-                    },
-                    _ => {
-                        return false
-                    },
-                }
-            },
-            PIndexU(_) => match u {
-                TList(e) | TArray(e, TLen(_)) => {
-                    u = e
-                },
-                _ => {
-                    return false
-                },
-            },
+        u = match (s, u) {
+            (PField(i), TNamed(..)) if !self.lay.is_enum(u) => lower.field_types(self.ro, u)[i].1,
+            (PIndexU(_) | PIndex(..), TList(e) | TArray(e, TLen(_))) => e,
+            (PKey(..), TMap(k, v)) if key_kind(k).is_some() => v,
             _ => {
-                return false
+                return None
             },
         }
     }
-    true
+    Some(u)
 }
 
 // rax = the Int value of atom `a` (an index), with rcx for a `mut`
@@ -2380,39 +2675,106 @@ fn load_index(mut self: Mc, a: ir.Atom) {
 }
 
 // r11 = the address the steps lead to from the value at r11; its type.
-fn walk(mut self: Mc, t: types.Ty, steps: List[ir.Step]) -> types.Ty {
+// `own`: to change it, so each list and map on the way is first made the
+// place's own.
+fn walk(mut self: Mc, t: types.Ty, steps: List[ir.Step], own: Bool) -> types.Ty {
     let mut u = t
     for s in steps {
-        match s {
-            PField(i) => {
+        match (s, u) {
+            (PField(i), _) => {
                 let f = self.lay.fields(u)[i]
                 if f.offset != 0 {
                     asm.add_imm(mut self.o, r11(), f.offset)
                 }
                 u = f.ty
             },
-            PIndexU(a) => {
-                let (e, list) = match u {
-                    TList(e) => (e, true),
-                    TArray(e, _) => (e, false),
-                    _ => panic("mc.walk"),
+            (PIndexU(a) | PIndex(a, _), TList(e)) => {
+                if own {
+                    self.unique(u)
                 }
-                if list {
-                    // the list's data
-                    asm.load(mut self.o, r11(), r11(), 0)
-                    asm.load(mut self.o, r11(), r11(), 24)
-                }
+                asm.load(mut self.o, r11(), r11(), 0)
                 self.load_index(a)
-                let es = self.size_of(e)
-                asm.mov_imm(mut self.o, rcx(), es)
-                asm.imul(mut self.o, rax(), rcx())
-                asm.alu(mut self.o, x64.op_add(), r11(), rax())
+                match s {
+                    PIndex(_, sp) => {
+                        asm.load(mut self.o, rcx(), r11(), 8)
+                        self.in_range(sp)
+                    },
+                    _ => {},
+                }
+                asm.load(mut self.o, r11(), r11(), 24)
+                self.nth(e)
                 u = e
+            },
+            (PIndexU(a) | PIndex(a, _), TArray(e, TLen(n))) => {
+                self.load_index(a)
+                match s {
+                    PIndex(_, sp) => {
+                        asm.mov_imm(mut self.o, rcx(), n)
+                        self.in_range(sp)
+                    },
+                    _ => {},
+                }
+                self.nth(e)
+                u = e
+            },
+            (PKey(a, sp), TMap(kt, vt)) => {
+                let d = self.pair(kt, vt)
+                let at = self.slot(TInt)
+                asm.store(mut self.o, rbp(), at, r11())
+                let ks = self.atom_slot(raw(a), kt)
+                if own {
+                    self.run("w_map_unique", [Word(at), Data(d)])
+                    asm.load(mut self.o, r11(), rbp(), at)
+                } else {
+                    asm.load(mut self.o, r11(), rbp(), at)
+                }
+                asm.load(mut self.o, r11(), r11(), 0)
+                let m = self.slot(TInt)
+                asm.store(mut self.o, rbp(), m, r11())
+                let to = self.slot(TInt)
+                self.call("w_map_slot", [Word(m), At(ks), Where(sp), Data(d)], TInt, rbp(), to)
+                asm.load(mut self.o, r11(), rbp(), to)
+                u = vt
             },
             _ => panic("mc.walk"),
         }
     }
     u
+}
+
+// The list variable at r11 gets a list of its own if it shares one; r11
+// stays.
+fn unique(mut self: Mc, t: types.Ty) {
+    asm.load(mut self.o, rax(), r11(), 0)
+    asm.load(mut self.o, rax(), rax(), 0)
+    asm.cmp_imm(mut self.o, rax(), 1)
+    let alone = asm.jcc(mut self.o, x64.cc_e())
+    let at = self.slot(TInt)
+    asm.store(mut self.o, rbp(), at, r11())
+    asm.mov(mut self.o, rdi(), r11())
+    self.glue_call(t, 4)
+    asm.load(mut self.o, r11(), rbp(), at)
+    asm.bind(mut self.o, alone, self.o.text.len())
+}
+
+// The index in rax is below the length in rcx, or the program panics.
+fn in_range(mut self: Mc, sp: ast.Span) {
+    asm.alu(mut self.o, x64.op_cmp(), rax(), rcx())
+    let ok = asm.jcc(mut self.o, x64.cc_b())
+    asm.mov(mut self.o, rdi(), rax())
+    asm.mov(mut self.o, x64.rsi(), rcx())
+    let w = self.where(sp)
+    self.address(rdx(), w)
+    self.emit_call("w_panic_index")
+    asm.bind(mut self.o, ok, self.o.text.len())
+}
+
+// r11 = the address of the item numbered rax of those of type `e` from r11
+fn nth(mut self: Mc, e: types.Ty) {
+    let es = self.size_of(e)
+    asm.mov_imm(mut self.o, rcx(), es)
+    asm.imul(mut self.o, rax(), rcx())
+    asm.alu(mut self.o, x64.op_add(), r11(), rax())
 }
 
 // A path to a value inside another: offsets, and pointers followed.
@@ -2443,7 +2805,7 @@ fn pat_ok(mut self: Mc, t: types.Ty, p: ast.Pat) -> Bool {
             _ => false,
         },
         PBool(_) => t == TBool,
-        PStr(_) => false,
+        PStr(_) => t == TStr,
         PVariant(_, vn, args) => {
             let e = self.lay.is_enum(t)
             if !e {
@@ -2596,7 +2958,16 @@ fn pat(mut self: Mc, v: ir.Var, path: List[Hop], t: types.Ty, p: ast.Pat, mut fa
                 asm.bind(mut self.o, j, at)
             }
         },
-        PStr(_) => panic("mc.pat: Str"),
+        PStr(s) => {
+            self.follow(v, path + [Deref])
+            let at = self.slot(TInt)
+            asm.store(mut self.o, rbp(), at, r11())
+            let ok = self.slot(TBool)
+            self.call("w_str_same", [Word(at), Val(AStr(s), TStr)], TBool, rbp(), ok)
+            asm.load_n(mut self.o, rax(), rbp(), ok, 1, false)
+            asm.test(mut self.o, rax())
+            fails.push(asm.jcc(mut self.o, x64.cc_e()))
+        },
     }
 }
 
@@ -2629,7 +3000,13 @@ fn shape_rhs(mut self: Mc, r: ir.Rhs, t: types.Ty, base: Int, off: Int) -> Bool 
         MkEnum(et, k, xs) => {
             let boxed = self.lay.is_boxed(et)
             if boxed {
-                return false
+                let mut held: List[Int] = []
+                let fs = self.lay.payload(et, k)
+                for (x, f) in xs.zip(fs) {
+                    held.push(self.atom_slot(x, f.ty))
+                }
+                self.enum_of(et, k, held, base, off)
+                return true
             }
             // zeroed first: the union's other bytes are never read, but
             // the value then is the same every time
@@ -2649,11 +3026,53 @@ fn shape_rhs(mut self: Mc, r: ir.Rhs, t: types.Ty, base: Int, off: Int) -> Bool 
             true
         },
         MkList(TList(e), xs) => {
-            if has_simd(e) || !self.glue_ok(e) {
+            if has_simd(e) {
                 return false
             }
             self.mk_list(TList(e), xs, base, off)
             true
+        },
+        MkList(TArray(e, _), xs) => {
+            if xs.is_empty() {
+                self.zero(t, base, off)
+            }
+            let es = self.size_of(e)
+            for (i, x) in xs.with_index() {
+                self.atom_to(x, e, base, off + i * es)
+            }
+            true
+        },
+        MkClosure(f, _, xs) => self.closure(f, xs, base, off),
+        CallMut(f, xs) => match self.args_of(xs, []) {
+            Some(args) => {
+                self.call(f, args, t, base, off)
+                true
+            },
+            None => false,
+        },
+        CallClo(c, xs) => {
+            let v = match atom_var(c) {
+                Some(v) => v,
+                None => {
+                    return false
+                },
+            }
+            let ps = match v.ty {
+                TFn(ps, _) => ps,
+                _ => {
+                    return false
+                },
+            }
+            if ps.any(has_simd) || has_simd(t) {
+                return false
+            }
+            match self.args_of(xs, ps) {
+                Some(args) => {
+                    self.call("", [Val(V(v), TInt)] + args, t, base, off)
+                    true
+                },
+                None => false,
+            }
         },
         Format(ps) => self.format(ps, base, off),
         IsTag(a, et, k) => {
@@ -2680,9 +3099,6 @@ fn shape_rhs(mut self: Mc, r: ir.Rhs, t: types.Ty, base: Int, off: Int) -> Bool 
                 },
             }
             let f = self.lay.payload(et, k)[i]
-            if !self.glue_ok(f.ty) {
-                return false
-            }
             let boxed = self.lay.is_boxed(et)
             self.follow(v, if boxed { [Deref, Off(f.offset)] } else { [Off(f.offset)] })
             let n_ = self.size_of(f.ty)
@@ -2697,14 +3113,11 @@ fn shape_rhs(mut self: Mc, r: ir.Rhs, t: types.Ty, base: Int, off: Int) -> Bool 
                     return false
                 },
             }
-            if !self.steps_ok(rty, steps) {
-                return false
-            }
-            if !self.glue_ok(t) {
+            if self.steps_to(rty, steps).is_none() {
                 return false
             }
             self.addr_of(v)
-            let ft = self.walk(rty, steps)
+            let ft = self.walk(rty, steps, false)
             let n_ = self.size_of(ft)
             self.copy(base, off, r11(), 0, n_)
             self.dup_at(ft, base, off)
@@ -2715,7 +3128,7 @@ fn shape_rhs(mut self: Mc, r: ir.Rhs, t: types.Ty, base: Int, off: Int) -> Bool 
             asm.store(mut self.o, base, off, rax())
             true
         },
-        Prim("list_len" | "str_len" | "bytes_len", _, [a], _) => {
+        Prim("list_len" | "str_len" | "bytes_len" | "map_len", _, [a], _) => {
             let v = match atom_var(a) {
                 Some(v) => v,
                 None => {
@@ -2750,6 +3163,416 @@ fn shape_rhs(mut self: Mc, r: ir.Rhs, t: types.Ty, base: Int, off: Int) -> Bool 
             asm.store_n(mut self.o, base, off, rax(), 1)
             true
         },
+        Panic(a, sp) => {
+            let s = self.atom_slot(raw(a), TStr)
+            asm.load(mut self.o, rdi(), rbp(), s)
+            asm.load(mut self.o, rdi(), rdi(), 16)
+            let w = self.where(sp)
+            self.address(x64.rsi(), w)
+            self.emit_call("w_panic_c")
+            true
+        },
+        RootField(a, n) => {
+            let d = self.cstr(n)
+            self.call("Cap_root_field", [Val(raw(a), ir.atom_ty(a)), Data(d)], t, base, off)
+            true
+        },
+        Bin(op, bt, a, b, sp) => self.bin(op, bt, a, b, sp, base, off),
+        Prim(name, pt, xs, sp) => self.prim(name, pt, xs, sp, t, base, off),
         _ => false,
     }
+}
+
+// The arguments of a call with places, their types those of `ps` where it
+// says; None when the backend can't follow a place.
+fn args_of(self: Mc, xs: List[ir.Arg], ps: List[types.Ty]) -> Option[List[Arg]] {
+    let mut out: List[Arg] = []
+    for (i, x) in xs.with_index() {
+        match x {
+            ByValue(a) => out.push(Val(a, ps.get(i) ?? ir.atom_ty(a))),
+            ByPlace(v, []) => out.push(Addr(v)),
+            ByPlace(v, steps) => {
+                let _ = self.steps_to(v.ty, steps)?
+                out.push(Path(v, steps))
+            },
+        }
+    }
+    Some(out)
+}
+
+fn zero(mut self: Mc, t: types.Ty, base: Int, off: Int) {
+    asm.mov_imm(mut self.o, rax(), 0)
+    let size = self.size_of(t)
+    let mut at = 0
+    while at < size {
+        let left = size - at
+        let n = if left >= 8 { 8 } else if left >= 4 { 4 } else if left >= 2 { 2 } else { 1 }
+        asm.store_n(mut self.o, base, off + at, rax(), n)
+        at = at + n
+    }
+}
+
+// The enum value of variant `k` with the payload in the slots `held`.
+fn enum_of(mut self: Mc, et: types.Ty, k: Int, held: List[Int], base: Int, off: Int) {
+    let fs = self.lay.payload(et, k)
+    let boxed = self.lay.is_boxed(et)
+    if boxed {
+        // its object, as the T_mk functions of cgen make it
+        let n = self.lay.box_size(et)
+        let kids = self.glue_name(et, 2)
+        self.object(n, kids)
+        asm.mov(mut self.o, r10(), rax())
+        asm.mov_imm(mut self.o, rax(), k)
+        asm.store_n(mut self.o, r10(), 8, rax(), 4)
+        for (s, f) in held.zip(fs) {
+            let size = self.size_of(f.ty)
+            self.copy(r10(), f.offset, rbp(), s, size)
+        }
+        asm.store(mut self.o, base, off, r10())
+        return
+    }
+    self.zero(et, base, off)
+    asm.mov_imm(mut self.o, rax(), k)
+    asm.store_n(mut self.o, base, off, rax(), 4)
+    for (s, f) in held.zip(fs) {
+        let size = self.size_of(f.ty)
+        self.copy(base, off + f.offset, rbp(), s, size)
+    }
+}
+
+// rax = a new counted object of `size` bytes, its count 1, whose contents
+// `kids` drops ("": none).
+fn object(mut self: Mc, size: Int, kids: Str) {
+    asm.mov_imm(mut self.o, rdi(), size)
+    asm.mov_imm(mut self.o, x64.rsi(), 1)
+    self.emit_call("w_alloc_k")
+    if kids != "" {
+        let ks = obj.sym(mut self.o, kids)
+        self.address(rcx(), ks)
+        asm.store(mut self.o, rax(), -8, rcx())
+    }
+    asm.mov_imm(mut self.o, rcx(), 1)
+    asm.store(mut self.o, rax(), 0, rcx())
+}
+
+// A closure (WClo) of function `f` with its captures.
+fn closure(mut self: Mc, f: Str, xs: List[ir.Atom], base: Int, off: Int) -> Bool {
+    let tys = self.captures.get(f) ?? []
+    if tys.len() != xs.len() {
+        return false
+    }
+    let mut held: List[Int] = []
+    for (x, u) in xs.zip(tys) {
+        held.push(self.atom_slot(x, u))
+    }
+    let (offs, size) = self.lay.env(tys)
+    let drop = if xs.is_empty() { "" } else { self.env_glue_name(f, tys, 1) }
+    let share = if xs.is_empty() { "" } else { self.env_glue_name(f, tys, 5) }
+    self.object(size, drop)
+    asm.mov(mut self.o, r10(), rax())
+    let fs = obj.sym(mut self.o, f)
+    asm.load_got(mut self.o, rax(), fs)
+    asm.store(mut self.o, r10(), 8, rax())
+    for (at, g) in [(16, drop), (24, share)] {
+        if g == "" {
+            asm.mov_imm(mut self.o, rax(), 0)
+        } else {
+            let gs = obj.sym(mut self.o, g)
+            self.address(rax(), gs)
+        }
+        asm.store(mut self.o, r10(), at, rax())
+    }
+    for (i, s) in held.with_index() {
+        let n = self.size_of(tys[i])
+        self.copy(r10(), offs[i], rbp(), s, n)
+    }
+    asm.store(mut self.o, base, off, r10())
+    true
+}
+
+// Operators on what is not an Int or a Bool.
+fn bin(mut self: Mc, op: ast.BinOp, t: types.Ty, a: ir.Atom, b: ir.Atom, sp: ast.Span, base: Int, off: Int) -> Bool {
+    match (t, op) {
+        (TInt, Shl | Shr) => {
+            self.load_atom(b, rcx())
+            match b {
+                AInt(n) if n >= 0 && n < 64 => self.load_atom(a, rax()),
+                _ => {
+                    asm.test(mut self.o, rcx())
+                    let ok = asm.jcc(mut self.o, x64.cc_ge())
+                    let msg = self.cstr("negative shift count")
+                    self.address(rdi(), msg)
+                    let w = self.where(sp)
+                    self.address(x64.rsi(), w)
+                    self.emit_call("w_panic_c")
+                    asm.bind(mut self.o, ok, self.o.text.len())
+                    // 64 or more shifts everything out
+                    self.load_atom(b, rcx())
+                    self.load_atom(a, rax())
+                    asm.cmp_imm(mut self.o, rcx(), 63)
+                    let fits = asm.jcc(mut self.o, x64.cc_le())
+                    asm.mov_imm(mut self.o, rcx(), 63)
+                    if op == Shl {
+                        asm.mov_imm(mut self.o, rax(), 0)
+                    }
+                    asm.bind(mut self.o, fits, self.o.text.len())
+                },
+            }
+            if op == Shl {
+                asm.shl_cl(mut self.o, rax())
+            } else {
+                asm.sar_cl(mut self.o, rax())
+            }
+            asm.store(mut self.o, base, off, rax())
+        },
+        (TFixed(sg, n), Add | Sub | Mul | BitAnd | BitOr | BitXor) => {
+            self.load_atom(a, rax())
+            self.load_atom(b, rcx())
+            self.bin_int(op)
+            let _ = sg
+            asm.store_n(mut self.o, base, off, rax(), n / 8)
+        },
+        // 64 unsigned bits don't compare as an Int's do
+        (TFixed(sg, n), Eq | Ne | Lt | Le | Gt | Ge) if sg || n < 64 || op == Eq || op == Ne => {
+            self.load_atom(a, rax())
+            self.load_atom(b, rcx())
+            self.bin_int(op)
+            asm.store_n(mut self.o, base, off, rax(), 1)
+        },
+        (TStr | TBytes, Add) => self.call("Str_concat", [Val(raw(a), t), Val(raw(b), t)], t, base, off),
+        (TStr | TBytes, Eq | Ne) => {
+            self.call("w_str_same", [Val(raw(a), t), Val(raw(b), t)], TBool, base, off)
+            if op == Ne {
+                asm.load_n(mut self.o, rax(), base, off, 1, false)
+                asm.mov_imm(mut self.o, rcx(), 1)
+                asm.alu(mut self.o, x64.op_xor(), rax(), rcx())
+                asm.store_n(mut self.o, base, off, rax(), 1)
+            }
+        },
+        (TStr, Lt | Le | Gt | Ge) => {
+            let int = TFixed(true, 32)
+            let r = self.slot(int)
+            self.call("Str_cmp", [Val(raw(a), t), Val(raw(b), t)], int, rbp(), r)
+            asm.load_n(mut self.o, rax(), rbp(), r, 4, true)
+            asm.mov_imm(mut self.o, rcx(), 0)
+            self.bin_int(op)
+            asm.store_n(mut self.o, base, off, rax(), 1)
+        },
+        (TList(e), Add) if !has_simd(e) => {
+            let d = self.elem(e)
+            self.call("w_list_concat", [Val(raw(a), t), Val(raw(b), t), Data(d)], t, base, off)
+        },
+        _ => {
+            return false
+        },
+    }
+    true
+}
+
+// ---------- built-in operations ----------
+
+// The runtime function that is a built-in operation, given its arguments
+// as they are, or "".
+fn plain_prim(name: Str) -> Str {
+    match name {
+        "list_join" => "L_Str_join",
+        "str_lines" => "Str_lines",
+        "str_split" => "Str_split",
+        "str_trim" => "Str_trim",
+        "str_starts_with" => "Str_starts",
+        "str_ends_with" => "Str_ends",
+        "str_replace" => "Str_replace",
+        "str_slice" | "bytes_slice" => "Str_slice",
+        "str_bytes" | "bytes_to_list" => "Str_bytes",
+        "str_chars" => "Str_chars",
+        "int_range" => "L_Int_range",
+        "int_to_char" => "Int_to_char",
+        "list_sum" => "L_Int_sum",
+        _ => "",
+    }
+}
+
+// Option[u] at base + off: Some of the value of type `u` at r11, which
+// gets a reference of its own, or None where the jumps `none` land.
+fn option(mut self: Mc, t: types.Ty, u: types.Ty, none: List[Int], base: Int, off: Int) {
+    let held = self.slot(u)
+    let n = self.size_of(u)
+    self.copy(rbp(), held, r11(), 0, n)
+    self.dup_at(u, rbp(), held)
+    self.enum_of(t, 0, [held], base, off)
+    let done = asm.jmp(mut self.o)
+    let at = self.o.text.len()
+    for j in none {
+        asm.bind(mut self.o, j, at)
+    }
+    self.enum_of(t, 1, [], base, off)
+    asm.bind(mut self.o, done, self.o.text.len())
+}
+
+fn prim(mut self: Mc, name: Str, pt: types.Ty, xs: List[ir.Atom], sp: ast.Span, t: types.Ty, base: Int, off: Int) -> Bool {
+    let vals = xs.map(|x| Val(raw(x), ir.atom_ty(x)))
+    let plain = plain_prim(name)
+    if plain != "" {
+        self.call(plain, vals, t, base, off)
+        return true
+    }
+    match (name, pt) {
+        ("list_is_empty" | "str_is_empty" | "bytes_is_empty" | "map_is_empty", TList(_) | TStr | TBytes | TMap(..)) => {
+            let s = self.atom_slot(raw(xs[0]), pt)
+            asm.load(mut self.o, rax(), rbp(), s)
+            asm.load(mut self.o, rax(), rax(), 8)
+            asm.test(mut self.o, rax())
+            asm.setcc(mut self.o, x64.cc_e(), rax())
+            asm.store_n(mut self.o, base, off, rax(), 1)
+        },
+        ("str_to_bytes" | "bytes_to_str", _) => {
+            self.atom_to(raw(xs[0]), pt, base, off)
+            self.dup_at(pt, base, off)
+        },
+        ("list_get" | "list_first" | "list_last", TList(e)) => {
+            let s = self.atom_slot(raw(xs[0]), pt)
+            match name {
+                "list_get" => self.load_index(xs[1]),
+                "list_first" => asm.mov_imm(mut self.o, rax(), 0),
+                _ => {
+                    asm.load(mut self.o, rax(), rbp(), s)
+                    asm.load(mut self.o, rax(), rax(), 8)
+                    asm.sub_imm(mut self.o, rax(), 1)
+                },
+            }
+            asm.load(mut self.o, r11(), rbp(), s)
+            asm.load(mut self.o, rcx(), r11(), 8)
+            asm.alu(mut self.o, x64.op_cmp(), rax(), rcx())
+            let none = asm.jcc(mut self.o, x64.cc_ae())
+            asm.load(mut self.o, r11(), r11(), 24)
+            self.nth(e)
+            self.option(t, e, [none], base, off)
+        },
+        ("list_slice" | "list_take" | "list_skip", TList(e)) => {
+            let d = self.elem(e)
+            let most = 9223372036854775807
+            let (from, to) = match name {
+                "list_slice" => (vals[1], vals[2]),
+                "list_take" => (Val(AInt(0), TInt), vals[1]),
+                _ => (vals[1], Val(AInt(most), TInt)),
+            }
+            self.call("w_list_slice", [vals[0], from, to, Data(d)], t, base, off)
+        },
+        ("str_contains" | "str_index_of", _) => {
+            let r = self.slot(TInt)
+            self.call("Str_find", vals + [Val(AInt(0), TInt)], TInt, rbp(), r)
+            asm.load(mut self.o, rax(), rbp(), r)
+            asm.test(mut self.o, rax())
+            if name == "str_contains" {
+                asm.setcc(mut self.o, x64.cc_ge(), rax())
+                asm.store_n(mut self.o, base, off, rax(), 1)
+            } else {
+                let none = asm.jcc(mut self.o, x64.cc_l())
+                asm.lea(mut self.o, r11(), rbp(), r)
+                self.option(t, TInt, [none], base, off)
+            }
+        },
+        ("str_parse_int", _) => {
+            let r = self.slot(TInt)
+            let ok = self.slot(TBool)
+            self.call("Str_parse_int", vals + [At(r)], TBool, rbp(), ok)
+            asm.load_n(mut self.o, rax(), rbp(), ok, 1, false)
+            asm.test(mut self.o, rax())
+            let none = asm.jcc(mut self.o, x64.cc_e())
+            asm.lea(mut self.o, r11(), rbp(), r)
+            self.option(t, TInt, [none], base, off)
+        },
+        ("str_to_upper" | "str_to_lower", _) => self.call("Str_map_case", vals + [Val(ABool(name == "str_to_upper"), TBool)], t, base, off),
+        ("int_min" | "int_max", _) => {
+            self.load_atom(xs[0], rax())
+            self.load_atom(xs[1], rcx())
+            asm.alu(mut self.o, x64.op_cmp(), rax(), rcx())
+            let first = asm.jcc(mut self.o, if name == "int_min" { x64.cc_l() } else { x64.cc_g() })
+            asm.mov(mut self.o, rax(), rcx())
+            asm.bind(mut self.o, first, self.o.text.len())
+            asm.store(mut self.o, base, off, rax())
+        },
+        ("str_last_index_of", _) => {
+            let r = self.slot(TInt)
+            self.call("Str_rfind", vals, TInt, rbp(), r)
+            asm.load(mut self.o, rax(), rbp(), r)
+            asm.test(mut self.o, rax())
+            let none = asm.jcc(mut self.o, x64.cc_l())
+            asm.lea(mut self.o, r11(), rbp(), r)
+            self.option(t, TInt, [none], base, off)
+        },
+        ("list_reverse", TList(e)) => {
+            let d = self.elem(e)
+            self.call("w_list_reverse", [vals[0], Data(d)], t, base, off)
+        },
+        ("list_contains", TList(TInt | TStr)) => {
+            let e = elem_of(pt)
+            let x = self.atom_slot(raw(xs[1]), e)
+            self.call("w_list_contains", [vals[0], At(x), Val(AInt(key_kind(e) ?? 0), TInt)], TBool, base, off)
+        },
+        ("bytes_at", _) => self.call("Bytes_at", vals + [Where(sp)], t, base, off),
+        ("bytes_of", _) => self.call("Bytes_of", vals + [Where(sp)], t, base, off),
+        ("cap_print" | "cap_write", TCap("Stdout" | "Stderr")) => {
+            self.run(if pt == TCap("Stdout") { "Cap_print" } else { "Cap_eprint" }, [vals[1], Val(ABool(name == "cap_print"), TBool)])
+            self.zero(t, base, off)
+        },
+        ("cap_get", TCap("Env")) => {
+            let ok = self.slot(TBool)
+            let r = self.slot(TStr)
+            self.call("Cap_env_get", vals + [At(ok)], TStr, rbp(), r)
+            asm.load_n(mut self.o, rax(), rbp(), ok, 1, false)
+            asm.test(mut self.o, rax())
+            let none = asm.jcc(mut self.o, x64.cc_e())
+            // the string is already the caller's own
+            self.enum_of(t, 0, [r], base, off)
+            let done = asm.jmp(mut self.o)
+            asm.bind(mut self.o, none, self.o.text.len())
+            self.enum_of(t, 1, [], base, off)
+            asm.bind(mut self.o, done, self.o.text.len())
+        },
+        ("map_at", TMap(k, v)) if key_kind(k).is_some() => {
+            let d = self.pair(k, v)
+            let ks = self.atom_slot(raw(xs[1]), k)
+            let r = self.slot(TInt)
+            self.call("w_map_slot", [vals[0], At(ks), Where(sp), Data(d)], TInt, rbp(), r)
+            asm.load(mut self.o, r11(), rbp(), r)
+            let n = self.size_of(v)
+            self.copy(base, off, r11(), 0, n)
+            self.dup_at(v, base, off)
+        },
+        ("map_new", TMap(k, v)) if key_kind(k).is_some() => {
+            let d = self.pair(k, v)
+            self.call("w_map_new", [Data(d)], t, base, off)
+        },
+        ("map_get" | "map_contains", TMap(k, v)) if key_kind(k).is_some() => {
+            let d = self.pair(k, v)
+            let ks = self.atom_slot(raw(xs[1]), k)
+            let r = self.slot(TInt)
+            self.call("w_map_get", [vals[0], At(ks), Data(d)], TInt, rbp(), r)
+            asm.load(mut self.o, r11(), rbp(), r)
+            asm.test(mut self.o, r11())
+            if name == "map_contains" {
+                asm.setcc(mut self.o, x64.cc_ne(), rax())
+                asm.store_n(mut self.o, base, off, rax(), 1)
+            } else {
+                let none = asm.jcc(mut self.o, x64.cc_e())
+                self.option(t, v, [none], base, off)
+            }
+        },
+        ("map_keys" | "map_values" | "map_entries", TMap(k, v)) if key_kind(k).is_some() => {
+            let d = self.pair(k, v)
+            let e = elem_of(t)
+            let ed = self.elem(e)
+            let part = match name {
+                "map_keys" => -1,
+                "map_values" => -2,
+                _ => self.lay.fields(e)[1].offset,
+            }
+            self.call("w_map_list", [vals[0], Data(ed), Val(AInt(part), TInt), Data(d)], t, base, off)
+        },
+        _ => {
+            return false
+        },
+    }
+    true
 }

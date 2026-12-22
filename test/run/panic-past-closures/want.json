@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "panic-past-closures.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[1, 2]\nno bad\nno bad\nno bad\nno bad\n[1, 2]\n",
+  "stderr": "",
+  "exit": 0
+}

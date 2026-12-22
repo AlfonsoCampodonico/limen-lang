@@ -1065,6 +1065,214 @@ W_RT bool Str_parse_float(WStr *s, double *out) {
   if (r == LC_FLOAT_OOM) w_oom();
   return r == LC_FLOAT_OK;
 }
+/* ---------- lists and maps by description (limen_rt.h) ---------- */
+
+static inline char *w_nth(void *p, int64_t i, int64_t size) { return (char *)p + i * size; }
+W_RT void w_each(void *p, int64_t n, size_t size, void (*f)(void *)) {
+  for (int64_t i = 0; i < n; i++) f(w_nth(p, i, (int64_t)size));
+}
+W_RT bool w_str_same(WStr *a, WStr *b) { return Str_eq(a, b); }
+W_RT void w_share_one(int64_t *rc) { w_rc_share(rc); }
+W_RT void w_share_deep(int64_t *rc, void (*kids)(void *)) { if (w_rc_share(rc)) w_share(rc, kids); }
+W_RT void w_list_share_kids(void *l, const WElem *e) {
+  WListAny *a = (WListAny *)l;
+  if (e->share) w_each(a->data, a->len, (size_t)e->size, e->share);
+}
+static WListAny *w_list_new(int64_t cap, const WElem *e) {
+  WListAny *l = (WListAny *)w_alloc_k(sizeof(WListAny), WK_LIST);
+  w_set_kids(l, e->kids);
+  l->rc = 1; l->len = 0; l->cap = cap > 4 ? cap : 4;
+  l->data = w_alloc(w_bytes(l->cap, (size_t)e->size));
+  return l;
+}
+/* n items from [from], at the end of l, which has room for them */
+static void w_list_take(WListAny *l, void *from, int64_t n, const WElem *e) {
+  char *to = w_nth(l->data, l->len, e->size);
+  if (n > 0) memcpy(to, from, (size_t)(n * e->size));
+  if (e->dup) w_each(to, n, (size_t)e->size, e->dup);
+  l->len += n;
+}
+W_RT void *w_list_slice(void *l, int64_t from, int64_t to, const WElem *e) {
+  WListAny *a = (WListAny *)l;
+  if (from < 0) from = 0;
+  if (to > a->len) to = a->len;
+  if (to < from) to = from;
+  WListAny *c = w_list_new(to - from, e);
+  w_list_take(c, w_nth(a->data, from, e->size), to - from, e);
+  return c;
+}
+W_RT void *w_list_concat(void *x, void *y, const WElem *e) {
+  WListAny *a = (WListAny *)x, *b = (WListAny *)y, *c = w_list_new(a->len + b->len, e);
+  w_list_take(c, a->data, a->len, e);
+  w_list_take(c, b->data, b->len, e);
+  return c;
+}
+W_RT void *w_list_reverse(void *x, const WElem *e) {
+  WListAny *a = (WListAny *)x, *c = w_list_new(a->len, e);
+  for (int64_t i = a->len - 1; i >= 0; i--) w_list_take(c, w_nth(a->data, i, e->size), 1, e);
+  return c;
+}
+W_RT bool w_list_contains(void *l, void *x, int64_t kind) {
+  return kind ? L_Str_contains((L_Str *)l, *(WStr **)x) : L_Int_contains((L_Int *)l, *(int64_t *)x);
+}
+W_RT void w_bytes_push(WStr **p, int64_t v, const char *where) { Bytes_push(p, v, where); }
+W_RT void w_bytes_set(WStr **p, int64_t i, int64_t v, const char *where) { Bytes_set(p, i, v, where); }
+W_RT void w_list_truncate(void **p, int64_t n, const char *where, const WElem *e) {
+  WListAny *l = (WListAny *)*p;
+  if (n < 0 || n > l->len) w_panic_truncate(n, l->len, where);
+  if (n == l->len) return;
+  if (!w_rc_unique(&l->rc)) {
+    *p = w_list_slice(l, 0, n, e);
+    if (w_rc_dec(&l->rc)) w_release(l);
+    return;
+  }
+  if (e->drop) w_each(w_nth(l->data, n, e->size), l->len - n, (size_t)e->size, e->drop);
+  l->len = n;
+}
+
+static uint64_t w_key_hash(void *k, const WPair *t) { return t->kind ? Str_hash(*(WStr **)k) : Int_hash(*(int64_t *)k); }
+static bool w_key_same(void *a, void *b, const WPair *t) { return t->kind ? Str_eq(*(WStr **)a, *(WStr **)b) : *(int64_t *)a == *(int64_t *)b; }
+W_RT void *w_map_new(const WPair *t) {
+  WMapAny *m = (WMapAny *)w_alloc_k(sizeof(WMapAny), WK_MAP);
+  w_set_kids(m, t->kids);
+  m->rc = 1; m->len = 0; m->n = 0; m->cap = 8; m->icap = 16;
+  m->keys = w_alloc(w_bytes(m->cap, (size_t)t->k.size));
+  m->vals = w_alloc(w_bytes(m->cap, (size_t)t->v.size));
+  m->live = w_alloc((size_t)m->cap);
+  m->idx = w_alloc(w_bytes(m->icap, sizeof(int64_t)));
+  memset(m->idx, 0xff, (size_t)m->icap * sizeof(int64_t));
+  return m;
+}
+static void w_map_each(WMapAny *m, const WPair *t, void (*k)(void *), void (*v)(void *)) {
+  if (!k && !v) return;
+  for (int64_t i = 0; i < m->n; i++)
+    if (((uint8_t *)m->live)[i]) {
+      if (k) k(w_nth(m->keys, i, t->k.size));
+      if (v) v(w_nth(m->vals, i, t->v.size));
+    }
+}
+W_RT void w_map_kids(void *m, const WPair *t) { w_map_each((WMapAny *)m, t, t->k.drop, t->v.drop); }
+W_RT void w_map_share_kids(void *m, const WPair *t) { w_map_each((WMapAny *)m, t, t->k.share, t->v.share); }
+static int64_t w_map_find(WMapAny *m, void *k, const WPair *t) {
+  uint64_t mask = (uint64_t)m->icap - 1;
+  for (uint64_t h = w_key_hash(k, t) & mask;; h = (h + 1) & mask) {
+    int64_t j = ((int64_t *)m->idx)[h];
+    if (j < 0) return -1;
+    if (((uint8_t *)m->live)[j] && w_key_same(w_nth(m->keys, j, t->k.size), k, t)) return j;
+  }
+}
+/* the first free place of idx for entry j */
+static void w_map_place(WMapAny *m, int64_t j, const WPair *t) {
+  uint64_t mask = (uint64_t)m->icap - 1, h = w_key_hash(w_nth(m->keys, j, t->k.size), t) & mask;
+  while (((int64_t *)m->idx)[h] >= 0) h = (h + 1) & mask;
+  ((int64_t *)m->idx)[h] = j;
+}
+static void w_map_rehash(WMapAny *m, int64_t cap, const WPair *t) {
+  uint8_t *live = (uint8_t *)m->live;
+  int64_t w = 0;
+  for (int64_t i = 0; i < m->n; i++)
+    if (live[i]) {
+      if (w != i) {
+        memcpy(w_nth(m->keys, w, t->k.size), w_nth(m->keys, i, t->k.size), (size_t)t->k.size);
+        memcpy(w_nth(m->vals, w, t->v.size), w_nth(m->vals, i, t->v.size), (size_t)t->v.size);
+        live[w] = 1;
+      }
+      w++;
+    }
+  m->n = w;
+  if (cap != m->cap) {
+    m->keys = w_brealloc(m->keys, w_bytes(cap, (size_t)t->k.size));
+    m->vals = w_brealloc(m->vals, w_bytes(cap, (size_t)t->v.size));
+    m->live = w_brealloc(m->live, (size_t)cap);
+    m->cap = cap;
+  }
+  int64_t icap = 16;
+  while (icap < 2 * cap) icap *= 2;
+  w_free(m->idx);
+  m->idx = w_alloc(w_bytes(icap, sizeof(int64_t)));
+  m->icap = icap;
+  memset(m->idx, 0xff, (size_t)icap * sizeof(int64_t));
+  for (int64_t j = 0; j < m->n; j++) w_map_place(m, j, t);
+}
+static void w_map_insert(WMapAny *m, void *k, void *v, const WPair *t) {
+  if (m->n == m->cap) {
+    if (m->cap > INT64_MAX / 4) w_oom();
+    w_map_rehash(m, m->len * 2 < m->cap ? m->cap : m->cap * 2, t);
+  }
+  int64_t j = m->n++;
+  memcpy(w_nth(m->keys, j, t->k.size), k, (size_t)t->k.size);
+  memcpy(w_nth(m->vals, j, t->v.size), v, (size_t)t->v.size);
+  ((uint8_t *)m->live)[j] = 1;
+  m->len++;
+  w_map_place(m, j, t);
+}
+W_RT void w_map_unique(void **p, const WPair *t) {
+  WMapAny *m = (WMapAny *)*p;
+  if (w_rc_unique(&m->rc)) return;
+  WMapAny *c = (WMapAny *)w_map_new(t);
+  for (int64_t i = 0; i < m->n; i++)
+    if (((uint8_t *)m->live)[i]) {
+      char *k = w_nth(m->keys, i, t->k.size), *v = w_nth(m->vals, i, t->v.size);
+      if (t->k.dup) t->k.dup(k);
+      if (t->v.dup) t->v.dup(v);
+      w_map_insert(c, k, v, t);
+    }
+  *p = c;
+  if (w_rc_dec(&m->rc)) w_release(m);
+}
+W_RT void *w_map_get(void *o, void *k, const WPair *t) {
+  WMapAny *m = (WMapAny *)o;
+  int64_t j = w_map_find(m, k, t);
+  return j < 0 ? NULL : w_nth(m->vals, j, t->v.size);
+}
+W_RT void *w_map_slot(void *m, void *k, const char *where, const WPair *t) {
+  void *v = w_map_get(m, k, t);
+  if (!v) {
+    WBuf b;
+    buf_init(&b);
+    if (t->kind) Str_show(&b, *(WStr **)k, false);
+    else Int_show(&b, *(int64_t *)k, false);
+    w_panic_key(&b, where);
+  }
+  return v;
+}
+W_RT void w_map_put(void **p, void *k, void *v, const WPair *t) {
+  w_map_unique(p, t);
+  WMapAny *m = (WMapAny *)*p;
+  int64_t j = w_map_find(m, k, t);
+  if (j < 0) { w_map_insert(m, k, v, t); return; }
+  void *old = w_nth(m->vals, j, t->v.size);
+  if (t->k.drop) t->k.drop(k);
+  if (t->v.drop) t->v.drop(old);
+  memcpy(old, v, (size_t)t->v.size);
+}
+W_RT void w_map_remove(void **p, void *k, const WPair *t) {
+  w_map_unique(p, t);
+  WMapAny *m = (WMapAny *)*p;
+  int64_t j = w_map_find(m, k, t);
+  if (j >= 0) {
+    if (t->k.drop) t->k.drop(w_nth(m->keys, j, t->k.size));
+    if (t->v.drop) t->v.drop(w_nth(m->vals, j, t->v.size));
+    ((uint8_t *)m->live)[j] = 0;
+    m->len--;
+  }
+  if (t->k.drop) t->k.drop(k);
+}
+/* The keys (part -1), the values (-2), or the entries: (key, value) pairs,
+   the value part bytes in. */
+W_RT void *w_map_list(void *o, const WElem *item, int64_t part, const WPair *t) {
+  WMapAny *m = (WMapAny *)o;
+  WListAny *l = w_list_new(m->len, item);
+  for (int64_t i = 0; i < m->n; i++)
+    if (((uint8_t *)m->live)[i]) {
+      char *to = w_nth(l->data, l->len++, item->size);
+      if (part != -2) memcpy(to, w_nth(m->keys, i, t->k.size), (size_t)t->k.size);
+      if (part != -1) memcpy(part >= 0 ? to + part : to, w_nth(m->vals, i, t->v.size), (size_t)t->v.size);
+      if (item->dup) item->dup(to);
+    }
+  return l;
+}
+
 W_RT void Clo_drop(WClo *c) {
   if (!w_rc_dec(&c->rc)) return;
   if (((WHdr *)c - 1)->kids == (void (*)(void *))c->drop) { w_release(c); return; }  /* captures that hold closures */

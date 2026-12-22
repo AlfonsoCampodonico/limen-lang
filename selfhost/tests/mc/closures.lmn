@@ -1,0 +1,163 @@
+// Closures, changed arguments, places inside places, lists and maps, as the
+// debug backend writes them itself.
+enum Tree {
+    Leaf(Int),
+    Node(Str, List[Tree]),
+    Pair(Tree, Tree),
+}
+
+struct Item {
+    name: Str,
+    tags: List[Str],
+    counts: Map[Str, Int],
+    grid: Array[Int, 3],
+    small: UInt8,
+}
+
+struct Box {
+    items: List[Item],
+    by_id: Map[Int, List[Str]],
+    f: fn(Int) -> Int,
+}
+
+interface Speak {
+    fn say(self) -> Str
+}
+
+fn say(self: Item) -> Str {
+    "I am {self.name}"
+}
+
+fn sum(t: Tree) -> Int {
+    match t {
+        Leaf(n) => n,
+        Node("skip", _) => 0,
+        Node(_, ts) => ts.map(sum).fold(0, |a, b| a + b),
+        Pair(a, b) => sum(a) + sum(b),
+    }
+}
+
+fn bump(mut n: Int, by: Int) -> Int {
+    n = n + by
+    n
+}
+
+fn add(mut xs: List[Str], x: Str) {
+    xs.push(x)
+}
+
+fn new_item(name: Str) -> Item {
+    Item { name, tags: [], counts: map(), grid: [1, 2, 3], small: 250 }
+}
+
+fn adder(k: Int, names: List[Str]) -> fn(Int) -> Str {
+    |x| "{x + k} {names.join("/")}"
+}
+
+fn twice(f: fn(mut Int), mut n: Int) {
+    f(mut n)
+    f(mut n)
+}
+
+fn many(a: Int, b: Int, c: Int, d: Int, e: Int, g: Int, h: Float, i: Str) -> fn(Int, Int, Int, Int, Int, Int, Int) -> Str {
+    |p, q, r, s, t, u, v| "{a + p} {b + q} {c + r} {d + s} {e + t} {g + u} {h} {i} {v}"
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    // closures: none, one, and several captures, of every kind of value
+    let f = adder(10, ["a", "b"])
+    out.print(f(1))
+    out.print([1, 2, 3].map(f).join(","))
+    out.print(many(1, 2, 3, 4, 5, 6, 1.5, "s")(10, 20, 30, 40, 50, 60, 70))
+    let it = new_item("cap")
+    let show = |n: Int| "{it.name} {it.grid[n]} {it.small}"
+    out.print(show(2))
+    let mut n = 1
+    twice(|mut x: Int| { x = x * 3 }, mut n)
+    out.print("{n}")
+    // places: a field, an item, an item's field, a map's value
+    let mut b = Box { items: [new_item("x"), new_item("y")], by_id: map(), f: |x| x + 1 }
+    let before = b
+    b.items[1].tags.push("t")
+    add(mut b.items[1].tags, "u")
+    b.items[0].grid[1] = 42
+    let _ = bump(mut b.items[0].grid[2], 5)
+    b.items[0].counts["k"] = 1
+    b.items[0].counts["k"] = b.items[0].counts["k"] + 1
+    let _ = bump(mut b.items[0].counts["k"], 7)
+    b.by_id[3] = ["three"]
+    b.by_id[3].push("drei")
+    b.items[1].name = b.items[0].name + "!"
+    b.f = |x| x * n
+    out.print("{b.items[0].grid} {b.items[0].counts} {b.items[1].tags} {b.items[1].name} {b.by_id} {(b.f)(5)}")
+    out.print("{before.items[0].grid} {before.items[1].tags} {before.by_id.len()} {(before.f)(5)}")
+    // lists
+    let mut xs = ["p", "q", "r", "s"]
+    let ys = xs + ["t"] + xs.skip(2) + xs.take(1) + ys_of(3)
+    xs.truncate(2)
+    out.print("{xs} {ys} {ys.skip(1).take(2)} {ys.get(1)} {ys.get(99)} {ys.first()} {ys.last()} {xs.is_empty()}")
+    let shared = ys
+    let mut zs = ys
+    zs.truncate(1)
+    zs[0] = "changed"
+    out.print("{zs} {shared.len()}")
+    // maps: growing, holes, copies
+    let mut m: Map[Str, Item] = map()
+    for i in 0..<100 {
+        m["k{i}"] = new_item("v{i}")
+    }
+    let copy = m
+    for i in 0..<90 {
+        m.remove("k{i}")
+    }
+    m["k95"].tags.push("late")
+    out.print("{m.len()} {copy.len()} {m.keys()} {m["k95"].tags} {copy["k95"].tags} {m.contains("k1")} {copy.contains("k1")}")
+    out.print("{m.get("k99").map(|i| i.name)} {m.get("k1").is_none()} {m.values().len()} {m.entries()[0].0} {m.entries()[0].1.name}")
+    let mut ints: Map[Int, Int] = map()
+    for i in 0..<50 {
+        ints[i % 7] = i
+    }
+    out.print("{ints}")
+    // boxed enums and Str patterns
+    let t = Node("root", [Leaf(1), Pair(Leaf(2), Node("skip", [Leaf(100)])), Leaf(4)])
+    out.print("{sum(t)} {t}")
+    // text and shifts
+    let s = "Hello, World"
+    out.print("{s.contains("World")} {s.index_of("o")} {s.index_of("z")} {s.to_upper()} {s < "I"} {s >= "I"} {s == "Hello"} {s != "Hello"} {"42".parse_int()} {"x".parse_int()}")
+    let k = xs.len() * 31
+    out.print("{1 << k} {-8 >> 1} {-8 >> (k + 9)} {1 << (k + 9)} {3.min(k)} {3.max(k)}")
+    let small = it.small + 10
+    out.print("{small} {it.small > small}")
+    // across tasks: what a closure holds is shared first
+    let names = ["a", "b", "c"]
+    let deep = Node("deep", [Leaf(5)])
+    let total = atomic(0)
+    group g {
+        g.go(|| {
+            let _ = total.add(names.len() + sum(deep))
+        })
+        g.go(|| {
+            let _ = total.add(m.len() + it.grid[0])
+        })
+    }
+    out.print("{total.get()} {names} {deep} {m.len()}")
+    let d: dyn Speak = it
+    let talk = || d.say()
+    out.print(talk())
+    // panics reach the boundary, with what they held dropped
+    let r = catch(|| ys[xs.len() * 10])
+    out.print("{r}")
+    let r2 = catch(|| m["nope"].name)
+    out.print("{r2}")
+    let r3 = catch(|| 1 << (0 - xs.len()))
+    out.print("{r3}")
+}
+
+fn ys_of(n: Int) -> List[Str] {
+    let mut out: List[Str] = []
+    for i in 0..<n {
+        out.push("y{i}")
+    }
+    out
+}

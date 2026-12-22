@@ -54,6 +54,7 @@ use mcp
 use native
 use own
 use package
+use par
 use paths
 use phases
 use pkgcmds
@@ -535,10 +536,10 @@ fn checked_with(fs: Fs, place: disk.Place, p: loader.Program, tm: Option[phases.
 // that says something of platforms was checked for all of them, and what
 // those functions give on this machine is said too.
 fn with_consts(cx: Ctx, file: Str, f: Front) -> Front {
-    if !f.errors.is_empty() || consts.of(f.loaded.items, map()).is_empty() || !says_platform(f) {
+    if !f.errors.is_empty() || consts.of(f.loaded.items, map()).is_empty() || !says_platform(f.loaded) {
         return f
     }
-    let (g, _) = on_platform(cx, None, file, cx.git, f, None)
+    let g = on_platform(cx, None, file, cx.git, f)
     { f with errors: g.errors, all: g.errors + f.all }
 }
 
@@ -1126,8 +1127,8 @@ fn built(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, need: St
     // a development build (`build --dev`, `run`, `test`) skips what only
     // finds mistakes: the warnings are for `check`, `check --strict` and
     // the editor
-    let (loaded, plan) = if units_build(n, m) && env.get("LIMEN_KEEP_CHECKED") != Some("0") { dev_load(cx, n, file, git, m.tests)? } else { (load_with(err, fs, cx.place, file, m.dev, git, cx.tm)?, None) }
-    let (pf, plan) = on_platform(cx, m.on, file, git, loaded, plan)
+    let (loaded, plan) = if units_build(n, m) && env.get("LIMEN_KEEP_CHECKED") != Some("0") { dev_load(cx, m.on, n, file, git, m.tests)? } else { (load_with(err, fs, cx.place, file, m.dev, git, cx.tm)?, None) }
+    let pf = if plan.is_some() { loaded } else { on_platform(cx, m.on, file, git, loaded) }
     let mut f = pf
     if m.dev {
         f.warnings = []
@@ -1137,7 +1138,7 @@ fn built(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, need: St
         // a unit whose bodies went unchecked has to be lowered after all
         // (its objects are gone from the cache): the whole program again
         Err(code) if code == unchecked() => {
-            let mut f = load_with(err, fs, cx.place, file, m.dev, git, cx.tm)?
+            let mut f = on_platform(cx, m.on, file, git, load_with(err, fs, cx.place, file, m.dev, git, cx.tm)?)
             f.warnings = []
             f.all = f.errors
             built_front(cx, exec, env, rand, file, m, need, slot, f, None)
@@ -1150,29 +1151,35 @@ fn built(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, need: St
 // Platforms): `@os`, `@arch` or `platform.`. Only such a program needs
 // what `on_platform` does; the text is looked at, not the items, since a
 // development build may have left unchanged bodies out.
-fn says_platform(f: Front) -> Bool {
-    f.loaded.files.any(|s| s.text.contains("platform.") || s.text.contains("@os") || s.text.contains("@arch"))
+fn says_platform(p: loader.Program) -> Bool {
+    p.files.any(|s| s.text.contains("platform.") || s.text.contains("@os") || s.text.contains("@arch"))
 }
 
 // The program `f` (checked for every platform) as a build for `on` (this machine)
 // sees it: loaded again in full, what other platforms are for left out
 // (selfhost/prune.lmn) and checked again. The warnings stay those of the
 // whole program.
-fn on_platform(cx: Ctx, on: Option[target.Target], file: Str, git: gitdeps.Git, f: Front, plan: Option[Plan]) -> (Front, Option[Plan]) {
-    if !f.errors.is_empty() || !says_platform(f) {
-        return (f, plan)
+fn on_platform(cx: Ctx, on: Option[target.Target], file: Str, git: gitdeps.Git, f: Front) -> Front {
+    if !f.errors.is_empty() || !says_platform(f.loaded) || !platforms.mentioned(f.loaded.items) {
+        return f
     }
     let p = loader.load_timed(cx.fs, sources.std(), cx.place, file, Some(git), cx.tm)
-    if !p.diags.is_empty() || !platforms.mentioned(p.items) {
-        return (if p.diags.is_empty() { checked(cx.fs, cx.place, p, cx.tm) } else { f }, None)
+    if !p.diags.is_empty() {
+        return f
+    }
+    let g = checked(cx.fs, cx.place, narrowed(cx, on, p) ?? p, cx.tm)
+    if g.errors.is_empty() { { g with warnings: f.warnings, all: g.errors + f.warnings } } else { g }
+}
+
+// The program `p`, loaded and not checked, as a build for `on` sees it;
+// None when that is all of it.
+fn narrowed(cx: Ctx, on: Option[target.Target], p: loader.Program) -> Option[loader.Program] {
+    if !says_platform(p) || !platforms.mentioned(p.items) {
+        return None
     }
     let (os, arch) = (cx.platform)(on)
     let pr = prune.for_platform(p.items, os, arch, p.next_id)
-    let g = checked(cx.fs, cx.place, { p with items: pr.items, next_id: pr.next_id }, cx.tm)
-    if !g.errors.is_empty() {
-        return (g, None)
-    }
-    ({ g with warnings: f.warnings, all: g.errors + f.warnings }, None)
+    Some({ p with items: pr.items, next_id: pr.next_id })
 }
 
 // Whether a build is made of units (native.unit_objects): a development
@@ -1296,7 +1303,7 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, ne
         let tmp = exe + ".units-" + nonce
         // LIMEN_BACKEND=native: the units' functions as machine code
         // (selfhost/mc.lmn)
-        let machine = if n.var("LIMEN_BACKEND") == "native" { native_for(m.on, exec, env) } else { "" }
+        let machine = if n.var("LIMEN_BACKEND") == "native" { native_for(n, m.on, exec, env) } else { "" }
         let backend = if machine != "" { "native" } else { "c" }
         let (m0, k0) = match plan {
             Some(p) => (p.memo, p.known),
@@ -1318,9 +1325,11 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, ne
         }
         let ds = lower.declare(c.prelude, c.items, c.cx, c.state, true, false)
         let starts = diag.starts(f.files)
-        let objs = builder.unit_objects(units, us.part, |u, roots| if skipped.contains(u) { None } else {
-            Some(unit_c(ds, f.files, starts, m.tests && u == "", u, roots, if backend == "native" { (machine, us.part) } else { ("", "") }))
-        }, |requests| part_c(ds, f.files, starts, requests), tmp)
+        let how = if backend == "native" { (machine, us.part) } else { ("", "") }
+        let part = if backend == "native" { "native\0" + machine + "\0" + us.part } else { us.part }
+        let objs = builder.unit_objects(units, part, |u, roots| if skipped.contains(u) { None } else {
+            Some(unit_c(ds, f.files, starts, m.tests && u == "", u, roots, how))
+        }, |requests| part_c(ds, f.files, starts, requests, how), tmp)
         gitdeps.remove_all(fs, cx.place.locate(tmp))
         let t0 = phases.mark(cx.tm, "units", t0)
         if objs.is_none() && !skipped.is_empty() {
@@ -1889,7 +1898,7 @@ fn eval_cmd(cx: Ctx, root: Root, file: Str, args: List[Str]) -> Int {
         report(cx.err, f)
         return 1
     }
-    let (f, _) = on_platform(cx, None, file, cx.git, f, None)
+    let f = on_platform(cx, None, file, cx.git, f)
     if !f.errors.is_empty() {
         report(cx.err, f)
         return 1
@@ -2158,8 +2167,11 @@ fn checked_magic() -> Str {
 }
 
 // `load_with` for a development build made of units: the program loaded,
-// then checked but for the bodies of the units it can leave unchecked.
-fn dev_load(cx: Ctx, n: native.Setting, file: Str, git: gitdeps.Git, tests: Bool) -> Result[(Front, Option[Plan]), Int] {
+// then checked but for the bodies of the units it can leave unchecked. A
+// program that says something of platforms is checked for all of them, then
+// as the build's own sees it (`narrowed`), which is what comes back and
+// what the record is of.
+fn dev_load(cx: Ctx, on: Option[target.Target], n: native.Setting, file: Str, git: gitdeps.Git, tests: Bool) -> Result[(Front, Option[Plan]), Int] {
     let (fs, place, tm) = (cx.fs, cx.place, cx.tm)
     if !fs.exists(place.locate(file)) {
         cx.err.print("limen: {file}: No such file or directory")
@@ -2232,26 +2244,35 @@ fn dev_load(cx: Ctx, n: native.Setting, file: Str, git: gitdeps.Git, tests: Bool
         return Ok((checked(fs, place, if lazy.is_empty() { p } else { loader.load_timed(fs, sources.std(), place, file, Some(git), tm) }, tm), None))
     }
     let t0 = phases.now(tm)
-    let (skipped, skip) = plan_skips(p, tests, kept, ran, mut memo, mut known)
+    let q = narrowed(cx, on, p)
+    let (skipped, skip) = plan_skips(q ?? p, tests, kept, ran, mut memo, mut known)
     let unparsed = p.files.with_index().filter(|x| lazy.contains(x.1.path) && !skip.contains(x.0))
-    let (p, skipped, skip) = if unparsed.is_empty() { (p, skipped, skip) } else {
+    let (p, q, skipped, skip) = if unparsed.is_empty() { (p, q, skipped, skip) } else {
         let p = loader.load_timed(fs, sources.std(), place, file, Some(git), tm)
         if !p.diags.is_empty() {
             return Ok((checked(fs, place, p, tm), None))
         }
-        let (a, b) = plan_skips(p, tests, kept, ran, mut memo, mut known)
-        (p, a, b)
+        let q = narrowed(cx, on, p)
+        let (a, b) = plan_skips(q ?? p, tests, kept, ran, mut memo, mut known)
+        (p, q, a, b)
     }
     // the bodies left unchecked are left out, so nothing after the checker
     // (the conversions json and the others write) looks at them
-    let items = if skip.is_empty() { p.items } else {
-        p.items.map(|i| match i {
+    let bare = |items: List[ast.Item]| if skip.is_empty() { items } else {
+        items.map(|i| match i {
             IFn(d) if d.generics.is_empty() && skip.contains(d.span.file) => IFn({ d with body: ast.Block { stmts: [], tail: None, span: d.body.span } }),
             _ => i,
         })
     }
     let _ = phases.noted(tm, "plan", t0, "{skipped.len()} units kept")
-    let f = checked_with(fs, place, { p with items }, tm, skip, used, true)
+    let f = checked_with(fs, place, { p with items: bare(p.items) }, tm, skip, used, true)
+    let f = match q {
+        Some(q) if f.errors.is_empty() => {
+            let g = checked_with(fs, place, { q with items: bare(q.items) }, tm, skip, used, true)
+            if g.errors.is_empty() { { g with warnings: f.warnings, all: g.errors + f.warnings } } else { g }
+        },
+        _ => f,
+    }
     // with nothing left unchecked, all of them ran
     let ran = if skipped.is_empty() { Ran { context: "", values: map(), files: map() } } else { ran }
     Ok((f, Some(Plan { record, skipped, used, memo, known, ran })))
@@ -2362,8 +2383,13 @@ fn keep_checked(fs: Fs, n: native.Setting, p: Plan, us: Units, f: Front, used: L
 }
 
 // The machine a build is for, as the debug backend names it (`uname
-// -sm`'s words), or "" when it makes no code for it.
-fn native_for(on: Option[target.Target], exec: Exec, env: Env) -> Str {
+// -sm`'s words), or "" when it makes no code for it. Where LIMEN_PLATFORM
+// stands in for the machine, the code is still this machine's C compiler's,
+// unless CC names another.
+fn native_for(n: native.Setting, on: Option[target.Target], exec: Exec, env: Env) -> Str {
+    if on.is_none() && n.var("CC") == "" && target.platform(None, exec, env) != target.machine(exec) {
+        return ""
+    }
     match target.platform(on, exec, env) {
         ("macos", "arm64") => "Darwin arm64",
         ("linux", "arm64") => "Linux aarch64",
@@ -2511,28 +2537,65 @@ fn unit_c(ds: lower.Decls, files: List[diag.Source], starts: List[List[Int]], te
         requests[lower.encode_request(r)] = true
     }
     if machine.0 != "" {
-        // the debug backend writes what it can; the rest is C beside it:
-        // thunks, named by their text, which any unit may share, and the
-        // functions left to C whole
-        let m = mc.unit(ro, files, starts, prog.fns, exported, "_" + hash.md5_hex(("thunks\0" + machine.1).to_bytes()).slice(0, 8), machine.0)
-        // a thunk that makes a closure with captures stays with the
-        // closure's function, whose C defines the closure's environment
-        let shared = |f: ir.Fn| f.fname.starts_with("wth_") && !makes_env(f.body)
-        let thunks = m.side.filter(shared)
-        let whole = m.side.filter(|f| !shared(f))
-        let mut beside = exported
-        for f in m.side + m.natives {
-            beside[f.fname] = true
-        }
-        // with nothing left for C (no fallbacks or entry), the unit is its
-        // object alone
-        let alone = whole.is_empty() && prog.main == "" && prog.tests.is_empty() && prog.benches.is_empty()
-        let side = if alone { "" } else { cgen.unit_program(ro, files, starts, { prog with fns: whole }, sources.runtime(), uses.externs + m.natives + thunks, beside) }
-        let tc = || if thunks.is_empty() { "" } else { weak_thunks(cgen.unit_program(ro, files, starts, { prog with fns: thunks, main: "", tests: [], benches: [] }, sources.runtime(), uses.externs + m.natives + whole, beside)) }
-        let written = if m.obj.apple { macho.write(m.obj) } else { elf.write(m.obj) }
-        return native.UnitC { c: side, calls: calls.keys().sort(), requests: requests.keys().sort(), obj: written.to_str(), thunks: tc, thunk_names: thunks.map(|f| f.fname).sort() }
+        return native_c(ro, files, starts, prog, uses, exported, machine, 1, None)
     }
-    native.UnitC { c: cgen.unit_program(ro, files, starts, prog, sources.runtime(), uses.externs, exported), calls: calls.keys().sort(), requests: requests.keys().sort(), obj: "", thunks: || "", thunk_names: [] }
+    native.UnitC { c: cgen.unit_program(ro, files, starts, prog, sources.runtime(), uses.externs, exported), calls: calls.keys().sort(), requests: requests.keys().sort(), objs: [], thunks: || "", thunk_names: [] }
+}
+
+// A unit's functions by the debug backend, which writes what it can; the
+// rest is C beside it: thunks, named by their text, which any unit may
+// share, and the functions left to C whole. `cores`: so many objects,
+// written at once.
+fn native_c(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], prog: ir.Program, uses: lower.Uses, exported: Map[Str, Bool], machine: (Str, Str), cores: Int, keep: Option[List[Str]]) -> native.UnitC {
+    let tag = "_" + hash.md5_hex(("thunks\0" + machine.1).to_bytes()).slice(0, 8)
+    let parts = par.tasks((0..<cores).map(|k| k), |k| {
+        let m = mc.unit(ro, files, starts, prog.fns, exported, tag, machine.0, k, cores)
+        let written = if m.obj.apple { macho.write(m.obj) } else { elf.write(m.obj) }
+        (written.to_str(), m.side, m.natives)
+    })
+    let natives = parts.flat_map(|p| p.2)
+    // the same thunk may be in two of them
+    let mut seen: Map[Str, Bool] = map()
+    let mut left: List[ir.Fn] = []
+    for p in parts {
+        for f in p.1 {
+            if !seen.contains(f.fname) {
+                seen[f.fname] = true
+                left.push(f)
+            }
+        }
+    }
+    // a thunk that makes a closure with captures stays with the
+    // closure's function, whose C defines the closure's environment
+    let shared = |f: ir.Fn| f.fname.starts_with("wth_") && !makes_env(f.body)
+    let thunks = left.filter(shared)
+    let whole = left.filter(|f| !shared(f))
+    let mut beside = exported
+    // in the shared part, a function left to C whole is written as static:
+    // splitting the C moves those, and leaves the ones it keeps to be called
+    for f in (if keep.is_some() { thunks } else { left }) + natives {
+        beside[f.fname] = true
+    }
+    // with nothing left for C (no fallbacks or entry), the unit is its
+    // objects alone
+    let alone = whole.is_empty() && prog.main == "" && prog.tests.is_empty() && prog.benches.is_empty()
+    let side = if alone { "" } else { cgen.unit_program(ro, files, starts, { prog with fns: whole }, sources.runtime(), uses.externs + natives + thunks, beside) }
+    let tc = || if thunks.is_empty() { "" } else { weak_thunks(cgen.unit_program(ro, files, starts, { prog with fns: thunks, main: "", tests: [], benches: [] }, sources.runtime(), uses.externs + natives + whole, beside)) }
+    let asked = match keep {
+        // the shared part's: what stays a function others can call when its
+        // C is split
+        Some(ks) => ks + left.map(|f| f.fname),
+        None => sorted_set(uses.requests.map(lower.encode_request)),
+    }
+    native.UnitC { c: side, calls: sorted_set(uses.calls), requests: asked, objs: parts.map(|p| p.0), thunks: tc, thunk_names: thunks.map(|f| f.fname).sort() }
+}
+
+fn sorted_set(xs: List[Str]) -> List[Str] {
+    let mut out: Map[Str, Bool] = map()
+    for x in xs {
+        out[x] = true
+    }
+    out.keys().sort()
 }
 
 fn makes_env(ss: List[ir.Stmt]) -> Bool {
@@ -2552,7 +2615,7 @@ fn weak_thunks(c: Str) -> Str {
 // the instances the units request (lower.encode_request) and what they
 // reach, every other function another unit's; with the names of the
 // functions the units call (UnitC.requests), which stay external.
-fn part_c(ds: lower.Decls, files: List[diag.Source], starts: List[List[Int]], requests: List[Str]) -> Option[native.UnitC] {
+fn part_c(ds: lower.Decls, files: List[diag.Source], starts: List[List[Int]], requests: List[Str], machine: (Str, Str)) -> Option[native.UnitC] {
     let mut part: List[(Str, Str, List[(Str, types.Ty)])] = []
     for r in requests {
         part.push(lower.decode_request(r)?)
@@ -2562,14 +2625,17 @@ fn part_c(ds: lower.Decls, files: List[diag.Source], starts: List[List[Int]], re
     for f in uses.externs {
         exported[f.fname] = true
     }
-    let prog = pure.cse(prog, false)
+    let prog = if machine.0 == "" { pure.cse(prog, false) } else { prog }
     let prog = { prog with fns: prog.fns.map(own.function) }
     let mut calls: Map[Str, Bool] = map()
     for n in uses.calls {
         calls[n] = true
     }
     let keep = part.map(|r| if r.2.is_empty() { lower.c_name(r.1) } else { lower.unit_instance_name(lower.c_name(r.1), r.0) })
-    Some(native.UnitC { c: cgen.unit_program(ro, files, starts, prog, sources.runtime(), uses.externs, exported), calls: calls.keys().sort(), requests: keep, obj: "", thunks: || "", thunk_names: [] })
+    if machine.0 != "" {
+        return Some(native_c(ro, files, starts, prog, uses, exported, machine, 4, Some(keep)))
+    }
+    Some(native.UnitC { c: cgen.unit_program(ro, files, starts, prog, sources.runtime(), uses.externs, exported), calls: calls.keys().sort(), requests: keep, objs: [], thunks: || "", thunk_names: [] })
 }
 
 // ---------- run, test, new: what bin/main.ml did ----------

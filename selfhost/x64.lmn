@@ -433,6 +433,13 @@ pub fn call_reg(mut b: Bytes, r: Int) {
     rm_reg(mut b, [], false, [255], 2, r, false)
 }
 
+// Copy rcx words from [rsi] to [rdi].
+pub fn rep_movsq(mut b: Bytes) {
+    u8(mut b, 243)
+    u8(mut b, 72)
+    u8(mut b, 165)
+}
+
 pub fn ret(mut b: Bytes) {
     u8(mut b, 195)
 }

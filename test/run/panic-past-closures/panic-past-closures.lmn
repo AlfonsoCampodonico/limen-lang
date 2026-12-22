@@ -1,0 +1,42 @@
+struct Fam {
+    name: Str,
+    labels: List[Str],
+    collect: fn() -> List[Int],
+}
+
+struct Reg {
+    add: fn(Fam) -> (),
+    n: Int,
+}
+
+fn reg() -> Reg {
+    let fams: Shared[List[Str]] = shared([])
+    Reg { n: 1, add: |f: Fam| {
+        if f.name == "bad" {
+            panic("no {f.name}")
+        }
+        fams.update(|fs| fs + [f.name])
+        ()
+    } }
+}
+
+fn family[T](self: Reg, name: Str, labels: List[Str], make: fn() -> T) -> fn(Int) -> T {
+    let only = make()
+    (self.add)(Fam { name, labels, collect: || [1] })
+    |i: Int| only
+}
+
+fn main(root: Root) {
+    let r = reg()
+    let f = r.family("ok", ["a"], || [1, 2])
+    root.stdout.print("{f(1)}")
+    for i in 0..<4 {
+        let e = catch(|| r.family("bad", [], || "x{i}")(i))
+        match e {
+            Ok(v) => root.stdout.print(v),
+            Err(p) => root.stdout.print("{p}"),
+        }
+    }
+    let f = r.family("ok2", ["a"], || [1, 2])
+    root.stdout.print("{f(1)}")
+}
