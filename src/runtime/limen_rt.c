@@ -3065,7 +3065,10 @@ static void (*w_group_forget)(WGroup *g);
 W_RT WGroup *w_group_new(int ordered) {
   /* through pointers, so that a program without groups does not hold the
      code of joining one (in the WebAssembly build, of switching stacks) */
-  w_group_abandon = w_group_cleanup; w_group_forget = w_group_release_tasks;
+  /* every group stores the same two, from any thread: atomically, since a
+     plain store would be a data race */
+  __atomic_store_n(&w_group_abandon, w_group_cleanup, __ATOMIC_RELAXED);
+  __atomic_store_n(&w_group_forget, w_group_release_tasks, __ATOMIC_RELAXED);
   WGroup *g = (WGroup *)w_alloc_k(sizeof(WGroup), WK_GROUP);
   memset(g, 0, sizeof *g);
   g->rc = 1; g->cap = 8;
@@ -3578,7 +3581,7 @@ W_RT void w_catch_release(WCatch *c) {
       WChan *ch = (WChan *)o;
       if (ch->edrop) for (int64_t i = 0; i < ch->len; i++) ch->edrop(ch->buf + ((ch->head + i) % ch->cap) * ch->esz);
     }
-    if (h->kind == WK_GROUP) w_group_abandon((WGroup *)o); /* its tasks still run: let them finish */
+    if (h->kind == WK_GROUP) __atomic_load_n(&w_group_abandon, __ATOMIC_RELAXED)((WGroup *)o); /* its tasks still run: let them finish */
   }
   /* 3. free them */
   while (end->next != end) {
@@ -3602,7 +3605,7 @@ W_RT void w_catch_release(WCatch *c) {
       }
       case WK_GROUP: {
         WGroup *g = (WGroup *)o;
-        w_group_forget(g);
+        __atomic_load_n(&w_group_forget, __ATOMIC_RELAXED)(g);
         pthread_mutex_destroy(&g->mu);
         free(g->tasks);
         w_free(o);
