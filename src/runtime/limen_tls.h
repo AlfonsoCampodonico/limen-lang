@@ -64,6 +64,14 @@ static void vtls_queue_err(char *err, size_t en, const char *what) {
   ERR_clear_error();
 }
 
+/* QUIC takes a handshake's secrets and transport parameters from OpenSSL.
+   Before 3.5 they come through these hooks, which a context must have before
+   a session is made from it (see the end of this file); without one of
+   QUIC's sessions they do nothing. */
+#if OPENSSL_VERSION_NUMBER < 0x30500000L
+#define VQUIC_HOOKS 1
+static void vquic_hooks(SSL_CTX *c);
+#endif
 static void vtls_common(SSL_CTX *c) {
   SSL_CTX_set_min_proto_version(c, TLS1_2_VERSION);
   /* writes may finish part of the data; a retried write may come from a
@@ -74,6 +82,9 @@ static void vtls_common(SSL_CTX *c) {
   opts |= SSL_OP_NO_RENEGOTIATION;
 #endif
   SSL_CTX_set_options(c, opts);
+#ifdef VQUIC_HOOKS
+  vquic_hooks(c);
+#endif
 }
 
 /* What every client context does: verify the server. */
@@ -704,8 +715,8 @@ static int vcrypto(int op, const unsigned char *a, size_t an, const unsigned cha
 
    QUIC (the quic module, in Limen) carries TLS 1.3's handshake messages in
    its own packets and encrypts with the secrets the handshake agrees on.
-   OpenSSL does the handshake alone, through SSL_set_quic_tls_cbs (3.5 or
-   later): nothing here touches a socket. A step hands it the peer's
+   OpenSSL does the handshake alone, through SSL_set_quic_tls_cbs since 3.5
+   and as told at vquic_hooks before: nothing here touches a socket. A step hands it the peer's
    messages of one level and gives back what happened, as a list of events,
    each a kind, a level (OpenSSL's: 0 initial, 2 handshake, 3 application),
    a 3-byte length and that many bytes:
@@ -729,6 +740,14 @@ typedef struct VQuic {
   size_t lent;          /* bytes of in[rl] OpenSSL is reading */
   VQuicBuf ev;          /* the events of this step */
   unsigned char *tp;    /* our transport parameters: OpenSSL keeps the pointer */
+  size_t tn;
+#ifdef VQUIC_HOOKS
+  /* the records OpenSSL reads are protected with the peer's secret: its
+     suite, key, IV and the number of the next record */
+  int suite, met;
+  unsigned char key[32], iv[12];
+  uint64_t seq;
+#endif
 } VQuic;
 /* A server's: its context, and its connections by the id quic gives each */
 typedef struct VQuicServer { SSL_CTX *ctx; pthread_mutex_t mu; VQuic *table[256]; } VQuicServer;
@@ -758,6 +777,9 @@ static void vquic_free(VQuic *q) {
   if (q->ev.p) OPENSSL_cleanse(q->ev.p, q->ev.cap);
   free(q->ev.p);
   free(q->tp);
+#ifdef VQUIC_HOOKS
+  OPENSSL_cleanse(q->key, sizeof q->key);
+#endif
   free(q);
 }
 static void vquic_server_free(VQuicServer *s) {
@@ -769,7 +791,15 @@ static void vquic_server_free(VQuicServer *s) {
   free(s);
 }
 
-#if OPENSSL_VERSION_NUMBER >= 0x30500000L
+static VQuic *vquic_made(SSL *ssl, int server, const unsigned char *tp, size_t tn, char *err, size_t en) {
+  VQuic *q = (VQuic *)calloc(1, sizeof *q);
+  if (q) { q->ssl = ssl; q->server = server; q->tp = (unsigned char *)malloc(tn ? tn : 1); q->tn = tn; }
+  if (!q || !q->tp) { if (q) vquic_free(q); else SSL_free(ssl); snprintf(err, en, "quic: out of memory"); return NULL; }
+  if (tn) memcpy(q->tp, tp, tn);
+  if (server) SSL_set_accept_state(ssl); else SSL_set_connect_state(ssl);
+  return q;
+}
+#ifndef VQUIC_HOOKS
 #include <openssl/core_dispatch.h>
 static int vquic_cb_send(SSL *s, const unsigned char *buf, size_t n, size_t *used, void *arg) {
   (void)s;
@@ -823,44 +853,156 @@ static const OSSL_DISPATCH vquic_cbs[] = {
   { OSSL_FUNC_SSL_QUIC_TLS_ALERT, (void (*)(void))vquic_cb_alert },
   { 0, NULL }
 };
-/* Is the OpenSSL that is loaded (not only the one compiled against) new
-   enough? */
-static int vquic_ok(char *err, size_t en) { (void)err; (void)en; return 1; }
 static VQuic *vquic_new(SSL *ssl, int server, const unsigned char *tp, size_t tn, char *err, size_t en) {
-  VQuic *q = (VQuic *)calloc(1, sizeof *q);
-  if (q) { q->ssl = ssl; q->server = server; q->tp = (unsigned char *)malloc(tn ? tn : 1); }
-  if (!q || !q->tp) { if (q) vquic_free(q); else SSL_free(ssl); snprintf(err, en, "quic: out of memory"); return NULL; }
-  if (tn) memcpy(q->tp, tp, tn);
-  if (server) SSL_set_accept_state(ssl); else SSL_set_connect_state(ssl);
-  if (SSL_set_quic_tls_cbs(ssl, vquic_cbs, q) != 1 || SSL_set_quic_tls_transport_params(ssl, q->tp, tn) != 1) {
+  VQuic *q = vquic_made(ssl, server, tp, tn, err, en);
+  if (q && (SSL_set_quic_tls_cbs(ssl, vquic_cbs, q) != 1 || SSL_set_quic_tls_transport_params(ssl, q->tp, tn) != 1)) {
     vquic_free(q); vtls_queue_err(err, en, "cannot start a QUIC handshake");
     return NULL;
   }
   return q;
 }
+static int vquic_feed(VQuic *q, int level, const unsigned char *p, size_t n) { return vquic_put(&q->in[level], p, n); }
+static int vquic_late(VQuic *q) { return q->in[q->rl].n > 0; }
 #else
-static int vquic_ok(char *err, size_t en) {
-  snprintf(err, en, "quic: needs OpenSSL 3.5 or later, and this is %s", OpenSSL_version(OPENSSL_VERSION));
-  char *v = strstr(err, "and this is OpenSSL ");   /* "OpenSSL 3.0.13 30 Jan 2024": the number alone */
-  if (v) {
-    v += 12;
-    memmove(v, v + 8, strlen(v + 8) + 1);
-    v[strcspn(v, " ")] = 0;
+/* An OpenSSL without QUIC's functions does TLS 1.3 over records, so it gets
+   records. What it writes goes nowhere: the messages in them come from its
+   message callback, which has them before they are encrypted. What it reads
+   are the peer's messages wrapped in records here, the way the peer would
+   have, with keys made from the peer's traffic secret. The secrets come from
+   the key log callback, and the transport parameters are an extension of
+   ours. */
+#define VQUIC_PARAMS 57   /* the extension quic_transport_parameters */
+static int vquic_index = -1;
+static pthread_once_t vquic_once = PTHREAD_ONCE_INIT;
+static void vquic_index_init(void) { vquic_index = SSL_get_ex_new_index(0, NULL, NULL, NULL, NULL); }
+static VQuic *vquic_of(const SSL *s) { return vquic_index < 0 ? NULL : (VQuic *)SSL_get_ex_data(s, vquic_index); }
+
+/* HKDF-Expand-Label with no context (RFC 8446, 7.1) */
+static int vquic_label(int sha384, const unsigned char *secret, size_t sn, const char *label, unsigned char *out, size_t n) {
+  unsigned char info[32], *o = NULL, want[2] = { (unsigned char)n, (unsigned char)sha384 };
+  size_t ln = strlen(label), on = 0;
+  char err[200];
+  info[0] = 0; info[1] = (unsigned char)n; info[2] = (unsigned char)(6 + ln);
+  memcpy(info + 3, "tls13 ", 6); memcpy(info + 9, label, ln); info[9 + ln] = 0;
+  if (vcrypto(11, secret, sn, info, 10 + ln, want, 2, NULL, 0, &o, &on, err, sizeof err) != 0) return 0;
+  memcpy(out, o, n);
+  OPENSSL_cleanse(o, on);
+  free(o);
+  return 1;
+}
+static void vquic_secret(const SSL *s, const char *line) {
+  VQuic *q = vquic_of(s);
+  if (!q) return;
+  static const struct { const char *name; int server, level; } kinds[] = {
+    { "CLIENT_HANDSHAKE_TRAFFIC_SECRET ", 0, 2 }, { "SERVER_HANDSHAKE_TRAFFIC_SECRET ", 1, 2 },
+    { "CLIENT_TRAFFIC_SECRET_0 ", 0, 3 }, { "SERVER_TRAFFIC_SECRET_0 ", 1, 3 } };
+  for (int i = 0; i < 4; i++) {
+    size_t k = strlen(kinds[i].name);
+    if (strncmp(line, kinds[i].name, k) != 0) continue;
+    const char *hex = strchr(line + k, ' ');   /* after the client's random */
+    unsigned char secret[EVP_MAX_MD_SIZE];
+    size_t n = 0;
+    int bad = !hex;
+    for (hex = hex ? hex + 1 : ""; !bad && hex[0] && hex[1] && n < sizeof secret; hex += 2) {
+      unsigned v;
+      if (sscanf(hex, "%2x", &v) != 1) bad = 1; else secret[n++] = (unsigned char)v;
+    }
+    const SSL_CIPHER *c = SSL_get_pending_cipher(s);
+    if (!c) c = SSL_get_current_cipher(s);
+    unsigned id = c ? SSL_CIPHER_get_protocol_id(c) : 0;
+    if (bad || id < 0x1301 || id > 0x1303) { q->failed = 1; return; }
+    unsigned char suite = (unsigned char)(id - 0x1300);
+    int write = kinds[i].server == q->server;
+    if (!write) {
+      q->suite = suite; q->seq = 0; q->rl = kinds[i].level;
+      if (!vquic_label(suite == 2, secret, n, "key", q->key, suite == 1 ? 16 : 32) || !vquic_label(suite == 2, secret, n, "iv", q->iv, 12)) q->failed = 1;
+    }
+    if (!vquic_event(q, write ? 3 : 2, kinds[i].level, &suite, 1, secret, n)) q->failed = 1;
+    OPENSSL_cleanse(secret, sizeof secret);
+    return;
   }
-  return 0;
+}
+static int vquic_ext_add(SSL *s, unsigned int ext, unsigned int context, const unsigned char **out, size_t *n, X509 *x, size_t chain, int *al, void *arg) {
+  (void)ext; (void)context; (void)x; (void)chain; (void)al; (void)arg;
+  VQuic *q = vquic_of(s);
+  if (!q) return 0;
+  *out = q->tp; *n = q->tn;
+  return 1;
+}
+static int vquic_ext_parse(SSL *s, unsigned int ext, unsigned int context, const unsigned char *in, size_t n, X509 *x, size_t chain, int *al, void *arg) {
+  (void)ext; (void)context; (void)x; (void)chain; (void)arg;
+  VQuic *q = vquic_of(s);
+  if (!q) return 1;
+  /* a client that is asked for another key share sends them twice */
+  if (!q->met && !vquic_event(q, 4, 0, in, n, NULL, 0)) { *al = SSL_AD_INTERNAL_ERROR; return 0; }
+  q->met = 1;
+  return 1;
+}
+static void vquic_hooks(SSL_CTX *c) {
+  pthread_once(&vquic_once, vquic_index_init);
+  SSL_CTX_set_keylog_callback(c, vquic_secret);
+  (void)SSL_CTX_add_custom_ext(c, VQUIC_PARAMS, SSL_EXT_CLIENT_HELLO | SSL_EXT_TLS1_3_ENCRYPTED_EXTENSIONS, vquic_ext_add, NULL, NULL, vquic_ext_parse, NULL);
+}
+static void vquic_message(int write, int version, int type, const void *buf, size_t n, SSL *s, void *arg) {
+  (void)version; (void)s;
+  VQuic *q = (VQuic *)arg;
+  const unsigned char *p = (const unsigned char *)buf;
+  if (!write || !n) return;
+  if (type == SSL3_RT_ALERT && n == 2 && p[1] != SSL3_AD_CLOSE_NOTIFY) (void)vquic_event(q, 5, 0, p + 1, 1, NULL, 0);
+  if (type != SSL3_RT_HANDSHAKE) return;
+  int level = p[0] == SSL3_MT_CLIENT_HELLO || p[0] == SSL3_MT_SERVER_HELLO ? 0 : p[0] == SSL3_MT_NEWSESSION_TICKET || p[0] == SSL3_MT_KEY_UPDATE ? 3 : 2;
+  if (!vquic_event(q, 1, level, p, n, NULL, 0)) q->failed = 1;
 }
 static VQuic *vquic_new(SSL *ssl, int server, const unsigned char *tp, size_t tn, char *err, size_t en) {
-  (void)server; (void)tp; (void)tn;
-  SSL_free(ssl); vquic_ok(err, en);
-  return NULL;
+  VQuic *q = vquic_made(ssl, server, tp, tn, err, en);
+  if (!q) return NULL;
+  BIO *in = BIO_new(BIO_s_mem()), *out = BIO_new(BIO_s_null());
+  if (!in || !out) { BIO_free(in); BIO_free(out); vquic_free(q); snprintf(err, en, "quic: out of memory"); return NULL; }
+  SSL_set_bio(ssl, in, out);
+  SSL_clear_options(ssl, SSL_OP_ENABLE_MIDDLEBOX_COMPAT);   /* RFC 9001, 8.4 */
+  SSL_set_msg_callback(ssl, vquic_message);
+  SSL_set_msg_callback_arg(ssl, q);
+  if (vquic_index < 0 || SSL_set_ex_data(ssl, vquic_index, q) != 1 || SSL_set_min_proto_version(ssl, TLS1_3_VERSION) != 1) {
+    vquic_free(q); vtls_queue_err(err, en, "cannot start a QUIC handshake");
+    return NULL;
+  }
+  return q;
 }
+/* The peer's messages, as the records OpenSSL waits for */
+static int vquic_feed(VQuic *q, int level, const unsigned char *p, size_t n) {
+  BIO *in = SSL_get_rbio(q->ssl);
+  if (level != 0 && level != q->rl) return 0;
+  while (n) {
+    size_t k = n < 16000 ? n : 16000, on = 0;
+    if (level == 0) {
+      unsigned char h[5] = { SSL3_RT_HANDSHAKE, 3, 3, (unsigned char)(k >> 8), (unsigned char)k };
+      if (BIO_write(in, h, 5) != 5 || BIO_write(in, p, (int)k) != (int)k) return 0;
+    } else {
+      unsigned char *plain = (unsigned char *)malloc(k + 1), *o = NULL, nonce[12];
+      unsigned char h[5] = { SSL3_RT_APPLICATION_DATA, 3, 3, (unsigned char)((k + 17) >> 8), (unsigned char)(k + 17) };
+      char err[200];
+      if (!plain) return 0;
+      memcpy(plain, p, k);
+      plain[k] = SSL3_RT_HANDSHAKE;   /* the record's true type */
+      memcpy(nonce, q->iv, 12);
+      for (int i = 0; i < 8; i++) nonce[11 - i] ^= (unsigned char)(q->seq >> (8 * i));
+      q->seq++;
+      int ok = vcrypto(q->suite == 3 ? 1 : 8, q->key, q->suite == 1 ? 16 : 32, nonce, 12, h, 5, plain, k + 1, &o, &on, err, sizeof err) == 0;
+      ok = ok && BIO_write(in, h, 5) == 5 && BIO_write(in, o, (int)on) == (int)on;
+      free(o); free(plain);
+      if (!ok) return 0;
+    }
+    p += k; n -= k;
+  }
+  return 1;
+}
+static int vquic_late(VQuic *q) { return BIO_pending(SSL_get_rbio(q->ssl)) > 0; }
 #endif
 
 /* A client's handshake: with's trust and certificate (NULL: the default),
    the server checked against host, offering the protocols in alpn (wire
    form) and the transport parameters in tp. NULL with err set on failure. */
 static VQuic *vquic_client(const VTlsClient *with, const char *host, const unsigned char *alpn, size_t an, const unsigned char *tp, size_t tn, char *err, size_t en) {
-  if (!vquic_ok(err, en)) return NULL;
   VTls *t = vtls_client(with, -1, host, 1, err, en);
   if (!t) return NULL;
   SSL *ssl = t->ssl;
@@ -875,7 +1017,6 @@ static int vquic_alpn_must(SSL *s, const unsigned char **out, unsigned char *out
   return r == SSL_TLSEXT_ERR_OK ? r : SSL_TLSEXT_ERR_ALERT_FATAL;
 }
 static VQuicServer *vquic_server(const char *cert, size_t cl, const char *key, size_t kl, const unsigned char *alpn, size_t an, char *err, size_t en) {
-  if (!vquic_ok(err, en)) return NULL;
   if (!an) { snprintf(err, en, "quic: a server needs a protocol to agree on"); return NULL; }
   SSL_CTX *c = vtls_server_ctx(cert, cl, key, kl, alpn, an, err, en);
   if (!c) return NULL;
@@ -916,14 +1057,21 @@ static void vquic_step(VQuic *q, int level, const unsigned char *p, size_t n) {
   if (q->failed) return;
   ERR_clear_error();
   char why[300] = "";
-  int ok = level >= 0 && level < 4 && vquic_put(&q->in[level], p, n);
+  int ok = level >= 0 && level < 4 && vquic_feed(q, level, p, n);
   if (ok && !q->done) {
     int r = SSL_do_handshake(q->ssl);
     if (r == 1) {
       const unsigned char *a = NULL; unsigned an = 0;
       SSL_get0_alpn_selected(q->ssl, &a, &an);
       q->done = 1;
-      ok = vquic_event(q, 6, 0, a, a ? an : 0, NULL, 0);
+#ifdef VQUIC_HOOKS
+      if (!q->met) {
+        unsigned char missing = 109;   /* missing_extension (RFC 9001, 8.2) */
+        (void)vquic_event(q, 5, 0, &missing, 1, NULL, 0);
+        snprintf(why, sizeof why, "tls: the peer sent no QUIC transport parameters");
+      }
+#endif
+      ok = !why[0] && vquic_event(q, 6, 0, a, a ? an : 0, NULL, 0);
     } else {
       int e = SSL_get_error(q->ssl, r);
       if (e != SSL_ERROR_WANT_READ && e != SSL_ERROR_WANT_WRITE) {
@@ -934,14 +1082,14 @@ static void vquic_step(VQuic *q, int level, const unsigned char *p, size_t n) {
       }
     }
   }
-  if (ok && q->done && q->in[q->rl].n) {
+  if (ok && q->done && vquic_late(q)) {
     /* after the handshake: a client's session tickets */
     char c;
     int r = SSL_read(q->ssl, &c, 1), e = r > 0 ? SSL_ERROR_SSL : SSL_get_error(q->ssl, r);
     if (e != SSL_ERROR_WANT_READ && e != SSL_ERROR_WANT_WRITE) { snprintf(why, sizeof why, "tls: a message out of place after the handshake"); ok = 0; }
   }
   ERR_clear_error();
-  if (!ok) {
+  if (!ok || q->failed) {
     q->failed = 1;
     if (!why[0]) snprintf(why, sizeof why, "tls: the handshake failed");
     (void)vquic_event(q, 7, 0, why, strlen(why), NULL, 0);

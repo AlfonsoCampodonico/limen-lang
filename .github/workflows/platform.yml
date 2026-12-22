@@ -175,9 +175,10 @@ jobs:
         timeout-minutes: 15
         run: sh grammar/check-suite.sh
 
-  # HTTP/3 needs OpenSSL 3.5, which Ubuntu 24.04 does not have and Debian 13
-  # does: the tests that use OpenSSL, on that one, and the http3 module
-  # against aioquic (from PyPI). Privileged to set what the sanitizers need
+  # HTTP/3 asks OpenSSL for its handshake in one way since 3.5, which Debian
+  # 13 has, and in another before, as on Ubuntu 24.04: the tests that use
+  # OpenSSL, on that one, and the http3 module against aioquic (from PyPI).
+  # Privileged to set what the sanitizers need
   # (see .github/actions/setup).
   http3:
     if: inputs.os == 'ubuntu-24.04'
