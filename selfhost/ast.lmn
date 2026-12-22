@@ -380,6 +380,9 @@ pub struct FnDecl {
     // `@export`: a WebAssembly build makes it callable from JavaScript
     // (selfhost/exports.lmn); the attribute's span
     pub export: Option[Span],
+    // `@const`: the compiler runs it, and calls get the value it worked
+    // out (selfhost/consts.lmn); the attribute's span
+    pub konst: Option[Span],
 }
 
 pub struct Field {

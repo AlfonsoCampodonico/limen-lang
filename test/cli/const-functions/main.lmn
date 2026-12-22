@@ -1,0 +1,6 @@
+use other
+use values
+
+fn main(root: Root) {
+    root.stdout.print("{values.value()} {other.other()}")
+}

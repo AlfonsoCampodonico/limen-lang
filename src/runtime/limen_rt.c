@@ -594,6 +594,9 @@ W_RT void w_seed_hash(void) {
   }
   g_hash_k0 = k[0]; g_hash_k1 = k[1];
 }
+static pthread_mutex_t g_const_mu = PTHREAD_MUTEX_INITIALIZER;
+W_RT void w_const_lock(void) { pthread_mutex_lock(&g_const_mu); }
+W_RT void w_const_unlock(void) { pthread_mutex_unlock(&g_const_mu); }
 W_RT uint64_t w_siphash13(const unsigned char *in, size_t len) {
   uint64_t v0 = 0x736f6d6570736575ULL ^ g_hash_k0, v1 = 0x646f72616e646f6dULL ^ g_hash_k1;
   uint64_t v2 = 0x6c7967656e657261ULL ^ g_hash_k0, v3 = 0x7465646279746573ULL ^ g_hash_k1;

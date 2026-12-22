@@ -18,6 +18,7 @@
 // `Flow`, so `catch` and `defer` see it; running out of the playground's
 // stack is one too, which neither stops.
 use ast
+use builtins
 use diag
 use eval_prims
 use eval_value
@@ -64,10 +65,22 @@ struct Ev {
     fns: Map[Str, ir.Fn],
     ro: lower.Ro,
     files: List[diag.Source],
-    io: eval_value.Io,
+    // what the program can reach; None for a `@const` function
+    io: Option[eval_value.Io],
     depth: Int,
     // the Atomic and Shared values, by number
     cells: Map[Int, eval_value.Value],
+    // running `@const` functions (`constants`), not a program: their C
+    // names, and what each gave, once run (`Out("")` while it runs), with
+    // `inner` and `at` as they then were
+    counted: Bool,
+    names: Map[Str, Bool],
+    done: Map[Str, (Result[eval_value.Value, Flow], Bool, ast.Span)],
+    // the steps the one being run has left, where the statement it is at
+    // starts, and whether it failed because another one it calls did
+    left: Int,
+    at: ast.Span,
+    inner: Bool,
 }
 
 // The call depth at which eval stops: past it, the program ran out of
@@ -78,6 +91,14 @@ struct Ev {
 // and too-deep.lmn there); this leaves room below that.
 pub fn max_depth() -> Int {
     1200
+}
+
+// The steps a `@const` function may take: a statement of its IR is one,
+// and work on a whole string, list or map counts by its size (`weigh`,
+// `size`), which bounds the memory too. A count, not a time, so that a program builds on every
+// machine or on none. A later release may only raise it (SPEC 14).
+pub fn max_steps() -> Int {
+    5000000
 }
 
 // `"file:line:col"`, the place a panic reports.
@@ -192,7 +213,7 @@ pub fn run(prog: ir.Program, ro: lower.Ro, files: List[diag.Source], io: eval_va
     for f in prog.fns {
         fns[f.fname] = f
     }
-    let mut ev = Ev { fns, ro, files, io, depth: 0, cells: map() }
+    let mut ev = Ev { fns, ro, files, io: Some(io), depth: 0, cells: map(), counted: false, names: map(), done: map(), left: 0, at: diag.nowhere(), inner: false }
     let args = if prog.main_takes_root { [VCap("root")] } else { [] }
     let r = ev.call(prog.main, args, [])
     let v = match r.0 {
@@ -237,14 +258,174 @@ pub fn run(prog: ir.Program, ro: lower.Ro, files: List[diag.Source], io: eval_va
     }
 }
 
+// What a `@const` function gave: its value, or why there is none, where
+// that happened, and whether it is only that another of them, which it
+// calls, gave none.
+pub struct Fault {
+    pub why: Str,
+    pub panicked: Bool,
+    pub place: Str,
+    pub inner: Bool,
+}
+
+// Run the `@const` functions `names` (their C names) of `prog`, lowered
+// with them as its roots: what each gave.
+pub fn constants(prog: ir.Program, ro: lower.Ro, files: List[diag.Source], names: List[Str]) -> List[Result[eval_value.Value, Fault]] {
+    let mut fns: Map[Str, ir.Fn] = map()
+    for f in prog.fns {
+        fns[f.fname] = f
+    }
+    let mut known: Map[Str, Bool] = map()
+    for n in names {
+        known[n] = true
+    }
+    let nowhere = diag.nowhere()
+    let mut ev = Ev { fns, ro, files, io: None, depth: 0, cells: map(), counted: true, names: known, done: map(), left: 0, at: nowhere, inner: false }
+    let mut out: List[Result[eval_value.Value, Fault]] = []
+    for n in names {
+        let _ = ev.constant(n)
+        let (r, inner, at) = ev.done[n]
+        let place = if at == nowhere { "" } else { ev.where(at) }
+        out.push(match r {
+            Ok(v) => Ok(v),
+            Err(Panicked(m, w)) => Err(Fault { why: m, panicked: true, place: w, inner }),
+            Err(Out(m)) => Err(Fault { why: m, panicked: false, place, inner }),
+            Err(_) => Err(Fault { why: "it ended early", panicked: false, place, inner }),
+        })
+    }
+    out
+}
+
+// Run `@const` function `name`, or give what it gave before. Each has all
+// its steps and its depth to itself, whichever other one calls it.
+fn constant(mut self: Ev, name: Str) -> Result[eval_value.Value, Flow] {
+    match self.done.get(name) {
+        Some((Err(Out("")), _, _)) => {
+            return Err(Out("its value depends on itself"))
+        },
+        Some((r, _, _)) => {
+            self.inner = r.is_err()
+            return r
+        },
+        None => {},
+    }
+    let (left, at, depth) = (self.left, self.at, self.depth)
+    self.done[name] = (Err(Out("")), false, self.at)
+    self.left = max_steps()
+    self.inner = false
+    self.depth = 0
+    let r = self.body(name, [], []).0
+    self.done[name] = (r, self.inner, self.at)
+    self.depth = depth
+    if depth > 0 {
+        // back in the one that calls it
+        self.left = left
+        self.at = at
+        self.inner = r.is_err()
+    }
+    r
+}
+
+// How much there is of a value, in steps: 0 for one with no parts.
+fn weigh(v: eval_value.Value) -> Int {
+    match v {
+        VText(s) => s.len() / 16,
+        VBytes(b) => b.len() / 16,
+        VList(xs) => xs.len() / 4,
+        VMap(m) => m.len() / 4,
+        _ => 0,
+    }
+}
+
+// `weigh`, for a value just made: each item of a list is one.
+fn size(v: eval_value.Value) -> Int {
+    match v {
+        VList(xs) => xs.len(),
+        _ => weigh(v),
+    }
+}
+
+// Built-in methods that take the same time whatever the size of what they
+// are given.
+fn is_quick(name: Str) -> Bool {
+    match name {
+        "list_len" | "list_get" | "list_is_empty" | "list_first" | "list_last" | "array_len" | "array_get" | "map_at" | "map_get" | "map_contains" | "map_len" | "map_is_empty" | "str_len" | "str_is_empty" | "str_slice" | "bytes_len" | "bytes_at" | "bytes_get" | "bytes_is_empty" | "bytes_slice" | "simd_load_bytes" | "simd_load_list" => true,
+        _ => builtins.is_bytes_read(name),
+    }
+}
+
+// The steps a built-in method takes, before it runs, so that one asked for
+// more than there are never starts.
+fn prim_steps(name: Str, args: List[eval_value.Value]) -> Int {
+    if is_quick(name) {
+        return 0
+    }
+    let mut n = args.fold(0, |s, x| s + weigh(x))
+    match (name, args) {
+        ("int_range", [VInt(lo), VInt(hi)]) if hi > lo => {
+            // (a range wider than an Int counts as the most)
+            let wide = hi - lo
+            n = if wide < 0 { max_steps() } else { wide }
+        },
+        ("bytes_of", [_, VInt(k)]) if k > 0 => {
+            n = k / 16
+        },
+        // an item for each byte or so
+        ("str_bytes" | "str_chars" | "str_split" | "str_lines" | "bytes_to_list", [x, ..]) => {
+            n = weigh(x) * 16
+        },
+        // each empty or short match may become the longer text
+        ("str_replace", [VText(s), _, VText(to)]) => {
+            n = n + (s.len() + 1) / 16 * (to.len() / 16 + 1)
+        },
+        ("list_join", [VList(xs), VText(sep)]) => {
+            n = n + xs.len() * (sep.len() / 16) + xs.fold(0, |s, x| s + weigh(x))
+        },
+        _ => {},
+    }
+    n
+}
+
+// Take `n` of the steps a `@const` function has: whether there were as
+// many. A program always has.
+fn spend(mut self: Ev, n: Int) -> Bool {
+    if !self.counted || n == 0 {
+        return true
+    }
+    self.left = self.left - n
+    self.left > 0
+}
+
+// Whether a right-hand side builds a new value from the parts of others.
+fn makes(r: ir.Rhs) -> Bool {
+    match r {
+        Bin(..) | Format(_) | MkList(..) => true,
+        _ => false,
+    }
+}
+
+fn too_long() -> Flow {
+    Out("it takes more than {max_steps()} steps")
+}
+
 // Call function `name` with its arguments and, for a closure, its
 // captures: the result, and the values its `mut` parameters end with.
 fn call(mut self: Ev, name: Str, args: List[eval_value.Value], caps: List[eval_value.Value]) -> (Result[eval_value.Value, Flow], List[eval_value.Value]) {
+    if self.counted && self.names.contains(name) {
+        return (self.constant(name), [])
+    }
+    self.body(name, args, caps)
+}
+
+fn body(mut self: Ev, name: Str, args: List[eval_value.Value], caps: List[eval_value.Value]) -> (Result[eval_value.Value, Flow], List[eval_value.Value]) {
     let f = match self.fns.get(name) {
         Some(f) => f,
         None => panic("eval: no function " + name),
     }
     if self.depth >= max_depth() {
+        if self.counted {
+            return (Err(Out("it makes more than {max_depth()} nested calls")), [])
+        }
         return (Err(Out("limen eval: the program ran out of stack in the playground (more than {max_depth()} nested calls)")), [])
     }
     let mut env: Map[Int, eval_value.Value] = map()
@@ -330,6 +511,16 @@ fn exec(mut self: Ev, mut env: Map[Int, eval_value.Value], ss: List[ir.Stmt]) ->
             continue
         }
         pos[k] = i + 1
+        if self.counted {
+            match cur[i] {
+                Line(sp) => {
+                    self.at = sp
+                },
+                _ => if !self.spend(1) {
+                    return too_long()
+                },
+            }
+        }
         let next: Option[(List[ir.Stmt], Blk)] = match cur[i] {
             If(c, a, b) => Some((if eval_value.bool_of(atom(env, c)) { a } else { b }, BPlain)),
             Loop(body) => Some((body, BLoop)),
@@ -384,6 +575,8 @@ fn exec(mut self: Ev, mut env: Map[Int, eval_value.Value], ss: List[ir.Stmt]) ->
 fn stmt(mut self: Ev, mut env: Map[Int, eval_value.Value], s: ir.Stmt) -> Flow {
     match s {
         Let(v, r) | Init(v, r) | Set(v, r, _) => match self.rhs(mut env, v.ty, r) {
+            // the text or list an operator or an interpolation made
+            Ok(x) if self.counted && makes(r) && !self.spend(size(x)) => too_long(),
             Ok(x) => {
                 env[v.id] = fit(v.ty, x)
                 Next
@@ -391,6 +584,14 @@ fn stmt(mut self: Ev, mut env: Map[Int, eval_value.Value], s: ir.Stmt) -> Flow {
             Err(f) => f,
         },
         Mutate(v, steps, m) => {
+            let work = match m {
+                MBytes("reserve", [n], _) => eval_value.int_of(atom(env, n)) / 16,
+                MBytes(_, xs, _) if self.counted => xs.fold(0, |s, x| s + weigh(atom(env, x))),
+                _ => 0,
+            }
+            if work > 0 && !self.spend(work) {
+                return too_long()
+            }
             let leaf = match m {
                 MSet(x) => LSet(atom(env, x)),
                 MPush(x) => LPush(atom(env, x)),
@@ -667,7 +868,14 @@ fn rhs(mut self: Ev, mut env: Map[Int, eval_value.Value], t: types.Ty, r: ir.Rhs
             },
             _ => panic("eval: calling a value that is not a closure"),
         },
-        Prim(name, rt, args, sp) => self.prim(name, rt, t, atoms(env, args), sp),
+        Prim(name, rt, args, sp) => {
+            let xs = atoms(env, args)
+            if self.counted && !self.spend(prim_steps(name, xs)) {
+                return Err(too_long())
+            }
+            self.prim(name, rt, t, xs, sp)
+        },
+        Static(_, v) => Ok(v),
         MkStruct(_, args) => Ok(VRec(atoms(env, args))),
         MkEnum(_, k, args) => Ok(VTag(k, atoms(env, args))),
         MkList(_, args) => Ok(VList(atoms(env, args))),
@@ -726,7 +934,11 @@ fn rhs(mut self: Ev, mut env: Map[Int, eval_value.Value], t: types.Ty, r: ir.Rhs
             },
             _ => panic("eval: catch of a value that is not a closure"),
         },
-        GroupNew(..) | Spawn(..) | GroupJoin(..) | ChanNew(..) | ChanSend(..) | Select(..) | SelGot(..) | CallC(..) => panic("eval: refused IR reached"),
+        GroupNew(..) | Spawn(..) | GroupJoin(..) | ChanNew(..) | ChanSend(..) | Select(..) | SelGot(..) | CallC(..) => match what_rhs(r) {
+            // (`refusal` has kept a program from getting here)
+            Some(w) if self.counted => Err(Out("it uses {w}")),
+            _ => panic("eval: refused IR reached"),
+        },
     }
 }
 

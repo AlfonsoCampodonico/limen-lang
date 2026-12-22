@@ -8,6 +8,7 @@
 // compiler already has the name (`Not`, `Neg`, `Interp`): an unqualified
 // variant must name one enum.
 use ast
+use eval_value
 use ffi
 use types
 
@@ -135,6 +136,9 @@ pub enum Rhs {
     // are not Out or callbacks, all borrowed, each `mut` one a place C
     // changes through a temporary; then the callbacks
     CallC(ffi.CSig, List[Arg], List[Callback], ast.Span),
+    // what a `@const` function's body became: its value, which the
+    // compiler worked out (selfhost/consts.lmn), of a type
+    Static(types.Ty, eval_value.Value),
 }
 
 // An operation of a `select`: channels borrowed, send values consumed.
@@ -268,7 +272,7 @@ pub fn consumed(r: Rhs) -> List[Atom] {
 // The atoms of an rhs that are only read.
 pub fn borrowed(r: Rhs) -> List[Atom] {
     match r {
-        Use(_) | Call(..) | MkStruct(..) | MkEnum(..) | MkList(..) | MkClosure(..) => [],
+        Use(_) | Call(..) | MkStruct(..) | MkEnum(..) | MkList(..) | MkClosure(..) | Static(..) => [],
         CallMut(_, args) => arg_borrows(args),
         CallClo(c, args) => [c] + arg_borrows(args),
         CallDyn(_, _, _, recv, args) => arg_values([recv]) + arg_borrows([recv] + args),

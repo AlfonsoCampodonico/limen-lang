@@ -1630,6 +1630,32 @@ fn merge_bounds(a: List[env.Bounds], b: List[env.Bounds]) -> List[env.Bounds] {
     acc
 }
 
+// A `@const` function, which the compiler runs (selfhost/consts.lmn): it
+// takes nothing, and what it gives is a value a program can hold as data.
+fn check_const(mut st: env.State, d: ast.FnDecl, at: ast.Span, ret: types.Ty) {
+    let (m, n) = if !d.params.is_empty() {
+        ("which takes parameters", "the compiler runs a `@const` function once, to have its value: it takes no parameters")
+    } else if !d.generics.is_empty() {
+        ("which has type parameters", "the compiler runs a `@const` function once, to have its value: it has one type")
+    } else if d.name == "main" {
+        ("where the program starts", "the compiler runs a `@const` function; it does not run the program")
+    } else {
+        let what = if st.subst.has_fn(ret) {
+            "a function"
+        } else if st.subst.has_chan(ret) {
+            "a channel, an `Atomic` or a `Shared`"
+        } else if !st.subst.caps_in(ret, []).is_empty() {
+            "a capability"
+        } else if st.subst.has_dyn(ret) {
+            "an interface's value"
+        } else {
+            return
+        }
+        ("whose result holds {what}", "the value is kept as data in the program: numbers, text, lists, maps, structs, enums and the like")
+    }
+    st.report(diag.error("E0162", at, "`@const` on `{env.short(d.name)}`, " + m).note(n))
+}
+
 // 3. function signatures; the struct and enum types written in them are
 // checked one signature at a time (those of fields and payloads were
 // checked whole)
@@ -1699,6 +1725,10 @@ fn signatures(mut cx: env.Cx, mut st: env.State, mut ds: Decls, items: List[ast.
                     },
                 }
             },
+        }
+        match d.konst {
+            Some(sp) => check_const(mut st, d, sp, ret),
+            None => {},
         }
         let s = env.Sig { gen: d.generics, params: ps, ret }
         if d.foreign.is_none() && !cx.fns.contains(d.name) {

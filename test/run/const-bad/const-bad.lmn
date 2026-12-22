@@ -1,0 +1,36 @@
+struct H {
+    f: fn() -> Int,
+}
+
+interface Named {
+    fn name(self) -> Str
+}
+
+@const
+fn a(n: Int) -> Int {
+    n
+}
+
+@const
+fn b[T]() -> List[T] {
+    []
+}
+
+@const
+fn c() -> H {
+    H { f: || 1 }
+}
+
+@const
+fn d() -> Option[Chan[Int]] {
+    None
+}
+
+@const
+fn e() -> List[dyn Named] {
+    []
+}
+
+@const
+fn main() {
+}

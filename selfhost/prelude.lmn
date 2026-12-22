@@ -95,7 +95,7 @@ fn as_builtin(i: ast.Item) -> ast.Item {
 // The prelude's own items are methods as above, and the functions behind
 // `Error` get names programs cannot write, which the backends call.
 fn rename(i: ast.Item) -> ast.Item {
-    let hidden = [("str_message", "$Str::message"), ("ioerror_message", "$IoError::message"), ("no_cause", "$no_cause"), ("platform_os", "$platform_os"), ("platform_arch", "$platform_arch"), ("platform_os_linux", "$platform_os_linux"), ("platform_os_macos", "$platform_os_macos"), ("platform_arch_x86_64", "$platform_arch_x86_64"), ("platform_arch_arm64", "$platform_arch_arm64"), ("platform_elsewhere", "$platform_elsewhere")]
+    let hidden = [("str_message", "$Str::message"), ("ioerror_message", "$IoError::message"), ("no_cause", "$no_cause"), ("platform_os", "$platform_os"), ("platform_arch", "$platform_arch"), ("platform_os_linux", "$platform_os_linux"), ("platform_os_macos", "$platform_os_macos"), ("platform_os_wasi", "$platform_os_wasi"), ("platform_arch_x86_64", "$platform_arch_x86_64"), ("platform_arch_arm64", "$platform_arch_arm64"), ("platform_arch_wasm32", "$platform_arch_wasm32"), ("platform_elsewhere", "$platform_elsewhere")]
     match as_method(i) {
         IFn(d) => match hidden.find(|h| h.0 == d.name) {
             Some(h) => IFn({ d with name: h.1 }),

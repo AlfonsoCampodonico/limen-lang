@@ -20,6 +20,7 @@ say(() => app.numbers(-128, 2n ** 64n - 1n, 0.5, new Uint8Array([0, 255]), [-1, 
 say(() => [app.add(2 ** 53 - 1, -1), app.add(-(2 ** 53) + 1, 0)]);
 say(() => [app.port(80), app.port(0), app.port(-1)]);
 say(() => app.system());
+say(() => app.built());
 // what does not fit says where
 say(() => app.total([items[0], { name: "x", "unit-price": "4", tags: [] }]));
 say(() => app.shapes({ tag: "Hex" }, "Red", { value: 1, kids: [] }));

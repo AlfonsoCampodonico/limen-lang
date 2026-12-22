@@ -22,6 +22,7 @@ fn own() -> List[(Str, Bytes)] {
         ("check.lmn", embed_bytes("check.lmn")),
         ("checker.lmn", embed_bytes("checker.lmn")),
         ("choose.lmn", embed_bytes("choose.lmn")),
+        ("consts.lmn", embed_bytes("consts.lmn")),
         ("coverage.lmn", embed_bytes("coverage.lmn")),
         ("derive.lmn", embed_bytes("derive.lmn")),
         ("deriving.lmn", embed_bytes("deriving.lmn")),

@@ -115,6 +115,24 @@ fn system() -> Str {
     "not wasi"
 }
 
+// The compiler ran it, for the platform the program is built for.
+@const
+@export
+fn built() -> Map[Str, Str] {
+    let mut m: Map[Str, Str] = map()
+    m["os"] = match platform.os {
+        Linux => "linux",
+        MacOS => "macos",
+        Wasi => "wasi",
+    }
+    m["arch"] = match platform.arch {
+        X86_64 => "x86_64",
+        Arm64 => "arm64",
+        Wasm32 => "wasm32",
+    }
+    m
+}
+
 fn main(root: Root) {
     root.stdout.print("not in a library")
 }

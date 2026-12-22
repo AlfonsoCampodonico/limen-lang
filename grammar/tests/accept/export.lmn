@@ -12,3 +12,12 @@ pub fn sum(xs: List[Int]) -> Int {
 
 @arch("wasm32")
 fn page() -> Int { 65536 }
+
+@const
+@export
+fn table() -> List[Int] {
+    [1, 2]
+}
+
+@export @const
+pub fn other() -> Str { "x" }

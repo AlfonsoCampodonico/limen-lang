@@ -1,0 +1,249 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "a value from three modules",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache",
+        "LIMEN_PHASES": "1"
+      },
+      "exit": 0,
+      "stdout": "11 1\n",
+      "stderr_has": [
+        "phase consts"
+      ]
+    },
+    {
+      "write": {
+        "other.lmn": "pub fn other() -> Int {\n    2\n}\n"
+      }
+    },
+    {
+      "name": "a module the value does not come from: it is kept",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache",
+        "LIMEN_PHASES": "1"
+      },
+      "exit": 0,
+      "stdout": "11 2\n",
+      "stderr_has": [
+        "(4 units kept)"
+      ],
+      "stderr_lacks": [
+        "phase consts"
+      ]
+    },
+    {
+      "write": {
+        "base.lmn": "pub fn deep() -> Int {\n    6\n}\n"
+      }
+    },
+    {
+      "name": "another module's body changed the value",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache",
+        "LIMEN_PHASES": "1"
+      },
+      "exit": 0,
+      "stdout": "13 2\n",
+      "stderr_has": [
+        "phase consts"
+      ]
+    },
+    {
+      "write": {
+        "other.lmn": "pub fn other() -> Int {\n    3\n}\n"
+      }
+    },
+    {
+      "name": "kept again",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache",
+        "LIMEN_PHASES": "1"
+      },
+      "exit": 0,
+      "stdout": "13 3\n",
+      "stderr_has": [
+        "(4 units kept)"
+      ],
+      "stderr_lacks": [
+        "phase consts"
+      ]
+    },
+    {
+      "name": "with the native backend",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache",
+        "LIMEN_PHASES": "1",
+        "LIMEN_BACKEND": "native"
+      },
+      "exit": 0,
+      "stdout": "13 3\n"
+    },
+    {
+      "write": {
+        "base.lmn": "pub fn deep() -> Int {\n    panic(\"nothing here\")\n}\n"
+      }
+    },
+    {
+      "name": "a panic in another module",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache",
+        "LIMEN_PHASES": "1"
+      },
+      "exit": 1,
+      "stdout": "",
+      "stderr_has": [
+        "E0163",
+        "`values.value` panicked when the compiler ran it: nothing here",
+        "base.lmn:2:5"
+      ]
+    },
+    {
+      "name": "from a file another module embeds",
+      "run": [
+        "limen",
+        "run",
+        "reads.lmn"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "exit": 0,
+      "stdout": "three\n"
+    },
+    {
+      "write": {
+        "words.txt": "one three fourteen\n"
+      }
+    },
+    {
+      "name": "the file changed, no module did",
+      "run": [
+        "limen",
+        "run",
+        "reads.lmn"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "exit": 0,
+      "stdout": "fourteen\n"
+    },
+    {
+      "name": "a file read while compiling, and decoded",
+      "run": [
+        "limen",
+        "run",
+        "config.lmn"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache",
+        "LIMEN_PHASES": "1"
+      },
+      "exit": 0,
+      "stdout": "a:80\n"
+    },
+    {
+      "name": "in a test",
+      "run": [
+        "limen",
+        "test",
+        "config.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "1 test, 0 failed"
+      ]
+    },
+    {
+      "write": {
+        "rules.json": "[{\"host\": \"a\", \"port\": \"80\"}]\n"
+      }
+    },
+    {
+      "name": "a file that is wrong does not compile",
+      "run": [
+        "limen",
+        "check",
+        "config.lmn"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "E0163",
+        "rules.json: `[0].port`: expected a whole number, found a string"
+      ]
+    },
+    {
+      "name": "as JSON",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "config.lmn"
+      ],
+      "exit": 1,
+      "codes": [
+        "E0163"
+      ]
+    },
+    {
+      "name": "for this platform",
+      "run": [
+        "limen",
+        "run",
+        "plat.lmn"
+      ],
+      "env": {
+        "LIMEN_PLATFORM": "linux/x86_64"
+      },
+      "exit": 0,
+      "stdout": "linux\n"
+    },
+    {
+      "name": "for the other one",
+      "run": [
+        "limen",
+        "check",
+        "plat.lmn"
+      ],
+      "env": {
+        "LIMEN_PLATFORM": "macos/arm64"
+      },
+      "exit": 1,
+      "stderr_has": [
+        "no macOS here"
+      ]
+    }
+  ]
+}

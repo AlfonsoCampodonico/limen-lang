@@ -652,6 +652,9 @@ static inline void w_raw_drop(void *p) { free(*(void **)p); }
    cannot be chosen to collide without knowing the key. */
 extern uint64_t g_hash_k0, g_hash_k1;
 W_RT void w_seed_hash(void);
+/* Held while the tables of a `@const` function's maps are filled, once. */
+W_RT void w_const_lock(void);
+W_RT void w_const_unlock(void);
 #define W_ROTL(x, b) (uint64_t)(((x) << (b)) | ((x) >> (64 - (b))))
 #define W_SIPROUND                                                          \
   do {                                                                      \
@@ -730,6 +733,16 @@ __attribute__((noreturn)) W_RT void w_panic_key(WBuf *key, const char *where);
     m->icap = icap;                                                                           \
     for (int64_t i = 0; i < icap; i++) m->idx[i] = -1;                                        \
     uint64_t mask = (uint64_t)icap - 1;                                                       \
+    for (int64_t j = 0; j < m->n; j++) {                                                      \
+      uint64_t h = KN##_hash(m->keys[j]) & mask;                                              \
+      while (m->idx[h] >= 0) h = (h + 1) & mask;                                              \
+      m->idx[h] = j;                                                                          \
+    }                                                                                         \
+  }                                                                                           \
+  /* fill the table of a map that is the program's data (`@const`) */                         \
+  static inline void M##_index(M *m) {                                                        \
+    uint64_t mask = (uint64_t)m->icap - 1;                                                    \
+    for (int64_t i = 0; i < m->icap; i++) m->idx[i] = -1;                                     \
     for (int64_t j = 0; j < m->n; j++) {                                                      \
       uint64_t h = KN##_hash(m->keys[j]) & mask;                                              \
       while (m->idx[h] >= 0) h = (h + 1) & mask;                                              \

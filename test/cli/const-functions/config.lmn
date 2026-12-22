@@ -1,0 +1,28 @@
+use json
+
+struct Rule {
+    host: Str,
+    port: Int,
+}
+
+fn load() -> Result[List[Rule], Str] {
+    json.decode(embed("rules.json"))
+}
+
+@const
+fn rules() -> List[Rule] {
+    match load() {
+        Ok(rs) => rs,
+        Err(e) => panic("rules.json: {e}"),
+    }
+}
+
+test "rules" {
+    assert(rules().len() == 1)
+}
+
+fn main(root: Root) {
+    for r in rules() {
+        root.stdout.print("{r.host}:{r.port}")
+    }
+}

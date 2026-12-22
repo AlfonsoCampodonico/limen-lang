@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "const-values.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "2432902008176640000 -9223372036854775808\n[0.3, 0.333333333333333, -0.0, inf, -inf, 4.94065645841247e-324] nan 0.333333\n(-128, 255, 18446744073709551615, 4000000000)\né0\"\\\n,1\"\\\n,2\"\\\n,3\"\\\n,4\"\\\n\n[0, 7, 0, 255] 100 9801\n0 0 None 0\n{\"the\": 6, \"quick\": 1, \"brown\": 2, \"fox\": 3, \"jumps\": 4, \"over\": 5, \"lazy\": 7, \"dog\": 8} 3 None\n1000 -999 false\ndot, circle 1.5, rect 3x4, hexagon 6\n120 6 16.0 8080\n[\"x\", \"y\"] Some(3) Err(\"not a number\")\né -2 [8080, 443] {\"web\": [80, 443], \"none\": []} 129\n42 101 0 100 8 false 8 true 0 2 2\n42 101 0 100 8 false 8 true 0 2 2\n42 101 0 100 8 false 8 true 0 2 2\n",
+  "stderr": "",
+  "exit": 0
+}
