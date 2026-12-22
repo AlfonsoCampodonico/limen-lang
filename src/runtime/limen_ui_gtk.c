@@ -331,7 +331,14 @@ static void ui_do(char **f, int n) {
     case 'V': if (atoll(f[2]) >= u->seq) ui_value(u, atoll(f[3])); break;
     case 'A': ui_text(u, f[2], TRUE); break;
     case 'H': gtk_entry_set_placeholder_text(GTK_ENTRY(u->inner), f[2]); break;
-    case 'R': gtk_string_list_splice(rows_of(u), (guint)atoi(f[2]), (guint)atoi(f[3]), n > 4 ? (const char *const *)f + 4 : NULL); break;
+    case 'R': {
+      /* GTK keeps the row at the top where it is, which would hide a new
+         first row: a list at its start stays there */
+      gboolean top = u->kind == 'w' && gtk_adjustment_get_value(gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(u->inner))) == 0;
+      gtk_string_list_splice(rows_of(u), (guint)atoi(f[2]), (guint)atoi(f[3]), n > 4 ? (const char *const *)f + 4 : NULL);
+      if (top) gtk_widget_activate_action(u->inner, "list.scroll-to-item", "u", 0);
+      break;
+    }
     case 'E': gtk_widget_set_sensitive(u->outer, f[2][0] == '1'); break;
     case 'G': u->grow = f[2][0] == '1'; ui_place(u); break;
     case 'I': ui_insert(u, ui_get(f[2]), atoi(f[3])); break;

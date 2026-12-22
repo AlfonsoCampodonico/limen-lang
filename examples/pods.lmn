@@ -1,0 +1,464 @@
+// A cluster's pods in a window of its own, kept up to date by watches: pick
+// one to read its containers and events. The `ui` module is experimental:
+// on macOS the widgets are AppKit's, on Linux GTK's.
+//
+// With a kubeconfig, whose directory and API server are the grants:
+//
+//   limen run examples/pods.lmn --grant ui=window --grant fs=$HOME/.kube:ro \
+//     --grant net=HOST:PORT -- [CONTEXT [NAMESPACE]]
+//
+// A user whose token comes from an exec plugin needs that granted too, with
+// what it reads: --grant 'exec=aws eks get-token' --grant env=HOME. Or let
+// `kubectl proxy` hold the credentials:
+//
+//   limen run examples/pods.lmn --grant ui=window --grant net=127.0.0.1:8001 \
+//     -- http://127.0.0.1:8001 [NAMESPACE]
+//
+// It only ever lists and watches. A task for each collection sends what
+// changes to the window; `view` and `step` hold no capabilities, so the
+// tests at the end need no cluster and no display.
+use json
+use kube
+use list
+use time
+use ui
+
+struct Container {
+    name: Str,
+    image: Str,
+    // "running", or why it is not
+    state: Str,
+    ready: Bool,
+    restarts: Int,
+}
+
+struct Pod {
+    // NAMESPACE/NAME
+    key: Str,
+    status: Str,
+    node: Str,
+    ip: Str,
+    created_ms: Int,
+    containers: List[Container],
+}
+
+struct Event {
+    uid: Str,
+    // the pod it is about, as NAMESPACE/NAME
+    pod: Str,
+    warning: Bool,
+    reason: Str,
+    message: Str,
+    last_ms: Int,
+    count: Int,
+}
+
+struct State {
+    pods: List[Pod],
+    events: List[Event],
+    // what is typed in the filter
+    find: Str,
+    // 0 all, 1 those that are not well
+    show: Int,
+    picked: Option[Str],
+    now_ms: Int,
+    // the first list has arrived
+    listed: Bool,
+    // why a collection is not being followed now, "" when it is
+    pods_trouble: Str,
+    events_trouble: Str,
+}
+
+enum Msg {
+    Find(Str),
+    Show(Int),
+    Pick(Str),
+    Time(Int),
+    Pods(kube.Change),
+    Events(kube.Change),
+    PodsTrouble(Str),
+    EventsTrouble(Str),
+}
+
+// ---------- the API's objects ----------
+
+fn under(v: json.Value, keys: List[Str]) -> json.Value {
+    let mut v = v
+    for k in keys {
+        v = v.get(k) ?? json.Null
+    }
+    v
+}
+
+fn text(v: json.Value, keys: List[Str]) -> Str {
+    under(v, keys).as_str() ?? ""
+}
+
+fn whole(v: json.Value, keys: List[Str]) -> Int {
+    under(v, keys).as_int() ?? 0
+}
+
+fn items(v: json.Value, keys: List[Str]) -> List[json.Value] {
+    under(v, keys).as_list() ?? []
+}
+
+fn moment(v: json.Value, keys: List[Str]) -> Int {
+    time.parse_iso(text(v, keys)) ?? 0
+}
+
+fn key(o: json.Value) -> Str {
+    "{text(o, ["metadata", "namespace"])}/{text(o, ["metadata", "name"])}"
+}
+
+fn container(s: json.Value) -> Container {
+    let waiting = text(s, ["state", "waiting", "reason"])
+    let ended = under(s, ["state", "terminated"])
+    let state = if waiting != "" {
+        waiting
+    } else if ended != json.Null {
+        let reason = text(ended, ["reason"])
+        if reason != "" { reason } else { "exit {whole(ended, ["exitCode"])}" }
+    } else if under(s, ["state", "running"]) != json.Null {
+        "running"
+    } else {
+        "waiting"
+    }
+    Container {
+        name: text(s, ["name"]),
+        image: text(s, ["image"]),
+        state: state,
+        ready: under(s, ["ready"]).as_bool() ?? false,
+        restarts: whole(s, ["restartCount"]),
+    }
+}
+
+// What `kubectl get pods` puts in its STATUS column, near enough: the reason
+// a container is not running says more than the phase.
+fn status(o: json.Value, containers: List[Container]) -> Str {
+    if text(o, ["metadata", "deletionTimestamp"]) != "" {
+        return "Terminating"
+    }
+    let phase = text(o, ["status", "phase"])
+    if phase != "Succeeded" {
+        for s in items(o, ["status", "initContainerStatuses"]) {
+            let c = container(s)
+            if !c.ready && c.state != "running" && c.state != "Completed" && c.state != "PodInitializing" {
+                return "Init:{c.state}"
+            }
+        }
+        for c in containers {
+            if c.state != "running" && c.state != "waiting" {
+                return c.state
+            }
+        }
+    }
+    let reason = text(o, ["status", "reason"])
+    if reason != "" { reason } else if phase != "" { phase } else { "Unknown" }
+}
+
+fn pod(o: json.Value) -> Pod {
+    let containers = items(o, ["status", "containerStatuses"]).map(container)
+    Pod {
+        key: key(o),
+        status: status(o, containers),
+        node: text(o, ["spec", "nodeName"]),
+        ip: text(o, ["status", "podIP"]),
+        created_ms: moment(o, ["metadata", "creationTimestamp"]),
+        containers: containers,
+    }
+}
+
+// None for an event about something other than a pod.
+fn event(o: json.Value) -> Option[Event] {
+    if text(o, ["involvedObject", "kind"]) != "Pod" {
+        return None
+    }
+    // the newer events API leaves the older fields empty
+    let last = [
+        moment(o, ["series", "lastObservedTime"]),
+        moment(o, ["lastTimestamp"]),
+        moment(o, ["eventTime"]),
+        moment(o, ["metadata", "creationTimestamp"]),
+    ].filter(|t| t > 0)
+    Some(Event {
+        uid: text(o, ["metadata", "uid"]),
+        pod: "{text(o, ["involvedObject", "namespace"])}/{text(o, ["involvedObject", "name"])}",
+        warning: text(o, ["type"]) == "Warning",
+        reason: text(o, ["reason"]),
+        message: text(o, ["message"]).trim(),
+        last_ms: last.first() ?? 0,
+        count: whole(o, ["series", "count"]).max(whole(o, ["count"])).max(1),
+    })
+}
+
+// ---------- what the window shows ----------
+
+fn ready(p: Pod) -> Int {
+    p.containers.count(|c| c.ready)
+}
+
+fn restarts(p: Pod) -> Int {
+    p.containers.fold(0, |n, c| n + c.restarts)
+}
+
+fn well(p: Pod) -> Bool {
+    p.status == "Succeeded" || p.status == "Completed" || p.status == "Running" && ready(p) == p.containers.len()
+}
+
+// How long, as kubectl says it: 45s, 12m, 3h, 9d.
+fn age(ms: Int) -> Str {
+    let s = (ms / 1000).max(0)
+    if s < 120 {
+        "{s}s"
+    } else if s < 7200 {
+        "{s / 60}m"
+    } else if s < 172800 {
+        "{s / 3600}h"
+    } else {
+        "{s / 86400}d"
+    }
+}
+
+fn line(p: Pod) -> Str {
+    let n = restarts(p)
+    let again = if n == 0 { "" } else if n == 1 { ", 1 restart" } else { ", {n} restarts" }
+    "{if well(p) { "" } else { "⚠ " }}{p.key}   {p.status} {ready(p)}/{p.containers.len()}{again}"
+}
+
+fn detail(s: State, p: Pod) -> Str {
+    let node = if p.node == "" { "on no node yet" } else { "on {p.node}" }
+    let ip = if p.ip == "" { "no address yet" } else { p.ip }
+    let mut out = ["{p.status}, {ready(p)} of {p.containers.len()} ready, {node}, {ip}, {age(s.now_ms - p.created_ms)} old", ""]
+    for c in p.containers {
+        out.push("{c.name}: {c.state}{if c.ready { ", ready" } else { "" }}, restarts {c.restarts}")
+        out.push("  {c.image}")
+    }
+    out.push("")
+    let events = s.events.filter(|e| e.pod == p.key).sort_by(|e| e.last_ms)
+    if events.is_empty() {
+        out.push(if s.events_trouble == "" { "no recent events" } else { "events: {s.events_trouble}" })
+    }
+    for e in events {
+        let times = if e.count > 1 { " (x{e.count})" } else { "" }
+        out.push("{age(s.now_ms - e.last_ms)} ago  {if e.warning { "⚠ " } else { "" }}{e.reason}{times}: {e.message}")
+    }
+    out.join("\n")
+}
+
+// The pods the filter leaves, those that are not well first.
+fn shown(s: State) -> List[Pod] {
+    let words = s.find.to_lower().split(" ").filter(|w| w != "")
+    let (good, bad) = s.pods.filter(|p| {
+        let l = line(p).to_lower()
+        words.all(|w| l.contains(w))
+    }).partition(well)
+    if s.show == 0 { bad + good } else { bad }
+}
+
+fn summary(s: State, n: Int) -> Str {
+    if s.pods_trouble != "" {
+        return "Trying again: {s.pods_trouble}"
+    }
+    if !s.listed {
+        return "Listing pods..."
+    }
+    let bad = s.pods.count(|p| !well(p))
+    let all = "{s.pods.len()} pods, {if bad == 0 { "all well" } else { "{bad} not well" }}"
+    if n == s.pods.len() { all } else { "{all}, {n} shown" }
+}
+
+fn view(s: State) -> ui.Node[Msg] {
+    let pods = shown(s)
+    let keys = pods.map(|p| p.key)
+    let at = s.picked.flat_map(|k| list.index_of(keys, k))
+    let (title, body) = match s.picked {
+        None => ("No pod picked", "Pick a pod to see its containers and events."),
+        Some(k) => match s.pods.find(|p| p.key == k) {
+            Some(p) => (k, detail(s, p)),
+            None => (k, "This pod is gone."),
+        },
+    }
+    ui.Column([
+        ui.Row([
+            ui.Grow(ui.Field(s.find, "Filter by name, namespace or status", |t| Find(t))),
+            ui.Choice(["All", "Not well"], s.show, |i| Show(i)),
+        ]),
+        ui.Grow(ui.Rows(pods.map(line), at, |i| Pick(keys[i]))),
+        ui.Heading(title),
+        ui.Grow(ui.Text(body)),
+        ui.Label(summary(s, pods.len())),
+    ])
+}
+
+// ---------- what changes it ----------
+
+fn pods_after(pods: List[Pod], c: kube.Change) -> List[Pod] {
+    let put = |o: json.Value| {
+        let p = pod(o)
+        match list.index_of(pods.map(|x| x.key), p.key) {
+            Some(i) => pods.take(i) + [p] + pods.skip(i + 1),
+            None => (pods + [p]).sort_by(|p| p.key),
+        }
+    }
+    match c {
+        kube.Listed(xs) => xs.map(pod).sort_by(|p| p.key),
+        kube.Added(o) | kube.Modified(o) => put(o),
+        kube.Deleted(o) => {
+            let k = key(o)
+            pods.filter(|p| p.key != k)
+        },
+    }
+}
+
+fn events_after(events: List[Event], c: kube.Change) -> List[Event] {
+    match c {
+        kube.Listed(xs) => xs.flat_map(|o| match event(o) {
+            Some(e) => [e],
+            None => [],
+        }),
+        kube.Added(o) | kube.Modified(o) => match event(o) {
+            Some(e) => events.filter(|x| x.uid != e.uid) + [e],
+            None => events,
+        },
+        kube.Deleted(o) => {
+            let uid = text(o, ["metadata", "uid"])
+            events.filter(|x| x.uid != uid)
+        },
+    }
+}
+
+fn step(mut s: State, m: Msg) {
+    match m {
+        Find(t) => { s.find = t },
+        Show(i) => { s.show = i },
+        Pick(k) => { s.picked = Some(k) },
+        Time(ms) => { s.now_ms = ms },
+        Pods(c) => {
+            s.pods = pods_after(s.pods, c)
+            s.listed = true
+            s.pods_trouble = ""
+        },
+        Events(c) => {
+            s.events = events_after(s.events, c)
+            s.events_trouble = ""
+        },
+        PodsTrouble(why) => { s.pods_trouble = why },
+        EventsTrouble(why) => { s.events_trouble = why },
+    }
+}
+
+fn empty(now_ms: Int) -> State {
+    State { pods: [], events: [], find: "", show: 0, picked: None, now_ms: now_ms, listed: false, pods_trouble: "", events_trouble: "" }
+}
+
+// ---------- the cluster ----------
+
+type Follow = fn(mut kube.Cursor, fn(kube.Change) -> Bool) -> Result[(), IoError]
+
+// Follow a collection for as long as the window is open: what fails is
+// said and tried again from where it was.
+fn keep(clock: Clock, follow: Follow, path: Str, inbox: Chan[Msg], change: fn(kube.Change) -> Msg, trouble: fn(Str) -> Msg) {
+    let mut c = kube.cursor(path)
+    while true {
+        match follow(mut c, |x| {
+            inbox.send(change(x))
+            true
+        }) {
+            Ok(_) => {},
+            Err(e) => {
+                inbox.send(trouble(match e {
+                    Failed(why) | Denied(why) => why,
+                }))
+                clock.sleep(3000)
+            },
+        }
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let args = root.args()
+    if args.len() > 2 {
+        return Err(Failed("usage: [CONTEXT | http://PROXY [NAMESPACE]]"))
+    }
+    let (from, ns) = (args.get(0) ?? "", args.get(1) ?? "")
+    let follow: Follow = if from.starts_with("http://") {
+        let k = kube.proxy(root.net, from)
+        |mut c: kube.Cursor, f: fn(kube.Change) -> Bool| {
+            let mut k = k
+            k.follow(mut c, f)
+        }
+    } else {
+        let k = kube.from_config_exec(root.fs.read_only(), "config", from, root.net, root.exec, root.clock)?
+        |mut c: kube.Cursor, f: fn(kube.Change) -> Bool| {
+            let mut k = k
+            k.follow(mut c, f)
+        }
+    }
+    let base = if ns == "" { "/api/v1" } else { "/api/v1/namespaces/{ns}" }
+    let clock = root.clock
+    let inbox: Chan[Msg] = channel(64)
+    let closed: Chan[()] = channel(0)
+    let end: Shared[Result[(), IoError]] = shared(Ok(()))
+    let _ = group g until closed.recv() {
+        g.go(|| keep(clock, follow, base + "/pods", inbox, |c| Pods(c), |e| PodsTrouble(e)))
+        g.go(|| keep(clock, follow, base + "/events", inbox, |c| Events(c), |e| EventsTrouble(e)))
+        g.go(|| {
+            while true {
+                clock.sleep(5000)
+                inbox.send(Time(clock.now_ms()))
+            }
+        })
+        end.set(ui.run(root.ui, "Pods", empty(clock.now_ms()), inbox, view, step).map(|_| ()))
+        closed.close()
+    }
+    end.get()
+}
+
+// ---------- tests ----------
+
+fn a_pod(name: Str, state: Str, restarts: Int) -> json.Value {
+    let ok = state == "running"
+    let running = if ok { "\"running\":\{}" } else { "\"waiting\":\{\"reason\":\"{state}\"}" }
+    json.parse("\{\"metadata\":\{\"name\":\"{name}\",\"namespace\":\"shop\",\"creationTimestamp\":\"1970-01-01T00:00:00Z\"},\"spec\":\{\"nodeName\":\"n1\"},\"status\":\{\"phase\":\"Running\",\"podIP\":\"10.0.0.7\",\"containerStatuses\":[\{\"name\":\"app\",\"image\":\"shop:1\",\"ready\":{ok},\"restartCount\":{restarts},\"state\":\{{running}}}]}}") ?? json.Null
+}
+
+fn an_event(pod: Str, reason: Str) -> json.Value {
+    json.parse("\{\"metadata\":\{\"uid\":\"e-{pod}\"},\"involvedObject\":\{\"kind\":\"Pod\",\"namespace\":\"shop\",\"name\":\"{pod}\"},\"type\":\"Warning\",\"reason\":\"{reason}\",\"message\":\"restarting\",\"lastTimestamp\":\"1970-01-01T00:01:00Z\",\"count\":4}") ?? json.Null
+}
+
+test "pods come, change and go" {
+    let mut t = ui.start(empty(180000), view, step)
+    assert(t.shows("Listing pods..."))
+    t.tell(Pods(kube.Listed([a_pod("web", "running", 0), a_pod("api", "running", 1)])))
+    assert(t.shows("2 pods, all well"))
+    assert(t.shows("shop/api   Running 1/1, 1 restart"))
+    t.tell(Pods(kube.Modified(a_pod("api", "CrashLoopBackOff", 2))))
+    assert(t.shows("⚠ shop/api   CrashLoopBackOff 0/1, 2 restarts"))
+    assert(t.choose("Not well"))
+    assert(t.shows("2 pods, 1 not well, 1 shown"))
+    assert(!t.shows("shop/web   Running 1/1"))
+    t.tell(Pods(kube.Deleted(a_pod("api", "running", 0))))
+    assert(t.shows("1 pods, all well, 0 shown"))
+}
+
+test "the picked pod stays picked while the list moves" {
+    let mut t = ui.start(empty(180000), view, step)
+    t.tell(Pods(kube.Listed([a_pod("web", "running", 0)])))
+    t.tell(Events(kube.Listed([an_event("web", "BackOff")])))
+    assert(t.choose("shop/web   Running 1/1"))
+    t.tell(Pods(kube.Added(a_pod("api", "running", 0))))
+    assert(t.shows("shop/web"))
+    assert(detail(t.state, t.state.pods[1]).contains("2m ago  ⚠ BackOff (x4): restarting"))
+    assert(t.enter("Filter by name, namespace or status", "API"))
+    assert(t.shows("2 pods, all well, 1 shown"))
+    t.tell(Pods(kube.Deleted(a_pod("web", "running", 0))))
+    assert(t.shows("This pod is gone."))
+}
+
+test "a failed watch says why" {
+    let mut t = ui.start(empty(0), view, step)
+    t.tell(PodsTrouble("connection refused"))
+    assert(t.shows("Trying again: connection refused"))
+    t.tell(Pods(kube.Listed([])))
+    assert(t.shows("0 pods, all well"))
+}
