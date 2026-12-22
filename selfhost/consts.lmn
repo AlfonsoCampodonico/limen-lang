@@ -116,7 +116,7 @@ pub fn run(c: typecheck.Checked, files: List[diag.Source], decls: List[ast.FnDec
 // write.
 pub fn problems(p: loader.Program, c: typecheck.Checked, files: List[diag.Source]) -> List[diag.Diag] {
     let decls = of(c.items, map())
-    let written = ["json", "yaml", "toml", "protobuf", "grpc", "shape", "sql", "postgres"]
+    let written = ["json", "yaml", "toml", "protobuf", "grpc", "shape", "sql", "postgres", "mysql"]
     if decls.is_empty() || platforms.mentioned(p.items) || p.std_modules.any(|m| written.contains(m.1)) {
         return []
     }

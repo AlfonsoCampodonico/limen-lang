@@ -1,0 +1,15 @@
+use mysql
+
+struct Row {
+    id: Int,
+    full_name: Str @key("full-name"),
+}
+
+fn copy(my: mysql.Db) -> Result[Int, IoError] {
+    let rows: List[Row] = my.all(mysql"SELECT id, `full-name` FROM t")?
+    let one: Option[Row] = my.one(mysql"SELECT * FROM t WHERE id = {1}")?
+    my.exec(mysql.raw("INSERT INTO t VALUES (?, ?)", mysql.values(Row { id: 2, full_name: "b" })))?
+    Ok(rows.len() + (one.map(|r| r.id) ?? 0))
+}
+
+fn main(root: Root) {}

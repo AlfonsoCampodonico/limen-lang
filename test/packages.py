@@ -603,6 +603,7 @@ for name, caps, why in [("http", ["net", "listen", "clock"], "server time limits
                         ("path", ["fs"], "walk"),
                         ("uuid", ["rand", "clock"], ""),
                         ("postgres", ["net", "rand"], "SCRAM's nonce"),
+                        ("mysql", ["net", "rand"], "the login's encryption"),
                         ("stream", ["fs"], ""),
                         ("websocket", ["net", "rand"], "a client's masks"),
                         ("crypto", ["rand"], "keys and nonces"),
@@ -618,7 +619,7 @@ for name, caps, why in [("http", ["net", "listen", "clock"], "server time limits
     got = deps.get(name, {}).get("caps", [])
     ok("std-manifest-" + name, got == caps, "%s: %s, want %s (%s)" % (name, got, caps, why))
 ok("std-manifest-trust", manifest.get("trust", {}).get("foreign") == ["sql", "crypto", "protobuf", "http", "http2", "metrics", "prop", "arena", "ui", "quic", "http3"], repr(manifest.get("trust")))
-with_caps = {"http", "sql", "time", "log", "path", "uuid", "postgres", "redis", "stream", "websocket", "crypto", "kube", "http2", "quic", "http3", "grpc", "metrics", "trace", "otlp", "ui"}
+with_caps = {"http", "sql", "time", "log", "path", "uuid", "postgres", "mysql", "redis", "stream", "websocket", "crypto", "kube", "http2", "quic", "http3", "grpc", "metrics", "trace", "otlp", "ui"}
 ok("std-manifest-pure", all(n in with_caps or not d.get("caps") for n, d in deps.items()), "the others are pure")
 # the real standard library checks against it, with no limen.toml of the program's
 put("std/main.lmn", "use http\nuse json\n\nfn main(root: Root) {\n    root.stdout.print(http.reason(200))\n}\n")

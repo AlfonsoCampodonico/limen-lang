@@ -125,7 +125,7 @@ Deadlines cancel what's left, panics come back to the caller, and channels,
 atomics and shared values are safe by construction.
 
 **Batteries for services.** HTTP/1 and HTTP/2, gRPC, WebSockets, Postgres,
-Redis and SQL, JSON, YAML, TOML and protobuf, logs, metrics and traces over
+MySQL, Redis and SQL, JSON, YAML, TOML and protobuf, logs, metrics and traces over
 OTLP, and a `kube` client with watches, work queues and leader election.
 `limen gen` writes typed Limen from an OpenAPI description or a Kubernetes
 CRD, with an HTTP client if you ask for one.

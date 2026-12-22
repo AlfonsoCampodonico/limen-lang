@@ -1,0 +1,1587 @@
+// MySQL and MariaDB over their wire protocol, written in Limen: no C
+// library, only the `Net` the program was granted.
+//
+//   let db = mysql.connect(root.net, root.rand, "mysql://app:secret@db.internal/app")?
+//   db.exec(mysql"CREATE TABLE IF NOT EXISTS todos (id BIGINT AUTO_INCREMENT PRIMARY KEY, title TEXT NOT NULL)")?
+//   db.exec(mysql"INSERT INTO todos (title) VALUES ({title})")?
+//   let id = db.last_id()
+//   let todos: List[Todo] = db.all(mysql"SELECT id, title FROM todos WHERE id > {min}")?
+//
+// A statement is a `Query`, written as a tagged string: each value in braces
+// becomes a `?` and a parameter, sent apart from the SQL (a prepared
+// statement), so a value can never become SQL. SQL text made at run time
+// goes through `mysql.raw(text, params)`, which is easy to find in a review.
+//
+// Rows are read as `sql` rows are: `row.int("id")`, or into a struct with
+// `db.all`, `db.one` and `mysql.decode(row)`, which the compiler writes for
+// each struct as it does for `sql`.
+//
+// The connection is TLS, with the server's certificate checked against its
+// host name, unless the address ends in `?ssl-mode=disabled`: MySQL starts
+// TLS inside the plain connection, and the client does it with
+// `Conn.start_tls`. The certificate is what proves the server is the one
+// meant, since no MySQL login does; so without TLS a login that sends what
+// an impostor could use is refused unless the caller asks for it with
+// `weak_login: true`.
+//
+// A `Db` is one connection, used by one task at a time: a query is a
+// request and its whole answer. For a server, `mysql.pool` opens a few and
+// `mysql.using(pool, |db| ...)` lends one to each request.
+use base64
+use bigint
+use hash
+use url
+
+// One connection.
+pub struct Db {
+    conn: Conn,
+    // what the connection is doing: one of the numbers below, kept in an
+    // `Atomic` that every copy of the `Db` shares
+    state: fn() -> Int,
+    // changes the state to the one given, and returns the one before
+    move_to: fn(Int) -> Int,
+    // the last AUTO_INCREMENT value, and how to set it
+    last: fn() -> Int,
+    set_last: fn(Int) -> (),
+}
+
+// Between statements, outside a transaction and inside one.
+fn ready() -> Int { 0 }
+
+fn in_transaction() -> Int { 1 }
+
+// In the middle of a statement; it stays so when the statement is cut short
+// (its task cancelled, the connection lost), since what the server sends
+// next would be read as the answer to another one.
+fn busy() -> Int { 2 }
+
+// One value: a parameter, or a column of a row. The integer types, `YEAR`
+// and `BIT` read as `Int` (`BOOLEAN` is a `TINYINT`, so `Int(1)` or
+// `Int(0)`), or as `Unsigned` when the number is past the largest `Int`;
+// `FLOAT` and `DOUBLE` as `Float`, `BINARY` and `BLOB` columns as `Blob`,
+// and the rest (`DECIMAL`, `TEXT`, dates, `JSON`) as their text.
+pub enum Value {
+    Null,
+    Int(Int),
+    // a `BIGINT UNSIGNED` that no `Int` can hold
+    Unsigned(UInt64),
+    Float(Float),
+    Text(Str),
+    Blob(Bytes),
+    ..
+}
+
+// A statement and its parameters, each `?` in `text` taking the next. Write
+// one as a tagged string, `mysql"... {x}"`, or with `raw`.
+pub struct Query {
+    pub text: Str,
+    pub params: List[Value],
+}
+
+// What a tagged string's value can be: a parameter (a `Bool` is `1` or `0`,
+// as MySQL's TRUE and FALSE are), a `Value` read from a row, or a `Query`,
+// whose text and parameters are put in its place. A program does not name
+// these: the compiler wraps each value in the one that holds its type, and
+// an `Option` of one in it, or in `Absent` when it is `None` (SQL's NULL).
+pub enum Arg {
+    Absent,
+    Integer(Int),
+    Real(Float),
+    String(Str),
+    Binary(Bytes),
+    Boolean(Bool),
+    Column(Value),
+    Sql(Query),
+}
+
+// The query a tagged string writes, `mysql"SELECT * FROM t WHERE id = {id}"`:
+// its text with a `?` for each value, and the values as its parameters. A
+// `Query` value is spliced in, its text and its parameters.
+pub fn tag(t: Template[Arg]) -> Query {
+    let mut text: List[Str] = [t.parts[0]]
+    let mut params: List[Value] = []
+    for (i, v) in t.values.with_index() {
+        match v {
+            Sql(q) => {
+                text.push(q.text)
+                for p in q.params {
+                    params.push(p)
+                }
+            },
+            _ => {
+                text.push("?")
+                params.push(match v {
+                    Integer(n) => Int(n),
+                    Real(x) => Float(x),
+                    String(s) => Text(s),
+                    Binary(b) => Blob(b),
+                    Boolean(b) => of_bool(b),
+                    Column(x) => x,
+                    Absent | Sql(_) => Null,
+                })
+            },
+        }
+        text.push(t.parts[i + 1])
+    }
+    Query { text: text.join(""), params }
+}
+
+// A query from text made at run time, each `?` in it taking the next of
+// `params`: the way to build SQL a tagged string cannot write. Nothing
+// checks `text`, so never put a value from outside the program into it;
+// pass it in `params`.
+pub fn raw(text: Str, params: List[Value] = []) -> Query {
+    Query { text, params }
+}
+
+// A table or column name, quoted as MySQL reads one (a backtick doubled
+// inside), to splice into a tagged string:
+// `mysql"SELECT * FROM {mysql.ident(table)}"`.
+pub fn ident(name: Str) -> Query {
+    Query { text: "`" + name.replace("`", "``") + "`", params: [] }
+}
+
+// One result row: column names and values, in the order of the SELECT.
+pub struct Row {
+    pub columns: List[Str],
+    pub values: List[Value],
+}
+
+// ---------- connecting ----------
+
+// Connect and log in. `address` is `mysql://user:password@host:port/database`
+// (`mariadb://` too); the port defaults to 3306, and without a database none
+// is chosen. Without TLS (`?ssl-mode=disabled`) a login is refused when it
+// would send what an impostor posing as the server could use, unless
+// `weak_login` is true.
+pub fn connect(net: Net, rand: Rand, address: Str, weak_login: Bool = false) -> Result[Db, IoError] {
+    let u = match url.parse(address) {
+        Ok(u) => u,
+        Err(e) => {
+            return Err(Failed("mysql: {e}"))
+        },
+    }
+    if u.scheme != "mysql" && u.scheme != "mariadb" {
+        return Err(Failed("mysql: the address starts with mysql://, not {u.scheme}://"))
+    }
+    let user = url.decode(u.user) ?? u.user
+    let password = url.decode(u.password) ?? u.password
+    if user == "" {
+        return Err(Failed("mysql: the address names no user"))
+    }
+    let path = if u.path.starts_with("/") { u.path.slice(1, u.path.len()) } else { u.path }
+    let database = url.decode(path) ?? path
+    // these go to the server ended by a zero byte
+    if (user + password + database).contains(0.to_char()) {
+        return Err(Failed("mysql: the address holds a zero byte (%00)"))
+    }
+    let host = if u.host.contains(":") { "[{u.host}]" } else { u.host }
+    let plain = match ssl_mode(u.query) {
+        Ok(p) => p,
+        Err(e) => {
+            return Err(Failed(e))
+        },
+    }
+    let conn = net.connect("{host}:{u.port ?? 3306}")?
+    let l = Login { rand, user, password, database, host: u.host, plain, weak: weak_login }
+    match l.run(conn) {
+        Ok(_) => {},
+        Err(e) => {
+            let _ = conn.close()
+            return Err(e)
+        },
+    }
+    let state = atomic(ready())
+    let last = atomic(0)
+    Ok(Db { conn, state: || state.get(), move_to: |s| state.swap(s), last: || last.get(), set_last: |n| last.set(n) })
+}
+
+// Whether the address asks for a plain connection: `ssl-mode=disabled`. Any
+// other mode is TLS with the certificate checked, which is the only TLS
+// Limen speaks.
+fn ssl_mode(query: Str) -> Result[Bool, Str] {
+    for pair in query.split("&") {
+        if pair.starts_with("ssl-mode=") {
+            let mode = pair.slice(9, pair.len())
+            let known = mode.to_lower()
+            if known == "disabled" {
+                return Ok(true)
+            }
+            if ["preferred", "required", "verify_ca", "verify_identity"].contains(known) {
+                return Ok(false)
+            }
+            return Err("mysql: ssl-mode `{mode}` is not one MySQL knows")
+        }
+        if pair.starts_with("sslmode=") {
+            return Err("mysql: MySQL's name for this is `ssl-mode`, and `ssl-mode=disabled` connects without TLS")
+        }
+    }
+    Ok(false)
+}
+
+struct Login {
+    rand: Rand,
+    user: Str,
+    password: Str,
+    database: Str,
+    host: Str,
+    plain: Bool,
+    weak: Bool,
+}
+
+// Capabilities, the bits the two sides agree on while connecting.
+fn can_name_database() -> Int { 0x8 }
+
+fn can_long_flags() -> Int { 0x4 }
+
+fn can_protocol_41() -> Int { 0x200 }
+
+fn can_tls() -> Int { 0x800 }
+
+fn can_transactions() -> Int { 0x2000 }
+
+fn can_secure_login() -> Int { 0x8000 }
+
+fn can_many_statements() -> Int { 0x10000 }
+
+fn can_many_results() -> Int { 0x20000 }
+
+fn can_many_prepared_results() -> Int { 0x40000 }
+
+fn can_plugins() -> Int { 0x80000 }
+
+// The two logins this client knows: MySQL's since 8.0, and the one before,
+// which is still MariaDB's.
+fn sha2() -> Str { "caching_sha2_password" }
+
+fn native() -> Str { "mysql_native_password" }
+
+fn run(self: Login, conn: Conn) -> Result[(), IoError] {
+    let mut r = reader(conn)
+    let hello = r.packet()?
+    if hello.is_empty() {
+        return Err(strange())
+    }
+    if hello[0] == 255 {
+        return Err(server_error(hello))
+    }
+    if hello[0] != 10 {
+        return Err(Failed("mysql: the server speaks version {hello[0]} of the protocol, not 10"))
+    }
+    let mut c = Cursor { data: hello, at: 1 }
+    let version = c.zero_ended()
+    // the connection's id
+    c.skip(4)
+    // the nonce comes in two parts, 8 bytes and 12
+    let nonce_start = c.take(8)
+    c.skip(1)
+    let low = c.int(2)
+    // the server's character set and its status
+    c.skip(3)
+    let server_can = low | c.int(2) << 16
+    if server_can & can_protocol_41() == 0 || server_can & can_plugins() == 0 {
+        return Err(Failed("mysql: the server ({version}) is older than MySQL 5.5"))
+    }
+    // the nonce's length, and room for later
+    c.skip(11)
+    let nonce = nonce_start + c.take(12)
+    c.skip(1)
+    let offered = c.zero_ended()
+
+    let mut can = can_long_flags() | can_protocol_41() | can_transactions() | can_secure_login() | can_many_statements() | can_many_results() | can_many_prepared_results() | can_plugins()
+    if self.database != "" {
+        can = can | can_name_database()
+    }
+    if !self.plain {
+        can = can | can_tls()
+    }
+    // the character set: utf8mb4, with the collation the server's tables
+    // have by default. MariaDB does not know MySQL 8's.
+    let old = version.contains("MariaDB") || version.starts_with("5.")
+    let mut answer = int_le(can, 4) + int_le(0x1000000, 4)
+    answer.push(if old { 45 } else { 255 })
+    answer.push_all(bytes_of(0, 23))
+    if !self.plain {
+        if server_can & can_tls() == 0 {
+            return Err(Failed("mysql: the server does not offer TLS; add ?ssl-mode=disabled to the address to connect without it"))
+        }
+        r.send(answer)?
+        // what came with the greeting would be read as if TLS had carried it
+        if !r.is_empty() {
+            return Err(Failed("mysql: the server sent more than its greeting before TLS started"))
+        }
+        conn.start_tls(self.host)?
+    }
+    // The server names a login before it knows the user, and asks for the
+    // user's own afterwards. The older one is only used at once where it
+    // may be used at all.
+    let first = if offered == native() && self.allows_native() { native() } else { sha2() }
+    answer.push_all(zero_ending(self.user))
+    let proof = self.proof(first, nonce)
+    answer.push(proof.len())
+    answer.push_all(proof)
+    if self.database != "" {
+        answer.push_all(zero_ending(self.database))
+    }
+    answer.push_all(zero_ending(first))
+    r.send(answer)?
+    self.finish(mut r, first, nonce)
+}
+
+// The server's certificate says who it is, so with TLS any login is safe
+// from an impostor; without, only one that gives nothing away is, as one
+// with an empty password does.
+fn allows_native(self: Login) -> Bool { !self.plain || self.weak || self.password == "" }
+
+fn weak(how: Str) -> IoError {
+    Failed("mysql: the server asks for {how}, which an impostor could exploit without TLS; pass `weak_login: true` to allow it")
+}
+
+// The exchange after the login was sent, until the server accepts it.
+fn finish(self: Login, mut r: Reader, first: Str, first_nonce: Bytes) -> Result[(), IoError] {
+    let mut plugin = first
+    let mut nonce = first_nonce
+    while true {
+        let p = r.packet()?
+        if p.is_empty() {
+            return Err(strange())
+        }
+        match p[0] {
+            0 => {
+                return Ok(())
+            },
+            255 => {
+                return Err(server_error(p))
+            },
+            // another login than the one tried
+            254 => {
+                let mut c = Cursor { data: p, at: 1 }
+                plugin = c.zero_ended()
+                nonce = c.take(20)
+                if plugin == native() && !self.allows_native() {
+                    return Err(weak("a {native()} login"))
+                }
+                if plugin != native() && plugin != sha2() {
+                    let name = if plugin == "" { "the login of MySQL 4.0" } else { "`{plugin}`" }
+                    return Err(Failed("mysql: the server asks for {name}, a login this client does not know ({sha2()}, {native()})"))
+                }
+                r.send(self.proof(plugin, nonce))?
+            },
+            1 => {
+                let more = p.slice(1, p.len())
+                if plugin != sha2() || more.is_empty() {
+                    return Err(strange())
+                }
+                if more[0] == 3 {
+                    // the server had the password's hash at hand, and the proof fits it
+                    continue
+                }
+                if more[0] != 4 {
+                    return Err(strange())
+                }
+                // it did not (the user's first login since it started), and
+                // needs the password itself
+                if !self.plain {
+                    r.send(zero_ending(self.password))?
+                    continue
+                }
+                if !self.weak {
+                    return Err(weak("the password"))
+                }
+                r.send(bytes([2]))?
+                let key = r.packet()?
+                if key.is_empty() || key[0] != 1 {
+                    return Err(strange())
+                }
+                r.send(seal_password(self.rand, self.password, nonce, key.slice(1, key.len()).to_str())?)?
+            },
+            _ => {
+                return Err(strange())
+            },
+        }
+    }
+    Ok(())
+}
+
+// What proves to the server that the client knows the password, for this
+// connection's nonce. An empty password is proved with nothing.
+fn proof(self: Login, plugin: Str, nonce: Bytes) -> Bytes {
+    if self.password == "" {
+        return bytes([])
+    }
+    let password = self.password.to_bytes()
+    if plugin == native() {
+        // SHA1(password) ^ SHA1(nonce + SHA1(SHA1(password)))
+        let once = hash.sha1(password)
+        xor(once, hash.sha1(nonce + hash.sha1(once)))
+    } else {
+        // SHA256(password) ^ SHA256(SHA256(SHA256(password)) + nonce)
+        let once = hash.sha256(password)
+        xor(once, hash.sha256(hash.sha256(once) + nonce))
+    }
+}
+
+fn xor(a: Bytes, b: Bytes) -> Bytes {
+    let mut out = a
+    for i in 0..<out.len() {
+        out[i] = out[i] ^ b[i % b.len()]
+    }
+    out
+}
+
+// Close the connection.
+pub fn close(self: Db) {
+    if (self.move_to)(busy()) != busy() {
+        let _ = self.conn.write(packets(bytes([1]), 0).to_str())
+    }
+    self.conn.close()
+}
+
+// ---------- the password under the server's RSA key ----------
+//
+// Without TLS, a server that does not have the password's hash at hand gives
+// its public key and takes the password encrypted with it (RSA with OAEP
+// and SHA-1, RFC 8017). Anyone in between can give a key of their own, so
+// this is one of the weak logins.
+
+fn seal_password(rand: Rand, password: Str, nonce: Bytes, pem: Str) -> Result[Bytes, IoError] {
+    let (n, e) = match public_key(pem) {
+        Some(k) => k,
+        None => {
+            return Err(Failed("mysql: the server's public key is not an RSA key in PEM"))
+        },
+    }
+    let size = n.len()
+    let secret = xor(zero_ending(password), nonce)
+    if secret.len() + 42 > size {
+        return Err(Failed("mysql: the password is too long for the server's public key; connect with TLS"))
+    }
+    let mut block = hash.sha1(bytes([])) + bytes_of(0, size - secret.len() - 42)
+    block.push(1)
+    block.push_all(secret)
+    let seed = rand.bytes(20)
+    let masked = xor(block, mask(seed, block.len()))
+    let masked_seed = xor(seed, mask(masked, 20))
+    let modulus = number(n)
+    let base = number(masked_seed + masked)
+    // the exponent's bits, from the highest
+    let mut x = bigint.one()
+    for byte in e.to_list() {
+        for bit in 0..<8 {
+            x = x.mul(x).rem(modulus)
+            if byte >> (7 - bit) & 1 == 1 {
+                x = x.mul(base).rem(modulus)
+            }
+        }
+    }
+    let mut out = bytes_of(0, size)
+    let step = bigint.from_int(256)
+    for i in 0..<size {
+        let (rest, digit) = x.div_rem(step)
+        out[size - 1 - i] = digit.to_int() ?? 0
+        x = rest
+    }
+    Ok(out)
+}
+
+// MGF1 with SHA-1.
+fn mask(seed: Bytes, len: Int) -> Bytes {
+    let mut out = bytes([])
+    let mut i = 0
+    while out.len() < len {
+        let mut counter = bytes_of(0, 4)
+        counter.put_i32_be(0, i.to_int32())
+        out.push_all(hash.sha1(seed + counter))
+        i = i + 1
+    }
+    out.slice(0, len)
+}
+
+fn number(b: Bytes) -> bigint.BigInt {
+    let mut n = bigint.zero()
+    let step = bigint.from_int(256)
+    for x in b.to_list() {
+        n = n.mul(step).add(bigint.from_int(x))
+    }
+    n
+}
+
+// The modulus and the exponent of an RSA key in PEM: a
+// `SubjectPublicKeyInfo`, whose bit string holds the two numbers.
+fn public_key(pem: Str) -> Option[(Bytes, Bytes)] {
+    let mut text: List[Str] = []
+    for line in pem.split("\n") {
+        if !line.starts_with("-") {
+            text.push(line.trim())
+        }
+    }
+    let der = match base64.decode(text.join("")) {
+        Ok(d) => d,
+        Err(_) => {
+            return None
+        },
+    }
+    let (info, _) = der_value(der, 0, 0x30)?
+    let (_, after) = der_value(info, 0, 0x30)?
+    let (bits, _) = der_value(info, after, 0x03)?
+    let (key, _) = der_value(bits, 1, 0x30)?
+    let (n, after) = der_value(key, 0, 0x02)?
+    let (e, _) = der_value(key, after, 0x02)?
+    // a number whose highest bit is set has a zero byte in front
+    let n = if n.len() > 0 && n[0] == 0 { n.slice(1, n.len()) } else { n }
+    if n.len() < 128 || e.is_empty() || e.len() > 8 {
+        return None
+    }
+    Some((n, e))
+}
+
+// The contents of the DER value at `at`, whose type must be `kind`, and
+// where the next value starts.
+fn der_value(b: Bytes, at: Int, kind: Int) -> Option[(Bytes, Int)] {
+    if b.get(at)? != kind {
+        return None
+    }
+    let mut len = b.get(at + 1)?
+    let mut from = at + 2
+    if len >= 128 {
+        let count = len - 128
+        if count > 3 {
+            return None
+        }
+        len = 0
+        for _ in 0..<count {
+            len = len * 256 + b.get(from)?
+            from = from + 1
+        }
+    }
+    if from + len > b.len() {
+        return None
+    }
+    Some((b.slice(from, from + len), from + len))
+}
+
+// ---------- running statements ----------
+
+// Run a statement and return the number of rows it changed (for an UPDATE,
+// those whose values are different now, as MySQL counts them). With no
+// parameters the text may hold several statements separated by `;` (a
+// schema), and the number is the last one's; with parameters it must be
+// exactly one.
+pub fn exec(self: Db, q: Query) -> Result[Int, IoError] {
+    let (_, changed) = self.run(q.text, q.params)?
+    Ok(changed)
+}
+
+// Run one statement and return every row.
+pub fn query(self: Db, q: Query) -> Result[List[Row], IoError] {
+    let (rows, _) = self.run(q.text, q.params)?
+    Ok(rows)
+}
+
+// The first row, if any.
+pub fn query_one(self: Db, q: Query) -> Result[Option[Row], IoError] {
+    let rows = self.query(q)?
+    if rows.is_empty() { Ok(None) } else { Ok(Some(rows[0])) }
+}
+
+// The AUTO_INCREMENT value of the last row inserted through the connection,
+// or of the first one when the INSERT had many; 0 before any. One past the
+// largest `Int` is the `Int` of the same bits.
+pub fn last_id(self: Db) -> Int { (self.last)() }
+
+// Run `body` in a transaction: committed if it returns Ok, rolled back if
+// it returns Err or panics (the panic then goes on). They do not nest. Some
+// statements end a transaction by themselves (`CREATE TABLE` and the others
+// that change a schema): what ran before one of them stays.
+pub fn transaction[T](self: Db, body: fn() -> Result[T, IoError]) -> Result[T, IoError] {
+    // MySQL would commit the one that is open
+    if (self.state)() == in_transaction() {
+        return Err(Failed("mysql: a transaction is already open on this connection"))
+    }
+    self.exec(raw("START TRANSACTION"))?
+    let mut settled = false
+    defer if !settled {
+        let _ = self.exec(raw("ROLLBACK"))
+    }
+    let r = catch(body)
+    settled = true
+    match r {
+        Ok(Ok(v)) => {
+            self.exec(raw("COMMIT"))?
+            Ok(v)
+        },
+        Ok(Err(e)) => {
+            let _ = self.exec(raw("ROLLBACK"))
+            Err(e)
+        },
+        Err(p) => {
+            let _ = self.exec(raw("ROLLBACK"))
+            panic(p)
+        },
+    }
+}
+
+// The rows of a statement and how many rows it changed. Without parameters
+// it goes as text (COM_QUERY); with them it is prepared, run once and
+// closed, the values in binary.
+fn run(self: Db, text: Str, params: List[Value]) -> Result[(List[Row], Int), IoError] {
+    let was = self.start()?
+    let mut r = reader(self.conn)
+    if params.is_empty() {
+        r.send(bytes([3]) + text.to_bytes())?
+        return self.answer(mut r, false, was)
+    }
+    r.send(bytes([22]) + text.to_bytes())?
+    let p = r.packet()?
+    if !p.is_empty() && p[0] == 255 {
+        self.done(was)
+        return Err(server_error(p))
+    }
+    if p.len() < 12 {
+        return Err(strange())
+    }
+    let mut c = Cursor { data: p, at: 1 }
+    let id = c.take(4)
+    let columns = c.int(2)
+    let wanted = c.int(2)
+    // what the parameters and the columns are; the columns come again with
+    // the rows, and the parameters' types are the server's guess
+    for n in [wanted, columns] {
+        if n > 0 {
+            for _ in 0..<n + 1 {
+                let _ = r.packet()?
+            }
+        }
+    }
+    let close = packets(bytes([25]) + id, 0)
+    if wanted != params.len() {
+        self.conn.write(close.to_str())?
+        self.done(was)
+        return Err(Failed("mysql: the statement has {wanted} `?` for its {params.len()} parameter{if params.len() == 1 { "" } else { "s" }}"))
+    }
+    // the server closes the statement once it has answered: one write, so
+    // that the next statement does not wait for this one's end to arrive
+    let call = execute(id, params)
+    let mut out = packets(call, 0)
+    out.push_all(close)
+    self.conn.write(out.to_str())?
+    r.next = after(call, 0)
+    self.answer(mut r, true, was)
+}
+
+// Take the connection for a statement; the state it was in is given back to
+// `done` when the whole answer has been read.
+fn start(self: Db) -> Result[Int, IoError] {
+    let was = (self.move_to)(busy())
+    if was == busy() {
+        return Err(Failed("mysql: the connection is running another statement, was closed, or was cut off in the middle of one"))
+    }
+    Ok(was)
+}
+
+fn done(self: Db, state: Int) {
+    let _ = (self.move_to)(state)
+}
+
+// COM_STMT_EXECUTE: which parameters are NULL, their types, their values.
+fn execute(id: Bytes, params: List[Value]) -> Bytes {
+    let mut nulls = bytes_of(0, (params.len() + 7) / 8)
+    let mut types = bytes([])
+    let mut values = bytes([])
+    for (i, p) in params.with_index() {
+        match p {
+            Null => {
+                nulls[i / 8] = nulls[i / 8] | 1 << (i % 8)
+                types.push_all(bytes([type_null(), 0]))
+            },
+            Int(n) => {
+                types.push_all(bytes([type_longlong(), 0]))
+                values.push_all(int_le(n, 8))
+            },
+            Unsigned(n) => {
+                types.push_all(bytes([type_longlong(), 128]))
+                values.push_all(int_le(n.to_int(), 8))
+            },
+            Float(x) => {
+                types.push_all(bytes([type_double(), 0]))
+                let lanes: Simd[Float, 2] = splat(x)
+                let mut b = bytes_of(0, 16)
+                b.put_simd(0, lanes)
+                values.push_all(b.slice(0, 8))
+            },
+            Text(s) => {
+                types.push_all(bytes([type_var_string(), 0]))
+                values.push_all(counted(s.to_bytes()))
+            },
+            Blob(b) => {
+                types.push_all(bytes([type_blob(), 0]))
+                values.push_all(counted(b))
+            },
+        }
+    }
+    // no cursor, run once, and the types follow
+    bytes([23]) + id + bytes([0, 1, 0, 0, 0]) + nulls + bytes([1]) + types + values
+}
+
+// Status bits the server sends when a statement ends.
+fn status_transaction() -> Int { 1 }
+
+fn status_more() -> Int { 8 }
+
+// Read a statement's whole answer: for each result (a text can hold several
+// statements, and a procedure can give several) the rows, or how many rows
+// changed.
+fn answer(self: Db, mut r: Reader, binary: Bool, was: Int) -> Result[(List[Row], Int), IoError] {
+    let mut rows: List[Row] = []
+    let mut state = was
+    while true {
+        let p = r.packet()?
+        if p.is_empty() {
+            return Err(strange())
+        }
+        let mut c = Cursor { data: p, at: 0 }
+        let mut changed = 0
+        let status = if p[0] == 0 {
+            c.skip(1)
+            changed = c.length()
+            let id = c.length()
+            if id != 0 {
+                (self.set_last)(id)
+            }
+            c.int(2)
+        } else if p[0] == 255 {
+            self.done(state)
+            return Err(server_error(p))
+        } else if p[0] == 251 {
+            // LOAD DATA LOCAL: the server asks for a file of this machine,
+            // which this client never said it would send
+            return Err(Failed("mysql: the server asks for a file from this machine, which is never sent"))
+        } else {
+            let n = c.length()
+            let mut columns: List[Column] = []
+            for _ in 0..<n {
+                columns.push(column(r.packet()?))
+            }
+            let _ = r.packet()?
+            let names = columns.map(|c| c.name)
+            let mut ended = 0
+            while true {
+                let p = r.packet()?
+                if p.is_empty() {
+                    return Err(strange())
+                }
+                if p[0] == 254 && p.len() < 9 {
+                    ended = Cursor { data: p, at: 3 }.int_at(2)
+                    break
+                }
+                if p[0] == 255 {
+                    self.done(state)
+                    return Err(server_error(p))
+                }
+                rows.push(Row { columns: names, values: if binary { binary_row(p, columns) } else { text_row(p, columns) } })
+            }
+            ended
+        }
+        state = if status & status_transaction() != 0 { in_transaction() } else { ready() }
+        if status & status_more() == 0 {
+            self.done(state)
+            return Ok((rows, changed))
+        }
+    }
+    Err(strange())
+}
+
+// ---------- values ----------
+
+// Column types, as the protocol numbers them.
+fn type_float() -> Int { 4 }
+
+fn type_double() -> Int { 5 }
+
+fn type_null() -> Int { 6 }
+
+fn type_longlong() -> Int { 8 }
+
+fn type_date() -> Int { 10 }
+
+fn type_time() -> Int { 11 }
+
+fn type_year() -> Int { 13 }
+
+fn type_bit() -> Int { 16 }
+
+fn type_json() -> Int { 245 }
+
+fn type_blob() -> Int { 252 }
+
+fn type_var_string() -> Int { 253 }
+
+// The character set of bytes that are not text.
+fn binary_set() -> Int { 63 }
+
+struct Column {
+    name: Str,
+    kind: Int,
+    unsigned: Bool,
+    set: Int,
+    decimals: Int,
+}
+
+fn column(p: Bytes) -> Column {
+    let mut c = Cursor { data: p, at: 0 }
+    // the catalog, the database, and the table by its alias and its name
+    for _ in 0..<4 {
+        let _ = c.counted()
+    }
+    let name = c.counted().to_str()
+    let _ = c.counted()
+    c.skip(1)
+    let set = c.int(2)
+    c.skip(4)
+    let kind = c.int(1)
+    let flags = c.int(2)
+    Column { name, kind, unsigned: flags & 32 != 0, set, decimals: c.int(1) }
+}
+
+// TINYINT, SMALLINT, INT, BIGINT, MEDIUMINT, YEAR.
+fn is_integer(kind: Int) -> Bool {
+    kind >= 1 && kind <= 3 || kind == type_longlong() || kind == 9 || kind == type_year()
+}
+
+// Dates and times, which come as text or in parts.
+fn is_moment(kind: Int) -> Bool {
+    kind == 7 || kind >= type_date() && kind <= 12
+}
+
+fn text_row(p: Bytes, columns: List[Column]) -> List[Value] {
+    let mut c = Cursor { data: p, at: 0 }
+    let mut out: List[Value] = []
+    for col in columns {
+        if c.data[c.at] == 251 {
+            c.skip(1)
+            out.push(Null)
+            continue
+        }
+        let b = c.counted()
+        out.push(if is_integer(col.kind) {
+            whole(b.to_str())
+        } else if col.kind == type_float() || col.kind == type_double() {
+            real(b.to_str())
+        } else {
+            plain_value(b, col)
+        })
+    }
+    out
+}
+
+// What is the same in text and in binary.
+fn plain_value(b: Bytes, col: Column) -> Value {
+    if col.kind == type_bit() {
+        let mut n = 0
+        for x in b.to_list() {
+            n = n << 8 | x
+        }
+        natural(n)
+    } else if col.set == binary_set() && (col.kind == 15 || col.kind == 242 || col.kind >= 249) {
+        // (VAR)BINARY, the BLOBs, VECTOR and GEOMETRY
+        Blob(b)
+    } else {
+        Text(b.to_str())
+    }
+}
+
+fn whole(text: Str) -> Value {
+    match text.parse_int() {
+        Some(n) => Int(n),
+        None => {
+            // past the largest Int: all digits but the last fit one
+            let end = text.len() - 1
+            match (text.slice(0, end).parse_int(), text.slice(end, end + 1).parse_int()) {
+                (Some(high), Some(low)) => natural(high * 10 + low),
+                _ => Text(text),
+            }
+        },
+    }
+}
+
+fn real(text: Str) -> Value {
+    match text.parse_float() {
+        Some(x) => Float(x),
+        None => Text(text),
+    }
+}
+
+// The unsigned number whose bits `n` has.
+fn natural(n: Int) -> Value {
+    if n < 0 { Unsigned(n.to_uint64()) } else { Int(n) }
+}
+
+fn binary_row(p: Bytes, columns: List[Column]) -> List[Value] {
+    let nulls = 1
+    let mut c = Cursor { data: p, at: 1 + (columns.len() + 9) / 8 }
+    let mut out: List[Value] = []
+    for (i, col) in columns.with_index() {
+        // the first two bits are not a column's
+        let bit = i + 2
+        if p[nulls + bit / 8] >> (bit % 8) & 1 == 1 {
+            out.push(Null)
+        } else if is_integer(col.kind) {
+            let size = match col.kind {
+                1 => 1,
+                2 | 13 => 2,
+                8 => 8,
+                _ => 4,
+            }
+            let n = c.int(size)
+            out.push(if col.unsigned || col.kind == type_year() {
+                natural(n)
+            } else {
+                // the sign is the highest bit of the bytes that came
+                let up = 64 - size * 8
+                Int(n << up >> up)
+            })
+        } else if col.kind == type_double() {
+            let lanes: Simd[Float, 2] = simd(c.take(8) + bytes_of(0, 8), 0)
+            out.push(Float(lanes[0]))
+        } else if col.kind == type_float() {
+            let lanes: Simd[Float32, 4] = simd(c.take(4) + bytes_of(0, 12), 0)
+            out.push(Float(single(lanes[0])))
+        } else if is_moment(col.kind) {
+            out.push(Text(moment(c.counted(), col)))
+        } else {
+            out.push(plain_value(c.counted(), col))
+        }
+    }
+    out
+}
+
+// A `FLOAT` as the server writes it in text, with 6 digits, when that is
+// the same number: 0.1, as the column was given, and not the
+// 0.10000000149011612 it is kept as. One that needs more digits is exact.
+fn single(x: Float32) -> Float {
+    match x.to_str().parse_float() {
+        Some(short) if short.to_float32() == x => short,
+        _ => x.to_float(),
+    }
+}
+
+// A date or a time from its parts, as the server writes it in text. Parts
+// that are all zero are left out.
+fn moment(b: Bytes, col: Column) -> Str {
+    let full = b + bytes_of(0, 12 - b.len())
+    let mut c = Cursor { data: full, at: 0 }
+    if col.kind == type_time() {
+        let sign = if c.int(1) == 1 { "-" } else { "" }
+        let hours = c.int(4) * 24 + c.int(1)
+        return "{sign}{two(hours)}:{two(c.int(1))}:{two(c.int(1))}{fraction(c.int(4), col.decimals)}"
+    }
+    let year = c.int(2)
+    let date = "{"{year + 10000}".slice(1, 5)}-{two(c.int(1))}-{two(c.int(1))}"
+    if col.kind == type_date() {
+        return date
+    }
+    "{date} {two(c.int(1))}:{two(c.int(1))}:{two(c.int(1))}{fraction(c.int(4), col.decimals)}"
+}
+
+fn two(n: Int) -> Str {
+    if n < 10 { "0{n}" } else { "{n}" }
+}
+
+// Microseconds with as many digits as the column has; more than 6 means
+// the server does not say.
+fn fraction(micros: Int, decimals: Int) -> Str {
+    let digits = if decimals <= 6 { decimals } else if micros == 0 { 0 } else { 6 }
+    if digits == 0 {
+        return ""
+    }
+    "." + "{micros + 1000000}".slice(1, 1 + digits)
+}
+
+// ERR: the error's number, its SQLSTATE (not before the login) and its text.
+fn server_error(p: Bytes) -> IoError {
+    if p.len() < 3 {
+        return strange()
+    }
+    let code = p.u16_le(1).to_int()
+    if p.len() >= 9 && p[3] == 35 {
+        Failed("mysql: {p.slice(9, p.len()).to_str()} ({code}, {p.slice(4, 9).to_str()})")
+    } else {
+        Failed("mysql: {p.slice(3, p.len()).to_str()} ({code})")
+    }
+}
+
+fn strange() -> IoError {
+    Failed("mysql: the server's answer is not one MySQL sends")
+}
+
+// ---------- packets ----------
+
+// The most one packet carries; more goes on in the next.
+fn packet_max() -> Int { 0xffffff }
+
+// What has been read from the connection and not yet taken apart, and the
+// number of the next packet, which both sides count from the start of a
+// command.
+struct Reader {
+    conn: Conn,
+    buf: Bytes,
+    at: Int,
+    next: Int,
+}
+
+fn reader(conn: Conn) -> Reader {
+    Reader { conn, buf: bytes([]), at: 0, next: 0 }
+}
+
+fn is_empty(self: Reader) -> Bool { self.at >= self.buf.len() }
+
+// Send one message, as the next packet.
+fn send(mut self: Reader, body: Bytes) -> Result[(), IoError] {
+    self.conn.write(packets(body, self.next).to_str())?
+    self.next = after(body, self.next)
+    Ok(())
+}
+
+// The number of the packet after those of `body`, numbered from `first`.
+fn after(body: Bytes, first: Int) -> Int {
+    (first + body.len() / packet_max() + 1) % 256
+}
+
+// `body` in packets, numbered from `first`: 3 bytes of length, one of the
+// number. A body that fills its last packet is ended by an empty one.
+fn packets(body: Bytes, first: Int) -> Bytes {
+    if body.len() < packet_max() {
+        return int_le(body.len() | first << 24, 4) + body
+    }
+    let mut out = bytes([])
+    out.reserve(body.len() + 8)
+    let mut at = 0
+    let mut n = first
+    while true {
+        let part = body.slice(at, at + packet_max())
+        out.push_all(int_le(part.len() | n % 256 << 24, 4))
+        out.push_all(part)
+        at = at + packet_max()
+        n = n + 1
+        if part.len() < packet_max() {
+            return out
+        }
+    }
+    out
+}
+
+// The next message, its packets put together, reading more when it has not
+// all arrived.
+fn packet(mut self: Reader) -> Result[Bytes, IoError] {
+    self.fill(4)?
+    let size = self.take_head()?
+    let first = self.take(size)?
+    if size < packet_max() {
+        return Ok(first)
+    }
+    let mut whole = first
+    while true {
+        self.fill(4)?
+        let size = self.take_head()?
+        whole.push_all(self.take(size)?)
+        if size < packet_max() {
+            break
+        }
+    }
+    Ok(whole)
+}
+
+// A packet's length, from the 4 bytes that start it.
+fn take_head(mut self: Reader) -> Result[Int, IoError] {
+    let head = self.buf.u32_le(self.at).to_int()
+    self.at = self.at + 4
+    if head >> 24 != self.next {
+        return Err(strange())
+    }
+    self.next = (self.next + 1) % 256
+    Ok(head & 0xffffff)
+}
+
+fn take(mut self: Reader, n: Int) -> Result[Bytes, IoError] {
+    self.fill(n)?
+    let b = self.buf.slice(self.at, self.at + n)
+    self.at = self.at + n
+    Ok(b)
+}
+
+// Read until `n` bytes are there to be taken.
+fn fill(mut self: Reader, n: Int) -> Result[(), IoError] {
+    while self.buf.len() - self.at < n {
+        let more = self.conn.read()?
+        if more == "" {
+            return Err(Failed("mysql: the server closed the connection"))
+        }
+        if self.at > 0 {
+            self.buf = self.buf.slice(self.at, self.buf.len())
+            self.at = 0
+        }
+        self.buf.push_all(more.to_bytes())
+    }
+    Ok(())
+}
+
+// A message being taken apart.
+struct Cursor {
+    data: Bytes,
+    at: Int,
+}
+
+fn skip(mut self: Cursor, n: Int) {
+    self.at = self.at + n
+}
+
+fn take(mut self: Cursor, n: Int) -> Bytes {
+    let b = self.data.slice(self.at, self.at + n)
+    self.at = self.at + n
+    b
+}
+
+// An integer of `n` bytes, the lowest first.
+fn int(mut self: Cursor, n: Int) -> Int {
+    let x = self.int_at(n)
+    self.at = self.at + n
+    x
+}
+
+fn int_at(self: Cursor, n: Int) -> Int {
+    let mut x = 0
+    for i in 0..<n {
+        x = x | self.data[self.at + i] << (i * 8)
+    }
+    x
+}
+
+// An integer in as few bytes as it takes: itself up to 250, or a byte that
+// says how many follow.
+fn length(mut self: Cursor) -> Int {
+    match self.int(1) {
+        252 => self.int(2),
+        253 => self.int(3),
+        254 => self.int(8),
+        n => n,
+    }
+}
+
+// Bytes after their length.
+fn counted(mut self: Cursor) -> Bytes {
+    let n = self.length()
+    self.take(n)
+}
+
+// Text up to a zero byte, or to the end.
+fn zero_ended(mut self: Cursor) -> Str {
+    let from = self.at
+    let mut end = from
+    while end < self.data.len() && self.data[end] != 0 {
+        end = end + 1
+    }
+    self.at = end + 1
+    self.data.slice(from, end).to_str()
+}
+
+fn int_le(n: Int, size: Int) -> Bytes {
+    let mut b = bytes_of(0, 8)
+    b.put_i64_le(0, n)
+    b.slice(0, size)
+}
+
+fn zero_ending(s: Str) -> Bytes {
+    let mut b = s.to_bytes()
+    b.push(0)
+    b
+}
+
+fn counted(b: Bytes) -> Bytes {
+    let n = b.len()
+    let head = if n < 251 {
+        int_le(n, 1)
+    } else if n < 0x10000 {
+        bytes([252]) + int_le(n, 2)
+    } else if n < 0x1000000 {
+        bytes([253]) + int_le(n, 3)
+    } else {
+        bytes([254]) + int_le(n, 8)
+    }
+    head + b
+}
+
+// ---------- a pool of connections ----------
+
+// How many connections a pool keeps open: at least 1, since `using`
+// waits for one.
+pub type PoolSize = Int where 1..
+
+// Connections, each lent to one task at a time by `using`.
+pub struct Pool {
+    // a place in the pool: its connection, or None when that one was lost
+    take: fn() -> Option[Option[Db]],
+    give: fn(Option[Db]) -> (),
+    dial: fn() -> Result[Db, IoError],
+}
+
+// `size` connections to `address`, open from the start.
+pub fn pool(net: Net, rand: Rand, address: Str, size: PoolSize, weak_login: Bool = false) -> Result[Pool, IoError] {
+    let c: Chan[Option[Db]] = channel(size)
+    for _ in 0..<size {
+        c.send(Some(connect(net, rand, address, weak_login)?))
+    }
+    Ok(Pool { take: || c.recv(), give: |d| c.send(d), dial: || connect(net, rand, address, weak_login) })
+}
+
+// Run `body` with a connection from `pool`, waiting for one when all are
+// in use; it goes back when `body` returns or panics. A server closes a
+// connection that is idle for long (8 hours, unless `wait_timeout` says
+// otherwise), so each is tried before it is lent (one round trip) and
+// replaced when it is gone. One that comes back in the middle of a statement
+// (its task was cancelled) or of a transaction is closed, which rolls the
+// transaction back, and replaced when it is next wanted.
+pub fn using[T](pool: Pool, body: fn(Db) -> Result[T, IoError]) -> Result[T, IoError] {
+    let mut held = match (pool.take)() {
+        Some(d) => d,
+        None => {
+            return Err(Failed("mysql: the pool is closed"))
+        },
+    }
+    defer give_back(pool, held)
+    match held {
+        Some(d) => {
+            if !d.answers() {
+                held = None
+                d.conn.close()
+            }
+        },
+        None => {},
+    }
+    let db = match held {
+        Some(d) => d,
+        None => {
+            let d = (pool.dial)()?
+            held = Some(d)
+            d
+        },
+    }
+    body(db)
+}
+
+fn give_back(pool: Pool, held: Option[Db]) {
+    match held {
+        Some(d) if (d.state)() != ready() => {
+            (pool.give)(None)
+            d.conn.close()
+        },
+        _ => (pool.give)(held),
+    }
+}
+
+// Whether the server still answers (COM_PING).
+fn answers(self: Db) -> Bool {
+    let ping = || {
+        let was = self.start()?
+        let mut r = reader(self.conn)
+        r.send(bytes([14]))?
+        self.answer(mut r, false, was)
+    }
+    ping().is_ok()
+}
+
+// ---------- rows ----------
+
+fn index(self: Row, name: Str) -> Int {
+    for (i, c) in self.columns.with_index() {
+        if c == name {
+            return i
+        }
+    }
+    panic("mysql: the row has no column `{name}` (it has {self.columns.join(", ")})")
+}
+
+// The value of column `name`. Panics if there is no such column.
+pub fn get(self: Row, name: Str) -> Value {
+    self.values[self.index(name)]
+}
+
+fn wrong(name: Str, want: Str, v: Value) -> Str {
+    "mysql: column `{name}` is not {want}: {v}"
+}
+
+// Typed access: None when the column is NULL. Panics if there is no such
+// column or it holds another type (an Int column reads as Float too), or a
+// number past the largest Int.
+pub fn int(self: Row, name: Str) -> Option[Int] {
+    match self.get(name) {
+        Int(n) => Some(n),
+        Null => None,
+        v => panic(wrong(name, "an integer", v)),
+    }
+}
+
+pub fn float(self: Row, name: Str) -> Option[Float] {
+    match self.get(name) {
+        Float(x) => Some(x),
+        Int(n) => Some(n.to_float()),
+        Unsigned(n) => Some(n.to_float()),
+        Null => None,
+        v => panic(wrong(name, "a number", v)),
+    }
+}
+
+pub fn text(self: Row, name: Str) -> Option[Str] {
+    match self.get(name) {
+        Text(s) => Some(s),
+        Null => None,
+        v => panic(wrong(name, "text", v)),
+    }
+}
+
+pub fn blob(self: Row, name: Str) -> Option[Bytes] {
+    match self.get(name) {
+        Blob(b) => Some(b),
+        Null => None,
+        v => panic(wrong(name, "a blob", v)),
+    }
+}
+
+pub fn is_null(self: Row, name: Str) -> Bool {
+    match self.get(name) {
+        Null => true,
+        _ => false,
+    }
+}
+
+// ---------- structs as rows ----------
+//
+// As in `sql`: the compiler writes these for each struct they are used
+// with (selfhost/derive.lmn). The bodies here never run.
+
+// The struct `T` read from `row`, each field from the column of its name.
+pub fn decode[T](row: Row) -> Result[T, IoError] {
+    panic("mysql.decode: the compiler writes this for each struct it is used with")
+}
+
+// Every row the query returns, each read as a `T`.
+pub fn all[T](self: Db, q: Query) -> Result[List[T], IoError] {
+    panic("mysql.all: the compiler writes this for each struct it is used with")
+}
+
+// The first row the query returns, if any, read as a `T`.
+pub fn one[T](self: Db, q: Query) -> Result[Option[T], IoError] {
+    panic("mysql.one: the compiler writes this for each struct it is used with")
+}
+
+// The fields of `x` as parameters, in the order the struct declares them.
+pub fn values[T](x: T) -> List[Value] {
+    panic("mysql.values: the compiler writes this for each struct it is used with")
+}
+
+fn column_of(row: Row, column: Str, field: Str) -> Result[Value, IoError] {
+    for (i, c) in row.columns.with_index() {
+        if c == column {
+            return Ok(row.values[i])
+        }
+    }
+    Err(Failed("mysql: no column `{column}` for `{field}`; the row has {row.columns.join(", ")}"))
+}
+
+fn holds(v: Value) -> Str {
+    match v {
+        Null => "NULL",
+        Int(_) => "an integer",
+        Unsigned(_) => "an integer past the largest `Int`",
+        Float(_) => "a number",
+        Text(_) => "text",
+        Blob(_) => "a blob",
+    }
+}
+
+fn mismatch(v: Value, column: Str, field: Str, want: Str) -> IoError {
+    Failed("mysql: column `{column}` holds {holds(v)}, but `{field}` is {want}")
+}
+
+fn required[T](v: Option[T], column: Str, field: Str) -> Result[T, IoError] {
+    match v {
+        Some(x) => Ok(x),
+        None => Err(Failed("mysql: column `{column}` is NULL, but `{field}` is not an Option")),
+    }
+}
+
+// A field whose type has `@decode` (SPEC 19): the column's value through
+// the function `f`, whose error is the field's.
+fn through[R, T](r: R, f: fn(R) -> Result[T, Str], column: Str, field: Str) -> Result[T, IoError] {
+    match f(r) {
+        Ok(x) => Ok(x),
+        Err(e) => Err(Failed("mysql: column `{column}` for `{field}`: {e}")),
+    }
+}
+
+fn through_option[R, T](r: Option[R], f: fn(R) -> Result[T, Str], column: Str, field: Str) -> Result[Option[T], IoError] {
+    match r {
+        Some(x) => Ok(Some(through(x, f, column, field)?)),
+        None => Ok(None),
+    }
+}
+
+fn int_at(row: Row, column: Str, field: Str) -> Result[Option[Int], IoError] {
+    match column_of(row, column, field)? {
+        Int(n) => Ok(Some(n)),
+        Null => Ok(None),
+        v => Err(mismatch(v, column, field, "an `Int`")),
+    }
+}
+
+// A fixed-size integer is an integer column in its range, and a value out
+// of it is refused.
+
+fn range_at(row: Row, column: Str, field: Str, want: Str, lo: Int, hi: Int) -> Result[Option[Int], IoError] {
+    match column_of(row, column, field)? {
+        Int(n) => {
+            if n >= lo && n <= hi {
+                Ok(Some(n))
+            } else {
+                Err(Failed("mysql: column `{column}` holds {n}, but `{field}` is {want}, from {lo} to {hi}"))
+            }
+        },
+        Null => Ok(None),
+        v => Err(mismatch(v, column, field, want)),
+    }
+}
+
+fn int8_at(row: Row, column: Str, field: Str) -> Result[Option[Int8], IoError] {
+    Ok((range_at(row, column, field, "an `Int8`", -128, 127)?).map(|n| n.to_int8()))
+}
+
+fn int16_at(row: Row, column: Str, field: Str) -> Result[Option[Int16], IoError] {
+    Ok((range_at(row, column, field, "an `Int16`", -32768, 32767)?).map(|n| n.to_int16()))
+}
+
+fn int32_at(row: Row, column: Str, field: Str) -> Result[Option[Int32], IoError] {
+    Ok((range_at(row, column, field, "an `Int32`", -2147483648, 2147483647)?).map(|n| n.to_int32()))
+}
+
+fn uint8_at(row: Row, column: Str, field: Str) -> Result[Option[UInt8], IoError] {
+    Ok((range_at(row, column, field, "a `UInt8`", 0, 255)?).map(|n| n.to_uint8()))
+}
+
+fn uint16_at(row: Row, column: Str, field: Str) -> Result[Option[UInt16], IoError] {
+    Ok((range_at(row, column, field, "a `UInt16`", 0, 65535)?).map(|n| n.to_uint16()))
+}
+
+fn uint32_at(row: Row, column: Str, field: Str) -> Result[Option[UInt32], IoError] {
+    Ok((range_at(row, column, field, "a `UInt32`", 0, 4294967295)?).map(|n| n.to_uint32()))
+}
+
+fn uint64_at(row: Row, column: Str, field: Str) -> Result[Option[UInt64], IoError] {
+    match column_of(row, column, field)? {
+        Unsigned(n) => Ok(Some(n)),
+        _ => Ok((range_at(row, column, field, "a `UInt64`", 0, 9223372036854775807)?).map(|n| n.to_uint64())),
+    }
+}
+
+fn float_at(row: Row, column: Str, field: Str) -> Result[Option[Float], IoError] {
+    match column_of(row, column, field)? {
+        Float(x) => Ok(Some(x)),
+        Int(n) => Ok(Some(n.to_float())),
+        Unsigned(n) => Ok(Some(n.to_float())),
+        Null => Ok(None),
+        v => Err(mismatch(v, column, field, "a `Float`")),
+    }
+}
+
+fn str_at(row: Row, column: Str, field: Str) -> Result[Option[Str], IoError] {
+    match column_of(row, column, field)? {
+        Text(s) => Ok(Some(s)),
+        Null => Ok(None),
+        v => Err(mismatch(v, column, field, "a `Str`")),
+    }
+}
+
+fn bool_at(row: Row, column: Str, field: Str) -> Result[Option[Bool], IoError] {
+    match column_of(row, column, field)? {
+        Int(n) => Ok(Some(n != 0)),
+        Null => Ok(None),
+        v => Err(mismatch(v, column, field, "a `Bool`")),
+    }
+}
+
+fn bytes_at(row: Row, column: Str, field: Str) -> Result[Option[Bytes], IoError] {
+    match column_of(row, column, field)? {
+        Blob(b) => Ok(Some(b)),
+        Null => Ok(None),
+        v => Err(mismatch(v, column, field, "`Bytes`")),
+    }
+}
+
+fn of_int(x: Int) -> Value {
+    Int(x)
+}
+
+fn of_int8(x: Int8) -> Value {
+    Int(x.to_int())
+}
+
+fn of_int16(x: Int16) -> Value {
+    Int(x.to_int())
+}
+
+fn of_int32(x: Int32) -> Value {
+    Int(x.to_int())
+}
+
+fn of_uint8(x: UInt8) -> Value {
+    Int(x.to_int())
+}
+
+fn of_uint16(x: UInt16) -> Value {
+    Int(x.to_int())
+}
+
+fn of_uint32(x: UInt32) -> Value {
+    Int(x.to_int())
+}
+
+fn of_uint64(x: UInt64) -> Value {
+    natural(x.to_int())
+}
+
+fn of_float(x: Float) -> Value {
+    Float(x)
+}
+
+fn of_str(x: Str) -> Value {
+    Text(x)
+}
+
+// `BOOLEAN` is a `TINYINT`, and TRUE is 1.
+fn of_bool(x: Bool) -> Value {
+    Int(if x { 1 } else { 0 })
+}
+
+fn of_bytes(x: Bytes) -> Value {
+    Blob(x)
+}
+
+fn of_option[T](x: Option[T], f: fn(T) -> Value) -> Value {
+    match x {
+        Some(v) => f(v),
+        None => Null,
+    }
+}
+
+fn rows_as[T](rows: List[Row], read: fn(Row) -> Result[T, IoError]) -> Result[List[T], IoError] {
+    let mut out: List[T] = []
+    for r in rows {
+        out.push(read(r)?)
+    }
+    Ok(out)
+}
+
+fn row_as[T](row: Option[Row], read: fn(Row) -> Result[T, IoError]) -> Result[Option[T], IoError] {
+    match row {
+        Some(r) => Ok(Some(read(r)?)),
+        None => Ok(None),
+    }
+}

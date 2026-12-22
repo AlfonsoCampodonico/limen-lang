@@ -1,0 +1,34 @@
+-- mysql
+refused: true
+weak: ok
+tls: ok
+wrong: Failed("mysql: Access denied for user 'app'
+encrypted: Some(true)
+[Sample { id: 1, note: None, ratio: 0.25, blob: bytes([0, 255, 10, 13]), flag: true, big: 18446744073709551615 }, Sample { id: 2, note: Some("\195\169\240\159\152\128 \"quoted\" \\ '"), ratio: 0.25, blob: bytes([0, 255, 10, 13]), flag: false, big: 3 }] true
+[Int(-128), Int(255), Int(-32768), Int(-8388608), Int(4294967295), Int(-9223372036854775808), Int(21), Int(2024), Float(0.1), Text("12.500"), Text("2024-02-29"), Text("2024-02-29 01:02:03"), Text("2024-02-29 01:02:03.045"), Text("-838:59:59"), Text("25:01:01.50"), Text("\195\169"), Blob(bytes([1, 2, 0])), Text("y"), Text("[1, 2]")] true
+id 3
+Some(Sample { id: 3, note: Some("x'; DROP TABLE samples; -- \\"), ratio: 1.5, blob: bytes([1]), flag: true, big: 7 })
+rows 16384
+16777200 bytes true
+17000000 bytes true
+nested: Err(Failed("mysql: a transaction is already open on this connection"))
+Err(Failed("no")) 3
+pool 20 of 20
+after losing connections 8 of 8
+-- mariadb
+refused: true
+weak: ok
+tls: ok
+wrong: Failed("mysql: Access denied for user 'app'
+encrypted: Some(true)
+[Sample { id: 1, note: None, ratio: 0.25, blob: bytes([0, 255, 10, 13]), flag: true, big: 18446744073709551615 }, Sample { id: 2, note: Some("\195\169\240\159\152\128 \"quoted\" \\ '"), ratio: 0.25, blob: bytes([0, 255, 10, 13]), flag: false, big: 3 }] true
+[Int(-128), Int(255), Int(-32768), Int(-8388608), Int(4294967295), Int(-9223372036854775808), Int(21), Int(2024), Float(0.1), Text("12.500"), Text("2024-02-29"), Text("2024-02-29 01:02:03"), Text("2024-02-29 01:02:03.045"), Text("-838:59:59"), Text("25:01:01.50"), Text("\195\169"), Blob(bytes([1, 2, 0])), Text("y"), Text("[1, 2]")] true
+id 3
+Some(Sample { id: 3, note: Some("x'; DROP TABLE samples; -- \\"), ratio: 1.5, blob: bytes([1]), flag: true, big: 7 })
+rows 16384
+16777200 bytes true
+17000000 bytes true
+nested: Err(Failed("mysql: a transaction is already open on this connection"))
+Err(Failed("no")) 3
+pool 20 of 20
+after losing connections 8 of 8

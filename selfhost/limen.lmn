@@ -485,7 +485,7 @@ fn checked_with(fs: Fs, place: disk.Place, p: loader.Program, tm: Option[phases.
     let grpc = p.std_modules.find(|m| m.1 == "grpc").map(|m| m.0)
     let shape = p.std_modules.find(|m| m.1 == "shape").map(|m| m.0)
     // the modules that read rows into structs, in this order
-    let rows = ["sql", "postgres"].flat_map(|name| p.std_modules.find(|m| m.1 == name).map(|m| [m.0]) ?? [])
+    let rows = ["sql", "postgres", "mysql"].flat_map(|name| p.std_modules.find(|m| m.1 == name).map(|m| [m.0]) ?? [])
     // the `@encode` and `@decode` functions, checked once the program has
     let t1 = phases.now(tm)
     let conv = derive.conversions(p.items, c)
@@ -2128,7 +2128,7 @@ fn hex64(h: Int) -> Str {
 // so nothing of them is lowered either. Not a library's unit (its objects
 // depend on which of its functions the others call), nor one whose files
 // name a module whose uses get conversions written once types are known
-// (json, yaml, toml, protobuf, shape, sql, postgres) or say `default(`;
+// (json, yaml, toml, protobuf, shape, sql, postgres, mysql) or say `default(`;
 // with grpc, every unit is checked. The program's own `@const` functions
 // need not run when nothing their values come from changed and every unit
 // with one is left unchecked (`run_again`); when they do run, every body is
@@ -2285,7 +2285,7 @@ fn dev_load(cx: Ctx, on: Option[target.Target], key: List[Str], n: native.Settin
 fn lazy_refused(w: Str, sym: Str) -> Bool {
     match sym {
         "(" => w == "embed" || w == "embed_bytes" || w == "embed_dir" || w == "default",
-        _ => ["json", "yaml", "toml", "protobuf", "grpc", "shape", "sql", "postgres"].contains(w),
+        _ => ["json", "yaml", "toml", "protobuf", "grpc", "shape", "sql", "postgres", "mysql"].contains(w),
     }
 }
 
@@ -2294,7 +2294,7 @@ fn lazy_refused(w: Str, sym: Str) -> Bool {
 fn plan_skips(p: loader.Program, tests: Bool, kept: Map[Str, Str], ran: Ran, mut memo: Map[Str, (Str, Str, Bool)], mut known: Map[Str, (Str, Str)]) -> (Map[Str, Bool], Map[Int, Bool]) {
     let mut skipped: Map[Str, Bool] = map()
     let mut skip: Map[Int, Bool] = map()
-    let mods = ["json", "yaml", "toml", "protobuf", "grpc", "shape", "sql", "postgres"]
+    let mods = ["json", "yaml", "toml", "protobuf", "grpc", "shape", "sql", "postgres", "mysql"]
     // (with one of them by another name, `lazy_refused` would not see it)
     let named = p.std_modules.filter(|x| mods.contains(x.1))
     if kept.is_empty() || named.any(|x| x.1 == "grpc" || x.0 != x.1) {
