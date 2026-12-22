@@ -1,0 +1,5 @@
+use base
+
+pub fn table() -> Int {
+    base.deep() * 2
+}

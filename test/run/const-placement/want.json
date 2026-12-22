@@ -1,0 +1,9 @@
+{
+  "kind": "errs",
+  "file": "const-placement.lmn",
+  "grants": [],
+  "args": [],
+  "codes": [
+    "E0126"
+  ]
+}

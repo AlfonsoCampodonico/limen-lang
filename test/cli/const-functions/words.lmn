@@ -1,0 +1,12 @@
+use texts
+
+@const
+pub fn longest() -> Str {
+    let mut best = ""
+    for w in texts.all().split(" ") {
+        if w.len() > best.len() {
+            best = w
+        }
+    }
+    best
+}
