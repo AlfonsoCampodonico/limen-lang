@@ -4325,10 +4325,13 @@ fn main(root: Root) -> Result[(), IoError] {
 | `Progress(x)` | a bar, from 0.0 to 1.0 |
 | `Rows(texts, chosen, fn(Int) -> M)` | lines to pick one from; `chosen` is an `Option[Int]`. Only the lines in sight have widgets, so there can be many thousands |
 | `Image(data, text)` | a picture: `data` is a PNG or JPEG file's bytes, from `embed_bytes`, `Fs.read_bytes` or a request. It is as large as it is in pixels, or smaller, in its shape, where there is less room. `text` says what it shows, for screen readers, and stands in its place when `data` is not a picture. Other formats may work on one platform and not on the other |
+| `IconButton(icon, text, msg)` | a button that is a small picture; `text` says what it does, for screen readers and under the pointer |
 | `Grow(node)` | the node, taking the space its column or row has left; several share it |
 | `Disabled(node)` | the node, shown but not for use |
 
 | `Menus(menus, node)` | the node, and the window's menus: around the whole view only |
+| `Toolbar(tools, node)` | the node, and buttons at the top of the window: around the whole view only |
+| `Sidebar(places, at, fn(Int) -> M, node)` | the node, and beside it a list of places to go, `at` the one it is at, by index: around the whole view only |
 | `Windows(node, windows)` | the node, and other windows beside this one: around the whole view only |
 
 `Node` may gain variants (`..`, section 18).
@@ -4343,6 +4346,18 @@ ui.Menus([
 ```
 
 On macOS every program has the application's own menu (Hide, Quit), Edit (Undo, Redo, Cut, Copy, Paste, Select All) and Window (Close, Minimize), with their usual keys. A menu titled File goes before Edit and the others before Window, and one titled Edit or Window adds its lines to the end of the one there is. On Linux the menus are a bar at the top of the window, with only what the program gives.
+
+**Toolbar and sidebar.** A `ui.Tool[M]` is `Action(icon, text, msg)`, `NoAction(icon, text)`, shown but not for use, or `Space`, room between groups; `Tool` may gain variants. A `ui.Place` is `{ icon: ui.Icon, title: Str, count: Str }`, `count` a small text at the line's end or `""`. `Menus`, `Toolbar` and `Sidebar` go around each other in any order, in each window its own. The view has the last word here too: a sidebar shows the place the state is at, not the one clicked. On macOS the user can hide the sidebar and set its width.
+
+A `ui.Icon` is one of the platform's own small pictures, SF Symbols on macOS and the icon theme's on Linux, so the two differ in detail: `Plus`, `Minus`, `Trash`, `Pencil`, `Reload`, `Lens`, `Gear`, `Folder`, `Document`, `Import`, `Export`, `Copies`, `Back`, `Forward`, `Up`, `Down`, `Play`, `Pause`, `Stop`, `Done`, `Cross`, `Circle`, `Star`, `House`, `Person`, `Clock`, `Bell`, `Info`, `Warning`, `Bullets`, `Grid`, `Package`, `Server`, `Terminal`, `Lock`. `Icon` may gain variants.
+
+```
+ui.Toolbar([ui.Action(ui.Plus, "New item", New), ui.Space, ui.Action(ui.Trash, "Delete", Delete)],
+    ui.Sidebar([
+        ui.Place { icon: ui.Bullets, title: "All", count: "{a.items.len()}" },
+        ui.Place { icon: ui.Star, title: "Marked", count: "" },
+    ], a.at, |i| Go(i), ui.Column([...])))
+```
 
 **Files.** Under `--grant ui=files` a program can ask its user for a file, and gets that file and nothing else of the disk, whatever `Fs` it was granted: picking the file is what grants it.
 
@@ -4379,7 +4394,7 @@ ui.Windows(list_of(a), a.open.map(|id| ui.Window {
 }))
 ```
 
-**Tests.** `ui.start(first, view, step)` runs the same three without a window, a display or a grant. `t.click(text)`, `t.enter(hint, text)` and `t.choose(text)` do what a user would to the first widget that matches and can be used, and give `false` when there is none; `t.menu(text)` chooses a line of the menus; `t.close_window(title)` presses the close button of a window beside the first; all of them look at every window, the first one first; `t.tell(msg)` is a message from a task, `t.shows(text)` whether some widget shows exactly that, and `t.state` the state.
+**Tests.** `ui.start(first, view, step)` runs the same three without a window, a display or a grant. `t.click(text)`, `t.enter(hint, text)` and `t.choose(text)` do what a user would to the first widget that matches and can be used, and give `false` when there is none; `click` presses the toolbar's buttons too and `choose` goes to the sidebar's places; `t.menu(text)` chooses a line of the menus; `t.close_window(title)` presses the close button of a window beside the first; all of them look at every window, the first one first; `t.tell(msg)` is a message from a task, `t.shows(text)` whether some widget shows exactly that, and `t.state` the state.
 
 ```
 test "clicking" {

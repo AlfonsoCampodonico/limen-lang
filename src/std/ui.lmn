@@ -85,7 +85,117 @@ pub enum Node[M] {
     // what the program's window shows, and the windows there are beside it:
     // around the whole view only
     Windows(Node[M], List[Window[M]]),
+    // a button that is a small picture, and what it does in words, for a
+    // screen reader and under the pointer
+    IconButton(Icon, Str, M),
+    // the window's toolbar, and what it shows: around the whole view only
+    Toolbar(List[Tool[M]], Node[M]),
+    // places to go in a bar at the window's side, the one it is at, the
+    // message for another, and what the window shows: around the whole view only
+    Sidebar(List[Place], Int, fn(Int) -> M, Node[M]),
     ..
+}
+
+// What is in a toolbar.
+pub enum Tool[M] {
+    // a button: its picture, what it does in words, and its message
+    Action(Icon, Str, M),
+    // the same, shown but not for use now
+    NoAction(Icon, Str),
+    // room between one group of buttons and the next
+    Space,
+    ..
+}
+
+// A line of a sidebar: a small text such as a count stands at its end, or
+// nothing where it is "".
+pub struct Place {
+    pub icon: Icon,
+    pub title: Str,
+    pub count: Str,
+}
+
+// The small pictures there are: each platform's own, in the colour of the
+// text around them.
+pub enum Icon {
+    Plus,
+    Minus,
+    Trash,
+    Pencil,
+    Reload,
+    Lens,
+    Gear,
+    Folder,
+    Document,
+    Import,
+    Export,
+    Copies,
+    Back,
+    Forward,
+    Up,
+    Down,
+    Play,
+    Pause,
+    Stop,
+    Done,
+    Cross,
+    Circle,
+    Star,
+    House,
+    Person,
+    Clock,
+    Bell,
+    Info,
+    Warning,
+    Bullets,
+    Grid,
+    Package,
+    Server,
+    Terminal,
+    Lock,
+    ..
+}
+
+// Its names: Apple's SF Symbols', and the freedesktop.org icon themes'.
+fn drawn(i: Icon) -> Str {
+    let (mac, gtk) = match i {
+        Plus => ("plus", "list-add"),
+        Minus => ("minus", "list-remove"),
+        Trash => ("trash", "user-trash"),
+        Pencil => ("pencil", "document-edit"),
+        Reload => ("arrow.clockwise", "view-refresh"),
+        Lens => ("magnifyingglass", "system-search"),
+        Gear => ("gearshape", "emblem-system"),
+        Folder => ("folder", "folder"),
+        Document => ("doc", "text-x-generic"),
+        Import => ("square.and.arrow.down", "document-open"),
+        Export => ("square.and.arrow.up", "document-save"),
+        Copies => ("doc.on.doc", "edit-copy"),
+        Back => ("chevron.left", "go-previous"),
+        Forward => ("chevron.right", "go-next"),
+        Up => ("chevron.up", "go-up"),
+        Down => ("chevron.down", "go-down"),
+        Play => ("play", "media-playback-start"),
+        Pause => ("pause", "media-playback-pause"),
+        Stop => ("stop", "media-playback-stop"),
+        Done => ("checkmark", "object-select"),
+        Cross => ("xmark", "window-close"),
+        Circle => ("circle", "radio"),
+        Star => ("star", "starred"),
+        House => ("house", "user-home"),
+        Person => ("person", "avatar-default"),
+        Clock => ("clock", "document-open-recent"),
+        Bell => ("bell", "preferences-system-notifications"),
+        Info => ("info.circle", "dialog-information"),
+        Warning => ("exclamationmark.triangle", "dialog-warning"),
+        Bullets => ("list.bullet", "view-list"),
+        Grid => ("square.grid.2x2", "view-grid"),
+        Package => ("shippingbox", "package-x-generic"),
+        Server => ("server.rack", "network-server"),
+        Terminal => ("terminal", "utilities-terminal"),
+        Lock => ("lock", "changes-prevent"),
+    }
+    "{mac} {gtk}-symbolic"
 }
 
 // A window beside the first. It is there while the view has it: `key` says
@@ -158,8 +268,9 @@ fn face[M](n: Node[M]) -> Face {
         Rows(items, i, _) => { plain("w") with items: items, value: i ?? -1 },
         Grow(x) => { face(x) with grow: true },
         Disabled(x) => { face(x) with off: true },
-        Menus(_, x) | Windows(x, _) => face(x),
+        Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) => face(x),
         Image(data, s) => { plain("i") with text: s, data: data },
+        IconButton(i, s, _) => { plain("a") with text: s, hint: drawn(i) },
     }
 }
 
@@ -173,7 +284,7 @@ fn children[M](n: Node[M]) -> List[Node[M]] {
     match n {
         Column(xs) | Row(xs) => xs,
         Scroll(x) => [x],
-        Grow(x) | Disabled(x) | Menus(_, x) | Windows(x, _) => children(x),
+        Grow(x) | Disabled(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) => children(x),
         _ => [],
     }
 }
@@ -181,7 +292,7 @@ fn children[M](n: Node[M]) -> List[Node[M]] {
 // The widget itself, out of what only places it.
 fn core[M](n: Node[M]) -> Node[M] {
     match n {
-        Grow(x) | Disabled(x) | Menus(_, x) | Windows(x, _) => core(x),
+        Grow(x) | Disabled(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) => core(x),
         _ => n,
     }
 }
@@ -365,13 +476,15 @@ fn find[M](s: Shown[M], id: Int) -> Option[Node[M]] {
     None
 }
 
-// A window on screen: its number, 0 for the first, its key and title, its
-// menus' fields and what it shows.
+// A window on screen: its number, 0 for the first, its key and title, the
+// fields of its menus, toolbar and sidebar, and what it shows.
 struct Pane[M] {
     id: Int,
     key: Str,
     title: Str,
     menus: List[Str],
+    tools: List[Str],
+    side: List[Str],
     shown: Shown[M],
 }
 
@@ -391,6 +504,14 @@ fn windows[M](n: Node[M]) -> (Node[M], List[Window[M]]) {
         Menus(ms, x) => {
             let (x, ws) = windows(x)
             (Menus(ms, x), ws)
+        },
+        Toolbar(ts, x) => {
+            let (x, ws) = windows(x)
+            (Toolbar(ts, x), ws)
+        },
+        Sidebar(ps, at, f, x) => {
+            let (x, ws) = windows(x)
+            (Sidebar(ps, at, f, x), ws)
         },
         _ => (n, []),
     }
@@ -427,7 +548,15 @@ fn pane[M](was: Option[Pane[M]], id: Int, key: Str, title: Str, n: Node[M], mut 
     if fields != (was.map(|p| p.menus) ?? []) {
         op(mut o, ["M", "{id}"] + fields)
     }
-    Pane { id: id, key: key, title: title, menus: fields, shown: redraw(id, was.map(|p| p.shown), n, mut o) }
+    let bar = tools(n).flat_map(|c| c.fields)
+    if bar != (was.map(|p| p.tools) ?? []) {
+        op(mut o, ["B", "{id}"] + bar)
+    }
+    let side = places(n)
+    if side != (was.map(|p| p.side) ?? []) {
+        op(mut o, ["S", "{id}"] + side)
+    }
+    Pane { id: id, key: key, title: title, menus: fields, tools: bar, side: side, shown: redraw(id, was.map(|p| p.shown), n, mut o) }
 }
 
 // What the state's view has in window `id` now.
@@ -448,7 +577,7 @@ fn said[M](panes: List[Pane[M]], id: Int, seq: Int, value: Int, text: Str, mut o
         None => [],
     }).get(0)?
     match n {
-        Button(_, m) | DefaultButton(_, m) => {
+        Button(_, m) | DefaultButton(_, m) | IconButton(_, _, m) => {
             return Some(m)
         },
         _ => {},
@@ -498,7 +627,49 @@ fn entry[M](e: Entry[M], on: Bool) -> List[Choosable[M]] {
 fn menus[M](n: Node[M]) -> List[Choosable[M]] {
     match n {
         Menus(ms, _) => ms.flat_map(listed),
+        Toolbar(_, x) | Sidebar(_, _, _, x) => menus(x),
         _ => [],
+    }
+}
+
+// ---------- toolbar and sidebar ----------
+
+// The toolbar as the backends know it: "a" is a button and "-" is room; the
+// icon's names; the text; "u" when it can be used.
+fn tools[M](n: Node[M]) -> List[Choosable[M]] {
+    match n {
+        Toolbar(ts, _) => ts.map(|t| match t {
+            Action(i, s, m) => Choosable { fields: ["a", drawn(i), s, "u"], msg: Some(m) },
+            NoAction(i, s) => Choosable { fields: ["a", drawn(i), s, ""], msg: None },
+            Space => Choosable { fields: ["-", "", "", ""], msg: None },
+        }),
+        Menus(_, x) | Sidebar(_, _, _, x) => tools(x),
+        _ => [],
+    }
+}
+
+// The message of the toolbar's button that was number `i` and says `text`.
+fn used[M](n: Node[M], i: Int, text: Str) -> Option[M] {
+    let c = tools(n).get(i)?
+    if c.fields[2] == text { c.msg } else { None }
+}
+
+// The sidebar's fields: the place it is at, then each place's icon, title
+// and count.
+fn places[M](n: Node[M]) -> List[Str] {
+    match n {
+        Sidebar(ps, at, _, _) => ["{at}"] + ps.flat_map(|p| [drawn(p.icon), p.title, p.count]),
+        Menus(_, x) | Toolbar(_, x) => places(x),
+        _ => [],
+    }
+}
+
+// The message for going to place `i`, if it is still the one titled `title`.
+fn gone[M](n: Node[M], i: Int, title: Str) -> Option[M] {
+    match n {
+        Sidebar(ps, _, f, _) => if ps.get(i).map(|p| p.title) == Some(title) { Some(f(i)) } else { None },
+        Menus(_, x) | Toolbar(_, x) => gone(x, i, title),
+        _ => None,
     }
 }
 
@@ -513,8 +684,8 @@ fn chosen[M](n: Node[M], i: Int, text: Str) -> Option[M] {
 
 // Show a window titled `title` until the user closes it, or until `inbox`
 // is closed, and give the last state. `inbox` brings messages from other
-// tasks. One `run` at a time; `Windows` in the view shows more windows. Err(Denied) without the grant, Err(Failed)
-// where there is no display.
+// tasks. One `run` at a time; `Windows` in the view shows more windows.
+// Err(Denied) without the grant, Err(Failed) where there is no display.
 pub fn run[S, M](ui: Ui, title: Str, first: S, inbox: Chan[M], view: fn(S) -> Node[M], step: fn(mut S, M)) -> Result[S, IoError] {
     if !ui.allows("window") {
         return Err(Denied("ui: windows are not granted (--grant ui=window)"))
@@ -564,6 +735,13 @@ pub fn run[S, M](ui: Ui, title: Str, first: S, inbox: Chan[M], view: fn(S) -> No
                         content(panes, value, view(state)).flat_map(|n| entered(n))
                     } else if id == -4 {
                         content(panes, seq, view(state)).flat_map(|n| chosen(n, value, text))
+                    } else if id == -5 {
+                        content(panes, seq, view(state)).flat_map(|n| used(n, value, text))
+                    } else if id == -6 {
+                        // the view has the last word on where it is
+                        panes = panes.map(|p| if p.id == seq { { p with side: ["", "{value}"] } } else { p })
+                        dirty = true
+                        content(panes, seq, view(state)).flat_map(|n| gone(n, value, text))
                     } else {
                         // the view has the last word on what a widget holds
                         dirty = true
@@ -752,14 +930,33 @@ fn act[S, M](mut self: Trial[S, M], pick: fn(Node[M]) -> Option[M]) -> Bool {
     false
 }
 
-// Press the button, or tick or untick the box, that says `text`; false
-// when there is none in use.
+// Press the button, the toolbar's too, or tick or untick the box, that says
+// `text`; false when there is none in use.
 pub fn click[S, M](mut self: Trial[S, M], text: Str) -> Bool {
     self.act(|n| match n {
-        Button(s, m) | DefaultButton(s, m) if s == text => Some(m),
+        Button(s, m) | DefaultButton(s, m) | IconButton(_, s, m) if s == text => Some(m),
         Check(s, on, f) if s == text => Some(f(!on)),
         _ => None,
-    })
+    }) || self.first(|n| tools(n).filter(|c| c.fields[2] == text).flat_map(|c| match c.msg {
+        Some(m) => [m],
+        None => [],
+    }).get(0))
+}
+
+// Do what `pick` finds around the first window that has it.
+fn first[S, M](mut self: Trial[S, M], pick: fn(Node[M]) -> Option[M]) -> Bool {
+    let v = self.view
+    let (x, ws) = windows(v(self.state))
+    for n in [x] + ws.map(|w| w.content) {
+        match pick(n) {
+            Some(m) => {
+                self.tell(m)
+                return true
+            },
+            None => {},
+        }
+    }
+    false
 }
 
 // Put `text` in the field with this hint.
@@ -800,12 +997,24 @@ pub fn close_window[S, M](mut self: Trial[S, M], title: Str) -> Bool {
     }
 }
 
-// Choose the choice, or pick the row, that says `text`.
+// Choose the choice, pick the row, or go to the sidebar's place, that says
+// `text`.
 pub fn choose[S, M](mut self: Trial[S, M], text: Str) -> Bool {
     self.act(|n| match n {
         Choice(items, _, f) | Rows(items, _, f) => list.index_of(items, text).map(|i| f(i)),
         _ => None,
+    }) || self.first(|n| {
+        let at = titles(n)
+        list.index_of(at, text).flat_map(|i| gone(n, i, text))
     })
+}
+
+fn titles[M](n: Node[M]) -> List[Str] {
+    match n {
+        Sidebar(ps, _, _, _) => ps.map(|p| p.title),
+        Menus(_, x) | Toolbar(_, x) => titles(x),
+        _ => [],
+    }
 }
 
 // Whether some widget shows exactly `text`: a label, a button, what a
