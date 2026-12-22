@@ -2038,6 +2038,11 @@ pub fn build(self: Builder, c_text: Str, libs: List[Str], exe: Str) -> Result[()
 pub fn build_kept(self: Builder, c_text: Str, libs: List[Str], exe: Str) -> Result[Option[Kept], Str] {
     match self.compile_c(c_text, libs, exe) {
         Ok(k) => Ok(k),
+        // most likely an OpenSSL made for another C library
+        Err(m) if c_text.starts_with(tls_marker()) && m.contains("undefined symbol") => match self.setting.target {
+            Some(t) => Err(m + "limen: the program links OpenSSL, which has to be one built for {t.libc()}: {t.libs_help()}\n"),
+            None => Err(m),
+        },
         Err(m) if libs.is_empty() => Err(m),
         Err(m) => {
             let where_ = match self.setting.target {

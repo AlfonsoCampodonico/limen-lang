@@ -141,6 +141,17 @@ pub fn need(self: Target) -> Str {
     }
 }
 
+// The C library a target's programs use, as a library built for them has to.
+pub fn libc(self: Target) -> Str {
+    self.name + (if self.os != "linux" {
+        ""
+    } else if self.name.ends_with("-gnu") {
+        " (glibc)"
+    } else {
+        " (musl, as on Alpine)"
+    })
+}
+
 // Where to put the libraries a target's programs link, for when they are
 // not there.
 pub fn libs_help(self: Target) -> Str {

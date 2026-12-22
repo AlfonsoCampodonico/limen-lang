@@ -1411,7 +1411,7 @@ fn has_cc(fs: Fs, place: disk.Place, n: native.Setting) -> Bool {
 // machine lacks (native.lmn).
 fn cc_failed(err: Stderr, msg: Str) {
     err.write(msg)
-    if !msg.starts_with("limen: ") {
+    if !msg.split("\n").any(|l| l.starts_with("limen: ")) {
         err.print("limen: the C compiler failed (this is a bug in limen)")
     }
 }
