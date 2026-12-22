@@ -27,6 +27,7 @@ fn main(root: Root) -> Result[(), IoError] {
     out.print("native refused: {login(root, "switched", plain)}")
     out.print("native: {login(root, "switched", plain, weak: true)}")
     out.print("unknown: {login(root, "unknown", plain, weak: true)}")
+    out.print("ed25519: {login(root, "signs", plain)}")
     out.print("no tls: {login(root, "app", "app")}")
     out.print("mode: {login(root, "app", "app?ssl-mode=maybe")}")
     out.print("postgres's name: {login(root, "app", "app?sslmode=disable")}")
@@ -47,6 +48,13 @@ fn main(root: Root) -> Result[(), IoError] {
     let some = db.query(mysql"{-2} {nothing} {big} {0.25} {"hi"} {bytes([0])}")?
     out.print("{some.map(|r| r.values)}")
     out.print("{db.query(mysql"it's '?', {1}").map(|r| r.len())}")
+
+    // a statement stays prepared: how many times it was, at each run
+    for _ in 0..<5 {
+        out.print("kept {db.query(mysql"select kept {1}")?[0].int("n")}")
+    }
+    out.print("closed {db.exec(mysql"use other")?}")
+    out.print("kept {db.query(mysql"select kept {"a"}")?[0].int("n")} {db.query(mysql"select kept {1}")?[0].int("n")}")
 
     // what leaves a connection unusable, and a pool that replaces it
     out.print("{db.exec(mysql"file")}")
