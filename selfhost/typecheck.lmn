@@ -207,6 +207,14 @@ fn refined_types(mut cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
     }
 }
 
+// Whether `i` is a function written for a type (`Port.from`, `Port.to`).
+fn for_refined(i: ast.Item) -> Bool {
+    match i {
+        IFn(d) => d.convert.is_some(),
+        _ => false,
+    }
+}
+
 // Whether to check item `i`: not when it is a function written for a
 // refined type that is not one.
 fn keeps_refined_fn(cx: env.Cx, items: List[ast.Item], i: ast.Item) -> Bool {
@@ -306,15 +314,17 @@ fn checking(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: L
     refined_types(mut cx, mut st, pre + items)
     let loaded = items
     // the whole program once: made inside the filter, it was made again
-    // for every item (9 s of a 200-module program's check)
+    // for every item (9 s of a 200-module program's check). Most programs
+    // have no such functions, and their items need no other list.
     let everything = pre + loaded
-    let items = items.filter(|i| keeps_refined_fn(cx, everything, i))
+    let filtered = loaded.any(|i| for_refined(i))
+    let items = if filtered { loaded.filter(|i| keeps_refined_fn(cx, everything, i)) } else { loaded }
     let extents = items.flat_map(|i| match i {
         IFn(d) => [(d.span.file, d.span.lo, d.span.hi.max(d.body.span.hi))],
         _ => [],
     })
     let mut ds = Decls { deferred: [], reported: [], extents }
-    let all = pre + items
+    let all = if filtered { pre + items } else { everything }
     for b in builtins.bounds() {
         cx.ifaces[b] = []
     }
@@ -464,6 +474,8 @@ fn checking(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: L
     // a check of one file rewrote only its bodies
     let rewrite = |i: ast.Item| match only {
         Some(k) if item_file(i) != k => i,
+        // a body left unchecked is left as it is
+        None if !skip.is_empty() && skip.contains(item_file(i)) && !generic_fn(i) => i,
         _ => rewritten_item(rw, i),
     }
     let done = Checked { items: par.map(loaded, rewrite, tasks), diags: in_order(cx, st.diags), state: st, infos, cx, prelude: pre.map(|i| rewritten_item(rw, i)) }
@@ -2463,6 +2475,13 @@ pub fn rewrite_items(st: env.State, items: List[ast.Item]) -> List[ast.Item] {
 // `items` with the expressions `rw` names given new forms.
 pub fn rewrite_with(rw: Map[Int, ast.ExprDesc], items: List[ast.Item]) -> List[ast.Item] {
     items.map(|i| rewritten_item(rw, i))
+}
+
+fn generic_fn(i: ast.Item) -> Bool {
+    match i {
+        IFn(d) => !d.generics.is_empty(),
+        _ => false,
+    }
 }
 
 fn rewritten_item(rw: Map[Int, ast.ExprDesc], i: ast.Item) -> ast.Item {

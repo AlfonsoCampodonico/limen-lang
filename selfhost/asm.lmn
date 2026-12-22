@@ -1,0 +1,386 @@
+// The instructions the debug backend (selfhost/mc.lmn) is written in, for
+// the machine of the object they go into: x86-64 (selfhost/x64.lmn) or
+// arm64 (selfhost/a64.lmn).
+//
+// The backend names registers as x86-64 does, for their roles in its code:
+// rax, rcx, rdx, r10 and r11 are scratch, rdi, rsi and rdx carry the
+// arguments of the runtime's helpers and rax their result (`call_c`). On
+// arm64 each stands for a scratch register of its own, x9 to x15, so what
+// an instruction leaves in one is where the next looks for it; `call_c`
+// moves them to and from where C has them. The registers C passes arguments
+// in are `arg(k)` for a call written out in full.
+use a64
+use obj
+use x64
+
+// The arm64 argument register x0 + k, and x8, which holds the place for a
+// result returned in memory.
+pub fn arg(k: Int) -> Int {
+    16 + k
+}
+
+pub fn result_place() -> Int {
+    24
+}
+
+fn reg(r: Int) -> Int {
+    match r {
+        // rax, rcx, rdx
+        0 => 9,
+        1 => 10,
+        2 => 11,
+        // rsp, rbp
+        4 => 31,
+        5 => 29,
+        // rsi, rdi
+        6 => 12,
+        7 => 13,
+        // r10, r11
+        10 => 14,
+        11 => 15,
+        _ => if r >= 16 && r <= 24 { r - 16 } else { panic("asm: no arm64 register for {r}") },
+    }
+}
+
+// A condition, from x86-64's code for it (after a compare).
+fn cond(cc: Int) -> Int {
+    match cc {
+        // b, ae, e, ne, be, a
+        2 => 3,
+        3 => 2,
+        4 => 0,
+        5 => 1,
+        6 => 9,
+        7 => 8,
+        // l, ge, le, g
+        12 => 11,
+        13 => 10,
+        14 => 13,
+        15 => 12,
+        _ => panic("asm: no arm64 condition for {cc}"),
+    }
+}
+
+// ---------- moves ----------
+
+pub fn load(mut o: obj.Obj, dst: Int, base: Int, disp: Int) {
+    load_n(mut o, dst, base, disp, 8, false)
+}
+
+pub fn store(mut o: obj.Obj, base: Int, disp: Int, src: Int) {
+    store_n(mut o, base, disp, src, 8)
+}
+
+pub fn load_n(mut o: obj.Obj, dst: Int, base: Int, disp: Int, size: Int, signed: Bool) {
+    if o.arm {
+        a64.load_n(mut o.text, reg(dst), reg(base), disp, size, signed)
+    } else {
+        x64.load_n(mut o.text, dst, base, disp, size, signed)
+    }
+}
+
+pub fn store_n(mut o: obj.Obj, base: Int, disp: Int, src: Int, size: Int) {
+    if o.arm {
+        a64.store_n(mut o.text, reg(base), disp, reg(src), size)
+    } else {
+        x64.store_n(mut o.text, base, disp, src, size)
+    }
+}
+
+pub fn mov(mut o: obj.Obj, dst: Int, src: Int) {
+    if o.arm {
+        a64.mov(mut o.text, reg(dst), reg(src))
+    } else {
+        x64.mov(mut o.text, dst, src)
+    }
+}
+
+pub fn mov_imm(mut o: obj.Obj, dst: Int, x: Int) {
+    if o.arm {
+        a64.mov_imm(mut o.text, reg(dst), x)
+    } else {
+        x64.mov_imm(mut o.text, dst, x)
+    }
+}
+
+// dst = base + disp
+pub fn lea(mut o: obj.Obj, dst: Int, base: Int, disp: Int) {
+    if o.arm {
+        a64.add_imm(mut o.text, reg(dst), reg(base), disp)
+    } else {
+        x64.lea(mut o.text, dst, base, disp)
+    }
+}
+
+// dst = the address of a symbol of this object
+pub fn lea_sym(mut o: obj.Obj, dst: Int, sym: Int) {
+    if o.arm {
+        let at = a64.page(mut o.text, reg(dst), false)
+        obj.reloc(mut o, obj.text(), at, sym, obj.page(), 0)
+        obj.reloc(mut o, obj.text(), at + 4, sym, obj.page_off(), 0)
+    } else {
+        let at = x64.lea_rip(mut o.text, dst)
+        obj.reloc(mut o, obj.text(), at, sym, obj.pc32(), -4)
+    }
+}
+
+// dst = the address of a symbol of any object, or of a shared library
+pub fn load_got(mut o: obj.Obj, dst: Int, sym: Int) {
+    if o.arm {
+        let at = a64.page(mut o.text, reg(dst), true)
+        obj.reloc(mut o, obj.text(), at, sym, obj.got_page(), 0)
+        obj.reloc(mut o, obj.text(), at + 4, sym, obj.got_off(), 0)
+    } else {
+        let at = x64.load_rip(mut o.text, dst)
+        obj.reloc(mut o, obj.text(), at, sym, obj.got32(), -4)
+    }
+}
+
+pub fn load_f64(mut o: obj.Obj, x: Int, base: Int, disp: Int) {
+    if o.arm {
+        a64.load_f(mut o.text, x, reg(base), disp, 8)
+    } else {
+        x64.load_f64(mut o.text, x, base, disp)
+    }
+}
+
+pub fn store_f64(mut o: obj.Obj, base: Int, disp: Int, x: Int) {
+    if o.arm {
+        a64.store_f(mut o.text, reg(base), disp, x, 8)
+    } else {
+        x64.store_f64(mut o.text, base, disp, x)
+    }
+}
+
+pub fn load_f32(mut o: obj.Obj, x: Int, base: Int, disp: Int) {
+    if o.arm {
+        a64.load_f(mut o.text, x, reg(base), disp, 4)
+    } else {
+        x64.load_f32(mut o.text, x, base, disp)
+    }
+}
+
+pub fn store_f32(mut o: obj.Obj, base: Int, disp: Int, x: Int) {
+    if o.arm {
+        a64.store_f(mut o.text, reg(base), disp, x, 4)
+    } else {
+        x64.store_f32(mut o.text, base, disp, x)
+    }
+}
+
+// ---------- arithmetic ----------
+
+// dst = dst op src, or a compare of the two (x64.op_...)
+pub fn alu(mut o: obj.Obj, op: Int, dst: Int, src: Int) {
+    if !o.arm {
+        x64.alu(mut o.text, op, dst, src)
+        return
+    }
+    let (d, s) = (reg(dst), reg(src))
+    if op == x64.op_cmp() {
+        a64.cmp(mut o.text, d, s)
+        return
+    }
+    let code = if op == x64.op_add() {
+        a64.op_add()
+    } else if op == x64.op_sub() {
+        a64.op_sub()
+    } else if op == x64.op_and() {
+        a64.op_and()
+    } else if op == x64.op_or() {
+        a64.op_or()
+    } else {
+        a64.op_xor()
+    }
+    a64.alu(mut o.text, code, d, d, s)
+}
+
+pub fn add_imm(mut o: obj.Obj, dst: Int, x: Int) {
+    if o.arm {
+        a64.add_imm(mut o.text, reg(dst), reg(dst), x)
+    } else {
+        x64.add_imm(mut o.text, dst, x)
+    }
+}
+
+pub fn sub_imm(mut o: obj.Obj, dst: Int, x: Int) {
+    if o.arm {
+        a64.add_imm(mut o.text, reg(dst), reg(dst), -x)
+    } else {
+        x64.sub_imm(mut o.text, dst, x)
+    }
+}
+
+pub fn cmp_imm(mut o: obj.Obj, dst: Int, x: Int) {
+    if o.arm {
+        a64.cmp_imm(mut o.text, reg(dst), x)
+    } else {
+        x64.cmp_imm(mut o.text, dst, x)
+    }
+}
+
+// compare dst with 0
+pub fn test(mut o: obj.Obj, dst: Int) {
+    if o.arm {
+        a64.cmp_imm(mut o.text, reg(dst), 0)
+    } else {
+        x64.test(mut o.text, dst)
+    }
+}
+
+pub fn imul(mut o: obj.Obj, dst: Int, src: Int) {
+    if o.arm {
+        a64.mul(mut o.text, reg(dst), reg(dst), reg(src))
+    } else {
+        x64.imul(mut o.text, dst, src)
+    }
+}
+
+// rax = rax / rcx, rdx = the remainder; signed
+pub fn divmod(mut o: obj.Obj) {
+    if o.arm {
+        // x16, then into rax, which the remainder is computed from
+        a64.divmod(mut o.text, 16, reg(x64.rdx()), reg(x64.rax()), reg(x64.rcx()))
+        a64.mov(mut o.text, reg(x64.rax()), 16)
+    } else {
+        x64.cqo(mut o.text)
+        x64.idiv(mut o.text, x64.rcx())
+    }
+}
+
+pub fn neg(mut o: obj.Obj, dst: Int) {
+    if o.arm {
+        a64.neg(mut o.text, reg(dst))
+    } else {
+        x64.neg(mut o.text, dst)
+    }
+}
+
+// dst = dst >> rcx, logical
+pub fn shr_cl(mut o: obj.Obj, dst: Int) {
+    if o.arm {
+        a64.lsr(mut o.text, reg(dst), reg(x64.rcx()))
+    } else {
+        x64.shift_cl(mut o.text, 5, dst)
+    }
+}
+
+// dst = 1 if the condition holds, else 0
+pub fn setcc(mut o: obj.Obj, cc: Int, dst: Int) {
+    if o.arm {
+        a64.cset(mut o.text, cond(cc), reg(dst))
+    } else {
+        x64.setcc(mut o.text, cc, dst)
+    }
+}
+
+// Add src to the 64 bits at [base] atomically; src = the old value.
+pub fn fetch_add(mut o: obj.Obj, base: Int, src: Int) {
+    if o.arm {
+        a64.fetch_add(mut o.text, reg(base), reg(src))
+    } else {
+        x64.lock_xadd(mut o.text, base, 0, src)
+    }
+}
+
+// ---------- control ----------
+
+// A jump, bound to its target later: returns its place.
+pub fn jmp(mut o: obj.Obj) -> Int {
+    if o.arm { a64.jump(mut o.text) } else { x64.jmp(mut o.text) }
+}
+
+pub fn jcc(mut o: obj.Obj, cc: Int) -> Int {
+    if o.arm { a64.jump_if(mut o.text, cond(cc)) } else { x64.jcc(mut o.text, cc) }
+}
+
+pub fn bind(mut o: obj.Obj, at: Int, target: Int) {
+    if o.arm {
+        a64.bind(mut o.text, at, target)
+    } else {
+        x64.bind(mut o.text, at, target)
+    }
+}
+
+// Call `sym`, its arguments already in C's registers.
+pub fn call(mut o: obj.Obj, sym: Int) {
+    if o.arm {
+        let at = a64.call(mut o.text)
+        obj.reloc(mut o, obj.text(), at, sym, obj.plt32(), 0)
+    } else {
+        let at = x64.call_rel(mut o.text)
+        obj.reloc(mut o, obj.text(), at, sym, obj.plt32(), -4)
+    }
+}
+
+// Call `sym` with up to three arguments in rdi, rsi and rdx; its result
+// is in rax.
+pub fn call_c(mut o: obj.Obj, sym: Int) {
+    if o.arm {
+        a64.mov(mut o.text, 0, reg(x64.rdi()))
+        a64.mov(mut o.text, 1, reg(x64.rsi()))
+        a64.mov(mut o.text, 2, reg(x64.rdx()))
+    }
+    call(mut o, sym)
+    if o.arm {
+        a64.mov(mut o.text, reg(x64.rax()), 0)
+    }
+}
+
+// At the start of a function `call_c` calls: its arguments in rdi and rsi.
+pub fn take_args(mut o: obj.Obj) {
+    if o.arm {
+        a64.mov(mut o.text, reg(x64.rdi()), 0)
+        a64.mov(mut o.text, reg(x64.rsi()), 1)
+    }
+}
+
+// At the start of a landing pad: the exception in rax.
+pub fn take_exception(mut o: obj.Obj) {
+    if o.arm {
+        a64.mov(mut o.text, reg(x64.rax()), 0)
+    }
+}
+
+pub fn trap(mut o: obj.Obj) {
+    if o.arm {
+        a64.trap(mut o.text)
+    } else {
+        x64.ud2(mut o.text)
+    }
+}
+
+// The start of a function: the caller's frame pointer kept, rbp set, and
+// room for the locals. Returns the place of the frame's size
+// (`patch_frame`).
+pub fn prologue(mut o: obj.Obj) -> Int {
+    if o.arm {
+        a64.prologue(mut o.text)
+        a64.frame(mut o.text)
+    } else {
+        x64.prologue(mut o.text, 0)
+        o.text.len() - 4
+    }
+}
+
+// rsp = rbp - the frame's size, whose place this returns.
+pub fn reframe(mut o: obj.Obj) -> Int {
+    mov(mut o, x64.rsp(), x64.rbp())
+    if o.arm { a64.frame(mut o.text) } else { x64.sub_rsp32(mut o.text) }
+}
+
+pub fn patch_frame(mut o: obj.Obj, at: Int, size: Int) {
+    if o.arm {
+        a64.patch_frame(mut o.text, at, size)
+    } else {
+        x64.patch32(mut o.text, at, size)
+    }
+}
+
+pub fn epilogue(mut o: obj.Obj) {
+    if o.arm {
+        a64.epilogue(mut o.text)
+    } else {
+        x64.epilogue(mut o.text)
+    }
+}

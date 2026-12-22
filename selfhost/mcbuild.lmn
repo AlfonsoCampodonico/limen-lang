@@ -15,6 +15,7 @@ use ffi
 use ir
 use loader
 use lower
+use macho
 use mc
 use own
 use pure
@@ -56,20 +57,26 @@ fn main(root: Root) -> Int {
         return 1
     }
     let (prog, ro) = lower.lower_program(c.prelude, c.items, c.cx, c.state, false, true)
-    let prog = own.program(pure.cse(prog))
+    // (no views, which only cgen knows)
+    let prog = own.borrows(pure.cse(prog))
+    let prog = { prog with fns: prog.fns.map(own.function) }
     let mut every: Map[Str, Bool] = map()
     for f in prog.fns {
         every[f.fname] = true
     }
     let starts = diag.starts(files)
-    let u = mc.unit(ro, files, starts, prog.fns, every, "")
+    // a fourth argument: `arm64` for Linux on arm64, `macos` for macOS
+    let arm = args.contains("arm64")
+    let mac = args.contains("macos")
+    let machine = if mac { "Darwin arm64" } else if arm { "Linux aarch64" } else { "Linux x86_64" }
+    let u = mc.unit(ro, files, starts, prog.fns, every, "", machine)
     let mut exported: Map[Str, Bool] = map()
     for f in u.side + u.natives {
         exported[f.fname] = true
     }
     let side = cgen.unit_program(ro, files, starts, { prog with fns: u.side }, "#define W_RT\n" + sources.runtime(), u.natives, exported)
     let dir = args[2]
-    let o = elf.write(elf.x86_64(), u.obj)
+    let o = if mac { macho.write(u.obj) } else { elf.write(u.obj) }
     let w1 = fs.write(dir + "/native.o", o.to_str())
     let w2 = fs.write(dir + "/side.c", side)
     if w1.is_err() || w2.is_err() {
@@ -77,7 +84,7 @@ fn main(root: Root) -> Int {
         return 1
     }
     out.print("native {u.natives.len()}, side {u.side.len()}")
-    if args.len() > 3 {
+    if args.len() > 3 && !arm && !mac {
         // what the thunks do, most common first
         let mut kinds: Map[Str, Int] = map()
         for f in u.side {

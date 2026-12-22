@@ -679,9 +679,15 @@ fn renamed_module(st: rename.State, cx: rename.Context, src: Str, embeds: List[I
 // standard library's; the others are `std/NAME` and `PKG/NAME`.
 fn display_names(mods: Map[Str, rename.Module]) -> Map[Str, rename.Module] {
     let mut named: Map[Str, rename.Module] = map()
-    let all = mods.entries()
-    for (key, m) in all {
-        let same = all.filter(|x| x.1.name == m.name)
+    let mut by_name: Map[Str, List[(Str, rename.Module)]] = map()
+    for (key, m) in mods.entries() {
+        if !by_name.contains(m.name) {
+            by_name[m.name] = []
+        }
+        by_name[m.name].push((key, m))
+    }
+    for (key, m) in mods.entries() {
+        let same = by_name[m.name]
         let others = same.filter(|x| !rename.is_std(x.1))
         let plain = if same.len() == 1 {
             true

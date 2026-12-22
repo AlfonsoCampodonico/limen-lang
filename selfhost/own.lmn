@@ -512,26 +512,37 @@ fn views(b: ABlock, kept: List[Int]) -> List[Int] {
     while true {
         // a candidate refused owns its value, so it can hold others
         let mut held_by: Map[Int, Int] = map()
-        candidates(b, bad, mut held_by)
+        let mut from: Map[Int, Int] = map()
+        candidates(b, bad, mut held_by, mut from)
         if held_by.is_empty() {
             return []
         }
-        let before = bad.len()
         let lent = Lent { held_by, kept }
-        lent.refuse(b, mut bad)
-        if bad.len() == before {
+        let mut found: Map[Int, Bool] = map()
+        lent.refuse(b, mut found)
+        if found.is_empty() {
             return intset.of_list(held_by.keys())
+        }
+        // one read through another refused now may do once that one owns
+        // its value (`let ys = xs` moves `xs`; what is read of `ys` was
+        // held to `xs`), so it is looked at again
+        for d in found.keys() {
+            if !found.contains(from[d]) {
+                bad[d] = true
+            }
         }
     }
     []
 }
 
-fn candidates(b: ABlock, bad: Map[Int, Bool], mut held_by: Map[Int, Int]) {
+// `held_by` gets each candidate's holder, `from` what it is read from.
+fn candidates(b: ABlock, bad: Map[Int, Bool], mut held_by: Map[Int, Int], mut from: Map[Int, Int]) {
     for a in b.stmts {
         match a.s {
             Let(v, Get(x, _, _)) | Let(v, Payload(x, _, _, _)) | Let(v, Use(x)) if can_borrow(v) && !bad.contains(v.id) => match ir.atom_var(x) {
                 Some(s) => {
                     held_by[v.id] = held_by.get(s.id) ?? s.id
+                    from[v.id] = s.id
                 },
                 None => {},
             },
@@ -539,10 +550,10 @@ fn candidates(b: ABlock, bad: Map[Int, Bool], mut held_by: Map[Int, Int]) {
         }
         match a.sub {
             NoSub => {},
-            LoopSub(x) | ScopeSub(x) => candidates(x, bad, mut held_by),
+            LoopSub(x) | ScopeSub(x) => candidates(x, bad, mut held_by, mut from),
             IfSub(x, y) | GuardSub(x, y) => {
-                candidates(x, bad, mut held_by)
-                candidates(y, bad, mut held_by)
+                candidates(x, bad, mut held_by, mut from)
+                candidates(y, bad, mut held_by, mut from)
             },
         }
     }
