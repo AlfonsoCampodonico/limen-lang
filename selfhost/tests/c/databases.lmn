@@ -12,10 +12,10 @@ struct Todo {
 fn copy(lite: sql.Db, pg: postgres.Db) -> Result[Int, IoError] {
     let todos: List[Todo] = lite.all(sql"SELECT id, title, done FROM todos")?
     for t in todos {
-        pg.exec("INSERT INTO todos (id, title, done) VALUES ($1, $2, $3)", postgres.values(t))?
+        pg.exec(postgres.raw("INSERT INTO todos (id, title, done) VALUES ($1, $2, $3)", postgres.values(t)))?
     }
-    let back: List[Todo] = pg.all("SELECT id, title, done FROM todos")?
-    let first: Option[Todo] = pg.one("SELECT id, title, done FROM todos WHERE id = $1", [postgres.Int(1)])?
+    let back: List[Todo] = pg.all(postgres"SELECT id, title, done FROM todos")?
+    let first: Option[Todo] = pg.one(postgres"SELECT id, title, done FROM todos WHERE id = {1}")?
     Ok(back.len() + (first.map(|t| t.id) ?? 0))
 }
 

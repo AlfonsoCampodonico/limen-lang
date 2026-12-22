@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "postgres-tagged.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "SELECT 1 []\na = $1 AND b = $2 AND c = $3 AND d = $4 AND e = $5 [Int(1), Float(2.5), Text(\"it's; DROP TABLE t; --\"), Text(\"true\"), Blob(bytes([0, 255]))]\na = $1 AND b = $2 AND c = $3 AND d = $4 [Null, Text(\"s\"), Text(\"t\"), Null]\nSELECT * FROM t WHERE z = $1 AND x = $2 AND y = $3 AND w = $4 [Int(0), Int(1), Int(2), Int(3)]\nx = $1 AND y = $2 OR n = $3 AND x = $4 AND y = $5 [Int(1), Int(2), Int(9), Int(1), Int(2)]\na = $1 AND b = $3 AND c = $2 AND d = $3 [Int(0), Int(1), Int(2)]\nSELECT * FROM \"odd \"\"name\"\"\" WHERE a = $1 [Int(1)]\n$1, '$1' || $2 || 'it''s $1' [Int(0), Int(7)]\n$1, E'\\'$1' || $2 || e'$1\\\\' || $2 [Int(0), Int(7)]\n$1, \"$1\" + a$1 + \u00e9$1 + $2 [Int(0), Int(7)]\n$1, $2 -- $1\n + $2 - $2 / $2 [Int(0), Int(7)]\n$1, $2 /* $1 /* $1 */ $1 */ + $2 [Int(0), Int(7)]\n$1, $$ $1 $$ || $2 || $q$ $1 $$ $1 $q$ || $2 [Int(0), Int(7)]\n$1, $2 || 'open $1 [Int(0), Int(7)]\n$1, $2 || $q$ open $1 [Int(0), Int(7)]\nLIMIT $1 0 OFFSET $2 5 [Int(1), Int(7)]\nSELECT * FROM t_202612 []\npostgres: the query put inside another uses $2, but has 1 parameter\n",
+  "stderr": "",
+  "exit": 0
+}

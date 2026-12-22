@@ -2,11 +2,15 @@
 // library, only the `Net` the program was granted.
 //
 //   let db = postgres.connect(root.net, root.rand, "postgres://app:secret@db.internal/app")?
-//   db.exec("CREATE TABLE IF NOT EXISTS todos (id SERIAL PRIMARY KEY, title TEXT NOT NULL)")?
-//   db.exec("INSERT INTO todos (title) VALUES ($1)", [postgres.Text("write")])?
-//   let todos: List[Todo] = db.all("SELECT id, title FROM todos WHERE id > $1", [postgres.Int(0)])?
+//   db.exec(postgres"CREATE TABLE IF NOT EXISTS todos (id SERIAL PRIMARY KEY, title TEXT NOT NULL)")?
+//   db.exec(postgres"INSERT INTO todos (title) VALUES ({title})")?
+//   let todos: List[Todo] = db.all(postgres"SELECT id, title FROM todos WHERE id > {min}")?
 //
-// Values go in as parameters, `$1`, `$2`, ..., never into the SQL text.
+// A statement is a `Query`, written as a tagged string: each value in braces
+// becomes `$1`, `$2`, ... and a parameter, so a value can never become SQL.
+// SQL text made at run time goes through `postgres.raw(text, params)`, which
+// is easy to find in a review.
+//
 // Rows are read as `sql` rows are: `row.int("id")`, or into a struct with
 // `db.all`, `db.one` and `postgres.decode(row)`, which the compiler writes
 // for each struct as it does for `sql`. Logging in takes SCRAM-SHA-256 (the
@@ -43,6 +47,84 @@ pub enum Value {
     Text(Str),
     Blob(Bytes),
     ..
+}
+
+// A statement and its parameters, `$1`, `$2`, ... in `text` taking them in
+// order. Write one as a tagged string, `postgres"... {x}"`, or with `raw`.
+pub struct Query {
+    pub text: Str,
+    pub params: List[Value],
+}
+
+// What a tagged string's value can be: a parameter (a `Bool` is Postgres's
+// `true` or `false`), a `Value` read from a row, or a `Query`, whose text
+// and parameters are put in its place. A program does not name these: the
+// compiler wraps each value in the one that holds its type, and an `Option`
+// of one in it, or in `Absent` when it is `None` (SQL's NULL).
+pub enum Arg {
+    Absent,
+    Integer(Int),
+    Real(Float),
+    String(Str),
+    Binary(Bytes),
+    Boolean(Bool),
+    Column(Value),
+    Sql(Query),
+}
+
+// The query a tagged string writes, `postgres"SELECT * FROM t WHERE id = {id}"`:
+// its text with `$1`, `$2`, ... for the values, and the values as its
+// parameters. A `Query` value is spliced in, its text and its parameters,
+// their numbers moved past the ones before it.
+pub fn tag(t: Template[Arg]) -> Query {
+    let mut text: List[Str] = [t.parts[0]]
+    let mut params: List[Value] = []
+    for (i, v) in t.values.with_index() {
+        let piece = match v {
+            Sql(q) => {
+                let moved = renumber(q, params.len())
+                for p in q.params {
+                    params.push(p)
+                }
+                moved
+            },
+            _ => {
+                params.push(match v {
+                    Integer(n) => Int(n),
+                    Real(x) => Float(x),
+                    String(s) => Text(s),
+                    Binary(b) => Blob(b),
+                    Boolean(b) => of_bool(b),
+                    Column(x) => x,
+                    Absent | Sql(_) => Null,
+                })
+                "${params.len()}"
+            },
+        }
+        text.push(piece)
+        let part = t.parts[i + 1]
+        // `{n}0` is a parameter and then a 0, not the parameter `$10`
+        if starts_with_digit(part) && ends_in_param(piece) {
+            text.push(" ")
+        }
+        text.push(part)
+    }
+    Query { text: text.join(""), params }
+}
+
+// A query from text made at run time, `$1`, `$2`, ... taking `params` in
+// order: the way to build SQL a tagged string cannot write. Nothing checks
+// `text`, so never put a value from outside the program into it; pass it in
+// `params`.
+pub fn raw(text: Str, params: List[Value] = []) -> Query {
+    Query { text, params }
+}
+
+// A table or column name, quoted as Postgres reads one (`"` doubled inside),
+// to splice into a tagged string: `postgres"SELECT * FROM {postgres.ident(table)}"`.
+// A quoted name keeps its case, where Postgres lowers one without quotes.
+pub fn ident(name: Str) -> Query {
+    Query { text: "\"" + name.replace("\"", "\"\"") + "\"", params: [] }
 }
 
 // One result row: column names and values, in the order of the SELECT.
@@ -306,46 +388,45 @@ fn xor(a: Bytes, b: Bytes) -> Bytes {
 
 // Run a statement and return the number of rows it changed. With no
 // parameters the text may hold several statements separated by `;` (a
-// schema); with parameters it is one, and `$1`, `$2`, ... take them in
-// order.
-pub fn exec(self: Db, text: Str, params: List[Value] = []) -> Result[Int, IoError] {
-    let (_, changed) = self.run(text, params)?
+// schema); with parameters it must be exactly one.
+pub fn exec(self: Db, q: Query) -> Result[Int, IoError] {
+    let (_, changed) = self.run(q.text, q.params)?
     Ok(changed)
 }
 
 // Run one statement and return every row.
-pub fn query(self: Db, text: Str, params: List[Value] = []) -> Result[List[Row], IoError] {
-    let (rows, _) = self.run(text, params)?
+pub fn query(self: Db, q: Query) -> Result[List[Row], IoError] {
+    let (rows, _) = self.run(q.text, q.params)?
     Ok(rows)
 }
 
 // The first row, if any.
-pub fn query_one(self: Db, text: Str, params: List[Value] = []) -> Result[Option[Row], IoError] {
-    let rows = self.query(text, params)?
+pub fn query_one(self: Db, q: Query) -> Result[Option[Row], IoError] {
+    let rows = self.query(q)?
     if rows.is_empty() { Ok(None) } else { Ok(Some(rows[0])) }
 }
 
 // Run `body` in a transaction: committed if it returns Ok, rolled back if
 // it returns Err or panics (the panic then goes on).
 pub fn transaction[T](self: Db, body: fn() -> Result[T, IoError]) -> Result[T, IoError] {
-    self.exec("BEGIN")?
+    self.exec(raw("BEGIN"))?
     let mut settled = false
     defer if !settled {
-        let _ = self.exec("ROLLBACK")
+        let _ = self.exec(raw("ROLLBACK"))
     }
     let r = catch(body)
     settled = true
     match r {
         Ok(Ok(v)) => {
-            self.exec("COMMIT")?
+            self.exec(raw("COMMIT"))?
             Ok(v)
         },
         Ok(Err(e)) => {
-            let _ = self.exec("ROLLBACK")
+            let _ = self.exec(raw("ROLLBACK"))
             Err(e)
         },
         Err(p) => {
-            let _ = self.exec("ROLLBACK")
+            let _ = self.exec(raw("ROLLBACK"))
             panic(p)
         },
     }
@@ -464,6 +545,155 @@ fn server_error(m: Msg) -> IoError {
 
 fn send(self: Db, data: Bytes) -> Result[(), IoError] {
     self.conn.write(data.to_str())
+}
+
+// ---------- a query inside another ----------
+
+fn is_digit(c: Int) -> Bool { c >= 48 && c <= 57 }
+
+// A byte of a name (or a keyword) after its first; `$` can be one too.
+fn in_name(c: Int) -> Bool {
+    is_digit(c) || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95 || c >= 128
+}
+
+fn starts_with_digit(s: Str) -> Bool {
+    s != "" && is_digit(s.to_bytes()[0])
+}
+
+// Whether `s` ends in `$` and a number.
+fn ends_in_param(s: Str) -> Bool {
+    let b = s.to_bytes()
+    let mut i = b.len()
+    while i > 0 && is_digit(b[i - 1]) {
+        i = i - 1
+    }
+    i < b.len() && i > 0 && b[i - 1] == 36
+}
+
+// The text of `q` with each parameter's number moved up by `by`. A `$1` in
+// a string, a quoted name, a comment or a dollar-quoted body (`$$...$$`), or
+// at the end of a name (`a$1`), is not a parameter and stays as it is. A
+// number `q` has no parameter for would take one of the query around it,
+// so it is a panic.
+fn renumber(q: Query, by: Int) -> Str {
+    if !q.text.contains("$") {
+        return q.text
+    }
+    let b = q.text.to_bytes()
+    let n = b.len()
+    let mut out: List[Str] = []
+    let mut from = 0
+    let mut i = 0
+    while i < n {
+        let c = b[i]
+        let after = if i + 1 < n { b[i + 1] } else { 0 }
+        if c == 39 || c == 34 {
+            i = quoted_end(b, i, false)
+        } else if c == 45 && after == 45 {
+            // a `--` comment, to the end of its line
+            while i < n && b[i] != 10 {
+                i = i + 1
+            }
+        } else if c == 47 && after == 42 {
+            i = comment_end(b, i)
+        } else if c == 36 && is_digit(after) {
+            let mut end = i + 1
+            while end < n && is_digit(b[end]) {
+                end = end + 1
+            }
+            let digits = b.slice(i + 1, end).to_str()
+            let k = digits.parse_int() ?? 0
+            if k < 1 || k > q.params.len() {
+                panic("postgres: the query put inside another uses ${digits}, but has {q.params.len()} parameter{if q.params.len() == 1 { "" } else { "s" }}")
+            }
+            out.push(b.slice(from, i).to_str())
+            out.push("${k + by}")
+            from = end
+            i = end
+        } else if c == 36 {
+            i = dollar_end(b, i)
+        } else if in_name(c) && !is_digit(c) {
+            let start = i
+            while i < n && (in_name(b[i]) || b[i] == 36) {
+                i = i + 1
+            }
+            // E'...' is a string with backslash escapes
+            if i - start == 1 && (c == 69 || c == 101) && i < n && b[i] == 39 {
+                i = quoted_end(b, i, true)
+            }
+        } else {
+            i = i + 1
+        }
+    }
+    out.push(b.slice(from, n).to_str())
+    out.join("")
+}
+
+// Where the string or quoted name that opens at `at` ends; its quote doubled
+// is a quote inside it, and so is one after a backslash when `escapes`.
+fn quoted_end(b: Bytes, at: Int, escapes: Bool) -> Int {
+    let n = b.len()
+    let mut i = at + 1
+    while i < n {
+        if escapes && b[i] == 92 {
+            i = i + 2
+        } else if b[i] != b[at] {
+            i = i + 1
+        } else if i + 1 < n && b[i + 1] == b[at] {
+            i = i + 2
+        } else {
+            return i + 1
+        }
+    }
+    n
+}
+
+// Where the comment that opens at `at` ends; they nest in Postgres.
+fn comment_end(b: Bytes, at: Int) -> Int {
+    let n = b.len()
+    let mut depth = 1
+    let mut i = at + 2
+    while i + 1 < n {
+        if b[i] == 47 && b[i + 1] == 42 {
+            depth = depth + 1
+            i = i + 2
+        } else if b[i] == 42 && b[i + 1] == 47 {
+            depth = depth - 1
+            i = i + 2
+            if depth == 0 {
+                return i
+            }
+        } else {
+            i = i + 1
+        }
+    }
+    n
+}
+
+// Where the dollar-quoted string that opens at `at` ends (`$$...$$` or
+// `$name$...$name$`), or the next byte when none opens there.
+fn dollar_end(b: Bytes, at: Int) -> Int {
+    let n = b.len()
+    let mut open = at + 1
+    while open < n && in_name(b[open]) {
+        open = open + 1
+    }
+    if open >= n || b[open] != 36 {
+        return at + 1
+    }
+    let len = open + 1 - at
+    let mut i = open + 1
+    while i + len <= n {
+        let mut same = 0
+        while same < len && b[i + same] == b[at + same] {
+            same = same + 1
+        }
+        if same == len {
+            return i + len
+        }
+        i = i + 1
+    }
+    n
 }
 
 // ---------- messages ----------
@@ -720,12 +950,12 @@ pub fn decode[T](row: Row) -> Result[T, IoError] {
 }
 
 // Every row the query returns, each read as a `T`.
-pub fn all[T](self: Db, text: Str, params: List[Value] = []) -> Result[List[T], IoError] {
+pub fn all[T](self: Db, q: Query) -> Result[List[T], IoError] {
     panic("postgres.all: the compiler writes this for each struct it is used with")
 }
 
 // The first row the query returns, if any, read as a `T`.
-pub fn one[T](self: Db, text: Str, params: List[Value] = []) -> Result[Option[T], IoError] {
+pub fn one[T](self: Db, q: Query) -> Result[Option[T], IoError] {
     panic("postgres.one: the compiler writes this for each struct it is used with")
 }
 
