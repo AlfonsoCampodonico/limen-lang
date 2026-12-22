@@ -489,8 +489,8 @@ decided, and built, before it, though none breaks a program written today:
   checked by `p.int_as("port", Port.from)`, and the standard library
   takes refined types where a range was checked at run time:
   `compress.Level`, `url.Port`, and the sizes of pools, buffers, chunks
-  and worker groups. Still open: `limen gen` writing a schema's `pattern`
-  as one.
+  and worker groups. `limen gen` writes a schema's `pattern` as one, beside
+  its ranges and lengths.
 - Formatting inside interpolation (done): `"{total:.2}"`, `"{n:>8}"`,
   `"{id:x}"`, `"{n:,}"`, `"{r:.1%}"`, checked against the value's type at
   compile time (E0150). In 1.0 because it fixes what `:` means inside a

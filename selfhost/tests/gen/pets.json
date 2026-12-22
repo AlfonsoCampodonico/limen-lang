@@ -36,6 +36,20 @@
       "Ratio": {"type": "number", "minimum": 0, "maximum": 1},
       "Code": {"type": "string", "minLength": 0},
       "Short": {"type": "string", "maxLength": 8, "pattern": "^[a-z]+$"},
+      "Tag": {"type": "string", "pattern": "^v[0-9]+$", "description": "A release's tag."},
+      "Plan": {"type": "string", "pattern": "^free$|^pro(-[a-z]+)?$"},
+      "Slug": {"type": "string", "pattern": "[a-z]{2}\\d"},
+      "Prefixed": {"type": "string", "pattern": "^acme/"},
+      "Suffixed": {"type": "string", "pattern": "\\.json$|\\.yaml$"},
+      "Loose": {"type": "string", "pattern": "^a|b$"},
+      "Priced": {"type": "string", "pattern": "^US\\$"},
+      "Folded": {"type": "string", "pattern": "(?i)^yes$"},
+      "Quoted": {"type": "string", "pattern": "^`\"[^\"|$]*\"$"},
+      "Any": {"type": "string", "pattern": ".*"},
+      "Password": {"type": "string", "pattern": "^(?=.*[0-9]).{8,}$", "minLength": 8},
+      "Letters": {"type": "string", "pattern": "^\\p{L}+$"},
+      "Posix": {"type": "string", "pattern": "^[[:alpha:]]+$"},
+      "Channel": {"type": "string", "pattern": "^[a-z]+$", "enum": ["beta", "stable"]},
       "Level": {"type": "integer", "minimum": 1, "maximum": 3, "enum": [1, 2, 3]}
     }
   }
