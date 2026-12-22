@@ -551,8 +551,8 @@ fn current_token(mut self: Client) -> Result[Str, IoError] {
     Ok(self.token)
 }
 
-fn headers(token: Str, content_type: Str) -> List[http.Header] {
-    let mut h = [http.Header { name: "Accept", value: "application/json" }]
+fn headers(token: Str, content_type: Str, accept: Str = "application/json") -> List[http.Header] {
+    let mut h = [http.Header { name: "Accept", value: accept }]
     if token != "" {
         h.push(http.Header { name: "Authorization", value: "Bearer {token}" })
     }
@@ -725,6 +725,30 @@ pub fn watch(mut self: Client, path: Str, resource_version: Str, f: fn(Str) -> B
     }
 }
 
+// GET text, such as a pod's log: each line of the answer goes to `f` as it
+// arrives, without its line break, until `f` returns false or the answer
+// ends. Gives the HTTP status and "", or an error status with its Status
+// object's message, and then `f` has seen nothing.
+//
+//   k.lines("/api/v1/namespaces/shop/pods/web-0/log?tailLines=100&follow=true", |line| {
+//       out.print(line)
+//       true
+//   })?
+pub fn lines(mut self: Client, path: Str, f: fn(Str) -> Bool) -> Result[(Int, Str), IoError] {
+    // JSON is for the errors, as kubectl asks
+    let accept = "application/json, */*"
+    let token = self.current_token()?
+    let mut r = http.request_lines(self.net, "GET", self.base + path, headers(token, "", accept), "", f)?
+    if r.status == 401 && self.after_401()? {
+        r = http.request_lines(self.net, "GET", self.base + path, headers(self.token, "", accept), "", f)?
+    }
+    if r.status < 300 {
+        return Ok((r.status, ""))
+    }
+    let message = status_message(json.parse(r.body) ?? json.Null)
+    Ok((r.status, if message == "" { first_line(r.body) } else { message }))
+}
+
 // A Status object's message, "" when it has none.
 fn status_message(s: json.Value) -> Str {
     s.get("message").flat_map(|m| m.as_str()) ?? ""
@@ -814,6 +838,16 @@ pub fn watch(mut self: ExecClient, path: Str, resource_version: Str, f: fn(Str) 
         return self.client.watch(path, resource_version, f)
     }
     Ok(w)
+}
+
+// As for `watch`, a 401 has sent nothing to `f`.
+pub fn lines(mut self: ExecClient, path: Str, f: fn(Str) -> Bool) -> Result[(Int, Str), IoError] {
+    self.fresh()?
+    let r = self.client.lines(path, f)?
+    if r.0 == 401 && self.again()? {
+        return self.client.lines(path, f)
+    }
+    Ok(r)
 }
 
 // ---------- listing and following ----------
