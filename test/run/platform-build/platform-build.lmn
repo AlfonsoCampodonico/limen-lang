@@ -50,7 +50,7 @@ fn main(root: Root) {
     } else {
         root.stdout.print("1")
     }
-    root.stdout.print("{os_name() == "linux" || os_name() == "macos"}")
+    root.stdout.print("{["linux", "macos", "wasi"].contains(os_name())}")
     let arch = match platform.arch {
         X86_64 => "x86_64",
         Arm64 => "arm64",
