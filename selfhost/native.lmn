@@ -196,10 +196,25 @@ pub fn prepare(self: Setting, fs: Fs, exec: Exec, c_text: Str, tls_text: Str) ->
 
 // Libraries named by `foreign "lib"` blocks, linked as -l<lib>; the C
 // library itself is always linked. The std `ui` module's is not a library
-// but the platform's backend, compiled here (ui_flags).
+// but the platform's backend, compiled here (ui_flags), and a static
+// target's programs have an allocator before the C library's.
 fn link_flags(self: Builder, libs: List[Str]) -> Result[List[Str], Str] {
-    let plain = libs.filter(|l| l != "c" && l != ui_lib()).map(|l| "-l" + l)
+    let plain = self.allocator()? + libs.filter(|l| l != "c" && l != ui_lib()).map(|l| "-l" + l)
     if libs.contains(ui_lib()) { self.ui_flags().map(|fs| fs + plain) } else { Ok(plain) }
+}
+
+// The allocator of a static Linux target (src/runtime/mimalloc.c), compiled
+// once: its malloc, free and the rest take the place of musl's, for the C
+// libraries a program links too. It leaves huge pages to the system's
+// setting, as glibc does: asking for them, mimalloc's default, makes a
+// small server take 20 MB instead of 2. -Os is as fast here as -O3, and
+// 65 KB smaller. Not with LIMEN_TARGET_CC, whose C
+// library we do not know.
+fn allocator(self: Builder) -> Result[List[Str], Str] {
+    match self.setting.target {
+        Some(t) if t.is_static() => self.object("mimalloc", self.mimalloc, ".c", ["-Os", "-w", "-DNDEBUG", "-DMI_MALLOC_OVERRIDE", "-DMI_LIBC_MUSL", "-DMI_NO_THP", "-fvisibility=hidden", "-fno-builtin-malloc", "-ftls-model=local-exec"]).map(|o| [o]),
+        _ => Ok([]),
+    }
 }
 
 // The library name of the std `ui` module's foreign block.
@@ -218,7 +233,7 @@ fn no_ui() -> Str {
 // what is missing. Tests hold no capabilities, so theirs opens nothing and
 // needs no toolkit.
 pub fn ui_flags(self: Builder) -> Result[List[Str], Str] {
-    let (n, exec, fs) = (self.setting, self.exec, self.fs)
+    let (n, exec) = (self.setting, self.exec)
     if n.target.is_some() {
         return Err("limen: a program that uses `ui` is built on the platform it is for: --target has no AppKit or GTK 4 to link\n")
     }
@@ -239,8 +254,17 @@ pub fn ui_flags(self: Builder) -> Result[List[Str], Str] {
             },
         }
     }
-    let argv = |c: Str, o: Str| [n.cc(), "-O2", "-w"] + cflags + ["-c", "-o", o, c]
-    let key = self.cache_key(text, argv("ui" + ext, "ui.o"))
+    self.object("ui", text, ext, ["-O2", "-w"] + cflags).map(|o| [o] + libs)
+}
+
+// C of the runtime's that is not part of the program's: compile `text`
+// with `flags` once and keep the object in the build cache, or without one
+// in the temporary directory. Gives the object's path; `name` is for the
+// files on the way there.
+fn object(self: Builder, name: Str, text: Str, ext: Str, flags: List[Str]) -> Result[Str, Str] {
+    let (n, exec, fs) = (self.setting, self.exec, self.fs)
+    let argv = |c: Str, o: Str| n.compiler() + flags + ["-c", "-o", o, c]
+    let key = self.cache_key(text, argv(name + ext, name + ".o"))
     let dir = match self.usable_cache() {
         Some(d) if n.make_dirs(fs, n.in_fs(d)) => d,
         _ => {
@@ -251,10 +275,10 @@ pub fn ui_flags(self: Builder) -> Result[List[Str], Str] {
     let o = paths.concat(dir, key + ".o")
     if fs.exists(n.in_fs(o)) {
         let _ = fs.touch(n.in_fs(o))
-        return Ok([o] + libs)
+        return Ok(o)
     }
     // under names of its own until it is whole
-    let own = paths.concat(dir, "ui-" + key)
+    let own = paths.concat(dir, "{name}-{key}-{self.nonce}")
     if !self.write(own + ext, text) {
         return Err("limen: cannot write {own}{ext}\n")
     }
@@ -264,7 +288,7 @@ pub fn ui_flags(self: Builder) -> Result[List[Str], Str] {
     if fs.rename(n.in_fs(own + ".o.tmp"), n.in_fs(o)).is_err() {
         return Err("limen: cannot write {o}\n")
     }
-    Ok([o] + libs)
+    Ok(o)
 }
 
 // The compiler's command line, as argv: -O3, or -O0 for a development
@@ -578,6 +602,8 @@ pub struct Builder {
     // the std `ui` module's backends
     pub ui_mac: Str,
     pub ui_gtk: Str,
+    // the allocator of static targets
+    pub mimalloc: Str,
     // a program of tests, which are given no window to open
     pub tests: Bool,
     // where to say that a library is being downloaded, and what names a

@@ -143,6 +143,11 @@ pub fn is_wasm(self: Target) -> Bool {
     self.os == "wasi"
 }
 
+// Whether its programs are linked statically, with Zig's musl.
+pub fn is_static(self: Target) -> Bool {
+    self.chosen && self.os == "linux" && !self.name.ends_with("-gnu")
+}
+
 // The words of `uname -sm` ("Linux x86_64", "Darwin arm64"); [""] when it
 // fails.
 pub fn uname(exec: Exec) -> List[Str] {
