@@ -1,0 +1,79 @@
+// Every widget of the std `ui` module, worked without a window.
+use ui
+
+struct App {
+    n: Int,
+    name: Str,
+    on: Bool,
+    pick: Int,
+    row: Option[Int],
+    log: Str,
+}
+
+enum Msg {
+    Add,
+    Named(Str),
+    On(Bool),
+    Pick(Int),
+    Row(Int),
+    Line(Str),
+}
+
+fn view(a: App) -> ui.Node[Msg] {
+    let names = ["apple", "banana", "mango"].filter(|s| s.contains(a.name))
+    ui.Column([
+        ui.Heading("Every widget"),
+        ui.Row([
+            ui.Button("Add {a.n}", Add),
+            ui.Disabled(ui.Row([ui.Button("Not now", Add)])),
+            ui.Grow(ui.Field(a.name, "Filter", |s| Named(s))),
+            ui.Choice(["one", "two"], a.pick, |i| Pick(i)),
+        ]),
+        ui.Check("On", a.on, |b| On(b)),
+        ui.Progress(a.n.to_float() / 10.0),
+        ui.Scroll(ui.Label("picked {a.pick}")),
+        ui.Grow(ui.Rows(names, a.row, |i| Row(i))),
+        ui.Text(a.log),
+        ui.DefaultButton("Reset", Named("")),
+    ])
+}
+
+fn step(mut a: App, m: Msg) {
+    match m {
+        Add => { a.n = a.n + 1 },
+        Named(s) => { a.name = s },
+        On(b) => { a.on = b },
+        Pick(i) => { a.pick = i },
+        Row(i) => { a.row = Some(i) },
+        Line(s) => { a.log = a.log + s },
+    }
+}
+
+fn main(root: Root) {
+    let first = App { n: 1, name: "", on: false, pick: 0, row: None, log: "" }
+    match ui.run(root.ui, "Every widget", first, channel(0), view, step) {
+        Ok(a) => root.stdout.print("closed at {a.n}"),
+        Err(e) => root.stdout.print("{e}"),
+    }
+}
+
+test "every widget" {
+    let mut t = ui.start(App { n: 1, name: "", on: false, pick: 0, row: None, log: "" }, view, step)
+    assert(t.click("Add 1"))
+    assert(t.shows("Add 2"))
+    assert(!t.click("Not now"))
+    assert(!t.click("nothing says this"))
+    assert(t.enter("Filter", "an"))
+    assert(!t.shows("apple"))
+    assert(t.choose("mango"))
+    assert_eq(t.state.row, Some(1))
+    assert(t.click("On"))
+    assert(t.state.on)
+    assert(t.choose("two"))
+    assert(t.shows("picked 1"))
+    t.tell(Line("a\n"))
+    t.tell(Line("b\n"))
+    assert(t.shows("a\nb\n"))
+    assert(t.click("Reset"))
+    assert(t.shows("apple"))
+}

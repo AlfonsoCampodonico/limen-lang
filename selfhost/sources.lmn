@@ -34,6 +34,16 @@ pub fn tls() -> Str {
     embed("../src/runtime/limen_tls.h")
 }
 
+// The std `ui` module's backends, compiled on their own for a program that
+// uses it (native.lmn, ui_flags).
+pub fn ui_mac() -> Str {
+    embed("../src/runtime/limen_ui_mac.m")
+}
+
+pub fn ui_gtk() -> Str {
+    embed("../src/runtime/limen_ui_gtk.c")
+}
+
 // The language specification, SPEC.md, for `limen_spec` and the
 // `limen://spec` resource of the MCP server (selfhost/mcp.lmn), as the
 // OCaml compiler builds it into spec_text.ml.

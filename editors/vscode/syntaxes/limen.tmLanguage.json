@@ -281,7 +281,7 @@
       ]
     },
     "capability": {
-      "match": "\\b(Root|Net|Fs|Listen|Listener|Conn|Env|Exec|Foreign|Revoker|UdpConn|UdpListener|UdpPeer|Stdout|Stderr|Stdin|Clock|Rand)\\b",
+      "match": "\\b(Root|Net|Fs|Listen|Listener|Conn|Env|Exec|Foreign|Revoker|UdpConn|UdpListener|UdpPeer|Stdout|Stderr|Stdin|Clock|Rand|Ui)\\b",
       "name": "support.type.capability.limen"
     },
     "type": {
