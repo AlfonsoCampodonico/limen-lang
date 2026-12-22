@@ -27,6 +27,7 @@ use gitdeps
 use hash
 use par
 use paths
+use target
 
 // What a build reads of its surroundings: the variables above, read once,
 // and where the process runs. The functions that use only the Exec or only
@@ -36,6 +37,8 @@ pub struct Setting {
     // where the process runs, inside the granted directory: the paths
     // given to the compiler are relative to it, or absolute
     pub place: disk.Place,
+    // the platform `--target` names; None for this machine
+    pub target: Option[target.Target],
 }
 
 pub fn setting(env: Env, place: disk.Place) -> Setting {
@@ -44,7 +47,7 @@ pub fn setting(env: Env, place: disk.Place) -> Setting {
     for n in names {
         vars[n] = env.get(n) ?? ""
     }
-    Setting { vars, place }
+    Setting { vars, place, target: None }
 }
 
 // What the C text starts with when the program may use TLS (cgen sets it).
@@ -62,10 +65,41 @@ pub fn var(self: Setting, name: Str) -> Str {
     self.vars.get(name) ?? ""
 }
 
-// The C compiler: $CC, or `cc`.
+// The C compiler: $CC, or `cc`; for a target, the one that compiles for it
+// (selfhost/target.lmn).
 pub fn cc(self: Setting) -> Str {
-    let c = self.var("CC")
-    if c == "" { "cc" } else { c }
+    self.compiler()[0]
+}
+
+// The C compiler and the flags that say what it compiles for: what every
+// command line of it starts with.
+pub fn compiler(self: Setting) -> List[Str] {
+    match self.target {
+        Some(t) => t.cc + (if t.root == "" { [] } else { ["-I" + t.root + "/include"] }),
+        None => {
+            let c = self.var("CC")
+            [if c == "" { "cc" } else { c }]
+        },
+    }
+}
+
+// What every link ends with. The C libraries Zig builds for a target have
+// debug information, which only a development build keeps.
+fn link_end(self: Setting, dev: Bool) -> List[Str] {
+    match self.target {
+        Some(t) => (if t.root == "" { [] } else { ["-L" + t.root + "/lib"] }) + ["-lm"] + t.libs + (if t.chosen && t.os == "linux" && !dev { ["-Wl,-S"] } else { [] }),
+        None => ["-lm"],
+    }
+}
+
+// What stops a program that may use TLS from being built for a target:
+// this machine's OpenSSL is not the target's, so it has to be said where
+// that is. A compiler LIMEN_TARGET_CC names may find its own.
+fn lacks_tls(self: Setting, fs: Fs) -> Option[Str] {
+    match self.target {
+        Some(t) if t.chosen && (t.root == "" || !fs.exists(self.in_fs(t.root + "/include/openssl/ssl.h"))) => Some("limen: this program may use TLS, so a build for {t.name} links OpenSSL for {t.name}: {t.libs_help()}\n"),
+        _ => None,
+    }
 }
 
 // The words of a command's output.
@@ -80,6 +114,11 @@ fn words(s: Str) -> List[Str] {
 // searched first, then the system's. The script also checks each choice
 // by compiling a small program; this takes the first one available.
 fn openssl(self: Setting, exec: Exec) -> (List[Str], List[Str]) {
+    // a target's own is with its other libraries, where every command for
+    // it looks
+    if self.target.is_some() {
+        return ([], ["-lssl", "-lcrypto"])
+    }
     let prefix = self.var("LIMEN_OPENSSL")
     if prefix != "" {
         return (["-I" + prefix + "/include"], ["-L" + prefix + "/lib", "-lssl", "-lcrypto"])
@@ -118,7 +157,7 @@ pub fn link_flags(libs: List[Str]) -> List[Str] {
 // build (`--dev`, faster to compile), no FMA contraction
 // (float results must not depend on the C compiler), wrapping integers.
 pub fn command(self: Setting, dev: Bool, cflags: List[Str], libs: List[Str], c_file: Str, exe: Str) -> List[Str] {
-    [self.cc()] + (if dev { ["-O0", "-g"] } else { ["-O3"] }) + cflags + ["-fwrapv", "-ffp-contract=off", "-fstack-clash-protection", "-fexceptions", "-w", "-o", exe, c_file] + libs + ["-lm"]
+    self.compiler() + (if dev { ["-O0", "-g"] } else { ["-O3"] }) + cflags + ["-fwrapv", "-ffp-contract=off", "-fstack-clash-protection", "-fexceptions", "-w", "-o", exe, c_file] + libs + self.link_end(dev)
 }
 
 // ---------- the build cache ----------
@@ -1250,7 +1289,7 @@ fn header(self: Builder, dir: Str, k: Str, text: Str, tmp: Str) -> Bool {
 // header it cannot load through -include-pch) is remembered with a marker.
 fn precompiled(self: Builder, dir: Str, decls: Str, cflags: List[Str], tmp: Str) -> Option[Str] {
     let (n, exec) = (self.setting, self.exec)
-    let pch_argv = |h: Str, o: Str| [n.cc()] + self.opt() + cflags + c_flags() + ["-x", "c-header", "-o", o, h]
+    let pch_argv = |h: Str, o: Str| n.compiler() + self.opt() + cflags + c_flags() + ["-x", "c-header", "-o", o, h]
     let k = self.cache_key(decls, pch_argv("decls.h", "decls.pch") + [pch_version()])
     if self.fs.exists(n.in_fs(paths.concat(dir, k + ".nopch"))) {
         return None
@@ -1259,7 +1298,7 @@ fn precompiled(self: Builder, dir: Str, decls: Str, cflags: List[Str], tmp: Str)
     let made = n.make_dirs(self.fs, n.in_fs(dir)) && (self.fs.exists(n.in_fs(h)) || self.header(dir, k, decls, tmp))
     let works = |out: Str| {
         let probe = paths.concat(tmp, "probe.c")
-        self.write(probe, "int limen_probe;\n") && n.run_cc(exec, pch_argv(h, out)).is_ok() && n.run_cc(exec, [n.cc()] + self.opt() + ["-include-pch", out] + cflags + c_flags() + ["-fsyntax-only", probe]).is_ok()
+        self.write(probe, "int limen_probe;\n") && n.run_cc(exec, pch_argv(h, out)).is_ok() && n.run_cc(exec, n.compiler() + self.opt() + ["-include-pch", out] + cflags + c_flags() + ["-fsyntax-only", probe]).is_ok()
     }
     let pch = if made { self.cached_file(dir, k + ".pch", tmp, works) } else { None }
     if pch.is_none() {
@@ -1273,7 +1312,7 @@ fn precompiled(self: Builder, dir: Str, decls: Str, cflags: List[Str], tmp: Str)
 // not be made.
 fn program_header(self: Builder, dir: Str, text: Str, cflags: List[Str], tmp: Str) -> Option[Str] {
     let (n, exec) = (self.setting, self.exec)
-    let pch_argv = |h: Str, o: Str| [n.cc()] + self.opt() + cflags + c_flags() + ["-x", "c-header", "-o", o, h]
+    let pch_argv = |h: Str, o: Str| n.compiler() + self.opt() + cflags + c_flags() + ["-x", "c-header", "-o", o, h]
     let k = self.cache_key(text, pch_argv("program.h", "program.pch") + [pch_version()])
     let h = paths.concat(dir, k + ".h")
     if !self.fs.exists(n.in_fs(h)) && !self.header(dir, k, text, tmp) {
@@ -1291,7 +1330,7 @@ fn program_header(self: Builder, dir: Str, text: Str, cflags: List[Str], tmp: St
 fn build_split(self: Builder, cflags: List[Str], libs: List[Str], prefix: Str, defines: Str, tmp: Str, shared: Str, pieces: List[Str], exe: Str) -> Result[(), Str] {
     let (n, exec, fs) = (self.setting, self.exec, self.fs)
     let dir = self.usable_cache()
-    let obj_argv = |c: Str, o: Str| [n.cc()] + self.opt() + cflags + c_flags() + ["-c", "-o", o, c]
+    let obj_argv = |c: Str, o: Str| n.compiler() + self.opt() + cflags + c_flags() + ["-c", "-o", o, c]
     // the runtime, compiled once
     let rt_text = object_mode() + prefix + self.runtime
     let rt_key = self.cache_key(rt_text, obj_argv("prog.c", "prog.o")) + ".o"
@@ -1336,7 +1375,7 @@ fn build_split(self: Builder, cflags: List[Str], libs: List[Str], prefix: Str, d
         if !self.write(f, head + pieces[0]) {
             return Err("limen: cannot write {f}\n")
         }
-        return n.run_cc(exec, [n.cc()] + self.opt() + use_pch + cflags + c_flags() + self.fuzz_flags() + ["-o", exe, f, rt_cached ?? ""] + libs + ["-lm"])
+        return n.run_cc(exec, n.compiler() + self.opt() + use_pch + cflags + c_flags() + self.fuzz_flags() + ["-o", exe, f, rt_cached ?? ""] + libs + n.link_end(self.dev))
     }
     let mut jobs: List[List[Str]] = []
     let rt_obj = match rt_cached {
@@ -1353,7 +1392,7 @@ fn build_split(self: Builder, cflags: List[Str], libs: List[Str], prefix: Str, d
     // each piece's object, kept in the cache by its text, the header's and
     // the command that compiles it: a change to one function compiles its
     // piece again, and the others come from the cache
-    let piece_argv = |c: Str, o: Str| [n.cc()] + self.opt() + use_pch + cflags + c_flags() + self.fuzz_flags() + ["-c", "-o", o, c]
+    let piece_argv = |c: Str, o: Str| n.compiler() + self.opt() + use_pch + cflags + c_flags() + self.fuzz_flags() + ["-c", "-o", o, c]
     let mut objs: List[Str] = []
     // the objects compiled here, and where the cache keeps each
     let mut made: List[(Str, Str)] = []
@@ -1394,7 +1433,7 @@ fn build_split(self: Builder, cflags: List[Str], libs: List[Str], prefix: Str, d
         },
         None => {},
     }
-    n.run_cc(exec, [n.cc()] + self.opt() + ["-o", exe, rt_obj] + objs + libs + ["-lm"])?
+    n.run_cc(exec, n.compiler() + self.opt() + ["-o", exe, rt_obj] + objs + libs + n.link_end(self.dev))?
     // on macOS the debug information stays in the object files, which go
     // away: collect it next to the program (Linux keeps it in the program,
     // and has no dsymutil)
@@ -1591,7 +1630,7 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
     }
     // with the declarations precompiled, a unit is its own part alone
     let decls = if pch.is_none() { object_mode() + self.header + "\n" } else { object_mode() }
-    let obj_argv = |c: Str, o: Str| [n.cc()] + self.opt() + use_pch + c_flags() + ["-c", "-o", o, c]
+    let obj_argv = |c: Str, o: Str| n.compiler() + self.opt() + use_pch + c_flags() + ["-c", "-o", o, c]
     let ctx = self.context(obj_argv("unit.c", "unit.o"))
     let mut by_name: Map[Str, Unit] = map()
     for u in units {
@@ -1791,9 +1830,13 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
             made.push((o, key))
         }
     }
+    if tls && n.lacks_tls(fs).is_some() {
+        // the whole-program build says so
+        return None
+    }
     // the runtime, compiled once
     let (tls_cflags, tls_libs) = if tls { n.openssl(exec) } else { ([], []) }
-    let rt_argv = |c: Str, o: Str| [n.cc()] + self.opt() + tls_cflags + c_flags() + ["-c", "-o", o, c]
+    let rt_argv = |c: Str, o: Str| n.compiler() + self.opt() + tls_cflags + c_flags() + ["-c", "-o", o, c]
     let rt_text = object_mode() + (if tls { tls_defines() + self.tls_text } else { "" }) + self.runtime
     let rt_key = self.cache_key(rt_text, rt_argv("prog.c", "prog.o")) + ".o"
     let rt = paths.concat(dir, rt_key)
@@ -1843,7 +1886,7 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
 // dsymutil runs only when `dsym`.
 pub fn link_units(self: Builder, objs: List[Str], tls_libs: List[Str], libs: List[Str], exe: Str, dsym: Bool) -> Result[(), Str] {
     let n = self.setting
-    n.run_cc(self.exec, [n.cc()] + self.opt() + ["-o", exe] + objs + tls_libs + link_flags(libs) + ["-lm"])?
+    n.run_cc(self.exec, n.compiler() + self.opt() + ["-o", exe] + objs + tls_libs + link_flags(libs) + n.link_end(self.dev))?
     if dsym {
         let _ = self.exec.run("/usr/bin/dsymutil", [exe])
     }
@@ -1949,6 +1992,14 @@ fn compile(self: Builder, c_text: Str, text: Str, cflags: List[Str], all_libs: L
 // binary as, None when it does not keep it.
 fn compile_c(self: Builder, c_text: Str, libs: List[Str], exe: Str) -> Result[Option[Kept], Str] {
     let (n, exec, fs) = (self.setting, self.exec, self.fs)
+    if c_text.starts_with(tls_marker()) {
+        match n.lacks_tls(fs) {
+            Some(m) => {
+                return Err(m)
+            },
+            None => {},
+        }
+    }
     let (text, tls_flags, tls_libs) = n.prepare(exec, c_text, self.tls_text)
     // (LIMEN_FUZZ says which runtime, and is in the cache's keys)
     let cflags = tls_flags + if self.fuzz { ["-DLIMEN_FUZZ"] } else { [] }
@@ -1998,8 +2049,19 @@ pub fn build(self: Builder, c_text: Str, libs: List[Str], exe: Str) -> Result[()
 pub fn build_kept(self: Builder, c_text: Str, libs: List[Str], exe: Str) -> Result[Option[Kept], Str] {
     match self.compile_c(c_text, libs, exe) {
         Ok(k) => Ok(k),
+        // most likely an OpenSSL made for another C library
+        Err(m) if c_text.starts_with(tls_marker()) && m.contains("undefined symbol") => match self.setting.target {
+            Some(t) => Err(m + "limen: the program links OpenSSL, which has to be one built for {t.libc()}: {t.libs_help()}\n"),
+            None => Err(m),
+        },
         Err(m) if libs.is_empty() => Err(m),
-        Err(m) => Err(m + "limen: the program links foreign libraries ({libs.join(", ")}); check that they are installed where the C compiler finds them\n"),
+        Err(m) => {
+            let where_ = match self.setting.target {
+                Some(t) => "built for {t.name}: " + t.libs_help(),
+                None => "installed where the C compiler finds them",
+            }
+            Err(m + "limen: the program links foreign libraries ({libs.join(", ")}); check that they are {where_}\n")
+        },
     }
 }
 
