@@ -1468,13 +1468,24 @@ fn is_clock(t: ast.TyExpr) -> Bool {
 fn test_item(mut self: F, d: ast.FnDecl, name: Str) {
     self.new_line(0)
     let title = if d.span.lo < self.bs.len() && self.bs[d.span.lo] == 96 { self.slice(d.span) } else { "\"" + escape(name) + "\"" }
-    self.add((if d.bench { "bench" } else { "test" }) + " " + title + " ")
+    self.add(ast.test_word(d) + " " + title + " ")
     if !d.params.is_empty() {
         let cap = |p: ast.Param| p.name + ": " + (if d.virtual && is_clock(p.ty) { "virtual " } else { "" }) + ty(p.ty)
         self.add("(" + d.params.map(cap).join(", ") + ") ")
     }
     if !d.forall.is_empty() {
         self.add("for all (" + d.forall.map(|p| p.name + ": " + ty(p.ty)).join(", ") + ") ")
+    }
+    match d.fuzz {
+        Some(e) => match e.desc {
+            EList([]) => {},
+            _ => {
+                self.add("from ")
+                self.head(0, e)
+                self.add(" ")
+            },
+        },
+        None => {},
     }
     match d.table {
         Some(t) => {

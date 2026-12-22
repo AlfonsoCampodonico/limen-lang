@@ -191,7 +191,14 @@ W_RT WStr *Str_from(const char *p, int64_t len);
 static inline WStr *Str_dup(WStr *s) { w_rc_inc(&s->rc); return s; }
 static inline void Str_drop(WStr *s) { if (w_rc_dec(&s->rc)) w_free(s); }
 static inline void Str_share(WStr *s) { w_rc_share(&s->rc); }
-static inline bool Str_eq(WStr *a, WStr *b) { return a->len == b->len && memcmp(a->data, b->data, (size_t)a->len) == 0; }
+/* `limen test --fuzz` builds with LIMEN_FUZZ: texts the program compares are
+   told to the fuzzer, which tries one in the other's place. */
+#ifdef LIMEN_FUZZ
+void w_fuzz_text(WStr *a, WStr *b);
+#else
+#define w_fuzz_text(a, b) ((void)0)
+#endif
+static inline bool Str_eq(WStr *a, WStr *b) { w_fuzz_text(a, b); return a->len == b->len && memcmp(a->data, b->data, (size_t)a->len) == 0; }
 W_RT int Str_cmp(WStr *a, WStr *b);
 W_RT WStr *Str_concat(WStr *a, WStr *b);
 
@@ -1373,6 +1380,10 @@ extern pthread_cond_t w_tm_cv;
 extern WTimer **w_tm_heap;
 extern int64_t w_tm_n, w_tm_cap, w_tm_seq;
 extern pthread_once_t w_tm_once;
+/* fuzz tests (std's prop module, `limen test --fuzz`) */
+W_RT void w_fuzz_start(const char *dir, const char *worker, int64_t ns, int64_t execs, const char *corpus);
+W_RT int64_t w_fuzz(int64_t what, WStr *b);
+W_RT WStr *w_fuzz_bytes(int64_t what, int64_t i);
 W_RT int64_t w_mono_ns(void);
 W_RT int64_t w_deadline_ms(int64_t ms);
 W_RT void w_tm_swap(int64_t i, int64_t j);
