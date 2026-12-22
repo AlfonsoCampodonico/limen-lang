@@ -1,0 +1,196 @@
+use http
+use http2
+use http3
+use quic
+
+// An HTTP/3 client and server over 127.0.0.1: whole requests, calls that
+// read and write as they go, limits, errors, cancelled tasks and stopping.
+fn field(name: Str, value: Str) -> http.Header {
+    http.Header { name, value }
+}
+
+fn handler(r: http2.Request) -> http2.Response {
+    match r.path {
+        "/echo" => http2.respond(200, [field("X-Method", r.method)], r.body, r.trailers),
+        "/panic" => panic("no"),
+        "/big" => http2.respond(200, [], bytes_of(120, 300000)),
+        "/bad" => http2.respond(200, [field("x y", "1")], bytes([])),
+        p => http2.text(if p == "/missing" { 404 } else { 200 }, "{r.method} {p} for {r.header("cookie") ?? "nobody"}, {r.scheme}"),
+    }
+}
+
+fn whole(r: Result[http2.Response, IoError]) -> Str {
+    match r {
+        Ok(r) => {
+            let text = if r.body.len() < 200 { r.body.to_str() } else { "({r.body.len()} bytes)" }
+            "{r.status} [{r.headers.map(|h| "{h.name}={h.value}").join(",")}] {text} [{r.trailers.map(|h| "{h.name}={h.value}").join(",")}]"
+        },
+        Err(e) => "{e}",
+    }
+}
+
+fn outcome[T](r: Result[T, IoError]) -> Str {
+    match r {
+        Ok(_) => "ok",
+        Err(e) => "{e}",
+    }
+}
+
+fn requests(c: http3.Client, say: fn(Str)) {
+    say("get: {whole(c.get("/hello"))}")
+    say("cookies: {whole(c.get("/missing", [field("Cookie", "a=1"), field("cookie", "b=2")]))}")
+    say("echo: {whole(c.request("POST", "/echo", [], "hello".to_bytes()))}")
+    say("head: {whole(c.request("HEAD", "/x", [], bytes([])))}")
+    say("empty: {whole(c.request("PUT", "/echo", [], bytes([])))}")
+    say("panic: {whole(c.get("/panic"))}")
+    say("bad: {whole(c.get("/bad"))}")
+    say("big: {whole(c.get("/big"))}")
+    let sent = bytes_of(7, 400000)
+    say("up: {c.request("PUT", "/echo", [], sent).map(|r| r.body == sent)}")
+    say("refused: {whole(c.get("/", [field("connection", "close")]))}")
+    let rs = group g {
+        for i in 0..<100 {
+            g.go(|| whole(c.get("/n{i}")).contains("GET /n{i} for nobody, https"))
+        }
+    }
+    say("many: {rs.filter(|r| r).len()}")
+    say("too late: {whole(c.request_within(0, "GET", "/big", [], bytes([])))}")
+    say("after: {c.get("/big").map(|r| r.body.len())}")
+}
+
+fn call(c: http3.Call) -> Result[(), IoError] {
+    match c.request.path {
+        "/nothing" => Ok(()),
+        "/error" => {
+            c.send_head(200)?
+            c.send("part".to_bytes())?
+            Err(Failed("x"))
+        },
+        "/count" => {
+            let mut n = 0
+            while let Some(b) = c.read()? {
+                n = n + b.len()
+            }
+            c.send_head(200)?
+            c.send("{n}".to_bytes())?
+            c.finish([field("x-sum", "{n}")])
+        },
+        "/twice" => {
+            c.send_head(200)?
+            let a = outcome(c.send_head(200))
+            c.send(a.to_bytes())?
+            c.finish()
+        },
+        "/forever" => {
+            c.send_head(200)?
+            while true {
+                c.send(bytes_of(1, 1000))?
+            }
+            Ok(())
+        },
+        _ => {
+            c.send_head(match c.body() {
+                Ok(_) => 200,
+                Err(_) => 413,
+            })?
+            c.finish()
+        },
+    }
+}
+
+fn calls(c: http3.Client, clock: Clock, say: fn(Str)) -> Result[(), IoError] {
+    for p in ["/nothing", "/error", "/twice"] {
+        say("{p}: {whole(c.get(p))}")
+    }
+    say("large: {whole(c.request("POST", "/up", [], bytes_of(1, 30000)))}")
+    say("short: {whole(c.request("POST", "/up", [field("content-length", "5")], bytes_of(1, 3)))}")
+    let x = c.open("POST", "/count", [])?
+    for i in 0..<5 {
+        x.send(bytes_of(1, 1000))?
+    }
+    x.close_send()?
+    let (status, _) = x.head()?
+    let mut out = ""
+    while let Some(b) = x.read()? {
+        out = out + b.to_str()
+    }
+    say("exchange: {status} {out} {x.trailers().map(|h| "{h.name}={h.value}")}")
+    x.end()
+    // tasks stopped at any moment leave the connection usable
+    for i in 0..<100 {
+        let _ = group g until clock.after(i % 4) {
+            g.go(|| outcome(c.get("/forever")))
+            g.go(|| outcome(c.request("POST", "/up", [], bytes_of(1, 900))))
+        }
+    }
+    say("after: {whole(c.request("POST", "/count", [], bytes_of(1, 10)))}")
+    Ok(())
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let say = |s: Str| root.stdout.print(s)
+    let clock = root.clock
+    let cert = root.fs.read("server.pem")?
+    let key = root.fs.read("server-key.pem")?
+    let l = http3.listen(root.listen, clock, root.rand, "127.0.0.1:0", cert, key)?
+    let stop: Chan[()] = channel(0)
+    let _ = group g {
+        g.go(|| say("served {http3.server().serve_until(l, stop, handler)}"))
+        g.go(|| {
+            let at = "127.0.0.1:{l.port()}"
+            match http3.connect(root.net, clock, root.rand, at) {
+                Err(e) => say("connect: {e}"),
+                Ok(c) => {
+                    requests(c, say)
+                    c.close()
+                    say("closed: {c.get("/").is_err()}")
+                },
+            }
+            say("protocol: {outcome(quic.connect(root.net, clock, root.rand, at, ["other"])).contains("TLS alert 120")}")
+            let strict = match root.fs.read("other.pem") {
+                Ok(pem) => root.net.trusting(pem),
+                Err(e) => Err(e),
+            }
+            say("untrusted: {strict.map(|n| outcome(http3.connect(n, clock, root.rand, at)).starts_with("Failed(\"tls: certificate verify failed"))}")
+            stop.close()
+        })
+    }
+    let l2 = http3.listen(root.listen, clock, root.rand, "127.0.0.1:0", cert, key)?
+    let stop2: Chan[()] = channel(0)
+    let _ = group g {
+        g.go(|| say("served {{ http3.server() with stop_ms: 300, max_body: 1000 }.serve_calls_until(l2, stop2, call)}"))
+        g.go(|| {
+            match http3.connect(root.net, clock, root.rand, "127.0.0.1:{l2.port()}") {
+                Err(e) => {
+                    say("connect: {e}")
+                    stop2.close()
+                },
+                Ok(c) => {
+                    say("calls: {calls(c, clock, say)}")
+                    // a response under way when the server stops is cut, and told so
+                    let long = c.open("GET", "/forever", [])
+                    if let Ok(x) = long {
+                        let _ = x.close_send()
+                        let _ = x.read()
+                    }
+                    stop2.close()
+                    if let Ok(x) = long {
+                        let mut last = "ok"
+                        while last == "ok" {
+                            last = match x.read() {
+                                Ok(Some(_)) => "ok",
+                                Ok(None) => "the end",
+                                Err(e) => "{e}",
+                            }
+                        }
+                        say("cut: {last}")
+                        x.end()
+                    }
+                    c.close()
+                },
+            }
+        })
+    }
+    say("alt-svc: {http3.alt_svc(443).value}")
+    Ok(())
+}

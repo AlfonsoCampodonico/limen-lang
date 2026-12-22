@@ -1,0 +1,38 @@
+use http2
+use http3
+
+// The Limen end of interop.py: `serve` answers until it is told to stop,
+// `ask HOST:PORT` sends a few requests and prints what came back.
+fn handler(r: http2.Request) -> http2.Response {
+    match r.path {
+        "/echo" => http2.respond(200, [], r.body),
+        "/big" => http2.respond(200, [], bytes_of(120, 2000000)),
+        p => http2.text(200, "{r.method} {p} {r.header("x-long").map(|v| v.len()) ?? 0}"),
+    }
+}
+
+fn ask(root: Root, at: Str) -> Result[(), IoError] {
+    let c = http3.connect(root.net, root.clock, root.rand, at)?
+    let r = c.get("/hello")?
+    root.stdout.print("{r.status} {r.body.to_str()} {r.trailer("x-end") ?? "none"}")
+    let sent = bytes_of(7, 1000000)
+    root.stdout.print("{(c.request("POST", "/echo", [], sent)?).body == sent}")
+    let many = group g {
+        for i in 0..<100 {
+            g.go(|| c.get("/n{i}").map(|r| r.body.to_str() == "GET /n{i}") ?? false)
+        }
+    }
+    root.stdout.print("{many.filter(|ok| ok).len()}")
+    c.close()
+    Ok(())
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let args = root.args()
+    if args.get(0) == Some("ask") {
+        return ask(root, args[1])
+    }
+    let l = http3.listen(root.listen, root.clock, root.rand, "127.0.0.1:0", root.fs.read("server.pem")?, root.fs.read("server-key.pem")?)?
+    root.stdout.print("{l.port()}")
+    http3.server().serve_until(l, root.signals.stop_requested(), handler)
+}

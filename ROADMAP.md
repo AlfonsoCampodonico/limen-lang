@@ -928,14 +928,16 @@ frames can hang or crash the program, and the debug backend does better.
   hand-written C, UI events through `Kept` callbacks, and capabilities
   for what a phone grants with a permission prompt (camera, location,
   notifications, the photo library, the keychain, push).
-- HTTP/3, in three steps, each useful alone. UDP sockets as a capability
-  (DNS, metrics, syslog), with the sandbox's rules for them, are done:
-  `Net.udp` and `Listen.udp`, under `/udp` grants. Next is QUIC over them,
-  written in Limen with the TLS handshake in OpenSSL (3.5 or later at
-  first); then HTTP/3's frames and QPACK, reusing what `hpack` and `http2`
-  have. Proxies already speak HTTP/3 to browsers and
-  HTTP/2 to the servers behind them, and gRPC and Kubernetes use HTTP/2,
-  so this waits.
+- HTTP/3 is done: UDP sockets as a capability (`Net.udp` and
+  `Listen.udp`, under `/udp` grants), QUIC over them, written in Limen with
+  the TLS handshake in OpenSSL 3.5 or later (`quic`), and HTTP/3 with
+  QPACK's static table (`http3`, `qpack`), whose handlers are `http2`'s.
+  Left for later:
+  - Faster transfers over long or lossy paths: CUBIC (it has NewReno), and
+    finding out when a path takes packets larger than 1200 bytes.
+  - A client that changes address during a connection (a phone, a NAT that
+    forgets), which now has to connect again.
+  - OpenSSL older than 3.5, which Ubuntu 24.04 and Debian 12 have.
 - MySQL.
 - Lower-level code. Limen stays a reference-counted language without raw
   pointers: calling C, under the `Foreign` capability, stays the way to go

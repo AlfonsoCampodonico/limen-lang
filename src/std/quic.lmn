@@ -2,7 +2,8 @@
 // written in Limen over UDP sockets: packets and their protection, streams,
 // flow control, loss recovery and congestion control. OpenSSL (3.5 or
 // later) does the TLS 1.3 handshake, so trust and certificates work as they
-// do for `Net.connect_tls`.
+// do for `Net.connect_tls`. Experimental: it may change in any release
+// (SPEC.md section 20).
 //
 //   let c = quic.connect(root.net, root.clock, root.rand, "example.com:443", ["h3"])?
 //   let s = c.open()?

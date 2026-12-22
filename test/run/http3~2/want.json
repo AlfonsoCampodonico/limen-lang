@@ -1,0 +1,14 @@
+{
+  "kind": "tsan",
+  "file": "http3.lmn",
+  "grants": [
+    "net=127.0.0.1/udp",
+    "listen=127.0.0.1/udp",
+    "fs=@TEST@/tls:ro"
+  ],
+  "args": [],
+  "openssl": ">=3.5",
+  "stdout": "served Ok(())\nget: 200 [content-type=text/plain; charset=utf-8,content-length=28] GET /hello for nobody, https []\ncookies: 404 [content-type=text/plain; charset=utf-8,content-length=32] GET /missing for a=1; b=2, https []\necho: 200 [x-method=POST,content-length=5] hello []\nhead: 200 [content-type=text/plain; charset=utf-8,content-length=25]  []\nempty: 200 [x-method=PUT,content-length=0]  []\npanic: 500 [content-type=text/plain; charset=utf-8,content-length=15] internal error\n []\nbad: 500 [content-type=text/plain; charset=utf-8,content-length=15] internal error\n []\nbig: 200 [content-length=300000] (300000 bytes) []\nup: Ok(true)\nrefused: Failed(\"http3: the `connection` header has no place in HTTP/3\")\nmany: 100\ntoo late: Failed(\"http3: timed out after 1 ms\")\nafter: Ok(300000)\nclosed: true\nprotocol: true\nuntrusted: Ok(true)\nserved Ok(())\n/nothing: Failed(\"http3: the peer gave the stream up (H3_INTERNAL_ERROR)\")\n/error: Failed(\"http3: the peer gave the stream up (H3_INTERNAL_ERROR)\")\n/twice: 200 [] Failed(\"http3: the response's head was already sent\") []\nlarge: 413 []  []\nshort: Failed(\"http3: the peer gave the stream up (H3_MESSAGE_ERROR)\")\nexchange: 200 5000 [\"x-sum=5000\"]\nafter: 200 [] 10 [x-sum=10]\ncalls: Ok(())\ncut: Failed(\"quic: the peer closed the connection (error 256)\")\nalt-svc: h3=\":443\"; ma=86400\n",
+  "stderr": "http: GET /panic: handler panicked: no\n",
+  "exit": 0
+}

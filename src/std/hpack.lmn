@@ -310,6 +310,19 @@ fn put_str(mut out: List[Int], s: Str, codes: List[Int], lens: List[Int]) {
 
 // ---------- Huffman coding ----------
 
+// The Huffman code of a string (RFC 7541, section 5.2), padded to whole
+// bytes: what QPACK, HTTP/3's header compression, shares with HPACK.
+pub fn huffman(s: Str) -> Bytes {
+    let mut out: List[Int] = []
+    huff_encode(mut out, s.bytes(), huff_codes(), huff_lens())
+    bytes(out)
+}
+
+// The string whose Huffman code `raw` is.
+pub fn unhuffman(raw: Bytes) -> Result[Str, Str] {
+    huff_decode(raw, huff_decoder())
+}
+
 // Append the Huffman code of `raw`, padded to a whole byte with the high
 // bits of end-of-string (ones).
 fn huff_encode(mut out: List[Int], raw: List[Int], codes: List[Int], lens: List[Int]) {
