@@ -2194,9 +2194,18 @@ pub fn build_wasm(self: Builder, c_text: Str, exe: Str, lib: Bool) -> Result[(),
     // instead of overwriting it: Zig does this itself
     let link = (if own { ["-Wl,--stack-first"] } else { [] }) + ["-Wl,-z,stack-size=8388608", "-Wl,--max-memory=4294901760", if self.dev { "-Wl,-S" } else { "-Wl,-s" }] + (if own { ["-lsetjmp"] } else { [] }) + ["-lwasi-emulated-signal", "-lwasi-emulated-process-clocks", "-lwasi-emulated-getpid", "-lm"]
     let argv = |c_file: Str, out: Str| n.compiler() + flags + ["-o", out, c_file] + link
-    let opt = ["wasm-opt", "--asyncify", "--pass-arg=asyncify-ignore-imports", if self.dev { "-O1" } else { "-O2" }, "-all"] + (if lib { [] } else { ["--emit-exnref"] }) + (if self.dev { [] } else { ["--strip-debug"] })
+    // the features by name: with -all, a new Binaryen writes what no browser
+    // reads yet (compact imports, in 133)
+    let features = ["bulk-memory", "exception-handling", "multivalue", "mutable-globals", "nontrapping-float-to-int", "reference-types", "sign-ext", "simd"].map(|f| "--enable-" + f)
+    let opt = ["wasm-opt", "--asyncify", "--pass-arg=asyncify-ignore-imports", if self.dev { "-O1" } else { "-O2" }] + features + (if lib { [] } else { ["--emit-exnref"] }) + (if self.dev { [] } else { ["--strip-debug"] })
     let wrong = |e: Str| "limen: cannot write {exe}: {e}\n"
-    let key = digest(c_text + "\0" + self.context(argv("prog.c", "prog") + (if waits { opt } else { [] })))
+    let binaryen = if waits {
+        match self.exec.run("wasm-opt", ["--version"]) {
+            Ok(r) if r.code == 0 => Some(r.stdout),
+            _ => None,
+        }
+    } else { None }
+    let key = digest(c_text + "\0" + self.context(argv("prog.c", "prog") + (if waits { opt + [binaryen ?? ""] } else { [] })))
     let kept = self.usable_cache().map(|d| (d, paths.concat(d, key)))
     match kept {
         Some((_, at)) if fs.exists(n.in_fs(at)) && self.copy(at, exe) => {
@@ -2205,13 +2214,8 @@ pub fn build_wasm(self: Builder, c_text: Str, exe: Str, lib: Bool) -> Result[(),
         },
         _ => {},
     }
-    if waits {
-        match self.exec.run("wasm-opt", ["--version"]) {
-            Ok(r) if r.code == 0 => {},
-            _ => {
-                return Err("limen: this program waits (it uses tasks, channels, timers or locks), and a WebAssembly build of one needs `wasm-opt`, which is not on the PATH: install Binaryen (brew install binaryen, npm install -g binaryen, or github.com/WebAssembly/binaryen)\n")
-            },
-        }
+    if waits && binaryen.is_none() {
+        return Err("limen: this program waits (it uses tasks, channels, timers or locks), and a WebAssembly build of one needs `wasm-opt`, which is not on the PATH: install Binaryen (brew install binaryen, npm install -g binaryen, or github.com/WebAssembly/binaryen)\n")
     }
     let c_file = exe + ".c"
     match fs.write(n.in_fs(c_file), c_text) {
