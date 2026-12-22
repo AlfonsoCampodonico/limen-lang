@@ -36,7 +36,7 @@ fn module_of(name: Str) -> Str {
 
 // The capabilities JavaScript can hand a function: those a page has.
 fn grants() -> List[Str] {
-    ["Stdout", "Stderr", "Clock", "Net", "Rand"]
+    ["Stdout", "Stderr", "Clock", "Net", "Fs", "Rand"]
 }
 
 // E0334: an `@export` function JavaScript could not call.
@@ -76,7 +76,14 @@ pub fn check(cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
                     continue
                 },
                 TCap(c) => {
-                    st.report(refuse(p.ty.span, "`{name}` cannot be exported: JavaScript has no {c} to give it", "an exported function takes {grants().take(4).join(", ")} or Rand; what else it needs, take as values"))
+                    st.report(refuse(p.ty.span, "`{name}` cannot be exported: JavaScript has no {c} to give it", "an exported function takes {grants().take(5).join(", ")} or Rand; what else it needs, take as values"))
+                    continue
+                },
+                TFn(ps, r) => {
+                    match passes(cx, st, ps, r, d.span.file) {
+                        Some(why) => st.report(refuse(p.ty.span, "`{name}` cannot be exported: {st.show(t)} does not cross from JavaScript", why)),
+                        None => {},
+                    }
                     continue
                 },
                 _ => {},
@@ -98,6 +105,29 @@ pub fn check(cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
             }
         }
     }
+}
+
+// Why JavaScript cannot pass a function from `ps` to `r`: what it is called
+// with goes the way of a result, and what it returns that of a parameter.
+fn passes(cx: env.Cx, st: env.State, ps: List[types.Ty], r: types.Ty, file: Int) -> Option[Str] {
+    for p in ps {
+        match st.subst.repr(p) {
+            TMut(_) => {
+                return Some("it takes a `mut` parameter, and a value is copied on its way out: have it return the new one")
+            },
+            _ => {},
+        }
+        match crosses(cx, st, p, false, file, []) {
+            Some(why) => {
+                return Some("it takes {st.show(p)}: {why}")
+            },
+            None => {},
+        }
+    }
+    if is_unit(st, r) {
+        return None
+    }
+    crosses(cx, st, r, true, file, []).map(|why| "it returns {st.show(r)}: {why}")
 }
 
 fn is_unit(st: env.State, t: types.Ty) -> Bool {
@@ -182,7 +212,7 @@ fn crosses(cx: env.Cx, st: env.State, t: types.Ty, inward: Bool, file: Int, seen
         },
         TDyn("Error", []) => if inward { Some("take the message, a Str") } else { None },
         TCap(c) => Some("{c} is a capability: an exported function takes it as a parameter of its own, and never gives it back"),
-        TFn(..) => Some("a function does not cross: call it on this side, and pass what it gives"),
+        TFn(..) => Some(if inward { "a function crosses only as a parameter of its own" } else { "a function of Limen's does not cross: call it on this side, and pass what it gives" }),
         TChan(_) | TAtomic | TShared(_) => Some("tasks share it, and JavaScript is not one of them: pass the values"),
         TSimd(..) => Some("pass its lanes, as an Array"),
         _ => Some("JavaScript has no value like it"),
@@ -216,7 +246,7 @@ fn writer(cx: env.Cx, st: env.State) -> Writer {
 // What a type's name must not hide: JavaScript's own the declarations use,
 // and those every module declares.
 fn builtin_names() -> List[Str] {
-    ["Map", "Array", "Promise", "Uint8Array", "Error", "URL", "Response", "ArrayBuffer", "WebAssembly", "Result", "Stdout", "Stderr", "Clock", "Rand", "Net", "Root", "Options", "App", "LimenPanic", "Object", "String", "Number", "Boolean", "Symbol", "Function", "Date", "RegExp", "BigInt", "Record", "Partial", "Readonly"]
+    ["Map", "Array", "Promise", "Uint8Array", "Error", "URL", "Response", "ArrayBuffer", "WebAssembly", "Result", "Stdout", "Stderr", "Clock", "Rand", "Net", "Fs", "WebSocket", "Root", "Options", "App", "LimenPanic", "Object", "String", "Number", "Boolean", "Symbol", "Function", "Date", "RegExp", "BigInt", "Record", "Partial", "Readonly"]
 }
 
 fn type_name(mut self: Writer, n: Str) -> Str {
@@ -270,6 +300,13 @@ fn converter(mut self: Writer, t: types.Ty) -> Str {
             "result({ac}, {self.converter(e)})"
         },
         TDyn(..) => "str",
+        TFn(ps, r) => {
+            let mut xs: List[Str] = []
+            for p in ps {
+                xs.push(self.converter(p))
+            }
+            "func([{xs.join(", ")}], {self.converter(r)})"
+        },
         TNamed(n, args) if ast.is_tuple_name(n) => {
             let mut xs: List[Str] = []
             for a in args {
@@ -372,6 +409,18 @@ fn typed(mut self: Writer, t: types.Ty) -> Str {
         },
         _ => "unknown",
     }
+}
+
+// The function JavaScript passes for `t`, one that takes `ps` and returns
+// `r`; `waits`: to a function that may wait for a promise.
+fn callback(mut self: Writer, ps: List[types.Ty], r: types.Ty, waits: Bool) -> Str {
+    let names = "abcdefghijklmnopqrstuvwxyz"
+    let mut xs: List[Str] = []
+    for (i, p) in ps.with_index() {
+        xs.push("{if i < 26 { names.slice(i, i + 1) } else { "a{i}" }}: {self.typed(p)}")
+    }
+    let x = if is_unit(self.st, r) { "void" } else { self.typed(r) }
+    "({xs.join(", ")}) => " + (if waits { "{x} | Promise<{x}>" } else { x })
 }
 
 // Declare struct or enum `n`, as it is written: with its type parameters.
@@ -521,7 +570,7 @@ pub fn javascript(cx: env.Cx, st: env.State, fns: List[ast.FnDecl], runtime: Str
     }
     let head = "// Written by `limen build --target wasi-wasm32`: do not edit.\n"
     let consts = w.consts.map(|l| l + "\n").join("")
-    let load = ["/** Loads the program: `source` is where its .wasm file is, or its bytes. */", "export async function load(source = new URL({diag.jstr(wasm)}, import.meta.url), options = \{}) \{", "  const limen = await start(source, options);", "  return Object.freeze(\{", "    root,"] + calls + ["  });", "}"]
+    let load = ["/** Loads the program: `source` is where its .wasm file is, or its bytes. */", "export async function load(source = new URL({diag.jstr(wasm)}, import.meta.url), options = \{}) \{", "  const limen = await start({diag.jstr(wasm.slice(0, wasm.last_index_of(".") ?? wasm.len()))}, source, options);", "  return Object.freeze(\{", "    root,"] + calls + ["  });", "}"]
     head + runtime + "\n" + consts + (if consts == "" { "" } else { "\n" }) + load.map(|l| l + "\n").join("")
 }
 
@@ -531,13 +580,17 @@ pub fn typescript(cx: env.Cx, st: env.State, fns: List[ast.FnDecl], wasm: Str) -
     let mut app: List[Str] = []
     for d in fns {
         let ps = params(cx, st, d)
+        let waits = ps.any(|p| is_cap(st, p.ty))
         let mut xs: List[Str] = []
         for p in ps {
-            xs.push("{p.name}{if p.default.is_some() { "?" } else { "" }}: {w.typed(p.ty)}")
+            let t = match st.subst.repr(p.ty) {
+                TFn(fs, r) => w.callback(fs, r, waits),
+                _ => w.typed(p.ty),
+            }
+            xs.push("{p.name}{if p.default.is_some() { "?" } else { "" }}: {t}")
         }
         let ret = st.subst.repr(cx.fns[d.name].ret)
         let r = if ret == TUnit { "void" } else { w.typed(ret) }
-        let waits = ps.any(|p| is_cap(st, p.ty))
         app.push(w.comment(d.span, "  ") + "  {env.short(d.name)}({xs.join(", ")}): {if waits { "Promise<{r}>" } else { r }};\n")
     }
     "// Written by `limen build --target wasi-wasm32`: do not edit.\n\n" + w.decls.map(|x| x + "\n").join("") + fixed_types(wasm) + "/** The program's exported functions. */\nexport interface App \{\n  /** The capabilities to pass to the functions that take one. */\n  readonly root: Root;\n" + app.join("") + "}\n"
@@ -557,8 +610,10 @@ export interface Stderr \{ readonly [capability]: \"Stderr\" }
 export interface Clock \{ readonly [capability]: \"Clock\" }
 /** Lets a function make random numbers. */
 export interface Rand \{ readonly [capability]: \"Rand\" }
-/** Lets a function make HTTP requests, to any host. */
+/** Lets a function make HTTP requests and open WebSockets, to any host. */
 export interface Net \{ readonly [capability]: \"Net\" }
+/** Lets a function read and write the files kept as `Options.files`. */
+export interface Fs \{ readonly [capability]: \"Fs\" }
 
 export interface Root \{
   readonly stdout: Stdout;
@@ -566,6 +621,7 @@ export interface Root \{
   readonly clock: Clock;
   readonly rand: Rand;
   readonly net: Net;
+  readonly fs: Fs;
 }
 
 export interface Options \{
@@ -575,6 +631,10 @@ export interface Options \{
   stderr?: (line: string) => void;
   /** Makes the program's HTTP requests; the page's fetch, without its cookies, if there is none. */
   fetch?: (url: string, init: RequestInit) => Promise<Response>;
+  /** Opens its WebSockets; without it, `new WebSocket`. */
+  webSocket?: (url: string, protocols: string[]) => WebSocket;
+  /** The name under which the browser keeps the program's files between visits; the .wasm file's without it. */
+  files?: string;
 }
 
 /** A panic in the program: `where` is the place in its source. */

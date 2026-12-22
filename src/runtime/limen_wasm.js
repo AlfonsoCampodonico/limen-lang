@@ -36,7 +36,7 @@ const inside = (step, f) => {
 const encoder = new TextEncoder(), decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
 class Out {
-  constructor() { this.bytes = new Uint8Array(256); this.view = new DataView(this.bytes.buffer); this.at = 0; }
+  constructor() { this.bytes = new Uint8Array(256); this.view = new DataView(this.bytes.buffer); this.at = 0; this.functions = []; }
   room(n) {
     const at = this.at;
     this.at += n;
@@ -49,6 +49,7 @@ class Out {
   }
   len(n) { const at = this.room(4); this.view.setUint32(at, n, true); }
   put(bytes) { this.len(bytes.length); const at = this.room(bytes.length); this.bytes.set(bytes, at); }
+  whole() { return this.bytes.subarray(0, this.at); }
 }
 class In {
   constructor(bytes) { this.bytes = bytes; this.view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength); this.at = 0; }
@@ -227,17 +228,29 @@ const type = (name, make) => {
     read(from) { return (made ??= make()).read(from); },
   };
 };
+// a function JavaScript passes: the number the program knows it by
+let functions = 0;
+const func = (params, returns) => ({
+  write(out, f) {
+    if (typeof f !== "function") throw new Mismatch("a function", f);
+    const id = functions = (functions + 1) | 0;
+    out.functions.push([id, { f, params, returns }]);
+    out.len(id);
+  },
+});
 
 // The capabilities: a function that takes one is called with the one here,
 // so what a call lets the program do shows where it is made.
-const root = Object.freeze(Object.fromEntries(["stdout", "stderr", "clock", "rand", "net"].map((c) => [c, Object.freeze({ toString: () => `root.${c}` })])));
+const root = Object.freeze(Object.fromEntries(["stdout", "stderr", "clock", "rand", "net", "fs"].map((c) => [c, Object.freeze({ toString: () => `root.${c}` })])));
 const capabilities = new Map(Object.entries(root).map(([name, c]) => [c, name]));
 
 // ---- the program ----
 
 // What a Limen program writes to a connection is an HTTP/1.1 request, and
 // what it reads is the response: `http` is the same code as in a native
-// program. Between the two is fetch, so a connection is one request.
+// program. Between the two is fetch, so a connection is one request. One
+// that asks for a WebSocket gets the page's, and what follows it both ways
+// are WebSocket frames, as `websocket` reads and writes them.
 // `ready` is called when a read has something to give.
 const latin1 = (bytes) => {
   let s = "";
@@ -248,10 +261,45 @@ const unlatin1 = (s) => Uint8Array.from(s, (c) => c.charCodeAt(0));
 // fetch's own, or the connection's
 const hop = new Set(["host", "connection", "content-length", "accept-encoding"]);
 const refuse = (what) => new Error(`net: ${what}`);
+const joined = (a, b) => {
+  const all = new Uint8Array(a.length + b.length);
+  all.set(a); all.set(b, a.length);
+  return all;
+};
+// SHA-1 in base64, for a handshake: a page has its own only over HTTPS
+const sha1 = (text) => {
+  const s = encoder.encode(text), words = new Uint32Array(((s.length + 8 >> 6) + 1) * 16);
+  s.forEach((b, i) => { words[i >> 2] |= b << 24 - i % 4 * 8; });
+  words[s.length >> 2] |= 0x80 << 24 - s.length % 4 * 8;
+  words[words.length - 1] = s.length * 8;
+  const h = new Uint32Array([0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0]), w = new Uint32Array(80);
+  const turn = (x, n) => x << n | x >>> 32 - n;
+  for (let at = 0; at < words.length; at += 16) {
+    let [a, b, c, d, e] = h;
+    for (let i = 0; i < 80; i++) {
+      w[i] = i < 16 ? words[at + i] : turn(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+      const f = i < 20 ? (b & c | ~b & d) + 0x5a827999 : i < 40 ? (b ^ c ^ d) + 0x6ed9eba1 : i < 60 ? (b & c | b & d | c & d) + 0x8f1bbcdc : (b ^ c ^ d) + 0xca62c1d6;
+      [a, b, c, d, e] = [turn(a, 5) + f + e + w[i] | 0, a, turn(b, 30), c, d];
+    }
+    [a, b, c, d, e].forEach((x, i) => { h[i] += x; });
+  }
+  return btoa(String.fromCharCode(...[...h].flatMap((x) => [x >>> 24, x >>> 16 & 255, x >>> 8 & 255, x & 255])));
+};
+// a frame as a server sends it
+const frame = (kind, b) => {
+  const n = b.length, head = n < 126 ? 2 : n < 65536 ? 4 : 10, all = new Uint8Array(head + n), v = new DataView(all.buffer);
+  all[0] = 128 | kind;
+  all[1] = n < 126 ? n : n < 65536 ? 126 : 127;
+  if (head === 4) v.setUint16(2, n); else if (head === 10) v.setBigUint64(2, BigInt(n));
+  all.set(b, head);
+  return all;
+};
+// how much a page may hold for a WebSocket to send before the program waits
+const most = 4 << 20;
 
 class Connection {
-  constructor(at, tls, fetch, ready) {
-    Object.assign(this, { at, scheme: tls ? "https" : "http", fetch, ready });
+  constructor(at, tls, page, ready) {
+    Object.assign(this, { at, scheme: tls ? "https" : "http", page, ready });
     this.sent = new Uint8Array(0);   // what is written, until the request is whole
     this.head = null;                // the request, once its headers are
     this.wants = 0;                  // how many bytes of its body are to come
@@ -262,36 +310,48 @@ class Connection {
     this.reading = false;
     this.ended = false;
     this.abort = new AbortController();
+    this.socket = null;              // the page's WebSocket
+    this.open = false;
+    this.messages = [];              // frames nobody read yet, after `got`
+    this.part = null;                // the message whose frames are not all written
   }
+  // false when it cannot be taken yet
   write(b) {
     if (this.error) throw this.error;
-    if (b.length === 0) return;
+    if (b.length === 0) return true;
+    if (this.socket) return this.frames(b);
     if (this.asked) throw refuse("a connection in WebAssembly carries one HTTP request");
-    const all = new Uint8Array(this.sent.length + b.length);
-    all.set(this.sent); all.set(b, this.sent.length);
-    this.sent = all;
+    const all = this.sent = joined(this.sent, b);
     if (!this.head) {
       const text = latin1(all.subarray(0, 65536)), end = text.indexOf("\r\n\r\n");
       const line = text.indexOf("\r\n");
       if (line < 0 ? all.length > 16384 : !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+ \/[^ ]* HTTP\/1\.1$/.test(text.slice(0, line))) throw refuse("a connection in WebAssembly carries an HTTP/1.1 request, and this is not one");
       if (end < 0) {
         if (all.length > 65536) throw refuse("the request's headers are too long");
-        return;
+        return true;
       }
       this.head = this.parse(text.slice(0, end).split("\r\n"));
       this.sent = all.subarray(end + 4);
     }
-    if (this.sent.length < this.wants) return;
+    if (this.sent.length < this.wants) return true;
     if (this.sent.length > this.wants) throw refuse("a connection in WebAssembly carries one HTTP request");
     this.asked = true;
-    this.ask();
+    if (this.head.key) this.upgrade(); else this.ask();
+    return true;
   }
   parse([first, ...lines]) {
     const [method, target] = first.split(" ");
-    const headers = [];
+    const headers = [], upgrade = lines.some((l) => /^upgrade:\s*websocket\s*$/i.test(l));
+    let key = null, protocols = [];
     for (const l of lines) {
       const colon = l.indexOf(":"), name = l.slice(0, colon).toLowerCase(), value = l.slice(colon + 1).trim();
       if (name === "content-length") this.wants = Number(value);
+      if (upgrade) {
+        if (name === "sec-websocket-key") key = value;
+        else if (name === "sec-websocket-protocol") protocols = value.split(",").map((p) => p.trim());
+        else if (!hop.has(name) && !["upgrade", "sec-websocket-version", "sec-websocket-extensions"].includes(name)) throw refuse(`a page's WebSocket cannot send a header of its own (${name})`);
+        continue;
+      }
       if (name === "transfer-encoding" || name === "upgrade") throw refuse(`fetch cannot send a request with ${name === "upgrade" ? "an Upgrade" : "a Transfer-Encoding"} header`);
       if (!hop.has(name)) headers.push([name, value]);
     }
@@ -299,13 +359,84 @@ class Connection {
     // another one in many ways.
     const url = new URL(`${this.scheme}://${this.at}${target}`);
     if (`${url.hostname}:${url.port || (this.scheme === "https" ? 443 : 80)}` !== this.at) throw refuse(`write ${this.at} as ${url.host}`);
-    return { url: url.href, method, headers };
+    if (upgrade) {
+      if (method !== "GET" || !key) throw refuse("not a WebSocket's request: it is a GET with a Sec-WebSocket-Key");
+      url.protocol = this.scheme === "https" ? "wss:" : "ws:";
+    }
+    return { url: url.href, method, headers, key, protocols };
+  }
+  upgrade() {
+    const { url, key, protocols } = this.head;
+    this.sent = new Uint8Array(0);
+    let s;
+    try { s = this.socket = this.page.webSocket(url, protocols); } catch (e) { this.fail(e); return; }
+    s.binaryType = "arraybuffer";
+    s.onopen = () => {
+      this.open = true;
+      this.got = unlatin1(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${sha1(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)}\r\n${s.protocol ? `Sec-WebSocket-Protocol: ${s.protocol}\r\n` : ""}\r\n`);
+      this.ready();
+    };
+    s.onmessage = ({ data }) => {
+      this.messages.push(typeof data === "string" ? frame(1, encoder.encode(data)) : frame(2, new Uint8Array(data)));
+      this.ready();
+    };
+    // Some versions of Node say `error` and no `close` when there is no connection.
+    s.onerror = () => {
+      if (this.open || this.ended) return;
+      this.fail(refuse(`no WebSocket at ${url}`));
+      this.ended = true;
+      this.ready();
+    };
+    s.onclose = ({ code, reason }) => {
+      if (this.ended) return;
+      if (!this.open) this.fail(refuse(`no WebSocket at ${url}`));   // a page is not told why
+      else if (code === 1005) this.messages.push(frame(8, new Uint8Array(0)));
+      else if (code !== 1006) this.messages.push(frame(8, joined(Uint8Array.of(code >> 8, code & 255), encoder.encode(reason))));
+      this.open = false;
+      this.ended = true;
+      this.ready();
+    };
+  }
+  // what the program writes to a WebSocket: frames, each masked
+  frames(b) {
+    if (!this.open) throw refuse(this.ended ? "the WebSocket is closed" : "a WebSocket is written to after its handshake");
+    if (this.socket.bufferedAmount > most) { setTimeout(this.ready, 20); return false; }
+    let all = this.sent.length ? joined(this.sent, b) : b.slice();
+    for (;;) {
+      if (all.length < 6) break;
+      const v = new DataView(all.buffer, all.byteOffset, all.length), short = all[1] & 127;
+      const head = short < 126 ? 2 : short === 126 ? 4 : 10;
+      if (all.length < head + 4) break;
+      const n = short < 126 ? short : short === 126 ? v.getUint16(2) : Number(v.getBigUint64(2));
+      if (all.length < head + 4 + n) break;
+      const kind = all[0] & 15, key = all.subarray(head, head + 4), data = all.slice(head + 4, head + 4 + n);
+      if (!(all[1] & 128)) throw refuse("a frame to a server is masked");
+      for (let i = 0; i < n; i++) data[i] ^= key[i & 3];
+      this.pass(kind, data, (all[0] & 128) !== 0);
+      all = all.subarray(head + 4 + n);
+    }
+    this.sent = all.slice();
+    return true;
+  }
+  pass(kind, data, last) {
+    const s = this.socket;
+    if (kind === 8) {
+      const code = data.length < 2 ? 0 : data[0] << 8 | data[1];
+      // the codes a page may give
+      if (code === 1000 || (code >= 3000 && code < 5000)) s.close(code, decoder.decode(data.subarray(2))); else s.close();
+    }
+    if (kind > 2) return;   // the browser answers pings, and sends none for a page
+    if (kind > 0) this.part = { kind, data }; else if (this.part) this.part.data = joined(this.part.data, data);
+    if (!last || !this.part) return;
+    const whole = this.part;
+    this.part = null;
+    s.send(whole.kind === 1 ? decoder.decode(whole.data) : whole.data);
   }
   async ask() {
     try {
       await null;   // the program is running: fetch may be the page's own function
       const { url, method, headers } = this.head;
-      const r = await this.fetch(url, { method, headers, body: this.wants > 0 ? this.sent : undefined, redirect: "manual", credentials: "omit", cache: "no-store", signal: this.abort.signal });
+      const r = await this.page.fetch(url, { method, headers, body: this.wants > 0 ? this.sent : undefined, redirect: "manual", credentials: "omit", cache: "no-store", signal: this.abort.signal });
       if (r.type === "opaqueredirect") throw refuse(`${url} redirects, and a browser does not say where to`);
       // fetch has decoded the body, so its length is not the header's, and
       // a browser may hide the header that would say so
@@ -327,6 +458,7 @@ class Connection {
   }
   // up to n bytes; none at the end, null when there are none yet
   read(n) {
+    this.got ??= this.messages.shift() ?? null;
     if (this.got) {
       const b = this.got.subarray(0, n);
       this.got = b.length < this.got.length ? this.got.subarray(b.length) : null;
@@ -349,8 +481,331 @@ class Connection {
     this.reading = false;
     this.ready();
   }
-  close() { this.abort.abort(); }
+  close() { this.abort.abort(); this.socket?.close(); }
 }
+
+// The files behind root.fs: in memory while the program works on them, and
+// kept in IndexedDB between visits. The program sees them through WASI. A
+// call that takes root.fs has them to itself among the origin's pages (a
+// Web Lock) until it is over, and its promise is settled once what it wrote
+// is kept. What is kept is always what the program had written at one
+// moment, so a page closed at any time leaves what a power cut would, which
+// SQLite's journal makes whole again.
+const block = 32768;
+const settled = (request) => new Promise((ok, no) => { request.onsuccess = () => ok(request.result); request.onerror = () => no(request.error); });
+const E = { SUCCESS: 0, BADF: 8, EXIST: 20, INVAL: 28, ISDIR: 31, NOENT: 44, NOSPC: 51, NOSYS: 52, NOTDIR: 54, NOTEMPTY: 55, NOTSUP: 58, NOTCAPABLE: 76 };
+
+class Files {
+  constructor(name) {
+    this.name = `limen:${name}`;
+    this.users = 0;                  // the calls that have the files
+    this.version = 0;                // what is kept, as these files know it
+    this.saving = Promise.resolve();
+    this.queued = null;
+    this.fds = new Map();
+    this.clear();
+    this.fds.set(3, { node: this.at.get(""), at: 0 });
+  }
+  clear() {
+    this.next = 1;
+    this.changed = false;
+    this.gone = [];                  // the files kept that are no more
+    this.at = new Map();             // each file and directory by its path
+    this.add("", true);
+    this.changed = false;
+  }
+  add(path, dir, more) {
+    const node = { path, dir, id: this.next++, size: 0, time: Date.now(), data: new Uint8Array(0), dirty: new Set(), ...more };
+    this.at.set(path, node);
+    this.changed = true;
+    return node;
+  }
+
+  // ---- between visits ----
+  async enter() {
+    if (this.users++ === 0) this.held = this.hold();
+    try { await this.held; } catch (e) { this.leave(); throw e; }
+  }
+  leave() {
+    if (--this.users > 0) return;
+    this.db?.close();
+    this.db = null;
+    this.release?.();
+    this.release = null;
+  }
+  async hold() {
+    if (typeof indexedDB === "undefined") return;   // Node: the files last as long as the program
+    // a page without Web Locks (one not over HTTPS) finds out when it saves
+    const locks = globalThis.navigator?.locks;
+    if (locks) await new Promise((ok, no) => locks.request(this.name, () => new Promise((release) => { this.release = release; ok(); })).catch(no));
+    const opening = indexedDB.open(this.name, 1);
+    opening.onupgradeneeded = () => opening.result.createObjectStore("files");
+    this.db = await settled(opening);
+    this.db.onversionchange = () => this.db?.close();
+    const store = this.db.transaction("files").objectStore("files");
+    const tree = await settled(store.get("tree"));
+    if ((tree?.version ?? 0) === this.version) return;
+    this.clear();
+    this.version = tree?.version ?? 0;
+    for (const { path, dir, id, size, time } of tree?.files ?? []) {
+      const node = this.add(path, dir, { id, size, time, data: new Uint8Array(size) });
+      const reads = [];
+      for (let i = 0; i * block < size; i++) reads.push(settled(store.get([id, i])).then((b) => { if (b) node.data.set(b, i * block); }));
+      await Promise.all(reads);
+    }
+    this.next = tree?.next ?? this.next;
+    // the runtime keeps the root's descriptor
+    for (const o of this.fds.values()) o.node = this.at.get(o.node.path) ?? o.node;
+    this.changed = false;
+  }
+  // Keeps what was written so far: one save at a time, and one that has not
+  // begun will do for whoever asks meanwhile.
+  save() {
+    return this.queued ??= this.saving = this.saving.catch(() => {}).then(() => { this.queued = null; return this.keep(); });
+  }
+  async keep() {
+    if (!this.changed || !this.db) return;
+    this.changed = false;
+    const { gone } = this, files = [], put = [], cut = [];
+    this.gone = [];
+    for (const n of this.at.values()) {
+      // SQLite's lock, which nobody has once the page is gone
+      if (n.dir && n.path.endsWith(".lock") && this.at.has(n.path.slice(0, -5)) && this.within(n.path).length === 0) continue;
+      files.push({ path: n.path, dir: n.dir, id: n.id, size: n.size, time: n.time });
+      for (const i of n.dirty) if (i * block < n.size) put.push([n, i]);
+      if (n.cut) cut.push(n);
+    }
+    try {
+      const t = this.db.transaction("files", "readwrite"), store = t.objectStore("files");
+      const done = new Promise((ok, no) => { t.oncomplete = ok; t.onabort = () => no(t.error); });
+      done.catch(() => {});
+      const changes = put.map(([n, i]) => [[n.id, i], n.data.slice(i * block, Math.min((i + 1) * block, n.size))]);
+      const ends = cut.map((n) => [n.id, Math.ceil(n.size / block)]);
+      for (const n of [...put.map(([n]) => n), ...cut]) { n.dirty.clear(); n.cut = false; }
+      const version = (await settled(store.get("tree")))?.version ?? 0;
+      if (version !== this.version) { t.abort(); throw new Error("another page changed them"); }
+      for (const id of gone) store.delete(IDBKeyRange.bound([id], [id, Infinity]));
+      for (const e of ends) store.delete(IDBKeyRange.bound(e, [e[0], Infinity]));
+      for (const [k, b] of changes) store.put(b, k);
+      store.put({ version: version + 1, next: this.next, files }, "tree");
+      await done;
+      this.version = version + 1;
+    } catch (e) {
+      for (const [n, i] of put) n.dirty.add(i);
+      for (const n of cut) n.cut = true;
+      this.gone.push(...gone);
+      this.changed = true;
+      throw new Error(`the program's files could not be kept: ${e?.message || e}`, { cause: e });
+    }
+  }
+
+  // ---- what they hold ----
+  write(node, at, b) {
+    const end = at + b.length;
+    if (end > node.data.length) this.grow(node, end);
+    node.data.set(b, at);
+    // what a longer file had past the end is not there to read
+    for (let i = Math.floor(Math.min(at, node.size) / block); i * block < end; i++) node.dirty.add(i);
+    node.size = Math.max(node.size, end);
+    this.touch(node);
+  }
+  grow(node, size) {
+    const more = new Uint8Array(Math.max(size, node.data.length * 2, 4096));
+    more.set(node.data.subarray(0, node.size));
+    node.data = more;
+  }
+  resize(node, size) {
+    if (size > node.data.length) this.grow(node, size);
+    if (size < node.size) {
+      node.data.fill(0, size, node.size);
+      node.cut = true;
+      if (size % block) node.dirty.add(Math.floor(size / block));
+    } else for (let i = Math.floor(node.size / block); i * block < size; i++) node.dirty.add(i);
+    node.size = size;
+    this.touch(node);
+  }
+  touch(node) { node.time = Date.now(); this.changed = true; }
+  // the path from a directory, or an error's number
+  find(fd, name) {
+    const from = this.fds.get(fd)?.node;
+    if (!from) return E.BADF;
+    const parts = from.path === "" ? [] : from.path.split("/");
+    for (const p of name.split("/")) {
+      if (p === "" || p === ".") continue;
+      const dir = this.at.get(parts.join("/"));
+      if (!dir) return E.NOENT;
+      if (!dir.dir) return E.NOTDIR;
+      if (p !== "..") parts.push(p); else if (parts.pop() === undefined) return E.NOTCAPABLE;
+    }
+    return parts.join("/");
+  }
+  within(path) { const p = path === "" ? "" : `${path}/`; return [...this.at.values()].filter((n) => n.path !== "" && n.path.startsWith(p)); }
+  drop(node) {
+    this.at.delete(node.path);
+    this.gone.push(node.id);
+    this.changed = true;
+  }
+
+  // ---- as WASI has them ----
+  // `memory` gives the program's memory; what is here answers for the
+  // descriptors from 3 on.
+  wasi(memory) {
+    const view = () => new DataView(memory()), text = (at, len) => decoder.decode(new Uint8Array(memory(), at, len));
+    const entry = (f) => (fd, at, len, ...more) => { const p = this.find(fd, text(at, len)); return typeof p === "number" ? p : f(p, ...more); };
+    const known = (f) => (fd, ...more) => { const o = this.fds.get(fd); return o ? f(o, ...more) : E.BADF; };
+    const file = (f) => known((o, ...more) => (o.node.dir ? E.ISDIR : f(o, ...more)));
+    const stat = (n, at) => {
+      const v = view(), time = BigInt(Math.floor(n.time)) * 1000000n;
+      new Uint8Array(memory(), at, 64).fill(0);
+      v.setBigUint64(at + 8, BigInt(n.id), true);
+      v.setUint8(at + 16, n.dir ? 3 : 4);
+      v.setBigUint64(at + 24, 1n, true);
+      v.setBigUint64(at + 32, BigInt(n.size), true);
+      for (const k of [40, 48, 56]) v.setBigUint64(at + k, time, true);
+      return E.SUCCESS;
+    };
+    const times = (n, modified, flags) => {
+      if (flags & 12) { this.touch(n); if (flags & 4) n.time = Number(modified / 1000000n); }
+      return E.SUCCESS;
+    };
+    // moves bytes between a file and the program's pieces of memory: how
+    // many, or -1 when there is no room
+    const move = (o, iovs, n, at, done, writing) => {
+      const v = view(), { node } = o;
+      let total = 0;
+      for (let i = 0; i < n; i++) {
+        const p = v.getUint32(iovs + 8 * i, true), len = v.getUint32(iovs + 8 * i + 4, true);
+        if (writing) {
+          if (len > 0) try { this.write(node, at + total, new Uint8Array(memory(), p, len)); } catch { return -1; }
+          total += len;
+        } else {
+          const b = node.data.subarray(Math.min(at + total, node.size), Math.min(at + total + len, node.size));
+          new Uint8Array(memory(), p, b.length).set(b);
+          total += b.length;
+          if (b.length < len) break;
+        }
+      }
+      v.setUint32(done, total, true);
+      return total;
+    };
+    const along = (writing) => file((o, iovs, n, done) => {
+      if (writing && o.append) o.at = o.node.size;
+      const total = move(o, iovs, n, o.at, done, writing);
+      if (total < 0) return E.NOSPC;
+      o.at += total;
+      return E.SUCCESS;
+    });
+    const there = (writing) => file((o, iovs, n, at, done) => (move(o, iovs, n, Number(at), done, writing) < 0 ? E.NOSPC : E.SUCCESS));
+    const fine = known(() => E.SUCCESS);
+    return {
+      fd_read: along(false), fd_write: along(true), fd_pread: there(false), fd_pwrite: there(true),
+      fd_sync: fine, fd_datasync: fine, fd_advise: fine, fd_fdstat_set_flags: known((o, flags) => { o.append = (flags & 1) !== 0; return E.SUCCESS; }),
+      fd_close: (fd) => (this.fds.delete(fd) ? E.SUCCESS : E.BADF),
+      fd_seek: file((o, by, from, done) => {
+        const at = Number(by) + (from === 0 ? 0 : from === 1 ? o.at : o.node.size);
+        if (at < 0) return E.INVAL;
+        o.at = at;
+        view().setBigUint64(done, BigInt(at), true);
+        return E.SUCCESS;
+      }),
+      fd_tell: file((o, done) => { view().setBigUint64(done, BigInt(o.at), true); return E.SUCCESS; }),
+      fd_fdstat_get: known((o, at) => {
+        const v = view();
+        new Uint8Array(memory(), at, 24).fill(0);
+        v.setUint8(at, o.node.dir ? 3 : 4);
+        v.setUint16(at + 2, o.append ? 1 : 0, true);
+        v.setBigUint64(at + 8, 0xffffffffffffffffn, true);
+        v.setBigUint64(at + 16, 0xffffffffffffffffn, true);
+        return E.SUCCESS;
+      }),
+      fd_filestat_get: known((o, at) => stat(o.node, at)),
+      fd_filestat_set_size: file((o, size) => { try { this.resize(o.node, Number(size)); return E.SUCCESS; } catch { return E.NOSPC; } }),
+      fd_filestat_set_times: known((o, _read, modified, flags) => times(o.node, modified, flags)),
+      fd_prestat_get: (fd, at) => { if (fd !== 3) return E.BADF; view().setUint32(at, 0, true); view().setUint32(at + 4, 1, true); return E.SUCCESS; },
+      fd_prestat_dir_name: (fd, at) => { if (fd !== 3) return E.BADF; new Uint8Array(memory())[at] = 47; return E.SUCCESS; },
+      fd_readdir: known((o, at, len, from, done) => {
+        if (!o.node.dir) return E.NOTDIR;
+        const { path } = o.node, start = path === "" ? 0 : path.length + 1;
+        // as they were when the reading began
+        if (from === 0n || !o.names) o.names = [[".", o.node], ["..", o.node], ...this.within(path).filter((n) => !n.path.includes("/", start)).map((n) => [n.path.slice(start), n])];
+        let used = 0;
+        for (let i = Number(from); i < o.names.length && used < len; i++) {
+          const [name, n] = o.names[i], b = encoder.encode(name), one = new Uint8Array(24 + b.length), v = new DataView(one.buffer);
+          v.setBigUint64(0, BigInt(i + 1), true);
+          v.setBigUint64(8, BigInt(n.id), true);
+          v.setUint32(16, b.length, true);
+          v.setUint8(20, n.dir ? 3 : 4);
+          one.set(b, 24);
+          const part = one.subarray(0, len - used);
+          new Uint8Array(memory(), at + used, part.length).set(part);
+          used += part.length;
+        }
+        view().setUint32(done, used, true);
+        return E.SUCCESS;
+      }),
+      path_open: (fd, _follow, at, len, how, rights, _inherit, flags, done) => {
+        const path = this.find(fd, text(at, len));
+        if (typeof path === "number") return path;
+        let node = this.at.get(path);
+        if (!node) {
+          if (!(how & 1)) return E.NOENT;
+          if (how & 2) return E.INVAL;
+          node = this.add(path, false);
+        } else if ((how & 5) === 5) return E.EXIST;
+        else if ((how & 2) && !node.dir) return E.NOTDIR;
+        else if (node.dir && ((how & 9) || (!(how & 2) && rights & 64n))) return E.ISDIR;
+        else if (how & 8) this.resize(node, 0);
+        let n = 4;
+        while (this.fds.has(n)) n++;
+        this.fds.set(n, { node, at: 0, append: (flags & 1) !== 0 });
+        view().setUint32(done, n, true);
+        return E.SUCCESS;
+      },
+      path_filestat_get: (fd, _follow, at, len, to) => entry((p) => (this.at.has(p) ? stat(this.at.get(p), to) : E.NOENT))(fd, at, len),
+      path_filestat_set_times: (fd, _follow, at, len, _read, modified, flags) => entry((p) => (this.at.has(p) ? times(this.at.get(p), modified, flags) : E.NOENT))(fd, at, len),
+      path_create_directory: entry((p) => { if (this.at.has(p)) return E.EXIST; this.add(p, true); return E.SUCCESS; }),
+      path_remove_directory: entry((p) => {
+        const n = this.at.get(p);
+        if (!n) return E.NOENT;
+        if (!n.dir) return E.NOTDIR;
+        if (p === "") return E.INVAL;
+        if (this.within(p).length > 0) return E.NOTEMPTY;
+        this.drop(n);
+        return E.SUCCESS;
+      }),
+      path_unlink_file: entry((p) => {
+        const n = this.at.get(p);
+        if (!n) return E.NOENT;
+        if (n.dir) return E.ISDIR;
+        this.drop(n);
+        return E.SUCCESS;
+      }),
+      path_rename: (fd, at, len, tofd, toat, tolen) => entry((from) => {
+        const to = this.find(tofd, text(toat, tolen)), n = this.at.get(from);
+        if (typeof to === "number") return to;
+        if (!n) return E.NOENT;
+        if (to === from) return E.SUCCESS;
+        if (n.dir && (from === "" || to.startsWith(`${from}/`))) return E.INVAL;
+        const old = this.at.get(to);
+        if (old) {
+          if (old.dir !== n.dir) return old.dir ? E.ISDIR : E.NOTDIR;
+          if (old.dir && this.within(to).length > 0) return E.NOTEMPTY;
+          this.drop(old);
+        }
+        for (const x of [n, ...(n.dir ? this.within(from) : [])]) {
+          this.at.delete(x.path);
+          x.path = to + x.path.slice(from.length);
+          this.at.set(x.path, x);
+        }
+        this.changed = true;
+        return E.SUCCESS;
+      })(fd, at, len),
+      path_readlink: entry((p) => (this.at.has(p) ? E.INVAL : E.NOENT)),
+      path_symlink: () => E.NOTSUP, path_link: () => E.NOTSUP,
+    };
+  }
+}
+
 
 const compile = async (source) => {
   if (source instanceof WebAssembly.Module) return source;
@@ -371,7 +826,10 @@ const compile = async (source) => {
   return WebAssembly.compile(source);
 };
 
-const start = async (source, { stdout = (l) => console.log(l), stderr = (l) => console.error(l), fetch = (url, init) => globalThis.fetch(url, init) } = {}) => {
+const start = async (own, source, { stdout = (l) => console.log(l), stderr = (l) => console.error(l), fetch = (url, init) => globalThis.fetch(url, init), webSocket = (url, protocols) => {
+  if (typeof WebSocket === "undefined") throw refuse("this JavaScript has no WebSocket: pass load one, options.webSocket");
+  return new WebSocket(url, protocols);
+}, files: name = own } = {}) => {
   const module = await compile(source);
   let wasm, memory;
   const view = () => new DataView(memory.buffer);
@@ -397,7 +855,7 @@ const start = async (source, { stdout = (l) => console.log(l), stderr = (l) => c
     while (lines.length > 0) { const [to, l] = lines.shift(); to(l); }
   };
 
-  const SUCCESS = 0, BADF = 8, NOSYS = 52;
+  const { SUCCESS, BADF, NOSYS } = E;
   const wasi = {
     fd_write(fd, iovs, n, written) {
       const to = streams[fd - 1];
@@ -432,13 +890,25 @@ const start = async (source, { stdout = (l) => console.log(l), stderr = (l) => c
       view().setUint8(at, 2);   // a character device
       return SUCCESS;
     },
-    fd_prestat_get: () => BADF,
     fd_close: () => SUCCESS,
     sched_yield: () => SUCCESS,
     proc_exit(code) { throw new Error(`the program exited with status ${code}`); },
   };
+  const files = new Files(name), kept = files.wasi(() => memory.buffer);
+  for (const [f, there] of Object.entries(kept)) {
+    const here = wasi[f];
+    wasi[f] = f.startsWith("fd_") ? (fd, ...more) => (fd > 2 ? there(fd, ...more) : here ? here(fd, ...more) : BADF) : there;
+  }
+
+  // the connections, and the calls of functions JavaScript passed, by the
+  // number the program knows them by
   const conns = new Map();
   let opened = 0;
+  const ready = (id) => {
+    if (dead || !conns.has(id)) return false;
+    try { under(() => wasm.limen_ready(id)); } catch { return false; }
+    return true;
+  };
   const conn = (id, f) => {
     const c = conns.get(id);
     try { return f(c); } catch (e) { c.error = e; return -2; }
@@ -446,14 +916,10 @@ const start = async (source, { stdout = (l) => console.log(l), stderr = (l) => c
   const net = {
     open(at, len, tls) {
       const id = ++opened;
-      conns.set(id, new Connection(decoder.decode(new Uint8Array(memory.buffer, at, len)), tls !== 0, fetch, () => {
-        if (dead || !conns.has(id)) return;
-        try { under(() => wasm.limen_ready(id)); } catch { return; }
-        pump();
-      }));
+      conns.set(id, new Connection(decoder.decode(new Uint8Array(memory.buffer, at, len)), tls !== 0, { fetch, webSocket }, () => { if (ready(id)) pump(); }));
       return id;
     },
-    write: (id, at, len) => conn(id, (c) => { c.write(new Uint8Array(memory.buffer, at, len)); return len; }),
+    write: (id, at, len) => conn(id, (c) => (c.write(new Uint8Array(memory.buffer, at, len)) ? len : -1)),
     read: (id, at, len) => conn(id, (c) => {
       const b = c.read(len);
       if (b === null) return -1;
@@ -462,6 +928,38 @@ const start = async (source, { stdout = (l) => console.log(l), stderr = (l) => c
     }),
     error: (id, at, len) => encoder.encodeInto(conns.get(id).error.message, new Uint8Array(memory.buffer, at, len)).written,
     close(id) { conns.get(id)?.close(); conns.delete(id); },
+    call(f, at, len) {
+      const id = ++opened, ask = { id, of: passed.get(f), sent: new Uint8Array(memory.buffer, at, len).slice(), got: null, error: null, close() {} };
+      conns.set(id, ask);
+      asks.push(ask);
+      return id;
+    },
+    answer(id) { const a = conns.get(id); return a.error ? -2 : a.got ? a.got.length : -1; },
+    take(id, at) { const { got } = conns.get(id); new Uint8Array(memory.buffer, at, got.length).set(got); },
+  };
+
+  // The functions JavaScript passed, while the calls they were passed to
+  // last, and what the program asked them. They are called when the program
+  // is not running, so they may call it.
+  const passed = new Map(), asks = [];
+  const reply = (ask) => {
+    const { f, params, returns, call, name } = ask.of;
+    const fail = (e) => { ask.error = e instanceof Error ? e : new Error(String(e)); call.threw = [ask.error.message, e]; };
+    const got = (v) => {
+      const out = new Out();
+      try {
+        returns.write(out, v);
+        ask.got = out.whole();
+      } catch (e) { fail(e instanceof Mismatch ? new (e.range ? RangeError : TypeError)(`${name}'s result${e.path} should be ${e.want}, not ${shown(e.got)}`) : e); }
+    };
+    if (!conns.has(ask.id)) return;   // the task that asked was cancelled
+    try {
+      const from = new In(ask.sent), r = f(...params.map((t) => t.read(from)));
+      if (typeof r?.then !== "function") got(r);
+      else if (call.now) fail(new TypeError(`${name} returned a promise: only a function that takes a capability waits for one`));
+      else { Promise.resolve(r).then(got, fail).then(() => { if (ready(ask.id)) pump(); }); return; }
+    } catch (e) { fail(e); }
+    ready(ask.id);
   };
   const given = { wasi_snapshot_preview1: wasi, limen: net };
   const imports = {};
@@ -485,6 +983,8 @@ const start = async (source, { stdout = (l) => console.log(l), stderr = (l) => c
       calls.clear();
       for (const c of conns.values()) c.close();
       conns.clear();
+      passed.clear();
+      asks.length = 0;
       setTimeout(say, 0);
       throw err;
     }
@@ -492,13 +992,16 @@ const start = async (source, { stdout = (l) => console.log(l), stderr = (l) => c
 
   const state = (x) => view().getInt32(x, true);
   // the result of call x, which is over
-  const finish = (x, name, returns) => {
+  const finish = (x, call) => {
+    const { name, returns } = call;
+    for (const id of call.passed) passed.delete(id);
     const v = view(), how = v.getInt32(x, true), at = v.getUint32(x + 4, true), len = v.getInt32(x + 8, true);
     const out = new Uint8Array(memory.buffer, at, len).slice();
     under(() => wasm.limen_end(x));
     if (how === 2) {
       const nul = out.indexOf(0);
-      throw new LimenPanic(decoder.decode(out.subarray(0, nul)), decoder.decode(out.subarray(nul + 1)));
+      const said = decoder.decode(out.subarray(0, nul));
+      throw new LimenPanic(said, decoder.decode(out.subarray(nul + 1)), call.threw?.[0].startsWith(said) ? { cause: call.threw[1] } : undefined);
     }
     try {
       return returns.read(new In(out));
@@ -506,25 +1009,32 @@ const start = async (source, { stdout = (l) => console.log(l), stderr = (l) => c
       throw e instanceof Mismatch ? new RangeError(`${name}: its result${e.path} is ${shown(e.got)}, not ${e.want}`) : e;
     }
   };
-  const begin = (i, name, params, args) => {
+  // a call's arguments as the program reads them
+  const encode = (name, params, args) => {
     const out = new Out();
     params.forEach(([p, t, ...given], k) => {
       const v = args[k] === undefined && given.length > 0 ? given[0] : args[k];
       const cap = capabilities.get(t);
       try {
-        if (cap === undefined) t.write(out, v);
+        if (cap === undefined) {
+          t.write(out, v);
+          for (const f of out.functions) f[1].name ??= `${name}: ${p}`;
+        }
         else if (v !== t) throw new Mismatch(`the program's root.${cap}`, v);
       } catch (e) {
         if (!(e instanceof Mismatch)) throw e;
         throw new (e.range ? RangeError : TypeError)(`${name}: ${p}${e.path} should be ${e.want}, not ${shown(e.got)}`);
       }
     });
-    return under(() => {
-      const at = wasm.limen_alloc(out.at || 1) >>> 0;
-      new Uint8Array(memory.buffer, at, out.at).set(out.bytes.subarray(0, out.at));
-      return wasm.limen_call(i, at, out.at) >>> 0;
-    });
+    return out;
   };
+  const begin = (i, out, call) => under(() => {
+    const at = wasm.limen_alloc(out.at || 1) >>> 0;
+    new Uint8Array(memory.buffer, at, out.at).set(out.whole());
+    for (const [id, f] of out.functions) { passed.set(id, f); f.call = call; }
+    call.passed = out.functions.map(([id]) => id);
+    return wasm.limen_call(i, at, out.at) >>> 0;
+  });
   const blocked = () => new LimenPanic("all tasks are blocked (deadlock)");
 
   // the calls under way that return promises, by address
@@ -534,7 +1044,7 @@ const start = async (source, { stdout = (l) => console.log(l), stderr = (l) => c
     for (const [x, c] of calls) {
       if (state(x) === 0) continue;
       calls.delete(x);
-      try { c.resolve(finish(x, c.name, c.returns)); } catch (e) { c.reject(e); }
+      try { c.resolve(finish(x, c)); } catch (e) { c.reject(e); }
     }
   };
   // runs the program's tasks for a while, and again when one can go on
@@ -542,8 +1052,16 @@ const start = async (source, { stdout = (l) => console.log(l), stderr = (l) => c
     clearTimeout(timer);
     timer = null;
     let wait;
-    try { wait = under(() => wasm.limen_run(0, 10)); } catch { return; }
-    settle();
+    for (const until = performance.now() + 10; ;) {
+      try { wait = under(() => wasm.limen_run(0, 10)); } catch { return; }
+      settle();
+      if (asks.length === 0) break;
+      say();
+      while (asks.length > 0) reply(asks.shift());
+      if (dead) return;
+      if (performance.now() > until) { wait = 0; break; }
+    }
+    if (files.changed) files.save().catch(() => {});   // the call that wrote says so
     if (calls.size > 0) {
       if (wait >= 0) timer = setTimeout(pump, Math.min(Math.ceil(wait), 0x7fffffff));
       else if (wait === -1) {   // and not waiting for fetch, which calls again
@@ -561,22 +1079,34 @@ const start = async (source, { stdout = (l) => console.log(l), stderr = (l) => c
   return {
     // a function that takes no capability has nothing to wait for
     now: (i, name, params, returns) => (...args) => {
-      const x = begin(i, name, params, args);
+      const call = { name, returns, now: true };
+      const x = begin(i, encode(name, params, args), call);
       try {
-        under(() => wasm.limen_run(x, 0));
-        if (state(x) === 0) throw blocked();
-        return finish(x, name, returns);
+        for (;;) {
+          under(() => wasm.limen_run(x, 0));
+          if (state(x) !== 0) return finish(x, call);
+          const mine = asks.filter((a) => a.of.call === call);
+          if (mine.length === 0) throw blocked();
+          say();
+          for (const a of mine) { asks.splice(asks.indexOf(a), 1); reply(a); }
+        }
       } finally {
         if (calls.size > 0) { clearTimeout(timer); timer = setTimeout(pump, 0); }
         say();
       }
     },
     later: (i, name, params, returns) => async (...args) => {
-      const x = begin(i, name, params, args);
-      return new Promise((resolve, reject) => {
-        calls.set(x, { resolve, reject, name, returns });
+      const out = encode(name, params, args), call = { name, returns };
+      const run = () => new Promise((resolve, reject) => {
+        Object.assign(call, { resolve, reject });
+        calls.set(begin(i, out, call), call);
         pump();
       });
+      if (!params.some(([, t]) => t === root.fs)) return run();
+      await files.enter();
+      try { return await run(); } finally {
+        try { await files.save(); } finally { files.leave(); }
+      }
     },
     live: () => wasm.limen_live(),
   };

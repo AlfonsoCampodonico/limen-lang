@@ -1,0 +1,69 @@
+// WebSockets from a library: `websocket` over the page's
+use time
+use websocket
+
+fn said(m: websocket.Message) -> Str {
+    match m {
+        Text(t) => if t.len() > 40 { "{t.len()} bytes" } else { t },
+        Binary(b) => "{b.len()} bytes of binary",
+        Close(code, reason) => "closed {code} {reason}",
+    }
+}
+
+// sends each of `texts`, then `n` bytes, and closes with `code`: what came back
+@export
+fn talk(net: Net, rand: Rand, clock: Clock, url: Str, texts: List[Str], n: Int, code: Int) -> Result[List[Str], Str] {
+    match time.within(clock, 5000, || talked(net, rand, url, texts, n, code)) {
+        Ok(xs) => Ok(xs),
+        Err(e) => Err(e.message()),
+    }
+}
+
+fn talked(net: Net, rand: Rand, url: Str, texts: List[Str], n: Int, code: Int) -> Result[List[Str], IoError] {
+    let ws = websocket.connect(net, rand, url)?
+    ws.ping()?
+    for t in texts {
+        ws.send(t)?
+    }
+    ws.send_bytes(bytes_of(7, n))?
+    let none: List[Str] = []
+    websocket.fold_messages(ws, none, |acc, m| {
+        if acc.len() == texts.len() {
+            let _ = ws.close(code, "bye")
+        }
+        acc + [said(m)]
+    })
+}
+
+// each message as it comes, to a function of the page's
+@export
+fn listen(net: Net, rand: Rand, url: Str, hear: fn(Str)) -> Result[Int, Str] {
+    let r = match websocket.connect(net.only("127.0.0.1"), rand, url) {
+        Ok(ws) => websocket.fold_messages(ws, 0, |n, m| {
+            hear(said(m))
+            n + 1
+        }),
+        Err(e) => Err(e),
+    }
+    match r {
+        Ok(n) => Ok(n),
+        Err(e) => Err(e.message()),
+    }
+}
+
+// more than a page should hold at once
+@export
+fn flood(net: Net, rand: Rand, url: Str, times: Int) -> Result[(), Str] {
+    let go = || {
+        let ws = websocket.connect(net, rand, url)?
+        let part = bytes_of(1, 1 << 20)
+        for _ in 0..<times {
+            ws.send_bytes(part)?
+        }
+        ws.close()
+    }
+    match go() {
+        Ok(_) => Ok(()),
+        Err(e) => Err(e.message()),
+    }
+}

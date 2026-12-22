@@ -1,0 +1,99 @@
+// files a page keeps: a database, and files of the program's own
+use sql
+
+fn opened[T](fs: Fs, work: fn(sql.Db) -> Result[T, IoError]) -> Result[T, Str] {
+    let go = || {
+        let db = sql.open(fs, "notes.db")?
+        defer {
+            let _ = db.close()
+        }
+        db.exec(sql"CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, text TEXT)")?
+        work(db)
+    }
+    match go() {
+        Ok(x) => Ok(x),
+        Err(e) => Err(e.message()),
+    }
+}
+
+@export
+fn add(fs: Fs, texts: List[Str]) -> Result[Int, Str] {
+    opened(fs, |db| {
+        db.transaction(|| {
+            for t in texts {
+                db.exec(sql"INSERT INTO notes (text) VALUES ({t})")?
+            }
+            Ok(())
+        })?
+        Ok(db.query(sql"SELECT count(*) AS n FROM notes")?[0].int("n") ?? 0)
+    })
+}
+
+@export
+fn all(fs: Fs) -> Result[List[Str], Str] {
+    opened(fs, |db| Ok((db.query(sql"SELECT text FROM notes ORDER BY id")?).map(|r| r.text("text") ?? "")))
+}
+
+@export
+fn check(fs: Fs) -> Result[Str, Str] {
+    opened(fs, |db| Ok(db.query(sql"PRAGMA integrity_check")?[0].text("integrity_check") ?? ""))
+}
+
+// A transaction that waits in its middle, and then fails if it is told to.
+@export
+fn slowly(fs: Fs, clock: Clock, ms: Int, text: Str, wait: fn(Int) -> Bool) -> Result[(), Str] {
+    opened(fs, |db| db.transaction(|| {
+        for i in 0..<2000 {
+            db.exec(sql"INSERT INTO notes (text) VALUES ({text})")?
+        }
+        clock.sleep(ms)
+        if wait(ms) { Ok(()) } else { Err(Failed("changed its mind")) }
+    }))
+}
+
+// what the program does with files of its own
+@export
+fn files(fs: Fs) -> List[Str] {
+    let mut out: List[Str] = []
+    let note = |what: Str, r: Result[Str, IoError]| match r {
+        Ok(s) => "{what}: {s}",
+        Err(e) => "{what}: {e.message()}",
+    }
+    let done = |r: Result[(), IoError]| r.map(|_| "done")
+    out.push(note("make", done(fs.make_dir("d"))))
+    out.push(note("make again", done(fs.make_dir("d"))))
+    out.push(note("write", done(fs.write("d/a.txt", "hello"))))
+    out.push(note("append", done(fs.append("d/a.txt", ", files"))))
+    out.push(note("read", fs.read("d/a.txt")))
+    out.push(note("part", fs.read_at("d/a.txt", 7, 3).map(|b| b.to_str())))
+    out.push(note("copy", done(fs.copy("d/a.txt", "b.txt"))))
+    out.push(note("rename", done(fs.rename("d", "e"))))
+    out.push(note("moved", fs.read("e/a.txt")))
+    out.push(note("gone", fs.read("d/a.txt")))
+    out.push(note("shorter", done(fs.write("e/a.txt", "hi"))))
+    out.push(note("read", fs.read("e/a.txt")))
+    out.push(note("not empty", done(fs.remove("e"))))
+    out.push(note("a file is no directory", fs.read("b.txt/x")))
+    out.push(note("outside", fs.read("../b.txt")))
+    out.push(note("under", fs.under("e").read("a.txt")))
+    out.push(note("read only", done(fs.read_only().write("x", ""))))
+    out.push(note("info", fs.info("b.txt").map(|i| "{i.size} {i.is_file} {i.modified_ms > 1_700_000_000_000}")))
+    out.push(note("list", fs.list("").map(|xs| xs.join(" "))))
+    out
+}
+
+@export
+fn put(fs: Fs, name: Str, size: Int) -> Result[(), Str] {
+    match fs.write(name, bytes_of(65, size).to_str()) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(e.message()),
+    }
+}
+
+@export
+fn sizes(fs: Fs, names: List[Str]) -> List[Option[Int]] {
+    names.map(|n| match fs.read(n) {
+        Ok(s) => if s.bytes().all(|b| b == 65) { Some(s.len()) } else { None },
+        Err(_) => None,
+    })
+}
