@@ -3060,9 +3060,13 @@ fn answer(self: Endpoint, stop: Option[Chan[()]], cut: Chan[()], stop_ms: Int, f
                 select {
                     _d = done.recv() => (),
                     self.clock.after(stop_ms) => {
-                        // say so to each client before its task is cancelled
+                        // say so to each client, again if it did not hear,
+                        // before what is left is cancelled
                         ending.close()
-                        self.clock.sleep(50)
+                        select {
+                            _d = done.recv() => (),
+                            self.clock.after(1000) => (),
+                        }
                         cut.close()
                     },
                 }
