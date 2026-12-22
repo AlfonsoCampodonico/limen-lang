@@ -245,6 +245,9 @@ pub struct Program {
     pub main_ret: types.Ty,
     pub tests: List[Test],
     pub benches: List[Test],
+    // the functions a WebAssembly library exports (`@export`), in order
+    // (selfhost/exports.lmn); empty for a program that has a `main`
+    pub exports: List[Str],
     // the checker's substitution, for the authority the program's structs
     // and enums hold (types.with_authority)
     pub types: types.Subst,

@@ -1,0 +1,10 @@
+pub struct Secret {
+    n: Int,
+}
+
+pub struct Shown {
+    pub n: Int,
+}
+
+@export
+pub fn same() {}

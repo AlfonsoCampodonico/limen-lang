@@ -1110,6 +1110,13 @@ static void w_fs_missing(WFsErr *e, int how, const char *rel, size_t len) {
   else snprintf(e->msg, sizeof e->msg, "fs: `%.*s` does not exist", (int)len, rel);
 }
 static void w_fs_outside(WFsErr *e) { e->kind = 1; snprintf(e->msg, sizeof e->msg, "fs: path resolves outside the granted directory"); }
+/* Whether reading a link failed since it leads out: a WebAssembly host may
+   refuse to show an absolute target, which is a path on the host. */
+#ifdef LIMEN_WASM
+static int w_fs_link_out(void) { return errno == EPERM || errno == ENOTCAPABLE; }
+#else
+static int w_fs_link_out(void) { return 0; }
+#endif
 
 /* Walk `rel` (len bytes) from the root; see above. 0, or -1 with e set. */
 static int w_fs_at(const char *top, const char *root, const char *rel, size_t len, int how, WFsAt *at, WFsErr *e) {
@@ -1185,6 +1192,7 @@ static int w_fs_at(const char *top, const char *root, const char *rel, size_t le
       continue;
     }
     ssize_t ln = -1;
+    errno = 0;
     if (!last) {
       int nfd = openat(fds[depth], name, W_FS_DIRFLAGS | O_NOFOLLOW);
       if (nfd >= 0) {
@@ -1203,6 +1211,7 @@ static int w_fs_at(const char *top, const char *root, const char *rel, size_t le
         continue;
       }
       ln = readlinkat(fds[depth], name, link, PATH_MAX);
+      if (ln < 0 && w_fs_link_out()) { w_fs_outside(e); break; }
       if (ln < 0) { w_fs_missing(e, how, rel, len); break; }
     } else {
       if (how & W_FS_EXIST) {
@@ -1210,6 +1219,7 @@ static int w_fs_at(const char *top, const char *root, const char *rel, size_t le
         if (fstatat(fds[depth], name, &st, AT_SYMLINK_NOFOLLOW) != 0) { w_fs_missing(e, 0, rel, len); break; }
         if (S_ISLNK(st.st_mode) && (how & W_FS_FOLLOW)) {
           ln = readlinkat(fds[depth], name, link, PATH_MAX);
+          if (ln < 0 && w_fs_link_out()) { w_fs_outside(e); break; }
           if (ln < 0) {
             /* it stopped being a link just now: look again */
             if (++links > W_FS_MAX_LINKS) { w_fs_missing(e, how, rel, len); break; }
@@ -1218,6 +1228,7 @@ static int w_fs_at(const char *top, const char *root, const char *rel, size_t le
           }
         }
       } else if (how & W_FS_FOLLOW) ln = readlinkat(fds[depth], name, link, PATH_MAX);
+      if (ln < 0 && w_fs_link_out()) { w_fs_outside(e); break; }
       if (ln < 0) { at->name = w_sb_strndup(name, n); ok = 1; break; }
     }
     /* a link: walk its target, then what was left */

@@ -18,6 +18,11 @@ fn page() -> Int {
     16384
 }
 
+@os("wasi")
+fn page() -> Int {
+    65536
+}
+
 @os("linux")
 struct Epoll {
     fd: Int,
@@ -31,6 +36,7 @@ fn describe() -> Str {
     match platform.os {
         Linux => only_linux(),
         MacOS => only_mac(),
+        Wasi => "wasm code",
     }
 }
 
@@ -40,12 +46,13 @@ fn main(root: Root) {
     if platform.os == Linux {
         let e = Epoll { fd: 3 }
         root.stdout.print("{e.wait()}")
-    } else {
+    } else if platform.os == MacOS {
         root.stdout.print(only_mac())
     }
     let arch = match platform.arch {
         X86_64 => "x86_64",
         Arm64 => "arm64",
+        Wasm32 => "wasm32",
     }
     root.stdout.print(arch)
 }

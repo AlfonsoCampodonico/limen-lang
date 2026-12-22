@@ -1,0 +1,11 @@
+// a command: tasks, a file, and its arguments
+fn main(root: Root) -> Result[(), dyn Error] {
+    let words = group g {
+        for a in root.args() {
+            g.go(|| "{a}!")
+        }
+    }
+    root.fs.write("note.txt", words.join(" "))?
+    root.stdout.print(root.fs.read("note.txt")?)
+    Ok(())
+}

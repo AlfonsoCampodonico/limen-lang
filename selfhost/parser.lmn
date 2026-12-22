@@ -1659,16 +1659,16 @@ fn attr_usage(name: Str) -> Str {
         "`@key` takes one string: `@key(\"name\")`"
     } else if name == "field" {
         "`@field` takes an integer, and may say how protobuf writes a number: `@field(1)`, `@field(1, sint)`"
-    } else if is_convert(name) || name == "const" {
+    } else if is_convert(name) || name == "export" || name == "const" {
         "`@{name}` takes no arguments"
     } else if name == "derive" {
         "`@derive` takes the names of what the compiler writes for the type: `@derive(eq, show)`"
     } else if name == "tag" {
         "`@tag` takes one or more strings, a library's own words for the field: `@tag(\"table.skip\")`"
     } else if name == "os" {
-        "`@os` takes one or more systems, of `\"linux\"` and `\"macos\"`: `@os(\"linux\")`"
+        "`@os` takes one or more systems, of `\"linux\"`, `\"macos\"` and `\"wasi\"`: `@os(\"linux\")`"
     } else if name == "arch" {
-        "`@arch` takes one or more processors, of `\"x86_64\"` and `\"arm64\"`: `@arch(\"arm64\")`"
+        "`@arch` takes one or more processors, of `\"x86_64\"`, `\"arm64\"` and `\"wasm32\"`: `@arch(\"arm64\")`"
     } else {
         "`@deprecated` takes one string: `@deprecated(\"message\")`"
     }
@@ -1922,12 +1922,12 @@ fn parse_attrs(p: Parser, given: Option[List[Attr]] = None) -> Parsed[List[Attr]
                 return Err(error("E0003", p.span_of(at), "an attribute is `@` and its name, as in `@deprecated(\"message\")`"))
             },
         }
-        let known = ["deprecated", "key", "field", "tag", "encode", "decode", "derive", "os", "arch", "const"]
+        let known = ["deprecated", "key", "field", "tag", "encode", "decode", "derive", "os", "arch", "export", "const"]
         if !known.contains(name) {
             let near = known.filter(|k| edit_distance(name, k) <= 2)
             let e = error("E0125", both, "unknown attribute `@{name}`")
             let e = if near.is_empty() { e } else { e.note("did you mean `{near[0]}`?") }
-            return Err(e.note("the attributes are `@deprecated(\"message\")`, `@key(\"name\")`, `@field(n)`, `@tag(\"word\")`, `@encode`, `@decode`, `@derive(...)`, `@const`, `@os(\"linux\")` and `@arch(\"arm64\")`"))
+            return Err(e.note("the attributes are `@deprecated(\"message\")`, `@key(\"name\")`, `@field(n)`, `@tag(\"word\")`, `@encode`, `@decode`, `@derive(...)`, `@const`, `@os(\"linux\")`, `@arch(\"arm64\")` and `@export`"))
         }
         let q = q.skip()
         let (args, hi, q) = if q.is_sym("(") && !q.nl() {
@@ -1937,7 +1937,7 @@ fn parse_attrs(p: Parser, given: Option[List[Attr]] = None) -> Parsed[List[Attr]
             ([], nt.hi, q)
         }
         let a = Attr { name, span: { p.span_of(at) with hi }, args }
-        if is_convert(name) || name == "const" {
+        if is_convert(name) || name == "export" || name == "const" {
             if !args.is_empty() {
                 return Err(error("E0128", a.span, attr_usage(name)))
             }
@@ -1985,6 +1985,7 @@ struct Applied {
     deprecated: Option[(Str, ast.Span)],
     key: Option[(Str, ast.Span, ast.Span)],
     convert: Option[(Str, ast.Span)],
+    export: Option[ast.Span],
 }
 
 // `@encode` or `@decode` `a` on `place`: a plain function, one of them.
@@ -2005,12 +2006,28 @@ fn convert_attr(place: Place, conv: Option[(Str, ast.Span)], a: Attr) -> Result[
     }
 }
 
+// `@export` `a` on `place`: a plain function.
+fn export_attr(place: Place, a: Attr) -> Result[Option[ast.Span], ParseError] {
+    let here = "`@export` goes on a function"
+    match place {
+        AtFn => Ok(Some(a.span)),
+        AtFnMethod => Err(error("E0126", a.span, here + ", not a method").note("export a plain function that calls it")),
+        AtForeignFn => Err(error("E0126", a.span, here + ", not a foreign one").note("export a function that calls it")),
+        AtTest => Err(error("E0126", a.span, here).note("a test or bench is never called")),
+        _ => Err(error("E0126", a.span, here)),
+    }
+}
+
 fn apply_attrs(p: Parser, place: Place, attrs: List[Attr]) -> Result[Applied, ParseError] {
     let not_here = "`@deprecated` goes on a function, a type, a field or a variant"
-    let mut out = Applied { deprecated: None, key: None, convert: None }
+    let mut out = Applied { deprecated: None, key: None, convert: None, export: None }
     for a in attrs {
         if is_convert(a.name) {
             out = { out with convert: convert_attr(place, out.convert, a)? }
+            continue
+        }
+        if a.name == "export" {
+            out = { out with export: export_attr(place, a)? }
             continue
         }
         if a.name == "os" || a.name == "arch" {
@@ -2144,7 +2161,7 @@ fn attach(p: Parser, attrs: List[Attr], item: ast.Item) -> Result[ast.Item, Pars
                 AtFn
             }
             let a = apply_attrs(p, place, attrs)?
-            Ok(IFn({ d with deprecated: a.deprecated, convert: a.convert, konst: attrs.find(|x| x.name == "const").map(|x| x.span), plat: plat_of(p, attrs)? }))
+            Ok(IFn({ d with deprecated: a.deprecated, convert: a.convert, export: a.export, konst: attrs.find(|x| x.name == "const").map(|x| x.span), plat: plat_of(p, attrs)? }))
         },
         IStruct(s) => {
             match attrs.find(|a| a.name == "derive") {
@@ -2318,6 +2335,7 @@ fn parse_test(p: Parser, kind: Str, number: Int) -> Parsed[ast.FnDecl] {
         deprecated: None,
         plat: None,
         convert: None,
+        export: None,
         konst: None,
     }
     Ok((d, p))
@@ -2466,6 +2484,7 @@ fn parse_fn(p: Parser) -> Parsed[ast.Item] {
         deprecated: None,
         plat: None,
         convert: None,
+        export: None,
         konst: None,
     }
     Ok((IFn(d), p))
@@ -2828,6 +2847,7 @@ fn foreign_fn(p: Parser, lib: Str, public: Bool, blocking: Bool) -> Parsed[ast.I
         deprecated: None,
         plat: None,
         convert: None,
+        export: None,
         konst: None,
     }
     Ok((IFn(d), p))

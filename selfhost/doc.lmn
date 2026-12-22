@@ -217,6 +217,10 @@ fn fn_attrs(text: Str, d: ast.FnDecl) -> Str {
         Some((_, sp)) => spans.push(sp),
         None => {},
     }
+    match d.export {
+        Some(sp) => spans.push(sp),
+        None => {},
+    }
     match d.konst {
         Some(sp) => spans.push(sp),
         None => {},

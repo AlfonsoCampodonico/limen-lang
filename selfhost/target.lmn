@@ -13,6 +13,10 @@
 // one file runs in any image, an empty one too; `-gnu` after the name links
 // the machine's glibc instead.
 //
+// `wasi-wasm32` is WebAssembly with WASI's system interface (native.lmn,
+// build_wasm). LIMEN_TARGET_CC can name a clang with a WASI sysroot, such
+// as wasi-sdk's: "/opt/wasi-sdk/bin/clang --target=wasm32-wasip1".
+//
 // Libraries besides the C library (OpenSSL, those of `foreign` blocks) come
 // from $LIMEN_TARGET_LIBS/NAME/include and lib, NAME the target's.
 
@@ -32,7 +36,7 @@ pub struct Target {
 }
 
 pub fn names() -> List[Str] {
-    ["linux-arm64", "linux-x86_64", "linux-arm64-gnu", "linux-x86_64-gnu", "macos-arm64"]
+    ["linux-arm64", "linux-x86_64", "linux-arm64-gnu", "linux-x86_64-gnu", "macos-arm64", "wasi-wasm32"]
 }
 
 // The variables a target reads; a build's stamp includes them.
@@ -69,6 +73,9 @@ pub fn named(name: Str, exec: Exec, env: Env) -> Result[Target, Str] {
         },
         _ => {},
     }
+    if os == "wasi" {
+        return Ok({ t with cc: ["zig", "cc", "-target", "wasm32-wasi", "-fno-sanitize=undefined"] })
+    }
     if os == "macos" && uname(exec)[0] == "Darwin" {
         return Ok({ t with cc: ["cc", "-arch", arch] })
     }
@@ -84,6 +91,12 @@ pub fn named(name: Str, exec: Exec, env: Env) -> Result[Target, Str] {
     }
     // Zig turns UBSan on where there is no -O; overflow wraps in Limen's C
     Ok({ t with cc: ["zig", "cc", "-target", triple, "-fno-sanitize=undefined"], libs: more })
+}
+
+// Whether the target is WebAssembly: one process with one thread, no C
+// libraries, and output that is not a program of this machine's kind.
+pub fn is_wasm(self: Target) -> Bool {
+    self.os == "wasi"
 }
 
 // The words of `uname -sm` ("Linux x86_64", "Darwin arm64"); [""] when it

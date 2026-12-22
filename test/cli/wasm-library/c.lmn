@@ -1,0 +1,7 @@
+foreign "c" {
+    fn getppid() -> Int32
+}
+
+fn main(root: Root) {
+    root.stdout.print("{getppid(root.foreign)}")
+}

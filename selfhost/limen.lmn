@@ -36,6 +36,7 @@ use doc
 use eval
 use eval_value
 use explain
+use exports
 use fmt
 use gitdeps
 use ffi
@@ -978,6 +979,20 @@ fn default_output(file: Str) -> Str {
     }
 }
 
+// Where `m`'s build of `file` goes: `-o`, or the file's name without its
+// extension; a WebAssembly build's name ends with .wasm.
+fn output(file: Str, m: Mode) -> Str {
+    let exe = m.target ?? default_output(file)
+    if m.wasm() && !m.emit_c && !exe.ends_with(".wasm") { exe + ".wasm" } else { exe }
+}
+
+fn wasm(self: Mode) -> Bool {
+    match self.on {
+        Some(t) => t.is_wasm(),
+        None => false,
+    }
+}
+
 // How `build` builds. `--tests` builds the test binary, `--dev` a
 // development build, `--profile` one that counts where the time goes,
 // `--coverage` a development test binary whose statements say they ran.
@@ -1092,7 +1107,7 @@ fn built(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, need: St
     let (out, err, fs) = (cx.out, cx.err, cx.fs)
     let n = { native.setting(env, cx.place) with target: m.on }
     let builder = native.Builder { setting: n, exec, fs, dev: m.dev, fuzz: m.fuzz, runtime: sources.runtime(), header: sources.runtime_header(), tls_text: sources.tls(), ui_mac: sources.ui_mac(), ui_gtk: sources.ui_gtk(), tests: m.for_test }
-    let exe = m.target ?? default_output(file)
+    let exe = output(file, m)
     // an unchanged program's build is found by its stamp, without its C
     let slot = if stamped(m) { cx.stamps.slot(fs, "build", stamp_flags(m) + target.key(m.on, env), file) } else { cx.stamps.no_slot(fs, file) }
     match slot.read() {
@@ -1163,7 +1178,7 @@ fn on_platform(cx: Ctx, on: Option[target.Target], file: Str, git: gitdeps.Git, 
 // build, unless it writes C, profiles or measures coverage, or
 // LIMEN_UNITS=0.
 fn units_build(n: native.Setting, m: Mode) -> Bool {
-    m.dev && !m.emit_c && !m.profile && !m.coverage && n.var("LIMEN_UNITS") != "0"
+    m.dev && !m.wasm() && !m.emit_c && !m.profile && !m.coverage && n.var("LIMEN_UNITS") != "0"
 }
 
 // What `built_front` says when a unit whose bodies were not checked has
@@ -1177,7 +1192,7 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, ne
     let (out, err, fs) = (cx.out, cx.err, cx.fs)
     let n = { native.setting(env, cx.place) with target: m.on }
     let builder = native.Builder { setting: n, exec, fs, dev: m.dev, fuzz: m.fuzz, runtime: sources.runtime(), header: sources.runtime_header(), tls_text: sources.tls(), ui_mac: sources.ui_mac(), ui_gtk: sources.ui_gtk(), tests: m.for_test }
-    let exe = m.target ?? default_output(file)
+    let exe = output(file, m)
     if !f.errors.is_empty() {
         if m.json {
             let said = diag.list_to_json(f.errors, f.files) + "\n"
@@ -1209,9 +1224,17 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, ne
         slot.write(f.loaded, stamp.ended("no tests\n", warned(f), 0))
         return Err(0)
     }
-    if !m.tests && !has(|d| d.name == "main") {
-        err.print("error: no `main` function")
-        slot.write(f.loaded, stamp.ended("", warned(f) + "error: no `main` function\n", 1))
+    // a WebAssembly build of a program with `@export` functions is a
+    // library, with no `main`
+    let exported = match f.checked {
+        Some(c) if !m.tests => exports.exported(f.loaded.items, c.cx.outside),
+        _ => [],
+    }
+    let library = m.wasm() && !exported.is_empty()
+    if !m.tests && !library && !has(|d| d.name == "main") {
+        let said = "error: no `main` function" + (if exported.is_empty() { "" } else { ": its `@export` functions are for JavaScript, `limen build --target wasi-wasm32`" })
+        err.print(said)
+        slot.write(f.loaded, stamp.ended("", warned(f) + said + "\n", 1))
         return Err(1)
     }
     let c = match f.checked {
@@ -1333,7 +1356,7 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, ne
         }
     }
     // a development build marks Limen lines in its C
-    let c_text = c_source(c, f.files, sources.runtime(), m.tests, m.dev, m.profile, m.coverage, cx.tm)
+    let c_text = c_source(c, f.files, sources.runtime(), m.tests, m.dev, m.profile, m.coverage, cx.tm, m.wasm(), if library { exported.map(|d| d.name) } else { [] })
     if m.emit_c {
         return match fs.write(cx.place.locate(exe + ".c"), c_text) {
             Ok(_) => Err(0),
@@ -1344,6 +1367,31 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, ne
         }
     }
     let t0 = phases.now(cx.tm)
+    if m.wasm() {
+        let made = builder.build_wasm(c_text, exe, library)
+        let _ = phases.mark(cx.tm, "cc", t0)
+        match made {
+            Ok(_) => {},
+            Err(msg) => {
+                cc_failed(err, msg)
+                return Err(1)
+            },
+        }
+        if library {
+            let name = exe.slice(exe.last_index_of("/").map(|i| i + 1) ?? 0, exe.len())
+            let base = exe.slice(0, exe.len() - 5)
+            for (path, text) in [(base + ".js", exports.javascript(c.cx, c.state, exported, sources.wasm_js(), name)), (base + ".d.ts", exports.typescript(c.cx, c.state, exported, name))] {
+                match fs.write(cx.place.locate(path), text) {
+                    Ok(_) => {},
+                    Err(e) => {
+                        err.print("limen: cannot write {path}: {e}")
+                        return Err(2)
+                    },
+                }
+            }
+        }
+        return Ok(Built { path: exe, listed, items: f.loaded.items, files: f.files })
+    }
     let made = if m.for_run {
         builder.run_kept(c_text, ffi.libs(c.items), exe, "{rand.int(0, 1 << 30)}-{rand.int(0, 1 << 30)}")
     } else {
@@ -1384,7 +1432,7 @@ fn leave[T](exec: Exec, held: T) {
 // `--coverage` needs the program for its report; and a development build
 // at `-o` is compiled every time, to keep its debug information.
 fn stamped(m: Mode) -> Bool {
-    !m.emit_c && !m.coverage && (!m.dev || m.for_run)
+    !m.wasm() && !m.emit_c && !m.coverage && (!m.dev || m.for_run)
 }
 
 // The flags of `m` that decide what a build says and makes, for its
@@ -1874,13 +1922,13 @@ fn eval_cmd(cx: Ctx, root: Root, file: Str, args: List[Str]) -> Int {
 // The program's C, as Native.c_source makes it: lowered (as the test
 // binary, with `tests`), repeated pure calls reused, ownership placed,
 // then C generation.
-fn c_source(c: typecheck.Checked, files: List[diag.Source], runtime: Str, tests: Bool, dev: Bool, profile: Bool, coverage: Bool, tm: Option[phases.Timer]) -> Str {
+fn c_source(c: typecheck.Checked, files: List[diag.Source], runtime: Str, tests: Bool, dev: Bool, profile: Bool, coverage: Bool, tm: Option[phases.Timer], wasm: Bool, exports: List[Str]) -> Str {
     let t0 = phases.now(tm)
-    let (prog, ro) = lower.lower_program(c.prelude, c.items, c.cx, c.state, tests, dev, profile)
+    let (prog, ro) = lower.lower_program(c.prelude, c.items, c.cx, c.state, tests, dev, profile, exports)
     let t0 = phases.mark(tm, "lower", t0)
     let prog = own.program(pure.cse(prog))
     let t0 = phases.mark(tm, "passes", t0)
-    let text = cgen.program(ro, files, prog, runtime, coverage)
+    let text = cgen.program(ro, files, prog, runtime, coverage, wasm)
     let _ = phases.mark(tm, "cgen", t0)
     text
 }

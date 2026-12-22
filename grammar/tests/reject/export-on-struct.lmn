@@ -1,0 +1,2 @@
+@export
+struct S { n: Int }

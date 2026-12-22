@@ -1,0 +1,138 @@
+// What crosses to JavaScript and back, with `limen build --target
+// wasi-wasm32`; use.mjs calls it all.
+use parts
+
+// An item for sale.
+struct Item {
+    name: Str,
+    // In dollars.
+    price: Float @key("unit-price"),
+    tags: List[Str],
+}
+
+enum Color { Red, Green }
+
+enum Shape {
+    // Its radius.
+    Circle(Float),
+    Rect(Float, Float),
+    Empty,
+}
+
+struct Tree { value: Int, kids: List[Tree] }
+
+struct Page[T] { items: List[T], next: Option[Int] }
+
+type Port = Int where 1..=65535
+
+// What the items cost together.
+//
+// `code` halves it.
+@export
+fn total(items: List[Item], code: Str = "") -> Result[Float, Str] {
+    let sum = items.fold(0.0, |a, i| a + i.price)
+    match code {
+        "" => Ok(sum),
+        "half" => Ok(sum / 2.0),
+        _ => Err("no code " + code),
+    }
+}
+
+@export
+fn shapes(s: Shape, c: Color, t: Tree) -> (Shape, Color, Tree) {
+    (s, c, t)
+}
+
+@export
+fn pages(p: Page[Item], q: Page[parts.Item]) -> (Page[Item], Page[parts.Item]) {
+    (p, q)
+}
+
+@export
+fn numbers(a: Int8, b: UInt64, c: Float32, d: Bytes, e: Array[Int16, 3], f: Map[Int, List[Bool]], g: Option[Str]) -> (Int8, UInt64, Float32, Bytes, Array[Int16, 3], Map[Int, List[Bool]], Option[Str]) {
+    (a, b, c, d, e, f, g)
+}
+
+@export
+fn add(a: Int, b: Int) -> Int {
+    a + b
+}
+
+@export
+fn port(n: Int) -> Result[Port, dyn Error] {
+    if n < 0 {
+        return Err(Denied("less than none"))
+    }
+    Ok(Port.from(n)?)
+}
+
+@export
+fn at(xs: List[Int], i: Int) -> Int {
+    xs[i]
+}
+
+fn count(n: Int) -> Tree {
+    Tree { value: n, kids: if n == 0 { [] } else { [count(n - 1)] } }
+}
+
+@export
+fn nest(n: Int) -> Int {
+    count(n).value
+}
+
+// Prints from `new` down to 1.
+@export
+fn countdown(clock: Clock, out: Stdout, new: Int) {
+    for i in 0..<new {
+        out.print("{new - i}")
+        clock.sleep(1)
+    }
+    out.write("done")
+}
+
+@export
+fn first(clock: Clock, waits: List[Int]) -> List[Option[Int]] {
+    group g until clock.after(200) {
+        for w in waits {
+            g.go(|| {
+                clock.sleep(w)
+                w
+            })
+        }
+    }
+}
+
+// one per platform is one function
+@export
+@os("wasi")
+fn system() -> Str {
+    "wasi"
+}
+
+@export
+@os("linux", "macos")
+fn system() -> Str {
+    "not wasi"
+}
+
+// The compiler ran it, for the platform the program is built for.
+@const
+@export
+fn built() -> Map[Str, Str] {
+    let mut m: Map[Str, Str] = map()
+    m["os"] = match platform.os {
+        Linux => "linux",
+        MacOS => "macos",
+        Wasi => "wasi",
+    }
+    m["arch"] = match platform.arch {
+        X86_64 => "x86_64",
+        Arm64 => "arm64",
+        Wasm32 => "wasm32",
+    }
+    m
+}
+
+fn main(root: Root) {
+    root.stdout.print("not in a library")
+}

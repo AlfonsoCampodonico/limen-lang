@@ -859,6 +859,9 @@ fn mark_rhs(pos: Map[Str, List[Bool]], r: ir.Rhs) -> ir.Rhs {
 pub fn borrows(p: ir.Program) -> ir.Program {
     let mut owning: Map[Str, Bool] = map()
     owning[p.main] = true
+    for n in p.exports {
+        owning[n] = true
+    }
     for t in p.tests + p.benches {
         owning[t.cname] = true
     }

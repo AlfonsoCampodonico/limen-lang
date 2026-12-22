@@ -10,6 +10,11 @@ fn page() -> Int {
     16384
 }
 
+@os("wasi")
+fn page() -> Int {
+    65536
+}
+
 @os("linux")
 foreign "c" {
     fn epoll_create1(flags: Int32) -> Int32
@@ -33,21 +38,23 @@ fn os_name() -> Str {
     match platform.os {
         Linux => "linux",
         MacOS => "macos",
+        Wasi => "wasi",
     }
 }
 
 fn main(root: Root) {
-    let expected = if platform.os == Linux { 4096 } else { 16384 }
+    let expected = if platform.os == Linux { 4096 } else if platform.os == MacOS { 16384 } else { 65536 }
     root.stdout.print("{page() == expected}")
     if platform.os == Linux {
         root.stdout.print("{Linux1 { n: 1 }.n()}")
     } else {
         root.stdout.print("1")
     }
-    root.stdout.print("{os_name() == "linux" || os_name() == "macos"}")
+    root.stdout.print("{["linux", "macos", "wasi"].contains(os_name())}")
     let arch = match platform.arch {
         X86_64 => "x86_64",
         Arm64 => "arm64",
+        Wasm32 => "wasm32",
     }
     root.stdout.print("{arch.len() > 0}")
 }
