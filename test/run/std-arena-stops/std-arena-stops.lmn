@@ -1,0 +1,63 @@
+// An arena closes on every way out: a return, a panic, a deadline that
+// cancels its task. One that grew large and keeps a value gives the rest
+// back and is used again.
+use arena
+
+fn words(n: Int, k: Int) -> List[Str] {
+    let mut xs = []
+    for i in 0..<n {
+        xs.push("word {i} of {k}")
+    }
+    xs
+}
+
+fn early(n: Int) -> Int {
+    arena.run(|| {
+        for w in words(50, n) {
+            if w.len() > 10 {
+                return w.len()
+            }
+        }
+        0
+    })
+}
+
+fn outer(n: Int) -> Result[Int, Str] {
+    let v = arena.run(|| if n > 2 { Err("too many: {words(n, 1).join(",")}") } else { Ok(words(n, 1).len()) })?
+    Ok(v + 1)
+}
+
+fn main(root: Root) {
+    root.stdout.print("{early(3)} {outer(2)} {outer(3)}")
+    // a panic, two arenas deep, then more work
+    for i in 0..<3 {
+        let r = catch(|| arena.run(|| {
+            let xs = words(100, i)
+            arena.run(|| if xs.len() == 100 { panic("stopped at {xs[i]}") })
+            xs.len()
+        }))
+        root.stdout.print("{r}")
+    }
+    // tasks cancelled at a deadline, inside arenas
+    let done = group g until root.clock.after(1000) {
+        for i in 0..<20 {
+            g.go(|| arena.run(|| {
+                let xs = words(500, i)
+                if i % 2 == 1 {
+                    root.clock.sleep(60000)
+                }
+                xs[i]
+            }))
+        }
+    }
+    root.stdout.print("{done.count(|d| d.is_some())} {done[4]} {done[5]}")
+    // large ones, each leaving one value in the arena the next one takes
+    let mut kept = []
+    for i in 0..<8 {
+        kept.push(arena.run(|| {
+            let xs = words(60000, i)
+            xs[xs.len() / 2 + i]
+        }))
+    }
+    root.stdout.print("{kept.first()} {kept.last()} {words(3, 9)}")
+}

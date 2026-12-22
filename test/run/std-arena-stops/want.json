@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "std-arena-stops.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "11 Ok(3) Err(\"too many: word 0 of 1,word 1 of 1,word 2 of 1\")\nErr(\"stopped at word 0 of 0\")\nErr(\"stopped at word 1 of 1\")\nErr(\"stopped at word 2 of 2\")\n10 Some(\"word 4 of 4\") None\nSome(\"word 30000 of 0\") Some(\"word 30007 of 7\") [\"word 0 of 9\", \"word 1 of 9\", \"word 2 of 9\"]\n",
+  "stderr": "",
+  "exit": 0
+}

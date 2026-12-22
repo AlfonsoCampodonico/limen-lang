@@ -26,6 +26,43 @@
 #ifndef W_POOL_ON
 #define W_POOL_ON 1
 #endif
+/* Arenas (`arena.run`, and each request of an http server). While a task has
+   one open, its small blocks (those with a class, above) are cut in turn
+   from 64 KB chunks instead of coming from malloc, so what one request makes
+   lies together, and when nothing of it is left the chunks start again from
+   the beginning, whole. A block of class c has size_class -c.
+
+   Nothing has to stay inside. Values are counted and dropped as always; the
+   arena only decides where blocks come from. What is still alive when the
+   arena closes (its result, a value put in a Shared or sent to another task)
+   stays where it is, and the arena waits with its chunks, on a thread's list
+   of idle ones, for the next task that opens one. That one takes the free
+   blocks around the survivors first, so a small value kept from each request
+   costs its own size and not a chunk.
+
+   Only the task that has an arena open touches it. A block freed by anyone
+   else (another task, or this one after closing it) goes on `remote`, which
+   anyone pushes to and only the one with the arena open takes from, all at
+   once. Tasks started inside allocate as usual. */
+#if W_POOL_ON && !defined(LIMEN_WASM)
+#define W_ARENA_ON 1
+#else
+#define W_ARENA_ON 0
+#endif
+#define W_CHUNK_BYTES 65536
+#define W_CHUNK_KEEP 128   /* chunks (8 MB) an empty arena keeps for the next task... */
+#define W_CHUNK_IDLE 8     /* ...and one with a newer idle arena before it */
+#define W_ARENA_KEEP 8     /* idle arenas a thread keeps, if the others are empty */
+#define W_FREED (-1)       /* the kind of an arena's free block, for w_arena_sweep */
+typedef struct WChunk { struct WArena *arena; struct WChunk *next; char *end; int64_t pad; } WChunk;   /* aligned to its size; end: where its blocks end, once it is full */
+struct WArena {
+  struct WArena *next;       /* the task's outer arena; the next idle one */
+  WChunk *first, *cur;       /* cur: where blocks are cut from; the chunks after it are unused */
+  char *p, *e;               /* the rest of cur */
+  int64_t live, chunks, sweep_at;
+  WHdr *remote;
+  WHdr *pool[W_POOL_CLASSES + 1];
+};
 typedef struct { void (*kids)(void *); void *o; } WShareItem;
 typedef struct { WEqFn f; void *a, *b; int64_t i; } WEqItem;
 /* f == NULL: i bytes of text, on top of the text stack */
@@ -42,6 +79,8 @@ typedef struct WStacks {
   WHdr *pool[W_POOL_CLASSES + 1]; int32_t pool_n[W_POOL_CLASSES + 1];   /* freed blocks, see w_alloc_k */
   WHdr *rel_queue; int rel_busy;            /* w_release's */
   WWorker *self;                            /* w_self_tls, for w_alloc_k: one thread-local read, not two */
+  struct WArena *arena;                     /* the one the running task has open: set on every switch */
+  struct WArena *arenas; int64_t arenas_n;  /* idle ones */
   int64_t live, allocs;                     /* this thread's part of w_live and w_allocs */
   struct WStacks *prev, *next;              /* in w_stk_all */
 } WStacks;
@@ -73,8 +112,10 @@ static pthread_key_t w_stacks_key;
 static pthread_once_t w_stacks_once = PTHREAD_ONCE_INIT;
 /* w_stk still points at the block after this has freed it; nothing reads
    it then, since the thread is ending and runs no more Limen code */
+static void w_arenas_orphan(WStacks *s);
 static void w_stacks_free(void *p) {
   WStacks *s = (WStacks *)p;
+  w_arenas_orphan(s);
   pthread_mutex_lock(&w_stk_mu);
   w_live_ended += s->live; w_allocs_ended += s->allocs;
   if (s->prev) s->prev->next = s->next; else w_stk_all = s->next;
@@ -103,12 +144,167 @@ __attribute__((noinline)) static WStacks *w_stk_new(void) {
 }
 static inline WStacks *w_stk_get(void) { return __builtin_expect(w_stk != NULL, 1) ? w_stk : w_stk_new(); }
 static inline size_t w_pool_class(size_t size) { return W_POOL_ON && size <= W_POOL_CLASSES * 16 ? (size + 15) / 16 : 0; }
+#if W_ARENA_ON
+static inline struct WArena *w_arena_of(WHdr *h) { return ((WChunk *)((uintptr_t)h & ~(uintptr_t)(W_CHUNK_BYTES - 1)))->arena; }
+static inline void w_arena_put(struct WArena *a, WHdr *h) {
+  int32_t c = -h->size_class;
+  h->kind = W_FREED;
+  h->next = a->pool[c]; a->pool[c] = h;
+  a->live--;
+}
+static void w_arena_take_remote(struct WArena *a) {
+  if (!__atomic_load_n(&a->remote, __ATOMIC_RELAXED)) return;
+  for (WHdr *h = __atomic_exchange_n(&a->remote, NULL, __ATOMIC_ACQUIRE), *n; h; h = n) { n = h->next; w_arena_put(a, h); }
+}
+__attribute__((noinline)) static void w_arena_grow(struct WArena *a) {
+  if (a->cur) a->cur->end = a->p;
+  WChunk *k = a->cur ? a->cur->next : a->first;
+  if (!k) {
+    void *m;
+    if (posix_memalign(&m, W_CHUNK_BYTES, W_CHUNK_BYTES)) w_oom();
+    k = (WChunk *)m;
+    k->arena = a; k->next = NULL;
+    if (a->cur) a->cur->next = k; else a->first = k;
+    a->chunks++;
+  }
+  a->cur = k; a->p = (char *)(k + 1); a->e = (char *)k + W_CHUNK_BYTES;
+}
+static inline WHdr *w_arena_block(struct WArena *a, size_t c) {
+  WHdr *h = a->pool[c];
+  if (h) a->pool[c] = h->next;
+  else {
+    if ((size_t)(a->e - a->p) < c * 16) {
+      w_arena_take_remote(a);
+      if ((h = a->pool[c])) { a->pool[c] = h->next; a->live++; return h; }
+      w_arena_grow(a);
+    }
+    h = (WHdr *)a->p; a->p += c * 16;
+  }
+  a->live++;
+  return h;
+}
+static void w_arena_free(WStacks *s, WHdr *h) {
+  struct WArena *a = w_arena_of(h);
+  if (a == s->arena) { w_arena_put(a, h); return; }
+  WHdr *old = __atomic_load_n(&a->remote, __ATOMIC_RELAXED);
+  do h->next = old; while (!__atomic_compare_exchange_n(&a->remote, &old, h, 1, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+}
+/* Nothing in it is alive: start again, with `keep` chunks at most */
+static void w_arena_reset(struct WArena *a, int keep) {
+  if (a->cur) memset(a->pool, 0, sizeof a->pool);
+  a->cur = NULL; a->p = a->e = NULL; a->sweep_at = 0;
+  if (a->chunks <= keep) return;
+  WChunk *k = a->first;
+  for (int i = 1; i < keep; i++) k = k->next;
+  for (WChunk *d = k->next, *n; d; d = n) { n = d->next; free(d); }
+  k->next = NULL; a->chunks = keep;
+}
+static void w_arena_destroy(struct WArena *a) {
+  for (WChunk *k = a->first, *n; k; k = n) { n = k->next; free(k); }
+  free(a);
+}
+/* A large arena with a few survivors: give the chunks that hold none back.
+   Every block is in place, so walking the chunks finds them all. Costs a
+   look at each block, so not again until the arena has doubled. */
+static void w_arena_sweep(struct WArena *a, int over) {
+  if (a->chunks <= over || a->chunks < a->sweep_at) return;
+  if (!a->cur) return;
+  a->cur->end = a->p;
+  memset(a->pool, 0, sizeof a->pool);
+  WChunk **at = &a->first, *last = a->cur, *k = a->first, *kept = NULL;
+  int used = 1;
+  while (k) {
+    WChunk *n = k->next;
+    int live = 0;
+    if (used)
+      for (char *q = (char *)(k + 1); q < k->end && !live; q += (size_t)-((WHdr *)q)->size_class * 16) live = ((WHdr *)q)->kind != W_FREED;
+    if (live) {
+      for (char *q = (char *)(k + 1); q < k->end; q += (size_t)-((WHdr *)q)->size_class * 16) {
+        WHdr *h = (WHdr *)q;
+        if (h->kind == W_FREED) { h->next = a->pool[-h->size_class]; a->pool[-h->size_class] = h; }
+      }
+      *at = k; at = &k->next; kept = k;
+    } else { free(k); a->chunks--; }
+    if (k == last) used = 0;
+    k = n;
+  }
+  *at = NULL;
+  /* what is left of the last chunk kept is still free to cut from */
+  a->cur = kept;
+  a->p = kept ? kept->end : NULL; a->e = kept ? (char *)kept + W_CHUNK_BYTES : NULL;
+  a->sweep_at = a->chunks * 2;
+}
+/* The idle arenas of threads that ended, for any thread to take */
+static struct WArena *w_arena_orphans;
+static void w_arenas_orphan(WStacks *s) {
+  for (struct WArena *a = s->arenas, *n; a; a = n) {
+    n = a->next;
+    w_arena_take_remote(a);
+    if (!a->live) { w_arena_destroy(a); continue; }
+    pthread_mutex_lock(&w_stk_mu);
+    a->next = w_arena_orphans; __atomic_store_n(&w_arena_orphans, a, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&w_stk_mu);
+  }
+  s->arenas = NULL;
+}
+/* Open an arena for the running task, inside the one it may have open. */
+W_TLS_FN void w_arena_open(void) {
+  WStacks *s = w_stk_get();
+  WFiber *f = s->self->current;
+  struct WArena *a = s->arenas;
+  if (a) { s->arenas = a->next; s->arenas_n--; }
+  else if (__atomic_load_n(&w_arena_orphans, __ATOMIC_RELAXED)) {
+    pthread_mutex_lock(&w_stk_mu);
+    if ((a = w_arena_orphans)) __atomic_store_n(&w_arena_orphans, a->next, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&w_stk_mu);
+  }
+  if (!a) {
+    a = (struct WArena *)calloc(1, sizeof *a);
+    if (!a) w_oom();
+  }
+  w_arena_take_remote(a);
+  if (!a->live) w_arena_reset(a, W_CHUNK_KEEP); else w_arena_sweep(a, W_CHUNK_IDLE);
+  a->next = f->arena; f->arena = s->arena = a;
+  /* after many tasks at once: give an empty one back each time */
+  if (s->arenas_n > W_ARENA_KEEP) {
+    struct WArena **at = &s->arenas;
+    for (int i = 0; i < W_ARENA_KEEP && *at; i++) {
+      struct WArena *d = *at;
+      w_arena_take_remote(d);
+      if (!d->live) { *at = d->next; s->arenas_n--; w_arena_destroy(d); break; }
+      at = &d->next;
+    }
+  }
+}
+W_TLS_FN void w_arena_close(void) {
+  WStacks *s = w_stk_get();
+  WFiber *f = s->self->current;
+  struct WArena *a = f->arena;
+  f->arena = s->arena = a->next;
+  w_arena_take_remote(a);
+  if (!a->live) w_arena_reset(a, W_CHUNK_KEEP); else w_arena_sweep(a, W_CHUNK_KEEP);   /* a result still in use is often dropped before the next open: a small arena waits for it */
+  struct WArena *b = s->arenas;
+  if (b && b->chunks > W_CHUNK_IDLE) {
+    w_arena_take_remote(b);
+    if (!b->live) w_arena_reset(b, W_CHUNK_IDLE);
+  }
+  a->next = s->arenas; s->arenas = a; s->arenas_n++;
+}
+#else
+static void w_arenas_orphan(WStacks *s) { (void)s; }
+W_TLS_FN void w_arena_open(void) {}
+W_TLS_FN void w_arena_close(void) {}
+#endif
 /* Never inlined, like everything that reads the thread's variables. */
 W_TLS_FN void *w_alloc_k(size_t n, int kind) {
   if (n > SIZE_MAX - sizeof(WHdr)) w_oom();
   size_t size = sizeof(WHdr) + (n ? n : 1), c = w_pool_class(size);
   WStacks *s = w_stk_get();
   WHdr *h;
+#if W_ARENA_ON
+  if (c && s->arena) { h = w_arena_block(s->arena, c); c = -c; }
+  else
+#endif
   if (c && (h = s->pool[c])) { s->pool[c] = h->next; s->pool_n[c]--; }
   else {
     h = (WHdr *)malloc(c ? c * 16 : size);
@@ -129,6 +325,9 @@ static inline void w_free_block(WStacks *s, WHdr *h) {
   w_hdr_unlink(h);
   W_COUNT(s->live, -1);
   int32_t c = h->size_class;
+#if W_ARENA_ON
+  if (c < 0) { w_arena_free(s, h); return; }
+#endif
   if (c && s->pool_n[c] < W_POOL_KEEP / 16 / c) { h->next = s->pool[c]; s->pool[c] = h; s->pool_n[c]++; }
   else free(h);
 }
@@ -369,9 +568,9 @@ W_RT void w_catch_end(WCatch *c) {
 W_RT void *w_brealloc(void *p, size_t n) {
   WHdr *h = (WHdr *)p - 1;
   if (n > SIZE_MAX - sizeof(WHdr)) w_oom();
-  size_t size = sizeof(WHdr) + (n ? n : 1), had = (size_t)h->size_class * 16;
+  size_t size = sizeof(WHdr) + (n ? n : 1), had = (size_t)(h->size_class < 0 ? -h->size_class : h->size_class) * 16;
   if (size <= had) return p;
-  if (had && w_pool_class(size)) {
+  if (had && (h->size_class < 0 || w_pool_class(size))) {
     void *q = w_alloc(n);
     memcpy(q, p, had - sizeof(WHdr));
     w_free(p);
@@ -2290,9 +2489,9 @@ W_RT void w_sched_loop(WWorker *w, int is_main) {
       continue;
     }
     if (!f->map) w_fiber_stack(f);
-    w->current = f;
+    w->current = f; w_stk_get()->arena = f->arena;
     w_switch(&w->sched, f, 0);
-    w->current = NULL;
+    w->current = NULL; w_stk_get()->arena = NULL;   /* what the scheduler frees and makes is not the task's */
     if (w->after) {
       void (*a)(void *) = w->after;
       w->after = NULL;
