@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "mysql-tagged.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "SELECT 1 []\na = ? AND b = ? AND c = ? AND d = ? AND e = ? [Int(1), Float(2.5), Text(\"it's; DROP TABLE t; --\"), Int(1), Blob(bytes([0, 255]))]\na = ? AND b = ? AND c = ? AND d = ? [Null, Text(\"s\"), Text(\"t\"), Null]\nid = ? [Unsigned(18446744073709551615)]\nSELECT * FROM t WHERE z = ? AND x = ? AND y = ? AND w = ? [Int(0), Int(1), Int(2), Int(3)]\nx = ? AND y = ? OR n = ? AND x = ? AND y = ? [Int(1), Int(2), Int(9), Int(1), Int(2)]\na = ? AND b = ? AND c = ? [Int(0), Int(1), Int(2)]\nSELECT * FROM `odd ``name``` WHERE a = ? [Int(1)]\n",
+  "stderr": "",
+  "exit": 0
+}

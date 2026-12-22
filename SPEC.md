@@ -2616,7 +2616,7 @@ A field without `pub` is private to the file that declares the struct: only the 
 - a literal, `queue.Queue { ... }`, is E0402 when any field is private, since it must set every field; the note names the module's functions that make one. `{ q with name: "b" }` copies a value whole, private fields included, and may change the `pub` ones;
 - a pattern must end with `..` when there are private fields (E0206, with a fix);
 - everything that names no field works as everywhere: passing and storing a value, printing it, `==`, `<`, `sort()`, using it as a map key or a `dyn` value. `limen caps` still shows the private field that holds a capability, since it says what the code can do;
-- the conversions of `json`, `yaml`, `toml`, `sql`, `postgres`, `protobuf` and `grpc` read or build every field, so a type that holds a struct with a private field is E0212, unless the struct or a type around it has `@encode` and `@decode` (section 19), which are its module's own. A module converts its own types freely. Shapes follow the same rule (section 4, Derive).
+- the conversions of `json`, `yaml`, `toml`, `sql`, `postgres`, `mysql`, `protobuf` and `grpc` read or build every field, so a type that holds a struct with a private field is E0212, unless the struct or a type around it has `@encode` and `@decode` (section 19), which are its module's own. A module converts its own types freely. Shapes follow the same rule (section 4, Derive).
 
 ### Types that may grow
 
@@ -2761,6 +2761,7 @@ The standard library is checked like a dependency. `src/std/limen.toml` lists th
 | `path` | `fs`, for `walk` alone |
 | `uuid` | `rand` and `clock`, for `v4` and `v7` alone |
 | `postgres` | `net` and `rand` (SCRAM's nonce) |
+| `mysql` | `net` and `rand` (the padding of a password under the server's key) |
 | `kube` | `net`, `fs` (the service account directory or the kubeconfig's), `env` (the API server's address), and `exec` and `clock` (a kubeconfig's exec plugin, and when its credential expires) |
 | `redis` | `net` |
 | `stream` | `fs` |
@@ -3306,6 +3307,37 @@ fn main(root: Root) -> Result[(), IoError] {
 - `postgres.Value` has the same variants as `sql.Value`, `Null`, `Int`, `Float`, `Text` and `Blob`, and may gain others. A column reads by its type: `bool` as `Int(1)` or `Int(0)`, `smallint`, `integer`, `bigint` and `oid` as `Int`, `real` and `double precision` as `Float`, `bytea` as `Blob`, and everything else (`numeric`, `text`, dates, `json`) as `Text`, the server's text for it. A struct's `Bool` field goes as the text `true` or `false`.
 - `postgres.decode(row)`, `db.all(q)`, `db.one(q)` and `postgres.values(x)` convert rows and structs as `sql`'s do: the compiler writes the conversion for each struct, and a row that does not fit is an `Err` naming the column and the field.
 - A `Db` is one connection, used by one task at a time: a statement is a request and its whole answer. `postgres.pool(net, rand, address, size, weak_login = false)` opens `size` connections (a `postgres.PoolSize`, `Int where 1..`, since `using` waits for one) and returns them in a `Chan[Db]`; `postgres.using(pool, |db| ...)` takes one, waiting while all are in use, runs the closure, and puts the connection back however the closure ends. A server shares the pool with every request. When a statement is cut short (its task was cancelled, the connection lost), what is left of its answer could be taken for the next one's, so every later statement on that `Db` is an `Err`, and so is one started while another task's is running. A connection that comes back to a pool cut short, or with a transaction still open, is closed, which rolls the transaction back, and `using` connects again when it is next wanted.
+
+### mysql
+
+MySQL and MariaDB through their wire protocol, written in Limen: no C library, and nothing to grant but the server's host. It is used as `postgres` is, and what differs is below.
+
+```
+use mysql
+
+struct Todo { id: Int, title: Str, done: Bool }
+
+fn main(root: Root) -> Result[(), IoError] {
+    let db = mysql.connect(root.net, root.rand, "mysql://app:secret@db.internal/app")?
+    db.exec(mysql"CREATE TABLE IF NOT EXISTS todos (id BIGINT AUTO_INCREMENT PRIMARY KEY, title TEXT NOT NULL, done BOOLEAN NOT NULL DEFAULT false)")?
+    db.exec(mysql"INSERT INTO todos (title) VALUES ({"write"})")?
+    root.stdout.print("added {db.last_id()}")
+    let todos: List[Todo] = db.all(mysql"SELECT id, title, done FROM todos WHERE id > {0}")?
+    db.close()
+}
+```
+
+- `mysql.connect(net, rand, address, weak_login = false)` connects and logs in. `address` is `mysql://user:password@host:port/database` (`mariadb://` too; percent-escapes in the parts are decoded); the port defaults to 3306, and without a database none is chosen. It takes MySQL 5.7 or later and MariaDB 10.11 or later, and the tests run against MySQL 8.4 and MariaDB 11.4.
+- The connection is TLS, with the server's certificate checked against the address's host, unless the address says `?ssl-mode=disabled`; MySQL's other modes (`preferred`, `required`, `verify_ca`, `verify_identity`) all mean TLS with the certificate checked. The certificate a MySQL server makes for itself names no host, so it is refused: give the server one that does, and trust its CA with `net.trusting(ca)` or `SSL_CERT_FILE`.
+- Two logins are known: `caching_sha2_password`, MySQL's since 8.0, and `mysql_native_password`, the one before and still MariaDB's. Neither proves the server to the client, as SCRAM does; the certificate is what does. So without TLS a login that sends what an impostor could use is refused unless the call asks for it with `weak_login: true` (on `pool` too): `mysql_native_password`, and `caching_sha2_password` when the server does not have the password's hash at hand (a user's first login since it started) and asks for the password itself, which then goes under the RSA key the server gives. With TLS both are taken.
+- A statement is a `mysql.Query`, written `mysql"SELECT * FROM users WHERE name = {name}"`: each value becomes a `?` and a parameter, of the types `postgres`'s tag takes (a `Bool` is `1` or `0`), another `mysql.Query` is spliced in, `mysql.ident(name)` is a name in backticks, and `mysql.raw(text, params = [])` is for text built at run time, each `?` taking the next parameter. With parameters a statement is prepared, run and closed (two round trips), so it must be exactly one, and one whose `?`s are not as many as its parameters is an `Err`. Without, it goes as text, and may be several separated by `;`.
+- `exec(q)`, `query(q)`, `query_one(q)`, `all(q)`, `one(q)`, `transaction` and `close` are as in `sql`. `exec` returns the rows the statement changed, as MySQL counts them: an UPDATE that leaves a row as it was does not count it. `db.last_id()` is the AUTO_INCREMENT value of the last insert through the connection, an `Int` (the first one, for an INSERT of many rows; 0 before any). The rows of a procedure with several results, or of several statements, come one after another, each with its own `columns`. A server's error is `Err(Failed("mysql: Duplicate entry '1' for key 'todos.PRIMARY' (1062, 23000)"))`, its message, number and SQLSTATE.
+- `mysql.Value` has the variants of `sql.Value` and `Unsigned(UInt64)`, for a `BIGINT UNSIGNED` past the largest `Int` (a smaller one is an `Int`), and may gain others. The integer types, `BIT` and `YEAR` read as `Int`, `BOOLEAN`, which is a `TINYINT`, as `Int(1)` or `Int(0)`, `FLOAT` and `DOUBLE` as `Float`, `BINARY`, `VARBINARY` and the `BLOB`s as `Blob`, and everything else (`DECIMAL`, `TEXT`, dates, `JSON`, `ENUM`) as `Text`, the server's text for it. A `UInt64` field reads and writes a `BIGINT UNSIGNED` exactly. MySQL writes a `FLOAT` with 6 digits in a query without parameters; ask for a `DOUBLE` where that is not enough. Text is `utf8mb4` both ways.
+- `mysql.decode(row)`, `db.all(q)`, `db.one(q)` and `mysql.values(x)` convert rows and structs as `sql`'s do.
+- Transactions do not nest: starting one inside another is an `Err` (MySQL would commit the first). Statements that change a schema (`CREATE TABLE`) commit the open transaction, as they always do in MySQL.
+- A `Db` is one connection, used by one task at a time. When a statement is cut short (its task was cancelled, the network failed), what is left of its answer could be taken for the next one's, so every later statement on that connection is an `Err`; so is one started while another task's is running.
+- `mysql.pool(net, rand, address, size, weak_login = false)` opens `size` connections (a `mysql.PoolSize`, `Int where 1..`) and returns them in a `Chan[Db]`; `mysql.using(pool, |db| ...)` lends one, waiting while all are in use. MySQL closes a connection that is idle for `wait_timeout` (8 hours, or less where someone set it so), so `using` tries each before it lends it (one round trip) and connects again when it is gone. A connection that comes back cut short, or with a transaction still open, is closed, which rolls the transaction back, and replaced when next wanted.
+- `LOAD DATA LOCAL`, by which a server asks the client for a file, is never answered.
 
 ### kube
 

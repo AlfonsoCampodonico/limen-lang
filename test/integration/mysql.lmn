@@ -1,0 +1,121 @@
+use mysql
+
+struct Sample {
+    id: Int,
+    note: Option[Str],
+    ratio: Float,
+    blob: Bytes,
+    flag: Bool,
+    big: UInt64,
+}
+
+fn login(root: Root, address: Str, weak: Bool) -> Str {
+    match mysql.connect(root.net, root.rand, address, weak_login: weak) {
+        Ok(db) => {
+            db.close()
+            "ok"
+        },
+        // MariaDB and MySQL name the client's address in it
+        Err(e) => "{e}".split("@")[0],
+    }
+}
+
+fn check(root: Root, port: Str) -> Result[(), IoError] {
+    let out = root.stdout
+    let at = "localhost:{port}/app"
+    let admin = mysql.connect(root.net, root.rand, "mysql://root:root@{at}")?
+    // a server that has the password's hash at hand asks for no more
+    admin.exec(mysql"FLUSH PRIVILEGES")?
+    out.print("refused: {login(root, "mysql://app:secret@{at}?ssl-mode=disabled", false) != "ok"}")
+    out.print("weak: {login(root, "mysql://app:secret@{at}?ssl-mode=disabled", true)}")
+    admin.exec(mysql"FLUSH PRIVILEGES")?
+    out.print("tls: {login(root, "mysql://app:secret@{at}", false)}")
+    out.print("wrong: {login(root, "mysql://app:nope@{at}", false)}")
+
+    let address = "mysql://app:secret@{at}"
+    let db = mysql.connect(root.net, root.rand, address)?
+    let tls = db.query_one(mysql"SHOW STATUS LIKE 'Ssl_cipher'")?
+    out.print("encrypted: {tls.map(|r| r.text("Value") != Some(""))}")
+    db.exec(mysql"DROP TABLE IF EXISTS samples; CREATE TABLE samples (id INT AUTO_INCREMENT PRIMARY KEY, note TEXT, ratio DOUBLE, `blob` LONGBLOB, flag BOOLEAN, big BIGINT UNSIGNED)")?
+    let s = Sample { id: 1, note: None, ratio: 0.25, blob: bytes([0, 255, 10, 13]), flag: true, big: (-1).to_uint64() }
+    db.exec(mysql.raw("INSERT INTO samples VALUES (?, ?, ?, ?, ?, ?)", mysql.values(s)))?
+    db.exec(mysql.raw("INSERT INTO samples VALUES (?, ?, ?, ?, ?, ?)", mysql.values({ s with id: 2, note: Some(`é😀 "quoted" \ '`), flag: false, big: 3.to_uint64() })))?
+    // rows come as text without parameters and in binary with them
+    let back: List[Sample] = db.all(mysql"SELECT * FROM samples ORDER BY id")?
+    let again: List[Sample] = db.all(mysql"SELECT * FROM samples WHERE id > {0} ORDER BY id")?
+    out.print("{back} {back == again}")
+
+    // every type, both ways
+    db.exec(mysql"DROP TABLE IF EXISTS t; CREATE TABLE t (i8 TINYINT, u8 TINYINT UNSIGNED, i16 SMALLINT, i24 MEDIUMINT, u32 INT UNSIGNED, i64 BIGINT, b BIT(5), y YEAR, f FLOAT, dc DECIMAL(10,3), da DATE, dt DATETIME, dt3 DATETIME(3), ti TIME, ti2 TIME(2), c CHAR(4), bn BINARY(3), e ENUM('x','y'), j JSON)")?
+    db.exec(mysql"INSERT INTO t VALUES ({-128}, {255}, {-32768}, {-8388608}, {4294967295}, {-9223372036854775807 - 1}, b'10101', {2024}, {0.1}, {"12.5"}, {"2024-02-29"}, {"2024-02-29 01:02:03"}, {"2024-02-29 01:02:03.045"}, {"-838:59:59"}, {"25:01:01.5"}, {"é"}, {bytes([1, 2])}, {"y"}, {"[1, 2]"})")?
+    let text = db.query(mysql"SELECT * FROM t")?
+    out.print("{text[0].values} {text == db.query(mysql"SELECT * FROM t WHERE i8 < {0}")?}")
+
+    // values are never SQL, and a query is built from pieces
+    let evil = "x'; DROP TABLE samples; -- \\"
+    db.exec(mysql"INSERT INTO samples (note, ratio, `blob`, flag, big) VALUES ({evil}, {1.5}, {bytes([1])}, {true}, {7})")?
+    out.print("id {db.last_id()}")
+    let mine = mysql"note = {evil} AND flag = {true}"
+    let found: Option[Sample] = db.one(mysql"SELECT * FROM {mysql.ident("samples")} WHERE id > {0} AND {mine} LIMIT {1}")?
+    out.print("{found}")
+
+    // many rows, and one larger than a packet
+    db.exec(mysql"DROP TABLE IF EXISTS many; CREATE TABLE many (id INT AUTO_INCREMENT PRIMARY KEY, n INT); INSERT INTO many (n) VALUES (1), (2)")?
+    for _ in 0..<13 {
+        db.exec(mysql"INSERT INTO many (n) SELECT n + 1 FROM many")?
+    }
+    out.print("rows {(db.query(mysql"SELECT * FROM many")?).len()}")
+    for n in [16777200, 17000000] {
+        let long = bytes_of(97, n)
+        db.exec(mysql"UPDATE samples SET `blob` = {long} WHERE id = {1}")?
+        let r = db.query_one(mysql"SELECT `blob` FROM samples WHERE id = 1")?
+        out.print("{n} bytes {r.map(|r| r.blob("blob")) == Some(Some(long))}")
+    }
+
+    // transactions
+    let r: Result[Int, IoError] = db.transaction(|| {
+        db.exec(mysql"DELETE FROM samples")?
+        out.print("nested: {db.transaction(|| db.exec(mysql"SELECT 1"))}")
+        Err(Failed("no"))
+    })
+    out.print("{r} {(db.query(mysql"SELECT id FROM samples")?).len()}")
+
+    // the pool: 20 tasks share 4 connections
+    let pool = mysql.pool(root.net, root.rand, address, 4)?
+    let counts = group g {
+        for i in 0..<20 {
+            g.go(|| mysql.using(pool, |c| c.query(mysql"SELECT SLEEP(0.02), {i} AS i")).map(|rows| rows.len()))
+        }
+    }
+    out.print("pool {counts.filter(|r| r == Ok(1)).len()} of 20")
+    // connections the server closed, or a cancelled task left in the middle
+    // of a statement or a transaction, are replaced
+    for row in admin.query(mysql"SELECT id FROM information_schema.processlist WHERE user = 'app'")? {
+        admin.exec(mysql.raw("KILL {row.int("id") ?? 0}"))?
+    }
+    let _ = group g until root.clock.after(200) {
+        g.go(|| mysql.using(pool, |c| c.query(mysql"SELECT SLEEP(5), 'stale' AS i")).is_ok())
+        g.go(|| mysql.using(pool, |c| c.transaction(|| {
+            c.exec(mysql"DELETE FROM samples")?
+            root.clock.sleep(5000)
+            Ok(0)
+        })).is_ok())
+    }
+    let mut good = 0
+    for i in 0..<8 {
+        let r = mysql.using(pool, |c| c.query(mysql"SELECT {i} AS i, (SELECT COUNT(*) FROM samples FOR UPDATE) AS n"))?
+        if r[0].int("i") == Some(i) && r[0].int("n") == Some(3) {
+            good = good + 1
+        }
+    }
+    out.print("after losing connections {good} of 8")
+    Ok(())
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    for (name, port) in [("mysql", "MYSQLPORT"), ("mariadb", "MARIAPORT")] {
+        root.stdout.print("-- {name}")
+        check(root, port)?
+    }
+    Ok(())
+}
