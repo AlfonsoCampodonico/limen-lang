@@ -116,7 +116,8 @@ What each file does, in pipeline order:
   executable (`Fs.copy`), touches a cache entry (`Fs.touch`) and moves a
   finished file into place (`Fs.rename`); the link xcode-select keeps is
   outside the Fs, so it asks `readlink` through the Exec; OpenSSL is
-  found through `LIMEN_OPENSSL` or `pkg-config`. A `Builder` holds the
+  found through `LIMEN_OPENSSL` or `pkg-config`, and for a `--target`
+  downloaded (`fetched.lmn`, `dev/openssl`). A `Builder` holds the
   Exec and the Fs for the steps that need both (the cache key, the cache);
   the others take only the one they use.
 - `sources.lmn` is the standard library's sources and the C runtime,

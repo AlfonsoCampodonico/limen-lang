@@ -1,0 +1,113 @@
+# The OpenSSL `limen build --target` links into programs that use TLS:
+# static libraries for each target, built with Zig (dev/openssl/build.sh).
+# A pull request that changes dev/openssl builds them and checks that they
+# are what dev/openssl/openssl.txt pins; on main they are published, when
+# they are not out yet, as the release openssl-VERSION-BUILD, a prerelease
+# that is never the latest. The compiler downloads from there.
+name: openssl
+
+on:
+  push:
+    branches: [main]
+    paths: [dev/openssl/**]
+  pull_request:
+    paths: [dev/openssl/**, .github/workflows/openssl.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: openssl-${{ github.ref }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [linux-arm64, linux-x86_64, linux-arm64-gnu, linux-x86_64-gnu, macos-arm64]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build and compare with openssl.txt
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install -q "ziglang==$(sed -n 's/^zig=//p' dev/openssl/openssl.txt)"
+          PATH=$(dirname "$(find "$RUNNER_TEMP/zig" -path '*/ziglang/zig' -type f)"):$PATH
+          export PATH
+          got=$(sh dev/openssl/build.sh ${{ matrix.target }})
+          echo "$got"
+          grep -qxF "$got" dev/openssl/openssl.txt || { echo "openssl.txt pins another archive for ${{ matrix.target }}" >&2; exit 1; }
+          rm _build/openssl/openssl-"$(sed -n 's/^version=//p' dev/openssl/openssl.txt)".tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openssl-${{ matrix.target }}
+          path: _build/openssl/*.tar.gz
+          if-no-files-found: error
+
+  # on a Mac, a build for macos-arm64 links with Apple's linker, not Zig's
+  mac:
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: openssl-macos-arm64
+
+      - name: Link with the Mac's compiler, and reach a server
+        run: |
+          tar -xzf openssl-*-macos-arm64.tar.gz
+          cat > get.c <<'C'
+          #include <openssl/ssl.h>
+          #include <stdio.h>
+          int main(void) {
+            SSL_CTX *c = SSL_CTX_new(TLS_client_method());
+            SSL_CTX_set_default_verify_paths(c);
+            SSL_CTX_set_verify(c, SSL_VERIFY_PEER, NULL);
+            BIO *b = BIO_new_ssl_connect(c);
+            SSL *s = NULL;
+            BIO_get_ssl(b, &s);
+            SSL_set_tlsext_host_name(s, "github.com");
+            SSL_set1_host(s, "github.com");
+            BIO_set_conn_hostname(b, "github.com:443");
+            int ok = BIO_do_connect(b) == 1;
+            printf("%s: %s\n", OpenSSL_version(OPENSSL_VERSION), ok ? "connected" : X509_verify_cert_error_string(SSL_get_verify_result(s)));
+            return !ok;
+          }
+          C
+          cc -arch arm64 -Iinclude get.c -Llib -lssl -lcrypto -o get
+          ./get
+
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: archives
+          merge-multiple: true
+
+      - name: Publish what is not out yet
+        run: |
+          version=$(sed -n 's/^version=//p' dev/openssl/openssl.txt)
+          release=openssl-$version-$(sed -n 's/^build=//p' dev/openssl/openssl.txt)
+          if gh release view "$release" > /dev/null 2>&1; then
+            echo "$release is out already"
+          else
+            gh release create "$release" --target "$GITHUB_SHA" \
+              --prerelease --latest=false --title "OpenSSL $version for cross builds" \
+              --notes "OpenSSL $version as static libraries for each target of \`limen build --target\`, which downloads them for a program that uses TLS. Built from OpenSSL's own release by dev/openssl/build.sh; its licence is in each archive." \
+              archives/*.tar.gz
+          fi

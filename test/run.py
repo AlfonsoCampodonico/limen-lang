@@ -59,8 +59,8 @@ makes development builds in place of release ones.
 --target NAME builds the `out`, `exits`, `panics` and `same` programs for
 another platform (`limen build --target NAME`), and --runner CMD runs them
 (`qemu-aarch64`, for one this machine can't run itself); those that link a
-foreign library are left out, and with no LIMEN_TARGET_LIBS those that may
-use TLS. --target wasi-wasm32 runs what a WebAssembly program can do, under
+foreign library are left out, and those that may use TLS when OpenSSL can't
+be downloaded for the target. --target wasi-wasm32 runs what a WebAssembly program can do, under
 wasmtime ($WASMTIME); it needs wasm-opt too.
 
   python3 test/run.py [--limen PATH] [--asan] [--tsan] [--dev] [--target NAME [--runner CMD]] [--shard K/N] [-j N] [PREFIX...]
@@ -346,7 +346,7 @@ class Runner:
             r, problem = self.run_wasm(case, want)
         else:
             r, problem = self.run_native(case, want, self.native_env, "bin")
-        if problem and self.target and ("links foreign libraries" in problem or "this program may use TLS" in problem or "has no C libraries" in problem):
+        if problem and self.target and ("links foreign libraries" in problem or "cannot download OpenSSL" in problem or "has no C libraries" in problem):
             self.left_out += 1
             return []
         if problem:
@@ -637,7 +637,7 @@ def main():
                 if problems:
                     failed += 1
                     print("FAIL %s: %s" % (n, "\n    ".join(problems)), flush=True)
-        print("%d cases, %d failed" % (len(names), failed) + (", %d left out (they link libraries)" % runner.left_out if runner.left_out else "") + (", %d for another OpenSSL" % runner.wrong_openssl if runner.wrong_openssl else ""))
+        print("%d cases, %d failed" % (len(names), failed) + (", %d left out (they link libraries it has not)" % runner.left_out if runner.left_out else "") + (", %d for another OpenSSL" % runner.wrong_openssl if runner.wrong_openssl else ""))
         sys.exit(1 if failed else 0)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

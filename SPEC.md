@@ -2461,17 +2461,9 @@ upat       = "_" | IDENT | tuplepat ;
 
   A container platform's names mean the same targets: `linux/arm64`, `linux/amd64`, `linux-amd64`. The C is compiled with [Zig](https://ziglang.org)'s C compiler, `zig cc`, which has every target's C library in it, so `zig` on the PATH (`brew install zig`) is all it needs; on a Mac, `macos-arm64` uses the Mac's own `cc`. `LIMEN_TARGET_CC` names another compiler and its flags instead (`LIMEN_TARGET_CC=aarch64-linux-gnu-gcc`). `CC` and `LIMEN_OPENSSL` are for this machine and are not used. The static targets allocate with musl's allocator, which is slower than glibc's: a program that allocates all the time (parsing and writing JSON) took about a third longer, so choose `-gnu` when that matters more than one file that runs anywhere. `--dev`, `--profile` and `--emit-c` work with a target; `LIMEN_BACKEND=native` is ignored.
 
-  A program that may use TLS links OpenSSL, and one with `foreign` blocks their libraries, and these have to be the target's. `LIMEN_TARGET_LIBS` names a directory with a directory for each target, named as in the table, that has `include` and `lib` in it; a static target needs static libraries (`libssl.a`, `libcrypto.a`) built for musl, which Alpine packages:
+  A program that may use TLS links OpenSSL, and `limen` gets the target's by itself: the first such build for a target says so and downloads static libraries built for it (4 MB, OpenSSL 3.5) from Limen's releases with `curl`, checks them against the sha256 the compiler has, and keeps them in the build cache, under `fetched/`, also when `LIMEN_CACHE=off`. OpenSSL is then in the program: nothing has to be installed where it runs, and a security fix in OpenSSL reaches it with a newer `limen` and a new build. On a network that does not reach GitHub, `LIMEN_MIRROR` names a place that has the archives under the same names (`https://mirror.example/limen`, `file:///srv/limen`); the sha256 has to be the same.
 
-  ```
-  for arch in arm64 amd64; do
-    dir=targets/linux-$(echo $arch | sed s/amd64/x86_64/)
-    mkdir -p $dir/include $dir/lib
-    docker run --rm --platform linux/$arch -v "$PWD/$dir:/out" alpine sh -c \
-      'apk add openssl-dev openssl-libs-static && cp -r /usr/include/openssl /out/include/ && cp /usr/lib/libssl.a /usr/lib/libcrypto.a /out/lib/'
-  done
-  export LIMEN_TARGET_LIBS=$PWD/targets
-  ```
+  The libraries of `foreign` blocks have to be the target's too, and come from you. `LIMEN_TARGET_LIBS` names a directory with a directory for each target, named as in the table, that has `include` and `lib` in it; a static target needs static libraries built for musl, as Alpine's `-static` packages are. An OpenSSL found there (`include/openssl/ssl.h`) is used instead of the downloaded one. With `LIMEN_TARGET_CC` nothing is downloaded: OpenSSL is in `LIMEN_TARGET_LIBS`, or where that compiler looks.
 
   An image for both processors is then a build for each and a Dockerfile that copies the right one, with nothing compiled in the image (`docker buildx build --platform linux/arm64,linux/amd64 .`):
 

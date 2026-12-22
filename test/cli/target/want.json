@@ -159,7 +159,7 @@
       "stderr": ""
     },
     {
-      "name": "TLS needs the target's OpenSSL",
+      "name": "TLS links an OpenSSL limen downloads, or says why it cannot",
       "when": "zig version",
       "run": [
         "limen",
@@ -169,18 +169,32 @@
         "tls.lmn"
       ],
       "env": {
-        "LIMEN_TARGET_LIBS": ""
+        "LIMEN_TARGET_LIBS": "",
+        "LIMEN_CACHE": "@CASE@/cache",
+        "LIMEN_MIRROR": "file:///nonexistent"
       },
       "exit": 1,
       "stderr_has": [
-        "links OpenSSL for linux-arm64: set LIMEN_TARGET_LIBS"
+        "limen: downloading OpenSSL",
+        "for linux-arm64 (file:///nonexistent/openssl-",
+        "limen: cannot download OpenSSL"
       ],
       "stderr_lacks": [
         "bug in limen"
       ]
     },
     {
-      "name": "and says where it looked",
+      "name": "a mirror with another file under its name",
+      "when": "zig version",
+      "run": [
+        "sh",
+        "-c",
+        "f=@TEST@/../dev/openssl/openssl.txt; mkdir mirror; echo other > mirror/openssl-$(sed -n s/^version=//p $f)-$(sed -n s/^build=//p $f)-linux-arm64.tar.gz"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "is not used",
       "when": "zig version",
       "run": [
         "limen",
@@ -190,12 +204,29 @@
         "tls.lmn"
       ],
       "env": {
-        "LIMEN_TARGET_LIBS": "/nonexistent"
+        "LIMEN_TARGET_LIBS": "/nonexistent",
+        "LIMEN_CACHE": "@CASE@/cache",
+        "LIMEN_MIRROR": "file://@CASE@/mirror"
       },
       "exit": 1,
       "stderr_has": [
-        "looked in /nonexistent/linux-arm64/include and /nonexistent/linux-arm64/lib"
+        "is not OpenSSL",
+        "its sha256 is"
+      ],
+      "stderr_lacks": [
+        "bug in limen"
       ]
+    },
+    {
+      "name": "nor is anything of it kept",
+      "when": "zig version",
+      "run": [
+        "sh",
+        "-c",
+        "ls -A cache/fetched"
+      ],
+      "exit": 0,
+      "stdout": ""
     }
   ]
 }
