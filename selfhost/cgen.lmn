@@ -106,6 +106,9 @@ struct Cg {
     chan_tys: List[types.Ty],
     dyns: List[DynBox],
     // types of owned locals, which need a drop-through-pointer function
+    // what `catch` returns, with the type inside its Ok, once per C name
+    catch_tys: List[(types.Ty, types.Ty)],
+    catch_names: Map[Str, Bool],
     cell_tys: List[types.Ty],
     // the C names of cell_tys, so a new local's type is found in one lookup
     cell_names: Map[Str, Bool],
@@ -1331,29 +1334,12 @@ fn rhs_into(mut self: Cg, ind: Str, dst: Str, t: types.Ty, r: ir.Rhs) {
         },
         Catch(clo, rt) => {
             // run the closure under a panic boundary: Ok(value), or Err(message)
-            let fv = var(atom_var(clo))
-            let ct = self.ctype(rt)
-            let ok = self.mk_enum(t, 0, ["r_"])
-            let err = self.mk_enum(t, 1, ["m_"])
-            self.line(ind, "\{")
-            self.line(ind, "  WCatch c_;")
-            self.line(ind, "  w_catch_init(&c_);")
-            self.line(ind, "  WCatch **slot_ = w_catch_slot();")
-            self.line(ind, "  if (_setjmp(c_.jb) == 0) \{")
-            self.line(ind, "    WCatch *guard_ __attribute__((cleanup(w_catch_land))) = &c_;")
-            self.line(ind, "    *slot_ = &c_;")
-            self.line(ind, "    {ct} r_ = (({ct} (*)(WClo*))({fv})->fn)({fv});")
-            self.line(ind, "    *slot_ = c_.prev;")
-            self.line(ind, "    w_catch_end(&c_);")
-            self.line(ind, "    {dst} = {ok};")
-            self.line(ind, "  } else \{")
-            self.line(ind, "    w_catch_release(&c_);")
-            self.line(ind, "    if (c_.cancel) w_cancel_unwind();   /* a cancellation passes through `catch` */")
-            self.line(ind, "    WStr *m_ = Str_from(c_.msg, (int64_t)strlen(c_.msg));")
-            self.line(ind, "    free(c_.msg); free(c_.where);")
-            self.line(ind, "    {dst} = {err};")
-            self.line(ind, "  }")
-            self.line(ind, "}")
+            let n = self.cname(t)
+            if self.catch_names.get(n).is_none() {
+                self.catch_names[n] = true
+                self.catch_tys.push((t, rt))
+            }
+            self.line(ind, "{dst} = w_try_{n}({var(atom_var(clo))});")
         },
         CallC(cs, args, _, sp) if cs.lib == "limen" => {
             // the runtime's own helpers (ffi.runtime_fns)
@@ -4281,6 +4267,8 @@ fn program_of(ro: lower.Ro, files: List[diag.Source], prog: ir.Program, runtime:
         inrange: [],
         chan_tys: [],
         dyns: [],
+        catch_tys: [],
+        catch_names: map(),
         cell_tys: [],
         cell_names: map(),
         cmp_tys: [],
@@ -4355,6 +4343,12 @@ fn program_of(ro: lower.Ro, files: List[diag.Source], prog: ir.Program, runtime:
         let ct = c.ctype(t)
         let n = c.cname(t)
         dynbuf.push("static void w_dp_{n}(void* p) \{ {n}_drop(*({ct}*)p); }\n")
+    }
+    // `catch`: a function of its own, since a call of setjmp keeps the C
+    // compiler from optimizing the function it is in (and in WebAssembly
+    // makes every call there check for it)
+    for (t, rt) in c.catch_tys {
+        dynbuf.push(try_fn(mut c, t, rt))
     }
     for d in c.dyns {
         let ct = c.ctype(d.ty)
@@ -4450,6 +4444,30 @@ fn program_of(ro: lower.Ro, files: List[diag.Source], prog: ir.Program, runtime:
     let program = if ro.lines { program.map(pin_lines) } else { program }
     let never_stops = if unit || program.any(|part| part.contains("w_group_new_until")) { [] } else { [no_checkpoints()] }
     (if c.tls { tls_marker() } else { "" }) + ([runtime] + never_stops + program).join("\n")
+}
+
+fn try_fn(mut c: Cg, t: types.Ty, rt: types.Ty) -> Str {
+    let ct = c.ctype(rt)
+    let n = c.cname(t)
+    "static __attribute__((noinline)) {c.ctype(t)} w_try_{n}(WClo* f_) \{
+  WCatch c_;
+  w_catch_init(&c_);
+  WCatch **slot_ = w_catch_slot();
+  if (_setjmp(c_.jb) == 0) \{
+    WCatch *guard_ __attribute__((cleanup(w_catch_land))) = &c_;
+    *slot_ = &c_;
+    {ct} r_ = (({ct} (*)(WClo*))f_->fn)(f_);
+    *slot_ = c_.prev;
+    w_catch_end(&c_);
+    return {c.mk_enum(t, 0, ["r_"])};
+  }
+  w_catch_release(&c_);
+  if (c_.cancel) w_cancel_unwind();   /* a cancellation passes through `catch` */
+  WStr *m_ = Str_from(c_.msg, (int64_t)strlen(c_.msg));
+  free(c_.msg); free(c_.where);
+  return {c.mk_enum(t, 1, ["m_"])};
+}
+"
 }
 
 // `main` of the C program: a test binary's, or the one that runs the
