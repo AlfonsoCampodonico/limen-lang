@@ -886,15 +886,17 @@ Done:
   4.6 s to 0.95 s.
 - The debug backend is the default for development builds on Linux and
   macOS; `LIMEN_BACKEND=c` goes back to C.
+- What the debug backend leaves to the C compiler is kept across programs.
+  Each piece is named by its text and by the definitions of its types, no
+  longer by the program, and a library function left to C whole is an
+  object of its own. A new program that uses `http` and `json` after
+  others did compiles no C and builds in 0.31 s (0.50 s before), and a
+  clean build of the compiler itself went from 7 s to 5.5 s.
 
 Next, in order:
 
 - Keep the declarations' check between builds, and load modules from a
   cache of their own.
-- Cache the standard library's pieces across programs. A program that
-  uses `http` and `json` compiles them every time, where Go's build
-  cache keeps them. A unit of the standard library holds only what the
-  program calls, so this means making it not depend on the program.
 - Prefer clang for dev builds where both C compilers are installed. On
   Linux it compiles Limen's dev C about 1.6x faster than gcc, and it can
   use the precompiled header.
