@@ -238,8 +238,13 @@ fn library(name: Str, b: Bytes, arm: Bool) -> Result[Lib, Str] {
             verdef = off
         }
     }
-    if lib.dynsym < 0 || lib.hash < 0 || lib.versym < 0 || verdef < 0 {
-        return Err("{name} has no table of versions")
+    if lib.dynsym < 0 || lib.hash < 0 {
+        return Err("{name} has no table of symbols")
+    }
+    // (many libraries give their functions no versions)
+    if lib.versym < 0 || verdef < 0 {
+        lib.versym = -1
+        return Ok(lib)
     }
     let mut at = verdef
     while true {
@@ -272,7 +277,7 @@ fn find(l: Lib, name: Str) -> Int {
     while true {
         let x = r32(b, table + buckets * 4 + (i - first) * 4)
         // (a hidden version is one only programs linked long ago use)
-        if x | 1 == h | 1 && r16(b, l.versym + i * 2) & 32768 == 0 && r16(b, l.dynsym + i * 24 + 6) != 0 && text_at(b, l.dynstr + r32(b, l.dynsym + i * 24)) == name {
+        if x | 1 == h | 1 && (l.versym < 0 || r16(b, l.versym + i * 2) & 32768 == 0) && r16(b, l.dynsym + i * 24 + 6) != 0 && text_at(b, l.dynstr + r32(b, l.dynsym + i * 24)) == name {
             return i
         }
         if x & 1 == 1 {
@@ -298,7 +303,7 @@ struct Import {
 fn import_at(libs: List[Lib], lib: Int, at: Int) -> Import {
     let l = libs[lib]
     let e = l.dynsym + at * 24
-    Import { name: text_at(l.b, l.dynstr + r32(l.b, e)), lib, at, kind: l.b[e + 4] & 15, size: r64(l.b, e + 16), version: r16(l.b, l.versym + at * 2) & 32767 }
+    Import { name: text_at(l.b, l.dynstr + r32(l.b, e)), lib, at, kind: l.b[e + 4] & 15, size: r64(l.b, e + 16), version: if l.versym < 0 { 1 } else { r16(l.b, l.versym + at * 2) & 32767 } }
 }
 
 // ---------- what a symbol is ----------

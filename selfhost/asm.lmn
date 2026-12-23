@@ -349,6 +349,23 @@ pub fn call(mut o: obj.Obj, sym: Int) {
     }
 }
 
+// Go on in the function `sym`, whose return is then this one's: its
+// arguments are in C's registers, and nothing is on the stack.
+pub fn jump_sym(mut o: obj.Obj, sym: Int) {
+    let at = o.text.len()
+    if o.arm {
+        for b in [0, 0, 0, 20] {
+            o.text.push(b)
+        }
+        obj.reloc(mut o, obj.text(), at, sym, obj.plt32(), 0)
+    } else {
+        for b in [233, 0, 0, 0, 0] {
+            o.text.push(b)
+        }
+        obj.reloc(mut o, obj.text(), at + 1, sym, obj.plt32(), -4)
+    }
+}
+
 // Call the function whose address is in r, its arguments in C's registers.
 pub fn call_reg(mut o: obj.Obj, r: Int) {
     if o.arm {
@@ -378,6 +395,13 @@ pub fn take_args(mut o: obj.Obj) {
     if o.arm {
         a64.mov(mut o.text, reg(x64.rdi()), 0)
         a64.mov(mut o.text, reg(x64.rsi()), 1)
+    }
+}
+
+// And its third, in rdx.
+pub fn take_third(mut o: obj.Obj) {
+    if o.arm {
+        a64.mov(mut o.text, reg(x64.rdx()), 2)
     }
 }
 

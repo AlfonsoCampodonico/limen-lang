@@ -1414,6 +1414,17 @@ fn lend(mut self: Quick, v: ir.Var, steps: List[ir.Step]) -> lir.Src {
     SAt(s, c.off)
 }
 
+// The word at `off` in slot `s`, where a variable is lent from once the call
+// is made: until then, in the variable's own register.
+fn lent_word(mut self: Quick, s: Int, off: Int) -> Int {
+    for (_, words, at) in self.lent {
+        if at == s {
+            return words[off / 8]
+        }
+    }
+    self.load_word(at_slot(s, off), 8, false)
+}
+
 // ---------- helper functions of the unit ----------
 
 // The name of a helper: 0, a list's own copy, given it and returned; 1, the
@@ -1751,6 +1762,15 @@ fn bin(mut self: Quick, op: ast.BinOp, t: types.Ty, a: ir.Atom, b: ir.Atom, sp: 
         (TInt, Shl) => Some(RWords([self.shift_by(4, a, b, sp)])),
         (TInt, Shr) => Some(RWords([self.shift_by(7, a, b, sp)])),
         (TInt, Add | Sub | Mul | BitAnd | BitOr | BitXor) => Some(RWords([self.word_op(op, a, b)])),
+        (TFixed(false, n), Shl | Shr) => match b {
+            AInt(k) if k >= 0 && k < n => {
+                let x = self.operand(a)
+                let v = self.to_reg(x)
+                let r = self.shift(if op == Shl { 4 } else { 5 }, v, k)
+                Some(RWords([self.extend(r, n / 8, false)]))
+            },
+            _ => None,
+        },
         (TFixed(sg, n), Add | Sub | Mul | BitAnd | BitOr | BitXor) => {
             let v = self.word_op(op, a, b)
             Some(RWords([self.extend(v, n / 8, sg)]))
@@ -1804,6 +1824,22 @@ fn bin(mut self: Quick, op: ast.BinOp, t: types.Ty, a: ir.Atom, b: ir.Atom, sp: 
             let x = Value(self.read(a), t)
             let y = Value(self.read(b), t)
             Some(self.run("w_list_concat", [x, y, Word(SSym(d))], rt))
+        },
+        (_, Eq | Ne | Lt | Le | Gt | Ge) if mc.describable(t) => {
+            let x = self.read_as(a, t)
+            let xs = self.in_slot(x, t)
+            let y = self.read_as(b, t)
+            let ys = self.in_slot(y, t)
+            let d = self.m.type_of(t)
+            let args = [Word(SAt(xs, 0)), Word(SAt(ys, 0)), Word(SSym(d))]
+            if op == Eq || op == Ne {
+                let r = self.run("w_type_eq", args, TBool)
+                return Some(if op == Eq { r } else { RWords([self.alu(x64.op_xor(), word(r), Opd { v: -1, c: 1 })]) })
+            }
+            let r = self.run("w_type_cmp", args, TFixed(true, 32))
+            let d = self.int()
+            self.put({ lir.ins(OSetIf) with d, a: word(r), x: 0, z: 1, k: cc_of(op, false) })
+            Some(RWords([d]))
         },
         _ => None,
     }
@@ -2273,8 +2309,38 @@ fn thunk_args(mut self: Quick, th: mc.Th) -> List[Given] {
 fn rhs(mut self: Quick, r: ir.Rhs, t: types.Ty, want: Int) -> Rep {
     match self.direct(r, t, want) {
         Some(v) => v,
-        None => self.thunk(r, t, want),
+        None => match if self.lending { None } else { self.m.planned(r, t) } {
+            Some(p) => self.plan(p, t, want),
+            None => self.thunk(r, t, want),
+        },
     }
+}
+
+// One call of the runtime's (mc.planned).
+fn plan(mut self: Quick, p: mc.Plan, t: types.Ty, want: Int) -> Rep {
+    let mut args: List[Given] = []
+    let s = if p.out { self.new_slot(t) } else { 0 }
+    if p.out {
+        args.push(Word(SAt(s, 0)))
+    }
+    for a in p.args {
+        args.push(match a {
+            PutVal(x, u) => Value(self.taken(x, u), u),
+            PutAt(x, u) => {
+                let r = self.taken(x, u)
+                let at = self.in_slot(r, u)
+                Word(SAt(at, 0))
+            },
+            PutSym(i) => Word(SSym(i)),
+            PutNum(n) => Word(SImm(n)),
+            PutWhere(sp) => self.at_span(sp),
+        })
+    }
+    if !p.out {
+        return self.invoke(p.f, -1, args, t, want, true, false)
+    }
+    let _ = self.invoke(p.f, -1, args, TUnit, -1, true, false)
+    if self.kinds(t).is_empty() { RSlot(s) } else { self.load(at_slot(s, 0), t) }
 }
 
 fn direct(mut self: Quick, r: ir.Rhs, t: types.Ty, want: Int) -> Option[Rep] {
@@ -2307,6 +2373,22 @@ fn direct(mut self: Quick, r: ir.Rhs, t: types.Ty, want: Int) -> Option[Rep] {
             let k = self.read_word(c)
             let target = self.load_word(at_reg(k, 8), 8, false)
             Some(self.invoke("", target, [Word(SReg(k))] + args, t, want, true, false))
+        },
+        CallDyn(k, ps, _, recv, xs) => {
+            if ps.any(mc.has_simd) || mc.has_simd(t) {
+                return None
+            }
+            let args = self.args_of([mc.looked(recv)] + xs, [ir.atom_ty(mc.receiver(recv))] + ps)?
+            // the `dyn` value: the first argument, or at the place that is
+            let me = match (recv, args[0]) {
+                (ByValue(a), _) => self.read_word(a),
+                (_, Word(SAt(s, off))) => self.lent_word(s, off),
+                (_, Word(SReg(p))) => self.load_word(at_reg(p, 0), 8, false),
+                _ => panic("quick: a receiver"),
+            }
+            let vt = self.load_word(at_reg(me, 8), 8, false)
+            let target = self.load_word(at_reg(vt, 24 + 8 * k), 8, false)
+            Some(self.invoke("", target, args, t, want, true, false))
         },
         Flip(a) => {
             let v = self.read_word(a)
@@ -2373,6 +2455,11 @@ fn direct(mut self: Quick, r: ir.Rhs, t: types.Ty, want: Int) -> Option[Rep] {
             self.put({ i with op: OSetIf, d })
             Some(RWords([d]))
         },
+        PatTest(a, _, p) if mc.known_match(a, p).is_some() => {
+            let d = self.int()
+            self.put({ lir.ins(OConst) with d, x: if mc.known_match(a, p) == Some(true) { 1 } else { 0 } })
+            Some(RWords([d]))
+        },
         PatTest(a, pt, p) => {
             let _ = ir.atom_var(a)?
             if !self.m.pat_ok(pt, p) {
@@ -2425,7 +2512,7 @@ fn direct(mut self: Quick, r: ir.Rhs, t: types.Ty, want: Int) -> Option[Rep] {
 fn format(mut self: Quick, ps: List[ir.IPart]) -> Option[Rep] {
     for p in ps {
         match p {
-            IVal(_, t) | IValQ(_, t) => if mc.show_fn(t) == "" {
+            IVal(_, t) | IValQ(_, t) => if !mc.describable(t) {
                 return None
             },
             _ => {},
@@ -2444,6 +2531,13 @@ fn format(mut self: Quick, ps: List[ir.IPart]) -> Option[Rep] {
                 let top = match p {
                     IVal(..) => 1,
                     _ => 0,
+                }
+                if mc.show_fn(t) == "" {
+                    let r = self.read_as(a, t)
+                    let s = self.in_slot(r, t)
+                    let d = self.m.type_of(t)
+                    self.quiet("w_type_show", [Word(SAt(buf, 0)), Word(SAt(s, 0)), Word(SSym(d)), Word(SImm(top))])
+                    continue
                 }
                 let x = Value(self.read_as(a, t), t)
                 self.quiet(mc.show_fn(t), [Word(SAt(buf, 0)), x, Word(SImm(top))])
@@ -2604,6 +2698,19 @@ fn prim(mut self: Quick, name: Str, pt: types.Ty, xs: List[ir.Atom], sp: ast.Spa
             let x = self.read(xs[1])
             let s = self.in_slot(x, e)
             Some(self.run("w_list_contains", [l, Word(SAt(s, 0)), Word(SImm(mc.key_kind(e) ?? 0))], TBool))
+        },
+        ("list_contains", TList(e)) if mc.describable(e) => {
+            let l = Word(SReg(self.read_word(xs[0])))
+            let x = self.read_as(xs[1], e)
+            let s = self.in_slot(x, e)
+            let d = self.m.type_of(e)
+            Some(self.run("w_list_has", [l, Word(SAt(s, 0)), Word(SSym(d))], TBool))
+        },
+        ("list_sort", TList(e)) if mc.describable(e) => {
+            let l = Word(SReg(self.read_word(xs[0])))
+            let ed = self.m.elem(e)
+            let d = self.m.type_of(e)
+            Some(self.run("w_list_sort", [l, Word(SSym(ed)), Word(SSym(d))], t))
         },
         ("bytes_of", _) => {
             let mut args: List[Given] = []
@@ -3608,7 +3715,11 @@ pub fn unit(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], fns
     let mut natives: List[ir.Fn] = []
     for f in fns {
         if mc.native_ok(f) {
-            q.function(f)
+            if mc.plain_only(f.body) {
+                q.m.function(f, true)
+            } else {
+                q.function(f)
+            }
             natives.push(f)
         } else {
             q.m.side.push(f)

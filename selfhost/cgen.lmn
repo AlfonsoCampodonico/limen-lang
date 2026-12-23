@@ -3734,16 +3734,33 @@ fn contents(self: Cg, t: types.Ty) -> List[types.Ty] {
     }
 }
 
+// Whether `r` calls what of the runtime needs OpenSSL (where `prim` and
+// `call_c` set `tls`).
+pub fn uses_openssl(r: ir.Rhs) -> Bool {
+    match r {
+        CallC(cs, _, _, _) => cs.lib == "limen" && ["limen_crypto", "limen_quic_conn", "limen_quic_listener"].contains(cs.sym),
+        Prim("cap_get" | "cap_start_tls" | "cap_connect_tls" | "cap_trusting" | "cap_presenting" | "cap_on_tls", _, _, _) => true,
+        Prim("cap_offering", TCap("Net"), _, _) => true,
+        _ => false,
+    }
+}
+
+// Whether `r` calls SQLite, for the std `sql` module.
+pub fn uses_sqlite(r: ir.Rhs) -> Bool {
+    match r {
+        CallC(cs, _, [], _) => cs.trusted && (cs.lib == "sqlite3" || cs.lib == "limen" && ["limen_sql_run", "limen_sql_open"].contains(cs.sym)),
+        _ => false,
+    }
+}
+
 // Whether `r` is C that any program may link: it names no function of the
-// program, no foreign one, and nothing of the runtime's that needs OpenSSL
-// (where `prim` and `call_c` set `tls`).
+// program, and no foreign one but the std modules'.
 pub fn stands_alone(r: ir.Rhs) -> Bool {
     match r {
         // the runtime's own functions (call_c)
+        CallC(_, _, [], _) if uses_openssl(r) || uses_sqlite(r) => true,
         CallC(cs, _, [], _) => cs.trusted && ["limen_copy", "limen_handle_new", "limen_handle_acquire", "limen_handle_release", "limen_handle_close", "limen_bytes_int", "limen_bytes_float", "limen_float_bits", "limen_float_from_bits", "limen_hash_blocks", "limen_crc32", "limen_runtime_stats", "limen_eprint", "limen_panic_where", "limen_arena_open", "limen_arena_close"].contains(cs.sym),
         Call(..) | CallMut(..) | MkClosure(..) | MkDyn(..) | CallC(..) | Static(..) => false,
-        Prim("cap_get" | "cap_start_tls" | "cap_connect_tls" | "cap_trusting" | "cap_presenting" | "cap_on_tls", _, _, _) => false,
-        Prim("cap_offering", TCap("Net"), _, _) => false,
         _ => true,
     }
 }
