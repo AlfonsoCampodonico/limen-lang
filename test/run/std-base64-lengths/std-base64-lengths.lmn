@@ -1,0 +1,51 @@
+use base64
+
+// Eight characters are read and written at a time, and what is left over one
+// group at a time: every length up to 40, both alphabets, and a wrong
+// character at every place. The expected sums come from Python's base64.
+fn sum(s: Str) -> Int {
+    s.bytes().fold(7, |a, b| (a * 1000003 + b) % 998244353)
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    // all 256 bytes, in an order that gives all 64 characters at every place
+    let data = bytes((0..<256).map(|i| i * 151 & 255))
+    out.print(base64.encode(data.slice(0, 48)))
+    out.print(base64.encode_url(data.slice(0, 48)))
+    let mut all = ""
+    let mut wrong = 0
+    for n in 0..<41 {
+        let d = data.slice(3 * n, 4 * n)
+        all = all + base64.encode(d) + base64.encode_url(d)
+        if base64.decode(base64.encode(d)) != Ok(d) || base64.decode_url(base64.encode_url(d)) != Ok(d) {
+            wrong = wrong + 1
+        }
+    }
+    out.print("{sum(all)} {sum(base64.encode(data))} {wrong}")
+    // every byte that is not in the alphabet is refused, at its place
+    let good = "Mk0xZnRo+/8AaBcD"
+    let mut refused = 0
+    for at in 0..<16 {
+        // but `=` at the end, which is padding
+        for b in (0..<256).filter(|b| at < 15 || b != 61) {
+            let mut t = good.to_bytes()
+            t[at] = b
+            let letter = b >= 65 && b <= 90 || b >= 97 && b <= 122 || b >= 47 && b <= 57 || b == 43
+            match base64.decode(t.to_str()) {
+                Ok(d) => {
+                    if base64.encode(d) != t.to_str() || !letter {
+                        out.print("wrong: {at} {b}")
+                    }
+                },
+                Err(e) => {
+                    if letter || !e.ends_with("at byte {at}") {
+                        out.print("wrong: {at} {b} {e}")
+                    }
+                    refused = refused + 1
+                },
+            }
+        }
+    }
+    out.print("{refused} refused")
+}

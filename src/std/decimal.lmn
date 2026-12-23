@@ -60,7 +60,11 @@ pub fn zero() -> Decimal {
 
 // The Decimal equal to `n`.
 pub fn from_int(n: Int) -> Decimal {
-    build(bigint.from_int(n), 0)
+    if n.abs() < 1000000000000000000 && n != -9223372036854775807 - 1 {
+        build_int(n, 0)
+    } else {
+        build(bigint.from_int(n), 0)
+    }
 }
 
 // The Decimal equal to `n`.
@@ -88,7 +92,7 @@ pub fn from_float(f: Float) -> Option[Decimal] {
 // spaces, `_`, `NaN` and `Infinity` are not read. Every digit is kept:
 // nothing is rounded. The error names the byte where it went wrong.
 pub fn parse(s: Str) -> Result[Decimal, Str] {
-    let bs = s.bytes()
+    let bs = s.to_bytes()
     let n = bs.len()
     let mut i = 0
     let neg = n > 0 && bs[0] == 45
@@ -97,6 +101,7 @@ pub fn parse(s: Str) -> Result[Decimal, Str] {
     }
     // the digits without the point, and how many come after it
     let mut ds = bytes([])
+    ds.reserve(n)
     let mut after = 0
     let mut point = false
     while i < n && (bs[i] >= 48 && bs[i] <= 57 || bs[i] == 46 && !point) {
@@ -208,17 +213,31 @@ pub fn to_str(self: Decimal) -> Str {
     if self.sign == 0 {
         return "0"
     }
-    let ds = self.plain_digits()
+    let ds = self.plain_digits().to_bytes()
     let e = self.sign * self.exp
     let k = ds.len()
-    let lead = if self.sign < 0 { "-" } else { "" }
-    if e <= 0 {
-        lead + "0." + zeros(-e) + ds
-    } else if e >= k {
-        lead + ds + zeros(e - k)
-    } else {
-        lead + ds.slice(0, e) + "." + ds.slice(e, k)
+    let mut out = bytes([])
+    out.reserve(k + e.abs() + 3)
+    if self.sign < 0 {
+        out.push(45)
     }
+    if e <= 0 {
+        out.push(48)
+        out.push(46)
+        out.push_all(bytes_of(48, -e))
+        out.push_all(ds)
+    } else if e >= k {
+        out.push_all(ds)
+        out.push_all(bytes_of(48, e - k))
+    } else {
+        for i in 0..<k {
+            if i == e {
+                out.push(46)
+            }
+            out.push(ds[i])
+        }
+    }
+    out.to_str()
 }
 
 // The number with exactly `places` digits after the point, rounded
@@ -289,6 +308,12 @@ pub fn abs(self: Decimal) -> Decimal {
 
 // The sum, exactly.
 pub fn add(self: Decimal, o: Decimal) -> Decimal {
+    let (n, k) = (self.count(), o.count())
+    let (x, y) = (self.sign * self.exp - n, o.sign * o.exp - k)
+    // both as Ints of at most 18 digits, with the same power of ten
+    if n <= 18 && k <= 18 && n + (x - y).max(0) <= 18 && k + (y - x).max(0) <= 18 {
+        return build_int(self.whole() * tens(x - y) + o.whole() * tens(y - x), x.min(y))
+    }
     let (a, x) = self.parts()
     let (b, y) = o.parts()
     if x <= y {
@@ -305,6 +330,10 @@ pub fn sub(self: Decimal, o: Decimal) -> Decimal {
 
 // The product, exactly.
 pub fn mul(self: Decimal, o: Decimal) -> Decimal {
+    let (n, k) = (self.count(), o.count())
+    if n + k <= 18 {
+        return build_int(self.whole() * o.whole(), self.sign * self.exp - n + o.sign * o.exp - k)
+    }
     let (a, x) = self.parts()
     let (b, y) = o.parts()
     build(a.mul(b), x + y)
@@ -318,6 +347,11 @@ pub fn div(self: Decimal, o: Decimal, places: Int, mode: Rounding) -> Decimal {
     if o.sign == 0 {
         panic("division by zero")
     }
+    let (n, m) = (self.count(), o.count())
+    let up = self.sign * self.exp - n - o.sign * o.exp + m + places
+    if n <= 18 && m <= 18 && n + up.max(0) <= 18 && m + (-up).max(0) <= 18 {
+        return build_int(div_round_int(self.whole() * tens(up), o.whole() * tens(-up), mode), -places)
+    }
     let (a, x) = self.parts()
     let (b, y) = o.parts()
     let k = x - y + places
@@ -330,10 +364,15 @@ pub fn div(self: Decimal, o: Decimal, places: Int, mode: Rounding) -> Decimal {
 // half-up. A negative `places` rounds to tens, hundreds and so on. A
 // number that already has no more digits than that is unchanged.
 pub fn round(self: Decimal, places: Int, mode: Rounding) -> Decimal {
-    let (c, x) = self.parts()
-    if x >= -places {
+    let n = self.count()
+    let off = n - self.sign * self.exp - places
+    if off <= 0 {
         return self
     }
+    if n <= 18 && off <= 18 {
+        return build_int(div_round_int(self.whole(), tens(off), mode), -places)
+    }
+    let (c, x) = self.parts()
     build(div_round(c, bigint.pow10(-places - x), mode), -places)
 }
 
@@ -365,16 +404,7 @@ fn div_round(n: bigint.BigInt, d: bigint.BigInt, mode: Rounding) -> bigint.BigIn
     // the quotient lies between q and the next number away from zero
     let neg = n.is_negative() != d.is_negative()
     let half = r.abs().add(r.abs()).cmp(d.abs())
-    let away = match mode {
-        Down => false,
-        Up => true,
-        Floor => neg,
-        Ceiling => !neg,
-        HalfUp => half >= 0,
-        HalfDown => half > 0,
-        HalfEven => half > 0 || half == 0 && !q.rem(bigint.from_int(2)).is_zero(),
-    }
-    if !away {
+    if !away(mode, neg, half, half == 0 && !q.rem(bigint.from_int(2)).is_zero()) {
         q
     } else if neg {
         q.sub(bigint.one())
@@ -383,37 +413,136 @@ fn div_round(n: bigint.BigInt, d: bigint.BigInt, mode: Rounding) -> bigint.BigIn
     }
 }
 
+// `div_round` for numbers of at most 18 digits.
+fn div_round_int(n: Int, d: Int, mode: Rounding) -> Int {
+    let q = n / d
+    let r = n % d
+    if r == 0 {
+        return q
+    }
+    let neg = n < 0 != (d < 0)
+    let half = r.abs() * 2 - d.abs()
+    if !away(mode, neg, half, q % 2 != 0) {
+        q
+    } else if neg {
+        q - 1
+    } else {
+        q + 1
+    }
+}
+
+// Whether to take the number away from zero of the two that a quotient lies
+// between: `neg` when it is negative, `half` below, equal to or above 0 as it
+// is to the halfway point, and `odd` when the number nearer zero is odd.
+fn away(mode: Rounding, neg: Bool, half: Int, odd: Bool) -> Bool {
+    match mode {
+        Down => false,
+        Up => true,
+        Floor => neg,
+        Ceiling => !neg,
+        HalfUp => half >= 0,
+        HalfDown => half > 0,
+        HalfEven => half > 0 || half == 0 && odd,
+    }
+}
+
+// 10 to the power `n`, at most 18; 1 when `n` is below 0.
+fn tens(n: Int) -> Int {
+    let mut p = 1
+    for i in 0..<n {
+        p = p * 10
+    }
+    p
+}
+
+// How many digits are stored.
+fn count(self: Decimal) -> Int {
+    if self.sign < 0 {
+        self.digits.len() - 1
+    } else {
+        self.digits.len()
+    }
+}
+
+// The stored digits as an Int with the number's sign; there are at most 18.
+fn whole(self: Decimal) -> Int {
+    let ds = self.digits.to_bytes()
+    let mut n = 0
+    if self.sign < 0 {
+        for i in 0..<ds.len() - 1 {
+            n = n * 10 + ds[i] - 57
+        }
+    } else {
+        for i in 0..<ds.len() {
+            n = n * 10 + ds[i] - 48
+        }
+    }
+    n
+}
+
 // The number as `c` times 10 to the power `x`, where `c` does not end in
 // 0 (and both are 0 for zero).
 fn parts(self: Decimal) -> (bigint.BigInt, Int) {
     if self.sign == 0 {
         return (bigint.zero(), 0)
     }
-    let ds = self.plain_digits()
+    let x = self.sign * self.exp - self.count()
     // 18 digits fit an Int, which is read faster
-    let short = if ds.len() <= 18 { ds.parse_int() } else { None }
-    let c = match short {
-        Some(n) => bigint.from_int(n),
-        None => match bigint.parse(ds) {
-            Ok(c) => c,
-            Err(e) => panic("decimal: not a Decimal made by this module: {e}"),
-        },
+    if self.count() <= 18 {
+        return (bigint.from_int(self.whole()), x)
     }
-    (if self.sign < 0 { c.neg() } else { c }, self.sign * self.exp - ds.len())
+    let c = match bigint.parse(self.plain_digits()) {
+        Ok(c) => c,
+        Err(e) => panic("decimal: not a Decimal made by this module: {e}"),
+    }
+    (if self.sign < 0 { c.neg() } else { c }, x)
 }
 
 // `c` times 10 to the power `x`.
 fn build(c: bigint.BigInt, x: Int) -> Decimal {
-    if c.is_zero() {
-        return zero()
+    if let Some(n) = c.to_int() {
+        if n > -1000000000000000000 && n < 1000000000000000000 {
+            return build_int(n, x)
+        }
     }
     let text = c.abs().to_str()
     let mut hi = text.len()
-    let bs = text.bytes()
+    let bs = text.to_bytes()
     while bs[hi - 1] == 48 {
         hi = hi - 1
     }
     stored(c.is_negative(), text.len() + x, text.slice(0, hi))
+}
+
+// `c`, which has at most 19 digits, times 10 to the power `x`.
+fn build_int(c: Int, x: Int) -> Decimal {
+    if c == 0 {
+        return zero()
+    }
+    let mut n = c.abs()
+    let mut exp = x
+    while n % 10 == 0 {
+        n = n / 10
+        exp = exp + 1
+    }
+    let mut k = 1
+    let mut top = 10
+    while k < 18 && n >= top {
+        top = top * 10
+        k = k + 1
+    }
+    if n >= top {
+        k = k + 1
+    }
+    let neg = c < 0
+    let mut out = bytes_of(58, if neg { k + 1 } else { k })
+    for i in 0..<k {
+        let d = n % 10
+        out[k - 1 - i] = if neg { 57 - d } else { 48 + d }
+        n = n / 10
+    }
+    let e = k + exp
+    Decimal { sign: if neg { -1 } else { 1 }, exp: if neg { -e } else { e }, digits: out.to_str() }
 }
 
 // The number 0.`ds` times 10 to the power `e`, negative when `neg`, as it
@@ -437,7 +566,7 @@ fn plain_digits(self: Decimal) -> Str {
 
 // Each digit of `ds` taken from 9.
 fn nines(ds: Str) -> Str {
-    let bs = ds.bytes()
+    let bs = ds.to_bytes()
     let mut out = bytes([])
     out.reserve(bs.len() + 1)
     for i in 0..<bs.len() {
