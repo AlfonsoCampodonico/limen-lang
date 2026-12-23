@@ -27,6 +27,7 @@ extern const WUiHooks *w_ui_hooks;
 #define UI_NO_HELPER   // iOS shows its dialogs for the program itself
 #include "limen_ui_files.h"
 #include "limen_ui_clip.h"
+#include "limen_ui_font.h"
 #include "limen_ui_draw.h"
 typedef void (*UiEvent)(int64_t id, int64_t seq, int64_t value, const char *text);
 
@@ -120,9 +121,18 @@ static UIColor *sketch_color(const UiMark *m) {
   c = [c resolvedColorWithTraitCollection:UITraitCollection.currentTraitCollection];
   return [c colorWithAlphaComponent:CGColorGetAlpha(c.CGColor) * MAX(m->much, 0)];
 }
+// The fixed-width font of code: the program's own (limen_ui_font.h), or the
+// system's.
+static UIFont *ui_fixed(double size, int face) {
+  UIFont *f = CFBridgingRelease(ui_own_font(size, face));
+  if (f) return f;
+  f = [UIFont monospacedSystemFontOfSize:size weight:face & 1 ? UIFontWeightBold : UIFontWeightRegular];
+  UIFontDescriptor *d = face & 2 ? [f.fontDescriptor fontDescriptorWithSymbolicTraits:f.fontDescriptor.symbolicTraits | UIFontDescriptorTraitItalic] : nil;
+  return d ? [UIFont fontWithDescriptor:d size:size] : f;
+}
 static UIFont *sketch_font(double size, int face) {
+  if (face & 4) return ui_fixed(size, face);
   UIFont *f = face & 1 ? [UIFont boldSystemFontOfSize:size] : [UIFont systemFontOfSize:size];
-  if (face & 4) f = [UIFont monospacedSystemFontOfSize:size weight:face & 1 ? UIFontWeightBold : UIFontWeightRegular];
   UIFontDescriptor *d = face & 2 ? [f.fontDescriptor fontDescriptorWithSymbolicTraits:f.fontDescriptor.symbolicTraits | UIFontDescriptorTraitItalic] : nil;
   return d ? [UIFont fontWithDescriptor:d size:size] : f;
 }
@@ -476,7 +486,7 @@ static void ui_new(int ident, char kind) {
     case 't': {
       UITextView *t = [[UITextView alloc] init];
       t.editable = NO;
-      t.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightRegular];
+      t.font = ui_fixed(13, 0);
       t.backgroundColor = UIColor.secondarySystemBackgroundColor;
       t.textContainerInset = UIEdgeInsetsMake(10, 8, 10, 8);
       t.layer.cornerRadius = 12;
@@ -487,7 +497,7 @@ static void ui_new(int ident, char kind) {
     case 'e': {
       LimenEditor *t = [[LimenEditor alloc] init];
       [t start:@""];
-      t.font = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleBody] scaledFontForFont:[UIFont monospacedSystemFontOfSize:15 weight:UIFontWeightRegular]];
+      t.font = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleBody] scaledFontForFont:ui_fixed(15, 0)];
       t.adjustsFontForContentSizeCategory = YES;
       t.backgroundColor = UIColor.secondarySystemBackgroundColor;
       t.textContainerInset = UIEdgeInsetsMake(12, 10, 12, 10);
