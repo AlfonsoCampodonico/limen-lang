@@ -6,9 +6,11 @@
 # (_build/ui/shot-0.png). On Linux it needs a Wayland session; without one,
 #   weston --backend=headless-backend.so --socket=wayland-9 &
 #   WAYLAND_DISPLAY=wayland-9 sh dev/ui/drive.sh ...
+# On macOS UI_BEHIND=1 keeps the window behind the others, without the keys,
+# and UI_LOOK=dark or light is what it is in.
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
-[ $# -ge 3 ] || { sed -n 2,9p "$0" >&2; exit 2; }
+[ $# -ge 3 ] || { sed -n 2,11p "$0" >&2; exit 2; }
 limen=$1 program=$2 UI_SCRIPT=$3
 shift 3
 out=$here/../../_build/ui
