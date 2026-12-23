@@ -23,6 +23,7 @@ use diag
 use eval_prims
 use eval_value
 use exhaust
+use ffi
 use ir
 use lower
 use types
@@ -120,11 +121,22 @@ struct Scan {
     found: Option[Str],
 }
 
+// What a runtime helper answers here when the module that calls it has the
+// same function written in Limen, for where C cannot do it.
+fn by_hand(cs: ffi.CSig) -> Option[eval_value.Value] {
+    match cs.sym {
+        "limen_hash_blocks" if cs.trusted => Some(VBytes(bytes([]))),
+        "limen_crc32" if cs.trusted => Some(VInt(-1)),
+        _ => None,
+    }
+}
+
 fn what_rhs(r: ir.Rhs) -> Option[Str] {
     match r {
         GroupNew(..) | Spawn(..) | GroupJoin(..) => Some("tasks"),
         ChanNew(..) | ChanSend(..) => Some("channels"),
         Select(..) | SelGot(..) => Some("select"),
+        CallC(cs, _, _, _) if by_hand(cs).is_some() => None,
         CallC(..) => Some("calls into C"),
         RootField(_, f) => match f {
             "stdout" | "stderr" | "stdin" | "clock" | "rand" => None,
@@ -943,6 +955,7 @@ fn rhs(mut self: Ev, mut env: Map[Int, eval_value.Value], t: types.Ty, r: ir.Rhs
             },
             _ => panic("eval: catch of a value that is not a closure"),
         },
+        CallC(cs, _, _, _) if by_hand(cs).is_some() => Ok(by_hand(cs) ?? VUnit),
         GroupNew(..) | Spawn(..) | GroupJoin(..) | ChanNew(..) | ChanSend(..) | Select(..) | SelGot(..) | CallC(..) => match what_rhs(r) {
             // (`refusal` has kept a program from getting here)
             Some(w) if self.counted => Err(Out("it uses {w}")),

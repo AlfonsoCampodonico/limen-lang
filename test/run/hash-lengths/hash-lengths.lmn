@@ -1,0 +1,51 @@
+use hash
+use compress
+
+// SHA-256, SHA-1, MD5 and CRC-32 of every length around the edges of their
+// blocks, from every place in a word, in one digest each. The numbers are
+// those of hashlib and zlib. `limen eval` has them from the code in Limen, a
+// built program from the instructions of the processor, if it has them.
+fn data(n: Int) -> Bytes {
+    let mut b = bytes_of(0, n)
+    let mut x = 12345
+    for i in 0..<n {
+        x = (x * 1103515245 + 12345) & 0x7fffffff
+        b[i] = x >> 16 & 255
+    }
+    b
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let all = data(700)
+    let mut a = hash.sha256_new()
+    let mut b = hash.sha1_new()
+    let mut c = hash.md5_new()
+    let mut crc = 0
+    let mut mix = 0
+    for n in 0..<140 {
+        let from = n * 7 % 16
+        let piece = all.slice(from, from + n)
+        a = a.update(hash.sha256(piece))
+        b = b.update(hash.sha1(piece))
+        c = c.update(hash.md5(piece))
+        crc = compress.crc32_more(crc, piece)
+        mix = (mix * 31 + compress.crc32(piece)) & 0xffffffffffff
+    }
+    out.print(a.finish_hex())
+    out.print(b.finish_hex())
+    out.print(c.finish_hex())
+    out.print("{crc} {mix}")
+    // whole, in two pieces cut anywhere, and several blocks at once
+    out.print(hash.sha256_hex(all))
+    out.print(hash.sha1_hex(all))
+    out.print("{compress.crc32(all)}")
+    let mut same = 0
+    for cut in 0..<14 {
+        let (x, y) = (all.slice(0, cut * 50), all.slice(cut * 50, all.len()))
+        if hash.sha256_new().update(x).update(y).finish() == hash.sha256(all) && hash.sha1_new().update(x).update(y).finish() == hash.sha1(all) && compress.crc32_more(compress.crc32(x), y) == compress.crc32(all) {
+            same = same + 1
+        }
+    }
+    out.print("{same}")
+}
