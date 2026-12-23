@@ -481,6 +481,7 @@ test "waits, then writes" (u: virtual Uart) {
 }
 ```
 
+- `limen gen CHIP.svd` writes these declarations from the file a chip's maker describes it in (section 17, Tools).
 - **The addresses are trusted.** A wrong one reaches another device, or none, which stops the program. So the declarations of a dependency count as C does: it needs a line in `[trust] foreign` to declare a device or a chip (E0320, section 18).
 
 ### Units of measure
@@ -3088,7 +3089,11 @@ color = { git = "https://example.com/color.git", tag = "v1.2.0" }     # v1.2.0, 
 yaml2 = { git = "https://example.com/yaml2.git", commit = "3f9c2e1" } # exactly this commit
 mine = { path = "parts/mine" }                                        # this directory
 ```
-
+- **`gen` for a microcontroller.** `limen gen CHIP.svd` writes the devices of a chip (section 4, Devices) from the CMSIS-SVD file its maker publishes: a `device` for each kind of peripheral, a `bits` type for each register with fields, an enum for a field whose values have names, and a `chip` with each peripheral at its address. `limen gen RP2350.svd --only UART0,DMA -o rp2350.lmn` writes two of them; without `--only`, all.
+  - Names are the file's, in small letters for registers and fields (`UARTDR` is `uart0.uartdr`) and in capitals for types. Peripherals derived from one another are one device: `UART0` and `UART1` are both a `Uart`. Registers numbered from 0 that are alike are an array, `CH0_CTRL` to `CH15_CTRL` `dma.ch[i].ctrl`.
+  - A register that is only read or only written says so. A field of one bit is a `Bool`, and its named values are in its comment. What reading or writing changes besides (`readAction`, `modifiedWriteValues`) is in the comment too.
+  - The file does not say which registers hold an address that the hardware reads or writes, and those have to be `Addr` for a program to be safe. `gen` takes the whole-word registers whose names say it (`READ_ADDR`, `M0AR`, `TXD_PTR`), lists them at the top of what it writes, and takes others with `--addr PERIPHERAL.REGISTER,...`. Compare that list with the chip's manual.
+  - What Limen has no form for, a register of 64 bits or one that is where another is, is left out, and named at the top.
 - **Versions.** A version is a tag `v1.2.3` (the `v` and the last numbers are optional), with an optional pre-release `-rc.1`, which comes before the version without it. `tag` asks for that version or a later **compatible** one: one with the same first number, or, while that is 0, the same second. `v1.4.0` does for `v1.2.0`, `v2.0.0` does not, nor does `v0.4.0` for `v0.3.0`. A tag that is not a version does only as itself, and a `commit` only for the same commit.
 - **Choosing.** A program has one version of each package: the latest that the program, or any package in it, asks for. The compiler starts from the program's lines, reads the limen.toml of each package at the version chosen so far, and repeats until nothing changes. No version is chosen that nobody wrote down, so a new release changes no build. A package is known by its name, and one repository has the same name however its URL is spelled (scheme, user, `.git` and a final `/` do not count).
 - **The program decides.** When the program's own line for a package has `commit` or `path`, that is what every package gets, whatever it asks for. When what is asked for does not fit together, E0325 says who asks for what, and gives such a line. Packages that depend on each other in a circle are E0326.

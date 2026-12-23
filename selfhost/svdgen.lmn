@@ -310,7 +310,9 @@ fn registers(x: Xml, up: Given, before: Str, base: Int, mut out: List[Reg]) {
                     access,
                     doc: ((if r.get("description") == "" { whole ?? "" } else { sentence(r.get("description")) }) + effects).trim(),
                     // a field with the register's name is its value
-                    fields: if whole.is_some() { [] } else { fields.map(|f| if f.name == name { { f with name: "value" } } else { f }) },
+                    fields: if whole.is_some() { [] } else {
+                        fields.map(|f| if f.name == name { { f with name: "value" } } else { f })
+                    },
                     addr: false,
                 })
             }
@@ -784,7 +786,7 @@ fn says_address(name: Str) -> Bool {
     }
     n.split("_").any(|w| {
         let w = w.bytes().filter(|c| !digit(c)).map(|c| c.to_char()).join("")
-["PAR", "MAR", "CPAR", "CMAR", "SPAR", "SMAR", "SAR", "DAR", "CSAR", "CDAR"].contains(w) || w.ends_with("PTR") || w.ends_with("DLAR")
+        ["PAR", "MAR", "CPAR", "CMAR", "SPAR", "SMAR", "SAR", "DAR", "CSAR", "CDAR"].contains(w) || w.ends_with("PTR") || w.ends_with("DLAR")
     })
 }
 
@@ -812,7 +814,7 @@ pub fn generate(text: Str, o: Opts) -> Result[Str, Str] {
             return Err("{o.file} is not an SVD file: {m}")
         },
     }
-    let ps = (doc.kid("peripherals").map(|p| p.all("peripheral")) ?? [])
+    let ps = doc.kid("peripherals").map(|p| p.all("peripheral")) ?? []
     if ps.is_empty() {
         return Err("{o.file} describes no peripherals")
     }

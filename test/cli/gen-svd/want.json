@@ -1,0 +1,166 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "a chip's devices",
+      "run": [
+        "limen",
+        "gen",
+        "chip.svd",
+        "--addr",
+        "DMA.CH0_TARGET",
+        "-o",
+        "demo.lmn"
+      ],
+      "exit": 0,
+      "stdout": ""
+    },
+    {
+      "name": "as they were",
+      "run": [
+        "diff",
+        "expected.lmn",
+        "demo.lmn"
+      ],
+      "exit": 0,
+      "stdout": ""
+    },
+    {
+      "name": "formatted",
+      "run": [
+        "limen",
+        "fmt",
+        "--check",
+        "demo.lmn"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "a driver of them",
+      "run": [
+        "limen",
+        "test",
+        "main.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "2 tests, 0 failed"
+      ]
+    },
+    {
+      "name": "some of them",
+      "run": [
+        "limen",
+        "gen",
+        "chip.svd",
+        "--only",
+        "uart1"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "limen gen chip.svd --only uart1",
+        "    uart1: Uart at 0x4001_4000,\n}"
+      ],
+      "stdout_lacks": [
+        "uart0:",
+        "Dma"
+      ]
+    },
+    {
+      "name": "no such peripheral",
+      "run": [
+        "limen",
+        "gen",
+        "chip.svd",
+        "--only",
+        "UART"
+      ],
+      "exit": 1,
+      "stderr": "limen: chip.svd has no peripheral UART; it has UART0, UART1, DMA, EMPTY\n"
+    },
+    {
+      "name": "no address there",
+      "run": [
+        "limen",
+        "gen",
+        "chip.svd",
+        "--addr",
+        "CTRL"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "UART0.CTRL holds no address"
+      ]
+    },
+    {
+      "name": "no such register",
+      "run": [
+        "limen",
+        "gen",
+        "chip.svd",
+        "--addr",
+        "FOO"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "chip.svd has no register FOO"
+      ]
+    },
+    {
+      "name": "a header's option",
+      "run": [
+        "limen",
+        "gen",
+        "chip.svd",
+        "--lib",
+        "z"
+      ],
+      "exit": 2,
+      "stderr_has": [
+        "--lib is not for a chip's description"
+      ]
+    },
+    {
+      "name": "a chip's option",
+      "run": [
+        "limen",
+        "gen",
+        "x.h",
+        "--only",
+        "z"
+      ],
+      "exit": 2,
+      "stderr_has": [
+        "--only is for a chip's description, CHIP.svd"
+      ]
+    },
+    {
+      "write": {
+        "bad.svd": "<html><p></html>",
+        "none.svd": "hello"
+      }
+    },
+    {
+      "name": "not one",
+      "run": [
+        "limen",
+        "gen",
+        "bad.svd"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "bad.svd is not an SVD file: "
+      ]
+    },
+    {
+      "name": "nor is this",
+      "run": [
+        "limen",
+        "gen",
+        "none.svd"
+      ],
+      "exit": 1,
+      "stderr": "limen: none.svd is not an SVD file: it has no `<device>`\n"
+    }
+  ]
+}

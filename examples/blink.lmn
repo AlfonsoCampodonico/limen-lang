@@ -1,0 +1,96 @@
+// Blinks the green LED of a Raspberry Pi Pico 2, which is on GPIO 25:
+//
+//     limen build --target rp2350 examples/blink.lmn -o blink
+//
+// and copy blink.uf2 to the drive the board is when it is plugged in with
+// BOOTSEL held. The registers here are the few it needs; `limen gen
+// RP2350.svd` writes all of the chip's.
+
+bits Blocks: UInt32 {
+    io_bank0: Bool at 6,
+    pads_bank0: Bool at 9,
+}
+
+// What is held in reset, and what has come out of it.
+device Resets {
+    reset: Blocks at 0x00,
+    done: read Blocks at 0x08,
+}
+
+bits PinControl: UInt32 {
+    // who drives the pin; 5 is the processor
+    function: UInt8 at 0..=4,
+}
+
+device Pin {
+    control: PinControl at 0x04,
+}
+
+device Pins {
+    pin: Array[Pin, 48] at 0x000 step 0x08,
+}
+
+bits Pad: UInt32 {
+    output_off: Bool at 7,
+    // cut off from the rest of the chip, as it is after a reset
+    isolated: Bool at 8,
+}
+
+device Pads {
+    pad: Array[Pad, 48] at 0x04,
+}
+
+// The processor's own way to the pins, a bit for each.
+device Gpio {
+    out_flip: write UInt32 at 0x28,
+    enable_set: write UInt32 at 0x38,
+}
+
+chip Rp2350 {
+    resets: Resets at 0x4002_0000,
+    pins: Pins at 0x4002_8000,
+    pads: Pads at 0x4003_8000,
+    gpio: Gpio at 0xd000_0000,
+}
+
+// Pin `n`, driven by the processor.
+struct Led {
+    gpio: Gpio,
+    mask: UInt32,
+}
+
+fn led(chip: Rp2350, n: Int) -> Led {
+    chip.resets.reset.update(|r| { r with io_bank0: false, pads_bank0: false })
+    while !(chip.resets.done.read().io_bank0 && chip.resets.done.read().pads_bank0) {}
+    let mask = (1 << n).to_uint32()
+    chip.gpio.enable_set.write(mask)
+    chip.pins.pin[n].control.write({ PinControl.from_bits(0) with function: 5 })
+    chip.pads.pad[n].update(|p| { p with output_off: false, isolated: false })
+    Led { gpio: chip.gpio, mask }
+}
+
+fn flip(self: Led) {
+    self.gpio.out_flip.write(self.mask)
+}
+
+@os("bare")
+fn main(root: Root) {
+    let l = led(root.chip, 25)
+    while true {
+        l.flip()
+        root.clock.sleep(500ms)
+    }
+}
+
+@os("linux", "macos", "wasi")
+fn main(root: Root) {
+    root.stderr.print("this is a program for a Pico 2: limen build --target rp2350 blink.lmn")
+}
+
+test "flips its own pin and no other" (gpio: virtual Gpio) {
+    let l = Led { gpio, mask: 0x200_0000 }
+    l.flip()
+    l.flip()
+    assert_eq(gpio.out_flip.writes(), [0x200_0000, 0x200_0000])
+    assert_eq(gpio.enable_set.writes(), [])
+}

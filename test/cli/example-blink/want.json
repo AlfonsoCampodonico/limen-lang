@@ -1,0 +1,47 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "its tests",
+      "run": [
+        "limen",
+        "test",
+        "@TEST@/../examples/blink.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "1 test, 0 failed"
+      ]
+    },
+    {
+      "name": "on a computer",
+      "run": [
+        "limen",
+        "run",
+        "@TEST@/../examples/blink.lmn"
+      ],
+      "exit": 0,
+      "stdout": "",
+      "stderr_has": [
+        "a program for a Pico 2"
+      ]
+    },
+    {
+      "name": "for the board",
+      "when": "command -v zig",
+      "run": [
+        "limen",
+        "build",
+        "--target",
+        "rp2350",
+        "@TEST@/../examples/blink.lmn",
+        "-o",
+        "blink"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "blink.uf2: hold BOOTSEL"
+      ]
+    }
+  ]
+}
