@@ -27,6 +27,10 @@ picked=$(drive "$root/examples/chart_app.lmn" "1000 cd0 174 330;1500 q") || { ec
 # sheets: two over the first, the lower one is let go, then the program ends
 said=$(drive "$root/test/cli/ui-window-tests/two.lmn" "1000 cb0;2000 m1;3000 tf2 yo;4000 q1;5500 q") || { echo "ui_ios: the sheets failed"; exit 1; }
 case $said in *yo*"open: [2]"*) ;; *) echo "ui_ios: the sheets left $said"; exit 1 ;; esac
+# an editor, as in test/ui.sh
+said=$(drive "$root/test/cli/ui-window-tests/write.lmn" "1000 te0 é one;1500 cb0;2000 te0 two;2500 ze0;3000 cb1;3500 ze0;4000 te0 new;4500 cb1;5000 q") || { echo "ui_ios: the editor failed"; exit 1; }
+want=$(printf 'a.md 7 [é one**]\nb.md 3 [newB]')
+[ "$said" = "$want" ] || { echo "ui_ios: the editor left $said"; exit 1; }
 cat > fails.lmn <<'P'
 use ui
 

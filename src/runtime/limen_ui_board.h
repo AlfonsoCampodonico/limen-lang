@@ -63,3 +63,41 @@ static void ui_board_text(UiBoard *b, int what, int64_t seq, long long one, long
   ui_event(b->id, seq, what, s);
   free(s);
 }
+#ifdef __OBJC__
+/* How far into a text so many bytes of its UTF-8 are, and the other way. */
+static NSUInteger ui_units(NSString *s, NSInteger bytes) {
+  NSUInteger i = 0;
+  while (i < s.length && bytes > 0) {
+    unichar c = [s characterAtIndex:i];
+    BOOL pair = CFStringIsSurrogateHighCharacter(c) && i + 1 < s.length;
+    bytes -= c < 0x80 ? 1 : c < 0x800 ? 2 : pair ? 4 : 3;
+    i += pair ? 2 : 1;
+  }
+  return i;
+}
+static long long ui_bytes(NSString *s, NSUInteger units) {
+  long long n = 0;
+  for (NSUInteger i = 0; i < units && i < s.length; i++) {
+    unichar c = [s characterAtIndex:i];
+    BOOL pair = CFStringIsSurrogateHighCharacter(c) && i + 1 < s.length;
+    n += c < 0x80 ? 1 : c < 0x800 ? 2 : pair ? 4 : 3;
+    if (pair) i++;
+  }
+  return n;
+}
+/* What of `old` is not in `new`, whose part in its place is *with. */
+static NSRange ui_differs(NSString *old, NSString *new, NSRange *with) {
+  NSUInteger a = old.length, z = new.length, head = 0, tail = 0;
+  while (head < a && head < z && [old characterAtIndex:head] == [new characterAtIndex:head]) head++;
+  if (head && CFStringIsSurrogateHighCharacter([old characterAtIndex:head - 1])) head--;
+  while (tail < a - head && tail < z - head && [old characterAtIndex:a - 1 - tail] == [new characterAtIndex:z - 1 - tail]) tail++;
+  if (tail && CFStringIsSurrogateLowCharacter([old characterAtIndex:a - tail])) tail--;
+  *with = NSMakeRange(head, z - head - tail);
+  return NSMakeRange(head, a - head - tail);
+}
+/* An editor's text and what is selected in it, for the program; `texts` is
+   how many texts it has had. */
+static void ui_wrote(int ident, int64_t seq, int texts, NSString *s, NSRange at) {
+  ui_event(ident, seq, texts, [NSString stringWithFormat:@"%lld %lld %@", ui_bytes(s, at.location), ui_bytes(s, NSMaxRange(at)), s].UTF8String);
+}
+#endif

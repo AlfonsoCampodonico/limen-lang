@@ -4827,6 +4827,7 @@ fn main(root: Root) -> Result[(), IoError] {
 | `Drawing(sketch, text)` | shapes the program draws (Drawing, below); `text` says what they show, for screen readers |
 | `Clickable(sketch, text, fn(Float, Float) -> M)` | the same, and a message for each click in it, by where it was |
 | `Canvas(board, text, entries, fn(Input) -> M)` | a drawing that fills the room it is given, and hears the keys, the pointer and the wheel (Canvas, below); `text` says what it shows, for screen readers, and `entries` are the menu the other button brings up, `[]` for none |
+| `Editor(draft, text, fn(Str, Int, Int) -> M)` | text to write, many lines of it, in a fixed-width font (Editor, below); `text` says what it is, for screen readers |
 | `Grow(node)` | the node, taking the space its column or row has left; several share it |
 | `Disabled(node)` | the node, shown but not for use |
 
@@ -4871,6 +4872,7 @@ ui.Toolbar([ui.Action(ui.Plus, "New item", New), ui.Space, ui.Action(ui.Trash, "
 | `Disc(x, y, radius, ink)`, `Ring(x, y, radius, width, ink)` | a filled circle, or its line, from its middle |
 | `Words(x, y, text, size, side, ink)` | a line of text in the platform's font, `size` points tall, with `y` at its middle; `side` is `Beside`, starting at `x`, `Around` it or `Before` it |
 | `Lettered(x, y, text, size, bold, italic, side, ink)` | the same, in bold, italic or both |
+| `Coded(x, y, text, size, bold, side, ink)` | the same in the platform's fixed-width font, as code is written |
 | `Within(x, y, width, height, shapes)` | the shapes, seen only inside that box; one may hold another |
 | `Placed(x, y, picture)` | a `ui.Picture`, made by `ui.picture(width, height, shapes)`, with its top left corner there; what goes past its edges is not seen |
 
@@ -4915,6 +4917,20 @@ Cut, copy, paste, undo, redo and select all (`"X"`, `"C"`, `"V"`, `"Z"`, `"shift
 
 `examples/grid_app.lmn` is a grid that scrolls, selects and edits. Canvas is made for macOS first. On Linux it does all of the above but for this: scrolling with a trackpad stops with the fingers; an input method's unfinished text is not seen, and its choices are not placed, until the field is there; and the field is no smaller than GTK's least size for one. On macOS what is selected is always given with `from` before `to`, whichever way it was made.
 
+**Editor.** `ui.draft(key, text, from, to)` makes the `ui.Draft` an `Editor` shows: its text, and what is selected in it, in bytes, `from` and `to` the same for a caret. The message has the same three after each change of the text or of what is selected, `from` before `to`. The view has the last word on all three, as for a `Field`, so `step` keeps them all. What `step` changes in the text goes in where it differs: the rest stays where it is on screen, and the user can undo it as what they typed.
+
+`key` says which text it is, such as a file's name. With another key the editor starts afresh, with the new text, at what is selected in it, and with nothing to undo; what the user did to the last text and the program had not heard of yet is dropped, so it never lands in the new one.
+
+```
+struct Note { file: Str, text: Str, from: Int, to: Int }
+
+ui.Grow(ui.Editor(ui.draft(n.file, n.text, n.from, n.to), "The note", |s, from, to| Wrote(s, from, to)))
+```
+
+A window with an editor in it, however its columns and rows stand, has the view to its edges, as one with a canvas alone does, and opens as large.
+
+It writes what is typed, with no curly quotes or corrections, and has the platform's spelling marks on macOS. Cut, copy, paste, undo, redo and select all are its own, as in a `Field`. `Draft` may gain fields.
+
 **Files.** Under `--grant ui=files` a program can ask its user for a file, and gets that file and nothing else of the disk, whatever `Fs` it was granted: picking the file is what grants it.
 
 | Item | Meaning |
@@ -4947,7 +4963,7 @@ fn add_from(desk: Ui, inbox: Chan[Msg]) -> Result[(), IoError] {
 ui.Windows(list_of(a), a.open.map(|id| ui.Window(id, a.items[id].name, Closed(id), details(a.items[id]))))
 ```
 
-**Tests.** `ui.start(first, view, step)` runs the same three without a window, a display or a grant. `t.click(text)`, `t.enter(hint, text)` and `t.choose(text)` do what a user would to the first widget that matches and can be used, and give `false` when there is none; `click` presses the toolbar's buttons too and `choose` goes to the sidebar's places, and `enter` works its search field; `t.click_at(text, x, y)` clicks in the `Clickable` with those words, and `t.hear(text, input)` gives the `Canvas` with those words an `Input`; `t.menu(text)` chooses a line of the menus, or of a canvas's own; `t.close_window(title)` presses the close button of a window beside the first; all of them look at every window, the first one first; `t.tell(msg)` is a message from a task, `t.shows(text)` whether some widget shows exactly that, and `t.state` the state.
+**Tests.** `ui.start(first, view, step)` runs the same three without a window, a display or a grant. `t.click(text)`, `t.enter(hint, text)` and `t.choose(text)` do what a user would to the first widget that matches and can be used, and give `false` when there is none; `click` presses the toolbar's buttons too and `choose` goes to the sidebar's places, and `enter` works its search field; `t.click_at(text, x, y)` clicks in the `Clickable` with those words, and `t.hear(text, input)` gives the `Canvas` with those words an `Input`; `t.write(text, s, from, to)` leaves the `Editor` with those words holding `s`; `t.menu(text)` chooses a line of the menus, or of a canvas's own; `t.close_window(title)` presses the close button of a window beside the first; all of them look at every window, the first one first; `t.tell(msg)` is a message from a task, `t.shows(text)` whether some widget shows exactly that, and `t.state` the state.
 
 ```
 test "clicking" {
