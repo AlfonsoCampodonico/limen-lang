@@ -1015,32 +1015,38 @@ struct Choosable[M] {
     msg: Option[M],
 }
 
-fn listed[M](m: Menu[M]) -> List[Choosable[M]] {
+fn listed[M](m: Menu[M], mut out: List[Choosable[M]]) {
     let Menu(title, entries) = m
-    let mut out = [Choosable { fields: ["<", title, "", "u"], msg: None }]
+    out.push(Choosable { fields: ["<", title, "", "u"], msg: None })
     for e in entries {
-        out = out + entry(e, true)
+        entry(e, true, mut out)
     }
     out.push(Choosable { fields: [">", "", "", ""], msg: None })
-    out
 }
 
-fn entry[M](e: Entry[M], on: Bool) -> List[Choosable[M]] {
+// Into the one list: a program may have hundreds of lines, and each change
+// of its state lists them all.
+fn entry[M](e: Entry[M], on: Bool, mut out: List[Choosable[M]]) {
     let can = if on { "u" } else { "" }
-    let msg = |m: M| if on { Some(m) } else { None }
     match e {
-        Item(text, keys, m) => [Choosable { fields: ["i", text, keys, can], msg: msg(m) }],
-        Tick(text, keys, ticked, m) => [Choosable { fields: ["k", text, keys, if ticked { can + "t" } else { can }], msg: msg(m) }],
-        Off(x) => entry(x, false),
-        Line => [Choosable { fields: ["-", "", "", ""], msg: None }],
-        Submenu(m) => listed(m),
+        Item(text, keys, m) => out.push(Choosable { fields: ["i", text, keys, can], msg: if on { Some(m) } else { None } }),
+        Tick(text, keys, ticked, m) => out.push(Choosable { fields: ["k", text, keys, if ticked { can + "t" } else { can }], msg: if on { Some(m) } else { None } }),
+        Off(x) => entry(x, false, mut out),
+        Line => out.push(Choosable { fields: ["-", "", "", ""], msg: None }),
+        Submenu(m) => listed(m, mut out),
     }
 }
 
 // The lines of the menu the other button brings up in a canvas.
 fn aside[M](n: Node[M]) -> List[Choosable[M]] {
     match n {
-        Canvas(_, _, entries, _) => entries.flat_map(|e| entry(e, true)),
+        Canvas(_, _, entries, _) => {
+            let mut out = []
+            for e in entries {
+                entry(e, true, mut out)
+            }
+            out
+        },
         _ => [],
     }
 }
@@ -1066,7 +1072,13 @@ fn answer[M](panes: List[Pane[M]], mut o: Out) {
 
 fn menus[M](n: Node[M]) -> List[Choosable[M]] {
     match n {
-        Menus(ms, _) => ms.flat_map(listed),
+        Menus(ms, _) => {
+            let mut out = []
+            for m in ms {
+                listed(m, mut out)
+            }
+            out
+        },
         Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) => menus(x),
         _ => [],
     }
