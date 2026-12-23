@@ -46,12 +46,35 @@ fn view(a: App) -> ui.Node[Msg] {
         ui.Check("On", a.on, |b| On(b)),
         ui.Image(dot(), "a dot"),
         ui.Image("no picture".to_bytes(), "a broken picture"),
+        ui.Row([
+            ui.Drawing(shapes(), "every shape"),
+            ui.Clickable(shapes(), "shapes to click", |x, y| Line("{x} {y}\n")),
+            ui.Disabled(ui.Clickable(shapes(), "not to click", |_, _| Add)),
+        ]),
         ui.Progress(a.n.to_float() / 10.0),
         ui.Scroll(ui.Label("picked {a.pick}")),
         ui.Grow(ui.Rows(names, a.row, |i| Row(i))),
         ui.Text(a.log),
         ui.Row([ui.DefaultButton("Reset", Named("")), ui.IconButton(ui.Trash, "Empty the log", Line(""))]),
     ]))))
+}
+
+fn shapes() -> ui.Sketch {
+    let bend = [(10.0, 50.0), (30.0, 10.0), (50.0, 50.0)]
+    ui.sketch(180.0, 60.0, [
+        ui.Fill(bend, ui.Sheer(ui.Green, 0.5)),
+        ui.Stroke(bend, 2.0, ui.Purple),
+        ui.Box(60.0, 10.0, 20.0, 40.0, ui.Rgb(200, 80, 0)),
+        ui.Disc(100.0, 30.0, 12.0, ui.Accent),
+        ui.Ring(100.0, 30.0, 18.0, 3.0, ui.Red),
+        ui.Words(136.0, 10.0, "beside", 10.0, ui.Beside, ui.Plain),
+        ui.Words(150.0, 30.0, "around é", 10.0, ui.Around, ui.Faint),
+        ui.Words(150.0, 50.0, "before", 10.0, ui.Before, ui.Grey),
+        // nothing to see, and no harm
+        ui.Stroke([], 1.0, ui.Plain),
+        ui.Disc(0.0 / 0.0, 1.0 / 0.0, -3.0, ui.Yellow),
+        ui.Words(0.0, 0.0, "", 0.0, ui.Beside, ui.Orange),
+    ])
 }
 
 // a red pixel, as a PNG
@@ -100,6 +123,10 @@ test "every widget" {
     assert(t.shows("a\nb\n"))
     assert(t.click("Empty the log"))
     assert(!t.shows("a\nb\n"))
+    assert(t.click_at("shapes to click", 1.5, 2.0))
+    assert(t.shows("1.5 2.0\n"))
+    assert(!t.click_at("every shape", 1.0, 1.0))
+    assert(!t.click_at("not to click", 1.0, 1.0))
     assert(t.menu("Add"))
     assert(t.shows("Add 3"))
     assert(t.menu("Ticked"))

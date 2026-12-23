@@ -1,0 +1,103 @@
+/* The std `ui` module's drawings, the part both backends share; it is pasted
+   into limen_ui_gtk.c and limen_ui_mac.m (selfhost/sources.lmn).
+
+   A drawing arrives as text: its width and height, then its shapes, each a
+   letter and its numbers, all with a space after them:
+     s WIDTH COLOR n X Y...    a line through n points
+     f COLOR n X Y...          the inside of one
+     b X Y W H COLOR           a box, filled
+     d X Y R COLOR             a disc, filled
+     o X Y R WIDTH COLOR       a ring
+     w X Y SIZE SIDE COLOR len BYTES   words beside X (0), around it (1) or
+                               before it (2), Y through their middle
+   COLOR is two numbers: the red, green and blue as one, or, below 0, a
+   colour of the platform's (UI_PLAIN and on); and how much of it, 0 to 1. */
+#include <locale.h>
+#ifdef __APPLE__
+#include <xlocale.h>
+#endif
+enum { UI_PLAIN = -1, UI_FAINT = -2, UI_ACCENT = -3, UI_RED = -4, UI_ORANGE = -5, UI_YELLOW = -6, UI_GREEN = -7, UI_BLUE = -8, UI_PURPLE = -9, UI_GREY = -10 };
+typedef struct { char kind; double x, y, w, h, size, much; int side, color, n; double *at; char *text; } UiMark;
+typedef struct { double width, height; int n; UiMark *marks; } UiSketch;
+
+static void ui_sketch_free(UiSketch *s) {
+  if (!s) return;
+  for (int i = 0; i < s->n; i++) { free(s->marks[i].at); free(s->marks[i].text); }
+  free(s->marks);
+  free(s);
+}
+/* The toolkit may have set a locale whose decimals have a comma. */
+static double ui_sketch_num(const char **p, const char *end) {
+  static locale_t c;
+  if (!c) c = newlocale(LC_ALL_MASK, "C", NULL);
+  if (*p >= end) return 0;
+  char *to;
+  double x = strtod_l(*p, &to, c);
+  *p = to < end ? to + 1 : end;
+  return x;
+}
+/* data is followed by something that is not a number, as in a batch or a string */
+static UiSketch *ui_sketch(const char *data, size_t len) {
+  const char *p = data, *end = data + len;
+  UiSketch *s = calloc(1, sizeof *s);
+  if (!s) abort();
+  s->width = ui_sketch_num(&p, end);
+  s->height = ui_sketch_num(&p, end);
+  int room = 0;
+  while (p < end) {
+    if (s->n == room) {
+      room = room ? room * 2 : 16;
+      s->marks = realloc(s->marks, sizeof *s->marks * (size_t)room);
+      if (!s->marks) abort();
+    }
+    UiMark *m = &s->marks[s->n++];
+    memset(m, 0, sizeof *m);
+    m->kind = *p;
+    p = p + 2 < end ? p + 2 : end;
+    if (m->kind == 's') m->size = ui_sketch_num(&p, end);
+    else if (m->kind != 'f') {
+      m->x = ui_sketch_num(&p, end);
+      m->y = ui_sketch_num(&p, end);
+      m->w = ui_sketch_num(&p, end);
+      if (m->kind == 'b') m->h = ui_sketch_num(&p, end);
+      if (m->kind == 'o') m->size = ui_sketch_num(&p, end);
+      if (m->kind == 'w') m->side = (int)ui_sketch_num(&p, end);
+    }
+    m->color = (int)ui_sketch_num(&p, end);
+    m->much = ui_sketch_num(&p, end);
+    if (m->kind == 's' || m->kind == 'f') {
+      m->n = (int)ui_sketch_num(&p, end);
+      m->at = calloc((size_t)m->n * 2 + 1, sizeof *m->at);
+      if (!m->at) abort();
+      for (int i = 0; i < m->n * 2; i++) m->at[i] = ui_sketch_num(&p, end);
+    } else if (m->kind == 'w') {
+      size_t n = (size_t)ui_sketch_num(&p, end);
+      if (n > (size_t)(end - p)) n = (size_t)(end - p);
+      m->text = malloc(n + 1);
+      if (!m->text) abort();
+      memcpy(m->text, p, n);
+      m->text[n] = 0;
+      p = p + n + 1 < end ? p + n + 1 : end;
+    }
+  }
+  return s;
+}
+/* How much larger it is in a place so wide and tall, and where it starts. */
+static double ui_sketch_fit(const UiSketch *s, double width, double height, int grows, double *x, double *y) {
+  if (s->width <= 0 || s->height <= 0) return 0;
+  double by = width / s->width < height / s->height ? width / s->width : height / s->height;
+  if (!grows && by > 1) by = 1;
+  *x = (width - s->width * by) / 2;
+  *y = (height - s->height * by) / 2;
+  return by;
+}
+/* A click there, as the program hears it: in thousandths, or nothing beside it. */
+static int ui_sketch_hit(const UiSketch *s, double width, double height, int grows, double px, double py, char *out, size_t n) {
+  double x, y, by = ui_sketch_fit(s, width, height, grows, &x, &y);
+  if (by <= 0) return 0;
+  px = (px - x) / by;
+  py = (py - y) / by;
+  if (px < 0 || py < 0 || px > s->width || py > s->height) return 0;
+  snprintf(out, n, "%lld %lld", (long long)(px * 1000), (long long)(py * 1000));
+  return 1;
+}

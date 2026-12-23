@@ -41,12 +41,15 @@ want='[{"text":"two","done":false},{"text":"three","done":false},{"text":"four",
 [ "$got" = "$want" ] || { echo "ui: got $got"; echo "ui: want $want"; exit 1; }
 want=$(printf -- '- [ ] two\n- [ ] three\n- [ ] four\n- [x] five')
 [ "$(cat ../else/copy.md)" = "$want" ] || { echo "ui: the copy is"; cat ../else/copy.md; exit 1; }
+# a click in a drawing, which stands in the middle of its place
+picked=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/examples/chart_app.lmn" "1000 cd0 340 200;1500 q") || { echo "ui: the chart failed"; exit 1; }
+[ "$picked" = "Apr 281.10" ] || { echo "ui: the click picked $picked"; exit 1; }
 # screen readers, over a D-Bus session of their own
 if [ -n "$weston" ]; then
   dbus-run-session -- sh "$root/test/ui_reader.sh" "$limen" 2> "$tmp/bus.log" || { cat "$tmp/bus.log"; exit 1; }
 fi
 # the examples' own tests, which open no window
-for p in todo_app pods; do
+for p in todo_app chart_app pods; do
   "$limen" test "$root/examples/$p.lmn" || exit 1
 done
 echo "ui: ok"
