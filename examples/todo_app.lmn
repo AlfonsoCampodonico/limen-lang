@@ -1,11 +1,12 @@
 // A to-do list in a window of its own, kept in todo.json. The `ui` module
 // is experimental: on macOS the widgets are AppKit's, on Linux GTK's.
 //
-//   limen run examples/todo_app.lmn --grant ui=window --grant ui=files --grant fs=.
+//   limen run examples/todo_app.lmn --grant ui=window --grant ui=files --grant ui=clipboard --grant fs=.
 //
 // The File menu adds a list from any text file and saves a copy anywhere,
 // though the program can reach neither: the user picks the file, and
-// `ui=files` lets it have that one.
+// `ui=files` lets it have that one. The List menu copies the list and pastes
+// one, which `ui=clipboard` lets it do.
 //
 // The list is a value, `view` says what the window shows for it and `step`
 // changes it: neither can touch the file or the window, so the tests at the
@@ -38,6 +39,8 @@ enum Msg {
     ClearDone,
     AddFrom,
     SaveCopy,
+    CopyList,
+    PasteItems,
     // what came of asking
     Added(Str),
     NothingAdded(Str),
@@ -61,7 +64,7 @@ fn view(t: Todo) -> ui.Node[Msg] {
     let menus = [
         ui.Menu { title: "File", entries: if t.asking { files.map(|x| ui.Off(x)) } else { files } },
         ui.Menu { title: "View", entries: ["All", "To Do", "Done"].with_index().map(|x| ui.Tick(x.1, "{x.0 + 1}", t.show == x.0, Show(x.0))) },
-        ui.Menu { title: "List", entries: [if none { ui.Off(sweep) } else { sweep }] },
+        ui.Menu { title: "List", entries: [if none { ui.Off(sweep) } else { sweep }, ui.Line, ui.Item("Copy as Text", "shift+C", CopyList), ui.Item("Paste Items", "shift+V", PasteItems)] },
     ]
     let tools = [
         if t.asking { ui.NoAction(ui.Import, "Add from file") } else { ui.Action(ui.Import, "Add from file", AddFrom) },
@@ -99,6 +102,8 @@ fn step(mut t: Todo, m: Msg) {
         Show(i) => { t.show = i },
         ClearDone => { t.items = t.items.filter(|x| !x.done) },
         AddFrom | SaveCopy => { t.asking = true },
+        // for `main`, which has the clipboard
+        CopyList | PasteItems => {},
         Added(text) => {
             t.items = t.items + from_text(text)
             t.asking = false
@@ -159,6 +164,23 @@ fn save_copy(desk: Ui, items: List[Item]) -> Result[Msg, IoError] {
     Ok(NothingAdded(""))
 }
 
+fn paste_items(desk: Ui) -> Result[Msg, IoError] {
+    Ok(match ui.paste(desk)? {
+        Some(text) => Added(text),
+        None => NothingAdded("there is no text to paste"),
+    })
+}
+
+// What a message asks for that takes time.
+fn answer(desk: Ui, what: Msg, items: List[Item]) -> Result[Msg, IoError] {
+    match what {
+        AddFrom => add_from(desk),
+        SaveCopy => save_copy(desk, items),
+        PasteItems => paste_items(desk),
+        _ => ui.copy(desk, to_text(items)).map(|_| NothingAdded("")),
+    }
+}
+
 fn main(root: Root) -> Result[(), IoError] {
     let (fs, path) = (root.fs, "todo.json")
     let first = Todo { items: load(fs, path)?, draft: "", show: 0, trouble: "", asking: false }
@@ -170,8 +192,7 @@ fn main(root: Root) -> Result[(), IoError] {
     let _ = group g until closed.recv() {
         g.go(|| {
             while let Some((what, items)) = asks.recv() {
-                let done = if what == AddFrom { add_from(root.ui) } else { save_copy(root.ui, items) }
-                inbox.send(match done {
+                inbox.send(match answer(root.ui, what, items) {
                     Ok(m) => m,
                     Err(e) => NothingAdded("{e}"),
                 })
@@ -180,7 +201,7 @@ fn main(root: Root) -> Result[(), IoError] {
         end.set(ui.run(root.ui, "To do", first, inbox, view, |mut t: Todo, m: Msg| {
             let before = t.items
             step(mut t, m)
-            if m == AddFrom || m == SaveCopy {
+            if [AddFrom, SaveCopy, CopyList, PasteItems].contains(m) {
                 asks.send((m, t.items))
             }
             if t.items != before {

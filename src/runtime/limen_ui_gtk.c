@@ -56,6 +56,7 @@
 typedef struct { void (*help)(const char *name); void (*files)(void); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); } WUiHooks;
 extern const WUiHooks *w_ui_hooks;
 #include "limen_ui_files.h"
+#include "limen_ui_clip.h"
 #include "limen_ui_reader.h"
 typedef void (*UiEvent)(int64_t id, int64_t seq, int64_t value, const char *text);
 
@@ -883,6 +884,76 @@ void limen_ui_close(void) {
   g_idle_add(ui_close, NULL);
   pthread_mutex_unlock(&ui_mu);
 }
+
+/* ---------- the clipboard ---------- */
+
+/* What a task asks of the first thread. The task waits a while, and the last
+   of the two to be done with it frees it. */
+typedef struct { char *text; int64_t got; gboolean done, left; GCancellable *stop; } Clip;
+static pthread_cond_t uc_cv = PTHREAD_COND_INITIALIZER;
+static void ui_clip_free(Clip *c) {
+  g_free(c->text);
+  g_object_unref(c->stop);
+  g_free(c);
+}
+static void ui_clip_done(Clip *c, int64_t got) {
+  pthread_mutex_lock(&ui_mu);
+  c->got = got;
+  c->done = TRUE;
+  gboolean left = c->left;
+  pthread_cond_broadcast(&uc_cv);
+  pthread_mutex_unlock(&ui_mu);
+  if (left) ui_clip_free(c);
+}
+static void ui_clip_read(GObject *o, GAsyncResult *r, gpointer data) {
+  Clip *c = data;
+  GError *e = NULL;
+  char *s = gdk_clipboard_read_text_finish(GDK_CLIPBOARD(o), r, &e);
+  gboolean late = e && g_error_matches(e, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+  g_clear_error(&e);
+  /* nobody takes it once the task has gone */
+  pthread_mutex_lock(&ui_mu);
+  gboolean left = c->left;
+  pthread_mutex_unlock(&ui_mu);
+  ui_clip_done(c, s && !left ? ui_clip_keep(s, strlen(s)) : late ? UI_CLIP_LATE : UI_CLIP_NONE);
+  g_free(s);
+}
+static gboolean ui_clip_do(gpointer data) {
+  Clip *c = data;
+  if (!ui_window) { ui_clip_done(c, UI_CLIP_SHUT); return G_SOURCE_REMOVE; }
+  GdkClipboard *b = gtk_widget_get_clipboard(ui_window);
+  if (c->text) {
+    gdk_clipboard_set_text(b, c->text);
+    ui_clip_done(c, 0);
+  } else gdk_clipboard_read_text_async(b, c->stop, ui_clip_read, c);
+  return G_SOURCE_REMOVE;
+}
+static int64_t ui_clip(char *text) {
+  Clip *c = g_new0(Clip, 1);
+  c->text = text;
+  c->stop = g_cancellable_new();
+  struct timespec until;
+  clock_gettime(CLOCK_REALTIME, &until);
+  until.tv_sec += 5;
+  pthread_mutex_lock(&ui_mu);
+  if (!ui_isopen || ui_over) {
+    pthread_mutex_unlock(&ui_mu);
+    ui_clip_free(c);
+    return UI_CLIP_SHUT;
+  }
+  g_idle_add(ui_clip_do, c);
+  while (!c->done && pthread_cond_timedwait(&uc_cv, &ui_mu, &until) == 0) {}
+  gboolean done = c->done;
+  int64_t got = c->got;
+  c->left = TRUE;
+  if (!done) g_cancellable_cancel(c->stop);   /* only sets things off: it is read on the first thread */
+  pthread_mutex_unlock(&ui_mu);
+  if (!done) return UI_CLIP_LATE;
+  ui_clip_free(c);
+  return got;
+}
+int64_t limen_ui_copy(const char *text, int64_t len) { return ui_clip(g_utf8_make_valid(text, (gssize)len)); }
+int64_t limen_ui_paste(void) { return ui_clip(NULL); }
 
 /* ---------- the first thread ---------- */
 

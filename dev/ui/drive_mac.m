@@ -1,4 +1,5 @@
 // limen_ui_mac.m with a hand that works its widgets: drive_gtk.c's steps.
+#define UI_BOARD [NSPasteboard pasteboardWithName:@"limen-ui-drive"]   // the user's clipboard stays as it is
 #import "../../src/runtime/limen_ui_mac.m"
 #include <objc/runtime.h>
 #include <fcntl.h>

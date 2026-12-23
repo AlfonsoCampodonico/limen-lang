@@ -49,9 +49,9 @@ pub fn ui_gtk() -> Str {
     with_files(embed("../src/runtime/limen_ui_gtk.c")).replace("#include \"limen_ui_reader.h\"\n", embed("../src/runtime/limen_ui_reader.h"))
 }
 
-// The part they share, in the place of the line that includes it.
+// The parts they share, each in the place of the line that includes it.
 fn with_files(text: Str) -> Str {
-    text.replace("#include \"limen_ui_files.h\"\n", embed("../src/runtime/limen_ui_files.h"))
+    text.replace("#include \"limen_ui_files.h\"\n", embed("../src/runtime/limen_ui_files.h")).replace("#include \"limen_ui_clip.h\"\n", embed("../src/runtime/limen_ui_clip.h"))
 }
 
 // The allocator of static Linux programs (native.lmn, allocator).
