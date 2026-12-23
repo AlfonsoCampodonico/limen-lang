@@ -992,6 +992,8 @@ static void ui_new(int id, char kind) {
       g_signal_connect(gtk_text_view_get_buffer(t), "changed", G_CALLBACK(on_wrote), u);
       g_signal_connect(gtk_text_view_get_buffer(t), "mark-set", G_CALLBACK(on_mark), u);
       x = scrolled(u->inner, 120);
+      gtk_widget_remove_css_class(x, "limen-ground");   /* it is the page */
+      gtk_widget_add_css_class(x, "limen-page");
       break;
     }
     case 'a':
@@ -1847,6 +1849,7 @@ static void ui_look(void) {
   char *css = g_strdup_printf(
     ".limen .limen-ground { background: alpha(currentColor, 0.05); border: none; border-radius: %dpx; }\n"
     ".limen .limen-ground listview, .limen .limen-ground textview, .limen .limen-ground textview text { background: none; }\n"
+    ".limen .limen-page { border: none; border-radius: 0; }\n"
     ".limen .limen-card { padding: %dpx %dpx; }\n"
     ".limen .limen-ground listview { padding: 4px; }\n"
     ".limen .limen-ground listview > row { min-height: %dpx; padding: 0 %dpx; border-radius: 6px; }\n"
@@ -1867,6 +1870,7 @@ static void ui_look(void) {
     ".limen button.image-button { padding: 4px; min-width: 24px; }\n"
     ".limen headerbar button.image-button:not(.flat), .limen windowcontrols button:not(.flat) { background-color: transparent; }\n"
     ".limen headerbar button.image-button:not(.flat):hover, .limen windowcontrols button:not(.flat):hover { background-color: alpha(currentColor, 0.08); }\n"
+    ".limen headerbar button.image-button:not(.flat):checked { background-color: alpha(currentColor, 0.14); }\n"
     ".limen button.limen-default { background-color: @theme_selected_bg_color; color: @theme_selected_fg_color; }\n"
     ".limen button:disabled { opacity: 0.5; }\n"
     ".limen entry { background-color: alpha(currentColor, 0.07); padding: 4px 10px; }\n"

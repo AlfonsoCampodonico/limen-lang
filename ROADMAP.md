@@ -1022,8 +1022,8 @@ frames can hang or crash the program, and the debug backend does better.
 - Desktop windows: the std `ui` module (AppKit on macOS, GTK 4 on Linux
   under Wayland) is in, experimental, with menus, toolbars, sidebars,
   images, drawings, canvases that hear the keys and the pointer, several windows, file dialogs that grant the file
-  picked, the clipboard behind a grant, screen readers and the desktop's
-  own style. Next for it: a release out of its experimental state.
+  picked, the clipboard behind a grant, screen readers, the desktop's
+  own style, and one set of measures for every platform. Next for it: a release out of its experimental state.
 - Whole iPhone and iPad apps in Limen: the std `ui` module on UIKit
   (`src/runtime/limen_ui_ios.m`). It runs on a Mac, as a Mac Catalyst
   program (`dev/ui/ios.sh`), and not yet on a phone. Left:
