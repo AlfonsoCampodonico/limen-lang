@@ -60,6 +60,8 @@ pub struct Mc {
     pub side: List[ir.Fn],
     // thunk text -> its name
     thunks: Map[Str, Str],
+    // the tables .data has so far (`table`)
+    tables: Int,
     // a string's symbol in .rodata (places for panics) or .data (Str
     // literals), by its text
     cstrs: Map[Str, Int],
@@ -186,6 +188,7 @@ pub fn new(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], fns:
         o: obj.new(machine),
         side: [],
         thunks: map(),
+        tables: 0,
         cstrs: map(),
         lits: map(),
         slots: map(),
@@ -1937,9 +1940,10 @@ fn glue_call(mut self: Mc, t: types.Ty, kind: Int) {
 // The name of a glue helper of `t`: 0 its dup, 1 its drop, 2 the function
 // that drops what its object holds (w_set_kids), 3 a list's push, 4 a
 // list's copy, 5 its share, 6 the function that shares what its object
-// holds.
+// holds, 7 its description (a WType, in .data), and 8 to 11 the walks of
+// what its object holds, for showing, comparing, ordering and hashing it.
 pub fn glue_name(mut self: Mc, t: types.Ty, kind: Int) -> Str {
-    let name = "mcg_" + ["u", "d", "k", "p", "c", "s", "h"][kind] + hash.md5_hex(lower.show(t).to_bytes()).slice(0, 16)
+    let name = "mcg_" + ["u", "d", "k", "p", "c", "s", "h", "t", "w", "e", "o", "x"][kind] + hash.md5_hex(lower.show(t).to_bytes()).slice(0, 16)
     if !self.glue.contains(name) {
         self.glue[name] = (t, kind)
     }
@@ -2029,6 +2033,10 @@ pub fn write_glue(mut self: Mc) {
                 self.copy_fn(n, t)
             } else if kind == 6 {
                 self.share_kids_fn(n, t)
+            } else if kind == 7 {
+                self.type_data(n, t)
+            } else if kind >= 8 {
+                self.walk_fn(n, t, kind)
             } else {
                 self.glue_fn(n, t, kind)
             }
@@ -2237,12 +2245,246 @@ pub fn elem(mut self: Mc, t: types.Ty) -> Int {
     }
 }
 
-// Whether the runtime's described maps know keys of this type.
+// A symbol's address, a word of .data; 0 for the empty text.
+fn word_text(mut self: Mc, s: Str) {
+    let i = self.cstr(s)
+    obj.reloc(mut self.o, obj.data(), self.o.data.len(), i, obj.abs64(), 0)
+    x64.u64(mut self.o.data, 0)
+}
+
+// The runtime's function that shows a value that is a pointer to something
+// of its own, or "".
+fn pointer_show(t: types.Ty) -> Str {
+    match t {
+        TFn(..) => "Clo_show",
+        TCap(_) => "Cap_show",
+        TDyn(..) => "Dyn_show",
+        TChan(_) => "Chan_show",
+        TAtomic => "Atomic_show",
+        TShared(_) => "Shared_show",
+        _ => "",
+    }
+}
+
+// Whether the runtime can be told what a value of type `t` is (a WType).
+pub fn describable(t: types.Ty) -> Bool {
+    match t {
+        TGroup(_) | TSimd(..) | TMut(_) => false,
+        _ => !has_simd(t),
+    }
+}
+
+// The description of `t`, a WType (limen_rt.h): its symbol.
+pub fn type_of(mut self: Mc, t: types.Ty) -> Int {
+    let name = self.glue_name(t, 7)
+    obj.sym(mut self.o, name)
+}
+
+// A part of a value, a WPart: where it is, its type (None: a number's
+// name), and the text before it.
+fn part_words(mut self: Mc, at: Int, t: Option[types.Ty], text: Str) {
+    x64.u64(mut self.o.data, at)
+    let name = match t {
+        Some(u) => self.glue_name(u, 7),
+        None => "",
+    }
+    self.word_of(name)
+    self.word_text(text)
+}
+
+// Room for a table in .data that starts here, named by a symbol of its own.
+fn table(mut self: Mc) -> Str {
+    obj.align(mut self.o.data, 8)
+    let n = ".Lw{self.tables}"
+    self.tables = self.tables + 1
+    let _ = obj.define(mut self.o, n, obj.data(), self.o.data.len(), 0, false, false)
+    n
+}
+
+// The parts of a struct or of a variant, with the texts between them.
+fn parts_table(mut self: Mc, fs: List[layout.Field], names: List[Str]) -> Str {
+    let n = self.table()
+    for (i, f) in fs.with_index() {
+        self.part_words(f.offset, Some(f.ty), (if i > 0 { ", " } else { "" }) + names[i])
+    }
+    n
+}
+
+// The words of a WCase.
+fn case_words(mut self: Mc, open: Str, count: Int, parts: Str, end: Str) {
+    self.word_text(open)
+    x64.u64(mut self.o.data, count)
+    self.word_of(parts)
+    self.word_text(end)
+}
+
+// The fields of a `bits` type as WParts: where each is in the integer, and
+// what its number is.
+fn bits_table(mut self: Mc, fs: List[lower.BitField]) -> Str {
+    // the enums' names first: a table is in one piece
+    let mut kinds: List[Str] = []
+    for f in fs {
+        let len = ast.bit_len(f.at)
+        kinds.push(match f.ty {
+            TNamed(..) => {
+                let vs = lower.variants(self.ro, f.ty)
+                let numbers = lower.enum_numbers(self.ro, f.ty, len)
+                let names = self.table()
+                for (k, ns) in numbers {
+                    let (name, payload) = vs[k]
+                    if payload.is_empty() {
+                        self.part_words(ns[0], None, name)
+                    } else {
+                        self.part_words(-1, Some(TFixed(false, 8)), name + "(")
+                    }
+                }
+                let t = self.table()
+                self.type_words(17, 8, numbers.len(), 0, names, "", "", ["", "", "", ""])
+                t
+            },
+            _ => self.glue_name(f.ty, 7),
+        })
+    }
+    let n = self.table()
+    for (i, f) in fs.with_index() {
+        x64.u64(mut self.o.data, f.at.lo | (ast.bit_len(f.at) << 8))
+        self.word_of(kinds[i])
+        self.word_text((if i > 0 { ", " } else { "" }) + f.name + ": ")
+    }
+    n
+}
+
+// The words of a WType.
+fn type_words(mut self: Mc, kind: Int, size: Int, n: Int, tag: Int, what: Str, a: Str, b: Str, walks: List[Str]) {
+    for x in [kind, size, n, tag] {
+        x64.u64(mut self.o.data, x)
+    }
+    for x in [what, a, b] + walks {
+        self.word_of(x)
+    }
+}
+
+// The description of `t`, called `name`: the kinds are limen_rt.h's.
+fn type_data(mut self: Mc, name: Str, t: types.Ty) {
+    let none = ["", "", "", ""]
+    let size = self.size_of(t)
+    let mut kind = 8
+    let mut n = 0
+    let mut tag = 0
+    let mut what = ""
+    let mut a = ""
+    let mut b = ""
+    let mut walks = none
+    let mut walked: List[Int] = []
+    match t {
+        TInt | TFixed(true, _) => {
+            kind = 0
+        },
+        TFixed(false, _) => {
+            kind = 1
+        },
+        TFloat => {
+            kind = 2
+        },
+        TFloat32 => {
+            kind = 3
+        },
+        TBool => {
+            kind = 4
+        },
+        TUnit => {
+            kind = 5
+        },
+        TStr => {
+            kind = 6
+        },
+        TBytes => {
+            kind = 7
+        },
+        TList(e) => {
+            kind = 14
+            a = self.glue_name(e, 7)
+            walked = [8, 9, 10]
+        },
+        TMap(k, v) => {
+            kind = 15
+            a = self.glue_name(k, 7)
+            b = self.glue_name(v, 7)
+            let p = self.pair(k, v)
+            what = self.o.syms[p].name
+            walked = [8, 9]
+        },
+        TArray(e, TLen(len)) => {
+            kind = 16
+            n = len
+            a = self.glue_name(e, 7)
+        },
+        TNamed(..) if self.lay.is_enum(t) => {
+            let boxed = self.lay.is_boxed(t)
+            kind = if boxed { 13 } else { 12 }
+            tag = self.lay.tag_offset(t)
+            let vs = lower.variants(self.ro, t)
+            let mut tables: List[Str] = []
+            for (k, v) in vs.with_index() {
+                tables.push(if v.1.is_empty() { "" } else {
+                    let fs = self.lay.payload(t, k)
+                    self.parts_table(fs, fs.map(|_| ""))
+                })
+            }
+            what = self.table()
+            for (k, v) in vs.with_index() {
+                let none = v.1.is_empty()
+                self.case_words(if none { v.0 } else { v.0 + "(" }, v.1.len(), tables[k], if none { "" } else { ")" })
+            }
+            walked = if boxed { [8, 9, 10, 11] } else { [11] }
+        },
+        TNamed(nm, _) => {
+            let tuple = ast.is_tuple_name(nm)
+            let bits = lower.bit_fields(self.ro, t)
+            kind = if lower.hides(self.ro, t) { 10 } else if bits.is_empty() { 9 } else { 11 }
+            let fs = self.lay.fields(t)
+            let names = lower.field_types(self.ro, t).map(|f| if tuple { "" } else { f.0 + ": " })
+            let parts = self.parts_table(fs, names)
+            let shown = if bits.is_empty() { "" } else { self.bits_table(bits) }
+            what = self.table()
+            let (open, end) = if tuple { ("(", ")") } else { (nm + " \{ ", " }") }
+            self.case_words(open, fs.len(), parts, end)
+            if !bits.is_empty() {
+                self.case_words(open, bits.len(), shown, end)
+            }
+            walked = [11]
+        },
+        _ => {
+            what = pointer_show(t)
+        },
+    }
+    for k in walked {
+        walks[k - 8] = self.glue_name(t, k)
+    }
+    obj.align(mut self.o.data, 8)
+    let _ = obj.define(mut self.o, name, obj.data(), self.o.data.len(), 88, false, false)
+    self.type_words(kind, size, n, tag, what, a, b, walks)
+}
+
+// A walk of what an object of type `t` holds: the runtime's, told the type.
+fn walk_fn(mut self: Mc, name: Str, t: types.Ty, kind: Int) {
+    let f = ["w_type_show_k", "w_type_eq_k", "w_type_cmp_k", "w_type_hash_k"][kind - 8]
+    let start = self.o.text.len()
+    let d = self.type_of(t)
+    // (C's fourth argument)
+    asm.lea_sym(mut self.o, if self.o.arm { asm.arg(3) } else { rcx() }, d)
+    let to = obj.sym(mut self.o, f)
+    asm.jump_sym(mut self.o, to)
+    let _ = obj.define(mut self.o, name, obj.text(), start, self.o.text.len() - start, false, true)
+}
+
+// How the runtime's described maps hash and compare keys of this type: as
+// an Int, as a Str, or as its description says.
 pub fn key_kind(t: types.Ty) -> Option[Int] {
     match t {
         TInt => Some(0),
         TStr => Some(1),
-        _ => None,
+        _ => if describable(t) { Some(2) } else { None },
     }
 }
 
@@ -2257,10 +2499,13 @@ pub fn pair(mut self: Mc, kt: types.Ty, vt: types.Ty) -> Int {
             let at = self.o.data.len()
             self.elem_words(kt)
             self.elem_words(vt)
-            x64.u64(mut self.o.data, key_kind(kt) ?? 0)
+            let kind = key_kind(kt) ?? 0
+            x64.u64(mut self.o.data, kind)
             let kids = self.glue_name(t, 2)
             self.word_of(kids)
-            let i = obj.define(mut self.o, ".Le{self.elems.len()}", obj.data(), at, 96, false, false)
+            let key = if kind == 2 { self.glue_name(kt, 7) } else { "" }
+            self.word_of(key)
+            let i = obj.define(mut self.o, ".Le{self.elems.len()}", obj.data(), at, 104, false, false)
             self.elems[k] = i
             i
         },
@@ -2581,7 +2826,7 @@ pub fn show_fn(t: types.Ty) -> Str {
 fn format(mut self: Mc, ps: List[ir.IPart], base: Int, off: Int) -> Bool {
     for p in ps {
         match p {
-            IVal(_, t) | IValQ(_, t) => if show_fn(t) == "" {
+            IVal(_, t) | IValQ(_, t) => if !describable(t) {
                 return false
             },
             _ => {},
@@ -2614,6 +2859,11 @@ fn format(mut self: Mc, ps: List[ir.IPart], base: Int, off: Int) -> Bool {
                 }
                 let tmp = self.slot(t)
                 self.atom_to(a2, t, rbp(), tmp)
+                if show_fn(t) == "" {
+                    let d = self.type_of(t)
+                    self.run("w_type_show", [At(buf), At(tmp), Data(d), Val(ABool(top == 1), TBool)])
+                    continue
+                }
                 if t == TFloat {
                     asm.load_f64(mut self.o, 0, rbp(), tmp)
                 } else if t == TFloat32 {
@@ -3377,6 +3627,22 @@ fn bin(mut self: Mc, op: ast.BinOp, t: types.Ty, a: ir.Atom, b: ir.Atom, sp: ast
             let d = self.elem(e)
             self.call("w_list_concat", [Val(raw(a), t), Val(raw(b), t), Data(d)], t, base, off)
         },
+        (TFloat, Add | Sub | Mul | Div) | (TFloat32, Add | Sub | Mul | Div) => {
+            return false
+        },
+        (_, Eq | Ne | Lt | Le | Gt | Ge) if describable(t) => {
+            let x = self.atom_slot(raw(a), t)
+            let y = self.atom_slot(raw(b), t)
+            let d = self.type_of(t)
+            let int = TFixed(true, 32)
+            let r = self.slot(int)
+            let eq = op == Eq || op == Ne
+            self.call(if eq { "w_type_eq" } else { "w_type_cmp" }, [At(x), At(y), Data(d)], if eq { TBool } else { int }, rbp(), r)
+            asm.load_n(mut self.o, rax(), rbp(), r, if eq { 1 } else { 4 }, !eq)
+            asm.mov_imm(mut self.o, rcx(), if eq { 1 } else { 0 })
+            self.bin_int(op)
+            asm.store_n(mut self.o, base, off, rax(), 1)
+        },
         _ => {
             return false
         },
@@ -3524,6 +3790,16 @@ fn prim(mut self: Mc, name: Str, pt: types.Ty, xs: List[ir.Atom], sp: ast.Span, 
             let e = elem_of(pt)
             let x = self.atom_slot(raw(xs[1]), e)
             self.call("w_list_contains", [vals[0], At(x), Val(AInt(key_kind(e) ?? 0), TInt)], TBool, base, off)
+        },
+        ("list_contains", TList(e)) if describable(e) => {
+            let x = self.atom_slot(raw(xs[1]), e)
+            let d = self.type_of(e)
+            self.call("w_list_has", [vals[0], At(x), Data(d)], TBool, base, off)
+        },
+        ("list_sort", TList(e)) if describable(e) => {
+            let ed = self.elem(e)
+            let d = self.type_of(e)
+            self.call("w_list_sort", [vals[0], Data(ed), Data(d)], t, base, off)
         },
         ("bytes_at", _) => self.call("w_bytes_at", vals + [Where(sp)], t, base, off),
         ("bytes_of", _) => self.call("Bytes_of", vals + [Where(sp)], t, base, off),

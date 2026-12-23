@@ -848,8 +848,45 @@ __attribute__((noreturn)) W_RT void w_panic_key(WBuf *key, const char *where);
    told its size and how to copy, drop and share a value at an address
    (NULL: its bytes are all there is to it). The objects are the same. */
 typedef struct { int64_t size; void (*dup)(void *), (*drop)(void *), (*share)(void *), (*kids)(void *); } WElem;
-/* kind: a key's hash and ==, 0 an Int's (or any 8-byte integer's), 1 a Str's */
-typedef struct { WElem k, v; int64_t kind; void (*kids)(void *); } WPair;
+/* What the values of a type are, for showing, comparing, ordering and
+   hashing one at an address, as the functions cgen writes for each type do
+   (the w_type_ functions). `of` points to the cases of a struct (one) or an
+   enum, `a` to the type of what a list or an array holds; show, eq, cmp and
+   hash are the walks of what an object holds, for w_show and the like: they
+   call w_type_show_k and the rest with their type. */
+typedef struct WType WType;
+/* a part: how far into the value, its type, and the text shown before it */
+typedef struct { int64_t at; const WType *type; const char *text; } WPart;
+/* the text a case's show starts with, its parts, and the text it ends with */
+typedef struct { const char *open; int64_t n; const WPart *parts; const char *end; } WCase;
+enum { WT_INT, WT_UINT, WT_FLOAT, WT_FLOAT32, WT_BOOL, WT_UNIT, WT_STR, WT_BYTES, /* 0 to 7 */
+       WT_POINTER, /* shown by the function `of`, equal when it is the same */
+       WT_STRUCT, WT_SECRET, /* 9, 10 */
+       WT_BITS,  /* a struct of its integer; a second case has its fields: at is the first bit | how many << 8 */
+       WT_ENUM, WT_BOXED, WT_LIST, WT_MAP, WT_ARRAY, /* 12 to 16 */
+       WT_NAMES  /* an enum in a bit field: a part for each number (at), and one of a type for the others */ };
+struct WType {
+  int64_t kind, size;
+  int64_t n;            /* an array's items, WT_NAMES' parts */
+  int64_t tag;          /* where an enum's tag is */
+  const void *of;
+  const WType *a, *b;   /* b: a map's values (a: its keys) */
+  void (*show)(WBuf *, void *, int64_t);
+  bool (*eq)(void *, void *, int64_t);
+  int (*cmp)(void *, void *, int64_t);
+  uint64_t (*hash)(void *, int64_t, uint64_t);
+};
+W_TLS_FN void w_type_show(WBuf *b, void *p, const WType *t, bool top);
+W_TLS_FN bool w_type_eq(void *p, void *q, const WType *t);
+W_TLS_FN int w_type_cmp(void *p, void *q, const WType *t);
+W_TLS_FN uint64_t w_type_hash(void *p, const WType *t);
+W_TLS_FN void w_type_show_k(WBuf *b, void *o, int64_t i, const WType *t);
+W_TLS_FN bool w_type_eq_k(void *p, void *q, int64_t i, const WType *t);
+W_TLS_FN int w_type_cmp_k(void *p, void *q, int64_t i, const WType *t);
+W_TLS_FN uint64_t w_type_hash_k(void *o, int64_t i, uint64_t h, const WType *t);
+/* kind: a key's hash and ==, 0 an Int's (or any 8-byte integer's), 1 a
+   Str's, 2 what `key` says */
+typedef struct { WElem k, v; int64_t kind; void (*kids)(void *); const WType *key; } WPair;
 W_RT void w_each(void *p, int64_t n, size_t size, void (*f)(void *));
 W_RT bool w_str_same(WStr *a, WStr *b);
 W_RT void w_share_one(int64_t *rc);
@@ -858,7 +895,9 @@ W_RT void w_list_share_kids(void *l, const WElem *e);
 W_RT void *w_list_slice(void *l, int64_t from, int64_t to, const WElem *e);
 W_RT void *w_list_concat(void *a, void *b, const WElem *e);
 W_RT void *w_list_reverse(void *l, const WElem *e);
-W_RT bool w_list_contains(void *l, void *x, int64_t kind);  /* kind as WPair's */
+W_RT bool w_list_contains(void *l, void *x, int64_t kind);  /* kind as WPair's: 0 or 1 */
+W_RT bool w_list_has(void *l, void *x, const WType *t);
+W_RT void *w_list_sort(void *l, const WElem *e, const WType *t);
 W_RT void w_bytes_push(WStr **p, int64_t v, const char *where);
 W_RT int64_t w_bytes_at(WStr *s, int64_t i, const char *where);
 W_RT void w_bytes_set(WStr **p, int64_t i, int64_t v, const char *where);

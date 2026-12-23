@@ -1805,6 +1805,22 @@ fn bin(mut self: Quick, op: ast.BinOp, t: types.Ty, a: ir.Atom, b: ir.Atom, sp: 
             let y = Value(self.read(b), t)
             Some(self.run("w_list_concat", [x, y, Word(SSym(d))], rt))
         },
+        (_, Eq | Ne | Lt | Le | Gt | Ge) if mc.describable(t) => {
+            let x = self.read_as(a, t)
+            let xs = self.in_slot(x, t)
+            let y = self.read_as(b, t)
+            let ys = self.in_slot(y, t)
+            let d = self.m.type_of(t)
+            let args = [Word(SAt(xs, 0)), Word(SAt(ys, 0)), Word(SSym(d))]
+            if op == Eq || op == Ne {
+                let r = self.run("w_type_eq", args, TBool)
+                return Some(if op == Eq { r } else { RWords([self.alu(x64.op_xor(), word(r), Opd { v: -1, c: 1 })]) })
+            }
+            let r = self.run("w_type_cmp", args, TFixed(true, 32))
+            let d = self.int()
+            self.put({ lir.ins(OSetIf) with d, a: word(r), x: 0, z: 1, k: cc_of(op, false) })
+            Some(RWords([d]))
+        },
         _ => None,
     }
 }
@@ -2425,7 +2441,7 @@ fn direct(mut self: Quick, r: ir.Rhs, t: types.Ty, want: Int) -> Option[Rep] {
 fn format(mut self: Quick, ps: List[ir.IPart]) -> Option[Rep] {
     for p in ps {
         match p {
-            IVal(_, t) | IValQ(_, t) => if mc.show_fn(t) == "" {
+            IVal(_, t) | IValQ(_, t) => if !mc.describable(t) {
                 return None
             },
             _ => {},
@@ -2444,6 +2460,13 @@ fn format(mut self: Quick, ps: List[ir.IPart]) -> Option[Rep] {
                 let top = match p {
                     IVal(..) => 1,
                     _ => 0,
+                }
+                if mc.show_fn(t) == "" {
+                    let r = self.read_as(a, t)
+                    let s = self.in_slot(r, t)
+                    let d = self.m.type_of(t)
+                    self.quiet("w_type_show", [Word(SAt(buf, 0)), Word(SAt(s, 0)), Word(SSym(d)), Word(SImm(top))])
+                    continue
                 }
                 let x = Value(self.read_as(a, t), t)
                 self.quiet(mc.show_fn(t), [Word(SAt(buf, 0)), x, Word(SImm(top))])
@@ -2604,6 +2627,19 @@ fn prim(mut self: Quick, name: Str, pt: types.Ty, xs: List[ir.Atom], sp: ast.Spa
             let x = self.read(xs[1])
             let s = self.in_slot(x, e)
             Some(self.run("w_list_contains", [l, Word(SAt(s, 0)), Word(SImm(mc.key_kind(e) ?? 0))], TBool))
+        },
+        ("list_contains", TList(e)) if mc.describable(e) => {
+            let l = Word(SReg(self.read_word(xs[0])))
+            let x = self.read_as(xs[1], e)
+            let s = self.in_slot(x, e)
+            let d = self.m.type_of(e)
+            Some(self.run("w_list_has", [l, Word(SAt(s, 0)), Word(SSym(d))], TBool))
+        },
+        ("list_sort", TList(e)) if mc.describable(e) => {
+            let l = Word(SReg(self.read_word(xs[0])))
+            let ed = self.m.elem(e)
+            let d = self.m.type_of(e)
+            Some(self.run("w_list_sort", [l, Word(SSym(ed)), Word(SSym(d))], t))
         },
         ("bytes_of", _) => {
             let mut args: List[Given] = []
