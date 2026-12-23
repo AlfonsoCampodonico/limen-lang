@@ -173,7 +173,7 @@ static void act(const char *c) {
     }
     case 'h': {
       int a = 0, b = 0;
-      sscanf(text, "%d %d", &a, &b);
+      sscanf(text.UTF8String, "%d %d", &a, &b);
       ((NSTextView *)u.inner).selectedRange = NSMakeRange((NSUInteger)a, (NSUInteger)(b - a));
       break;
     }

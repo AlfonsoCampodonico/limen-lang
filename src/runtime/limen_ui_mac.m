@@ -1335,7 +1335,6 @@ static void ui_ground(NSScrollView *s) {
 }
 - (BOOL)wantsUpdateLayer { return YES; }
 - (void)pressed:(NSButton *)b {
-  b.state = [self.as[(NSUInteger)b.tag * 4 + 3] containsString:@"t"] ? NSControlStateValueOn : NSControlStateValueOff;   // the program has the last word
   ui_event(-10, self.win.ident, b.tag, b.toolTip.UTF8String);
 }
 - (void)holds:(NSArray<NSString *> *)f {
@@ -1347,24 +1346,28 @@ static void ui_ground(NSScrollView *s) {
       NSBox *line = [[NSBox alloc] init];
       line.boxType = NSBoxSeparator;
       [line.widthAnchor constraintEqualToConstant:1].active = YES;
-      [line.heightAnchor constraintEqualToConstant:16].active = YES;
+      [line.heightAnchor constraintEqualToConstant:12].active = YES;
       [self.row addArrangedSubview:line];
       continue;
     }
     NSButton *b = [NSButton buttonWithImage:ui_icon(f[i * 4 + 1], f[i * 4 + 2]) ?: [[NSImage alloc] init] target:self action:@selector(pressed:)];
-    b.bezelStyle = (NSBezelStyle)13;   // an accessory bar's, which had another name before macOS 14
-    [b setButtonType:NSButtonTypePushOnPushOff];
-    b.showsBorderOnlyWhileMouseInside = YES;
+    // the program says which are on, and a bezel would hide their colour
+    [b setButtonType:NSButtonTypeMomentaryChange];
+    b.bordered = NO;
+    b.wantsLayer = YES;
+    b.layer.cornerRadius = 5;
     b.imagePosition = NSImageOnly;
     b.toolTip = f[i * 4 + 2];
     b.accessibilityLabel = f[i * 4 + 2];
     b.tag = (NSInteger)i;
     b.refusesFirstResponder = YES;   // the text keeps the keys
     b.enabled = [f[i * 4 + 3] containsString:@"u"];
-    b.state = [f[i * 4 + 3] containsString:@"t"] ? NSControlStateValueOn : NSControlStateValueOff;
-    if (b.state) b.contentTintColor = ui_ink(UI_ACCENT, NSColor.controlAccentColor);
-    [b.widthAnchor constraintEqualToConstant:28].active = YES;
-    [b.heightAnchor constraintEqualToConstant:24].active = YES;
+    BOOL on = [f[i * 4 + 3] containsString:@"t"];
+    b.accessibilityValue = @(on);
+    b.contentTintColor = on ? ui_ink(UI_ACCENT, NSColor.controlAccentColor) : NSColor.labelColor;
+    if (on) b.layer.backgroundColor = [ui_ink(UI_ACCENT, NSColor.controlAccentColor) colorWithAlphaComponent:0.16].CGColor;
+    [b.widthAnchor constraintEqualToConstant:25].active = YES;
+    [b.heightAnchor constraintEqualToConstant:20].active = YES;
     [self.row addArrangedSubview:b];
   }
 }
@@ -1380,7 +1383,7 @@ static void ui_selected(LimenUi *u) {
   if (!bar) {
     bar = [[LimenBar alloc] init];
     bar.wantsLayer = YES;
-    bar.layer.cornerRadius = 9;
+    bar.layer.cornerRadius = 8;
     bar.layer.borderWidth = 1;
     NSShadow *under = [[NSShadow alloc] init];
     under.shadowColor = [NSColor.blackColor colorWithAlphaComponent:0.22];
@@ -1388,8 +1391,8 @@ static void ui_selected(LimenUi *u) {
     under.shadowOffset = NSMakeSize(0, -3);
     bar.shadow = under;
     bar.row = [[NSStackView alloc] init];
-    bar.row.spacing = 2;
-    bar.row.edgeInsets = NSEdgeInsetsMake(4, 5, 4, 5);
+    bar.row.spacing = 1;
+    bar.row.edgeInsets = NSEdgeInsetsMake(3, 4, 3, 4);
     [bar addSubview:bar.row];
     [t addSubview:bar];
   }
@@ -1406,8 +1409,8 @@ static void ui_selected(LimenUi *u) {
   NSRect last = [m lineFragmentUsedRectForGlyphAtIndex:NSMaxRange(g) - 1 effectiveRange:&line];
   NSPoint o = t.textContainerOrigin;
   NSRect seen = t.visibleRect;
-  CGFloat y = NSMinY(first) + o.y - z.height - 6;
-  if (y < NSMinY(seen) + 4) y = NSMaxY(last) + o.y + 6;
+  CGFloat y = NSMinY(first) + o.y - z.height - 4;
+  if (y < NSMinY(seen) + 4) y = NSMaxY(last) + o.y + 4;
   if (y + z.height > NSMaxY(seen) - 4) y = NSMinY(seen) + 8;   // both ends are out of sight
   x = MAX(MIN(x + o.x, NSMaxX(seen) - z.width - 10), NSMinX(seen) + 6);
   bar.frame = NSMakeRect(x, y, z.width, z.height);
