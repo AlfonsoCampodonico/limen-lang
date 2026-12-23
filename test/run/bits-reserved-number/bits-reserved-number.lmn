@@ -1,0 +1,17 @@
+enum M {
+    Off,
+    On @value(2),
+    Rest(UInt8),
+}
+
+bits A: UInt8 {
+    m: M at 0..=1,
+    x: UInt8 at 2..=4,
+}
+
+fn main(root: Root) {
+    let n = root.args().len().to_uint8()
+    let mut a = A.from_bits(0)
+    a.m = Rest(n)
+    root.stdout.print("{a}")
+}

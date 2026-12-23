@@ -91,6 +91,11 @@ fn param_text(files: List[diag.Source], text: Str, p: ast.Param) -> Str {
 
 // The signature as hover shows it: `fn area(self: Shape) -> Float`.
 pub fn fn_signature(files: List[diag.Source], text: Str, d: ast.FnDecl) -> Str {
+    if ast.is_beside(d) {
+        // no source says it: its types as the program has them
+        let ps = d.params.map(|p| if p.name == "self" { "self" } else { p.name + ": " + show_te(p.ty) })
+        return "fn {bare(d.name)}({ps.join(", ")})" + (d.ret.map(|t| " -> " + show_te(t)) ?? "")
+    }
     let gens = generics(text, d.generics, d.bounds)
     let mut ps = d.params.map(|p| param_text(files, text, p))
     // a variadic foreign function's `...`
@@ -107,12 +112,29 @@ pub fn fn_signature(files: List[diag.Source], text: Str, d: ast.FnDecl) -> Str {
         Some(t) => " -> " + lsp_slice(files, text, t.span),
         None => "",
     }
-    // a method `Shape::area` is written `fn area(self: Shape)`
-    let name = match d.name.last_index_of(":") {
-        Some(i) => d.name.slice(i + 1, d.name.len()),
-        None => d.name,
+    "fn {bare(d.name)}{gens}({ps.join(", ")}){ret}"
+}
+
+// A method `Shape::area` is written `fn area(self: Shape)`.
+fn bare(n: Str) -> Str {
+    match n.last_index_of(":") {
+        Some(i) => n.slice(i + 1, n.len()),
+        None => n,
     }
-    "fn {name}{gens}({ps.join(", ")}){ret}"
+}
+
+// A type as written, its names as the program has them (Embed.show_ty).
+pub fn show_te(t: ast.TyExpr) -> Str {
+    match t.desc {
+        TyName(n, []) => n,
+        TyName(n, [i]) if n == "dyn" => "dyn " + show_te(i),
+        TyName(n, args) if n.starts_with("#tuple") => "(" + args.map(show_te).join(", ") + ")",
+        TyName(n, args) => n + "[" + args.map(show_te).join(", ") + "]",
+        TyUnit => "()",
+        TyFn(ps, r) => "fn(" + ps.map(show_te).join(", ") + ") -> " + show_te(r),
+        TyMut(x) => "mut " + show_te(x),
+        TyInt(k) => "{k}",
+    }
 }
 
 // Doc.fn_attrs: `@deprecated(...)` and `@encode`, each on its line, in the

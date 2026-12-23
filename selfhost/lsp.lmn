@@ -282,7 +282,7 @@ fn analyze(sv: Server, st: State, path: Str, text: Str, overlay: Map[Str, Str], 
     let files = p.files + [diag.Source { path: prelude.file_name(), text: prelude.text() }, diag.Source { path: prelude.methods_name(), text: methods }, diag.Source { path: "<std>/limen.toml", text: std.get("limen.toml") ?? "" }]
     // the methods struct embedding added are not the program's names
     let own = c.items.filter(|it| match it {
-        IFn(d) => !p.forwarders.contains(d.name),
+        IFn(d) => !p.forwarders.contains(d.name) && !ast.is_beside(d),
         _ => true,
     })
     let program = refs.Program { files, state: c.state, items: own, alias_uses: p.alias_uses }
@@ -748,7 +748,7 @@ fn general_completions(sv: Server, st: State, d: Doc, off: Int) -> List[mcp.J] {
     for it in items {
         match it {
             IFn(f) if f.test.is_none() && !f.name.contains(":") => globals.push(item(3, f.name, hover.fn_signature(d.a.files, d.text, f))),
-            IStruct(s) => globals.push(item(22, s.name, "struct")),
+            IStruct(s) => globals.push(item(22, s.name, doc.struct_word(s))),
             IEnum(e) => {
                 globals.push(item(13, e.name, "enum"))
                 for v in e.variants {
@@ -862,7 +862,7 @@ fn module_completions(sv: Server, st: State, d: Doc, name: Str) -> Option[List[m
     for it in f.items {
         match it {
             IFn(x) if x.public && x.test.is_none() && !(x.params.first().map(|p| p.name == "self") ?? false) => out.push(documented(3, x.name, doc.fn_sig(src, x), x.span)),
-            IStruct(x) if x.public => out.push(documented(22, x.name, "struct", x.span)),
+            IStruct(x) if x.public => out.push(documented(22, x.name, doc.struct_word(x), x.span)),
             IIface(x) if x.public => out.push(documented(8, x.name, "interface", x.span)),
             IType(x) if x.public => out.push(documented(25, x.name, "type", x.span)),
             IEnum(x) if x.public => {
@@ -1003,7 +1003,7 @@ fn members(a: Analysis, p: refs.Program, c: typecheck.Checked, e: ast.Expr, safe
         TNamed(n, _) => match structs.get(n) {
             Some(s) => {
                 let declared = s.fields.filter(|f| ast.shows(s, 0, f.name)).map(|f| item(5, f.name, slice(text_of(a.files, f.ty.span.file), f.ty.span)))
-                declared + forwarders.promoted_fields(structs, s, 0, has_method).map(|x| item(5, x.0, show_te(x.1) + " (from " + x.2 + ")"))
+                declared + forwarders.promoted_fields(structs, s, 0, has_method).map(|x| item(5, x.0, hover.show_te(x.1) + " (from " + x.2 + ")"))
             },
             None => [],
         },
@@ -1017,7 +1017,7 @@ fn members(a: Analysis, p: refs.Program, c: typecheck.Checked, e: ast.Expr, safe
             let pre = n + "::"
             let reached = |m: Str| !forwarded.contains(pre + m) || forwarders.reaches(structs, n, m, 0, has_method)
             let own = c.items.flat_map(|it| match it {
-                IFn(f) if f.name.starts_with(pre) && f.test.is_none() && reached(f.name.slice(pre.len(), f.name.len())) => [item(2, f.name.slice(pre.len(), f.name.len()), hover.fn_signature(a.files, text_of(a.files, f.span.file), f))],
+                IFn(f) if f.name.starts_with(pre) && f.test.is_none() && !f.name.contains("$") && reached(f.name.slice(pre.len(), f.name.len())) => [item(2, f.name.slice(pre.len(), f.name.len()), hover.fn_signature(a.files, text_of(a.files, f.span.file), f))],
                 _ => [],
             })
             own + builtin
@@ -1036,20 +1036,6 @@ fn members(a: Analysis, p: refs.Program, c: typecheck.Checked, e: ast.Expr, safe
         },
     }
     fields + methods + limen_methods
-}
-
-// A type as written, its names as the program has them (Embed.show_ty).
-fn show_te(t: ast.TyExpr) -> Str {
-    match t.desc {
-        TyName(n, []) => n,
-        TyName(n, [i]) if n == "dyn" => "dyn " + show_te(i),
-        TyName(n, args) if n.starts_with("#tuple") => "(" + args.map(show_te).join(", ") + ")",
-        TyName(n, args) => n + "[" + args.map(show_te).join(", ") + "]",
-        TyUnit => "()",
-        TyFn(ps, r) => "fn(" + ps.map(show_te).join(", ") + ") -> " + show_te(r),
-        TyMut(x) => "mut " + show_te(x),
-        TyInt(k) => "{k}",
-    }
 }
 
 // Inside the parentheses of `f(` or `x.m(`: the parameter names of `f`

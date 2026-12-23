@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "bits-flags.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "F { a: false, b: true, c: false } F { a: true, b: false, c: true } Some(true) false true true\ntrue false true 254\n",
+  "stderr": "",
+  "exit": 0
+}

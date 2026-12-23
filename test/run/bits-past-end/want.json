@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "bits-past-end.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0166",
+  "says": "`a` is at bit 8, but a `UInt8` has bits 0 to 7"
+}

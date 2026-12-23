@@ -29,7 +29,7 @@ fn parse_names(body: Str) -> List[Str] {   // no capabilities: cannot do I/O
 - **Comments:** `//` to the end of the line. There are no block comments.
 - **Doc comments:** the `//` lines directly above an item, a struct field, an enum variant or an interface method, with no blank line in between, document it. The comment block at the very top of a file, followed by a blank line, documents the module. `limen doc` reads them; there is no special marker.
 - **Identifiers:** `[A-Za-z_][A-Za-z0-9_]*`. By convention types and enum variants start with an uppercase letter, everything else lowercase. Patterns rely on this (section 7).
-- **Keywords:** `fn let mut if else match for in while return struct enum true false group break continue pub use interface dyn select defer errdefer yield`. `type`, `test`, `bench`, `fuzz`, `foreign`, `until`, `interleaved` and `with` are words only where they start their construct, so they stay usable as names: a field can be called `type`.
+- **Keywords:** `fn let mut if else match for in while return struct enum true false group break continue pub use interface dyn select defer errdefer yield`. `type`, `bits`, `test`, `bench`, `fuzz`, `foreign`, `until`, `interleaved` and `with` are words only where they start their construct, and `at` only after a field of a `bits` type, so they stay usable as names: a field can be called `type`.
 - **Integers:** decimal digits, `_` allowed as a separator (`1_000_000`); hex after `0x` (`0xff`, `0xFF_00`) and binary after `0b` (`0b1010`), with `_` too. A literal must fit in an `Int`: up to `9223372036854775807`, or `0x7fff_ffff_ffff_ffff` (E0005). A hex or binary literal with no digits, or a digit its base does not have (`0b102`), is E0005 too.
 - **Floats:** digits with a fraction (`1.5`), an exponent (`1e9`, `2.5E-3`), or both. `_` is allowed. There is no leading-dot form (`.5`).
 - **Strings:** `"..."`, may span lines. Escapes: `\n \t \r \\ \" \{ \} \0`, and `\u{...}` with 1 to 6 hex digits for a Unicode character, written as its UTF-8 bytes (`"caf\u{e9}"` is `"café"`). A code point past `10ffff`, or from `d800` to `dfff` (reserved for UTF-16), is not a character. Any other escape is error E0006.
@@ -258,6 +258,7 @@ pub struct ObjectMeta {
 | `@deprecated("msg")` | a function or method, struct, enum, interface, type alias, named struct field or enum variant | the item is on its way out; the message says what to use instead |
 | `@tag("word", ...)` | a named struct field | a library's own words for the field, one or more plain strings, none empty and none twice (E0128). The compiler gives them no meaning: the field's shape carries them (Derive, below, and section 19, `shape`), where a library reads them. A library names its words after itself, `@tag("table.skip", "table.width=12")`, so that two libraries' do not meet |
 | `@field(n)`, `@field(n, kind)` | a named struct field, or an enum variant with at most one value | the field's or variant's number in protobuf (section 19, protobuf), and how it writes a number, `sint`, `fixed`, `sfixed` or `float`, not on a variant without a value: 1 to 536870911 and not 19000 to 19999 on a field or a variant with a value (a oneof's), 0 to 2147483647 on another variant (E0128 otherwise), unique within its struct or enum (E0124; a variant without one has its index) |
+| `@value(n)` | an enum variant without a payload | the number a `bits` type (Bits types, below) writes the variant as, instead of its place in the enum |
 | `@encode`, `@decode` | a function with a body that is not a method, at most one of the two | the function converts a type to (`@encode`) or from (`@decode`) its representation in json, yaml, sql and protobuf (section 19, json); no arguments |
 | `@const` | a function with a body, no parameters and no type parameters, that is not `main` | the compiler runs it, and a call gives the value it had (section 14); no arguments |
 | `@export` | a function with a body that is not a method | a WebAssembly build makes the function callable from JavaScript (section 17, WebAssembly); no arguments. Elsewhere it changes nothing |
@@ -266,7 +267,7 @@ pub struct ObjectMeta {
 
 A use of a deprecated item from another file than the one that declares it is warning W0003, "`load` is deprecated: use load_all", at the name as written: a call or a function used as a value, a type in a signature, a struct literal or pattern, a field read or set, a method call, a variant built or matched, an interface as a bound or `dyn`, an alias. Each written use is reported once. Uses inside the declaring file are not reported, so a module can keep using what it retires; `limen check --json` carries the warning like any other, and the program builds and runs the same.
 
-`limen fmt` puts an item's attributes on their own line above it, each on its own, and a field's or variant's on its line after it, `@key` first, then `@field`, then `@tag`, then `@deprecated`.
+`limen fmt` puts an item's attributes on their own line above it, each on its own, and a field's or variant's on its line after it, `@key` first, then `@field`, then `@value`, then `@tag`, then `@deprecated`.
 
 ### Platforms
 
@@ -380,6 +381,61 @@ type Name = Str where len 1..=63, matches `[a-z0-9]([-a-z0-9]*[a-z0-9])?`
 - `pub type` exports it, like an alias.
 - **Methods.** `fn privileged(self: Port) -> Bool` is a method of `Port`, as on a struct: declared in the type's module, `pub` to call it from another (E0402 otherwise). A refined value has its base's methods too, so a method cannot take one of their names (E0106: "`Port` already has a method `abs`, from its base `Int`"). A method of the base is not one of the refined type's: inside it, `self + 1` is an `Int`, and `Port.from` makes a `Port` again.
 - **Shape.** A struct or enum holding a refined value can `@derive(shape)` (section 19, `shape`): the refined value is described as its base, taken apart as its base's value, and checked as it is built, so a value out of range does not fit ("shape: expected a whole number from 1 to 65535, found 0"). `shape.of()` gives the shape of a refined type itself as well.
+
+### Bits types
+
+`bits Name: Base { ... }` declares a type that is an integer whose bits have names: a device's register, a word of a packet's header, a set of flags.
+
+```
+enum WordLength { Five, Six, Seven, Eight }
+
+bits LineControl: UInt32 {
+    send_break: Bool at 0,
+    parity: Bool at 1,
+    two_stop_bits: Bool at 3,
+    fifo: Bool at 4,
+    word: WordLength at 5..=6,
+}
+
+let mut line = LineControl.from_bits(0x80)
+line.fifo = true
+line.word = Eight
+line.to_bits()                              // 0xf0: bit 7, which has no name, is kept
+```
+
+- The base is `UInt8`, `UInt16`, `UInt32` or `UInt64`. Each field says which bits it is, `at 4` or `at 5..=6`, both ends included, bit 0 the lowest. Two fields cannot share a bit, a field cannot go past the base, and the type names at least one (E0166). The order of the fields means nothing to the layout. It has no type parameters.
+- A field is one of these, and anything else is E0166:
+  - a `Bool`, one bit;
+  - a `UInt8`, `UInt16`, `UInt32` or `UInt64`, of at most as many bits as that type has;
+  - an `Int8`, `Int16` or `Int32`, of 2 bits at least, the highest of them the sign, so that 4 bits hold -8 to 7;
+  - an enum without type parameters, of 1 to 8 bits. A variant's number is its place in the enum, counted from 0, or the `@value(n)` after it, and no two have the same. Every number the bits can hold must have a variant, since any may be read. A last variant that holds a `UInt8`, `Reserved(UInt8)`, takes the numbers no other has, with the number in it; it is the only one that may hold a value.
+- **It is used as a struct is.** Fields are read, assigned and matched by name, `{ line with parity: true }` changes a copy, and a literal names every field (E0206): `LineControl { send_break: false, ... }`. Assigning a field and `with` keep every other bit, those without a name included, and a literal has 0 in them. A field cannot be passed as `mut` (E0209).
+- **A number that does not fit** its field is E0167 where it is written as a literal, in a pattern too, and a panic otherwise: `18 does not fit in level, which has 3 bits`. A `Reserved(n)` stores `n`, so one whose number has a variant of its own reads back as that variant.
+- `Name.from_bits(n)` is the value whose integer is `n`, any `n`, and `x.to_bits()` the integer. There is no other way between them: a `LineControl` is not a `UInt32`, nor another `bits` type (E0201). `Name.from_bits` can be passed on as a `fn(UInt32) -> Name`.
+- `==`, `<` and map keys take the whole integer, the bits without a name included. In an interpolation it is written as a struct with its fields, `LineControl { send_break: false, ... }`.
+- `json`, `yaml`, `toml`, `sql` (section 19) write and read its integer; one that is not a value of the base fails the decode. It comes with its `@encode` and `@decode`, so it cannot have others (E0129).
+- It can have methods, as a struct can, but none named as one it comes with (E0106). `@derive(eq, ord, hash, show, default)` go on it, and its default is all zeros; `@derive(shape)` does not (E0132).
+- `pub bits` exports the type with its fields, which have no `pub` of their own. A field may be `@deprecated`.
+- At run time it is its integer: reading a field is a shift and a mask, and assigning several in a row is one `&` and one `|`.
+
+**Flag sets.** When every field is a `Bool`, the type is also a set of flags:
+
+```
+bits TcpFlags: UInt8 {
+    fin: Bool at 0,
+    syn: Bool at 1,
+    rst: Bool at 2,
+    ack: Bool at 4,
+}
+
+let f = TcpFlags.syn | TcpFlags.ack
+f.contains(TcpFlags.syn)                    // true
+f.ack                                       // true
+(f - TcpFlags.syn).to_bits()                // 16
+```
+
+- `Name.field` is the value with that bit alone. `a | b` has the bits of both, `a & b` those in both, `a ^ b` those in one, and `a - b` those of `a` that are not in `b`; both sides are the same type. `a.contains(b)` says whether every bit of `b` is in `a`, and `a.is_empty()` whether it has none. The empty set is `Name.from_bits(0)`.
+- On a `bits` type with any other field these are compile errors: E0108 for `Name.field`, E0201 for the operators.
 
 ### Methods
 
@@ -685,7 +741,7 @@ From loosest to tightest. All binary operators are left-associative.
 | `..<` | `Int` | `List[Int]`: `lo..<hi` counts up from `lo`, stopping before `hi` |
 | `-x` | `Int`, `Int8`, `Int16`, `Int32`, `Float`, `Float32` (not the `UInt` types) | same type |
 | `!x` | `Bool` | `Bool` |
-| `&` `\|` `^` | an integer type: bitwise and, or, exclusive or | same type |
+| `&` `\|` `^` | an integer type: bitwise and, or, exclusive or; a flag set (section 4, Bits types), which takes `-` too | same type |
 | `<<` `>>` | an integer type: shift left, shift right (keeping the sign of a signed type, shifting in zeros for a `UInt` type) | same type |
 | `~x` | an integer type: every bit flipped (`-x - 1` for a signed one) | same type |
 
@@ -1058,7 +1114,7 @@ Used in `match` arms, and in `if let`, `while let` and `let` (section 6):
 | `[]`, `[p1, p2]` | a list of exactly that length, matching each item |
 | `[p1, ..]`, `[.., pn]`, `[p1, ..rest]` | a list at least that long; `..rest` binds the items it skips, as a list |
 | `p1 \| p2` | either pattern: an or-pattern |
-| `Point { x, y: 0 }`, `Point { x, .. }` | a struct, matching the fields it names; `geo.Point { ... }` for another module's |
+| `Point { x, y: 0 }`, `Point { x, .. }` | a struct or a `bits` type, matching the fields it names; `geo.Point { ... }` for another module's |
 | `p as name` | what `p` matches, binding the whole value to `name` as well |
 
 ```
@@ -2346,6 +2402,8 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0161 | declarations of one function for different platforms with different signatures |
 | E0162 | `@const` on a function that takes parameters or type parameters, on `main`, or on one whose result is not data (section 14) |
 | E0163 | a `@const` function that gave the compiler no value: it panicked, went past a limit, used tasks, channels or C, or depends on itself (section 14) |
+| E0166 | a `bits` type that is not one: a base other than `UInt8` to `UInt64`, no fields, two that share a bit, one past the end, or one of a type that bits cannot be (section 4, Bits types) |
+| E0167 | a number written for a field of a `bits` type that has more bits than the field |
 | E0201 | type mismatch |
 | E0202 | misuse of `?` |
 | E0203 | `if` without `else` produces a value |
@@ -2579,6 +2637,7 @@ upat       = "_" | IDENT | tuplepat ;
   | an enum whose variants hold nothing | its variants' names, `"Red" \| "Green"` |
   | another enum | `{ tag: "Circle", value: number } \| { tag: "Empty" }`; `value` is a tuple for a variant with several |
   | a refined type | its base, and only as a result: take the base and make one with `from` |
+  | a `bits` type | does not cross: take and give its integer, with `from_bits` and `to_bits` |
   | `dyn Error` | its message, a `string`, and only as a result |
   | `fn(A, B) -> R` | `(a: A, b: B) => R`, and only as a parameter of its own (below) |
 

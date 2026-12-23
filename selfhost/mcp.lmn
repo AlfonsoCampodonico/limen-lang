@@ -398,7 +398,7 @@ fn analyze(sv: Server, src: Str) -> Analysis {
     let files = p.files + [diag.Source { path: prelude.file_name(), text: prelude.text() }, diag.Source { path: prelude.methods_name(), text: methods }, diag.Source { path: "<std>/limen.toml", text: std.get("limen.toml") ?? "" }]
     // the methods struct embedding added are not the program's names
     let own = c.items.filter(|it| match it {
-        IFn(d) => !p.forwarders.contains(d.name),
+        IFn(d) => !p.forwarders.contains(d.name) && !ast.is_beside(d),
         _ => true,
     })
     let program = refs.Program { files, state: c.state, items: own, alias_uses: p.alias_uses }

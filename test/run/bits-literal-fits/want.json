@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "bits-literal-fits.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0167",
+  "says": "8 does not fit in `n`, which has 3 bits"
+}

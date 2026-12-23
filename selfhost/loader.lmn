@@ -1223,6 +1223,88 @@ fn refined_fns(a: ast.AliasDecl, r: ast.Refine) -> List[ast.Item] {
     ]
 }
 
+// The functions a `bits` type comes with, written beside it. A program
+// calls `T.from_bits(n)` (`T$from_bits`), `x.to_bits()`, and on a flag set
+// `T.syn` (`T$flag$syn()`), `|`, `&`, `^` and `-` (methods) and
+// `contains` and `is_empty`; `T$encode` and `T$decode` are its `@encode`
+// and `@decode`, so json, yaml, toml and sql write its integer; and
+// lowering calls `T$get$f` and `T$set$f` for its fields. In them `#bits(n)`
+// is an integer as a `T`, `#raw(x)` the integer of one, `#flag("f")` a `T`
+// with only field `f` set, and `#get(x, "f")` and `#set(x, "f", v)` read
+// and replace a field: no program can write these.
+fn bits_fns(s: ast.StructDecl, b: ast.Bits) -> List[ast.Item] {
+    let sp = s.span
+    let e = |d: ast.ExprDesc| ast.Expr { desc: d, span: sp, id: 0 }
+    let named = |n: Str| ast.TyExpr { desc: TyName(n, []), span: sp }
+    let this = named(s.name)
+    let base = { b.base with span: sp }
+    let va = |n: Str| e(EVar(n))
+    let call = |f: Str, args: List[ast.Expr]| e(ECall(e(EVar(f)), args))
+    let word = |w: Str| e(EStr([SPLit(w)]))
+    let block = |x: ast.Expr| ast.Block { stmts: [], tail: Some(x), span: sp }
+    // `{ let r: T = x; r }`
+    let as_ty = |t: ast.TyExpr, x: ast.Expr| ast.Block { stmts: [ast.Stmt { desc: SLet(false, "r", sp, Some(t), x), span: sp }], tail: Some(va("r")), span: sp }
+    let param = |n: Str, t: ast.TyExpr| ast.Param { name: n, span: sp, ty: t, default: None, mutable: false }
+    let item = |name: Str, params: List[ast.Param], ret: ast.TyExpr, body: ast.Block, convert: Option[(Str, ast.Span)]| IFn(ast.FnDecl {
+        name,
+        span: sp,
+        generics: [],
+        params,
+        ret: Some(ret),
+        body,
+        test: None,
+        bench: false,
+        fuzz: None,
+        virtual: [],
+        table: None,
+        public: s.public || convert.is_some(),
+        bounds: [],
+        foreign: None,
+        deprecated: None,
+        plat: s.plat,
+        konst: None,
+        convert,
+        export: None,
+        forall: [],
+        contracts: [],
+    })
+    let own = |f: Str| s.name + "$" + f
+    let raw = |x: Str| e(EMethod(va(x), "to_bits", sp, []))
+    let of_raw = |x: ast.Expr| block(call(own("from_bits"), [x]))
+    let mut out = [
+        item(own("from_bits"), [param("v", base)], this, as_ty(this, call("#bits", [va("v")])), None),
+        item("to_bits", [param("self", this)], base, as_ty(base, call("#raw", [va("self")])), None),
+        item(own("encode"), [param("x", this)], base, block(raw("x")), Some(("encode", sp))),
+        item(own("decode"), [param("v", base)], ast.TyExpr { desc: TyName("Result", [this, named("Str")]), span: sp }, block(call("Ok", [call(own("from_bits"), [va("v")])])), Some(("decode", sp))),
+    ]
+    // a name written twice is E0106 at the field, not at these as well
+    let mut seen: Map[Str, Bool] = map([])
+    for f in s.fields {
+        if seen.contains(f.name) {
+            continue
+        }
+        seen[f.name] = true
+        let ty = f.ty
+        out.push(item(own("get$" + f.name), [param("x", this)], ty, as_ty(ty, call("#get", [va("x"), word(f.name)])), None))
+        out.push(item(own("set$" + f.name), [param("x", this), param("v", ty)], this, as_ty(this, call("#set", [va("x"), word(f.name), va("v")])), None))
+    }
+    if ast.is_flags(s) {
+        for name in seen.keys() {
+            out.push(item(own("flag$" + name), [], this, as_ty(this, call("#flag", [word(name)])), None))
+        }
+        let two = [param("self", this), param("other", this)]
+        let both = |o: ast.BinOp| of_raw(e(EBin(o, raw("self"), raw("other"))))
+        let boolean = named("Bool")
+        out.push(item(s.name + "::or$", two, this, both(BitOr), None))
+        out.push(item(s.name + "::and$", two, this, both(BitAnd), None))
+        out.push(item(s.name + "::xor$", two, this, both(BitXor), None))
+        out.push(item("sub", two, this, of_raw(e(EBin(BitAnd, raw("self"), e(EUn(BitNot, raw("other")))))), None))
+        out.push(item("contains", two, boolean, block(e(EBin(Eq, e(EBin(BitAnd, raw("self"), raw("other"))), raw("other")))), None))
+        out.push(item("is_empty", [param("self", this)], boolean, block(e(EBin(Eq, raw("self"), e(EInt(0))))), None))
+    }
+    out
+}
+
 // A property test, `test "rev" (fs: Fs) for all (xs: List[Int], n: Int) { body }`,
 // becomes a test that takes the runner's seeded `rand: Rand` too (unless it
 // takes one already) and calls the standard library's `prop.check`
@@ -1642,6 +1724,19 @@ fn expand_table(st: rename.State, src: Str, i: ast.Item) -> (List[ast.Item], ren
             match a.refine {
                 Some(r) => {
                     for f in refined_fns(a, r) {
+                        out.push(ids.item(f, mut st.next_id))
+                    }
+                },
+                None => {},
+            }
+            return (out, st)
+        },
+        IStruct(s) if s.bits.is_some() => {
+            let mut st = st
+            let mut out = [i]
+            match s.bits {
+                Some(b) => {
+                    for f in bits_fns(s, b) {
                         out.push(ids.item(f, mut st.next_id))
                     }
                 },

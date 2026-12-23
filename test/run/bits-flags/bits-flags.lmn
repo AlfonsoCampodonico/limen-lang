@@ -1,0 +1,17 @@
+bits F: UInt8 {
+    a: Bool at 0,
+    b: Bool at 1,
+    c: Bool at 2,
+}
+
+@const
+fn mask() -> F { F.a | F.c }
+
+fn main(root: Root) {
+    let mut f = F.a | F.b & F.c ^ F.b
+    f = f - F.a
+    let g = Some(f)
+    root.stdout.print("{f} {mask()} {g?.b} {F.a == F.a | F.b} {f != F.a} {f >= F.a}")
+    let (x, y) = (F.a, F.b)
+    root.stdout.print("{(x | y).contains(x)} {x.contains(x | y)} {F.from_bits(0).is_empty()} {(F.from_bits(0xff) - F.a).to_bits()}")
+}

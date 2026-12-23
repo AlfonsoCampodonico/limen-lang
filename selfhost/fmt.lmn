@@ -407,6 +407,7 @@ fn pat(src: Str, p: ast.Pat) -> Str {
             n + " \{ " + (fs.map(field) + (if rest { [".."] } else { [] })).join(", ") + " \}"
         },
         PAs(q, n, _) => pat(src, q) + " as " + n,
+        PMask(_) => panic("a mask is made in lowering"),
     }
 }
 
@@ -1254,14 +1255,17 @@ fn variant_end(v: ast.Variant) -> Int {
         Some(t) => t.span.hi + 1,
         None => v.span.hi,
     }
-    after(base, [num_attr(v.num), dep_attr(v.deprecated)])
+    after(base, [num_attr(v.num), num_attr(v.value), dep_attr(v.deprecated)])
 }
 
 fn struct_close(self: F, s: ast.StructDecl) -> Int {
     self.closing_brace(match (s.grows, s.fields.last()) {
         (Some(g), _) => g.hi,
-        (None, Some(f)) => field_end(f),
-        (None, None) => s.span.hi,
+        (None, Some(f)) => field_end(f).max(ast.place_of(s, f).map(|r| r.span.hi) ?? 0),
+        (None, None) => match s.bits {
+            Some(b) => b.base.span.hi,
+            None => s.span.hi,
+        },
     })
 }
 
@@ -1400,7 +1404,11 @@ fn item(mut self: F, it: ast.Item) {
         },
         IStruct(s) => {
             self.new_line(0)
-            self.add(pub_kw(s.public) + "struct " + s.name + bgens(s.generics, s.bounds) + " \{")
+            let head = match s.bits {
+                Some(b) => "bits " + s.name + ": " + ty(b.base),
+                None => "struct " + s.name + bgens(s.generics, s.bounds),
+            }
+            self.add(pub_kw(s.public) + head + " \{")
             let close = self.struct_close(s)
             // a struct written on one line keeps its trailing comment after the brace
             let single = !self.has_newline(s.span.lo, close)
@@ -1411,8 +1419,13 @@ fn item(mut self: F, it: ast.Item) {
                 // an embedded struct is written as its type alone; a field's
                 // attributes after its type, `@key` first
                 let attrs = self.attr(key_attr(f)) + self.attr(num_attr(f.num)) + self.attr(tag_attr(f)) + self.attr(dep_attr(f.deprecated))
-                self.add(pub_kw(f.public) + (if s.embeds.contains(f.name) { ty(f.ty) } else { f.name + ": " + ty(f.ty) }) + attrs + ",")
-                let hi = field_end(f)
+                let at = ast.place_of(s, f)
+                let field = match at {
+                    Some(r) => f.name + ": " + ty(f.ty) + " " + ast.at_text(r),
+                    None => pub_kw(f.public) + (if s.embeds.contains(f.name) { ty(f.ty) } else { f.name + ": " + ty(f.ty) }),
+                }
+                self.add(field + attrs + ",")
+                let hi = field_end(f).max(at.map(|r| r.span.hi) ?? 0)
                 if !single {
                     self.trailing(hi)
                 }
@@ -1437,7 +1450,7 @@ fn item(mut self: F, it: ast.Item) {
             for v in e.variants {
                 self.leading(4, prev, v.span.lo)
                 self.new_line(4)
-                let attrs = self.attr(num_attr(v.num)) + self.attr(dep_attr(v.deprecated))
+                let attrs = self.attr(num_attr(v.num)) + self.attr(num_attr(v.value)) + self.attr(dep_attr(v.deprecated))
                 self.add(v.name + (if v.payload.is_empty() { "" } else { "(" + v.payload.map(ty).join(", ") + ")" }) + attrs + ",")
                 let hi = variant_end(v)
                 if !single {

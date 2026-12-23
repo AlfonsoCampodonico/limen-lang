@@ -555,6 +555,13 @@ of it breaks code, so it can land in a 1.x.
   half-finished work (a pod created, a stream opened) without the flag that
   `defer if !done { ... }` needs. Left out: handing the error to the cleanup
   (Zig's `errdefer |e|`), since a panic or a cancellation has none.
+- `bits` types, done: an integer whose bits have names, for registers,
+  packet headers and flags (SPEC.md section 4). Fields say where they are,
+  so there is no layout to guess, and bits without a name survive a change.
+  One whose fields are all `Bool` is a set of flags as well. Left for later:
+  a `bits` type inside another, repeated fields, making them from a chip's
+  SVD file with `limen gen`, and passing one to C as it is. How a program
+  reaches a device's registers is a separate question, still open.
 - `if let`, `while let` and `let ... else`, done. A pattern that can
   fail stands in a condition, joined to others by `&&`, or in a `let` whose
   `else` must leave (E0216): `if let Some((_, dep)) = deps.find(...) { ... }`,

@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "bits-enum-gap.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0166",
+  "says": "can hold 3, but `Three` has no variant for it"
+}

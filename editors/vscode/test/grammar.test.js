@@ -157,6 +157,19 @@ pub type Pair[T] = (T, T)
   const me = tokenize(grammar, "fn each(f: fn(mut Int)) { each(|mut a: Int| a) }\n");
   check("mut in a function type", scopeOf(me, "mut") === "storage.modifier.limen", scopeOf(me, "mut"));
   check("mut closure parameter", scopeOf(me, "mut", 1) === "storage.modifier.limen", scopeOf(me, "mut", 1));
+  // a `bits` type; `bits` and `at` are names elsewhere
+  const bt = tokenize(grammar, `pub bits Ctrl: UInt32 {
+    on: Bool at 0,
+    mode: Mode at 4..=5,
+}
+let bits = at
+`);
+  check("bits", scopeOf(bt, "bits") === "storage.type.bits.limen", scopeOf(bt, "bits"));
+  check("bits type's name", scopeOf(bt, "Ctrl") === "entity.name.type.limen", scopeOf(bt, "Ctrl"));
+  check("bits base", scopeOf(bt, "UInt32") === "entity.name.type.limen", scopeOf(bt, "UInt32"));
+  check("at", scopeOf(bt, "at", 1) === "keyword.other.at.limen", scopeOf(bt, "at", 1));
+  check("bits as a name", !bt.lines[4].some(([, s]) => s.includes("storage.type.bits")), JSON.stringify(bt.lines[4]));
+  check("bits ends at top level", bt.stack.depth === 1, `depth ${bt.stack.depth}`);
   // a string inside an interpolation is a string; `-` before it was arithmetic
   check("string in interpolation", scopeOf(t, "-", 1) === "string.quoted.double.limen", scopeOf(t, "-", 1));
   // nested braces inside an interpolation close at the right place: the text after is a string again

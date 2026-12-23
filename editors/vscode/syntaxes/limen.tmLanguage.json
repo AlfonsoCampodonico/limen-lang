@@ -38,6 +38,9 @@
           "include": "#type-decl"
         },
         {
+          "include": "#bits-decl"
+        },
+        {
           "include": "#alias-decl"
         },
         {
@@ -221,6 +224,27 @@
           "name": "entity.name.type.limen"
         }
       }
+    },
+    "bits-decl": {
+      "begin": "^\\s*(?:pub\\s+)?(bits)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(?=:)",
+      "beginCaptures": {
+        "1": {
+          "name": "storage.type.bits.limen"
+        },
+        "2": {
+          "name": "entity.name.type.limen"
+        }
+      },
+      "end": "\\}",
+      "patterns": [
+        {
+          "match": "\\b(at)\\b(?=\\s+[0-9])",
+          "name": "keyword.other.at.limen"
+        },
+        {
+          "include": "#code"
+        }
+      ]
     },
     "alias-decl": {
       "match": "^\\s*(?:pub\\s+)?(type)\\s+([A-Za-z_][A-Za-z0-9_]*)",

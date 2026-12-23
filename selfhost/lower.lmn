@@ -691,11 +691,18 @@ fn is_named(te: ast.TyExpr) -> Bool {
     }
 }
 
-// The fields of struct type `t`, with their types.
+// The fields of struct type `t`, with their types: one, the integer, for a
+// `bits` type.
 pub fn field_types(ro: Ro, t: types.Ty) -> List[(Str, types.Ty)] {
     match t {
         TNamed(n, args) => {
             let s = ro.structs[n]
+            match s.bits {
+                Some(b) => {
+                    return [("bits", TFixed(false, b.width))]
+                },
+                None => {},
+            }
             let env = s.generics.zip(args)
             s.fields.map(|f| (f.name, resolve(env + ro.refined, f.ty)))
         },
@@ -748,7 +755,7 @@ fn visit(mut self: Digests, n: Str) {
     self.stack.push(n)
     let gens = if self.ro.structs.contains(n) { self.ro.structs[n].generics } else { self.ro.enums[n].generics }
     let t = TNamed(n, gens.with_index().map(|g| TNamed("${g.0}", [])))
-    let text = if self.ro.structs.contains(n) { "struct {n} {field_types(self.ro, t)}" } else { "enum {n} {variants(self.ro, t)}" }
+    let text = if self.ro.structs.contains(n) { "struct {n} {field_types(self.ro, t)}{self.bits_text(t)}" } else { "enum {n} {variants(self.ro, t)}" }
     let holds = names_in(text).filter(|m| self.ro.structs.contains(m) || self.ro.enums.contains(m))
     for m in holds {
         if !self.order.contains(m) {
@@ -772,6 +779,18 @@ fn visit(mut self: Digests, n: Str) {
     for m in together {
         self.out[m] = d
     }
+}
+
+// What a `bits` type adds to its digest: its fields, whose names and enums
+// printing it takes, and the numbers of those enums' variants.
+fn bits_text(self: Digests, t: types.Ty) -> Str {
+    bit_fields(self.ro, t).map(|f| {
+        let numbers = match f.ty {
+            TNamed(..) => "{enum_numbers(self.ro, f.ty, ast.bit_len(f.at))}",
+            _ => "",
+        }
+        " {f.name} {f.ty} {f.at.lo} {f.at.hi} {numbers}"
+    }).join("")
 }
 
 // What the names of generators' frames start with: structs lowering makes,
@@ -1197,6 +1216,16 @@ pub fn lower(mut self: Lx, e: ast.Expr) -> ir.Atom {
                 },
             }
             let xs = self.lower_args(fields.map(|f| f.value))
+            if is_bits(self.ro, bt) {
+                let mut b = match early {
+                    Some(a) => a,
+                    None => self.lower(base),
+                }
+                for (f, a) in fields.zip(xs) {
+                    b = self.set_bits(b, bt, f.name, a, f.value)
+                }
+                return b
+            }
             let mut vals: List[(Int, ir.Atom)] = []
             for (f, a) in fields.zip(xs) {
                 vals.push((field_index(self.ro, bt, f.name), a))
@@ -1217,6 +1246,14 @@ pub fn lower(mut self: Lx, e: ast.Expr) -> ir.Atom {
         },
         EStruct(name, _, fields) => {
             let xs = self.lower_args(fields.map(|f| f.value))
+            if is_bits(self.ro, ty) {
+                let zero = self.tmp(base_of(self.ro, ty), Use(AInt(0)))
+                let mut b = self.tmp(ty, MkStruct(ty, [zero]))
+                for (f, a) in fields.zip(xs) {
+                    b = self.set_bits(b, ty, f.name, a, f.value)
+                }
+                return b
+            }
             let mut vals: List[(Str, ir.Atom)] = []
             for (f, a) in fields.zip(xs) {
                 vals.push((f.name, a))
@@ -1384,6 +1421,7 @@ fn lower_call(mut self: Lx, e: ast.Expr, callee: ast.Expr, args: List[ast.Expr],
     match callee.desc {
         // a refined value is its base
         EVar("#refine") => self.lower(args[0]),
+        EVar(n) if ["#bits", "#raw", "#flag", "#get", "#set"].contains(n) => self.bits_primitive(n, args, ty, sp),
         EVar(n) => {
             let no_local = self.not_local(n)
             if no_local && !self.ro.fns.contains(n) {
@@ -1818,6 +1856,12 @@ fn contract_check(mut self: Lx, helper: Str, kept: List[(ast.Param, ast.Expr, ir
 // where it is read, as for siblings.
 fn access(mut self: Lx, e: ast.Expr, later: List[ast.Expr]) -> (ir.Atom, types.Ty, List[ir.Step]) {
     match e.desc {
+        EField(r, name, _) if is_bits(self.ro, self.tyof(r)) => {
+            // some bits of the integer start a new path: a value made of them
+            let t = self.tyof(r)
+            let a = self.lower_arg(r, later)
+            (self.get_bits(a, t, name), bit_field(self.ro, t, name).ty, [])
+        },
         EField(r, name, _) if is_struct(self.ro, self.tyof(r)) => {
             let (a, rt, steps) = self.access(r, later)
             (a, rt, steps + [PField(field_index(self.ro, self.tyof(r), name))])
@@ -2069,7 +2113,7 @@ fn match_chain(mut self: Lx, e: ast.Expr, sa: ir.Atom, st: types.Ty, r: ir.Var, 
                 }
                 return
             }
-            let t = self.tmp(TBool, PatTest(sa, st, arm.pat))
+            let t = self.tmp(TBool, PatTest(sa, st, plain_pat(self.ro, arm.pat)))
             let saved = self.open()
             self.arm_body(sa, st, r, arm)
             let (b1, d1) = self.close(saved)
@@ -2109,7 +2153,7 @@ fn try_arm(mut self: Lx, sa: ir.Atom, st: types.Ty, k: ir.Var, i: Int, arm: ast.
         self.emit_all(b)
         return
     }
-    let t = self.tmp(TBool, PatTest(sa, st, arm.pat))
+    let t = self.tmp(TBool, PatTest(sa, st, plain_pat(self.ro, arm.pat)))
     self.emit(If(t, b, []))
 }
 
@@ -2300,6 +2344,14 @@ fn bind_pat(mut self: Lx, a: ir.Atom, t: types.Ty, p: ast.Pat) {
                 }
             }
         },
+        PStruct(_, _, fields, _) if is_bits(self.ro, t) => {
+            for f in fields {
+                if has_bind(f.pat) {
+                    let pv = self.get_bits(a, t, f.name)
+                    self.bind_pat(pv, bit_field(self.ro, t, f.name).ty, f.pat)
+                }
+            }
+        },
         PStruct(_, _, fields, _) => {
             let fts = field_types(self.ro, t)
             for (i, pair) in exhaust.struct_items(fields, fts.map(|f| f.0), p.span).zip(fts).with_index() {
@@ -2399,12 +2451,375 @@ fn or_chain(mut self: Lx, a: ir.Atom, t: types.Ty, branches: List[(ast.Pat, List
         [] => {},
         [(_, b)] => self.emit_all(b),
         [(alt, b), ..rest] => {
-            let c = self.tmp(TBool, PatTest(a, t, alt))
+            let c = self.tmp(TBool, PatTest(a, t, plain_pat(self.ro, alt)))
             let saved = self.open()
             self.or_chain(a, t, rest)
             let (other, _) = self.close(saved)
             self.emit(If(c, b, other))
         },
+    }
+}
+
+// ---------- `bits` types ----------
+//
+// A `bits` type is a struct to the checker and one integer here: a struct
+// of one field, the integer (`field_types`). Reading a field calls the
+// function loader.bits_fns wrote for it, `T$get$f`, and `T$set$f` gives
+// the value with a field replaced; their bodies are `bits_primitive`'s.
+
+// The declaration of `t` when it is a `bits` type, and its bits.
+fn bits_decl(ro: Ro, t: types.Ty) -> Option[(ast.StructDecl, ast.Bits)] {
+    match t {
+        TNamed(n, _) => match ro.structs.get(n) {
+            Some(s) => s.bits.map(|b| (s, b)),
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+fn is_bits(ro: Ro, t: types.Ty) -> Bool {
+    bits_decl(ro, t).is_some()
+}
+
+// A field of a `bits` type: its name, its type, and which bits it is.
+pub struct BitField {
+    pub name: Str,
+    pub ty: types.Ty,
+    pub at: ast.BitRange,
+}
+
+// The fields of `bits` type `t` as they are written; none for another type.
+pub fn bit_fields(ro: Ro, t: types.Ty) -> List[BitField] {
+    match bits_decl(ro, t) {
+        Some((s, b)) => s.fields.zip(b.at).map(|p| BitField { name: p.0.name, ty: resolve(ro.refined, p.0.ty), at: p.1 }),
+        None => [],
+    }
+}
+
+// The `len` lowest bits, as an Int whose bits are what counts.
+pub fn low_bits(len: Int) -> Int {
+    if len >= 64 { -1 } else { (1 << len) - 1 }
+}
+
+// The numbers of the variants of enum type `t` in a field of `len` bits:
+// each variant's tag and the numbers that are it.
+pub fn enum_numbers(ro: Ro, t: types.Ty, len: Int) -> List[(Int, List[Int])] {
+    match t {
+        TNamed(n, _) => {
+            let e = ro.enums[n]
+            e.variants.with_index().map(|p| (p.0, ast.bit_values(e, p.1, p.0, len)))
+        },
+        _ => panic("enum_numbers"),
+    }
+}
+
+fn bit_field(ro: Ro, t: types.Ty, name: Str) -> BitField {
+    match bit_fields(ro, t).find(|f| f.name == name) {
+        Some(f) => f,
+        None => panic("bit_field " + name),
+    }
+}
+
+fn base_of(ro: Ro, t: types.Ty) -> types.Ty {
+    field_types(ro, t)[0].1
+}
+
+// `x.f`, for `x` of `bits` type `t`.
+fn get_bits(mut self: Lx, x: ir.Atom, t: types.Ty, f: Str) -> ir.Atom {
+    let n = match t {
+        TNamed(n, _) => n,
+        _ => panic("get_bits"),
+    }
+    let c = self.instance(n + "$get$" + f, [])
+    self.tmp(bit_field(self.ro, t, f).ty, Call(c, [x]))
+}
+
+// `{ x with f: v }`. A value the field cannot hold panics at `sp`, unless
+// `e`, what it is written as, is a literal, which the checker saw fits.
+fn set_bits(mut self: Lx, x: ir.Atom, t: types.Ty, f: Str, v: ir.Atom, e: ast.Expr) -> ir.Atom {
+    let n = match t {
+        TNamed(n, _) => n,
+        _ => panic("set_bits"),
+    }
+    self.check_bits(bit_field(self.ro, t, f), v, e)
+    let c = self.instance(n + "$set$" + f, [])
+    self.tmp(t, Call(c, [x, v]))
+}
+
+fn check_bits(mut self: Lx, f: BitField, v: ir.Atom, e: ast.Expr) {
+    let literal = match e.desc {
+        EInt(_) => true,
+        EUn(Neg, x) => match x.desc {
+            EInt(_) => true,
+            _ => false,
+        },
+        _ => false,
+    }
+    let len = ast.bit_len(f.at)
+    let sp = e.span
+    match f.ty {
+        TFixed(signed, w) if w > len && !literal => {
+            let bad = if signed {
+                // shifted to the top and back, a number that fits is itself
+                let i = self.tmp(TInt, Prim("fixed_to_int", f.ty, [v], sp))
+                let up = self.tmp(TInt, Bin(Shl, TInt, i, AInt(64 - len), sp))
+                let back = self.tmp(TInt, Bin(Shr, TInt, up, AInt(64 - len), sp))
+                self.tmp(TBool, Bin(Ne, TInt, back, i, sp))
+            } else {
+                self.tmp(TBool, Bin(Gt, f.ty, v, AInt(low_bits(len)), sp))
+            }
+            self.refuse_bits(f, bad, v, f.ty, sp)
+        },
+        TNamed(..) if len < 8 => {
+            // a last variant that carries the number
+            let vs = variants(self.ro, f.ty)
+            let last = vs.len() - 1
+            if !vs[last].1.is_empty() {
+                let has = self.tmp(TBool, IsTag(v, f.ty, last))
+                let saved = self.open()
+                let u8 = TFixed(false, 8)
+                let p = self.tmp(u8, Payload(v, f.ty, last, 0))
+                let bad = self.tmp(TBool, Bin(Gt, u8, p, AInt(low_bits(len)), sp))
+                self.refuse_bits(f, bad, p, u8, sp)
+                let (b, _) = self.close(saved)
+                self.emit(If(has, b, []))
+            }
+        },
+        _ => {},
+    }
+}
+
+fn refuse_bits(mut self: Lx, f: BitField, bad: ir.Atom, v: ir.Atom, t: types.Ty, sp: ast.Span) {
+    let len = ast.bit_len(f.at)
+    let saved = self.open()
+    let msg = self.tmp(TStr, Format([IVal(v, t), IStr(" does not fit in {f.name}, which has {len} bit{if len == 1 { "" } else { "s" }}")]))
+    let _ = self.tmp(TUnit, Panic(msg, sp))
+    self.set_dead()
+    let (fail, _) = self.close(saved)
+    self.emit(If(bad, fail, []))
+}
+
+// The bodies of the functions loader.bits_fns writes: `#bits(n)`,
+// `#raw(x)`, `#flag("f")`, `#get(x, "f")` and `#set(x, "f", v)`.
+fn bits_primitive(mut self: Lx, what: Str, args: List[ast.Expr], ty: types.Ty, sp: ast.Span) -> ir.Atom {
+    let word = |e: ast.Expr| match e.desc {
+        EStr([SPLit(w)]) => w,
+        _ => panic("bits_primitive"),
+    }
+    match what {
+        "#bits" => {
+            let n = self.lower(args[0])
+            self.tmp(ty, MkStruct(ty, [n]))
+        },
+        "#raw" => {
+            let x = self.lower(args[0])
+            self.raw_bits(self.tyof(args[0]), x)
+        },
+        "#flag" => {
+            let f = bit_field(self.ro, ty, word(args[0]))
+            let n = self.tmp(base_of(self.ro, ty), Use(AInt(1 << f.at.lo)))
+            self.tmp(ty, MkStruct(ty, [n]))
+        },
+        "#get" => {
+            let t = self.tyof(args[0])
+            let x = self.lower(args[0])
+            let raw = self.raw_bits(t, x)
+            self.read_bits(raw, base_of(self.ro, t), bit_field(self.ro, t, word(args[1])), sp)
+        },
+        _ => {
+            let x = self.lower(args[0])
+            let v = self.lower(args[2])
+            let raw = self.raw_bits(ty, x)
+            let n = self.write_bits(raw, base_of(self.ro, ty), bit_field(self.ro, ty, word(args[1])), v, sp)
+            self.tmp(ty, MkStruct(ty, [n]))
+        },
+    }
+}
+
+fn raw_bits(mut self: Lx, t: types.Ty, x: ir.Atom) -> ir.Atom {
+    self.tmp(base_of(self.ro, t), Get(x, t, [PField(0)]))
+}
+
+// Field `f` of the integer `raw`, of type `base`.
+fn read_bits(mut self: Lx, raw: ir.Atom, base: types.Ty, f: BitField, sp: ast.Span) -> ir.Atom {
+    let len = ast.bit_len(f.at)
+    if f.ty == TBool {
+        let b = self.tmp(base, Bin(BitAnd, base, raw, AInt(1 << f.at.lo), sp))
+        return self.tmp(TBool, Bin(Ne, base, b, AInt(0), sp))
+    }
+    let down = if f.at.lo == 0 { raw } else { self.tmp(base, Bin(Shr, base, raw, AInt(f.at.lo), sp)) }
+    let n = if len == 64 { down } else { self.tmp(base, Bin(BitAnd, base, down, AInt(low_bits(len)), sp)) }
+    match f.ty {
+        TFixed(false, w) => if f.ty == base { n } else { self.tmp(f.ty, Prim("fixed_to_uint{w}", base, [n], sp)) },
+        TFixed(true, w) => {
+            // the field's top bit is the sign: `(n ^ s) - s`
+            let i = self.tmp(TInt, Prim("fixed_to_int", base, [n], sp))
+            let s = AInt(1 << (len - 1))
+            let x = self.tmp(TInt, Bin(BitXor, TInt, i, s, sp))
+            let x = self.tmp(TInt, Bin(Sub, TInt, x, s, sp))
+            self.tmp(f.ty, Prim("int_to_int{w}", TInt, [x], sp))
+        },
+        _ => {
+            let i = self.tmp(TInt, Prim("fixed_to_int", base, [n], sp))
+            let r = self.fresh_var("$variant", f.ty)
+            self.emit(Decl(r))
+            self.read_variant(i, r, f.ty, enum_numbers(self.ro, f.ty, len), sp)
+            V(r)
+        },
+    }
+}
+
+// Set `r` to the variant whose number is `i`: the last is not asked for.
+fn read_variant(mut self: Lx, i: ir.Atom, r: ir.Var, t: types.Ty, vs: List[(Int, List[Int])], sp: ast.Span) {
+    let (tag, numbers) = vs[0]
+    if vs.len() == 1 {
+        let payload = if variants(self.ro, t)[tag].1.is_empty() { [] } else { [self.tmp(TFixed(false, 8), Prim("int_to_uint8", TInt, [i], sp))] }
+        self.emit(Init(r, MkEnum(t, tag, payload)))
+        return
+    }
+    let is = self.tmp(TBool, Bin(Eq, TInt, i, AInt(numbers[0]), sp))
+    let saved = self.open()
+    self.emit(Init(r, MkEnum(t, tag, [])))
+    let (yes, _) = self.close(saved)
+    let saved = self.open()
+    self.read_variant(i, r, t, vs.skip(1), sp)
+    let (no, _) = self.close(saved)
+    self.emit(If(is, yes, no))
+}
+
+// `raw`, of type `base`, with field `f` replaced by `v`.
+fn write_bits(mut self: Lx, raw: ir.Atom, base: types.Ty, f: BitField, v: ir.Atom, sp: ast.Span) -> ir.Atom {
+    let len = ast.bit_len(f.at)
+    let (lo, width) = (f.at.lo, match base {
+        TFixed(_, w) => w,
+        _ => 64,
+    })
+    let mask = low_bits(len) << lo
+    let others = low_bits(width) & ~mask
+    let cleared = self.tmp(base, Bin(BitAnd, base, raw, AInt(others), sp))
+    if f.ty == TBool {
+        let r = self.fresh_var("$bits", base)
+        self.emit(Decl(r))
+        self.emit(If(v, [Init(r, Bin(BitOr, base, cleared, AInt(mask), sp))], [Init(r, Use(cleared))]))
+        return V(r)
+    }
+    let to_base = "to_uint{width}"
+    let n = match f.ty {
+        TFixed(..) if f.ty == base => v,
+        TFixed(..) => self.tmp(base, Prim("fixed_" + to_base, f.ty, [v], sp)),
+        _ => {
+            let i = self.fresh_var("$number", TInt)
+            self.emit(Decl(i))
+            self.write_variant(v, i, f.ty, enum_numbers(self.ro, f.ty, len), sp)
+            self.tmp(base, Prim("int_" + to_base, TInt, [V(i)], sp))
+        },
+    }
+    let n = if len == width { n } else { self.tmp(base, Bin(BitAnd, base, n, AInt(low_bits(len)), sp)) }
+    let up = if lo == 0 { n } else { self.tmp(base, Bin(Shl, base, n, AInt(lo), sp)) }
+    self.tmp(base, Bin(BitOr, base, cleared, up, sp))
+}
+
+// Set `i` to the number of the variant `v` is.
+fn write_variant(mut self: Lx, v: ir.Atom, i: ir.Var, t: types.Ty, vs: List[(Int, List[Int])], sp: ast.Span) {
+    let (tag, numbers) = vs[0]
+    let known = Init(i, Use(AInt(numbers[0])))
+    if vs.len() == 1 {
+        if variants(self.ro, t)[tag].1.is_empty() {
+            self.emit(known)
+        } else {
+            let p = self.tmp(TFixed(false, 8), Payload(v, t, tag, 0))
+            self.emit(Init(i, Prim("fixed_to_int", TFixed(false, 8), [p], sp)))
+        }
+        return
+    }
+    let is = self.tmp(TBool, IsTag(v, t, tag))
+    let saved = self.open()
+    self.write_variant(v, i, t, vs.skip(1), sp)
+    let (no, _) = self.close(saved)
+    self.emit(If(is, [known], no))
+}
+
+// `p` with each pattern of a `bits` type in it as the tests of its
+// integer: which bits, and which values they may be.
+fn plain_pat(ro: Ro, p: ast.Pat) -> ast.Pat {
+    match p.desc {
+        PStruct(n, sp, fields, rest) => match ro.structs.get(n).flat_map(|s| s.bits) {
+            Some(_) => bits_pat(ro, p, TNamed(n, []), fields),
+            None => { p with desc: PStruct(n, sp, fields.map(|f| { f with pat: plain_pat(ro, f.pat) }), rest) },
+        },
+        PVariant(q, v, ps) => { p with desc: PVariant(q, v, ps.map(|x| plain_pat(ro, x))) },
+        PTuple(ps) => { p with desc: PTuple(ps.map(|x| plain_pat(ro, x))) },
+        PList(ps) => { p with desc: PList(ps.map(|x| plain_pat(ro, x))) },
+        POr(ps) => { p with desc: POr(ps.map(|x| plain_pat(ro, x))) },
+        PAs(q, n, sp) => { p with desc: PAs(plain_pat(ro, q), n, sp) },
+        _ => p,
+    }
+}
+
+fn bits_pat(ro: Ro, p: ast.Pat, t: types.Ty, fields: List[ast.FieldPat]) -> ast.Pat {
+    // the fields that must have one value are one test
+    let mut mask = 0
+    let mut value = 0
+    let mut tests: List[(Int, List[Int])] = []
+    for fp in fields {
+        let f = bit_field(ro, t, fp.name)
+        let m = low_bits(ast.bit_len(f.at)) << f.at.lo
+        match field_values(ro, f, fp.pat) {
+            None => {},
+            Some([n]) => {
+                mask = mask | m
+                value = value | (n << f.at.lo)
+            },
+            Some(ns) => tests.push((m, ns.map(|n| n << f.at.lo))),
+        }
+    }
+    let one = if mask == 0 { [] } else { [(mask, [value])] }
+    let all = one + tests
+    { p with desc: if all.is_empty() { PWild } else { PMask(all) } }
+}
+
+// The numbers field `f` holds when it matches `p`, or None for any.
+fn field_values(ro: Ro, f: BitField, p: ast.Pat) -> Option[List[Int]] {
+    let len = ast.bit_len(f.at)
+    match f.ty {
+        TNamed(..) => {
+            let vs = variants(ro, f.ty)
+            let numbers = enum_numbers(ro, f.ty, len)
+            let hits = numbers.flat_map(|x| x.1.filter(|n| variant_matches(p, vs[x.0].0, n)))
+            if hits.len() == 1 << len { None } else { Some(hits) }
+        },
+        _ => match p.desc {
+            PBool(b) => Some([if b { 1 } else { 0 }]),
+            PInt(n) => Some([n & low_bits(len)]),
+            PAs(q, _, _) => field_values(ro, f, q),
+            POr(ps) => {
+                let mut out: List[Int] = []
+                for q in ps {
+                    match field_values(ro, f, q) {
+                        Some(ns) => {
+                            out = out + ns.filter(|n| !out.contains(n))
+                        },
+                        None => { return None },
+                    }
+                }
+                if len == 1 && out.len() == 2 { None } else { Some(out) }
+            },
+            _ => None,
+        },
+    }
+}
+
+// Does variant `v`, holding number `n` if it holds one, match `p`?
+fn variant_matches(p: ast.Pat, v: Str, n: Int) -> Bool {
+    match p.desc {
+        PWild | PBind(_) | PRest(_) => true,
+        PInt(k) => k == n,
+        PAs(q, _, _) => variant_matches(q, v, n),
+        POr(ps) => ps.any(|q| variant_matches(q, v, n)),
+        PVariant(_, w, []) => w == v,
+        PVariant(_, w, [q, ..]) => w == v && variant_matches(q, v, n),
+        _ => false,
     }
 }
 
@@ -3050,6 +3465,19 @@ fn lower_stmt(mut self: Lx, s: ast.Stmt) {
                 let (v, steps) = self.lower_place(b, [k])
                 let ka = self.lower(k)
                 self.emit(Mutate(v, steps, MBytes("set", [ka, a], lhs.span)))
+            },
+            EField(r, f, _) if is_bits(self.ro, self.tyof(r)) => {
+                // the integer read, its bits changed, and written back
+                let t = self.tyof(r)
+                let a = self.lower_arg(rhs, place_keys(lhs))
+                let (v, steps) = self.lower_place(r, [])
+                let old = if steps.is_empty() { V(v) } else { self.tmp(t, Get(V(v), v.ty, steps)) }
+                let new = self.set_bits(old, t, f, a, rhs)
+                if steps.is_empty() {
+                    self.emit(Set(v, Use(new), false))
+                } else {
+                    self.emit(Mutate(v, steps, MSet(new)))
+                }
             },
             _ => {
                 let a = self.lower_arg(rhs, place_keys(lhs))

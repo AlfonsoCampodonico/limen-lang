@@ -1,0 +1,26 @@
+pub enum Kind {
+    Data,
+    Control,
+    Reserved(UInt8),
+}
+
+// The header of a packet.
+pub bits Header: UInt16 {
+    kind: Kind at 14..=15,
+    urgent: Bool at 13,
+    length: UInt16 at 0..=11,
+}
+
+pub bits Perm: UInt64 {
+    read: Bool at 0,
+    write: Bool at 1,
+    exec: Bool at 63,
+}
+
+pub fn describe(self: Header) -> Str {
+    "{self.kind}/{self.length}"
+}
+
+pub fn urgent_data(n: UInt16) -> Header {
+    Header { kind: Data, urgent: true, length: n }
+}

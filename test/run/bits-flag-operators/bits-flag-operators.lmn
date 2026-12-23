@@ -1,0 +1,7 @@
+bits C: UInt8 {
+    n: UInt8 at 0..=2,
+}
+
+fn f(a: C, b: C) -> C { a | b }
+
+fn main(root: Root) {}

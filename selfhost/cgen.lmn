@@ -812,6 +812,10 @@ fn pat_cond(mut self: Cg, e: Str, t: types.Ty, p: ast.Pat) -> Str {
             let real = subs.filter(|s| s != "true")
             if real.is_empty() { "true" } else { real.join(" && ") }
         },
+        PMask(tests) => {
+            let lit = |n: Int| "UINT64_C({n.to_uint64()})"
+            tests.map(|m| "(" + (if m.1.is_empty() { "false" } else { m.1.map(|n| "((({e}).f0 & {lit(m.0)}) == {lit(n)})").join(" || ") }) + ")").join(" && ")
+        },
         PAs(q, _, _) => self.pat_cond(e, t, q),
         POr(alts) => {
             let mut conds: List[Str] = []
@@ -4186,7 +4190,12 @@ fn value_fns(mut self: Cg, t: types.Ty) -> List[Str] {
             }
             let tuple = ast.is_tuple_name(name)
             out.push("  buf_puts(b, {c_string(if tuple { "(" } else { name + " \{ " })});")
-            for (i, f) in fs.with_index() {
+            let named = lower.bit_fields(self.ro, t)
+            for (i, f) in named.with_index() {
+                out.push("  buf_puts(b, {c_string((if i > 0 { ", " } else { "" }) + f.name + ": ")});")
+                out.push("  " + self.show_bits(f, "v.f0"))
+            }
+            for (i, f) in if named.is_empty() { fs } else { [] }.with_index() {
                 out.push("  buf_puts(b, {c_string((if i > 0 { ", " } else { "" }) + if tuple { "" } else { f.0 + ": " })});")
                 let fn_ = self.cname(f.1)
                 out.push("  {fn_}_show(b, v.f{i}, false);")
@@ -4195,6 +4204,33 @@ fn value_fns(mut self: Cg, t: types.Ty) -> List[Str] {
         },
     }
     out
+}
+
+// The C that prints field `f` of the `bits` type whose integer is `raw`.
+fn show_bits(self: Cg, f: lower.BitField, raw: Str) -> Str {
+    let len = ast.bit_len(f.at)
+    let n = "(((uint64_t){raw} >> {f.at.lo}) & UINT64_C({lower.low_bits(len).to_uint64()}))"
+    match f.ty {
+        TFixed(true, w) => {
+            // the field's top bit is the sign
+            let s = "INT64_C({1 << (len - 1)})"
+            "Int{w}_show(b, (int{w}_t)(((int64_t){n} ^ {s}) - {s}), false);"
+        },
+        TNamed(..) => {
+            let vs = lower.variants(self.ro, f.ty)
+            let cases = lower.enum_numbers(self.ro, f.ty, len).map(|x| {
+                let (name, payload) = vs[x.0]
+                if payload.is_empty() {
+                    "case {x.1[0]}: buf_puts(b, {c_string(name)}); break;"
+                } else {
+                    "default: buf_puts(b, {c_string(name + "(")}); UInt8_show(b, (uint8_t){n}, false); buf_puts(b, \")\");"
+                }
+            })
+            "switch ({n}) \{ {cases.join(" ")} }"
+        },
+        TFixed(false, w) => "UInt{w}_show(b, (uint{w}_t){n}, false);",
+        _ => "Bool_show(b, {n} != 0, false);",
+    }
 }
 
 // Part j of the key type `n`, at `x`, in its _hash_k

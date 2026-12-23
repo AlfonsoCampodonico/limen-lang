@@ -1,0 +1,40 @@
+bits C: UInt16 {
+    n: UInt8 at 0..=2,
+    s: Int8 at 3..=5,
+    on: Bool at 6,
+    w: UInt8 at 8..=15,
+}
+
+bits F: UInt8 {
+    a: Bool at 0,
+    b: Bool at 1,
+}
+
+bits G: UInt8 {
+    a: Bool at 0,
+    b: Bool at 1,
+}
+
+fn inc(mut n: UInt8) { n = n + 1 }
+
+fn main(root: Root) {
+    let mut c = C { n: 8, s: 4, on: true, w: 256 }
+    c.n = 9
+    c.s = -5
+    let d = { c with n: 100 }
+    match d {
+        C { n: 8, .. } => {},
+        _ => {},
+    }
+    inc(mut c.n)
+    let e = C { n: 1 }
+    let k = c | c
+    let l = F.a | G.b
+    let m = F.a + F.b
+    let o: UInt16 = c
+    let p = c - c
+    let q = F.a | 1
+    c.nope = 3
+    let z = ~F.a
+    let u = F.a | F.b & F.a
+}

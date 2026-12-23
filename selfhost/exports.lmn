@@ -189,6 +189,9 @@ fn crosses(cx: env.Cx, st: env.State, t: types.Ty, inward: Bool, file: Int, seen
                     if s.foreign.is_some() {
                         return Some("`{n}` is a C struct")
                     }
+                    if s.bits.is_some() {
+                        return Some("`{n}` is a `bits` type: pass its integer, `x.to_bits()`, and make it again with `{n}.from_bits(n)`")
+                    }
                     if !ast.is_tuple_name(n) && s.span.file != cx.prelude_file {
                         match s.fields.find(|f| !ast.shows(s, file, f.name)) {
                             Some(f) => {
