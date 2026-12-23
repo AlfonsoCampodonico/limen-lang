@@ -106,7 +106,7 @@ static void act(const char *c) {
     for (NSToolbarItem *it in ui_window.toolbar.items)
       if ([it isKindOfClass:NSToolbarItemGroup.class]) {
         NSToolbarItemGroup *g = (NSToolbarItemGroup *)it;
-        NSInteger k = atoi(c + 1) - g.tag;
+        NSInteger k = atoi(c + 1) - g.itemIdentifier.integerValue;
         if (k < 0 || k >= (NSInteger)g.subitems.count) continue;
         g.selectedIndex = k;
         [NSApp sendAction:g.action to:g.target from:g];
