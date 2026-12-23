@@ -49,8 +49,8 @@
 LC_FN bool lc_lines_next(const char *s, size_t n, size_t *pos, size_t *start, size_t *len) {
   size_t from = *pos;
   if (from > n) return false;
-  size_t end = from;
-  while (end < n && s[end] != '\n') end++;
+  const char *nl = from < n ? (const char *)memchr(s + from, '\n', n - from) : NULL;
+  size_t end = nl ? (size_t)(nl - s) : n;
   size_t stop = end;
   if (stop > from && s[stop - 1] == '\r') stop--;
   if (end == n && stop == from) return false;

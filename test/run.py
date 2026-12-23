@@ -594,8 +594,9 @@ NOT_BOARD += """
     bytes-build-linear bytes-mutable chan-many-tasks clock-sleep deep-json
     deep-values deep-walks drop-long-chain every-native-closure-in-place
     fill-cancel group-nested group-shared-captures group-until-stress
-    mut-native-in-place mut-native-in-place-path output-order-limit
-    proto-recursive refined-value sort-cancel sort-cancel-keeps
+    map-places mut-native-in-place mut-native-in-place-path
+    output-order-limit proto-recursive refined-value sort-cancel
+    sort-cancel-keeps sort-leads split-long
     std-arena-escapes std-arena-stops std-compress std-compress-level-from
     std-hash std-otlp std-regex-depth std-supervisor std-trace-otlp
     tasks-many-ways text-append-many text-find toml-parse-errors xc-long

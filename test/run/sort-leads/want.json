@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "sort-leads.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "7 95924502\n15 540075273\n23 505617942\n",
+  "stderr": "",
+  "exit": 0
+}
