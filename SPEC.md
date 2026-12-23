@@ -4838,11 +4838,12 @@ fn main(root: Root) -> Result[(), IoError] {
 | `Menus(menus, node)` | the node, and the window's menus: around the whole view only |
 | `Toolbar(tools, node)` | the node, and buttons at the top of the window: around the whole view only |
 | `Sidebar(places, at, fn(Int) -> M, node)` | the node, and beside it a list of places to go, `at` the one it is at, by index: around the whole view only |
-| `Searched(text, hint, fn(Str) -> M, node)` | the node, and a field to search with over the window's sidebar, which must be there; its message has the new text: around the whole view only |
+| `Searched(text, hint, fn(Str) -> M, node)` | the node, and a field to search with over the window's sidebar, which must be there; its message has the new text. While something is in it Up and Down go from place to place, and Enter goes to the first, or stays at the one it is at, empties the field and gives the window's editor the keys, as Escape does without going anywhere: around the whole view only |
 | `Titled(title, under, node)` | the node, and the window's title, with a smaller text beside it, or `""` for none, where the platform has a place for one: around the whole view only |
 | `Naming(i, name, fn(Option[Str]) -> M, node)` | the node, with place `i` of the window's sidebar open for the user to write its name where it stands, `name` to begin with; its message has the name when they press Enter or go elsewhere, and `None` when they press Escape. It stays open while the view has it: around the whole view only |
 | `Page(draft, text, fn(Str, Int, Int) -> M, fn(Int) -> M)` | an `Editor` whose text looks as it reads (Page, below); the last message is for a press on what leads somewhere, with the byte it starts at |
 | `Marks(tools, node)` | the node, and buttons in a small bar beside what is selected in the window's editors, there while something is: around the whole view only |
+| `Searching(times, node)` | the node, whose `Searched` field gets the keys each time `times` is another number: around the whole view only |
 | `Offers(places, chosen, given_up, node)` | the node, and those places in a small list at the caret of the window's editors, while there are any: around the whole view only |
 | `Windows(node, windows)` | the node, and other windows beside this one: around the whole view only |
 

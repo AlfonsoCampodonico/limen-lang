@@ -113,6 +113,9 @@ pub enum Node[M] {
     // its text, the hint while it is empty, the message for a change, and
     // the rest of the view
     Searched(Str, Str, fn(Str) -> M, Node[M]),
+    // around that, the keys going to its field each time this number is another,
+    // as for a line of the menus that finds something
+    Searching(Int, Node[M]),
     // the window's title, a smaller text beside it or "", and what the window
     // shows: around the whole view only
     Titled(Str, Str, Node[M]),
@@ -720,14 +723,14 @@ fn kind[M](n: Node[M]) -> Str {
         Drawing(_, _) | Clickable(_, _, _) => "d",
         Canvas(_, _, _, _) => "v",
         Editor(_, _, _) | Page(_, _, _, _) => "e",
-        Grow(x) | Disabled(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => kind(x),
+        Grow(x) | Disabled(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => kind(x),
     }
 }
 
 fn disabled[M](n: Node[M]) -> Bool {
     match n {
         Disabled(_) => true,
-        Grow(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => disabled(x),
+        Grow(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => disabled(x),
         _ => false,
     }
 }
@@ -746,7 +749,7 @@ fn face[M](n: Node[M]) -> Face {
         Listed(ps, i, _) => { own with items: ps.map(|p| joined(p)), value: i ?? -1 },
         Grow(x) => { face(x) with grow: true },
         Disabled(x) => { face(x) with off: true },
-        Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => face(x),
+        Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => face(x),
         Image(data, s) => { own with text: s, data: data },
         IconButton(i, s, _) => { own with text: s, hint: drawn(i) },
         Drawing(d, s) => { own with text: s, data: traced(d) },
@@ -890,7 +893,7 @@ fn children[M](n: Node[M]) -> List[Node[M]] {
     match n {
         Column(xs) | Row(xs) | Group(_, xs) => xs,
         Scroll(x) => [x],
-        Grow(x) | Disabled(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => children(x),
+        Grow(x) | Disabled(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => children(x),
         _ => [],
     }
 }
@@ -898,7 +901,7 @@ fn children[M](n: Node[M]) -> List[Node[M]] {
 // The widget itself, out of what only places it.
 fn core[M](n: Node[M]) -> Node[M] {
     match n {
-        Grow(x) | Disabled(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => core(x),
+        Grow(x) | Disabled(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => core(x),
         _ => n,
     }
 }
@@ -1164,6 +1167,10 @@ fn windows[M](n: Node[M]) -> (Node[M], List[Beyond[M]]) {
             let (x, ws) = windows(x)
             (Searched(s, hint, f, x), ws)
         },
+        Searching(n, x) => {
+            let (x, ws) = windows(x)
+            (Searching(n, x), ws)
+        },
         Titled(title, under, x) => {
             let (x, ws) = windows(x)
             (Titled(title, under, x), ws)
@@ -1233,7 +1240,7 @@ fn pane[M](was: Option[Pane[M]], id: Int, key: Str, title: Str, n: Node[M], mut 
     if side != (was.map(|p| p.side) ?? []) {
         op(mut o, ["S", "{id}"] + side)
     }
-    let search = searched(n).map(|x| [x.0, x.1]) ?? []
+    let search = searched(n).map(|x| [x.0, x.1, "{searching(n)}"]) ?? []
     if search != (was.map(|p| p.search) ?? []) {
         op(mut o, ["Q", "{id}"] + search)
     }
@@ -1407,7 +1414,7 @@ fn as_sent[M](n: Node[M], had: List[Str]) -> Bool {
             }
             at == had.len()
         },
-        Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => as_sent(x, had),
+        Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => as_sent(x, had),
         _ => had.is_empty(),
     }
 }
@@ -1504,7 +1511,7 @@ fn menus[M](n: Node[M]) -> List[Choosable[M]] {
             }
             out
         },
-        Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => menus(x),
+        Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => menus(x),
         _ => [],
     }
 }
@@ -1518,7 +1525,7 @@ fn menus[M](n: Node[M]) -> List[Choosable[M]] {
 fn tools[M](n: Node[M]) -> List[Choosable[M]] {
     match n {
         Toolbar(ts, _) => buttons(ts),
-        Menus(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => tools(x),
+        Menus(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => tools(x),
         _ => [],
     }
 }
@@ -1546,7 +1553,7 @@ fn buttons[M](ts: List[Tool[M]]) -> List[Choosable[M]] {
 fn marks[M](n: Node[M]) -> List[Choosable[M]] {
     match n {
         Marks(ts, _) => buttons(ts),
-        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Offers(_, _, _, x) => marks(x),
+        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Offers(_, _, _, x) => marks(x),
         _ => [],
     }
 }
@@ -1566,7 +1573,7 @@ fn places[M](n: Node[M]) -> List[Str] {
             let (icon, title, count) = line(p)
             [icon, title, count]
         }),
-        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => places(x),
+        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => places(x),
         _ => [],
     }
 }
@@ -1575,8 +1582,17 @@ fn places[M](n: Node[M]) -> List[Str] {
 fn searched[M](n: Node[M]) -> Option[(Str, Str, fn(Str) -> M)] {
     match n {
         Searched(s, hint, f, _) => Some((s, hint, f)),
-        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => searched(x),
+        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => searched(x),
         _ => None,
+    }
+}
+
+// How often the keys were to go to that field.
+fn searching[M](n: Node[M]) -> Int {
+    match n {
+        Searching(i, _) => i,
+        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => searching(x),
+        _ => 0,
     }
 }
 
@@ -1584,7 +1600,7 @@ fn searched[M](n: Node[M]) -> Option[(Str, Str, fn(Str) -> M)] {
 fn named[M](n: Node[M]) -> List[Str] {
     match n {
         Titled(title, under, _) => [title, under],
-        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => named(x),
+        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => named(x),
         _ => [],
     }
 }
@@ -1593,7 +1609,7 @@ fn named[M](n: Node[M]) -> List[Str] {
 fn naming[M](n: Node[M]) -> Option[(Int, Str, fn(Option[Str]) -> M)] {
     match n {
         Naming(i, s, f, _) => Some((i, s, f)),
-        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Marks(_, x) | Offers(_, _, _, x) => naming(x),
+        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Marks(_, x) | Offers(_, _, _, x) => naming(x),
         _ => None,
     }
 }
@@ -1605,7 +1621,7 @@ fn offered[M](n: Node[M]) -> List[Str] {
             let (icon, title, note) = line(p)
             [icon, title, note]
         }),
-        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) => offered(x),
+        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) => offered(x),
         _ => [],
     }
 }
@@ -1615,7 +1631,7 @@ fn offered[M](n: Node[M]) -> List[Str] {
 fn taken[M](n: Node[M], i: Int, title: Str) -> Option[M] {
     match n {
         Offers(ps, f, m, _) => if ps.is_empty() { None } else if i < 0 { Some(m) } else if ps.get(i).map(|p| line(p).1) == Some(title) { Some(f(i)) } else { None },
-        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) => taken(x, i, title),
+        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) => taken(x, i, title),
         _ => None,
     }
 }
@@ -1624,7 +1640,7 @@ fn taken[M](n: Node[M], i: Int, title: Str) -> Option[M] {
 fn gone[M](n: Node[M], i: Int, title: Str) -> Option[M] {
     match n {
         Sidebar(ps, _, f, _) => if ps.get(i).map(|p| line(p).1) == Some(title) && !title.starts_with("\u{2}") { Some(f(i)) } else { None },
-        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => gone(x, i, title),
+        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => gone(x, i, title),
         _ => None,
     }
 }
@@ -1635,7 +1651,7 @@ fn arrived[M](n: Node[M], i: Int) -> Option[M] {
             Some(Section(_)) | None => None,
             _ => Some(f(i)),
         },
-        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => arrived(x, i),
+        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => arrived(x, i),
         _ => None,
     }
 }
@@ -2157,7 +2173,7 @@ pub fn name[S, M](mut self: Trial[S, M], text: Option[Str]) -> Bool { self.first
 fn titles[M](n: Node[M]) -> List[Str] {
     match n {
         Sidebar(ps, _, _, _) => ps.map(|p| title_of(p)),
-        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => titles(x),
+        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => titles(x),
         _ => [],
     }
 }

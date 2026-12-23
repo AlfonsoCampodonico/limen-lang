@@ -74,6 +74,18 @@
       ]
     },
     {
+      "name": "ui-seek",
+      "run": [
+        "limen",
+        "test",
+        "seek.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "1 test, 0 failed"
+      ]
+    },
+    {
       "name": "ui-naming",
       "run": [
         "limen",

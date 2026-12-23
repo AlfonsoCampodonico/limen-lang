@@ -63,6 +63,11 @@ said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/offer
 [ "$said" = "5 false [- one]" ] || { echo "ui: the offers left $said"; exit 1; }
 said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/offers.lmn" "1000 te0 /;1500 a Escape;2000 q") || { echo "ui: the offers failed"; exit 1; }
 [ "$said" = "1 true [/]" ] || { echo "ui: the offers given up left $said"; exit 1; }
+# the field over the sidebar: the second of what it finds, and the first
+for way in "f Down;1900 f Down;2300 f Enter|peach" "f Enter|pear"; do
+  said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/seek.lmn" "1000 m1;1300 f pea;1600 ${way%|*};2700 te0 x;3200 q") || { echo "ui: the search failed"; exit 1; }
+  [ "$said" = "${way#*|} 1 [] [x]" ] || { echo "ui: the search left $said"; exit 1; }
+done
 # names written in the sidebar: a new place's, one that is refused and asked for
 # again, and one given up; and the ways to see the window
 said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/name.lmn" "1000 b0;1500 y pears;2000 b0;2500 y pears;3000 y figs;3500 b0;4000 y;4500 b3;5000 b4;5500 q") || { echo "ui: the names failed"; exit 1; }

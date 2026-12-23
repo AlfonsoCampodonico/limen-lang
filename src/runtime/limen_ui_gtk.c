@@ -108,7 +108,7 @@ static gboolean ui_failed, ui_applying;
 /* a window: the bar, when there are menus, is over the middle in the page;
    there the sidebar, when there is one, is beside the content in its hold;
    and the window holds the menus' lines */
-typedef struct { int id; GtkWidget *window, *head, *page, *bar, *middle, *side, *search, *hold, *namer; GtkEventController *keys; GActionGroup *acts; char **marks, **offers; int marks_n, offers_n, offer; } Win;
+typedef struct { int id; GtkWidget *window, *head, *page, *bar, *middle, *side, *search, *hold, *namer; GtkEventController *keys; GActionGroup *acts; char **marks, **offers; int marks_n, offers_n, offer, sought; } Win;
 static GtkWidget *ui_window;   /* the first, number 0 */
 static GHashTable *ui_all, *ui_wins;
 static GMainLoop *ui_loop;
@@ -1926,12 +1926,45 @@ static void on_place(GtkListBox *l, GtkListBoxRow *row, gpointer d) {
   if (row && !ui_applying) ui_event(-6, w->id, gtk_list_box_row_get_index(row), g_object_get_data(G_OBJECT(row), "limen-title"));
 }
 static void on_search(GtkEditable *e, gpointer w) { if (!ui_applying) ui_event(-8, ((Win *)w)->id, 0, gtk_editable_get_text(e)); }
+/* The text of the window's first editor gets the keys. */
+static void ui_to_text(Win *w) {
+  for (int i = 1; i < 100000; i++) {
+    Ui *u = g_hash_table_lookup(ui_all, GINT_TO_POINTER(i));
+    if (u && u->kind == 'e' && ui_win_of(u->outer) == w) { gtk_widget_grab_focus(u->inner); return; }
+  }
+}
+/* In the search field Up and Down go from place to place, and Enter to the
+   first, or the one it is at, which ends the search, as Escape does. */
+static gboolean on_search_key(GtkEventControllerKey *c, guint key, guint code, GdkModifierType with, gpointer d) {
+  (void)c; (void)code; (void)with;
+  Win *w = d;
+  GtkListBoxRow *at = gtk_list_box_get_selected_row(GTK_LIST_BOX(w->side));
+  int i = at ? gtk_list_box_row_get_index(at) : -1;
+  gboolean some = *gtk_editable_get_text(GTK_EDITABLE(w->search)) != 0;
+  if (key == GDK_KEY_Escape) {
+    if (some) gtk_editable_set_text(GTK_EDITABLE(w->search), "");
+    ui_to_text(w);
+    return TRUE;
+  }
+  if (!some || (key != GDK_KEY_Up && key != GDK_KEY_Down && key != GDK_KEY_Return && key != GDK_KEY_KP_Enter)) return FALSE;
+  gboolean ends = key != GDK_KEY_Up && key != GDK_KEY_Down;
+  GtkListBoxRow *to = gtk_list_box_get_row_at_index(GTK_LIST_BOX(w->side), ends ? MAX(i, 0) : key == GDK_KEY_Up ? MAX(i - 1, 0) : i + 1);
+  if (to && to != at) gtk_list_box_select_row(GTK_LIST_BOX(w->side), to);
+  if (ends) {
+    gtk_editable_set_text(GTK_EDITABLE(w->search), "");
+    ui_to_text(w);
+  }
+  return TRUE;
+}
 static void ui_search(Win *w, char **f, int n) {
   if (!w->search) return;
   gtk_widget_set_visible(w->search, n > 1);
   if (n < 2) return;
   if (strcmp(gtk_editable_get_text(GTK_EDITABLE(w->search)), f[0])) gtk_editable_set_text(GTK_EDITABLE(w->search), f[0]);
   gtk_search_entry_set_placeholder_text(GTK_SEARCH_ENTRY(w->search), f[1]);
+  int times = n > 2 ? atoi(f[2]) : 0;
+  if (times != w->sought) gtk_widget_grab_focus(w->search);
+  w->sought = times;
 }
 /* The name of a place, written in a field in its row, whose own title is
    not seen meanwhile. */
@@ -2014,6 +2047,10 @@ static void ui_side(Win *w, int at, char **f, int n) {
     gtk_widget_set_margin_top(w->search, UI_NEAR);
     gtk_widget_set_visible(w->search, FALSE);
     g_signal_connect(w->search, "changed", G_CALLBACK(on_search), w);
+    GtkEventController *keys = gtk_event_controller_key_new();
+    gtk_event_controller_set_propagation_phase(keys, GTK_PHASE_CAPTURE);
+    g_signal_connect(keys, "key-pressed", G_CALLBACK(on_search_key), w);
+    gtk_widget_add_controller(w->search, keys);
     gtk_box_append(GTK_BOX(b), w->search);
     gtk_widget_set_vexpand(s, TRUE);
     gtk_box_append(GTK_BOX(b), s);

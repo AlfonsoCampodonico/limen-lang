@@ -16,6 +16,7 @@
      it, with S- for shift, A- for alt or C- for Ctrl or Command before it
      m I choose line I of the menus, or on macOS the one that says I
      b I press button I of the toolbar
+     f TEXT in the field over the sidebar, or f Down, Up, Enter or Escape there
      s I go to place I of the sidebar
      y NAME and Enter, for the place being named; y alone gives up
      l print the style, on Linux
@@ -109,6 +110,12 @@ static gboolean act(gpointer data) {
     GtkWidget *bar = u ? g_object_get_data(G_OBJECT(u->inner), "limen-marks") : NULL, *k = bar && gtk_widget_get_visible(bar) ? gtk_widget_get_first_child(bar) : NULL;
     for (int i = atoi(c + 1); k && i > 0; i--) k = gtk_widget_get_next_sibling(k);
     if (k) g_signal_emit_by_name(k, "clicked"); else fprintf(stderr, "ui drive: no button %s beside a selection\n", c + 1);
+    return G_SOURCE_REMOVE;
+  }
+  if (c[0] == 'f') {   /* f TEXT in the search field, or a key there */
+    Win *w = ui_win_of(ui_window);
+    guint key = !strcmp(c + 2, "Enter") ? GDK_KEY_Return : !strcmp(c + 2, "Down") ? GDK_KEY_Down : !strcmp(c + 2, "Up") ? GDK_KEY_Up : !strcmp(c + 2, "Escape") ? GDK_KEY_Escape : 0;
+    if (key) on_search_key(NULL, key, 0, 0, w); else gtk_editable_set_text(GTK_EDITABLE(w->search), c + 2);
     return G_SOURCE_REMOVE;
   }
   if (c[0] == 'a') {

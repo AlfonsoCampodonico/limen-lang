@@ -1,0 +1,53 @@
+// The field over the sidebar in a window (test/ui.sh): the keys that go from
+// place to place, and what sends them there.
+use ui
+
+struct Fruit {
+    sought: Str,
+    times: Int,
+    at: Str,
+    text: Str,
+}
+
+enum Msg {
+    Sought(Str),
+    Seek,
+    Went(Int),
+    Wrote(Str),
+}
+
+fn all(f: Fruit) -> List[Str] { ["apple", "pear", "peach", "plum"].filter(|s| s.contains(f.sought)) }
+
+fn view(f: Fruit) -> ui.Node[Msg] {
+    let ps = all(f)
+    let at = ps.with_index().filter(|p| p.1 == f.at).map(|p| p.0).get(0) ?? -1
+    let page = ui.Grow(ui.Editor(ui.draft("a", f.text, 0, 0), "About it", |s, _, _| Wrote(s)))
+    let side = ui.Sidebar(ps.map(|s| ui.Place(ui.Document, s)), at, |i| Went(i), ui.Searched(f.sought, "Search", |s| Sought(s), page))
+    ui.Searching(f.times, ui.Menus([ui.Menu("Go", [ui.Item("Find", "K", Seek)])], side))
+}
+
+fn step(mut f: Fruit, m: Msg) {
+    match m {
+        Sought(s) => { f.sought = s },
+        Seek => { f.times = f.times + 1 },
+        Went(i) => { f.at = all(f)[i] },
+        Wrote(s) => { f.text = s },
+    }
+}
+
+fn first() -> Fruit { Fruit { sought: "", times: 0, at: "", text: "" } }
+
+fn main(root: Root) -> Result[(), IoError] {
+    let end = ui.run(root.ui, "Fruit", first(), channel(0), view, step)?
+    root.stdout.print("{end.at} {end.times} [{end.sought}] [{end.text}]")
+    Ok(())
+}
+
+test "looking for a place" {
+    let mut t = ui.start(first(), view, step)
+    assert(t.menu("Find"))
+    assert(t.enter("Search", "pea"))
+    assert(!t.choose("apple"))
+    assert(t.choose("peach"))
+    assert_eq((t.state.at, t.state.times), ("peach", 1))
+}

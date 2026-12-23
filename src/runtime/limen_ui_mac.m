@@ -188,11 +188,13 @@ static NSArray<NSString *> *ui_parts(NSString *s) {
 @property NSTableView *side;
 @property NSArray<NSString *> *searched;   // the text and hint of the field over the sidebar, or nothing
 @property NSSearchField *search;
+@property int sought;                      // how often the keys were to go there
 @property NSArray<NSString *> *naming;     // the place whose name is written, and that name, or nothing
 @property NSTextField *namer;              // where, while it is
 @property NSArray<NSLayoutConstraint *> *plain, *under;   // the sidebar's list without that field, and with it
 @end
 static void ui_named(LimenWin *w, NSString *name, BOOL on);
+static void ui_to_text(LimenWin *w);
 static NSString *const UI_SHOWN = @"LimenShown", *const UI_GROUND = @"LimenGround", *const UI_LEADS = @"LimenLeads";   // of a page's text
 static void ui_selected(LimenUi *u);
 static void ui_offered(LimenUi *u);
@@ -286,9 +288,34 @@ static NSArray<NSString *> *ui_kept(NSArray<NSString *> *f) {
   ui_named(self, self.namer.stringValue, [n.userInfo[@"NSTextMovement"] integerValue] == NSTextMovementReturn);
 }
 - (BOOL)control:(NSControl *)c textView:(NSTextView *)t doCommandBySelector:(SEL)does {
+  if (c == self.search && !t.hasMarkedText) return [self sought:does];
   if (c != self.namer || does != @selector(cancelOperation:)) return NO;
   ui_named(self, nil, YES);
   return YES;
+}
+// In the search field Up and Down go from place to place, and Enter to the
+// first, or the one it is at, which ends the search, as Escape does.
+- (BOOL)sought:(SEL)does {
+  BOOL some = self.search.stringValue.length != 0, ends = does == @selector(insertNewline:);
+  if (does == @selector(cancelOperation:)) {
+    [self searchOver];
+    return YES;
+  }
+  if (!some || (!ends && does != @selector(moveUp:) && does != @selector(moveDown:))) return NO;
+  NSInteger at = self.side.selectedRow, to = ends ? MAX(at, 0) : does == @selector(moveUp:) ? MAX(at - 1, 0) : at + 1;
+  if (to != at && to < self.side.numberOfRows) {
+    [self.side selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)to] byExtendingSelection:NO];
+    [self.side scrollRowToVisible:to];
+  }
+  if (ends) [self searchOver];
+  return YES;
+}
+- (void)searchOver {
+  if (self.search.stringValue.length) {
+    self.search.stringValue = @"";
+    ui_event(-8, self.ident, 0, "");
+  }
+  dispatch_async(dispatch_get_main_queue(), ^{ ui_to_text(self); });   // once AppKit is done with the field
 }
 - (void)controlTextDidChange:(NSNotification *)n {
   if (!ui_applying && n.object == self.search) ui_event(-8, self.ident, 0, self.search.stringValue.UTF8String);
@@ -2688,6 +2715,9 @@ static void ui_search(LimenWin *w) {
   if (!on) return;
   if (![w.search.stringValue isEqual:f[0]]) w.search.stringValue = f[0];
   w.search.placeholderString = f[1];
+  int times = f.count > 2 ? f[2].intValue : 0;
+  if (times != w.sought) [w.window makeFirstResponder:w.search];
+  w.sought = times;
 }
 // The name of a place is written where it stands.
 static void ui_christen(LimenWin *w, NSArray<NSString *> *f) {
@@ -2715,6 +2745,13 @@ static void ui_christen(LimenWin *w, NSArray<NSString *> *f) {
   if (so && ![so isEqual:f[1]]) t.currentEditor.selectedRange = NSMakeRange(so.length, 0);
 }
 // It is over: the text gets the keys, unless the user went elsewhere.
+// The text of the window's first editor gets the keys.
+static void ui_to_text(LimenWin *w) {
+  NSView *next = nil;
+  for (NSNumber *i in [ui_all.allKeys sortedArrayUsingSelector:@selector(compare:)])
+    if (ui_all[i].kind == 'e' && ui_all[i].outer.window == w.window) { next = ui_all[i].inner; break; }
+  [w.window makeFirstResponder:next];
+}
 static void ui_named(LimenWin *w, NSString *name, BOOL on) {
   NSTextField *t = w.namer;
   if (!t) return;
@@ -2722,11 +2759,8 @@ static void ui_named(LimenWin *w, NSString *name, BOOL on) {
   w.naming = nil;
   t.editable = t.drawsBackground = NO;
   if (on) {
-    NSView *next = nil;
-    for (NSNumber *i in [ui_all.allKeys sortedArrayUsingSelector:@selector(compare:)])
-      if (ui_all[i].kind == 'e' && ui_all[i].outer.window == w.window) { next = ui_all[i].inner; break; }
     // once AppKit is done with the field
-    dispatch_async(dispatch_get_main_queue(), ^{ if (!w.namer) [w.window makeFirstResponder:next]; });
+    dispatch_async(dispatch_get_main_queue(), ^{ if (!w.namer) ui_to_text(w); });
   }
   ui_event(-9, w.ident, name != nil, name.UTF8String ?: "");
 }
