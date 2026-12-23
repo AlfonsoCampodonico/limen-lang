@@ -70,20 +70,29 @@ static NSImage *ui_icon(NSString *names, NSString *text) {
   return [NSImage imageWithSystemSymbolName:s accessibilityDescription:text];
 }
 
-// A place's title, and the steps it is in, which are tabs before it.
-static NSString *ui_steps(NSString *title, NSUInteger *steps) {
-  NSUInteger n = 0;
-  while (n < title.length && [title characterAtIndex:n] == '\t') n++;
-  if (steps) *steps = n;
+// A place's title without what is before it: a tab for each step it is in, and
+// what else it is, 2 for a section, 3 and 4 for one that is open and closed.
+static NSString *ui_steps(NSString *title, NSUInteger *steps, unichar *is) {
+  NSUInteger n = 0, in = 0;
+  unichar c, sign = 0;
+  for (; n < title.length && ((c = [title characterAtIndex:n]) == '\t' || (c >= 2 && c <= 4)); n++)
+    if (c == '\t') in++;
+    else sign = c;
+  if (steps) *steps = in;
+  if (is) *is = sign;
   return [title substringFromIndex:n];
 }
+static BOOL ui_is_section(NSString *title) { unichar is; ui_steps(title, NULL, &is); return is == 2; }
+static NSColor *ui_own_ink(NSString *icon);
 // A line of a list or of the sidebar: an icon, a title and a note at its end,
 // or, without an icon, the note under the title.
 @interface LimenLine : NSTableCellView
 @property NSTextField *note;
+@property NSImageView *arrow;
+@property NSColor *ink;   // the icon's own
 @property CGFloat side;
 @property NSLayoutConstraint *start, *startUnder;
-@property NSArray<NSLayoutConstraint *> *beside, *under;
+@property NSArray<NSLayoutConstraint *> *beside, *under, *alone;
 @end
 @implementation LimenLine
 - (instancetype)initWith:(CGFloat)side {
@@ -97,7 +106,10 @@ static NSString *ui_steps(NSString *title, NSUInteger *steps) {
   for (NSTextField *k in @[text, note]) k.lineBreakMode = NSLineBreakByTruncatingTail;
   [text setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
   [text setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
-  for (NSView *k in @[image, text, note]) {
+  self.arrow = [[NSImageView alloc] init];
+  self.arrow.contentTintColor = NSColor.tertiaryLabelColor;
+  self.arrow.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:9 weight:NSFontWeightSemibold];
+  for (NSView *k in @[image, text, note, self.arrow]) {
     k.translatesAutoresizingMaskIntoConstraints = NO;
     [self addSubview:k];
   }
@@ -106,6 +118,8 @@ static NSString *ui_steps(NSString *title, NSUInteger *steps) {
   self.startUnder = [text.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:side + 2];
   self.start.active = YES;
   [image.widthAnchor constraintEqualToConstant:20].active = YES;
+  [self.arrow.centerXAnchor constraintEqualToAnchor:image.leadingAnchor constant:-5].active = YES;
+  [self.arrow.centerYAnchor constraintEqualToAnchor:self.centerYAnchor].active = YES;
   [image.centerYAnchor constraintEqualToAnchor:self.centerYAnchor].active = YES;
   self.beside = @[
     [text.leadingAnchor constraintEqualToAnchor:image.trailingAnchor constant:6],
@@ -120,6 +134,10 @@ static NSString *ui_steps(NSString *title, NSUInteger *steps) {
     [note.leadingAnchor constraintEqualToAnchor:text.leadingAnchor],
     [note.trailingAnchor constraintLessThanOrEqualToAnchor:self.trailingAnchor constant:-side - 2],
     [note.topAnchor constraintEqualToAnchor:self.centerYAnchor constant:2]];
+  self.alone = @[
+    self.startUnder,
+    [text.trailingAnchor constraintLessThanOrEqualToAnchor:self.trailingAnchor constant:-side - 2],
+    [text.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-5]];
   self.imageView = image;
   self.textField = text;
   self.note = note;
@@ -127,13 +145,22 @@ static NSString *ui_steps(NSString *title, NSUInteger *steps) {
 }
 - (void)icon:(NSString *)icon text:(NSString *)s note:(NSString *)n {
   BOOL two = !icon.length && n.length;
-  [NSLayoutConstraint deactivateConstraints:two ? self.beside : self.under];
-  [NSLayoutConstraint activateConstraints:two ? self.under : self.beside];
+  NSUInteger steps;
+  unichar is;
+  s = ui_steps(s, &steps, &is);
+  BOOL over = is == 2;
+  for (NSArray *k in @[self.beside, self.under, self.alone]) [NSLayoutConstraint deactivateConstraints:k];
+  [NSLayoutConstraint activateConstraints:over ? self.alone : two ? self.under : self.beside];
+  self.ink = ui_own_ink(icon);
+  icon = [icon componentsSeparatedByString:@"\x1d"].firstObject;
+  self.arrow.hidden = is < 3;
+  if (is >= 3) self.arrow.image = [NSImage imageWithSystemSymbolName:is == 3 ? @"chevron.down" : @"chevron.right" accessibilityDescription:is == 3 ? @"open" : @"closed"];
+  self.imageView.contentTintColor = self.ink ?: NSColor.secondaryLabelColor;
   self.imageView.image = icon.length ? ui_icon(icon, nil) : nil;
   self.imageView.hidden = !icon.length;
-  self.textField.font = [NSFont systemFontOfSize:NSFont.systemFontSize weight:two ? NSFontWeightSemibold : NSFontWeightRegular];
-  NSUInteger steps;
-  self.textField.stringValue = ui_steps(s, &steps);
+  self.textField.font = [NSFont systemFontOfSize:over ? NSFont.smallSystemFontSize : NSFont.systemFontSize weight:two || over ? NSFontWeightSemibold : NSFontWeightRegular];
+  self.textField.textColor = over ? NSColor.secondaryLabelColor : NSColor.labelColor;
+  self.textField.stringValue = s;
   self.start.constant = self.side + 14 * (CGFloat)steps;
   self.startUnder.constant = self.side + 2 + 14 * (CGFloat)steps;
   self.note.stringValue = n;
@@ -164,18 +191,19 @@ static NSArray<NSString *> *ui_parts(NSString *s) {
 @end
 static void ui_named(LimenWin *w, NSString *name, BOOL on);
 static void ui_selected(LimenUi *u);
-// A place's line, marked in the program's own accent when it has one.
+// A place's line, marked softly when the program has colours of its own, with
+// the icon in its accent.
 @interface LimenRow : NSTableRowView
 @end
 @implementation LimenRow
 - (BOOL)isEmphasized { return NO; }   // the text stays as dark as the others'
 - (void)drawSelectionInRect:(NSRect)dirty {
-  [[ui_ink(UI_ACCENT, NSColor.controlAccentColor) colorWithAlphaComponent:0.16] set];
-  [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 10, 0) xRadius:6 yRadius:6] fill];
+  [[NSColor.labelColor colorWithAlphaComponent:0.08] set];
+  [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 10, 0) xRadius:7 yRadius:7] fill];
 }
 - (void)tint {
   for (NSView *v in self.subviews)
-    if ([v isKindOfClass:NSTableCellView.class]) ((NSTableCellView *)v).imageView.contentTintColor = self.selected ? ui_ink(UI_ACCENT, nil) : NSColor.secondaryLabelColor;
+    if ([v isKindOfClass:LimenLine.class]) ((LimenLine *)v).imageView.contentTintColor = ((LimenLine *)v).ink ?: (self.selected ? ui_ink(UI_ACCENT, nil) : NSColor.secondaryLabelColor);
 }
 - (void)setSelected:(BOOL)on { [super setSelected:on]; [self tint]; self.needsDisplay = YES; }
 - (void)didAddSubview:(NSView *)v { [super didAddSubview:v]; [self tint]; }
@@ -246,7 +274,9 @@ static void ui_selected(LimenUi *u);
 - (NSTableRowView *)tableView:(NSTableView *)t rowViewForRow:(NSInteger)i { return ui_has_ink(UI_ACCENT) ? [[LimenRow alloc] init] : nil; }
 // a place without an icon has two lines
 - (BOOL)noted:(NSInteger)i { return self.places[(NSUInteger)i * 3].length == 0; }
-- (CGFloat)tableView:(NSTableView *)t heightOfRow:(NSInteger)i { return [self noted:i] ? 44 : t.rowHeight; }
+- (BOOL)section:(NSInteger)i { return ui_is_section(self.places[(NSUInteger)i * 3 + 1]); }
+- (CGFloat)tableView:(NSTableView *)t heightOfRow:(NSInteger)i { return [self section:i] ? 34 : [self noted:i] ? 44 : t.rowHeight; }
+- (BOOL)tableView:(NSTableView *)t shouldSelectRow:(NSInteger)i { return ![self section:i]; }
 - (NSView *)tableView:(NSTableView *)t viewForTableColumn:(NSTableColumn *)c row:(NSInteger)i {
   LimenLine *v = [t makeViewWithIdentifier:@"line" owner:nil] ?: [[LimenLine alloc] initWith:2];
   NSUInteger at = (NSUInteger)i * 3;
@@ -358,6 +388,15 @@ static NSColor *ui_ink(int which, NSColor *els) {
     return [NSColor colorWithSRGBRed:(c >> 16 & 255) / 255.0 green:(c >> 8 & 255) / 255.0 blue:(c & 255) / 255.0 alpha:1];
   }];
   return had[-which];
+}
+static NSColor *sketch_color(const UiMark *m);
+// The ink after an icon's names, or nil.
+static NSColor *ui_own_ink(NSString *icon) {
+  NSArray<NSString *> *p = [icon componentsSeparatedByString:@"\x1d"];
+  if (p.count < 2) return nil;
+  UiMark m = { 0 };
+  if (sscanf(p[1].UTF8String, "%d %lf", &m.color, &m.much) != 2) return nil;
+  return sketch_color(&m);
 }
 static NSColor *sketch_color(const UiMark *m) {
   NSColor *c = m->color < 0 ? ui_ink(m->color, nil) : nil;

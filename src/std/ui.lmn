@@ -416,11 +416,20 @@ pub enum Place {
     Noted(Str, Str),
     // a place so many steps in, under the one that it is part of
     Under(Int, Place),
+    // one that has others under it, and whether they are shown: with an arrow
+    // before it, in the room of a step
+    Fold(Bool, Place),
+    // one whose icon is in that ink
+    Inked(Ink, Place),
+    // words over the places after it, which is no place to go
+    Section(Str),
     ..
 }
 
 // Its icon's names, title and count, "" for none. Without an icon, the last
-// is the text under the title. A tab before the title is a step in.
+// is the text under the title. Before the title a tab is a step in, \u{3} an
+// arrow that points down, \u{4} one that points to the title, and \u{2} says
+// that it is a section. An ink is after the names and \u{1d}.
 fn line(p: Place) -> (Str, Str, Str) {
     match p {
         Place(i, title) => (drawn(i), title, ""),
@@ -431,12 +440,23 @@ fn line(p: Place) -> (Str, Str, Str) {
             let (i, title, note) = line(Under(steps - 1, at))
             (i, "\t{title}", note)
         },
+        Fold(open, at) => {
+            let (i, title, note) = line(at)
+            (i, (if open { "\u{3}" } else { "\u{4}" }) + title, note)
+        },
+        Inked(ink, at) => {
+            let (i, title, note) = line(at)
+            let (c, much) = coloured(ink)
+            (if i == "" { i } else { "{i}\u{1d}{c} {near(much)}" }, title, note)
+        },
+        Section(title) => ("", "\u{2}{title}", ""),
     }
 }
 
 fn title_of(p: Place) -> Str {
     match p {
-        Under(_, at) => title_of(at),
+        Under(_, at) | Fold(_, at) | Inked(_, at) => title_of(at),
+        Section(title) => title,
         _ => line(p).1,
     }
 }
@@ -1542,7 +1562,7 @@ fn naming[M](n: Node[M]) -> Option[(Int, Str, fn(Option[Str]) -> M)] {
 // The message for going to place `i`, if it is still the one titled `title`.
 fn gone[M](n: Node[M], i: Int, title: Str) -> Option[M] {
     match n {
-        Sidebar(ps, _, f, _) => if ps.get(i).map(|p| line(p).1) == Some(title) { Some(f(i)) } else { None },
+        Sidebar(ps, _, f, _) => if ps.get(i).map(|p| line(p).1) == Some(title) && !title.starts_with("\u{2}") { Some(f(i)) } else { None },
         Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) => gone(x, i, title),
         _ => None,
     }
@@ -1550,7 +1570,10 @@ fn gone[M](n: Node[M], i: Int, title: Str) -> Option[M] {
 
 fn arrived[M](n: Node[M], i: Int) -> Option[M] {
     match n {
-        Sidebar(_, _, f, _) => Some(f(i)),
+        Sidebar(ps, _, f, _) => match ps.get(i) {
+            Some(Section(_)) | None => None,
+            _ => Some(f(i)),
+        },
         Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) => arrived(x, i),
         _ => None,
     }
@@ -2065,6 +2088,6 @@ pub fn shows[S, M](self: Trial[S, M], text: Str) -> Bool {
     let v = self.view
     everything(v(self.state)).any(|x| {
         let f = face(x.0)
-        f.edit.map(|e| e.text) == Some(text) || f.text == text && f.kind != "c" && f.kind != "r" && f.kind != "s" || f.items.any(|s| s == text || s.contains("\u{1f}") && s.split("\u{1f}").skip(1).any(|part| part.trim() == text))
+        f.edit.map(|e| e.text) == Some(text) || f.text == text && f.kind != "c" && f.kind != "r" && f.kind != "s" || f.items.any(|s| s == text || s.contains("\u{1f}") && s.split("\u{1f}").skip(1).any(|part| ["\u{2}", "\u{3}", "\u{4}"].fold(part, |p, sign| p.replace(sign, "")).trim() == text))
     })
 }

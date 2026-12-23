@@ -181,6 +181,10 @@ static void ui_worded(GtkWidget *b, const char *s) {
 static GtkWidget *place_new(void) {
   GtkWidget *b = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, UI_NEAR), *title = gtk_label_new(""), *note = gtk_label_new("");
   gtk_widget_add_css_class(b, "limen-line");
+  GtkWidget *arrow = gtk_image_new();
+  gtk_image_set_pixel_size(GTK_IMAGE(arrow), 10);
+  gtk_widget_set_visible(arrow, FALSE);
+  gtk_box_append(GTK_BOX(b), arrow);
   gtk_box_append(GTK_BOX(b), gtk_image_new());
   gtk_label_set_xalign(GTK_LABEL(title), 0);
   gtk_label_set_ellipsize(GTK_LABEL(title), PANGO_ELLIPSIZE_END);
@@ -191,8 +195,21 @@ static GtkWidget *place_new(void) {
   gtk_box_append(GTK_BOX(b), note);
   return b;
 }
+static void place_ink(GtkWidget *image, const UiMark *m);
+static GtkWidget *place_title(GtkWidget *b) { return gtk_widget_get_next_sibling(gtk_widget_get_next_sibling(gtk_widget_get_first_child(b))); }
 static void place_set(GtkWidget *b, const char *icon, const char *text, const char *said) {
-  GtkWidget *image = gtk_widget_get_first_child(b), *title = gtk_widget_get_next_sibling(image), *note = gtk_widget_get_next_sibling(title);
+  GtkWidget *arrow = gtk_widget_get_first_child(b), *image = gtk_widget_get_next_sibling(arrow), *title = gtk_widget_get_next_sibling(image), *note = gtk_widget_get_next_sibling(title);
+  /* before the title a tab is a step in, 2 says that it is a section, and 3
+     and 4 that others are under it, shown and not; after an icon's names and
+     \x1d is its ink */
+  int steps = 0, is = 0;
+  for (; *text && strchr("\t\2\3\4", *text); text++) if (*text == '\t') steps++; else is = *text;
+  char *names = g_strdup(icon), *ink = strchr(names, '\x1d');
+  if (ink) *ink++ = 0;
+  icon = names;
+  gtk_widget_set_visible(arrow, is >= 3);
+  if (is >= 3) gtk_image_set_from_icon_name(GTK_IMAGE(arrow), is == 3 ? "pan-down-symbolic" : "pan-end-symbolic");
+  if (is == 2) gtk_widget_add_css_class(b, "limen-over"); else gtk_widget_remove_css_class(b, "limen-over");
   gboolean under = !*icon;
   gtk_widget_set_visible(image, !under);
   gtk_widget_set_visible(note, *said != 0);
@@ -202,10 +219,14 @@ static void place_set(GtkWidget *b, const char *icon, const char *text, const ch
   if (under && *said) gtk_widget_add_css_class(b, "limen-two"); else gtk_widget_remove_css_class(b, "limen-two");
   gtk_label_set_ellipsize(GTK_LABEL(note), under ? PANGO_ELLIPSIZE_END : PANGO_ELLIPSIZE_NONE);
   if (!under) gtk_image_set_from_icon_name(GTK_IMAGE(image), strchr(icon, '=') ? "accessories-calculator-symbolic" : ui_icon(icon));
-  int steps = (int)strspn(text, "\t");   /* tabs before the title */
-  gtk_widget_set_margin_start(b, 14 * steps);
-  gtk_label_set_text(GTK_LABEL(title), text + steps);
+  if (ink && !under) {
+    UiMark m = { 0 };
+    if (sscanf(ink, "%d %lf", &m.color, &m.much) == 2) place_ink(image, &m);
+  } else place_ink(image, NULL);
+  gtk_widget_set_margin_start(b, MAX(14 * steps - (is >= 3 ? 10 + UI_NEAR : 0), 0));
+  gtk_label_set_text(GTK_LABEL(title), text);
   gtk_label_set_text(GTK_LABEL(note), said);
+  g_free(names);
 }
 static void row_setup(GtkListItemFactory *f, GtkListItem *it, gpointer d) {
   (void)f; (void)d;
@@ -376,6 +397,24 @@ static GdkRGBA sketch_color(GtkWidget *w, const UiMark *m) {
   else if (m->color == UI_PAPER) gtk_style_context_lookup_color(c, "theme_base_color", &it);
   it.alpha *= (float)CLAMP(m->much, 0, 1);
   return it;
+}
+/* The colour of a place's icon, or the usual one. */
+static void place_ink(GtkWidget *image, const UiMark *m) {
+  GtkCssProvider *had = g_object_get_data(G_OBJECT(image), "limen-ink");
+  if (!had && !m) return;
+  G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+  if (!had) {
+    had = gtk_css_provider_new();
+    gtk_style_context_add_provider(gtk_widget_get_style_context(image), GTK_STYLE_PROVIDER(had), GTK_STYLE_PROVIDER_PRIORITY_USER);
+    g_object_set_data_full(G_OBJECT(image), "limen-ink", had, g_object_unref);
+  }
+  GdkRGBA c = { 0 };
+  if (m) c = sketch_color(image, m);
+  char *said = gdk_rgba_to_string(&c), *css = m ? g_strdup_printf("image { color: %s; }", said) : g_strdup("");
+  gtk_css_provider_load_from_data(had, css, -1);
+  g_free(css);
+  g_free(said);
+  G_GNUC_END_IGNORE_DEPRECATIONS
 }
 G_GNUC_END_IGNORE_DEPRECATIONS
 static void sketch_marks(GtkWidget *w, const UiSketch *k, cairo_t *c) {
@@ -1737,7 +1776,7 @@ static void ui_unname(Win *w) {
   if (!e) return;
   w->namer = NULL;
   g_signal_handlers_disconnect_by_data(e, w);
-  gtk_widget_set_visible(gtk_widget_get_next_sibling(gtk_widget_get_first_child(gtk_widget_get_parent(e))), TRUE);
+  gtk_widget_set_visible(place_title(gtk_widget_get_parent(e)), TRUE);
   gtk_box_remove(GTK_BOX(gtk_widget_get_parent(e)), e);
 }
 static void ui_name_end(Win *w, gboolean kept) {
@@ -1769,7 +1808,7 @@ static void ui_name(Win *w, char **f, int n) {
   GtkListBoxRow *row = n > 1 && w->side ? gtk_list_box_get_row_at_index(GTK_LIST_BOX(w->side), atoi(f[0])) : NULL;
   if (!row) { g_free(so); return; }
   GtkWidget *box = gtk_list_box_row_get_child(row), *e = gtk_entry_new();
-  gtk_widget_set_visible(gtk_widget_get_next_sibling(gtk_widget_get_first_child(box)), FALSE);
+  gtk_widget_set_visible(place_title(box), FALSE);
   gtk_editable_set_text(GTK_EDITABLE(e), so ? so : f[1]);
   g_object_set_data_full(G_OBJECT(e), "limen-was", g_strdup(f[1]), g_free);
   gtk_editable_set_width_chars(GTK_EDITABLE(e), 8);
@@ -1824,7 +1863,9 @@ static void ui_side(Win *w, int at, char **f, int n) {
       row = gtk_list_box_get_row_at_index(GTK_LIST_BOX(w->side), i);
     }
     place_set(gtk_list_box_row_get_child(row), f[i * 3], f[i * 3 + 1], f[i * 3 + 2]);
-    gtk_accessible_update_property(GTK_ACCESSIBLE(row), GTK_ACCESSIBLE_PROPERTY_LABEL, f[i * 3 + 1] + strspn(f[i * 3 + 1], "\t"), -1);
+    gtk_accessible_update_property(GTK_ACCESSIBLE(row), GTK_ACCESSIBLE_PROPERTY_LABEL, f[i * 3 + 1] + strspn(f[i * 3 + 1], "\t\2\3\4"), -1);
+    gtk_list_box_row_set_selectable(row, !strchr(f[i * 3 + 1], 2));
+    gtk_list_box_row_set_activatable(row, !strchr(f[i * 3 + 1], 2));
     g_object_set_data_full(G_OBJECT(row), "limen-title", g_strdup(f[i * 3 + 1]), g_free);
   }
   /* what is written goes with its row, and the program says where it is */
@@ -2185,6 +2226,8 @@ static void ui_look(void) {
     ".limen .limen-line image { color: alpha(currentColor, 0.7); }\n"
     ".limen row:selected .limen-note, .limen row:selected image { color: alpha(currentColor, 0.8); }\n"
     ".limen .limen-two { min-height: 44px; }\n"
+    ".limen .limen-over { min-height: 34px; }\n"
+    ".limen .limen-over > label { font-size: 0.86em; font-weight: 600; color: alpha(currentColor, 0.6); margin-top: 10px; }\n"
     ".limen .limen-card button.image-button { padding-top: 0; padding-bottom: 0; }\n"
     ".limen headerbar separator.spacer { background: none; }\n"
     "%s", UI_ROUND, UI_CARD_LINE, UI_CARD_SIDE, UI_LINE, UI_CARD_SIDE - 4, UI_LINE, own ?
