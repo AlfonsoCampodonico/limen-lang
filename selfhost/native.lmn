@@ -108,6 +108,47 @@ fn fast_linker(self: Setting, fs: Fs) -> Option[Str] {
     ["mold", "lld", "gold"].find(|l| dirs.any(|d| fs.exists(self.in_fs(paths.concat(d, "ld." + l)))))
 }
 
+// Whether the program `name` is on the PATH.
+fn on_path(self: Setting, fs: Fs, name: Str) -> Bool {
+    self.var("PATH").split(":").any(|d| d != "" && fs.exists(self.in_fs(paths.concat(d, name))))
+}
+
+// This builder with `name` as its C compiler.
+fn using(self: Builder, name: Str) -> Builder {
+    let mut vars = self.setting.vars
+    vars["CC"] = name
+    { self with setting: { self.setting with vars } }
+}
+
+// This builder with clang as its C compiler, where a release build made of
+// units prefers it: on Linux, when it is installed and CC does not say
+// otherwise. It makes a large program in about three quarters of gcc's
+// time, and most programs run as fast or faster. (On macOS `cc` is clang.)
+fn clang(self: Builder) -> Option[Builder] {
+    let (n, fs) = (self.setting, self.fs)
+    if self.dev || n.target.is_some() || n.var("CC") != "" || !fs.exists(n.in_fs("/proc/self")) || !n.on_path(fs, "clang") {
+        return None
+    }
+    Some(self.using("clang"))
+}
+
+// `clang`, if it can make these builds: it takes the flags and uses a
+// precompiled header, which the cache remembers.
+pub fn prefers_clang(self: Builder, tmp: Str) -> Option[Builder] {
+    let b = self.clang()?
+    let (n, fs) = (b.setting, b.fs)
+    let dir = b.usable_cache()?
+    let ready = n.make_dirs(fs, n.in_fs(tmp)) && b.precompiled(dir, object_mode() + b.header, [], tmp).is_some()
+    if ready { Some({ b with quick: true }) } else { None }
+}
+
+// The builder the runtime's object is made with: gcc where it is installed
+// beside a clang `prefers_clang` chose, since gcc can use every core for it
+// (`runtime_object`).
+fn for_runtime(self: Builder) -> Builder {
+    if self.quick && self.setting.on_path(self.fs, "gcc") { self.using("gcc") } else { self }
+}
+
 // The OpenSSL a build for a target downloads: None when LIMEN_TARGET_LIBS
 // has one, or LIMEN_TARGET_CC names the compiler, which may find its own.
 fn own_openssl(self: Setting, fs: Fs) -> Option[fetched.Library] {
@@ -459,7 +500,8 @@ pub fn take(self: Builder, k: Kept, exe: Str) -> Option[Str] {
             return None
         },
     }
-    if self.dev || self.context(n.command(false, cflags, tls_libs + linked, "prog.c", "prog")) != k.context {
+    let same = |b: Builder| b.context(b.setting.command(false, cflags, tls_libs + linked, "prog.c", "prog")) == k.context
+    if self.dev || !same(self) && !(self.clang().map(same) ?? false) {
         return None
     }
     let cached = paths.concat(dir, k.key)
@@ -606,6 +648,8 @@ pub struct Builder {
     pub ui_gtk: Str,
     // the allocator of static targets
     pub mimalloc: Str,
+    // set by `prefers_clang`: clang is this build's own choice
+    pub quick: Bool,
     // a program of tests, which are given no window to open
     pub tests: Bool,
     // where to say that a library is being downloaded, and what names a
@@ -2097,11 +2141,12 @@ fn compiled(self: Builder, dir: Str, plan: List[Got], entries: List[(Str, Str)],
     }
     // the runtime, compiled once
     let (tls_cflags, tls_libs) = if tls { n.openssl(fs, exec) } else { ([], []) }
-    let rt_argv = |c: Str, o: Str| n.compiler() + self.opt() + tls_cflags + c_flags() + ["-c", "-o", o, c]
+    let maker = self.for_runtime()
+    let rt_argv = |c: Str, o: Str| maker.setting.compiler() + self.opt() + tls_cflags + c_flags() + ["-c", "-o", o, c]
     let rt_text = object_mode() + (if tls { tls_defines() + self.tls_text } else { "" }) + self.runtime
-    // gcc, whose units have the declarations as text (`shared_decls`)
-    let parts = !self.dev && n.target.is_none() && decls.len() >= 10000
-    let rt_key = self.cache_key(rt_text, rt_argv("prog.c", "prog.o") + if parts { runtime_parts("prog.o", "prog.o") } else { [] }) + ".o"
+    // only gcc can: its units have the declarations as text (`shared_decls`)
+    let parts = !self.dev && n.target.is_none() && (decls.len() >= 10000 || maker.setting.cc() == "gcc")
+    let rt_key = maker.cache_key(rt_text, rt_argv("prog.c", "prog.o") + if parts { runtime_parts("prog.o", "prog.o") } else { [] }) + ".o"
     let rt = paths.concat(dir, rt_key)
     let rt_made = !fs.exists(n.in_fs(rt))
     if !rt_made {
@@ -2117,7 +2162,7 @@ fn compiled(self: Builder, dir: Str, plan: List[Got], entries: List[(Str, Str)],
         jobs = [rt_argv(rt_c, rt_o)] + jobs
     }
     let done = group g {
-        g.go(|| !rt_made || !parts || self.runtime_object(rt_argv, rt_c, rt_o, tmp))
+        g.go(|| !rt_made || !parts || maker.runtime_object(rt_argv, rt_c, rt_o, tmp))
         g.go(|| n.run_all(exec, jobs).is_ok())
     }
     if !done.all(|ok| ok) {
