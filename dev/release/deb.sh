@@ -12,6 +12,9 @@ rm -rf "$root" && mkdir -p "$root/DEBIAN" "$root/usr/bin" "$root/usr/share/doc/l
 install -m 0755 /src/dev/release/limen-lsp "$root/usr/bin/limen-lsp"
 sh /src/dev/compiler-c.sh bin "/out/limen-$v.c.gz" "$root/usr/bin/limen"
 strip "$root/usr/bin/limen" || true
+# without it, programs that use TLS need a C compiler and OpenSSL's headers
+grep -q -a 'LIMEN-PREBUILT-TLS-1 [0-9a-z]* [0-9]' "$root/usr/bin/limen" \
+  || { echo "deb.sh: limen lacks the compiled runtime of TLS programs" >&2; exit 1; }
 cat > "$root/usr/share/doc/limen/copyright" <<COPY
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: limen
@@ -42,8 +45,8 @@ Priority: optional
 Homepage: https://limen-lang.org
 Description: small compiled language where I/O needs a capability
  Limen code can only reach files, the network, the clock and other
- programs through capabilities it was handed. Programs compile through C,
- so a C compiler is needed.
+ programs through capabilities it was handed. Release builds go through a C
+ compiler.
 CTL
 # xz, not Ubuntu's zstd: apt_index.py reads it with any Python 3
 dpkg-deb -Zxz --build --root-owner-group "$root" "/out/limen_${v}_${arch}.deb"
