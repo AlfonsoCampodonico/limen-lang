@@ -6005,7 +6005,8 @@ W_RT void w_sock_release_fd(int fd) {
     WFdState *st = &w_fds[fd];
     w_fd_lock(st);
     st->r = st->w = NULL; st->rt = st->wt = NULL;
-    st->rready = st->wready = st->registered = st->ended = 0;
+    st->rready = st->wready = st->registered = 0;
+    __atomic_store_n(&st->ended, 0, __ATOMIC_RELEASE);   /* w_conn_drained reads it without the lock */
     w_fd_unlock(st);
   }
   if (fd >= 0) close(fd);
@@ -6370,7 +6371,7 @@ static int w_conn_drained(WCap *c, int fd) {
   (void)c; (void)fd;
   return 0;
 #else
-  return c->drained && !c->tls && fd < W_MAX_FD && !__atomic_load_n(&w_fds[fd].ended, __ATOMIC_ACQUIRE);
+  return __atomic_load_n(&c->drained, __ATOMIC_RELAXED) && !c->tls && fd < W_MAX_FD && !__atomic_load_n(&w_fds[fd].ended, __ATOMIC_ACQUIRE);
 #endif
 }
 W_RT WIo Cap_conn_read_until(WCap *c, int64_t at, int64_t ms) {
@@ -6385,7 +6386,7 @@ W_RT WIo Cap_conn_read_until(WCap *c, int64_t at, int64_t ms) {
     char *buf = w_read_buf();
     ssize_t n = w_conn_drained(c, fd) ? -1 : w_conn_step(c, fd, 0, buf, W_READ_BYTES, &dir, err, sizeof err);
     if (n >= 0 && !w_sock_closing(c)) {
-      c->drained = n > 0 && n < W_READ_BYTES && !c->tls;
+      __atomic_store_n(&c->drained, n > 0 && n < W_READ_BYTES && !c->tls, __ATOMIC_RELAXED);
       r = io_ok(Str_from(buf, n));
       break;
     }
@@ -6395,7 +6396,7 @@ W_RT WIo Cap_conn_read_until(WCap *c, int64_t at, int64_t ms) {
       if (wr == -2) { cancelled = 1; break; }
       if (wr == -4) { r = w_timed_out(ms); break; }
       if (wr < 0) { r = io_err(2, "another task is already reading this connection"); break; }
-      c->drained = 0;
+      __atomic_store_n(&c->drained, 0, __ATOMIC_RELAXED);
       continue;
     }
     r = w_sock_closing(c) ? io_err(2, "connection is closed") : io_err(2, err);
