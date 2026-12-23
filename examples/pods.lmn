@@ -332,8 +332,8 @@ fn view(s: State) -> ui.Node[Msg] {
         turns.push(s.page)
     }
     let places = [
-        ui.Place { icon: ui.Package, title: "All", count: "{s.pods.len()}" },
-        ui.Place { icon: ui.Warning, title: "Not well", count: "{s.pods.count(|p| !well(p))}" },
+        ui.Counted(ui.Package, "All", "{s.pods.len()}"),
+        ui.Counted(ui.Warning, "Not well", "{s.pods.count(|p| !well(p))}"),
     ]
     ui.Sidebar(places, s.show, |i| Show(i), ui.Column([
         ui.Field(s.find, "Filter by name, namespace or status", |t| Find(t)),

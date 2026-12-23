@@ -1,0 +1,24 @@
+// A variant with the name of its own enum, one with that of another type,
+// and one with that of a type the module keeps to itself.
+pub enum Menu {
+    Menu(Str),
+    Point,
+    Kept(Int),
+    ..
+}
+
+pub struct Point {
+    pub x: Int,
+}
+
+struct Kept {
+    n: Int,
+}
+
+pub fn text(m: Menu) -> Str {
+    match m {
+        Menu(t) => t,
+        Point => "a point",
+        Kept(n) => "{Kept { n: n }.n} kept",
+    }
+}

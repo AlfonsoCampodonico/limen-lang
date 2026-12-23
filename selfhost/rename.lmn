@@ -314,6 +314,15 @@ fn member(mut st: State, m: Module, name: Str, span: ast.Span) -> Option[ast.Ite
     }
 }
 
+// The same where `name` stands for a value: a variant may have the name of
+// a type, as in `pub enum Window { Window(Str) }`, and is what is meant.
+fn value(mut st: State, m: Module, name: Str, span: ast.Span) -> Option[ast.Item] {
+    match m.members.get(name) {
+        Some(IFn(_)) | None => member(mut st, m, name, span),
+        Some(_) => if variant_enum(m, name).is_some() { None } else { member(mut st, m, name, span) },
+    }
+}
+
 // The enum of `m` that has variant `v`.
 fn variant_enum(m: Module, v: Str) -> Option[ast.EnumDecl] {
     m.variants.get(v)
@@ -1093,7 +1102,7 @@ fn method(mut st: State, cx: Context, locals: List[Str], e: ast.Expr, r: ast.Exp
                 },
             }
             let span = ast.merge(r.span, nsp)
-            let found = member(mut st, m, name, nsp)
+            let found = value(mut st, m, name, nsp)
             match found {
                 Some(IFn(_)) => {
                     let callee = st.node(EVar(qual(m, name)), span)
@@ -1194,7 +1203,7 @@ fn field(mut st: State, cx: Context, locals: List[Str], e: ast.Expr, r: ast.Expr
                     return e
                 },
             }
-            let found = member(mut st, m, name, nsp)
+            let found = value(mut st, m, name, nsp)
             match found {
                 Some(IFn(_)) => set(e, EVar(qual(m, name))),
                 Some(_) => {
