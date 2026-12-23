@@ -1,0 +1,14 @@
+// Two modules that use json: a conversion added to one leaves the other's
+// kept object calling its own types' conversions (a development build).
+use json
+use m1
+
+struct B {
+    name: Str,
+    y: Int,
+}
+
+fn main(root: Root) {
+    let b = B { name: "n", y: 2 }
+    root.stdout.print(m1.go() + json.encode(b))
+}

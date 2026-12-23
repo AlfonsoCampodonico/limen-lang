@@ -1,0 +1,4 @@
+use geo
+use x2
+
+fn main(root: Root) { root.stdout.print("{x2.go()} {geo.P { x: 3 }.weigh(2)}") }
