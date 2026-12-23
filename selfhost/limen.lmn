@@ -43,6 +43,7 @@ use gitdeps
 use facts
 use ffi
 use hash
+use helpers
 use identity
 use inline
 use ir
@@ -268,6 +269,13 @@ fn main(root: Root) -> Int {
                     2
                 },
             }
+        },
+        ["helpers-source", file] => match helpers_source(cx, root.exec, root.env, file) {
+            Ok(_) => 0,
+            Err(msg) => {
+                err.print("limen: " + msg)
+                2
+            },
         },
         ["explain", code] => match explain.explain(code.to_upper()) {
             Some(t) => {
@@ -2800,13 +2808,8 @@ fn native_c(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], pro
             }
         }
     }
-    // (only this unit knows its generators' frames)
-    let shared = |f: ir.Fn| f.fname.starts_with("wth_") && f.body.all(|s| match s {
-        Let(_, r) => cgen.stands_alone(r),
-        _ => true,
-    }) && !"{f.params.map(|v| v.ty)} {f.ret}".contains(lower.frame_prefix())
-    let thunks = left.filter(shared)
-    let whole = left.filter(|f| !shared(f))
+    let thunks = left.filter(is_shared)
+    let whole = left.filter(|f| !is_shared(f))
     let mut beside = exported
     // in the shared part, a function left to C whole is written as static:
     // splitting the C moves those, and leaves the ones it keeps to be called
@@ -2858,6 +2861,68 @@ fn native_c(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], pro
     }
     let main = if starts_here { [object_text(start.object(prog, machine.name))] } else { [] }
     native.UnitC { c: side, calls: sorted_set(uses.calls), requests: asked, objs: parts.map(|p| p.0) + main, thunks }
+}
+
+// Whether `f` is a thunk that is the same C in every program that has it.
+// (Only this unit knows its generators' frames.)
+fn is_shared(f: ir.Fn) -> Bool {
+    f.fname.starts_with("wth_") && f.body.all(|s| match s {
+        Let(_, r) => cgen.stands_alone(r),
+        _ => true,
+    }) && !"{f.params.map(|v| v.ty)} {f.ret}".contains(lower.frame_prefix())
+}
+
+// The C of the helpers `limen` comes with (selfhost/helpers.lmn), into
+// `file`; the program that needs them all beside it (`file`.lmn), and their
+// names, one a line (`file`.names).
+fn helpers_source(cx: Ctx, exec: Exec, env: Env, file: Str) -> Result[(), Str] {
+    let std = sources.std().keys().filter(|n| n.ends_with(".lmn")).map(|n| n.slice(0, n.len() - 4))
+    let text = helpers.program(std.filter(|m| m != "methods" && m != "ui").sort())
+    let put = |name: Str, text: Str| cx.fs.write(cx.place.locate(name), text).map_error(|e| "cannot write {name}: {e}")
+    put(file + ".lmn", text)?
+    let f = front(cx.fs, cx.place, file + ".lmn", cx.git, cx.tm)
+    if !f.errors.is_empty() {
+        return Err(f.errors.map(|d| d.render(f.files)).join("\n"))
+    }
+    let c = match f.checked {
+        Some(c) => c,
+        None => {
+            return Err("the helpers' program is not checked")
+        },
+    }
+    let machine = native_for(native.setting(env, cx.place), None, exec, env)
+    if machine == "" {
+        return Err("no backend for this machine")
+    }
+    let starts = diag.starts(f.files)
+    let mut names: Map[Str, Bool] = map()
+    for i in f.loaded.items {
+        match i {
+            IFn(d) if d.generics.is_empty() && d.test.is_none() => {
+                names[unit_name(d.name)] = true
+            },
+            _ => {},
+        }
+    }
+    let units = names.keys().sort()
+    let mut seen: Map[Str, Bool] = map()
+    let mut fns: List[ir.Fn] = []
+    // as a development build makes the units, then as a quick one does
+    let ds = lower.declare(c.prelude, c.items, c.cx, c.state, false, false)
+    let how = Machine { name: machine, tag: thunk_tag(machine), types: lower.type_digests(ds.ro), dir: "" }
+    let quicks = units.map(|u| release_unit(ds, f.files, starts, u, None, how))
+    let known = facts.solve(quicks.map(|q| q.lines))
+    let made = units.map(|u| unit_c(ds, f.files, starts, false, u, None, how)) + quicks.map(|q| (q.c)(known))
+    for m in made {
+        for t in m.thunks {
+            if !seen.contains(t.fname) {
+                seen[t.fname] = true
+                fns.push(t)
+            }
+        }
+    }
+    put(file, native.helpers_text(thunks_c(ds, f.files, starts, fns), sources.runtime(), sources.runtime_header()))?
+    put(file + ".names", fns.map(|t| t.fname + "\n").join(""))
 }
 
 // An object file's bytes, as the cache keeps them.

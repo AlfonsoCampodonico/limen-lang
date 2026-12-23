@@ -2289,8 +2289,38 @@ fn thunk_args(mut self: Quick, th: mc.Th) -> List[Given] {
 fn rhs(mut self: Quick, r: ir.Rhs, t: types.Ty, want: Int) -> Rep {
     match self.direct(r, t, want) {
         Some(v) => v,
-        None => self.thunk(r, t, want),
+        None => match if self.lending { None } else { self.m.planned(r, t) } {
+            Some(p) => self.plan(p, t, want),
+            None => self.thunk(r, t, want),
+        },
     }
+}
+
+// One call of the runtime's (mc.planned).
+fn plan(mut self: Quick, p: mc.Plan, t: types.Ty, want: Int) -> Rep {
+    let mut args: List[Given] = []
+    let s = if p.out { self.new_slot(t) } else { 0 }
+    if p.out {
+        args.push(Word(SAt(s, 0)))
+    }
+    for a in p.args {
+        args.push(match a {
+            PutVal(x, u) => Value(self.taken(x, u), u),
+            PutAt(x, u) => {
+                let r = self.taken(x, u)
+                let at = self.in_slot(r, u)
+                Word(SAt(at, 0))
+            },
+            PutSym(i) => Word(SSym(i)),
+            PutNum(n) => Word(SImm(n)),
+            PutWhere(sp) => self.at_span(sp),
+        })
+    }
+    if !p.out {
+        return self.invoke(p.f, -1, args, t, want, true, false)
+    }
+    let _ = self.invoke(p.f, -1, args, TUnit, -1, true, false)
+    if self.kinds(t).is_empty() { RSlot(s) } else { self.load(at_slot(s, 0), t) }
 }
 
 fn direct(mut self: Quick, r: ir.Rhs, t: types.Ty, want: Int) -> Option[Rep] {

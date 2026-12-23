@@ -79,6 +79,16 @@ case "$1" in
         printf 'LIMEN-PREBUILT-RUNTIME-1 %s %s\n' "$key" "$(wc -c < "$work/runtime.o" | tr -d ' ')"
         cat "$work/runtime.o"
       } > "$work/prebuilt"
+      # and the helpers its own backend leaves to C (selfhost/helpers.lmn),
+      # after their names
+      if (cd "$work" && "$exe" helpers-source helpers.c); then
+        ${CC:-cc} -O2 $flags -c -o "$work/helpers.o" "$work/helpers.c"
+        { cat "$work/helpers.c.names"; echo; cat "$work/helpers.o"; } > "$work/helpers"
+        {
+          printf 'LIMEN-PREBUILT-HELPERS-1 %s %s\n' "$key" "$(wc -c < "$work/helpers" | tr -d ' ')"
+          cat "$work/helpers"
+        } >> "$work/prebuilt"
+      fi
       case "$(uname -s)" in
         Darwin) section='__DATA,__limen_rt' ;;
         *) section='.limen_rt,"a"' ;;

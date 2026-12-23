@@ -4465,7 +4465,11 @@ static WFiber *w_task_start(WFiber *p) {
 /* The closure and everything it references become shared before any other
    thread can see them. */
 /* keep: the task's result goes in the group's list (false for a task that returns ()) */
-W_RT void w_spawn(WGroup *g, WClo *fn, void (*run)(WTask *), size_t slot, bool keep) {
+W_RT bool w_float_below(double a, double b) { return a < b; }
+W_RT bool w_float_up_to(double a, double b) { return a <= b; }
+W_RT bool w_float_below32(float a, float b) { return a < b; }
+W_RT bool w_float_up_to32(float a, float b) { return a <= b; }
+static void w_spawn_task(WGroup *g, WClo *fn, void (*run)(WTask *), size_t slot, bool keep, void (*call)(WClo *, void *), const WElem *of) {
 #ifndef LIMEN_WASM   /* one thread there */
   pthread_once(&w_pool_once, w_pool_start);
 #endif
@@ -4473,7 +4477,7 @@ W_RT void w_spawn(WGroup *g, WClo *fn, void (*run)(WTask *), size_t slot, bool k
   w_count_task(1);
   WTask *t = (WTask *)w_alloc(sizeof(WTask) + slot);
   t->next = NULL; t->start = w_task_start;
-  t->fn = fn; t->run = run; t->g = g; t->pmsg = NULL; t->pwhere = NULL; t->f = NULL; t->done = 0; t->cancelled = 0; t->keep = keep; t->linked = 0;
+  t->fn = fn; t->run = run; t->g = g; t->pmsg = NULL; t->pwhere = NULL; t->f = NULL; t->done = 0; t->cancelled = 0; t->keep = keep; t->linked = 0; t->call = call; t->of = of;
   memset(&t->out, 0, sizeof t->out);
   t->out.g = g;
   /* an ordered group holds the task's output in its WOut */
@@ -4539,6 +4543,52 @@ W_RT void w_spawn(WGroup *g, WClo *fn, void (*run)(WTask *), size_t slot, bool k
     WWorker *w = w_self();
     if (w && w_rq_len(w) >= W_SPAWN_YIELD) w_yield();
   }
+}
+W_RT void w_spawn(WGroup *g, WClo *fn, void (*run)(WTask *), size_t slot, bool keep) { w_spawn_task(g, fn, run, slot, keep, NULL, NULL); }
+static void w_run_as(WTask *t) {
+  t->call(t->fn, t->slot);
+  if (t->of->share) t->of->share(t->slot);
+  Clo_drop(t->fn);
+}
+W_RT void w_spawn_as(WGroup *g, WClo *fn, const WElem *e, void (*call)(WClo *, void *), bool keep) { w_spawn_task(g, fn, w_run_as, (size_t)e->size, keep, call, e); }
+/* The results of the group's tasks, in start order, once they have all
+   finished: a list of `e`. With `tag` (not -1) each is an Option of the
+   task's result, None for a task that was cancelled. */
+W_RT void *w_group_results(WGroup *g, const WElem *e, int64_t size, int64_t at, int64_t tag) {
+  w_group_wait(g, 1);
+  w_group_reraise(g);
+  WListAny *l = w_list_new(g->n, e);
+  for (int64_t i = 0; i < g->n; i++) {
+    WTask *t = g->tasks[i];
+    if (!t || !t->keep) continue;
+    char *to = w_nth(l->data, l->len++, e->size);
+    if (tag < 0) { memcpy(to, t->slot, (size_t)size); continue; }
+    memset(to, 0, (size_t)e->size);
+    *(int32_t *)(to + tag) = t->cancelled ? 1 : 0;
+    if (!t->cancelled) memcpy(to + at, t->slot, (size_t)size);
+  }
+  w_group_release_tasks(g);
+  return l;
+}
+W_RT void w_catch_call(void *out, WClo *fn, void (*call)(WClo *, void *), int64_t at, int64_t err, int64_t tag) {
+  WCatch c;
+  w_catch_init(&c);
+  WCatch **slot = w_catch_slot();
+  if (_setjmp(c.jb) == 0) {
+    WCatch *guard __attribute__((cleanup(w_catch_land))) = &c;
+    *slot = &c;
+    call(fn, (char *)out + at);
+    *slot = c.prev;
+    w_catch_end(&c);
+    *(int32_t *)((char *)out + tag) = 0;
+    return;
+  }
+  w_catch_release(&c);
+  if (c.cancel) w_cancel_unwind();   /* a cancellation passes through `catch` */
+  WStr *m = Str_from(c.msg, (int64_t)strlen(c.msg));
+  free(c.msg); w_caught_at(c.where);
+  *(WStr **)((char *)out + err) = m;
+  *(int32_t *)((char *)out + tag) = 1;
 }
 /* Wait for every task, then take the deadline off the timer thread (after
    this, nothing else touches the group). A cancelled joiner stops waiting
@@ -4626,6 +4676,7 @@ W_RT WChan *w_chan_new(int64_t cap, size_t esz, void (*edrop)(void *), void (*es
   pthread_mutex_init(&c->mu, NULL);
   return c;
 }
+W_RT WChan *w_chan_make(int64_t cap, const WElem *e, const char *where) { return w_chan_new(cap, (size_t)e->size, e->drop, e->share, where); }
 W_RT void Chan_drop(WChan *c) {
   if (!w_rc_dec(&c->rc)) return;
   if (c->edrop) for (int64_t i = 0; i < c->len; i++) c->edrop(c->buf + ((c->head + i) % c->cap) * c->esz);
@@ -4747,6 +4798,10 @@ W_RT bool w_chan_recv(WChan *c, void *out) {
     w_cancel_unwind();
   }
   return me.ok;
+}
+W_RT void w_chan_next(void *out, WChan *c, int64_t at, int64_t tag) {
+  bool ok = w_chan_recv(c, (char *)out + at);
+  *(int32_t *)((char *)out + tag) = ok ? 0 : 1;
 }
 
 W_RT void w_chan_close(WChan *c, const char *where) {
@@ -7481,6 +7536,48 @@ W_RT void w_update_end(void *p) {
   if (!s) return;
   w_current()->in_update = 0;
   w_shared_unlock(s);
+}
+/* the value is the Shared's own reference, switched to shared: any task may
+   read it */
+W_RT WShared *w_shared_make(void *v, const WElem *e) {
+  WShared *s = w_shared_new((size_t)e->size, e->drop, e->share);
+  if (e->share) e->share(v);
+  memcpy(s->v, v, (size_t)e->size);
+  return s;
+}
+W_RT void w_shared_read(void *out, WShared *s, const WElem *e, const char *where) {
+  w_shared_lock(s, where);
+  memcpy(out, s->v, (size_t)e->size);
+  if (e->dup) e->dup(out);
+  w_shared_unlock(s);
+}
+W_RT void w_shared_write(WShared *s, void *v, const WElem *e, const char *where) {
+  size_t n = (size_t)e->size;
+  max_align_t old[n / sizeof(max_align_t) + 1];
+  if (e->share) e->share(v);
+  w_shared_lock(s, where);
+  memcpy(old, s->v, n); memcpy(s->v, v, n);
+  w_shared_unlock(s);
+  if (e->drop) e->drop(old);
+}
+/* the function runs holding the lock, on its own reference to the value (so
+   it copies what it changes, and a panic or a cancellation in it leaves the
+   value as it was: the cleanup lets go of the lock); its result becomes the
+   value */
+W_RT void w_shared_change(void *out, WShared *s, WClo *fn, const WElem *e, void (*call)(WClo *, void *, void *), const char *where) {
+  WShared *u __attribute__((cleanup(w_update_end))) = w_update_begin(s, where);
+  size_t n = (size_t)e->size;
+  max_align_t held[2 * (n / sizeof(max_align_t) + 1)];
+  char *a = (char *)held, *old = a + (n / sizeof(max_align_t) + 1) * sizeof(max_align_t);
+  memcpy(a, u->v, n);
+  if (e->dup) e->dup(a);
+  call(fn, a, out);
+  if (e->share) e->share(out);
+  memcpy(old, u->v, n); memcpy(u->v, out, n);
+  if (e->dup) e->dup(out);
+  w_update_end(&u);
+  u = NULL;
+  if (e->drop) e->drop(old);
 }
 /* Callbacks from C (see ffi_callback_def in cgen.ml). C may call one only
    during its foreign call, on the same thread: that is the calling task's

@@ -1626,6 +1626,8 @@ struct WTask {
   int done, cancelled;                  /* finished; ended by cancellation (no result) */
   bool keep;                            /* its result goes in the group's list (not a () task) */
   bool linked;                          /* its output is in the group's start-order list */
+  void (*call)(WClo *, void *);         /* of w_spawn_as: what calls fn, and its result's type */
+  const WElem *of;
   WOut out;                             /* its output, in an ordered group */
   max_align_t slot[];
 };
@@ -2094,6 +2096,20 @@ static inline bool w_atomic_cas(WAtomic *a, int64_t old, int64_t v) {
 
 /* A task waiting for a WLock, on its own stack. */
 typedef struct WLockWait { WFiber *f; struct WLockWait *next; } WLockWait;
+/* Tasks, channels, Shared and `catch` for values the own backend describes:
+   what cgen writes in place for a type, as functions told its size and how
+   to share and drop it. `call` calls a closure of that type and puts its
+   result where the last argument says; an Option or Result is written at
+   `out`, `at` its payload's offset and `tag` its tag's. */
+W_RT bool w_float_below(double a, double b);
+W_RT bool w_float_up_to(double a, double b);
+W_RT bool w_float_below32(float a, float b);
+W_RT bool w_float_up_to32(float a, float b);
+W_RT void w_spawn_as(WGroup *g, WClo *fn, const WElem *e, void (*call)(WClo *, void *), bool keep);
+W_RT void *w_group_results(WGroup *g, const WElem *e, int64_t size, int64_t at, int64_t tag);
+W_RT WChan *w_chan_make(int64_t cap, const WElem *e, const char *where);
+W_RT void w_chan_next(void *out, WChan *c, int64_t at, int64_t tag);
+W_RT void w_catch_call(void *out, WClo *fn, void (*call)(WClo *, void *), int64_t at, int64_t err, int64_t tag);
 typedef struct {
   int held;                             /* 1 while a task holds it */
   int nwait;                            /* tasks parked or about to park (under mu) */
@@ -2121,6 +2137,10 @@ W_RT void w_shared_lock(WShared *s, const char *where);
 static inline void w_shared_unlock(WShared *s) { w_lock_release(&s->lk); }
 W_RT WShared *w_update_begin(WShared *s, const char *where);
 W_RT void w_update_end(void *p);
+W_RT WShared *w_shared_make(void *v, const WElem *e);
+W_RT void w_shared_read(void *out, WShared *s, const WElem *e, const char *where);
+W_RT void w_shared_write(WShared *s, void *v, const WElem *e, const char *where);
+W_RT void w_shared_change(void *out, WShared *s, WClo *fn, const WElem *e, void (*call)(WClo *, void *, void *), const char *where);
 W_RT WFiber *w_cb_fiber(const char *where);
 __attribute__((noreturn)) W_RT void w_cb_fatal(WCatch *c, const char *where);
 W_RT WStr *w_ffi_copy(int64_t p, int64_t n, const char *where);

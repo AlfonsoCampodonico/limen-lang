@@ -911,7 +911,22 @@ fn th_span(mut th: Th, sp: ast.Span) -> ast.Span {
 
 fn th_atom(mut th: Th, a: ir.Atom, owned: Bool) -> ir.Atom {
     match a {
+        // (nothing to count, and so one thunk for all three)
+        V(v) | VDup(v) | VB(v) if layout_scalar(v.ty) => V(th_val(mut th, v, false)),
+        VB(v) if !owned => V(th_val(mut th, v, false)),
         V(v) => V(th_val(mut th, v, owned)),
+        // a constant is a parameter too: one thunk for them all
+        AInt(_) | AFloat(_) | ABool(_) | AStr(_) => {
+            let t = ir.atom_ty(a)
+            let p = param(th.params.len() + 1, t, false)
+            th.params.push(p)
+            // (a text's count is never changed)
+            if !owned || t != TStr {
+                th.borrowed.push(p.id)
+            }
+            th.args.push(Val(a, t))
+            V(p)
+        },
         // a new reference is made in the thunk, from a borrowed value
         VDup(v) => VDup(th_val(mut th, v, false)),
         VB(v) => VB(th_val(mut th, v, false)),
@@ -919,10 +934,11 @@ fn th_atom(mut th: Th, a: ir.Atom, owned: Bool) -> ir.Atom {
     }
 }
 
-fn th_atoms(mut th: Th, xs: List[ir.Atom], owned: Bool) -> List[ir.Atom] {
+// (`fixed`: its constants stay)
+fn th_atoms(mut th: Th, xs: List[ir.Atom], owned: Bool, fixed: Bool = false) -> List[ir.Atom] {
     let mut out: List[ir.Atom] = []
     for x in xs {
-        out.push(th_atom(mut th, x, owned))
+        out.push(if fixed && ir.atom_var(x).is_none() { x } else { th_atom(mut th, x, owned) })
     }
     out
 }
@@ -979,8 +995,9 @@ pub fn th_rhs(mut th: Th, r: ir.Rhs) -> ir.Rhs {
             let k = th_atom(mut th, c, false)
             CallClo(k, th_args(mut th, xs, true))
         },
+        // (which lanes a shuffle takes is part of what it is)
         Prim(n, t, xs, sp) => {
-            let ys = th_atoms(mut th, xs, false)
+            let ys = th_atoms(mut th, xs, false, n.starts_with("simd_"))
             Prim(n, t, ys, th_span(mut th, sp))
         },
         MkStruct(t, xs) => MkStruct(t, th_atoms(mut th, xs, true)),
@@ -1942,8 +1959,10 @@ fn glue_call(mut self: Mc, t: types.Ty, kind: Int) {
 // list's copy, 5 its share, 6 the function that shares what its object
 // holds, 7 its description (a WType, in .data), and 8 to 11 the walks of
 // what its object holds, for showing, comparing, ordering and hashing it.
+// Two call a closure for the runtime: 12 one that returns it, 13 one that
+// takes it and returns it.
 pub fn glue_name(mut self: Mc, t: types.Ty, kind: Int) -> Str {
-    let name = "mcg_" + ["u", "d", "k", "p", "c", "s", "h", "t", "w", "e", "o", "x"][kind] + hash.md5_hex(lower.show(t).to_bytes()).slice(0, 16)
+    let name = "mcg_" + ["u", "d", "k", "p", "c", "s", "h", "t", "w", "e", "o", "x", "r", "v"][kind] + hash.md5_hex(lower.show(t).to_bytes()).slice(0, 16)
     if !self.glue.contains(name) {
         self.glue[name] = (t, kind)
     }
@@ -2035,6 +2054,8 @@ pub fn write_glue(mut self: Mc) {
                 self.share_kids_fn(n, t)
             } else if kind == 7 {
                 self.type_data(n, t)
+            } else if kind >= 12 {
+                self.calling_fn(n, t, kind == 13)
             } else if kind >= 8 {
                 self.walk_fn(n, t, kind)
             } else {
@@ -2551,6 +2572,40 @@ fn mk_list(mut self: Mc, t: types.Ty, xs: List[ir.Atom], base: Int, off: Int) {
     asm.mov_imm(mut self.o, rax(), xs.len())
     asm.store(mut self.o, r10(), 8, rax())
     asm.store(mut self.o, base, off, r10())
+}
+
+// What calls a closure for the runtime, the closure its first argument:
+// it puts the result, a `t`, at the address that is the last. With `one` the
+// second is the address of the closure's argument, a `t` too, which is then
+// the closure's own.
+fn calling_fn(mut self: Mc, name: Str, t: types.Ty, one: Bool) {
+    self.used = 24
+    self.peak = 24
+    let start = self.o.text.len()
+    let frame = asm.prologue(mut self.o)
+    asm.take_args(mut self.o)
+    asm.store(mut self.o, rbp(), -8, rdi())
+    asm.store(mut self.o, rbp(), -16, x64.rsi())
+    asm.store(mut self.o, rbp(), -24, rdx())
+    let mut placed = [(-8, TInt)]
+    let n = self.size_of(t)
+    if one {
+        let a = self.slot(t)
+        asm.load(mut self.o, r11(), rbp(), -16)
+        self.copy(rbp(), a, r11(), 0, n)
+        placed.push((a, t))
+    }
+    let r = self.slot(t)
+    if self.o.arm {
+        self.call_arm("", placed, t, rbp(), r)
+    } else {
+        self.call_x64("", placed, t, rbp(), r)
+    }
+    asm.load(mut self.o, r11(), rbp(), if one { -24 } else { -16 })
+    self.copy(r11(), 0, rbp(), r, n)
+    let size = round(self.peak, 16)
+    asm.patch_frame(mut self.o, frame, size)
+    self.end_fn(name, start)
 }
 
 // The start of a helper that `asm.call_c` calls.
@@ -3443,8 +3498,130 @@ fn shape_rhs(mut self: Mc, r: ir.Rhs, t: types.Ty, base: Int, off: Int) -> Bool 
             true
         },
         Bin(op, bt, a, b, sp) => self.bin(op, bt, a, b, sp, base, off),
-        Prim(name, pt, xs, sp) => self.prim(name, pt, xs, sp, t, base, off),
-        _ => false,
+        Prim(name, pt, xs, sp) if self.prim(name, pt, xs, sp, t, base, off) => true,
+        _ => match self.planned(r, t) {
+            Some(p) => {
+                self.plan_to(p, t, base, off)
+                true
+            },
+            None => false,
+        },
+    }
+}
+
+// An argument of a call of the runtime's (`planned`).
+pub enum Put {
+    // a value of a type
+    PutVal(ir.Atom, types.Ty),
+    // the address of one
+    PutAt(ir.Atom, types.Ty),
+    PutSym(Int),
+    PutNum(Int),
+    PutWhere(ast.Span),
+}
+
+// A right-hand side as one call of a function of the runtime's that is told
+// its types: the value is what it returns, or with `out` what it writes at
+// the address that is its first argument. Both backends make the call.
+pub struct Plan {
+    pub f: Str,
+    pub args: List[Put],
+    pub out: Bool,
+}
+
+pub fn planned(mut self: Mc, r: ir.Rhs, t: types.Ty) -> Option[Plan] {
+    // the runtime's to look at, or its own from here on
+    let look = |a: ir.Atom| PutVal(raw(a), ir.atom_ty(a))
+    let give = |a: ir.Atom| PutVal(a, ir.atom_ty(a))
+    let plan = |f: Str, args: List[Put], out: Bool| Some(Plan { f, args, out })
+    let flag = |b: Bool| PutNum(if b { 1 } else { 0 })
+    match r {
+        GroupNew(None, il) => plan("w_group_new", [flag(!il)], false),
+        GroupNew(Some(GRecv(ch)), il) => plan("w_group_new_until_recv", [look(ch), flag(!il)], false),
+        GroupNew(Some(GAfter(_, ms)), il) => plan("w_group_new_until", [look(ms), flag(!il)], false),
+        Spawn(g, task, rt, keep) if !has_simd(rt) => {
+            let e = self.elem(rt)
+            let k = self.glue_sym(rt, 12)
+            plan("w_spawn_as", [look(g), give(task), PutSym(e), PutSym(k), flag(keep)], false)
+        },
+        GroupJoin(g, TList(el), until) if !has_simd(el) => {
+            let e = self.elem(el)
+            let (size, at, tag) = match el {
+                TNamed("Option", [u]) if until => (self.size_of(u), self.lay.payload(el, 0)[0].offset, self.lay.tag_offset(el)),
+                _ => (self.size_of(el), 0, -1),
+            }
+            plan("w_group_results", [look(g), PutSym(e), PutNum(size), PutNum(at), PutNum(tag)], false)
+        },
+        ChanNew(TChan(el), cap, sp) if !has_simd(el) => {
+            let e = self.elem(el)
+            plan("w_chan_make", [look(cap), PutSym(e), PutWhere(sp)], false)
+        },
+        ChanSend(ch, v, sp) => match ir.atom_ty(ch) {
+            TChan(el) if !has_simd(el) => plan("w_chan_send", [look(ch), PutAt(v, el), PutWhere(sp)], false),
+            _ => None,
+        },
+        Prim("chan_recv", TChan(el), [ch], _) if !has_simd(el) && !self.lay.is_boxed(t) => plan("w_chan_next", [look(ch), PutNum(self.lay.payload(t, 0)[0].offset), PutNum(self.lay.tag_offset(t))], true),
+        Prim("chan_close", _, [ch], sp) => plan("w_chan_close", [look(ch), PutWhere(sp)], false),
+        Prim("shared_new", TShared(el), [x], _) if !has_simd(el) => {
+            let e = self.elem(el)
+            plan("w_shared_make", [PutAt(own(x), el), PutSym(e)], false)
+        },
+        Prim("shared_get", TShared(el), [s], sp) if !has_simd(el) => {
+            let e = self.elem(el)
+            plan("w_shared_read", [look(s), PutSym(e), PutWhere(sp)], true)
+        },
+        Prim("shared_set", TShared(el), [s, x], sp) if !has_simd(el) => {
+            let e = self.elem(el)
+            plan("w_shared_write", [look(s), PutAt(own(x), el), PutSym(e), PutWhere(sp)], false)
+        },
+        Prim("shared_update", TShared(el), [s, f], sp) if !has_simd(el) => {
+            let e = self.elem(el)
+            let k = self.glue_sym(el, 13)
+            plan("w_shared_change", [look(s), look(f), PutSym(e), PutSym(k), PutWhere(sp)], true)
+        },
+        Catch(clo, rt) if !has_simd(rt) && !self.lay.is_boxed(t) => {
+            let k = self.glue_sym(rt, 12)
+            plan("w_catch_call", [look(clo), PutSym(k), PutNum(self.lay.payload(t, 0)[0].offset), PutNum(self.lay.payload(t, 1)[0].offset), PutNum(self.lay.tag_offset(t))], true)
+        },
+        _ => None,
+    }
+}
+
+// The symbol of a helper of type `t`'s (glue_name).
+fn glue_sym(mut self: Mc, t: types.Ty, kind: Int) -> Int {
+    let name = self.glue_name(t, kind)
+    obj.sym(mut self.o, name)
+}
+
+// The value of a borrowed atom with a reference of its own.
+fn own(a: ir.Atom) -> ir.Atom {
+    match a {
+        V(v) | VB(v) | VDup(v) => VDup(v),
+        _ => a,
+    }
+}
+
+fn plan_to(mut self: Mc, p: Plan, t: types.Ty, base: Int, off: Int) {
+    let mut args: List[Arg] = []
+    let r = if p.out { self.slot(t) } else { 0 }
+    if p.out {
+        args.push(At(r))
+    }
+    for a in p.args {
+        args.push(match a {
+            PutVal(x, u) => Val(x, u),
+            PutAt(x, u) => At(self.atom_slot(x, u)),
+            PutSym(i) => Data(i),
+            PutNum(n) => Val(AInt(n), TInt),
+            PutWhere(sp) => Where(sp),
+        })
+    }
+    if p.out {
+        self.run(p.f, args)
+        let n = self.size_of(t)
+        self.copy(base, off, rbp(), r, n)
+    } else {
+        self.call(p.f, args, t, base, off)
     }
 }
 
@@ -3629,6 +3806,13 @@ fn bin(mut self: Mc, op: ast.BinOp, t: types.Ty, a: ir.Atom, b: ir.Atom, sp: ast
         },
         (TFloat, Add | Sub | Mul | Div) | (TFloat32, Add | Sub | Mul | Div) => {
             return false
+        },
+        // (no order has NaN in it: not the order that values are sorted in)
+        (TFloat | TFloat32, Lt | Le | Gt | Ge) => {
+            let (x, y) = if op == Lt || op == Le { (a, b) } else { (b, a) }
+            let f = if op == Lt || op == Gt { "w_float_below" } else { "w_float_up_to" }
+            let num = |v: ir.Atom| Val(raw(v), if t == TFloat { ir.atom_ty(v) } else { t })
+            self.call(if t == TFloat { f } else { f + "32" }, [num(x), num(y)], TBool, base, off)
         },
         (_, Eq | Ne | Lt | Le | Gt | Ge) if describable(t) => {
             let x = self.atom_slot(raw(a), t)

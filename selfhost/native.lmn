@@ -1734,7 +1734,7 @@ fn unit_of_fn(name: Str) -> Str {
 
 // A unit (or the shared part) as its entry left it, while the cache has
 // its objects.
-fn unit_entry(self: Builder, dir: Str, entry: Str, ctx: Str) -> Option[Got] {
+fn unit_entry(self: Builder, dir: Str, entry: Str, ctx: Str, ours: Map[Str, Bool]) -> Option[Got] {
     let (n, fs) = (self.setting, self.fs)
     let lines = match fs.read(n.in_fs(entry)) {
         Ok(t) => t.split("\n"),
@@ -1772,6 +1772,9 @@ fn unit_entry(self: Builder, dir: Str, entry: Str, ctx: Str) -> Option[Got] {
     // its thunks' objects must be in the cache too
     let udir = paths.concat(dir, "units")
     for t in thunks {
+        if ours.contains(t) {
+            continue
+        }
         let at = thunk_entry(udir, ctx, t)
         let key = match fs.read(n.in_fs(at)) {
             Ok(l) => l.split(" ").skip(1).join(""),
@@ -1866,6 +1869,7 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
         return None
     }
     let ctx = self.unit_context()
+    let ours = self.helpers(dir, tmp)
     let mut by_name: Map[Str, Unit] = map()
     for u in units {
         by_name[u.name] = u
@@ -1895,7 +1899,7 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
                     None => u.key,
                 }
                 let entry = paths.concat(udir, hash.md5_hex((name + "\0" + key + "\0" + ctx).to_bytes()))
-                match self.unit_entry(dir, entry, ctx) {
+                match self.unit_entry(dir, entry, ctx, ours.1) {
                     Some(g) => {
                         done[name] = g
                     },
@@ -1957,7 +1961,7 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
             break
         }
         let entry = paths.concat(udir, "part-" + hash.md5_hex(("part\0" + program + "\0" + keys.join("\0") + "\0" + ctx).to_bytes()))
-        let g = match self.unit_entry(dir, entry, ctx) {
+        let g = match self.unit_entry(dir, entry, ctx, ours.1) {
             Some(g) => g,
             None => {
                 // its requests are the names of the functions to keep
@@ -1984,14 +1988,14 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
         Some(g) => plan.push(g),
         None => {},
     }
-    let (thunk_got, indexed) = self.thunk_objects(plan, thunks, dir, ctx)?
+    let (thunk_got, indexed) = self.thunk_objects(plan, thunks, dir, ctx, ours)?
     plan.push(thunk_got)
     self.compiled(dir, plan, indexed, tmp).map(|r| (r.0, r.1))
 }
 
 // The thunks the units of `plan` call, as one more of its objects, and the
 // cache's entries for those made now, whose C `thunks` gives.
-fn thunk_objects(self: Builder, plan: List[Got], thunks: fn(List[ir.Fn]) -> Str, dir: Str, ctx: Str) -> Option[(Got, List[(Str, Str)])] {
+fn thunk_objects(self: Builder, plan: List[Got], thunks: fn(List[ir.Fn]) -> Str, dir: Str, ctx: Str, ours: (Str, Map[Str, Bool])) -> Option[(Got, List[(Str, Str)])] {
     let (n, fs) = (self.setting, self.fs)
     let udir = paths.concat(dir, "units")
     // the debug backend's thunks: each from the object the cache names,
@@ -2002,6 +2006,10 @@ fn thunk_objects(self: Builder, plan: List[Got], thunks: fn(List[ir.Fn]) -> Str,
     for g in plan {
         for t in g.thunks {
             if covered.contains(t) {
+                continue
+            }
+            if ours.1.contains(t) {
+                covered[t] = ours.0
                 continue
             }
             let at = thunk_entry(udir, ctx, t)
@@ -2127,6 +2135,57 @@ fn prebuilt_mark() -> Str {
 pub fn runtime_source(runtime: Str) -> (Str, Str) {
     let text = object_mode() + runtime
     (text, digest(text))
+}
+
+// `limen` holds the helpers most programs need (selfhost/helpers.lmn) in
+// the same way, their names before the object, one a line, and an empty one.
+fn helpers_mark() -> Str {
+    ["LIMEN-PREBUILT", "HELPERS-1"].join("-") + " "
+}
+
+// The C of helpers, as cgen writes it after the runtime, with only the
+// runtime's declarations before it.
+pub fn helpers_text(c: Str, runtime: Str, header: Str) -> Str {
+    object_mode() + header + "\n" + c.slice(runtime.len(), c.len())
+}
+
+// The helpers `limen` comes with: their object's name in the cache `dir`,
+// and their names: no names when it has none, or this build has its own
+// runtime (`prebuilt`).
+fn helpers(self: Builder, dir: Str, tmp: Str) -> (Str, Map[Str, Bool]) {
+    if self.made_for == "" { ("", map()) } else { self.helpers_at(dir, tmp) ?? ("", map()) }
+}
+
+fn helpers_at(self: Builder, dir: Str, tmp: Str) -> Option[(Str, Map[Str, Bool])] {
+    let (n, fs) = (self.setting, self.fs)
+    let runtime = self.prebuilt(dir, tmp)?
+    let name = paths.basename(runtime).replace(".o", "-helpers")
+    let (at, list) = (paths.concat(dir, name + ".o"), paths.concat(dir, name))
+    let text = match fs.read(n.in_fs(list)) {
+        Ok(t) if fs.exists(n.in_fs(at)) => t,
+        _ => {
+            let file = fs.read(n.in_fs(n.var("LIMEN_BIN"))) ?? ""
+            let all = object_in(file, helpers_mark() + runtime_source(self.runtime).1 + " ") ?? "\n"
+            let end = all.index_of("\n\n")
+            let (names, o) = match end {
+                Some(e) => (all.slice(0, e), all.slice(e + 2, all.len())),
+                None => ("", ""),
+            }
+            if !self.publish_text(at, o, tmp) || !self.publish_text(list, names, tmp) {
+                return None
+            }
+            names
+        },
+    }
+    if text == "" {
+        return None
+    }
+    let mut names: Map[Str, Bool] = map()
+    for l in text.split("\n") {
+        names[l] = true
+    }
+    let _ = fs.touch(n.in_fs(at))
+    Some((name + ".o", names))
 }
 
 // The runtime `limen` comes with, as an object in the cache `dir`. None
@@ -2336,6 +2395,7 @@ pub fn release_objects(self: Builder, units: List[Unit], make: fn(Str, Option[Li
         return None
     }
     let ctx = self.unit_context()
+    let ours = self.helpers(dir, tmp)
     let mut by_name: Map[Str, Unit] = map()
     for u in units {
         by_name[u.name] = u
@@ -2398,7 +2458,7 @@ pub fn release_objects(self: Builder, units: List[Unit], make: fn(Str, Option[Li
         let s = done[name]
         let known = facts.about(all, s.lines)
         let entry = paths.concat(udir, "release-" + hash.md5_hex(([s.entry] + s.copied + [facts.text(known), ctx]).join("\0").to_bytes()))
-        match self.unit_entry(dir, entry, ctx) {
+        match self.unit_entry(dir, entry, ctx, ours.1) {
             Some(g) => {
                 return Some(g)
             },
@@ -2420,7 +2480,7 @@ pub fn release_objects(self: Builder, units: List[Unit], make: fn(Str, Option[Li
     let mut entries = names.map(|k| (done[k].entry, done[k].text)).filter(|e| e.1 != "")
     if plan.any(|g| !g.thunks.is_empty()) {
         // a quick build's (selfhost/mc.lmn)
-        let (thunk_got, indexed) = self.thunk_objects(plan, thunks, dir, ctx)?
+        let (thunk_got, indexed) = self.thunk_objects(plan, thunks, dir, ctx, ours)?
         plan.push(thunk_got)
         entries = entries + indexed
     }
