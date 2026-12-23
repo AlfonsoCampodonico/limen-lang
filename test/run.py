@@ -143,6 +143,17 @@ class Runner:
         if opts.asan:
             self.native_env["CC"] = cc_wrapper(tmp, ["-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"])
         self.tsan_env = dict(self.env, CC=cc_wrapper(tmp, ["-O1", "-g", "-fsanitize=thread"]))
+        # OpenSSL (3.5 on) looks its algorithms up in a table that is read
+        # without a lock (crypto/hashtable): an entry is written, then
+        # published with an atomic store. ThreadSanitizer cannot see the
+        # atomics of a libcrypto built without it, so an entry's writer and
+        # its first reader look like a race, now and then. A libcrypto built
+        # with -fsanitize=thread reports nothing. The function has no symbol
+        # to name here, so this is every report with libcrypto in a stack.
+        supp = os.path.join(tmp, "tsan.supp")
+        with open(supp, "w") as f:
+            f.write("race:libcrypto\n")
+        self.tsan_options = "halt_on_error=1:print_suppressions=0:suppressions=" + supp
 
     def sh(self, argv, cwd, env, stdin_cmd=None, timeout=TIMEOUT):
         """Run argv in cwd: (exit status, stdout, stderr), stdin from the
@@ -305,7 +316,7 @@ class Runner:
         if kind == "tsan":
             if not self.opts.tsan:
                 return []
-            r, problem = self.run_native(case, want, self.tsan_env, "tsan", {"TSAN_OPTIONS": "halt_on_error=1", "LIMEN_THREADS": "8"})
+            r, problem = self.run_native(case, want, self.tsan_env, "tsan", {"TSAN_OPTIONS": self.tsan_options, "LIMEN_THREADS": "8"})
             if problem:
                 return [problem]
             code, out, err = r
