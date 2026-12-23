@@ -1,0 +1,11 @@
+// `m[k] = m[k] + x` with no `k` in the map panics before `x` is worked out.
+fn note(root: Root, s: Str) -> Str {
+    root.stdout.print(s)
+    s
+}
+
+fn main(root: Root) {
+    let mut m: Map[Int, Str] = map()
+    m[1] = "one"
+    m[2] = m[2] + note(root, "never")
+}

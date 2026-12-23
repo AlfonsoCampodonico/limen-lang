@@ -1,0 +1,160 @@
+// Text added to in a struct field, a list or map entry, a `mut` parameter
+// and by interpolation (selfhost/grow.lmn): in place when nothing else
+// holds it, and never seen by who does.
+struct Page {
+    title: Str,
+    tags: List[Str],
+    by: Map[Str, Str],
+    raw: Bytes,
+}
+
+struct Book {
+    first: Page,
+    name: Str,
+}
+
+fn page(t: Str) -> Page {
+    Page { title: t, tags: [t, "b"], by: map(), raw: t.to_bytes() }
+}
+
+fn grow(mut out: Str, x: Str) {
+    out = out + x + "."
+}
+
+fn twice(mut out: Str) {
+    out = out + out
+    out = "{out}{out}"
+    out = "{out}-{out}"
+}
+
+fn part(mut p: Page, x: Str) -> Str {
+    p.title = p.title + x
+    p.tags[1] = p.tags[1] + p.tags[0]
+    p.title
+}
+
+// changes the text before the join is written back
+fn swap(mut s: Str) -> Str {
+    s = "new"
+    "x"
+}
+
+fn note(root: Root, s: Str) -> Str {
+    root.stdout.print("note {s}")
+    s
+}
+
+fn early(mut p: Page, n: Int) -> Int {
+    for i in 0..<10 {
+        p.title = p.title + if i == n {
+            return i
+        } else {
+            "{i}"
+        }
+    }
+    -1
+}
+
+fn fields(root: Root) {
+    let mut p = page("t")
+    let old = p.title
+    let whole = p
+    p.title = p.title + "one" + "two"
+    p.title = "{p.title}|{1 + 1}|{old}"
+    p.title = "{p.title}!"
+    p.title = "{p.title}{old}"
+    root.stdout.print("{p.title} {old} {whole.title}")
+    p.title = p.title + p.title
+    p.title = "{p.title}{p.title}"
+    root.stdout.print(p.title)
+    p.raw = p.raw + "x".to_bytes() + p.raw
+    root.stdout.print("{p.raw.to_str()} {whole.raw.to_str()}")
+    let mut b = Book { first: p, name: "n" }
+    b.first.title = b.first.title + b.name
+    b.name = b.name + b.first.title
+    root.stdout.print("{b.name} {p.title}")
+    let t = part(mut b.first, b.name)
+    root.stdout.print("{t} {b.first.tags} {p.tags}")
+    let mut q = page("e")
+    root.stdout.print("{early(mut q, 3)} {q.title}")
+}
+
+fn entries(root: Root) {
+    let mut m: Map[Str, Str] = map()
+    m["a"] = "1"
+    m["b"] = "2"
+    let before = m
+    let k = "a"
+    m[k] = m[k] + "x" + m["b"]
+    m["b"] = m["b"] + m[k]
+    m["b"] = "{m["b"]}{m.len()}"
+    m[k] = m["b"] + "y"
+    root.stdout.print("{m} {before}")
+    let mut p = page("p")
+    p.by["z"] = ""
+    for i in 0..<5 {
+        p.by["z"] = p.by["z"] + "{i}"
+        p.tags[i % 2] = p.tags[i % 2] + "{i}"
+    }
+    root.stdout.print("{p.by} {p.tags}")
+    let mut xs = [["a", "b"], ["c"]]
+    let held = xs[0]
+    let mut i = 0
+    xs[i][1] = xs[i][1] + "q" + xs[1][0]
+    xs[i][0] = xs[i][0] + "{i}"
+    i = 1
+    xs[i][0] = "{xs[i][0]}{i}{held}"
+    root.stdout.print("{xs} {held}")
+}
+
+fn order(root: Root) {
+    let mut s = "old"
+    s = s + swap(mut s)
+    root.stdout.print(s)
+    let mut p = page("old")
+    p.title = p.title + swap(mut p.title) + note(root, "a")
+    root.stdout.print(p.title)
+    let mut m: Map[Int, Str] = map()
+    m[1] = "one"
+    m[1] = m[1] + note(root, "b")
+    let mut at = 0
+    let mut xs = ["x", "y"]
+    while at < 2 {
+        let was = at
+        xs[was] = xs[was] + note(root, xs[1 - was])
+        at = at + 1
+    }
+    root.stdout.print("{m} {xs}")
+}
+
+fn tail(x: Bool, mut s: Str) {
+    if x {
+        s = "{s}{x}"
+    } else if s.len() > 3 {
+        s = s + "long"
+    } else {
+        s = "{s}:{s.len()}:{s}"
+    }
+}
+
+fn main(root: Root) {
+    fields(root)
+    entries(root)
+    order(root)
+    let mut s = ""
+    let mut seen: List[Str] = []
+    for i in 0..<4 {
+        grow(mut s, "{i}")
+        seen.push(s)
+        s = "{s}{i * 2}"
+        s = "{s}é{s.len()}"
+        tail(i % 2 == 0, mut s)
+    }
+    root.stdout.print("{seen} {s}")
+    let mut d = "ab"
+    twice(mut d)
+    root.stdout.print(d)
+    let f = |x: Str| "{s}{x}"
+    s = "{s}#"
+    root.stdout.print("{f("1").len()} {s.len()}")
+}

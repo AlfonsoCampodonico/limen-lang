@@ -709,6 +709,26 @@ W_RT WStr *Str_concat(WStr *a, WStr *b) {
   memcpy(s->data, a->data, (size_t)a->len); memcpy(s->data + a->len, b->data, (size_t)b->len);
   return s;
 }
+W_RT WStr *Str_append(WStr *a, WStr *b) {
+  if (b->len > INT64_MAX - a->len) w_oom();
+  int64_t need = a->len + b->len;
+  if (!w_rc_unique(&a->rc) || a->cap < need) {
+    /* A short text gets no spare room, since most are never added to again;
+       from W_STR_GROW bytes on, half as much again, so that a text built in
+       a loop is copied a number of times that does not grow with its length. */
+    enum { W_STR_GROW = 64 };
+    int64_t cap = need;
+    if (a->len > 0 && need >= W_STR_GROW && need <= INT64_MAX / 2) cap += need / 2;
+    WStr *s = Str_new_cap(a->len, cap);
+    memcpy(s->data, a->data, (size_t)a->len);
+    Str_drop(a);
+    a = s;
+  }
+  memcpy(a->data + a->len, b->data, (size_t)b->len);
+  a->len = need;
+  a->data[need] = 0;
+  return a;
+}
 /* An interpolation builds its text in a WBuf and copies it out (buf_take):
    the block is kept for the thread's next buf_init, so a loop that prints
    or builds strings does not allocate twice for each. */
@@ -849,9 +869,8 @@ W_RT WStr *L_Str_join(L_Str *l, WStr *sep) {
 
 W_RT int64_t Str_find(WStr *s, WStr *sub, int64_t from) {
   if (sub->len == 0) return from;
-  for (int64_t i = from; i + sub->len <= s->len; i++)
-    if (memcmp(s->data + i, sub->data, (size_t)sub->len) == 0) return i;
-  return -1;
+  size_t i = lc_find(s->data, (size_t)s->len, sub->data, (size_t)sub->len, (size_t)from);
+  return i == SIZE_MAX ? -1 : (int64_t)i;
 }
 /* the last occurrence; an empty sub is found at the end */
 W_RT int64_t Str_rfind(WStr *s, WStr *sub) {
@@ -888,10 +907,16 @@ W_RT WStr *Str_map_case(WStr *s, bool upper) {
 }
 W_RT WStr *Str_replace(WStr *s, WStr *a, WStr *b) {
   if (a->len == 0) return Str_dup(s);
-  L_Str *parts = Str_split(s, a);
-  WStr *r = L_Str_join(parts, b);
-  L_Str_drop(parts);
-  return r;
+  size_t n = (size_t)s->len, m = (size_t)a->len, at = 0, i = lc_find(s->data, n, a->data, m, 0);
+  if (i == SIZE_MAX) return Str_dup(s);
+  WBuf r; buf_init(&r);
+  for (; i != SIZE_MAX; i = lc_find(s->data, n, a->data, m, at)) {
+    buf_putn(&r, s->data + at, (int64_t)(i - at));
+    buf_putn(&r, b->data, b->len);
+    at = i + m;
+  }
+  buf_putn(&r, s->data + at, (int64_t)(n - at));
+  return buf_take(&r);
 }
 W_RT bool Str_starts(WStr *s, WStr *p) { w_fuzz_text(s, p); return p->len <= s->len && memcmp(s->data, p->data, (size_t)p->len) == 0; }
 W_RT bool Str_ends(WStr *s, WStr *p) { w_fuzz_text(s, p); return p->len <= s->len && memcmp(s->data + s->len - p->len, p->data, (size_t)p->len) == 0; }
@@ -1944,6 +1969,29 @@ W_RT WStr *read_fd(int fd) {
   free(tmp);
   return buf_take(&b);
 }
+/* What is left to read of a file, read into place when its size is known
+   (that of a file in /proc is 0, and one may grow or shrink meanwhile). */
+static WStr *read_file(int fd) {
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) return read_fd(fd);
+  WStr *s = Str_new_cap(0, (int64_t)st.st_size);
+  for (;;) {
+    if (s->len == s->cap) {
+      char t[256];
+      ssize_t n = read(fd, t, sizeof t);
+      if (n <= 0) break;          /* the end, as a rule */
+      WStr *a = Str_from(t, n), *b = read_fd(fd);
+      s = Str_append(Str_append(s, a), b);
+      Str_drop(a); Str_drop(b);
+      break;
+    }
+    ssize_t n = read(fd, s->data + s->len, (size_t)(s->cap - s->len));
+    if (n <= 0) break;
+    s->len += n;
+  }
+  s->data[s->len] = 0;
+  return s;
+}
 W_RT WIo w_fs_fail(WFsErr *e);
 W_RT WIo w_fs_fail(WFsErr *e) { return io_err(e->kind, e->msg); }
 /* ---------- a test's files in memory ----------
@@ -2334,7 +2382,7 @@ W_RT WIo Cap_fs_read(WCap *fs, WStr *rel) {
   WFsErr e;
   int fd = w_fs_open(W_FS_TOP, fs->root, rel->data, (size_t)rel->len, W_FS_READ, &e);
   if (fd < 0) return w_fs_fail(&e);
-  WStr *s = read_fd(fd);
+  WStr *s = read_file(fd);
   close(fd);
   return io_ok(s);
 }
@@ -5410,6 +5458,10 @@ W_RT int w_connect_one(struct addrinfo *a, char *err, size_t en) {
   int fd = socket(a->ai_family, SOCK_STREAM, 0);
   if (fd < 0) { snprintf(err, en, "%s", strerror(errno)); return -1; }
   w_nonblock(fd);
+  /* as on accepted connections: without it a small write waits, up to 40 ms,
+     for the peer to acknowledge the one before, as after a TLS handshake */
+  int one = 1;
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
   if (connect(fd, a->ai_addr, a->ai_addrlen) == 0) return fd;
   if (errno != EINPROGRESS) { snprintf(err, en, "%s", strerror(errno)); close(fd); return -1; }
   for (;;) {

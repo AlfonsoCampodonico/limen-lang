@@ -11,6 +11,7 @@
 //      continue and return.
 // Moving the last use is what keeps reference counts at 1, so `xs.push`
 // and `xs[i] = v` mutate in place instead of copying.
+use grow
 use intset
 use ir
 use par
@@ -221,6 +222,13 @@ fn with_values(args: List[ir.Arg], xs: List[ir.Atom]) -> List[ir.Arg] {
     rebuilt
 }
 
+fn is_var(a: ir.Atom, v: ir.Var) -> Bool {
+    match ir.atom_var(a) {
+        Some(x) => x.id == v.id,
+        None => false,
+    }
+}
+
 fn rewrite_rhs(r: ir.Rhs, live_after: List[Int], mut owned: List[Int]) -> ir.Rhs {
     // a variable the call also borrows (VB) is retained where it is consumed
     let lent = ir.consumed(r).flat_map(|a| match a {
@@ -297,6 +305,17 @@ fn rewrite_rhs(r: ir.Rhs, live_after: List[Int], mut owned: List[Int]) -> ir.Rhs
         CallDyn(k, ps, rt, recv, args) => {
             let xs = consume(ir.consumed(r), live_after, borrowed, mut owned)
             CallDyn(k, ps, rt, recv, with_values(args, xs))
+        },
+        // `a + b` on text whose `a` nothing reads afterwards, as in
+        // `s = s + x` and `x + y + z`: `a` is moved, and the runtime grows it
+        // in place when it is the only reference, so building a text piece
+        // by piece takes time in proportion to its length
+        Bin(Add, TStr | TBytes, V(a), b, _) if intset.mem(owned, a.id) && !intset.mem(live_after, a.id) && !is_var(b, a) => {
+            owned = intset.remove(owned, a.id)
+            Call(ir.append(), [V(a), match b {
+                V(v) => VB(v),
+                _ => b,
+            }])
         },
         _ => r,
     }
@@ -472,6 +491,7 @@ pub fn function(f: ir.Fn) -> ir.Fn {
 
 // `lend`: whether to look for views.
 fn placed(f: ir.Fn, lend: Bool) -> ir.Fn {
+    let f = { f with body: grow.body(f.body) }
     let mut vars: Map[Int, ir.Var] = map()
     for v in f.params + f.captures {
         vars[v.id] = v
