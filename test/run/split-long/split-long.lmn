@@ -1,0 +1,50 @@
+// Texts taken apart into more pieces than share a block, some kept after the
+// rest are dropped, some dropped by another task, and grown afterwards.
+
+fn pieces(n: Int) -> List[Str] {
+    let mut xs = []
+    for i in 0..<n {
+        xs.push(match i % 7 {
+            0 => "",
+            1 => "x",
+            2 => "é",
+            3 => "piece {i}",
+            4 => "0123456789".slice(0, i % 10),
+            5 => "\n",
+            _ => "{i}",
+        })
+    }
+    xs.push("a long one {xs.take(300).join("+")}")
+    xs
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    for n in [0, 1, 63, 64, 65, 300, 5000] {
+        let xs = pieces(n)
+        let got = xs.join(";").split(";")
+        out.print("{n}: {got.len()} {got == xs}")
+        let more = xs.join("<>").split("<>")
+        out.print("{more == xs}")
+        // a few outlive the others
+        let mut kept = got.with_index().filter(|p| p.0 % 97 == 5).map(|p| p.1)
+        for i in 0..<kept.len() { kept[i] = kept[i] + "!" }
+        out.print("{kept.len()} {kept.take(4)}")
+        // and tasks drop the rest
+        let lens = group g {
+            for k in 0..<4 { g.go(|| more.with_index().filter(|p| p.0 % 4 == k).map(|p| p.1.len()).sum()) }
+        }
+        out.print("{lens.sum() == xs.map(|x| x.len()).sum()}")
+    }
+    let text = "aé\r\nb\n\nlast\r"
+    let long = pieces(700).map(|x| x.replace("\n", " ")).join("\n")
+    out.print("{text.lines()} {long.lines().len()} {long.lines().join("\n") == long}")
+    let cs = long.chars()
+    out.print("{cs.len()} {cs.join("") == long} {long.split("").len() == long.len()}")
+    out.print("{"  x ".trim()}{"abc".slice(1, 2)}{"".chars().len()}{65.to_char()}{233.to_char()}")
+    // a text of one byte grows like any other
+    let mut one = "abc".slice(1, 2)
+    let same = "abc".slice(1, 2)
+    one = one + "z"
+    out.print("{one} {same}")
+}

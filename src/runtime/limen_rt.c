@@ -383,10 +383,25 @@ W_TLS_FN void *w_alloc_k(size_t n, int kind) {
 }
 /* a buffer owned by an object (list data, map tables): never on a list */
 W_RT void *w_alloc(size_t n) { return w_alloc_k(n, WK_BUF); }
+/* The texts of one long list (Str_split and the like), cut one after another
+   from blocks of W_SLAB_BYTES: a text's size_class is W_SLAB more than how
+   many steps of 8 bytes into its block it is. Any thread may drop one, and
+   the last to go frees the block, so a text kept from a long list keeps at
+   most W_SLAB_BYTES. While a block is being cut from, `live` is W_SLAB_OPEN
+   more than what it holds. */
+#define W_SLAB_BYTES 4096
+#define W_SLAB_ITEM 512     /* a longer text has a block of its own */
+#define W_SLAB_AFTER 64     /* and so have a list's first ones */
+#define W_SLAB (1 << 20)
+#define W_SLAB_OPEN ((int64_t)1 << 32)
+typedef struct { int64_t live, pad; } WSlab;
+typedef struct { WStacks *s; WHdr *objs; WSlab *slab; char *p; int64_t n; } WSlabs;
+static inline void w_slab_less(WSlab *b, int64_t n) { if (__atomic_sub_fetch(&b->live, n, __ATOMIC_ACQ_REL) == 0) free(b); }
 static inline void w_free_block(WStacks *s, WHdr *h) {
   w_hdr_unlink(h);
   W_COUNT(s->live, -1);
   int32_t c = h->size_class;
+  if (__builtin_expect(c >= W_SLAB, 0)) { w_slab_less((WSlab *)(void *)((char *)h - (size_t)(c - W_SLAB) * 8), 1); return; }
 #if W_ARENA_ON
   if (c < 0) { w_arena_free(s, h); return; }
 #endif
@@ -917,17 +932,16 @@ W_RT uint64_t w_siphash13(const unsigned char *in, size_t len) {
     memcpy(&m, in, 8);
     v3 ^= m; W_SIPROUND; v0 ^= m;
   }
-  uint64_t b = (uint64_t)len << 56;
-  switch (len & 7) {
-    case 7: b |= (uint64_t)in[6] << 48; /* fallthrough */
-    case 6: b |= (uint64_t)in[5] << 40; /* fallthrough */
-    case 5: b |= (uint64_t)in[4] << 32; /* fallthrough */
-    case 4: b |= (uint64_t)in[3] << 24; /* fallthrough */
-    case 3: b |= (uint64_t)in[2] << 16; /* fallthrough */
-    case 2: b |= (uint64_t)in[1] << 8; /* fallthrough */
-    case 1: b |= (uint64_t)in[0]; break;
-    default: break;
-  }
+  /* the bytes left, the first the lowest, under the length */
+  uint64_t b = 0;
+  size_t left = len & 7;
+  if (left && len >= 8) { memcpy(&b, in + left - 8, 8); b >>= 64 - 8 * left; }
+  else if (left >= 4) {
+    uint32_t lo, hi;
+    memcpy(&lo, in, 4); memcpy(&hi, in + left - 4, 4);
+    b = (uint64_t)lo | (uint64_t)hi << (8 * (left - 4));
+  } else if (left) b = (uint64_t)in[0] | (uint64_t)in[left / 2] << (8 * (left / 2)) | (uint64_t)in[left - 1] << (8 * (left - 1));
+  b |= (uint64_t)len << 56;
   v3 ^= b; W_SIPROUND; v0 ^= b;
   v2 ^= 0xff;
   W_SIPROUND; W_SIPROUND; W_SIPROUND;
@@ -961,23 +975,79 @@ W_RT int64_t Str_rfind(WStr *s, WStr *sub) {
     if (memcmp(s->data + i, sub->data, (size_t)sub->len) == 0) return i;
   return -1;
 }
+/* The texts of one byte: many are made of a text taken apart, so they are
+   the program's, like its literals. */
+#ifndef LIMEN_BOARD
+#define W_B4(f, i) f(i), f((i) + 1), f((i) + 2), f((i) + 3)
+#define W_B16(f, i) W_B4(f, i), W_B4(f, (i) + 4), W_B4(f, (i) + 8), W_B4(f, (i) + 12)
+#define W_B64(f, i) W_B16(f, i), W_B16(f, (i) + 16), W_B16(f, (i) + 32), W_B16(f, (i) + 48)
+#define W_B256(f) W_B64(f, 0), W_B64(f, 64), W_B64(f, 128), W_B64(f, 192)
+#define W_BYTE_TEXT(i) { (char)(i), 0 }
+#define W_BYTE_STR(i) { 0, 1, w_byte_text[i], 0 }
+static char w_byte_text[256][2] = { W_B256(W_BYTE_TEXT) };
+static WStr w_byte_strs[256] = { W_B256(W_BYTE_STR) };
+static inline WStr *w_str_piece(const char *p, int64_t len) { return len == 1 ? &w_byte_strs[(unsigned char)*p] : Str_from(p, len); }
+#else
+static inline WStr *w_str_piece(const char *p, int64_t len) { return Str_from(p, len); }
+#endif
+/* w_str_piece for a list that has n texts so far; w_slabs_end after the last */
+#if W_POOL_ON
+W_NOINLINE static void w_slabs_end(WSlabs *k) {
+  if (!k->slab) return;
+  W_COUNT(k->s->live, k->n);
+  W_COUNT(k->s->allocs, k->n);
+  w_slab_less(k->slab, W_SLAB_OPEN - k->n);
+  k->slab = NULL;
+}
+W_TLS_FN void w_slabs_next(WSlabs *k) {
+  w_slabs_end(k);
+  if (!(k->slab = (WSlab *)malloc(W_SLAB_BYTES))) w_oom();
+  k->slab->live = W_SLAB_OPEN;
+  k->p = (char *)(k->slab + 1); k->n = 0;
+  k->s = w_stk_get();
+  WWorker *w = k->s->self;
+  k->objs = w && w->current && w->current->catch_top ? &w->current->catch_top->objs : NULL;
+}
+static WStr *w_str_nth_piece(WSlabs *k, int64_t n, const char *p, int64_t len) {
+  if (n < W_SLAB_AFTER || len < 2 || len > W_SLAB_ITEM) return w_str_piece(p, len);
+  size_t size = (sizeof(WHdr) + sizeof(WStr) + (size_t)len + 1 + 7) & ~(size_t)7;
+  if (!k->slab || (size_t)((char *)k->slab + W_SLAB_BYTES - k->p) < size) w_slabs_next(k);
+  WHdr *h = (WHdr *)(void *)k->p;
+  k->p += size; k->n++;
+  h->prev = h->next = NULL; h->kind = WK_PLAIN; h->kids = NULL;
+  h->size_class = (int32_t)(W_SLAB + ((char *)h - (char *)k->slab) / 8);
+  if (k->objs) w_hdr_link(k->objs, h);
+  WStr *s = (WStr *)(h + 1);
+  s->rc = 1; s->len = len; s->cap = len; s->data = (char *)(s + 1);
+  memcpy(s->data, p, (size_t)len);
+  s->data[len] = 0;
+  return s;
+}
+#else
+static void w_slabs_end(WSlabs *k) { (void)k; }
+static WStr *w_str_nth_piece(WSlabs *k, int64_t n, const char *p, int64_t len) { (void)k; (void)n; return w_str_piece(p, len); }
+#endif
 W_RT L_Str *Str_split(WStr *s, WStr *sep) {
   L_Str *out = L_Str_new(sep->len == 0 ? s->len : 4);
+  WSlabs k = { 0 };
   size_t pos = 0, start, len;
   while (lc_split_next(s->data, (size_t)s->len, sep->data, (size_t)sep->len, &pos, &start, &len))
-    L_Str_push(&out, Str_from(s->data + start, (int64_t)len));
+    L_Str_push_u(&out, w_str_nth_piece(&k, out->len, s->data + start, (int64_t)len));
+  w_slabs_end(&k);
   return out;
 }
 W_RT L_Str *Str_lines(WStr *s) {
   L_Str *out = L_Str_new(4);
+  WSlabs k = { 0 };
   size_t pos = 0, start, len;
-  while (lc_lines_next(s->data, (size_t)s->len, &pos, &start, &len)) L_Str_push(&out, Str_from(s->data + start, (int64_t)len));
+  while (lc_lines_next(s->data, (size_t)s->len, &pos, &start, &len)) L_Str_push_u(&out, w_str_nth_piece(&k, out->len, s->data + start, (int64_t)len));
+  w_slabs_end(&k);
   return out;
 }
 W_RT WStr *Str_trim(WStr *s) {
   size_t a, b;
   lc_trim(s->data, (size_t)s->len, &a, &b);
-  return Str_from(s->data + a, (int64_t)(b - a));
+  return w_str_piece(s->data + a, (int64_t)(b - a));
 }
 W_RT WStr *Str_map_case(WStr *s, bool upper) {
   WStr *r = Str_from(s->data, s->len);
@@ -1011,7 +1081,7 @@ W_RT WStr *Str_slice(WStr *s, int64_t lo, int64_t hi) {
   if (lo > s->len) lo = s->len;
   if (hi > s->len) hi = s->len;
   if (hi < lo) hi = lo;
-  return Str_from(s->data + lo, hi - lo);
+  return w_str_piece(s->data + lo, hi - lo);
 }
 W_RT L_Int *Str_bytes(WStr *s) {
   L_Int *out = L_Int_new(s->len);
@@ -1140,11 +1210,13 @@ W_RT void Bytes_reserve(WStr **p, int64_t n, const char *where) {
 /* The characters (UTF-8 code points) of a string, each as a string. */
 W_RT L_Str *Str_chars(WStr *s) {
   L_Str *out = L_Str_new(s->len);
+  WSlabs b = { 0 };
   for (int64_t i = 0; i < s->len;) {
-    int64_t k = (int64_t)lc_utf8_len((const unsigned char *)s->data, (size_t)i, (size_t)s->len);
-    L_Str_push(&out, Str_from(s->data + i, k));
+    int64_t k = (unsigned char)s->data[i] < 128 ? 1 : (int64_t)lc_utf8_len((const unsigned char *)s->data, (size_t)i, (size_t)s->len);
+    L_Str_push_u(&out, w_str_nth_piece(&b, out->len, s->data + i, k));
     i += k;
   }
+  w_slabs_end(&b);
   return out;
 }
 /* lo..<hi as a list */
@@ -1160,7 +1232,7 @@ W_RT L_Int *L_Int_range(int64_t lo, int64_t hi) {
 W_RT WStr *Int_to_char(int64_t n) {
   char b[4];
   size_t k = lc_utf8_encode(n, b);
-  return Str_from(b, (int64_t)k);
+  return w_str_piece(b, (int64_t)k);
 }
 /* Fixed-point text with [d] decimals, clamped to 0..30 (lc_to_fixed). */
 W_RT WStr *Float_to_fixed(double x, int64_t d) {
@@ -1507,19 +1579,25 @@ static void w_map_each(WMapAny *m, const WPair *t, void (*k)(void *), void (*v)(
 }
 W_RT void w_map_kids(void *m, const WPair *t) { w_map_each((WMapAny *)m, t, t->k.drop, t->v.drop); }
 W_RT void w_map_share_kids(void *m, const WPair *t) { w_map_each((WMapAny *)m, t, t->k.share, t->v.share); }
-static int64_t w_map_find(WMapAny *m, void *k, const WPair *t) {
+/* the place in idx of k, whose hash is h: where it would go if it is not there */
+static uint64_t w_map_place(WMapAny *m, void *k, uint64_t h, const WPair *t) {
   uint64_t mask = (uint64_t)m->icap - 1;
-  for (uint64_t h = w_key_hash(k, t) & mask;; h = (h + 1) & mask) {
-    int64_t j = ((int64_t *)m->idx)[h];
-    if (j < 0) return -1;
-    if (((uint8_t *)m->live)[j] && w_key_same(w_nth(m->keys, j, t->k.size), k, t)) return j;
+  int64_t tag = W_IDX_TAG(h);
+  for (h &= mask;; h = (h + 1) & mask) {
+    int64_t e = ((int64_t *)m->idx)[h];
+    if (e == -1 || ((uint64_t)(e ^ tag) >> W_IDX_BITS == 0 && w_key_same(w_nth(m->keys, W_IDX_AT(e), t->k.size), k, t))) return h;
   }
 }
-/* the first free place of idx for entry j */
-static void w_map_place(WMapAny *m, int64_t j, const WPair *t) {
-  uint64_t mask = (uint64_t)m->icap - 1, h = w_key_hash(w_nth(m->keys, j, t->k.size), t) & mask;
-  while (((int64_t *)m->idx)[h] >= 0) h = (h + 1) & mask;
-  ((int64_t *)m->idx)[h] = j;
+static void w_map_index(WMapAny *m, const WPair *t) {
+  uint64_t mask = (uint64_t)m->icap - 1;
+  int64_t *idx = (int64_t *)m->idx;
+  memset(idx, 0xff, (size_t)m->icap * sizeof(int64_t));
+  for (int64_t j = 0; j < m->n; j++) {
+    uint64_t h = w_key_hash(w_nth(m->keys, j, t->k.size), t);
+    int64_t tag = W_IDX_TAG(h);
+    for (h &= mask; idx[h] != -1;) h = (h + 1) & mask;
+    idx[h] = tag | j;
+  }
 }
 static void w_map_rehash(WMapAny *m, int64_t cap, const WPair *t) {
   uint8_t *live = (uint8_t *)m->live;
@@ -1542,42 +1620,54 @@ static void w_map_rehash(WMapAny *m, int64_t cap, const WPair *t) {
   }
   int64_t icap = 16;
   while (icap < 2 * cap) icap *= 2;
-  w_free(m->idx);
-  m->idx = w_alloc(w_bytes(icap, sizeof(int64_t)));
-  m->icap = icap;
-  memset(m->idx, 0xff, (size_t)icap * sizeof(int64_t));
-  for (int64_t j = 0; j < m->n; j++) w_map_place(m, j, t);
+  if (icap != m->icap) {
+    w_free(m->idx);
+    m->idx = w_alloc(w_bytes(icap, sizeof(int64_t)));
+    m->icap = icap;
+  }
+  w_map_index(m, t);
 }
-static void w_map_insert(WMapAny *m, void *k, void *v, const WPair *t) {
+/* a new entry, whose key has the hash h and would go to place at, or anywhere (-1) */
+static void w_map_insert(WMapAny *m, void *k, void *v, uint64_t h, int64_t at, const WPair *t) {
   if (m->n == m->cap) {
-    if (m->cap > INT64_MAX / 4) w_oom();
+    if (m->cap > (int64_t)1 << (W_IDX_BITS - 2)) w_oom();
     w_map_rehash(m, m->len * 2 < m->cap ? m->cap : m->cap * 2, t);
+    at = -1;
   }
   int64_t j = m->n++;
   memcpy(w_nth(m->keys, j, t->k.size), k, (size_t)t->k.size);
   memcpy(w_nth(m->vals, j, t->v.size), v, (size_t)t->v.size);
   ((uint8_t *)m->live)[j] = 1;
   m->len++;
-  w_map_place(m, j, t);
+  int64_t *idx = (int64_t *)m->idx;
+  if (at < 0) {
+    uint64_t mask = (uint64_t)m->icap - 1, i = h & mask;
+    while (idx[i] != -1) i = (i + 1) & mask;
+    at = (int64_t)i;
+  }
+  idx[at] = W_IDX_TAG(h) | j;
 }
 W_RT void w_map_unique(void **p, const WPair *t) {
   WMapAny *m = (WMapAny *)*p;
   if (w_rc_unique(&m->rc)) return;
   WMapAny *c = (WMapAny *)w_map_new(t);
+  int64_t cap = c->cap;
+  while (cap < m->len) cap *= 2;
+  if (cap != c->cap) w_map_rehash(c, cap, t);
   for (int64_t i = 0; i < m->n; i++)
     if (((uint8_t *)m->live)[i]) {
       char *k = w_nth(m->keys, i, t->k.size), *v = w_nth(m->vals, i, t->v.size);
       if (t->k.dup) t->k.dup(k);
       if (t->v.dup) t->v.dup(v);
-      w_map_insert(c, k, v, t);
+      w_map_insert(c, k, v, w_key_hash(k, t), -1, t);
     }
   *p = c;
   if (w_rc_dec(&m->rc)) w_release(m);
 }
 W_RT void *w_map_get(void *o, void *k, const WPair *t) {
   WMapAny *m = (WMapAny *)o;
-  int64_t j = w_map_find(m, k, t);
-  return j < 0 ? NULL : w_nth(m->vals, j, t->v.size);
+  int64_t e = ((int64_t *)m->idx)[w_map_place(m, k, w_key_hash(k, t), t)];
+  return e == -1 ? NULL : w_nth(m->vals, W_IDX_AT(e), t->v.size);
 }
 W_RT void *w_map_slot(void *m, void *k, const char *where, const WPair *t) {
   void *v = w_map_get(m, k, t);
@@ -1594,9 +1684,10 @@ W_RT void *w_map_slot(void *m, void *k, const char *where, const WPair *t) {
 W_RT void w_map_put(void **p, void *k, void *v, const WPair *t) {
   w_map_unique(p, t);
   WMapAny *m = (WMapAny *)*p;
-  int64_t j = w_map_find(m, k, t);
-  if (j < 0) { w_map_insert(m, k, v, t); return; }
-  void *old = w_nth(m->vals, j, t->v.size);
+  uint64_t h = w_key_hash(k, t), at = w_map_place(m, k, h, t);
+  int64_t e = ((int64_t *)m->idx)[at];
+  if (e == -1) { w_map_insert(m, k, v, h, (int64_t)at, t); return; }
+  void *old = w_nth(m->vals, W_IDX_AT(e), t->v.size);
   if (t->k.drop) t->k.drop(k);
   if (t->v.drop) t->v.drop(old);
   memcpy(old, v, (size_t)t->v.size);
@@ -1604,12 +1695,15 @@ W_RT void w_map_put(void **p, void *k, void *v, const WPair *t) {
 W_RT void w_map_remove(void **p, void *k, const WPair *t) {
   w_map_unique(p, t);
   WMapAny *m = (WMapAny *)*p;
-  int64_t j = w_map_find(m, k, t);
-  if (j >= 0) {
-    if (t->k.drop) t->k.drop(w_nth(m->keys, j, t->k.size));
-    if (t->v.drop) t->v.drop(w_nth(m->vals, j, t->v.size));
+  uint64_t at = w_map_place(m, k, w_key_hash(k, t), t);
+  int64_t e = ((int64_t *)m->idx)[at];
+  if (e != -1) {
+    int64_t j = W_IDX_AT(e);
+    ((int64_t *)m->idx)[at] = W_IDX_GONE;
     ((uint8_t *)m->live)[j] = 0;
     m->len--;
+    if (t->k.drop) t->k.drop(w_nth(m->keys, j, t->k.size));
+    if (t->v.drop) t->v.drop(w_nth(m->vals, j, t->v.size));
   }
   if (t->k.drop) t->k.drop(k);
 }
@@ -1629,9 +1723,7 @@ W_RT void w_const_maps(WConstMaps *c) {
   w_const_lock();
   if (!c->ready) {
     for (int64_t i = 0; i < c->n; i++) {
-      WMapAny *m = c->maps[i].m;
-      memset(m->idx, 0xff, (size_t)m->icap * sizeof(int64_t));
-      for (int64_t j = 0; j < m->n; j++) w_map_place(m, j, c->maps[i].t);
+      w_map_index(c->maps[i].m, c->maps[i].t);
     }
     __atomic_store_n(&c->ready, 1, __ATOMIC_RELEASE);
   }
@@ -1899,37 +1991,49 @@ W_RT bool w_list_has(void *l, void *x, const WType *t) {
   for (int64_t i = 0; i < a->len; i++) if (w_type_eq(w_nth(a->data, i, t->size), x, t)) return true;
   return false;
 }
-/* LIMEN_LIST_SORT's merge sort, of items that are t's */
+/* A sort of items that are t's, as LIMEN_LIST_SORT's. A comparison is told
+   the type and the size with the data. */
+typedef struct { char *data; int64_t size; const WType *t; } WSortData;
+static int w_type_by(const void *data, int64_t i, int64_t j) {
+  const WSortData *d = (const WSortData *)data;
+  return w_type_cmp(d->data + i * d->size, d->data + j * d->size, d->t);
+}
+/* what a t starts with: how far in it is goes to *at */
+static const WType *w_type_first(const WType *t, int64_t *at) {
+  while (t->kind == WT_STRUCT && ((const WCase *)t->of)->n > 0) {
+    const WPart *p = ((const WCase *)t->of)->parts;
+    *at += p->at;
+    t = p->type;
+  }
+  return t;
+}
+static uint64_t w_type_lead(void *p, const WType *t) {
+  switch (t->kind) {
+    case WT_INT: return w_lead_int(w_type_int(p, t));
+    case WT_UINT: return (uint64_t)w_type_int(p, t);
+    case WT_FLOAT: return w_lead_float(*(double *)p);
+    case WT_FLOAT32: return w_lead_float((double)*(float *)p);
+    case WT_BOOL: return *(bool *)p;
+    case WT_ENUM: return (uint64_t)*(int32_t *)((char *)p + t->tag);
+    default: return 0;
+  }
+}
 W_RT void *w_list_sort(void *o, const WElem *e, const WType *t) {
   if (t->kind == WT_INT && t->size == 8) return L_Int_sort((L_Int *)o);
   if (t->kind == WT_STR) return L_Str_sort((L_Str *)o);
   WListAny *l = (WListAny *)o;
-  int64_t n = l->len, z = e->size;
+  int64_t n = l->len, z = e->size, at = 0;
   uint8_t a_o = 1, b_o = 1;
-  char *a = (char *)w_raw((size_t)(z * (n ? n : 1))); W_CL(a, w_raw_drop);
-  char *b = (char *)w_raw((size_t)(z * (n ? n : 1))); W_CL(b, w_raw_drop);
-  if (n) memcpy(a, l->data, (size_t)(z * n));
-  for (int64_t w = 1; w < n; w *= 2) {
-    W_CHECK_FAR(n);
-    int64_t merges = 0;
-    for (int64_t lo = 0; lo < n; lo += 2 * w) {
-      if ((++merges & 4095) == 0) W_CHECK_FAR(4096);
-      int64_t mid = lo + w < n ? lo + w : n, hi = lo + 2 * w < n ? lo + 2 * w : n;
-      int64_t i = lo, j = mid;
-      char *k = b + lo * z;
-      for (; i < mid && j < hi; k += z) {
-        if (w_type_cmp(a + j * z, a + i * z, t) < 0) memcpy(k, a + j++ * z, (size_t)z);
-        else memcpy(k, a + i++ * z, (size_t)z);
-      }
-      if (i < mid) memcpy(k, a + i * z, (size_t)((mid - i) * z));
-      else memcpy(k, a + j * z, (size_t)((hi - j) * z));
-    }
-    char *s = a; a = b; b = s;
-  }
+  WSortItem *a = (WSortItem *)w_raw(w_bytes(n, sizeof *a)); W_CL(a, w_raw_drop);
+  WSortItem *b = (WSortItem *)w_raw(w_bytes(n, sizeof *b)); W_CL(b, w_raw_drop);
+  const WType *f = w_type_first(t, &at);
+  for (int64_t i = 0; i < n; i++) { a[i].k = w_type_lead(w_nth(l->data, i, z) + at, f); a[i].i = i; }
+  WSortData d = { (char *)l->data, z, t };
+  w_sort_items(a, b, n, &d, w_type_by, f->kind == WT_STR || f->kind == WT_BYTES ? (char *)l->data + at : NULL, z);
   free(b);
   b = NULL;
   WListAny *c = w_list_new(n, e);
-  w_list_take(c, a, n, e);
+  for (int64_t i = 0; i < n; i++) w_list_take(c, w_nth(l->data, a[i].i, z), 1, e);
   return c;
 }
 
@@ -3834,13 +3938,18 @@ W_RT WFiber *w_take(WWorker *w) {
 
 /* Take the older half of v's ring: run the first, append the rest to me's
    ring (me's own thread runs this, and me's ring is empty, since it found
-   nothing of its own). steal_next: v's runnext too, if the ring is empty. */
+   nothing of its own). steal_next: v's runnext too, if the ring is empty,
+   and a ring with less than W_STEAL_FEW. Without it those are left alone for
+   now: taking the tasks a loop starts one at a time costs more than running
+   them, and there may soon be more. */
+#define W_STEAL_FEW 16
 W_RT WFiber *w_steal(WWorker *me, WWorker *v, int steal_next) {
   WFiber *batch[W_RQ / 2];
   uint32_t n;
   for (;;) {
     uint32_t h = W_LD(&v->rq_head), t = W_LD(&v->rq_tail);
     n = t - h;
+    if (n < W_STEAL_FEW && !steal_next) return NULL;
     n -= n / 2;
     if (n == 0) {
       if (!steal_next) return NULL;
@@ -3881,8 +3990,9 @@ W_RT WFiber *w_find_work(WWorker *w, int steal_next) {
    as no more than half the workers are already looking. Sleeping on the
    condition variable and being woken costs microseconds on each side; a
    task handing a value to another and waiting for the answer would pay it
-   on every message. Another worker's runnext is taken only after
-   W_SPIN_NEXT_NS, so the worker that readied it usually runs it itself. */
+   on every message. Another worker's runnext, or the last few of its ring,
+   are taken only after W_SPIN_NEXT_NS, so the worker that readied them
+   usually runs them itself. */
 #define W_SPIN_NS 50000
 #define W_SPIN_NEXT_NS 5000
 #define W_SPIN_UI_NS 6000   /* longer than that, so a task left in runnext is still taken */
@@ -3930,7 +4040,7 @@ W_RT void w_sched_loop(WWorker *w, int is_main) {
   int counted = 0;   /* this worker is in w_nspinning: it was woken to look for work */
   for (;;) {
     if (is_main && __atomic_load_n(&w_main_done, __ATOMIC_ACQUIRE)) return;
-    WFiber *f = w_find_work(w, 1);
+    WFiber *f = w_find_work(w, 0);
     if (!f) f = w_spin(w, is_main, counted);
     else if (counted) {
       __atomic_fetch_sub(&w_nspinning, 1, __ATOMIC_SEQ_CST);
@@ -3944,11 +4054,15 @@ W_RT void w_sched_loop(WWorker *w, int is_main) {
       pthread_mutex_lock(&w_idle_mu);
       int64_t idle = __atomic_add_fetch(&w_nidle, 1, __ATOMIC_SEQ_CST);
       __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* see w_wake_one */
-      if (!w_any_work() && !__atomic_load_n(&w_main_done, __ATOMIC_ACQUIRE)) {
+      /* What others are looking for already is left to them: each wakes a
+         worker if it finds more than it takes, and looks at the queues here,
+         after this one, if it finds nothing. */
+      int left = w_any_work();
+      if ((!left || __atomic_load_n(&w_nspinning, __ATOMIC_SEQ_CST) > 0) && !__atomic_load_n(&w_main_done, __ATOMIC_ACQUIRE)) {
         /* Every worker idle, nothing runnable, nothing waiting on I/O or a
            timer: no task can ever wake another. Confirm after a short wait,
            then report the deadlock instead of hanging. */
-        int quiet = idle == __atomic_load_n(&w_nworkers, __ATOMIC_ACQUIRE) && !w_io_waiting();
+        int quiet = !left && idle == __atomic_load_n(&w_nworkers, __ATOMIC_ACQUIRE) && !w_io_waiting();
         if (quiet && w_virtual && __atomic_load_n(&w_tm_count, __ATOMIC_SEQ_CST) > 0) {
           /* virtual time: every task is blocked and none on I/O, so the
              clock jumps to the next timer. This worker is the last to go
@@ -4809,14 +4923,19 @@ W_RT void w_task_entry(void *p) {
      w_spawn to take off the group's lists. Whichever of this store and the
      body's end (w_group_wait) comes second sees the other and releases what
      can go. */
+  bool keep = t->keep;
   __atomic_store_n(&t->out.done, 1, __ATOMIC_SEQ_CST);
   w_count_task(0);
   w_task_let_go(t);
   WFiber *wake = NULL;
   WTask *dead = NULL;
   if (!__atomic_load_n(&g->body_done, __ATOMIC_SEQ_CST)) {
-    WTask *top = __atomic_load_n(&g->finished, __ATOMIC_RELAXED);
-    do t->below = top; while (!__atomic_compare_exchange_n(&g->finished, &top, t, 1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
+    /* one whose result the group keeps stays on its lists until the body
+       ends, so there is nothing to tell the body */
+    if (!keep) {
+      WTask *top = __atomic_load_n(&g->finished, __ATOMIC_RELAXED);
+      do t->below = top; while (!__atomic_compare_exchange_n(&g->finished, &top, t, 1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
+    }
     /* another task is still running: the group stays until that one is done.
        The last takes the lock, so it is done with the group before whoever
        waits for it frees it. */
@@ -4856,6 +4975,7 @@ W_RT bool w_float_below(double a, double b) { return a < b; }
 W_RT bool w_float_up_to(double a, double b) { return a <= b; }
 W_RT bool w_float_below32(float a, float b) { return a < b; }
 W_RT bool w_float_up_to32(float a, float b) { return a <= b; }
+#define W_AHEAD 64   /* tasks a group's body counts in its pending at a time */
 static void w_spawn_task(WGroup *g, WClo *fn, void (*run)(WTask *), size_t slot, bool keep, void (*call)(WClo *, void *), const WElem *of) {
 #ifndef LIMEN_ONE   /* one thread there */
   pthread_once(&w_pool_once, w_pool_start);
@@ -4917,7 +5037,9 @@ static void w_spawn_task(WGroup *g, WClo *fn, void (*run)(WTask *), size_t slot,
     Clo_drop(fn);
     return;
   }
-  __atomic_fetch_add(&g->pending, 1, __ATOMIC_ACQ_REL);
+  /* counted some at a time: every task that finishes writes there too */
+  if (g->ahead == 0) { g->ahead = W_AHEAD; __atomic_fetch_add(&g->pending, W_AHEAD, __ATOMIC_ACQ_REL); }
+  g->ahead--;
   pthread_mutex_unlock(&g->mu);
   while (dead) { WTask *n = dead->below; w_free(dead); dead = n; }
   w_ready((WFiber *)t);
@@ -4988,7 +5110,9 @@ W_RT void w_group_wait(WGroup *g, int cancellable) {
   if (!g->body_done) { __atomic_store_n(&g->body_done, 1, __ATOMIC_SEQ_CST); w_out_advance(g); }
   w_out_unlock();
   w_mu_lock(&g->mu);
-  if (__atomic_load_n(&g->pending, __ATOMIC_ACQUIRE) > 0) {
+  int64_t ahead = g->ahead;
+  g->ahead = 0;
+  if (__atomic_sub_fetch(&g->pending, ahead, __ATOMIC_ACQ_REL) > 0) {
     WSel tok;
     if (cancellable) {
       if (!w_wait_begin(&tok)) { pthread_mutex_unlock(&g->mu); w_cancel_unwind(); }
