@@ -28,6 +28,7 @@ extern const WUiHooks *w_ui_hooks;
 #include "limen_ui_files.h"
 #include "limen_ui_clip.h"
 #include "limen_ui_font.h"
+#include "limen_ui_look.h"
 #include "limen_ui_draw.h"
 typedef void (*UiEvent)(int64_t id, int64_t seq, int64_t value, const char *text);
 
@@ -80,6 +81,7 @@ static UIImage *ui_icon(NSString *names) { return [UIImage systemImageNamed:[nam
 @property int ident;
 @property NSString *title;
 @property UIView *page;
+@property UIColor *ground;   // behind the page: another where there are lists and groups
 @property NSArray<NSString *> *menus, *tools, *places;
 @property NSArray<NSString *> *searched;        // the search field's text and hint, or nothing
 @property UISearchController *search;
@@ -283,6 +285,87 @@ static void sketch_marks(const UiSketch *k) {
 }
 @end
 
+// The ground of a Group, with a line between each of its nodes and the next,
+// and its title over it.
+@interface LimenCard : UIView
+@end
+@implementation LimenCard
+- (instancetype)init {
+  self = [super init];
+  self.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+  self.layer.cornerRadius = UI_ROUND;
+  self.layer.cornerCurve = kCACornerCurveContinuous;
+  self.contentMode = UIViewContentModeRedraw;
+  return self;
+}
+- (void)layoutSubviews { [super layoutSubviews]; [self setNeedsDisplay]; }
+- (void)drawRect:(CGRect)dirty {
+  [UIColor.separatorColor set];
+  CGFloat was = -1, thin = 1 / MAX(self.traitCollection.displayScale, 1);
+  for (UIView *k in [self.subviews sortedArrayUsingComparator:^(UIView *a, UIView *b) { return CGRectGetMinY(a.frame) < CGRectGetMinY(b.frame) ? NSOrderedAscending : NSOrderedDescending; }]) {
+    if (was >= 0) UIRectFillUsingBlendMode(CGRectMake(UI_CARD_SIDE, round((was + CGRectGetMinY(k.frame)) / 2), self.bounds.size.width - UI_CARD_SIDE * 2, thin), kCGBlendModeNormal);
+    was = CGRectGetMaxY(k.frame);
+  }
+}
+@end
+@interface LimenGroup : UIView
+@property UILabel *title;
+@property LimenCard *card;
+@property NSLayoutConstraint *close;   // the card at the top, without a title
+@end
+@implementation LimenGroup
+- (instancetype)init {
+  self = [super init];
+  self.title = [[UILabel alloc] init];
+  self.title.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
+  self.title.adjustsFontForContentSizeCategory = YES;
+  self.title.textColor = UIColor.secondaryLabelColor;
+  self.title.accessibilityTraits |= UIAccessibilityTraitHeader;
+  self.card = [[LimenCard alloc] init];
+  for (UIView *k in @[self.title, self.card]) {
+    k.translatesAutoresizingMaskIntoConstraints = NO;
+    [self addSubview:k];
+  }
+  NSLayoutConstraint *apart = [self.card.topAnchor constraintEqualToAnchor:self.title.bottomAnchor constant:UI_NEAR];
+  apart.priority = UILayoutPriorityRequired - 2;
+  NSLayoutConstraint *none = [self.card.heightAnchor constraintEqualToConstant:0];
+  none.priority = 5;   // with nothing in it
+  self.close = [self.card.topAnchor constraintEqualToAnchor:self.topAnchor];
+  [NSLayoutConstraint activateConstraints:@[
+    [self.title.topAnchor constraintEqualToAnchor:self.topAnchor],
+    [self.title.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:UI_CARD_SIDE],
+    [self.title.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-UI_CARD_SIDE],
+    [self.card.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
+    [self.card.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
+    [self.card.bottomAnchor constraintEqualToAnchor:self.bottomAnchor], apart, none]];
+  [self named:@""];
+  return self;
+}
+- (void)named:(NSString *)s {
+  self.title.text = s;
+  self.title.hidden = !s.length;
+  self.close.active = !s.length;
+}
+@end
+
+// A field: on a ground as round as the buttons beside it, or, in a Group,
+// whose line is its ground, with none.
+@interface LimenField : UITextField
+@property (nonatomic) BOOL bare;
+@end
+@implementation LimenField
+- (void)setBare:(BOOL)b {
+  _bare = b;
+  self.backgroundColor = b ? UIColor.clearColor : UIColor.secondarySystemGroupedBackgroundColor;
+  self.layer.cornerRadius = b ? 0 : UI_ROUND;
+  [self setNeedsLayout];
+}
+- (CGRect)room:(CGRect)r { return self.bare ? r : CGRectInset(r, UI_CARD_SIDE, 0); }
+- (CGRect)textRectForBounds:(CGRect)b { return [super textRectForBounds:[self room:b]]; }
+- (CGRect)editingRectForBounds:(CGRect)b { return [super editingRectForBounds:[self room:b]]; }
+- (CGRect)clearButtonRectForBounds:(CGRect)b { return [super clearButtonRectForBounds:[self room:b]]; }
+@end
+
 // An editor. What is undone it keeps itself: UIKit makes one step of all that
 // was typed and of what the program changed in between, and nothing it lets a
 // program do ends that step. It keeps its steps in a manager of its own, and
@@ -366,9 +449,22 @@ static void sketch_marks(const UiSketch *k) {
 - (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s { return (NSInteger)self.rows.count; }
 - (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)i {
   UITableViewCell *v = [t dequeueReusableCellWithIdentifier:@"row" forIndexPath:i];
-  UIListContentConfiguration *c = v.defaultContentConfiguration;
-  c.text = self.rows[(NSUInteger)i.row];
+  // its text alone, or an icon, a title and a note, which without an icon is
+  // under the title
+  NSString *s = self.rows[(NSUInteger)i.row];
+  NSArray<NSString *> *p = [s componentsSeparatedByString:@"\x1f"];
+  if (p.count != 3) p = @[@"", s, @""];
+  UIListContentConfiguration *c = p[0].length ? UIListContentConfiguration.valueCellConfiguration : UIListContentConfiguration.subtitleCellConfiguration;
+  c.text = p[1];
   c.textProperties.numberOfLines = 1;
+  c.secondaryText = p[2].length ? p[2] : nil;
+  c.secondaryTextProperties.numberOfLines = 1;
+  c.secondaryTextProperties.color = UIColor.secondaryLabelColor;
+  if (p[0].length) {
+    c.image = ui_icon(p[0]);
+    c.imageProperties.tintColor = UIColor.secondaryLabelColor;
+    c.imageProperties.reservedLayoutSize = CGSizeMake(24, 0);
+  }
   v.contentConfiguration = c;
   v.backgroundColor = UIColor.clearColor;   // the list has one
   return v;
@@ -442,6 +538,13 @@ static void ui_write(LimenUi *u, NSArray<NSString *> *f, BOOL late) {
   if (!NSEqualRanges(t.selectedRange, at)) t.selectedRange = at;
   if (changed) [t scrollRangeToVisible:at];
 }
+// A button's shape, which a new configuration does not have.
+static void ui_capsule(UIButton *b) {
+  UIButtonConfiguration *c = b.configuration;
+  c.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+  c.titleLineBreakMode = NSLineBreakByTruncatingTail;
+  b.configuration = c;
+}
 static void ui_new(int ident, char kind) {
   LimenUi *u = [[LimenUi alloc] init];
   u.ident = ident;
@@ -473,10 +576,17 @@ static void ui_new(int ident, char kind) {
       x = s;
       break;
     }
-    case 'h': case 'l': {
+    case 'g': {
+      LimenGroup *g = [[LimenGroup alloc] init];
+      u.inner = g.card;
+      x = g;
+      break;
+    }
+    case 'h': case 'l': case 'n': {
       UILabel *l = [[UILabel alloc] init];
       l.numberOfLines = 0;
-      l.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+      l.font = [UIFont preferredFontForTextStyle:kind == 'n' ? UIFontTextStyleFootnote : UIFontTextStyleBody];
+      if (kind == 'n') l.textColor = UIColor.secondaryLabelColor;
       if (kind == 'h') l.font = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleTitle2] scaledFontForFont:[UIFont boldSystemFontOfSize:22]];
       l.adjustsFontForContentSizeCategory = YES;
       if (kind == 'h') l.accessibilityTraits |= UIAccessibilityTraitHeader;
@@ -487,9 +597,9 @@ static void ui_new(int ident, char kind) {
       UITextView *t = [[UITextView alloc] init];
       t.editable = NO;
       t.font = ui_fixed(13, 0);
-      t.backgroundColor = UIColor.secondarySystemBackgroundColor;
-      t.textContainerInset = UIEdgeInsetsMake(10, 8, 10, 8);
-      t.layer.cornerRadius = 12;
+      t.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+      t.textContainerInset = UIEdgeInsetsMake(14, UI_CARD_SIDE - 5, 14, UI_CARD_SIDE - 5);   // the container has 5 of its own
+      t.layer.cornerRadius = UI_ROUND;
       [t.heightAnchor constraintGreaterThanOrEqualToConstant:120].active = YES;
       x = t;
       break;
@@ -499,9 +609,8 @@ static void ui_new(int ident, char kind) {
       [t start:@""];
       t.font = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleBody] scaledFontForFont:ui_fixed(15, 0)];
       t.adjustsFontForContentSizeCategory = YES;
-      t.backgroundColor = UIColor.secondarySystemBackgroundColor;
-      t.textContainerInset = UIEdgeInsetsMake(12, 10, 12, 10);
-      t.layer.cornerRadius = 12;
+      t.backgroundColor = UIColor.clearColor;   // it is the page (ui_show)
+      t.textContainerInset = UIEdgeInsetsMake(12, UI_CARD_SIDE - 5, 12, UI_CARD_SIDE - 5);
       t.alwaysBounceVertical = YES;
       t.keyboardDismissMode = UIScrollViewKeyboardDismissModeInteractive;
       // it writes what is typed: no curly quotes in code
@@ -514,6 +623,7 @@ static void ui_new(int ident, char kind) {
     }
     case 'a': case 'b': case 'o': {
       UIButton *b = [UIButton buttonWithConfiguration:kind == 'a' ? UIButtonConfiguration.plainButtonConfiguration : UIButtonConfiguration.grayButtonConfiguration primaryAction:nil];
+      ui_capsule(b);
       if (kind == 'o') {
         u.rows = [NSMutableArray array];
         u.value = -1;
@@ -524,9 +634,9 @@ static void ui_new(int ident, char kind) {
       } else [b addTarget:u action:@selector(act:) forControlEvents:UIControlEventPrimaryActionTriggered];
       if (kind == 'a') {
         b.tintColor = UIColor.secondaryLabelColor;
-        [b.widthAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
-        [b.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
+        [b.widthAnchor constraintGreaterThanOrEqualToConstant:UI_LINE].active = YES;
       }
+      [b.heightAnchor constraintGreaterThanOrEqualToConstant:UI_LINE].active = YES;
       x = b;
       break;
     }
@@ -537,9 +647,9 @@ static void ui_new(int ident, char kind) {
       break;
     }
     case 'f': {
-      UITextField *f = [[UITextField alloc] init];
-      f.borderStyle = UITextBorderStyleRoundedRect;
-      f.backgroundColor = UIColor.secondarySystemBackgroundColor;
+      LimenField *f = [[LimenField alloc] init];
+      f.bare = NO;
+      [f.heightAnchor constraintGreaterThanOrEqualToConstant:UI_LINE].active = YES;
       f.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
       f.adjustsFontForContentSizeCategory = YES;
       f.clearButtonMode = UITextFieldViewModeWhileEditing;
@@ -586,8 +696,8 @@ static void ui_new(int ident, char kind) {
       u.rows = [NSMutableArray array];
       t.dataSource = u;
       t.delegate = u;
-      t.layer.cornerRadius = 12;
-      t.backgroundColor = UIColor.secondarySystemBackgroundColor;
+      t.layer.cornerRadius = UI_ROUND;
+      t.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
       [t.heightAnchor constraintGreaterThanOrEqualToConstant:120].active = YES;
       x = t;
     }
@@ -596,8 +706,8 @@ static void ui_new(int ident, char kind) {
   u.outer = x;
   if (!u.inner) u.inner = x;
   // only a widget that says so takes the space left
-  if (strchr("abkoidlhfp", kind)) [x setContentHuggingPriority:UILayoutPriorityRequired - 1 forAxis:UILayoutConstraintAxisVertical];
-  if (strchr("lhk", kind)) [x setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+  if (strchr("abkoidlhnfp", kind)) [x setContentHuggingPriority:UILayoutPriorityRequired - 1 forAxis:UILayoutConstraintAxisVertical];
+  if (strchr("lhnk", kind)) [x setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
   // a picture gives way to the page's width, before a label does; in height
   // the page scrolls first (ui_show)
   if (strchr("id", kind)) {
@@ -631,8 +741,8 @@ static void ui_shape(LimenUi *u) {
   u.whole.active = YES;
 }
 // Where a container's children stand, said again after each change of them:
-// one after the other, 8 points apart in a Row and 12 in a Column, and those
-// that grow share alike what the rest leave.
+// one after the other, by limen_ui_look.h, and those that grow share alike
+// what the rest leave.
 static void ui_arrange(LimenUi *box) {
   [NSLayoutConstraint deactivateConstraints:box.place];
   [box.place removeAllObjects];
@@ -647,11 +757,13 @@ static void ui_arrange(LimenUi *box) {
     [NSLayoutConstraint activateConstraints:cs];
     return;
   }
-  BOOL row = box.kind == 'r';
+  BOOL row = box.kind == 'r', card = box.kind == 'g';
+  CGFloat gap = row ? UI_NEAR : card ? UI_CARD_LINE * 2 : UI_GAP, side = card ? UI_CARD_SIDE : 0, edge = card ? UI_CARD_LINE : 0;
+  if (card) [in setNeedsLayout];
   LimenUi *grown = nil;
   for (LimenUi *k in box.kids) {
     UIView *v = k.outer;
-    BOOL picture = k.kind == 'i' || k.kind == 'd', small = strchr("abo", k.kind) || picture, line = small || strchr("lhfpk", k.kind);
+    BOOL picture = k.kind == 'i' || k.kind == 'd', small = strchr("abo", k.kind) || picture, line = small || strchr("lhnfpk", k.kind);
     // one that grows does not hold on to its own size
     BOOL fills = k.grow && (row || picture);
     if (small || k.grow) [v setContentHuggingPriority:fills ? 1 : UILayoutPriorityRequired - 1 forAxis:UILayoutConstraintAxisHorizontal];
@@ -659,7 +771,7 @@ static void ui_arrange(LimenUi *box) {
     // nor does a Scroll that grows downwards ask for the height of what it holds
     if (k.kind == 's') k.whole.active = row || !k.grow;
     if (row) {
-      [cs addObject:last ? [v.leadingAnchor constraintEqualToAnchor:last.trailingAnchor constant:8] : [v.leadingAnchor constraintEqualToAnchor:in.leadingAnchor]];
+      [cs addObject:last ? [v.leadingAnchor constraintEqualToAnchor:last.trailingAnchor constant:gap] : [v.leadingAnchor constraintEqualToAnchor:in.leadingAnchor]];
       if (line) {
         [cs addObject:[v.centerYAnchor constraintEqualToAnchor:in.centerYAnchor]];
         [cs addObject:[v.topAnchor constraintGreaterThanOrEqualToAnchor:in.topAnchor]];
@@ -669,9 +781,10 @@ static void ui_arrange(LimenUi *box) {
       }
       if (k.grow && grown) [cs addObject:[v.widthAnchor constraintEqualToAnchor:grown.outer.widthAnchor]];
     } else {
-      [cs addObject:last ? [v.topAnchor constraintEqualToAnchor:last.bottomAnchor constant:12] : [v.topAnchor constraintEqualToAnchor:in.topAnchor]];
-      [cs addObject:[v.leadingAnchor constraintEqualToAnchor:in.leadingAnchor]];
-      [cs addObject:small && !fills ? [v.trailingAnchor constraintLessThanOrEqualToAnchor:in.trailingAnchor] : [v.trailingAnchor constraintEqualToAnchor:in.trailingAnchor]];
+      [cs addObject:last ? [v.topAnchor constraintEqualToAnchor:last.bottomAnchor constant:gap] : [v.topAnchor constraintEqualToAnchor:in.topAnchor constant:edge]];
+      [cs addObject:[v.leadingAnchor constraintEqualToAnchor:in.leadingAnchor constant:side]];
+      [cs addObject:small && !fills ? [v.trailingAnchor constraintLessThanOrEqualToAnchor:in.trailingAnchor constant:-side] : [v.trailingAnchor constraintEqualToAnchor:in.trailingAnchor constant:-side]];
+      if (card && strchr("lnr", k.kind)) [cs addObject:[v.heightAnchor constraintGreaterThanOrEqualToConstant:UI_LINE]];
       if (k.grow && grown) [cs addObject:[v.heightAnchor constraintEqualToAnchor:grown.outer.heightAnchor]];
     }
     // the rest keep to what they need, though not at the price of the page
@@ -684,10 +797,10 @@ static void ui_arrange(LimenUi *box) {
     last = v;
   }
   if (last) {
-    NSLayoutConstraint *end = row ? [last.trailingAnchor constraintEqualToAnchor:in.trailingAnchor] : [last.bottomAnchor constraintEqualToAnchor:in.bottomAnchor];
+    NSLayoutConstraint *end = row ? [last.trailingAnchor constraintEqualToAnchor:in.trailingAnchor] : [last.bottomAnchor constraintEqualToAnchor:in.bottomAnchor constant:-edge];
     // with nothing to take it, the space left is after the last
     if (!grown) {
-      [cs addObject:row ? [last.trailingAnchor constraintLessThanOrEqualToAnchor:in.trailingAnchor] : [last.bottomAnchor constraintLessThanOrEqualToAnchor:in.bottomAnchor]];
+      [cs addObject:row ? [last.trailingAnchor constraintLessThanOrEqualToAnchor:in.trailingAnchor] : [last.bottomAnchor constraintLessThanOrEqualToAnchor:in.bottomAnchor constant:-edge]];
       end.priority = 10;   // below `least`: a Row before it does not take that space
     }
     [cs addObject:end];
@@ -758,7 +871,8 @@ static void ui_text(LimenUi *u, NSString *s, BOOL more) {
       if (end) [t scrollRangeToVisible:NSMakeRange(t.textStorage.length, 0)];
       break;
     }
-    case 'h': case 'l': ((UILabel *)u.inner).text = s; break;
+    case 'g': [(LimenGroup *)u.outer named:s]; break;
+    case 'h': case 'l': case 'n': ((UILabel *)u.inner).text = s; break;
     case 'i': ((LimenPicture *)u.inner).words.text = s;   // fallthrough
     case 'a': case 'd': case 'e': case 'v': u.inner.accessibilityLabel = s; break;
   }
@@ -770,6 +884,7 @@ static void ui_value(LimenUi *u, NSInteger v) {
       UIButtonConfiguration *c = v ? UIButtonConfiguration.filledButtonConfiguration : UIButtonConfiguration.grayButtonConfiguration;
       c.title = b.configuration.title;
       b.configuration = c;
+      ui_capsule(b);
       break;
     }
     case 'd': ((LimenSketch *)u.inner).hears = v != 0; break;
@@ -800,10 +915,16 @@ static void ui_rows(LimenUi *u, NSUInteger at, NSUInteger gone, NSArray<NSString
     } completion:nil];
   }];
 }
-// what a container is not for use, nothing in it is
+// what a container is not for use, nothing in it is; and what it is in, which
+// this is asked again for, decides a field's ground
 static void ui_usable(LimenUi *u) {
   BOOL yes = YES;
-  for (LimenUi *b = u; b; b = b.box) yes = yes && !b.off;
+  BOOL card = NO;
+  for (LimenUi *b = u; b; b = b.box) {
+    yes = yes && !b.off;
+    card = card || b.kind == 'g';
+  }
+  if (u.kind == 'f' && ((LimenField *)u.inner).bare != card) ((LimenField *)u.inner).bare = card;
   if ([u.inner isKindOfClass:UIControl.class]) ((UIControl *)u.inner).enabled = yes;
   if (u.kind == 'k') ((LimenCheck *)u.outer).words.enabled = yes;
   if (u.kind == 'w') ((UITableView *)u.inner).allowsSelection = yes;
@@ -896,7 +1017,7 @@ static void ui_search(LimenWin *w) {
 @implementation LimenScreen
 - (void)viewDidLoad {
   [super viewDidLoad];
-  self.view.backgroundColor = UIColor.systemBackgroundColor;
+  self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
 }
 // the menus' keys, for a keyboard that is there
 - (NSArray<UIKeyCommand *> *)keyCommands {
@@ -930,6 +1051,7 @@ static UINavigationController *ui_screen(LimenWin *w, NSString *title) {
 static void ui_move(LimenWin *w) {
   NSUInteger at = w.at >= 0 && w.at < (NSInteger)w.screens.count ? (NSUInteger)w.at : 0;
   UIView *in = w.screens[at].viewControllers.firstObject.view, *page = w.page;
+  in.backgroundColor = w.ground ?: UIColor.systemGroupedBackgroundColor;
   if (page.superview != in) {
     [page removeFromSuperview];
     page.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1060,7 +1182,11 @@ static void ui_show(LimenWin *w, LimenUi *u) {
   if (!u) return;
   ui_empty(w);
   UIView *page = w.page, *v = u.outer;
-  if (u.kind == 'v' || ui_writes(u)) {   // a canvas goes to the edges, and an editor
+  BOOL whole = u.kind == 'v' || ui_writes(u);
+  // the grounds of lists and groups stand out from the grouped one
+  w.ground = whole ? UIColor.systemBackgroundColor : UIColor.systemGroupedBackgroundColor;
+  for (UINavigationController *n in w.screens) n.viewControllers.firstObject.view.backgroundColor = w.ground;
+  if (whole) {   // a canvas goes to the edges, and an editor
     [page addSubview:v];
     [NSLayoutConstraint activateConstraints:@[
       [v.topAnchor constraintEqualToAnchor:page.topAnchor],
@@ -1085,10 +1211,10 @@ static void ui_show(LimenWin *w, LimenUi *u) {
     [s.leadingAnchor constraintEqualToAnchor:page.leadingAnchor],
     [s.trailingAnchor constraintEqualToAnchor:page.trailingAnchor],
     [s.bottomAnchor constraintEqualToAnchor:page.bottomAnchor],
-    [v.topAnchor constraintEqualToAnchor:all.topAnchor constant:16],
-    [v.leadingAnchor constraintEqualToAnchor:all.leadingAnchor constant:16],
-    [v.trailingAnchor constraintEqualToAnchor:all.trailingAnchor constant:-16],
-    [v.bottomAnchor constraintEqualToAnchor:all.bottomAnchor constant:-16],
+    [v.topAnchor constraintEqualToAnchor:all.topAnchor constant:UI_ROOM],
+    [v.leadingAnchor constraintEqualToAnchor:all.leadingAnchor constant:UI_ROOM],
+    [v.trailingAnchor constraintEqualToAnchor:all.trailingAnchor constant:-UI_ROOM],
+    [v.bottomAnchor constraintEqualToAnchor:all.bottomAnchor constant:-UI_ROOM],
     [all.widthAnchor constraintEqualToAnchor:seen.widthAnchor],
     [all.heightAnchor constraintGreaterThanOrEqualToAnchor:seen.heightAnchor], fits]];
 }

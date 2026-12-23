@@ -41,6 +41,7 @@ fn view(a: App) -> ui.Node[Msg] {
         ui.Noted("Notes", "a second line"),
     ], a.pick, |i| Pick(i), ui.Searched(a.sought, "Search", |s| Sought(s), ui.Column([
         ui.Heading("Every widget"),
+        ui.Note("and what each of them says"),
         ui.Row([
             ui.Button("Add {a.n}", Add),
             ui.Disabled(ui.Row([ui.Button("Not now", Add)])),
@@ -60,6 +61,12 @@ fn view(a: App) -> ui.Node[Msg] {
         ui.Progress(a.n.to_float() / 10.0),
         ui.Scroll(ui.Label("picked {a.pick}")),
         ui.Grow(ui.Rows(names, a.row, |i| Row(i))),
+        ui.Listed([ui.Place(ui.Star, "north"), ui.Counted(ui.Warning, "south", "7"), ui.Noted("east", "and west")], None, |i| Line("way {i}\n")),
+        ui.Group("Together", [
+            ui.Check("In a group", !a.on, |b| On(!b)),
+            ui.Row([ui.Grow(ui.Label("a line")), ui.Note("its note")]),
+        ]),
+        ui.Group("", []),
         ui.Text(a.log),
         ui.Row([ui.DefaultButton("Reset", Named("")), ui.IconButton(ui.Trash, "Empty the log", Line(""))]),
     ])))))
@@ -183,6 +190,14 @@ test "every widget" {
     assert(t.shows("picked 2"))
     assert(t.enter("Search", "what"))
     assert_eq(t.state.sought, "what")
+    assert(t.shows("Together"))
+    assert(t.shows("its note"))
+    assert(t.click("In a group"))
+    assert(t.state.on)
+    assert(t.shows("and west"))
+    assert(!t.shows("warning"))
+    assert(t.choose("south"))
+    assert(t.state.log.ends_with("way 1\n"))
     assert(t.click("Reset"))
     assert(t.shows("apple"))
 }

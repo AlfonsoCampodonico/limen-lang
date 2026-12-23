@@ -57,7 +57,7 @@ pub fn ui_gtk() -> Str {
 
 // The parts they share, each in the place of the line that includes it.
 fn with_files(text: Str) -> Str {
-    text.replace("#include \"limen_ui_files.h\"\n", embed("../src/runtime/limen_ui_files.h")).replace("#include \"limen_ui_clip.h\"\n", embed("../src/runtime/limen_ui_clip.h")).replace("#include \"limen_ui_font.h\"\n", embed("../src/runtime/limen_ui_font.h")).replace("#include \"limen_ui_board.h\"\n", embed("../src/runtime/limen_ui_board.h")).replace("#include \"limen_ui_draw.h\"\n", embed("../src/runtime/limen_ui_draw.h"))
+    text.replace("#include \"limen_ui_look.h\"\n", embed("../src/runtime/limen_ui_look.h")).replace("#include \"limen_ui_files.h\"\n", embed("../src/runtime/limen_ui_files.h")).replace("#include \"limen_ui_clip.h\"\n", embed("../src/runtime/limen_ui_clip.h")).replace("#include \"limen_ui_font.h\"\n", embed("../src/runtime/limen_ui_font.h")).replace("#include \"limen_ui_board.h\"\n", embed("../src/runtime/limen_ui_board.h")).replace("#include \"limen_ui_draw.h\"\n", embed("../src/runtime/limen_ui_draw.h"))
 }
 
 // The allocator of static Linux programs (native.lmn, allocator).
