@@ -20,7 +20,7 @@ fn coverable(items: List[ast.Item], files: List[diag.Source]) -> List[(Int, Int)
     for i in items {
         match i {
             // the functions the compiler writes (`json.to$4`) are not the program's
-            IFn(d) if d.test.is_none() && d.foreign.is_none() && !d.name.contains("$") && !files[d.span.file].path.starts_with("<") => block(mut out, d.body),
+            IFn(d) if d.test.is_none() && d.foreign.is_none() && !ast.by_compiler(d) && !files[d.span.file].path.starts_with("<") => block(mut out, d.body),
             _ => {},
         }
     }

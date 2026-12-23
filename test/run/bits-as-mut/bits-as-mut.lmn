@@ -1,0 +1,10 @@
+bits C: UInt8 {
+    n: UInt8 at 0..=2,
+}
+
+fn inc(mut n: UInt8) { n = n + 1 }
+
+fn main(root: Root) {
+    let mut c = C.from_bits(0)
+    inc(mut c.n)
+}

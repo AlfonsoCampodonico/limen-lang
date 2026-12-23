@@ -247,7 +247,7 @@ pub fn forwarders(items: List[ast.Item], next: Int) -> (List[ast.Item], Int) {
             IStruct(s) => {
                 structs[s.name] = s
             },
-            IFn(d) if d.test.is_none() && d.name.contains(":") => {
+            IFn(d) if d.test.is_none() && d.name.contains(":") && !d.name.ends_with("$") => {
                 methods[d.name] = d
             },
             _ => {},

@@ -243,6 +243,40 @@ sem_cases("lsp-semantic", full, [
 rng = tokens(sem_uri, sem_doc, {"range": {"start": {"line": 20, "character": 0}, "end": {"line": 21, "character": 0}}})
 ok("lsp-semantic-range", [t[0] for t in rng] == ["out", "root", "stdout"], " ".join(map(show, rng)))
 
+# ---------- bits types ----------
+bits_uri = "file:///tmp/lsp-bits.lmn"
+bits_doc = """// The flags of a segment.
+bits Flags: UInt8 {
+    // asks to connect
+    syn: Bool at 1,
+    ack: Bool at 4,
+}
+
+fn main(root: Root) {
+    let mut f = Flags.syn | Flags.ack
+    f.syn = false
+    root.stdout.print("{f.contains(Flags.ack)} {f.to_bits()} {Flags.from_bits(2)}")
+}
+"""
+ok("lsp-bits-clean", codes(st.open(bits_uri, bits_doc), bits_uri) == [[]], "no diagnostics")
+h = hover("Flags.syn", 7, u=bits_uri, text=bits_doc)
+ok("lsp-hover-flag", h == "```limen\nsyn: Bool at 1\n```\n\nasks to connect", h)
+h = hover("f.syn", 3, u=bits_uri, text=bits_doc)
+ok("lsp-hover-bits-field", "Bool" in h, h)
+h = hover("Flags.from_bits", 8, u=bits_uri, text=bits_doc)
+ok("lsp-hover-from-bits", h == "```limen\nfn(UInt8) -> Flags\n```", h)
+h = hover("to_bits", 1, u=bits_uri, text=bits_doc)
+ok("lsp-hover-to-bits", h == "```limen\nUInt8\n```", h)
+r = st.result("textDocument/rename", dict(tdp(bits_uri, bits_doc, "syn: Bool", 0), newName="start"))
+ok("lsp-rename-flag", len((r or {}).get("changes", {}).get(bits_uri, [])) == 3, r)
+r = st.result("textDocument/documentSymbol", {"textDocument": {"uri": bits_uri}})
+ok("lsp-bits-symbols", [x["name"] for x in r] == ["Flags", "main"], r)
+bits_toks = tokens(bits_uri, bits_doc)
+sem_cases("lsp-semantic-bits", bits_toks, [("Flags", "Flags:struct.declaration"), ("syn", "syn:property.declaration"), ("syn", "syn:property", 3)])
+r = st.result("textDocument/completion", tdp(bits_uri, bits_doc, "f.contains", 2))
+c = [i["label"] for i in (r["items"] if isinstance(r, dict) else (r or []))]
+ok("lsp-complete-bits", all(x in c for x in ["syn", "ack", "to_bits", "contains"]) and not any("$" in x for x in c), c)
+
 # ---------- mut parameters ----------
 mut_uri = "file:///tmp/lsp-mut.lmn"
 mut_doc = 'fn bump(mut n: Int) {\n    n = n + 1\n}\n\nfn main(root: Root) {\n    let mut k = 0\n    bump(k)\n    root.stdout.print("{k}")\n}\n'

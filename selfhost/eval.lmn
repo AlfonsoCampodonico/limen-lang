@@ -1204,6 +1204,13 @@ fn matches(self: Ev, v: eval_value.Value, t: types.Ty, p: ast.Pat) -> Bool {
             }
             true
         },
+        PMask(tests) => {
+            let n = match v {
+                VRec([x]) => eval_value.int_of(x),
+                _ => panic("eval: a mask on a value that is not a `bits` type"),
+            }
+            tests.all(|m| m.1.contains(n & m.0))
+        },
         PAs(q, _, _) => self.matches(v, t, q),
         POr(alts) => alts.any(|q| self.matches(v, t, q)),
     }
@@ -1296,6 +1303,14 @@ fn show_into(self: Ev, mut out: List[Str], v: eval_value.Value, t: types.Ty, top
                 out.push(")")
             }
         },
+        (TNamed(n, _), VRec([raw])) if !lower.bit_fields(self.ro, t).is_empty() => {
+            out.push(n + " \{ ")
+            for (i, f) in lower.bit_fields(self.ro, t).with_index() {
+                out.push((if i > 0 { ", " } else { "" }) + f.name + ": ")
+                self.show_bits(mut out, eval_value.int_of(raw), f)
+            }
+            out.push(" }")
+        },
         (TNamed(..), VRec(_)) if lower.hides(self.ro, t) => out.push("***"),
         (TNamed(n, _), VRec(fs)) => {
             let fts = lower.field_types(self.ro, t)
@@ -1308,6 +1323,29 @@ fn show_into(self: Ev, mut out: List[Str], v: eval_value.Value, t: types.Ty, top
             out.push(if tuple { ")" } else { " }" })
         },
         _ => out.push("<{lower.show(t)}>"),
+    }
+}
+
+// Field `f` of a `bits` type whose integer is `raw`, as cgen's show_bits.
+fn show_bits(self: Ev, mut out: List[Str], raw: Int, f: lower.BitField) {
+    let len = ast.bit_len(f.at)
+    let n = raw.shift_right_unsigned(f.at.lo) & lower.low_bits(len)
+    match f.ty {
+        TBool => out.push(if n == 1 { "true" } else { "false" }),
+        TFixed(true, _) => {
+            let s = 1 << (len - 1)
+            out.push("{(n ^ s) - s}")
+        },
+        TFixed(false, _) => out.push("{n.to_uint64()}"),
+        _ => {
+            let vs = lower.variants(self.ro, f.ty)
+            for x in lower.enum_numbers(self.ro, f.ty, len) {
+                if x.1.contains(n) {
+                    let (name, payload) = vs[x.0]
+                    out.push(if payload.is_empty() { name } else { "{name}({n})" })
+                }
+            }
+        },
     }
 }
 

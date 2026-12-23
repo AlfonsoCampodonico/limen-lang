@@ -1,0 +1,5 @@
+bits R: UInt8 {
+    a: Bool at 8,
+}
+
+fn main(root: Root) {}

@@ -1,0 +1,6 @@
+@export
+fn f(a: A) -> A { a }
+
+bits A: UInt8 {
+    a: Bool at 0,
+}

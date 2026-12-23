@@ -26,7 +26,7 @@ isep    ::= ws "," ws | sp "\n" ws
 stsep   ::= sp (";" | "\n") ws
 
 # ---------- items ----------
-top      ::= use | plat (dep asep)? ("pub" sp1)? (fn | struct | enum | interface | alias) | ("pub" sp1)? unit | plat (der asep (dep asep)? | dep asep der asep) ("pub" sp1)? (struct | enum) | plat (conv asep (dep asep)? | dep asep conv asep) ("pub" sp1)? convfn | plat (xport asep (dep asep)? | dep asep xport asep) ("pub" sp1)? convfn | plat (const asep (dep asep)? | dep asep const asep) ("pub" sp1)? constfn | plat (const asep xport asep | xport asep const asep) (dep asep)? ("pub" sp1)? constfn | plat (test | fuzz | bench | foreign)
+top      ::= use | plat (dep asep)? ("pub" sp1)? (fn | struct | enum | interface | alias | bits) | ("pub" sp1)? unit | plat (der asep (dep asep)? | dep asep der asep) ("pub" sp1)? (struct | enum | bits) | plat (conv asep (dep asep)? | dep asep conv asep) ("pub" sp1)? convfn | plat (xport asep (dep asep)? | dep asep xport asep) ("pub" sp1)? convfn | plat (const asep (dep asep)? | dep asep const asep) ("pub" sp1)? constfn | plat (const asep xport asep | xport asep const asep) (dep asep)? ("pub" sp1)? constfn | plat (test | fuzz | bench | foreign)
 use      ::= "use" sp1 ident ("/" ident)* (sp1 "as" sp1 ident)?
 # another name for a type: `type Pair[T] = (T, T)`
 alias    ::= "type" sp1 ident sp generics? sp "=" sp type (sp "where" sp1 refine)?
@@ -34,6 +34,10 @@ alias    ::= "type" sp1 ident sp generics? sp "=" sp type (sp "where" sp1 refine
 unit     ::= "unit" sp1 ident (sp "=" sp (int sp)? ident ("." ident)?)?
 refine   ::= ("len" sp1)? (rbound sp (".." | "..=" sp rbound | "..<" sp rbound) | ("..=" | "..<") sp rbound) (sp "," sp "matches" sp1 plainstr)? | "matches" sp1 plainstr
 rbound   ::= ("-" sp)? int
+# an integer whose bits have names: `bits Ctrl: UInt32 { on: Bool at 0, mode: Mode at 4..=5 }`
+bits     ::= "bits" sp1 ident sp ":" sp type sp "{" ws (bfield (isep bfield)* (ws ",")?)? ws "}"
+bfield   ::= dep sp1 bnamed | bnamed ad?
+bnamed   ::= ident sp ":" sp type sp1 "at" sp1 int (sp "..=" sp int)?
 interface ::= "interface" sp1 ident sp generics? sp "{" ws (imethod (isep imethod)* (ws ",")?)? ws "}"
 # a method with a body is a default: an implementation without the method gets it
 imethod  ::= "fn" sp1 ident sp "(" ws ("mut" sp1)? "self" (isep mparam)* (ws ",")? ws ")" (sp "->" sp type)? contract* (sp block | sp "\n" ws block)?
@@ -89,9 +93,21 @@ fkey     ::= "\"" (strchar | escape)+ "\"" | "`" [^`]+ "`"
 # an embedded struct: its type alone, starting with a capital (`User`, `auth.User`, `Box[Int]`)
 embed    ::= ("pub" sp1)? (ident ".")? upper (sp "[" ws typearg (isep typearg)* (ws ",")? ws "]")?
 enum     ::= "enum" sp1 ident sp bgenerics? sp "{" ws (variant (isep variant)* (isep "..")? (ws ",")? | ".." (ws ",")?)? ws "}"
-variant  ::= vnd? ident | ident vafd | vnum sp1 ident ad | dep sp1 ident vaf | dep sp1 vpay | vpay ad? | nd vone | vone afd | fnum sp1 vone ad | dep sp1 vone af
+variant  ::= vnd? ident | ident vafd | vnum sp1 ident ad | dep sp1 ident vaf | dep sp1 vpay | vpay ad? | nd vone | vone afd | fnum sp1 vone ad | dep sp1 vone af | valued
 vpay     ::= ident sp "(" ws type (isep type)* (ws ",")? ws ")"
 vone     ::= ident sp "(" ws type (ws ",")? ws ")"
+# a variant without a payload with `@value(n)`, its number in a `bits` type,
+# before or after its name, among the other two in any order
+valued   ::= ident vala | vnum sp1 ident valad | dep sp1 ident valaf | vnd2 ident val | value sp1 ident vafd? | valf ident ad? | vald ident vaf? | valfd ident
+vala     ::= val vafd? | vaf valad | ad valaf
+valad    ::= val ad? | ad val
+valaf    ::= val vaf? | vaf val
+val      ::= sp1 value
+vnd2     ::= vnum sp1 dep sp1 | dep sp1 vnum sp1
+valf     ::= value sp1 vnum sp1 | vnum sp1 value sp1
+vald     ::= value sp1 dep sp1 | dep sp1 value sp1
+valfd    ::= value sp1 vnd2 | vnum sp1 vald | dep sp1 valf
+value    ::= "@value(" ws int (ws ",")? ws ")"
 
 # ---------- attributes ----------
 # Only the ten the compiler knows: `@deprecated("msg")` before a
@@ -99,6 +115,7 @@ vone     ::= ident sp "(" ws type (ws ",")? ws ")"
 # `@key("k")` before a field, each with one plain one-line
 # string; `@field(n)` before a field or a variant with at most one value,
 # with one integer and, except on a variant without a value, a kind;
+# `@value(n)` before or after a variant without a payload;
 # `@encode` or `@decode`, without arguments, before a function that is not a
 # method; `@export`, without arguments, before such a function too;
 # `@const`, without arguments, before one that takes nothing;

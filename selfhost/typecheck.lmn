@@ -71,6 +71,8 @@ pub struct FnInfo {
     pub pure_if: List[Str],
     // the platforms it is for, "" for every one ("linux", "macos on arm64")
     pub platforms: Str,
+    // the compiler wrote it, as the `to_bits` of a `bits` type
+    pub made: Bool,
 }
 
 // A function and its signature.
@@ -885,7 +887,18 @@ fn fn_info(cx: env.Cx, st: env.State, f: Fn, pure_if: List[Str], libs: List[Str]
     FnInfo { name: f.decl.name, span: f.decl.span, caps: held.map(|h| h.0), via, callbacks, callbacks_via, shares, libs, pure_if, platforms: match f.decl.plat {
         Some((p, _)) if !ast.plat_is_any(p) => ast.plat_text(p),
         _ => "",
-    } }
+    }, made: f.decl.name.contains("$") || ast.is_beside(f.decl) && !f.decl.name.ends_with("::to_str") && bits_method(cx, f.decl.name).is_some() }
+}
+
+// `A::sub` as `A` and `sub`, when `A` is a `bits` type.
+fn bits_method(cx: env.Cx, name: Str) -> Option[(Str, Str)] {
+    let i = name.index_of("::")?
+    let t = name.slice(0, i)
+    let s = cx.structs.get(t)?
+    if s.bits.is_none() {
+        return None
+    }
+    Some((env.short(t), name.slice(i + 2, name.len())))
 }
 
 // 2d. `@derive` (SPEC 4): `eq`, `ord` and `hash` are promises about the
@@ -897,9 +910,12 @@ fn derives(cx: env.Cx, mut st: env.State, items: List[ast.Item], own: List[ast.I
     for i in items {
         match i {
             IStruct(s) if s.derive.is_some() && registered_struct(cx, s) => {
-                let parts = (cx.sfields.get(s.name) ?? []).map(|f| ("field `{f.0}`", f.1))
+                // a `bits` type compares and hashes as its integer
+                let parts = if s.bits.is_some() { [] } else { (cx.sfields.get(s.name) ?? []).map(|f| ("field `{f.0}`", f.1)) }
                 for d in ast.derived(s.derive) {
-                    if d.0 == "default" {
+                    if d.0 == "shape" && s.bits.is_some() {
+                        st.report(diag.error("E0132", d.1, "`@derive(shape)` on `{s.name}`: it is a `bits` type").note("a shape has no words for the bits of an integer yet"))
+                    } else if d.0 == "default" {
                         match deriving.lacking_fields(tables, s, [], d.1).find(|l| l.2 != deriving.Broken) {
                             Some((f, te, lack)) => {
                                 let note = match lack {
@@ -1231,6 +1247,120 @@ fn register_types(mut cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
     }
 }
 
+// E0166: what the fields of a `bits` type `s` cannot be. Each is a `Bool`
+// in one bit, an integer in bits that hold it, or an enum whose variants
+// are every number its bits can hold; none are outside the integer, and no
+// two share a bit.
+fn check_bits(cx: env.Cx, mut st: env.State, s: ast.StructDecl, b: ast.Bits, fs: List[(Str, types.Ty)]) {
+    let name = env.short(s.name)
+    if s.fields.is_empty() {
+        st.report(diag.error("E0166", s.span, "`{name}` names no bits").note("name at least one, as in `ready: Bool at 0`"))
+        return
+    }
+    let mut taken: List[(Str, ast.BitRange)] = []
+    for (f, at) in s.fields.zip(b.at) {
+        let mut ok = true
+        if at.hi < at.lo {
+            ok = false
+            st.report(diag.error("E0166", at.span, "`{f.name}` ends at bit {at.hi}, before bit {at.lo} where it starts").note("the lowest bit comes first, as in `at {at.hi}..={at.lo}`"))
+        } else if at.hi >= b.width {
+            ok = false
+            st.report(diag.error("E0166", at.span, "`{f.name}` is at bit {at.hi}, but a `UInt{b.width}` has bits 0 to {b.width - 1}"))
+        } else {
+            match taken.find(|o| o.1.lo <= at.hi && at.lo <= o.1.hi) {
+                Some(o) => {
+                    let bit = at.lo.max(o.1.lo)
+                    st.report(diag.error("E0166", at.span, "`{o.0}` and `{f.name}` both have bit {bit}").note("`{o.0}` is {ast.at_text(o.1)}; each bit is part of one field"))
+                },
+                None => {},
+            }
+            taken.push((f.name, at))
+        }
+        if ok {
+            match fs.find(|x| x.0 == f.name) {
+                Some((_, t)) => check_bit_field(cx, mut st, f, at, st.subst.repr(t)),
+                None => {},
+            }
+        }
+    }
+}
+
+// The type of a field of a `bits` type, in the bits `at`.
+fn check_bit_field(cx: env.Cx, mut st: env.State, f: ast.Field, at: ast.BitRange, t: types.Ty) {
+    let n = ast.bit_len(at)
+    let bad = |m: Str| diag.error("E0166", f.ty.span, m)
+    let many = "{n} bit{env.plural(n)}"
+    match t {
+        TErr => {},
+        TBool => if n != 1 {
+            st.report(bad("`{f.name}` is a `Bool`, which is one bit, but it has {many}").note("give it one bit, `at {at.lo}`, or make it a `UInt8`"))
+        },
+        TFixed(signed, w) => if n > w {
+            st.report(bad("`{f.name}` has {many}, more than a `{st.show(t)}` holds"))
+        } else if signed && n == 1 {
+            st.report(bad("`{f.name}` has 1 bit, which has no room for a sign").note("make it a `Bool` or a `UInt8`"))
+        },
+        TNamed(e, []) if cx.enums.contains(e) => check_bit_enum(cx, mut st, f, n, cx.enums[e]),
+        TInt => st.report(bad("a field of a `bits` type cannot be an `Int`, which has 64 bits").note("use `UInt8`, `UInt16`, `UInt32` or `UInt64`, or `Int8`, `Int16` or `Int32` for a number with a sign")),
+        _ => st.report(bad("a field of a `bits` type cannot be a `{st.show(t)}`").note("it is a `Bool`, a fixed-size integer such as `UInt8`, or an enum without payloads")),
+    }
+}
+
+// The enum `e` in a field of `n` bits: its numbers fit and differ, and
+// they are all the numbers there are, so that whatever the hardware or the
+// network sends is some variant.
+fn check_bit_enum(cx: env.Cx, mut st: env.State, f: ast.Field, n: Int, e: ast.EnumDecl) {
+    let name = env.short(e.name)
+    let bad = |m: Str| diag.error("E0166", f.ty.span, m)
+    if n > 8 {
+        st.report(bad("`{f.name}` has {n} bits, but an enum has at most 8").note("use a `UInt16`, and an enum made from its value"))
+        return
+    }
+    if !e.generics.is_empty() {
+        st.report(bad("a field of a `bits` type cannot be a `{name}`, which has type parameters"))
+        return
+    }
+    let top = (1 << n) - 1
+    let last = e.variants.len() - 1
+    let mut rest = false
+    let mut taken: Map[Int, Str] = map()
+    for (i, v) in e.variants.with_index() {
+        match v.payload {
+            [] => {
+                let k = ast.bit_value(v, i)
+                if k > top {
+                    st.report(bad("`{name}.{v.name}` is {k}, which does not fit in `{f.name}`, which has {n} bit{env.plural(n)}").note("its numbers are 0 to {top}; `@value(n)` after a variant gives it another number"))
+                    return
+                }
+                match taken.get(k) {
+                    Some(o) => {
+                        st.report(bad("`{name}.{o}` and `{name}.{v.name}` are both {k}").note("a variant's number is its `@value(n)`, or its place in the enum counted from 0"))
+                        return
+                    },
+                    None => {},
+                }
+                taken[k] = v.name
+            },
+            [ast.TyExpr { desc: TyName("UInt8", []), .. }] if i == last => {
+                rest = true
+            },
+            _ => {
+                let d = bad("`{name}.{v.name}` holds a value, so `{name}` cannot be a field of a `bits` type")
+                st.report(d.note("only the last variant may hold one, a `UInt8` with the number no other variant has, as in `Reserved(UInt8)`"))
+                return
+            },
+        }
+    }
+    let missing = (0..<top + 1).filter(|k| !taken.contains(k))
+    if !rest && !missing.is_empty() {
+        let shown = missing.take(4).map(|k| "{k}").join(", ") + if missing.len() > 4 { ", ..." } else { "" }
+        let d = bad("`{f.name}` has {n} bit{env.plural(n)}, which can hold {shown}, but `{name}` has no variant for {if missing.len() == 1 { "it" } else { "them" }}")
+        st.report(d.note("add a last variant that takes every other number, `Reserved(UInt8)`"))
+    } else if rest && missing.is_empty() {
+        st.report(bad("`{name}` has a variant for each number `{f.name}` can hold, so nothing is left for `{e.variants[last].name}`").note("take `{e.variants[last].name}` out, or give `{f.name}` more bits"))
+    }
+}
+
 // The units the program declares, in `cx.units`, each in terms of the one it
 // is counted in.
 fn declare_units(mut cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
@@ -1481,6 +1611,10 @@ fn fields_and_variants(mut cx: env.Cx, mut st: env.State, mut ds: Decls, items: 
                     }
                 }
                 check_field_numbers(cx, mut st, false, s.fields.map(|f| (f.name, f.span)), s.fields.filter(|f| f.num.is_some()).map(|f| (f.name, f.num.map(|n| n.0) ?? 0, f.num.map(|n| n.1) ?? f.span)), false, false)
+                match s.bits {
+                    Some(b) => check_bits(cx, mut st, s, b, fs),
+                    None => {},
+                }
                 cx.sfields[s.name] = fs
                 take_pending(mut st, mut ds, own_bounds(cx, s.name))
             },
@@ -1892,7 +2026,9 @@ fn signatures(mut cx: env.Cx, mut st: env.State, mut ds: Decls, items: List[ast.
                 cx.plats[d.name] = others + [mine]
             } else if !builtin_clash {
                 let d0 = diag.error("E0106", d.span, "function `{d.name}` is defined more than once")
-                st.report(if d.plat.is_some() || plat_decls.contains(d.name) { d0.note("one name can have a declaration per platform only when their `@os` and `@arch` do not overlap") } else { d0 })
+                let written = ast.is_beside(d) || sigs.any(|f| f.decl.name == d.name && ast.is_beside(f.decl))
+                let bits = if written { bits_method(cx, d.name) } else { None }
+                st.report(if let Some((t, m)) = bits { d0.note("`{t}` is a `bits` type, which comes with its own `{m}`") } else if d.plat.is_some() || plat_decls.contains(d.name) { d0.note("one name can have a declaration per platform only when their `@os` and `@arch` do not overlap") } else { d0 })
             }
         } else {
             cx.fns[d.name] = s

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "bits-reserved-number.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "A { m: Off, x: 0 }\n",
+  "stderr": "",
+  "exit": 0
+}

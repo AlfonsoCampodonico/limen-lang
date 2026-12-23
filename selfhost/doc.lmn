@@ -245,12 +245,13 @@ pub fn field_sig(text: Str, s: ast.StructDecl, f: ast.Field) -> Str {
     let num = attr_after(text, f.num.map(|n| n.1))
     let tag = attr_after(text, f.tags.map(|t| t.1))
     let dep = attr_after(text, f.deprecated.map(|d| d.1))
-    pub_kw(f.public) + f.name + ": " + slice(text, f.ty.span) + key + num + tag + dep
+    let at = ast.bits_of(s, f.name)
+    pub_kw(f.public && at.is_none()) + f.name + ": " + slice(text, f.ty.span) + (at.map(|r| " " + ast.at_text(r)) ?? "") + key + num + tag + dep
 }
 
 pub fn variant_sig(text: Str, v: ast.Variant) -> Str {
     let head = if v.payload.is_empty() { v.name } else { v.name + "(" + v.payload.map(|t| slice(text, t.span)).join(", ") + ")" }
-    head + attr_after(text, v.num.map(|n| n.1)) + attr_after(text, v.deprecated.map(|d| d.1))
+    head + attr_after(text, v.num.map(|n| n.1)) + attr_after(text, v.value.map(|n| n.1)) + attr_after(text, v.deprecated.map(|d| d.1))
 }
 
 // `rest`: the lines after the last, without a comma.
@@ -266,18 +267,27 @@ fn shown_fields(s: ast.StructDecl, all: Bool) -> List[ast.Field] {
     s.fields.filter(|f| all || f.public)
 }
 
-// A struct as declared; without `all`, a comment stands for its private
-// fields.
 // A declaration's name without the module that the loader puts before the
 // names of other modules' items: `bank.Account` is declared `Account`.
 fn declared(n: Str) -> Str {
     n.split(".").last() ?? n
 }
 
+// The word a struct is declared with.
+pub fn struct_word(s: ast.StructDecl) -> Str {
+    if s.bits.is_some() { "bits" } else { "struct" }
+}
+
+// A struct as declared; without `all`, a comment stands for its private
+// fields.
 pub fn struct_sig(text: Str, s: ast.StructDecl, all: Bool) -> Str {
     let fields = shown_fields(s, all)
     let rest = (if fields.len() < s.fields.len() { ["// private fields"] } else { [] }) + (if s.grows.is_some() { [".."] } else { [] })
-    block_sig(pub_kw(s.public) + "struct " + declared(s.name) + generics(text, s.generics, s.bounds), fields.map(|f| field_sig(text, s, f)), rest)
+    let head = declared(s.name) + match s.bits {
+        Some(b) => ": " + slice(text, b.base.span),
+        None => generics(text, s.generics, s.bounds),
+    }
+    block_sig(pub_kw(s.public) + struct_word(s) + " " + head, fields.map(|f| field_sig(text, s, f)), rest)
 }
 
 pub fn enum_sig(text: Str, e: ast.EnumDecl) -> Str {
@@ -334,7 +344,7 @@ pub fn of_file(all: Bool, name: Str, text: Str, f: ast.File) -> ModuleDoc {
                     continue
                 }
                 let fields = shown_fields(s, all).map(|fd| Member { name: fd.name, sig: field_sig(text, s, fd), doc: doc_above(text, bs, fd.span.lo) })
-                types.push(entry("struct", s.name, plat_line(s.plat) + attr_line(text, s.deprecated) + struct_sig(text, s, all), doc_above(text, bs, s.span.lo), fields))
+                types.push(entry(struct_word(s), s.name, plat_line(s.plat) + attr_line(text, s.deprecated) + struct_sig(text, s, all), doc_above(text, bs, s.span.lo), fields))
             },
             IEnum(e) => {
                 if !shown(e.public) {

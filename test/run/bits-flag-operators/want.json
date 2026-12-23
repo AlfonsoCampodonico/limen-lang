@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "bits-flag-operators.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0201",
+  "says": "is a flag set, which has `|`, `&`, `^` and `-`, when every field is a `Bool`"
+}

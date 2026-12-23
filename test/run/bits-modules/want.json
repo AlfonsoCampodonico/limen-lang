@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "bits-modules.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Dev { name: \"x\", ctrl: Mixed { all: -5, small: 15, wide: 0, one: 1 }, hs: [net.Header { kind: Reserved(2), urgent: true, length: 5 }, net.Header { kind: Data, urgent: true, length: 4095 }], by: {\"k\": net.Header { kind: Data, urgent: true, length: 3 }} }\nMixed { all: -5, small: 3, wide: 65535, one: 1 } 18446744052236812275 Data/4095 [5, 4095]\n40965\nnet.Perm { read: true, write: false, exec: true } 9223372036854775809 true net.Perm { read: true, write: false, exec: false }\nnet.Perm { read: true, write: true, exec: false } true [net.Perm { read: true, write: true, exec: false }, net.Perm { read: true, write: false, exec: true }]\n2 {net.Perm { read: true, write: false, exec: true }: 1, net.Perm { read: true, write: true, exec: false }: 2}\n[40965,12287]\nOk([net.Header { kind: Data, urgent: true, length: 5 }, net.Header { kind: Data, urgent: false, length: 1 }])\nErr(\"expected a whole number from 0 to 255, found 300\")\nWhole { v: 255 } Whole64 { v: 18446744073709551615 } 18446744073709551614\nFlags { a: false, b: false } false [Flags { a: true, b: false }, Flags { a: true, b: true }]\n[Whole { v: 5 }, Whole { v: 6 }]\n[Whole { v: 1 }, Whole { v: 2 }]\nhit\nc 2\n5 Reserved(2)\n4095 Data\ntrue\n",
+  "stderr": "",
+  "exit": 0
+}

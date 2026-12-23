@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "bits-basic.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "LineControl { send_break: false, parity: false, two_stop_bits: false, fifo: false, word: Five, level: 0, temp: 0, mode: Off, top: false }\nLineControl { send_break: false, parity: false, two_stop_bits: false, fifo: true, word: Eight, level: 5, temp: -3, mode: Reserved(7), top: true } 2147970544 Eight 5 -3 Reserved(7)\nLineControl { send_break: false, parity: false, two_stop_bits: false, fifo: true, word: Six, level: 5, temp: -3, mode: Slow, top: false } 159152 Slow false true\n16201 Some(LineControl { send_break: true, parity: false, two_stop_bits: true, fifo: false, word: Seven, level: 7, temp: 7, mode: Off, top: false })\nTcpFlags { fin: false, syn: true, rst: false, ack: true } 18 true false 16 2 19 false\nsynack false\nreserved 7\n",
+  "stderr": "",
+  "exit": 0
+}

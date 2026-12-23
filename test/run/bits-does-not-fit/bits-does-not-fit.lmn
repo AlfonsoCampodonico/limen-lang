@@ -1,0 +1,14 @@
+bits C: UInt8 {
+    small: UInt8 at 0..=3,
+    on: Bool at 4,
+}
+
+fn set(mut c: C, n: UInt8) {
+    c.on = true
+    c.small = n
+}
+
+fn main(root: Root) {
+    let mut c = C.from_bits(0)
+    set(mut c, 18)
+}

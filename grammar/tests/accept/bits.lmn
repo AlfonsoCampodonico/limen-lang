@@ -1,0 +1,59 @@
+enum WordLength { Five, Six, Seven, Eight }
+
+enum Mode { Off, Slow @value(2), Reserved(UInt8) }
+
+bits LineControl: UInt32 {
+    send_break: Bool at 0,
+    parity: Bool at 1,
+    two_stop_bits: Bool at 3,
+    fifo: Bool at 4,
+    word: WordLength at 5..=6,
+    level: UInt8 at 8..=10,
+    temp: Int8 at 11..=14,
+    mode: Mode at 16..=18 @deprecated("old"),
+    top: Bool at 31,
+}
+
+bits TcpFlags: UInt8 {
+    fin: Bool at 0,
+    syn: Bool at 1,
+    rst: Bool at 2,
+    ack: Bool at 4,
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let mut lc = LineControl.from_bits(0x80)
+    out.print("{lc}")
+    lc.fifo = true
+    lc.word = Eight
+    lc.level = 5
+    lc.temp = -3
+    lc.mode = Reserved(7)
+    lc.top = true
+    out.print("{lc} {lc.to_bits()} {lc.word} {lc.level} {lc.temp} {lc.mode}")
+    let b = { lc with word: Six, mode: Slow, top: false }
+    out.print("{b} {b.to_bits()} {b.mode} {b == lc} {b < lc}")
+    let c = LineControl { send_break: true, parity: false, two_stop_bits: true, fifo: false, word: Seven, level: 7, temp: 7, mode: Off, top: false }
+    out.print("{c.to_bits()} {Some(c)}")
+    let f = TcpFlags.syn | TcpFlags.ack
+    out.print("{f} {f.to_bits()} {f.contains(TcpFlags.syn)} {f.contains(TcpFlags.syn | TcpFlags.fin)} {(f - TcpFlags.syn).to_bits()} {(f & TcpFlags.syn).to_bits()} {(f ^ TcpFlags.fin).to_bits()} {f.is_empty()}")
+    match f {
+        TcpFlags { syn: true, ack: false, .. } => out.print("syn"),
+        TcpFlags { syn: true, ack: true, fin, .. } => out.print("synack {fin}"),
+        _ => out.print("other"),
+    }
+    match lc {
+        LineControl { word: Five | Six, .. } => out.print("short"),
+        LineControl { mode: Reserved(n), level: 5 | 6, .. } => out.print("reserved {n}"),
+        _ => out.print("other"),
+    }
+}
+enum E {
+    @value(3) A,
+    B @value(4) @field(2) @deprecated("x"),
+    @deprecated("y") @value(5) C
+    @field(9) D @value(6) @deprecated("z")
+    @value(7) @field(10) @deprecated("z") F,
+    F2 @value(0xff)
+}

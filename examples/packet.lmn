@@ -1,0 +1,74 @@
+// The header of a TCP packet, taken apart and answered: `bits` types name
+// the bits of an integer, so nothing here shifts or masks.
+//
+//     limen run examples/packet.lmn
+//     limen run examples/packet.lmn -- 5018
+use hex
+
+// The flags of a segment: every field is a `Bool`, so they are a set.
+bits Flags: UInt8 {
+    fin: Bool at 0,
+    syn: Bool at 1,
+    rst: Bool at 2,
+    psh: Bool at 3,
+    ack: Bool at 4,
+    urg: Bool at 5,
+}
+
+// Bytes 12 and 13 of the header: its length, bits set aside, the flags.
+bits Control: UInt16 {
+    flags: UInt8 at 0..=7,
+    // the header's length, in words of 4 bytes
+    words: UInt8 at 12..=15,
+}
+
+fn describe(f: Flags) -> Str {
+    match f {
+        Flags { rst: true, .. } => "refused or cut off",
+        Flags { syn: true, ack: true, .. } => "agrees to connect",
+        Flags { syn: true, .. } => "asks to connect",
+        Flags { fin: true, .. } => "has no more to send",
+        Flags { psh: true, .. } => "has data",
+        _ => "says what it got",
+    }
+}
+
+// What a listening socket answers to a segment with these flags.
+fn reply(f: Flags) -> Option[Flags] {
+    if f.rst {
+        None
+    } else if f.contains(Flags.syn) {
+        Some(Flags.syn | Flags.ack)
+    } else {
+        Some(Flags.ack)
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    for text in if root.args().is_empty() { ["5002", "5012", "5018", "8011", "5004"] } else { root.args() } {
+        let bytes = hex.decode(text) ?? bytes([])
+        if bytes.len() != 2 {
+            out.print("{text}: want two bytes in hex, as in 5002")
+            continue
+        }
+        let c = Control.from_bits(bytes[0].to_uint16() << 8 | bytes[1].to_uint16())
+        let f = Flags.from_bits(c.flags)
+        out.print("{text}: {c.words.to_int() * 4} bytes of header, {describe(f)}")
+        if let Some(r) = reply(f) {
+            let answer = { Control.from_bits(0) with words: 5, flags: r.to_bits() }
+            out.print("    answer {answer.to_bits():04x}")
+        }
+    }
+}
+
+test "a syn is answered with syn and ack" {
+    assert_eq(reply(Flags.syn), Some(Flags.syn | Flags.ack))
+    assert_eq(reply(Flags.rst | Flags.ack), None)
+}
+
+test "assigning a field keeps the bits without a name" {
+    let mut c = Control.from_bits(0x5e02)
+    c.flags = 0x10
+    assert_eq(c.to_bits(), 0x5e10)
+}

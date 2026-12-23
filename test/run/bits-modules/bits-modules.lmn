@@ -1,0 +1,91 @@
+// `bits` types of another module, in lists, maps and structs, as json, as map
+// keys, through an interface and with derives.
+use json
+use net
+
+type Short = UInt8
+
+bits Mixed: UInt64 {
+    all: Int32 at 32..=63,
+    small: Short at 0..=3,
+    wide: UInt16 at 4..=19,
+    one: UInt8 at 20,
+}
+
+bits Whole: UInt8 {
+    v: UInt8 at 0..=7,
+}
+
+bits Whole64: UInt64 {
+    v: UInt64 at 0..=63,
+}
+
+@derive(eq, ord, hash, show, default)
+bits Flags: UInt8 {
+    a: Bool at 0,
+    b: Bool at 7,
+}
+
+struct Dev {
+    name: Str,
+    ctrl: Mixed,
+    hs: List[net.Header],
+    by: Map[Str, net.Header],
+}
+
+interface HasBits {
+    fn to_bits(self) -> UInt16
+}
+
+fn show_bits[T: HasBits](x: T) -> Str { "{x.to_bits()}" }
+
+fn setup(mut m: Mixed, n: UInt8) {
+    m.small = n
+    m.wide = 65535
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let mut d = Dev { name: "x", ctrl: Mixed.from_bits(0), hs: [net.Header.from_bits(0x2005), net.urgent_data(9)], by: map([("k", net.Header.from_bits(3))]) }
+    d.ctrl.all = -5
+    d.ctrl.small = 15
+    d.ctrl.one = 1
+    d.hs[1].length = 4095
+    d.hs[0].kind = Reserved(2)
+    d.by["k"].urgent = true
+    out.print("{d}")
+    setup(mut d.ctrl, 3)
+    out.print("{d.ctrl} {d.ctrl.to_bits()} {d.hs[1].describe()} {d.hs.map(|h| h.length)}")
+    out.print(show_bits(d.hs[0]))
+    let p = net.Perm.read | net.Perm.exec
+    out.print("{p} {p.to_bits()} {p.exec} {p - net.Perm.exec}")
+    let mut q = p
+    q.exec = false
+    q.write = true
+    out.print("{q} {q < p} {[p, q].sort()}")
+    let counts = map([(p, 1), (q, 2)])
+    out.print("{counts[q]} {counts}")
+    let text = json.encode(d.hs)
+    out.print(text)
+    let back: Result[List[net.Header], Str] = json.decode("[8197, 1]")
+    out.print("{back}")
+    let bad: Result[Whole, Str] = json.decode("300")
+    out.print("{bad}")
+    let mut w = Whole.from_bits(200)
+    w.v = 255
+    out.print("{w} {Whole64.from_bits((~0).to_uint64())} {Whole64.from_bits((~1).to_uint64()).v}")
+    let f: Flags = default()
+    out.print("{f} {f == Flags.from_bits(0x10)} {[1, 129].map(|n| Flags.from_bits(n.to_uint8()))}")
+    let xs = [5, 6].map(|n| Whole.from_bits(n.to_uint8()))
+    out.print("{xs}")
+    let fs: List[UInt8] = [1, 2]
+    out.print("{fs.map(Whole.from_bits)}")
+    match Some(d.hs[1]) {
+        Some(net.Header { urgent: true, length: 4095, kind: Data }) => out.print("hit"),
+        _ => out.print("miss"),
+    }
+    if let net.Header { kind: Reserved(n), .. } = d.hs[0] { out.print("c {n}") }
+    for net.Header { length, kind, .. } in d.hs { out.print("{length} {kind}") }
+    let net.Header { urgent, .. } = d.hs[0]
+    out.print("{urgent}")
+}

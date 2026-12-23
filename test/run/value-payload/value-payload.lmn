@@ -1,0 +1,2 @@
+enum E { A(Int) @value(1) }
+fn main(root: Root) {}

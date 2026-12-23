@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "bits-as-mut.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0209",
+  "says": "change a copy and store it"
+}

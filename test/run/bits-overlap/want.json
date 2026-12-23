@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "bits-overlap.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0166",
+  "says": "`c` and `d` both have bit 2"
+}

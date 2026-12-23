@@ -1,0 +1,16 @@
+// Bits by name.
+
+// How a port behaves.
+pub enum Mode { Off, @value(3) On, Rest(UInt8) }
+
+// The control register.
+pub bits  Ctrl :UInt32{
+    // on or not
+    ready:Bool at  0 , mode : Mode at 4 ..= 5
+    level: UInt8 at 8..=10 @deprecated("use mode") // three bits
+}
+@derive(show) pub bits Perm: UInt8 { read: Bool at 0, write: Bool at 1, }
+
+pub fn on(c: Ctrl) -> Ctrl { { c with ready: true } }
+
+fn main(root: Root) { root.stdout.print("{on(Ctrl.from_bits(0)).to_bits()} {Perm.read | Perm.write}") }

@@ -1,0 +1,8 @@
+bits C: UInt8 {
+    n: UInt8 at 0..=2,
+}
+
+fn main(root: Root) {
+    let mut c = C.from_bits(0)
+    c.n = 8
+}

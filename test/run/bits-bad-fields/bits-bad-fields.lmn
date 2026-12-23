@@ -1,0 +1,73 @@
+struct P {
+    x: Int,
+}
+
+enum Two {
+    A,
+    B,
+}
+
+enum Three {
+    A,
+    B,
+    C,
+}
+
+enum Big {
+    A,
+    B @value(9),
+}
+
+enum Same {
+    A @value(1),
+    B,
+}
+
+enum Holds {
+    A(Int),
+    B,
+}
+
+enum Full {
+    A,
+    B,
+    Rest(UInt8),
+}
+
+enum Gen[T] {
+    A,
+    B(T),
+}
+
+bits Empty: UInt8 {}
+
+bits Bad: UInt32 {
+    flag: Bool at 0..=1,
+    int: Int at 2..=3,
+    s: Str at 4,
+    p: P at 5,
+    small: UInt8 at 6..=15,
+    sign: Int8 at 16,
+    three: Three at 17..=18,
+    big: Big at 19..=20,
+    same: Same at 21,
+    holds: Holds at 22,
+    full: Full at 23,
+    gen: Gen[Int] at 24,
+}
+
+bits Range: UInt8 {
+    a: Bool at 8,
+    b: UInt8 at 5..=4,
+    c: UInt8 at 0..=2,
+    d: Bool at 2,
+    d: Bool at 6,
+}
+
+type Port = Int where 1..=5
+
+bits R: UInt8 {
+    p: Port at 0..=2,
+}
+
+fn main(root: Root) {}

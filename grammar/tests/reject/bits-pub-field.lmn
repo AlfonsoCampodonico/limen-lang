@@ -1,0 +1,1 @@
+bits A: UInt8 { pub a: Bool at 0 }

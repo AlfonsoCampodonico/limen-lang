@@ -1,0 +1,7 @@
+{
+  "kind": "panics",
+  "file": "bits-does-not-fit.lmn",
+  "grants": [],
+  "args": [],
+  "stderr_prefix": "panic: 18 does not fit in small, which has 4 bits\n"
+}

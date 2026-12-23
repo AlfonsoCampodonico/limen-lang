@@ -86,6 +86,9 @@ pub enum PatDesc {
     PStruct(Str, Span, List[FieldPat], Bool),
     // `p as name`: matches p, and binds the whole value to name too
     PAs(Pat, Str, Span),
+    // written only by lowering, for a pattern of a `bits` type: for each
+    // (mask, values), the bits of the value under the mask are one of these
+    PMask(List[(Int, List[Int])]),
 }
 
 // A field of a struct pattern: `x: pattern`, or `x` alone for `x: x` (a
@@ -485,9 +488,85 @@ pub struct StructDecl {
     // `@derive(eq, show)`: each name with where it is written, and the
     // attribute's span (SPEC 4)
     pub derive: Option[(List[(Str, Span)], Span)],
+    // `bits Ctrl: UInt32 { on: Bool at 0 }`: an integer whose bits have names
+    pub bits: Option[Bits],
     // std's `secret.Secret`, which shows as `***` wherever a value prints
     // (rename.lmn sets it: no other struct can have it)
     pub hides: Bool,
+}
+
+// What a `bits` type adds to a struct: the integer it is, and which of its
+// bits each field is, in the order of the fields.
+pub struct Bits {
+    // UInt8, UInt16, UInt32 or UInt64 as written, and how many bits it has
+    pub base: TyExpr,
+    pub width: Int,
+    pub at: List[BitRange],
+}
+
+// `at 4` or `at 5..=6`: the lowest and highest bit, bit 0 the lowest of the
+// integer, and where it is written.
+pub struct BitRange {
+    pub lo: Int,
+    pub hi: Int,
+    pub span: Span,
+}
+
+// How many bits `r` is.
+pub fn bit_len(r: BitRange) -> Int {
+    r.hi - r.lo + 1
+}
+
+// Which bits field `f` of `s` is, for a `bits` type.
+pub fn bits_of(s: StructDecl, f: Str) -> Option[BitRange] {
+    match s.bits {
+        Some(b) => s.fields.zip(b.at).find(|p| p.0.name == f).map(|p| p.1),
+        None => None,
+    }
+}
+
+// The bits field `f`, one of the declaration's own, is at. Unlike by name,
+// this tells two fields of one name apart, for the formatter.
+pub fn place_of(s: StructDecl, f: Field) -> Option[BitRange] {
+    match s.bits {
+        Some(b) => s.fields.zip(b.at).find(|p| p.0.span == f.span).map(|p| p.1),
+        None => None,
+    }
+}
+
+// Whether `s` is a flag set as it is written: a `bits` type whose fields
+// are all `Bool`.
+pub fn is_flags(s: StructDecl) -> Bool {
+    s.bits.is_some() && !s.fields.is_empty() && s.fields.all(|f| match f.ty.desc {
+        TyName("Bool", []) => true,
+        _ => false,
+    })
+}
+
+// `at 4`, `at 5..=6`, as written after a field's type.
+pub fn at_text(r: BitRange) -> Str {
+    if r.lo == r.hi { "at {r.lo}" } else { "at {r.lo}..={r.hi}" }
+}
+
+// The number `v`, the `i`th of its enum, is written as in a `bits` type:
+// its `@value(n)`, or its index.
+pub fn bit_value(v: Variant, i: Int) -> Int {
+    match v.value {
+        Some((n, _)) => n,
+        None => i,
+    }
+}
+
+// The numbers a field of `len` bits may hold that are variant `v`, the
+// `i`th of enum `e`: its own, or, for a last variant that carries the
+// number, `Reserved(UInt8)`, all that no other variant has.
+pub fn bit_values(e: EnumDecl, v: Variant, i: Int, len: Int) -> List[Int] {
+    if v.payload.is_empty() {
+        [bit_value(v, i)]
+    } else {
+        let taken = e.variants.with_index().filter(|p| p.1.payload.is_empty()).map(|p| bit_value(p.1, p.0))
+        (0..<(1 << len)).filter(|n| !taken.contains(n))
+    }
 }
 
 // A C struct: its library, and its field types as written.
@@ -508,6 +587,9 @@ pub struct Variant {
     pub num: Option[(Int, Span)],
     pub kind: Option[Str],
     pub deprecated: Option[(Str, Span)],
+    // `@value(n)`: the variant's number in a field of a `bits` type, and
+    // the attribute's span; without it the number is the variant's index
+    pub value: Option[(Int, Span)],
 }
 
 pub struct EnumDecl {
@@ -948,7 +1030,7 @@ fn add_names(p: Pat, mut out: List[(Str, Span)]) {
             add_name(n, span, mut out)
         },
         PRest(Some(n)) => add_name(n, { p.span with lo: p.span.hi - n.len() }, mut out),
-        PRest(None) | PWild | PInt(_) | PStr(_) | PBool(_) => {},
+        PRest(None) | PWild | PInt(_) | PStr(_) | PBool(_) | PMask(_) => {},
     }
 }
 
@@ -961,6 +1043,18 @@ fn add_name(n: Str, span: Span, mut out: List[(Str, Span)]) {
 // Interface [i]'s default body for method [m], if it has one.
 pub fn default_body(i: IfaceDecl, m: Str) -> Option[Block] {
     i.bodies.find(|b| b.0 == m).map(|b| b.1)
+}
+
+// Whether `d` is written by the loader for a type, like `to_bits` for a
+// `bits` type: its body is where its name is.
+pub fn by_compiler(d: FnDecl) -> Bool {
+    d.name.contains("$") || is_beside(d)
+}
+
+// Whether `d` is written by the loader or `@derive` for a type, at a place
+// where the source says something else.
+pub fn is_beside(d: FnDecl) -> Bool {
+    d.test.is_none() && d.foreign.is_none() && d.body.span == d.span
 }
 
 // Does this test run on virtual time? A `virtual Fs` alone does not ask for it.
