@@ -1,0 +1,239 @@
+// What `limen repl` can reach outside itself (selfhost/repl.lmn): the
+// capabilities its `--grant` flags give, behind the ones the evaluator's
+// programs name. A program's `Fs` is an eval_value.VCap, a name the
+// evaluator keeps a Host for (selfhost/eval.lmn, `hosts`), and a method
+// called on it runs here on the real one, narrowed to what was granted, so
+// its checks, results and messages are the runtime's.
+//
+// `limen` is built without OpenSSL, so there is no TLS here: what needs it
+// says so. `Listen`, `Udp`, `Foreign`, `Signals` and `Ui` have no Host, and
+// using one ends the entry (eval.lmn).
+use clocks
+use eval_value
+
+pub enum Host {
+    HFs(Fs),
+    // no fs grant: every operation is refused, as natively
+    HNoFs,
+    // the variables granted, or `*`
+    HEnv(Env, List[Str]),
+    // one Net or Exec for each grant: an operation is refused when each of
+    // them refuses it
+    HNet(List[Net]),
+    HExec(List[Exec]),
+    HConn(Conn),
+}
+
+// What a method gave: a value, or a new capability, by itself or in `Ok`.
+pub enum Answer {
+    Gives(eval_value.Value),
+    Makes(Host),
+    MakesOk(Host),
+    // it is not one of those here; why, for the message
+    Lacks(Str),
+}
+
+fn failure(e: IoError) -> eval_value.Value {
+    let inner: eval_value.Value = match e {
+        Denied(m) => VTag(0, [VText(m)]),
+        Failed(m) => VTag(1, [VText(m)]),
+    }
+    VTag(1, [inner])
+}
+
+fn told[T](r: Result[T, IoError], f: fn(T) -> eval_value.Value) -> Answer {
+    Gives(match r {
+        Ok(x) => VTag(0, [f(x)]),
+        Err(e) => failure(e),
+    })
+}
+
+fn done(r: Result[(), IoError]) -> Answer {
+    told(r, |_| VUnit)
+}
+
+fn text(r: Result[Str, IoError]) -> Answer {
+    told(r, |s| VText(s))
+}
+
+fn no_tls() -> Answer {
+    Lacks("TLS: `limen run` has it")
+}
+
+// What the first of `xs` that does not refuse gives.
+fn first[C, T](xs: List[C], f: fn(C) -> Result[T, IoError]) -> Result[T, IoError] {
+    let mut last: Result[T, IoError] = Err(Denied("not granted"))
+    for x in xs {
+        last = f(x)
+        match last {
+            Err(Denied(_)) => {},
+            _ => {
+                return last
+            },
+        }
+    }
+    last
+}
+
+// Method `name` of the capability `h` stands for, `a` its arguments after
+// the receiver.
+pub fn call(h: Host, name: Str, a: List[eval_value.Value], clock: Clock) -> Answer {
+    let s = |i: Int| eval_value.str_of(a[i])
+    let n = |i: Int| eval_value.int_of(a[i])
+    match h {
+        HFs(fs) => match name {
+            "cap_read" => text(fs.read(s(0))),
+            "cap_read_at" => told(fs.read_at(s(0), n(1), n(2)), |b| VBytes(b)),
+            "cap_write" => done(fs.write(s(0), s(1))),
+            "cap_append" => done(fs.append(s(0), s(1))),
+            "cap_list" => told(fs.list(s(0)), |xs| eval_value.strs(xs)),
+            "cap_remove" => done(fs.remove(s(0))),
+            "cap_make_dir" => done(fs.make_dir(s(0))),
+            "cap_is_dir" => Gives(VBool(fs.is_dir(s(0)))),
+            "cap_exists" => Gives(VBool(fs.exists(s(0)))),
+            "cap_full_path" => text(fs.full_path(s(0))),
+            "cap_is_read_only" => Gives(VBool(fs.is_read_only())),
+            "cap_under" => Makes(HFs(fs.under(s(0)))),
+            "cap_read_only" => Makes(HFs(fs.read_only())),
+            "cap_rename" => done(fs.rename(s(0), s(1))),
+            "cap_copy" => done(fs.copy(s(0), s(1))),
+            "cap_touch" => done(fs.touch(s(0))),
+            "cap_set_executable" => done(fs.set_executable(s(0), eval_value.bool_of(a[1]))),
+            "cap_read_link" => text(fs.read_link(s(0))),
+            // FileInfo's fields, in order
+            "cap_info" => told(fs.info(s(0)), |i| VRec([VInt(i.size), VInt(clocks.modified_ms(i)), VBool(i.is_file), VBool(i.is_dir)])),
+            _ => Lacks("`Fs.{method(name)}`"),
+        },
+        HNoFs => match name {
+            "cap_is_dir" | "cap_exists" => Gives(VBool(false)),
+            "cap_is_read_only" => Gives(VBool(true)),
+            "cap_under" | "cap_read_only" => Makes(HNoFs),
+            "cap_revocable" => Lacks("`Fs.revocable`"),
+            _ => Gives(failure(Denied("fs: no directory is granted (start the REPL with --grant fs=DIR)"))),
+        },
+        HEnv(env, names) => match name {
+            "cap_get" => {
+                let v = s(0)
+                Gives(eval_value.opt(if names.contains("*") || names.contains(v) { env.get(v).map(|x| VText(x)) } else { None }))
+            },
+            _ => Lacks("`Env.{method(name)}`"),
+        },
+        HNet(nets) => match name {
+            "cap_only" => {
+                let host = s(0)
+                Makes(HNet(nets.map(|x| x.only(host))))
+            },
+            "cap_connect" => {
+                let addr = s(0)
+                match first(nets, |x| x.connect(addr)) {
+                    Ok(c) => MakesOk(HConn(c)),
+                    Err(e) => Gives(failure(e)),
+                }
+            },
+            "cap_get" => {
+                let url = s(0)
+                if url.starts_with("https://") { no_tls() } else { http_get(nets, url) }
+            },
+            "cap_connect_tls" | "cap_trusting" | "cap_presenting" | "cap_offering" => no_tls(),
+            _ => Lacks("`Net.{method(name)}`"),
+        },
+        HExec(execs) => match name {
+            "cap_only" => {
+                let program = s(0)
+                Makes(HExec(execs.map(|x| x.only(program))))
+            },
+            "cap_only_args" => {
+                let program = s(0)
+                let prefixes = eval_value.list_of(a[1]).map(eval_value.str_of)
+                Makes(HExec(execs.map(|x| x.only_args(program, prefixes))))
+            },
+            "cap_run" => {
+                let program = s(0)
+                let args = eval_value.list_of(a[1]).map(eval_value.str_of)
+                told(first(execs, |x| x.run(program, args)), |r| VRec([VInt(r.code), VText(r.stdout), VText(r.stderr)]))
+            },
+            _ => Lacks("`Exec.{method(name)}`"),
+        },
+        HConn(c) => match name {
+            "cap_read" => text(c.read()),
+            "cap_write" => done(c.write(s(0))),
+            "cap_read_within" => text(clocks.read_within(c, clock, n(1))),
+            "cap_write_within" => done(clocks.write_within(c, clock, n(1), s(2))),
+            "cap_protocol" => Gives(VText(c.protocol())),
+            "cap_close" => {
+                c.close()
+                Gives(VUnit)
+            },
+            "cap_start_tls" => no_tls(),
+            _ => Lacks("`Conn.{method(name)}`"),
+        },
+    }
+}
+
+fn method(prim: Str) -> Str {
+    prim.slice(4, prim.len())
+}
+
+// `net.get(url)` for an http:// URL. The runtime's own is not used, since a
+// program with it is linked with OpenSSL. It asks with HTTP/1.0, so the
+// answer ends where the connection does and is not chunked.
+fn http_get(nets: List[Net], url: Str) -> Answer {
+    if !url.starts_with("http://") {
+        return Gives(failure(Failed("net: `{url}` is not an http or https URL")))
+    }
+    let rest = url.slice(7, url.len())
+    let (host, path) = match rest.index_of("/") {
+        Some(i) => (rest.slice(0, i), rest.slice(i, rest.len())),
+        None => (rest, "/"),
+    }
+    let bare = !match host.last_index_of(":") {
+        Some(i) => host.slice(i + 1, host.len()).parse_int().is_some(),
+        None => false,
+    }
+    let addr = if bare { host + ":80" } else { host }
+    if [host, path].any(|p| p.bytes().any(|b| b <= 32 || b == 127)) {
+        return Gives(failure(Failed("net: `{url}` has a space or a control character in it")))
+    }
+    let asked = first(nets, |x| {
+        let c = x.connect(addr)?
+        let _ = c.write("GET {path} HTTP/1.0\r\nHost: {host}\r\nUser-Agent: limen\r\nAccept: */*\r\nConnection: close\r\n\r\n")?
+        let mut got: List[Str] = []
+        let mut more = true
+        while more {
+            let part = c.read()?
+            more = part != ""
+            got.push(part)
+        }
+        c.close()
+        Ok(got.join(""))
+    })
+    match asked {
+        Ok(all) => match answer(all) {
+            Some(v) => Gives(VTag(0, [v])),
+            None => Gives(failure(Failed("net: {host} did not answer with HTTP"))),
+        },
+        Err(e) => Gives(failure(e)),
+    }
+}
+
+// An HttpResponse: the status, the headers by their lowercased names, and
+// the body.
+fn answer(all: Str) -> Option[eval_value.Value] {
+    let end = all.index_of("\r\n\r\n")?
+    let lines = all.slice(0, end).split("\r\n")
+    if !lines[0].starts_with("HTTP/") {
+        return None
+    }
+    let status = lines[0].split(" ").get(1)?.parse_int()?
+    let mut headers: Map[Str, (eval_value.Value, eval_value.Value)] = map()
+    for l in lines.skip(1) {
+        match l.index_of(":") {
+            Some(i) => {
+                let k: eval_value.Value = VText(l.slice(0, i).trim().to_lower())
+                headers[eval_value.key(k)] = (k, VText(l.slice(i + 1, l.len()).trim()))
+            },
+            None => {},
+        }
+    }
+    Some(VRec([VInt(status), VMap(headers), VText(all.slice(end + 4, all.len()))]))
+}

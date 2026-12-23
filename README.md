@@ -28,6 +28,20 @@ through C and needs a C compiler.
 Or skip installing and use the [playground](https://book.limen-lang.org/play),
 which runs the compiler in your browser.
 
+`limen repl` runs code as you type it. It has the files, variables, programs
+and hosts you grant it, and nothing else:
+
+```console
+$ limen repl --grant fs=.
+> let text = root.fs.read("notes/today.txt")?
+text: Str = "water the plants"
+> let words = text.split(" ")
+words: List[Str] = ["water", "the", "plants"]
+> fn long(w: Str) -> Bool { w.len() > 3 }
+> words.filter(long)
+it: List[Str] = ["water", "plants"]
+```
+
 ## How it works
 
 A program starts with one value, `root`, holding everything it was granted,

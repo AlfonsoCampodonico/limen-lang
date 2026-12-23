@@ -1,0 +1,2 @@
+root.env.get("REPL_TEST")
+root.listen.on("127.0.0.1:0")

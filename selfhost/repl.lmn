@@ -1,0 +1,790 @@
+// `limen repl`: type Limen, see what it gives.
+//
+// Each entry is made into a function of a program of its own, which is
+// loaded and checked as any program is and run by the evaluator
+// (selfhost/eval.lmn), which keeps the values between entries. Nothing is
+// run twice: the function takes the variables of the entries before as its
+// parameters, by their types as the checker knows them (`written`), and
+// ends by handing the evaluator the ones it leaves (`keep`):
+//
+//     use json                                       the declarations so far,
+//     fn double(n: Int) -> Int { n * 2 }             the last of each name
+//     fn repl_entry__(root: Root, repl_in_n: Int, repl_in_xs: List[Int]) -> Result[(), dyn Error] {
+//     let n = repl_in_n
+//     let mut xs = repl_in_xs
+//     xs.push(double(n))                             the entry, as typed
+//     let it =
+//     xs.len()                                       its last expression
+//     keep(xs)
+//     keep(it)
+//     keep("repl end")
+//     Ok(())
+//     }
+//
+// An entry that is wrong, panics or returns an error never gets to its
+// `keep`s, so it leaves every variable as it was. `Region`s say which bytes
+// of that text are whose, so that a diagnostic or a panic names the entry
+// and its line, `repl[3]:1:5`.
+use ast
+use diag
+use embeds
+use env
+use eval
+use eval_host
+use eval_value
+use lexer
+use lineedit
+use loader
+use lower
+use own
+use parser
+use pure
+use release
+use rename
+use typecheck
+use types
+
+// The program of an entry, checked: what limen.lmn's `Front` has of it.
+pub struct Checked {
+    pub loaded: loader.Program,
+    pub checked: Option[typecheck.Checked],
+    pub files: List[diag.Source],
+    pub errors: List[diag.Diag],
+}
+
+pub struct Setup {
+    pub out: Stdout,
+    pub err: Stderr,
+    pub io: eval_value.Io,
+    // the capabilities granted, by the names of root's fields
+    pub hosts: Map[Str, eval_host.Host],
+    // a program's text loaded and checked, once the function has changed
+    // what was loaded
+    pub check: fn(Str, loader.Cache, fn(loader.Program) -> loader.Program) -> Checked,
+    // the terminal's editor; None when the input is not a terminal
+    pub term: Option[lineedit.Terminal],
+}
+
+// A variable: its type as the checker has it, and the session's own types
+// it is made of, whose redefinition ends it.
+struct Var {
+    name: Str,
+    mutable: Bool,
+    ty: types.Ty,
+    // its type and value as they are shown, and whether the value is worth
+    // showing: a function or a capability is only its type
+    type_text: Str,
+    low: types.Ty,
+    of: List[Str],
+    value: eval_value.Value,
+}
+
+// A declaration the session has: which entry made it, where it is in that
+// entry's text, and the names it declares (`fn:NAME`, `type:NAME`,
+// `use:NAME`).
+struct Decl {
+    entry: Int,
+    lo: Int,
+    hi: Int,
+    names: List[Str],
+}
+
+// Bytes `lo` up to `hi` of a program's text are entry `entry`'s, from its
+// byte `at` on.
+struct Region {
+    lo: Int,
+    hi: Int,
+    entry: Int,
+    at: Int,
+}
+
+struct State {
+    // the entries' texts; entry N is number N - 1
+    texts: List[Str],
+    decls: List[Decl],
+    vars: List[Var],
+    session: Option[eval.Session],
+    cache: loader.Cache,
+}
+
+fn entry_name() -> Str {
+    "repl_entry__"
+}
+
+// What the entry's function keeps last, to show that it got there: an entry
+// can `return` before.
+fn end_mark() -> Str {
+    "repl end"
+}
+
+fn in_name(v: Var) -> Str {
+    "repl_in_" + v.name
+}
+
+// ---------- reading entries ----------
+
+// Whether `text` goes on on the next line: a bracket or a string is open,
+// it ends with an operator, or the parser ran out of text.
+fn unfinished(text: Str, toks: Result[List[lexer.Token], lexer.LexError]) -> Bool {
+    match toks {
+        Err(e) => e.code == "E0002" && !e.message.starts_with("unterminated string"),
+        Ok(toks) => {
+            let mut open = 0
+            for t in toks {
+                match t.kind {
+                    Symbol("(" | "[" | "\{") => {
+                        open = open + 1
+                    },
+                    Symbol(")" | "]" | "\}") => {
+                        open = open - 1
+                    },
+                    _ => {},
+                }
+            }
+            if open != 0 {
+                return open > 0
+            }
+            // the parser's own word for it, but only where it stopped at
+            // the end
+            let end = text.trim().len() + (text.index_of(text.trim()) ?? 0)
+            match parsed(text) {
+                Err(e) => e.span.lo >= end,
+                Ok(_) => false,
+            }
+        },
+    }
+}
+
+fn blank(text: Str) -> Bool {
+    match lexer.lex(text) {
+        Ok(toks) => toks.all(|t| t.kind == End),
+        Err(_) => false,
+    }
+}
+
+// What an entry is: declarations, or statements.
+enum Entry {
+    Items(List[parser.Piece]),
+    Body(ast.Block),
+}
+
+fn parsed(text: Str) -> Result[Entry, parser.ParseError] {
+    if declares(text) {
+        Ok(Items(parser.pieces(text)?))
+    } else {
+        // `lo` of a span is where it is in `text`
+        Ok(Body(parser.parse_example(text, -2, "\{\n" + text + "\n}", 0)?))
+    }
+}
+
+// Whether the entry starts as a declaration does.
+fn declares(text: Str) -> Bool {
+    let toks = lexer.lex(text) ?? []
+    match toks.map(|t| t.kind) {
+        [Keyword("fn" | "struct" | "enum" | "interface" | "use" | "pub"), ..] | [Symbol("@"), ..] => true,
+        [Ident("type" | "bits" | "unit"), Ident(_), ..] => true,
+        [Ident("foreign" | "test" | "bench" | "fuzz"), StrLit(_), ..] => true,
+        _ => false,
+    }
+}
+
+// ---------- the session ----------
+
+pub fn serve(s: Setup) -> Int {
+    let mut st = State { texts: [], decls: [], vars: [], session: None, cache: loader.no_cache() }
+    let mut history: List[Str] = []
+    if s.term.is_some() {
+        s.out.print("Limen {release.version()}. Type code to run it, :help for help, :quit to leave.")
+    }
+    let mut failed = false
+    let mut text = ""
+    while true {
+        let line = match s.term {
+            Some(t) => t.read(s.io.input, s.out, if text == "" { "> " } else { ". " }, mut history),
+            None => match s.io.input.read_line() {
+                Some(l) => Typed(l),
+                None => Closed,
+            },
+        }
+        let line = match line {
+            Typed(l) => l,
+            Dropped => {
+                text = ""
+                continue
+            },
+            Closed => {
+                if text != "" && s.term.is_none() {
+                    failed = !run(mut st, s, text) || failed
+                }
+                break
+            },
+        }
+        if text == "" && line.trim().starts_with(":") {
+            let words = line.trim()
+            if words == ":quit" || words == ":q" || words == ":exit" {
+                break
+            }
+            command(mut st, s, words)
+            continue
+        }
+        // an empty line ends an entry that could go on, unless something is
+        // still open in it
+        let whole = text + line + "\n"
+        if blank(whole) {
+            text = ""
+            continue
+        }
+        let toks = lexer.lex(whole)
+        if unfinished(whole, toks) && (line.trim() != "" || is_open(toks)) {
+            text = whole
+            continue
+        }
+        text = ""
+        failed = !run(mut st, s, whole) || failed
+    }
+    // a script fed to it says whether all of it ran
+    if s.term.is_none() && failed { 1 } else { 0 }
+}
+
+// Whether a bracket or a string is still open, which an empty line does
+// not close.
+fn is_open(toks: Result[List[lexer.Token], lexer.LexError]) -> Bool {
+    match toks {
+        Err(_) => true,
+        Ok(ts) => ts.fold(0, |n, t| match t.kind {
+            Symbol("(" | "[" | "\{") => n + 1,
+            Symbol(")" | "]" | "\}") => n - 1,
+            _ => n,
+        }) > 0,
+    }
+}
+
+fn command(mut st: State, s: Setup, line: Str) {
+    let (name, rest) = match line.index_of(" ") {
+        Some(i) => (line.slice(0, i), line.slice(i + 1, line.len()).trim()),
+        None => (line, ""),
+    }
+    match name {
+        ":help" | ":h" => s.out.write(help()),
+        ":vars" => {
+            for v in st.vars {
+                s.out.print(said(st, v))
+            }
+        },
+        ":type" | ":t" => if rest == "" {
+            s.err.print(":type needs an expression: `:type 1 + 2`")
+        } else {
+            type_of(mut st, s, rest)
+        },
+        ":reset" => {
+            st = State { texts: st.texts, decls: [], vars: [], session: None, cache: st.cache }
+        },
+        _ => s.err.print("unknown command {name}; :help lists them"),
+    }
+}
+
+fn help() -> Str {
+    "Type an expression to see its value, or a statement or a declaration to keep it.
+`it` is the last value. A new declaration replaces the one of the same name.
+An entry goes on on the next line while a bracket is open.
+
+  :type EXPR   the type of an expression, which is not run
+  :vars        the variables, with their types and values
+  :reset       forget every variable and declaration
+  :quit        leave (or Ctrl-D)
+
+`root` is the program's capabilities. Files, the environment, programs and the
+network need a grant, as for `limen run`: limen repl --grant fs=. --grant env=HOME
+"
+}
+
+// How a variable is shown: `x: Int = 5`.
+fn said(st: State, v: Var) -> Str {
+    let head = "{v.name}: {v.type_text}"
+    match shown(st, v) {
+        Some(t) => head + " = " + t,
+        None => head,
+    }
+}
+
+fn shown(st: State, v: Var) -> Option[Str] {
+    match v.low {
+        TFn(..) | TCap(_) | TAtomic | TShared(_) | TDyn("Iter", _) => None,
+        _ => match st.session {
+            Some(se) => {
+                let t = readable(se.shown(v.value, v.low))
+                let most = 4000
+                Some(if t.len() > most { t.slice(0, most) + "... ({t.len()} bytes)" } else { t })
+            },
+            None => None,
+        },
+    }
+}
+
+// `t`, a value as a program prints it, with the bytes of characters that are
+// not ASCII (`\195\169`) as those characters again.
+fn readable(t: Str) -> Str {
+    let parts = t.split("\\")
+    if parts.len() == 1 {
+        return t
+    }
+    let mut out = [parts[0]]
+    let mut run: List[Int] = []
+    let mut i = 1
+    while i < parts.len() {
+        let p = parts[i]
+        let n = if p.len() >= 3 { p.slice(0, 3).parse_int() ?? 0 } else { 0 }
+        if n >= 128 && n < 256 {
+            run.push(n)
+            if p.len() > 3 {
+                out.push(characters(run) + p.slice(3, p.len()))
+                run = []
+            }
+        } else {
+            out.push(characters(run) + "\\" + p)
+            run = []
+            // `\\` is a backslash: what follows it is not an escape
+            if p == "" && i + 1 < parts.len() {
+                i = i + 1
+                out.push("\\" + parts[i])
+            }
+        }
+        i = i + 1
+    }
+    out.join("") + characters(run)
+}
+
+// The characters whose bytes `run` is, or their escapes when it is none.
+fn characters(run: List[Int]) -> Str {
+    let s = bytes(run).to_str()
+    if embeds.valid_utf8(s) { s } else { run.map(|n| "\\{n}").join("") }
+}
+
+// ---------- the program of an entry ----------
+
+struct Made {
+    text: Str,
+    regions: List[Region],
+    // the variables the entry leaves, in the order of its `keep`s: their
+    // names, whether they are `mut`, and whether the entry made them
+    keeps: List[(Str, Bool, Bool)],
+    // the last of them is the value of the entry's last expression
+    value: Bool,
+}
+
+// Add entry `entry`'s bytes `lo` up to `hi` on a line of their own, in the
+// column they were typed in.
+fn put(mut out: List[Str], mut at: Int, mut regions: List[Region], texts: List[Str], entry: Int, lo: Int, hi: Int) {
+    let src = texts[entry]
+    let start = src.slice(0, lo).last_index_of("\n").map(|i| i + 1) ?? 0
+    let pad = (0..<(lo - start)).map(|_| " ").join("")
+    regions.push(Region { lo: at + pad.len(), hi: at + pad.len() + hi - lo, entry, at: lo })
+    say(mut out, mut at, pad + src.slice(lo, hi) + "\n")
+}
+
+fn say(mut out: List[Str], mut at: Int, s: Str) {
+    out.push(s)
+    at = at + s.len()
+}
+
+// The program that has `decls` and runs `body`, the statements of entry
+// `entry`, on the session's variables.
+fn program(texts: List[Str], decls: List[Decl], vars: List[Var], entry: Int, body: Option[ast.Block]) -> Made {
+    let mut out: List[Str] = []
+    let mut at = 0
+    let mut regions: List[Region] = []
+    for d in decls {
+        put(mut out, mut at, mut regions, texts, d.entry, d.lo, d.hi)
+    }
+    // `set_params` gives the parameters their types
+    let params = (if vars.any(|v| v.name == "root") { [] } else { ["root: Root"] }) + vars.map(|v| in_name(v) + ": Int")
+    say(mut out, mut at, "fn {entry_name()}({params.join(", ")}) -> Result[(), dyn Error] \{\n")
+    for v in vars {
+        say(mut out, mut at, "let {if v.mutable { "mut " } else { "" }}{v.name} = {in_name(v)}\n")
+    }
+    let mut keeps: List[(Str, Bool, Bool)] = []
+    let mut value = false
+    match body {
+        None => {},
+        Some(b) => {
+            let src = texts[entry]
+            let mut names: List[(Str, Bool)] = []
+            for x in b.stmts {
+                names = names + bound(x)
+            }
+            match filter_value(b.tail) {
+                None => put(mut out, mut at, mut regions, texts, entry, 0, src.len()),
+                Some(e) => {
+                    put(mut out, mut at, mut regions, texts, entry, 0, e.span.lo)
+                    // the `let` is at the expression
+                    regions.push(Region { lo: at, hi: at, entry, at: e.span.lo })
+                    say(mut out, mut at, "let it =\n")
+                    put(mut out, mut at, mut regions, texts, entry, e.span.lo, src.len())
+                    names.push(("it", false))
+                    value = true
+                },
+            }
+            for v in vars {
+                if v.mutable && !names.any(|n| n.0 == v.name) {
+                    keeps.push((v.name, true, false))
+                }
+            }
+            for (i, n) in names.with_index() {
+                // the last of two by one name
+                if !names.skip(i + 1).any(|m| m.0 == n.0) {
+                    keeps.push((n.0, n.1, true))
+                }
+            }
+        },
+    }
+    for k in keeps {
+        say(mut out, mut at, "keep({k.0})\n")
+    }
+    say(mut out, mut at, "keep(\"{end_mark()}\")\nOk(())\n}\n")
+    Made { text: out.join(""), regions, keeps, value }
+}
+
+// The last expression of an entry, when it can have a value: an `if` with
+// no `else` has none.
+fn filter_value(e: Option[ast.Expr]) -> Option[ast.Expr] {
+    let e = e?
+    match e.desc {
+        EIf(_, _, None) | EIfLet(_, _, None) => None,
+        _ => Some(e),
+    }
+}
+
+// The variables a statement binds, and whether they are `mut`.
+fn bound(s: ast.Stmt) -> List[(Str, Bool)] {
+    match s.desc {
+        SLet(m, n, _, _, _) => if n == "_" { [] } else { [(n, m)] },
+        SLetPat(p, _) | SLetElse(p, _, _) => names_in(p).map(|n| (n, false)),
+        _ => [],
+    }
+}
+
+fn names_in(p: ast.Pat) -> List[Str] {
+    match p.desc {
+        PBind(n) | PRest(Some(n)) => if n == "_" { [] } else { [n] },
+        PVariant(_, _, ps) | PTuple(ps) | PList(ps) => ps.flat_map(names_in),
+        PStruct(_, _, fs, _) => fs.flat_map(|f| names_in(f.pat)),
+        PAs(q, n, _) => names_in(q) + [n],
+        POr(ps) => names_in(ps[0]),
+        _ => [],
+    }
+}
+
+// The entry's function with its parameters' types, once names are the
+// whole program's.
+fn set_params(p: loader.Program, vars: List[Var]) -> loader.Program {
+    let set = |x: ast.Param| match vars.find(|v| in_name(v) == x.name) {
+        Some(v) => { x with ty: written(v.ty, x.span) ?? x.ty },
+        None => x,
+    }
+    { p with items: p.items.map(|i| match i {
+        IFn(d) if d.name == entry_name() => IFn({ d with params: d.params.map(set) }),
+        _ => i,
+    }) }
+}
+
+// Type `t` as a program would write it, if names were the whole program's;
+// None for one it cannot.
+fn written(t: types.Ty, span: ast.Span) -> Option[ast.TyExpr] {
+    let named = |n: Str, args: List[types.Ty]| {
+        let ts = all_written(args, span)?
+        Some(ast.TyExpr { desc: TyName(n, ts), span })
+    }
+    match t {
+        TInt | TFloat | TFloat32 | TBool | TStr | TBytes | TFixed(..) | TAtomic => named(lower.show(t), []),
+        TUnit => Some(ast.TyExpr { desc: TyUnit, span }),
+        TRefined(n, _) => named(n, []),
+        TUnits(b, us) => {
+            let factors = us.map(|u| ast.TyExpr { desc: TyName(u.0, [ast.TyExpr { desc: TyInt(u.1), span }]), span })
+            let unit = ast.TyExpr { desc: TyName("#unit", factors), span }
+            Some(ast.TyExpr { desc: TyName(lower.show(b), [unit]), span })
+        },
+        TList(a) => named("List", [a]),
+        TFn(ps, r) => {
+            let ps = all_written(ps, span)?
+            let r = written(r, span)?
+            Some(ast.TyExpr { desc: TyFn(ps, r), span })
+        },
+        TMut(a) => Some(ast.TyExpr { desc: TyMut(written(a, span)?), span }),
+        TNamed(n, args) => named(n, args),
+        TCap(c) => named(c, []),
+        TArray(a, n) => named("Array", [a, n]),
+        TSimd(a, n) => named("Simd", [a, n]),
+        TLen(n) => Some(ast.TyExpr { desc: TyInt(n), span }),
+        TChan(a) => named("Chan", [a]),
+        TShared(a) => named("Shared", [a]),
+        TMap(k, v) => named("Map", [k, v]),
+        TDyn("Iter", args) => named("Iter", args),
+        TDyn(i, args) => {
+            let target = named(i, args)?
+            Some(ast.TyExpr { desc: TyName("dyn", [target]), span })
+        },
+        TGroup(_) | TParam(_) | TVar(_) | TErr => None,
+    }
+}
+
+fn all_written(ts: List[types.Ty], span: ast.Span) -> Option[List[ast.TyExpr]] {
+    let mut out: List[ast.TyExpr] = []
+    for t in ts {
+        out.push(written(t, span)?)
+    }
+    Some(out)
+}
+
+// The types of the session's own (not a module's) that `t` is made of.
+fn own_types(cx: env.Cx, t: types.Ty) -> List[Str] {
+    let mut seen: Map[Str, Bool] = map()
+    let mut todo = [t]
+    while !todo.is_empty() {
+        let t = todo.pop() ?? TUnit
+        match t {
+            TNamed(n, _) | TRefined(n, _) | TDyn(n, _) if !seen.contains(n) => {
+                seen[n] = true
+                for f in cx.sfields.get(n) ?? [] {
+                    todo.push(f.1)
+                }
+                for v in cx.variants.get(n) ?? [] {
+                    todo = todo + v.1
+                }
+            },
+            _ => {},
+        }
+        todo = todo + types.empty().children(t)
+    }
+    seen.keys().filter(|n| !n.contains("."))
+}
+
+// ---------- places ----------
+
+// Where byte `off` of a program's text is: the entry and its byte.
+fn place_of(regions: List[Region], off: Int) -> Option[(Int, Int)] {
+    regions.find(|r| off >= r.lo && off <= r.hi).map(|r| (r.entry, r.at + off - r.lo))
+}
+
+fn entry_path(k: Int) -> Str {
+    "repl[{k + 1}]"
+}
+
+// `d` with its span in the entry it is about; nowhere, when it is about
+// the text around them.
+fn moved(d: diag.Diag, regions: List[Region], base: Int) -> diag.Diag {
+    if d.span.file != 0 {
+        return d
+    }
+    match (place_of(regions, d.span.lo), place_of(regions, d.span.hi)) {
+        (Some((k, lo)), Some((j, hi))) if j == k => { d with span: ast.Span { file: base + k, lo, hi } },
+        (Some((k, lo)), _) => { d with span: ast.Span { file: base + k, lo, hi: lo + 1 } },
+        _ => { d with span: diag.nowhere() },
+    }
+}
+
+fn report(s: Setup, texts: List[Str], made: Made, errors: List[diag.Diag], files: List[diag.Source]) {
+    let base = files.len()
+    let all = files + texts.with_index().map(|t| diag.Source { path: entry_path(t.0), text: t.1 })
+    for d in errors {
+        s.err.write(moved(d, made.regions, base).render(all))
+    }
+}
+
+// ---------- running ----------
+
+// What the entry's program is once checked, or None when it is wrong,
+// which has been said.
+fn compiled(mut st: State, s: Setup, texts: List[Str], made: Made, vars: List[Var]) -> Option[(Checked, typecheck.Checked)] {
+    let f = (s.check)(made.text, st.cache, |p| set_params(p, vars))
+    if f.loaded.diags.is_empty() {
+        st.cache = f.loaded.cache
+    }
+    match f.checked {
+        Some(c) if f.errors.is_empty() => Some((f, c)),
+        _ => {
+            report(s, texts, made, f.errors, f.files)
+            None
+        },
+    }
+}
+
+// The types of what the entry's function gives `keep`, in order.
+fn kept_types(f: Checked, c: typecheck.Checked, n: Int) -> List[types.Ty] {
+    for i in f.loaded.items {
+        match i {
+            IFn(d) if d.name == entry_name() => {
+                let stmts = d.body.stmts
+                return stmts.skip(stmts.len() - 1 - n).take(n).map(|x| match x.desc {
+                    SExpr(ast.Expr { desc: ECall(_, [a]), .. }) => c.state.subst.settled(c.state.type_of(a)),
+                    _ => TErr,
+                })
+            },
+            _ => {},
+        }
+    }
+    []
+}
+
+// Run an entry: whether all went well.
+fn run(mut st: State, s: Setup, text: Str) -> Bool {
+    let entry = match parsed(text) {
+        Ok(e) => e,
+        Err(e) => {
+            st.texts.push(text)
+            let at = { e.span with lo: e.span.lo.min(text.len() - 1), hi: e.span.hi.min(text.len()) }
+            let mut d = diag.error(e.code, at, e.message)
+            for n in e.notes {
+                d = d.note(n)
+            }
+            s.err.write(d.render([diag.Source { path: entry_path(st.texts.len() - 1), text }]))
+            return false
+        },
+    }
+    st.texts.push(text)
+    let k = st.texts.len() - 1
+    match entry {
+        Items(ps) => declare(mut st, s, k, ps),
+        Body(b) => execute(mut st, s, k, b),
+    }
+}
+
+fn names_of(p: parser.Piece) -> List[Str] {
+    p.uses.map(|u| "use:" + u.name()) + p.items.map(|i| match i {
+        IFn(d) => match d.params.get(0) {
+            Some(ast.Param { name: "self", ty: ast.TyExpr { desc: TyName(t, _), .. }, .. }) => "fn:{t}::{d.name}",
+            _ => "fn:" + d.name,
+        },
+        IUnit(u) => "unit:" + u.name,
+        _ => "type:" + rename.item_name(i),
+    })
+}
+
+// Take in the declarations of entry `k`. The program with them and without
+// the ones they replace must be right; the variables of a type that is
+// declared again go.
+fn declare(mut st: State, s: Setup, k: Int, ps: List[parser.Piece]) -> Bool {
+    let new = ps.map(|p| Decl { entry: k, lo: p.lo, hi: p.hi, names: names_of(p) })
+    let names = new.flat_map(|d| d.names)
+    let decls = st.decls.filter(|d| !d.names.any(|n| names.contains(n))) + new
+    let gone = |v: Var| v.of.any(|t| names.contains("type:" + t))
+    let vars = st.vars.filter(|v| !gone(v))
+    let texts = st.texts
+    let made = program(texts, decls, vars, k, None)
+    match compiled(mut st, s, texts, made, vars) {
+        None => false,
+        Some(_) => {
+            let lost = st.vars.filter(gone).map(|v| "`{v.name}`")
+            if !lost.is_empty() {
+                s.out.print("forgot {lost.join(", ")}, of the type declared before")
+            }
+            st.decls = decls
+            st.vars = vars
+            settle(mut st)
+            true
+        },
+    }
+}
+
+fn settle(mut st: State) {
+    match st.session {
+        Some(se) => {
+            let mut se = se
+            se.settle(st.vars.map(|v| v.value))
+            st.session = Some(se)
+        },
+        None => {},
+    }
+}
+
+fn execute(mut st: State, s: Setup, k: Int, b: ast.Block) -> Bool {
+    let (texts, vars) = (st.texts, st.vars)
+    let made = program(texts, st.decls, vars, k, Some(b))
+    let (f, c) = match compiled(mut st, s, texts, made, vars) {
+        Some(x) => x,
+        None => {
+            return false
+        },
+    }
+    let tys = kept_types(f, c, made.keeps.len())
+    let (prog, ro, _) = lower.lower_unit(lower.declare(c.prelude, c.items, c.cx, c.state, true, false), false, None, Some([entry_name()]))
+    let prog = own.program(pure.cse(prog, false), false)
+    let mut se = st.session ?? eval.session(ro, s.io, s.hosts)
+    let regions = made.regions
+    let files = f.files
+    let place = |sp: ast.Span| {
+        let at = if sp.file == 0 { place_of(regions, sp.lo) } else { None }
+        match at {
+            Some((j, off)) => {
+                let (l, col) = diag.line_col([diag.Source { path: "", text: texts[j] }], 0, off)
+                "{entry_path(j)}:{l}:{col}"
+            },
+            None => {
+                let (l, col) = diag.line_col(files, sp.file, sp.lo)
+                "{diag.path_of(files, sp.file)}:{l}:{col}"
+            },
+        }
+    }
+    let root: List[eval_value.Value] = if vars.any(|v| v.name == "root") { [] } else { [VCap("root")] }
+    let r = se.enter(prog, ro, files, place, lower.c_name(entry_name()), root + vars.map(|v| v.value))
+    st.session = Some(se)
+    let ok = match r {
+        Err(why) => {
+            s.err.print(why)
+            false
+        },
+        Ok(values) => {
+            let first = values.len() - 1 - made.keeps.len()
+            if values.last() == Some(VText(end_mark())) {
+                for (i, keep) in made.keeps.with_index() {
+                    let (name, mutable, new) = keep
+                    let ty = tys[i]
+                    let last = made.value && i == made.keeps.len() - 1
+                    if last && ty == TUnit {
+                        continue
+                    }
+                    let low = c.state.subst.zonk([], ty)
+                    let v = Var { name, mutable, ty, type_text: c.state.show(ty), low, of: own_types(c.cx, ty), value: values[first + i] }
+                    // a later entry's program has to write the type
+                    let kept = if written(ty, diag.nowhere()).is_some() { [v] } else { [] }
+                    st.vars = if !kept.is_empty() && st.vars.any(|w| w.name == name) {
+                        st.vars.map(|w| if w.name == name { v } else { w })
+                    } else { st.vars.filter(|w| w.name != name) + kept }
+                    if new {
+                        s.out.print(said(st, v))
+                        if kept.is_empty() && !last {
+                            s.err.print("`{name}` is not kept, as not all of its type is known: write it, `let {name}: TYPE = ...`")
+                        }
+                    }
+                }
+            }
+            true
+        },
+    }
+    settle(mut st)
+    ok
+}
+
+// `:type EXPR`: check it as an entry and say its type; nothing runs.
+fn type_of(mut st: State, s: Setup, text: Str) {
+    let b = match parsed(text) {
+        Ok(Body(b)) if b.stmts.is_empty() && filter_value(b.tail).is_some() => b,
+        Ok(_) => {
+            s.err.print(":type needs an expression: `:type 1 + 2`")
+            return
+        },
+        Err(e) => {
+            s.err.print("error[{e.code}]: {e.message}")
+            return
+        },
+    }
+    let texts = st.texts + [text]
+    let vars = st.vars
+    let made = program(texts, st.decls, vars, texts.len() - 1, Some(b))
+    match compiled(mut st, s, texts, made, vars) {
+        Some((f, c)) => {
+            let tys = kept_types(f, c, made.keeps.len())
+            s.out.print(c.state.show(tys[tys.len() - 1]))
+        },
+        None => {},
+    }
+}
