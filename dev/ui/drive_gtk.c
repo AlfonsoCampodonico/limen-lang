@@ -11,7 +11,8 @@
      uvN DX DY the wheel    tvN TEXT type in its field    ivN I choose line I
      of the menu the other button brought up    nvN KEY a key, as Pressed has
      it, with S- for shift, A- for alt or C- for Ctrl or Command before it
-     m I choose line I of the menus    b I press button I of the toolbar
+     m I choose line I of the menus, or on macOS the one that says I
+     b I press button I of the toolbar
      s I go to place I of the sidebar
      y NAME and Enter, for the place being named; y alone gives up
      l print the style, on Linux

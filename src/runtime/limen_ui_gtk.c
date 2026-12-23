@@ -1011,6 +1011,30 @@ static void ui_place(Ui *u) {
   gtk_widget_set_halign(u->outer, in == 'c' && small && !(strchr("id", u->kind) && u->grow) ? GTK_ALIGN_START : GTK_ALIGN_FILL);
   gtk_widget_set_valign(u->outer, in == 'r' && line ? GTK_ALIGN_CENTER : GTK_ALIGN_FILL);
 }
+/* Whether it fills the window to its edges: there is an editor in it, beside or
+   above other things, or a canvas above them. */
+static gboolean ui_writes(Ui *u) {
+  if (u->kind == 'e') return TRUE;
+  if (u->kind != 'c' && u->kind != 'r') return FALSE;
+  for (GtkWidget *k = gtk_widget_get_first_child(u->outer), *first = k; k; k = gtk_widget_get_next_sibling(k)) {
+    Ui *in = g_object_get_data(G_OBJECT(k), "limen-ui");
+    if (in && (ui_writes(in) || (in->kind == 'v' && u->kind == 'c' && k == first))) return TRUE;
+  }
+  return FALSE;
+}
+/* what is over or under one that goes to the edges keeps off them */
+static void ui_keep_off(Ui *box) {
+  if (box->kind != 'c') return;
+  gboolean wide = ui_writes(box);
+  for (GtkWidget *k = gtk_widget_get_first_child(box->outer); k; k = gtk_widget_get_next_sibling(k)) {
+    Ui *u = g_object_get_data(G_OBJECT(k), "limen-ui");
+    gboolean off = wide && u && u->kind != 'v' && !ui_writes(u);
+    gtk_widget_set_margin_start(k, off ? 14 : 0);
+    gtk_widget_set_margin_end(k, off ? 14 : 0);
+    gtk_widget_set_margin_top(k, off && !gtk_widget_get_prev_sibling(k) ? 10 : 0);
+    gtk_widget_set_margin_bottom(k, off && !gtk_widget_get_next_sibling(k) ? 10 : 0);
+  }
+}
 static void ui_insert(Ui *p, Ui *u, int at) {
   if (p->kind == 's') {
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(p->outer), u->outer);
@@ -1022,6 +1046,7 @@ static void ui_insert(Ui *p, Ui *u, int at) {
     gtk_box_insert_child_after(GTK_BOX(p->outer), u->outer, before);
   }
   ui_place(u);
+  ui_keep_off(p);
 }
 /* the numbers of a widget and of all it holds */
 static void ui_forget(GtkWidget *x) {
@@ -1038,6 +1063,7 @@ static void ui_delete(Ui *p, Ui *u) {
   if (p->kind == 's') gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(p->outer), NULL);
   else gtk_box_remove(GTK_BOX(p->outer), x);
   g_object_unref(x);
+  ui_keep_off(p);
 }
 
 static void ui_text(Ui *u, const char *s, gboolean more) {
@@ -1448,16 +1474,6 @@ static void ui_win_free(gpointer p) {
   ui_forget(w->page);
   gtk_window_destroy(GTK_WINDOW(w->window));
   g_free(w);
-}
-/* Whether there is an editor in it, beside or above other things. */
-static gboolean ui_writes(Ui *u) {
-  if (u->kind == 'e') return TRUE;
-  if (u->kind != 'c' && u->kind != 'r') return FALSE;
-  for (GtkWidget *k = gtk_widget_get_first_child(u->outer); k; k = gtk_widget_get_next_sibling(k)) {
-    Ui *in = g_object_get_data(G_OBJECT(k), "limen-ui");
-    if (in && ui_writes(in)) return TRUE;
-  }
-  return FALSE;
 }
 static void ui_show(Win *w, Ui *u) {
   GtkWidget *old = gtk_widget_get_first_child(w->hold);

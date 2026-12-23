@@ -4929,7 +4929,7 @@ struct Note { file: Str, text: Str, from: Int, to: Int }
 ui.Grow(ui.Editor(ui.draft(n.file, n.text, n.from, n.to), "The note", |s, from, to| Wrote(s, from, to)))
 ```
 
-A window with an editor in it, however its columns and rows stand, has the view to its edges, as one with a canvas alone does, and opens as large.
+A window with an editor in it, however its columns and rows stand, has the view to its edges, as one with a canvas alone or above other things does, and opens as large. What stands over or under it in a `Column`, as a line that says what was done, keeps off the edges.
 
 It writes what is typed, with no curly quotes or corrections, and has the platform's spelling marks on macOS. Cut, copy, paste, undo, redo and select all are its own, as in a `Field`. A `Draft`'s `inks` are the parts of its text in another colour than the rest, each `(from, to, ink)` in bytes, one after the other: `{ ui.draft(key, text, from, to) with inks: found }`. `Draft` may gain fields.
 

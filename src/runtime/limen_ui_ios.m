@@ -685,6 +685,13 @@ static void ui_shape(LimenUi *u) {
   u.whole.priority = UILayoutPriorityRequired - 1;
   u.whole.active = YES;
 }
+// Whether it fills the window to its edges: there is an editor in it, beside or
+// above other things, or a canvas above them.
+static BOOL ui_writes(LimenUi *u) {
+  if (u.kind == 'e' || (u.kind == 'c' && u.kids.firstObject.kind == 'v')) return YES;
+  if (u.kind == 'c' || u.kind == 'r') for (LimenUi *k in u.kids) if (ui_writes(k)) return YES;
+  return NO;
+}
 // Where a container's children stand, said again after each change of them:
 // one after the other, 8 points apart in a Row and 12 in a Column, and those
 // that grow share alike what the rest leave.
@@ -702,7 +709,8 @@ static void ui_arrange(LimenUi *box) {
     [NSLayoutConstraint activateConstraints:cs];
     return;
   }
-  BOOL row = box.kind == 'r';
+  BOOL row = box.kind == 'r', wide = box.kind == 'c' && ui_writes(box);
+  CGFloat foot = 0;
   LimenUi *grown = nil;
   for (LimenUi *k in box.kids) {
     UIView *v = k.outer;
@@ -724,9 +732,13 @@ static void ui_arrange(LimenUi *box) {
       }
       if (k.grow && grown) [cs addObject:[v.widthAnchor constraintEqualToAnchor:grown.outer.widthAnchor]];
     } else {
-      [cs addObject:last ? [v.topAnchor constraintEqualToAnchor:last.bottomAnchor constant:12] : [v.topAnchor constraintEqualToAnchor:in.topAnchor]];
-      [cs addObject:[v.leadingAnchor constraintEqualToAnchor:in.leadingAnchor]];
-      [cs addObject:small && !fills ? [v.trailingAnchor constraintLessThanOrEqualToAnchor:in.trailingAnchor] : [v.trailingAnchor constraintEqualToAnchor:in.trailingAnchor]];
+      // what is over or under one that goes to the edges keeps off them
+      BOOL off = wide && k.kind != 'v' && !ui_writes(k);
+      CGFloat side = off ? 14 : 0;
+      foot = off ? 10 : 0;
+      [cs addObject:last ? [v.topAnchor constraintEqualToAnchor:last.bottomAnchor constant:12] : [v.topAnchor constraintEqualToAnchor:in.topAnchor constant:foot]];
+      [cs addObject:[v.leadingAnchor constraintEqualToAnchor:in.leadingAnchor constant:side]];
+      [cs addObject:small && !fills ? [v.trailingAnchor constraintLessThanOrEqualToAnchor:in.trailingAnchor constant:-side] : [v.trailingAnchor constraintEqualToAnchor:in.trailingAnchor constant:-side]];
       if (k.grow && grown) [cs addObject:[v.heightAnchor constraintEqualToAnchor:grown.outer.heightAnchor]];
     }
     // the rest keep to what they need, though not at the price of the page
@@ -739,10 +751,10 @@ static void ui_arrange(LimenUi *box) {
     last = v;
   }
   if (last) {
-    NSLayoutConstraint *end = row ? [last.trailingAnchor constraintEqualToAnchor:in.trailingAnchor] : [last.bottomAnchor constraintEqualToAnchor:in.bottomAnchor];
+    NSLayoutConstraint *end = row ? [last.trailingAnchor constraintEqualToAnchor:in.trailingAnchor] : [last.bottomAnchor constraintEqualToAnchor:in.bottomAnchor constant:-foot];
     // with nothing to take it, the space left is after the last
     if (!grown) {
-      [cs addObject:row ? [last.trailingAnchor constraintLessThanOrEqualToAnchor:in.trailingAnchor] : [last.bottomAnchor constraintLessThanOrEqualToAnchor:in.bottomAnchor]];
+      [cs addObject:row ? [last.trailingAnchor constraintLessThanOrEqualToAnchor:in.trailingAnchor] : [last.bottomAnchor constraintLessThanOrEqualToAnchor:in.bottomAnchor constant:-foot]];
       end.priority = 10;   // below `least`: a Row before it does not take that space
     }
     [cs addObject:end];
@@ -1107,12 +1119,6 @@ static void ui_win_end(LimenWin *w) {
   ui_empty(w);
   [ui_wins removeObjectForKey:@(w.ident)];
   ui_sheets();
-}
-// Whether there is an editor in it, beside or above other things.
-static BOOL ui_writes(LimenUi *u) {
-  if (u.kind == 'e') return YES;
-  if (u.kind == 'c' || u.kind == 'r') for (LimenUi *k in u.kids) if (ui_writes(k)) return YES;
-  return NO;
 }
 static void ui_show(LimenWin *w, LimenUi *u) {
   if (!u) return;
