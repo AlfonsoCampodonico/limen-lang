@@ -4628,6 +4628,8 @@ fn main(root: Root) -> Result[(), IoError] {
 | `Rows(texts, chosen, fn(Int) -> M)` | lines to pick one from; `chosen` is an `Option[Int]`. Only the lines in sight have widgets, so there can be many thousands |
 | `Image(data, text)` | a picture: `data` is a PNG or JPEG file's bytes, from `embed_bytes`, `Fs.read_bytes` or a request. It is as large as it is in pixels, or smaller, in its shape, where there is less room. `text` says what it shows, for screen readers, and stands in its place when `data` is not a picture. Other formats may work on one platform and not on the other |
 | `IconButton(icon, text, msg)` | a button that is a small picture; `text` says what it does, for screen readers and under the pointer |
+| `Drawing(sketch, text)` | shapes the program draws (Drawing, below); `text` says what they show, for screen readers |
+| `Clickable(sketch, text, fn(Float, Float) -> M)` | the same, and a message for each click in it, by where it was |
 | `Grow(node)` | the node, taking the space its column or row has left; several share it |
 | `Disabled(node)` | the node, shown but not for use |
 
@@ -4660,6 +4662,28 @@ ui.Toolbar([ui.Action(ui.Plus, "New item", New), ui.Space, ui.Action(ui.Trash, "
         ui.Place { icon: ui.Star, title: "Marked", count: "" },
     ], a.at, |i| Go(i), ui.Column([...])))
 ```
+
+**Drawing.** `ui.sketch(width, height, shapes)` makes a `ui.Sketch`: a drawing so wide and tall in points, for a chart or a diagram. It is as large as that, or smaller, in its shape, where there is less room, and with `Grow` around it larger too: everything in it scales, and a click arrives in the drawing's own measures. The shapes are drawn in order, the later over the earlier, and places count from the top left corner:
+
+| `ui.Shape` | Draws |
+| --- | --- |
+| `Stroke(points, width, ink)` | a line through the points, a `List[(Float, Float)]` |
+| `Fill(points, ink)` | what such a line has inside |
+| `Box(x, y, width, height, ink)` | a filled box, from its top left corner |
+| `Disc(x, y, radius, ink)`, `Ring(x, y, radius, width, ink)` | a filled circle, or its line, from its middle |
+| `Words(x, y, text, size, side, ink)` | a line of text in the platform's font, `size` points tall, with `y` at its middle; `side` is `Beside`, starting at `x`, `Around` it or `Before` it |
+
+A `ui.Ink` is a colour: `Plain`, the text's, `Faint`, for what matters less, `Accent`, that of what is chosen, `Red`, `Orange`, `Yellow`, `Green`, `Blue`, `Purple` and `Grey`, which are the platform's and follow its light and dark style, `Rgb(r, g, b)`, 0 to 255 each, or `Sheer(ink, x)`, the ink seen through, from 0.0 to 1.0. `Sketch`, `Shape` and `Ink` may gain fields and variants. The keyboard does not reach a `Clickable`: give what it does another way too, such as a menu.
+
+```
+ui.Grow(ui.Drawing(ui.sketch(200.0, 100.0, [
+    ui.Stroke([(0.0, 90.0), (200.0, 90.0)], 1.0, ui.Faint),
+    ui.Box(20.0, 40.0, 30.0, 50.0, ui.Blue),
+    ui.Words(35.0, 30.0, "42", 12.0, ui.Around, ui.Plain),
+]), "a bar at 42"))
+```
+
+`examples/chart_app.lmn` draws a chart whose bars can be clicked.
 
 **Files.** Under `--grant ui=files` a program can ask its user for a file, and gets that file and nothing else of the disk, whatever `Fs` it was granted: picking the file is what grants it.
 
@@ -4698,7 +4722,7 @@ ui.Windows(list_of(a), a.open.map(|id| ui.Window {
 }))
 ```
 
-**Tests.** `ui.start(first, view, step)` runs the same three without a window, a display or a grant. `t.click(text)`, `t.enter(hint, text)` and `t.choose(text)` do what a user would to the first widget that matches and can be used, and give `false` when there is none; `click` presses the toolbar's buttons too and `choose` goes to the sidebar's places; `t.menu(text)` chooses a line of the menus; `t.close_window(title)` presses the close button of a window beside the first; all of them look at every window, the first one first; `t.tell(msg)` is a message from a task, `t.shows(text)` whether some widget shows exactly that, and `t.state` the state.
+**Tests.** `ui.start(first, view, step)` runs the same three without a window, a display or a grant. `t.click(text)`, `t.enter(hint, text)` and `t.choose(text)` do what a user would to the first widget that matches and can be used, and give `false` when there is none; `click` presses the toolbar's buttons too and `choose` goes to the sidebar's places; `t.click_at(text, x, y)` clicks in the `Clickable` with those words; `t.menu(text)` chooses a line of the menus; `t.close_window(title)` presses the close button of a window beside the first; all of them look at every window, the first one first; `t.tell(msg)` is a message from a task, `t.shows(text)` whether some widget shows exactly that, and `t.state` the state.
 
 ```
 test "clicking" {
@@ -4801,7 +4825,7 @@ A change that needs any of these waits for 2.0.
 The core language is close to complete; what is missing is mostly around it.
 
 - Platforms: no Windows (fibers, the poller and the sandbox are macOS and Linux only); `limen build --target` makes programs for Linux and for macOS on Apple silicon, not for Intel Macs, and WebAssembly (section 17), without C libraries but SQLite, sockets or more than one thread; `limen test` and `limen run` are for this machine only.
-- Desktop windows (`ui`, section 19) are experimental: no dialogs for folders and no drawing, and on Linux no X11.
+- Desktop windows (`ui`, section 19) are experimental: no dialogs for folders, and on Linux no X11.
 - Standard library: no compatibility normal forms (NFKC, NFKD) or locale-specific case rules in `unicode`; no compression or connection balancing in `grpc`.
 - Tooling: `limen fmt --edition` waits for a second edition to move to.
 - Distribution: releases for macOS on Apple silicon (Homebrew) and Linux on x86-64 and arm64 (a signed apt repository, `.deb`s and tarballs).

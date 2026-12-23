@@ -55,7 +55,13 @@ static void act(const char *c) {
     if (!(u = nth(c[1], c[2] - '0'))) { fprintf(stderr, "ui drive: no widget for %s\n", c); return; }
   }
   switch (c[0]) {
-    case 'c': case 'k': [(NSButton *)u.inner performClick:nil]; break;
+    case 'c':
+      if (c[1] == 'd') {
+        const char *y = strchr(c + 4, ' ');
+        [(LimenSketch *)u.inner hit:NSMakePoint(atof(c + 4), y ? atof(y) : 0)];
+        break;
+      }   // fallthrough
+    case 'k': [(NSButton *)u.inner performClick:nil]; break;
     case 'x': case 't':
       if (!((NSTextField *)u.inner).currentEditor) [u.inner.window makeFirstResponder:u.inner];
       [(NSTextView *)((NSTextField *)u.inner).currentEditor insertText:text replacementRange:NSMakeRange(NSNotFound, 0)];
