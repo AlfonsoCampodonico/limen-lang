@@ -484,66 +484,36 @@ W_RT void Str_show(WBuf *b, WStr *s, bool top);
 
 /* ---------- arithmetic ---------- */
 
-/* EXPERIMENT. W_OVF: 0 wrap, 1 panic, 2 trap, 3 say where and wrap.
-   W_OVFX the same for the fixed-size integers. */
-#ifndef W_OVF
-#define W_OVF 0
-#endif
-#ifndef W_OVFX
-#define W_OVFX 0
-#endif
-#define W_ADD_W(a, b, w) ((a) + (b))
-#define W_SUB_W(a, b, w) ((a) - (b))
-#define W_MUL_W(a, b, w) ((a) * (b))
-#define W_XADD_W(T, a, b, w) ((T)((a) + (b)))
-#define W_XSUB_W(T, a, b, w) ((T)((a) - (b)))
-#define W_XMUL_W(T, a, b, w) ((T)((a) * (b)))
-#if W_OVF == 3 || W_OVFX == 3
-W_RT void w_say_ovf(const char *kind, const char *w);
-#define W_SAY(k, w) do { static int said_; if (!said_) { said_ = 1; w_say_ovf(k, w); } } while (0)
-#endif
-#if W_OVF == 0
-#define W_ADD(a, b, w) ((a) + (b))
-#define W_SUB(a, b, w) ((a) - (b))
-#define W_MUL(a, b, w) ((a) * (b))
-#define W_NEG(a, w) ((int64_t)(0 - (uint64_t)(a)))
-#else
-#if W_OVF == 1
-#define W_OV(w) w_panic_c("integer overflow", w)
-#elif W_OVF == 2
-#define W_OV(w) __builtin_trap()
-#else
-#define W_OV(w) W_SAY("INT", w)
-#endif
-#define W_CK(f, a, b, w) ({ int64_t o_; if (__builtin_expect(f((int64_t)(a), (int64_t)(b), &o_), 0)) W_OV(w); o_; })
-#define W_ADD(a, b, w) W_CK(__builtin_add_overflow, a, b, w)
-#define W_SUB(a, b, w) W_CK(__builtin_sub_overflow, a, b, w)
-#define W_MUL(a, b, w) W_CK(__builtin_mul_overflow, a, b, w)
-#define W_NEG(a, w) W_CK(__builtin_sub_overflow, 0, a, w)
-#endif
-#if W_OVFX == 0
-#define W_XADD(T, a, b, w) ((T)((a) + (b)))
-#define W_XSUB(T, a, b, w) ((T)((a) - (b)))
-#define W_XMUL(T, a, b, w) ((T)((a) * (b)))
-#else
-#if W_OVFX == 1
-#define W_XOV(w) w_panic_c("integer overflow", w)
-#elif W_OVFX == 2
-#define W_XOV(w) __builtin_trap()
-#else
-#define W_XOV(w) W_SAY("FIX", w)
-#endif
-#define W_XCK(f, T, a, b, w) ({ T o_; if (__builtin_expect(f((T)(a), (T)(b), &o_), 0)) W_XOV(w); o_; })
-#define W_XADD(T, a, b, w) W_XCK(__builtin_add_overflow, T, a, b, w)
-#define W_XSUB(T, a, b, w) W_XCK(__builtin_sub_overflow, T, a, b, w)
-#define W_XMUL(T, a, b, w) W_XCK(__builtin_mul_overflow, T, a, b, w)
-#endif
+/* `+`, `-` and `*` on integers: a result the type does not hold panics.
+   (`+%`, `-%` and `*%` wrap, and are C's own operators under -fwrapv.) */
+#define W_OVER(NAME, T)                                                                        \
+  static inline T w_add##NAME(T a, T b, const char *where) {                                   \
+    T r; if (__builtin_expect(__builtin_add_overflow(a, b, &r), 0)) w_panic_c("integer overflow", where); return r; } \
+  static inline T w_sub##NAME(T a, T b, const char *where) {                                   \
+    T r; if (__builtin_expect(__builtin_sub_overflow(a, b, &r), 0)) w_panic_c("integer overflow", where); return r; } \
+  static inline T w_mul##NAME(T a, T b, const char *where) {                                   \
+    T r; if (__builtin_expect(__builtin_mul_overflow(a, b, &r), 0)) w_panic_c("integer overflow", where); return r; }
+W_OVER(, int64_t)
+W_OVER(_i8, int8_t) W_OVER(_i16, int16_t) W_OVER(_i32, int32_t)
+W_OVER(_u8, uint8_t) W_OVER(_u16, uint16_t) W_OVER(_u32, uint32_t) W_OVER(_u64, uint64_t)
 
-static inline int64_t w_div(int64_t a, int64_t b, const char *where) {
+/* The division of a Simd's lanes, which wrap: the smallest over -1 is
+   itself. */
+static inline int64_t w_div_wrap(int64_t a, int64_t b, const char *where) {
   if (b == 0) w_panic_c("division by zero", where);
   if (b == -1) return (int64_t)(0 - (uint64_t)a);
   return a / b;
 }
+/* Of integers of `bits` bits, whose smallest over -1 does not fit. */
+static inline int64_t w_div_n(int64_t a, int64_t b, int bits, const char *where) {
+  if (b == 0) w_panic_c("division by zero", where);
+  if (b == -1) {
+    if (a == (int64_t)(~(uint64_t)0 << (bits - 1))) w_panic_c("integer overflow", where);
+    return -a;
+  }
+  return a / b;
+}
+static inline int64_t w_div(int64_t a, int64_t b, const char *where) { return w_div_n(a, b, 64, where); }
 static inline int64_t w_mod(int64_t a, int64_t b, const char *where) {
   if (b == 0) w_panic_c("division by zero", where);
   if (b == -1) return 0;
@@ -588,7 +558,10 @@ static inline uint64_t w_urot(uint64_t x, int64_t k, int bits, int left) {
 }
 static inline double w_u2f(uint64_t x) { return lc_u2f(x); }
 static inline int64_t w_f2i(double x) { return lc_f2i(x); }
-static inline int64_t w_abs(int64_t x) { return x < 0 ? (int64_t)(0 - (uint64_t)x) : x; }
+static inline int64_t w_abs(int64_t x, int bits, const char *where) {
+  if (x == (int64_t)(~(uint64_t)0 << (bits - 1))) w_panic_c("integer overflow", where);
+  return x < 0 ? -x : x;
+}
 __attribute__((noreturn)) W_RT void w_panic_index(int64_t i, int64_t len, const char *where);
 __attribute__((noreturn)) W_RT void w_panic_truncate(int64_t n, int64_t len, const char *where);
 
@@ -1005,7 +978,7 @@ LIMEN_LIST_STRUCT(L_Int, int64_t)
 LIMEN_LIST_STRUCT(L_Str, WStr *)
 LIMEN_LIST_FUNCS(L_Int, int64_t, Int)
 LIMEN_LIST_FUNCS(L_Str, WStr *, Str)
-W_RT int64_t L_Int_sum(L_Int *l);
+W_RT int64_t L_Int_sum(L_Int *l, const char *where);
 W_RT WStr *L_Str_join(L_Str *l, WStr *sep);
 W_RT int64_t Str_find(WStr *s, WStr *sub, int64_t from);
 W_RT int64_t Str_rfind(WStr *s, WStr *sub);
@@ -2178,7 +2151,7 @@ static inline bool Atomic_eq(WAtomic *a, WAtomic *b) { return a == b; }
 W_RT void Atomic_show(WBuf *b, WAtomic *a, bool top);
 static inline int64_t w_atomic_get(WAtomic *a) { return __atomic_load_n(&a->v, __ATOMIC_SEQ_CST); }
 static inline void w_atomic_set(WAtomic *a, int64_t v) { __atomic_store_n(&a->v, v, __ATOMIC_SEQ_CST); }
-/* the new value; Int arithmetic wraps, as everywhere */
+/* the new value; it wraps, as +% does */
 static inline int64_t w_atomic_add(WAtomic *a, int64_t n) {
   return (int64_t)__atomic_add_fetch((uint64_t *)&a->v, (uint64_t)n, __ATOMIC_SEQ_CST);
 }

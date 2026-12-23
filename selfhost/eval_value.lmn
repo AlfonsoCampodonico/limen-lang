@@ -12,7 +12,9 @@
 
 // What a program run by `eval` can reach: its root's fields that the
 // playground grants, and `root.args()`.
+use ast
 use types
+use wrapping
 
 pub struct Io {
     pub out: Stdout,
@@ -144,6 +146,31 @@ pub fn sext(n: Int, bits: Int) -> Int {
 
 pub fn u64(n: Int) -> UInt64 {
     n.to_uint64()
+}
+
+// x op y for an integer `+`, `-` or `*` on type `t`, and whether it fits;
+// what doesn't is wrapped to the type.
+pub fn arith(op: ast.BinOp, t: types.Ty, x: Int, y: Int) -> (Int, Bool) {
+    let r = match op {
+        Add => wrapping.add(x, y),
+        Sub => wrapping.sub(x, y),
+        _ => wrapping.mul(x, y),
+    }
+    match t {
+        // (two UInt32 have a product of 64 bits, so its sign is a bit too)
+        TFixed(false, bits) if bits < 64 => (wrap(r, bits), wrap(r, bits) == r),
+        TFixed(false, _) => (r, match op {
+            Add => u64(r) >= u64(x),
+            Sub => u64(x) >= u64(y),
+            _ => x == 0 || u64(r) / u64(x) == u64(y),
+        }),
+        TFixed(true, bits) => (sext(r, bits), sext(r, bits) == r),
+        _ => (r, match op {
+            Add => (r ^ x) & (r ^ y) >= 0,
+            Sub => (x ^ y) & (x ^ r) >= 0,
+            _ => if x == -1 { y != 1 << 63 } else { x == 0 || r / x == y },
+        }),
+    }
 }
 
 // ---------- equality, order, keys ----------

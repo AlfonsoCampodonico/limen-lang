@@ -440,7 +440,8 @@ pub fn deadline_ms(self: ServerCall) -> Option[Int[ms]] {
         None => None,
         Some(t) => {
             let v = t.trim()
-            if v.len() < 2 {
+            // at most eight digits and a unit
+            if v.len() < 2 || v.len() > 9 {
                 return None
             }
             let n = match v.slice(0, v.len() - 1).parse_int() {

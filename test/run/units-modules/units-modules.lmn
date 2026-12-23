@@ -86,5 +86,5 @@ fn main(root: Root) {
     }
     out.print("{g.sum()} {1.5s.to(ms)} {2.5s.to_int()} {90min.to_float().to(h)}")
     let big: UInt8[s] = 200s
-    out.print("{big.to(min)} {big.to(ms)} {(big + 100s)}")
+    out.print("{big.to(min)} {catch(|| big.to(ms))} {big +% 100s}")
 }

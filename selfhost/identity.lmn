@@ -10,6 +10,7 @@
 // directory must be in `own`: selfhost/check.sh fails when one is missing,
 // since a change to a file left out would not change the digest.
 use sources
+use wrapping
 
 // The compiler's own sources, by name.
 fn own() -> List[(Str, Bytes)] {
@@ -123,6 +124,7 @@ fn own() -> List[(Str, Bytes)] {
         ("versions.lmn", embed_bytes("versions.lmn")),
         ("walk.lmn", embed_bytes("walk.lmn")),
         ("watch.lmn", embed_bytes("watch.lmn")),
+        ("wrapping.lmn", embed_bytes("wrapping.lmn")),
         ("x64.lmn", embed_bytes("x64.lmn")),
     ]
 }
@@ -152,15 +154,15 @@ pub fn digest() -> Str {
 fn mix(h: Int, b: Bytes) -> Int {
     let prime = 0x100000001b3
     let n = b.len()
-    let mut h = (h ^ n) * prime
+    let mut h = wrapping.mul(h ^ n, prime)
     let whole = n - n % 8
     let mut i = 0
     while i < whole {
-        h = (h ^ b.u64_le(i).to_int()) * prime
+        h = wrapping.mul(h ^ b.u64_le(i).to_int(), prime)
         i = i + 8
     }
     while i < n {
-        h = (h ^ b[i]) * prime
+        h = wrapping.mul(h ^ b[i], prime)
         i = i + 1
     }
     h

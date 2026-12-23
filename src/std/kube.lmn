@@ -1405,7 +1405,7 @@ fn next_write(mut self: Lease, code: Int, v: json.Value, now_ms: Int[ms]) -> Res
     let spec = v.get("spec") ?? json.Obj([])
     let held_ms = match spec_int(spec, "leaseDurationSeconds") {
         0 => self.duration_ms,
-        n => n.with_unit(s).to(ms),
+        n => n.min(2147483647).with_unit(s).to(ms),
     }
     if self.holder == self.identity {
         let acquired = if self.acquired == "" { micro_time(now_ms) } else { self.acquired }

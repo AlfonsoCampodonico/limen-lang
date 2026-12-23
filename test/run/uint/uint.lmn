@@ -2,7 +2,7 @@
 fn fnv1a(s: Str) -> UInt32 {
     let mut h: UInt32 = 2166136261
     for b in s.bytes() {
-        h = (h ^ b.to_uint32()) * 16777619
+        h = (h ^ b.to_uint32()) *% 16777619
     }
     h
 }
@@ -10,7 +10,7 @@ fn fnv1a(s: Str) -> UInt32 {
 fn main(root: Root) {
     let a: UInt8 = 250
     let b: UInt8 = 10
-    root.stdout.print("{a + b} {b - a} {a * b} {a / b} {a % b} {~a} {a & 0x0f} {a | 1} {a ^ b}")
+    root.stdout.print("{a +% b} {b -% a} {a *% b} {a / b} {a % b} {~a} {a & 0x0f} {a | 1} {a ^ b}")
     root.stdout.print("{a << 4} {a >> 4} {a << 8} {a >> 9} {a < b} {a > b} {a == 250}")
     let big: UInt64 = 0x7fff_ffff_ffff_ffff
     let bigger = big + 1
@@ -19,7 +19,7 @@ fn main(root: Root) {
     let w: UInt32 = 0x8000_0001
     root.stdout.print("{w.rotate_left(1)} {w.rotate_right(1)} {w.rotate_left(33)} {fnv1a("hello")}")
     let xs: List[UInt16] = [300, 2, 65535]
-    root.stdout.print("{xs} {xs.sort()} {xs.map(|x| x + 1)}")
+    root.stdout.print("{xs} {xs.sort()} {xs.map(|x| x +% 1)}")
     let mut m: Map[UInt8, Str] = map()
     m[a] = "a"
     m[b] = "b"

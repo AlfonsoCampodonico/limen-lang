@@ -1,0 +1,9 @@
+{
+  "kind": "errs",
+  "file": "wrap-operators-float.lmn",
+  "grants": [],
+  "args": [],
+  "codes": [
+    "E0201"
+  ]
+}

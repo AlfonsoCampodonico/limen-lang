@@ -122,7 +122,7 @@ pub fn fill_loop(body: List[ir.Stmt]) -> Option[Fill] {
         _ => false,
     }
     match body {
-        [Let(c, Bin(cmp, TInt, V(i), n, _)), If(V(c2), yes, brk), Mutate(v, [], MPush(x)), Let(t, Bin(Add, TInt, V(i2), AInt(1), _)), Set(i3, Use(V(t2)), _)] => {
+        [Let(c, Bin(cmp, TInt, V(i), n, _)), If(V(c2), yes, brk), Mutate(v, [], MPush(x)), Let(t, Bin(Add | WrapAdd, TInt, V(i2), AInt(1), _)), Set(i3, Use(V(t2)), _)] => {
             let breaks = match brk.reverse() {
                 [Break, ..rest] => only_drops(rest),
                 _ => false,
@@ -180,7 +180,7 @@ pub fn versionable(body: List[ir.Stmt]) -> Option[Versioned] {
             Let(x, _) => same(x, t),
             _ => false,
         }) {
-            Some(Let(_, Bin(Add, TInt, V(m2), step, _))) if same(m2, m) && invariant(step) => Some(step),
+            Some(Let(_, Bin(Add | WrapAdd, TInt, V(m2), step, _))) if same(m2, m) && invariant(step) => Some(step),
             _ => None,
         },
         _ => None,

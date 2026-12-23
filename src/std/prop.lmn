@@ -56,10 +56,10 @@ struct Source {
     made: List[Int],
 }
 
-// splitmix64's step and mix, on Int's wrapping arithmetic.
+// splitmix64's step and mix, in arithmetic that wraps.
 fn mix(z: Int) -> Int {
-    let a = (z ^ z.shift_right_unsigned(30)) * -4658895280553007687 //%
-    let b = (a ^ a.shift_right_unsigned(27)) * -7723592293110705685 //%
+    let a = (z ^ z.shift_right_unsigned(30)) *% -4658895280553007687
+    let b = (a ^ a.shift_right_unsigned(27)) *% -7723592293110705685
     b ^ b.shift_right_unsigned(31)
 }
 
@@ -69,7 +69,7 @@ fn draw(mut src: Source, n: Int) -> Int {
     let v = match src.replay {
         Some(r) => if i < r.len() { r[i].min(n - 1).max(0) } else { 0 },
         None => {
-            src.state = src.state + -7046029254386353131 //%
+            src.state = src.state +% -7046029254386353131
             mix(src.state).shift_right_unsigned(1) % n
         },
     }
@@ -112,12 +112,12 @@ fn wrapped(name: Str, n: Int) -> Int {
         _ => (64, false),
     }
     if bits == 64 {
-        return n.abs()
+        return if n < 0 { 0 -% n } else { n }
     }
     let span = 1 << bits
     if signed {
         let half = span / 2
-        let m = (n + half) % span
+        let m = (n % span + half) % span
         (if m < 0 { m + span } else { m }) - half
     } else {
         let m = n % span
@@ -379,7 +379,7 @@ fn shrink[T](s: shape.Of[T], body: fn(T), first: Run, size: Int) -> Run {
 pub fn check[T](seed: Int, names: List[Str], s: shape.Of[T], body: fn(T)) -> Str {
     for i in 0..<cases() {
         let size = (i / 3 + 1).min(30)
-        let r = run(s, body, Source { replay: None, state: mix(seed + i), made: [] }, size)
+        let r = run(s, body, Source { replay: None, state: mix(seed +% i), made: [] }, size)
         match r.failed {
             Some(_) => {
                 let best = shrink(s, body, r, size)
@@ -910,15 +910,15 @@ fn compared_ints(mut src: Source) -> Option[(Int, Int)] {
 
 fn changed_int(mut src: Source, n: Int) -> Int {
     match draw(mut src, 7) {
-        0 => n + 1 + draw(mut src, 16), //%
-        1 => n - 1 - draw(mut src, 16), //%
+        0 => n +% 1 +% draw(mut src, 16),
+        1 => n -% 1 -% draw(mut src, 16),
         2 => n ^ (1 << draw(mut src, 64)),
-        3 => 0 - n, //%
+        3 => 0 -% n,
         4 => pick(mut src, interesting()),
         5 => int_of(mut src, 100),
         _ => match compared_ints(mut src) {
-            Some((a, b)) => (if n == a { b } else { a }) + draw(mut src, 3) - 1,
-            None => n * 2,
+            Some((a, b)) => (if n == a { b } else { a }) +% (draw(mut src, 3) - 1),
+            None => n *% 2,
         },
     }
 }
@@ -1161,10 +1161,10 @@ fn nearer(n: Int, fails: fn(Int) -> Bool) -> Int {
     if n == 0 || fails(0) {
         return 0
     }
-    let mut hi = if n < 0 && n != 0 - n && fails(0 - n) { 0 - n } else { n }
+    let mut hi = if n < 0 && n != 0 -% n && fails(0 - n) { 0 - n } else { n }
     // the nearest to 0 that fails, between one that does not and `hi`
     let mut lo = 0
-    while hi - lo > 1 || lo - hi > 1 {
+    while hi - lo > 1 || hi - lo < -1 {
         let mid = lo + (hi - lo) / 2
         if fails(mid) { hi = mid } else { lo = mid }
     }

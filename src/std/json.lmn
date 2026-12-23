@@ -348,7 +348,7 @@ fn put_int_at(mut b: Bytes, at: Int, n: Int) -> Int {
         return put_digits(mut b, at, n, 1)
     }
     // the smallest Int has no positive
-    if n == -n {
+    if n < -9223372036854775807 {
         return put_text_at(mut b, at, n.to_str())
     }
     b[at] = 45
@@ -372,7 +372,7 @@ fn put_digits(mut b: Bytes, at: Int, n: Int, width: Int) -> Int {
     while i > at {
         let q = m / 10
         i = i - 1
-        b[i] = 48 + m - q * 10 //%
+        b[i] = 48 + (m - q * 10)
         m = q
     }
     at + k
@@ -596,17 +596,17 @@ fn stops(w: Int) -> Int {
     let ones = 0x0101010101010101
     // a byte becomes negative when it was 0 for the first two and below 32
     // for the last; a byte from 128 on, part of a longer character, never counts
-    let quotes = (w ^ 0x2222222222222222) - ones //%
-    let slashes = (w ^ 0x5c5c5c5c5c5c5c5c) - ones //%
-    let controls = w - (ones << 5) //%
+    let quotes = (w ^ 0x2222222222222222) -% ones
+    let slashes = (w ^ 0x5c5c5c5c5c5c5c5c) -% ones
+    let controls = w -% (ones << 5)
     (quotes | slashes | controls) & (w ^ -1) & (ones << 7)
 }
 
 // The position, 0 to 7, of the lowest marked byte of `m`, which is not 0.
 fn first_mark(m: Int) -> Int {
-    let below = (m - 1) & (m ^ -1) //%
+    let below = (m -% 1) & (m ^ -1)
     // its lowest bit is set in that byte and each one before it: count them
-    (((below & 0x0101010101010101) * 0x0101010101010101) >> 56) - 1 //%
+    (((below & 0x0101010101010101) *% 0x0101010101010101) >> 56) - 1
 }
 
 // The first byte from `i` on that is `"`, `\` or a control character, or
@@ -714,7 +714,7 @@ fn key_text(s: Str, bs: Bytes, at: Int, end: Int, mut keys: Keys, mut mark: Int)
     let w = bs.i64_le(at)
     let head = if len >= 8 { w } else { w & ((1 << (len * 8)) - 1) }
     let tail = if len > 8 { bs.i64_le(end - 8) } else { 0 }
-    let slot = ((head + tail * 31 + len) * 0x1e3779b97f4a7c15).shift_right_unsigned(58) //%
+    let slot = ((head +% tail *% 31 +% len) *% 0x1e3779b97f4a7c15).shift_right_unsigned(58)
     mark = 1 << slot
     if keys.text.is_empty() {
         return s.slice(at, end)
@@ -982,6 +982,7 @@ fn short_number(bs: Bytes, j: Int, mut m: Int, mut places: Int) -> Int {
     let neg = bs[j] == 45
     let start = if neg { j + 1 } else { j }
     let mut k = start
+    // of a longer number this wraps, and is not used
     let mut v = 0
     let mut after = 0
     while k < n {
@@ -990,7 +991,7 @@ fn short_number(bs: Bytes, j: Int, mut m: Int, mut places: Int) -> Int {
             after = d + 48
             break
         }
-        v = v * 10 + d //%
+        v = v *% 10 +% d
         k = k + 1
     }
     let whole = k - start
@@ -1007,7 +1008,7 @@ fn short_number(bs: Bytes, j: Int, mut m: Int, mut places: Int) -> Int {
                 after = d + 48
                 break
             }
-            v = v * 10 + d //%
+            v = v *% 10 +% d
             k = k + 1
         }
         places = k - point - 1

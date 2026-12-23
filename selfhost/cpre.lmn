@@ -6,6 +6,7 @@
 // limits.h ...) are written here, and so are the few types of the C
 // library's that others need, for a machine without its headers.
 use paths
+use wrapping
 
 pub enum Kind {
     Word,
@@ -896,9 +897,9 @@ fn apply(op: Str, a: Val, b: Val) -> Option[Val] {
             let half = if un && bits == 64 { 1 << 63 } else { 0 }
             let less = |p: Int, q: Int| (p ^ half) < (q ^ half)
             let n = match op {
-                "+" => x + y,
-                "-" => x - y,
-                "*" => x * y,
+                "+" => wrapping.add(x, y),
+                "-" => wrapping.sub(x, y),
+                "*" => wrapping.mul(x, y),
                 "/" | "%" => {
                     if y == 0 {
                         return None
@@ -906,6 +907,8 @@ fn apply(op: Str, a: Val, b: Val) -> Option[Val] {
                     if un && bits == 64 {
                         let (q, r) = (x.to_uint64() / y.to_uint64(), x.to_uint64() % y.to_uint64())
                         if op == "/" { q.to_int() } else { r.to_int() }
+                    } else if op == "/" && y == -1 {
+                        wrapping.sub(0, x)
                     } else if op == "/" {
                         x / y
                     } else {
@@ -1031,7 +1034,7 @@ fn unary(mut self: Eval) -> Option[Val] {
         "-" => match self.unary()? {
             IntVal(n, un, bits) => {
                 let b = bits.max(32)
-                Some(IntVal(fit(-n, un && bits >= 32, b), un && bits >= 32, b))
+                Some(IntVal(fit(wrapping.sub(0, n), un && bits >= 32, b), un && bits >= 32, b))
             },
             Real(f, one) => Some(Real(-f, one)),
             _ => None,
@@ -1040,7 +1043,7 @@ fn unary(mut self: Eval) -> Option[Val] {
         "~" => match self.unary()? {
             IntVal(n, un, bits) => {
                 let b = bits.max(32)
-                Some(IntVal(fit(-n - 1, un && bits >= 32, b), un && bits >= 32, b))
+                Some(IntVal(fit(~n, un && bits >= 32, b), un && bits >= 32, b))
             },
             _ => None,
         },

@@ -298,6 +298,31 @@ fn named_rhs(r: Rhs, mut out: Map[Str, Bool]) {
     }
 }
 
+// Whether an integer `+`, `-` or `*` whose result does not fit panics. The
+// one place that says so, for every backend and `limen eval`: `false` would
+// have them wrap, as `+%`, `-%` and `*%` always do.
+fn overflow_panics() -> Bool {
+    true
+}
+
+// Whether `op` on values of type `t` panics when the result does not fit.
+pub fn checks(op: ast.BinOp, t: types.Ty) -> Bool {
+    match (op, t) {
+        (Add | Sub | Mul, TInt | TFixed(_, _)) => overflow_panics(),
+        _ => false,
+    }
+}
+
+// The operator `op` does the arithmetic of: `+` for `+%`.
+pub fn plain(op: ast.BinOp) -> ast.BinOp {
+    match op {
+        WrapAdd => Add,
+        WrapSub => Sub,
+        WrapMul => Mul,
+        _ => op,
+    }
+}
+
 // The atoms of an rhs that are consumed (ownership moves).
 pub fn consumed(r: Rhs) -> List[Atom] {
     match r {

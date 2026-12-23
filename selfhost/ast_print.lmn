@@ -98,6 +98,9 @@ pub fn op(o: ast.BinOp) -> Str {
         BitXor => "^",
         Shl => "<<",
         Shr => ">>",
+        WrapAdd => "+%",
+        WrapSub => "-%",
+        WrapMul => "*%",
     }
 }
 

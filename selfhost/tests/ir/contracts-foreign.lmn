@@ -1,6 +1,6 @@
 foreign "c" {
     fn abs(n: Int32) -> Int32
-        requires n != -2147483648.to_int32()
+        requires n != (-2147483648).to_int32()
         ensures result >= 0.to_int32()
     fn labs(n: Int) -> Int
         ensures result == n

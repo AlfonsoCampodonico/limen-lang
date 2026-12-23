@@ -86,6 +86,7 @@ use text
 use typecheck
 use types
 use watch
+use wrapping
 
 fn help_rows() -> List[Str] {
     embed("../bin/commands.txt").split("\n").filter(|line| line != "")
@@ -2556,13 +2557,13 @@ fn text_id(text: Str) -> Str {
     let mut i = 0
     while i < whole {
         let w = b.u64_le(i).to_int()
-        h1 = (h1 ^ w) * 0x100000001b3
-        h2 = ((h2 ^ w) * 0x5851f42d4c957f2d) ^ (h2 >> 29)
+        h1 = wrapping.mul(h1 ^ w, 0x100000001b3)
+        h2 = wrapping.mul(h2 ^ w, 0x5851f42d4c957f2d) ^ (h2 >> 29)
         i = i + 8
     }
     while i < n {
-        h1 = (h1 ^ b[i]) * 0x100000001b3
-        h2 = ((h2 ^ b[i]) * 0x5851f42d4c957f2d) ^ (h2 >> 29)
+        h1 = wrapping.mul(h1 ^ b[i], 0x100000001b3)
+        h2 = wrapping.mul(h2 ^ b[i], 0x5851f42d4c957f2d) ^ (h2 >> 29)
         i = i + 1
     }
     hex64(h1) + hex64(h2)

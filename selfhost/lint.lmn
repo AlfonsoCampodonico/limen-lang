@@ -23,6 +23,7 @@ use env
 use loader
 use typecheck
 use walk
+use wrapping
 
 enum Kind {
     // a `let`, a `for` variable, a pattern's name
@@ -474,9 +475,9 @@ fn number(env: Map[Str, ast.Expr], e: ast.Expr) -> Option[Int] {
     match e.desc {
         EInt(k) => Some(k),
         EVar(n) => number(none, env.get(n)?),
-        EUn(Neg, a) => number(env, a).map(|k| -k),
-        EBin(Add, a, b) => Some(number(env, a)? + number(env, b)?),
-        EBin(Sub, a, b) => Some(number(env, a)? - number(env, b)?),
+        EUn(Neg, a) => wrapping.difference(0, number(env, a)?),
+        EBin(Add, a, b) => wrapping.sum(number(env, a)?, number(env, b)?),
+        EBin(Sub, a, b) => wrapping.difference(number(env, a)?, number(env, b)?),
         EMethod(r, "len", _, []) => {
             let x = match r.desc {
                 EVar(n) => env.get(n)?,

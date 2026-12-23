@@ -1153,7 +1153,12 @@ pub fn lower(mut self: Lx, e: ast.Expr) -> ir.Atom {
         },
         EUn(Neg, a) => {
             let x = self.lower(a)
-            self.tmp(ty, Negate(ty, x))
+            // of an integer that is not a literal, 0 - x: the smallest has no
+            // negative
+            match (ty, x) {
+                (TInt | TFixed(_, _), V(_)) => self.tmp(ty, Bin(Sub, ty, AInt(0), x, sp)),
+                _ => self.tmp(ty, Negate(ty, x)),
+            }
         },
         EUn(Not, a) => {
             let x = self.lower(a)
@@ -2488,13 +2493,13 @@ fn bind_list(mut self: Lx, a: ir.Atom, t: types.Ty, p: ast.Pat, ps: List[ast.Pat
     let j = after.len()
     for (i, sub) in after.with_index() {
         if has_bind(sub) {
-            let at = self.tmp(TInt, Bin(Sub, TInt, n, AInt(j - i), p.span))
+            let at = self.tmp(TInt, Bin(WrapSub, TInt, n, AInt(j - i), p.span))
             self.bind_item(a, t, el, at, sub)
         }
     }
     match rest {
         Some(Some(name)) => {
-            let hi = self.tmp(TInt, Bin(Sub, TInt, n, AInt(j), p.span))
+            let hi = self.tmp(TInt, Bin(WrapSub, TInt, n, AInt(j), p.span))
             let v = self.fresh_var(name, t)
             self.emit(Let(v, Prim("list_slice", t, [a, AInt(before.len()), hi], p.span)))
             self.bind(name, v)
@@ -2755,7 +2760,7 @@ fn read_bits(mut self: Lx, raw: ir.Atom, base: types.Ty, f: BitField, sp: ast.Sp
             let i = self.tmp(TInt, Prim("fixed_to_int", base, [n], sp))
             let s = AInt(1 << (len - 1))
             let x = self.tmp(TInt, Bin(BitXor, TInt, i, s, sp))
-            let x = self.tmp(TInt, Bin(Sub, TInt, x, s, sp))
+            let x = self.tmp(TInt, Bin(WrapSub, TInt, x, s, sp))
             self.tmp(f.ty, Prim("int_to_int{w}", TInt, [x], sp))
         },
         _ => {
@@ -3286,7 +3291,7 @@ fn for_start(mut self: Lx, la: ir.Atom, lty: types.Ty, sp: ast.Span) -> (ir.Var,
     let x = self.fresh_var("$x", elt)
     // i < len was checked just above, on a snapshot nothing else can change
     self.emit(Let(x, Get(V(it), lty, [PIndexU(V(i))])))
-    self.emit(Set(i, Bin(Add, TInt, V(i), AInt(1), sp), false))
+    self.emit(Set(i, Bin(WrapAdd, TInt, V(i), AInt(1), sp), false))
     (x, saved)
 }
 
@@ -3638,7 +3643,7 @@ fn lower_stmt(mut self: Lx, s: ast.Stmt) {
             let x = self.fresh_var(n, TInt)
             self.emit(Let(x, Use(V(i))))
             // i < hi, so i + 1 cannot overflow
-            self.emit(Set(i, Bin(Add, TInt, V(i), AInt(1), sp), false))
+            self.emit(Set(i, Bin(WrapAdd, TInt, V(i), AInt(1), sp), false))
             self.bind(n, x)
             // lo <= n < hi in the body, unless the body changes what they read
             let known = self.cur.facts

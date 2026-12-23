@@ -179,6 +179,11 @@ pub fn op_add() -> Int { 0x8B000000 }
 
 pub fn op_sub() -> Int { 0xCB000000 }
 
+// the same, setting the flags
+pub fn op_adds() -> Int { 0xAB000000 }
+
+pub fn op_subs() -> Int { 0xEB000000 }
+
 pub fn op_and() -> Int { 0x8A000000 }
 
 pub fn op_or() -> Int { 0xAA000000 }
@@ -192,6 +197,11 @@ pub fn alu(mut b: Bytes, op: Int, d: Int, n: Int, m: Int) {
 
 pub fn cmp(mut b: Bytes, n: Int, m: Int) {
     alu(mut b, 0xEB000000, zr(), n, m)
+}
+
+// compare n with m >> 63, keeping the sign
+pub fn cmp_sign(mut b: Bytes, n: Int, m: Int) {
+    alu(mut b, 0xEB80FC00, zr(), n, m)
 }
 
 pub fn mul(mut b: Bytes, d: Int, n: Int, m: Int) {
