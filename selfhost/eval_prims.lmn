@@ -455,7 +455,7 @@ fn float_of_bits(n: Int, mbits: Int, bias: Int) -> Float {
         }
         v
     }
-    if negative { 0.0 - v } else { v }
+    if negative { -v } else { v }
 }
 
 // A lane's bits, as many as it takes, the low ones first.

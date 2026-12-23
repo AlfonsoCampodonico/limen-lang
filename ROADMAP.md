@@ -945,8 +945,6 @@ Done:
 
 Next, in order:
 
-- `Simd` operations in the instructions of `--quick` builds, in place of
-  calls to the runtime.
 - Keep the declarations' check between builds, and load modules from a
   cache of their own.
 - Prefer clang for dev builds where both C compilers are installed. On
