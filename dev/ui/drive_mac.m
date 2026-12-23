@@ -30,6 +30,49 @@ static NSMenuItem *line(NSMenu *m, NSInteger tag) {
   }
   return nil;
 }
+// A key pressed in the window: a canvas's step "n", as "S-Left" or "a", with
+// S- for shift, A- for option and C- for command before it.
+static void key(NSWindow *x, const char *name) {
+  static const struct { const char *name; unichar c; } keys[] = {
+    { "Left", NSLeftArrowFunctionKey }, { "Right", NSRightArrowFunctionKey }, { "Up", NSUpArrowFunctionKey }, { "Down", NSDownArrowFunctionKey },
+    { "Home", NSHomeFunctionKey }, { "End", NSEndFunctionKey }, { "PageUp", NSPageUpFunctionKey }, { "PageDown", NSPageDownFunctionKey },
+    { "Delete", NSDeleteFunctionKey }, { "Backspace", NSDeleteCharacter }, { "Enter", NSCarriageReturnCharacter }, { "Tab", NSTabCharacter },
+    { "Escape", 0x1b }, { "F2", NSF2FunctionKey } };
+  NSEventModifierFlags with = 0;
+  for (; name[0] && name[1] == '-'; name += 2) with |= name[0] == 'S' ? NSEventModifierFlagShift : name[0] == 'A' ? NSEventModifierFlagOption : NSEventModifierFlagCommand;
+  NSString *s = @(name);
+  for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) if (strcmp(keys[i].name, name) == 0) s = [NSString stringWithCharacters:&keys[i].c length:1];
+  [NSApp sendEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:with timestamp:0 windowNumber:x.windowNumber context:nil
+                                  characters:s charactersIgnoringModifiers:s isARepeat:NO keyCode:0]];
+}
+static void mouse(NSView *v, NSEventType type, double x, double y) {
+  [v.window sendEvent:[NSEvent mouseEventWithType:type location:[v convertPoint:NSMakePoint(x, y) toView:nil] modifierFlags:0 timestamp:0 windowNumber:v.window.windowNumber
+                                          context:nil eventNumber:0 clickCount:1 pressure:1]];
+}
+static void on_canvas(LimenCanvas *v, char step, const char *text) {
+  double at[4] = { 0 };
+  sscanf(text, "%lf %lf %lf %lf", &at[0], &at[1], &at[2], &at[3]);
+  switch (step) {
+    case 'c': mouse(v, NSEventTypeLeftMouseDown, at[0], at[1]); mouse(v, NSEventTypeLeftMouseUp, at[0], at[1]); break;
+    case 'g':
+      mouse(v, NSEventTypeLeftMouseDown, at[0], at[1]);
+      mouse(v, NSEventTypeLeftMouseDragged, at[2], at[3]);
+      mouse(v, NSEventTypeLeftMouseUp, at[2], at[3]);
+      break;
+    case 'r': mouse(v, NSEventTypeRightMouseDown, at[0], at[1]); break;
+    case 'u': ui_board_wheel(&v->board, at[0], at[1]); break;
+    case 'n': key(v.window, text); break;
+    case 't': [(NSTextView *)v.edit.currentEditor insertText:@(text) replacementRange:NSMakeRange(NSNotFound, 0)]; break;
+    case 'i': {
+      NSMenu *m = ui_popped;
+      NSMenuItem *it = m ? line(m, atoi(text)) : nil;
+      if (!it) { fprintf(stderr, "ui drive: no line %s\n", text); break; }
+      [m cancelTracking];
+      [it.menu performActionForItemAtIndex:[it.menu indexOfItem:it]];
+      break;
+    }
+  }
+}
 static void act(const char *c) {
   if (c[0] == 'm') {
     NSMenuItem *it = line(NSApp.mainMenu, atoi(c + 1));
@@ -53,6 +96,7 @@ static void act(const char *c) {
   if (c[1] && c[0] != 'p' && c[0] != 'q') {
     text = c[3] ? @(c + 3 + (c[3] == ' ')) : @"";
     if (!(u = nth(c[1], c[2] - '0'))) { fprintf(stderr, "ui drive: no widget for %s\n", c); return; }
+    if (c[1] == 'v') { on_canvas((LimenCanvas *)u.inner, c[0], text.UTF8String); return; }
   }
   switch (c[0]) {
     case 'c':

@@ -1,0 +1,65 @@
+/* The std `ui` module's canvases, the part both backends share; it is pasted
+   into limen_ui_gtk.c and limen_ui_mac.m (selfhost/sources.lmn), after
+   ui_event.
+
+   What a canvas hears goes to the program as an event of the widget whose
+   value is one of these kinds, its text the rest: places and distances in
+   thousandths of a point, and the keys held as one number.
+     1 W H  its size     2 X Y TIMES HELD  the button went down
+     3 X Y  moved        4 X Y  went up    5 X Y  the other button went down
+     6 X Y  the wheel    7 HELD KEY  a key, or the text it types
+     8 FROM TO TEXT      the field's text, and what is selected in bytes
+   The pointer and the wheel say more than a program can draw. So of 1, 3 and
+   6 there is one on its way at a time, with its number as the event's change;
+   what comes meanwhile is kept, the last place and the sum of the wheel's,
+   until the program has drawn what came of that one (the operation Y). */
+enum { UI_SIZED = 1, UI_DOWN, UI_MOVED, UI_UP, UI_ASIDE, UI_WHEEL, UI_PRESSED, UI_EDITED };
+enum { UI_SHIFT = 1, UI_ALT = 2, UI_COMMAND = 4 };
+typedef struct { int id; int64_t sent, heard; int sized, moved; double width, height, x, y, dx, dy; } UiBoard;
+
+static long long ui_mil(double x) { return x > -1e9 && x < 1e9 ? (long long)(x * 1000) : 0; }
+static void ui_board_say(UiBoard *b, int what, int64_t nth, double x, double y) {
+  char s[64];
+  snprintf(s, sizeof s, "%lld %lld", ui_mil(x), ui_mil(y));
+  ui_event(b->id, nth, what, s);
+}
+/* all that is kept */
+static void ui_board_flush(UiBoard *b) {
+  if (b->sized) { b->sized = 0; ui_board_say(b, UI_SIZED, ++b->sent, b->width, b->height); }
+  if (ui_mil(b->dx) || ui_mil(b->dy)) {
+    double x = b->dx, y = b->dy;
+    b->dx = b->dy = 0;
+    ui_board_say(b, UI_WHEEL, ++b->sent, x, y);
+  }
+  if (b->moved) { b->moved = 0; ui_board_say(b, UI_MOVED, ++b->sent, b->x, b->y); }
+}
+static void ui_board_next(UiBoard *b) { if (b->heard >= b->sent) ui_board_flush(b); }
+static void ui_board_heard(UiBoard *b, int64_t nth) { b->heard = nth; ui_board_next(b); }
+static void ui_board_size(UiBoard *b, double width, double height) {
+  if (width <= 0 || height <= 0 || (width == b->width && height == b->height)) return;
+  b->width = width;
+  b->height = height;
+  b->sized = 1;
+  ui_board_next(b);
+}
+static void ui_board_move(UiBoard *b, double x, double y) { b->x = x; b->y = y; b->moved = 1; ui_board_next(b); }
+static void ui_board_wheel(UiBoard *b, double dx, double dy) { b->dx += dx; b->dy += dy; ui_board_next(b); }
+/* the others go at once, after what came before them */
+static void ui_board_down(UiBoard *b, double x, double y, int times, int held) {
+  char s[96];
+  ui_board_flush(b);
+  snprintf(s, sizeof s, "%lld %lld %d %d", ui_mil(x), ui_mil(y), times > 1 && times % 2 == 0 ? 2 : 1, held);
+  ui_event(b->id, 0, UI_DOWN, s);
+}
+static void ui_board_at(UiBoard *b, int what, double x, double y) { ui_board_flush(b); ui_board_say(b, what, 0, x, y); }
+/* numbers, a space, and a text */
+static void ui_board_text(UiBoard *b, int what, int64_t seq, long long one, long long two, const char *text) {
+  size_t n = strlen(text) + 64;
+  char *s = malloc(n);
+  if (!s) abort();
+  if (what == UI_EDITED) snprintf(s, n, "%lld %lld %s", one, two, text);
+  else snprintf(s, n, "%lld %s", one, text);
+  ui_board_flush(b);
+  ui_event(b->id, seq, what, s);
+  free(s);
+}

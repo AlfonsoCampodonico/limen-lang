@@ -5,6 +5,11 @@
      cdN X Y click in a drawing, in points of its place in the window
      cKINDN press    tKINDN TEXT type    xKINDN TEXT type and Enter at once
      kKINDN tick    oKINDN I choose    wKINDN I pick a row
+   and for a canvas, whose kind is v:
+     cvN X Y press and let go    gvN X Y X2 Y2 drag    rvN X Y the other button
+     uvN DX DY the wheel    tvN TEXT type in its field    ivN I choose line I
+     of the menu the other button brought up    nvN KEY a key, as Pressed has
+     it, with S- for shift, A- for alt or C- for Ctrl or Command before it
      m I choose line I of the menus    b I press button I of the toolbar
      s I go to place I of the sidebar
      l print the style, on Linux
@@ -37,6 +42,43 @@ static void picture(GtkWidget *ui_window) {
   gsize len;
   const char *d = g_bytes_get_data(gdk_texture_save_to_png_bytes(gsk_renderer_render_texture(gtk_native_get_renderer(GTK_NATIVE(ui_window)), n, NULL)), &len);
   if (write(shots[shot++], d, len) < 0) perror("picture");
+}
+static void on_canvas(LimenCanvas *c, char step, char *text) {
+  static const char *const names[][2] = { { "Enter", "Return" }, { "Backspace", "BackSpace" }, { "PageUp", "Page_Up" }, { "PageDown", "Page_Down" } };
+  double at[4] = { 0 };
+  char *p = text;
+  for (int i = 0; i < 4 && *p; i++) at[i] = g_ascii_strtod(p, &p);
+  switch (step) {
+    case 'c': canvas_down(c, at[0], at[1], 0); canvas_up(c); break;
+    case 'g': canvas_down(c, at[0], at[1], 0); canvas_move(c, at[2], at[3]); canvas_up(c); break;
+    case 'r': canvas_aside(c, at[0], at[1]); break;
+    case 'u': ui_board_wheel(&c->board, at[0], at[1]); break;
+    case 't': {
+      if (!c->text) { fprintf(stderr, "ui drive: no field for %s\n", text); break; }
+      gtk_editable_delete_selection(GTK_EDITABLE(c->text));
+      int to = gtk_editable_get_position(GTK_EDITABLE(c->text));
+      gtk_editable_insert_text(GTK_EDITABLE(c->text), text, -1, &to);
+      gtk_editable_set_position(GTK_EDITABLE(c->text), to);
+      break;
+    }
+    case 'n': {
+      GdkModifierType with = 0;
+      for (; text[0] && text[1] == '-'; text += 2) with |= text[0] == 'S' ? GDK_SHIFT_MASK : text[0] == 'A' ? GDK_ALT_MASK : GDK_CONTROL_MASK;
+      const char *name = text;
+      for (int i = 0; i < 4; i++) if (strcmp(names[i][0], text) == 0) name = names[i][1];
+      guint key = gdk_keyval_from_name(name);
+      if (c->text) { if (!on_field_key(NULL, key, 0, with, c)) fprintf(stderr, "ui drive: the field has %s\n", text); }
+      else if (!on_key(NULL, key, 0, with, c)) on_typed(NULL, text, c);
+      break;
+    }
+    case 'i': {
+      char name[16];
+      snprintf(name, sizeof name, "own.i%d", atoi(text));
+      if (!c->menu || !gtk_widget_activate_action(GTK_WIDGET(c), name, NULL)) fprintf(stderr, "ui drive: no line %s\n", text);
+      if (c->menu) gtk_popover_popdown(GTK_POPOVER(c->menu));
+      break;
+    }
+  }
 }
 static gboolean act(gpointer data) {
   char *c = data, *text = "";
@@ -71,6 +113,7 @@ static gboolean act(gpointer data) {
   if (c[1] && c[0] != 'p' && c[0] != 'q') {
     text = c[3] ? c + 3 + (c[3] == ' ') : "";
     if (!(u = nth(c[1], c[2] - '0'))) { fprintf(stderr, "ui drive: no widget for %s\n", c); return G_SOURCE_REMOVE; }
+    if (c[1] == 'v') { on_canvas((LimenCanvas *)u->inner, c[0], text); return G_SOURCE_REMOVE; }
   }
   switch (c[0]) {
     case 'c':
