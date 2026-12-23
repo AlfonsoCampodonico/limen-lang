@@ -103,6 +103,10 @@ pub enum Node[M] {
     Drawing(Sketch, Str),
     // the same, and the message for a click in it, by where it was
     Clickable(Sketch, Str, fn(Float, Float) -> M),
+    // a drawing as large as the room it is given, which hears the keys, the
+    // pointer and the wheel: what is drawn, what it shows in words, the menu
+    // the other button brings up ([] for none), and the message for each
+    Canvas(Board, Str, List[Entry[M]], fn(Input) -> M),
     ..
 }
 
@@ -133,6 +137,11 @@ pub enum Shape {
     // a line of text, so tall, at this place: beside it, around it or before
     // it, and as high as its middle
     Words(Float, Float, Str, Float, Side, Ink),
+    // shapes seen only inside a box: its left, top, width and height
+    Within(Float, Float, Float, Float, List[Shape]),
+    // a line of text in a face: its place, the text, how tall, bold, italic,
+    // and the rest as in Words
+    Lettered(Float, Float, Str, Float, Bool, Bool, Side, Ink),
     ..
 }
 
@@ -159,11 +168,91 @@ pub enum Ink {
     Blue,
     Purple,
     Grey,
+    Pink,
+    Teal,
+    // the ground that text to edit stands on
+    Paper,
     // red, green and blue, 0 to 255 each
     Rgb(Int, Int, Int),
     // another, seen through: 0.0 is not there and 1.0 is all of it
     Sheer(Ink, Float),
     ..
+}
+
+// What a Canvas shows.
+pub struct Board {
+    // places are in points from its top left corner, and do not scale
+    pub shapes: List[Shape],
+    // a text field over the drawing, which has the keyboard while it is there
+    pub edit: Option[Edit],
+    ..
+}
+
+// One without a field: `{ ui.board(shapes) with edit: Some(e) }` has one.
+pub fn board(shapes: List[Shape]) -> Board {
+    Board { shapes: shapes, edit: None }
+}
+
+// A text field of a Board: where it is, and what it holds.
+pub struct Edit {
+    pub x: Float,
+    pub y: Float,
+    pub width: Float,
+    pub height: Float,
+    pub text: Str,
+    // what is selected, in bytes of the text: the caret is at `to`
+    pub from: Int,
+    pub to: Int,
+    pub bold: Bool,
+    pub italic: Bool,
+    // the keys the program wants before the field does, as Pressed names them
+    pub takes: List[Str],
+    ..
+}
+
+// A plain one that takes no keys: `{ ui.edit(...) with takes: ["Enter"] }`.
+pub fn edit(x: Float, y: Float, width: Float, height: Float, text: Str, from: Int, to: Int) -> Edit {
+    Edit { x: x, y: y, width: width, height: height, text: text, from: from, to: to, bold: false, italic: false, takes: [] }
+}
+
+// What a Canvas hears. Places are in points from its top left corner.
+pub enum Input {
+    // its size, at first and whenever it changes
+    Sized(Float, Float),
+    // the button went down here: 1 for a click, 2 for the second of a double
+    // one
+    Down(Float, Float, Int, Held),
+    // the pointer moved with the button down, also outside the canvas; there
+    // it says so again and again while the pointer is still, so that a
+    // program can scroll
+    Moved(Float, Float),
+    // the button went up
+    Up(Float, Float),
+    // the other button went down, before the menu shows
+    Aside(Float, Float),
+    // the wheel or the trackpad: how much further right and down to look
+    Wheel(Float, Float),
+    // a key, by its name, or the text it types: "Left", "Right", "Up", "Down",
+    // "Enter", "Tab", "Escape", "Backspace", "Delete", "Home", "End",
+    // "PageUp", "PageDown", "F1" to "F12"
+    Pressed(Str, Held),
+    // the field's text and what is selected in it, once the user has changed
+    // either
+    Edited(Str, Int, Int),
+    ..
+}
+
+// The keys held down meanwhile: `command` is Command on macOS and Ctrl on
+// Linux, as in the menus.
+pub struct Held {
+    pub shift: Bool,
+    pub alt: Bool,
+    pub command: Bool,
+    ..
+}
+
+pub fn held(shift: Bool, alt: Bool, command: Bool) -> Held {
+    Held { shift: shift, alt: alt, command: command }
 }
 
 // What is in a toolbar.
@@ -232,10 +321,22 @@ pub enum Icon {
     Server,
     Terminal,
     Lock,
+    Bold,
+    Italic,
+    AlignLeft,
+    AlignMiddle,
+    AlignRight,
+    Undo,
+    Redo,
+    Sum,
+    Table,
+    Percent,
+    Money,
     ..
 }
 
-// Its names: Apple's SF Symbols', and the freedesktop.org icon themes'.
+// Its names: Apple's SF Symbols', and the freedesktop.org icon themes', or a
+// sign to write after "=".
 fn drawn(i: Icon) -> Str {
     let (mac, gtk) = match i {
         Plus => ("plus", "list-add"),
@@ -273,6 +374,24 @@ fn drawn(i: Icon) -> Str {
         Server => ("server.rack", "network-server"),
         Terminal => ("terminal", "utilities-terminal"),
         Lock => ("lock", "changes-prevent"),
+        Bold => ("bold", "format-text-bold"),
+        Italic => ("italic", "format-text-italic"),
+        AlignLeft => ("text.alignleft", "format-justify-left"),
+        AlignMiddle => ("text.aligncenter", "format-justify-center"),
+        AlignRight => ("text.alignright", "format-justify-right"),
+        Undo => ("arrow.uturn.backward", "edit-undo"),
+        Redo => ("arrow.uturn.forward", "edit-redo"),
+        Table => ("tablecells", "x-office-spreadsheet"),
+        // the themes have none for these: the sign itself
+        Sum => {
+            return "sum =∑"
+        },
+        Percent => {
+            return "percent =%"
+        },
+        Money => {
+            return "dollarsign =$"
+        },
     }
     "{mac} {gtk}-symbolic"
 }
@@ -287,7 +406,7 @@ pub enum Window[M] {
 }
 
 // The same, with names.
-struct Aside[M] {
+struct Beyond[M] {
     key: Str,
     title: Str,
     close: M,
@@ -331,58 +450,100 @@ struct Face {
     data: Bytes,
     grow: Bool,
     off: Bool,
+    edit: Option[Edit],
 }
 
 fn plain(kind: Str) -> Face {
-    Face { kind: kind, text: "", hint: "", value: 0, items: [], data: bytes([]), grow: false, off: false }
+    Face { kind: kind, text: "", hint: "", value: 0, items: [], data: bytes([]), grow: false, off: false, edit: None }
+}
+
+fn kind[M](n: Node[M]) -> Str {
+    match n {
+        Column(_) => "c",
+        Row(_) => "r",
+        Scroll(_) => "s",
+        Label(_) => "l",
+        Heading(_) => "h",
+        Text(_) => "t",
+        Button(_, _) | DefaultButton(_, _) => "b",
+        Field(_, _, _) => "f",
+        Check(_, _, _) => "k",
+        Choice(_, _, _) => "o",
+        Progress(_) => "p",
+        Rows(_, _, _) => "w",
+        Image(_, _) => "i",
+        IconButton(_, _, _) => "a",
+        Drawing(_, _) | Clickable(_, _, _) => "d",
+        Canvas(_, _, _, _) => "v",
+        Grow(x) | Disabled(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) => kind(x),
+    }
+}
+
+fn disabled[M](n: Node[M]) -> Bool {
+    match n {
+        Disabled(_) => true,
+        Grow(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) => disabled(x),
+        _ => false,
+    }
 }
 
 fn face[M](n: Node[M]) -> Face {
+    let own = plain(kind(n))
     match n {
-        Column(_) => plain("c"),
-        Row(_) => plain("r"),
-        Scroll(_) => plain("s"),
-        Label(s) => { plain("l") with text: s },
-        Heading(s) => { plain("h") with text: s },
-        Text(s) => { plain("t") with text: s },
-        Button(s, _) => { plain("b") with text: s },
-        DefaultButton(s, _) => { plain("b") with text: s, value: 1 },
-        Field(s, hint, _) => { plain("f") with text: s, hint: hint },
-        Check(s, on, _) => { plain("k") with text: s, value: if on { 1 } else { 0 } },
-        Choice(items, i, _) => { plain("o") with items: items, value: i },
-        Progress(x) => { plain("p") with value: thousandths(x) },
-        Rows(items, i, _) => { plain("w") with items: items, value: i ?? -1 },
+        Column(_) | Row(_) | Scroll(_) => own,
+        Label(s) | Heading(s) | Text(s) | Button(s, _) => { own with text: s },
+        DefaultButton(s, _) => { own with text: s, value: 1 },
+        Field(s, hint, _) => { own with text: s, hint: hint },
+        Check(s, on, _) => { own with text: s, value: if on { 1 } else { 0 } },
+        Choice(items, i, _) => { own with items: items, value: i },
+        Progress(x) => { own with value: thousandths(x) },
+        Rows(items, i, _) => { own with items: items, value: i ?? -1 },
         Grow(x) => { face(x) with grow: true },
         Disabled(x) => { face(x) with off: true },
         Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) => face(x),
-        Image(data, s) => { plain("i") with text: s, data: data },
-        IconButton(i, s, _) => { plain("a") with text: s, hint: drawn(i) },
-        Drawing(d, s) => { plain("d") with text: s, data: traced(d) },
-        Clickable(d, s, _) => { plain("d") with text: s, data: traced(d), value: 1 },
+        Image(data, s) => { own with text: s, data: data },
+        IconButton(i, s, _) => { own with text: s, hint: drawn(i) },
+        Drawing(d, s) => { own with text: s, data: traced(d) },
+        Clickable(d, s, _) => { own with text: s, data: traced(d), value: 1 },
+        // it has no size of its own: it takes the room there is
+        Canvas(b, s, _, _) => { own with text: s, data: traced(sketch(0.0, 0.0, b.shapes)), edit: b.edit, grow: true },
     }
 }
 
 // A drawing as the backends know it (limen_ui_draw.h).
 fn traced(d: Sketch) -> Bytes {
-    let mut out = [number(d.width), number(d.height)]
-    for s in d.shapes {
+    (number(d.width) + number(d.height) + lines(d.shapes)).to_bytes()
+}
+
+fn lines(shapes: List[Shape]) -> Str {
+    let mut out: List[Str] = []
+    for s in shapes {
         out.push(match s {
             Stroke(at, w, ink) => "s " + number(w) + coloured(ink, 1.0) + points(at),
             Fill(at, ink) => "f " + coloured(ink, 1.0) + points(at),
             Box(x, y, w, h, ink) => "b " + number(x) + number(y) + number(w) + number(h) + coloured(ink, 1.0),
             Disc(x, y, r, ink) => "d " + number(x) + number(y) + number(r) + coloured(ink, 1.0),
             Ring(x, y, r, w, ink) => "o " + number(x) + number(y) + number(r) + number(w) + coloured(ink, 1.0),
-            Words(x, y, text, size, side, ink) => {
-                let on = match side {
-                    Beside => "0 ",
-                    Around => "1 ",
-                    Before => "2 ",
-                }
-                "w " + number(x) + number(y) + number(size) + on + coloured(ink, 1.0) + "{text.len()} {text} "
-            },
+            Words(x, y, text, size, side, ink) => written(x, y, text, size, 0, side, ink),
+            Lettered(x, y, text, size, bold, italic, side, ink) => written(x, y, text, size, face_of(bold, italic), side, ink),
+            Within(x, y, w, h, inner) => "( " + number(x) + number(y) + number(w) + number(h) + lines(inner) + ") ",
         })
     }
-    out.join("").to_bytes()
+    out.join("")
+}
+
+fn written(x: Float, y: Float, text: Str, size: Float, face: Int, side: Side, ink: Ink) -> Str {
+    let on = match side {
+        Beside => 0,
+        Around => 1,
+        Before => 2,
+    }
+    "w " + number(x) + number(y) + number(size) + "{on} {face} " + coloured(ink, 1.0) + "{text.len()} {text} "
+}
+
+// 1 for bold and 2 for italic.
+fn face_of(bold: Bool, italic: Bool) -> Int {
+    (if bold { 1 } else { 0 }) + (if italic { 2 } else { 0 })
 }
 
 fn points(at: List[(Float, Float)]) -> Str {
@@ -407,6 +568,9 @@ fn coloured(ink: Ink, much: Float) -> Str {
         Blue => own(-8),
         Purple => own(-9),
         Grey => own(-10),
+        Paper => own(-11),
+        Pink => own(-12),
+        Teal => own(-13),
         Rgb(r, g, b) => own(r.max(0).min(255) * 65536 + g.max(0).min(255) * 256 + b.max(0).min(255)),
         Sheer(i, x) => coloured(i, much * x),
     }
@@ -444,11 +608,13 @@ struct Shown[M] {
     kids: List[Shown[M]],
 }
 
-// What the user changed in a widget: its text and value now, and how many
-// changes there have been.
+// What the user changed in a widget: its text and value now, what is
+// selected in a canvas's field, and how many changes there have been.
 struct Live {
     text: Str,
     value: Int,
+    from: Int,
+    to: Int,
     seq: Int,
 }
 
@@ -459,6 +625,11 @@ struct Out {
     ops: List[Str],
     next: Int,
     live: Map[Int, Live],
+    // the canvases that wait to hear that the program has kept up, each with
+    // the number of the last event it took in
+    heard: Map[Int, Int],
+    // the canvas whose menu was asked for
+    asked: Option[Int],
 }
 
 // An operation: how many fields, then each as its length and its bytes.
@@ -474,6 +645,7 @@ fn op(mut o: Out, fields: List[Str]) {
 fn now(o: Out, id: Int, f: Face) -> Face {
     match o.live.get(id) {
         Some(l) if f.kind == "f" => { f with text: l.text },
+        Some(l) if f.kind == "v" => { f with edit: f.edit.map(|e| { e with text: l.text, from: l.from, to: l.to }) },
         Some(l) => { f with value: l.value },
         None => f,
     }
@@ -517,6 +689,9 @@ fn dress(mut o: Out, id: Int, a: Face, b: Face) {
     if a.value != b.value || a.items != b.items {
         op(mut o, ["V", "{id}", "{seq}", "{b.value}"])
     }
+    if a.edit != b.edit {
+        op(mut o, ["K", "{id}", "{seq}"] + (b.edit.map(|e| placed(e)) ?? []))
+    }
     if a.off != b.off {
         op(mut o, ["E", "{id}", if b.off { "0" } else { "1" }])
     }
@@ -525,10 +700,18 @@ fn dress(mut o: Out, id: Int, a: Face, b: Face) {
     }
     match o.live.get(id) {
         Some(l) => {
-            o.live[id] = Live { text: b.text, value: b.value, seq: l.seq }
+            o.live[id] = match b.edit {
+                Some(e) => Live { text: e.text, value: 0, from: e.from, to: e.to, seq: l.seq },
+                None => Live { text: b.text, value: b.value, from: 0, to: 0, seq: l.seq },
+            }
         },
         None => {},
     }
+}
+
+// A canvas's field as the backends know it.
+fn placed(e: Edit) -> List[Str] {
+    [number(e.x), number(e.y), number(e.width), number(e.height), "{e.from}", "{e.to}", "{face_of(e.bold, e.italic)}", e.text] + e.takes
 }
 
 fn make[M](n: Node[M], mut o: Out) -> Shown[M] {
@@ -564,7 +747,7 @@ fn change[M](s: Shown[M], n: Node[M], mut o: Out) -> Shown[M] {
     let want = children(n)
     let mut kids: List[Shown[M]] = []
     for (i, c) in want.with_index() {
-        if i < s.kids.len() && s.kids[i].face.kind == face(c).kind {
+        if i < s.kids.len() && s.kids[i].face.kind == kind(c) {
             kids.push(change(s.kids[i], c, mut o))
             continue
         }
@@ -586,7 +769,7 @@ fn change[M](s: Shown[M], n: Node[M], mut o: Out) -> Shown[M] {
 // All of window `win`: another kind of node at the top replaces it.
 fn redraw[M](win: Int, shown: Option[Shown[M]], n: Node[M], mut o: Out) -> Shown[M] {
     match shown {
-        Some(s) if s.face.kind == face(n).kind => change(s, n, mut o),
+        Some(s) if s.face.kind == kind(n) => change(s, n, mut o),
         _ => {
             match shown {
                 Some(s) => forget(s, mut o),
@@ -627,14 +810,14 @@ struct Pane[M] {
 }
 
 // The first window's content, and the other windows, one for each key.
-fn windows[M](n: Node[M]) -> (Node[M], List[Aside[M]]) {
+fn windows[M](n: Node[M]) -> (Node[M], List[Beyond[M]]) {
     match n {
         Windows(x, ws) => {
-            let mut one: List[Aside[M]] = []
+            let mut one: List[Beyond[M]] = []
             for w in ws {
                 let Window(key, title, close, content) = w
                 if !one.any(|x| x.key == key) {
-                    one.push(Aside { key: key, title: title, close: close, content: content })
+                    one.push(Beyond { key: key, title: title, close: close, content: content })
                 }
             }
             (x, one)
@@ -703,14 +886,14 @@ fn content[M](panes: List[Pane[M]], id: Int, n: Node[M]) -> Option[Node[M]] {
     if id == 0 { Some(windows(n).0) } else { window(panes, id, n).map(|w| w.content) }
 }
 
-fn window[M](panes: List[Pane[M]], id: Int, n: Node[M]) -> Option[Aside[M]] {
+fn window[M](panes: List[Pane[M]], id: Int, n: Node[M]) -> Option[Beyond[M]] {
     let p = panes.filter(|p| p.id == id).get(0)?
     windows(n).1.filter(|w| w.key == p.key).get(0)
 }
 
 // The message for what the user did to widget `id`; None when the view no
 // longer has it.
-fn said[M](panes: List[Pane[M]], id: Int, seq: Int, value: Int, text: Str, mut o: Out) -> Option[M] {
+fn said[M](panes: List[Pane[M]], id: Int, seq: Int, value: Int, text: Str, latest: fn() -> Node[M], mut o: Out) -> Option[M] {
     let n = panes.flat_map(|p| match find(p.shown, id) {
         Some(n) => [n],
         None => [],
@@ -724,9 +907,25 @@ fn said[M](panes: List[Pane[M]], id: Int, seq: Int, value: Int, text: Str, mut o
             let at = text.split(" ").map(|s| (s.parse_int() ?? 0).to_float() / 1000.0)
             return Some(f(at.get(0) ?? 0.0, at.get(1) ?? 0.0))
         },
+        Canvas(_, _, _, f) => {
+            let what = input(value, text)?
+            match what {
+                Sized(_, _) | Moved(_, _) | Wheel(_, _) => { o.heard[id] = seq },
+                Aside(_, _) => { o.asked = Some(id) },
+                Edited(s, from, to) => {
+                    o.live[id] = Live { text: s, value: 0, from: from, to: to, seq: seq }
+                    // typed into a field the program has done with
+                    if !latest_of(panes, id, latest()).any(|n| edits(n)) {
+                        return None
+                    }
+                },
+                _ => {},
+            }
+            return Some(f(what))
+        },
         _ => {},
     }
-    o.live[id] = Live { text: text, value: value, seq: seq }
+    o.live[id] = Live { text: text, value: value, from: 0, to: 0, seq: seq }
     match n {
         Field(_, _, f) => Some(f(text)),
         Check(_, _, f) => Some(f(value != 0)),
@@ -734,6 +933,57 @@ fn said[M](panes: List[Pane[M]], id: Int, seq: Int, value: Int, text: Str, mut o
         Rows(items, _, f) if value >= 0 && value < items.len() => Some(f(value)),
         _ => None,
     }
+}
+
+// What a canvas heard, out of the backends' number for its kind and the rest:
+// places in thousandths, and the keys held as 1 for shift, 2 for alt and 4
+// for command.
+fn input(what: Int, text: Str) -> Option[Input] {
+    let parts = text.split(" ")
+    let whole = |i: Int| (parts.get(i) ?? "").parse_int() ?? 0
+    let at = |i: Int| whole(i).to_float() / 1000.0
+    let keys = |i: Int| held(whole(i) % 2 == 1, whole(i) / 2 % 2 == 1, whole(i) / 4 % 2 == 1)
+    match what {
+        1 => Some(Sized(at(0), at(1))),
+        2 => Some(Input.Down(at(0), at(1), whole(2), keys(3))),
+        3 => Some(Moved(at(0), at(1))),
+        4 => Some(Input.Up(at(0), at(1))),
+        5 => Some(Aside(at(0), at(1))),
+        6 => Some(Wheel(at(0), at(1))),
+        7 => Some(Pressed(parts.skip(1).join(" "), keys(0))),
+        8 => Some(Edited(parts.skip(2).join(" "), whole(0), whole(1))),
+        _ => None,
+    }
+}
+
+fn edits[M](n: Node[M]) -> Bool {
+    match n {
+        Canvas(b, _, _, _) => b.edit.is_some(),
+        _ => false,
+    }
+}
+
+// Widget `id` as it is in the view `n`, which may not be on screen yet: the
+// one of its kind in its place, or [].
+fn latest_of[M](panes: List[Pane[M]], id: Int, n: Node[M]) -> List[Node[M]] {
+    panes.flat_map(|p| match content(panes, p.id, n) {
+        Some(x) => same(p.shown, id, x),
+        None => [],
+    })
+}
+
+fn same[M](s: Shown[M], id: Int, n: Node[M]) -> List[Node[M]] {
+    if s.face.kind != kind(n) {
+        return []
+    }
+    if s.id == id {
+        return [core(n)]
+    }
+    let new = children(n)
+    s.kids.with_index().flat_map(|x| match new.get(x.0) {
+        Some(c) => same(x.1, id, c),
+        None => [],
+    })
 }
 
 // ---------- menus ----------
@@ -766,6 +1016,33 @@ fn entry[M](e: Entry[M], on: Bool) -> List[Choosable[M]] {
         Off(x) => entry(x, false),
         Line => [Choosable { fields: ["-", "", "", ""], msg: None }],
         Submenu(m) => listed(m),
+    }
+}
+
+// The lines of the menu the other button brings up in a canvas.
+fn aside[M](n: Node[M]) -> List[Choosable[M]] {
+    match n {
+        Canvas(_, _, entries, _) => entries.flat_map(|e| entry(e, true)),
+        _ => [],
+    }
+}
+
+// Tell the canvases what they wait for, once the view shows what came of it:
+// that there may be more, and the menu that was asked for.
+fn answer[M](panes: List[Pane[M]], mut o: Out) {
+    for (id, nth) in o.heard.entries() {
+        op(mut o, ["Y", "{id}", "{nth}"])
+    }
+    o.heard = map()
+    if let Some(id) = o.asked {
+        let fields = panes.flat_map(|p| match find(p.shown, id) {
+            Some(n) => aside(n),
+            None => [],
+        }).flat_map(|c| c.fields)
+        if !fields.is_empty() {
+            op(mut o, ["U", "{id}"] + fields)
+        }
+        o.asked = None
     }
 }
 
@@ -823,8 +1100,8 @@ fn gone[M](n: Node[M], i: Int, title: Str) -> Option[M] {
 
 // The message of the line that was number `i` and says `text`, if it still
 // does and can be used.
-fn chosen[M](n: Node[M], i: Int, text: Str) -> Option[M] {
-    let c = menus(n).get(i)?
+fn chosen[M](lines: List[Choosable[M]], i: Int, text: Str) -> Option[M] {
+    let c = lines.get(i)?
     if c.fields[1] == text { c.msg } else { None }
 }
 
@@ -848,7 +1125,7 @@ pub fn run[S, M](ui: Ui, title: Str, first: S, inbox: Chan[M], view: fn(S) -> No
     // however this ends, a cancelled task included, the window goes
     defer limen_ui_close()
     let mut state = first
-    let mut o = Out { ops: [], next: 0, live: map() }
+    let mut o = Out { ops: [], next: 0, live: map(), heard: map(), asked: None }
     let mut panes = draw([], view(state), mut o)
     flush(mut o)
     // the window has taken in the last changes; until then steps gather
@@ -857,6 +1134,7 @@ pub fn run[S, M](ui: Ui, title: Str, first: S, inbox: Chan[M], view: fn(S) -> No
     while true {
         if dirty && ready {
             panes = draw(panes, view(state), mut o)
+            answer(panes, mut o)
             dirty = false
             if !o.ops.is_empty() {
                 flush(mut o)
@@ -882,7 +1160,9 @@ pub fn run[S, M](ui: Ui, title: Str, first: S, inbox: Chan[M], view: fn(S) -> No
                         // window shows: the state has all that was typed
                         content(panes, value, view(state)).flat_map(|n| entered(n))
                     } else if id == -4 {
-                        content(panes, seq, view(state)).flat_map(|n| chosen(n, value, text))
+                        content(panes, seq, view(state)).flat_map(|n| chosen(menus(n), value, text))
+                    } else if id == -7 {
+                        chosen(latest_of(panes, seq, view(state)).flat_map(|n| aside(n)), value, text)
                     } else if id == -5 {
                         content(panes, seq, view(state)).flat_map(|n| used(n, value, text))
                     } else if id == -6 {
@@ -893,7 +1173,7 @@ pub fn run[S, M](ui: Ui, title: Str, first: S, inbox: Chan[M], view: fn(S) -> No
                     } else {
                         // the view has the last word on what a widget holds
                         dirty = true
-                        said(panes, id, seq, value, text, mut o)
+                        said(panes, id, seq, value, text, || view(state), mut o)
                     }
                 },
                 None => None,
@@ -1077,7 +1357,7 @@ pub fn start[S, M](first: S, view: fn(S) -> Node[M], step: fn(mut S, M)) -> Tria
 
 // Every widget of a window, in order, with whether it can be used.
 fn all[M](n: Node[M], on: Bool) -> List[(Node[M], Bool)] {
-    let on = on && !face(n).off
+    let on = on && !disabled(n)
     let mut out = [(core(n), on)]
     for c in children(n) {
         out = out + all(c, on)
@@ -1137,6 +1417,15 @@ pub fn click_at[S, M](mut self: Trial[S, M], text: Str, x: Float, y: Float) -> B
     })
 }
 
+// Give `what` to the canvas that `text` says the words for; false when there
+// is none in use.
+pub fn hear[S, M](mut self: Trial[S, M], text: Str, what: Input) -> Bool {
+    self.act(|n| match n {
+        Canvas(_, s, _, f) if s == text => Some(f(what)),
+        _ => None,
+    })
+}
+
 // Do what `pick` finds around the first window that has it.
 fn first[S, M](mut self: Trial[S, M], pick: fn(Node[M]) -> Option[M]) -> Bool {
     let v = self.view
@@ -1161,12 +1450,13 @@ pub fn enter[S, M](mut self: Trial[S, M], hint: Str, text: Str) -> Bool {
     })
 }
 
-// Choose the menus' line that says `text`; false when there is none or it
-// is not for use.
+// Choose the menus' line that says `text`, or that of a canvas's own menu;
+// false when there is none or it is not for use.
 pub fn menu[S, M](mut self: Trial[S, M], text: Str) -> Bool {
     let v = self.view
     let (x, ws) = windows(v(self.state))
-    for c in menus(x) + ws.flat_map(|w| menus(w.content)) {
+    let own = everything(v(self.state)).flat_map(|x| if x.1 { aside(x.0) } else { [] })
+    for c in menus(x) + ws.flat_map(|w| menus(w.content)) + own {
         match c.msg {
             Some(m) if c.fields[1] == text => {
                 self.tell(m)
@@ -1217,6 +1507,6 @@ pub fn shows[S, M](self: Trial[S, M], text: Str) -> Bool {
     let v = self.view
     everything(v(self.state)).any(|x| {
         let f = face(x.0)
-        f.text == text && f.kind != "c" && f.kind != "r" && f.kind != "s" || f.items.contains(text)
+        f.edit.map(|e| e.text) == Some(text) || f.text == text && f.kind != "c" && f.kind != "r" && f.kind != "s" || f.items.contains(text)
     })
 }
