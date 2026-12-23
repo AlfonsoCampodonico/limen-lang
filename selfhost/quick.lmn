@@ -141,11 +141,10 @@ fn kinds(mut self: Quick, t: types.Ty) -> List[Bool] {
         None => {},
     }
     let s = self.m.lay.shape(t)
-    let last = s.size - (s.size - 1) / 8 * 8
     let boxed = self.m.lay.is_boxed(t)
     let w = if boxed {
         [false]
-    } else if s.size > 32 || !(last == 1 || last == 2 || last == 4 || last == 8) || self.odd(t) {
+    } else if s.size > 32 || self.odd(t) {
         []
     } else {
         self.m.lay.words(t)
@@ -154,7 +153,9 @@ fn kinds(mut self: Quick, t: types.Ty) -> List[Bool] {
     w
 }
 
-// Whether a type has a part words are awkward for: a small float, an array.
+// Whether a type is one words are awkward for, or has a part that is: a
+// small float, an array, or a struct whose last word is not 1, 2, 4 or 8
+// bytes (three Bools).
 fn odd(mut self: Quick, t: types.Ty) -> Bool {
     match t {
         TFloat32 | TArray(..) | TSimd(..) => true,
@@ -162,6 +163,10 @@ fn odd(mut self: Quick, t: types.Ty) -> Bool {
             let boxed = self.m.lay.is_boxed(t)
             if boxed {
                 return false
+            }
+            let size = self.size_of(t)
+            if ![1, 2, 4, 8].contains(size - (size - 1) / 8 * 8) {
+                return true
             }
             let parts = if self.m.lay.is_enum(t) { lower.variants(self.m.ro, t).flat_map(|v| v.1) } else { lower.field_types(self.m.ro, t).map(|f| f.1) }
             for p in parts {

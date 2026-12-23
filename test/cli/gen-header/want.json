@@ -1,0 +1,351 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "gen writes the module",
+      "run": [
+        "limen",
+        "gen",
+        "limentest.h",
+        "--lib",
+        "limentest",
+        "--as",
+        "vt_fixed_out.a=Out",
+        "--as",
+        "vt_fixed_out.b=Out",
+        "--as",
+        "vt_fixed_out.c=Out",
+        "--as",
+        "vt_slow_out.out=Out",
+        "--as",
+        "vt_times.f=Kept",
+        "--as",
+        "vt_big_bump.b=mut",
+        "--as",
+        "vt_fixed_bump.y=mut",
+        "-o",
+        "limentest.lmn"
+      ],
+      "exit": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    {
+      "name": "the module is as expected",
+      "run": [
+        "sh",
+        "-c",
+        "sed 's/ read for .*/ read for PLATFORM./' limentest.lmn | diff - limentest.want"
+      ],
+      "exit": 0,
+      "stdout": ""
+    },
+    {
+      "name": "the module is formatted",
+      "run": [
+        "limen",
+        "fmt",
+        "--check",
+        "limentest.lmn"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "its functions call the library",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "foreign=limentest"
+      ],
+      "exit": 0,
+      "stdout": "2.1-test 9 9223372036854775807 4294967295 0.5 12 Handle { addr: -1 }\n18 -7 65535\n-5 60000 -100000\n42 10\n87654321\n43207.0\nlimentest.Big { a: 4, b: 6, on: 1, h: Handle { addr: 11 }, x: 3.0 } -3\n8.0 24\nSome(1) Some(2) Some(3)\n6 slow (1, 2)\n"
+    },
+    {
+      "name": "-D, --blocking, a result's type",
+      "run": [
+        "limen",
+        "gen",
+        "limentest.h",
+        "--lib",
+        "limentest",
+        "-DVT_EXTRA=41",
+        "--blocking",
+        "vt_slow_len,vt_slow_name",
+        "--as",
+        "vt_slow_name=Handle"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "pub fn VT_EXTRA_IS() -> Int32 { 42 }",
+        "pub blocking fn vt_slow_len(s: Str, ms: Int) -> Int",
+        "pub blocking fn vt_slow_name(ms: Int) -> Handle",
+        "pub fn vt_fixed_bump(mut x: Int16, mut y: Bytes)"
+      ]
+    },
+    {
+      "write": {
+        "inc/part.h": "#define PART 7\nint part(void);\n",
+        "outer.h": "#include <part.h>\n#define WHOLE (PART + 1)\nint whole(int *n);\n"
+      }
+    },
+    {
+      "name": "-I, and only the header's own",
+      "run": [
+        "limen",
+        "gen",
+        "outer.h",
+        "--lib",
+        "x",
+        "-I",
+        "inc"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "pub fn WHOLE() -> Int32 { 8 }",
+        "pub fn whole(mut n: Int32) -> Int32"
+      ],
+      "stdout_lacks": [
+        "fn PART",
+        "fn part"
+      ]
+    },
+    {
+      "name": "an #include not found",
+      "run": [
+        "limen",
+        "gen",
+        "outer.h",
+        "--lib",
+        "x"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr_has": [
+        "limen: outer.h:1: "
+      ]
+    },
+    {
+      "name": "no --lib",
+      "run": [
+        "limen",
+        "gen",
+        "limentest.h"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "limen: gen needs the library that has limentest.h's functions: --lib z for libz, --lib c for the C library"
+      ]
+    },
+    {
+      "name": "a bad --lib",
+      "run": [
+        "limen",
+        "gen",
+        "limentest.h",
+        "--lib",
+        "-lz"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "limen: --lib -lz: a library's name is what follows `-l`, as in --lib z"
+      ]
+    },
+    {
+      "name": "no such header",
+      "run": [
+        "limen",
+        "gen",
+        "nowhere.h",
+        "--lib",
+        "x"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr_has": [
+        "limen: nowhere.h: "
+      ]
+    },
+    {
+      "name": "--as with no =",
+      "run": [
+        "limen",
+        "gen",
+        "limentest.h",
+        "--lib",
+        "limentest",
+        "--as",
+        "vt_neg8"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "limen: --as takes FUNCTION.PARAMETER=KIND, or FUNCTION=KIND for its result"
+      ]
+    },
+    {
+      "name": "--as of no function",
+      "run": [
+        "limen",
+        "gen",
+        "limentest.h",
+        "--lib",
+        "limentest",
+        "--as",
+        "vt_nope.x=Out"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr_has": [
+        "limen: --as vt_nope.x: limentest.h declares no function vt_nope"
+      ]
+    },
+    {
+      "name": "--as of no parameter",
+      "run": [
+        "limen",
+        "gen",
+        "limentest.h",
+        "--lib",
+        "limentest",
+        "--as",
+        "vt_dec16.y=Out"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr_has": [
+        "limen: --as vt_dec16.y: vt_dec16's parameters are x"
+      ]
+    },
+    {
+      "name": "--as that does not fit",
+      "run": [
+        "limen",
+        "gen",
+        "limentest.h",
+        "--lib",
+        "limentest",
+        "--as",
+        "vt_dec16.x=Out"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr_has": [
+        "limen: --as vt_dec16.x"
+      ]
+    },
+    {
+      "name": "--blocking of no function",
+      "run": [
+        "limen",
+        "gen",
+        "limentest.h",
+        "--lib",
+        "limentest",
+        "--blocking",
+        "vt_nope"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr_has": [
+        "limen: --blocking vt_nope: limentest.h declares no such function"
+      ]
+    },
+    {
+      "name": "--client with a header",
+      "run": [
+        "limen",
+        "gen",
+        "limentest.h",
+        "--lib",
+        "limentest",
+        "--client"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "limen: --client is for a schema, and limentest.h is a C header"
+      ]
+    },
+    {
+      "name": "--lib with a schema",
+      "run": [
+        "limen",
+        "gen",
+        "a.yaml",
+        "--lib",
+        "z"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "limen: --lib is for a C header, HEADER.h"
+      ]
+    },
+    {
+      "name": "two headers",
+      "run": [
+        "limen",
+        "gen",
+        "a.h",
+        "b.h"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "limen: gen takes one SCHEMA or HEADER.h"
+      ]
+    },
+    {
+      "name": "nothing to read",
+      "run": [
+        "limen",
+        "gen"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "limen: gen needs a SCHEMA (a CustomResourceDefinition or an OpenAPI description, in YAML or JSON) or a C library's HEADER.h"
+      ]
+    },
+    {
+      "write": {
+        "loud.h": "#if !defined(READY)\n#error \"define READY first\"\n#endif\nint go(void);\n"
+      }
+    },
+    {
+      "name": "#error",
+      "run": [
+        "limen",
+        "gen",
+        "loud.h",
+        "--lib",
+        "x"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr_has": [
+        "limen: loud.h:2: "
+      ]
+    },
+    {
+      "name": "zlib, where it is installed",
+      "run": [
+        "limen",
+        "gen",
+        "zlib.h",
+        "--lib",
+        "z"
+      ],
+      "when": "test -f /usr/include/zlib.h",
+      "exit": 0,
+      "stdout_has": [
+        "pub fn crc32(crc: UInt64, buf: Bytes, len: UInt32) -> UInt64",
+        "pub fn Z_OK() -> Int32 { 0 }"
+      ]
+    }
+  ]
+}
