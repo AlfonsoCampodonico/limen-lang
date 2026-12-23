@@ -1,0 +1,144 @@
+// Simd values in every place a value can be, and passed every way one can.
+type Four = Simd[Float32, 4]
+
+struct Small {
+    v: Simd[Float32, 2],
+    n: Int32,
+}
+
+struct Big {
+    name: Str,
+    v: Simd[Int, 4],
+    m: Simd[Bool, 4],
+}
+
+enum Shape {
+    Point(Simd[Float32, 2]),
+    Box(Simd[Float, 4], Str),
+    Empty,
+}
+
+interface Area {
+    fn area(self, by: Four) -> Four
+}
+
+struct Square {
+    side: Four,
+}
+
+fn area(self: Square, by: Four) -> Four {
+    self.side * self.side * by
+}
+
+@const
+fn ones() -> Simd[Int32, 4] {
+    splat(1)
+}
+
+fn many(a: Int, b: Simd[UInt8, 16], c: Float, d: Simd[Int16, 2], e: Str, f: Simd[Float, 8], g: Small) -> Simd[Float, 8] {
+    let k = a.to_float() + c + d[0].to_int().to_float() + d[1].to_int().to_float() + b[15].to_int().to_float() + e.len().to_float() + g.n.to_int().to_float()
+    f + splat(k) + splat(g.v.sum().to_float())
+}
+
+fn grow(mut v: Four, mut b: Big) {
+    v = v + splat(1.0)
+    b.v = b.v * b.v
+    b.m = b.v.gt(splat(10))
+}
+
+fn first[T](xs: List[T]) -> Option[T] {
+    xs.first()
+}
+
+fn total(xs: List[Four]) -> Four {
+    let mut t: Four = splat(0.0)
+    for x in xs {
+        t = t + x
+    }
+    t
+}
+
+fn find(xs: List[Four], least: Float32) -> Result[Four, Str] {
+    for x in xs {
+        if x.sum() > least { return Ok(x) }
+    }
+    Err("none")
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let four: Four = [1.0, 2.0, 3.0, 4.0]
+    let small = Small { v: [0.5, 1.5], n: 7 }
+    out.print("{many(1, splat(3), 2.5, [-4, 9], "héllo", [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], small)} {small}")
+
+    let mut v = four
+    let mut big = Big { name: "b", v: [1, 2, 3, 4], m: splat(false) }
+    let before = big
+    grow(mut v, mut big)
+    out.print("{v} {big} {before} {big == before} {before == before}")
+
+    // lists, maps, tuples, options, enums
+    let mut fs: List[Four] = [four, v]
+    fs.push(four * v)
+    let held = fs
+    fs.push(splat(0.25))
+    fs[0] = -four
+    out.print("{fs} {held.len()} {fs.contains(v)} {fs.contains(splat(9.0))} {fs.reverse().take(2)} {fs.skip(1).take(2)}")
+    out.print("{first(fs)} {fs.get(9)} {(fs + held).len()} {fs.map(|x| x.sum())} {fs.filter(|x| x.sum() > 1.0).len()} {total(fs)}")
+    fs.truncate(1)
+    out.print("{fs} {find(held, 10.5)} {find(held, 1000.0)}")
+    let mut m: Map[Str, Four] = map()
+    m["a"] = four
+    m["b"] = v
+    m["a"] = m["a"] + m["b"]
+    out.print("{m} {m.get("a")} {m.get("z")} {m.values()} {m == m}")
+    let shapes = [Point([1.0, 2.0]), Box([1.0, 2.0, 3.0, 4.0], "x"), Empty]
+    for s in shapes {
+        let t = match s {
+            Point(p) => "point {p.sum()} {p}",
+            Box(b, n) => "box {n} {b.max_lane()} {b}",
+            Empty => "empty",
+        }
+        out.print("{t} {s} {s == shapes[1]}")
+    }
+    let (p, q) = (four, ones())
+    out.print("{p} {q} {(p, q)}")
+    let nested: Array[Simd[Int8, 2], 3] = [[1, 2], [3, 4], [5, 6]]
+    out.print("{nested} {nested[1][1]} {nested.to_list()} {nested.get(2)} {nested.get(3)} {nested.contains([3, 4])}")
+
+    // closures, dyn, channels, select, tasks, shared
+    let mut count = 0
+    let add = |x: Four| x + four
+    let twice = |f: fn(Four) -> Four, x: Four| f(f(x))
+    out.print("{twice(add, splat(10.0))}")
+    let shape: dyn Area = Square { side: four }
+    out.print("{shape.area(splat(2.0))}")
+    let c: Chan[Simd[Int, 8]] = channel(2)
+    c.send(splat(5))
+    c.send([1, 2, 3, 4, 5, 6, 7, 8])
+    c.close()
+    while let Some(x) = c.recv() {
+        count = count + x.sum()
+    }
+    out.print("{count}")
+    let d: Chan[Four] = channel(1)
+    let e: Chan[Simd[Bool, 2]] = channel(1)
+    for i in 0..<2 {
+        select {
+            d.send(four * splat(i.to_float32())) => out.print("sent"),
+            got = d.recv() => out.print("got {got}"),
+            got = e.recv() => out.print("never {got}"),
+        }
+    }
+    let sums = group g {
+        for i in 0..<3 {
+            g.go(|| four * splat(i.to_float32()))
+        }
+    }
+    out.print("{sums}")
+    let s = shared(four)
+    s.update(|x| x * x)
+    out.print("{s.get()}")
+    s.set(splat(1.5))
+    out.print("{s.get()}")
+}

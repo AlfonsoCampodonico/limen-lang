@@ -1346,7 +1346,7 @@ fn walk(mut self: Quick, c: Cursor, t: types.Ty, steps: List[ir.Step], own: Bool
                 c = Cursor { words: [], off: 0, inside: false, at: self.item(data, i, e) }
                 u = e
             },
-            (PIndexU(a) | PIndex(a, _), TArray(e, TLen(n))) => {
+            (PIndexU(a) | PIndex(a, _), TArray(e, TLen(n)) | TSimd(e, TLen(n))) => {
                 let i = self.operand(a)
                 match s {
                     PIndex(_, sp) => self.in_range(i, -1, n, sp),
@@ -1819,7 +1819,7 @@ fn bin(mut self: Quick, op: ast.BinOp, t: types.Ty, a: ir.Atom, b: ir.Atom, sp: 
             self.put({ lir.ins(OSetIf) with d, a: word(r), x: 0, z: 1, k: cc_of(op, false) })
             Some(RWords([d]))
         },
-        (TList(e), Add) if !mc.has_simd(e) => {
+        (TList(e), Add) => {
             let d = self.m.elem(e)
             let x = Value(self.read(a), t)
             let y = Value(self.read(b), t)
@@ -2038,11 +2038,11 @@ fn pat(mut self: Quick, r: Rep, t: types.Ty, p: ast.Pat, no: Int) {
         },
         PList(ps) => {
             let el = mc.elem_of(t)
-            let (before, rest, _) = exhaust.list_parts(ps)
+            let (before, rest, after) = exhaust.list_parts(ps)
             let v = self.part(r, 0, t)
             let l = word(v)
-            self.put({ lir.ins(OJumpIf) with a: l, x: 8, y: 8, c: before.len(), z: 3, m: 1, k: if rest.is_none() { x64.cc_ne() } else { x64.cc_l() }, e: no })
-            if before.all(any_value) {
+            self.put({ lir.ins(OJumpIf) with a: l, x: 8, y: 8, c: before.len() + after.len(), z: 3, m: 1, k: if rest.is_none() { x64.cc_ne() } else { x64.cc_l() }, e: no })
+            if (before + after).all(any_value) {
                 return
             }
             let data = self.header(l, 24)
@@ -2050,6 +2050,18 @@ fn pat(mut self: Quick, r: Rep, t: types.Ty, p: ast.Pat, no: Int) {
             for (i, q) in before.with_index() {
                 if !any_value(q) {
                     let x = self.load(at_reg(data, i * es), el)
+                    self.pat(x, el, q, no)
+                }
+            }
+            if after.all(any_value) {
+                return
+            }
+            let len = self.header(l, 8)
+            for (i, q) in after.with_index() {
+                if !any_value(q) {
+                    let k = self.alu(x64.op_sub(), len, Opd { v: -1, c: after.len() - i })
+                    let at = self.item(data, Opd { v: k, c: 0 }, el)
+                    let x = self.load(at, el)
                     self.pat(x, el, q, no)
                 }
             }
@@ -2367,18 +2379,12 @@ fn direct(mut self: Quick, r: ir.Rhs, t: types.Ty, want: Int) -> Option[Rep] {
                     return None
                 },
             }
-            if ps.any(mc.has_simd) || mc.has_simd(t) {
-                return None
-            }
             let args = self.args_of(xs, ps)?
             let k = self.read_word(c)
             let target = self.load_word(at_reg(k, 8), 8, false)
             Some(self.invoke("", target, [Word(SReg(k))] + args, t, want, true, false))
         },
         CallDyn(k, ps, _, recv, xs) => {
-            if ps.any(mc.has_simd) || mc.has_simd(t) {
-                return None
-            }
             let args = self.args_of([mc.looked(recv)] + xs, [ir.atom_ty(mc.receiver(recv))] + ps)?
             // the `dyn` value: the first argument, or at the place that is
             let me = match (recv, args[0]) {
@@ -2436,8 +2442,8 @@ fn direct(mut self: Quick, r: ir.Rhs, t: types.Ty, want: Int) -> Option[Rep] {
             }
             Some(self.make_enum(et, k, vals, want))
         },
-        MkList(TList(e), xs) if !mc.has_simd(e) => Some(self.make_list(TList(e), xs)),
-        MkList(TArray(e, _), xs) => {
+        MkList(TList(e), xs) => Some(self.make_list(TList(e), xs)),
+        MkList(TArray(e, _) | TSimd(e, _), xs) => {
             let s = if want >= 0 { want } else { self.new_slot(t) }
             let es = self.size_of(e)
             for (i, x) in xs.with_index() {
@@ -2560,7 +2566,7 @@ fn prim(mut self: Quick, name: Str, pt: types.Ty, xs: List[ir.Atom], sp: ast.Spa
         return Some(self.run(plain, args, t))
     }
     match (name, pt) {
-        ("list_len" | "array_len", TArray(_, TLen(n))) => Some(RWords([self.constant(n)])),
+        ("list_len" | "array_len" | "simd_len", TArray(_, TLen(n)) | TSimd(_, TLen(n))) => Some(RWords([self.constant(n)])),
         ("list_len" | "str_len" | "bytes_len" | "map_len", _) => {
             let p = self.read_word(xs[0])
             Some(RWords([self.header(p, 8)]))
@@ -2586,7 +2592,7 @@ fn prim(mut self: Quick, name: Str, pt: types.Ty, xs: List[ir.Atom], sp: ast.Spa
             let data = self.header(p, 16)
             Some(RWords([self.load_word(Addr { a: data, b: i, y: 0, x: 0 }, 1, false)]))
         },
-        ("list_get" | "list_first" | "list_last", TList(e)) if !mc.has_simd(e) => {
+        ("list_get" | "list_first" | "list_last", TList(e)) => {
             let p = self.read_word(xs[0])
             let i = match name {
                 "list_get" => self.operand(xs[1]),
@@ -2604,7 +2610,7 @@ fn prim(mut self: Quick, name: Str, pt: types.Ty, xs: List[ir.Atom], sp: ast.Spa
             let r = self.load(at, e)
             Some(self.option(t, e, r, none, true))
         },
-        ("list_slice" | "list_take" | "list_skip", TList(e)) if !mc.has_simd(e) => {
+        ("list_slice" | "list_take" | "list_skip", TList(e)) => {
             let d = self.m.elem(e)
             let l = Word(SReg(self.read_word(xs[0])))
             let most = Word(SImm(9223372036854775807))
@@ -2688,7 +2694,7 @@ fn prim(mut self: Quick, name: Str, pt: types.Ty, xs: List[ir.Atom], sp: ast.Spa
             let a = self.read_as(xs[0], TFloat)
             Some(RWords([self.unary(OFToF, word(a), true, 8)]))
         },
-        ("list_reverse", TList(e)) if !mc.has_simd(e) => {
+        ("list_reverse", TList(e)) => {
             let d = self.m.elem(e)
             let l = Word(SReg(self.read_word(xs[0])))
             Some(self.run("w_list_reverse", [l, Word(SSym(d))], t))
@@ -2882,7 +2888,7 @@ fn mutate(mut self: Quick, v: ir.Var, steps: List[ir.Step], m: ir.Mutation) -> B
             }
             self.store(at, x, t)
         },
-        (MPush(a), TList(e)) if !mc.has_simd(e) => {
+        (MPush(a), TList(e)) => {
             let x = self.kept_apart(a, e)
             let root = self.rep(v)
             let c0 = self.start(root)
@@ -2897,7 +2903,7 @@ fn mutate(mut self: Quick, v: ir.Var, steps: List[ir.Step], m: ir.Mutation) -> B
             let more = self.alu(x64.op_add(), len, Opd { v: -1, c: 1 })
             self.set_header(p, 8, more)
         },
-        (MTruncate(a, sp), TList(e)) if !mc.has_simd(e) => {
+        (MTruncate(a, sp), TList(e)) => {
             let d = self.m.elem(e)
             let n = self.read_word(a)
             let s = self.lend(v, steps)
@@ -2920,6 +2926,26 @@ fn mutate(mut self: Quick, v: ir.Var, steps: List[ir.Step], m: ir.Mutation) -> B
             let s = self.lend(v, steps)
             // (it takes the key)
             let _ = self.run("w_map_remove", [Word(s), Word(SAt(ks, 0)), Word(SSym(d))], TUnit)
+        },
+        (MBytes("put_simd", [k, x], sp), TBytes) => {
+            let t = ir.atom_ty(x)
+            let xr = self.read(x)
+            let xs = self.in_slot(xr, t)
+            let n = self.size_of(t)
+            let at = self.read_word(k)
+            let s = self.lend(v, steps)
+            let w = self.at_span(sp)
+            let _ = self.run("w_bytes_put_simd", [Word(s), Word(SReg(at)), Word(SAt(xs, 0)), Word(SImm(n)), w], TUnit)
+        },
+        (MSimd(k, x, sp), TList(e)) => {
+            let t = ir.atom_ty(x)
+            let xr = self.read(x)
+            let xs = self.in_slot(xr, t)
+            let d = self.m.elem(e)
+            let at = self.read_word(k)
+            let s = self.lend(v, steps)
+            let w = self.at_span(sp)
+            let _ = self.run("w_list_put_simd", [Word(s), Word(SReg(at)), Word(SAt(xs, 0)), Word(SImm(mc.lanes_of(t))), w, Word(SSym(d))], TUnit)
         },
         (MBytes("push", xs, sp), TBytes) => {
             let x = self.operand(xs[0])
@@ -3715,16 +3741,12 @@ pub fn unit(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], fns
     }
     let mut natives: List[ir.Fn] = []
     for f in fns {
-        if mc.native_ok(f) {
-            if mc.plain_only(f.body) {
-                q.m.function(f, true)
-            } else {
-                q.function(f)
-            }
-            natives.push(f)
+        if mc.plain_only(f.body) {
+            q.m.function(f, true)
         } else {
-            q.m.side.push(f)
+            q.function(f)
         }
+        natives.push(f)
     }
     q.write_helpers()
     q.m.write_glue()
