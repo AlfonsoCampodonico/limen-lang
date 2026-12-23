@@ -260,6 +260,12 @@ fn jump_if(mut self: Quick, cc: Int, a: Int, x: Int, l: Int) {
     self.put({ lir.ins(OJumpIf) with a, x, z: 1, k: cc, e: l })
 }
 
+// Jump if `a` is `n`, a constant of any size.
+fn jump_if_is(mut self: Quick, a: Int, n: Int, l: Int) {
+    let y = self.small(Opd { v: -1, c: n })
+    self.put({ lir.ins(OJumpIf) with a, b: y.v, x: y.c, z: if y.v < 0 { 1 } else { 0 }, k: x64.cc_e(), e: l })
+}
+
 fn at_slot(s: Int, x: Int) -> Addr {
     Addr { a: -2 - s, b: -1, y: 0, x }
 }
@@ -1986,6 +1992,22 @@ fn pat(mut self: Quick, r: Rep, t: types.Ty, p: ast.Pat, no: Int) {
                     let x = self.load(at_reg(data, i * es), el)
                     self.pat(x, el, q, no)
                 }
+            }
+        },
+        // the one field of a `bits` value, an integer: the masks leave out
+        // what lies above its width
+        PMask(tests) => {
+            let f = self.m.lay.fields(t)[0]
+            let v = word(self.part(r, f.offset, f.ty))
+            for (mask, values) in tests {
+                let m = self.small(Opd { v: -1, c: mask })
+                let got = self.alu(x64.op_and(), v, m)
+                let ok = self.label()
+                for n in values {
+                    self.jump_if_is(got, n, ok)
+                }
+                self.jump(no)
+                self.place_label(ok)
             }
         },
         PAs(q, _, _) => self.pat(r, t, q, no),
