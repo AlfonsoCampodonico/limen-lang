@@ -1,0 +1,50 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "assembly is formatted as it is written",
+      "run": [
+        "limen",
+        "fmt",
+        "--check",
+        "app.lmn"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "its authority is a Foreign for asm",
+      "run": [
+        "limen",
+        "caps",
+        "app.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "primask  Foreign (asm)"
+      ]
+    },
+    {
+      "name": "a program with assembly",
+      "when": "command -v zig && command -v qemu-system-arm",
+      "run": [
+        "limen",
+        "build",
+        "--target",
+        "qemu-m33",
+        "app.lmn"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "runs it",
+      "when": "command -v zig && command -v qemu-system-arm",
+      "run": [
+        "sh",
+        "-c",
+        "qemu-system-arm -M mps2-an505 -nographic -monitor none -serial none -semihosting-config enable=on,target=native,arg=app -kernel app.elf"
+      ],
+      "exit": 0,
+      "stdout": "1 0 80000000 (3, 2) 42\n"
+    }
+  ]
+}

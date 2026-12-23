@@ -296,7 +296,7 @@
       "exit": 2,
       "stdout": "",
       "stderr_has": [
-        "limen: gen takes one SCHEMA or HEADER.h"
+        "limen: gen takes one SCHEMA, HEADER.h or CHIP.svd"
       ]
     },
     {
@@ -308,7 +308,7 @@
       "exit": 2,
       "stdout": "",
       "stderr_has": [
-        "limen: gen needs a SCHEMA (a CustomResourceDefinition or an OpenAPI description, in YAML or JSON) or a C library's HEADER.h"
+        "limen: gen needs a SCHEMA (a CustomResourceDefinition or an OpenAPI description, in YAML or JSON), a C library's HEADER.h or a microcontroller's CHIP.svd"
       ]
     },
     {

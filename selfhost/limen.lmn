@@ -79,6 +79,7 @@ use repl
 use rename
 use scaffold
 use schemagen
+use svdgen
 use sources
 use stamp
 use start
@@ -2047,7 +2048,8 @@ fn doc_cmd(cx: Ctx, srcs: List[Str], all: Bool, html: Bool, target: Option[Str])
 }
 
 // `gen`: a module from a schema (selfhost/schemagen.lmn) or, when its name
-// ends in `.h`, from a C library's header (selfhost/cbind.lmn).
+// ends in `.h`, from a C library's header (selfhost/cbind.lmn), or in
+// `.svd`, from the description of a microcontroller (selfhost/svdgen.lmn).
 fn gen_args(cx: Ctx, env: Env, rest: List[Str]) -> Int {
     let err = cx.err
     let mut source: Option[Str] = None
@@ -2058,6 +2060,9 @@ fn gen_args(cx: Ctx, env: Env, rest: List[Str]) -> Int {
     // the options given that only one of the two kinds has
     let mut of_schema: List[Str] = []
     let mut of_header: List[Str] = []
+    let mut of_chip: List[Str] = []
+    let mut only: List[Str] = []
+    let mut addrs: List[Str] = []
     let mut i = 0
     while i < rest.len() {
         let a = rest[i]
@@ -2074,7 +2079,7 @@ fn gen_args(cx: Ctx, env: Env, rest: List[Str]) -> Int {
             of_header.push(a.slice(0, 2))
             continue
         }
-        if ["-o", "--version", "--lib", "-I", "-D", "--as", "--blocking"].contains(a) {
+        if ["-o", "--version", "--lib", "-I", "-D", "--as", "--blocking", "--only", "--addr"].contains(a) {
             let Some(v) = rest.get(i) else {
                 return die_usage(err, a + " needs a value")
             }
@@ -2086,6 +2091,14 @@ fn gen_args(cx: Ctx, env: Env, rest: List[Str]) -> Int {
                 "--version" => {
                     version = Some(v)
                     of_schema.push(a)
+                },
+                "--only" => {
+                    only = only + v.split(",").filter(|n| n != "")
+                    of_chip.push(a)
+                },
+                "--addr" => {
+                    addrs = addrs + v.split(",").filter(|n| n != "")
+                    of_chip.push(a)
                 },
                 _ => {
                     of_header.push(a)
@@ -2110,13 +2123,22 @@ fn gen_args(cx: Ctx, env: Env, rest: List[Str]) -> Int {
         } else if a.len() > 1 && a.starts_with("-") {
             return die_usage(err, "unknown gen option " + a)
         } else if source.is_some() {
-            return die_usage(err, "gen takes one SCHEMA or HEADER.h")
+            return die_usage(err, "gen takes one SCHEMA, HEADER.h or CHIP.svd")
         } else {
             source = Some(a)
         }
     }
     let Some(file) = source else {
-        return die_usage(err, "gen needs a SCHEMA (a CustomResourceDefinition or an OpenAPI description, in YAML or JSON) or a C library's HEADER.h")
+        return die_usage(err, "gen needs a SCHEMA (a CustomResourceDefinition or an OpenAPI description, in YAML or JSON), a C library's HEADER.h or a microcontroller's CHIP.svd")
+    }
+    if file.ends_with(".svd") {
+        return match (of_schema + of_header).first() {
+            Some(wrong) => die_usage(err, "{wrong} is not for a chip's description, which {file} is"),
+            None => gen_chip(cx, svdgen.Opts { file, only, addrs }, target),
+        }
+    }
+    if let Some(wrong) = of_chip.first() {
+        return die_usage(err, "{wrong} is for a chip's description, CHIP.svd")
     }
     let is_header = file.ends_with(".h")
     let misplaced = if is_header { of_schema } else { of_header }
@@ -2147,6 +2169,24 @@ fn gen_header(cx: Ctx, env: Env, o: cbind.Opts, target: Option[Str]) -> Int {
         Err(_) => None,
     }
     match cbind.generate(o, os, arch, told + system, read) {
+        Ok(out) => gen_write(cx, out, target),
+        Err(m) => {
+            cx.err.print("limen: " + m)
+            1
+        },
+    }
+}
+
+// The devices of a microcontroller.
+fn gen_chip(cx: Ctx, o: svdgen.Opts, target: Option[Str]) -> Int {
+    let text = match read_source(cx.fs, cx.place.locate(o.file), o.file) {
+        Ok(s) => s,
+        Err(m) => {
+            cx.err.print("limen: " + m)
+            return 2
+        },
+    }
+    match svdgen.generate(text, o) {
         Ok(out) => gen_write(cx, out, target),
         Err(m) => {
             cx.err.print("limen: " + m)
