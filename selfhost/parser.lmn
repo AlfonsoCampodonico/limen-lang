@@ -2562,6 +2562,7 @@ fn parse_struct(p: Parser) -> Parsed[ast.Item] {
         deprecated: None,
         plat: None,
         derive: None,
+        hides: false,
     }
     Ok((IStruct(d), p))
 }
@@ -2815,7 +2816,7 @@ fn foreign_struct(p: Parser, lib: Str, public: Bool) -> Parsed[ast.Item] {
         return Err(error("E0003", p.span(), "a foreign struct cannot have type parameters"))
     }
     let (fields, p) = comma_list(p.need("\{")?, "\}", foreign_field)?
-    let d = ast.StructDecl { name: name.text, span: name.span, generics: [], fields, bounds: [], embeds: [], public, grows: None, foreign: Some(ast.ForeignStruct { lib, types: fields.map(|f| f.ty), block: [] }), deprecated: None, plat: None, derive: None }
+    let d = ast.StructDecl { name: name.text, span: name.span, generics: [], fields, bounds: [], embeds: [], public, grows: None, foreign: Some(ast.ForeignStruct { lib, types: fields.map(|f| f.ty), block: [] }), deprecated: None, plat: None, derive: None, hides: false }
     Ok((IStruct(d), p))
 }
 

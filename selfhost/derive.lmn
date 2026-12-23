@@ -62,6 +62,19 @@ pub struct Conv {
     pub pars: List[Str],
 }
 
+// Whether `c` is for std's `secret.Secret`.
+fn hides(g: Gen, c: Conv) -> Bool {
+    g.structs.get(c.ty).map(|s| s.hides) ?? false
+}
+
+// What takes a secret's representation `r` as it was read, or the error of
+// reading it, which may quote it and is left out: `|r| secret.checked(r,
+// "Int")`, `checked` being beside `secret.Secret`'s `@decode` function `f`.
+fn secretly(g: Gen, f: Str, r: types.Ty) -> ast.Expr {
+    let checked = f.slice(0, f.len() - short(f).len()) + "checked"
+    ex(g, EClosure([ast.ClosureParam { name: "read", ty: None, span: g.sp }], call(g, checked, [var(g, "read"), text(g, show(g, r))])))
+}
+
 // R, for the type with these type arguments.
 fn rep_at(c: Conv, args: List[types.Ty]) -> types.Ty {
     field_ty(c.pars.zip(args), c.rep) ?? TErr
@@ -694,6 +707,7 @@ fn bodies(g: Gen, t: types.Ty) -> Result[((ast.Block, ast.Block, Option[ast.Bloc
                 None => if pl { call(g, jf(g, "of_str"), [text(g, "")]) } else { call(g, jf(g, "put_str"), [text(g, "")]) },
             }
             let dec = match c.dec {
+                Some(f) if hides(g, c) => call(g, jf(g, "through"), [call(g, "Ok", [call(g, names_of(g, r).1, [v, text(g, "")])]), at, secretly(g, f, r)]),
                 Some(f) => call(g, jf(g, "through"), [call(g, names_of(g, r).1, [v, at]), at, var(g, f)]),
                 None => call(g, "Err", [text(g, "")]),
             }
@@ -1436,6 +1450,7 @@ fn proto_bodies(g0: Gen, t: types.Ty) -> ((ast.Block, ast.Block), Gen) {
                 None => call(g, jf(g, "of_str"), [text(g, "")]),
             }
             let dec = match c.dec {
+                Some(f) if hides(g, c) => call(g, jf(g, "through"), [call(g, "Ok", [call(g, d, [r, text(g, "")])]), at, secretly(g, f, rep)]),
                 Some(f) => call(g, jf(g, "through"), [call(g, d, [r, at]), at, var(g, f)]),
                 None => call(g, "Err", [text(g, "")]),
             }
@@ -1644,6 +1659,10 @@ fn missing(g: Gen, e: ast.Expr, what: Str, t: types.Ty, lack: (Conv, Str), encod
         "`{what}` cannot convert `{held}`: it has no `@{attr}` function"
     } else {
         "`{what}` cannot convert {quoted(g, t)}: it holds `{held}`, which has no `@{attr}` function"
+    }
+    if hides(g, c) && encode {
+        let msg = if show(g, t) == held { "`{what}` cannot write a secret" } else { "`{what}` cannot write {quoted(g, t)}: it holds a secret, `{held}`" }
+        return diag.error("E0212", e.span, msg).note("where the value really is to be written, convert a struct with a plain field in its place, filled with `.reveal()`")
     }
     let gens = if c.gens.is_empty() { "" } else { "[" + c.gens.join(", ") + "]" }
     let own = show(g, TNamed(c.ty, params_of(c)))
