@@ -1,0 +1,15 @@
+// What a sync that panics writes: one line, with the place it panicked at.
+use kube
+
+fn main(root: Root) {
+    let keys: Chan[Str] = channel(2)
+    keys.send("web/hello")
+    keys.close()
+    kube.work(root.clock, keys, channel(0), 1, |key, retries| {
+        if retries == 0 {
+            panic("two\nlines")
+        }
+        root.stdout.print("{key}: in sync after {retries} retry")
+        kube.Synced
+    }, 1ms)
+}
