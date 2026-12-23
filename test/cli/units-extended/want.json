@@ -15,7 +15,7 @@
   },
   {
    "write": {
-    "geo.lmn": "pub struct P { pub x: Int }\n\npub fn area(p: P) -> Int {\n    let a = p.x * p.x\n    let b = a + 1\n    let c = b + 2\n    let d = c + 1\n    a + d\n}\n"
+    "geo.lmn": "pub struct P {\n    pub x: Int,\n}\n\npub fn area(p: P) -> Int {\n    let a = p.x * p.x\n    let b = a + 1\n    let c = b + 2\n    let d = c + 1\n    a + d\n}\n"
    }
   },
   {

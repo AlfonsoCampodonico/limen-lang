@@ -1,4 +1,6 @@
-pub struct P { pub x: Int }
+pub struct P {
+    pub x: Int,
+}
 
 pub fn area(p: P) -> Int {
     let a = p.x * p.x
