@@ -2872,6 +2872,7 @@ fn calling_fn(mut self: Mc, name: Str, t: types.Ty, one: Bool) {
     let start = self.o.text.len()
     let frame = asm.prologue(mut self.o)
     asm.take_args(mut self.o)
+    asm.take_third(mut self.o)
     asm.store(mut self.o, rbp(), -8, rdi())
     asm.store(mut self.o, rbp(), -16, x64.rsi())
     asm.store(mut self.o, rbp(), -24, rdx())
