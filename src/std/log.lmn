@@ -400,39 +400,43 @@ pub fn format_line(format: Format, time: Option[Int[ms]], level: Level, msg: Str
 // `format_line`, with the positions in `fields` of the values JSON writes
 // as they stand, in rising order.
 fn build_line(format: Format, time: Option[Int[ms]], level: Level, msg: Str, fields: List[(Str, Str)], bare: List[Int]) -> Str {
+    let mut line = ""
     match format {
         Text => {
-            let mut parts: List[Str] = []
             match time {
-                Some(ms) => parts.push(stamp(ms)),
+                Some(ms) => {
+                    line = line + stamp(ms) + " "
+                },
                 None => (),
             }
-            parts.push(pad(level_name(level).to_upper()) + " " + escape(msg))
+            line = line + label(level) + escape(msg)
             for (k, v) in fields {
-                parts.push(escape(k) + "=" + text_value(v))
+                line = line + " " + escape(k) + "=" + text_value(v)
             }
-            parts.join(" ")
         },
         Json => {
-            let mut parts: List[Str] = []
+            line = "\{"
             match time {
-                Some(ms) => parts.push("\"time\":" + quote(stamp(ms))),
+                Some(ms) => {
+                    line = line + "\"time\":\"" + stamp(ms) + "\","
+                },
                 None => (),
             }
-            parts.push("\"level\":" + quote(level_name(level)))
-            parts.push("\"msg\":" + quote(msg))
+            line = line + "\"level\":\"" + level_name(level) + "\",\"msg\":\"" + escape_quoted(msg) + "\""
             let mut next = 0
             for (i, (k, v)) in fields.with_index() {
+                line = line + ",\"" + escape_quoted(k) + "\":"
                 if next < bare.len() && bare[next] == i {
                     next = next + 1
-                    parts.push(quote(k) + ":" + v)
+                    line = line + v
                 } else {
-                    parts.push(quote(k) + ":" + quote(v))
+                    line = line + "\"" + escape_quoted(v) + "\""
                 }
             }
-            "\{" + parts.join(",") + "\}"
+            line = line + "\}"
         },
     }
+    line
 }
 
 // Epoch milliseconds in UTC as ISO 8601: `2026-11-14T20:01:02.003Z`.
@@ -440,42 +444,72 @@ fn stamp(ms: Int[ms]) -> Str {
     time.iso(ms)
 }
 
-fn pad(s: Str) -> Str {
-    if s.len() < 5 { s + " " } else { s }
+// A level in a text line, with the space after it, all of one width.
+fn label(level: Level) -> Str {
+    match level {
+        Debug => "DEBUG ",
+        Info => "INFO  ",
+        Warn => "WARN  ",
+        Error => "ERROR ",
+    }
 }
 
 fn text_value(v: Str) -> Str {
-    if v == "" || v.bytes().any(|b| b <= 32 || b == 34 || b == 61 || b == 127) {
-        quote(v)
-    } else {
-        v
+    let bs = v.to_bytes()
+    let mut i = 0
+    while i < bs.len() {
+        let b = bs[i]
+        if b <= 32 || b == 34 || b == 61 || b == 127 {
+            return quote(v)
+        }
+        i = i + 1
     }
+    if i == 0 { "\"\"" } else { v }
 }
 
 // `s` with control characters escaped as in JSON, quotes left alone.
 fn escape(s: Str) -> Str {
-    if !s.bytes().any(|b| b < 32 || b == 127) {
-        return s
-    }
-    s.chars().map(|c| control(c) ?? c).join("")
+    escape_from(s, false)
 }
 
 // A JSON string literal.
 fn quote(s: Str) -> Str {
-    "\"" + s.chars().map(|c| if c == "\"" { "\\\"" } else if c == "\\" { "\\\\" } else { control(c) ?? c }).join("") + "\""
+    "\"" + escape_quoted(s) + "\""
 }
 
-fn control(c: Str) -> Option[Str] {
-    let b = c.bytes()[0]
-    if c.len() != 1 || (b >= 32 && b != 127) {
-        None
-    } else if b == 10 {
-        Some("\\n")
-    } else if b == 13 {
-        Some("\\r")
-    } else if b == 9 {
-        Some("\\t")
-    } else {
-        Some("\\u00" + hex.encode(bytes([b])))
+// What goes between the quotes of a JSON string literal.
+fn escape_quoted(s: Str) -> Str {
+    escape_from(s, true)
+}
+
+// `s` with control characters escaped, and `"` and `\` too if `quotes`.
+// The bytes between two of those are copied together, so text that needs no
+// escape is not copied at all.
+fn escape_from(s: Str, quotes: Bool) -> Str {
+    let bs = s.to_bytes()
+    let mut out = ""
+    let mut start = 0
+    let mut i = 0
+    while i < bs.len() {
+        let b = bs[i]
+        if (b >= 32 && b != 127) && (!quotes || (b != 34 && b != 92)) {
+            i = i + 1
+            continue
+        }
+        out = out + s.slice(start, i) + escaped(b)
+        i = i + 1
+        start = i
+    }
+    if start == 0 { s } else { out + s.slice(start, i) }
+}
+
+fn escaped(b: Int) -> Str {
+    match b {
+        10 => "\\n",
+        13 => "\\r",
+        9 => "\\t",
+        34 => "\\\"",
+        92 => "\\\\",
+        _ => "\\u00" + hex.encode(bytes([b])),
     }
 }
