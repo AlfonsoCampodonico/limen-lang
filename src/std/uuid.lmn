@@ -36,13 +36,13 @@ pub fn from_random(random: Bytes) -> Uuid {
 
 // The version 7 UUID for the time `ms` (milliseconds since 1970, 48 bits)
 // and the first 10 bytes of `random`. Panics with fewer than 10 bytes.
-pub fn v7_from(ms: Int, random: Bytes) -> Uuid {
+pub fn v7_from(ms: Int[ms], random: Bytes) -> Uuid {
     if random.len() < 10 {
         panic("uuid: v7_from needs 10 random bytes, not {random.len()}")
     }
     let mut b = bytes_of(0, 16)
     for i in 0..<6 {
-        b[i] = ms >> (8 * (5 - i)) & 255
+        b[i] = ms.value() >> (8 * (5 - i)) & 255
     }
     for i in 0..<10 {
         b[6 + i] = random[i]
@@ -125,7 +125,7 @@ pub fn version(self: Uuid) -> Int {
 
 // When a version 7 UUID was made, in milliseconds since 1970; `None` for
 // other versions.
-pub fn time_ms(self: Uuid) -> Option[Int] {
+pub fn time_ms(self: Uuid) -> Option[Int[ms]] {
     if self.version() != 7 {
         return None
     }
@@ -133,5 +133,5 @@ pub fn time_ms(self: Uuid) -> Option[Int] {
     for i in 0..<6 {
         ms = ms << 8 | self.bytes[i]
     }
-    Some(ms)
+    Some(ms.with_unit(ms))
 }

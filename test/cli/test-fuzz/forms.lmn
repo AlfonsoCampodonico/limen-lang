@@ -23,7 +23,7 @@ fn size(e: E) -> Int {
 }
 
 fuzz "caps" (fs: Fs, clock: virtual Clock) for all (name: Str) from [embed("forms.lmn")] {
-    clock.sleep(1000)
+    clock.sleep(1s)
     let _ = fs.write("x", name)
     assert_eq(fs.read("x"), Ok(name))
 }

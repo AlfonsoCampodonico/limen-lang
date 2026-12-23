@@ -10,21 +10,21 @@ fn main(root: Root) -> Result[(), IoError] {
     let r = group g {
         g.go(|| match l.accept() {
             Ok(c) => {
-                clock.sleep(1000)
+                clock.sleep(1s)
                 c.close()
             },
             Err(_) => (),
         })
         g.go(|| {
             let start = clock.now_ms()
-            let got = time.within(clock, 100, || net.get("http://127.0.0.1:{port}/").map(|r| r.status))
+            let got = time.within(clock, 100ms, || net.get("http://127.0.0.1:{port}/").map(|r| r.status))
             let took = clock.now_ms() - start
-            out.print("{got} {took >= 100 && took < 900}")
+            out.print("{got} {took >= 100ms && took < 900ms}")
         })
     }
-    out.print("{time.within(clock, 1000, || Ok(7))}")
-    out.print("{time.within(clock, 1000, || Err(Failed("no")))}")
-    let late: Result[Int, IoError] = time.within(clock, 0, || Ok(1))
+    out.print("{time.within(clock, 1s, || Ok(7))}")
+    out.print("{time.within(clock, 1s, || Err(Failed("no")))}")
+    let late: Result[Int, IoError] = time.within(clock, 0ms, || Ok(1))
     out.print("{late}")
     Ok(())
 }

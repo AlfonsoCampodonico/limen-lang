@@ -14,7 +14,7 @@ fn main(root: Root) {
     l.json().float("whole", 3.0).float("big", 1.5e21).float("small", 0.0000001).float("nan", 0.0 / 0.0).float("inf", 1.0 / 0.0).float("ninf", -1.0 / 0.0).int("min", -9223372036854775807 - 1).warn("floats")
     // a number as text stays a string, and text that looks like JSON is still text
     l.json().field("id", "42").field("t", "true").bool("t2", true).error("strings")
-    out.print(req.render(Some(1762885325123), log.Debug, "not written, only built"))
+    out.print(req.render(Some(1762885325123ms), log.Debug, "not written, only built"))
     out.print(l.json().bool("ok", true).render(None, log.Error, "x\ny"))
     out.print(log.format_line(log.Json, None, log.Info, "plain", [("n", "1")]))
 

@@ -43,5 +43,5 @@ fn main(root: Root) {
     one.link(trace.SpanContext { trace_id: "0af7651916cd43dd8448eb211c80319c", span_id: "b7ad6b7169203331", sampled: true, state: "a=1" }, [trace.text("k", "v")])
     one.end()
     let d = tr.take()[0]
-    out.print(hex.encode(tr.encode([{ d with start_ns: 1767225600000000000, end_ns: 1767225600250000500, dropped_links: 3 }])))
+    out.print(hex.encode(tr.encode([{ d with start_ns: 1767225600000000000ns, end_ns: 1767225600250000500ns, dropped_links: 3 }])))
 }

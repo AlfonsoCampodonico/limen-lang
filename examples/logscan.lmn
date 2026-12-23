@@ -12,7 +12,7 @@ fn main(root: Root) {
     for l in log.lines() {
         match line.find(l) {
             Some(m) => {
-                let at = time.parse_iso(m.named("at") ?? "") ?? 0
+                let at = time.parse_iso(m.named("at") ?? "") ?? 0ms
                 let bytes = (m.named("bytes") ?? "0").parse_int() ?? 0
                 total = total + bytes
                 out.print("{time.format(at, "%H:%M:%S")} {format.align_left(m.named("method") ?? "", 5)}{format.align_left(m.named("path") ?? "", 12)}{m.named("status") ?? ""} {format.align_right(format.thousands(bytes), 9)}")

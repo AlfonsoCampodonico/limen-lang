@@ -1,0 +1,27 @@
+// The clock's times as plain numbers. The standard library counts them in
+// `Int[ms]`, which the compiler's own source cannot name: it has to build
+// with a seed from before units (bootstrap/README.md), whose clock gives an
+// `Int`. What is here compiles as either. Once the seed knows units, these
+// are `clock.now_ms().value()` and `clock.sleep(50ms)`.
+
+fn plain(shown: Str) -> Int {
+    shown.parse_int() ?? 0
+}
+
+pub fn now_ms(clock: Clock) -> Int {
+    plain("{clock.now_ms()}")
+}
+
+pub fn now_ns(clock: Clock) -> Int {
+    plain("{clock.now_ns()}")
+}
+
+pub fn sleep(clock: Clock, ms: Int) {
+    let now = clock.now_ms()
+    // the clock's own type, one millisecond of it at a time
+    clock.sleep(now / plain("{now}") * ms)
+}
+
+pub fn modified_ms(i: FileInfo) -> Int {
+    plain("{i.modified_ms}")
+}

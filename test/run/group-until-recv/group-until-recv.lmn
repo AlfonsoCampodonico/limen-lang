@@ -16,12 +16,12 @@ fn main(root: Root) {
         g.go(|| 1)
         g.go(|| {
             defer out.print("cleaned up")
-            clock.sleep(5000)
+            clock.sleep(5s)
             2
         })
-        clock.sleep(20)
+        clock.sleep(20ms)
         stop.close()
-        clock.sleep(5000)
+        clock.sleep(5s)
         out.print("never")
     }
     out.print("closed {a}")
@@ -35,7 +35,7 @@ fn main(root: Root) {
     let jobs: Chan[Job] = channel(3)
     let c = group g until jobs.recv() {
         g.go(|| {
-            clock.sleep(5000)
+            clock.sleep(5s)
             5
         })
         g.go(|| {
@@ -55,7 +55,7 @@ fn main(root: Root) {
             8
         })
         g.go(|| {
-            clock.sleep(5000)
+            clock.sleep(5s)
             9
         })
     }
@@ -75,7 +75,7 @@ fn main(root: Root) {
             outer.go(|| {
                 let r = group g until all.recv() {
                     g.go(|| {
-                        clock.sleep(5000)
+                        clock.sleep(5s)
                         i
                     })
                 }
@@ -86,25 +86,25 @@ fn main(root: Root) {
             all.recv()
             "recv"
         })
-        clock.sleep(20)
+        clock.sleep(20ms)
         all.close()
     }
     out.print("{f}")
     // a deadline around it, and it around a deadline
     let quiet: Chan[()] = channel(0)
-    let h = group g until clock.after(20) {
+    let h = group g until clock.after(20ms) {
         let i = group h until quiet.recv() {
             h.go(|| {
-                clock.sleep(5000)
+                clock.sleep(5s)
                 11
             })
         }
         g.go(|| i.len())
     }
     let k = group g until quiet.recv() {
-        let i = group h until clock.after(20) {
+        let i = group h until clock.after(20ms) {
             h.go(|| {
-                clock.sleep(5000)
+                clock.sleep(5s)
                 12
             })
         }

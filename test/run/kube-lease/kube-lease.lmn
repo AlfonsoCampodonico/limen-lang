@@ -96,7 +96,7 @@ fn rotate_at(fs: Fs, clock: Clock, file: Str, token: Str) -> Result[(), IoError]
     let before = (fs.info(file)?).modified_ms
     fs.write(file, token + "\n")?
     while (fs.info(file)?).modified_ms <= before {
-        clock.sleep(5)
+        clock.sleep(5ms)
         fs.write(file, token + "\n")?
     }
     Ok(())
@@ -154,14 +154,14 @@ fn main(root: Root) -> Result[(), IoError] {
             let mut k = k
             let mut said = [show(k.replace("/api/v1/namespaces/default/configmaps/x?dryRun=All", "my op", json.Obj([])))]
             let mut lease = kube.lease(k.namespace(), "op", "a")
-            let t0 = 1767225600000
-            for dt in [0, 2000, 4000, 18999, 19000, 21000, 21500, 22000] {
+            let t0 = 1767225600000ms
+            for dt in [0ms, 2s, 4s, 18999ms, 19s, 21s, 21500ms, 22s] {
                 let r = k.lead(mut lease, t0 + dt)
                 said.push("lead at +{dt}: {r} holder={lease.holder()} leading={lease.leading()} transitions={lease.transitions()}")
             }
-            said.push("step_down: {k.step_down(mut lease, t0 + 22500)} holder={lease.holder()} leading={lease.leading()}")
-            said.push("step_down again: {k.step_down(mut lease, t0 + 23000)}")
-            said.push("lead: {k.lead(mut lease, t0 + 24000)}")
+            said.push("step_down: {k.step_down(mut lease, t0 + 22500ms)} holder={lease.holder()} leading={lease.leading()}")
+            said.push("step_down again: {k.step_down(mut lease, t0 + 23s)}")
+            said.push("lead: {k.lead(mut lease, t0 + 24s)}")
             l.close()
             said.join("\n")
         })

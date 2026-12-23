@@ -316,13 +316,13 @@ fn cumulative() -> Int {
     2
 }
 
-fn wire_exemplar(e: Option[metrics.Exemplar], now_ns: Int) -> List[WireExemplar] {
+fn wire_exemplar(e: Option[metrics.Exemplar], now_ns: Int[ns]) -> List[WireExemplar] {
     match e {
         None => [],
         Some(x) => {
             let find = |k: Str| x.labels.filter(|p| p.0 == k).map(|p| p.1).first() ?? ""
             [WireExemplar {
-                time_unix_nano: now_ns,
+                time_unix_nano: now_ns.value(),
                 value: Some(ExemplarDouble(x.value)),
                 span_id: id_bytes(find("span_id"), 8),
                 trace_id: id_bytes(find("trace_id"), 16),
@@ -332,10 +332,10 @@ fn wire_exemplar(e: Option[metrics.Exemplar], now_ns: Int) -> List[WireExemplar]
     }
 }
 
-fn wire_metric(m: metrics.Metric, start_ns: Int, now_ns: Int) -> WireMetric {
+fn wire_metric(m: metrics.Metric, start_ns: Int[ns], now_ns: Int[ns]) -> WireMetric {
     let number = |s: metrics.Sample| NumberPoint {
-        start_time_unix_nano: start_ns,
-        time_unix_nano: now_ns,
+        start_time_unix_nano: start_ns.value(),
+        time_unix_nano: now_ns.value(),
         value: Some(match s.point {
             metrics.Whole(n) => AsInt(n),
             metrics.Real(x) => AsDouble(x),
@@ -357,8 +357,8 @@ fn wire_metric(m: metrics.Metric, start_ns: Int, now_ns: Int) -> WireMetric {
                     metrics.Real(x) => ([1], x),
                 }
                 HistogramPoint {
-                    start_time_unix_nano: start_ns,
-                    time_unix_nano: now_ns,
+                    start_time_unix_nano: start_ns.value(),
+                    time_unix_nano: now_ns.value(),
                     count: counts.sum(),
                     sum: Some(sum),
                     bucket_counts: counts,
@@ -376,7 +376,7 @@ fn wire_metric(m: metrics.Metric, start_ns: Int, now_ns: Int) -> WireMetric {
 // A registry's metrics as an OTLP `ExportMetricsServiceRequest`, every
 // series a data point counted from `start_ns` and read at `now_ns`
 // (nanoseconds since the Unix epoch), under `res`.
-pub fn encode_metrics(reg: metrics.Registry, res: Resource, start_ns: Int, now_ns: Int) -> Bytes {
+pub fn encode_metrics(reg: metrics.Registry, res: Resource, start_ns: Int[ns], now_ns: Int[ns]) -> Bytes {
     let req = MetricsRequest {
         resource_metrics: [ResourceMetrics {
             resource: wire_resource(res),
@@ -392,7 +392,7 @@ pub struct Metrics {
     reg: metrics.Registry,
     clock: Clock,
     res: Resource,
-    start_ns: Int,
+    start_ns: Int[ns],
 }
 
 // The metrics of `reg`, of the service `res` names, to push with `push` or
@@ -414,11 +414,11 @@ pub fn push(self: Metrics, ep: Endpoint) -> Result[Int, IoError] {
     Ok(all.map(|m| m.samples.len()).sum())
 }
 
-// Push every `every_ms` milliseconds (a minute, by default, as
+// Push every `every_ms` (a minute, by default, as
 // OpenTelemetry's SDKs do) until `stop` is closed, then once more. What
 // goes wrong is handed to `failed` and the pushing goes on. Run it in a
 // task of its own.
-pub fn push_until(self: Metrics, ep: Endpoint, stop: Chan[()], failed: fn(IoError), every_ms: Int = 60000) {
+pub fn push_until(self: Metrics, ep: Endpoint, stop: Chan[()], failed: fn(IoError), every_ms: Int[ms] = 1min) {
     let mut going = true
     while going {
         select {
@@ -465,7 +465,7 @@ struct WireLog {
 // when it was handed over, in nanoseconds since the Unix epoch.
 pub struct LogData {
     pub record: log.Record,
-    pub observed_ns: Int,
+    pub observed_ns: Int[ns],
 }
 
 // The scope OTLP files the log records under.
@@ -512,7 +512,7 @@ fn wire_log(d: LogData) -> WireLog {
     let kept = r.fields.filter(|f| !((f.key == "trace_id" && trace_id.len() > 0) || (f.key == "span_id" && span_id.len() > 0)))
     WireLog {
         time_unix_nano: match r.time {
-            Some(ms) => ms * 1000000,
+            Some(at) => at.to(ns).value(),
             None => 0,
         },
         severity_number: severity(r.level),
@@ -521,7 +521,7 @@ fn wire_log(d: LogData) -> WireLog {
         attributes: kept.map(|f| KeyValue { key: f.key, value: field_value(f) }),
         trace_id,
         span_id,
-        observed_time_unix_nano: d.observed_ns,
+        observed_time_unix_nano: d.observed_ns.value(),
     }
 }
 
@@ -621,11 +621,11 @@ pub fn flush(self: Logs, ep: Endpoint, res: Resource) -> Result[Int, IoError] {
     Ok(sent)
 }
 
-// Flush every `every_ms` milliseconds until `stop` is closed, then once
+// Flush every `every_ms` until `stop` is closed, then once
 // more, so the last lines of a server told to stop are sent before it
 // exits. What goes wrong is handed to `failed` (log it to Stderr, not to
 // this buffer) and the exporting goes on. Run it in a task of its own.
-pub fn export_until(self: Logs, ep: Endpoint, res: Resource, stop: Chan[()], failed: fn(IoError), every_ms: Int = 5000) {
+pub fn export_until(self: Logs, ep: Endpoint, res: Resource, stop: Chan[()], failed: fn(IoError), every_ms: Int[ms] = 5s) {
     let mut going = true
     while going {
         select {

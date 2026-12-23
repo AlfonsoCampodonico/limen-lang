@@ -114,11 +114,11 @@ fn check(root: Root, port: Str) -> Result[(), IoError] {
     for row in admin.query(mysql"SELECT id FROM information_schema.processlist WHERE user = 'app'")? {
         admin.exec(mysql.raw("KILL {row.int("id") ?? 0}"))?
     }
-    let _ = group g until root.clock.after(200) {
+    let _ = group g until root.clock.after(200ms) {
         g.go(|| mysql.using(pool, |c| c.query(mysql"SELECT SLEEP(5), 'stale' AS i")).is_ok())
         g.go(|| mysql.using(pool, |c| c.transaction(|| {
             c.exec(mysql"DELETE FROM samples")?
-            root.clock.sleep(5000)
+            root.clock.sleep(5s)
             Ok(0)
         })).is_ok())
     }

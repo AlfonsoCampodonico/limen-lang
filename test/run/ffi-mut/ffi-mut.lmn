@@ -12,7 +12,7 @@ fn main(root: Root) {
     let mut d: Int32 = 3
     vt_big_bump(f, mut bs[0], mut d)
     out.print("{bs} {d}")
-    let r = group g until clock.after(300) {
+    let r = group g until clock.after(300ms) {
         g.go(|| {
             let mut n = 5
             defer out.print("cancelled {n}")
@@ -22,5 +22,5 @@ fn main(root: Root) {
     let mut n = 1
     let k = vt_slow_inc(f, 5, mut n)
     out.print("{r} {k} {n}")
-    clock.sleep(1500)
+    clock.sleep(1500ms)
 }

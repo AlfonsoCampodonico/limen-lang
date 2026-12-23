@@ -42,13 +42,13 @@ fn main(root: Root) -> Result[(), IoError] {
     let l = root.listen.on("127.0.0.1:0")?
     let addr = "127.0.0.1:{l.port()}"
     let net = root.net.only("127.0.0.1")
-    let s = { http.server(clock) with head_ms: 200, body_ms: 200, write_ms: 1000, idle_ms: 200, conn_ms: 3000, stop_ms: 1000 }
+    let s = { http.server(clock) with head_ms: 200ms, body_ms: 200ms, write_ms: 1s, idle_ms: 200ms, conn_ms: 3s, stop_ms: 1s }
     let start = clock.now_ms()
     let results = group g {
         g.go(|| "served {s.serve(l, 4, |r| http.text(200, "hi {r.path}"))}")
         g.go(|| "{clients(net, addr)}")
     }
     out.print(results.join("\n"))
-    out.print("{clock.now_ms() - start < 2500}")
+    out.print("{clock.now_ms() - start < 2500ms}")
     Ok(())
 }

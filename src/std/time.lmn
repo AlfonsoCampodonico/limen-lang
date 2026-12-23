@@ -19,21 +19,32 @@ pub struct DateTime {
     pub yday: Int,      // day of the year, 1 to 366
 }
 
-// Durations in milliseconds: `now + time.days(3)`.
-pub fn seconds(n: Int) -> Int {
-    n * 1000
+// Durations from a number known at run time: `now + time.days(n)`. One
+// written in the code needs none of these: `now + 3d`.
+pub fn seconds(n: Int) -> Int[ms] {
+    n.with_unit(s).to(ms)
 }
 
-pub fn minutes(n: Int) -> Int {
-    n * 60000
+pub fn minutes(n: Int) -> Int[ms] {
+    n.with_unit(min).to(ms)
 }
 
-pub fn hours(n: Int) -> Int {
-    n * 3600000
+pub fn hours(n: Int) -> Int[ms] {
+    n.with_unit(h).to(ms)
 }
 
-pub fn days(n: Int) -> Int {
-    n * 86400000
+pub fn days(n: Int) -> Int[ms] {
+    n.with_unit(d).to(ms)
+}
+
+// An offset from UTC in the milliseconds that moments are counted in.
+fn off_ms(offset: Int[min]) -> Int[ms] {
+    offset.to(ms)
+}
+
+// The second a moment is in, counted from 1970.
+fn epoch_second(t: Int[ms]) -> Int {
+    floor_div(t.value(), 1000)
 }
 
 // Division and remainder rounding toward negative infinity, so moments
@@ -76,7 +87,7 @@ fn days_from_civil(year: Int, month: Int, day: Int) -> Int {
 
 // Epoch milliseconds of midnight UTC on a date. Months and days outside
 // their range roll over: `date(2024, 13, 1)` is 2025-01-01.
-pub fn date(year: Int, month: Int, day: Int) -> Int {
+pub fn date(year: Int, month: Int, day: Int) -> Int[ms] {
     let y = year + floor_div(month - 1, 12)
     let m = floor_mod(month - 1, 12) + 1
     days(days_from_civil(y, m, 1) + day - 1)
@@ -84,14 +95,15 @@ pub fn date(year: Int, month: Int, day: Int) -> Int {
 
 // Epoch milliseconds of the calendar fields of `p` (weekday and yday are
 // ignored). Out-of-range fields roll over, as in `date`.
-pub fn from_parts(p: DateTime) -> Int {
-    date(p.year, p.month, p.day) + hours(p.hour) + minutes(p.minute) + seconds(p.second) + p.ms
+pub fn from_parts(p: DateTime) -> Int[ms] {
+    date(p.year, p.month, p.day) + hours(p.hour) + minutes(p.minute) + seconds(p.second) + p.ms.with_unit(ms)
 }
 
 // The calendar fields of a moment, in UTC.
-pub fn parts(ms: Int) -> DateTime {
-    let z = floor_div(ms, 86400000)
-    let in_day = ms - z * 86400000
+pub fn parts(ms: Int[ms]) -> DateTime {
+    let t = ms.value()
+    let z = floor_div(t, 86400000)
+    let in_day = t - z * 86400000
     let zz = z + 719468
     let era = floor_div(zz, 146097)
     let doe = zz - era * 146097
@@ -116,20 +128,20 @@ pub fn parts(ms: Int) -> DateTime {
 
 // The calendar fields of a moment as seen at a fixed offset from UTC, in
 // minutes (+60 for UTC+01:00).
-pub fn parts_at(ms: Int, offset_minutes: Int) -> DateTime {
-    parts(ms + minutes(offset_minutes))
+pub fn parts_at(ms: Int[ms], offset_minutes: Int[min]) -> DateTime {
+    parts(ms + off_ms(offset_minutes))
 }
 
 // The moment `n` calendar months later (or earlier, for a negative `n`),
 // keeping the time of day; the day is clamped to the end of a shorter month,
 // so one month after January 31 is the last day of February.
-pub fn add_months(ms: Int, n: Int) -> Int {
+pub fn add_months(ms: Int[ms], n: Int) -> Int[ms] {
     let p = parts(ms)
     let total = p.year * 12 + p.month - 1 + n
     let y = floor_div(total, 12)
     let m = floor_mod(total, 12) + 1
     let d = p.day.min(days_in_month(y, m))
-    date(y, m, d) + floor_mod(ms, 86400000)
+    date(y, m, d) + floor_mod(ms.value(), 86400000).with_unit(ms)
 }
 
 fn pad(n: Int, width: Int) -> Str {
@@ -159,9 +171,9 @@ fn year_text(y: Int) -> Str {
     }
 }
 
-fn offset_text(offset_minutes: Int, colon: Bool) -> Str {
-    let sign = if offset_minutes < 0 { "-" } else { "+" }
-    let a = offset_minutes.abs()
+fn offset_text(offset_minutes: Int[min], colon: Bool) -> Str {
+    let sign = if offset_minutes < 0min { "-" } else { "+" }
+    let a = offset_minutes.abs().value()
     sign + pad(a / 60, 2) + (if colon { ":" } else { "" }) + pad(a % 60, 2)
 }
 
@@ -172,13 +184,13 @@ fn offset_text(offset_minutes: Int, colon: Bool) -> Str {
 //   %a Mon   %A Monday   %b Jan   %B January   %s epoch seconds
 //   %z +0000   %Z UTC   %% a percent sign
 // Anything else is copied as it is.
-pub fn format(ms: Int, layout: Str) -> Str {
-    format_at(ms, 0, layout)
+pub fn format(ms: Int[ms], layout: Str) -> Str {
+    format_at(ms, 0min, layout)
 }
 
 // `format` at a fixed offset from UTC in minutes; `%z` shows the offset and
 // `%Z` shows it as +hh:mm.
-pub fn format_at(ms: Int, offset_minutes: Int, layout: Str) -> Str {
+pub fn format_at(ms: Int[ms], offset_minutes: Int[min], layout: Str) -> Str {
     let p = parts_at(ms, offset_minutes)
     let bs = layout.bytes()
     let mut out = ""
@@ -207,9 +219,9 @@ pub fn format_at(ms: Int, offset_minutes: Int, layout: Str) -> Str {
             "A" => weekday_name(p.weekday),
             "b" => month_name(p.month).slice(0, 3),
             "B" => month_name(p.month),
-            "s" => floor_div(ms, 1000).to_str(),
+            "s" => epoch_second(ms).to_str(),
             "z" => offset_text(offset_minutes, false),
-            "Z" => if offset_minutes == 0 { "UTC" } else { offset_text(offset_minutes, true) },
+            "Z" => if offset_minutes == 0min { "UTC" } else { offset_text(offset_minutes, true) },
             "%" => "%",
             other => "%" + other,
         }
@@ -221,17 +233,17 @@ pub fn format_at(ms: Int, offset_minutes: Int, layout: Str) -> Str {
 }
 
 // ISO 8601 in UTC with milliseconds: "2026-11-11T18:22:05.123Z".
-pub fn iso(ms: Int) -> Str {
+pub fn iso(ms: Int[ms]) -> Str {
     format(ms, "%Y-%m-%dT%H:%M:%S.%LZ")
 }
 
 // ISO 8601 at a fixed offset from UTC: "2026-11-11T19:22:05.123+01:00".
-pub fn iso_at(ms: Int, offset_minutes: Int) -> Str {
+pub fn iso_at(ms: Int[ms], offset_minutes: Int[min]) -> Str {
     format_at(ms, offset_minutes, "%Y-%m-%dT%H:%M:%S.%L") + offset_text(offset_minutes, true)
 }
 
 // The UTC date alone: "2026-11-11".
-pub fn iso_date(ms: Int) -> Str {
+pub fn iso_date(ms: Int[ms]) -> Str {
     format(ms, "%Y-%m-%d")
 }
 
@@ -259,7 +271,7 @@ fn expect[T](what: Str, at: Int) -> Result[T, Str] {
 }
 
 // [+-]hh, [+-]hhmm or [+-]hh:mm from byte `i` to the end of `bs`, in minutes.
-fn read_offset(bs: List[Int], i: Int) -> Result[Int, Str] {
+fn read_offset(bs: List[Int], i: Int) -> Result[Int[min], Str] {
     let oh = num_at(bs, i + 1, 2) ?? { return expect("a two-digit offset hour", i + 1) }
     let mut j = i + 3
     if bs.get(j) == Some(58) {
@@ -277,15 +289,16 @@ fn read_offset(bs: List[Int], i: Int) -> Result[Int, Str] {
     if oh > 23 || om > 59 {
         return Err("time: offset {pad(oh, 2)}:{pad(om, 2)} is out of range")
     }
-    Ok(if bs[i] == 43 { oh * 60 + om } else { -(oh * 60 + om) })
+    let off = (oh * 60 + om).with_unit(min)
+    Ok(if bs[i] == 43 { off } else { -off })
 }
 
 // A UTC offset as RFC 3339 and ISO 8601 write it, in minutes: `Z`, "+02:00",
 // "-0330", "+02".
-pub fn parse_offset(s: Str) -> Result[Int, Str] {
+pub fn parse_offset(s: Str) -> Result[Int[min], Str] {
     let bs = s.trim().bytes()
     if bs.len() == 1 && (bs[0] == 90 || bs[0] == 122) {
-        return Ok(0)
+        return Ok(0min)
     }
     if bs.get(0) != Some(43) && bs.get(0) != Some(45) {
         return expect("`Z` or an offset", 0)
@@ -298,26 +311,26 @@ pub fn parse_offset(s: Str) -> Result[Int, Str] {
 // "2026-11-11T18:22", "2026-11-11T18:22:05", "2026-11-11T18:22:05.123456",
 // followed by `Z`, an offset (+01:00, +0100, +01) or nothing (read as UTC).
 // Fractions finer than a millisecond are dropped.
-pub fn parse_iso(s: Str) -> Result[Int, Str] {
+pub fn parse_iso(s: Str) -> Result[Int[ms], Str] {
     let (local, off) = read_iso(s)?
-    Ok(local - minutes(off ?? 0))
+    Ok(local - off_ms(off ?? 0min))
 }
 
 // `parse_iso` for text that says its offset, as RFC 3339 requires: the
 // moment, and the offset in minutes it was written with (0 for `Z`), so
-// `parse_iso_at(iso_at(ms, 120))` is `Ok((ms, 120))`. Text without `Z` or
+// `parse_iso_at(iso_at(ms, 2h))` is `Ok((ms, 2h))`. Text without `Z` or
 // an offset is an error here: it names no one moment.
-pub fn parse_iso_at(s: Str) -> Result[(Int, Int), Str] {
+pub fn parse_iso_at(s: Str) -> Result[(Int[ms], Int[min]), Str] {
     let (local, off) = read_iso(s)?
     match off {
-        Some(o) => Ok((local - minutes(o), o)),
+        Some(o) => Ok((local - off_ms(o), o)),
         None => expect("`Z` or an offset", s.trim().len()),
     }
 }
 
 // The fields of ISO 8601 text as milliseconds, as if they were UTC, and
 // the offset in minutes the text gives, if it gives one.
-fn read_iso(s: Str) -> Result[(Int, Option[Int]), Str] {
+fn read_iso(s: Str) -> Result[(Int[ms], Option[Int[min]]), Str] {
     let bs = s.trim().bytes()
     let year = num_at(bs, 0, 4) ?? { return expect("a four-digit year", 0) }
     if bs.get(4) != Some(45) {
@@ -370,19 +383,19 @@ fn read_iso(s: Str) -> Result[(Int, Option[Int]), Str] {
     if hour > 23 || minute > 59 || second > 59 {
         return Err("time: {pad(hour, 2)}:{pad(minute, 2)}:{pad(second, 2)} is not a valid time")
     }
-    let local = base + hours(hour) + minutes(minute) + seconds(second) + ms
+    let local = base + hours(hour) + minutes(minute) + seconds(second) + ms.with_unit(ms)
     if i == bs.len() {
         return Ok((local, None))
     }
     let z = bs[i]
     if (z == 90 || z == 122) && i + 1 == bs.len() {
-        return Ok((local, Some(0)))
+        return Ok((local, Some(0min)))
     }
     if z != 43 && z != 45 {
         return expect("`Z`, an offset or end of input", i)
     }
     let off = read_offset(bs, i)?
-    let t = local - minutes(off)
+    let t = local - off_ms(off)
     // an offset can move a time in year 9999 or 0 past what `iso` writes
     // with four digits
     if t < date(0, 1, 1) || t >= date(10000, 1, 1) {
@@ -391,14 +404,14 @@ fn read_iso(s: Str) -> Result[(Int, Option[Int]), Str] {
     Ok((local, Some(off)))
 }
 
-// Runs `f` with a deadline: its result if it finishes within `ms`
-// milliseconds, else `Err(Failed("timed out after {ms} ms"))`. `f` runs as a
+// Runs `f` with a deadline: its result if it finishes within `ms`,
+// else `Err(Failed("timed out after {ms} ms"))`. `f` runs as a
 // task of a group with that deadline, so at the deadline it stops at its
 // next wait (a socket, a channel, a sleep, a name lookup) or checkpoint (a
 // loop's next round, a call), its defers run and what it holds is freed. A
 // timeout for anything that waits or computes:
-// `time.within(clock, 5000, || net.get(url))`.
-pub fn within[T](clock: Clock, ms: Int, f: fn() -> Result[T, IoError]) -> Result[T, IoError] {
+// `time.within(clock, 5s, || net.get(url))`.
+pub fn within[T](clock: Clock, ms: Int[ms], f: fn() -> Result[T, IoError]) -> Result[T, IoError] {
     let r = group g until clock.after(ms) {
         g.go(|| f())
     }
@@ -427,15 +440,15 @@ pub struct Zone {
 
 // UTC as a zone, without the database.
 pub fn utc() -> Zone {
-    fixed_zone(0)
+    fixed_zone(0min)
 }
 
 // A zone that is always `offset_minutes` from UTC (+120 for +02:00), without
 // the database. Its name and abbreviation are the offset as text, "+02:00",
 // and "UTC" for 0.
-pub fn fixed_zone(offset_minutes: Int) -> Zone {
-    let name = if offset_minutes == 0 { "UTC" } else { offset_text(offset_minutes, true) }
-    Zone { name, changes: [], kinds: [], offsets: [offset_minutes * 60], dst: [false], abbrs: [name], rule: "" }
+pub fn fixed_zone(offset_minutes: Int[min]) -> Zone {
+    let name = if offset_minutes == 0min { "UTC" } else { offset_text(offset_minutes, true) }
+    Zone { name, changes: [], kinds: [], offsets: [offset_minutes.to(s).value()], dst: [false], abbrs: [name], rule: "" }
 }
 
 // The zone `name` from the system's zone database: "Europe/Madrid",
@@ -778,7 +791,7 @@ fn rule_at(r: Rule, t: Int) -> (Int, Bool, Str) {
     if r.dst_abbr.is_empty() {
         return (r.std_off, false, r.std_abbr)
     }
-    let year = parts((t + r.std_off) * 1000).year
+    let year = parts(seconds(t + r.std_off)).year
     let start = rule_day(year, r.start) + r.start_time - r.std_off
     let end = rule_day(year, r.end) + r.end_time - r.dst_off
     let in_dst = if start < end { t >= start && t < end } else { !(t >= end && t < start) }
@@ -823,35 +836,35 @@ fn zone_at(z: Zone, t: Int) -> (Int, Bool, Str) {
 }
 
 // The zone's offset from UTC at a moment, in minutes (+60 for UTC+01:00).
-pub fn offset_in(ms: Int, z: Zone) -> Int {
-    let (off, _, _) = zone_at(z, floor_div(ms, 1000))
-    off / 60
+pub fn offset_in(ms: Int[ms], z: Zone) -> Int[min] {
+    let (off, _, _) = zone_at(z, epoch_second(ms))
+    (off / 60).with_unit(min)
 }
 
 // The zone's abbreviation at a moment: "CET", "CEST", "EST".
-pub fn abbr_in(ms: Int, z: Zone) -> Str {
-    let (_, _, a) = zone_at(z, floor_div(ms, 1000))
+pub fn abbr_in(ms: Int[ms], z: Zone) -> Str {
+    let (_, _, a) = zone_at(z, epoch_second(ms))
     a
 }
 
 // Whether daylight saving time is in effect in the zone at a moment.
-pub fn is_dst_in(ms: Int, z: Zone) -> Bool {
-    let (_, d, _) = zone_at(z, floor_div(ms, 1000))
+pub fn is_dst_in(ms: Int[ms], z: Zone) -> Bool {
+    let (_, d, _) = zone_at(z, epoch_second(ms))
     d
 }
 
 // The calendar fields of a moment in a zone.
-pub fn parts_in(ms: Int, z: Zone) -> DateTime {
+pub fn parts_in(ms: Int[ms], z: Zone) -> DateTime {
     parts_at(ms, offset_in(ms, z))
 }
 
 // ISO 8601 in a zone: "2026-07-01T14:00:00.000+02:00".
-pub fn iso_in(ms: Int, z: Zone) -> Str {
+pub fn iso_in(ms: Int[ms], z: Zone) -> Str {
     iso_at(ms, offset_in(ms, z))
 }
 
 // `format` in a zone; `%Z` is the zone's abbreviation ("CEST").
-pub fn format_in(ms: Int, z: Zone, layout: Str) -> Str {
+pub fn format_in(ms: Int[ms], z: Zone, layout: Str) -> Str {
     let abbr = abbr_in(ms, z)
     let bs = layout.bytes()
     let mut fixed = ""
@@ -876,7 +889,7 @@ fn rule_next(r: Rule, t: Int) -> Option[Int] {
     if r.dst_abbr.is_empty() {
         return None
     }
-    let year = parts((t + r.std_off) * 1000).year
+    let year = parts(seconds(t + r.std_off)).year
     let mut best: Option[Int] = None
     let mut y = year - 1
     while y <= year + 1 {
@@ -915,8 +928,8 @@ fn next_change(z: Zone, t: Int) -> Option[Int] {
 // The next moment after `ms` at which the zone's offset, abbreviation or
 // daylight saving changes: when the clocks next move. `None` when they
 // never do again (a fixed zone, or one whose rule has no daylight saving).
-pub fn next_change_in(ms: Int, z: Zone) -> Option[Int] {
-    let mut t = floor_div(ms, 1000)
+pub fn next_change_in(ms: Int[ms], z: Zone) -> Option[Int[ms]] {
+    let mut t = epoch_second(ms)
     let mut k = 0
     // a file may list a change that changes nothing; past a few of those,
     // give up rather than walk a damaged file's whole list
@@ -925,7 +938,7 @@ pub fn next_change_in(ms: Int, z: Zone) -> Option[Int] {
         let (o1, d1, a1) = zone_at(z, c - 1)
         let (o2, d2, a2) = zone_at(z, c)
         if o1 != o2 || d1 != d2 || a1 != a2 {
-            return Some(c * 1000)
+            return Some(seconds(c))
         }
         t = c
         k = k + 1
@@ -938,23 +951,23 @@ pub fn next_change_in(ms: Int, z: Zone) -> Option[Int] {
 // a local time is not always one moment: `local_in` says which it is.
 pub enum Local {
     // The local time happened once: the moment.
-    Once(Int),
+    Once(Int[ms]),
     // Clocks went back over it, so it happened twice: the earlier moment
     // (before the change) and the later one (after it).
-    Twice(Int, Int),
+    Twice(Int[ms], Int[ms]),
     // Clocks went forward over it, so it never happened. The first number
     // is the moment it would have been had the clocks not moved, which the
     // zone calls that much later (02:30 in a 02:00 to 03:00 change is
     // 03:30); the second is the moment of the change itself, the first
     // moment after the skipped time (03:00).
-    Never(Int, Int),
+    Never(Int[ms], Int[ms]),
 }
 
-fn local_ms_in(local: Int, z: Zone) -> Local {
-    let before = offset_in(local - days(1), z)
-    let after = offset_in(local + days(1), z)
-    let a = local - minutes(before)
-    let b = local - minutes(after)
+fn local_ms_in(local: Int[ms], z: Zone) -> Local {
+    let before = offset_in(local - 1d, z)
+    let after = offset_in(local + 1d, z)
+    let a = local - off_ms(before)
+    let b = local - off_ms(after)
     let a_ok = offset_in(a, z) == before
     let b_ok = offset_in(b, z) == after
     if a_ok && b_ok {
@@ -967,17 +980,17 @@ fn local_ms_in(local: Int, z: Zone) -> Local {
         return Once(b)
     }
     // neither offset gives the local time back: a change near it skipped it
-    let mut t = floor_div(local - days(2), 1000)
+    let mut t = epoch_second(local - 2d)
     let mut k = 0
     while k < 16 {
         let c = next_change(z, t) ?? { break }
-        if seconds(c) > local + days(2) {
+        if seconds(c) > local + 2d {
             break
         }
-        let o1 = offset_in(seconds(c) - 1, z)
+        let o1 = offset_in(seconds(c) - 1ms, z)
         let o2 = offset_in(seconds(c), z)
-        if local >= seconds(c) + minutes(o1) && local < seconds(c) + minutes(o2) {
-            return Never(local - minutes(o1), seconds(c))
+        if local >= seconds(c) + off_ms(o1) && local < seconds(c) + off_ms(o2) {
+            return Never(local - off_ms(o1), seconds(c))
         }
         t = c
         k = k + 1
@@ -1001,7 +1014,7 @@ pub fn local_in(p: DateTime, z: Zone) -> Local {
 pub fn parse_iso_in(s: Str, z: Zone) -> Result[Local, Str] {
     let (local, off) = read_iso(s)?
     match off {
-        Some(o) => Ok(Once(local - minutes(o))),
+        Some(o) => Ok(Once(local - off_ms(o))),
         None => Ok(local_ms_in(local, z)),
     }
 }
@@ -1011,7 +1024,7 @@ pub fn parse_iso_in(s: Str, z: Zone) -> Result[Local, Str] {
 // moment; one skipped when clocks go forward gives the moment that many
 // minutes after the change, as if the clocks had not moved yet. `local_in`
 // tells the three cases apart.
-pub fn from_parts_in(p: DateTime, z: Zone) -> Int {
+pub fn from_parts_in(p: DateTime, z: Zone) -> Int[ms] {
     match local_in(p, z) {
         Once(t) => t,
         Twice(first, _) => first,

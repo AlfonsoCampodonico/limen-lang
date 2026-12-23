@@ -7,7 +7,7 @@ fn main(root: Root) {
         g.go(|| out.print("a"))
         g.go(|| out.print("b {interleaved}"))
     }
-    let rs = group g interleaved until clock.after(100) {
+    let rs = group g interleaved until clock.after(100ms) {
         g.go(|| 1)
     }
     out.print("{rs}")

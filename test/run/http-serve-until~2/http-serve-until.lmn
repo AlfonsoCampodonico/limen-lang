@@ -98,12 +98,12 @@ fn cut(root: Root, net: Net) -> Result[List[Str], IoError] {
     let addr = "127.0.0.1:{l.port()}"
     let stop: Chan[()] = channel(1)
     let left: Chan[()] = channel(1)
-    let s = { http.server(clock) with stop_ms: 100 }
+    let s = { http.server(clock) with stop_ms: 100ms }
     let rs = group g {
         g.go(|| "{s.serve_until(l, stop, |r| {
             defer left.send(())
             stop.send(())
-            clock.sleep(600000)
+            clock.sleep(10min)
             http.text(200, "late")
         })} {left.recv()}")
         g.go(|| {

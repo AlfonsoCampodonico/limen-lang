@@ -1,6 +1,6 @@
 fn main(root: Root) {
     let out = root.stdout
-    let r: List[Int] = group g until root.clock.after(5) {
+    let r: List[Int] = group g until root.clock.after(5ms) {
         g.go(|| 1)
     }
 }

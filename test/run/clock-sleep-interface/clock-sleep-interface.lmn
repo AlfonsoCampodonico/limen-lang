@@ -1,17 +1,17 @@
 interface Sleeper {
-    fn sleep(self, ms: Int)
+    fn sleep(self, ms: Int[ms])
 }
 
 struct FakeClock {
     t: Int,
 }
 
-fn sleep(self: FakeClock, ms: Int) {
+fn sleep(self: FakeClock, ms: Int[ms]) {
 }
 
 fn nap[C: Sleeper](c: C) -> Int {
-    c.sleep(1)
-    c.sleep(1)
+    c.sleep(1ms)
+    c.sleep(1ms)
     2
 }
 

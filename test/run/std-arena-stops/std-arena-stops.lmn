@@ -39,12 +39,12 @@ fn main(root: Root) {
         root.stdout.print("{r}")
     }
     // tasks cancelled at a deadline, inside arenas
-    let done = group g until root.clock.after(1000) {
+    let done = group g until root.clock.after(1s) {
         for i in 0..<20 {
             g.go(|| arena.run(|| {
                 let xs = words(500, i)
                 if i % 2 == 1 {
-                    root.clock.sleep(60000)
+                    root.clock.sleep(1min)
                 }
                 xs[i]
             }))

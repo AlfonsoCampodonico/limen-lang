@@ -38,7 +38,7 @@ struct Pod {
     status: Str,
     node: Str,
     ip: Str,
-    created_ms: Int,
+    created_ms: Int[ms],
     containers: List[Container],
 }
 
@@ -49,7 +49,7 @@ struct Event {
     warning: Bool,
     reason: Str,
     message: Str,
-    last_ms: Int,
+    last_ms: Int[ms],
     count: Int,
 }
 
@@ -72,7 +72,7 @@ struct State {
     // the log's last lines, and how reading it ended
     log: Str,
     log_end: Str,
-    now_ms: Int,
+    now_ms: Int[ms],
     // the first list has arrived
     listed: Bool,
     // why a collection is not being followed now, "" when it is
@@ -88,7 +88,7 @@ enum Msg {
     // a line of the log at this path, and its end
     LogLine(Str, Str),
     LogEnd(Str, Str),
-    Time(Int),
+    Time(Int[ms]),
     Pods(kube.Change),
     Events(kube.Change),
     PodsTrouble(Str),
@@ -117,8 +117,8 @@ fn items(v: json.Value, keys: List[Str]) -> List[json.Value] {
     under(v, keys).as_list() ?? []
 }
 
-fn moment(v: json.Value, keys: List[Str]) -> Int {
-    time.parse_iso(text(v, keys)) ?? 0
+fn moment(v: json.Value, keys: List[Str]) -> Int[ms] {
+    time.parse_iso(text(v, keys)) ?? 0ms
 }
 
 fn key(o: json.Value) -> Str {
@@ -194,14 +194,14 @@ fn event(o: json.Value) -> Option[Event] {
         moment(o, ["lastTimestamp"]),
         moment(o, ["eventTime"]),
         moment(o, ["metadata", "creationTimestamp"]),
-    ].filter(|t| t > 0)
+    ].filter(|t| t > 0ms)
     Some(Event {
         uid: text(o, ["metadata", "uid"]),
         pod: "{text(o, ["involvedObject", "namespace"])}/{text(o, ["involvedObject", "name"])}",
         warning: text(o, ["type"]) == "Warning",
         reason: text(o, ["reason"]),
         message: text(o, ["message"]).trim(),
-        last_ms: last.first() ?? 0,
+        last_ms: last.first() ?? 0ms,
         count: whole(o, ["series", "count"]).max(whole(o, ["count"])).max(1),
     })
 }
@@ -221,16 +221,16 @@ fn well(p: Pod) -> Bool {
 }
 
 // How long, as kubectl says it: 45s, 12m, 3h, 9d.
-fn age(ms: Int) -> Str {
-    let s = (ms / 1000).max(0)
-    if s < 120 {
-        "{s}s"
-    } else if s < 7200 {
-        "{s / 60}m"
-    } else if s < 172800 {
-        "{s / 3600}h"
+fn age(d: Int[ms]) -> Str {
+    let d = d.max(0ms)
+    if d < 2min {
+        "{d / 1s}s"
+    } else if d < 2h {
+        "{d / 1min}m"
+    } else if d < 2d {
+        "{d / 1h}h"
     } else {
-        "{s / 86400}d"
+        "{d / 1d}d"
     }
 }
 
@@ -435,7 +435,7 @@ fn step(mut s: State, m: Msg) {
     }
 }
 
-fn empty(now_ms: Int) -> State {
+fn empty(now_ms: Int[ms]) -> State {
     State { pods: [], events: [], find: "", show: 0, picked: None, page: About, log: "", log_end: "", now_ms: now_ms, listed: false, pods_trouble: "", events_trouble: "" }
 }
 
@@ -456,7 +456,7 @@ fn keep(clock: Clock, follow: Follow, path: Str, inbox: Chan[Msg], change: fn(ku
             Ok(_) => {},
             Err(e) => {
                 inbox.send(trouble(why(e)))
-                clock.sleep(3000)
+                clock.sleep(3s)
             },
         }
     }
@@ -532,7 +532,7 @@ fn main(root: Root) -> Result[(), IoError] {
         g.go(|| read_logs(lines, want, inbox))
         g.go(|| {
             while true {
-                clock.sleep(5000)
+                clock.sleep(5s)
                 inbox.send(Time(clock.now_ms()))
             }
         })
@@ -561,7 +561,7 @@ fn an_event(pod: Str, reason: Str) -> json.Value {
 }
 
 test "pods come, change and go" {
-    let mut t = ui.start(empty(180000), view, step)
+    let mut t = ui.start(empty(3min), view, step)
     assert(t.shows("Listing pods..."))
     t.tell(Pods(kube.Listed([a_pod("web", "running", 0), a_pod("api", "running", 1)])))
     assert(t.shows("2 pods, all well"))
@@ -576,7 +576,7 @@ test "pods come, change and go" {
 }
 
 test "the picked pod stays picked while the list moves" {
-    let mut t = ui.start(empty(180000), view, step)
+    let mut t = ui.start(empty(3min), view, step)
     t.tell(Pods(kube.Listed([a_pod("web", "running", 0)])))
     t.tell(Events(kube.Listed([an_event("web", "BackOff")])))
     assert(t.choose("shop/web   Running 1/1"))
@@ -590,7 +590,7 @@ test "the picked pod stays picked while the list moves" {
 }
 
 test "a log is that of the page shown" {
-    let mut t = ui.start(empty(0), view, step)
+    let mut t = ui.start(empty(0ms), view, step)
     t.tell(Pods(kube.Listed([a_pod("web", "running", 0), a_pod("api", "running", 1)])))
     assert(t.choose("shop/api   Running 1/1, 1 restart"))
     assert(t.choose("Log of app"))
@@ -609,7 +609,7 @@ test "a log is that of the page shown" {
 }
 
 test "a failed watch says why" {
-    let mut t = ui.start(empty(0), view, step)
+    let mut t = ui.start(empty(0ms), view, step)
     t.tell(PodsTrouble("connection refused"))
     assert(t.shows("Trying again: connection refused"))
     t.tell(Pods(kube.Listed([])))

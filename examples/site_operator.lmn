@@ -418,15 +418,15 @@ fn watch(log: Log, mut k: kube.Client, what: Str, keys: Chan[Str], clock: Clock)
             Ok(()) => (),
             Err(e) => {
                 log("watch {what}: {e.message()}")
-                clock.sleep(2000)
+                clock.sleep(2s)
             },
         }
     }
 }
 
 // How often a site in sync is looked at again, should a change go unseen.
-fn resync_ms() -> Int {
-    60000
+fn resync_ms() -> Int[ms] {
+    1min
 }
 
 // The site `key` names, synced: None if it is gone.
@@ -553,12 +553,12 @@ fn operate(log: Log, k: kube.Client, quit: Chan[()], clock: Clock) {
 // Kubernetes starts it again as a follower, before another replica can
 // take over.
 
-fn renew_ms() -> Int {
-    2000
+fn renew_ms() -> Int[ms] {
+    2s
 }
 
-fn give_up_ms() -> Int {
-    10000
+fn give_up_ms() -> Int[ms] {
+    10s
 }
 
 // Wait to lead, then operate, renewing the lease, until stopped (Ok, the

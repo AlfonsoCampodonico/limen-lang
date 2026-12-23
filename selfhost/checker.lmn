@@ -493,7 +493,7 @@ fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
                             st.report(d)
                         },
                     }
-                    expect(mut st, cx, fx, ms, TInt)
+                    expect(mut st, cx, fx, ms, builtins.millis())
                 },
                 None => {},
             }
@@ -5818,7 +5818,7 @@ fn check_select(mut st: env.State, cx: env.Cx, fx: env.Fx, arms: List[ast.SelArm
                         st.report(d)
                     },
                 }
-                expect(mut st, cx, fx, ms, TInt)
+                expect(mut st, cx, fx, ms, builtins.millis())
             },
             SelDefault => {},
         }

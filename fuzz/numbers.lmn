@@ -321,7 +321,7 @@ fn main(root: Root) -> Result[(), IoError] {
             }
             let took = clock.now_ms() - started
             // generous: a CI machine is slower, and a hang takes far longer
-            if took > 10000 {
+            if took > 10s {
                 bad = bad + problem(r, "SLOW {names[k]} on", input, "{took} ms")
             }
         }

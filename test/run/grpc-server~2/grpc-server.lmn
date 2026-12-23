@@ -75,7 +75,7 @@ fn methods(clock: Clock, gone: Shared[Str]) -> List[grpc.Method] {
             Ok(())
         }),
         grpc.method("/t.S/Slow", |mut c: grpc.ServerCall| {
-            clock.sleep(2000)
+            clock.sleep(2s)
             c.send(protobuf.encode(Num { n: 1 }))
         }),
         grpc.method("/t.S/Details", |mut c: grpc.ServerCall| {
@@ -85,7 +85,7 @@ fn methods(clock: Clock, gone: Shared[Str]) -> List[grpc.Method] {
             panic("boom")
         }),
         grpc.method("/t.S/Deadline", |mut c: grpc.ServerCall| {
-            c.send(protobuf.encode(Num { n: c.deadline_ms() ?? -1 }))
+            c.send(protobuf.encode(Num { n: c.deadline_ms().map(|t| t.value()) ?? -1 }))
         }),
         // typed both ways: each number doubled, then their count
         grpc.method("/t.S/Typed", |mut c: grpc.ServerCall| {
@@ -175,16 +175,16 @@ fn exercise(c: grpc.Client, clock: Clock, net: Net, a: Str, gone: Shared[Str]) -
     lines.push("unknown stream: {nums(mut u)}")
     u.end()
     // the deadline reaches the server
-    let mut w = c.open_within(clock, 5000, "/t.S/Deadline")?
+    let mut w = c.open_within(clock, 5s, "/t.S/Deadline")?
     w.close_send()?
     lines.push("deadline: {nums(mut w)}")
     w.end()
     // a deadline that passes while the stream waits
-    let mut sl = c.open_within(clock, 100, "/t.S/Slow")?
+    let mut sl = c.open_within(clock, 100ms, "/t.S/Slow")?
     sl.close_send()?
     lines.push("slow: {nums(mut sl)}")
     sl.end()
-    lines.push("no time: {c.open_within(clock, 0, "/t.S/Slow").map(|_| 0).map_error(show)}")
+    lines.push("no time: {c.open_within(clock, 0ms, "/t.S/Slow").map(|_| 0).map_error(show)}")
     // the client goes after three messages; the server learns it
     let mut f = c.open("/t.S/Forever")?
     f.close_send()?
@@ -201,7 +201,7 @@ fn exercise(c: grpc.Client, clock: Clock, net: Net, a: Str, gone: Shared[Str]) -
     f.end()
     let mut waited = 0
     while gone.get() == "" && waited < 5000 {
-        clock.sleep(10)
+        clock.sleep(10ms)
         waited = waited + 10
     }
     lines.push("forever: {first} then the server saw {gone.get()}")

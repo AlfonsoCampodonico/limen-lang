@@ -2,7 +2,7 @@
 // the `Net` the program was granted.
 //
 //   let cache = redis.connect(root.net, "cache.internal:6379")?
-//   cache.set("todo:1", json.encode(t), ttl: 60)?
+//   cache.set("todo:1", json.encode(t), ttl: 1min)?
 //   match cache.get("todo:1")? {
 //       Some(text) => ...,
 //       None => ...,
@@ -88,9 +88,9 @@ pub fn get(self: Client, key: Str) -> Result[Option[Str], IoError] {
     }
 }
 
-// Set `key` to `value`; with `ttl`, it expires after that many seconds.
-pub fn set(self: Client, key: Str, value: Str, ttl: Int = 0) -> Result[(), IoError] {
-    let words = if ttl > 0 { ["SET", key, value, "EX", ttl.to_str()] } else { ["SET", key, value] }
+// Set `key` to `value`; with `ttl`, it expires after that long.
+pub fn set(self: Client, key: Str, value: Str, ttl: Int[s] = 0s) -> Result[(), IoError] {
+    let words = if ttl > 0s { ["SET", key, value, "EX", ttl.to_str()] } else { ["SET", key, value] }
     match self.run(words)? {
         Simple(_) => Ok(()),
         r => Err(unexpected("SET", r)),
@@ -113,14 +113,15 @@ pub fn incr(self: Client, key: Str, by: Int = 1) -> Result[Int, IoError] {
 }
 
 // Let `key` expire after `seconds`; whether it exists.
-pub fn expire(self: Client, key: Str, seconds: Int) -> Result[Bool, IoError] {
+pub fn expire(self: Client, key: Str, seconds: Int[s]) -> Result[Bool, IoError] {
     Ok(self.number(["EXPIRE", key, seconds.to_str()])? > 0)
 }
 
-// The seconds before `key` expires: -1 when it does not, -2 when it does
+// How long before `key` expires: `-1s` when it does not, `-2s` when it does
 // not exist.
-pub fn ttl(self: Client, key: Str) -> Result[Int, IoError] {
-    self.number(["TTL", key])
+pub fn ttl(self: Client, key: Str) -> Result[Int[s], IoError] {
+    let left = self.number(["TTL", key])?
+    Ok(left.with_unit(s))
 }
 
 // Send `message` to the subscribers of `channel`; how many got it.

@@ -9,11 +9,11 @@ fn main(root: Root) {
     let never: Chan[Int] = channel(1)
     let full: Chan[Str] = channel(1)
     full.send("x")
-    let r = group g until clock.after(100) {
+    let r = group g until clock.after(100ms) {
         g.go(|| 1)
         g.go(|| stuck(never))
         g.go(|| {
-            clock.sleep(10000)
+            clock.sleep(10s)
             2
         })
         g.go(|| {
@@ -45,7 +45,7 @@ fn main(root: Root) {
         // load, gives it one (and makes the elapsed time below false)
         g.go(|| {
             let mut i = 0
-            while clock.now_ms() - start < 5000 {
+            while clock.now_ms() - start < 5s {
                 i = i + 1
             }
             7
@@ -53,9 +53,9 @@ fn main(root: Root) {
     }
     out.print("{r}")
     let el = clock.now_ms() - start
-    out.print("{el < 2000}")
+    out.print("{el < 2s}")
     // a deadline already passed: no task runs
-    let z = group g until clock.after(0) {
+    let z = group g until clock.after(0ms) {
         g.go(|| {
             out.print("ran")
             1
@@ -63,9 +63,9 @@ fn main(root: Root) {
     }
     out.print("{z}")
     // the deadline stops the body at its sleep: the late task is never started
-    let late = group g until clock.after(30) {
+    let late = group g until clock.after(30ms) {
         g.go(|| 1)
-        clock.sleep(100)
+        clock.sleep(100ms)
         g.go(|| {
             out.print("ran late")
             2
@@ -73,7 +73,7 @@ fn main(root: Root) {
     }
     out.print("{late}")
     // a panic still passes on, after the stuck task is cancelled
-    let p = catch(|| group g until clock.after(50) {
+    let p = catch(|| group g until clock.after(50ms) {
         g.go(|| stuck(never))
         g.go(|| {
             panic("boom")

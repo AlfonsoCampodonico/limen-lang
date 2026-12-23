@@ -15,7 +15,7 @@ fn consume(c: Chan[Str], clock: Clock) -> Int {
     let mut more = true
     while more {
         match c.recv() {
-            Some(_) => clock.sleep(1),
+            Some(_) => clock.sleep(1ms),
             None => {
                 more = false
             },
@@ -31,7 +31,7 @@ fn main(root: Root) {
     let mut total = 0
     let mut k = 0
     while k < 15 {
-        let r = group g until clock.after(150) {
+        let r = group g until clock.after(150ms) {
             // the counted tasks go first, before the busy ones slow the body
             let mut j = 0
             while j < 10 {
@@ -42,7 +42,7 @@ fn main(root: Root) {
             while i < 10 {
                 g.go(|| stuck(never))
                 g.go(|| {
-                    clock.sleep(5000)
+                    clock.sleep(5s)
                     1
                 })
                 g.go(|| {
@@ -54,7 +54,7 @@ fn main(root: Root) {
                 })
                 g.go(|| select {
                     v = never.recv() => 1,
-                    clock.after(5000) => 2,
+                    clock.after(5s) => 2,
                 })
                 // racing with the deadline: counted as 0 either way
                 g.go(|| produce(busy))
@@ -64,7 +64,7 @@ fn main(root: Root) {
                     while n < 100000 {
                         select {
                             busy.send("s{n}") => (),
-                            clock.after(1) => (),
+                            clock.after(1ms) => (),
                         }
                         n = n + 1
                     }

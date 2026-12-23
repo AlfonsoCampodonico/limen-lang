@@ -18,6 +18,7 @@
 // The Clock counts milliseconds, so a line is a whole number of them. With
 // the variable unset there is no Timer: nothing is measured and nothing is
 // written.
+use clocks
 
 pub struct Timer {
     pub err: Stderr,
@@ -35,7 +36,7 @@ pub fn timer(env: Env, err: Stderr, clock: Clock) -> Option[Timer] {
 // The time a phase starts at.
 pub fn now(tm: Option[Timer]) -> Int {
     match tm {
-        Some(t) => t.clock.now_ms(),
+        Some(t) => clocks.now_ms(t.clock),
         None => 0,
     }
 }
@@ -50,9 +51,9 @@ pub fn mark(tm: Option[Timer], name: Str, since: Int) -> Int {
 pub fn noted(tm: Option[Timer], name: Str, since: Int, note: Str) -> Int {
     match tm {
         Some(t) => {
-            let at = t.clock.now_ms()
+            let at = clocks.now_ms(t.clock)
             t.err.print("limen: phase {name} {at - since} ms{if note == "" { "" } else { " (" + note + ")" }}")
-            t.clock.now_ms()
+            clocks.now_ms(t.clock)
         },
         None => 0,
     }

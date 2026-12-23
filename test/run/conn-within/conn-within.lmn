@@ -8,17 +8,17 @@ fn main(root: Root) -> Result[(), IoError] {
         g.go(|| {
             let c = l.accept() ?? { return "no accept" }
             let t = clock.now_ms()
-            let first = c.read_within(clock, 100)
+            let first = c.read_within(clock, 100ms)
             let waited = clock.now_ms() - t
-            let second = c.read_within(clock, 1000)
+            let second = c.read_within(clock, 1s)
             c.close()
-            "{first} {waited >= 90 && waited < 600} {second}"
+            "{first} {waited >= 90ms && waited < 600ms} {second}"
         })
         g.go(|| {
             let c = net.connect(addr) ?? { return "no connect" }
-            clock.sleep(300)
-            let w = c.write_within(clock, 1000, "hello")
-            clock.sleep(100)
+            clock.sleep(300ms)
+            let w = c.write_within(clock, 1s, "hello")
+            clock.sleep(100ms)
             c.close()
             "{w}"
         })

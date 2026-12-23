@@ -26,8 +26,9 @@ until timeout 30 "$tmp/reader" tree > "$tmp/tree" && grep -q "label: 1 to do" "$
   [ $i -lt 50 ] || { cat "$tmp/tree" "$tmp/err"; fail "the window is not read"; }
   sleep 0.2
 done
-for want in "^application: todo" "application: To do" "menu item: File" "check *box: three" "button: Clear done"; do
-  grep -q "$want" "$tmp/tree" || { cat "$tmp/tree"; fail "no $want"; }
+# what GTK calls a window's role: an application's, or in newer ones a window's
+for want in "^application: todo" "(application|window): To do" "menu item: File" "check *box: three" "button: Clear done"; do
+  grep -qE "$want" "$tmp/tree" || { cat "$tmp/tree"; fail "no $want"; }
 done
 [ "$(timeout 30 "$tmp/reader" press "Clear done")" = told ] || fail "a press by the reader changed nothing"
 i=0

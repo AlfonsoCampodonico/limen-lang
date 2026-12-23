@@ -8,14 +8,14 @@ fn main(root: Root) {
         i = i + 1
     }
     let start = clock.now_ms()
-    let one = group g until clock.after(5) {
+    let one = group g until clock.after(5ms) {
         let mut done = false
         defer { out.print("sort {done}") }
         let ys = xs.sort()
         done = true
         g.go(|| ys.len())
     }
-    let keyed = group g until clock.after(5) {
+    let keyed = group g until clock.after(5ms) {
         let mut done = false
         defer { out.print("sort_by {done}") }
         let ys = xs.sort_by(|x| 0 - x)
@@ -23,7 +23,7 @@ fn main(root: Root) {
         g.go(|| ys.len())
     }
     // sorts in a loop: it stops inside the first, not after it
-    let many = group g until clock.after(5) {
+    let many = group g until clock.after(5ms) {
         let mut k = 0
         defer { out.print("sorts done {k}") }
         let mut s = 0
@@ -33,5 +33,5 @@ fn main(root: Root) {
         }
         g.go(|| s)
     }
-    out.print("{one} {keyed} {many} {clock.now_ms() - start < 10000}")
+    out.print("{one} {keyed} {many} {clock.now_ms() - start < 10s}")
 }

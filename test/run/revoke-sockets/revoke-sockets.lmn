@@ -15,7 +15,7 @@ fn main(root: Root) {
                 })
                 g.go(|| match n.connect("127.0.0.1:{port}") {
                     Ok(conn) => {
-                        root.clock.sleep(50)
+                        root.clock.sleep(50ms)
                         noff.revoke()
                         "client: {conn.write("x")} {conn.read()}"
                     },
@@ -29,7 +29,7 @@ fn main(root: Root) {
                     Err(e) => "accept: {e}",
                 })
                 g.go(|| {
-                    root.clock.sleep(50)
+                    root.clock.sleep(50ms)
                     loff.revoke()
                     "revoked"
                 })

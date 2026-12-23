@@ -42,11 +42,11 @@ pub struct Time {
 // TOML's four kinds of date and time, by which parts are there: an offset
 // date-time has all three (`1979-05-27T07:32:00Z` has the offset 0), a
 // local date-time no `offset`, a local date only `date`, and a local time
-// only `time`. `offset` is in minutes east of UTC, `-07:00` being -420.
+// only `time`. `offset` is how far east of UTC, `-07:00` being `-7h`.
 pub struct Datetime {
     pub date: Option[Date],
     pub time: Option[Time],
-    pub offset: Option[Int],
+    pub offset: Option[Int[min]],
 }
 
 // ---------- reading values (methods on Value) ----------
@@ -157,12 +157,12 @@ pub fn datetime_text(d: Datetime) -> Str {
         None => {},
     }
     match d.offset {
-        Some(0) => {
+        Some(m) if m == 0min => {
             out = out + "Z"
         },
         Some(m) => {
-            let a = m.abs()
-            out = out + (if m < 0 { "-" } else { "+" }) + "{pad(a / 60, 2)}:{pad(a % 60, 2)}"
+            let a = m.abs().value()
+            out = out + (if m < 0min { "-" } else { "+" }) + "{pad(a / 60, 2)}:{pad(a % 60, 2)}"
         },
         None => {},
     }
@@ -172,7 +172,7 @@ pub fn datetime_text(d: Datetime) -> Str {
 // An offset date-time as epoch milliseconds, the number `Clock.now_ms()`
 // returns and the `time` module takes; `None` for the local kinds, which
 // name no one moment.
-pub fn epoch_ms(self: Datetime) -> Option[Int] {
+pub fn epoch_ms(self: Datetime) -> Option[Int[ms]] {
     match (self.date, self.time, self.offset) {
         (Some(d), Some(t), Some(off)) => {
             let y = if d.month <= 2 { d.year - 1 } else { d.year }
@@ -183,7 +183,7 @@ pub fn epoch_ms(self: Datetime) -> Option[Int] {
             let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
             let days = era * 146097 + doe - 719468
             let secs = ((days * 24 + t.hour) * 60 + t.minute) * 60 + t.second
-            Some(secs * 1000 + t.nanos / 1000000 - off * 60000)
+            Some((secs * 1000 + t.nanos / 1000000).with_unit(ms) - off.to(ms))
         },
         _ => None,
     }
@@ -820,11 +820,11 @@ fn datetime(self: Rd, i: Int) -> Result[(Value, Int), Str] {
         j = k
     }
     let time = Some(Time { hour: h, minute: mi, second: sec, nanos })
-    let mut offset: Option[Int] = None
+    let mut offset: Option[Int[min]] = None
     if date.is_some() && j < self.n {
         let b = self.bs[j]
         if b == 90 || b == 122 {
-            offset = Some(0)
+            offset = Some(0min)
             j = j + 1
         } else if b == 43 || b == 45 {
             let oh = self.digits_at(j + 1, 2)
@@ -835,7 +835,7 @@ fn datetime(self: Rd, i: Int) -> Result[(Value, Int), Str] {
             if oh > 23 || om > 59 {
                 return Err(self.fail(j, "the offset {self.s.slice(j, j + 6)} is out of range"))
             }
-            offset = Some(if b == 45 { 0 - (oh * 60 + om) } else { oh * 60 + om })
+            offset = Some(if b == 45 { 0 - (oh * 60 + om) } else { oh * 60 + om }.with_unit(min))
             j = j + 6
         }
     }

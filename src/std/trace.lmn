@@ -120,7 +120,7 @@ pub enum Status {
 // a retry, an exception, a message received.
 pub struct Event {
     pub name: Str,
-    pub time_ns: Int,
+    pub time_ns: Int[ns],
     pub attributes: List[Attr],
 }
 
@@ -152,8 +152,8 @@ pub struct SpanData {
     pub parent_id: Str,
     pub remote_parent: Bool,
     pub state: Str,
-    pub start_ns: Int,
-    pub end_ns: Int,
+    pub start_ns: Int[ns],
+    pub end_ns: Int[ns],
     pub attributes: List[Attr],
     pub events: List[Event],
     pub status: Status,
@@ -391,7 +391,7 @@ pub struct Span {
     parent_id: Str,
     remote_parent: Bool,
     kind: Kind,
-    start_ns: Int,
+    start_ns: Int[ns],
     tracer: Tracer,
     // change what it has recorded, as one step, and return the result
     change: fn(fn(Draft) -> Draft) -> Draft,
@@ -977,11 +977,11 @@ fn wire_span(d: SpanData) -> WireSpan {
         parent_span_id: id_bytes(d.parent_id),
         name: d.name,
         kind: kind_number(d.kind),
-        start_time_unix_nano: d.start_ns,
-        end_time_unix_nano: d.end_ns,
+        start_time_unix_nano: d.start_ns.value(),
+        end_time_unix_nano: d.end_ns.value(),
         attributes: d.attributes.map(key_value),
         dropped_attributes_count: d.dropped_attributes,
-        events: d.events.map(|e| WireEvent { time_unix_nano: e.time_ns, name: e.name, attributes: e.attributes.map(key_value) }),
+        events: d.events.map(|e| WireEvent { time_unix_nano: e.time_ns.value(), name: e.name, attributes: e.attributes.map(key_value) }),
         dropped_events_count: d.dropped_events,
         links: d.links.map(|l| WireLink {
             trace_id: id_bytes(l.ctx.trace_id),
@@ -1111,11 +1111,11 @@ pub fn flush(self: Tracer, exp: Exporter) -> Result[Int, IoError] {
     Ok(sent)
 }
 
-// Flush every `every_ms` milliseconds until `stop` is closed, then once
+// Flush every `every_ms` until `stop` is closed, then once
 // more, so the spans of a server told to stop are sent before it exits.
 // What goes wrong is handed to `failed` and the exporting goes on. Run it
 // in a task of its own.
-pub fn export_until(self: Tracer, exp: Exporter, stop: Chan[()], failed: fn(IoError), every_ms: Int = 5000) {
+pub fn export_until(self: Tracer, exp: Exporter, stop: Chan[()], failed: fn(IoError), every_ms: Int[ms] = 5s) {
     let clock = self.clock
     let mut going = true
     while going {

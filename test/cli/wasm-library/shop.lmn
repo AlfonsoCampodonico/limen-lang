@@ -85,17 +85,17 @@ fn nest(n: Int) -> Int {
 fn countdown(clock: Clock, out: Stdout, new: Int) {
     for i in 0..<new {
         out.print("{new - i}")
-        clock.sleep(1)
+        clock.sleep(1ms)
     }
     out.write("done")
 }
 
 @export
 fn first(clock: Clock, waits: List[Int]) -> List[Option[Int]] {
-    group g until clock.after(200) {
+    group g until clock.after(200ms) {
         for w in waits {
             g.go(|| {
-                clock.sleep(w)
+                clock.sleep(w.with_unit(ms))
                 w
             })
         }

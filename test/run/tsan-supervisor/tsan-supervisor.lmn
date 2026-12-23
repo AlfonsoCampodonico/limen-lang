@@ -19,11 +19,11 @@ fn one(clock: Clock, rand: Rand, st: supervisor.Strategy, live: Atomic, bad: Ato
                         let _ = live.add(-1)
                         let _ = me.add(-1)
                     }
-                    let ms = rand.int(0, 6)
+                    let ms = rand.int(0, 6).with_unit(ms)
                     let how = rand.int(0, 5)
                     select {
                         _s = s.recv() => {
-                            if how == 0 { clock.sleep(1000) }
+                            if how == 0 { clock.sleep(1s) }
                             if how == 1 { panic("late") }
                         },
                         clock.after(ms) => (),
@@ -34,11 +34,11 @@ fn one(clock: Clock, rand: Rand, st: supervisor.Strategy, live: Atomic, bad: Ato
                     if xs[how] == 9 { return Ok(()) }
                     Ok(())
                 }
-                kids.push(if i % 3 == 2 { supervisor.nested("n{i}", clock, st, [supervisor.child("x", supervisor.Always, f, grace_ms: 3)], max_restarts: 5, within_ms: 50) } else { supervisor.child("c{i}", supervisor.Always, f, grace_ms: 3) })
+                kids.push(if i % 3 == 2 { supervisor.nested("n{i}", clock, st, [supervisor.child("x", supervisor.Always, f, grace_ms: 3ms)], max_restarts: 5, within_ms: 50ms) } else { supervisor.child("c{i}", supervisor.Always, f, grace_ms: 3ms) })
             }
             supervisor.run(clock, stop, |_| (), st, kids, max_restarts: 100000000).is_ok()
         })
-        clock.sleep(300)
+        clock.sleep(300ms)
         stop.close()
     }
     r[0]

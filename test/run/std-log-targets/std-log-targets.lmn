@@ -25,7 +25,7 @@ fn main(root: Root) -> Result[(), IoError] {
     t.info("shown and teed")
     t.debug("neither")
     out.print("{teed.get()}")
-    out.print(log.to_stdout(out).int("k", 1).field("t", "x").record(Some(5), log.Error, "built").line(log.Json))
+    out.print(log.to_stdout(out).int("k", 1).field("t", "x").record(Some(5ms), log.Error, "built").line(log.Json))
     // a file, appended to a line at a time
     let _ = root.fs.remove("app.log")
     let f = log.to_file(root.fs, "app.log").json()

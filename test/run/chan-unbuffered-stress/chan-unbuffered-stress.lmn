@@ -18,7 +18,7 @@ fn consume(c: Chan[Int], done: Chan[Int], clock: Clock) -> Int {
             v = done.recv() => {
                 more = false
             },
-            clock.after(1) => (),
+            clock.after(1ms) => (),
         }
     }
     sum
@@ -74,7 +74,7 @@ fn main(root: Root) {
         })
         // cancelled while waiting to hand over a string
         g.go(|| {
-            let r = group h until clock.after(20) {
+            let r = group h until clock.after(20ms) {
                 h.go(|| {
                     lonely.send("never taken")
                     0

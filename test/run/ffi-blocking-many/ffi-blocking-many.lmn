@@ -14,5 +14,5 @@ fn main(root: Root) {
         }
     }
     let peak = vt_sleepers_peak(f)
-    root.stdout.print("{r.len()} {r.sum()} {clock.now_ms() - start < 2000} {peak > 16 && peak <= 64}")
+    root.stdout.print("{r.len()} {r.sum()} {clock.now_ms() - start < 2s} {peak > 16 && peak <= 64}")
 }

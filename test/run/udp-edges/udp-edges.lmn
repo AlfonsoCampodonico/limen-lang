@@ -15,7 +15,7 @@ fn run(root: Root) -> Result[(), IoError] {
         g.go(|| msg(l.recv()))
         g.go(|| msg(l.recv()))
         g.go(|| {
-            clock.sleep(50)
+            clock.sleep(50ms)
             match root.net.udp(at) {
                 Ok(c) => msg(c.send("x".to_bytes())),
                 Err(e) => "{e}",
@@ -29,7 +29,7 @@ fn run(root: Root) -> Result[(), IoError] {
         g.go(|| {
             let mut sum = 0
             for _ in 0..<200 {
-                match l.recv_within(clock, 5000) {
+                match l.recv_within(clock, 5s) {
                     Ok((data, _)) => {
                         sum = sum + data.len()
                     },
@@ -45,7 +45,7 @@ fn run(root: Root) -> Result[(), IoError] {
                     if c.send(bytes_of(t, 10 + t)).is_err() {
                         failed = failed + 1
                     }
-                    clock.sleep(1)
+                    clock.sleep(1ms)
                 }
                 failed
             })
@@ -72,7 +72,7 @@ fn run(root: Root) -> Result[(), IoError] {
     let closed = group g {
         g.go(|| msg(l.recv()))
         g.go(|| {
-            clock.sleep(50)
+            clock.sleep(50ms)
             l.close()
             msg(from.send(data))
         })
@@ -80,7 +80,7 @@ fn run(root: Root) -> Result[(), IoError] {
     out.print(closed.join(", "))
     // nobody listens there now: an error, and the socket still works
     let _ = c.send(data)
-    out.print("{msg(c.recv_within(clock, 2000))} {msg(c.recv_within(clock, 20))}")
+    out.print("{msg(c.recv_within(clock, 2s))} {msg(c.recv_within(clock, 20ms))}")
     // revoking closes the sockets obtained through it
     let (lis, loff) = root.listen.revocable()
     let (net, noff) = root.net.revocable()
@@ -90,7 +90,7 @@ fn run(root: Root) -> Result[(), IoError] {
         g.go(|| msg(l2.recv()))
         g.go(|| msg(c2.recv()))
         g.go(|| {
-            clock.sleep(50)
+            clock.sleep(50ms)
             loff.revoke()
             noff.revoke()
             "{msg(lis.udp("127.0.0.1:0"))} {msg(net.udp(at))}"
@@ -99,10 +99,10 @@ fn run(root: Root) -> Result[(), IoError] {
     out.print(gone.join(", "))
     // a deadline on the task itself stops a receive
     let l3 = root.listen.udp("127.0.0.1:0")?
-    let got = group g until clock.after(30) {
+    let got = group g until clock.after(30ms) {
         g.go(|| msg(l3.recv()))
     }
-    out.print("{got} {msg(l3.recv_within(clock, 0))}")
+    out.print("{got} {msg(l3.recv_within(clock, 0ms))}")
     // a port is taken once
     out.print("{root.listen.udp("127.0.0.1:{l3.port()}").is_err()}")
     l3.close()
