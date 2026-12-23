@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "kube-work-many.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "start: 20000 calls\nbusy: ended at once\norder: 150 50 100 50 100 150\n",
+  "stderr": "",
+  "exit": 0
+}

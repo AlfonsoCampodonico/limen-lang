@@ -33,6 +33,7 @@
 // on a 404 or a 409. `Err` is for what got no answer (the connection, TLS) or
 // an answer whose body is not JSON.
 use base64
+use collections
 use format
 use http
 use json
@@ -1693,20 +1694,21 @@ pub fn work(clock: Clock, keys: Chan[Str], stop: Chan[()], workers: Workers, f: 
             })
             w = w + 1
         }
-        let mut ks = Keys { ready: [], waiting: map(), held: map(), later: [], retries: map() }
+        let mut ks = no_keys()
         let mut open = true
         let mut stopping = false
         let mut going = true
         while going {
             due(mut ks, clock.now_ms())
-            if (stopping || !open && ks.ready.is_empty() && ks.later.is_empty()) && ks.held.is_empty() {
+            if (stopping || !open && ks.ready.is_empty() && ks.later.len() == 0) && ks.held.is_empty() {
                 going = false
             } else {
                 let give = !stopping && !ks.ready.is_empty()
-                let head = if give { ks.ready[0] } else { "" }
-                let mut wait: Int[ms] = 1h
-                for (at, _) in ks.later {
-                    wait = wait.min((at - clock.now_ms()).max(0ms))
+                let head = if give { ks.ready.front() ?? "" } else { "" }
+                // after `due`, the first of `times` is one that still counts
+                let wait: Int[ms] = match ks.times.peek() {
+                    Some(t) => (t.at - clock.now_ms()).max(0ms).min(1h),
+                    None => 1h,
                 }
                 select {
                     r = results.recv() => match r {
@@ -1767,16 +1769,38 @@ fn backoff_ms(base_ms: Int[ms], max_ms: Int[ms], n: Int) -> Int[ms] {
     ms.min(max_ms)
 }
 
-// What `work` holds.
+// What `work` holds. Each step costs the same however many keys there are,
+// or the logarithm of how many wait for a time: an operator starts with a key
+// for every object, and those in sync wait here for their next look.
 struct Keys {
     // in order, each once
-    ready: List[Str],
+    ready: collections.Deque[Str],
     waiting: Map[Str, Bool],
     // under way, and whether it arrived again meanwhile
     held: Map[Str, Bool],
-    // to send again later: when, and which
-    later: List[(Int[ms], Str)],
+    // to go again later: which, and the number of its time in `times`
+    later: Map[Str, Int],
+    // the times, the first on top. A key that has gone or been given another
+    // time leaves its old one here, which no longer counts: its number is
+    // not the one in `later`
+    times: collections.Heap[Time],
+    // the last number given
+    last: Int,
     retries: Map[Str, Int],
+}
+
+struct Time {
+    at: Int[ms],
+    n: Int,
+    key: Str,
+}
+
+fn no_times() -> collections.Heap[Time] {
+    collections.heap_by(|a: Time, b: Time| a.at < b.at || a.at == b.at && a.n < b.n)
+}
+
+fn no_keys() -> Keys {
+    Keys { ready: collections.deque(), waiting: map(), held: map(), later: map(), times: no_times(), last: 0, retries: map() }
 }
 
 fn put(mut ks: Keys, key: Str) {
@@ -1784,30 +1808,46 @@ fn put(mut ks: Keys, key: Str) {
         ks.held[key] = true
     } else if !ks.waiting.contains(key) {
         ks.waiting[key] = true
-        ks.ready.push(key)
+        ks.ready.push_back(key)
     }
 }
 
-// Move what is due from `later` to `ready`.
-fn due(mut ks: Keys, now: Int[ms]) {
-    let mut keep: List[(Int[ms], Str)] = []
-    let mut now_due: List[Str] = []
-    for (at, key) in ks.later {
-        if at <= now {
-            now_due.push(key)
-        } else {
-            keep.push((at, key))
+// Send `key` again at `at`.
+fn put_later(mut ks: Keys, at: Int[ms], key: Str) {
+    ks.last = ks.last + 1
+    ks.later[key] = ks.last
+    ks.times.push(Time { at, n: ks.last, key })
+    // times that no longer count go once they are most of them, so a key
+    // that changes often and asks to go again in hours does not pile them up
+    if ks.times.len() > 2 * ks.later.len() + 64 {
+        let mut times = no_times()
+        for t in ks.times.to_list() {
+            if ks.later.get(t.key) == Some(t.n) {
+                times.push(t)
+            }
         }
+        ks.times = times
     }
-    ks.later = keep
-    for key in now_due {
-        put(mut ks, key)
+}
+
+// Move what is due from `later` to `ready`, in the order of its times.
+fn due(mut ks: Keys, now: Int[ms]) {
+    while let Some(t) = ks.times.peek() {
+        let counts = ks.later.get(t.key) == Some(t.n)
+        if counts && t.at > now {
+            break
+        }
+        let _ = ks.times.pop()
+        if counts {
+            ks.later.remove(t.key)
+            put(mut ks, t.key)
+        }
     }
 }
 
 // `key`, first in `ready`, went to a worker.
 fn take(mut ks: Keys, key: Str) {
-    ks.ready = ks.ready.skip(1)
+    let _ = ks.ready.pop_front()
     ks.waiting.remove(key)
     ks.held[key] = false
 }
@@ -1817,20 +1857,20 @@ fn take(mut ks: Keys, key: Str) {
 fn finish(mut ks: Keys, key: Str, o: Outcome, now: Int[ms], base_ms: Int[ms], max_ms: Int[ms]) {
     let again = ks.held.get(key) ?? false
     ks.held.remove(key)
-    ks.later = ks.later.filter(|l| l.1 != key)
+    ks.later.remove(key)
     match o {
         Synced => ks.retries.remove(key),
         Retry => {
             let n = ks.retries.get(key) ?? 0
             ks.retries[key] = n + 1
             if !again {
-                ks.later.push((now + backoff_ms(base_ms, max_ms, n), key))
+                put_later(mut ks, now + backoff_ms(base_ms, max_ms, n), key)
             }
         },
         RequeueAfter(ms) => {
             ks.retries.remove(key)
             if !again {
-                ks.later.push((now + ms, key))
+                put_later(mut ks, now + ms, key)
             }
         },
     }
