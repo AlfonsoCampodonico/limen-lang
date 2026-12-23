@@ -159,6 +159,8 @@ pub fn missing_arms(cx: env.Cx, s: types.Subst, file: Int, t: types.Ty, pats: Li
             let named = (cx.variants.get(n) ?? []).flat_map(|vp| {
                 let v = vp.0
                 let payload = vp.1
+                // a member of an error set is written by its type's name
+                let shown = if ast.is_errors_name(n) { member_name(cx, s, env, payload, file) } else { v }
                 let rows = pats.flat_map(|p| match p.desc {
                     PVariant(_, w, a) if w == v => {
                         let a = fill_rest(a, payload.len())
@@ -168,14 +170,14 @@ pub fn missing_arms(cx: env.Cx, s: types.Subst, file: Int, t: types.Ty, pats: Li
                     _ => [],
                 })
                 match (payload, rows) {
-                    (_, []) => [if payload.is_empty() { v } else { "{v}({underscores(payload.len())})" }],
+                    (_, []) => [if payload.is_empty() { v } else { "{shown}({underscores(payload.len())})" }],
                     ([], _) => [],
                     ([pt], _) => {
                         let inner = rows.flat_map(|r| match r {
                             [p] => [p],
                             _ => [],
                         })
-                        missing_arms(cx, s, file, s.subst(env, pt), inner).map(|x| "{v}({x})")
+                        missing_arms(cx, s, file, s.subst(env, pt), inner).map(|x| "{shown}({x})")
                     },
                     _ => if exhaustive(cx, s, file, rows, payload.map(|p| s.subst(env, p))) { [] } else { ["{v}({underscores(payload.len())})"] },
                 }
@@ -184,6 +186,21 @@ pub fn missing_arms(cx: env.Cx, s: types.Subst, file: Int, t: types.Ty, pats: Li
         },
         TErr | TVar(_) => [],
         _ => ["_"],
+    }
+}
+
+// The name of the type of an error set's member, as `file` writes it.
+fn member_name(cx: env.Cx, s: types.Subst, inst: List[(Str, types.Ty)], payload: List[types.Ty], file: Int) -> Str {
+    match payload.map(|p| s.repr(s.subst(inst, p))) {
+        [TNamed(n, _)] => {
+            let at = match cx.structs.get(n) {
+                Some(d) => Some(d.span.file),
+                None => cx.enums.get(n).map(|d| d.span.file),
+            }
+            if at == Some(file) { env.short(n) } else { n }
+        },
+        [t] => s.show(t),
+        _ => "_",
     }
 }
 

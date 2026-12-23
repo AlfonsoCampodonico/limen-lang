@@ -624,6 +624,7 @@ pub fn show_ty(t: ast.TyExpr) -> Str {
     match t.desc {
         TyUnit => "()",
         TyName(n, args) if ast.is_tuple_name(n) => "(" + args.map(show_ty).join(", ") + ")",
+        TyName("#errors", args) => args.map(show_ty).join(" | "),
         TyName(n, []) => n,
         TyName("#unit", _) => ast.unit_text(ast.unit_factors(t)),
         TyName("dyn", [i]) => "dyn " + show_ty(i),

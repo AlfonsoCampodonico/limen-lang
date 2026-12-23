@@ -166,6 +166,14 @@ fn enum_with_variant(ix: Ix, file: Int, v: Str) -> Option[Str] {
     }
 }
 
+// The struct or enum `v` that `file` declares.
+fn type_of_file(ix: Ix, file: Int, v: Str) -> Option[Str] {
+    match ix.decls.enums.find(|e| e.span.file == file && bare(e.name) == v) {
+        Some(e) => Some(e.name),
+        None => ix.decls.structs.entries().find(|s| s.1.span.file == file && bare(s.0) == v).map(|s| s.0),
+    }
+}
+
 fn enum_of_ty(ix: Ix, t: types.Ty) -> Option[Str] {
     match ix.state.repr(t) {
         TNamed(n, _) if ix.decls.enums.any(|e| e.name == n) => Some(n),
@@ -261,11 +269,18 @@ fn pat(ix: Ix, mut acc: List[Occ], env: List[(Str, Str)], p: ast.Pat) -> List[(S
         PVariant(q, v, args) => {
             let en = match q {
                 Some(q) if ix.decls.types.contains(q) => Some(q),
+                Some("#type") => None,
                 _ => enum_with_variant(ix, p.span.file, v),
             }
-            match en {
-                Some(en) => use_of(ix, mut acc, "v:" + en + "#" + v, v, p.span),
-                None => {},
+            match (en, q) {
+                // a member of an error set, by its type's name
+                (_, Some("#type")) => type_ref(ix, mut acc, v, p.span),
+                (Some(en), _) => use_of(ix, mut acc, "v:" + en + "#" + v, v, p.span),
+                (None, None) => match type_of_file(ix, p.span.file, v) {
+                    Some(n) => type_ref(ix, mut acc, n, p.span),
+                    None => {},
+                },
+                _ => {},
             }
             match q {
                 Some(q) => type_ref(ix, mut acc, q, p.span),

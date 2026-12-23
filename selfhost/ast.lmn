@@ -987,6 +987,21 @@ pub fn is_tuple_name(s: Str) -> Bool {
     s.len() > 6 && s.starts_with("#tuple")
 }
 
+// An error set of `n` members, `A | B`, is the built-in generic enum
+// `#errorsN` (errsets.lmn). As written, a type is `#errors[A, B]`.
+pub fn errors_name(n: Int) -> Str {
+    "#errors{n}"
+}
+
+pub fn is_errors_name(s: Str) -> Bool {
+    s.starts_with("#errors")
+}
+
+// The most members an error set has.
+pub fn max_errors() -> Int {
+    16
+}
+
 // `x |> rhs`: whether a value can be piped into `rhs`, which must be a
 // call `f(a)` or `r.m(a)`, a function or closure `f` or `r.m` called with
 // the value alone, or one of those followed by `?`.

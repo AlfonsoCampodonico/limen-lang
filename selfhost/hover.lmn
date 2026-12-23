@@ -129,6 +129,7 @@ pub fn show_te(t: ast.TyExpr) -> Str {
         TyName(n, []) => n,
         TyName("#unit", _) => ast.unit_text(ast.unit_factors(t)),
         TyName(n, [i]) if n == "dyn" => "dyn " + show_te(i),
+        TyName("#errors", args) => args.map(show_te).join(" | "),
         TyName(n, args) if n.starts_with("#tuple") => "(" + args.map(show_te).join(", ") + ")",
         TyName(n, args) => n + "[" + args.map(show_te).join(", ") + "]",
         TyUnit => "()",

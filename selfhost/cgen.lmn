@@ -1307,7 +1307,7 @@ fn atom_var(a: ir.Atom) -> ir.Var {
 }
 
 fn vtable_key(i: Str) -> Str {
-    i.chars().map(|ch| if ch == "." || ch == "[" || ch == "]" || ch == "," || ch == " " || ch == "(" || ch == ")" { "_" } else { ch }).join("")
+    i.chars().map(|ch| if ch == "." || ch == "[" || ch == "]" || ch == "," || ch == " " || ch == "(" || ch == ")" || ch == "|" || ch == "-" || ch == ">" { "_" } else { ch }).join("")
 }
 
 // Write the statements that store `r` into the C lvalue `dst` of type `t`.
@@ -4165,6 +4165,13 @@ fn value_fns(mut self: Cg, t: types.Ty) -> List[Str] {
             out.push("  switch (v{acc}tag) \{")
             for (k, v) in vs.with_index() {
                 out.push("    case {k}:")
+                // an error in a set prints as it does alone
+                if ast.is_errors_name(head_name(t)) {
+                    let pn = self.cname(v.1[0])
+                    out.push("      {pn}_show(b, v{acc}u.v{k}.f0, {if boxed { "false" } else { "top" }});")
+                    out.push("      break;")
+                    continue
+                }
                 out.push("      buf_puts(b, {c_string(if v.1.is_empty() { v.0 } else { v.0 + "(" })});")
                 for (i, pt) in v.1.with_index() {
                     if i > 0 {
@@ -4245,6 +4252,13 @@ fn value_fns(mut self: Cg, t: types.Ty) -> List[Str] {
         },
     }
     out
+}
+
+fn head_name(t: types.Ty) -> Str {
+    match t {
+        TNamed(n, _) => n,
+        _ => "",
+    }
 }
 
 // The C that prints field `f` of the `bits` type whose integer is `raw`.

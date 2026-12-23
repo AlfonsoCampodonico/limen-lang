@@ -1643,7 +1643,10 @@ fn fields_and_variants(mut cx: env.Cx, mut st: env.State, mut ds: Decls, items: 
                         st.report(diag.error("E0106", v.span, "variant `{v.name}` is declared twice"))
                         continue
                     }
-                    cx.owners[v.name] = prev + [e.name]
+                    // nothing names a variant of an error set's enum
+                    if !ast.is_errors_name(e.name) {
+                        cx.owners[v.name] = prev + [e.name]
+                    }
                     let mut ts: List[types.Ty] = []
                     for te in v.payload {
                         let t = st.resolve(cx, genv, te)
@@ -2478,8 +2481,8 @@ fn check_fn(cx: env.Cx, mut st: env.State, mut ds: Decls, d: ast.FnDecl, s: env.
         out_of_fn(mut st)
         return
     }
-    if st.subst.has_dyn(s.ret) {
-        // the body's value becomes `dyn`, branch by branch
+    if st.subst.has_dyn(s.ret) || st.subst.has_error_set(s.ret) {
+        // the body's value becomes `dyn` or an error set, branch by branch
         checker.expect_block(mut st, cx, fx, d.body, s.ret)
         check_pending(cx, mut st, mut ds)
         out_of_fn(mut st)
@@ -2682,7 +2685,10 @@ fn check_pending(cx: env.Cx, mut st: env.State, mut ds: Decls) {
                 } else {
                     "`{shown}` does not satisfy interface `{st.show_bound(p.bound)}`, required of `{p.param}`"
                 }
-                let mut d = diag.error("E0111", p.span, message).note(why)
+                let mut d = match p.param {
+                    "#errors" => diag.error("E0168", p.span, "`{shown}` cannot be in an error set").note(why),
+                    _ => diag.error("E0111", p.span, message).note(why),
+                }
                 match st.subst.repr(p.ty) {
                     TParam(g) if builtins.bounds().contains(i) => {
                         d = d.note("add the bound: `[{g}: {i}]`")

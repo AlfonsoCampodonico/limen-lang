@@ -1,0 +1,213 @@
+// Error sets, `IoError | ParseError` (SPEC.md section 4): inside the
+// compiler a set is a built-in generic enum, `#errors2` to `#errors16`
+// (prelude.lmn), with the variants `1`, `2`, ..., one for each member, in
+// the order of the members' names. What a program writes in a pattern (a
+// member's name, a struct pattern, a variant of a member) becomes a pattern
+// for that enum here, so checking that a `match` is exhaustive and compiling
+// it are as for any enum.
+use ast
+use env
+use exhaust
+use types
+
+// The members of `t` when it is a set.
+pub fn members(s: types.Subst, t: types.Ty) -> Option[List[types.Ty]] {
+    match s.repr(t) {
+        TNamed(n, ts) if ast.is_errors_name(n) => Some(ts),
+        _ => None,
+    }
+}
+
+// What tells a member from the others: the name of its type.
+pub fn head(s: types.Subst, t: types.Ty) -> Str {
+    match s.repr(t) {
+        TNamed(n, _) => n,
+        _ => s.show(t),
+    }
+}
+
+// The set of `ts`, members of one set in its order: the member itself when
+// it is the only one.
+pub fn set_of(ts: List[types.Ty]) -> types.Ty {
+    match ts {
+        [only] => only,
+        _ => TNamed(ast.errors_name(ts.len()), ts),
+    }
+}
+
+// Whether the bare name `v`, written in `file`, is the type `n`: one of that
+// file's own, or a built-in one.
+fn names(cx: env.Cx, n: Str, v: Str, file: Int) -> Bool {
+    if n == v {
+        return true
+    }
+    let at = match cx.structs.get(n) {
+        Some(d) => Some(d.span.file),
+        None => cx.enums.get(n).map(|d| d.span.file),
+    }
+    at == Some(file) && env.short(n) == v
+}
+
+// The name a pattern in `file` gives member `t`.
+pub fn label(cx: env.Cx, s: types.Subst, t: types.Ty, file: Int) -> Str {
+    let n = head(s, t)
+    if names(cx, n, env.short(n), file) { env.short(n) } else { n }
+}
+
+// The index of the first of `ns` for which `p` holds.
+fn place(ns: List[Str], p: fn(Str) -> Bool) -> Option[Int] {
+    ns.with_index().find(|x| p(x.1)).map(|x| x.0)
+}
+
+// ---------- patterns ----------
+
+// `p` as a pattern for the enum that stands for the set `ms`, when it is
+// for one member.
+fn for_member(cx: env.Cx, s: types.Subst, ms: List[types.Ty], p: ast.Pat) -> Option[ast.Pat] {
+    let set = ast.errors_name(ms.len())
+    let wrap = |i: Int, inner: List[ast.Pat]| { p with desc: PVariant(Some(set), "{i + 1}", inner) }
+    let heads = ms.map(|m| head(s, m))
+    let has = |i: Int, v: Str| (cx.variants.get(heads[i]) ?? []).any(|x| x.0 == v)
+    match p.desc {
+        PVariant(Some(q), _, _) if ast.is_errors_name(q) => None,
+        // `Err(IoError(e))`, `Err(http.Timeout(e))`
+        PVariant(Some("#type"), n, ps) => place(heads, |h| h == n).map(|i| wrap(i, ps)),
+        PVariant(None, v, ps) => match place(heads, |h| names(cx, h, v, p.span.file)) {
+            Some(i) => Some(wrap(i, ps)),
+            // a variant of the only member that has one of that name
+            None => match (0..<ms.len()).filter(|i| has(i, v)) {
+                [i] => Some(wrap(i, [{ p with desc: PVariant(Some(heads[i]), v, ps) }])),
+                _ => None,
+            },
+        },
+        PVariant(Some(q), v, ps) => match place(heads, |h| h == q) {
+            Some(i) => Some(wrap(i, [p])),
+            // `http.Timeout` where the module also has a variant `Timeout`
+            None => {
+                let n = q.slice(0, q.len() - env.short(q).len()) + v
+                place(heads, |h| h == n && h != v).map(|i| wrap(i, ps))
+            },
+        },
+        PStruct(n, _, _, _) => place(heads, |h| h == n).map(|i| wrap(i, [p])),
+        PStr(_) => place(heads, |h| h == "Str").map(|i| wrap(i, [p])),
+        _ => None,
+    }
+}
+
+// `p`, a pattern for a value of type `t`, with every pattern for an error
+// set in it as one for the enum that stands for the set; None when there
+// is none.
+pub fn pattern(cx: env.Cx, s: types.Subst, t: types.Ty, p: ast.Pat) -> Option[ast.Pat] {
+    match p.desc {
+        PWild | PBind(_) | PInt(_) | PBool(_) | PRest(_) | PMask(_) => {
+            return None
+        },
+        PAs(q, n, nsp) => {
+            return pattern(cx, s, t, q).map(|q| { p with desc: PAs(q, n, nsp) })
+        },
+        POr(alts) => {
+            return each(cx, s, alts.map(|_| t), alts).map(|ps| { p with desc: POr(ps) })
+        },
+        _ => {},
+    }
+    let ty = s.repr(t)
+    match ty {
+        TNamed(n, ms) if ast.is_errors_name(n) => match for_member(cx, s, ms, p) {
+            Some(q) => {
+                return Some(pattern(cx, s, t, q) ?? q)
+            },
+            None => {},
+        },
+        _ => {},
+    }
+    match (p.desc, ty) {
+        (PVariant(q, v, ps), TNamed(n, targs)) => {
+            let payload = (cx.variants.get(n) ?? []).find(|x| x.0 == v).map(|x| x.1)?
+            let inst = (cx.enums.get(n).map(|e| e.generics) ?? []).zip(targs)
+            let ps = exhaust.fill_rest(ps, payload.len())
+            each(cx, s, payload.map(|x| s.subst(inst, x)), ps).map(|ps| { p with desc: PVariant(q, v, ps) })
+        },
+        (PStruct(n, nsp, fields, rest), TNamed(m, targs)) if n == m => {
+            let decl = cx.sfields.get(n)?
+            let inst = (cx.structs.get(n).map(|d| d.generics) ?? []).zip(targs)
+            let ts = fields.map(|f| decl.find(|x| x.0 == f.name).map(|x| s.subst(inst, x.1)) ?? TErr)
+            each(cx, s, ts, fields.map(|f| f.pat)).map(|ps| { p with desc: PStruct(n, nsp, fields.zip(ps).map(|x| { x.0 with pat: x.1 }), rest) })
+        },
+        (PTuple(ps), TNamed(n, ts)) if ast.is_tuple_name(n) => each(cx, s, ts, exhaust.fill_rest(ps, ts.len())).map(|ps| { p with desc: PTuple(ps) }),
+        (PList(ps), TList(el)) => each(cx, s, ps.map(|_| el), ps).map(|ps| { p with desc: PList(ps) }),
+        _ => None,
+    }
+}
+
+// The patterns `ps` for values of the types `ts`, if any changes. As many
+// of each: a pattern with the wrong number is reported when it is checked.
+fn each(cx: env.Cx, s: types.Subst, ts: List[types.Ty], ps: List[ast.Pat]) -> Option[List[ast.Pat]] {
+    if ts.len() != ps.len() {
+        return None
+    }
+    let mut changed = false
+    let mut out: List[ast.Pat] = []
+    for (t, p) in ts.zip(ps) {
+        match pattern(cx, s, t, p) {
+            Some(q) => {
+                changed = true
+                out.push(q)
+            },
+            None => out.push(p),
+        }
+    }
+    if changed { Some(out) } else { None }
+}
+
+// ---------- the errors left ----------
+
+// A name in a pattern that takes a whole set: where it is, and the set.
+pub struct Whole {
+    pub name: Str,
+    pub span: ast.Span,
+    pub members: List[types.Ty],
+    // the pattern with `q` in the name's place
+    pub put: fn(ast.Pat) -> ast.Pat,
+}
+
+// The names in `p` that take a whole set, for a value of type `t`. Not
+// inside an or-pattern, whose alternatives bind a name with one type.
+pub fn wholes(cx: env.Cx, s: types.Subst, t: types.Ty, p: ast.Pat) -> List[Whole] {
+    let ty = s.repr(t)
+    let inside = |ts: List[types.Ty], ps: List[ast.Pat], make: fn(List[ast.Pat]) -> ast.PatDesc| if ts.len() != ps.len() {
+        []
+    } else {
+        ts.zip(ps).with_index().flat_map(|x| {
+            let (i, (u, q)) = x
+            wholes(cx, s, u, q).map(|w| {
+                let put = w.put
+                { w with put: |r| { p with desc: make(ps.with_index().map(|y| if y.0 == i { put(r) } else { y.1 })) } }
+            })
+        })
+    }
+    match (p.desc, ty) {
+        (PBind(name), TNamed(n, ms)) if ast.is_errors_name(n) => [Whole { name, span: p.span, members: ms, put: |q| q }],
+        (PVariant(q, v, ps), TNamed(n, targs)) => match (cx.variants.get(n) ?? []).find(|x| x.0 == v) {
+            Some((_, payload)) => {
+                let inst = (cx.enums.get(n).map(|e| e.generics) ?? []).zip(targs)
+                inside(payload.map(|x| s.subst(inst, x)), exhaust.fill_rest(ps, payload.len()), |ps| PVariant(q, v, ps))
+            },
+            None => [],
+        },
+        (PTuple(ps), TNamed(n, ts)) if ast.is_tuple_name(n) => inside(ts, exhaust.fill_rest(ps, ts.len()), |ps| PTuple(ps)),
+        _ => [],
+    }
+}
+
+// The members `w`, a name in a pattern for a value of type `t`, can still
+// hold after the patterns `before`: all of them when the arms before it
+// leave none, which is reported as an arm that never runs.
+pub fn left(cx: env.Cx, s: types.Subst, file: Int, t: types.Ty, before: List[List[ast.Pat]], w: Whole) -> List[types.Ty] {
+    let set = ast.errors_name(w.members.len())
+    let put = w.put
+    let rest = w.members.with_index().filter(|m| {
+        let any = ast.Pat { desc: PWild, span: w.span }
+        exhaust.useful(cx, s, file, true, before, [put({ any with desc: PVariant(Some(set), "{m.0 + 1}", [any]) })], [t])
+    })
+    if rest.is_empty() { w.members } else { rest.map(|m| m.1) }
+}

@@ -35,6 +35,9 @@ pub struct Parser {
     pub lazy: Bool,
     // and so is every other body (`parse_bare`)
     pub bare: Bool,
+    // inside the bars of a closure's parameters, where `|` ends them and so
+    // is not part of a type
+    pub bars: Bool,
 }
 
 // How deep expressions, types and patterns may nest, as in src/parser.ml:
@@ -280,8 +283,23 @@ fn fn_type_param(p: Parser) -> Parsed[ast.TyExpr] {
 }
 
 pub fn parse_type(p: Parser) -> Parsed[ast.TyExpr] {
-    let (ty, next) = parse_type1(p.deeper()?)?
-    Ok((ty, { next with depth: p.depth }))
+    let (first, next) = parse_type1(p.deeper()?)?
+    let mut next = next
+    let mut parts = [first]
+    // an error set, `A | B`: the type `#errors[A, B]`
+    while !p.bars && next.is_sym("|") && !next.nl() {
+        let (t, after) = parse_type1({ next.skip() with bars: false })?
+        parts.push(t)
+        next = after
+    }
+    let ty = if parts.len() == 1 { first } else { ast.TyExpr { desc: TyName("#errors", parts), span: merge(first.span, parts[parts.len() - 1].span) } }
+    Ok((ty, { next with depth: p.depth, bars: p.bars }))
+}
+
+// Types in brackets, where a `|` is a type's again.
+fn bracketed(p: Parser, close: Str, item: fn(Parser) -> Parsed[ast.TyExpr]) -> Parsed[List[ast.TyExpr]] {
+    let (ts, next) = comma_list({ p with bars: false }, close, item)?
+    Ok((ts, { next with bars: p.bars }))
 }
 
 fn parse_type1(p: Parser) -> Parsed[ast.TyExpr] {
@@ -308,7 +326,7 @@ fn parse_type1(p: Parser) -> Parsed[ast.TyExpr] {
                 return Ok((ast.TyExpr { desc: TyUnit, span: merge(start, p.span()) }, p.skip()))
             }
             // `(A, B)` is a tuple type; `(A)` is just A
-            let (ts, p) = comma_list(p, ")", parse_type)?
+            let (ts, p) = bracketed(p, ")", parse_type)?
             let span = merge(start, p.last_span())
             if ts.len() == 1 {
                 Ok(({ ts[0] with span }, p))
@@ -318,7 +336,7 @@ fn parse_type1(p: Parser) -> Parsed[ast.TyExpr] {
         },
         Keyword("fn") => {
             let p = p.skip().need("(")?
-            let (params, p) = comma_list(p, ")", fn_type_param)?
+            let (params, p) = bracketed(p, ")", fn_type_param)?
             // `fn(A)` returns nothing, as a function declared without `->`
             // does: its result is `()`, with an empty span after the `)` so
             // the formatter writes it back the way it was written
@@ -426,7 +444,7 @@ fn measured(p: Parser, lit: ast.Expr) -> Parsed[ast.Expr] {
 // `[A, B]` after a type's name, on the same line.
 fn type_args(p: Parser) -> Parsed[List[ast.TyExpr]] {
     if p.is_sym("[") && !p.nl() {
-        comma_list(p.skip(), "]", parse_type)
+        bracketed(p.skip(), "]", parse_type)
     } else {
         Ok(([], p))
     }
@@ -698,6 +716,11 @@ fn trailing_closure(p: Parser, ns: Bool) -> Parsed[List[ast.Expr]] {
 // `x`, `x: Int` or `mut x: Int` between a closure's bars; a `mut` one's
 // type is `TyMut` of the type written.
 fn closure_param(p: Parser) -> Parsed[ast.ClosureParam] {
+    let (param, next) = closure_param1({ p with bars: true })?
+    Ok((param, { next with bars: p.bars }))
+}
+
+fn closure_param1(p: Parser) -> Parsed[ast.ClosureParam] {
     if p.is_kw("mut") {
         let start = p.span()
         let (name, p) = p.skip().expect_ident()?
@@ -881,7 +904,7 @@ fn interpolated(p: Parser, code: Str, at: Int, after: Str) -> Parsed[ast.Expr] {
         },
     }
     // its own tokens, but the file's count of `?.`
-    let (e, sub) = parse_expr(Parser { toks, pos: 0, safes: p.safes, file: p.file, depth: p.depth, src: p.src, lazy: false, bare: false })?
+    let (e, sub) = parse_expr(Parser { toks, pos: 0, safes: p.safes, file: p.file, depth: p.depth, src: p.src, lazy: false, bare: false, bars: false })?
     if !sub.at_end() {
         return Err(sub.expected(after))
     }
@@ -3187,7 +3210,7 @@ pub fn parse_example(src: Str, base: Int, text: Str, file: Int) -> Result[ast.Bl
             return Err(lex_error(e, file))
         },
     }
-    let (b, p) = parse_block(Parser { toks, pos: 0, safes: 0, file, depth: 0, src, lazy: false, bare: false })?
+    let (b, p) = parse_block(Parser { toks, pos: 0, safes: 0, file, depth: 0, src, lazy: false, bare: false, bars: false })?
     if !p.at_end() {
         return Err(p.expected("the end of the example"))
     }
@@ -3234,7 +3257,7 @@ pub fn parse_unnumbered(src: Str, file: Int, lazy: Bool, bare: Bool = false) -> 
             return Err(lex_error(e, file))
         },
     }
-    let mut p = Parser { toks, pos: 0, safes: 0, file, depth: 0, src, lazy, bare }
+    let mut p = Parser { toks, pos: 0, safes: 0, file, depth: 0, src, lazy, bare, bars: false }
     let mut uses: List[ast.Use] = []
     let mut items: List[ast.Item] = []
     let mut tests = 0
