@@ -54,6 +54,11 @@ want=$(printf 'A1 éyz\nB1 7\nB2 431.50\nB3 18')
 said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/write.lmn" "1000 te0 é one;1500 cb0;2000 te0 two;2500 ze0;3000 cb1;3500 ze0;4000 te0 new;4500 cb1;5000 q") || { echo "ui: the editor failed"; exit 1; }
 want=$(printf 'a.md 7 [é one**]\nb.md 3 [newB]')
 [ "$said" = "$want" ] || { echo "ui: the editor left $said"; exit 1; }
+# names written in the sidebar: a new place's, one that is refused and asked for
+# again, and one given up; and the ways to see the window
+said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/name.lmn" "1000 b0;1500 y pears;2000 b0;2500 y pears;3000 y figs;3500 b0;4000 y;4500 b3;5000 b4;5500 q") || { echo "ui: the names failed"; exit 1; }
+want=$(printf 'way 1\nfruit\npears\nfigs\nnew')
+[ "$said" = "$want" ] || { echo "ui: the names are $said"; exit 1; }
 # screen readers and the desktop's style, each over a D-Bus session of its own
 if [ -n "$weston" ]; then
   dbus-run-session -- sh "$root/test/ui_reader.sh" "$limen" 2> "$tmp/bus.log" || { cat "$tmp/bus.log"; exit 1; }
