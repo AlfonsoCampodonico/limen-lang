@@ -1066,6 +1066,11 @@ static void ui_top(LimenWin *w) {
   NSMutableArray<UIBarButtonItem *> *all = [NSMutableArray array];
   int win = w.ident;
   for (NSUInteger i = 0; i * 4 + 3 < w.tools.count; i++) {
+    if ([w.tools[i * 4] isEqual:@"p"]) continue;   // the title says it
+    if ([w.tools[i * 4] isEqual:@"o"]) {   // the menus have them
+      for (int in = 1; in && ++i * 4 + 3 < w.tools.count;) if ([w.tools[i * 4] isEqual:@"<"]) in++; else if ([w.tools[i * 4] isEqual:@">"]) in--;
+      continue;
+    }
     if ([w.tools[i * 4] isEqual:@"-"]) { [all addObject:[UIBarButtonItem fixedSpaceItemOfWidth:0]]; continue; }
     NSString *text = w.tools[i * 4 + 2];
     UIBarButtonItem *b = [[UIBarButtonItem alloc] initWithPrimaryAction:[UIAction actionWithTitle:text image:ui_icon(w.tools[i * 4 + 1]) identifier:nil handler:^(UIAction *x) { ui_event(-5, win, (int64_t)i, text.UTF8String); }]];

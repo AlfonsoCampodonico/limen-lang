@@ -25,7 +25,8 @@ fn fits(n: Note) -> List[(Str, Str)] {
 
 fn view(n: Note) -> ui.Node[Msg] {
     let page = ui.Grow(ui.Editor(ui.draft("note", n.text, n.at, n.at), "The note", |s, _, to| Wrote(s, to)))
-    ui.Offers(fits(n).map(|k| ui.Counted(ui.Document, k.0, k.1.trim())), |i| Took(i), Gave, page)
+    let bar = [ui.Trail([ui.Noted("Notes", ""), ui.Place(ui.Document, "Note")]), ui.More(ui.Dots, "More", [ui.Item("Clear", "", Wrote("", 0)), ui.Off(ui.Item("Print", "", Gave))])]
+    ui.Toolbar(bar, ui.Offers(fits(n).map(|k| ui.Counted(ui.Document, k.0, k.1.trim())), |i| Took(i), Gave, page))
 }
 
 fn step(mut n: Note, m: Msg) {
@@ -63,4 +64,8 @@ test "what is offered" {
     assert(t.take(None))
     assert(t.state.off)
     assert(!t.take(Some("Quote")))
+    // the menu at the window's end
+    assert(!t.click("Clear") && !t.click("More") && !t.menu("Print"))
+    assert(t.menu("Clear"))
+    assert_eq(t.state.text, "")
 }

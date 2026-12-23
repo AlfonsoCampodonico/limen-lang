@@ -407,6 +407,13 @@ pub enum Tool[M] {
     Mode(Icon, Str, Bool, M),
     // room between one group of buttons and the next
     Space,
+    // where what the window shows is, in place of the window's title: the
+    // places that lead to it, with that itself last. What is before it stands
+    // at its left and what is after it at the window's end, all of it plain
+    Trail(List[Place]),
+    // a button that opens a menu: its picture, what is in there in words, and
+    // the menu's lines
+    More(Icon, Str, List[Entry[M]]),
     ..
 }
 
@@ -513,6 +520,8 @@ pub enum Icon {
     Compose,
     // two halves side by side
     Columns,
+    // three dots, for what else there is
+    Dots,
     Package,
     Server,
     Terminal,
@@ -578,6 +587,7 @@ fn drawn(i: Icon) -> Str {
         Grid => ("square.grid.2x2", "view-grid"),
         Compose => ("square.and.pencil", "document-new"),
         Columns => ("rectangle.split.2x1", "view-dual"),
+        Dots => ("ellipsis", "view-more-horizontal"),
         Package => ("shippingbox", "package-x-generic"),
         Server => ("server.rack", "network-server"),
         Terminal => ("terminal", "utilities-terminal"),
@@ -1502,8 +1512,9 @@ fn menus[M](n: Node[M]) -> List[Choosable[M]] {
 // ---------- toolbar and sidebar ----------
 
 // The toolbar as the backends know it: "a" is a button, "m" one of those of
-// which one is on, and "-" is room; the icon's names; the text; "u" when it
-// can be used and "t" when it is on.
+// which one is on, "-" is room, "p" is one of the places of a trail, and "o" is
+// a menu, whose lines come after it as the menus' do, until ">"; the icon's
+// names; the text; "u" when it can be used and "t" when it is on.
 fn tools[M](n: Node[M]) -> List[Choosable[M]] {
     match n {
         Toolbar(ts, _) => buttons(ts),
@@ -1513,11 +1524,21 @@ fn tools[M](n: Node[M]) -> List[Choosable[M]] {
 }
 
 fn buttons[M](ts: List[Tool[M]]) -> List[Choosable[M]] {
-    ts.map(|t| match t {
-        Action(i, s, m) => Choosable { fields: ("a", drawn(i), s, "u"), msg: Some(m) },
-        Mode(i, s, on, m) => Choosable { fields: ("m", drawn(i), s, if on { "ut" } else { "u" }), msg: Some(m) },
-        NoAction(i, s) => Choosable { fields: ("a", drawn(i), s, ""), msg: None },
-        Space => Choosable { fields: ("-", "", "", ""), msg: None },
+    ts.flat_map(|t| match t {
+        Action(i, s, m) => [Choosable { fields: ("a", drawn(i), s, "u"), msg: Some(m) }],
+        Mode(i, s, on, m) => [Choosable { fields: ("m", drawn(i), s, if on { "ut" } else { "u" }), msg: Some(m) }],
+        NoAction(i, s) => [Choosable { fields: ("a", drawn(i), s, ""), msg: None }],
+        Space => [Choosable { fields: ("-", "", "", ""), msg: None }],
+        Trail(ps) => ps.map(|p| {
+            let (icon, title, _) = line(p)
+            Choosable { fields: ("p", icon, bare(title), ""), msg: None }
+        }),
+        More(i, s, es) => {
+            let mut out = [Choosable { fields: ("o", drawn(i), s, "u"), msg: None }]
+            for e in es { entry(e, true, mut out) }
+            out.push(Choosable { fields: (">", "", "", ""), msg: None })
+            out
+        },
     })
 }
 
@@ -1533,7 +1554,8 @@ fn marks[M](n: Node[M]) -> List[Choosable[M]] {
 // The message of the button of these that was number `i` and says `text`.
 fn used[M](all: List[Choosable[M]], i: Int, text: Str) -> Option[M] {
     let c = all.get(i)?
-    if c.fields.2 == text { c.msg } else { None }
+    // a line of a menu says it one field before
+    if c.fields.2 == text || c.fields.1 == text { c.msg } else { None }
 }
 
 // The sidebar's fields: the place it is at, then each place's icon, title
@@ -1987,7 +2009,7 @@ pub fn click[S, M](mut self: Trial[S, M], text: Str) -> Bool {
         Button(s, m) | DefaultButton(s, m) | IconButton(_, s, m) if s == text => Some(m),
         Check(s, on, f) if s == text => Some(f(!on)),
         _ => None,
-    }) || self.first(|n| (tools(n) + marks(n)).filter(|c| c.fields.2 == text).flat_map(|c| match c.msg {
+    }) || self.first(|n| (tools(n) + marks(n)).filter(|c| c.fields.2 == text && ["a", "m"].contains(c.fields.0)).flat_map(|c| match c.msg {
         Some(m) => [m],
         None => [],
     }).get(0))
@@ -2070,13 +2092,15 @@ pub fn enter[S, M](mut self: Trial[S, M], hint: Str, text: Str) -> Bool {
     }) || self.first(|n| searched(n).flat_map(|x| if x.1 == hint { Some((x.2)(text)) } else { None }))
 }
 
-// Choose the menus' line that says `text`, or that of a canvas's own menu;
+// Choose the menus' line that says `text`, or that of a canvas's own menu or
+// of one in the toolbar;
 // false when there is none or it is not for use.
 pub fn menu[S, M](mut self: Trial[S, M], text: Str) -> Bool {
     let v = self.view
     let (x, ws) = windows(v(self.state))
     let own = everything(v(self.state)).flat_map(|x| if x.1 { aside(x.0) } else { [] })
-    for c in menus(x) + ws.flat_map(|w| menus(w.content)) + own {
+    let more = ([x] + ws.map(|w| w.content)).flat_map(|n| tools(n)).filter(|c| ["i", "k"].contains(c.fields.0))
+    for c in menus(x) + ws.flat_map(|w| menus(w.content)) + own + more {
         match c.msg {
             Some(m) if c.fields.1 == text => {
                 self.tell(m)

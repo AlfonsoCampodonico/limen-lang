@@ -19,6 +19,8 @@ static void picture(NSWindow *w) {
   NSView *v = w.contentView.superview ?: w.contentView;   // the title bar too
   NSBitmapImageRep *r = [v bitmapImageRepForCachingDisplayInRect:v.bounds];
   [v cacheDisplayInRect:v.bounds toBitmapImageRep:r];
+  // the colours as the program says them, not as this screen has them
+  r = [r bitmapImageRepByConvertingToColorSpace:NSColorSpace.sRGBColorSpace renderingIntent:NSColorRenderingIntentDefault] ?: r;
   NSData *d = [r representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
   if (shot < 8 && write(shots[shot++], d.bytes, d.length) < 0) perror("picture");
 }
@@ -117,12 +119,12 @@ static void act(const char *c) {
     for (NSToolbarItem *it in ui_window.toolbar.items)
       if ([it isKindOfClass:NSToolbarItemGroup.class]) {
         NSToolbarItemGroup *g = (NSToolbarItemGroup *)it;
-        NSInteger k = atoi(c + 1) - g.itemIdentifier.integerValue;
+        NSInteger k = atoi(c + 1) - ui_win_of(ui_window).heads[(NSUInteger)g.itemIdentifier.integerValue].integerValue;
         if (k < 0 || k >= (NSInteger)g.subitems.count) continue;
         g.selectedIndex = k;
         [NSApp sendAction:g.action to:g.target from:g];
         return;
-      } else if (it.action == @selector(tool:) && it.tag == atoi(c + 1) && it.enabled) { [NSApp sendAction:it.action to:it.target from:it]; return; }
+      } else if (it.action == @selector(tool:) && ui_win_of(ui_window).heads[(NSUInteger)it.tag].integerValue == atoi(c + 1) && it.enabled) { [NSApp sendAction:it.action to:it.target from:it]; return; }
     fprintf(stderr, "ui drive: no button %s\n", c + 1);
     return;
   }

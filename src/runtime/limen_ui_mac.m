@@ -182,6 +182,8 @@ static NSArray<NSString *> *ui_parts(NSString *s) {
 @property NSWindow *window;
 @property NSView *page;
 @property NSArray<NSString *> *menus, *tools, *places, *marks, *offers;   // and what is offered at the caret, three to a line
+@property NSArray<NSNumber *> *heads;      // the line each item of the toolbar starts at
+@property (readonly) BOOL trails;          // the toolbar says where the window is, in the title's place
 @property NSInteger offer;                 // which of those Enter chooses
 @property NSTableView *side;
 @property NSArray<NSString *> *searched;   // the text and hint of the field over the sidebar, or nothing
@@ -191,6 +193,7 @@ static NSArray<NSString *> *ui_parts(NSString *s) {
 @property NSArray<NSLayoutConstraint *> *plain, *under;   // the sidebar's list without that field, and with it
 @end
 static void ui_named(LimenWin *w, NSString *name, BOOL on);
+static NSString *const UI_SHOWN = @"LimenShown", *const UI_GROUND = @"LimenGround", *const UI_LEADS = @"LimenLeads";   // of a page's text
 static void ui_selected(LimenUi *u);
 static void ui_offered(LimenUi *u);
 static BOOL ui_offer_key(NSTextView *t, NSString *key);
@@ -211,7 +214,72 @@ static BOOL ui_offer_key(NSTextView *t, NSString *key);
 - (void)setSelected:(BOOL)on { [super setSelected:on]; [self tint]; self.needsDisplay = YES; }
 - (void)didAddSubview:(NSView *)v { [super didAddSubview:v]; [self tint]; }
 @end
+// Where what the window shows is, in the title's place: the places that lead to
+// it, faint, and that itself.
+@interface LimenTrail : NSStackView
+@end
+@implementation LimenTrail
+- (instancetype)init {
+  if (!(self = [super init])) return nil;
+  self.spacing = 6;
+  self.alignment = NSLayoutAttributeCenterY;
+  self.edgeInsets = NSEdgeInsetsMake(0, 4, 0, 4);
+  return self;
+}
+- (void)holds:(NSArray<NSString *> *)f from:(NSUInteger)i {
+  for (NSView *v in self.arrangedSubviews.copy) [v removeFromSuperview];
+  for (NSUInteger first = i; i * 4 < f.count && [f[i * 4] isEqual:@"p"]; i++) {
+    BOOL last = i * 4 + 4 >= f.count || ![f[i * 4 + 4] isEqual:@"p"];
+    if (i > first) [self says:@"/" bold:NO faint:NSColor.tertiaryLabelColor keeps:NSLayoutPriorityRequired];
+    NSImage *is = f[i * 4 + 1].length ? ui_icon([f[i * 4 + 1] componentsSeparatedByString:@"\x1d"].firstObject, @"") : nil;
+    if (is) {
+      NSImageView *v = [NSImageView imageViewWithImage:is];
+      v.contentTintColor = ui_own_ink(f[i * 4 + 1]) ?: NSColor.secondaryLabelColor;
+      [self addArrangedSubview:v];
+    }
+    [self says:f[i * 4 + 2] bold:last faint:last ? NSColor.labelColor : NSColor.secondaryLabelColor keeps:last ? 400 : 200];
+  }
+}
+- (void)says:(NSString *)s bold:(BOOL)bold faint:(NSColor *)ink keeps:(NSLayoutPriority)p {
+  NSTextField *t = [NSTextField labelWithString:s];
+  t.font = [NSFont systemFontOfSize:13 weight:bold ? NSFontWeightSemibold : NSFontWeightRegular];
+  t.textColor = ink;
+  t.lineBreakMode = NSLineBreakByTruncatingTail;
+  [t setContentCompressionResistancePriority:p forOrientation:NSLayoutConstraintOrientationHorizontal];
+  [self addArrangedSubview:t];
+}
+@end
+static void ui_menu(NSMenu *m, NSArray<NSString *> *f, NSUInteger *i, BOOL ours, SEL act);
+// The toolbar's first line for each of its items: a group and a trail are one,
+// and so is a menu with its lines.
+static NSArray<NSNumber *> *ui_heads(NSArray<NSString *> *f) {
+  NSMutableArray *all = [NSMutableArray array];
+  NSString *had = @"";
+  int in = 0;
+  for (NSUInteger i = 0; i * 4 + 3 < f.count; i++) {
+    NSString *kind = f[i * 4];
+    if (in) { if ([kind isEqual:@"<"]) in++; else if ([kind isEqual:@">"]) in--; continue; }
+    if ([kind isEqual:@"o"]) in = 1;
+    if (!([kind isEqual:had] && ([kind isEqual:@"m"] || [kind isEqual:@"p"]))) [all addObject:@(i)];
+    had = kind;
+  }
+  return all;
+}
+// What of the toolbar needs it made anew when it changes.
+static NSArray<NSString *> *ui_kept(NSArray<NSString *> *f) {
+  NSMutableArray *all = [NSMutableArray array];
+  int in = 0;
+  for (NSUInteger i = 0; i * 4 + 3 < f.count; i++) {
+    NSString *kind = f[i * 4];
+    if (in) { if ([kind isEqual:@"<"]) in++; else if ([kind isEqual:@">"]) in--; continue; }
+    if ([kind isEqual:@"o"]) in = 1;
+    if (![kind isEqual:@"p"]) [all addObject:[NSString stringWithFormat:@"%@%@\n%@", kind, f[i * 4 + 1], f[i * 4 + 2]]];
+    else if (![all.lastObject isEqual:@"p"]) [all addObject:@"p"];
+  }
+  return all;
+}
 @implementation LimenWin
+- (BOOL)trails { return [ui_kept(self.tools) containsObject:@"p"]; }
 // Enter, and going elsewhere, take the name; Escape gives up.
 - (void)controlTextDidEndEditing:(NSNotification *)n {
   if (n.object != self.namer || ui_applying) return;
@@ -228,16 +296,38 @@ static BOOL ui_offer_key(NSTextView *t, NSString *key);
 - (NSArray<NSToolbarItemIdentifier> *)toolbarDefaultItemIdentifiers:(NSToolbar *)t {
   NSMutableArray *ids = [NSMutableArray array];
   if (self.side) [ids addObjectsFromArray:@[NSToolbarToggleSidebarItemIdentifier, NSToolbarSidebarTrackingSeparatorItemIdentifier]];
-  [ids addObject:NSToolbarFlexibleSpaceItemIdentifier];
-  for (NSUInteger i = 0; i * 4 < self.tools.count; i++)
-    if (![self.tools[i * 4] isEqual:@"m"] || !i || ![self.tools[i * 4 - 4] isEqual:@"m"])   // a group is one item
-      [ids addObject:[self.tools[i * 4] isEqual:@"-"] ? NSToolbarSpaceItemIdentifier : [NSString stringWithFormat:@"%lu", (unsigned long)i]];
+  if (!self.trails) [ids addObject:NSToolbarFlexibleSpaceItemIdentifier];
+  for (NSUInteger k = 0; k < self.heads.count; k++) {
+    NSString *kind = self.tools[self.heads[k].unsignedIntegerValue * 4];
+    [ids addObject:[kind isEqual:@"-"] ? NSToolbarSpaceItemIdentifier : [NSString stringWithFormat:@"%lu", (unsigned long)k]];
+    if ([kind isEqual:@"p"]) [ids addObject:NSToolbarFlexibleSpaceItemIdentifier];
+  }
   return ids;
 }
 - (NSArray<NSToolbarItemIdentifier> *)toolbarAllowedItemIdentifiers:(NSToolbar *)t { return [self toolbarDefaultItemIdentifiers:t]; }
 - (NSToolbarItem *)toolbar:(NSToolbar *)t itemForItemIdentifier:(NSToolbarItemIdentifier)name willBeInsertedIntoToolbar:(BOOL)now {
-  NSUInteger i = (NSUInteger)name.integerValue;
-  if (i * 4 + 3 >= self.tools.count) return nil;
+  if ((NSUInteger)name.integerValue >= self.heads.count) return nil;
+  NSUInteger i = self.heads[(NSUInteger)name.integerValue].unsignedIntegerValue;
+  if ([self.tools[i * 4] isEqual:@"p"]) {
+    NSToolbarItem *it = [[NSToolbarItem alloc] initWithItemIdentifier:name];
+    LimenTrail *t = [[LimenTrail alloc] init];
+    it.view = t;
+    it.bordered = NO;
+    it.visibilityPriority = NSToolbarItemVisibilityPriorityHigh;
+    [t holds:self.tools from:i];
+    return it;
+  }
+  if ([self.tools[i * 4] isEqual:@"o"]) {
+    NSMenuToolbarItem *it = [[NSMenuToolbarItem alloc] initWithItemIdentifier:name];
+    it.image = ui_icon(self.tools[i * 4 + 1], self.tools[i * 4 + 2]);
+    it.label = it.toolTip = self.tools[i * 4 + 2];
+    it.showsIndicator = NO;
+    it.bordered = !self.trails;
+    it.autovalidates = NO;
+    it.enabled = YES;
+    it.menu = [self more:i];
+    return it;
+  }
   if ([self.tools[i * 4] isEqual:@"m"]) {
     NSMutableArray *images = [NSMutableArray array], *texts = [NSMutableArray array];
     for (NSUInteger k = i; k * 4 < self.tools.count && [self.tools[k * 4] isEqual:@"m"]; k++) {
@@ -253,9 +343,9 @@ static BOOL ui_offer_key(NSTextView *t, NSString *key);
   NSToolbarItem *it = [[NSToolbarItem alloc] initWithItemIdentifier:name];
   it.image = ui_icon(self.tools[i * 4 + 1], self.tools[i * 4 + 2]);
   it.label = it.toolTip = self.tools[i * 4 + 2];
-  it.bordered = YES;
+  it.bordered = !self.trails;   // plain beside a trail
   it.autovalidates = NO;   // the program says what can be used
-  it.tag = (NSInteger)i;
+  it.tag = name.integerValue;
   it.target = self;
   it.action = @selector(tool:);
   it.enabled = [self.tools[i * 4 + 3] containsString:@"u"];   // after the action, which turns it on
@@ -264,15 +354,28 @@ static BOOL ui_offer_key(NSTextView *t, NSString *key);
 // Which of a group is on. A group does not keep a tag (it is -1), so where its
 // first button is comes from its name.
 - (void)modes:(NSToolbarItemGroup *)g {
-  NSUInteger first = (NSUInteger)g.itemIdentifier.integerValue;
+  NSUInteger first = self.heads[(NSUInteger)g.itemIdentifier.integerValue].unsignedIntegerValue;
   for (NSUInteger k = 0; k < g.subitems.count; k++) [g setSelected:[self.tools[(first + k) * 4 + 3] containsString:@"t"] atIndex:(NSInteger)k];
 }
 - (void)mode:(NSToolbarItemGroup *)g {
   NSInteger k = g.selectedIndex;
-  NSInteger i = g.itemIdentifier.integerValue + k;
+  NSInteger i = self.heads[(NSUInteger)g.itemIdentifier.integerValue].integerValue + k;
   if (k >= 0) ui_event(-5, self.ident, i, self.tools[(NSUInteger)i * 4 + 2].UTF8String);
 }
-- (void)tool:(NSToolbarItem *)it { ui_event(-5, self.ident, it.tag, it.label.UTF8String); }
+- (void)tool:(NSToolbarItem *)it { ui_event(-5, self.ident, self.heads[(NSUInteger)it.tag].integerValue, it.label.UTF8String); }
+// The menu of the button on line i of the toolbar's.
+- (NSMenu *)more:(NSUInteger)i {
+  NSMenu *m = [[NSMenu alloc] initWithTitle:@""];
+  m.autoenablesItems = NO;
+  NSUInteger at = i + 1;
+  ui_menu(m, [@[@"B"] arrayByAddingObjectsFromArray:self.tools], &at, YES, @selector(inMore:));
+  [self owns:m];
+  return m;
+}
+- (void)owns:(NSMenu *)m {
+  for (NSMenuItem *it in m.itemArray) if (it.submenu) [self owns:it.submenu]; else if (it.action) it.target = self;
+}
+- (void)inMore:(NSMenuItem *)it { ui_event(-5, self.ident, it.tag, ((NSString *)it.representedObject).UTF8String); }
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)t { return (NSInteger)self.places.count / 3; }
 - (NSTableRowView *)tableView:(NSTableView *)t rowViewForRow:(NSInteger)i { return ui_has_ink(UI_ACCENT) ? [[LimenRow alloc] init] : nil; }
 // a place without an icon has two lines
@@ -678,6 +781,12 @@ static void sketch_marks(const UiSketch *k) {
 - (void)tableViewSelectionDidChange:(NSNotification *)n { [self did:((NSTableView *)self.inner).selectedRow text:""]; }
 // An editor's text or what is selected in it changed: said once for the two,
 // a moment later, and of what an input method is at once that is done.
+// What stands on a ground of its own is code, or as such: no language's words.
+- (NSInteger)textView:(NSTextView *)t shouldSetSpellingState:(NSInteger)is range:(NSRange)r {
+  if (r.location >= t.textStorage.length) return is;
+  NSDictionary *a = [t.textStorage attributesAtIndex:r.location effectiveRange:NULL];
+  return a[UI_GROUND] || a[NSBackgroundColorAttributeName] ? 0 : is;
+}
 - (void)textDidChange:(NSNotification *)n {
   [self wrote];
   if (!ui_applying) self.typed = self.seq;
@@ -997,7 +1106,6 @@ static char *sketch_key(const UiMark *m, double x, double y, size_t *len) {
 // What the text has beside AppKit's own attributes: NSNull where it is not
 // seen and a LimenDrawn on the first letter of what a picture stands for, the
 // ground of its paragraphs, and that a press on it leads somewhere.
-static NSString *const UI_SHOWN = @"LimenShown", *const UI_GROUND = @"LimenGround", *const UI_LEADS = @"LimenLeads";
 
 @interface LimenDrawn : NSObject {
   @public
@@ -2087,6 +2195,7 @@ static void ui_new(int ident, char kind) {
       t.automaticTextReplacementEnabled = NO;
       t.automaticSpellingCorrectionEnabled = NO;
       t.continuousSpellCheckingEnabled = YES;
+      if (ui_has_ink(UI_ACCENT)) t.selectedTextAttributes = @{ NSBackgroundColorAttributeName: [ui_ink(UI_ACCENT, nil) colorWithAlphaComponent:0.28] };
       t.delegate = u;
       u.inner = t;
       NSScrollView *s = scrolled(t, YES);
@@ -2547,15 +2656,18 @@ static void ui_bar(LimenWin *w) {
 
 // A toolbar of its own, or, while only what can be used changes, the same.
 static void ui_tools(LimenWin *w, NSArray<NSString *> *f) {
-  NSArray<NSString *> *was = w.tools;
-  BOOL same = was && was.count == f.count;
-  for (NSUInteger i = 0; same && i < f.count; i++) same = i % 4 == 3 || [was[i] isEqual:f[i]];
+  if ([w.tools isEqual:f]) return;
+  BOOL same = w.tools && [ui_kept(w.tools) isEqual:ui_kept(f)];
   w.tools = f;
+  w.heads = ui_heads(f);
+  w.window.titleVisibility = w.trails ? NSWindowTitleHidden : NSWindowTitleVisible;
   if (!w.shown) return;   // made once, as the window shows (ui_show)
   if (same) {
     for (NSToolbarItem *it in w.window.toolbar.items)
       if ([it isKindOfClass:NSToolbarItemGroup.class]) [w modes:(NSToolbarItemGroup *)it];
-      else if (it.action == @selector(tool:)) it.enabled = [f[(NSUInteger)it.tag * 4 + 3] containsString:@"u"];
+      else if (it.action == @selector(tool:)) it.enabled = [f[w.heads[(NSUInteger)it.tag].unsignedIntegerValue * 4 + 3] containsString:@"u"];
+      else if ([it.view isKindOfClass:LimenTrail.class]) [(LimenTrail *)it.view holds:f from:w.heads[(NSUInteger)it.itemIdentifier.integerValue].unsignedIntegerValue];
+      else if ([it isKindOfClass:NSMenuToolbarItem.class]) ((NSMenuToolbarItem *)it).menu = [w more:w.heads[(NSUInteger)it.itemIdentifier.integerValue].unsignedIntegerValue];
     return;
   }
   // toolbars of one name show the same buttons

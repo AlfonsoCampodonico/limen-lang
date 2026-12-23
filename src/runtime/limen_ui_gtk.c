@@ -1506,7 +1506,8 @@ static void on_menu(GSimpleAction *a, GVariant *v, gpointer text) {
   (void)v;
   int of = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(a), "limen-of"));
   /* the program says what is ticked */
-  ui_event(g_object_get_data(G_OBJECT(a), "limen-canvas") ? -7 : -4, of, atoi(g_action_get_name(G_ACTION(a)) + 1), text);
+  int from = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(a), "limen-canvas"));
+  ui_event(from == 2 ? -5 : from ? -7 : -4, of, atoi(g_action_get_name(G_ACTION(a)) + 1), text);
 }
 /* "shift+S" as GTK writes it, or NULL */
 static char *ui_accel(const char *keys) {
@@ -1535,6 +1536,7 @@ static gboolean on_accel(GtkWidget *w, GVariant *v, gpointer p) {
   char **a = p;   /* the action, and its keys */
   return ui_in_text(w, a[1]) || gtk_widget_activate_action(w, a[0], NULL);
 }
+static gboolean ui_of_bar;   /* the menu is one of the toolbar's */
 /* The lines from *i to the menu's end, those between two "-" a section. They
    are of window w, or, without one, of canvas `of`, whose keys only show. */
 static GMenu *ui_menu(Win *w, int of, char **f, int n, int *i, GSimpleActionGroup *acts) {
@@ -1562,7 +1564,7 @@ static GMenu *ui_menu(Win *w, int of, char **f, int n, int *i, GSimpleActionGrou
       snprintf(full, sizeof full, "%s.%s", w ? "menu" : "own", name);
       GSimpleAction *a = e[0][0] == 'k' ? g_simple_action_new_stateful(name, NULL, g_variant_new_boolean(strchr(e[3], 't') != NULL)) : g_simple_action_new(name, NULL);
       g_object_set_data(G_OBJECT(a), "limen-of", GINT_TO_POINTER(of));
-      g_object_set_data(G_OBJECT(a), "limen-canvas", GINT_TO_POINTER(!w));
+      g_object_set_data(G_OBJECT(a), "limen-canvas", GINT_TO_POINTER(w ? 0 : ui_of_bar ? 2 : 1));
       g_simple_action_set_enabled(a, strchr(e[3], 'u') != NULL);
       g_signal_connect_data(a, "activate", G_CALLBACK(on_menu), g_strdup(e[1]), (GClosureNotify)(void (*)(void))g_free, 0);
       g_action_map_add_action(G_ACTION_MAP(acts), G_ACTION(a));
@@ -1648,22 +1650,61 @@ static void on_marked(GtkButton *b, gpointer text) {
 }
 static void ui_tools(Win *w, char **f, int n) {
   GPtrArray *had = g_object_get_data(G_OBJECT(w->head), "limen-tools");
-  gboolean same = had && (int)had->len == n;
+  gboolean same = had && (int)had->len == n, trails = FALSE;
   for (int i = 0; same && i < n; i++) {
     const char *was = g_object_get_data(had->pdata[i], "limen-is");
     char *is = g_strconcat(f[i * 4], f[i * 4 + 1], "\n", f[i * 4 + 2], NULL);
     same = strcmp(was, is) == 0;
     g_free(is);
   }
+  for (int i = 0; i < n; i++) if (f[i * 4][0] == 'p') trails = TRUE;
+  for (int i = 0; i < n; i++) if (f[i * 4][0] == 'o') same = FALSE;   /* what is ticked in it */
   if (!same) {
-    for (guint i = 0; had && i < had->len; i++) gtk_header_bar_remove(GTK_HEADER_BAR(w->head), had->pdata[i]);
-    had = g_ptr_array_new();
+    for (guint i = 0; had && i < had->len; i++) if (gtk_widget_get_parent(had->pdata[i])) gtk_header_bar_remove(GTK_HEADER_BAR(w->head), had->pdata[i]);
+    had = g_ptr_array_new_with_free_func(g_object_unref);
     GtkWidget *first = NULL;   /* of a group */
+    int ends = trails ? n : 0, in = 0;   /* where what stands at the window's end begins */
+    gtk_header_bar_set_title_widget(GTK_HEADER_BAR(w->head), trails ? gtk_label_new("") : NULL);
     for (int i = 0; i < n; i++) {
       GtkWidget *b;
       gboolean mode = f[i * 4][0] == 'm';
       if (!mode) first = NULL;
-      if (f[i * 4][0] == '-') { b = gtk_separator_new(GTK_ORIENTATION_VERTICAL); gtk_widget_add_css_class(b, "spacer"); }
+      if (in) {   /* a line of the menu before it */
+        b = gtk_label_new("");
+        if (f[i * 4][0] == '<') in++; else if (f[i * 4][0] == '>') in--;
+      } else if (f[i * 4][0] == 'p') {
+        b = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+        gtk_widget_set_margin_start(b, 3);
+        gboolean last = i + 1 == n || f[i * 4 + 4][0] != 'p';
+        if (last) ends = i + 1;
+        if (i && f[i * 4 - 4][0] == 'p') { GtkWidget *x = gtk_label_new("/"); gtk_widget_add_css_class(x, "dim-label"); gtk_box_append(GTK_BOX(b), x); }
+        if (f[i * 4 + 1][0]) {
+          GtkWidget *x = place_new();
+          place_set(x, f[i * 4 + 1], f[i * 4 + 2], "");
+          if (last) gtk_widget_add_css_class(x, "heading");
+          gtk_box_append(GTK_BOX(b), x);
+        } else {
+          GtkWidget *x = gtk_label_new(f[i * 4 + 2]);
+          gtk_widget_add_css_class(x, last ? "heading" : "dim-label");
+          gtk_box_append(GTK_BOX(b), x);
+        }
+      } else if (f[i * 4][0] == 'o') {
+        b = gtk_menu_button_new();
+        const char *is = ui_icon(f[i * 4 + 1]);
+        if (*is == '=') gtk_menu_button_set_label(GTK_MENU_BUTTON(b), is + 1); else gtk_menu_button_set_icon_name(GTK_MENU_BUTTON(b), is);
+        ui_worded(b, f[i * 4 + 2]);
+        GSimpleActionGroup *acts = g_simple_action_group_new();
+        int at = i + 1;
+        ui_of_bar = TRUE;
+        GMenu *m = ui_menu(NULL, w->id, f, n, &at, acts);
+        ui_of_bar = FALSE;
+        gtk_widget_insert_action_group(b, "own", G_ACTION_GROUP(acts));
+        gtk_menu_button_set_menu_model(GTK_MENU_BUTTON(b), G_MENU_MODEL(m));
+        g_object_unref(acts);
+        g_object_unref(m);
+        in = 1;
+      }
+      else if (f[i * 4][0] == '-') { b = gtk_separator_new(GTK_ORIENTATION_VERTICAL); gtk_widget_add_css_class(b, "spacer"); }
       else {
         b = mode ? gtk_toggle_button_new() : gtk_button_new();
         if (mode && first) gtk_toggle_button_set_group(GTK_TOGGLE_BUTTON(b), GTK_TOGGLE_BUTTON(first));
@@ -1677,11 +1718,20 @@ static void ui_tools(Win *w, char **f, int n) {
       g_ptr_array_add(had, b);
     }
     /* the last is at the end */
-    for (int i = n - 1; i >= 0; i--) gtk_header_bar_pack_end(GTK_HEADER_BAR(w->head), had->pdata[i]);
+    for (int i = 0; i < n; i++) g_object_ref_sink(had->pdata[i]);
+    for (int i = 0; i < ends; i++) gtk_header_bar_pack_start(GTK_HEADER_BAR(w->head), had->pdata[i]);
+    in = 0;
+    for (int i = n - 1; i >= ends; i--) {
+      char k = f[i * 4][0];
+      if (k == '>') in++;
+      if (!in) gtk_header_bar_pack_end(GTK_HEADER_BAR(w->head), had->pdata[i]);
+      if (k == '<') in--;
+      if (k == 'o') { in = 0; gtk_header_bar_pack_end(GTK_HEADER_BAR(w->head), had->pdata[i]); }
+    }
     g_object_set_data_full(G_OBJECT(w->head), "limen-tools", had, (GDestroyNotify)g_ptr_array_unref);
   }
   for (int i = 0; i < n; i++) {
-    gtk_widget_set_sensitive(had->pdata[i], strchr(f[i * 4 + 3], 'u') != NULL);
+    if (f[i * 4][0] == 'a') gtk_widget_set_sensitive(had->pdata[i], strchr(f[i * 4 + 3], 'u') != NULL);
     if (f[i * 4][0] == 'm' && strchr(f[i * 4 + 3], 't')) gtk_toggle_button_set_active(had->pdata[i], TRUE);
   }
 }
