@@ -36,6 +36,7 @@
 //
 // What it does not do: 0-RTT and datagrams (RFC 9221).
 use hash
+use secret
 
 foreign "limen" {
     fn limen_crypto(op: Int, a: Bytes, b: Bytes, c: Bytes, d: Bytes) -> Bytes
