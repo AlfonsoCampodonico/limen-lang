@@ -282,5 +282,9 @@ __attribute__((constructor)) static void drive(int argc, char **argv) {
   }
   left = strdup(s ? s : "");
   acted = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-  dispatch_async(dispatch_get_main_queue(), ^{ tick(); });
+  dispatch_async(dispatch_get_main_queue(), ^{
+    char *as = getenv("UI_LOOK");   // "dark" or "light", whatever this Mac is
+    if (as) NSApp.appearance = [NSAppearance appearanceNamed:*as == 'd' ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
+    tick();
+  });
 }
