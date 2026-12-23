@@ -340,6 +340,18 @@ static void ui_choices(LimenUi *u) {
   c.title = u.value >= 0 && u.value < (NSInteger)u.rows.count ? u.rows[(NSUInteger)u.value] : @"";
   b.configuration = c;
 }
+// Put `new` in the place of what is at `gone`, as a step of its own to undo:
+// UIKit makes one of what is typed and what replaceRange: puts beside it.
+static void ui_swap(UITextView *t, NSRange gone, NSString *new) {
+  NSString *old = [t.textStorage.string substringWithRange:gone];
+  NSRange at = t.selectedRange, now = NSMakeRange(gone.location, new.length);
+  [t.textStorage replaceCharactersInRange:gone withAttributedString:[[NSAttributedString alloc] initWithString:new attributes:t.typingAttributes]];
+  [t.undoManager registerUndoWithTarget:t handler:^(UITextView *v) {
+    ui_swap(v, now, old);
+    v.selectedRange = at;
+    [v.delegate textViewDidChange:v];
+  }];
+}
 // The text of an editor, of which only what differs changes, so that the rest
 // stays where it is and the change can be undone, and what is selected: f as
 // for K.
@@ -355,11 +367,7 @@ static void ui_write(LimenUi *u, NSArray<NSString *> *f, BOOL late) {
     t.contentOffset = CGPointZero;
   } else if (changed) {
     NSRange with, gone = ui_differs(t.text, new, &with);
-    UITextPosition *a = [t positionFromPosition:t.beginningOfDocument offset:(NSInteger)gone.location];
-    UITextPosition *b = a ? [t positionFromPosition:a offset:(NSInteger)gone.length] : nil;
-    UITextRange *r = a && b ? [t textRangeFromPosition:a toPosition:b] : nil;
-    if (r) [t replaceRange:r withText:[new substringWithRange:with]];
-    if (![t.text isEqual:new]) t.text = new;
+    ui_swap(t, gone, [new substringWithRange:with]);
   }
   NSUInteger a = ui_units(new, f[4].integerValue), b = ui_units(new, f[5].integerValue);
   NSRange at = NSMakeRange(MIN(a, b), MAX(a, b) - MIN(a, b));
