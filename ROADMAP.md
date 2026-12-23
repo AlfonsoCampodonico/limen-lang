@@ -942,17 +942,30 @@ Done:
   signs), and writes or holds compiled what it once left to C, so they
   need no C compiler on the machine, nor do `limen run` and
   `limen test`. Programs that open windows still do.
+- After an edit inside functions, a development build loads and checks only
+  the modules that changed and those they use, however many the program
+  has, and links them with the rest; with nothing changed it does not even
+  link. An edit to a module of the program above that uses no other takes
+  0.12 s (0.39 s before; Go 1.27 takes 0.35 s), and nothing changed 0.02 s
+  (0.42 s; Go 0.08 s). An edit to a declaration, or one that
+  needs a generic instance no build has made, takes longer, and so does
+  one in a module that converts json and the like, or where a
+  file the program embeds changes.
+- After an edit to a declaration, a development build checks and makes again
+  only the modules that can reach it by their `use`s, and keeps the rest. A
+  function added to a module of the program above that only the main file
+  uses takes 0.55 s (1.5 s before).
 
-Next, in order:
+Next:
 
-- Keep the declarations' check between builds, and load modules from a
-  cache of their own.
-- Prefer clang for dev builds where both C compilers are installed. On
-  Linux it compiles Limen's dev C about 1.6x faster than gcc, and it can
-  use the precompiled header.
-- Smaller dev C. A dev build's C is about twice the size of a release
-  build's (a `#line` for nearly every line, and checks the optimiser
-  would remove), and the size is what the C compiler pays for at -O0.
+- The rest of a build after an edit to a declaration: it still loads every
+  module (their declarations) and checks every declaration.
+
+clang in place of gcc, and smaller C, for development builds were measured
+and left: such builds write their machine code themselves, and the C
+compiler has next to nothing to do. With `LIMEN_BACKEND=c`, where it does
+it all, a program of 50 modules takes 2.5 s with clang and 2.6 s with gcc,
+and 0.4 s without either.
 
 tcc for dev builds was measured and left: it compiles this program 3 to 4x
 faster than gcc (bench/suite/tcc), but a panic that unwinds through its

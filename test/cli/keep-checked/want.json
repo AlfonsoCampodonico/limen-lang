@@ -12,7 +12,8 @@
       ],
       "env": {
         "LIMEN_CACHE": "@CASE@/own-cache",
-        "LIMEN_PHASES": "1"
+        "LIMEN_PHASES": "1",
+        "LIMEN_KEEP_CHECKED": "units"
       },
       "exit": 0,
       "stderr_has": [
@@ -42,7 +43,8 @@
       ],
       "env": {
         "LIMEN_CACHE": "@CASE@/own-cache",
-        "LIMEN_PHASES": "1"
+        "LIMEN_PHASES": "1",
+        "LIMEN_KEEP_CHECKED": "units"
       },
       "exit": 0,
       "stderr_has": [
@@ -74,7 +76,8 @@
       ],
       "env": {
         "LIMEN_CACHE": "@CASE@/own-cache",
-        "LIMEN_PHASES": "1"
+        "LIMEN_PHASES": "1",
+        "LIMEN_KEEP_CHECKED": "units"
       },
       "exit": 1,
       "stderr_has": [
@@ -98,15 +101,16 @@
       ],
       "env": {
         "LIMEN_CACHE": "@CASE@/own-cache",
-        "LIMEN_PHASES": "1"
+        "LIMEN_PHASES": "1",
+        "LIMEN_KEEP_CHECKED": "units"
       },
       "exit": 0,
       "stderr_has": [
-        "(0 units kept)"
+        "(1 units kept)"
       ]
     },
     {
-      "name": "a signature changed: everything checked",
+      "name": "a signature changed: a, which cannot reach it, is kept",
       "run": [
         "./p4"
       ],
@@ -136,7 +140,8 @@
       ],
       "env": {
         "LIMEN_CACHE": "@CASE@/own-cache",
-        "LIMEN_PHASES": "1"
+        "LIMEN_PHASES": "1",
+        "LIMEN_KEEP_CHECKED": "units"
       },
       "exit": 0,
       "stderr_has": [

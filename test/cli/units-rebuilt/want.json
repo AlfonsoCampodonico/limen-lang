@@ -1,0 +1,316 @@
+{
+ "kind": "steps",
+ "steps": [
+  {
+   "name": "the whole program",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 0,
+   "stderr_has": [
+    "(0 units kept)"
+   ]
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "14 c\n"
+  },
+  {
+   "write": {
+    "b.lmn": "use shapes\n\npub fn total(sides: List[Int]) -> Int {\n    let mut sum = 100\n    for n in sides {\n        sum = sum + shapes.area(shapes.Square(n))\n    }\n    sum\n}\n"
+   }
+  },
+  {
+   "name": "b and what it uses",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 0,
+   "stderr_has": [
+    "(1 changed, 2 of 4 files)",
+    "(1 made)"
+   ]
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "114 c\n"
+  },
+  {
+   "name": "nothing changed",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 0,
+   "stderr_has": [
+    "(nothing changed)"
+   ]
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "114 c\n"
+  },
+  {
+   "write": {
+    "b.lmn": "use shapes\n\npub fn total(sides: List[Int]) -> Int {\n    let mut sum = \"x\"\n    for n in sides {\n        sum = sum + shapes.area(shapes.Square(n))\n    }\n    sum\n}\n"
+   }
+  },
+  {
+   "name": "a mistake",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 1,
+   "stderr_has": [
+    "error[E0201]"
+   ]
+  },
+  {
+   "write": {
+    "b.lmn": "use shapes\n\npub fn total(sides: List[Int]) -> Int {\n    let mut sum = 100\n    for n in sides {\n        sum = sum + shapes.area(shapes.Square(n))\n    }\n    shapes.both(sum + 2).0\n}\n"
+   }
+  },
+  {
+   "name": "an instance no build has made",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 0,
+   "stderr_has": [
+    "units kept)"
+   ]
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "116 c\n"
+  },
+  {
+   "write": {
+    "shapes.lmn": "pub enum Shape {\n    Square(Int),\n    Dot,\n}\n\npub fn area(s: Shape) -> Int {\n    match s {\n        Square(n) => n * n * 2,\n        Dot => 0,\n    }\n}\n\npub fn both[T](x: T) -> (T, T) {\n    (x, x)\n}\n"
+   }
+  },
+  {
+   "name": "only shapes",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 0,
+   "stderr_has": [
+    "(1 changed, 1 of 4 files)",
+    "(1 made)"
+   ]
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "130 c\n"
+  },
+  {
+   "write": {
+    "b.lmn": "use shapes\n\npub fn total(sides: List[Int]) -> Int {\n    let mut sum = 0\n    for n in sides {\n        sum = sum + shapes.area(shapes.Square(n))\n    }\n    sum\n}\n",
+    "shapes.lmn": "pub enum Shape {\n    Square(Int),\n    Dot,\n}\n\npub fn area(s: Shape) -> Int {\n    // longer\n    match s {\n        Square(n) => n * n,\n        Dot => 1,\n    }\n}\n\npub fn both[T](x: T) -> (T, T) {\n    (x, x)\n}\n"
+   }
+  },
+  {
+   "name": "two modules",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 0,
+   "stderr_has": [
+    "(2 changed, 2 of 4 files)"
+   ]
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "14 c\n"
+  },
+  {
+   "write": {
+    "c.lmn": "pub fn name(n: Int = 3) -> Str {\n    \"c{n}\"\n}\n"
+   }
+  },
+  {
+   "name": "a declaration",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 0,
+   "stderr_has": [
+    "units kept)"
+   ]
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "14 c3\n"
+  },
+  {
+   "name": "tests",
+   "run": [
+    "limen",
+    "test",
+    "main.lmn"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 0
+  },
+  {
+   "write": {
+    "b.lmn": "use shapes\n\npub fn total(sides: List[Int]) -> Int {\n    let mut sum = 1\n    for n in sides {\n        sum = sum + shapes.area(shapes.Square(n))\n    }\n    sum\n}\n"
+   }
+  },
+  {
+   "name": "a test that fails now",
+   "run": [
+    "limen",
+    "test",
+    "main.lmn"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 1,
+   "stderr_has": [
+    "(1 made)"
+   ]
+  },
+  {
+   "write": {
+    "b.lmn": "use shapes\n\npub fn total(sides: List[Int]) -> Int {\n    let mut sum = 0\n    for n in sides {\n        sum = sum + shapes.area(shapes.Square(n))\n    }\n    sum\n}\n",
+    "main.lmn": "use b\nuse c\n\n// ```\n// assert_eq(b.total([1, 2]), 5)\n// ```\n//\n// ```\n// assert(false)\n// ```\nfn main(root: Root) {\n    let _ = 1\n    root.stdout.print(\"{b.total([1, 2, 3])} {c.name()}\")\n}\n\ntest \"a total\" {\n    assert_eq(b.total([2]), 4)\n}\n"
+   }
+  },
+  {
+   "name": "an example more, in a comment",
+   "run": [
+    "limen",
+    "test",
+    "main.lmn"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 1
+  },
+  {
+   "write": {
+    "main.lmn": "use b\nuse c\n\n// ```\n// assert_eq(b.total([1, 2]), 5)\n// ```\nfn main(root: Root) {\n    root.stdout.print(\"{b.total([1, 2, 3])} {c.name()}\")\n}\n\ntest \"a total\" {\n    assert_eq(b.total([2]), 4)\n}\n",
+    "b.lmn": "use shapes\n\npub fn total(sides: List[Int]) -> Int {\n    let mut sum = 0\n    for n in sides {\n        sum = sum + shapes.area(shapes.Square(n))\n    }\n    sum\n}\n\nfn unused() -> Int {\n    shapes.area(Dot)\n}\n"
+   }
+  },
+  {
+   "name": "a variant of another module",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 0,
+   "stderr_has": [
+    "units kept)"
+   ]
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "14 c3\n"
+  }
+ ]
+}

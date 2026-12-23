@@ -63,6 +63,22 @@ pub struct Program {
     pub only: Str,
     // with `load_overlay`, what the next load may take again
     pub cache: Cache,
+    // with `load_lazy`, where each module is, for `load_part`
+    pub placed: List[Placed],
+}
+
+// Where a load found a module: its file's number, the name the program
+// shows it by, its package's root and its directory under it, the
+// dependency it belongs to and whether it is the module that is named
+// after, and the file of each module it uses, by the name it uses it by.
+pub struct Placed {
+    pub file: Int,
+    pub name: Str,
+    pub root: Str,
+    pub dir: Str,
+    pub package: Option[Str],
+    pub main: Bool,
+    pub uses: List[(Str, Int)],
 }
 
 // What the language server keeps between loads (`load_overlay`): the
@@ -139,7 +155,7 @@ pub enum Input {
 }
 
 fn failed(files: List[diag.Source], diags: List[diag.Diag]) -> Program {
-    Program { items: [], diags, warnings: [], files, packages: [], std_modules: [], embedded: [], manifest: None, std_manifest: None, next_id: 0, forwarders: [], alias_uses: [], inputs: None, only: "", cache: no_cache() }
+    Program { items: [], diags, warnings: [], files, packages: [], std_modules: [], embedded: [], manifest: None, std_manifest: None, next_id: 0, forwarders: [], alias_uses: [], inputs: None, only: "", cache: no_cache(), placed: [] }
 }
 
 // What finding modules needs, the same for the whole load.
@@ -651,8 +667,86 @@ fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, g
     let items = items + derived
     let (promoted, next_id) = forwarders.forwarders(items, next_id)
     let names = promoted.map(rename.item_name)
+    let placed = if tasks {
+        order.map(|m| {
+            let uses = view(m, named, loading.resolved).entries().map(|e| (e.0, e.1.file))
+            Placed { file: m.file, name: m.name, root: m.root, dir: m.dir, package: m.package, main: m.main, uses }
+        })
+    } else { [] }
     let _ = phases.mark(tm, "rename", t0)
-    Program { items: items + promoted, diags: [], warnings: st.warnings, files: loading.files, packages, std_modules, embedded: st.embedded, manifest, std_manifest, next_id, forwarders: names, alias_uses: st.alias_uses, inputs: Some(inputs), only: "", cache: Cache { parses: loading.parses, renamed: if reused { setup.cache.flat_map(|c| c.renamed) } else { renamed } } }
+    Program { items: items + promoted, diags: [], warnings: st.warnings, files: loading.files, packages, std_modules, embedded: st.embedded, manifest, std_manifest, next_id, forwarders: names, alias_uses: st.alias_uses, inputs: Some(inputs), only: "", cache: Cache { parses: loading.parses, renamed: if reused { setup.cache.flat_map(|c| c.renamed) } else { renamed } }, placed }
+}
+
+// Some modules of a program that an earlier build loaded whole
+// (selfhost/rebuild.lmn): those in the files `want`, which use no others,
+// where that build found them. `files` and `placed` are the whole program's,
+// so each file has the number it had, and each module the ids and names; the
+// modules not in `full` are parsed without their bodies. None when a module
+// has a mistake or uses something else than it did: the load of the whole
+// program says what there is to say.
+pub fn load_part(std: Map[Str, Str], files: List[diag.Source], placed: List[Placed], want: Map[Int, Bool], full: Map[Int, Bool], tm: Option[phases.Timer]) -> Option[Program] {
+    let t0 = phases.now(tm)
+    let trusted = package.parse(-1, "<std>/limen.toml", std.get("limen.toml") ?? "").map(|m| m.trust) ?? []
+    // (in the order `loaded` renames them)
+    let wanted = placed.filter(|p| want.contains(p.file))
+    let parsed = par.tasks(wanted, |p| {
+        let f = files[p.file]
+        if p.file == 0 {
+            // the main file, with its examples and tests
+            let (parsed, next_id) = parser.parse_file(f.text, 0, 1).ok()?
+            let mut next_id = next_id
+            let ex = examples(f.text, parsed.items, mut next_id).ok()?
+            let items = parsed.items + ex
+            let parsed = { parsed with items }
+            return Some(rename.new_module("", f.path, 0, items, with_regex(items, property_uses(parsed)), p.root, p.dir, None, false))
+        }
+        let first = p.file * block()
+        let (parsed, _) = if full.contains(p.file) { parser.parse_file(f.text, p.file, first) } else { parser.parse_bare(f.text, p.file, first) }.ok()?
+        let items = parsed.items.filter(|i| match i {
+            IFn(d) => d.test.is_none(),
+            _ => true,
+        })
+        Some(rename.new_module(p.name, f.path, p.file, items, with_regex(items, parsed.uses), p.root, p.dir, p.package, p.main))
+    })
+    let mut at: Map[Int, rename.Module] = map()
+    for m in parsed {
+        let m = m?
+        at[m.file] = m
+    }
+    let t0 = phases.noted(tm, "parse", t0, "{wanted.len()} files")
+    let mut st = rename.State { errors: [], temps: 0, next_id: 0, cyclic: [], embedded: [], warnings: [], alias_uses: [], loops: [] }
+    let mut views: List[(rename.Module, Map[Str, rename.Module])] = []
+    for p in wanted {
+        let m = at.get(p.file)?
+        let mut v: Map[Str, rename.Module] = map()
+        for (name, file) in p.uses {
+            v[name] = at.get(file)?
+        }
+        if !m.uses.all(|u| v.contains(u.name())) {
+            return None
+        }
+        views.push((m, v))
+    }
+    let apart = par.tasks(views, |x| {
+        let (m, v) = x
+        let cx = rename.Context { module: m, mods: v, own: rename.own_items(m.items), gens: [], found: map(), trusted, olds: [] }
+        renamed_module({ st with next_id: m.file * block() + block() / 2 }, cx, files[m.file].text, [])
+    })
+    let mut items: List[ast.Item] = []
+    for r in apart {
+        if !r.state.errors.is_empty() {
+            return None
+        }
+        for i in r.items {
+            items.push(i)
+        }
+    }
+    let (derived, next_id) = deriving.written(items, files.len() * block(), None)
+    let items = items + derived
+    let (promoted, next_id) = forwarders.forwarders(items, next_id)
+    let packages = placed.flat_map(|p| p.package.map(|x| [(p.name, x)]) ?? [])
+    let _ = phases.mark(tm, "rename", t0)
+    Some({ failed(files, []) with items: items + promoted, packages, next_id, forwarders: promoted.map(rename.item_name) })
 }
 
 struct RenamedModule {

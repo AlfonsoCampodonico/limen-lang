@@ -1,0 +1,5 @@
+use far
+
+pub fn ahead() -> Int {
+    far.step(far.Up)
+}

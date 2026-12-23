@@ -1,0 +1,8 @@
+pub struct Box {
+    pub wide: Int,
+    pub name: Str,
+}
+
+pub fn make(n: Int) -> Box {
+    Box { wide: n, name: "box" }
+}
