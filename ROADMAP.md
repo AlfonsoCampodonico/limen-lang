@@ -937,17 +937,16 @@ Done:
   starts a program itself. The first build of a small program on a new
   machine runs the C compiler only to link: 0.13 s instead of 1.1 s for a
   development build, and 0.12 s instead of 2.1 s with `--quick`.
-- On Linux `limen` links development and `--quick` builds itself
-  (selfhost/link.lmn), and writes or holds compiled what it once left to
-  C, so they need no C compiler on the machine, nor do `limen run` and
-  `limen test`. Programs that use `Simd` or call C libraries of their own
-  still do.
+- `limen` links development and `--quick` builds itself
+  (selfhost/link.lmn, and selfhost/maclink.lmn on macOS, which also
+  signs), and writes or holds compiled what it once left to C, so they
+  need no C compiler on the machine, nor do `limen run` and
+  `limen test`. Programs that use `Simd` or open windows still do.
 
 Next, in order:
 
-- Development and `--quick` builds that need no C compiler on macOS
-  either, where the linker also has to sign; then `Simd` values and calls
-  to C libraries.
+- Development and `--quick` builds that need no C compiler for `Simd`
+  values either.
 - Keep the declarations' check between builds, and load modules from a
   cache of their own.
 - Prefer clang for dev builds where both C compilers are installed. On

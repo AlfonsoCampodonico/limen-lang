@@ -2334,6 +2334,7 @@ fn plan(mut self: Quick, p: mc.Plan, t: types.Ty, want: Int) -> Rep {
             PutSym(i) => Word(SSym(i)),
             PutNum(n) => Word(SImm(n)),
             PutWhere(sp) => self.at_span(sp),
+            PutPlace(v, steps) => Word(self.lend(v, steps)),
         })
     }
     if !p.out {
