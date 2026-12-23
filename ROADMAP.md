@@ -806,6 +806,10 @@ of it breaks code, so it can land in a 1.x.
   stays, and no rule is needed to keep it inside. An http handler that
   rewrites a JSON body of 1,000 records takes 29% less CPU time; a small
   request takes as much as before.
+- Supervisors: tasks started again when they fail, as in Elixir. Done: the
+  `supervisor` module (SPEC.md section 19), with Elixir's strategies,
+  restart limits and order of stopping, checked against Elixir itself.
+  Not yet: adding children while it runs (Elixir's `DynamicSupervisor`).
 - SIMD: vector types of fixed width (`Vec[Float32, 8]`), with the
   arithmetic on them compiled to the machine's vector instructions, as
   Zig's `@Vector` does, for hashing, parsing and compression. Done:

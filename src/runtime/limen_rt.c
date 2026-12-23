@@ -686,6 +686,12 @@ __attribute__((noreturn)) W_RT void w_cancel_unwind(void) {
   (*slot)->cancel = 1;
   w_unwind_to(slot, *slot);
 }
+/* Where the panic that `catch` stopped last on this thread happened, for
+   std's supervisor (limen_panic_where), which asks right after its catch:
+   a task changes threads only where it waits. Takes `where`. */
+static __thread char *w_last_where;
+W_TLS_FN void w_caught_at(char *where) { free(w_last_where); w_last_where = where; }
+W_TLS_FN WStr *w_panic_where(void) { return Str_from(w_last_where ? w_last_where : "", w_last_where ? (int64_t)strlen(w_last_where) : 0); }
 __attribute__((noreturn)) W_RT void w_unreachable(void) { w_panic_c("internal: unreachable", "?"); }
 
 /* len bytes, with room for cap (at least len) */

@@ -1,0 +1,132 @@
+// std's `supervisor` does what Elixir's does, in the scenarios of
+// scenarios.txt: elixir.exs says how to read them, and wrote elixir.txt.
+use supervisor
+
+enum Node {
+    Leaf(Str, Str, Str),
+    Sup(Str, Int, Str, List[Node]),
+}
+
+struct Scen {
+    id: Str,
+    top: Node,
+    steps: List[(Str, Str)],
+}
+
+fn parse_kids(ls: List[Str], mut i: Int) -> List[Node] {
+    let mut out: List[Node] = []
+    while ls[i] != "end" {
+        let w = ls[i].split(" ")
+        i = i + 1
+        if w[0] == "c" { out.push(Leaf(w[1], w[2], w[3])) } else {
+            let k = parse_kids(ls, mut i)
+            out.push(Sup(w[1], w[2].parse_int() ?? 0, w[3], k))
+        }
+    }
+    i = i + 1
+    out
+}
+
+fn strat(s: Str) -> supervisor.Strategy {
+    match s {
+        "one" => supervisor.OneForOne,
+        "all" => supervisor.OneForAll,
+        _ => supervisor.RestForOne,
+    }
+}
+
+fn leaves(n: Node) -> List[Str] {
+    match n {
+        Leaf(a, _, _) => [a],
+        Sup(_, _, _, ks) => ks.flat_map(|k| leaves(k)),
+    }
+}
+
+fn build(n: Node, clock: Clock, log: Shared[Str], cmds: Map[Str, Chan[Str]]) -> supervisor.Child {
+    match n {
+        Sup(s, max, name, ks) => supervisor.nested(name, clock, strat(s), ks.map(|k| build(k, clock, log, cmds)), max_restarts: max, within_ms: 60000),
+        Leaf(name, r, kind) => {
+            let cmd = cmds[name]
+            supervisor.child_after(name, match r {
+                "always" => supervisor.Always,
+                "failure" => supervisor.OnFailure,
+                _ => supervisor.Never,
+            }, || {
+                log.update(|l| l + " +{name}")
+                Ok(())
+            }, |_, stop| {
+                select {
+                    _s = stop.recv() => {
+                        log.update(|l| l + " -{name}")
+                        if kind == "stubborn" { clock.sleep(1000000) }
+                        if kind == "bad" { panic("bad stop") }
+                        Ok(())
+                    },
+                    c = cmd.recv() => match c {
+                        Some("crash") => panic("told"),
+                        Some("err") => told(),
+                        _ => Ok(()),
+                    },
+                }
+            }, grace_ms: 40)
+        },
+    }
+}
+
+fn play(s: Scen, clock: Clock) -> Str {
+    let log = shared("")
+    let mut cmds: Map[Str, Chan[Str]] = map()
+    for l in leaves(s.top) { cmds[l] = channel(0) }
+    let stop: Chan[()] = channel(0)
+    let r = group g {
+        g.go(|| match s.top {
+            Sup(st, max, _, ks) => supervisor.run(clock, stop, |_| (), strat(st), ks.map(|k| build(k, clock, log, cmds)), max_restarts: max, within_ms: 60000).is_ok(),
+            _ => false,
+        })
+        clock.sleep(300)
+        for (n, a) in s.steps {
+            log.update(|l| l + " |")
+            select {
+                cmds[n].send(a) => (),
+                _ => (),
+            }
+            clock.sleep(300)
+        }
+        stop.close()
+    }
+    log.get() + if r[0] { " ok" } else { " gaveup" }
+}
+
+// The scenarios, `scenarios.txt` read.
+fn scens() -> List[Scen] {
+    let ls = embed("scenarios.txt").trim().split("\n")
+    let mut out: List[Scen] = []
+    let mut i = 0
+    while i < ls.len() {
+        let id = ls[i].split(" ")[1]
+        let w = ls[i + 1].split(" ")
+        i = i + 2
+        let ks = parse_kids(ls, mut i)
+        let mut steps: List[(Str, Str)] = []
+        while i < ls.len() && ls[i].starts_with("x ") {
+            let x = ls[i].split(" ")
+            steps.push((x[1], x[2]))
+            i = i + 1
+        }
+        out.push(Scen { id, top: Sup(w[1], w[2].parse_int() ?? 0, w[3], ks), steps })
+    }
+    out
+}
+
+test "every scenario goes as in Elixir" (clock: virtual Clock) {
+    let want = embed("elixir.txt").trim().split("\n")
+    let ss = scens()
+    assert_eq(ss.len(), want.len())
+    for (s, w) in ss.zip(want) {
+        assert_eq("{s.id}{play(s, clock)}", w)
+    }
+}
+
+fn told() -> Result[(), dyn Error] {
+    Err("told")
+}
