@@ -1,0 +1,6 @@
+use b
+use c
+
+fn main(root: Root) {
+    root.stdout.print("{b.total([1, 2, 3])} {c.name()}")
+}

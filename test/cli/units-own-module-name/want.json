@@ -1,0 +1,87 @@
+{
+ "kind": "steps",
+ "steps": [
+  {
+   "name": "own",
+   "run": [
+    "limen",
+    "build",
+    "own/main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache"
+   },
+   "exit": 0
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "mine\none\n"
+  },
+  {
+   "name": "std",
+   "run": [
+    "limen",
+    "build",
+    "std/main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache"
+   },
+   "exit": 0
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "two\n"
+  },
+  {
+   "name": "own --dev",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "own/main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache--dev"
+   },
+   "exit": 0
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "mine\none\n"
+  },
+  {
+   "name": "std --dev",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "std/main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache--dev"
+   },
+   "exit": 0
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "two\n"
+  }
+ ]
+}
