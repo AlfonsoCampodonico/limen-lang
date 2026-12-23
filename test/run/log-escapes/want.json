@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "log-escapes.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "{\"level\":\"info\",\"msg\":\"\",\"\":\"\"}\nWARN   =\"\"\n{\"level\":\"info\",\"msg\":\"\\\"\",\"\\\"\":\"\\\"\"}\nWARN  \" \"=\"\\\"\"\n{\"level\":\"info\",\"msg\":\"\\\\\",\"\\\\\":\"\\\\\"}\nWARN  \\ \\=\\\n{\"level\":\"info\",\"msg\":\"\\n\",\"\\n\":\"\\n\"}\nWARN  \\n \\n=\"\\n\"\n{\"level\":\"info\",\"msg\":\"\\r\",\"\\r\":\"\\r\"}\nWARN  \\r \\r=\"\\r\"\n{\"level\":\"info\",\"msg\":\"\\t\",\"\\t\":\"\\t\"}\nWARN  \\t \\t=\"\\t\"\n{\"level\":\"info\",\"msg\":\"\\u0001\\u001f\",\"\\u0001\\u001f\":\"\\u0001\\u001f\"}\nWARN  \\u0001\\u001f \\u0001\\u001f=\"\\u0001\\u001f\"\n{\"level\":\"info\",\"msg\":\"\\u007f\",\"\\u007f\":\"\\u007f\"}\nWARN  \\u007f \\u007f=\"\\u007f\"\n{\"level\":\"info\",\"msg\":\"é日🎉\",\"é日🎉\":\"é日🎉\"}\nWARN  é日🎉 é日🎉=é日🎉\n{\"level\":\"info\",\"msg\":\"a\\\"b\\\\c\",\"a\\\"b\\\\c\":\"a\\\"b\\\\c\"}\nWARN  a\"b\\c a\"b\\c=\"a\\\"b\\\\c\"\n{\"level\":\"info\",\"msg\":\"\\n\\nend\",\"\\n\\nend\":\"\\n\\nend\"}\nWARN  \\n\\nend \\n\\nend=\"\\n\\nend\"\n{\"level\":\"info\",\"msg\":\"start\\t\",\"start\\t\":\"start\\t\"}\nWARN  start\\t start\\t=\"start\\t\"\n{\"level\":\"info\",\"msg\":\"long enough text, then \\u0000 and more of it\",\"long enough text, then \\u0000 and more of it\":\"long enough text, then \\u0000 and more of it\"}\nWARN  long enough text, then \\u0000 and more of it long enough text, then \\u0000 and more of it=\"long enough text, then \\u0000 and more of it\"\n1970-01-01T00:00:00.000Z\n1970-01-01T00:00:00.999Z\n-000001-12-31T23:59:59.999Z\n0000-01-01T00:00:00.000Z\n9999-12-31T23:59:59.999Z\n+010000-01-01T00:00:00.000Z\n",
+  "stderr": "",
+  "exit": 0
+}

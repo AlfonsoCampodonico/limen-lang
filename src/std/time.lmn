@@ -234,7 +234,29 @@ pub fn format_at(ms: Int[ms], offset_minutes: Int[min], layout: Str) -> Str {
 
 // ISO 8601 in UTC with milliseconds: "2026-11-11T18:22:05.123Z".
 pub fn iso(ms: Int[ms]) -> Str {
-    format(ms, "%Y-%m-%dT%H:%M:%S.%LZ")
+    let p = parts(ms)
+    if p.year < 0 || p.year > 9999 {
+        return format(ms, "%Y-%m-%dT%H:%M:%S.%LZ")
+    }
+    let mut b = bytes_of(0, 24)
+    put_two(mut b, 0, p.year / 100, 45)
+    put_two(mut b, 2, p.year % 100, 45)
+    put_two(mut b, 5, p.month, 45)
+    put_two(mut b, 8, p.day, 84)
+    put_two(mut b, 11, p.hour, 58)
+    put_two(mut b, 14, p.minute, 58)
+    put_two(mut b, 17, p.second, 46)
+    put_two(mut b, 20, p.ms / 10, 45)
+    b[22] = 48 + p.ms % 10
+    b[23] = 90
+    b.to_str()
+}
+
+// `n` as two digits at `at`, and the byte `after` them.
+fn put_two(mut b: Bytes, at: Int, n: Int, after: Int) {
+    b[at] = 48 + n / 10
+    b[at + 1] = 48 + n % 10
+    b[at + 2] = after
 }
 
 // ISO 8601 at a fixed offset from UTC: "2026-11-11T19:22:05.123+01:00".
@@ -249,7 +271,7 @@ pub fn iso_date(ms: Int[ms]) -> Str {
 
 // ---------- parsing ----------
 
-fn num_at(bs: List[Int], at: Int, n: Int) -> Option[Int] {
+fn num_at(bs: Bytes, at: Int, n: Int) -> Option[Int] {
     if at + n > bs.len() {
         return None
     }
@@ -271,7 +293,7 @@ fn expect[T](what: Str, at: Int) -> Result[T, Str] {
 }
 
 // [+-]hh, [+-]hhmm or [+-]hh:mm from byte `i` to the end of `bs`, in minutes.
-fn read_offset(bs: List[Int], i: Int) -> Result[Int[min], Str] {
+fn read_offset(bs: Bytes, i: Int) -> Result[Int[min], Str] {
     let oh = num_at(bs, i + 1, 2) ?? { return expect("a two-digit offset hour", i + 1) }
     let mut j = i + 3
     if bs.get(j) == Some(58) {
@@ -296,7 +318,7 @@ fn read_offset(bs: List[Int], i: Int) -> Result[Int[min], Str] {
 // A UTC offset as RFC 3339 and ISO 8601 write it, in minutes: `Z`, "+02:00",
 // "-0330", "+02".
 pub fn parse_offset(s: Str) -> Result[Int[min], Str] {
-    let bs = s.trim().bytes()
+    let bs = s.trim().to_bytes()
     if bs.len() == 1 && (bs[0] == 90 || bs[0] == 122) {
         return Ok(0min)
     }
@@ -331,7 +353,7 @@ pub fn parse_iso_at(s: Str) -> Result[(Int[ms], Int[min]), Str] {
 // The fields of ISO 8601 text as milliseconds, as if they were UTC, and
 // the offset in minutes the text gives, if it gives one.
 fn read_iso(s: Str) -> Result[(Int[ms], Option[Int[min]]), Str] {
-    let bs = s.trim().bytes()
+    let bs = s.trim().to_bytes()
     let year = num_at(bs, 0, 4) ?? { return expect("a four-digit year", 0) }
     if bs.get(4) != Some(45) {
         return expect("`-`", 4)
