@@ -307,7 +307,8 @@ kubeconfig.
   worker at a time, with exponential backoff for `Retry` and a delay for
   `RequeueAfter`, as client-go's rate-limited queue and controller-runtime's
   `Reconcile` do. `examples/site_operator.lmn` syncs one site per call with
-  two workers, instead of a pass over every site for each change.
+  two workers, instead of a pass over every site for each change. A sync
+  that panics is reported on stderr and tried again, as one that fails is.
 
 ## 0.9: installing and sharing
 
@@ -828,10 +829,12 @@ of it breaks code, so it can land in a 1.x.
 - Secrets that stay out of logs. Done: `secret.Secret[T]` (SPEC.md section
   19) prints as `***` inside any value and cannot be put in a string by
   itself, so `reveal()` marks every place that sees one. `url.Url` keeps its
-  password in one, and `kube.Client` its token.
+  password in one, `kube.Client` its token, and `redis.connect` takes one.
 - Supervisors: tasks started again when they fail, as in Elixir. Done: the
   `supervisor` module (SPEC.md section 19), with Elixir's strategies,
   restart limits and order of stopping, checked against Elixir itself.
+  `examples/site_operator.lmn` runs its watchers, its worker and its lease
+  under them.
   Not yet: adding children while it runs (Elixir's `DynamicSupervisor`).
 - SIMD: vector types of fixed width (`Vec[Float32, 8]`), with the
   arithmetic on them compiled to the machine's vector instructions, as

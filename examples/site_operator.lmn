@@ -34,6 +34,10 @@
 // an error if it cannot renew it for 10 s, before the other could take
 // over, so Kubernetes starts it again as the follower.
 //
+// The watchers, the worker and the lease's renewal run under supervisors: one
+// that panics is started again (the lease's ends the program), and what
+// keeps failing ends the program, for Kubernetes to start afresh.
+//
 // (test/integration/kind.sh does that and checks the result.) Outside the
 // cluster, with KUBERNETES_SERVICE_HOST not set, it reads the kubeconfig's
 // current context, granted the kubeconfig's directory read-only and the
@@ -51,8 +55,10 @@
 //
 //   limen test examples/site_operator.lmn
 use json
+use http
 use k8s
 use kube
+use supervisor
 use time
 
 // ---------- the resource ----------
@@ -503,7 +509,10 @@ fn main(root: Root) -> Result[(), IoError] {
     // with POD_NAME set (from the downward API, in examples/k8s/operator.yaml)
     // it may run as several replicas, and only the one holding the lease acts
     match root.env.get("POD_NAME") {
-        None => operate(log, k, stop, clock),
+        None => operate(log, k, stop, clock).map_error(|e| {
+            log("stopped: {e.message()}")
+            Failed(e.message())
+        })?,
         Some(pod) => {
             let lease = kube.lease(k.namespace(), "site-operator", pod)
             match follow(log, k, lease, stop, clock) {
@@ -521,28 +530,45 @@ fn main(root: Root) -> Result[(), IoError] {
 
 // Watch and reconcile until `quit` closes: the watchers send the key of
 // each site a change is about, and `kube.work` hands them to two workers,
-// a key to one worker at a time, a burst of changes as one.
-fn operate(log: Log, k: kube.Client, quit: Chan[()], clock: Clock) {
+// a key to one worker at a time, a burst of changes as one. An Err when
+// one of them keeps failing.
+fn operate(log: Log, k: kube.Client, quit: Chan[()], clock: Clock) -> Result[(), supervisor.GaveUp] {
+    supervisor.run(clock, quit, crashes(log), supervisor.OneForOne, parts(log, k, clock))
+}
+
+// What `operate` keeps running: a watcher for each collection, and the
+// worker they send to. A request that fails is tried again by `watch` and
+// `kube.work`, which wait before they do and go on where they were; what
+// the supervisor starts again is one that panicked.
+fn parts(log: Log, k: kube.Client, clock: Clock) -> List[supervisor.Child] {
     let keys: Chan[Str] = channel(256)
     let seen: Shared[Seen] = shared(map())
-    // the watchers run until stopped, so their logs go out as they happen;
-    // each task has its own copy of the client
-    let _ = group g interleaved {
-        g.go(|| {
-            let _ = group w interleaved until quit.recv() {
-                for what in watched() {
-                    w.go(|| {
-                        let mut mine = k
-                        watch(log, mut mine, what, keys, clock)
-                    })
-                }
-            }
-        })
-        g.go(|| kube.work(clock, keys, quit, 2, |key, retries| {
+    // first, so it is stopped last. It is given less time to end than the
+    // lease has left when `keep_leading` gives it up.
+    let worker = supervisor.child("worker", supervisor.Always, |stop| {
+        kube.work(clock, keys, stop, 2, |key, retries| {
+            // each task has its own copy of the client
             let mut mine = k
             reconcile(log, mut mine, key, retries, seen)
-        }))
-    }
+        })
+        Ok(())
+    }, 4s)
+    [worker] + watched().map(|what| supervisor.child("watch {collection_name(what)}", supervisor.Always, |stop| {
+        // a watch waits for the next change, so it is cancelled. Its logs
+        // go out as they happen.
+        let _ = group g interleaved until stop.recv() {
+            g.go(|| {
+                let mut mine = k
+                watch(log, mut mine, what, keys, clock)
+            })
+        }
+        Ok(())
+    }))
+}
+
+// Logs what went wrong with a part, and not each start and stop.
+fn crashes(log: Log) -> fn(supervisor.Event) {
+    |e| if e.is_failure() { log(e.line()) }
 }
 
 // ---------- leading ----------
@@ -571,29 +597,28 @@ fn follow(log: Log, client: kube.Client, first: kube.Lease, stop: Chan[()], cloc
         return Ok(())
     }
     log("leading, as {lease.identity()} (the lease has changed hands {lease.transitions()} times)")
-    // closes when stopped or when the lease is lost: the work stops then
-    let quit: Chan[()] = channel(0)
-    let ends = group g interleaved {
-        g.go(|| {
-            let mut mine = k
-            let mut held = lease
-            let lost = keep_leading(log, mut mine, mut held, stop, clock)
-            quit.close()
-            (lost, held)
-        })
-        g.go(|| operate(log, k, quit, clock))
-    }
-    let (lost, held) = ends[0]
-    match lost {
-        Some(why) => Err(why),
-        None => {
-            let mut held = held
-            match k.step_down(mut held, clock.now_ms()) {
-                Ok(()) => log("gave up the lease"),
-                Err(e) => log("could not give up the lease: {e.message()}"),
-            }
-            Ok(())
-        },
+    // The lease comes first, so it is given up last, once the work has
+    // stopped. Losing it, or a panic while renewing it, stops the work: this
+    // replica may not start leading again by itself (no restarts).
+    let renewal = supervisor.child("lease", supervisor.Always, |stop| {
+        let mut mine = k
+        let mut held = lease
+        if let Some(why) = keep_leading(log, mut mine, mut held, stop, clock) {
+            return Err(Failed(why))
+        }
+        match mine.step_down(mut held, clock.now_ms()) {
+            Ok(()) => log("gave up the lease"),
+            Err(e) => log("could not give up the lease: {e.message()}"),
+        }
+        Ok(())
+    })
+    let sites = supervisor.nested("sites", clock, supervisor.OneForOne, parts(log, k, clock))
+    match supervisor.run(clock, stop, crashes(log), supervisor.OneForAll, [renewal, sites], max_restarts: 0) {
+        Ok(()) => Ok(()),
+        Err(e) => Err(match e.last.what {
+            supervisor.Failed(why) => why,
+            _ => e.last.line(),
+        }),
     }
 }
 
@@ -646,7 +671,7 @@ fn keep_leading(log: Log, mut k: kube.Client, mut lease: kube.Lease, stop: Chan[
 }
 
 // ---------- tests ----------
-// The manifests and the decisions, with no cluster.
+// The manifests, the decisions and the loop, with no cluster.
 
 fn site(name: Str, html: Str, replicas: Int) -> Site {
     Site {
@@ -785,4 +810,135 @@ test "an error status is an error" for (r, said) in [
     (Err(Failed("connection refused")), Err("GET /x: connection refused")),
 ] {
     assert_eq(call("GET", "/x", r).map(|a| a.0), said)
+}
+
+// ---------- tests of the loop ----------
+// An API server on a network in memory, with one site. Time is virtual, so
+// waiting 10 s for a lease takes none.
+
+// Answer until `stop` closes, noting each request that changes something.
+// A watch ends after a minute with no event, as the API server's do.
+fn fake_api(l: Listener, clock: Clock, stop: Chan[()], changes: Shared[List[Str]], lease: Shared[json.Value]) {
+    let _ = http.server(clock).serve_until(l, stop, |r| {
+        let path = r.path.split("?")[0]
+        if r.method != "GET" {
+            let _ = changes.update(|all| all + ["{r.method} {path}"])
+        }
+        let sent = json.parse(r.body) ?? json.Null
+        let one = |v: json.Value| http.json(200, json.stringify(v))
+        if path.contains("/leases") {
+            if r.method != "GET" {
+                lease.set(sent)
+            }
+            return if lease.get() == json.Null { http.json(404, `{"kind":"Status","code":404}`) } else { one(lease.get()) }
+        }
+        if r.method != "GET" {
+            return one(sent)
+        }
+        let hello = obj([
+            ("metadata", obj([("name", str("hello")), ("namespace", str("web")), ("uid", str("u-7"))])),
+            ("spec", obj([("html", str("<h1>hi</h1>"))])),
+        ])
+        if r.path.contains("watch=") {
+            clock.sleep(1min)
+            http.text(200, "")
+        } else if path.ends_with("/hello") {
+            one(hello)
+        } else {
+            let items = if path.ends_with("/staticsites") { [hello] } else { [] }
+            one(obj([("metadata", obj([("resourceVersion", str("1"))])), ("items", json.Arr(items))]))
+        }
+    })
+}
+
+// Wait until `changes` has `n` requests or more.
+fn wait_for(clock: Clock, changes: Shared[List[Str]], n: Int) {
+    while changes.get().len() < n {
+        clock.sleep(100ms)
+    }
+}
+
+test "a site gets its objects and its status" (net: virtual Net, listen: virtual Listen, clock: virtual Clock) {
+    let l = listen.on("api:80") ?? panic("cannot listen")
+    let changes: Shared[List[Str]] = shared([])
+    let stop: Chan[()] = channel(0)
+    let closed: Chan[()] = channel(0)
+    let _ = group g {
+        g.go(|| fake_api(l, clock, closed, changes, shared(json.Null)))
+        g.go(|| {
+            assert(operate(|_| (), kube.proxy(net, "http://api"), stop, clock).is_ok())
+            closed.close()
+        })
+        wait_for(clock, changes, 4)
+        stop.close()
+    }
+    assert_eq(changes.get(), [
+        "PATCH /api/v1/namespaces/web/configmaps/hello-html",
+        "PATCH /apis/apps/v1/namespaces/web/deployments/hello",
+        "PATCH /api/v1/namespaces/web/services/hello",
+        "PATCH /apis/limen.dev/v1/namespaces/web/staticsites/hello/status",
+    ])
+}
+
+// `log` writes a line for the site while it is synced: here that panics.
+test "a panic in a sync stops neither the operator nor the site" (net: virtual Net, listen: virtual Listen, clock: virtual Clock) {
+    let l = listen.on("api:80") ?? panic("cannot listen")
+    let changes: Shared[List[Str]] = shared([])
+    let panics = atomic(0)
+    let stop: Chan[()] = channel(0)
+    let closed: Chan[()] = channel(0)
+    let _ = group g {
+        g.go(|| fake_api(l, clock, closed, changes, shared(json.Null)))
+        g.go(|| {
+            let log = |line: Str| if line.contains("ConfigMap") && panics.add(1) <= 3 { panic("cannot write") }
+            assert(operate(log, kube.proxy(net, "http://api"), stop, clock).is_ok())
+            closed.close()
+        })
+        // three that stop after the ConfigMap, and a whole one
+        wait_for(clock, changes, 7)
+        stop.close()
+    }
+    assert_eq(changes.get().last(), Some("PATCH /apis/limen.dev/v1/namespaces/web/staticsites/hello/status"))
+}
+
+test "the leader stops before another can lead" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, faults: Faults) {
+    let l = listen.on("api:80") ?? panic("cannot listen")
+    let changes: Shared[List[Str]] = shared([])
+    let closed: Chan[()] = channel(0)
+    let cut: Shared[Int[ms]] = shared(0ms)
+    let k = kube.proxy(net, "http://api")
+    let _ = group g {
+        g.go(|| fake_api(l, clock, closed, changes, shared(json.Null)))
+        g.go(|| {
+            let ended = follow(|_| (), k, kube.lease("web", "site-operator", "a"), channel(0), clock)
+            assert_eq(ended, Err("could not renew the lease for 10 s"))
+            // the lease lasts 15 s, and was last renewed 2 s before the cut at most
+            assert(clock.now_ms() - cut.get() < 13s)
+            closed.close()
+        })
+        // the lease, and the site's four
+        wait_for(clock, changes, 5)
+        cut.set(clock.now_ms())
+        faults.refuse("api:80")
+    }
+}
+
+test "a leader told to stop gives up the lease" (net: virtual Net, listen: virtual Listen, clock: virtual Clock) {
+    let l = listen.on("api:80") ?? panic("cannot listen")
+    let changes: Shared[List[Str]] = shared([])
+    let lease: Shared[json.Value] = shared(json.Null)
+    let stop: Chan[()] = channel(0)
+    let closed: Chan[()] = channel(0)
+    let _ = group g {
+        g.go(|| fake_api(l, clock, closed, changes, lease))
+        g.go(|| {
+            let done = follow(|_| (), kube.proxy(net, "http://api"), kube.lease("web", "site-operator", "a"), stop, clock)
+            assert_eq(done, Ok(()))
+            closed.close()
+        })
+        wait_for(clock, changes, 5)
+        assert_eq(str_at(lease.get(), ["spec", "holderIdentity"]), Some("a"))
+        stop.close()
+    }
+    assert_eq(str_at(lease.get(), ["spec", "holderIdentity"]) ?? "", "")
 }

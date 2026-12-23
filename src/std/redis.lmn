@@ -18,6 +18,7 @@
 // A `Client` is one connection, used by one task at a time: a command is a
 // request and its reply. For a server, `redis.pool` opens a few and
 // `redis.using(pool, |c| ...)` lends one to each request.
+use secret
 
 // One connection.
 pub struct Client {
@@ -49,8 +50,9 @@ pub enum Reply {
 
 // Connect to `address` (`host:port`, `redis://host:port`, or
 // `rediss://host:port` for TLS; the port defaults to 6379), and log in when
-// `password` is given (`AUTH`; with `user` too for an ACL user).
-pub fn connect(net: Net, address: Str, password: Str = "", user: Str = "") -> Result[Client, IoError] {
+// `password` is given (`AUTH`; with `user` too for an ACL user), such as
+// `root.env.get("REDIS_PASSWORD").map(secret.hide)`.
+pub fn connect(net: Net, address: Str, password: Option[secret.Secret[Str]] = None, user: Str = "") -> Result[Client, IoError] {
     let tls = address.starts_with("rediss://")
     let rest = if tls { address.slice(9, address.len()) } else if address.starts_with("redis://") { address.slice(8, address.len()) } else { address }
     let hostport = if rest.ends_with("/") { rest.slice(0, rest.len() - 1) } else { rest }
@@ -58,8 +60,8 @@ pub fn connect(net: Net, address: Str, password: Str = "", user: Str = "") -> Re
     let conn = if tls { net.connect_tls(target)? } else { net.connect(target)? }
     let waiting = atomic(0)
     let c = Client { conn, waits: |n| waiting.swap(n), again: || connect(net, address, password, user) }
-    if password != "" {
-        let words = if user == "" { ["AUTH", password] } else { ["AUTH", user, password] }
+    if let Some(p) = password && p.reveal() != "" {
+        let words = if user == "" { ["AUTH", p.reveal()] } else { ["AUTH", user, p.reveal()] }
         match c.run(words) {
             Ok(_) => {},
             Err(e) => {
@@ -248,7 +250,7 @@ fn line_end(b: Bytes, at: Int) -> Option[Int] {
 pub type PoolSize = Int where 1..
 
 // `size` connections, each lent to one task at a time by `using`.
-pub fn pool(net: Net, address: Str, size: PoolSize, password: Str = "", user: Str = "") -> Result[Chan[Client], IoError] {
+pub fn pool(net: Net, address: Str, size: PoolSize, password: Option[secret.Secret[Str]] = None, user: Str = "") -> Result[Chan[Client], IoError] {
     let c: Chan[Client] = channel(size)
     for _ in 0..<size {
         c.send(connect(net, address, password, user)?)
