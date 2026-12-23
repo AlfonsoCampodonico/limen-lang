@@ -298,7 +298,7 @@ pub fn ui_flags(self: Builder) -> Result[List[Str], Str] {
     let (text, ext, cflags, libs) = if self.tests {
         (no_ui(), ".c", [], [])
     } else if mac {
-        (self.ui_mac, ".m", ["-fobjc-arc"], ["-framework", "AppKit", "-framework", "UniformTypeIdentifiers"])
+        (self.ui_mac, ".m", ["-fobjc-arc"], ["-framework", "AppKit", "-framework", "QuartzCore", "-framework", "UniformTypeIdentifiers"])
     } else {
         match (ask("--cflags"), ask("--libs")) {
             (Some(cflags), Some(libs)) => (self.ui_gtk, ".c", cflags, libs),

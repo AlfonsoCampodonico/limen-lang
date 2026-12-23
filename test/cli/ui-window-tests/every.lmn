@@ -72,6 +72,7 @@ fn board(a: App) -> ui.Board {
             ui.Within(10.0, 0.0, 10.0, 10.0, [ui.Box(0.0, 0.0, 99.0, 99.0, ui.Sheer(ui.Teal, 0.2))]),
         ]),
         ui.Box(60.0, 0.0, 20.0, 20.0, ui.Paper),
+        ui.Placed(80.0, 0.0, ui.picture(20.0, 20.0, [ui.Box(-5.0, 0.0, 99.0, 10.0, ui.Red), ui.Lettered(2.0, 10.0, "in it", 13.0, false, false, ui.Beside, ui.Plain)])),
     ]
     let e = { ui.edit(0.0, 0.0, 50.0, 20.0, "in the field", 0, 2) with takes: ["Enter"], bold: true }
     { ui.board(shapes) with edit: if a.on { Some(e) } else { None } }

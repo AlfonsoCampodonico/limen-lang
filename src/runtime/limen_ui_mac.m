@@ -6,6 +6,7 @@
 // others. What they call here, the events they get back and the operations
 // on widgets are those of limen_ui_gtk.c, which describes them.
 #import <AppKit/AppKit.h>
+#import <QuartzCore/QuartzCore.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -58,6 +59,7 @@ static NSImage *ui_icon(NSString *names, NSString *text) {
 // place, which is beside the page in a split view when there is one.
 @interface LimenWin : NSObject <NSToolbarDelegate, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate>
 @property int ident;
+@property BOOL shown;
 @property NSWindow *window;
 @property NSView *page;
 @property NSArray<NSString *> *menus, *tools, *places;
@@ -218,22 +220,61 @@ static NSColor *sketch_color(const UiMark *m) {
   c = [c colorUsingColorSpace:NSColorSpace.sRGBColorSpace] ?: c;
   return [c colorWithAlphaComponent:c.alphaComponent * MAX(m->much, 0)];
 }
-// The system's font so large, bold (1), italic (2) or both.
-static NSFont *sketch_font(double size, int face) {
-  static NSCache<NSString *, NSFont *> *had;
-  if (!had) had = [[NSCache alloc] init];
-  NSString *key = [NSString stringWithFormat:@"%d %g", face, size];
-  NSFont *f = [had objectForKey:key];
-  if (f) return f;
-  f = face & 1 ? [NSFont boldSystemFontOfSize:size] : [NSFont systemFontOfSize:size];
+// The system's font so large, bold (1), italic (2) or both, and how tall a
+// line of it is.
+typedef struct { double size; int face; CGFloat tall; __unsafe_unretained NSFont *font; } UiFace;
+static const UiFace *sketch_face(double size, int face) {
+  static UiFace had[64];
+  static NSFont *kept[64];
+  static unsigned next;
+  for (int i = 0; i < 64 && had[i].font; i++) if (had[i].size == size && had[i].face == face) return &had[i];
+  NSFont *f = face & 1 ? [NSFont boldSystemFontOfSize:size] : [NSFont systemFontOfSize:size];
   if (face & 2) f = [NSFont fontWithDescriptor:[f.fontDescriptor fontDescriptorWithSymbolicTraits:f.fontDescriptor.symbolicTraits | NSFontDescriptorTraitItalic] size:size] ?: f;
-  [had setObject:f forKey:key];
-  return f;
+  unsigned at = next++ % 64;
+  kept[at] = f;
+  had[at] = (UiFace){ size, face, [@"x" sizeWithAttributes:@{ NSFontAttributeName: f }].height, f };
+  return &had[at];
+}
+static NSFont *sketch_font(double size, int face) { return sketch_face(size, face)->font; }
+// Words laid out once: a drawing that comes again, as when a table scrolls,
+// has most of its words again. Their colour is the one that is set then. Each
+// has one place it can be in, and what was there goes; on the first thread
+// only, as all drawing is.
+typedef struct { char *text; double size; int face; CTLineRef line; CGFloat wide, tall, up; } UiWords;
+static const UiWords *sketch_words(const UiMark *m) {
+  static UiWords had[2048];
+  uint64_t h = 14695981039346656037u ^ (uint64_t)m->face ^ (uint64_t)(m->w * 64) << 2;
+  for (const char *c = m->text; *c; c++) h = (h ^ (unsigned char)*c) * 1099511628211u;
+  UiWords *s = &had[(h ^ h >> 32) % 2048];
+  if (s->text && s->size == m->w && s->face == m->face && !strcmp(s->text, m->text)) return s;
+  const UiFace *f = sketch_face(m->w, m->face);
+  NSAttributedString *a = [[NSAttributedString alloc] initWithString:ui_string(m->text, strlen(m->text)) attributes:@{ NSFontAttributeName: f->font, (__bridge NSString *)kCTForegroundColorFromContextAttributeName: @YES }];
+  CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)a);
+  // what is not in the system's font may be taller than it
+  BOOL own = YES;
+  for (const char *c = m->text; *c && own; c++) own = (unsigned char)*c < 128;
+  NSSize z = own ? NSMakeSize(CTLineGetTypographicBounds(line, NULL, NULL, NULL), f->tall) : a.size;
+  free(s->text);
+  if (s->line) CFRelease(s->line);
+  *s = (UiWords){ strdup(m->text), m->w, m->face, line, z.width, z.height, f->font.ascender };
+  if (!s->text) abort();
+  return s;
 }
 static void sketch_marks(const UiSketch *k) {
   int deep = 0;
+  const UiMark *set = NULL;   // whose colour is the one that is set
+  NSColor *c = nil;
   for (int i = 0; i < k->n; i++) {
-    const UiMark *m = &k->marks[i];
+    UiMark *m = &k->marks[i];
+    if (m->kind == '(' || m->kind == ')' || m->kind == 'p') set = NULL;
+    if (m->kind == 'p') {
+      [NSGraphicsContext saveGraphicsState];
+      NSRectClip(CGRectStandardize(NSMakeRect(m->x, m->y, m->w, m->h)));
+      CGContextTranslateCTM(NSGraphicsContext.currentContext.CGContext, m->x, m->y);
+      sketch_marks(ui_sketch_inner(m));
+      [NSGraphicsContext restoreGraphicsState];
+      continue;
+    }
     if (m->kind == '(') {
       [NSGraphicsContext saveGraphicsState];
       NSRectClip(CGRectStandardize(NSMakeRect(m->x, m->y, m->w, m->h)));
@@ -244,8 +285,23 @@ static void sketch_marks(const UiSketch *k) {
       if (deep) { [NSGraphicsContext restoreGraphicsState]; deep--; }
       continue;
     }
-    NSColor *c = sketch_color(m);
-    [c set];
+    if (!set || set->color != m->color || set->much != m->much) {
+      c = sketch_color(m);
+      [c set];
+      set = m;
+    }
+    if (m->kind == 'b') {   // most of a table, and no path is needed
+      NSRectFillUsingOperation(CGRectStandardize(NSMakeRect(m->x, m->y, m->w, m->h)), NSCompositingOperationSourceOver);
+      continue;
+    }
+    if (m->kind == 'w' && m->w > 0 && !strpbrk(m->text, "\n\r\t")) {
+      const UiWords *s = sketch_words(m);
+      CGContextRef g = NSGraphicsContext.currentContext.CGContext;
+      CGContextSetTextMatrix(g, CGAffineTransformMakeScale(1, -1));
+      CGContextSetTextPosition(g, m->x - s->wide * m->side / 2, m->y - s->tall / 2 + s->up);
+      CTLineDraw(s->line, g);
+      continue;
+    }
     NSBezierPath *p = [NSBezierPath bezierPath];
     p.lineCapStyle = NSLineCapStyleRound;
     p.lineJoinStyle = NSLineJoinStyleRound;
@@ -257,10 +313,6 @@ static void sketch_marks(const UiSketch *k) {
         [p moveToPoint:NSMakePoint(m->at[0], m->at[1])];
         for (int j = 1; j < m->n; j++) [p lineToPoint:NSMakePoint(m->at[j * 2], m->at[j * 2 + 1])];
         if (m->kind == 'f') [p fill]; else if (m->size > 0) [p stroke];
-        break;
-      case 'b':
-        [p appendBezierPathWithRect:CGRectStandardize(NSMakeRect(m->x, m->y, m->w, m->h))];
-        [p fill];
         break;
       case 'd': case 'o':
         [p appendBezierPathWithOvalInRect:NSMakeRect(m->x - r, m->y - r, r * 2, r * 2)];
@@ -430,11 +482,222 @@ static NSString *ui_key(NSEvent *e) {
 - (void)mouseDown:(NSEvent *)e {}   // not the canvas's
 @end
 
+// ---------- a canvas with pictures in it
+
+// Each thing such a drawing has at its top is a layer of its own: a box is
+// one with a ground, and the rest are drawn once, into an image, for as long
+// as they stay the same but for their place. Moving a layer is the window
+// server's work, so a table that scrolls costs next to nothing here.
+typedef struct {
+  char *key;                        // what it draws, from its own corner
+  size_t len;
+  CGFloat wide, tall;               // of the image, in points
+  __unsafe_unretained CALayer *layer;
+  BOOL used;
+} UiPiece;
+@interface LimenGround : NSView {
+@public
+  UiPiece *pieces;
+  int count;
+}
+@property NSMutableArray<CALayer *> *plain;   // those of the boxes
+@property NSMutableArray<CALayer *> *made;    // those of the pieces, until they are in the layer
+@property CGFloat scale;
+- (void)show:(UiSketch *)k;
+- (void)forget;
+@end
+
+static BOOL sketch_pictures(const UiSketch *k) {
+  for (int i = 0; k && i < k->n; i++) if (k->marks[i].kind == 'p') return YES;
+  return NO;
+}
+// Where a mark can draw, or more.
+static NSRect sketch_bounds(const UiMark *m) {
+  double x0 = m->x, y0 = m->y, x1 = m->x, y1 = m->y, more = 1;
+  switch (m->kind) {
+    case 'b': case 'p': return CGRectStandardize(NSMakeRect(m->x, m->y, m->w, m->h));
+    case 'd': case 'o': more += MAX(m->w, 0) + m->size; break;
+    case 's': case 'f':
+      for (int i = 0; i < m->n; i++) {
+        double x = m->at[i * 2], y = m->at[i * 2 + 1];
+        if (!i) { x0 = x1 = x; y0 = y1 = y; }
+        x0 = MIN(x0, x); x1 = MAX(x1, x); y0 = MIN(y0, y); y1 = MAX(y1, y);
+      }
+      more += m->size;
+      break;
+    case 'w': {
+      if (m->w <= 0) return NSZeroRect;
+      NSSize z;
+      if (strpbrk(m->text, "\n\r\t")) z = [ui_string(m->text, strlen(m->text)) sizeWithAttributes:@{ NSFontAttributeName: sketch_font(m->w, m->face) }];
+      else { const UiWords *s = sketch_words(m); z = NSMakeSize(s->wide, s->tall); }
+      x0 = m->x - z.width * m->side / 2;
+      x1 = x0 + z.width;
+      y0 = m->y - z.height / 2;
+      y1 = y0 + z.height;
+      more += m->w / 2;   // a slanted letter, or an accent, goes past its line
+    }
+  }
+  return NSMakeRect(x0 - more, y0 - more, x1 - x0 + more * 2, y1 - y0 + more * 2);
+}
+// The mark from a corner at (x, y): its numbers and its text. The caller frees it.
+static char *sketch_key(const UiMark *m, double x, double y, size_t *len) {
+  size_t points = m->at ? sizeof(double) * 2 * (size_t)m->n : 0, text = m->text ? (size_t)m->n : 0;
+  double own[] = { m->kind, m->kind == 'p' ? 0 : m->x - x, m->kind == 'p' ? 0 : m->y - y, m->w, m->h, m->size, m->much, m->side, m->face, m->color, m->n };
+  char *key = malloc(sizeof own + points + text + 1);
+  if (!key) abort();
+  memcpy(key, own, sizeof own);
+  for (int i = 0; m->at && i < m->n; i++) {
+    double p[2] = { m->at[i * 2] - x, m->at[i * 2 + 1] - y };
+    memcpy(key + sizeof own + sizeof p * (size_t)i, p, sizeof p);
+  }
+  if (text) memcpy(key + sizeof own + points, m->text, text);
+  *len = sizeof own + points + text;
+  return key;
+}
+
+@implementation LimenGround
+- (instancetype)init {
+  if (!(self = [super initWithFrame:NSZeroRect])) return nil;
+  self.plain = [NSMutableArray array];
+  self.made = [NSMutableArray array];
+  CALayer *l = [CALayer layer];
+  l.geometryFlipped = YES;
+  l.masksToBounds = YES;
+  self.layer = l;   // before wantsLayer: what is in it is ours
+  self.wantsLayer = YES;
+  self.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+  return self;
+}
+- (void)dealloc { for (int i = 0; i < count; i++) free(pieces[i].key); free(pieces); }
+- (BOOL)isFlipped { return YES; }
+- (NSView *)hitTest:(NSPoint)p { return nil; }
+- (BOOL)isAccessibilityElement { return NO; }
+- (void)forget {
+  for (int i = 0; i < count; i++) free(pieces[i].key);
+  count = 0;
+}
+- (CGImageRef)draw:(UiMark *)m from:(NSPoint)at wide:(size_t)w tall:(size_t)h CF_RETURNS_RETAINED {
+  CGColorSpaceRef space = self.window.colorSpace.CGColorSpace ?: NSColorSpace.sRGBColorSpace.CGColorSpace;
+  CGContextRef g = CGBitmapContextCreate(NULL, w, h, 8, 0, space, (CGBitmapInfo)kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Host);
+  if (!g) return NULL;
+  CGContextTranslateCTM(g, 0, h);
+  CGContextScaleCTM(g, self.scale, -self.scale);
+  CGContextTranslateCTM(g, -at.x, -at.y);
+  [NSGraphicsContext saveGraphicsState];
+  NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:g flipped:YES];
+  UiSketch one = { 0, 0, 1, m };
+  sketch_marks(&one);
+  [NSGraphicsContext restoreGraphicsState];
+  CGImageRef image = CGBitmapContextCreateImage(g);
+  CGContextRelease(g);
+  return image;
+}
+- (CALayer *)layerFor:(UiMark *)m in:(NSRect)all seen:(NSRect)seen {
+  size_t len;
+  char *key = sketch_key(m, NSMinX(all), NSMinY(all), &len);
+  UiPiece *p = NULL;
+  for (int i = 0; i < count && !p; i++) if (!pieces[i].used && pieces[i].len == len && !memcmp(pieces[i].key, key, len)) p = &pieces[i];
+  if (p) free(key);
+  else {
+    CGImageRef image = [self draw:m from:all.origin wide:(size_t)lround(NSWidth(all) * self.scale) tall:(size_t)lround(NSHeight(all) * self.scale)];
+    if (!image) { free(key); return nil; }
+    CALayer *l = [CALayer layer];
+    l.contentsScale = self.scale;
+    l.contents = (__bridge id)image;
+    CGImageRelease(image);
+    [self.made addObject:l];   // which keeps it
+    pieces = realloc(pieces, sizeof *pieces * (size_t)(count + 1));
+    if (!pieces) abort();
+    p = &pieces[count++];
+    *p = (UiPiece){ key, len, NSWidth(all), NSHeight(all), l, NO };
+  }
+  p->used = YES;
+  // only the part that is seen
+  p->layer.contentsRect = CGRectMake((NSMinX(seen) - NSMinX(all)) / p->wide, (NSMinY(seen) - NSMinY(all)) / p->tall, NSWidth(seen) / p->wide, NSHeight(seen) / p->tall);
+  p->layer.frame = seen;
+  return p->layer;
+}
+- (void)show:(UiSketch *)k {
+  if (!self.window || !k) return;
+  CGFloat scale = self.window.backingScaleFactor;
+  if (scale != self.scale) { [self forget]; self.scale = scale; }
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+  for (int i = 0; i < count; i++) pieces[i].used = NO;
+  NSUInteger boxes = 0;
+  NSMutableArray<CALayer *> *order = [NSMutableArray array];   // from the bottom
+  NSRect clips[32], clip = self.bounds;
+  int deep = 0;
+  for (int i = 0; i < k->n; i++) {
+    UiMark *m = &k->marks[i];
+    if (m->kind == '(') {
+      if (deep < 32) clips[deep] = clip;
+      deep++;
+      clip = NSIntersectionRect(clip, CGRectStandardize(NSMakeRect(m->x, m->y, m->w, m->h)));
+      continue;
+    }
+    if (m->kind == ')') {
+      if (deep && --deep < 32) clip = clips[deep];
+      continue;
+    }
+    NSRect all = sketch_bounds(m);
+    CALayer *l;
+    if (m->kind == 'b') {
+      all = NSIntersectionRect(all, clip);
+      if (NSIsEmptyRect(all)) continue;
+      if (boxes == self.plain.count) {
+        l = [CALayer layer];
+        l.contentsScale = scale;
+        [self.plain addObject:l];
+      }
+      l = self.plain[boxes++];
+      l.backgroundColor = sketch_color(m).CGColor;
+      l.frame = all;
+    } else {
+      // on whole pixels, so that its image is shown as it was drawn
+      double x0, y0, x1, y1;
+      if (m->kind == 'p') {
+        x0 = round(NSMinX(all) * scale) / scale;
+        y0 = round(NSMinY(all) * scale) / scale;
+        x1 = x0 + ceil(NSWidth(all) * scale) / scale;
+        y1 = y0 + ceil(NSHeight(all) * scale) / scale;
+      } else {
+        x0 = floor(NSMinX(all) * scale) / scale;
+        y0 = floor(NSMinY(all) * scale) / scale;
+        x1 = ceil(NSMaxX(all) * scale) / scale;
+        y1 = ceil(NSMaxY(all) * scale) / scale;
+      }
+      all = NSMakeRect(x0, y0, x1 - x0, y1 - y0);
+      NSRect seen = NSIntersectionRect(all, clip);
+      if (NSIsEmptyRect(seen)) continue;
+      UiMark at = *m;
+      if (m->kind == 'p') { at.x = x0; at.y = y0; }
+      l = [self layerFor:&at in:all seen:seen];
+      m->inner = at.inner;   // read there, perhaps, and freed with the drawing
+      if (!l) continue;
+    }
+    [order addObject:l];
+  }
+  // not zPosition, which only the window server heeds
+  if (![order isEqualToArray:self.layer.sublayers ?: @[]]) self.layer.sublayers = order;
+  [self.made removeAllObjects];
+  while (self.plain.count > boxes) [self.plain removeLastObject];
+  int kept = 0;
+  for (int i = 0; i < count; i++) {
+    if (pieces[i].used) pieces[kept++] = pieces[i];
+    else free(pieces[i].key);
+  }
+  count = kept;
+  [CATransaction commit];
+}
+@end
+
 @interface LimenCanvas : NSView <NSTextInputClient> {
 @public
   UiBoard board;
 }
 @property UiSketch *sketch;
+@property LimenGround *ground;        // what shows a drawing with pictures in it
 @property BOOL off, seen;             // seen: it has had the keyboard once
 @property (weak) LimenUi *of;
 @property LimenPaper *paper;          // the field and its ground, while there
@@ -449,6 +712,7 @@ static NSString *ui_key(NSEvent *e) {
 @property NSTimer *held;              // while the button is down
 @property NSTimeInterval moved;
 - (void)focus;
+- (void)shown;
 - (void)pressed:(NSString *)key with:(NSEvent *)e;
 @end
 
@@ -496,16 +760,39 @@ static NSString *ui_key(NSEvent *e) {
 }
 - (BOOL)isFlipped { return YES; }
 - (BOOL)isAccessibilityElement { return YES; }
-- (void)recolour:(NSNotification *)n { self.needsDisplay = YES; }
-- (void)viewDidChangeEffectiveAppearance { [super viewDidChangeEffectiveAppearance]; self.needsDisplay = self.paper.needsDisplay = YES; }
+- (void)recolour:(NSNotification *)n { [self again]; }
+- (void)viewDidChangeEffectiveAppearance { [super viewDidChangeEffectiveAppearance]; [self again]; self.paper.needsDisplay = YES; }
+- (void)viewDidChangeBackingProperties { [super viewDidChangeBackingProperties]; [self again]; }
+// Every colour or pixel may be another now.
+- (void)again { [self.ground forget]; [self shown]; }
+// The drawing is another, or is to be shown again.
+- (void)shown {
+  if (!sketch_pictures(self.sketch)) {
+    [self.ground removeFromSuperview];
+    self.ground = nil;
+    self.needsDisplay = YES;
+    return;
+  }
+  if (!self.ground) {
+    self.ground = [[LimenGround alloc] init];
+    self.ground.frame = self.bounds;
+    [self addSubview:self.ground positioned:NSWindowBelow relativeTo:nil];
+    self.needsDisplay = YES;   // nothing of its own any more
+  }
+  // the colours are those of the style the window has
+  [self.effectiveAppearance performAsCurrentDrawingAppearance:^{ [self.ground show:self.sketch]; }];
+}
+- (BOOL)wantsUpdateLayer { return self.ground != nil; }
+- (void)updateLayer { self.layer.contents = nil; }
 - (void)setFrameSize:(NSSize)z {
   [super setFrameSize:z];
-  self.needsDisplay = YES;
+  [self shown];
   ui_board_size(&board, z.width, z.height);
 }
 - (void)viewDidMoveToWindow {
   [super viewDidMoveToWindow];
   if (!self.window) { [self.held invalidate]; self.held = nil; }
+  else [self shown];
 }
 - (void)drawRect:(NSRect)dirty {
   if (!self.sketch) return;
@@ -1173,7 +1460,18 @@ static void ui_usable(LimenUi *u) {
 // ---------- the program's menus ----------
 
 static NSMutableArray<NSMenuItem *> *ui_added;   // to the menus every program has
-static NSMutableSet<NSString *> *ui_taken;       // what those do to a text whose keys the program's have
+// Edit's own Copy goes while the program has one with its key: that one is
+// the text's too (chosen:). It gives up the key as well, and first, since
+// AppKit takes the key of a line that comes when another has it, hidden or not.
+static NSMutableArray<NSArray *> *ui_yielded;   // each of those lines, and its key
+static void ui_yield(SEL does) {
+  for (NSMenuItem *top in NSApp.mainMenu.itemArray) for (NSMenuItem *it in top.submenu.itemArray)
+    if (it.target != ui_target && it.action == does && it.keyEquivalent.length) {
+      [ui_yielded addObject:@[it, it.keyEquivalent]];
+      it.hidden = YES;
+      it.keyEquivalent = @"";
+    }
+}
 // `ours` is for a menu that is not one every program has; what is chosen
 // does `act`.
 static void ui_menu(NSMenu *m, NSArray<NSString *> *f, NSUInteger *i, BOOL ours, SEL act) {
@@ -1209,7 +1507,7 @@ static void ui_menu(NSMenu *m, NSArray<NSString *> *f, NSUInteger *i, BOOL ours,
         it.keyEquivalent = keys;
         it.keyEquivalentModifierMask = with;
         SEL does = act == @selector(chosen:) ? ui_text_does(keys, with) : NULL;
-        if (does) [ui_taken addObject:NSStringFromSelector(does)];
+        if (does) ui_yield(does);
       }
     }
     [m addItem:it];
@@ -1222,7 +1520,12 @@ static void ui_menus(NSArray<NSString *> *f) {
   NSMenu *bar = NSApp.mainMenu;
   for (NSMenuItem *it in ui_added) [it.menu removeItem:it];
   ui_added = [NSMutableArray array];
-  ui_taken = [NSMutableSet set];
+  for (NSArray *had in ui_yielded) {
+    NSMenuItem *it = had[0];
+    it.hidden = NO;
+    it.keyEquivalent = had[1];
+  }
+  ui_yielded = [NSMutableArray array];
   for (NSUInteger i = 0; i * 4 + 4 < f.count; i++) {
     NSString *title = f[i * 4 + 2];
     i++;
@@ -1243,11 +1546,6 @@ static void ui_menus(NSArray<NSString *> *f) {
     [bar insertItem:it atIndex:[title isEqual:@"File"] ? 1 : bar.numberOfItems - 1];
     [ui_added addObject:it];
   }
-  // Edit's own Copy goes while the program has one with its key: that one is
-  // the text's too (chosen:), and a line that is hidden has no key
-  for (NSMenuItem *top in bar.itemArray) for (NSMenuItem *it in top.submenu.itemArray)
-    if (it.target != ui_target && it.action && [@[@"undo:", @"redo:", @"cut:", @"copy:", @"paste:", @"selectAll:"] containsObject:NSStringFromSelector(it.action)])
-      it.hidden = [ui_taken containsObject:NSStringFromSelector(it.action)];
 }
 // The menu of a canvas, where the other button went down. Not from here: it
 // stays in its own loop until it goes, and the program's changes come in
@@ -1283,6 +1581,7 @@ static void ui_tools(LimenWin *w, NSArray<NSString *> *f) {
   BOOL same = was && was.count == f.count;
   for (NSUInteger i = 0; same && i < f.count; i++) same = i % 4 == 3 || [was[i] isEqual:f[i]];
   w.tools = f;
+  if (!w.shown) return;   // made once, as the window shows (ui_show)
   if (same) {
     for (NSToolbarItem *it in w.window.toolbar.items)
       if (it.action == @selector(tool:)) it.enabled = [f[(NSUInteger)it.tag * 4 + 3] containsString:@"u"];
@@ -1354,6 +1653,7 @@ static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
         [s.leadingAnchor constraintEqualToAnchor:all.leadingAnchor],
         [s.trailingAnchor constraintEqualToAnchor:all.trailingAnchor],
         [s.bottomAnchor constraintEqualToAnchor:all.bottomAnchor]]];
+      all.frame = NSMakeRect(0, 0, f.count && !f[0].length ? 240 : 200, NSHeight(w.page.frame));
       a.view = all;
       ui_search(w);
       b.view = w.page;
@@ -1366,7 +1666,6 @@ static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
       // the sidebar goes up beside the title
       w.window.styleMask |= NSWindowStyleMaskFullSizeContentView;
       w.window.contentViewController = split;
-      [split.splitView setPosition:f.count && !f[0].length ? 240 : 200 ofDividerAtIndex:0];
     } else {
       w.window.contentViewController = nil;
       w.window.styleMask &= ~NSWindowStyleMaskFullSizeContentView;
@@ -1374,7 +1673,7 @@ static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
       w.window.contentView = w.page;
     }
     // a new content brings a size of its own
-    [w.window setFrame:frame display:YES];
+    [w.window setFrame:frame display:w.shown];
     // the toolbar has the sidebar's button
     NSArray<NSString *> *tools = w.tools ?: @[];
     w.tools = nil;
@@ -1416,8 +1715,6 @@ static void ui_win_new(int ident, NSString *title, CGFloat width, CGFloat height
     ui_window = x;
   }
   ui_wins[@(ident)] = w;
-  // with a toolbar, though it has nothing in it, the title bar is the tall one
-  ui_tools(w, @[]);
 }
 // What is in it, whose widgets go.
 static void ui_empty(LimenWin *w) {
@@ -1434,6 +1731,20 @@ static void ui_win_end(LimenWin *w) {
 static void ui_show(LimenWin *w, LimenUi *u) {
   if (!u) return;
   NSView *page = w.page, *v = u.outer;
+  if (!w.shown) {
+    // with a toolbar, though it has nothing in it, the title bar is the tall one
+    NSArray<NSString *> *tools = w.tools ?: @[];
+    w.shown = YES;
+    w.tools = nil;
+    ui_tools(w, tools);
+    // a window grows by its toolbar, but not where the sidebar goes up beside
+    // it (a canvas has a size of its own, below)
+    if (u.kind != 'v' && w.window.styleMask & NSWindowStyleMaskFullSizeContentView) {
+      NSRect r = w.window.frame;
+      CGFloat bar = NSHeight(r) - NSHeight(w.window.contentLayoutRect);
+      [w.window setFrame:NSMakeRect(NSMinX(r), NSMinY(r) - bar, NSWidth(r), NSHeight(r) + bar) display:NO];
+    }
+  }
   ui_empty(w);
   for (NSView *k in [page.subviews copy]) [k removeFromSuperview];
   [page addSubview:v];
@@ -1492,7 +1803,7 @@ static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
         LimenCanvas *c = (LimenCanvas *)u.inner;
         ui_sketch_free(c.sketch);
         c.sketch = ui_sketch(raw, len);
-        c.needsDisplay = YES;
+        [c shown];
         break;
       }
       if (u.kind == 'd') ui_draw(u, raw, len); else ui_picture(u, raw, len); break;

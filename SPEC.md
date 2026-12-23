@@ -4846,6 +4846,7 @@ ui.Toolbar([ui.Action(ui.Plus, "New item", New), ui.Space, ui.Action(ui.Trash, "
 | `Words(x, y, text, size, side, ink)` | a line of text in the platform's font, `size` points tall, with `y` at its middle; `side` is `Beside`, starting at `x`, `Around` it or `Before` it |
 | `Lettered(x, y, text, size, bold, italic, side, ink)` | the same, in bold, italic or both |
 | `Within(x, y, width, height, shapes)` | the shapes, seen only inside that box; one may hold another |
+| `Placed(x, y, picture)` | a `ui.Picture`, made by `ui.picture(width, height, shapes)`, with its top left corner there; what goes past its edges is not seen |
 
 A `ui.Ink` is a colour: `Plain`, the text's, `Faint`, for what matters less, `Accent`, that of what is chosen, `Red`, `Orange`, `Yellow`, `Green`, `Blue`, `Purple`, `Grey`, `Pink`, `Teal` and `Paper`, the ground that text to edit stands on, which are the platform's and follow its light and dark style, `Rgb(r, g, b)`, 0 to 255 each, or `Sheer(ink, x)`, the ink seen through, from 0.0 to 1.0. `Sketch`, `Shape` and `Ink` may gain fields and variants. The keyboard does not reach a `Clickable`: give what it does another way too, such as a menu.
 
@@ -4856,6 +4857,8 @@ ui.Grow(ui.Drawing(ui.sketch(200.0, 100.0, [
     ui.Words(35.0, 30.0, "42", 12.0, ui.Around, ui.Plain),
 ]), "a bar at 42"))
 ```
+
+A `ui.Picture` is shapes made ready once. A program that shows the same ones again, somewhere else or not, keeps the picture in its state and places it: a table that scrolls makes a picture of each few rows and only moves them. On macOS a canvas with pictures in it draws each one once, as long as it stays in sight, and moves it after that.
 
 `examples/chart_app.lmn` draws a chart whose bars can be clicked.
 

@@ -11,6 +11,8 @@
      w X Y SIZE SIDE FACE COLOR len BYTES   words beside X (0), around it (1)
                                or before it (2), Y through their middle; FACE
                                is 1 for bold and 2 for italic, 3 for both
+     p X Y W H len BYTES       a picture there: shapes of its own, seen only
+                               inside its box
      ( X Y W H                 what follows is seen only inside this box
      )                         and that ends
    COLOR is two numbers: the red, green and blue as one, or, below 0, a
@@ -20,12 +22,13 @@
 #include <xlocale.h>
 #endif
 enum { UI_PLAIN = -1, UI_FAINT = -2, UI_ACCENT = -3, UI_RED = -4, UI_ORANGE = -5, UI_YELLOW = -6, UI_GREEN = -7, UI_BLUE = -8, UI_PURPLE = -9, UI_GREY = -10, UI_PAPER = -11, UI_PINK = -12, UI_TEAL = -13 };
-typedef struct { char kind; double x, y, w, h, size, much; int side, face, color, n; double *at; char *text; } UiMark;
-typedef struct { double width, height; int n; UiMark *marks; } UiSketch;
+typedef struct UiSketch UiSketch;
+typedef struct { char kind; double x, y, w, h, size, much; int side, face, color, n; double *at; char *text; UiSketch *inner; } UiMark;
+struct UiSketch { double width, height; int n; UiMark *marks; };
 
 static void ui_sketch_free(UiSketch *s) {
   if (!s) return;
-  for (int i = 0; i < s->n; i++) { free(s->marks[i].at); free(s->marks[i].text); }
+  for (int i = 0; i < s->n; i++) { free(s->marks[i].at); free(s->marks[i].text); ui_sketch_free(s->marks[i].inner); }
   free(s->marks);
   free(s);
 }
@@ -34,18 +37,30 @@ static double ui_sketch_num(const char **p, const char *end) {
   static locale_t c;
   if (!c) c = newlocale(LC_ALL_MASK, "C", NULL);
   if (*p >= end) return 0;
+  /* Few digits, as nearly all are: both parts are exact, so the quotient is
+     what strtod gives. */
+  static const double tens[] = {1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15};
+  const char *q = *p;
+  int minus = *q == '-', digits = 0, after = 0, dot = 0;
+  long long n = 0;
+  for (q += minus; q < end; q++) {
+    if (*q >= '0' && *q <= '9' && digits < 15) { n = n * 10 + (*q - '0'); digits++; after += dot; }
+    else if (*q == '.' && !dot) dot = 1;
+    else break;
+  }
+  if (digits && q < end && *q == ' ') {
+    *p = q + 1;
+    double y = (double)n / tens[after];
+    return minus ? -y : y;
+  }
   char *to;
   double x = strtod_l(*p, &to, c);
   *p = to < end ? to + 1 : end;
   return x;
 }
-/* data is followed by something that is not a number, as in a batch or a string */
-static UiSketch *ui_sketch(const char *data, size_t len) {
-  const char *p = data, *end = data + len;
+static UiSketch *ui_sketch_shapes(const char *p, const char *end) {
   UiSketch *s = calloc(1, sizeof *s);
   if (!s) abort();
-  s->width = ui_sketch_num(&p, end);
-  s->height = ui_sketch_num(&p, end);
   int room = 0;
   while (p < end) {
     if (s->n == room) {
@@ -63,29 +78,46 @@ static UiSketch *ui_sketch(const char *data, size_t len) {
       m->x = ui_sketch_num(&p, end);
       m->y = ui_sketch_num(&p, end);
       m->w = ui_sketch_num(&p, end);
-      if (m->kind == 'b' || m->kind == '(') m->h = ui_sketch_num(&p, end);
+      if (m->kind == 'b' || m->kind == '(' || m->kind == 'p') m->h = ui_sketch_num(&p, end);
       if (m->kind == 'o') m->size = ui_sketch_num(&p, end);
       if (m->kind == 'w') { m->side = (int)ui_sketch_num(&p, end); m->face = (int)ui_sketch_num(&p, end); }
       if (m->kind == '(') continue;
     }
-    m->color = (int)ui_sketch_num(&p, end);
-    m->much = ui_sketch_num(&p, end);
+    if (m->kind != 'p') {
+      m->color = (int)ui_sketch_num(&p, end);
+      m->much = ui_sketch_num(&p, end);
+    }
     if (m->kind == 's' || m->kind == 'f') {
       m->n = (int)ui_sketch_num(&p, end);
       m->at = calloc((size_t)m->n * 2 + 1, sizeof *m->at);
       if (!m->at) abort();
       for (int i = 0; i < m->n * 2; i++) m->at[i] = ui_sketch_num(&p, end);
-    } else if (m->kind == 'w') {
+    } else if (m->kind == 'w' || m->kind == 'p') {
       size_t n = (size_t)ui_sketch_num(&p, end);
       if (n > (size_t)(end - p)) n = (size_t)(end - p);
       m->text = malloc(n + 1);
       if (!m->text) abort();
       memcpy(m->text, p, n);
       m->text[n] = 0;
+      m->n = (int)n;
       p = p + n + 1 < end ? p + n + 1 : end;
     }
   }
   return s;
+}
+/* data is followed by something that is not a number, as in a batch or a string */
+static UiSketch *ui_sketch(const char *data, size_t len) {
+  const char *p = data, *end = data + len;
+  double width = ui_sketch_num(&p, end), height = ui_sketch_num(&p, end);
+  UiSketch *s = ui_sketch_shapes(p, end);
+  s->width = width;
+  s->height = height;
+  return s;
+}
+/* A picture's shapes, read when they are first drawn. */
+static const UiSketch *ui_sketch_inner(UiMark *m) {
+  if (!m->inner) m->inner = ui_sketch_shapes(m->text, m->text + m->n);
+  return m->inner;
 }
 /* How much larger it is in a place so wide and tall, and where it starts. */
 static double ui_sketch_fit(const UiSketch *s, double width, double height, int grows, double *x, double *y) {

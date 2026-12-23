@@ -19,7 +19,7 @@ export UI_SCRIPT UI_SHOT
 case "$(uname -s)" in
   Darwin)
     ${CC:-clang} -g -w -fobjc-arc -c "$here/drive_mac.m" -o "$out/drive.o"
-    libs="-framework AppKit -framework UniformTypeIdentifiers" ;;
+    libs="-framework AppKit -framework QuartzCore -framework UniformTypeIdentifiers" ;;
   *)
     ${CC:-cc} -g -w $(pkg-config --cflags gtk4) -c "$here/drive_gtk.c" -o "$out/drive.o"
     libs=$(pkg-config --libs gtk4) ;;
