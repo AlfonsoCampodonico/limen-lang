@@ -292,6 +292,7 @@ static void sketch_marks(const UiSketch *k) {
   c.text = self.rows[(NSUInteger)i.row];
   c.textProperties.numberOfLines = 1;
   v.contentConfiguration = c;
+  v.backgroundColor = UIColor.clearColor;   // the list has one
   return v;
 }
 - (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)i { [self did:i.row text:""]; }
@@ -456,10 +457,11 @@ static void ui_new(int ident, char kind) {
   // only a widget that says so takes the space left
   if (strchr("abkoidlhfp", kind)) [x setContentHuggingPriority:UILayoutPriorityRequired - 1 forAxis:UILayoutConstraintAxisVertical];
   if (strchr("lhk", kind)) [x setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
-  // a picture gives way to the page, both ways, and before a label does
+  // a picture gives way to the page's width, before a label does; in height
+  // the page scrolls first (ui_show)
   if (strchr("id", kind)) {
     [x setContentCompressionResistancePriority:UILayoutPriorityDefaultLow - 10 forAxis:UILayoutConstraintAxisHorizontal];
-    [x setContentCompressionResistancePriority:UILayoutPriorityDefaultLow - 10 forAxis:UILayoutConstraintAxisVertical];
+    [x setContentCompressionResistancePriority:UILayoutPriorityDefaultLow + 20 forAxis:UILayoutConstraintAxisVertical];
   }
   ui_all[@(ident)] = u;
 }
@@ -511,7 +513,7 @@ static void ui_arrange(LimenUi *box) {
     BOOL picture = k.kind == 'i' || k.kind == 'd', small = strchr("abo", k.kind) || picture, line = small || strchr("lhfpk", k.kind);
     // one that grows does not hold on to its own size
     BOOL fills = k.grow && (row || picture);
-    if (small) [v setContentHuggingPriority:fills ? 1 : UILayoutPriorityRequired - 1 forAxis:UILayoutConstraintAxisHorizontal];
+    if (small || k.grow) [v setContentHuggingPriority:fills ? 1 : UILayoutPriorityRequired - 1 forAxis:UILayoutConstraintAxisHorizontal];
     if (picture) ui_shape(k);
     // nor does a Scroll that grows downwards ask for the height of what it holds
     if (k.kind == 's') k.whole.active = row || !k.grow;
@@ -927,7 +929,7 @@ static void ui_show(LimenWin *w, LimenUi *u) {
   [page addSubview:s];
   [s addSubview:v];
   UILayoutGuide *all = s.contentLayoutGuide, *seen = s.frameLayoutGuide;
-  // the least first: what scrolls or is a picture itself gives way
+  // what scrolls by itself gives way before this does
   NSLayoutConstraint *fits = [all.heightAnchor constraintEqualToAnchor:seen.heightAnchor];
   fits.priority = UILayoutPriorityDefaultLow + 10;
   [NSLayoutConstraint activateConstraints:@[

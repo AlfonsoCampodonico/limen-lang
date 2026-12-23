@@ -25,7 +25,7 @@ want=$(printf -- '- [ ] two\n- [ ] three\n- [ ] four\n- [x] five')
 picked=$(drive "$root/examples/chart_app.lmn" "1000 cd0 174 330;1500 q") || { echo "ui_ios: the chart failed"; exit 1; }
 [ "$picked" = "Apr 281.10" ] || { echo "ui_ios: the click picked $picked"; exit 1; }
 # sheets: two over the first, the lower one is let go, then the program ends
-said=$(drive "$root/test/cli/ui-window-tests/two.lmn" "1000 cb0;2000 m0;3000 tf2 yo;4000 q1;5500 q") || { echo "ui_ios: the sheets failed"; exit 1; }
+said=$(drive "$root/test/cli/ui-window-tests/two.lmn" "1000 cb0;2000 m1;3000 tf2 yo;4000 q1;5500 q") || { echo "ui_ios: the sheets failed"; exit 1; }
 case $said in *yo*"open: [2]"*) ;; *) echo "ui_ios: the sheets left $said"; exit 1 ;; esac
 cat > fails.lmn <<'P'
 use ui
