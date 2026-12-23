@@ -41,6 +41,7 @@ foreign "limen_ui" {
     fn limen_ui_close()
     fn limen_ui_font(from: Bytes, n: Int) -> Int
     fn limen_ui_ink(which: Int, light: Int, dark: Int)
+    fn limen_ui_stacks() -> Int
     blocking fn limen_ui_pick(kind: Str, title: Str, name: Str, kinds: Str) -> Int
     fn limen_ui_file_kind(id: Int) -> Str
     fn limen_ui_file_text(id: Int) -> Str
@@ -102,6 +103,10 @@ pub enum Node[M] {
     // what the program's window shows, and the windows there are beside it:
     // around the whole view only
     Windows(Node[M], List[Window[M]]),
+    // what a window shows first, and the screens gone into from there, each
+    // over the one before, the last of them in sight: around the whole view, or
+    // a `Window`'s, only
+    Stack(Node[M], List[Screen[M]]),
     // a button that is a small picture, and what it does in words, for a
     // screen reader and under the pointer
     IconButton(Icon, Str, M),
@@ -132,6 +137,9 @@ pub enum Node[M] {
     // editors, while there are any: the message for the one that is chosen,
     // with a press or with the arrows and Enter, and that for Escape
     Offers(List[Place], fn(Int) -> M, M, Node[M]),
+    // the message for the program being put aside, true, and for its coming
+    // back, false, on a phone, and the rest of the view
+    Away(fn(Bool) -> M, Node[M]),
     // a drawing, no larger than it is unless it grows, and what it shows in
     // words, for a screen reader
     Drawing(Sketch, Str),
@@ -648,9 +656,20 @@ pub enum Window[M] {
     ..
 }
 
-// The same, with names.
+// A screen of a `Stack`, there while the view has it.
+pub enum Screen[M] {
+    // a key, as a window's; its title; the message for going back from it,
+    // which the program answers by leaving it out, or not; and what it shows
+    Screen(Str, Str, M, Node[M]),
+    ..
+}
+
+// Either, with names.
 struct Beyond[M] {
+    // a screen's has that of what it is over before it
     key: Str,
+    // of a screen, the key of what it is over: "" is the first window
+    over: Option[Str],
     title: Str,
     close: M,
     content: Node[M],
@@ -724,14 +743,14 @@ fn kind[M](n: Node[M]) -> Str {
         Drawing(_, _) | Clickable(_, _, _) => "d",
         Canvas(_, _, _, _) => "v",
         Editor(_, _, _) | Page(_, _, _, _) => "e",
-        Grow(x) | Disabled(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => kind(x),
+        Grow(x) | Disabled(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) | Stack(x, _) | Away(_, x) => kind(x),
     }
 }
 
 fn disabled[M](n: Node[M]) -> Bool {
     match n {
         Disabled(_) => true,
-        Grow(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => disabled(x),
+        Grow(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) | Stack(x, _) | Away(_, x) => disabled(x),
         _ => false,
     }
 }
@@ -750,7 +769,7 @@ fn face[M](n: Node[M]) -> Face {
         Listed(ps, i, _) => { own with items: ps.map(|p| joined(p)), value: i ?? -1 },
         Grow(x) => { face(x) with grow: true },
         Disabled(x) => { face(x) with off: true },
-        Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => face(x),
+        Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) | Stack(x, _) | Away(_, x) => face(x),
         Image(data, s) => { own with text: s, data: data },
         IconButton(i, s, _) => { own with text: s, hint: drawn(i) },
         Drawing(d, s) => { own with text: s, data: traced(d) },
@@ -894,7 +913,7 @@ fn children[M](n: Node[M]) -> List[Node[M]] {
     match n {
         Column(xs) | Row(xs) | Group(_, xs) => xs,
         Scroll(x) => [x],
-        Grow(x) | Disabled(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => children(x),
+        Grow(x) | Disabled(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) | Stack(x, _) | Away(_, x) => children(x),
         _ => [],
     }
 }
@@ -902,7 +921,7 @@ fn children[M](n: Node[M]) -> List[Node[M]] {
 // The widget itself, out of what only places it.
 fn core[M](n: Node[M]) -> Node[M] {
     match n {
-        Grow(x) | Disabled(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => core(x),
+        Grow(x) | Disabled(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) | Stack(x, _) | Away(_, x) => core(x),
         _ => n,
     }
 }
@@ -1135,6 +1154,8 @@ struct Pane[M] {
     marks: List[Str],
     // what is offered at the caret, three texts for each
     offers: List[Str],
+    // which of its screens is in its place, where a window has one
+    sight: Str,
     shown: Shown[M],
 }
 
@@ -1146,7 +1167,7 @@ fn windows[M](n: Node[M]) -> (Node[M], List[Beyond[M]]) {
             for w in ws {
                 let Window(key, title, close, content) = w
                 if !one.any(|x| x.key == key) {
-                    one.push(Beyond { key: key, title: title, close: close, content: content })
+                    one.push(Beyond { key: key, over: None, title: title, close: close, content: content })
                 }
             }
             (x, one)
@@ -1188,19 +1209,145 @@ fn windows[M](n: Node[M]) -> (Node[M], List[Beyond[M]]) {
             let (x, ws) = windows(x)
             (Offers(ps, f, m, x), ws)
         },
+        Stack(x, ss) => {
+            let (x, ws) = windows(x)
+            (Stack(x, ss), ws)
+        },
+        Away(f, x) => {
+            let (x, ws) = windows(x)
+            (Away(f, x), ws)
+        },
         _ => (n, []),
     }
 }
 
-fn draw[M](panes: List[Pane[M]], n: Node[M], mut o: Out) -> List[Pane[M]] {
+// ---------- screens over each other ----------
+
+// The screens over what window `key` shows, `n`, each with what it is over.
+// The window's menus are theirs too.
+fn screens[M](key: Str, n: Node[M]) -> List[Beyond[M]] {
+    let mut out: List[Beyond[M]] = []
+    let mut under = key
+    let mut had: List[Str] = []
+    let ms = own_menus(n)
+    for s in stacked(n) {
+        let Screen(k, title, back, x) = s
+        if had.contains(k) { continue }
+        had.push(k)
+        let whole = "{under}\u{1f}{k}"
+        out.push(Beyond { key: whole, over: Some(under), title: title, close: back, content: if ms.is_empty() { x } else { Menus(ms, x) } })
+        under = whole
+    }
+    out
+}
+
+fn stacked[M](n: Node[M]) -> List[Screen[M]] {
+    match n {
+        Stack(_, ss) => ss,
+        Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) | Away(_, x) => stacked(x),
+        _ => [],
+    }
+}
+
+fn own_menus[M](n: Node[M]) -> List[Menu[M]] {
+    match n {
+        Menus(ms, _) => ms,
+        Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) | Stack(x, _) | Away(_, x) => own_menus(x),
+        _ => [],
+    }
+}
+
+// Every window but the first, with its screens after it; the first's come
+// before them all.
+fn beyond[M](n: Node[M]) -> List[Beyond[M]] {
     let (x, ws) = windows(n)
-    for p in panes.skip(1) {
+    if ws.is_empty() { return screens("", x) }
+    screens("", x) + ws.flat_map(|w| [w] + screens(w.key, w.content))
+}
+
+// Which screen of `n` is in sight, "" for what is under them all.
+fn sight[M](n: Node[M]) -> Str {
+    let ss = screens("", n)
+    if ss.is_empty() { "" } else { ss[ss.len() - 1].key }
+}
+
+// The view for a platform that has one screen for a window: the one in sight
+// is in the window's place, with a button to go back in its toolbar.
+fn flat[M](n: Node[M]) -> Node[M] {
+    let (x, ws) = windows(n)
+    let first = one_screen(x)
+    if ws.is_empty() {
+        first
+    } else {
+        Windows(first, ws.map(|w| Window(w.key, w.title, w.close, one_screen(w.content))))
+    }
+}
+
+fn one_screen[M](n: Node[M]) -> Node[M] {
+    let ss = screens("", n)
+    if ss.is_empty() { return n }
+    let s = ss[ss.len() - 1]
+    let back: List[Tool[M]] = [Action(Back, "Back", s.close)]
+    let top = Toolbar(back + (match bar(s.content) {
+        [] => [],
+        ts => [Space] + ts,
+    }), s.content)
+    around(n, if named(s.content).is_empty() { Titled(s.title, "", top) } else { top })
+}
+
+fn bar[M](n: Node[M]) -> List[Tool[M]] {
+    match n {
+        Toolbar(ts, _) => ts,
+        Menus(_, x) | Windows(x, _) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) | Stack(x, _) | Away(_, x) => bar(x),
+        _ => [],
+    }
+}
+
+// `to` with what `n` has around it that is the window's and not its first
+// screen's.
+fn around[M](n: Node[M], to: Node[M]) -> Node[M] {
+    match n {
+        Menus(ms, x) => Menus(ms, around(x, to)),
+        Sidebar(ps, at, f, x) => Sidebar(ps, at, f, around(x, to)),
+        Searched(s, hint, f, x) => Searched(s, hint, f, around(x, to)),
+        Searching(i, x) => Searching(i, around(x, to)),
+        Naming(i, s, f, x) => Naming(i, s, f, around(x, to)),
+        Away(f, x) => Away(f, around(x, to)),
+        Toolbar(_, x) | Titled(_, _, x) | Marks(_, x) | Offers(_, _, _, x) => around(x, to),
+        _ => to,
+    }
+}
+
+// The message for the program being put aside, or coming back.
+fn away[M](n: Node[M]) -> Option[fn(Bool) -> M] {
+    match n {
+        Away(f, _) => Some(f),
+        Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) | Stack(x, _) => away(x),
+        _ => None,
+    }
+}
+
+// `stacks`: the platform has the screens of a `Stack` itself.
+fn draw[M](panes: List[Pane[M]], title: Str, whole: Node[M], stacks: Bool, mut o: Out) -> List[Pane[M]] {
+    let n = if stacks { whole } else { flat(whole) }
+    let (x, all) = windows(whole)
+    // what a window shows in another's place is made afresh
+    let seen = |key: Str| if stacks {
+        ""
+    } else if key == "" {
+        sight(x)
+    } else {
+        all.find(|w| w.key == key).map(|w| sight(w.content)) ?? ""
+    }
+    let ws = beyond(n)
+    // a screen before the one that it is over
+    for p in panes.skip(1).reverse() {
         if !ws.any(|w| w.key == p.key) {
             op(mut o, ["X", "{p.id}"])
             forget(p.shown, mut o)
         }
     }
-    let mut out = [pane(panes.get(0), 0, "", "", x, mut o)]
+    let mut out = [pane(panes.get(0), 0, "", title, seen(""), windows(n).0, mut o)]
     for w in ws {
         let was = panes.skip(1).filter(|p| p.key == w.key).get(0)
         let id = match was {
@@ -1211,14 +1358,17 @@ fn draw[M](panes: List[Pane[M]], n: Node[M], mut o: Out) -> List[Pane[M]] {
             },
         }
         if was.map(|p| p.title) != Some(w.title) {
-            op(mut o, ["W", "{id}", w.title])
+            match w.over {
+                Some(under) if was.is_none() => op(mut o, ["U", "{id}", w.title, "{out.find(|p| p.key == under).map(|p| p.id) ?? 0}"]),
+                _ => op(mut o, ["W", "{id}", w.title]),
+            }
         }
-        out.push(pane(was, id, w.key, w.title, w.content, mut o))
+        out.push(pane(was, id, w.key, w.title, seen(w.key), w.content, mut o))
     }
     out
 }
 
-fn pane[M](was: Option[Pane[M]], id: Int, key: Str, title: Str, n: Node[M], mut o: Out) -> Pane[M] {
+fn pane[M](was: Option[Pane[M]], id: Int, key: Str, title: Str, sight: Str, n: Node[M], mut o: Out) -> Pane[M] {
     let mut fields = was.map(|p| p.menus) ?? []
     // seldom new, and there may be hundreds of lines
     if !as_sent(n, fields) {
@@ -1246,16 +1396,24 @@ fn pane[M](was: Option[Pane[M]], id: Int, key: Str, title: Str, n: Node[M], mut 
         op(mut o, ["Q", "{id}"] + search)
     }
     let name = named(n)
-    if name != [] && name != (was.map(|p| p.name) ?? []) {
-        op(mut o, ["W", "{id}"] + name)
+    let before = was.map(|p| p.name) ?? []
+    if name != before {
+        // without one it has its own again
+        op(mut o, ["W", "{id}"] + (if name == [] { [title, ""] } else { name }))
     }
-    let shown = redraw(id, was.map(|p| p.shown), n, mut o)
+    let shown = match was {
+        Some(p) if p.sight != sight => {
+            forget(p.shown, mut o)
+            redraw(id, None, n, mut o)
+        },
+        _ => redraw(id, was.map(|p| p.shown), n, mut o),
+    }
     // last, as it takes the keys from what the window shows
     let at = naming(n).map(|x| ["{x.0}", x.1]) ?? []
     if at != (was.map(|p| p.naming) ?? []) {
         op(mut o, ["L", "{id}"] + at)
     }
-    Pane { id: id, key: key, title: title, menus: fields, tools: bar, side: side, search: search, name: name, naming: at, marks: by, offers: choices, shown: shown }
+    Pane { id: id, key: key, title: title, menus: fields, tools: bar, side: side, search: search, name: name, naming: at, marks: by, offers: choices, sight: sight, shown: shown }
 }
 
 // What the state's view has in window `id` now.
@@ -1265,7 +1423,7 @@ fn content[M](panes: List[Pane[M]], id: Int, n: Node[M]) -> Option[Node[M]] {
 
 fn window[M](panes: List[Pane[M]], id: Int, n: Node[M]) -> Option[Beyond[M]] {
     let p = panes.filter(|p| p.id == id).get(0)?
-    windows(n).1.filter(|w| w.key == p.key).get(0)
+    beyond(n).find(|w| w.key == p.key)
 }
 
 // The message for what the user did to widget `id`; None when the view no
@@ -1415,7 +1573,7 @@ fn as_sent[M](n: Node[M], had: List[Str]) -> Bool {
             }
             at == had.len()
         },
-        Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => as_sent(x, had),
+        Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) | Stack(x, _) | Away(_, x) => as_sent(x, had),
         _ => had.is_empty(),
     }
 }
@@ -1512,7 +1670,7 @@ fn menus[M](n: Node[M]) -> List[Choosable[M]] {
             }
             out
         },
-        Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => menus(x),
+        Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) | Stack(x, _) | Away(_, x) => menus(x),
         _ => [],
     }
 }
@@ -1526,7 +1684,7 @@ fn menus[M](n: Node[M]) -> List[Choosable[M]] {
 fn tools[M](n: Node[M]) -> List[Choosable[M]] {
     match n {
         Toolbar(ts, _) => buttons(ts),
-        Menus(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => tools(x),
+        Menus(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) | Stack(x, _) | Away(_, x) => tools(x),
         _ => [],
     }
 }
@@ -1554,7 +1712,7 @@ fn buttons[M](ts: List[Tool[M]]) -> List[Choosable[M]] {
 fn marks[M](n: Node[M]) -> List[Choosable[M]] {
     match n {
         Marks(ts, _) => buttons(ts),
-        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Offers(_, _, _, x) => marks(x),
+        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Offers(_, _, _, x) | Stack(x, _) | Away(_, x) => marks(x),
         _ => [],
     }
 }
@@ -1574,7 +1732,7 @@ fn places[M](n: Node[M]) -> List[Str] {
             let (icon, title, count) = line(p)
             [icon, title, count]
         }),
-        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => places(x),
+        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) | Stack(x, _) | Away(_, x) => places(x),
         _ => [],
     }
 }
@@ -1583,7 +1741,7 @@ fn places[M](n: Node[M]) -> List[Str] {
 fn searched[M](n: Node[M]) -> Option[(Str, Str, fn(Str) -> M)] {
     match n {
         Searched(s, hint, f, _) => Some((s, hint, f)),
-        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => searched(x),
+        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) | Stack(x, _) | Away(_, x) => searched(x),
         _ => None,
     }
 }
@@ -1592,7 +1750,7 @@ fn searched[M](n: Node[M]) -> Option[(Str, Str, fn(Str) -> M)] {
 fn searching[M](n: Node[M]) -> Int {
     match n {
         Searching(i, _) => i,
-        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => searching(x),
+        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) | Stack(x, _) | Away(_, x) => searching(x),
         _ => 0,
     }
 }
@@ -1601,7 +1759,7 @@ fn searching[M](n: Node[M]) -> Int {
 fn named[M](n: Node[M]) -> List[Str] {
     match n {
         Titled(title, under, _) => [title, under],
-        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => named(x),
+        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) | Stack(x, _) | Away(_, x) => named(x),
         _ => [],
     }
 }
@@ -1610,7 +1768,7 @@ fn named[M](n: Node[M]) -> List[Str] {
 fn naming[M](n: Node[M]) -> Option[(Int, Str, fn(Option[Str]) -> M)] {
     match n {
         Naming(i, s, f, _) => Some((i, s, f)),
-        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Marks(_, x) | Offers(_, _, _, x) => naming(x),
+        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Marks(_, x) | Offers(_, _, _, x) | Stack(x, _) | Away(_, x) => naming(x),
         _ => None,
     }
 }
@@ -1622,7 +1780,7 @@ fn offered[M](n: Node[M]) -> List[Str] {
             let (icon, title, note) = line(p)
             [icon, title, note]
         }),
-        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) => offered(x),
+        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Stack(x, _) | Away(_, x) => offered(x),
         _ => [],
     }
 }
@@ -1632,7 +1790,7 @@ fn offered[M](n: Node[M]) -> List[Str] {
 fn taken[M](n: Node[M], i: Int, title: Str) -> Option[M] {
     match n {
         Offers(ps, f, m, _) => if ps.is_empty() { None } else if i < 0 { Some(m) } else if ps.get(i).map(|p| line(p).1) == Some(title) { Some(f(i)) } else { None },
-        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) => taken(x, i, title),
+        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Stack(x, _) | Away(_, x) => taken(x, i, title),
         _ => None,
     }
 }
@@ -1641,7 +1799,7 @@ fn taken[M](n: Node[M], i: Int, title: Str) -> Option[M] {
 fn gone[M](n: Node[M], i: Int, title: Str) -> Option[M] {
     match n {
         Sidebar(ps, _, f, _) => if ps.get(i).map(|p| line(p).1) == Some(title) && !title.starts_with("\u{2}") { Some(f(i)) } else { None },
-        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => gone(x, i, title),
+        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) | Stack(x, _) | Away(_, x) => gone(x, i, title),
         _ => None,
     }
 }
@@ -1652,7 +1810,7 @@ fn arrived[M](n: Node[M], i: Int) -> Option[M] {
             Some(Section(_)) | None => None,
             _ => Some(f(i)),
         },
-        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => arrived(x, i),
+        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) | Stack(x, _) | Away(_, x) => arrived(x, i),
         _ => None,
     }
 }
@@ -1737,14 +1895,17 @@ pub fn run[S, M](ui: Ui, title: Str, first: S, inbox: Chan[M], view: fn(S) -> No
     defer limen_ui_close()
     let mut state = first
     let mut o = Out { ops: [], next: 0, live: map(), heard: map(), texts: map(), asked: None }
-    let mut panes = draw([], view(state), mut o)
+    let stacks = limen_ui_stacks() != 0
+    let whole = view
+    let view = |s: S| if stacks { whole(s) } else { flat(whole(s)) }
+    let mut panes = draw([], title, whole(state), stacks, mut o)
     flush(mut o)
     // the window has taken in the last changes; until then steps gather
     let mut ready = false
     let mut dirty = false
     while true {
         if dirty && ready {
-            panes = draw(panes, view(state), mut o)
+            panes = draw(panes, title, whole(state), stacks, mut o)
             answer(panes, mut o)
             dirty = false
             if !o.ops.is_empty() {
@@ -1765,7 +1926,16 @@ pub fn run[S, M](ui: Ui, title: Str, first: S, inbox: Chan[M], view: fn(S) -> No
                         ready = true
                         None
                     } else if id == 0 {
-                        window(panes, value, view(state)).map(|w| w.close)
+                        let w = window(panes, value, view(state))
+                        if w.flat_map(|w| w.over).is_some() {
+                            // the user has left the screen: it comes back if the
+                            // view still has it
+                            panes = panes.map(|p| if p.id == value { { p with title: p.title + " " } } else { p })
+                            dirty = true
+                        }
+                        w.map(|w| w.close)
+                    } else if id == -12 {
+                        away(view(state)).map(|f| f(value == 1))
                     } else if id == -3 {
                         // Enter in a field, which may be ahead of what the
                         // window shows: the state has all that was typed
@@ -1986,7 +2156,7 @@ pub struct Trial[S, M] {
 //   assert_eq(t.state.clicks, 1)
 //   assert(t.shows("Clicked 1 times"))
 pub fn start[S, M](first: S, view: fn(S) -> Node[M], step: fn(mut S, M)) -> Trial[S, M] {
-    Trial { state: first, view: view, step: step }
+    Trial { state: first, view: |s| flat(view(s)), step: step }
 }
 
 // Every widget of a window, in order, with whether it can be used.
@@ -2153,6 +2323,10 @@ pub fn close_window[S, M](mut self: Trial[S, M], title: Str) -> Bool {
     }
 }
 
+// Have the program put aside, as a phone does when its user goes to another, or
+// with false come back; false when it does not hear of it.
+pub fn put_aside[S, M](mut self: Trial[S, M], aside: Bool) -> Bool { self.first(|n| away(n).map(|f| f(aside))) }
+
 // Choose the choice, pick the row, or go to the sidebar's place, that says
 // `text`.
 pub fn choose[S, M](mut self: Trial[S, M], text: Str) -> Bool {
@@ -2185,7 +2359,7 @@ pub fn name[S, M](mut self: Trial[S, M], text: Option[Str]) -> Bool { self.first
 fn titles[M](n: Node[M]) -> List[Str] {
     match n {
         Sidebar(ps, _, _, _) => ps.map(|p| title_of(p)),
-        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) => titles(x),
+        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) | Stack(x, _) | Away(_, x) => titles(x),
         _ => [],
     }
 }

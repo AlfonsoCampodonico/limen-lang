@@ -1,6 +1,7 @@
 // limen_ui_ios.m with a hand that works its widgets: drive_gtk.c's steps, of
-// which a canvas has c, g and u here, and "l" at the end turns a phone's
-// screen into an iPad's, or back.
+// which a canvas has c, g and u here. "l" at the end turns a phone's screen into
+// an iPad's, or back, "y" goes back from a screen of a Stack, and "n1" puts the
+// program aside until "n0".
 #import <UIKit/UIKit.h>
 static void drive_choose(char kind, NSString *name, void (^then)(NSURL *));
 #define UI_CHOOSE drive_choose
@@ -73,9 +74,14 @@ static void act(const char *c) {
   if (c[0] == 'l') { ipad = !ipad; shape(); return; }
   if (c[0] == 'm') { line(atoi(c + 1)); return; }
   if (c[0] == 'b') {
-    for (UIBarButtonItem *b in first.screens[(NSUInteger)MAX(first.at, 0)].viewControllers.firstObject.navigationItem.rightBarButtonItems)
+    for (UIBarButtonItem *b in first.screens[ui_at(first)].viewControllers.lastObject.navigationItem.rightBarButtonItems)
       if (b.tag == atoi(c + 1) + 1 && b.enabled) { [b.primaryAction performWithSender:b target:nil]; return; }
     fprintf(stderr, "ui drive: no button %s\n", c + 1);
+    return;
+  }
+  if (c[0] == 'y') { [first.screens[ui_at(first)] popViewControllerAnimated:YES]; return; }
+  if (c[0] == 'n') {
+    if (c[1] == '1') [ui_scene.delegate sceneDidEnterBackground:ui_scene]; else [ui_scene.delegate sceneWillEnterForeground:ui_scene];
     return;
   }
   if (c[0] == 's') { [first tabBarController:(UITabBarController *)first.root shouldSelectViewController:first.screens[(NSUInteger)atoi(c + 1)]]; return; }

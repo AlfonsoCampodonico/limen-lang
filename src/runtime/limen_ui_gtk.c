@@ -2272,6 +2272,7 @@ static gboolean ui_quit(gpointer d) { (void)d; g_main_loop_quit(ui_loop); return
 
 /* 0, or 1 when there is a window already */
 // A window comes: GTK starts meanwhile.
+int64_t limen_ui_stacks(void) { return 0; }   // one screen for a window: ui.lmn flattens a Stack
 void limen_ui_soon(const char *title) {
   (void)title;
   pthread_mutex_lock(&ui_mu);

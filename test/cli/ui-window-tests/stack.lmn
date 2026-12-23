@@ -1,0 +1,77 @@
+// Screens over each other: a list, and what is gone into from it.
+use ui
+
+struct App {
+    path: List[Str],
+    notes: Map[Str, Str],
+    asides: Int,
+}
+
+enum Msg {
+    Into(Str),
+    Back,
+    Noted(Str, Str),
+    Aside(Bool),
+}
+
+fn names() -> List[Str] { ["one", "two", "three"] }
+
+fn about(a: App, name: Str) -> ui.Node[Msg] {
+    let more = name + "+"
+    ui.Toolbar([ui.Action(ui.Plus, "Into {more}", Into(more))], ui.Column([
+        ui.Label("About {name}"),
+        ui.Field(a.notes.get(name) ?? "", "Note on {name}", |s| Noted(name, s)),
+    ]))
+}
+
+fn view(a: App) -> ui.Node[Msg] {
+    let list = ui.Column([
+        ui.Rows(names(), None, |i| Into(names()[i])),
+        ui.Note("put aside {a.asides} times"),
+    ])
+    ui.Away(|on| Aside(on), ui.Titled("Things", "", ui.Toolbar([ui.Action(ui.Star, "First", Into("one"))], ui.Stack(list, a.path.map(|p| ui.Screen(p, "Thing {p}", Back, about(a, p)))))))
+}
+
+fn step(mut a: App, m: Msg) {
+    match m {
+        Into(s) => { a.path.push(s) },
+        // the last one stays while it has no note
+        Back => if (a.notes.get(a.path[a.path.len() - 1]) ?? "") != "" { let _ = a.path.pop() },
+        Noted(p, s) => { a.notes[p] = s },
+        Aside(on) => if on { a.asides = a.asides + 1 },
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let a = ui.run(root.ui, "Stack", App { path: [], notes: map(), asides: 0 }, channel(0), view, step)?
+    root.stdout.print("{a.path} {a.notes.entries()} {a.asides}")
+    Ok(())
+}
+
+test "into and back" {
+    let mut t = ui.start(App { path: [], notes: map(), asides: 0 }, view, step)
+    assert(!t.click("Back"))
+    assert(t.choose("two"))
+    assert(t.shows("About two"))
+    // only the last is in sight
+    assert(!t.shows("one"))
+    assert(!t.click("First"))
+    assert(t.click("Into two+"))
+    assert(t.shows("About two+"))
+    assert(!t.shows("About two"))
+    assert(t.click("Back"))
+    assert(t.shows("About two+"))
+    assert(t.enter("Note on two+", "x"))
+    assert(t.click("Back"))
+    assert(t.shows("About two"))
+    assert(t.enter("Note on two", "y"))
+    assert(t.click("Back"))
+    assert(t.click("First"))
+}
+
+test "put aside" {
+    let mut t = ui.start(App { path: [], notes: map(), asides: 0 }, view, step)
+    assert(t.put_aside(true))
+    assert(t.put_aside(false))
+    assert(t.shows("put aside 1 times"))
+}
