@@ -2512,7 +2512,8 @@ pub fn key_kind(t: types.Ty) -> Option[Int] {
 // The WPair of maps from `kt` to `vt`.
 pub fn pair(mut self: Mc, kt: types.Ty, vt: types.Ty) -> Int {
     let t = TMap(kt, vt)
-    let k = lower.show(t)
+    // a map as an element has a description of its own (elem)
+    let k = "pair of " + lower.show(t)
     match self.elems.get(k) {
         Some(i) => i,
         None => {
