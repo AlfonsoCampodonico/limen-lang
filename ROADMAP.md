@@ -998,11 +998,9 @@ frames can hang or crash the program, and the debug backend does better.
 - HTTP/3 is done: UDP sockets as a capability (`Net.udp` and
   `Listen.udp`, under `/udp` grants), QUIC over them, written in Limen with
   the TLS handshake in OpenSSL (`quic`), and HTTP/3 with QPACK's static
-  table (`http3`, `qpack`), whose handlers are `http2`'s. It has CUBIC,
-  finds the datagram size a path takes and goes on when a client changes
-  address. Left for later: a congestion control that does not take every
-  loss for a full queue, for paths that lose 1% or more by themselves
-  (BBR).
+  table (`http3`, `qpack`), whose handlers are `http2`'s. It keeps
+  its speed on paths that lose packets by themselves (BBR), finds the
+  datagram size a path takes and goes on when a client changes address.
 - MySQL is done, with MariaDB: `mysql` in the standard library, used as
   `postgres` is, with a pool that replaces connections the server closed,
   statements that stay prepared between runs, and MariaDB's `ed25519`
