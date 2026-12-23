@@ -158,6 +158,10 @@ jobs:
           python3 test/run.py --limen _build/limen wasm-library
           python3 test/run.py --limen _build/limen --dir test/run --target wasi-wasm32 --shard 1/5
 
+      - name: limen run --watch
+        timeout-minutes: 5
+        run: python3 test/watch.py _build/limen
+
       - name: limen mcp
         timeout-minutes: 10
         working-directory: test

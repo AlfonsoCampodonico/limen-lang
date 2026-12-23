@@ -1,0 +1,267 @@
+// `limen run --watch FILE`: run the program, and when a file it was built
+// from changes, build it again and put the new program in the old one's
+// place.
+//
+// This process stays and watches; the building and the running are other
+// `limen` processes (LIMEN_BIN, this executable), so nothing a build
+// allocates stays here. A round is:
+//
+//   build    `limen watch-build FILE`, the build `limen run` makes, kept
+//            in the cache. When it fails, what it says is shown and the
+//            program that was running goes on.
+//   run      the old program is told to stop (SIGTERM; SIGKILL after 5 s)
+//            and has ended before `limen run` starts the new one, so a
+//            port it listened on is free. It has this terminal, and
+//            stdin.
+//   wait     until a file changes, saying so when the program ends first.
+//
+// What to watch is what the front-end stamp of the build lists
+// (selfhost/stamp.lmn): the sources, limen.toml, what is embedded, and the
+// places where a file created now would be a module. A build that leaves no
+// stamp (LIMEN_STAMP=off, LIMEN_CACHE=off, some failures) has them found by
+// loading the program; when it does not load, the directories its files are
+// in are watched for new modules too.
+//
+// The files are looked at again and again rather than through the system's
+// notifications, which mounted directories (Docker's, Kubernetes') often
+// do not give. A look asks only for sizes and times; a file is read when
+// those differ, and one saved as it was starts nothing.
+//
+// Exec has no way to start a program and go on, or to give it the
+// terminal, so the runtime `limen` is built with (-DLIMEN_TOOL) has
+// commands of its own that this module alone uses: `limen:start`,
+// `limen:look`, `limen:stop` and `limen:end` (w_tool_child in
+// src/runtime/limen_rt.c).
+use clocks
+use disk
+use paths
+use stamp
+
+pub struct Watch {
+    pub exec: Exec,
+    pub fs: Fs,
+    pub err: Stderr,
+    pub clock: Clock,
+    pub signals: Signals,
+    pub place: disk.Place,
+    // this executable
+    pub bin: Str,
+    // the main file, and the arguments that build it and that run it
+    pub file: Str,
+    pub build: List[Str],
+    pub run: List[Str],
+    // the stamp such a build leaves
+    pub slot: stamp.Slot,
+    // what such a stamp lists, found by loading the program as it is now,
+    // for a build that leaves none, and whether that is all of it
+    pub load: fn() -> (List[List[Str]], Bool),
+}
+
+fn say(self: Watch, what: Str) {
+    self.err.print("limen: " + what)
+}
+
+// ---------- what is watched ----------
+//
+// A question is a record of a stamp (its kind, what is asked, the answer),
+// or one of this module's: `names DIR NAMES`, the .lmn files in DIR.
+
+// The names of the .lmn files in `dir`.
+fn modules_in(self: Watch, dir: Str) -> Str {
+    let names = self.fs.list(self.place.locate(dir)) ?? []
+    names.filter(|n| n.ends_with(".lmn")).join("\n")
+}
+
+fn holds(self: Watch, q: List[Str]) -> Bool {
+    match q {
+        ["names", dir, was] => self.modules_in(dir) == was,
+        // fetched once, and in the cache since
+        ["tree", ..] => true,
+        _ => self.slot.holds(q),
+    }
+}
+
+// A file's size and time, and those of all that a directory holds.
+fn look_at(self: Watch, path: Str, deep: Bool) -> Str {
+    let at = self.place.locate(path)
+    match self.fs.info(at) {
+        Ok(i) if i.is_dir && deep => (self.fs.list(at) ?? []).map(|n| n + " " + self.look_at(paths.concat(path, n), true)).join("\n"),
+        Ok(i) => "{i.size} {clocks.modified_ms(i)}",
+        Err(_) => "-",
+    }
+}
+
+// What a look sees of a question: when that is as it was, so is the
+// answer.
+fn glance(self: Watch, q: List[Str]) -> Str {
+    match q {
+        ["file", path, _] => self.look_at(path, false),
+        ["embed", file, name, path, ..] => self.look_at(paths.concat(paths.dirname(file), path), name == "embed_dir"),
+        _ => if self.holds(q) { "same" } else { "not" },
+    }
+}
+
+fn glances(self: Watch, qs: List[List[Str]]) -> List[Str] {
+    qs.map(|q| self.glance(q))
+}
+
+// What a question that no longer holds is about, for the reader.
+fn subject(self: Watch, q: List[Str]) -> Str {
+    match q {
+        ["file", path, _] => path,
+        ["embed", file, _, path, ..] => paths.concat(paths.dirname(file), path),
+        ["beside", local, ..] => local,
+        ["names", ..] => "a module",
+        ["toml", ..] => "limen.toml",
+        ["real", path, _] => path,
+        _ => self.file,
+    }
+}
+
+// The questions of the build just made. `before` is what was watched until
+// it, whose files a program that does not load still has.
+fn questions(self: Watch, before: List[List[Str]]) -> List[List[Str]] {
+    if let Some(qs) = self.slot.records() && qs.all(|q| self.holds(q)) {
+        return qs
+    }
+    let (now, whole) = (self.load)()
+    if whole {
+        return now
+    }
+    let mut seen: Map[Str, Bool] = map()
+    let mut out: List[List[Str]] = []
+    for q in now + [["file", self.file, ""]] + before {
+        if let ["file", path, _] = q {
+            if path.ends_with("limen.lock") || seen.contains(path) {
+                continue
+            }
+            seen[path] = true
+            out.push(["file", path, self.slot.file_state(path)])
+            let dir = paths.dirname(path)
+            if !seen.contains(dir + "/") {
+                seen[dir + "/"] = true
+                out.push(["names", dir, self.modules_in(dir)])
+            }
+        }
+    }
+    out
+}
+
+// ---------- the program ----------
+
+// One of the runtime's commands; None when this limen has none.
+fn child(self: Watch, what: Str, args: List[Str]) -> Option[Str] {
+    match self.exec.run("limen:" + what, args) {
+        Ok(r) => Some(r.stdout),
+        Err(e) => {
+            self.say("cannot {what} the program: {e}")
+            None
+        },
+    }
+}
+
+// Run until told to stop (Ctrl-C, SIGTERM); the exit status.
+pub fn watch(self: Watch) -> Int {
+    let stop = self.signals.stop_requested()
+    // the program that runs, by its process id; "" when none does
+    let mut pid = ""
+    let mut asked: List[List[Str]] = [["file", self.file, self.slot.file_state(self.file)]]
+    while true {
+        let built = match self.exec.run(self.bin, self.build) {
+            Ok(r) => r,
+            Err(e) => {
+                self.say("cannot run {self.bin}: {e}")
+                return 2
+            },
+        }
+        // (a Ctrl-C ended the build too)
+        if told(stop) {
+            return self.end(pid)
+        }
+        self.err.write(built.stderr)
+        // a file saved while it was being built
+        let meanwhile = built.code != 0 && asked.any(|q| match q {
+            ["file", path, _] => path.ends_with(".lmn") && !self.holds(q),
+            _ => false,
+        })
+        asked = self.questions(asked)
+        if built.code == 0 {
+            if pid != "" {
+                let _ = self.child("stop", [pid])
+            }
+            pid = match self.child("start", [self.bin] + self.run) {
+                Some(p) => p,
+                None => {
+                    return 2
+                },
+            }
+        } else if !meanwhile {
+            self.say(if pid == "" { "waiting for a change" } else { "the program built before goes on; waiting for a change" })
+        }
+        if meanwhile {
+            continue
+        }
+        // wait for a change
+        let mut seen = self.glances(asked)
+        let mut first = true
+        while true {
+            let t0 = clocks.now_ms(self.clock)
+            let changed = if first || self.glances(asked) != seen {
+                // an editor or a checkout may be writing still
+                seen = if first { seen } else { self.settled(asked) }
+                asked.find(|q| !self.holds(q))
+            } else { None }
+            first = false
+            if let Some(q) = changed {
+                self.say(self.subject(q) + " changed")
+                break
+            }
+            if pid != "" {
+                let code = self.child("look", [pid]) ?? ""
+                if code != "" {
+                    pid = ""
+                    self.say("the program ended with status {code}; waiting for a change")
+                }
+            }
+            // a tenth of a second, or longer where a look is slow, so that
+            // looking takes a tenth of the time at most
+            let took = clocks.now_ms(self.clock) - t0
+            for _ in 0..<if took > 10 { took / 10 } else { 1 } {
+                clocks.sleep(self.clock, 100)
+                if told(stop) {
+                    return self.end(pid)
+                }
+            }
+        }
+    }
+    0
+}
+
+// What a look sees once two looks see the same.
+fn settled(self: Watch, asked: List[List[Str]]) -> List[Str] {
+    let mut now = self.glances(asked)
+    for _ in 0..<40 {
+        clocks.sleep(self.clock, 25)
+        let next = self.glances(asked)
+        if next == now {
+            break
+        }
+        now = next
+    }
+    now
+}
+
+fn told(stop: Chan[()]) -> Bool {
+    select {
+        stop.recv() => true,
+        _ => false,
+    }
+}
+
+// Told to stop: so is the program, unless the terminal has told it.
+fn end(self: Watch, pid: Str) -> Int {
+    if pid != "" {
+        let _ = self.child("end", [pid])
+    }
+    0
+}
