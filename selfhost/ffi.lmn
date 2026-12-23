@@ -271,6 +271,7 @@ fn runtime_fns() -> List[(Str, List[CTy], CTy)] {
         ("limen_hold", [Int], Unit),
         ("limen_arena_open", [], Unit),
         ("limen_arena_close", [], Unit),
+        ("limen_panic_where", [], Str),
         ("limen_fuzz", [Int, Bytes], Int),
         ("limen_fuzz_bytes", [Int, Int], Bytes),
     ]
