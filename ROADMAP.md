@@ -941,13 +941,12 @@ Done:
   (selfhost/link.lmn, and selfhost/maclink.lmn on macOS, which also
   signs), and writes or holds compiled what it once left to C, so they
   need no C compiler on the machine, nor do `limen run` and
-  `limen test`. Programs that use `Simd` or call C libraries of their own
-  still do.
+  `limen test`. Programs that use `Simd` or open windows still do.
 
 Next, in order:
 
 - Development and `--quick` builds that need no C compiler for `Simd`
-  values and calls to C libraries either.
+  values either.
 - Keep the declarations' check between builds, and load modules from a
   cache of their own.
 - Prefer clang for dev builds where both C compilers are installed. On

@@ -151,10 +151,17 @@ pub fn is_static(self: Target) -> Bool {
 // The words of `uname -sm` ("Linux x86_64", "Darwin arm64"); [""] when it
 // fails.
 pub fn uname(exec: Exec) -> List[Str] {
-    match exec.run("uname", ["-sm"]) {
-        Ok(o) if o.code == 0 => o.stdout.trim().split(" "),
-        _ => [""],
+    // (a PATH without the system's programs, as one without a C compiler
+    // may be, does not change what the machine is)
+    for name in ["uname", "/usr/bin/uname", "/bin/uname"] {
+        match exec.run(name, ["-sm"]) {
+            Ok(o) if o.code == 0 => {
+                return o.stdout.trim().split(" ")
+            },
+            _ => {},
+        }
     }
+    [""]
 }
 
 // The system and processor a build is for: the target's, or this

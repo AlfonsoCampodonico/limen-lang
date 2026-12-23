@@ -4414,7 +4414,7 @@ fn enter_fn(mut self: Mc, n: Str, d: Str) {
     let at = asm.prologue(mut self.o)
     asm.patch_frame(mut self.o, at, 144)
     let arm = self.o.arm
-    for (k, g) in (if arm { (0..<8).map(|k| asm.arg(k)) } else { x64.int_args() }).with_index() {
+    for (k, g) in if arm { (0..<8).map(|k| asm.arg(k)) } else { x64.int_args() }.with_index() {
         asm.store(mut self.o, rbp(), -144 + 8 * k, g)
     }
     for k in 0..<8 {

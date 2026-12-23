@@ -153,14 +153,26 @@ fn parse(b: Bytes) -> Result[Object, Str] {
         }
         at = at + link.r32(b, at + 4)
     }
-    for s in syms {
+    // C's variables without a value (common symbols) say only how big they
+    // are: they get a section, after the object's own
+    let start = link.up(sects.fold(0, |x, s| x.max(s.addr + s.size)), 1 << 15)
+    let mut common = Sect { name: "__common", segment: "__DATA", addr: start, size: 0, off: 0, align: 3, relocs: 0, count: 0, flags: zero_fill() }
+    for (i, s) in syms.with_index() {
         // N_STAB; N_INDR
         if s.kind & 224 == 0 && s.kind & 14 == 10 {
             return Err("`{s.name}` is another symbol's name")
         }
         if s.kind & 14 == 0 && s.value != 0 && s.kind & 224 == 0 {
-            return Err("`{s.name}` has no section")
+            let log = s.desc >> 8 & 15
+            let place = link.up(common.size, 1 << log)
+            common.align = common.align.max(log)
+            common.size = place + s.value
+            // (one that another object gives a value is that one)
+            syms[i] = { s with kind: 15, sect: sects.len() + 1, desc: 128, value: start + place }
         }
+    }
+    if common.size > 0 {
+        sects.push(common)
     }
     Ok(Object { b, sects, syms })
 }
@@ -369,6 +381,13 @@ fn moved(l: Layout, o: Int, sect: Int, value: Int) -> Int {
     l.place[o][sect - 1] + value - l.objects[o].sects[sect - 1].addr
 }
 
+// Where the unwind tables' symbol `i` of object `o` leads. When two objects
+// have the same weak function, the program calls one of them, but each
+// object's tables are of its own.
+fn mine(l: Layout, o: Int, i: Int) -> To {
+    if l.objects[o].syms[i].kind & 14 == 14 { Def(o, i) } else { l.to[o][i] }
+}
+
 // An address the dynamic linker writes: where, and of what import with what
 // added; -1 for a place in the executable, which has it already.
 struct Fix {
@@ -401,7 +420,7 @@ fn relocated(l: Layout, o: Int, k: Int) -> Result[(Bytes, List[Fix]), Str] {
             more = signed(r.sym, 24)
             continue
         }
-        let t = if r.named { to[r.sym] } else { Nothing }
+        let t = if !r.named { Nothing } else if s.name == "__eh_frame" { mine(l, o, r.sym) } else { to[r.sym] }
         if r.kind == 1 {
             less = Some(match t {
                 Def(a, b) => address(l, a, b),
@@ -506,7 +525,7 @@ fn relocated(l: Layout, o: Int, k: Int) -> Result[(Bytes, List[Fix]), Str] {
                 (was | (((x & 4095) >> log) << 10), x % (1 << log) == 0)
             },
             // the distance to a slot, in the unwind tables
-            7 => ((x - p + signed(was, 32)) & 0xFFFFFFFF, r.near && r.log == 2 && link.fits(x - p, 32)),
+            7 => ((x - p) & 0xFFFFFFFF, r.near && r.log == 2 && link.fits(x - p, 32)),
             // a thread's variable of the program's own is where it is: the
             // load of its description's address is an addition instead
             9 => (0x91000000 | (was & 1023) | ((x & 4095) << 10), was & 0xFFC00000 == 0xF9400000),
@@ -517,7 +536,47 @@ fn relocated(l: Layout, o: Int, k: Int) -> Result[(Bytes, List[Fix]), Str] {
         }
         link.w32(mut out, r.at, now)
     }
+    if s.name == "__eh_frame" {
+        let mut told: Map[Int, Bool] = map()
+        for i in 0..<s.count {
+            told[rel(ob, s, i).at] = true
+        }
+        unwound(l, o, k, told, mut out)
+    }
     Ok((out, fixes))
+}
+
+// `ld -r` leaves a description's distances to its function and to the
+// function's data as they are in the object, with no relocations: change them to
+// what they are now. `told` are the places that have one.
+fn unwound(l: Layout, o: Int, k: Int, told: Map[Int, Bool], mut b: Bytes) {
+    let sects = l.objects[o].sects
+    let mut at = 0
+    while at + 8 < b.len() {
+        let len = link.r32(b, at)
+        let back = link.r32(b, at + 4)
+        if len != 0 && back != 0 {
+            let mut places = [at + 8]
+            // where the common part's letters say there is data, its length
+            // is before it (every pointer here is 8 bytes from its place)
+            let letters = link.text_at(b, at + 4 - back + 9)
+            if letters.contains("L") && b[at + 24] >= 8 {
+                places.push(at + 25)
+            }
+            for p in places {
+                let was = link.r64(b, p)
+                if told.contains(p) || was == 0 {
+                    continue
+                }
+                let to = sects[k].addr + p + was
+                match sects.with_index().find(|x| x.1.addr <= to && to < x.1.addr + x.1.size && l.place[o][x.0] >= 0) {
+                    Some((j, _)) => link.w64(mut b, p, moved(l, o, j + 1, to) - l.place[o][k] - p),
+                    None => {},
+                }
+            }
+        }
+        at = at + 4 + len
+    }
 }
 
 // ---------- the unwind table ----------
@@ -550,7 +609,7 @@ fn frames(l: Layout, o: Int) -> Result[List[Frame], Str] {
             link.w64(mut words, r.at, if r.at % 32 == 16 && r.named {
                 l.slot.get(code_of(l.to[o][r.sym])) ?? 0
             } else if r.named {
-                match l.to[o][r.sym] {
+                match mine(l, o, r.sym) {
                     Def(a, b) => address(l, a, b) + was,
                     _ => {
                         return Err("an unwind entry of a library's function")
@@ -807,7 +866,7 @@ struct Table {
 }
 
 fn entry(mut t: Table, name: Str, kind: Int, sect: Int, desc: Int, value: Int) {
-    link.a32(mut t.b, if name == "" { 0 } else { t.names.len() })
+    link.a32(mut t.b, if name == "" { 1 } else { t.names.len() })
     if name != "" {
         t.names.push_all(name.to_bytes())
         t.names.push(0)
