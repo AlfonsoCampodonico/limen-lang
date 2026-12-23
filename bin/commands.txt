@@ -1,7 +1,7 @@
 Build and run
 new	Create a project or a small website.	DIR [--web]
 run	Build and run a program.	FILE [OPTIONS] [-- ARGS...]
-build	Compile a program to an executable or C.	FILE [-o OUT] [--dev] [--target PLATFORM] [--emit-c]
+build	Compile a program to an executable or C.	FILE [-o OUT] [--dev | --quick] [--target PLATFORM] [--emit-c]
 eval	Run a program in the interpreter.	FILE [-- ARGS...]
 Check and test
 check	Check a file or the current project.	[FILE] [--strict] [--json]

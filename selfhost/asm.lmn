@@ -508,6 +508,10 @@ pub fn op_imm(mut o: obj.Obj, op: Int, d: Int, a: Int, x: Int) {
         x64.lea(mut o.text, d, a, x)
         return
     }
+    if d != a && op == x64.op_sub() && x > -0x80000000 {
+        x64.lea(mut o.text, d, a, -x)
+        return
+    }
     x64.mov(mut o.text, d, a)
     x64.alu_imm(mut o.text, op, d, x)
 }
