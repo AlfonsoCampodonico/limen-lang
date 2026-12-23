@@ -4051,6 +4051,22 @@ fn check_grants(fs: Fs, place: disk.Place, gs: List[Str]) -> Result[List[Str], S
             if !fs.is_dir(at) {
                 return Err("fs grant: not a directory " + dir)
             }
+        } else if kind == "folder" {
+            let (name, dir) = match v.index_of("=") {
+                Some(i) if i > 0 => (v.slice(0, i), v.slice(i + 1, v.len())),
+                _ => {
+                    return Err("folder grant: write folder=NAME=DIR, or folder=NAME=DIR:ro")
+                },
+            }
+            if !fs.is_dir(place.locate(if dir.ends_with(":ro") { dir.slice(0, dir.len() - 3) } else { dir })) {
+                return Err("folder grant: no such directory " + dir)
+            }
+            if gs.count(|g| g.starts_with("folder={name}=")) > 1 {
+                return Err("folder grant: two have the same name, " + name)
+            }
+            if gs.any(|g| g.starts_with("exec=")) {
+                return Err("folder grant: not together with an exec grant")
+            }
         } else if kind == "env" {
         } else if kind == "exec" {
             if !package.exec_grant_ok(v) {

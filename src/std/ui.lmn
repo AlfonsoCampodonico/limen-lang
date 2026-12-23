@@ -120,6 +120,10 @@ pub enum Node[M] {
     // stands: which one, the name to begin with, the message with the name
     // that was written, or None when they gave up, and the rest of the view
     Naming(Int, Str, fn(Option[Str]) -> M, Node[M]),
+    // buttons in a small bar beside what is selected in the window's editors,
+    // there while something is, and the rest of the view. A `Mode` in it is
+    // on or off by itself
+    Marks(List[Tool[M]], Node[M]),
     // a drawing, no larger than it is unless it grows, and what it shows in
     // words, for a screen reader
     Drawing(Sketch, Str),
@@ -421,6 +425,16 @@ pub enum Icon {
     Lock,
     Bold,
     Italic,
+    // a letter or two, as "H1", where no picture says it
+    Letters(Str),
+    Strike,
+    Marker,
+    Code,
+    Link,
+    Quote,
+    // a list with numbers, and one with boxes to tick
+    Numbers,
+    Ticks,
     AlignLeft,
     AlignMiddle,
     AlignRight,
@@ -476,6 +490,8 @@ fn drawn(i: Icon) -> Str {
         Lock => ("lock", "changes-prevent"),
         Bold => ("bold", "format-text-bold"),
         Italic => ("italic", "format-text-italic"),
+        Strike => ("strikethrough", "format-text-strikethrough"),
+        Link => ("link", "insert-link"),
         AlignLeft => ("text.alignleft", "format-justify-left"),
         AlignMiddle => ("text.aligncenter", "format-justify-center"),
         AlignRight => ("text.alignright", "format-justify-right"),
@@ -483,8 +499,27 @@ fn drawn(i: Icon) -> Str {
         Redo => ("arrow.uturn.forward", "edit-redo"),
         Table => ("tablecells", "x-office-spreadsheet"),
         // the themes have none for these: the sign itself
+        Marker => {
+            return "highlighter =▒"
+        },
+        Code => {
+            return "chevron.left.forwardslash.chevron.right =</>"
+        },
+        Quote => {
+            return "text.quote =❝"
+        },
+        Numbers => {
+            return "list.number =1."
+        },
+        Ticks => {
+            return "checklist =☑"
+        },
         Sum => {
             return "sum =∑"
+        },
+        Letters(s) => {
+            let s = s.replace(" ", "")
+            return "={s} ={s}"
         },
         Percent => {
             return "percent =%"
@@ -581,14 +616,14 @@ fn kind[M](n: Node[M]) -> Str {
         Drawing(_, _) | Clickable(_, _, _) => "d",
         Canvas(_, _, _, _) => "v",
         Editor(_, _, _) => "e",
-        Grow(x) | Disabled(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) => kind(x),
+        Grow(x) | Disabled(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) => kind(x),
     }
 }
 
 fn disabled[M](n: Node[M]) -> Bool {
     match n {
         Disabled(_) => true,
-        Grow(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) => disabled(x),
+        Grow(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) => disabled(x),
         _ => false,
     }
 }
@@ -607,7 +642,7 @@ fn face[M](n: Node[M]) -> Face {
         Listed(ps, i, _) => { own with items: ps.map(|p| joined(p)), value: i ?? -1 },
         Grow(x) => { face(x) with grow: true },
         Disabled(x) => { face(x) with off: true },
-        Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) => face(x),
+        Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) => face(x),
         Image(data, s) => { own with text: s, data: data },
         IconButton(i, s, _) => { own with text: s, hint: drawn(i) },
         Drawing(d, s) => { own with text: s, data: traced(d) },
@@ -733,7 +768,7 @@ fn children[M](n: Node[M]) -> List[Node[M]] {
     match n {
         Column(xs) | Row(xs) | Group(_, xs) => xs,
         Scroll(x) => [x],
-        Grow(x) | Disabled(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) => children(x),
+        Grow(x) | Disabled(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) => children(x),
         _ => [],
     }
 }
@@ -741,7 +776,7 @@ fn children[M](n: Node[M]) -> List[Node[M]] {
 // The widget itself, out of what only places it.
 fn core[M](n: Node[M]) -> Node[M] {
     match n {
-        Grow(x) | Disabled(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) => core(x),
+        Grow(x) | Disabled(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) => core(x),
         _ => n,
     }
 }
@@ -970,6 +1005,8 @@ struct Pane[M] {
     // the title the view gives it, and the place that is being named
     name: List[Str],
     naming: List[Str],
+    // the bar beside a selection
+    marks: List[Str],
     shown: Shown[M],
 }
 
@@ -1010,6 +1047,10 @@ fn windows[M](n: Node[M]) -> (Node[M], List[Beyond[M]]) {
         Naming(i, s, f, x) => {
             let (x, ws) = windows(x)
             (Naming(i, s, f, x), ws)
+        },
+        Marks(ts, x) => {
+            let (x, ws) = windows(x)
+            (Marks(ts, x), ws)
         },
         _ => (n, []),
     }
@@ -1052,6 +1093,10 @@ fn pane[M](was: Option[Pane[M]], id: Int, key: Str, title: Str, n: Node[M], mut 
     if bar != (was.map(|p| p.tools) ?? []) {
         op(mut o, ["B", "{id}"] + bar)
     }
+    let by = sent(marks(n))
+    if by != (was.map(|p| p.marks) ?? []) {
+        op(mut o, ["Z", "{id}"] + by)
+    }
     let side = places(n)
     if side != (was.map(|p| p.side) ?? []) {
         op(mut o, ["S", "{id}"] + side)
@@ -1070,7 +1115,7 @@ fn pane[M](was: Option[Pane[M]], id: Int, key: Str, title: Str, n: Node[M], mut 
     if at != (was.map(|p| p.naming) ?? []) {
         op(mut o, ["L", "{id}"] + at)
     }
-    Pane { id: id, key: key, title: title, menus: fields, tools: bar, side: side, search: search, name: name, naming: at, shown: shown }
+    Pane { id: id, key: key, title: title, menus: fields, tools: bar, side: side, search: search, name: name, naming: at, marks: by, shown: shown }
 }
 
 // What the state's view has in window `id` now.
@@ -1225,7 +1270,7 @@ fn as_sent[M](n: Node[M], had: List[Str]) -> Bool {
             }
             at == had.len()
         },
-        Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) => as_sent(x, had),
+        Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) => as_sent(x, had),
         _ => had.is_empty(),
     }
 }
@@ -1322,7 +1367,7 @@ fn menus[M](n: Node[M]) -> List[Choosable[M]] {
             }
             out
         },
-        Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) => menus(x),
+        Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) => menus(x),
         _ => [],
     }
 }
@@ -1334,20 +1379,33 @@ fn menus[M](n: Node[M]) -> List[Choosable[M]] {
 // can be used and "t" when it is on.
 fn tools[M](n: Node[M]) -> List[Choosable[M]] {
     match n {
-        Toolbar(ts, _) => ts.map(|t| match t {
-            Action(i, s, m) => Choosable { fields: ("a", drawn(i), s, "u"), msg: Some(m) },
-            Mode(i, s, on, m) => Choosable { fields: ("m", drawn(i), s, if on { "ut" } else { "u" }), msg: Some(m) },
-            NoAction(i, s) => Choosable { fields: ("a", drawn(i), s, ""), msg: None },
-            Space => Choosable { fields: ("-", "", "", ""), msg: None },
-        }),
-        Menus(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) => tools(x),
+        Toolbar(ts, _) => buttons(ts),
+        Menus(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) => tools(x),
         _ => [],
     }
 }
 
-// The message of the toolbar's button that was number `i` and says `text`.
-fn used[M](n: Node[M], i: Int, text: Str) -> Option[M] {
-    let c = tools(n).get(i)?
+fn buttons[M](ts: List[Tool[M]]) -> List[Choosable[M]] {
+    ts.map(|t| match t {
+        Action(i, s, m) => Choosable { fields: ("a", drawn(i), s, "u"), msg: Some(m) },
+        Mode(i, s, on, m) => Choosable { fields: ("m", drawn(i), s, if on { "ut" } else { "u" }), msg: Some(m) },
+        NoAction(i, s) => Choosable { fields: ("a", drawn(i), s, ""), msg: None },
+        Space => Choosable { fields: ("-", "", "", ""), msg: None },
+    })
+}
+
+// The bar beside a selection, which is to the backends as a toolbar is.
+fn marks[M](n: Node[M]) -> List[Choosable[M]] {
+    match n {
+        Marks(ts, _) => buttons(ts),
+        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) => marks(x),
+        _ => [],
+    }
+}
+
+// The message of the button of these that was number `i` and says `text`.
+fn used[M](all: List[Choosable[M]], i: Int, text: Str) -> Option[M] {
+    let c = all.get(i)?
     if c.fields.2 == text { c.msg } else { None }
 }
 
@@ -1359,7 +1417,7 @@ fn places[M](n: Node[M]) -> List[Str] {
             let (icon, title, count) = line(p)
             [icon, title, count]
         }),
-        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) => places(x),
+        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) => places(x),
         _ => [],
     }
 }
@@ -1368,7 +1426,7 @@ fn places[M](n: Node[M]) -> List[Str] {
 fn searched[M](n: Node[M]) -> Option[(Str, Str, fn(Str) -> M)] {
     match n {
         Searched(s, hint, f, _) => Some((s, hint, f)),
-        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) => searched(x),
+        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) => searched(x),
         _ => None,
     }
 }
@@ -1377,7 +1435,7 @@ fn searched[M](n: Node[M]) -> Option[(Str, Str, fn(Str) -> M)] {
 fn named[M](n: Node[M]) -> List[Str] {
     match n {
         Titled(title, under, _) => [title, under],
-        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Naming(_, _, _, x) => named(x),
+        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Naming(_, _, _, x) | Marks(_, x) => named(x),
         _ => [],
     }
 }
@@ -1386,7 +1444,7 @@ fn named[M](n: Node[M]) -> List[Str] {
 fn naming[M](n: Node[M]) -> Option[(Int, Str, fn(Option[Str]) -> M)] {
     match n {
         Naming(i, s, f, _) => Some((i, s, f)),
-        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) => naming(x),
+        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Marks(_, x) => naming(x),
         _ => None,
     }
 }
@@ -1395,7 +1453,7 @@ fn naming[M](n: Node[M]) -> Option[(Int, Str, fn(Option[Str]) -> M)] {
 fn gone[M](n: Node[M], i: Int, title: Str) -> Option[M] {
     match n {
         Sidebar(ps, _, f, _) => if ps.get(i).map(|p| line(p).1) == Some(title) { Some(f(i)) } else { None },
-        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) => gone(x, i, title),
+        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) => gone(x, i, title),
         _ => None,
     }
 }
@@ -1403,7 +1461,7 @@ fn gone[M](n: Node[M], i: Int, title: Str) -> Option[M] {
 fn arrived[M](n: Node[M], i: Int) -> Option[M] {
     match n {
         Sidebar(_, _, f, _) => Some(f(i)),
-        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) => arrived(x, i),
+        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) => arrived(x, i),
         _ => None,
     }
 }
@@ -1528,7 +1586,12 @@ pub fn run[S, M](ui: Ui, title: Str, first: S, inbox: Chan[M], view: fn(S) -> No
                         // the view has the last word on which way is on
                         panes = panes.map(|p| if p.id == seq { { p with tools: [] } } else { p })
                         dirty = true
-                        content(panes, seq, view(state)).flat_map(|n| used(n, value, text))
+                        content(panes, seq, view(state)).flat_map(|n| used(tools(n), value, text))
+                    } else if id == -10 {
+                        // the view has the last word on what is on
+                        panes = panes.map(|p| if p.id == seq { { p with marks: [""] } } else { p })
+                        dirty = true
+                        content(panes, seq, view(state)).flat_map(|n| used(marks(n), value, text))
                     } else if id == -6 {
                         // the view has the last word on where it is
                         panes = panes.map(|p| if p.id == seq { { p with side: ["", "{value}"] } } else { p })
@@ -1759,14 +1822,15 @@ fn act[S, M](mut self: Trial[S, M], pick: fn(Node[M]) -> Option[M]) -> Bool {
     false
 }
 
-// Press the button, the toolbar's too, or tick or untick the box, that says
+// Press the button, the toolbar's and those beside a selection too, or tick
+// or untick the box, that says
 // `text`; false when there is none in use.
 pub fn click[S, M](mut self: Trial[S, M], text: Str) -> Bool {
     self.act(|n| match n {
         Button(s, m) | DefaultButton(s, m) | IconButton(_, s, m) if s == text => Some(m),
         Check(s, on, f) if s == text => Some(f(!on)),
         _ => None,
-    }) || self.first(|n| tools(n).filter(|c| c.fields.2 == text).flat_map(|c| match c.msg {
+    }) || self.first(|n| (tools(n) + marks(n)).filter(|c| c.fields.2 == text).flat_map(|c| match c.msg {
         Some(m) => [m],
         None => [],
     }).get(0))
@@ -1874,7 +1938,7 @@ pub fn name[S, M](mut self: Trial[S, M], text: Option[Str]) -> Bool { self.first
 fn titles[M](n: Node[M]) -> List[Str] {
     match n {
         Sidebar(ps, _, _, _) => ps.map(|p| title_of(p)),
-        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) => titles(x),
+        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) => titles(x),
         _ => [],
     }
 }
