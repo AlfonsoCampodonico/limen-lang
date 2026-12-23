@@ -107,7 +107,7 @@ static gboolean ui_failed, ui_applying;
 /* a window: the bar, when there are menus, is over the middle in the page;
    there the sidebar, when there is one, is beside the content in its hold;
    and the window holds the menus' lines */
-typedef struct { int id; GtkWidget *window, *head, *page, *bar, *middle, *side, *search, *hold, *namer; GtkEventController *keys; GActionGroup *acts; } Win;
+typedef struct { int id; GtkWidget *window, *head, *page, *bar, *middle, *side, *search, *hold, *namer; GtkEventController *keys; GActionGroup *acts; char **marks; int marks_n; } Win;
 static GtkWidget *ui_window;   /* the first, number 0 */
 static GHashTable *ui_all, *ui_wins;
 static GMainLoop *ui_loop;
@@ -792,9 +792,21 @@ static void limen_canvas_class_init(LimenCanvasClass *k) {
 
 /* What it holds and what is selected, in bytes, once for the several signals
    that one change gives. */
+static void on_selected(Ui *u);
+/* once the text is laid out and where it scrolls to: u may be gone by then */
+static gboolean on_settled(gpointer id) {
+  Ui *u = g_hash_table_lookup(ui_all, id);
+  if (u && u->kind == 'e') on_selected(u);
+  return G_SOURCE_REMOVE;
+}
+static void write_settles(Ui *u) {
+  g_timeout_add(60, on_settled, GINT_TO_POINTER(u->id));
+  g_timeout_add(350, on_settled, GINT_TO_POINTER(u->id));   /* scrolling glides */
+}
 static gboolean write_tell(gpointer p) {
   Ui *u = p;
   u->later = 0;
+  write_settles(u);
   GtkTextBuffer *b = gtk_text_view_get_buffer(GTK_TEXT_VIEW(u->inner));
   GtkTextIter start, end, from, to;
   gtk_text_buffer_get_bounds(b, &start, &end);
@@ -861,7 +873,15 @@ static void write_place(Ui *u, char **f, gboolean late) {
   gtk_text_buffer_get_iter_at_offset(b, &from, (int)g_utf8_pointer_to_offset(new, new + CLAMP(atoll(f[4]), 0, (gint64)n)));
   gtk_text_buffer_get_iter_at_offset(b, &to, (int)g_utf8_pointer_to_offset(new, new + CLAMP(atoll(f[5]), 0, (gint64)n)));
   gtk_text_buffer_select_range(b, &to, &from);
-  if (changed) gtk_text_view_scroll_to_mark(t, gtk_text_buffer_get_insert(b), 0.02, FALSE, 0, 0);
+  if (changed) {   /* what is in sight already stays where it is */
+    GdkRectangle at, seen;
+    gtk_text_buffer_get_iter_at_mark(b, &from, gtk_text_buffer_get_insert(b));
+    gtk_text_view_get_iter_location(t, &from, &at);
+    gtk_text_view_get_visible_rect(t, &seen);
+    if (seen.height > 0 && (at.y < seen.y || at.y + at.height > seen.y + seen.height))
+      gtk_text_view_scroll_to_mark(t, gtk_text_buffer_get_insert(b), 0.02, FALSE, 0, 0);
+  }
+  write_settles(u);
 }
 
 /* The colours of the text, "FROM TO COLOUR MUCH " for each part, in bytes. */
@@ -1355,6 +1375,10 @@ static void on_tool(GtkButton *b, gpointer text) {
 }
 /* The buttons are kept while only what can be used changes, so that the one
    under the pointer stays the one being pressed. */
+static void on_marked(GtkButton *b, gpointer text) {
+  Win *w = ui_win_of(GTK_WIDGET(b));
+  if (w) ui_event(-10, w->id, GPOINTER_TO_INT(g_object_get_data(G_OBJECT(b), "limen-line")), text);
+}
 static void ui_tools(Win *w, char **f, int n) {
   GPtrArray *had = g_object_get_data(G_OBJECT(w->head), "limen-tools");
   gboolean same = had && (int)had->len == n;
@@ -1392,6 +1416,83 @@ static void ui_tools(Win *w, char **f, int n) {
   for (int i = 0; i < n; i++) {
     gtk_widget_set_sensitive(had->pdata[i], strchr(f[i * 4 + 3], 'u') != NULL);
     if (f[i * 4][0] == 'm' && strchr(f[i * 4 + 3], 't')) gtk_toggle_button_set_active(had->pdata[i], TRUE);
+  }
+}
+/* The bar beside what is selected in an editor. It stands in the text, over
+   the first line selected or, at the text's top, under the last. */
+static void on_selected(Ui *u) {
+  GtkWidget *bar = g_object_get_data(G_OBJECT(u->inner), "limen-marks");
+  Win *w = ui_win_of(u->outer);
+  GtkTextView *t = GTK_TEXT_VIEW(u->inner);
+  GtkTextIter a, b;
+  gboolean on = w && w->marks_n && gtk_text_buffer_get_selection_bounds(gtk_text_view_get_buffer(t), &a, &b);
+  if (!bar) {
+    if (!on) return;
+    bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    static GtkCssProvider *css;
+    if (!css) {
+      css = gtk_css_provider_new();
+      gtk_css_provider_load_from_data(css, ".limen-marks { background: @theme_bg_color; border: 1px solid alpha(@theme_fg_color, 0.18); border-radius: 9px; padding: 3px; box-shadow: 0 3px 10px alpha(black, 0.18); }"
+        ".limen-marks button { min-width: 18px; min-height: 20px; padding: 3px 4px; border-radius: 6px; font-weight: 600; font-size: 12px; } .limen-marks button.limen-on { background: alpha(@theme_fg_color, 0.14); } .limen-marks separator { margin: 4px 3px; }", -1);
+      gtk_style_context_add_provider_for_display(gdk_display_get_default(), GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    }
+    gtk_widget_add_css_class(bar, "limen-marks");
+    gtk_widget_set_cursor_from_name(bar, "default");
+    gtk_text_view_add_overlay(t, bar, 0, 0);
+    g_object_set_data(G_OBJECT(u->inner), "limen-marks", bar);
+  }
+  gtk_widget_set_visible(bar, on);
+  if (!on) return;
+  if (g_object_get_data(G_OBJECT(bar), "limen-as") != w->marks) {
+    for (GtkWidget *k; (k = gtk_widget_get_first_child(bar));) gtk_box_remove(GTK_BOX(bar), k);
+    for (int i = 0; i < w->marks_n; i++) {
+      char **f = w->marks + i * 4;
+      GtkWidget *x;
+      if (f[0][0] == '-') x = gtk_separator_new(GTK_ORIENTATION_VERTICAL);
+      else {
+        x = gtk_button_new();
+        ui_pictured(GTK_BUTTON(x), f[1]);
+        ui_worded(x, f[2]);
+        gtk_widget_add_css_class(x, "flat");
+        if (strchr(f[3], 't')) gtk_widget_add_css_class(x, "limen-on");
+        gtk_widget_set_sensitive(x, strchr(f[3], 'u') != NULL);
+        gtk_widget_set_focusable(x, FALSE);   /* the text keeps the keys */
+        gtk_widget_set_focus_on_click(x, FALSE);
+        g_object_set_data(G_OBJECT(x), "limen-line", GINT_TO_POINTER(i));
+        g_signal_connect_data(x, "clicked", G_CALLBACK(on_marked), g_strdup(f[2]), (GClosureNotify)(void (*)(void))g_free, 0);
+      }
+      gtk_box_append(GTK_BOX(bar), x);
+    }
+    g_object_set_data(G_OBJECT(bar), "limen-as", w->marks);
+  }
+  GdkRectangle first, last;
+  gtk_text_view_get_iter_location(t, &a, &first);
+  gtk_text_view_get_iter_location(t, &b, &last);
+  int wide, high, room = gtk_widget_get_width(u->inner) - gtk_text_view_get_left_margin(t) - 8;
+  gtk_widget_measure(bar, GTK_ORIENTATION_HORIZONTAL, -1, NULL, &wide, NULL, NULL);
+  gtk_widget_measure(bar, GTK_ORIENTATION_VERTICAL, -1, NULL, &high, NULL, NULL);
+  GdkRectangle seen;
+  gtk_text_view_get_visible_rect(t, &seen);
+  int x = first.x, y = first.y - high - 6;
+  if (y < seen.y) y = last.y + last.height + 6;
+  if (y + high > seen.y + seen.height) y = seen.y + 8;   /* both ends are out of sight */
+  if (x > room - wide) x = MAX(room - wide, 0);
+  gtk_text_view_move_overlay(t, bar, x, y);
+}
+static void ui_marks(Win *w, char **f, int n) {
+  if (w->marks) g_strfreev(w->marks);
+  w->marks = g_new0(char *, n * 4 + 1);
+  for (int i = 0; i < n * 4; i++) w->marks[i] = g_strdup(f[i]);
+  w->marks_n = n;
+  GHashTableIter it;
+  gpointer v;
+  g_hash_table_iter_init(&it, ui_all);
+  while (g_hash_table_iter_next(&it, NULL, &v)) {
+    Ui *u = v;
+    if (u->kind != 'e' || ui_win_of(u->outer) != w) continue;
+    GtkWidget *bar = g_object_get_data(G_OBJECT(u->inner), "limen-marks");
+    if (bar) g_object_set_data(G_OBJECT(bar), "limen-as", NULL);
+    write_settles(u);
   }
 }
 static void on_place(GtkListBox *l, GtkListBoxRow *row, gpointer d) {
@@ -1539,6 +1640,7 @@ static void ui_win_free(gpointer p) {
   Win *w = p;
   ui_forget(w->page);
   gtk_window_destroy(GTK_WINDOW(w->window));
+  g_strfreev(w->marks);
   g_free(w);
 }
 static void ui_show(Win *w, Ui *u) {
@@ -1583,7 +1685,7 @@ static void ui_defaults(void) {
 /* raw is the third field, as it came */
 static void ui_do(char **f, int n, const char *raw, size_t len) {
   if (f[0][0] == 'N') { ui_new(atoi(f[1]), f[2][0]); return; }
-  if (strchr("WXMCBSQL", f[0][0])) {   /* a window's */
+  if (strchr("WXMCBSQLZ", f[0][0])) {   /* a window's */
     Win *w = ui_win(atoi(f[1]));
     if (f[0][0] == 'W') { if (w) gtk_window_set_title(GTK_WINDOW(w->window), f[2]); else ui_win_new(atoi(f[1]), f[2], 480, 360); }
     else if (!w) return;
@@ -1591,6 +1693,7 @@ static void ui_do(char **f, int n, const char *raw, size_t len) {
     else if (f[0][0] == 'M') ui_menus(w, f + 2, (n - 2) / 4);
     else if (f[0][0] == 'B') ui_tools(w, f + 2, (n - 2) / 4);
     else if (f[0][0] == 'S') ui_side(w, n > 2 ? atoi(f[2]) : -1, f + 3, n > 2 ? (n - 3) / 3 : -1);
+    else if (f[0][0] == 'Z') ui_marks(w, f + 2, (n - 2) / 4);
     else if (f[0][0] == 'L') ui_name(w, f + 2, n - 2);
     else if (f[0][0] == 'Q') ui_search(w, f + 2, n - 2);
     else ui_show(w, ui_get(f[2]));

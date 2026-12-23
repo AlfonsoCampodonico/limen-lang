@@ -1,0 +1,81 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "grant-folder",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "folder=one=one",
+        "--grant",
+        "folder=two=two:ro",
+        "--grant",
+        "fs=three"
+      ],
+      "exit": 0,
+      "stdout": "one: a\ntwo: b\nout: denied, fs: path escapes the granted directory\nnone: denied, fs: not granted (run with --grant fs=DIR)\nfs: c\nread-only: denied, fs: this capability is read-only\nwritten: yes\nmoved: yes\n"
+    },
+    {
+      "name": "grant-folder-shape",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "folder=one"
+      ],
+      "exit": 2,
+      "stderr_has": [
+        "folder grant: write folder=NAME=DIR, or folder=NAME=DIR:ro"
+      ]
+    },
+    {
+      "name": "grant-folder-twice",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "folder=a=one",
+        "--grant",
+        "folder=a=two"
+      ],
+      "exit": 2,
+      "stderr_has": [
+        "folder grant: two have the same name"
+      ]
+    },
+    {
+      "name": "grant-folder-exec",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "folder=a=one",
+        "--grant",
+        "exec=ls"
+      ],
+      "exit": 2,
+      "stderr_has": [
+        "folder grant: not together with an exec grant"
+      ]
+    },
+    {
+      "name": "grant-folder-nowhere",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "folder=a=gone"
+      ],
+      "exit": 2,
+      "stderr_has": [
+        "folder grant: no such directory gone"
+      ]
+    }
+  ]
+}
