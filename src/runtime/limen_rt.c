@@ -917,17 +917,16 @@ W_RT uint64_t w_siphash13(const unsigned char *in, size_t len) {
     memcpy(&m, in, 8);
     v3 ^= m; W_SIPROUND; v0 ^= m;
   }
-  uint64_t b = (uint64_t)len << 56;
-  switch (len & 7) {
-    case 7: b |= (uint64_t)in[6] << 48; /* fallthrough */
-    case 6: b |= (uint64_t)in[5] << 40; /* fallthrough */
-    case 5: b |= (uint64_t)in[4] << 32; /* fallthrough */
-    case 4: b |= (uint64_t)in[3] << 24; /* fallthrough */
-    case 3: b |= (uint64_t)in[2] << 16; /* fallthrough */
-    case 2: b |= (uint64_t)in[1] << 8; /* fallthrough */
-    case 1: b |= (uint64_t)in[0]; break;
-    default: break;
-  }
+  /* the bytes left, the first the lowest, under the length */
+  uint64_t b = 0;
+  size_t left = len & 7;
+  if (left && len >= 8) { memcpy(&b, in + left - 8, 8); b >>= 64 - 8 * left; }
+  else if (left >= 4) {
+    uint32_t lo, hi;
+    memcpy(&lo, in, 4); memcpy(&hi, in + left - 4, 4);
+    b = (uint64_t)lo | (uint64_t)hi << (8 * (left - 4));
+  } else if (left) b = (uint64_t)in[0] | (uint64_t)in[left / 2] << (8 * (left / 2)) | (uint64_t)in[left - 1] << (8 * (left - 1));
+  b |= (uint64_t)len << 56;
   v3 ^= b; W_SIPROUND; v0 ^= b;
   v2 ^= 0xff;
   W_SIPROUND; W_SIPROUND; W_SIPROUND;
@@ -1507,19 +1506,25 @@ static void w_map_each(WMapAny *m, const WPair *t, void (*k)(void *), void (*v)(
 }
 W_RT void w_map_kids(void *m, const WPair *t) { w_map_each((WMapAny *)m, t, t->k.drop, t->v.drop); }
 W_RT void w_map_share_kids(void *m, const WPair *t) { w_map_each((WMapAny *)m, t, t->k.share, t->v.share); }
-static int64_t w_map_find(WMapAny *m, void *k, const WPair *t) {
+/* the place in idx of k, whose hash is h: where it would go if it is not there */
+static uint64_t w_map_place(WMapAny *m, void *k, uint64_t h, const WPair *t) {
   uint64_t mask = (uint64_t)m->icap - 1;
-  for (uint64_t h = w_key_hash(k, t) & mask;; h = (h + 1) & mask) {
-    int64_t j = ((int64_t *)m->idx)[h];
-    if (j < 0) return -1;
-    if (((uint8_t *)m->live)[j] && w_key_same(w_nth(m->keys, j, t->k.size), k, t)) return j;
+  int64_t tag = W_IDX_TAG(h);
+  for (h &= mask;; h = (h + 1) & mask) {
+    int64_t e = ((int64_t *)m->idx)[h];
+    if (e == -1 || ((uint64_t)(e ^ tag) >> W_IDX_BITS == 0 && w_key_same(w_nth(m->keys, W_IDX_AT(e), t->k.size), k, t))) return h;
   }
 }
-/* the first free place of idx for entry j */
-static void w_map_place(WMapAny *m, int64_t j, const WPair *t) {
-  uint64_t mask = (uint64_t)m->icap - 1, h = w_key_hash(w_nth(m->keys, j, t->k.size), t) & mask;
-  while (((int64_t *)m->idx)[h] >= 0) h = (h + 1) & mask;
-  ((int64_t *)m->idx)[h] = j;
+static void w_map_index(WMapAny *m, const WPair *t) {
+  uint64_t mask = (uint64_t)m->icap - 1;
+  int64_t *idx = (int64_t *)m->idx;
+  memset(idx, 0xff, (size_t)m->icap * sizeof(int64_t));
+  for (int64_t j = 0; j < m->n; j++) {
+    uint64_t h = w_key_hash(w_nth(m->keys, j, t->k.size), t);
+    int64_t tag = W_IDX_TAG(h);
+    for (h &= mask; idx[h] != -1;) h = (h + 1) & mask;
+    idx[h] = tag | j;
+  }
 }
 static void w_map_rehash(WMapAny *m, int64_t cap, const WPair *t) {
   uint8_t *live = (uint8_t *)m->live;
@@ -1542,42 +1547,54 @@ static void w_map_rehash(WMapAny *m, int64_t cap, const WPair *t) {
   }
   int64_t icap = 16;
   while (icap < 2 * cap) icap *= 2;
-  w_free(m->idx);
-  m->idx = w_alloc(w_bytes(icap, sizeof(int64_t)));
-  m->icap = icap;
-  memset(m->idx, 0xff, (size_t)icap * sizeof(int64_t));
-  for (int64_t j = 0; j < m->n; j++) w_map_place(m, j, t);
+  if (icap != m->icap) {
+    w_free(m->idx);
+    m->idx = w_alloc(w_bytes(icap, sizeof(int64_t)));
+    m->icap = icap;
+  }
+  w_map_index(m, t);
 }
-static void w_map_insert(WMapAny *m, void *k, void *v, const WPair *t) {
+/* a new entry, whose key has the hash h and would go to place at, or anywhere (-1) */
+static void w_map_insert(WMapAny *m, void *k, void *v, uint64_t h, int64_t at, const WPair *t) {
   if (m->n == m->cap) {
-    if (m->cap > INT64_MAX / 4) w_oom();
+    if (m->cap > (int64_t)1 << (W_IDX_BITS - 2)) w_oom();
     w_map_rehash(m, m->len * 2 < m->cap ? m->cap : m->cap * 2, t);
+    at = -1;
   }
   int64_t j = m->n++;
   memcpy(w_nth(m->keys, j, t->k.size), k, (size_t)t->k.size);
   memcpy(w_nth(m->vals, j, t->v.size), v, (size_t)t->v.size);
   ((uint8_t *)m->live)[j] = 1;
   m->len++;
-  w_map_place(m, j, t);
+  int64_t *idx = (int64_t *)m->idx;
+  if (at < 0) {
+    uint64_t mask = (uint64_t)m->icap - 1, i = h & mask;
+    while (idx[i] != -1) i = (i + 1) & mask;
+    at = (int64_t)i;
+  }
+  idx[at] = W_IDX_TAG(h) | j;
 }
 W_RT void w_map_unique(void **p, const WPair *t) {
   WMapAny *m = (WMapAny *)*p;
   if (w_rc_unique(&m->rc)) return;
   WMapAny *c = (WMapAny *)w_map_new(t);
+  int64_t cap = c->cap;
+  while (cap < m->len) cap *= 2;
+  if (cap != c->cap) w_map_rehash(c, cap, t);
   for (int64_t i = 0; i < m->n; i++)
     if (((uint8_t *)m->live)[i]) {
       char *k = w_nth(m->keys, i, t->k.size), *v = w_nth(m->vals, i, t->v.size);
       if (t->k.dup) t->k.dup(k);
       if (t->v.dup) t->v.dup(v);
-      w_map_insert(c, k, v, t);
+      w_map_insert(c, k, v, w_key_hash(k, t), -1, t);
     }
   *p = c;
   if (w_rc_dec(&m->rc)) w_release(m);
 }
 W_RT void *w_map_get(void *o, void *k, const WPair *t) {
   WMapAny *m = (WMapAny *)o;
-  int64_t j = w_map_find(m, k, t);
-  return j < 0 ? NULL : w_nth(m->vals, j, t->v.size);
+  int64_t e = ((int64_t *)m->idx)[w_map_place(m, k, w_key_hash(k, t), t)];
+  return e == -1 ? NULL : w_nth(m->vals, W_IDX_AT(e), t->v.size);
 }
 W_RT void *w_map_slot(void *m, void *k, const char *where, const WPair *t) {
   void *v = w_map_get(m, k, t);
@@ -1594,9 +1611,10 @@ W_RT void *w_map_slot(void *m, void *k, const char *where, const WPair *t) {
 W_RT void w_map_put(void **p, void *k, void *v, const WPair *t) {
   w_map_unique(p, t);
   WMapAny *m = (WMapAny *)*p;
-  int64_t j = w_map_find(m, k, t);
-  if (j < 0) { w_map_insert(m, k, v, t); return; }
-  void *old = w_nth(m->vals, j, t->v.size);
+  uint64_t h = w_key_hash(k, t), at = w_map_place(m, k, h, t);
+  int64_t e = ((int64_t *)m->idx)[at];
+  if (e == -1) { w_map_insert(m, k, v, h, (int64_t)at, t); return; }
+  void *old = w_nth(m->vals, W_IDX_AT(e), t->v.size);
   if (t->k.drop) t->k.drop(k);
   if (t->v.drop) t->v.drop(old);
   memcpy(old, v, (size_t)t->v.size);
@@ -1604,12 +1622,15 @@ W_RT void w_map_put(void **p, void *k, void *v, const WPair *t) {
 W_RT void w_map_remove(void **p, void *k, const WPair *t) {
   w_map_unique(p, t);
   WMapAny *m = (WMapAny *)*p;
-  int64_t j = w_map_find(m, k, t);
-  if (j >= 0) {
-    if (t->k.drop) t->k.drop(w_nth(m->keys, j, t->k.size));
-    if (t->v.drop) t->v.drop(w_nth(m->vals, j, t->v.size));
+  uint64_t at = w_map_place(m, k, w_key_hash(k, t), t);
+  int64_t e = ((int64_t *)m->idx)[at];
+  if (e != -1) {
+    int64_t j = W_IDX_AT(e);
+    ((int64_t *)m->idx)[at] = W_IDX_GONE;
     ((uint8_t *)m->live)[j] = 0;
     m->len--;
+    if (t->k.drop) t->k.drop(w_nth(m->keys, j, t->k.size));
+    if (t->v.drop) t->v.drop(w_nth(m->vals, j, t->v.size));
   }
   if (t->k.drop) t->k.drop(k);
 }
@@ -1629,9 +1650,7 @@ W_RT void w_const_maps(WConstMaps *c) {
   w_const_lock();
   if (!c->ready) {
     for (int64_t i = 0; i < c->n; i++) {
-      WMapAny *m = c->maps[i].m;
-      memset(m->idx, 0xff, (size_t)m->icap * sizeof(int64_t));
-      for (int64_t j = 0; j < m->n; j++) w_map_place(m, j, c->maps[i].t);
+      w_map_index(c->maps[i].m, c->maps[i].t);
     }
     __atomic_store_n(&c->ready, 1, __ATOMIC_RELEASE);
   }
