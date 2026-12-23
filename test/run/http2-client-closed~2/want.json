@@ -1,0 +1,9 @@
+{
+  "kind": "tsan",
+  "file": "http2-client-closed.lmn",
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:0"],
+  "args": [],
+  "stdout": "whole: hello world then the end\ncut: hello  then Failed(\"http2: the server closed the connection\")\nsending: hello world then the end\n",
+  "stderr": "",
+  "exit": 0
+}

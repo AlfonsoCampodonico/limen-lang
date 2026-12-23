@@ -1,0 +1,67 @@
+use http2
+
+// A server that answers and closes at once: the client can no longer
+// acknowledge what came, and must still give the response.
+
+fn frame(kind: Int, flags: Int, id: Int, p: Bytes) -> Bytes {
+    let n = p.len()
+    bytes([n >> 16, n >> 8 & 255, n & 255, kind, flags, 0, 0, 0, id]) + p
+}
+
+// `:status 200` is entry 8 of the static table
+fn head() -> Bytes {
+    frame(1, 4, 1, bytes([136]))
+}
+
+// Answer the first request with `parts`, `gap` apart, and close with the
+// rest of what the client sent not read, which resets the connection.
+fn serve(root: Root, parts: List[Bytes], body: Bytes) -> Result[Str, IoError] {
+    let clock = root.clock
+    let l = root.listen.on("127.0.0.1:0")?
+    let addr = "127.0.0.1:{l.port()}"
+    let net = root.net
+    let closed: Chan[()] = channel(0)
+    let rs = group g {
+        g.go(|| {
+            let c = l.accept() ?? { return "" }
+            // the request is there, and stays unread
+            clock.sleep(100ms)
+            for p in parts {
+                let _ = c.write(p.to_str())
+            }
+            c.close()
+            closed.close()
+            ""
+        })
+        g.go(|| {
+            let c = http2.connect_plain(net, addr) ?? { return "no connection" }
+            let x = c.open("POST", "/", []) ?? { return "not opened" }
+            defer x.end()
+            closed.recv()
+            clock.sleep(50ms)
+            let sent = if body.is_empty() { Ok(()) } else { x.send(body) }
+            let mut got = ""
+            while true {
+                match x.read() {
+                    Ok(Some(b)) => {
+                        got = got + b.to_str()
+                    },
+                    Ok(None) => { return "{got} then the end" },
+                    Err(e) => { return "{got} then {e}" },
+                }
+            }
+            ""
+        })
+    }
+    Ok(rs[1])
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let settings = frame(4, 0, 0, bytes([]))
+    let hello = frame(0, 0, 1, "hello ".to_bytes())
+    let world = frame(0, 1, 1, "world".to_bytes())
+    root.stdout.print("whole: {serve(root, [settings + head() + hello + world], bytes([]))?}")
+    root.stdout.print("cut: {serve(root, [settings + head() + hello], bytes([]))?}")
+    root.stdout.print("sending: {serve(root, [settings + head() + hello + world], "more".to_bytes())?}")
+    Ok(())
+}
