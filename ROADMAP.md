@@ -310,6 +310,20 @@ kubeconfig.
   two workers, instead of a pass over every site for each change. A sync
   that panics is reported on stderr and tried again, as one that fails is.
 
+- A second operator, `examples/database_operator`, to find out what the
+  first did not (done): it keeps Postgres databases, so it has a finalizer,
+  Secrets and something outside the cluster to keep in step. Run in a k3s
+  cluster with its pods killed, its network cut and its Postgres stopped, it
+  showed that a `kube` request to an API server that no longer answers
+  waited for good. A leader so cut off never stopped leading, and a watch
+  never ended. Now `k.wait_to_lead` and `k.keep_leading` are the leader's
+  loops, with deadlines, in place of the ones each operator wrote, and every
+  TCP connection has keep-alive probes. Also new for it: `k.patch`, the
+  finalizer functions, `postgres.literal` and `postgres.password_verifier`.
+- Open: a `kube.Client` opens a connection, with its TLS handshake, for each
+  request; one kept open would save the API server and the operator both.
+  An `ExecClient` has no `wait_to_lead` and `keep_leading`.
+
 ## 0.9: installing and sharing
 
 - The outside security review of the sandbox and the capability checks,

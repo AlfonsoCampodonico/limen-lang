@@ -1,4 +1,6 @@
 use postgres
+use secret
+use url
 
 struct Sample {
     id: Int,
@@ -33,6 +35,18 @@ fn main(root: Root) -> Result[(), IoError] {
     db.exec(postgres.raw("INSERT INTO samples VALUES ($1, $2, $3, $4, $5)", postgres.values({ s with id: 2, note: Some(`é "quoted"`), flag: false })))?
     let back: List[Sample] = db.all(postgres"SELECT * FROM samples ORDER BY id")?
     root.stdout.print("{back}")
+
+    // a role whose password the server is told only the verifier of, with
+    // every character that would need care in a statement
+    let hard = "it's \\ $1 --"
+    let role = postgres.ident("lim'en")
+    db.exec(postgres"DROP ROLE IF EXISTS {role}")?
+    db.exec(postgres"CREATE ROLE {role} LOGIN PASSWORD {postgres.literal(postgres.password_verifier(root.rand, secret.hide(hard)))}")?
+    db.exec(postgres"COMMENT ON ROLE {role} IS {postgres.literal(hard)}")?
+    let note = db.query_one(postgres"SELECT shobj_description(oid, 'pg_authid') AS note FROM pg_roles WHERE rolname = {"lim'en"}")?
+    root.stdout.print("comment kept: {note?.text("note") == Some(hard)}")
+    root.stdout.print("verifier: {login(root, "postgres://{url.encode("lim'en")}:{url.encode(hard)}@127.0.0.1:PGPORT/app?sslmode=disable", false)}")
+    db.exec(postgres"DROP ROLE {role}")?
 
     // many rows: the reply arrives over many reads
     db.exec(postgres"INSERT INTO samples SELECT g, 'n' || g, g / 7.0, '\\x00', g % 2 = 0 FROM generate_series(3, 20002) g")?
