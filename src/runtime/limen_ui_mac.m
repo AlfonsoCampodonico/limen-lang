@@ -898,6 +898,7 @@ static NSString *ui_key(NSEvent *e) {
 // for text that is styled: the size of its letters, how wide its lines are,
 // or 0, and what hears where a press on what leads somewhere was, in bytes
 @property CGFloat size, measure;
+@property (copy) NSString *hint;   // what stands there while there is no text
 @property (copy) void (^led)(NSUInteger at);
 @end
 @interface LimenEdit : NSTextField
@@ -1343,6 +1344,7 @@ static char *sketch_key(const UiMark *m, double x, double y, size_t *len) {
 }
 @end
 
+static NSDictionary *ui_writing(LimenEditor *t);
 @implementation LimenEditor
 // What is typed beside a sign that is not seen is seen.
 - (void)setTypingAttributes:(NSDictionary<NSAttributedStringKey, id> *)had {
@@ -1360,6 +1362,20 @@ static char *sketch_key(const UiMark *m, double x, double y, size_t *len) {
 - (void)setFrameSize:(NSSize)z {
   [self margins:z.width];
   [super setFrameSize:z];
+}
+- (void)drawRect:(NSRect)dirty {
+  [super drawRect:dirty];
+  if (!self.hint.length || self.textStorage.length) return;
+  NSMutableDictionary *a = [ui_writing(self) mutableCopy];
+  a[NSForegroundColorAttributeName] = NSColor.placeholderTextColor;
+  NSPoint o = self.textContainerOrigin;
+  CGFloat pad = self.textContainer.lineFragmentPadding;
+  [self.hint drawInRect:NSMakeRect(o.x + pad, o.y, self.textContainer.size.width - 2 * pad, CGFLOAT_MAX) withAttributes:a];
+}
+// The hint goes with the first letter, and is back with the last.
+- (void)didChangeText {
+  [super didChangeText];
+  if (self.hint.length) self.needsDisplay = YES;
 }
 - (void)mouseDown:(NSEvent *)e {
   NSEventModifierFlags held = NSEventModifierFlagShift | NSEventModifierFlagCommand | NSEventModifierFlagOption | NSEventModifierFlagControl;
@@ -2086,6 +2102,12 @@ static void ui_tint(LimenUi *u, const char *s, BOOL late) {
     t.defaultParagraphStyle = lines;
     if (g.size > 0) [t margins:NSWidth(t.frame)];
     else t.textContainerInset = ui_has_ink(UI_PAPER) ? NSMakeSize(20, 22) : NSMakeSize(10, 12);
+  }
+  NSString *hint = [[NSString alloc] initWithBytes:g.hint length:g.len encoding:NSUTF8StringEncoding] ?: @"";
+  if (!(t.hint.length ? [t.hint isEqual:hint] : !hint.length)) {
+    t.hint = hint;
+    t.accessibilityPlaceholderValue = hint;
+    t.needsDisplay = YES;
   }
   NSDictionary *plain = ui_writing(t);
   NSFont *letters = plain[NSFontAttributeName];
@@ -2985,7 +3007,10 @@ static void ui_win_new(int ident, NSString *title, CGFloat width, CGFloat height
   x.title = title;
   x.delegate = ui_target;
   x.toolbarStyle = NSWindowToolbarStyleUnified;
-  if (ui_has_ink(UI_PAPER)) x.backgroundColor = ui_ink(UI_PAPER, nil);
+  if (ui_has_ink(UI_PAPER)) {   // the bar over it too, not what is behind the window
+    x.backgroundColor = ui_ink(UI_PAPER, nil);
+    x.titlebarAppearsTransparent = YES;
+  }
   w.ident = ident;
   w.window = x;
   w.page = [[NSView alloc] init];

@@ -930,7 +930,7 @@ static void write_place(Ui *u, char **f, gboolean late) {
    along some paragraphs, and its lines no wider than they should be. */
 typedef struct { int at; double w, h, drop, left; UiSketch *s; } LimenShown;   /* `left` is where its line starts, when it does so */
 typedef struct { int from, to; GdkRGBA color; } LimenSide;
-typedef struct { GtkTextView parent; Ui *of; GArray *shown, *sides; double measure; int margin; } LimenText;
+typedef struct { GtkTextView parent; Ui *of; GArray *shown, *sides; double measure, size; int margin; char *hint; } LimenText;
 typedef struct { GtkTextViewClass parent; } LimenTextClass;
 G_DEFINE_TYPE(LimenText, limen_text, GTK_TYPE_TEXT_VIEW)
 /* the letters of a line, from its baseline up and down */
@@ -964,6 +964,25 @@ static void text_layer(GtkTextView *t, GtkTextViewLayer layer, GtkSnapshot *snap
       gtk_text_buffer_get_iter_at_offset(b, &i, e->to);
       gtk_text_view_get_line_yrange(t, &i, &y, &h);
       gtk_snapshot_append_color(snap, &e->color, &GRAPHENE_RECT_INIT((float)x->margin, (float)top, 3, (float)(y + h - top)));
+    }
+    if (x->hint && *x->hint && !gtk_text_buffer_get_char_count(b)) {
+      PangoLayout *l = gtk_widget_create_pango_layout(GTK_WIDGET(t), x->hint);
+      PangoFontDescription *f = pango_font_description_copy(pango_context_get_font_description(pango_layout_get_context(l)));
+      pango_font_description_set_family(f, "monospace");
+      if (x->size > 0) pango_font_description_set_absolute_size(f, x->size * PANGO_SCALE);
+      pango_layout_set_font_description(l, f);
+      pango_font_description_free(f);
+      pango_layout_set_width(l, MAX(gtk_widget_get_width(GTK_WIDGET(t)) - 2 * x->margin, 1) * PANGO_SCALE);
+      GdkRGBA c;
+      gtk_widget_get_color(GTK_WIDGET(t), &c);
+      c.alpha *= 0.45f;
+      gtk_text_buffer_get_start_iter(b, &i);
+      gtk_text_view_get_iter_location(t, &i, &r);
+      gtk_snapshot_save(snap);
+      gtk_snapshot_translate(snap, &GRAPHENE_POINT_INIT((float)x->margin, (float)r.y));
+      gtk_snapshot_append_layout(snap, l, &c);
+      gtk_snapshot_restore(snap);
+      g_object_unref(l);
     }
     return;
   }
@@ -1007,6 +1026,7 @@ static void text_gone(GObject *o) {
   text_empty(x);
   g_array_unref(x->shown);
   g_array_unref(x->sides);
+  g_free(x->hint);
   G_OBJECT_CLASS(limen_text_parent_class)->finalize(o);
 }
 /* A press on a look that leads somewhere is the program's. */
@@ -1061,6 +1081,10 @@ static void write_tint(Ui *u, const char *s, gboolean late) {
   text_empty(x);
   UiPage g = ui_page(s);
   x->measure = g.measure;
+  x->size = g.size;
+  g_free(x->hint);
+  x->hint = g_strndup(g.hint, g.len);
+  gtk_widget_queue_draw(u->inner);
   text_margins(x, gtk_widget_get_width(u->inner));
   char *text = gtk_text_buffer_get_text(b, &from, &to, TRUE);
   gint64 n = (gint64)strlen(text), was = 0;

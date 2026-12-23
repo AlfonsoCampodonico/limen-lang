@@ -4983,6 +4983,7 @@ It writes what is typed, with no curly quotes or corrections, and has the platfo
 - `looks`, a list of `ui.Look`, for parts of the text, one after the other. `ui.look(from, to, ink)` is a part, in bytes, in another colour, and its fields are what else differs: `size`, how many times the page's own, `bold`, `italic`, `struck`, `ground`, the ink under it, `leads`, whether a press on it is a message, and `shown`, a `ui.Guise`: `Itself`, `Nothing`, for signs that are not to be seen, or `Instead(picture, drop)`, a `Picture` in its place that goes `drop` under the line the letters stand on. What is not seen is in the text all the same: the caret goes through it, and it is copied with the rest. Looks that lead and touch are one to press.
 - `blocks`, a list of `ui.Block`, for whole lines. `ui.block(from, to)` goes from where a line starts to where one ends, and its fields are the room `before` the first line and `after` the last, how far the lines are `inset`, how much less (`hang`) the first line of each paragraph is, the `ground` under them all, and the ink of a line along their `side`.
 - `size`, how large the letters are, and `measure`, how wide the lines are at most; they are then in the middle. 0.0, as `ui.draft` has them, is what the platform has, and all the room.
+- `hint`, what stands in it, faint, while there is no text, as in a `Field`. An `Editor` has it too. It does not show on iOS yet.
 
 ```
 let title = { ui.look(2, 7, ui.Plain) with size: 1.6, bold: true }
