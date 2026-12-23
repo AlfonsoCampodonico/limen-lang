@@ -2844,7 +2844,8 @@ upat       = "_" | IDENT | tuplepat ;
   - **Grants.** Nobody starts an app with `--grant`, so they are in it: the `[grants]` of limen.toml, and those given to the build, `limen build --target ios-simulator todo.lmn --grant ui=window --grant fs=.`. They are readable in the app's `Info.plist` (`LimenGrants`), which its signature covers. `ui=window` has to be among them.
   - **Files.** An app on iOS has a directory of its own and no other. A relative path is in its `Documents`, and so are the directories of the `fs` and `folder` grants, which are made when the app starts: `fs = "."` is all of `Documents`. An absolute directory, or one with `..`, is refused.
   - **The sandbox.** iOS shuts in every app itself and takes no profile from it, so Limen's own (section 9) is not there. The capability checks are.
-  - **What is not there.** An `exec` grant is refused, since an app cannot start programs. TLS needs an OpenSSL built for iOS in `LIMEN_TARGET_LIBS`.
+  - **What is not there.** An `exec` grant is refused, since an app cannot start programs.
+  - **TLS.** `https://` and the rest of TLS work as elsewhere, with the OpenSSL that the first build downloads. Whom to trust the app asks iOS (Security.framework), so what the user or a company's profile adds counts too. `net.trusting(ca)` still trusts its own certificates only.
   - **Tests** (`--tests`) build a program and not an app, for `xcrun simctl spawn booted`.
 - **WebAssembly.** `limen build --target wasi-wasm32 FILE` compiles the program with Zig to a `.wasm` file for WASI (preview 1). A program that waits (it uses `group`, channels, timers, `Shared`, `select`, or in a library `Net` or a function from JavaScript) also needs Binaryen's `wasm-opt` on the PATH (`brew install binaryen`, `npm install -g binaryen`), which makes a function able to stop and go on. `LIMEN_TARGET_CC` names another clang with a WASI C library, `"/opt/wasi-sdk/bin/clang --target=wasm32-wasip1"`.
 
