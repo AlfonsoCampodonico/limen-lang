@@ -1,0 +1,60 @@
+// Structs of 3, 5, 6 and 7 bytes inside structs and enums whose own size is
+// a whole number of words.
+struct Three {
+    a: Bool,
+    b: Bool,
+    c: Bool,
+}
+
+struct Six {
+    a: Int16,
+    b: UInt16,
+    c: Int16,
+}
+
+struct Empty {}
+
+struct Holds {
+    n: Int,
+    t: Three,
+    s: Six,
+}
+
+struct Marked {
+    n: Int,
+    e: Empty,
+}
+
+enum Shape {
+    Flat(Three),
+    Deep(Six, Bool),
+    Not,
+}
+
+fn three(x: Int) -> Option[Three] {
+    if x > 1 { Some(Three { a: true, b: false, c: x > 5 }) } else { None }
+}
+
+fn holds(x: Int) -> Holds {
+    Holds { n: x, t: Three { a: x > 1, b: x > 2, c: x > 3 }, s: Six { a: -1, b: 65535, c: 7 } }
+}
+
+fn shape(x: Int) -> Shape {
+    match x {
+        0 => Flat(Three { a: false, b: true, c: true }),
+        1 => Deep(Six { a: 1, b: 2, c: -3 }, true),
+        _ => Not,
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print("{three(1)} {three(4)} {three(6)}")
+    let mut h = holds(3)
+    h.t.c = true
+    h.s.b = 9
+    out.print("{h} {h.t == holds(4).t}")
+    out.print("{shape(0)} {shape(1)} {shape(2)}")
+    let kept = [three(6), None].flat_map(|t| if let Some(x) = t { [x] } else { [] }).map(|t| (t, t.c))
+    out.print("{kept} {Marked { n: 4, e: Empty {} }}")
+}

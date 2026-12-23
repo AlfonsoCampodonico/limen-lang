@@ -1,0 +1,665 @@
+// `limen gen HEADER.h --lib NAME`: the declarations of a C library, from its
+// header, as a module: a `foreign` block with its functions and the structs
+// they pass by value, and its constants. No C compiler is needed: the
+// header is read by selfhost/cpre.lmn (the preprocessor) and
+// selfhost/cdecl.lmn (the declarations).
+//
+// What is C's becomes, where a function takes it:
+//
+//   int, uint8_t, long, enum E ...     the integer type of its width; size_t
+//                                      is Int, a length as Limen has them
+//   double, float                      Float, Float32
+//   _Bool                              UInt8 (a Limen Bool is C's int)
+//   const char *                       Str
+//   const void *, const uint8_t *,     Bytes: an array of them, whose length
+//   const int * ...                    the caller passes
+//   char *, uint8_t *                  mut Bytes: a buffer C fills
+//   int *, size_t *, T **              mut: one number or pointer C reads
+//                                      and may change
+//   R (*)(A, B)                        a callback, fn(A, B) -> R
+//   struct S                           the same struct, by value
+//   any other pointer                  Handle
+//
+// and as a result a number, a struct, Str for a `const char *` (copied) and
+// Handle for every other pointer. A header does not say whether an `int *`
+// is one number or many, nor whether a pointer may be NULL, so `--as` says
+// otherwise for one parameter: `--as sqlite3_open_v2.zVfs=Handle`.
+//
+// `#define`s and enumerators with a value become functions that give it,
+// `SQLITE_OK()`. What has none, and the functions Limen cannot call, are
+// listed at the end of the file with the reason.
+use builtins
+use cdecl
+use cpre
+use ffi
+use json
+use schemagen
+
+pub struct Opts {
+    // the header as the command names it
+    pub header: Str,
+    pub lib: Str,
+    // -I directories, searched before the system's
+    pub dirs: List[Str],
+    // -D macros, NAME or NAME=VALUE
+    pub defines: List[Str],
+    // --as: `function.parameter`, or `function` for its result, and what
+    // it is to be
+    pub choices: List[(Str, Str)],
+    // the functions to declare `blocking`
+    pub blocking: List[Str],
+}
+
+struct Gen {
+    d: cdecl.Decls,
+    o: Opts,
+    // the --as choices no function has asked for yet
+    left: Map[Str, Bool],
+    // the structs passed by value: their names and declarations
+    structs: Map[Str, (Str, Str)],
+    // the names given out: functions and constants, and types
+    fns: Map[Str, Bool],
+    types: Map[Str, Bool],
+}
+
+// Where the system keeps its headers.
+pub fn system_dirs(os: Str, arch: Str, sdk: Str) -> List[Str] {
+    if os == "macos" {
+        let sdks = if sdk == "" { ["/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk", "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"] } else { [sdk] }
+        return ["/usr/local/include", "/opt/homebrew/include"] + sdks.map(|s| s + "/usr/include")
+    }
+    let triple = if arch == "arm64" { "aarch64" } else { "x86_64" }
+    ["/usr/local/include", "/usr/include/{triple}-linux-gnu", "/usr/include"]
+}
+
+// The module's text, or what is wrong with the header or the options.
+pub fn generate(o: Opts, os: Str, arch: Str, system: List[Str], read: fn(Str) -> Option[Str]) -> Result[Str, Str] {
+    let p = cpre.preprocess(o.header, os, arch, o.defines, o.dirs, system, read)?
+    let own = |file: Int| p.files[file].own
+    let d = cdecl.read(p, os, arch)
+    let mut left: Map[Str, Bool] = map()
+    for c in o.choices {
+        left[c.0] = true
+    }
+    let mut g = Gen { d, o, left, structs: map(), fns: map(), types: map() }
+    for n in builtins.functions() + ["main", "Some", "None", "Ok", "Err"] {
+        g.fns[n] = true
+    }
+    let mut skipped: List[(Str, Str)] = []
+    let mut funcs: List[Str] = []
+    let mut taken = 0
+    for f in one_each(d.funcs.filter(|f| own(f.file) && !f.name.starts_with("__"))) {
+        match g.func(f)? {
+            Ok(text) => {
+                funcs.push(text)
+                taken = taken + 1
+            },
+            Err(why) => skipped.push((f.name, why)),
+        }
+    }
+    for b in o.blocking {
+        if !d.funcs.any(|f| f.name == b && own(f.file)) {
+            return Err("--blocking {b}: {o.header} declares no such function")
+        }
+    }
+    if let Some(c) = g.left.keys().first() {
+        let fun = c.split(".")[0]
+        return Err(match d.funcs.find(|f| f.name == fun && own(f.file)) {
+            None => "--as {c}: {o.header} declares no function {fun}",
+            Some(f) if f.args.is_empty() => "--as {c}: {fun} has no parameters",
+            Some(f) => "--as {c}: {fun}'s parameters are {f.args.with_index().map(|a| param_name(a.1, a.0)).join(", ")}",
+        })
+    }
+    for v in one_each_var(d.vars.filter(|v| own(v.1))) {
+        skipped.push((v, "variables"))
+    }
+    let (consts, calls) = g.constants(p)
+    if funcs.is_empty() && consts.is_empty() {
+        return Err("{o.header} declares no functions or constants of its own{elsewhere(p, d, o.dirs + system)}")
+    }
+    let what = [("function", taken), ("constant", consts.len()), ("struct", g.structs.len())].filter(|w| w.1 > 0).map(|w| "{w.1} {w.0}{if w.1 == 1 { "" } else { "s" }}")
+    let mut out = "// Generated by `limen gen {command(o)}`: {what.join(", ")} of {base(o.header)}, read for {os}-{arch}.\n// Do not edit; run `limen gen` again when the library changes. See the end of the\n// file for what is left out.\n"
+    if !consts.is_empty() {
+        out = out + "\n" + consts.join("\n")
+    }
+    if funcs.any(|f| f.contains(": fn(")) {
+        out = out + "\n// A `fn(...)` below is called only while the call it is passed to runs. For one the\n// library keeps to call later, run it again with `--as FUNCTION.PARAMETER=Kept`.\n"
+    }
+    if !funcs.is_empty() {
+        let structs = g.structs.values().map(|s| s.1)
+        out = out + "\nforeign \"{o.lib}\" \{\n" + (structs + funcs).join("\n") + "}\n"
+    }
+    let lay = g.layouts(own)
+    if !lay.is_empty() {
+        out = out + "\n// Its structs in memory, for one reached through a Handle: the size, then where\n// each field starts, in bytes.\n" + lay.map(|l| wrapped(l)).join("")
+    }
+    let unread = d.unread.filter(|u| own(u.0)).map(|u| "{base(p.files[u.0].path)}:{u.1}")
+    if !(skipped.is_empty() && calls.is_empty() && unread.is_empty()) {
+        out = out + "\n// Left out:\n"
+        let mut by: Map[Str, Str] = map()
+        for (name, why) in skipped {
+            by[why] = match by.get(why) {
+                Some(names) => names + ", " + name,
+                None => name,
+            }
+        }
+        for (why, names) in by.entries() {
+            out = out + wrapped("{why}: {names}")
+        }
+        if !calls.is_empty() {
+            out = out + wrapped("macros with arguments: " + calls.join(", "))
+        }
+        if !unread.is_empty() {
+            out = out + wrapped("declarations that could not be read, at " + unread.join(", "))
+        }
+    }
+    Ok(out)
+}
+
+// The command line that makes the file again; the -I directories are the
+// machine's, not the library's.
+fn command(o: Opts) -> Str {
+    let quoted = |s: Str| if s.contains(" ") { "'{s}'" } else { s }
+    let mut s = "{if o.header.starts_with("/") { base(o.header) } else { o.header }} --lib {o.lib}"
+    for d in o.defines {
+        s = s + " -D " + quoted(d)
+    }
+    for c in o.choices {
+        s = s + " --as " + quoted("{c.0}={c.1}")
+    }
+    if o.blocking.is_empty() { s } else { s + " --blocking " + o.blocking.join(",") }
+}
+
+fn base(path: Str) -> Str {
+    path.split("/").last() ?? path
+}
+
+// A comment over as many lines as it takes.
+fn wrapped(text: Str) -> Str {
+    let mut out = ""
+    let mut line = "//  "
+    for w in text.split(" ") {
+        if line.len() + w.len() > 80 && line != "//  " {
+            out = out + line + "\n"
+            line = "//    "
+        }
+        line = line + " " + w
+    }
+    out + line + "\n"
+}
+
+// Where the functions are when the header has none of its own, as a header
+// that only includes the others does.
+fn elsewhere(p: cpre.Pre, d: cdecl.Decls, dirs: List[Str]) -> Str {
+    let mut seen: Map[Str, Int] = map()
+    for f in d.funcs {
+        let full = p.files[f.file].path
+        let dir = dirs.filter(|d| full.starts_with(d + "/")).max_by(|d| d.len()) ?? ""
+        let path = if dir == "" { full } else { full.slice(dir.len() + 1, full.len()) }
+        if f.is_static || p.files[f.file].own || f.name.starts_with("__") {
+            continue
+        }
+        seen[path] = (seen.get(path) ?? 0) + 1
+    }
+    let some = seen.entries().filter(|e| !e.0.starts_with("<")).sort_by(|e| -e.1).take(3).map(|e| e.0)
+    if some.is_empty() { "" } else { "; it includes {some.join(", ")}: name the one you need" }
+}
+
+// Each function once, a declaration before an inline definition of it.
+fn one_each(fs: List[cdecl.Func]) -> List[cdecl.Func] {
+    let mut by: Map[Str, cdecl.Func] = map()
+    for f in fs {
+        match by.get(f.name) {
+            Some(old) if !old.is_static || f.is_static => {},
+            _ => {
+                by[f.name] = f
+            },
+        }
+    }
+    by.values()
+}
+
+fn one_each_var(vs: List[(Str, Int)]) -> List[Str] {
+    let mut out: List[Str] = []
+    for v in vs {
+        if !v.0.starts_with("_") && !out.contains(v.0) {
+            out.push(v.0)
+        }
+    }
+    out
+}
+
+// ---------- types ----------
+
+// A type that is a number, by itself or as a struct's field.
+fn number(self: Gen, t: cdecl.CT) -> Option[Str] {
+    let mut t = t
+    while let Named(n) = t {
+        if ["size_t", "ssize_t", "ptrdiff_t"].contains(n) {
+            return Some("Int")
+        }
+        match self.d.types.get(n) {
+            Some(to) => {
+                t = to.0
+            },
+            None => {
+                return None
+            },
+        }
+    }
+    match t {
+        Char => Some("Int8"),
+        Bool8 => Some("UInt8"),
+        Integer(un, bits) => Some(whole(un, bits)),
+        Enum(k) => self.d.enums.get(k).map(|e| whole(e.0, e.1)),
+        Real(bits) => Some(if bits == 32 { "Float32" } else { "Float" }),
+        _ => None,
+    }
+}
+
+fn whole(un: Bool, bits: Int) -> Str {
+    if un { "UInt{bits}" } else if bits == 64 { "Int" } else { "Int{bits}" }
+}
+
+// Why a type does not cross, for the list of what is left out.
+fn odd(self: Gen, t: cdecl.CT) -> Str {
+    "`{self.d.spell(t, false, "")}` has no Limen type"
+}
+
+// How a parameter crosses when nothing says otherwise.
+fn pointer(self: Gen, to: cdecl.CT, is_const: Bool, is_array: Bool) -> Str {
+    match self.d.resolve(to) {
+        Char => if is_const { "Str" } else { "mut Bytes" },
+        Integer(_, 8) => if is_const { "Bytes" } else { "mut Bytes" },
+        Void => if is_const { "Bytes" } else { "Handle" },
+        Ptr(_, _) => if is_const || is_array { "Handle" } else { "mut Handle" },
+        _ => match self.number(to) {
+            Some(n) => if is_const { "Bytes" } else if is_array { "Handle" } else { "mut " + n },
+            None => "Handle",
+        },
+    }
+}
+
+// What C calls through a function pointer, as a callback's type; None when
+// a Limen function cannot be it.
+fn callback(self: Gen, ret: cdecl.CT, args: List[cdecl.Arg], variadic: Bool) -> Option[(List[Str], Str)] {
+    if variadic {
+        return None
+    }
+    let mut ps: List[Str] = []
+    for a in args {
+        ps.push(match self.d.resolve(a.ty) {
+            Ptr(to, k) => if k && self.d.resolve(to) == cdecl.Char { "Str" } else { "Handle" },
+            Arr(_, _, _) => "Handle",
+            _ => self.number(a.ty)?,
+        })
+    }
+    let r = match self.d.resolve(ret) {
+        Void => "",
+        Ptr(_, _) => "Handle",
+        _ => self.number(ret)?,
+    }
+    let floats = ps.filter(|p| p.starts_with("Float")).len()
+    if floats > ffi.max_floats() || ps.len() - floats > ffi.max_ints() || ps.contains("Float32") || r == "Float32" {
+        return None
+    }
+    Some((ps, r))
+}
+
+fn callback_text(c: (List[Str], Str), kept: Bool) -> Str {
+    let f = "fn({c.0.join(", ")})" + (if c.1 == "" { "" } else { " -> " + c.1 })
+    if kept { "Kept[{f}]" } else { f }
+}
+
+// The struct `t`, passed by value: its Limen name; Err says why it cannot be.
+fn by_value(mut self: Gen, key: Str, t: cdecl.CT) -> Result[Str, Str] {
+    let c = self.d.spell(t, false, "")
+    let no = |why: Str| Err("`{c}` by value, {why}")
+    let Some(r) = self.d.recs.get(key) else {
+        return no("which it does not declare")
+    }
+    let Some(fields) = r.fields else {
+        return no("which it does not declare")
+    }
+    if r.is_union {
+        return no("a union")
+    }
+    if self.d.offsets(key).is_none() {
+        return no("which is packed or has bit fields")
+    }
+    if fields.is_empty() || fields.len() > ffi.max_fields() {
+        return no("which has {fields.len()} fields: Limen passes up to {ffi.max_fields()}")
+    }
+    let mut lines: List[Str] = []
+    let mut names: Map[Str, Bool] = map()
+    for (i, f) in fields.with_index() {
+        let ty = match self.d.resolve(f.ty) {
+            Ptr(_, _) => "Handle",
+            _ => match self.number(f.ty) {
+                Some(n) => n,
+                None => {
+                    return no("whose field `{f.name}` is not a number or a pointer")
+                },
+            },
+        }
+        lines.push("        pub {unique(mut names, name(f.name, i))}: {ty},\n")
+    }
+    let plain = self.d.names.get(key) ?? base(key.replace(" ", "/"))
+    let want = schemagen.pascal(if plain.ends_with("_t") { plain.slice(0, plain.len() - 2) } else { plain })
+    // a struct keeps the name it was given first
+    if let Some(known) = self.structs.get(key) {
+        return Ok(known.0)
+    }
+    let n = unique(mut self.types, if want == "" || schemagen.builtin_type(want) { want + "Struct" } else { want })
+    self.structs[key] = (n, "    // {c}\n    pub struct {n} \{\n{lines.join("")}    }\n")
+    Ok(n)
+}
+
+// ---------- functions ----------
+
+fn unique(mut names: Map[Str, Bool], want: Str) -> Str {
+    let mut n = want
+    let mut k = 2
+    while names.contains(n) {
+        n = "{want}_{k}"
+        k = k + 1
+    }
+    names[n] = true
+    n
+}
+
+// A parameter's or field's name: C's, without the `__` a system header
+// puts before it.
+fn name(n: Str, i: Int) -> Str {
+    let mut s = n
+    while s.starts_with("_") {
+        s = s.slice(1, s.len())
+    }
+    if s == "" || s.contains("$") || s.bytes()[0] < 65 {
+        s = "a{i + 1}"
+    }
+    if schemagen.keyword(s) { s + "_" } else { s }
+}
+
+fn param_name(a: cdecl.Arg, i: Int) -> Str {
+    name(a.name, i)
+}
+
+// The --as choice for `key`, if there is one.
+fn choice(mut self: Gen, key: Str) -> Option[Str] {
+    self.left.remove(key)
+    self.o.choices.find(|c| c.0 == key).map(|c| c.1)
+}
+
+// The declaration of a function. The outer error is the command line's, the
+// inner one says why Limen cannot call it.
+fn func(mut self: Gen, f: cdecl.Func) -> Result[Result[Str, Str], Str] {
+    // asked first, so that a choice for a function left out is not an error
+    let chosen = f.args.with_index().map(|a| self.choice_at("{f.name}.{param_name(a.1, a.0)}"))
+    for (i, a) in f.args.with_index() {
+        self.left.remove("{f.name}.{param_name(a, i)}")
+    }
+    let result = self.choice(f.name)
+    if f.is_static {
+        return Ok(Err("inline, so in the header and not in the library"))
+    }
+    if !ffi.ident_ok(f.sym) {
+        return Ok(Err("a symbol Limen cannot name, `{f.sym}`"))
+    }
+    let mut params: List[Str] = []
+    let mut names: Map[Str, Bool] = map()
+    let mut ints = 0
+    let mut floats = 0
+    let mut calls_back = false
+    for (i, a) in f.args.with_index() {
+        let ty = match self.param(a.ty, a.is_const, chosen[i], "{f.name}.{param_name(a, i)}")? {
+            Ok(t) => t,
+            Err(why) => {
+                return Ok(Err(why))
+            },
+        }
+        match self.d.resolve(a.ty) {
+            Rec(k) => {
+                if f.variadic {
+                    return Ok(Err("a struct before the `...`"))
+                }
+                for x in self.d.recs.get(k).flat_map(|r| r.fields) ?? [] {
+                    if (self.number(x.ty) ?? "").starts_with("Float") {
+                        floats = floats + 1
+                    } else {
+                        ints = ints + 1
+                    }
+                }
+            },
+            Real(_) => {
+                floats = floats + 1
+            },
+            _ => {
+                ints = ints + 1
+            },
+        }
+        calls_back = calls_back || ty.starts_with("fn(")
+        let n = unique(mut names, param_name(a, i))
+        params.push(if ty.starts_with("mut ") { "mut {n}: {ty.slice(4, ty.len())}" } else { "{n}: {ty}" })
+    }
+    if ints > ffi.max_ints() || floats > ffi.max_floats() {
+        return Ok(Err("more arguments than Limen passes, {ffi.max_ints()} integers and pointers and {ffi.max_floats()} floats"))
+    }
+    if f.variadic {
+        if floats > 0 || ints == 0 || ints > ffi.max_fixed() {
+            return Ok(Err("not 1 to {ffi.max_fixed()} integers and pointers before the `...`"))
+        }
+        params.push("...")
+    }
+    let ret = match self.d.resolve(f.ret) {
+        Void => "",
+        Ptr(to, k) => match result {
+            Some("Str") => " -> Str",
+            Some("Handle") => " -> Handle",
+            Some(other) => {
+                return Err("--as {f.name}={other}: a pointer a function returns is Str or Handle")
+            },
+            None => if k && self.d.resolve(to) == cdecl.Char { " -> Str" } else { " -> Handle" },
+        },
+        Rec(k) => match self.by_value(k, f.ret) {
+            Ok(n) => " -> " + n,
+            Err(why) => {
+                return Ok(Err(why))
+            },
+        },
+        _ => match self.number(f.ret) {
+            Some(n) => " -> " + n,
+            None => {
+                return Ok(Err(self.odd(f.ret)))
+            },
+        },
+    }
+    if let Some(r) = result {
+        if ret != " -> " + r {
+            return Err("--as {f.name}={r}: it returns `{self.d.spell(f.ret, false, "")}`, not a pointer")
+        }
+    }
+    let blocking = self.o.blocking.contains(f.name)
+    if blocking && calls_back {
+        return Err("--blocking {f.name}: a blocking function cannot take a callback; say what it is with --as, Handle or Kept")
+    }
+    let n = unique(mut self.fns, if schemagen.keyword(f.name) || self.fns.contains(f.name) { f.name + "_" } else { f.name })
+    let sym = if n == f.sym { "" } else { " = \"{f.sym}\"" }
+    let doc = wrapped_c(self.d.prototype(f))
+    Ok(Ok("{doc}    pub {if blocking { "blocking " } else { "" }}fn {n}({params.join(", ")}){ret}{sym}\n"))
+}
+
+fn choice_at(self: Gen, key: Str) -> Option[Str] {
+    self.o.choices.find(|c| c.0 == key).map(|c| c.1)
+}
+
+fn wrapped_c(proto: Str) -> Str {
+    let mut out = ""
+    let mut line = "    //"
+    for w in proto.split(" ") {
+        if line.len() + w.len() > 95 && line != "    //" {
+            out = out + line + "\n"
+            line = "    //    "
+        }
+        line = line + " " + w
+    }
+    out + line + "\n"
+}
+
+// A parameter's type, with `mut ` before it when it is one. `chosen` is what
+// --as says it is, `key` how --as names it.
+fn param(mut self: Gen, t: cdecl.CT, held_const: Bool, chosen: Option[Str], key: Str) -> Result[Result[Str, Str], Str] {
+    let written = self.d.spell(t, false, "")
+    let (to, is_const, is_array) = match self.d.resolve(t) {
+        Ptr(to, k) => (to, k, false),
+        Arr(of, _, k) => (of, k || held_const, true),
+        // a function is passed as a pointer to it
+        Fun(r, a, v) => (cdecl.Fun(r, a, v), false, false),
+        other => {
+            if let Some(c) = chosen {
+                return Err("--as {key}={c}: it is `{written}`, not a pointer")
+            }
+            return Ok(match other {
+                Rec(k) => self.by_value(k, t),
+                _ => match self.number(t) {
+                    Some(n) => Ok(n),
+                    None => Err(self.odd(t)),
+                },
+            })
+        },
+    }
+    let called = match self.d.resolve(to) {
+        Fun(r, a, v) => Some(self.callback(r, a, v)),
+        _ => None,
+    }
+    let Some(c) = chosen else {
+        return Ok(Ok(match called {
+            Some(Some(cb)) => callback_text(cb, false),
+            Some(None) => "Handle",
+            None => self.pointer(to, is_const, is_array),
+        }))
+    }
+    if c == "Handle" {
+        return Ok(Ok("Handle"))
+    }
+    if let Some(cb) = called {
+        return match (c, cb) {
+            ("Kept", Some((ps, ""))) => Ok(Ok(callback_text((ps, ""), true))),
+            _ => Err("--as {key}={c}: a function pointer is Handle, or Kept when it returns nothing"),
+        }
+    }
+    match c {
+        "Str" | "Bytes" | "mut Bytes" => {
+            return Ok(Ok(c))
+        },
+        "mut" | "Out" => {},
+        _ => {
+            return Err("--as {key}={c}: a pointer is Handle, Str, Bytes, mut Bytes, mut or Out")
+        },
+    }
+    // one of what it points to
+    let one = match self.d.resolve(to) {
+        Ptr(_, _) => Some("Handle"),
+        Rec(k) if c == "mut" => match self.by_value(k, to) {
+            Ok(n) => Some(n),
+            Err(why) => {
+                return Err("--as {key}=mut: {why}")
+            },
+        },
+        _ => self.number(to),
+    }
+    match one {
+        Some("Float32") if c == "Out" => Err("--as {key}=Out: a `float *` is mut"),
+        Some(n) => Ok(Ok(if c == "Out" { "Out[{n}]" } else { "mut " + n })),
+        None => Err("--as {key}={c}: it is `{written}`, not a pointer to one number or pointer"),
+    }
+}
+
+// ---------- constants ----------
+
+// The constants the header defines, as functions, and the names of its
+// macros with arguments.
+fn constants(mut self: Gen, p: cpre.Pre) -> (List[Str], List[Str]) {
+    let mut out: List[Str] = []
+    let mut calls: List[Str] = []
+    let mut done: Map[Str, Bool] = map()
+    let mut p = p
+    let all = p.macros.values()
+    for (n, c) in self.d.consts.entries() {
+        if p.files[c.1].own && !n.starts_with("_") {
+            if let Some(text) = self.constant(n, c.0) {
+                out.push(text)
+                done[n] = true
+            }
+        }
+    }
+    for m in all {
+        if !p.files[m.file].own || m.name.starts_with("_") || p.guards.contains(m.name) || done.contains(m.name) {
+            continue
+        }
+        if m.params.is_some() {
+            calls.push(m.name)
+            continue
+        }
+        if m.body.is_empty() || m.body.any(|t| t.text == "__FILE__" || t.text == "__LINE__") {
+            continue
+        }
+        let toks = p.expand(m.body.map(|t| { t with hide: [m.name] }))
+        if let Some(v) = self.d.value(toks) {
+            if let Some(text) = self.constant(m.name, v) {
+                out.push(text)
+            }
+        }
+    }
+    (out, calls)
+}
+
+fn constant(mut self: Gen, n: Str, v: cpre.Val) -> Option[Str] {
+    let (ty, text) = match v {
+        IntVal(x, un, bits) => (whole(un, bits), if un && x < 0 { "({least(x)}).to_uint64()" } else { least(x) }),
+        Real(x, one) => {
+            if x - x != 0.0 {
+                return None
+            }
+            let digits = json.encode(x)
+            (if one { "Float32" } else { "Float" }, if digits.contains(".") || digits.contains("e") { digits } else { digits + ".0" })
+        },
+        Quoted(s) => {
+            if s.bytes().any(|b| b < 9 || (b > 13 && b < 32) || b > 126 || b == 11 || b == 12) {
+                return None
+            }
+            ("Str", schemagen.quote(s).replace("\r", "\\r"))
+        },
+        Addr(x) => ("Handle", "Handle \{ addr: {x} }"),
+    }
+    let name = unique(mut self.fns, if schemagen.keyword(n) { n + "_" } else { n })
+    Some("pub fn {name}() -> {ty} \{ {text} }\n")
+}
+
+// The least Int has no literal: its digits alone are too large.
+fn least(x: Int) -> Str {
+    if x == -9223372036854775807 - 1 { "-9223372036854775807 - 1" } else { "{x}" }
+}
+
+// Each of the header's structs with its fields' places.
+fn layouts(self: Gen, own: fn(Int) -> Bool) -> List[Str] {
+    let mut out: List[Str] = []
+    for (key, r) in self.d.recs.entries() {
+        if !own(r.file) || r.is_union || (key.contains("#") && !self.d.names.contains(key)) {
+            continue
+        }
+        let Some(fields) = r.fields else {
+            continue
+        }
+        let name = self.d.names.get(key) ?? key
+        // the C library's own, as with functions
+        if name.starts_with("__") || name.starts_with("struct __") {
+            continue
+        }
+        if let Some((at, size, _)) = self.d.offsets(key) {
+            let places = fields.zip(at).filter(|f| f.0.name != "").map(|f| "{f.0.name} {f.1}")
+            out.push("{name}: {size}; {places.join(", ")}")
+        }
+    }
+    out
+}

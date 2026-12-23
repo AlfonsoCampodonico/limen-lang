@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "struct-odd-sizes.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "None Some(Three { a: true, b: false, c: false }) Some(Three { a: true, b: false, c: true })\nHolds { n: 3, t: Three { a: true, b: true, c: true }, s: Six { a: -1, b: 9, c: 7 } } true\nFlat(Three { a: false, b: true, c: true }) Deep(Six { a: 1, b: 2, c: -3 }, true) Not\n[(Three { a: true, b: false, c: true }, true)] Marked { n: 4, e: Empty {  } }\n",
+  "stderr": "",
+  "exit": 0
+}
