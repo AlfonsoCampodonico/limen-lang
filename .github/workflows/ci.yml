@@ -33,11 +33,13 @@ on:
 # them all too). No Intel macOS: those runners are being retired (see
 # ROADMAP.md, 0.9).
 #
-# A newer push to a pull request cancels its older run; every commit to
-# main gets a run of its own that nothing cancels.
+# A newer push to a pull request cancels its older run, and a newer commit
+# to main cancels main's: runners, macOS's above all, are few, and the
+# newest commit has what the older ones brought. While merges keep coming,
+# none of them gets a full run until they stop.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.event_name, github.ref) }}
+  cancel-in-progress: true
 
 jobs:
   # Build and test, one platform at a time (platform.yml): each platform's
