@@ -17,6 +17,7 @@ typedef struct { void (*help)(const char *name); void (*files)(void); void (*con
 extern const WUiHooks *w_ui_hooks;
 #include "limen_ui_files.h"
 #include "limen_ui_clip.h"
+#include "limen_ui_font.h"
 #include "limen_ui_draw.h"
 typedef void (*UiEvent)(int64_t id, int64_t seq, int64_t value, const char *text);
 
@@ -222,6 +223,15 @@ static NSColor *sketch_color(const UiMark *m) {
   c = [c colorUsingColorSpace:NSColorSpace.sRGBColorSpace] ?: c;
   return [c colorWithAlphaComponent:c.alphaComponent * MAX(m->much, 0)];
 }
+// The fixed-width font of code: the program's own (limen_ui_font.h), or the
+// system's.
+static NSFont *ui_fixed(double size, int face) {
+  NSFont *f = CFBridgingRelease(ui_own_font(size, face));
+  if (f) return f;
+  f = [NSFont monospacedSystemFontOfSize:size weight:face & 1 ? NSFontWeightBold : NSFontWeightRegular];
+  if (face & 2) f = [NSFont fontWithDescriptor:[f.fontDescriptor fontDescriptorWithSymbolicTraits:f.fontDescriptor.symbolicTraits | NSFontDescriptorTraitItalic] size:size] ?: f;
+  return f;
+}
 // The system's font so large, bold (1), italic (2) or both, and how tall a
 // line of it is.
 typedef struct { double size; int face; CGFloat tall; __unsafe_unretained NSFont *font; } UiFace;
@@ -231,8 +241,8 @@ static const UiFace *sketch_face(double size, int face) {
   static unsigned next;
   for (int i = 0; i < 64 && had[i].font; i++) if (had[i].size == size && had[i].face == face) return &had[i];
   NSFont *f = face & 1 ? [NSFont boldSystemFontOfSize:size] : [NSFont systemFontOfSize:size];
-  if (face & 4) f = [NSFont monospacedSystemFontOfSize:size weight:face & 1 ? NSFontWeightBold : NSFontWeightRegular];
-  if (face & 2) f = [NSFont fontWithDescriptor:[f.fontDescriptor fontDescriptorWithSymbolicTraits:f.fontDescriptor.symbolicTraits | NSFontDescriptorTraitItalic] size:size] ?: f;
+  if (face & 4) f = ui_fixed(size, face);
+  else if (face & 2) f = [NSFont fontWithDescriptor:[f.fontDescriptor fontDescriptorWithSymbolicTraits:f.fontDescriptor.symbolicTraits | NSFontDescriptorTraitItalic] size:size] ?: f;
   unsigned at = next++ % 64;
   kept[at] = f;
   had[at] = (UiFace){ size, face, [@"x" sizeWithAttributes:@{ NSFontAttributeName: f }].height, f };
@@ -1224,7 +1234,7 @@ static void ui_new(int ident, char kind) {
       t.richText = NO;
       t.drawsBackground = NO;
       t.textContainerInset = NSMakeSize(6, 10);
-      t.font = [NSFont monospacedSystemFontOfSize:NSFont.smallSystemFontSize weight:NSFontWeightRegular];
+      t.font = ui_fixed(NSFont.smallSystemFontSize, 0);
       u.inner = t;
       x = s;
       break;
@@ -1241,7 +1251,7 @@ static void ui_new(int ident, char kind) {
       t.allowsUndo = YES;
       t.drawsBackground = NO;
       t.textContainerInset = NSMakeSize(10, 12);
-      t.font = [NSFont monospacedSystemFontOfSize:NSFont.systemFontSize weight:NSFontWeightRegular];
+      t.font = ui_fixed(NSFont.systemFontSize, 0);
       t.textColor = NSColor.textColor;
       NSMutableParagraphStyle *lines = [[NSMutableParagraphStyle alloc] init];
       lines.lineSpacing = 4;

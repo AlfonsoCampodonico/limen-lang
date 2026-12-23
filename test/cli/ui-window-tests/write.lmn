@@ -25,7 +25,7 @@ fn view(a: App) -> ui.Node[Msg] {
     ui.Column([
         ui.Row([ui.Button("Star", Star), ui.Button("Other", Other)]),
         ui.Grow(ui.Editor(ui.draft(n.file, n.text, n.from, n.to), "The note", |s, from, to| Wrote(s, from, to))),
-        ui.Drawing(ui.sketch(80.0, 20.0, [ui.Coded(0.0, 10.0, "let x = 1", 12.0, true, ui.Beside, ui.Plain)]), "some code"),
+        ui.Drawing(ui.sketch(80.0, 20.0, [ui.Coded(0.0, 10.0, "let x = 1", 12.0, true, false, ui.Beside, ui.Plain)]), "some code"),
     ])
 }
 

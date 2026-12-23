@@ -4872,7 +4872,7 @@ ui.Toolbar([ui.Action(ui.Plus, "New item", New), ui.Space, ui.Action(ui.Trash, "
 | `Disc(x, y, radius, ink)`, `Ring(x, y, radius, width, ink)` | a filled circle, or its line, from its middle |
 | `Words(x, y, text, size, side, ink)` | a line of text in the platform's font, `size` points tall, with `y` at its middle; `side` is `Beside`, starting at `x`, `Around` it or `Before` it |
 | `Lettered(x, y, text, size, bold, italic, side, ink)` | the same, in bold, italic or both |
-| `Coded(x, y, text, size, bold, side, ink)` | the same in the platform's fixed-width font, as code is written |
+| `Coded(x, y, text, size, bold, italic, side, ink)` | the same in the platform's fixed-width font, as code is written |
 | `Within(x, y, width, height, shapes)` | the shapes, seen only inside that box; one may hold another |
 | `Placed(x, y, picture)` | a `ui.Picture`, made by `ui.picture(width, height, shapes)`, with its top left corner there; what goes past its edges is not seen |
 
@@ -4954,6 +4954,8 @@ fn add_from(desk: Ui, inbox: Chan[Msg]) -> Result[(), IoError] {
     Ok(())
 }
 ```
+
+**Fonts.** `ui.code_font(ui, files) -> Result[(), IoError]`, called before `run`, has the program's own font stand where the platform's fixed-width one would: in `Coded`, `Editor` and `Text`. Each of `files` is the bytes of a TrueType or OpenType font, as `embed_bytes` gives them; which face it is, bold, italic, both or neither, is read from the font, and a face that no file has stays the platform's, as does a letter the font lacks. It needs `--grant ui=window` (`Err(Denied)` without it), gives `Err(Failed)` for bytes that are no font, and installs nothing: the font is the program's alone. On Linux code stays in the desktop's font.
 
 **Clipboard.** Under `--grant ui=clipboard`, `ui.copy(ui, text) -> Result[(), IoError]` puts text on the clipboard and `ui.paste(ui) -> Result[Option[Str], IoError]` gives the text there, whichever program it is from, or `None` when there is none. The user's own copying and pasting in a `Field` needs no grant: the text goes where the user puts it. Both take an open window (`Err(Failed)` without one, `Err(Denied)` without the grant). On Linux a window sees the clipboard while the user is in it, and what a program copied goes when it ends, unless the desktop keeps it. macOS may ask the user before a program pastes, and `paste` waits for the answer, so it belongs in a task and not in `step`.
 

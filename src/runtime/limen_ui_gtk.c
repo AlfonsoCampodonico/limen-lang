@@ -1586,6 +1586,13 @@ static int64_t ui_clip(char *text) {
   ui_clip_free(c);
   return got;
 }
+/* A font the program brings is for Apple's systems (limen_ui_font.h): here
+   code stays in the desktop's. Only what no font starts with is refused. */
+int64_t limen_ui_font(const uint8_t *from, int64_t n) {
+  static const char *const starts[] = { "\0\1\0\0", "OTTO", "true", "ttcf" };
+  for (int i = 0; n >= 4 && i < 4; i++) if (!memcmp(from, starts[i], 4)) return 1;
+  return 0;
+}
 int64_t limen_ui_copy(const char *text, int64_t len) { return ui_clip(g_utf8_make_valid(text, (gssize)len)); }
 int64_t limen_ui_paste(void) { return ui_clip(NULL); }
 

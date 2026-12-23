@@ -38,6 +38,7 @@ foreign "limen_ui" {
     fn limen_ui_open(title: Str, event: Kept[fn(Int, Int, Int, Str)]) -> Int32
     fn limen_ui_apply(ops: Str, len: Int)
     fn limen_ui_close()
+    fn limen_ui_font(from: Bytes, n: Int) -> Int
     blocking fn limen_ui_pick(kind: Str, title: Str, name: Str, kinds: Str) -> Int
     fn limen_ui_file_kind(id: Int) -> Str
     fn limen_ui_file_text(id: Int) -> Str
@@ -165,8 +166,8 @@ pub enum Shape {
     // a line of text in a face: its place, the text, how tall, bold, italic,
     // and the rest as in Words
     Lettered(Float, Float, Str, Float, Bool, Bool, Side, Ink),
-    // the same in the fixed-width font, for code: bold or not
-    Coded(Float, Float, Str, Float, Bool, Side, Ink),
+    // the same in the fixed-width font, as code is written
+    Coded(Float, Float, Str, Float, Bool, Bool, Side, Ink),
     // a picture with its top left corner there
     Placed(Float, Float, Picture),
     ..
@@ -596,7 +597,7 @@ fn lines(shapes: List[Shape], mut out: Str) {
             },
             Words(x, y, text, size, side, ink) => written(x, y, text, size, 0, side, ink, mut out),
             Lettered(x, y, text, size, bold, italic, side, ink) => written(x, y, text, size, face_of(bold, italic), side, ink, mut out),
-            Coded(x, y, text, size, bold, side, ink) => written(x, y, text, size, 4 + face_of(bold, false), side, ink, mut out),
+            Coded(x, y, text, size, bold, italic, side, ink) => written(x, y, text, size, 4 + face_of(bold, italic), side, ink, mut out),
             Placed(x, y, p) => { out = out + "p {near(x)} {near(y)} {near(p.width)} {near(p.height)} {p.drawn.len()} {p.drawn} " },
             Within(x, y, w, h, inner) => {
                 out = out + "( {near(x)} {near(y)} {near(w)} {near(h)} "
@@ -1291,6 +1292,26 @@ fn gone[M](n: Node[M], i: Int, title: Str) -> Option[M] {
 fn chosen[M](lines: List[Choosable[M]], i: Int, text: Str) -> Option[M] {
     let c = lines.get(i)?
     if c.fields.1 == text { c.msg } else { None }
+}
+
+// ---------- fonts ----------
+
+// Use the program's own font where the platform's fixed-width one would be:
+// in `Coded`, `Editor` and `Text`. Each of `files` is a TrueType or OpenType
+// font's bytes, as `embed_bytes` gives them; which is the bold and which the
+// italic is read from them, and a face that is in none stays the platform's.
+// Call it before `run`. It needs the window's grant and installs nothing.
+// On Linux code stays in the desktop's font.
+pub fn code_font(ui: Ui, files: List[Bytes]) -> Result[(), IoError] {
+    if !ui.allows("window") {
+        return Err(Denied("ui: windows are not granted (--grant ui=window)"))
+    }
+    for f in files {
+        if limen_ui_font(f, f.len()) < 1 {
+            return Err(Failed("ui: this is not a font"))
+        }
+    }
+    Ok(())
 }
 
 // ---------- the window ----------
