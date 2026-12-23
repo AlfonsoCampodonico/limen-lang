@@ -895,6 +895,12 @@ Done:
   object of its own. A new program that uses `http` and `json` after
   others did compiles no C and builds in 0.31 s (0.50 s before), and a
   clean build of the compiler itself went from 7 s to 5.5 s.
+- A release build is made of units too, still through C at -O3, so an
+  edit compiles its module alone. What the optimiser needs of the whole
+  program (which functions are pure, which parameters are borrowed) goes
+  from unit to unit, and short functions are copied into the units that
+  call them, so programs run as fast as before. An edit to the program
+  above went from 3.8 s to 0.7 s; a clean build takes as long as it did.
 
 Next, in order:
 

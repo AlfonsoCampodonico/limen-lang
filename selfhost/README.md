@@ -99,7 +99,9 @@ What each file does, in pipeline order:
   `hoist.lmn` finds the loops C generation makes faster (copy-on-write
   checks made once, fill loops, versioned loops). `ffi.lmn` gives C
   generation the C signature, the results and the libraries of foreign
-  functions.
+  functions. `facts.lmn` is what `pure.lmn` and `own.lmn` need to know of
+  functions in other modules when a release build compiles each module on
+  its own: each unit's lines, and what all of them come to.
 - `cgen.lmn` is `src/cgen.ml`: the IR as C. The OCaml generator names
   types (`T0`, `T1`, ...), string literals, callback wrappers and C
   structs in the order it first meets them, in a mutable context; here
