@@ -113,8 +113,8 @@ static void act(const char *c) {
   }
   if (c[0] == 'f') {
     LimenWin *w = ui_win_of(ui_window);
-    SEL key = NSSelectorFromString(@{ @"Enter": @"insertNewline:", @"Down": @"moveDown:", @"Up": @"moveUp:", @"Escape": @"cancelOperation:" }[@(c + 2)] ?: @"");
-    if (key) [w sought:key];
+    NSString *key = @{ @"Enter": @"insertNewline:", @"Down": @"moveDown:", @"Up": @"moveUp:", @"Escape": @"cancelOperation:" }[@(c + 2)];
+    if (key) [w sought:NSSelectorFromString(key)];
     else { w.search.stringValue = @(c + 2); ui_event(-8, w.ident, 0, c + 2); }
     return;
   }

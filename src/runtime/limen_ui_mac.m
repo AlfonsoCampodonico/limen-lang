@@ -205,7 +205,11 @@ static BOOL ui_offer_key(NSTextView *t, NSString *key);
 @end
 @implementation LimenRow
 - (BOOL)isEmphasized { return NO; }   // the text stays as dark as the others'
-- (void)drawSelectionInRect:(NSRect)dirty {
+// A sidebar's list would lay macOS's own material under the chosen line.
+- (void)setSelectionHighlightStyle:(NSTableViewSelectionHighlightStyle)s { [super setSelectionHighlightStyle:NSTableViewSelectionHighlightStyleNone]; }
+- (void)drawBackgroundInRect:(NSRect)dirty {
+  [super drawBackgroundInRect:dirty];
+  if (!self.selected) return;
   [[NSColor.labelColor colorWithAlphaComponent:0.08] set];
   [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 10, 0) xRadius:7 yRadius:7] fill];
 }
@@ -235,8 +239,11 @@ static BOOL ui_offer_key(NSTextView *t, NSString *key);
     if (i > first) [self says:@"/" bold:NO faint:NSColor.tertiaryLabelColor keeps:NSLayoutPriorityRequired];
     NSImage *is = f[i * 4 + 1].length ? ui_icon([f[i * 4 + 1] componentsSeparatedByString:@"\x1d"].firstObject, @"") : nil;
     if (is) {
+      NSColor *own = ui_own_ink(f[i * 4 + 1]);
+      // a toolbar draws a template in its own gray, whatever its tint
+      if (own && is.template) is = [is imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPaletteColors:@[own]]] ?: is;
       NSImageView *v = [NSImageView imageViewWithImage:is];
-      v.contentTintColor = ui_own_ink(f[i * 4 + 1]) ?: NSColor.secondaryLabelColor;
+      v.contentTintColor = own ?: NSColor.secondaryLabelColor;
       [self addArrangedSubview:v];
     }
     [self says:f[i * 4 + 2] bold:last faint:last ? NSColor.labelColor : NSColor.secondaryLabelColor keeps:last ? 400 : 200];
@@ -1286,7 +1293,15 @@ static char *sketch_key(const UiMark *m, double x, double y, size_t *len) {
 // The ground of some words is no taller than they are, and rounded.
 - (void)fillBackgroundRectArray:(const NSRect *)rects count:(NSUInteger)n forCharacterRange:(NSRange)r color:(NSColor *)color {
   NSColor *own = r.location < self.textStorage.length ? [self.textStorage attribute:NSBackgroundColorAttributeName atIndex:r.location effectiveRange:NULL] : nil;
-  if (![own isEqual:color]) { [super fillBackgroundRectArray:rects count:n forCharacterRange:r color:color]; return; }
+  if (![own isEqual:color]) {
+    // what is selected is in the program's accent in a window behind others too
+    if (ui_has_ink(UI_ACCENT) && ([color isEqual:NSColor.unemphasizedSelectedContentBackgroundColor] || [color isEqual:NSColor.unemphasizedSelectedTextBackgroundColor])) {
+      color = [ui_ink(UI_ACCENT, nil) colorWithAlphaComponent:0.28];
+      [color set];
+    }
+    [super fillBackgroundRectArray:rects count:n forCharacterRange:r color:color];
+    return;
+  }
   [color set];
   for (NSUInteger i = 0; i < n; i++) {
     NSRect in = NSInsetRect(rects[i], -1, 0);
@@ -2811,7 +2826,9 @@ static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
         [s.leadingAnchor constraintEqualToAnchor:all.leadingAnchor],
         [s.trailingAnchor constraintEqualToAnchor:all.trailingAnchor],
         [s.bottomAnchor constraintEqualToAnchor:all.bottomAnchor]]];
-      all.frame = NSMakeRect(0, 0, f.count && !f[0].length ? 240 : 200, NSHeight(w.page.frame));
+      BOOL wide = f.count && !f[0].length;   // for lines of two, and for steps under sections
+      for (NSUInteger i = 1; i < f.count; i += 3) wide = wide || ui_is_section(f[i]);
+      all.frame = NSMakeRect(0, 0, wide ? 240 : 200, NSHeight(w.page.frame));
       a.view = all;
       ui_search(w);
       b.view = w.page;
