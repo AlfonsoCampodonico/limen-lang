@@ -327,7 +327,7 @@ fn one(mut self: Emit, mut o: obj.Obj, n: Int, i: lir.Ins, mut cold: Int) {
             if d >= 0 {
                 let v = self.taken(mut o, i.a, d)
                 asm.mov(mut o, d, v)
-            } else {
+            } else if self.p.at[i.a] >= 0 || self.p.home[i.a] != self.p.home[i.d] {
                 let v = self.taken(mut o, i.a, rax())
                 self.made(mut o, i.d, v)
             }
@@ -462,7 +462,7 @@ fn one(mut self: Emit, mut o: obj.Obj, n: Int, i: lir.Ins, mut cold: Int) {
             if d >= 0 {
                 let v = self.taken(mut o, i.a, d)
                 asm.fmov(mut o, d, v, 8)
-            } else {
+            } else if self.p.at[i.a] >= 0 || self.p.home[i.a] != self.p.home[i.d] {
                 let v = self.taken(mut o, i.a, 0)
                 self.made(mut o, i.d, v)
             }

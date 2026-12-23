@@ -24,6 +24,7 @@ use lir
 use lower
 use mc
 use obj
+use tidy
 use types
 use x64
 
@@ -90,17 +91,22 @@ struct Quick {
     loops: List[LoopTo],
     // for a Bool only tested right after: where its value sends us
     goals: Map[Int, (Int, Int)],
+    // and what is owned there
+    goal_owned: Map[Int, List[lir.Kept]],
     ret: types.Ty,
     sret: Int,
     // whether the code here is never reached
     dead: Bool,
     // the places of `mut` arguments for the call being written: a variable's
     // words and the slot they go through
-    lent: List[(Int, List[Int], Int)],
+    lent: List[(ir.Var, List[Int], Int)],
     // float constants used in loops, made once at the function's start
     floats: Map[Int, Int],
     // whether the value being made is a view's, with no reference of its own
     lending: Bool,
+    // the last remainder by a power of two: it, of what, the low bits, and
+    // where the code was
+    halves: (Int, Int, Int, Int),
 }
 
 fn round(x: Int, a: Int) -> Int {
@@ -270,6 +276,17 @@ fn load_word(mut self: Quick, at: Addr, size: Int, signed: Bool) -> Int {
     let d = self.int()
     self.put({ lir.ins(OLoad) with d, a: at.a, b: at.b, y: at.y, x: at.x, k: size, z: if signed { 1 } else { 0 } })
     d
+}
+
+// A word of a list's, a Str's or Bytes's header.
+fn header(mut self: Quick, p: Int, x: Int) -> Int {
+    let d = self.int()
+    self.put({ lir.ins(OLoad) with d, a: p, x, m: 1 })
+    d
+}
+
+fn set_header(mut self: Quick, p: Int, x: Int, v: Int) {
+    self.put({ lir.ins(OStore) with a: p, x, c: v, m: 1 })
 }
 
 fn store_word(mut self: Quick, at: Addr, v: Int, size: Int) {
@@ -653,8 +670,8 @@ fn at_risk(self: Quick) -> List[lir.Kept] {
         return self.owned
     }
     self.owned.map(|k| {
-        for (id, _, s) in self.lent {
-            if k.key == 2 * id {
+        for (v, _, s) in self.lent {
+            if k.key == 2 * v.id {
                 return lir.Kept { drop: k.drop, words: [], at: s, key: k.key + 1 }
             }
         }
@@ -837,6 +854,12 @@ fn taken(mut self: Quick, a: ir.Atom, t: types.Ty) -> Rep {
         _ => {},
     }
     r
+}
+
+// The same, where what comes next may change the variable.
+fn kept_apart(mut self: Quick, a: ir.Atom, t: types.Ty) -> Rep {
+    let r = self.taken(a, t)
+    self.still(r, t)
 }
 
 fn word(r: Rep) -> Int {
@@ -1030,8 +1053,8 @@ fn invoke(mut self: Quick, name: Str, target: Int, args: List[Given], rt: types.
         }
     }
     self.f.area = self.f.area.max(round(area, 16))
-    for (_, ws, s) in self.lent {
-        self.sync(ws, s, true)
+    for (v, ws, s) in self.lent {
+        self.sync(v.ty, ws, s, true)
     }
     let sym = if target >= 0 { -1 } else { obj.sym(mut self.m.o, name) }
     let e = self.f.call(lir.CallInfo { sym, target, args: passes, rets: back, ends, kept: if risky { self.at_risk() } else { [] } })
@@ -1041,8 +1064,8 @@ fn invoke(mut self: Quick, name: Str, target: Int, args: List[Given], rt: types.
     }
     let lent = self.lent
     self.lent = []
-    for (_, ws, s) in lent {
-        self.sync(ws, s, false)
+    for (v, ws, s) in lent {
+        self.sync(v.ty, ws, s, false)
     }
     if place >= 0 {
         return if ks.is_empty() { RSlot(place) } else { self.load(at_slot(place, 0), rt) }
@@ -1074,7 +1097,13 @@ fn invoke(mut self: Quick, name: Str, target: Int, args: List[Given], rt: types.
 }
 
 // A variable's words to the slot it is lent in, or back.
-fn sync(mut self: Quick, ws: List[Int], s: Int, out: Bool) {
+fn sync(mut self: Quick, t: types.Ty, ws: List[Int], s: Int, out: Bool) {
+    if !out && mc.layout_scalar(t) && !self.f.floats[ws[0]] {
+        // as wide as it is, with what a register has above it
+        let (k, signed) = mc.int_kind(t)
+        self.put({ lir.ins(OLoad) with d: ws[0], a: -2 - s, k, z: if signed { 1 } else { 0 } })
+        return
+    }
     for (i, w) in ws.with_index() {
         let float = self.f.floats[w]
         let op = match (float, out) {
@@ -1191,7 +1220,7 @@ fn checkpoint(mut self: Quick) {
     let e = obj.sym(mut self.m.o, "w_stopping")
     let d = self.int()
     self.put({ lir.ins(OGotAt) with d, e })
-    self.cold({ lir.ins(ONop) with a: d, c: 0, y: 8, z: 3, k: x64.cc_ne() }, "w_checkpoint", [], -1, true, false)
+    self.cold({ lir.ins(ONop) with a: d, c: 0, y: 8, z: 3, k: x64.cc_ne(), m: lir.volatile() }, "w_checkpoint", [], -1, true, false)
 }
 
 // The index `i` is below the length: the word at [p + 8], or with p -1 the
@@ -1209,7 +1238,7 @@ fn in_range(mut self: Quick, i: Opd, p: Int, n: Int, sp: ast.Span) {
     // the length is read again to be reported
     let i = self.to_reg(i)
     let name = self.helper(TUnit, 3)
-    self.cold({ lir.ins(ONop) with a: i, b: p, x: 8, z: 2, k: x64.cc_ae() }, name, [Word(SReg(i)), Word(SReg(p)), w], -1, true, true)
+    self.cold({ lir.ins(ONop) with a: i, b: p, x: 8, z: 2, k: x64.cc_ae(), m: 1 }, name, [Word(SReg(i)), Word(SReg(p)), w], -1, true, true)
 }
 
 // ---------- places ----------
@@ -1256,7 +1285,7 @@ fn pointer(mut self: Quick, c: Cursor, t: types.Ty, own: Bool) -> Int {
         let p = c.words[c.off / 8]
         if own {
             let name = self.helper(t, 0)
-            self.cold({ lir.ins(ONop) with a: p, c: 1, y: 8, z: 3, k: x64.cc_ne() }, name, [Word(SReg(p))], p, false, false)
+            self.cold({ lir.ins(ONop) with a: p, c: 1, y: 8, z: 3, k: x64.cc_ne(), m: 2 }, name, [Word(SReg(p))], p, false, false)
         }
         return p
     }
@@ -1265,7 +1294,7 @@ fn pointer(mut self: Quick, c: Cursor, t: types.Ty, own: Bool) -> Int {
     if own {
         let name = self.helper(t, 1)
         let base = self.src_of(at)
-        self.cold({ lir.ins(ONop) with a: p, c: 1, y: 8, z: 3, k: x64.cc_ne() }, name, [Word(base)], p, false, false)
+        self.cold({ lir.ins(ONop) with a: p, c: 1, y: 8, z: 3, k: x64.cc_ne(), m: 2 }, name, [Word(base)], p, false, false)
     }
     p
 }
@@ -1299,7 +1328,7 @@ fn walk(mut self: Quick, c: Cursor, t: types.Ty, steps: List[ir.Step], own: Bool
                     PIndex(_, sp) => self.in_range(i, p, 0, sp),
                     _ => {},
                 }
-                let data = self.load_word(at_reg(p, 24), 8, false)
+                let data = self.header(p, 24)
                 c = Cursor { words: [], off: 0, inside: false, at: self.item(data, i, e) }
                 u = e
             },
@@ -1361,13 +1390,13 @@ fn lend(mut self: Quick, v: ir.Var, steps: List[ir.Step]) -> lir.Src {
         let at = self.plain(c.at)
         return self.src_of(at)
     }
-    for (id, _, s) in self.lent {
-        if id == v.id {
+    for (w, _, s) in self.lent {
+        if w.id == v.id {
             return SAt(s, c.off)
         }
     }
     let s = self.f.slot(8 * c.words.len(), 8)
-    self.lent.push((v.id, c.words, s))
+    self.lent.push((v, c.words, s))
     SAt(s, c.off)
 }
 
@@ -1424,21 +1453,21 @@ fn write_helpers(mut self: Quick) {
                 self.give(RWords([r]), TInt)
             },
             2 => {
-                let cap = self.load_word(at_reg(a, 16), 8, false)
+                let cap = self.header(a, 16)
                 let twice = self.shift(4, cap, 1)
                 let bytes = self.int()
                 let size = self.size_of(t)
                 self.put({ lir.ins(OMul) with d: bytes, a: twice, x: size })
-                let data = self.load_word(at_reg(a, 24), 8, false)
+                let data = self.header(a, 24)
                 let r = self.quiet_word("w_brealloc", [Word(SReg(data)), Word(SReg(bytes))])
-                self.store_word(at_reg(a, 24), r, 8)
-                self.store_word(at_reg(a, 16), twice, 8)
+                self.set_header(a, 24, r)
+                self.set_header(a, 16, twice)
                 self.give(RWords([r]), TInt)
             },
             4 | 5 => {
                 let s = self.f.slot(8, 8)
                 let p = if kind == 4 { a } else { self.load_word(at_reg(a, 0), 8, false) }
-                let len = self.load_word(at_reg(p, 8), 8, false)
+                let len = self.header(p, 8)
                 let need = self.alu(x64.op_add(), len, Opd { v: -1, c: 1 })
                 if kind == 4 {
                     self.store_word(at_slot(s, 0), a, 8)
@@ -1448,10 +1477,11 @@ fn write_helpers(mut self: Quick) {
                 self.give(RWords([r]), TInt)
             },
             _ => {
-                let len = self.load_word(at_reg(b, 8), 8, false)
+                let len = self.header(b, 8)
                 let _ = self.invoke(if kind == 3 { "w_panic_index" } else { "w_panic_bytes_index" }, -1, [Word(SReg(a)), Word(SReg(len)), Word(SReg(c))], TUnit, -1, false, true)
             },
         }
+        tidy.function(mut self.f)
         emit.function(mut self.m.o, n, self.f, false)
     }
 }
@@ -1511,6 +1541,12 @@ fn compare(mut self: Quick, op: ast.BinOp, t: types.Ty, a: ir.Atom, b: ir.Atom) 
     if x.v < 0 && y.v >= 0 {
         op = turned(op)
         (x, y) = (y, x)
+    }
+    let (r, n, low, at) = self.halves
+    if r >= 0 && x.v == r && y.v < 0 && y.c == 0 && (op == Eq || op == Ne) && (at == self.f.ins.len() || !self.moving.contains(n)) {
+        // whether n is a multiple of a power of two: its low bits say
+        let v = self.alu(x64.op_and(), n, Opd { v: -1, c: low })
+        return { lir.ins(OSetIf) with a: v, x: 0, z: 1, k: cc_of(op, false) }
     }
     let v = self.to_reg(x)
     { lir.ins(OSetIf) with a: v, b: y.v, x: y.c, z: if y.v < 0 { 1 } else { 0 }, k: cc_of(op, is_unsigned(t)) }
@@ -1616,7 +1652,11 @@ fn div_mod(mut self: Quick, op: ast.BinOp, a: ir.Atom, b: ir.Atom, sp: ast.Span)
             let back = self.int()
             let y = self.small(Opd { v: -1, c: d })
             self.put({ lir.ins(OMul) with d: back, a: q, b: y.v, x: y.c })
-            return self.alu(x64.op_sub(), n, Opd { v: back, c: 0 })
+            let r = self.alu(x64.op_sub(), n, Opd { v: back, c: 0 })
+            if d & (d - 1) == 0 {
+                self.halves = (r, n, d - 1, self.f.ins.len())
+            }
+            return r
         },
         _ => {},
     }
@@ -1820,7 +1860,7 @@ fn test(mut self: Quick, r: ir.Rhs, yes: Int, no: Int, next: Int) {
         },
         Prim("list_is_empty" | "str_is_empty" | "bytes_is_empty" | "map_is_empty", TList(_) | TStr | TBytes | TMap(..), xs, _) => {
             let p = self.read_word(xs[0])
-            self.decide({ lir.ins(OJumpIf) with a: p, x: 8, y: 8, c: 0, z: 3, k: x64.cc_e() }, yes, no, next)
+            self.decide({ lir.ins(OJumpIf) with a: p, x: 8, y: 8, c: 0, z: 3, m: 1, k: x64.cc_e() }, yes, no, next)
         },
         _ => {
             let v = self.rhs(r, TBool, -1)
@@ -1847,6 +1887,22 @@ fn body(mut self: Quick, t: types.Ty, r: Rep) -> Rep {
     match r {
         RWords(ws) => RMem(ws[0], 0),
         _ => RMem(self.load_word(addr_of(r), 8, false), 0),
+    }
+}
+
+// What an enum's variant holds, in registers of its own: it is that only
+// where the tag was tested, so nothing read through it may move before
+// (tidy.lift).
+fn guarded(mut self: Quick, r: Rep) -> Rep {
+    match r {
+        RWords(ws) => {
+            let mut out: List[Int] = []
+            for w in ws {
+                out.push(self.unary(if self.f.floats[w] { OFMov } else { OMov }, w, self.f.floats[w], 8))
+            }
+            RWords(out)
+        },
+        _ => r,
     }
 }
 
@@ -1889,6 +1945,7 @@ fn pat(mut self: Quick, r: Rep, t: types.Ty, p: ast.Pat, no: Int) {
                 for (q, f) in qs.zip(fs) {
                     if !any_value(q) {
                         let v = self.part(b, f.offset, f.ty)
+                        let v = self.guarded(v)
                         self.pat(v, f.ty, q, no)
                     }
                 }
@@ -1918,11 +1975,11 @@ fn pat(mut self: Quick, r: Rep, t: types.Ty, p: ast.Pat, no: Int) {
             let (before, rest, _) = exhaust.list_parts(ps)
             let v = self.part(r, 0, t)
             let l = word(v)
-            self.put({ lir.ins(OJumpIf) with a: l, x: 8, y: 8, c: before.len(), z: 3, k: if rest.is_none() { x64.cc_ne() } else { x64.cc_l() }, e: no })
+            self.put({ lir.ins(OJumpIf) with a: l, x: 8, y: 8, c: before.len(), z: 3, m: 1, k: if rest.is_none() { x64.cc_ne() } else { x64.cc_l() }, e: no })
             if before.all(any_value) {
                 return
             }
-            let data = self.load_word(at_reg(l, 24), 8, false)
+            let data = self.header(l, 24)
             let es = self.size_of(el)
             for (i, q) in before.with_index() {
                 if !any_value(q) {
@@ -1950,7 +2007,7 @@ fn pat(mut self: Quick, r: Rep, t: types.Ty, p: ast.Pat, no: Int) {
             let v = self.part(r, 0, t)
             let p = word(v)
             // most are told apart by their lengths
-            self.put({ lir.ins(OJumpIf) with a: p, x: 8, y: 8, c: s.to_bytes().len(), z: 3, k: x64.cc_ne(), e: no })
+            self.put({ lir.ins(OJumpIf) with a: p, x: 8, y: 8, c: s.to_bytes().len(), z: 3, m: 1, k: x64.cc_ne(), e: no })
             let e = self.m.lit(s)
             let same = self.quiet_word("w_str_same", [Word(SReg(p)), Word(SSym(e))])
             let same = self.extend(same, 1, false)
@@ -2105,14 +2162,19 @@ fn args_of(mut self: Quick, xs: List[ir.Arg], ps: List[types.Ty]) -> Option[List
             _ => {},
         }
     }
+    let places = xs.any(|x| match x {
+        ByPlace(..) => true,
+        _ => false,
+    })
     let mut out: List[Given] = []
     // the values before the places, so that a value that names a place is
-    // retained before the place is made its own
+    // retained, and copied, before the place is made its own
     for (i, x) in xs.with_index() {
         match x {
             ByValue(a) => {
                 let t = ps.get(i) ?? ir.atom_ty(a)
-                out.push(Value(self.taken(a, t), t))
+                let r = self.taken(a, t)
+                out.push(Value(if places { self.still(r, t) } else { r }, t))
             },
             ByPlace(..) => out.push(Word(SImm(0))),
         }
@@ -2142,10 +2204,17 @@ fn thunk(mut self: Quick, r: ir.Rhs, t: types.Ty, want: Int) -> Rep {
 }
 
 fn thunk_args(mut self: Quick, th: mc.Th) -> List[Given] {
+    let places = th.args.any(|a| match a {
+        Addr(_) => true,
+        _ => false,
+    })
     let mut args: List[Given] = []
     for a in th.args {
         args.push(match a {
-            Val(x, t) => Value(self.read_as(x, t), t),
+            Val(x, t) => {
+                let r = self.read_as(x, t)
+                Value(if places { self.still(r, t) } else { r }, t)
+            },
             Addr(v) => Word(self.lend(v, [])),
             Where(sp) => self.at_span(sp),
             _ => panic("quick: a thunk's argument"),
@@ -2271,6 +2340,7 @@ fn direct(mut self: Quick, r: ir.Rhs, t: types.Ty, want: Int) -> Option[Rep] {
             let v = self.whole(a)
             let b = self.body(et, v)
             let x = self.part(b, f.offset, f.ty)
+            let x = self.guarded(x)
             if !self.lending {
                 self.count(f.ty, x, true)
             }
@@ -2290,9 +2360,10 @@ fn direct(mut self: Quick, r: ir.Rhs, t: types.Ty, want: Int) -> Option[Rep] {
         },
         Panic(a, sp) => {
             let s = self.read_word(a)
-            let msg = self.load_word(at_reg(s, 16), 8, false)
+            let msg = self.header(s, 16)
             let w = self.at_span(sp)
-            Some(self.invoke("w_panic_c", -1, [Word(SReg(msg)), w], t, want, true, true))
+            // (it gives nothing, so nothing is passed for a result)
+            Some(self.invoke("w_panic_c", -1, [Word(SReg(msg)), w], TUnit, -1, true, true))
         },
         RootField(a, n) => {
             let x = Value(self.read(a), ir.atom_ty(a))
@@ -2351,12 +2422,12 @@ fn prim(mut self: Quick, name: Str, pt: types.Ty, xs: List[ir.Atom], sp: ast.Spa
         ("list_len" | "array_len", TArray(_, TLen(n))) => Some(RWords([self.constant(n)])),
         ("list_len" | "str_len" | "bytes_len" | "map_len", _) => {
             let p = self.read_word(xs[0])
-            Some(RWords([self.load_word(at_reg(p, 8), 8, false)]))
+            Some(RWords([self.header(p, 8)]))
         },
         ("list_is_empty" | "str_is_empty" | "bytes_is_empty" | "map_is_empty", TList(_) | TStr | TBytes | TMap(..)) => {
             let p = self.read_word(xs[0])
             let d = self.int()
-            self.put({ lir.ins(OSetIf) with d, a: p, x: 8, y: 8, c: 0, z: 3, k: x64.cc_e() })
+            self.put({ lir.ins(OSetIf) with d, a: p, x: 8, y: 8, c: 0, z: 3, m: 1, k: x64.cc_e() })
             Some(RWords([d]))
         },
         ("str_to_bytes" | "bytes_to_str", _) => {
@@ -2370,8 +2441,8 @@ fn prim(mut self: Quick, name: Str, pt: types.Ty, xs: List[ir.Atom], sp: ast.Spa
             let i = self.to_reg(i)
             let w = self.at_span(sp)
             let bad = self.helper(TUnit, 6)
-            self.cold({ lir.ins(ONop) with a: i, b: p, x: 8, z: 2, k: x64.cc_ae() }, bad, [Word(SReg(i)), Word(SReg(p)), w], -1, true, true)
-            let data = self.load_word(at_reg(p, 16), 8, false)
+            self.cold({ lir.ins(ONop) with a: i, b: p, x: 8, z: 2, k: x64.cc_ae(), m: 1 }, bad, [Word(SReg(i)), Word(SReg(p)), w], -1, true, true)
+            let data = self.header(p, 16)
             Some(RWords([self.load_word(Addr { a: data, b: i, y: 0, x: 0 }, 1, false)]))
         },
         ("list_get" | "list_first" | "list_last", TList(e)) if !mc.has_simd(e) => {
@@ -2380,14 +2451,14 @@ fn prim(mut self: Quick, name: Str, pt: types.Ty, xs: List[ir.Atom], sp: ast.Spa
                 "list_get" => self.operand(xs[1]),
                 "list_first" => Opd { v: -1, c: 0 },
                 _ => {
-                    let n = self.load_word(at_reg(p, 8), 8, false)
+                    let n = self.header(p, 8)
                     Opd { v: self.alu(x64.op_sub(), n, Opd { v: -1, c: 1 }), c: 0 }
                 },
             }
             let none = self.label()
             let k = self.to_reg(i)
-            self.put({ lir.ins(OJumpIf) with a: k, b: p, x: 8, z: 2, k: x64.cc_ae(), e: none })
-            let data = self.load_word(at_reg(p, 24), 8, false)
+            self.put({ lir.ins(OJumpIf) with a: k, b: p, x: 8, z: 2, k: x64.cc_ae(), m: 1, e: none })
+            let data = self.header(p, 24)
             let at = self.item(data, i, e)
             let r = self.load(at, e)
             Some(self.option(t, e, r, none, true))
@@ -2622,7 +2693,8 @@ fn mutate(mut self: Quick, v: ir.Var, steps: List[ir.Step], m: ir.Mutation) -> B
     }
     match (m, t) {
         (MSet(a), _) => {
-            let x = self.taken(a, t)
+            // (the value may be what is about to change)
+            let x = self.kept_apart(a, t)
             let root = self.rep(v)
             let c0 = self.start(root)
             let (c, _) = self.walk(c0, v.ty, steps, true)
@@ -2655,19 +2727,19 @@ fn mutate(mut self: Quick, v: ir.Var, steps: List[ir.Step], m: ir.Mutation) -> B
             self.store(at, x, t)
         },
         (MPush(a), TList(e)) if !mc.has_simd(e) => {
-            let x = self.taken(a, e)
+            let x = self.kept_apart(a, e)
             let root = self.rep(v)
             let c0 = self.start(root)
             let (c, _) = self.walk(c0, v.ty, steps, true)
             let p = self.pointer(c, t, true)
-            let len = self.load_word(at_reg(p, 8), 8, false)
+            let len = self.header(p, 8)
             let grow = self.helper(e, 2)
-            self.cold({ lir.ins(ONop) with a: len, b: p, x: 16, z: 2, k: x64.cc_e() }, grow, [Word(SReg(p))], -1, false, false)
-            let data = self.load_word(at_reg(p, 24), 8, false)
+            self.cold({ lir.ins(ONop) with a: len, b: p, x: 16, z: 2, k: x64.cc_e(), m: 1 }, grow, [Word(SReg(p))], -1, false, false)
+            let data = self.header(p, 24)
             let at = self.item(data, Opd { v: len, c: 0 }, e)
             self.store(at, x, e)
             let more = self.alu(x64.op_add(), len, Opd { v: -1, c: 1 })
-            self.store_word(at_reg(p, 8), more, 8)
+            self.set_header(p, 8, more)
         },
         (MTruncate(a, sp), TList(e)) if !mc.has_simd(e) => {
             let d = self.m.elem(e)
@@ -2677,21 +2749,21 @@ fn mutate(mut self: Quick, v: ir.Var, steps: List[ir.Step], m: ir.Mutation) -> B
             let _ = self.run("w_list_truncate", [Word(s), Word(SReg(n)), w, Word(SSym(d))], TUnit)
         },
         (MPut(k, x), TMap(kt, vt)) if mc.key_kind(kt).is_some() => {
-            let kr = self.taken(k, kt)
+            let kr = self.kept_apart(k, kt)
             let ks = self.in_slot(kr, kt)
-            let xr = self.taken(x, vt)
+            let xr = self.kept_apart(x, vt)
             let xs = self.in_slot(xr, vt)
             let d = self.m.pair(kt, vt)
             let s = self.lend(v, steps)
             let _ = self.run("w_map_put", [Word(s), Word(SAt(ks, 0)), Word(SAt(xs, 0)), Word(SSym(d))], TUnit)
         },
         (MRemove(k), TMap(kt, vt)) if mc.key_kind(kt).is_some() => {
-            let kr = self.read(k)
+            let kr = self.kept_apart(k, kt)
             let ks = self.in_slot(kr, kt)
             let d = self.m.pair(kt, vt)
             let s = self.lend(v, steps)
+            // (it takes the key)
             let _ = self.run("w_map_remove", [Word(s), Word(SAt(ks, 0)), Word(SSym(d))], TUnit)
-            self.used_up([k])
         },
         (MBytes("push", xs, sp), TBytes) => {
             let x = self.operand(xs[0])
@@ -2704,13 +2776,13 @@ fn mutate(mut self: Quick, v: ir.Var, steps: List[ir.Step], m: ir.Mutation) -> B
                 self.cold({ lir.ins(ONop) with a: b, x: 255, z: 1, k: x64.cc_a() }, "w_panic_byte", [Word(SReg(b)), w], -1, true, true)
             }
             let p = self.bytes_own(c)
-            let len = self.load_word(at_reg(p, 8), 8, false)
+            let len = self.header(p, 8)
             let more = self.alu(x64.op_add(), len, Opd { v: -1, c: 1 })
-            let data = self.load_word(at_reg(p, 16), 8, false)
+            let data = self.header(p, 16)
             let to = Addr { a: data, b: len, y: 0, x: 0 }
             if x.v >= 0 { self.store_word(to, x.v, 1) } else { self.store_const(to, x.c, 1) }
             self.store_const(moved(to, 1), 0, 1)
-            self.store_word(at_reg(p, 8), more, 8)
+            self.set_header(p, 8, more)
         },
         (MBytes("push" | "set" | "push_all" | "truncate" | "clear" | "reserve", _, _), TBytes) => {
             let (name, xs, sp) = match m {
@@ -2740,9 +2812,9 @@ fn bytes_own(mut self: Quick, c: Cursor) -> Int {
     let p = if c.inside { c.words[c.off / 8] } else { self.load_word(at, 8, false) }
     let name = self.helper(TBytes, if c.inside { 4 } else { 5 })
     let src = if c.inside { SReg(p) } else { self.src_of(at) }
-    self.cold({ lir.ins(ONop) with a: p, c: 1, y: 8, z: 3, k: x64.cc_ne() }, name, [Word(src)], p, false, false)
-    let len = self.load_word(at_reg(p, 8), 8, false)
-    self.cold({ lir.ins(ONop) with a: len, b: p, x: 24, z: 2, k: x64.cc_ge() }, name, [Word(src)], p, false, false)
+    self.cold({ lir.ins(ONop) with a: p, c: 1, y: 8, z: 3, k: x64.cc_ne(), m: 2 }, name, [Word(src)], p, false, false)
+    let len = self.header(p, 8)
+    self.cold({ lir.ins(ONop) with a: len, b: p, x: 24, z: 2, k: x64.cc_ge(), m: 1 }, name, [Word(src)], p, false, false)
     p
 }
 
@@ -2796,73 +2868,144 @@ fn counts(s: ir.Stmt) -> Bool {
     }
 }
 
+// An `if` whose second part is being written: where its end is, and what
+// the first part left owned, or None when that never gets there.
+struct Arm {
+    end: Int,
+    owned: Option[List[lir.Kept]],
+}
+
+// (A chain of `else if`s, however long, is written in a loop.)
 fn stmts(mut self: Quick, ss: List[ir.Stmt]) {
-    let ss = ss.filter(counts)
-    let n = ss.len()
+    let mut arms: List[Arm] = []
+    let mut ss = ss.filter(counts)
     let mut i = 0
-    while i < n && !self.dead {
-        match ss[i] {
-            // a Bool only tested right after
-            Let(c, r) if i + 1 < n && c.ty == TBool && (self.reads.get(c.id) ?? 0) == 1 => match ss[i + 1] {
-                If(V(d) | VB(d) | VDup(d), a, b) if d.id == c.id => {
-                    self.release_moved(ir.consumed(r))
-                    self.branch(r, a, b)
-                    i = i + 2
-                    continue
-                },
-                _ => self.stmt(ss[i]),
-            },
-            Decl(c) if i + 2 < n && c.ty == TBool && (self.reads.get(c.id) ?? 0) == 1 => match (ss[i + 1], ss[i + 2]) {
-                (If(x, a, b), If(V(d) | VB(d) | VDup(d), yes, no)) if d.id == c.id && ends_with([ss[i + 1]], c.id) => {
-                    let l_yes = self.label()
-                    let l_no = self.label()
-                    let before = self.owned
-                    self.goals[c.id] = (l_yes, l_no)
-                    self.branch(Use(x), a, b)
-                    self.dead = false
-                    // the arms own the same when they are done
-                    self.owned = meet(before, before)
-                    self.arms(l_yes, l_no, yes, no)
-                    i = i + 3
-                    continue
-                },
-                _ => self.stmt(ss[i]),
-            },
-            s => self.stmt(s),
+    while i < ss.len() && !self.dead {
+        let (used, yes, no, a, b) = self.tested(ss, i)
+        if used == 0 {
+            self.stmt(ss[i])
+            i = i + 1
+            continue
         }
-        i = i + 1
+        i = i + used
+        let arm = self.first(yes, no, a)
+        if i == ss.len() {
+            // the rest is the second part alone
+            arms.push(arm)
+            ss = b.filter(counts)
+            i = 0
+        } else {
+            self.stmts(b)
+            self.joined(arm)
+        }
+    }
+    for arm in arms.reverse() {
+        self.joined(arm)
     }
 }
 
-// `if r { a } else { b }`
-fn branch(mut self: Quick, r: ir.Rhs, a: List[ir.Stmt], b: List[ir.Stmt]) {
+// The `if` at ss[i], with what makes its condition when nothing else reads
+// it: how many statements that is (0 when there is none), the labels its
+// parts go to, and the parts. Its test is written.
+fn tested(mut self: Quick, ss: List[ir.Stmt], i: Int) -> (Int, Int, Int, List[ir.Stmt], List[ir.Stmt]) {
+    match ss[i] {
+        If(c, a, b) => {
+            let (yes, no) = self.test_new(Use(c))
+            return (1, yes, no, a, b)
+        },
+        Let(c, r) if c.ty == TBool && (self.reads.get(c.id) ?? 0) == 1 => {
+            let k = past_decls(ss, i + 1)
+            match ss.get(k) {
+                Some(If(V(d) | VB(d) | VDup(d), a, b)) if d.id == c.id => {
+                    for s in ss.take(k).skip(i + 1) {
+                        self.stmt(s)
+                    }
+                    self.release_moved(ir.consumed(r))
+                    let (yes, no) = self.test_new(r)
+                    return (k + 1 - i, yes, no, a, b)
+                },
+                _ => {},
+            }
+        },
+        Decl(c) if c.ty == TBool && (self.reads.get(c.id) ?? 0) == 1 => {
+            let j = past_decls(ss, i + 1)
+            let k = past_decls(ss, j + 1)
+            match (ss.get(j), ss.get(k)) {
+            (Some(If(x, p, q)), Some(If(V(d) | VB(d) | VDup(d), a, b))) if d.id == c.id && ends_with([ss[j]], c.id) => {
+                for s in ss.take(j).skip(i + 1) + ss.take(k).skip(j + 1) {
+                    self.stmt(s)
+                }
+                let yes = self.label()
+                let no = self.label()
+                let before = self.owned
+                self.goals[c.id] = (yes, no)
+                let (l_p, l_q) = self.test_new(Use(x))
+                let arm = self.first(l_p, l_q, p)
+                self.stmts(q)
+                self.joined(arm)
+                // each part went to one of the labels
+                self.dead = false
+                self.owned = self.goal_owned.get(c.id) ?? before
+                return (k + 1 - i, yes, no, a, b)
+            },
+            _ => {},
+            }
+        },
+        _ => {},
+    }
+    (0, -1, -1, [], [])
+}
+
+// Past the declarations at ss[i]: they say nothing of what is around them.
+fn past_decls(ss: List[ir.Stmt], i: Int) -> Int {
+    let mut k = i
+    while k < ss.len() {
+        match ss[k] {
+            Decl(_) => {
+                k = k + 1
+            },
+            _ => {
+                break
+            },
+        }
+    }
+    k
+}
+
+fn test_new(mut self: Quick, r: ir.Rhs) -> (Int, Int) {
     let yes = self.label()
     let no = self.label()
     self.test(r, yes, no, yes)
-    self.arms(yes, no, a, b)
+    (yes, no)
 }
 
-fn arms(mut self: Quick, yes: Int, no: Int, a: List[ir.Stmt], b: List[ir.Stmt]) {
+// The first part of an `if`, and the start of its second.
+fn first(mut self: Quick, yes: Int, no: Int, a: List[ir.Stmt]) -> Arm {
     let before = self.owned
     self.place_label(yes)
     self.stmts(a)
-    let dead_a = self.dead
-    let owned_a = self.owned
+    let end = self.label()
+    let owned = if self.dead {
+        None
+    } else {
+        self.jump(end)
+        Some(self.owned)
+    }
     self.owned = before
     self.dead = false
-    let end = self.label()
-    if !dead_a {
-        self.jump(end)
-    }
     self.place_label(no)
-    self.stmts(b)
-    if self.dead {
-        self.owned = owned_a
-        self.dead = dead_a
-    } else if !dead_a {
-        self.owned = meet(owned_a, self.owned)
+    Arm { end, owned }
+}
+
+fn joined(mut self: Quick, arm: Arm) {
+    match arm.owned {
+        Some(o) => {
+            self.owned = if self.dead { o } else { meet(o, self.owned) }
+            self.dead = false
+        },
+        None => {},
     }
-    self.place_label(end)
+    self.place_label(arm.end)
 }
 
 fn stmt(mut self: Quick, s: ir.Stmt) {
@@ -2886,6 +3029,10 @@ fn stmt(mut self: Quick, s: ir.Stmt) {
             self.release_moved(ir.consumed(r))
             let (yes, no) = self.goals[v.id]
             self.test(r, yes, no, -1)
+            self.goal_owned[v.id] = match self.goal_owned.get(v.id) {
+                Some(o) => meet(o, self.owned),
+                None => self.owned,
+            }
             self.dead = true
         },
         Init(v, r) => {
@@ -2941,7 +3088,7 @@ fn stmt(mut self: Quick, s: ir.Stmt) {
             let args = self.thunk_args(th)
             let _ = self.run(name, args, TUnit)
         },
-        If(c, a, b) => self.branch(Use(c), a, b),
+        If(..) => panic("quick: an `if` by itself"),
         Loop(b) => self.loop(b),
         Break => {
             let k = self.loops.len() - 1
@@ -3087,30 +3234,45 @@ fn give(mut self: Quick, r: Rep, t: types.Ty) {
 // What to know of a function's variables before its code: those that change
 // after they are made, and how often each Bool is read.
 fn look(mut self: Quick, ss: List[ir.Stmt]) {
-    for s in ss {
-        match s {
-            Let(_, r) => self.look_rhs(r),
-            Init(v, r) | Set(v, r, _) => {
-                self.changes[v.id] = true
-                self.look_rhs(r)
+    // (the second parts of `if`s, still to do)
+    let mut later = [ss]
+    while true {
+        let ss = match later.last() {
+            Some(x) => x,
+            None => {
+                break
             },
-            Decl(v) => {
-                self.changes[v.id] = true
-            },
-            Mutate(v, steps, m) => {
-                self.changes[v.id] = true
-                self.look_atoms(ir.step_atoms(steps))
-                self.look_atoms(ir.mut_atoms(m))
-            },
-            If(c, a, b) => {
-                self.look_atoms([c])
-                self.look(a)
-                self.look(b)
-            },
-            Loop(b) => self.look(b),
-            Return(a) => self.look_atoms([a]),
-            _ => {},
         }
+        later.truncate(later.len() - 1)
+        for s in ss {
+            self.look_at(s, mut later)
+        }
+    }
+}
+
+fn look_at(mut self: Quick, s: ir.Stmt, mut later: List[List[ir.Stmt]]) {
+    match s {
+        Let(_, r) => self.look_rhs(r),
+        Init(v, r) | Set(v, r, _) => {
+            self.changes[v.id] = true
+            self.look_rhs(r)
+        },
+        Decl(v) => {
+            self.changes[v.id] = true
+        },
+        Mutate(v, steps, m) => {
+            self.changes[v.id] = true
+            self.look_atoms(ir.step_atoms(steps))
+            self.look_atoms(ir.mut_atoms(m))
+        },
+        If(c, a, b) => {
+            self.look_atoms([c])
+            self.look(a)
+            later.push(b)
+        },
+        Loop(b) => self.look(b),
+        Return(a) => self.look_atoms([a]),
+        _ => {},
     }
 }
 
@@ -3145,12 +3307,14 @@ fn begin(mut self: Quick, views: List[Int], ret: types.Ty) {
     self.kept = map()
     self.loops = []
     self.goals = map()
+    self.goal_owned = map()
     self.ret = ret
     self.sret = -1
     self.dead = false
     self.lent = []
     self.floats = map()
     self.lending = false
+    self.halves = (-1, -1, 0, 0)
 }
 
 // A parameter in registers, its small value made a whole word.
@@ -3358,6 +3522,7 @@ fn function(mut self: Quick, f: ir.Fn) {
         }
         self.f.ins = self.f.ins.take(entry) + made + self.f.ins.skip(entry)
     }
+    tidy.function(mut self.f)
     emit.function(mut self.m.o, f.fname, self.f, true)
 }
 
@@ -3381,12 +3546,14 @@ pub fn unit(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], fns
         kept: map(),
         loops: [],
         goals: map(),
+        goal_owned: map(),
         ret: TUnit,
         sret: -1,
         dead: false,
         lent: [],
         floats: map(),
         lending: false,
+        halves: (-1, -1, 0, 0),
     }
     let mut natives: List[ir.Fn] = []
     for f in fns {

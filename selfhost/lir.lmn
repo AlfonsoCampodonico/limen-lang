@@ -102,10 +102,28 @@ pub struct Ins {
     pub y: Int,
     pub z: Int,
     pub k: Int,
+    // the kind of memory it reads or writes, so that what changes one kind
+    // is known not to change another: 0 data, that is a list's items, slots
+    // and places; 1 the header of a list, a Str or Bytes (the length, the
+    // room and where the items are), which only a push changes, since a
+    // shared one is copied first; 2 a count of references; or `frozen()`
+    // or `volatile()`
+    pub m: Int,
+}
+
+// The kind of memory that never changes once it is made: a boxed enum's
+// value.
+pub fn frozen() -> Int {
+    3
+}
+
+// The kind another thread changes.
+pub fn volatile() -> Int {
+    4
 }
 
 pub fn ins(op: Op) -> Ins {
-    Ins { op, d: -1, a: -1, b: -1, c: -1, e: -1, x: 0, y: 0, z: 0, k: 8 }
+    Ins { op, d: -1, a: -1, b: -1, c: -1, e: -1, x: 0, y: 0, z: 0, k: 8, m: 0 }
 }
 
 // An argument's value: a virtual register, a constant, the address of a slot
@@ -191,6 +209,14 @@ pub fn call(mut self: Fun, c: CallInfo) -> Int {
 
 pub fn put(mut self: Fun, i: Ins) {
     self.ins.push(i)
+}
+
+// The register in c, if there is one: a compare has a constant there.
+pub fn stored(i: Ins) -> Int {
+    match i.op {
+        OStore | OFStore => i.c,
+        _ => -1,
+    }
 }
 
 // Whether an instruction only makes d, so that it goes when d is not used.
