@@ -151,14 +151,28 @@ The first version parsed one document 100 times, and Limen ran it in
 0.04 s, because its CSE pass hoisted the pure `json.parse` out of the
 loop. The benchmark alternates between two documents now.
 
-**http**: wrk with 2 threads and 64 connections, for 10 s per path. The
-server is on 2 cores and 2 threads, and wrk is on the other 2.
+**http**, measured again on 2026-12-23 after the server's rewrite: wrk with
+2 threads and 64 connections. The server is on 2 cores and 2 threads, and
+wrk is on the other 2. Each number is the median of 5 rounds of 3 s, the
+servers taking turns, since this VM's speed changes from minute to minute.
+Limen builds with clang here.
 
 | | GET / req/s | p99 | GET /json req/s | p99 | peak MB | binary MB |
 |---|---|---|---|---|---|---|
-| Limen | 99,580 | 1.29 ms | 91,536 | 1.22 ms | 3.9 | 0.47 |
-| Go net/http | 100,922 | 2.71 ms | 97,576 | 2.72 ms | 13.9 | 8.48 |
-| Rust axum | 150,785 | 1.03 ms | 150,573 | 0.98 ms | 5.1 | 1.83 |
+| Limen, `serve_raw` | 363,526 | 0.22 ms | 352,911 | 0.32 ms | 3.4 | 0.39 |
+| Limen, `serve_forever` | 302,548 | 0.41 ms | 262,944 | 0.51 ms | 3.8 | 0.39 |
+| Limen 0.9.9, `serve_forever` | 97,496 | 1.09 ms | 86,020 | 1.23 ms | | 0.50 |
+| Go net/http | 111,604 | 2.90 ms | 100,777 | 3.19 ms | 14.9 | 9.82 |
+| Rust axum | 172,726 | 0.64 ms | 153,493 | 0.73 ms | 4.8 | 1.83 |
+
+`GET /` with more connections, and with the headers a browser sends
+(5 rounds of 2 s):
+
+| req/s | 256 connections | 1,000 connections | 64, browser's headers |
+|---|---|---|---|
+| Limen, `serve_raw` | 333,959 | 289,587 | 321,160 |
+| Limen, `serve_forever` | 297,932 | 246,622 | 172,925 |
+| Rust axum | 168,527 | 187,365 | 134,721 |
 
 Limen's http closes a keep-alive connection after 1,000 requests
 (`max_requests`), and wrk reconnects.
@@ -181,9 +195,8 @@ nbody needs a look. The other benchmarks run level with C.
 
 ## In short
 
-- At run time Limen is level with C and ahead of Go on compute, level
-  with Go on HTTP throughput with half its p99 and about a quarter of its
-  memory, and behind both on JSON.
+- At run time Limen is level with C and ahead of Go on compute, ahead
+  of Go and axum on HTTP, and behind both on JSON as measured here.
 - Builds are where Limen is behind. The front end isn't the problem.
   The C compiler is, along with compiling the standard library again for
   every program. The debug backend in ROADMAP.md ("Faster builds") is

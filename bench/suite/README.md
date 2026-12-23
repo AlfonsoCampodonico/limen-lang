@@ -9,7 +9,7 @@ deciding how to make it faster. RESULTS.md has the last run's numbers.
 | | Limen | Go | Rust |
 |---|---|---|---|
 | `json/` | `json` module | `encoding/json` into `interface{}` | `serde_json::Value` |
-| `http/` | `http.serve_forever`, and `http.serve_raw` in `raw.lmn` | `net/http` | axum on tokio |
+| `http/` | `http.serve_forever`, and `http.serve_raw` in `raw/raw.lmn` | `net/http` | axum on tokio |
 | `gen.py` | one module per file | one package per module | one crate, one `mod` per file |
 
 - `json` builds two documents of 2,000 and 2,001 records, then parses one
