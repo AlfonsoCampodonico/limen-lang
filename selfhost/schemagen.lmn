@@ -1110,14 +1110,14 @@ fn fn_name(mut self: Gen, want: Str) -> Str {
     n
 }
 
-fn builtin_type(n: Str) -> Bool {
+pub fn builtin_type(n: Str) -> Bool {
     match n {
         "Str" | "Int" | "Float" | "Bool" | "Bytes" | "List" | "Map" | "Option" | "Result" | "Iter" | "Array" | "Root" | "Stdout" | "Stderr" | "Stdin" | "Fs" | "Net" | "Listen" | "Env" | "Exec" | "Clock" | "Rand" | "Signals" | "Ui" | "Faults" | "Foreign" | "IoError" | "Chan" | "Atomic" | "Shared" | "Simd" | "Error" | "WrappedError" | "ProcessOutput" | "HttpResponse" | "Handle" | "FileInfo" | "Template" => true,
         _ => n.starts_with("Int") && n.slice(3, n.len()).parse_int().is_some() || n.starts_with("UInt") || n.starts_with("Float") && n.slice(5, n.len()).parse_int().is_some(),
     }
 }
 
-fn keyword(w: Str) -> Bool {
+pub fn keyword(w: Str) -> Bool {
     match w {
         "fn" | "let" | "mut" | "if" | "else" | "match" | "for" | "in" | "while" | "return" | "struct" | "enum" | "true" | "false" | "group" | "break" | "continue" | "pub" | "use" | "interface" | "dyn" | "select" | "defer" | "errdefer" | "yield" | "self" | "test" | "type" | "where" => true,
         _ => false,
@@ -1159,7 +1159,7 @@ fn snake(s: Str) -> Str {
 
 // A type name: each word's first letter a capital (`spec`, `node-selector`
 // and `node_selector` are `Spec`, `NodeSelector`), the rest kept.
-fn pascal(s: Str) -> Str {
+pub fn pascal(s: Str) -> Str {
     let mut out = ""
     let mut up = true
     for c in s.bytes() {
@@ -1480,7 +1480,7 @@ fn comment(indent: Str, lines: List[Str]) -> Str {
 }
 
 // A Limen string literal.
-fn quote(s: Str) -> Str {
+pub fn quote(s: Str) -> Str {
     "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\{", "\\\{").replace("\n", "\\n") + "\""
 }
 

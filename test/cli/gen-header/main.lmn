@@ -1,0 +1,30 @@
+// Calls test/ffi_test.c through what `limen gen` wrote for limentest.h.
+use limentest
+
+fn step(x: Float, n: Int) -> Float { x * n.to_float() }
+
+fn named(name: Str, n: Int) -> Int { name.len() * n }
+
+fn main(root: Root) {
+    let f = root.foreign
+    let out = root.stdout
+    out.print("{limentest.VT_VERSION()} {limentest.VT_ALL()} {limentest.VT_BIG()} {limentest.VT_MASK()} {limentest.VT_HALF()} {limentest.VT_HIGH()} {limentest.VT_ANY()}")
+    out.print("{limentest.vt_fixed_args(f, -1, 2, -3, 4, -5, 6, (-1).to_uint64())} {limentest.vt_neg8(f, 7)} {limentest.vt_dec16(f, 0)}")
+    let (a, b, c) = limentest.vt_fixed_out(f)
+    out.print("{a} {b} {c}")
+    let mut x: Int16 = 41
+    let mut y: UInt8 = 9
+    limentest.vt_fixed_bump(f, mut x, mut y)
+    out.print("{x} {y}")
+    out.print("{limentest.vt_tight(f, 1, 2, 3, 4, 5, limentest.T3 { a: 6, b: 7, c: 8 })}")
+    out.print("{limentest.vt_spill(f, 1, 1, 1, 1, 1, 1, 1, limentest.NX { n: 2, x: 3.0 }, 4.0)}")
+    let mut big = limentest.Big { a: 1, b: 2, on: 0, h: Handle { addr: 8 }, x: 9.0 }
+    let mut d: Int32 = 3
+    limentest.vt_big_bump(f, mut big, mut d)
+    out.print("{big} {d}")
+    out.print("{limentest.vt_apply(f, step, 1.5, 2)} {limentest.vt_each(f, named, 4)}")
+    let seen: Chan[Int] = channel(3)
+    limentest.vt_times(f, seen, 3)
+    out.print("{seen.recv()} {seen.recv()} {seen.recv()}")
+    out.print("{limentest.vt_slow_len(f, "héllo", 1)} {limentest.vt_slow_name(f, 1)} {limentest.vt_slow_out(f, 1)}")
+}

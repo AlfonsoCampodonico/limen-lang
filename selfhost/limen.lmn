@@ -24,6 +24,7 @@
 // (diagnostics, the usage) it writes to stderr too.
 use ast
 use caps
+use cbind
 use cgen
 use clocks
 use consts
@@ -443,40 +444,7 @@ fn main(root: Root) -> Int {
             }
             doc_cmd(cx, srcs, all, html, target)
         },
-        ["gen", ..rest] => {
-            let mut schema: Option[Str] = None
-            let mut target: Option[Str] = None
-            let mut version: Option[Str] = None
-            let mut client = false
-            let mut i = 0
-            while i < rest.len() {
-                let a = rest[i]
-                if a == "--client" {
-                    client = true
-                } else if a == "-o" || a == "--version" {
-                    if i + 1 >= rest.len() {
-                        return die_usage(err, a + " needs a value")
-                    }
-                    if a == "-o" {
-                        target = Some(rest[i + 1])
-                    } else {
-                        version = Some(rest[i + 1])
-                    }
-                    i = i + 1
-                } else if a.len() > 1 && a.starts_with("-") {
-                    return die_usage(err, "unknown gen option " + a)
-                } else if schema.is_some() {
-                    return die_usage(err, "gen takes one SCHEMA")
-                } else {
-                    schema = Some(a)
-                }
-                i = i + 1
-            }
-            match schema {
-                Some(f) => gen_cmd(cx, f, target, version, client),
-                None => die_usage(err, "gen needs a SCHEMA: a CustomResourceDefinition or an OpenAPI description, in YAML or JSON"),
-            }
-        },
+        ["gen", ..rest] => gen_args(cx, root.env, rest),
         _ => die_usage(err, ""),
     }
 }
@@ -2017,9 +1985,130 @@ fn doc_cmd(cx: Ctx, srcs: List[Str], all: Bool, html: Bool, target: Option[Str])
     }
 }
 
-// A file's text, or why it cannot be read as OCaml's Sys_error says it.
-// `gen`: the types of a schema (selfhost/schemagen.lmn), on stdout or in
-// the file -o names.
+// `gen`: a module from a schema (selfhost/schemagen.lmn) or, when its name
+// ends in `.h`, from a C library's header (selfhost/cbind.lmn).
+fn gen_args(cx: Ctx, env: Env, rest: List[Str]) -> Int {
+    let err = cx.err
+    let mut source: Option[Str] = None
+    let mut target: Option[Str] = None
+    let mut version: Option[Str] = None
+    let mut client = false
+    let mut c = cbind.Opts { header: "", lib: "", dirs: [], defines: [], choices: [], blocking: [] }
+    // the options given that only one of the two kinds has
+    let mut of_schema: List[Str] = []
+    let mut of_header: List[Str] = []
+    let mut i = 0
+    while i < rest.len() {
+        let a = rest[i]
+        i = i + 1
+        if a == "--client" {
+            client = true
+            of_schema.push(a)
+            continue
+        }
+        // -IDIR and -DNAME, as C compilers take them
+        if (a.starts_with("-I") || a.starts_with("-D")) && a.len() > 2 {
+            let v = a.slice(2, a.len())
+            if a.starts_with("-I") { c.dirs.push(v) } else { c.defines.push(v) }
+            of_header.push(a.slice(0, 2))
+            continue
+        }
+        if ["-o", "--version", "--lib", "-I", "-D", "--as", "--blocking"].contains(a) {
+            let Some(v) = rest.get(i) else {
+                return die_usage(err, a + " needs a value")
+            }
+            i = i + 1
+            match a {
+                "-o" => {
+                    target = Some(v)
+                },
+                "--version" => {
+                    version = Some(v)
+                    of_schema.push(a)
+                },
+                _ => {
+                    of_header.push(a)
+                    match a {
+                        "--lib" => {
+                            c.lib = v
+                        },
+                        "-I" => c.dirs.push(v),
+                        "-D" => c.defines.push(v),
+                        "--blocking" => {
+                            c.blocking = c.blocking + v.split(",").filter(|n| n != "")
+                        },
+                        _ => {
+                            let Some(at) = v.index_of("=") else {
+                                return die_usage(err, "--as takes FUNCTION.PARAMETER=KIND, or FUNCTION=KIND for its result")
+                            }
+                            c.choices.push((v.slice(0, at), v.slice(at + 1, v.len())))
+                        },
+                    }
+                },
+            }
+        } else if a.len() > 1 && a.starts_with("-") {
+            return die_usage(err, "unknown gen option " + a)
+        } else if source.is_some() {
+            return die_usage(err, "gen takes one SCHEMA or HEADER.h")
+        } else {
+            source = Some(a)
+        }
+    }
+    let Some(file) = source else {
+        return die_usage(err, "gen needs a SCHEMA (a CustomResourceDefinition or an OpenAPI description, in YAML or JSON) or a C library's HEADER.h")
+    }
+    let is_header = file.ends_with(".h")
+    let misplaced = if is_header { of_schema } else { of_header }
+    if let Some(wrong) = misplaced.first() {
+        return die_usage(err, "{wrong} is for {if is_header { "a schema, and {file} is a C header" } else { "a C header, HEADER.h" }}")
+    }
+    if !is_header {
+        return gen_cmd(cx, file, target, version, client)
+    }
+    if c.lib == "" {
+        return die_usage(err, "gen needs the library that has {file}'s functions: --lib z for libz, --lib c for the C library")
+    }
+    if !ffi.lib_ok(c.lib) {
+        return die_usage(err, "--lib {c.lib}: a library's name is what follows `-l`, as in --lib z")
+    }
+    gen_header(cx, env, { c with header: file }, target)
+}
+
+// The declarations of a C header, on stdout or in the file -o names.
+fn gen_header(cx: Ctx, env: Env, o: cbind.Opts, target: Option[Str]) -> Int {
+    let (os, arch) = (cx.platform)(None)
+    // the directories a C compiler would be told of
+    let told = ["CPATH", "C_INCLUDE_PATH"].flat_map(|v| (env.get(v) ?? "").split(":")).filter(|d| d != "")
+    let system = cbind.system_dirs(os, arch, env.get("SDKROOT") ?? "")
+    let (fs, place) = (cx.fs, cx.place)
+    let read = |path: Str| match fs.read(place.locate(path)) {
+        Ok(b) => Some(b),
+        Err(_) => None,
+    }
+    match cbind.generate(o, os, arch, told + system, read) {
+        Ok(out) => gen_write(cx, out, target),
+        Err(m) => {
+            cx.err.print("limen: " + m)
+            1
+        },
+    }
+}
+
+fn gen_write(cx: Ctx, out: Str, target: Option[Str]) -> Int {
+    let Some(t) = target else {
+        cx.out.write(out)
+        return 0
+    }
+    match cx.fs.write(cx.place.locate(t), out) {
+        Ok(_) => 0,
+        Err(_) => {
+            cx.err.print("limen: {t}: Permission denied")
+            2
+        },
+    }
+}
+
+// The types of a schema.
 fn gen_cmd(cx: Ctx, file: Str, target: Option[Str], version: Option[Str], client: Bool) -> Int {
     let text = match read_source(cx.fs, cx.place.locate(file), file) {
         Ok(s) => s,
@@ -2028,28 +2117,16 @@ fn gen_cmd(cx: Ctx, file: Str, target: Option[Str], version: Option[Str], client
             return 2
         },
     }
-    let out = match schemagen.generate(text, schemagen.Opts { file, version, client }) {
-        Ok(o) => o,
+    match schemagen.generate(text, schemagen.Opts { file, version, client }) {
+        Ok(out) => gen_write(cx, out, target),
         Err(m) => {
             cx.err.print("limen: " + m)
-            return 1
-        },
-    }
-    match target {
-        None => {
-            cx.out.write(out)
-            0
-        },
-        Some(t) => match cx.fs.write(cx.place.locate(t), out) {
-            Ok(_) => 0,
-            Err(_) => {
-                cx.err.print("limen: {t}: Permission denied")
-                2
-            },
+            1
         },
     }
 }
 
+// A file's text, or why it cannot be read as OCaml's Sys_error says it.
 fn read_source(fs: Fs, path: Str, file: Str) -> Result[Str, Str] {
     if fs.is_dir(path) {
         return Err("Is a directory")
