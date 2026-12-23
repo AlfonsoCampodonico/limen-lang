@@ -1,0 +1,13 @@
+use lib
+
+fn main(root: Root) {
+    for m in [lib.Menu("File"), lib.Point, lib.Kept(3)] {
+        let named = match m {
+            lib.Menu(t) => t,
+            lib.Point => "-",
+            _ => "other",
+        }
+        root.stdout.print("{lib.text(m)} {named}")
+    }
+    root.stdout.print("{lib.Point { x: 2 }.x} {["a", "b"].map(lib.Menu).map(lib.text)}")
+}

@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "variant-named-as-type.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["lib"],
+  "stdout": "File File\na point -\n3 kept other\n2 [\"a\", \"b\"]\n",
+  "stderr": "",
+  "exit": 0
+}

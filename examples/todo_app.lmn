@@ -62,9 +62,9 @@ fn view(t: Todo) -> ui.Node[Msg] {
     let sweep = ui.Item("Clear Done", "shift+D", ClearDone)
     let files = [ui.Item("Add From File...", "O", AddFrom), ui.Item("Save a Copy...", "shift+S", SaveCopy)]
     let menus = [
-        ui.Menu { title: "File", entries: if t.asking { files.map(|x| ui.Off(x)) } else { files } },
-        ui.Menu { title: "View", entries: ["All", "To Do", "Done"].with_index().map(|x| ui.Tick(x.1, "{x.0 + 1}", t.show == x.0, Show(x.0))) },
-        ui.Menu { title: "List", entries: [if none { ui.Off(sweep) } else { sweep }, ui.Line, ui.Item("Copy as Text", "shift+C", CopyList), ui.Item("Paste Items", "shift+V", PasteItems)] },
+        ui.Menu("File", if t.asking { files.map(|x| ui.Off(x)) } else { files }),
+        ui.Menu("View", ["All", "To Do", "Done"].with_index().map(|x| ui.Tick(x.1, "{x.0 + 1}", t.show == x.0, Show(x.0)))),
+        ui.Menu("List", [if none { ui.Off(sweep) } else { sweep }, ui.Line, ui.Item("Copy as Text", "shift+C", CopyList), ui.Item("Paste Items", "shift+V", PasteItems)]),
     ]
     let tools = [
         if t.asking { ui.NoAction(ui.Import, "Add from file") } else { ui.Action(ui.Import, "Add from file", AddFrom) },
@@ -73,9 +73,9 @@ fn view(t: Todo) -> ui.Node[Msg] {
         if none { ui.NoAction(ui.Trash, "Clear done") } else { ui.Action(ui.Trash, "Clear done", ClearDone) },
     ]
     let places = [
-        ui.Place { icon: ui.Bullets, title: "All", count: "{t.items.len()}" },
-        ui.Place { icon: ui.Circle, title: "To do", count: "{left}" },
-        ui.Place { icon: ui.Done, title: "Done", count: "{t.items.len() - left}" },
+        ui.Counted(ui.Bullets, "All", "{t.items.len()}"),
+        ui.Counted(ui.Circle, "To do", "{left}"),
+        ui.Counted(ui.Done, "Done", "{t.items.len() - left}"),
     ]
     ui.Menus(menus, ui.Toolbar(tools, ui.Sidebar(places, t.show, |i| Show(i), ui.Column([
         ui.Row([

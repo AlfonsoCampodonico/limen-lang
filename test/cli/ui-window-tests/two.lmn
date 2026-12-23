@@ -16,16 +16,16 @@ enum Msg {
 
 fn view(a: App) -> ui.Node[Msg] {
     ui.Windows(
-        ui.Menus([ui.Menu { title: "File", entries: [ui.Item("New Window", "N", Open)] }], ui.Column([
+        ui.Menus([ui.Menu("File", [ui.Item("New Window", "N", Open)])], ui.Column([
             ui.Field(a.text, "Text", |s| Typed(s)),
             ui.Button("Open", Open),
             ui.Label("{a.open.len()} open"),
         ])),
-        a.open.map(|i| ui.Window { key: "{i}", title: "Window {i}: {a.text}", close: Close(i), content: ui.Column([
+        a.open.map(|i| ui.Window("{i}", "Window {i}: {a.text}", Close(i), ui.Column([
             ui.Label("Number {i} says {a.text}"),
             ui.Field(a.text, "In {i}", |s| Typed(s)),
             ui.DefaultButton("Clear", Clear),
-        ]) }),
+        ]))),
     )
 }
 
