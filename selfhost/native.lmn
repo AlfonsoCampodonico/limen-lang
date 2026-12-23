@@ -2028,6 +2028,23 @@ fn shared_decls(self: Builder, decls: Str, obj_argv: fn(Str, Str) -> List[Str], 
     Some(h)
 }
 
+// What gcc is run with to make `out` of the runtime read into `o`: its
+// link-time optimiser divides one file among the cores, `static` functions
+// and all, where compiling it at once takes one core several seconds. The
+// number of parts is fixed, so the object does not depend on the machine.
+fn runtime_parts(o: Str, out: Str) -> List[Str] {
+    ["-flto-partition=balanced", "--param", "lto-partitions=8", "-r", "-flinker-output=nolto-rel", "-nostdlib", "-o", out, o]
+}
+
+// The runtime's C `c` compiled to `out`, in parts; or at once, where this
+// gcc or its linker cannot.
+fn runtime_object(self: Builder, argv: fn(Str, Str) -> List[Str], c: Str, out: Str, tmp: Str) -> Bool {
+    let (n, exec) = (self.setting, self.exec)
+    let read = paths.concat(tmp, "runtime-read.o")
+    let split = n.run_cc(exec, argv(c, read) + ["-flto"]).is_ok() && n.run_cc(exec, n.compiler() + self.opt() + c_flags() + ["-flto={n.jobs()}"] + runtime_parts(read, out)).is_ok()
+    split || n.run_cc(exec, argv(c, out)).is_ok()
+}
+
 // The objects of the units `plan`, after the runtime's, with what the cache
 // does not have compiled now and kept there; the libraries TLS needs, and
 // whether the program may use it. `entries`: files to keep beside the units'
@@ -2082,21 +2099,28 @@ fn compiled(self: Builder, dir: Str, plan: List[Got], entries: List[(Str, Str)],
     let (tls_cflags, tls_libs) = if tls { n.openssl(fs, exec) } else { ([], []) }
     let rt_argv = |c: Str, o: Str| n.compiler() + self.opt() + tls_cflags + c_flags() + ["-c", "-o", o, c]
     let rt_text = object_mode() + (if tls { tls_defines() + self.tls_text } else { "" }) + self.runtime
-    let rt_key = self.cache_key(rt_text, rt_argv("prog.c", "prog.o")) + ".o"
+    // gcc, whose units have the declarations as text (`shared_decls`)
+    let parts = !self.dev && n.target.is_none() && decls.len() >= 10000
+    let rt_key = self.cache_key(rt_text, rt_argv("prog.c", "prog.o") + if parts { runtime_parts("prog.o", "prog.o") } else { [] }) + ".o"
     let rt = paths.concat(dir, rt_key)
     let rt_made = !fs.exists(n.in_fs(rt))
     if !rt_made {
         // kept from pruning while other builds write newer objects
         let _ = fs.touch(n.in_fs(rt))
     }
-    if rt_made {
-        let c = paths.concat(tmp, "runtime.c")
-        if !self.write(c, rt_text) {
-            return None
-        }
-        jobs = [rt_argv(c, paths.concat(tmp, "runtime.o"))] + jobs
+    let rt_c = paths.concat(tmp, "runtime.c")
+    let rt_o = paths.concat(tmp, "runtime.o")
+    if rt_made && !self.write(rt_c, rt_text) {
+        return None
     }
-    if n.run_all(exec, jobs).is_err() {
+    if rt_made && !parts {
+        jobs = [rt_argv(rt_c, rt_o)] + jobs
+    }
+    let done = group g {
+        g.go(|| !rt_made || !parts || self.runtime_object(rt_argv, rt_c, rt_o, tmp))
+        g.go(|| n.run_all(exec, jobs).is_ok())
+    }
+    if !done.all(|ok| ok) {
         return None
     }
     if rt_made && !self.copy(paths.concat(tmp, "runtime.o"), rt) {
