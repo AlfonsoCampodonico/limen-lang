@@ -11,8 +11,10 @@
      uvN DX DY the wheel    tvN TEXT type in its field    ivN I choose line I
      of the menu the other button brought up    nvN KEY a key, as Pressed has
      it, with S- for shift, A- for alt or C- for Ctrl or Command before it
-     m I choose line I of the menus    b I press button I of the toolbar
+     m I choose line I of the menus, or on macOS the one that says I
+     b I press button I of the toolbar
      s I go to place I of the sidebar
+     y NAME and Enter, for the place being named; y alone gives up
      l print the style, on Linux
      e Enter in the first field    p a picture, to UI_SHOT-0.png, UI_SHOT-1.png, ...
      q the close button; pN and qN are for the Nth window, 0 the first
@@ -104,6 +106,13 @@ static gboolean act(gpointer data) {
     guint i = (guint)atoi(c + 1);
     if (all && i < all->len && GTK_IS_BUTTON(all->pdata[i]) && gtk_widget_get_sensitive(all->pdata[i])) g_signal_emit_by_name(all->pdata[i], "clicked");
     else fprintf(stderr, "ui drive: no button %s\n", c + 1);
+    return G_SOURCE_REMOVE;
+  }
+  if (c[0] == 'y') {   /* the place being named: its name and Enter, or "y" alone to give up */
+    Win *w = ui_win_of(ui_window);
+    if (!w->namer) fprintf(stderr, "ui drive: nothing is being named\n");
+    else if (c[1]) { gtk_editable_set_text(GTK_EDITABLE(w->namer), c + 1 + (c[1] == ' ')); g_signal_emit_by_name(w->namer, "activate"); }
+    else ui_name_end(w, FALSE);
     return G_SOURCE_REMOVE;
   }
   if (c[0] == 's') {

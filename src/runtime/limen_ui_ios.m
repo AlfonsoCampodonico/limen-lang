@@ -30,6 +30,7 @@ extern const WUiHooks *w_ui_hooks;
 #include "limen_ui_font.h"
 #include "limen_ui_look.h"
 #include "limen_ui_draw.h"
+#include "limen_ui_ink.h"
 typedef void (*UiEvent)(int64_t id, int64_t seq, int64_t value, const char *text);
 
 static pthread_mutex_t ui_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -54,7 +55,7 @@ static NSString *ui_string(const char *p, size_t len) {
 @property BOOL grow, off;
 @property BOOL fresh, telling;         // an editor's: it waits for another text, or to say what changed
 @property int texts;                   // how many it has had
-@property int64_t seq;
+@property int64_t seq, typed;   // the last change, and an editor's last one of its text
 @property UIView *outer, *inner;
 @property NSLayoutConstraint *whole;   // a Scroll's height, that of what it holds; a picture's, from its width
 @property NSInteger value;             // a Choice's
@@ -100,9 +101,19 @@ static LimenWin *ui_win_of(UIView *v) {
 
 // ---------- drawings ----------
 
+// The program's own colour for an ink (limen_ui_ink.h), or `els`.
+static UIColor *ui_ink(int which, UIColor *els) {
+  static UIColor *had[14];
+  if (!ui_has_ink(which)) return els;
+  if (!had[-which]) had[-which] = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *t) {
+    uint32_t c = uk_own[-which][t.userInterfaceStyle == UIUserInterfaceStyleDark];
+    return [UIColor colorWithRed:(c >> 16 & 255) / 255.0 green:(c >> 8 & 255) / 255.0 blue:(c & 255) / 255.0 alpha:1];
+  }];
+  return had[-which];
+}
 static UIColor *sketch_color(const UiMark *m) {
-  UIColor *c;
-  switch (m->color) {
+  UIColor *c = m->color < 0 ? ui_ink(m->color, nil) : nil;
+  if (!c) switch (m->color) {
     case UI_PLAIN: c = UIColor.labelColor; break;
     case UI_FAINT: c = UIColor.secondaryLabelColor; break;
     case UI_ACCENT: c = UIColor.tintColor; break;
@@ -455,7 +466,7 @@ static void sketch_marks(const UiSketch *k) {
   NSArray<NSString *> *p = [s componentsSeparatedByString:@"\x1f"];
   if (p.count != 3) p = @[@"", s, @""];
   UIListContentConfiguration *c = p[0].length ? UIListContentConfiguration.valueCellConfiguration : UIListContentConfiguration.subtitleCellConfiguration;
-  c.text = p[1];
+  c.text = ui_flat(p[1]);
   c.textProperties.numberOfLines = 1;
   c.secondaryText = p[2].length ? p[2] : nil;
   c.secondaryTextProperties.numberOfLines = 1;
@@ -476,6 +487,7 @@ static void sketch_marks(const UiSketch *k) {
   if (self.kind != 'e') return;
   if (!t.markedTextRange) [(LimenEditor *)t step:YES];
   [self wrote];
+  if (!ui_applying) self.typed = self.seq;
 }
 - (void)textViewDidChangeSelection:(UITextView *)t { [self wrote]; }
 - (void)wrote {
@@ -544,6 +556,49 @@ static void ui_capsule(UIButton *b) {
   c.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
   c.titleLineBreakMode = NSLineBreakByTruncatingTail;
   b.configuration = c;
+}
+// The colours of an editor's text, "FROM TO COLOUR MUCH " for each part, in
+// bytes. Only what is in another than it should be is touched. They are no
+// change of the text, so there is nothing to undo.
+static void ui_tint(LimenUi *u, const char *s, BOOL late) {
+  UITextView *t = (UITextView *)u.inner;
+  if (late || t.markedTextRange) return;   // the next text brings its own
+  NSTextStorage *all = t.textStorage;
+  NSString *text = all.string;
+  NSUInteger i = 0, n = text.length;
+  long long at = 0;
+  UIColor *plain = ui_ink(UI_PLAIN, UIColor.labelColor);
+  [all beginEditing];
+  while (i < n) {
+    long long part[2] = { LLONG_MAX, LLONG_MAX };
+    UiMark m = { 0 };
+    char *end = (char *)s;
+    part[0] = strtoll(s, &end, 10);
+    if (end == s) part[0] = LLONG_MAX;
+    else {
+      part[1] = strtoll(end, &end, 10);
+      m.color = (int)strtol(end, &end, 10);
+      m.much = strtod(end, &end);
+      s = end;
+    }
+    for (int k = 0; k < 2; k++) {
+      NSUInteger from = i;
+      while (i < n && at < part[k]) {
+        unichar c = [text characterAtIndex:i];
+        BOOL pair = CFStringIsSurrogateHighCharacter(c) && i + 1 < n;
+        at += c < 0x80 ? 1 : c < 0x800 ? 2 : pair ? 4 : 3;
+        i += pair ? 2 : 1;
+      }
+      if (i == from) continue;
+      UIColor *want = k ? sketch_color(&m) : plain;
+      NSRange in = NSMakeRange(from, i - from), had;
+      for (NSUInteger j = from; j < i; j = NSMaxRange(had)) {
+        UIColor *is = [all attribute:NSForegroundColorAttributeName atIndex:j longestEffectiveRange:&had inRange:in];
+        if (![is isEqual:want]) [all addAttribute:NSForegroundColorAttributeName value:want range:had];
+      }
+    }
+  }
+  [all endEditing];
 }
 static void ui_new(int ident, char kind) {
   LimenUi *u = [[LimenUi alloc] init];
@@ -740,6 +795,13 @@ static void ui_shape(LimenUi *u) {
   u.whole.priority = UILayoutPriorityRequired - 1;
   u.whole.active = YES;
 }
+// Whether it fills the window to its edges: there is an editor in it, beside or
+// above other things, or a canvas above them.
+static BOOL ui_writes(LimenUi *u) {
+  if (u.kind == 'e' || (u.kind == 'c' && u.kids.firstObject.kind == 'v')) return YES;
+  if (u.kind == 'c' || u.kind == 'r') for (LimenUi *k in u.kids) if (ui_writes(k)) return YES;
+  return NO;
+}
 // Where a container's children stand, said again after each change of them:
 // one after the other, by limen_ui_look.h, and those that grow share alike
 // what the rest leave.
@@ -757,8 +819,8 @@ static void ui_arrange(LimenUi *box) {
     [NSLayoutConstraint activateConstraints:cs];
     return;
   }
-  BOOL row = box.kind == 'r', card = box.kind == 'g';
-  CGFloat gap = row ? UI_NEAR : card ? UI_CARD_LINE * 2 : UI_GAP, side = card ? UI_CARD_SIDE : 0, edge = card ? UI_CARD_LINE : 0;
+  BOOL row = box.kind == 'r', card = box.kind == 'g', wide = box.kind == 'c' && ui_writes(box);
+  CGFloat gap = row ? UI_NEAR : card ? UI_CARD_LINE * 2 : UI_GAP, foot = card ? UI_CARD_LINE : 0;
   if (card) [in setNeedsLayout];
   LimenUi *grown = nil;
   for (LimenUi *k in box.kids) {
@@ -781,7 +843,11 @@ static void ui_arrange(LimenUi *box) {
       }
       if (k.grow && grown) [cs addObject:[v.widthAnchor constraintEqualToAnchor:grown.outer.widthAnchor]];
     } else {
-      [cs addObject:last ? [v.topAnchor constraintEqualToAnchor:last.bottomAnchor constant:gap] : [v.topAnchor constraintEqualToAnchor:in.topAnchor constant:edge]];
+      // what is over or under one that goes to the edges keeps off them
+      BOOL off = wide && k.kind != 'v' && !ui_writes(k);
+      CGFloat side = card ? UI_CARD_SIDE : off ? UI_CARD_SIDE : 0;
+      if (!card) foot = off ? 10 : 0;
+      [cs addObject:last ? [v.topAnchor constraintEqualToAnchor:last.bottomAnchor constant:gap] : [v.topAnchor constraintEqualToAnchor:in.topAnchor constant:foot]];
       [cs addObject:[v.leadingAnchor constraintEqualToAnchor:in.leadingAnchor constant:side]];
       [cs addObject:small && !fills ? [v.trailingAnchor constraintLessThanOrEqualToAnchor:in.trailingAnchor constant:-side] : [v.trailingAnchor constraintEqualToAnchor:in.trailingAnchor constant:-side]];
       if (card && strchr("lnr", k.kind)) [cs addObject:[v.heightAnchor constraintGreaterThanOrEqualToConstant:UI_LINE]];
@@ -797,10 +863,10 @@ static void ui_arrange(LimenUi *box) {
     last = v;
   }
   if (last) {
-    NSLayoutConstraint *end = row ? [last.trailingAnchor constraintEqualToAnchor:in.trailingAnchor] : [last.bottomAnchor constraintEqualToAnchor:in.bottomAnchor constant:-edge];
+    NSLayoutConstraint *end = row ? [last.trailingAnchor constraintEqualToAnchor:in.trailingAnchor] : [last.bottomAnchor constraintEqualToAnchor:in.bottomAnchor constant:-foot];
     // with nothing to take it, the space left is after the last
     if (!grown) {
-      [cs addObject:row ? [last.trailingAnchor constraintLessThanOrEqualToAnchor:in.trailingAnchor] : [last.bottomAnchor constraintLessThanOrEqualToAnchor:in.bottomAnchor constant:-edge]];
+      [cs addObject:row ? [last.trailingAnchor constraintLessThanOrEqualToAnchor:in.trailingAnchor] : [last.bottomAnchor constraintLessThanOrEqualToAnchor:in.bottomAnchor constant:-foot]];
       end.priority = 10;   // below `least`: a Row before it does not take that space
     }
     [cs addObject:end];
@@ -976,6 +1042,7 @@ static void ui_top(LimenWin *w) {
     NSString *text = w.tools[i * 4 + 2];
     UIBarButtonItem *b = [[UIBarButtonItem alloc] initWithPrimaryAction:[UIAction actionWithTitle:text image:ui_icon(w.tools[i * 4 + 1]) identifier:nil handler:^(UIAction *x) { ui_event(-5, win, (int64_t)i, text.UTF8String); }]];
     b.accessibilityLabel = text;
+    b.selected = [w.tools[i * 4 + 3] containsString:@"t"];   // the one of a group that is on
     b.enabled = [w.tools[i * 4 + 3] containsString:@"u"];
     b.tag = (NSInteger)i + 1;
     [all addObject:b];
@@ -1040,6 +1107,8 @@ static void ui_search(LimenWin *w) {
 - (void)close { ui_event(0, 0, self.win, ""); }
 @end
 
+// a place's title without the tabs that say how far in it is
+static NSString *ui_flat(NSString *s) { return [s stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"\t"]]; }
 static UINavigationController *ui_screen(LimenWin *w, NSString *title) {
   LimenScreen *s = [[LimenScreen alloc] init];
   s.win = w.ident;
@@ -1082,7 +1151,7 @@ static void ui_attach(void) {
 static void ui_root(LimenWin *w) {
   NSUInteger n = w.places.count / 3;
   NSMutableArray *all = [NSMutableArray array];
-  for (NSUInteger i = 0; i < MAX(n, 1); i++) [all addObject:ui_screen(w, n ? w.places[i * 3 + 1] : w.title)];
+  for (NSUInteger i = 0; i < MAX(n, 1); i++) [all addObject:ui_screen(w, n ? ui_flat(w.places[i * 3 + 1]) : w.title)];
   w.screens = all;
   if (n) {
     UITabBarController *t = [[UITabBarController alloc] init];
@@ -1105,7 +1174,7 @@ static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
   for (NSUInteger i = 0; i * 3 < f.count; i++) {
     UINavigationController *n = w.screens[i];
     UITabBarItem *b = n.tabBarItem;
-    NSString *title = f[i * 3 + 1], *note = f[i * 3 + 2];
+    NSString *title = ui_flat(f[i * 3 + 1]), *note = f[i * 3 + 2];
     if (![b.title isEqual:title]) b.title = title;
     b.image = ui_icon(f[i * 3]);
     n.viewControllers.firstObject.navigationItem.title = title;
@@ -1172,12 +1241,6 @@ static void ui_win_end(LimenWin *w) {
   [ui_wins removeObjectForKey:@(w.ident)];
   ui_sheets();
 }
-// Whether there is an editor in it, beside or above other things.
-static BOOL ui_writes(LimenUi *u) {
-  if (u.kind == 'e') return YES;
-  if (u.kind == 'c' || u.kind == 'r') for (LimenUi *k in u.kids) if (ui_writes(k)) return YES;
-  return NO;
-}
 static void ui_show(LimenWin *w, LimenUi *u) {
   if (!u) return;
   ui_empty(w);
@@ -1219,13 +1282,33 @@ static void ui_show(LimenWin *w, LimenUi *u) {
     [all.heightAnchor constraintGreaterThanOrEqualToAnchor:seen.heightAnchor], fits]];
 }
 
+// The name of a place: iOS has no field in its tabs, so it asks over them.
+static void ui_name(LimenWin *w, NSArray<NSString *> *f) {
+  static __weak UIAlertController *up;
+  if (up) [up dismissViewControllerAnimated:NO completion:nil];
+  up = nil;
+  if (f.count < 2) return;
+  int win = w.ident;
+  UIAlertController *a = [UIAlertController alertControllerWithTitle:f[1] message:nil preferredStyle:UIAlertControllerStyleAlert];
+  [a addTextFieldWithConfigurationHandler:^(UITextField *t) { t.text = f[1]; t.clearButtonMode = UITextFieldViewModeAlways; }];
+  __weak UIAlertController *it = a;
+  [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) { ui_event(-9, win, 0, ""); }]];
+  UIAlertAction *ok = [UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { ui_event(-9, win, 1, it.textFields[0].text.UTF8String ?: ""); }];
+  [a addAction:ok];
+  a.preferredAction = ok;
+  UIViewController *over = w.root;
+  while (over.presentedViewController) over = over.presentedViewController;
+  up = a;
+  [over presentViewController:a animated:YES completion:nil];
+}
+
 // ---------- operations ----------
 
 // raw is the third field, as it came
 static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
   unichar op = [f[0] characterAtIndex:0];
   if (op == 'N') { ui_new(f[1].intValue, (char)[f[2] characterAtIndex:0]); return; }
-  if (op == 'W' || op == 'X' || op == 'M' || op == 'C' || op == 'B' || op == 'S' || op == 'Q') {   // a window's
+  if (op == 'W' || op == 'X' || op == 'M' || op == 'C' || op == 'B' || op == 'S' || op == 'Q' || op == 'L') {   // a window's
     LimenWin *w = ui_wins[@(f[1].intValue)];
     NSArray<NSString *> *rest = [f subarrayWithRange:NSMakeRange(2, f.count - 2)];
     if (op == 'W') {
@@ -1237,6 +1320,7 @@ static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
     else if (op == 'C') ui_show(w, ui_get(f[2]));
     else if (op == 'B') { w.tools = rest; ui_top(w); }
     else if (op == 'M') { w.menus = rest; ui_top(w); }
+    else if (op == 'L') ui_name(w, rest);
     else if (op == 'Q') { w.searched = rest; ui_search(w); }
     else if (op == 'S') ui_side(w, rest.count ? rest[0].integerValue : -1, rest.count > 1 ? [rest subarrayWithRange:NSMakeRange(1, rest.count - 1)] : @[]);
     return;
@@ -1257,7 +1341,7 @@ static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
       else ui_picture(u, raw, len);
       break;
     case 'H':
-      if (u.kind == 'e') { u.fresh = YES; u.texts++; break; }
+      if (u.kind == 'e') { u.fresh = YES; u.typed = 0; u.texts++; break; }
       if (u.kind == 'a') {
         UIButtonConfiguration *c = ((UIButton *)u.inner).configuration;
         c.image = ui_icon(f[2]);
@@ -1265,6 +1349,7 @@ static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
       } else ((UITextField *)u.inner).placeholder = f[2];
       break;
     case 'R': ui_rows(u, (NSUInteger)f[2].integerValue, (NSUInteger)f[3].integerValue, [f subarrayWithRange:NSMakeRange(4, f.count - 4)]); break;
+    case 'J': ui_tint(u, f[3].UTF8String, f[2].longLongValue < u.typed); break;
     case 'K': if (u.kind == 'e') ui_write(u, [f subarrayWithRange:NSMakeRange(3, f.count - 3)], f[2].longLongValue < u.seq); break;
     case 'Y': ui_board_heard(&((LimenCanvas *)u.inner)->board, f[2].longLongValue); break;
     case 'E': u.off = !f[2].boolValue; ui_usable(u); break;
