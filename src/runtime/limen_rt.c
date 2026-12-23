@@ -3420,8 +3420,72 @@ W_RT void *w_worker_thread(void *arg) {
   return NULL;
 }
 pthread_once_t w_pool_once = PTHREAD_ONCE_INIT;
-W_RT void w_pool_start(void) {
+/* How many CPUs' worth of time the program may use, for the number of
+   workers: those it may run on (`taskset`, a cpuset), and no more than the
+   time its cgroup gives it (a container's CPU limit), rounded up. With more
+   workers than that, a limited program spends its share early in each period
+   and all of it stands still for the rest. */
+#if defined(__linux__) && !defined(LIMEN_WASM)
+/* The CPUs' worth that `dir`/`file` allows ("max 100000", "150000 100000" or,
+   with the period in another file, "150000"), or 0 for no limit. */
+static long w_cgroup_cpus(const char *dir, const char *file, const char *period_file) {
+  char at[4352];
+  long long quota = 0, period = 0;
+  snprintf(at, sizeof at, "%s/%s", dir, file);
+  FILE *f = fopen(at, "re");
+  if (!f) return 0;
+  int got = fscanf(f, "%lld %lld", &quota, &period);
+  fclose(f);
+  if (got < 1 || quota <= 0) return 0;
+  if (period_file) {
+    snprintf(at, sizeof at, "%s/%s", dir, period_file);
+    if (!(f = fopen(at, "re"))) return 0;
+    if (fscanf(f, "%lld", &period) != 1) period = 0;
+    fclose(f);
+  }
+  return period > 0 ? (long)((quota + period - 1) / period) : 0;
+}
+static long w_cpu_count(void) {
   long n = sysconf(_SC_NPROCESSORS_ONLN);
+  cpu_set_t set;
+  if (sched_getaffinity(0, sizeof set, &set) == 0 && CPU_COUNT(&set) > 0 && CPU_COUNT(&set) < n) n = CPU_COUNT(&set);
+  /* "0::/path" is cgroup v2, "N:cpu,cpuacct:/path" v1. A container usually
+     sees its own cgroup as the root of the mount, whatever the path says, so
+     the root is looked at too, as is each group on the way: any may limit. */
+  FILE *f = fopen("/proc/self/cgroup", "re");
+  if (!f) return n;
+  char line[4096];
+  while (fgets(line, sizeof line, f)) {
+    line[strcspn(line, "\n")] = 0;
+    char *names = strchr(line, ':'), *path = names ? strchr(names + 1, ':') : NULL;
+    if (!path) continue;
+    *path++ = 0; names++;
+    int v2 = !*names, v1 = 0;
+    char list[256];
+    snprintf(list, sizeof list, "%s", names);
+    for (char *save, *c = strtok_r(list, ",", &save); c; c = strtok_r(NULL, ",", &save)) v1 |= strcmp(c, "cpu") == 0;
+    if (!v2 && !v1) continue;
+    if (strstr(path, "..")) path = "";   /* outside what this mount shows */
+    char dir[4200];
+    int root = snprintf(dir, sizeof dir, "/sys/fs/cgroup%s%s", v1 ? "/" : "", names);
+    if (root < 0 || root >= 300) continue;
+    snprintf(dir + root, sizeof dir - (size_t)root, "%s", path);
+    for (;;) {
+      long c = v2 ? w_cgroup_cpus(dir, "cpu.max", NULL) : w_cgroup_cpus(dir, "cpu.cfs_quota_us", "cpu.cfs_period_us");
+      if (c > 0 && c < n) n = c;
+      char *slash = strrchr(dir + root, '/');
+      if (!slash) break;
+      *slash = 0;
+    }
+  }
+  fclose(f);
+  return n;
+}
+#else
+static long w_cpu_count(void) { return sysconf(_SC_NPROCESSORS_ONLN); }
+#endif
+W_RT void w_pool_start(void) {
+  long n = w_cpu_count();
   const char *e = getenv("LIMEN_THREADS");
   if (e) n = atol(e);
   if (n > W_MAX_WORKERS) n = W_MAX_WORKERS;
