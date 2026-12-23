@@ -920,6 +920,8 @@ static void ui_search(LimenWin *w) {
 - (void)close { ui_event(0, 0, self.win, ""); }
 @end
 
+// a place's title without the tabs that say how far in it is
+static NSString *ui_flat(NSString *s) { return [s stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"\t"]]; }
 static UINavigationController *ui_screen(LimenWin *w, NSString *title) {
   LimenScreen *s = [[LimenScreen alloc] init];
   s.win = w.ident;
@@ -961,7 +963,7 @@ static void ui_attach(void) {
 static void ui_root(LimenWin *w) {
   NSUInteger n = w.places.count / 3;
   NSMutableArray *all = [NSMutableArray array];
-  for (NSUInteger i = 0; i < MAX(n, 1); i++) [all addObject:ui_screen(w, n ? w.places[i * 3 + 1] : w.title)];
+  for (NSUInteger i = 0; i < MAX(n, 1); i++) [all addObject:ui_screen(w, n ? ui_flat(w.places[i * 3 + 1]) : w.title)];
   w.screens = all;
   if (n) {
     UITabBarController *t = [[UITabBarController alloc] init];
@@ -984,7 +986,7 @@ static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
   for (NSUInteger i = 0; i * 3 < f.count; i++) {
     UINavigationController *n = w.screens[i];
     UITabBarItem *b = n.tabBarItem;
-    NSString *title = f[i * 3 + 1], *note = f[i * 3 + 2];
+    NSString *title = ui_flat(f[i * 3 + 1]), *note = f[i * 3 + 2];
     if (![b.title isEqual:title]) b.title = title;
     b.image = ui_icon(f[i * 3]);
     n.viewControllers.firstObject.navigationItem.title = title;

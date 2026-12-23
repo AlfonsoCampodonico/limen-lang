@@ -13,6 +13,7 @@
      it, with S- for shift, A- for alt or C- for Ctrl or Command before it
      m I choose line I of the menus    b I press button I of the toolbar
      s I go to place I of the sidebar
+     y NAME and Enter, for the place being named; y alone gives up
      l print the style, on Linux
      e Enter in the first field    p a picture, to UI_SHOT-0.png, UI_SHOT-1.png, ...
      q the close button; pN and qN are for the Nth window, 0 the first
@@ -106,7 +107,7 @@ static gboolean act(gpointer data) {
     else fprintf(stderr, "ui drive: no button %s\n", c + 1);
     return G_SOURCE_REMOVE;
   }
-  if (c[0] == 'l') {   /* the place being named: its name and Enter, or "l" alone to give up */
+  if (c[0] == 'y') {   /* the place being named: its name and Enter, or "y" alone to give up */
     Win *w = ui_win_of(ui_window);
     if (!w->namer) fprintf(stderr, "ui drive: nothing is being named\n");
     else if (c[1]) { gtk_editable_set_text(GTK_EDITABLE(w->namer), c + 1 + (c[1] == ' ')); g_signal_emit_by_name(w->namer, "activate"); }

@@ -94,7 +94,7 @@ static void act(const char *c) {
     fprintf(stderr, "ui drive: no button %s\n", c + 1);
     return;
   }
-  if (c[0] == 'l') {   // the place being named: its name and Enter, or "l" alone to give up
+  if (c[0] == 'y') {   // the place being named: its name and Enter, or "y" alone to give up
     LimenWin *w = ui_wins[@0];
     NSTextView *t = (NSTextView *)w.namer.currentEditor;
     if (!t) { fprintf(stderr, "ui drive: nothing is being named\n"); return; }

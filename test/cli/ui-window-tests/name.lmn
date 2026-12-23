@@ -1,0 +1,81 @@
+// Names written where they stand in the sidebar of the std `ui` module, a
+// title, and ways to see the window, without a window, and in one (test/ui.sh).
+use ui
+
+struct App {
+    names: List[Str],
+    at: Int,
+    // the place that is being named
+    naming: Option[Int],
+    way: Int,
+}
+
+enum Msg {
+    New,
+    Named(Option[Str]),
+    Go(Int),
+    See(Int),
+}
+
+fn view(a: App) -> ui.Node[Msg] {
+    let places = a.names.with_index().map(|x| if x.0 == 0 { ui.Counted(ui.Folder, x.1, "") } else { ui.Under(1, ui.Place(ui.Document, x.1)) })
+    let all = ui.Titled(a.names[a.at], "Fruit", ui.Toolbar([
+        ui.Action(ui.Compose, "New", New),
+        ui.Space,
+        ui.Mode(ui.AlignLeft, "Text", a.way == 0, See(0)),
+        ui.Mode(ui.Columns, "Both", a.way == 1, See(1)),
+        ui.Mode(ui.Document, "Page", a.way == 2, See(2)),
+    ], ui.Sidebar(places, a.at, |i| Go(i), ui.Label("way {a.way}"))))
+    match a.naming {
+        Some(i) => ui.Naming(i, a.names[i], |s| Named(s), all),
+        None => all,
+    }
+}
+
+fn step(mut a: App, m: Msg) {
+    match m {
+        New => {
+            a.names.push("new")
+            a.at = a.names.len() - 1
+            a.naming = Some(a.at)
+        },
+        Named(name) => if let Some(i) = a.naming {
+            if let Some(s) = name {
+                // one that is taken is asked for again
+                if a.names.contains(s) && s != a.names[i] { return }
+                a.names[i] = s
+            }
+            a.naming = None
+        },
+        Go(i) => { a.at = i },
+        // the last way stays off
+        See(i) => if i < 2 { a.way = i },
+    }
+}
+
+fn first() -> App { App { names: ["fruit"], at: 0, naming: None, way: 0 } }
+
+fn main(root: Root) -> Result[(), IoError] {
+    let end = ui.run(root.ui, "Names", first(), channel(0), view, step)?
+    root.stdout.print("way {end.way}")
+    for n in end.names { root.stdout.print(n) }
+    Ok(())
+}
+
+test "names" {
+    let mut t = ui.start(first(), view, step)
+    assert(!t.name(Some("nothing is named")))
+    assert(t.click("New"))
+    assert(t.name(Some("fruit")))
+    assert_eq(t.state.naming, Some(1))
+    assert(t.name(Some("pears")))
+    assert_eq((t.state.names, t.state.naming), (["fruit", "pears"], None))
+    assert(t.click("New"))
+    assert(t.name(None))
+    assert_eq(t.state.names, ["fruit", "pears", "new"])
+    // by its title, however far in it is
+    assert(t.choose("pears"))
+    assert_eq(t.state.at, 1)
+    assert(t.click("Both"))
+    assert_eq(t.state.way, 1)
+}

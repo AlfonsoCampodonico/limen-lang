@@ -330,16 +330,30 @@ pub enum Place {
     Counted(Icon, Str, Str),
     // two lines and no icon: the title, and a text under it
     Noted(Str, Str),
+    // a place so many steps in, under the one that it is part of
+    Under(Int, Place),
     ..
 }
 
 // Its icon's names, title and count, "" for none. Without an icon, the last
-// is the text under the title.
+// is the text under the title. A tab before the title is a step in.
 fn line(p: Place) -> (Str, Str, Str) {
     match p {
         Place(i, title) => (drawn(i), title, ""),
         Counted(i, title, count) => (drawn(i), title, count),
         Noted(title, note) => ("", title, note),
+        Under(steps, at) => {
+            if steps <= 0 { return line(at) }
+            let (i, title, note) = line(Under(steps - 1, at))
+            (i, "\t{title}", note)
+        },
+    }
+}
+
+fn title_of(p: Place) -> Str {
+    match p {
+        Under(_, at) => title_of(at),
+        _ => line(p).1,
     }
 }
 
@@ -377,6 +391,10 @@ pub enum Icon {
     Warning,
     Bullets,
     Grid,
+    // a page with a pencil, to write a new one
+    Compose,
+    // two halves side by side
+    Columns,
     Package,
     Server,
     Terminal,
@@ -430,6 +448,8 @@ fn drawn(i: Icon) -> Str {
         Warning => ("exclamationmark.triangle", "dialog-warning"),
         Bullets => ("list.bullet", "view-list"),
         Grid => ("square.grid.2x2", "view-grid"),
+        Compose => ("square.and.pencil", "document-new"),
+        Columns => ("rectangle.split.2x1", "view-dual"),
         Package => ("shippingbox", "package-x-generic"),
         Server => ("server.rack", "network-server"),
         Terminal => ("terminal", "utilities-terminal"),
@@ -1339,6 +1359,14 @@ fn gone[M](n: Node[M], i: Int, title: Str) -> Option[M] {
     }
 }
 
+fn arrived[M](n: Node[M], i: Int) -> Option[M] {
+    match n {
+        Sidebar(_, _, f, _) => Some(f(i)),
+        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) => arrived(x, i),
+        _ => None,
+    }
+}
+
 // The message of the line that was number `i` and says `text`, if it still
 // does and can be used.
 fn chosen[M](lines: List[Choosable[M]], i: Int, text: Str) -> Option[M] {
@@ -1772,7 +1800,7 @@ pub fn choose[S, M](mut self: Trial[S, M], text: Str) -> Bool {
         _ => None,
     }) || self.first(|n| {
         let at = titles(n)
-        list.index_of(at, text).flat_map(|i| gone(n, i, text))
+        list.index_of(at, text).flat_map(|i| arrived(n, i))
     })
 }
 
@@ -1782,7 +1810,7 @@ pub fn name[S, M](mut self: Trial[S, M], text: Option[Str]) -> Bool { self.first
 
 fn titles[M](n: Node[M]) -> List[Str] {
     match n {
-        Sidebar(ps, _, _, _) => ps.map(|p| line(p).1),
+        Sidebar(ps, _, _, _) => ps.map(|p| title_of(p)),
         Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) => titles(x),
         _ => [],
     }

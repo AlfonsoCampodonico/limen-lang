@@ -50,7 +50,8 @@
                              when it can be used
      S win at (icon text count)...
                              its sidebar, whole, and the place it is at; a
-                             place without an icon has its last text under it
+                             place without an icon has its last text under it,
+                             and a tab before its text is a step in
      Q win (text hint)       the field over the sidebar, or none
      L win (at name)         the place whose name is written where it stands,
                              or none; -9 says that it is over, value 1 with
@@ -1280,12 +1281,15 @@ static gboolean on_name_key(GtkEventControllerKey *c, guint key, guint code, Gdk
   return TRUE;
 }
 static void ui_name(Win *w, char **f, int n) {
+  /* the same name in another line: what is written so far goes with it */
+  char *so = w->namer && n > 1 && !strcmp(f[1], g_object_get_data(G_OBJECT(w->namer), "limen-was")) ? g_strdup(gtk_editable_get_text(GTK_EDITABLE(w->namer))) : NULL;
   ui_unname(w);
   GtkListBoxRow *row = n > 1 && w->side ? gtk_list_box_get_row_at_index(GTK_LIST_BOX(w->side), atoi(f[0])) : NULL;
-  if (!row) return;
+  if (!row) { g_free(so); return; }
   GtkWidget *box = gtk_list_box_row_get_child(row), *e = gtk_entry_new();
   gtk_widget_set_visible(gtk_widget_get_next_sibling(gtk_widget_get_first_child(box)), FALSE);
-  gtk_editable_set_text(GTK_EDITABLE(e), f[1]);
+  gtk_editable_set_text(GTK_EDITABLE(e), so ? so : f[1]);
+  g_object_set_data_full(G_OBJECT(e), "limen-was", g_strdup(f[1]), g_free);
   gtk_editable_set_width_chars(GTK_EDITABLE(e), 8);
   gtk_widget_set_hexpand(e, TRUE);
   gtk_box_append(GTK_BOX(box), e);
@@ -1298,6 +1302,8 @@ static void ui_name(Win *w, char **f, int n) {
   gtk_widget_add_controller(e, k);
   gtk_widget_add_controller(e, l);
   gtk_widget_grab_focus(e);
+  if (so && strcmp(so, f[1])) gtk_editable_set_position(GTK_EDITABLE(e), -1);
+  g_free(so);
 }
 static void ui_side(Win *w, int at, char **f, int n) {
   if (n < 0) {
@@ -1351,9 +1357,12 @@ static void ui_side(Win *w, int at, char **f, int n) {
     gtk_label_set_xalign(GTK_LABEL(gtk_widget_get_next_sibling(title)), 0);
     gtk_label_set_ellipsize(GTK_LABEL(gtk_widget_get_next_sibling(title)), under ? PANGO_ELLIPSIZE_END : PANGO_ELLIPSIZE_NONE);
     if (!under) gtk_image_set_from_icon_name(GTK_IMAGE(image), strchr(f[i * 3], '=') ? "accessories-calculator-symbolic" : ui_icon(f[i * 3]));
-    gtk_label_set_text(GTK_LABEL(title), f[i * 3 + 1]);
+    int steps = 0;   /* tabs before the title */
+    while (f[i * 3 + 1][steps] == '\t') steps++;
+    gtk_widget_set_margin_start(gtk_widget_get_parent(image), 14 * steps);
+    gtk_label_set_text(GTK_LABEL(title), f[i * 3 + 1] + steps);
     gtk_label_set_text(GTK_LABEL(gtk_widget_get_next_sibling(title)), f[i * 3 + 2]);
-    gtk_accessible_update_property(GTK_ACCESSIBLE(row), GTK_ACCESSIBLE_PROPERTY_LABEL, f[i * 3 + 1], -1);
+    gtk_accessible_update_property(GTK_ACCESSIBLE(row), GTK_ACCESSIBLE_PROPERTY_LABEL, f[i * 3 + 1] + steps, -1);
     g_object_set_data_full(G_OBJECT(row), "limen-title", g_strdup(f[i * 3 + 1]), g_free);
   }
   /* what is written goes with its row, and the program says where it is */

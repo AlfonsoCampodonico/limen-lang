@@ -74,6 +74,13 @@ static NSImage *ui_icon(NSString *names, NSString *text) {
 @property NSArray<NSLayoutConstraint *> *plain, *under;   // the sidebar's list without that field, and with it
 @end
 static void ui_named(LimenWin *w, NSString *name, BOOL on);
+// A place's title, and the steps it is in, which are tabs before it.
+static NSString *ui_steps(NSString *title, NSUInteger *steps) {
+  NSUInteger n = 0;
+  while (n < title.length && [title characterAtIndex:n] == '\t') n++;
+  if (steps) *steps = n;
+  return [title substringFromIndex:n];
+}
 @implementation LimenWin
 // Enter, and going elsewhere, take the name; Escape gives up.
 - (void)controlTextDidEndEditing:(NSNotification *)n {
@@ -162,7 +169,7 @@ static void ui_named(LimenWin *w, NSString *name, BOOL on);
     [under.topAnchor constraintEqualToAnchor:v.centerYAnchor constant:2].active = YES;
     v.textField = text;
   } else under = [v viewWithTag:1];
-  v.textField.stringValue = self.places[(NSUInteger)i * 3 + 1];
+  v.textField.stringValue = ui_steps(self.places[(NSUInteger)i * 3 + 1], NULL);
   under.stringValue = self.places[(NSUInteger)i * 3 + 2];
   return v;
 }
@@ -186,8 +193,10 @@ static void ui_named(LimenWin *w, NSString *name, BOOL on);
       [v addSubview:k];
       [k.centerYAnchor constraintEqualToAnchor:v.centerYAnchor].active = YES;
     }
+    NSLayoutConstraint *in = [image.leadingAnchor constraintEqualToAnchor:v.leadingAnchor constant:2];
+    in.identifier = @"in";
     [NSLayoutConstraint activateConstraints:@[
-      [image.leadingAnchor constraintEqualToAnchor:v.leadingAnchor constant:2],
+      in,
       [image.widthAnchor constraintEqualToConstant:20],
       [text.leadingAnchor constraintEqualToAnchor:image.trailingAnchor constant:6],
       [count.leadingAnchor constraintEqualToAnchor:text.trailingAnchor constant:6],
@@ -196,7 +205,9 @@ static void ui_named(LimenWin *w, NSString *name, BOOL on);
     v.textField = text;
   } else count = [v viewWithTag:1];
   v.imageView.image = ui_icon(self.places[(NSUInteger)i * 3], nil);
-  v.textField.stringValue = self.places[(NSUInteger)i * 3 + 1];
+  NSUInteger steps;
+  v.textField.stringValue = ui_steps(self.places[(NSUInteger)i * 3 + 1], &steps);
+  for (NSLayoutConstraint *k in v.constraints) if ([k.identifier isEqual:@"in"]) k.constant = 2 + 14 * (CGFloat)steps;
   count.stringValue = self.places[(NSUInteger)i * 3 + 2];
   return v;
 }
@@ -1791,6 +1802,9 @@ static void ui_search(LimenWin *w) {
 // The name of a place is written where it stands.
 static void ui_name(LimenWin *w, NSArray<NSString *> *f) {
   NSTextField *had = w.namer;
+  // the same name in another line, or in a list that came anew: what is
+  // written so far goes with it
+  NSString *so = had && f.count > 1 && [f[1] isEqual:w.naming[1]] ? had.stringValue : nil;
   w.namer = nil;
   w.naming = f.count > 1 ? f : nil;
   if (had) {
@@ -1802,12 +1816,13 @@ static void ui_name(LimenWin *w, NSArray<NSString *> *f) {
   [w.side scrollRowToVisible:i];
   NSTextField *t = ((NSTableCellView *)[w.side viewAtColumn:0 row:i makeIfNecessary:YES]).textField;
   if (!t) return;
-  t.stringValue = f[1];
+  t.stringValue = so ?: f[1];
   t.delegate = w;
   t.editable = t.drawsBackground = YES;
   t.backgroundColor = NSColor.textBackgroundColor;
   w.namer = t;
   [w.window makeFirstResponder:t];   // which selects all of it
+  if (so && ![so isEqual:f[1]]) t.currentEditor.selectedRange = NSMakeRange(so.length, 0);
 }
 // It is over: the text gets the keys, unless the user went elsewhere.
 static void ui_named(LimenWin *w, NSString *name, BOOL on) {
@@ -1820,7 +1835,8 @@ static void ui_named(LimenWin *w, NSString *name, BOOL on) {
     NSView *next = nil;
     for (NSNumber *i in [ui_all.allKeys sortedArrayUsingSelector:@selector(compare:)])
       if (ui_all[i].kind == 'e' && ui_all[i].outer.window == w.window) { next = ui_all[i].inner; break; }
-    [w.window makeFirstResponder:next];
+    // once AppKit is done with the field
+    dispatch_async(dispatch_get_main_queue(), ^{ if (!w.namer) [w.window makeFirstResponder:next]; });
   }
   ui_event(-9, w.ident, name != nil, name.UTF8String ?: "");
 }
@@ -1900,10 +1916,17 @@ static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
   if (!f) return;
   if (![was isEqual:f]) {
     // what is written so far goes on in the new list
-    NSArray<NSString *> *naming = w.namer ? @[w.naming[0], w.namer.stringValue] : nil;
+    NSArray<NSString *> *naming = w.namer ? w.naming : nil;
+    NSString *so = w.namer.stringValue;
     if (naming) ui_name(w, nil);
     [w.side reloadData];
-    if (naming) ui_name(w, naming);
+    if (naming) {
+      ui_name(w, naming);
+      if (w.namer && ![so isEqual:naming[1]]) {
+        w.namer.stringValue = so;
+        w.namer.currentEditor.selectedRange = NSMakeRange(so.length, 0);
+      }
+    }
   }
   if (at >= 0 && at < (NSInteger)f.count / 3) [w.side selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)at] byExtendingSelection:NO];
   else [w.side deselectAll:nil];
