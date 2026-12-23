@@ -65,14 +65,26 @@ pub struct Ro {
     pub consts: Map[Str, eval_value.Value],
 }
 
-// A `defer` being lowered: its body, the names in scope at the defer, the
-// loop depth there, its guard number and the defers around it.
+// A `defer` or `errdefer` being lowered: when it runs, its body, the names in
+// scope there, the loop depth, its guard number and the defers around it.
 struct Deferred {
+    when: ast.Cleanup,
     body: ast.Block,
     scopes: List[Map[Str, ir.Var]],
     loop_depth: Int,
     id: Int,
     outer: List[Deferred],
+}
+
+// How control leaves a block other than by a panic or a cancellation, which
+// decides whether its `errdefer`s run.
+enum Leaving {
+    // the function goes on, or has nothing to fail with
+    Working,
+    // the function returns an Err or None
+    Failing,
+    // the function returns this value, of this type (an Option or a Result)
+    Returning(ir.Atom, types.Ty),
 }
 
 // A function being lowered.
@@ -86,6 +98,8 @@ struct Frame {
     // control cannot reach this point
     dead: Bool,
     ret: types.Ty,
+    // its body, to tell which blocks' values it returns (`ends`)
+    body: Option[ast.Expr],
     // captured: the variable outside, the one inside
     caps: List[(ir.Var, ir.Var)],
     // innermost first
@@ -206,8 +220,8 @@ enum Terminal {
     FilterInto(ir.Var, Prep),
 }
 
-fn new_frame(genv: List[(Str, types.Ty)], ret: types.Ty) -> Frame {
-    Frame { genv, scopes: [map()], buf: [], dead: false, ret, caps: [], defers: [], loop_depth: 0, facts: [] }
+fn new_frame(genv: List[(Str, types.Ty)], ret: types.Ty, body: Option[ast.Expr] = None) -> Frame {
+    Frame { genv, scopes: [map()], buf: [], dead: false, ret, body, caps: [], defers: [], loop_depth: 0, facts: [] }
 }
 
 fn no_subst() -> types.Subst {
@@ -1664,7 +1678,7 @@ fn changes(self: Lx, n: Str, e: ast.Expr) -> Bool {
 fn assigns(n: Str, b: ast.Block) -> Bool {
     b.stmts.any(|s| match s.desc {
         SAssign(a, _) => root_of(a) == Some(n),
-        SWhile(_, body) | SFor(_, _, _, body) | SForPat(_, _, body) | SDefer(body) => assigns(n, body),
+        SWhile(_, body) | SFor(_, _, _, body) | SForPat(_, _, body) | SDefer(_, body) => assigns(n, body),
         _ => false,
     })
 }
@@ -1957,7 +1971,7 @@ fn lower_try(mut self: Lx, x: ast.Expr, context: Option[ast.Expr]) -> ir.Atom {
     let ok = self.tmp(TBool, IsTag(a, xt, 0))
     let saved = self.open()
     let r = self.try_fail(a, xt, context)
-    self.run_defers(self.cur.defers)
+    self.run_defers(self.cur.defers, Failing)
     self.emit(Return(r))
     self.set_dead()
     let (fail_block, _) = self.close(saved)
@@ -2762,7 +2776,7 @@ fn lower_closure(mut self: Lx, ps: List[ast.ClosureParam], body: ast.Expr, ty: t
         TFn(a, b) => (a, b),
         _ => panic("closure type"),
     }
-    let cf = new_frame(self.cur.genv, rt)
+    let cf = new_frame(self.cur.genv, rt, Some(body))
     self.parents = [self.cur] + self.parents
     self.cur = cf
     let mut params: List[ir.Var] = []
@@ -2849,8 +2863,8 @@ fn lower_block_inner(mut self: Lx, b: ast.Block) -> ir.Atom {
 fn lower_stmts(mut self: Lx, ss: List[ast.Stmt], tail: Option[ast.Expr]) -> ir.Atom {
     for (i, s) in ss.with_index() {
         match s.desc {
-            SDefer(d) if !self.cur.dead => {
-                return self.lower_defer(d, ss.skip(i + 1), tail)
+            SDefer(when, d) if !self.cur.dead => {
+                return self.lower_defer(when, d, ss.skip(i + 1), tail)
             },
             _ => {
                 self.mark(s.span)
@@ -2876,13 +2890,14 @@ fn mark(mut self: Lx, sp: ast.Span) {
     }
 }
 
-// `defer d` followed by `rest`: the rest runs under a guard whose handler
+// `defer d` (or `errdefer d`) followed by `rest`: the rest runs under a guard whose handler
 // is `d` (for panics and cancellations); every normal way out of the rest
 // runs `d` itself after popping the guard: the end of the block here, and
-// return, `?`, break and continue through run_defers.
-fn lower_defer(mut self: Lx, d: ast.Block, rest: List[ast.Stmt], tail: Option[ast.Expr]) -> ir.Atom {
+// return, `?`, break and continue through run_defers. Those run an `errdefer`
+// only when the function fails.
+fn lower_defer(mut self: Lx, when: ast.Cleanup, d: ast.Block, rest: List[ast.Stmt], tail: Option[ast.Expr]) -> ir.Atom {
     self.guards = self.guards + 1
-    let fr = Deferred { body: d, scopes: self.cur.scopes, loop_depth: self.cur.loop_depth, id: self.guards, outer: self.cur.defers }
+    let fr = Deferred { when, body: d, scopes: self.cur.scopes, loop_depth: self.cur.loop_depth, id: self.guards, outer: self.cur.defers }
     let rt = match tail {
         Some(e) => self.tyof(e),
         None => TUnit,
@@ -2897,8 +2912,12 @@ fn lower_defer(mut self: Lx, d: ast.Block, rest: List[ast.Stmt], tail: Option[as
     let a = self.lower_stmts(rest, tail)
     self.cur.defers = fr.outer
     if !self.cur.dead {
-        self.emit(GuardEnd(fr.id))
-        self.lower_defer_body(fr)
+        // the block's value is the function's, or the function goes on
+        let how = match (tail, self.cur.body) {
+            (Some(e), Some(body)) if ends(body, e.id) => returning(a, rt),
+            _ => Working,
+        }
+        self.run_defers([fr], how)
         self.emit(Init(r, Use(a)))
     }
     let (body, dead) = self.close(saved)
@@ -2926,11 +2945,49 @@ fn lower_defer_body(mut self: Lx, fr: Deferred) {
 }
 
 // Leaving the given defers' blocks normally: innermost first, pop each
-// guard and run its body.
-fn run_defers(mut self: Lx, frames: List[Deferred]) {
+// guard and run its body, an `errdefer`'s only if the function fails.
+fn run_defers(mut self: Lx, frames: List[Deferred], how: Leaving) {
     for fr in frames {
         self.emit(GuardEnd(fr.id))
-        self.lower_defer_body(fr)
+        match (fr.when, how) {
+            (Always, _) | (OnFailure, Failing) => self.lower_defer_body(fr),
+            (OnFailure, Working) => {},
+            (OnFailure, Returning(a, t)) => {
+                let ok = self.tmp(TBool, IsTag(a, t, 0))
+                let saved = self.open()
+                self.lower_defer_body(fr)
+                let (failed, _) = self.close(saved)
+                self.emit(If(ok, [], failed))
+            },
+        }
+    }
+}
+
+// A function of type `t` returning `a`: one that gives neither an Option nor
+// a Result fails only by a panic or a cancellation.
+fn returning(a: ir.Atom, t: types.Ty) -> Leaving {
+    match t {
+        TNamed("Result", _) | TNamed("Option", _) => Returning(a, t),
+        _ => Working,
+    }
+}
+
+// Is the value of the expression numbered `id` the value of `e`, the last
+// one of its blocks and branches?
+fn ends(e: ast.Expr, id: Int) -> Bool {
+    let last = |b: ast.Block| match b.tail {
+        Some(x) => ends(x, id),
+        None => false,
+    }
+    e.id == id || match e.desc {
+        EBlock(b) => last(b),
+        EIf(_, b, other) => last(b) || match other {
+            Some(x) => ends(x, id),
+            None => false,
+        },
+        EMatch(_, arms) => arms.any(|a| ends(a.body, id)),
+        ESelect(arms) => arms.any(|a| ends(a.body, id)),
+        _ => false,
     }
 }
 
@@ -3004,11 +3061,14 @@ fn lower_stmt(mut self: Lx, s: ast.Stmt) {
             let _ = self.lower(e)
         },
         SReturn(eo) => {
-            let a = match eo {
-                Some(e) => self.lower(e),
-                None => AUnit,
+            let (a, how) = match eo {
+                Some(e) => {
+                    let a = self.lower(e)
+                    (a, returning(a, self.cur.ret))
+                },
+                None => (AUnit, Working),
             }
-            self.run_defers(self.cur.defers)
+            self.run_defers(self.cur.defers, how)
             self.emit(Return(a))
             self.set_dead()
         },
@@ -3092,16 +3152,16 @@ fn lower_stmt(mut self: Lx, s: ast.Stmt) {
             self.for_end(saved)
         },
         SBreak => {
-            self.run_defers(self.loop_defers())
+            self.run_defers(self.loop_defers(), Working)
             self.emit(Break)
             self.set_dead()
         },
         SContinue => {
-            self.run_defers(self.loop_defers())
+            self.run_defers(self.loop_defers(), Working)
             self.emit(Continue)
             self.set_dead()
         },
-        SDefer(_) => panic("defer is lowered with its block"),
+        SDefer(..) => panic("defer is lowered with its block"),
         SYield(e) => {
             // a mark gen.lmn splits the function at; it never reaches ownership
             let a = self.lower(e)
@@ -3142,7 +3202,7 @@ fn lower_fn(mut self: Lx, job: Job) -> ir.Fn {
         },
         _ => {},
     }
-    self.cur = new_frame(env, ret)
+    self.cur = new_frame(env, ret, Some(ast.Expr { desc: EBlock(d.body), span: d.body.span, id: -1 }))
     self.parents = []
     let mut params: List[ir.Var] = []
     for p in d.params {

@@ -66,7 +66,7 @@ fn block(mut out: List[(Int, Int)], b: ast.Block) {
             SBreak | SContinue => {},
             // expanded when modules load
             SLabelled(..) | SBreakTo(..) | SContinueTo(..) => {},
-            SDefer(body) => block(mut out, body),
+            SDefer(_, body) => block(mut out, body),
         }
     }
     match b.tail {

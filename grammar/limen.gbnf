@@ -164,8 +164,8 @@ stmt  ::= let | return | label? while | label? for | defer | yield | leave | exp
 # a loop's label, `outer: for ...`, which `break outer` and `continue outer` name
 label ::= ident sp ":" sp
 leave ::= ("break" | "continue") (sp1 ident)?
-# `defer` takes a block, or one statement other than `let`
-defer  ::= "defer" sp1 (block | return | label? while | label? for | leave | expr (sp "=" ws expr)?)
+# `defer` (and `errdefer`) takes a block, or one statement other than `let`
+defer  ::= ("defer" | "errdefer") sp1 (block | return | label? while | label? for | leave | expr (sp "=" ws expr)?)
 let    ::= "let" sp1 ("mut" sp1)? (ident sp (":" sp type sp)? | upat sp | spat sp) "=" ws expr | letpat
 # any pattern, with an `else` that leaves when it does not match (which the
 # grammar does not check); `else` may start a new line

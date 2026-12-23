@@ -1568,7 +1568,7 @@ fn ty_names(t: ast.TyExpr) -> List[Str] {
 fn has_yield(b: ast.Block) -> Bool {
     b.stmts.any(|s| match s.desc {
         SYield(_) => true,
-        SWhile(_, b) | SFor(_, _, _, b) | SForPat(_, _, b) | SWhileLet(_, b) | SDefer(b) => has_yield(b),
+        SWhile(_, b) | SFor(_, _, _, b) | SForPat(_, _, b) | SWhileLet(_, b) | SDefer(_, b) => has_yield(b),
         SLabelled(_, _, s) => has_yield(ast.Block { stmts: [s], tail: None, span: s.span }),
         _ => false,
     })

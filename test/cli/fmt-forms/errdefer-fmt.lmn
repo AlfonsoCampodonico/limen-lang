@@ -1,0 +1,8 @@
+fn f(out: Stdout) -> Result[Int, Str] {
+    let mut n = 1
+    errdefer   out.print("undo")
+    errdefer { n = 0 }
+    errdefer {
+      out.print("a"); out.print("b") }
+    Ok(n)
+}

@@ -1,0 +1,45 @@
+// a cancelled task and a passed deadline are failures; a group that ends in
+// time is not
+fn job(out: Stdout, clock: Clock, started: Chan[Int], ms: Int) -> Result[Int, Str] {
+    errdefer out.print("undo {ms}")
+    started.send(1)
+    clock.sleep(ms)
+    Ok(ms)
+}
+
+// a `select` arm's value is the function's
+fn first(out: Stdout, c: Chan[Int]) -> Option[Int] {
+    select {
+        n = c.recv() => {
+            errdefer out.print("undo the arm")
+            if n == Some(1) { None } else { n }
+        },
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let clock = root.clock
+    let started: Chan[Int] = channel(1)
+    let r = group g until clock.after(50) {
+        g.go(|| job(out, clock, started, 60000))
+        started.recv()
+    }
+    out.print("{r}")
+    let r = group g until clock.after(60000) {
+        g.go(|| job(out, clock, started, 1))
+        started.recv()
+    }
+    out.print("{r}")
+    // the group's own body
+    let r = group g until clock.after(20) {
+        g.go(|| 1)
+        errdefer out.print("undo the body")
+        clock.sleep(60000)
+    }
+    out.print("{r}")
+    started.send(1)
+    out.print("{first(out, started)}")
+    started.send(2)
+    out.print("{first(out, started)}")
+}
