@@ -46,10 +46,12 @@ static NSString *ui_string(const char *p, size_t len) {
 
 // A widget: what stands on the page, and the part that holds the text or the
 // rows, where that is another.
-@interface LimenUi : NSObject <UITextFieldDelegate, UITableViewDataSource, UITableViewDelegate>
+@interface LimenUi : NSObject <UITextFieldDelegate, UITextViewDelegate, UITableViewDataSource, UITableViewDelegate>
 @property int ident;
 @property char kind;
 @property BOOL grow, off;
+@property BOOL fresh, telling;         // an editor's: it waits for another text, or to say what changed
+@property int texts;                   // how many it has had
 @property int64_t seq;
 @property UIView *outer, *inner;
 @property NSLayoutConstraint *whole;   // a Scroll's height, that of what it holds; a picture's, from its width
@@ -120,6 +122,7 @@ static UIColor *sketch_color(const UiMark *m) {
 }
 static UIFont *sketch_font(double size, int face) {
   UIFont *f = face & 1 ? [UIFont boldSystemFontOfSize:size] : [UIFont systemFontOfSize:size];
+  if (face & 4) f = [UIFont monospacedSystemFontOfSize:size weight:face & 1 ? UIFontWeightBold : UIFontWeightRegular];
   UIFontDescriptor *d = face & 2 ? [f.fontDescriptor fontDescriptorWithSymbolicTraits:f.fontDescriptor.symbolicTraits | UIFontDescriptorTraitItalic] : nil;
   return d ? [UIFont fontWithDescriptor:d size:size] : f;
 }
@@ -296,6 +299,24 @@ static void sketch_marks(const UiSketch *k) {
   return v;
 }
 - (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)i { [self did:i.row text:""]; }
+// An editor's text or what is selected in it changed: said once for the two,
+// a moment later, and of what an input method is at once that is done.
+- (void)textViewDidChange:(UITextView *)t { [self wrote]; }
+- (void)textViewDidChangeSelection:(UITextView *)t { [self wrote]; }
+- (void)wrote {
+  if (ui_applying || self.kind != 'e') return;
+  self.seq++;   // what the program says from before this is late
+  if (self.telling) return;
+  self.telling = YES;
+  __weak LimenUi *me = self;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    LimenUi *u = me;
+    UITextView *t = (UITextView *)u.inner;
+    if (!u.telling) return;
+    u.telling = NO;
+    if (!t.markedTextRange) ui_wrote(u.ident, u.seq, u.texts, [t.text copy], t.selectedRange);
+  });
+}
 @end
 
 // The choices of a Choice, with a tick at the one it is at.
@@ -318,6 +339,32 @@ static void ui_choices(LimenUi *u) {
   UIButtonConfiguration *c = b.configuration;
   c.title = u.value >= 0 && u.value < (NSInteger)u.rows.count ? u.rows[(NSUInteger)u.value] : @"";
   b.configuration = c;
+}
+// The text of an editor, of which only what differs changes, so that the rest
+// stays where it is and the change can be undone, and what is selected: f as
+// for K.
+static void ui_write(LimenUi *u, NSArray<NSString *> *f, BOOL late) {
+  if (late && !u.fresh) return;
+  UITextView *t = (UITextView *)u.inner;
+  NSString *new = f[7];
+  BOOL changed = u.fresh || ![t.text isEqual:new];
+  if (u.fresh) {
+    u.fresh = u.telling = NO;
+    t.text = new;
+    [t.undoManager removeAllActions];
+    t.contentOffset = CGPointZero;
+  } else if (changed) {
+    NSRange with, gone = ui_differs(t.text, new, &with);
+    UITextPosition *a = [t positionFromPosition:t.beginningOfDocument offset:(NSInteger)gone.location];
+    UITextPosition *b = a ? [t positionFromPosition:a offset:(NSInteger)gone.length] : nil;
+    UITextRange *r = a && b ? [t textRangeFromPosition:a toPosition:b] : nil;
+    if (r) [t replaceRange:r withText:[new substringWithRange:with]];
+    if (![t.text isEqual:new]) t.text = new;
+  }
+  NSUInteger a = ui_units(new, f[4].integerValue), b = ui_units(new, f[5].integerValue);
+  NSRange at = NSMakeRange(MIN(a, b), MAX(a, b) - MIN(a, b));
+  if (!NSEqualRanges(t.selectedRange, at)) t.selectedRange = at;
+  if (changed) [t scrollRangeToVisible:at];
 }
 static void ui_new(int ident, char kind) {
   LimenUi *u = [[LimenUi alloc] init];
@@ -367,6 +414,23 @@ static void ui_new(int ident, char kind) {
       t.backgroundColor = UIColor.secondarySystemBackgroundColor;
       t.textContainerInset = UIEdgeInsetsMake(10, 8, 10, 8);
       t.layer.cornerRadius = 12;
+      [t.heightAnchor constraintGreaterThanOrEqualToConstant:120].active = YES;
+      x = t;
+      break;
+    }
+    case 'e': {
+      UITextView *t = [[UITextView alloc] init];
+      t.font = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleBody] scaledFontForFont:[UIFont monospacedSystemFontOfSize:15 weight:UIFontWeightRegular]];
+      t.adjustsFontForContentSizeCategory = YES;
+      t.backgroundColor = UIColor.secondarySystemBackgroundColor;
+      t.textContainerInset = UIEdgeInsetsMake(12, 10, 12, 10);
+      t.layer.cornerRadius = 12;
+      t.alwaysBounceVertical = YES;
+      t.keyboardDismissMode = UIScrollViewKeyboardDismissModeInteractive;
+      // it writes what is typed: no curly quotes in code
+      t.smartQuotesType = UITextSmartQuotesTypeNo;
+      t.smartDashesType = UITextSmartDashesTypeNo;
+      t.delegate = u;
       [t.heightAnchor constraintGreaterThanOrEqualToConstant:120].active = YES;
       x = t;
       break;
@@ -619,7 +683,7 @@ static void ui_text(LimenUi *u, NSString *s, BOOL more) {
     }
     case 'h': case 'l': ((UILabel *)u.inner).text = s; break;
     case 'i': ((LimenPicture *)u.inner).words.text = s;   // fallthrough
-    case 'a': case 'd': case 'v': u.inner.accessibilityLabel = s; break;
+    case 'a': case 'd': case 'e': case 'v': u.inner.accessibilityLabel = s; break;
   }
 }
 static void ui_value(LimenUi *u, NSInteger v) {
@@ -668,7 +732,8 @@ static void ui_usable(LimenUi *u) {
   if (u.kind == 'w') ((UITableView *)u.inner).allowsSelection = yes;
   if (u.kind == 'd') ((LimenSketch *)u.inner).off = !yes;
   if (u.kind == 'v') ((LimenCanvas *)u.inner).off = !yes;
-  if (strchr("dvw", u.kind)) u.inner.alpha = yes ? 1 : 0.5;
+  if (u.kind == 'e') ((UITextView *)u.inner).editable = yes;
+  if (strchr("devw", u.kind)) u.inner.alpha = yes ? 1 : 0.5;
   for (LimenUi *k in u.kids) ui_usable(k);
 }
 
@@ -908,11 +973,17 @@ static void ui_win_end(LimenWin *w) {
   [ui_wins removeObjectForKey:@(w.ident)];
   ui_sheets();
 }
+// Whether there is an editor in it, beside or above other things.
+static BOOL ui_writes(LimenUi *u) {
+  if (u.kind == 'e') return YES;
+  if (u.kind == 'c' || u.kind == 'r') for (LimenUi *k in u.kids) if (ui_writes(k)) return YES;
+  return NO;
+}
 static void ui_show(LimenWin *w, LimenUi *u) {
   if (!u) return;
   ui_empty(w);
   UIView *page = w.page, *v = u.outer;
-  if (u.kind == 'v') {   // a canvas goes to the edges
+  if (u.kind == 'v' || ui_writes(u)) {   // a canvas goes to the edges, and an editor
     [page addSubview:v];
     [NSLayoutConstraint activateConstraints:@[
       [v.topAnchor constraintEqualToAnchor:page.topAnchor],
@@ -983,6 +1054,7 @@ static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
       else ui_picture(u, raw, len);
       break;
     case 'H':
+      if (u.kind == 'e') { u.fresh = YES; u.texts++; break; }
       if (u.kind == 'a') {
         UIButtonConfiguration *c = ((UIButton *)u.inner).configuration;
         c.image = ui_icon(f[2]);
@@ -990,6 +1062,7 @@ static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
       } else ((UITextField *)u.inner).placeholder = f[2];
       break;
     case 'R': ui_rows(u, (NSUInteger)f[2].integerValue, (NSUInteger)f[3].integerValue, [f subarrayWithRange:NSMakeRange(4, f.count - 4)]); break;
+    case 'K': if (u.kind == 'e') ui_write(u, [f subarrayWithRange:NSMakeRange(3, f.count - 3)], f[2].longLongValue < u.seq); break;
     case 'Y': ui_board_heard(&((LimenCanvas *)u.inner)->board, f[2].longLongValue); break;
     case 'E': u.off = !f[2].boolValue; ui_usable(u); break;
     case 'G': u.grow = f[2].boolValue; if (u.box) ui_arrange(u.box); break;

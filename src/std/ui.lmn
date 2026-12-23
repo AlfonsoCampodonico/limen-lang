@@ -111,7 +111,26 @@ pub enum Node[M] {
     // pointer and the wheel: what is drawn, what it shows in words, the menu
     // the other button brings up ([] for none), and the message for each
     Canvas(Board, Str, List[Entry[M]], fn(Input) -> M),
+    // text to write, many lines of it, in a fixed-width font: what it holds,
+    // what it is in words, for a screen reader, and the message for a change
+    // of the text or of what is selected, which it is given in bytes
+    Editor(Draft, Str, fn(Str, Int, Int) -> M),
     ..
+}
+
+// What an editor holds: the text, and what is selected in it, in bytes.
+pub struct Draft {
+    // which text it is, such as a file's name: with another key the editor
+    // starts afresh, at the top and with nothing to undo
+    pub key: Str,
+    pub text: Str,
+    pub from: Int,
+    pub to: Int,
+    ..
+}
+
+pub fn draft(key: Str, text: Str, from: Int, to: Int) -> Draft {
+    Draft { key: key, text: text, from: from, to: to }
 }
 
 // A drawing: how wide and tall it is, and what is in it, the later over the
@@ -146,6 +165,8 @@ pub enum Shape {
     // a line of text in a face: its place, the text, how tall, bold, italic,
     // and the rest as in Words
     Lettered(Float, Float, Str, Float, Bool, Bool, Side, Ink),
+    // the same in the fixed-width font, for code: bold or not
+    Coded(Float, Float, Str, Float, Bool, Side, Ink),
     // a picture with its top left corner there
     Placed(Float, Float, Picture),
     ..
@@ -502,6 +523,7 @@ fn kind[M](n: Node[M]) -> Str {
         IconButton(_, _, _) => "a",
         Drawing(_, _) | Clickable(_, _, _) => "d",
         Canvas(_, _, _, _) => "v",
+        Editor(_, _, _) => "e",
         Grow(x) | Disabled(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) => kind(x),
     }
 }
@@ -534,6 +556,7 @@ fn face[M](n: Node[M]) -> Face {
         Clickable(d, s, _) => { own with text: s, data: traced(d), value: 1 },
         // it has no size of its own: it takes the room there is
         Canvas(b, s, _, _) => { own with text: s, data: traced(sketch(0.0, 0.0, b.shapes)), edit: b.edit, grow: true },
+        Editor(d, s, _) => { own with text: s, hint: d.key, edit: Some(edit(0.0, 0.0, 0.0, 0.0, d.text, d.from, d.to)) },
     }
 }
 
@@ -573,6 +596,7 @@ fn lines(shapes: List[Shape], mut out: Str) {
             },
             Words(x, y, text, size, side, ink) => written(x, y, text, size, 0, side, ink, mut out),
             Lettered(x, y, text, size, bold, italic, side, ink) => written(x, y, text, size, face_of(bold, italic), side, ink, mut out),
+            Coded(x, y, text, size, bold, side, ink) => written(x, y, text, size, 4 + face_of(bold, false), side, ink, mut out),
             Placed(x, y, p) => { out = out + "p {near(x)} {near(y)} {near(p.width)} {near(p.height)} {p.drawn.len()} {p.drawn} " },
             Within(x, y, w, h, inner) => {
                 out = out + "( {near(x)} {near(y)} {near(w)} {near(h)} "
@@ -683,6 +707,9 @@ struct Out {
     // the canvases that wait to hear that the program has kept up, each with
     // the number of the last event it took in
     heard: Map[Int, Int],
+    // how many texts each editor has had: what the user did to an earlier
+    // one may still be on its way
+    texts: Map[Int, Int],
     // the canvas whose menu was asked for
     asked: Option[Int],
 }
@@ -700,7 +727,7 @@ fn op(mut o: Out, fields: List[Str]) {
 fn now(o: Out, id: Int, f: Face) -> Face {
     match o.live.get(id) {
         Some(l) if f.kind == "f" => { f with text: l.text },
-        Some(l) if f.kind == "v" => { f with edit: f.edit.map(|e| { e with text: l.text, from: l.from, to: l.to }) },
+        Some(l) if f.kind == "v" || f.kind == "e" => { f with edit: f.edit.map(|e| { e with text: l.text, from: l.from, to: l.to }) },
         Some(l) => { f with value: l.value },
         None => f,
     }
@@ -739,6 +766,10 @@ fn dress(mut o: Out, id: Int, a: Face, b: Face) {
     }
     if a.hint != b.hint {
         op(mut o, ["H", "{id}", b.hint])
+        // the editor has another text from here on
+        if b.kind == "e" {
+            o.texts[id] = (o.texts.get(id) ?? 0) + 1
+        }
     }
     // changed rows can move the selection
     if a.value != b.value || a.items != b.items {
@@ -786,6 +817,7 @@ fn make[M](n: Node[M], mut o: Out) -> Shown[M] {
 
 fn forget[M](s: Shown[M], mut o: Out) {
     o.live.remove(s.id)
+    o.texts.remove(s.id)
     for k in s.kids {
         forget(k, mut o)
     }
@@ -989,6 +1021,17 @@ fn said[M](panes: List[Pane[M]], id: Int, seq: Int, value: Int, text: Str, lates
                 _ => {},
             }
             return Some(f(what))
+        },
+        Editor(d, _, f) => {
+            if value != (o.texts.get(id) ?? 0) {
+                o.live[id] = { o.live.get(id) ?? Live { text: d.text, value: 0, from: d.from, to: d.to, seq: seq } with seq: seq }
+                return None
+            }
+            if let Some(Edited(s, from, to)) = input(8, text) {
+                o.live[id] = Live { text: s, value: 0, from: from, to: to, seq: seq }
+                return Some(f(s, from, to))
+            }
+            return None
         },
         _ => {},
     }
@@ -1270,7 +1313,7 @@ pub fn run[S, M](ui: Ui, title: Str, first: S, inbox: Chan[M], view: fn(S) -> No
     // however this ends, a cancelled task included, the window goes
     defer limen_ui_close()
     let mut state = first
-    let mut o = Out { ops: [], next: 0, live: map(), heard: map(), asked: None }
+    let mut o = Out { ops: [], next: 0, live: map(), heard: map(), texts: map(), asked: None }
     let mut panes = draw([], view(state), mut o)
     flush(mut o)
     // the window has taken in the last changes; until then steps gather
@@ -1572,6 +1615,15 @@ pub fn click_at[S, M](mut self: Trial[S, M], text: Str, x: Float, y: Float) -> B
 pub fn hear[S, M](mut self: Trial[S, M], text: Str, what: Input) -> Bool {
     self.act(|n| match n {
         Canvas(_, s, _, f) if s == text => Some(f(what)),
+        _ => None,
+    })
+}
+
+// Leave the editor that `words` says the words for with `text`, and what is
+// selected in it, in bytes; false when there is none in use.
+pub fn write[S, M](mut self: Trial[S, M], words: Str, text: Str, from: Int, to: Int) -> Bool {
+    self.act(|n| match n {
+        Editor(_, s, f) if s == words => Some(f(text, from, to)),
         _ => None,
     })
 }

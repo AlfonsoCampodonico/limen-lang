@@ -115,6 +115,11 @@ static void act(const char *c) {
       }   // fallthrough
     case 'k': [(NSButton *)u.inner performClick:nil]; break;
     case 'x': case 't':
+      if (c[1] == 'e') {
+        [u.inner.window makeFirstResponder:u.inner];
+        [(NSTextView *)u.inner insertText:text replacementRange:NSMakeRange(NSNotFound, 0)];
+        break;
+      }
       if (!((NSTextField *)u.inner).currentEditor) [u.inner.window makeFirstResponder:u.inner];
       [(NSTextView *)((NSTextField *)u.inner).currentEditor insertText:text replacementRange:NSMakeRange(NSNotFound, 0)];
       if (c[0] == 'x') act((char[]){ 'e', c[1], c[2], 0 });
@@ -128,6 +133,7 @@ static void act(const char *c) {
       if (![x performKeyEquivalent:e]) [x sendEvent:e];
       break;
     }
+    case 'z': [(LimenEditor *)u.inner undo:nil]; break;
     case 'p': picture(window(c[1] ? c[1] - '0' : 0)); break;
     case 'q': [window(c[1] ? c[1] - '0' : 0) performClose:nil]; break;
   }

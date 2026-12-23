@@ -4,6 +4,7 @@
    and N counts those of a kind:
      cdN X Y click in a drawing, in points of its place in the window
      cKINDN press    tKINDN TEXT type    xKINDN TEXT type and Enter at once
+     teN TEXT type at an editor's caret    zeN undo there
      kKINDN tick    oKINDN I choose    wKINDN I pick a row
    and for a canvas, whose kind is v:
      cvN X Y press and let go    gvN X Y X2 Y2 drag    rvN X Y the other button
@@ -123,6 +124,7 @@ static gboolean act(gpointer data) {
       } else g_signal_emit_by_name(u->inner, "clicked");
       break;
     case 'x': case 't': {
+      if (c[1] == 'e') { gtk_text_buffer_insert_at_cursor(gtk_text_view_get_buffer(GTK_TEXT_VIEW(u->inner)), text, -1); break; }
       int at = gtk_editable_get_position(GTK_EDITABLE(u->inner));
       gtk_editable_insert_text(GTK_EDITABLE(u->inner), text, -1, &at);
       gtk_editable_set_position(GTK_EDITABLE(u->inner), at);
@@ -133,6 +135,7 @@ static gboolean act(gpointer data) {
     case 'o': gtk_drop_down_set_selected(GTK_DROP_DOWN(u->inner), (guint)atoi(text)); break;
     case 'w': gtk_single_selection_set_selected(GTK_SINGLE_SELECTION(gtk_list_view_get_model(GTK_LIST_VIEW(u->inner))), (guint)atoi(text)); break;
     case 'e': g_signal_emit_by_name(gtk_editable_get_delegate(GTK_EDITABLE(u->inner)), "activate"); break;
+    case 'z': gtk_text_buffer_undo(gtk_text_view_get_buffer(GTK_TEXT_VIEW(u->inner))); break;
     case 'p': picture(window(c[1] ? c[1] - '0' : 0)); break;
     case 'q': gtk_window_close(GTK_WINDOW(window(c[1] ? c[1] - '0' : 0))); break;
   }

@@ -10,7 +10,8 @@
      o X Y R WIDTH COLOR       a ring
      w X Y SIZE SIDE FACE COLOR len BYTES   words beside X (0), around it (1)
                                or before it (2), Y through their middle; FACE
-                               is 1 for bold and 2 for italic, 3 for both
+                               is 1 for bold, 2 for italic and 4 for the
+                               fixed-width font, added up
      p X Y W H len BYTES       a picture there: shapes of its own, seen only
                                inside its box
      ( X Y W H                 what follows is seen only inside this box
