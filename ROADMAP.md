@@ -942,6 +942,9 @@ Done:
   signs), and writes or holds compiled what it once left to C, so they
   need no C compiler on the machine, nor do `limen run` and
   `limen test`. Programs that open windows still do.
+- `limen run --watch` builds and runs the program again when a file it was
+  built from is saved. A mistake leaves the program that was running up,
+  and the new one starts once the old one has ended.
 - After an edit inside functions, a development build loads and checks only
   the modules that changed and those they use, however many the program
   has, and links them with the rest; with nothing changed it does not even

@@ -249,7 +249,7 @@ pub fn found_digest(f: embeds.Found) -> Str {
 
 // A digest of the file at `path` (as the loader names it), `-` when it
 // cannot be read.
-fn file_state(self: Slot, path: Str) -> Str {
+pub fn file_state(self: Slot, path: Str) -> Str {
     match self.fs.read(self.setting.place.locate(path)) {
         Ok(text) => digest(text),
         Err(_) => "-",
@@ -287,7 +287,7 @@ fn record(self: Slot, i: loader.Input) -> List[Str] {
 }
 
 // Whether the question a record asks has the answer it had.
-fn holds(self: Slot, r: List[Str]) -> Bool {
+pub fn holds(self: Slot, r: List[Str]) -> Bool {
     let (fs, place) = (self.fs, self.setting.place)
     match r {
         ["file", path, state] => self.file_state(path) == state,
@@ -356,10 +356,29 @@ fn lookup(self: Slot) -> (Option[Entry], Str) {
     (Some(entry), "hit, {records.len()} inputs")
 }
 
+// The questions the entry keeps, with the answers they had, whether or not
+// they have them still: what `limen run --watch` watches.
+pub fn records(self: Slot) -> Option[List[List[Str]]] {
+    let path = self.path?
+    let text = self.fs.read(self.setting.in_fs(path)).ok()?
+    let parts = unpack(text) ?? []
+    if parts.len() != 4 || parts[0] != magic() || parts[1] != self.identity {
+        return None
+    }
+    let records = unpack(parts[2])?
+    Some(records.map(|r| unpack(r) ?? []))
+}
+
 // What a load asked besides the files it read, each question with its answer
 // as text that `same` asks again.
 pub fn asked(self: Slot, inputs: List[loader.Input]) -> List[Str] {
     inputs.map(|i| pack(self.record(i)))
+}
+
+// What an entry of the loaded program `p` would list: `records` for a
+// build that leaves none.
+pub fn questions(self: Slot, p: loader.Program) -> List[List[Str]] {
+    p.files.filter(|s| !s.path.starts_with("<std>")).map(|s| ["file", s.path, digest(s.text)]) + (p.inputs ?? []).map(|i| self.record(i))
 }
 
 // Whether a question of `asked` has the answer it had.

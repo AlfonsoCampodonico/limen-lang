@@ -1,4 +1,5 @@
 Run options
+  --watch        Build and run again when a source file is saved.
   --seed N       Make Rand repeatable.
   --no-sandbox   Disable the operating-system sandbox for debugging.
   -- ARGS...     Pass arguments to root.args().
