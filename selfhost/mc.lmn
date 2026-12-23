@@ -2694,6 +2694,11 @@ fn type_data(mut self: Mc, name: Str, t: types.Ty) {
             kind = if boxed { 13 } else { 12 }
             tag = self.lay.tag_offset(t)
             let vs = lower.variants(self.ro, t)
+            // an error in a set prints as it does alone
+            let set = match t {
+                TNamed(n, _) => ast.is_errors_name(n),
+                _ => false,
+            }
             let mut tables: List[Str] = []
             for (k, v) in vs.with_index() {
                 tables.push(if v.1.is_empty() { "" } else {
@@ -2704,7 +2709,8 @@ fn type_data(mut self: Mc, name: Str, t: types.Ty) {
             what = self.table()
             for (k, v) in vs.with_index() {
                 let none = v.1.is_empty()
-                self.case_words(if none { v.0 } else { v.0 + "(" }, v.1.len(), tables[k], if none { "" } else { ")" })
+                let (open, end) = if set { ("", "") } else if none { (v.0, "") } else { (v.0 + "(", ")") }
+                self.case_words(open, v.1.len(), tables[k], end)
             }
             walked = if boxed { [8, 9, 10, 11] } else { [11] }
         },

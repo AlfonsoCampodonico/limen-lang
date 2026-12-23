@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "error-set-try-one.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0202",
+  "says": "name both in the function's type, `A | C`"
+}

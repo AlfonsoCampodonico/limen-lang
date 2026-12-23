@@ -1372,6 +1372,8 @@ fn show_into(self: Ev, mut out: List[Str], v: eval_value.Value, t: types.Ty, top
             out.push("}")
         },
         (TDyn(..), VDyn(ct, _, x)) => self.show_into(mut out, x, ct, top),
+        // an error in a set prints as it does alone
+        (TNamed(n, ts), VTag(k, [x])) if ast.is_errors_name(n) => self.show_into(mut out, x, ts[k], top),
         (TNamed(..), VTag(k, ps)) => {
             let (vn, ptys) = lower.variants(self.ro, t)[k]
             out.push(if ptys.is_empty() { vn } else { vn + "(" })

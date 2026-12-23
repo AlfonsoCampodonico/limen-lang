@@ -58,7 +58,7 @@ pub fn methods_name() -> Str {
 pub fn items(file: Int, methods: Str, methods_file: Int, next: Int) -> (List[ast.Item], Int) {
     let (own, next) = parse(text(), file, next)
     let (builtin, next) = parse(methods, methods_file, next)
-    (own.map(rename) + tuples() + builtin.map(as_builtin), next)
+    (own.map(rename) + tuples() + error_sets() + builtin.map(as_builtin), next)
 }
 
 fn parse(src: Str, file: Int, next: Int) -> (List[ast.Item], Int) {
@@ -109,6 +109,17 @@ fn rename(i: ast.Item) -> ast.Item {
 // `1`, ..., placed nowhere.
 fn tuples() -> List[ast.Item] {
     (2..<9).map(|n| IStruct(numbered(ast.tuple_name(n), n)))
+}
+
+// Error sets of 2 to 16 members (errsets.lmn): generic enums `#errorsN`
+// whose variants `1`, `2`, ... hold one member each.
+fn error_sets() -> List[ast.Item] {
+    let nowhere = ast.Span { file: -1, lo: 0, hi: 0 }
+    (2..<ast.max_errors() + 1).map(|n| {
+        let gen = (0..<n).map(|i| "T{i}")
+        let variants = gen.with_index().map(|p| ast.Variant { name: "{p.0 + 1}", span: nowhere, payload: [ast.TyExpr { desc: TyName(p.1, []), span: nowhere }], num: None, kind: None, deprecated: None, value: None })
+        IEnum(ast.EnumDecl { name: ast.errors_name(n), span: nowhere, generics: gen, variants, bounds: [], public: true, grows: None, deprecated: None, plat: None, derive: None })
+    })
 }
 
 // A generic struct `name` of `n` fields `0`, `1`, ..., one per type

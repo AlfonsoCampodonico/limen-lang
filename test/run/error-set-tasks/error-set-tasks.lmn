@@ -1,0 +1,100 @@
+struct A {
+    n: Int,
+    tags: List[Str],
+}
+
+fn message(self: A) -> Str { "a{self.n}{self.tags}" }
+
+fn cause(self: A) -> Option[dyn Error] { Some("root of {self.n}") }
+
+struct G[T] {
+    v: T,
+}
+
+fn message[T](self: G[T]) -> Str { "g{self.v}" }
+
+enum C {
+    X(Int),
+    Y,
+}
+
+fn message(self: C) -> Str { "c" }
+
+type S = A | G[Int] | C | Str
+
+fn mk(n: Int) -> S {
+    match n % 5 {
+        0 => A { n, tags: ["t{n}"] },
+        1 => G { v: n },
+        2 => X(n),
+        3 => Y,
+        _ => "s{n}",
+    }
+}
+
+fn gen[T](v: T, e: S) -> Result[T, S] {
+    if e.message() == "c" { Err(e) } else { Ok(v) }
+}
+
+fn rec(n: Int) -> Result[Int, C | Str] {
+    if n == 0 { return Err("deep") }
+    if n == 9 { Err(Y)? }
+    Ok(rec(n - 1)? + 1)
+}
+
+fn cl(xs: List[Int]) -> Result[Int, S] {
+    let f = |x: Int| gen(x, "k")
+    Ok(1)
+}
+
+fn each(xs: List[Int]) -> Result[Int, S] {
+    let mut t = 0
+    for x in xs {
+        let k = gen(x, mk(x))?
+        t = t + k
+    }
+    Ok(t)
+}
+
+fn dynerr(n: Int) -> Result[Int, dyn Error] {
+    let k = gen(n, mk(n))? "at {n}"
+    Ok(k + each([n])?)
+}
+
+fn catchy(e: S) -> Str {
+    match e {
+        G(g) if g.v > 3 => "big g {g.v}",
+        A { n, tags: [t, ..] } => "{n}{t}",
+        Y | Str(_) => "y or str",
+        rest => match rest {
+            A(a) => "a {a.n}",
+            G { v } => "g {v}",
+            C(c) => "c {c}",
+        },
+    }
+}
+
+fn main(root: Root) {
+    let c: Chan[S] = channel(4)
+    let sh = shared(mk(0))
+    group g {
+        g.go(|| {
+            for i in 0..<10 { c.send(mk(i)) }
+            c.close()
+        })
+        while let Some(e) = c.recv() { root.stdout.print("{catchy(e)} {e.cause().map(|x| x.message())}") }
+    }
+    sh.set("later")
+    root.stdout.print("{sh.get()} {rec(3)} {rec(12)} {each([0, 1])} {each([0, 2])}")
+    root.stdout.print("{dynerr(1)} {dynerr(3)}")
+    let r = wide("[1")
+    let mut xs = (0..<6).map(mk)
+    xs[1] = Y
+    let ys = xs.map(|e| e.message())
+    root.stdout.print("{r} {xs.filter(|e| e == Y)} {ys} {xs.contains("s4")}")
+}
+
+fn wide(s: Str) -> Result[Int, Str | C] {
+    let v: Result[Int, Str] = Err(s)
+    Ok(v?)
+}

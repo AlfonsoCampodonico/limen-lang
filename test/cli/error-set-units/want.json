@@ -1,0 +1,164 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "write": {
+        "work.lmn": "use errs\n\npub type Any = errs.Late | Str\n\npub fn step(n: Int) -> Result[Int, Any] {\n    if n > 5 { return Err(errs.Late { ms: n }) }\n    if n < 0 { return Err(\"negative\") }\n    Ok(n)\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "main.lmn",
+        "-o",
+        "p"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/cache"
+      },
+      "exit": 0
+    },
+    {
+      "name": "first build ",
+      "run": [
+        "./p"
+      ],
+      "stdout": "ok 2, other full at 3, late 7, other negative\n"
+    },
+    {
+      "write": {
+        "work.lmn": "use errs\n\npub type Any = errs.Late | Str\n\npub fn step(n: Int) -> Result[Int, Any] {\n    if n > 7 { return Err(errs.Late { ms: n }) }\n    if n < 0 { return Err(\"negative\") }\n    Ok(n)\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "main.lmn",
+        "-o",
+        "p"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/cache"
+      },
+      "exit": 0
+    },
+    {
+      "name": "a body changed ",
+      "run": [
+        "./p"
+      ],
+      "stdout": "ok 2, other full at 3, ok 8, other negative\n"
+    },
+    {
+      "write": {
+        "work.lmn": "use errs\n\npub struct Clash {\n    pub at: Int,\n}\n\npub fn message(self: Clash) -> Str { \"clash at {self.at}\" }\n\npub type Any = errs.Late | Str | Clash\n\npub fn step(n: Int) -> Result[Int, Any] {\n    if n > 7 { return Err(errs.Late { ms: n }) }\n    if n < 0 { return Err(\"negative\") }\n    if n == 1 { return Err(Clash { at: 1 }) }\n    Ok(n)\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "main.lmn",
+        "-o",
+        "p"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/cache"
+      },
+      "exit": 0
+    },
+    {
+      "name": "an error added to the set ",
+      "run": [
+        "./p"
+      ],
+      "stdout": "other clash at 1, other full at 3, ok 8, other negative\n"
+    },
+    {
+      "write": {
+        "work.lmn": "use errs\n\npub type Any = errs.Late | Str\n\npub fn step(n: Int) -> Result[Int, Any] {\n    if n > 5 { return Err(errs.Late { ms: n }) }\n    if n < 0 { return Err(\"negative\") }\n    Ok(n)\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "main.lmn",
+        "-o",
+        "p"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/cacheunits",
+        "LIMEN_KEEP_CHECKED": "units"
+      },
+      "exit": 0
+    },
+    {
+      "name": "first build units",
+      "run": [
+        "./p"
+      ],
+      "stdout": "ok 2, other full at 3, late 7, other negative\n"
+    },
+    {
+      "write": {
+        "work.lmn": "use errs\n\npub type Any = errs.Late | Str\n\npub fn step(n: Int) -> Result[Int, Any] {\n    if n > 7 { return Err(errs.Late { ms: n }) }\n    if n < 0 { return Err(\"negative\") }\n    Ok(n)\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "main.lmn",
+        "-o",
+        "p"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/cacheunits",
+        "LIMEN_KEEP_CHECKED": "units"
+      },
+      "exit": 0
+    },
+    {
+      "name": "a body changed units",
+      "run": [
+        "./p"
+      ],
+      "stdout": "ok 2, other full at 3, ok 8, other negative\n"
+    },
+    {
+      "write": {
+        "work.lmn": "use errs\n\npub struct Clash {\n    pub at: Int,\n}\n\npub fn message(self: Clash) -> Str { \"clash at {self.at}\" }\n\npub type Any = errs.Late | Str | Clash\n\npub fn step(n: Int) -> Result[Int, Any] {\n    if n > 7 { return Err(errs.Late { ms: n }) }\n    if n < 0 { return Err(\"negative\") }\n    if n == 1 { return Err(Clash { at: 1 }) }\n    Ok(n)\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "main.lmn",
+        "-o",
+        "p"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/cacheunits",
+        "LIMEN_KEEP_CHECKED": "units"
+      },
+      "exit": 0
+    },
+    {
+      "name": "an error added to the set units",
+      "run": [
+        "./p"
+      ],
+      "stdout": "other clash at 1, other full at 3, ok 8, other negative\n"
+    }
+  ]
+}

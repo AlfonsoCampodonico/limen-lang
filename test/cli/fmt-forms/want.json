@@ -385,6 +385,31 @@
       ],
       "exit": 0,
       "stdout": "fn f(out: Stdout) -> Result[Int, Str] {\n    let mut n = 1\n    errdefer out.print(\"undo\")\n    errdefer n = 0\n    errdefer {\n        out.print(\"a\")\n        out.print(\"b\")\n    }\n    Ok(n)\n}\n"
+    },
+    {
+      "name": "error-set-fmt",
+      "run": [
+        "limen",
+        "fmt",
+        "error-set-fmt.lmn"
+      ],
+      "exit": 0,
+      "stdout": "type LoadError = IoError | ParseError\n\nfn load(g: fn(A | Str) -> A | Str, xs: List[A | Str]) -> Result[Int, LoadError | Str] {\n    let h = |e: (A | Str), k: (fn(Int) -> A | Str), n: Option[A | Str]| e.message()\n    match x {\n        Err(IoError(e)) => 1,\n        Err(http.Late { ms }) => 2,\n        Err(other) => 3,\n    }\n}\n"
+    },
+    {
+      "write": {
+        "error-set-fmt.out.lmn": "type LoadError = IoError | ParseError\n\nfn load(g: fn(A | Str) -> A | Str, xs: List[A | Str]) -> Result[Int, LoadError | Str] {\n    let h = |e: (A | Str), k: (fn(Int) -> A | Str), n: Option[A | Str]| e.message()\n    match x {\n        Err(IoError(e)) => 1,\n        Err(http.Late { ms }) => 2,\n        Err(other) => 3,\n    }\n}\n"
+      }
+    },
+    {
+      "name": "error-set-fmt-idempotent",
+      "run": [
+        "limen",
+        "fmt",
+        "--check",
+        "error-set-fmt.out.lmn"
+      ],
+      "exit": 0
     }
   ]
 }

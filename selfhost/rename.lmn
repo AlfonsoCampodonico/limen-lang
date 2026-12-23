@@ -603,6 +603,14 @@ fn binds(p: ast.Pat, locals: List[Str]) -> List[Str] {
     }
 }
 
+// Whether module `m` has a struct or an enum `n`.
+fn names_type(m: Module, n: Str) -> Bool {
+    match m.members.get(n) {
+        Some(IStruct(_) | IEnum(_)) => true,
+        _ => false,
+    }
+}
+
 fn pat(mut st: State, cx: Context, locals: List[Str], p: ast.Pat) -> ast.Pat {
     match p.desc {
         PVariant(Some(q), v, ps) => {
@@ -610,6 +618,11 @@ fn pat(mut st: State, cx: Context, locals: List[Str], p: ast.Pat) -> ast.Pat {
             let q = if is_module(cx, locals, q) {
                 match cx.mods.get(q) {
                     Some(m) => match variant_enum(m, v) {
+                        // a member of an error set, by its type's name
+                        None if names_type(m, v) => {
+                            let _ = member(mut st, m, v, p.span)
+                            return { p with desc: PVariant(Some("#type"), qual(m, v), ps) }
+                        },
                         Some(e) => {
                             let _ = member(mut st, m, e.name, p.span)
                             qual(m, e.name)

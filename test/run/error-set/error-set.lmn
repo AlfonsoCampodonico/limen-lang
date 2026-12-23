@@ -1,0 +1,100 @@
+use web
+
+struct ParseError {
+    line: Int,
+}
+
+fn message(self: ParseError) -> Str { "bad line {self.line}" }
+
+type LoadError = IoError | ParseError
+
+fn parse(s: Str) -> Result[Int, ParseError] {
+    match s.parse_int() {
+        Some(n) => Ok(n),
+        None => Err(ParseError { line: 3 }),
+    }
+}
+
+fn read(s: Str) -> Result[Str, IoError] {
+    if s == "denied" { Err(Denied("no")) } else { Ok(s) }
+}
+
+fn load(s: Str) -> Result[Int, IoError | ParseError] {
+    let t = read(s)?
+    Ok(parse(t)?)
+}
+
+fn all(s: Str) -> Result[Int, ParseError | web.Any | IoError | Str] {
+    if s == "str" { return Err("plain") }
+    let g = web.get(s)?
+    let n = load(g)?
+    Ok(n)
+}
+
+fn what(r: Result[Int, web.Http | web.Timeout | LoadError | Str]) -> Str {
+    match r {
+        Ok(n) => "ok {n}",
+        Err(ParseError { line }) => "line {line}",
+        Err(Denied(w)) => "denied {w}",
+        Err(IoError(e)) => "io {e.message()}",
+        Err(web.Timeout(t)) => "timeout {t.ms}",
+        Err(NotFound(p)) => "missing {p}",
+        Err(web.Busy) => "busy",
+        Err(Str(s)) => "str {s}",
+    }
+}
+
+fn or_default(s: Str) -> Result[Int, ParseError] {
+    match load(s) {
+        Ok(n) => Ok(n),
+        Err(IoError(_)) => Ok(0),
+        Err(other) => Err(other),
+    }
+}
+
+fn some_left(s: Str) -> Result[Int, web.Any | ParseError] {
+    match all(s) {
+        Ok(n) => Ok(n),
+        Err(IoError(_) | Str(_)) => Ok(-1),
+        Err(other) if other.message() == "busy" => Ok(-2),
+        Err(other) => Err(other),
+    }
+}
+
+fn boxed(s: Str) -> Result[Int, dyn Error] {
+    let n = all(s)?
+    Ok(n)
+}
+
+fn ctx(s: Str) -> Result[Int, dyn Error] { Ok(all(s)? "loading") }
+
+fn show[E: Error](e: E) -> Str { "<{e.message()}>" }
+
+fn tell(e: LoadError) -> Str { e.message() }
+
+fn main(root: Root) -> Result[(), IoError | ParseError] {
+    for s in ["1", "x", "denied", "slow", "busy", "", "str"] {
+        root.stdout.print(what(all(s)))
+        root.stdout.print("{all(s)} {or_default(s)} {some_left(s)}")
+        match all(s) {
+            Ok(_) => {},
+            Err(e) => root.stdout.print("{e} {e.message()} {show(e)} {e.cause().is_none()}"),
+        }
+        match boxed(s) {
+            Ok(_) => {},
+            Err(e) => root.stdout.print(e.message()),
+        }
+        match ctx(s) {
+            Ok(_) => {},
+            Err(e) => root.stdout.print(e.message()),
+        }
+    }
+    root.stdout.print(tell(ParseError { line: 9 }) + tell(Failed("f")))
+    let es: List[LoadError] = [ParseError { line: 1 }, Denied("x")]
+    root.stdout.print("{es} {es[0] == es[1]} {es[0] == es[0]}")
+    let f = |e: (IoError | ParseError)| e.message()
+    root.stdout.print(es.map(f).join(","))
+    if let Err(ParseError(p)) = load("q") { root.stdout.print("p{p.line}") }
+    load("zz")?
+    Ok(())
+}

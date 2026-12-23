@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "error-set-type-pattern-alone.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0104",
+  "says": "`A` is a type, not a variant"
+}

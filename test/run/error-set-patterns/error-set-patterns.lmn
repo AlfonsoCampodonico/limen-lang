@@ -1,0 +1,60 @@
+use web
+
+struct A {
+    n: Int,
+}
+
+fn message(self: A) -> Str { "a{self.n}" }
+
+fn f(n: Int) -> Result[Int, A | web.Any | Str] {
+    if n == 0 { Err(A { n }) } else if n == 1 { Err(web.Timeout { ms: 1 }) } else if n == 2 { Err("s") } else if n == 3 { Err(web.Busy) } else { Ok(n) }
+}
+
+fn g(n: Int) -> Str {
+    let Err(e) = f(n) else { return "fine" }
+    if let Err(A { n }) = f(n) { return "A {n}" }
+    if let web.Timeout(t) = e { return "T {t.ms}" }
+    if let Str(s) = e && s.len() == 1 { return "str" }
+    "else {e.message()}"
+}
+
+fn k(n: Int) -> Str {
+    match (f(n), n) {
+        (Ok(_), _) => "ok",
+        (Err(A(a)), 0) => "a0 {a.n}",
+        (Err("s"), _) => "s!",
+        (Err(Str(x) as whole), _) => "{x} {whole.message()}",
+        (Err(web.Http(h)), _) => h.message(),
+        (Err(left), 1) => "one {left.message()}",
+        (Err(left), _) => "many {left}",
+    }
+}
+
+fn nested(xs: List[A | Str]) -> Str {
+    match xs {
+        [A(a), Str(s), ..] => "{a.n}{s}",
+        [x] => x.message(),
+        _ => "none",
+    }
+}
+
+fn opt(e: Option[A | Str]) -> Str {
+    match e {
+        Some(A { n }) => "{n}",
+        Some(s) => s,
+        None => "-",
+    }
+}
+
+fn main(root: Root) {
+    for i in 0..<5 { root.stdout.print("{g(i)} / {k(i)}") }
+    root.stdout.print(nested([A { n: 4 }, "z"]) + nested(["q"]) + nested([]))
+    root.stdout.print(opt(Some(A { n: 4 })) + opt(Some("z")) + opt(None))
+    let e: A | Str = "x"
+    let mut m: Map[Str, A | Str] = map()
+    m["a"] = e
+    m["b"] = A { n: 9 }
+    root.stdout.print("{m} {e == e} {[e]}")
+    let r = f(1).map_error(|e| e.message())
+    root.stdout.print("{r} {f(0) ?? 7}")
+}

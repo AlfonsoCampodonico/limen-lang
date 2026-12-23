@@ -247,6 +247,7 @@ pub fn show(t: types.Ty) -> Str {
         TList(a) => "List[" + show(a) + "]",
         TFn(ps, r) => "fn(" + show_all(ps) + ") -> " + show(r),
         TNamed(n, args) if ast.is_tuple_name(n) => "(" + show_all(args) + ")",
+        TNamed(n, args) if ast.is_errors_name(n) => args.map(show).join(" | "),
         TNamed(n, []) => n,
         TNamed(n, args) => n + "[" + show_all(args) + "]",
         TCap(c) => c,
@@ -647,6 +648,18 @@ pub fn resolve(env: List[(Str, types.Ty)], te: ast.TyExpr) -> types.Ty {
         TyName("dyn", [target]) if is_named(target) => match target.desc {
             TyName(i, args) => TDyn(i, args.map(|a| resolve(env, a))),
             _ => TUnit,
+        },
+        // an error set: the enum env.resolve_errors makes of it
+        TyName("#errors", parts) => {
+            let ts = parts.flat_map(|p| match resolve(env, p) {
+                TNamed(n, ts) if ast.is_errors_name(n) => ts,
+                t => [t],
+            })
+            let all = ts.distinct_by(|t| show(t)).sort_by(|t| match t {
+                TNamed(n, _) => n,
+                _ => show(t),
+            })
+            if all.len() == 1 { all[0] } else { TNamed(ast.errors_name(all.len()), all) }
         },
         TyName(n, args) => {
             let a = args.map(|x| resolve(env, x))
@@ -1276,6 +1289,9 @@ pub fn lower(mut self: Lx, e: ast.Expr) -> ir.Atom {
         EDyn(x, i) => {
             let t = self.tyof(x)
             let a = self.lower(x)
+            if i == "#errors" {
+                return self.as_errors(a, t, ty)
+            }
             let args = match ty {
                 TDyn(_, args) => args,
                 _ => [],
@@ -1961,8 +1977,62 @@ fn lower_place(mut self: Lx, e: ast.Expr, later: List[ast.Expr]) -> (ir.Var, Lis
     }
 }
 
+// `a`, an error or a set of them of type `t`, as the error or set `to`. A
+// smaller `to` holds every error `a` can be here (checker.narrowed).
+fn as_errors(mut self: Lx, a: ir.Atom, t: types.Ty, to: types.Ty) -> ir.Atom {
+    if t == to {
+        return a
+    }
+    let ms = match to {
+        TNamed(n, ts) if ast.is_errors_name(n) => ts,
+        _ => [],
+    }
+    let from = match t {
+        TNamed(n, ts) if ast.is_errors_name(n) => ts,
+        _ => {
+            return self.tmp(to, MkEnum(to, position_of(ms, t), [a]))
+        },
+    }
+    let kept = from.with_index().filter(|x| if ms.is_empty() { x.1 == to } else { ms.contains(x.1) })
+    self.each_error(a, t, to, kept, |mut lx: Lx, m: types.Ty, x: ir.Atom| if ms.is_empty() { x } else { lx.tmp(to, MkEnum(to, position_of(ms, m), [x])) })
+}
+
+fn position_of(ts: List[types.Ty], t: types.Ty) -> Int {
+    ts.with_index().find(|x| x.1 == t).map(|x| x.0) ?? 0
+}
+
+// What `make` gives for the error in `a`, of the set `t`: one of `ms`, each
+// with its place in the set. The last needs no test.
+fn each_error(mut self: Lx, a: ir.Atom, t: types.Ty, to: types.Ty, ms: List[(Int, types.Ty)], make: fn(mut Lx, types.Ty, ir.Atom) -> ir.Atom) -> ir.Atom {
+    let (k, m) = ms[0]
+    if ms.len() == 1 {
+        let x = self.tmp(m, Payload(a, t, k, 0))
+        return make(mut self, m, x)
+    }
+    let r = self.fresh_var("$e", to)
+    self.emit(Decl(r))
+    let is = self.tmp(TBool, IsTag(a, t, k))
+    let saved = self.open()
+    let one = self.each_error(a, t, to, [(k, m)], make)
+    self.emit(Init(r, Use(one)))
+    let (yes, _) = self.close(saved)
+    let saved = self.open()
+    let other = self.each_error(a, t, to, ms.skip(1), make)
+    self.emit(Init(r, Use(other)))
+    let (no, _) = self.close(saved)
+    self.emit(If(is, yes, no))
+    V(r)
+}
+
 // Box `a` of type `t` as `dyn i`: a vtable of t's methods.
 fn mk_dyn(mut self: Lx, t: types.Ty, i: Str, args: List[types.Ty], a: ir.Atom) -> ir.Atom {
+    match t {
+        // the error in a set, not the set
+        TNamed(n, ts) if ast.is_errors_name(n) => {
+            return self.each_error(a, t, TDyn(i, args), ts.with_index(), |mut lx: Lx, m: types.Ty, x: ir.Atom| lx.mk_dyn(m, i, args, x))
+        },
+        _ => {},
+    }
     let mut entries: List[ir.DynEntry] = []
     for m in iface_methods(self.ro, i, args) {
         let default = !self.own_method(t, m.name) && self.ro.fns.contains(i + "$" + m.name)
@@ -2071,7 +2141,14 @@ fn to_ret_err(mut self: Lx, ev: ir.Atom, et: types.Ty, context: Option[ast.Expr]
         TNamed("Result", [_, e]) => e == dyn_error,
         _ => false,
     }
-    let ev = if returns_dyn && et != dyn_error { self.mk_dyn(et, "Error", [], ev) } else { ev }
+    let ev = if returns_dyn && et != dyn_error {
+        self.mk_dyn(et, "Error", [], ev)
+    } else {
+        match self.cur.ret {
+            TNamed("Result", [_, e]) if context.is_none() => self.as_errors(ev, et, e),
+            _ => ev,
+        }
+    }
     match context {
         None => ev,
         Some(c) => {
@@ -2895,6 +2972,17 @@ fn lower_method(mut self: Lx, e: ast.Expr, recv: ast.Expr, name: Str, args: List
             // argument is
             let xs = self.call_args([recv] + args)
             return self.tmp(ty, CallDyn(k, m.params, m.ret, xs[0], xs.skip(1)))
+        },
+        _ => {},
+    }
+    match rt {
+        // through an `Error` bound: the message or cause of the error in a set
+        TNamed(n, _) if ast.is_errors_name(n) => {
+            let x = self.lower(recv)
+            let d = self.mk_dyn(rt, "Error", [], x)
+            let ms = iface_methods(self.ro, "Error", [])
+            let k = index_of(name, ms.map(|m| m.name))
+            return self.tmp(ty, CallDyn(k, ms[k].params, ms[k].ret, ByValue(d), []))
         },
         _ => {},
     }

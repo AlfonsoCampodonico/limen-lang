@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "error-set-not-error.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0168",
+  "says": "`NoErr` has no method `message`"
+}

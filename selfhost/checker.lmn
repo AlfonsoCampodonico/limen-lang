@@ -18,6 +18,7 @@ use diag
 use fmtspec
 use env
 use platforms
+use errsets
 use exhaust
 use regex
 use types
@@ -424,7 +425,7 @@ fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
             st.plat = outer
             got
         },
-        EMatch(s, arms) => check_match(mut st, cx, fx, s, arms, e.span, None),
+        EMatch(s, arms) => check_match(mut st, cx, fx, e, s, arms, None),
         ESelect(arms) => {
             if st.no_wait > 0 {
                 update_waits(mut st, e.span, "a `select` can wait")
@@ -443,6 +444,8 @@ fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
             let before = st.subst.repr(st.type_of(e))
             check_expr(mut st, cx, fx, x)
             match before {
+                // an error made one of a larger or a smaller set
+                _ if i == "#errors" => before,
                 TDyn(..) => before,
                 _ => TDyn(i, []),
             }
@@ -628,7 +631,7 @@ pub fn expect(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: type
             }
             st.set_type(e, want)
         },
-        (EList(es), TList(el)) if is_dyn(st, el) => {
+        (EList(es), TList(el)) if is_dyn(st, el) || st.subst.has_error_set(el) => {
             // each element is boxed on its own, so a list can mix types
             for x in es {
                 expect(mut st, cx, fx, x, el)
@@ -639,7 +642,7 @@ pub fn expect(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: type
         // can become `dyn` one by one, and closures in them get their types
         (EIf(_, _, Some(_)), _) => expect_if(mut st, cx, fx, e, want),
         (EMatch(s, arms), _) if match_form(arms) != Condition(true) => {
-            let t = check_match(mut st, cx, fx, s, arms, e.span, Some(want))
+            let t = check_match(mut st, cx, fx, e, s, arms, Some(want))
             st.set_type(e, t)
         },
         // a chain's body, `Some(body)` made up by the loader: the expected
@@ -655,7 +658,7 @@ pub fn expect(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: type
             st.set_type(e, want)
         },
         // `{ default() with port: 1 }`: the base has the expected type
-        (EWith(base, fields), TNamed(_, _)) => {
+        (EWith(base, fields), TNamed(n, _)) if !ast.is_errors_name(n) => {
             let t = check_with(mut st, cx, fx, base, fields, e.span, Some(want))
             st.set_type(e, t)
             st.unify_at(e.span, want, t)
@@ -663,7 +666,7 @@ pub fn expect(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: type
         // `Err(x)` or `Some(x)` where a `dyn` payload is expected: the
         // expected type reaches the arguments, so `x` becomes `dyn`; or a
         // refined one, so `Some(80)` is checked as an `Option[Port]`
-        (ECall(callee, args), TNamed(_, targs)) if targs.any(|a| st.subst.has_dyn(a) || st.subst.has_refined(a)) => {
+        (ECall(callee, args), TNamed(_, targs)) if targs.any(|a| st.subst.has_dyn(a) || st.subst.has_refined(a) || st.subst.has_error_set(a)) => {
             let t = check_call(mut st, cx, fx, e, callee, args, e.span, Some(want))
             st.set_type(e, t)
             st.unify_at(e.span, want, t)
@@ -688,7 +691,7 @@ pub fn expect(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: type
             }
             st.set_type(e, want)
         },
-        (EStruct(n, _, fields), TNamed(tn, ts)) if ast.is_tuple_name(n) && n == tn && fields.len() == ts.len() && (fields.any(|x| needs_type(st, x.value)) || ts.any(|t| st.subst.has_refined(t))) => {
+        (EStruct(n, _, fields), TNamed(tn, ts)) if ast.is_tuple_name(n) && n == tn && fields.len() == ts.len() && (fields.any(|x| needs_type(st, x.value)) || ts.any(|t| st.subst.has_refined(t) || st.subst.has_error_set(t))) => {
             for (x, t) in fields.zip(ts) {
                 expect(mut st, cx, fx, x.value, t)
             }
@@ -697,6 +700,14 @@ pub fn expect(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: type
         (_, TDyn(i, a)) => {
             let t = check_expr(mut st, cx, fx, e)
             coerce(mut st, cx, e, t, env.Bound { iface: i, args: a })
+        },
+        (_, TNamed(n, _)) if ast.is_errors_name(n) => {
+            let t = check_expr(mut st, cx, fx, e)
+            if fits_set(mut st, t, want) {
+                as_errors(mut st, e, t, want)
+            } else {
+                st.unify_at(e.span, want, t)
+            }
         },
         _ => expect_plain(mut st, cx, fx, e, want),
     }
@@ -1387,6 +1398,73 @@ fn box(mut st: env.State, e: ast.Expr, b: env.Bound) {
     st.set_type(e, TDyn(b.iface, b.args))
 }
 
+// ---------- error sets ----------
+
+// Whether every error of type `t`, one or a set of them, is in the set
+// `want`.
+fn fits_set(mut st: env.State, t: types.Ty, want: types.Ty) -> Bool {
+    let ms = errsets.members(st.subst, want) ?? []
+    let ts = match st.subst.repr(t) {
+        TVar(_) | TErr => {
+            return st.unify(want, t)
+        },
+        u => errsets.members(st.subst, u) ?? [u],
+    }
+    for u in ts {
+        let h = errsets.head(st.subst, u)
+        let ok = match ms.find(|m| errsets.head(st.subst, m) == h) {
+            Some(m) => st.unify(m, u),
+            None => false,
+        }
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+// `e`, checked and of type `t`, as the set (or the one error) `want`:
+// `EDyn(inner, "#errors")`, whose type says what it becomes.
+fn as_errors(mut st: env.State, e: ast.Expr, t: types.Ty, want: types.Ty) {
+    let all = errsets.members(st.subst, want).map(|ms| ms.len()) ?? 1
+    match st.subst.repr(t) {
+        TVar(_) | TErr => {
+            return
+        },
+        TNamed(n, ts) if ast.is_errors_name(n) && ts.len() == all => {
+            return
+        },
+        _ => {},
+    }
+    let inner = st.node(env.form(st.rewrites, e), e.span)
+    st.set_type(inner, t)
+    st.set_inst(inner, st.inst_of(e))
+    if st.nested.contains(e.id) {
+        st.nested[inner.id] = true
+    }
+    st.rewrite(e, EDyn(inner, "#errors"))
+    st.set_type(e, want)
+}
+
+// The arm `name => body` where only the errors `left` get to it: `name` is
+// the set of those, inside.
+fn narrowed(mut st: env.State, name: Str, nsp: ast.Span, left: types.Ty, body: ast.Expr) -> ast.Expr {
+    let whole = st.node(EVar(name), nsp)
+    let only = st.node(EDyn(whole, "#errors"), nsp)
+    st.set_type(only, left)
+    let bind = ast.Stmt { desc: SLet(false, name, nsp, None, only), span: nsp }
+    st.node(EBlock(ast.Block { stmts: [bind], tail: Some(body), span: body.span }), body.span)
+}
+
+// Whether `body` is what `narrowed` made for `name`: a function checked
+// again has it already.
+fn is_narrowed(body: ast.Expr, name: Str) -> Bool {
+    match body.desc {
+        EBlock(ast.Block { stmts: [ast.Stmt { desc: SLet(false, n, _, None, ast.Expr { desc: EDyn(_, "#errors"), .. }), .. }], tail: Some(inner), .. }) => n == name || is_narrowed(inner, name),
+        _ => false,
+    }
+}
+
 // Does `t` have every method of bound `b`, with the same types? None if
 // so, else why not. Unifying the method types infers the bound's
 // arguments where they are unknown. `file`: where the bound is needed.
@@ -1406,6 +1484,10 @@ pub fn satisfies(mut st: env.State, cx: env.Cx, file: Int, t: types.Ty, b: env.B
     let t = st.subst.repr(t)
     let name = st.show_bound(b)
     match t {
+        // each error of a set has a message
+        TNamed(n, _) if ast.is_errors_name(n) && b.iface == "Error" => {
+            return None
+        },
         TDyn(j, ja) if j == b.iface => {
             let same = same_args(mut st, b, ja)
             if same {
@@ -3278,6 +3360,15 @@ fn check_method_value(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, re
         },
         _ => None,
     }
+    // the message and the cause of an error in a set are the error's own
+    match rt {
+        TNamed(n, _) if ast.is_errors_name(n) && ["message", "cause"].contains(name) => {
+            let error = env.Bound { iface: "Error", args: [] }
+            box(mut st, recv, error)
+            return bound_method(mut st, cx, fx, e, recv, TDyn("Error", []), name, nsp, args)
+        },
+        _ => {},
+    }
     let numeric = is_number(unmeasured(st, rt))
     if numeric && own_refined.is_none() && builtin_method(mut st, cx, rt, name, nsp.file).is_none() {
         match unit_method(mut st, cx, e, recv, rt, name, nsp, unit, args) {
@@ -3592,6 +3683,9 @@ fn builtin_method_call(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, r
                 },
                 TCap("Clock") if name == "after" => {
                     d = d.note("`clock.after(ms)` is a timeout: use it as a `select` arm, `clock.after(ms) => ...`, or as a group deadline, `group g until clock.after(ms) \{ ... }`").note("to wait, call `clock.sleep(ms)`")
+                },
+                TNamed(n, _) if ast.is_errors_name(n) => {
+                    d = d.note("an error set has `message` and `cause`; `match` on it to use one of its errors")
                 },
                 TNamed(n, _) if ms.is_empty() => match user_methods(cx, n) {
                     [] => {
@@ -4372,6 +4466,54 @@ fn dyn_error_fix(d: diag.Diag, fx: env.Fx) -> diag.Diag {
     }
 }
 
+// `?` on an error of type `e` in a function whose set of errors `fe` lacks
+// it, or some of it.
+fn not_in_set(mut st: env.State, cx: env.Cx, fx: env.Fx, sp: ast.Span, e: types.Ty, fe: types.Ty) {
+    let have = (errsets.members(st.subst, fe) ?? []).map(|m| errsets.head(st.subst, m))
+    let missing = (errsets.members(st.subst, e) ?? [e]).filter(|m| !have.contains(errsets.head(st.subst, m)))
+    let d = diag.error("E0202", sp, "`?` would return an error of type `{st.show(e)}`, but this function returns errors of type `{st.show(fe)}`")
+    let mut errors = !missing.is_empty()
+    for m in missing {
+        if error_conversion(mut st, cx, sp.file, m).is_some() {
+            errors = false
+        }
+    }
+    if !errors {
+        st.report(d.note("convert the error first with `.map_error(|e| ...)`"))
+        return
+    }
+    let names = missing.map(|m| errsets.label(cx, st.subst, m, sp.file)).join(" | ")
+    let at = match fx.ret_te {
+        Some(te) => match te.desc {
+            TyName("Result", [_, et]) => Some(et.span),
+            _ => None,
+        },
+        None => None,
+    }
+    st.report(match at {
+        Some(at) => d.fix("add `{names}` to the errors it returns", { at with lo: at.hi }, " | " + names),
+        None => d.note("add `{names}` to the errors it returns"),
+    })
+}
+
+// The set of the errors of `a` and `b`, when they can be in one.
+fn together(st: env.State, a: types.Ty, b: types.Ty) -> Option[types.Ty] {
+    let mut all: List[(Str, types.Ty)] = []
+    for t in [a, b].flat_map(|t| errsets.members(st.subst, t) ?? [st.subst.repr(t)]) {
+        match t {
+            TNamed(..) | TStr => {},
+            _ => {
+                return None
+            },
+        }
+        let h = errsets.head(st.subst, t)
+        if !all.any(|x| x.0 == h) {
+            all.push((h, t))
+        }
+    }
+    if all.len() > ast.max_errors() { None } else { Some(errsets.set_of(all.sort_by(|x| x.0).map(|x| x.1))) }
+}
+
 fn check_try(mut st: env.State, cx: env.Cx, fx: env.Fx, x: ast.Expr, context: Option[ast.Expr], sp: ast.Span) -> types.Ty {
     if let Some(word) = fx.in_defer {
         st.report(diag.error("E0115", sp, "`?` cannot leave {a_body(word)}").note("handle the error inside it, for example with `??` or a `match`"))
@@ -4456,12 +4598,21 @@ fn check_try_ok(mut st: env.State, cx: env.Cx, fx: env.Fx, x: ast.Expr, context:
                         }
                     }
                 },
+                TNamed("Result", [_, fe]) if errsets.members(st.subst, fe).is_some() => {
+                    if !fits_set(mut st, e, fe) {
+                        not_in_set(mut st, cx, fx, sp, e, fe)
+                    }
+                },
                 TNamed("Result", [_, fe]) => {
                     let ok = st.unify(fe, e)
                     if !ok {
                         let we = error_conversion(mut st, cx, sp.file, e)
                         let wf = if we.is_none() { error_conversion(mut st, cx, sp.file, fe) } else { we }
-                        let mut d = diag.error("E0202", sp, "`?` would return an error of type `{st.show(e)}`, but this function returns errors of type `{st.show(fe)}`").note("convert the error first with `.map_error(|e| ...)`, or return `dyn Error`, which any error type with a `message` method converts to")
+                        let both = match together(st, fe, e) {
+                            Some(t) if we.is_none() && wf.is_none() => "name both in the function's type, `{st.show(t)}`, ",
+                            _ => "",
+                        }
+                        let mut d = diag.error("E0202", sp, "`?` would return an error of type `{st.show(e)}`, but this function returns errors of type `{st.show(fe)}`").note("{both}convert the error first with `.map_error(|e| ...)`, or return `dyn Error`, which any error type with a `message` method converts to")
                         if we.is_none() && wf.is_none() {
                             d = dyn_error_fix(d, fx)
                         }
@@ -5057,6 +5208,10 @@ fn check_closure(mut st: env.State, cx: env.Cx, fx: env.Fx, ps: List[ast.Closure
         },
     }
     let inside = env.Fx { ret, scopes: [scope] + fx.scopes, loops: 0, genv: fx.genv, in_group: 0, in_defer: None, ret_te: None, yield_ty: None }
+    if st.subst.has_error_set(ret) {
+        expect(mut st, cx, inside, body, ret)
+        return TFn(pts, ret)
+    }
     let bt = check_expr(mut st, cx, inside, body)
     st.unify_at(body.span, ret, bt)
     TFn(pts, ret)
@@ -5335,7 +5490,8 @@ fn check_arm(mut st: env.State, cx: env.Cx, fx: env.Fx, form: MatchForm, arm: as
     }
 }
 
-fn check_match(mut st: env.State, cx: env.Cx, fx: env.Fx, s: ast.Expr, arms: List[ast.Arm], sp: ast.Span, want: Option[types.Ty]) -> types.Ty {
+fn check_match(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, s: ast.Expr, arms: List[ast.Arm], want: Option[types.Ty]) -> types.Ty {
+    let sp = e.span
     let form = match_form(arms)
     let scrutinee = match (form, want) {
         (Chain, Some(w)) => {
@@ -5353,9 +5509,39 @@ fn check_match(mut st: env.State, cx: env.Cx, fx: env.Fx, s: ast.Expr, arms: Lis
     // a `match platform.os`: each arm runs on the platforms it names
     let outer = st.plat
     let arm_plats = platforms.arms(s, arms) ?? arms.map(|_| ast.plat_any())
-    for (arm, ap) in arms.zip(arm_plats) {
+    // with the patterns for error sets as patterns for the enums they are
+    let mut arms = arms
+    let mut changed = false
+    for (i, arm) in arms.with_index() {
+        match errsets.pattern(cx, st.subst, scrutinee, arm.pat) {
+            Some(p) => {
+                changed = true
+                arms[i] = { arm with pat: p }
+            },
+            None => {},
+        }
+    }
+    for (i, ap) in arm_plats.with_index() {
+        let mut arm = arms[i]
         st.plat = ast.plat_meet(outer, ap)
         let inside = check_pat(mut st, cx, fx.push(), scrutinee, arm.pat)
+        // a name for a set holds only the errors the arms before it leave
+        if form == Written && i > 0 && st.error_count() == errors_before {
+            for w in errsets.wholes(cx, st.subst, scrutinee, arm.pat) {
+                let before = arms.take(i).filter(|a| a.guard.is_none()).map(|a| [a.pat])
+                let left = errsets.left(cx, st.subst, -1, scrutinee, before, w)
+                if left.len() < w.members.len() && !is_narrowed(arm.body, w.name) {
+                    let t = errsets.set_of(left)
+                    arm.guard = match arm.guard {
+                        Some(g) => Some(narrowed(mut st, w.name, w.span, t, g)),
+                        None => None,
+                    }
+                    arm.body = narrowed(mut st, w.name, w.span, t, arm.body)
+                    arms[i] = arm
+                    changed = true
+                }
+            }
+        }
         match arm.guard {
             Some(g) => {
                 expect(mut st, cx, inside, g, TBool)
@@ -5365,6 +5551,9 @@ fn check_match(mut st: env.State, cx: env.Cx, fx: env.Fx, s: ast.Expr, arms: Lis
         check_arm(mut st, cx, inside, form, arm, want, result)
     }
     st.plat = outer
+    if changed {
+        st.rewrite(e, EMatch(s, arms))
+    }
     // an arm, or an alternative in one, that the unguarded arms before it
     // already cover can never run (not looked for after an error in the
     // arms, whose patterns may then not fit their type)
@@ -5704,9 +5893,36 @@ fn binds_of(mut st: env.State, cx: env.Cx, fx: env.Fx, t: types.Ty, alt: ast.Pat
     inside.scopes[0].vars.entries().sort_by(|x| x.0)
 }
 
+// The struct or enum a pattern in `file` calls `v`.
+fn type_named(cx: env.Cx, v: Str, file: Int) -> Option[Str] {
+    let own = |n: Str, at: ast.Span| n == v || at.file == file && env.short(n) == v
+    match cx.structs.entries().find(|x| own(x.0, x.1.span)) {
+        Some(s) => Some(s.0),
+        None => cx.enums.entries().find(|x| own(x.0, x.1.span)).map(|x| x.0),
+    }
+}
+
+// The pattern `v(...)` for the type `n`, where the value is of type `t`.
+fn not_member(st: env.State, n: Str, v: Str, sp: ast.Span, t: types.Ty) -> diag.Diag {
+    match errsets.members(st.subst, t) {
+        Some(_) => diag.error("E0104", sp, "`{v}` is not one of the errors in `{st.show(t)}`"),
+        None => {
+            let d = diag.error("E0104", sp, "`{v}` is a type, not a variant: only an error in a set is matched by its type's name")
+            match t {
+                TNamed(m, _) if m == n => d.note("the value is always `{v}` here, so a name is enough"),
+                _ => d,
+            }
+        },
+    }
+}
+
 fn check_variant_pat(mut st: env.State, cx: env.Cx, fx: env.Fx, t: types.Ty, p: ast.Pat, q: Option[Str], v: Str, args: List[ast.Pat]) -> env.Fx {
     let rt = st.subst.repr(t)
     let en = match q {
+        Some("#type") => {
+            st.report(not_member(st, v, v, p.span, rt))
+            return all_err(mut st, cx, fx, args)
+        },
         Some(e) => {
             if cx.enums.contains(e) {
                 e
@@ -5726,6 +5942,13 @@ fn check_variant_pat(mut st: env.State, cx: env.Cx, fx: env.Fx, t: types.Ty, p: 
                         return all_err(mut st, cx, fx, args)
                     },
                     [] => {
+                        match type_named(cx, v, p.span.file) {
+                            Some(n) => {
+                                st.report(not_member(st, n, v, p.span, rt))
+                                return all_err(mut st, cx, fx, args)
+                            },
+                            None => {},
+                        }
                         let cands = match rt {
                             TNamed(n, _) if cx.variants.contains(n) => (cx.variants.get(n) ?? []).map(|x| x.0),
                             _ => env.keys_in_order(cx.owners),
@@ -5756,6 +5979,7 @@ fn check_variant_pat(mut st: env.State, cx: env.Cx, fx: env.Fx, t: types.Ty, p: 
     let given = args.len() - (if rest { 1 } else { 0 })
     if (rest && given > ptys.len()) || (!rest && given != ptys.len()) {
         let k = ptys.len()
+        let v = if ast.is_errors_name(en) { errsets.label(cx, st.subst, targs[(v.parse_int() ?? 1) - 1], p.span.file) } else { v }
         st.report(diag.error("E0107", p.span, "variant `{v}` has {k} field{env.plural(k)}, the pattern has {if rest { "at least " } else { "" }}{given}"))
         return all_err(mut st, cx, fx, args)
     }

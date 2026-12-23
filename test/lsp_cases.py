@@ -526,6 +526,50 @@ places = sorted((e["range"]["start"]["line"], e["range"]["start"]["character"]) 
 ok("lsp-unit-rename", places == [(1, 5), (4, 15), (4, 24), (5, 29), (5, 49)], places)
 st.close()
 
+# error sets: a name that takes the rest of one has the errors left, and a
+# type's name in a pattern is a use of the type
+sets_src = """struct ParseError { line: Int }
+
+fn message(self: ParseError) -> Str { "bad" }
+
+type LoadError = IoError | ParseError
+
+fn load(n: Int) -> Result[Int, LoadError] {
+    if n == 0 { Err(ParseError { line: 1 }) } else { Ok(n) }
+}
+
+fn less(n: Int) -> Result[Int, IoError | Str] {
+    match load(n) {
+        Ok(k) => Ok(k),
+        Err(ParseError(p)) => Err(p.message()),
+        Err(other) => Err(other),
+    }
+}
+
+fn main(root: Root) {
+    let r = load(2)
+    root.stdout.print("{less(1)} {r}")
+}
+"""
+sets_uri = "file:///tmp/error-sets.lmn"
+st = Server()
+st.result("initialize", {})
+ok("lsp-error-set-checks", last_codes(st.open(sets_uri, sets_src), sets_uri) == [], st)
+
+
+def sets_ask(what, needle, k, **more):
+    return st.result("textDocument/" + what, dict(tdp(sets_uri, sets_src, needle, k), **more))
+
+
+for name, needle, want in [("rest", "other)", "let other: IoError"), ("result", "r = load", "let r: Result[Int, IoError | ParseError]"),
+                           ("alias", "LoadError]", "type LoadError = IoError | ParseError")]:
+    h = hover_text(sets_ask("hover", needle, 0))
+    ok("lsp-error-set-hover-" + name, h == "```limen\n%s\n```" % want, h)
+r = sets_ask("rename", "ParseError(p)", 1, newName="Bad")
+places = sorted((e["range"]["start"]["line"], e["range"]["start"]["character"]) for e in r["changes"][sets_uri])
+ok("lsp-error-set-rename", places == [(0, 7), (2, 17), (4, 27), (7, 20), (13, 12)], places)
+st.close()
+
 st = Server()
 st.result("initialize", {})
 r, _ = st.ask("shutdown", None)

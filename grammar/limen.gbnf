@@ -172,7 +172,11 @@ dname    ::= "eq" | "ord" | "hash" | "show" | "default" | "shape"
 asep     ::= sp1 | sp "\n" ws
 
 # ---------- types ----------
-type    ::= "dyn" sp1 bound | numty sp "[" sp units sp "]" | ident ("." ident)? (sp "[" ws typearg (isep typearg)* (ws ",")? ws "]")? | "(" ws ")" | "(" ws type (isep type)* (ws ",")? ws ")" | "fn" sp "(" ws (ptype (isep ptype)* (ws ",")?)? ws ")" (sp "->" sp type)?
+# `A | B` is an error set, with the first `|` on the line of the type before it
+type    ::= type1 (sp "|" ws type1)*
+type1   ::= "dyn" sp1 bound | numty sp "[" sp units sp "]" | ident ("." ident)? (sp "[" ws typearg (isep typearg)* (ws ",")? ws "]")? | "(" ws ")" | "(" ws type (isep type)* (ws ",")? ws ")" | "fn" sp "(" ws (ptype (isep ptype)* (ws ",")?)? ws ")" (sp "->" sp type)?
+# between a closure's bars, where `|` ends the parameters: a set needs parentheses
+ctype   ::= "dyn" sp1 bound | numty sp "[" sp units sp "]" | ident ("." ident)? (sp "[" ws typearg (isep typearg)* (ws ",")? ws "]")? | "(" ws ")" | "(" ws type (isep type)* (ws ",")? ws ")" | "fn" sp "(" ws (ptype (isep ptype)* (ws ",")?)? ws ")" (sp "->" sp ctype)?
 # a function type's parameter, which may be `mut`: `fn(mut Acc, Int)`
 ptype   ::= ("mut" sp1)? type
 typearg ::= type | int
@@ -234,7 +238,7 @@ selarm    ::= (ident sp "=" ws expr | expr) (sp1 "if" sp1 expr)? sp "=>" ws expr
 arm       ::= pattern (sp1 "if" sp1 expr)? sp "=>" ws expr
 closure   ::= "|" ws (cparam (isep cparam)* ws)? "|" ws expr | "||" ws expr
 # a `mut` closure parameter says its type: `|mut a: Acc|`
-cparam    ::= "mut" sp1 ident sp ":" sp type | ident (sp ":" sp type)?
+cparam    ::= "mut" sp1 ident sp ":" sp ctype | ident (sp ":" sp ctype)?
 # a trailing closure, `f(a) { |x| ... }`; the grammar does not keep it out
 # of `if`/`while`/`for`/`match` heads as the parser does
 tclosure  ::= "{" ws ("|" ws (cparam (isep cparam)* ws)? "|" ws | "||" ws)? (stmt (stsep stmt)* (sp ";")?)? ws "}"

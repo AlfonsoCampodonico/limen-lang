@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "error-set-shape.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0132",
+  "says": "`A | Str` has no shape"
+}
