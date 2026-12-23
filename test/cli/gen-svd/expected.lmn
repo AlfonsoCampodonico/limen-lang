@@ -1,0 +1,80 @@
+// The devices of the DEMO_1, from chip.svd.
+//
+//     limen gen chip.svd --addr DMA.CH0_TARGET
+//
+// These hold an address the hardware reads or writes, so writing one takes a
+// `Foreign`: DMA.CHn_READ_ADDR, DMA.CHn_TARGET. The file does not say which
+// registers do, so this is by their names. If the chip's manual has more, name
+// them with --addr.
+//
+// Left out: UART0.ALIAS, which is where DATA is; UART0.LONG, of 64 bits at
+// 0x10; the field type of CTRL, which shares bits with another; EMPTY, which
+// has no registers.
+//
+// Anyone may use this.
+
+pub bits UartState: UInt32 {
+    full: Bool at 0,
+    level: UInt8 at 4..=7,
+}
+
+pub enum UartParity {
+    None_,
+    EvenBits @value(2),
+    // Odd
+    N2odd @value(3),
+    Reserved(UInt8),
+}
+
+pub bits UartCtrl: UInt32 {
+    // On (0: off, 1: on)
+    enable: Bool at 0,
+    parity: UartParity at 1..=2,
+    // Writing 1 to a bit clears it.
+    err0: UInt8 at 8..=9,
+    // Writing 1 to a bit clears it.
+    err1: UInt8 at 12..=13,
+    again: UInt8 at 30..=31,
+}
+
+// Serial port & its buffers, 8 bytes < 16
+pub device Uart {
+    // The next byte. Reading it changes it.
+    data: UInt8 at 0x00,
+    state: read UartState at 0x04,
+    set: write UInt32 at 0x08,
+    settings: read UInt32 at 0x08,
+    // Control.
+    ctrl: UartCtrl at 0x0c,
+}
+
+pub bits DmaChCount: UInt32 {
+    value: UInt16 at 0..=15,
+}
+
+pub device DmaCh {
+    read_addr: Addr at 0x00,
+    target: Addr at 0x04,
+    count: DmaChCount at 0x08,
+}
+
+pub device DmaChDbg {
+    a: UInt32 at 0x00,
+    b: UInt32 at 0x04,
+}
+
+pub device Dma {
+    prio: Array[UInt32, 3] at 0x000,
+    maska: UInt32 at 0x020,
+    maskb: UInt32 at 0x024,
+    extra: UInt32 at 0x040,
+    ch: Array[DmaCh, 4] at 0x100 step 0x10,
+    ch_dbg: Array[DmaChDbg, 4] at 0x800 step 0x10,
+}
+
+pub chip Demo1 {
+    // Serial port & its buffers, 8 bytes < 16
+    uart0: Uart at 0x4001_0000,
+    uart1: Uart at 0x4001_4000,
+    dma: Dma at 0x5000_0000,
+}

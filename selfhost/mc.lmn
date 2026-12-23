@@ -4226,7 +4226,7 @@ pub fn planned(mut self: Mc, r: ir.Rhs, t: types.Ty) -> Option[Plan] {
         },
         Prim("keep", _, [x], _) => plan("w_keep", [PutAt(raw(x), ir.atom_ty(x))], false),
         CallC(cs, [ByValue(n)], [], _) if cs.trusted && cs.sym == "limen_hold" => plan("w_hold", [look(n)], false),
-        CallC(cs, xs, cbs, sp) if cs.lib != "limen" && !(cs.trusted && cs.lib == "sqlite3") && !self.lay.is_boxed(t) => self.foreign_call(cs, xs, cbs, sp, t),
+        CallC(cs, xs, cbs, sp) if cs.lib != "limen" && cs.lib != "asm" && !(cs.trusted && cs.lib == "sqlite3") && !self.lay.is_boxed(t) => self.foreign_call(cs, xs, cbs, sp, t),
         GroupNew(None, il) => plan("w_group_new", [flag(!il)], false),
         GroupNew(Some(GRecv(ch)), il) => plan("w_group_new_until_recv", [look(ch), flag(!il)], false),
         GroupNew(Some(GAfter(_, ms)), il) => plan("w_group_new_until", [look(ms), flag(!il)], false),

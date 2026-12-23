@@ -1,0 +1,22 @@
+foreign "asm" {
+    // Interrupts are off when it is 1.
+    fn primask() -> UInt32 = "mrs %[result], primask"
+    fn cpsid() = "cpsid i"
+    fn cpsie() = "cpsie i"
+    fn nop()
+    fn rbit(v: UInt32) -> UInt32 = "rbit %[result], %[v]"
+    fn divmod(a: UInt32, b: UInt32, rest: Out[UInt32]) -> UInt32 = "udiv %[result], %[a], %[b]
+mls %[rest], %[result], %[b], %[a]"
+    fn bump(mut v: UInt32, by: UInt32) = "add %[v], %[v], %[by]"
+}
+
+fn main(root: Root) {
+    let f = root.foreign
+    cpsid(f)
+    let off = primask(f)
+    cpsie(f)
+    nop(f)
+    let mut n: UInt32 = 40
+    bump(f, mut n, 2)
+    root.stdout.print("{off} {primask(f)} {rbit(f, 1):x} {divmod(f, 17, 5)} {n}")
+}

@@ -444,7 +444,9 @@ pub fn of_decl(d: ast.FnDecl, structs: Map[Str, ast.StructDecl]) -> Result[CSig,
     if !lib_ok(f.lib) {
         errs.push((d.span, "`{f.lib}` is not a library name: use letters, digits, `_`, `.`, `+` and `-`"))
     }
-    if !ident_ok(f.sym) {
+    if f.lib == "asm" {
+        errs = errs + asm_errors(d, f, params, ret)
+    } else if !ident_ok(f.sym) {
         errs.push((d.span, "`{f.sym}` is not a C function name"))
     }
     match f.variadic {
@@ -501,6 +503,72 @@ pub fn of_decl(d: ast.FnDecl, structs: Map[Str, ast.StructDecl]) -> Result[CSig,
     if errs.is_empty() { Ok(CSig { lib: f.lib, sym: f.sym, params, ret, trusted: f.trusted, fixed: f.variadic, blocking: f.blocking }) } else { Err(errs) }
 }
 
+// What is wrong with a function of `foreign "asm"`, whose "symbol" is the
+// instructions it is made of. `%[v]` in them is the register parameter `v` is
+// in, and `%[result]` the one the result is taken from.
+fn asm_errors(d: ast.FnDecl, f: ast.Foreign, params: List[CParam], ret: CTy) -> List[(ast.Span, Str)] {
+    let mut errs: List[(ast.Span, Str)] = []
+    let in_register = |t: CTy| match t {
+        Int | Fixed(_, _) | Bool | Handle => true,
+        _ => false,
+    }
+    for (q, p) in d.params.zip(params) {
+        if !in_register(p.cty) {
+            errs.push((q.ty.span, "assembly takes what fits a register: an integer, Bool or Handle"))
+        }
+        if p.name == "result" {
+            errs.push((q.span, "`%[result]` is the result's register: give the parameter another name"))
+        }
+    }
+    if ret != Unit && !in_register(ret) {
+        errs.push((d.ret.map(|t| t.span) ?? d.span, "assembly returns what fits a register: an integer, Bool or Handle"))
+    }
+    if f.variadic.is_some() {
+        errs.push((d.span, "assembly takes no `...`"))
+    }
+    if f.blocking {
+        errs.push((d.span, "assembly is never `blocking`: it is part of the function that calls it"))
+    }
+    let known = params.map(|p| p.name) + if ret == Unit { [] } else { ["result"] }
+    for name in asm_operands(f.sym) {
+        if !known.contains(name) {
+            errs.push((d.span, "`%[{name}]` is no parameter of `{last_part(d.name)}`{if name == "result" { ", which returns nothing" } else { "" }}"))
+        }
+    }
+    if ret != Unit && !asm_operands(f.sym).contains("result") {
+        errs.push((d.span, "`{last_part(d.name)}` returns a value, and its assembly puts none in `%[result]`"))
+    }
+    errs
+}
+
+// The names in the `%[name]`s of assembly `text`, `%w[name]` with a letter
+// for how to write the register too. `%%` is a percent sign.
+pub fn asm_operands(text: Str) -> List[Str] {
+    let bs = text.bytes()
+    let mut out: List[Str] = []
+    let mut i = 0
+    while i < bs.len() {
+        if bs[i] != 37 {
+            i = i + 1
+            continue
+        }
+        i = i + 1
+        if i < bs.len() && is_alnum(bs[i]) {
+            i = i + 1
+        }
+        if i < bs.len() && bs[i] == 91 {
+            let mut j = i + 1
+            while j < bs.len() && bs[j] != 93 {
+                j = j + 1
+            }
+            out.push(text.slice(i + 1, j))
+            i = j
+        }
+        i = i + 1
+    }
+    out
+}
+
 // A callback's C type, `fn(A, ...) -> R`, from its written parameters `cps`
 // and result `r` (`te` is all of it); what is wrong with them is added to
 // `errs`.
@@ -551,6 +619,12 @@ fn callback(errs0: List[(ast.Span, Str)], te: ast.TyExpr, cps: List[ast.TyExpr],
     (Fn(ps, ret), errs)
 }
 
+test "the operands assembly names" {
+    assert_eq(asm_operands("mrs %[result], primask"), ["result"])
+    assert_eq(asm_operands("add %w[a], %w[b], #1\n  %%[c] mov %[a], %"), ["a", "b", "a"])
+    assert_eq(asm_operands("wfi"), [])
+}
+
 fn is_fn_type(te: ast.TyExpr) -> Bool {
     match te.desc {
         TyFn(..) => true,
@@ -559,13 +633,13 @@ fn is_fn_type(te: ast.TyExpr) -> Bool {
 }
 
 // The libraries a program's foreign declarations name, each once, in
-// order; the runtime's own `limen` is not one.
+// order; the runtime's own `limen` is not one, nor is `asm`.
 pub fn libs(items: List[ast.Item]) -> List[Str] {
     let mut acc: List[Str] = []
     for i in items {
         match i {
             IFn(d) => match d.foreign {
-                Some(f) if f.lib != "limen" && !acc.contains(f.lib) => acc.push(f.lib),
+                Some(f) if f.lib != "limen" && f.lib != "asm" && !acc.contains(f.lib) => acc.push(f.lib),
                 _ => {},
             },
             _ => {},

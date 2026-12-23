@@ -1,0 +1,34 @@
+// Assembly for the processor the tests run on.
+@arch("x86_64")
+foreign "asm" {
+    fn swap(mut v: UInt32) = "bswap %[v]"
+    fn invert(v: Bool) -> Bool = "movl %[v], %[result]
+xorl $1, %[result]"
+    fn halves(v: Int, low: Out[UInt32]) -> Int = "movl %k[v], %[low]
+movq %[v], %[result]
+shrq $32, %[result]"
+}
+
+@arch("arm64")
+foreign "asm" {
+    fn swap(mut v: UInt32) = "rev %w[v], %w[v]"
+    fn invert(v: Bool) -> Bool = "eor %w[result], %w[v], #1"
+    fn halves(v: Int, low: Out[UInt32]) -> Int = "mov %w[low], %w[v]
+lsr %[result], %[v], #32"
+}
+
+@arch("x86_64", "arm64")
+fn show(out: Stdout, foreign: Foreign) {
+    let mut n: UInt32 = 0x11223344
+    swap(foreign, mut n)
+    out.print("{n:x} {invert(foreign, true)} {halves(foreign, 0x5_0000_0007)}")
+}
+
+@arch("wasm32", "arm32")
+fn show(out: Stdout, _: Foreign) {
+    out.print("44332211 false (5, 7)")
+}
+
+fn main(root: Root) {
+    show(root.stdout, root.foreign)
+}

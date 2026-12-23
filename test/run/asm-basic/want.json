@@ -1,0 +1,11 @@
+{
+  "kind": "out",
+  "file": "asm-basic.lmn",
+  "grants": [
+    "foreign=asm"
+  ],
+  "args": [],
+  "stdout": "44332211 false (5, 7)\n",
+  "stderr": "",
+  "exit": 0
+}

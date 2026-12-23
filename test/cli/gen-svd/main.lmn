@@ -1,0 +1,20 @@
+use demo
+
+fn send(u: demo.Uart, b: UInt8) {
+    while u.state.read().full {}
+    u.data.write(b)
+}
+
+test "sends" (u: virtual demo.Uart) {
+    u.ctrl.write({ demo.UartCtrl.from_bits(0) with enable: true, parity: EvenBits })
+    send(u, 65)
+    assert_eq(u.data.writes(), [65])
+    assert_eq(u.ctrl.writes().map(|c| c.to_bits()), [5])
+}
+
+test "channels" (d: virtual demo.Dma) {
+    d.ch[3].count.write({ demo.DmaChCount.from_bits(0) with value: 9 })
+    assert_eq(d.ch[3].count.read().value, 9)
+}
+
+fn main(root: Root) {}

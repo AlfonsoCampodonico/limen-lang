@@ -128,6 +128,8 @@ struct Cg {
     flats: Map[Str, Bool],
     // C functions that foreign calls name
     csyms: List[Str],
+    // functions written in assembly that calls name, numbered as they are here
+    asms: List[ffi.CSig],
     // limen_sql_run or limen_sql_open is called: emit the table of SQLite functions they use
     sql_api: Bool,
     cstructs: List[CStruct],
@@ -1803,8 +1805,34 @@ enum CArg {
     CPlace(ir.Var, List[ir.Step]),
 }
 
+// The number of the C function made of assembly `cs`.
+fn asm_fn(mut self: Cg, cs: ffi.CSig) -> Int {
+    match self.asms.with_index().find(|x| x.1.sym == cs.sym && x.1.params == cs.params && x.1.ret == cs.ret) {
+        Some((i, _)) => i,
+        None => {
+            self.asms.push(cs)
+            self.asms.len() - 1
+        },
+    }
+}
+
+// That function: the instructions with their operands in registers the C
+// compiler chooses. A result has a register of its own, written maybe
+// before the parameters are read, and memory may change meanwhile, so
+// nothing moves across it.
+fn asm_c(i: Int, cs: ffi.CSig) -> Str {
+    let ps = cs.params.with_index().map(|q| "{ffi.c_name(q.1.cty)} {if q.1.out || q.1.inout { "*" } else { "" }}p{q.0}")
+    let ret = if cs.ret == Unit { [] } else { ["[result] \"=&r\"(r)"] }
+    let outs = ret + cs.params.with_index().filter(|q| q.1.out || q.1.inout).map(|q| "[{q.1.name}] \"{if q.1.out { "=" } else { "+" }}&r\"(*p{q.0})")
+    let ins = cs.params.with_index().filter(|q| !q.1.out && !q.1.inout).map(|q| "[{q.1.name}] \"r\"(p{q.0})")
+    let rt = ffi.c_name(cs.ret)
+    let body = "__asm__ volatile({c_string(cs.sym)} : {outs.join(", ")} : {ins.join(", ")} : \"memory\", \"cc\");"
+    let (first, last) = if cs.ret == Unit { ("", "") } else { ("{rt} r; ", " return r;") }
+    "static inline __attribute__((always_inline)) {rt} vasm{i}_({if ps.is_empty() { "void" } else { ps.join(", ") }}) \{ {first}{body}{last} }\n"
+}
+
 fn call_c(mut self: Cg, ind: Str, dst: Str, t: types.Ty, cs: ffi.CSig, args: List[ir.Arg], cbs: List[ir.Callback], sp: ast.Span) {
-    if !self.csyms.contains(cs.sym) {
+    if cs.lib != "asm" && !self.csyms.contains(cs.sym) {
         self.csyms.push(cs.sym)
     }
     self.line(ind, "\{")
@@ -1947,7 +1975,8 @@ fn call_c(mut self: Cg, ind: Str, dst: Str, t: types.Ty, cs: ffi.CSig, args: Lis
     }
     let rt = self.ffi_ctype(cs.ret)
     let proto = "{rt} (*)({if ptys.is_empty() { "void" } else { ptys.join(", ") + if cs.fixed.is_some() { ", ..." } else { "" } }})"
-    let call = "W_FOREIGN_AS({proto}, vf_{cs.sym})({cargs.join(", ")})"
+    let callee = if cs.lib == "asm" { "vasm{self.asm_fn(cs)}_" } else { "W_FOREIGN_AS({proto}, vf_{cs.sym})" }
+    let call = "{callee}({cargs.join(", ")})"
     if cs.blocking {
         return self.blocking_call(ind, dst, t, cs, fields, outs, backs, call)
     }
@@ -4678,6 +4707,7 @@ fn program_of(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], p
         hash_tys: [],
         flats: map(),
         csyms: [],
+        asms: [],
         sql_api: false,
         cstructs: [],
         wrappers: [],
@@ -4843,7 +4873,7 @@ fn program_of(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], p
     let lits = c.lit_order.map(|p| "static WStr {p.0} = \{ 0, {p.1.len()}, (char*){c_string(p.1)} };\n")
     // each foreign C function under a private name, bound to its symbol by
     // an asm label, so it clashes with no header's declaration of it
-    let mut externs = c.csyms.map(|sym| "extern W_FOREIGN({sym});\n")
+    let mut externs = c.csyms.map(|sym| "extern W_FOREIGN({sym});\n") + c.asms.with_index().map(|q| asm_c(q.0, q.1))
     // the SQLite functions limen_sql_run calls, in the order of its table
     if c.sql_api {
         externs.push("static const void *const w_sql_api[] = \{ {ffi.sql_syms().map(|sym| "(const void *)vf_" + sym).join(", ")} };\n")
