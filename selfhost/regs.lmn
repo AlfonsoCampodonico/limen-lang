@@ -609,7 +609,7 @@ fn root(one: List[Int], v: Int) -> Int {
 fn saved(mut f: lir.Fun, m: Machine, ranges: List[List[Range]], at: List[Int], mut home: List[Int], one: List[Int]) -> List[List[Int]] {
     let mut all: List[(Int, Int, Int)] = []
     for (v, rs) in ranges.with_index() {
-        if at[v] >= 0 && (if f.floats[v] { m.free_floats } else { m.free }).contains(at[v]) {
+        if at[v] >= 0 && if f.floats[v] { m.free_floats } else { m.free }.contains(at[v]) {
             for g in rs {
                 all.push((g.from, g.to, v))
             }
