@@ -756,7 +756,7 @@ static void ui_new(int ident, char kind) {
       t.delegate = u;
       t.layer.cornerRadius = UI_ROUND;
       t.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
-      [t.heightAnchor constraintGreaterThanOrEqualToConstant:UI_LINE * 3].active = YES;
+      [t.heightAnchor constraintGreaterThanOrEqualToConstant:160].active = YES;   // three lines, which are taller than UI_LINE in larger text
       x = t;
     }
   }
