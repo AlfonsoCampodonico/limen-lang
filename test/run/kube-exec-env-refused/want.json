@@ -1,9 +1,9 @@
 {
   "kind": "out",
   "file": "kube-exec-env-refused.lmn",
-  "grants": ["net=127.0.0.1", "listen=127.0.0.1:40021", "env=KUBERNETES_SERVICE_HOST", "env=KUBERNETES_SERVICE_PORT", "exec=sh", "fs=@FIXTURE@"],
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:23010", "env=KUBERNETES_SERVICE_HOST", "env=KUBERNETES_SERVICE_PORT", "exec=sh", "fs=@FIXTURE@"],
   "args": ["@FIXTURE@"],
-  "env": {"KUBERNETES_SERVICE_HOST": "127.0.0.1", "KUBERNETES_SERVICE_PORT": "40021"},
+  "env": {"KUBERNETES_SERVICE_HOST": "127.0.0.1", "KUBERNETES_SERVICE_PORT": "23010"},
   "stdout": "Err(Failed(\"kube: user `u`'s exec plugin sets env `AWS_PROFILE`, `AWS_REGION`, which Limen does not pass to it; set them in the environment and grant each with --grant env=NAME instead\")) runs 0\nOk(\"default\") runs 1\nOk(\"default\") runs 1\n",
   "stderr": "",
   "exit": 0

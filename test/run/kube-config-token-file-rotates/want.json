@@ -1,9 +1,9 @@
 {
   "kind": "out",
   "file": "kube-config-token-file-rotates.lmn",
-  "grants": ["net=127.0.0.1", "listen=127.0.0.1:39225", "env=KUBERNETES_SERVICE_HOST", "env=KUBERNETES_SERVICE_PORT", "fs=@FIXTURE@"],
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:23009", "env=KUBERNETES_SERVICE_HOST", "env=KUBERNETES_SERVICE_PORT", "fs=@FIXTURE@"],
   "args": [],
-  "env": {"KUBERNETES_SERVICE_HOST": "127.0.0.1", "KUBERNETES_SERVICE_PORT": "39225"},
+  "env": {"KUBERNETES_SERVICE_HOST": "127.0.0.1", "KUBERNETES_SERVICE_PORT": "23009"},
   "stdout": "GET /api auth=Bearer t1 accept=application/json type=- body=\nGET /api auth=Bearer t2 accept=application/json type=- body=\nGET /api auth=Bearer t3 accept=application/json type=- body=\n200 {\"kind\":\"APIVersions\"}\n200 {\"kind\":\"APIVersions\"}\n",
   "stderr": "",
   "exit": 0

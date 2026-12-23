@@ -1,9 +1,9 @@
 {
   "kind": "out",
   "file": "kube-exec-401.lmn",
-  "grants": ["net=127.0.0.1", "listen=127.0.0.1:36307", "env=KUBERNETES_SERVICE_HOST", "env=KUBERNETES_SERVICE_PORT", "exec=sh", "fs=@FIXTURE@"],
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:23006", "env=KUBERNETES_SERVICE_HOST", "env=KUBERNETES_SERVICE_PORT", "exec=sh", "fs=@FIXTURE@"],
   "args": ["@FIXTURE@"],
-  "env": {"KUBERNETES_SERVICE_HOST": "127.0.0.1", "KUBERNETES_SERVICE_PORT": "36307"},
+  "env": {"KUBERNETES_SERVICE_HOST": "127.0.0.1", "KUBERNETES_SERVICE_PORT": "23006"},
   "stdout": "GET /ok auth=Bearer tok1 accept=application/json type=- body=\nGET /ok auth=Bearer tok1 accept=application/json type=- body=\nGET /once auth=Bearer tok1 accept=application/json type=- body=\nGET /once auth=Bearer tok2 accept=application/json type=- body=\nGET /forbidden auth=Bearer tok2 accept=application/json type=- body=\nGET /forbidden auth=Bearer tok3 accept=application/json type=- body=\nGET /ok auth=Bearer tok3 accept=application/json type=- body=\nGET /w?watch=1&allowWatchBookmarks=true auth=Bearer tok3 accept=application/json type=- body=\nGET /w?watch=1&allowWatchBookmarks=true auth=Bearer tok4 accept=application/json type=- body=\n200 200 runs 1\n200 runs 2\n401 runs 3\n200 runs 3\nwatch Ok(200) runs 4\n",
   "stderr": "",
   "exit": 0

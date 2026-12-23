@@ -1,9 +1,9 @@
 {
   "kind": "out",
   "file": "kube-exec-bad-json.lmn",
-  "grants": ["net=127.0.0.1", "listen=127.0.0.1:52217", "env=KUBERNETES_SERVICE_HOST", "env=KUBERNETES_SERVICE_PORT", "exec=sh", "fs=@FIXTURE@"],
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:23017", "env=KUBERNETES_SERVICE_HOST", "env=KUBERNETES_SERVICE_PORT", "exec=sh", "fs=@FIXTURE@"],
   "args": ["@FIXTURE@"],
-  "env": {"KUBERNETES_SERVICE_HOST": "127.0.0.1", "KUBERNETES_SERVICE_PORT": "52217"},
+  "env": {"KUBERNETES_SERVICE_HOST": "127.0.0.1", "KUBERNETES_SERVICE_PORT": "23017"},
   "stdout": "Err(Failed(\"kube: the exec plugin `sh` printed no ExecCredential (expected a value at byte 0): warning: slow\"))\nErr(Failed(\"kube: the exec plugin `sh` printed a `Pod`, not an ExecCredential\"))\nErr(Failed(\"kube: the exec plugin `sh` printed no ExecCredential (`apiVersion` is missing)\"))\nErr(Failed(\"kube: the exec plugin `sh` printed an ExecCredential of `client.authentication.k8s.io/v1alpha1`, but the kubeconfig asks for `client.authentication.k8s.io/v1beta1`\"))\nErr(Failed(\"kube: the exec plugin `sh` gave no token\"))\nErr(Failed(\"kube: the exec plugin `sh` gave no token\"))\nErr(Failed(\"kube: the exec plugin `sh` gave an expirationTimestamp `tomorrow` that is not RFC 3339: time: expected a four-digit year at byte 0\"))\nErr(Failed(\"kube: the exec plugin `sh` gave a client certificate but no client key\"))\nErr(Failed(\"kube: the exec plugin `sh` gave a client key but no client certificate\"))\nErr(Failed(\"kube: user `u`'s exec plugin asks for `client.authentication.k8s.io/v1alpha1`; Limen reads client.authentication.k8s.io/v1 and v1beta1\"))\nruns 0\n",
   "stderr": "",
   "exit": 0

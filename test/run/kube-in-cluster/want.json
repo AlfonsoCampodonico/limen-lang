@@ -1,9 +1,9 @@
 {
   "kind": "out",
   "file": "kube-in-cluster.lmn",
-  "grants": ["net=127.0.0.1", "listen=127.0.0.1:35277", "env=KUBERNETES_SERVICE_HOST", "env=KUBERNETES_SERVICE_PORT", "fs=@FIXTURE@"],
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:23004", "env=KUBERNETES_SERVICE_HOST", "env=KUBERNETES_SERVICE_PORT", "fs=@FIXTURE@"],
   "args": [],
-  "env": {"KUBERNETES_SERVICE_HOST": "127.0.0.1", "KUBERNETES_SERVICE_PORT": "35277"},
+  "env": {"KUBERNETES_SERVICE_HOST": "127.0.0.1", "KUBERNETES_SERVICE_PORT": "23004"},
   "stdout": "GET /api/v1/namespaces/limen-test/pods/p auth=Bearer t1 accept=application/json type=- body=\nGET /api/v1/namespaces/limen-test/pods auth=Bearer t1 accept=application/json type=- body=\nlimen-test\n200 {\"kind\":\"Pod\",\"metadata\":{\"name\":\"p\"}}\n200 {\"kind\":\"PodList\",\"items\":[]}\n",
   "stderr": "",
   "exit": 0
