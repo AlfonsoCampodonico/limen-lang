@@ -31,7 +31,7 @@ def build(lang, name, tmp):
     exe = os.path.join(tmp, f"{name}-{lang}".replace(" ", "-"))
     src = os.path.join(HERE, name)
     if lang.startswith("limen"):
-        cmd, cwd = [LIMEN, "build", os.path.join(src, ("raw" if lang == "limen raw" else name) + ".lmn"), "-o", exe], None
+        cmd, cwd = [LIMEN, "build", os.path.join(src, "raw/raw.lmn" if lang == "limen raw" else name + ".lmn"), "-o", exe], None
     elif lang == "go":
         cmd, cwd = ["go", "build", "-o", exe, "."], os.path.join(src, "go")
     else:
