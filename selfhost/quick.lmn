@@ -537,7 +537,9 @@ fn still(mut self: Quick, r: Rep, t: types.Ty) -> Rep {
             }
             let mut out: List[Int] = []
             for w in ws {
-                out.push(if self.moving.contains(w) { self.unary(if self.f.floats[w] { OFMov } else { OMov }, w, self.f.floats[w], 8) } else { w })
+                out.push(if self.moving.contains(w) {
+                    self.unary(if self.f.floats[w] { OFMov } else { OMov }, w, self.f.floats[w], 8)
+                } else { w })
             }
             RWords(out)
         },
@@ -578,7 +580,9 @@ fn assign(mut self: Quick, to: Rep, r: Rep, t: types.Ty) {
             let ws = if ds.len() > 1 { ws.map(|w| w) } else { ws }
             let mut from: List[Int] = []
             for w in ws {
-                from.push(if ds.len() > 1 && ds.contains(w) { self.unary(if self.f.floats[w] { OFMov } else { OMov }, w, self.f.floats[w], 8) } else { w })
+                from.push(if ds.len() > 1 && ds.contains(w) {
+                    self.unary(if self.f.floats[w] { OFMov } else { OMov }, w, self.f.floats[w], 8)
+                } else { w })
             }
             for (d, w) in ds.zip(from) {
                 if d != w {
@@ -942,7 +946,9 @@ fn pass_words(mut self: Quick, r: Rep, t: types.Ty, floats: List[Bool]) -> List[
         RWords(ws) => {
             let mut out: List[Int] = []
             for (w, float) in ws.zip(floats) {
-                out.push(if self.f.floats[w] == float { w } else { self.unary(if float { OFOfBits } else { OBitsOfF }, w, float, 8) })
+                out.push(if self.f.floats[w] == float { w } else {
+                    self.unary(if float { OFOfBits } else { OBitsOfF }, w, float, 8)
+                })
             }
             out
         },
@@ -1091,7 +1097,9 @@ fn invoke(mut self: Quick, name: Str, target: Int, args: List[Given], rt: types.
     }
     let mut out: List[Int] = []
     for (w, float) in made.zip(ks) {
-        let w = if self.f.floats[w] == float { w } else { self.unary(if float { OFOfBits } else { OBitsOfF }, w, float, 8) }
+        let w = if self.f.floats[w] == float { w } else {
+            self.unary(if float { OFOfBits } else { OBitsOfF }, w, float, 8)
+        }
         out.push(w)
     }
     if mc.layout_scalar(rt) && !ks[0] {
@@ -2682,7 +2690,9 @@ fn set_inside(mut self: Quick, c: Cursor, r: Rep, t: types.Ty) {
         let n = (size - 8 * i).min(8)
         let d = c.words[at / 8]
         if n == 8 && at % 8 == 0 {
-            let v = if self.f.floats[w] == self.f.floats[d] { w } else { self.unary(if self.f.floats[d] { OFOfBits } else { OBitsOfF }, w, self.f.floats[d], 8) }
+            let v = if self.f.floats[w] == self.f.floats[d] { w } else {
+                self.unary(if self.f.floats[d] { OFOfBits } else { OBitsOfF }, w, self.f.floats[d], 8)
+            }
             self.put({ lir.ins(if self.f.floats[d] { OFMov } else { OMov }) with d, a: v })
             continue
         }
@@ -2953,24 +2963,24 @@ fn tested(mut self: Quick, ss: List[ir.Stmt], i: Int) -> (Int, Int, Int, List[ir
             let j = past_decls(ss, i + 1)
             let k = past_decls(ss, j + 1)
             match (ss.get(j), ss.get(k)) {
-            (Some(If(x, p, q)), Some(If(V(d) | VB(d) | VDup(d), a, b))) if d.id == c.id && ends_with([ss[j]], c.id) => {
-                for s in ss.take(j).skip(i + 1) + ss.take(k).skip(j + 1) {
-                    self.stmt(s)
-                }
-                let yes = self.label()
-                let no = self.label()
-                let before = self.owned
-                self.goals[c.id] = (yes, no)
-                let (l_p, l_q) = self.test_new(Use(x))
-                let arm = self.first(l_p, l_q, p)
-                self.stmts(q)
-                self.joined(arm)
-                // each part went to one of the labels
-                self.dead = false
-                self.owned = self.goal_owned.get(c.id) ?? before
-                return (k + 1 - i, yes, no, a, b)
-            },
-            _ => {},
+                (Some(If(x, p, q)), Some(If(V(d) | VB(d) | VDup(d), a, b))) if d.id == c.id && ends_with([ss[j]], c.id) => {
+                    for s in ss.take(j).skip(i + 1) + ss.take(k).skip(j + 1) {
+                        self.stmt(s)
+                    }
+                    let yes = self.label()
+                    let no = self.label()
+                    let before = self.owned
+                    self.goals[c.id] = (yes, no)
+                    let (l_p, l_q) = self.test_new(Use(x))
+                    let arm = self.first(l_p, l_q, p)
+                    self.stmts(q)
+                    self.joined(arm)
+                    // each part went to one of the labels
+                    self.dead = false
+                    self.owned = self.goal_owned.get(c.id) ?? before
+                    return (k + 1 - i, yes, no, a, b)
+                },
+                _ => {},
             }
         },
         _ => {},
@@ -3353,7 +3363,9 @@ fn param_words(mut self: Quick, v: ir.Var, ws: List[Int], floats: List[Bool]) {
     } else {
         let mut out: List[Int] = []
         for (w, float) in ws.zip(ks) {
-            out.push(if self.f.floats[w] == float { w } else { self.unary(if float { OFOfBits } else { OBitsOfF }, w, float, 8) })
+            out.push(if self.f.floats[w] == float { w } else {
+                self.unary(if float { OFOfBits } else { OBitsOfF }, w, float, 8)
+            })
         }
         if mc.layout_scalar(v.ty) && !ks[0] {
             let (n, signed) = mc.int_kind(v.ty)
