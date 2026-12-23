@@ -1,0 +1,32 @@
+let mut n = 1
+n = 2; 1 / 0
+n
+let y = foo
+fn use_it() -> Int { helper(1) }
+fn helper(k: Int) -> Int { k }
+fn use_it() -> Int {
+    helper(1)
+}
+fn helper(s: Str) -> Str { s }
+use_it()
+[1][5]
+n = 3; Err("no")?
+n
+fn first(xs: List[Int]) -> Int {
+    xs[0]
+}
+first([])
+fn deep(n: Int) -> Int { 1 + deep(n + 1) }
+deep(0)
+let c = channel(1)
+group g { g.go(|| ()) }
+root.net.get("https://localhost/")
+root.listen.on("127.0.0.1:0")
+root.fs.read("f.txt")
+root.env.get("REPL_TEST")
+root.exec.run("echo", [])
+root.net.connect("127.0.0.1:1")
+"never closed
+
+:nope
+n

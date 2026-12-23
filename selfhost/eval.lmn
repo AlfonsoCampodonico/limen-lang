@@ -20,6 +20,7 @@
 use ast
 use builtins
 use diag
+use eval_host
 use eval_prims
 use eval_value
 use exhaust
@@ -82,6 +83,29 @@ struct Ev {
     left: Int,
     at: ast.Span,
     inner: Bool,
+    // in a Session, which entry's functions are running, as `@N:`; "" when
+    // a whole program runs. A closure or `dyn` value is made with it in
+    // front of its functions' names, so that a later entry's program, with
+    // other functions by those names, still calls the right ones.
+    tag: Str,
+    worlds: Map[Str, World],
+    // the capabilities a Session has, by the name in their VCap
+    hosts: Map[Str, eval_host.Host],
+    // what the session's program gave `keep`, in order
+    kept: List[eval_value.Value],
+    // the nested calls there may be
+    deepest: Int,
+    // `at` is kept: when steps are counted and in a Session
+    follows: Bool,
+}
+
+// The program an entry of a Session ran, for the closures it left behind:
+// its functions, its types, and where a span of it is, as a panic says it.
+struct World {
+    fns: Map[Str, ir.Fn],
+    ro: lower.Ro,
+    files: List[diag.Source],
+    place: Option[fn(ast.Span) -> Str],
 }
 
 // The call depth at which eval stops: past it, the program ran out of
@@ -104,6 +128,9 @@ pub fn max_steps() -> Int {
 
 // `"file:line:col"`, the place a panic reports.
 fn where(self: Ev, sp: ast.Span) -> Str {
+    if let Some(World { place: Some(place), .. }) = self.worlds.get(self.tag) {
+        return place(sp)
+    }
     let (l, c) = diag.line_col(self.files, sp.file, sp.lo)
     "{diag.path_of(self.files, sp.file)}:{l}:{c}"
 }
@@ -226,7 +253,7 @@ pub fn run(prog: ir.Program, ro: lower.Ro, files: List[diag.Source], io: eval_va
     for f in prog.fns {
         fns[f.fname] = f
     }
-    let mut ev = Ev { fns, ro, files, io: Some(io), depth: 0, cells: map(), counted: false, names: map(), done: map(), left: 0, at: diag.nowhere(), inner: false }
+    let mut ev = Ev { fns, ro, files, io: Some(io), depth: 0, cells: map(), follows: false, counted: false, names: map(), done: map(), left: 0, at: diag.nowhere(), inner: false, tag: "", worlds: map(), hosts: map(), kept: [], deepest: max_depth() }
     let args = if prog.main_takes_root { [VCap("root")] } else { [] }
     let r = ev.call(prog.main, args, [])
     let v = match r.0 {
@@ -293,7 +320,7 @@ pub fn constants(prog: ir.Program, ro: lower.Ro, files: List[diag.Source], names
         known[n] = true
     }
     let nowhere = diag.nowhere()
-    let mut ev = Ev { fns, ro, files, io: None, depth: 0, cells: map(), counted: true, names: known, done: map(), left: 0, at: nowhere, inner: false }
+    let mut ev = Ev { fns, ro, files, io: None, depth: 0, cells: map(), follows: true, counted: true, names: known, done: map(), left: 0, at: nowhere, inner: false, tag: "", worlds: map(), hosts: map(), kept: [], deepest: max_depth() }
     let mut out: List[Result[eval_value.Value, Fault]] = []
     for n in names {
         let _ = ev.constant(n)
@@ -428,7 +455,33 @@ fn call(mut self: Ev, name: Str, args: List[eval_value.Value], caps: List[eval_v
     if self.counted && self.names.contains(name) {
         return (self.constant(name), [])
     }
+    if self.tag != "" && name.starts_with("@") {
+        let k = (name.index_of(":") ?? 0) + 1
+        let (tag, name) = (name.slice(0, k), name.slice(k, name.len()))
+        if tag != self.tag {
+            // an earlier entry's closure, among its own functions
+            let back = self.tag
+            self.go_to(tag)
+            let r = self.body(name, args, caps)
+            self.go_to(back)
+            return r
+        }
+        return self.body(name, args, caps)
+    }
     self.body(name, args, caps)
+}
+
+fn go_to(mut self: Ev, tag: Str) {
+    let w = self.worlds[tag]
+    self.tag = tag
+    self.fns = w.fns
+    self.ro = w.ro
+    self.files = w.files
+}
+
+// Function `f` as a closure or a `dyn` value holds it.
+fn held(self: Ev, f: Str) -> Str {
+    if self.tag == "" { f } else { self.tag + f }
 }
 
 fn body(mut self: Ev, name: Str, args: List[eval_value.Value], caps: List[eval_value.Value]) -> (Result[eval_value.Value, Flow], List[eval_value.Value]) {
@@ -436,7 +489,10 @@ fn body(mut self: Ev, name: Str, args: List[eval_value.Value], caps: List[eval_v
         Some(f) => f,
         None => panic("eval: no function " + name),
     }
-    if self.depth >= max_depth() {
+    if self.depth >= self.deepest {
+        if self.tag != "" {
+            return (Err(Out("more than {self.deepest} nested calls")), [])
+        }
         if self.counted {
             return (Err(Out("it makes more than {max_depth()} nested calls")), [])
         }
@@ -525,7 +581,7 @@ fn exec(mut self: Ev, mut env: Map[Int, eval_value.Value], ss: List[ir.Stmt]) ->
             continue
         }
         pos[k] = i + 1
-        if self.counted {
+        if self.follows {
             match cur[i] {
                 Line(sp) => {
                     self.at = sp
@@ -900,7 +956,7 @@ fn rhs(mut self: Ev, mut env: Map[Int, eval_value.Value], t: types.Ty, r: ir.Rhs
         MkStruct(_, args) => Ok(VRec(atoms(env, args))),
         MkEnum(_, k, args) => Ok(VTag(k, atoms(env, args))),
         MkList(_, args) => Ok(VList(atoms(env, args))),
-        MkClosure(name, _, args) => Ok(VClo(name, atoms(env, args))),
+        MkClosure(name, _, args) => Ok(VClo(self.held(name), atoms(env, args))),
         Get(root, _, steps) => self.get(env, atom(env, root), steps),
         Payload(x, _, _, i) => match atom(env, x) {
             VTag(_, ps) => Ok(ps[i]),
@@ -922,9 +978,13 @@ fn rhs(mut self: Ev, mut env: Map[Int, eval_value.Value], t: types.Ty, r: ir.Rhs
             }
             Ok(VText(out.join("")))
         },
-        RootField(_, f) => Ok(VCap(f)),
+        RootField(_, f) => if self.tag != "" && ["listen", "foreign", "signals", "ui"].contains(f) {
+            Err(self.beyond(what_rhs(r) ?? f))
+        } else {
+            Ok(VCap(f))
+        },
         Panic(m, sp) => Err(self.panic_at(eval_value.str_of(atom(env, m)), sp)),
-        MkDyn(ty, _, x, ms) => Ok(VDyn(ty, ms.map(|m| m.fname), atom(env, x))),
+        MkDyn(ty, _, x, ms) => Ok(VDyn(ty, ms.map(|m| self.held(m.fname)), atom(env, x))),
         CallDyn(k, _, _, recv, args) => {
             let (vals, places) = match self.call_args(env, [recv] + args) {
                 Ok(r) => r,
@@ -959,6 +1019,7 @@ fn rhs(mut self: Ev, mut env: Map[Int, eval_value.Value], t: types.Ty, r: ir.Rhs
         GroupNew(..) | Spawn(..) | GroupJoin(..) | ChanNew(..) | ChanSend(..) | Select(..) | SelGot(..) | CallC(..) => match what_rhs(r) {
             // (`refusal` has kept a program from getting here)
             Some(w) if self.counted => Err(Out("it uses {w}")),
+            Some(w) if self.tag != "" => Err(self.beyond(w)),
             _ => panic("eval: refused IR reached"),
         },
     }
@@ -1549,7 +1610,12 @@ fn prim(mut self: Ev, name: Str, rt: types.Ty, t: types.Ty, args: List[eval_valu
                 },
             }
         },
-        "keep" => Ok(VUnit),
+        "keep" => {
+            if self.tag != "" {
+                self.kept.push(args[0])
+            }
+            Ok(VUnit)
+        },
         "atomic_new" | "shared_new" => Ok(self.new_cell(args[0])),
         "atomic_get" | "shared_get" => Ok(self.cell(args[0]).1),
         "atomic_set" | "shared_set" => {
@@ -1593,9 +1659,172 @@ fn prim(mut self: Ev, name: Str, rt: types.Ty, t: types.Ty, args: List[eval_valu
                 _ => panic("eval: update with a value that is not a closure"),
             }
         },
+        _ if self.tag != "" && (name.starts_with("cap_") || name.starts_with("chan_")) && self.outside(name, args) => self.host(name, args, sp),
         _ => match eval_prims.call(name, rt, args, self.io) {
             Ok(v) => Ok(v),
             Err(m) => Err(self.panic_at(m, sp)),
         },
     }
+}
+
+// ---------- a session, for `limen repl` ----------
+
+// What stops an entry that uses something `limen repl` does not have.
+fn beyond(self: Ev, what: Str) -> Flow {
+    Panicked("the REPL does not have {what}", self.where(self.at))
+}
+
+// Whether a method is not one eval_prims runs: a channel's, or one of a
+// capability the session keeps a Host for.
+fn outside(self: Ev, name: Str, args: List[eval_value.Value]) -> Bool {
+    match args.get(0) {
+        Some(VCap(c)) if self.hosts.contains(c) => true,
+        _ => !eval_prims.here().contains(name),
+    }
+}
+
+fn host(mut self: Ev, name: Str, args: List[eval_value.Value], sp: ast.Span) -> Result[eval_value.Value, Flow] {
+    let h = match args.get(0) {
+        Some(VCap(c)) => self.hosts.get(c),
+        _ => None,
+    }
+    match (h, self.io) {
+        (Some(h), Some(io)) => match catch(|| eval_host.call(h, name, args.skip(1), io.clock)) {
+            Ok(Gives(v)) => Ok(v),
+            Ok(Makes(h)) => Ok(self.new_host(h)),
+            Ok(MakesOk(h)) => Ok(VTag(0, [self.new_host(h)])),
+            Ok(Lacks(what)) => Err(self.beyond(what)),
+            Err(m) => Err(self.panic_at(m, sp)),
+        },
+        _ => Err(self.beyond(if name.starts_with("chan_") { "channels" } else { "`{name.slice(4, name.len())}` here" })),
+    }
+}
+
+fn new_host(mut self: Ev, h: eval_host.Host) -> eval_value.Value {
+    let mut k = self.hosts.len()
+    while self.hosts.contains("#{k}") {
+        k = k + 1
+    }
+    self.hosts["#{k}"] = h
+    VCap("#{k}")
+}
+
+// Programs run one after the other, each on the values the ones before
+// left: closures, `Atomic` and `Shared` values, open connections and all.
+pub struct Session {
+    ev: Ev,
+    count: Int,
+}
+
+// `hosts`: the capabilities `root` has besides the terminal's, the clock
+// and `Rand`, by its fields' names.
+pub fn session(ro: lower.Ro, io: eval_value.Io, hosts: Map[Str, eval_host.Host]) -> Session {
+    let ev = Ev { fns: map(), ro, files: [], io: Some(io), depth: 0, cells: map(), follows: true, counted: false, names: map(), done: map(), left: 0, at: diag.nowhere(), inner: false, tag: "", worlds: map(), hosts, kept: [], deepest: 20000 }
+    Session { ev, count: 0 }
+}
+
+// Run function `name` (its C name) of `prog`: what it gave `keep`, in
+// order, or, when it returned an error, panicked or used what a session
+// does not have, the text that says so. Then the Atomic and Shared values
+// are as they were before. `place` says where a span is.
+pub fn enter(mut self: Session, prog: ir.Program, ro: lower.Ro, files: List[diag.Source], place: fn(ast.Span) -> Str, name: Str, args: List[eval_value.Value]) -> Result[List[eval_value.Value], Str] {
+    let mut fns: Map[Str, ir.Fn] = map()
+    for f in prog.fns {
+        fns[f.fname] = f
+    }
+    self.count = self.count + 1
+    let tag = "@{self.count}:"
+    self.ev.worlds[tag] = World { fns, ro, files, place: Some(place) }
+    self.ev.go_to(tag)
+    self.ev.kept = []
+    self.ev.depth = 0
+    let cells = self.ev.cells
+    let why = match self.ev.call(name, args, []).0 {
+        Ok(VTag(1, [VDyn(_, ms, x)])) => match self.ev.call(ms[0], [x], []).0 {
+            Ok(VText(s)) => "error: " + s,
+            Ok(_) => "error",
+            Err(f) => said(f),
+        },
+        Ok(_) => {
+            return Ok(self.ev.kept)
+        },
+        Err(f) => said(f),
+    }
+    self.ev.cells = cells
+    Err(why)
+}
+
+fn said(f: Flow) -> Str {
+    match f {
+        Panicked(m, w) => "panic: {m}\n  --> {w}",
+        Out(m) => "error: " + m,
+        _ => "error: it ended early",
+    }
+}
+
+// Value `v` of type `t` as it prints inside a list, where a Str is quoted.
+pub fn shown(self: Session, v: eval_value.Value, t: types.Ty) -> Str {
+    self.ev.show(v, t, false)
+}
+
+// Forget what none of `live`, the values the session still has, can reach:
+// earlier programs, and connections, which closes them.
+pub fn settle(mut self: Session, live: List[eval_value.Value]) {
+    let mut worlds: Map[Str, World] = map()
+    let mut hosts: Map[Str, eval_host.Host] = map()
+    for (k, h) in self.ev.hosts.entries() {
+        if !k.starts_with("#") {
+            hosts[k] = h
+        }
+    }
+    let mut cells: Map[Int, Bool] = map()
+    let mut todo = live
+    while !todo.is_empty() {
+        let mut fns: List[Str] = []
+        match todo.pop() ?? VUnit {
+            VList(xs) | VRec(xs) | VTag(_, xs) => {
+                for x in xs {
+                    match x {
+                        VInt(_) | VFloat(_) | VText(_) | VBool(_) => {},
+                        _ => todo.push(x),
+                    }
+                }
+            },
+            VMap(m) => {
+                for (_, x) in m.values() {
+                    todo.push(x)
+                }
+            },
+            VClo(f, xs) => {
+                fns = [f]
+                todo = todo + xs
+            },
+            VDyn(_, fs, x) => {
+                fns = fs
+                todo.push(x)
+            },
+            VCap(c) => match self.ev.hosts.get(c) {
+                Some(h) => {
+                    hosts[c] = h
+                },
+                None => {},
+            },
+            VRef(n) if !cells.contains(n) => {
+                cells[n] = true
+                todo.push(self.ev.cells[n])
+            },
+            _ => {},
+        }
+        for f in fns {
+            let tag = f.slice(0, (f.index_of(":") ?? 0) + 1)
+            match self.ev.worlds.get(tag) {
+                Some(w) => {
+                    worlds[tag] = w
+                },
+                None => {},
+            }
+        }
+    }
+    self.ev.worlds = worlds
+    self.ev.hosts = hosts
 }

@@ -3251,86 +3251,120 @@ pub fn parse_bare(src: Str, file: Int, first_id: Int) -> Result[(ast.File, Int),
 
 // A file before its expressions are numbered (ids.file).
 pub fn parse_unnumbered(src: Str, file: Int, lazy: Bool, bare: Bool = false) -> Result[ast.File, ParseError] {
-    let toks = match lexer.lex(src) {
-        Ok(toks) => toks,
-        Err(e) => {
-            return Err(lex_error(e, file))
-        },
-    }
-    let mut p = Parser { toks, pos: 0, safes: 0, file, depth: 0, src, lazy, bare, bars: false }
+    let mut p = file_parser(src, file, lazy, bare)?
     let mut uses: List[ast.Use] = []
     let mut items: List[ast.Item] = []
     let mut tests = 0
     while !p.at_end() {
-        let (attrs, q) = parse_attrs(p)?
-        p = q
-        if !attrs.is_empty() {
-            let a = attrs[0]
-            if p.at_end() {
-                return Err(p.expected("a declaration after the attribute"))
-            }
-            if p.is_kw("use") {
-                return Err(error("E0126", a.span, "an attribute goes before a declaration, not a `use`"))
-            }
-            if starts_foreign(p) {
-                match attrs.find(|b| b.name != "os" && b.name != "arch") {
-                    Some(b) => {
-                        return Err(error("E0126", b.span, "an attribute goes before a declaration inside the foreign block, not the block").note("only `@os` and `@arch` go on the block, for every declaration in it"))
-                    },
-                    None => {},
-                }
-            } else if p.is_word("foreign") {
-                return Err(error("E0126", a.span, "an attribute goes before a declaration inside the foreign block, not the block"))
-            }
-        }
-        if p.is_kw("use") {
-            let (m, next) = p.skip().expect_ident()?
-            p = next
-            // `use util/strings`: a module in a subdirectory of the package
-            let mut path = m.text
-            let mut span = m.span
-            while p.is_sym("/") && !p.nl() && (match p.next_kind() {
-                Ident(_) => true,
-                _ => false,
-            }) {
-                let (part, after) = p.skip().expect_ident()?
-                (path, span, p) = (path + "/" + part.text, ast.merge(span, part.span), after)
-            }
-            let mut alias: Option[Str] = None
-            if p.is_word("as") && !p.nl() {
-                let (a, after) = p.skip().expect_ident()?
-                (alias, p) = (Some(a.text), after)
-            }
-            uses.push(ast.Use { path, alias, span })
-        } else if p.is_kw("pub") {
-            let q = p.skip()
-            if !starts_public_item(q) {
-                return Err(q.expected("`fn`, `struct`, `enum`, `interface` or `type` after `pub`"))
-            }
-            let (item, next) = parse_item(q, tests + 1)?
-            items.push(attach(p, attrs, set_public(item))?)
-            p = next
-        } else if starts_foreign(p) {
-            let (declared, next) = parse_foreign(p)?
-            let declared = match plat_of(p, attrs)? {
-                None => declared,
-                Some(block) => {
-                    let mut out: List[ast.Item] = []
-                    for i in declared {
-                        out.push(within_block(i, block)?)
-                    }
-                    out
-                },
-            }
-            (items, p) = (items + declared, next)
-        } else {
-            let (item, next) = parse_item(p, tests + 1)?
-            if is_test(item) {
-                tests = tests + 1
-            }
-            items.push(attach(p, attrs, item)?)
-            p = next
-        }
+        p = parse_top(p, mut uses, mut items, mut tests)?
     }
     Ok(ast.File { uses, items })
+}
+
+// One `use`, item or foreign block of a file, its attributes with it: the
+// bytes it takes, and what it declares.
+pub struct Piece {
+    pub lo: Int,
+    pub hi: Int,
+    pub uses: List[ast.Use],
+    pub items: List[ast.Item],
+}
+
+// A file's text taken apart, for `limen repl`, where a new declaration
+// takes the place of the one before it with the same name.
+pub fn pieces(src: Str) -> Result[List[Piece], ParseError] {
+    let mut p = file_parser(src, 0, false, false)?
+    let mut out: List[Piece] = []
+    let mut tests = 0
+    while !p.at_end() {
+        let mut uses: List[ast.Use] = []
+        let mut items: List[ast.Item] = []
+        let lo = p.span().lo
+        p = parse_top(p, mut uses, mut items, mut tests)?
+        out.push(Piece { lo, hi: p.toks[p.pos - 1].hi, uses, items })
+    }
+    Ok(out)
+}
+
+fn file_parser(src: Str, file: Int, lazy: Bool, bare: Bool) -> Result[Parser, ParseError] {
+    match lexer.lex(src) {
+        Ok(toks) => Ok(Parser { toks, pos: 0, safes: 0, file, depth: 0, src, lazy, bare, bars: false }),
+        Err(e) => Err(lex_error(e, file)),
+    }
+}
+
+// The next `use`, item or foreign block of a file, added to those before
+// it, and what comes after; `tests` counts the tests.
+fn parse_top(p: Parser, mut uses: List[ast.Use], mut items: List[ast.Item], mut tests: Int) -> Result[Parser, ParseError] {
+    let mut p = p
+    let (attrs, q) = parse_attrs(p)?
+    p = q
+    if !attrs.is_empty() {
+        let a = attrs[0]
+        if p.at_end() {
+            return Err(p.expected("a declaration after the attribute"))
+        }
+        if p.is_kw("use") {
+            return Err(error("E0126", a.span, "an attribute goes before a declaration, not a `use`"))
+        }
+        if starts_foreign(p) {
+            match attrs.find(|b| b.name != "os" && b.name != "arch") {
+                Some(b) => {
+                    return Err(error("E0126", b.span, "an attribute goes before a declaration inside the foreign block, not the block").note("only `@os` and `@arch` go on the block, for every declaration in it"))
+                },
+                None => {},
+            }
+        } else if p.is_word("foreign") {
+            return Err(error("E0126", a.span, "an attribute goes before a declaration inside the foreign block, not the block"))
+        }
+    }
+    if p.is_kw("use") {
+        let (m, next) = p.skip().expect_ident()?
+        p = next
+        // `use util/strings`: a module in a subdirectory of the package
+        let mut path = m.text
+        let mut span = m.span
+        while p.is_sym("/") && !p.nl() && (match p.next_kind() {
+            Ident(_) => true,
+            _ => false,
+        }) {
+            let (part, after) = p.skip().expect_ident()?
+            (path, span, p) = (path + "/" + part.text, ast.merge(span, part.span), after)
+        }
+        let mut alias: Option[Str] = None
+        if p.is_word("as") && !p.nl() {
+            let (a, after) = p.skip().expect_ident()?
+            (alias, p) = (Some(a.text), after)
+        }
+        uses.push(ast.Use { path, alias, span })
+    } else if p.is_kw("pub") {
+        let q = p.skip()
+        if !starts_public_item(q) {
+            return Err(q.expected("`fn`, `struct`, `enum`, `interface` or `type` after `pub`"))
+        }
+        let (item, next) = parse_item(q, tests + 1)?
+        items.push(attach(p, attrs, set_public(item))?)
+        p = next
+    } else if starts_foreign(p) {
+        let (declared, next) = parse_foreign(p)?
+        let declared = match plat_of(p, attrs)? {
+            None => declared,
+            Some(block) => {
+                let mut out: List[ast.Item] = []
+                for i in declared {
+                    out.push(within_block(i, block)?)
+                }
+                out
+            },
+        }
+        (items, p) = (items + declared, next)
+    } else {
+        let (item, next) = parse_item(p, tests + 1)?
+        if is_test(item) {
+            tests = tests + 1
+        }
+        items.push(attach(p, attrs, item)?)
+        p = next
+    }
+    Ok(p)
 }
