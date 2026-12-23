@@ -63,8 +63,14 @@ pub enum Node[M] {
     Row(List[Node[M]]),
     // scrolls what does not fit
     Scroll(Node[M]),
+    // nodes that belong together, under a title or "" for none: a line each on
+    // a ground of their own, with a thin line between one and the next
+    Group(Str, List[Node[M]]),
     Label(Str),
     Heading(Str),
+    // text that matters less, small and faint: a count, a status, an
+    // explanation under what it explains
+    Note(Str),
     // text to read, in a fixed-width font, that keeps its end in sight
     Text(Str),
     Button(Str, M),
@@ -80,6 +86,9 @@ pub enum Node[M] {
     Progress(Float),
     // lines to pick from, any number: only those in sight have widgets
     Rows(List[Str], Option[Int], fn(Int) -> M),
+    // the same with lines like a sidebar's: an icon, a title and a small text
+    // at the end, or two lines
+    Listed(List[Place], Option[Int], fn(Int) -> M),
     // takes the space its column or row has left
     Grow(Node[M]),
     // shown, but not for use now
@@ -326,7 +335,7 @@ pub enum Tool[M] {
     ..
 }
 
-// A line of a sidebar.
+// A line of a sidebar, or of Listed.
 pub enum Place {
     // its icon and title
     Place(Icon, Str),
@@ -359,6 +368,13 @@ fn title_of(p: Place) -> Str {
         Under(_, at) => title_of(at),
         _ => line(p).1,
     }
+}
+
+// A line of Listed as the backends know it: its three texts with a unit
+// separator between, and a line of Rows is its text alone.
+fn joined(p: Place) -> Str {
+    let (icon, title, note) = line(p)
+    "{icon}\u{1f}{title}\u{1f}{note}"
 }
 
 // The small pictures there are: each platform's own, in the colour of the
@@ -549,7 +565,9 @@ fn kind[M](n: Node[M]) -> Str {
         Column(_) => "c",
         Row(_) => "r",
         Scroll(_) => "s",
+        Group(_, _) => "g",
         Label(_) => "l",
+        Note(_) => "n",
         Heading(_) => "h",
         Text(_) => "t",
         Button(_, _) | DefaultButton(_, _) => "b",
@@ -557,7 +575,7 @@ fn kind[M](n: Node[M]) -> Str {
         Check(_, _, _) => "k",
         Choice(_, _, _) => "o",
         Progress(_) => "p",
-        Rows(_, _, _) => "w",
+        Rows(_, _, _) | Listed(_, _, _) => "w",
         Image(_, _) => "i",
         IconButton(_, _, _) => "a",
         Drawing(_, _) | Clickable(_, _, _) => "d",
@@ -579,13 +597,14 @@ fn face[M](n: Node[M]) -> Face {
     let own = plain(kind(n))
     match n {
         Column(_) | Row(_) | Scroll(_) => own,
-        Label(s) | Heading(s) | Text(s) | Button(s, _) => { own with text: s },
+        Label(s) | Note(s) | Heading(s) | Group(s, _) | Text(s) | Button(s, _) => { own with text: s },
         DefaultButton(s, _) => { own with text: s, value: 1 },
         Field(s, hint, _) => { own with text: s, hint: hint },
         Check(s, on, _) => { own with text: s, value: if on { 1 } else { 0 } },
         Choice(items, i, _) => { own with items: items, value: i },
         Progress(x) => { own with value: thousandths(x) },
         Rows(items, i, _) => { own with items: items, value: i ?? -1 },
+        Listed(ps, i, _) => { own with items: ps.map(|p| joined(p)), value: i ?? -1 },
         Grow(x) => { face(x) with grow: true },
         Disabled(x) => { face(x) with off: true },
         Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) => face(x),
@@ -712,7 +731,7 @@ fn thousandths(x: Float) -> Int {
 
 fn children[M](n: Node[M]) -> List[Node[M]] {
     match n {
-        Column(xs) | Row(xs) => xs,
+        Column(xs) | Row(xs) | Group(_, xs) => xs,
         Scroll(x) => [x],
         Grow(x) | Disabled(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) => children(x),
         _ => [],
@@ -1115,6 +1134,7 @@ fn said[M](panes: List[Pane[M]], id: Int, seq: Int, value: Int, text: Str, lates
         Check(_, _, f) => Some(f(value != 0)),
         Choice(_, _, f) => Some(f(value)),
         Rows(items, _, f) if value >= 0 && value < items.len() => Some(f(value)),
+        Listed(ps, _, f) if value >= 0 && value < ps.len() => Some(f(value)),
         _ => None,
     }
 }
@@ -1839,6 +1859,7 @@ pub fn close_window[S, M](mut self: Trial[S, M], title: Str) -> Bool {
 pub fn choose[S, M](mut self: Trial[S, M], text: Str) -> Bool {
     self.act(|n| match n {
         Choice(items, _, f) | Rows(items, _, f) => list.index_of(items, text).map(|i| f(i)),
+        Listed(ps, _, f) => list.index_of(ps.map(|p| title_of(p)), text).map(|i| f(i)),
         _ => None,
     }) || self.first(|n| {
         let at = titles(n)
@@ -1864,6 +1885,6 @@ pub fn shows[S, M](self: Trial[S, M], text: Str) -> Bool {
     let v = self.view
     everything(v(self.state)).any(|x| {
         let f = face(x.0)
-        f.edit.map(|e| e.text) == Some(text) || f.text == text && f.kind != "c" && f.kind != "r" && f.kind != "s" || f.items.contains(text)
+        f.edit.map(|e| e.text) == Some(text) || f.text == text && f.kind != "c" && f.kind != "r" && f.kind != "s" || f.items.any(|s| s == text || s.contains("\u{1f}") && s.split("\u{1f}").skip(1).any(|part| part.trim() == text))
     })
 }
