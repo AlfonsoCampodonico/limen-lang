@@ -99,7 +99,9 @@ int main(int argc, char **argv) {
     GVariantIter *it;
     if (!(r = ask("org.a11y.atspi.Registry", "/org/a11y/atspi/accessible/root", FACE, "GetChildren", NULL))) return 1;
     g_variant_get(r, "(a(so))", &it);
-    if (!g_variant_iter_next(it, "(&s&o)", &n, &p)) g_usleep(100000);
+    /* the desktop's settings service, where there is one, is on the bus too */
+    while (g_variant_iter_next(it, "(&s&o)", &n, &p) && strncmp(name_of(n, p), "xdg-desktop-portal", 18) == 0) n = NULL;
+    if (!n) g_usleep(100000);
   }
   if (!n) { fprintf(stderr, "no program to read\n"); return 1; }
   if (argc != 3) { walk(n, p, 0, NULL); return 0; }

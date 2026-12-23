@@ -983,11 +983,10 @@ frames can hang or crash the program, and the debug backend does better.
   - TLS on both: OpenSSL built for each target, or the platform's own
     (Security.framework on iOS).
 - Desktop windows: the std `ui` module (AppKit on macOS, GTK 4 on Linux
-  under Wayland) is in, experimental, with menus, toolbars, sidebars, images, several windows, file
-  dialogs that grant the file picked and screen readers. Next for it:
-  drawing, the clipboard, the desktop's dark style and fonts on Linux
-  (through a helper outside the sandbox, as for screen readers), and a
-  release out of its experimental state.
+  under Wayland) is in, experimental, with menus, toolbars, sidebars,
+  images, drawings, several windows, file dialogs that grant the file
+  picked, the clipboard behind a grant, screen readers and the desktop's
+  own style. Next for it: a release out of its experimental state.
 - A native UI for phones written in Limen, after Limen runs there: calling
   Objective-C and Swift (UIKit) and Java and Kotlin (JNI) without
   hand-written C, UI events through `Kept` callbacks, and capabilities
