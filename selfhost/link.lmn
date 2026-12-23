@@ -34,42 +34,42 @@ pub fn interpreter(arm: Bool) -> Str {
 
 // ---------- reading and writing numbers ----------
 
-fn r16(b: Bytes, at: Int) -> Int {
+pub fn r16(b: Bytes, at: Int) -> Int {
     b.u16_le(at).to_int()
 }
 
-fn r32(b: Bytes, at: Int) -> Int {
+pub fn r32(b: Bytes, at: Int) -> Int {
     b.u32_le(at).to_int()
 }
 
-fn r64(b: Bytes, at: Int) -> Int {
+pub fn r64(b: Bytes, at: Int) -> Int {
     b.i64_le(at)
 }
 
-fn w32(mut b: Bytes, at: Int, x: Int) {
+pub fn w32(mut b: Bytes, at: Int, x: Int) {
     b.put_u32_le(at, (x & 4294967295).to_uint32())
 }
 
-fn w64(mut b: Bytes, at: Int, x: Int) {
+pub fn w64(mut b: Bytes, at: Int, x: Int) {
     b.put_i64_le(at, x)
 }
 
-fn a16(mut b: Bytes, x: Int) {
+pub fn a16(mut b: Bytes, x: Int) {
     b.push(x & 255)
     b.push((x >> 8) & 255)
 }
 
-fn a32(mut b: Bytes, x: Int) {
+pub fn a32(mut b: Bytes, x: Int) {
     a16(mut b, x)
     a16(mut b, x >> 16)
 }
 
-fn a64(mut b: Bytes, x: Int) {
+pub fn a64(mut b: Bytes, x: Int) {
     a32(mut b, x)
     a32(mut b, x >> 32)
 }
 
-fn up(x: Int, to: Int) -> Int {
+pub fn up(x: Int, to: Int) -> Int {
     if to <= 1 { x } else { (x + to - 1) / to * to }
 }
 
@@ -81,7 +81,7 @@ fn where_is[T](xs: List[T], x: T) -> Option[Int] {
 }
 
 // The text that starts at `at` and ends with a zero byte.
-fn text_at(b: Bytes, at: Int) -> Str {
+pub fn text_at(b: Bytes, at: Int) -> Str {
     let mut end = at
     while b[end] != 0 {
         end = end + 1
@@ -580,7 +580,7 @@ struct Fix {
     add: Int,
 }
 
-fn fits(x: Int, bits: Int) -> Bool {
+pub fn fits(x: Int, bits: Int) -> Bool {
     x >= -(1 << (bits - 1)) && x < 1 << (bits - 1)
 }
 
@@ -880,7 +880,7 @@ fn old_hash(s: Str) -> Int {
 }
 
 // The first error of `rs`, or what they hold.
-fn all_ok[T](rs: List[Result[T, Str]]) -> Result[List[T], Str] {
+pub fn all_ok[T](rs: List[Result[T, Str]]) -> Result[List[T], Str] {
     let mut out: List[T] = []
     for r in rs {
         out.push(r?)
@@ -907,7 +907,7 @@ fn head(name: Str, kind: Int, flags: Int, addr: Int, off: Int, size: Int, align:
     Head { name, kind, flags, addr, off, size, link: "", info: 0, align, entry: 0 }
 }
 
-fn zeros(mut b: Bytes, to: Int) {
+pub fn zeros(mut b: Bytes, to: Int) {
     b.reserve(to)
     while b.len() + 8 <= to {
         b.push_all(eight())
