@@ -560,7 +560,10 @@ fn points(at: List[(Float, Float)]) -> Str {
 
 // Nothing is drawn at a place that is no number, or out of all reach.
 fn number(x: Float) -> Str {
-    if x > -1000000.0 && x < 1000000.0 { "{x} " } else { "0 " }
+    if !(x > -1000000.0 && x < 1000000.0) { return "0 " }
+    // most are whole, and those are much quicker to write
+    let n = x.to_int()
+    if n.to_float() == x { "{n} " } else { "{x} " }
 }
 
 fn coloured(ink: Ink, much: Float) -> Str {
@@ -880,11 +883,11 @@ fn draw[M](panes: List[Pane[M]], n: Node[M], mut o: Out) -> List[Pane[M]] {
 }
 
 fn pane[M](was: Option[Pane[M]], id: Int, key: Str, title: Str, n: Node[M], mut o: Out) -> Pane[M] {
-    let fields = menus(n).flat_map(|c| c.fields)
+    let fields = sent(menus(n))
     if fields != (was.map(|p| p.menus) ?? []) {
         op(mut o, ["M", "{id}"] + fields)
     }
-    let bar = tools(n).flat_map(|c| c.fields)
+    let bar = sent(tools(n))
     if bar != (was.map(|p| p.tools) ?? []) {
         op(mut o, ["B", "{id}"] + bar)
     }
@@ -1011,17 +1014,30 @@ fn same[M](s: Shown[M], id: Int, n: Node[M]) -> List[Node[M]] {
 // a place for it, and "-" a line.
 struct Choosable[M] {
     // kind, text, keys, and "u" when it can be used and "t" when ticked
-    fields: List[Str],
+    fields: (Str, Str, Str, Str),
     msg: Option[M],
+}
+
+// The lines as they go to the window: all their fields in one list.
+fn sent[M](lines: List[Choosable[M]]) -> List[Str] {
+    let mut out = []
+    for c in lines {
+        let (kind, text, keys, how) = c.fields
+        out.push(kind)
+        out.push(text)
+        out.push(keys)
+        out.push(how)
+    }
+    out
 }
 
 fn listed[M](m: Menu[M], mut out: List[Choosable[M]]) {
     let Menu(title, entries) = m
-    out.push(Choosable { fields: ["<", title, "", "u"], msg: None })
+    out.push(Choosable { fields: ("<", title, "", "u"), msg: None })
     for e in entries {
         entry(e, true, mut out)
     }
-    out.push(Choosable { fields: [">", "", "", ""], msg: None })
+    out.push(Choosable { fields: (">", "", "", ""), msg: None })
 }
 
 // Into the one list: a program may have hundreds of lines, and each change
@@ -1029,10 +1045,10 @@ fn listed[M](m: Menu[M], mut out: List[Choosable[M]]) {
 fn entry[M](e: Entry[M], on: Bool, mut out: List[Choosable[M]]) {
     let can = if on { "u" } else { "" }
     match e {
-        Item(text, keys, m) => out.push(Choosable { fields: ["i", text, keys, can], msg: if on { Some(m) } else { None } }),
-        Tick(text, keys, ticked, m) => out.push(Choosable { fields: ["k", text, keys, if ticked { can + "t" } else { can }], msg: if on { Some(m) } else { None } }),
+        Item(text, keys, m) => out.push(Choosable { fields: ("i", text, keys, can), msg: if on { Some(m) } else { None } }),
+        Tick(text, keys, ticked, m) => out.push(Choosable { fields: ("k", text, keys, if ticked { can + "t" } else { can }), msg: if on { Some(m) } else { None } }),
         Off(x) => entry(x, false, mut out),
-        Line => out.push(Choosable { fields: ["-", "", "", ""], msg: None }),
+        Line => out.push(Choosable { fields: ("-", "", "", ""), msg: None }),
         Submenu(m) => listed(m, mut out),
     }
 }
@@ -1059,10 +1075,10 @@ fn answer[M](panes: List[Pane[M]], mut o: Out) {
     }
     o.heard = map()
     if let Some(id) = o.asked {
-        let fields = panes.flat_map(|p| match find(p.shown, id) {
+        let fields = sent(panes.flat_map(|p| match find(p.shown, id) {
             Some(n) => aside(n),
             None => [],
-        }).flat_map(|c| c.fields)
+        }))
         if !fields.is_empty() {
             op(mut o, ["U", "{id}"] + fields)
         }
@@ -1091,9 +1107,9 @@ fn menus[M](n: Node[M]) -> List[Choosable[M]] {
 fn tools[M](n: Node[M]) -> List[Choosable[M]] {
     match n {
         Toolbar(ts, _) => ts.map(|t| match t {
-            Action(i, s, m) => Choosable { fields: ["a", drawn(i), s, "u"], msg: Some(m) },
-            NoAction(i, s) => Choosable { fields: ["a", drawn(i), s, ""], msg: None },
-            Space => Choosable { fields: ["-", "", "", ""], msg: None },
+            Action(i, s, m) => Choosable { fields: ("a", drawn(i), s, "u"), msg: Some(m) },
+            NoAction(i, s) => Choosable { fields: ("a", drawn(i), s, ""), msg: None },
+            Space => Choosable { fields: ("-", "", "", ""), msg: None },
         }),
         Menus(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) => tools(x),
         _ => [],
@@ -1103,7 +1119,7 @@ fn tools[M](n: Node[M]) -> List[Choosable[M]] {
 // The message of the toolbar's button that was number `i` and says `text`.
 fn used[M](n: Node[M], i: Int, text: Str) -> Option[M] {
     let c = tools(n).get(i)?
-    if c.fields[2] == text { c.msg } else { None }
+    if c.fields.2 == text { c.msg } else { None }
 }
 
 // The sidebar's fields: the place it is at, then each place's icon, title
@@ -1141,7 +1157,7 @@ fn gone[M](n: Node[M], i: Int, title: Str) -> Option[M] {
 // does and can be used.
 fn chosen[M](lines: List[Choosable[M]], i: Int, text: Str) -> Option[M] {
     let c = lines.get(i)?
-    if c.fields[1] == text { c.msg } else { None }
+    if c.fields.1 == text { c.msg } else { None }
 }
 
 // ---------- the window ----------
@@ -1446,7 +1462,7 @@ pub fn click[S, M](mut self: Trial[S, M], text: Str) -> Bool {
         Button(s, m) | DefaultButton(s, m) | IconButton(_, s, m) if s == text => Some(m),
         Check(s, on, f) if s == text => Some(f(!on)),
         _ => None,
-    }) || self.first(|n| tools(n).filter(|c| c.fields[2] == text).flat_map(|c| match c.msg {
+    }) || self.first(|n| tools(n).filter(|c| c.fields.2 == text).flat_map(|c| match c.msg {
         Some(m) => [m],
         None => [],
     }).get(0))
@@ -1502,7 +1518,7 @@ pub fn menu[S, M](mut self: Trial[S, M], text: Str) -> Bool {
     let own = everything(v(self.state)).flat_map(|x| if x.1 { aside(x.0) } else { [] })
     for c in menus(x) + ws.flat_map(|w| menus(w.content)) + own {
         match c.msg {
-            Some(m) if c.fields[1] == text => {
+            Some(m) if c.fields.1 == text => {
                 self.tell(m)
                 return true
             },
