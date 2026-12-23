@@ -14,22 +14,7 @@
       ]
     },
     {
-      "name": "a development build starts the C compiler to link on macOS, and for nothing else",
-      "only": "darwin",
-      "run": [
-        "sh",
-        "-c",
-        "unset CC; : > asked; rm -rf own-cache; PATH=@CASE@/bin:$PATH limen build --dev main.lmn -o p1 && ./p1; echo $?; PATH=@CASE@/bin:$PATH limen build --dev fails.lmn -o p1 && ./p1 2>&1; echo $?; cat asked"
-      ],
-      "env": {
-        "LIMEN_CACHE": "@CASE@/own-cache"
-      },
-      "exit": 0,
-      "stdout": "ends with 7\n7\nerror: asked to\n1\nlink\nlink\n"
-    },
-    {
-      "name": "a development build needs no C compiler on Linux",
-      "only": "linux",
+      "name": "a development build needs no C compiler",
       "run": [
         "sh",
         "-c",
@@ -43,7 +28,6 @@
     },
     {
       "name": "nor does a quick one",
-      "only": "linux",
       "run": [
         "sh",
         "-c",
@@ -57,7 +41,6 @@
     },
     {
       "name": "nor does a program that uses SQLite, OpenSSL and what the compiler once left to C",
-      "only": "linux",
       "run": [
         "sh",
         "-c",
@@ -71,7 +54,6 @@
     },
     {
       "name": "nor do limen run and limen test",
-      "only": "linux",
       "run": [
         "sh",
         "-c",
@@ -86,7 +68,6 @@
     },
     {
       "name": "a program with vectors says that it needs one, and limen run interprets it",
-      "only": "linux",
       "run": [
         "sh",
         "-c",
@@ -100,7 +81,6 @@
     },
     {
       "name": "LIMEN_LINK=cc has it link",
-      "only": "linux",
       "run": [
         "sh",
         "-c",
@@ -131,7 +111,7 @@
       "run": [
         "sh",
         "-c",
-        "unset CC; : > asked; rm -rf own-cache; PATH=@CASE@/bin:$PATH limen test tests.lmn | sed 's/(.*ms)//; s/ *$//'"
+        "unset CC; : > asked; rm -rf own-cache; PATH=@CASE@/bin:$PATH limen test tests.lmn | sed 's/([0-9.]*m*s)//; s/ *$//'"
       ],
       "env": {
         "LIMEN_CACHE": "@CASE@/own-cache"

@@ -75,6 +75,7 @@ fn own() -> List[(Str, Bytes)] {
         ("lowered.lmn", embed_bytes("lowered.lmn")),
         ("lsp.lmn", embed_bytes("lsp.lmn")),
         ("macho.lmn", embed_bytes("macho.lmn")),
+        ("maclink.lmn", embed_bytes("maclink.lmn")),
         ("mc.lmn", embed_bytes("mc.lmn")),
         ("mcbuild.lmn", embed_bytes("mcbuild.lmn")),
         ("mclayout.lmn", embed_bytes("mclayout.lmn")),

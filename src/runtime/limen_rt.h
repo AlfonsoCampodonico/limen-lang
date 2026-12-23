@@ -2179,6 +2179,26 @@ W_RT void w_shared_change(void *out, WShared *s, WClo *fn, const WElem *e, void 
 W_RT WFiber *w_cb_fiber(const char *where);
 __attribute__((noreturn)) W_RT void w_cb_fatal(WCatch *c, const char *where);
 W_RT WStr *w_ffi_copy(int64_t p, int64_t n, const char *where);
+/* A C function as the own backend describes it (see w_ffi_call): what each
+   parameter is, how it goes, and where in Limen's result what C gives back
+   belongs. A kind's low bits are its size in C. */
+#define W_FFI_F32 0x24
+#define W_FFI_F64 0x28
+#define W_FFI_BOOL 0x34
+#define W_FFI_STR 0x48
+#define W_FFI_BYTES 0x58
+#define W_FFI_HANDLE 0x68
+#define W_FFI_STRUCT 0x70
+enum { W_FFI_IN, W_FFI_OUT, W_FFI_PLACE, W_FFI_CALLBACK, W_FFI_KEPT };
+typedef struct { int64_t kind, off; } WFfiField;
+/* p: a struct's `n` fields, a callback's function, or a kept one's W_KEPT */
+typedef struct { int64_t kind, how, off, n; const void *p; } WFfiArg;
+/* fixed: how many parameters come before `...`, or -1 */
+typedef struct { void *fn; const char *lib; int64_t blocking, lends, fixed, n; WFfiArg ret; WFfiArg args[]; } WFfi;
+/* A callback: its Limen function, or the slot of a kept one (else -1). */
+typedef struct { void *fn; const char *where; int64_t slot, foreign, ret, n; WFfiField params[]; } WFfiBack;
+W_RT void w_ffi_call(void *out, const WFfi *d, WCap *cap, const char *where, void *a0, void *a1, void *a2, void *a3, void *a4, void *a5, void *a6, void *a7, void *a8, void *a9, void *a10, void *a11, void *a12, void *a13, void *a14, void *a15);
+W_RT uint64_t w_ffi_called(const WFfiBack *b, const uint64_t *g, const double *f, const char *stack);
 /* The handle table for trusted standard library modules (Ffi.runtime_fns):
    a Limen value holds a random id, never the C pointer, so it cannot be
    forged, and a pointer is handed back for freeing only once no use of it is
