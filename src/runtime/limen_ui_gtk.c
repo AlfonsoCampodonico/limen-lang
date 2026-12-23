@@ -14,7 +14,8 @@
    Enter in a field, value the window's number, and -4 a line of the menus:
    change is the window's number, value the line's, and its text. -5 is the
    same for the toolbar, and -6 for the sidebar, and -7, with the canvas's
-   number, for its own menu. A canvas says more (limen_ui_board.h).
+   number, for its own menu, and -8 the text in the field over the sidebar,
+   change being the window's number. A canvas says more (limen_ui_board.h).
 
    A batch is operations one after the other, each a count of fields, then
    each field's length and bytes: "3:1:N1:74:text". Widgets have numbers the
@@ -44,7 +45,9 @@
                              icon theme's, or a sign after "="; state has "u"
                              when it can be used
      S win at (icon text count)...
-                             its sidebar, whole, and the place it is at
+                             its sidebar, whole, and the place it is at; a
+                             place without an icon has its last text under it
+     Q win (text hint)       the field over the sidebar, or none
      W win title             a window beside the first, or its new title
      X win                   and its end
      C win id                a window's content
@@ -89,7 +92,7 @@ static gboolean ui_failed, ui_applying;
 /* a window: the bar, when there are menus, is over the middle in the page;
    there the sidebar, when there is one, is beside the content in its hold;
    and the window holds the menus' lines */
-typedef struct { int id; GtkWidget *window, *head, *page, *bar, *middle, *side, *hold; GtkEventController *keys; GActionGroup *acts; } Win;
+typedef struct { int id; GtkWidget *window, *head, *page, *bar, *middle, *side, *search, *hold; GtkEventController *keys; GActionGroup *acts; } Win;
 static GtkWidget *ui_window;   /* the first, number 0 */
 static GHashTable *ui_all, *ui_wins;
 static GMainLoop *ui_loop;
@@ -1112,10 +1115,18 @@ static void on_place(GtkListBox *l, GtkListBoxRow *row, gpointer d) {
   Win *w = d;
   if (row && !ui_applying) ui_event(-6, w->id, gtk_list_box_row_get_index(row), g_object_get_data(G_OBJECT(row), "limen-title"));
 }
+static void on_search(GtkEditable *e, gpointer w) { if (!ui_applying) ui_event(-8, ((Win *)w)->id, 0, gtk_editable_get_text(e)); }
+static void ui_search(Win *w, char **f, int n) {
+  if (!w->search) return;
+  gtk_widget_set_visible(w->search, n > 1);
+  if (n < 2) return;
+  if (strcmp(gtk_editable_get_text(GTK_EDITABLE(w->search)), f[0])) gtk_editable_set_text(GTK_EDITABLE(w->search), f[0]);
+  gtk_search_entry_set_placeholder_text(GTK_SEARCH_ENTRY(w->search), f[1]);
+}
 static void ui_side(Win *w, int at, char **f, int n) {
-  if (!n) {
+  if (n < 0) {
     if (w->side) while (gtk_widget_get_first_child(w->middle) != w->hold) gtk_box_remove(GTK_BOX(w->middle), gtk_widget_get_first_child(w->middle));
-    w->side = NULL;
+    w->side = w->search = NULL;
     return;
   }
   if (!w->side) {
@@ -1128,7 +1139,17 @@ static void ui_side(Win *w, int at, char **f, int n) {
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(s), w->side);
     gtk_widget_set_size_request(s, 180, -1);
     gtk_box_prepend(GTK_BOX(w->middle), gtk_separator_new(GTK_ORIENTATION_VERTICAL));
-    gtk_box_prepend(GTK_BOX(w->middle), s);
+    GtkWidget *b = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    w->search = gtk_search_entry_new();
+    gtk_widget_set_margin_start(w->search, 6);
+    gtk_widget_set_margin_end(w->search, 6);
+    gtk_widget_set_margin_top(w->search, 6);
+    gtk_widget_set_visible(w->search, FALSE);
+    g_signal_connect(w->search, "changed", G_CALLBACK(on_search), w);
+    gtk_box_append(GTK_BOX(b), w->search);
+    gtk_widget_set_vexpand(s, TRUE);
+    gtk_box_append(GTK_BOX(b), s);
+    gtk_box_prepend(GTK_BOX(w->middle), b);
   }
   for (int i = 0; i < n; i++) {
     GtkListBoxRow *row = gtk_list_box_get_row_at_index(GTK_LIST_BOX(w->side), i);
@@ -1145,7 +1166,14 @@ static void ui_side(Win *w, int at, char **f, int n) {
       row = gtk_list_box_get_row_at_index(GTK_LIST_BOX(w->side), i);
     }
     GtkWidget *image = gtk_widget_get_first_child(gtk_list_box_row_get_child(row)), *title = gtk_widget_get_next_sibling(image);
-    gtk_image_set_from_icon_name(GTK_IMAGE(image), strchr(f[i * 3], '=') ? "accessories-calculator-symbolic" : ui_icon(f[i * 3]));
+    /* without an icon, the last text is under the title */
+    gboolean under = !*f[i * 3];
+    gtk_widget_set_visible(image, !under);
+    gtk_orientable_set_orientation(GTK_ORIENTABLE(gtk_widget_get_parent(image)), under ? GTK_ORIENTATION_VERTICAL : GTK_ORIENTATION_HORIZONTAL);
+    gtk_box_set_spacing(GTK_BOX(gtk_widget_get_parent(image)), under ? 2 : 10);
+    gtk_label_set_xalign(GTK_LABEL(gtk_widget_get_next_sibling(title)), 0);
+    gtk_label_set_ellipsize(GTK_LABEL(gtk_widget_get_next_sibling(title)), under ? PANGO_ELLIPSIZE_END : PANGO_ELLIPSIZE_NONE);
+    if (!under) gtk_image_set_from_icon_name(GTK_IMAGE(image), strchr(f[i * 3], '=') ? "accessories-calculator-symbolic" : ui_icon(f[i * 3]));
     gtk_label_set_text(GTK_LABEL(title), f[i * 3 + 1]);
     gtk_label_set_text(GTK_LABEL(gtk_widget_get_next_sibling(title)), f[i * 3 + 2]);
     gtk_accessible_update_property(GTK_ACCESSIBLE(row), GTK_ACCESSIBLE_PROPERTY_LABEL, f[i * 3 + 1], -1);
@@ -1192,12 +1220,15 @@ static void ui_show(Win *w, Ui *u) {
     ui_forget(old);
     gtk_box_remove(GTK_BOX(w->hold), old);
   }
+  /* a canvas alone fills the window to its edges, and wants a large one */
+  int room = u->kind == 'v' ? 0 : 12;
+  if (!room && !gtk_widget_get_visible(w->window)) gtk_window_set_default_size(GTK_WINDOW(w->window), 1100, 700);
   gtk_widget_set_vexpand(u->outer, TRUE);
   gtk_box_append(GTK_BOX(w->hold), u->outer);
-  gtk_widget_set_margin_top(u->outer, 12);
-  gtk_widget_set_margin_bottom(u->outer, 12);
-  gtk_widget_set_margin_start(u->outer, 12);
-  gtk_widget_set_margin_end(u->outer, 12);
+  gtk_widget_set_margin_top(u->outer, room);
+  gtk_widget_set_margin_bottom(u->outer, room);
+  gtk_widget_set_margin_start(u->outer, room);
+  gtk_widget_set_margin_end(u->outer, room);
   if (!gtk_widget_get_visible(w->window)) gtk_window_present(GTK_WINDOW(w->window));
 }
 /* the button Enter presses in each, once it is there */
@@ -1223,14 +1254,15 @@ static void ui_defaults(void) {
 /* raw is the third field, as it came */
 static void ui_do(char **f, int n, const char *raw, size_t len) {
   if (f[0][0] == 'N') { ui_new(atoi(f[1]), f[2][0]); return; }
-  if (strchr("WXMCBS", f[0][0])) {   /* a window's */
+  if (strchr("WXMCBSQ", f[0][0])) {   /* a window's */
     Win *w = ui_win(atoi(f[1]));
     if (f[0][0] == 'W') { if (w) gtk_window_set_title(GTK_WINDOW(w->window), f[2]); else ui_win_new(atoi(f[1]), f[2], 480, 360); }
     else if (!w) return;
     else if (f[0][0] == 'X') g_hash_table_remove(ui_wins, GINT_TO_POINTER(w->id));
     else if (f[0][0] == 'M') ui_menus(w, f + 2, (n - 2) / 4);
     else if (f[0][0] == 'B') ui_tools(w, f + 2, (n - 2) / 4);
-    else if (f[0][0] == 'S') ui_side(w, n > 2 ? atoi(f[2]) : -1, f + 3, n > 2 ? (n - 3) / 3 : 0);
+    else if (f[0][0] == 'S') ui_side(w, n > 2 ? atoi(f[2]) : -1, f + 3, n > 2 ? (n - 3) / 3 : -1);
+    else if (f[0][0] == 'Q') ui_search(w, f + 2, n - 2);
     else ui_show(w, ui_get(f[2]));
     return;
   }

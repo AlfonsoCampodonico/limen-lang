@@ -4706,6 +4706,7 @@ fn main(root: Root) -> Result[(), IoError] {
 | `Menus(menus, node)` | the node, and the window's menus: around the whole view only |
 | `Toolbar(tools, node)` | the node, and buttons at the top of the window: around the whole view only |
 | `Sidebar(places, at, fn(Int) -> M, node)` | the node, and beside it a list of places to go, `at` the one it is at, by index: around the whole view only |
+| `Searched(text, hint, fn(Str) -> M, node)` | the node, and a field to search with over the window's sidebar, which must be there; its message has the new text: around the whole view only |
 | `Windows(node, windows)` | the node, and other windows beside this one: around the whole view only |
 
 `Node` may gain variants (`..`, section 18).
@@ -4721,7 +4722,7 @@ ui.Menus([
 
 On macOS every program has the application's own menu (Hide, Quit), Edit (Undo, Redo, Cut, Copy, Paste, Select All) and Window (Close, Minimize), with their usual keys. A menu titled File goes before Edit and the others before Window, and one titled Edit or Window adds its lines to the end of the one there is. On Linux the menus are a bar at the top of the window, with only what the program gives.
 
-**Toolbar and sidebar.** A `ui.Tool[M]` is `Action(icon, text, msg)`, `NoAction(icon, text)`, shown but not for use, or `Space`, room between groups; `Tool` may gain variants. A `ui.Place` is `Place(icon, title)`, or `Counted(icon, title, count)` with a small text at the line's end; `Place` may gain variants. `Menus`, `Toolbar` and `Sidebar` go around each other in any order, in each window its own. The view has the last word here too: a sidebar shows the place the state is at, not the one clicked. On macOS the user can hide the sidebar and set its width.
+**Toolbar and sidebar.** A `ui.Tool[M]` is `Action(icon, text, msg)`, `NoAction(icon, text)`, shown but not for use, or `Space`, room between groups; `Tool` may gain variants. A `ui.Place` is `Place(icon, title)`, or `Counted(icon, title, count)` with a small text at the line's end, or `Noted(title, note)`, two lines without an icon, the note under the title; `Place` may gain variants. `Menus`, `Toolbar`, `Sidebar` and `Searched` go around each other in any order, in each window its own. The view has the last word here too: a sidebar shows the place the state is at, not the one clicked. On macOS the user can hide the sidebar and set its width.
 
 A `ui.Icon` is one of the platform's own small pictures, SF Symbols on macOS and the icon theme's on Linux, so the two differ in detail: `Plus`, `Minus`, `Trash`, `Pencil`, `Reload`, `Lens`, `Gear`, `Folder`, `Document`, `Import`, `Export`, `Copies`, `Back`, `Forward`, `Up`, `Down`, `Play`, `Pause`, `Stop`, `Done`, `Cross`, `Circle`, `Star`, `House`, `Person`, `Clock`, `Bell`, `Info`, `Warning`, `Bullets`, `Grid`, `Package`, `Server`, `Terminal`, `Lock`, `Bold`, `Italic`, `AlignLeft`, `AlignMiddle`, `AlignRight`, `Undo`, `Redo`, `Sum`, `Table`, `Percent`, `Money`. The icon themes have none for `Sum`, `Percent` and `Money`: a button on Linux shows the sign itself. `Icon` may gain variants. `Up` and `Down` are variants of `ui.Input` too, so where nothing says which is meant they are written `ui.Icon.Up` and `ui.Input.Up`.
 
@@ -4757,7 +4758,7 @@ ui.Grow(ui.Drawing(ui.sketch(200.0, 100.0, [
 
 `examples/chart_app.lmn` draws a chart whose bars can be clicked.
 
-**Canvas.** For what no widget is, such as a grid of cells: the program draws all there is to see and hears all the user does. `ui.board(shapes)` makes a `ui.Board`, whose places are in points from the canvas's top left corner and do not scale. The canvas takes the room its column, row or window has left, without a `Grow` around it. The shapes can change with every step of the wheel: only the canvas is drawn again.
+**Canvas.** For what no widget is, such as a grid of cells: the program draws all there is to see and hears all the user does. `ui.board(shapes)` makes a `ui.Board`, whose places are in points from the canvas's top left corner and do not scale. The canvas takes the room its column, row or window has left, without a `Grow` around it; alone in a window it fills it to the edges, where other content stands a little in from them. The shapes can change with every step of the wheel: only the canvas is drawn again.
 
 | `ui.Input` | Heard when |
 | --- | --- |
@@ -4816,7 +4817,7 @@ fn add_from(desk: Ui, inbox: Chan[Msg]) -> Result[(), IoError] {
 ui.Windows(list_of(a), a.open.map(|id| ui.Window(id, a.items[id].name, Closed(id), details(a.items[id]))))
 ```
 
-**Tests.** `ui.start(first, view, step)` runs the same three without a window, a display or a grant. `t.click(text)`, `t.enter(hint, text)` and `t.choose(text)` do what a user would to the first widget that matches and can be used, and give `false` when there is none; `click` presses the toolbar's buttons too and `choose` goes to the sidebar's places; `t.click_at(text, x, y)` clicks in the `Clickable` with those words, and `t.hear(text, input)` gives the `Canvas` with those words an `Input`; `t.menu(text)` chooses a line of the menus, or of a canvas's own; `t.close_window(title)` presses the close button of a window beside the first; all of them look at every window, the first one first; `t.tell(msg)` is a message from a task, `t.shows(text)` whether some widget shows exactly that, and `t.state` the state.
+**Tests.** `ui.start(first, view, step)` runs the same three without a window, a display or a grant. `t.click(text)`, `t.enter(hint, text)` and `t.choose(text)` do what a user would to the first widget that matches and can be used, and give `false` when there is none; `click` presses the toolbar's buttons too and `choose` goes to the sidebar's places, and `enter` works its search field; `t.click_at(text, x, y)` clicks in the `Clickable` with those words, and `t.hear(text, input)` gives the `Canvas` with those words an `Input`; `t.menu(text)` chooses a line of the menus, or of a canvas's own; `t.close_window(title)` presses the close button of a window beside the first; all of them look at every window, the first one first; `t.tell(msg)` is a message from a task, `t.shows(text)` whether some widget shows exactly that, and `t.state` the state.
 
 ```
 test "clicking" {

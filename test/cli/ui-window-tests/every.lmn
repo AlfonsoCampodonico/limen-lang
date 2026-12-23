@@ -5,6 +5,7 @@ use ui
 struct App {
     n: Int,
     name: Str,
+    sought: Str,
     on: Bool,
     pick: Int,
     row: Option[Int],
@@ -14,6 +15,7 @@ struct App {
 enum Msg {
     Add,
     Named(Str),
+    Sought(Str),
     On(Bool),
     Pick(Int),
     Row(Int),
@@ -36,7 +38,8 @@ fn view(a: App) -> ui.Node[Msg] {
     ], ui.Sidebar([
         ui.Place(ui.House, "Home"),
         ui.Counted(ui.Gear, "Settings", "{a.n}"),
-    ], a.pick, |i| Pick(i), ui.Column([
+        ui.Noted("Notes", "a second line"),
+    ], a.pick, |i| Pick(i), ui.Searched(a.sought, "Search", |s| Sought(s), ui.Column([
         ui.Heading("Every widget"),
         ui.Row([
             ui.Button("Add {a.n}", Add),
@@ -59,7 +62,7 @@ fn view(a: App) -> ui.Node[Msg] {
         ui.Grow(ui.Rows(names, a.row, |i| Row(i))),
         ui.Text(a.log),
         ui.Row([ui.DefaultButton("Reset", Named("")), ui.IconButton(ui.Trash, "Empty the log", Line(""))]),
-    ]))))
+    ])))))
 }
 
 fn board(a: App) -> ui.Board {
@@ -101,6 +104,7 @@ fn step(mut a: App, m: Msg) {
     match m {
         Add => { a.n = a.n + 1 },
         Named(s) => { a.name = s },
+        Sought(s) => { a.sought = s },
         On(b) => { a.on = b },
         Pick(i) => { a.pick = i },
         Row(i) => { a.row = Some(i) },
@@ -120,7 +124,7 @@ fn step(mut a: App, m: Msg) {
 }
 
 fn main(root: Root) {
-    let first = App { n: 1, name: "", on: false, pick: 0, row: None, log: "" }
+    let first = App { n: 1, name: "", sought: "", on: false, pick: 0, row: None, log: "" }
     match ui.run(root.ui, "Every widget", first, channel(0), view, step) {
         Ok(a) => root.stdout.print("closed at {a.n}"),
         Err(e) => root.stdout.print("{e}"),
@@ -128,7 +132,7 @@ fn main(root: Root) {
 }
 
 test "every widget" {
-    let mut t = ui.start(App { n: 1, name: "", on: false, pick: 0, row: None, log: "" }, view, step)
+    let mut t = ui.start(App { n: 1, name: "", sought: "", on: false, pick: 0, row: None, log: "" }, view, step)
     assert(t.shows("a dot"))
     assert(t.click("Add 1"))
     assert(t.shows("Add 2"))
@@ -174,6 +178,10 @@ test "every widget" {
     assert(t.choose("Home"))
     assert(t.shows("picked 0"))
     assert(!t.choose("Nowhere"))
+    assert(t.choose("Notes"))
+    assert(t.shows("picked 2"))
+    assert(t.enter("Search", "what"))
+    assert_eq(t.state.sought, "what")
     assert(t.click("Reset"))
     assert(t.shows("apple"))
 }
