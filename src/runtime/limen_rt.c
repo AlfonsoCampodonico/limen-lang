@@ -1600,6 +1600,19 @@ W_RT void w_init(int argc, char **argv) {
 W_RT WCap *w_root(void) { return cap_new(CAP_ROOT); }
 W_RT WCap *Cap_root_field(WCap *root, const char *f) {
   (void)root;
+#ifndef LIMEN_WASM
+  /* a test's `virtual Net` and `virtual Listen`: every address of a network
+     of its own (w_mem_net). A test has no other Net or Listen, so all of
+     its connections are on it. */
+  if (strcmp(f, "virtual net") == 0 || strcmp(f, "virtual listen") == 0) {
+    WCap *c = cap_new(f[8] == 'n' ? CAP_NET : CAP_LISTEN);
+    c->hosts = (char **)w_raw(sizeof(char *) * 2);
+    c->hosts[0] = w_strdup("*"); c->hosts[1] = w_strdup("*/udp");
+    c->nhosts = 2;
+    w_mem_net = true;
+    return c;
+  }
+#endif
   if (strcmp(f, "net") == 0) {
     WCap *c = cap_new(CAP_NET);
     c->hosts = (char **)w_raw(sizeof(char *) * (size_t)(g_nhosts + 1));
@@ -4217,9 +4230,154 @@ WFdState w_fds[W_MAX_FD];
 pthread_mutex_t w_fd_mu[W_FD_LOCKS];
 W_RT pthread_mutex_t *w_fd_lock(int fd) { return &w_fd_mu[fd % W_FD_LOCKS]; }
 
+/* ---------- a test's own network ----------
+   A test that takes `net: virtual Net` or `listen: virtual Listen` has a
+   network of its own: its connections are buffers in this process, and any
+   name can be listened on. An end of a connection, or a listener, has a
+   number from W_MEM_FD up where a socket has its descriptor, and the waits
+   of the poller (w_wait_fd_until, w_fd_event), except that what wakes a
+   waiter is the other end's call. Such a test always runs on virtual time,
+   so its tasks take turns on one thread and nothing here needs a lock; and
+   waiting on these ends is not waiting on the outside world, so the clock
+   jumps, and a deadlock is reported, as with channels. */
+#define W_MEM_FD (1 << 24)
+#define W_MEM_CAP (256 * 1024)   /* what an end holds unread: a writer then waits */
+typedef struct {
+  int kind;                  /* 0 free, 1 a connection's end, 2 a listener */
+  int peer;                  /* the other end, -1 once it is gone */
+  bool shut;                 /* this end was closed */
+  char *buf; size_t at, n;   /* what has arrived and was not read: n bytes from buf[at] */
+  char *host; int port;      /* a listener's address */
+  int *back; int nback, cback;   /* and the connections it has not accepted */
+  WFdState st;
+} WMemEnd;
+bool w_mem_net;
+static WMemEnd **w_mem;
+static int w_nmem;
+static char **w_mem_names;   /* every name listened on so far: the ones that resolve */
+static int w_nmem_names, w_mem_port = 49152;
+static bool w_is_mem(int fd) { return fd >= W_MEM_FD; }
+static WMemEnd *w_mem_end(int fd) { return w_mem[fd - W_MEM_FD]; }
+static int w_mem_new(int kind) {
+  int i = 0;
+  while (i < w_nmem && w_mem[i]->kind) i++;
+  if (i == w_nmem) {
+    w_mem = (WMemEnd **)w_realloc(w_mem, sizeof(WMemEnd *) * (size_t)(w_nmem + 1));
+    w_mem[w_nmem++] = (WMemEnd *)w_raw(sizeof(WMemEnd));
+  }
+  memset(w_mem[i], 0, sizeof(WMemEnd));
+  w_mem[i]->kind = kind; w_mem[i]->peer = -1;
+  w_mem[i]->st.registered = 1;   /* nothing for the poller to watch */
+  return W_MEM_FD + i;
+}
+/* An address of this machine, however it is written */
+static bool w_mem_local(const char *h) {
+  return strcmp(h, "localhost") == 0 || strncmp(h, "127.", 4) == 0 || strcmp(h, "[::1]") == 0;
+}
+static bool w_mem_any(const char *h) { return strcmp(h, "0.0.0.0") == 0 || strcmp(h, "[::]") == 0; }
+/* Do two hosts name the same place? `0.0.0.0` is every address of this
+   machine, so it is `localhost` too. */
+static bool w_mem_same(const char *a, const char *b) {
+  bool la = w_mem_local(a) || w_mem_any(a), lb = w_mem_local(b) || w_mem_any(b);
+  return la || lb ? la && lb : strcmp(a, b) == 0;
+}
+static WMemEnd *w_mem_at(const char *host, int port, int *fd) {
+  for (int i = 0; i < w_nmem; i++)
+    if (w_mem[i]->kind == 2 && !w_mem[i]->shut && w_mem[i]->port == port && w_mem_same(w_mem[i]->host, host)) { *fd = W_MEM_FD + i; return w_mem[i]; }
+  return NULL;
+}
+/* Is there such a host? This machine, any address, and a name once
+   something has listened on it. */
+static bool w_mem_known(const char *h) {
+  struct in_addr a;
+  if (h[0] == '[' || w_mem_local(h) || inet_pton(AF_INET, h, &a) == 1) return true;
+  for (int i = 0; i < w_nmem_names; i++) if (strcmp(w_mem_names[i], h) == 0) return true;
+  return false;
+}
+/* A listener on host and *port (0: a free one, put in *port), or -1 with errno. */
+static int w_mem_listen(const char *host, int *port) {
+  int fd;
+  if (*port == 0) { while (w_mem_at(host, w_mem_port, &fd)) w_mem_port++; *port = w_mem_port++; }
+  if (w_mem_at(host, *port, &fd)) { errno = EADDRINUSE; return -1; }
+  if (!w_mem_known(host)) {
+    w_mem_names = (char **)w_realloc(w_mem_names, sizeof(char *) * (size_t)(w_nmem_names + 1));
+    w_mem_names[w_nmem_names++] = w_strdup(host);
+  }
+  fd = w_mem_new(2);
+  w_mem_end(fd)->host = w_strdup(host); w_mem_end(fd)->port = *port;
+  return fd;
+}
+static int w_mem_connect(const char *host, int port, char *err, size_t en) {
+  int lf;
+  WMemEnd *l = w_mem_at(host, port, &lf);
+  if (!l) {
+    if (w_mem_known(host)) snprintf(err, en, "%s", strerror(ECONNREFUSED)); else snprintf(err, en, "cannot resolve %s", host);
+    return -1;
+  }
+  int a = w_mem_new(1), b = w_mem_new(1);
+  w_mem_end(a)->peer = b; w_mem_end(b)->peer = a;
+  if (l->nback == l->cback) { l->cback = l->cback ? l->cback * 2 : 8; l->back = (int *)w_realloc(l->back, sizeof(int) * (size_t)l->cback); }
+  l->back[l->nback++] = b;
+  w_fd_event(lf, 1, 0);
+  return a;
+}
+static int w_mem_accept(int fd) {
+  WMemEnd *l = w_mem_end(fd);
+  if (l->shut) { errno = EINVAL; return -1; }
+  if (l->nback == 0) { errno = EAGAIN; return -1; }
+  int c = l->back[0];
+  memmove(l->back, l->back + 1, sizeof(int) * (size_t)--l->nback);
+  return c;
+}
+static ssize_t w_mem_read(int fd, char *b, size_t n) {
+  WMemEnd *e = w_mem_end(fd);
+  if (e->shut) return 0;
+  if (e->n == 0) {
+    if (e->peer < 0) return 0;
+    errno = EAGAIN;
+    return -1;
+  }
+  if (n > e->n) n = e->n;
+  bool full = e->n == W_MEM_CAP;
+  memcpy(b, e->buf + e->at, n);
+  e->at += n; e->n -= n;
+  if (full && e->peer >= 0) w_fd_event(e->peer, 0, 1);
+  return (ssize_t)n;
+}
+static ssize_t w_mem_write(int fd, const char *b, size_t n) {
+  WMemEnd *e = w_mem_end(fd);
+  if (e->shut || e->peer < 0) { errno = EPIPE; return -1; }
+  if (n == 0) return 0;
+  WMemEnd *p = w_mem_end(e->peer);
+  if (p->n == W_MEM_CAP) { errno = EAGAIN; return -1; }
+  if (!p->buf) p->buf = (char *)w_raw(W_MEM_CAP);
+  if (p->at + p->n + n > W_MEM_CAP) { memmove(p->buf, p->buf + p->at, p->n); p->at = 0; }
+  if (n > W_MEM_CAP - p->n) n = W_MEM_CAP - p->n;
+  memcpy(p->buf + p->at + p->n, b, n);
+  p->n += n;
+  w_fd_event(e->peer, 1, 0);
+  return (ssize_t)n;
+}
+/* close() of an end: the other reads what was sent, then the end of the
+   connection. A listener's connections nobody accepted end too. */
+static void w_mem_shut(int fd) {
+  WMemEnd *e = w_mem_end(fd);
+  if (e->shut) return;
+  e->shut = true;
+  if (e->peer >= 0) { int p = e->peer; e->peer = -1; w_mem_end(p)->peer = -1; w_fd_event(p, 1, 1); }
+  while (e->nback > 0) w_sock_release_fd(e->back[--e->nback]);
+}
+static void w_mem_free(int fd) {
+  w_mem_shut(fd);
+  WMemEnd *e = w_mem_end(fd);
+  free(e->buf); free(e->host); free(e->back);
+  memset(e, 0, sizeof *e);
+}
+static WFdState *w_fd_state(int fd) { return w_is_mem(fd) ? &w_mem_end(fd)->st : &w_fds[fd]; }
+
 W_RT void w_fd_event(int fd, int readable, int writable) {
-  if (fd < 0 || fd >= W_MAX_FD) return;
-  WFdState *st = &w_fds[fd];
+  if (fd < 0 || (fd >= W_MAX_FD && !w_is_mem(fd))) return;
+  WFdState *st = w_fd_state(fd);
   WFiber *wr = NULL, *ww = NULL;
   pthread_mutex_lock(w_fd_lock(fd));
   /* a waiter whose token was claimed by its cancellation removes itself */
@@ -4276,9 +4434,10 @@ W_RT int w_wait_fd(int fd, int write) { return w_wait_fd_until(fd, write, 0); }
    passes first. A timer claims the wait as the poller would; the timed-out
    task then takes itself off the descriptor, as a cancelled one does. */
 W_RT int w_wait_fd_until(int fd, int write, int64_t at) {
-  if (fd < 0 || fd >= W_MAX_FD) return -1;
+  if (fd < 0 || (fd >= W_MAX_FD && !w_is_mem(fd))) return -1;
+  int64_t outside = w_is_mem(fd) ? 0 : 1;   /* a test's own network: only its tasks can wake this one */
   pthread_once(&w_poll_once, w_poll_start);
-  WFdState *st = &w_fds[fd];
+  WFdState *st = w_fd_state(fd);
   pthread_mutex_lock(w_fd_lock(fd));
   if (!st->registered) {
     int bad;
@@ -4308,7 +4467,7 @@ W_RT int w_wait_fd_until(int fd, int write, int64_t at) {
   WSel tok;
   WTimer t;
   if (!w_wait_begin(&tok)) { pthread_mutex_unlock(w_fd_lock(fd)); return -2; }
-  __atomic_fetch_add(&w_io_waiters, 1, __ATOMIC_SEQ_CST);
+  __atomic_fetch_add(&w_io_waiters, outside, __ATOMIC_SEQ_CST);
   *slot = w_current(); *tslot = &tok;
   pthread_mutex_unlock(w_fd_lock(fd));
   if (at) {
@@ -4318,7 +4477,7 @@ W_RT int w_wait_fd_until(int fd, int write, int64_t at) {
   }
   w_park_now();
   w_wait_end();
-  __atomic_fetch_sub(&w_io_waiters, 1, __ATOMIC_SEQ_CST);
+  __atomic_fetch_sub(&w_io_waiters, outside, __ATOMIC_SEQ_CST);
   if (at) w_tm_remove(&t);
   int fired = w_tok_fired(&tok);
   if (fired == W_CANCEL || fired == 1) {
@@ -4336,6 +4495,7 @@ W_RT void w_fd_wake_all(int fd) { w_fd_event(fd, 1, 1); }
 /* Forget fd's waiter state and close it, so a new socket that reuses the
    number starts clean. */
 W_RT void w_sock_release_fd(int fd) {
+  if (w_is_mem(fd)) { w_mem_free(fd); return; }
   if (fd >= 0 && fd < W_MAX_FD && __atomic_load_n(&w_poll_fd, __ATOMIC_ACQUIRE) >= 0) {
     pthread_mutex_lock(w_fd_lock(fd));
     memset(&w_fds[fd], 0, sizeof(WFdState));
@@ -4372,7 +4532,8 @@ W_RT void Cap_sock_close(WCap *c) {
     w_fd_wake_all(fd);
 #else
     if (c->tls && c->kind == CAP_CONN) w_tls_close_notify(c);
-    shutdown(fd, SHUT_RDWR);
+    if (w_is_mem(fd)) { w_mem_shut(fd); w_fd_wake_all(fd); }
+    else shutdown(fd, SHUT_RDWR);
     if (fd < W_MAX_FD && __atomic_load_n(&w_poll_fd, __ATOMIC_ACQUIRE) >= 0) w_fd_wake_all(fd);
 #endif
   }
@@ -4475,6 +4636,7 @@ W_RT struct addrinfo *w_lookup(const char *h, int port, char *err, size_t en) {
   }
   return res;
 }
+#define W_MEM_NO_UDP "a test's virtual network has no UDP"
 W_RT WIo w_errno_io(void) { return io_err(2, strerror(errno)); }
 
 /* A socket of the given type bound to addr, if l grants it: *port is the
@@ -4489,6 +4651,12 @@ static int w_bind(WCap *l, WStr *addr, int type, int *port, WIo *r) {
     snprintf(m, sizeof m, "listen: %s:%d%s is not granted", h, *port, udp ? "/udp" : "");
     *r = io_err(1, m);
     return -1;
+  }
+  if (w_mem_net) {
+    if (udp) { *r = io_err(2, W_MEM_NO_UDP); return -1; }
+    int fd = w_mem_listen(h, port);
+    if (fd < 0) *r = w_errno_io();
+    return fd;
   }
   union { struct sockaddr a; struct sockaddr_in v4; struct sockaddr_in6 v6; } sa;
   memset(&sa, 0, sizeof sa);
@@ -4546,11 +4714,13 @@ W_RT WIo Cap_accept(WCap *l) {
   int held = 0, cancelled = 0;
   WIo r;
   for (;;) {
-    int c = accept(fd, NULL, NULL);
+    int c = w_is_mem(fd) ? w_mem_accept(fd) : accept(fd, NULL, NULL);
     if (c >= 0) {
-      w_nonblock(c);
-      int one = 1;
-      setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+      if (!w_is_mem(c)) {
+        w_nonblock(c);
+        int one = 1;
+        setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+      }
       WCap *conn = cap_new(CAP_CONN);
       conn->fd = c;
       w_rv_inherit(conn, l);
@@ -4601,17 +4771,17 @@ W_RT WIo Cap_net_connect(WCap *n, WStr *addr) {
   if (!w_parse_addr(addr, h, sizeof h, &port)) return io_err(2, "address must be HOST:PORT");
   if (!net_permits(n, h, port)) { char m[400]; snprintf(m, sizeof m, "net: %s:%d is not granted", h, port); return io_err(1, m); }
   char err[400];
-  struct addrinfo *res = w_lookup(h, port, err, sizeof err);
-  if (!res) return io_err(2, err);
+  struct addrinfo *res = w_mem_net ? NULL : w_lookup(h, port, err, sizeof err);
+  if (!res && !w_mem_net) return io_err(2, err);
   /* each address in turn, as the resolver ordered them (IPv6 first where
      the host has a route for it); the last failure is the error */
-  int fd = -1;
+  int fd = w_mem_net ? w_mem_connect(h, port, err, sizeof err) : -1;
   for (struct addrinfo *a = res; a && fd < 0; a = a->ai_next) {
     if (a->ai_family != AF_INET && a->ai_family != AF_INET6) continue;
     fd = w_connect_one(a, err, sizeof err);
     if (fd == -2) { freeaddrinfo(res); w_cancel_unwind(); }
   }
-  freeaddrinfo(res);
+  if (res) freeaddrinfo(res);
   if (fd < 0) return io_err(2, err);
   WCap *c = cap_new(CAP_CONN);
   c->fd = fd;
@@ -4622,7 +4792,7 @@ W_RT WIo Cap_net_connect(WCap *n, WStr *addr) {
 W_RT ssize_t w_conn_step(WCap *c, int fd, int wr, char *buf, size_t n, int *dir, char *err, size_t en) {
   if (c->tls) return w_tls_step(c, wr, buf, n, dir, err, en);
   for (;;) {
-    ssize_t k = wr ? write(fd, buf, n) : read(fd, buf, n);
+    ssize_t k = w_is_mem(fd) ? (wr ? w_mem_write(fd, buf, n) : w_mem_read(fd, buf, n)) : wr ? write(fd, buf, n) : read(fd, buf, n);
     if (k >= 0) return k;
     if (errno == EINTR) continue;
     if (errno == EAGAIN || errno == EWOULDBLOCK) { *dir = wr; return -1; }
@@ -4751,6 +4921,7 @@ W_RT WIo Cap_net_udp(WCap *n, WStr *addr) {
   char h[256]; int port;
   if (!w_parse_addr(addr, h, sizeof h, &port)) return io_err(2, "address must be HOST:PORT");
   if (!net_permits_udp(n, h, port)) { char m[400]; snprintf(m, sizeof m, "net: %s:%d/udp is not granted", h, port); return io_err(1, m); }
+  if (w_mem_net) return io_err(2, W_MEM_NO_UDP);
   char err[400];
   struct addrinfo *res = w_lookup(h, port, err, sizeof err);
   if (!res) return io_err(2, err);
@@ -4942,9 +5113,46 @@ W_RT int w_tls_step(WCap *c, int wr, char *buf, size_t n, int *dir, char *err, s
   if (k == VTLS_WANT_WRITE) { *dir = 1; return -1; }
   return -2;
 }
+/* A session on an end of a test's own network (w_mem_net): OpenSSL reads
+   and writes it as it does a socket. */
+static int w_mem_bio_read(BIO *b, char *p, int n) {
+  BIO_clear_retry_flags(b);
+  ssize_t k = w_mem_read((int)(intptr_t)BIO_get_data(b), p, (size_t)n);
+  if (k < 0 && errno == EAGAIN) BIO_set_retry_read(b);
+  return (int)k;
+}
+static int w_mem_bio_write(BIO *b, const char *p, int n) {
+  BIO_clear_retry_flags(b);
+  ssize_t k = w_mem_write((int)(intptr_t)BIO_get_data(b), p, (size_t)n);
+  if (k < 0 && errno == EAGAIN) BIO_set_retry_write(b);
+  return (int)k;
+}
+static long w_mem_bio_ctrl(BIO *b, int cmd, long n, void *p) {
+  (void)n; (void)p;
+  if (cmd == BIO_CTRL_FLUSH) return 1;
+  if (cmd == BIO_CTRL_EOF) { WMemEnd *e = w_mem_end((int)(intptr_t)BIO_get_data(b)); return e->n == 0 && (e->shut || e->peer < 0); }
+  return 0;
+}
+static VTls *w_mem_tls(VTls *t, int fd) {
+  static BIO_METHOD *m;   /* made once and kept */
+  if (!t || !w_is_mem(fd)) return t;
+  if (!m) {
+    m = BIO_meth_new(BIO_get_new_index() | BIO_TYPE_SOURCE_SINK, "limen test network");
+    if (!m) w_oom();
+    BIO_meth_set_read(m, w_mem_bio_read);
+    BIO_meth_set_write(m, w_mem_bio_write);
+    BIO_meth_set_ctrl(m, w_mem_bio_ctrl);
+  }
+  BIO *b = BIO_new(m);
+  if (!b) w_oom();
+  BIO_set_data(b, (void *)(intptr_t)fd);
+  BIO_set_init(b, 1);
+  SSL_set_bio(t->ssl, b, b);
+  return t;
+}
 W_RT int w_tls_accept(WCap *l, WCap *conn, WIo *r) {
   char err[300];
-  conn->tls = vtls_new((SSL_CTX *)l->tls, conn->fd, 1, err, sizeof err);
+  conn->tls = w_mem_tls(vtls_new((SSL_CTX *)l->tls, conn->fd, 1, err, sizeof err), conn->fd);
   if (conn->tls) return 1;
   Cap_sock_close(conn); Cap_drop(conn);
   *r = io_err(2, err);
@@ -4960,7 +5168,7 @@ W_RT WIo w_net_connect_tls(WCap *n, WStr *addr, int offer) {
   WCap *c = (WCap *)r.ptr;
   char err[300];
   if (h[0] == '[') { size_t l = strlen(h); memmove(h, h + 1, l); h[l - 2] = 0; }
-  VTls *t = vtls_client((VTlsClient *)c->client, c->fd, h, offer, err, sizeof err);
+  VTls *t = w_mem_tls(vtls_client((VTlsClient *)c->client, c->fd, h, offer, err, sizeof err), c->fd);
   if (!t) { Cap_sock_close(c); Cap_drop(c); return io_err(2, err); }
   c->tls = t;
   for (;;) {
@@ -5099,7 +5307,7 @@ W_RT WIo Cap_conn_start_tls(WCap *c, WStr *host) {
   memcpy(h, host->data, (size_t)host->len); h[host->len] = 0;
   WIo r = io_ok(NULL);
   int cancelled = 0;
-  VTls *t = vtls_client((VTlsClient *)c->client, fd, h, 1, err, sizeof err);
+  VTls *t = w_mem_tls(vtls_client((VTlsClient *)c->client, fd, h, 1, err, sizeof err), fd);
   if (!t) r = io_err(2, err);
   else {
     c->tls = t;
