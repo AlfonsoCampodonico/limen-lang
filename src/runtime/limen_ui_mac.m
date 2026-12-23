@@ -135,7 +135,6 @@ static NSString *ui_steps(NSString *title, NSUInteger *steps) {
     NSToolbarItemGroup *g = [NSToolbarItemGroup groupWithItemIdentifier:name images:images selectionMode:NSToolbarItemGroupSelectionModeSelectOne labels:texts target:self action:@selector(mode:)];
     for (NSUInteger k = 0; k < g.subitems.count; k++) g.subitems[k].toolTip = texts[k];
     g.controlRepresentation = NSToolbarItemGroupControlRepresentationExpanded;
-    g.tag = (NSInteger)i;
     [self modes:g];
     return g;
   }
@@ -150,13 +149,16 @@ static NSString *ui_steps(NSString *title, NSUInteger *steps) {
   it.enabled = [self.tools[i * 4 + 3] containsString:@"u"];   // after the action, which turns it on
   return it;
 }
-// Which of a group is on.
+// Which of a group is on. A group does not keep a tag (it is -1), so where its
+// first button is comes from its name.
 - (void)modes:(NSToolbarItemGroup *)g {
-  for (NSUInteger k = 0; k < g.subitems.count; k++) [g setSelected:[self.tools[((NSUInteger)g.tag + k) * 4 + 3] containsString:@"t"] atIndex:(NSInteger)k];
+  NSUInteger first = (NSUInteger)g.itemIdentifier.integerValue;
+  for (NSUInteger k = 0; k < g.subitems.count; k++) [g setSelected:[self.tools[(first + k) * 4 + 3] containsString:@"t"] atIndex:(NSInteger)k];
 }
 - (void)mode:(NSToolbarItemGroup *)g {
   NSInteger k = g.selectedIndex;
-  if (k >= 0) ui_event(-5, self.ident, g.tag + k, self.tools[(NSUInteger)(g.tag + k) * 4 + 2].UTF8String);
+  NSInteger i = g.itemIdentifier.integerValue + k;
+  if (k >= 0) ui_event(-5, self.ident, i, self.tools[(NSUInteger)i * 4 + 2].UTF8String);
 }
 - (void)tool:(NSToolbarItem *)it { ui_event(-5, self.ident, it.tag, it.label.UTF8String); }
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)t { return (NSInteger)self.places.count / 3; }
