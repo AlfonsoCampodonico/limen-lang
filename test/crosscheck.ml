@@ -148,9 +148,9 @@ let exact =
 fn digest(xs: List[Str]) -> Int {
     let mut h = 7
     for x in xs {
-        h = h * 1000003 + x.len()
+        h = h *% 1000003 +% x.len()
         for c in x.bytes() {
-            h = h * 31 + c
+            h = h *% 31 +% c
         }
     }
     h
@@ -236,13 +236,15 @@ let int_program st =
   let db, rb = chunked "rb" "Int" (List.map (fun (_, b) -> ilit b) rand) in
   exact ^ da ^ db
   ^ {|fn int_one(out: Stdout, a: Int) {
-    out.print("int {a} -> {a.abs()} {bits(a.to_float())} {a.to_str()} {a.to_uint8()} {a.to_uint16()} {a.to_uint32()} {a.to_uint64()} {-a} {~a}")
+    // the smallest Int has no absolute value
+    let size = if a < -9223372036854775807 { a } else { a.abs() }
+    out.print("int {a} -> {size} {bits(a.to_float())} {a.to_str()} {a.to_uint8()} {a.to_uint16()} {a.to_uint32()} {a.to_uint64()} {0 -% a} {~a}")
 }
 
 fn int_pair(out: Stdout, a: Int, b: Int) {
-    let d = if b != 0 { "{a / b} {a % b}" } else { "-" }
+    let d = if b == -1 { "{0 -% a} {a % b}" } else if b != 0 { "{a / b} {a % b}" } else { "-" }
     let sh = if b >= 0 { "{a << b} {a >> b} {a.shift_right_unsigned(b)}" } else { "-" }
-    out.print("int {a} {b} -> {a + b} {a - b} {a * b} {d} {sh} {a & b} {a | b} {a ^ b} {a.min(b)} {a.max(b)} {a < b} {a <= b} {a > b} {a >= b} {a == b} {a != b}")
+    out.print("int {a} {b} -> {a +% b} {a -% b} {a *% b} {d} {sh} {a & b} {a | b} {a ^ b} {a.min(b)} {a.max(b)} {a < b} {a <= b} {a > b} {a >= b} {a == b} {a != b}")
 }
 
 |}
@@ -285,7 +287,7 @@ let uint_program st =
 
 fn u%d_pair(out: Stdout, a: UInt%d, b: UInt%d) {
     let d = if b != (0).to_uint%d() { "{a / b} {a %% b}" } else { "-" }
-    out.print("u%d {a} {b} -> {a + b} {a - b} {a * b} {d} {a << b} {a >> b} {a & b} {a | b} {a ^ b} {a.min(b)} {a.max(b)} {a < b} {a <= b} {a > b} {a >= b} {a == b} {a != b}")
+    out.print("u%d {a} {b} -> {a +%% b} {a -%% b} {a *%% b} {d} {a << b} {a >> b} {a & b} {a | b} {a ^ b} {a.min(b)} {a.max(b)} {a < b} {a <= b} {a > b} {a >= b} {a == b} {a != b}")
 }
 
 |}

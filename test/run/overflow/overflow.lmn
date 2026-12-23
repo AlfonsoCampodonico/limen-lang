@@ -1,0 +1,78 @@
+// Overflow in fields, loops, sums, recursion and list items, and what wraps:
+// the lanes of a Simd, an Atomic, and `+%` and the like.
+struct P {
+    n: Int,
+    b: UInt8,
+}
+
+fn bump(mut p: P) {
+    p.n = p.n + 1
+    p.b = p.b + 1
+}
+
+fn count(from: Int, times: Int) -> Int {
+    let mut n = from
+    let mut i = 0
+    while i < times {
+        n = n + 3
+        i = i + 1
+    }
+    n
+}
+
+fn total(xs: List[Int]) -> Int {
+    let mut t = 0
+    for x in xs {
+        t = t + x
+    }
+    t
+}
+
+fn fact(n: Int) -> Int {
+    if n < 2 { 1 } else { n * fact(n - 1) }
+}
+
+fn scaled(of: List[Int32], by: Int32) -> List[Int32] {
+    let mut xs = of
+    for i in 0..<xs.len() {
+        xs[i] = xs[i] * by
+    }
+    xs
+}
+
+fn hash(s: Str) -> UInt32 {
+    let mut h: UInt32 = 2166136261
+    for b in s.bytes() {
+        h = (h ^ b.to_uint32()) *% 16777619
+    }
+    h
+}
+
+fn lanes(root: Root) {
+    let v: Simd[Int32, 4] = [2147483647, 1, 2, -2147483648]
+    let w: Simd[Int32, 4] = [1, 1, 2147483647, -1]
+    root.stdout.print("{v + w} {v - w} {v * w} {v / w} {v.sum()} {-v} {hash("hello")}")
+    let t = 9300000000000000s
+    root.stdout.print("{catch(|| t.to(ms))}")
+    let a = atomic(9223372036854775807)
+    root.stdout.print("{a.add(1)}")
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    lanes(root)
+    let top = 9223372036854775807
+    let mut p = P { n: top - 1, b: 254 }
+    bump(mut p)
+    out.print("{p}")
+    out.print("{catch(|| count(top - 9, 3))} {catch(|| count(top - 8, 3))}")
+    out.print("{catch(|| total([top, 1]))} {catch(|| total([top, 1, -5]))} {catch(|| total([top, -5, 1]))}")
+    out.print("{catch(|| [top, 1].sum())} {catch(|| [top, -1, 1].sum())}")
+    out.print("{catch(|| fact(20))} {catch(|| fact(21))}")
+    let small: Int32[s] = 2147483s
+    let signed: Int8[s] = -2s
+    let bytes: UInt8[min] = 4min
+    out.print("{catch(|| small.to(ms))} {catch(|| (small + 1s).to(ms))} {catch(|| signed.to(ms))}")
+    out.print("{catch(|| bytes.to(s))} {catch(|| (bytes + 1min).to(s))}")
+    out.print("{catch(|| scaled([1, 2], 1000000000))} {catch(|| scaled([1, 2, 3], 1000000000))}")
+}

@@ -1,0 +1,169 @@
+// Every operator on the edges of every integer type: `!` where the result does
+// not fit and it panics. The expected output was worked out in Python.
+fn vals_int() -> List[Int] {
+    [-9223372036854775807 - 1, -9223372036854775807, 0, 1, 2, 4294967296, 3074457345618258603, 9223372036854775807, -1, -4294967296]
+}
+
+fn show_int(r: Result[Int, Str]) -> Str {
+    match r {
+        Ok(n) => "{n}",
+        Err(e) => if e == "integer overflow" { "!" } else { e },
+    }
+}
+
+fn all_int(out: Stdout) {
+    for x in vals_int() {
+        for y in vals_int() {
+            out.print("Int {x} {y}: {show_int(catch(|| x + y))} {show_int(catch(|| x - y))} {show_int(catch(|| x * y))} {show_int(catch(|| x +% y))} {show_int(catch(|| x -% y))} {show_int(catch(|| x *% y))} {show_int(catch(|| x / y))} {show_int(catch(|| x % y))}")
+        }
+        out.print("Int neg {show_int(catch(|| -x))} abs {show_int(catch(|| x.abs()))}")
+    }
+}
+
+fn vals_int8() -> List[Int8] {
+    [-128, -127, 0, 1, 2, 16, 43, 127, -1, -16]
+}
+
+fn show_int8(r: Result[Int8, Str]) -> Str {
+    match r {
+        Ok(n) => "{n}",
+        Err(e) => if e == "integer overflow" { "!" } else { e },
+    }
+}
+
+fn all_int8(out: Stdout) {
+    for x in vals_int8() {
+        for y in vals_int8() {
+            out.print("Int8 {x} {y}: {show_int8(catch(|| x + y))} {show_int8(catch(|| x - y))} {show_int8(catch(|| x * y))} {show_int8(catch(|| x +% y))} {show_int8(catch(|| x -% y))} {show_int8(catch(|| x *% y))} {show_int8(catch(|| x / y))} {show_int8(catch(|| x % y))}")
+        }
+        out.print("Int8 neg {show_int8(catch(|| -x))} abs {show_int8(catch(|| x.abs()))}")
+    }
+}
+
+fn vals_int16() -> List[Int16] {
+    [-32768, -32767, 0, 1, 2, 256, 10923, 32767, -1, -256]
+}
+
+fn show_int16(r: Result[Int16, Str]) -> Str {
+    match r {
+        Ok(n) => "{n}",
+        Err(e) => if e == "integer overflow" { "!" } else { e },
+    }
+}
+
+fn all_int16(out: Stdout) {
+    for x in vals_int16() {
+        for y in vals_int16() {
+            out.print("Int16 {x} {y}: {show_int16(catch(|| x + y))} {show_int16(catch(|| x - y))} {show_int16(catch(|| x * y))} {show_int16(catch(|| x +% y))} {show_int16(catch(|| x -% y))} {show_int16(catch(|| x *% y))} {show_int16(catch(|| x / y))} {show_int16(catch(|| x % y))}")
+        }
+        out.print("Int16 neg {show_int16(catch(|| -x))} abs {show_int16(catch(|| x.abs()))}")
+    }
+}
+
+fn vals_int32() -> List[Int32] {
+    [-2147483648, -2147483647, 0, 1, 2, 65536, 715827883, 2147483647, -1, -65536]
+}
+
+fn show_int32(r: Result[Int32, Str]) -> Str {
+    match r {
+        Ok(n) => "{n}",
+        Err(e) => if e == "integer overflow" { "!" } else { e },
+    }
+}
+
+fn all_int32(out: Stdout) {
+    for x in vals_int32() {
+        for y in vals_int32() {
+            out.print("Int32 {x} {y}: {show_int32(catch(|| x + y))} {show_int32(catch(|| x - y))} {show_int32(catch(|| x * y))} {show_int32(catch(|| x +% y))} {show_int32(catch(|| x -% y))} {show_int32(catch(|| x *% y))} {show_int32(catch(|| x / y))} {show_int32(catch(|| x % y))}")
+        }
+        out.print("Int32 neg {show_int32(catch(|| -x))} abs {show_int32(catch(|| x.abs()))}")
+    }
+}
+
+fn vals_uint8() -> List[UInt8] {
+    [0, 1, 2, 16, 86, 255]
+}
+
+fn show_uint8(r: Result[UInt8, Str]) -> Str {
+    match r {
+        Ok(n) => "{n}",
+        Err(e) => if e == "integer overflow" { "!" } else { e },
+    }
+}
+
+fn all_uint8(out: Stdout) {
+    for x in vals_uint8() {
+        for y in vals_uint8() {
+            out.print("UInt8 {x} {y}: {show_uint8(catch(|| x + y))} {show_uint8(catch(|| x - y))} {show_uint8(catch(|| x * y))} {show_uint8(catch(|| x +% y))} {show_uint8(catch(|| x -% y))} {show_uint8(catch(|| x *% y))} {show_uint8(catch(|| x / y))} {show_uint8(catch(|| x % y))}")
+        }
+    }
+}
+
+fn vals_uint16() -> List[UInt16] {
+    [0, 1, 2, 256, 21846, 65535]
+}
+
+fn show_uint16(r: Result[UInt16, Str]) -> Str {
+    match r {
+        Ok(n) => "{n}",
+        Err(e) => if e == "integer overflow" { "!" } else { e },
+    }
+}
+
+fn all_uint16(out: Stdout) {
+    for x in vals_uint16() {
+        for y in vals_uint16() {
+            out.print("UInt16 {x} {y}: {show_uint16(catch(|| x + y))} {show_uint16(catch(|| x - y))} {show_uint16(catch(|| x * y))} {show_uint16(catch(|| x +% y))} {show_uint16(catch(|| x -% y))} {show_uint16(catch(|| x *% y))} {show_uint16(catch(|| x / y))} {show_uint16(catch(|| x % y))}")
+        }
+    }
+}
+
+fn vals_uint32() -> List[UInt32] {
+    [0, 1, 2, 65536, 1431655766, 4294967295]
+}
+
+fn show_uint32(r: Result[UInt32, Str]) -> Str {
+    match r {
+        Ok(n) => "{n}",
+        Err(e) => if e == "integer overflow" { "!" } else { e },
+    }
+}
+
+fn all_uint32(out: Stdout) {
+    for x in vals_uint32() {
+        for y in vals_uint32() {
+            out.print("UInt32 {x} {y}: {show_uint32(catch(|| x + y))} {show_uint32(catch(|| x - y))} {show_uint32(catch(|| x * y))} {show_uint32(catch(|| x +% y))} {show_uint32(catch(|| x -% y))} {show_uint32(catch(|| x *% y))} {show_uint32(catch(|| x / y))} {show_uint32(catch(|| x % y))}")
+        }
+    }
+}
+
+fn vals_uint64() -> List[UInt64] {
+    [0, 1, 2, 4294967296, 6148914691236517206, (-1).to_uint64()]
+}
+
+fn show_uint64(r: Result[UInt64, Str]) -> Str {
+    match r {
+        Ok(n) => "{n}",
+        Err(e) => if e == "integer overflow" { "!" } else { e },
+    }
+}
+
+fn all_uint64(out: Stdout) {
+    for x in vals_uint64() {
+        for y in vals_uint64() {
+            out.print("UInt64 {x} {y}: {show_uint64(catch(|| x + y))} {show_uint64(catch(|| x - y))} {show_uint64(catch(|| x * y))} {show_uint64(catch(|| x +% y))} {show_uint64(catch(|| x -% y))} {show_uint64(catch(|| x *% y))} {show_uint64(catch(|| x / y))} {show_uint64(catch(|| x % y))}")
+        }
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    all_int(out)
+    all_int8(out)
+    all_int16(out)
+    all_int32(out)
+    all_uint8(out)
+    all_uint16(out)
+    all_uint32(out)
+    all_uint64(out)
+}

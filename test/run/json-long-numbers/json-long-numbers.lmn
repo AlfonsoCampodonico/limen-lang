@@ -1,0 +1,14 @@
+// A number of more digits than an Int has must not overflow while its digits
+// are summed.
+use json
+
+fn main(root: Root) {
+    let out = root.stdout
+    for text in ["99999999999999999999999999", "-99999999999999999999.5", "0.99999999999999999999999999", "123456789012345678901234567890.123456789012345678901234567890"] {
+        let got: Result[Float, Str] = json.decode(text)
+        out.print("{got}")
+        out.print("{json.parse(text)}")
+    }
+    let n: Result[Int, Str] = json.decode("99999999999999999999")
+    out.print("{n}")
+}

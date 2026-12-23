@@ -6,7 +6,7 @@ use bigint
 // guess at a digit of a quotient is wrong most often.
 // The expected sums come from Python's integers.
 fn next(n: Int) -> Int {
-    (n * 6364136223846793005 + 1442695040888963407).shift_right_unsigned(1)
+    (n *% 6364136223846793005 +% 1442695040888963407).shift_right_unsigned(1)
 }
 
 fn number(seed: Int, digits: Int) -> bigint.BigInt {

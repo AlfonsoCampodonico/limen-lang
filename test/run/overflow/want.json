@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "overflow.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "simd([-2147483648, 2, -2147483647, 2147483647]) simd([2147483646, 0, -2147483645, -2147483647]) simd([2147483647, 1, -2, -2147483648]) simd([2147483647, 1, 0, -2147483648]) 2 simd([-2147483647, -1, -2, -2147483648]) 1335831723\nErr(\"integer overflow\")\n-9223372036854775808\nP { n: 9223372036854775807, b: 255 }\nOk(9223372036854775807) Err(\"integer overflow\")\nErr(\"integer overflow\") Err(\"integer overflow\") Ok(9223372036854775803)\nErr(\"integer overflow\") Ok(9223372036854775807)\nOk(2432902008176640000) Err(\"integer overflow\")\nOk(2147483000) Err(\"integer overflow\") Err(\"integer overflow\")\nOk(240) Err(\"integer overflow\")\nOk([1000000000, 2000000000]) Err(\"integer overflow\")\n",
+  "exit": 0,
+  "stderr": ""
+}

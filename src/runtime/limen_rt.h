@@ -2151,7 +2151,7 @@ static inline bool Atomic_eq(WAtomic *a, WAtomic *b) { return a == b; }
 W_RT void Atomic_show(WBuf *b, WAtomic *a, bool top);
 static inline int64_t w_atomic_get(WAtomic *a) { return __atomic_load_n(&a->v, __ATOMIC_SEQ_CST); }
 static inline void w_atomic_set(WAtomic *a, int64_t v) { __atomic_store_n(&a->v, v, __ATOMIC_SEQ_CST); }
-/* the new value; Int arithmetic wraps, as everywhere */
+/* the new value; it wraps, as +% does */
 static inline int64_t w_atomic_add(WAtomic *a, int64_t n) {
   return (int64_t)__atomic_add_fetch((uint64_t *)&a->v, (uint64_t)n, __ATOMIC_SEQ_CST);
 }

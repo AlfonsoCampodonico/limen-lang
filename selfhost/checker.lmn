@@ -1066,7 +1066,7 @@ fn unit_method(mut st: env.State, cx: env.Cx, e: ast.Expr, recv: ast.Expr, rt: t
 }
 
 // `recv * num / den` without units, of type `base`. The narrow integers go
-// through Int, which holds the numbers; the result wraps as they do.
+// through Int, which holds the numbers; a result too large for them panics.
 fn converted(mut st: env.State, recv: ast.Expr, base: types.Ty, num: Int, den: Int, sp: ast.Span) -> ast.Expr {
     let made = |mut st: env.State, d: ast.ExprDesc, t: types.Ty| {
         let n = st.node(d, sp)
@@ -1096,7 +1096,18 @@ fn converted(mut st: env.State, recv: ast.Expr, base: types.Ty, num: Int, den: I
         out = made(mut st, EBin(Div, out, n), work)
     }
     match base {
-        TFixed(sg, bits) if narrow => made(mut st, EMethod(out, "to_" + types.fixed_name(sg, bits).to_lower(), sp, []), base),
+        TFixed(sg, bits) if narrow => {
+            if num != 1 {
+                // moved up until what the type does not hold overflows, and
+                // back down
+                let up = if sg { 64 - bits } else { 63 - bits }
+                let by = made(mut st, EInt(1 << up), TInt)
+                let high = made(mut st, EBin(Mul, out, by), TInt)
+                let back = made(mut st, EInt(up), TInt)
+                out = made(mut st, EBin(Shr, high, back), TInt)
+            }
+            made(mut st, EMethod(out, "to_" + types.fixed_name(sg, bits).to_lower(), sp, []), base)
+        },
         _ => out,
     }
 }

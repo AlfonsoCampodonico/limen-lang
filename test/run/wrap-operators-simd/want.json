@@ -1,0 +1,9 @@
+{
+  "kind": "errs",
+  "file": "wrap-operators-simd.lmn",
+  "grants": [],
+  "args": [],
+  "codes": [
+    "E0201"
+  ]
+}

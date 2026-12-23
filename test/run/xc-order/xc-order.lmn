@@ -37,9 +37,9 @@ fn bits(x: Float) -> Str {
 fn digest(xs: List[Str]) -> Int {
     let mut h = 7
     for x in xs {
-        h = h * 1000003 + x.len()
+        h = h *% 1000003 +% x.len()
         for c in x.bytes() {
-            h = h * 31 + c
+            h = h *% 31 +% c
         }
     }
     h

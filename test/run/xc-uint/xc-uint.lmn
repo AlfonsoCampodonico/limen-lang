@@ -37,9 +37,9 @@ fn bits(x: Float) -> Str {
 fn digest(xs: List[Str]) -> Int {
     let mut h = 7
     for x in xs {
-        h = h * 1000003 + x.len()
+        h = h *% 1000003 +% x.len()
         for c in x.bytes() {
-            h = h * 31 + c
+            h = h *% 31 +% c
         }
     }
     h
@@ -53,7 +53,7 @@ fn u8_one(out: Stdout, a: UInt8) {
 
 fn u8_pair(out: Stdout, a: UInt8, b: UInt8) {
     let d = if b != (0).to_uint8() { "{a / b} {a % b}" } else { "-" }
-    out.print("u8 {a} {b} -> {a + b} {a - b} {a * b} {d} {a << b} {a >> b} {a & b} {a | b} {a ^ b} {a.min(b)} {a.max(b)} {a < b} {a <= b} {a > b} {a >= b} {a == b} {a != b}")
+    out.print("u8 {a} {b} -> {a +% b} {a -% b} {a *% b} {d} {a << b} {a >> b} {a & b} {a | b} {a ^ b} {a.min(b)} {a.max(b)} {a < b} {a <= b} {a > b} {a >= b} {a == b} {a != b}")
 }
 
 fn u8_ra_0() -> List[UInt8] {
@@ -194,7 +194,7 @@ fn u16_one(out: Stdout, a: UInt16) {
 
 fn u16_pair(out: Stdout, a: UInt16, b: UInt16) {
     let d = if b != (0).to_uint16() { "{a / b} {a % b}" } else { "-" }
-    out.print("u16 {a} {b} -> {a + b} {a - b} {a * b} {d} {a << b} {a >> b} {a & b} {a | b} {a ^ b} {a.min(b)} {a.max(b)} {a < b} {a <= b} {a > b} {a >= b} {a == b} {a != b}")
+    out.print("u16 {a} {b} -> {a +% b} {a -% b} {a *% b} {d} {a << b} {a >> b} {a & b} {a | b} {a ^ b} {a.min(b)} {a.max(b)} {a < b} {a <= b} {a > b} {a >= b} {a == b} {a != b}")
 }
 
 fn u16_ra_0() -> List[UInt16] {
@@ -335,7 +335,7 @@ fn u32_one(out: Stdout, a: UInt32) {
 
 fn u32_pair(out: Stdout, a: UInt32, b: UInt32) {
     let d = if b != (0).to_uint32() { "{a / b} {a % b}" } else { "-" }
-    out.print("u32 {a} {b} -> {a + b} {a - b} {a * b} {d} {a << b} {a >> b} {a & b} {a | b} {a ^ b} {a.min(b)} {a.max(b)} {a < b} {a <= b} {a > b} {a >= b} {a == b} {a != b}")
+    out.print("u32 {a} {b} -> {a +% b} {a -% b} {a *% b} {d} {a << b} {a >> b} {a & b} {a | b} {a ^ b} {a.min(b)} {a.max(b)} {a < b} {a <= b} {a > b} {a >= b} {a == b} {a != b}")
 }
 
 fn u32_ra_0() -> List[UInt32] {
@@ -476,7 +476,7 @@ fn u64_one(out: Stdout, a: UInt64) {
 
 fn u64_pair(out: Stdout, a: UInt64, b: UInt64) {
     let d = if b != (0).to_uint64() { "{a / b} {a % b}" } else { "-" }
-    out.print("u64 {a} {b} -> {a + b} {a - b} {a * b} {d} {a << b} {a >> b} {a & b} {a | b} {a ^ b} {a.min(b)} {a.max(b)} {a < b} {a <= b} {a > b} {a >= b} {a == b} {a != b}")
+    out.print("u64 {a} {b} -> {a +% b} {a -% b} {a *% b} {d} {a << b} {a >> b} {a & b} {a | b} {a ^ b} {a.min(b)} {a.max(b)} {a < b} {a <= b} {a > b} {a >= b} {a == b} {a != b}")
 }
 
 fn u64_ra_0() -> List[UInt64] {

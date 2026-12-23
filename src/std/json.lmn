@@ -348,7 +348,7 @@ fn put_int_at(mut b: Bytes, at: Int, n: Int) -> Int {
         return put_digits(mut b, at, n, 1)
     }
     // the smallest Int has no positive
-    if n == -n {
+    if n < -9223372036854775807 {
         return put_text_at(mut b, at, n.to_str())
     }
     b[at] = 45
@@ -372,7 +372,7 @@ fn put_digits(mut b: Bytes, at: Int, n: Int, width: Int) -> Int {
     while i > at {
         let q = m / 10
         i = i - 1
-        b[i] = 48 + m - q * 10
+        b[i] = 48 + (m - q * 10)
         m = q
     }
     at + k

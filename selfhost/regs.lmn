@@ -113,7 +113,7 @@ fn become(mut self: Live, next: List[Int], i: Int) {
         let mut gone = self.now[w] & (-1 - next[w])
         while gone != 0 {
             let b = lowest(gone)
-            gone = gone & (gone - 1)
+            gone = gone ^ (1 << b)
             self.close(w * 64 + b, 4 * i + 4)
         }
         self.join(next, w, i)
@@ -125,7 +125,7 @@ fn join(mut self: Live, next: List[Int], w: Int, i: Int) {
     let mut more = next[w] & (-1 - self.now[w])
     while more != 0 {
         let b = lowest(more)
-        more = more & (more - 1)
+        more = more ^ (1 << b)
         self.read(w * 64 + b, 4 * i + 4)
     }
 }
@@ -291,7 +291,7 @@ struct Alloc {
 fn range_mask(w: Int, from: Int, to: Int) -> Int {
     let lo = if w == from >> 6 { -1 << (from & 63) } else { -1 }
     let last = to - 1
-    let hi = if w == last >> 6 && last & 63 != 63 { (1 << ((last & 63) + 1)) - 1 } else { -1 }
+    let hi = if w == last >> 6 { (-1).shift_right_unsigned(63 - (last & 63)) } else { -1 }
     lo & hi
 }
 
@@ -404,8 +404,9 @@ pub fn allocate(mut f: lir.Fun, m: Machine) -> Places {
                 for w in 0..<words {
                     let mut x = l.now[w]
                     while x != 0 {
-                        let v = w * 64 + lowest(x)
-                        x = x & (x - 1)
+                        let b = lowest(x)
+                        let v = w * 64 + b
+                        x = x ^ (1 << b)
                         if has(top_live[s.e], v) {
                             // the jumps back said so
                             continue

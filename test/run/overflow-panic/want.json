@@ -1,0 +1,9 @@
+{
+  "kind": "panics",
+  "file": "overflow-panic.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "",
+  "stderr_prefix": "panic: integer overflow\n  --> overflow-panic.lmn:2:",
+  "exit": 1
+}

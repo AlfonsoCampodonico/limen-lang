@@ -10,7 +10,6 @@
 // key goes in bucket `hash land (buckets - 1)`, at the front, and doubling
 // keeps the order inside a bucket. Listing goes through the buckets in
 // order, each from its front.
-
 use wrapping
 
 // The keys of a table that got them in this order, each once, in the
@@ -28,7 +27,7 @@ pub fn order(keys: List[Str]) -> List[Str] {
 
 // What Hashtbl.hash gives for a string: MurmurHash3's mixing of its bytes,
 // four at a time, then of its length. A 32-bit word is an Int from 0 to
-// 2^32 - 1, kept there with `& mask()`; Int arithmetic wraps at 64 bits,
+// 2^32 - 1, kept there with `& mask()`; `wrapping.mul` keeps the low 64 bits,
 // which keeps the low 32 bits of a product right.
 pub fn hash(s: Str) -> Int {
     let bs = s.bytes()
