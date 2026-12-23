@@ -25,6 +25,7 @@ static BOOL ui_wanted, ui_over, ui_isopen;   // under ui_mu
 static NSString *ui_name;                    // too: the first window's title
 static UiEvent ui_event;
 static BOOL ui_applying;
+#include "limen_ui_board.h"
 static NSWindow *ui_window;   // the first, number 0
 static uint64_t ui_acked, ui_nth;   // when, and which window this is
 
@@ -128,6 +129,7 @@ static NSImage *ui_icon(NSString *names, NSString *text) {
 @end
 static NSMutableDictionary<NSNumber *, LimenWin *> *ui_wins;
 static int ui_front;   // whose menus are in the bar
+static int ui_asked;   // the canvas whose menu the other button brought up
 static void ui_bar(LimenWin *w);
 static LimenWin *ui_win_of(NSWindow *x) {
   for (LimenWin *w in ui_wins.allValues) if (w.window == x) return w;
@@ -153,18 +155,8 @@ static LimenWindow *ui_target;
 - (NSSize)intrinsicContentSize { return self.image ? super.intrinsicContentSize : NSMakeSize(NSViewNoIntrinsicMetric, NSViewNoIntrinsicMetric); }
 @end
 
-// A drawing: as large as it says, or smaller where there is less room, and
-// larger when it grows.
-@interface LimenSketch : NSView
-@property UiSketch *sketch;
-@property BOOL grows, hears, off;
-@property (weak) LimenUi *of;
-@end
-@implementation LimenSketch
-- (BOOL)isFlipped { return YES; }
-- (BOOL)isAccessibilityElement { return YES; }
-- (NSSize)intrinsicContentSize { return self.sketch ? NSMakeSize(self.sketch->width, self.sketch->height) : NSMakeSize(NSViewNoIntrinsicMetric, NSViewNoIntrinsicMetric); }
-- (void)dealloc { ui_sketch_free(_sketch); }
+// ---------- drawings ----------
+
 static NSColor *sketch_color(const UiMark *m) {
   NSColor *c;
   switch (m->color) {
@@ -178,6 +170,9 @@ static NSColor *sketch_color(const UiMark *m) {
     case UI_BLUE: c = NSColor.systemBlueColor; break;
     case UI_PURPLE: c = NSColor.systemPurpleColor; break;
     case UI_GREY: c = NSColor.systemGrayColor; break;
+    case UI_PAPER: c = NSColor.textBackgroundColor; break;
+    case UI_PINK: c = NSColor.systemPinkColor; break;
+    case UI_TEAL: c = NSColor.systemTealColor; break;
     default: c = [NSColor colorWithSRGBRed:(m->color >> 16 & 255) / 255.0 green:(m->color >> 8 & 255) / 255.0 blue:(m->color & 255) / 255.0 alpha:1];
   }
   if (m->much >= 1) return c;
@@ -185,18 +180,32 @@ static NSColor *sketch_color(const UiMark *m) {
   c = [c colorUsingColorSpace:NSColorSpace.sRGBColorSpace] ?: c;
   return [c colorWithAlphaComponent:c.alphaComponent * MAX(m->much, 0)];
 }
-- (void)drawRect:(NSRect)dirty {
-  UiSketch *k = self.sketch;
-  double x = 0, y = 0, by = k ? ui_sketch_fit(k, NSWidth(self.bounds), NSHeight(self.bounds), self.grows, &x, &y) : 0;
-  if (by <= 0) return;
-  [NSGraphicsContext saveGraphicsState];
-  NSRectClip(NSMakeRect(x, y, k->width * by, k->height * by));
-  NSAffineTransform *t = [NSAffineTransform transform];
-  [t translateXBy:x yBy:y];
-  [t scaleBy:by];
-  [t concat];
+// The system's font so large, bold (1), italic (2) or both.
+static NSFont *sketch_font(double size, int face) {
+  static NSCache<NSString *, NSFont *> *had;
+  if (!had) had = [[NSCache alloc] init];
+  NSString *key = [NSString stringWithFormat:@"%d %g", face, size];
+  NSFont *f = [had objectForKey:key];
+  if (f) return f;
+  f = face & 1 ? [NSFont boldSystemFontOfSize:size] : [NSFont systemFontOfSize:size];
+  if (face & 2) f = [NSFont fontWithDescriptor:[f.fontDescriptor fontDescriptorWithSymbolicTraits:f.fontDescriptor.symbolicTraits | NSFontDescriptorTraitItalic] size:size] ?: f;
+  [had setObject:f forKey:key];
+  return f;
+}
+static void sketch_marks(const UiSketch *k) {
+  int deep = 0;
   for (int i = 0; i < k->n; i++) {
     const UiMark *m = &k->marks[i];
+    if (m->kind == '(') {
+      [NSGraphicsContext saveGraphicsState];
+      NSRectClip(CGRectStandardize(NSMakeRect(m->x, m->y, m->w, m->h)));
+      deep++;
+      continue;
+    }
+    if (m->kind == ')') {
+      if (deep) { [NSGraphicsContext restoreGraphicsState]; deep--; }
+      continue;
+    }
     NSColor *c = sketch_color(m);
     [c set];
     NSBezierPath *p = [NSBezierPath bezierPath];
@@ -222,13 +231,39 @@ static NSColor *sketch_color(const UiMark *m) {
       case 'w': {
         if (m->w <= 0) break;
         NSAttributedString *s = [[NSAttributedString alloc] initWithString:ui_string(m->text, strlen(m->text))
-                                                                attributes:@{ NSFontAttributeName: [NSFont systemFontOfSize:m->w], NSForegroundColorAttributeName: c }];
+                                                                attributes:@{ NSFontAttributeName: sketch_font(m->w, m->face), NSForegroundColorAttributeName: c }];
         NSSize z = s.size;
         [s drawAtPoint:NSMakePoint(m->x - z.width * m->side / 2, m->y - z.height / 2)];
         break;
       }
     }
   }
+  while (deep--) [NSGraphicsContext restoreGraphicsState];
+}
+
+// A drawing: as large as it says, or smaller where there is less room, and
+// larger when it grows.
+@interface LimenSketch : NSView
+@property UiSketch *sketch;
+@property BOOL grows, hears, off;
+@property (weak) LimenUi *of;
+@end
+@implementation LimenSketch
+- (BOOL)isFlipped { return YES; }
+- (BOOL)isAccessibilityElement { return YES; }
+- (NSSize)intrinsicContentSize { return self.sketch ? NSMakeSize(self.sketch->width, self.sketch->height) : NSMakeSize(NSViewNoIntrinsicMetric, NSViewNoIntrinsicMetric); }
+- (void)dealloc { ui_sketch_free(_sketch); }
+- (void)drawRect:(NSRect)dirty {
+  UiSketch *k = self.sketch;
+  double x = 0, y = 0, by = k ? ui_sketch_fit(k, NSWidth(self.bounds), NSHeight(self.bounds), self.grows, &x, &y) : 0;
+  if (by <= 0) return;
+  [NSGraphicsContext saveGraphicsState];
+  NSRectClip(NSMakeRect(x, y, k->width * by, k->height * by));
+  NSAffineTransform *t = [NSAffineTransform transform];
+  [t translateXBy:x yBy:y];
+  [t scaleBy:by];
+  [t concat];
+  sketch_marks(k);
   [NSGraphicsContext restoreGraphicsState];
 }
 - (void)mouseDown:(NSEvent *)e {
@@ -284,7 +319,407 @@ static NSColor *sketch_color(const UiMark *m) {
 - (void)tableViewSelectionDidChange:(NSNotification *)n { [self did:((NSTableView *)self.inner).selectedRow text:""]; }
 @end
 
+// ---------- canvases ----------
+
+// How far into a text so many bytes of its UTF-8 are, and the other way.
+static NSUInteger ui_units(NSString *s, NSInteger bytes) {
+  NSUInteger i = 0;
+  while (i < s.length && bytes > 0) {
+    unichar c = [s characterAtIndex:i];
+    BOOL pair = CFStringIsSurrogateHighCharacter(c) && i + 1 < s.length;
+    bytes -= c < 0x80 ? 1 : c < 0x800 ? 2 : pair ? 4 : 3;
+    i += pair ? 2 : 1;
+  }
+  return i;
+}
+static long long ui_bytes(NSString *s, NSUInteger units) {
+  long long n = 0;
+  for (NSUInteger i = 0; i < units && i < s.length; i++) {
+    unichar c = [s characterAtIndex:i];
+    BOOL pair = CFStringIsSurrogateHighCharacter(c) && i + 1 < s.length;
+    n += c < 0x80 ? 1 : c < 0x800 ? 2 : pair ? 4 : 3;
+    if (pair) i++;
+  }
+  return n;
+}
+static int ui_held(NSEvent *e) {
+  NSEventModifierFlags f = e.modifierFlags;
+  return (f & NSEventModifierFlagShift ? UI_SHIFT : 0) | (f & NSEventModifierFlagOption ? UI_ALT : 0) | (f & NSEventModifierFlagCommand ? UI_COMMAND : 0);
+}
+// A key by the name the program knows it by, or nil for one that types.
+static NSString *ui_key(NSEvent *e) {
+  NSString *s = e.charactersIgnoringModifiers;
+  if (!s.length) return nil;
+  unichar c = [s characterAtIndex:0];
+  if (c >= NSF1FunctionKey && c <= NSF12FunctionKey) return [NSString stringWithFormat:@"F%d", c - NSF1FunctionKey + 1];
+  switch (c) {
+    case NSLeftArrowFunctionKey: return @"Left";
+    case NSRightArrowFunctionKey: return @"Right";
+    case NSUpArrowFunctionKey: return @"Up";
+    case NSDownArrowFunctionKey: return @"Down";
+    case NSHomeFunctionKey: return @"Home";
+    case NSEndFunctionKey: return @"End";
+    case NSPageUpFunctionKey: return @"PageUp";
+    case NSPageDownFunctionKey: return @"PageDown";
+    case NSDeleteFunctionKey: return @"Delete";
+    case NSDeleteCharacter: case NSBackspaceCharacter: return @"Backspace";
+    case NSCarriageReturnCharacter: case NSNewlineCharacter: case NSEnterCharacter: return @"Enter";
+    case NSTabCharacter: case NSBackTabCharacter: return @"Tab";
+    case 0x1b: return @"Escape";
+  }
+  return nil;
+}
+
+@class LimenCanvas;
+// The field of a canvas, and the text view that edits it: one of its own, so
+// that the program can have a key before the text does, with an undo of its
+// own, and which writes what is typed: no curly quotes in a formula.
+@interface LimenEditor : NSTextView
+@property (weak) LimenCanvas *canvas;
+@property NSUndoManager *undoing;
+@end
+@interface LimenEdit : NSTextField
+@property LimenEditor *editor;
+@end
+@implementation LimenEdit
+@end
+// The ground the field is in the middle of.
+@interface LimenPaper : NSView
+@end
+@implementation LimenPaper
+- (BOOL)isFlipped { return YES; }
+- (void)drawRect:(NSRect)dirty { [NSColor.textBackgroundColor set]; NSRectFill(self.bounds); }
+- (void)mouseDown:(NSEvent *)e {}   // not the canvas's
+@end
+
+@interface LimenCanvas : NSView <NSTextInputClient> {
+@public
+  UiBoard board;
+}
+@property UiSketch *sketch;
+@property BOOL off, seen;             // seen: it has had the keyboard once
+@property (weak) LimenUi *of;
+@property LimenPaper *paper;          // the field and its ground, while there
+@property LimenEdit *edit;
+@property NSArray<NSString *> *takes;
+@property NSInteger from, to;         // what the program has selected, in bytes
+@property NSString *was;              // the field's text as last said or given
+@property NSRange at;                 // and what is selected in it
+@property BOOL changed, telling;      // since then; and it will be said
+@property NSString *marked;           // what an input method has not finished
+@property NSPoint last, aside;        // where the pointer was, and the menu goes
+@property NSTimer *held;              // while the button is down
+@property NSTimeInterval moved;
+- (void)focus;
+- (void)pressed:(NSString *)key with:(NSEvent *)e;
+@end
+
+@implementation LimenEditor
+- (NSUndoManager *)undoManager {
+  if (!self.undoing) self.undoing = [[NSUndoManager alloc] init];
+  return self.undoing;
+}
+- (void)undo:(id)sender { if (self.undoManager.canUndo) [self.undoManager undo]; }
+- (void)redo:(id)sender { if (self.undoManager.canRedo) [self.undoManager redo]; }
+- (BOOL)validateMenuItem:(NSMenuItem *)it {
+  if (it.action == @selector(undo:)) return self.undoManager.canUndo;
+  if (it.action == @selector(redo:)) return self.undoManager.canRedo;
+  return [super validateMenuItem:it];
+}
+- (void)keyDown:(NSEvent *)e {
+  LimenCanvas *c = self.canvas;
+  // a key that ends or moves in what an input method is at is that one's
+  if (c && !self.hasMarkedText) {
+    NSString *k = ui_key(e) ?: (ui_held(e) & UI_COMMAND ? nil : e.characters);
+    if (k.length && [c.takes containsObject:k]) { [c pressed:k with:e]; return; }
+  }
+  [super keyDown:e];
+}
+@end
+
+@implementation LimenCanvas
+- (instancetype)init {
+  if (!(self = [super initWithFrame:NSZeroRect])) return nil;
+  self.wantsLayer = YES;
+  self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawDuringViewResize;
+  // since macOS 14 a view draws outside itself unless it says so
+  if ([self respondsToSelector:NSSelectorFromString(@"setClipsToBounds:")]) [self setValue:@YES forKey:@"clipsToBounds"];
+  self.layer.masksToBounds = YES;
+  self.focusRingType = NSFocusRingTypeNone;
+  [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(edited:) name:NSTextViewDidChangeSelectionNotification object:nil];
+  [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(edited:) name:NSTextDidChangeNotification object:nil];
+  [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(recolour:) name:NSSystemColorsDidChangeNotification object:nil];
+  return self;
+}
+- (void)dealloc {
+  [NSNotificationCenter.defaultCenter removeObserver:self];
+  [_held invalidate];
+  ui_sketch_free(_sketch);
+}
+- (BOOL)isFlipped { return YES; }
+- (BOOL)isAccessibilityElement { return YES; }
+- (void)recolour:(NSNotification *)n { self.needsDisplay = YES; }
+- (void)viewDidChangeEffectiveAppearance { [super viewDidChangeEffectiveAppearance]; self.needsDisplay = self.paper.needsDisplay = YES; }
+- (void)setFrameSize:(NSSize)z {
+  [super setFrameSize:z];
+  self.needsDisplay = YES;
+  ui_board_size(&board, z.width, z.height);
+}
+- (void)viewDidMoveToWindow {
+  [super viewDidMoveToWindow];
+  if (!self.window) { [self.held invalidate]; self.held = nil; }
+}
+- (void)drawRect:(NSRect)dirty {
+  if (!self.sketch) return;
+  [NSGraphicsContext saveGraphicsState];
+  NSRectClip(self.bounds);
+  sketch_marks(self.sketch);
+  [NSGraphicsContext restoreGraphicsState];
+}
+
+// ---------- the keyboard
+
+// While the field is there it has the keyboard, also after a click beside it.
+- (BOOL)acceptsFirstResponder { return !self.off && !self.edit; }
+- (BOOL)resignFirstResponder {
+  if (self.marked) { self.marked = nil; [self.inputContext discardMarkedText]; }
+  return [super resignFirstResponder];
+}
+- (BOOL)editing { return self.edit && self.edit.currentEditor && self.window.firstResponder == self.edit.currentEditor; }
+- (void)focus {
+  if (!self.window || self.off) return;
+  if (!self.edit) {
+    if (self.window.firstResponder != self) [self.window makeFirstResponder:self];
+  } else if (!self.editing) {
+    BOOL was = ui_applying;
+    ui_applying = YES;   // taking the keyboard selects all, which the user did not
+    [self.window makeFirstResponder:self.edit];
+    [self select];
+    ui_applying = was;
+  }
+}
+- (void)pressed:(NSString *)key with:(NSEvent *)e {
+  [self tell];
+  ui_board_text(&board, UI_PRESSED, 0, e ? ui_held(e) : 0, 0, key.UTF8String);
+}
+- (void)keyDown:(NSEvent *)e {
+  if (self.off) return;
+  if (!self.marked) {
+    NSString *k = ui_key(e);
+    if (k) { [self pressed:k with:e]; return; }
+    // a shortcut that no menu has
+    if (ui_held(e) & UI_COMMAND) { [super keyDown:e]; return; }
+  }
+  // the rest goes through the input methods, dead keys too: insertText: below
+  [self interpretKeyEvents:@[e]];
+}
+- (void)insertText:(id)text replacementRange:(NSRange)r {
+  NSString *s = [text isKindOfClass:NSAttributedString.class] ? ((NSAttributedString *)text).string : text;
+  self.marked = nil;
+  // a key that types nothing can come as a character of its own
+  unichar c = s.length ? [s characterAtIndex:0] : 0;
+  if (c < 0x20 || c == 0x7f || (c >= 0xf700 && c <= 0xf7ff)) return;
+  NSEvent *e = NSApp.currentEvent;
+  if (!self.off) [self pressed:s with:e.type == NSEventTypeKeyDown ? e : nil];
+}
+- (void)doCommandBySelector:(SEL)s {}
+- (void)setMarkedText:(id)text selectedRange:(NSRange)at replacementRange:(NSRange)r {
+  NSString *s = [text isKindOfClass:NSAttributedString.class] ? ((NSAttributedString *)text).string : text;
+  self.marked = s.length ? s : nil;
+}
+- (void)unmarkText { self.marked = nil; }
+- (BOOL)hasMarkedText { return self.marked != nil; }
+- (NSRange)markedRange { return self.marked ? NSMakeRange(0, self.marked.length) : NSMakeRange(NSNotFound, 0); }
+- (NSRange)selectedRange { return NSMakeRange(self.marked.length, 0); }
+- (NSArray<NSAttributedStringKey> *)validAttributesForMarkedText { return @[]; }
+- (NSAttributedString *)attributedSubstringForProposedRange:(NSRange)r actualRange:(NSRangePointer)a { return nil; }
+- (NSUInteger)characterIndexForPoint:(NSPoint)p { return NSNotFound; }
+// where an input method shows its choices: by the last click
+- (NSRect)firstRectForCharacterRange:(NSRange)r actualRange:(NSRangePointer)a {
+  return [self.window convertRectToScreen:[self convertRect:NSMakeRect(self.last.x, self.last.y, 1, 16) toView:nil]];
+}
+
+// ---------- the pointer
+
+- (NSPoint)place:(NSEvent *)e { return [self convertPoint:e.locationInWindow fromView:nil]; }
+- (void)mouseDown:(NSEvent *)e {
+  if (self.off) return;
+  if (e.modifierFlags & NSEventModifierFlagControl) { [self rightMouseDown:e]; return; }
+  [self focus];
+  [self tell];
+  self.last = [self place:e];
+  self.moved = NSProcessInfo.processInfo.systemUptime;
+  ui_board_down(&board, self.last.x, self.last.y, (int)e.clickCount, ui_held(e));
+  // held still outside, it says where it is again and again
+  [self.held invalidate];
+  __weak LimenCanvas *me = self;
+  self.held = [NSTimer timerWithTimeInterval:0.04 repeats:YES block:^(NSTimer *t) {
+    LimenCanvas *c = me;
+    if (!c) { [t invalidate]; return; }
+    if (!(NSEvent.pressedMouseButtons & 1)) { [c released]; return; }   // it went up unseen
+    if (!NSPointInRect(c.last, c.bounds) && NSProcessInfo.processInfo.systemUptime - c.moved > 0.03) ui_board_move(&c->board, c.last.x, c.last.y);
+  }];
+  [NSRunLoop.mainRunLoop addTimer:self.held forMode:NSRunLoopCommonModes];
+}
+- (void)mouseDragged:(NSEvent *)e {
+  if (!self.held) return;
+  self.last = [self place:e];
+  self.moved = NSProcessInfo.processInfo.systemUptime;
+  ui_board_move(&board, self.last.x, self.last.y);
+}
+- (void)mouseUp:(NSEvent *)e {
+  if (!self.held) return;
+  self.last = [self place:e];
+  [self released];
+}
+- (void)released {
+  [self.held invalidate];
+  self.held = nil;
+  ui_board_at(&board, UI_UP, self.last.x, self.last.y);
+}
+- (void)rightMouseDown:(NSEvent *)e {
+  if (self.off) return;
+  [self focus];
+  [self tell];
+  self.last = self.aside = [self place:e];
+  ui_board_at(&board, UI_ASIDE, self.aside.x, self.aside.y);
+}
+- (void)scrollWheel:(NSEvent *)e {
+  if (self.off) { [super scrollWheel:e]; return; }
+  // a wheel counts lines, a trackpad points, those of its momentum too
+  double by = e.hasPreciseScrollingDeltas ? 1 : 16, x = -e.scrollingDeltaX * by, y = -e.scrollingDeltaY * by;
+  // fingers never go quite straight
+  if (fabs(y) > 2 * fabs(x)) x = 0; else if (fabs(x) > 2 * fabs(y)) y = 0;
+  ui_board_wheel(&board, x, y);
+}
+
+// ---------- the field
+
+// What the program says of it: its place, what is selected, its face, its
+// text and the keys the program takes; or nothing, and it goes. `late` when
+// the user has changed it since the program last heard.
+- (void)place:(NSArray<NSString *> *)f late:(BOOL)late {
+  if (f.count < 8) {
+    if (!self.edit) return;
+    // the keyboard comes back, unless the user took it elsewhere
+    BOOL mine = self.editing || self.window.firstResponder == self.window;
+    LimenPaper *paper = self.paper;
+    self.edit.editor.canvas = nil;
+    self.edit = nil;
+    self.paper = nil;
+    self.changed = NO;
+    if (mine) [self focus];
+    [paper removeFromSuperview];
+    return;
+  }
+  BOOL new = !self.edit;
+  if (new) {
+    LimenEdit *e = [[LimenEdit alloc] init];
+    e.bezeled = NO;
+    e.bordered = NO;
+    e.drawsBackground = NO;
+    e.focusRingType = NSFocusRingTypeNone;
+    e.cell.usesSingleLineMode = YES;
+    e.cell.wraps = NO;
+    e.cell.scrollable = YES;
+    LimenEditor *t = [[LimenEditor alloc] initWithFrame:NSZeroRect];
+    t.fieldEditor = YES;
+    t.richText = NO;
+    t.allowsUndo = YES;
+    t.automaticQuoteSubstitutionEnabled = NO;
+    t.automaticDashSubstitutionEnabled = NO;
+    t.automaticTextReplacementEnabled = NO;
+    t.automaticSpellingCorrectionEnabled = NO;
+    t.canvas = self;
+    e.editor = t;
+    self.edit = e;
+    self.paper = [[LimenPaper alloc] init];
+    [self.paper addSubview:e];
+    [self addSubview:self.paper];
+  }
+  LimenEdit *e = self.edit;
+  NSFont *font = sketch_font(13, f[6].intValue);
+  if (![e.font isEqual:font]) e.font = font;
+  NSRect r = CGRectStandardize(NSMakeRect(f[0].doubleValue, f[1].doubleValue, f[2].doubleValue, f[3].doubleValue));
+  CGFloat tall = ceil(e.cell.cellSize.height);
+  self.paper.frame = r;
+  e.frame = NSMakeRect(0, floor((NSHeight(r) - tall) / 2), NSWidth(r), tall);
+  self.takes = [f subarrayWithRange:NSMakeRange(8, f.count - 8)];
+  if (new || !late) {
+    self.from = f[4].integerValue;
+    self.to = f[5].integerValue;
+    NSTextView *t = (NSTextView *)e.currentEditor;
+    if (![t ? t.string : e.stringValue isEqual:f[7]]) {
+      e.stringValue = f[7];
+      [e.editor.undoManager removeAllActions];
+    }
+    self.was = f[7];
+    self.changed = NO;
+    if (t) [self select];
+  }
+  // it takes the keyboard as it comes, and not from another widget after
+  if (new && self.window) [self focus];
+}
+- (void)select {
+  NSTextView *t = (NSTextView *)self.edit.currentEditor;
+  if (!t) return;
+  NSUInteger a = ui_units(t.string, MIN(self.from, self.to)), b = ui_units(t.string, MAX(self.from, self.to));
+  self.at = NSMakeRange(a, b - a);
+  if (!NSEqualRanges(t.selectedRange, self.at)) t.selectedRange = self.at;
+  [t scrollRangeToVisible:NSMakeRange(ui_units(t.string, self.to), 0)];
+}
+// The text or what is selected changed. The two come one after the other, so
+// the program hears of both a moment later, and of what an input method is
+// at once that is done.
+- (void)edited:(NSNotification *)n {
+  NSTextView *t = (NSTextView *)self.edit.currentEditor;
+  if (ui_applying || !t || n.object != t) return;
+  if (!self.changed && NSEqualRanges(t.selectedRange, self.at) && [t.string isEqual:self.was]) return;
+  self.of.seq++;   // what the program says from before this is late
+  self.changed = YES;
+  if (self.telling) return;
+  self.telling = YES;
+  __weak LimenCanvas *me = self;
+  dispatch_async(dispatch_get_main_queue(), ^{ LimenCanvas *c = me; c.telling = NO; [c tell]; });
+}
+- (void)tell {
+  NSTextView *t = (NSTextView *)self.edit.currentEditor;
+  if (!self.changed || !t || t.hasMarkedText) return;
+  self.changed = NO;
+  self.was = [t.string copy];
+  self.at = t.selectedRange;
+  ui_board_text(&board, UI_EDITED, self.of.seq, ui_bytes(self.was, self.at.location), ui_bytes(self.was, NSMaxRange(self.at)), self.was.UTF8String);
+}
+@end
+
+// ---------- the keys for text
+
+// Cut, copy, paste and the rest are the text's while the user is in one,
+// though the program's menus have the same keys; elsewhere the program's.
+// What such a key does to a text, or NULL for another key.
+static SEL ui_text_does(NSString *key, NSEventModifierFlags with) {
+  with &= NSEventModifierFlagCommand | NSEventModifierFlagShift | NSEventModifierFlagOption | NSEventModifierFlagControl;
+  key = key.lowercaseString;
+  if (with == (NSEventModifierFlagCommand | NSEventModifierFlagShift) && [key isEqual:@"z"]) return NSSelectorFromString(@"redo:");
+  if (with != NSEventModifierFlagCommand) return NULL;
+  if ([key isEqual:@"x"]) return @selector(cut:);
+  if ([key isEqual:@"c"]) return @selector(copy:);
+  if ([key isEqual:@"v"]) return @selector(paste:);
+  if ([key isEqual:@"a"]) return @selector(selectAll:);
+  if ([key isEqual:@"z"]) return NSSelectorFromString(@"undo:");
+  return NULL;
+}
+// Is the user in a text that it is for? One to read is only copied.
+static BOOL ui_in_text(SEL does) {
+  NSText *t = (NSText *)NSApp.keyWindow.firstResponder;
+  if (!does || ![t isKindOfClass:NSText.class]) return NO;
+  return t.editable || (t.selectable && (does == @selector(copy:) || does == @selector(selectAll:)));
+}
+
 @implementation LimenWindow
+- (id)windowWillReturnFieldEditor:(NSWindow *)x toObject:(id)client {
+  return [client isKindOfClass:LimenEdit.class] ? ((LimenEdit *)client).editor : nil;
+}
 - (BOOL)windowShouldClose:(NSWindow *)x {   // the program closes it
   LimenWin *w = ui_win_of(x);
   if (w) ui_event(0, 0, w.ident, "");
@@ -300,7 +735,13 @@ static NSColor *sketch_color(const UiMark *m) {
   if (ui_window) ui_event(0, 0, 0, "");
   return NSTerminateCancel;
 }
-- (void)chosen:(NSMenuItem *)it { ui_event(-4, ui_front, it.tag, ((NSString *)it.representedObject).UTF8String); }
+- (void)chosen:(NSMenuItem *)it {
+  SEL does = ui_text_does(it.keyEquivalent, it.keyEquivalentModifierMask);
+  if (ui_in_text(does)) { [NSApp sendAction:does to:nil from:it]; return; }
+  ui_event(-4, ui_front, it.tag, ((NSString *)it.representedObject).UTF8String);
+}
+// a line of the menu that the other button brought up
+- (void)picked:(NSMenuItem *)it { ui_event(-7, ui_asked, it.tag, ((NSString *)it.representedObject).UTF8String); }
 - (BOOL)applicationSupportsSecureRestorableState:(NSApplication *)a { return YES; }
 @end
 
@@ -429,6 +870,16 @@ static void ui_new(int ident, char kind) {
       v.accessibilityRole = NSAccessibilityImageRole;
       [v setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow - 10 forOrientation:NSLayoutConstraintOrientationHorizontal];
       [v setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow - 10 forOrientation:NSLayoutConstraintOrientationVertical];
+      x = v;
+      break;
+    }
+    case 'v': {
+      LimenCanvas *v = [[LimenCanvas alloc] init];
+      v.of = u;
+      v->board.id = ident;
+      v.accessibilityRole = NSAccessibilityGroupRole;
+      [v.heightAnchor constraintGreaterThanOrEqualToConstant:80].active = YES;
+      [v.widthAnchor constraintGreaterThanOrEqualToConstant:120].active = YES;
       x = v;
       break;
     }
@@ -631,7 +1082,7 @@ static void ui_text(LimenUi *u, NSString *s, BOOL more) {
       break;
     }
     case 'h': case 'l': ((NSTextField *)u.inner).stringValue = s; break;
-    case 'd': u.inner.accessibilityLabel = s; break;
+    case 'd': case 'v': u.inner.accessibilityLabel = s; break;
     case 'i':
       u.inner.accessibilityLabel = s;
       for (NSView *k in u.inner.subviews) if ([k isKindOfClass:NSTextField.class]) ((NSTextField *)k).stringValue = s;
@@ -678,12 +1129,16 @@ static void ui_usable(LimenUi *u) {
   for (LimenUi *b = u; b; b = b.box) yes = yes && !b.off;
   if ([u.inner isKindOfClass:NSControl.class]) ((NSControl *)u.inner).enabled = yes;
   if (u.kind == 'd') { ((LimenSketch *)u.inner).off = !yes; u.inner.alphaValue = yes ? 1 : 0.5; }
+  if (u.kind == 'v') { ((LimenCanvas *)u.inner).off = !yes; u.inner.alphaValue = yes ? 1 : 0.5; }
   for (LimenUi *k in u.kids) ui_usable(k);
 }
 // ---------- the program's menus ----------
 
 static NSMutableArray<NSMenuItem *> *ui_added;   // to the menus every program has
-static void ui_menu(NSMenu *m, NSArray<NSString *> *f, NSUInteger *i, BOOL ours) {
+static NSMutableSet<NSString *> *ui_taken;       // what those do to a text whose keys the program's have
+// `ours` is for a menu that is not one every program has; what is chosen
+// does `act`.
+static void ui_menu(NSMenu *m, NSArray<NSString *> *f, NSUInteger *i, BOOL ours, SEL act) {
   for (; *i * 4 + 4 < f.count; (*i)++) {
     NSString *kind = f[*i * 4 + 1], *text = f[*i * 4 + 2], *keys = f[*i * 4 + 3].lowercaseString, *state = f[*i * 4 + 4];
     if ([kind isEqual:@">"]) return;
@@ -694,7 +1149,7 @@ static void ui_menu(NSMenu *m, NSArray<NSString *> *f, NSUInteger *i, BOOL ours)
       NSMenu *sub = [[NSMenu alloc] initWithTitle:text];
       sub.autoenablesItems = NO;
       (*i)++;
-      ui_menu(sub, f, i, YES);
+      ui_menu(sub, f, i, YES, act);
       it.submenu = sub;
     } else if (![kind isEqual:@"-"]) {
       it.representedObject = text;
@@ -703,7 +1158,7 @@ static void ui_menu(NSMenu *m, NSArray<NSString *> *f, NSUInteger *i, BOOL ours)
       // in a menu every program has, what can be used is asked for: one
       // without an action cannot
       BOOL use = [state containsString:@"u"];
-      it.action = use ? @selector(chosen:) : nil;
+      it.action = use ? act : nil;
       it.enabled = use;
       it.state = [state containsString:@"t"] ? NSControlStateValueOn : NSControlStateValueOff;
       NSEventModifierFlags with = NSEventModifierFlagCommand;
@@ -715,6 +1170,8 @@ static void ui_menu(NSMenu *m, NSArray<NSString *> *f, NSUInteger *i, BOOL ours)
       if (keys.length && [keys rangeOfComposedCharacterSequenceAtIndex:0].length == keys.length) {
         it.keyEquivalent = keys;
         it.keyEquivalentModifierMask = with;
+        SEL does = act == @selector(chosen:) ? ui_text_does(keys, with) : NULL;
+        if (does) [ui_taken addObject:NSStringFromSelector(does)];
       }
     }
     [m addItem:it];
@@ -727,6 +1184,7 @@ static void ui_menus(NSArray<NSString *> *f) {
   NSMenu *bar = NSApp.mainMenu;
   for (NSMenuItem *it in ui_added) [it.menu removeItem:it];
   ui_added = [NSMutableArray array];
+  ui_taken = [NSMutableSet set];
   for (NSUInteger i = 0; i * 4 + 4 < f.count; i++) {
     NSString *title = f[i * 4 + 2];
     i++;
@@ -736,17 +1194,41 @@ static void ui_menus(NSArray<NSString *> *f) {
       NSMenuItem *line = NSMenuItem.separatorItem;
       [m addItem:line];
       [ui_added addObject:line];
-      ui_menu(m, f, &i, NO);
+      ui_menu(m, f, &i, NO, @selector(chosen:));
       continue;
     }
     m = [[NSMenu alloc] initWithTitle:title];
     m.autoenablesItems = NO;
-    ui_menu(m, f, &i, YES);
+    ui_menu(m, f, &i, YES, @selector(chosen:));
     NSMenuItem *it = [[NSMenuItem alloc] init];
     it.submenu = m;
     [bar insertItem:it atIndex:[title isEqual:@"File"] ? 1 : bar.numberOfItems - 1];
     [ui_added addObject:it];
   }
+  // Edit's own Copy goes while the program has one with its key: that one is
+  // the text's too (chosen:), and a line that is hidden has no key
+  for (NSMenuItem *top in bar.itemArray) for (NSMenuItem *it in top.submenu.itemArray)
+    if (it.target != ui_target && it.action && [@[@"undo:", @"redo:", @"cut:", @"copy:", @"paste:", @"selectAll:"] containsObject:NSStringFromSelector(it.action)])
+      it.hidden = [ui_taken containsObject:NSStringFromSelector(it.action)];
+}
+// The menu of a canvas, where the other button went down. Not from here: it
+// stays in its own loop until it goes, and the program's changes come in
+// meanwhile.
+static __weak NSMenu *ui_popped;   // the last, for dev/ui/drive_mac.m
+static void ui_pop(LimenUi *u, NSArray<NSString *> *f) {
+  NSMenu *m = [[NSMenu alloc] initWithTitle:@""];
+  m.autoenablesItems = NO;
+  NSUInteger i = 0;
+  ui_menu(m, [@[@"U"] arrayByAddingObjectsFromArray:f], &i, YES, @selector(picked:));
+  LimenCanvas *c = (LimenCanvas *)u.inner;
+  int ident = u.ident;
+  CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopDefaultMode, ^{
+    if (!c.window) return;
+    ui_asked = ident;
+    ui_popped = m;
+    [m popUpMenuPositioningItem:nil atLocation:c.aside inView:c];
+  });
+  CFRunLoopWakeUp(CFRunLoopGetMain());
 }
 // The menus for when `w` is in front.
 static void ui_bar(LimenWin *w) {
@@ -927,11 +1409,22 @@ static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
     case 'T': if (u.kind != 'f' || f[2].longLongValue >= u.seq) ui_text(u, f[3], NO); break;
     case 'V': if (f[2].longLongValue >= u.seq) ui_value(u, f[3].integerValue); break;
     case 'A': ui_text(u, f[2], YES); break;
-    case 'P': if (u.kind == 'd') ui_draw(u, raw, len); else ui_picture(u, raw, len); break;
+    case 'P':
+      if (u.kind == 'v') {
+        LimenCanvas *c = (LimenCanvas *)u.inner;
+        ui_sketch_free(c.sketch);
+        c.sketch = ui_sketch(raw, len);
+        c.needsDisplay = YES;
+        break;
+      }
+      if (u.kind == 'd') ui_draw(u, raw, len); else ui_picture(u, raw, len); break;
     case 'H':
       if (u.kind == 'a') { ((NSButton *)u.inner).image = ui_icon(f[2], nil); break; }
       ((NSTextField *)u.inner).placeholderString = f[2]; break;
     case 'R': ui_rows(u, (NSUInteger)f[2].integerValue, (NSUInteger)f[3].integerValue, [f subarrayWithRange:NSMakeRange(4, f.count - 4)]); break;
+    case 'K': [(LimenCanvas *)u.inner place:[f subarrayWithRange:NSMakeRange(3, f.count - 3)] late:f[2].longLongValue < u.seq]; break;
+    case 'Y': ui_board_heard(&((LimenCanvas *)u.inner)->board, f[2].longLongValue); break;
+    case 'U': ui_pop(u, [f subarrayWithRange:NSMakeRange(2, f.count - 2)]); break;
     case 'E': u.off = !f[2].boolValue; ui_usable(u); break;
     case 'G': u.grow = f[2].boolValue; if (u.box) ui_arrange(u.box); break;
     case 'I': {
@@ -990,6 +1483,12 @@ static void ui_batch(char *ops, size_t len) {
         p += k;
       }
       ui_do(f, raw, raw_len);
+    }
+    // a canvas has the keyboard as it comes
+    for (LimenUi *u in ui_all.allValues) {
+      if (u.kind != 'v' || ((LimenCanvas *)u.inner).seen || !u.inner.window) continue;
+      ((LimenCanvas *)u.inner).seen = YES;
+      [(LimenCanvas *)u.inner focus];
     }
     ui_applying = NO;
     ui_ack();
@@ -1125,6 +1624,11 @@ static void ui_run(void) {
     ui_target = [[LimenWindow alloc] init];
     NSApp.delegate = ui_target;
     ui_main_menu();
+    // before the menus, whose line may not be for use now though the text's is
+    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *e) {
+      SEL does = ui_text_does(e.charactersIgnoringModifiers, e.modifierFlags);
+      return ui_in_text(does) && [NSApp sendAction:does to:nil from:nil] ? nil : e;
+    }];
     [NSApp run];
   }
 }

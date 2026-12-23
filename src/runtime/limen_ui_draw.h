@@ -8,16 +8,19 @@
      b X Y W H COLOR           a box, filled
      d X Y R COLOR             a disc, filled
      o X Y R WIDTH COLOR       a ring
-     w X Y SIZE SIDE COLOR len BYTES   words beside X (0), around it (1) or
-                               before it (2), Y through their middle
+     w X Y SIZE SIDE FACE COLOR len BYTES   words beside X (0), around it (1)
+                               or before it (2), Y through their middle; FACE
+                               is 1 for bold and 2 for italic, 3 for both
+     ( X Y W H                 what follows is seen only inside this box
+     )                         and that ends
    COLOR is two numbers: the red, green and blue as one, or, below 0, a
    colour of the platform's (UI_PLAIN and on); and how much of it, 0 to 1. */
 #include <locale.h>
 #ifdef __APPLE__
 #include <xlocale.h>
 #endif
-enum { UI_PLAIN = -1, UI_FAINT = -2, UI_ACCENT = -3, UI_RED = -4, UI_ORANGE = -5, UI_YELLOW = -6, UI_GREEN = -7, UI_BLUE = -8, UI_PURPLE = -9, UI_GREY = -10 };
-typedef struct { char kind; double x, y, w, h, size, much; int side, color, n; double *at; char *text; } UiMark;
+enum { UI_PLAIN = -1, UI_FAINT = -2, UI_ACCENT = -3, UI_RED = -4, UI_ORANGE = -5, UI_YELLOW = -6, UI_GREEN = -7, UI_BLUE = -8, UI_PURPLE = -9, UI_GREY = -10, UI_PAPER = -11, UI_PINK = -12, UI_TEAL = -13 };
+typedef struct { char kind; double x, y, w, h, size, much; int side, face, color, n; double *at; char *text; } UiMark;
 typedef struct { double width, height; int n; UiMark *marks; } UiSketch;
 
 static void ui_sketch_free(UiSketch *s) {
@@ -54,14 +57,16 @@ static UiSketch *ui_sketch(const char *data, size_t len) {
     memset(m, 0, sizeof *m);
     m->kind = *p;
     p = p + 2 < end ? p + 2 : end;
+    if (m->kind == ')') continue;
     if (m->kind == 's') m->size = ui_sketch_num(&p, end);
     else if (m->kind != 'f') {
       m->x = ui_sketch_num(&p, end);
       m->y = ui_sketch_num(&p, end);
       m->w = ui_sketch_num(&p, end);
-      if (m->kind == 'b') m->h = ui_sketch_num(&p, end);
+      if (m->kind == 'b' || m->kind == '(') m->h = ui_sketch_num(&p, end);
       if (m->kind == 'o') m->size = ui_sketch_num(&p, end);
-      if (m->kind == 'w') m->side = (int)ui_sketch_num(&p, end);
+      if (m->kind == 'w') { m->side = (int)ui_sketch_num(&p, end); m->face = (int)ui_sketch_num(&p, end); }
+      if (m->kind == '(') continue;
     }
     m->color = (int)ui_sketch_num(&p, end);
     m->much = ui_sketch_num(&p, end);

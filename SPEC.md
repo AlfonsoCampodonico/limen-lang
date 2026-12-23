@@ -4696,6 +4696,7 @@ fn main(root: Root) -> Result[(), IoError] {
 | `IconButton(icon, text, msg)` | a button that is a small picture; `text` says what it does, for screen readers and under the pointer |
 | `Drawing(sketch, text)` | shapes the program draws (Drawing, below); `text` says what they show, for screen readers |
 | `Clickable(sketch, text, fn(Float, Float) -> M)` | the same, and a message for each click in it, by where it was |
+| `Canvas(board, text, entries, fn(Input) -> M)` | a drawing that fills the room it is given, and hears the keys, the pointer and the wheel (Canvas, below); `text` says what it shows, for screen readers, and `entries` are the menu the other button brings up, `[]` for none |
 | `Grow(node)` | the node, taking the space its column or row has left; several share it |
 | `Disabled(node)` | the node, shown but not for use |
 
@@ -4719,7 +4720,7 @@ On macOS every program has the application's own menu (Hide, Quit), Edit (Undo, 
 
 **Toolbar and sidebar.** A `ui.Tool[M]` is `Action(icon, text, msg)`, `NoAction(icon, text)`, shown but not for use, or `Space`, room between groups; `Tool` may gain variants. A `ui.Place` is `Place(icon, title)`, or `Counted(icon, title, count)` with a small text at the line's end; `Place` may gain variants. `Menus`, `Toolbar` and `Sidebar` go around each other in any order, in each window its own. The view has the last word here too: a sidebar shows the place the state is at, not the one clicked. On macOS the user can hide the sidebar and set its width.
 
-A `ui.Icon` is one of the platform's own small pictures, SF Symbols on macOS and the icon theme's on Linux, so the two differ in detail: `Plus`, `Minus`, `Trash`, `Pencil`, `Reload`, `Lens`, `Gear`, `Folder`, `Document`, `Import`, `Export`, `Copies`, `Back`, `Forward`, `Up`, `Down`, `Play`, `Pause`, `Stop`, `Done`, `Cross`, `Circle`, `Star`, `House`, `Person`, `Clock`, `Bell`, `Info`, `Warning`, `Bullets`, `Grid`, `Package`, `Server`, `Terminal`, `Lock`. `Icon` may gain variants.
+A `ui.Icon` is one of the platform's own small pictures, SF Symbols on macOS and the icon theme's on Linux, so the two differ in detail: `Plus`, `Minus`, `Trash`, `Pencil`, `Reload`, `Lens`, `Gear`, `Folder`, `Document`, `Import`, `Export`, `Copies`, `Back`, `Forward`, `Up`, `Down`, `Play`, `Pause`, `Stop`, `Done`, `Cross`, `Circle`, `Star`, `House`, `Person`, `Clock`, `Bell`, `Info`, `Warning`, `Bullets`, `Grid`, `Package`, `Server`, `Terminal`, `Lock`, `Bold`, `Italic`, `AlignLeft`, `AlignMiddle`, `AlignRight`, `Undo`, `Redo`, `Sum`, `Table`, `Percent`, `Money`. The icon themes have none for `Sum`, `Percent` and `Money`: a button on Linux shows the sign itself. `Icon` may gain variants. `Up` and `Down` are variants of `ui.Input` too, so where nothing says which is meant they are written `ui.Icon.Up` and `ui.Input.Up`.
 
 ```
 ui.Toolbar([ui.Action(ui.Plus, "New item", New), ui.Space, ui.Action(ui.Trash, "Delete", Delete)],
@@ -4738,8 +4739,10 @@ ui.Toolbar([ui.Action(ui.Plus, "New item", New), ui.Space, ui.Action(ui.Trash, "
 | `Box(x, y, width, height, ink)` | a filled box, from its top left corner |
 | `Disc(x, y, radius, ink)`, `Ring(x, y, radius, width, ink)` | a filled circle, or its line, from its middle |
 | `Words(x, y, text, size, side, ink)` | a line of text in the platform's font, `size` points tall, with `y` at its middle; `side` is `Beside`, starting at `x`, `Around` it or `Before` it |
+| `Lettered(x, y, text, size, bold, italic, side, ink)` | the same, in bold, italic or both |
+| `Within(x, y, width, height, shapes)` | the shapes, seen only inside that box; one may hold another |
 
-A `ui.Ink` is a colour: `Plain`, the text's, `Faint`, for what matters less, `Accent`, that of what is chosen, `Red`, `Orange`, `Yellow`, `Green`, `Blue`, `Purple` and `Grey`, which are the platform's and follow its light and dark style, `Rgb(r, g, b)`, 0 to 255 each, or `Sheer(ink, x)`, the ink seen through, from 0.0 to 1.0. `Sketch`, `Shape` and `Ink` may gain fields and variants. The keyboard does not reach a `Clickable`: give what it does another way too, such as a menu.
+A `ui.Ink` is a colour: `Plain`, the text's, `Faint`, for what matters less, `Accent`, that of what is chosen, `Red`, `Orange`, `Yellow`, `Green`, `Blue`, `Purple`, `Grey`, `Pink`, `Teal` and `Paper`, the ground that text to edit stands on, which are the platform's and follow its light and dark style, `Rgb(r, g, b)`, 0 to 255 each, or `Sheer(ink, x)`, the ink seen through, from 0.0 to 1.0. `Sketch`, `Shape` and `Ink` may gain fields and variants. The keyboard does not reach a `Clickable`: give what it does another way too, such as a menu.
 
 ```
 ui.Grow(ui.Drawing(ui.sketch(200.0, 100.0, [
@@ -4750,6 +4753,33 @@ ui.Grow(ui.Drawing(ui.sketch(200.0, 100.0, [
 ```
 
 `examples/chart_app.lmn` draws a chart whose bars can be clicked.
+
+**Canvas.** For what no widget is, such as a grid of cells: the program draws all there is to see and hears all the user does. `ui.board(shapes)` makes a `ui.Board`, whose places are in points from the canvas's top left corner and do not scale. The canvas takes the room its column, row or window has left, without a `Grow` around it. The shapes can change with every step of the wheel: only the canvas is drawn again.
+
+| `ui.Input` | Heard when |
+| --- | --- |
+| `Sized(width, height)` | at first, and whenever its size changes |
+| `Down(x, y, times, held)` | the button goes down: `times` is 1, or 2 for the second click of a double one |
+| `Moved(x, y)` | the pointer moves with the button down, outside the canvas too. While it is held still outside, this comes again about every 40 milliseconds, so that a program can scroll |
+| `Up(x, y)` | the button goes up |
+| `Aside(x, y)` | the other button goes down, or on macOS the button with Control. The menu shows after the program has taken this in, with the entries of the view that comes of it |
+| `Wheel(dx, dy)` | the wheel or the trackpad turns: how many points further right and down to look, in the direction the user has set |
+| `Pressed(key, held)` | a key is pressed: its name, one of `"Left"`, `"Right"`, `"Up"`, `"Down"`, `"Enter"`, `"Tab"`, `"Escape"`, `"Backspace"`, `"Delete"`, `"Home"`, `"End"`, `"PageUp"`, `"PageDown"` and `"F1"` to `"F12"`, or the text it types. Shift and Tab are `"Tab"` with `shift` |
+| `Edited(text, from, to)` | the user changed the field's text, or what is selected in it |
+
+`held` is a `ui.Held`, whose `shift`, `alt` and `command` say which of these keys are down; `command` is Command on macOS and Ctrl on Linux, and `ui.held(shift, alt, command)` makes one for a test. `Board`, `Edit`, `Input` and `Held` may gain fields and variants. A program that falls behind is not buried: the `Moved` that come meanwhile are one, the last, the `Wheel` are one, their sum, and so for `Sized`. A letter with Command or Ctrl that no menu has is not heard. The text an input method or a dead key makes comes as one `Pressed` when it is done.
+
+A board's `edit` is an `Option[ui.Edit]`: a text field of the platform's over the drawing, without a border, on `Paper`, its text 13 points tall and beginning 2 points from its left. `ui.edit(x, y, width, height, text, from, to)` makes one, with `from` and `to` what is selected, in bytes of the text, the caret at `to`; `bold`, `italic` and `takes` are for `with`. `takes` are the keys that go to the program, as `Pressed`, and not to the field, but not while an input method is at work in it:
+
+```
+{ ui.board(shapes) with edit: Some({ ui.edit(40.0, 22.0, 96.0, 21.0, a.text, a.from, a.to) with takes: ["Enter", "Tab", "Escape"] }) }
+```
+
+The canvas has the keyboard when its window opens, when it is pressed, and when its field goes, unless the user has gone to another widget meanwhile; while the field is there the keyboard is the field's, also after a press beside it. The view has the last word on what the field holds, as for a `Field`, so `step` keeps all three of what `Edited` brings: one that keeps the text alone puts the caret back each time. A key typed after the one that brought the field, before it is on screen, still comes as `Pressed`: add it to the text.
+
+Cut, copy, paste, undo, redo and select all (`"X"`, `"C"`, `"V"`, `"Z"`, `"shift+Z"`, `"A"`) are the text's own while the user is in a `Field` or a canvas's field, though the program's menus have lines with those keys, and the program's lines at any other time. On macOS the line of the Edit menu whose key the program takes gives way to the program's, which then does the text's work while the user is in one. In a canvas's own menu the keys only show.
+
+`examples/grid_app.lmn` is a grid that scrolls, selects and edits. Canvas is made for macOS first. On Linux it does all of the above but for this: scrolling with a trackpad stops with the fingers; an input method's unfinished text is not seen, and its choices are not placed, until the field is there; and the field is no smaller than GTK's least size for one. On macOS what is selected is always given with `from` before `to`, whichever way it was made.
 
 **Files.** Under `--grant ui=files` a program can ask its user for a file, and gets that file and nothing else of the disk, whatever `Fs` it was granted: picking the file is what grants it.
 
@@ -4783,7 +4813,7 @@ fn add_from(desk: Ui, inbox: Chan[Msg]) -> Result[(), IoError] {
 ui.Windows(list_of(a), a.open.map(|id| ui.Window(id, a.items[id].name, Closed(id), details(a.items[id]))))
 ```
 
-**Tests.** `ui.start(first, view, step)` runs the same three without a window, a display or a grant. `t.click(text)`, `t.enter(hint, text)` and `t.choose(text)` do what a user would to the first widget that matches and can be used, and give `false` when there is none; `click` presses the toolbar's buttons too and `choose` goes to the sidebar's places; `t.click_at(text, x, y)` clicks in the `Clickable` with those words; `t.menu(text)` chooses a line of the menus; `t.close_window(title)` presses the close button of a window beside the first; all of them look at every window, the first one first; `t.tell(msg)` is a message from a task, `t.shows(text)` whether some widget shows exactly that, and `t.state` the state.
+**Tests.** `ui.start(first, view, step)` runs the same three without a window, a display or a grant. `t.click(text)`, `t.enter(hint, text)` and `t.choose(text)` do what a user would to the first widget that matches and can be used, and give `false` when there is none; `click` presses the toolbar's buttons too and `choose` goes to the sidebar's places; `t.click_at(text, x, y)` clicks in the `Clickable` with those words, and `t.hear(text, input)` gives the `Canvas` with those words an `Input`; `t.menu(text)` chooses a line of the menus, or of a canvas's own; `t.close_window(title)` presses the close button of a window beside the first; all of them look at every window, the first one first; `t.tell(msg)` is a message from a task, `t.shows(text)` whether some widget shows exactly that, and `t.state` the state.
 
 ```
 test "clicking" {
