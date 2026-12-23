@@ -3741,7 +3741,7 @@ let e = http3.server().serve_forever(l, |r| http2.text(200, "hello {r.path}"))
 - A browser asks over TCP first, and moves to HTTP/3 when a response says it can: `http3.alt_svc(port, max_age = 1d)` is the `alt-svc` header to add to the responses of the HTTP/1.1 or HTTP/2 server on the same port number.
 - What a client sends that HTTP/3 or QUIC does not allow ends the request or the connection, with the code the protocol gives it, and never panics. Until a client has shown that it receives at its address, the server sends it no more than three times what it sent.
 - A connection goes on when the client's address changes. The server follows a client whose NAT gave it another port, or that moved to another network, once it has shown that it receives there. A client of this module moves when it gets no answers and the system would now reach the server from another address of the machine's, as after a change of Wi-Fi.
-- What is sent keeps to what the network takes: the window grows as CUBIC's does (RFC 9438) and is spread over the round trip, and datagrams grow from 1,200 bytes to what the path carries, up to 8,952.
+- What is sent keeps to what the network takes: the rate at which data arrives and the shortest round trip are measured, as BBR version 3 does, and data is sent at that rate. A path that loses packets by itself, as radio links do, keeps most of its speed up to about one lost in ten, and one that loses them because it is full is given less. Datagrams grow from 1,200 bytes to what the path carries, up to 8,952.
 - Not supported: server push, priorities (ignored), CONNECT, 0-RTT and HTTP datagrams.
 
 ### qpack
