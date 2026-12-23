@@ -10,7 +10,7 @@ fn page() -> Int {
     16384
 }
 
-@os("wasi")
+@os("wasi", "bare")
 fn page() -> Int {
     65536
 }
@@ -39,6 +39,7 @@ fn os_name() -> Str {
         Linux => "linux",
         MacOS => "macos",
         Wasi => "wasi",
+        Bare => "bare",
     }
 }
 
@@ -50,11 +51,12 @@ fn main(root: Root) {
     } else {
         root.stdout.print("1")
     }
-    root.stdout.print("{["linux", "macos", "wasi"].contains(os_name())}")
+    root.stdout.print("{["linux", "macos", "wasi", "bare"].contains(os_name())}")
     let arch = match platform.arch {
         X86_64 => "x86_64",
         Arm64 => "arm64",
         Wasm32 => "wasm32",
+        Arm32 => "arm32",
     }
     root.stdout.print("{arch.len() > 0}")
 }

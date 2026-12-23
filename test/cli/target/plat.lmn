@@ -18,7 +18,7 @@ fn page() -> Int {
     16384
 }
 
-@os("wasi")
+@os("wasi", "bare")
 fn page() -> Int {
     65536
 }
@@ -37,6 +37,7 @@ fn describe() -> Str {
         Linux => only_linux(),
         MacOS => only_mac(),
         Wasi => "wasm code",
+        Bare => "bare code",
     }
 }
 
@@ -53,6 +54,7 @@ fn main(root: Root) {
         X86_64 => "x86_64",
         Arm64 => "arm64",
         Wasm32 => "wasm32",
+        Arm32 => "arm32",
     }
     root.stdout.print(arch)
 }

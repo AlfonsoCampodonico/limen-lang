@@ -5,13 +5,13 @@
    without the instructions, WebAssembly, and `limen eval`. So nothing here
    needs a slow path of its own, and the two are checked against each other
    (test/run/hash-lengths). */
-#if defined(__x86_64__) && !defined(LIMEN_WASM)
+#if defined(__x86_64__) && !defined(LIMEN_ONE)
 #include <cpuid.h>
 #include <smmintrin.h>
 #include <tmmintrin.h>
 #include <wmmintrin.h>
 #define W_HASH_X86 1
-#elif defined(__aarch64__) && !defined(LIMEN_WASM)
+#elif defined(__aarch64__) && !defined(LIMEN_ONE)
 #include <arm_neon.h>
 #if defined(__linux__)
 #include <sys/auxv.h>

@@ -23,6 +23,7 @@
 // names through the Env. What the OCaml compiler writes to stderr
 // (diagnostics, the usage) it writes to stderr too.
 use ast
+use board
 use caps
 use cbind
 use cgen
@@ -1004,10 +1005,31 @@ fn default_output(file: Str) -> Str {
 }
 
 // Where `m`'s build of `file` goes: `-o`, or the file's name without its
-// extension; a WebAssembly build's name ends with .wasm.
+// extension; a WebAssembly build's name ends with .wasm, and one for a
+// microcontroller with .elf.
 fn output(file: Str, m: Mode) -> Str {
     let exe = m.target ?? default_output(file)
-    if m.wasm() && !m.emit_c && !exe.ends_with(".wasm") { exe + ".wasm" } else { exe }
+    let end = if m.emit_c {
+        ""
+    } else if m.wasm() {
+        ".wasm"
+    } else if m.board().is_some() {
+        ".elf"
+    } else { "" }
+    if exe.ends_with(end) { exe } else { exe + end }
+}
+
+// The microcontroller `m` builds for, if it is one.
+fn board(self: Mode) -> Option[board.Board] {
+    match self.on {
+        Some(t) => t.board(),
+        None => None,
+    }
+}
+
+// Whether the C compiler gets the program as one file, runtime and all.
+fn one_file(self: Mode) -> Bool {
+    self.wasm() || self.board().is_some()
 }
 
 fn wasm(self: Mode) -> Bool {
@@ -1233,7 +1255,7 @@ fn narrowed(cx: Ctx, on: Option[target.Target], p: loader.Program) -> Option[loa
 // build, native.release_objects for a release one): unless it writes C,
 // profiles, measures coverage, or LIMEN_UNITS=0.
 fn units_build(n: native.Setting, m: Mode) -> Bool {
-    (m.dev || !m.tests && !m.fuzz) && !m.wasm() && !m.emit_c && !m.profile && !m.coverage && n.var("LIMEN_UNITS") != "0"
+    (m.dev || !m.tests && !m.fuzz) && !m.one_file() && !m.emit_c && !m.profile && !m.coverage && n.var("LIMEN_UNITS") != "0"
 }
 
 // What `built_front` says when a unit whose bodies were not checked has
@@ -1302,6 +1324,17 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, or
         None => {
             return Err(1)
         },
+    }
+    match m.board() {
+        Some(b) => {
+            let wrong = b.refused(f.loaded.items, c)
+            if !wrong.is_empty() {
+                let g = { f with errors: wrong, all: wrong + f.warnings }
+                if m.json { out.print(diag.list_to_json(wrong, f.files)) } else { report(err, g) }
+                return Err(1)
+            }
+        },
+        None => {},
     }
     // what a build that failed says, and its exit status
     let failed = |msg: Str| {
@@ -1501,6 +1534,21 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, or
         }
         return Ok(Built { path: exe, listed, items: f.loaded.items, files: f.files })
     }
+    match m.board() {
+        Some(b) => {
+            let grants = (f.loaded.manifest.map(|m| m.grants) ?? []).filter(|g| g.0 == "foreign").flat_map(|g| ["--grant", g.0 + "=" + g.1])
+            let made = builder.build_board(c_text, sources.board(), ffi.libs(c.items), b, grants, exe)
+            let _ = phases.mark(cx.tm, "cc", t0)
+            return match made {
+                Ok(said) => {
+                    out.write(said)
+                    Ok(Built { path: exe, listed, items: f.loaded.items, files: f.files })
+                },
+                Err(msg) => Err(failed(msg)),
+            }
+        },
+        None => {},
+    }
     let made = if m.for_run {
         builder.run_kept(c_text, ffi.libs(c.items), exe, "{rand.int(0, 1 << 30)}-{rand.int(0, 1 << 30)}")
     } else {
@@ -1598,7 +1646,7 @@ fn leave[T](exec: Exec, held: T) {
 // `--coverage` needs the program for its report; and a development build
 // at `-o` is compiled every time, to keep its debug information.
 fn stamped(m: Mode) -> Bool {
-    !m.wasm() && !m.emit_c && !m.coverage && (!m.dev || m.for_run)
+    !m.one_file() && !m.emit_c && !m.coverage && (!m.dev || m.for_run)
 }
 
 // The flags of `m` that decide what a build says and makes, for its
@@ -2480,7 +2528,7 @@ fn visit(mut self: Reached, k: Int) {
 // written alone depends on enums a module cannot reach too.
 fn shared_variants(items: List[ast.Item]) -> Str {
     let mut enums: Map[Str, List[Str]] = map()
-    for v in ["Some", "None", "Ok", "Err", "Denied", "Failed", "Linux", "MacOS", "Wasi", "X86_64", "Arm64", "Wasm32"] {
+    for v in ["Some", "None", "Ok", "Err", "Denied", "Failed", "Linux", "MacOS", "Wasi", "Bare", "X86_64", "Arm64", "Wasm32", "Arm32"] {
         enums[v] = [""]
     }
     for i in items {
