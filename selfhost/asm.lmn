@@ -468,7 +468,7 @@ pub fn free_regs(o: obj.Obj) -> List[Int] {
 }
 
 // The same for floats; 0 and 1 are scratch, and 15 (31 on arm64) is for
-// moving others about.
+// moving others about. A Simd's 16 bytes are in 0 and 1 for an instruction.
 pub fn kept_floats(o: obj.Obj) -> List[Int] {
     if o.arm { [8, 9, 10, 11, 12, 13, 14, 15] } else { [] }
 }
@@ -669,6 +669,102 @@ pub fn fmov(mut o: obj.Obj, x: Int, y: Int, size: Int) {
     } else {
         x64.fmov(mut o.text, x, y)
     }
+}
+
+// x = the 16 bytes at [base + disp]
+pub fn load_v(mut o: obj.Obj, x: Int, base: Int, disp: Int) {
+    if o.arm {
+        a64.load_v(mut o.text, x, reg(base), disp)
+    } else {
+        x64.load_v(mut o.text, x, base, disp)
+    }
+}
+
+pub fn store_v(mut o: obj.Obj, base: Int, disp: Int, x: Int) {
+    if o.arm {
+        a64.store_v(mut o.text, reg(base), disp, x)
+    } else {
+        x64.store_v(mut o.text, base, disp, x)
+    }
+}
+
+// The instruction for an operator on 16 bytes of lanes (lir.OVec's z), or
+// -1 when the machine has none that every one of its kind has: x64's 0F
+// opcode, or arm64's without its registers. A lane kind is mc.lane_kind's:
+// 0 to 3 the signed integers by size, 4 to 7 the unsigned, 8 and 9 floats,
+// 10 Bool.
+pub fn vec_op(arm: Bool, z: Int) -> Int {
+    let (op, kind) = (z >> 4, z & 15)
+    let log = if kind == 10 { 0 } else { kind & 3 }
+    let float = kind == 8 || kind == 9
+    if arm {
+        if float {
+            let size = (kind - 8) << 22
+            return match op {
+                0 => 0x4E20D400 | size,
+                1 => 0x4EA0D400 | size,
+                2 => 0x6E20DC00 | size,
+                3 => 0x6E20FC00 | size,
+                _ => -1,
+            }
+        }
+        return match op {
+            0 => 0x4E208400 | (log << 22),
+            1 => 0x6E208400 | (log << 22),
+            2 if log < 3 => 0x4E209C00 | (log << 22),
+            4 => 0x4E201C00,
+            5 => 0x4EA01C00,
+            6 => 0x6E201C00,
+            7 if log == 0 => 0x6E208C00,
+            _ => -1,
+        }
+    }
+    if float {
+        return match op {
+            0 => 0x58,
+            1 => 0x5C,
+            2 => 0x59,
+            3 => 0x5E,
+            _ => -1,
+        }
+    }
+    match op {
+        0 => [0xFC, 0xFD, 0xFE, 0xD4][log],
+        1 => 0xF8 + log,
+        // (4 bytes only since SSE 4.1, 8 since AVX-512)
+        2 if log == 1 => 0xD5,
+        4 => 0xDB,
+        5 => 0xEB,
+        6 => 0xEF,
+        7 if log == 0 => 0x74,
+        _ => -1,
+    }
+}
+
+// x = x op y, on 16 bytes. A comparison gives 1 and 0 (y is lost).
+pub fn vec(mut o: obj.Obj, z: Int, x: Int, y: Int) {
+    let op = vec_op(o.arm, z)
+    let mask = z >> 4 == 7
+    if o.arm {
+        a64.vop(mut o.text, op, x, x, y)
+        if mask {
+            // it made -1: abs
+            word_abs(mut o, x)
+        }
+        return
+    }
+    x64.vop(mut o.text, op, x, y, z & 15 == 8)
+    if mask {
+        // 0 - (-1)
+        x64.fzero(mut o.text, y)
+        x64.vop(mut o.text, 0xF8, y, x, false)
+        x64.fmov(mut o.text, x, y)
+    }
+}
+
+// abs of 16 bytes, one by one
+fn word_abs(mut o: obj.Obj, x: Int) {
+    a64.vop(mut o.text, 0x4E20B800, x, x, 0)
 }
 
 // x = the float of `size` bytes at [base + disp]

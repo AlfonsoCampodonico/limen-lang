@@ -236,28 +236,40 @@ fn jump_to(mut self: Emit, at: Int, label: Int) {
     self.jumps.push((at, label))
 }
 
-fn copy_mem(self: Emit, mut o: obj.Obj, i: lir.Ins) {
-    let at = |mut o: obj.Obj, v: Int, x: Int, s: Int| if v >= 0 {
+// The base register and displacement of [v + x], v as an address has it;
+// s: the register for one that is in the frame.
+fn place(self: Emit, mut o: obj.Obj, v: Int, x: Int, s: Int) -> (Int, Int) {
+    if v >= 0 {
         (self.taken(mut o, v, s), x)
     } else if v == -1 {
         (rsp(), x)
     } else {
         (rbp(), self.off[-2 - v] + x)
     }
-    let (db, doff) = at(mut o, i.a, i.x, r11())
-    let (sb, soff) = at(mut o, i.b, i.y, rcx())
+}
+
+fn copy_mem(self: Emit, mut o: obj.Obj, i: lir.Ins) {
+    let (db, doff) = self.place(mut o, i.a, i.x, r11())
+    let (sb, soff) = self.place(mut o, i.b, i.y, rcx())
     let mut k = 0
+    if i.z == 1 {
+        while k + 16 <= i.k {
+            asm.load_v(mut o, 0, sb, soff + k)
+            asm.store_v(mut o, db, doff + k, 0)
+            k = k + 16
+        }
+    }
     if i.k >= 128 {
         k = i.k / 8 * 8
         asm.copy_words(mut o, db, doff, sb, soff, k / 8)
         if k < i.k {
             // the bases may be in registers that copying used
-            let (sb, soff) = at(mut o, i.b, i.y, rcx())
+            let (sb, soff) = self.place(mut o, i.b, i.y, rcx())
             self.copy_part(mut o, db, doff, sb, soff, k, i.k)
         }
         return
     }
-    self.copy_part(mut o, db, doff, sb, soff, 0, i.k)
+    self.copy_part(mut o, db, doff, sb, soff, k, i.k)
 }
 
 fn copy_part(self: Emit, mut o: obj.Obj, db: Int, doff: Int, sb: Int, soff: Int, from: Int, size: Int) {
@@ -628,6 +640,19 @@ fn one(mut self: Emit, mut o: obj.Obj, n: Int, i: lir.Ins, mut cold: Int) {
             self.leave(mut o)
         },
         OCopyMem => self.copy_mem(mut o, i),
+        OVec => {
+            let (d, dx) = self.place(mut o, i.a, i.x, r11())
+            let (p, px) = self.place(mut o, i.b, i.y, rcx())
+            let (q, qx) = self.place(mut o, i.c, 0, rax())
+            let mut k = 0
+            while k < i.k {
+                asm.load_v(mut o, 0, p, px + k)
+                asm.load_v(mut o, 1, q, qx + k)
+                asm.vec(mut o, i.z, 0, 1)
+                asm.store_v(mut o, d, dx + k, 0)
+                k = k + 16
+            }
+        },
     }
 }
 

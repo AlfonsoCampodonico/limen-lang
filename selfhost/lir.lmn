@@ -87,8 +87,13 @@ pub enum Op {
     OEntry,
     // return, with the arguments of call e
     ORet,
-    // copy k bytes to [a + x] from [b + y]
+    // copy k bytes to [a + x] from [b + y]; z 1: a Simd's, 16 at a time
     OCopyMem,
+    // the k bytes at [a + x] = those at [b + y] op those at [c], 16 at a
+    // time; z: the operator (`vec_add()` and the rest) * 16 + the kind of
+    // lane (mc.lane_kind). c is as a and b are, and what is at a may be
+    // either operand
+    OVec,
 }
 
 pub struct Ins {
@@ -211,10 +216,28 @@ pub fn put(mut self: Fun, i: Ins) {
     self.ins.push(i)
 }
 
+// The operators of OVec.
+pub fn vec_add() -> Int { 0 }
+
+pub fn vec_sub() -> Int { 1 }
+
+pub fn vec_mul() -> Int { 2 }
+
+pub fn vec_div() -> Int { 3 }
+
+pub fn vec_and() -> Int { 4 }
+
+pub fn vec_or() -> Int { 5 }
+
+pub fn vec_xor() -> Int { 6 }
+
+// a mask, of lanes of one byte
+pub fn vec_eq() -> Int { 7 }
+
 // The register in c, if there is one: a compare has a constant there.
 pub fn stored(i: Ins) -> Int {
     match i.op {
-        OStore | OFStore => i.c,
+        OStore | OFStore | OVec => i.c,
         _ => -1,
     }
 }
