@@ -1557,13 +1557,29 @@ fn compare(mut self: Quick, op: ast.BinOp, t: types.Ty, a: ir.Atom, b: ir.Atom) 
         (x, y) = (y, x)
     }
     let (r, n, low, at) = self.halves
-    if r >= 0 && x.v == r && y.v < 0 && y.c == 0 && (op == Eq || op == Ne) && (at == self.f.ins.len() || !self.moving.contains(n)) {
+    if r >= 0 && x.v == r && y.v < 0 && y.c == 0 && (op == Eq || op == Ne) && (!self.moving.contains(n) || self.kept_since(n, at)) {
         // whether n is a multiple of a power of two: its low bits say
         let v = self.alu(x64.op_and(), n, Opd { v: -1, c: low })
         return { lir.ins(OSetIf) with a: v, x: 0, z: 1, k: cc_of(op, false) }
     }
     let v = self.to_reg(x)
     { lir.ins(OSetIf) with a: v, b: y.v, x: y.c, z: if y.v < 0 { 1 } else { 0 }, k: cc_of(op, is_unsigned(t)) }
+}
+
+// Whether `v` has not changed since the code was `at` long, as far as is
+// plain to see.
+fn kept_since(self: Quick, v: Int, at: Int) -> Bool {
+    let n = self.f.ins.len()
+    if n > at + 4 {
+        return false
+    }
+    for k in at..<n {
+        let i = self.f.ins[k]
+        if !lir.only_makes(i.op) || i.d == v {
+            return false
+        }
+    }
+    true
 }
 
 fn alu_of(op: ast.BinOp) -> Int {
@@ -1629,11 +1645,11 @@ fn magic(d: Int) -> (Int, Int) {
 }
 
 fn div_const(mut self: Quick, n: Int, d: Int) -> Int {
-    let sign = self.shift(7, n, 63)
     let mut log = 0
     while 1 << log < d && log < 62 {
         log = log + 1
     }
+    let sign = if d == 2 { n } else { self.shift(7, n, 63) }
     if 1 << log == d {
         // a negative one rounds up: d - 1 more
         let more = self.shift(5, sign, 64 - log)

@@ -40,7 +40,7 @@ struct Inline {
 // the cost of a function that is always put in, of one called once, of one
 // a function calls in itself, and of the most a function may grow to
 fn always() -> Int {
-    14
+    11
 }
 
 fn once() -> Int {
@@ -54,7 +54,6 @@ fn itself() -> Int {
 fn most() -> Int {
     4000
 }
-
 
 // `return x`'s variable, until a call says which it is
 fn result(t: types.Ty) -> ir.Var {
