@@ -236,11 +236,14 @@ static const UiFace *sketch_face(double size, int face) {
   return &had[at];
 }
 static NSFont *sketch_font(double size, int face) { return sketch_face(size, face)->font; }
+enum { UI_GLYPHS = 512 };
 // Words laid out once: a drawing that comes again, as when a table scrolls,
 // has most of its words again. Their colour is the one that is set then. Each
 // has one place it can be in, and what was there goes; on the first thread
 // only, as all drawing is.
-typedef struct { char *text; double size; int face; CTLineRef line; CGFloat wide, tall, up; } UiWords;
+// `n` glyphs of one font, where that is all of it, are drawn with their
+// neighbours' (sketch_words_draw).
+typedef struct { char *text; double size; int face; CTLineRef line; CGFloat wide, tall, up; CTFontRef font; int n; CGGlyph *glyphs; CGPoint *at; } UiWords;
 static const UiWords *sketch_words(const UiMark *m) {
   static UiWords had[2048];
   uint64_t h = 14695981039346656037u ^ (uint64_t)m->face ^ (uint64_t)(m->w * 64) << 2;
@@ -256,16 +259,69 @@ static const UiWords *sketch_words(const UiMark *m) {
   NSSize z = own ? NSMakeSize(CTLineGetTypographicBounds(line, NULL, NULL, NULL), f->tall) : a.size;
   free(s->text);
   if (s->line) CFRelease(s->line);
+  free(s->glyphs);
+  free(s->at);
   *s = (UiWords){ strdup(m->text), m->w, m->face, line, z.width, z.height, f->font.ascender };
   if (!s->text) abort();
+  NSArray *runs = (__bridge NSArray *)CTLineGetGlyphRuns(line);
+  if (own && runs.count == 1) {
+    CTRunRef run = (__bridge CTRunRef)runs[0];
+    CFIndex n = CTRunGetGlyphCount(run);
+    CTFontRef font = CFDictionaryGetValue(CTRunGetAttributes(run), kCTFontAttributeName);
+    if (n > 0 && n <= UI_GLYPHS && font && CGAffineTransformIsIdentity(CTRunGetTextMatrix(run))) {
+      s->glyphs = malloc((size_t)n * sizeof *s->glyphs);
+      s->at = malloc((size_t)n * sizeof *s->at);
+      if (!s->glyphs || !s->at) abort();
+      CTRunGetGlyphs(run, CFRangeMake(0, 0), s->glyphs);
+      CTRunGetPositions(run, CFRangeMake(0, 0), s->at);
+      s->font = font;   // the line's
+      s->n = (int)n;
+    }
+  }
   return s;
+}
+// Words one after another in one font and colour, drawn at once: each time
+// has a cost of its own, more than its glyphs'.
+typedef struct { CTFontRef font; int n; CGGlyph glyphs[UI_GLYPHS]; CGPoint at[UI_GLYPHS]; } UiGlyphs;
+static void sketch_glyphs(UiGlyphs *k) {
+  if (k->n) {
+    CGContextRef g = NSGraphicsContext.currentContext.CGContext;
+    CGContextSetTextMatrix(g, CGAffineTransformMakeScale(1, -1));
+    CTFontDrawGlyphs(k->font, k->glyphs, k->at, (size_t)k->n, g);
+    k->n = 0;
+  }
+  if (k->font) CFRelease(k->font);
+  k->font = NULL;
+}
+static void sketch_words_draw(UiGlyphs *k, const UiMark *m) {
+  const UiWords *s = sketch_words(m);
+  CGFloat x = m->x - s->wide * m->side / 2, y = m->y - s->tall / 2 + s->up;
+  if (!s->n) {
+    sketch_glyphs(k);
+    CGContextRef g = NSGraphicsContext.currentContext.CGContext;
+    CGContextSetTextMatrix(g, CGAffineTransformMakeScale(1, -1));
+    CGContextSetTextPosition(g, x, y);
+    CTLineDraw(s->line, g);
+    return;
+  }
+  if (k->n + s->n > UI_GLYPHS || (k->font && k->font != s->font && !CFEqual(k->font, s->font))) sketch_glyphs(k);
+  if (!k->font) k->font = CFRetain(s->font);
+  for (int i = 0; i < s->n; i++) {
+    k->glyphs[k->n] = s->glyphs[i];
+    k->at[k->n++] = CGPointMake(x + s->at[i].x, s->at[i].y - y);
+  }
 }
 static void sketch_marks(const UiSketch *k) {
   int deep = 0;
   const UiMark *set = NULL;   // whose colour is the one that is set
   NSColor *c = nil;
+  UiGlyphs held;
+  held.font = NULL;
+  held.n = 0;
   for (int i = 0; i < k->n; i++) {
     UiMark *m = &k->marks[i];
+    BOOL words = m->kind == 'w' && m->w > 0 && !strpbrk(m->text, "\n\r\t");
+    if (!words || !set || set->color != m->color || set->much != m->much) sketch_glyphs(&held);
     if (m->kind == '(' || m->kind == ')' || m->kind == 'p') set = NULL;
     if (m->kind == 'p') {
       [NSGraphicsContext saveGraphicsState];
@@ -294,12 +350,8 @@ static void sketch_marks(const UiSketch *k) {
       NSRectFillUsingOperation(CGRectStandardize(NSMakeRect(m->x, m->y, m->w, m->h)), NSCompositingOperationSourceOver);
       continue;
     }
-    if (m->kind == 'w' && m->w > 0 && !strpbrk(m->text, "\n\r\t")) {
-      const UiWords *s = sketch_words(m);
-      CGContextRef g = NSGraphicsContext.currentContext.CGContext;
-      CGContextSetTextMatrix(g, CGAffineTransformMakeScale(1, -1));
-      CGContextSetTextPosition(g, m->x - s->wide * m->side / 2, m->y - s->tall / 2 + s->up);
-      CTLineDraw(s->line, g);
+    if (words) {
+      sketch_words_draw(&held, m);
       continue;
     }
     NSBezierPath *p = [NSBezierPath bezierPath];
@@ -328,6 +380,7 @@ static void sketch_marks(const UiSketch *k) {
       }
     }
   }
+  sketch_glyphs(&held);
   while (deep--) [NSGraphicsContext restoreGraphicsState];
 }
 
