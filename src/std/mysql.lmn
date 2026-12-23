@@ -30,6 +30,7 @@
 use base64
 use bigint
 use hash
+use secret
 use url
 
 // One connection.
@@ -189,7 +190,7 @@ pub fn connect(net: Net, rand: Rand, address: Str, weak_login: Bool = false) -> 
         },
     }
     let conn = net.connect("{host}:{u.port ?? 3306}")?
-    let l = Login { rand, user, password, database, host: u.host, plain, weak: weak_login }
+    let l = Login { rand, user, password: secret.hide(password), database, host: u.host, plain, weak: weak_login }
     match l.run(conn) {
         Ok(_) => {},
         Err(e) => {
@@ -238,33 +239,26 @@ fn ssl_mode(query: Str) -> Result[Bool, Str] {
 struct Login {
     rand: Rand,
     user: Str,
-    password: Str,
+    password: secret.Secret[Str],
     database: Str,
     host: Str,
     plain: Bool,
     weak: Bool,
 }
 
-// Capabilities, the bits the two sides agree on while connecting.
-fn can_name_database() -> Int { 0x8 }
-
-fn can_long_flags() -> Int { 0x4 }
-
-fn can_protocol_41() -> Int { 0x200 }
-
-fn can_tls() -> Int { 0x800 }
-
-fn can_transactions() -> Int { 0x2000 }
-
-fn can_secure_login() -> Int { 0x8000 }
-
-fn can_many_statements() -> Int { 0x10000 }
-
-fn can_many_results() -> Int { 0x20000 }
-
-fn can_many_prepared_results() -> Int { 0x40000 }
-
-fn can_plugins() -> Int { 0x80000 }
+// What the two sides can do, which they agree on while connecting.
+bits Abilities: UInt32 {
+    long_flags: Bool at 2,
+    name_database: Bool at 3,
+    protocol_41: Bool at 9,
+    tls: Bool at 11,
+    transactions: Bool at 13,
+    secure_login: Bool at 15,
+    many_statements: Bool at 16,
+    many_results: Bool at 17,
+    many_prepared_results: Bool at 18,
+    plugins: Bool at 19,
+}
 
 // The logins this client knows: MySQL's since 8.0, the one before, which is
 // still MariaDB's unless a user is given another, and MariaDB's better one.
@@ -296,8 +290,8 @@ fn run(self: Login, conn: Conn) -> Result[(), IoError] {
     let low = c.int(2)
     // the server's character set and its status
     c.skip(3)
-    let server_can = low | c.int(2) << 16
-    if server_can & can_protocol_41() == 0 || server_can & can_plugins() == 0 {
+    let server_can = Abilities.from_bits((low | c.int(2) << 16).to_uint32())
+    if !server_can.protocol_41 || !server_can.plugins {
         return Err(Failed("mysql: the server ({version}) is older than MySQL 5.5"))
     }
     // the nonce's length, and room for later
@@ -306,21 +300,26 @@ fn run(self: Login, conn: Conn) -> Result[(), IoError] {
     c.skip(1)
     let offered = c.zero_ended()
 
-    let mut can = can_long_flags() | can_protocol_41() | can_transactions() | can_secure_login() | can_many_statements() | can_many_results() | can_many_prepared_results() | can_plugins()
-    if self.database != "" {
-        can = can | can_name_database()
-    }
-    if !self.plain {
-        can = can | can_tls()
+    let can = Abilities {
+        long_flags: true,
+        name_database: self.database != "",
+        protocol_41: true,
+        tls: !self.plain,
+        transactions: true,
+        secure_login: true,
+        many_statements: true,
+        many_results: true,
+        many_prepared_results: true,
+        plugins: true,
     }
     // the character set: utf8mb4, with the collation the server's tables
     // have by default. MariaDB does not know MySQL 8's.
     let old = version.contains("MariaDB") || version.starts_with("5.")
-    let mut answer = int_le(can, 4) + int_le(0x1000000, 4)
+    let mut answer = int_le(can.to_bits().to_int(), 4) + int_le(0x1000000, 4)
     answer.push(if old { 45 } else { 255 })
     answer.push_all(bytes_of(0, 23))
     if !self.plain {
-        if server_can & can_tls() == 0 {
+        if !server_can.tls {
             return Err(Failed("mysql: the server does not offer TLS; add ?ssl-mode=disabled to the address to connect without it"))
         }
         r.send(answer)?
@@ -349,7 +348,7 @@ fn run(self: Login, conn: Conn) -> Result[(), IoError] {
 // The server's certificate says who it is, so with TLS any login is safe
 // from an impostor; without, only one that gives nothing away is, as one
 // with an empty password does.
-fn allows_native(self: Login) -> Bool { !self.plain || self.weak || self.password == "" }
+fn allows_native(self: Login) -> Bool { !self.plain || self.weak || self.password.reveal() == "" }
 
 fn weak(how: Str) -> IoError {
     Failed("mysql: the server asks for {how}, which an impostor could exploit without TLS; pass `weak_login: true` to allow it")
@@ -400,7 +399,7 @@ fn finish(self: Login, mut r: Reader, first: Str, first_nonce: Bytes) -> Result[
                 // it did not (the user's first login since it started), and
                 // needs the password itself
                 if !self.plain {
-                    r.send(zero_ending(self.password))?
+                    r.send(zero_ending(self.password.reveal()))?
                     continue
                 }
                 if !self.weak {
@@ -411,7 +410,7 @@ fn finish(self: Login, mut r: Reader, first: Str, first_nonce: Bytes) -> Result[
                 if key.is_empty() || key[0] != 1 {
                     return Err(strange())
                 }
-                r.send(seal_password(self.rand, self.password, nonce, key.slice(1, key.len()).to_str())?)?
+                r.send(seal_password(self.rand, self.password.reveal(), nonce, key.slice(1, key.len()).to_str())?)?
             },
             _ => {
                 return Err(strange())
@@ -425,11 +424,11 @@ fn finish(self: Login, mut r: Reader, first: Str, first_nonce: Bytes) -> Result[
 // connection's nonce. An empty password is proved with nothing, but for
 // `client_ed25519`, which signs with it all the same.
 fn proof(self: Login, plugin: Str, nonce: Bytes) -> Bytes {
-    let password = self.password.to_bytes()
+    let password = self.password.reveal().to_bytes()
     if plugin == ed25519() {
         return sign(password, nonce)
     }
-    if self.password == "" {
+    if self.password.reveal() == "" {
         return bytes([])
     }
     if plugin == native() {
