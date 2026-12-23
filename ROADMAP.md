@@ -1037,8 +1037,9 @@ frames can hang or crash the program, and the debug backend does better.
   - A canvas's keys, its field and its menu.
   - Capabilities for what a phone grants with a permission prompt (camera,
     location, notifications, the photo library, the keychain, push).
-- After that, Limen inside iOS and Android apps, as the part under a native UI written
-  in Swift or Kotlin (networking, storage, sync, protobuf and gRPC). The
+  - Android the same way, with its own widgets, through JNI.
+- After that, Limen inside iOS and Android apps, as the part under a native
+  UI written in Swift or Kotlin (networking, storage, sync, protobuf and gRPC). The
   fibers already have arm64 code and the poller kqueue and epoll, so it
   runs on both once these are done:
   - Targets for the iOS SDK (`arm64-apple-ios` and its simulator) and the
