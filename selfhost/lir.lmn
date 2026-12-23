@@ -1,0 +1,202 @@
+// The low-level form a quick release build's functions take between the IR
+// (selfhost/ir.lmn) and machine code: a flat list of instructions on virtual
+// registers, as many as are wanted. selfhost/quick.lmn writes it,
+// selfhost/regs.lmn gives each virtual register a machine register or a
+// place in the frame, and selfhost/emit.lmn writes the machine code.
+//
+// A virtual register holds a word (an Int, a pointer, a Bool...) or a float.
+// Values in memory are in the function's slots, or behind an address.
+//
+// The control flow is that of the IR: a jump goes forward, but for the ones
+// to a `OLoopTop`, and no jump enters a loop but at its top. The liveness
+// pass counts on it.
+
+pub enum Op {
+    ONop,
+    // the place label e
+    OLabel,
+    // the same for a loop, whose code goes on to the OLoopEnd with that e
+    OLoopTop,
+    OLoopEnd,
+    OJump,
+    // compare as z says, and jump to e if k (one of x64's conditions)
+    // holds; or d = whether it does.
+    // z 0: a with b; 1: a with the constant x; 2: a with the word at
+    // [b + x]; 3: the y bytes at [a + x] with the constant c
+    OJumpIf,
+    OSetIf,
+    // compare the floats a and b, of k bytes, and jump to e unless `a z b`
+    // holds (asm.fjump_unless)
+    OJumpUnlessF,
+    OMov,
+    // d = the constant x
+    OConst,
+    // d = whatever it is
+    OUndef,
+    // d = a op b, or a op x when b is -1; k: the operator, as x64 names it
+    OAlu,
+    OMul,
+    // k: 4 left, 5 right, 7 right keeping the sign
+    OShift,
+    // d = the high word of a * b, signed
+    OMulHigh,
+    // signed; b is neither 0 nor -1
+    ODiv,
+    OMod,
+    ONeg,
+    // d = the low k bytes of a, with its sign if z is 1
+    OExt,
+    // d = the k bytes at the address, with their sign if z is 1.
+    // An address: [a + (b << y) + x], b -1 for no index, a -1 for the area
+    // of the arguments passed on the stack, or -2 - s for the slot s.
+    OLoad,
+    // the k bytes at the address = c, or the constant z when c is -1
+    OStore,
+    OLea,
+    // d = the address of symbol e of this object, or of any
+    OSymAt,
+    OGotAt,
+    OFMov,
+    // d = the float whose bits are x, of k bytes
+    OFConst,
+    OFLoad,
+    OFStore,
+    // d = a op b, floats of k bytes; z: the operator, as x64 names it
+    OFAlu,
+    OFSqrt,
+    OFAbs,
+    OFNeg,
+    // d (a float of k bytes) = the Int a
+    OFOfInt,
+    // d = the float a of k bytes, made one of the other size
+    OFToF,
+    // d (a float) = the bits a, and d = the bits of the float a
+    OFOfBits,
+    OBitsOfF,
+    // one reference more to, or fewer to the object at a; freed by the
+    // function e with the last
+    ORetain,
+    ORelease,
+    // call number e
+    OCall,
+    // if the compare (as for OJumpIf) holds, call number e, out of the way of
+    // the code: it costs the rest nothing. d, if any, is its result then,
+    // and else what it was
+    OCold,
+    // from the function's own registers; the parameters are call e's results
+    OEntry,
+    // return, with the arguments of call e
+    ORet,
+    // copy k bytes to [a + x] from [b + y]
+    OCopyMem,
+}
+
+pub struct Ins {
+    pub op: Op,
+    pub d: Int,
+    pub a: Int,
+    pub b: Int,
+    pub c: Int,
+    pub e: Int,
+    pub x: Int,
+    pub y: Int,
+    pub z: Int,
+    pub k: Int,
+}
+
+pub fn ins(op: Op) -> Ins {
+    Ins { op, d: -1, a: -1, b: -1, c: -1, e: -1, x: 0, y: 0, z: 0, k: 8 }
+}
+
+// An argument's value: a virtual register, a constant, the address of a slot
+// (and an offset in it), the address of a symbol.
+pub enum Src {
+    SReg(Int),
+    SImm(Int),
+    SAt(Int, Int),
+    SSym(Int),
+}
+
+pub struct Pass {
+    pub src: Src,
+    // the machine's register it goes in, or comes from
+    pub reg: Int,
+    pub float: Bool,
+}
+
+// What a landing pad drops: a value of a type (by its glue function's
+// symbol), in virtual registers or in a slot (when `at` is not -1).
+pub struct Kept {
+    pub drop: Int,
+    pub words: List[Int],
+    pub at: Int,
+    // the same value has the same key
+    pub key: Int,
+}
+
+pub struct CallInfo {
+    // the symbol called, or -1 and the register with the address
+    pub sym: Int,
+    pub target: Int,
+    pub args: List[Pass],
+    pub rets: List[Pass],
+    // whether it never returns
+    pub ends: Bool,
+    // what is dropped if it panics, in the order it was made
+    pub kept: List[Kept],
+}
+
+pub struct Slot {
+    pub size: Int,
+    pub align: Int,
+    // from the frame pointer, when it is not the function's to choose
+    // (0: it is)
+    pub fixed: Int,
+}
+
+pub struct Fun {
+    pub ins: List[Ins],
+    // a virtual register's kind: whether it holds a float
+    pub floats: List[Bool],
+    pub calls: List[CallInfo],
+    pub slots: List[Slot],
+    pub labels: Int,
+    // the bytes the calls pass on the stack, at most
+    pub area: Int,
+}
+
+pub fn new() -> Fun {
+    Fun { ins: [], floats: [], calls: [], slots: [], labels: 0, area: 0 }
+}
+
+pub fn reg(mut self: Fun, float: Bool) -> Int {
+    self.floats.push(float)
+    self.floats.len() - 1
+}
+
+pub fn label(mut self: Fun) -> Int {
+    self.labels = self.labels + 1
+    self.labels - 1
+}
+
+pub fn slot(mut self: Fun, size: Int, align: Int) -> Int {
+    self.slots.push(Slot { size, align, fixed: 0 })
+    self.slots.len() - 1
+}
+
+pub fn call(mut self: Fun, c: CallInfo) -> Int {
+    self.calls.push(c)
+    self.calls.len() - 1
+}
+
+pub fn put(mut self: Fun, i: Ins) {
+    self.ins.push(i)
+}
+
+// Whether an instruction only makes d, so that it goes when d is not used.
+pub fn only_makes(op: Op) -> Bool {
+    match op {
+        OSetIf | OMov | OConst | OUndef | OAlu | OMul | OShift | OMulHigh | ONeg | OExt | OLoad | OLea | OSymAt | OGotAt | OFMov | OFConst | OFLoad | OFAlu | OFSqrt | OFAbs | OFNeg | OFOfInt | OFToF | OFOfBits | OBitsOfF => true,
+        _ => false,
+    }
+}

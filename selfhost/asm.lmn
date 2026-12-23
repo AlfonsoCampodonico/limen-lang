@@ -38,7 +38,13 @@ fn reg(r: Int) -> Int {
         // r10, r11
         10 => 14,
         11 => 15,
-        _ => if r >= 16 && r <= 24 { r - 16 } else { panic("asm: no arm64 register for {r}") },
+        // the registers a call keeps, for optimised code (rbx, r12 to r15)
+        3 => 19,
+        12 => 20,
+        13 => 21,
+        14 => 22,
+        15 => 23,
+        _ => if r >= 25 && r <= 29 { r - 1 } else if r >= 16 && r <= 24 { r - 16 } else { panic("asm: no arm64 register for {r}") },
     }
 }
 
@@ -422,5 +428,454 @@ pub fn epilogue(mut o: obj.Obj) {
         a64.epilogue(mut o.text)
     } else {
         x64.epilogue(mut o.text)
+    }
+}
+
+// ---------- for optimised code ----------
+
+// The registers a variable can stay in: those a call keeps, and those it
+// does not. What is left (rax, rcx and r11) is for the instructions' own use.
+pub fn kept_regs(o: obj.Obj) -> List[Int] {
+    if o.arm { [3, 12, 13, 14, 15, 25, 26, 27, 28, 29] } else { [3, 12, 13, 14, 15] }
+}
+
+pub fn free_regs(o: obj.Obj) -> List[Int] {
+    if o.arm { [7, 6, 10, 2, 23, 22, 21, 20, 19, 18, 17, 16] } else { [10, 8, 9, 6, 7, 2] }
+}
+
+// The same for floats; 0 and 1 are scratch, and 15 (31 on arm64) is for
+// moving others about.
+pub fn kept_floats(o: obj.Obj) -> List[Int] {
+    if o.arm { [8, 9, 10, 11, 12, 13, 14, 15] } else { [] }
+}
+
+pub fn free_floats(o: obj.Obj) -> List[Int] {
+    if o.arm { [2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25] } else { [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14] }
+}
+
+fn commutes(op: Int) -> Bool {
+    op != x64.op_sub() && op != x64.op_cmp()
+}
+
+fn arm_op(op: Int) -> Int {
+    if op == x64.op_add() {
+        a64.op_add()
+    } else if op == x64.op_sub() {
+        a64.op_sub()
+    } else if op == x64.op_and() {
+        a64.op_and()
+    } else if op == x64.op_or() {
+        a64.op_or()
+    } else {
+        a64.op_xor()
+    }
+}
+
+// d = a op b (x64.op_add, op_sub, op_and, op_or, op_xor); rax may be lost
+pub fn op3(mut o: obj.Obj, op: Int, d: Int, a: Int, b: Int) {
+    if o.arm {
+        a64.alu(mut o.text, arm_op(op), reg(d), reg(a), reg(b))
+    } else if d == a {
+        x64.alu(mut o.text, op, d, b)
+    } else if d == b && commutes(op) {
+        x64.alu(mut o.text, op, d, a)
+    } else if d == b {
+        x64.mov(mut o.text, 0, a)
+        x64.alu(mut o.text, op, 0, b)
+        x64.mov(mut o.text, d, 0)
+    } else if op == x64.op_add() {
+        x64.lea_index(mut o.text, d, a, b, 0)
+    } else {
+        x64.mov(mut o.text, d, a)
+        x64.alu(mut o.text, op, d, b)
+    }
+}
+
+// d = a op x, for a constant of 32 bits
+pub fn op_imm(mut o: obj.Obj, op: Int, d: Int, a: Int, x: Int) {
+    if o.arm {
+        if op == x64.op_add() {
+            a64.add_imm(mut o.text, reg(d), reg(a), x)
+        } else if op == x64.op_sub() {
+            a64.add_imm(mut o.text, reg(d), reg(a), -x)
+        } else {
+            a64.mov_imm(mut o.text, 17, x)
+            a64.alu(mut o.text, arm_op(op), reg(d), reg(a), 17)
+        }
+        return
+    }
+    if d != a && op == x64.op_add() {
+        x64.lea(mut o.text, d, a, x)
+        return
+    }
+    x64.mov(mut o.text, d, a)
+    x64.alu_imm(mut o.text, op, d, x)
+}
+
+// d = a * b
+pub fn mul3(mut o: obj.Obj, d: Int, a: Int, b: Int) {
+    if o.arm {
+        a64.mul(mut o.text, reg(d), reg(a), reg(b))
+    } else if d == b {
+        x64.imul(mut o.text, d, a)
+    } else {
+        x64.mov(mut o.text, d, a)
+        x64.imul(mut o.text, d, b)
+    }
+}
+
+// d = a * x, for a constant of 32 bits
+pub fn mul_imm(mut o: obj.Obj, d: Int, a: Int, x: Int) {
+    let mut log = 0
+    while log < 31 && (1 << log) < x {
+        log = log + 1
+    }
+    if x == 1 << log {
+        shift_imm(mut o, 4, d, a, log)
+    } else if o.arm {
+        a64.mov_imm(mut o.text, 17, x)
+        a64.mul(mut o.text, reg(d), reg(a), 17)
+    } else {
+        x64.imul_imm(mut o.text, d, a, x)
+    }
+}
+
+// d = a shifted by a constant: 4 left, 5 right, 7 right keeping the sign
+pub fn shift_imm(mut o: obj.Obj, kind: Int, d: Int, a: Int, n: Int) {
+    if n == 0 {
+        mov(mut o, d, a)
+    } else if o.arm {
+        a64.shift_imm(mut o.text, kind, reg(d), reg(a), n)
+    } else {
+        x64.mov(mut o.text, d, a)
+        x64.shift_imm(mut o.text, kind, d, n)
+    }
+}
+
+// rdx = the high 64 bits of rax * r, signed; rax is lost
+pub fn mul_high(mut o: obj.Obj, r: Int) {
+    if o.arm {
+        a64.mul_high(mut o.text, reg(x64.rdx()), reg(x64.rax()), reg(r))
+    } else {
+        x64.imul_wide(mut o.text, r)
+    }
+}
+
+// d = the low `size` bytes of a, sign- or zero-extended
+pub fn extend(mut o: obj.Obj, d: Int, a: Int, size: Int, signed: Bool) {
+    if size == 8 {
+        mov(mut o, d, a)
+    } else if o.arm {
+        a64.extend(mut o.text, reg(d), reg(a), size, signed)
+    } else {
+        x64.extend(mut o.text, d, a, size, signed)
+    }
+}
+
+// compare a and b, and a with a constant of 32 bits
+pub fn cmp(mut o: obj.Obj, a: Int, b: Int) {
+    alu(mut o, x64.op_cmp(), a, b)
+}
+
+pub fn cmp_const(mut o: obj.Obj, a: Int, x: Int) {
+    if o.arm {
+        a64.cmp_imm(mut o.text, reg(a), x)
+    } else if x == 0 {
+        x64.test(mut o.text, a)
+    } else {
+        x64.alu_imm(mut o.text, x64.op_cmp(), a, x)
+    }
+}
+
+// compare a with the 64 bits at [base + disp]
+pub fn cmp_mem(mut o: obj.Obj, a: Int, base: Int, disp: Int) {
+    if o.arm {
+        a64.load_n(mut o.text, 17, reg(base), disp, 8, false)
+        a64.cmp(mut o.text, reg(a), 17)
+    } else {
+        x64.alu_mem(mut o.text, x64.op_cmp(), a, base, disp)
+    }
+}
+
+// compare the `size` bytes at [base + disp], sign-extended if `signed`,
+// with a constant that such bytes can hold
+pub fn cmp_mem_imm(mut o: obj.Obj, base: Int, disp: Int, size: Int, signed: Bool, x: Int) {
+    if o.arm {
+        a64.load_n(mut o.text, 16, reg(base), disp, size, signed)
+        a64.cmp_imm(mut o.text, 16, x)
+    } else {
+        x64.cmp_mem_imm(mut o.text, base, disp, size, x)
+    }
+}
+
+// d = base + (index << log), log at most 3
+pub fn lea_index(mut o: obj.Obj, d: Int, base: Int, index: Int, log: Int) {
+    if o.arm {
+        a64.add_shifted(mut o.text, reg(d), reg(base), reg(index), log)
+    } else {
+        x64.lea_index(mut o.text, d, base, index, log)
+    }
+}
+
+// Add 1 to the count at [base] if it is above 0; else jump, to the place
+// returned.
+pub fn count_up(mut o: obj.Obj, base: Int) -> Int {
+    if o.arm {
+        a64.count_up(mut o.text, reg(base))
+    } else {
+        x64.cmp_mem_imm(mut o.text, base, 0, 8, 0)
+        let at = x64.jcc(mut o.text, x64.cc_le())
+        x64.add_mem_imm8(mut o.text, base, 0, 1)
+        at
+    }
+}
+
+// ---------- floats ----------
+
+pub fn fmov(mut o: obj.Obj, x: Int, y: Int, size: Int) {
+    if x == y {
+        return
+    }
+    if o.arm {
+        a64.fone(mut o.text, 0, x, y, size)
+    } else {
+        x64.fmov(mut o.text, x, y)
+    }
+}
+
+// x = the float of `size` bytes at [base + disp]
+pub fn load_f(mut o: obj.Obj, x: Int, base: Int, disp: Int, size: Int) {
+    if size == 8 { load_f64(mut o, x, base, disp) } else { load_f32(mut o, x, base, disp) }
+}
+
+pub fn store_f(mut o: obj.Obj, base: Int, disp: Int, x: Int, size: Int) {
+    if size == 8 { store_f64(mut o, base, disp, x) } else { store_f32(mut o, base, disp, x) }
+}
+
+// x = the float whose bits are in r
+pub fn f_of_bits(mut o: obj.Obj, x: Int, r: Int, size: Int) {
+    if o.arm {
+        a64.to_float(mut o.text, x, reg(r), size)
+    } else {
+        x64.movq_to_x(mut o.text, x, r)
+    }
+}
+
+// x = 0.0
+pub fn fzero(mut o: obj.Obj, x: Int) {
+    if o.arm {
+        a64.to_float(mut o.text, x, 31, 8)
+    } else {
+        x64.fzero(mut o.text, x)
+    }
+}
+
+// The arithmetic of floats, by x86-64's opcodes (x64.op_fadd and so on):
+// d = a op b. Float register 1 may be lost.
+pub fn fop3(mut o: obj.Obj, op: Int, d: Int, a: Int, b: Int, size: Int) {
+    if o.arm {
+        let code = if op == x64.op_fadd() { 2 } else if op == x64.op_fsub() { 3 } else if op == x64.op_fmul() { 0 } else { 1 }
+        a64.fop(mut o.text, code, d, a, b, size)
+    } else if d == b && d != a {
+        if op == x64.op_fadd() || op == x64.op_fmul() {
+            x64.fop_n(mut o.text, op, d, a, size)
+        } else {
+            x64.fmov(mut o.text, 1, b)
+            x64.fmov(mut o.text, d, a)
+            x64.fop_n(mut o.text, op, d, 1, size)
+        }
+    } else {
+        x64.fmov(mut o.text, d, a)
+        x64.fop_n(mut o.text, op, d, b, size)
+    }
+}
+
+pub fn fsqrt(mut o: obj.Obj, d: Int, a: Int, size: Int) {
+    if o.arm {
+        a64.fone(mut o.text, 3, d, a, size)
+    } else {
+        x64.fop_n(mut o.text, x64.op_fsqrt(), d, a, size)
+    }
+}
+
+pub fn int_to_f(mut o: obj.Obj, d: Int, r: Int, size: Int) {
+    if o.arm {
+        a64.int_to_f(mut o.text, d, reg(r), size)
+    } else {
+        // (the instruction keeps the register's other half: cleared, so
+        // that it waits for nothing)
+        x64.fzero(mut o.text, d)
+        x64.int_to_f(mut o.text, d, r, size)
+    }
+}
+
+// d = a, a float of `size` bytes, as one of the other size
+pub fn f_to_f(mut o: obj.Obj, d: Int, a: Int, size: Int) {
+    if o.arm {
+        a64.f_to_f(mut o.text, d, a, size)
+    } else {
+        x64.f_to_f(mut o.text, d, a, size)
+    }
+}
+
+// Compare floats a and b, and jump when `a op b` does not hold (also when
+// one is not a number, but for `!=`); op: 0 ==, 1 !=, 2 <, 3 <=, 4 >, 5 >=.
+// The places of the jumps.
+pub fn fjump_unless(mut o: obj.Obj, op: Int, a: Int, b: Int, size: Int) -> List[Int] {
+    if o.arm {
+        a64.fcmp(mut o.text, a, b, size)
+        // the opposites of eq, ne, mi, ls, gt, ge
+        let cc = match op {
+            0 => 1,
+            1 => 0,
+            2 => 5,
+            3 => 8,
+            4 => 13,
+            _ => 11,
+        }
+        return [a64.jump_if(mut o.text, cc)]
+    }
+    match op {
+        0 => {
+            x64.ucomis(mut o.text, a, b, size)
+            let j = x64.jcc(mut o.text, x64.cc_ne())
+            [j, x64.jcc(mut o.text, x64.cc_p())]
+        },
+        1 => {
+            x64.ucomis(mut o.text, a, b, size)
+            // unordered: not equal
+            let on = x64.jcc(mut o.text, x64.cc_p())
+            let j = x64.jcc(mut o.text, x64.cc_e())
+            x64.bind(mut o.text, on, o.text.len())
+            [j]
+        },
+        2 | 3 => {
+            x64.ucomis(mut o.text, b, a, size)
+            [x64.jcc(mut o.text, if op == 2 { x64.cc_be() } else { x64.cc_b() })]
+        },
+        _ => {
+            x64.ucomis(mut o.text, a, b, size)
+            [x64.jcc(mut o.text, if op == 4 { x64.cc_be() } else { x64.cc_b() })]
+        },
+    }
+}
+
+pub fn fabs(mut o: obj.Obj, d: Int, a: Int, size: Int) {
+    fsign(mut o, 1, d, a, size)
+}
+
+pub fn fneg(mut o: obj.Obj, d: Int, a: Int, size: Int) {
+    fsign(mut o, 2, d, a, size)
+}
+
+// (on x86-64 through rax)
+fn fsign(mut o: obj.Obj, kind: Int, d: Int, a: Int, size: Int) {
+    if o.arm {
+        a64.fone(mut o.text, kind, d, a, size)
+    } else {
+        x64.movq_from_x(mut o.text, 0, a)
+        x64.sign_bit(mut o.text, if kind == 1 { 6 } else { 7 }, 0, size * 8 - 1)
+        x64.movq_to_x(mut o.text, d, 0)
+    }
+}
+
+// r = the bits of the float x
+pub fn bits_of_f(mut o: obj.Obj, r: Int, x: Int) {
+    if o.arm {
+        a64.from_float(mut o.text, reg(r), x, 8)
+    } else {
+        x64.movq_from_x(mut o.text, r, x)
+    }
+}
+
+// Loads and stores at [base + (index << log) + disp], or without an index
+// when it is -1. On arm64 through x16.
+fn indexed(mut o: obj.Obj, base: Int, index: Int, log: Int) -> Int {
+    if index < 0 {
+        return reg(base)
+    }
+    a64.add_shifted(mut o.text, 16, reg(base), reg(index), log)
+    16
+}
+
+pub fn load_at(mut o: obj.Obj, dst: Int, base: Int, index: Int, log: Int, disp: Int, size: Int, signed: Bool) {
+    if o.arm {
+        let b = indexed(mut o, base, index, log)
+        a64.load_n(mut o.text, reg(dst), b, disp, size, signed)
+    } else if index < 0 {
+        x64.load_n(mut o.text, dst, base, disp, size, signed)
+    } else {
+        x64.load_index(mut o.text, dst, base, index, log, disp, size, signed)
+    }
+}
+
+pub fn store_at(mut o: obj.Obj, base: Int, index: Int, log: Int, disp: Int, src: Int, size: Int) {
+    if o.arm {
+        let b = indexed(mut o, base, index, log)
+        a64.store_n(mut o.text, b, disp, reg(src), size)
+    } else if index < 0 {
+        x64.store_n(mut o.text, base, disp, src, size)
+    } else {
+        x64.store_index(mut o.text, base, index, log, disp, src, size)
+    }
+}
+
+pub fn load_f_at(mut o: obj.Obj, x: Int, base: Int, index: Int, log: Int, disp: Int, size: Int) {
+    if o.arm {
+        let b = indexed(mut o, base, index, log)
+        a64.load_f(mut o.text, x, b, disp, size)
+    } else if index < 0 {
+        load_f(mut o, x, base, disp, size)
+    } else {
+        x64.load_f_index(mut o.text, x, base, index, log, disp, size)
+    }
+}
+
+pub fn store_f_at(mut o: obj.Obj, base: Int, index: Int, log: Int, disp: Int, x: Int, size: Int) {
+    if o.arm {
+        let b = indexed(mut o, base, index, log)
+        a64.store_f(mut o.text, b, disp, x, size)
+    } else if index < 0 {
+        store_f(mut o, base, disp, x, size)
+    } else {
+        x64.store_f_index(mut o.text, base, index, log, disp, x, size)
+    }
+}
+
+// The `size` bytes at [base + disp] = a constant of 32 bits.
+pub fn store_const(mut o: obj.Obj, base: Int, disp: Int, x: Int, size: Int) {
+    if !o.arm {
+        x64.store_imm(mut o.text, base, disp, x, size)
+    } else if x == 0 {
+        a64.store_n(mut o.text, reg(base), disp, 31, size)
+    } else {
+        a64.mov_imm(mut o.text, 17, x)
+        a64.store_n(mut o.text, reg(base), disp, 17, size)
+    }
+}
+
+// Take 1 from the count at [base] when that leaves it above 0; else jump, to
+// the place returned, with the count less 1 in rax and compared with 0.
+pub fn count_down(mut o: obj.Obj, base: Int) -> Int {
+    if o.arm {
+        a64.count_down(mut o.text, reg(base), reg(0))
+    } else {
+        x64.load(mut o.text, 0, base, 0)
+        x64.alu_imm(mut o.text, x64.op_sub(), 0, 1)
+        let at = x64.jcc(mut o.text, x64.cc_le())
+        x64.store(mut o.text, base, 0, 0)
+        at
+    }
+}
+
+// The number of a register `kept_regs` or `kept_floats` names in the unwind
+// tables.
+pub fn dwarf_reg(o: obj.Obj, r: Int, float: Bool) -> Int {
+    if !o.arm {
+        r
+    } else if float {
+        64 + r
+    } else {
+        reg(r)
     }
 }

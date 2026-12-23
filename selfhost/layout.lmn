@@ -316,6 +316,12 @@ pub fn class(mut self: Layout, t: types.Ty) -> Class {
     if s.size > 16 {
         return Memory
     }
+    Regs(self.words(t))
+}
+
+// For each eightbyte of a value of type `t`, whether it holds only floats.
+pub fn words(mut self: Layout, t: types.Ty) -> List[Bool] {
+    let s = self.shape(t)
     let mut xs: List[(Int, Bool)] = []
     self.scalars(t, 0, mut xs)
     let n = (s.size + 7) / 8
@@ -324,7 +330,7 @@ pub fn class(mut self: Layout, t: types.Ty) -> Class {
         let inside = xs.filter(|x| x.0 / 8 == i)
         cls.push(!inside.is_empty() && inside.all(|x| x.1))
     }
-    Regs(cls)
+    cls
 }
 
 // ---------- the C calling convention: arm64 (AAPCS64) ----------

@@ -157,6 +157,16 @@ fn eh_frame(machine: Int, codes: List[obj.Code], pers: Int) -> (Bytes, List[(Int
             u8(mut f, 13)
             uleb(mut f, 29)
         }
+        for (i, r) in c.saved.with_index() {
+            // at CFA - 16 - 8 * (i + 1): DW_CFA_offset, or offset_extended
+            if r < 64 {
+                u8(mut f, 128 + r)
+            } else {
+                u8(mut f, 5)
+                uleb(mut f, r)
+            }
+            uleb(mut f, i + 3)
+        }
         while (f.len() + 4) % 8 != 0 {
             f.push(0)
         }

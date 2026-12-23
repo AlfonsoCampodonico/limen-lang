@@ -64,6 +64,7 @@ use platforms
 use prelude
 use prune
 use pure
+use quick
 use registry
 use release
 use rename
@@ -2750,7 +2751,10 @@ fn copy_digest(ds: lower.Decls, loaded: loader.Program, files: List[diag.Source]
 // the other units say; its code is optimised.
 fn native_c(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], prog: ir.Program, uses: lower.Uses, exported: Map[Str, Bool], machine: Machine, cores: Int, lib: Bool, keep: Option[List[Str]], known: Option[facts.Facts]) -> native.UnitC {
     let parts = par.tasks((0..<cores).map(|k| k), |k| {
-        let m = mc.unit(ro, files, starts, prog.fns, exported, machine.tag, machine.types, machine.name, k, cores, known)
+        let m = match known {
+            Some(f) => quick.unit(ro, files, starts, prog.fns, machine.tag, machine.types, machine.name, f.cancels),
+            None => mc.unit(ro, files, starts, prog.fns, exported, machine.tag, machine.types, machine.name, k, cores),
+        }
         let o = { m.obj with debug: { m.obj.debug with dir: machine.dir } }
         let written = if o.apple { macho.write(o) } else { elf.write(o) }
         (written.to_str(), m.side, m.natives)
