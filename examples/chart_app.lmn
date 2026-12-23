@@ -1,0 +1,148 @@
+// A chart in a window, drawn by the program: what each month cost, with the
+// one clicked in the accent colour, and a line for the average. The `ui`
+// module is experimental.
+//
+//   limen run examples/chart_app.lmn --grant ui=window
+//
+// It prints the month that was picked when its window closes.
+use ui
+
+struct Month {
+    name: Str,
+    cost: Float,
+}
+
+struct App {
+    months: List[Month],
+    // the one that was clicked
+    at: Option[Int],
+    average: Bool,
+}
+
+enum Msg {
+    Clicked(Float, Float),
+    Average(Bool),
+}
+
+// The chart's width, in points.
+fn wide() -> Float {
+    640.0
+}
+
+// Where the bars stand, and where they begin, after the scale.
+fn ground() -> Float {
+    280.0
+}
+
+fn edge() -> Float {
+    56.0
+}
+
+fn step_width(a: App) -> Float {
+    (wide() - edge()) / a.months.len().to_float()
+}
+
+// The scale goes up to a round number above the largest.
+fn top(a: App) -> Float {
+    let mut most = 100.0
+    for m in a.months {
+        while most < m.cost {
+            most = most + 100.0
+        }
+    }
+    most
+}
+
+fn height(a: App, cost: Float) -> Float {
+    cost / top(a) * (ground() - 24.0)
+}
+
+fn mean(a: App) -> Float {
+    a.months.map(|m| m.cost).fold(0.0, |x, y| x + y) / a.months.len().to_float()
+}
+
+fn chart(a: App) -> ui.Sketch {
+    let mut out: List[ui.Shape] = []
+    for i in [0, 1, 2, 3, 4] {
+        let cost = top(a) * i.to_float() / 4.0
+        let y = ground() - height(a, cost)
+        out.push(ui.Stroke([(edge(), y), (wide(), y)], 1.0, ui.Sheer(ui.Grey, 0.35)))
+        out.push(ui.Words(edge() - 8.0, y, "{cost:.0}", 12.0, ui.Before, ui.Faint))
+    }
+    let each = step_width(a)
+    for (i, m) in a.months.with_index() {
+        let (x, tall) = (edge() + each * i.to_float(), height(a, m.cost))
+        let chosen = a.at == Some(i)
+        out.push(ui.Box(x + each * 0.2, ground() - tall, each * 0.6, tall, if chosen { ui.Accent } else { ui.Sheer(ui.Blue, 0.6) }))
+        out.push(ui.Words(x + each / 2.0, ground() + 16.0, m.name, 12.0, ui.Around, if chosen { ui.Plain } else { ui.Faint }))
+        if chosen {
+            out.push(ui.Words(x + each / 2.0, ground() - tall - 10.0, "{m.cost:.2}", 12.0, ui.Around, ui.Plain))
+        }
+    }
+    if a.average {
+        let y = ground() - height(a, mean(a))
+        out.push(ui.Stroke([(edge(), y), (wide(), y)], 2.0, ui.Orange))
+        out.push(ui.Disc(edge(), y, 4.0, ui.Orange))
+    }
+    ui.sketch(wide(), 320.0, out)
+}
+
+// The chart in words, for who does not see it.
+fn words(a: App) -> Str {
+    "Cost by month: " + a.months.map(|m| "{m.name} {m.cost:.2}").join(", ")
+}
+
+fn view(a: App) -> ui.Node[Msg] {
+    ui.Column([
+        ui.Heading("Cost by month"),
+        ui.Grow(ui.Clickable(chart(a), words(a), |x, y| Clicked(x, y))),
+        ui.Row([
+            ui.Check("Average", a.average, |on| Average(on)),
+            ui.Label(match a.at {
+                Some(i) => "{a.months[i].name}: {a.months[i].cost:.2}",
+                None => "Click a bar",
+            }),
+        ]),
+    ])
+}
+
+fn step(mut a: App, m: Msg) {
+    match m {
+        Clicked(x, _) => {
+            let i = ((x - edge()) / step_width(a)).to_int()
+            a.at = if x >= edge() && i < a.months.len() && a.at != Some(i) { Some(i) } else { None }
+        },
+        Average(on) => { a.average = on },
+    }
+}
+
+fn first() -> App {
+    let costs = [("Jan", 212.4), ("Feb", 198.0), ("Mar", 305.75), ("Apr", 281.1), ("May", 340.2), ("Jun", 122.9), ("Jul", 176.0), ("Aug", 260.6)]
+    App { months: costs.map(|x| Month { name: x.0, cost: x.1 }), at: None, average: true }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let end = ui.run(root.ui, "Costs", first(), channel(0), view, step)?
+    if let Some(i) = end.at {
+        root.stdout.print("{end.months[i].name} {end.months[i].cost:.2}")
+    }
+    Ok(())
+}
+
+test "a click picks the bar there, and again lets it go" {
+    let mut t = ui.start(first(), view, step)
+    let chart = words(t.state)
+    assert(t.click_at(chart, 60.0, 200.0))
+    assert(t.shows("Jan: 212.40"))
+    assert(t.click_at(chart, 639.0, 10.0))
+    assert(t.shows("Aug: 260.60"))
+    assert(t.click_at(chart, 639.0, 10.0))
+    assert(t.shows("Click a bar"))
+    assert(!t.click_at("another", 1.0, 1.0))
+}
+
+test "the scale has room for the largest" {
+    let a = first()
+    assert_eq(top(a), 400.0)
+    assert(a.months.all(|m| height(a, m.cost) <= height(a, top(a))))
+}

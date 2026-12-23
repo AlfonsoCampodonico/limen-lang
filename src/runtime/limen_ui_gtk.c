@@ -24,7 +24,8 @@
                              alone if they have changed it since `change`
      A id text               more text at the end
      H id text               the hint of an empty field
-     P id data               a picture: a PNG or JPEG file's bytes, as they are
+     P id data               a picture: a PNG or JPEG file's bytes, as they are,
+                             or a drawing's shapes (limen_ui_draw.h)
      R id at gone rows...    replace rows
      E id 0|1                usable, G id 0|1  takes the space left
      I parent id at          put it in a container, D parent id  destroy it
@@ -57,6 +58,7 @@ typedef struct { void (*help)(const char *name); void (*files)(void); void (*con
 extern const WUiHooks *w_ui_hooks;
 #include "limen_ui_files.h"
 #include "limen_ui_clip.h"
+#include "limen_ui_draw.h"
 #include "limen_ui_reader.h"
 typedef void (*UiEvent)(int64_t id, int64_t seq, int64_t value, const char *text);
 
@@ -90,7 +92,7 @@ static Win *ui_win_of(GtkWidget *x) {
 
 static void ui_did(Ui *u, int64_t value, const char *text) {
   if (ui_applying) return;
-  if (u->kind != 'b' && u->kind != 'a') u->seq++;   /* a click changes nothing */
+  if (!strchr("bad", u->kind)) u->seq++;   /* a click changes nothing */
   ui_event(u->id, u->seq, value, text);
 }
 static void on_click(GtkButton *b, gpointer u) { (void)b; ui_did(u, 0, ""); }
@@ -265,24 +267,88 @@ static void limen_row_class_init(LimenRowClass *c) {
   l->allocate = row_allocate;
 }
 
-/* A picture as large as it is, or smaller, in its shape, where there is less
-   room. A GtkPicture asks for the height it would have as wide as its place,
+/* A picture or a drawing, as large as it is, or smaller, in its shape, where
+   there is less room; a drawing that grows gets larger too. A GtkPicture asks for the height it would have as wide as its place,
    however small it is. */
-typedef struct { GtkWidget parent; GdkTexture *t; } LimenImage;
+typedef struct { GtkWidget parent; GdkTexture *t; UiSketch *s; gboolean grows, hears; } LimenImage;
 typedef struct { GtkWidgetClass parent; } LimenImageClass;
 G_DEFINE_TYPE(LimenImage, limen_image, GTK_TYPE_WIDGET)
 static GtkSizeRequestMode image_mode(GtkWidget *w) { (void)w; return GTK_SIZE_REQUEST_HEIGHT_FOR_WIDTH; }
 static void image_measure(GtkWidget *w, GtkOrientation o, int across, int *least, int *natural, int *b, int *c) {
   GdkTexture *t = ((LimenImage *)w)->t;
+  UiSketch *s = ((LimenImage *)w)->s;
   gboolean wide = o == GTK_ORIENTATION_HORIZONTAL;
-  int size = !t ? 0 : wide ? gdk_texture_get_width(t) : gdk_texture_get_height(t);
-  int other = !t ? 0 : wide ? gdk_texture_get_height(t) : gdk_texture_get_width(t);
+  int width = t ? gdk_texture_get_width(t) : s ? (int)CLAMP(s->width, 0, 16000) : 0;
+  int height = t ? gdk_texture_get_height(t) : s ? (int)CLAMP(s->height, 0, 16000) : 0;
+  int size = wide ? width : height, other = wide ? height : width;
   *natural = across >= 0 && across < other ? (int)((gint64)size * across / other) : size;
   *least = MIN(*natural, 32);   /* never quite gone from a window that is full */
   *b = *c = -1;
 }
+G_GNUC_BEGIN_IGNORE_DEPRECATIONS   /* gtk_widget_get_color takes GTK 4.10, and the theme's other colours have no other way */
+static GdkRGBA sketch_color(GtkWidget *w, const UiMark *m) {
+  static const guint32 own[] = { 0xe01b24, 0xff7800, 0xe5a50a, 0x2ec27e, 0x3584e4, 0x9141ac, 0x9a9996 };   /* UI_RED and on, GNOME's */
+  GtkStyleContext *c = gtk_widget_get_style_context(w);
+  GdkRGBA it;
+  guint32 rgb = m->color >= 0 ? (guint32)m->color : m->color <= UI_RED && m->color >= UI_GREY ? own[UI_RED - m->color] : own[4];
+  it = (GdkRGBA){ (float)(rgb >> 16 & 255) / 255, (float)(rgb >> 8 & 255) / 255, (float)(rgb & 255) / 255, 1 };
+  if (m->color == UI_PLAIN || m->color == UI_FAINT) {
+    gtk_style_context_get_color(c, &it);
+    if (m->color == UI_FAINT) it.alpha *= 0.55f;
+  } else if (m->color == UI_ACCENT && !gtk_style_context_lookup_color(c, "accent_bg_color", &it)) gtk_style_context_lookup_color(c, "theme_selected_bg_color", &it);
+  it.alpha *= (float)CLAMP(m->much, 0, 1);
+  return it;
+}
+G_GNUC_END_IGNORE_DEPRECATIONS
+static void sketch_draw(GtkWidget *w, const UiSketch *k, GtkSnapshot *snap) {
+  double x = 0, y = 0, ww = gtk_widget_get_width(w), wh = gtk_widget_get_height(w);
+  double by = ui_sketch_fit(k, ww, wh, ((LimenImage *)w)->grows, &x, &y);
+  if (by <= 0) return;
+  cairo_t *c = gtk_snapshot_append_cairo(snap, &GRAPHENE_RECT_INIT((float)x, (float)y, (float)(k->width * by), (float)(k->height * by)));
+  cairo_translate(c, x, y);
+  cairo_scale(c, by, by);
+  cairo_set_line_cap(c, CAIRO_LINE_CAP_ROUND);
+  cairo_set_line_join(c, CAIRO_LINE_JOIN_ROUND);
+  gboolean off = !gtk_widget_is_sensitive(w);
+  for (int i = 0; i < k->n; i++) {
+    const UiMark *m = &k->marks[i];
+    GdkRGBA color = sketch_color(w, m);
+    if (off) color.alpha *= 0.5f;
+    gdk_cairo_set_source_rgba(c, &color);
+    cairo_new_path(c);
+    switch (m->kind) {
+      case 's': case 'f':
+        for (int j = 0; j < m->n; j++) cairo_line_to(c, m->at[j * 2], m->at[j * 2 + 1]);
+        if (m->kind == 'f') { cairo_fill(c); break; }
+        cairo_set_line_width(c, m->size);
+        cairo_stroke(c);
+        break;
+      case 'b': cairo_rectangle(c, m->x, m->y, m->w, m->h); cairo_fill(c); break;
+      case 'd': cairo_arc(c, m->x, m->y, MAX(m->w, 0), 0, 2 * G_PI); cairo_fill(c); break;
+      case 'o': cairo_arc(c, m->x, m->y, MAX(m->w, 0), 0, 2 * G_PI); cairo_set_line_width(c, m->size); cairo_stroke(c); break;
+      case 'w': {
+        if (m->w <= 0) break;
+        char *text = g_utf8_make_valid(m->text, -1);
+        PangoLayout *l = gtk_widget_create_pango_layout(w, text);
+        PangoFontDescription *f = pango_font_description_copy(pango_context_get_font_description(pango_layout_get_context(l)));
+        pango_font_description_set_absolute_size(f, m->w * PANGO_SCALE);
+        pango_layout_set_font_description(l, f);
+        int tw, th;
+        pango_layout_get_size(l, &tw, &th);
+        cairo_move_to(c, m->x - (double)tw / PANGO_SCALE * m->side / 2, m->y - (double)th / PANGO_SCALE / 2);
+        pango_cairo_show_layout(c, l);
+        pango_font_description_free(f);
+        g_object_unref(l);
+        g_free(text);
+        break;
+      }
+    }
+  }
+  cairo_destroy(c);
+}
 static void image_draw(GtkWidget *w, GtkSnapshot *s) {
   GdkTexture *t = ((LimenImage *)w)->t;
+  if (((LimenImage *)w)->s) sketch_draw(w, ((LimenImage *)w)->s, s);
   if (!t) return;
   double tw = gdk_texture_get_width(t), th = gdk_texture_get_height(t), ww = gtk_widget_get_width(w), wh = gtk_widget_get_height(w);
   if (ww <= 0 || wh <= 0) return;   /* GTK cannot draw to no size, and drops the rest with it */
@@ -291,6 +357,7 @@ static void image_draw(GtkWidget *w, GtkSnapshot *s) {
 }
 static void image_gone(GObject *o) {
   g_clear_object(&((LimenImage *)o)->t);
+  ui_sketch_free(((LimenImage *)o)->s);
   G_OBJECT_CLASS(limen_image_parent_class)->finalize(o);
 }
 static void limen_image_init(LimenImage *i) { (void)i; }
@@ -312,6 +379,21 @@ static void ui_picture(Ui *u, const char *data, size_t len) {
   gtk_widget_set_visible(u->inner, t != NULL);
   gtk_widget_set_visible(gtk_widget_get_next_sibling(u->inner), !t);
   g_bytes_unref(b);
+}
+static void ui_draw(Ui *u, const char *data, size_t len) {
+  LimenImage *i = (LimenImage *)u->inner;
+  double w = i->s ? i->s->width : 0, h = i->s ? i->s->height : 0;
+  ui_sketch_free(i->s);
+  i->s = ui_sketch(data, len);
+  if (i->s->width != w || i->s->height != h) gtk_widget_queue_resize(u->inner);
+  else gtk_widget_queue_draw(u->inner);
+}
+static void on_spot(GtkGestureClick *g, int times, double x, double y, gpointer p) {
+  (void)g; (void)times;
+  Ui *u = p;
+  LimenImage *i = (LimenImage *)u->inner;
+  char at[64];
+  if (i->hears && i->s && ui_sketch_hit(i->s, gtk_widget_get_width(u->inner), gtk_widget_get_height(u->inner), i->grows, x, y, at, sizeof at)) ui_did(u, 0, at);
 }
 static void ui_new(int id, char kind) {
   Ui *u = g_new0(Ui, 1);
@@ -386,6 +468,14 @@ static void ui_new(int id, char kind) {
       gtk_box_append(GTK_BOX(x), gtk_label_new(""));
       gtk_label_set_wrap(GTK_LABEL(gtk_widget_get_last_child(x)), TRUE);
       break;
+    case 'd': {
+      x = g_object_new(limen_image_get_type(), NULL);
+      GtkGesture *g = gtk_gesture_click_new();
+      g_signal_connect(g, "pressed", G_CALLBACK(on_spot), u);
+      gtk_widget_add_controller(x, GTK_EVENT_CONTROLLER(g));
+      g_object_set_data(G_OBJECT(x), "limen-spot", g);
+      break;
+    }
     default: {   /* 'w' */
       GtkSingleSelection *m = gtk_single_selection_new(G_LIST_MODEL(gtk_string_list_new(NULL)));
       gtk_single_selection_set_autoselect(m, FALSE);
@@ -408,6 +498,7 @@ static void ui_free(gpointer p) {
   Ui *u = p;
   if (u->later) g_source_remove(u->later);
   g_signal_handlers_disconnect_by_data(u->inner, u);
+  if (u->kind == 'd') g_signal_handlers_disconnect_by_data(g_object_get_data(G_OBJECT(u->inner), "limen-spot"), u);
   if (u->kind == 't') g_signal_handlers_disconnect_by_data(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(u->outer)), u);
   if (u->kind == 'w') g_signal_handlers_disconnect_by_data(gtk_list_view_get_model(GTK_LIST_VIEW(u->inner)), u);
   g_object_unref(u->outer);
@@ -422,9 +513,10 @@ static void ui_place(Ui *u) {
   char in = box ? box->kind : 0;
   gtk_widget_set_hexpand(u->outer, u->grow && in == 'r');
   gtk_widget_set_vexpand(u->outer, u->grow && in == 'c');
-  gboolean small = strchr("bkoi", u->kind) != NULL, line = small || strchr("lhfp", u->kind);
+  gboolean small = strchr("bkoid", u->kind) != NULL, line = small || strchr("lhfp", u->kind);
+  if (u->kind == 'd') ((LimenImage *)u->inner)->grows = u->grow;
   /* a picture that grows has the whole width to grow into */
-  gtk_widget_set_halign(u->outer, in == 'c' && small && !(u->kind == 'i' && u->grow) ? GTK_ALIGN_START : GTK_ALIGN_FILL);
+  gtk_widget_set_halign(u->outer, in == 'c' && small && !(strchr("id", u->kind) && u->grow) ? GTK_ALIGN_START : GTK_ALIGN_FILL);
   gtk_widget_set_valign(u->outer, in == 'r' && line ? GTK_ALIGN_CENTER : GTK_ALIGN_FILL);
 }
 static void ui_insert(Ui *p, Ui *u, int at) {
@@ -484,6 +576,7 @@ static void ui_text(Ui *u, const char *s, gboolean more) {
       break;
     }
     case 'l': case 'h': gtk_label_set_text(GTK_LABEL(u->inner), s); break;
+    case 'd': gtk_accessible_update_property(GTK_ACCESSIBLE(u->inner), GTK_ACCESSIBLE_PROPERTY_LABEL, s, -1); break;
     case 'i':
       gtk_accessible_update_property(GTK_ACCESSIBLE(u->inner), GTK_ACCESSIBLE_PROPERTY_LABEL, s, -1);
       gtk_label_set_text(GTK_LABEL(gtk_widget_get_next_sibling(u->inner)), s);
@@ -496,6 +589,7 @@ static void ui_value(Ui *u, int64_t v) {
     case 'b':   /* Enter presses it */
       u->def = v != 0;
       break;
+    case 'd': ((LimenImage *)u->inner)->hears = v != 0; break;
     case 'k': gtk_check_button_set_active(GTK_CHECK_BUTTON(u->inner), v != 0); break;
     case 'o': gtk_drop_down_set_selected(GTK_DROP_DOWN(u->inner), at); break;
     case 'p': gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(u->inner), (double)v / 1000); break;
@@ -781,7 +875,7 @@ static void ui_do(char **f, int n, const char *raw, size_t len) {
     case 'T': if (u->kind != 'f' || atoll(f[2]) >= u->seq) ui_text(u, f[3], FALSE); break;
     case 'V': if (atoll(f[2]) >= u->seq) ui_value(u, atoll(f[3])); break;
     case 'A': ui_text(u, f[2], TRUE); break;
-    case 'P': ui_picture(u, raw, len); break;
+    case 'P': if (u->kind == 'd') ui_draw(u, raw, len); else ui_picture(u, raw, len); break;
     case 'H':
       if (u->kind == 'a') { gtk_button_set_icon_name(GTK_BUTTON(u->inner), ui_icon(f[2])); break; }
       gtk_entry_set_placeholder_text(GTK_ENTRY(u->inner), f[2]); break;
