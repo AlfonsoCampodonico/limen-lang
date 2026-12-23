@@ -3928,13 +3928,18 @@ W_RT WFiber *w_take(WWorker *w) {
 
 /* Take the older half of v's ring: run the first, append the rest to me's
    ring (me's own thread runs this, and me's ring is empty, since it found
-   nothing of its own). steal_next: v's runnext too, if the ring is empty. */
+   nothing of its own). steal_next: v's runnext too, if the ring is empty,
+   and a ring with less than W_STEAL_FEW. Without it those are left alone for
+   now: taking the tasks a loop starts one at a time costs more than running
+   them, and there may soon be more. */
+#define W_STEAL_FEW 16
 W_RT WFiber *w_steal(WWorker *me, WWorker *v, int steal_next) {
   WFiber *batch[W_RQ / 2];
   uint32_t n;
   for (;;) {
     uint32_t h = W_LD(&v->rq_head), t = W_LD(&v->rq_tail);
     n = t - h;
+    if (n < W_STEAL_FEW && !steal_next) return NULL;
     n -= n / 2;
     if (n == 0) {
       if (!steal_next) return NULL;
@@ -3975,8 +3980,9 @@ W_RT WFiber *w_find_work(WWorker *w, int steal_next) {
    as no more than half the workers are already looking. Sleeping on the
    condition variable and being woken costs microseconds on each side; a
    task handing a value to another and waiting for the answer would pay it
-   on every message. Another worker's runnext is taken only after
-   W_SPIN_NEXT_NS, so the worker that readied it usually runs it itself. */
+   on every message. Another worker's runnext, or the last few of its ring,
+   are taken only after W_SPIN_NEXT_NS, so the worker that readied them
+   usually runs them itself. */
 #define W_SPIN_NS 50000
 #define W_SPIN_NEXT_NS 5000
 #define W_SPIN_UI_NS 6000   /* longer than that, so a task left in runnext is still taken */
@@ -4024,7 +4030,7 @@ W_RT void w_sched_loop(WWorker *w, int is_main) {
   int counted = 0;   /* this worker is in w_nspinning: it was woken to look for work */
   for (;;) {
     if (is_main && __atomic_load_n(&w_main_done, __ATOMIC_ACQUIRE)) return;
-    WFiber *f = w_find_work(w, 1);
+    WFiber *f = w_find_work(w, 0);
     if (!f) f = w_spin(w, is_main, counted);
     else if (counted) {
       __atomic_fetch_sub(&w_nspinning, 1, __ATOMIC_SEQ_CST);
@@ -4038,11 +4044,15 @@ W_RT void w_sched_loop(WWorker *w, int is_main) {
       pthread_mutex_lock(&w_idle_mu);
       int64_t idle = __atomic_add_fetch(&w_nidle, 1, __ATOMIC_SEQ_CST);
       __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* see w_wake_one */
-      if (!w_any_work() && !__atomic_load_n(&w_main_done, __ATOMIC_ACQUIRE)) {
+      /* What others are looking for already is left to them: each wakes a
+         worker if it finds more than it takes, and looks at the queues here,
+         after this one, if it finds nothing. */
+      int left = w_any_work();
+      if ((!left || __atomic_load_n(&w_nspinning, __ATOMIC_SEQ_CST) > 0) && !__atomic_load_n(&w_main_done, __ATOMIC_ACQUIRE)) {
         /* Every worker idle, nothing runnable, nothing waiting on I/O or a
            timer: no task can ever wake another. Confirm after a short wait,
            then report the deadlock instead of hanging. */
-        int quiet = idle == __atomic_load_n(&w_nworkers, __ATOMIC_ACQUIRE) && !w_io_waiting();
+        int quiet = !left && idle == __atomic_load_n(&w_nworkers, __ATOMIC_ACQUIRE) && !w_io_waiting();
         if (quiet && w_virtual && __atomic_load_n(&w_tm_count, __ATOMIC_SEQ_CST) > 0) {
           /* virtual time: every task is blocked and none on I/O, so the
              clock jumps to the next timer. This worker is the last to go
@@ -4903,14 +4913,19 @@ W_RT void w_task_entry(void *p) {
      w_spawn to take off the group's lists. Whichever of this store and the
      body's end (w_group_wait) comes second sees the other and releases what
      can go. */
+  bool keep = t->keep;
   __atomic_store_n(&t->out.done, 1, __ATOMIC_SEQ_CST);
   w_count_task(0);
   w_task_let_go(t);
   WFiber *wake = NULL;
   WTask *dead = NULL;
   if (!__atomic_load_n(&g->body_done, __ATOMIC_SEQ_CST)) {
-    WTask *top = __atomic_load_n(&g->finished, __ATOMIC_RELAXED);
-    do t->below = top; while (!__atomic_compare_exchange_n(&g->finished, &top, t, 1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
+    /* one whose result the group keeps stays on its lists until the body
+       ends, so there is nothing to tell the body */
+    if (!keep) {
+      WTask *top = __atomic_load_n(&g->finished, __ATOMIC_RELAXED);
+      do t->below = top; while (!__atomic_compare_exchange_n(&g->finished, &top, t, 1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
+    }
     /* another task is still running: the group stays until that one is done.
        The last takes the lock, so it is done with the group before whoever
        waits for it frees it. */
@@ -4950,6 +4965,7 @@ W_RT bool w_float_below(double a, double b) { return a < b; }
 W_RT bool w_float_up_to(double a, double b) { return a <= b; }
 W_RT bool w_float_below32(float a, float b) { return a < b; }
 W_RT bool w_float_up_to32(float a, float b) { return a <= b; }
+#define W_AHEAD 64   /* tasks a group's body counts in its pending at a time */
 static void w_spawn_task(WGroup *g, WClo *fn, void (*run)(WTask *), size_t slot, bool keep, void (*call)(WClo *, void *), const WElem *of) {
 #ifndef LIMEN_ONE   /* one thread there */
   pthread_once(&w_pool_once, w_pool_start);
@@ -5011,7 +5027,9 @@ static void w_spawn_task(WGroup *g, WClo *fn, void (*run)(WTask *), size_t slot,
     Clo_drop(fn);
     return;
   }
-  __atomic_fetch_add(&g->pending, 1, __ATOMIC_ACQ_REL);
+  /* counted some at a time: every task that finishes writes there too */
+  if (g->ahead == 0) { g->ahead = W_AHEAD; __atomic_fetch_add(&g->pending, W_AHEAD, __ATOMIC_ACQ_REL); }
+  g->ahead--;
   pthread_mutex_unlock(&g->mu);
   while (dead) { WTask *n = dead->below; w_free(dead); dead = n; }
   w_ready((WFiber *)t);
@@ -5082,7 +5100,9 @@ W_RT void w_group_wait(WGroup *g, int cancellable) {
   if (!g->body_done) { __atomic_store_n(&g->body_done, 1, __ATOMIC_SEQ_CST); w_out_advance(g); }
   w_out_unlock();
   w_mu_lock(&g->mu);
-  if (__atomic_load_n(&g->pending, __ATOMIC_ACQUIRE) > 0) {
+  int64_t ahead = g->ahead;
+  g->ahead = 0;
+  if (__atomic_sub_fetch(&g->pending, ahead, __ATOMIC_ACQ_REL) > 0) {
     WSel tok;
     if (cancellable) {
       if (!w_wait_begin(&tok)) { pthread_mutex_unlock(&g->mu); w_cancel_unwind(); }

@@ -1,0 +1,145 @@
+// Sorts of every kind of item, whose results are told by one number: it is
+// what the merge sort before them gave (Limen 0.9.14). The texts share long
+// starts, end within the eight bytes that are compared at a time, and hold
+// zero bytes; the lengths are around those where the way to sort changes.
+enum Kind {
+    A,
+    B(Int),
+    C(Str, Int),
+    D,
+}
+
+enum Deep {
+    End,
+    More(Int, Deep),
+}
+
+struct P {
+    name: Str,
+    n: Int,
+}
+
+struct Q {
+    p: P,
+    x: Float,
+}
+
+fn next(x: Int) -> Int { (x * 1103515245 + 12345) % 2147483648 }
+
+struct Gen {
+    x: Int,
+}
+
+fn upto(mut self: Gen, n: Int) -> Int {
+    self.x = next(self.x)
+    self.x / 8 % n
+}
+
+fn text(mut self: Gen, how: Int) -> Str {
+    let mut s = match how % 6 {
+        0 => "",
+        1 => "https://example.com/items/",
+        2 => "12345678",
+        3 => "abcdefghijklmnop",
+        4 => "a",
+        _ => "",
+    }
+    let n = self.upto(if how % 2 == 0 { 4 } else { 20 })
+    for _ in 0..<n {
+        s = s + ["a", "b", "\0", "z", "é"][self.upto(if how % 3 == 0 { 2 } else { 5 })]
+    }
+    s
+}
+
+fn big(mut self: Gen) -> Int {
+    match self.upto(5) {
+        0 => self.upto(10) - 5,
+        1 => 9223372036854775807 - self.upto(3),
+        2 => -9223372036854775807 - 1 + self.upto(3),
+        3 => self.upto(1000000) * 4000000000 * (1 - 2 * self.upto(2)),
+        _ => self.upto(100000),
+    }
+}
+
+fn real(mut self: Gen) -> Float {
+    match self.upto(7) {
+        0 => 0.0,
+        1 => -0.0,
+        2 => 0.0 / 0.0,
+        3 => 1.0 / 0.0,
+        4 => -1.0 / 0.0,
+        _ => (self.upto(1000) - 500).to_float() / 7.0,
+    }
+}
+
+fn mix(h: Int, s: Str) -> Int {
+    let mut h = h
+    for b in s.bytes() { h = (h * 31 + b) % 1000000007 }
+    h
+}
+
+fn main(root: Root) {
+    let mut g = Gen { x: 7 }
+    let mut h = 1
+    for round in 0..<24 {
+        let n = match round % 10 {
+            0 => 5,
+            1 => 12,
+            2 => 13,
+            3 => 24,
+            4 => 25,
+            5 => 60,
+            6 => 399,
+            7 => 401,
+            8 => 900,
+            _ => g.upto(3000),
+        }
+        let how = g.upto(100)
+        let mut a: List[Int] = []
+        let mut b: List[Str] = []
+        let mut c: List[Float] = []
+        let mut d: List[(Str, Int)] = []
+        let mut e: List[Kind] = []
+        let mut f: List[Q] = []
+        let mut i8: List[Int8] = []
+        let mut u: List[UInt64] = []
+        let mut l: List[List[Int]] = []
+        let mut z: List[(Bool, Float, Str)] = []
+        let mut y: List[Bytes] = []
+        let mut dp: List[Deep] = []
+        let mut f32: List[Float32] = []
+        let mut arr: List[Array[Int, 2]] = []
+        for i in 0..<n {
+            a.push(if how % 5 == 0 { i } else if how % 5 == 1 { n - i } else { g.big() })
+            b.push(g.text(how))
+            c.push(g.real())
+            d.push((g.text(how), g.upto(3)))
+            e.push(match g.upto(4) {
+                0 => A,
+                1 => B(g.big()),
+                2 => C(g.text(how), g.upto(9)),
+                _ => D,
+            })
+            f.push(Q { p: P { name: g.text(how), n: g.upto(4) }, x: g.real() })
+            i8.push(g.upto(256).to_int8())
+            u.push(g.big().to_uint64())
+            l.push(match g.upto(3) {
+                0 => [],
+                1 => [g.upto(4)],
+                _ => [g.upto(4), g.upto(4)],
+            })
+            z.push((g.upto(2) == 0, g.real(), g.text(how)))
+            y.push(g.text(how).to_bytes())
+            dp.push(match g.upto(3) {
+                0 => End,
+                1 => More(g.upto(5), End),
+                _ => More(g.upto(5), More(g.upto(5), End)),
+            })
+            f32.push(g.real().to_float32())
+            arr.push([g.upto(4), g.big()])
+        }
+        h = mix(h, "{a.sort()}{b.sort()}{c.sort()}{d.sort()}{e.sort()}{f.sort()}{i8.sort()}{u.sort()}{l.sort()}{z.sort()}{y.sort()}{dp.sort()}{f32.sort()}{arr.sort()}")
+        h = mix(h, "{f.sort_by(|q| q.p.name)}{f.sort_by(|q| q.x)}{f.sort_by(|q| q.p.n)}{e.sort_by(|k| match k { A => 1, B(_) => 0, _ => 2 })}")
+        if round % 8 == 7 { root.stdout.print("{round} {h}") }
+    }
+}

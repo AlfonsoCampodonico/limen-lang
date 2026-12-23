@@ -1801,7 +1801,8 @@ struct WTask {
 typedef struct WChWait { WFiber *f; void *val; int ok; struct WChWait *next; WSel *sel; int idx; WGroup *g; struct WChWait *prev; int queued; } WChWait;
 struct WGroup {
   int64_t rc; pthread_mutex_t mu;
-  int64_t pending;                      /* tasks not finished: it reaches 0 only under mu */
+  int64_t pending;                      /* tasks not finished, and `ahead`: it reaches 0 only under mu */
+  int64_t ahead;                        /* how many tasks not started yet the body has counted in pending */
   WTask *finished;                      /* those that finished since the body started one, newest first */
   WFiber *waiter; WSel *wtok;           /* the task joining it, and its wait token */
   int64_t n, cap; WTask **tasks;        /* in spawn order; grown under mu. A finished task
