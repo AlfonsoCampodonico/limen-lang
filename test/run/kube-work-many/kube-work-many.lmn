@@ -1,0 +1,75 @@
+use kube
+
+// 20,000 objects, each in sync and to be looked at again in an hour, as
+// when an operator starts: every one is through before stop closes. With a
+// queue that goes through all its keys at each step this takes minutes
+fn start(clock: Clock) -> Str {
+    let n = 20000
+    let keys: Chan[Str] = channel(64)
+    let stop: Chan[()] = channel(0)
+    let calls = atomic(0)
+    let _ = group g {
+        g.go(|| {
+            for i in 0..<n {
+                keys.send("default/site-{i}")
+            }
+        })
+        g.go(|| kube.work(clock, keys, stop, 4, |_, _| {
+            if calls.add(1) == n {
+                stop.close()
+            }
+            kube.RequeueAfter(1h)
+        }))
+    }
+    "start: {calls.get()} calls"
+}
+
+// one object that changes 1,000 times and asks for an hour each time, until
+// it is in sync: its old times don't count, so work ends with it
+fn busy(clock: Clock) -> Str {
+    let keys: Chan[Str] = channel(0)
+    let stop: Chan[()] = channel(0)
+    let done: Chan[()] = channel(0)
+    let calls = atomic(0)
+    let t0 = clock.now_ms()
+    let _ = group g {
+        g.go(|| {
+            for _ in 0..<1000 {
+                keys.send("default/busy")
+                let _ = done.recv()
+            }
+            keys.close()
+        })
+        g.go(|| kube.work(clock, keys, stop, 1, |_, _| {
+            let n = calls.add(1)
+            done.send(())
+            if n < 1000 { kube.RequeueAfter(1h) } else { kube.Synced }
+        }))
+    }
+    "busy: ended {if clock.now_ms() - t0 < 30min { "at once" } else { "late" }}"
+}
+
+// keys sent again later go in the order of their times
+fn order(clock: Clock) -> Str {
+    let keys: Chan[Str] = channel(8)
+    let stop: Chan[()] = channel(0)
+    let calls: Shared[List[Str]] = shared([])
+    for k in ["150", "50", "100"] {
+        keys.send(k)
+    }
+    keys.close()
+    kube.work(clock, keys, stop, 1, |key, _| {
+        if calls.update(|c| c + [key]).len() <= 3 {
+            kube.RequeueAfter((key.parse_int() ?? 0) * 1ms)
+        } else {
+            kube.Synced
+        }
+    })
+    "order: {calls.get().join(" ")}"
+}
+
+fn main(root: Root) {
+    root.stdout.print(start(root.clock))
+    root.stdout.print(busy(root.clock))
+    root.stdout.print(order(root.clock))
+}
