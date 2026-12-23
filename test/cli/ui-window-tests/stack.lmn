@@ -36,7 +36,9 @@ fn step(mut a: App, m: Msg) {
     match m {
         Into(s) => { a.path.push(s) },
         // the last one stays while it has no note
-        Back => if (a.notes.get(a.path[a.path.len() - 1]) ?? "") != "" { let _ = a.path.pop() },
+        Back => if (a.notes.get(a.path[a.path.len() - 1]) ?? "") != "" {
+            let _ = a.path.pop()
+        },
         Noted(p, s) => { a.notes[p] = s },
         Aside(on) => if on { a.asides = a.asides + 1 },
     }
