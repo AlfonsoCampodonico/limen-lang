@@ -1,0 +1,22 @@
+# A database for the shop. The Deployment that uses it takes its address
+# from the Secret:
+#
+#   env:
+#     - name: DATABASE_URL
+#       valueFrom:
+#         secretKeyRef: { name: orders-db, key: url }
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: shop
+---
+apiVersion: limen.dev/v1
+kind: Database
+metadata:
+  name: orders
+  namespace: shop
+spec:
+  connectionLimit: 20
+  extensions: [pg_trgm]
+  # the default is Retain, which leaves the data when this object goes
+  deletionPolicy: Delete

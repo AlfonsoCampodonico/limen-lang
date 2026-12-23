@@ -1,0 +1,177 @@
+// A Kubernetes operator for Postgres databases. README.md says what it does
+// and how to run it.
+//
+//   main.lmn       watching, leading, metrics
+//   reconcile.lmn  one Database, brought in step
+//   server.lmn     the Postgres server
+//   database.lmn   the types of the custom resource, by `limen gen`
+use http
+use json
+use kube
+use metrics
+use reconcile
+use secret
+use server
+use supervisor
+use time
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let clock = root.clock
+    let log = |line: Str| out.print("{time.format(clock.now_ms(), "%H:%M:%S")} {line}")
+    let env = root.env
+    let need = |name: Str| match env.get(name) {
+        Some(v) if v != "" => Ok(v),
+        _ => Err(Failed("{name} is not set")),
+    }
+    let k = kube.in_cluster(root.fs.read_only(), env, root.net)?
+    let pod = need("POD_NAME")?
+    let address = secret.hide(need("POSTGRES_URL")?)
+    // a server whose certificate a private authority signed
+    let net = match env.get("POSTGRES_CA") {
+        Some(pem) if pem != "" => root.net.trusting(pem)?,
+        _ => root.net,
+    }
+    let o = reconcile.Operator { log, server: server.server(net, root.rand, clock, address), rand: root.rand, clock, identity: pod }
+    let reg = metrics.registry()
+    let listener = root.listen.on("0.0.0.0:8080")?
+    // closes at the first SIGTERM, which is how Kubernetes stops a pod
+    let stop = root.signals.stop_requested()
+    let r = run(o, k, kube.lease(k.namespace(), "database-operator", pod), listener, reg, stop)
+    match r {
+        Ok(()) => log("stopped"),
+        Err(e) => log("stopped: {e.message()}"),
+    }
+    r
+}
+
+// Serve the metrics, and once this replica leads, operate. Ok when told to
+// stop, an Err when the lease is lost or something keeps failing: Kubernetes
+// then starts the pod again, as a follower.
+fn run(o: reconcile.Operator, k: kube.Client, lease: kube.Lease, listener: Listener, reg: metrics.Registry, stop: Chan[()]) -> Result[(), IoError] {
+    let m = Measures {
+        leading: reg.gauge("database_operator_leading", "1 in the replica that leads"),
+        syncs: reg.counter_vec("database_operator_syncs_total", "Databases brought in step, by what came of it", ["result"]),
+        seconds: reg.histogram("database_operator_sync_seconds", "How long one took", metrics.default_buckets()),
+    }
+    reg.runtime()
+    let routes = [reg.route(), http.on("GET /healthz", |_, _| http.text(200, "ok\n"))]
+    let serving = supervisor.child("metrics", supervisor.Always, |stop| {
+        http.server(o.clock).serve_until(listener, stop, |r| http.route(r, routes))?
+        Ok(())
+    })
+    let quit: Chan[()] = channel(0)
+    let ended: Shared[Result[(), IoError]] = shared(Ok(()))
+    let _ = group g interleaved {
+        g.go(|| {
+            // the metrics go when the operator has gone
+            let _ = supervisor.run(o.clock, quit, crashes(o.log), supervisor.OneForOne, [serving])
+        })
+        ended.set(operate(o, k, lease, m, stop))
+        quit.close()
+    }
+    ended.get()
+}
+
+struct Measures {
+    leading: metrics.Gauge,
+    syncs: metrics.CounterVec,
+    seconds: metrics.Histogram,
+}
+
+// Wait to lead, then watch and reconcile while leading.
+fn operate(o: reconcile.Operator, client: kube.Client, first: kube.Lease, m: Measures, stop: Chan[()]) -> Result[(), IoError] {
+    let mut k = client
+    let mut lease = first
+    (o.log)("waiting to lead, as {lease.identity()}")
+    if !k.wait_to_lead(mut lease, o.clock, stop, o.log) {
+        return Ok(())
+    }
+    (o.log)("leading, as {lease.identity()}")
+    m.leading.set(1.0)
+    defer m.leading.set(0.0)
+    // first, so that the lease is given up last, when nothing here writes
+    // any more. Losing it stops the rest, and this replica with it.
+    let renewal = supervisor.child("lease", supervisor.Always, |stop| {
+        let mut mine = k
+        let mut held = lease
+        mine.keep_leading(mut held, o.clock, stop, o.log)?
+        Ok(())
+    })
+    let work = supervisor.nested("databases", o.clock, supervisor.OneForOne, parts(o, k, m))
+    match supervisor.run(o.clock, stop, crashes(o.log), supervisor.OneForAll, [renewal, work], max_restarts: 0) {
+        Ok(()) => Ok(()),
+        Err(e) => Err(Failed(match e.last.what {
+            supervisor.Failed(why) => why,
+            _ => e.last.line(),
+        })),
+    }
+}
+
+// The workers, and a watcher for the Databases and one for their Secrets.
+fn parts(o: reconcile.Operator, k: kube.Client, m: Measures) -> List[supervisor.Child] {
+    let keys: Chan[Str] = channel(256)
+    let worker = supervisor.child("worker", supervisor.Always, |stop| {
+        kube.work(o.clock, keys, stop, 4, |key, _| {
+            let mut mine = k
+            let start = o.clock.now_ms()
+            let outcome = reconcile.reconcile(o, mut mine, key)
+            m.seconds.observe((o.clock.now_ms() - start).value().to_float() / 1000.0)
+            m.syncs.labels([match outcome {
+                kube.Retry => "retry",
+                _ => "ok",
+            }]).inc()
+            outcome
+        }, max_ms: 1min)
+        Ok(())
+    }, 4s)
+    let (label, who) = reconcile.label()
+    let watched = [
+        ("databases", reconcile.collection(), |v: json.Value| name_of(v)),
+        ("secrets", "/api/v1/secrets?labelSelector={label}%3D{who}", |v: json.Value| v.get("metadata").flat_map(|x| x.get("labels")).flat_map(|x| x.get("limen.dev/database")).flat_map(|x| x.as_str())),
+    ]
+    [worker] + watched.map(|w| supervisor.child("watch {w.0}", supervisor.Always, |stop| {
+        // a watch waits for the next change, so it is cancelled
+        let _ = group g interleaved until stop.recv() {
+            g.go(|| {
+                let mut mine = k
+                watch(o, mut mine, w.1, w.2, keys)
+            })
+        }
+        Ok(())
+    }))
+}
+
+fn name_of(v: json.Value) -> Option[Str] {
+    v.get("metadata").flat_map(|m| m.get("name")).flat_map(|n| n.as_str())
+}
+
+// Send the key of the Database that each change to the collection at `path`
+// is about. A request that fails is made again after 2 s, from where it was.
+fn watch(o: reconcile.Operator, mut k: kube.Client, path: Str, about: fn(json.Value) -> Option[Str], keys: Chan[Str]) {
+    let mut c = kube.cursor(path)
+    while true {
+        let r = k.follow(mut c, |change| {
+            let objects = match change {
+                kube.Listed(items) => items,
+                kube.Added(x) | kube.Modified(x) | kube.Deleted(x) => [x],
+            }
+            for x in objects {
+                let ns = x.get("metadata").flat_map(|m| m.get("namespace")).flat_map(|n| n.as_str())
+                if let (Some(ns), Some(name)) = (ns, about(x)) {
+                    keys.send("{ns}/{name}")
+                }
+            }
+            true
+        })
+        if let Err(e) = r {
+            (o.log)("watch {path}: {e.message()}")
+        }
+        o.clock.sleep(2s)
+    }
+}
+
+// Logs what went wrong with a part, and not each start and stop.
+fn crashes(log: reconcile.Log) -> fn(supervisor.Event) {
+    |e| if e.is_failure() { log(e.line()) }
+}

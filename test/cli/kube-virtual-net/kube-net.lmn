@@ -115,3 +115,77 @@ test "work ends when told to, whatever panics" (clock: virtual Clock) {
     // at 0, 1, 3 and 7 s
     assert_eq(calls.get(), 4)
 }
+
+// An API server that keeps one Lease.
+fn lease_server(l: Listener, clock: Clock, stop: Chan[()], held: Shared[Str]) {
+    let _ = http.server(clock).serve_until(l, stop, |r| {
+        if r.method != "GET" {
+            held.set(r.body)
+        }
+        if held.get() == "" { http.json(404, `{"code":404}`) } else { http.json(200, held.get()) }
+    })
+}
+
+test "a leader gives up within 10 s, answered or not" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, faults: Faults) for answers in [true, false] {
+    let l = listen.on("api:80") ?? panic("cannot listen")
+    let stop: Chan[()] = channel(0)
+    let _ = group g {
+        g.go(|| lease_server(l, clock, stop, shared("")))
+        let mut k = kube.proxy(net, "http://api")
+        let mut a = kube.lease("d", "op", "a")
+        assert(k.wait_to_lead(mut a, clock, channel(0), |_| ()))
+        let start = clock.now_ms()
+        if answers {
+            faults.refuse("api:80")
+        } else {
+            faults.silent("api:80")
+        }
+        assert_eq(k.keep_leading(mut a, clock, channel(0), |_| ()), Err(Failed("could not renew the lease for 10 s")))
+        assert_eq(clock.now_ms() - start, 10s)
+        stop.close()
+    }
+}
+
+test "a leader keeps the lease until it is told to stop" (net: virtual Net, listen: virtual Listen, clock: virtual Clock) {
+    let l = listen.on("api:80") ?? panic("cannot listen")
+    let stop: Chan[()] = channel(0)
+    let quit: Chan[()] = channel(0)
+    let said: Shared[List[Str]] = shared([])
+    let say = |line: Str| {
+        let _ = said.update(|s| s + [line])
+    }
+    let _ = group g {
+        g.go(|| lease_server(l, clock, stop, shared("")))
+        let mut k = kube.proxy(net, "http://api")
+        let mut a = kube.lease("d", "op", "a")
+        assert(k.wait_to_lead(mut a, clock, quit, say))
+        let start = clock.now_ms()
+        g.go(|| {
+            // it takes over 2 s after `a` gives up, not 15
+            let mut other = kube.proxy(net, "http://api")
+            let mut b = kube.lease("d", "op", "b")
+            assert(other.wait_to_lead(mut b, clock, channel(0), say))
+            assert(clock.now_ms() - start <= 63s)
+            stop.close()
+        })
+        g.go(|| {
+            clock.sleep(1min)
+            quit.close()
+        })
+        assert_eq(k.keep_leading(mut a, clock, quit, say), Ok(()))
+    }
+    assert_eq(said.get(), ["a leads", "gave up the lease"])
+}
+
+test "finalizers" {
+    let read = |s: Str| json.parse(s) ?? panic("not JSON")
+    let new = read(`{"metadata":{"name":"x","uid":"u","resourceVersion":"7"}}`)
+    assert(!kube.deleting(new) && !kube.has_finalizer(new, "d.dev/x"))
+    let gone = read(`{"metadata":{"uid":"u","resourceVersion":"9","deletionTimestamp":"2026-01-01T00:00:00Z","finalizers":["other","d.dev/x"]}}`)
+    assert(kube.deleting(gone) && kube.has_finalizer(gone, "d.dev/x"))
+    let patch = |v: json.Value| json.stringify(v)
+    assert_eq(patch(kube.with_finalizer(new, "d.dev/x")), `{"metadata":{"uid":"u","resourceVersion":"7","finalizers":["d.dev/x"]}}`)
+    // another program's stays, and in its place
+    assert_eq(patch(kube.with_finalizer(gone, "d.dev/x")), `{"metadata":{"uid":"u","resourceVersion":"9","finalizers":["other","d.dev/x"]}}`)
+    assert_eq(patch(kube.without_finalizer(gone, "d.dev/x")), `{"metadata":{"uid":"u","resourceVersion":"9","finalizers":["other"]}}`)
+}

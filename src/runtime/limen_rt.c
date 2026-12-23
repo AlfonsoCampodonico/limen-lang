@@ -6159,6 +6159,30 @@ W_RT struct addrinfo *w_lookup(const char *h, int port, char *err, size_t en) {
 #define W_MEM_NO_UDP "a test's virtual network has no UDP"
 W_RT WIo w_errno_io(void) { return io_err(2, strerror(errno)); }
 
+/* What every TCP connection starts with (one accepted takes the keep-alive
+   settings of its listener). TCP_NODELAY: without it a small
+   write waits, up to 40 ms, for the peer to acknowledge the one before, as
+   after a TLS handshake. Keep-alive probes, 15 s apart once it is idle: a
+   peer that went away without a word (its machine lost, a firewall that
+   forgot the connection) is an error to whoever waits for it within three
+   minutes, where it would be waited for for good. Go's are the same. */
+W_RT void w_tcp_options(int fd) {
+  int one = 1, secs = 15, tries = 9;
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+  setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof one);
+#ifdef TCP_KEEPIDLE
+  setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &secs, sizeof secs);
+#elif defined(TCP_KEEPALIVE)
+  setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &secs, sizeof secs);
+#endif
+#ifdef TCP_KEEPINTVL
+  setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &secs, sizeof secs);
+#endif
+#ifdef TCP_KEEPCNT
+  setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &tries, sizeof tries);
+#endif
+  (void)secs; (void)tries;
+}
 /* A socket of the given type bound to addr, if l grants it: *port is the
    port it got. -1 with the error in *r. A UDP socket does not set
    SO_REUSEADDR: on Linux that lets a second program take its port. */
@@ -6193,7 +6217,7 @@ static int w_bind(WCap *l, WStr *addr, int type, int *port, WIo *r) {
   int fd = socket(v6 ? AF_INET6 : AF_INET, type, 0);
   if (fd < 0) { *r = w_errno_io(); return -1; }
   int one = 1, zero = 0;
-  if (!udp) setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+  if (!udp) { setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one); w_tcp_options(fd); }
   /* IPv6, and IPv4 too through mapped addresses: `[::]` serves both, as
      platforms that probe over IPv6 and forward over IPv4 need */
   if (v6) setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof zero);
@@ -6271,10 +6295,7 @@ W_RT int w_connect_one(struct addrinfo *a, char *err, size_t en) {
   int fd = socket(a->ai_family, SOCK_STREAM, 0);
   if (fd < 0) { snprintf(err, en, "%s", strerror(errno)); return -1; }
   w_nonblock(fd);
-  /* as on accepted connections: without it a small write waits, up to 40 ms,
-     for the peer to acknowledge the one before, as after a TLS handshake */
-  int one = 1;
-  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+  w_tcp_options(fd);
   if (connect(fd, a->ai_addr, a->ai_addrlen) == 0) return fd;
   if (errno != EINPROGRESS) { snprintf(err, en, "%s", strerror(errno)); close(fd); return -1; }
   for (;;) {

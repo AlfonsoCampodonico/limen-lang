@@ -683,6 +683,14 @@ pub fn patch_status(mut self: Client, path: Str, body: json.Value) -> Result[(In
     self.send("PATCH", path + "/status", "application/merge-patch+json", json.stringify(body))
 }
 
+// A merge patch of the object at `path`, `manager` owning the fields it
+// sets: a member of `body` replaces the object's, `null` removes it, and a
+// list is replaced whole. With `metadata.resourceVersion` in `body`, only
+// the version read: a 409 when it has changed since.
+pub fn patch(mut self: Client, path: Str, manager: Str, body: json.Value) -> Result[(Int, json.Value), IoError] {
+    self.send("PATCH", with_query(path, "fieldManager={url.encode(manager)}"), "application/merge-patch+json", json.stringify(body))
+}
+
 // How a watch ended, from `watch`.
 @derive(default)
 pub struct Watch {
@@ -847,6 +855,10 @@ pub fn patch_status(mut self: ExecClient, path: Str, body: json.Value) -> Result
 
 // A 401 sends nothing to `f`, so the watch is started again with the
 // plugin's fresh credential.
+pub fn patch(mut self: ExecClient, path: Str, manager: Str, body: json.Value) -> Result[(Int, json.Value), IoError] {
+    self.send("PATCH", with_query(path, "fieldManager={url.encode(manager)}"), "application/merge-patch+json", json.stringify(body))
+}
+
 pub fn watch(mut self: ExecClient, path: Str, resource_version: Str, f: fn(Str) -> Bool) -> Result[Watch, IoError] {
     self.fresh()?
     let w = self.client.watch(path, resource_version, f)?
@@ -1173,6 +1185,57 @@ pub fn follow(mut self: ExecClient, mut c: Cursor, f: fn(Change) -> Bool) -> Res
     Ok(())
 }
 
+// ---------- finalizers ----------
+//
+// An object with a finalizer is not gone when it is deleted: the API server
+// marks it, and it stays until each finalizer is taken off. A program that
+// keeps something outside the cluster for an object puts one on before it
+// makes that, and takes it off once that is gone:
+//
+//   if kube.deleting(item) {
+//       if kube.has_finalizer(item, "limen.dev/bucket") {
+//           delete_bucket(...)?
+//           k.patch(path, "me", kube.without_finalizer(item, "limen.dev/bucket"))?
+//       }
+//   } else if !kube.has_finalizer(item, "limen.dev/bucket") {
+//       k.patch(path, "me", kube.with_finalizer(item, "limen.dev/bucket"))?
+//   }
+
+fn finalizers(object: json.Value) -> List[Str] {
+    let all = object.get("metadata").flat_map(|m| m.get("finalizers")).flat_map(|f| f.as_list()) ?? []
+    all.map(|f| f.as_str() ?? "").filter(|f| f != "")
+}
+
+// Whether `object` was deleted and waits for its finalizers.
+pub fn deleting(object: json.Value) -> Bool {
+    list_meta(object, "deletionTimestamp") != ""
+}
+
+// Whether `object` has the finalizer `name`.
+pub fn has_finalizer(object: json.Value, name: Str) -> Bool {
+    finalizers(object).contains(name)
+}
+
+// The patch (for `patch`) that puts the finalizer `name` on `object`, as
+// read. It names the version read, so the server answers 409 when the object
+// has changed since, instead of losing a finalizer another program put on.
+pub fn with_finalizer(object: json.Value, name: Str) -> json.Value {
+    finalizers_patch(object, finalizers(object).filter(|f| f != name) + [name])
+}
+
+// The patch that takes the finalizer `name` off `object`, as read.
+pub fn without_finalizer(object: json.Value, name: Str) -> json.Value {
+    finalizers_patch(object, finalizers(object).filter(|f| f != name))
+}
+
+fn finalizers_patch(object: json.Value, names: List[Str]) -> json.Value {
+    json.Obj([json.field("metadata", json.Obj([
+        json.field("uid", json.Str(list_meta(object, "uid"))),
+        json.field("resourceVersion", json.Str(list_meta(object, "resourceVersion"))),
+        json.field("finalizers", json.Arr(names.map(|n| json.Str(n)))),
+    ]))])
+}
+
 // ---------- leader election ----------
 //
 // Replicas of one program take turns through a Lease
@@ -1432,6 +1495,118 @@ pub fn step_down(mut self: Client, mut lease: Lease, now_ms: Int[ms]) -> Result[
             lease.released(code, v, now_ms)
         },
     }
+}
+
+// How often a replica tries to lead, or the leader renews: 2 s for a lease
+// of 15 s.
+fn renew_ms(self: Lease) -> Int[ms] {
+    self.duration_ms * 2 / 15
+}
+
+// How long a leader goes without renewing before it stops: 10 s for a lease
+// of 15 s, so it has stopped before another replica may take over.
+fn give_up_ms(self: Lease) -> Int[ms] {
+    self.duration_ms * 2 / 3
+}
+
+// `lead`, given up after `ms`: an API server that is gone without a word
+// (its machine lost, the network cut) never answers.
+fn lead_within(mut self: Client, mut lease: Lease, clock: Clock, ms: Int[ms]) -> Result[Bool, IoError] {
+    let k = self
+    let held = lease
+    let (after, now_held, r) = time.within(clock, ms, || {
+        let mut mine = k
+        let mut l = held
+        let r = mine.lead(mut l, clock.now_ms())
+        Ok((mine, l, r))
+    })?
+    self = after
+    lease = now_held
+    r
+}
+
+// Wait until this replica leads, trying every 2/15 of the lease's duration
+// (2 s of 15 s): true once it does, false when `stop` closed first.
+// `report` is told who leads, each time that changes, and what went wrong
+// with a try, which is made again.
+pub fn wait_to_lead(mut self: Client, mut lease: Lease, clock: Clock, stop: Chan[()], report: fn(Str)) -> Bool {
+    let mut holder = ""
+    while true {
+        match self.lead_within(mut lease, clock, lease.give_up_ms()) {
+            Ok(true) => { return true },
+            Ok(false) => {
+                if lease.holder != holder {
+                    holder = lease.holder
+                    report("{holder} leads")
+                }
+            },
+            Err(e) => report("lead: {e.message()}"),
+        }
+        select {
+            stop.recv() => { return false },
+            clock.after(lease.renew_ms()) => (),
+        }
+    }
+    false
+}
+
+// Keep leading, after `wait_to_lead`: renew the lease every 2/15 of its
+// duration (2 s of 15 s) until `stop` closes, then give it up (`step_down`)
+// and return `Ok`. An `Err` when it is lost: another replica has it, or it
+// was not renewed for 2/3 of its duration (10 s of 15 s), whether the API
+// server refused or never answered. The caller then has the last third to
+// stop what only the leader does, before another replica may start it.
+// `report` is told what went wrong with a renewal that is made again, and
+// whether the lease was given up.
+//
+// Run it beside the work, and stop the work when it ends:
+//
+//   supervisor.run(clock, stop, report, supervisor.OneForAll, [
+//       supervisor.child("lease", supervisor.Always, |stop| {
+//           let mut mine = k
+//           let mut held = lease
+//           mine.keep_leading(mut held, clock, stop, log)?
+//           Ok(())
+//       }),
+//       supervisor.child("work", supervisor.Always, |stop| ...),
+//   ], max_restarts: 0)
+pub fn keep_leading(mut self: Client, mut lease: Lease, clock: Clock, stop: Chan[()], report: fn(Str)) -> Result[(), IoError] {
+    let limit = lease.give_up_ms()
+    let mut renewed = clock.now_ms()
+    while true {
+        select {
+            stop.recv() => { break },
+            clock.after(lease.renew_ms()) => (),
+        }
+        let now = clock.now_ms()
+        // no longer than is left, and at most half of it all, so that one
+        // answer lost is not the lease lost
+        let left = (renewed + limit - now).max(0ms).min(limit / 2)
+        match self.lead_within(mut lease, clock, left) {
+            Ok(true) => { renewed = now },
+            Ok(false) => { return Err(Failed("lost the lease to {lease.holder}")) },
+            Err(e) => {
+                report("renewing the lease: {e.message()}")
+                let gone = clock.now_ms() - renewed
+                if gone >= limit {
+                    return Err(Failed("could not renew the lease for {gone.to(s)} s"))
+                }
+            },
+        }
+    }
+    let k = self
+    let held = lease
+    let given = time.within(clock, lease.renew_ms(), || {
+        let mut mine = k
+        let mut l = held
+        mine.step_down(mut l, clock.now_ms())
+    })
+    match given {
+        Ok(()) => report("gave up the lease"),
+        // it runs out by itself
+        Err(e) => report("could not give up the lease: {e.message()}"),
+    }
+    Ok(())
 }
 
 // As for `Client`.
