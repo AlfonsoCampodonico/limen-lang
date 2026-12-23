@@ -19,6 +19,7 @@ use diag
 use eval_prims
 use eval_value
 use exhaust
+use facts
 use ffi
 use floats
 use hash
@@ -4497,11 +4498,12 @@ pub fn program(ro: lower.Ro, files: List[diag.Source], prog: ir.Program, runtime
 // calls. A unit has `main` only when it is the main file's or makes the
 // test binary's.
 // `starts` is diag.starts(files), which a build of many units works out once.
-pub fn unit_program(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], prog: ir.Program, runtime: Str, externs: List[ir.Fn], exported: Map[Str, Bool]) -> Str {
-    program_of(ro, files, starts, prog, runtime, false, true, externs, exported, false)
+// `known`, in a release build: what the other units say (selfhost/facts.lmn).
+pub fn unit_program(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], prog: ir.Program, runtime: Str, externs: List[ir.Fn], exported: Map[Str, Bool], known: Option[facts.Facts] = None) -> Str {
+    program_of(ro, files, starts, prog, runtime, false, true, externs, exported, false, known)
 }
 
-fn program_of(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], prog: ir.Program, runtime: Str, coverage: Bool, unit: Bool, extern_fns: List[ir.Fn], exported: Map[Str, Bool], wasm: Bool) -> Str {
+fn program_of(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], prog: ir.Program, runtime: Str, coverage: Bool, unit: Bool, extern_fns: List[ir.Fn], exported: Map[Str, Bool], wasm: Bool, known: Option[facts.Facts] = None) -> Str {
     let mut c = Cg {
         ro,
         exported,
@@ -4545,7 +4547,7 @@ fn program_of(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], p
         in_block: false,
         block_loops: 0,
         views: [],
-        pure: pure.analyse(prog),
+        pure: pure.analyse(prog, known.map(|k| k.pure)),
         plan: pure.no_plan(),
         slot: 0,
         loops: 0,
@@ -4709,7 +4711,11 @@ fn program_of(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], p
     // program with none, every checkpoint is a load of a counter that stays
     // 0: say so, so the C compiler drops them from loops.
     let program = if ro.lines { program.map(pin_lines) } else { program }
-    let never_stops = if unit || program.any(|part| part.contains("w_group_new_until")) { [] } else { [no_checkpoints()] }
+    let cancels = match known {
+        Some(k) => k.cancels,
+        None => unit || program.any(|part| part.contains("w_group_new_until")),
+    }
+    let never_stops = if cancels { [] } else { [no_checkpoints()] }
     (if c.tls { tls_marker() } else { "" }) + ([runtime] + never_stops + program).join("\n")
 }
 

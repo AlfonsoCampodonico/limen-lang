@@ -1,0 +1,16 @@
+use util
+
+// Not short: called from main by name.
+pub fn sums(xs: List[Int]) -> List[Int] {
+    let mut out: List[Int] = []
+    let mut t = 0
+    for x in xs {
+        t = t + util.twice(x, |n| n + 1)
+        out.push(t)
+    }
+    let extra = xs.map(|x| x * 2).filter(|x| x > 2)
+    for x in extra {
+        out.push(x)
+    }
+    out
+}
