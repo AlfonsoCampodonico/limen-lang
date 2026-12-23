@@ -4841,6 +4841,7 @@ fn main(root: Root) -> Result[(), IoError] {
 | `Searched(text, hint, fn(Str) -> M, node)` | the node, and a field to search with over the window's sidebar, which must be there; its message has the new text: around the whole view only |
 | `Titled(title, under, node)` | the node, and the window's title, with a smaller text beside it, or `""` for none, where the platform has a place for one: around the whole view only |
 | `Naming(i, name, fn(Option[Str]) -> M, node)` | the node, with place `i` of the window's sidebar open for the user to write its name where it stands, `name` to begin with; its message has the name when they press Enter or go elsewhere, and `None` when they press Escape. It stays open while the view has it: around the whole view only |
+| `Page(draft, text, fn(Str, Int, Int) -> M, fn(Int) -> M)` | an `Editor` whose text looks as it reads (Page, below); the last message is for a press on what leads somewhere, with the byte it starts at |
 | `Marks(tools, node)` | the node, and buttons in a small bar beside what is selected in the window's editors, there while something is: around the whole view only |
 | `Windows(node, windows)` | the node, and other windows beside this one: around the whole view only |
 
@@ -4952,6 +4953,20 @@ A window with an editor in it, however its columns and rows stand, has the view 
 
 It writes what is typed, with no curly quotes or corrections, and has the platform's spelling marks on macOS. Cut, copy, paste, undo, redo and select all are its own, as in a `Field`. A `Draft`'s `inks` are the parts of its text in another colour than the rest, each `(from, to, ink)` in bytes, one after the other: `{ ui.draft(key, text, from, to) with inks: found }`. `Draft` may gain fields.
 
+**Page.** `Page` is an `Editor` for text with signs in it, such as Markdown, that is written on the formatted page: the text stays what it is, and the draft says how each part looks. The program reads the text, in `view` or before it, and gives:
+
+- `looks`, a list of `ui.Look`, for parts of the text, one after the other. `ui.look(from, to, ink)` is a part, in bytes, in another colour, and its fields are what else differs: `size`, how many times the page's own, `bold`, `italic`, `struck`, `ground`, the ink under it, `leads`, whether a press on it is a message, and `shown`, a `ui.Guise`: `Itself`, `Nothing`, for signs that are not to be seen, or `Instead(picture, drop)`, a `Picture` in its place that goes `drop` under the line the letters stand on. What is not seen is in the text all the same: the caret goes through it, and it is copied with the rest. Looks that lead and touch are one to press.
+- `blocks`, a list of `ui.Block`, for whole lines. `ui.block(from, to)` goes from where a line starts to where one ends, and its fields are the room `before` the first line and `after` the last, how far the lines are `inset`, how much less (`hang`) the first line of each paragraph is, the `ground` under them all, and the ink of a line along their `side`.
+- `size`, how large the letters are, and `measure`, how wide the lines are at most; they are then in the middle. 0.0, as `ui.draft` has them, is what the platform has, and all the room.
+
+```
+let title = { ui.look(2, 7, ui.Plain) with size: 1.6, bold: true }
+let sign = { ui.look(0, 2, ui.Faint) with shown: ui.Nothing }
+ui.Page({ ui.draft("a", "# Title", at, at) with looks: [sign, title] }, "The note", |s, from, to| Wrote(s, from, to), |at| Pressed(at))
+```
+
+Looks that depend on where the caret is, as signs that show while it is in them, are the program's to give: the message says where it is. Looks that overlap or are out of order are left out. On iOS only the colours show so far. `Look`, `Block` and `Guise` may gain fields and variants.
+
 **Files.** Under `--grant ui=files` a program can ask its user for a file, and gets that file and nothing else of the disk, whatever `Fs` it was granted: picking the file is what grants it.
 
 | Item | Meaning |
@@ -4988,7 +5003,7 @@ fn add_from(desk: Ui, inbox: Chan[Msg]) -> Result[(), IoError] {
 ui.Windows(list_of(a), a.open.map(|id| ui.Window(id, a.items[id].name, Closed(id), details(a.items[id]))))
 ```
 
-**Tests.** `ui.start(first, view, step)` runs the same three without a window, a display or a grant. `t.click(text)`, `t.enter(hint, text)` and `t.choose(text)` do what a user would to the first widget that matches and can be used, and give `false` when there is none; `click` presses the toolbar's buttons too and `choose` goes to the sidebar's places, `enter` works its search field, and `t.name(Some(text))` or `t.name(None)` ends the `Naming`; `t.click_at(text, x, y)` clicks in the `Clickable` with those words, and `t.hear(text, input)` gives the `Canvas` with those words an `Input`; `t.write(text, s, from, to)` leaves the `Editor` with those words holding `s`; `t.menu(text)` chooses a line of the menus, or of a canvas's own; `t.close_window(title)` presses the close button of a window beside the first; all of them look at every window, the first one first; `t.tell(msg)` is a message from a task, `t.shows(text)` whether some widget shows exactly that, and `t.state` the state.
+**Tests.** `ui.start(first, view, step)` runs the same three without a window, a display or a grant. `t.click(text)`, `t.enter(hint, text)` and `t.choose(text)` do what a user would to the first widget that matches and can be used, and give `false` when there is none; `click` presses the toolbar's buttons too and `choose` goes to the sidebar's places, `enter` works its search field, and `t.name(Some(text))` or `t.name(None)` ends the `Naming`; `t.click_at(text, x, y)` clicks in the `Clickable` with those words, and `t.hear(text, input)` gives the `Canvas` with those words an `Input`; `t.write(text, s, from, to)` leaves the `Editor` or `Page` with those words holding `s`, and `t.press(text, at)` presses what leads somewhere at that byte of the `Page`; `t.menu(text)` chooses a line of the menus, or of a canvas's own; `t.close_window(title)` presses the close button of a window beside the first; all of them look at every window, the first one first; `t.tell(msg)` is a message from a task, `t.shows(text)` whether some widget shows exactly that, and `t.state` the state.
 
 ```
 test "clicking" {

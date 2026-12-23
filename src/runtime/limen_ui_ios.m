@@ -30,6 +30,7 @@ extern const WUiHooks *w_ui_hooks;
 #include "limen_ui_font.h"
 #include "limen_ui_look.h"
 #include "limen_ui_draw.h"
+#include "limen_ui_page.h"
 #include "limen_ui_ink.h"
 typedef void (*UiEvent)(int64_t id, int64_t seq, int64_t value, const char *text);
 
@@ -596,18 +597,15 @@ static void ui_tint(LimenUi *u, const char *s, BOOL late) {
   NSUInteger i = 0, n = text.length;
   long long at = 0;
   UIColor *plain = ui_ink(UI_PLAIN, UIColor.labelColor);
+  UiPage g = ui_page(s);
   [all beginEditing];
-  while (i < n) {
+  for (int next = 0; i < n; next++) {
     long long part[2] = { LLONG_MAX, LLONG_MAX };
     UiMark m = { 0 };
-    char *end = (char *)s;
-    part[0] = strtoll(s, &end, 10);
-    if (end == s) part[0] = LLONG_MAX;
-    else {
-      part[1] = strtoll(end, &end, 10);
-      m.color = (int)strtol(end, &end, 10);
-      m.much = strtod(end, &end);
-      s = end;
+    if (next < g.looks) {
+      part[0] = g.look[next].from;
+      part[1] = g.look[next].to;
+      m = g.look[next].ink;
     }
     for (int k = 0; k < 2; k++) {
       NSUInteger from = i;
@@ -627,6 +625,7 @@ static void ui_tint(LimenUi *u, const char *s, BOOL late) {
     }
   }
   [all endEditing];
+  ui_page_free(&g);
 }
 static void ui_new(int ident, char kind) {
   LimenUi *u = [[LimenUi alloc] init];

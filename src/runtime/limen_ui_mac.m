@@ -20,6 +20,7 @@ extern const WUiHooks *w_ui_hooks;
 #include "limen_ui_font.h"
 #include "limen_ui_look.h"
 #include "limen_ui_draw.h"
+#include "limen_ui_page.h"
 #include "limen_ui_ink.h"
 typedef void (*UiEvent)(int64_t id, int64_t seq, int64_t value, const char *text);
 
@@ -696,6 +697,10 @@ static NSString *ui_key(NSEvent *e) {
 @interface LimenEditor : NSTextView
 @property (weak) LimenCanvas *canvas;
 @property NSUndoManager *undoing;
+// for text that is styled: the size of its letters, how wide its lines are,
+// or 0, and what hears where a press on what leads somewhere was, in bytes
+@property CGFloat size, measure;
+@property (copy) void (^led)(NSUInteger at);
 @end
 @interface LimenEdit : NSTextField
 @property LimenEditor *editor;
@@ -945,7 +950,214 @@ static char *sketch_key(const UiMark *m, double x, double y, size_t *len) {
 - (void)pressed:(NSString *)key with:(NSEvent *)e;
 @end
 
+// ---------- styled text (limen_ui_page.h) ----------
+
+// What the text has beside AppKit's own attributes: NSNull where it is not
+// seen and a LimenDrawn on the first letter of what a picture stands for, the
+// ground of its paragraphs, and that a press on it leads somewhere.
+static NSString *const UI_SHOWN = @"LimenShown", *const UI_GROUND = @"LimenGround", *const UI_LEADS = @"LimenLeads";
+
+@interface LimenDrawn : NSObject {
+  @public
+  double w, h, drop;
+  UiSketch *sketch;
+}
+@property NSData *of;
+@end
+@implementation LimenDrawn
+- (void)dealloc { ui_sketch_free(sketch); }
+- (NSUInteger)hash { return self.of.hash; }
+- (BOOL)isEqual:(id)o {
+  if (![o isKindOfClass:LimenDrawn.class]) return NO;
+  LimenDrawn *d = o;
+  return d->w == w && d->h == h && d->drop == drop && [d.of isEqual:self.of];
+}
+@end
+
+@interface LimenGround : NSObject
+@property NSColor *ground, *side;
+@end
+@implementation LimenGround
+- (NSUInteger)hash { return self.ground.hash ^ self.side.hash; }
+- (BOOL)isEqual:(id)o {
+  if (![o isKindOfClass:LimenGround.class]) return NO;
+  LimenGround *g = o;
+  return (g.ground == self.ground || [g.ground isEqual:self.ground]) && (g.side == self.side || [g.side isEqual:self.side]);
+}
+@end
+
+@interface LimenLayout : NSLayoutManager <NSLayoutManagerDelegate>
+@property CGFloat up, down, between;   // the letters of a line, from its baseline, and the room under it
+@end
+@implementation LimenLayout
+- (instancetype)init {
+  if ((self = [super init])) self.delegate = self;
+  return self;
+}
+// How much smaller a picture is, that would be wider than the lines are.
+- (double)fits:(LimenDrawn *)d in:(NSTextContainer *)c {
+  double wide = c.size.width - 2 * c.lineFragmentPadding;
+  return d->w > wide && wide > 0 ? wide / d->w : 1;
+}
+- (NSUInteger)layoutManager:(NSLayoutManager *)m shouldGenerateGlyphs:(const CGGlyph *)glyphs properties:(const NSGlyphProperty *)props characterIndexes:(const NSUInteger *)at font:(NSFont *)font forGlyphRange:(NSRange)r {
+  NSGlyphProperty *new = NULL;
+  NSRange had = NSMakeRange(0, 0);
+  id is = nil;
+  for (NSUInteger i = 0; i < r.length; i++) {
+    if (!NSLocationInRange(at[i], had)) is = [m.textStorage attribute:UI_SHOWN atIndex:at[i] effectiveRange:&had];
+    if (!is) continue;
+    if (!new) {
+      new = malloc(sizeof *new * r.length);
+      if (!new) abort();
+      memcpy(new, props, sizeof *new * r.length);
+    }
+    new[i] = is == NSNull.null ? NSGlyphPropertyNull : NSGlyphPropertyControlCharacter;
+  }
+  if (!new) return 0;   // as they are
+  [m setGlyphs:glyphs properties:new characterIndexes:at font:font forGlyphRange:r];
+  free(new);
+  return r.length;
+}
+- (LimenDrawn *)drawnAt:(NSUInteger)i {
+  id is = i < self.textStorage.length ? [self.textStorage attribute:UI_SHOWN atIndex:i effectiveRange:NULL] : nil;
+  return [is isKindOfClass:LimenDrawn.class] ? is : nil;
+}
+- (NSControlCharacterAction)layoutManager:(NSLayoutManager *)m shouldUseAction:(NSControlCharacterAction)does forControlCharacterAtIndex:(NSUInteger)i {
+  return [self drawnAt:i] ? NSControlCharacterActionWhitespace : does;
+}
+- (NSRect)layoutManager:(NSLayoutManager *)m boundingBoxForControlGlyphAtIndex:(NSUInteger)g forTextContainer:(NSTextContainer *)c proposedLineFragment:(NSRect)line glyphPosition:(NSPoint)p characterIndex:(NSUInteger)i {
+  LimenDrawn *d = [self drawnAt:i];
+  return NSMakeRect(p.x, p.y, d ? d->w * [self fits:d in:c] : 0, 1);
+}
+// A line has room for the pictures in it, and one of which nothing is seen
+// has none but what is over and under its paragraph.
+- (BOOL)layoutManager:(NSLayoutManager *)m shouldSetLineFragmentRect:(inout NSRect *)line lineFragmentUsedRect:(inout NSRect *)used baselineOffset:(inout CGFloat *)base inTextContainer:(NSTextContainer *)c forGlyphRange:(NSRange)g {
+  NSTextStorage *all = m.textStorage;
+  NSRange chars = [m characterRangeForGlyphRange:g actualGlyphRange:NULL];
+  __block double over = 0, under = 0;
+  __block BOOL hides = NO, seen = NO;
+  [all enumerateAttribute:UI_SHOWN inRange:chars options:0 usingBlock:^(id is, NSRange r, BOOL *stop) {
+    if (is == NSNull.null) { hides = YES; return; }
+    if (!is) {
+      if (r.length > 1 || [all.string characterAtIndex:r.location] != '\n') seen = YES;
+      return;
+    }
+    LimenDrawn *d = is;
+    double k = [self fits:d in:c];
+    seen = YES;
+    over = MAX(over, (d->h - d->drop) * k - self.up);
+    under = MAX(under, d->drop * k - self.down);
+  }];
+  if (hides && !seen) {
+    NSParagraphStyle *p = [all attribute:NSParagraphStyleAttributeName atIndex:chars.location effectiveRange:NULL];
+    CGFloat room = MAX(p.paragraphSpacingBefore + p.paragraphSpacing, 0.01);
+    line->size.height = used->size.height = room;
+    *base = room;
+    return YES;
+  }
+  if (over < 2) over = 0;   // no uneven lines for what is about as tall as they are
+  if (under < 2) under = 0;
+  if (over + under == 0) return NO;
+  line->size.height += over + under;
+  used->size.height += over + under;
+  *base += over;
+  return YES;
+}
+- (void)drawBackgroundForGlyphRange:(NSRange)g atPoint:(NSPoint)o {
+  NSTextStorage *all = self.textStorage;
+  NSTextContainer *c = self.textContainers.firstObject;
+  NSRange chars = [self characterRangeForGlyphRange:g actualGlyphRange:NULL];
+  [all enumerateAttribute:UI_GROUND inRange:chars options:NSAttributedStringEnumerationLongestEffectiveRangeNotRequired usingBlock:^(LimenGround *b, NSRange r, BOOL *stop) {
+    if (!b) return;
+    NSRange whole;
+    [all attribute:UI_GROUND atIndex:r.location longestEffectiveRange:&whole inRange:NSMakeRange(0, all.length)];
+    if (r.location != whole.location && r.location != chars.location) return;   // it is drawn already
+    NSRange of = [self glyphRangeForCharacterRange:whole actualCharacterRange:NULL];
+    if (!of.length) return;
+    NSRect first = [self lineFragmentRectForGlyphAtIndex:of.location effectiveRange:NULL];
+    NSRect last = [self lineFragmentRectForGlyphAtIndex:NSMaxRange(of) - 1 effectiveRange:NULL];
+    NSRect in = NSMakeRect(o.x + c.lineFragmentPadding, o.y + NSMinY(first), c.size.width - 2 * c.lineFragmentPadding, NSMaxY(last) - NSMinY(first));
+    if (b.ground) {
+      [b.ground set];
+      if (b.side) NSRectFillUsingOperation(in, NSCompositingOperationSourceOver);
+      else [[NSBezierPath bezierPathWithRoundedRect:in xRadius:6 yRadius:6] fill];
+    }
+    if (b.side) {
+      [b.side set];
+      NSRectFillUsingOperation(NSMakeRect(NSMinX(in), NSMinY(in), 3, NSHeight(in)), NSCompositingOperationSourceOver);
+    }
+  }];
+  [super drawBackgroundForGlyphRange:g atPoint:o];
+}
+// The ground of some words is no taller than they are, and rounded.
+- (void)fillBackgroundRectArray:(const NSRect *)rects count:(NSUInteger)n forCharacterRange:(NSRange)r color:(NSColor *)color {
+  NSColor *own = r.location < self.textStorage.length ? [self.textStorage attribute:NSBackgroundColorAttributeName atIndex:r.location effectiveRange:NULL] : nil;
+  if (![own isEqual:color]) { [super fillBackgroundRectArray:rects count:n forCharacterRange:r color:color]; return; }
+  [color set];
+  for (NSUInteger i = 0; i < n; i++) {
+    NSRect in = NSInsetRect(rects[i], -1, 0);
+    if (NSHeight(in) > 3 * self.between) in.size.height -= self.between;
+    [[NSBezierPath bezierPathWithRoundedRect:in xRadius:3 yRadius:3] fill];
+  }
+}
+- (void)drawGlyphsForGlyphRange:(NSRange)g atPoint:(NSPoint)o {
+  [super drawGlyphsForGlyphRange:g atPoint:o];
+  NSTextContainer *c = self.textContainers.firstObject;
+  NSRange chars = [self characterRangeForGlyphRange:g actualGlyphRange:NULL];
+  [self.textStorage enumerateAttribute:UI_SHOWN inRange:chars options:0 usingBlock:^(id is, NSRange r, BOOL *stop) {
+    if (![is isKindOfClass:LimenDrawn.class]) return;
+    LimenDrawn *d = is;
+    double k = [self fits:d in:c];
+    NSUInteger i = [self glyphIndexForCharacterAtIndex:r.location];
+    NSRect line = [self lineFragmentRectForGlyphAtIndex:i effectiveRange:NULL];
+    NSPoint at = [self locationForGlyphAtIndex:i];
+    [NSGraphicsContext saveGraphicsState];
+    CGContextRef to = NSGraphicsContext.currentContext.CGContext;
+    CGContextTranslateCTM(to, o.x + NSMinX(line) + at.x, o.y + NSMinY(line) + at.y - (d->h - d->drop) * k);
+    CGContextScaleCTM(to, k, k);
+    sketch_marks(d->sketch);
+    [NSGraphicsContext restoreGraphicsState];
+  }];
+}
+@end
+
 @implementation LimenEditor
+// What is typed beside a sign that is not seen is seen.
+- (void)setTypingAttributes:(NSDictionary<NSAttributedStringKey, id> *)had {
+  NSMutableDictionary *a = [had mutableCopy];
+  [a removeObjectsForKeys:@[UI_SHOWN, UI_LEADS, NSCursorAttributeName, NSBackgroundColorAttributeName]];
+  [super setTypingAttributes:a];
+}
+// Lines are no wider than `measure`, in the middle.
+- (void)margins:(CGFloat)wide {
+  if (self.size <= 0) return;
+  CGFloat pad = self.textContainer.lineFragmentPadding;
+  NSSize want = NSMakeSize(floor((self.measure > 0 ? MAX((wide - self.measure) / 2, 20) : 20) - pad), 22);
+  if (!NSEqualSizes(self.textContainerInset, want)) self.textContainerInset = want;
+}
+- (void)setFrameSize:(NSSize)z {
+  [self margins:z.width];
+  [super setFrameSize:z];
+}
+- (void)mouseDown:(NSEvent *)e {
+  NSEventModifierFlags held = NSEventModifierFlagShift | NSEventModifierFlagCommand | NSEventModifierFlagOption | NSEventModifierFlagControl;
+  if (self.led && e.clickCount == 1 && !(e.modifierFlags & held)) {
+    NSPoint p = [self convertPoint:e.locationInWindow fromView:nil], o = self.textContainerOrigin;
+    p.x -= o.x;
+    p.y -= o.y;
+    NSLayoutManager *m = self.layoutManager;
+    NSUInteger g = [m glyphIndexForPoint:p inTextContainer:self.textContainer];
+    if (g < m.numberOfGlyphs && NSPointInRect(p, [m boundingRectForGlyphRange:NSMakeRange(g, 1) inTextContainer:self.textContainer])) {
+      NSUInteger i = [m characterIndexForGlyphAtIndex:g];
+      NSRange whole;
+      if (i < self.textStorage.length && [self.textStorage attribute:UI_LEADS atIndex:i longestEffectiveRange:&whole inRange:NSMakeRange(0, self.textStorage.length)]) {
+        self.led([[self.string substringToIndex:whole.location] lengthOfBytesUsingEncoding:NSUTF8StringEncoding]);
+        return;
+      }
+    }
+  }
+  [super mouseDown:e];
+}
 - (NSUndoManager *)undoManager {
   if (!self.undoing) self.undoing = [[NSUndoManager alloc] init];
   return self.undoing;
@@ -1436,9 +1648,17 @@ static NSScrollView *scrolled(NSView *x, BOOL frame) {
   }
   return s;
 }
+// The fonts of an editor, each made once.
+static NSFont *ui_letters(double size, int face) {
+  static NSMutableDictionary<NSString *, NSFont *> *had;
+  if (!had) had = [NSMutableDictionary dictionary];
+  NSString *name = [NSString stringWithFormat:@"%g %d", size, face];
+  if (!had[name]) had[name] = ui_fixed(size, face);
+  return had[name];
+}
 // How an editor's text looks.
-static NSDictionary *ui_writing(NSTextView *t) {
-  return @{ NSFontAttributeName: t.font, NSForegroundColorAttributeName: ui_ink(UI_PLAIN, NSColor.textColor), NSParagraphStyleAttributeName: t.defaultParagraphStyle };
+static NSDictionary *ui_writing(LimenEditor *t) {
+  return @{ NSFontAttributeName: ui_letters(t.size > 0 ? t.size : NSFont.systemFontSize, 0), NSForegroundColorAttributeName: ui_ink(UI_PLAIN, NSColor.textColor), NSParagraphStyleAttributeName: t.defaultParagraphStyle };
 }
 // Let what one undo takes back end here. AppKit ends it when it has handled an
 // event, and a change by the program comes with none: what is typed next would
@@ -1481,48 +1701,141 @@ static void ui_write(LimenUi *u, NSArray<NSString *> *f, BOOL late) {
   if (NSMaxRange(at) == 0) [t scrollPoint:NSZeroPoint];
   else [t scrollRangeToVisible:at];
 }
-// The colours of an editor's text, "FROM TO COLOUR MUCH " for each part, in
-// bytes. Only what is in another than it should be is touched. They are no
-// change of the text, so there is nothing to undo.
+// Whether text that has `is` looks as `want` says. A letter that the font does
+// not have is in another, and AppKit keeps which one it should be.
+static BOOL ui_looks(NSDictionary *is, NSDictionary *want) {
+  static NSArray *keys;
+  if (!keys) keys = @[NSForegroundColorAttributeName, NSParagraphStyleAttributeName, NSBackgroundColorAttributeName, NSStrikethroughStyleAttributeName, UI_SHOWN, UI_GROUND, UI_LEADS];
+  if (![is[@"NSOriginalFont"] ?: is[NSFontAttributeName] isEqual:want[NSFontAttributeName]]) return NO;
+  for (NSString *k in keys) if (is[k] != want[k] && ![is[k] isEqual:want[k]]) return NO;
+  return YES;
+}
+// How an editor's text looks, by limen_ui_page.h. Only what looks other than
+// it should is touched. It is no change of the text, so there is nothing to
+// undo.
 static void ui_tint(LimenUi *u, const char *s, BOOL late) {
-  NSTextView *t = (NSTextView *)u.inner;
+  LimenEditor *t = (LimenEditor *)u.inner;
   if (late || t.hasMarkedText) return;   // the next text brings its own
   NSTextStorage *all = t.textStorage;
-  NSString *text = all.string;
-  NSUInteger i = 0, n = text.length;
-  long long at = 0;
-  NSColor *plain = ui_ink(UI_PLAIN, NSColor.textColor);
+  NSString *text = [all.string copy];
+  NSUInteger len = text.length;
+  UiPage g = ui_page(s);
+  if (t.size != g.size || t.measure != g.measure) {
+    t.size = g.size;
+    t.measure = g.measure;
+    NSMutableParagraphStyle *lines = [[NSMutableParagraphStyle alloc] init];
+    lines.lineSpacing = g.size > 0 ? round(g.size * 0.36) : 4;
+    t.defaultParagraphStyle = lines;
+    if (g.size > 0) [t margins:NSWidth(t.frame)];
+    else t.textContainerInset = ui_has_ink(UI_PAPER) ? NSMakeSize(20, 22) : NSMakeSize(10, 12);
+  }
+  NSDictionary *plain = ui_writing(t);
+  NSFont *letters = plain[NSFontAttributeName];
+  if ([t.layoutManager isKindOfClass:LimenLayout.class]) {
+    LimenLayout *m = (LimenLayout *)t.layoutManager;
+    m.up = letters.ascender;
+    m.down = -letters.descender;
+    m.between = t.defaultParagraphStyle.lineSpacing;
+  }
+  // where each byte is in the text
+  const char *bytes = text.UTF8String ?: "";
+  size_t n = strlen(bytes);
+  NSUInteger *at = malloc(sizeof *at * (n + 1));
+  if (!at) abort();
+  for (size_t i = 0, k = 0; i <= n; i++) {
+    at[i] = MIN(k, len);
+    if (i < n && ((unsigned char)bytes[i] & 0xC0) != 0x80) k += (unsigned char)bytes[i] >= 0xF0 ? 2 : 1;
+  }
+  int b = 0, l = 0, styled = -1;
+  NSUInteger first = 0, last = 0, from = 0, to = 0;   // of block b: the end of its first line, the start of its last
+  NSParagraphStyle *lines = nil;
+  int edges = -1;
+  LimenGround *ground = nil;
   [all beginEditing];
-  while (i < n) {
-    long long part[2] = { LLONG_MAX, LLONG_MAX };
-    UiMark m = { 0 };
-    char *end = (char *)s;
-    part[0] = strtoll(s, &end, 10);
-    if (end == s) part[0] = LLONG_MAX;
-    else {
-      part[1] = strtoll(end, &end, 10);
-      m.color = (int)strtol(end, &end, 10);
-      m.much = strtod(end, &end);
-      s = end;
+  for (NSUInteger i = 0, next; i < len; i = next) {
+    next = len;
+    NSMutableDictionary *want = [plain mutableCopy];
+    for (; b < g.blocks; b++) {
+      UiBlock *e = &g.block[b];
+      if (e->to > (long long)n) { b = g.blocks; break; }
+      if (styled != b) {
+        styled = b;
+        edges = -1;
+        from = at[e->from];
+        to = at[e->to];
+        first = NSMaxRange([text paragraphRangeForRange:NSMakeRange(from, 0)]);
+        last = MAX([text paragraphRangeForRange:NSMakeRange(to, 0)].location, from);
+        if (to < len && [text characterAtIndex:to] == '\n') to++;
+        ground = nil;
+        if (e->ground.much > 0 || e->side.much > 0) {
+          ground = [[LimenGround alloc] init];
+          if (e->ground.much > 0) ground.ground = sketch_color(&e->ground);
+          if (e->side.much > 0) ground.side = sketch_color(&e->side);
+        }
+      }
+      if (to > i) break;
     }
-    for (int k = 0; k < 2; k++) {
-      NSUInteger from = i;
-      while (i < n && at < part[k]) {
-        unichar c = [text characterAtIndex:i];
-        BOOL pair = CFStringIsSurrogateHighCharacter(c) && i + 1 < n;
-        at += c < 0x80 ? 1 : c < 0x800 ? 2 : pair ? 4 : 3;
-        i += pair ? 2 : 1;
+    if (b < g.blocks) {
+      UiBlock *e = &g.block[b];
+      if (from > i) next = MIN(next, from);
+      else {
+        next = MIN(next, to);
+        if (first > i) next = MIN(next, first);
+        if (last > i) next = MIN(next, last);
+        int edge = (i < first ? 1 : 0) | (i >= last ? 2 : 0);
+        if (edge != edges) {
+          NSMutableParagraphStyle *p = [t.defaultParagraphStyle mutableCopy];
+          p.firstLineHeadIndent = MAX(e->inset - e->hang, 0);
+          p.headIndent = e->inset;
+          if (e->ground.much > 0) p.tailIndent = -e->inset;
+          if (edge & 1) p.paragraphSpacingBefore = e->before;
+          if (edge & 2) p.paragraphSpacing = e->after;
+          lines = p;
+          edges = edge;
+        }
+        want[NSParagraphStyleAttributeName] = lines;
+        if (ground) want[UI_GROUND] = ground;
       }
-      if (i == from) continue;
-      NSColor *want = k ? sketch_color(&m) : plain;
-      NSRange in = NSMakeRange(from, i - from), had;
-      for (NSUInteger j = from; j < i; j = NSMaxRange(had)) {
-        NSColor *is = [all attribute:NSForegroundColorAttributeName atIndex:j longestEffectiveRange:&had inRange:in];
-        if (![is isEqual:want]) [all addAttribute:NSForegroundColorAttributeName value:want range:had];
+    }
+    while (l < g.looks && (g.look[l].to > (long long)n || at[g.look[l].to] <= i)) l++;
+    if (l < g.looks) {
+      UiLook *k = &g.look[l];
+      NSUInteger a = at[k->from];
+      if (a > i) next = MIN(next, a);
+      else {
+        next = MIN(next, at[k->to]);
+        if (k->flags & 8) {
+          want[UI_LEADS] = @YES;
+          want[NSCursorAttributeName] = NSCursor.pointingHandCursor;
+        }
+        NSUInteger one = NSMaxRange([text rangeOfComposedCharacterSequenceAtIndex:a]);
+        if (k->shown == 2 && i < one) {
+          next = MIN(next, one);
+          LimenDrawn *d = [[LimenDrawn alloc] init];
+          d->w = k->w;
+          d->h = k->h;
+          d->drop = k->drop;
+          d->sketch = ui_sketch_shapes(k->drawn, k->drawn + k->len);
+          d.of = [NSData dataWithBytes:k->drawn length:k->len];
+          want[UI_SHOWN] = d;
+        } else if (k->shown) want[UI_SHOWN] = NSNull.null;
+        else {
+          want[NSForegroundColorAttributeName] = sketch_color(&k->ink);
+          if (k->flags & 3 || (k->size > 0 && k->size != 1)) want[NSFontAttributeName] = ui_letters(letters.pointSize * (k->size > 0 ? k->size : 1), k->flags & 3);
+          if (k->flags & 4) want[NSStrikethroughStyleAttributeName] = @(NSUnderlineStyleSingle);
+          if (k->ground.much > 0) want[NSBackgroundColorAttributeName] = sketch_color(&k->ground);
+        }
       }
+    }
+    NSRange in = NSMakeRange(i, next - i), had;
+    for (NSUInteger j = i; j < next; j = NSMaxRange(had)) {
+      NSDictionary *is = [all attributesAtIndex:j longestEffectiveRange:&had inRange:in];
+      if (!ui_looks(is, want)) [all setAttributes:want range:had];
     }
   }
   [all endEditing];
+  free(at);
+  ui_page_free(&g);
 }
 static void ui_new(int ident, char kind) {
   LimenUi *u = [[LimenUi alloc] init];
@@ -1586,6 +1899,11 @@ static void ui_new(int ident, char kind) {
     }
     case 'e': {
       LimenEditor *t = [[LimenEditor alloc] initWithFrame:NSMakeRect(0, 0, 120, 120)];
+      // laid out by one that leaves out and draws parts of it
+      (void)t.layoutManager;
+      [t.textContainer replaceLayoutManager:[[LimenLayout alloc] init]];
+      __weak LimenUi *me = u;
+      t.led = ^(NSUInteger at) { ui_event(me.ident, me.seq, -1 - me.texts, [NSString stringWithFormat:@"%lu", (unsigned long)at].UTF8String); };
       t.minSize = NSZeroSize;
       t.maxSize = NSMakeSize(CGFLOAT_MAX, CGFLOAT_MAX);
       t.verticallyResizable = YES;

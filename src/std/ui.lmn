@@ -137,6 +137,10 @@ pub enum Node[M] {
     // what it is in words, for a screen reader, and the message for a change
     // of the text or of what is selected, which it is given in bytes
     Editor(Draft, Str, fn(Str, Int, Int) -> M),
+    // the same for text that is shown formatted, by its draft's `looks` and
+    // `blocks`, with the message for a press on a look that leads somewhere,
+    // which it is given the first byte of
+    Page(Draft, Str, fn(Str, Int, Int) -> M, fn(Int) -> M),
     ..
 }
 
@@ -151,11 +155,74 @@ pub struct Draft {
     // the parts of the text in another colour than the rest: from which byte,
     // to which, and the colour, each after the one before
     pub inks: List[(Int, Int, Ink)],
+    // the parts of a `Page` that look otherwise than the rest, and its
+    // paragraphs that do, each after the one before
+    pub looks: List[Look],
+    pub blocks: List[Block],
+    // how large its letters are, and how wide its lines at most, which are
+    // then in the middle; 0.0 is what the platform has, and all there is
+    pub size: Float,
+    pub measure: Float,
     ..
 }
 
 pub fn draft(key: Str, text: Str, from: Int, to: Int) -> Draft {
-    Draft { key: key, text: text, from: from, to: to, inks: [] }
+    Draft { key: key, text: text, from: from, to: to, inks: [], looks: [], blocks: [], size: 0.0, measure: 0.0 }
+}
+
+// How a part of a page's text looks, from which byte and to which.
+pub struct Look {
+    pub from: Int,
+    pub to: Int,
+    pub ink: Ink,
+    // how many times the page's own size
+    pub size: Float,
+    pub bold: Bool,
+    pub italic: Bool,
+    pub struck: Bool,
+    // whether a press on it is a message rather than a place to write
+    pub leads: Bool,
+    // the colour under it
+    pub ground: Option[Ink],
+    pub shown: Guise,
+    ..
+}
+
+// As the rest is, but for its colour.
+pub fn look(from: Int, to: Int, ink: Ink) -> Look {
+    Look { from: from, to: to, ink: ink, size: 1.0, bold: false, italic: false, struck: false, leads: false, ground: None, shown: Itself }
+}
+
+// What is seen of a part of the text. It is in the text all the same: it is
+// copied, and the caret goes through it.
+pub enum Guise {
+    Itself,
+    Nothing,
+    // a picture in its place, and how far under the line of the letters it
+    // goes. A part with whole lines in it takes the room of the picture alone.
+    Instead(Picture, Float),
+    ..
+}
+
+// How the lines of a page from one byte to another stand; `from` is where a
+// line starts, and `to` where one ends.
+pub struct Block {
+    pub from: Int,
+    pub to: Int,
+    // the room over the first and under the last
+    pub before: Float,
+    pub after: Float,
+    // the room before each line, and how much less the first of a paragraph has
+    pub inset: Float,
+    pub hang: Float,
+    // the colour under them all, and of a line along them
+    pub ground: Option[Ink],
+    pub side: Option[Ink],
+    ..
+}
+
+pub fn block(from: Int, to: Int) -> Block {
+    Block { from: from, to: to, before: 0.0, after: 0.0, inset: 0.0, hang: 0.0, ground: None, side: None }
 }
 
 // A drawing: how wide and tall it is, and what is in it, the later over the
@@ -615,7 +682,7 @@ fn kind[M](n: Node[M]) -> Str {
         IconButton(_, _, _) => "a",
         Drawing(_, _) | Clickable(_, _, _) => "d",
         Canvas(_, _, _, _) => "v",
-        Editor(_, _, _) => "e",
+        Editor(_, _, _) | Page(_, _, _, _) => "e",
         Grow(x) | Disabled(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) => kind(x),
     }
 }
@@ -649,18 +716,36 @@ fn face[M](n: Node[M]) -> Face {
         Clickable(d, s, _) => { own with text: s, data: traced(d), value: 1 },
         // it has no size of its own: it takes the room there is
         Canvas(b, s, _, _) => { own with text: s, data: traced(sketch(0.0, 0.0, b.shapes)), edit: b.edit, grow: true },
-        Editor(d, s, _) => { own with text: s, hint: d.key, edit: Some(edit(0.0, 0.0, 0.0, 0.0, d.text, d.from, d.to)), wrote: d.text, inks: tinted(d.inks) },
+        Editor(d, s, _) | Page(d, s, _, _) => { own with text: s, hint: d.key, edit: Some(edit(0.0, 0.0, 0.0, 0.0, d.text, d.from, d.to)), wrote: d.text, inks: tinted(d) },
     }
 }
 
-// An editor's colours as the backends know them.
-fn tinted(inks: List[(Int, Int, Ink)]) -> Str {
-    let mut out = ""
-    for (from, to, ink) in inks {
-        let (c, much) = coloured(ink)
-        out = out + "{from} {to} {c} {near(much)} "
-    }
+// How an editor's text looks as the backends know it (limen_ui_page.h); ""
+// when it is plain.
+fn tinted(d: Draft) -> Str {
+    if d.inks.is_empty() && d.looks.is_empty() && d.blocks.is_empty() && d.size == 0.0 && d.measure == 0.0 { return "" }
+    let mut out = "{near(d.size)} {near(d.measure)} {d.inks.len() + d.looks.len()} "
+    for (from, to, ink) in d.inks { seen(look(from, to, ink), mut out) }
+    for l in d.looks { seen(l, mut out) }
+    out = out + "{d.blocks.len()} "
+    for b in d.blocks { out = out + "{b.from} {b.to} {near(b.before)} {near(b.after)} {near(b.inset)} {near(b.hang)} {under(b.ground)}{under(b.side)}" }
     out
+}
+
+fn seen(l: Look, mut out: Str) {
+    let flag = |on: Bool, n: Int| if on { n } else { 0 }
+    out = out + "{l.from} {l.to} {under(Some(l.ink))}{near(l.size)} {flag(l.bold, 1) + flag(l.italic, 2) + flag(l.struck, 4) + flag(l.leads, 8)} {under(l.ground)}"
+    out = out + match l.shown {
+        Itself => "0 ",
+        Nothing => "1 ",
+        Instead(p, drop) => "2 {near(p.width)} {near(p.height)} {near(drop)} {p.drawn.len()} {p.drawn} ",
+    }
+}
+
+fn under(ink: Option[Ink]) -> Str {
+    let Some(ink) = ink else { return "0 0 " }
+    let (c, much) = coloured(ink)
+    "{c} {near(much)} "
 }
 
 // A drawing as the backends know it (limen_ui_draw.h).
@@ -1160,7 +1245,12 @@ fn said[M](panes: List[Pane[M]], id: Int, seq: Int, value: Int, text: Str, lates
             }
             return Some(f(what))
         },
-        Editor(d, _, f) => {
+        Page(_, _, _, press) if value < 0 => {
+            // on a text that is no longer there
+            if -1 - value != (o.texts.get(id) ?? 0) { return None }
+            return Some(press(text.parse_int()?))
+        },
+        Editor(d, _, f) | Page(d, _, f, _) => {
             if value != (o.texts.get(id) ?? 0) {
                 o.live[id] = { o.live.get(id) ?? Live { text: d.text, value: 0, from: d.from, to: d.to, seq: seq } with seq: seq }
                 return None
@@ -1858,9 +1948,35 @@ pub fn hear[S, M](mut self: Trial[S, M], text: Str, what: Input) -> Bool {
 // selected in it, in bytes; false when there is none in use.
 pub fn write[S, M](mut self: Trial[S, M], words: Str, text: Str, from: Int, to: Int) -> Bool {
     self.act(|n| match n {
-        Editor(_, s, f) if s == words => Some(f(text, from, to)),
+        Editor(_, s, f) | Page(_, s, f, _) if s == words => Some(f(text, from, to)),
         _ => None,
     })
+}
+
+// Press the look of the page that `words` says the words for that has byte `at`
+// in it; false when none there leads somewhere.
+pub fn press[S, M](mut self: Trial[S, M], words: Str, at: Int) -> Bool {
+    self.act(|n| match n {
+        Page(d, s, _, f) if s == words => match lead(d.looks, at) {
+            Some(from) => Some(f(from)),
+            None => None,
+        },
+        _ => None,
+    })
+}
+
+// Where what leads somewhere and has byte `at` in it starts: looks that touch
+// are one.
+fn lead(looks: List[Look], at: Int) -> Option[Int] {
+    let mut from = -1
+    let mut end = -1
+    for l in looks {
+        if !l.leads { continue }
+        if l.from != end { from = l.from }
+        end = l.to
+        if l.from <= at && at < end { return Some(from) }
+    }
+    None
 }
 
 // Do what `pick` finds around the first window that has it.
