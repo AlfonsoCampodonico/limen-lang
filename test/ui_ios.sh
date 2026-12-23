@@ -1,0 +1,40 @@
+#!/bin/sh
+# The std `ui` module on UIKit, on a Mac: what test/ui.sh does with the to-do
+# and the chart examples, through dev/ui/ios.sh. A program that fails must
+# say so and have the status for it, though UIKit's loop never returns.
+#   sh test/ui_ios.sh LIMEN
+set -e
+limen=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+root=$(cd "$(dirname "$0")/.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkdir "$tmp/work" "$tmp/else"
+printf 'four\n- [x] five\n' > "$tmp/else/more.txt"
+export UI_PICK="$tmp/else/more.txt;$tmp/else/copy.md;"
+export UI_SHOT="$tmp/shot"
+cd "$tmp/work"
+# kills what does not end by itself
+drive() { perl -e 'alarm 90; exec @ARGV' sh "$root/dev/ui/ios.sh" "$limen" "$@"; }
+drive "$root/examples/todo_app.lmn" \
+  "3000 tf0 one;3500 e;4000 tf0 two;4500 e;5000 xf0 three;6000 kk0;6300 s2;6400 s0;6500 b3;7000 m1;7500 m2;8000 m1;8500 m12;9000 m13;9500 q" --grant fs=. || { echo "ui_ios: the program failed"; exit 1; }
+got=$(cat todo.json)
+want='[{"text":"two","done":false},{"text":"three","done":false},{"text":"four","done":false},{"text":"five","done":true},{"text":"two","done":false},{"text":"three","done":false},{"text":"four","done":false},{"text":"five","done":true}]'
+[ "$got" = "$want" ] || { echo "ui_ios: got $got"; echo "ui_ios: want $want"; exit 1; }
+want=$(printf -- '- [ ] two\n- [ ] three\n- [ ] four\n- [x] five')
+[ "$(cat ../else/copy.md)" = "$want" ] || { echo "ui_ios: the copy is"; cat ../else/copy.md; exit 1; }
+picked=$(drive "$root/examples/chart_app.lmn" "1000 cd0 174 330;1500 q") || { echo "ui_ios: the chart failed"; exit 1; }
+[ "$picked" = "Apr 281.10" ] || { echo "ui_ios: the click picked $picked"; exit 1; }
+# sheets: two over the first, the lower one is let go, then the program ends
+said=$(drive "$root/test/cli/ui-window-tests/two.lmn" "1000 cb0;2000 m1;3000 tf2 yo;4000 q1;5500 q") || { echo "ui_ios: the sheets failed"; exit 1; }
+case $said in *yo*"open: [2]"*) ;; *) echo "ui_ios: the sheets left $said"; exit 1 ;; esac
+cat > fails.lmn <<'P'
+use ui
+
+fn main(root: Root) -> Result[(), Str] {
+    let n = ui.run(root.ui, "Fails", 0, channel(0), |n: Int| ui.Button("{n}", 1), |mut n: Int, m: Int| { n = n + m }).map_err(|e| "{e}")?
+    Err("failed at {n}")
+}
+P
+said=$(drive fails.lmn "1000 cb0;1500 q" 2>&1) && { echo "ui_ios: a program that fails has the status 0"; exit 1; }
+case $said in *"failed at 1"*) ;; *) echo "ui_ios: a program that fails says $said"; exit 1 ;; esac
+echo "ui_ios: ok"

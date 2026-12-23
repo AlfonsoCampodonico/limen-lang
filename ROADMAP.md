@@ -1019,8 +1019,27 @@ frames can hang or crash the program, and the debug backend does better.
   through `fetch`, WebSockets, SQLite, and files the browser keeps between
   visits (SPEC 17). Left: databases too large to hold in memory (the
   origin's private file system, from a worker).
-- Limen inside iOS and Android apps, as the part under a native UI written
-  in Swift or Kotlin (networking, storage, sync, protobuf and gRPC). The
+- Desktop windows: the std `ui` module (AppKit on macOS, GTK 4 on Linux
+  under Wayland) is in, experimental, with menus, toolbars, sidebars,
+  images, drawings, canvases that hear the keys and the pointer, several windows, file dialogs that grant the file
+  picked, the clipboard behind a grant, screen readers and the desktop's
+  own style. Next for it: a release out of its experimental state.
+- Whole iPhone and iPad apps in Limen: the std `ui` module on UIKit
+  (`src/runtime/limen_ui_ios.m`). It runs on a Mac, as a Mac Catalyst
+  program (`dev/ui/ios.sh`), and not yet on a phone. Left:
+  - The targets, for the simulator and then the phone, and the app around
+    the program: its name, icon and signature.
+  - iOS shuts in every app itself and does not allow the macOS profile, so
+    there Limen's own sandbox stays out. The capability checks stay.
+  - TLS that trusts what the phone does (Security.framework).
+  - Screens that open one from another, and a message when the app is put
+    aside.
+  - A canvas's keys, its field and its menu.
+  - Capabilities for what a phone grants with a permission prompt (camera,
+    location, notifications, the photo library, the keychain, push).
+  - Android the same way, with its own widgets, through JNI.
+- After that, Limen inside iOS and Android apps, as the part under a native
+  UI written in Swift or Kotlin (networking, storage, sync, protobuf and gRPC). The
   fibers already have arm64 code and the poller kqueue and epoll, so it
   runs on both once these are done:
   - Targets for the iOS SDK (`arm64-apple-ios` and its simulator) and the
@@ -1035,16 +1054,6 @@ frames can hang or crash the program, and the debug backend does better.
     depends on its kernel. The capability checks stay as they are.
   - TLS on both: OpenSSL built for each target, or the platform's own
     (Security.framework on iOS).
-- Desktop windows: the std `ui` module (AppKit on macOS, GTK 4 on Linux
-  under Wayland) is in, experimental, with menus, toolbars, sidebars,
-  images, drawings, canvases that hear the keys and the pointer, several windows, file dialogs that grant the file
-  picked, the clipboard behind a grant, screen readers and the desktop's
-  own style. Next for it: a release out of its experimental state.
-- A native UI for phones written in Limen, after Limen runs there: calling
-  Objective-C and Swift (UIKit) and Java and Kotlin (JNI) without
-  hand-written C, UI events through `Kept` callbacks, and capabilities
-  for what a phone grants with a permission prompt (camera, location,
-  notifications, the photo library, the keychain, push).
 - HTTP/3 is done: UDP sockets as a capability (`Net.udp` and
   `Listen.udp`, under `/udp` grants), QUIC over them, written in Limen with
   the TLS handshake in OpenSSL (`quic`), and HTTP/3 with QPACK's static
