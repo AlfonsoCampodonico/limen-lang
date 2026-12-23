@@ -8,7 +8,7 @@
 #   sh test/ui.sh LIMEN
 # On Linux it needs GTK 4's development files, weston, whose headless
 # backend is the Wayland session, and dbus and at-spi2-core for the screen
-# reader's part (test/ui_reader.sh).
+# reader's part (test/ui_reader.sh) and the style's (test/ui_style.sh).
 set -e
 limen=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -44,9 +44,10 @@ want=$(printf -- '- [ ] two\n- [ ] three\n- [ ] four\n- [x] five')
 # a click in a drawing, which stands in the middle of its place
 picked=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/examples/chart_app.lmn" "1000 cd0 340 200;1500 q") || { echo "ui: the chart failed"; exit 1; }
 [ "$picked" = "Apr 281.10" ] || { echo "ui: the click picked $picked"; exit 1; }
-# screen readers, over a D-Bus session of their own
+# screen readers and the desktop's style, each over a D-Bus session of its own
 if [ -n "$weston" ]; then
   dbus-run-session -- sh "$root/test/ui_reader.sh" "$limen" 2> "$tmp/bus.log" || { cat "$tmp/bus.log"; exit 1; }
+  dbus-run-session -- sh "$root/test/ui_style.sh" "$limen" 2> "$tmp/bus.log" || { cat "$tmp/bus.log"; exit 1; }
 fi
 # the examples' own tests, which open no window
 for p in todo_app chart_app pods; do

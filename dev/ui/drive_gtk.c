@@ -7,6 +7,7 @@
      kKINDN tick    oKINDN I choose    wKINDN I pick a row
      m I choose line I of the menus    b I press button I of the toolbar
      s I go to place I of the sidebar
+     l print the style, on Linux
      e Enter in the first field    p a picture, to UI_SHOT-0.png, UI_SHOT-1.png, ...
      q the close button; pN and qN are for the Nth window, 0 the first
    A file dialog is worked by UI_PICK, "PATH;PATH;...", one for each in turn:
@@ -41,6 +42,14 @@ static gboolean act(gpointer data) {
   char *c = data, *text = "";
   Ui *u = NULL;
   if (strcmp(c, "e") == 0) c = "ef0";
+  if (c[0] == 'l') {
+    gboolean dark;
+    char *font;
+    g_object_get(gtk_settings_get_default(), "gtk-application-prefer-dark-theme", &dark, "gtk-font-name", &font, NULL);
+    printf("%s, %s\n", dark ? "dark" : "light", font);
+    fflush(stdout);
+    return G_SOURCE_REMOVE;
+  }
   if (c[0] == 'm') {
     char name[40];
     snprintf(name, sizeof name, "menu.i%d", atoi(c + 1));
@@ -111,7 +120,7 @@ static gboolean tick(gpointer d) {
   left = end ? end + 1 : op + strlen(op);
   if (end) *end = 0;
   before = ms;
-  waits = op[1] != 'p' && strcmp(op + 1, "q") != 0;
+  waits = op[1] != 'p' && op[1] != 'l' && strcmp(op + 1, "q") != 0;
   acted = g_get_monotonic_time();
   act(op + 1);
   return G_SOURCE_CONTINUE;
