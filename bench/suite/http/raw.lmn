@@ -1,0 +1,26 @@
+// The server of http.lmn as a raw handler (`http.serve_raw`).
+// Run: ./raw --grant listen=127.0.0.1:8080 -- 127.0.0.1:8080
+use http
+use json
+
+struct Payload {
+    message: Str,
+    id: Int,
+    tags: List[Str],
+}
+
+fn app(r: http.Raw, mut out: http.Reply) {
+    if r.path_is("/") {
+        out.send(200, "text/plain; charset=utf-8", "hello, world\n")
+    } else if r.path_is("/json") {
+        out.send(200, "application/json", json.encode(Payload { message: "hello, world", id: 42, tags: ["a", "b"] }))
+    } else {
+        out.send(404, "text/plain; charset=utf-8", "not found\n")
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let addr = root.args().first() ?? "127.0.0.1:8080"
+    let l = root.listen.on(addr)?
+    Err(http.serve_raw(l, app))
+}

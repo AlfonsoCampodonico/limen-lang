@@ -23,14 +23,15 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 OUT = os.path.join(ROOT, "_build", "bench")
 LIMEN = os.environ.get("LIMEN") or os.path.join(ROOT, "_build", "default", "bin", "main.exe")
 LANGS = ["limen", "go", "rust"]
+HTTP = ["limen", "limen raw", "go", "rust"]   # limen raw: the same server with http.serve_raw
 SERVER_CPUS, CLIENT_CPUS, THREADS = "0,1", "2,3", "2"
 
 
 def build(lang, name, tmp):
-    exe = os.path.join(tmp, f"{name}-{lang}")
+    exe = os.path.join(tmp, f"{name}-{lang}".replace(" ", "-"))
     src = os.path.join(HERE, name)
-    if lang == "limen":
-        cmd, cwd = [LIMEN, "build", os.path.join(src, name + ".lmn"), "-o", exe], None
+    if lang.startswith("limen"):
+        cmd, cwd = [LIMEN, "build", os.path.join(src, ("raw" if lang == "limen raw" else name) + ".lmn"), "-o", exe], None
     elif lang == "go":
         cmd, cwd = ["go", "build", "-o", exe, "."], os.path.join(src, "go")
     else:
@@ -91,7 +92,7 @@ def wrk(url, duration):
 def run_http(lang, exe, duration):
     port = free_port()
     addr = f"127.0.0.1:{port}"
-    args = [exe, "--grant", f"listen={addr}", "--", addr] if lang == "limen" else [exe, addr]
+    args = [exe, "--grant", f"listen={addr}", "--", addr] if lang.startswith("limen") else [exe, addr]
     env = dict(os.environ, LIMEN_THREADS=THREADS, GOMAXPROCS=THREADS, TOKIO_WORKER_THREADS=THREADS)
     srv = subprocess.Popen(["taskset", "-c", SERVER_CPUS, *args], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
@@ -127,12 +128,12 @@ def main():
         print(f"{'':<6} {l:<6} {t:>9.3f} {peak:>8.1f} {os.path.getsize(exe) / 1e6:>10.2f}", flush=True)
     if len(set(outs.values())) != 1:
         print("json outputs differ:", outs)
-    print(f"\n{'http':<6} {'lang':<6} {'GET / req/s':>12} {'p99':>8} {'GET /json req/s':>16} {'p99':>8} {'peak MB':>8} {'binary MB':>10}")
-    for l in LANGS:
+    print(f"\n{'http':<6} {'lang':<9} {'GET / req/s':>12} {'p99':>8} {'GET /json req/s':>16} {'p99':>8} {'peak MB':>8} {'binary MB':>10}")
+    for l in HTTP:
         exe = build(l, "http", tmp)
         r = run_http(l, exe, a.duration)
         results["http"][l] = {"root": r["/"], "json": r["/json"], "peak_mb": r["peak_mb"], "binary_mb": os.path.getsize(exe) / 1e6}
-        print(f"{'':<6} {l:<6} {r['/'][0]:>12.0f} {r['/'][1]:>8} {r['/json'][0]:>16.0f} {r['/json'][1]:>8} {r['peak_mb']:>8.1f} {os.path.getsize(exe) / 1e6:>10.2f}"
+        print(f"{'':<6} {l:<9} {r['/'][0]:>12.0f} {r['/'][1]:>8} {r['/json'][0]:>16.0f} {r['/json'][1]:>8} {r['peak_mb']:>8.1f} {os.path.getsize(exe) / 1e6:>10.2f}"
               + (f"  {r['/'][2]} {r['/json'][2]}" if r['/'][2] or r['/json'][2] else ""), flush=True)
     info = {
         "machine": f"{platform.machine()} {platform.system()} {platform.release()}, {os.cpu_count()} cores",
