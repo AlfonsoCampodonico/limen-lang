@@ -141,6 +141,7 @@ pub enum Side {
     Beside,
     Around,
     Before,
+    ..
 }
 
 // A colour. The named ones are the platform's own, which follow its light and
@@ -176,12 +177,21 @@ pub enum Tool[M] {
     ..
 }
 
-// A line of a sidebar: a small text such as a count stands at its end, or
-// nothing where it is "".
-pub struct Place {
-    pub icon: Icon,
-    pub title: Str,
-    pub count: Str,
+// A line of a sidebar.
+pub enum Place {
+    // its icon and title
+    Place(Icon, Str),
+    // the same, and a small text at its end, such as a count
+    Counted(Icon, Str, Str),
+    ..
+}
+
+// Its icon, title and count, "" for none.
+fn line(p: Place) -> (Icon, Str, Str) {
+    match p {
+        Place(i, title) => (i, title, ""),
+        Counted(i, title, count) => (i, title, count),
+    }
 }
 
 // The small pictures there are: each platform's own, in the colour of the
@@ -267,21 +277,28 @@ fn drawn(i: Icon) -> Str {
     "{mac} {gtk}-symbolic"
 }
 
-// A window beside the first. It is there while the view has it: `key` says
-// which one it is from one view to the next, and `close` is the message for
-// its close button, which the program answers by leaving it out, or not.
-pub struct Window[M] {
-    pub key: Str,
-    pub title: Str,
-    pub close: M,
-    // its menus too, with a `Menus` around it
-    pub content: Node[M],
+// A window beside the first, there while the view has it.
+pub enum Window[M] {
+    // a key, which says which one it is from one view to the next; its title;
+    // the message for its close button, which the program answers by leaving
+    // it out, or not; and what it shows, its menus too, with a `Menus` around
+    Window(Str, Str, M, Node[M]),
+    ..
 }
 
-// A menu: its title and what is in it.
-pub struct Menu[M] {
-    pub title: Str,
-    pub entries: List[Entry[M]],
+// The same, with names.
+struct Aside[M] {
+    key: Str,
+    title: Str,
+    close: M,
+    content: Node[M],
+}
+
+// A menu.
+pub enum Menu[M] {
+    // its title and what is in it
+    Menu(Str, List[Entry[M]]),
+    ..
 }
 
 // A line of a menu.
@@ -610,13 +627,14 @@ struct Pane[M] {
 }
 
 // The first window's content, and the other windows, one for each key.
-fn windows[M](n: Node[M]) -> (Node[M], List[Window[M]]) {
+fn windows[M](n: Node[M]) -> (Node[M], List[Aside[M]]) {
     match n {
         Windows(x, ws) => {
-            let mut one: List[Window[M]] = []
+            let mut one: List[Aside[M]] = []
             for w in ws {
-                if !one.any(|x| x.key == w.key) {
-                    one.push(w)
+                let Window(key, title, close, content) = w
+                if !one.any(|x| x.key == key) {
+                    one.push(Aside { key: key, title: title, close: close, content: content })
                 }
             }
             (x, one)
@@ -685,7 +703,7 @@ fn content[M](panes: List[Pane[M]], id: Int, n: Node[M]) -> Option[Node[M]] {
     if id == 0 { Some(windows(n).0) } else { window(panes, id, n).map(|w| w.content) }
 }
 
-fn window[M](panes: List[Pane[M]], id: Int, n: Node[M]) -> Option[Window[M]] {
+fn window[M](panes: List[Pane[M]], id: Int, n: Node[M]) -> Option[Aside[M]] {
     let p = panes.filter(|p| p.id == id).get(0)?
     windows(n).1.filter(|w| w.key == p.key).get(0)
 }
@@ -730,8 +748,9 @@ struct Choosable[M] {
 }
 
 fn listed[M](m: Menu[M]) -> List[Choosable[M]] {
-    let mut out = [Choosable { fields: ["<", m.title, "", "u"], msg: None }]
-    for e in m.entries {
+    let Menu(title, entries) = m
+    let mut out = [Choosable { fields: ["<", title, "", "u"], msg: None }]
+    for e in entries {
         out = out + entry(e, true)
     }
     out.push(Choosable { fields: [">", "", "", ""], msg: None })
@@ -784,7 +803,10 @@ fn used[M](n: Node[M], i: Int, text: Str) -> Option[M] {
 // and count.
 fn places[M](n: Node[M]) -> List[Str] {
     match n {
-        Sidebar(ps, at, _, _) => ["{at}"] + ps.flat_map(|p| [drawn(p.icon), p.title, p.count]),
+        Sidebar(ps, at, _, _) => ["{at}"] + ps.flat_map(|p| {
+            let (icon, title, count) = line(p)
+            [drawn(icon), title, count]
+        }),
         Menus(_, x) | Toolbar(_, x) => places(x),
         _ => [],
     }
@@ -793,7 +815,7 @@ fn places[M](n: Node[M]) -> List[Str] {
 // The message for going to place `i`, if it is still the one titled `title`.
 fn gone[M](n: Node[M], i: Int, title: Str) -> Option[M] {
     match n {
-        Sidebar(ps, _, f, _) => if ps.get(i).map(|p| p.title) == Some(title) { Some(f(i)) } else { None },
+        Sidebar(ps, _, f, _) => if ps.get(i).map(|p| line(p).1) == Some(title) { Some(f(i)) } else { None },
         Menus(_, x) | Toolbar(_, x) => gone(x, i, title),
         _ => None,
     }
@@ -1183,7 +1205,7 @@ pub fn choose[S, M](mut self: Trial[S, M], text: Str) -> Bool {
 
 fn titles[M](n: Node[M]) -> List[Str] {
     match n {
-        Sidebar(ps, _, _, _) => ps.map(|p| p.title),
+        Sidebar(ps, _, _, _) => ps.map(|p| line(p).1),
         Menus(_, x) | Toolbar(_, x) => titles(x),
         _ => [],
     }

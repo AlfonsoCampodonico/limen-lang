@@ -2823,7 +2823,7 @@ pub fn load(text: Str) -> Result[json.Value, Str] {
 - A standard library module's `use NAME` always means the standard library's `NAME`, so no file or dependency of the program changes what the standard library does. A program can then hold a module `NAME` of its own (a file or a dependency) and the standard library's at once: its own is `NAME`, and the standard library's is named `std/NAME` wherever the program shows names, in messages, in types (`std/url.Url`) and in `limen caps`. The two never meet: natively each module's functions have C names of their own.
 - A module is a file, and belongs to the package it was found in: each file's `use NAME` means the `NAME` that file finds, so two packages can each have a private module `util.lmn`, and a program's own `json.lmn` is not what `use json` means inside a dependency. When modules of one name meet in a program, the plain name is the program's own module's, else that of the package named so, and a package's other modules are named `PKG/NAME` wherever the program shows names (`fetch/util.T`). A file two packages share is one module.
 - Refer to a module's items as `NAME.item`: functions `json.parse(s)`, types `json.Value`, struct literals `json.Field { key, value }`, variants `json.Num(1.0)` and patterns `json.Num(x)`. A function can be used as a value: `let f = json.parse`.
-- Only items marked `pub` (`pub fn`, `pub struct`, `pub enum`) can be used from another module (E0402). The variants of a `pub` enum all can, and the fields of a `pub` struct only when they are `pub` too (below).
+- Only items marked `pub` (`pub fn`, `pub struct`, `pub enum`) can be used from another module (E0402). The variants of a `pub` enum all can, and the fields of a `pub` struct only when they are `pub` too (below). A variant may have the name of a type of its module, as in `pub enum Window { Window(Str) }`: `ui.Window("A")` is then the variant, and `ui.Window` where a type is written the type.
 - Inside a module, its own items are used unqualified. A local variable shadows a module name.
 - Variants are matched by name, so `match v { Num(x) => ... }` works without the module prefix when the type is known.
 - `test` blocks in a used module are not run; `limen test` runs the tests of the file you give it.
@@ -4640,26 +4640,26 @@ fn main(root: Root) -> Result[(), IoError] {
 
 `Node` may gain variants (`..`, section 18).
 
-**Menus.** A `ui.Menu[M]` is `{ title: Str, entries: List[ui.Entry[M]] }`, and an entry is `Item(text, keys, msg)`, `Tick(text, keys, on, msg)` with a tick or room for one, `Off(entry)`, shown but not for use, `Line`, or `Submenu(menu)`; `Entry` may gain variants. `keys` is one letter, digit or sign, pressed with the platform's command key from anywhere in the window: `"S"` is Command-S on macOS and Ctrl+S on Linux. `"shift+S"` and `"alt+S"` ask for those keys too, and `""` is for none. Like the rest of the view the menus follow the state: a line that is chosen sends its message only if the menus of the state at that moment still have it, and for use.
+**Menus.** A `ui.Menu[M]` is `Menu(title, entries)`, and an entry is `Item(text, keys, msg)`, `Tick(text, keys, on, msg)` with a tick or room for one, `Off(entry)`, shown but not for use, `Line`, or `Submenu(menu)`; `Menu` and `Entry` may gain variants. `keys` is one letter, digit or sign, pressed with the platform's command key from anywhere in the window: `"S"` is Command-S on macOS and Ctrl+S on Linux. `"shift+S"` and `"alt+S"` ask for those keys too, and `""` is for none. Like the rest of the view the menus follow the state: a line that is chosen sends its message only if the menus of the state at that moment still have it, and for use.
 
 ```
 ui.Menus([
-    ui.Menu { title: "File", entries: [ui.Item("Save", "S", Save)] },
-    ui.Menu { title: "View", entries: [ui.Tick("Done items", "", a.done, ShowDone(!a.done))] },
+    ui.Menu("File", [ui.Item("Save", "S", Save)]),
+    ui.Menu("View", [ui.Tick("Done items", "", a.done, ShowDone(!a.done))]),
 ], ui.Column([...]))
 ```
 
 On macOS every program has the application's own menu (Hide, Quit), Edit (Undo, Redo, Cut, Copy, Paste, Select All) and Window (Close, Minimize), with their usual keys. A menu titled File goes before Edit and the others before Window, and one titled Edit or Window adds its lines to the end of the one there is. On Linux the menus are a bar at the top of the window, with only what the program gives.
 
-**Toolbar and sidebar.** A `ui.Tool[M]` is `Action(icon, text, msg)`, `NoAction(icon, text)`, shown but not for use, or `Space`, room between groups; `Tool` may gain variants. A `ui.Place` is `{ icon: ui.Icon, title: Str, count: Str }`, `count` a small text at the line's end or `""`. `Menus`, `Toolbar` and `Sidebar` go around each other in any order, in each window its own. The view has the last word here too: a sidebar shows the place the state is at, not the one clicked. On macOS the user can hide the sidebar and set its width.
+**Toolbar and sidebar.** A `ui.Tool[M]` is `Action(icon, text, msg)`, `NoAction(icon, text)`, shown but not for use, or `Space`, room between groups; `Tool` may gain variants. A `ui.Place` is `Place(icon, title)`, or `Counted(icon, title, count)` with a small text at the line's end; `Place` may gain variants. `Menus`, `Toolbar` and `Sidebar` go around each other in any order, in each window its own. The view has the last word here too: a sidebar shows the place the state is at, not the one clicked. On macOS the user can hide the sidebar and set its width.
 
 A `ui.Icon` is one of the platform's own small pictures, SF Symbols on macOS and the icon theme's on Linux, so the two differ in detail: `Plus`, `Minus`, `Trash`, `Pencil`, `Reload`, `Lens`, `Gear`, `Folder`, `Document`, `Import`, `Export`, `Copies`, `Back`, `Forward`, `Up`, `Down`, `Play`, `Pause`, `Stop`, `Done`, `Cross`, `Circle`, `Star`, `House`, `Person`, `Clock`, `Bell`, `Info`, `Warning`, `Bullets`, `Grid`, `Package`, `Server`, `Terminal`, `Lock`. `Icon` may gain variants.
 
 ```
 ui.Toolbar([ui.Action(ui.Plus, "New item", New), ui.Space, ui.Action(ui.Trash, "Delete", Delete)],
     ui.Sidebar([
-        ui.Place { icon: ui.Bullets, title: "All", count: "{a.items.len()}" },
-        ui.Place { icon: ui.Star, title: "Marked", count: "" },
+        ui.Counted(ui.Bullets, "All", "{a.items.len()}"),
+        ui.Place(ui.Star, "Marked"),
     ], a.at, |i| Go(i), ui.Column([...])))
 ```
 
@@ -4711,15 +4711,10 @@ fn add_from(desk: Ui, inbox: Chan[Msg]) -> Result[(), IoError] {
 
 **Clipboard.** Under `--grant ui=clipboard`, `ui.copy(ui, text) -> Result[(), IoError]` puts text on the clipboard and `ui.paste(ui) -> Result[Option[Str], IoError]` gives the text there, whichever program it is from, or `None` when there is none. The user's own copying and pasting in a `Field` needs no grant: the text goes where the user puts it. Both take an open window (`Err(Failed)` without one, `Err(Denied)` without the grant). On Linux a window sees the clipboard while the user is in it, and what a program copied goes when it ends, unless the desktop keeps it. macOS may ask the user before a program pastes, and `paste` waits for the answer, so it belongs in a task and not in `step`.
 
-**Windows.** A `ui.Window[M]` is `{ key: Str, title: Str, close: M, content: Node[M] }`, and is there while the view has it: a `step` opens a window by changing the state, and the view shows it for that state. `key` says which window it is from one view to the next (a key given twice counts once), so its title and content can change while it stays. Its close button sends `close`, and the window goes when the view leaves it out; until then it stays. Closing the first window ends `run`, and the others go with it. A window's `content` can have `Menus` of its own. macOS has one menu bar, with the menus of the window in front, or the first window's when that one has none.
+**Windows.** A `ui.Window[M]` is `Window(key, title, close, content)`, which may gain variants, and is there while the view has it: a `step` opens a window by changing the state, and the view shows it for that state. `key` says which window it is from one view to the next (a key given twice counts once), so its title and content can change while it stays. Its close button sends `close`, and the window goes when the view leaves it out; until then it stays. Closing the first window ends `run`, and the others go with it. A window's `content` can have `Menus` of its own. macOS has one menu bar, with the menus of the window in front, or the first window's when that one has none.
 
 ```
-ui.Windows(list_of(a), a.open.map(|id| ui.Window {
-    key: id,
-    title: a.items[id].name,
-    close: Closed(id),
-    content: details(a.items[id]),
-}))
+ui.Windows(list_of(a), a.open.map(|id| ui.Window(id, a.items[id].name, Closed(id), details(a.items[id]))))
 ```
 
 **Tests.** `ui.start(first, view, step)` runs the same three without a window, a display or a grant. `t.click(text)`, `t.enter(hint, text)` and `t.choose(text)` do what a user would to the first widget that matches and can be used, and give `false` when there is none; `click` presses the toolbar's buttons too and `choose` goes to the sidebar's places; `t.click_at(text, x, y)` clicks in the `Clickable` with those words; `t.menu(text)` chooses a line of the menus; `t.close_window(title)` presses the close button of a window beside the first; all of them look at every window, the first one first; `t.tell(msg)` is a message from a task, `t.shows(text)` whether some widget shows exactly that, and `t.state` the state.
