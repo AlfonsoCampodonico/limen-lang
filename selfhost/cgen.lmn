@@ -923,6 +923,16 @@ fn arith_op(op: ast.BinOp) -> Str {
     }
 }
 
+// The runtime's functions for an operator that panics when its result does
+// not fit: w_add, w_add_i8, w_add_u64...
+fn over_name(op: ast.BinOp) -> Str {
+    match op {
+        Add => "add",
+        Sub => "sub",
+        _ => "mul",
+    }
+}
+
 fn float_op(op: ast.BinOp) -> Str {
     match op {
         Add => "+",
@@ -932,33 +942,21 @@ fn float_op(op: ast.BinOp) -> Str {
     }
 }
 
-// EXPERIMENT: a line ending in `//%` stands for the wrapping operators
-fn wraps(self: Cg, sp: ast.Span) -> Str {
-    if sp.file < 0 || sp.file >= self.files.len() {
-        return ""
-    }
-    let t = self.files[sp.file].text
-    let mut i = sp.lo
-    while i < t.len() && t.slice(i, i + 1) != "\n" {
-        i = i + 1
-    }
-    if i >= 3 && t.slice(i - 3, i) == "//%" { "_W" } else { "" }
-}
-
 fn binop(mut self: Cg, op: ast.BinOp, t: types.Ty, a: Str, b: Str, sp: ast.Span) -> Str {
     match (t, op) {
-        (TInt, Add) => "W_ADD{self.wraps(sp)}({a}, {b}, {self.where(sp)})",
-        (TInt, Sub) => "W_SUB{self.wraps(sp)}({a}, {b}, {self.where(sp)})",
-        (TInt, Mul) => "W_MUL{self.wraps(sp)}({a}, {b}, {self.where(sp)})",
-        (TFixed(true, n), Add) => "W_XADD{self.wraps(sp)}(int{n}_t, {a}, {b}, {self.where(sp)})",
-        (TFixed(true, n), Sub) => "W_XSUB{self.wraps(sp)}(int{n}_t, {a}, {b}, {self.where(sp)})",
-        (TFixed(true, n), Mul) => "W_XMUL{self.wraps(sp)}(int{n}_t, {a}, {b}, {self.where(sp)})",
-        (TFixed(false, n), Add) => "W_XADD{self.wraps(sp)}(uint{n}_t, {a}, {b}, {self.where(sp)})",
-        (TFixed(false, n), Sub) => "W_XSUB{self.wraps(sp)}(uint{n}_t, {a}, {b}, {self.where(sp)})",
-        (TFixed(false, n), Mul) => "W_XMUL{self.wraps(sp)}(uint{n}_t, {a}, {b}, {self.where(sp)})",
-        (TFloat, Add) => "({a} + {b})",
-        (TFloat, Sub) => "({a} - {b})",
-        (TFloat, Mul) => "({a} * {b})",
+        // the result that does not fit panics
+        (TInt, Add | Sub | Mul) if ir.checks(op, t) => "w_{over_name(op)}({a}, {b}, {self.where(sp)})",
+        (TFixed(sg, n), Add | Sub | Mul) if ir.checks(op, t) => "w_{over_name(op)}_{if sg { "i" } else { "u" }}{n}({a}, {b}, {self.where(sp)})",
+        (_, WrapAdd | WrapSub | WrapMul) => match t {
+            TInt => "({a} {arith_op(ir.plain(op))} {b})",
+            TFixed(true, n) => "((int{n}_t)((int64_t){a} {arith_op(ir.plain(op))} {b}))",
+            // in 64 bits: C has two UInt16 multiplied as int, which overflows
+            TFixed(false, n) => "((uint{n}_t)((uint64_t){a} {arith_op(ir.plain(op))} {b}))",
+            _ => panic("cgen wrapping operator on " + show(t)),
+        },
+        (TInt, Add) | (TFloat, Add) => "({a} + {b})",
+        (TInt, Sub) | (TFloat, Sub) => "({a} - {b})",
+        (TInt, Mul) | (TFloat, Mul) => "({a} * {b})",
         (TInt, Div) => "w_div({a}, {b}, {self.where(sp)})",
         (TInt, Mod) => "w_mod({a}, {b}, {self.where(sp)})",
         (TInt, BitAnd) => "({a} & {b})",
@@ -969,7 +967,7 @@ fn binop(mut self: Cg, op: ast.BinOp, t: types.Ty, a: Str, b: Str, sp: ast.Span)
         // Int8 to Int32: worked out as Int (in int64_t, which neither
         // overflows nor divides MIN by -1 here), then wrapped to the width
         (TFixed(true, n), Add | Sub | Mul | BitAnd | BitOr | BitXor) => "((int{n}_t)((int64_t){a} {arith_op(op)} {b}))",
-        (TFixed(true, n), Div) => "((int{n}_t)w_div({a}, {b}, {self.where(sp)}))",
+        (TFixed(true, n), Div) => "((int{n}_t)w_div_n({a}, {b}, {n}, {self.where(sp)}))",
         (TFixed(true, n), Mod) => "((int{n}_t)w_mod({a}, {b}, {self.where(sp)}))",
         (TFixed(true, n), Shl) => "((int{n}_t)w_shl({a}, {b}, {self.where(sp)}))",
         (TFixed(true, n), Shr) => "((int{n}_t)w_shr({a}, {b}, {self.where(sp)}))",
@@ -987,7 +985,10 @@ fn binop(mut self: Cg, op: ast.BinOp, t: types.Ty, a: Str, b: Str, sp: ast.Span)
         (TSimd(_, _), Add | Sub | Mul | BitAnd | BitOr | BitXor) => "({a} {arith_op(op)} {b})",
         (TSimd(TFloat, _), Div) | (TSimd(TFloat32, _), Div) => "({a} / {b})",
         (TSimd(l, TLen(n)), Div | Mod | Shl | Shr) => {
-            let each = self.binop(op, l, "({a})[i_]", "({b})[i_]", sp)
+            let each = match (op, l) {
+                (Div, TInt | TFixed(true, _)) => "w_div_wrap(({a})[i_], ({b})[i_], {self.where(sp)})",
+                _ => self.binop(op, l, "({a})[i_]", "({b})[i_]", sp),
+            }
             let cn = self.cname(t)
             "(\{ {cn} r_; for (int i_ = 0; i_ < {n}; i_++) r_[i_] = {each}; r_; })"
         },
@@ -1373,11 +1374,6 @@ fn rhs_into(mut self: Cg, ind: Str, dst: Str, t: types.Ty, r: ir.Rhs) {
             let a = self.atom(x)
             self.set(ind, dst, a)
         },
-        // EXPERIMENT: the counter of a loop is below its limit
-        Bin(Add, TInt, V(c), AInt(1), _) if c.name == "$i" => {
-            let a = self.atom(V(c))
-            self.set(ind, dst, "({a} + 1)")
-        },
         Bin(op, ty, x, y, sp) => {
             let b = self.atom(y)
             let a = self.atom(x)
@@ -1386,7 +1382,7 @@ fn rhs_into(mut self: Cg, ind: Str, dst: Str, t: types.Ty, r: ir.Rhs) {
         },
         Negate(TInt, x) => {
             let a = self.atom(x)
-            self.set(ind, dst, "W_NEG({a}, \"negation\")")
+            self.set(ind, dst, "(int64_t)(0 - (uint64_t){a})")
         },
         Negate(TFixed(_, n), x) => {
             let a = self.atom(x)
@@ -2092,7 +2088,7 @@ fn prim(mut self: Cg, ind: Str, dst: Str, t: types.Ty, name: Str, rt: types.Ty, 
         ("simd_sqrt", TSimd(l, TLen(n))) => self.lanes(ind, dst, rt, n, "{if l == TFloat32 { "sqrtf" } else { "sqrt" }}(({arg(0)})[i_])"),
         // lane 0 first, then each in order, with the scalar `+`
         ("simd_sum", TSimd(l, TLen(n))) => {
-            let add = self.binop(Add, l, "s_", "({arg(0)})[i_]", sp)
+            let add = self.binop(if l == TInt || l != TFloat && l != TFloat32 { WrapAdd } else { Add }, l, "s_", "({arg(0)})[i_]", sp)
             let ct = self.ctype(l)
             self.set(ind, dst, "(\{ {ct} s_ = 0; for (int i_ = 0; i_ < {n}; i_++) s_ = {add}; s_; })")
         },
@@ -2348,7 +2344,7 @@ fn prim(mut self: Cg, ind: Str, dst: Str, t: types.Ty, name: Str, rt: types.Ty, 
         ("list_take", _) => self.named_call(ind, dst, rt, "_slice({arg(0)}, 0, {arg(1)})"),
         ("list_skip", _) => self.named_call(ind, dst, rt, "_slice({arg(0)}, {arg(1)}, ({arg(0)})->len)"),
         ("list_join", _) => self.set(ind, dst, "L_Str_join({arg(0)}, {arg(1)})"),
-        ("list_sum", _) => self.set(ind, dst, "L_Int_sum({arg(0)})"),
+        ("list_sum", _) => self.set(ind, dst, "L_Int_sum({arg(0)}, {self.where(sp)})"),
         ("str_lines", _) => self.set(ind, dst, "Str_lines({arg(0)})"),
         ("str_split", _) => self.set(ind, dst, "Str_split({arg(0)}, {arg(1)})"),
         ("str_trim", _) => self.set(ind, dst, "Str_trim({arg(0)})"),
@@ -2386,7 +2382,7 @@ fn prim(mut self: Cg, ind: Str, dst: Str, t: types.Ty, name: Str, rt: types.Ty, 
         ("float32_abs", _) => self.set(ind, dst, "fabsf({arg(0)})"),
         ("float32_sqrt", _) => self.set(ind, dst, "sqrtf({arg(0)})"),
         ("int_to_float", _) => self.set(ind, dst, "(double){arg(0)}"),
-        ("int_abs", _) => self.set(ind, dst, "w_abs({arg(0)})"),
+        ("int_abs", _) => self.set(ind, dst, "w_abs({arg(0)}, 64, {self.where(sp)})"),
         ("int_shift_right_unsigned", _) => self.set(ind, dst, "w_ushr({arg(0)}, {arg(1)}, {self.where(sp)})"),
         ("int_to_int8" | "fixed_to_int8", _) => self.set(ind, dst, "(int8_t)({arg(0)})"),
         ("int_to_int16" | "fixed_to_int16", _) => self.set(ind, dst, "(int16_t)({arg(0)})"),
@@ -2401,7 +2397,7 @@ fn prim(mut self: Cg, ind: Str, dst: Str, t: types.Ty, name: Str, rt: types.Ty, 
         ("fixed_to_float", _) => self.set(ind, dst, "w_u2f({arg(0)})"),
         ("fixed_min", _) => self.set(ind, dst, "({arg(0)} < {arg(1)} ? {arg(0)} : {arg(1)})"),
         ("fixed_max", _) => self.set(ind, dst, "({arg(0)} > {arg(1)} ? {arg(0)} : {arg(1)})"),
-        ("fixed_abs", TFixed(_, n)) => self.set(ind, dst, "(int{n}_t)w_abs({arg(0)})"),
+        ("fixed_abs", TFixed(_, n)) => self.set(ind, dst, "(int{n}_t)w_abs({arg(0)}, {n}, {self.where(sp)})"),
         ("fixed_rotate_left" | "fixed_rotate_right", TFixed(true, n)) => self.set(ind, dst, "(int{n}_t)w_urot((uint{n}_t){arg(0)}, {arg(1)}, {n}, {if name == "fixed_rotate_left" { 1 } else { 0 }})"),
         ("fixed_rotate_left" | "fixed_rotate_right", _) => {
             let bits = match rt {

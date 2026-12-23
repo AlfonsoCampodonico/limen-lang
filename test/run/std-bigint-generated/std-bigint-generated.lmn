@@ -6,7 +6,7 @@ struct Gen {
 
 // 31 bits from a 64-bit linear congruential generator
 fn next(mut self: Gen) -> Int {
-    self.state = self.state * 6364136223846793005 + 1442695040888963407
+    self.state = self.state *% 6364136223846793005 +% 1442695040888963407
     self.state.shift_right_unsigned(33)
 }
 

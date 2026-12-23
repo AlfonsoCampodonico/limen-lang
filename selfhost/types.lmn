@@ -23,7 +23,7 @@ pub enum Ty {
     // immutable bytes
     TBytes,
     // Int8, Int16, Int32 (signed: true) and UInt8 to UInt64 (false):
-    // integers of that many bits, whose arithmetic wraps modulo 2^bits, in
+    // integers of that many bits, whose `+%` and the like wrap modulo 2^bits, in
     // two's complement for the signed ones. Int64 is Int.
     TFixed(Bool, Int),
     TUnit,

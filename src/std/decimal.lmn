@@ -60,7 +60,7 @@ pub fn zero() -> Decimal {
 
 // The Decimal equal to `n`.
 pub fn from_int(n: Int) -> Decimal {
-    if n.abs() < 1000000000000000000 && n != -9223372036854775807 - 1 {
+    if n > -1000000000000000000 && n < 1000000000000000000 {
         build_int(n, 0)
     } else {
         build(bigint.from_int(n), 0)

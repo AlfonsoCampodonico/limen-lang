@@ -1,4 +1,4 @@
-// Integers of any size. An `Int` wraps at 64 bits; a `BigInt` grows
+// Integers of any size. An `Int` holds 64 bits; a `BigInt` grows
 // instead, so a sum, a product or a factorial is always the number it
 // should be.
 //

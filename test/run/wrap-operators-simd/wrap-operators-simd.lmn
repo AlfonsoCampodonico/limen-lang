@@ -1,0 +1,4 @@
+fn main(root: Root) {
+    let v: Simd[Int, 2] = [1, 2]
+    root.stdout.print("{v *% v}")
+}

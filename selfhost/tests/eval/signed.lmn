@@ -1,4 +1,4 @@
-// Int8 to Int32: wrapping signed arithmetic, shifts, conversions, maps,
+// Int8 to Int32: signed arithmetic that wraps, shifts, conversions, maps,
 // matches, and Int64 as Int
 fn half(x: Int16) -> Int16 {
     x / 2
@@ -12,12 +12,12 @@ fn main(root: Root) {
     let a: Int8 = 127
     let b: Int8 = -128
     let one: Int8 = 1
-    root.stdout.print("{a + one} {b - one} {a * a} {b / -1} {b % -1} {-b} {~a} {a & 0x0f} {a | 1} {a ^ b}")
+    root.stdout.print("{a +% one} {b -% one} {a *% a} {b / -2} {b % -1} {-a} {~a} {a & 0x0f} {a | 1} {a ^ b}")
     root.stdout.print("{b >> 1} {b >> 7} {b >> 100} {a >> 100} {one << 7} {one << 8} {a < b} {a > b} {b == -128}")
     let w: Int32 = 2147483647
-    root.stdout.print("{w + 1} {w * 2} {w.to_int() + 1} {(w + 1).abs()} {b.abs()} {half(-7)} {neg()}")
+    root.stdout.print("{w +% 1} {w *% 2} {w.to_int() + 1} {(w +% 2).abs()} {(b + 1).abs()} {half(-7)} {neg()}")
     let xs: List[Int16] = [300, -2, 32767]
-    root.stdout.print("{xs} {xs.sort()} {xs.map(|x| x + 1)}")
+    root.stdout.print("{xs} {xs.sort()} {xs.map(|x| x +% 1)}")
     let mut m: Map[Int8, Str] = map()
     m[a] = "a"
     m[b] = "b"

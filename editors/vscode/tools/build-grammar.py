@@ -174,7 +174,7 @@ grammar = {
             {"match": r"=>|->", "name": "keyword.operator.arrow.limen"},
             {"match": r"<<|>>", "name": "keyword.operator.bitwise.limen"},
             {"match": r"==|!=|<=|>=|&&|\|\||[<>!]", "name": "keyword.operator.comparison.limen"},
-            {"match": r"[-+*/%]", "name": "keyword.operator.arithmetic.limen"},
+            {"match": r"[-+*]%|[-+*/%]", "name": "keyword.operator.arithmetic.limen"},
             {"match": r"[&^~]", "name": "keyword.operator.bitwise.limen"},
             {"match": r"=", "name": "keyword.operator.assignment.limen"},
             {"match": r"\|", "name": "punctuation.definition.closure.limen"},

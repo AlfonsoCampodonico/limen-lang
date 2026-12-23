@@ -1,0 +1,7 @@
+fn area(w: Int, h: Int) -> Int {
+    w * h
+}
+
+fn main(root: Root) {
+    root.stdout.print("{area(3037000500, 3037000500)}")
+}
