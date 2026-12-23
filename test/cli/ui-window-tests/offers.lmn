@@ -1,0 +1,71 @@
+// What is offered at the caret, of the std `ui` module, without a window, and
+// in one (test/ui.sh): after a "/", what a line can be.
+use ui
+
+struct Note {
+    text: Str,
+    at: Int,
+    off: Bool,
+}
+
+enum Msg {
+    Wrote(Str, Int),
+    Took(Int),
+    Gave,
+}
+
+fn kinds() -> List[(Str, Str)] { [("Heading", "# "), ("List", "- "), ("Quote", "> ")] }
+
+// Those that go with what is typed after the "/", none without one.
+fn fits(n: Note) -> List[(Str, Str)] {
+    if n.off || !n.text.starts_with("/") { return [] }
+    let typed = n.text.slice(1, n.text.len()).to_lower()
+    kinds().filter(|k| k.0.to_lower().starts_with(typed))
+}
+
+fn view(n: Note) -> ui.Node[Msg] {
+    let page = ui.Grow(ui.Editor(ui.draft("note", n.text, n.at, n.at), "The note", |s, _, to| Wrote(s, to)))
+    let bar = [ui.Trail([ui.Noted("Notes", ""), ui.Place(ui.Document, "Note")]), ui.More(ui.Dots, "More", [ui.Item("Clear", "", Wrote("", 0)), ui.Off(ui.Item("Print", "", Gave))])]
+    ui.Toolbar(bar, ui.Offers(fits(n).map(|k| ui.Counted(ui.Document, k.0, k.1.trim())), |i| Took(i), Gave, page))
+}
+
+fn step(mut n: Note, m: Msg) {
+    match m {
+        Wrote(s, at) => {
+            if s != n.text { n.off = false }
+            (n.text, n.at) = (s, at)
+        },
+        Took(i) => {
+            n.text = fits(n)[i].1
+            n.at = n.text.len()
+        },
+        Gave => { n.off = true },
+    }
+}
+
+fn first() -> Note { Note { text: "", at: 0, off: false } }
+
+fn main(root: Root) -> Result[(), IoError] {
+    let end = ui.run(root.ui, "Note", first(), channel(0), view, step)?
+    root.stdout.print("{end.at} {end.off} [{end.text}]")
+    Ok(())
+}
+
+test "what is offered" {
+    let mut t = ui.start(first(), view, step)
+    assert(!t.take(Some("List")))
+    assert(!t.take(None))
+    assert(t.write("The note", "/", 1, 1))
+    assert(!t.take(Some("Table")))
+    assert(t.take(Some("List")))
+    assert_eq(t.state.text, "- ")
+    assert(t.write("The note", "/q", 2, 2))
+    assert(!t.take(Some("List")))
+    assert(t.take(None))
+    assert(t.state.off)
+    assert(!t.take(Some("Quote")))
+    // the menu at the window's end
+    assert(!t.click("Clear") && !t.click("More") && !t.menu("Print"))
+    assert(t.menu("Clear"))
+    assert_eq(t.state.text, "")
+}

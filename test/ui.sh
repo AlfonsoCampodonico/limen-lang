@@ -54,6 +54,20 @@ want=$(printf 'A1 éyz\nB1 7\nB2 431.50\nB3 18')
 said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/write.lmn" "1000 te0 é one;1500 cb0;2000 te0 two;2500 ze0;3000 cb1;3500 ze0;4000 te0 new;4500 cb1;5000 he0 0 3;5500 j0;6000 q") || { echo "ui: the editor failed"; exit 1; }
 want=$(printf 'a.md 5 [*é o*ne**]\nb.md 3 [newB]')
 [ "$said" = "$want" ] || { echo "ui: the editor left $said"; exit 1; }
+# a page, which has signs that are not seen and pictures among what is typed
+said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/page.lmn" "1000 he0 8 8;1500 te0 é;2000 he0 24 24;2500 te0 x;3000 ze0;3500 he0 14 15;4000 q") || { echo "ui: the page failed"; exit 1; }
+want=$(printf '16 17 [] [# é one\né\n- two\nsome *bold* words]')
+[ "$said" = "$want" ] || { echo "ui: the page left $said"; exit 1; }
+# what is offered at the caret, chosen with the keys, and given up
+said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/offers.lmn" "1000 te0 /;1500 a Down;2000 a Enter;2500 te0 one;3000 q") || { echo "ui: the offers failed"; exit 1; }
+[ "$said" = "5 false [- one]" ] || { echo "ui: the offers left $said"; exit 1; }
+said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/offers.lmn" "1000 te0 /;1500 a Escape;2000 q") || { echo "ui: the offers failed"; exit 1; }
+[ "$said" = "1 true [/]" ] || { echo "ui: the offers given up left $said"; exit 1; }
+# the field over the sidebar: the second of what it finds, and the first
+for way in "f Down;1900 f Down;2300 f Enter|peach" "f Enter|pear"; do
+  said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/seek.lmn" "1000 m1;1300 f pea;1600 ${way%|*};2700 te0 x;3200 q") || { echo "ui: the search failed"; exit 1; }
+  [ "$said" = "${way#*|} 1 [] [x]" ] || { echo "ui: the search left $said"; exit 1; }
+done
 # names written in the sidebar: a new place's, one that is refused and asked for
 # again, and one given up; and the ways to see the window
 said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/name.lmn" "1000 b0;1500 y pears;2000 b0;2500 y pears;3000 y figs;3500 b0;4000 y;4500 b3;5000 b4;5500 q") || { echo "ui: the names failed"; exit 1; }

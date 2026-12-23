@@ -30,6 +30,7 @@ extern const WUiHooks *w_ui_hooks;
 #include "limen_ui_font.h"
 #include "limen_ui_look.h"
 #include "limen_ui_draw.h"
+#include "limen_ui_page.h"
 #include "limen_ui_ink.h"
 typedef void (*UiEvent)(int64_t id, int64_t seq, int64_t value, const char *text);
 
@@ -73,7 +74,7 @@ static UIImage *ui_icon(NSString *names) {
   return [UIImage systemImageNamed:[names componentsSeparatedByString:@" "].firstObject];
 }
 // a place's title without the tabs that say how far in it is
-static NSString *ui_flat(NSString *s) { return [s stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"\t"]]; }
+static NSString *ui_flat(NSString *s) { return [s stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"\t\x02\x03\x04"]]; }
 
 // ---------- windows ----------
 
@@ -596,18 +597,15 @@ static void ui_tint(LimenUi *u, const char *s, BOOL late) {
   NSUInteger i = 0, n = text.length;
   long long at = 0;
   UIColor *plain = ui_ink(UI_PLAIN, UIColor.labelColor);
+  UiPage g = ui_page(s);
   [all beginEditing];
-  while (i < n) {
+  for (int next = 0; i < n; next++) {
     long long part[2] = { LLONG_MAX, LLONG_MAX };
     UiMark m = { 0 };
-    char *end = (char *)s;
-    part[0] = strtoll(s, &end, 10);
-    if (end == s) part[0] = LLONG_MAX;
-    else {
-      part[1] = strtoll(end, &end, 10);
-      m.color = (int)strtol(end, &end, 10);
-      m.much = strtod(end, &end);
-      s = end;
+    if (next < g.looks) {
+      part[0] = g.look[next].from;
+      part[1] = g.look[next].to;
+      m = g.look[next].ink;
     }
     for (int k = 0; k < 2; k++) {
       NSUInteger from = i;
@@ -627,6 +625,7 @@ static void ui_tint(LimenUi *u, const char *s, BOOL late) {
     }
   }
   [all endEditing];
+  ui_page_free(&g);
 }
 static void ui_new(int ident, char kind) {
   LimenUi *u = [[LimenUi alloc] init];
@@ -1067,6 +1066,11 @@ static void ui_top(LimenWin *w) {
   NSMutableArray<UIBarButtonItem *> *all = [NSMutableArray array];
   int win = w.ident;
   for (NSUInteger i = 0; i * 4 + 3 < w.tools.count; i++) {
+    if ([w.tools[i * 4] isEqual:@"p"]) continue;   // the title says it
+    if ([w.tools[i * 4] isEqual:@"o"]) {   // the menus have them
+      for (int in = 1; in && ++i * 4 + 3 < w.tools.count;) if ([w.tools[i * 4] isEqual:@"<"]) in++; else if ([w.tools[i * 4] isEqual:@">"]) in--;
+      continue;
+    }
     if ([w.tools[i * 4] isEqual:@"-"]) { [all addObject:[UIBarButtonItem fixedSpaceItemOfWidth:0]]; continue; }
     NSString *text = w.tools[i * 4 + 2];
     UIBarButtonItem *b = [[UIBarButtonItem alloc] initWithPrimaryAction:[UIAction actionWithTitle:text image:ui_icon(w.tools[i * 4 + 1]) identifier:nil handler:^(UIAction *x) { ui_event(-5, win, (int64_t)i, text.UTF8String); }]];
@@ -1335,7 +1339,7 @@ static void ui_name(LimenWin *w, NSArray<NSString *> *f) {
 static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
   unichar op = [f[0] characterAtIndex:0];
   if (op == 'N') { ui_new(f[1].intValue, (char)[f[2] characterAtIndex:0]); return; }
-  if (op == 'W' || op == 'X' || op == 'M' || op == 'C' || op == 'B' || op == 'S' || op == 'Q' || op == 'L' || op == 'Z') {   // a window's
+  if (op == 'W' || op == 'X' || op == 'M' || op == 'C' || op == 'B' || op == 'S' || op == 'Q' || op == 'L' || op == 'Z' || op == 'O') {   // a window's
     LimenWin *w = ui_wins[@(f[1].intValue)];
     NSArray<NSString *> *rest = [f subarrayWithRange:NSMakeRange(2, f.count - 2)];
     if (op == 'W') {
@@ -1348,6 +1352,7 @@ static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
     else if (op == 'B') { w.tools = rest; ui_top(w); }
     else if (op == 'M') { w.menus = rest; ui_top(w); }
     else if (op == 'Z') w.marks = rest;
+    else if (op == 'O') {}   // nothing is offered at the caret yet
     else if (op == 'L') ui_name(w, rest);
     else if (op == 'Q') { w.searched = rest; ui_search(w); }
     else if (op == 'S') ui_side(w, rest.count ? rest[0].integerValue : -1, rest.count > 1 ? [rest subarrayWithRange:NSMakeRange(1, rest.count - 1)] : @[]);
