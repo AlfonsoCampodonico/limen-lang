@@ -3,7 +3,7 @@
   "file": "std-time-iso-range.lmn",
   "grants": [],
   "args": [],
-  "stdout": "Err(\"time: `9999-12-31T23:59:59.999-00:01` is outside the years 0 to 9999 in UTC\") Err(\"time: `0000-01-01T00:00+00:01` is outside the years 0 to 9999 in UTC\")\n9999-12-31T23:59:59.999Z Ok(-62167219200000) Ok(253402297199999)\n",
+  "stdout": "Err(\"time: `9999-12-31T23:59:59.999-00:01` is outside the years 0 to 9999 in UTC\") Err(\"time: `0000-01-01T00:00+00:01` is outside the years 0 to 9999 in UTC\")\n9999-12-31T23:59:59.999Z Ok(-62167219200000) Ok(253402297199999)\n-292275055-05-16T16:47:04.192Z +292278994-08-17T07:12:55.807Z\n",
   "stderr": "",
   "exit": 0
 }
