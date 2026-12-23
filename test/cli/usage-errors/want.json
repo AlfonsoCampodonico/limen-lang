@@ -2,6 +2,23 @@
   "kind": "steps",
   "steps": [
     {
+      "name": "build --quick on another platform",
+      "run": [
+        "limen",
+        "build",
+        "--quick",
+        "any.lmn"
+      ],
+      "env": {
+        "LIMEN_PLATFORM": "macos/arm64"
+      },
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "limen: --quick works only on x86-64 Linux for now"
+      ]
+    },
+    {
       "name": "usage: build",
       "run": [
         "limen",
