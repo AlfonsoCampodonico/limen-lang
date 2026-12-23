@@ -7845,6 +7845,123 @@ W_RT WIo Cap_net_get(WCap *n, WStr *url_s) {
   return r;
 }
 
+#ifndef LIMEN_WASM
+/* ---------- starting a program Limen wrote the machine code of ----------
+   What cgen.main_fn writes in C for the others. The program's object has
+   the tables (selfhost/start.lmn), and a `main` that calls w_program. */
+#define W_PROGRAM_FIELDS 16
+typedef struct {
+  void (*fn)(void);                         /* it takes the capabilities the root fields name */
+  int64_t virt;                             /* a test on virtual time */
+  const char *fields[W_PROGRAM_FIELDS];
+} WProgramFn;
+typedef struct {
+  int64_t (*run)(WCap *);                   /* NULL in a test binary */
+  int64_t ntests, nbenches;
+  int64_t takes_root;
+  WProgramFn fns[];                         /* the tests, then the benchmarks */
+} WProgram;
+static const WProgram *w_prog;
+static const WProgramFn *w_prog_fn;
+static WCap *w_prog_caps[W_PROGRAM_FIELDS];
+static WStr *w_prog_error;
+static int64_t w_prog_code, w_prog_budget, w_prog_fixed;
+/* The error `main` returned, as text: the program ends with it. */
+W_RT W_Unit w_main_error(WStr *text) { w_prog_error = text; return 0; }
+static void w_prog_main(void *a) {
+  (void)a;
+  w_prog_code = w_prog->run(w_prog->takes_root ? w_root() : NULL);
+  w_main_finished();
+}
+/* A function that takes fewer arguments does not look at the others. */
+static void w_prog_call(void) {
+  WCap **c = w_prog_caps;
+  ((void (*)(WCap *, WCap *, WCap *, WCap *, WCap *, WCap *, WCap *, WCap *, WCap *, WCap *, WCap *, WCap *, WCap *, WCap *, WCap *, WCap *))w_prog_fn->fn)
+    (c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]);
+}
+static void w_prog_take_caps(void) {
+  for (int i = 0; i < W_PROGRAM_FIELDS && w_prog_fn->fields[i]; i++) w_prog_caps[i] = Cap_root_field(NULL, w_prog_fn->fields[i]);
+}
+static void w_prog_test(void *a) {
+  (void)a;
+  if (w_prog_fn) { w_prog_take_caps(); w_prog_call(); }
+  w_main_finished();
+}
+/* Go's scaling: run once, then grow the count toward the time budget, at
+   most 100 times per round, until one round fills the budget. */
+static void w_prog_bench(void *a) {
+  (void)a;
+  if (w_prog_fn) {
+    w_prog_take_caps();
+    int64_t n = w_prog_fixed > 0 ? w_prog_fixed : 1;
+    for (;;) {
+      int64_t a0 = w_allocs();
+      int64_t t0 = w_mono_ns();
+      for (int64_t i = 0; i < n; i++) {
+        for (int k = 0; k < W_PROGRAM_FIELDS && w_prog_caps[k]; k++) Cap_dup(w_prog_caps[k]);
+        w_prog_call();
+      }
+      int64_t ns = w_mono_ns() - t0;
+      int64_t al = w_allocs() - a0;
+      if (w_prog_fixed > 0 || ns >= w_prog_budget || n >= 1000000000) {
+        fflush(stdout);
+        fprintf(stderr, "limen-bench: %lld %lld %lld\n", (long long)n, (long long)ns, (long long)al);
+        break;
+      }
+      int64_t next = ns > 0 ? (int64_t)(1.2 * (double)w_prog_budget * (double)n / (double)ns) : n * 100;
+      if (next > n * 100) next = n * 100;
+      if (next <= n) next = n + 1;
+      if (next > 1000000000) next = 1000000000;
+      n = next;
+    }
+    for (int k = 0; k < W_PROGRAM_FIELDS && w_prog_caps[k]; k++) Cap_drop(w_prog_caps[k]);
+  }
+  w_main_finished();
+}
+/* The test binary: `PROGRAM N` runs test N, `PROGRAM bench N NS ITERS` runs
+   benchmark N, ITERS times, or (ITERS = 0) as many as fit in NS. */
+static int w_prog_tests(int argc, char **argv) {
+  if (argc < 2) return 2;
+  int skip = 1;
+  bool bench = strcmp(argv[1], "bench") == 0;
+  int64_t i, n = bench ? w_prog->nbenches : w_prog->ntests;
+  if (bench) {
+    if (argc < 5) return 2;
+    i = atoi(argv[2]);
+    w_prog_budget = atoll(argv[3]);
+    w_prog_fixed = atoll(argv[4]);
+    skip = 4;
+  } else if (strcmp(argv[1], "fuzz") == 0) {
+    if (argc < 8) return 2;
+    i = atoi(argv[2]);
+    w_fuzz_start(argv[3], argv[4], atoll(argv[5]), atoll(argv[6]), argv[7]);
+    skip = 7;
+  } else i = atoi(argv[1]);
+  if (i >= 0 && i < n) w_prog_fn = &w_prog->fns[bench ? w_prog->ntests + i : i];
+  /* virtual time starts before any thread does */
+  if (!bench && w_prog_fn && w_prog_fn->virt) w_virtual_start();
+  w_init(argc - skip, argv + skip);   /* `--grant fs=DIR` for one that takes Fs */
+  w_run(bench ? w_prog_bench : w_prog_test, NULL);
+  fflush(stdout);
+  w_leakcheck();
+  return 0;
+}
+W_RT int w_program(int argc, char **argv, const WProgram *p) {
+  w_prog = p;
+  if (!p->run) return w_prog_tests(argc, argv);
+  w_init(argc, argv);
+  w_run(w_prog_main, NULL);
+  fflush(stdout);
+  if (w_prog_error) {
+    fputs("error: ", stderr);
+    fwrite(w_prog_error->data, 1, (size_t)w_prog_error->len, stderr);
+    fputc('\n', stderr);
+    return 1;
+  }
+  w_leakcheck();
+  return (int)w_prog_code;
+}
+#endif
 #ifdef LIMEN_WASM
 /* ---------- the WebAssembly build ----------
    With LIMEN_WASM the runtime is built for wasm32-wasip1, which has one

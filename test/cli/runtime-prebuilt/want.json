@@ -1,0 +1,70 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "write": {
+        "bin/cc": "#!/bin/sh\ncase \" $* \" in\n  *\" -c \"* | *.c\\ * | *\" c-header \"*) echo compile >> @CASE@/asked ;;\n  *) echo link >> @CASE@/asked ;;\nesac\nPATH=${PATH#*:}\nexec cc \"$@\"\n"
+      }
+    },
+    {
+      "run": [
+        "chmod",
+        "+x",
+        "bin/cc"
+      ]
+    },
+    {
+      "name": "a development build starts the C compiler to link, and for nothing else",
+      "run": [
+        "sh",
+        "-c",
+        "unset CC; : > asked; rm -rf own-cache; PATH=@CASE@/bin:$PATH limen build --dev main.lmn -o p1 && ./p1; echo $?; PATH=@CASE@/bin:$PATH limen build --dev fails.lmn -o p1 && ./p1 2>&1; echo $?; cat asked"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "exit": 0,
+      "stdout": "ends with 7\n7\nerror: asked to\n1\nlink\nlink\n"
+    },
+    {
+      "name": "so does a quick one",
+      "only": "linux",
+      "run": [
+        "sh",
+        "-c",
+        "unset CC; : > asked; rm -rf own-cache; PATH=@CASE@/bin:$PATH limen build --quick main.lmn -o p2 && ./p2; echo $?; PATH=@CASE@/bin:$PATH limen build --quick fails.lmn -o p2 && ./p2 2>&1; echo $?; cat asked"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "exit": 0,
+      "stdout": "ends with 7\n7\nerror: asked to\n1\nlink\nlink\n"
+    },
+    {
+      "name": "a test binary starts without C of its own",
+      "run": [
+        "sh",
+        "-c",
+        "unset CC; : > asked; rm -rf own-cache; PATH=@CASE@/bin:$PATH limen test tests.lmn | sed 's/(.*ms)//; s/ *$//'"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "exit": 0,
+      "stdout": "ok    plain\nok    files\nok    virtual time\nFAIL  fails\n      assertion failed\n      --> tests.lmn:18:5\n4 tests, 1 failed\n"
+    },
+    {
+      "name": "another C compiler, given by its path, compiles the runtime itself",
+      "run": [
+        "sh",
+        "-c",
+        ": > asked; rm -rf own-cache; CC=@CASE@/bin/cc limen build --dev main.lmn -o p3 && ./p3; echo $?; sort -u asked"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "exit": 0,
+      "stdout": "ends with 7\n7\ncompile\nlink\n"
+    }
+  ]
+}

@@ -1,0 +1,4 @@
+fn main(root: Root) -> Result[Int, Str] {
+    root.stdout.print("ends with 7")
+    Ok(256 + 7)
+}

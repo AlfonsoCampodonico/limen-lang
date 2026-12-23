@@ -1442,6 +1442,7 @@ W_RT void w_wake(WFiber *f);
 void w_fiber_main(WFiber *f);
 W_RT void w_run(void (*entry)(void *), void *arg);
 W_RT void w_main_finished(void);
+W_RT W_Unit w_main_error(WStr *text);
 
 /* ---------- timers ----------
    Sleeps, `select` timeouts and group deadlines. A timer thread keeps a
