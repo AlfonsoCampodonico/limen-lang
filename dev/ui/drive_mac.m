@@ -45,9 +45,17 @@ static void key(NSWindow *x, const char *name) {
   [NSApp sendEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:with timestamp:0 windowNumber:x.windowNumber context:nil
                                   characters:s charactersIgnoringModifiers:s isARepeat:NO keyCode:0]];
 }
+// To the view itself: a window behind others takes the first press for
+// coming to the front.
 static void mouse(NSView *v, NSEventType type, double x, double y) {
-  [v.window sendEvent:[NSEvent mouseEventWithType:type location:[v convertPoint:NSMakePoint(x, y) toView:nil] modifierFlags:0 timestamp:0 windowNumber:v.window.windowNumber
-                                          context:nil eventNumber:0 clickCount:1 pressure:1]];
+  NSEvent *e = [NSEvent mouseEventWithType:type location:[v convertPoint:NSMakePoint(x, y) toView:nil] modifierFlags:0 timestamp:0 windowNumber:v.window.windowNumber
+                                   context:nil eventNumber:0 clickCount:1 pressure:1];
+  switch (type) {
+    case NSEventTypeLeftMouseDown: [v mouseDown:e]; break;
+    case NSEventTypeLeftMouseDragged: [v mouseDragged:e]; break;
+    case NSEventTypeLeftMouseUp: [v mouseUp:e]; break;
+    default: [v rightMouseDown:e];
+  }
 }
 static void on_canvas(LimenCanvas *v, char step, const char *text) {
   double at[4] = { 0 };
