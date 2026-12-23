@@ -2496,22 +2496,27 @@ pub fn build(self: Builder, c_text: Str, libs: List[Str], exe: Str) -> Result[()
 // `build`, giving what the cache keeps the binary as, None when it does
 // not keep it.
 pub fn build_kept(self: Builder, c_text: Str, libs: List[Str], exe: Str) -> Result[Option[Kept], Str] {
-    match self.compile_c(c_text, libs, exe) {
-        Ok(k) => Ok(k),
+    self.compile_c(c_text, libs, exe).map_err(|m| self.explained(m, c_text.starts_with(tls_marker()), libs))
+}
+
+// What the C compiler said of a program that did not build, and what is
+// most likely missing. `tls`: whether it may use TLS.
+pub fn explained(self: Builder, said: Str, tls: Bool, libs: List[Str]) -> Str {
+    if tls && said.contains("undefined symbol") && self.setting.own_openssl(self.fs).is_none() {
         // most likely an OpenSSL made for another C library
-        Err(m) if c_text.starts_with(tls_marker()) && m.contains("undefined symbol") && self.setting.own_openssl(self.fs).is_none() => match self.setting.target {
-            Some(t) => Err(m + "limen: the program links OpenSSL, which has to be one built for {t.libc()}: {t.libs_help()}\n"),
-            None => Err(m),
-        },
-        Err(m) if libs.is_empty() => Err(m),
-        Err(m) => {
-            let where_ = match self.setting.target {
-                Some(t) => "built for {t.name}: " + t.libs_help(),
-                None => "installed where the C compiler finds them",
-            }
-            Err(m + "limen: the program links foreign libraries ({libs.join(", ")}); check that they are {where_}\n")
-        },
+        return match self.setting.target {
+            Some(t) => said + "limen: the program links OpenSSL, which has to be one built for {t.libc()}: {t.libs_help()}\n",
+            None => said,
+        }
     }
+    if libs.is_empty() {
+        return said
+    }
+    let where_ = match self.setting.target {
+        Some(t) => "built for {t.name}: " + t.libs_help(),
+        None => "installed where the C compiler finds them",
+    }
+    said + "limen: the program links foreign libraries ({libs.join(", ")}); check that they are {where_}\n"
 }
 
 // ---------- WebAssembly ----------

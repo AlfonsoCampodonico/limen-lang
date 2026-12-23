@@ -239,6 +239,28 @@
       ],
       "exit": 0,
       "stdout": "[Ok(2), Err(5)] [6]\n"
+    },
+    {
+      "write": {
+        "main.lmn": "use sums\n\nforeign \"limennosuch\" {\n    fn nosuch(n: Int) -> Int\n}\n\nfn main(root: Root) {\n    root.stdout.print(\"{sums.sums([1])} {nosuch(root.foreign, 1)}\")\n}\n"
+      }
+    },
+    {
+      "name": "a library that is not there",
+      "run": [
+        "limen",
+        "build",
+        "main.lmn",
+        "-o",
+        "p9"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "exit": 1,
+      "stderr_has": [
+        "links foreign libraries (limennosuch)"
+      ]
     }
   ]
 }

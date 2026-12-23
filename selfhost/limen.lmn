@@ -1507,6 +1507,7 @@ fn release(cx: Ctx, builder: native.Builder, c: typecheck.Checked, f: Front, pla
             }
             let libs = ffi.libs(c.items)
             let r = if m.for_run { builder.run_units(made.0, made.1, libs, exe, nonce) } else { builder.link_release(made, libs, exe).map(|k| (exe, k)) }
+            let r = r.map_err(|said| builder.explained(said, made.2, libs))
             let _ = phases.mark(cx.tm, "link", t0)
             Made(r)
         },
