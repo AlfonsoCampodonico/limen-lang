@@ -857,7 +857,27 @@ W_RT void UInt_show(WBuf *b, uint64_t x, bool top) {
   char *p = w_utoa(e, x);
   buf_putn(b, p, (int64_t)(e - p));
 }
-W_RT void Float_show(WBuf *b, double x, bool top) { (void)top; char t[LC_FLOAT_MAX]; fmt_float(t, sizeof t, x); buf_puts(b, t); }
+/* Most floats a program writes are whole, or end in a half or a quarter:
+   those are exact in so few digits, and need no search for the fewest. */
+W_RT void Float_show(WBuf *b, double x, bool top) {
+  (void)top;
+  if (x > -1e9 && x < 1e9 && (x != 0 || !signbit(x))) {
+    int64_t q = (int64_t)(x * 4);
+    if ((double)q == x * 4) {
+      uint64_t m = q < 0 ? 0 - (uint64_t)q : (uint64_t)q;
+      static const char part[4][3] = { "0", "25", "5", "75" };
+      char t[24], *e = t + sizeof t, *p = e;
+      if (m & 1) *--p = part[m & 3][1];
+      *--p = part[m & 3][0];
+      *--p = '.';
+      p = w_utoa(p, m >> 2);
+      if (q < 0) *--p = '-';
+      buf_putn(b, p, (int64_t)(e - p));
+      return;
+    }
+  }
+  char t[LC_FLOAT_MAX]; fmt_float(t, sizeof t, x); buf_puts(b, t);
+}
 W_RT void Float32_show(WBuf *b, float x, bool top) { (void)top; char t[LC_FLOAT_MAX]; lc_fmt_float32(t, sizeof t, x); buf_puts(b, t); }
 W_RT void Bool_show(WBuf *b, bool x, bool top) { (void)top; buf_puts(b, x ? "true" : "false"); }
 W_RT void Unit_show(WBuf *b, W_Unit x, bool top) { (void)x; (void)top; buf_puts(b, "()"); }
