@@ -15,6 +15,7 @@
 typedef struct { void (*help)(const char *name); void (*files)(void); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); } WUiHooks;
 extern const WUiHooks *w_ui_hooks;
 #include "limen_ui_files.h"
+#include "limen_ui_clip.h"
 typedef void (*UiEvent)(int64_t id, int64_t seq, int64_t value, const char *text);
 
 static pthread_mutex_t ui_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -905,6 +906,39 @@ void limen_ui_close(void) {
   ui_isopen = NO;
   dispatch_async(dispatch_get_main_queue(), ^{ ui_end(); });
   pthread_mutex_unlock(&ui_mu);
+}
+
+// ---------- the clipboard ----------
+
+// On the task's own thread: the system may ask the user first whether the
+// program may paste, and the window goes on meanwhile.
+static pthread_mutex_t uc_turn = PTHREAD_MUTEX_INITIALIZER;
+static BOOL ui_clip_shut(void) {
+  pthread_mutex_lock(&ui_mu);
+  BOOL shut = !ui_isopen;
+  pthread_mutex_unlock(&ui_mu);
+  return shut;
+}
+int64_t limen_ui_copy(const char *text, int64_t len) {
+  if (ui_clip_shut()) return UI_CLIP_SHUT;
+  @autoreleasepool {
+    NSString *s = ui_string(text, (size_t)len);
+    pthread_mutex_lock(&uc_turn);
+    [NSPasteboard.generalPasteboard clearContents];
+    BOOL ok = [NSPasteboard.generalPasteboard setString:s forType:NSPasteboardTypeString];
+    pthread_mutex_unlock(&uc_turn);
+    return ok ? 0 : UI_CLIP_LATE;
+  }
+}
+int64_t limen_ui_paste(void) {
+  if (ui_clip_shut()) return UI_CLIP_SHUT;
+  @autoreleasepool {
+    pthread_mutex_lock(&uc_turn);
+    NSString *s = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString];
+    pthread_mutex_unlock(&uc_turn);
+    NSData *d = [s dataUsingEncoding:NSUTF8StringEncoding allowLossyConversion:YES];
+    return d ? ui_clip_keep(d.bytes ?: "", d.length) : UI_CLIP_NONE;
+  }
 }
 
 // ---------- the first thread ----------
