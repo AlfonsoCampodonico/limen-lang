@@ -1685,6 +1685,13 @@ static void w_bits_show(WBuf *b, uint64_t x, const WCase *c) {
   buf_puts(b, c->end);
 }
 W_TLS_FN void w_type_show(WBuf *b, void *p, const WType *t, bool top) {
+  if (top && (t->kind == WT_ENUM || t->kind == WT_BOXED)) {
+    /* an error set's case has no words of its own: the error in it prints as
+       it does alone, a text without quotes */
+    void *o = t->kind == WT_BOXED ? *(void **)p : p;
+    const WCase *c = o ? w_type_case(o, t) : NULL;
+    if (c && c->n == 1 && !*c->open && !*c->end) { w_type_show(b, (char *)o + c->parts[0].at, c->parts[0].type, true); return; }
+  }
   switch (t->kind) {
     case WT_INT: Int_show(b, w_type_int(p, t), top); return;
     case WT_UINT: UInt_show(b, (uint64_t)w_type_int(p, t), top); return;
