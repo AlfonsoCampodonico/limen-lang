@@ -2544,9 +2544,9 @@ fn test_param(p: Parser) -> Parsed[TestParam] {
     let p = p.skip()
     let virtual = if p.is_word("virtual") {
         match p.next_kind() {
-            Ident(n) if ["Clock", "Net", "Listen"].contains(n) => [n],
+            Ident(n) if ["Clock", "Fs", "Net", "Listen"].contains(n) => [n],
             _ => {
-                return Err(error("E0003", p.span(), "a test can take a `virtual Clock`, a `virtual Net` and a `virtual Listen`, and nothing else virtual"))
+                return Err(error("E0003", p.span(), "a test can take a `virtual Clock`, `virtual Fs`, `virtual Net` and `virtual Listen`, and nothing else virtual"))
             },
         }
     } else {

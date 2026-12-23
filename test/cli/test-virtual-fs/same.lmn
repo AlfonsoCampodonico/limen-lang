@@ -1,0 +1,69 @@
+// The same operations on a real directory and on `virtual Fs`: each test
+// makes up a run of them from its seed and fails with what they returned, so
+// that the two reports can be compared.
+fn roll(mut d: Int, sides: Int) -> Int {
+    d = (d * 1103515245 + 12345) % 2147483648
+    d / 65536 % sides
+}
+
+fn a_path(mut d: Int) -> Str {
+    let names = ["a", "b", "c", "d"]
+    let one = |i: Int| names[i]
+    // longer than a name may be
+    let long = (0..<300).map(|_| "n").join("")
+    let odd = ["", ".", "..", "a/..", "a/../..", "/a", "a//b", "a/", "./b", "a/./c", "b/../a", "\0", "a\0b", long, "a/b/c/d", "a/b/a/b"]
+    match roll(mut d, 10) {
+        0 => odd[roll(mut d, odd.len())],
+        1 | 2 | 3 | 4 => one(roll(mut d, 4)),
+        5 | 6 | 7 => one(roll(mut d, 2)) + "/" + one(roll(mut d, 4)),
+        _ => one(roll(mut d, 2)) + "/" + one(roll(mut d, 2)) + "/" + one(roll(mut d, 4)),
+    }
+}
+
+fn run(top: Fs, seed: Int) {
+    // a real directory's own path, which messages show and a virtual one's do not
+    let root = top.full_path("") ?? ""
+    let mut d = seed
+    let mut out: List[Str] = []
+    for _ in 0..<400 {
+        let (at, fs) = match roll(mut d, 8) {
+            0 => {
+                let p = a_path(mut d)
+                ("under({p}) ", top.under(p))
+            },
+            1 => ("read_only ", top.read_only()),
+            _ => ("", top),
+        }
+        let p = a_path(mut d)
+        let q = a_path(mut d)
+        let text = "text {roll(mut d, 1000)}"
+        let did = match roll(mut d, 20) {
+            0 | 1 | 2 | 3 => "write {p}: {fs.write(p, text)}",
+            4 | 5 | 6 => "make_dir {p}: {fs.make_dir(p)}",
+            7 => "append {p}: {fs.append(p, text)}",
+            8 | 9 => "read {p}: {fs.read(p)}",
+            10 => "read_at {p}: {fs.read_at(p, roll(mut d, 12) - 1, roll(mut d, 12) - 1).map(|b| b.to_str())}",
+            11 => "list {p}: {fs.list(p)}",
+            12 => "remove {p}: {fs.remove(p)}",
+            13 | 14 => "rename {p} {q}: {fs.rename(p, q)}",
+            15 | 16 => "copy {p} {q}: {fs.copy(p, q)}",
+            17 => "touch {p}: {fs.touch(p)}",
+            18 => "exists {p}: {fs.exists(p)} {fs.is_dir(p)} {fs.is_read_only()} {fs.read_link(p)}",
+            _ => "set_executable {p}: {fs.set_executable(p, true)}",
+        }
+        // a directory's size and the times are the file system's own
+        let info = fs.info(q).map(|i| (i.is_file, i.is_dir, if i.is_file { i.size } else { 0 }))
+        let line = "{at}{did}; info {q}: {info}"
+        out.push(if root == "" { line } else { line.replace(root + "/", "/").replace(root + ":", "/:") })
+    }
+    // a failure is reported by its first line, up to a NUL
+    panic(out.join(" | ").replace("\0", "NUL"))
+}
+
+test "disk" (fs: Fs) for seed in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] {
+    run(fs, seed)
+}
+
+test "memory" (fs: virtual Fs) for seed in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] {
+    run(fs, seed)
+}
