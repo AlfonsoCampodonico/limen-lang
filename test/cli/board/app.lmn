@@ -9,7 +9,7 @@ fn place() -> Str {
     "on a board"
 }
 
-@os("linux", "macos", "wasi")
+@os("linux", "macos", "wasi", "ios")
 fn place() -> Str {
     "elsewhere"
 }

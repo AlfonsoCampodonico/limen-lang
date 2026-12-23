@@ -1,0 +1,6 @@
+#!/bin/sh
+echo "sips $*" >> "$TOOLS_SAID"
+while [ $# -gt 0 ]; do
+  [ "$1" != --out ] || cp "$5" "$2" 2> /dev/null || echo icon > "$2"
+  shift
+done

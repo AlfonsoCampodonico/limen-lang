@@ -18,7 +18,7 @@ fn page() -> Int {
     16384
 }
 
-@os("wasi", "bare")
+@os("wasi", "bare", "ios")
 fn page() -> Int {
     65536
 }
@@ -38,6 +38,7 @@ fn describe() -> Str {
         MacOS => only_mac(),
         Wasi => "wasm code",
         Bare => "bare code",
+        Ios => "ios code",
     }
 }
 

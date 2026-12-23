@@ -11,7 +11,7 @@ fn poke(u: U) { u.a.write(1) }
 @os("bare")
 fn start(root: Root) { poke(root.chip.u) }
 
-@os("linux", "macos", "wasi")
+@os("linux", "macos", "wasi", "ios")
 fn start(root: Root) { root.stdout.print("on a computer") }
 
 fn main(root: Root) {

@@ -1,0 +1,299 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "away from a Mac: what it takes",
+      "run": [
+        "limen",
+        "build",
+        "--target",
+        "ios-simulator",
+        "bare.lmn",
+        "--grant",
+        "ui=window"
+      ],
+      "env": {
+        "PATH": "/nonexistent"
+      },
+      "exit": 2,
+      "stderr_has": [
+        "an app for iOS is built on a Mac with Xcode"
+      ]
+    },
+    {
+      "name": "no SDK: how to get it",
+      "run": [
+        "sh",
+        "-c",
+        "PATH=@CASE@/tools:$PATH; limen build --target ios-simulator bare.lmn --grant ui=window"
+      ],
+      "env": {
+        "TOOLS_SAID": "@CASE@/said",
+        "LIMEN_CACHE": "@CASE@/cache",
+        "NO_SDK": "1"
+      },
+      "exit": 2,
+      "stderr_has": [
+        "needs Apple's SDK for it, which comes with Xcode",
+        "cannot be located"
+      ]
+    },
+    {
+      "name": "an app, with what limen.toml says of it",
+      "run": [
+        "sh",
+        "-c",
+        "PATH=@CASE@/tools:$PATH; limen build --target ios-simulator app/counter.lmn -o Counter"
+      ],
+      "env": {
+        "TOOLS_SAID": "@CASE@/said",
+        "LIMEN_CACHE": "@CASE@/cache"
+      },
+      "exit": 0,
+      "stdout_has": [
+        "Counter.app: with a simulator open",
+        "launch --console-pty booted com.example.counter"
+      ],
+      "stderr": ""
+    },
+    {
+      "name": "which holds the program, its icon and Info.plist",
+      "run": [
+        "sh",
+        "-c",
+        "PATH=@CASE@/tools:$PATH; ls Counter.app; ls -d Counter.app.*"
+      ],
+      "env": {
+        "TOOLS_SAID": "@CASE@/said",
+        "LIMEN_CACHE": "@CASE@/cache"
+      },
+      "exit": 2,
+      "stdout": "AppIcon60x60@2x.png\nAppIcon60x60@3x.png\nAppIcon76x76@2x~ipad.png\nAppIcon83.5x83.5@2x~ipad.png\nCounter\nInfo.plist\n"
+    },
+    {
+      "name": "Info.plist, with the grants the app has",
+      "run": [
+        "sh",
+        "-c",
+        "PATH=@CASE@/tools:$PATH; python3 -c \"\nimport plistlib\np = plistlib.load(open('Counter.app/Info.plist', 'rb'))\nfor k in ('CFBundleIdentifier', 'CFBundleDisplayName', 'CFBundleExecutable', 'CFBundleVersion', 'MinimumOSVersion', 'UIDeviceFamily', 'UILaunchScreen', 'LimenGrants'): print(k, p[k])\nprint(p['CFBundleIcons~ipad']['CFBundlePrimaryIcon']['CFBundleIconFiles'])\n\""
+      ],
+      "env": {
+        "TOOLS_SAID": "@CASE@/said",
+        "LIMEN_CACHE": "@CASE@/cache"
+      },
+      "exit": 0,
+      "stdout": "CFBundleIdentifier com.example.counter\nCFBundleDisplayName Count & add\nCFBundleExecutable Counter\nCFBundleVersion 1.2\nMinimumOSVersion 17.0\nUIDeviceFamily [1, 2]\nUILaunchScreen {}\nLimenGrants ['ui=window', 'ui=clipboard', 'fs=saved']\n['AppIcon60x60', 'AppIcon76x76', 'AppIcon83.5x83.5']\n"
+    },
+    {
+      "name": "made by Xcode's compiler with UIKit, and signed",
+      "run": [
+        "sh",
+        "-c",
+        "PATH=@CASE@/tools:$PATH; grep -q -- \"--sdk iphonesimulator clang -target arm64-apple-ios17.0-simulator .*-framework UIKit\" said && tail -1 said"
+      ],
+      "env": {
+        "TOOLS_SAID": "@CASE@/said",
+        "LIMEN_CACHE": "@CASE@/cache"
+      },
+      "exit": 0,
+      "stdout": "codesign --sign - --force --timestamp=none Counter.app\n"
+    },
+    {
+      "name": "again in its place, with other grants: nothing is compiled",
+      "run": [
+        "sh",
+        "-c",
+        "PATH=@CASE@/tools:$PATH; rm said; limen build --target ios-simulator app/counter.lmn -o Counter.app --grant net=example.com --grant fs=. && ! grep clang said && grep Grants Counter.app/Info.plist"
+      ],
+      "env": {
+        "TOOLS_SAID": "@CASE@/said",
+        "LIMEN_CACHE": "@CASE@/cache"
+      },
+      "exit": 0,
+      "stdout_has": [
+        "<string>net=example.com</string><string>fs=.</string>"
+      ]
+    },
+    {
+      "name": "without a limen.toml",
+      "run": [
+        "sh",
+        "-c",
+        "PATH=@CASE@/tools:$PATH; limen build --target ios-simulator --dev bare.lmn --grant ui=window --grant folder=notes=my/notes && grep -A1 -E \"Identifier|Grants\" bare.app/Info.plist && grep -c \"<string>folder=notes=my/notes</string>\" bare.app/Info.plist"
+      ],
+      "env": {
+        "TOOLS_SAID": "@CASE@/said",
+        "LIMEN_CACHE": "@CASE@/cache"
+      },
+      "exit": 0,
+      "stdout_has": [
+        "org.limen-lang.app.bare",
+        "<string>ui=window</string><string>folder=notes=my/notes</string>"
+      ]
+    },
+    {
+      "name": "not in the place of what is no app",
+      "run": [
+        "sh",
+        "-c",
+        "PATH=@CASE@/tools:$PATH; mkdir mine.app; echo x > mine.app/x; limen build --target ios-simulator bare.lmn -o mine --grant ui=window; e=$?; cat mine.app/x; exit $e"
+      ],
+      "env": {
+        "TOOLS_SAID": "@CASE@/said",
+        "LIMEN_CACHE": "@CASE@/cache"
+      },
+      "exit": 1,
+      "stdout": "x\n",
+      "stderr_has": [
+        "mine.app is there and is not an app"
+      ]
+    },
+    {
+      "name": "no screen granted",
+      "run": [
+        "sh",
+        "-c",
+        "PATH=@CASE@/tools:$PATH; limen build --target ios-simulator bare.lmn"
+      ],
+      "env": {
+        "TOOLS_SAID": "@CASE@/said",
+        "LIMEN_CACHE": "@CASE@/cache"
+      },
+      "exit": 2,
+      "stderr_has": [
+        "`ui = \"window\"` in [grants]"
+      ]
+    },
+    {
+      "name": "files outside the app's own",
+      "run": [
+        "sh",
+        "-c",
+        "PATH=@CASE@/tools:$PATH; limen build --target ios-simulator bare.lmn --grant ui=window --grant fs=/tmp"
+      ],
+      "env": {
+        "TOOLS_SAID": "@CASE@/said",
+        "LIMEN_CACHE": "@CASE@/cache"
+      },
+      "exit": 2,
+      "stderr_has": [
+        "the files of its own directory alone"
+      ]
+    },
+    {
+      "name": "other programs",
+      "run": [
+        "sh",
+        "-c",
+        "PATH=@CASE@/tools:$PATH; limen build --target ios-simulator bare.lmn --grant ui=window --grant exec=ls"
+      ],
+      "env": {
+        "TOOLS_SAID": "@CASE@/said",
+        "LIMEN_CACHE": "@CASE@/cache"
+      },
+      "exit": 2,
+      "stderr_has": [
+        "cannot start other programs"
+      ]
+    },
+    {
+      "name": "a program with no screen",
+      "run": [
+        "sh",
+        "-c",
+        "PATH=@CASE@/tools:$PATH; limen build --target ios-simulator plain.lmn --grant ui=window"
+      ],
+      "env": {
+        "TOOLS_SAID": "@CASE@/said",
+        "LIMEN_CACHE": "@CASE@/cache"
+      },
+      "exit": 1,
+      "stderr_has": [
+        "does not use `ui`"
+      ]
+    },
+    {
+      "name": "TLS is not there yet",
+      "run": [
+        "sh",
+        "-c",
+        "PATH=@CASE@/tools:$PATH; limen build --target ios-simulator tls.lmn --grant ui=window"
+      ],
+      "env": {
+        "TOOLS_SAID": "@CASE@/said",
+        "LIMEN_CACHE": "@CASE@/cache"
+      },
+      "exit": 1,
+      "stderr_has": [
+        "does not have on iOS yet"
+      ],
+      "stderr_lacks": [
+        "bug in limen"
+      ]
+    },
+    {
+      "name": "a grant for a program that is given its own when it starts",
+      "run": [
+        "sh",
+        "-c",
+        "PATH=@CASE@/tools:$PATH; limen build plain.lmn --grant fs=."
+      ],
+      "env": {
+        "TOOLS_SAID": "@CASE@/said",
+        "LIMEN_CACHE": "@CASE@/cache"
+      },
+      "exit": 2,
+      "stderr_has": [
+        "--grant is for `limen run`"
+      ]
+    },
+    {
+      "name": "an identifier that is none",
+      "run": [
+        "sh",
+        "-c",
+        "PATH=@CASE@/tools:$PATH; mkdir -p bad; cp bare.lmn bad/; printf '[app]\\nid = \"todo\"\\n' > bad/limen.toml; limen check bad/bare.lmn"
+      ],
+      "env": {
+        "TOOLS_SAID": "@CASE@/said",
+        "LIMEN_CACHE": "@CASE@/cache"
+      },
+      "exit": 1,
+      "stderr_has": [
+        "[app] id is a name no other app has"
+      ]
+    },
+    {
+      "name": "a key it does not have",
+      "run": [
+        "sh",
+        "-c",
+        "PATH=@CASE@/tools:$PATH; mkdir -p bad; cp bare.lmn bad/; printf '[app]\\ncolour = \"red\"\\n' > bad/limen.toml; limen check bad/bare.lmn"
+      ],
+      "env": {
+        "TOOLS_SAID": "@CASE@/said",
+        "LIMEN_CACHE": "@CASE@/cache"
+      },
+      "exit": 1,
+      "stderr_has": [
+        "unknown key `colour` in [app]"
+      ]
+    },
+    {
+      "name": "a version that is none",
+      "run": [
+        "sh",
+        "-c",
+        "PATH=@CASE@/tools:$PATH; mkdir -p bad; cp bare.lmn bad/; printf '[app]\\nversion = \"1.x\"\\n' > bad/limen.toml; limen check bad/bare.lmn"
+      ],
+      "env": {
+        "TOOLS_SAID": "@CASE@/said",
+        "LIMEN_CACHE": "@CASE@/cache"
+      },
+      "exit": 1,
+      "stderr_has": [
+        "one to three numbers"
+      ]
+    }
+  ]
+}

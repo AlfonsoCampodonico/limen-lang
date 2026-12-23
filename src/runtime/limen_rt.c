@@ -2193,7 +2193,17 @@ static WUdpPorts w_udp_ports(char **grants, int n, int *ports) {
   return u;
 }
 #endif
+#if LIMEN_IOS
+/* Nobody starts an app with arguments. The `ui` module's part, which every
+   app has, gives those that its Info.plist holds; without it (a program of
+   tests) they are the command line's. */
+__attribute__((weak)) char **limen_app_args(int *argc, char **argv) { (void)argc; return argv; }
+#endif
 W_RT void w_init(int argc, char **argv) {
+#if LIMEN_IOS
+  argv = limen_app_args(&argc, argv);
+  g_no_sandbox = true;   /* iOS shuts in every app itself, and has no profiles for one's own */
+#endif
 #ifndef LIMEN_ONE   /* WebAssembly has no sockets, no descriptor limit and no sandbox to enter */
   if (w_ui_hooks && argc > 0 && strncmp(argv[0], W_UI_HELP, strlen(W_UI_HELP)) == 0) w_ui_hooks->help(argv[0]);
   signal(SIGPIPE, SIG_IGN);   /* a peer closing a socket is an error value, not a crash */

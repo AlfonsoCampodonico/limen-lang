@@ -175,7 +175,19 @@ fn store(self: Setting, fs: Fs) -> Option[fetched.Store] {
     }
 }
 
+// Whether the target is iOS, for which there is no OpenSSL to download, and
+// LIMEN_TARGET_LIBS has none.
+fn lacks_openssl(self: Setting, fs: Fs) -> Bool {
+    match self.target {
+        Some(t) => t.is_ios() && (t.root == "" || !fs.exists(self.in_fs(t.root + "/include/openssl/ssl.h"))),
+        None => false,
+    }
+}
+
 fn has_openssl(self: Setting, fs: Fs) -> Bool {
+    if self.lacks_openssl(fs) {
+        return false
+    }
     match (self.own_openssl(fs), self.store(fs)) {
         (Some(lib), Some(s)) => s.has(fs, lib),
         (Some(_), None) => false,
@@ -186,6 +198,9 @@ fn has_openssl(self: Setting, fs: Fs) -> Bool {
 // Have what a program that may use TLS links: a target's OpenSSL.
 fn get_openssl(self: Builder) -> Result[(), Str] {
     let (n, fs) = (self.setting, self.fs)
+    if n.lacks_openssl(fs) {
+        return Err("limen: this program may use TLS (https:// and the like), which Limen does not have on iOS yet; an OpenSSL built for it can be in LIMEN_TARGET_LIBS (limen spec, section 17, Building for another platform)\n")
+    }
     match n.own_openssl(fs) {
         Some(lib) => match n.store(fs) {
             Some(s) => s.get(fs, self.exec, lib, self.nonce, self.say),
@@ -281,13 +296,15 @@ fn no_ui() -> Str {
 }
 
 // What a program with windows is linked with: the platform's backend
-// (src/runtime/limen_ui_mac.m, limen_ui_gtk.c), compiled once and kept in
-// the build cache, and the toolkit it calls, AppKit or GTK 4. Err says
+// (src/runtime/limen_ui_mac.m, limen_ui_gtk.c, limen_ui_ios.m), compiled
+// once and kept in the build cache, and the toolkit it calls, AppKit, GTK 4
+// or UIKit. Err says
 // what is missing. Tests hold no capabilities, so theirs opens nothing and
 // needs no toolkit.
 pub fn ui_flags(self: Builder) -> Result[List[Str], Str] {
     let (n, exec) = (self.setting, self.exec)
-    if n.target.is_some() {
+    let ios = n.target.map(|t| t.is_ios()) ?? false
+    if n.target.is_some() && !ios {
         return Err("limen: a program that uses `ui` is built on the platform it is for: --target has no AppKit or GTK 4 to link\n")
     }
     let mac = target.uname(exec)[0] == "Darwin"
@@ -297,6 +314,8 @@ pub fn ui_flags(self: Builder) -> Result[List[Str], Str] {
     }
     let (text, ext, cflags, libs) = if self.tests {
         (no_ui(), ".c", [], [])
+    } else if ios {
+        (self.ui_ios, ".m", ["-fobjc-arc"], ["UIKit", "Foundation", "CoreFoundation", "CoreGraphics", "CoreText", "QuartzCore", "UniformTypeIdentifiers"].flat_map(|f| ["-framework", f]))
     } else if mac {
         (self.ui_mac, ".m", ["-fobjc-arc"], ["-framework", "AppKit", "-framework", "QuartzCore", "-framework", "UniformTypeIdentifiers"])
     } else {
@@ -664,6 +683,7 @@ pub struct Builder {
     pub tls_text: Str,
     // the std `ui` module's backends
     pub ui_mac: Str,
+    pub ui_ios: Str,
     pub ui_gtk: Str,
     // the allocator of static targets
     pub mimalloc: Str,
