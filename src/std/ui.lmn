@@ -36,6 +36,7 @@ use list
 
 foreign "limen_ui" {
     fn limen_ui_open(title: Str, event: Kept[fn(Int, Int, Int, Str)]) -> Int32
+    fn limen_ui_soon(title: Str)
     fn limen_ui_apply(ops: Str, len: Int)
     fn limen_ui_close()
     fn limen_ui_font(from: Bytes, n: Int) -> Int
@@ -1705,6 +1706,17 @@ pub fn palette(ui: Ui, own: List[(Ink, Ink, Ink)]) -> Result[(), IoError] {
 }
 
 // ---------- the window ----------
+
+// Say that `run` comes, with this title. What the platform needs before it can
+// show a window starts then, while the program reads what the window is to
+// show. After `code_font` and `palette`.
+pub fn soon(ui: Ui, title: Str) -> Result[(), IoError] {
+    if !ui.allows("window") {
+        return Err(Denied("ui: windows are not granted (--grant ui=window)"))
+    }
+    limen_ui_soon(title)
+    Ok(())
+}
 
 // Show a window titled `title` until the user closes it, or until `inbox`
 // is closed, and give the last state. `inbox` brings messages from other
