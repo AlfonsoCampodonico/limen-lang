@@ -147,7 +147,7 @@ static void tick(void) {
 }
 __attribute__((constructor)) static void drive(void) {
   // a window that nobody sees is put to sleep otherwise
-  static id awake;
+  static __unused id awake;
   awake = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical reason:@"a script works it"];
   ipad = getenv("UI_WIDE") != NULL;
   picks = strdup(getenv("UI_PICK") ?: "");

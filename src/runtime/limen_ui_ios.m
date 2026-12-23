@@ -340,9 +340,13 @@ static void ui_choices(LimenUi *u) {
   c.title = u.value >= 0 && u.value < (NSInteger)u.rows.count ? u.rows[(NSUInteger)u.value] : @"";
   b.configuration = c;
 }
-// Put `new` in the place of what is at `gone`, as a step of its own to undo:
-// UIKit makes one of what is typed and what replaceRange: puts beside it.
+// UIKit leaves the step to undo open, for more that is typed to join it.
+static void ui_step(NSUndoManager *m) {
+  if (!m.undoing && !m.redoing) while (m.groupingLevel > 0) [m endUndoGrouping];
+}
+// Put `new` in the place of what is at `gone`, as a step of its own to undo.
 static void ui_swap(UITextView *t, NSRange gone, NSString *new) {
+  ui_step(t.undoManager);
   NSString *old = [t.textStorage.string substringWithRange:gone];
   NSRange at = t.selectedRange, now = NSMakeRange(gone.location, new.length);
   [t.textStorage replaceCharactersInRange:gone withAttributedString:[[NSAttributedString alloc] initWithString:new attributes:t.typingAttributes]];
@@ -351,6 +355,7 @@ static void ui_swap(UITextView *t, NSRange gone, NSString *new) {
     v.selectedRange = at;
     [v.delegate textViewDidChange:v];
   }];
+  ui_step(t.undoManager);
 }
 // The text of an editor, of which only what differs changes, so that the rest
 // stays where it is and the change can be undone, and what is selected: f as
