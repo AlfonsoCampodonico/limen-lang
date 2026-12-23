@@ -43,7 +43,7 @@ pub fn check(fs: Fs, place: disk.Place, files: List[diag.Source], std_file: Int,
     }
     match manifest {
         Some(m) if errors.is_empty() => {
-            errors = enforce(files, false, m, packages, c.infos)
+            errors = enforce(files, false, m, packages, c.infos) + placed_devices(files, m, packages, items)
             if errors.is_empty() {
                 errors = foreign_lock(fs, place, m, c_users(items, packages))
             }
@@ -81,7 +81,8 @@ pub fn enforce(files: List[diag.Source], std: Bool, pkg: package.Manifest, modul
         }
         let allowed = |c: Str| match c {
             "Root" => false,
-            "Foreign" => !std && pkg.trust.contains(dn),
+            // a standard library module that names its own library
+            "Foreign" => if std { foreign_libs(granted).is_some() } else { pkg.trust.contains(dn) },
             // revoking only takes authority away: any code may hold a switch
             "Revoker" => true,
             _ => grant_of(c).any(|g| granted.contains(g)),
@@ -122,6 +123,29 @@ pub fn enforce(files: List[diag.Source], std: Bool, pkg: package.Manifest, modul
             _ => "to allow it, add \"{grant_of(c)[0]}\" to its caps",
         }
         out.push(diag.error("E0320", span, "{who} uses capability `{c}`, which limen.toml does not grant it").note(takes).note(how))
+    }
+    out
+}
+
+// E0320: a dependency that says where hardware is, with a `device` or a
+// `chip`, can reach any address, so it needs the trust that calling C does.
+// One error each, at the first such declaration.
+fn placed_devices(files: List[diag.Source], pkg: package.Manifest, module_pkg: List[(Str, Str)], items: List[ast.Item]) -> List[diag.Diag] {
+    let mut out: List[diag.Diag] = []
+    let mut said: List[Str] = []
+    for i in items {
+        match i {
+            IStruct(s) if s.device.is_some() => {
+                let dn = s.name.index_of(".").flat_map(|k| module_pkg.find(|x| x.0 == s.name.slice(0, k))).map(|x| x.1) ?? ""
+                if dn == "" || pkg.trust.contains(dn) || said.contains(dn) {
+                    continue
+                }
+                said.push(dn)
+                let span = pkg.deps.find(|d| d.name == dn).map(|d| d.span) ?? diag.nowhere()
+                out.push(diag.error("E0320", span, "dependency `{dn}` declares devices, which limen.toml does not trust it to").note("`{s.name}` says which addresses are hardware ({where(files, s.span)})").note("code with a wrong address can change any memory: if you trust `{dn}` with that, add [trust] foreign = [\"{dn}\"] to limen.toml"))
+            },
+            _ => {},
+        }
     }
     out
 }

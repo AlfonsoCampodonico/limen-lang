@@ -1,0 +1,22 @@
+device U {
+    a: UInt32 at 0,
+}
+
+chip C {
+    u: U at 0x100,
+}
+
+fn poke(u: U) { u.a.write(1) }
+
+@os("bare")
+fn start(root: Root) { poke(root.chip.u) }
+
+@os("linux", "macos", "wasi")
+fn start(root: Root) { root.stdout.print("on a computer") }
+
+fn main(root: Root) {
+    if platform.os == Bare {
+        poke(root.chip.u)
+    }
+    start(root)
+}

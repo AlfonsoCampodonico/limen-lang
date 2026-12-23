@@ -29,7 +29,7 @@ fn parse_names(body: Str) -> List[Str] {   // no capabilities: cannot do I/O
 - **Comments:** `//` to the end of the line. There are no block comments.
 - **Doc comments:** the `//` lines directly above an item, a struct field, an enum variant or an interface method, with no blank line in between, document it. The comment block at the very top of a file, followed by a blank line, documents the module. `limen doc` reads them; there is no special marker.
 - **Identifiers:** `[A-Za-z_][A-Za-z0-9_]*`. By convention types and enum variants start with an uppercase letter, everything else lowercase. Patterns rely on this (section 7).
-- **Keywords:** `fn let mut if else match for in while return struct enum true false group break continue pub use interface dyn select defer errdefer yield`. `type`, `bits`, `test`, `bench`, `fuzz`, `foreign`, `until`, `interleaved`, `unit` and `with` are words only where they start their construct, and `at` only after a field of a `bits` type, so they stay usable as names: a field can be called `type`.
+- **Keywords:** `fn let mut if else match for in while return struct enum true false group break continue pub use interface dyn select defer errdefer yield`. `type`, `bits`, `device`, `chip`, `test`, `bench`, `fuzz`, `foreign`, `until`, `interleaved`, `unit` and `with` are words only where they start their construct, `at` only after a field of a `bits` type, a device or a chip, and `read`, `write` and `step` only in a device's fields, so they stay usable as names: a field can be called `type`.
 - **Integers:** decimal digits, `_` allowed as a separator (`1_000_000`); hex after `0x` (`0xff`, `0xFF_00`) and binary after `0b` (`0b1010`), with `_` too. A literal must fit in an `Int`: up to `9223372036854775807`, or `0x7fff_ffff_ffff_ffff` (E0005). A hex or binary literal with no digits, or a digit its base does not have (`0b102`), is E0005 too.
 - **Floats:** digits with a fraction (`1.5`), an exponent (`1e9`, `2.5E-3`), or both. `_` is allowed. There is no leading-dot form (`.5`).
 - **Numbers with a unit:** a decimal integer or a float with a unit's name right after it, no space between: `5ms`, `1.5s`, `100MiB` (section 4, "Units of measure"). A hex or binary literal takes none.
@@ -438,6 +438,50 @@ f.ack                                       // true
 
 - `Name.field` is the value with that bit alone. `a | b` has the bits of both, `a & b` those in both, `a ^ b` those in one, and `a - b` those of `a` that are not in `b`; both sides are the same type. `a.contains(b)` says whether every bit of `b` is in `a`, and `a.is_empty()` whether it has none. The empty set is `Name.from_bits(0)`.
 - On a `bits` type with any other field these are compile errors: E0108 for `Name.field`, E0201 for the operators.
+
+### Devices
+
+A microcontroller's devices are controlled through registers, which are words at fixed addresses. `device` declares a kind of device, with a place for each register, and `chip` says which devices a chip has and where:
+
+```
+bits State: UInt32 { tx_full: Bool at 0, rx_full: Bool at 1 }
+
+device Uart {
+    data: UInt32 at 0x00,
+    state: read State at 0x04,
+}
+
+chip Mps2 {
+    uart0: Uart at 0x5020_0000,
+}
+
+fn put(u: Uart, b: UInt8) {
+    while u.state.read().tx_full {}
+    u.data.write(b.to_uint32())
+}
+
+fn main(root: Root) {
+    put(root.chip.uart0, 65)
+}
+```
+
+- **A device is a capability.** `root.chip` holds the devices of the chip the program declares, and nothing else gives one: a device has no literal, and an address cannot be turned into one. `put` can reach that one UART and nothing else, and `limen caps` shows it as `Mmio (via Uart.data.at)`. A device is passed around as its address, so it costs nothing, and a read or a write compiles to one load or store.
+- **A register** holds a `UInt8`, `UInt16` or `UInt32`, or a `bits` type of one. `at` is its distance from the device's start, a multiple of its size. After the `:`, `read` says the hardware only lets it be read and `write` that it is only written. Its methods come from the `mmio` module (section 19), without a `use`: `read()`, `write(v)`, and `update(f)`, which reads, calls `f` and writes. Each call reaches the hardware exactly once, in the order written; none is dropped or joined with another.
+- **Several alike:** `channels: Array[Channel, 16] at 0x000 step 0x40` is 16 devices, one every `0x40` bytes; without `step` one follows the other, which registers may do and devices may not. `d.channels[i]` checks `i` as any array does.
+- **A register that holds an address** is declared `Addr`: `write_addr: Addr at 0x04`. The hardware writes to memory wherever such a register says, past every check the language makes, so writing one takes a `Foreign` that allows `mmio`, and an `Addr` comes only from a register (`u.data.addr()`) or from a transfer's bytes (`mmio.fill` and `mmio.drain`, section 19). A wrong value in any other register stops at the device.
+- **Two registers** cannot overlap, except that one that is only read and one that is only written may share a place, as hardware has it. This and every other mistake in a declaration is E0170.
+- A device's fields are `pub` with it (`pub device Uart`) and have no `pub` of their own. It takes no type parameters and no `@derive`. Devices cannot be compared or printed, and a program has one chip where it uses `root.chip` (E0103).
+- **On a computer** there is no chip: `root.chip` in a program built for one is E0169, and the rest of the program is checked and tested as usual. A test takes a device of its own, whose registers are kept in memory (section 12):
+
+```
+test "waits, then writes" (u: virtual Uart) {
+    u.state.feed([State.from_bits(1), State.from_bits(0)])
+    put(u, 65)
+    assert_eq(u.data.writes(), [65])
+}
+```
+
+- **The addresses are trusted.** A wrong one reaches another device, or none, which stops the program. So the declarations of a dependency count as C does: it needs a line in `[trust] foreign` to declare a device or a chip (E0320, section 18).
 
 ### Units of measure
 
@@ -1266,7 +1310,7 @@ Memory is managed by reference counting, natively, with no garbage collector (`a
 
 ## 9. Capabilities
 
-`Root` has twelve fields, each a capability, and one method:
+`Root` has thirteen fields, each a capability or, for `chip`, holding them, and one method:
 
 | Field | Type | Granted |
 | --- | --- | --- |
@@ -1283,6 +1327,7 @@ Memory is managed by reference counting, natively, with no garbage collector (`a
 | `root.exec` | `Exec` | only with `--grant exec=PROGRAM` (repeatable), `--grant 'exec=PROGRAM ARGS\|ARGS...'` (that program with arguments starting with one of those, below) or `--grant exec=*` |
 | `root.foreign` | `Foreign` | only with `--grant foreign=LIB` (repeatable, or several at once: `foreign=z,sqlite3`) or `--grant foreign=*`: calls into C libraries |
 | `root.ui` | `Ui` | windows on the desktop, only with `--grant ui=window`, files its user picks in a dialog, only with `--grant ui=files`, and the clipboard, only with `--grant ui=clipboard`: the `ui` module (section 19), experimental |
+| `root.chip` | the program's `chip` | on a microcontroller, always: its devices (section 4, Devices); elsewhere E0169 |
 
 `root.args()` is the `List[Str]` of command-line arguments after `--`: `limen run app.lmn -- a b`.
 
@@ -2198,7 +2243,7 @@ test "adds small numbers" {
 ```
 
 - `test "name" { ... }` is a top-level item. Tests get no `root`, so by default they cannot do I/O; they can use groups and channels, and fakes through interfaces.
-- A test can ask the runner for capabilities, by declaring them like parameters: `fs: Fs` is a fresh, empty, writable temporary directory, removed when the test ends, `clock: Clock` is the real clock, and `rand: Rand` is seeded, so it gives the same numbers every run (others with `limen test --seed N`). `clock: virtual Clock` asks for a clock on virtual time instead, `fs: virtual Fs` for files in memory, and `net: virtual Net` and `listen: virtual Listen` for a network in memory; `faults: Faults` makes those in memory fail (all below). Each at most once; anything else is E0306.
+- A test can ask the runner for capabilities, by declaring them like parameters: `fs: Fs` is a fresh, empty, writable temporary directory, removed when the test ends, `clock: Clock` is the real clock, and `rand: Rand` is seeded, so it gives the same numbers every run (others with `limen test --seed N`). `clock: virtual Clock` asks for a clock on virtual time instead, `fs: virtual Fs` for files in memory, and `net: virtual Net` and `listen: virtual Listen` for a network in memory; `faults: Faults` makes those in memory fail (all below). `u: virtual Uart`, with a `device` the program declares, is one whose registers are in memory (section 4, Devices), and a test takes as many of those as it likes. The others at most once each; anything else is E0306.
 
 ```
 test "saves the config" (fs: Fs) {
@@ -2544,6 +2589,8 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0166 | a `bits` type that is not one: a base other than `UInt8` to `UInt64`, no fields, two that share a bit, one past the end, or one of a type that bits cannot be (section 4, Bits types) |
 | E0167 | a number written for a field of a `bits` type that has more bits than the field |
 | E0168 | an error set, `A \| B`, with a member that is not an error known by name, two types of one name, or more than 16 members (section 4) |
+| E0169 | something a microcontroller has not, in a program for one (section 17, Microcontrollers), or `root.chip` in a program for a computer |
+| E0170 | a `device` or `chip` that is not one: a register that overlaps another, is not at a multiple of its size or is of a type a register cannot hold; or a device used as a struct (section 4, Devices) |
 | E0201 | type mismatch |
 | E0202 | misuse of `?` |
 | E0203 | `if` without `else` produces a value |
@@ -2565,11 +2612,11 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0303 | bad `main` signature |
 | E0304 | no longer reported: functions can be stored in fields (section 4) |
 | E0305 | channel, `Atomic` or `Shared` stored in a field, or in a type argument of a struct or enum |
-| E0306 | a test parameter that is not `fs: Fs`, `fs: virtual Fs`, `clock: Clock`, `clock: virtual Clock`, `rand: Rand`, `net: virtual Net`, `listen: virtual Listen` or `faults: Faults`; the real clock beside a virtual network; `faults: Faults` with nothing in memory to break; or a bench that takes something `virtual` |
+| E0306 | a test parameter that is not `fs: Fs`, `fs: virtual Fs`, `clock: Clock`, `clock: virtual Clock`, `rand: Rand`, `net: virtual Net`, `listen: virtual Listen`, `faults: Faults` or a virtual device (section 4, Devices); the real clock beside a virtual network; `faults: Faults` with nothing in memory to break; or a bench that takes something `virtual` |
 | E0310 | misuse of a group handle |
 | E0311 | `return` or `?` leaving a group |
 | E0312 | the function given to a `Shared` value's `update` can wait (a channel, `select`, `group`, `sleep`, stdin, a socket, a program, or another `Shared`) |
-| E0320 | a dependency takes a capability limen.toml does not grant it (in its parameters, on a channel, or through its bounds' methods), or reaches a C library its caps do not name |
+| E0320 | a dependency takes a capability limen.toml does not grant it (in its parameters, on a channel, or through its bounds' methods), or reaches a C library its caps do not name; or one that is not trusted calls C, or declares a device or a chip |
 | E0321 | malformed limen.toml (a dependency's too), an embed root that is not a directory, a dependency's limen.toml that declares embed roots or names a directory outside its repository, or a name in `[caps]` or `[trust]` that no package has |
 | E0322 | a git dependency could not be fetched |
 | E0323 | limen.lock does not match: a malformed line, a dependency whose files changed, or a package the program does not list that comes from another repository |
@@ -2750,6 +2797,7 @@ upat       = "_" | IDENT | tuplepat ;
   The language is the same, with reference counting, panics that `catch` stops, and tasks: `group`, channels, `select`, timers and `Shared` run on one thread, one task at a time, and a task goes on until it waits. A program that starts none does not carry their code. What differs:
 
   - **Root.** `root.stdout`, `stderr`, `stdin`, `clock`, `rand` and `foreign` are there. A use of `root.net`, `fs`, `listen`, `exec`, `env`, `signals` or `ui` is E0169, at the use, since there is nothing on a board for it. No one starts the program with `--grant`, so the `foreign` line of `[grants]` in limen.toml is built in. SQLite and TLS are not there.
+  - **Devices.** `root.chip` has the devices of the `chip` the program declares, each a capability (section 4, Devices).
   - **The console.** On the Pico 2 it is the serial port on GPIO 0 (send, pin 1) and GPIO 1 (receive, pin 2), at 115200 baud, for stdout, stderr and stdin alike.
   - **The clock.** `sleep` and timers are exact to about a millisecond. A Pico 2 has no calendar: `now_ms()` counts from when it started, as if that had been 1970.
   - **Memory.** The heap is the RAM the program's variables leave, less 32 KB for the main stack and 2 KB for interrupts; each other task has a stack of 8 KB, taken from the heap when it first runs. Running out of heap ends the program with `panic: out of memory`, and a stack that is too deep ends it with `panic: stack overflow`: the processor checks every push.
@@ -2997,7 +3045,7 @@ roots = ["../assets"]
 - `[embed] roots` lists directories, relative to limen.toml, whose files the program's own files may `embed` besides those of its package (section 11). Each must exist and be a directory, links followed (E0321 otherwise). Like grants, they belong to the program: a dependency embeds only its own directory's files, and a dependency whose limen.toml has an `[embed]` table is E0321. Embedding reads files at compile time, not at run time, so a root grants the program nothing when it runs; it only decides what can be built into it.
 - A dependency is a directory holding `NAME.lmn`, plus any modules that file uses from the same directory. It cannot be named `std`, which is the standard library's prefix (E0321).
 - `caps` lists what the dependency may use: `net` (Net, Conn and UdpConn), `listen` (Listen, Listener, Conn, UdpListener and UdpPeer), `fs`, `stdout`, `stderr`, `stdin`, `clock`, `rand`, `env`, `exec`, `signals`, `ui`. The default is none. No dependency can take `Root`, and `caps` cannot give `foreign` (E0321); for a dependency named in `[trust] foreign`, `"foreign=LIB"` (`"foreign=z,sqlite3"`) limits the C libraries it may reach (section 9).
-- `[trust] foreign = ["name", ...]` names the dependencies, and the packages they bring, that may call C: declare foreign blocks and take `Foreign`. Calling C is full trust, since C code is outside every capability check, so it is a separate, explicit list rather than one more cap, and only the program's limen.toml can hold it. An untrusted dependency that calls C is E0320. limen.lock gets a line per trusted dependency that calls C, `foreign NAME LIB,LIB`, written on the first build; when an update makes the dependency declare a library the line does not have, the build stops (E0324) until you review it and delete the line.
+- `[trust] foreign = ["name", ...]` names the dependencies, and the packages they bring, that may call C: declare foreign blocks and take `Foreign`, and those that may declare a `device` or a `chip`, whose addresses nothing can check (section 4, Devices). Calling C is full trust, since C code is outside every capability check, so it is a separate, explicit list rather than one more cap, and only the program's limen.toml can hold it. An untrusted dependency that calls C is E0320. limen.lock gets a line per trusted dependency that calls C, `foreign NAME LIB,LIB`, written on the first build; when an update makes the dependency declare a library the line does not have, the build stops (E0324) until you review it and delete the line.
 - Limen has no ambient authority, so a function can only use a capability that reaches it as a parameter. The checker therefore knows everything a dependency can ever do from its signatures, and rejects the program (E0320) if a dependency's function takes a capability it was not granted, counting those held by the structs and enums it takes (the note names the field, `through Ctx.fs`). Granting is still only an upper bound: at run time the dependency gets exactly the capabilities you pass it, which can be narrowed with `only` and `under`.
 - A dependency is a local directory (`path`) or a git repository (`git`) at a `tag` or a `commit` (lowercase hex, at least 7 characters). The URL is `https://`, `http://`, `ssh://`, `git://`, `file://` or `user@host:path`. No registry holds the code: the URL is the name of the source, and the package index (below) only points at URLs.
 - A git dependency is fetched with the `git` command into a cache, one directory per commit: `$LIMEN_CACHE`, else `$XDG_CACHE_HOME/limen`, else `~/.cache/limen`. Fetching needs no grant because it happens in the compiler, before the program exists; `limen lsp` and `limen mcp` never fetch, and report a dependency that is not cached yet (E0322).
@@ -3066,6 +3114,7 @@ The standard library is checked like a dependency. `src/std/limen.toml` lists th
 | --- | --- |
 | `json`, `list`, `text`, `format`, `regex`, `errors`, `hex`, `base64`, `hash`, `csv`, `url`, `flags`, `compress`, `unicode`, `hpack`, `qpack`, `collections`, `toml`, `bigint`, `decimal`, `shape`, `prop`, `secret` | nothing: pure |
 | `arena` | nothing; trusted with the runtime's own helpers that open and close an arena, which change where values are kept and nothing a program can see |
+| `mmio` | a device's registers, and `foreign` to write an address to one; trusted with the runtime's own helpers that read and write registers |
 | `supervisor` | `clock`; trusted with the runtime's own helper that says where a caught panic happened |
 | `http` | `net` (Net, Conn) and `listen` (Listener, Conn); trusted with the runtime's own helper that writes a line to stderr, for a handler that panicked |
 | `time` | `clock` and `fs`, for `within` and `load_zone` alone |
@@ -4615,6 +4664,44 @@ login(config.user, config.password.reveal())
 - `==` works. For a `Str` or `Bytes` it takes the same time wherever the two differ (their lengths are not hidden), as `hash.equal` does. There is no order, so no `<` or `sort()`, and a secret cannot be a map key (E0201, E0113).
 - It guards against showing a secret by mistake, not against the program's own code or machine: a revealed value prints as any other, a debugger or a core dump shows the memory, which is not wiped, and the text a secret was read from is still a plain `Str`.
 - `url.Url` keeps its password in one, and a `kube.Client` its token.
+
+### mmio
+
+The registers of a microcontroller's devices (section 4, Devices). The fields of a `device` have these types: `Reg[T]` for `T`, `ReadReg[T]` for `read T`, `WriteReg[T]` for `write T` and `AddrReg` for `Addr`.
+
+| Item | Meaning |
+| --- | --- |
+| `r.read() -> T` | what the register holds; not on a `WriteReg` |
+| `r.write(v: T)` | writes the whole register; not on a `ReadReg` |
+| `r.update(f: fn(T) -> T)` | reads, and writes what `f` makes of it; only on a `Reg` |
+| `r.addr() -> Addr` | the register's address, to give to another device |
+| `Addr.offset(n: Int) -> Addr` | the address `n` bytes further |
+| `a.write(v: Addr, foreign: Foreign)` | on an `AddrReg`; panics when `foreign` does not allow `mmio` |
+| `a.read() -> UInt32` | on an `AddrReg`: the address it holds, as a number |
+| `fill(buf: Bytes, run: fn(Addr, Int)) -> Bytes` | has the hardware write into `buf` while `run` runs, and gives `buf` back |
+| `drain(buf: Bytes, run: fn(Addr, Int))` | has the hardware read `buf` while `run` runs |
+| `r.feed(values: List[T])` | on a virtual device: what the next reads give, one each; the last one stays |
+| `r.writes() -> List[T]` | on a virtual device: every value written, the first one first |
+
+`fill` and `drain` are for DMA, where a device copies memory by itself. `run` is told where the bytes are and how many there are; it starts the transfer and returns once it is over:
+
+```
+fn receive(ch: Channel, from: Uart, buf: Bytes, foreign: Foreign) -> Bytes {
+    mmio.fill(buf, |at, n| {
+        defer ch.control.write(Control.from_bits(0))
+        ch.read_addr.write(from.data.addr(), foreign)
+        ch.write_addr.write(at, foreign)
+        ch.count.write(n.to_uint32())
+        ch.control.write(started())
+        while ch.control.read().busy {}
+    })
+}
+```
+
+- `receive` is given the bytes and gives them back, and nothing else sees them in between: when another value has the same bytes, the hardware writes into a copy. A buffer that is not shared is not copied.
+- The bytes stay where they are until `run` ends, however it ends, so the hardware must be done by then: a driver stops the transfer in a `defer`, which also runs on a panic. The compiler cannot check that a driver does, nor that it wrote the right addresses. That is why the address registers take a `Foreign`: a program that never hands one out has no code that can do this.
+- Everything written to memory before the call is there when `run` starts, and what the hardware wrote is there when it has ended.
+- `feed` and `writes` on a real device panic.
 
 ### supervisor
 

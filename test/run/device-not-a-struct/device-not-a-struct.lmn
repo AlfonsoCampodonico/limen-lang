@@ -1,0 +1,34 @@
+use mmio
+
+device U {
+    a: UInt32 at 0,
+    b: read UInt32 at 4,
+    c: write UInt32 at 8,
+}
+
+fn f(u: U, m: Mmio) {
+    let v = U { a: u.a, b: u.b, c: u.c }
+    let w = { u with a: u.a }
+    match u {
+        U { a, .. } => {},
+    }
+    let U { b, .. } = u
+    let mut x = u
+    x.a = u.a
+    u.b.write(3)
+    let _ = u.c.read()
+    let r = mmio.Reg { at: 5 }
+    let _ = u == u
+    let _ = "{u}"
+    u.a.write(5000000000)
+    u.a.write(true)
+    let _ = u.zz
+}
+
+fn g() -> U { U.default() }
+
+fn main(root: Root) {
+    let _ = root.chip
+}
+
+test "x" (s: virtual Str, u: U) {}

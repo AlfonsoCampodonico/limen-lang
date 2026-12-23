@@ -881,12 +881,12 @@ of it breaks code, so it can land in a 1.x.
   yaml and toml codecs (a `Simd` as an array of its lanes).
 - Microcontrollers. Programs build for the Raspberry Pi Pico 2 with
   `limen build --target rp2350`, and for QEMU's Cortex-M33, with the whole
-  language, tasks included (SPEC 17). Next, how a program reaches the
-  chip's devices: each one is a capability, `root.chip.uart0`, with typed
-  registers (`bits`) and no addresses or pointers; a register that takes
-  an address needs `Foreign`; a DMA transfer takes the `Bytes` it fills
-  and gives it back; functions written in assembly go in a `foreign`
-  block; and `limen gen` writes a chip's devices from its SVD file. Then
+  language, tasks included (SPEC 17). A chip's devices are capabilities,
+  `root.chip.uart0`, with typed registers (`bits`) and no addresses or
+  pointers; a register that takes an address needs `Foreign`; and a DMA
+  transfer takes the `Bytes` it fills and gives it back (SPEC 4, Devices).
+  Next, functions written in assembly, in a `foreign` block, and `limen
+  gen` writing a chip's devices from its SVD file. Then
   boards described in limen.toml, code that runs in an interrupt, and the
   RP2040 and RISC-V chips.
 - Maybe: a data-oriented compiler, as Zig's is: the program held in

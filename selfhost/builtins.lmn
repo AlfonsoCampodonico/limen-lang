@@ -368,11 +368,11 @@ pub fn root_fields() -> List[(Str, types.Ty)] {
 }
 
 pub fn type_names() -> List[Str] {
-    ["Int", "Float", "Float32", "Bool", "Str", "Bytes", "List", "Array", "Simd", "Chan", "Atomic", "Shared", "Root", "Net", "Fs", "Stdout", "Stderr", "Clock", "Listen", "Listener", "Conn", "Rand", "Stdin", "Env", "Exec", "Foreign", "Revoker", "Signals", "UdpConn", "UdpListener", "UdpPeer", "Ui", "Faults", "Map"]
+    ["Int", "Float", "Float32", "Bool", "Str", "Bytes", "List", "Array", "Simd", "Chan", "Atomic", "Shared", "Root", "Net", "Fs", "Stdout", "Stderr", "Clock", "Listen", "Listener", "Conn", "Rand", "Stdin", "Env", "Exec", "Foreign", "Revoker", "Signals", "UdpConn", "UdpListener", "UdpPeer", "Ui", "Faults", "Mmio", "Map"]
 }
 
 pub fn cap_names() -> List[Str] {
-    ["Root", "Net", "Fs", "Stdout", "Stderr", "Clock", "Listen", "Listener", "Conn", "Rand", "Stdin", "Env", "Exec", "Foreign", "Revoker", "Signals", "UdpConn", "UdpListener", "UdpPeer", "Ui", "Faults"]
+    ["Root", "Net", "Fs", "Stdout", "Stderr", "Clock", "Listen", "Listener", "Conn", "Rand", "Stdin", "Env", "Exec", "Foreign", "Revoker", "Signals", "UdpConn", "UdpListener", "UdpPeer", "Ui", "Faults", "Mmio"]
 }
 
 // Built-in bounds with no methods: `Ordered` (the type has `<`) and `Key`

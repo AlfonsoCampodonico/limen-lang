@@ -177,6 +177,20 @@ let bits = at
   check("at", scopeOf(bt, "at", 1) === "keyword.other.at.limen", scopeOf(bt, "at", 1));
   check("bits as a name", !bt.lines[4].some(([, s]) => s.includes("storage.type.bits")), JSON.stringify(bt.lines[4]));
   check("bits ends at top level", bt.stack.depth === 1, `depth ${bt.stack.depth}`);
+
+  // a device and a chip; `device`, `chip`, `read` and `step` are names elsewhere
+  const dv = tokenize(grammar, `pub device Uart {
+    state: read State at 0x18,
+    ports: Array[UInt32, 2] at 0x20 step 0x04,
+}
+let device = chip
+`);
+  check("device", scopeOf(dv, "device") === "storage.type.device.limen", scopeOf(dv, "device"));
+  check("device's name", scopeOf(dv, "Uart") === "entity.name.type.limen", scopeOf(dv, "Uart"));
+  check("read", scopeOf(dv, "read") === "storage.modifier.access.limen", scopeOf(dv, "read"));
+  check("step", scopeOf(dv, "step") === "keyword.other.at.limen", scopeOf(dv, "step"));
+  check("device as a name", !dv.lines[4].some(([, s]) => s.includes("storage.type.device")), JSON.stringify(dv.lines[4]));
+  check("device ends at top level", dv.stack.depth === 1, `depth ${dv.stack.depth}`);
   // a string inside an interpolation is a string; `-` before it was arithmetic
   check("string in interpolation", scopeOf(t, "-", 1) === "string.quoted.double.limen", scopeOf(t, "-", 1));
   // nested braces inside an interpolation close at the right place: the text after is a string again

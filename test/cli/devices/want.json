@@ -1,0 +1,154 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "a test takes virtual devices",
+      "run": [
+        "limen",
+        "test",
+        "uart.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "3 tests"
+      ]
+    },
+    {
+      "name": "a computer has no chip",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "uart.lmn"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "nor a program run on one",
+      "run": [
+        "limen",
+        "run",
+        "uart.lmn"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "error[E0169]"
+      ]
+    },
+    {
+      "name": "a device is authority",
+      "run": [
+        "limen",
+        "caps",
+        "dma/dma.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "copy  Foreign, Mmio (via Dma.raw_errors.at)"
+      ]
+    },
+    {
+      "write": {
+        "dep/limen.toml": "[package]\nname = \"dep\"\n\n[dependencies]\nuartlib = { path = \"uartlib\" }\n"
+      }
+    },
+    {
+      "name": "a package's addresses are trusted code",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "dep/main.lmn"
+      ],
+      "codes": [
+        "E0320",
+        "E0320"
+      ],
+      "diags_say": [
+        "[trust]"
+      ]
+    },
+    {
+      "write": {
+        "dep/limen.toml": "[package]\nname = \"dep\"\n\n[dependencies]\nuartlib = { path = \"uartlib\" }\n\n[trust]\nforeign = [\"uartlib\"]\n"
+      }
+    },
+    {
+      "name": "with the trust, its devices are a capability like others",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "dep/main.lmn"
+      ],
+      "codes": [
+        "E0320"
+      ]
+    },
+    {
+      "write": {
+        "dep/limen.toml": "[package]\nname = \"dep\"\n\n[dependencies]\nuartlib = { path = \"uartlib\", caps = [\"mmio\"] }\n\n[trust]\nforeign = [\"uartlib\"]\n"
+      }
+    },
+    {
+      "name": "a driver from a package",
+      "run": [
+        "limen",
+        "test",
+        "dep/main.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "1 test"
+      ]
+    },
+    {
+      "name": "a program that writes to a UART",
+      "run": [
+        "limen",
+        "build",
+        "--target",
+        "qemu-m33",
+        "uart.lmn"
+      ],
+      "when": "command -v zig && command -v qemu-system-arm",
+      "exit": 0
+    },
+    {
+      "name": "writes to it",
+      "run": [
+        "sh",
+        "-c",
+        "qemu-system-arm -M mps2-an505 -nographic -monitor none -serial none -serial file:uart.txt -semihosting-config enable=on,target=native,arg=app -kernel uart.elf && cat uart.txt"
+      ],
+      "when": "command -v zig && command -v qemu-system-arm",
+      "exit": 0,
+      "stdout": "controls 1 true\ndirect to the registers\n"
+    },
+    {
+      "name": "a program that starts DMA transfers",
+      "run": [
+        "limen",
+        "build",
+        "--target",
+        "qemu-m33",
+        "dma/dma.lmn",
+        "-o",
+        "copy"
+      ],
+      "when": "command -v zig && command -v qemu-system-arm",
+      "exit": 0
+    },
+    {
+      "name": "gets its bytes back",
+      "run": [
+        "sh",
+        "-c",
+        "qemu-system-arm -M mps2-an505 -nographic -monitor none -serial none -serial file:none.txt -semihosting-config enable=on,target=native,arg=app -kernel copy.elf"
+      ],
+      "when": "command -v zig && command -v qemu-system-arm",
+      "exit": 0,
+      "stdout": "[written by the hardware] errors 0\nwhat it was given: [0, 0, 0]\n[againen by the hardware] [written by the hardware]\n"
+    }
+  ]
+}

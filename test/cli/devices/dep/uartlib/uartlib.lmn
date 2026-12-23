@@ -1,0 +1,7 @@
+pub device Uart {
+    data: UInt32 at 0x00,
+}
+
+pub fn put(u: Uart, b: UInt8) {
+    u.data.write(b.to_uint32())
+}

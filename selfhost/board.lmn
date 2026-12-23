@@ -214,3 +214,21 @@ pub fn refused(self: Board, items: List[ast.Item], c: typecheck.Checked) -> List
     }
     out
 }
+
+// Each use of `root.chip` in a program that is built for a computer, as an
+// error: the devices are at addresses only the chip has.
+pub fn chipless(items: List[ast.Item], c: typecheck.Checked) -> List[diag.Diag] {
+    let mut out: List[diag.Diag] = []
+    for i in items {
+        for e in walk.item(i) {
+            match e.desc {
+                EField(r, "chip", at) => match c.state.types.get(r.id) {
+                    Some(t) if c.state.subst.repr(t) == TCap("Root") => out.push(diag.error("E0169", at, "a program has `root.chip` only on its chip").note("build it for one, as in `limen build --target rp2350`; a test can take a `virtual` device")),
+                    _ => {},
+                },
+                _ => {},
+            }
+        }
+    }
+    out
+}
