@@ -2,6 +2,7 @@
    UI_SCRIPT holds steps, "MS OP;...", MS from the start of the program, or
    later when the window is behind. KIND is a widget's letter in the backend
    and N counts those of a kind:
+     cdN X Y click in a drawing, in points of its place in the window
      cKINDN press    tKINDN TEXT type    xKINDN TEXT type and Enter at once
      kKINDN tick    oKINDN I choose    wKINDN I pick a row
      m I choose line I of the menus    b I press button I of the toolbar
@@ -63,7 +64,12 @@ static gboolean act(gpointer data) {
     if (!(u = nth(c[1], c[2] - '0'))) { fprintf(stderr, "ui drive: no widget for %s\n", c); return G_SOURCE_REMOVE; }
   }
   switch (c[0]) {
-    case 'c': g_signal_emit_by_name(u->inner, "clicked"); break;
+    case 'c':
+      if (c[1] == 'd') {
+        const char *y = strchr(text, ' ');
+        g_signal_emit_by_name(g_object_get_data(G_OBJECT(u->inner), "limen-spot"), "pressed", 1, g_ascii_strtod(text, NULL), y ? g_ascii_strtod(y, NULL) : 0.0);
+      } else g_signal_emit_by_name(u->inner, "clicked");
+      break;
     case 'x': case 't': {
       int at = gtk_editable_get_position(GTK_EDITABLE(u->inner));
       gtk_editable_insert_text(GTK_EDITABLE(u->inner), text, -1, &at);

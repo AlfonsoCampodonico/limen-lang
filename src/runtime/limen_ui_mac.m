@@ -16,6 +16,7 @@ typedef struct { void (*help)(const char *name); void (*files)(void); void (*con
 extern const WUiHooks *w_ui_hooks;
 #include "limen_ui_files.h"
 #include "limen_ui_clip.h"
+#include "limen_ui_draw.h"
 typedef void (*UiEvent)(int64_t id, int64_t seq, int64_t value, const char *text);
 
 static pthread_mutex_t ui_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -40,7 +41,9 @@ static uint64_t ui_acked, ui_nth;   // when, and which window this is
 @property NSMutableArray<LimenUi *> *kids;
 @property (weak) LimenUi *box;
 @property NSMutableArray<NSLayoutConstraint *> *place;
+- (void)did:(int64_t)value text:(const char *)text;
 @end
+static NSString *ui_string(const char *p, size_t len);
 static NSMutableDictionary<NSNumber *, LimenUi *> *ui_all;
 
 // The first of an icon's two names is Apple's.
@@ -150,10 +153,98 @@ static LimenWindow *ui_target;
 - (NSSize)intrinsicContentSize { return self.image ? super.intrinsicContentSize : NSMakeSize(NSViewNoIntrinsicMetric, NSViewNoIntrinsicMetric); }
 @end
 
+// A drawing: as large as it says, or smaller where there is less room, and
+// larger when it grows.
+@interface LimenSketch : NSView
+@property UiSketch *sketch;
+@property BOOL grows, hears, off;
+@property (weak) LimenUi *of;
+@end
+@implementation LimenSketch
+- (BOOL)isFlipped { return YES; }
+- (BOOL)isAccessibilityElement { return YES; }
+- (NSSize)intrinsicContentSize { return self.sketch ? NSMakeSize(self.sketch->width, self.sketch->height) : NSMakeSize(NSViewNoIntrinsicMetric, NSViewNoIntrinsicMetric); }
+- (void)dealloc { ui_sketch_free(_sketch); }
+static NSColor *sketch_color(const UiMark *m) {
+  NSColor *c;
+  switch (m->color) {
+    case UI_PLAIN: c = NSColor.labelColor; break;
+    case UI_FAINT: c = NSColor.secondaryLabelColor; break;
+    case UI_ACCENT: c = NSColor.controlAccentColor; break;
+    case UI_RED: c = NSColor.systemRedColor; break;
+    case UI_ORANGE: c = NSColor.systemOrangeColor; break;
+    case UI_YELLOW: c = NSColor.systemYellowColor; break;
+    case UI_GREEN: c = NSColor.systemGreenColor; break;
+    case UI_BLUE: c = NSColor.systemBlueColor; break;
+    case UI_PURPLE: c = NSColor.systemPurpleColor; break;
+    case UI_GREY: c = NSColor.systemGrayColor; break;
+    default: c = [NSColor colorWithSRGBRed:(m->color >> 16 & 255) / 255.0 green:(m->color >> 8 & 255) / 255.0 blue:(m->color & 255) / 255.0 alpha:1];
+  }
+  if (m->much >= 1) return c;
+  // of what the colour is now, which may be seen through itself
+  c = [c colorUsingColorSpace:NSColorSpace.sRGBColorSpace] ?: c;
+  return [c colorWithAlphaComponent:c.alphaComponent * MAX(m->much, 0)];
+}
+- (void)drawRect:(NSRect)dirty {
+  UiSketch *k = self.sketch;
+  double x = 0, y = 0, by = k ? ui_sketch_fit(k, NSWidth(self.bounds), NSHeight(self.bounds), self.grows, &x, &y) : 0;
+  if (by <= 0) return;
+  [NSGraphicsContext saveGraphicsState];
+  NSRectClip(NSMakeRect(x, y, k->width * by, k->height * by));
+  NSAffineTransform *t = [NSAffineTransform transform];
+  [t translateXBy:x yBy:y];
+  [t scaleBy:by];
+  [t concat];
+  for (int i = 0; i < k->n; i++) {
+    const UiMark *m = &k->marks[i];
+    NSColor *c = sketch_color(m);
+    [c set];
+    NSBezierPath *p = [NSBezierPath bezierPath];
+    p.lineCapStyle = NSLineCapStyleRound;
+    p.lineJoinStyle = NSLineJoinStyleRound;
+    p.lineWidth = m->size;
+    double r = MAX(m->w, 0);
+    switch (m->kind) {
+      case 's': case 'f':
+        if (!m->n) break;
+        [p moveToPoint:NSMakePoint(m->at[0], m->at[1])];
+        for (int j = 1; j < m->n; j++) [p lineToPoint:NSMakePoint(m->at[j * 2], m->at[j * 2 + 1])];
+        if (m->kind == 'f') [p fill]; else if (m->size > 0) [p stroke];
+        break;
+      case 'b':
+        [p appendBezierPathWithRect:NSStandardizeRect(NSMakeRect(m->x, m->y, m->w, m->h))];
+        [p fill];
+        break;
+      case 'd': case 'o':
+        [p appendBezierPathWithOvalInRect:NSMakeRect(m->x - r, m->y - r, r * 2, r * 2)];
+        if (m->kind == 'd') [p fill]; else if (m->size > 0) [p stroke];
+        break;
+      case 'w': {
+        if (m->w <= 0) break;
+        NSAttributedString *s = [[NSAttributedString alloc] initWithString:ui_string(m->text, strlen(m->text))
+                                                                attributes:@{ NSFontAttributeName: [NSFont systemFontOfSize:m->w], NSForegroundColorAttributeName: c }];
+        NSSize z = s.size;
+        [s drawAtPoint:NSMakePoint(m->x - z.width * m->side / 2, m->y - z.height / 2)];
+        break;
+      }
+    }
+  }
+  [NSGraphicsContext restoreGraphicsState];
+}
+- (void)mouseDown:(NSEvent *)e {
+  NSPoint p = [self convertPoint:e.locationInWindow fromView:nil];
+  [self hit:p];
+}
+- (void)hit:(NSPoint)p {
+  char at[64];
+  if (self.hears && !self.off && self.sketch && ui_sketch_hit(self.sketch, NSWidth(self.bounds), NSHeight(self.bounds), self.grows, p.x, p.y, at, sizeof at)) [self.of did:0 text:at];
+}
+@end
+
 @implementation LimenUi
 - (void)did:(int64_t)value text:(const char *)text {
   if (ui_applying) return;
-  if (self.kind != 'b' && self.kind != 'a') self.seq++;   // a click changes nothing
+  if (!strchr("bad", self.kind)) self.seq++;   // a click changes nothing
   ui_event(self.ident, self.seq, value, text);
 }
 - (void)act:(id)sender {
@@ -332,6 +423,15 @@ static void ui_new(int ident, char kind) {
       x = v;
       break;
     }
+    case 'd': {
+      LimenSketch *v = [[LimenSketch alloc] init];
+      v.of = u;
+      v.accessibilityRole = NSAccessibilityImageRole;
+      [v setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow - 10 forOrientation:NSLayoutConstraintOrientationHorizontal];
+      [v setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow - 10 forOrientation:NSLayoutConstraintOrientationVertical];
+      x = v;
+      break;
+    }
     case 'p': {
       NSProgressIndicator *p = [[NSProgressIndicator alloc] init];
       p.indeterminate = NO;
@@ -364,7 +464,7 @@ static void ui_new(int ident, char kind) {
   u.outer = x;
   if (!u.inner) u.inner = x;
   // only a widget that says so takes the space left
-  BOOL small = strchr("abkoi", kind) != NULL, line = small || strchr("lhfp", kind);
+  BOOL small = strchr("abkoid", kind) != NULL, line = small || strchr("lhfp", kind);
   if (line) [x setContentHuggingPriority:NSLayoutPriorityRequired - 1 forOrientation:NSLayoutConstraintOrientationVertical];
   if (strchr("lhk", kind)) [x setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
   ui_all[@(ident)] = u;
@@ -373,8 +473,14 @@ static void ui_new(int ident, char kind) {
 // that grows is only as tall as that at most, or, growing downwards, as tall
 // as its place, and the picture is in the middle.
 static void ui_shape(LimenUi *u) {
-  NSImageView *v = (NSImageView *)u.inner;
-  NSSize z = v.image ? v.image.size : NSZeroSize;
+  NSView *v = u.inner;
+  NSSize z = NSZeroSize;
+  if (u.kind == 'd') {
+    LimenSketch *k = (LimenSketch *)v;
+    k.grows = u.grow;
+    if (k.sketch) z = NSMakeSize(k.sketch->width, k.sketch->height);
+    k.needsDisplay = YES;
+  } else if (((NSImageView *)v).image) z = ((NSImageView *)v).image.size;
   BOOL down = u.grow && u.box && u.box.kind != 'r';
   u.whole.active = NO;
   u.whole = nil;
@@ -405,6 +511,16 @@ static void ui_picture(LimenUi *u, const char *data, size_t len) {
     [l.leadingAnchor constraintEqualToAnchor:v.leadingAnchor],
     [l.trailingAnchor constraintEqualToAnchor:v.trailingAnchor]]];
 }
+static void ui_draw(LimenUi *u, const char *data, size_t len) {
+  LimenSketch *v = (LimenSketch *)u.inner;
+  double w = v.sketch ? v.sketch->width : 0, h = v.sketch ? v.sketch->height : 0;
+  ui_sketch_free(v.sketch);
+  v.sketch = ui_sketch(data, len);
+  v.needsDisplay = YES;
+  if (v.sketch->width == w && v.sketch->height == h) return;
+  [v invalidateIntrinsicContentSize];
+  ui_shape(u);
+}
 static LimenUi *ui_get(NSString *ident) { return ui_all[@(ident.intValue)]; }
 
 // Where a container's children stand, said again after each change of them:
@@ -428,11 +544,11 @@ static void ui_arrange(LimenUi *box) {
   LimenUi *grown = nil;
   for (LimenUi *k in box.kids) {
     NSView *v = k.outer;
-    BOOL small = strchr("abkoi", k.kind) != NULL, line = small || strchr("lhfp", k.kind);
+    BOOL small = strchr("abkoid", k.kind) != NULL, line = small || strchr("lhfp", k.kind);
     // one that grows does not hold on to its own size
-    BOOL fills = k.grow && (row || k.kind == 'i');
+    BOOL picture = k.kind == 'i' || k.kind == 'd', fills = k.grow && (row || picture);
     if (small) [v setContentHuggingPriority:fills ? 1 : NSLayoutPriorityRequired - 1 forOrientation:NSLayoutConstraintOrientationHorizontal];
-    if (k.kind == 'i') ui_shape(k);
+    if (picture) ui_shape(k);
     // nor does a Scroll that grows downwards ask for the height of what it holds
     if (k.kind == 's') k.whole.active = row || !k.grow;
     if (row) {
@@ -500,6 +616,7 @@ static void ui_text(LimenUi *u, NSString *s, BOOL more) {
       break;
     }
     case 'h': case 'l': ((NSTextField *)u.inner).stringValue = s; break;
+    case 'd': u.inner.accessibilityLabel = s; break;
     case 'i':
       u.inner.accessibilityLabel = s;
       for (NSView *k in u.inner.subviews) if ([k isKindOfClass:NSTextField.class]) ((NSTextField *)k).stringValue = s;
@@ -509,6 +626,7 @@ static void ui_text(LimenUi *u, NSString *s, BOOL more) {
 static void ui_value(LimenUi *u, NSInteger v) {
   switch (u.kind) {
     case 'b': ((NSButton *)u.inner).keyEquivalent = v ? @"\r" : @""; break;   // Enter presses it
+    case 'd': ((LimenSketch *)u.inner).hears = v != 0; break;
     case 'k': ((NSButton *)u.inner).state = v ? NSControlStateValueOn : NSControlStateValueOff; break;
     case 'o': [(NSPopUpButton *)u.inner selectItemAtIndex:v < (NSInteger)u.rows.count ? v : -1]; break;
     case 'p': ((NSProgressIndicator *)u.inner).doubleValue = (double)v; break;
@@ -544,6 +662,7 @@ static void ui_usable(LimenUi *u) {
   BOOL yes = YES;
   for (LimenUi *b = u; b; b = b.box) yes = yes && !b.off;
   if ([u.inner isKindOfClass:NSControl.class]) ((NSControl *)u.inner).enabled = yes;
+  if (u.kind == 'd') { ((LimenSketch *)u.inner).off = !yes; u.inner.alphaValue = yes ? 1 : 0.5; }
   for (LimenUi *k in u.kids) ui_usable(k);
 }
 // ---------- the program's menus ----------
@@ -793,7 +912,7 @@ static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
     case 'T': if (u.kind != 'f' || f[2].longLongValue >= u.seq) ui_text(u, f[3], NO); break;
     case 'V': if (f[2].longLongValue >= u.seq) ui_value(u, f[3].integerValue); break;
     case 'A': ui_text(u, f[2], YES); break;
-    case 'P': ui_picture(u, raw, len); break;
+    case 'P': if (u.kind == 'd') ui_draw(u, raw, len); else ui_picture(u, raw, len); break;
     case 'H':
       if (u.kind == 'a') { ((NSButton *)u.inner).image = ui_icon(f[2], nil); break; }
       ((NSTextField *)u.inner).placeholderString = f[2]; break;
