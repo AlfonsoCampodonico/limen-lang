@@ -62,6 +62,18 @@
       ]
     },
     {
+      "name": "ui-offers",
+      "run": [
+        "limen",
+        "test",
+        "offers.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "1 test, 0 failed"
+      ]
+    },
+    {
       "name": "ui-naming",
       "run": [
         "limen",

@@ -109,6 +109,10 @@ static void act(const char *c) {
     fprintf(stderr, "ui drive: no button %s beside a selection\n", c + 1);
     return;
   }
+  if (c[0] == 'a') {
+    if (!ui_offer_key((NSTextView *)nth('e', 0).inner, @(c + 2))) fprintf(stderr, "ui drive: nothing is offered\n");
+    return;
+  }
   if (c[0] == 'b') {
     for (NSToolbarItem *it in ui_window.toolbar.items)
       if ([it isKindOfClass:NSToolbarItemGroup.class]) {
@@ -243,6 +247,23 @@ static void pick(void) {
     return;
   }
 }
+// With UI_BEHIND the windows open behind the others and never take the keys, for
+// a Mac that someone is working on; the program is told that it has them.
+static void stead(Class k, SEL s, id block) {
+  Method m = class_getInstanceMethod(k, s);
+  if (!class_addMethod(k, s, imp_implementationWithBlock(block), method_getTypeEncoding(m))) method_setImplementation(m, imp_implementationWithBlock(block));
+}
+static void behind(void) {
+  Method m = class_getInstanceMethod(NSApplication.class, @selector(setActivationPolicy:));
+  BOOL (*as)(id, SEL, NSInteger) = (BOOL (*)(id, SEL, NSInteger))method_getImplementation(m);
+  stead(NSApplication.class, @selector(setActivationPolicy:), ^BOOL(NSApplication *a, NSInteger p) { return as(a, @selector(setActivationPolicy:), NSApplicationActivationPolicyAccessory); });
+  stead(NSApplication.class, @selector(activateIgnoringOtherApps:), ^(NSApplication *a, BOOL over) {});
+  stead(NSApplication.class, @selector(activate), ^(NSApplication *a) {});
+  stead(NSApplication.class, @selector(keyWindow), ^NSWindow *(NSApplication *a) { return ui_window; });
+  stead(NSWindow.class, @selector(canBecomeKeyWindow), ^BOOL(NSWindow *w) { return NO; });
+  stead(NSWindow.class, @selector(canBecomeMainWindow), ^BOOL(NSWindow *w) { return NO; });
+  stead(NSWindow.class, @selector(makeKeyAndOrderFront:), ^(NSWindow *w, id from) { [w orderBack:from]; });
+}
 __attribute__((constructor)) static void drive(int argc, char **argv) {
   if (argc > 0 && strcmp(argv[0], UI_FILES_NAME) == 0) {
     picks = strdup(getenv("UI_PICK") ?: "");
@@ -251,6 +272,7 @@ __attribute__((constructor)) static void drive(int argc, char **argv) {
     dispatch_async(dispatch_get_main_queue(), ^{ pick(); });
     return;
   }
+  if (getenv("UI_BEHIND")) behind();
   char *s = getenv("UI_SCRIPT"), *shot_name = getenv("UI_SHOT"), f[4096];
   for (int i = 0; i < 8 && shot_name; i++) {
     snprintf(f, sizeof f, "%s-%d.png", shot_name, i);

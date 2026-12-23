@@ -108,7 +108,7 @@ static gboolean ui_failed, ui_applying;
 /* a window: the bar, when there are menus, is over the middle in the page;
    there the sidebar, when there is one, is beside the content in its hold;
    and the window holds the menus' lines */
-typedef struct { int id; GtkWidget *window, *head, *page, *bar, *middle, *side, *search, *hold, *namer; GtkEventController *keys; GActionGroup *acts; char **marks; int marks_n; } Win;
+typedef struct { int id; GtkWidget *window, *head, *page, *bar, *middle, *side, *search, *hold, *namer; GtkEventController *keys; GActionGroup *acts; char **marks, **offers; int marks_n, offers_n, offer; } Win;
 static GtkWidget *ui_window;   /* the first, number 0 */
 static GHashTable *ui_all, *ui_wins;
 static GMainLoop *ui_loop;
@@ -833,10 +833,12 @@ static void limen_canvas_class_init(LimenCanvasClass *k) {
 /* What it holds and what is selected, in bytes, once for the several signals
    that one change gives. */
 static void on_selected(Ui *u);
+static void on_offers(Ui *u);
+static gboolean on_offer_key(GtkEventControllerKey *c, guint key, guint code, GdkModifierType with, gpointer d);
 /* once the text is laid out and where it scrolls to: u may be gone by then */
 static gboolean on_settled(gpointer id) {
   Ui *u = g_hash_table_lookup(ui_all, id);
-  if (u && u->kind == 'e') on_selected(u);
+  if (u && u->kind == 'e') { on_selected(u); on_offers(u); }
   return G_SOURCE_REMOVE;
 }
 static void write_settles(Ui *u) {
@@ -1259,6 +1261,10 @@ static void ui_new(int id, char kind) {
     case 'e': {
       u->inner = g_object_new(limen_text_get_type(), NULL);
       ((LimenText *)u->inner)->of = u;
+      GtkEventController *keys = gtk_event_controller_key_new();
+      gtk_event_controller_set_propagation_phase(keys, GTK_PHASE_CAPTURE);
+      g_signal_connect(keys, "key-pressed", G_CALLBACK(on_offer_key), u);
+      gtk_widget_add_controller(u->inner, keys);
       GtkTextView *t = GTK_TEXT_VIEW(u->inner);
       gtk_text_view_set_monospace(t, TRUE);
       gtk_text_view_set_wrap_mode(t, GTK_WRAP_WORD_CHAR);
@@ -1756,6 +1762,114 @@ static void ui_marks(Win *w, char **f, int n) {
     write_settles(u);
   }
 }
+/* What is offered at the caret of an editor: a list in the text, under the
+   caret's line, or over it where there is no room. The text keeps the keys,
+   and gives those that move in the list and choose. */
+static void on_offered(GtkGestureClick *g, int n, double x, double y, gpointer u);
+static void on_offers(Ui *u) {
+  Win *w = ui_win_of(u->outer);
+  GtkTextView *t = GTK_TEXT_VIEW(u->inner);
+  GtkWidget *list = g_object_get_data(G_OBJECT(t), "limen-offers");
+  gboolean on = w && w->offers_n;
+  if (!list) {
+    if (!on) return;
+    list = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    static GtkCssProvider *css;
+    if (!css) {
+      css = gtk_css_provider_new();
+      gtk_css_provider_load_from_data(css, ".limen-offers { background: @theme_bg_color; border: 1px solid alpha(@theme_fg_color, 0.18); border-radius: 9px; padding: 4px; box-shadow: 0 3px 10px alpha(black, 0.18); }"
+        ".limen-offers > box { min-height: 28px; padding: 0 8px; border-radius: 6px; } .limen-offers > box.limen-on { background: alpha(@theme_fg_color, 0.1); }", -1);
+      gtk_style_context_add_provider_for_display(gdk_display_get_default(), GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    }
+    gtk_widget_add_css_class(list, "limen-offers");
+    gtk_widget_set_cursor_from_name(list, "default");
+    gtk_widget_set_size_request(list, 260, -1);
+    gtk_text_view_add_overlay(t, list, 0, 0);
+    g_object_set_data(G_OBJECT(t), "limen-offers", list);
+    GtkGesture *g = gtk_gesture_click_new();
+    gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(g), GTK_PHASE_CAPTURE);
+    g_signal_connect(g, "pressed", G_CALLBACK(on_offered), u);
+    gtk_widget_add_controller(list, GTK_EVENT_CONTROLLER(g));
+  }
+  gtk_widget_set_visible(list, on);
+  if (!on) return;
+  if (g_object_get_data(G_OBJECT(list), "limen-as") != w->offers) {
+    for (GtkWidget *k; (k = gtk_widget_get_first_child(list));) gtk_box_remove(GTK_BOX(list), k);
+    for (int i = 0; i < w->offers_n; i++) {
+      GtkWidget *b = place_new();
+      place_set(b, w->offers[i * 3], w->offers[i * 3 + 1], w->offers[i * 3 + 2]);
+      gtk_widget_set_valign(b, GTK_ALIGN_FILL);
+      gtk_box_append(GTK_BOX(list), b);
+    }
+    g_object_set_data(G_OBJECT(list), "limen-as", w->offers);
+  }
+  int i = 0;
+  for (GtkWidget *k = gtk_widget_get_first_child(list); k; k = gtk_widget_get_next_sibling(k), i++)
+    if (i == w->offer) gtk_widget_add_css_class(k, "limen-on"); else gtk_widget_remove_css_class(k, "limen-on");
+  GtkTextBuffer *b = gtk_text_view_get_buffer(t);
+  GtkTextIter at;
+  GdkRectangle r, seen;
+  gtk_text_buffer_get_iter_at_mark(b, &at, gtk_text_buffer_get_insert(b));
+  gtk_text_view_get_iter_location(t, &at, &r);
+  gtk_text_view_get_visible_rect(t, &seen);
+  int wide, high, room = gtk_widget_get_width(u->inner) - gtk_text_view_get_left_margin(t) - 8;
+  gtk_widget_measure(list, GTK_ORIENTATION_HORIZONTAL, -1, NULL, &wide, NULL, NULL);
+  gtk_widget_measure(list, GTK_ORIENTATION_VERTICAL, -1, NULL, &high, NULL, NULL);
+  int y = r.y + r.height + 6;
+  if (y + high > seen.y + seen.height && r.y - high - 6 >= seen.y) y = r.y - high - 6;
+  gtk_text_view_move_overlay(t, list, MIN(r.x, MAX(room - wide, 0)), y);
+}
+static void ui_offers(Win *w, char **f, int n) {
+  g_strfreev(w->offers);
+  w->offers = g_new0(char *, n * 3 + 1);
+  for (int i = 0; i < n * 3; i++) w->offers[i] = g_strdup(f[i]);
+  w->offers_n = n;
+  w->offer = 0;
+  GHashTableIter it;
+  gpointer v;
+  g_hash_table_iter_init(&it, ui_all);
+  while (g_hash_table_iter_next(&it, NULL, &v)) {
+    Ui *u = v;
+    if (u->kind != 'e' || ui_win_of(u->outer) != w) continue;
+    GtkWidget *list = g_object_get_data(G_OBJECT(u->inner), "limen-offers");
+    if (list) g_object_set_data(G_OBJECT(list), "limen-as", NULL);
+    if (list && !n) gtk_widget_set_visible(list, FALSE);
+    write_settles(u);
+  }
+}
+/* `i` is chosen, or none with -1: the list goes, and the program is told. */
+static void ui_offer(Win *w, int i) {
+  char *title = g_strdup(i >= 0 ? w->offers[i * 3 + 1] : "");
+  ui_offers(w, NULL, 0);
+  ui_event(-11, w->id, i, title);
+  g_free(title);
+}
+static void on_offered(GtkGestureClick *g, int n, double x, double y, gpointer u) {
+  (void)n;
+  GtkWidget *list = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(g)), *k = gtk_widget_pick(list, x, y, GTK_PICK_DEFAULT);
+  gtk_gesture_set_state(GTK_GESTURE(g), GTK_EVENT_SEQUENCE_CLAIMED);
+  while (k && gtk_widget_get_parent(k) != list) k = gtk_widget_get_parent(k);
+  int i = 0;
+  if (!k) return;
+  while ((k = gtk_widget_get_prev_sibling(k))) i++;
+  Win *w = ui_win_of(((Ui *)u)->outer);
+  if (w && i < w->offers_n) ui_offer(w, i);
+}
+static gboolean on_offer_key(GtkEventControllerKey *c, guint key, guint code, GdkModifierType with, gpointer d) {
+  (void)c; (void)code;
+  Ui *u = d;
+  Win *w = ui_win_of(u->outer);
+  if (!w || !w->offers_n || with & (GDK_SHIFT_MASK | GDK_CONTROL_MASK | GDK_ALT_MASK)) return FALSE;
+  switch (key) {
+    case GDK_KEY_Down: w->offer = (w->offer + 1) % w->offers_n; break;
+    case GDK_KEY_Up: w->offer = (w->offer + w->offers_n - 1) % w->offers_n; break;
+    case GDK_KEY_Return: case GDK_KEY_KP_Enter: case GDK_KEY_Tab: ui_offer(w, w->offer); return TRUE;
+    case GDK_KEY_Escape: ui_offer(w, -1); return TRUE;
+    default: return FALSE;
+  }
+  on_offers(u);
+  return TRUE;
+}
 static void on_place(GtkListBox *l, GtkListBoxRow *row, gpointer d) {
   (void)l;
   Win *w = d;
@@ -1904,6 +2018,7 @@ static void ui_win_free(gpointer p) {
   ui_forget(w->page);
   gtk_window_destroy(GTK_WINDOW(w->window));
   g_strfreev(w->marks);
+  g_strfreev(w->offers);
   g_free(w);
 }
 static void ui_show(Win *w, Ui *u) {
@@ -1948,7 +2063,7 @@ static void ui_defaults(void) {
 /* raw is the third field, as it came */
 static void ui_do(char **f, int n, const char *raw, size_t len) {
   if (f[0][0] == 'N') { ui_new(atoi(f[1]), f[2][0]); return; }
-  if (strchr("WXMCBSQLZ", f[0][0])) {   /* a window's */
+  if (strchr("WXMCBSQLZO", f[0][0])) {   /* a window's */
     Win *w = ui_win(atoi(f[1]));
     if (f[0][0] == 'W') { if (w) gtk_window_set_title(GTK_WINDOW(w->window), f[2]); else ui_win_new(atoi(f[1]), f[2], 480, 360); }
     else if (!w) return;
@@ -1957,6 +2072,7 @@ static void ui_do(char **f, int n, const char *raw, size_t len) {
     else if (f[0][0] == 'B') ui_tools(w, f + 2, (n - 2) / 4);
     else if (f[0][0] == 'S') ui_side(w, n > 2 ? atoi(f[2]) : -1, f + 3, n > 2 ? (n - 3) / 3 : -1);
     else if (f[0][0] == 'Z') ui_marks(w, f + 2, (n - 2) / 4);
+    else if (f[0][0] == 'O') ui_offers(w, f + 2, (n - 2) / 3);
     else if (f[0][0] == 'L') ui_name(w, f + 2, n - 2);
     else if (f[0][0] == 'Q') ui_search(w, f + 2, n - 2);
     else ui_show(w, ui_get(f[2]));
