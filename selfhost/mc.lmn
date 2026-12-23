@@ -1003,6 +1003,20 @@ fn th_atom(mut th: Th, a: ir.Atom, owned: Bool) -> ir.Atom {
     }
 }
 
+// An operand of type `t`: a constant is passed as one, as a variable is.
+fn th_operand(mut th: Th, a: ir.Atom, t: types.Ty) -> ir.Atom {
+    match (a, t) {
+        (AInt(_), TFixed(..)) => {
+            let p = param(th.params.len() + 1, t, false)
+            th.params.push(p)
+            th.borrowed.push(p.id)
+            th.args.push(Val(a, t))
+            V(p)
+        },
+        _ => th_atom(mut th, a, false),
+    }
+}
+
 // (`fixed`: its constants stay)
 fn th_atoms(mut th: Th, xs: List[ir.Atom], owned: Bool, fixed: Bool = false) -> List[ir.Atom] {
     let mut out: List[ir.Atom] = []
@@ -1052,11 +1066,12 @@ pub fn th_rhs(mut th: Th, r: ir.Rhs) -> ir.Rhs {
     match r {
         Use(a) => Use(th_atom(mut th, a, true)),
         Bin(op, t, a, b, sp) => {
-            let x = th_atom(mut th, a, false)
-            let y = th_atom(mut th, b, false)
+            let x = th_operand(mut th, a, t)
+            // (a shift's count is an Int, or of its type)
+            let y = if op == Shl || op == Shr { th_atom(mut th, b, false) } else { th_operand(mut th, b, t) }
             Bin(op, t, x, y, th_span(mut th, sp))
         },
-        Negate(t, a) => Negate(t, th_atom(mut th, a, false)),
+        Negate(t, a) => Negate(t, th_operand(mut th, a, t)),
         Flip(a) => Flip(th_atom(mut th, a, false)),
         Call(f, xs) => Call(f, th_atoms(mut th, xs, true)),
         CallMut(f, xs) => CallMut(f, th_args(mut th, xs, true)),
@@ -3452,7 +3467,7 @@ pub fn pat_ok(mut self: Mc, t: types.Ty, p: ast.Pat) -> Bool {
             }
             ok
         },
-        PMask(_) => false,
+        PMask(_) => self.lay.fields(t).len() == 1,
         PAs(q, _, _) => self.pat_ok(t, q),
         POr(alts) => {
             let mut ok = true
@@ -3529,7 +3544,28 @@ fn pat(mut self: Mc, v: ir.Var, path: List[Hop], t: types.Ty, p: ast.Pat, mut fa
                 self.pat(v, path + [Deref, Off(24), Deref, Off(i * es)], el, q, mut fails)
             }
         },
-        PMask(_) => panic("mc.pat: a mask, which pat_ok refuses"),
+        // the one field of a `bits` value (quick.pat)
+        PMask(tests) => {
+            let f = self.lay.fields(t)[0]
+            let (size, _) = int_kind(f.ty)
+            for (mask, values) in tests {
+                self.follow(v, path)
+                asm.load_n(mut self.o, rax(), r11(), f.offset, size, false)
+                asm.mov_imm(mut self.o, rcx(), mask)
+                asm.alu(mut self.o, x64.op_and(), rax(), rcx())
+                let mut oks: List[Int] = []
+                for n in values {
+                    asm.mov_imm(mut self.o, rcx(), n)
+                    asm.alu(mut self.o, x64.op_cmp(), rax(), rcx())
+                    oks.push(asm.jcc(mut self.o, x64.cc_e()))
+                }
+                fails.push(asm.jmp(mut self.o))
+                let at = self.o.text.len()
+                for j in oks {
+                    asm.bind(mut self.o, j, at)
+                }
+            }
+        },
         PAs(q, _, _) => self.pat(v, path, t, q, mut fails),
         POr(alts) => {
             let mut oks: List[Int] = []
@@ -3561,6 +3597,22 @@ fn pat(mut self: Mc, v: ir.Var, path: List[Hop], t: types.Ty, p: ast.Pat, mut fa
             asm.test(mut self.o, rax())
             fails.push(asm.jcc(mut self.o, x64.cc_e()))
         },
+    }
+}
+
+// Whether a constant matches the pattern `p`, where that is plain to see.
+pub fn known_match(a: ir.Atom, p: ast.Pat) -> Option[Bool] {
+    match (a, p.desc) {
+        (_, PWild | PBind(_)) => Some(true),
+        (AInt(n), PInt(m)) => Some(n == m),
+        (ABool(b), PBool(c)) => Some(b == c),
+        (AStr(s), PStr(q)) => Some(s == q),
+        (_, PAs(q, _, _)) => known_match(a, q),
+        (_, POr(alts)) => {
+            let all = alts.map(|q| known_match(a, q))
+            if all.contains(Some(true)) { Some(true) } else if all.contains(None) { None } else { Some(false) }
+        },
+        _ => None,
     }
 }
 
@@ -3755,6 +3807,11 @@ fn shape_rhs(mut self: Mc, r: ir.Rhs, t: types.Ty, base: Int, off: Int) -> Bool 
             asm.store(mut self.o, base, off, rax())
             true
         },
+        Prim("str_len", _, [AStr(s)], _) => {
+            asm.mov_imm(mut self.o, rax(), s.len())
+            asm.store(mut self.o, base, off, rax())
+            true
+        },
         Prim("list_len" | "str_len" | "bytes_len" | "map_len", _, [a], _) => {
             let v = match atom_var(a) {
                 Some(v) => v,
@@ -3765,6 +3822,11 @@ fn shape_rhs(mut self: Mc, r: ir.Rhs, t: types.Ty, base: Int, off: Int) -> Bool 
             self.follow(v, [Deref])
             asm.load(mut self.o, rax(), r11(), 8)
             asm.store(mut self.o, base, off, rax())
+            true
+        },
+        PatTest(a, _, p) if known_match(a, p).is_some() => {
+            asm.mov_imm(mut self.o, rax(), if known_match(a, p) == Some(true) { 1 } else { 0 })
+            asm.store_n(mut self.o, base, off, rax(), 1)
             true
         },
         PatTest(a, pt, p) => {
@@ -3804,7 +3866,7 @@ fn shape_rhs(mut self: Mc, r: ir.Rhs, t: types.Ty, base: Int, off: Int) -> Bool 
             self.call("Cap_root_field", [Val(raw(a), ir.atom_ty(a)), Data(d)], t, base, off)
             true
         },
-        Bin(op, bt, a, b, sp) => self.bin(op, bt, a, b, sp, base, off),
+        Bin(op, bt, a, b, sp) if self.bin(op, bt, a, b, sp, base, off) => true,
         Prim(name, pt, xs, sp) if self.prim(name, pt, xs, sp, t, base, off) => true,
         _ => match self.planned(r, t) {
             Some(p) => {
@@ -4078,6 +4140,10 @@ pub fn planned(mut self: Mc, r: ir.Rhs, t: types.Ty) -> Option[Plan] {
     let plan = |f: Str, args: List[Put], out: Bool| Some(Plan { f, args, out })
     let flag = |b: Bool| PutNum(if b { 1 } else { 0 })
     match r {
+        Bin(Shl, TFixed(false, n), a, b, _) => plan("w_shift_left", [look(a), look(b), PutNum(n)], false),
+        Bin(Shr, TFixed(false, n), a, b, _) => plan("w_shift_right", [look(a), look(b), PutNum(n)], false),
+        Prim("keep", _, [x], _) if !has_simd(ir.atom_ty(x)) => plan("w_keep", [PutAt(raw(x), ir.atom_ty(x))], false),
+        CallC(cs, [ByValue(n)], [], _) if cs.trusted && cs.sym == "limen_hold" => plan("w_hold", [look(n)], false),
         GroupNew(None, il) => plan("w_group_new", [flag(!il)], false),
         GroupNew(Some(GRecv(ch)), il) => plan("w_group_new_until_recv", [look(ch), flag(!il)], false),
         GroupNew(Some(GAfter(_, ms)), il) => plan("w_group_new_until", [look(ms), flag(!il)], false),

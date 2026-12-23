@@ -909,6 +909,11 @@ W_TLS_FN uint64_t w_type_hash_k(void *o, int64_t i, uint64_t h, const WType *t);
 typedef struct { WElem k, v; int64_t kind; void (*kids)(void *); const WType *key; } WPair;
 W_RT void w_each(void *p, int64_t n, size_t size, void (*f)(void *));
 W_RT bool w_str_same(WStr *a, WStr *b);
+/* What cgen writes in place, for the backends of selfhost/mc.lmn. */
+W_RT uint64_t w_shift_left(uint64_t a, uint64_t n, int64_t bits);
+W_RT uint64_t w_shift_right(uint64_t a, uint64_t n, int64_t bits);
+W_RT void w_keep(void *at);
+W_RT void w_hold(int64_t n);
 W_RT void w_share_one(int64_t *rc);
 W_RT void w_share_deep(int64_t *rc, void (*kids)(void *));
 W_RT void w_list_share_kids(void *l, const WElem *e);

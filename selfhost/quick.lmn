@@ -1762,6 +1762,15 @@ fn bin(mut self: Quick, op: ast.BinOp, t: types.Ty, a: ir.Atom, b: ir.Atom, sp: 
         (TInt, Shl) => Some(RWords([self.shift_by(4, a, b, sp)])),
         (TInt, Shr) => Some(RWords([self.shift_by(7, a, b, sp)])),
         (TInt, Add | Sub | Mul | BitAnd | BitOr | BitXor) => Some(RWords([self.word_op(op, a, b)])),
+        (TFixed(false, n), Shl | Shr) => match b {
+            AInt(k) if k >= 0 && k < n => {
+                let x = self.operand(a)
+                let v = self.to_reg(x)
+                let r = self.shift(if op == Shl { 4 } else { 5 }, v, k)
+                Some(RWords([self.extend(r, n / 8, false)]))
+            },
+            _ => None,
+        },
         (TFixed(sg, n), Add | Sub | Mul | BitAnd | BitOr | BitXor) => {
             let v = self.word_op(op, a, b)
             Some(RWords([self.extend(v, n / 8, sg)]))
@@ -2444,6 +2453,11 @@ fn direct(mut self: Quick, r: ir.Rhs, t: types.Ty, want: Int) -> Option[Rep] {
             let i = self.tag_is(et, v, k)
             let d = self.int()
             self.put({ i with op: OSetIf, d })
+            Some(RWords([d]))
+        },
+        PatTest(a, _, p) if mc.known_match(a, p).is_some() => {
+            let d = self.int()
+            self.put({ lir.ins(OConst) with d, x: if mc.known_match(a, p) == Some(true) { 1 } else { 0 } })
             Some(RWords([d]))
         },
         PatTest(a, pt, p) => {

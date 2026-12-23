@@ -1159,6 +1159,9 @@ W_RT void w_each(void *p, int64_t n, size_t size, void (*f)(void *)) {
   for (int64_t i = 0; i < n; i++) f(w_nth(p, i, (int64_t)size));
 }
 W_RT bool w_str_same(WStr *a, WStr *b) { return Str_eq(a, b); }
+W_RT uint64_t w_shift_left(uint64_t a, uint64_t n, int64_t bits) { a = w_ushl_n(a, n, (int)bits); return bits == 64 ? a : a & (((uint64_t)1 << bits) - 1); }
+W_RT uint64_t w_shift_right(uint64_t a, uint64_t n, int64_t bits) { return w_ushr_n(a, n, (int)bits); }
+W_RT void w_keep(void *at) { __asm__ volatile("" : : "r"(at) : "memory"); }
 W_RT void w_share_one(int64_t *rc) { w_rc_share(rc); }
 W_RT void w_share_deep(int64_t *rc, void (*kids)(void *)) { if (w_rc_share(rc)) w_share(rc, kids); }
 W_RT void w_list_share_kids(void *l, const WElem *e) {
@@ -4609,6 +4612,7 @@ static void w_run_as(WTask *t) {
   if (t->of->share) t->of->share(t->slot);
   Clo_drop(t->fn);
 }
+W_RT void w_hold(int64_t n) { w_current()->hold += (int)n; }
 W_RT void w_spawn_as(WGroup *g, WClo *fn, const WElem *e, void (*call)(WClo *, void *), bool keep) { w_spawn_task(g, fn, w_run_as, (size_t)e->size, keep, call, e); }
 /* The results of the group's tasks, in start order, once they have all
    finished: a list of `e`. With `tag` (not -1) each is an Option of the

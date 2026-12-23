@@ -33,6 +33,11 @@ use hash
 use secret
 use url
 
+foreign "limen" {
+    fn limen_float_bits(x: Float) -> Int
+    fn limen_float_from_bits(n: Int) -> Float
+}
+
 // One connection.
 pub struct Db {
     conn: Conn,
@@ -1206,10 +1211,7 @@ fn execute(params: List[Value]) -> Bytes {
             },
             Float(x) => {
                 types.push_all(bytes([type_double(), 0]))
-                let lanes: Simd[Float, 2] = splat(x)
-                let mut b = bytes_of(0, 16)
-                b.put_simd(0, lanes)
-                values.push_all(b.slice(0, 8))
+                values.push_all(int_le(limen_float_bits(x), 8))
             },
             Text(s) => {
                 types.push_all(bytes([type_var_string(), 0]))
@@ -1449,11 +1451,9 @@ fn binary_row(p: Bytes, columns: List[Column]) -> List[Value] {
                 Int(n << up >> up)
             })
         } else if col.kind == type_double() {
-            let lanes: Simd[Float, 2] = simd(c.take(8) + bytes_of(0, 8), 0)
-            out.push(Float(lanes[0]))
+            out.push(Float(limen_float_from_bits(c.int(8))))
         } else if col.kind == type_float() {
-            let lanes: Simd[Float32, 4] = simd(c.take(4) + bytes_of(0, 12), 0)
-            out.push(Float(single(lanes[0])))
+            out.push(Float(single(float_of_bits(c.int(4)))))
         } else if is_moment(col.kind) {
             out.push(Text(moment(c.counted(), col)))
         } else {
@@ -1461,6 +1461,19 @@ fn binary_row(p: Bytes, columns: List[Column]) -> List[Value] {
         }
     }
     out
+}
+
+// The number whose 32 bits, as a `Float32` has them, are `n`.
+fn float_of_bits(n: Int) -> Float32 {
+    let e = n >> 23 & 0xff
+    let m = n & 0x7fffff
+    let size = if e == 0 {
+        // subnormal: m times 2^-149
+        m.to_float() * limen_float_from_bits(874 << 52)
+    } else {
+        limen_float_from_bits((if e == 255 { 0x7ff } else { e + 896 }) << 52 | m << 29)
+    }
+    (if n >> 31 & 1 == 1 { -size } else { size }).to_float32()
 }
 
 // A `FLOAT` as the server writes it in text, with 6 digits, when that is
