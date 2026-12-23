@@ -1177,12 +1177,22 @@ fn built(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, or_eval:
         },
         None => {},
     }
-    if m.dev && units_build(n, m) && m.on.is_none() && !["0", "units"].contains(env.get("LIMEN_KEEP_CHECKED") ?? "") {
-        match rebuilt(cx, exec, env, builder, file, m, slot, exe) {
-            Some(b) => {
-                return Ok(b)
-            },
-            None => {},
+    if units_build(n, m) && m.on.is_none() && !["0", "units"].contains(env.get("LIMEN_KEEP_CHECKED") ?? "") {
+        let mut more: List[Str] = []
+        // (a release build may find that units with copies of what changed,
+        // or that rely on it, are to be made again too)
+        for _ in 0..<4 {
+            let mut without: List[Str] = []
+            match rebuilt(cx, exec, env, builder, file, m, slot, exe, more, mut without) {
+                Some(b) => {
+                    return Ok(b)
+                },
+                None => {},
+            }
+            if without.is_empty() || without.all(|u| more.contains(u)) {
+                break
+            }
+            more = (more + without).distinct()
         }
     }
     // a build writes limen.lock; check and caps only read it
@@ -1192,7 +1202,7 @@ fn built(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, or_eval:
     // finds mistakes: the warnings are for `check`, `check --strict` and
     // the editor
     let (loaded, plan) = if units_build(n, m) && env.get("LIMEN_KEEP_CHECKED") != Some("0") {
-        dev_load(cx, m.on, target.key(m.on, env) + (if m.dev { [] } else if m.quick { ["quick"] } else { ["release"] }), n, file, git, m.tests)?
+        dev_load(cx, m.on, target.key(m.on, env) + profile_key(m), n, file, git, m.tests)?
     } else { (load_with(err, fs, cx.place, file, m.dev, git, cx.tm)?, None) }
     let pf = if plan.is_some() { loaded } else { on_platform(cx, m.on, file, git, loaded) }
     let mut f = pf
@@ -1258,6 +1268,11 @@ fn narrowed(cx: Ctx, on: Option[target.Target], p: loader.Program) -> Option[loa
 // profiles, measures coverage, or LIMEN_UNITS=0.
 fn units_build(n: native.Setting, m: Mode) -> Bool {
     (m.dev || !m.tests && !m.fuzz) && !m.one_file() && !m.emit_c && !m.profile && !m.coverage && n.var("LIMEN_UNITS") != "0"
+}
+
+// What a record of a build's name has of its profile (`record_path`).
+fn profile_key(m: Mode) -> List[Str] {
+    if m.dev { [] } else if m.quick { ["quick"] } else { ["release"] }
 }
 
 // What `built_front` says when a unit whose bodies were not checked has
@@ -1404,7 +1419,7 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, or
     }
     if units_build(n, m) && !m.dev {
         let machine = if m.quick && wants_native(n, m.on) { native_for(n, m.on, exec, env) } else { "" }
-        match release(cx, builder, c, f, plan, m, exe, rand, machine) {
+        match release(cx, builder, c, f, plan, m, exe, rand, machine, slot) {
             Made(r) => {
                 return match r {
                     Ok((path, kept)) => {
@@ -1415,6 +1430,9 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, or
                         }
                         if kept.is_some() {
                             slot.write(f.loaded, stamp.Entry { out: "", err: warned(f), ended: None, kept, extra: listed.flat_map(listed_words) })
+                        }
+                        if !m.for_run && n.var("LIMEN_LEAKCHECK") == "" {
+                            leave(exec, (f, c))
                         }
                         Ok(Built { path, listed, items: f.loaded.items, files: f.files })
                     },
@@ -1473,7 +1491,7 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, or
             return Err(unchecked())
         }
         match plan {
-            Some(p) if objs.is_some() => keep_checked(fs, n, p, us, f, c.state.used.keys(), memo, whole(cx, m, c, f, us, slot, objs.map(|o| o.roots) ?? [])),
+            Some(p) if objs.is_some() => keep_checked(fs, n, p, us, f, c.state.used.keys(), memo, whole(cx, m, c, f, us, slot, objs.map(|o| o.roots) ?? [], [])),
             _ => {},
         }
         match objs {
@@ -1594,7 +1612,7 @@ enum Release {
 
 // A release build made of units (native.release_objects), by the C compiler,
 // or with `machine` by Limen's own backend.
-fn release(cx: Ctx, builder: native.Builder, c: typecheck.Checked, f: Front, plan: Option[Plan], m: Mode, exe: Str, rand: Rand, machine: Str) -> Release {
+fn release(cx: Ctx, builder: native.Builder, c: typecheck.Checked, f: Front, plan: Option[Plan], m: Mode, exe: Str, rand: Rand, machine: Str, slot: stamp.Slot) -> Release {
     let fs = cx.fs
     let n = builder.setting
     let t0 = phases.now(cx.tm)
@@ -1606,7 +1624,7 @@ fn release(cx: Ctx, builder: native.Builder, c: typecheck.Checked, f: Front, pla
     }
     let mut memo = m0
     let mut known = k0
-    let us = units_of(f.loaded.items, f.loaded.files, f.loaded, m.tests, ran.merge(unit_values(f.consts)), mut memo, mut known, false)
+    let us = units_of(f.loaded.items, f.loaded.files, f.loaded, m.tests, ran.merge(unit_values(f.consts)), mut memo, mut known, true)
     let ds = lower.declare(c.prelude, c.items, c.cx, c.state, false, false)
     let starts = diag.starts(f.files)
     // (a quick build has little C to compile)
@@ -1617,28 +1635,40 @@ fn release(cx: Ctx, builder: native.Builder, c: typecheck.Checked, f: Front, pla
     } else {
         no_machine()
     }
-    let units = if machine != "" { us.units.map(|u| { u with key: "quick\0" + machine + "\0" + u.key }) } else { us.units }
-    let made = builder.release_objects(units, |u, roots| if skipped.contains(u) { None } else { Some(release_unit(ds, f.files, starts, u, roots, how)) }, |name| copy_digest(ds, f.loaded, f.files, starts, name), |fns| thunks_c(ds, f.files, starts, fns), tmp)
+    let units = quick_units(us.units, machine)
+    let mut without: List[Str] = []
+    let made = builder.release_objects(units, |u, roots| if skipped.contains(u) { None } else { Some(release_unit(ds, f.files, starts, u, roots, how)) }, |name| copy_digest(ds, f.loaded, f.files, starts, name), short_fns(ds, |_| true), |fns| thunks_c(ds, f.files, starts, fns), tmp, mut without)
     gitdeps.remove_all(fs, cx.place.locate(tmp))
     let t0 = phases.mark(cx.tm, "units", t0)
     match made {
         None => if skipped.is_empty() { AsOne } else { Unchecked },
         Some(made) => {
             match plan {
-                Some(p) => keep_checked(fs, n, p, us, f, c.state.used.keys(), memo, []),
+                Some(p) => keep_checked(fs, n, p, us, f, c.state.used.keys(), memo, whole(cx, m, c, f, us, slot, made.roots, made.copied)),
                 None => {},
             }
             let libs = ffi.libs(c.items)
-            let r = if m.for_run { builder.run_units(made.0, made.1, libs, exe, nonce) } else { builder.link_release(made, libs, exe).map(|k| (exe, k)) }
+            let r = link_made(builder, made, libs, m, exe, nonce)
             if r.is_err() && chosen.is_some() {
                 // `cc` may find a library clang does not, or says what is wrong
                 return AsOne
             }
-            let r = r.map_error(|said| builder.explained(said, made.2, libs))
+            let r = r.map_error(|said| builder.explained(said, made.tls, libs))
             let _ = phases.mark(cx.tm, "link", t0)
             Made(r)
         },
     }
+}
+
+// `units` as a quick build by the backend for `machine` keys them; "" for a
+// release build, whose C compiler is in its objects' keys.
+fn quick_units(units: List[native.Unit], machine: Str) -> List[native.Unit] {
+    if machine == "" { units } else { units.map(|u| { u with key: "quick\0" + machine + "\0" + u.key }) }
+}
+
+// Link the release build `made`: the program, and what the cache keeps it as.
+fn link_made(builder: native.Builder, made: native.Released, libs: List[Str], m: Mode, exe: Str, nonce: Str) -> Result[(Str, Option[native.Kept]), Str] {
+    if m.for_run { builder.run_units(made.objs, made.tls_libs, libs, exe, nonce) } else { builder.link_release(made, libs, exe).map(|k| (exe, k)) }
 }
 
 // End a build that is done, with status 0, without freeing what it `held`:
@@ -2478,7 +2508,7 @@ fn units_of(items: List[ast.Item], files: List[diag.Source], loaded: loader.Prog
     let lib = |u: Str| loaded.packages.any(|p| p.0 == u) || (own.get(u) ?? map()).keys().any(|k| k < files.len() && files[k].path.starts_with("<std>"))
     // (shape descriptions are written for the whole program, grpc's
     // conversions into every unit)
-    let deep = if apart && loaded.only == "" && !loaded.std_modules.any(|x| x.1 == "shape" || x.1 == "grpc") { reached_digests(ui, loaded.placed, own) } else { map() }
+    let deep = if apart && loaded.only == "" && !loaded.std_modules.any(|x| x.1 == "shape" || x.1 == "grpc") { reached_digests(ui, loaded.placed, own_files(own, loaded.std_modules)) } else { map() }
     let mut placed_at: Map[Int, Bool] = map()
     for x in loaded.placed {
         placed_at[x.file] = true
@@ -2503,6 +2533,19 @@ fn units_of(items: List[ast.Item], files: List[diag.Source], loaded: loader.Prog
 // The modules whose uses get conversions written once types are known.
 fn converting() -> List[Str] {
     ["json", "yaml", "toml", "protobuf", "grpc", "shape", "sql", "postgres", "mysql"]
+}
+
+// The files of each unit (`own`), but of those modules' units only the
+// module's own: a conversion is placed where a use of it is, and no module
+// reaches more by it than its use does.
+fn own_files(own: Map[Str, Map[Int, Bool]], std_modules: List[(Str, Str)]) -> Map[Str, Map[Int, Bool]] {
+    let mut own = own
+    for (name, m) in std_modules {
+        if converting().contains(m) {
+            let _ = own.remove(name)
+        }
+    }
+    own
 }
 
 // For each module's file, a digest of the interface (`ui`, by file) of the
@@ -2971,7 +3014,7 @@ fn keep_checked(fs: Fs, n: native.Setting, p: Plan, us: Units, f: Front, used: L
 // Most builds follow an edit to the bodies of a module or two, and all such
 // a build has to look at is those modules and the ones they reach by their
 // `use`s: every other unit is in the cache, and nothing in it can be other
-// than it was. So a development build also writes down what the program is
+// than it was. So a build made of units also writes down what the program is
 // (`whole`): its files in order, each module's place and uses, what the load
 // asked of the disk, the units' files, and what is known only of a whole
 // program (the C libraries it calls, its tests, which enums have a variant of
@@ -2986,6 +3029,13 @@ fn keep_checked(fs: Fs, n: native.Setting, p: Plan, us: Units, f: Front, used: L
 // mean. `rebuilt` says nothing then, and has done nothing that shows.
 // LIMEN_KEEP_CHECKED=units builds the whole program each time.
 //
+// A release build has more to look at. A unit has copies of the generic
+// functions and the short ones of the modules it reaches, so those bodies are
+// loaded and checked too; and it is made again when a function it has a copy of
+// changes (or moves to another line), or when what it relies on in another
+// unit does (selfhost/facts.lmn). native.release_objects finds those units, and
+// `rebuilt` begins again with them among the units to make.
+//
 // The rest of the record, each with its numbers those of the `F` lines:
 //   w PART             what the part's key begins with (Units)
 //   F PATH ID          each file, in order (file_id)
@@ -2996,6 +3046,8 @@ fn keep_checked(fs: Fs, n: native.Setting, p: Plan, us: Units, f: Front, used: L
 //   U NAME LIB CONTEXT each unit, what its key begins with, and
 //   O UNIT FILE        its files
 //   R UNIT FN...       a library's unit's roots (native.Objects)
+//   G FN DIGEST        a function a unit of a release build has a copy of
+//                      (copy_digest)
 //   V VARIANT ENUM...  the enums that have a variant
 //   I QUESTION         stamp.asked
 //   J LIB              the C libraries called
@@ -3007,7 +3059,7 @@ fn keep_checked(fs: Fs, n: native.Setting, p: Plan, us: Units, f: Front, used: L
 
 // What the record says of the whole program `f`, checked as `c`; nothing
 // for a program `rebuilt` leaves alone.
-fn whole(cx: Ctx, m: Mode, c: typecheck.Checked, f: Front, us: Units, slot: stamp.Slot, roots: List[(Str, List[Str])]) -> List[Str] {
+fn whole(cx: Ctx, m: Mode, c: typecheck.Checked, f: Front, us: Units, slot: stamp.Slot, roots: List[(Str, List[Str])], copied: List[Str]) -> List[Str] {
     let p = f.loaded
     let libs = ffi.libs(c.items)
     // (shape descriptions are written for the whole program, and grpc has
@@ -3041,13 +3093,16 @@ fn whole(cx: Ctx, m: Mode, c: typecheck.Checked, f: Front, us: Units, slot: stam
         for k in files.keys().sort() {
             lines.push(("O ", [u, "{k}"]))
             match of.get(u) {
-                Some(file) if file != k => lines.push(("X ", ["{file}", "{k}"])),
+                Some(file) if file != k && !converting().contains(u) => lines.push(("X ", ["{file}", "{k}"])),
                 _ => {},
             }
         }
     }
     for (u, rs) in roots {
         lines.push(("R ", [u] + rs))
+    }
+    for g in copied {
+        lines.push(("G ", g.split(" ").skip(1)))
     }
     for (v, enums) in c.cx.owners.entries() {
         lines.push(("V ", [v] + enums))
@@ -3088,6 +3143,7 @@ struct Whole {
     ran: Map[Str, Bool],
     owners: List[(Str, List[Str])],
     roots: List[(Str, List[Str])],
+    copied: Map[Str, Str],
     asked: List[Str],
     libs: List[Str],
     tests: List[Listed],
@@ -3100,7 +3156,7 @@ fn whole_of(text: Str) -> Option[Whole] {
     if lines[0] != checked_magic() || !text.ends_with("\nend\n") || !lines.any(|l| l.starts_with("w ")) {
         return None
     }
-    let mut w = Whole { lines, contexts: map(), part: "", files: [], placed: [], more: map(), units: [], own: map(), digests: map(), declared: map(), values: map(), ran: map(), owners: [], roots: [], asked: [], libs: [], tests: [], linked: [] }
+    let mut w = Whole { lines, contexts: map(), part: "", files: [], placed: [], more: map(), units: [], own: map(), digests: map(), declared: map(), values: map(), ran: map(), owners: [], roots: [], copied: map(), asked: [], libs: [], tests: [], linked: [] }
     let mut uses: Map[Int, List[(Str, Int)]] = map()
     for l in lines.skip(1) {
         if l.len() < 2 {
@@ -3144,6 +3200,9 @@ fn whole_of(text: Str) -> Option[Whole] {
             },
             ("V ", [v, ..enums]) => w.owners.push((v, enums)),
             ("R ", [u, ..rs]) => w.roots.push((u, rs)),
+            ("G ", [f, d]) => {
+                w.copied[f] = d
+            },
             ("I ", [q]) => w.asked.push(q),
             ("E ", e) => {
                 w.linked = e
@@ -3167,13 +3226,14 @@ struct Part {
 
 // Build `file` from what the last build of it left, when an edit to the
 // bodies of some modules is all that is new; None when it is not, and the
-// whole program is to be built.
-fn rebuilt(cx: Ctx, exec: Exec, env: Env, builder: native.Builder, file: Str, m: Mode, slot: stamp.Slot, exe: Str) -> Option[Built] {
+// whole program is to be built. `more`: units to make again besides those;
+// `without`: those of a release build found to need it.
+fn rebuilt(cx: Ctx, exec: Exec, env: Env, builder: native.Builder, file: Str, m: Mode, slot: stamp.Slot, exe: Str, more: List[Str], mut without: List[Str]) -> Option[Built] {
     let (fs, place, tm, n) = (cx.fs, cx.place, cx.tm, builder.setting)
     let t0 = phases.now(tm)
-    let machine = if wants_native(n, None) { native_for(n, None, exec, env) } else { "" }
+    let machine = if (m.dev || m.quick) && wants_native(n, None) { native_for(n, None, exec, env) } else { "" }
     let builder = { builder with made_for: machine }
-    let record = record_path(cx, target.key(None, env), n, file, m.tests)?
+    let record = record_path(cx, target.key(None, env) + profile_key(m), n, file, m.tests)?
     let w = whole_of(fs.read(n.in_fs(record)) ?? "")?
     let std = sources.std()
     // the files as they are now, and which changed
@@ -3196,7 +3256,7 @@ fn rebuilt(cx: Ctx, exec: Exec, env: Env, builder: native.Builder, file: Str, m:
         return None
     }
     let how_linked = if m.for_run { "" } else { builder.linked_with() }
-    let is_there = !m.for_run && !w.linked.is_empty() && w.linked == linked(cx, how_linked, exe, w.linked.get(4) ?? "")
+    let is_there = m.dev && !m.for_run && !w.linked.is_empty() && w.linked == linked(cx, how_linked, exe, w.linked.get(4) ?? "")
     if changed.is_empty() && is_there && !m.tests {
         // the program is there already
         let _ = phases.noted(tm, "plan", t0, "nothing changed")
@@ -3208,7 +3268,7 @@ fn rebuilt(cx: Ctx, exec: Exec, env: Env, builder: native.Builder, file: Str, m:
     let mut full: Map[Int, Bool] = map()
     for (u, lib) in w.units {
         let own = w.own.get(u) ?? []
-        if own.any(is_changed) {
+        if own.any(is_changed) || more.contains(u) {
             if lib || w.values.contains(u) {
                 return None
             }
@@ -3244,7 +3304,7 @@ fn rebuilt(cx: Ctx, exec: Exec, env: Env, builder: native.Builder, file: Str, m:
         next = found
     }
     let _ = phases.noted(tm, "plan", t0, "{changed.len()} changed, {want.len()} of {files.len()} files")
-    let part = if want.is_empty() { None } else { Some(part_checked(tm, w, files, want, full)?) }
+    let part = if want.is_empty() { None } else { Some(part_checked(tm, w, files, want, full, !m.dev)?) }
     let t0 = phases.now(tm)
     // only bodies changed, and each file is one whose bodies are checked
     // apart from the rest
@@ -3255,7 +3315,9 @@ fn rebuilt(cx: Ctx, exec: Exec, env: Env, builder: native.Builder, file: Str, m:
             for k in full.keys() {
                 let was = w.declared.get(w.files[k].1)?
                 let now = if is_changed(k) { file_digest(files[k].text, bodies.get(k) ?? [], placed.get(k) ?? [], generic.get(k) ?? []) } else { was }
-                if now.2 || now.0 != was.0 || now.1 != was.1 {
+                // (a release build has no shared part, but `copied`, and
+                // `part_checked` wrote the conversions its bodies use)
+                if now.2 && (m.dev || is_changed(k)) || now.0 != was.0 || m.dev && now.1 != was.1 {
                     return None
                 }
                 declared[ids[k]] = now
@@ -3284,9 +3346,10 @@ fn rebuilt(cx: Ctx, exec: Exec, env: Env, builder: native.Builder, file: Str, m:
     for (name, lib) in w.units {
         units.push(native.Unit { name, key: digests.get(name)?, lib })
     }
-    let units = machine_units(units, machine, place)
+    let keyed = |us: List[native.Unit]| if m.dev { machine_units(us, machine, place) } else { quick_units(us, machine) }
+    let units = keyed(units)
     let mut was: Map[Str, Str] = map()
-    for u in machine_units(again.keys().map(|name| native.Unit { name, key: w.digests.get(name) ?? "", lib: false }), machine, place) {
+    for u in keyed(again.keys().map(|name| native.Unit { name, key: w.digests.get(name) ?? "", lib: false })) {
         was[u.name] = u.key
     }
     let nonce = "{builder.nonce}-e"
@@ -3294,21 +3357,61 @@ fn rebuilt(cx: Ctx, exec: Exec, env: Env, builder: native.Builder, file: Str, m:
     let decls = match part {
         Some(p) => {
             let c = p.checked
-            let ds = lower.declare(c.prelude, c.items, c.cx, c.state, true, false)
+            let ds = lower.declare(c.prelude, c.items, c.cx, c.state, m.dev, false)
             // (only those files' lines are asked for)
             let starts = diag.starts(p.files.with_index().map(|x| if want.contains(x.0) || x.0 >= files.len() { x.1 } else { { x.1 with text: "" } }))
-            let how = if machine != "" { Machine { name: machine, tag: thunk_tag(machine), types: lower.type_digests(ds.ro), dir: place.absolute(place.cwd) } } else { no_machine() }
+            let how = if machine != "" {
+                Machine { name: machine, tag: thunk_tag(machine), types: lower.type_digests(ds.ro), dir: if m.dev { place.absolute(place.cwd) } else { "" } }
+            } else { no_machine() }
             Some((ds, p.files, starts, how))
         },
         None => None,
     }
+    let last = native.Last { keys: was, roots: w.roots }
+    let thunks = |fns: List[ir.Fn]| match decls {
+        Some((ds, files, starts, _)) => thunks_c(ds, files, starts, fns),
+        None => "",
+    }
+    if !m.dev {
+        // a function a unit has a copy of is what it was unless its module
+        // changed, and one no unit had is looked at
+        let changed_unit = |u: Str| (w.own.get(u) ?? []).any(is_changed)
+        let copy = |f: Str| match (decls, w.copied.get(f)) {
+            (_, Some(d)) if !changed_unit(unit_name(f)) => d,
+            (Some((ds, files, starts, _)), _) if ds.ro.fns.contains(f) => copy_digest(ds, loader.failed(files, []), files, starts, f),
+            _ => "?",
+        }
+        let builder = if machine != "" { builder } else { builder.prefers_clang(tmp) ?? builder }
+        let made = builder.release_objects(units, |u, roots| match decls {
+            Some((ds, files, starts, how)) if again.contains(u) => Some(release_unit(ds, files, starts, u, roots, how)),
+            _ => None,
+        }, copy, match decls {
+            Some((ds, _, _, _)) => short_fns(ds, changed_unit),
+            None => map(),
+        }, thunks, tmp, mut without, Some(last))
+        gitdeps.remove_all(fs, place.locate(tmp))
+        let t0 = phases.noted(tm, "units", t0, if without.is_empty() { "{again.len()} made" } else { "{without.len()} more to make" })
+        // (when it comes to most of the program, build it whole)
+        if made.is_none() && without.len() * 4 > w.units.len() + 32 {
+            without = []
+        }
+        let made = made?
+        let (path, kept) = link_made(builder, made, w.libs, m, exe, nonce).ok()?
+        let t0 = phases.mark(tm, "link", t0)
+        record_again(fs, n, record, w, again, digests, known, changed.map(|k| (w.files[k].1, ids[k])), declared, part, Some(made), [], all)
+        if kept.is_some() {
+            slot.write_asked(files, w.asked, stamp.Entry { out: "", err: "", ended: None, kept, extra: [] })
+        }
+        let _ = phases.mark(tm, "record", t0)
+        if !m.for_run && n.var("LIMEN_LEAKCHECK") == "" {
+            leave(exec, (part, decls, w, files))
+        }
+        return Some(Built { path, listed, items: [], files: [] })
+    }
     let objs = builder.unit_objects(units, if machine != "" { "native\0" + machine + "\0" + w.part } else { w.part }, |u, roots| match decls {
         Some((ds, files, starts, how)) if again.contains(u) => Some(unit_c(ds, files, starts, m.tests && u == "", u, roots, how)),
         _ => None,
-    }, |_| None, |fns| match decls {
-        Some((ds, files, starts, _)) => thunks_c(ds, files, starts, fns),
-        None => "",
-    }, tmp, Some(native.Last { keys: was, roots: w.roots }))
+    }, |_| None, thunks, tmp, Some(last))
     gitdeps.remove_all(fs, place.locate(tmp))
     let t0 = phases.noted(tm, "units", t0, "{again.len()} made")
     let native.Objects { objs, tls_libs, .. } = objs?
@@ -3317,32 +3420,8 @@ fn rebuilt(cx: Ctx, exec: Exec, env: Env, builder: native.Builder, file: Str, m:
     let (path, kept) = if m.for_run { builder.run_units(objs, tls_libs, w.libs, exe, nonce).ok()? } else if same { (exe, None) } else { (exe, builder.link_units(objs, tls_libs, w.libs, exe, !m.tests).ok().map(|_| None)?) }
     let t0 = phases.noted(tm, "link", t0, if same { "as it was" } else { "" })
     if !changed.is_empty() || !m.for_run && !same {
-        let used = match part {
-            Some(p) => p.checked.state.used.keys().sort().map(|u| "b " + u).filter(|l| !w.lines.contains(l)),
-            None => [],
-        }
-        let gone = changed.map(|k| "d " + w.files[k].1 + "\t")
-        let kept_lines = w.lines.filter(|l| l != "" && l != "end" && !l.starts_with("T ") && !(l.starts_with("E ") && !m.for_run) && !(l.starts_with("d ") && gone.any(|g| l.starts_with(g)))).map(|l| {
-            let words = l.slice(2, l.len()).split("\t")
-            match (l.slice(0, 2), words) {
-                ("u ", [u, _]) if again.contains(u) => "u {u}\t{digests[u]}",
-                ("f ", [path, _]) => match known.get(path) {
-                    Some((_, id)) => "f {path}\t{id}",
-                    None => l,
-                },
-                ("F ", [path, _]) => match known.get(path) {
-                    Some((_, id)) => "F {path}\t{id}",
-                    None => l,
-                },
-                _ => l,
-            }
-        })
-        let new = changed.map(|k| {
-            let d = declared[ids[k]]
-            "d {ids[k]}\t{d.0}\t{d.1}\t0"
-        })
         let there = if m.for_run { [] } else { ["E " + linked(cx, how_linked, exe, from).join("\t")] }
-        write_record(fs, n, record, kept_lines + new + used + there + all.map(|t| "T " + test_words(t).join("\t")))
+        record_again(fs, n, record, w, again, digests, known, changed.map(|k| (w.files[k].1, ids[k])), declared, part, None, there, all)
     }
     if kept.is_some() {
         slot.write_asked(files, w.asked, stamp.Entry { out: "", err: "", ended: None, kept, extra: listed.flat_map(listed_words) })
@@ -3352,6 +3431,48 @@ fn rebuilt(cx: Ctx, exec: Exec, env: Env, builder: native.Builder, file: Str, m:
         leave(exec, (part, decls, w, files))
     }
     Some(Built { path, listed, items: [], files: [] })
+}
+
+// Write the record of a build `rebuilt` did: `w`, with the keys of the units
+// made `again`, what is `known` and `declared` of the files `changed` (the ids
+// they had and have), the methods the bodies of `part` call, what a release
+// build has copies of (`made`), where the program is (`there`, a development
+// build's) and its tests.
+fn record_again(fs: Fs, n: native.Setting, record: Str, w: Whole, again: Map[Str, Bool], digests: Map[Str, Str], known: Map[Str, (Str, Str)], changed: List[(Str, Str)], declared: Map[Str, (Str, Str, Bool)], part: Option[Part], made: Option[native.Released], there: List[Str], tests: List[Listed]) {
+    let mut have: Map[Str, Bool] = map()
+    for l in w.lines {
+        if l.starts_with("b ") {
+            have[l] = true
+        }
+    }
+    let used = match part {
+        Some(p) => p.checked.state.used.keys().sort().map(|u| "b " + u).filter(|l| !have.contains(l)),
+        None => [],
+    }
+    let gone = changed.map(|c| "d " + c.0 + "\t") + ["T "] + (if there.is_empty() { [] } else { ["E "] }) + if made.is_some() { ["G "] } else { [] }
+    let kept = w.lines.filter(|l| l != "" && l != "end" && !gone.any(|g| l.starts_with(g))).map(|l| {
+        let kind = l.slice(0, 2)
+        if kind != "u " && kind != "f " && kind != "F " {
+            return l
+        }
+        match (kind, l.slice(2, l.len()).split("\t")) {
+            ("u ", [u, _]) if again.contains(u) => "u {u}\t{digests[u]}",
+            ("f ", [path, _]) | ("F ", [path, _]) => match known.get(path) {
+                Some((_, id)) => "{kind}{path}\t{id}",
+                None => l,
+            },
+            _ => l,
+        }
+    })
+    let new = changed.map(|c| {
+        let d = declared[c.1]
+        "d {c.1}\t{d.0}\t{d.1}\t0"
+    })
+    let copied = match made {
+        Some(r) => r.copied.map(|g| "G " + g.split(" ").skip(1).join("\t")),
+        None => [],
+    }
+    write_record(fs, n, record, kept + new + used + copied + there + tests.map(|t| "T " + test_words(t).join("\t")))
 }
 
 // The program at `exe` as the record has it (`E`), linked from the objects
@@ -3364,10 +3485,11 @@ fn linked(cx: Ctx, how: Str, exe: Str, from: Str) -> List[Str] {
 }
 
 // The files `want` of the program `w`, loaded and checked; None when there
-// is a mistake in them. Only those in `full` have their bodies.
-fn part_checked(tm: Option[phases.Timer], w: Whole, files: List[diag.Source], want: Map[Int, Bool], full: Map[Int, Bool]) -> Option[Part] {
+// is a mistake in them. Only those in `full` have their bodies, and with
+// `copies` (a release build's) those have the bodies units get copies of.
+fn part_checked(tm: Option[phases.Timer], w: Whole, files: List[diag.Source], want: Map[Int, Bool], full: Map[Int, Bool], copies: Bool) -> Option[Part] {
     let std = sources.std()
-    let p = loader.load_part(std, files, w.placed, want, full, tm)?
+    let p = loader.load_part(std, files, w.placed, want, full, copies, tm)?
     if platforms.mentioned(p.items) {
         return None
     }
@@ -3378,11 +3500,34 @@ fn part_checked(tm: Option[phases.Timer], w: Whole, files: List[diag.Source], wa
         }
     }
     let methods = std.get("methods.lmn") ?? ""
-    let c = typecheck.check_part(tm, p.items, p.files, p.next_id, methods, p.forwarders, p.packages.map(|x| x.0), skip, w.owners)
-    if (c.diags + derive.conversions(p.items, c).diags).any(|d| !d.warning) {
+    let c = typecheck.check_part(tm, p.items, p.files, p.next_id, methods, p.forwarders, p.packages.map(|x| x.0), skip, w.owners, copies, false)
+    let conv = derive.conversions(p.items, c)
+    if (c.diags + conv.diags).any(|d| !d.warning) {
         return None
     }
-    Some(Part { checked: c, items: p.items, files: p.files + [diag.Source { path: prelude.file_name(), text: prelude.text() }, diag.Source { path: prelude.methods_name(), text: methods }] })
+    if !copies {
+        return Some(part_of(p, c, methods))
+    }
+    // the whole program's build says what it warns of
+    if !(p.warnings + c.diags + conv.diags).is_empty() {
+        return None
+    }
+    // a body units have copies of may use a conversion (derive.expand)
+    let std_module = |name: Str| if w.placed.any(|m| want.contains(m.file) && m.name == name && files[m.file].path == "<std>/" + name + ".lmn") { Some(name) } else { None }
+    let rows = ["sql", "postgres", "mysql"].filter(|q| std_module(q).is_some())
+    match derive.expand(std_module("json"), std_module("yaml"), std_module("toml"), rows, std_module("protobuf"), None, None, p.items, c, conv.convs) {
+        None => Some(part_of(p, c, methods)),
+        Some(x) if !x.diags.is_empty() => None,
+        Some(x) => {
+            let p = { p with items: x.items, next_id: x.next_id }
+            let c = typecheck.check_part(tm, p.items, p.files, p.next_id, methods, p.forwarders, p.packages.map(|x| x.0), skip, w.owners, true, true)
+            if c.diags.is_empty() { Some(part_of(p, c, methods)) } else { None }
+        },
+    }
+}
+
+fn part_of(p: loader.Program, c: typecheck.Checked, methods: Str) -> Part {
+    Part { checked: c, items: p.items, files: p.files + [diag.Source { path: prelude.file_name(), text: prelude.text() }, diag.Source { path: prelude.methods_name(), text: methods }] }
 }
 
 // `units` as a build by the backend for `machine` keys them ("": the C
@@ -3651,6 +3796,18 @@ fn release_unit(ds: lower.Decls, files: List[diag.Source], starts: List[List[Int
             native.UnitC { c: [cgen.unit_program(ro, files, starts, p, sources.runtime(), uses.externs, seen, Some(known))], calls: [], requests: [], objs: [], thunks: [] }
         },
     }
+}
+
+// The functions a unit of a release build gets a copy of
+// rather than calls, of the units `of`.
+fn short_fns(ds: lower.Decls, of: fn(Str) -> Bool) -> Map[Str, Bool] {
+    let mut out: Map[Str, Bool] = map()
+    for (name, d) in ds.ro.fns.entries() {
+        if ast.copied(d) && of(unit_name(name)) {
+            out[name] = true
+        }
+    }
+    out
 }
 
 // A function a unit of a release build has a copy of: its file, its text,

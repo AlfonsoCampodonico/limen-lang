@@ -1,0 +1,11 @@
+use shapes
+
+pub fn total(sides: List[Int]) -> Int {
+    let mut sum = 0
+    for n in sides {
+        // each side is a square's, whose area is added to the sum so far
+        let area = shapes.area(shapes.Square(n))
+        sum = sum + area
+    }
+    sum
+}
