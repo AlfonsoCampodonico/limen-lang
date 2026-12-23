@@ -2368,7 +2368,7 @@ fn prim(mut self: Cg, ind: Str, dst: Str, t: types.Ty, name: Str, rt: types.Ty, 
         },
         ("map_contains", TMap(..)) => {
             let n = self.cname(rt)
-            self.set(ind, dst, "({n}_find({arg(0)}, {arg(1)}) >= 0)")
+            self.set(ind, dst, "({n}_get({arg(0)}, {arg(1)}) != NULL)")
         },
         ("map_len", _) => self.set(ind, dst, "({arg(0)})->len"),
         ("map_is_empty", _) => self.set(ind, dst, "(({arg(0)})->len == 0)"),

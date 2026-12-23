@@ -52,6 +52,7 @@ fn main(root: Root) {
                     c.remove((k, s))
                     d.remove(A(k))
                 },
+                1 if a.contains(k + 1) || b.contains(s) || c.contains((k, s)) || d.contains(C) => { h = h * 3 % 1000000007 },
                 1 => { h = (h * 31 + (a.get(k) ?? -1) + (b.get(s) ?? []).len() + (d.get(B(s)) ?? "").len()) % 1000000007 },
                 _ => {
                     a[k] = i
