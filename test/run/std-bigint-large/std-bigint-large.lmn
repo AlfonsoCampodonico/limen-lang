@@ -1,0 +1,47 @@
+use bigint
+
+// Products and quotients of the sizes at which bigint changes its method: by
+// one limb, limb by limb, in halves, and one number much longer than the
+// other. The digits come in runs of 0s and 9s, where carries go far and a
+// guess at a digit of a quotient is wrong most often.
+// The expected sums come from Python's integers.
+fn next(n: Int) -> Int {
+    (n * 6364136223846793005 + 1442695040888963407).shift_right_unsigned(1)
+}
+
+fn number(seed: Int, digits: Int) -> bigint.BigInt {
+    let mut out = bytes([49 + seed % 9])
+    let mut s = seed
+    while out.len() < digits {
+        s = next(s)
+        let run = (1 + (s >> 40) % 30).min(digits - out.len())
+        let kind = (s >> 20) % 4
+        for i in 0..<run {
+            s = next(s)
+            out.push(if kind == 0 { 48 } else if kind == 1 { 57 } else { 48 + (s >> 30) % 10 })
+        }
+    }
+    bigint.parse(out.to_str()) ?? bigint.zero()
+}
+
+// The digits as one number of 9 digits.
+fn sum(n: bigint.BigInt) -> Int {
+    n.to_str().bytes().fold(7, |a, b| (a * 1000003 + b) % 998244353)
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    for (n, k) in [(9, 9), (500, 9), (27, 18), (100, 60), (361, 360), (1000, 500), (4400, 4330), (9000, 1000), (9000, 4320)] {
+        let a = number(n, n)
+        let b = number(k + 1, k)
+        let p = a.mul(b)
+        let (q, r) = a.div_rem(b)
+        let (q1, r1) = p.sub(bigint.one()).div_rem(b)
+        let ok = [
+            q.mul(b).add(r) == a && r < b,
+            q1.add(bigint.one()) == a && r1.add(bigint.one()) == b,
+            p.div(a) == b && a.neg().mul(b) == p.neg() && p.neg().div(b.neg()) == a,
+        ]
+        out.print("{n} by {k}: {sum(p)} {sum(q)} {sum(r)} {sum(a.sub(p))} {ok}")
+    }
+}

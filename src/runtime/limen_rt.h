@@ -2079,6 +2079,8 @@ W_RT double w_bytes_float(WStr *b, int64_t at, const char *where);
 W_RT int64_t w_float_bits(double x);
 W_RT WStr *w_hash_blocks(int64_t op, WStr *state, WStr *data, int64_t from, int64_t count);
 W_RT int64_t w_crc32(int64_t crc, WStr *data);
+W_RT WStr *w_big_mul(WStr *a, WStr *b, int64_t signs);
+W_RT WStr *w_big_div(WStr *a, WStr *b);
 W_RT WStr *w_runtime_stats(void);
 W_TLS_FN WStr *w_panic_where(void);
 W_RT double w_float_from_bits(int64_t n);
