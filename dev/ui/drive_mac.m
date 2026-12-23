@@ -25,6 +25,7 @@ static void picture(NSWindow *w) {
   if (shot < 8 && write(shots[shot++], d.bytes, d.length) < 0) perror("picture");
 }
 static NSMenuItem *line(NSMenu *m, NSInteger tag) {
+  if ([m isKindOfClass:LimenLater.class]) [(LimenLater *)m menuNeedsUpdate:m];   // as when it opens
   for (NSMenuItem *it in m.itemArray) {
     if (it.representedObject && it.tag == tag) return it;
     NSMenuItem *in = it.submenu ? line(it.submenu, tag) : nil;
@@ -34,6 +35,7 @@ static NSMenuItem *line(NSMenu *m, NSInteger tag) {
 }
 // The line that a step names, by its number or its words.
 static NSMenuItem *titled(NSMenu *m, NSString *s) {
+  if ([m isKindOfClass:LimenLater.class]) [(LimenLater *)m menuNeedsUpdate:m];   // as when it opens
   for (NSMenuItem *it in m.itemArray) {
     if (it.representedObject && [it.title isEqual:s]) return it;
     NSMenuItem *in = it.submenu ? titled(it.submenu, s) : nil;

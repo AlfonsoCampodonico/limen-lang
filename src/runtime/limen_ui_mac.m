@@ -185,6 +185,7 @@ static NSArray<NSString *> *ui_parts(NSString *s) {
 @property NSArray<NSNumber *> *heads;      // the line each item of the toolbar starts at
 @property (readonly) BOOL trails;          // the toolbar says where the window is, in the title's place
 @property NSInteger offer;                 // which of those Enter chooses
+@property NSInteger at;                    // the place it is at, until the window shows
 @property NSTableView *side;
 @property NSArray<NSString *> *searched;   // the text and hint of the field over the sidebar, or nothing
 @property NSSearchField *search;
@@ -2627,6 +2628,37 @@ static void ui_yield(SEL does) {
       it.keyEquivalent = @"";
     }
 }
+static void ui_menu(NSMenu *m, NSArray<NSString *> *f, NSUInteger *i, BOOL ours, SEL act);
+// The lines of a menu in a menu, made when it first opens: there may be
+// hundreds, seldom looked at, and all of them come again with each change of a
+// menu. Not where a line has a key, which counts though the menu is closed.
+@interface LimenLater : NSMenu <NSMenuDelegate>
+@property NSArray<NSString *> *fields;   // of all the menus, until it is made
+@property NSUInteger from;
+@property SEL act;
+@end
+@implementation LimenLater
+- (void)menuNeedsUpdate:(NSMenu *)m {
+  NSArray<NSString *> *f = self.fields;
+  if (!f) return;
+  self.fields = nil;
+  NSUInteger i = self.from;
+  ui_menu(self, f, &i, YES, self.act);
+}
+- (BOOL)menuHasKeyEquivalent:(NSMenu *)m forEvent:(NSEvent *)e target:(id *)to action:(SEL *)does { return NO; }
+@end
+// Past the lines of a menu, to its end; NO when one has a key.
+static BOOL ui_keyless(NSArray<NSString *> *f, NSUInteger *i) {
+  NSUInteger k = *i;
+  for (int deep = 0; k * 4 + 4 < f.count; k++) {
+    NSString *kind = f[k * 4 + 1];
+    if ([kind isEqual:@">"] && !deep--) break;
+    if ([kind isEqual:@"<"]) deep++;
+    if (f[k * 4 + 3].length) return NO;
+  }
+  *i = k;
+  return YES;
+}
 // `ours` is for a menu that is not one every program has; what is chosen
 // does `act`.
 static void ui_menu(NSMenu *m, NSArray<NSString *> *f, NSUInteger *i, BOOL ours, SEL act) {
@@ -2637,10 +2669,16 @@ static void ui_menu(NSMenu *m, NSArray<NSString *> *f, NSUInteger *i, BOOL ours,
     if ([kind isEqual:@"-"]) it = NSMenuItem.separatorItem;
     else it = [[NSMenuItem alloc] initWithTitle:text action:nil keyEquivalent:@""];
     if ([kind isEqual:@"<"]) {
-      NSMenu *sub = [[NSMenu alloc] initWithTitle:text];
+      LimenLater *sub = [[LimenLater alloc] initWithTitle:text];
       sub.autoenablesItems = NO;
       (*i)++;
-      ui_menu(sub, f, i, YES, act);
+      NSUInteger from = *i;
+      if (ui_keyless(f, i)) {
+        sub.fields = f;
+        sub.from = from;
+        sub.act = act;
+        sub.delegate = sub;
+      } else ui_menu(sub, f, i, YES, act);
       it.submenu = sub;
     } else if (![kind isEqual:@"-"]) {
       it.representedObject = text;
@@ -2815,6 +2853,11 @@ static void ui_named(LimenWin *w, NSString *name, BOOL on) {
 }
 // f is nil for no sidebar, which is not one with no places in it
 static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
+  if (!w.shown) {   // made as the window shows, once it has its size (ui_show)
+    w.places = f;
+    w.at = at;
+    return;
+  }
   NSRect frame = w.window.frame;
   BOOL had = w.side != nil;
   NSArray<NSString *> *was = w.places;
@@ -2872,6 +2915,7 @@ static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
       side.maximumThickness = 320;
       [split addSplitViewItem:side];
       [split addSplitViewItem:[NSSplitViewItem splitViewItemWithViewController:b]];
+      split.view.frame = NSMakeRect(0, 0, NSWidth(frame), NSHeight(frame));   // which the window takes on
       // the sidebar goes up beside the title
       w.window.styleMask |= NSWindowStyleMaskFullSizeContentView;
       w.window.contentViewController = split;
@@ -2882,7 +2926,7 @@ static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
       w.window.contentView = w.page;
     }
     // a new content brings a size of its own
-    [w.window setFrame:frame display:w.shown];
+    if (!NSEqualRects(w.window.frame, frame)) [w.window setFrame:frame display:w.window.visible];
     // the toolbar has the sidebar's button
     NSArray<NSString *> *tools = w.tools ?: @[];
     w.tools = nil;
@@ -2957,10 +3001,23 @@ static void ui_show(LimenWin *w, LimenUi *u) {
   BOOL sized = u.kind == 'v' || ui_writes(u);
   if (!w.shown) {
     // with a toolbar, though it has nothing in it, the title bar is the tall one
-    NSArray<NSString *> *tools = w.tools ?: @[];
+    NSArray<NSString *> *tools = w.tools ?: @[], *places = w.places;
     w.shown = YES;
-    w.tools = nil;
-    ui_tools(w, tools);
+    w.tools = tools;
+    if (places) {
+      // its size first, while there is nothing in it: each size lays out all
+      // that is
+      if (sized) {
+        w.window.styleMask |= NSWindowStyleMaskFullSizeContentView;
+        [w.window setContentSize:NSMakeSize(1100, 700)];
+      }
+      w.places = nil;
+      ui_side(w, w.at, places);   // and the toolbar
+      if (w.naming) ui_christen(w, w.naming);
+    } else {
+      w.tools = nil;
+      ui_tools(w, tools);
+    }
     // a window grows by its toolbar, but not where the sidebar goes up beside
     // it (a canvas has a size of its own, below)
     if (!sized && w.window.styleMask & NSWindowStyleMaskFullSizeContentView) {
@@ -2978,7 +3035,8 @@ static void ui_show(LimenWin *w, LimenUi *u) {
   // around it do, and wants a large one
   CGFloat room = sized ? 0 : UI_ROOM;
   if (!room && !w.window.visible) {
-    [w.window setContentSize:NSMakeSize(1100, 700)];
+    NSSize big = NSMakeSize(1100, 700);
+    if (!NSEqualSizes([w.window contentRectForFrameRect:w.window.frame].size, big)) [w.window setContentSize:big];
     if (!w.ident) [w.window center];
   }
   [NSLayoutConstraint activateConstraints:@[
@@ -3138,6 +3196,16 @@ static void ui_end(void) {
 // ---------- from Limen's tasks ----------
 
 // 0, or 1 when there is a window already
+// A window comes: the application starts meanwhile.
+void limen_ui_soon(const char *title) {
+  pthread_mutex_lock(&ui_mu);
+  if (!ui_wanted) {
+    ui_name = ui_string(title, strlen(title));
+    ui_wanted = YES;
+    pthread_cond_signal(&ui_cv);
+  }
+  pthread_mutex_unlock(&ui_mu);
+}
 int limen_ui_open(const char *title, UiEvent event) {
   pthread_mutex_lock(&ui_mu);
   BOOL busy = ui_isopen;
