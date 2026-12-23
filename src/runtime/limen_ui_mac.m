@@ -18,6 +18,7 @@ extern const WUiHooks *w_ui_hooks;
 #include "limen_ui_files.h"
 #include "limen_ui_clip.h"
 #include "limen_ui_font.h"
+#include "limen_ui_look.h"
 #include "limen_ui_draw.h"
 #include "limen_ui_ink.h"
 typedef void (*UiEvent)(int64_t id, int64_t seq, int64_t value, const char *text);
@@ -58,6 +59,81 @@ static NSImage *ui_icon(NSString *names, NSString *text) {
   return [NSImage imageWithSystemSymbolName:[names componentsSeparatedByString:@" "].firstObject accessibilityDescription:text];
 }
 
+// A place's title, and the steps it is in, which are tabs before it.
+static NSString *ui_steps(NSString *title, NSUInteger *steps) {
+  NSUInteger n = 0;
+  while (n < title.length && [title characterAtIndex:n] == '\t') n++;
+  if (steps) *steps = n;
+  return [title substringFromIndex:n];
+}
+// A line of a list or of the sidebar: an icon, a title and a note at its end,
+// or, without an icon, the note under the title.
+@interface LimenLine : NSTableCellView
+@property NSTextField *note;
+@property CGFloat side;
+@property NSLayoutConstraint *start, *startUnder;
+@property NSArray<NSLayoutConstraint *> *beside, *under;
+@end
+@implementation LimenLine
+- (instancetype)initWith:(CGFloat)side {
+  if (!(self = [super initWithFrame:NSZeroRect])) return nil;
+  self.identifier = @"line";
+  NSImageView *image = [[NSImageView alloc] init];
+  NSTextField *text = [NSTextField labelWithString:@""], *note = [NSTextField labelWithString:@""];
+  image.contentTintColor = NSColor.secondaryLabelColor;
+  note.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
+  note.textColor = NSColor.secondaryLabelColor;
+  for (NSTextField *k in @[text, note]) k.lineBreakMode = NSLineBreakByTruncatingTail;
+  [text setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+  [text setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+  for (NSView *k in @[image, text, note]) {
+    k.translatesAutoresizingMaskIntoConstraints = NO;
+    [self addSubview:k];
+  }
+  self.side = side;
+  self.start = [image.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:side];
+  self.startUnder = [text.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:side + 2];
+  self.start.active = YES;
+  [image.widthAnchor constraintEqualToConstant:20].active = YES;
+  [image.centerYAnchor constraintEqualToAnchor:self.centerYAnchor].active = YES;
+  self.beside = @[
+    [text.leadingAnchor constraintEqualToAnchor:image.trailingAnchor constant:6],
+    [text.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+    [note.leadingAnchor constraintEqualToAnchor:text.trailingAnchor constant:UI_NEAR],
+    [note.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-side - 2],
+    [note.firstBaselineAnchor constraintEqualToAnchor:text.firstBaselineAnchor]];
+  self.under = @[
+    self.startUnder,
+    [text.trailingAnchor constraintLessThanOrEqualToAnchor:self.trailingAnchor constant:-side - 2],
+    [text.bottomAnchor constraintEqualToAnchor:self.centerYAnchor constant:1],
+    [note.leadingAnchor constraintEqualToAnchor:text.leadingAnchor],
+    [note.trailingAnchor constraintLessThanOrEqualToAnchor:self.trailingAnchor constant:-side - 2],
+    [note.topAnchor constraintEqualToAnchor:self.centerYAnchor constant:2]];
+  self.imageView = image;
+  self.textField = text;
+  self.note = note;
+  return self;
+}
+- (void)icon:(NSString *)icon text:(NSString *)s note:(NSString *)n {
+  BOOL two = !icon.length && n.length;
+  [NSLayoutConstraint deactivateConstraints:two ? self.beside : self.under];
+  [NSLayoutConstraint activateConstraints:two ? self.under : self.beside];
+  self.imageView.image = icon.length ? ui_icon(icon, nil) : nil;
+  self.imageView.hidden = !icon.length;
+  self.textField.font = [NSFont systemFontOfSize:NSFont.systemFontSize weight:two ? NSFontWeightSemibold : NSFontWeightRegular];
+  NSUInteger steps;
+  self.textField.stringValue = ui_steps(s, &steps);
+  self.start.constant = self.side + 14 * (CGFloat)steps;
+  self.startUnder.constant = self.side + 2 + 14 * (CGFloat)steps;
+  self.note.stringValue = n;
+}
+@end
+// The line `s` says: its text alone, or an icon, a title and a note.
+static NSArray<NSString *> *ui_parts(NSString *s) {
+  NSArray<NSString *> *p = [s componentsSeparatedByString:@"\x1f"];
+  return p.count == 3 ? p : @[@"", s, @""];
+}
+
 // A window, and its menus as they came: the program has one menu bar, with
 // those of the window in front, or the first window's when it has none. Its
 // toolbar's fields too, four to a button, and its sidebar's, three to a
@@ -92,13 +168,6 @@ static void ui_named(LimenWin *w, NSString *name, BOOL on);
 - (void)setSelected:(BOOL)on { [super setSelected:on]; [self tint]; self.needsDisplay = YES; }
 - (void)didAddSubview:(NSView *)v { [super didAddSubview:v]; [self tint]; }
 @end
-// A place's title, and the steps it is in, which are tabs before it.
-static NSString *ui_steps(NSString *title, NSUInteger *steps) {
-  NSUInteger n = 0;
-  while (n < title.length && [title characterAtIndex:n] == '\t') n++;
-  if (steps) *steps = n;
-  return [title substringFromIndex:n];
-}
 @implementation LimenWin
 // Enter, and going elsewhere, take the name; Escape gives up.
 - (void)controlTextDidEndEditing:(NSNotification *)n {
@@ -166,70 +235,10 @@ static NSString *ui_steps(NSString *title, NSUInteger *steps) {
 // a place without an icon has two lines
 - (BOOL)noted:(NSInteger)i { return self.places[(NSUInteger)i * 3].length == 0; }
 - (CGFloat)tableView:(NSTableView *)t heightOfRow:(NSInteger)i { return [self noted:i] ? 44 : t.rowHeight; }
-- (NSView *)noted:(NSTableView *)t row:(NSInteger)i {
-  NSTableCellView *v = [t makeViewWithIdentifier:@"noted" owner:nil];
-  NSTextField *under;
-  if (!v) {
-    v = [[NSTableCellView alloc] init];
-    v.identifier = @"noted";
-    NSTextField *text = [NSTextField labelWithString:@""];
-    text.font = [NSFont systemFontOfSize:NSFont.systemFontSize weight:NSFontWeightSemibold];
-    under = [NSTextField labelWithString:@""];
-    under.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
-    under.textColor = NSColor.secondaryLabelColor;
-    under.tag = 1;
-    for (NSTextField *k in @[text, under]) {
-      k.translatesAutoresizingMaskIntoConstraints = NO;
-      k.lineBreakMode = NSLineBreakByTruncatingTail;
-      [k setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
-      [v addSubview:k];
-      [k.leadingAnchor constraintEqualToAnchor:v.leadingAnchor constant:4].active = YES;
-      [k.trailingAnchor constraintLessThanOrEqualToAnchor:v.trailingAnchor constant:-4].active = YES;
-    }
-    [text.bottomAnchor constraintEqualToAnchor:v.centerYAnchor constant:1].active = YES;
-    [under.topAnchor constraintEqualToAnchor:v.centerYAnchor constant:2].active = YES;
-    v.textField = text;
-  } else under = [v viewWithTag:1];
-  v.textField.stringValue = ui_steps(self.places[(NSUInteger)i * 3 + 1], NULL);
-  under.stringValue = self.places[(NSUInteger)i * 3 + 2];
-  return v;
-}
 - (NSView *)tableView:(NSTableView *)t viewForTableColumn:(NSTableColumn *)c row:(NSInteger)i {
-  if ([self noted:i]) return [self noted:t row:i];
-  NSTableCellView *v = [t makeViewWithIdentifier:@"place" owner:nil];
-  NSTextField *count;
-  if (!v) {
-    v = [[NSTableCellView alloc] init];
-    v.identifier = @"place";
-    NSImageView *image = [[NSImageView alloc] init];
-    NSTextField *text = [NSTextField labelWithString:@""];
-    count = [NSTextField labelWithString:@""];
-    count.textColor = NSColor.secondaryLabelColor;
-    count.tag = 1;
-    text.lineBreakMode = NSLineBreakByTruncatingTail;
-    [text setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
-    [text setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
-    for (NSView *k in @[image, text, count]) {
-      k.translatesAutoresizingMaskIntoConstraints = NO;
-      [v addSubview:k];
-      [k.centerYAnchor constraintEqualToAnchor:v.centerYAnchor].active = YES;
-    }
-    NSLayoutConstraint *in = [image.leadingAnchor constraintEqualToAnchor:v.leadingAnchor constant:2];
-    in.identifier = @"in";
-    [NSLayoutConstraint activateConstraints:@[
-      in,
-      [image.widthAnchor constraintEqualToConstant:20],
-      [text.leadingAnchor constraintEqualToAnchor:image.trailingAnchor constant:6],
-      [count.leadingAnchor constraintEqualToAnchor:text.trailingAnchor constant:6],
-      [count.trailingAnchor constraintEqualToAnchor:v.trailingAnchor constant:-4]]];
-    v.imageView = image;
-    v.textField = text;
-  } else count = [v viewWithTag:1];
-  v.imageView.image = ui_icon(self.places[(NSUInteger)i * 3], nil);
-  NSUInteger steps;
-  v.textField.stringValue = ui_steps(self.places[(NSUInteger)i * 3 + 1], &steps);
-  for (NSLayoutConstraint *k in v.constraints) if ([k.identifier isEqual:@"in"]) k.constant = 2 + 14 * (CGFloat)steps;
-  count.stringValue = self.places[(NSUInteger)i * 3 + 2];
+  LimenLine *v = [t makeViewWithIdentifier:@"line" owner:nil] ?: [[LimenLine alloc] initWith:2];
+  NSUInteger at = (NSUInteger)i * 3;
+  [v icon:self.places[at] text:self.places[at + 1] note:self.places[at + 2]];
   return v;
 }
 - (void)tableViewSelectionDidChange:(NSNotification *)n {
@@ -256,6 +265,66 @@ static LimenWindow *ui_target;
 @end
 @implementation LimenPage
 - (BOOL)isFlipped { return YES; }
+@end
+
+// The ground of a Group, with a line between each of its nodes and the next,
+// and its title over it.
+@interface LimenCard : NSView
+@end
+@implementation LimenCard
+- (BOOL)isFlipped { return YES; }
+- (void)layout { [super layout]; self.needsDisplay = YES; }
+- (void)drawRect:(NSRect)dirty {
+  if (!self.subviews.count) return;
+  [NSColor.quaternarySystemFillColor set];
+  [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:UI_ROUND yRadius:UI_ROUND] fill];
+  [NSColor.separatorColor set];
+  CGFloat was = -1, thin = 1 / MAX(self.window.backingScaleFactor, 1);
+  for (NSView *k in [self.subviews sortedArrayUsingComparator:^(NSView *a, NSView *b) { return NSMinY(a.frame) < NSMinY(b.frame) ? NSOrderedAscending : NSOrderedDescending; }]) {
+    if (was >= 0) NSRectFillUsingOperation(NSMakeRect(UI_CARD_SIDE, round((was + NSMinY(k.frame)) / 2), NSWidth(self.bounds) - UI_CARD_SIDE * 2, thin), NSCompositingOperationSourceOver);
+    was = NSMaxY(k.frame);
+  }
+}
+@end
+@interface LimenGroup : NSView
+@property NSTextField *title;
+@property LimenCard *card;
+@property NSLayoutConstraint *close;   // the card at the top, without a title
+@end
+@implementation LimenGroup
+- (instancetype)init {
+  if (!(self = [super initWithFrame:NSZeroRect])) return nil;
+  self.title = [NSTextField labelWithString:@""];
+  self.title.font = [NSFont systemFontOfSize:NSFont.systemFontSize weight:NSFontWeightSemibold];
+  self.title.lineBreakMode = NSLineBreakByTruncatingTail;
+  [self.title setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+  self.card = [[LimenCard alloc] init];
+  for (NSView *k in @[self.title, self.card]) {
+    k.translatesAutoresizingMaskIntoConstraints = NO;
+    [self addSubview:k];
+    [k.leadingAnchor constraintEqualToAnchor:self.leadingAnchor].active = YES;
+    [k.trailingAnchor constraintEqualToAnchor:self.trailingAnchor].active = YES;
+  }
+  [self.title.topAnchor constraintEqualToAnchor:self.topAnchor].active = YES;
+  [self.card.bottomAnchor constraintEqualToAnchor:self.bottomAnchor].active = YES;
+  NSLayoutConstraint *apart = [self.card.topAnchor constraintEqualToAnchor:self.title.bottomAnchor constant:UI_NEAR];
+  apart.priority = NSLayoutPriorityRequired - 2;
+  apart.active = YES;
+  self.close = [self.card.topAnchor constraintEqualToAnchor:self.topAnchor];
+  NSLayoutConstraint *none = [self.card.heightAnchor constraintEqualToConstant:0];
+  none.priority = 5;   // with nothing in it
+  none.active = YES;
+  [self named:@""];
+  return self;
+}
+- (void)named:(NSString *)s {
+  self.title.stringValue = s;
+  self.title.hidden = !s.length;
+  self.close.active = !s.length;
+  self.card.accessibilityElement = s.length > 0;
+  self.card.accessibilityRole = NSAccessibilityGroupRole;
+  self.card.accessibilityLabel = s;
+}
 @end
 
 // An image, or the words for it, which then give the size.
@@ -532,22 +601,24 @@ static void sketch_marks(const UiSketch *k) {
   return NO;
 }
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)t { return (NSInteger)self.rows.count; }
+- (CGFloat)tableView:(NSTableView *)t heightOfRow:(NSInteger)i {
+  NSArray<NSString *> *p = ui_parts(self.rows[(NSUInteger)i]);
+  return !p[0].length && p[2].length ? 44 : UI_LINE;
+}
 - (NSView *)tableView:(NSTableView *)t viewForTableColumn:(NSTableColumn *)c row:(NSInteger)i {
-  NSTableCellView *v = [t makeViewWithIdentifier:@"row" owner:nil];
+  NSArray<NSString *> *p = ui_parts(self.rows[(NSUInteger)i]);
+  // a list of texts alone has them where the others have their icons
+  NSString *name = p[0].length || p[2].length ? @"line" : @"row";
+  LimenLine *v = [t makeViewWithIdentifier:name owner:nil];
   if (!v) {
-    v = [[NSTableCellView alloc] init];
-    v.identifier = @"row";
-    NSTextField *l = [NSTextField labelWithString:@""];
-    l.lineBreakMode = NSLineBreakByTruncatingTail;
-    l.translatesAutoresizingMaskIntoConstraints = NO;
-    [v addSubview:l];
-    v.textField = l;
-    [NSLayoutConstraint activateConstraints:@[
-      [l.leadingAnchor constraintEqualToAnchor:v.leadingAnchor constant:2],
-      [l.trailingAnchor constraintEqualToAnchor:v.trailingAnchor constant:-2],
-      [l.centerYAnchor constraintEqualToAnchor:v.centerYAnchor]]];
+    v = [[LimenLine alloc] initWith:2];
+    v.identifier = name;
+    if ([name isEqual:@"row"]) v.beside = @[
+      [v.textField.leadingAnchor constraintEqualToAnchor:v.leadingAnchor constant:4],
+      [v.textField.trailingAnchor constraintEqualToAnchor:v.trailingAnchor constant:-4],
+      [v.textField.centerYAnchor constraintEqualToAnchor:v.centerYAnchor]];
   }
-  v.textField.stringValue = self.rows[(NSUInteger)i];
+  [v icon:p[0] text:p[1] note:p[2]];
   return v;
 }
 - (void)tableViewSelectionDidChange:(NSNotification *)n { [self did:((NSTableView *)self.inner).selectedRow text:""]; }
@@ -1230,7 +1301,7 @@ static void ui_ground(NSScrollView *s) {
   s.drawsBackground = YES;
   s.backgroundColor = NSColor.quaternarySystemFillColor;
   s.wantsLayer = YES;
-  s.layer.cornerRadius = 10;
+  s.layer.cornerRadius = UI_ROUND;
   s.layer.masksToBounds = YES;
 }
 static NSScrollView *scrolled(NSView *x, BOOL frame) {
@@ -1362,10 +1433,20 @@ static void ui_new(int ident, char kind) {
       x = s;
       break;
     }
-    case 'h': case 'l': {
+    case 'g': {
+      LimenGroup *g = [[LimenGroup alloc] init];
+      u.inner = g.card;
+      x = g;
+      break;
+    }
+    case 'h': case 'l': case 'n': {
       NSTextField *l = [NSTextField wrappingLabelWithString:@""];
-      l.selectable = kind == 'l';
-      if (kind == 'h') l.font = [NSFont boldSystemFontOfSize:NSFont.systemFontSize * 1.3];
+      l.selectable = kind != 'h';
+      if (kind == 'h') l.font = [NSFont boldSystemFontOfSize:[NSFont preferredFontForTextStyle:NSFontTextStyleTitle2 options:@{}].pointSize];
+      if (kind == 'n') {
+        l.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
+        l.textColor = NSColor.secondaryLabelColor;
+      }
       x = l;
       break;
     }
@@ -1379,7 +1460,7 @@ static void ui_new(int ident, char kind) {
       t.editable = NO;
       t.richText = NO;
       t.drawsBackground = NO;
-      t.textContainerInset = NSMakeSize(6, 10);
+      t.textContainerInset = NSMakeSize(UI_CARD_SIDE - 5, 10);   // the container has 5 of its own
       t.font = ui_fixed(NSFont.smallSystemFontSize, 0);
       u.inner = t;
       x = s;
@@ -1517,9 +1598,9 @@ static void ui_new(int ident, char kind) {
   u.outer = x;
   if (!u.inner) u.inner = x;
   // only a widget that says so takes the space left
-  BOOL small = strchr("abkoid", kind) != NULL, line = small || strchr("lhfp", kind);
+  BOOL small = strchr("abkoid", kind) != NULL, line = small || strchr("lhnfp", kind);
   if (line) [x setContentHuggingPriority:NSLayoutPriorityRequired - 1 forOrientation:NSLayoutConstraintOrientationVertical];
-  if (strchr("lhk", kind)) [x setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+  if (strchr("lhnk", kind)) [x setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
   ui_all[@(ident)] = u;
 }
 // How an image's height goes with its width: as in the picture, though one
@@ -1585,8 +1666,8 @@ static BOOL ui_writes(LimenUi *u) {
   return NO;
 }
 // Where a container's children stand, said again after each change of them:
-// one after the other, 8 points apart in a Row and 12 in a Column, and those
-// that grow share alike what the rest leave.
+// one after the other, by limen_ui_look.h, and those that grow share alike
+// what the rest leave.
 static void ui_arrange(LimenUi *box) {
   [NSLayoutConstraint deactivateConstraints:box.place];
   [box.place removeAllObjects];
@@ -1601,13 +1682,14 @@ static void ui_arrange(LimenUi *box) {
     [NSLayoutConstraint activateConstraints:cs];
     return;
   }
-  BOOL row = box.kind == 'r', wide = box.kind == 'c' && ui_writes(box);
-  CGFloat foot = 0;
+  BOOL row = box.kind == 'r', card = box.kind == 'g', wide = box.kind == 'c' && ui_writes(box);
+  CGFloat gap = row ? UI_NEAR : card ? UI_CARD_LINE * 2 : UI_GAP, foot = card ? UI_CARD_LINE : 0;
+  if (card) in.needsDisplay = YES;
   LimenUi *grown = nil;
   NSView *drawn = nil;
   for (LimenUi *k in box.kids) {
     NSView *v = k.outer;
-    BOOL small = strchr("abkoid", k.kind) != NULL, line = small || strchr("lhfp", k.kind);
+    BOOL small = strchr("abkoid", k.kind) != NULL, line = small || strchr("lhnfp", k.kind);
     // one that grows does not hold on to its own size
     BOOL picture = k.kind == 'i' || k.kind == 'd', fills = k.grow && (row || picture);
     if (small) [v setContentHuggingPriority:fills ? 1 : NSLayoutPriorityRequired - 1 forOrientation:NSLayoutConstraintOrientationHorizontal];
@@ -1615,7 +1697,7 @@ static void ui_arrange(LimenUi *box) {
     // nor does a Scroll that grows downwards ask for the height of what it holds
     if (k.kind == 's') k.whole.active = row || !k.grow;
     if (row) {
-      [cs addObject:last ? [v.leadingAnchor constraintEqualToAnchor:last.trailingAnchor constant:8] : [v.leadingAnchor constraintEqualToAnchor:in.leadingAnchor]];
+      [cs addObject:last ? [v.leadingAnchor constraintEqualToAnchor:last.trailingAnchor constant:gap] : [v.leadingAnchor constraintEqualToAnchor:in.leadingAnchor]];
       if (line) {
         [cs addObject:[v.centerYAnchor constraintEqualToAnchor:in.centerYAnchor]];
         [cs addObject:[v.topAnchor constraintGreaterThanOrEqualToAnchor:in.topAnchor]];
@@ -1627,9 +1709,9 @@ static void ui_arrange(LimenUi *box) {
     } else {
       // what is over or under one that goes to the edges keeps off them
       BOOL off = wide && k.kind != 'v' && !ui_writes(k);
-      CGFloat side = off ? 14 : 0;
-      foot = off ? 10 : 0;
-      [cs addObject:last ? [v.topAnchor constraintEqualToAnchor:last.bottomAnchor constant:12] : [v.topAnchor constraintEqualToAnchor:in.topAnchor constant:foot]];
+      CGFloat side = card ? UI_CARD_SIDE : off ? UI_CARD_SIDE : 0;
+      if (!card) foot = off ? 10 : 0;
+      [cs addObject:last ? [v.topAnchor constraintEqualToAnchor:last.bottomAnchor constant:gap] : [v.topAnchor constraintEqualToAnchor:in.topAnchor constant:foot]];
       [cs addObject:[v.leadingAnchor constraintEqualToAnchor:in.leadingAnchor constant:side]];
       [cs addObject:small && !fills ? [v.trailingAnchor constraintLessThanOrEqualToAnchor:in.trailingAnchor constant:-side] : [v.trailingAnchor constraintEqualToAnchor:in.trailingAnchor constant:-side]];
       if (k.grow && grown) [cs addObject:[v.heightAnchor constraintEqualToAnchor:grown.outer.heightAnchor]];
@@ -1695,7 +1777,8 @@ static void ui_text(LimenUi *u, NSString *s, BOOL more) {
       if (end) [t scrollRangeToVisible:NSMakeRange(all.length, 0)];
       break;
     }
-    case 'h': case 'l': ((NSTextField *)u.inner).stringValue = s; break;
+    case 'g': [(LimenGroup *)u.outer named:s]; break;
+    case 'h': case 'l': case 'n': ((NSTextField *)u.inner).stringValue = s; break;
     case 'd': case 'e': case 'v': u.inner.accessibilityLabel = s; break;
     case 'i':
       u.inner.accessibilityLabel = s;
@@ -1977,7 +2060,7 @@ static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
       }
       w.search = q;
       w.plain = @[[s.topAnchor constraintEqualToAnchor:all.topAnchor]];
-      w.under = @[[s.topAnchor constraintEqualToAnchor:q.bottomAnchor constant:6]];
+      w.under = @[[s.topAnchor constraintEqualToAnchor:q.bottomAnchor constant:UI_NEAR]];
       [NSLayoutConstraint activateConstraints:@[
         [q.topAnchor constraintEqualToAnchor:all.safeAreaLayoutGuide.topAnchor constant:4],
         [q.leadingAnchor constraintEqualToAnchor:all.leadingAnchor constant:10],
@@ -2099,7 +2182,7 @@ static void ui_show(LimenWin *w, LimenUi *u) {
   NSLayoutGuide *safe = page.safeAreaLayoutGuide;
   // a canvas alone fills the window to its edges, as an editor and what is
   // around it do, and wants a large one
-  CGFloat room = sized ? 0 : 20;
+  CGFloat room = sized ? 0 : UI_ROOM;
   if (!room && !w.window.visible) {
     [w.window setContentSize:NSMakeSize(1100, 700)];
     if (!w.ident) [w.window center];

@@ -4814,7 +4814,9 @@ fn main(root: Root) -> Result[(), IoError] {
 | --- | --- |
 | `Column(nodes)`, `Row(nodes)` | the nodes one above the other, or side by side |
 | `Scroll(node)` | the node, scrolling up and down when it is too tall |
+| `Group(title, nodes)` | nodes that belong together: a line each on a ground of their own, with a thin line between one and the next, and `title` over it, `""` for none |
 | `Label(text)`, `Heading(text)` | text |
+| `Note(text)` | text that matters less, small and faint: a count, a status, an explanation |
 | `Text(text)` | text in a fixed-width font that scrolls, such as a log: it stays at its end as it grows, unless the user has scrolled up |
 | `Button(text, msg)`, `DefaultButton(text, msg)` | a button that sends `msg`; Enter in a field presses the default one |
 | `Field(text, hint, fn(Str) -> M)` | one line of text to edit |
@@ -4822,6 +4824,7 @@ fn main(root: Root) -> Result[(), IoError] {
 | `Choice(texts, chosen, fn(Int) -> M)` | one of several, by index |
 | `Progress(x)` | a bar, from 0.0 to 1.0 |
 | `Rows(texts, chosen, fn(Int) -> M)` | lines to pick one from; `chosen` is an `Option[Int]`. Only the lines in sight have widgets, so there can be many thousands |
+| `Listed(places, chosen, fn(Int) -> M)` | the same with a `ui.Place` for each line (Toolbar and sidebar, below): an icon, a title and a small text at the end, or a title with a text under it |
 | `Image(data, text)` | a picture: `data` is a PNG or JPEG file's bytes, from `embed_bytes`, `Fs.read_bytes` or a request. It is as large as it is in pixels, or smaller, in its shape, where there is less room. `text` says what it shows, for screen readers, and stands in its place when `data` is not a picture. Other formats may work on one platform and not on the other |
 | `IconButton(icon, text, msg)` | a button that is a small picture; `text` says what it does, for screen readers and under the pointer |
 | `Drawing(sketch, text)` | shapes the program draws (Drawing, below); `text` says what they show, for screen readers |
@@ -4840,6 +4843,18 @@ fn main(root: Root) -> Result[(), IoError] {
 | `Windows(node, windows)` | the node, and other windows beside this one: around the whole view only |
 
 `Node` may gain variants (`..`, section 18).
+
+**How it looks.** The widgets, fonts and colours are the platform's own, light and dark, and follow the user's settings. What lies between them is the same in every program, so a view says what a thing is and not how large or in which colour:
+
+| | macOS, Linux | iOS |
+| --- | --- | --- |
+| around the page | 20 | 16 |
+| between the nodes of a `Column` | 12 | 16 |
+| between the nodes of a `Row`, and a title and its `Group` | 8 | 8 |
+| a line of a list, at least | 30 | 44 |
+| the corners of a `Group`, a list and a `Text` | 10 | 22 |
+
+in points (`src/runtime/limen_ui_look.h`). There are four sizes of text: `Heading` for the page, a `Group`'s title, `Label` for the rest, and `Note` for what matters less. The accent colour is for what is chosen and for the `DefaultButton` alone, of which a page has one. Settings go in a `Group`, a `Row` each with the control at its end; things to pick from in `Listed`; what the page says about itself, such as how many there are, in a `Note` at its foot.
 
 **Menus.** A `ui.Menu[M]` is `Menu(title, entries)`, and an entry is `Item(text, keys, msg)`, `Tick(text, keys, on, msg)` with a tick or room for one, `Off(entry)`, shown but not for use, `Line`, or `Submenu(menu)`; `Menu` and `Entry` may gain variants. `keys` is one letter, digit or sign, pressed with the platform's command key from anywhere in the window: `"S"` is Command-S on macOS and Ctrl+S on Linux. `"shift+S"` and `"alt+S"` ask for those keys too, and `""` is for none. Like the rest of the view the menus follow the state: a line that is chosen sends its message only if the menus of the state at that moment still have it, and for use.
 

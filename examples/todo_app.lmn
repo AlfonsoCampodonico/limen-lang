@@ -82,8 +82,8 @@ fn view(t: Todo) -> ui.Node[Msg] {
             ui.Grow(ui.Field(t.draft, "What needs doing?", |s| Typed(s))),
             if t.draft.trim() == "" { ui.Disabled(add) } else { add },
         ]),
-        ui.Grow(ui.Scroll(ui.Column(rows))),
-        ui.Label(if t.trouble != "" { t.trouble } else { "{left} to do" }),
+        ui.Grow(ui.Scroll(ui.Group("", rows))),
+        if t.trouble != "" { ui.Label(t.trouble) } else { ui.Note("{left} to do") },
     ]))))
 }
 

@@ -98,7 +98,7 @@ fn view(a: App) -> ui.Node[Msg] {
         ui.Grow(ui.Clickable(chart(a), words(a), |x, y| Clicked(x, y))),
         ui.Row([
             ui.Check("Average", a.average, |on| Average(on)),
-            ui.Label(match a.at {
+            ui.Note(match a.at {
                 Some(i) => "{a.months[i].name}: {a.months[i].cost:.2}",
                 None => "Click a bar",
             }),

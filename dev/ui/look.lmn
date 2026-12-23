@@ -1,0 +1,96 @@
+// Every widget as a program would use it, to see how they look together: the
+// measures are src/runtime/limen_ui_look.h's. For pictures of it,
+//   sh dev/ui/drive.sh LIMEN dev/ui/look.lmn "1500 p;2000 s1;3000 p;3500 q"
+use ui
+
+struct App {
+    at: Int,
+    name: Str,
+    region: Int,
+    on: List[Bool],
+    row: Option[Int],
+}
+
+enum Msg {
+    Go(Int),
+    Name(Str),
+    Region(Int),
+    Turn(Int, Bool),
+    Pick(Int),
+    Nothing,
+}
+
+fn view(a: App) -> ui.Node[Msg] {
+    let places = [
+        ui.Place(ui.Gear, "Settings"),
+        ui.Counted(ui.Server, "Nodes", "5"),
+        ui.Counted(ui.Terminal, "Log", "3"),
+    ]
+    let tools = [ui.Action(ui.Reload, "Reload", Nothing), ui.Space, ui.NoAction(ui.Trash, "Delete")]
+    ui.Toolbar(tools, ui.Sidebar(places, a.at, |i| Go(i), match a.at {
+        0 => settings(a),
+        1 => nodes(a),
+        _ => log(),
+    }))
+}
+
+fn settings(a: App) -> ui.Node[Msg] {
+    let turn = |i: Int, text: Str| ui.Check(text, a.on[i], |on| Turn(i, on))
+    ui.Column([
+        ui.Group("Cluster", [
+            ui.Row([ui.Label("Name"), ui.Grow(ui.Field(a.name, "What it is called", |s| Name(s)))]),
+            ui.Row([ui.Grow(ui.Label("Region")), ui.Choice(["Frankfurt", "Virginia", "Singapore"], a.region, |i| Region(i))]),
+            ui.Row([ui.Grow(ui.Label("Version")), ui.Note("1.36.1")]),
+        ]),
+        ui.Group("Upkeep", [
+            turn(0, "Upgrade by itself"),
+            turn(1, "Tell me when a node is not ready"),
+            ui.Disabled(turn(2, "Keep old nodes")),
+        ]),
+        ui.Note("Upgrades happen at night, one node after another."),
+        ui.Progress(0.4),
+        ui.Row([ui.Grow(ui.Label("")), ui.Button("Revert", Nothing), ui.DefaultButton("Save", Nothing)]),
+    ])
+}
+
+fn nodes(a: App) -> ui.Node[Msg] {
+    let lines = [
+        ui.Counted(ui.Warning, "node-3", "Not ready"),
+        ui.Counted(ui.Server, "node-1", "Ready, 41 pods"),
+        ui.Counted(ui.Server, "node-2", "Ready, 38 pods"),
+        ui.Counted(ui.Server, "node-4", "Ready, 12 pods"),
+        ui.Counted(ui.Server, "node-5", "Ready, 9 pods"),
+    ]
+    ui.Column([
+        ui.Heading("Nodes"),
+        ui.Grow(ui.Listed(lines, a.row, |i| Pick(i))),
+        ui.Heading("Images"),
+        ui.Grow(ui.Listed([ui.Noted("registry.example/shop", "212 MB, pulled today"), ui.Noted("registry.example/cart", "98 MB, pulled last week")], None, |_| Nothing)),
+        ui.Note("5 nodes, 1 not ready"),
+    ])
+}
+
+fn log() -> ui.Node[Msg] {
+    ui.Column([
+        ui.Heading("Log"),
+        ui.Grow(ui.Text("12:00:01  node-3 stopped answering\n12:00:31  node-3 is not ready\n12:05:31  moving its pods")),
+        ui.Rows(["Today", "Yesterday", "Last week"], Some(0), |_| Nothing),
+    ])
+}
+
+fn step(mut a: App, m: Msg) {
+    match m {
+        Go(i) => { a.at = i },
+        Name(s) => { a.name = s },
+        Region(i) => { a.region = i },
+        Turn(i, on) => { a.on[i] = on },
+        Pick(i) => { a.row = Some(i) },
+        Nothing => {},
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let first = App { at: 0, name: "production", region: 0, on: [true, true, false], row: Some(0) }
+    ui.run(root.ui, "Cluster", first, channel(0), view, step)?
+    Ok(())
+}
