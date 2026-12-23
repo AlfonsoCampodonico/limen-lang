@@ -693,6 +693,9 @@ fn read_some(self: Client, by: By) -> Result[(), IoError] {
                 r
             })
         },
+        // a server that closes with something unread resets the connection
+        Err(Failed("Connection reset by peer")) => (self.hub.update)(|s| fail(s, -1, "the server closed the connection")),
+        Err(Failed(m)) => (self.hub.update)(|s| fail(s, -1, m)),
         Err(e) => (self.hub.update)(|s| fail(s, -1, "{e}")),
     }
     let sent = self.send(st.out)
