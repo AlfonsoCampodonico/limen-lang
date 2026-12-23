@@ -96,7 +96,7 @@
         "LIMEN_CACHE": "@CASE@/own-cache"
       },
       "exit": 0,
-      "stdout": "limen: a program that uses `Simd` or calls C libraries needs a C compiler, and `cc` is not on the PATH: install one or set CC\n2\nlimen: no C compiler (`cc`), which this program needs, so it is interpreted, as `limen eval` does\n20\nlimen: this build needs a C compiler, and `cc` is not on the PATH: install one or set CC\nlimen: a `--quick` or `--dev` build needs none\n2\n"
+      "stdout": "limen: a program that uses `Simd`, calls C libraries, or uses OpenSSL 3 or SQLite where they are not installed, needs a C compiler, and `cc` is not on the PATH: install one or set CC\n2\nlimen: no C compiler (`cc`), which this program needs, so it is interpreted, as `limen eval` does\n20\nlimen: this build needs a C compiler, and `cc` is not on the PATH: install one or set CC\nlimen: a `--quick` or `--dev` build needs none\n2\n"
     },
     {
       "name": "LIMEN_LINK=cc has it link",

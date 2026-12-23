@@ -1316,7 +1316,7 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, or
             no_compiler()
         } else {
             let own = native_for(n, None, exec, env).starts_with("Linux")
-            let code = need_cc(err, n, if own && (m.dev || m.quick) && units_build(n, m) { "a program that uses `Simd` or calls C libraries" } else { "this build" })
+            let code = need_cc(err, n, if own && (m.dev || m.quick) && units_build(n, m) { "a program that uses `Simd`, calls C libraries, or uses OpenSSL 3 or SQLite where they are not installed," } else { "this build" })
             if own && !m.dev && !m.quick && !m.tests {
                 err.print("limen: a `--quick` or `--dev` build needs none")
             }
