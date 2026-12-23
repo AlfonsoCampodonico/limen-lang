@@ -68,7 +68,10 @@ static NSString *ui_string(const char *p, size_t len) {
 static NSMutableDictionary<NSNumber *, LimenUi *> *ui_all;
 
 // The first of an icon's two names is Apple's.
-static UIImage *ui_icon(NSString *names) { return [UIImage systemImageNamed:[names componentsSeparatedByString:@" "].firstObject]; }
+static UIImage *ui_icon(NSString *names) {
+  if ([names hasPrefix:@"="]) return nil;   // letters: its words say it
+  return [UIImage systemImageNamed:[names componentsSeparatedByString:@" "].firstObject];
+}
 // a place's title without the tabs that say how far in it is
 static NSString *ui_flat(NSString *s) { return [s stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"\t"]]; }
 
@@ -85,7 +88,7 @@ static NSString *ui_flat(NSString *s) { return [s stringByTrimmingCharactersInSe
 @property NSString *title;
 @property UIView *page;
 @property UIColor *ground;   // behind the page: another where there are lists and groups
-@property NSArray<NSString *> *menus, *tools, *places;
+@property NSArray<NSString *> *menus, *tools, *marks, *places;
 @property NSArray<NSString *> *searched;        // the search field's text and hint, or nothing
 @property UISearchController *search;
 @property NSInteger at;
@@ -492,6 +495,23 @@ static void sketch_marks(const UiSketch *k) {
   if (!ui_applying) self.typed = self.seq;
 }
 - (void)textViewDidChangeSelection:(UITextView *)t { [self wrote]; }
+// The buttons beside a selection are in the menu that iOS shows there.
+- (UIMenu *)textView:(UITextView *)t editMenuForTextInRange:(NSRange)r suggestedActions:(NSArray<UIMenuElement *> *)had API_AVAILABLE(ios(16.0)) {
+  LimenWin *w = ui_win_of(t);
+  if (self.kind != 'e' || !r.length || w.marks.count < 4) return nil;
+  NSMutableArray<UIMenuElement *> *all = [NSMutableArray array];
+  int win = w.ident;
+  for (NSUInteger i = 0; i * 4 + 3 < w.marks.count; i++) {
+    NSString *text = w.marks[i * 4 + 2], *how = w.marks[i * 4 + 3];
+    if ([w.marks[i * 4] isEqual:@"-"]) continue;
+    UIAction *x = [UIAction actionWithTitle:text image:ui_icon(w.marks[i * 4 + 1]) identifier:nil handler:^(UIAction *a) { ui_event(-10, win, (int64_t)i, text.UTF8String); }];
+    if ([how containsString:@"t"]) x.state = UIMenuElementStateOn;
+    if (![how containsString:@"u"]) x.attributes = UIMenuElementAttributesDisabled;
+    [all addObject:x];
+  }
+  UIMenu *format = [UIMenu menuWithTitle:@"Format" children:all];
+  return [UIMenu menuWithChildren:[had arrayByAddingObject:format]];
+}
 - (void)wrote {
   if (ui_applying || self.kind != 'e') return;
   self.seq++;   // what the program says from before this is late
@@ -1308,7 +1328,7 @@ static void ui_name(LimenWin *w, NSArray<NSString *> *f) {
 static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
   unichar op = [f[0] characterAtIndex:0];
   if (op == 'N') { ui_new(f[1].intValue, (char)[f[2] characterAtIndex:0]); return; }
-  if (op == 'W' || op == 'X' || op == 'M' || op == 'C' || op == 'B' || op == 'S' || op == 'Q' || op == 'L') {   // a window's
+  if (op == 'W' || op == 'X' || op == 'M' || op == 'C' || op == 'B' || op == 'S' || op == 'Q' || op == 'L' || op == 'Z') {   // a window's
     LimenWin *w = ui_wins[@(f[1].intValue)];
     NSArray<NSString *> *rest = [f subarrayWithRange:NSMakeRange(2, f.count - 2)];
     if (op == 'W') {
@@ -1320,6 +1340,7 @@ static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
     else if (op == 'C') ui_show(w, ui_get(f[2]));
     else if (op == 'B') { w.tools = rest; ui_top(w); }
     else if (op == 'M') { w.menus = rest; ui_top(w); }
+    else if (op == 'Z') w.marks = rest;
     else if (op == 'L') ui_name(w, rest);
     else if (op == 'Q') { w.searched = rest; ui_search(w); }
     else if (op == 'S') ui_side(w, rest.count ? rest[0].integerValue : -1, rest.count > 1 ? [rest subarrayWithRange:NSMakeRange(1, rest.count - 1)] : @[]);

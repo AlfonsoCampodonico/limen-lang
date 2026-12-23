@@ -102,6 +102,13 @@ static void act(const char *c) {
     else fprintf(stderr, "ui drive: no menu line %s\n", c + 1);
     return;
   }
+  if (c[0] == 'j') {
+    for (NSView *k in nth('e', 0).inner.subviews)
+      if ([k isKindOfClass:LimenBar.class] && !k.hidden)
+        for (NSButton *b in ((LimenBar *)k).row.arrangedSubviews) if ([b isKindOfClass:NSButton.class] && b.tag == atoi(c + 1)) { [b performClick:nil]; return; }
+    fprintf(stderr, "ui drive: no button %s beside a selection\n", c + 1);
+    return;
+  }
   if (c[0] == 'b') {
     for (NSToolbarItem *it in ui_window.toolbar.items)
       if ([it isKindOfClass:NSToolbarItemGroup.class]) {
@@ -162,6 +169,12 @@ static void act(const char *c) {
       NSEvent *e = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:x.windowNumber context:nil
                                   characters:@"\r" charactersIgnoringModifiers:@"\r" isARepeat:NO keyCode:36];
       if (![x performKeyEquivalent:e]) [x sendEvent:e];
+      break;
+    }
+    case 'h': {
+      int a = 0, b = 0;
+      sscanf(text, "%d %d", &a, &b);
+      ((NSTextView *)u.inner).selectedRange = NSMakeRange((NSUInteger)a, (NSUInteger)(b - a));
       break;
     }
     case 'z': [(LimenEditor *)u.inner undo:nil]; break;
