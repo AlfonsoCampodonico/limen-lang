@@ -30,6 +30,7 @@ pub fn file(f: ast.File, mut next: Int) -> ast.File {
 
 pub fn item(i: ast.Item, mut next: Int) -> ast.Item {
     match i {
+        IUnit(_) => i,
         IFn(d) => {
             let d = function(d, mut next)
             IFn(d)
@@ -84,6 +85,10 @@ pub fn expr(e: ast.Expr, mut next: Int) -> ast.Expr {
     next = next + 1
     let desc = match e.desc {
         EInt(_) | EFloat(_) | EBool(_) | EUnit | EVar(_) => e.desc,
+        EMeasure(a, u) => {
+            let a = expr(a, mut next)
+            EMeasure(a, u)
+        },
         EStr(parts) => {
             let mut out: List[ast.StrPart] = []
             for part in parts {

@@ -339,10 +339,85 @@ fn parse_type1(p: Parser) -> Parsed[ast.TyExpr] {
             } else {
                 (first, p)
             }
-            let (args, p) = type_args(p)?
+            let (args, p) = if ast.is_number_type(name) && p.is_sym("[") && !p.nl() {
+                let (u, p) = parse_unit(p.skip())?
+                ([u], p.need("]")?)
+            } else {
+                type_args(p)?
+            }
             Ok((ast.TyExpr { desc: TyName(name, args), span: merge(start, p.last_span()) }, p))
         },
         _ => Err(p.unexpected(t, "a type")),
+    }
+}
+
+// The unit of a number type, `MB/s` in `Float[MB/s]`: units multiplied and
+// divided, each to a power of at least 1; `1/s` has none on top.
+fn parse_unit(p0: Parser) -> Parsed[ast.TyExpr] {
+    let start = p0.span()
+    let mut p = p0
+    let mut out: List[ast.TyExpr] = []
+    let mut sign = 1
+    if p.kind() == IntLit(1) && p.next_kind() == Symbol("/") {
+        p = p.skip().skip()
+        sign = -1
+    }
+    while true {
+        match p.kind() {
+            Ident(_) => {},
+            _ => {
+                return Err(p.expected("a unit, as in `Int[ms]`"))
+            },
+        }
+        let (name, next) = unit_name(p)?
+        p = next
+        let mut power = 1
+        if p.is_sym("^") {
+            p = p.skip()
+            match p.kind() {
+                IntLit(k) if k >= 1 && k <= 99 => {
+                    power = k
+                    p = p.skip()
+                },
+                _ => {
+                    return Err(p.expected("a power from 1 to 99"))
+                },
+            }
+        }
+        out.push(ast.unit_factor(name.text, sign * power, name.span))
+        if p.is_sym("*") {
+            sign = 1
+        } else if p.is_sym("/") {
+            sign = -1
+        } else {
+            break
+        }
+        p = p.skip()
+    }
+    Ok((ast.unit_type(out, merge(start, p.last_span())), p))
+}
+
+// `ms`, or `kube.mcpu` from another module.
+fn unit_name(p: Parser) -> Parsed[ast.Name] {
+    let (a, p) = p.expect_ident()?
+    if p.is_sym(".") {
+        let (b, p) = p.skip().expect_ident()?
+        Ok((ast.Name { text: a.text + "." + b.text, span: merge(a.span, b.span) }, p))
+    } else {
+        Ok((a, p))
+    }
+}
+
+// The number literal `lit` at `p`, with its unit when one is written right
+// after it: `5ms`, `1.5s`. Only a decimal literal takes one.
+fn measured(p: Parser, lit: ast.Expr) -> Parsed[ast.Expr] {
+    let next = p.skip()
+    match next.kind() {
+        Ident(u) if next.span().lo == lit.span.hi && !["0x", "0b"].contains(p.src.slice(lit.span.lo, lit.span.hi.min(lit.span.lo + 2))) => {
+            let sp = next.span()
+            Ok((mk(EMeasure(lit, ast.unit_type([ast.unit_factor(u, 1, sp)], sp)), merge(lit.span, sp)), next.skip()))
+        },
+        _ => Ok((lit, next)),
     }
 }
 
@@ -643,8 +718,8 @@ fn closure_param(p: Parser) -> Parsed[ast.ClosureParam] {
 fn parse_primary(p: Parser, ns: Bool) -> Parsed[ast.Expr] {
     let start = p.span()
     match p.kind() {
-        IntLit(n) => Ok((mk(EInt(n), start), p.skip())),
-        FloatLit(text) => Ok((mk(EFloat(float_value(text)), start), p.skip())),
+        IntLit(n) => measured(p, mk(EInt(n), start)),
+        FloatLit(text) => measured(p, mk(EFloat(float_value(text)), start)),
         Keyword("true") => Ok((mk(EBool(true), start), p.skip())),
         Keyword("false") => Ok((mk(EBool(false), start), p.skip())),
         StrLit(parts) => {
@@ -1636,10 +1711,10 @@ fn parse_fn_param(p: Parser) -> Parsed[ast.Param] {
 // call.
 fn is_constant(e: ast.Expr) -> Bool {
     match e.desc {
-        EInt(_) | EFloat(_) | EBool(_) | EUnit => true,
+        EInt(_) | EFloat(_) | EMeasure(..) | EBool(_) | EUnit => true,
         EStr([]) | EStr([SPLit(_)]) => true,
         EUn(Neg, x) => match x.desc {
-            EInt(_) | EFloat(_) => true,
+            EInt(_) | EFloat(_) | EMeasure(..) => true,
             _ => false,
         },
         EVar("None") => true,
@@ -2204,6 +2279,10 @@ fn attach(p: Parser, attrs: List[Attr], item: ast.Item) -> Result[ast.Item, Pars
             let a = apply_attrs(p, AtIface, attrs)?
             Ok(IIface({ i with deprecated: a.deprecated, plat: plat_of(p, attrs)? }))
         },
+        IUnit(_) => match attrs {
+            [] => Ok(item),
+            [a, ..] => Err(error("E0126", a.span, "`@{a.name}` does not go on a unit")),
+        },
         IType(t) => {
             let a = apply_attrs(p, AtAlias, attrs)?
             Ok(IType({ t with deprecated: a.deprecated, plat: plat_of(p, attrs)? }))
@@ -2311,6 +2390,20 @@ fn parse_item(p: Parser, number: Int) -> Parsed[ast.Item] {
                 (None, p)
             }
             Ok((IType(ast.AliasDecl { name: name.text, span: name.span, generics, body, public: false, deprecated: None, plat: None, refine }), p))
+        },
+        // `unit` too is a word only here
+        (Ident("unit"), Ident(_)) => {
+            let (name, p) = p.skip().expect_ident()?
+            if !p.is_sym("=") {
+                return Ok((IUnit(ast.UnitDecl { name: name.text, span: name.span, of: None, public: false }), p))
+            }
+            let p = p.skip()
+            let (count, p) = match p.kind() {
+                IntLit(n) => (Some(n), p.skip()),
+                _ => (None, p),
+            }
+            let (u, p) = unit_name(p)?
+            Ok((IUnit(ast.UnitDecl { name: name.text, span: name.span, of: Some(ast.UnitOf { count, name: u.text, span: u.span }), public: false }), p))
         },
         _ => Err(p.unexpected(t, "an item (`fn`, `struct`, `enum`, `interface` or `type`)")),
     }
@@ -2925,6 +3018,7 @@ fn set_public(item: ast.Item) -> ast.Item {
         IEnum(e) => IEnum({ e with public: true }),
         IIface(i) => IIface({ i with public: true }),
         IType(a) => IType({ a with public: true }),
+        IUnit(u) => IUnit({ u with public: true }),
     }
 }
 
@@ -2938,7 +3032,7 @@ fn is_test(item: ast.Item) -> Bool {
 // What can follow `pub`.
 fn starts_public_item(p: Parser) -> Bool {
     match p.kind() {
-        Keyword("fn" | "struct" | "enum" | "interface") | Ident("type") => true,
+        Keyword("fn" | "struct" | "enum" | "interface") | Ident("type") | Ident("unit") => true,
         _ => false,
     }
 }

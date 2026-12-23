@@ -184,6 +184,7 @@ fn quoted(g: Gen, t: types.Ty) -> Str {
 fn as_written(g: Gen, sp: ast.Span, t: types.Ty) -> ast.TyExpr {
     let d: ast.TyDesc = match t {
         TUnit => TyUnit,
+        TUnits(b, us) => TyName(show(g, b), [unit_type(sp, us)]),
         TList(a) => TyName("List", [as_written(g, sp, a)]),
         TMap(k, v) => TyName("Map", [as_written(g, sp, k), as_written(g, sp, v)]),
         TNamed(n, args) => TyName(n, args.map(|a| as_written(g, sp, a))),
@@ -192,6 +193,20 @@ fn as_written(g: Gen, sp: ast.Span, t: types.Ty) -> ast.TyExpr {
         _ => TyName(show(g, t), []),
     }
     ast.TyExpr { desc: d, span: sp }
+}
+
+fn unit_type(sp: ast.Span, us: List[(Str, Int)]) -> ast.TyExpr {
+    ast.unit_type(us.map(|u| ast.unit_factor(u.0, u.1, sp)), sp)
+}
+
+// `t` without its unit: a number converts as it is, `5ms` as 5. The
+// program is checked again with what is written here, and then a number
+// and the same with a unit are one type (types.Subst.loose).
+fn bare(t: types.Ty) -> types.Ty {
+    match t {
+        TUnits(b, _) => b,
+        _ => t,
+    }
 }
 
 // A type as written, for a generated function's parameters and result.
@@ -205,6 +220,7 @@ fn written(g: Gen, t: types.Ty) -> Result[ast.TyExpr, Str] {
         TBytes => Ok(te(g, TyName("Bytes", []))),
         TFixed(sg, n) => Ok(te(g, TyName(types.fixed_name(sg, n), []))),
         TUnit => Ok(te(g, TyUnit)),
+        TUnits(b, us) => Ok(te(g, TyName(show(g, b), [unit_type(g.sp, us)]))),
         TList(a) => Ok(te(g, TyName("List", [written(g, a)?]))),
         TMap(k, v) => Ok(te(g, TyName("Map", [written(g, k)?, written(g, v)?]))),
         TSimd(l, TLen(k)) => Ok(te(g, TyName("Simd", [written(g, l)?, te(g, TyInt(k))]))),
@@ -234,6 +250,7 @@ fn field_ty(env: List[(Str, types.Ty)], t: ast.TyExpr) -> Result[types.Ty, Str] 
         TyName("Bool", []) => Ok(TBool),
         TyName("Str", []) => Ok(TStr),
         TyName("Bytes", []) => Ok(TBytes),
+        TyName(n, [ast.TyExpr { desc: TyName("#unit", _), span }]) => field_ty(env, ast.TyExpr { desc: TyName(n, []), span }),
         TyName("List", [a]) => Ok(TList(field_ty(env, a)?)),
         TyName("Map", [k, v]) => Ok(TMap(field_ty(env, k)?, field_ty(env, v)?)),
         TyName("Simd", [l, n]) if lanes_of(env, n).is_some() => Ok(TSimd(field_ty(env, l)?, lanes_of(env, n) ?? TErr)),
@@ -448,6 +465,7 @@ fn classify(g: Gen, t: types.Ty) -> Gen {
 // the text in pieces. A type that holds itself has a third, its decoder a
 // step at a time, `step$N`.
 fn coders(g: Gen, t: types.Ty) -> Result[((Str, Str), Gen), Fail] {
+    let t = bare(t)
     match g.names.get(show(g, t)) {
         Some(_) => { return Ok((names_of(g, t), g)) },
         None => {},
@@ -516,7 +534,7 @@ fn coders(g: Gen, t: types.Ty) -> Result[((Str, Str), Gen), Fail] {
 
 // The names of a type's coders, once they are written.
 fn names_of(g: Gen, t: types.Ty) -> (Str, Str) {
-    match t {
+    match bare(t) {
         TInt => (jf(g, "of_int"), jf(g, "from_int")),
         TFixed(sg, n) => {
             let name = types.fixed_name(sg, n).to_lower()
@@ -575,7 +593,7 @@ fn enc_of(g: Gen, a: types.Ty, e: ast.Expr) -> ast.Expr {
 // itself
 fn put_of(g: Gen, a: types.Ty, e: ast.Expr) -> ast.Expr {
     let p = names_of(g, a).0
-    let simple = match a {
+    let simple = match bare(a) {
         TInt => "put_int",
         TFloat => "put_float",
         TStr => "put_str",
@@ -903,7 +921,7 @@ fn names_for(n: Int) -> List[Str] {
 
 // The helper suffix for a column type, if `t` is one.
 fn column(t: types.Ty) -> Option[Str] {
-    match t {
+    match bare(t) {
         TInt => Some("int"),
         TFixed(sg, n) => Some(types.fixed_name(sg, n).to_lower()),
         TFloat => Some("float"),
@@ -1086,7 +1104,7 @@ fn conv_column(g: Gen, f: Str, ft: types.Ty, a: types.Ty) -> Result[Option[(Conv
 // uint32, uint64, bool, double, string and bytes. `Int8` and `Int16` go
 // as int32, and `UInt8` and `UInt16` as uint32, checked on decode.
 fn proto_scalar(t: types.Ty) -> Option[(Str, Int)] {
-    match t {
+    match bare(t) {
         TInt => Some(("int", 0)),
         TFixed(sg, n) => Some((types.fixed_name(sg, n).to_lower(), 0)),
         TBool => Some(("bool", 0)),

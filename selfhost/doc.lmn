@@ -361,6 +361,12 @@ pub fn of_file(all: Bool, name: Str, text: Str, f: ast.File) -> ModuleDoc {
                 }
                 types.push(entry("type", a.name, sig, doc_above(text, bs, a.span.lo), []))
             },
+            IUnit(u) => {
+                if !shown(u.public) {
+                    continue
+                }
+                types.push(entry("unit", u.name, ast.unit_decl_text(u), doc_above(text, bs, u.span.lo), []))
+            },
         }
     }
     // each method goes under its type when this module declares it; the

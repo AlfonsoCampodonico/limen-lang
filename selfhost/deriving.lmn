@@ -123,6 +123,10 @@ pub fn default_of(t: Tables, gen: List[Str], seen: List[Str], sp: ast.Span, ty: 
         TyName(n, []) if fixed.contains(n) => Ok(ex(sp, EInt(0))),
         TyName("Float", []) => Ok(ex(sp, EFloat(0.0))),
         TyName("Float32", []) => Ok(ex(sp, EFloat(0.0))),
+        TyName(n, [ast.TyExpr { desc: TyName("#unit", fs), span: us }]) => {
+            let zero = default_of(t, gen, seen, sp, { ty with desc: TyName(n, []) })?
+            Ok(ex(sp, EMeasure(zero, ast.unit_type(fs, us))))
+        },
         TyName("Bool", []) => Ok(ex(sp, EBool(false))),
         TyName("Str", []) => Ok(ex(sp, EStr([]))),
         TyName("Bytes", []) => Ok(ex(sp, EMethod(ex(sp, EStr([])), "to_bytes", sp, []))),
@@ -287,6 +291,18 @@ fn shape_in(t: Tables, q: Str, params: List[(Str, Str)], seen: List[Str], path: 
                     },
                     None => {},
                 }
+            }
+            // a number with a unit: the number's shape, the unit given and
+            // taken where a value is built and read
+            match args {
+                [ast.TyExpr { desc: TyName("#unit", _), .. }] => {
+                    let base = shape_in(t, q, params, seen, path, sp, { ty with desc: TyName(n, []) })?
+                    let x = [ast.ClosureParam { name: "n", span: sp, ty: None }]
+                    let with = ex(sp, EMeasure(ex(sp, EVar("n")), args[0]))
+                    let without = ex(sp, EMeasure(ex(sp, EVar("n")), ast.unit_type([], sp)))
+                    return Ok(call(sp, "{q}.refined", [base, ex(sp, EClosure(x, call(sp, "Ok", [with]))), ex(sp, EClosure(x, without))]))
+                },
+                _ => {},
             }
             // a `Simd`: its lane type's function, for every number of lanes
             match (n, args) {
@@ -609,6 +625,7 @@ pub fn show_ty(t: ast.TyExpr) -> Str {
         TyUnit => "()",
         TyName(n, args) if ast.is_tuple_name(n) => "(" + args.map(show_ty).join(", ") + ")",
         TyName(n, []) => n,
+        TyName("#unit", _) => ast.unit_text(ast.unit_factors(t)),
         TyName("dyn", [i]) => "dyn " + show_ty(i),
         TyName(n, args) => n + "[" + args.map(show_ty).join(", ") + "]",
         TyFn(ps, r) => "fn(" + ps.map(show_ty).join(", ") + ") -> " + show_ty(r),

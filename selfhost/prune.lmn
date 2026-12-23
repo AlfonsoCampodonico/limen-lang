@@ -23,6 +23,7 @@ fn plat_of_item(i: ast.Item) -> Option[(ast.Plat, List[ast.Span])] {
         IEnum(e) => e.plat,
         IIface(f) => f.plat,
         IType(t) => t.plat,
+        IUnit(_) => None,
     }
 }
 
@@ -33,6 +34,7 @@ fn unmarked(i: ast.Item) -> ast.Item {
         IEnum(e) => IEnum({ e with plat: None }),
         IIface(f) => IIface({ f with plat: None }),
         IType(t) => IType({ t with plat: None }),
+        IUnit(_) => i,
     }
 }
 

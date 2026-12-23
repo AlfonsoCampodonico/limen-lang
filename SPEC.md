@@ -29,9 +29,10 @@ fn parse_names(body: Str) -> List[Str] {   // no capabilities: cannot do I/O
 - **Comments:** `//` to the end of the line. There are no block comments.
 - **Doc comments:** the `//` lines directly above an item, a struct field, an enum variant or an interface method, with no blank line in between, document it. The comment block at the very top of a file, followed by a blank line, documents the module. `limen doc` reads them; there is no special marker.
 - **Identifiers:** `[A-Za-z_][A-Za-z0-9_]*`. By convention types and enum variants start with an uppercase letter, everything else lowercase. Patterns rely on this (section 7).
-- **Keywords:** `fn let mut if else match for in while return struct enum true false group break continue pub use interface dyn select defer errdefer yield`. `type`, `test`, `bench`, `fuzz`, `foreign`, `until`, `interleaved` and `with` are words only where they start their construct, so they stay usable as names: a field can be called `type`.
+- **Keywords:** `fn let mut if else match for in while return struct enum true false group break continue pub use interface dyn select defer errdefer yield`. `type`, `test`, `bench`, `fuzz`, `foreign`, `until`, `interleaved`, `unit` and `with` are words only where they start their construct, so they stay usable as names: a field can be called `type`.
 - **Integers:** decimal digits, `_` allowed as a separator (`1_000_000`); hex after `0x` (`0xff`, `0xFF_00`) and binary after `0b` (`0b1010`), with `_` too. A literal must fit in an `Int`: up to `9223372036854775807`, or `0x7fff_ffff_ffff_ffff` (E0005). A hex or binary literal with no digits, or a digit its base does not have (`0b102`), is E0005 too.
 - **Floats:** digits with a fraction (`1.5`), an exponent (`1e9`, `2.5E-3`), or both. `_` is allowed. There is no leading-dot form (`.5`).
+- **Numbers with a unit:** a decimal integer or a float with a unit's name right after it, no space between: `5ms`, `1.5s`, `100MiB` (section 4, "Units of measure"). A hex or binary literal takes none.
 - **Strings:** `"..."`, may span lines. Escapes: `\n \t \r \\ \" \{ \} \0`, and `\u{...}` with 1 to 6 hex digits for a Unicode character, written as its UTF-8 bytes (`"caf\u{e9}"` is `"café"`). A code point past `10ffff`, or from `d800` to `dfff` (reserved for UTF-16), is not a character. Any other escape is error E0006.
 - **Interpolation:** `{expr}` inside a string evaluates any expression, including ones with their own strings: `"{xs.join(", ")}"`. An empty `{}` is error E0007; write `\{` for a literal brace.
 - **Format specs:** `{expr:spec}` lays the value out: `"{total:.2}"`, `"{n:>8}"`, `"{id:08x}"`. The first `:` outside brackets and strings ends the expression, and the rest, up to the `}`, is the spec. A spec is `[[fill]align][+][0][width][,|_][.precision][kind]`, all of it text but a width or a precision in braces:
@@ -380,6 +381,43 @@ type Name = Str where len 1..=63, matches `[a-z0-9]([-a-z0-9]*[a-z0-9])?`
 - `pub type` exports it, like an alias.
 - **Methods.** `fn privileged(self: Port) -> Bool` is a method of `Port`, as on a struct: declared in the type's module, `pub` to call it from another (E0402 otherwise). A refined value has its base's methods too, so a method cannot take one of their names (E0106: "`Port` already has a method `abs`, from its base `Int`"). A method of the base is not one of the refined type's: inside it, `self + 1` is an `Int`, and `Port.from` makes a `Port` again.
 - **Shape.** A struct or enum holding a refined value can `@derive(shape)` (section 19, `shape`): the refined value is described as its base, taken apart as its base's value, and checked as it is built, so a value out of range does not fit ("shape: expected a whole number from 1 to 65535, found 0"). `shape.of()` gives the shape of a refined type itself as well.
+
+### Units of measure
+
+A number type can say what it counts: `Int[ms]` is a count of milliseconds and `Float[MB/s]` a rate. Mixing two units is a compile error. A unit is only in the type: the value is the plain number, so units cost nothing when the program runs.
+
+```
+unit mcpu
+unit cpu = 1000 mcpu
+
+struct Limits { cpu: Int[mcpu], memory: Int[MiB], timeout: Int[ms] }
+
+fn rate(size: Int[B], took: Int[s]) -> Int[B/s] {
+    size / took
+}
+
+let l = Limits { cpu: 2cpu, memory: 512MiB, timeout: 30s }
+let left = l.timeout - 250ms        // Int[ms]
+let wrong = l.timeout + l.memory    // E0201: `ms` and `MiB`
+```
+
+- **Types.** `Int`, `Int8` to `UInt64`, `Float` and `Float32` take a unit in brackets: one name, or names combined with `*`, `/` and `^`, as in `Int[ms^2]`, `Float[MB/s]` or `Int[1/s]`. `/` divides by the one name after it, so joules per kilogram and kelvin is `J/kg/K`; there are no parentheses. The order is not part of the type, and a power is 1 to 99. A unit that cancels out (`Int[s/s]`) is E0164.
+- **Built in** are `ns`, `us`, `ms`, `s`, `min`, `h` and `d` for time, and `B`, `KiB`, `MiB`, `GiB`, `TiB` (by 1024) and `kB`, `MB`, `GB`, `TB` (by 1000) for sizes.
+- **Declarations.** `unit mcpu` declares a unit of its own. `unit cpu = 1000 mcpu` declares one that is a whole number of another, so the two convert. `unit m = kube.mcpu` is another name for the same unit. `pub unit` exports one, and other modules write `kube.mcpu`. A declaration that is counted in itself, is less than 1, does not fit an `Int`, or has the name of a built-in unit is E0165; an unknown unit is E0164. Units have names of their own: a variable called `ms` or a function called `min` does not clash.
+- **Literals.** `5ms` is an `Int[ms]` and `1.5s` a `Float[s]`. A literal with a unit is accepted where another unit of the same kind is wanted when the number is exact there: `5s` as an `Int[ms]` is `5000`, and `1500ms` as an `Int[s]` is an error. Between two literals the finer unit wins: `1s + 500ms` is an `Int[ms]`. A bare number is never taken for one with a unit; the fix is `5000ms`.
+- **Operators.** `+`, `-`, `%`, `==`, `<` and the others that compare need the same unit on both sides, and `+`, `-` and `%` keep it. `*` and `/` combine units: `100MiB / 4s` is an `Int[MiB/s]`, and `t / 1s` a plain number once the units cancel out. A plain number scales one: `t * 3`. The bitwise operators and shifts take plain numbers only.
+- **Nothing converts by itself**, neither between units nor to and from a plain number:
+
+| Method | Gives |
+|---|---|
+| `n.with_unit(ms)` | the plain number `n` as a count of that unit |
+| `d.to(s)` | the same amount in another unit of its kind; an integer rounds toward zero, and a result too large for the type wraps as `*` does |
+| `d.value()` | the plain number |
+
+`with_unit` and `to` take a unit, not a value: `d.to(MB/s)`, `n.with_unit(kube.mcpu)`. `to` between kinds (`d.to(MiB)` on a time) is an error.
+
+- **Everything else keeps the unit.** `abs`, `min`, `max`, `xs.sum()`, `xs.sort()` and generic code give the unit back: `[5ms, 1s].max()` is an `Option[Int[ms]]`. A number with a unit prints, formats and encodes (JSON, YAML, TOML, SQL) as the plain number, and decodes from one; `@derive(shape)` describes it as its number type, and an `@export` passes it to JavaScript as a number.
+- A pattern has no units: match on `d.value()`, or use a guard.
 
 ### Methods
 
@@ -2346,6 +2384,8 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0161 | declarations of one function for different platforms with different signatures |
 | E0162 | `@const` on a function that takes parameters or type parameters, on `main`, or on one whose result is not data (section 14) |
 | E0163 | a `@const` function that gave the compiler no value: it panicked, went past a limit, used tasks, channels or C, or depends on itself (section 14) |
+| E0164 | not a unit of measure, or one that cancels out (section 4) |
+| E0165 | a `unit` declaration that is not one: built in, counted in itself, less than 1 or too large (section 4) |
 | E0201 | type mismatch |
 | E0202 | misuse of `?` |
 | E0203 | `if` without `else` produces a value |
@@ -2413,11 +2453,15 @@ A panic unwinds the stack up to the boundary: everything the abandoned code owne
 EBNF. `NL` is a newline, as described in section 2. `UPPER` is an `IDENT` that starts with a capital letter. A character-level version for constrained decoding, with the newline rules spelled out, is in [grammar/limen.gbnf](grammar/limen.gbnf). `{ x }` means zero or more, and `[ x ]` means optional.
 
 ```
-program    = { "use" IDENT | { attr } [ "pub" ] ( fn | struct | enum | interface | alias ) | test | bench | fuzz | foreign } ;
+program    = { "use" IDENT | { attr } [ "pub" ] ( fn | struct | enum | interface | alias | unit ) | test | bench | fuzz | foreign } ;
 attr       = "@" IDENT "(" literal { "," literal } ")" ;   (* no space after "@"; section 4 lists the set *)
            | "@derive" "(" IDENT { "," IDENT } [ "," ] ")" ;   (* before a struct or an enum *)
 literal    = STRING | INT | "true" | "false" ;  (* a STRING on one line, without interpolation *)
 alias      = "type" IDENT [ generics ] "=" type [ "where" refine ] ;
+unit       = "unit" IDENT [ "=" [ INT ] uname ] ;
+uname      = IDENT [ "." IDENT ] ;
+units      = [ "1" "/" ] upower { ( "*" | "/" ) upower } ;
+upower     = uname [ "^" INT ] ;
 refine     = [ "len" ] range [ "," "matches" STRING ] | "matches" STRING ;   (* section 4; a STRING on one line, without interpolation *)
 range      = bound ( ".." | "..=" bound | "..<" bound ) | ( "..=" | "..<" ) bound ;
 bound      = [ "-" ] INT ;
@@ -2445,6 +2489,7 @@ variant    = { attr } IDENT [ "(" type { "," type } ")" ] { attr } ;   (* on the
 type       = "dyn" bound                          (* an interface value *)
            | "(" type "," type { "," type } ")"     (* a tuple *)
            | IDENT [ "." IDENT ] [ "[" typearg { "," typearg } "]" ]
+           | numtype "[" units "]"                  (* a number with a unit; numtype is Int ... UInt64, Float, Float32 *)
            | "(" ")"
            | "fn" "(" [ ptype { "," ptype } ] ")" [ "->" type ] ;   (* no "->": returns () *)
 ptype      = [ "mut" ] type ;                    (* a function type's parameter: `fn(mut Acc, Int)` *)
@@ -2473,7 +2518,8 @@ trailing   = "{" [ "|" [ cparam { "," cparam } ] "|" ] { stmt ( NL | ";" ) } [ e
                                                 (* same line; not in expr_ns; bare only after a lowercase name or method *)
 args       = arg { sep arg } [ "," ] ;
 arg        = [ IDENT ":" ] [ "mut" ] expr ;       (* a named argument; `mut` takes a place *)
-primary    = INT | FLOAT | STRING | "true" | "false"
+primary    = ( INT | FLOAT ) [ IDENT ]             (* a unit right after a number, no space: 5ms *)
+           | STRING | "true" | "false"
            | [ IDENT "." ] IDENT [ "{" [ init { sep init } [ "," ] ] "}" ]   (* struct literal *)
            | "(" ")" | "(" expr ")" | "(" expr "," expr { "," expr } ")"   (* tuple *)
            | "[" [ expr { sep expr } [ "," ] ] "]"

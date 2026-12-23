@@ -31,6 +31,10 @@ pub enum Ty {
     // name, with its base (Int, a fixed-size integer or Str). The checker
     // keeps it apart from its base; lowering erases it to the base.
     TRefined(Str, Ty),
+    // `Int[MB/s]`: a number type with a unit, its factors as
+    // selfhost/units.lmn keeps them, never none. Lowering erases it to the
+    // number type.
+    TUnits(Ty, List[(Str, Int)]),
     TList(Ty),
     TFn(List[Ty], Ty),
     // a struct or enum, the prelude's included, with its type arguments;
@@ -98,6 +102,10 @@ pub struct Subst {
     // walks them where the type is used); a type holding no function has
     // no entry
     pub fn_holders: Map[Str, Str],
+    // whether a number with a unit and one without are the same type: when
+    // a program found right is checked again with the conversions derive.lmn
+    // wrote, which do not see units
+    pub loose: Bool,
 }
 
 // A fixed-size integer type's name.
@@ -131,7 +139,7 @@ pub fn fixed_range(sg: Bool, bits: Int) -> (Str, Str) {
 }
 
 pub fn empty() -> Subst {
-    Subst { links: map(), next: 1, authority: map(), fn_holders: map() }
+    Subst { links: map(), next: 1, authority: map(), fn_holders: map(), loose: false }
 }
 
 pub fn fresh(self: Subst) -> (Ty, Subst) {
@@ -204,6 +212,7 @@ pub fn show(self: Subst, t: Ty) -> Str {
         TFixed(sg, n) => fixed_name(sg, n),
         TUnit => "()",
         TRefined(n, _) => n,
+        TUnits(b, us) => "{self.show(b)}[{ast.unit_text(us)}]",
         TList(a) => "List[{self.show(a)}]",
         TFn(ps, r) => "fn({all(ps)}) -> {self.show(r)}",
         TNamed(n, args) if ast.is_tuple_name(n) => "({all(args)})",
@@ -233,7 +242,7 @@ pub fn show(self: Subst, t: Ty) -> Str {
 // it says what it holds, and every analysis below then sees inside it.
 pub fn children(self: Subst, t: Ty) -> List[Ty] {
     match self.repr(t) {
-        TInt | TFloat | TFloat32 | TBool | TStr | TBytes | TFixed(_, _) | TUnit | TRefined(_, _) | TCap(_) | TLen(_) | TAtomic | TParam(_) | TVar(_) | TErr => [],
+        TInt | TFloat | TFloat32 | TBool | TStr | TBytes | TFixed(_, _) | TUnit | TRefined(_, _) | TUnits(_, _) | TCap(_) | TLen(_) | TAtomic | TParam(_) | TVar(_) | TErr => [],
         TList(a) | TGroup(a) | TChan(a) | TShared(a) | TMut(a) => [a],
         TArray(a, n) => [a, n],
         TSimd(a, n) => [a, n],
@@ -287,7 +296,7 @@ pub enum Kind {
 
 pub fn kind(self: Subst, t: Ty) -> Kind {
     match self.repr(t) {
-        TInt | TFloat | TFloat32 | TBool | TStr | TBytes | TFixed(_, _) | TUnit | TRefined(_, _) | TLen(_) | TParam(_) | TVar(_) | TErr | TList(_) | TArray(..) | TSimd(..) | TMap(..) | TGroup(_) | TMut(_) => KPlain,
+        TInt | TFloat | TFloat32 | TBool | TStr | TBytes | TFixed(_, _) | TUnit | TRefined(_, _) | TUnits(_, _) | TLen(_) | TParam(_) | TVar(_) | TErr | TList(_) | TArray(..) | TSimd(..) | TMap(..) | TGroup(_) | TMut(_) => KPlain,
         TCap(c) => KCap(c),
         TChan(_) => KState("channel"),
         TAtomic => KState("Atomic"),
@@ -331,6 +340,9 @@ pub fn unify(self: Subst, a: Ty, b: Ty) -> (Bool, Subst) {
         (TInt, TInt) | (TFloat, TFloat) | (TFloat32, TFloat32) | (TBool, TBool) | (TStr, TStr) | (TBytes, TBytes) | (TUnit, TUnit) => (true, s),
         (TFixed(a, m), TFixed(b, n)) if a == b && m == n => (true, s),
         (TRefined(x, _), TRefined(y, _)) if x == y => (true, s),
+        (TUnits(x, us), TUnits(y, vs)) if x == y && (us == vs || s.loose) => (true, s),
+        (TUnits(x, _), y) if x == y && s.loose => (true, s),
+        (x, TUnits(y, _)) if x == y && s.loose => (true, s),
         (TList(x), TList(y)) | (TGroup(x), TGroup(y)) | (TChan(x), TChan(y)) | (TShared(x), TShared(y)) => s.unify(x, y),
         (TAtomic, TAtomic) => (true, s),
         (TMut(x), TMut(y)) => s.unify(x, y),
@@ -570,13 +582,19 @@ pub fn chan_kind(self: Subst, t: Ty) -> Option[Str] {
     })
 }
 
-// Does `t` mention a refined type, `Port` in `Option[Port]`? A literal
+// Does `t` mention a refined type, `Port` in `Option[Port]`, or a number
+// with a unit? A literal
 // checked against one needs the expected type to reach it.
 pub fn has_refined(self: Subst, t: Ty) -> Bool {
     self.exists(t, |u| match self.repr(u) {
-        TRefined(_, _) => true,
+        TRefined(_, _) | TUnits(_, _) => true,
         _ => false,
     })
+}
+
+// `b` with the unit `us`: `b` itself when that is none.
+pub fn with_unit(b: Ty, us: List[(Str, Int)]) -> Ty {
+    if us.is_empty() { b } else { TUnits(b, us) }
 }
 
 // Does `t` mention a `dyn` type?
@@ -744,6 +762,8 @@ pub fn zonk(self: Subst, env: List[(Str, Ty)], t: Ty) -> Ty {
         TVar(_) => TUnit,
         // a refined type is its base from here on
         TRefined(_, b) => self.zonk(env, b),
+        // and a number with a unit the number
+        TUnits(b, _) => b,
         TList(a) => TList(self.zonk(env, a)),
         TArray(a, n) => TArray(self.zonk(env, a), match self.zonk(env, n) {
             TLen(k) => TLen(k),

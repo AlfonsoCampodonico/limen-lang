@@ -1,0 +1,33 @@
+unit mcpu
+unit cpu = 1000 mcpu
+unit core = cpu
+unit J
+unit kg
+unit K
+
+struct Limits {
+    cpu: Int[mcpu],
+    memory: Int[MiB],
+    timeout: Int[ms],
+}
+
+fn rate(size: Int[B], took: Int[s]) -> Int[B/s] {
+    size / took
+}
+
+fn heat(a: Float[J/kg/K]) -> Float[J/K/kg] {
+    a
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let l = Limits { cpu: 2cpu, memory: 512MiB, timeout: 30s }
+    let left = l.timeout - 250ms
+    let big: Option[Int[ms]] = [5ms, 1s].max()
+    let per: Int[1/s] = 10 / 2s
+    let p: Int[s^2/m2] = 1s * 3s / 1m2
+    let min = 4
+    out.print("{left} {rate(10KiB, 2s)} {big} {per} {p} {min} {1core + 1mcpu}")
+}
+
+unit m2

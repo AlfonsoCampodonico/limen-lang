@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "units-modules.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Config { timeout: 1500, grace: Some(30), waits: [1, 2], rate: 1.5, cpu: 250, by: {\"a\": 64} }\n{\"timeout\":1500,\"grace\":30,\"waits\":[1,2],\"rate\":1.5,\"cpu\":250,\"by\":{\"a\":64}}\nStruct(\"Config\", [shape.Field { name: \"timeout\", key: \"timeout\", ty: IntType, tags: [] }, shape.Field { name: \"grace\", key: \"grace\", ty: Option([Fixed(\"Int32\")]), tags: [] }, shape.Field { name: \"waits\", key: \"waits\", ty: List([IntType]), tags: [] }, shape.Field { name: \"rate\", key: \"rate\", ty: FloatType, tags: [] }, shape.Field { name: \"cpu\", key: \"cpu\", ty: IntType, tags: [] }, shape.Field { name: \"by\", key: \"by\", ty: Map([StrType, IntType]), tags: [] }])\n2 [1,2000] 5\n7000 7\n12\n1 2 1 2 3000\n42 10000 6000 3000\nConfig { timeout: 3000, grace: None, waits: [], rate: 0.0, cpu: 0, by: {} }\n{5: \"five\"}\n[1, 3] 5        5|1.2|ff\n12 1500.0 2 1.5\n3 64 44\n",
+  "stderr": "",
+  "exit": 0
+}

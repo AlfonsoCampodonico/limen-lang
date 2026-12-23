@@ -491,6 +491,13 @@ decided, and built, before it, though none breaks a program written today:
   `compress.Level`, `url.Port`, and the sizes of pools, buffers, chunks
   and worker groups. `limen gen` writes a schema's `pattern` as one, beside
   its ranges and lengths.
+- Units of measure (the language is done): `Int[ms]`, `Float[MB/s]`,
+  `5ms`, and `unit cpu = 1000 mcpu` for a program's own. Two units do not
+  mix, `t.to(s)` converts, and the value is the plain number at run time
+  (SPEC.md section 4). Left, and before 1.0 because it changes
+  signatures: the standard library's times and sizes take units, so
+  `clock.sleep(5000)` becomes `clock.sleep(5s)`. Later: functions generic
+  over a unit, and units on `BigInt` and `Decimal`.
 - Formatting inside interpolation (done): `"{total:.2}"`, `"{n:>8}"`,
   `"{id:x}"`, `"{n:,}"`, `"{r:.1%}"`, checked against the value's type at
   compile time (E0150). In 1.0 because it fixes what `:` means inside a
