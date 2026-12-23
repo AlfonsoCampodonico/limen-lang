@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "conn-reuse.lmn",
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:0"],
+  "args": [],
+  "stdout": "100 read\n100 sent\n100 read\n100 sent\n100 read\n100 sent\n100 read\n100 sent\n100 read\n100 sent\n100 read\n100 sent\n100 read\n100 sent\n100 read\n100 sent\n",
+  "stderr": "",
+  "exit": 0
+}
