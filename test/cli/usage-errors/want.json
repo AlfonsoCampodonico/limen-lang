@@ -15,7 +15,7 @@
       "exit": 2,
       "stdout": "",
       "stderr_has": [
-        "limen: --quick works only on x86-64 Linux for now"
+        "limen: --quick works only on Linux for now"
       ]
     },
     {
