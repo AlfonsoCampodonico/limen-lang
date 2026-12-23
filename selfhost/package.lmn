@@ -23,6 +23,11 @@
 //     [embed]
 //     roots = ["../assets"]
 //
+//     [app]
+//     name = "To do"
+//     id = "com.example.todo"
+//     icon = "icon.png"
+//
 // Only the subset of TOML a manifest needs is read: tables, strings,
 // string arrays and inline tables. Every problem is E0321, at the place in
 // the file, with the OCaml reader's message, except an edition newer than
@@ -49,6 +54,23 @@ pub struct Manifest {
     // the [caps] table: what the program lets the packages it does not
     // list take, those that its dependencies bring
     pub pkg_caps: List[(Str, List[Str], ast.Span)],
+    // the [app] table
+    pub app: App,
+}
+
+// What [app] says of the program as an app of a phone (selfhost/bundle.lmn):
+// the name under its icon, the identifier no other app has, the picture of
+// its icon relative to the manifest, and its version; "" for what it leaves
+// out.
+pub struct App {
+    pub name: Str,
+    pub id: Str,
+    pub icon: Str,
+    pub version: Str,
+}
+
+pub fn no_app() -> App {
+    App { name: "", id: "", icon: "", version: "" }
 }
 
 // What a line of [dependencies] says, and, once the packages of a program
@@ -366,13 +388,13 @@ pub fn tables(file: Int, src: Str) -> Result[List[Table], diag.Diag] {
 pub fn parse(file: Int, path: Str, src: Str) -> Result[Manifest, diag.Diag] {
     let dir = paths.dirname(path)
     let bad = |span: ast.Span, message: Str| diag.error("E0321", span, message)
-    let mut m = Manifest { name: "", path, deps: [], grants: [], trust: [], embed_roots: [], pkg_caps: [] }
+    let mut m = Manifest { name: "", path, deps: [], grants: [], trust: [], embed_roots: [], pkg_caps: [], app: no_app() }
     let mut has_roots = false
     for t in tables(file, src)? {
-        let known = t.name == "" || ["package", "dependencies", "grants", "trust", "caps", "embed"].contains(t.name)
+        let known = t.name == "" || ["package", "dependencies", "grants", "trust", "caps", "embed", "app"].contains(t.name)
         if t.array || !known {
             let header = if t.array { "[[{t.name}]]" } else { "[{t.name}]" }
-            return Err(bad(t.span, "unknown table {header}; limen.toml has [package], [grants], [dependencies], [caps], [trust] and [embed]"))
+            return Err(bad(t.span, "unknown table {header}; limen.toml has [package], [grants], [dependencies], [caps], [trust], [embed] and [app]"))
         }
         for k in t.keys {
             m = match (t.name, k.value) {
@@ -440,8 +462,12 @@ pub fn parse(file: Int, path: Str, src: Str) -> Result[Manifest, diag.Diag] {
                 ("embed", _) => {
                     return Err(bad(k.span, "[embed] takes `roots = [\"DIR\", ...]`: directories, relative to limen.toml, whose files the program may embed"))
                 },
+                ("app", VStr(v)) => { m with app: app_line(m.app, k.name, v, k.span)? },
+                ("app", _) => {
+                    return Err(bad(k.span, "a line of [app] is `{k.name} = \"...\"`"))
+                },
                 _ => {
-                    return Err(bad(k.span, "keys belong in [package], [grants], [dependencies], [caps], [trust] or [embed]"))
+                    return Err(bad(k.span, "keys belong in [package], [grants], [dependencies], [caps], [trust], [embed] or [app]"))
                 },
             }
         }
@@ -623,6 +649,53 @@ fn text_field(fields: List[(Str, Value)], f: Str, span: ast.Span) -> Result[Opti
         Some(_) => Err(diag.error("E0321", span, "`{f}` is a string")),
         None => Ok(None),
     }
+}
+
+// The [app] table with a line more.
+fn app_line(a: App, key: Str, v: Str, span: ast.Span) -> Result[App, diag.Diag] {
+    let bad = |message: Str| diag.error("E0321", span, message)
+    if v.trim() == "" {
+        return Err(bad("[app] {key} cannot be empty"))
+    }
+    let had = match key {
+        "name" => a.name,
+        "id" => a.id,
+        "icon" => a.icon,
+        "version" => a.version,
+        _ => {
+            return Err(bad("unknown key `{key}` in [app]; it takes name, id, icon and version"))
+        },
+    }
+    if had != "" {
+        return Err(bad("[app] {key} is listed twice"))
+    }
+    Ok(match key {
+        "name" => { a with name: v },
+        "id" => {
+            if !app_id_ok(v) {
+                return Err(bad("[app] id is a name no other app has, words of letters, digits and `-` with dots between: \"com.example.todo\""))
+            }
+            { a with id: v }
+        },
+        "icon" => {
+            if !v.ends_with(".png") {
+                return Err(bad("[app] icon is a square PNG picture, of 1024 by 1024 pixels: \"icon.png\""))
+            }
+            { a with icon: v }
+        },
+        _ => {
+            let parts = v.split(".")
+            if parts.len() > 3 || !parts.all(|p| p != "" && p.len() <= 9 && p.bytes().all(|c| c >= 48 && c <= 57)) {
+                return Err(bad("[app] version is one to three numbers: \"1.2\""))
+            }
+            { a with version: v }
+        },
+    })
+}
+
+fn app_id_ok(id: Str) -> Bool {
+    let parts = id.split(".")
+    parts.len() > 1 && parts.all(|p| p != "" && p.bytes().all(|c| (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45))
 }
 
 // A line of [grants]: its (kind, value) pairs.

@@ -1,0 +1,8 @@
+#!/bin/sh
+# stands in for Xcode's: says where its SDK is, and compiles nothing
+[ "$3" != --show-sdk-path ] || { [ -z "$NO_SDK" ] || { echo "xcrun: error: SDK \"$2\" cannot be located" >&2; exit 1; }; echo /sdk; exit 0; }
+echo "$*" >> "$TOOLS_SAID"
+while [ $# -gt 0 ]; do
+  [ "$1" != -o ] || { echo program > "$2"; chmod +x "$2"; }
+  shift
+done

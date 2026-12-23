@@ -40,6 +40,7 @@ static void picture(int n) {
   if (!d.length || ![d writeToFile:to atomically:NO]) fprintf(stderr, "ui drive: no picture at %s\n", to.UTF8String);
 }
 static void shape(void) {
+#if TARGET_OS_MACCATALYST
   CGSize z = ipad ? CGSizeMake(1024, 768) : CGSizeMake(390, 844);
   ui_scene.sizeRestrictions.minimumSize = ui_scene.sizeRestrictions.maximumSize = z;
   ui_glass.traitOverrides.horizontalSizeClass = ipad ? UIUserInterfaceSizeClassRegular : UIUserInterfaceSizeClassCompact;
@@ -47,6 +48,7 @@ static void shape(void) {
   // a Mac would have the bar at the top in the window's own
   ui_scene.titlebar.titleVisibility = UITitlebarTitleVisibilityHidden;
   for (LimenWin *w in ui_wins.allValues) for (UINavigationController *n in w.screens) n.navigationBar.preferredBehavioralStyle = UIBehavioralStylePad;
+#endif   // a simulator is a phone, or an iPad, already
 }
 static void on_canvas(LimenCanvas *v, char step, const char *text) {
   double at[4] = { 0 };

@@ -175,7 +175,19 @@ fn store(self: Setting, fs: Fs) -> Option[fetched.Store] {
     }
 }
 
+// Whether the target is iOS, for which there is no OpenSSL to download, and
+// LIMEN_TARGET_LIBS has none.
+fn lacks_openssl(self: Setting, fs: Fs) -> Bool {
+    match self.target {
+        Some(t) => t.is_ios() && (t.root == "" || !fs.exists(self.in_fs(t.root + "/include/openssl/ssl.h"))),
+        None => false,
+    }
+}
+
 fn has_openssl(self: Setting, fs: Fs) -> Bool {
+    if self.lacks_openssl(fs) {
+        return false
+    }
     match (self.own_openssl(fs), self.store(fs)) {
         (Some(lib), Some(s)) => s.has(fs, lib),
         (Some(_), None) => false,
@@ -186,6 +198,9 @@ fn has_openssl(self: Setting, fs: Fs) -> Bool {
 // Have what a program that may use TLS links: a target's OpenSSL.
 fn get_openssl(self: Builder) -> Result[(), Str] {
     let (n, fs) = (self.setting, self.fs)
+    if n.lacks_openssl(fs) {
+        return Err("limen: this program may use TLS (https:// and the like), which Limen does not have on iOS yet; an OpenSSL built for it can be in LIMEN_TARGET_LIBS (limen spec, section 17, Building for another platform)\n")
+    }
     match n.own_openssl(fs) {
         Some(lib) => match n.store(fs) {
             Some(s) => s.get(fs, self.exec, lib, self.nonce, self.say),
@@ -281,13 +296,15 @@ fn no_ui() -> Str {
 }
 
 // What a program with windows is linked with: the platform's backend
-// (src/runtime/limen_ui_mac.m, limen_ui_gtk.c), compiled once and kept in
-// the build cache, and the toolkit it calls, AppKit or GTK 4. Err says
+// (src/runtime/limen_ui_mac.m, limen_ui_gtk.c, limen_ui_ios.m), compiled
+// once and kept in the build cache, and the toolkit it calls, AppKit, GTK 4
+// or UIKit. Err says
 // what is missing. Tests hold no capabilities, so theirs opens nothing and
 // needs no toolkit.
 pub fn ui_flags(self: Builder) -> Result[List[Str], Str] {
     let (n, exec) = (self.setting, self.exec)
-    if n.target.is_some() {
+    let ios = n.target.map(|t| t.is_ios()) ?? false
+    if n.target.is_some() && !ios {
         return Err("limen: a program that uses `ui` is built on the platform it is for: --target has no AppKit or GTK 4 to link\n")
     }
     let mac = target.uname(exec)[0] == "Darwin"
@@ -297,6 +314,8 @@ pub fn ui_flags(self: Builder) -> Result[List[Str], Str] {
     }
     let (text, ext, cflags, libs) = if self.tests {
         (no_ui(), ".c", [], [])
+    } else if ios {
+        (self.ui_ios, ".m", ["-fobjc-arc"], ["UIKit", "Foundation", "CoreFoundation", "CoreGraphics", "CoreText", "QuartzCore", "UniformTypeIdentifiers"].flat_map(|f| ["-framework", f]))
     } else if mac {
         (self.ui_mac, ".m", ["-fobjc-arc"], ["-framework", "AppKit", "-framework", "QuartzCore", "-framework", "UniformTypeIdentifiers"])
     } else {
@@ -664,6 +683,7 @@ pub struct Builder {
     pub tls_text: Str,
     // the std `ui` module's backends
     pub ui_mac: Str,
+    pub ui_ios: Str,
     pub ui_gtk: Str,
     // the allocator of static targets
     pub mimalloc: Str,
@@ -2537,10 +2557,12 @@ struct Said {
 
 // The objects of a release build made of `units`, the runtime's first, the
 // libraries TLS needs and whether the program may use it. `make` lowers a
-// unit, with its roots for a library's (None: this program can't be built
-// this way); `copy_digest` says what a copied function is. None when the
-// program builds as one instead.
-pub fn release_objects(self: Builder, units: List[Unit], make: fn(Str, Option[List[Str]]) -> Option[Lowered], copy_digest: fn(Str) -> Str, thunks: fn(List[ir.Fn]) -> Str, tmp: Str) -> Option[(List[Str], List[Str], Bool)] {
+// unit, with its roots for a library's; `copy_digest` says what a copied
+// function is, and `short` has those units get copies of now.
+// None when that does not do: `without` has the units `make` gave
+// nothing for, or is empty when the program builds as one instead. `last`:
+// what an earlier build of the program had, as for `unit_objects`.
+pub fn release_objects(self: Builder, units: List[Unit], make: fn(Str, Option[List[Str]]) -> Option[Lowered], copy_digest: fn(Str) -> Str, short: Map[Str, Bool], thunks: fn(List[ir.Fn]) -> Str, tmp: Str, mut without: List[Str], last: Option[Last] = None) -> Option[Released] {
     let (n, fs) = (self.setting, self.fs)
     let dir = self.usable_cache()?
     let udir = paths.concat(dir, "units")
@@ -2558,17 +2580,15 @@ pub fn release_objects(self: Builder, units: List[Unit], make: fn(Str, Option[Li
     let mut done: Map[Str, Said] = map()
     let mut roots_of: Map[Str, List[Str]] = map()
     let mut wanted: Map[Str, Map[Str, Bool]] = map()
-    let mut round: List[(Str, Option[List[Str]])] = units.filter(|u| !u.lib).map(|u| (u.name, None))
+    let users: List[(Str, Option[List[Str]])] = units.filter(|u| !u.lib).map(|u| (u.name, None))
+    let mut round = users
+    let mut first = true
     while !round.is_empty() {
         let mut missing: List[(Str, Option[List[Str]], Str)] = []
         for (name, roots) in round {
-            let key = (by_name.get(name)?).key + match roots {
-                Some(rs) => "\0roots\0" + rs.join("\0"),
-                None => "",
-            }
             roots_of[name] = roots ?? []
-            let entry = paths.concat(udir, "says-" + hash.md5_hex((name + "\0" + key).to_bytes()))
-            match self.said(entry, copy_digest, mut digests) {
+            let entry = says_at(udir, by_name.get(name)?, roots)
+            match self.said(entry, copy_digest, short, mut digests) {
                 Some(s) => {
                     done[name] = s
                 },
@@ -2576,6 +2596,7 @@ pub fn release_objects(self: Builder, units: List[Unit], make: fn(Str, Option[Li
             }
         }
         let made = par.tasks(missing, |m| make(m.0, m.1))
+        without = missing.with_index().filter(|x| made[x.0].is_none()).map(|x| x.1.0)
         for (k, m) in missing.with_index() {
             let l = made[k]?
             let mut copies: List[Str] = []
@@ -2596,6 +2617,31 @@ pub fn release_objects(self: Builder, units: List[Unit], make: fn(Str, Option[Li
                 }
             }
         }
+        // the libraries' units as the last build left them, when the
+        // program's own ask what they asked then
+        match last {
+            Some(l) if first => {
+                let changed = users.map(|u| u.0).filter(|u| l.keys.contains(u))
+                let asks = |s: Said| s.calls.filter(|c| by_name.get(unit_of_fn(c)).map(|v| v.lib) ?? false).sort()
+                let same = changed.all(|u| {
+                    let entry = says_at(udir, Unit { name: u, key: l.keys.get(u) ?? "", lib: false }, None)
+                    match read_said(fs.read(n.in_fs(entry)) ?? "", entry) {
+                        Some(was) => asks(was) == asks(done[u]),
+                        None => false,
+                    }
+                })
+                if same {
+                    for (v, roots) in l.roots {
+                        wanted[v] = map()
+                        for x in roots {
+                            wanted[v][x] = true
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+        first = false
         round = []
         for v in wanted.keys().sort() {
             let roots = wanted[v].keys().sort()
@@ -2613,22 +2659,34 @@ pub fn release_objects(self: Builder, units: List[Unit], make: fn(Str, Option[Li
         let entry = paths.concat(udir, "release-" + hash.md5_hex(([s.entry] + s.copied + [facts.text(known), ctx]).join("\0").to_bytes()))
         match self.unit_entry(dir, entry, ctx, ours) {
             Some(g) => {
-                return Some(g)
+                return Some((name, Some(g)))
             },
             None => {},
         }
+        let lib = by_name.get(name).map(|u| u.lib) ?? false
         let l = match s.lowered {
             Some(l) => l,
-            None => make(name, if (by_name.get(name)?).lib { Some(roots_of[name]) } else { None })?,
+            None => match make(name, if lib { Some(roots_of[name]) } else { None }) {
+                Some(l) => l,
+                None => {
+                    return Some((name, None))
+                },
+            },
         }
         match self.unit_got((l.c)(known), entry, false, ctx, dir) {
-            Some(g) if self.keep_blobs(g, dir, tmp) => Some(g),
+            Some(g) if self.keep_blobs(g, dir, tmp) => Some((name, Some(g))),
             _ => None,
         }
     })
     let mut plan: List[Got] = []
     for g in gots {
-        plan.push(g?)
+        match g? {
+            (_, Some(g)) => plan.push(g),
+            (name, None) => without.push(name),
+        }
+    }
+    if !without.is_empty() {
+        return None
     }
     let mut entries = names.map(|k| (done[k].entry, done[k].text)).filter(|e| e.1 != "")
     if plan.any(|g| !g.thunks.is_empty()) {
@@ -2637,7 +2695,29 @@ pub fn release_objects(self: Builder, units: List[Unit], make: fn(Str, Option[Li
         plan.push(thunk_got)
         entries = entries + indexed
     }
-    self.compiled(dir, plan, entries, tmp)
+    let (objs, tls_libs, tls) = self.compiled(dir, plan, entries, tmp)?
+    let copied = names.flat_map(|k| done[k].copied).distinct()
+    Some(Released { objs, tls_libs, tls, roots: wanted.keys().sort().map(|v| (v, wanted[v].keys().sort())), copied })
+}
+
+// What `release_objects` made: the objects, the libraries TLS needs, whether
+// the program may use it, the roots of each library's unit, and the functions
+// units have copies of (`g NAME DIGEST`).
+pub struct Released {
+    pub objs: List[Str],
+    pub tls_libs: List[Str],
+    pub tls: Bool,
+    pub roots: List[(Str, List[Str])],
+    pub copied: List[Str],
+}
+
+// Where a unit's first entry is, a library's with these roots.
+fn says_at(udir: Str, u: Unit, roots: Option[List[Str]]) -> Str {
+    let key = u.key + match roots {
+        Some(rs) => "\0roots\0" + rs.join("\0"),
+        None => "",
+    }
+    paths.concat(udir, "says-" + hash.md5_hex((u.name + "\0" + key).to_bytes()))
 }
 
 fn digest_of(name: Str, copy_digest: fn(Str) -> Str, mut digests: Map[Str, Str]) -> Str {
@@ -2652,14 +2732,28 @@ fn digest_of(name: Str, copy_digest: fn(Str) -> Str, mut digests: Map[Str, Str])
 }
 
 // What a unit's first entry says, if the cache has it and the functions the
-// unit has copies of are as they were.
-fn said(self: Builder, entry: Str, copy_digest: fn(Str) -> Str, mut digests: Map[Str, Str]) -> Option[Said] {
+// unit has copies of are as they were, and none it calls is one it would have
+// a copy of now.
+fn said(self: Builder, entry: Str, copy_digest: fn(Str) -> Str, short: Map[Str, Bool], mut digests: Map[Str, Str]) -> Option[Said] {
     let n = self.setting
-    let text = match self.fs.read(n.in_fs(entry)) {
-        Ok(t) => t,
-        Err(_) => {
+    let s = read_said(self.fs.read(n.in_fs(entry)).ok()?, entry)?
+    if s.calls.any(|c| short.contains(c)) {
+        return None
+    }
+    for l in s.copied {
+        let w = l.split(" ")
+        if w.len() != 3 || digest_of(w[1], copy_digest, mut digests) != w[2] {
             return None
-        },
+        }
+    }
+    let _ = self.fs.touch(n.in_fs(entry))
+    Some(s)
+}
+
+// A unit's first entry, whose text is `text`; None when there is none.
+fn read_said(text: Str, entry: Str) -> Option[Said] {
+    if text == "" {
+        return None
     }
     let mut calls: List[Str] = []
     let mut copied: List[Str] = []
@@ -2668,24 +2762,19 @@ fn said(self: Builder, entry: Str, copy_digest: fn(Str) -> Str, mut digests: Map
         if l.starts_with("c ") {
             calls.push(l.slice(2, l.len()))
         } else if l.starts_with("g ") {
-            let w = l.split(" ")
-            if w.len() != 3 || digest_of(w[1], copy_digest, mut digests) != w[2] {
-                return None
-            }
             copied.push(l)
         } else {
             lines.push(l)
         }
     }
-    let _ = self.fs.touch(n.in_fs(entry))
     Some(Said { entry, text: "", calls, copied, lines, lowered: None })
 }
 
 // Link a release build made of units at `exe`, or copy it from the cache,
 // which keeps it by its objects: what it is kept as.
-pub fn link_release(self: Builder, made: (List[Str], List[Str], Bool), libs: List[Str], exe: Str) -> Result[Option[Kept], Str] {
+pub fn link_release(self: Builder, made: Released, libs: List[Str], exe: Str) -> Result[Option[Kept], Str] {
     let (n, fs) = (self.setting, self.fs)
-    let (objs, tls_libs, tls) = made
+    let Released { objs, tls_libs, tls, .. } = made
     let cflags = if tls { n.openssl(fs, self.exec).0 } else { [] }
     let context = self.context(n.command(false, cflags, tls_libs + self.link_flags(libs)?, "prog.c", "prog"))
     let kept = Kept { key: hash.md5_hex((["limen release 1", self.linker()] + objs + [context]).join("\0").to_bytes()), context, run: false, tls, libs }

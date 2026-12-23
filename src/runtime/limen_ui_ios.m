@@ -1,6 +1,6 @@
-// The std `ui` module's screens on iOS: UIKit. Being written: only
-// dev/ui/ios.sh uses it, which builds a program for iOS's frameworks on a
-// Mac (Mac Catalyst) and needs no Xcode; no target of `limen build` does yet.
+// The std `ui` module's screens on iOS: UIKit, for `limen build --target
+// ios-simulator`. dev/ui/ios.sh also builds a program for iOS's frameworks
+// on a Mac (Mac Catalyst), which needs no Xcode.
 //
 // UIKit runs on the process's first thread alone; Limen's tasks run on
 // others. What they call here, the events they get back and the operations
@@ -1623,6 +1623,38 @@ int64_t limen_ui_pick(const char *kind, const char *title, const char *name, con
   return c;
 }
 @end
+// What the runtime takes for the command line (w_init): the grants that
+// `limen build` wrote in Info.plist, then what `simctl launch` was given as
+// the program's own arguments, which can grant nothing. The app's files are
+// in its Documents, where a relative path is from now on.
+char **limen_app_args(int *argc, char **argv) {
+  NSFileManager *files = NSFileManager.defaultManager;
+  NSString *home = [files URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject.path;
+  [files createDirectoryAtPath:home withIntermediateDirectories:YES attributes:nil error:nil];
+  if (!home || chdir(home.fileSystemRepresentation) != 0) fprintf(stderr, "limen: the app has no directory of its own\n");
+  NSArray *grants = [NSBundle.mainBundle objectForInfoDictionaryKey:@"LimenGrants"];
+  if (![grants isKindOfClass:NSArray.class]) grants = @[];
+  char **to = calloc(grants.count * 2 + (size_t)*argc + 3, sizeof *to);
+  if (!to) abort();
+  int n = 0;
+  to[n++] = *argc > 0 ? argv[0] : "limen";
+  for (NSString *g in grants) {
+    if (![g isKindOfClass:NSString.class]) continue;
+    NSArray *parts = [g componentsSeparatedByString:@"="];
+    NSUInteger skip = [parts[0] isEqual:@"fs"] ? 1 : [parts[0] isEqual:@"folder"] ? 2 : 0;
+    if (skip && parts.count > skip) {
+      NSString *dir = [[parts subarrayWithRange:NSMakeRange(skip, parts.count - skip)] componentsJoinedByString:@"="];
+      if ([dir hasSuffix:@":ro"]) dir = [dir substringToIndex:dir.length - 3];
+      [files createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    }
+    to[n++] = "--grant";
+    to[n++] = strdup(g.UTF8String);
+  }
+  to[n++] = "--";
+  for (int i = 1; i < *argc; i++) to[n++] = argv[i];
+  *argc = n;
+  return to;
+}
 static void ui_connect(int sandboxed) { (void)sandboxed; }
 static void ui_nothing(void) {}
 static void ui_help(const char *name) { (void)name; }

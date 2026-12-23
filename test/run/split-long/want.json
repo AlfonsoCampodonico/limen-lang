@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "split-long.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "0: 1 true\ntrue\n0 []\ntrue\n1: 2 true\ntrue\n0 []\ntrue\n63: 64 true\ntrue\n1 [\"\\n!\"]\ntrue\n64: 65 true\ntrue\n1 [\"\\n!\"]\ntrue\n65: 66 true\ntrue\n1 [\"\\n!\"]\ntrue\n300: 301 true\ntrue\n4 [\"\\n!\", \"01!\", \"piece 199!\", \"\\195\\169!\"]\ntrue\n5000: 5001 true\ntrue\n52 [\"\\n!\", \"01!\", \"piece 199!\", \"\\195\\169!\"]\ntrue\n[\"a\\195\\169\", \"b\", \"\", \"last\"] 701 true\n3735 true true\nxb0Aé\nbz b\n",
+  "stderr": "",
+  "exit": 0
+}

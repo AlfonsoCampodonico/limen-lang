@@ -688,49 +688,67 @@ static inline int64_t w_idx(int64_t i, int64_t n, const char *where) {
     return false;                                                                             \
   }
 
-/* Stable merge sort, by the element type's P##_cmp order. It merges
-   borrowed copies of the elements back and forth between two raw buffers
-   and builds the sorted list only once the last pass is done: a
-   cancellation at one of its checkpoints (one per pass, and one every 4096
-   merges) frees the two buffers on the way out and leaves the list as it
-   was. Instantiated for Int and Str after W_CHECK, below. */
+/* A stable sort by the element type's P##_cmp order. What it moves are items:
+   an element's number with its lead, 64 bits that go in the order of what the
+   element starts with (limen_sort.h). The sorted list is built only once they
+   are in order: a cancellation at one of the checkpoints on the way frees the
+   two buffers of items and leaves the list as it was. LEAD is the lead of
+   element x, and CMP then L##_by, or NULL if a lead is all there is to an
+   element. Or TEXT is how far into an element the text it starts with is, -1
+   if there is none. Instantiated for Int and Str after W_CHECK, below. */
+typedef struct { uint64_t k; int64_t i; } WSortItem;
+typedef int (*WSortCmp)(const void *data, int64_t i, int64_t j);
+W_RT void w_sort_ints(int64_t *a, int64_t *b, int64_t n);
+W_RT void w_sort_items(WSortItem *a, WSortItem *b, int64_t n, const void *data, WSortCmp cmp, const void *texts, int64_t size);
+#define W_SORT_SMALL 12   /* so few are put in their places one by one */
+static inline uint64_t w_lead_int(int64_t x) { return (uint64_t)x ^ (uint64_t)1 << 63; }
+/* Float_cmp's order: a NaN first, and -0.0 with 0.0 */
+static inline uint64_t w_lead_float(double x) {
+  uint64_t k;
+  if (x != x) return 0;
+  x += 0.0;
+  memcpy(&k, &x, sizeof k);
+  return k >> 63 ? ~k : k | (uint64_t)1 << 63;
+}
 static inline void w_raw_drop(void *p) { free(*(void **)p); }
-#define LIMEN_LIST_SORT(L, T, P)                                                               \
+#define LIMEN_LIST_SORT(L, T, P, LEAD, CMP, TEXT)                                              \
+  static inline int L##_by(const void *data, int64_t i, int64_t j) { const T *d = (const T *)data; return P##_cmp(d[i], d[j]); } \
   static inline L *L##_sort(L *l) {                                                           \
     int64_t n = l->len;                                                                       \
-    uint8_t a_o = 1, b_o = 1;                                                                 \
-    T *a = (T *)w_raw(sizeof(T) * (size_t)(n ? n : 1)); W_CL(a, w_raw_drop);                  \
-    T *b = (T *)w_raw(sizeof(T) * (size_t)(n ? n : 1)); W_CL(b, w_raw_drop);                  \
-    if (n) memcpy(a, l->data, sizeof(T) * (size_t)n);                                         \
-    for (int64_t w = 1; w < n; w *= 2) {                                                      \
-      W_CHECK_FAR(n);                                                                         \
-      int64_t merges = 0;                                                                     \
-      for (int64_t lo = 0; lo < n; lo += 2 * w) {                                             \
-        if ((++merges & 4095) == 0) W_CHECK_FAR(4096);                                        \
-        int64_t mid = lo + w < n ? lo + w : n, hi = lo + 2 * w < n ? lo + 2 * w : n;          \
-        int64_t i = lo, j = mid, k = lo;                                                      \
-        /* a branch, not a select: a select makes each step wait for the     \
-           last comparison's loads, which is slow when elements are pointers */ \
-        while (i < mid && j < hi) {                                                           \
-          if (P##_cmp(a[j], a[i]) < 0) b[k++] = a[j++];                                       \
-          else b[k++] = a[i++];                                                               \
-        }                                                                                     \
-        while (i < mid) b[k++] = a[i++];                                                      \
-        while (j < hi) b[k++] = a[j++];                                                       \
+    if (n <= W_SORT_SMALL) {                                                                  \
+      L *c = L##_new(n);                                                                      \
+      for (int64_t i = 0; i < n; i++) {                                                       \
+        T x = l->data[i];                                                                     \
+        int64_t j = i;                                                                        \
+        for (; j > 0 && P##_cmp(x, c->data[j - 1]) < 0; j--) c->data[j] = c->data[j - 1];     \
+        c->data[j] = x;                                                                       \
       }                                                                                       \
-      T *t = a; a = b; b = t;                                                                 \
+      for (int64_t i = 0; i < n; i++) (void)P##_dup(c->data[i]);                              \
+      c->len = n;                                                                             \
+      return c;                                                                               \
     }                                                                                         \
+    uint8_t a_o = 1, b_o = 1;                                                                 \
+    WSortItem *a = (WSortItem *)w_raw(w_bytes(n, sizeof *a)); W_CL(a, w_raw_drop);            \
+    WSortItem *b = (WSortItem *)w_raw(w_bytes(n, sizeof *b)); W_CL(b, w_raw_drop);            \
+    for (int64_t i = 0; i < n; i++) { T x = l->data[i]; (void)x; a[i].k = LEAD; a[i].i = i; } \
+    w_sort_items(a, b, n, l->data, CMP, TEXT < 0 ? NULL : (char *)l->data + (TEXT), sizeof(T)); \
     free(b);                                                                                  \
     b = NULL;                                                                                 \
     L *c = L##_new(n);                                                                        \
-    for (int64_t i = 0; i < n; i++) c->data[c->len++] = P##_dup(a[i]);                      \
+    for (int64_t i = 0; i < n; i++) c->data[c->len++] = P##_dup(l->data[a[i].i]);           \
     return c;                                                                                 \
   }
 
 /* ---------- maps: insertion-ordered hash tables with copy-on-write ----------
    Entries live in arrays in insertion order; removed entries stay as holes
    (live = 0) until the next rehash compacts them. idx is an open-addressing
-   table of entry positions, at most half full. */
+   table, at most half full, of entry positions, each under the high bits of
+   its key's hash: a place with other bits there is passed by without a look
+   at its key. An entry's place is W_IDX_GONE once it is removed. */
+#define W_IDX_BITS 40
+#define W_IDX_GONE (-2)   /* -1: free */
+#define W_IDX_TAG(h) ((int64_t)((h) >> (W_IDX_BITS + 1) << W_IDX_BITS))
+#define W_IDX_AT(e) ((e) & (((int64_t)1 << W_IDX_BITS) - 1))
 
 /* A random seed per process, so nobody can choose keys that collide (hash
    flooding). Iteration follows insertion order, so output never depends on it. */
@@ -750,8 +768,18 @@ W_RT void w_const_unlock(void);
     v2 += v1; v1 = W_ROTL(v1, 17); v1 ^= v2; v2 = W_ROTL(v2, 32);           \
   } while (0)
 W_RT uint64_t w_siphash13(const unsigned char *in, size_t len);
-static inline uint64_t Int_hash(int64_t x) { return w_siphash13((const unsigned char *)&x, sizeof x); }
-static inline uint64_t UInt_hash_(uint64_t x) { return w_siphash13((const unsigned char *)&x, sizeof x); }
+/* w_siphash13 of an integer's eight bytes */
+static inline uint64_t UInt_hash_(uint64_t x) {
+  uint64_t v0 = 0x736f6d6570736575ULL ^ g_hash_k0, v1 = 0x646f72616e646f6dULL ^ g_hash_k1;
+  uint64_t v2 = 0x6c7967656e657261ULL ^ g_hash_k0, v3 = 0x7465646279746573ULL ^ g_hash_k1;
+  const uint64_t b = (uint64_t)8 << 56;
+  v3 ^= x; W_SIPROUND; v0 ^= x;
+  v3 ^= b; W_SIPROUND; v0 ^= b;
+  v2 ^= 0xff;
+  W_SIPROUND; W_SIPROUND; W_SIPROUND;
+  return v0 ^ v1 ^ v2 ^ v3;
+}
+static inline uint64_t Int_hash(int64_t x) { return UInt_hash_((uint64_t)x); }
 #define UInt8_hash(x) UInt_hash_((uint64_t)(x))
 #define UInt16_hash(x) UInt_hash_((uint64_t)(x))
 #define UInt32_hash(x) UInt_hash_((uint64_t)(x))
@@ -792,12 +820,24 @@ __attribute__((noreturn)) W_RT void w_panic_key(WBuf *key, const char *where);
     for (int64_t i = 0; i < m->n; i++) if (m->live[i]) { KN##_share(m->keys[i]); VN##_share(m->vals[i]); } \
   }                                                                                           \
   static inline void M##_share(M *m) { if (w_rc_share(&m->rc)) w_share(m, M##_share_kids); } \
-  static inline int64_t M##_find(M *m, K k) {                                                 \
+  /* the place in idx of k, whose hash is h: where it would go if it is not there */         \
+  static inline uint64_t M##_place(M *m, K k, uint64_t h) {                                   \
     uint64_t mask = (uint64_t)m->icap - 1;                                                    \
-    for (uint64_t h = KN##_hash(k) & mask;; h = (h + 1) & mask) {                             \
-      int64_t j = m->idx[h];                                                                  \
-      if (j < 0) return -1;                                                                   \
-      if (m->live[j] && KN##_eq(m->keys[j], k)) return j;                                    \
+    int64_t tag = W_IDX_TAG(h);                                                               \
+    for (h &= mask;; h = (h + 1) & mask) {                                                    \
+      int64_t e = m->idx[h];                                                                  \
+      if (e == -1 || ((uint64_t)(e ^ tag) >> W_IDX_BITS == 0 && KN##_eq(m->keys[W_IDX_AT(e)], k))) return h; \
+    }                                                                                         \
+  }                                                                                           \
+  /* fill the table: of a map that is the program's data (`@const`) too */                    \
+  static inline void M##_index(M *m) {                                                        \
+    uint64_t mask = (uint64_t)m->icap - 1;                                                    \
+    memset(m->idx, 0xff, (size_t)m->icap * sizeof(int64_t));                                  \
+    for (int64_t j = 0; j < m->n; j++) {                                                      \
+      uint64_t h = KN##_hash(m->keys[j]);                                                     \
+      int64_t tag = W_IDX_TAG(h);                                                             \
+      for (h &= mask; m->idx[h] != -1;) h = (h + 1) & mask;                                   \
+      m->idx[h] = tag | j;                                                                    \
     }                                                                                         \
   }                                                                                           \
   /* compact the holes away and rebuild idx, sized for cap entries */                         \
@@ -814,44 +854,37 @@ __attribute__((noreturn)) W_RT void w_panic_key(WBuf *key, const char *where);
     }                                                                                         \
     int64_t icap = 16;                                                                        \
     while (icap < 2 * cap) icap *= 2;                                                         \
-    w_free(m->idx);                                                                           \
-    m->idx = (int64_t *)w_alloc(w_bytes(icap, sizeof(int64_t)));                              \
-    m->icap = icap;                                                                           \
-    for (int64_t i = 0; i < icap; i++) m->idx[i] = -1;                                        \
-    uint64_t mask = (uint64_t)icap - 1;                                                       \
-    for (int64_t j = 0; j < m->n; j++) {                                                      \
-      uint64_t h = KN##_hash(m->keys[j]) & mask;                                              \
-      while (m->idx[h] >= 0) h = (h + 1) & mask;                                              \
-      m->idx[h] = j;                                                                          \
+    if (icap != m->icap) {                                                                    \
+      w_free(m->idx);                                                                         \
+      m->idx = (int64_t *)w_alloc(w_bytes(icap, sizeof(int64_t)));                            \
+      m->icap = icap;                                                                         \
     }                                                                                         \
+    M##_index(m);                                                                             \
   }                                                                                           \
-  /* fill the table of a map that is the program's data (`@const`) */                         \
-  static inline void M##_index(M *m) {                                                        \
-    uint64_t mask = (uint64_t)m->icap - 1;                                                    \
-    for (int64_t i = 0; i < m->icap; i++) m->idx[i] = -1;                                     \
-    for (int64_t j = 0; j < m->n; j++) {                                                      \
-      uint64_t h = KN##_hash(m->keys[j]) & mask;                                              \
-      while (m->idx[h] >= 0) h = (h + 1) & mask;                                              \
-      m->idx[h] = j;                                                                          \
-    }                                                                                         \
+  __attribute__((noinline)) static inline void M##_grow(M *m) {                              \
+    if (m->cap > (int64_t)1 << (W_IDX_BITS - 2)) w_oom();                                     \
+    M##_rehash(m, m->len * 2 < m->cap ? m->cap : m->cap * 2);                                 \
   }                                                                                           \
-  static inline void M##_insert_new(M *m, K k, V v) {                                         \
-    if (m->n == m->cap) {                                                                     \
-      if (m->cap > INT64_MAX / 4) w_oom();                                                    \
-      M##_rehash(m, m->len * 2 < m->cap ? m->cap : m->cap * 2);                               \
-    }                                                                                         \
+  /* a new entry, whose key has the hash h and would go to place at, or anywhere (-1) */      \
+  static inline void M##_insert_new(M *m, K k, V v, uint64_t h, int64_t at) {                 \
+    if (__builtin_expect(m->n == m->cap, 0)) { M##_grow(m); at = -1; }                        \
     int64_t j = m->n++;                                                                       \
     m->keys[j] = k; m->vals[j] = v; m->live[j] = 1; m->len++;                                 \
-    uint64_t mask = (uint64_t)m->icap - 1;                                                    \
-    uint64_t h = KN##_hash(k) & mask;                                                         \
-    while (m->idx[h] >= 0) h = (h + 1) & mask;                                                \
-    m->idx[h] = j;                                                                            \
+    if (at < 0) {                                                                             \
+      uint64_t mask = (uint64_t)m->icap - 1, i = h & mask;                                    \
+      while (m->idx[i] != -1) i = (i + 1) & mask;                                             \
+      at = (int64_t)i;                                                                        \
+    }                                                                                         \
+    m->idx[at] = W_IDX_TAG(h) | j;                                                            \
   }                                                                                           \
   __attribute__((noinline, cold)) static inline void M##_copy(M **p) {                       \
     M *m = *p;                                                                                \
     M *c = M##_new();                                                                         \
+    int64_t cap = c->cap;                                                                     \
+    while (cap < m->len) cap *= 2;                                                            \
+    if (cap != c->cap) M##_rehash(c, cap);                                                    \
     for (int64_t i = 0; i < m->n; i++)                                                        \
-      if (m->live[i]) M##_insert_new(c, KN##_dup(m->keys[i]), VN##_dup(m->vals[i]));          \
+      if (m->live[i]) M##_insert_new(c, KN##_dup(m->keys[i]), VN##_dup(m->vals[i]), KN##_hash(m->keys[i]), -1); \
     *p = c;                                                                                   \
     M##_drop(m);                                                                              \
   }                                                                                           \
@@ -860,19 +893,28 @@ __attribute__((noreturn)) W_RT void w_panic_key(WBuf *key, const char *where);
   static inline void M##_put(M **p, K k, V v) {                                               \
     M##_unique(p);                                                                            \
     M *m = *p;                                                                                \
-    int64_t j = M##_find(m, k);                                                               \
-    if (j >= 0) { KN##_drop(k); VN##_drop(m->vals[j]); m->vals[j] = v; return; }             \
-    M##_insert_new(m, k, v);                                                                  \
+    uint64_t h = KN##_hash(k), at = M##_place(m, k, h);                                       \
+    int64_t e = m->idx[at];                                                                   \
+    if (e != -1) { V *w = &m->vals[W_IDX_AT(e)]; KN##_drop(k); VN##_drop(*w); *w = v; return; } \
+    M##_insert_new(m, k, v, h, (int64_t)at);                                                  \
   }                                                                                           \
   /* consumes k */                                                                            \
   static inline void M##_remove(M **p, K k) {                                                 \
     M##_unique(p);                                                                            \
     M *m = *p;                                                                                \
-    int64_t j = M##_find(m, k);                                                               \
-    if (j >= 0) { KN##_drop(m->keys[j]); VN##_drop(m->vals[j]); m->live[j] = 0; m->len--; }   \
+    uint64_t at = M##_place(m, k, KN##_hash(k));                                              \
+    int64_t e = m->idx[at];                                                                   \
+    if (e != -1) {                                                                            \
+      int64_t j = W_IDX_AT(e);                                                                \
+      m->idx[at] = W_IDX_GONE; m->live[j] = 0; m->len--;                                      \
+      KN##_drop(m->keys[j]); VN##_drop(m->vals[j]);                                           \
+    }                                                                                         \
     KN##_drop(k);                                                                             \
   }                                                                                           \
-  static inline V *M##_get(M *m, K k) { int64_t j = M##_find(m, k); return j < 0 ? NULL : &m->vals[j]; } \
+  static inline V *M##_get(M *m, K k) {                                                       \
+    int64_t e = m->idx[M##_place(m, k, KN##_hash(k))];                                        \
+    return e == -1 ? NULL : &m->vals[W_IDX_AT(e)];                                            \
+  }                                                                                           \
   static inline bool M##_eq_k(void *pa, void *pb, int64_t from) {                             \
     M *a = (M *)pa, *b = (M *)pb;                                                             \
     (void)from;                                                                               \
@@ -1654,8 +1696,30 @@ __attribute__((noinline, cold)) W_RT void w_one_tick(void);
 #define W_CHECK_FAR(n) do { } while (0)
 #endif
 #endif
-LIMEN_LIST_SORT(L_Int, int64_t, Int)
-LIMEN_LIST_SORT(L_Str, WStr *, Str)
+static inline void w_ints_drop(void *p) { L_Int_drop(*(L_Int **)p); }
+/* an Int is its own lead */
+static inline L_Int *L_Int_sort(L_Int *l) {
+  int64_t n = l->len;
+  L_Int *c = L_Int_new(n);
+  if (n <= W_SORT_SMALL) {
+    for (int64_t i = 0; i < n; i++) {
+      int64_t x = l->data[i], j = i;
+      for (; j > 0 && x < c->data[j - 1]; j--) c->data[j] = c->data[j - 1];
+      c->data[j] = x;
+    }
+    c->len = n;
+    return c;
+  }
+  uint8_t b_o = 1, c_o = 1;
+  W_CL(c, w_ints_drop);
+  int64_t *b = (int64_t *)w_raw(w_bytes(n, sizeof *b)); W_CL(b, w_raw_drop);
+  memcpy(c->data, l->data, (size_t)n * sizeof *b);
+  w_sort_ints(c->data, b, n);
+  c->len = n;
+  c_o = 0;
+  return c;
+}
+LIMEN_LIST_SORT(L_Str, WStr *, Str, 0, L_Str_by, 0)
 static inline int w_tok_claim(WSel *tok, int idx) {
   int zero = 0;
   if (!__atomic_compare_exchange_n(&tok->done, &zero, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 0;
@@ -1737,7 +1801,8 @@ struct WTask {
 typedef struct WChWait { WFiber *f; void *val; int ok; struct WChWait *next; WSel *sel; int idx; WGroup *g; struct WChWait *prev; int queued; } WChWait;
 struct WGroup {
   int64_t rc; pthread_mutex_t mu;
-  int64_t pending;                      /* tasks not finished: it reaches 0 only under mu */
+  int64_t pending;                      /* tasks not finished, and `ahead`: it reaches 0 only under mu */
+  int64_t ahead;                        /* how many tasks not started yet the body has counted in pending */
   WTask *finished;                      /* those that finished since the body started one, newest first */
   WFiber *waiter; WSel *wtok;           /* the task joining it, and its wait token */
   int64_t n, cap; WTask **tasks;        /* in spawn order; grown under mu. A finished task

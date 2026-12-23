@@ -12,7 +12,7 @@ then harden it, then promise not to break it.
 This file is the plan. The design doc keeps the reasons and the history of
 what was done; its older lists of what was missing point here.
 
-Updated 2026-12-23, after 0.9.14.
+Updated 2026-12-23, after 0.9.15.
 
 ## 0.4: a server you can leave running (done, 0.4.0)
 
@@ -970,6 +970,11 @@ Done:
   above went from 3.8 s to 0.7 s; a clean build takes as long as it did
   with gcc, and about a quarter less with clang, which release builds on
   Linux now use when it is installed and `CC` is not set.
+- After an edit to the bodies of functions a release build loads and
+  checks only the edited modules and those they use, as a development
+  build does. An edit to the program above went from 1.27 s to 0.46 s
+  (Go: 0.27 s on the same machine). About 0.3 s of it is clang at -O3 on
+  the edited module, and 0.07 s the link.
 - `limen` holds the runtime already compiled, and writes the code that
   starts a program itself. The first build of a small program on a new
   machine runs the C compiler only to link: 0.13 s instead of 1.1 s for a
@@ -1026,11 +1031,10 @@ frames can hang or crash the program, and the debug backend does better.
   own style, and one set of measures for every platform. Next for it: a release out of its experimental state.
 - Whole iPhone and iPad apps in Limen: the std `ui` module on UIKit
   (`src/runtime/limen_ui_ios.m`). It runs on a Mac, as a Mac Catalyst
-  program (`dev/ui/ios.sh`), and not yet on a phone. Left:
-  - The targets, for the simulator and then the phone, and the app around
-    the program: its name, icon and signature.
-  - iOS shuts in every app itself and does not allow the macOS profile, so
-    there Limen's own sandbox stays out. The capability checks stay.
+  program (`dev/ui/ios.sh`), and `limen build --target ios-simulator`
+  makes an app for Xcode's simulator, with its name, icon and grants from
+  limen.toml. Left:
+  - The target for a phone, and the app's signature for it.
   - TLS that trusts what the phone does (Security.framework).
   - Screens that open one from another, and a message when the app is put
     aside.
