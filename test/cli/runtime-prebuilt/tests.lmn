@@ -1,0 +1,19 @@
+fn main() {}
+
+fn twice(x: Int) -> Int { x * 2 }
+
+test "plain" {
+    assert(twice(2) == 4)
+}
+
+test "files" (fs: Fs) {
+    assert(!fs.exists("a"))
+}
+
+test "virtual time" (clock: virtual Clock) {
+    clock.sleep(3600000ms)
+}
+
+test "fails" {
+    assert(twice(2) == 5)
+}

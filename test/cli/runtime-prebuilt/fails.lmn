@@ -1,0 +1,3 @@
+fn main() -> Result[(), Str] {
+    Err("asked to")
+}
