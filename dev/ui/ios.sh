@@ -6,18 +6,39 @@
 # command line tools are enough. The steps are drive_ios.m's; pictures go to
 # $UI_SHOT-0.png and on (_build/ui-ios/shot-0.png), of a phone's screen, or
 # of an iPad's with UI_WIDE=1. With "" for the steps it is yours to click.
-# Nothing here runs on a phone or in a simulator.
+# With UI_ON=simulator it is an app `limen build --target ios-simulator`
+# makes, with the script's hand in it, in the simulator that is open (or the
+# one UI_DEVICE names), which takes Xcode. Its files are in the app's own
+# directory: `xcrun simctl get_app_container booted org.limen-lang.app.Limen
+# data` says where.
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
-[ $# -ge 3 ] || { sed -n 2,10p "$0" >&2; exit 2; }
+[ $# -ge 3 ] || { sed -n 2,14p "$0" >&2; exit 2; }
 [ "$(uname -s)" = Darwin ] || { echo "ios.sh: UIKit is only on a Mac" >&2; exit 1; }
 limen=$1 program=$2 UI_SCRIPT=$3
 shift 3
 out=$here/../../_build/ui-ios
-app=$out/Limen.app/Contents
-mkdir -p "$app/MacOS"
 : "${UI_SHOT:=$out/shot}"
 export UI_SCRIPT UI_SHOT
+if [ "$UI_ON" = simulator ]; then
+  out=$out-simulator device=${UI_DEVICE:-booted} id=org.limen-lang.app.Limen
+  mkdir -p "$out"
+  "$limen" build --target ios-simulator "$program" -o "$out/Limen.app" --grant ui=window --grant ui=files --grant ui=clipboard "$@" > /dev/null
+  "$limen" build --target ios-simulator --emit-c "$program" -o "$out/program" > /dev/null
+  cc="xcrun --sdk iphonesimulator clang -target arm64-apple-ios17.0-simulator"
+  $cc -g -Wall -Wno-unused-function -fobjc-arc -c "$here/drive_ios.m" -o "$out/drive.o"
+  $cc -O1 -fwrapv -ffp-contract=off -fexceptions -w -o "$out/Limen.app/Limen" "$out/program.c" "$out/drive.o" \
+    -framework UIKit -framework Foundation -framework CoreFoundation -framework CoreGraphics -framework CoreText -framework UniformTypeIdentifiers -framework QuartzCore
+  codesign -s - --force "$out/Limen.app" 2> /dev/null
+  xcrun simctl install "$device" "$out/Limen.app"
+  # simctl hands on what is named so
+  for v in UI_SCRIPT UI_SHOT UI_PICK UI_WIDE; do
+    eval "[ -z \"\${$v+x}\" ] || export SIMCTL_CHILD_$v=\"\$$v\""
+  done
+  exec xcrun simctl launch --console --terminate-running-process "$device" "$id"
+fi
+app=$out/Limen.app/Contents
+mkdir -p "$app/MacOS"
 sdk=$(xcrun --sdk macosx --show-sdk-path)
 target="-target $(uname -m)-apple-ios17.0-macabi -isysroot $sdk -iframework $sdk/System/iOSSupport/System/Library/Frameworks"
 "$limen" build --emit-c "$program" -o "$out/program" > /dev/null

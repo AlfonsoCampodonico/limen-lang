@@ -1,0 +1,129 @@
+// An app for iOS: the directory NAME.app that a phone takes for one
+// program. Beside the program it holds Info.plist, which says what the app
+// is called, what it is and what it may do, and its icon.
+//
+// Nobody starts an app with arguments, so its grants are in Info.plist too
+// (LimenGrants), which the app's signature covers. The runtime takes them
+// as it does `--grant` elsewhere (limen_app_args in limen_ui_ios.m).
+//
+// The programs that make it are the Mac's own: `sips` the icon's sizes,
+// `codesign` the signature.
+use disk
+use gitdeps
+use package
+use paths
+use target
+
+// What Info.plist has text for, escaped.
+fn text(s: Str) -> Str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+// The app's identifier where [app] gives none: enough for a simulator. No
+// other word of it can be an app's that someone has registered.
+fn default_id(program: Str) -> Str {
+    let word = program.bytes().map(|c| if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { c.to_char() } else { "-" }).join("")
+    "org.limen-lang.app.{word}"
+}
+
+// The icon's sizes: the file's name, as Info.plist's names find it, and its
+// width in pixels.
+fn icon_sizes() -> List[(Str, Int)] {
+    [("AppIcon60x60@2x.png", 120), ("AppIcon60x60@3x.png", 180), ("AppIcon76x76@2x~ipad.png", 152), ("AppIcon83.5x83.5@2x~ipad.png", 167)]
+}
+
+// Info.plist of the program `program` as the app `app`, for `on`.
+pub fn plist(app: package.App, program: Str, grants: List[Str], on: target.Target) -> Str {
+    let or = |s: Str, other: Str| if s == "" { other } else { s }
+    let str = |k: Str, v: Str| "  <key>{k}</key><string>{text(v)}</string>\n"
+    let list = |k: Str, vs: List[Str]| "  <key>{k}</key><array>{vs.map(|v| "<string>{text(v)}</string>").join("")}</array>\n"
+    let name = or(app.name, program)
+    let icons = |names: List[Str]| "<dict><key>CFBundlePrimaryIcon</key><dict><key>CFBundleIconFiles</key><array>{names.map(|n| "<string>{n}</string>").join("")}</array></dict></dict>"
+    let mut out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n"
+    out = out + str("CFBundleIdentifier", or(app.id, default_id(program)))
+    out = out + str("CFBundleName", name) + str("CFBundleDisplayName", name)
+    out = out + str("CFBundleExecutable", program)
+    out = out + str("CFBundlePackageType", "APPL") + str("CFBundleInfoDictionaryVersion", "6.0") + str("CFBundleDevelopmentRegion", "en")
+    out = out + str("CFBundleShortVersionString", or(app.version, "1.0")) + str("CFBundleVersion", or(app.version, "1.0"))
+    out = out + str("MinimumOSVersion", target.ios_oldest()) + str("DTPlatformName", on.apple_sdk()) + list("CFBundleSupportedPlatforms", ["iPhoneSimulator"])
+    if app.icon != "" {
+        out = out + "  <key>CFBundleIcons</key>{icons(["AppIcon60x60"])}\n  <key>CFBundleIcons~ipad</key>{icons(["AppIcon60x60", "AppIcon76x76", "AppIcon83.5x83.5"])}\n"
+    }
+    // a phone and an iPad; an empty launch screen is what gives the app the
+    // whole of a new phone's screen
+    out = out + "  <key>LSRequiresIPhoneOS</key><true/>\n  <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>\n  <key>UILaunchScreen</key><dict/>\n"
+    let turns = ["UIInterfaceOrientationPortrait", "UIInterfaceOrientationLandscapeLeft", "UIInterfaceOrientationLandscapeRight"]
+    out = out + list("UISupportedInterfaceOrientations", turns) + list("UISupportedInterfaceOrientations~ipad", turns + ["UIInterfaceOrientationPortraitUpsideDown"])
+    out = out + "  <key>UIApplicationSceneManifest</key><dict><key>UIApplicationSupportsMultipleScenes</key><false/><key>UISceneConfigurations</key><dict/></dict>\n"
+    out + list("LimenGrants", grants) + "</dict></plist>\n"
+}
+
+// The app's identifier.
+pub fn id(app: package.App, program: Str) -> Str {
+    if app.id == "" { default_id(program) } else { app.id }
+}
+
+// The grants an app is given, from those of limen.toml in `dir` and of the
+// command line, as `--grant` takes them; the last `fs` counts. An app's
+// files are in a directory of its own, so an `fs` grant is a directory
+// there, which is made when the app starts.
+pub fn grants(dir: Str, toml: List[(Str, Str)], flags: List[Str]) -> Result[List[Str], Str] {
+    let own = toml.map(|g| if g.0 == "fs" && dir != "" && g.1.starts_with(paths.concat(dir, "")) { "fs=" + g.1.slice(paths.concat(dir, "").len(), g.1.len()) } else { g.0 + "=" + g.1 })
+    let all = own + flags
+    let (fs, rest) = all.partition(|g| g.starts_with("fs="))
+    for g in fs {
+        let at = g.slice(3, g.len())
+        if !paths.is_relative(at) || at.split("/").contains("..") {
+            return Err("an app on iOS has the files of its own directory alone: grant it `fs = \".\"` or a directory in it, not `{at}`")
+        }
+    }
+    if rest.any(|g| g.starts_with("exec=")) {
+        return Err("an app on iOS cannot start other programs: leave out the exec grant")
+    }
+    if !rest.contains("ui=window") {
+        return Err("an app has to be granted its screen: `ui = \"window\"` in [grants] of limen.toml, or --grant ui=window")
+    }
+    Ok(rest + fs.skip(fs.len() - 1))
+}
+
+// Make the app at `to` (NAME.app) of the program at `program`, which goes
+// into it as `name`. `dir` is where limen.toml is.
+pub fn make(fs: Fs, exec: Exec, place: disk.Place, app: package.App, dir: Str, program: Str, name: Str, grants: List[Str], on: target.Target, to: Str) -> Result[(), Str] {
+    let at = place.locate(to)
+    let cannot = |what: Str, e: IoError| "limen: cannot write {what}: {e.message()}"
+    if fs.exists(at) {
+        // only what is an app is put another in the place of
+        if !fs.is_dir(at) || !fs.exists(paths.concat(at, "Info.plist")) && !(fs.list(at) ?? ["?"]).is_empty() {
+            return Err("limen: {to} is there and is not an app: move it away, or name another with -o")
+        }
+        gitdeps.remove_all(fs, at)
+    }
+    fs.make_dir(at).map_error(|e| cannot(to, e))?
+    fs.copy(place.locate(program), paths.concat(at, name)).map_error(|e| cannot(to + "/" + name, e))?
+    fs.write(paths.concat(at, "Info.plist"), plist(app, name, grants, on)).map_error(|e| cannot(to + "/Info.plist", e))?
+    let run = |what: Str, args: List[Str]| match exec.run(what, args) {
+        Ok(r) if r.code == 0 => Ok(()),
+        Ok(r) => Err("limen: `{what}` failed: {(r.stderr + r.stdout).trim()}"),
+        Err(e) => Err("limen: {e.message()}"),
+    }
+    if app.icon != "" {
+        let icon = if paths.is_relative(app.icon) { paths.concat(dir, app.icon) } else { app.icon }
+        if !fs.exists(place.locate(icon)) {
+            return Err("limen: no icon at {icon}, which limen.toml's [app] names")
+        }
+        for (file, width) in icon_sizes() {
+            run("sips", ["-z", "{width}", "{width}", icon, "--out", to + "/" + file])?
+        }
+    }
+    // by no one in particular, which is enough for a simulator
+    run("codesign", ["--sign", "-", "--force", "--timestamp=none", to])
+}
+
+test "an app's grants" {
+    assert(grants("x", [("ui", "window"), ("fs", "x/data:ro")], []) == Ok(["ui=window", "fs=data:ro"]))
+    assert(grants("", [], ["ui=window", "fs=a", "fs=."]) == Ok(["ui=window", "fs=."]))
+    assert(grants("x", [("ui", "window"), ("fs", "x/../up")], []).is_err())
+    assert(grants("", [], ["ui=window", "fs=/tmp"]).is_err())
+    assert(grants("", [], ["ui=window", "exec=ls"]).is_err())
+    assert(grants("", [], ["fs=."]).is_err())
+}

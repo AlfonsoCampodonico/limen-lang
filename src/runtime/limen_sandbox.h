@@ -39,6 +39,7 @@
    which arguments, which environment variables Env shows,
    Fs's refusal of `..` and absolute paths (the kernel only sees the result).
 
+   iOS shuts in every app itself, and the runtime adds nothing there.
    macOS: a sandbox profile (sandbox_init). Linux: Landlock for files (kernel
    5.13 or later) and seccomp for network, exec and signals; the Linux
    code is tested in a container (dev/linux/run.sh). Elsewhere, or on a Linux kernel without Landlock, files are not
@@ -53,6 +54,15 @@
 #endif
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+/* an app on a phone or in its simulator, not iOS's frameworks on a Mac */
+#if defined(__APPLE__) && TARGET_OS_IOS && !TARGET_OS_MACCATALYST
+#define LIMEN_IOS 1
+#else
+#define LIMEN_IOS 0
 #endif
 #include <stdint.h>
 #include <stdio.h>
@@ -329,7 +339,7 @@ static char *w_sb_sealed(const char *dir, char *const rw[2]) {
 }
 #endif /* !LIMEN_ONE */
 
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !LIMEN_IOS
 
 int sandbox_init(const char *profile, uint64_t flags, char **errorbuf);
 void sandbox_free_error(char *errorbuf);

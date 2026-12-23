@@ -82,7 +82,7 @@ fn main(root: Root) {
     }
 }
 
-@os("linux", "macos", "wasi")
+@os("linux", "macos", "wasi", "ios")
 fn main(root: Root) {
     root.stderr.print("this is a program for a Pico 2: limen build --target rp2350 blink.lmn")
 }
