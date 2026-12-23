@@ -1199,7 +1199,7 @@ fn build_app(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, flag
         match exec.run("xcrun", ["--sdk", on.apple_sdk(), "--show-sdk-path"]) {
             Ok(r) if r.code == 0 => {},
             Ok(r) => {
-                err.print("limen: building for {on.name} needs Apple's SDK for it, which comes with Xcode: install Xcode, open it once, and choose it with `sudo xcode-select -s /Applications/Xcode.app`. xcrun says: {r.stderr.trim()}")
+                err.print("limen: building for {on.name} needs Apple's SDK for it, which comes with Xcode: install Xcode, open it once, and choose it with `sudo xcode-select -s /Applications/Xcode.app`, or for one command with DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer. xcrun says: {r.stderr.trim().split("\n")[0]}")
                 return 2
             },
             Err(_) => {},
