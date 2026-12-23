@@ -52,10 +52,11 @@ trace = { path = ".", caps = ["net", "clock", "rand", "stdout", "stderr", "fs"] 
 otlp = { path = ".", caps = ["net", "clock", "stdout", "stderr", "fs"] }
 prop = { path = ".", caps = [] }
 arena = { path = ".", caps = [] }
+supervisor = { path = ".", caps = ["clock"] }
 ui = { path = ".", caps = ["ui", "foreign=limen_ui"] }
 
 # Modules whose foreign blocks are part of the standard library's trusted
 # base: their C calls need no Foreign capability, so a program using them
 # only grants what the module's own functions take (sql: an Fs).
 [trust]
-foreign = ["sql", "crypto", "protobuf", "http", "http2", "metrics", "prop", "arena", "ui", "quic", "http3"]
+foreign = ["sql", "crypto", "protobuf", "http", "http2", "metrics", "prop", "arena", "ui", "quic", "http3", "supervisor"]

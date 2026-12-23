@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "std-supervisor.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "30 ok, live 0, overlapping 0, many starts: true\n",
+  "stderr": "",
+  "exit": 0
+}

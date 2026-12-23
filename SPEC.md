@@ -2778,6 +2778,7 @@ The standard library is checked like a dependency. `src/std/limen.toml` lists th
 | --- | --- |
 | `json`, `list`, `text`, `format`, `regex`, `errors`, `hex`, `base64`, `hash`, `csv`, `url`, `flags`, `compress`, `unicode`, `hpack`, `qpack`, `collections`, `toml`, `bigint`, `decimal`, `shape`, `prop` | nothing: pure |
 | `arena` | nothing; trusted with the runtime's own helpers that open and close an arena, which change where values are kept and nothing a program can see |
+| `supervisor` | `clock`; trusted with the runtime's own helper that says where a caught panic happened |
 | `http` | `net` (Net, Conn) and `listen` (Listener, Conn); trusted with the runtime's own helper that writes a line to stderr, for a handler that panicked |
 | `time` | `clock` and `fs`, for `within` and `load_zone` alone |
 | `sql` | `fs` (the database file's directory); trusted with C (`[trust] foreign = ["sql"]`) to call SQLite |
@@ -4278,6 +4279,50 @@ let report = arena.run(|| summarize(json.parse(body)))
 - A block over about 500 bytes, such as a long string or a large list's items, is allocated as usual, inside or out.
 - `http` and `http2` run each request's handler (`fn(Request) -> Response`) in one. Handlers that hold the connection or the call (`serve_stream`, `serve_calls`) are not, since they may last; they can call `arena.run` for each piece of work.
 - It pays off where much is made and then dropped: on a 4-core x86-64 Linux VM, an http handler that parses and rewrites JSON took 18% less CPU time with 200 records and 29% less with 1,000, and as much as before for a small request.
+
+### supervisor
+
+Tasks that are started again when they fail, as Elixir's and Erlang's supervisors do it: instead of handling every odd failure where it happens, let the broken part end and start it from a clean state.
+
+```
+fn main(root: Root) -> Result[(), dyn Error] {
+    let clock = root.clock
+    let stop = root.signals.stop_requested()
+    let jobs: Chan[Str] = channel(100)
+    supervisor.run(clock, stop, |e| root.stderr.print(e.line()), supervisor.OneForOne, [
+        supervisor.child("watcher", supervisor.Always, |stop| watch(root.net, jobs, stop)),
+        supervisor.child("worker", supervisor.Always, |stop| work(jobs, stop)),
+    ])?
+    Ok(())
+}
+// watcher started
+// worker started
+// watcher panicked: index 3 is out of range for a list of length 3 (main.lmn:21:14)
+// watcher started again (1)
+```
+
+| Item | Meaning |
+| --- | --- |
+| `run(clock, stop, report, strategy, children, max_restarts: Int = 3, within_ms: Int = 5000) -> Result[(), GaveUp]` | runs `children` until the channel `stop` closes, starting again those that end. `Ok` once all have stopped, or once every child has ended with none to start again; `Err` when it gave up |
+| `child(name, restart, run, grace_ms: Int = 5000) -> Child` | a child that calls `run: fn(Chan[()]) -> Result[(), dyn Error]`, giving it a channel that closes when it should stop |
+| `child_after(name, restart, start, run, grace_ms: Int = 5000) -> Child` | one with something to open first: `run: fn(S, Chan[()]) -> Result[(), dyn Error]` gets what `start: fn() -> Result[S, dyn Error]` gave. The children after it wait for `start`, so they can count on it |
+| `nested(name, clock, strategy, children, max_restarts: Int = 3, within_ms: Int = 5000) -> Child` | a supervisor as the child of another, started again when it gives up |
+| `Strategy` | what starts again when a child fails: `OneForOne`, that child; `OneForAll`, all of them; `RestForOne`, that child and those after it in the list |
+| `Restart` | when a child starts again: `Always`; `OnFailure`, not when it returned `Ok`; `Never`, not even with the others |
+| `Event { child, what }` | what `report` gets: the child's name (`db/watcher` for one under the supervisor `db`) and a `What`: `Started(times)`, `Finished`, `Failed(why)`, `Panicked(why, where)`, `Stopped(why)`, `Cancelled`. `e.line()` is it as text for a log, `e.is_failure()` whether something went wrong |
+| `GaveUp { last, restarts, within_ms }` | the error of a supervisor that gave up, and the `Event` that made it |
+
+- A child fails when it panics or returns `Err`. One under `Always` that returns `Ok` starts again too, and counts as a restart.
+- Children start in the order of the list and stop in the opposite order, one at a time, also when `OneForAll` and `RestForOne` stop some to start them again.
+- To stop a child, the supervisor closes its channel and waits. One still running after `grace_ms` is cancelled, as at a group's deadline (section 10). The servers' `serve_until`, `kube.work` and the exporters take such a channel, so they finish what they are doing.
+- With more than `max_restarts` restarts in `within_ms`, for all its children together, a supervisor gives up: it stops the children and returns `Err`. Under `nested` that is a failure like any other, for the supervisor above to deal with. In `main`, `?` ends the program with status 1, and Kubernetes or a service manager takes over.
+- There is no wait before a restart. A child that depends on something that can be away for a while, such as a database, should try again by itself, with its own backoff, and fail only when that is no use.
+- A restart calls the child's function again. Its variables are new; what the function captured is not: a channel keeps the values nobody took, and a `Shared` what was put in it. Make a channel that must not outlive a crash inside the child.
+- `run` prints nothing, having no way to. `report` hears of every crash: write it to a log. Supervisors under `nested` call it from tasks of their own, and each waits for it. If it panics, the supervisor stops the children and passes the panic on.
+- A task a child starts in a group of its own is not supervised: its panic reaches the child, and the supervisor, only when that group ends (section 15). Give such tasks to `nested`.
+- What `catch` cannot stop, a supervisor cannot either: running out of stack or memory, a deadlock and a panic in a callback from C still end the program. A child inside a C call stops only when the call returns.
+- In a test, `clock: virtual Clock` (section 12) makes the restarts and the time to stop instant.
+- It starts, stops and gives up as Elixir's `Supervisor` does; the tests compare the two. What differs: a child that fails to start the first time is started again like any other, where Elixir's supervisor does not start; and there is no adding of children while it runs.
 
 ### ui
 
