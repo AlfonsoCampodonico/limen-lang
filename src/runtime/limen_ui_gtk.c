@@ -99,7 +99,7 @@ static UiEvent ui_event;
 /* a widget: what stands in the window, and the part that holds the text or
    the rows, inside a scrolled window for some kinds; def is for the button
    Enter presses */
-typedef struct { int id; char kind; gboolean grow, end, def, fresh; int texts; double at, tall; guint later; int64_t seq, typed; GtkWidget *outer, *inner; } Ui;
+typedef struct { int id; char kind; gboolean grow, end, def, fresh, moved; int texts, kids; double at, tall; guint later; int64_t seq, typed; GtkWidget *outer, *inner; } Ui;
 
 static pthread_mutex_t ui_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t ui_cv = PTHREAD_COND_INITIALIZER;
@@ -285,13 +285,14 @@ static GtkStringList *rows_of(Ui *u) {
    into a narrow column, and a picture shrinks to a line's height, with room
    to spare. Here each has the width it wants, or its share of less, those
    that grow share what is left, and the heights follow from that. */
-typedef struct { GtkLayoutManager parent; } LimenRow;
+typedef struct { GtkLayoutManager parent; int gap; gboolean least; } LimenRow;   /* least: not a Row's, and see row_widths */
 typedef struct { GtkLayoutManagerClass parent; } LimenRowClass;
 G_DEFINE_TYPE(LimenRow, limen_row, GTK_TYPE_LAYOUT_MANAGER)
-enum { ROW_GAP = UI_NEAR };
 /* the children's widths in a row so wide, or the widest they want (-1) */
 static GtkRequestedSize *row_widths(GtkWidget *w, int width, int *count) {
-  int n = 0, grow = 0;
+  LimenRow *r = (LimenRow *)gtk_widget_get_layout_manager(w);
+  int n = 0, grow = 0, gap = r->gap;
+  gboolean least = width >= 0 && r->least;
   for (GtkWidget *k = gtk_widget_get_first_child(w); k; k = gtk_widget_get_next_sibling(k)) n++;
   GtkRequestedSize *s = g_new0(GtkRequestedSize, n + 1);
   n = 0;
@@ -299,7 +300,9 @@ static GtkRequestedSize *row_widths(GtkWidget *w, int width, int *count) {
     if (!gtk_widget_should_layout(k)) continue;
     s[n].data = k;
     gtk_widget_measure(k, GTK_ORIENTATION_HORIZONTAL, -1, &s[n].minimum_size, &s[n].natural_size, NULL, NULL);
-    if (width >= 0) width -= s[n].minimum_size + (n ? ROW_GAP : 0);
+    /* what a Row has no width left for counts as wide as it wants to be, so a
+       window opens wide enough for it; other rows are as narrow as they can be */
+    if (width >= 0 || least) width -= s[n].minimum_size + (n ? gap : 0);
     else s[n].minimum_size = s[n].natural_size;
     grow += gtk_widget_get_hexpand(k);
     n++;
@@ -315,22 +318,32 @@ static GtkRequestedSize *row_widths(GtkWidget *w, int width, int *count) {
     }
   return s;
 }
+/* a text that has the width it wants is a line tall, which it knows by now:
+   asked for any width of its own it would be laid out again */
+static int row_across(const GtkRequestedSize *s) { return GTK_IS_LABEL(s->data) && s->minimum_size >= s->natural_size ? -1 : s->minimum_size; }
 static GtkSizeRequestMode row_mode(GtkLayoutManager *m, GtkWidget *w) { (void)m; (void)w; return GTK_SIZE_REQUEST_HEIGHT_FOR_WIDTH; }
 static void row_measure(GtkLayoutManager *m, GtkWidget *w, GtkOrientation o, int across, int *least, int *natural, int *b, int *c) {
-  (void)m;
-  int n, low = 0, want = 0;
+  int n, low = 0, want = 0, gap = ((LimenRow *)m)->gap;
   if (o == GTK_ORIENTATION_HORIZONTAL) {
     GtkRequestedSize *s = row_widths(w, 0, &n);   /* as narrow as they can be */
     for (int i = 0; i < n; i++) {
-      low += s[i].minimum_size + (i ? ROW_GAP : 0);
-      want += s[i].natural_size + (i ? ROW_GAP : 0);
+      low += s[i].minimum_size + (i ? gap : 0);
+      /* the words of a check on several lines are only as wide as so many
+         lines need, which takes a search; a place less than two lines tall
+         has one, as wide as it is */
+      int line, own = s[i].natural_size;
+      if (((LimenRow *)m)->least && across >= 0 && GTK_IS_LABEL(s[i].data)) {
+        gtk_widget_measure(s[i].data, GTK_ORIENTATION_VERTICAL, -1, NULL, &line, NULL, NULL);
+        if (across >= 2 * line - 1) gtk_widget_measure(s[i].data, o, across, NULL, &own, NULL, NULL);
+      }
+      want += own + (i ? gap : 0);
     }
     g_free(s);
   } else {
     GtkRequestedSize *s = row_widths(w, across, &n);
     for (int i = 0; i < n; i++) {
       int a, e;
-      gtk_widget_measure(s[i].data, o, s[i].minimum_size, &a, &e, NULL, NULL);
+      gtk_widget_measure(s[i].data, o, row_across(&s[i]), &a, &e, NULL, NULL);
       low = MAX(low, a);
       want = MAX(want, e);
     }
@@ -341,14 +354,19 @@ static void row_measure(GtkLayoutManager *m, GtkWidget *w, GtkOrientation o, int
   *b = *c = -1;
 }
 static void row_allocate(GtkLayoutManager *m, GtkWidget *w, int width, int height, int baseline) {
-  (void)m; (void)baseline;
-  int n, x = 0;
+  (void)baseline;
+  int n, x = 0, gap = ((LimenRow *)m)->gap;
   gboolean back = gtk_widget_get_direction(w) == GTK_TEXT_DIR_RTL;
   GtkRequestedSize *s = row_widths(w, width, &n);
   for (int i = 0; i < n; i++) {
-    int own = s[i].minimum_size;
-    gtk_widget_size_allocate(s[i].data, &(GtkAllocation){ back ? width - x - own : x, 0, own, height }, -1);
-    x += own + ROW_GAP;
+    int own = s[i].minimum_size, tall = height;
+    /* in the middle, by us: GTK's own way tries a dozen widths for each text */
+    if (g_object_get_data(s[i].data, "limen-middle")) {
+      gtk_widget_measure(s[i].data, GTK_ORIENTATION_VERTICAL, row_across(&s[i]), NULL, &tall, NULL, NULL);
+      tall = MIN(tall, height);
+    }
+    gtk_widget_size_allocate(s[i].data, &(GtkAllocation){ back ? width - x - own : x, (height - tall) / 2, own, tall }, -1);
+    x += own + gap;
   }
   g_free(s);
 }
@@ -1200,6 +1218,25 @@ static void card_draw(GtkWidget *w, GtkSnapshot *s) {
 static void limen_card_init(LimenCard *c) { gtk_orientable_set_orientation(GTK_ORIENTABLE(c), GTK_ORIENTATION_VERTICAL); }
 static void limen_card_class_init(LimenCardClass *c) { GTK_WIDGET_CLASS(c)->snapshot = card_draw; }
 
+static GtkLayoutManager *row_new(int gap, gboolean least) {
+  LimenRow *r = g_object_new(limen_row_get_type(), NULL);
+  r->gap = gap;
+  r->least = least;
+  return GTK_LAYOUT_MANAGER(r);
+}
+/* what the theme puts between a tick and its words */
+static int check_gap(void) {
+  static int gap = -1;
+  if (gap >= 0) return gap;
+  GtkWidget *x = g_object_ref_sink(gtk_check_button_new_with_label("x")), *words = gtk_widget_get_last_child(x);
+  int all, tick, own;
+  gtk_widget_measure(words, GTK_ORIENTATION_HORIZONTAL, -1, NULL, &own, NULL, NULL);
+  gtk_widget_measure(x, GTK_ORIENTATION_HORIZONTAL, -1, NULL, &all, NULL, NULL);
+  gtk_widget_set_visible(words, FALSE);
+  gtk_widget_measure(x, GTK_ORIENTATION_HORIZONTAL, -1, NULL, &tick, NULL, NULL);
+  g_object_unref(x);
+  return gap = MAX(all - tick - own, 0);
+}
 static void ui_new(int id, char kind) {
   Ui *u = g_new0(Ui, 1);
   u->id = id;
@@ -1226,7 +1263,7 @@ static void ui_new(int id, char kind) {
     }
     case 'r':
       x = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-      gtk_widget_set_layout_manager(x, g_object_new(limen_row_get_type(), NULL));
+      gtk_widget_set_layout_manager(x, row_new(UI_NEAR, FALSE));
       break;
     case 's':   /* up and down: what is inside is as wide as the window lets it */
       x = scrolled(NULL, 0);
@@ -1293,7 +1330,11 @@ static void ui_new(int id, char kind) {
       g_signal_connect(x, "changed", G_CALLBACK(on_type), u);
       g_signal_connect(x, "activate", G_CALLBACK(on_enter), NULL);
       break;
-    case 'k': x = gtk_check_button_new_with_label(""); g_signal_connect(x, "toggled", G_CALLBACK(on_check), u); break;
+    case 'k':
+      x = gtk_check_button_new_with_label("");
+      /* its own layout tries a dozen widths for words that wrap */
+      gtk_widget_set_layout_manager(x, row_new(check_gap(), TRUE));
+      g_signal_connect(x, "toggled", G_CALLBACK(on_check), u); break;
     case 'o':
       x = gtk_drop_down_new(G_LIST_MODEL(gtk_string_list_new(NULL)), NULL);
       g_signal_connect(x, "notify::selected", G_CALLBACK(on_choice), u);
@@ -1368,7 +1409,8 @@ static void ui_place(Ui *u) {
   /* a Group in a Scroll, whose child has another parent, is as tall as what
      it holds */
   if (u->kind == 'g') gtk_widget_set_valign(u->outer, !in ? GTK_ALIGN_START : GTK_ALIGN_FILL);
-  else gtk_widget_set_valign(u->outer, in == 'r' && line ? GTK_ALIGN_CENTER : GTK_ALIGN_FILL);
+  else gtk_widget_set_valign(u->outer, GTK_ALIGN_FILL);
+  g_object_set_data(G_OBJECT(u->outer), "limen-middle", GINT_TO_POINTER(in == 'r' && line));
 }
 /* Whether it fills the window to its edges: there is an editor in it, beside or
    above other things, or a canvas above them. */
@@ -1394,6 +1436,23 @@ static void ui_keep_off(Ui *box) {
     gtk_widget_set_margin_bottom(k, off && !gtk_widget_get_next_sibling(k) ? 10 : 0);
   }
 }
+/* once for all the changes of a batch: a column can get a thousand lines */
+static GArray *ui_changed;
+static void ui_moved(Ui *box) {
+  if (box->kind != 'c' || box->moved) return;
+  box->moved = TRUE;
+  if (!ui_changed) ui_changed = g_array_new(FALSE, FALSE, sizeof(int));
+  g_array_append_val(ui_changed, box->id);
+}
+static void ui_settle(void) {
+  for (guint i = 0; ui_changed && i < ui_changed->len; i++) {
+    Ui *box = g_hash_table_lookup(ui_all, GINT_TO_POINTER(g_array_index(ui_changed, int, i)));
+    if (!box) continue;
+    box->moved = FALSE;
+    ui_keep_off(box);
+  }
+  if (ui_changed) g_array_set_size(ui_changed, 0);
+}
 static void ui_insert(Ui *p, Ui *u, int at) {
   if (p->kind == 's') {
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(p->outer), u->outer);
@@ -1401,12 +1460,14 @@ static void ui_insert(Ui *p, Ui *u, int at) {
     gtk_scrollable_set_vscroll_policy(GTK_SCROLLABLE(gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(p->outer))), GTK_SCROLL_NATURAL);
   } else {
     GtkWidget *before = NULL, *k = gtk_widget_get_first_child(p->inner);
-    for (int i = 0; i < at && k; i++) { before = k; k = gtk_widget_get_next_sibling(k); }
+    if (at >= p->kids) before = gtk_widget_get_last_child(p->inner);
+    else for (int i = 0; i < at && k; i++) { before = k; k = gtk_widget_get_next_sibling(k); }
+    p->kids++;
     gtk_box_insert_child_after(GTK_BOX(p->inner), u->outer, before);
     if (p->kind == 'g') gtk_widget_set_visible(p->inner, TRUE);
   }
   ui_place(u);
-  ui_keep_off(p);
+  ui_moved(p);
 }
 /* the numbers of a widget and of all it holds */
 static void ui_forget(GtkWidget *x) {
@@ -1425,10 +1486,10 @@ static void ui_delete(Ui *p, Ui *u) {
   GtkWidget *x = g_object_ref(u->outer);
   ui_forget(x);
   if (p->kind == 's') gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(p->outer), NULL);
-  else gtk_box_remove(GTK_BOX(p->inner), x);
+  else { gtk_box_remove(GTK_BOX(p->inner), x); p->kids--; }
   if (p->kind == 'g') gtk_widget_set_visible(p->inner, gtk_widget_get_first_child(p->inner) != NULL);
   g_object_unref(x);
-  ui_keep_off(p);
+  ui_moved(p);
 }
 
 static void ui_text(Ui *u, const char *s, gboolean more) {
@@ -2089,6 +2150,8 @@ static void ui_win_new(int id, const char *title, int width, int height) {
   gtk_window_set_titlebar(GTK_WINDOW(w->window), w->head);
   w->page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
   w->middle = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+  /* its own layout tries a dozen widths for all the window holds */
+  gtk_widget_set_layout_manager(w->middle, row_new(0, TRUE));
   w->hold = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
   gtk_widget_set_hexpand(w->hold, TRUE);
   gtk_widget_set_vexpand(w->middle, TRUE);
@@ -2233,7 +2296,7 @@ static gboolean ui_batch(gpointer data) {
     if (ui_window) ui_do(f, n, raw, raw_len);
     g_strfreev(f);
   }
-  if (ui_window) ui_defaults();
+  if (ui_window) { ui_settle(); ui_defaults(); }
   /* a canvas has the keyboard as it comes */
   GHashTableIter it;
   gpointer v;
