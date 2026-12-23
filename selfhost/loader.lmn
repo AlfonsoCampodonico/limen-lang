@@ -154,7 +154,7 @@ pub enum Input {
     Embed(Str, Option[List[Str]], embeds.Call),
 }
 
-fn failed(files: List[diag.Source], diags: List[diag.Diag]) -> Program {
+pub fn failed(files: List[diag.Source], diags: List[diag.Diag]) -> Program {
     Program { items: [], diags, warnings: [], files, packages: [], std_modules: [], embedded: [], manifest: None, std_manifest: None, next_id: 0, forwarders: [], alias_uses: [], inputs: None, only: "", cache: no_cache(), placed: [] }
 }
 
@@ -691,10 +691,11 @@ fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, g
 // (selfhost/rebuild.lmn): those in the files `want`, which use no others,
 // where that build found them. `files` and `placed` are the whole program's,
 // so each file has the number it had, and each module the ids and names; the
-// modules not in `full` are parsed without their bodies. None when a module
+// modules not in `full` are parsed without their bodies, or with `copies` with
+// those other modules get copies of (parser.parse_file_lazy). None when a module
 // has a mistake or uses something else than it did: the load of the whole
 // program says what there is to say.
-pub fn load_part(std: Map[Str, Str], files: List[diag.Source], placed: List[Placed], want: Map[Int, Bool], full: Map[Int, Bool], tm: Option[phases.Timer]) -> Option[Program] {
+pub fn load_part(std: Map[Str, Str], files: List[diag.Source], placed: List[Placed], want: Map[Int, Bool], full: Map[Int, Bool], copies: Bool, tm: Option[phases.Timer]) -> Option[Program] {
     let t0 = phases.now(tm)
     let trusted = package.parse(-1, "<std>/limen.toml", std.get("limen.toml") ?? "").map(|m| m.trust) ?? []
     // (in the order `loaded` renames them)
@@ -711,7 +712,7 @@ pub fn load_part(std: Map[Str, Str], files: List[diag.Source], placed: List[Plac
             return Some(rename.new_module("", f.path, 0, items, with_std(items, property_uses(parsed)), p.root, p.dir, None, false))
         }
         let first = p.file * block()
-        let (parsed, _) = if full.contains(p.file) { parser.parse_file(f.text, p.file, first) } else { parser.parse_bare(f.text, p.file, first) }.ok()?
+        let (parsed, _) = if full.contains(p.file) { parser.parse_file(f.text, p.file, first) } else if copies { parser.parse_file_lazy(f.text, p.file, first, true) } else { parser.parse_bare(f.text, p.file, first) }.ok()?
         let items = parsed.items.filter(|i| match i {
             IFn(d) => d.test.is_none(),
             _ => true,
@@ -743,10 +744,12 @@ pub fn load_part(std: Map[Str, Str], files: List[diag.Source], placed: List[Plac
         renamed_module({ st with next_id: m.file * block() + block() / 2 }, cx, files[m.file].text, [])
     })
     let mut items: List[ast.Item] = []
+    let mut warnings: List[diag.Diag] = []
     for r in apart {
         if !r.state.errors.is_empty() {
             return None
         }
+        warnings = warnings + r.state.warnings
         for i in r.items {
             items.push(i)
         }
@@ -756,7 +759,7 @@ pub fn load_part(std: Map[Str, Str], files: List[diag.Source], placed: List[Plac
     let (promoted, next_id) = forwarders.forwarders(items, next_id)
     let packages = placed.flat_map(|p| p.package.map(|x| [(p.name, x)]) ?? [])
     let _ = phases.mark(tm, "rename", t0)
-    Some({ failed(files, []) with items: items + promoted, packages, next_id, forwarders: promoted.map(rename.item_name) })
+    Some({ failed(files, []) with items: items + promoted, warnings, packages, next_id, forwarders: promoted.map(rename.item_name) })
 }
 
 struct RenamedModule {

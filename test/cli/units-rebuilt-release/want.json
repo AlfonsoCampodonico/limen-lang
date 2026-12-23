@@ -1,0 +1,243 @@
+{
+ "kind": "steps",
+ "steps": [
+  {
+   "name": "the whole program",
+   "run": [
+    "limen",
+    "build",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 0,
+   "stderr_has": [
+    "(0 units kept)"
+   ]
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "14 c\n"
+  },
+  {
+   "write": {
+    "b.lmn": "use shapes\n\npub fn total(sides: List[Int]) -> Int {\n    let mut sum = 100\n    for n in sides {\n        // each side is a square's, whose area is added to the sum so far\n        let area = shapes.area(shapes.Square(n))\n        sum = sum + area\n    }\n    sum\n}\n"
+   }
+  },
+  {
+   "name": "b and what it uses",
+   "run": [
+    "limen",
+    "build",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 0,
+   "stderr_has": [
+    "(1 changed, "
+   ]
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "114 c\n"
+  },
+  {
+   "name": "nothing changed",
+   "run": [
+    "limen",
+    "build",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 0,
+   "stderr_has": []
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "114 c\n"
+  },
+  {
+   "write": {
+    "b.lmn": "use shapes\n\npub fn total(sides: List[Int]) -> Int {\n    let mut sum = \"x\"\n    for n in sides {\n        // each side is a square's, whose area is added to the sum so far\n        let area = shapes.area(shapes.Square(n))\n        sum = sum + area\n    }\n    sum\n}\n"
+   }
+  },
+  {
+   "name": "a mistake",
+   "run": [
+    "limen",
+    "build",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 1,
+   "stderr_has": [
+    "error[E0201]"
+   ]
+  },
+  {
+   "write": {
+    "b.lmn": "use shapes\n\npub fn total(sides: List[Int]) -> Int {\n    sides.fold(200, |sum, n| sum + shapes.area(shapes.Square(n)))\n}\n"
+   }
+  },
+  {
+   "name": "b's function is short now, so main gets a copy of it",
+   "run": [
+    "limen",
+    "build",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 0,
+   "stderr_has": []
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "214 c\n"
+  },
+  {
+   "write": {
+    "b.lmn": "use shapes\n\npub fn total(sides: List[Int]) -> Int {\n    sides.fold(300, |sum, n| sum + shapes.area(shapes.Square(n)))\n}\n"
+   }
+  },
+  {
+   "name": "the copy changes",
+   "run": [
+    "limen",
+    "build",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 0,
+   "stderr_has": []
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "314 c\n"
+  },
+  {
+   "write": {
+    "b.lmn": "use shapes\n\npub fn total(sides: List[Int]) -> Int {\n    let mut sum = 400\n    for n in sides {\n        // each side is a square's, whose area is added to the sum so far\n        let area = shapes.area(shapes.Square(n))\n        sum = sum + area\n    }\n    sum\n}\n"
+   }
+  },
+  {
+   "name": "and is long again",
+   "run": [
+    "limen",
+    "build",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 0,
+   "stderr_has": []
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "414 c\n"
+  },
+  {
+   "write": {
+    "c.lmn": "pub fn name() -> Str {\n    \"d\"\n}\n"
+   }
+  },
+  {
+   "name": "another module",
+   "run": [
+    "limen",
+    "build",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 0,
+   "stderr_has": [
+    "(1 changed, "
+   ]
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "414 d\n"
+  },
+  {
+   "write": {
+    "c.lmn": "pub fn name() -> Str {\n    \"e\"\n}\n"
+   }
+  },
+  {
+   "name": "everything looked at",
+   "run": [
+    "limen",
+    "build",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1",
+    "LIMEN_KEEP_CHECKED": "units"
+   },
+   "exit": 0,
+   "stderr_has": [
+    "units kept)"
+   ]
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "414 e\n"
+  }
+ ]
+}
