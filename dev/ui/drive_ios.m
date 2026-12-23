@@ -99,7 +99,7 @@ static void act(const char *c) {
       break;
     }
     case 'x': case 't': {
-      if (c[1] == 'e') { [(UITextView *)u.inner insertText:text]; break; }
+      if (c[1] == 'e') { [u.inner becomeFirstResponder]; [(UITextView *)u.inner insertText:text]; break; }
       UITextField *f = (UITextField *)u.inner;
       [f becomeFirstResponder];
       [f insertText:text];
