@@ -562,6 +562,18 @@ static NSColor *sketch_color(const UiMark *m) {
   c = [c colorUsingColorSpace:NSColorSpace.sRGBColorSpace] ?: c;
   return [c colorWithAlphaComponent:c.alphaComponent * MAX(m->much, 0)];
 }
+// A ground that stands off the program's own `Paper`: lighter in the dark, darker
+// in the light. The platform's `other` where `Paper` is the platform's.
+static NSColor *ui_raised(CGFloat dark, CGFloat light, NSColor *other) {
+  if (!ui_has_ink(UI_PAPER)) return other;
+  return [NSColor colorWithName:nil dynamicProvider:^NSColor *(NSAppearance *a) {
+    BOOL night = [[a bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]] isEqual:NSAppearanceNameDarkAqua];
+    __block NSColor *c = nil;
+    [a performAsCurrentDrawingAppearance:^{ c = [ui_ink(UI_PAPER, nil) colorUsingColorSpace:NSColorSpace.sRGBColorSpace]; }];
+    NSColor *to = [NSColor colorWithSRGBRed:night green:night blue:night alpha:1];
+    return [c blendedColorWithFraction:night ? dark : light ofColor:to] ?: other;
+  }];
+}
 // The fixed-width font of code: the program's own (limen_ui_font.h), or the
 // system's.
 static NSFont *ui_fixed(double size, int face) {
@@ -1755,7 +1767,7 @@ static void ui_ground(NSScrollView *s) {
 - (void)resetCursorRects { [self addCursorRect:self.bounds cursor:NSCursor.arrowCursor]; }
 - (void)mouseDown:(NSEvent *)e {}   // not the text's
 - (void)updateLayer {
-  self.layer.backgroundColor = NSColor.windowBackgroundColor.CGColor;
+  self.layer.backgroundColor = ui_raised(0.09, 0.03, NSColor.windowBackgroundColor).CGColor;
   self.layer.borderColor = NSColor.separatorColor.CGColor;
 }
 - (BOOL)wantsUpdateLayer { return YES; }
@@ -1893,7 +1905,7 @@ static void ui_offer(LimenWin *w, NSInteger i);
 - (void)resetCursorRects { [self addCursorRect:self.bounds cursor:NSCursor.arrowCursor]; }
 - (BOOL)wantsUpdateLayer { return YES; }
 - (void)updateLayer {
-  self.layer.backgroundColor = NSColor.windowBackgroundColor.CGColor;
+  self.layer.backgroundColor = ui_raised(0.09, 0.03, NSColor.windowBackgroundColor).CGColor;
   self.layer.borderColor = NSColor.separatorColor.CGColor;
   for (NSUInteger i = 0; i < self.lines.count; i++)
     self.lines[i].layer.backgroundColor = (NSInteger)i == self.win.offer ? [NSColor.labelColor colorWithAlphaComponent:0.08].CGColor : nil;
@@ -2851,6 +2863,14 @@ static void ui_named(LimenWin *w, NSString *name, BOOL on) {
   }
   ui_event(-9, w.ident, name != nil, name.UTF8String ?: "");
 }
+// The sidebar's ground, off the program's own `Paper`: the platform's shows what
+// is behind the window, which may be as dark as the page.
+@interface LimenSide : NSView
+@end
+@implementation LimenSide
+- (BOOL)wantsUpdateLayer { return YES; }
+- (void)updateLayer { self.layer.backgroundColor = ui_raised(0.045, 0.016, NSColor.clearColor).CGColor; }
+@end
 // f is nil for no sidebar, which is not one with no places in it
 static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
   if (!w.shown) {   // made as the window shows, once it has its size (ui_show)
@@ -2886,7 +2906,8 @@ static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
       s.autohidesScrollers = YES;
       s.documentView = t;
       NSViewController *a = [[NSViewController alloc] init], *b = [[NSViewController alloc] init];
-      NSView *all = [[NSView alloc] init];
+      NSView *all = [[LimenSide alloc] init];
+      all.wantsLayer = YES;
       NSSearchField *q = [[NSSearchField alloc] init];
       q.delegate = w;
       for (NSView *k in @[s, q]) {
