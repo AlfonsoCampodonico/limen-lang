@@ -484,6 +484,61 @@ W_RT void Str_show(WBuf *b, WStr *s, bool top);
 
 /* ---------- arithmetic ---------- */
 
+/* EXPERIMENT. W_OVF: 0 wrap, 1 panic, 2 trap, 3 say where and wrap.
+   W_OVFX the same for the fixed-size integers. */
+#ifndef W_OVF
+#define W_OVF 0
+#endif
+#ifndef W_OVFX
+#define W_OVFX 0
+#endif
+#define W_ADD_W(a, b, w) ((a) + (b))
+#define W_SUB_W(a, b, w) ((a) - (b))
+#define W_MUL_W(a, b, w) ((a) * (b))
+#define W_XADD_W(T, a, b, w) ((T)((a) + (b)))
+#define W_XSUB_W(T, a, b, w) ((T)((a) - (b)))
+#define W_XMUL_W(T, a, b, w) ((T)((a) * (b)))
+#if W_OVF == 3 || W_OVFX == 3
+W_RT void w_say_ovf(const char *kind, const char *w);
+#define W_SAY(k, w) do { static int said_; if (!said_) { said_ = 1; w_say_ovf(k, w); } } while (0)
+#endif
+#if W_OVF == 0
+#define W_ADD(a, b, w) ((a) + (b))
+#define W_SUB(a, b, w) ((a) - (b))
+#define W_MUL(a, b, w) ((a) * (b))
+#define W_NEG(a, w) ((int64_t)(0 - (uint64_t)(a)))
+#else
+#if W_OVF == 1
+#define W_OV(w) w_panic_c("integer overflow", w)
+#elif W_OVF == 2
+#define W_OV(w) __builtin_trap()
+#else
+#define W_OV(w) W_SAY("INT", w)
+#endif
+#define W_CK(f, a, b, w) ({ int64_t o_; if (__builtin_expect(f((int64_t)(a), (int64_t)(b), &o_), 0)) W_OV(w); o_; })
+#define W_ADD(a, b, w) W_CK(__builtin_add_overflow, a, b, w)
+#define W_SUB(a, b, w) W_CK(__builtin_sub_overflow, a, b, w)
+#define W_MUL(a, b, w) W_CK(__builtin_mul_overflow, a, b, w)
+#define W_NEG(a, w) W_CK(__builtin_sub_overflow, 0, a, w)
+#endif
+#if W_OVFX == 0
+#define W_XADD(T, a, b, w) ((T)((a) + (b)))
+#define W_XSUB(T, a, b, w) ((T)((a) - (b)))
+#define W_XMUL(T, a, b, w) ((T)((a) * (b)))
+#else
+#if W_OVFX == 1
+#define W_XOV(w) w_panic_c("integer overflow", w)
+#elif W_OVFX == 2
+#define W_XOV(w) __builtin_trap()
+#else
+#define W_XOV(w) W_SAY("FIX", w)
+#endif
+#define W_XCK(f, T, a, b, w) ({ T o_; if (__builtin_expect(f((T)(a), (T)(b), &o_), 0)) W_XOV(w); o_; })
+#define W_XADD(T, a, b, w) W_XCK(__builtin_add_overflow, T, a, b, w)
+#define W_XSUB(T, a, b, w) W_XCK(__builtin_sub_overflow, T, a, b, w)
+#define W_XMUL(T, a, b, w) W_XCK(__builtin_mul_overflow, T, a, b, w)
+#endif
+
 static inline int64_t w_div(int64_t a, int64_t b, const char *where) {
   if (b == 0) w_panic_c("division by zero", where);
   if (b == -1) return (int64_t)(0 - (uint64_t)a);

@@ -268,8 +268,8 @@ fn name_bytes(w: Int) -> Int {
     // no byte carries into the next: each sum's top bit says whether the
     // byte is at least `a`, is past `z`, and is not `-`
     let low = w | (ones << 5)
-    let letter = (low + ones * 31) & ((low + ones * 5) ^ -1)
-    let other = (w ^ (ones * 45)) + ones * 127
+    let letter = (low + ones * 31) & ((low + ones * 5) ^ -1) //%
+    let other = (w ^ (ones * 45)) + ones * 127 //%
     let marks = other & (letter ^ -1) & top
     if marks == 0 { 8 } else { first_mark(marks) }
 }
@@ -278,9 +278,9 @@ fn name_bytes(w: Int) -> Int {
 // is set; the others hold nothing.
 fn first_mark(marks: Int) -> Int {
     let ones = 0x0101010101010101
-    let below = (marks - 1) & (marks ^ -1)
+    let below = (marks - 1) & (marks ^ -1) //%
     // all bits below the mark: one in each byte up to its own, counted
-    (((below & ones) * ones) >> 56) - 1
+    (((below & ones) * ones) >> 56) - 1 //%
 }
 
 // Whether `s` is a token, as header names and methods must be.

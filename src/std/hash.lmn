@@ -309,13 +309,13 @@ fn blake2b_compress(h: List[UInt64], iv: List[UInt64], data: Bytes, at: Int, cou
 
 // The mixing function G on four words of the state, with two of the message.
 fn blake2b_g(a: UInt64, b: UInt64, c: UInt64, d: UInt64, x: UInt64, y: UInt64) -> (UInt64, UInt64, UInt64, UInt64) {
-    let a1 = a + b + x
+    let a1 = a + b + x //%
     let d1 = (d ^ a1).rotate_right(32)
-    let c1 = c + d1
+    let c1 = c + d1 //%
     let b1 = (b ^ c1).rotate_right(24)
-    let a2 = a1 + b1 + y
+    let a2 = a1 + b1 + y //%
     let d2 = (d1 ^ a2).rotate_right(16)
-    let c2 = c1 + d2
+    let c2 = c1 + d2 //%
     (a2, (b1 ^ c2).rotate_right(63), c2, d2)
 }
 

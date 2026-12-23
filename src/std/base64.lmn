@@ -75,7 +75,7 @@ fn each(x: Int) -> Int {
 // 1 in each byte of `x` that is at least `k`, 0 in the others; the bytes and
 // `k` are from 1 to 127.
 fn from(x: Int, k: Int) -> Int {
-    (x + each(128 - k)) >> 7 & each(1)
+    (x + each(128 - k)) >> 7 & each(1) //%
 }
 
 // The eight characters for the low 48 bits of `w`, the first in the top byte.
@@ -85,9 +85,9 @@ fn letters(w: Int, url: Bool) -> Int {
     let b = (a & 0x00fff00000fff000) << 4 | a & 0x00000fff00000fff
     let x = (b & 0x0fc00fc00fc00fc0) << 2 | b & 0x003f003f003f003f
     // each range of the alphabet is some distance from its values
-    let letter = x + each(65) + from(x, 26) * 6 - from(x, 52) * 75
+    let letter = x + each(65) + from(x, 26) * 6 - from(x, 52) * 75 //%
     if url {
-        letter - from(x, 62) * 13 + from(x, 63) * 49
+        letter - from(x, 62) * 13 + from(x, 63) * 49 //%
     } else {
         letter - from(x, 62) * 15 + from(x, 63) * 3
     }
