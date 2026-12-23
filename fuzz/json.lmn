@@ -95,7 +95,7 @@ fn norm(v: json.Value) -> json.Value {
     match v {
         // past 2^53 a Float's shortest digits name a nearby Int with the same Float value
         json.Num(x) => if x == x.to_int().to_float() && x.abs() < 9007199254740992.0 { json.Int(x.to_int()) } else { v },
-        json.Int(n) => if n.abs() < 9007199254740992 { v } else { json.Num(n.to_float()) },
+        json.Int(n) => if -9007199254740992 < n && n < 9007199254740992 { v } else { json.Num(n.to_float()) },
         json.Arr(items) => json.Arr(items.map(|x| norm(x))),
         json.Obj(fields) => json.Obj(fields.map(|f| json.field(f.key, norm(f.value)))),
         _ => v,
