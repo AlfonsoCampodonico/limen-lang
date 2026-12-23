@@ -853,7 +853,7 @@ pub fn instrument(self: Registry, clock: Clock, routes: List[http.Route]) -> Lis
             defer {
                 in_flight.dec()
                 requests.labels([method, path, status.to_str()]).inc()
-                seconds.labels([method, path]).observe((clock.now_ms() - start).to_float() / 1000.0)
+                seconds.labels([method, path]).observe((clock.now_ms() - start).to_float().to(s).value())
             }
             let resp = handler(r, p)
             status = resp.status
@@ -886,7 +886,7 @@ struct Stats {
     cpu_micros: Int,
     open_fds: Int,
     max_fds: Int,
-    start_ms: Int,
+    start_ms: Int[ms],
 }
 
 fn stats() -> Stats {
@@ -902,7 +902,7 @@ fn stats() -> Stats {
         cpu_micros: at(6),
         open_fds: at(7),
         max_fds: at(8),
-        start_ms: at(9),
+        start_ms: at(9).with_unit(ms),
     }
 }
 
@@ -934,5 +934,5 @@ pub fn runtime(self: Registry) {
     self.counter_fn("process_cpu_seconds_total", "Total user and system CPU time spent in seconds.", || stats().cpu_micros.to_float() / 1000000.0)
     self.gauge_fn("process_open_fds", "Number of open file descriptors.", || stats().open_fds.to_float())
     self.gauge_fn("process_max_fds", "Maximum number of open file descriptors.", || stats().max_fds.to_float())
-    self.gauge_fn("process_start_time_seconds", "Start time of the process since unix epoch in seconds.", || stats().start_ms.to_float() / 1000.0)
+    self.gauge_fn("process_start_time_seconds", "Start time of the process since unix epoch in seconds.", || stats().start_ms.to_float().to(s).value())
 }

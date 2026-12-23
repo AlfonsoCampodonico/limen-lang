@@ -4,7 +4,7 @@ fn main(root: Root) {
     let clock = root.clock
     let x = select {
         v = c.recv() => 1,
-        clock.after(1) => 2,
+        clock.after(1ms) => 2,
         _ => 3,
     }
 }

@@ -5,7 +5,7 @@ foreign "c" {
 }
 
 fn busy(clock: Clock, f: Foreign, ms: Int) -> Int {
-    clock.sleep(5)
+    clock.sleep(5ms)
     usleep(f, (ms * 1000).to_int32())
     1
 }
@@ -16,39 +16,39 @@ fn main(root: Root) {
     let f = root.foreign
     let never: Chan[Int] = channel(0)
     // the body's sleep is due after the deadline: the late task never starts
-    let late = group g until clock.after(30) {
+    let late = group g until clock.after(30ms) {
         g.go(|| busy(clock, f, 150))
-        clock.sleep(100)
+        clock.sleep(100ms)
         g.go(|| {
             out.print("ran late")
             2
         })
     }
     // a task's sleep and a select's timeouts due after the deadline
-    let slept = group g until clock.after(30) {
+    let slept = group g until clock.after(30ms) {
         g.go(|| {
-            clock.sleep(100)
+            clock.sleep(100ms)
             2
         })
         g.go(|| select {
             v = never.recv() => 3,
-            clock.after(120) => 4,
-            clock.after(100) => 5,
+            clock.after(120ms) => 4,
+            clock.after(100ms) => 5,
         })
         g.go(|| busy(clock, f, 150))
     }
     // a sleep due before the deadline still wins
-    let early = group g until clock.after(100) {
+    let early = group g until clock.after(100ms) {
         g.go(|| {
-            clock.sleep(30)
+            clock.sleep(30ms)
             2
         })
         g.go(|| busy(clock, f, 150))
     }
     // time.within: the same deadline, through a group of its own
     let within = group g {
-        g.go(|| time.within(clock, 30, || {
-            clock.sleep(100)
+        g.go(|| time.within(clock, 30ms, || {
+            clock.sleep(100ms)
             Ok(2)
         }).is_ok())
         g.go(|| busy(clock, f, 150) == 1)

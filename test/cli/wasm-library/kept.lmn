@@ -46,7 +46,7 @@ fn slowly(fs: Fs, clock: Clock, ms: Int, text: Str, wait: fn(Int) -> Bool) -> Re
         for i in 0..<2000 {
             db.exec(sql"INSERT INTO notes (text) VALUES ({text})")?
         }
-        clock.sleep(ms)
+        clock.sleep(ms.with_unit(ms))
         if wait(ms) { Ok(()) } else { Err(Failed("changed its mind")) }
     }))
 }
@@ -77,7 +77,7 @@ fn files(fs: Fs) -> List[Str] {
     out.push(note("outside", fs.read("../b.txt")))
     out.push(note("under", fs.under("e").read("a.txt")))
     out.push(note("read only", done(fs.read_only().write("x", ""))))
-    out.push(note("info", fs.info("b.txt").map(|i| "{i.size} {i.is_file} {i.modified_ms > 1_700_000_000_000}")))
+    out.push(note("info", fs.info("b.txt").map(|i| "{i.size} {i.is_file} {i.modified_ms > 1_700_000_000_000ms}")))
     out.push(note("list", fs.list("").map(|xs| xs.join(" "))))
     out
 }

@@ -34,7 +34,7 @@ fn main(root: Root) {
         Ok(_) => out.print("parsed"),
         Err(e) => out.print(e),
     }
-    out.print("{clock.now_ms() - t0 < 1000}")
+    out.print("{clock.now_ms() - t0 < 1s}")
     match yaml.parse(laughs(5)) {
         Ok(n) => out.print("{((n.get("e") ?? yaml.Null).as_seq() ?? []).len()}"),
         Err(e) => out.print(e),

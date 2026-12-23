@@ -33,7 +33,7 @@ fn talk(net: Net, clock: Clock, port: Int, pieces: List[Str]) -> Str {
     }
     for p in pieces {
         let _ = c.write(p)
-        clock.sleep(5)
+        clock.sleep(5ms)
     }
     let mut got = ""
     let mut open = true
@@ -54,7 +54,7 @@ fn main(root: Root) -> Result[(), IoError] {
     let clock = root.clock
     let out = root.stdout
     let mut limits = http.server(clock)
-    limits.head_ms = 100
+    limits.head_ms = 100ms
     let stop: Chan[()] = channel(0)
     group g {
         g.go(|| {

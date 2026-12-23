@@ -96,7 +96,7 @@ fn rotate_at(fs: Fs, clock: Clock, file: Str, token: Str) -> Result[(), IoError]
     let before = (fs.info(file)?).modified_ms
     fs.write(file, token + "\n")?
     while (fs.info(file)?).modified_ms <= before {
-        clock.sleep(5)
+        clock.sleep(5ms)
         fs.write(file, token + "\n")?
     }
     Ok(())

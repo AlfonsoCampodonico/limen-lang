@@ -14,7 +14,7 @@ fn priced(items: List[Item], f: fn(Item, Int) -> Float) -> List[Item] {
 
 // One that waits for what `ask` promises, at most `ms`.
 @export
-fn first(clock: Clock, ms: Int, asks: List[Str], ask: fn(Str) -> Result[Str, Str]) -> Option[Result[Str, Str]] {
+fn first(clock: Clock, ms: Int[ms], asks: List[Str], ask: fn(Str) -> Result[Str, Str]) -> Option[Result[Str, Str]] {
     let r = group g until clock.after(ms) {
         for a in asks {
             g.go(|| ask(a))

@@ -1,7 +1,7 @@
 fn main(root: Root) {
     let out = root.stdout
     let c: Chan[Int] = channel(1)
-    let r = group g until c.after(5) {
+    let r = group g until c.after(5ms) {
         g.go(|| 1)
     }
 }

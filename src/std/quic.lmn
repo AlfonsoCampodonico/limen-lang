@@ -3073,7 +3073,7 @@ fn hub_of(core: Core, clock: Clock, send: fn(Int, Bytes) -> Result[(), IoError],
                     wake(k)
                 }
             }
-            step(mut c, mut g, f, clock.now_ms(), busy, me, left)
+            step(mut c, mut g, f, clock.now_ms().value(), busy, me, left)
             g
         },
         ticket: || tickets.add(1),
@@ -3120,9 +3120,9 @@ fn hub_of(core: Core, clock: Clock, send: fn(Int, Bytes) -> Result[(), IoError],
                         take(from(ms))
                     }
                 },
-                clock.after(ms) => (),
+                clock.after(ms.with_unit(ms)) => (),
             },
-            None => clock.sleep(ms.min(10)),
+            None => clock.sleep(ms.min(10).with_unit(ms)),
         },
         forget: |k| {
             let _ = chans.update(|m| {
@@ -3165,7 +3165,7 @@ fn until(self: Connection, key: Int, by: By, f: fn(mut Core) -> Got) -> Result[G
     (self.hub.open)(key)
     while true {
         let late = match by {
-            Some(t) => t <= self.clock.now_ms(),
+            Some(t) => t <= self.clock.now_ms().value(),
             None => false,
         }
         let g = self.act(|mut c: Core| {
@@ -3198,7 +3198,7 @@ fn until(self: Connection, key: Int, by: By, f: fn(mut Core) -> Got) -> Result[G
             })
             continue
         }
-        let now = self.clock.now_ms()
+        let now = self.clock.now_ms().value()
         let left = by.map(|t| (t - now).max(1)) ?? 3600000
         let ms = if server { left } else { (g.at - now).max(1).min(1000).min(left) }
         (self.hub.wait)(key, ms, |r| {
@@ -3294,10 +3294,10 @@ pub fn open_uni(self: Connection) -> Result[Stream, IoError] {
     self.start(1, None)
 }
 
-// `open`, giving up after `ms` milliseconds; the stream's own reads and
+// `open`, giving up after `ms`; the stream's own reads and
 // writes give up at the same moment (see `within`).
-pub fn open_within(self: Connection, ms: Int) -> Result[Stream, IoError] {
-    self.start(0, Some(self.clock.now_ms() + ms))
+pub fn open_within(self: Connection, ms: Int[ms]) -> Result[Stream, IoError] {
+    self.start(0, Some(self.clock.now_ms().value() + ms.value()))
 }
 
 fn start(self: Connection, k: Int, by: By) -> Result[Stream, IoError] {
@@ -3332,9 +3332,9 @@ pub fn accept(self: Connection) -> Result[Stream, IoError] {
     self.accept_by(None)
 }
 
-// `accept`, giving up after `ms` milliseconds.
-pub fn accept_within(self: Connection, ms: Int) -> Result[Stream, IoError] {
-    self.accept_by(Some(self.clock.now_ms() + ms))
+// `accept`, giving up after `ms`.
+pub fn accept_within(self: Connection, ms: Int[ms]) -> Result[Stream, IoError] {
+    self.accept_by(Some(self.clock.now_ms().value() + ms.value()))
 }
 
 fn accept_by(self: Connection, by: By) -> Result[Stream, IoError] {
@@ -3361,10 +3361,10 @@ pub fn two_way(self: Stream) -> Bool {
     self.id & 2 == 0
 }
 
-// The same stream, whose reads and writes give up `ms` milliseconds from
+// The same stream, whose reads and writes give up `ms` from
 // now with `Err(Failed("quic: timed out"))`.
-pub fn within(self: Stream, ms: Int) -> Stream {
-    { self with by: Some(self.conn.clock.now_ms() + ms) }
+pub fn within(self: Stream, ms: Int[ms]) -> Stream {
+    { self with by: Some(self.conn.clock.now_ms().value() + ms.value()) }
 }
 
 fn closed_stream(c: Core) -> Got {
@@ -3563,8 +3563,8 @@ fn protocols(names: List[Str]) -> Result[Bytes, IoError] {
 
 // Connect to a server ("example.com:443") that speaks one of `alpn`. Its
 // certificate is checked as `Net.connect_tls` does; `Net.trusting` and
-// `presenting` work too. Gives up after `ms` milliseconds.
-pub fn connect(net: Net, clock: Clock, rand: Rand, addr: Str, alpn: List[Str], ms: Int = 10000) -> Result[Connection, IoError] {
+// `presenting` work too. Gives up after `ms`.
+pub fn connect(net: Net, clock: Clock, rand: Rand, addr: Str, alpn: List[Str], ms: Int[ms] = 10s) -> Result[Connection, IoError] {
     let offer = protocols(alpn)?
     let u = net.udp(addr)?
     let name = addr.slice(0, addr.last_index_of(":") ?? addr.len())
@@ -3577,10 +3577,10 @@ pub fn connect(net: Net, clock: Clock, rand: Rand, addr: Str, alpn: List[Str], m
         u.close()
         return Err(Failed(r.slice(1, r.len()).to_str()))
     }
-    let now = clock.now_ms()
+    let now = clock.now_ms().value()
     let mut core = new_core(false, |level, data| limen_quic_conn(u, 5, 0, level, data, empty(), empty()), [(scid, empty())], dcid, dcid, |n| rand.bytes(n), 16, now)
     core.handshake(0, empty())
-    let hub = hub_of(core, clock, |_, d| u.send(d), |_| addr, || limen_quic_conn(u, 7, 0, 0, empty(), empty(), empty()) == bytes([0, 1]), Some(|wait| match u.recv_within(clock, wait) {
+    let hub = hub_of(core, clock, |_, d| u.send(d), |_| addr, || limen_quic_conn(u, 7, 0, 0, empty(), empty(), empty()) == bytes([0, 1]), Some(|wait: Int| match u.recv_within(clock, wait.with_unit(ms)) {
         Ok(d) => Ok(Some(d)),
         Err(Failed(m)) if m.starts_with("timed out") => Ok(None),
         Err(e) => Err(e),
@@ -3590,7 +3590,7 @@ pub fn connect(net: Net, clock: Clock, rand: Rand, addr: Str, alpn: List[Str], m
         let _ = limen_quic_conn(u, 6, 0, 0, empty(), empty(), empty())
     })
     let c = Connection { clock, server: false, hub }
-    match c.until(-4, Some(now + ms), |mut k: Core| dead(k) ?? got(if k.ready { 0 } else { -2 })) {
+    match c.until(-4, Some(now + ms.value()), |mut k: Core| dead(k) ?? got(if k.ready { 0 } else { -2 })) {
         Ok(_) => Ok(c),
         Err(e) => {
             c.close()
@@ -3642,7 +3642,7 @@ pub fn close(self: Endpoint) {
 // its own. A connection is closed when `f` returns.
 pub fn serve(self: Endpoint, f: fn(Connection)) -> IoError {
     let never: Chan[()] = channel(0)
-    match self.answer(None, never, 0, |c, _| f(c)) {
+    match self.answer(None, never, 0ms, |c, _| f(c)) {
         Ok(_) => Failed("quic: the socket is closed"),
         Err(e) => e,
     }
@@ -3652,12 +3652,12 @@ pub fn serve(self: Endpoint, f: fn(Connection)) -> IoError {
 // taken, and the channel each `f` was given closes, for it to finish what
 // it is at. What is left after `stop_ms` (0: never) is cancelled. Returns
 // once every connection has ended.
-pub fn serve_until(self: Endpoint, stop: Chan[()], stop_ms: Int, f: fn(Connection, Chan[()])) -> Result[(), IoError] {
+pub fn serve_until(self: Endpoint, stop: Chan[()], stop_ms: Int[ms], f: fn(Connection, Chan[()])) -> Result[(), IoError] {
     let cut: Chan[()] = channel(0)
     self.answer(Some(stop), cut, stop_ms, f)
 }
 
-fn answer(self: Endpoint, stop: Option[Chan[()]], cut: Chan[()], stop_ms: Int, f: fn(Connection, Chan[()])) -> Result[(), IoError] {
+fn answer(self: Endpoint, stop: Option[Chan[()]], cut: Chan[()], stop_ms: Int[ms], f: fn(Connection, Chan[()])) -> Result[(), IoError] {
     let l = self.socket
     let told: Chan[()] = channel(0)
     let ending: Chan[()] = channel(0)
@@ -3681,7 +3681,7 @@ fn answer(self: Endpoint, stop: Option[Chan[()]], cut: Chan[()], stop_ms: Int, f
             if live.get() == 0 {
                 l.close()
             }
-            if stop_ms > 0 {
+            if stop_ms > 0ms {
                 select {
                     _d = done.recv() => (),
                     self.clock.after(stop_ms) => {
@@ -3690,7 +3690,7 @@ fn answer(self: Endpoint, stop: Option[Chan[()]], cut: Chan[()], stop_ms: Int, f
                         ending.close()
                         select {
                             _d = done.recv() => (),
-                            self.clock.after(1000) => (),
+                            self.clock.after(1s) => (),
                         }
                         cut.close()
                     },
@@ -3769,7 +3769,7 @@ fn answer(self: Endpoint, stop: Option[Chan[()]], cut: Chan[()], stop_ms: Int, f
                 if r[0] != 0 {
                     continue
                 }
-                let core = new_core(true, |level, data| limen_quic_listener(l, 5, id, level, data, empty(), empty()), ids, h.scid, odcid, |n| self.rand.bytes(n), self.max_streams, self.clock.now_ms())
+                let core = new_core(true, |level, data| limen_quic_listener(l, 5, id, level, data, empty(), empty()), ids, h.scid, odcid, |n| self.rand.bytes(n), self.max_streams, self.clock.now_ms().value())
                 // the client's addresses, by number: a few at a time
                 let places: Shared[List[(Int, UdpPeer)]] = shared([(0, from)])
                 let count = atomic(1)
@@ -3899,7 +3899,7 @@ fn drive(self: Connection, inbox: Chan[Come], place: fn(UdpPeer, List[Int]) -> I
         select {
             d = inbox.recv() => batch.push(d ?? (None, empty())),
             _s = shut.recv() => { closed = true },
-            self.clock.after((g.at - self.clock.now_ms()).max(0)) => (),
+            self.clock.after((g.at - self.clock.now_ms().value()).max(0).with_unit(ms)) => (),
         }
         if closed {
             let _ = self.act(|mut c: Core| {

@@ -20,8 +20,8 @@ fn main(root: Root) {
         })
         g.go(|| {
             let mut n = 0
-            while clock.now_ms() - start < 100 {
-                clock.sleep(10)
+            while clock.now_ms() - start < 100ms {
+                clock.sleep(10ms)
                 n = n + 1
             }
             // a reader that blocked every task would leave no time for one tick

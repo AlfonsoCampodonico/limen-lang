@@ -8,10 +8,10 @@ fn main(root: Root) -> Result[(), IoError] {
     holder.exec(sql"BEGIN IMMEDIATE")?
     let other = sql.open(fs, "busy.db")?
     let start = clock.now_ms()
-    let r = group g until clock.after(50) {
+    let r = group g until clock.after(50ms) {
         g.go(|| other.exec(sql.raw("INSERT INTO t VALUES (?)", [sql.Int(1)])).is_ok())
     }
-    let quick = clock.now_ms() - start < 2000
+    let quick = clock.now_ms() - start < 2s
     holder.exec(sql"COMMIT")?
     let after = other.exec(sql.raw("INSERT INTO t VALUES (?)", [sql.Int(2)]))
     root.stdout.print("{r} {quick} {after}")

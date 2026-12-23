@@ -417,7 +417,7 @@ fn trimmed(bs: Bytes, at: Int, end: Int) -> (Int, Int) {
 
 // A point in time a read or write must finish by, on the Clock that
 // measures it, or none (the client, and servers without limits).
-type By = Option[(Clock, Int)]
+type By = Option[(Clock, Int[ms])]
 
 // A channel that closes when the server has been told to stop, or none for
 // one that never is.
@@ -435,8 +435,8 @@ fn is_told(told: Told) -> Bool {
 
 // How long a connection that has sent nothing yet has for its first
 // request, once the server has been told to stop.
-fn first_ms() -> Int {
-    1000
+fn first_ms() -> Int[ms] {
+    1s
 }
 
 // Wait for a request's first bytes, by `by` or until the server is told to
@@ -452,7 +452,7 @@ fn first_bytes(c: Conn, by: By, limits: Option[Server], told: Told, first: Bool)
     match (got, limits) {
         (Some(r), _) => r,
         (None, Some(s)) => {
-            let at = s.clock.now_ms() + if first { first_ms() } else { 0 }
+            let at = s.clock.now_ms() + if first { first_ms() } else { 0ms }
             let at = match by {
                 Some((_, t)) => at.min(t),
                 None => at,
@@ -466,7 +466,7 @@ fn first_bytes(c: Conn, by: By, limits: Option[Server], told: Told, first: Bool)
 // The next bytes from `c`, by `by`.
 fn read_by(c: Conn, by: By) -> Result[Str, IoError] {
     match by {
-        Some((clock, at)) => c.read_within(clock, (at - clock.now_ms()).max(0)),
+        Some((clock, at)) => c.read_within(clock, (at - clock.now_ms()).max(0ms)),
         None => c.read(),
     }
 }
@@ -1088,7 +1088,7 @@ fn response_text(r: Response, keep: Bool, head_only: Bool) -> Str {
 
 fn write_by(c: Conn, out: Str, by: By) -> Result[(), IoError] {
     match by {
-        Some((clock, at)) => c.write_within(clock, (at - clock.now_ms()).max(0), out),
+        Some((clock, at)) => c.write_within(clock, (at - clock.now_ms()).max(0ms), out),
         None => c.write(out),
     }
 }
@@ -1391,12 +1391,12 @@ pub fn serve_forever(l: Listener, handler: fn(Request) -> Response) -> IoError {
 //   s.serve_forever(listener, handler)
 pub struct Server {
     clock: Clock,
-    pub head_ms: Int,    // a request's line and headers, from when the server starts reading them
-    pub body_ms: Int,    // its body, after the headers
-    pub write_ms: Int,   // sending a response
-    pub idle_ms: Int,    // a kept-alive connection waiting for its next request
-    pub conn_ms: Int,    // the whole connection, handlers included
-    pub stop_ms: Int,    // `serve_until`, from being told to stop to the last connection cut off
+    pub head_ms: Int[ms],    // a request's line and headers, from when the server starts reading them
+    pub body_ms: Int[ms],    // its body, after the headers
+    pub write_ms: Int[ms],   // sending a response
+    pub idle_ms: Int[ms],    // a kept-alive connection waiting for its next request
+    pub conn_ms: Int[ms],    // the whole connection, handlers included
+    pub stop_ms: Int[ms],    // `serve_until`, from being told to stop to the last connection cut off
     pub log_panics: Bool,  // write `panic_line` to stderr when a handler panics
 }
 
@@ -1405,14 +1405,14 @@ pub struct Server {
 // connection, 25 s to stop. A request that runs out of time before it is complete gets
 // 408 and the connection is closed; an idle connection is just closed.
 pub fn server(clock: Clock) -> Server {
-    Server { clock, head_ms: 10000, body_ms: 30000, write_ms: 30000, idle_ms: 60000, conn_ms: 600000, stop_ms: 25000, log_panics: true }
+    Server { clock, head_ms: 10s, body_ms: 30s, write_ms: 30s, idle_ms: 1min, conn_ms: 10min, stop_ms: 25s, log_panics: true }
 }
 
 // When a phase whose limit `ms` picks must end, starting now; none
 // without limits or when the limit is 0.
-fn deadline(limits: Option[Server], ms: fn(Server) -> Int) -> By {
+fn deadline(limits: Option[Server], ms: fn(Server) -> Int[ms]) -> By {
     match limits {
-        Some(s) => if ms(s) > 0 { Some((s.clock, s.clock.now_ms() + ms(s))) } else { None },
+        Some(s) => if ms(s) > 0ms { Some((s.clock, s.clock.now_ms() + ms(s))) } else { None },
         None => None,
     }
 }
@@ -1428,7 +1428,7 @@ fn is_timeout(e: IoError) -> Bool {
 // requests `run` answered, including those before a timeout.
 fn whole_conn(self: Server, c: Conn, run: fn(Atomic) -> Int) -> Int {
     let count = atomic(0)
-    if self.conn_ms <= 0 {
+    if self.conn_ms <= 0ms {
         let _ = run(count)
     } else {
         let _ = group g interleaved until self.clock.after(self.conn_ms) {
@@ -1478,7 +1478,7 @@ pub fn serve_forever(self: Server, l: Listener, handler: fn(Request) -> Response
 // also gets a channel that closes when the stop begins, for it to finish
 // early. `Ok` once every task has ended, or the error if accepting failed,
 // after stopping the same way.
-pub fn accept_until(l: Listener, stop: Chan[()], clock: Clock, stop_ms: Int, f: fn(Conn, Chan[()]) -> Int) -> Result[(), IoError] {
+pub fn accept_until(l: Listener, stop: Chan[()], clock: Clock, stop_ms: Int[ms], f: fn(Conn, Chan[()]) -> Int) -> Result[(), IoError] {
     let told: Chan[()] = channel(0)
     let cut: Chan[()] = channel(0)
     let done: Chan[()] = channel(0)
@@ -1486,7 +1486,7 @@ pub fn accept_until(l: Listener, stop: Chan[()], clock: Clock, stop_ms: Int, f: 
     group all interleaved {
         all.go(|| {
             told.recv()
-            if stop_ms > 0 {
+            if stop_ms > 0ms {
                 select {
                     done.recv() => (),
                     clock.after(stop_ms) => cut.close(),

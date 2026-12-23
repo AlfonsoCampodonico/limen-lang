@@ -6,11 +6,11 @@ fn main(root: Root) {
     let rs = group g {
         for i in 0..<4 {
             g.go(|| {
-                clock.sleep(30 - i * 10)
+                clock.sleep((30 - i * 10).with_unit(ms))
                 out.print("task {i} a")
                 let inner = group h {
                     h.go(|| {
-                        clock.sleep(5)
+                        clock.sleep(5ms)
                         out.print("  inner {i}.0")
                         0
                     })
@@ -27,10 +27,10 @@ fn main(root: Root) {
     }
     out.print("after {rs}")
     // a task the deadline stops still has its output written in its turn
-    let t = group g until clock.after(50) {
+    let t = group g until clock.after(50ms) {
         g.go(|| {
             out.print("slow starts")
-            clock.sleep(5000)
+            clock.sleep(5s)
             out.print("never")
             1
         })
@@ -43,7 +43,7 @@ fn main(root: Root) {
     // the panic is passed on after every task's output
     let r = catch(|| group g {
         g.go(|| {
-            clock.sleep(20)
+            clock.sleep(20ms)
             out.print("first")
             1
         })

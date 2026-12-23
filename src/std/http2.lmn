@@ -96,7 +96,7 @@ struct Hub {
 }
 
 // A point in time to finish by, on the Clock that measures it, or none.
-type By = Option[(Clock, Int)]
+type By = Option[(Clock, Int[ms])]
 
 // A stream: one request and its response.
 struct Stream {
@@ -287,10 +287,10 @@ pub fn get(self: Client, path: Str, headers: List[http.Header] = []) -> Result[R
     self.exchange("GET", path, headers, bytes([]), None)
 }
 
-// The same, giving up after `ms` milliseconds on `clock`: the stream is
+// The same, giving up after `ms` on `clock`: the stream is
 // then reset (CANCEL) and the result is `Err(Failed("http2: timed out
 // after MS ms"))`. The connection stays usable.
-pub fn request_within(self: Client, clock: Clock, ms: Int, method: Str, path: Str, headers: List[http.Header], body: Bytes) -> Result[Response, IoError] {
+pub fn request_within(self: Client, clock: Clock, ms: Int[ms], method: Str, path: Str, headers: List[http.Header], body: Bytes) -> Result[Response, IoError] {
     match self.exchange(method, path, headers, body, Some((clock, clock.now_ms() + ms))) {
         Err(Failed(m)) if m == "timed out" => Err(Failed("http2: timed out after {ms} ms")),
         r => r,
@@ -362,7 +362,7 @@ pub struct Exchange {
     id: Int,
     by: By,
     // the time limit given to `open_within`, for its message; 0 for none
-    ms: Int,
+    ms: Int[ms],
 }
 
 // Start a request with `headers` and a body to be sent with `send`. The
@@ -370,13 +370,13 @@ pub struct Exchange {
 pub fn open(self: Client, method: Str, path: Str, headers: List[http.Header]) -> Result[Exchange, IoError] {
     let block = self.request_block(method, path, headers)?
     let id = self.open_stream(block, false)?
-    Ok(Exchange { client: self, id, by: None, ms: 0 })
+    Ok(Exchange { client: self, id, by: None, ms: 0ms })
 }
 
-// `open`, with every wait of the exchange ending `ms` milliseconds from
+// `open`, with every wait of the exchange ending `ms` from
 // now on `clock`: a wait still going then is `Err(Failed("http2: timed
 // out after MS ms"))`, and `end` resets the stream.
-pub fn open_within(self: Client, clock: Clock, ms: Int, method: Str, path: Str, headers: List[http.Header]) -> Result[Exchange, IoError] {
+pub fn open_within(self: Client, clock: Clock, ms: Int[ms], method: Str, path: Str, headers: List[http.Header]) -> Result[Exchange, IoError] {
     let block = self.request_block(method, path, headers)?
     let id = self.open_stream(block, false)?
     Ok(Exchange { client: self, id, by: Some((clock, clock.now_ms() + ms)), ms })
@@ -669,7 +669,7 @@ fn pass_on(s: St) -> St {
 // concern, and pass the reading on.
 fn read_some(self: Client, by: By) -> Result[(), IoError] {
     let got = match by {
-        Some((clock, at)) => self.conn.read_within(clock, (at - clock.now_ms()).max(0)),
+        Some((clock, at)) => self.conn.read_within(clock, (at - clock.now_ms()).max(0ms)),
         None => self.conn.read(),
     }
     let mut timed_out = false
@@ -1163,39 +1163,39 @@ pub fn text(status: Int, body: Str) -> Response {
 pub struct Server {
     clock: Clock,
     // a connection with no request on it
-    pub idle_ms: Int,
+    pub idle_ms: Int[ms],
     // one wait, of a handler, for more of a request's body or for the
     // client to take more of the response
-    pub wait_ms: Int,
+    pub wait_ms: Int[ms],
     // requests handled at once on one connection
     pub max_streams: Int,
     // the body `serve_conn` reads before it calls its handler
-    pub max_body: Int,
+    pub max_body: Int[B],
     // write `http.panic_line` to stderr when a handler panics
     pub log_panics: Bool,
     // `serve_until`, from being told to stop to the last connection cut off
-    pub stop_ms: Int,
+    pub stop_ms: Int[ms],
 }
 
 // The default limits: 60 s idle, 30 s for one wait, 128 requests at once on
 // a connection, bodies of 64 MB, handler panics written to stderr, and
 // 25 s to stop.
 pub fn server(clock: Clock) -> Server {
-    Server { clock, idle_ms: 60000, wait_ms: 30000, max_streams: 128, max_body: 67108864, log_panics: true, stop_ms: 25000 }
+    Server { clock, idle_ms: 1min, wait_ms: 30s, max_streams: 128, max_body: 64MiB, log_panics: true, stop_ms: 25s }
 }
 
 // What the functions without a `Server` use: no time limits.
 struct Limits {
     clock: Option[Clock],
-    idle_ms: Int,
-    wait_ms: Int,
+    idle_ms: Int[ms],
+    wait_ms: Int[ms],
     max_streams: Int,
-    max_body: Int,
+    max_body: Int[B],
     log_panics: Bool,
 }
 
 fn no_limits() -> Limits {
-    Limits { clock: None, idle_ms: 0, wait_ms: 0, max_streams: 128, max_body: 67108864, log_panics: true }
+    Limits { clock: None, idle_ms: 0ms, wait_ms: 0ms, max_streams: 128, max_body: 64MiB, log_panics: true }
 }
 
 fn limits_of(s: Server) -> Limits {
@@ -1266,7 +1266,7 @@ struct Serving {
     // handlers running
     running: Int,
     // when the last one ended (or the connection began), by the clock
-    active: Int,
+    active: Int[ms],
     // a write failed or ran out of time: the rest would not be whole frames
     broken: Bool,
     error: Str,
@@ -1444,7 +1444,7 @@ pub fn body(self: Call) -> Result[Bytes, IoError] {
         match self.read()? {
             Some(b) => {
                 size = size + b.len()
-                if size > self.limits.max_body {
+                if size > self.limits.max_body.value() {
                     return Err(Failed(too_large()))
                 }
                 parts.push(b)
@@ -1575,7 +1575,7 @@ fn put(self: Call, data: Bytes, last: Bool) -> Result[(), IoError] {
 
 fn by(self: Call) -> By {
     match self.limits.clock {
-        Some(c) if self.limits.wait_ms > 0 => Some((c, c.now_ms() + self.limits.wait_ms)),
+        Some(c) if self.limits.wait_ms > 0ms => Some((c, c.now_ms() + self.limits.wait_ms)),
         _ => None,
     }
 }
@@ -1596,7 +1596,7 @@ fn write_frames(c: Conn, hub: ServeHub, limits: Limits, frames: List[Bytes]) -> 
         return Err(Failed("http2: {gone()}"))
     }
     let sent = match limits.clock {
-        Some(k) if limits.wait_ms > 0 => c.write_within(k, limits.wait_ms, join(frames)),
+        Some(k) if limits.wait_ms > 0ms => c.write_within(k, limits.wait_ms, join(frames)),
         _ => c.write(join(frames)),
     }
     if sent.is_err() {
@@ -1617,8 +1617,8 @@ fn gone() -> Str {
     "the client closed the connection"
 }
 
-fn now_of(limits: Limits) -> Int {
-    limits.clock.map(|k| k.now_ms()) ?? 0
+fn now_of(limits: Limits) -> Int[ms] {
+    limits.clock.map(|k| k.now_ms()) ?? 0ms
 }
 
 fn joined(parts: List[Bytes]) -> Bytes {
@@ -1693,9 +1693,9 @@ fn field_value(v: Str) -> Bool {
 
 // The next bytes from `c`, within `left` when the limits have a clock and
 // an idle limit; None once `told` closes, if it does first.
-fn read_until(c: Conn, limits: Limits, left: Int, told: Option[Chan[()]]) -> Result[Option[Str], IoError] {
+fn read_until(c: Conn, limits: Limits, left: Int[ms], told: Option[Chan[()]]) -> Result[Option[Str], IoError] {
     let read = || match limits.clock {
-        Some(k) if limits.idle_ms > 0 => c.read_within(k, left),
+        Some(k) if limits.idle_ms > 0ms => c.read_within(k, left),
         _ => c.read(),
     }
     let stop = told ?? { return read().map(|m| Some(m)) }
@@ -1771,7 +1771,7 @@ fn run_conn(c: Conn, limits: Limits, told: Option[Chan[()]], handler: fn(Call) -
             Some(ch) => match by {
                 Some((clock, at)) => select {
                     _w = ch.recv() => true,
-                    clock.after((at - clock.now_ms()).max(0)) => false,
+                    clock.after((at - clock.now_ms()).max(0ms)) => false,
                 },
                 None => {
                     let _ = ch.recv()
@@ -1800,7 +1800,7 @@ fn run_conn(c: Conn, limits: Limits, told: Option[Chan[()]], handler: fn(Call) -
         let mut open = true
         while open {
             let before = (hub.update)(|s| s)
-            let left = if before.running > 0 { limits.idle_ms } else { (before.active + limits.idle_ms - now_of(limits)).max(0) }
+            let left = if before.running > 0 { limits.idle_ms } else { (before.active + limits.idle_ms - now_of(limits)).max(0ms) }
             let got = if before.stopping {
                 // look again shortly whether the last stream has ended
                 match limits.clock {
@@ -2307,8 +2307,8 @@ fn serve_stop(s: Serving) -> Serving {
 }
 
 // How often a stopping connection looks whether its last stream has ended.
-fn stop_poll_ms() -> Int {
-    50
+fn stop_poll_ms() -> Int[ms] {
+    50ms
 }
 
 // A connection error (see `fail`).

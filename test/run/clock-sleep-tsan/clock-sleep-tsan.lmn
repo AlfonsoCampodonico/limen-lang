@@ -6,12 +6,12 @@ fn main(root: Root) {
     let c: Chan[Str] = channel(4)
     group g {
         g.go(|| {
-            clock.sleep(300)
+            clock.sleep(300ms)
             c.send("c")
             0
         })
         g.go(|| {
-            clock.sleep(150)
+            clock.sleep(150ms)
             c.send("b")
             0
         })
@@ -35,14 +35,14 @@ fn main(root: Root) {
         let mut i = 0
         while i < 1000 {
             h.go(|| {
-                clock.sleep(50)
+                clock.sleep(50ms)
                 1
             })
             i = i + 1
         }
     }
-    clock.sleep(0)
-    clock.sleep(-5)
+    clock.sleep(0ms)
+    clock.sleep(-5ms)
     let el = clock.now_ms() - start
-    out.print("{n.sum()} {el >= 350} {el < 3000}")
+    out.print("{n.sum()} {el >= 350ms} {el < 3s}")
 }

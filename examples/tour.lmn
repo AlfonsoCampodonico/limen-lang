@@ -84,7 +84,7 @@ fn label(text: Str, width: Int, fill: Str) -> Str {
     s
 }
 
-fn slow(clock: Clock, ms: Int, v: Int) -> Int {
+fn slow(clock: Clock, ms: Int[ms], v: Int) -> Int {
     clock.sleep(ms)
     v
 }
@@ -212,16 +212,16 @@ fn main(root: Root) -> Int {
     }
     out.print("results {rs}")
     // a deadline cancels the stuck task: None in its place
-    let timed = group g until clock.after(100) {
-        g.go(|| slow(clock, 10, 1))
-        g.go(|| slow(clock, 5000, 2))
+    let timed = group g until clock.after(100ms) {
+        g.go(|| slow(clock, 10ms, 1))
+        g.go(|| slow(clock, 5s, 2))
     }
     out.print("with a deadline {timed}")
     // an unbuffered channel and a select that times out
     let ch: Chan[Str] = channel(0)
     let got = select {
         v = ch.recv() => v ?? "closed",
-        clock.after(50) => "nobody sent anything",
+        clock.after(50ms) => "nobody sent anything",
     }
     out.print(got)
 
