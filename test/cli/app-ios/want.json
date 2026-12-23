@@ -61,13 +61,12 @@
       "run": [
         "sh",
         "-c",
-        "PATH=@CASE@/tools:$PATH; ls Counter.app; ls -d Counter.app.*"
+        "PATH=@CASE@/tools:$PATH; ls Counter.app; for f in Counter.app.*; do [ ! -e $f ] || echo $f; done"
       ],
       "env": {
         "TOOLS_SAID": "@CASE@/said",
         "LIMEN_CACHE": "@CASE@/cache"
       },
-      "exit": 2,
       "stdout": "AppIcon60x60@2x.png\nAppIcon60x60@3x.png\nAppIcon76x76@2x~ipad.png\nAppIcon83.5x83.5@2x~ipad.png\nCounter\nInfo.plist\n"
     },
     {
