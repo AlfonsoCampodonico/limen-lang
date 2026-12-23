@@ -1042,6 +1042,7 @@ struct WCap {
   int fd; int port;           /* Listener, Conn, UdpConn, UdpListener: the socket */
   int64_t inflight; int closing; /* operations in progress; close requested */
   int poked;  /* a UDP read's wait is to end early (w_quic, op 6) */
+  int drained;                   /* a Conn: the last read emptied the socket (w_conn_drained) */
   int reading, writing;          /* a task is in a read (or accept) / a write that has had to wait */
   void *tls;                     /* Listener: its SSL_CTX; Conn: its VTls (NULL for plain TCP); UdpConn, UdpListener: its VQuic, VQuicServer once QUIC runs over it */
   void *client;                  /* Net, and a Conn or UdpConn opened through it: the VTlsClient its TLS clients use (`trusting`, `presenting`, `offering`), NULL for the default */
@@ -1314,6 +1315,7 @@ typedef struct WWorker {
   WFiber *rq[W_RQ];
   WFiber *runnext;                      /* the fiber this worker readied last, run before the ring (atomic) */
   int next_streak;                      /* fibers run from runnext in a row (owner only) */
+  int64_t fd_waits;                     /* see w_io_waiting */
   WFiber *yielded;                      /* fibers that stepped aside (w_yield), linked by next: only this worker
                                            resumes them, so a fiber never changes thread by yielding (written
                                            by the owner only, read by others to see there is work) */
@@ -1692,9 +1694,9 @@ W_RT void w_sel_drop_sends(WSelOp *ops, int n);
 W_RT int w_select(WSelOp *ops, int n, int has_default, const char *where);
 
 /* ---------- sockets ----------
-   Sockets are non-blocking. A task that would block parks on the poller
-   thread (kqueue on macOS and the BSDs, epoll on Linux), which wakes it
-   when the socket is ready. One task at a time may wait on a given socket
+   Sockets are non-blocking. A task that would block parks, and a worker
+   with nothing to run asks the poller (kqueue on macOS and the BSDs, epoll
+   on Linux) which sockets are ready and runs their tasks (w_poll_net). One task at a time may wait on a given socket
    in a given direction. */
 
 #if defined(LIMEN_WASM)
@@ -1704,6 +1706,8 @@ struct addrinfo;   /* no sockets, so no poller */
 #define W_KQUEUE 1
 #else
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/syscall.h>
 #endif
 
 extern int w_poll_fd;
@@ -1714,13 +1718,9 @@ extern pthread_once_t w_poll_once;
    event with nobody waiting sets a ready flag, so a task that registers
    just after the event still sees it. */
 #define W_MAX_FD 65536
-typedef struct { WFiber *r, *w; WSel *rt, *wt; uint8_t rready, wready, registered; } WFdState;
+typedef struct { WFiber *r, *w; WSel *rt, *wt; uint8_t rready, wready, registered, ended; int lock; } WFdState;
 extern WFdState w_fds[W_MAX_FD];
-#define W_FD_LOCKS 64
-extern pthread_mutex_t w_fd_mu[W_FD_LOCKS];
-W_RT pthread_mutex_t *w_fd_lock(int fd);
 W_RT void w_fd_event(int fd, int readable, int writable);
-W_RT void *w_poller(void *arg);
 W_RT void w_poll_start(void);
 W_RT int w_wait_fd(int fd, int write);
 W_RT int w_wait_fd_until(int fd, int write, int64_t at);

@@ -3037,6 +3037,9 @@ HTTP/1.1, plain or over TLS. The server keeps connections alive between requests
 | `s.serve_until(listener, stop, handler) -> Result[(), IoError]` | `s.serve_forever` until the channel `stop` closes or gives a value, then stop cleanly (below): `Ok(())` once every connection has ended, or the error if accepting failed |
 | `s.serve_stream_until(listener, stop, handler) -> Result[(), IoError]` | the same for `s.serve_stream`'s handlers |
 | `accept_until(listener, stop, clock, stop_ms, f) -> Result[(), IoError]` | `accept_forever` until `stop`, for a server of your own: `f: fn(Conn, Chan[()]) -> Int` also gets a channel that closes when the stop begins, and what still runs `stop_ms` later is cancelled |
+| `serve_raw(listener, handler) -> IoError`, `serve_raw_conn(conn, handler) -> Int`, `s.serve_raw(listener, handler)`, `s.serve_raw_conn(conn, handler)`, `s.serve_raw_until(listener, stop, handler)` | `serve_forever`, `serve_conn` and `serve_until` for a raw handler, `fn(Raw, mut Reply)` (below) |
+| `struct Raw { version, body, .. }`, `r.method_is(method) -> Bool`, `r.path_is(path) -> Bool`, `r.method()`, `r.path()`, `r.header(name) -> Option[Str]` | a request as it was received; each part is read out of the received bytes when asked for |
+| `struct Reply`, `out.send(status, content_type, body)`, `out.send_with(status, headers, body)`, `out.send_message(message: Bytes)`, `out.closing() -> Bool` | where a raw handler's answer goes: one of the three, once. `send_message` sends a whole message made ahead of time as it is; `closing` is whether the connection closes after it |
 | `write_head(conn, status, headers)`, `write_chunk(conn, piece)`, `end_body(conn)` | write a response whose body follows in pieces (`Transfer-Encoding: chunked`) |
 | `read_request(conn)`, `write_response(conn, r)` | one message on a connection; `write_response` says the connection will close |
 
@@ -3113,6 +3116,22 @@ fn numbers(r: http.Request, c: Conn) -> Result[(), IoError] {
 
 // in main: http.accept_forever(l, |c| http.serve_stream(c, numbers))
 ```
+
+A raw handler is for a server where building a `Request` and a `Response` costs more than the work it does. It gets the request as the bytes that were received, makes a `Str` only for the parts it asks for (`path_is` and `method_is` make none), and writes its answer into the buffer the connection sends:
+
+```
+fn app(r: http.Raw, mut out: http.Reply) {
+    if r.path_is("/health") {
+        out.send(200, "text/plain", "ok")
+    } else {
+        out.send(404, "text/plain", "not found")
+    }
+}
+
+// in main: http.server(root.clock).serve_raw(l, app)
+```
+
+Requests are read by the same strict rules and limits as for the other handlers, and a `Transfer-Encoding` must be exactly `chunked`. Answers to requests that arrived together (pipelined) are sent together, in order. The server adds `Content-Length` and `Connection`, and leaves the body out for HEAD, except in `send_message`, whose message goes out as it is: its framing is the handler's to get right. A handler that sends nothing, or a header or status that cannot go out, has 500 sent for it, and so does one that panics, as one that sends twice does. A raw handler does not run in an arena; use `arena.run` around work that allocates a lot.
 
 ### html
 
