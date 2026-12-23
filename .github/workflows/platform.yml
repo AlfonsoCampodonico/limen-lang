@@ -84,6 +84,13 @@ jobs:
       - name: Program tests, development builds
         run: python3 test/run.py --limen _build/limen --dir test/run --dev --no-eval --shard ${{ matrix.shard }}/3
 
+      # limen build --quick: the same backend, optimising. LIMEN_BACKEND has
+      # it build where it still refuses to (macOS)
+      - name: Program tests, quick release builds
+        env:
+          LIMEN_BACKEND: native
+        run: python3 test/run.py --limen _build/limen --dir test/run --quick --no-eval --shard ${{ matrix.shard }}/3
+
       - name: Keep what this run used
         if: github.ref == 'refs/heads/main' && !cancelled()
         run: |

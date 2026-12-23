@@ -44,6 +44,7 @@ use facts
 use ffi
 use hash
 use identity
+use inline
 use ir
 use irmap
 use lint
@@ -1120,9 +1121,9 @@ struct Built {
 fn built(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, need: Str) -> Result[Built, Int] {
     let (out, err, fs) = (cx.out, cx.err, cx.fs)
     let n = { native.setting(env, cx.place) with target: m.on }
-    // (LIMEN_BACKEND=native: to test the others)
-    if m.quick && target.platform(None, exec, env) != ("linux", "x86_64") && n.var("LIMEN_BACKEND") != "native" {
-        err.write("limen: --quick works only on x86-64 Linux for now; build without it on this machine\n")
+    // (LIMEN_BACKEND=native: to test it on a Mac)
+    if m.quick && target.platform(None, exec, env).0 != "linux" && n.var("LIMEN_BACKEND") != "native" {
+        err.write("limen: --quick works only on Linux for now; build without it on this machine\n")
         return Err(2)
     }
     let builder = native.Builder { setting: n, exec, fs, dev: m.dev, fuzz: m.fuzz, runtime: sources.runtime(), header: sources.runtime_header(), tls_text: sources.tls(), ui_mac: sources.ui_mac(), ui_gtk: sources.ui_gtk(), mimalloc: sources.mimalloc(), quick: false, tests: m.for_test, say: |s| err.write(s), nonce: "{rand.int(0, 1 << 30)}-{rand.int(0, 1 << 30)}" }
@@ -2711,14 +2712,15 @@ fn release_unit(ds: lower.Decls, files: List[diag.Source], starts: List[List[Int
         copied: uses.copied.sort(),
         lines: facts.of(prog, u, exported, uses.externs.map(|f| f.fname)),
         c: |known| {
-            let p = own.program(pure.cse(prog, false, Some(known.pure)), false, Some(known.borrowed))
+            let shared = pure.cse(prog, false, Some(known.pure))
+            let mut kept = exported
+            kept[prog.main] = true
+            let p = own.program(if machine.name != "" { inline.program(shared, kept) } else { shared }, false, Some(known.borrowed))
             if machine.name != "" {
                 // the unit's copies of other modules' functions get names
                 // of their own: they are symbols of its object, and other
                 // units have copies too
                 let tag = "_q" + hash.md5_hex(u.to_bytes()).slice(0, 8)
-                let mut kept = exported
-                kept[p.main] = true
                 return native_c(ro, files, starts, irmap.renamed(p, |f| if kept.contains(f) { f } else { f + tag }), uses, kept, machine, 1, roots.is_some(), None, Some({ known with pure: map() }))
             }
             let mut seen = known.called

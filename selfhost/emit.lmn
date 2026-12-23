@@ -44,6 +44,9 @@ struct Emit {
     // the jumps to each label, and the labels' places
     jumps: List[(Int, Int)],
     labels: List[Int],
+    // the loops whose first instructions are their test, by their label:
+    // where the test is, and where the code after it is
+    tests: Map[Int, (Int, Int)],
     stubs: List[Stub],
     sites: List[Site],
     // the caller's registers and where they are kept
@@ -279,14 +282,82 @@ fn leave(self: Emit, mut o: obj.Obj) {
     asm.epilogue(mut o)
 }
 
+// Where the test of the loop whose top is instruction `n` is: its first
+// jump, after a few instructions that only make values; or -1.
+fn test_of(self: Emit, n: Int) -> Int {
+    let mut k = n + 1
+    while k < self.f.ins.len() && k <= n + 6 {
+        let op = self.f.ins[k].op
+        if op == OJumpIf {
+            return k
+        }
+        if op != ONop && !lir.only_makes(op) {
+            return -1
+        }
+        k = k + 1
+    }
+    -1
+}
+
+// Instruction `n`, a jump, is written, and what follows it is at `at`.
+fn tested(mut self: Emit, n: Int, at: Int) {
+    let mut k = n
+    while k > 0 && k > n - 6 && self.f.ins[k].op != OLoopTop {
+        k = k - 1
+    }
+    let i = self.f.ins[k]
+    if i.op == OLoopTop && self.tests.get(i.e) == Some((n, -1)) {
+        self.tests[i.e] = (n, at)
+    }
+}
+
+// Instruction `n` jumps back to the top of a loop: its test is made here
+// instead, and goes on after itself when the loop does, so that a turn of
+// the loop is one jump, not two.
+fn again(mut self: Emit, mut o: obj.Obj, n: Int, test: Int, after: Int) {
+    let mut k = test
+    while self.f.ins[k - 1].op != OLoopTop {
+        k = k - 1
+    }
+    // (none of them is a call's)
+    let mut cold = 0
+    while k < test {
+        self.one(mut o, k, self.f.ins[k], mut cold)
+        k = k + 1
+    }
+    let i = self.f.ins[test]
+    self.compare(mut o, i)
+    let at = asm.jcc(mut o, i.k ^ 1)
+    asm.bind(mut o, at, after)
+    self.one(mut o, n, { lir.ins(OJump) with e: i.e }, mut cold)
+}
+
 fn one(mut self: Emit, mut o: obj.Obj, n: Int, i: lir.Ins, mut cold: Int) {
+    if lir.only_makes(i.op) && self.p.at[i.d] < 0 && self.p.home[i.d] < 0 {
+        // never read
+        return
+    }
     match i.op {
         ONop | OUndef => {},
-        OLabel | OLoopTop => {
+        OLabel => {
             self.labels[i.e] = o.text.len()
+        },
+        OLoopTop => {
+            self.labels[i.e] = o.text.len()
+            let at = self.test_of(n)
+            if at >= 0 {
+                self.tests[i.e] = (at, -1)
+            }
         },
         OLoopEnd => {},
         OJump => {
+            match self.tests.get(i.e) {
+                Some((test, after)) if after >= 0 => {
+                    self.again(mut o, n, test, after)
+                    return
+                },
+                _ => {},
+            }
             // not to what comes next
             let mut k = n + 1
             while k < self.f.ins.len() {
@@ -821,10 +892,13 @@ pub fn function(mut o: obj.Obj, name: Str, fun: lir.Fun, global: Bool) {
             asm.store(mut o, rbp(), x, r)
         }
     }
-    let mut e = Emit { f, p, off, jumps: [], labels: (0..<f.labels).map(|_| 0), stubs: [], sites: [], held, free: m.free }
+    let mut e = Emit { f, p, off, jumps: [], labels: (0..<f.labels).map(|_| 0), tests: map(), stubs: [], sites: [], held, free: m.free }
     let mut cold = 0
     for n in 0..<e.f.ins.len() {
         e.one(mut o, n, e.f.ins[n], mut cold)
+        if e.f.ins[n].op == OJumpIf {
+            e.tested(n, o.text.len())
+        }
     }
     for k in 0..<e.stubs.len() {
         e.stub(mut o, e.stubs[k])
