@@ -884,7 +884,8 @@ enum { WT_INT, WT_UINT, WT_FLOAT, WT_FLOAT32, WT_BOOL, WT_UNIT, WT_STR, WT_BYTES
        WT_STRUCT, WT_SECRET, /* 9, 10 */
        WT_BITS,  /* a struct of its integer; a second case has its fields: at is the first bit | how many << 8 */
        WT_ENUM, WT_BOXED, WT_LIST, WT_MAP, WT_ARRAY, /* 12 to 16 */
-       WT_NAMES  /* an enum in a bit field: a part for each number (at), and one of a type for the others */ };
+       WT_NAMES, /* an enum in a bit field: a part for each number (at), and one of a type for the others */
+       WT_SIMD   /* 18: as an array, but for how it is shown */ };
 struct WType {
   int64_t kind, size;
   int64_t n;            /* an array's items, WT_NAMES' parts */
