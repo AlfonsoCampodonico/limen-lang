@@ -1,0 +1,594 @@
+// Small functions put where they are called (`limen build --quick`), before
+// the ownership pass places a retain or a release: a caller that keeps a
+// value then keeps it through what was the call, and a value read only once
+// is moved into what reads it.
+//
+// The C compiler does this for a release build in C. Here a function goes
+// in when it is small, or is called once and is not large, and when its
+// `return`s are where a branch of its body ends, which leaves the rest of
+// the caller to follow: a `return` inside a loop does not.
+use ir
+use irmap
+use types
+
+// A function that can go in: its parameters, its body with each `return x`
+// made `init result = x`, and what it costs to have again.
+struct Small {
+    params: List[ir.Var],
+    body: List[ir.Stmt],
+    // whether the only `init result` is the last statement
+    straight: Bool,
+    cost: Int,
+    // the variables it declares, and the ones it changes
+    locals: List[ir.Var],
+    changed: Map[Int, Bool],
+    // made only when it is called once
+    large: Bool,
+}
+
+struct Inline {
+    small: Map[Str, Small],
+    // the next variable's id
+    next: Int,
+    // what the function being written costs by now
+    size: Int,
+    // the functions it is inside, the innermost last
+    within: List[Str],
+    gone_in: Map[Str, Bool],
+}
+
+// the cost of a function that is always put in, of one called once, of one
+// a function calls in itself, and of the most a function may grow to
+fn always() -> Int {
+    14
+}
+
+fn once() -> Int {
+    60
+}
+
+fn itself() -> Int {
+    14
+}
+
+fn most() -> Int {
+    4000
+}
+
+
+// `return x`'s variable, until a call says which it is
+fn result(t: types.Ty) -> ir.Var {
+    ir.Var { id: -1, name: "$r", ty: t, by_ref: false }
+}
+
+// What a statement costs, or -1 for one that must stay in its function.
+fn cost_of(r: ir.Rhs) -> Int {
+    match r {
+        Use(_) => 0,
+        Bin(..) | Negate(..) | Flip(_) | Get(..) | Payload(..) | IsTag(..) | RootField(..) => 1,
+        Call(_, xs) => 2 + xs.len() / 2,
+        CallMut(_, xs) | CallClo(_, xs) | CallDyn(_, _, _, _, xs) => 2 + xs.len() / 2,
+        Prim(..) | PatTest(..) | MkStruct(..) | MkEnum(..) => 2,
+        MkList(_, xs) | MkClosure(_, _, xs) => 3 + xs.len(),
+        Format(ps) => 3 + ps.len(),
+        Panic(..) => 1,
+        MkDyn(..) => 3,
+        _ => -1,
+    }
+}
+
+fn cost(ss: List[ir.Stmt], limit: Int) -> Int {
+    let mut n = 0
+    for s in ss {
+        let c = match s {
+            Let(_, r) | Init(_, r) | Set(_, r, _) => cost_of(r),
+            Decl(_) | Line(_) | Drop(_) | Return(_) | Break | Continue => 0,
+            Mutate(..) => 2,
+            If(_, a, b) => both(1, cost(a, limit), cost(b, limit)),
+            Loop(b) => both(3, cost(b, limit), 0),
+            Guard(..) | GuardEnd(_) | Scope(..) => -1,
+        }
+        if c < 0 {
+            return -1
+        }
+        n = n + c
+        if n > limit {
+            return -1
+        }
+    }
+    n
+}
+
+fn both(n: Int, a: Int, b: Int) -> Int {
+    if a < 0 || b < 0 { -1 } else { n + a + b }
+}
+
+fn returns(ss: List[ir.Stmt]) -> Bool {
+    ss.any(|s| match s {
+        Return(_) => true,
+        If(_, a, b) => returns(a) || returns(b),
+        Loop(b) | Scope(_, b) | Guard(_, _, b) => returns(b),
+        _ => false,
+    })
+}
+
+// Whether nothing after `ss` runs.
+fn exits(ss: List[ir.Stmt]) -> Bool {
+    match ss.last() {
+        Some(Return(_)) | Some(Let(_, Panic(..))) => true,
+        Some(If(_, a, b)) => exits(a) && exits(b),
+        _ => false,
+    }
+}
+
+// `ss` with its returns made `init result`s that the end of `ss` follows,
+// or None when that cannot be said.
+fn tail(ss: List[ir.Stmt], r: ir.Var) -> Option[List[ir.Stmt]] {
+    let mut out: List[ir.Stmt] = []
+    for (i, s) in ss.with_index() {
+        match s {
+            Return(a) => {
+                // the value itself, not a copy of the variable that has it
+                match (out.last(), a) {
+                    (Some(Let(v, x)), V(w)) if v.id == w.id => {
+                        let _ = out.pop()
+                        out.push(Init(r, x))
+                    },
+                    _ => out.push(Init(r, Use(a))),
+                }
+                return Some(out)
+            },
+            If(c, a, b) if returns(a) || returns(b) => {
+                let rest = ss.skip(i + 1)
+                let (a, b) = if exits(a) && exits(b) {
+                    (a, b)
+                } else if exits(a) {
+                    (a, b + rest)
+                } else if exits(b) {
+                    (a + rest, b)
+                } else {
+                    return None
+                }
+                out.push(If(c, tail(a, r)?, tail(b, r)?))
+                return Some(out)
+            },
+            Loop(b) if returns(b) => {
+                return None
+            },
+            Line(_) => {},
+            _ => out.push(s),
+        }
+    }
+    Some(out)
+}
+
+// The variables a block declares, and in `changed` those it assigns to,
+// changes a part of, or passes as `mut`.
+fn vars(ss: List[ir.Stmt], mut locals: List[ir.Var], mut changed: Map[Int, Bool]) {
+    for s in ss {
+        match s {
+            Let(v, r) => {
+                locals.push(v)
+                placed(r, mut changed)
+            },
+            Decl(v) => {
+                locals.push(v)
+            },
+            Init(_, r) => placed(r, mut changed),
+            Set(v, r, _) => {
+                changed[v.id] = true
+                placed(r, mut changed)
+            },
+            Mutate(v, _, _) => {
+                changed[v.id] = true
+            },
+            If(_, a, b) => {
+                vars(a, mut locals, mut changed)
+                vars(b, mut locals, mut changed)
+            },
+            Loop(b) => vars(b, mut locals, mut changed),
+            _ => {},
+        }
+    }
+}
+
+fn placed(r: ir.Rhs, mut changed: Map[Int, Bool]) {
+    for v in ir.place_roots(r) {
+        changed[v.id] = true
+    }
+}
+
+fn shaped(f: ir.Fn, limit: Int) -> Option[Small] {
+    if f.is_closure || !f.captures.is_empty() {
+        return None
+    }
+    let n = cost(f.body, limit)
+    if n < 0 {
+        return None
+    }
+    let body = tail(f.body, result(f.ret))?
+    let mut locals: List[ir.Var] = []
+    let mut changed: Map[Int, Bool] = map()
+    vars(body, mut locals, mut changed)
+    let straight = match body.last() {
+        Some(Init(v, _)) => v.id == -1,
+        _ => false,
+    }
+    Some(Small { params: f.params, body, straight, cost: n, locals, changed, large: n > always() })
+}
+
+// ---------- a call ----------
+
+fn var(mut self: Inline, name: Str, t: types.Ty) -> ir.Var {
+    self.next = self.next + 1
+    ir.Var { id: self.next, name, ty: t, by_ref: false }
+}
+
+// What a function's variables are in its caller.
+struct Names {
+    // a value read as it is, and the ones declared
+    atoms: Map[Int, ir.Atom],
+    vars: Map[Int, ir.Var],
+    // a `mut` parameter: the caller's place
+    places: Map[Int, (ir.Var, List[ir.Step])],
+}
+
+fn rewrite(n: Names) -> irmap.Rewrite {
+    irmap.Rewrite {
+        atom: |a| match ir.atom_var(a) {
+            Some(v) => match (n.atoms.get(v.id), n.vars.get(v.id), n.places.get(v.id)) {
+                (Some(b), _, _) => b,
+                (_, Some(w), _) => V(w),
+                (_, _, Some(p)) => V(p.0),
+                _ => a,
+            },
+            None => a,
+        },
+        def: |v| match (n.vars.get(v.id), n.places.get(v.id)) {
+            (Some(w), _) => w,
+            (_, Some(p)) => p.0,
+            _ => v,
+        },
+        place: |v, ss| match (n.vars.get(v.id), n.places.get(v.id)) {
+            (Some(w), _) => (w, ss),
+            (_, Some(p)) => (p.0, p.1 + ss),
+            _ => (v, ss),
+        },
+        fname: |f| f,
+    }
+}
+
+// The parts of the caller's variables a statement reads whole through a
+// `mut` parameter are read into variables of their own first.
+fn parts(mut self: Inline, atoms: List[ir.Atom], n: Names, mut out: List[ir.Stmt]) -> Names {
+    let mut n = n
+    for a in atoms {
+        match a {
+            V(v) => match n.places.get(v.id) {
+                Some((w, steps)) if !steps.is_empty() && !n.atoms.contains(v.id) => {
+                    let t = self.var("$t", v.ty)
+                    out.push(Let(t, Get(V(w), w.ty, steps)))
+                    n.atoms[v.id] = V(t)
+                },
+                _ => {},
+            },
+            _ => {},
+        }
+    }
+    n
+}
+
+fn body(mut self: Inline, ss: List[ir.Stmt], n: Names) -> List[ir.Stmt] {
+    let mut out: List[ir.Stmt] = []
+    for s in ss {
+        match s {
+            If(c, a, b) => {
+                let m = self.parts([c], n, mut out)
+                let x = self.body(a, n)
+                let y = self.body(b, n)
+                out.push(If((rewrite(m).atom)(c), x, y))
+            },
+            Loop(b) => {
+                let x = self.body(b, n)
+                out.push(Loop(x))
+            },
+            Let(v, r) => {
+                let r = self.value(r, n, mut out)
+                out.push(Let((rewrite(n).def)(v), r))
+            },
+            Init(v, r) => {
+                let r = self.value(r, n, mut out)
+                out.push(Init((rewrite(n).def)(v), r))
+            },
+            Set(v, r, release) => {
+                let r = self.value(r, n, mut out)
+                match n.places.get(v.id) {
+                    Some((w, steps)) if !steps.is_empty() => {
+                        let t = self.var("$t", v.ty)
+                        out.push(Let(t, r))
+                        out.push(Mutate(w, steps, MSet(V(t))))
+                    },
+                    _ => out.push(Set((rewrite(n).def)(v), r, release)),
+                }
+            },
+            Mutate(_, steps, m) => {
+                let k = self.parts(ir.mut_atoms(m) + ir.step_atoms(steps), n, mut out)
+                out.push(rewrite(k).stmt(s))
+            },
+            _ => out.push(rewrite(n).stmt(s)),
+        }
+    }
+    out
+}
+
+fn value(mut self: Inline, r: ir.Rhs, n: Names, mut out: List[ir.Stmt]) -> ir.Rhs {
+    match r {
+        Get(V(v), _, steps) if n.places.contains(v.id) => {
+            let k = self.parts(ir.step_atoms(steps), n, mut out)
+            let w = rewrite(k)
+            let (root, before) = n.places[v.id]
+            match w.rhs(Get(AUnit, v.ty, steps)) {
+                Get(_, _, ss) => Get(V(root), root.ty, before + ss),
+                _ => r,
+            }
+        },
+        _ => {
+            let places = ir.place_roots(r).map(|v| v.id)
+            let reads = (ir.consumed(r) + ir.borrowed(r)).filter(|a| match a {
+                V(v) => !places.contains(v.id),
+                _ => true,
+            })
+            let k = self.parts(reads, n, mut out)
+            rewrite(k).rhs(r)
+        },
+    }
+}
+
+// Whether a path is only fields: an index is checked when the call is made,
+// and would be again at each read.
+fn plain(steps: List[ir.Step]) -> Bool {
+    steps.all(|s| match s {
+        PField(_) => true,
+        _ => false,
+    })
+}
+
+// The statements of a call of `name`, which leave its result in `to`; None
+// when the call stays.
+fn call(mut self: Inline, to: ir.Var, name: Str, args: List[ir.Arg]) -> Option[List[ir.Stmt]] {
+    let f = self.small.get(name)?
+    let again = self.within.filter(|w| w == name).len()
+    if again > 0 && (f.cost > itself() || again > 2) || self.within.len() > 8 || self.size + f.cost > most() {
+        return None
+    }
+    if args.len() != f.params.len() || !args.all(|a| match a {
+        ByPlace(_, steps) => plain(steps),
+        ByValue(_) => true,
+    }) {
+        return None
+    }
+    let mut out: List[ir.Stmt] = []
+    let mut n = Names { atoms: map(), vars: map(), places: map() }
+    let roots = ir.arg_places(args).map(|v| v.id)
+    for (p, a) in f.params.zip(args) {
+        match a {
+            ByPlace(v, steps) => {
+                if !p.by_ref {
+                    return None
+                }
+                n.places[p.id] = (v, steps)
+            },
+            ByValue(x) => {
+                if p.by_ref {
+                    return None
+                }
+                let shared = match ir.atom_var(x) {
+                    Some(v) => roots.contains(v.id),
+                    None => false,
+                }
+                if f.changed.contains(p.id) || shared {
+                    let v = self.var(p.name, p.ty)
+                    out.push(Let(v, Use(x)))
+                    n.vars[p.id] = v
+                } else {
+                    n.atoms[p.id] = x
+                }
+            },
+        }
+    }
+    for v in f.locals {
+        let w = self.var(v.name, v.ty)
+        n.vars[v.id] = w
+    }
+    n.vars[-1] = to
+    self.size = self.size + f.cost
+    self.gone_in[name] = true
+    let mut ss = self.body(f.body, n)
+    if f.straight {
+        match ss.pop() {
+            Some(Init(v, r)) => ss.push(Let(v, r)),
+            _ => panic("inline.call: a body with no result"),
+        }
+    } else {
+        out.push(Decl(to))
+    }
+    self.within.push(name)
+    let done = self.block(ss)
+    let _ = self.within.pop()
+    Some(out + done)
+}
+
+fn called(mut self: Inline, to: ir.Var, r: ir.Rhs) -> Option[List[ir.Stmt]] {
+    match r {
+        Call(f, xs) => self.call(to, f, xs.map(|a| ByValue(a))),
+        CallMut(f, xs) => self.call(to, f, xs),
+        _ => None,
+    }
+}
+
+// A block with the calls in it that can go in gone in. (A chain of `else
+// if`s, however long, is walked in a loop: own.live_block.)
+fn block(mut self: Inline, ss: List[ir.Stmt]) -> List[ir.Stmt] {
+    let mut links: List[(List[ir.Stmt], ir.Atom, List[ir.Stmt])] = []
+    let mut ss = ss
+    while true {
+        match ss.last() {
+            Some(If(c, a, b)) if !b.is_empty() => {
+                let before = self.seq(ss.take(ss.len() - 1))
+                let then = self.block(a)
+                links.push((before, c, then))
+                ss = b
+            },
+            _ => {
+                break
+            },
+        }
+    }
+    let mut out = self.seq(ss)
+    for l in links.reverse() {
+        out = l.0 + [If(l.1, l.2, out)]
+    }
+    out
+}
+
+fn add(mut out: List[ir.Stmt], xs: List[ir.Stmt]) {
+    for x in xs {
+        out.push(x)
+    }
+}
+
+fn seq(mut self: Inline, ss: List[ir.Stmt]) -> List[ir.Stmt] {
+    let mut out: List[ir.Stmt] = []
+    for s in ss {
+        match s {
+            Let(v, r) => match self.called(v, r) {
+                Some(xs) => add(mut out, xs),
+                None => out.push(s),
+            },
+            Init(v, r) | Set(v, r, _) => {
+                let t = self.var("$t", v.ty)
+                match self.called(t, r) {
+                    Some(xs) => {
+                        add(mut out, xs)
+                        out.push(match s {
+                            Set(_, _, release) => Set(v, Use(V(t)), release),
+                            _ => Init(v, Use(V(t))),
+                        })
+                    },
+                    None => out.push(s),
+                }
+            },
+            If(c, a, b) => {
+                let x = self.block(a)
+                let y = self.block(b)
+                out.push(If(c, x, y))
+            },
+            Loop(b) => {
+                let x = self.block(b)
+                out.push(Loop(x))
+            },
+            Scope(g, b) => {
+                let x = self.block(b)
+                out.push(Scope(g, x))
+            },
+            Guard(n, h, b) => {
+                let x = self.block(b)
+                out.push(Guard(n, h, x))
+            },
+            _ => out.push(s),
+        }
+    }
+    out
+}
+
+// ---------- a program ----------
+
+fn calls(ss: List[ir.Stmt], mut n: Map[Str, Int]) {
+    let mut todo = [ss]
+    while !todo.is_empty() {
+        for s in todo.pop() ?? [] {
+            match s {
+                Let(_, Call(f, _)) | Init(_, Call(f, _)) | Set(_, Call(f, _), _) => {
+                    n[f] = (n.get(f) ?? 0) + 1
+                },
+                Let(_, CallMut(f, _)) | Init(_, CallMut(f, _)) | Set(_, CallMut(f, _), _) => {
+                    n[f] = (n.get(f) ?? 0) + 1
+                },
+                If(_, a, b) | Guard(_, a, b) => {
+                    todo.push(a)
+                    todo.push(b)
+                },
+                Loop(b) | Scope(_, b) => {
+                    todo.push(b)
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
+fn last_id(ss: List[ir.Stmt]) -> Int {
+    let mut most = 0
+    let mut todo = [ss]
+    while !todo.is_empty() {
+        for s in todo.pop() ?? [] {
+            match s {
+                Let(v, _) | Decl(v) => {
+                    most = most.max(v.id)
+                },
+                If(_, a, b) | Guard(_, a, b) => {
+                    todo.push(a)
+                    todo.push(b)
+                },
+                Loop(b) | Scope(_, b) => {
+                    todo.push(b)
+                },
+                _ => {},
+            }
+        }
+    }
+    most
+}
+
+// `p` with small functions put where they are called. `kept`: the functions
+// something outside may call; another that is called nowhere any more is
+// left out.
+pub fn program(p: ir.Program, kept: Map[Str, Bool]) -> ir.Program {
+    let mut times: Map[Str, Int] = map()
+    let mut next = 0
+    for f in p.fns {
+        calls(f.body, mut times)
+        next = next.max(last_id(f.body))
+        for v in f.params + f.captures {
+            next = next.max(v.id)
+        }
+    }
+    let mut self = Inline { small: map(), next, size: 0, within: [], gone_in: map() }
+    for f in p.fns {
+        let single = times.get(f.fname) == Some(1) && !kept.contains(f.fname)
+        match shaped(f, if single { once() } else { always() }) {
+            Some(s) => {
+                self.small[f.fname] = s
+            },
+            None => {},
+        }
+    }
+    let mut fns: List[ir.Fn] = []
+    for f in p.fns {
+        self.size = 0
+        self.within = [f.fname]
+        let b = self.block(f.body)
+        fns.push({ f with body: b })
+    }
+    let mut still: Map[Str, Bool] = map()
+    for f in fns {
+        let mut names: Map[Str, Bool] = map()
+        ir.named(f.body, mut names)
+        for n in names.keys() {
+            if n != f.fname {
+                still[n] = true
+            }
+        }
+    }
+    { p with fns: fns.filter(|f| kept.contains(f.fname) || still.contains(f.fname) || !self.gone_in.contains(f.fname)) }
+}

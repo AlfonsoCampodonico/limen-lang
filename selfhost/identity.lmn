@@ -59,6 +59,7 @@ fn own() -> List[(Str, Bytes)] {
         ("intset.lmn", embed_bytes("intset.lmn")),
         ("ir.lmn", embed_bytes("ir.lmn")),
         ("ir_print.lmn", embed_bytes("ir_print.lmn")),
+        ("inline.lmn", embed_bytes("inline.lmn")),
         ("irmap.lmn", embed_bytes("irmap.lmn")),
         ("layout.lmn", embed_bytes("layout.lmn")),
         ("lexer.lmn", embed_bytes("lexer.lmn")),
