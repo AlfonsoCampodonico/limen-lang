@@ -1,0 +1,21 @@
+// Directories that are granted by a name of their own, beside the Fs.
+fn say(o: Stdout, what: Str, r: Result[Str, IoError]) {
+    match r {
+        Ok(s) => o.print("{what}: {s.trim()}"),
+        Err(Denied(m)) => o.print("{what}: denied, {m}"),
+        Err(e) => o.print("{what}: {e}"),
+    }
+}
+
+fn main(root: Root) {
+    let o = root.stdout
+    let (one, two) = (root.folder("one"), root.folder("two"))
+    say(o, "one", one.under("in").read("a.txt"))
+    say(o, "two", two.read("b.txt"))
+    say(o, "out", two.read("../three/c.txt"))
+    say(o, "none", root.folder("four").read("b.txt"))
+    say(o, "fs", root.fs.read("c.txt"))
+    say(o, "read-only", two.write("new.txt", "x").map(|_| "written"))
+    say(o, "written", one.write("in/new.txt", "x").map(|_| "yes"))
+    say(o, "moved", one.rename("in/new.txt", "new.txt").flat_map(|_| one.remove("new.txt")).map(|_| "yes"))
+}

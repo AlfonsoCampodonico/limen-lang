@@ -100,6 +100,20 @@ for name, extra, want in [("sandbox-native", ["--native"], "false false false\nO
     code, o, e = cli(["run"] + extra + [smain] + grant)
     ok(name, code == 0 and o == want and os.path.exists(escape_file) == (extra == ["--no-sandbox"]), "%d %r %r" % (code, o, e))
 
+# directories granted by name: one to write in, one to read, and nothing beside
+more = put("sbox/more/a.txt", "more")
+rest = put("sbox/rest/a.txt", "rest")
+fmain = put("sbox/folder.lmn", src[:src.index("fn main")] + """fn main(root: Root) {
+    let c = root.foreign
+    let made = |f: Str| try_open(c, root.args()[0] + f, true)
+    root.stdout.print("{try_open(c, "SECRET", false)} {made("secret2.txt")} {made("more/b.txt")} {made("rest/b.txt")}")
+    root.stdout.print("{root.folder("more").read("b.txt")} {root.folder("rest").read("a.txt")}")
+}
+""".replace("SECRET", secret))
+code, o, e = cli(["run", fmain, "--grant", "foreign=c", "--grant", "fs=" + data, "--grant", "folder=more=" + os.path.dirname(more),
+                  "--grant", "folder=rest=" + os.path.dirname(rest) + ":ro", "--", os.path.join(tmp, "sbox") + "/"])
+ok("sandbox-folder", code == 0 and o == "false false true false\nOk(\"\") Ok(\"rest\")\n", "%d %r %r" % (code, o, e))
+
 # UDP from C, by the ports the grants name: sending to the ones of net,
 # binding the ones of listen, which then sends to any. Linux checks UDP
 # from 7.2 on (Landlock ABI 10).

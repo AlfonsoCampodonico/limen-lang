@@ -1324,6 +1324,7 @@ Memory is managed by reference counting, natively, with no garbage collector (`a
 | `root.env` | `Env` | only with `--grant env=NAME` (repeatable) or `--grant env=*`; other variables read as `None` |
 | `root.net` | `Net` | only with `--grant net=HOST[:PORT]` (repeatable) or `--grant net=*`; with `/udp` after it, for UDP (section 10) |
 | `root.fs` | `Fs` | only with `--grant fs=DIR` or `--grant fs=DIR:ro` |
+| `root.folder(name)` | `Fs` | another directory, only with `--grant folder=NAME=DIR` or `--grant folder=NAME=DIR:ro` (repeatable, each `NAME` once), for a program whose user opens several; not together with `exec` |
 | `root.listen` | `Listen` | only with `--grant listen=HOST[:PORT]` (repeatable); with `/udp` after it, for UDP (section 10) |
 | `root.exec` | `Exec` | only with `--grant exec=PROGRAM` (repeatable), `--grant 'exec=PROGRAM ARGS\|ARGS...'` (that program with arguments starting with one of those, below) or `--grant exec=*` |
 | `root.foreign` | `Foreign` | only with `--grant foreign=LIB` (repeatable, or several at once: `foreign=z,sqlite3`) or `--grant foreign=*`: calls into C libraries |

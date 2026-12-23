@@ -1292,10 +1292,11 @@ W_RT WStr *read_fd(int fd);
 
 /* Fs: every operation walks its path with the functions in
    limen_sandbox.h (w_fs_at and the ones after it), which the interpreter
-   uses too, from the granted directory g_fs_root down to the capability's
+   uses too, from the granted directory (w_fs_top) down to the capability's
    root and on to the file, through directory descriptors. */
 #define W_FS_NOT_GRANTED "fs: not granted (run with --grant fs=DIR)"
-#define W_FS_TOP (g_fs_root ? g_fs_root : "/")
+W_RT const char *w_fs_top(const char *root);
+W_RT WCap *Cap_root_folder(WCap *root, WStr *name);
 W_RT WCap *Cap_fs_under(WCap *fs, WStr *rel);
 W_RT WCap *Cap_fs_read_only(WCap *fs);
 W_RT bool Cap_fs_is_read_only(WCap *fs);
