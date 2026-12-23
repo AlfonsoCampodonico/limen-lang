@@ -18,6 +18,7 @@ enum Msg {
     Pick(Int),
     Row(Int),
     Line(Str),
+    Heard(ui.Input),
 }
 
 fn view(a: App) -> ui.Node[Msg] {
@@ -51,12 +52,26 @@ fn view(a: App) -> ui.Node[Msg] {
             ui.Clickable(shapes(), "shapes to click", |x, y| Line("{x} {y}\n")),
             ui.Disabled(ui.Clickable(shapes(), "not to click", |_, _| Add)),
         ]),
+        ui.Canvas(board(a), "a canvas", [ui.Item("Ten", "", Line("ten\n")), ui.Off(ui.Item("Eleven", "", Add))], |i| Heard(i)),
+        ui.Disabled(ui.Canvas(ui.board([]), "not to hear", [ui.Item("Twelve", "", Add)], |i| Heard(i))),
         ui.Progress(a.n.to_float() / 10.0),
         ui.Scroll(ui.Label("picked {a.pick}")),
         ui.Grow(ui.Rows(names, a.row, |i| Row(i))),
         ui.Text(a.log),
         ui.Row([ui.DefaultButton("Reset", Named("")), ui.IconButton(ui.Trash, "Empty the log", Line(""))]),
     ]))))
+}
+
+fn board(a: App) -> ui.Board {
+    let shapes = [
+        ui.Within(0.0, 0.0, 50.0, 20.0, [
+            ui.Lettered(4.0, 10.0, "bold and italic", 13.0, true, true, ui.Beside, ui.Pink),
+            ui.Within(10.0, 0.0, 10.0, 10.0, [ui.Box(0.0, 0.0, 99.0, 99.0, ui.Sheer(ui.Teal, 0.2))]),
+        ]),
+        ui.Box(60.0, 0.0, 20.0, 20.0, ui.Paper),
+    ]
+    let e = { ui.edit(0.0, 0.0, 50.0, 20.0, "in the field", 0, 2) with takes: ["Enter"], bold: true }
+    { ui.board(shapes) with edit: if a.on { Some(e) } else { None } }
 }
 
 fn shapes() -> ui.Sketch {
@@ -91,6 +106,15 @@ fn step(mut a: App, m: Msg) {
         Row(i) => { a.row = Some(i) },
         Line(s) => {
             a.log = if s == "" { "" } else { a.log + s }
+        },
+        Heard(i) => {
+            a.log = a.log + match i {
+                ui.Down(x, y, times, held) => "down {x} {y} {times} {held.shift}\n",
+                ui.Pressed(key, held) => "{key} {held.command}\n",
+                ui.Edited(text, from, to) => "{text} {from} {to}\n",
+                ui.Sized(_, _) => "",
+                _ => "another\n",
+            }
         },
     }
 }
@@ -127,6 +151,17 @@ test "every widget" {
     assert(t.shows("1.5 2.0\n"))
     assert(!t.click_at("every shape", 1.0, 1.0))
     assert(!t.click_at("not to click", 1.0, 1.0))
+    assert(t.hear("a canvas", ui.Down(1.0, 2.0, 2, ui.held(true, false, false))))
+    assert(t.hear("a canvas", ui.Pressed("Left", ui.held(false, false, true))))
+    assert(t.hear("a canvas", ui.Edited("é", 0, 2)))
+    assert(t.hear("a canvas", ui.Up(0.0, 0.0)))
+    assert(t.menu("Ten"))
+    assert_eq(t.state.log, "1.5 2.0\ndown 1.0 2.0 2 true\nLeft true\né 0 2\nanother\nten\n")
+    assert(t.shows("in the field"))
+    assert(!t.menu("Eleven"))
+    assert(!t.menu("Twelve"))
+    assert(!t.hear("not to hear", ui.Up(0.0, 0.0)))
+    assert(!t.hear("nothing", ui.Up(0.0, 0.0)))
     assert(t.menu("Add"))
     assert(t.shows("Add 3"))
     assert(t.menu("Ticked"))

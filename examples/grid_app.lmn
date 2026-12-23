@@ -1,0 +1,280 @@
+// A grid of cells in a window, drawn by the program: it scrolls with the
+// wheel and the keys, drags out a selection, and edits a cell in place. The
+// `ui` module is experimental, and Canvas is at its best on macOS.
+//
+//   limen run examples/grid_app.lmn --grant ui=window
+use ui
+
+struct Cell {
+    col: Int,
+    row: Int,
+}
+
+// The field: what it holds, and what is selected there.
+struct Typing {
+    text: Str,
+    from: Int,
+    to: Int,
+}
+
+struct App {
+    cells: Map[(Int, Int), Str],
+    // the cell the keys are at, and the selection's other corner
+    at: Cell,
+    end: Cell,
+    typing: Option[Typing],
+    // how far it is scrolled, and how large it is
+    left: Float,
+    top: Float,
+    size: (Float, Float),
+}
+
+enum Msg {
+    In(ui.Input),
+    Clear,
+}
+
+fn wide() -> Float {
+    96.0
+}
+
+fn tall() -> Float {
+    22.0
+}
+
+// The headers' width.
+fn edge() -> Float {
+    40.0
+}
+
+fn cols() -> Int {
+    26
+}
+
+fn rows() -> Int {
+    1000
+}
+
+// `x`, and no less than nothing.
+fn least(x: Float) -> Float {
+    if x > 0.0 { x } else { 0.0 }
+}
+
+// The same, and no more than `most`.
+fn between(x: Float, most: Float) -> Float {
+    least(if x < most { x } else { most })
+}
+
+fn x_of(a: App, col: Int) -> Float {
+    edge() + col.to_float() * wide() - a.left
+}
+
+fn y_of(a: App, row: Int) -> Float {
+    tall() + row.to_float() * tall() - a.top
+}
+
+fn cell_at(a: App, x: Float, y: Float) -> Cell {
+    let col = (least(x - edge() + a.left) / wide()).to_int()
+    let row = (least(y - tall() + a.top) / tall()).to_int()
+    Cell { col: col.min(cols() - 1), row: row.min(rows() - 1) }
+}
+
+// "A" to "Z".
+fn letter(col: Int) -> Str {
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ".slice(col, col + 1)
+}
+
+// The first and the last of the ones in sight.
+fn in_sight(a: App) -> (Cell, Cell) {
+    (cell_at(a, edge(), tall()), cell_at(a, a.size.0, a.size.1))
+}
+
+fn picture(a: App) -> ui.Board {
+    let (w, h) = a.size
+    let (first, last) = in_sight(a)
+    let rule = ui.Sheer(ui.Grey, 0.3)
+    let (x, y) = (x_of(a, a.at.col.min(a.end.col)), y_of(a, a.at.row.min(a.end.row)))
+    let (more, down) = ((a.at.col - a.end.col).abs() + 1, (a.at.row - a.end.row).abs() + 1)
+    let mut inner = [ui.Box(x, y, more.to_float() * wide(), down.to_float() * tall(), ui.Sheer(ui.Accent, 0.2))]
+    let mut heads = [ui.Box(0.0, 0.0, w, tall(), ui.Paper), ui.Box(0.0, 0.0, edge(), h, ui.Paper), ui.Box(0.0, 0.0, w, tall(), ui.Sheer(ui.Grey, 0.15))]
+    let mut names: List[ui.Shape] = []
+    for col in first.col..<last.col + 1 {
+        let x = x_of(a, col)
+        inner.push(ui.Box(x + wide() - 1.0, 0.0, 1.0, h, rule))
+        heads.push(ui.Lettered(x + wide() / 2.0, tall() / 2.0, letter(col), 12.0, col == a.at.col, false, ui.Around, ui.Faint))
+        for row in first.row..<last.row + 1 {
+            if let Some(text) = a.cells.get((col, row)) {
+                let number = text.parse_float().is_some()
+                let words = ui.Words(if number { x + wide() - 4.0 } else { x + 4.0 }, y_of(a, row) + tall() / 2.0, text, 13.0, if number { ui.Before } else { ui.Beside }, ui.Plain)
+                inner.push(ui.Within(x, y_of(a, row), wide() - 1.0, tall(), [words]))
+            }
+        }
+    }
+    for row in first.row..<last.row + 1 {
+        let y = y_of(a, row)
+        inner.push(ui.Box(0.0, y + tall() - 1.0, w, 1.0, rule))
+        names.push(ui.Lettered(edge() - 6.0, y + tall() / 2.0, "{row + 1}", 12.0, row == a.at.row, false, ui.Before, ui.Faint))
+    }
+    let (x, y) = (x_of(a, a.at.col), y_of(a, a.at.row))
+    let around = [(x, y), (x + wide() - 1.0, y), (x + wide() - 1.0, y + tall() - 1.0), (x, y + tall() - 1.0), (x, y)]
+    inner.push(ui.Stroke(around, 2.0, ui.Accent))
+    let all = [ui.Box(0.0, 0.0, w, h, ui.Paper), ui.Within(edge(), tall(), w, h, inner)] + heads + [ui.Within(0.0, tall(), edge(), h, names)]
+    let field = a.typing.map(|t| { ui.edit(x + 1.0, y + 1.0, wide() - 3.0, tall() - 3.0, t.text, t.from, t.to) with takes: ["Enter", "Tab", "Escape"] })
+    { ui.board(all) with edit: field }
+}
+
+fn view(a: App) -> ui.Node[Msg] {
+    ui.Column([
+        ui.Label("{letter(a.at.col)}{a.at.row + 1}  {a.cells.get((a.at.col, a.at.row)) ?? ""}"),
+        ui.Canvas(picture(a), "Cells", [ui.Item("Clear", "", Clear)], |i| In(i)),
+    ])
+}
+
+fn scroll(mut a: App, dx: Float, dy: Float) {
+    let (w, h) = a.size
+    a.left = between(a.left + dx, cols().to_float() * wide() + edge() - w)
+    a.top = between(a.top + dy, (rows() + 1).to_float() * tall() - h)
+}
+
+// Bring a cell in sight.
+fn follow(mut a: App, c: Cell) {
+    let (x, y, w, h) = (x_of(a, c.col), y_of(a, c.row), a.size.0, a.size.1)
+    let dx = if x < edge() { x - edge() } else { least(x + wide() - w) }
+    let dy = if y < tall() { y - tall() } else { least(y + tall() - h) }
+    scroll(mut a, dx, dy)
+}
+
+// Go so many cells on, or, with shift, take the selection there.
+fn go(mut a: App, dx: Int, dy: Int, shift: Bool) {
+    keep(mut a)
+    let from = if shift { a.end } else { a.at }
+    let to = Cell { col: (from.col + dx).max(0).min(cols() - 1), row: (from.row + dy).max(0).min(rows() - 1) }
+    a.end = to
+    if !shift {
+        a.at = to
+    }
+    follow(mut a, to)
+}
+
+// Put what was typed in the cell.
+fn keep(mut a: App) {
+    if let Some(t) = a.typing {
+        a.cells[(a.at.col, a.at.row)] = t.text
+        a.typing = None
+    }
+}
+
+fn start_typing(mut a: App, text: Str) {
+    a.end = a.at
+    a.typing = Some(Typing { text: text, from: text.len(), to: text.len() })
+    follow(mut a, a.at)
+}
+
+fn step(mut a: App, m: Msg) {
+    match m {
+        In(ui.Sized(w, h)) => { a.size = (w, h) },
+        In(ui.Wheel(dx, dy)) => scroll(mut a, dx, dy),
+        In(ui.Down(x, y, times, held)) => {
+            keep(mut a)
+            a.end = cell_at(a, x, y)
+            if !held.shift {
+                a.at = a.end
+            }
+            if times == 2 {
+                start_typing(mut a, a.cells.get((a.at.col, a.at.row)) ?? "")
+            }
+        },
+        In(ui.Moved(x, y)) => {
+            // outside, it scrolls there
+            a.end = cell_at(a, x, y)
+            follow(mut a, a.end)
+        },
+        In(ui.Aside(x, y)) => {
+            keep(mut a)
+            a.at = cell_at(a, x, y)
+            a.end = a.at
+        },
+        In(ui.Edited(text, from, to)) => { a.typing = Some(Typing { text: text, from: from, to: to }) },
+        In(ui.Pressed(key, held)) => match key {
+            "Left" => go(mut a, -1, 0, held.shift),
+            "Right" => go(mut a, 1, 0, held.shift),
+            "Up" => go(mut a, 0, -1, held.shift),
+            "Down" => go(mut a, 0, 1, held.shift),
+            "PageUp" => go(mut a, 0, -20, held.shift),
+            "PageDown" => go(mut a, 0, 20, held.shift),
+            "Enter" => go(mut a, 0, if held.shift { -1 } else { 1 }, false),
+            "Tab" => go(mut a, if held.shift { -1 } else { 1 }, 0, false),
+            "Escape" => { a.typing = None },
+            "F2" => start_typing(mut a, a.cells.get((a.at.col, a.at.row)) ?? ""),
+            "Backspace" | "Delete" => step(mut a, Clear),
+            // the other keys with a name
+            _ if key.len() > 1 && key.bytes().all(|b| b < 128) => {},
+            // typed before the field was there: it goes on
+            _ => start_typing(mut a, (a.typing.map(|t| t.text) ?? "") + key),
+        },
+        In(_) => {},
+        Clear => {
+            for col in a.at.col.min(a.end.col)..<a.at.col.max(a.end.col) + 1 {
+                for row in a.at.row.min(a.end.row)..<a.at.row.max(a.end.row) + 1 {
+                    a.cells.remove((col, row))
+                }
+            }
+        },
+    }
+}
+
+fn first() -> App {
+    let mut cells: Map[(Int, Int), Str] = map()
+    for (i, x) in [("Rent", "1200"), ("Food", "431.50"), ("A long name, cut at the edge", "18")].with_index() {
+        cells[(0, i)] = x.0
+        cells[(1, i)] = x.1
+    }
+    let at = Cell { col: 0, row: 0 }
+    App { cells: cells, at: at, end: at, typing: None, left: 0.0, top: 0.0, size: (600.0, 400.0) }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let end = ui.run(root.ui, "Cells", first(), channel(0), view, step)?
+    for (at, text) in end.cells.entries().sort() {
+        root.stdout.print("{letter(at.0)}{at.1 + 1} {text}")
+    }
+    Ok(())
+}
+
+fn press(mut t: ui.Trial[App, Msg], key: Str) {
+    assert(t.hear("Cells", ui.Pressed(key, ui.held(false, false, false))))
+}
+
+test "typing fills a cell and Enter goes on" {
+    let mut t = ui.start(first(), view, step)
+    press(mut t, "Down")
+    press(mut t, "é")
+    assert(t.shows("é"))
+    assert(t.hear("Cells", ui.Edited("éa", 3, 3)))
+    press(mut t, "Enter")
+    assert_eq(t.state.cells.get((0, 1)), Some("éa"))
+    assert_eq(t.state.at, Cell { col: 0, row: 2 })
+    press(mut t, "x")
+    press(mut t, "Escape")
+    assert(t.state.typing.is_none())
+}
+
+test "a drag selects, and past the edge it scrolls" {
+    let mut t = ui.start(first(), view, step)
+    assert(t.hear("Cells", ui.Down(60.0, 30.0, 1, ui.held(false, false, false))))
+    assert(t.hear("Cells", ui.Moved(150.0, 80.0)))
+    assert_eq(t.state.end, Cell { col: 1, row: 2 })
+    assert_eq(t.state.top, 0.0)
+    assert(t.hear("Cells", ui.Moved(150.0, 450.0)))
+    assert(t.state.top > 0.0)
+    assert(t.menu("Clear"))
+    assert(t.state.cells.is_empty())
+}
+
+test "the wheel stops at the ends" {
+    let mut t = ui.start(first(), view, step)
+    assert(t.hear("Cells", ui.Wheel(0.0, -50.0)))
+    assert_eq(t.state.top, 0.0)
+    assert(t.hear("Cells", ui.Wheel(0.0, 1000000.0)))
+    assert_eq(in_sight(t.state).1.row, rows() - 1)
+}
