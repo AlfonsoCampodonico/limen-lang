@@ -24,6 +24,6 @@ fn main(root: Root) {
     let t1 = clock.now_ms()
     let b = yaml.stringify(yaml.Str(big.join("")))
     let t2 = clock.now_ms()
-    out.print("{a.len()} {b.len()} {t2 - t1 < 60 * (t1 - t0) + 500}")
+    out.print("{a.len()} {b.len()} {t2 - t1 < 60 * (t1 - t0) + 500ms}")
     out.print("{yaml.parse(b) == Ok(yaml.Str(big.join("")))}")
 }

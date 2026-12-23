@@ -74,7 +74,7 @@ pub fn fetch(net: Net, org: Str) -> Result[List[Str], IoError] {
     }
     defer out.print("bye")
     errdefer out.print("undone")
-    let rs = group g until clock.after(100) { g.go(|| slow(clock, 10, 1)) }
+    let rs = group g until clock.after(100ms) { g.go(|| slow(clock, 10ms, 1)) }
     let seen: Shared[Atomic] = shared(atomic(0))
     self.x == true
 }

@@ -89,7 +89,7 @@ pub fn is_failure(self: Event) -> Bool {
 pub struct GaveUp {
     pub last: Event,
     pub restarts: Int,
-    pub within_ms: Int,
+    pub within_ms: Int[ms],
 }
 
 pub fn message(self: GaveUp) -> Str {
@@ -99,11 +99,11 @@ pub fn message(self: GaveUp) -> Str {
 // A task to supervise: its name, when it starts again, how long it may take
 // to stop (`None`: as long as it needs) and what it runs. `child`,
 // `child_after` and `nested` make one.
-pub type Child = (Str, Restart, Option[Int], fn(Chan[()], fn(), fn(Event)) -> Result[(), dyn Error])
+pub type Child = (Str, Restart, Option[Int[ms]], fn(Chan[()], fn(), fn(Event)) -> Result[(), dyn Error])
 
 // A child that runs `run(stop)`. When `stop` closes it should return soon;
 // after `grace_ms` it is cancelled, as at a group's deadline.
-pub fn child(name: Str, restart: Restart, run: fn(Chan[()]) -> Result[(), dyn Error], grace_ms: Int = 5000) -> Child {
+pub fn child(name: Str, restart: Restart, run: fn(Chan[()]) -> Result[(), dyn Error], grace_ms: Int[ms] = 5s) -> Child {
     (name, restart, Some(grace_ms), |stop, up, _| {
         up()
         run(stop)
@@ -113,7 +113,7 @@ pub fn child(name: Str, restart: Restart, run: fn(Chan[()]) -> Result[(), dyn Er
 // A child with something to open first: `run` gets what `start` returned.
 // The children after it are not started before `start` is done, so they can
 // count on it. A failing `start` is a failure of the child.
-pub fn child_after[S](name: Str, restart: Restart, start: fn() -> Result[S, dyn Error], run: fn(S, Chan[()]) -> Result[(), dyn Error], grace_ms: Int = 5000) -> Child {
+pub fn child_after[S](name: Str, restart: Restart, start: fn() -> Result[S, dyn Error], run: fn(S, Chan[()]) -> Result[(), dyn Error], grace_ms: Int[ms] = 5s) -> Child {
     (name, restart, Some(grace_ms), |stop, up, _| {
         let s = start()?
         up()
@@ -124,7 +124,7 @@ pub fn child_after[S](name: Str, restart: Restart, start: fn() -> Result[S, dyn 
 // A supervisor as the child of another, started again when it gives up. It
 // takes what `run` takes. The children after it are started once all of its
 // own are up, and it has the time its own children take to stop.
-pub fn nested(name: Str, clock: Clock, strategy: Strategy, children: List[Child], max_restarts: Int = 3, within_ms: Int = 5000) -> Child {
+pub fn nested(name: Str, clock: Clock, strategy: Strategy, children: List[Child], max_restarts: Int = 3, within_ms: Int[ms] = 5s) -> Child {
     (name, OnFailure, None, |stop, up, report| {
         supervise(clock, stop, up, |e| report(Event { child: "{name}/{e.child}", what: e.what }), strategy, children, max_restarts, within_ms)?
         Ok(())
@@ -142,7 +142,7 @@ pub fn nested(name: Str, clock: Clock, strategy: Strategy, children: List[Child]
 // `report` gets every event, since a crash nobody hears of is a bug kept:
 // write them to a log. It is called from several tasks when supervisors are
 // nested, and the supervisor waits for it.
-pub fn run(clock: Clock, stop: Chan[()], report: fn(Event), strategy: Strategy, children: List[Child], max_restarts: Int = 3, within_ms: Int = 5000) -> Result[(), GaveUp] {
+pub fn run(clock: Clock, stop: Chan[()], report: fn(Event), strategy: Strategy, children: List[Child], max_restarts: Int = 3, within_ms: Int[ms] = 5s) -> Result[(), GaveUp] {
     supervise(clock, stop, || (), report, strategy, children, max_restarts, within_ms)
 }
 
@@ -171,7 +171,7 @@ enum Exit {
 struct Slot {
     name: Str,
     restart: Restart,
-    grace_ms: Option[Int],
+    grace_ms: Option[Int[ms]],
     state: State,
     run: Int,
 }
@@ -185,7 +185,7 @@ fn alive(self: Slot) -> Bool {
 
 type Note = (Int, Int, Exit)
 
-fn supervise(clock: Clock, stop: Chan[()], up: fn(), report: fn(Event), strategy: Strategy, children: List[Child], max_restarts: Int, within_ms: Int) -> Result[(), GaveUp] {
+fn supervise(clock: Clock, stop: Chan[()], up: fn(), report: fn(Event), strategy: Strategy, children: List[Child], max_restarts: Int, within_ms: Int[ms]) -> Result[(), GaveUp] {
     let notes: Chan[Note] = channel(children.len() * 2)
     let mut result: Result[(), GaveUp] = Ok(())
     // a panic of `report`, for after the children have stopped
@@ -197,7 +197,7 @@ fn supervise(clock: Clock, stop: Chan[()], up: fn(), report: fn(Event), strategy
         let mut cuts: List[Chan[()]] = children.map(|_| channel(0))
         // word that came while others were being stopped
         let mut kept: List[Note] = []
-        let mut restarts: List[Int] = []
+        let mut restarts: List[Int[ms]] = []
         let mut told = false
         let mut going = true
         while going {
@@ -348,7 +348,7 @@ fn halt_from(clock: Clock, from: Int, again: Bool, mut slots: List[Slot], stops:
 
 // Wait for run `n` of child `at`, told to stop, to end, cancelling it after
 // `grace_ms`. What the other children say meanwhile goes to `kept`.
-fn wait_for(clock: Clock, at: Int, n: Int, grace_ms: Option[Int], cut: Chan[()], notes: Chan[Note], mut kept: List[Note]) -> What {
+fn wait_for(clock: Clock, at: Int, n: Int, grace_ms: Option[Int[ms]], cut: Chan[()], notes: Chan[Note], mut kept: List[Note]) -> What {
     let mut found: Option[What] = None
     let mut mine: List[Note] = []
     for k in kept {
@@ -361,7 +361,7 @@ fn wait_for(clock: Clock, at: Int, n: Int, grace_ms: Option[Int], cut: Chan[()],
         }
     }
     kept = mine
-    let end = clock.now_ms() + (grace_ms ?? 0)
+    let end = clock.now_ms() + (grace_ms ?? 0ms)
     let mut timed = grace_ms.is_some()
     while found.is_none() {
         select {

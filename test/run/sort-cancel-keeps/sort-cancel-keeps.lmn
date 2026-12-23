@@ -8,7 +8,7 @@ fn main(root: Root) {
         i = i + 1
     }
     out.print("{xs.take(3)} {xs.len()}")
-    let b = group g until clock.after(5) {
+    let b = group g until clock.after(5ms) {
         let mut ys = xs
         let mut done = false
         defer { out.print("deferred {done} {ys.take(3)} {ys.len()}") }
@@ -17,7 +17,7 @@ fn main(root: Root) {
         g.go(|| ys.len())
     }
     out.print("{b} {xs.take(3)} {xs.len()}")
-    let r = group g until clock.after(5) {
+    let r = group g until clock.after(5ms) {
         g.go(|| {
             let mut ys = xs
             ys = ys.sort()

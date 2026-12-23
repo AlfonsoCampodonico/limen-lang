@@ -34,7 +34,7 @@ fn top(text: Str, most: Int = 2) -> Result[List[Word], Str] {
 // whether a query that would take minutes stops at its deadline
 @export
 fn slow(clock: Clock) -> Bool {
-    let r = group g until clock.after(50) {
+    let r = group g until clock.after(50ms) {
         g.go(|| match sql.memory() {
             Ok(db) => db.query(sql"WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 1000000000) SELECT count(*) FROM c").is_ok(),
             Err(_) => false,

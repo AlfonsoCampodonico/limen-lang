@@ -25,6 +25,7 @@
 use ast
 use caps
 use cgen
+use clocks
 use consts
 use coverage
 use derive
@@ -3228,7 +3229,7 @@ fn test_project(cx: Ctx, root: Root, o: TestOpts) -> Int {
         },
     }
     let (out, err, clock) = (cx.out, cx.err, root.clock)
-    let start = clock.now_ms()
+    let start = clocks.now_ms(clock)
     let mut seen: Map[Str, Bool] = map()
     let mut git = cx.git
     git.write_lock = true
@@ -3295,7 +3296,7 @@ fn test_project(cx: Ctx, root: Root, o: TestOpts) -> Int {
             return code
         }
     }
-    let total = clock.now_ms() - start
+    let total = clocks.now_ms(clock) - start
     let failed = tests.count(|t| t.1.1.is_err()) + benches.count(|t| t.1.1.is_err()) + fuzzed.count(|t| t.1.result.is_err()) + broken.len()
     let passed = tests.len() + benches.len() + fuzzed.len() + broken.len() - failed
     let secs = |ms: Int| "{ms.to_float() / 1000.0}"
@@ -3368,7 +3369,7 @@ fn test_cmd(cx: Ctx, root: Root, file: Str, o: TestOpts) -> Int {
     if o.coverage && o.bench.is_some() {
         return die_usage(cx.err, "--coverage builds the tests to count lines: leave out --bench")
     }
-    let start = root.clock.now_ms()
+    let start = clocks.now_ms(root.clock)
     let dir = scratch(cx, root.env, root.rand, "limen-native-")
     let m = Mode { target: Some(dir + "/program"), on: None, dev: o.bench.is_none() && o.fuzz.is_none(), quick: false, emit_c: false, tests: true, profile: false, coverage: o.coverage, for_run: false, for_test: true, bench: o.bench.is_some(), fuzz: o.fuzz.is_some(), pattern: o.pattern, json: o.json }
     let b = built(cx, root.exec, root.env, root.rand, file, m, "test")
@@ -3393,7 +3394,7 @@ fn run_tests(cx: Ctx, root: Root, o: TestOpts, file: Str, b: Built, start: Int) 
     let mut ran: Map[Str, Bool] = map()
     let (tests, benches, found) = run_listed(cx, root, o, file, b, mut ran)
     let fuzzed = found.map(|f| ("", f))
-    let total = clock.now_ms() - start
+    let total = clocks.now_ms(clock) - start
     let failed = tests.count(|t| t.1.is_err()) + benches.count(|t| t.1.is_err()) + found.count(|f| f.result.is_err())
     let passed = tests.len() + benches.len() + found.len() - failed
     let report = if o.coverage { Some(coverage.report(b.items, b.files, ran)) } else { None }
@@ -3648,7 +3649,7 @@ fn corpus_file(cx: Ctx, root: Root, file: Str, name: Str) -> Str {
 // `--seed` repeats it.
 fn fuzz_one(cx: Ctx, root: Root, o: TestOpts, file: Str, exe: Str, t: Listed, budget: Int, fixed: Int) -> Fuzzed {
     let clock = root.clock
-    let start = clock.now_ms()
+    let start = clocks.now_ms(clock)
     let home = fuzz_dir(file, t.name)
     let dir = fuzz_scratch(cx, root, saved_inputs(cx, home))
     let corpus = corpus_file(cx, root, file, t.name)
@@ -3680,8 +3681,8 @@ fn fuzz_one(cx: Ctx, root: Root, o: TestOpts, file: Str, exe: Str, t: Listed, bu
             // how it goes, every three seconds
             let mut said = start
             while running.get() > 0 {
-                clock.sleep(50)
-                let now = clock.now_ms()
+                clocks.sleep(clock, 50)
+                let now = clocks.now_ms(clock)
                 if now - said >= 3000 && !o.json {
                     said = now
                     let (inputs, kept) = shown(states())
@@ -3691,7 +3692,7 @@ fn fuzz_one(cx: Ctx, root: Root, o: TestOpts, file: Str, exe: Str, t: Listed, bu
             (0, "")
         })
     }
-    let ms = clock.now_ms() - start
+    let ms = clocks.now_ms(clock) - start
     let st = states()
     let (inputs, kept) = shown(st)
     remove_tree(cx.fs, cx.place.locate(dir))
@@ -3761,14 +3762,14 @@ fn run_listed(cx: Ctx, root: Root, o: TestOpts, file: Str, b: Built, mut ran: Ma
     let clock = root.clock
     let mut tests: List[(Str, Result[(), (Str, Str)], Int)] = []
     for t in b.listed.filter(|t| !t.bench) {
-        let t0 = clock.now_ms()
+        let t0 = clocks.now_ms(clock)
         let r = if t.fuzz {
             run_fuzz_test(cx, root, o, file, b.path, t, mut ran)
         } else {
             let (code, text) = run_binary(cx, root, b.path, ["{t.index}"], t.takes_fs, o, mut ran)
             if code == 0 { Ok(()) } else { Err(failure(text)) }
         }
-        tests.push((t.name, r, clock.now_ms() - t0))
+        tests.push((t.name, r, clocks.now_ms(clock) - t0))
     }
     let mut fuzzed: List[Fuzzed] = []
     match o.fuzz {

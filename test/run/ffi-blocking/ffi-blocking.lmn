@@ -20,18 +20,18 @@ fn main(root: Root) {
         }
         g.go(|| {
             let t0 = clock.now_ms()
-            clock.sleep(20)
-            if clock.now_ms() - t0 < 600 { 100 } else { 0 }
+            clock.sleep(20ms)
+            if clock.now_ms() - t0 < 600ms { 100 } else { 0 }
         })
     }
     let (n, end) = strtol(f, "42" + "x", 10)
-    out.print("{r.sum()} {clock.now_ms() - start < 3500} {strlen(f, "hel" + "lo")} {n} {end.addr != 0} {getenv(f, "LIMEN_NO_SUCH_VARIABLE")} {abs(f, -3)}")
-    let c = group g until clock.after(500) {
+    out.print("{r.sum()} {clock.now_ms() - start < 3500ms} {strlen(f, "hel" + "lo")} {n} {end.addr != 0} {getenv(f, "LIMEN_NO_SUCH_VARIABLE")} {abs(f, -3)}")
+    let c = group g until clock.after(500ms) {
         g.go(|| {
             usleep(f, 2000000)
             1
         })
         g.go(|| 2)
     }
-    out.print("{c} {clock.now_ms() - start < 6000}")
+    out.print("{c} {clock.now_ms() - start < 6s}")
 }

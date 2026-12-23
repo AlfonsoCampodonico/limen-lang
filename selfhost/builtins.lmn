@@ -235,6 +235,11 @@ pub fn methods(t: types.Ty, u: types.Ty) -> List[Method] {
     }
 }
 
+// `Int[ms]`, what the clock counts in.
+pub fn millis() -> types.Ty {
+    types.with_unit(TInt, [("ms", 1)])
+}
+
 fn cap_methods(c: Str, io: types.Ty) -> List[Method] {
     let res = |t: types.Ty| types.res(t, io)
     // `fs.revocable()`: the same authority, and a switch that withdraws it
@@ -243,10 +248,10 @@ fn cap_methods(c: Str, io: types.Ty) -> List[Method] {
         "Net" => [m("get", [TStr], res(TNamed("HttpResponse", []))), m("only", [TStr], TCap("Net")), m("connect", [TStr], res(TCap("Conn"))), m("connect_tls", [TStr], res(TCap("Conn"))), m("trusting", [TStr], res(TCap("Net"))), m("presenting", [TStr, TStr], res(TCap("Net"))), m("offering", [TList(TStr)], res(TCap("Net"))), m("udp", [TStr], res(TCap("UdpConn"))), revocable],
         "Listen" => [m("on", [TStr], res(TCap("Listener"))), m("on_tls", [TStr, TStr, TStr], res(TCap("Listener"))), m("offering", [TList(TStr)], res(TCap("Listen"))), m("udp", [TStr], res(TCap("UdpListener"))), revocable],
         "Listener" => [m("accept", [], res(TCap("Conn"))), m("port", [], TInt), m("close", [], TUnit)],
-        "Conn" => [m("read", [], res(TStr)), m("write", [TStr], res(TUnit)), m("read_within", [TCap("Clock"), TInt], res(TStr)), m("write_within", [TCap("Clock"), TInt, TStr], res(TUnit)), m("start_tls", [TStr], res(TUnit)), m("protocol", [], TStr), m("close", [], TUnit)],
-        "UdpConn" => [m("send", [TBytes], res(TUnit)), m("recv", [], res(TBytes)), m("recv_within", [TCap("Clock"), TInt], res(TBytes)), m("close", [], TUnit)],
+        "Conn" => [m("read", [], res(TStr)), m("write", [TStr], res(TUnit)), m("read_within", [TCap("Clock"), millis()], res(TStr)), m("write_within", [TCap("Clock"), millis(), TStr], res(TUnit)), m("start_tls", [TStr], res(TUnit)), m("protocol", [], TStr), m("close", [], TUnit)],
+        "UdpConn" => [m("send", [TBytes], res(TUnit)), m("recv", [], res(TBytes)), m("recv_within", [TCap("Clock"), millis()], res(TBytes)), m("close", [], TUnit)],
         // a datagram and its sender, whom it can be answered through
-        "UdpListener" => [m("recv", [], res(TNamed("#tuple2", [TBytes, TCap("UdpPeer")]))), m("recv_within", [TCap("Clock"), TInt], res(TNamed("#tuple2", [TBytes, TCap("UdpPeer")]))), m("port", [], TInt), m("close", [], TUnit)],
+        "UdpListener" => [m("recv", [], res(TNamed("#tuple2", [TBytes, TCap("UdpPeer")]))), m("recv_within", [TCap("Clock"), millis()], res(TNamed("#tuple2", [TBytes, TCap("UdpPeer")]))), m("port", [], TInt), m("close", [], TUnit)],
         "UdpPeer" => [m("send", [TBytes], res(TUnit)), m("address", [], TStr)],
         "Fs" => [
             m("read", [TStr], res(TStr)),
@@ -271,7 +276,7 @@ fn cap_methods(c: Str, io: types.Ty) -> List[Method] {
             revocable,
         ],
         "Stdout" | "Stderr" => [m("print", [TStr], TUnit), m("write", [TStr], TUnit)],
-        "Clock" => [m("now_ms", [], TInt), m("now_ns", [], TInt), m("sleep", [TInt], TUnit), m("zone_name", [], TStr), m("zone_data", [TStr], res(TBytes))],
+        "Clock" => [m("now_ms", [], millis()), m("now_ns", [], types.with_unit(TInt, [("ns", 1)])), m("sleep", [millis()], TUnit), m("zone_name", [], TStr), m("zone_data", [TStr], res(TBytes))],
         "Rand" => [m("int", [TInt, TInt], TInt), m("float", [], TFloat), m("bytes", [TInt], TBytes)],
         "Stdin" => [m("read_line", [], types.opt(TStr)), m("read_all", [], TStr), m("read", [TInt], TBytes), m("ready", [], TBool)],
         "Env" => [m("get", [TStr], types.opt(TStr)), revocable],
@@ -281,7 +286,7 @@ fn cap_methods(c: Str, io: types.Ty) -> List[Method] {
         "Signals" => [m("stop_requested", [], TChan(TUnit)), m("on", [TStr], TChan(TUnit))],
         "Ui" => [m("allows", [TStr], TBool)],
         // what a test makes go wrong on its virtual Fs, Net and Listen
-        "Faults" => [m("disk_space", [TInt], TUnit), m("fs", [TStr, TStr, TStr], TUnit), m("fs_at", [TInt, TStr], TUnit), m("fs_count", [], TInt), m("refuse", [TStr], TUnit), m("reset", [TStr], TUnit), m("silent", [TStr], TUnit), m("delay", [TStr, TInt], TUnit), m("pieces", [TInt], TUnit), m("clear", [], TUnit)],
+        "Faults" => [m("disk_space", [TInt], TUnit), m("fs", [TStr, TStr, TStr], TUnit), m("fs_at", [TInt, TStr], TUnit), m("fs_count", [], TInt), m("refuse", [TStr], TUnit), m("reset", [TStr], TUnit), m("silent", [TStr], TUnit), m("delay", [TStr, millis()], TUnit), m("pieces", [TInt], TUnit), m("clear", [], TUnit)],
         "Root" => [m("args", [], TList(TStr))],
         _ => [],
     }

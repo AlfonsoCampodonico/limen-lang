@@ -14,10 +14,10 @@ test "window: old restarts are forgotten" (clock: virtual Clock) {
     let r = group g {
         g.go(|| supervisor.run(clock, stop, |_| (), supervisor.OneForOne, [supervisor.child("a", supervisor.Always, |_| {
             runs.add(1)
-            clock.sleep(2000)
+            clock.sleep(2s)
             told()
         })]))
-        clock.sleep(100000)
+        clock.sleep(100s)
         stop.close()
     }
     assert(r[0].is_ok())
@@ -30,17 +30,17 @@ test "window: too many" (clock: virtual Clock) {
     let t = clock.now_ms()
     let r = supervisor.run(clock, stop, |_| (), supervisor.OneForOne, [supervisor.child("a", supervisor.Always, |_| {
         runs.add(1)
-        clock.sleep(1000)
+        clock.sleep(1s)
         told()
     }), supervisor.child("b", supervisor.Always, |s| idle(s))])
     assert_eq(r.map_error(|e| e.message()), Err("gave up after 3 restarts in 5000 ms: a failed: told"))
-    assert_eq((runs.get(), clock.now_ms() - t), (4, 4000))
+    assert_eq((runs.get(), clock.now_ms() - t), (4, 4s))
 }
 
 test "outer deadline cancels everything" (clock: virtual Clock) {
     let downs = atomic(0)
     let stop: Chan[()] = channel(0)
-    let r = group g until clock.after(500) {
+    let r = group g until clock.after(500ms) {
         g.go(|| supervisor.run(clock, stop, |_| (), supervisor.OneForOne, [supervisor.child("a", supervisor.Always, |s| {
             defer {
                 let _ = downs.add(1)
@@ -65,7 +65,7 @@ test "a panicking report stops the children, then goes on" (clock: virtual Clock
         downs.add(1)
         Ok(())
     }), supervisor.child("b", supervisor.Always, |_| {
-        clock.sleep(10)
+        clock.sleep(10ms)
         told()
     })]).is_ok())
     match r {
@@ -85,8 +85,8 @@ test "a child that only computes is cancelled" (clock: Clock) {
             let mut x = 1
             while x != 0 { x = (x * 3) | 1 }
             Ok(())
-        }, grace_ms: 20)]))
-        clock.sleep(20)
+        }, grace_ms: 20ms)]))
+        clock.sleep(20ms)
         stop.close()
     }
     assert(r[0].is_ok())
@@ -107,10 +107,10 @@ test "start that fails counts; stop during start" (clock: virtual Clock) {
     assert_eq(later.get(), 0)
     let q = group g {
         g.go(|| supervisor.run(clock, stop, |_| (), supervisor.OneForOne, [supervisor.child_after("db", supervisor.Always, || {
-            clock.sleep(1000000)
+            clock.sleep(1000s)
             Ok(1)
         }, |_, s| idle(s))]))
-        clock.sleep(10)
+        clock.sleep(10ms)
         stop.close()
     }
     assert(q[0].is_ok())
@@ -138,9 +138,9 @@ test "events, with where a panic was" (clock: virtual Clock) {
         supervisor.child("a", supervisor.Always, |s| idle(s)),
         supervisor.nested("n", clock, supervisor.OneForOne, [
             supervisor.child("b", supervisor.Always, |_| {
-                clock.sleep(1)
+                clock.sleep(1ms)
                 let xs = [1]
-                panic("got {xs[clock.now_ms() % 1 + 1]}")
+                panic("got {xs[clock.now_ms().value() % 1 + 1]}")
             }),
         ], max_restarts: 1),
     ], max_restarts: 0)

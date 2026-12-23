@@ -34,14 +34,14 @@ fn main(root: Root) -> Result[(), IoError] {
     // one slow statement per connection: one waiting for the connection
     // when cancelled would still run once it got it
     let other = sql.memory()?
-    let slow = group g until clock.after(50) {
+    let slow = group g until clock.after(50ms) {
         g.go(|| shared.query(sql"WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 1000000000) SELECT COUNT(*) AS n FROM c").is_ok())
         g.go(|| other.exec(sql"WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 1000000000) SELECT COUNT(*) FROM c").is_ok())
     }
     let after = shared.query(sql"SELECT COUNT(*) AS c FROM t")?
     let one = other.query(sql"SELECT 1 AS one")?
     // a billion rows would take minutes: the cancelled queries stopped
-    out.print("{slow} {after[0].int("c") ?? 0} {one[0].int("one") ?? 0} {clock.now_ms() - start < 30000}")
+    out.print("{slow} {after[0].int("c") ?? 0} {one[0].int("one") ?? 0} {clock.now_ms() - start < 30s}")
     other.close()?
     shared.close()
 }

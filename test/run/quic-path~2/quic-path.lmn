@@ -159,7 +159,7 @@ fn overtaken(root: Root) -> Result[Str, IoError] {
             let _ = group h until enough.recv() {
                 // the client looks after what was lost while a task waits
                 h.go(|| c.accept().is_ok())
-                let _ = group k until clock.after(5000) {
+                let _ = group k until clock.after(5s) {
                     while n < 50 {
                         let _ = ended.recv()
                         n = n + 1

@@ -312,6 +312,7 @@
       ],
       "codes": [
         "E0201",
+        "E0201",
         "E0201"
       ]
     },
@@ -328,7 +329,8 @@
       ],
       "stdout_has": [
         "wait(5000ms)",
-        "wait(long.to(ms))"
+        "wait(long.to(ms))",
+        "sleep(5ms)"
       ]
     }
   ]

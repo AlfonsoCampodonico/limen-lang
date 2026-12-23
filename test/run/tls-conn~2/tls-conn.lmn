@@ -93,7 +93,7 @@ fn main(root: Root) -> Result[(), IoError] {
         g.go(|| {
             match net.connect_tls("127.0.0.1:{port}") {
                 Ok(c) => {
-                    let waited = group w until root.clock.after(50) {
+                    let waited = group w until root.clock.after(50ms) {
                         w.go(|| "{c.read()}")
                     }
                     c.close()

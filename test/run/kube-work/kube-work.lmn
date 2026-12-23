@@ -17,16 +17,16 @@ fn burst(clock: Clock) -> List[Str] {
             kube.Retry
         } else if key == "b" && !calls.get().contains("b again") {
             let _ = calls.update(|c| c + ["b again"])
-            kube.RequeueAfter(30)
+            kube.RequeueAfter(30ms)
         } else {
             kube.Synced
         }
-    }, 10, 40)
+    }, 10ms, 40ms)
     let got = calls.get().filter(|c| c != "b again")
     [
         "a: {got.filter(|c| c.starts_with("a")).join(" ")}",
         "b: {got.filter(|c| c.starts_with("b")).join(" ")}",
-        "at least 70 ms: {clock.now_ms() - t0 >= 70}",
+        "at least 70 ms: {clock.now_ms() - t0 >= 70ms}",
     ]
 }
 
@@ -51,7 +51,7 @@ fn again(clock: Clock) -> List[Str] {
         } else {
             keys.close()
         }
-        clock.sleep(10)
+        clock.sleep(10ms)
         let _ = busy.add(-1)
         kube.Synced
     })
@@ -68,7 +68,7 @@ fn stopped(clock: Clock) -> List[Str] {
     kube.work(clock, keys, stop, 1, |key, _| {
         stop.close()
         keys.send("e")
-        clock.sleep(20)
+        clock.sleep(20ms)
         let _ = calls.update(|c| c + ["{key} finished"])
         kube.Retry
     })

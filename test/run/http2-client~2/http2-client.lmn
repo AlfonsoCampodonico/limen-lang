@@ -374,7 +374,7 @@ fn exercise(c: http2.Client, out: Shared[List[Str]], clock: Clock) -> Result[Str
     lines.push("ping: {show(c.get("/ping"))}")
     lines.push("reset: {show(c.get("/reset"))}")
     lines.push("missing: {show(c.get("/nothing"))}")
-    lines.push("slow: {show(c.request_within(clock, 100, "GET", "/slow", [], bytes([])))}")
+    lines.push("slow: {show(c.request_within(clock, 100ms, "GET", "/slow", [], bytes([])))}")
     lines.push("after: {show(c.get("/stats"))}")
     lines.push("refused: {show(c.get("/hello", [http.Header { name: "Connection", value: "close" }]))}")
     let rs = group g {

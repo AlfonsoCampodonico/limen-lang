@@ -90,10 +90,10 @@ fn well_formed(reply: Str) -> Bool {
 // Send one input on a fresh connection and read everything the server sends back.
 fn exchange(net: Net, clock: Clock, addr: Str, input: Str) -> Result[Str, IoError] {
     let c = net.connect(addr)?
-    let _ = c.write_within(clock, 1000, input)
+    let _ = c.write_within(clock, 1s, input)
     let mut got = ""
     while true {
-        match c.read_within(clock, 2000) {
+        match c.read_within(clock, 2s) {
             Ok("") => {
                 c.close()
                 return Ok(got)
@@ -134,7 +134,7 @@ fn main(root: Root) -> Result[(), IoError] {
     let l = root.listen.on("127.0.0.1:0")?
     let addr = "127.0.0.1:{l.port()}"
     let net = root.net.only("127.0.0.1")
-    let s = { http.server(clock) with head_ms: 50, body_ms: 50, write_ms: 500, idle_ms: 50, conn_ms: 1500 }
+    let s = { http.server(clock) with head_ms: 50ms, body_ms: 50ms, write_ms: 500ms, idle_ms: 50ms, conn_ms: 1500ms }
     let clients = 16
     let found = group g {
         g.go(|| {

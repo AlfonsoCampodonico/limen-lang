@@ -71,10 +71,10 @@ fn decompression_failed() -> Int { 512 }
 // The largest header block read, in bytes.
 fn max_block() -> Int { 65536 }
 
-// The header that tells a client HTTP/3 is spoken on this UDP port, for
-// `max_age` seconds: for the responses of the HTTP/1.1 or HTTP/2 server
-// beside it.
-pub fn alt_svc(port: Int, max_age: Int = 86400) -> http.Header {
+// The header that tells a client HTTP/3 is spoken on this UDP port, which
+// it may remember for `max_age`: for the responses of the HTTP/1.1 or
+// HTTP/2 server beside it.
+pub fn alt_svc(port: Int, max_age: Int[s] = 1d) -> http.Header {
     http.Header { name: "alt-svc", value: "h3=\":{port}\"; ma={max_age}" }
 }
 
@@ -475,7 +475,7 @@ pub fn connect(net: Net, clock: Clock, rand: Rand, address: Str) -> Result[Clien
             // nothing in hand
             limen_hold(1)
             defer limen_hold(-1)
-            while let Ok(s) = conn.accept_within(0) {
+            while let Ok(s) = conn.accept_within(0ms) {
                 let _ = streams.update(|xs| xs + [(s, -1)])
             }
             for (s, _) in streams.get() {
@@ -494,7 +494,7 @@ fn tend_stream(conn: quic.Connection, s: quic.Stream, streams: Shared[List[(quic
     }
     while true {
         let mut k = streams.get().find(|x| x.0.id == s.id).map(|x| x.1) ?? -2
-        match s.within(0).read() {
+        match s.within(0ms).read() {
             Ok(Some(b)) => {
                 let mut rest = b
                 if k == -1 {
@@ -548,22 +548,22 @@ pub fn close(self: Client) {
 // are about the connection are refused, an error status is a response like
 // any other, and `Err` is for a request that got none.
 pub fn request(self: Client, method: Str, path: Str, headers: List[http.Header], body: Bytes) -> Result[http2.Response, IoError] {
-    self.exchange(method, path, headers, body, 0)
+    self.exchange(method, path, headers, body, 0ms)
 }
 
 // A GET of `path`, with no body.
 pub fn get(self: Client, path: Str, headers: List[http.Header] = []) -> Result[http2.Response, IoError] {
-    self.exchange("GET", path, headers, bytes([]), 0)
+    self.exchange("GET", path, headers, bytes([]), 0ms)
 }
 
-// `request`, giving up after `ms` milliseconds: the stream is then given up
+// `request`, giving up after `ms`: the stream is then given up
 // and the result is `Err(Failed("http3: timed out after MS ms"))`. The
 // connection stays usable.
-pub fn request_within(self: Client, ms: Int, method: Str, path: Str, headers: List[http.Header], body: Bytes) -> Result[http2.Response, IoError] {
-    self.exchange(method, path, headers, body, ms.max(1))
+pub fn request_within(self: Client, ms: Int[ms], method: Str, path: Str, headers: List[http.Header], body: Bytes) -> Result[http2.Response, IoError] {
+    self.exchange(method, path, headers, body, ms.max(1ms))
 }
 
-fn exchange(self: Client, method: Str, path: Str, headers: List[http.Header], body: Bytes, ms: Int) -> Result[http2.Response, IoError] {
+fn exchange(self: Client, method: Str, path: Str, headers: List[http.Header], body: Bytes, ms: Int[ms]) -> Result[http2.Response, IoError] {
     let x = self.start(method, path, headers, ms, body.is_empty())?
     defer x.end()
     if body.len() <= 65536 {
@@ -619,21 +619,21 @@ pub struct Exchange {
     stream: quic.Stream,
     method: Str,
     // the time limit given to `open_within`, for its message; 0 for none
-    ms: Int,
+    ms: Int[ms],
 }
 
 // Start a request with `headers` and a body to be sent with `send`.
 pub fn open(self: Client, method: Str, path: Str, headers: List[http.Header]) -> Result[Exchange, IoError] {
-    self.start(method, path, headers, 0, false)
+    self.start(method, path, headers, 0ms, false)
 }
 
-// `open`, with every wait of the exchange ending `ms` milliseconds from now:
+// `open`, with every wait of the exchange ending `ms` from now:
 // a wait still going then is `Err(Failed("http3: timed out after MS ms"))`.
-pub fn open_within(self: Client, ms: Int, method: Str, path: Str, headers: List[http.Header]) -> Result[Exchange, IoError] {
-    self.start(method, path, headers, ms.max(1), false)
+pub fn open_within(self: Client, ms: Int[ms], method: Str, path: Str, headers: List[http.Header]) -> Result[Exchange, IoError] {
+    self.start(method, path, headers, ms.max(1ms), false)
 }
 
-fn start(self: Client, method: Str, path: Str, headers: List[http.Header], ms: Int, last: Bool) -> Result[Exchange, IoError] {
+fn start(self: Client, method: Str, path: Str, headers: List[http.Header], ms: Int[ms], last: Bool) -> Result[Exchange, IoError] {
     if !field_value(method) || method.is_empty() || !field_value(path) || path.is_empty() {
         return Err(Failed("http3: a request needs a method and a path, on one line each"))
     }
@@ -641,7 +641,7 @@ fn start(self: Client, method: Str, path: Str, headers: List[http.Header], ms: I
     if (self.tend)() >= 0 {
         return Err(Failed("http3: the server is going away: no new requests"))
     }
-    let s = match if ms > 0 { self.conn.open_within(ms) } else { self.conn.open() } {
+    let s = match if ms > 0ms { self.conn.open_within(ms) } else { self.conn.open() } {
         Ok(s) => s,
         Err(e) => { return Err(timed(e, ms)) },
     }
@@ -662,7 +662,7 @@ fn start(self: Client, method: Str, path: Str, headers: List[http.Header], ms: I
 }
 
 // The error of a wait that ran out of time, with the limit it was given.
-fn timed(e: IoError, ms: Int) -> IoError {
+fn timed(e: IoError, ms: Int[ms]) -> IoError {
     match e {
         Failed(m) if m == "quic: timed out" => Failed("http3: timed out after {ms} ms"),
         other => other,
@@ -750,16 +750,16 @@ pub fn close(self: Endpoint) {
 pub struct Server {
     // one wait, of a handler, for more of a request's body or for the
     // client to take more of the response
-    pub wait_ms: Int,
+    pub wait_ms: Int[ms],
     // connections at once, and requests handled at once on each
     pub max_conns: Int,
     pub max_streams: Int,
     // the body read before a handler of whole requests is called
-    pub max_body: Int,
+    pub max_body: Int[B],
     // write `http.panic_line` to stderr when a handler panics
     pub log_panics: Bool,
     // `serve_until`, from being told to stop to the last connection cut off
-    pub stop_ms: Int,
+    pub stop_ms: Int[ms],
     ..
 }
 
@@ -767,7 +767,7 @@ pub struct Server {
 // once on each, bodies of 64 MB, handler panics written to stderr, and 25 s
 // to stop.
 pub fn server() -> Server {
-    Server { wait_ms: 30000, max_conns: 10000, max_streams: 128, max_body: 67108864, log_panics: true, stop_ms: 25000 }
+    Server { wait_ms: 30s, max_conns: 10000, max_streams: 128, max_body: 64MiB, log_panics: true, stop_ms: 25s }
 }
 
 // Answer requests until the listener is closed or fails, each in its own
@@ -847,7 +847,7 @@ fn run_conn(self: Server, c: quic.Connection, told: Chan[()], handler: fn(Call) 
             refuse.set(id)
             let _ = ctl.write(frame(7, quic.varint(id)))
             if running.get() == 0 {
-                let _ = ctl.within(1000).flush()
+                let _ = ctl.within(1s).flush()
                 c.close(no_error())
             }
         })
@@ -962,7 +962,7 @@ fn run_call(self: Server, c: quic.Connection, s: quic.Stream, handler: fn(Call) 
 }
 
 fn timed(self: Server, s: quic.Stream) -> quic.Stream {
-    if self.wait_ms > 0 { s.within(self.wait_ms) } else { s }
+    if self.wait_ms > 0ms { s.within(self.wait_ms) } else { s }
 }
 
 // The request a head's fields are, and its content-length (-1 without one),
@@ -1071,13 +1071,13 @@ fn waited(e: IoError, what: Str) -> IoError {
 // The rest of the request's body, whole: an `Err` when it is larger than
 // the server's `max_body`.
 pub fn body(self: Call) -> Result[Bytes, IoError] {
-    if self.length > self.server.max_body {
+    if self.length > self.server.max_body.value() {
         return Err(Failed(too_large()))
     }
     let mut out = bytes([])
     while let Some(b) = self.read()? {
         out.push_all(b)
-        if out.len() > self.server.max_body {
+        if out.len() > self.server.max_body.value() {
             return Err(Failed(too_large()))
         }
     }

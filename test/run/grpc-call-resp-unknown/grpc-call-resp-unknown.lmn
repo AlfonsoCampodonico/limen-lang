@@ -9,7 +9,7 @@ struct Bare {
 }
 
 fn f(c: grpc.Client, clock: Clock) -> Result[Int, grpc.Status] {
-    let r = c.call_within(clock, 5, "/a.B/C", Ping { id: 1 })?
+    let r = c.call_within(clock, 5ms, "/a.B/C", Ping { id: 1 })?
     Ok(1)
 }
 

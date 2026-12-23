@@ -4,7 +4,7 @@ fn main(root: Root) -> Result[(), IoError] {
     let l = root.listen.on("127.0.0.1:0")?
     let port = l.port()
     // a read and a sleep that holds a connection, both cancelled
-    let a = group g until clock.after(150) {
+    let a = group g until clock.after(150ms) {
         g.go(|| match l.accept() {
             Ok(c) => match c.read() {
                 Ok(s) => s.len(),
@@ -14,7 +14,7 @@ fn main(root: Root) -> Result[(), IoError] {
         })
         g.go(|| match net.connect("127.0.0.1:{port}") {
             Ok(c) => {
-                clock.sleep(10000)
+                clock.sleep(10s)
                 c.close()
                 0
             },
@@ -22,7 +22,7 @@ fn main(root: Root) -> Result[(), IoError] {
         })
     }
     // an accept with nobody connecting, cancelled
-    let b = group g until clock.after(50) {
+    let b = group g until clock.after(50ms) {
         g.go(|| match l.accept() {
             Ok(_) => 1,
             Err(_) => 2,

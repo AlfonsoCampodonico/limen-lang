@@ -200,7 +200,7 @@ fn main(root: Root) -> Result[(), IoError] {
                     out.print("PANIC reading the zone {name} as {show(z)}: {msg}")
                 },
                 Ok(Ok(zone)) => {
-                    let t = rand.int(-5000000000000, 5000000000000)
+                    let t = rand.int(-5000000000000, 5000000000000).with_unit(ms)
                     match catch(|| (time.offset_in(t, zone), time.abbr_in(t, zone), time.is_dst_in(t, zone), time.local_in(time.parts(t), zone), time.next_change_in(t, zone), time.format_in(t, zone, "%Y-%m-%dT%H:%M:%S%z %Z"))) {
                         Err(msg) => {
                             bad = bad + 1
@@ -214,7 +214,7 @@ fn main(root: Root) -> Result[(), IoError] {
         }
         let took = clock.now_ms() - started
         // generous: a CI machine is slower, and a hang takes far longer
-        if took > 15000 {
+        if took > 15s {
             bad = bad + 1
             out.print("SLOW {show(c)}: {took} ms")
         }

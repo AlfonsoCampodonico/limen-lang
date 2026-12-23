@@ -13,7 +13,7 @@ enum IoError \{ Denied(Str), Failed(Str) }
 struct ProcessOutput \{ pub code: Int, pub stdout: Str, pub stderr: Str }
 struct HttpResponse \{ pub status: Int, pub headers: Map[Str, Str], pub body: Str }
 struct Handle \{ pub addr: Int }
-struct FileInfo \{ pub size: Int, pub modified_ms: Int, pub is_file: Bool, pub is_dir: Bool, .. }
+struct FileInfo \{ pub size: Int, pub modified_ms: Int[ms], pub is_file: Bool, pub is_dir: Bool, .. }
 interface Iter[T] \{
     fn next(mut self) -> Option[T]
 }

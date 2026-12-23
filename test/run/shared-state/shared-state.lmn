@@ -7,7 +7,7 @@ fn spin(n: Int) -> Int {
 }
 
 fn later(clock: Clock, n: Int) -> Int {
-    clock.sleep(1)
+    clock.sleep(1ms)
     n + 1
 }
 
@@ -63,7 +63,7 @@ fn main(root: Root) {
     let w = catch(|| total.update(|n| later(clock, n)))
     out.print("{w} {total.get()}")
     let c = shared(1)
-    let d = group g until clock.after(30) {
+    let d = group g until clock.after(30ms) {
         g.go(|| c.update(|n| spin(n)))
         g.go(|| c.update(|n| n + 10))
     }

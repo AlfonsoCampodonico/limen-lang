@@ -14,7 +14,7 @@ test "one name" for w in ["a", "bb"] {
 test "with a dir" (fs: Fs, clock: Clock) for (name, (body, _)) in [("a.txt", ("x", 1)), ("b.txt", ("y", 2))] {
     assert_eq(fs.list(""), Ok([]))
     assert(fs.write(name, body).is_ok())
-    assert(clock.now_ms() > 0)
+    assert(clock.now_ms() > 0ms)
 }
 
 bench "sum" {

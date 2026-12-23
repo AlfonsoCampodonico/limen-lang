@@ -15,11 +15,11 @@ fn main(root: Root) {
     h.observe(0.25)
     h.observe(2.0)
     reg.counter_fn("cpu_seconds_total", "", || 0.5)
-    out.print(hex.encode(otlp.encode_metrics(reg, res, 1767225600000000000, 1767225660000000000)))
+    out.print(hex.encode(otlp.encode_metrics(reg, res, 1767225600000000000ns, 1767225660000000000ns)))
     // log records: severity, body, typed attributes, the span's ids apart
-    let rec = log.to_stdout(out).field("trace_id", "0af7651916cd43dd8448eb211c80319c").field("span_id", "b7ad6b7169203331").int("n", 7).float("f", 0.5).bool("ok", true).field("s", "x").record(Some(1767225600123), log.Warn, "slow")
+    let rec = log.to_stdout(out).field("trace_id", "0af7651916cd43dd8448eb211c80319c").field("span_id", "b7ad6b7169203331").int("n", 7).float("f", 0.5).bool("ok", true).field("s", "x").record(Some(1767225600123ms), log.Warn, "slow")
     let plain = log.to_stdout(out).field("trace_id", "not an id").record(None, log.Debug, "no time")
-    out.print(hex.encode(otlp.encode_logs(res, [otlp.LogData { record: rec, observed_ns: 1767225600200000000 }, otlp.LogData { record: plain, observed_ns: 5 }])))
+    out.print(hex.encode(otlp.encode_logs(res, [otlp.LogData { record: rec, observed_ns: 1767225600200000000ns }, otlp.LogData { record: plain, observed_ns: 5ns }])))
     out.print("{otlp.severity(log.Debug)} {otlp.severity(log.Error)} {otlp.grpc_path("traces")} {otlp.grpc_path("metrics")} {otlp.grpc_path("logs")}")
     // a buffer: what a Logger tees to it, in batches, and what a full one drops
     let sent: Shared[List[Str]] = shared([])

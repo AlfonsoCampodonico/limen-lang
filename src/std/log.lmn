@@ -74,7 +74,7 @@ enum Sink {
 // logged (epoch milliseconds, from the Logger's Clock if it has one), its
 // level, the message and the fields, in the order they were added.
 pub struct Record {
-    pub time: Option[Int],
+    pub time: Option[Int[ms]],
     pub level: Level,
     pub msg: Str,
     pub fields: List[Field],
@@ -176,7 +176,7 @@ pub fn line(self: Record, format: Format) -> Str {
 
 // The record a Logger would hand over for `msg` at `level`, with `time`
 // (epoch milliseconds) if given.
-pub fn record(self: Logger, time: Option[Int], level: Level, msg: Str) -> Record {
+pub fn record(self: Logger, time: Option[Int[ms]], level: Level, msg: Str) -> Record {
     let mut fields: List[Field] = []
     let mut next = 0
     for (i, (k, v)) in self.fields.with_index() {
@@ -322,7 +322,7 @@ pub fn enabled(self: Logger, level: Level) -> Bool {
 // The line the logger would write for `msg` at `level`, without its
 // newline, whether or not it writes that level: its format and its fields,
 // with `time` (epoch milliseconds) if given.
-pub fn render(self: Logger, time: Option[Int], level: Level, msg: Str) -> Str {
+pub fn render(self: Logger, time: Option[Int[ms]], level: Level, msg: Str) -> Str {
     build_line(self.format, time, level, msg, self.fields, self.bare)
 }
 
@@ -393,13 +393,13 @@ pub fn level_name(level: Level) -> Str {
 // the level, the message and the fields, in `format`. In text, a message's
 // line breaks and other control characters are escaped, so a line is always
 // one line, and a value with spaces, quotes or `=` in it is quoted.
-pub fn format_line(format: Format, time: Option[Int], level: Level, msg: Str, fields: List[(Str, Str)]) -> Str {
+pub fn format_line(format: Format, time: Option[Int[ms]], level: Level, msg: Str, fields: List[(Str, Str)]) -> Str {
     build_line(format, time, level, msg, fields, [])
 }
 
 // `format_line`, with the positions in `fields` of the values JSON writes
 // as they stand, in rising order.
-fn build_line(format: Format, time: Option[Int], level: Level, msg: Str, fields: List[(Str, Str)], bare: List[Int]) -> Str {
+fn build_line(format: Format, time: Option[Int[ms]], level: Level, msg: Str, fields: List[(Str, Str)], bare: List[Int]) -> Str {
     match format {
         Text => {
             let mut parts: List[Str] = []
@@ -436,7 +436,7 @@ fn build_line(format: Format, time: Option[Int], level: Level, msg: Str, fields:
 }
 
 // Epoch milliseconds in UTC as ISO 8601: `2026-11-14T20:01:02.003Z`.
-fn stamp(ms: Int) -> Str {
+fn stamp(ms: Int[ms]) -> Str {
     time.iso(ms)
 }
 

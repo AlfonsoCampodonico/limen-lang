@@ -19,7 +19,7 @@ fn main(root: Root) {
     }
     out.print("codes: {(0..<17).map(|n| grpc.code_of(n).name()).join(" ")}")
     out.print("numbers: {(0..<17).map(|n| grpc.code_of(n).number()).all(|n| n >= 0)} {grpc.code_of(16).number()} {grpc.code_of(-1)} {grpc.code_of(17)}")
-    for ms in [0, 1500, 99999999, 100000000, 6000000000000, 400000000000000, 9223372036854775807] {
+    for ms in [0ms, 1500ms, 99999999ms, 100000s, 100000000min, 400000000000s, 9223372036854775807ms] {
         out.print("timeout {ms}: {grpc.timeout(ms)}")
     }
     let s = grpc.fail(grpc.NotFound, "gone")

@@ -1,4 +1,4 @@
-fn twice(self: Clock) -> Int {
+fn twice(self: Clock) -> Int[ms] {
     self.now_ms() * 2
 }
 
