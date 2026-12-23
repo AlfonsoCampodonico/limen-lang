@@ -1,0 +1,25 @@
+// one of many tasks that waited overflows its stack: the guard is there,
+// whichever way it is made
+fn depth(n: Int, s: Str) -> Str {
+    if n == 0 { s } else {
+        let r = depth(n - 1, s + "")
+        "{r.len() + n % 3}"
+    }
+}
+
+fn main(root: Root) {
+    let c: Chan[Int] = channel(0)
+    let up = atomic(0)
+    let xs = group g {
+        for i in 0..<200 {
+            g.go(|| {
+                up.add(1)
+                depth(c.recv() ?? 0, "").len()
+            })
+        }
+        while up.get() < 200 { root.clock.sleep(1ms) }
+        for i in 0..<199 { c.send(1000) }
+        c.send(1000000)
+    }
+    root.stdout.print("{xs.sum()}")
+}
