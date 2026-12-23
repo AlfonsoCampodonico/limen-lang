@@ -301,6 +301,35 @@
         "x: Int @key(\"k-1\"),",
         "y: List[Int] @key(\"q\\\"t\"),"
       ]
+    },
+    {
+      "name": "units-fix",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "units-fix.lmn"
+      ],
+      "codes": [
+        "E0201",
+        "E0201"
+      ]
+    },
+    {
+      "name": "units-fix (fixed)",
+      "fix": "units-fix.lmn",
+      "codes_after": []
+    },
+    {
+      "name": "units-fix (text)",
+      "run": [
+        "cat",
+        "units-fix.lmn"
+      ],
+      "stdout_has": [
+        "wait(5000ms)",
+        "wait(long.to(ms))"
+      ]
     }
   ]
 }

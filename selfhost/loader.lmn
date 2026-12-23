@@ -1639,6 +1639,7 @@ fn conjuncts(c: ast.Expr) -> List[ast.Expr] {
 
 fn ty_names(t: ast.TyExpr) -> List[Str] {
     match t.desc {
+        TyName("#unit", _) => [],
         TyName(n, args) => [n] + args.flat_map(ty_names),
         TyFn(ps, r) => ([r] + ps).flat_map(ty_names),
         TyMut(t) => ty_names(t),
@@ -1669,9 +1670,9 @@ fn leaves(c: ast.Expr) -> List[ast.Expr] {
 
 fn operand(e: ast.Expr) -> List[ast.Expr] {
     match e.desc {
-        EInt(_) | EFloat(_) | EBool(_) | EStr(_) | EUnit => [],
+        EInt(_) | EFloat(_) | EMeasure(..) | EBool(_) | EStr(_) | EUnit => [],
         EUn(Neg, x) => match x.desc {
-            EInt(_) | EFloat(_) => [],
+            EInt(_) | EFloat(_) | EMeasure(..) => [],
             _ => [e],
         },
         _ => [e],

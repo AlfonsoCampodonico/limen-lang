@@ -503,6 +503,29 @@ cache = os.path.join(d, "cache")
 quiet, said = foreign(cache, dict(os.environ, LIMEN_CACHE=cache))
 ok("lsp-lint-dependency", quiet, "a dependency's file is not linted: %s" % said)
 
+# a unit of measure: found and renamed in types, literals and conversions
+units_path = os.path.join(d, "units.lmn")
+units_src = """// one core
+unit core
+
+fn main(root: Root) {
+    let a: Int[core] = 3core
+    root.stdout.print("{a.to(core)} {4.with_unit(core)}")
+}
+"""
+write(units_path, units_src)
+units_uri = "file://" + units_path
+st = Server()
+st.result("initialize", {})
+st.open(units_uri, units_src)
+at_core = {"textDocument": {"uri": units_uri}, "position": {"line": 1, "character": 6}}
+r = st.result("textDocument/hover", at_core)
+ok("lsp-unit-hover", "unit core" in str(r) and "one core" in str(r), r)
+r = st.result("textDocument/rename", dict(at_core, newName="cpu"))
+places = sorted((e["range"]["start"]["line"], e["range"]["start"]["character"]) for e in r["changes"][units_uri])
+ok("lsp-unit-rename", places == [(1, 5), (4, 15), (4, 24), (5, 29), (5, 49)], places)
+st.close()
+
 st = Server()
 st.result("initialize", {})
 r, _ = st.ask("shutdown", None)

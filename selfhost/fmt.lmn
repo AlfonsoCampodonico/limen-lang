@@ -307,6 +307,7 @@ fn ty(t: ast.TyExpr) -> Str {
         TyName("dyn", [i]) => "dyn " + ty(i),
         TyName(n, args) if ast.is_tuple_name(n) => "(" + args.map(ty).join(", ") + ")",
         TyName(n, []) => n,
+        TyName("#unit", _) => ast.unit_text(ast.unit_factors(t)),
         TyName(n, args) => n + "[" + args.map(ty).join(", ") + "]",
         // `fn(A)`, written without a result: the parser gives its `()` an empty span
         TyFn(ps, r) => {
@@ -604,7 +605,7 @@ fn expr_inner(mut self: F, ind: Int, e: ast.Expr) {
         None => (),
     }
     match e.desc {
-        EInt(_) | EFloat(_) => self.add(self.bare_slice(e.span)),
+        EInt(_) | EFloat(_) | EMeasure(..) => self.add(self.bare_slice(e.span)),
         EStr(_) => {
             let sp = self.bare_span(e.span)
             if self.is_multiline(sp) {
@@ -1354,6 +1355,11 @@ fn item(mut self: F, it: ast.Item) {
             self.add(pub_kw(a.public) + "type " + a.name + gens(a.generics) + " = " + ty(a.body) + where_text(a))
             self.trailing(alias_hi(a))
         },
+        IUnit(u) => {
+            self.new_line(0)
+            self.add(ast.unit_decl_text(u))
+            self.trailing(unit_hi(u))
+        },
         IIface(i) => {
             self.new_line(0)
             self.add(pub_kw(i.public) + "interface " + i.name + gens(i.generics) + " \{")
@@ -1621,6 +1627,7 @@ fn deprecated_of(it: ast.Item) -> Option[(Str, ast.Span)] {
         IEnum(e) => e.deprecated,
         IIface(i) => i.deprecated,
         IType(a) => a.deprecated,
+        IUnit(_) => None,
     }
 }
 
@@ -1632,6 +1639,7 @@ fn attr_spans(it: ast.Item) -> List[ast.Span] {
         IEnum(e) => e.plat,
         IIface(i) => i.plat,
         IType(a) => a.plat,
+        IUnit(_) => None,
     }
     match plat {
         Some((_, sps)) if !sps.is_empty() => (sps + own_attr_spans(it)).sort_by(|s| s.lo),
@@ -1739,6 +1747,7 @@ fn item_span(self: F, it: ast.Item) -> (Int, Int) {
         IEnum(e) => (e.span.lo, self.enum_close(e) + 1),
         IIface(i) => (i.span.lo, self.closing_brace(iface_last_hi(i)) + 1),
         IType(a) => (a.span.lo, alias_hi(a)),
+        IUnit(u) => (u.span.lo, unit_hi(u)),
     }
 }
 
@@ -1751,6 +1760,10 @@ fn where_text(a: ast.AliasDecl) -> Str {
 }
 
 // Where an alias or refined type's declaration ends.
+fn unit_hi(u: ast.UnitDecl) -> Int {
+    u.of.map(|o| o.span.hi) ?? u.span.hi
+}
+
 fn alias_hi(a: ast.AliasDecl) -> Int {
     match a.refine {
         Some(r) => r.span.hi,
@@ -1783,7 +1796,7 @@ fn block_key(it: ast.Item) -> Option[Str] {
 
 fn is_alias(it: ast.Item) -> Bool {
     match it {
-        IType(_) => true,
+        IType(_) | IUnit(_) => true,
         _ => false,
     }
 }

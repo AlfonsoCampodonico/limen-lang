@@ -21,6 +21,7 @@ use platforms
 use exhaust
 use regex
 use types
+use units
 use walk
 
 // ---------- expressions ----------
@@ -238,6 +239,23 @@ fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
     match env.form(st.rewrites, e) {
         EInt(_) => TInt,
         EFloat(_) => TFloat,
+        EMeasure(x, u) => {
+            let t = match x.desc {
+                EInt(_) => TInt,
+                EFloat(_) => TFloat,
+                // a conversion the checker wrote: the number, whatever its
+                // unit, in this one
+                _ => unmeasured(st, check_expr(mut st, cx, fx, x)),
+            }
+            if is_number_literal(x) {
+                as_written(mut st, x)
+                st.set_type(x, t)
+            }
+            match env.unit_of(cx, u) {
+                Some(us) if t != TErr => types.with_unit(t, us),
+                _ => TErr,
+            }
+        },
         EBool(_) => TBool,
         EUnit => TUnit,
         EStr(parts) => {
@@ -320,6 +338,7 @@ fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
                     op_call(mut st, cx, fx, e, "-", "neg", a, [], t)
                 },
                 TInt | TFloat | TFloat32 | TFixed(true, _) | TErr => t,
+                TUnits(TInt | TFloat | TFloat32 | TFixed(true, _), _) => t,
                 TSimd(TInt | TFloat | TFloat32 | TFixed(true, _), _) => t,
                 TVar(_) => {
                     st.unify_at(a.span, TInt, t)
@@ -490,6 +509,8 @@ fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
 // from it.
 pub fn expect(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: types.Ty) {
     match (env.form(st.rewrites, e), st.subst.repr(want)) {
+        // `5s` where an `Int[ms]` is expected is 5000 of them
+        (EMeasure(..), TUnits(b, ws)) | (EUn(Neg, _), TUnits(b, ws)) if measure_literal(st, e).is_some() => measured_literal(mut st, cx, e, want, b, ws),
         // a literal where a refined type is expected is one, if it is in range
         (EInt(v), TRefined(n, b)) => {
             expect(mut st, cx, fx, e, b)
@@ -711,11 +732,420 @@ fn expect_if(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: types
     }
 }
 
-// `0.5 * x` with x a Float32: the literal takes the right's type
-fn float_left(mut st: env.State, cx: env.Cx, fx: env.Fx, a: ast.Expr, b: ast.Expr, ta: types.Ty) -> types.Ty {
-    let tb = check_expr(mut st, cx, fx, b)
+// ---------- units of measure ----------
+
+fn is_number_literal(x: ast.Expr) -> Bool {
+    match x.desc {
+        EInt(_) | EFloat(_) => true,
+        _ => false,
+    }
+}
+
+// The literal `x` with its own value again: where another unit is expected,
+// it is rewritten to the value in that one, which is found anew each time
+// the expression is checked.
+fn as_written(mut st: env.State, x: ast.Expr) {
+    if st.rewrites.contains(x.id) {
+        st.rewrite(x, x.desc)
+    }
+}
+
+// The number and the unit of `5ms`, or of `-5ms`.
+fn measure_literal(st: env.State, e: ast.Expr) -> Option[(ast.Expr, ast.TyExpr)] {
+    match env.form(st.rewrites, e) {
+        EMeasure(x, u) if is_number_literal(x) => Some((x, u)),
+        EUn(Neg, y) => match env.form(st.rewrites, y) {
+            EMeasure(x, u) if is_number_literal(x) => Some((x, u)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+// `t` without its unit.
+fn unmeasured(st: env.State, t: types.Ty) -> types.Ty {
+    match st.subst.repr(unrefined(st, t)) {
+        TUnits(b, _) => b,
+        b => b,
+    }
+}
+
+fn units_of(st: env.State, t: types.Ty) -> List[(Str, Int)] {
+    match st.subst.repr(t) {
+        TUnits(_, us) => us,
+        _ => [],
+    }
+}
+
+fn is_measured(st: env.State, t: types.Ty) -> Bool {
+    !units_of(st, t).is_empty()
+}
+
+fn is_number(t: types.Ty) -> Bool {
+    match t {
+        TInt | TFloat | TFloat32 | TFixed(_, _) => true,
+        _ => false,
+    }
+}
+
+// The literal `e`, `5s` or `-5s`, where `want`, base `b` in the unit `ws`,
+// is expected: the same amount in that unit, when it is a whole number of
+// it.
+fn measured_literal(mut st: env.State, cx: env.Cx, e: ast.Expr, want: types.Ty, b: types.Ty, ws: List[(Str, Int)]) {
+    let (x, u) = match measure_literal(st, e) {
+        Some(m) => m,
+        None => {
+            return
+        },
+    }
+    as_written(mut st, x)
+    let negative = match env.form(st.rewrites, e) {
+        EUn(Neg, y) => {
+            st.set_type(y, want)
+            true
+        },
+        _ => false,
+    }
+    st.set_type(x, b)
+    st.set_type(e, want)
+    let us = match env.unit_of(cx, u) {
+        Some(us) => us,
+        None => {
+            return
+        },
+    }
+    let shown = source_of(cx, x.span) + ast.unit_text(us)
+    let whole = match (x.desc, b) {
+        (EInt(_), TInt | TFixed(_, _)) => Some(true),
+        (EFloat(_), TFloat | TFloat32) => Some(false),
+        _ => None,
+    }
+    if whole.is_none() || !units.related(cx.units, us, ws) {
+        let own = match x.desc {
+            EInt(_) => TInt,
+            _ => TFloat,
+        }
+        expect_type(mut st, cx, e, want, types.with_unit(own, us))
+        return
+    }
+    let too_large = diag.error("E0201", e.span, "`{shown}` does not fit in `{st.show(want)}`")
+    let (num, den) = match units.ratio(cx.units, us, ws) {
+        Some(r) => r,
+        None => {
+            st.report(too_large)
+            return
+        },
+    }
+    match x.desc {
+        EFloat(v) => if num != 1 || den != 1 {
+            st.rewrite(x, EFloat(v * num.to_float() / den.to_float()))
+        },
+        EInt(v) => {
+            if v % den != 0 {
+                let w = ast.unit_text(ws)
+                st.report(diag.error("E0201", e.span, "`{shown}` is not a whole number of `{w}`").note("`.to({w})` converts it and rounds toward zero"))
+                return
+            }
+            match units.mul(v / den, num) {
+                None => st.report(too_large),
+                Some(n) => {
+                    let n2 = if negative { -n } else { n }
+                    match b {
+                        TFixed(sg, bits) if !fixed_fits(sg, bits, n2) => st.report(diag.error("E0201", e.span, does_not_fit("{n2}", sg, bits))),
+                        _ => if n != v {
+                            st.rewrite(x, EInt(n))
+                        },
+                    }
+                },
+            }
+        },
+        _ => {},
+    }
+}
+
+// The literal without a unit `e`, or the same negated.
+fn plain_literal(st: env.State, e: ast.Expr) -> Bool {
+    let number = |x: ast.Expr| match env.form(st.rewrites, x) {
+        EInt(_) | EFloat(_) => true,
+        _ => false,
+    }
+    match env.form(st.rewrites, e) {
+        EUn(Neg, x) => number(x),
+        _ => number(e),
+    }
+}
+
+// What the units of `a op b` settle, before the rules for numbers without
+// one: nothing yet; `b`'s type, found while looking; the type both sides
+// have, already checked; or the type of the whole operation.
+enum Settled {
+    Open,
+    Right(types.Ty),
+    Both(types.Ty),
+    Done(types.Ty),
+}
+
+fn settle_units(mut st: env.State, cx: env.Cx, fx: env.Fx, op: ast.BinOp, a: ast.Expr, b: ast.Expr, ta: types.Ty) -> Settled {
+    let us = units_of(st, ta)
+    match op {
+        Mul | Div => {},
+        Shl | Shr => {
+            // the shift is a number, not one in the unit
+            if us.is_empty() {
+                return Open
+            }
+            check_expr(mut st, cx, fx, b)
+            bad_operands(mut st, cx, ast.merge(a.span, b.span), op, st.subst.repr(ta))
+            return Done(TErr)
+        },
+        _ => {
+            // `5s + timeout`: the literal takes the other side's unit; of
+            // two literals, the one in the larger unit
+            if measure_literal(st, a).is_none() {
+                return Open
+            }
+            match measure_literal(st, b) {
+                Some((_, u)) => {
+                    let vs = env.unit_of(cx, u) ?? []
+                    let exact = units.related(cx.units, us, vs) && match units.ratio(cx.units, us, vs) {
+                        Some((_, den)) => den == 1,
+                        None => false,
+                    }
+                    if !exact {
+                        return Open
+                    }
+                },
+                None => {},
+            }
+            let tb = check_expr(mut st, cx, fx, b)
+            if is_measured(st, tb) {
+                expect(mut st, cx, fx, a, tb)
+                return Both(tb)
+            }
+            expect_type(mut st, cx, b, ta, tb)
+            return Both(ta)
+        },
+    }
+    let base = unmeasured(st, ta)
+    if !is_number(base) {
+        return Open
+    }
+    if us.is_empty() {
+        // the expected type goes into these, so they are checked with it
+        match env.form(st.rewrites, b) {
+            EIf(..) | EMatch(..) | EBlock(..) | EClosure(..) | EList(_) => {
+                return Open
+            },
+            _ => {},
+        }
+        if plain_literal(st, b) {
+            return Open
+        }
+    }
+    let divides = match op {
+        Div => true,
+        _ => false,
+    }
+    let tb = match measure_literal(st, b) {
+        _ if plain_literal(st, b) => {
+            expect(mut st, cx, fx, b, base)
+            base
+        },
+        Some((_, u)) => {
+            let vs = env.unit_of(cx, u) ?? []
+            // `timeout / 1s` is a plain number whatever the timeout's unit
+            let want = if divides && !us.is_empty() && units.related(cx.units, us, vs) { ta } else { types.with_unit(base, vs) }
+            if plain_literal(st, a) {
+                check_expr(mut st, cx, fx, b)
+            } else {
+                expect(mut st, cx, fx, b, want)
+                want
+            }
+        },
+        None => unrefined(st, check_expr(mut st, cx, fx, b)),
+    }
+    let vs = units_of(st, tb)
+    if us.is_empty() && vs.is_empty() {
+        return Right(tb)
+    }
+    let other = unmeasured(st, tb)
+    match other {
+        TErr => {
+            return Done(TErr)
+        },
+        // the number without a unit it must be
+        _ if !is_number(other) => {
+            expect_type(mut st, cx, b, base, tb)
+            return Done(types.with_unit(base, us))
+        },
+        _ => {},
+    }
+    if other != base {
+        if plain_literal(st, a) {
+            expect(mut st, cx, fx, a, other)
+        } else {
+            expect_type(mut st, cx, b, types.with_unit(base, vs), tb)
+        }
+    }
+    let base = if plain_literal(st, a) { other } else { base }
+    if divides && measure_literal(st, a).is_some() && units.related(cx.units, us, vs) {
+        expect(mut st, cx, fx, a, tb)
+        return Done(base)
+    }
+    Done(types.with_unit(base, if divides { units.over(us, vs) } else { units.times(us, vs) }))
+}
+
+// `d.to(s)`, `n.with_unit(ms)` and `d.value()` on the number `recv` of type
+// `rt`, rewritten to the arithmetic; None when the call is none of these.
+// `unit`: the unit given.
+fn unit_method(mut st: env.State, cx: env.Cx, e: ast.Expr, recv: ast.Expr, rt: types.Ty, name: Str, nsp: ast.Span, unit: Option[ast.TyExpr], args: List[ast.Expr]) -> Option[types.Ty] {
+    let us = units_of(st, rt)
+    let base = unmeasured(st, rt)
+    if !is_number(base) {
+        return None
+    }
+    if name == "value" && !us.is_empty() && args.is_empty() {
+        st.rewrite(e, EMeasure(recv, ast.unit_type([], nsp)))
+        return Some(base)
+    }
+    if name != "to" && name != "with_unit" {
+        return None
+    }
+    let u = match unit {
+        Some(u) => u,
+        None => {
+            match args {
+                [a] => st.report(diag.error("E0164", a.span, "`{source_of(cx, a.span)}` is not a unit").note("`{name}` takes one, as in `{name}(ms)`; built in are {units.names().join(", ")}, and `unit mcpu` declares another")),
+                _ => st.report(diag.error("E0107", nsp, "`{name}` takes 1 argument, a unit, but {args.len()} {env.was_were(args.len())} supplied")),
+            }
+            return Some(TErr)
+        },
+    }
+    let ws = match env.unit_of(cx, u) {
+        Some(ws) => ws,
+        None => {
+            return Some(TErr)
+        },
+    }
+    let w = ast.unit_text(ws)
+    if name == "with_unit" {
+        if !us.is_empty() {
+            st.report(diag.error("E0201", nsp, "this value is an `{st.show(rt)}` already").note("`.to({w})` converts it; `.value().with_unit({w})` keeps the number and changes what it counts"))
+            return Some(types.with_unit(base, ws))
+        }
+        st.rewrite(e, EMeasure(recv, u))
+        return Some(types.with_unit(base, ws))
+    }
+    if us.is_empty() {
+        st.report(diag.error("E0201", nsp, "`{st.show(rt)}` has no unit to convert from").note("`.with_unit({w})` says that the number counts `{w}`"))
+        return Some(types.with_unit(base, ws))
+    }
+    if !units.related(cx.units, us, ws) {
+        st.report(diag.error("E0201", nsp, "cannot convert `{ast.unit_text(us)}` to `{w}`: they do not measure the same thing"))
+        return Some(types.with_unit(base, ws))
+    }
+    match units.ratio(cx.units, us, ws) {
+        None => st.report(diag.error("E0201", nsp, "cannot convert `{ast.unit_text(us)}` to `{w}`: how many one is of the other does not fit an Int")),
+        Some((num, den)) => {
+            let x = converted(mut st, recv, base, num, den, nsp)
+            st.rewrite(e, EMeasure(x, u))
+        },
+    }
+    Some(types.with_unit(base, ws))
+}
+
+// `recv * num / den` without units, of type `base`. The narrow integers go
+// through Int, which holds the numbers; the result wraps as they do.
+fn converted(mut st: env.State, recv: ast.Expr, base: types.Ty, num: Int, den: Int, sp: ast.Span) -> ast.Expr {
+    let made = |mut st: env.State, d: ast.ExprDesc, t: types.Ty| {
+        let n = st.node(d, sp)
+        st.set_type(n, t)
+        n
+    }
+    let plain = made(mut st, EMeasure(recv, ast.unit_type([], sp)), base)
+    if num == 1 && den == 1 {
+        return plain
+    }
+    let narrow = match base {
+        TFixed(_, bits) => bits < 64,
+        _ => false,
+    }
+    let (work, start) = if narrow { (TInt, made(mut st, EMethod(plain, "to_int", sp, []), TInt)) } else { (base, plain) }
+    let number = |mut st: env.State, n: Int| match work {
+        TFloat | TFloat32 => made(mut st, EFloat(n.to_float()), work),
+        _ => made(mut st, EInt(n), work),
+    }
+    let mut out = start
+    if num != 1 {
+        let n = number(mut st, num)
+        out = made(mut st, EBin(Mul, out, n), work)
+    }
+    if den != 1 {
+        let n = number(mut st, den)
+        out = made(mut st, EBin(Div, out, n), work)
+    }
+    match base {
+        TFixed(sg, bits) if narrow => made(mut st, EMethod(out, "to_" + types.fixed_name(sg, bits).to_lower(), sp, []), base),
+        _ => out,
+    }
+}
+
+// E0201 for `e` of type `got` where `want` is expected and a unit is
+// missing, too much or another one, with the change that makes it right
+// where there is one; false when no unit is in it.
+fn unit_mismatch(mut st: env.State, cx: env.Cx, e: ast.Expr, want: types.Ty, got: types.Ty) -> Bool {
+    let ws = units_of(st, want)
+    let us = units_of(st, got)
+    if ws == us || !is_number(unmeasured(st, want)) || !is_number(unmeasured(st, got)) {
+        return false
+    }
+    let w = ast.unit_text(ws)
+    let mut d = diag.error("E0201", e.span, "expected `{st.show(want)}`, found `{st.show(got)}`")
+    let text = source_of(cx, e.span)
+    let same = unmeasured(st, want) == unmeasured(st, got)
+    let closed = match env.form(st.rewrites, e) {
+        EVar(_) | EField(..) | ECall(..) | EMethod(..) | EIndex(..) | EMeasure(..) => text,
+        _ => "({text})",
+    }
+    if ws.is_empty() {
+        st.report(d.note("`.value()` gives the number without its unit"))
+    } else if us.is_empty() {
+        let suffix = match ws {
+            // a unit of another module has no literals here
+            [(n, 1)] if !n.contains(".") => Some(n),
+            _ => None,
+        }
+        match suffix {
+            Some(n) if plain_literal(st, e) => st.report(d.fix("write `{text}{n}`", e.span, text + n)),
+            _ => st.report(d.note("`.with_unit({w})` says that the number counts `{w}`")),
+        }
+    } else if !units.related(cx.units, us, ws) {
+        st.report(d.note("`{ast.unit_text(us)}` and `{w}` do not measure the same thing"))
+    } else {
+        // no fix by itself where converting loses something
+        match units.ratio(cx.units, us, ws) {
+            Some((_, 1)) if same => st.report(d.fix("convert it with `.to({w})`", e.span, "{closed}.to({w})")),
+            _ if same => st.report(d.note("`.to({w})` converts it, and rounds an integer toward zero")),
+            _ => {
+                for n in st.int_conversion(unmeasured(st, want), unmeasured(st, got)) {
+                    d = d.note(n)
+                }
+                st.report(d.note("`.to({w})` converts the unit"))
+            },
+        }
+    }
+    true
+}
+
+// `0.5 * x` with x a Float32: the literal takes the right's type. `seen`:
+// the right's type, when it was checked already
+fn float_left(mut st: env.State, cx: env.Cx, fx: env.Fx, a: ast.Expr, b: ast.Expr, ta: types.Ty, seen: Option[types.Ty]) -> types.Ty {
+    let tb = match seen {
+        Some(t) => t,
+        None => check_expr(mut st, cx, fx, b),
+    }
     match st.subst.repr(tb) {
-        TFloat32 => {
+        TFloat32 | TUnits(..) => {
             expect(mut st, cx, fx, a, tb)
             tb
         },
@@ -1140,18 +1570,24 @@ fn expect_plain(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: ty
         },
         _ => {
             let t = check_expr(mut st, cx, fx, e)
-            match (st.subst.repr(want), st.subst.repr(t)) {
-                // a value of the base becomes a refined one only through its check
-                (TRefined(n, b), got) if base_of(mut st, b, got) => {
-                    let s = st.show(want)
-                    st.report(diag.error("E0201", e.span, "expected `{s}`, found `{st.show(t)}`").note("check it with `{s}.from(v)`, which gives a `Result[{s}, Str]`"))
-                },
-                // a refined value goes where its base is expected: a `Port` is an `Int`
-                _ => {
-                    let w = widened(st, t, want)
-                    st.unify_at(e.span, want, w)
-                },
-            }
+            expect_type(mut st, cx, e, want, t)
+        },
+    }
+}
+
+// `e`, checked and of type `t`, where `want` is expected.
+fn expect_type(mut st: env.State, cx: env.Cx, e: ast.Expr, want: types.Ty, t: types.Ty) {
+    match (st.subst.repr(want), st.subst.repr(t)) {
+        // a value of the base becomes a refined one only through its check
+        (TRefined(n, b), got) if base_of(mut st, b, got) => {
+            let s = st.show(want)
+            st.report(diag.error("E0201", e.span, "expected `{s}`, found `{st.show(t)}`").note("check it with `{s}.from(v)`, which gives a `Result[{s}, Str]`"))
+        },
+        (TUnits(..), _) | (_, TUnits(..)) if !st.subst.loose && unit_mismatch(mut st, cx, e, want, t) => {},
+        // a refined value goes where its base is expected: a `Port` is an `Int`
+        _ => {
+            let w = widened(st, t, want)
+            st.unify_at(e.span, want, w)
         },
     }
 }
@@ -2672,7 +3108,16 @@ fn check_spec(mut st: env.State, cx: env.Cx, fx: env.Fx, x: ast.Expr) {
             return
         },
     }
-    let t = check_expr(mut st, cx, fx, v)
+    let t0 = check_expr(mut st, cx, fx, v)
+    // a number prints without its unit
+    let (v, t) = if is_measured(st, t0) {
+        let n = st.node(EMeasure(v, ast.unit_type([], v.span)), v.span)
+        let b = unmeasured(st, t0)
+        st.set_type(n, b)
+        (n, b)
+    } else {
+        (v, t0)
+    }
     let rt = st.subst.repr(t)
     let cls = match rt {
         TInt | TFixed(_, _) => Whole,
@@ -2820,6 +3265,33 @@ fn check_method_value(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, re
         _ => None,
     }
     let rt = if own_refined.is_some() { rt } else { unrefined(st, rt) }
+    // the argument of `to` and `with_unit`, when it reads as a unit
+    let unit = match args {
+        [a] => match env.form(st.rewrites, a) {
+            EMeasure(x, u) if !is_number_literal(x) => Some(u),
+            _ => None,
+        },
+        _ => None,
+    }
+    let numeric = is_number(unmeasured(st, rt))
+    if numeric && own_refined.is_none() && builtin_method(mut st, cx, rt, name, nsp.file).is_none() {
+        match unit_method(mut st, cx, e, recv, rt, name, nsp, unit, args) {
+            Some(t) => {
+                return t
+            },
+            None => {},
+        }
+    }
+    // a program's own `to` takes what it is as an expression
+    match (args, unit) {
+        ([a], Some(_)) => match env.form(st.rewrites, a) {
+            EMeasure(x, _) => {
+                st.rewrite(a, x.desc)
+            },
+            _ => {},
+        },
+        _ => {},
+    }
     let mut name = name
     match rt {
         TNamed("Result", _) if name == "map_err" => {
@@ -2840,12 +3312,16 @@ fn check_method_value(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, re
     let written = [recv] + args.map(|a| unlabel(rw, a))
     match rt {
         TErr => {
-            check_args(mut st, cx, fx, args)
+            if unit.is_none() {
+                check_args(mut st, cx, fx, args)
+            }
             return TErr
         },
         TVar(_) => {
             st.report(diag.error("E0207", recv.span, "the type of this value is not known here; add a type annotation"))
-            check_args(mut st, cx, fx, args)
+            if unit.is_none() {
+                check_args(mut st, cx, fx, args)
+            }
             return TErr
         },
         // the methods written in Limen for `Iter` (`map`, `take`, ...) are
@@ -3150,8 +3626,15 @@ fn builtin_method_call(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, r
         ("join", TList(a)) => {
             st.unify_at(recv.span, TStr, a)
         },
-        ("sum", TList(a)) => {
-            st.unify_at(recv.span, TInt, a)
+        ("sum", TList(a)) => match st.subst.repr(a) {
+            TUnits(TInt, _) => {
+                check_args(mut st, cx, fx, args)
+                if !args.is_empty() {
+                    st.report(diag.error("E0107", nsp, "`sum` takes 0 arguments but {args.len()} {env.was_were(args.len())} supplied"))
+                }
+                return a
+            },
+            _ => st.unify_at(recv.span, TInt, a),
         },
         _ if builtins.mutator(name, rt) => {
             check_place(mut st, cx, fx, recv)
@@ -3367,8 +3850,8 @@ pub fn unkeyable(st: env.State, cx: env.Cx, t: types.Ty) -> Option[types.Ty] {
 fn first_in_way(st: env.State, cx: env.Cx, t: types.Ty, keys: Bool, seen: List[Str]) -> (Option[types.Ty], List[Str]) {
     let rt = st.subst.repr(t)
     match rt {
-        TInt | TStr | TBytes | TBool | TFixed(_, _) | TVar(_) | TErr => (None, seen),
-        TFloat | TFloat32 | TUnit if !keys => (None, seen),
+        TInt | TStr | TBytes | TBool | TFixed(_, _) | TUnits(TInt | TFixed(_, _), _) | TVar(_) | TErr => (None, seen),
+        TFloat | TFloat32 | TUnits(..) | TUnit if !keys => (None, seen),
         TParam(g) if bounded(st, g, if keys { "Key" } else { "Ordered" }) => (None, seen),
         TList(a) | TArray(a, _) if !keys => first_in_way(st, cx, a, keys, seen),
         TNamed(n, args) => {
@@ -3663,7 +4146,7 @@ fn expr_kids(rw: Map[Int, ast.ExprDesc], e: ast.Expr) -> List[ast.Expr] {
         }),
         EList(items) => items,
         EBin(_, a, b) | EPipe(a, b) | EIndex(a, b) | ESafe(a, _, b) => [a, b],
-        EUn(_, a) | EField(a, _, _) | ENamed(_, _, a) | EMut(a) | EDyn(a, _) => [a],
+        EUn(_, a) | EField(a, _, _) | ENamed(_, _, a) | EMut(a) | EDyn(a, _) | EMeasure(a, _) => [a],
         ECall(f, args) | EMethod(f, _, _, args) => [f] + args,
         ETry(a, context) => [a] + (context.map(|c| [c]) ?? []),
         EIf(c, then, other) => [c] + walk.block_kids(then) + (other.map(|o| [o]) ?? []),
@@ -4165,13 +4648,28 @@ fn check_bin_rest(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, op: as
             }
         },
         _ => {
+            let settled = settle_units(mut st, cx, fx, op, a, b, ta)
+            let seen = match settled {
+                Done(t) => {
+                    return t
+                },
+                Right(t) => Some(t),
+                _ => None,
+            }
             // a literal on the left takes the right's type: `1 + x` with x a UInt8
             let ta = match (env.form(st.rewrites, a), st.subst.repr(ta)) {
+                _ if is_both(settled) => match settled {
+                    Both(t) => t,
+                    _ => ta,
+                },
                 (EInt(_), TInt) => {
-                    let tb0 = check_expr(mut st, cx, fx, b)
+                    let tb0 = match seen {
+                        Some(t) => t,
+                        None => check_expr(mut st, cx, fx, b),
+                    }
                     let tb = unrefined(st, tb0)
                     match st.subst.repr(tb) {
-                        TFixed(_, _) => {
+                        TFixed(_, _) | TUnits(..) => {
                             expect(mut st, cx, fx, a, tb)
                             tb
                         },
@@ -4181,22 +4679,33 @@ fn check_bin_rest(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, op: as
                         },
                     }
                 },
-                (EFloat(_), TFloat) => float_left(mut st, cx, fx, a, b, ta),
-                (EUn(Neg, x), TFloat) if is_float_literal(st, x) => float_left(mut st, cx, fx, a, b, ta),
+                (EFloat(_), TFloat) => float_left(mut st, cx, fx, a, b, ta, seen),
+                (EUn(Neg, x), TFloat) if is_float_literal(st, x) => float_left(mut st, cx, fx, a, b, ta, seen),
                 _ => {
-                    expect(mut st, cx, fx, b, ta)
+                    match seen {
+                        Some(tb) => expect_type(mut st, cx, b, ta, tb),
+                        None => expect(mut st, cx, fx, b, ta),
+                    }
                     ta
                 },
             }
             let t = st.subst.repr(ta)
             match op {
                 Add => match t {
-                    TInt | TFloat | TFloat32 | TStr | TBytes | TFixed(_, _) | TList(_) | TErr | TVar(_) => t,
+                    TInt | TFloat | TFloat32 | TStr | TBytes | TFixed(_, _) | TUnits(..) | TList(_) | TErr | TVar(_) => t,
                     _ => {
                         bad_operands(mut st, cx, sp, op, t)
                         TErr
                     },
                 },
+                // an unknown left turned out to have the right's unit, which
+                // says nothing about what it is
+                Mul | Div if is_measured(st, t) => {
+                    st.report(diag.error("E0207", a.span, "the type of this value is not known here; add a type annotation"))
+                    TErr
+                },
+                Sub if is_measured(st, t) => t,
+                Mod if is_measured(st, t) && is_whole(unmeasured(st, t)) => t,
                 Sub | Mul | Div => match t {
                     TInt | TFloat | TFloat32 | TFixed(_, _) | TErr | TVar(_) => t,
                     _ => {
@@ -4245,6 +4754,20 @@ fn check_bin_rest(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, op: as
     }
 }
 
+fn is_both(s: Settled) -> Bool {
+    match s {
+        Both(_) => true,
+        _ => false,
+    }
+}
+
+fn is_whole(t: types.Ty) -> Bool {
+    match t {
+        TInt | TFixed(_, _) => true,
+        _ => false,
+    }
+}
+
 fn is_simd(st: env.State, t: types.Ty) -> Bool {
     match st.subst.repr(t) {
         TSimd(_, _) => true,
@@ -4277,6 +4800,7 @@ fn bad_operands(mut st: env.State, cx: env.Cx, sp: ast.Span, op: ast.BinOp, t: t
     match (t, op_method(op)) {
         (TNamed(n, _), _) if cx.structs.get(n).map(|s| s.bits.is_some()) ?? false && flag_op(op).is_some() => st.report(d.note("a `bits` type is a flag set, which has `|`, `&`, `^` and `-`, when every field is a `Bool`; use `to_bits()` for the integer of any other")),
         (TNamed(n, _), Some(m)) if builtins.type_name(t).is_none() => st.report(d.note("`{n}` has no method `{m}`; {op_shape_short(n, m)} gives it `{op_name(op)}`")),
+        (TUnits(b, _), _) if is_whole(b) => st.report(d.note("`.value()` gives the number without its unit")),
         _ => st.report(d),
     }
 }

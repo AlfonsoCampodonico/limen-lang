@@ -223,6 +223,7 @@ fn expr(mut lt: Lint, scope: Scope, e: ast.Expr) {
     match e.desc {
         EVar(n) => use_name(mut lt, scope, n, true),
         EInt(_) | EFloat(_) | EBool(_) | EUnit => {},
+        EMeasure(a, _) => expr(mut lt, scope, a),
         EStr(parts) => {
             for part in parts {
                 match part {
@@ -863,6 +864,7 @@ fn own_files(p: loader.Program) -> List[Bool] {
             IEnum(d) => (d.name, d.span.file),
             IIface(d) => (d.name, d.span.file),
             IType(d) => (d.name, d.span.file),
+            IUnit(d) => (d.name, d.span.file),
         }
         if name != "" && foreign(name) && file >= 0 && file < own.len() {
             own[file] = false

@@ -26,10 +26,12 @@ isep    ::= ws "," ws | sp "\n" ws
 stsep   ::= sp (";" | "\n") ws
 
 # ---------- items ----------
-top      ::= use | plat (dep asep)? ("pub" sp1)? (fn | struct | enum | interface | alias | bits) | plat (der asep (dep asep)? | dep asep der asep) ("pub" sp1)? (struct | enum | bits) | plat (conv asep (dep asep)? | dep asep conv asep) ("pub" sp1)? convfn | plat (xport asep (dep asep)? | dep asep xport asep) ("pub" sp1)? convfn | plat (const asep (dep asep)? | dep asep const asep) ("pub" sp1)? constfn | plat (const asep xport asep | xport asep const asep) (dep asep)? ("pub" sp1)? constfn | plat (test | fuzz | bench | foreign)
+top      ::= use | plat (dep asep)? ("pub" sp1)? (fn | struct | enum | interface | alias | bits) | ("pub" sp1)? unit | plat (der asep (dep asep)? | dep asep der asep) ("pub" sp1)? (struct | enum | bits) | plat (conv asep (dep asep)? | dep asep conv asep) ("pub" sp1)? convfn | plat (xport asep (dep asep)? | dep asep xport asep) ("pub" sp1)? convfn | plat (const asep (dep asep)? | dep asep const asep) ("pub" sp1)? constfn | plat (const asep xport asep | xport asep const asep) (dep asep)? ("pub" sp1)? constfn | plat (test | fuzz | bench | foreign)
 use      ::= "use" sp1 ident ("/" ident)* (sp1 "as" sp1 ident)?
 # another name for a type: `type Pair[T] = (T, T)`
 alias    ::= "type" sp1 ident sp generics? sp "=" sp type (sp "where" sp1 refine)?
+# a unit of measure: `unit mcpu`, `unit cpu = 1000 mcpu`, `unit m = kube.mcpu`
+unit     ::= "unit" sp1 ident (sp "=" sp (int sp)? ident ("." ident)?)?
 refine   ::= ("len" sp1)? (rbound sp (".." | "..=" sp rbound | "..<" sp rbound) | ("..=" | "..<") sp rbound) (sp "," sp "matches" sp1 plainstr)? | "matches" sp1 plainstr
 rbound   ::= ("-" sp)? int
 # an integer whose bits have names: `bits Ctrl: UInt32 { on: Bool at 0, mode: Mode at 4..=5 }`
@@ -48,8 +50,8 @@ forall   ::= "for" sp1 "all" sp "(" ws param (isep param)* (ws ",")? ws ")" sp
 fuzz     ::= "fuzz" sp1 plainstr sp tparams? forall ("from" sp "[" ws (args ws)? "]" sp)? block
 bench    ::= "bench" sp1 plainstr sp tparams? block
 tparams  ::= "(" ws (tparam (isep tparam)* (ws ",")?)? ws ")" sp
-# `clock: virtual Clock`: a clock on virtual time; `net: virtual Net`: a network in memory
-tparam   ::= param | ident sp ":" sp "virtual" sp1 ("Clock" | "Net" | "Listen")
+# `clock: virtual Clock`: a clock on virtual time; `fs: virtual Fs`, `net: virtual Net`: files, a network in memory
+tparam   ::= param | ident sp ":" sp "virtual" sp1 ("Clock" | "Fs" | "Net" | "Listen")
 fn       ::= "fn" sp1 ident sp bgenerics? sp "(" ws (dparam (isep dparam)* (ws ",")?)? ws ")" (sp "->" sp type)? contract* (sp block | sp "\n" ws block)
 # `requires c` and `ensures c`, on the signature's line or one a line after it
 contract ::= (sp1 | sp "\n" ws) ("requires" | "ensures") sp1 expr
@@ -64,7 +66,7 @@ convfn   ::= "fn" sp1 ident sp bgenerics? sp "(" ws (nsparam (isep dparam)* (ws 
 nsparam  ::= ("mut" sp1)? nself sp ":" sp type (sp "=" ws dvalue)?
 nself    ::= [A-Za-rt-z_] [A-Za-z0-9_]* | "s" ([A-Za-df-z0-9_] [A-Za-z0-9_]*)? | "se" ([A-Za-km-z0-9_] [A-Za-z0-9_]*)? | "sel" ([A-Za-eg-z0-9_] [A-Za-z0-9_]*)? | "self" [A-Za-z0-9_]+
 dparam   ::= "mut" sp1 param | param (sp "=" ws dvalue)?
-dvalue   ::= "-"? (float | int) | plainstr | "true" | "false" | "None" | "(" ws ")" | "[" ws "]"
+dvalue   ::= "-"? (float | int | measure) | plainstr | "true" | "false" | "None" | "(" ws ")" | "[" ws "]"
 # C functions from a library: signatures only, one per line, and C structs.
 # `...` makes a function variadic; `= "name"` names the C function;
 # `blocking fn` runs the call off the task's thread.
@@ -170,10 +172,14 @@ dname    ::= "eq" | "ord" | "hash" | "show" | "default" | "shape"
 asep     ::= sp1 | sp "\n" ws
 
 # ---------- types ----------
-type    ::= "dyn" sp1 bound | ident ("." ident)? (sp "[" ws typearg (isep typearg)* (ws ",")? ws "]")? | "(" ws ")" | "(" ws type (isep type)* (ws ",")? ws ")" | "fn" sp "(" ws (ptype (isep ptype)* (ws ",")?)? ws ")" (sp "->" sp type)?
+type    ::= "dyn" sp1 bound | numty sp "[" sp units sp "]" | ident ("." ident)? (sp "[" ws typearg (isep typearg)* (ws ",")? ws "]")? | "(" ws ")" | "(" ws type (isep type)* (ws ",")? ws ")" | "fn" sp "(" ws (ptype (isep ptype)* (ws ",")?)? ws ")" (sp "->" sp type)?
 # a function type's parameter, which may be `mut`: `fn(mut Acc, Int)`
 ptype   ::= ("mut" sp1)? type
 typearg ::= type | int
+# a number with a unit: `Int[ms]`, `Float[MB/s]`, `Int[1/s]`
+numty   ::= "Int" ("8" | "16" | "32" | "64")? | "UInt" ("8" | "16" | "32" | "64") | "Float" "32"?
+units   ::= ("1" sp "/" sp)? upower (sp ("*" | "/") sp upower)*
+upower  ::= ident ("." ident)? (sp "^" sp [1-9] [0-9]?)?
 
 # ---------- blocks and statements ----------
 block ::= "{" ws (stmt (stsep stmt)* (sp ";")?)? ws "}"
@@ -216,7 +222,7 @@ exprs   ::= expr (isep expr)* (ws ",")?
 # a named argument: `retries: 3`
 arg     ::= (ident sp ":" ws)? ("mut" sp1)? expr
 
-primary ::= float | int | string | tagged | ident | structlit | withlit | "(" ws ")" | "(" ws expr ws ")" | "(" ws expr (isep expr)+ (ws ",")? ws ")" | "[" ws exprs? ws "]" | block | if | match | select | closure | group
+primary ::= float | int | measure | string | tagged | ident | structlit | withlit | "(" ws ")" | "(" ws expr ws ")" | "(" ws expr (isep expr)+ (ws ",")? ws ")" | "[" ws exprs? ws "]" | block | if | match | select | closure | group
 structlit ::= (ident ".")? upper sp "{" ws (init (isep init)* (ws ",")?)? ws "}"
 init      ::= ident (sp ":" ws expr)?
 # a copy of a struct with fields replaced: `{ p with x: 1 }`; `with` is on the base's line
@@ -251,6 +257,8 @@ ident  ::= [A-Za-z_] [A-Za-z0-9_]*
 upper  ::= [A-Z] [A-Za-z0-9_]*
 # decimal, hexadecimal (`0xff`) or binary (`0b1010`)
 int    ::= "0x" [0-9a-fA-F] [0-9a-fA-F_]* | "0b" [01] [01_]* | [0-9] [0-9_]*
+# a number and its unit, with nothing between: `5ms`, `1.5s`
+measure ::= ([1-9] [0-9_]* | "0" [0-9_]+ | float) ident | "0" [ac-wyzA-Z_] [A-Za-z0-9_]*
 float  ::= [0-9] [0-9_]* ("." [0-9] [0-9_]* exp? | exp)
 exp    ::= [eE] [+-]? [0-9]+
 string ::= raw | mlstr | "\"" (strchar | escape | interp)* "\""

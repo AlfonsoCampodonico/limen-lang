@@ -142,6 +142,8 @@ fn crosses(cx: env.Cx, st: env.State, t: types.Ty, inward: Bool, file: Int, seen
     let within = |x: types.Ty| crosses(cx, st, x, inward, file, seen)
     match t {
         TInt | TFloat | TFloat32 | TBool | TStr | TBytes | TFixed(..) => None,
+        // a number there, in the unit its declaration says
+        TUnits(..) => None,
         TUnit => Some("`()` is no value there: leave it out"),
         TRefined(n, b) => if inward {
             Some("JavaScript could pass any {st.show(b)}: take {st.show(b)}, and make one with `{n}.from`, which checks it")
@@ -150,7 +152,7 @@ fn crosses(cx: env.Cx, st: env.State, t: types.Ty, inward: Bool, file: Int, seen
         },
         TList(a) | TArray(a, _) => within(a),
         TMap(k, v) => match st.subst.repr(k) {
-            TInt | TBool | TStr | TFixed(..) => within(v),
+            TInt | TBool | TStr | TFixed(..) | TUnits(TInt | TFixed(..), _) => within(v),
             _ => Some("a Map crosses when its keys are numbers, Str or Bool, which JavaScript's Map compares by value"),
         },
         TNamed("Option", [a]) => match st.subst.repr(a) {
@@ -290,7 +292,7 @@ fn converter(mut self: Writer, t: types.Ty) -> Str {
         TBytes => "bytes",
         TUnit => "unit",
         TFixed(sg, n) => "{if sg { "int" } else { "uint" }}{n}",
-        TRefined(_, b) => self.converter(b),
+        TRefined(_, b) | TUnits(b, _) => self.converter(b),
         TList(a) => "list({self.converter(a)})",
         TArray(a, n) => "array({self.converter(a)}, {self.length(n)})",
         TMap(k, v) => {
@@ -381,7 +383,7 @@ fn typed(mut self: Writer, t: types.Ty) -> Str {
         TStr => "string",
         TBytes => "Uint8Array",
         TUnit => "undefined",
-        TRefined(_, b) => self.typed(b),
+        TRefined(_, b) | TUnits(b, _) => self.typed(b),
         TList(a) | TArray(a, _) => {
             let x = self.typed(a)
             if x.contains(" ") && !x.ends_with("]") && !x.ends_with(">") || x.contains(" | ") { "({x})[]" } else { x + "[]" }

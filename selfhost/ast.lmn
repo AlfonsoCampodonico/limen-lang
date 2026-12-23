@@ -44,7 +44,9 @@ pub struct TyExpr {
 
 pub enum TyDesc {
     // a named type with its arguments; `dyn Shape` is `dyn[Shape]`, and a
-    // tuple `(A, B)` is `#tuple2[A, B]`
+    // tuple `(A, B)` is `#tuple2[A, B]`. A number with a unit has it as its
+    // argument: `Int[MB/s]` is `Int[#unit[MB[1], s[-1]]]`, each unit with
+    // its power (see unit_text)
     TyName(Str, List[TyExpr]),
     TyUnit,
     TyFn(List[TyExpr], TyExpr),
@@ -141,6 +143,11 @@ pub struct Expr {
 
 pub enum ExprDesc {
     EInt(Int),
+    // `5ms`: a number literal and its unit, a `#unit` type. Renaming also
+    // writes the argument of `d.to(ms)` and `n.with_unit(ms)` so: the
+    // argument as an expression, and the unit it reads as, for the checker
+    // to pick by the receiver (a program's own `to` takes the expression).
+    EMeasure(Expr, TyExpr),
     EFloat(Float),
     EBool(Bool),
     EUnit,
@@ -380,7 +387,7 @@ pub struct FnDecl {
     // moves them into the body)
     pub fuzz: Option[Expr],
     // the types a test takes as `virtual`: `Clock` in `clock: virtual Clock`,
-    // and `Net`, `Listen`
+    // and `Fs`, `Net`, `Listen`
     pub virtual: List[Str],
     pub table: Option[Table],
     // a property test, `for all (xs: List[Int], n: Int)`: its inputs, which
@@ -870,7 +877,73 @@ pub fn plat_text(p: Plat) -> Str {
     }
 }
 
+// `unit mcpu`, `unit cpu = 1000 mcpu` or `unit m = kube.mcpu`: a unit of
+// measure for number types (SPEC 4, Units of measure).
+pub struct UnitDecl {
+    pub name: Str,
+    pub span: Span,
+    // the unit it is so many of; None for a unit of its own
+    pub of: Option[UnitOf],
+    pub public: Bool,
+}
+
+pub struct UnitOf {
+    // how many; None when it is another name for the same unit
+    pub count: Option[Int],
+    // the unit as written, `mcpu` or `kube.mcpu`, or its qualified name
+    // once modules are loaded
+    pub name: Str,
+    pub span: Span,
+}
+
+// `pub unit cpu = 1000 mcpu`.
+pub fn unit_decl_text(u: UnitDecl) -> Str {
+    let kw = if u.public { "pub " } else { "" }
+    kw + "unit " + u.name + match u.of {
+        Some(o) => " = " + (o.count.map(|n| "{n} ") ?? "") + o.name,
+        None => "",
+    }
+}
+
+// A unit's text from its factors, each a unit and its power: `MB/s`,
+// `ms^2`, `1/s`, `kg*m/s^2`.
+pub fn unit_text(factors: List[(Str, Int)]) -> Str {
+    let power = |n: Str, k: Int| if k == 1 { n } else { "{n}^{k}" }
+    let top = factors.filter(|f| f.1 > 0).map(|f| power(f.0, f.1)).join("*")
+    let below = factors.filter(|f| f.1 < 0).map(|f| "/" + power(f.0, -f.1)).join("")
+    (if top == "" { "1" } else { top }) + below
+}
+
+// The factors of a `#unit` type, in the order written.
+pub fn unit_factors(t: TyExpr) -> List[(Str, Int)] {
+    match t.desc {
+        TyName("#unit", fs) => fs.map(|f| match f.desc {
+            TyName(n, [k]) => match k.desc {
+                TyInt(k) => (n, k),
+                _ => (n, 1),
+            },
+            _ => ("", 1),
+        }),
+        _ => [],
+    }
+}
+
+// `n` to the power `k`, as a `#unit` type holds it.
+pub fn unit_factor(n: Str, k: Int, span: Span) -> TyExpr {
+    TyExpr { desc: TyName(n, [TyExpr { desc: TyInt(k), span }]), span }
+}
+
+pub fn unit_type(factors: List[TyExpr], span: Span) -> TyExpr {
+    TyExpr { desc: TyName("#unit", factors), span }
+}
+
+// The types that can have a unit, by name.
+pub fn is_number_type(n: Str) -> Bool {
+    ["Int", "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64", "Float", "Float32"].contains(n)
+}
+
 pub enum Item {
+    IUnit(UnitDecl),
     IFn(FnDecl),
     IStruct(StructDecl),
     IEnum(EnumDecl),
@@ -982,6 +1055,11 @@ pub fn by_compiler(d: FnDecl) -> Bool {
 // where the source says something else.
 pub fn is_beside(d: FnDecl) -> Bool {
     d.test.is_none() && d.foreign.is_none() && d.body.span == d.span
+}
+
+// Does this test run on virtual time? A `virtual Fs` alone does not ask for it.
+pub fn on_virtual_time(d: FnDecl) -> Bool {
+    d.virtual.any(|t| t != "Fs")
 }
 
 // The word a test is written with.

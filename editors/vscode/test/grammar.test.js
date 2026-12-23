@@ -79,6 +79,8 @@ pub fn fetch(net: Net, org: Str) -> Result[List[Str], IoError] {
     self.x == true
 }
 
+unit cpu = 1000 mcpu
+let wait = 250ms + 0xffff
 struct Point { x: Int }
 interface Shape { fn area(self) -> Float }
 
@@ -112,6 +114,11 @@ pub type Pair[T] = (T, T)
     ["mut", "storage.modifier.limen"],
     ["1_000", "constant.numeric.integer.limen"],
     ["2.5e3", "constant.numeric.float.limen"],
+    ["unit", "storage.type.unit.limen"],
+    ["1000", "constant.numeric.integer.limen"],
+    ["mcpu", "keyword.other.unit.limen"],
+    ["250", "constant.numeric.limen"],
+    ["ms", "keyword.other.unit.limen"],
     ["with", "keyword.other.with.limen"],
     ["..<", "keyword.operator.range.limen"],
     ["|>", "keyword.operator.pipe.limen"],

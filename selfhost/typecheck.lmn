@@ -22,6 +22,7 @@ use prelude
 use regex
 use release
 use types
+use units
 use walk
 
 pub struct Checked {
@@ -255,9 +256,11 @@ pub fn check_program_timed(tm: Option[phases.Timer], name: Str, items: List[ast.
 // the files `skip` are not checked (an earlier build checked them as they
 // are, against the same declarations, and its objects stand for them), and
 // the built-in methods those bodies called, `used`, are checked as if
-// called. `tasks`: whether the bodies are checked on every core.
-pub fn check_program_skipping(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: List[diag.Source], next_id: Int, methods: Str, forwarders: List[Str], outside: List[Str], skip: Map[Int, Bool], used: List[Str], tasks: Bool = false) -> Checked {
-    checking(tm, name, items, files, next_id, methods, forwarders, outside, None, skip, used, tasks)
+// called. `tasks`: whether the bodies are checked on every core. `written`:
+// whether the program was right already and has derive.lmn's conversions
+// now, which do not see units.
+pub fn check_program_skipping(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: List[diag.Source], next_id: Int, methods: Str, forwarders: List[Str], outside: List[Str], skip: Map[Int, Bool], used: List[Str], tasks: Bool = false, written: Bool = false) -> Checked {
+    checking(tm, name, items, files, next_id, methods, forwarders, outside, None, skip, used, tasks, written)
 }
 
 // `check_program` for the language server while the user types: every
@@ -268,7 +271,7 @@ pub fn check_file(tm: Option[phases.Timer], items: List[ast.Item], files: List[d
     checking(tm, "check", items, files, next_id, methods, forwarders, outside, Some(only), map(), [])
 }
 
-fn checking(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: List[diag.Source], next_id: Int, methods: Str, forwarders: List[Str], outside: List[Str], only: Option[Int], skip: Map[Int, Bool], used: List[Str], tasks: Bool = false) -> Checked {
+fn checking(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: List[diag.Source], next_id: Int, methods: Str, forwarders: List[Str], outside: List[Str], only: Option[Int], skip: Map[Int, Bool], used: List[Str], tasks: Bool = false, written: Bool = false) -> Checked {
     let t0 = phases.now(tm)
     let prelude_file = files.len()
     let methods_file = prelude_file + 1
@@ -305,14 +308,16 @@ fn checking(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: L
                 deprecate(mut cx, f.name, f.deprecated)
                 platformed(mut cx, f.name, f.plat)
             },
-            IType(_) => {},
+            IType(_) | IUnit(_) => {},
         }
     }
     makers(mut cx, items)
     let mut st = env.start(next_id)
+    st.subst.loose = written
     // refined types, `type Port = Int where 1..=65535`; the functions
     // written for one that is not one are not checked: its declaration's
     // error says what is wrong
+    declare_units(mut cx, mut st, items)
     refined_types(mut cx, mut st, pre + items)
     let loaded = items
     // the whole program once: made inside the filter, it was made again
@@ -1046,6 +1051,7 @@ fn item_plat(i: ast.Item) -> ast.Plat {
         IEnum(x) => x.plat,
         IIface(x) => x.plat,
         IType(x) => x.plat,
+        IUnit(_) => None,
     })
 }
 
@@ -1056,6 +1062,7 @@ fn item_file(i: ast.Item) -> Int {
         IEnum(e) => e.span.file,
         IIface(f) => f.span.file,
         IType(a) => a.span.file,
+        IUnit(u) => u.span.file,
     }
 }
 
@@ -1235,7 +1242,7 @@ fn register_types(mut cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
                     }
                 }
             },
-            IType(_) => {},
+            IType(_) | IUnit(_) => {},
         }
     }
 }
@@ -1351,6 +1358,69 @@ fn check_bit_enum(cx: env.Cx, mut st: env.State, f: ast.Field, n: Int, e: ast.En
         st.report(d.note("add a last variant that takes every other number, `Reserved(UInt8)`"))
     } else if rest && missing.is_empty() {
         st.report(bad("`{name}` has a variant for each number `{f.name}` can hold, so nothing is left for `{e.variants[last].name}`").note("take `{e.variants[last].name}` out, or give `{f.name}` more bits"))
+    }
+}
+
+// The units the program declares, in `cx.units`, each in terms of the one it
+// is counted in.
+fn declare_units(mut cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
+    let mut decls: Map[Str, ast.UnitDecl] = map()
+    for i in items {
+        match i {
+            IUnit(u) => {
+                if units.is_builtin(env.short(u.name)) {
+                    st.report(diag.error("E0165", u.span, "unit `{env.short(u.name)}` is built in").note("built in are {units.names().join(", ")}"))
+                } else if decls.contains(u.name) {
+                    st.report(diag.error("E0106", u.span, "unit `{env.short(u.name)}` is defined more than once"))
+                } else {
+                    decls[u.name] = u
+                }
+            },
+            _ => {},
+        }
+    }
+    for u in decls.values() {
+        declare_unit(mut cx, mut st, decls, u, [])
+    }
+}
+
+// `under`: the units being declared that are counted in this one.
+fn declare_unit(mut cx: env.Cx, mut st: env.State, decls: Map[Str, ast.UnitDecl], u: ast.UnitDecl, under: List[Str]) {
+    if cx.units.contains(u.name) {
+        return
+    }
+    let own = units.Unit { same: u.name, root: u.name, scale: 1 }
+    match u.of {
+        None => {
+            cx.units[u.name] = own
+        },
+        Some(o) => {
+            if ([u.name] + under).contains(o.name) {
+                st.report(diag.error("E0165", o.span, "unit `{env.short(u.name)}` is counted in itself").note("one unit of the chain has no `= ...`"))
+                cx.units[u.name] = own
+                return
+            }
+            match decls.get(o.name) {
+                Some(next) => declare_unit(mut cx, mut st, decls, next, [u.name] + under),
+                None => {},
+            }
+            cx.units[u.name] = match (cx.units.get(o.name), o.count) {
+                // not a unit, which was reported when modules loaded
+                (None, _) => own,
+                (Some(base), None) => base,
+                (Some(_), Some(n)) if n < 1 => {
+                    st.report(diag.error("E0165", o.span, "unit `{env.short(u.name)}` has to be at least 1 {env.short(o.name)}"))
+                    own
+                },
+                (Some(base), Some(n)) => match units.mul(base.scale, n) {
+                    Some(scale) => units.Unit { same: u.name, root: base.root, scale },
+                    None => {
+                        st.report(diag.error("E0165", o.span, "unit `{env.short(u.name)}` is too large: its size in {env.short(base.root)} does not fit an Int"))
+                        own
+                    },
+                },
+            }
+        },
     }
 }
 
@@ -2089,7 +2159,7 @@ fn test_params(mut st: env.State, sigs: List[Fn]) {
                 }
                 match t {
                     // on a network of its own a test runs on virtual time
-                    TCap("Clock") if !virtual && !seen.contains(t) && !d.virtual.is_empty() => {
+                    TCap("Clock") if !virtual && !seen.contains(t) && ast.on_virtual_time(d) => {
                         seen.push(t)
                         st.report(diag.error("E0306", p.span, "a test with a virtual network cannot take the real clock").note("its tasks run on virtual time, so that a timeout needs no waiting; write `{p.name}: virtual Clock`"))
                     },
@@ -2103,14 +2173,14 @@ fn test_params(mut st: env.State, sigs: List[Fn]) {
                     TErr => {},
                     _ => {
                         let message = if seen.contains(t) { "a test can take `{st.show(t)}` only once" } else { "a test cannot take `{st.show(t)}`" }
-                        st.report(diag.error("E0306", p.span, message).note("a test can take `fs: Fs` (a fresh temporary directory), `clock: Clock`, `rand: Rand` (seeded, so a run repeats), and `net: virtual Net` and `listen: virtual Listen` (a network in memory); pass anything else through an interface"))
+                        st.report(diag.error("E0306", p.span, message).note("a test can take `fs: Fs` (a fresh temporary directory) or `fs: virtual Fs` (files in memory), `clock: Clock`, `rand: Rand` (seeded, so a run repeats), and `net: virtual Net` and `listen: virtual Listen` (a network in memory); pass anything else through an interface"))
                     },
                 }
             }
         }
         // a bench measures real time
         if d.bench && !d.virtual.is_empty() {
-            let (what, note) = if d.virtual.contains("Clock") { ("clock", "a bench is timed on the real clock; take `clock: Clock`") } else { ("network", "a virtual network runs on virtual time, and a bench is timed on the real clock") }
+            let (what, note) = if d.virtual.contains("Clock") { ("clock", "a bench is timed on the real clock; take `clock: Clock`") } else if d.virtual == ["Fs"] { ("`Fs`", "a bench measures the real thing; take `fs: Fs`, a fresh temporary directory") } else { ("network", "a virtual network runs on virtual time, and a bench is timed on the real clock") }
             st.report(diag.error("E0306", d.span, "a bench cannot take a virtual {what}").note(note))
         }
     }
@@ -2685,6 +2755,7 @@ fn expr(rw: Map[Int, ast.ExprDesc], e: ast.Expr) -> ast.Expr {
     let form = rw.get(e.id) ?? e.desc
     let desc = match form {
         EInt(_) | EFloat(_) | EBool(_) | EUnit | EVar(_) => form,
+        EMeasure(a, u) => EMeasure(x(a), u),
         EStr(parts) => EStr(parts.map(|p| match p {
             SPExpr(v) => SPExpr(x(v)),
             SPLit(_) => p,

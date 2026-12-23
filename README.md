@@ -113,6 +113,9 @@ where Go is still ahead).
 - Refined types: `type Port = Int where 1..=65535`,
   `type Label = Str where len 1..=63, matches "[a-z0-9-]+"`, checked at
   compile time for literals and when decoding JSON, YAML and TOML.
+- Units of measure: `Int[ms]`, `5s`, `unit cpu = 1000 mcpu`. Adding
+  milliseconds to bytes does not compile, and units cost nothing at run
+  time.
 - Contracts: `requires` and `ensures` on functions.
 - Tagged strings: `sql"... where id = {id}"` makes a parameterized query and
   `html"<p>{name}</p>"` escapes, so injection can't be written by accident.

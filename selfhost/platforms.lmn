@@ -51,6 +51,7 @@ pub fn mentioned(items: List[ast.Item]) -> Bool {
             IEnum(e) => e.plat,
             IIface(f) => f.plat,
             IType(t) => t.plat,
+            IUnit(_) => None,
         }
         if p.is_some() {
             return true

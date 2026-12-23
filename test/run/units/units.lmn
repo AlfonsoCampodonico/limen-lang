@@ -1,0 +1,36 @@
+unit mcpu
+unit cpu = 1000 mcpu
+unit ms2 = ms
+
+struct Job {
+    timeout: Int[ms],
+    rate: Float[MB/s],
+    cpu: Int[mcpu],
+}
+
+fn wait(d: Int[ms]) -> Int {
+    d.value()
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let j = Job { timeout: 5s, rate: 1.5MB / 1.0s, cpu: 2cpu }
+    out.print("{j.timeout} {j.rate} {j.cpu} {j}")
+    out.print("{wait(5s)} {wait(-1min)} {j.timeout.to(s)} {1500ms.to(s)}")
+    let t = j.timeout + 5s
+    out.print("{t} {5s + j.timeout} {1s + 500ms} {500ms + 1s} {t > 9s} {t == 10s}")
+    let size = 100MiB
+    let sp = size / 4s
+    out.print("{sp} {sp.to(KiB / s)} {t / 1s} {1min / t} {2 * t} {t * 3 / 2} {-t} {t % 3s}")
+    let xs = [5ms, 1s, 2s]
+    out.print("{xs.sum()} {xs.sort()} {xs.map(|x| x.to(us)).sum()}")
+    let n = 7
+    let ms = 3
+    out.print("{n.with_unit(ms) + 1ms2} {ms} {t.max(20s)} {t.to_float().to(s)} {t:,}")
+    let a: Int32[s] = 2min
+    out.print("{a} {a.to(ms)} {a.to(min)} {1.5h.to(min)}")
+    let m: Map[Int[ms], Str] = map()
+    out.print("{Some(3s)} {m.len()} {(1ms, 2s)}")
+    let q: Option[Int[ms]] = Some(3s)
+    out.print("{q} {1 / 4s} {(t * t).to(s^2)}")
+}

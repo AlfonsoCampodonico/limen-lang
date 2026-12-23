@@ -508,7 +508,7 @@ fn checked_with(fs: Fs, place: disk.Place, p: loader.Program, tm: Option[phases.
             Some(x) => {
                 let _ = phases.mark(tm, "derive", t1)
                 let p = { p with items: x.items, next_id: x.next_id }
-                (p, typecheck.check_program_skipping(tm, "recheck", p.items, p.files, p.next_id, methods, p.forwarders, p.packages.map(|x| x.0), skip, used, tasks))
+                (p, typecheck.check_program_skipping(tm, "recheck", p.items, p.files, p.next_id, methods, p.forwarders, p.packages.map(|x| x.0), skip, used, tasks, written: true))
             },
         },
         _ => (p, c),
@@ -1052,7 +1052,7 @@ fn listed_tests(items: List[ast.Item], m: Mode) -> List[Listed] {
                 IFn(d) => match d.test {
                     Some(name) if d.bench == bench => {
                         let fs = d.params.any(|p| match p.ty.desc {
-                            TyName(t, _) => t == "Fs",
+                            TyName(t, _) => t == "Fs" && !d.virtual.contains("Fs"),
                             _ => false,
                         })
                         let chosen = match m.pattern {
