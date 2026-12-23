@@ -67,7 +67,7 @@ fn shapes() -> ui.Sketch {
         ui.Box(60.0, 10.0, 20.0, 40.0, ui.Rgb(200, 80, 0)),
         ui.Disc(100.0, 30.0, 12.0, ui.Accent),
         ui.Ring(100.0, 30.0, 18.0, 3.0, ui.Red),
-        ui.Words(150.0, 10.0, "beside", 10.0, ui.Beside, ui.Plain),
+        ui.Words(136.0, 10.0, "beside", 10.0, ui.Beside, ui.Plain),
         ui.Words(150.0, 30.0, "around é", 10.0, ui.Around, ui.Faint),
         ui.Words(150.0, 50.0, "before", 10.0, ui.Before, ui.Grey),
         // nothing to see, and no harm

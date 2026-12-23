@@ -212,7 +212,7 @@ static NSColor *sketch_color(const UiMark *m) {
         if (m->kind == 'f') [p fill]; else if (m->size > 0) [p stroke];
         break;
       case 'b':
-        [p appendBezierPathWithRect:NSStandardizeRect(NSMakeRect(m->x, m->y, m->w, m->h))];
+        [p appendBezierPathWithRect:CGRectStandardize(NSMakeRect(m->x, m->y, m->w, m->h))];
         [p fill];
         break;
       case 'd': case 'o':
@@ -511,6 +511,7 @@ static void ui_picture(LimenUi *u, const char *data, size_t len) {
     [l.leadingAnchor constraintEqualToAnchor:v.leadingAnchor],
     [l.trailingAnchor constraintEqualToAnchor:v.trailingAnchor]]];
 }
+static void ui_arrange(LimenUi *box);
 static void ui_draw(LimenUi *u, const char *data, size_t len) {
   LimenSketch *v = (LimenSketch *)u.inner;
   double w = v.sketch ? v.sketch->width : 0, h = v.sketch ? v.sketch->height : 0;
@@ -519,7 +520,7 @@ static void ui_draw(LimenUi *u, const char *data, size_t len) {
   v.needsDisplay = YES;
   if (v.sketch->width == w && v.sketch->height == h) return;
   [v invalidateIntrinsicContentSize];
-  ui_shape(u);
+  if (u.box) ui_arrange(u.box); else ui_shape(u);
 }
 static LimenUi *ui_get(NSString *ident) { return ui_all[@(ident.intValue)]; }
 
@@ -542,6 +543,7 @@ static void ui_arrange(LimenUi *box) {
   }
   BOOL row = box.kind == 'r';
   LimenUi *grown = nil;
+  NSView *drawn = nil;
   for (LimenUi *k in box.kids) {
     NSView *v = k.outer;
     BOOL small = strchr("abkoid", k.kind) != NULL, line = small || strchr("lhfp", k.kind);
@@ -572,6 +574,19 @@ static void ui_arrange(LimenUi *box) {
       NSLayoutConstraint *least = row ? [v.widthAnchor constraintEqualToConstant:0] : [v.heightAnchor constraintEqualToConstant:0];
       least.priority = 20;
       [cs addObject:least];
+    }
+    // a drawing gives way, but not until it is gone; those of one size, alike
+    NSSize z = k.kind == 'd' ? v.intrinsicContentSize : NSZeroSize;
+    if (z.height > 0) {
+      NSLayoutConstraint *some = [v.heightAnchor constraintGreaterThanOrEqualToConstant:MIN(z.height, 40)];
+      some.priority = 510;   // above the window's own size
+      [cs addObject:some];
+      if (!k.grow && drawn && NSEqualSizes(z, drawn.intrinsicContentSize)) {
+        NSLayoutConstraint *alike = [v.widthAnchor constraintEqualToAnchor:drawn.widthAnchor];
+        alike.priority = NSLayoutPriorityDefaultLow - 5;
+        [cs addObject:alike];
+      }
+      if (!k.grow) drawn = v;
     }
     if (k.grow && !grown) grown = k;
     last = v;
