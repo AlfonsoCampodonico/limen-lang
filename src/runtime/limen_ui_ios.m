@@ -10,10 +10,10 @@
 //   its sidebar is the tabs at the bottom, on an iPad a sidebar again,
 //   its toolbar is buttons in the bar at the top,
 //   its menus are behind a button at that bar's end, and their keys work,
-//   and the windows beside the first are sheets over it.
+//   the windows beside the first are sheets over it,
+//   the field over the sidebar is in the bar at the top.
 //
-// Not here yet: a canvas's keys, its field and its menu, and the field over
-// the sidebar.
+// Not here yet: a canvas's keys, its field and its menu.
 #import <UIKit/UIKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <pthread.h>
@@ -73,11 +73,13 @@ static UIImage *ui_icon(NSString *names) { return [UIImage systemImageNamed:[nam
 @end
 // A window: its page, and the fields of its menus, its toolbar and its
 // sidebar as they came. The first is the screen, the others sheets.
-@interface LimenWin : NSObject <UITabBarControllerDelegate, UIAdaptivePresentationControllerDelegate>
+@interface LimenWin : NSObject <UISearchResultsUpdating, UITabBarControllerDelegate, UIAdaptivePresentationControllerDelegate>
 @property int ident;
 @property NSString *title;
 @property UIView *page;
 @property NSArray<NSString *> *menus, *tools, *places;
+@property NSArray<NSString *> *searched;        // the search field's text and hint, or nothing
+@property UISearchController *search;
 @property NSInteger at;
 @property UIViewController *root;               // the tabs, or the one screen
 @property NSArray<UINavigationController *> *screens;   // one for each tab, or one
@@ -394,6 +396,7 @@ static void ui_new(int ident, char kind) {
     case 'f': {
       UITextField *f = [[UITextField alloc] init];
       f.borderStyle = UITextBorderStyleRoundedRect;
+      f.backgroundColor = UIColor.secondarySystemBackgroundColor;
       f.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
       f.adjustsFontForContentSizeCategory = YES;
       f.clearButtonMode = UITextFieldViewModeWhileEditing;
@@ -722,6 +725,27 @@ static void ui_top(LimenWin *w) {
   top.rightBarButtonItems = all.reverseObjectEnumerator.allObjects;
 }
 
+// The search field moves with the page.
+static void ui_search(LimenWin *w) {
+  NSArray<NSString *> *f = w.searched;
+  UINavigationItem *top = f.count > 1 && w.screens.count ? w.screens[w.at >= 0 && w.at < (NSInteger)w.screens.count ? (NSUInteger)w.at : 0].viewControllers.firstObject.navigationItem : nil;
+  if (!w.search && top) {
+    w.search = [[UISearchController alloc] initWithSearchResultsController:nil];
+    w.search.obscuresBackgroundDuringPresentation = NO;
+    w.search.searchResultsUpdater = w;
+  }
+  for (UINavigationController *n in w.screens) {
+    UINavigationItem *i = n.viewControllers.firstObject.navigationItem;
+    if (i != top && i.searchController) i.searchController = nil;
+  }
+  if (!top) return;
+  if (top.searchController != w.search) top.searchController = w.search;
+  top.hidesSearchBarWhenScrolling = NO;
+  UISearchBar *b = w.search.searchBar;
+  if (![b.text isEqual:f[0]]) b.text = f[0];
+  b.placeholder = f[1];
+}
+
 // ---------- screens ----------
 
 @implementation LimenScreen
@@ -776,6 +800,7 @@ static void ui_move(LimenWin *w) {
     if (t.selectedIndex != at) t.selectedIndex = at;
   }
   ui_top(w);
+  ui_search(w);
 }
 static void ui_sheets(void);
 // The first window is what iOS's own shows; that waits for a scene.
@@ -825,6 +850,13 @@ static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
 }
 
 @implementation LimenWin
+// iOS says this too when nothing was typed
+- (void)updateSearchResultsForSearchController:(UISearchController *)c {
+  NSString *s = c.searchBar.text ?: @"";
+  if (ui_applying || self.searched.count < 2 || [s isEqual:self.searched[0]]) return;
+  self.searched = @[s, self.searched[1]];
+  ui_event(-8, self.ident, 0, s.UTF8String);
+}
 // The program says where it goes: this only asks.
 - (BOOL)tabBarController:(UITabBarController *)t shouldSelectViewController:(UIViewController *)v {
   NSUInteger i = [self.screens indexOfObjectIdenticalTo:(UINavigationController *)v];
@@ -904,6 +936,7 @@ static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
     else if (op == 'C') ui_show(w, ui_get(f[2]));
     else if (op == 'B') { w.tools = rest; ui_top(w); }
     else if (op == 'M') { w.menus = rest; ui_top(w); }
+    else if (op == 'Q') { w.searched = rest; ui_search(w); }
     else if (op == 'S') ui_side(w, rest.count ? rest[0].integerValue : -1, rest.count > 1 ? [rest subarrayWithRange:NSMakeRange(1, rest.count - 1)] : @[]);
     return;
   }
