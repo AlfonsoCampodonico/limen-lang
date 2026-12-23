@@ -458,8 +458,8 @@ book and SPEC.md describe 1.0 exactly.
 - Overflow (done): `+`, `-` and `*` on any integer type panic when the
   result does not fit, in release builds too, and `+%`, `-%` and `*%` wrap,
   for hashes and the like. Decided before 1.0 because programs could come to
-  depend on wrapping. Measured on 56 benchmarks: about 3% slower with clang,
-  2% with gcc; tight integer loops lose more (`collatz` 1.9x, `fib` 1.6x).
+  depend on wrapping. Measured on 56 benchmarks: about 4% slower with clang,
+  2.5% with gcc; tight integer loops lose more (`fib` 1.9x, `collatz` 1.6x).
 - Signed integer types (done): `Int8`, `Int16` and `Int32` beside the
   `UInt` types, wrapping as two's complement and never mixed with `Int`,
   with `Int64` another name for `Int`. json, yaml, sql and protobuf convert
