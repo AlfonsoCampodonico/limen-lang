@@ -1,0 +1,193 @@
+// A test's own network: `net: virtual Net` and `listen: virtual Listen`,
+// with the standard library's clients and servers on it.
+use http
+use http2
+use redis
+use time
+use websocket
+
+fn cert() -> Str { embed("server.pem") }
+
+fn key() -> Str { embed("server-key.pem") }
+
+fn ca() -> Str { embed("ca.pem") }
+
+test "an http server and two clients" (net: virtual Net, listen: virtual Listen) {
+    let l = listen.on("api.internal:80") ?? panic("listen")
+    let served = group g {
+        g.go(|| http.serve(l, 2, |r: http.Request| http.text(200, "hello " + r.path)))
+        assert_eq((http.get(net, "http://api.internal/a") ?? panic("get")).body, "hello /a")
+        assert_eq((net.get("http://api.internal/b") ?? panic("get")).body, "hello /b")
+    }
+    assert_eq(served, [2])
+}
+
+test "a slow server times out at once" (net: virtual Net, listen: virtual Listen, clock: virtual Clock) {
+    let l = listen.on("api.internal:80") ?? panic("listen")
+    let start = clock.now_ms()
+    let _ = group g {
+        g.go(|| http.serve(l, 1, |_: http.Request| {
+            clock.sleep(60000)
+            http.text(200, "late")
+        }))
+        let r = time.within(clock, 5000, || http.get(net, "http://api.internal/"))
+        assert(r.is_err())
+        assert_eq(clock.now_ms() - start, 5000)
+    }
+    assert_eq(clock.now_ms() - start, 60000)
+}
+
+test "names and ports" (net: virtual Net, listen: virtual Listen) {
+    let say = |a: Str| match net.connect(a) {
+        Ok(_) => "ok",
+        Err(e) => e.message(),
+    }
+    assert_eq(say("db:5432"), "cannot resolve db")
+    let l = listen.on("db:5432") ?? panic("listen")
+    assert_eq(say("db:5432"), "ok")
+    assert_eq(say("DB:5432"), "ok")
+    assert_eq(say("db:1"), "Connection refused")
+    assert_eq(say("localhost:1"), "Connection refused")
+    assert_eq(say("10.0.0.7:1"), "Connection refused")
+    assert_eq(listen.on("db:5432").map(|_| ""), Err(Failed("Address already in use")))
+    l.close()
+    assert_eq(say("db:5432"), "Connection refused")
+    let again = listen.on("db:5432") ?? panic("listen again")
+    assert_eq(say("db:5432"), "ok")
+    again.close()
+    let any = listen.on("0.0.0.0:0") ?? panic("listen")
+    let port = any.port()
+    assert_eq(say("localhost:{port}"), "ok")
+    assert_eq(say("[::1]:{port}"), "ok")
+    assert_eq(say("db:{port}"), "Connection refused")
+    any.close()
+}
+
+test "attenuation and udp" (net: virtual Net, listen: virtual Listen) {
+    let l = listen.on("a:1") ?? panic("listen")
+    assert(net.only("a").connect("a:1").is_ok())
+    match net.only("b").connect("a:1") {
+        Err(Denied(m)) => assert_eq(m, "net: a:1 is not granted"),
+        _ => panic("connected"),
+    }
+    let (lent, off) = net.revocable()
+    let c = lent.connect("a:1") ?? panic("connect")
+    off.revoke()
+    assert_eq(c.read(), Err(Failed("connection is closed")))
+    assert(lent.connect("a:1").is_err())
+    assert_eq(net.udp("a:1").map(|_| ""), Err(Failed("a test's virtual network has no UDP")))
+    assert_eq(listen.udp("a:1").map(|_| ""), Err(Failed("a test's virtual network has no UDP")))
+    l.close()
+}
+
+test "more than a connection holds" (net: virtual Net, listen: virtual Listen) {
+    let l = listen.on("a:1") ?? panic("listen")
+    let mut s = "x"
+    while s.len() < 1000000 {
+        s = s + s
+    }
+    let got = group g {
+        g.go(|| {
+            let c = l.accept() ?? panic("accept")
+            let mut n = 0
+            let mut more = true
+            while more {
+                let s = c.read() ?? panic("read")
+                n = n + s.len()
+                more = s != ""
+            }
+            n
+        })
+        let c = net.connect("a:1") ?? panic("connect")
+        assert(c.write(s).is_ok())
+        c.close()
+        assert_eq(c.write("x"), Err(Failed("connection is closed")))
+    }
+    assert_eq(got, [1048576])
+}
+
+test "deadlines and a closed peer" (net: virtual Net, listen: virtual Listen, clock: virtual Clock) {
+    let l = listen.on("a:1") ?? panic("listen")
+    let c = net.connect("a:1") ?? panic("connect")
+    assert_eq(c.read_within(clock, 5000), Err(Failed("timed out after 5000 ms")))
+    let s = l.accept() ?? panic("accept")
+    assert(s.write("bye").is_ok())
+    s.close()
+    assert_eq(c.read(), Ok("bye"))
+    assert_eq(c.read(), Ok(""))
+    assert_eq(c.write("x"), Err(Failed("Broken pipe")))
+    let waiting = net.connect("a:1") ?? panic("connect")
+    l.close()
+    assert_eq(waiting.read(), Ok(""))
+    assert(l.accept().is_err())
+}
+
+test "tls checks the certificate" (net: virtual Net, listen: virtual Listen) {
+    let l = listen.on_tls("localhost:443", cert(), key()) ?? panic("listen")
+    let other = listen.on_tls("api:443", cert(), key()) ?? panic("listen")
+    let trusting = net.trusting(ca()) ?? panic("ca")
+    let _ = group g {
+        g.go(|| http.serve(l, 3, |r: http.Request| http.text(200, "secret " + r.path)))
+        g.go(|| http.serve(other, 1, |_: http.Request| http.text(200, "no")))
+        assert_eq((http.get(trusting, "https://localhost/x") ?? panic("get")).body, "secret /x")
+        assert(http.get(net.trusting(key() + cert()) ?? panic("ca"), "https://localhost/x").is_err())
+        assert(http.get(trusting, "https://api/x").is_err())
+        let c = trusting.connect("localhost:443") ?? panic("connect")
+        assert(c.start_tls("localhost").is_ok())
+        assert(c.write("GET /late HTTP/1.0\r\nHost: localhost\r\n\r\n").is_ok())
+        assert((c.read() ?? "").starts_with("HTTP/1.1 200"))
+        c.close()
+    }
+}
+
+test "http2" (net: virtual Net, listen: virtual Listen) {
+    let l = listen.on("api:80") ?? panic("listen")
+    let _ = group g {
+        g.go(|| http2.serve_conn(l.accept() ?? panic("accept"), |r: http2.Request| http2.text(200, "h2 " + r.path)))
+        let c = http2.connect_plain(net, "api:80") ?? panic("connect")
+        let r = c.get("/v") ?? panic("get")
+        assert_eq((r.status, r.body.to_str()), (200, "h2 /v"))
+        c.close()
+    }
+}
+
+test "websocket" (net: virtual Net, listen: virtual Listen, rand: Rand) {
+    let l = listen.on("chat:80") ?? panic("listen")
+    let _ = group g {
+        g.go(|| http.serve_stream(l.accept() ?? panic("accept"), |r: http.Request, c: Conn| {
+            let ws = websocket.accept(r, c)?
+            websocket.fold_messages(ws, (), |_, m| match m {
+                Text(s) => {
+                    let _ = ws.send("you said " + s)
+                },
+                _ => (),
+            })
+        }))
+        let ws = websocket.connect(net, rand, "ws://chat/") ?? panic("connect")
+        assert(ws.send("hi").is_ok())
+        let got = websocket.fold_messages(ws, [], |seen, m| match m {
+            Text(s) => {
+                let _ = ws.close()
+                seen + [s]
+            },
+            _ => seen,
+        })
+        assert_eq(got, Ok(["you said hi"]))
+    }
+}
+
+test "redis, its answer in pieces" (net: virtual Net, listen: virtual Listen) {
+    let l = listen.on("cache:6379") ?? panic("listen")
+    let _ = group g {
+        g.go(|| {
+            let c = l.accept() ?? panic("accept")
+            let _ = c.read()
+            let _ = c.write("$2\r\nh")
+            let _ = c.write("i\r\n")
+            let _ = c.read()
+        })
+        let r = redis.connect(net, "cache:6379") ?? panic("connect")
+        assert_eq(r.get("k"), Ok(Some("hi")))
+        r.close()
+    }
+}

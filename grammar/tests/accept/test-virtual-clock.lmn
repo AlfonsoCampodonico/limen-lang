@@ -6,3 +6,7 @@ test "times out" (clock: virtual Clock) {
 test "with a dir" (fs: Fs, clock: virtual Clock) for n in [1, 2] {
     clock.sleep(n)
 }
+
+test "network" (net: virtual Net, listen: virtual Listen) {
+    assert(true)
+}

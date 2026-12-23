@@ -4990,7 +4990,7 @@ fn main_fn(mut self: Cg, prog: ir.Program) -> Str {
         m.push("static int wtest_index_, wtest_bench_;")
         m.push("static int64_t wbench_budget_, wbench_fixed_;")
         if !prog.benches.is_empty() {
-            m.push("static WCap* wbench_caps_[2];")
+            m.push("static WCap* wbench_caps_[3];")
             for (i, b) in prog.benches.with_index() {
                 m.push("static void wbench_{i}_(void) \{")
                 for (k, _) in b.fields.with_index() {
@@ -5049,7 +5049,8 @@ fn main_fn(mut self: Cg, prog: ir.Program) -> Str {
             m.push("  w_cov_start(files_, at_, w_cov_, {at.len()});")
         }
         m = m + ["  int fuzz_ = 1;", "  if (argc < 2) return 2;", "  if (strcmp(argv[1], \"bench\") == 0) \{", "    if (argc < 5) return 2;", "    wtest_bench_ = 1;", "    wtest_index_ = atoi(argv[2]);", "    wbench_budget_ = atoll(argv[3]);", "    wbench_fixed_ = atoll(argv[4]);", "    w_init(argc - 4, argv + 4);   /* then `--grant fs=DIR` for a bench that takes Fs */", "  } else if (strcmp(argv[1], \"fuzz\") == 0) \{", "    if (argc < 8) return 2;", "    wtest_index_ = atoi(argv[2]);", "    w_fuzz_start(argv[3], argv[4], atoll(argv[5]), atoll(argv[6]), argv[7]);", "    fuzz_ = 7;", "  } else \{", "    wtest_index_ = atoi(argv[1]);", "  }", "  if (!wtest_bench_) \{"]
-        // a test that takes `clock: virtual Clock` runs on virtual time,
+        // a test that takes `clock: virtual Clock`, or a network of its own,
+        // runs on virtual time,
         // from before any thread starts
         let virtual = prog.tests.with_index().filter(|q| {
             let (_, t) = q
