@@ -557,6 +557,14 @@ pub fn expect(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: type
             expect(mut st, cx, fx, x, b)
             st.set_type(e, want)
         },
+        // what only the functions written for a `bits` type hold
+        // (loader.bits_fns): each gives what it is annotated to
+        (ECall(ast.Expr { desc: EVar("#bits" | "#raw" | "#get" | "#set" | "#flag"), .. }, args), _) => {
+            for x in args {
+                let _ = check_expr(mut st, cx, fx, x)
+            }
+            st.set_type(e, want)
+        },
         // an integer literal where a fixed-size integer is expected is one, if it fits
         (EInt(v), TFixed(sg, bits)) => {
             if !fixed_fits(sg, bits, v) {
@@ -887,7 +895,7 @@ fn settle_units(mut st: env.State, cx: env.Cx, fx: env.Fx, op: ast.BinOp, a: ast
                 return Open
             }
             check_expr(mut st, cx, fx, b)
-            bad_operands(mut st, ast.merge(a.span, b.span), op, st.subst.repr(ta))
+            bad_operands(mut st, cx, ast.merge(a.span, b.span), op, st.subst.repr(ta))
             return Done(TErr)
         },
         _ => {
@@ -1257,6 +1265,38 @@ pub fn fixed_fits(sg: Bool, bits: Int, v: Int) -> Bool {
 pub fn does_not_fit(v: Str, sg: Bool, bits: Int) -> Str {
     let (lo, hi) = types.fixed_range(sg, bits)
     "{v} does not fit in {if sg { "an" } else { "a" }} `{types.fixed_name(sg, bits)}`, which holds {lo} to {hi}"
+}
+
+// E0167: a literal `v` too big for the bits field `f` of `bits` type `n`
+// has. A value the program computes is checked when it is stored.
+fn check_bit_literal(mut st: env.State, cx: env.Cx, n: Str, f: Str, v: ast.Expr) {
+    let k = match env.form(st.rewrites, v) {
+        EInt(k) => k,
+        EUn(Neg, x) => match env.form(st.rewrites, x) {
+            EInt(k) => -k,
+            _ => { return },
+        },
+        _ => { return },
+    }
+    check_bit_number(mut st, cx, n, f, k, st.type_of(v), v.span)
+}
+
+fn check_bit_number(mut st: env.State, cx: env.Cx, n: Str, f: Str, k: Int, t: types.Ty, sp: ast.Span) {
+    let at = match cx.structs.get(n) {
+        Some(s) => match ast.bits_of(s, f) {
+            Some(at) => at,
+            None => { return },
+        },
+        None => { return },
+    }
+    let len = ast.bit_len(at)
+    match st.subst.repr(t) {
+        TFixed(sg, w) if fixed_fits(sg, w, k) && !fixed_fits(sg, len, k) => {
+            let range = if sg { "{-(1 << (len - 1))} to {(1 << (len - 1)) - 1}" } else { "0 to {(1 << len) - 1}" }
+            st.report(diag.error("E0167", sp, "{k} does not fit in `{f}`, which has {len} bit{env.plural(len)}").note("it holds {range}"))
+        },
+        _ => {},
+    }
 }
 
 // Whether `e` needs the expected type to be checked: a closure with a
@@ -3884,6 +3924,14 @@ fn check_place(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) {
     }
 }
 
+// Whether `t` is a `bits` type.
+pub fn is_bits(st: env.State, cx: env.Cx, t: types.Ty) -> Bool {
+    match st.subst.repr(t) {
+        TNamed(n, _) => cx.structs.get(n).map(|s| s.bits.is_some()) ?? false,
+        _ => false,
+    }
+}
+
 // What cannot be changed in place even though it is a place: the target of
 // an assignment (`assign`) or a `mut` argument, after it is checked. A byte
 // of Bytes is assigned to, but is not a place to pass. A method's name is
@@ -3905,6 +3953,10 @@ fn check_target(mut st: env.State, cx: env.Cx, lhs: ast.Expr, assign: Bool) {
         },
         EIndex(b, _) if st.subst.repr(st.type_of(b)) == TBytes && !assign => {
             let d = diag.error("E0209", lhs.span, "a byte of `Bytes` cannot be passed as `mut`").note("assign it instead: `b[i] = x`")
+            st.report(d)
+        },
+        EField(r, f, _) if !assign && is_bits(st, cx, st.type_of(r)) => {
+            let d = diag.error("E0209", lhs.span, "`{f}` is some bits of an integer, so it cannot be passed as `mut`").note("change a copy and store it: `let mut v = x.{f}`, then `x.{f} = v`")
             st.report(d)
         },
         EIndex(b, _) if is_simd(st, st.type_of(b)) => {
@@ -4514,7 +4566,11 @@ fn check_bin_rest(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, op: as
     // a refined value is its base in an operation: `p + 1` and `p < q` are
     // an `Int`'s
     let ta = unrefined(st, ta0)
-    match op_method(op) {
+    let called = match op_method(op) {
+        Some(m) => Some(m),
+        None => flag_op(op),
+    }
+    match called {
         Some(m) if user_op(st, cx, ta, m) => {
             return user_bin(mut st, cx, fx, e, op, m, a, b, ta)
         },
@@ -4586,7 +4642,7 @@ fn check_bin_rest(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, op: as
                 _ => if simd_ok(op, lane) {
                     st.subst.repr(ta)
                 } else {
-                    bad_operands(mut st, sp, op, st.subst.repr(ta))
+                    bad_operands(mut st, cx, sp, op, st.subst.repr(ta))
                     TErr
                 },
             }
@@ -4638,7 +4694,7 @@ fn check_bin_rest(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, op: as
                 Add => match t {
                     TInt | TFloat | TFloat32 | TStr | TBytes | TFixed(_, _) | TUnits(..) | TList(_) | TErr | TVar(_) => t,
                     _ => {
-                        bad_operands(mut st, sp, op, t)
+                        bad_operands(mut st, cx, sp, op, t)
                         TErr
                     },
                 },
@@ -4653,20 +4709,20 @@ fn check_bin_rest(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, op: as
                 Sub | Mul | Div => match t {
                     TInt | TFloat | TFloat32 | TFixed(_, _) | TErr | TVar(_) => t,
                     _ => {
-                        bad_operands(mut st, sp, op, t)
+                        bad_operands(mut st, cx, sp, op, t)
                         TErr
                     },
                 },
                 Mod | BitAnd | BitOr | BitXor | Shl | Shr => match t {
                     TInt | TFixed(_, _) | TErr | TVar(_) => t,
                     _ => {
-                        bad_operands(mut st, sp, op, t)
+                        bad_operands(mut st, cx, sp, op, t)
                         TErr
                     },
                 },
                 Lt | Le | Gt | Ge => {
                     if unordered(st, cx, t).is_some() {
-                        bad_operands(mut st, sp, op, t)
+                        bad_operands(mut st, cx, sp, op, t)
                     }
                     TBool
                 },
@@ -4679,7 +4735,7 @@ fn check_bin_rest(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, op: as
                                 TBool
                             },
                             None => {
-                                bad_operands(mut st, sp, op, t)
+                                bad_operands(mut st, cx, sp, op, t)
                                 TBool
                             },
                         },
@@ -4738,10 +4794,11 @@ fn simd_ok(op: ast.BinOp, lane: types.Ty) -> Bool {
     }
 }
 
-fn bad_operands(mut st: env.State, sp: ast.Span, op: ast.BinOp, t: types.Ty) {
+fn bad_operands(mut st: env.State, cx: env.Cx, sp: ast.Span, op: ast.BinOp, t: types.Ty) {
     let d = diag.error("E0201", sp, "operator `{op_name(op)}` cannot be applied to `{st.show(t)}`")
     // a program's own type gets the operator from a method
     match (t, op_method(op)) {
+        (TNamed(n, _), _) if cx.structs.get(n).map(|s| s.bits.is_some()) ?? false && flag_op(op).is_some() => st.report(d.note("a `bits` type is a flag set, which has `|`, `&`, `^` and `-`, when every field is a `Bool`; use `to_bits()` for the integer of any other")),
         (TNamed(n, _), Some(m)) if builtins.type_name(t).is_none() => st.report(d.note("`{n}` has no method `{m}`; {op_shape_short(n, m)} gives it `{op_name(op)}`")),
         (TUnits(b, _), _) if is_whole(b) => st.report(d.note("`.value()` gives the number without its unit")),
         _ => st.report(d),
@@ -4760,6 +4817,17 @@ fn op_method(op: ast.BinOp) -> Option[Str] {
         Mod => Some("rem"),
         Eq | Ne => Some("eq"),
         Lt | Le | Gt | Ge => Some("lt"),
+        _ => None,
+    }
+}
+
+// The method written for a flag set (loader.bits_fns) that `op` calls.
+fn flag_op(op: ast.BinOp) -> Option[Str] {
+    match op {
+        BitOr => Some("or$"),
+        BitAnd => Some("and$"),
+        BitXor => Some("xor$"),
+        Sub => Some("sub"),
         _ => None,
     }
 }
@@ -4848,7 +4916,7 @@ fn op_shape(n: Str, m: Str) -> Str {
 fn user_bin(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, op: ast.BinOp, m: Str, a: ast.Expr, b: ast.Expr, ta: types.Ty) -> types.Ty {
     let sp = e.span
     match op {
-        Add | Sub | Mul | Div | Mod | Eq | Lt => {
+        Add | Sub | Mul | Div | Mod | Eq | Lt | BitOr | BitAnd | BitXor => {
             st.rewrite(e, EMethod(a, m, sp, [b]))
             op_call(mut st, cx, fx, e, op_name(op), m, a, [b], ta)
         },
@@ -5014,6 +5082,7 @@ fn check_field_inits(mut st: env.State, cx: env.Cx, fx: env.Fx, name: Str, decl:
                     st.plat_use(cx, f.name, name + "." + f.name, f.span)
                 }
                 expect(mut st, cx, fx, f.value, st.subst.subst(inst, ft))
+                check_bit_literal(mut st, cx, name, f.name, f.value)
             },
             None => {
                 let d = extra_notes(st, f.name).fold(diag.error("E0103", f.span, "struct `{name}` has no field `{f.name}`"), |d, n| d.note(n))
@@ -5402,7 +5471,7 @@ fn check_pat(mut st: env.State, cx: env.Cx, fx: env.Fx, t: types.Ty, p: ast.Pat)
     let mut fx = fx
     let bind = |fx: env.Fx, n: Str, ty: types.Ty, span: ast.Span| fx.bind(n, env.Var { ty, mutable: false, span, kind: KPat })
     match p.desc {
-        PWild => fx,
+        PWild | PMask(_) => fx,
         PBind(n) => bind(fx, n, t, p.span),
         PInt(_) | PStr(_) if is_refined(st, t) => {
             let b = unrefined(st, t)
@@ -5535,6 +5604,12 @@ fn check_struct_pat(mut st: env.State, cx: env.Cx, fx: env.Fx, t: types.Ty, p: a
             },
         }
         fx = check_pat(mut st, cx, fx, ft, f.pat)
+        for q in exhaust.alternatives(f.pat) {
+            match q.desc {
+                PInt(k) => check_bit_number(mut st, cx, name, f.name, k, ft, q.span),
+                _ => {},
+            }
+        }
     }
     let missing = decl.filter(|f| !seen.contains(f.0))
     let hides = shown.len() < decl.len()
@@ -5886,6 +5961,13 @@ fn check_stmt(mut st: env.State, cx: env.Cx, fx: env.Fx, s: ast.Stmt) -> (Bool, 
                 _ => lt,
             }
             expect(mut st, cx, fx, rhs, want)
+            match env.form(st.rewrites, lhs) {
+                EField(r, f, _) => match st.subst.repr(st.type_of(r)) {
+                    TNamed(n, _) => check_bit_literal(mut st, cx, n, f, rhs),
+                    _ => {},
+                },
+                _ => {},
+            }
             (false, fx)
         },
         SExpr(e) => {

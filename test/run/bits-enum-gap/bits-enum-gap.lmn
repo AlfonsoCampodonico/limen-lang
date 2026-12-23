@@ -1,0 +1,11 @@
+enum Three {
+    A,
+    B,
+    C,
+}
+
+bits R: UInt8 {
+    t: Three at 0..=1,
+}
+
+fn main(root: Root) {}

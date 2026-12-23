@@ -1,0 +1,6 @@
+@derive(shape)
+bits A: UInt8 {
+    a: Bool at 0,
+}
+
+fn main(root: Root) {}

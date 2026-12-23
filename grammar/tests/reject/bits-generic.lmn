@@ -1,0 +1,1 @@
+bits A[T]: UInt8 { a: Bool at 0 }

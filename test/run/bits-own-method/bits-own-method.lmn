@@ -1,0 +1,7 @@
+bits A: UInt8 {
+    a: Bool at 0,
+}
+
+fn sub(self: A, o: A) -> A { self }
+
+fn main(root: Root) {}

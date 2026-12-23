@@ -324,6 +324,25 @@ fn pat(ix: Ix, mut acc: List[Occ], env: List[(Str, Str)], p: ast.Pat) -> List[(S
     }
 }
 
+// `TcpFlags.syn` and `TcpFlags.from_bits`, which became the functions
+// `TcpFlags$flag$syn` and `TcpFlags$from_bits` (loader.bits_fns): a use of
+// the type, and of the field.
+fn bits_ref(ix: Ix, mut acc: List[Occ], n: Str, sp: ast.Span) {
+    let k = n.index_of("$") ?? 0
+    let t = n.slice(0, k)
+    match ix.decls.structs.get(t) {
+        Some(s) if s.bits.is_some() => {
+            type_ref(ix, mut acc, t, sp)
+            let flag = t + "$flag$"
+            if n.starts_with(flag) {
+                let f = n.slice(flag.len(), n.len())
+                use_of(ix, mut acc, "d:" + t + "#" + f, f, sp)
+            }
+        },
+        _ => {},
+    }
+}
+
 fn opt_expr(ix: Ix, mut acc: List[Occ], env: List[(Str, Str)], e: Option[ast.Expr]) {
     match e {
         Some(x) => expr(ix, mut acc, env, x),
@@ -386,6 +405,7 @@ fn expr(ix: Ix, mut acc: List[Occ], env: List[(Str, Str)], e: ast.Expr) {
         EVar(n) => {
             // a name the compiler made up
             if n.contains("$") {
+                bits_ref(ix, mut acc, n, e.span)
                 return
             }
             match lookup(env, n) {

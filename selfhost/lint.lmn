@@ -902,7 +902,7 @@ pub fn program(p: loader.Program, c: typecheck.Checked, files: List[diag.Source]
     let mut lt = Lint { files, state: c.state, bindings: [], diags: [], temps: map(), names: map(), values: map(), caps: [], requires }
     for it in p.items {
         match it {
-            IFn(d) => if (own.get(d.span.file) ?? false) && !d.name.contains("$") && !p.forwarders.contains(d.name) {
+            IFn(d) => if (own.get(d.span.file) ?? false) && !ast.by_compiler(d) && !p.forwarders.contains(d.name) {
                 function(mut lt, d, iface_methods)
             },
             _ => {},

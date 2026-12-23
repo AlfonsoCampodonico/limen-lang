@@ -1,0 +1,22 @@
+bits F: UInt8 {
+    a: Bool at 0,
+    b: Bool at 1,
+    c: Bool at 2,
+}
+
+@const
+fn mask() -> F { F.a | F.c }
+
+fn main(root: Root) {
+    let mut f = F.a | F.b & F.c ^ F.b
+    f = f - F.a
+    let g = Some(f)
+    root.stdout.print("{f} {mask()} {g?.b} {F.a == F.a | F.b} {f != F.a} {f >= F.a}")
+    let fs = shared(F.a)
+    fs.update(|x| { x with b: true })
+    let (x, y) = (F.a, F.b)
+    root.stdout.print("{fs.get()} {(x | y).contains(x)}")
+    let ch = channel(1)
+    ch.send(F.c)
+    root.stdout.print("{ch.recv()}")
+}

@@ -865,7 +865,7 @@ fn c_callers(items: List[ast.Item], packages: List[(Str, Str)]) -> List[Str] {
 // is the program's own when its module (the name before the first `.`) is
 // neither a standard library module nor a dependency's.
 fn listed(p: loader.Program, all: Bool, i: typecheck.FnInfo) -> Bool {
-    if i.name.contains("$") {
+    if i.made {
         return false
     }
     if all {

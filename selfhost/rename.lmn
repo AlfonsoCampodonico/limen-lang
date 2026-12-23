@@ -208,6 +208,11 @@ pub fn is_public(i: ast.Item) -> Bool {
     }
 }
 
+// A function written in loading, by name, before it exists.
+fn stub(name: Str, span: ast.Span, public: Bool) -> ast.Item {
+    IFn(ast.FnDecl { name, span, generics: [], params: [], ret: None, body: ast.Block { stmts: [], tail: None, span }, test: None, bench: false, fuzz: None, virtual: [], table: None, forall: [], contracts: [], public, bounds: [], foreign: None, deprecated: None, plat: None, convert: None, export: None, konst: None })
+}
+
 // A module's items by name, methods left out; a later one wins.
 pub fn own_items(items: List[ast.Item]) -> Map[Str, ast.Item] {
     let mut own: Map[Str, ast.Item] = map()
@@ -220,15 +225,18 @@ pub fn own_items(items: List[ast.Item]) -> Map[Str, ast.Item] {
                     own[d.name + "$" + h] = i
                 }
             }
+            // and those written for a `bits` type (loader.bits_fns)
+            if let IStruct(s) = i && s.bits.is_some() {
+                own[s.name + "$from_bits"] = stub(s.name + "$from_bits", s.span, s.public)
+            }
             // and those of an interface method's contracts (loader.vias),
             // functions that do not exist yet: each stands for itself
             if let IIface(f) = i {
-                let stub = |name: Str| IFn(ast.FnDecl { name, span: f.span, generics: [], params: [], ret: None, body: ast.Block { stmts: [], tail: None, span: f.span }, test: None, bench: false, fuzz: None, virtual: [], table: None, forall: [], contracts: [], public: f.public, bounds: [], foreign: None, deprecated: None, plat: None, convert: None, export: None, konst: None })
                 for c in f.contracts {
                     let via = f.name + "$" + c.0 + "$via"
-                    own[via] = stub(via)
+                    own[via] = stub(via, f.span, f.public)
                     for h in ["requires", "ensures", "body", "post"] {
-                        own[via + "$" + h] = stub(via + "$" + h)
+                        own[via + "$" + h] = stub(via + "$" + h, f.span, f.public)
                     }
                 }
             }
@@ -981,6 +989,63 @@ fn refined_value(mut st: State, e: ast.Expr, q: Str, tn: Str, tsp: ast.Span, nam
     }
 }
 
+// The `bits` type `n` of this module.
+fn own_bits(cx: Context, n: Str) -> Option[ast.StructDecl] {
+    match cx.own.get(n) {
+        Some(IStruct(s)) if s.bits.is_some() => Some(s),
+        _ => None,
+    }
+}
+
+fn module_bits(cx: Context, a: Str, n: Str) -> Option[ast.StructDecl] {
+    let m = cx.mods.get(a)?
+    let found = m.items.flat_map(|i| match i {
+        IStruct(s) if s.name == n && s.bits.is_some() => [s],
+        _ => [],
+    })
+    found.get(0)
+}
+
+// `LineControl.from_bits` and, on a flag set, `TcpFlags.syn`, for the
+// `bits` type `s` (qualified `q`), with `args` when it is called: the
+// functions written for it (loader.bits_fns).
+fn bits_member(mut st: State, e: ast.Expr, q: Str, s: ast.StructDecl, tsp: ast.Span, name: Str, nsp: ast.Span, args: Option[List[ast.Expr]]) -> ast.Expr {
+    let span = ast.merge(tsp, nsp)
+    if name == "from_bits" {
+        return match args {
+            Some(xs) => {
+                let callee = st.node(EVar(q + "$from_bits"), span)
+                set(e, ECall(callee, xs))
+            },
+            None => set(e, EVar(q + "$from_bits")),
+        }
+    }
+    let flags = ast.is_flags(s)
+    let own = s.fields.any(|f| f.name == name)
+    if flags && own && args.is_none() {
+        let callee = st.node(EVar(q + "$flag$" + name), span)
+        return set(e, ECall(callee, []))
+    }
+    let msg = if own && flags {
+        "`{s.name}.{name}` is a value, not a function"
+    } else if own {
+        "`{s.name}` is not a flag set, so it has no `{s.name}.{name}`"
+    } else if flags {
+        "`{s.name}` has no flag `{name}`"
+    } else {
+        "`{s.name}` is a `bits` type; its one function is `{s.name}.from_bits`"
+    }
+    let d = diag.error("E0108", span, msg)
+    st.fail(if own && !flags {
+        d.note("a `bits` type is a flag set when every field is a `Bool`; `{s.name}.from_bits(n)` makes any other from its integer")
+    } else if own {
+        d.note("write it without the parentheses")
+    } else {
+        d
+    })
+    e
+}
+
 // `r.name(args)`: a function or a variant of a module when `r` names
 // one, a variant of an enum of this module when `r` names that.
 fn method(mut st: State, cx: Context, locals: List[Str], e: ast.Expr, r: ast.Expr, name: Str, nsp: ast.Span, args: List[ast.Expr]) -> ast.Expr {
@@ -1000,6 +1065,24 @@ fn method(mut st: State, cx: Context, locals: List[Str], e: ast.Expr, r: ast.Exp
         EVar(tn) if !locals.contains(tn) && own_refined(cx, tn) => {
             let args = exprs(mut st, cx, locals, args)
             refined_call(mut st, e, qual(cx.module, tn), tn, r.span, name, nsp, args)
+        },
+        // `uart.LineControl.from_bits(n)`, `LineControl.from_bits(n)`
+        EField(ast.Expr { desc: EVar(a), .. }, tn, _) if is_module(cx, locals, a) && module_bits(cx, a, tn).is_some() => {
+            let args = exprs(mut st, cx, locals, args)
+            match (cx.mods.get(a), module_bits(cx, a, tn)) {
+                (Some(m), Some(s)) => {
+                    let _ = member(mut st, m, tn, nsp)
+                    bits_member(mut st, e, qual(m, tn), s, r.span, name, nsp, Some(args))
+                },
+                _ => e,
+            }
+        },
+        EVar(tn) if !locals.contains(tn) && own_bits(cx, tn).is_some() => {
+            let args = exprs(mut st, cx, locals, args)
+            match own_bits(cx, tn) {
+                Some(s) => bits_member(mut st, e, qual(cx.module, tn), s, r.span, name, nsp, Some(args)),
+                None => e,
+            }
         },
         EVar(a) if is_module(cx, locals, a) => {
             let args = exprs(mut st, cx, locals, args)
@@ -1092,6 +1175,18 @@ fn field(mut st: State, cx: Context, locals: List[Str], e: ast.Expr, r: ast.Expr
         },
         // `Port.from`, for a refined type of this module, as a value
         EVar(tn) if !locals.contains(tn) && own_refined(cx, tn) => refined_value(mut st, e, qual(cx.module, tn), tn, r.span, name, nsp),
+        // `net.TcpFlags.syn`, `TcpFlags.syn`: a flag of a flag set
+        EField(ast.Expr { desc: EVar(a), .. }, tn, _) if is_module(cx, locals, a) && module_bits(cx, a, tn).is_some() => match (cx.mods.get(a), module_bits(cx, a, tn)) {
+            (Some(m), Some(s)) => {
+                let _ = member(mut st, m, tn, nsp)
+                bits_member(mut st, e, qual(m, tn), s, r.span, name, nsp, None)
+            },
+            _ => e,
+        },
+        EVar(tn) if !locals.contains(tn) && own_bits(cx, tn).is_some() => match own_bits(cx, tn) {
+            Some(s) => bits_member(mut st, e, qual(cx.module, tn), s, r.span, name, nsp, None),
+            None => e,
+        },
         EVar(a) if is_module(cx, locals, a) => {
             let m = match cx.mods.get(a) {
                 Some(m) => m,

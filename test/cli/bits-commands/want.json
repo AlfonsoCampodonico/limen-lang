@@ -1,0 +1,44 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "fmt",
+      "run": [
+        "limen",
+        "fmt",
+        "bits.lmn"
+      ],
+      "exit": 0,
+      "stdout": "// Bits by name.\n\n// How a port behaves.\npub enum Mode {\n    Off,\n    On @value(3),\n    Rest(UInt8),\n}\n\n// The control register.\npub bits Ctrl: UInt32 {\n    // on or not\n    ready: Bool at 0,\n    mode: Mode at 4..=5,\n    level: UInt8 at 8..=10 @deprecated(\"use mode\"),  // three bits\n}\n\n@derive(show)\npub bits Perm: UInt8 {\n    read: Bool at 0,\n    write: Bool at 1,\n}\n\npub fn on(c: Ctrl) -> Ctrl { { c with ready: true } }\n\nfn main(root: Root) { root.stdout.print(\"{on(Ctrl.from_bits(0)).to_bits()} {Perm.read | Perm.write}\") }\n"
+    },
+    {
+      "name": "fmt-again",
+      "run": [
+        "sh",
+        "-c",
+        "limen fmt bits.lmn > out.lmn && limen fmt --check out.lmn"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "doc",
+      "run": [
+        "limen",
+        "doc",
+        "out.lmn"
+      ],
+      "exit": 0,
+      "stdout": "# Module `out`\n\nBits by name.\n\n## Types\n\n### enum `Mode`\n\n```limen\npub enum Mode {\n    Off,\n    On @value(3),\n    Rest(UInt8),\n}\n```\n\nHow a port behaves.\n\n### bits `Ctrl`\n\n```limen\npub bits Ctrl: UInt32 {\n    ready: Bool at 0,\n    mode: Mode at 4..=5,\n    level: UInt8 at 8..=10 @deprecated(\"use mode\"),\n}\n```\n\nThe control register.\n\n- `ready`: on or not\n\n### bits `Perm`\n\n```limen\npub bits Perm: UInt8 {\n    read: Bool at 0,\n    write: Bool at 1,\n}\n```\n\n## Functions\n\n### fn `on`\n\n```limen\npub fn on(c: Ctrl) -> Ctrl\n```\n"
+    },
+    {
+      "name": "caps",
+      "run": [
+        "limen",
+        "caps",
+        "bits.lmn"
+      ],
+      "exit": 0,
+      "stdout": "on            pure\nmain          Root\nPerm::to_str  pure\n"
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "bits-shared.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "F { a: false, b: true, c: false } F { a: true, b: false, c: true } Some(true) false true true\nF { a: true, b: true, c: false } true\nSome(F { a: false, b: false, c: true })\n",
+  "stderr": "",
+  "exit": 0,
+  "native_only": true
+}

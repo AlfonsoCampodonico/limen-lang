@@ -2868,6 +2868,7 @@ fn pat_ok(mut self: Mc, t: types.Ty, p: ast.Pat) -> Bool {
             }
             ok
         },
+        PMask(_) => false,
         PAs(q, _, _) => self.pat_ok(t, q),
         POr(alts) => {
             let mut ok = true
@@ -2944,6 +2945,7 @@ fn pat(mut self: Mc, v: ir.Var, path: List[Hop], t: types.Ty, p: ast.Pat, mut fa
                 self.pat(v, path + [Deref, Off(24), Deref, Off(i * es)], el, q, mut fails)
             }
         },
+        PMask(_) => panic("mc.pat: a mask, which pat_ok refuses"),
         PAs(q, _, _) => self.pat(v, path, t, q, mut fails),
         POr(alts) => {
             let mut oks: List[Int] = []
