@@ -1,0 +1,37 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "run": [
+        "limen",
+        "check",
+        "@TEST@/../examples/database_operator/main.lmn"
+      ],
+      "exit": 0
+    },
+    {
+      "run": [
+        "limen",
+        "test",
+        "--native",
+        "@TEST@/../examples/database_operator/reconcile.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "9 tests, 0 failed"
+      ]
+    },
+    {
+      "run": [
+        "limen",
+        "test",
+        "--native",
+        "@TEST@/../examples/database_operator/server.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "1 test, 0 failed"
+      ]
+    }
+  ]
+}

@@ -573,19 +573,11 @@ fn crashes(log: Log) -> fn(supervisor.Event) {
 
 // ---------- leading ----------
 // Replicas take turns through a Lease: one acts, the others wait to take
-// over. The leader renews the lease every `renew_ms`; another replica takes
-// it once it has gone `kube.lease`'s 15 s without a renewal. A leader that
-// cannot renew it for `give_up_ms` stops acting and exits with an error, so
-// Kubernetes starts it again as a follower, before another replica can
-// take over.
-
-fn renew_ms() -> Int[ms] {
-    2s
-}
-
-fn give_up_ms() -> Int[ms] {
-    10s
-}
+// over (`wait_to_lead`). The leader renews the lease every 2 s
+// (`keep_leading`); another replica takes it once it has gone `kube.lease`'s
+// 15 s without a renewal. A leader that cannot renew it for 10 s, refused or
+// not answered, stops acting and exits with an error, so Kubernetes starts
+// it again as a follower, before another replica can take over.
 
 // Wait to lead, then operate, renewing the lease, until stopped (Ok, the
 // lease given up) or the lease is lost (Err).
@@ -593,7 +585,7 @@ fn follow(log: Log, client: kube.Client, first: kube.Lease, stop: Chan[()], cloc
     let mut k = client
     let mut lease = first
     log("waiting to lead, as {lease.identity()}")
-    if !wait_to_lead(log, mut k, mut lease, stop, clock) {
+    if !k.wait_to_lead(mut lease, clock, stop, log) {
         return Ok(())
     }
     log("leading, as {lease.identity()} (the lease has changed hands {lease.transitions()} times)")
@@ -603,13 +595,7 @@ fn follow(log: Log, client: kube.Client, first: kube.Lease, stop: Chan[()], cloc
     let renewal = supervisor.child("lease", supervisor.Always, |stop| {
         let mut mine = k
         let mut held = lease
-        if let Some(why) = keep_leading(log, mut mine, mut held, stop, clock) {
-            return Err(Failed(why))
-        }
-        match mine.step_down(mut held, clock.now_ms()) {
-            Ok(()) => log("gave up the lease"),
-            Err(e) => log("could not give up the lease: {e.message()}"),
-        }
+        mine.keep_leading(mut held, clock, stop, log)?
         Ok(())
     })
     let sites = supervisor.nested("sites", clock, supervisor.OneForOne, parts(log, k, clock))
@@ -620,54 +606,6 @@ fn follow(log: Log, client: kube.Client, first: kube.Lease, stop: Chan[()], cloc
             _ => e.last.line(),
         }),
     }
-}
-
-// Try to lead every `renew_ms` until this replica does (true) or `stop`
-// closes (false).
-fn wait_to_lead(log: Log, mut k: kube.Client, mut lease: kube.Lease, stop: Chan[()], clock: Clock) -> Bool {
-    let mut holder = ""
-    while true {
-        match k.lead(mut lease, clock.now_ms()) {
-            Ok(true) => { return true },
-            Ok(false) => {
-                if lease.holder() != holder {
-                    holder = lease.holder()
-                    log("{holder} leads")
-                }
-            },
-            Err(e) => log("lead: {e.message()}"),
-        }
-        select {
-            clock.after(renew_ms()) => (),
-            stop.recv() => { return false },
-        }
-    }
-    false
-}
-
-// Renew the lease every `renew_ms` until `stop` closes (None) or it is
-// lost (Some, why): another replica took it, or it could not be renewed
-// for `give_up_ms`.
-fn keep_leading(log: Log, mut k: kube.Client, mut lease: kube.Lease, stop: Chan[()], clock: Clock) -> Option[Str] {
-    let mut renewed = clock.now_ms()
-    while true {
-        select {
-            clock.after(renew_ms()) => (),
-            stop.recv() => { return None },
-        }
-        let now = clock.now_ms()
-        match k.lead(mut lease, now) {
-            Ok(true) => { renewed = now },
-            Ok(false) => { return Some("lost the lease to {lease.holder()}") },
-            Err(e) => {
-                log("renewing the lease: {e.message()}")
-                if now - renewed >= give_up_ms() {
-                    return Some("could not renew the lease for {(now - renewed) / 1000} s")
-                }
-            },
-        }
-    }
-    None
 }
 
 // ---------- tests ----------
@@ -901,7 +839,8 @@ test "a panic in a sync stops neither the operator nor the site" (net: virtual N
     assert_eq(changes.get().last(), Some("PATCH /apis/limen.dev/v1/namespaces/web/staticsites/hello/status"))
 }
 
-test "the leader stops before another can lead" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, faults: Faults) {
+// refused, and with no answer at all, as when the network is cut
+test "the leader stops before another can lead" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, faults: Faults) for answers in [true, false] {
     let l = listen.on("api:80") ?? panic("cannot listen")
     let changes: Shared[List[Str]] = shared([])
     let closed: Chan[()] = channel(0)
@@ -919,7 +858,11 @@ test "the leader stops before another can lead" (net: virtual Net, listen: virtu
         // the lease, and the site's four
         wait_for(clock, changes, 5)
         cut.set(clock.now_ms())
-        faults.refuse("api:80")
+        if answers {
+            faults.refuse("api:80")
+        } else {
+            faults.silent("api:80")
+        }
     }
 }
 

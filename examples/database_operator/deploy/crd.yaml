@@ -1,0 +1,83 @@
+# The custom resource the operator serves. `limen gen deploy/crd.yaml
+# -o database.lmn` writes its types: run it again after a change here.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: databases.limen.dev
+spec:
+  group: limen.dev
+  scope: Namespaced
+  names:
+    kind: Database
+    plural: databases
+    singular: database
+    shortNames: [pgdb]
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - { name: Database, type: string, jsonPath: .status.database }
+        - { name: Ready, type: string, jsonPath: '.status.conditions[?(@.type=="Ready")].status' }
+        - { name: Reason, type: string, jsonPath: '.status.conditions[?(@.type=="Ready")].reason' }
+        - { name: Age, type: date, jsonPath: .metadata.creationTimestamp }
+      schema:
+        openAPIV3Schema:
+          type: object
+          description: A database on the Postgres server the operator manages, with a role that owns it and a Secret with the role's password.
+          properties:
+            spec:
+              type: object
+              default: {}
+              # name may be left out, and then stays so
+              x-kubernetes-validations:
+                - rule: has(self.name) == has(oldSelf.name) && (!has(self.name) || self.name == oldSelf.name)
+                  message: name cannot change; make another Database
+              properties:
+                name:
+                  type: string
+                  description: The name of the database and of its role. NAMESPACE_NAME, with `-` as `_`, when left out.
+                  pattern: '^[a-z][a-z0-9_]*$'
+                  maxLength: 63
+                secretName:
+                  type: string
+                  description: The Secret with host, port, database, username, password and url. NAME-db when left out.
+                  minLength: 1
+                  maxLength: 253
+                connectionLimit:
+                  type: integer
+                  description: How many connections it takes at once. As many as the server does when left out.
+                  minimum: 1
+                  maximum: 10000
+                extensions:
+                  type: array
+                  description: Extensions to install. One taken off the list stays installed.
+                  maxItems: 32
+                  items: { type: string }
+                deletionPolicy:
+                  type: string
+                  description: Whether deleting this Database drops the database and its data, or leaves them on the server.
+                  enum: [Retain, Delete]
+                  default: Retain
+            status:
+              type: object
+              properties:
+                observedGeneration: { type: integer }
+                database: { type: string }
+                secretName: { type: string }
+                conditions:
+                  type: array
+                  x-kubernetes-list-type: map
+                  x-kubernetes-list-map-keys: [type]
+                  items:
+                    type: object
+                    required: [type, status, reason, message, lastTransitionTime]
+                    properties:
+                      type: { type: string }
+                      status: { type: string }
+                      reason: { type: string }
+                      message: { type: string }
+                      lastTransitionTime: { type: string, format: date-time }
+                      observedGeneration: { type: integer }

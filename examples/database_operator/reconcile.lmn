@@ -1,0 +1,461 @@
+// One Database, brought in step: its role and database on the server, its
+// Secret, its finalizer and its status.
+use base64
+use database
+use hex
+use http
+use json
+use k8s
+use kube
+use secret
+use server
+use time
+
+pub type Log = fn(Str) -> ()
+
+// What a reconciler needs. `k` is its own copy of the client.
+pub struct Operator {
+    pub log: Log,
+    pub server: server.Server,
+    pub rand: Rand,
+    pub clock: Clock,
+    // the pod's name, on the events it makes
+    pub identity: Str,
+}
+
+// Who writes what the operator writes (the field manager).
+fn manager() -> Str {
+    "limen-database-operator"
+}
+
+fn finalizer() -> Str {
+    "limen.dev/database"
+}
+
+// What the objects made for a Database are found by.
+pub fn label() -> (Str, Str) {
+    ("app.kubernetes.io/managed-by", manager())
+}
+
+pub fn collection() -> Str {
+    "/apis/limen.dev/v1/databases"
+}
+
+// A Database in sync is looked at again this often, for what the operator
+// does not see change: the server.
+fn resync() -> Int[ms] {
+    5min
+}
+
+// ---------- what a Database asks for ----------
+
+pub struct Asked {
+    pub namespace: Str,
+    pub name: Str,
+    pub uid: Str,
+    pub generation: Int,
+    pub database: Str,
+    pub secret_name: Str,
+    pub connection_limit: Option[Int],
+    pub extensions: List[Str],
+    pub drops: Bool,
+    pub status: Option[database.DatabaseStatus],
+}
+
+pub fn asked(d: database.Database) -> Result[Asked, Str] {
+    let meta = d.metadata ?? { return Err("no metadata") }
+    let namespace = meta.namespace ?? { return Err("no namespace") }
+    let name = meta.name ?? { return Err("no name") }
+    let spec = d.spec ?? database.database_spec()
+    let made = "{namespace}_{name}".replace("-", "_").replace(".", "_")
+    Ok(Asked {
+        namespace,
+        name,
+        uid: meta.uid ?? "",
+        generation: meta.generation ?? 0,
+        database: match spec.name {
+            Some(n) => n,
+            None => made,
+        },
+        secret_name: match spec.secret_name {
+            Some(n) => n,
+            None => "{name}-db",
+        },
+        connection_limit: match spec.connection_limit {
+            Some(n) => Some(n + 0),
+            None => None,
+        },
+        extensions: spec.extensions ?? [],
+        drops: spec.deletion_policy == Some("Delete"),
+        status: d.status,
+    })
+}
+
+// What is wrong with it that the CustomResourceDefinition cannot say.
+fn problem(a: Asked) -> Option[Str] {
+    if a.database.len() > 63 {
+        return Some("the name {a.database} is longer than Postgres's 63 characters; set spec.name")
+    }
+    let first = a.database.bytes()[0]
+    if first < 97 || first > 122 {
+        return Some("the name {a.database} does not start with a letter; set spec.name")
+    }
+    if a.database.starts_with("pg_") || a.database == "postgres" {
+        return Some("the name {a.database} is Postgres's own; set another spec.name")
+    }
+    None
+}
+
+fn key(a: Asked) -> Str {
+    "{a.namespace}/{a.name}"
+}
+
+fn owner(a: Asked) -> server.Owner {
+    server.Owner { key: key(a), uid: a.uid }
+}
+
+// ---------- the Secret ----------
+
+fn secret_path(a: Asked) -> Str {
+    "/api/v1/namespaces/{a.namespace}/secrets/{a.secret_name}"
+}
+
+// The password in the Secret as the API gave it (`code`, `v`): None when
+// there is none to use, an Err when the Secret is someone else's.
+fn password_in(a: Asked, code: Int, v: json.Value) -> Result[Option[secret.Secret[Str]], Str] {
+    if code == 404 {
+        return Ok(None)
+    }
+    if code != 200 {
+        return Err("GET {secret_path(a)}: {code}")
+    }
+    let s: k8s.Secret = json.from_value(v).map_error(|e| "Secret {a.secret_name}: {e}")?
+    let owners = s.metadata?.owner_references ?? []
+    if !owners.any(|o| o.uid == a.uid) {
+        return Err("the Secret {a.secret_name} exists and was not made for this Database")
+    }
+    let coded = s.data?.get("password") ?? { return Ok(None) }
+    match base64.decode(coded) {
+        Ok(b) if b.len() > 0 => Ok(Some(secret.hide(b.to_str()))),
+        _ => Ok(None),
+    }
+}
+
+fn new_password(rand: Rand) -> secret.Secret[Str] {
+    secret.hide(hex.encode(rand.bytes(20)))
+}
+
+fn secret_for(a: Asked, values: Map[Str, Str]) -> k8s.Secret {
+    let mut data = map()
+    for (k, v) in values.entries() {
+        data[k] = base64.encode_str(v)
+    }
+    let mut labels = map()
+    let (l, who) = label()
+    labels[l] = who
+    labels["limen.dev/database"] = a.name
+    k8s.secret(
+        metadata: Some(k8s.object_meta(
+            name: Some(a.secret_name),
+            namespace: Some(a.namespace),
+            labels: Some(labels),
+            owner_references: Some([k8s.owner_reference("limen.dev/v1", "Database", a.name, a.uid, controller: Some(true))]),
+        )),
+        data: Some(data),
+        type: Some("Opaque"),
+    )
+}
+
+// ---------- the status ----------
+
+struct State {
+    ready: Bool,
+    reason: Str,
+    message: Str,
+}
+
+// The status to write, or None when the object says it already.
+fn status_for(a: Asked, s: State, now: Str) -> Option[database.DatabaseStatus] {
+    let ready = if s.ready { "True" } else { "False" }
+    let before = (a.status?.conditions ?? []).find(|c| c.type_ == "Ready")
+    if let Some(c) = before {
+        if c.status == ready && c.reason == s.reason && c.message == s.message && a.status?.observed_generation == Some(a.generation) {
+            return None
+        }
+    }
+    // when it last became ready or stopped being so
+    let since = match before {
+        Some(c) if c.status == ready => c.last_transition_time,
+        _ => now,
+    }
+    let c = database.database_status_condition("Ready", ready, s.reason, s.message, since, observed_generation: Some(a.generation))
+    Some(database.database_status(
+        observed_generation: Some(a.generation),
+        database: Some(a.database),
+        secret_name: Some(a.secret_name),
+        conditions: Some([c]),
+    ))
+}
+
+// ---------- in step ----------
+
+// An answer from the API server; a status of 300 or more is an error too.
+fn call(what: Str, r: Result[(Int, json.Value), IoError]) -> Result[json.Value, Str] {
+    let (code, v) = r.map_error(|e| "{what}: {e.message()}")?
+    if code >= 300 {
+        let why = v.get("message").flat_map(|m| m.as_str()) ?? ""
+        return Err("{what}: {code} {why}")
+    }
+    Ok(v)
+}
+
+fn now(o: Operator) -> Str {
+    time.format(o.clock.now_ms(), "%Y-%m-%dT%H:%M:%SZ")
+}
+
+// Tell whoever looks (`kubectl describe`), as an Event about the Database.
+// One that cannot be made is no reason to stop.
+fn tell(o: Operator, mut k: kube.Client, a: Asked, s: State) {
+    let about = k8s.object_reference(
+        api_version: Some("limen.dev/v1"),
+        kind: Some("Database"),
+        name: Some(a.name),
+        namespace: Some(a.namespace),
+        uid: Some(a.uid),
+    )
+    let at = now(o)
+    let e = k8s.event(
+        about,
+        k8s.object_meta(generate_name: Some("{a.name}."), namespace: Some(a.namespace)),
+        type: Some(if s.ready { "Normal" } else { "Warning" }),
+        reason: Some(s.reason),
+        message: Some(s.message),
+        first_timestamp: Some(at),
+        last_timestamp: Some(at),
+        count: Some(1),
+        source: Some(k8s.event_source(component: Some(manager()), host: Some(o.identity))),
+    )
+    if let Err(why) = call("event", k.create("/api/v1/namespaces/{a.namespace}/events", manager(), json.to_value(e))) {
+        (o.log)("{key(a)}: {why}")
+    }
+}
+
+fn report(o: Operator, mut k: kube.Client, d: database.Database, a: Asked, s: State) -> Result[(), Str] {
+    if let Some(st) = status_for(a, s, now(o)) {
+        let patch = json.Obj([json.field("status", json.to_value(st))])
+        call("status", k.patch_status(d.path(), patch))?
+        let was = (a.status?.conditions ?? []).find(|c| c.type_ == "Ready")
+        if was?.reason != Some(s.reason) || was?.message != Some(s.message) {
+            tell(o, mut k, a, s)
+            (o.log)("{key(a)}: {s.reason}: {s.message}")
+        }
+    }
+    Ok(())
+}
+
+fn said(o: Operator, a: Asked, done: List[Str]) {
+    for line in done {
+        (o.log)("{key(a)}: {line}")
+    }
+}
+
+// The Database `ns/name`, brought in step, as `kube.work` asks for it.
+pub fn reconcile(o: Operator, mut k: kube.Client, ns_name: Str) -> kube.Outcome {
+    match step(o, mut k, ns_name) {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            (o.log)("{ns_name}: {e}")
+            kube.Retry
+        },
+    }
+}
+
+fn step(o: Operator, mut k: kube.Client, ns_name: Str) -> Result[kube.Outcome, Str] {
+    let parts = ns_name.split("/")
+    let path = "/apis/limen.dev/v1/namespaces/{parts[0]}/databases/{parts[1]}"
+    let r = k.get(path)
+    if let Ok((404, _)) = r {
+        return Ok(kube.Synced)
+    }
+    let item = call("GET {path}", r)?
+    let d: database.Database = json.from_value(item).map_error(|e| "{path}: {e}")?
+    let a = asked(d)?
+    if kube.deleting(item) {
+        return finish(o, mut k, d, a, item)
+    }
+    if let Some(why) = problem(a) {
+        report(o, mut k, d, a, State { ready: false, reason: "Invalid", message: why })?
+        return Ok(kube.Synced)
+    }
+    // before anything is made, so that nothing is left behind should the
+    // Database be deleted meanwhile
+    if !kube.has_finalizer(item, finalizer()) {
+        let _ = call("finalizer", k.patch(path, manager(), kube.with_finalizer(item, finalizer())))?
+    }
+    let (code, v) = k.get(secret_path(a)).map_error(|e| e.message())?
+    let password = match password_in(a, code, v) {
+        Ok(Some(p)) => p,
+        Ok(None) => new_password(o.rand),
+        Err(why) => {
+            report(o, mut k, d, a, State { ready: false, reason: "Refused", message: why })?
+            return Ok(kube.RequeueAfter(resync()))
+        },
+    }
+    // the Secret first: a password set on the server and then lost would
+    // only be set again, but one the Secret has is never lost
+    let values = server.connection(o.server, a.database, password)?
+    let s = secret_for(a, values)
+    call("Secret {a.secret_name}", k.apply(s.path(), manager(), json.to_value(s)))?
+    let w = server.Wanted {
+        name: a.database,
+        owner: owner(a),
+        password,
+        connection_limit: a.connection_limit,
+        extensions: a.extensions,
+    }
+    match server.ensure(o.server, w) {
+        Ok(done) => {
+            said(o, a, done)
+            report(o, mut k, d, a, State { ready: true, reason: "Ready", message: "database {a.database} is ready; connect with the Secret {a.secret_name}" })?
+            Ok(kube.RequeueAfter(resync()))
+        },
+        Err(server.Refused(why)) => {
+            report(o, mut k, d, a, State { ready: false, reason: "Refused", message: why })?
+            Ok(kube.RequeueAfter(resync()))
+        },
+        Err(server.Broken(why)) => {
+            report(o, mut k, d, a, State { ready: false, reason: "ServerError", message: why })?
+            Ok(kube.Retry)
+        },
+    }
+}
+
+// Deleted: do what its deletionPolicy says to the database, and then let the
+// Database go. While the server cannot be reached it stays.
+fn finish(o: Operator, mut k: kube.Client, d: database.Database, a: Asked, item: json.Value) -> Result[kube.Outcome, Str] {
+    if !kube.has_finalizer(item, finalizer()) {
+        return Ok(kube.Synced)
+    }
+    let r = if a.drops { server.drop(o.server, a.database, owner(a)) } else { server.keep(o.server, a.database, owner(a)) }
+    match r {
+        Ok(done) => said(o, a, done),
+        Err(server.Refused(why)) | Err(server.Broken(why)) => {
+            report(o, mut k, d, a, State { ready: false, reason: "DeleteFailed", message: why })?
+            return Ok(kube.Retry)
+        },
+    }
+    match k.patch(d.path(), manager(), kube.without_finalizer(item, finalizer())) {
+        Ok((404, _)) => Ok(kube.Synced),
+        r => {
+            call("finalizer", r)?
+            (o.log)("{key(a)}: deleted")
+            Ok(kube.Synced)
+        },
+    }
+}
+
+// ---------- tests ----------
+
+fn example(name: Str, spec: database.DatabaseSpec) -> database.Database {
+    database.database(metadata: Some(k8s.object_meta(name: Some(name), namespace: Some("my-shop"), uid: Some("u-1"), generation: Some(3))), spec: Some(spec))
+}
+
+fn asked_of(name: Str, spec: database.DatabaseSpec) -> Asked {
+    asked(example(name, spec)) ?? panic("not a Database")
+}
+
+test "names left out are made from the Database's" {
+    let a = asked_of("orders", database.database_spec())
+    assert_eq((a.database, a.secret_name, a.drops), ("my_shop_orders", "orders-db", false))
+    let b = asked_of("orders", database.database_spec(name: Some("shop"), secret_name: Some("pg"), deletion_policy: Some("Delete")))
+    assert_eq((b.database, b.secret_name, b.drops), ("shop", "pg", true))
+}
+
+test "problems" for (name, spec, why) in [
+    ("orders", database.database_spec(), None),
+    ("a23456789-123456789-123456789-123456789-123456789-123456", database.database_spec(), Some("the name my_shop_a23456789_123456789_123456789_123456789_123456789_123456 is longer than Postgres's 63 characters; set spec.name")),
+    ("x", database.database_spec(name: Some("postgres")), Some("the name postgres is Postgres's own; set another spec.name")),
+    ("x", database.database_spec(name: Some("pg_x")), Some("the name pg_x is Postgres's own; set another spec.name")),
+] {
+    assert_eq(problem(asked_of(name, spec)), why)
+}
+
+test "a password is taken from the Database's own Secret alone" {
+    let a = asked_of("orders", database.database_spec())
+    let mut values = map()
+    values["password"] = "pw"
+    let mine = secret_for(a, values)
+    assert_eq(password_in(a, 200, json.to_value(mine)).map(|p| p?.reveal()), Ok(Some("pw")))
+    assert_eq(password_in(a, 404, json.Null).map(|p| p.is_some()), Ok(false))
+    // someone emptied it: a new password
+    assert_eq(password_in(a, 200, json.to_value({ mine with data: Some(map()) })).map(|p| p.is_some()), Ok(false))
+    let other = secret_for({ a with uid: "u-2" }, values)
+    assert_eq(password_in(a, 200, json.to_value(other)).map(|p| p.is_some()), Err("the Secret orders-db exists and was not made for this Database"))
+}
+
+test "the status is written when it changes" {
+    let a = asked_of("orders", database.database_spec())
+    let broken = State { ready: false, reason: "ServerError", message: "gone" }
+    let first = status_for(a, broken, "T1") ?? panic("nothing to write")
+    let c = first.conditions?.first() ?? panic("no condition")
+    assert_eq((c.status, c.reason, c.last_transition_time), ("False", "ServerError", "T1"))
+    let after = { a with status: Some(first) }
+    assert_eq(status_for(after, broken, "T2").is_some(), false)
+    // another reason not to be ready is no transition; a new spec is seen
+    let still = status_for(after, { broken with message: "still gone" }, "T2")
+    assert_eq(still?.conditions?.first()?.last_transition_time, Some("T1"))
+    assert_eq(status_for({ after with generation: 4 }, broken, "T2")?.observed_generation, Some(4))
+    let well = status_for(after, State { ready: true, reason: "Ready", message: "" }, "T3")
+    assert_eq(well?.conditions?.first()?.last_transition_time, Some("T3"))
+}
+
+// An API server on a network in memory that has one Database, `item`, and
+// notes each request that changes something.
+fn fake_api(l: Listener, clock: Clock, stop: Chan[()], item: json.Value, changes: Shared[List[Str]]) {
+    let _ = http.server(clock).serve_until(l, stop, |r| {
+        let path = r.path.split("?")[0]
+        if r.method != "GET" {
+            let _ = changes.update(|all| all + ["{r.method} {path}"])
+            return http.json(200, r.body)
+        }
+        if path.contains("/secrets/") { http.json(404, "\{\}") } else { http.json(200, json.stringify(item)) }
+    })
+}
+
+// One sync, with no Postgres to reach.
+fn without_postgres(net: Net, listen: Listen, clock: Clock, rand: Rand, item: json.Value) -> (kube.Outcome, List[Str]) {
+    let l = listen.on("api:80") ?? panic("cannot listen")
+    let changes: Shared[List[Str]] = shared([])
+    let came: Shared[kube.Outcome] = shared(kube.Synced)
+    let stop: Chan[()] = channel(0)
+    let _ = group g {
+        g.go(|| fake_api(l, clock, stop, item, changes))
+        let s = server.server(net, rand, clock, secret.hide("postgres://admin:pw@127.0.0.1/postgres?sslmode=disable"))
+        let o = Operator { log: |_| (), server: s, rand, clock, identity: "pod" }
+        let mut k = kube.proxy(net, "http://api")
+        came.set(reconcile(o, mut k, "my-shop/orders"))
+        stop.close()
+    }
+    (came.get(), changes.get())
+}
+
+test "the finalizer comes before anything is made" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, rand: Rand) {
+    let item = json.to_value(example("orders", database.database_spec()))
+    let (outcome, changes) = without_postgres(net, listen, clock, rand, item)
+    assert_eq(outcome, kube.Retry)
+    assert_eq(changes, [
+        "PATCH /apis/limen.dev/v1/namespaces/my-shop/databases/orders",
+        "PATCH /api/v1/namespaces/my-shop/secrets/orders-db",
+        "PATCH /apis/limen.dev/v1/namespaces/my-shop/databases/orders/status",
+        "POST /api/v1/namespaces/my-shop/events",
+    ])
+}
+
+test "a deleted Database stays while the server is away" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, rand: Rand) {
+    let d = example("orders", database.database_spec(deletion_policy: Some("Delete")))
+    let gone = { d with metadata: d.metadata.map(|m| { m with deletion_timestamp: Some("2026-01-01T00:00:00Z"), finalizers: Some([finalizer()]) }) }
+    let (outcome, changes) = without_postgres(net, listen, clock, rand, json.to_value(gone))
+    assert_eq(outcome, kube.Retry)
+    // its finalizer is still on
+    assert_eq(changes, ["PATCH /apis/limen.dev/v1/namespaces/my-shop/databases/orders/status", "POST /api/v1/namespaces/my-shop/events"])
+}

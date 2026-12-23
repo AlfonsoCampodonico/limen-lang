@@ -1,0 +1,166 @@
+# The operator in a cluster, in its own namespace. It needs a Secret
+# `postgres` there with `url`, the address and login of a role that may
+# create roles and databases:
+#
+#   kubectl -n limen-databases create secret generic postgres \
+#     --from-literal=url='postgres://admin:PASSWORD@postgres.pg:5432/postgres'
+#
+# The connection is TLS, checked against the system's authorities, or
+# against the one in the Secret's `ca.crt` if it has one;
+# `?sslmode=disable` at the end of the address turns TLS off. The host and
+# port have to be repeated in the net grant below: they are the only ones,
+# with the API server's, that the program can reach.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: limen-databases
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: database-operator
+  namespace: limen-databases
+---
+# Secrets in any namespace, since a Database may be in any: it is what this
+# operator is for. It never deletes one: Kubernetes does, when their
+# Database goes.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: limen-database-operator
+rules:
+  # patch on databases is for the finalizer
+  - apiGroups: [limen.dev]
+    resources: [databases]
+    verbs: [get, list, watch, patch]
+  # a Secret whose owner reference blocks its owner's deletion needs this
+  # on clusters that check it (OpenShift)
+  - apiGroups: [limen.dev]
+    resources: [databases/finalizers]
+    verbs: [update]
+  - apiGroups: [limen.dev]
+    resources: [databases/status]
+    verbs: [patch]
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, list, watch, create, patch]
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: limen-database-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: limen-database-operator
+subjects:
+  - kind: ServiceAccount
+    name: database-operator
+    namespace: limen-databases
+---
+# Leader election. `create` cannot be limited to a name.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: database-operator-lease
+  namespace: limen-databases
+rules:
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [create]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    resourceNames: [database-operator]
+    verbs: [get, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: database-operator-lease
+  namespace: limen-databases
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: database-operator-lease
+subjects:
+  - kind: ServiceAccount
+    name: database-operator
+    namespace: limen-databases
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: database-operator
+  namespace: limen-databases
+  labels:
+    app.kubernetes.io/name: database-operator
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: database-operator
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: database-operator
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+    spec:
+      serviceAccountName: database-operator
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: operator
+          image: limen-database-operator:dev
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef: { fieldPath: metadata.name }
+            - name: POSTGRES_URL
+              valueFrom:
+                secretKeyRef: { name: postgres, key: url }
+            - name: POSTGRES_CA
+              valueFrom:
+                secretKeyRef: { name: postgres, key: ca.crt, optional: true }
+          # everything the program can do: two addresses, one directory, one
+          # port to listen on, and these variables
+          args:
+            - --grant
+            - net=$(KUBERNETES_SERVICE_HOST):$(KUBERNETES_SERVICE_PORT)
+            - --grant
+            - net=postgres.pg:5432
+            - --grant
+            - listen=0.0.0.0:8080
+            - --grant
+            - fs=/var/run/secrets/kubernetes.io/serviceaccount:ro
+            - --grant
+            - env=KUBERNETES_SERVICE_HOST
+            - --grant
+            - env=KUBERNETES_SERVICE_PORT
+            - --grant
+            - env=POD_NAME
+            - --grant
+            - env=POSTGRES_URL
+            - --grant
+            - env=POSTGRES_CA
+          ports:
+            - { name: metrics, containerPort: 8080 }
+          livenessProbe:
+            httpGet: { path: /healthz, port: metrics }
+            periodSeconds: 20
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests: { cpu: 10m, memory: 16Mi }
+            limits: { memory: 64Mi }

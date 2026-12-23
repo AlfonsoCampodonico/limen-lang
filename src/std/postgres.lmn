@@ -29,6 +29,7 @@
 // and `postgres.using(pool, |db| ...)` lends one to each request.
 use base64
 use hash
+use secret
 use url
 
 // One connection.
@@ -142,6 +143,33 @@ pub fn raw(text: Str, params: List[Value] = []) -> Query {
 // A quoted name keeps its case, where Postgres lowers one without quotes.
 pub fn ident(name: Str) -> Query {
     Query { text: "\"" + name.replace("\"", "\"\"") + "\"", params: [] }
+}
+
+// A string, quoted as Postgres reads one, for the statements that take no
+// parameters: `ALTER ROLE`, `COMMENT ON`, `CREATE DATABASE` and the rest
+// that define things. Where a parameter can stand, let the tagged string
+// make one of the value instead.
+pub fn literal(s: Str) -> Query {
+    let quoted = "'" + s.replace("'", "''") + "'"
+    // a backslash is one whatever the server's standard_conforming_strings
+    raw(if s.contains("\\") { " E" + quoted.replace("\\", "\\\\") } else { quoted })
+}
+
+// What the server keeps of a password (SCRAM-SHA-256), as `CREATE ROLE` and
+// `ALTER ROLE` take it in the password's place, so that the password itself
+// never reaches the server, nor its log:
+//
+//   let kept = postgres.password_verifier(root.rand, password)
+//   db.exec(postgres"ALTER ROLE {postgres.ident(user)} PASSWORD {postgres.literal(kept)}")?
+pub fn password_verifier(rand: Rand, password: secret.Secret[Str]) -> Str {
+    verifier(password.reveal(), rand.bytes(16), 4096)
+}
+
+fn verifier(password: Str, salt: Bytes, rounds: Int) -> Str {
+    let salted = pbkdf2(password.to_bytes(), salt, rounds)
+    let stored = hash.sha256(hash.hmac_sha256(salted, "Client Key".to_bytes()))
+    let server = hash.hmac_sha256(salted, "Server Key".to_bytes())
+    "SCRAM-SHA-256${rounds}:{base64.encode(salt)}${base64.encode(stored)}:{base64.encode(server)}"
 }
 
 // One result row: column names and values, in the order of the SELECT.

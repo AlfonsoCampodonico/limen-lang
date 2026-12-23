@@ -1,0 +1,6 @@
+# A Postgres operator: README.md says what it does and how to run it.
+[package]
+name = "database-operator"
+
+[dependencies]
+k8s = { path = "../../packages/k8s" }
