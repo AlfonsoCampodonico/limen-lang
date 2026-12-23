@@ -781,6 +781,14 @@ static char *sketch_key(const UiMark *m, double x, double y, size_t *len) {
   if (it.action == @selector(redo:)) return self.undoManager.canRedo;
   return [super validateMenuItem:it];
 }
+// As wide as what shows it, whatever width either began with: a bar that takes
+// room, as a mouse brings, leaves the text less.
+- (void)resizeWithOldSuperviewSize:(NSSize)was {
+  [super resizeWithOldSuperviewSize:was];
+  NSView *clip = self.superview;
+  if (!self.fieldEditor && [clip isKindOfClass:NSClipView.class] && NSWidth(self.frame) != NSWidth(clip.bounds))
+    [self setFrameSize:NSMakeSize(NSWidth(clip.bounds), NSHeight(self.frame))];
+}
 - (void)keyDown:(NSEvent *)e {
   LimenCanvas *c = self.canvas;
   // a key that ends or moves in what an input method is at is that one's
@@ -1177,7 +1185,10 @@ static void ui_write(LimenUi *u, NSArray<NSString *> *f, BOOL late) {
   NSUInteger a = ui_units(new, f[4].integerValue), b = ui_units(new, f[5].integerValue);
   NSRange at = NSMakeRange(MIN(a, b), MAX(a, b) - MIN(a, b));
   if (!NSEqualRanges(t.selectedRange, at)) t.selectedRange = at;
-  if (changed) [t scrollRangeToVisible:at];
+  if (!changed) return;
+  // at the start, with the room above the text and before it
+  if (NSMaxRange(at) == 0) [t scrollPoint:NSZeroPoint];
+  else [t scrollRangeToVisible:at];
 }
 static void ui_new(int ident, char kind) {
   LimenUi *u = [[LimenUi alloc] init];
