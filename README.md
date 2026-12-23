@@ -132,7 +132,8 @@ atomics and shared values are safe by construction.
 MySQL, Redis and SQL, JSON, YAML, TOML and protobuf, logs, metrics and traces over
 OTLP, and a `kube` client with watches, work queues and leader election.
 `limen gen` writes typed Limen from an OpenAPI description or a Kubernetes
-CRD, with an HTTP client if you ask for one.
+CRD, with an HTTP client if you ask for one, and the declarations to call a C
+library from its header.
 
 **Images without a build stage.** `limen build --target linux-arm64 app.lmn`
 makes a static Linux binary from a Mac or any Linux machine, ready to copy into
