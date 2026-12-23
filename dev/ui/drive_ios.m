@@ -27,16 +27,17 @@ static LimenWin *window(int n) {
   NSArray<NSNumber *> *all = [ui_wins.allKeys sortedArrayUsingSelector:@selector(compare:)];
   return n < (int)all.count ? ui_wins[all[(NSUInteger)n]] : nil;
 }
-// The screen as it is, sheets and all.
-static void picture(void) {
-  UIWindow *w = ui_glass;
+// Window n's screen. On a Mac a sheet is a window of its own.
+static void picture(int n) {
+  UIView *w = window(n).root.view;
+  if (!n || !w) w = ui_glass;
   UIGraphicsImageRendererFormat *f = [UIGraphicsImageRendererFormat preferredFormat];
   f.scale = 2;
   NSData *d = [[[UIGraphicsImageRenderer alloc] initWithBounds:w.bounds format:f] PNGDataWithActions:^(UIGraphicsImageRendererContext *c) {
     [w drawViewHierarchyInRect:w.bounds afterScreenUpdates:YES];
   }];
   NSString *to = [NSString stringWithFormat:@"%s-%d.png", getenv("UI_SHOT") ?: "shot", shot++];
-  if (![d writeToFile:to atomically:NO]) fprintf(stderr, "ui drive: no picture at %s\n", to.UTF8String);
+  if (!d.length || ![d writeToFile:to atomically:NO]) fprintf(stderr, "ui drive: no picture at %s\n", to.UTF8String);
 }
 static void shape(void) {
   CGSize z = ipad ? CGSizeMake(1024, 768) : CGSizeMake(390, 844);
@@ -110,7 +111,7 @@ static void act(const char *c) {
       break;
     case 'w': [u tableView:(UITableView *)u.inner didSelectRowAtIndexPath:[NSIndexPath indexPathForRow:text.integerValue inSection:0]]; break;
     case 'e': [u textFieldShouldReturn:(UITextField *)u.inner]; break;
-    case 'p': picture(); break;
+    case 'p': picture(c[1] ? c[1] - '0' : 0); break;
     case 'q': ui_event(0, 0, window(c[1] ? c[1] - '0' : 0).ident, ""); break;
   }
 }

@@ -352,7 +352,8 @@ static void ui_new(int ident, char kind) {
     case 'h': case 'l': {
       UILabel *l = [[UILabel alloc] init];
       l.numberOfLines = 0;
-      l.font = [UIFont preferredFontForTextStyle:kind == 'h' ? UIFontTextStyleTitle2 : UIFontTextStyleBody];
+      l.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+      if (kind == 'h') l.font = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleTitle2] scaledFontForFont:[UIFont boldSystemFontOfSize:22]];
       l.adjustsFontForContentSizeCategory = YES;
       if (kind == 'h') l.accessibilityTraits |= UIAccessibilityTraitHeader;
       x = l;
@@ -897,7 +898,7 @@ static void ui_win_new(int ident, NSString *title) {
   ui_move(w);
 }
 static void ui_empty(LimenWin *w) {
-  for (LimenUi *u in ui_all.allValues) if (u.outer.superview == w.page) ui_forget(u);
+  for (LimenUi *u in ui_all.allValues) if (!u.box && [u.outer isDescendantOfView:w.page]) ui_forget(u);
   for (UIView *k in [w.page.subviews copy]) [k removeFromSuperview];
 }
 static void ui_win_end(LimenWin *w) {
@@ -909,13 +910,37 @@ static void ui_show(LimenWin *w, LimenUi *u) {
   if (!u) return;
   ui_empty(w);
   UIView *page = w.page, *v = u.outer;
-  [page addSubview:v];
-  CGFloat room = u.kind == 'v' ? 0 : 16;   // a canvas goes to the edges
+  if (u.kind == 'v') {   // a canvas goes to the edges
+    [page addSubview:v];
+    [NSLayoutConstraint activateConstraints:@[
+      [v.topAnchor constraintEqualToAnchor:page.topAnchor],
+      [v.leadingAnchor constraintEqualToAnchor:page.leadingAnchor],
+      [v.trailingAnchor constraintEqualToAnchor:page.trailingAnchor],
+      [v.bottomAnchor constraintEqualToAnchor:page.bottomAnchor]]];
+    return;
+  }
+  // a screen cannot be made larger as a window can: what needs more height
+  // than there is, as with the keyboard out, scrolls
+  UIScrollView *s = [[UIScrollView alloc] init];
+  s.translatesAutoresizingMaskIntoConstraints = NO;
+  s.keyboardDismissMode = UIScrollViewKeyboardDismissModeInteractive;
+  [page addSubview:s];
+  [s addSubview:v];
+  UILayoutGuide *all = s.contentLayoutGuide, *seen = s.frameLayoutGuide;
+  // the least first: what scrolls or is a picture itself gives way
+  NSLayoutConstraint *fits = [all.heightAnchor constraintEqualToAnchor:seen.heightAnchor];
+  fits.priority = UILayoutPriorityDefaultLow + 10;
   [NSLayoutConstraint activateConstraints:@[
-    [v.topAnchor constraintEqualToAnchor:page.topAnchor constant:room],
-    [v.leadingAnchor constraintEqualToAnchor:page.leadingAnchor constant:room],
-    [v.trailingAnchor constraintEqualToAnchor:page.trailingAnchor constant:-room],
-    [v.bottomAnchor constraintEqualToAnchor:page.bottomAnchor constant:-room]]];
+    [s.topAnchor constraintEqualToAnchor:page.topAnchor],
+    [s.leadingAnchor constraintEqualToAnchor:page.leadingAnchor],
+    [s.trailingAnchor constraintEqualToAnchor:page.trailingAnchor],
+    [s.bottomAnchor constraintEqualToAnchor:page.bottomAnchor],
+    [v.topAnchor constraintEqualToAnchor:all.topAnchor constant:16],
+    [v.leadingAnchor constraintEqualToAnchor:all.leadingAnchor constant:16],
+    [v.trailingAnchor constraintEqualToAnchor:all.trailingAnchor constant:-16],
+    [v.bottomAnchor constraintEqualToAnchor:all.bottomAnchor constant:-16],
+    [all.widthAnchor constraintEqualToAnchor:seen.widthAnchor],
+    [all.heightAnchor constraintGreaterThanOrEqualToAnchor:seen.heightAnchor], fits]];
 }
 
 // ---------- operations ----------

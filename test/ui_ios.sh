@@ -22,8 +22,8 @@ want='[{"text":"two","done":false},{"text":"three","done":false},{"text":"four",
 [ "$got" = "$want" ] || { echo "ui_ios: got $got"; echo "ui_ios: want $want"; exit 1; }
 want=$(printf -- '- [ ] two\n- [ ] three\n- [ ] four\n- [x] five')
 [ "$(cat ../else/copy.md)" = "$want" ] || { echo "ui_ios: the copy is"; cat ../else/copy.md; exit 1; }
-picked=$(drive "$root/examples/chart_app.lmn" "1000 cd0 170 100;1500 q") || { echo "ui_ios: the chart failed"; exit 1; }
-[ -n "$picked" ] || { echo "ui_ios: the click picked nothing"; exit 1; }
+picked=$(drive "$root/examples/chart_app.lmn" "1000 cd0 174 330;1500 q") || { echo "ui_ios: the chart failed"; exit 1; }
+[ "$picked" = "Apr 281.10" ] || { echo "ui_ios: the click picked $picked"; exit 1; }
 # sheets: two over the first, the lower one is let go, then the program ends
 said=$(drive "$root/test/cli/ui-window-tests/two.lmn" "1000 cb0;2000 m0;3000 tf2 yo;4000 q1;5500 q") || { echo "ui_ios: the sheets failed"; exit 1; }
 case $said in *yo*"open: [2]"*) ;; *) echo "ui_ios: the sheets left $said"; exit 1 ;; esac
