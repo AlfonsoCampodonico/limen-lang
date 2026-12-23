@@ -753,8 +753,9 @@ static inline void w_raw_drop(void *p) { free(*(void **)p); }
 /* A random seed per process, so nobody can choose keys that collide (hash
    flooding). Iteration follows insertion order, so output never depends on it. */
 /* SipHash-1-3 with a 128-bit key from /dev/urandom: a keyed hash, so keys
-   cannot be chosen to collide without knowing the key. */
-extern uint64_t g_hash_k0, g_hash_k1;
+   cannot be chosen to collide without knowing the key. Texts are hashed so;
+   integers by w_int_hash, with keys of its own. */
+extern uint64_t g_hash_k0, g_hash_k1, g_hash_int0, g_hash_int1;
 W_RT void w_seed_hash(void);
 /* Held while the tables of a `@const` function's maps are filled, once. */
 W_RT void w_const_lock(void);
@@ -768,16 +769,24 @@ W_RT void w_const_unlock(void);
     v2 += v1; v1 = W_ROTL(v1, 17); v1 ^= v2; v2 = W_ROTL(v2, 32);           \
   } while (0)
 W_RT uint64_t w_siphash13(const unsigned char *in, size_t len);
-/* w_siphash13 of an integer's eight bytes */
+/* The two halves of a * b, one on the other. */
+static inline uint64_t w_mul_fold(uint64_t a, uint64_t b) {
+#ifdef __SIZEOF_INT128__
+  unsigned __int128 p = (unsigned __int128)a * b;
+  return (uint64_t)p ^ (uint64_t)(p >> 64);
+#else
+  uint64_t al = (uint32_t)a, ah = a >> 32, bl = (uint32_t)b, bh = b >> 32;
+  uint64_t ll = al * bl, m = ah * bl + (ll >> 32), n = al * bh + (uint32_t)m;
+  return (n << 32 | (uint32_t)ll) ^ (ah * bh + (m >> 32) + (n >> 32));
+#endif
+}
+/* An integer's hash: multiplied twice by keys that are random in each process,
+   as Go does without AES instructions. In a large map a SipHash costs more
+   than the rest of the lookup: its hundred instructions leave the processor
+   no room to look ahead to the next one. Nobody can choose integers that
+   collide without the random keys, which no output depends on. */
 static inline uint64_t UInt_hash_(uint64_t x) {
-  uint64_t v0 = 0x736f6d6570736575ULL ^ g_hash_k0, v1 = 0x646f72616e646f6dULL ^ g_hash_k1;
-  uint64_t v2 = 0x6c7967656e657261ULL ^ g_hash_k0, v3 = 0x7465646279746573ULL ^ g_hash_k1;
-  const uint64_t b = (uint64_t)8 << 56;
-  v3 ^= x; W_SIPROUND; v0 ^= x;
-  v3 ^= b; W_SIPROUND; v0 ^= b;
-  v2 ^= 0xff;
-  W_SIPROUND; W_SIPROUND; W_SIPROUND;
-  return v0 ^ v1 ^ v2 ^ v3;
+  return w_mul_fold(w_mul_fold(x ^ g_hash_int0, g_hash_int1) ^ g_hash_int1, g_hash_int0);
 }
 static inline uint64_t Int_hash(int64_t x) { return UInt_hash_((uint64_t)x); }
 #define UInt8_hash(x) UInt_hash_((uint64_t)(x))
