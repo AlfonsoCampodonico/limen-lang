@@ -215,6 +215,7 @@ struct Lib {
     versions: Map[Int, Str],
 }
 
+// `name` is its file's; the program names it as the library says itself.
 fn library(name: Str, b: Bytes, arm: Bool) -> Result[Lib, Str] {
     if b.len() < 64 || r32(b, 0) != 1179403647 || b[4] != 2 || r16(b, 18) != (if arm { 183 } else { 62 }) {
         return Err("{name} is not a library of this machine")
@@ -222,6 +223,7 @@ fn library(name: Str, b: Bytes, arm: Bool) -> Result[Lib, Str] {
     let shoff = r64(b, 40)
     let mut lib = Lib { name, b, dynsym: -1, count: 0, dynstr: -1, hash: -1, versym: -1, versions: map() }
     let mut verdef = -1
+    let mut dynamic = (0, 0)
     for i in 0..<r16(b, 60) {
         let h = shoff + i * 64
         let kind = r32(b, h + 4)
@@ -230,6 +232,8 @@ fn library(name: Str, b: Bytes, arm: Bool) -> Result[Lib, Str] {
             lib.dynsym = off
             lib.count = r64(b, h + 32) / 24
             lib.dynstr = r64(b, shoff + r32(b, h + 40) * 64 + 24)
+        } else if kind == 6 {
+            dynamic = (off, r64(b, h + 32) / 16)
         } else if kind == 0x6ffffff6 {
             lib.hash = off
         } else if kind == 0x6fffffff {
@@ -240,6 +244,13 @@ fn library(name: Str, b: Bytes, arm: Bool) -> Result[Lib, Str] {
     }
     if lib.dynsym < 0 || lib.hash < 0 {
         return Err("{name} has no table of symbols")
+    }
+    for i in 0..<dynamic.1 {
+        // DT_SONAME
+        if r64(b, dynamic.0 + i * 16) == 14 {
+            lib.name = text_at(b, lib.dynstr + r64(b, dynamic.0 + i * 16 + 8))
+            break
+        }
     }
     // (many libraries give their functions no versions)
     if lib.versym < 0 || verdef < 0 {

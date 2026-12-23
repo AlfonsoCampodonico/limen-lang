@@ -7658,6 +7658,341 @@ __attribute__((noreturn)) W_RT void w_cb_fatal(WCatch *c, const char *where) {
   snprintf(m, n, "in a callback from C: %s", c->msg);
   w_fatal_c(m, c->where ? c->where : where);
 }
+#ifndef LIMEN_WASM
+/* ---------- C functions the own backend calls ----------
+   A call of a `foreign` function from a description of it (WFfi), which
+   cgen would write as C: the arguments become C values, those go where the
+   machine's C passes them, and the results come back. The call itself is one
+   of a few C types that fill every argument register, and the stack where
+   there are more, so that C puts everything in its place: a function reads
+   only what it was declared with. */
+#if defined(__x86_64__)
+#define W_FFI_INTS 6
+#else
+#define W_FFI_INTS 8
+#endif
+/* What a kind's low bits say is its size in C. A struct is W_FFI_STRUCT, its
+   fields in a table. */
+#define W_FFI_SIZE(k) ((k) & 15)
+#define W_FFI_IS_FLOAT(k) (((k) & ~15) == 0x20)
+typedef struct {
+  uint64_t g[8]; double f[8]; uint64_t s[24];
+  int64_t ng, nf, ns;                   /* used: registers, and bytes of the stack */
+  union { uint64_t w[8]; double d[8]; } v[17]; /* C's memory for each parameter, and last for the result */
+} WFfiCall;
+typedef struct { WBlock h; const WFfi *d; WFfiCall c; } WFfiJob;
+static int64_t w_ffi_round(int64_t n, int64_t to) { return (n + to - 1) / to * to; }
+/* A Limen value at `v` as C has it in memory, at `c`, and back. A Str or
+   Bytes is lent; one that comes from C is copied. */
+static void w_ffi_to_c(int64_t kind, const void *v, void *c) {
+  switch (kind) {
+  case W_FFI_BOOL: { int b = *(const bool *)v ? 1 : 0; memcpy(c, &b, sizeof b); break; }
+  case W_FFI_STR: case W_FFI_BYTES: { const char *p = (*(WStr *const *)v)->data; memcpy(c, &p, sizeof p); break; }
+  default: memcpy(c, v, (size_t)W_FFI_SIZE(kind));
+  }
+}
+static void w_ffi_from_c(int64_t kind, const void *c, void *v) {
+  switch (kind) {
+  case W_FFI_BOOL: { int b; memcpy(&b, c, sizeof b); *(bool *)v = b != 0; break; }
+  case W_FFI_STR: { const char *p; memcpy(&p, c, sizeof p); *(WStr **)v = w_ffi_str(p); break; }
+  default: memcpy(v, c, (size_t)W_FFI_SIZE(kind));
+  }
+}
+/* The size of the C struct `a` describes; with `to`, one is copied there as
+   well, to C or from it. */
+static int64_t w_ffi_struct(const WFfiArg *a, const void *from, void *to, bool to_c) {
+  const WFfiField *fs = (const WFfiField *)a->p;
+  int64_t at = 0, align = 1;
+  for (int64_t i = 0; i < a->n; i++) {
+    int64_t k = fs[i].kind, n = W_FFI_SIZE(k);
+    at = w_ffi_round(at, n);
+    if (n > align) align = n;
+    if (to && to_c) w_ffi_to_c(k, (const char *)from + fs[i].off, (char *)to + at);
+    else if (to) w_ffi_from_c(k, (const char *)from + at, (char *)to + fs[i].off);
+    at += n;
+  }
+  return w_ffi_round(at, align);
+}
+static void w_ffi_value(const WFfiArg *a, const void *from, void *to, bool to_c) {
+  if (a->kind == W_FFI_STRUCT) (void)w_ffi_struct(a, from, to, to_c);
+  else if (to_c) w_ffi_to_c(a->kind, from, to);
+  else w_ffi_from_c(a->kind, from, to);
+}
+/* A number in C's memory as the 64 bits a register has. */
+static uint64_t w_ffi_word(int64_t kind, const void *c) {
+  switch (kind) {
+  case 0x01: { int8_t x; memcpy(&x, c, 1); return (uint64_t)(int64_t)x; }
+  case 0x02: { int16_t x; memcpy(&x, c, 2); return (uint64_t)(int64_t)x; }
+  case 0x04: case W_FFI_BOOL: { int32_t x; memcpy(&x, c, 4); return (uint64_t)(int64_t)x; }
+  case 0x11: { uint8_t x; memcpy(&x, c, 1); return x; }
+  case 0x12: { uint16_t x; memcpy(&x, c, 2); return x; }
+  case 0x14: case W_FFI_F32: { uint32_t x; memcpy(&x, c, 4); return x; }
+  default: { uint64_t x; memcpy(&x, c, 8); return x; }
+  }
+}
+/* `n` bytes on the stack. A word of its own each, but for Apple's arm64. */
+static void w_ffi_push(WFfiCall *c, const void *p, int64_t n, bool rest) {
+#if defined(__APPLE__) && defined(__aarch64__)
+  int64_t align = rest || n >= 8 ? 8 : n;
+#else
+  int64_t align = 8;
+  (void)rest;
+#endif
+  c->ns = w_ffi_round(c->ns, align);
+  memcpy((char *)c->s + c->ns, p, (size_t)n);
+  c->ns = w_ffi_round(c->ns + n, align);
+}
+/* `rest`: an argument for a variadic function's `...`. */
+static void w_ffi_pass(WFfiCall *c, uint64_t w, int64_t size, bool isfloat, bool rest) {
+#if defined(__APPLE__) && defined(__aarch64__)
+  if (rest) { w_ffi_push(c, &w, 8, true); return; }
+#endif
+  if (isfloat && c->nf < 8) memcpy(&c->f[c->nf++], &w, 8);
+  else if (!isfloat && c->ng < W_FFI_INTS) c->g[c->ng++] = w;
+  else w_ffi_push(c, &w, size, rest);
+}
+/* Whether a struct is all floats of one kind, at most four: arm64 passes
+   those in float registers of their own. */
+static bool w_ffi_floats(const WFfiArg *a) {
+  const WFfiField *fs = (const WFfiField *)a->p;
+  if (a->n > 4 || !W_FFI_IS_FLOAT(fs[0].kind)) return false;
+  for (int64_t i = 1; i < a->n; i++) if (fs[i].kind != fs[0].kind) return false;
+  return true;
+}
+/* Whether each word of a struct of 16 bytes at most holds only floats: what
+   x86-64 passes in float registers. */
+static void w_ffi_classes(const WFfiArg *a, bool isfloat[2]) {
+  const WFfiField *fs = (const WFfiField *)a->p;
+  int64_t at = 0;
+  isfloat[0] = isfloat[1] = true;
+  for (int64_t i = 0; i < a->n; i++) {
+    int64_t n = W_FFI_SIZE(fs[i].kind);
+    at = w_ffi_round(at, n);
+    if (!W_FFI_IS_FLOAT(fs[i].kind)) isfloat[at / 8] = false;
+    at += n;
+  }
+}
+static void w_ffi_pass_struct(WFfiCall *c, const WFfiArg *a, const uint64_t *w) {
+  int64_t size = w_ffi_struct(a, NULL, NULL, true), words = (size + 7) / 8;
+#if defined(__x86_64__)
+  bool isfloat[2];
+  if (size <= 16) {
+    w_ffi_classes(a, isfloat);
+    int64_t nf = 0;
+    for (int64_t i = 0; i < words; i++) nf += isfloat[i];
+    if (c->nf + nf <= 8 && c->ng + words - nf <= W_FFI_INTS) {
+      for (int64_t i = 0; i < words; i++) w_ffi_pass(c, w[i], 8, isfloat[i], false);
+      return;
+    }
+  }
+  w_ffi_push(c, w, words * 8, false);
+#else
+  if (w_ffi_floats(a)) {
+    int64_t n = W_FFI_SIZE(((const WFfiField *)a->p)[0].kind);
+    if (c->nf + a->n > 8) {
+      c->nf = 8;
+      w_ffi_push(c, w, size, false);
+      return;
+    }
+    for (int64_t i = 0; i < a->n; i++) w_ffi_pass(c, w_ffi_word(n == 4 ? W_FFI_F32 : W_FFI_F64, (const char *)w + i * n), n, true, false);
+  } else if (size > 16) w_ffi_pass(c, (uint64_t)(uintptr_t)w, 8, false, false);
+  else if (c->ng + words <= W_FFI_INTS) for (int64_t i = 0; i < words; i++) w_ffi_pass(c, w[i], 8, false, false);
+  else { c->ng = W_FFI_INTS; w_ffi_push(c, w, words * 8, false); }
+#endif
+}
+/* How a result comes back: in which registers, or in memory. */
+typedef struct { uint64_t a, b; } WFfiII;
+typedef struct { double a, b; } WFfiFF;
+typedef struct { uint64_t a; double b; } WFfiIF;
+typedef struct { double a; uint64_t b; } WFfiFI;
+typedef struct { double a, b, c, d; } WFfiF4;
+typedef struct { uint64_t w[8]; } WFfiMem;
+#if defined(__x86_64__)
+/* (`...`, so that the number of float registers goes along, which a variadic
+   function reads) */
+#define W_FFI_TYPE(R, ...) (R (*)(uint64_t, ...))
+#define W_FFI_REGS g[0], g[1], g[2], g[3], g[4], g[5], f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]
+#else
+#define W_FFI_G8 uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t
+#define W_FFI_TYPE(R, ...) (R (*)(W_FFI_G8, double, double, double, double, double, double, double, double __VA_ARGS__))
+#define W_FFI_REGS g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7], f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]
+#define W_FFI_MORE , W_FFI_G8, W_FFI_G8, W_FFI_G8
+#endif
+#define W_FFI_S8(i) s[i], s[i + 1], s[i + 2], s[i + 3], s[i + 4], s[i + 5], s[i + 6], s[i + 7]
+#define W_FFI_CALL(R, to) do { \
+    R r_ = c->ns == 0 ? (W_FFI_TYPE(R) fn)(W_FFI_REGS) : (W_FFI_TYPE(R, W_FFI_MORE) fn)(W_FFI_REGS, W_FFI_S8(0), W_FFI_S8(8), W_FFI_S8(16)); \
+    memcpy(to, &r_, sizeof r_); \
+  } while (0)
+/* Call `fn`; the result, as C has it in memory, is at `r`. */
+static void w_ffi_invoke(void *fn, WFfiCall *c, const WFfiArg *ret, uint64_t *r) {
+  const uint64_t *g = c->g, *s = c->s;
+  const double *f = c->f;
+  if (ret->kind != W_FFI_STRUCT) {
+    if (W_FFI_IS_FLOAT(ret->kind)) W_FFI_CALL(WFfiFF, r);
+    else W_FFI_CALL(WFfiII, r);
+    return;
+  }
+  int64_t size = w_ffi_struct(ret, NULL, NULL, true);
+#if defined(__x86_64__)
+  bool isfloat[2];
+  /* (in memory whose address was the first argument) */
+  if (size > 16) { WFfiII at; W_FFI_CALL(WFfiII, &at); return; }
+  w_ffi_classes(ret, isfloat);
+  if (isfloat[0] && isfloat[1]) W_FFI_CALL(WFfiFF, r);
+  else if (isfloat[0]) W_FFI_CALL(WFfiFI, r);
+  else if (isfloat[1] && size > 8) W_FFI_CALL(WFfiIF, r);
+  else W_FFI_CALL(WFfiII, r);
+#else
+  if (w_ffi_floats(ret)) {
+    double d[4];
+    W_FFI_CALL(WFfiF4, d);
+    int64_t n = W_FFI_SIZE(((const WFfiField *)ret->p)[0].kind);
+    for (int64_t i = 0; i < ret->n; i++) memcpy((char *)r + i * n, &d[i], (size_t)n);
+  } else if (size > 16) W_FFI_CALL(WFfiMem, r);
+  else W_FFI_CALL(WFfiII, r);
+#endif
+}
+static void w_ffi_begin(WFfiCall *c, const WFfiArg *ret) {
+  c->ng = c->nf = c->ns = 0;
+#if defined(__x86_64__)
+  if (ret->kind == W_FFI_STRUCT && w_ffi_struct(ret, NULL, NULL, true) > 16) c->g[c->ng++] = (uint64_t)(uintptr_t)c->v[16].w;
+#else
+  (void)ret;
+#endif
+}
+/* The arguments, `a` the addresses of Limen's. A blocking call's job keeps
+   the text and bytes it is lent. */
+static void w_ffi_args(const WFfi *d, WFfiCall *c, void **a, WBlock *job, const char *where) {
+  w_ffi_begin(c, &d->ret);
+  for (int64_t i = 0; i < d->n; i++) {
+    const WFfiArg *p = &d->args[i];
+    bool rest = d->fixed >= 0 && i >= d->fixed;
+    uint64_t *w = c->v[i].w;
+    const void *at = NULL;
+    switch (p->how) {
+    case W_FFI_OUT:
+      w[0] = 0;
+      at = w;
+      break;
+    case W_FFI_PLACE:
+      if (p->kind == W_FFI_BYTES) {
+        WStr **s = (WStr **)*a++;
+        at = Bytes_data_mut(s);
+        if (job) (void)w_block_keep(job, *s);
+      } else {
+        w_ffi_value(p, *a++, w, true);
+        at = w;
+      }
+      break;
+    case W_FFI_CALLBACK: at = p->p; break;
+    case W_FFI_KEPT: at = ((void *const *)p->p)[w_kept_slot(*(WChan **)*a++, where)]; break;
+    default: {
+      void *v = *a++;
+      if (job && (p->kind == W_FFI_STR || p->kind == W_FFI_BYTES)) (void)w_block_keep(job, *(WStr **)v);
+      w_ffi_value(p, v, w, true);
+      if (p->kind == W_FFI_STRUCT) w_ffi_pass_struct(c, p, w);
+      else if (rest && p->kind == W_FFI_F32) {
+        float x;
+        memcpy(&x, w, 4);
+        double y = x;
+        memcpy(w, &y, 8);
+        w_ffi_pass(c, w[0], 8, true, true);
+      } else w_ffi_pass(c, w_ffi_word(p->kind, w), W_FFI_SIZE(p->kind), W_FFI_IS_FLOAT(p->kind), rest);
+      continue;
+    }
+    }
+    w_ffi_pass(c, (uint64_t)(uintptr_t)at, 8, false, rest);
+  }
+}
+/* What C left, as Limen's values: the places it was lent, the result, and
+   the out-parameters. */
+static void w_ffi_results(void *out, const WFfi *d, WFfiCall *c, void **a, WBlock *job) {
+  for (int64_t i = 0; i < d->n; i++) {
+    const WFfiArg *p = &d->args[i];
+    if (p->how == W_FFI_OUT) w_ffi_from_c(p->kind, c->v[i].w, (char *)out + p->off);
+    else if (p->how != W_FFI_CALLBACK) {
+      void *v = *a++;
+      if (p->how == W_FFI_PLACE && p->kind != W_FFI_BYTES) w_ffi_value(p, c->v[i].w, v, false);
+    }
+  }
+  if (job && d->ret.kind == W_FFI_STR) *(WStr **)((char *)out + d->ret.off) = w_block_str(job);
+  else if (d->ret.kind) w_ffi_value(&d->ret, c->v[16].w, (char *)out + d->ret.off, false);
+}
+static void w_ffi_job_run(WBlock *b) {
+  WFfiJob *j = (WFfiJob *)b;
+  w_ffi_invoke(j->d->fn, &j->c, &j->d->ret, j->c.v[16].w);
+  if (j->d->ret.kind == W_FFI_STR) b->res = w_ffi_str((const char *)(uintptr_t)j->c.v[16].w[0]);
+}
+W_RT void w_ffi_call(void *out, const WFfi *d, WCap *cap, const char *where, void *a0, void *a1, void *a2, void *a3, void *a4, void *a5, void *a6, void *a7, void *a8, void *a9, void *a10, void *a11, void *a12, void *a13, void *a14, void *a15) {
+  void *a[16] = { a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15 };
+  if (cap) w_foreign_check(cap, d->lib, where);
+  if (d->blocking) {
+    WFfiJob *j __attribute__((cleanup(w_block_end))) = (WFfiJob *)w_block_new(sizeof(WFfiJob), w_ffi_job_run);
+    j->d = d;
+    w_ffi_args(d, &j->c, a, &j->h, where);
+    w_block_wait(&j->h);
+    w_ffi_results(out, d, &j->c, a, &j->h);
+    return;
+  }
+  WFfiCall c;
+  w_ffi_args(d, &c, a, NULL, where);
+  if (d->lends) {
+    /* the Foreign value for callbacks that take one, kept on the task's fiber */
+    WFiber *f = w_current();
+    WCap *was = f->cb_foreign;
+    f->cb_foreign = cap;
+    w_ffi_invoke(d->fn, &c, &d->ret, c.v[16].w);
+    f->cb_foreign = was;
+  } else w_ffi_invoke(d->fn, &c, &d->ret, c.v[16].w);
+  w_ffi_results(out, d, &c, a, NULL);
+}
+/* C calls a callback: a few instructions the own backend writes for each put
+   the argument registers at `g` and `f` and come here, with the address of
+   the arguments on the stack. A kept one sends its arguments; any other calls
+   the Limen function under a panic boundary of its own. Nothing may unwind
+   through C's frames, so a panic there ends the program (w_cb_fatal), and so
+   does waiting (see w_park). */
+W_RT uint64_t w_ffi_called(const WFfiBack *b, const uint64_t *g, const double *f, const char *stack) {
+  int64_t ng = 0, nf = 0;
+  uint64_t v[16];
+  WFfiCall c;
+  WFiber *me = NULL;
+  const char *was = NULL;
+  c.ng = c.nf = c.ns = 0;
+  if (b->slot < 0) {
+    me = w_cb_fiber(b->where);
+    was = me->in_cb;
+    me->in_cb = b->where;
+    if (b->foreign) c.g[c.ng++] = (uint64_t)(uintptr_t)Cap_dup(me->cb_foreign);
+  }
+  for (int64_t i = 0; i < b->n; i++) {
+    int64_t k = b->params[i].kind;
+    uint64_t w;
+    if (W_FFI_IS_FLOAT(k) && nf < 8) memcpy(&w, &f[nf++], 8);
+    else if (!W_FFI_IS_FLOAT(k) && ng < W_FFI_INTS) w = g[ng++];
+    else { memcpy(&w, stack, 8); stack += 8; }
+    if (b->slot >= 0) { w_ffi_from_c(k, &w, (char *)v + b->params[i].off); continue; }
+    uint64_t x = 0;
+    w_ffi_from_c(k, &w, &x);
+    w_ffi_pass(&c, k == W_FFI_BOOL || k == W_FFI_STR ? x : w_ffi_word(k, &x), W_FFI_SIZE(k), W_FFI_IS_FLOAT(k), false);
+  }
+  if (b->slot >= 0) { w_kept_send(b->slot, v); return 0; }
+  const WFfiArg ret = { b->ret, 0, 0, 0, NULL };
+  uint64_t r[2] = { 0, 0 };
+  WCatch k;
+  w_catch_init(&k);
+  WCatch **slot = &me->catch_top;
+  if (_setjmp(k.jb) == 0) {
+    WCatch *guard __attribute__((cleanup(w_catch_land), unused)) = &k;
+    *slot = &k;
+    w_ffi_invoke(b->fn, &c, &ret, r);
+    *slot = k.prev;
+    w_catch_end(&k);
+  } else w_cb_fatal(&k, b->where);
+  me->in_cb = was;
+  return b->ret == W_FFI_BOOL ? (r[0] & 0xff) != 0 : r[0];
+}
+#endif /* !LIMEN_WASM */
 W_RT WStr *w_ffi_copy(int64_t p, int64_t n, const char *where) {
   if (n < 0) { char m[128]; snprintf(m, sizeof m, "foreign.copy: negative length %lld", (long long)n); w_panic_c(m, where); }
   if (p == 0 && n > 0) w_panic_c("foreign.copy: null pointer", where);

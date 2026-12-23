@@ -20,6 +20,7 @@ use ast
 use diag
 use eval_value
 use exhaust
+use ffi
 use hash
 use ir
 use layout
@@ -61,6 +62,10 @@ pub struct Mc {
     pub side: List[ir.Fn],
     // thunk text -> its name
     thunks: Map[Str, Str],
+    // what C calls: a callback or a table of them -> its name
+    backs: Map[Str, Str],
+    // the functions among them, and what each is of
+    enters: List[(Str, Str)],
     // the tables .data has so far (`table`)
     tables: Int,
     // and the pieces of `@const` functions' values
@@ -228,6 +233,8 @@ pub fn new(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], fns:
         o: obj.new(machine),
         side: [],
         thunks: map(),
+        backs: map(),
+        enters: [],
         tables: 0,
         fixeds: 0,
         cstrs: map(),
@@ -2238,6 +2245,9 @@ fn rc_dec(mut self: Mc, free: Str) {
 // Every glue helper asked for, each a local function taking the value's
 // address in rdi; writing one may ask for more.
 pub fn write_glue(mut self: Mc) {
+    for (n, d) in self.enters {
+        self.enter_fn(n, d)
+    }
     for n in self.vtables.keys().sort() {
         let (t, ms) = self.vtables[n]
         self.vtable(n, t, ms)
@@ -4123,6 +4133,8 @@ pub enum Put {
     PutSym(Int),
     PutNum(Int),
     PutWhere(ast.Span),
+    // a variable's address, or that of a place inside one
+    PutPlace(ir.Var, List[ir.Step]),
 }
 
 // A right-hand side as one call of a function of the runtime's that is told
@@ -4145,6 +4157,7 @@ pub fn planned(mut self: Mc, r: ir.Rhs, t: types.Ty) -> Option[Plan] {
         Bin(Shr, TFixed(false, n), a, b, _) => plan("w_shift_right", [look(a), look(b), PutNum(n)], false),
         Prim("keep", _, [x], _) if !has_simd(ir.atom_ty(x)) => plan("w_keep", [PutAt(raw(x), ir.atom_ty(x))], false),
         CallC(cs, [ByValue(n)], [], _) if cs.trusted && cs.sym == "limen_hold" => plan("w_hold", [look(n)], false),
+        CallC(cs, xs, cbs, sp) if cs.lib != "limen" && !(cs.trusted && cs.lib == "sqlite3") && !self.lay.is_boxed(t) => self.foreign_call(cs, xs, cbs, sp, t),
         GroupNew(None, il) => plan("w_group_new", [flag(!il)], false),
         GroupNew(Some(GRecv(ch)), il) => plan("w_group_new_until_recv", [look(ch), flag(!il)], false),
         GroupNew(Some(GAfter(_, ms)), il) => plan("w_group_new_until", [look(ms), flag(!il)], false),
@@ -4209,6 +4222,216 @@ pub fn planned(mut self: Mc, r: ir.Rhs, t: types.Ty) -> Option[Plan] {
     }
 }
 
+// ---------- C functions ----------
+
+// What the runtime calls a boundary type (W_FFI_...).
+fn boundary(c: ffi.CTy) -> Int {
+    match c {
+        Int => 8,
+        Fixed(signed, bits) => bits / 8 + if signed { 0 } else { 0x10 },
+        Float32 => 0x24,
+        Float => 0x28,
+        Bool => 0x34,
+        Str => 0x48,
+        Bytes => 0x58,
+        Handle => 0x68,
+        Struct(..) => 0x70,
+        Unit | Fn(..) | Kept(..) | Cap(_) => 0,
+    }
+}
+
+// The table of a C struct's fields (WFfiField), or "".
+fn struct_table(mut self: Mc, c: ffi.CTy) -> (Int, Str) {
+    match c {
+        Struct(name, fs) => {
+            let places = self.lay.fields(TNamed(name, []))
+            let n = self.table()
+            for (f, at) in fs.zip(places) {
+                x64.u64(mut self.o.data, boundary(f.1))
+                x64.u64(mut self.o.data, at.offset)
+            }
+            (fs.len(), n)
+        },
+        _ => (0, ""),
+    }
+}
+
+// A WFfiArg's words.
+fn ffi_arg(mut self: Mc, c: ffi.CTy, how: Int, off: Int, table: (Int, Str)) {
+    for x in [boundary(c), how, off, table.0] {
+        x64.u64(mut self.o.data, x)
+    }
+    self.word_of(table.1)
+}
+
+// A call of a C function: the runtime makes it, from a WFfi that says what
+// crosses (w_ffi_call).
+fn foreign_call(mut self: Mc, cs: ffi.CSig, xs: List[ir.Arg], cbs: List[ir.Callback], sp: ast.Span, t: types.Ty) -> Option[Plan] {
+    let most = 16
+    let mut args: List[Put] = []
+    // the parameters Limen passes, after Foreign
+    let mut given = cs.params.filter(|p| !p.out && !is_callback(p.cty)).map(|p| ffi.limen_ty(p.cty))
+    let mut cap = PutNum(0)
+    let mut rest = xs
+    if !cs.trusted {
+        match xs {
+            [ByValue(c), ..more] => {
+                cap = PutVal(raw(c), TCap("Foreign"))
+                rest = more
+            },
+            _ => {
+                return None
+            },
+        }
+    }
+    if rest.len() != given.len() || rest.len() > most {
+        return None
+    }
+    for (x, u) in rest.zip(given) {
+        args.push(match x {
+            ByValue(a) => PutAt(raw(a), u),
+            ByPlace(v, steps) => {
+                let _ = self.steps_to(v.ty, steps)?
+                PutPlace(v, steps)
+            },
+        })
+    }
+    while args.len() < most {
+        args.push(PutNum(0))
+    }
+    // what the description points at first: a table is in one piece
+    let places = if ffi.results(cs).len() > 1 { self.lay.fields(t).map(|f| f.offset) } else { [0] }
+    let mut place = if cs.ret == Unit { 0 } else { 1 }
+    let mut parts: List[(ffi.CTy, Int, Int, (Int, Str))] = []
+    let mut left = cbs
+    for p in cs.params {
+        parts.push(match p.cty {
+            _ if p.out => {
+                place = place + 1
+                (p.cty, 1, places[place - 1], (0, ""))
+            },
+            Fn(ps, r) => match left {
+                [cb, ..more] => {
+                    left = more
+                    let n = self.callback(cb, ps, r)
+                    (p.cty, 3, 0, (0, n))
+                },
+                [] => panic("mc: foreign callback"),
+            },
+            Kept(ps) => {
+                let n = self.kept_table(ps)
+                (p.cty, 4, 0, (0, n))
+            },
+            c => {
+                let fields = self.struct_table(c)
+                (c, if p.inout { 2 } else { 0 }, 0, fields)
+            },
+        })
+    }
+    let ret = self.struct_table(cs.ret)
+    let lib = self.cstr(cs.lib)
+    let n = self.table()
+    self.word_of(cs.sym)
+    obj.reloc(mut self.o, obj.data(), self.o.data.len(), lib, obj.abs64(), 0)
+    let flag = |b: Bool| if b { 1 } else { 0 }
+    for x in [0, flag(cs.blocking), flag(cbs.any(|cb| cb.takes_foreign)), cs.fixed ?? -1, cs.params.len()] {
+        x64.u64(mut self.o.data, x)
+    }
+    self.ffi_arg(cs.ret, 0, places[0], ret)
+    for (c, how, off, fields) in parts {
+        self.ffi_arg(c, how, off, fields)
+    }
+    let d = obj.sym(mut self.o, n)
+    Some(Plan { f: "w_ffi_call", args: [PutSym(d), cap, PutWhere(sp)] + args, out: true })
+}
+
+fn is_callback(c: ffi.CTy) -> Bool {
+    match c {
+        Fn(..) => true,
+        _ => false,
+    }
+}
+
+// What C calls for a callback, a top-level function: made on first use.
+fn callback(mut self: Mc, cb: ir.Callback, ps: List[ffi.CTy], r: ffi.CTy) -> Str {
+    let wh = self.where(cb.span)
+    self.back("{cb.cname} {cb.takes_foreign} {wh}", cb.cname, wh, -1, cb.takes_foreign, r, ps.map(|p| (p, 0)))
+}
+
+// The functions C may keep for a kept callback of this signature, one for
+// each of the runtime's slots (W_KEPT), in a table.
+fn kept_table(mut self: Mc, ps: List[ffi.CTy]) -> Str {
+    let key = "kept " + ps.map(|p| "{boundary(p)}").join(" ")
+    match self.backs.get(key) {
+        Some(n) => n,
+        None => {
+            let offs = if ps.len() > 1 { self.lay.fields(ffi.kept_elem(ps)).map(|f| f.offset) } else { [0] }
+            let wh = self.cstr("")
+            let mut names: List[Str] = []
+            for k in 0..<32 {
+                let n = self.back("{key} at {k}", "", wh, k, false, Unit, ps.zip(offs))
+                names.push(n)
+            }
+            let n = self.table()
+            for x in names {
+                self.word_of(x)
+            }
+            self.backs[key] = n
+            n
+        },
+    }
+}
+
+// A function for C to call, and its WFfiBack: it puts the argument registers
+// in its frame and leaves the rest to the runtime (w_ffi_called). The answer
+// goes back both as an integer and as a float. This is the WFfiBack.
+fn back(mut self: Mc, key: Str, f: Str, wh: Int, slot: Int, foreign: Bool, r: ffi.CTy, ps: List[(ffi.CTy, Int)]) -> Str {
+    match self.backs.get(key) {
+        Some(n) => {
+            return n
+        },
+        None => {},
+    }
+    let d = self.table()
+    self.word_of(f)
+    obj.reloc(mut self.o, obj.data(), self.o.data.len(), wh, obj.abs64(), 0)
+    for x in [0, slot, if foreign { 1 } else { 0 }, boundary(r), ps.len()] {
+        x64.u64(mut self.o.data, x)
+    }
+    for (p, off) in ps {
+        x64.u64(mut self.o.data, boundary(p))
+        x64.u64(mut self.o.data, off)
+    }
+    let n = ".Lb{self.backs.len()}"
+    self.backs[key] = n
+    self.enters.push((n, d))
+    n
+}
+
+// Its code (after the functions': one is being written when it is asked for).
+fn enter_fn(mut self: Mc, n: Str, d: Str) {
+    let start = self.o.text.len()
+    let at = asm.prologue(mut self.o)
+    asm.patch_frame(mut self.o, at, 144)
+    let arm = self.o.arm
+    for (k, g) in (if arm { (0..<8).map(|k| asm.arg(k)) } else { x64.int_args() }).with_index() {
+        asm.store(mut self.o, rbp(), -144 + 8 * k, g)
+    }
+    for k in 0..<8 {
+        asm.store_f64(mut self.o, rbp(), -80 + 8 * k, k)
+    }
+    let to = if arm { (0..<4).map(|k| asm.arg(k)) } else { x64.int_args() }
+    let what = obj.sym(mut self.o, d)
+    asm.lea_sym(mut self.o, to[0], what)
+    asm.lea(mut self.o, to[1], rbp(), -144)
+    asm.lea(mut self.o, to[2], rbp(), -80)
+    asm.lea(mut self.o, to[3], rbp(), 16)
+    let runtime = obj.sym(mut self.o, "w_ffi_called")
+    asm.call(mut self.o, runtime)
+    asm.f_of_bits(mut self.o, 0, if arm { asm.arg(0) } else { rax() }, 8)
+    self.end_fn(n, start)
+}
+
 // The symbol of a helper of type `t`'s (glue_name).
 fn glue_sym(mut self: Mc, t: types.Ty, kind: Int) -> Int {
     let name = self.glue_name(t, kind)
@@ -4236,6 +4459,8 @@ fn plan_to(mut self: Mc, p: Plan, t: types.Ty, base: Int, off: Int) {
             PutSym(i) => Data(i),
             PutNum(n) => Val(AInt(n), TInt),
             PutWhere(sp) => Where(sp),
+            PutPlace(v, []) => Addr(v),
+            PutPlace(v, steps) => Path(v, steps),
         })
     }
     if p.out {

@@ -2674,7 +2674,7 @@ fn machine_library(self: Builder, name: Str) -> Option[Str] {
 
 // The files of the libraries linker flags ask for, where they are ones
 // Limen links itself. On macOS OpenSSL is Homebrew's, where `-L` says, and
-// SQLite the system's.
+// SQLite and others the system's, which no file is.
 fn known_libraries(self: Builder, flags: List[Str]) -> Option[List[Str]] {
     let mac = self.on_mac()
     let mut out: List[Str] = []
@@ -2684,15 +2684,36 @@ fn known_libraries(self: Builder, flags: List[Str]) -> Option[List[Str]] {
             "-lssl" => out.push(if mac { paths.concat(dir, "libssl.3.dylib") } else { "libssl.so.3" }),
             "-lcrypto" => out.push(if mac { paths.concat(dir, "libcrypto.3.dylib") } else { "libcrypto.so.3" }),
             "-lsqlite3" => out.push(if mac { sqlite_name() } else { "libsqlite3.so.0" }),
+            // in the C library, which every program has
+            "-lm" | "-lpthread" | "-ldl" => {},
             _ if mac && f.starts_with("-L") => {
                 dir = f.slice(2, f.len())
             },
+            _ if f.starts_with("-l") => out.push(self.library_file(f.slice(2, f.len()))?),
             _ => {
                 return None
             },
         }
     }
     Some(out)
+}
+
+// The file of a C library a program names (`foreign "z"`), where the C
+// compiler would look for it: LIBRARY_PATH's directories, then the
+// machine's. None where Limen can't link it: a static library, or one whose
+// file is a text for the linker.
+fn library_file(self: Builder, name: Str) -> Option[Str] {
+    let n = self.setting
+    let mac = self.on_mac()
+    let file = "lib{name}" + if mac { ".dylib" } else { ".so" }
+    let given = n.var("LIBRARY_PATH").split(":").filter(|d| d != "").map(|d| n.place.absolute(n.in_fs(d)))
+    let triple = if self.made_for == "Linux aarch64" { "aarch64-linux-gnu" } else { "x86_64-linux-gnu" }
+    let dirs = given + if mac { ["/usr/local/lib"] } else { ["/usr/local/lib/" + triple, "/lib/" + triple, "/usr/lib/" + triple, "/usr/local/lib", "/lib64", "/usr/lib64", "/lib", "/usr/lib"] }
+    match dirs.map(|d| paths.concat(d, file)).find(|p| self.fs.exists(n.in_fs(p))) {
+        Some(p) => Some(p),
+        None if mac && ["z", "curl", "xml2", "xslt", "iconv", "bz2", "ncurses", "edit", "resolv", "compression", "archive", "ffi"].contains(name) => Some("/usr/lib/" + file),
+        None => None,
+    }
 }
 
 // SQLite on macOS, which no file is but the dynamic linker finds.
@@ -2704,7 +2725,12 @@ fn sqlite_name() -> Str {
 fn link_for_mac(self: Builder, objs: List[Str], exe: Str, more: List[Str]) -> Result[Bytes, Str] {
     let (n, fs) = (self.setting, self.fs)
     let mut libs: List[maclink.Library] = []
+    let mut system: List[Str] = []
     for l in more {
+        if l.starts_with("/usr/lib/") && l != sqlite_name() {
+            system.push(l)
+            continue
+        }
         libs.push(if l == sqlite_name() {
             // version 9.0, as the system's says of itself
             maclink.Library { name: l, current: 0x00090000, oldest: 0x00090000, has: |s| s.starts_with("_sqlite3_") }
@@ -2721,7 +2747,7 @@ fn link_for_mac(self: Builder, objs: List[Str], exe: Str, more: List[Str]) -> Re
         }
         read.push(maclink.File { path: n.place.absolute(at), time, b: self.bytes_of(at)? })
     }
-    maclink.link(maclink.Input { objs: read, libs, name: paths.basename(exe) })
+    maclink.link(maclink.Input { objs: read, libs, system, name: paths.basename(exe) })
 }
 
 // The program `objs` make, on Linux, with the libraries `more`. The
@@ -2733,7 +2759,7 @@ fn link_for_linux(self: Builder, objs: List[Str], more: List[Str]) -> Result[Byt
     let mut libs: List[(Str, Bytes)] = []
     // (arm64's dynamic linker has the value gcc's stack checks compare with)
     for name in more + ["libm.so.6", "libgcc_s.so.1", "libc.so.6"] + if arm { ["ld-linux-aarch64.so.1"] } else { [] } {
-        match self.machine_library(name) {
+        match if name.starts_with("/") { Some(n.in_fs(name)) } else { self.machine_library(name) } {
             Some(p) => libs.push((name, self.bytes_of(p)?)),
             None => {
                 return Err("no {name}")
@@ -2794,6 +2820,9 @@ pub fn link_units(self: Builder, objs: List[Str], tls_libs: List[Str], libs: Lis
                 return Err("limen: linking: {m}\n")
             },
             Err(_) => {},
+        },
+        None if self.links_itself() && n.var("LIMEN_LINK") == "limen" => {
+            return Err("limen: linking: not all of {(tls_libs + flags).join(" ")} are shared libraries Limen finds\n")
         },
         _ => {},
     }

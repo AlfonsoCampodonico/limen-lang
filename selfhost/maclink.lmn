@@ -40,6 +40,10 @@ pub struct Library {
 pub struct Input {
     pub objs: List[File],
     pub libs: List[Library],
+    // libraries of the system's as well, which are no files that say what
+    // they have: names nothing else has are looked for in all of them when
+    // the program starts
+    pub system: List[Str],
     // what the signature calls the program
     pub name: Str,
 }
@@ -274,11 +278,14 @@ enum To {
 
 struct Import {
     name: Str,
-    // counted from 1
+    // counted from 1, or `anywhere`
     lib: Int,
     // may be missing when the program runs
     weak: Bool,
 }
+
+// The number of no library: the name may be in any (DYNAMIC_LOOKUP_ORDINAL).
+fn anywhere() -> Int { 254 }
 
 // A symbol as a number: an import's is negative.
 fn code_of(t: To) -> Int {
@@ -764,7 +771,9 @@ fn binds(fixes: List[Fix], imports: List[Import], starts: List[Int]) -> Bytes {
     for f in fixes {
         if f.import != import {
             let m = imports[f.import]
-            if m.lib < 16 {
+            if m.lib == anywhere() {
+                b.push(0x3E)
+            } else if m.lib < 16 {
                 b.push(0x10 | m.lib)
             } else {
                 b.push(0x20)
@@ -926,7 +935,8 @@ pub fn link(input: Input) -> Result[Bytes, Str] {
             }
         }
     }
-    let libs = input.libs + [Library { name: "/usr/lib/libSystem.B.dylib", current: 0x05270000, oldest: 0x00010000, has: |_| true }]
+    // version 9.0 for one of the system's, as its SQLite says of itself
+    let libs = input.libs + [Library { name: "/usr/lib/libSystem.B.dylib", current: 0x05270000, oldest: 0x00010000, has: |_| true }] + input.system.map(|n| Library { name: n, current: 0x00090000, oldest: 0x00010000, has: |_| true })
     let mut imports: List[Import] = []
     let mut known: Map[Str, Int] = map()
     let mut to: List[List[To]] = []
@@ -952,9 +962,10 @@ pub fn link(input: Input) -> Result[Bytes, Str] {
                         while !(libs[lib].has)(s.name) {
                             lib = lib + 1
                         }
+                        let any = lib == input.libs.len() && !input.system.is_empty()
                         known[s.name] = imports.len()
                         ts.push(Imp(imports.len()))
-                        imports.push(Import { name: s.name, lib: lib + 1, weak: s.desc & 64 != 0 })
+                        imports.push(Import { name: s.name, lib: if any { anywhere() } else { lib + 1 }, weak: s.desc & 64 != 0 })
                     },
                 }
             }
