@@ -119,7 +119,7 @@
       "run": [
         "sh",
         "-c",
-        "PATH=@CASE@/tools:$PATH; limen build --target ios-simulator --dev bare.lmn --grant ui=window && grep -A1 -E \"Identifier|Grants\" bare.app/Info.plist"
+        "PATH=@CASE@/tools:$PATH; limen build --target ios-simulator --dev bare.lmn --grant ui=window --grant folder=notes=my/notes && grep -A1 -E \"Identifier|Grants\" bare.app/Info.plist && grep -c \"<string>folder=notes=my/notes</string>\" bare.app/Info.plist"
       ],
       "env": {
         "TOOLS_SAID": "@CASE@/said",
@@ -128,7 +128,7 @@
       "exit": 0,
       "stdout_has": [
         "org.limen-lang.app.bare",
-        "<array><string>ui=window</string></array>"
+        "<string>ui=window</string><string>folder=notes=my/notes</string>"
       ]
     },
     {

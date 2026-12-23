@@ -1187,7 +1187,7 @@ fn build_app(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, flag
         },
     }
     let dir = man.map(|m| paths.dirname(m.path)) ?? ""
-    let grants = match check_grants(cx.fs, cx.place, flags.filter(|g| !g.starts_with("fs="))).flat_map(|_| bundle.grants(dir, man.map(|m| m.grants) ?? [], flags)) {
+    let grants = match check_grants(cx.fs, cx.place, flags.filter(|g| !g.starts_with("fs=") && !g.starts_with("folder="))).flat_map(|_| bundle.grants(dir, man.map(|m| m.grants) ?? [], flags)) {
         Ok(gs) => gs,
         Err(why) => {
             err.print("limen: " + why)
@@ -1519,7 +1519,7 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, or
                         if kept.is_some() {
                             slot.write(f.loaded, stamp.Entry { out: "", err: warned(f), ended: None, kept, extra: listed.flat_map(listed_words) })
                         }
-                        if !m.for_run && n.var("LIMEN_LEAKCHECK") == "" {
+                        if !m.for_run && !m.app() && n.var("LIMEN_LEAKCHECK") == "" {
                             leave(exec, (f, c))
                         }
                         Ok(Built { path, listed, items: f.loaded.items, files: f.files })
@@ -3494,7 +3494,7 @@ fn rebuilt(cx: Ctx, exec: Exec, env: Env, builder: native.Builder, file: Str, m:
             slot.write_asked(files, w.asked, stamp.Entry { out: "", err: "", ended: None, kept, extra: [] })
         }
         let _ = phases.mark(tm, "record", t0)
-        if !m.for_run && n.var("LIMEN_LEAKCHECK") == "" {
+        if !m.for_run && !m.app() && n.var("LIMEN_LEAKCHECK") == "" {
             leave(exec, (part, decls, w, files))
         }
         return Some(Built { path, listed, items: [], files: [] })
