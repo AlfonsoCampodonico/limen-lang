@@ -14,6 +14,9 @@ d=$(mktemp -d)
 mkdir -p "$d/limen-$v/bin" dist-release
 sh dev/compiler-c.sh bin "$c" "$d/limen-$v/bin/limen"
 strip "$d/limen-$v/bin/limen"
+# without it, programs that use TLS need clang
+grep -q -a 'LIMEN-PREBUILT-TLS-1 [0-9a-z]* [0-9]' "$d/limen-$v/bin/limen" \
+  || { echo "macos.sh: limen lacks the compiled runtime of TLS programs (is Homebrew's openssl@3 installed?)" >&2; exit 1; }
 if otool -L "$d/limen-$v/bin/limen" | grep -q -i ssl; then
   echo "macos.sh: limen links OpenSSL" >&2; exit 1
 fi
