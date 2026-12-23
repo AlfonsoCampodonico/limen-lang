@@ -908,17 +908,21 @@ __attribute__((noreturn)) W_RT void w_panic_index(int64_t i, int64_t len, const 
   lc_msg_list_index(m, sizeof m, i, len);
   w_panic_c(m, where);
 }
-uint64_t g_hash_k0, g_hash_k1;
+uint64_t g_hash_k0, g_hash_k1, g_hash_int0, g_hash_int1;
 W_RT void w_seed_hash(void) {
-  uint64_t k[2] = { 0, 0 };
+  uint64_t k[4] = { 0, 0, 0, 0 };
   int fd = open("/dev/urandom", O_RDONLY);
   if (fd >= 0) { if (read(fd, k, sizeof k) != (ssize_t)sizeof k) { k[0] = 0; k[1] = 0; } close(fd); }
   if (k[0] == 0 && k[1] == 0) {
     struct timeval tv; gettimeofday(&tv, NULL);
     k[0] = (uint64_t)tv.tv_usec * 0x9E3779B97F4A7C15ULL ^ (uint64_t)getpid();
     k[1] = (uint64_t)tv.tv_sec * 0xBF58476D1CE4E5B9ULL ^ (uint64_t)(uintptr_t)&k;
+    k[2] = w_mul_fold(k[0] ^ 0x243F6A8885A308D3ULL, k[1] ^ 0x13198A2E03707345ULL);
+    k[3] = w_mul_fold(k[1] ^ 0xA4093822299F31D1ULL, k[0] ^ 0x082EFA98EC4E6C89ULL);
   }
   g_hash_k0 = k[0]; g_hash_k1 = k[1];
+  /* odd, as they are multiplied by */
+  g_hash_int0 = k[2] | 1; g_hash_int1 = k[3] | 1;
 }
 static pthread_mutex_t g_const_mu = PTHREAD_MUTEX_INITIALIZER;
 W_RT void w_const_lock(void) { pthread_mutex_lock(&g_const_mu); }
