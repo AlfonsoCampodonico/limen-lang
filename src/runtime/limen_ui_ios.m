@@ -279,7 +279,7 @@ static void sketch_marks(const UiSketch *k) {
 // leaves alone the one that undoManager gives.
 @interface LimenStep : NSObject
 @property NSUInteger at;
-@property NSString *old, *new;
+@property NSString *gone, *come;   // what was there, and what is
 @end
 @implementation LimenStep
 @end
@@ -308,12 +308,12 @@ static void sketch_marks(const UiSketch *k) {
   [self.steps endUndoGrouping];
 }
 - (void)back:(LimenStep *)k {
-  [self put:k.old in:NSMakeRange(k.at, k.new.length)];
-  self.selectedRange = NSMakeRange(k.at + k.old.length, 0);
+  [self put:k.gone in:NSMakeRange(k.at, k.come.length)];
+  self.selectedRange = NSMakeRange(k.at + k.gone.length, 0);
   LimenStep *again = [[LimenStep alloc] init];
   again.at = k.at;
-  again.old = k.new;
-  again.new = k.old;
+  again.gone = k.come;
+  again.come = k.gone;
   [self keep:again];
   self.was = [self.text copy];
   self.typed = nil;
@@ -326,12 +326,12 @@ static void sketch_marks(const UiSketch *k) {
   NSString *new = [self.text substringWithRange:with];
   LimenStep *k = self.typed;
   BOOL line = [new rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location != NSNotFound;
-  if (typed && k && !gone.length && !line && gone.location == k.at + k.new.length) k.new = [k.new stringByAppendingString:new];
+  if (typed && k && !gone.length && !line && gone.location == k.at + k.come.length) k.come = [k.come stringByAppendingString:new];
   else {
     k = [[LimenStep alloc] init];
     k.at = gone.location;
-    k.old = [self.was substringWithRange:gone];
-    k.new = new;
+    k.gone = [self.was substringWithRange:gone];
+    k.come = new;
     [self keep:k];
     self.typed = typed ? k : nil;
   }
