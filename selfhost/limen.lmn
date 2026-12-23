@@ -44,6 +44,7 @@ use ffi
 use hash
 use identity
 use ir
+use irmap
 use lint
 use loader
 use lexer
@@ -260,7 +261,7 @@ fn main(root: Root) -> Int {
         ["eval", file, "--", ..xs] => eval_cmd(cx, root, file, xs),
         ["build", ..rest] => {
             let mut file: Option[Str] = None
-            let mut m = Mode { target: None, on: None, dev: false, emit_c: false, tests: false, profile: false, coverage: false, for_run: false, for_test: false, bench: false, fuzz: false, pattern: None, json: false }
+            let mut m = Mode { target: None, on: None, dev: false, quick: false, emit_c: false, tests: false, profile: false, coverage: false, for_run: false, for_test: false, bench: false, fuzz: false, pattern: None, json: false }
             let mut i = 0
             while i < rest.len() {
                 let a = rest[i]
@@ -292,6 +293,8 @@ fn main(root: Root) -> Int {
                     m.tests = true
                 } else if a == "--dev" {
                     m.dev = true
+                } else if a == "--quick" {
+                    m.quick = true
                 } else if a == "--profile" {
                     m.profile = true
                 } else if a == "--coverage" {
@@ -321,6 +324,9 @@ fn main(root: Root) -> Int {
             if m.for_test {
                 m.tests = true
                 m.dev = !m.bench
+            }
+            if m.quick && (m.dev || m.tests || m.emit_c || m.profile || m.on.is_some()) {
+                return die_usage(err, "--quick is a release build of a program for this machine: it goes with none of --dev, --tests, --emit-c, --profile, --coverage and --target")
             }
             match file {
                 Some(f) => build(cx, root.exec, root.env, root.rand, f, m),
@@ -1016,6 +1022,9 @@ struct Mode {
     // the platform `--target` names; None for this machine
     on: Option[target.Target],
     dev: Bool,
+    // a release build by Limen's own backend (selfhost/mc.lmn): made much
+    // sooner than the C compiler's -O3, and somewhat slower to run
+    quick: Bool,
     emit_c: Bool,
     tests: Bool,
     profile: Bool,
@@ -1129,7 +1138,7 @@ fn built(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, need: St
     // finds mistakes: the warnings are for `check`, `check --strict` and
     // the editor
     let (loaded, plan) = if units_build(n, m) && env.get("LIMEN_KEEP_CHECKED") != Some("0") {
-        dev_load(cx, m.on, target.key(m.on, env) + (if m.dev { [] } else { ["release"] }), n, file, git, m.tests)?
+        dev_load(cx, m.on, target.key(m.on, env) + (if m.dev { [] } else if m.quick { ["quick"] } else { ["release"] }), n, file, git, m.tests)?
     } else { (load_with(err, fs, cx.place, file, m.dev, git, cx.tm)?, None) }
     let pf = if plan.is_some() { loaded } else { on_platform(cx, m.on, file, git, loaded) }
     let mut f = pf
@@ -1304,7 +1313,8 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, ne
         None => {},
     }
     if units_build(n, m) && !m.dev {
-        match release(cx, builder, c, f, plan, m, exe, rand) {
+        let machine = if m.quick && wants_native(n, m.on) { native_for(n, m.on, exec, env) } else { "" }
+        match release(cx, builder, c, f, plan, m, exe, rand, machine) {
             Made(r) => {
                 return match r {
                     Ok((path, kept)) => {
@@ -1363,9 +1373,9 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, ne
         let ds = lower.declare(c.prelude, c.items, c.cx, c.state, true, false)
         let starts = diag.starts(f.files)
         let how = if backend == "native" {
-            Machine { name: machine, tag: "_" + hash.md5_hex(("thunks 2\0" + machine + "\0" + identity.digest()).to_bytes()).slice(0, 8), types: lower.type_digests(ds.ro), dir: cx.place.absolute(cx.place.cwd) }
+            Machine { name: machine, tag: thunk_tag(machine), types: lower.type_digests(ds.ro), dir: cx.place.absolute(cx.place.cwd) }
         } else {
-            Machine { name: "", tag: "", types: map(), dir: "" }
+            no_machine()
         }
         let part = if backend == "native" { "native\0" + machine + "\0" + us.part } else { us.part }
         let objs = builder.unit_objects(units, part, |u, roots| if skipped.contains(u) { None } else {
@@ -1479,8 +1489,9 @@ enum Release {
     AsOne,
 }
 
-// A release build made of units (native.release_objects).
-fn release(cx: Ctx, builder: native.Builder, c: typecheck.Checked, f: Front, plan: Option[Plan], m: Mode, exe: Str, rand: Rand) -> Release {
+// A release build made of units (native.release_objects), by the C compiler,
+// or with `machine` by Limen's own backend.
+fn release(cx: Ctx, builder: native.Builder, c: typecheck.Checked, f: Front, plan: Option[Plan], m: Mode, exe: Str, rand: Rand, machine: Str) -> Release {
     let fs = cx.fs
     let n = builder.setting
     let t0 = phases.now(cx.tm)
@@ -1495,9 +1506,16 @@ fn release(cx: Ctx, builder: native.Builder, c: typecheck.Checked, f: Front, pla
     let us = units_of(f.loaded.items, f.loaded.files, f.loaded, m.tests, ran.merge(unit_values(f.consts)), mut memo, mut known)
     let ds = lower.declare(c.prelude, c.items, c.cx, c.state, false, false)
     let starts = diag.starts(f.files)
-    let chosen = builder.prefers_clang(tmp)
+    // (a quick build has little C to compile)
+    let chosen = if machine != "" { None } else { builder.prefers_clang(tmp) }
     let builder = chosen ?? builder
-    let made = builder.release_objects(us.units, |u, roots| if skipped.contains(u) { None } else { Some(release_unit(ds, f.files, starts, u, roots)) }, |name| copy_digest(ds, f.loaded, f.files, starts, name), tmp)
+    let how = if machine != "" {
+        Machine { name: machine, tag: thunk_tag(machine), types: lower.type_digests(ds.ro), dir: "" }
+    } else {
+        no_machine()
+    }
+    let units = if machine != "" { us.units.map(|u| { u with key: "quick\0" + machine + "\0" + u.key }) } else { us.units }
+    let made = builder.release_objects(units, |u, roots| if skipped.contains(u) { None } else { Some(release_unit(ds, f.files, starts, u, roots, how)) }, |name| copy_digest(ds, f.loaded, f.files, starts, name), |fns| thunks_c(ds, f.files, starts, fns), tmp)
     gitdeps.remove_all(fs, cx.place.locate(tmp))
     let t0 = phases.mark(cx.tm, "units", t0)
     match made {
@@ -1541,7 +1559,7 @@ fn stamped(m: Mode) -> Bool {
 // stamp's key; where the binary goes is not one of them.
 fn stamp_flags(m: Mode) -> List[Str] {
     let on = |b: Bool, name: Str| if b { [name] } else { [] }
-    on(m.dev, "dev") + on(m.tests, "tests") + on(m.profile, "profile") + on(m.for_run, "for-run") + on(m.for_test, "for-test") + on(m.bench, "bench") + on(m.fuzz, "fuzz") + on(m.json, "json") + match m.pattern {
+    on(m.dev, "dev") + on(m.quick, "quick") + on(m.tests, "tests") + on(m.profile, "profile") + on(m.for_run, "for-run") + on(m.for_test, "for-test") + on(m.bench, "bench") + on(m.fuzz, "fuzz") + on(m.json, "json") + match m.pattern {
         Some(t) => ["select", t],
         None => [],
     }
@@ -2631,6 +2649,14 @@ struct Machine {
     dir: Str,
 }
 
+fn no_machine() -> Machine {
+    Machine { name: "", tag: "", types: map(), dir: "" }
+}
+
+fn thunk_tag(machine: Str) -> Str {
+    "_" + hash.md5_hex(("thunks 2\0" + machine + "\0" + identity.digest()).to_bytes()).slice(0, 8)
+}
+
 // A unit's C, as unit_c in src/native.ml makes it: lowered alone, with
 // the other units' functions it calls declared, repeated pure calls
 // reused within it and ownership placed by the plain convention (every
@@ -2657,14 +2683,14 @@ fn unit_c(ds: lower.Decls, files: List[diag.Source], starts: List[List[Int]], te
         requests[lower.encode_request(r)] = true
     }
     if machine.name != "" {
-        return native_c(ro, files, starts, prog, uses, exported, machine, 1, roots.is_some(), None)
+        return native_c(ro, files, starts, prog, uses, exported, machine, 1, roots.is_some(), None, None)
     }
     native.UnitC { c: [cgen.unit_program(ro, files, starts, prog, sources.runtime(), uses.externs, exported)], calls: calls.keys().sort(), requests: requests.keys().sort(), objs: [], thunks: [] }
 }
 
 // A unit of a release build, lowered: what it says for the others, and its
 // C once they have said theirs (selfhost/facts.lmn).
-fn release_unit(ds: lower.Decls, files: List[diag.Source], starts: List[List[Int]], u: Str, roots: Option[List[Str]]) -> native.Lowered {
+fn release_unit(ds: lower.Decls, files: List[diag.Source], starts: List[List[Int]], u: Str, roots: Option[List[Str]], machine: Machine) -> native.Lowered {
     let (prog, ro, uses) = lower.lower_unit(ds, false, Some(u), roots, None, [], true)
     let mut exported: Map[Str, Bool] = map()
     for f in uses.externs {
@@ -2679,11 +2705,20 @@ fn release_unit(ds: lower.Decls, files: List[diag.Source], starts: List[List[Int
         lines: facts.of(prog, u, exported, uses.externs.map(|f| f.fname)),
         c: |known| {
             let p = own.program(pure.cse(prog, false, Some(known.pure)), false, Some(known.borrowed))
+            if machine.name != "" {
+                // the unit's copies of other modules' functions get names
+                // of their own: they are symbols of its object, and other
+                // units have copies too
+                let tag = "_q" + hash.md5_hex(u.to_bytes()).slice(0, 8)
+                let mut kept = exported
+                kept[p.main] = true
+                return native_c(ro, files, starts, irmap.renamed(p, |f| if kept.contains(f) { f } else { f + tag }), uses, kept, machine, 1, roots.is_some(), None, Some({ known with pure: map() }))
+            }
             let mut seen = known.called
             for f in uses.externs {
                 seen[f.fname] = true
             }
-            cgen.unit_program(ro, files, starts, p, sources.runtime(), uses.externs, seen, Some(known))
+            native.UnitC { c: [cgen.unit_program(ro, files, starts, p, sources.runtime(), uses.externs, seen, Some(known))], calls: [], requests: [], objs: [], thunks: [] }
         },
     }
 }
@@ -2711,10 +2746,11 @@ fn copy_digest(ds: lower.Decls, loaded: loader.Program, files: List[diag.Source]
 // their text and their types. A thunk that stands alone (cgen.stands_alone)
 // is the same C in every program that has it, so all of them share it, from
 // the cache; one that names the program's functions goes with the unit's C.
-// `cores`: so many objects, written at once.
-fn native_c(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], prog: ir.Program, uses: lower.Uses, exported: Map[Str, Bool], machine: Machine, cores: Int, lib: Bool, keep: Option[List[Str]]) -> native.UnitC {
+// `cores`: so many objects, written at once. `known`: a quick build's, what
+// the other units say; its code is optimised.
+fn native_c(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], prog: ir.Program, uses: lower.Uses, exported: Map[Str, Bool], machine: Machine, cores: Int, lib: Bool, keep: Option[List[Str]], known: Option[facts.Facts]) -> native.UnitC {
     let parts = par.tasks((0..<cores).map(|k| k), |k| {
-        let m = mc.unit(ro, files, starts, prog.fns, exported, machine.tag, machine.types, machine.name, k, cores)
+        let m = mc.unit(ro, files, starts, prog.fns, exported, machine.tag, machine.types, machine.name, k, cores, known)
         let o = { m.obj with debug: { m.obj.debug with dir: machine.dir } }
         let written = if o.apple { macho.write(o) } else { elf.write(o) }
         (written.to_str(), m.side, m.natives)
@@ -2759,7 +2795,7 @@ fn native_c(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], pro
         names[p.main] = true
         let defined = fns.map(|f| f.fname)
         let others = uses.externs + natives + whole.filter(|f| !defined.contains(f.fname))
-        weak_thunks(cgen.unit_program(ro, files, starts, p, sources.runtime(), others.filter(|f| names.contains(f.fname)), beside))
+        weak_thunks(cgen.unit_program(ro, files, starts, p, sources.runtime(), others.filter(|f| names.contains(f.fname)), beside, known))
     }
     let entry = prog.main != "" || !prog.tests.is_empty() || !prog.benches.is_empty()
     // with nothing left for C (no fallbacks or entry), the unit is its
@@ -2834,7 +2870,7 @@ fn part_c(ds: lower.Decls, files: List[diag.Source], starts: List[List[Int]], re
     }
     let keep = part.map(|r| if r.2.is_empty() { lower.c_name(r.1) } else { lower.unit_instance_name(lower.c_name(r.1), r.0) })
     if machine.name != "" {
-        return Some(native_c(ro, files, starts, prog, uses, exported, machine, 4, false, Some(keep)))
+        return Some(native_c(ro, files, starts, prog, uses, exported, machine, 4, false, Some(keep), None))
     }
     Some(native.UnitC { c: [cgen.unit_program(ro, files, starts, prog, sources.runtime(), uses.externs, exported)], calls: calls.keys().sort(), requests: keep, objs: [], thunks: [] })
 }
@@ -3010,7 +3046,7 @@ fn run_cmd(cx: Ctx, root: Root, args: List[Str]) -> Int {
     // one fs grant: a --grant fs=... flag replaces limen.toml's
     let fs_grants = gs.filter(|g| g.starts_with("fs="))
     let gs = gs.filter(|g| !g.starts_with("fs=")) + fs_grants.take(1).map(|_| fs_grants[fs_grants.len() - 1])
-    let m = Mode { target: Some(scratch(cx, root.env, root.rand, "limen-native-") + "/program"), on: None, dev: true, emit_c: false, tests: false, profile, coverage: false, for_run: true, for_test: false, bench: false, fuzz: false, pattern: None, json: false }
+    let m = Mode { target: Some(scratch(cx, root.env, root.rand, "limen-native-") + "/program"), on: None, dev: true, quick: false, emit_c: false, tests: false, profile, coverage: false, for_run: true, for_test: false, bench: false, fuzz: false, pattern: None, json: false }
     let b = match built(cx, root.exec, root.env, root.rand, file, m, "") {
         Ok(b) => b,
         Err(code) => {
@@ -3221,7 +3257,7 @@ fn test_project(cx: Ctx, root: Root, o: TestOpts) -> Int {
             continue
         }
         let dir = scratch(cx, root.env, root.rand, "limen-native-")
-        let m = Mode { target: Some(dir + "/program"), on: None, dev: o.bench.is_none() && o.fuzz.is_none(), emit_c: false, tests: true, profile: false, coverage: false, for_run: false, for_test: true, bench: o.bench.is_some(), fuzz: o.fuzz.is_some(), pattern: o.pattern, json: o.json }
+        let m = Mode { target: Some(dir + "/program"), on: None, dev: o.bench.is_none() && o.fuzz.is_none(), quick: false, emit_c: false, tests: true, profile: false, coverage: false, for_run: false, for_test: true, bench: o.bench.is_some(), fuzz: o.fuzz.is_some(), pattern: o.pattern, json: o.json }
         if listed_tests(f.loaded.items, m).is_empty() {
             remove_tree(cx.fs, cx.place.locate(dir))
             continue
@@ -3325,7 +3361,7 @@ fn test_cmd(cx: Ctx, root: Root, file: Str, o: TestOpts) -> Int {
     }
     let start = root.clock.now_ms()
     let dir = scratch(cx, root.env, root.rand, "limen-native-")
-    let m = Mode { target: Some(dir + "/program"), on: None, dev: o.bench.is_none() && o.fuzz.is_none(), emit_c: false, tests: true, profile: false, coverage: o.coverage, for_run: false, for_test: true, bench: o.bench.is_some(), fuzz: o.fuzz.is_some(), pattern: o.pattern, json: o.json }
+    let m = Mode { target: Some(dir + "/program"), on: None, dev: o.bench.is_none() && o.fuzz.is_none(), quick: false, emit_c: false, tests: true, profile: false, coverage: o.coverage, for_run: false, for_test: true, bench: o.bench.is_some(), fuzz: o.fuzz.is_some(), pattern: o.pattern, json: o.json }
     let b = built(cx, root.exec, root.env, root.rand, file, m, "test")
     let code = match b {
         Ok(b) => run_tests(cx, root, o, file, b, start),

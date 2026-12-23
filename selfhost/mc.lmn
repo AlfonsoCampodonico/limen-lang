@@ -19,7 +19,9 @@ use asm
 use ast
 use diag
 use exhaust
+use facts
 use hash
+use intset
 use ir
 use layout
 use lower
@@ -49,6 +51,15 @@ struct LoopAt {
 
 struct Mc {
     tag: Str,
+    // a quick build: the code is optimised (selfhost/alloc.lmn), and what
+    // follows is what makes it so
+    fast: Bool,
+    // whether a task can be cancelled, so that loops and functions check
+    checks: Bool,
+    // the function's locals that stand for a part of a value kept elsewhere
+    // (own.views), which own nothing; whether one is being made
+    views: List[Int],
+    lending: Bool,
     // the program's types' digests (lower.type_digests), for the same
     types: Map[Str, Str],
     ro: lower.Ro,
@@ -182,9 +193,16 @@ fn native_ok(f: ir.Fn) -> Bool {
 // `tag` goes on the thunks' names, and `types`, the digests of the program's
 // types (lower.type_digests), into them: the same thunk text makes different
 // C with other types or another compiler.
-pub fn unit(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], fns: List[ir.Fn], exported: Map[Str, Bool], tag: Str, types: Map[Str, Str], machine: Str, every: Int = 0, of: Int = 1) -> Unit {
+pub fn unit(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], fns: List[ir.Fn], exported: Map[Str, Bool], tag: Str, types: Map[Str, Str], machine: Str, every: Int = 0, of: Int = 1, known: Option[facts.Facts] = None) -> Unit {
     let mut m = Mc {
         tag,
+        fast: known.is_some(),
+        checks: match known {
+            Some(k) => k.cancels,
+            None => true,
+        },
+        views: [],
+        lending: false,
         types,
         ro,
         files,
@@ -845,7 +863,7 @@ fn result_var(id: Int, t: types.Ty) -> ir.Var {
 // places in it, and the definitions of the types it names. Programs whose
 // types agree so share its C.
 fn thunk_named(mut self: Mc, f: ir.Fn) -> Str {
-    let key = "{f.params}\0{f.borrowed}\0{f.ret}\0{f.body}"
+    let key = "{f.params}\0{f.borrowed}\0{f.ret}\0{f.body}" + if f.views.is_empty() { "" } else { "\0{f.views}" }
     match self.thunks.get(key) {
         Some(n) => n,
         None => {
@@ -1068,7 +1086,8 @@ fn rhs_thunk(mut self: Mc, r: ir.Rhs, t: types.Ty, base: Int, off: Int) {
     let mut th = new_th()
     let r2 = th_rhs(mut th, r)
     let res = result_var(th.params.len() + 1, t)
-    let f = ir.Fn { fname: "", params: th.params, captures: [], is_closure: false, borrowed: th.borrowed, views: [], ret: t, body: [Let(res, r2), Return(V(res))] }
+    let views = if self.lending { [res.id] } else { [] }
+    let f = ir.Fn { fname: "", params: th.params, captures: [], is_closure: false, borrowed: th.borrowed, views, ret: t, body: [Let(res, r2), Return(V(res))] }
     let name = self.thunk_named(f)
     self.call(name, th.args, t, base, off)
 }
@@ -1229,6 +1248,9 @@ fn drop_var(mut self: Mc, v: ir.Var) {
 // The cancellation checkpoint (W_CHECK): when w_stopping is not 0, call
 // w_checkpoint.
 fn checkpoint(mut self: Mc) {
+    if !self.checks {
+        return
+    }
     let s = obj.sym(mut self.o, "w_stopping")
     asm.load_got(mut self.o, rax(), s)
     asm.load(mut self.o, rax(), rax(), 0)
@@ -1248,6 +1270,11 @@ fn stmts(mut self: Mc, ss: List[ir.Stmt]) {
 
 fn stmt(mut self: Mc, s: ir.Stmt) {
     match s {
+        Let(v, r) if intset.mem(self.views, v.id) => {
+            self.lending = true
+            self.assign(v, r)
+            self.lending = false
+        },
         Let(v, r) | Init(v, r) => {
             self.release_moved(ir.consumed(r))
             self.assign(v, r)
@@ -1520,6 +1547,7 @@ fn function(mut self: Mc, f: ir.Fn, global: Bool) {
     self.rows = []
     self.named = []
     self.fret = f.ret
+    self.views = f.views
     // a closure's function takes the closure first
     let me = ir.Var { id: -1, name: "$self", ty: TInt, by_ref: false }
     let f = if f.is_closure { { f with params: [me] + f.params } } else { f }
@@ -1785,7 +1813,7 @@ fn owns(v: ir.Var) -> Bool {
 // one that held a statement's temporary first.
 fn place_flags(mut self: Mc, vs: List[ir.Var], ss: List[ir.Stmt]) {
     for v in vs {
-        if owns(v) && !self.flag_at.contains(v.id) {
+        if owns(v) && !self.flag_at.contains(v.id) && !intset.mem(self.views, v.id) {
             self.flag_at[v.id] = self.lasting(TBool)
             self.flagged.push(v)
         }
@@ -1813,7 +1841,7 @@ fn set_flag(mut self: Mc, v: ir.Var, on: Bool) {
 }
 
 fn set_owned(mut self: Mc, v: ir.Var, on: Bool) {
-    if owns(v) {
+    if owns(v) && !intset.mem(self.views, v.id) {
         self.set_flag(v, on)
     }
 }
@@ -2645,7 +2673,7 @@ fn atom_var(a: ir.Atom) -> Option[ir.Var] {
 
 // After a field's bytes were copied to base + off: its own reference.
 fn dup_at(mut self: Mc, t: types.Ty, base: Int, off: Int) {
-    if !layout_scalar(t) {
+    if !self.lending && !layout_scalar(t) {
         asm.lea(mut self.o, rdi(), base, off)
         self.glue_call(t, 0)
     }
