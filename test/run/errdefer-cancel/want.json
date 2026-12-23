@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "errdefer-cancel.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "undo 60000\n[None]\n[Some(Ok(1))]\nundo the body\n[Some(1)]\nundo the arm\nNone\nSome(2)\n",
+  "stderr": "",
+  "exit": 0
+}

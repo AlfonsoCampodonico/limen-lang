@@ -1128,11 +1128,11 @@ fn stmt(mut st: State, cx: Context, mut inner: List[Str], label: Option[(Str, as
         },
         SBreakTo(l, lsp) => jump(mut st, true, l, lsp, s.span),
         SContinueTo(l, lsp) => jump(mut st, false, l, lsp, s.span),
-        SDefer(body) => {
+        SDefer(when, body) => {
             let saved = st.no_loops()
             let body = block(mut st, cx, inner, body)
             st.loops = saved
-            SDefer(body)
+            SDefer(when, body)
         },
         // the others are expanded already
         SBreak | SContinue | SLetPat(..) | SForPat(..) | SLetElse(..) | SWhileLet(..) => s.desc,

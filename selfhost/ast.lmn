@@ -266,6 +266,21 @@ pub struct Block {
 
 // ---------- statements ----------
 
+// When the body of a deferred statement runs: `defer`, each time its block
+// is left, or `errdefer`, only when that is because the function fails.
+pub enum Cleanup {
+    Always,
+    OnFailure,
+}
+
+// The keyword a deferred statement is written with.
+pub fn cleanup_word(c: Cleanup) -> Str {
+    match c {
+        Always => "defer",
+        OnFailure => "errdefer",
+    }
+}
+
 pub struct Stmt {
     pub desc: StmtDesc,
     pub span: Span,
@@ -298,7 +313,8 @@ pub enum StmtDesc {
     SBreakTo(Str, Span),
     // `continue outer`; expanded likewise
     SContinueTo(Str, Span),
-    SDefer(Block),
+    // `defer` or `errdefer`, and what it runs
+    SDefer(Cleanup, Block),
     // `yield e`: hand out the next value of a generator (a function
     // returning `Iter[T]`)
     SYield(Expr),

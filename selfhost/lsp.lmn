@@ -1180,7 +1180,7 @@ fn blocks_in(b: ast.Block) -> List[ast.Block] {
         out.push(x)
         for s in x.stmts {
             match s.desc {
-                SWhile(_, y) | SFor(_, _, _, y) | SForPat(_, _, y) | SDefer(y) => todo.push(y),
+                SWhile(_, y) | SFor(_, _, _, y) | SForPat(_, _, y) | SDefer(_, y) => todo.push(y),
                 _ => {},
             }
         }

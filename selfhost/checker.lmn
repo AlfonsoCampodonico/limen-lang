@@ -3657,7 +3657,7 @@ fn changed_in(st: env.State, above: List[Changed], e: ast.Expr) -> List[Changed]
 fn block_assigns(st: env.State, b: ast.Block) -> List[(ast.Span, (Str, List[PStep]))] {
     b.stmts.flat_map(|s| match s.desc {
         SAssign(a, _) => place_path(st, a).map(|p| [(a.span, p)]) ?? [],
-        SWhile(_, body) | SFor(_, _, _, body) | SForPat(_, _, body) | SDefer(body) => block_assigns(st, body),
+        SWhile(_, body) | SFor(_, _, _, body) | SForPat(_, _, body) | SDefer(_, body) => block_assigns(st, body),
         _ => [],
     })
 }
@@ -3799,8 +3799,8 @@ fn dyn_error_fix(d: diag.Diag, fx: env.Fx) -> diag.Diag {
 }
 
 fn check_try(mut st: env.State, cx: env.Cx, fx: env.Fx, x: ast.Expr, context: Option[ast.Expr], sp: ast.Span) -> types.Ty {
-    if fx.in_defer > 0 {
-        st.report(diag.error("E0115", sp, "`?` cannot leave a `defer` body").note("handle the error inside it, for example with `??` or a `match`"))
+    if let Some(word) = fx.in_defer {
+        st.report(diag.error("E0115", sp, "`?` cannot leave {a_body(word)}").note("handle the error inside it, for example with `??` or a `match`"))
         check_expr(mut st, cx, fx, x)
         return TErr
     }
@@ -4425,7 +4425,7 @@ fn check_closure(mut st: env.State, cx: env.Cx, fx: env.Fx, ps: List[ast.Closure
             r
         },
     }
-    let inside = env.Fx { ret, scopes: [scope] + fx.scopes, loops: 0, genv: fx.genv, in_group: 0, in_defer: 0, ret_te: None, yield_ty: None }
+    let inside = env.Fx { ret, scopes: [scope] + fx.scopes, loops: 0, genv: fx.genv, in_group: 0, in_defer: None, ret_te: None, yield_ty: None }
     let bt = check_expr(mut st, cx, inside, body)
     st.unify_at(body.span, ret, bt)
     TFn(pts, ret)
@@ -5340,8 +5340,8 @@ fn check_stmt(mut st: env.State, cx: env.Cx, fx: env.Fx, s: ast.Stmt) -> (Bool, 
             (true, fx)
         },
         SReturn(value) => {
-            if fx.in_defer > 0 {
-                st.report(diag.error("E0115", s.span, "`return` cannot leave a `defer` body"))
+            if let Some(word) = fx.in_defer {
+                st.report(diag.error("E0115", s.span, "`return` cannot leave {a_body(word)}"))
             } else if fx.in_group > 0 {
                 st.report(diag.error("E0311", s.span, "`return` cannot leave a `group` block early; every task must finish first"))
             }
@@ -5391,8 +5391,8 @@ fn check_stmt(mut st: env.State, cx: env.Cx, fx: env.Fx, s: ast.Stmt) -> (Bool, 
                     let _ = check_expr(mut st, cx, fx, e)
                 },
                 Some(t) => {
-                    if fx.in_defer > 0 {
-                        st.report(diag.error("E0134", s.span, "`yield` cannot hand out a value from a `defer` body"))
+                    if let Some(word) = fx.in_defer {
+                        st.report(diag.error("E0134", s.span, "`yield` cannot hand out a value from {a_body(word)}"))
                     } else if fx.in_group > 0 {
                         st.report(diag.error("E0134", s.span, "`yield` cannot hand out a value from inside a `group` block; every task must finish first").note("collect what the tasks make, and yield it after the group"))
                     }
@@ -5403,8 +5403,8 @@ fn check_stmt(mut st: env.State, cx: env.Cx, fx: env.Fx, s: ast.Stmt) -> (Bool, 
         },
         SBreak | SContinue => {
             if fx.loops == 0 {
-                if fx.in_defer > 0 {
-                    st.report(diag.error("E0115", s.span, "`break` and `continue` cannot leave a `defer` body"))
+                if let Some(word) = fx.in_defer {
+                    st.report(diag.error("E0115", s.span, "`break` and `continue` cannot leave {a_body(word)}"))
                 } else {
                     st.report(diag.error("E0208", s.span, "`break` and `continue` can only be used inside a loop"))
                 }
@@ -5412,14 +5412,19 @@ fn check_stmt(mut st: env.State, cx: env.Cx, fx: env.Fx, s: ast.Stmt) -> (Bool, 
             (true, fx)
         },
         SLabelled(..) | SBreakTo(..) | SContinueTo(..) => panic("labels are expanded when modules load"),
-        SDefer(b) => {
+        SDefer(when, b) => {
             // the body runs when the block is left: it sees the names in
             // scope here, and nothing in it may leave it; its value is dropped
-            let inside = { fx with loops: 0, in_defer: fx.in_defer + 1 }
+            let inside = { fx with loops: 0, in_defer: Some(ast.cleanup_word(when)) }
             check_block(mut st, cx, inside, b)
             (false, fx)
         },
     }
+}
+
+// A deferred body, in a message.
+fn a_body(word: Str) -> Str {
+    "{if word == "defer" { "a" } else { "an" }} `{word}` body"
 }
 
 fn is_tuple_annotation(te: ast.TyExpr) -> Bool {

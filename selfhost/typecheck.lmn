@@ -2041,7 +2041,7 @@ fn gen_yields_block(deferred: Bool, b: ast.Block, mut acc: List[(ast.Span, Bool)
                 gen_yields_expr(d, x, mut acc)
                 acc.push((s.span, d))
             },
-            SDefer(body) => {
+            SDefer(_, body) => {
                 d = true
                 gen_yields_block(true, body, mut acc)
             },
@@ -2188,7 +2188,7 @@ fn check_fn(cx: env.Cx, mut st: env.State, mut ds: Decls, d: ast.FnDecl, s: env.
     if gen.is_some() {
         for (sp, deferred) in yields {
             if deferred {
-                st.report(diag.error("E0134", sp, "`yield` cannot hand out a value while a `defer` waits to run").note("a generator may be dropped before it ends, and its `defer` would never run; run the cleanup before `yield`, or in the code that reads the values"))
+                st.report(diag.error("E0134", sp, "`yield` cannot hand out a value while a `defer` or `errdefer` waits to run").note("a generator may be dropped before it ends, and that cleanup would never run; run the cleanup before `yield`, or in the code that reads the values"))
             }
         }
         for p in d.params {
@@ -2202,7 +2202,7 @@ fn check_fn(cx: env.Cx, mut st: env.State, mut ds: Decls, d: ast.FnDecl, s: env.
     } else {
         Some(gen ?? TErr)
     }
-    let fx = env.Fx { ret: if gen.is_some() { TUnit } else { s.ret }, scopes: [scope], loops: 0, genv, in_group: 0, in_defer: 0, ret_te: d.ret, yield_ty }
+    let fx = env.Fx { ret: if gen.is_some() { TUnit } else { s.ret }, scopes: [scope], loops: 0, genv, in_group: 0, in_defer: None, ret_te: d.ret, yield_ty }
     // a default is checked here, once, against a type that is the same at
     // every call: one without the function's type parameters
     for (p, t) in d.params.zip(s.params) {
@@ -2521,7 +2521,7 @@ fn stmt(rw: Map[Int, ast.ExprDesc], s: ast.Stmt) -> ast.Stmt {
         SForPat(p, e, b) => SForPat(p, x(e), block(rw, b)),
         // expanded when modules load
         SLetElse(..) | SWhileLet(..) => s.desc,
-        SDefer(b) => SDefer(block(rw, b)),
+        SDefer(when, b) => SDefer(when, block(rw, b)),
         SBreak | SContinue | SLabelled(..) | SBreakTo(..) | SContinueTo(..) => s.desc,
     }
     { s with desc }

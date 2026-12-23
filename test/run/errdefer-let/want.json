@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "errdefer-let.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0003",
+  "says": "a `let` after `errdefer`"
+}

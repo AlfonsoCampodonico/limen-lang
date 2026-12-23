@@ -206,7 +206,7 @@ fn stmt(s: ast.Stmt) -> Str {
         SLabelled(l, _, s) => l + ":" + stmt(s),
         SBreakTo(l, _) => "break " + l,
         SContinueTo(l, _) => "continue " + l,
-        SDefer(b) => "defer" + block(b),
+        SDefer(when, b) => ast.cleanup_word(when) + block(b),
         SYield(e) => "yield " + expr(e),
     }
 }
@@ -430,7 +430,7 @@ fn stmt_spans(w: Where, s: ast.Stmt) -> Str {
         SForPat(p, e, b) => pat_spans(w, p) + expr_spans(w, e) + block_spans(w, b),
         SWhileLet(cs, b) => cond_spans(w, cs) + block_spans(w, b),
         SLetElse(p, e, b) => pat_spans(w, p) + expr_spans(w, e) + maybe(b, |x| block_spans(w, x)),
-        SDefer(b) => block_spans(w, b),
+        SDefer(_, b) => block_spans(w, b),
         SBreak | SContinue => "",
         SLabelled(_, lsp, s) => sp(w, lsp) + stmt_spans(w, s),
         SBreakTo(_, lsp) | SContinueTo(_, lsp) => sp(w, lsp),

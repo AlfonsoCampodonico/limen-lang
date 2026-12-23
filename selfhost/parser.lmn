@@ -1414,7 +1414,8 @@ fn parse_stmt(p: Parser) -> Parsed[ast.Stmt] {
             let (e, p) = parse_expr(p.skip())?
             Ok((stmt(SYield(e), merge(start, e.span)), p))
         },
-        Keyword("defer") => parse_defer(p),
+        Keyword("defer") => parse_defer(p, Always),
+        Keyword("errdefer") => parse_defer(p, OnFailure),
         _ => {
             let (e, p) = parse_expr(p)?
             if p.is_sym("=") {
@@ -1529,20 +1530,21 @@ fn parse_for(p: Parser) -> Parsed[ast.Stmt] {
 }
 
 // `defer { ... }`, or one expression or assignment: `defer f.close()`,
-// `defer n = n + 1`.
-fn parse_defer(p: Parser) -> Parsed[ast.Stmt] {
+// `defer n = n + 1`. `errdefer` takes the same.
+fn parse_defer(p: Parser, when: ast.Cleanup) -> Parsed[ast.Stmt] {
     let start = p.span()
     let p = p.skip()
     if p.is_sym("\{") {
         let (body, p) = parse_block(p)?
-        return Ok((stmt(SDefer(body), merge(start, body.span)), p))
+        return Ok((stmt(SDefer(when, body), merge(start, body.span)), p))
     }
     let (s, p) = parse_stmt(p)?
-    let useless_let = error("E0003", s.span, "a `let` after `defer` would bind a name nothing can use").note("wrap statements in braces: `defer \{ ... \}`")
+    let word = ast.cleanup_word(when)
+    let useless_let = error("E0003", s.span, "a `let` after `{word}` would bind a name nothing can use").note("wrap statements in braces: `{word} \{ ... \}`")
     match s.desc {
-        SExpr(e) => Ok((stmt(SDefer(ast.Block { stmts: [], tail: Some(e), span: e.span }), merge(start, e.span)), p)),
+        SExpr(e) => Ok((stmt(SDefer(when, ast.Block { stmts: [], tail: Some(e), span: e.span }), merge(start, e.span)), p)),
         SLet(..) | SLetPat(..) | SLetElse(..) => Err(useless_let),
-        _ => Ok((stmt(SDefer(ast.Block { stmts: [s], tail: None, span: s.span }), merge(start, s.span)), p)),
+        _ => Ok((stmt(SDefer(when, ast.Block { stmts: [s], tail: None, span: s.span }), merge(start, s.span)), p)),
     }
 }
 
