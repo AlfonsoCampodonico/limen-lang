@@ -243,8 +243,7 @@ fn log_in(self: Db, rand: Rand, user: Str, password: Str, database: Str, weak_lo
     let mut proved = false
     let weak = |how: Str| Failed("postgres: the server asks for {how}, which an impostor could exploit; pass `weak_login: true` to allow it")
     while true {
-        let (m, after) = r.next()?
-        r = after
+        let m = r.next()?
         match m.kind {
             // 'R': authentication
             82 => {
@@ -488,8 +487,7 @@ fn run(self: Db, text: Str, params: List[Value]) -> Result[(List[Row], Int), IoE
     let mut changed = 0
     let mut failed: Option[IoError] = None
     while true {
-        let (m, after) = r.next()?
-        r = after
+        let m = r.next()?
         match m.kind {
             // 'T': the columns of the rows that follow
             84 => {
@@ -736,23 +734,28 @@ struct Reader {
 }
 
 // The next message, reading more when it has not all arrived.
-fn next(self: Reader) -> Result[(Msg, Reader), IoError] {
-    let mut r = self
+fn next(mut self: Reader) -> Result[Msg, IoError] {
     while true {
-        let have = r.buf.len() - r.at
+        let have = self.buf.len() - self.at
         if have >= 5 {
-            let size = be32(r.buf, r.at + 1)
+            let size = be32(self.buf, self.at + 1)
             if have >= size + 1 {
-                let m = Msg { kind: r.buf[r.at], data: r.buf.slice(r.at + 5, r.at + 1 + size) }
-                r.at = r.at + 1 + size
-                return Ok((m, r))
+                let m = Msg { kind: self.buf[self.at], data: self.buf.slice(self.at + 5, self.at + 1 + size) }
+                self.at = self.at + 1 + size
+                return Ok(m)
             }
         }
-        let more = r.conn.read()?
+        let more = self.conn.read()?
         if more == "" {
             return Err(Failed("postgres: the server closed the connection"))
         }
-        r = Reader { conn: r.conn, buf: r.buf.slice(r.at, r.buf.len()) + more.to_bytes(), at: 0 }
+        // what has been taken goes once; a long message then arrives in
+        // many reads, each added to the end
+        if self.at > 0 {
+            self.buf = self.buf.slice(self.at, self.buf.len())
+            self.at = 0
+        }
+        self.buf.push_all(more.to_bytes())
     }
     Err(Failed("postgres: unreachable"))
 }

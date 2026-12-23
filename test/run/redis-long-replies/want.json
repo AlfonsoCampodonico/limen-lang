@@ -1,0 +1,14 @@
+{
+  "kind": "out",
+  "file": "redis-long-replies.lmn",
+  "server": "python3 server.py",
+  "grants": [
+    "net=127.0.0.1"
+  ],
+  "args": [
+    "@PORT@"
+  ],
+  "stdout": "Ok(Many([Many([Bulk(\"\\r\\n\"), Number(7)]), Nil, Many([]), Nil, Bulk(\"\"), Simple(\"a $5 b\")]))\nErr(Failed(\"redis: ERR no *3 such thing\"))\nOk(Many([Many([Bulk(\"\\r\\n\"), Number(7)]), Nil, Many([]), Nil, Bulk(\"\"), Simple(\"a $5 b\")]))\n200000 Bulk(\"item 0\") Bulk(\"item 199999\")\n",
+  "stderr": "",
+  "exit": 0
+}
