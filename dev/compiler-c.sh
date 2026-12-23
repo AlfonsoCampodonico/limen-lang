@@ -88,6 +88,24 @@ case "$1" in
           printf 'LIMEN-PREBUILT-HELPERS-1 %s %s\n' "$key" "$(wc -c < "$work/helpers" | tr -d ' ')"
           cat "$work/helpers"
         } >> "$work/prebuilt"
+        # the runtime of programs that may use TLS, and their helpers, as one
+        # object, where the machine has OpenSSL 3 to compile it with (Linux
+        # only: elsewhere limen compiles that runtime when a program needs it)
+        if [ "$(uname -s)" = Linux ] && echo '#include <openssl/ssl.h>
+#if OPENSSL_VERSION_MAJOR != 3
+#error
+#endif' | ${CC:-cc} -E - > /dev/null 2>&1; then
+          ${CC:-cc} -O3 $flags -c -o "$work/tls-runtime.o" "$work/runtime.c.tls.c"
+          ${CC:-cc} -O2 $flags -c -o "$work/tls-helpers.o" "$work/helpers.c.tls.c"
+          ${CC:-cc} -r -nostdlib -o "$work/tls.o" "$work/tls-runtime.o" "$work/tls-helpers.o"
+          if [ "$(uname -m)" = aarch64 ] && ${CC:-cc} -r -nostdlib -o "$work/whole.o" "$work/tls.o" -lgcc; then
+            mv "$work/whole.o" "$work/tls.o"
+          fi
+          {
+            printf 'LIMEN-PREBUILT-TLS-1 %s %s\n' "$key" "$(wc -c < "$work/tls.o" | tr -d ' ')"
+            cat "$work/tls.o"
+          } >> "$work/prebuilt"
+        fi
       fi
       case "$(uname -s)" in
         Darwin) section='__DATA,__limen_rt' ;;
