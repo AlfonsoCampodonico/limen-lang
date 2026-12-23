@@ -30,6 +30,7 @@ fn fv(bound: List[Str], acc: List[Str], e: ast.Expr) -> List[Str] {
     match e.desc {
         EVar(n) => if bound.contains(n) || acc.contains(n) { acc } else { [n] + acc },
         EInt(_) | EFloat(_) | EBool(_) | EUnit => acc,
+        EMeasure(a, _) => go(acc, a),
         EGroup(n, _, until, b) => {
             let acc = ast.until_exprs(until).fold(acc, go)
             fv_block([n] + bound, acc, b)
@@ -132,7 +133,7 @@ pub fn has_escape(e: ast.Expr) -> Bool {
     match e.desc {
         ETry(..) => true,
         EClosure(..) => false,
-        EVar(_) | EInt(_) | EFloat(_) | EBool(_) | EUnit => false,
+        EVar(_) | EInt(_) | EFloat(_) | EMeasure(..) | EBool(_) | EUnit => false,
         EGroup(_, _, until, b) => ast.until_exprs(until).any(has_escape) || block_escape(b),
         EStr(ps) => ps.any(|p| match p {
             SPExpr(x) => has_escape(x),

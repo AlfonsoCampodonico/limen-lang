@@ -29,6 +29,7 @@ use ast
 use diag
 use embeds
 use release
+use units
 use walk
 
 // A module of the program: the main file (named "") or one it uses.
@@ -180,6 +181,8 @@ pub fn item_name(i: ast.Item) -> Str {
         IEnum(e) => e.name,
         IIface(f) => f.name,
         IType(a) => a.name,
+        // units have names of their own, apart from every other item's
+        IUnit(u) => "unit " + u.name,
     }
 }
 
@@ -190,6 +193,7 @@ pub fn item_span(i: ast.Item) -> ast.Span {
         IEnum(e) => e.span,
         IIface(f) => f.span,
         IType(a) => a.span,
+        IUnit(u) => u.span,
     }
 }
 
@@ -200,6 +204,7 @@ pub fn is_public(i: ast.Item) -> Bool {
         IEnum(e) => e.public,
         IIface(f) => f.public,
         IType(a) => a.public,
+        IUnit(u) => u.public,
     }
 }
 
@@ -327,6 +332,19 @@ fn split_qualified(n: Str) -> Option[(Str, Str)] {
 // aliases being expanded around this one, to catch `type A = List[A]`.
 pub fn ty(mut st: State, cx: Context, seen: List[Str], t: ast.TyExpr) -> ast.TyExpr {
     match t.desc {
+        TyName("#unit", factors) => {
+            let mut out: List[ast.TyExpr] = []
+            for f in factors {
+                match f.desc {
+                    TyName(n, args) => {
+                        let q = unit(mut st, cx, n, f.span)
+                        out.push(named(f, args, q))
+                    },
+                    _ => {},
+                }
+            }
+            { t with desc: TyName("#unit", out) }
+        },
         TyName(n, args) => {
             let args = tys(mut st, cx, seen, args)
             match split_qualified(n) {
@@ -368,6 +386,112 @@ pub fn ty(mut st: State, cx: Context, seen: List[Str], t: ast.TyExpr) -> ast.TyE
         },
         TyMut(x) => { t with desc: TyMut(ty(mut st, cx, seen, x)) },
         TyUnit | TyInt(_) => t,
+    }
+}
+
+// The unit `n` names here, `ms` or `kube.mcpu`: its qualified name, or one
+// of the units built in. "" when there is none.
+fn find_unit(cx: Context, n: Str) -> Option[Str] {
+    match split_qualified(n) {
+        Some((a, b)) => match module_of(cx, a) {
+            Some(m) => if m.members.contains("unit " + b) { Some(qual(m, b)) } else { None },
+            None => None,
+        },
+        None => if cx.own.contains("unit " + n) {
+            Some(qual(cx.module, n))
+        } else if units.is_builtin(n) {
+            Some(n)
+        } else {
+            None
+        },
+    }
+}
+
+fn unit(mut st: State, cx: Context, n: Str, span: ast.Span) -> Str {
+    match (find_unit(cx, n), split_qualified(n)) {
+        (Some(q), Some((a, b))) => {
+            match cx.mods.get(a) {
+                Some(m) if !(m.members.get("unit " + b).map(is_public) ?? true) => st.fail(diag.error("E0402", span, "unit `{b}` is private to module `{a}`").note("mark it `pub unit` in {m.path} to export it")),
+                _ => {},
+            }
+            q
+        },
+        (Some(q), None) => q,
+        (None, Some((a, b))) => {
+            match module_of(cx, a) {
+                Some(m) => {
+                    let known = m.items.flat_map(|i| match i {
+                        IUnit(u) if u.public => [u.name],
+                        _ => [],
+                    })
+                    let d = diag.error("E0403", span, "module `{m.name}` has no unit `{b}`")
+                    st.fail(if known.is_empty() { d } else { d.note("its units: " + known.join(", ")) })
+                },
+                None => unknown_module(mut st, a, span),
+            }
+            ""
+        },
+        (None, None) => {
+            let d = diag.error("E0164", span, "unknown unit `{n}`")
+            st.fail(d.note("declare it with `unit {n}`; built in are {units.names().join(", ")}"))
+            ""
+        },
+    }
+}
+
+// The unit an expression reads as, for the argument of `d.to(MB / s)`:
+// names multiplied and divided, each maybe to a power, every one a unit.
+fn unit_of_expr(cx: Context, e: ast.Expr) -> Option[List[ast.TyExpr]] {
+    let atom = |n: Str| find_unit(cx, n).map(|q| [ast.unit_factor(q, 1, e.span)])
+    match e.desc {
+        EVar(n) => atom(n),
+        EField(m, n, _) => match m.desc {
+            EVar(a) => atom(a + "." + n),
+            _ => None,
+        },
+        EBin(Mul, a, b) => match (unit_of_expr(cx, a), unit_of_expr(cx, b)) {
+            (Some(x), Some(y)) if a.span.lo == e.span.lo => Some(x + y),
+            _ => None,
+        },
+        EBin(Div, a, b) => {
+            let top = match a.desc {
+                EInt(1) => Some([]),
+                _ => unit_of_expr(cx, a),
+            }
+            match (top, unit_of_expr(cx, b)) {
+                (Some(x), Some([y])) => Some(x + [raised(y, -1)]),
+                _ => None,
+            }
+        },
+        // `^` binds looser than `/` between numbers; in a unit it belongs to
+        // the name before it
+        EBin(BitXor, a, b) => match (unit_of_expr(cx, a), b.desc) {
+            (Some(x), EInt(k)) if k >= 1 && k <= 99 && a.span.lo == leftmost(a).span.lo => match x.last() {
+                Some(l) => Some(x.take(x.len() - 1) + [raised(l, k)]),
+                None => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+// The expression `e` starts with: a parenthesis before it makes `e` start
+// earlier.
+fn leftmost(e: ast.Expr) -> ast.Expr {
+    match e.desc {
+        EBin(_, a, _) => leftmost(a),
+        _ => e,
+    }
+}
+
+fn raised(f: ast.TyExpr, k: Int) -> ast.TyExpr {
+    match f.desc {
+        TyName(n, [p]) => match p.desc {
+            TyInt(j) => ast.unit_factor(n, j * k, f.span),
+            _ => f,
+        },
+        _ => f,
     }
 }
 
@@ -538,6 +662,10 @@ fn set(e: ast.Expr, desc: ast.ExprDesc) -> ast.Expr {
 pub fn expr(mut st: State, cx: Context, locals: List[Str], e: ast.Expr) -> ast.Expr {
     match e.desc {
         EInt(_) | EFloat(_) | EBool(_) | EUnit => e,
+        EMeasure(x, u) => {
+            let u = ty(mut st, cx, [], u)
+            set(e, EMeasure(x, u))
+        },
         EStr(parts) => {
             let mut out: List[ast.StrPart] = []
             for part in parts {
@@ -910,10 +1038,43 @@ fn method(mut st: State, cx: Context, locals: List[Str], e: ast.Expr, r: ast.Exp
             set(e, EMethod({ r with desc: EVar(qual(cx.module, en)) }, name, nsp, args))
         },
         _ => {
-            let args = exprs(mut st, cx, locals, args)
+            // the unit `d.to(ms)` names, beside what `ms` is as an
+            // expression: the checker knows by the receiver which is meant
+            let args = match args {
+                [a] if name == "to" || name == "with_unit" => match unit_of_expr(cx, a) {
+                    Some(fs) => {
+                        let plain = unit_as_value(mut st, cx, locals, a)
+                        [st.node(EMeasure(plain, ast.unit_type(fs, a.span)), a.span)]
+                    },
+                    None => exprs(mut st, cx, locals, args),
+                },
+                _ => exprs(mut st, cx, locals, args),
+            }
             let r = expr(mut st, cx, locals, r)
             set(e, EMethod(r, name, nsp, args))
         },
+    }
+}
+
+// `a`, which reads as a unit, as the expression it also is. `kube.mcpu` is
+// left as written when module `kube` has only a unit of that name: the
+// checker reports it if it is taken as a value.
+fn unit_as_value(mut st: State, cx: Context, locals: List[Str], a: ast.Expr) -> ast.Expr {
+    match a.desc {
+        EField(ast.Expr { desc: EVar(m), .. }, n, _) if is_module(cx, locals, m) => match cx.mods.get(m) {
+            Some(d) if !d.members.contains(n) && !d.variants.contains(n) => {
+                // says so when the unit is private
+                unit(mut st, cx, m + "." + n, a.span)
+                set(a, EVar(m + "." + n))
+            },
+            _ => expr(mut st, cx, locals, a),
+        },
+        EBin(o, x, y) => {
+            let y = unit_as_value(mut st, cx, locals, y)
+            let x = unit_as_value(mut st, cx, locals, x)
+            set(a, EBin(o, x, y))
+        },
+        _ => expr(mut st, cx, locals, a),
     }
 }
 
@@ -1694,6 +1855,16 @@ pub fn item(mut st: State, cx: Context, i: ast.Item) -> ast.Item {
             let name = qual(cx.module, a.name)
             let body = ty(mut st, cx, [name], a.body)
             IType({ a with name, body })
+        },
+        IUnit(u) => {
+            let of = match u.of {
+                Some(o) => {
+                    let name = unit(mut st, cx, o.name, o.span)
+                    Some({ o with name })
+                },
+                None => None,
+            }
+            IUnit({ u with name: qual(cx.module, u.name), of })
         },
     }
 }

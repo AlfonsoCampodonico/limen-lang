@@ -227,7 +227,7 @@ fn opt_exprs(e: Option[ast.Expr], mut acc: List[ast.Expr]) {
 fn expr_exprs(e: ast.Expr, mut acc: List[ast.Expr]) {
     acc.push(e)
     match e.desc {
-        EInt(_) | EFloat(_) | EBool(_) | EUnit | EVar(_) => {},
+        EInt(_) | EFloat(_) | EMeasure(..) | EBool(_) | EUnit | EVar(_) => {},
         EStr(ps) => {
             for p in ps {
                 match p {
@@ -411,6 +411,7 @@ pub fn items(files: List[diag.Source], text: Str, file: Int, st: env.State, item
                 Some(r) => " where " + ast.refine_text(r),
                 None => "",
             })),
+            IUnit(u) => acc.push((u.span, ast.unit_decl_text(u))),
         }
     }
     acc
@@ -440,6 +441,7 @@ fn span_of(it: ast.Item) -> ast.Span {
         IEnum(e) => e.span,
         IIface(i) => i.span,
         IType(a) => a.span,
+        IUnit(u) => u.span,
     }
 }
 

@@ -41,6 +41,9 @@
           "include": "#alias-decl"
         },
         {
+          "include": "#unit-decl"
+        },
+        {
           "include": "#use"
         },
         {
@@ -233,6 +236,23 @@
         }
       }
     },
+    "unit-decl": {
+      "match": "^\\s*(?:pub\\s+)?(unit)\\s+([A-Za-z_][A-Za-z0-9_]*)(?:\\s*=\\s*(\\d[\\d_]*)?\\s*([A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)?))?",
+      "captures": {
+        "1": {
+          "name": "storage.type.unit.limen"
+        },
+        "2": {
+          "name": "keyword.other.unit.limen"
+        },
+        "3": {
+          "name": "constant.numeric.integer.limen"
+        },
+        "4": {
+          "name": "keyword.other.unit.limen"
+        }
+      }
+    },
     "use": {
       "match": "\\b(use)\\s+([a-z_][A-Za-z0-9_]*)",
       "captures": {
@@ -302,6 +322,17 @@
     },
     "number": {
       "patterns": [
+        {
+          "match": "\\b(?!0[xb])(\\d[\\d_]*(?:\\.\\d[\\d_]*)?(?:[eE][+-]?\\d+)?)(?![eE][+-]?\\d)([A-Za-z][A-Za-z0-9_]*)\\b",
+          "captures": {
+            "1": {
+              "name": "constant.numeric.limen"
+            },
+            "2": {
+              "name": "keyword.other.unit.limen"
+            }
+          }
+        },
         {
           "match": "\\b\\d[\\d_]*(\\.\\d[\\d_]*([eE][+-]?\\d+)?|[eE][+-]?\\d+)\\b",
           "name": "constant.numeric.float.limen"

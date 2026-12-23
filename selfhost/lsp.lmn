@@ -312,6 +312,7 @@ fn item_file(it: ast.Item) -> Int {
         IEnum(e) => e.span.file,
         IIface(i) => i.span.file,
         IType(t) => t.span.file,
+        IUnit(u) => u.span.file,
     }
 }
 
@@ -655,6 +656,7 @@ fn symbols(d: Doc) -> mcp.J {
         IEnum(e) => sym(e.name, 10, e.span, e.span),
         IIface(i) => sym(i.name, 11, i.span, i.span),
         IType(t) => sym(t.name, 26, t.span, t.span),
+        IUnit(u) => sym(u.name, 14, u.span, u.span),
     }))
 }
 
@@ -1042,6 +1044,7 @@ fn members(a: Analysis, p: refs.Program, c: typecheck.Checked, e: ast.Expr, safe
 fn show_te(t: ast.TyExpr) -> Str {
     match t.desc {
         TyName(n, []) => n,
+        TyName("#unit", _) => ast.unit_text(ast.unit_factors(t)),
         TyName(n, [i]) if n == "dyn" => "dyn " + show_te(i),
         TyName(n, args) if n.starts_with("#tuple") => "(" + args.map(show_te).join(", ") + ")",
         TyName(n, args) => n + "[" + args.map(show_te).join(", ") + "]",
@@ -1230,7 +1233,7 @@ fn semantic_tokens(d: Doc, p: refs.Program, occs: List[refs.Occ]) -> List[Sem] {
             IType(a) => {
                 kinds[a.name] = "type"
             },
-            IFn(_) => {},
+            IFn(_) | IUnit(_) => {},
         }
     }
     for it in mine(0, p.items) {
@@ -1348,6 +1351,7 @@ fn semantic_tokens(d: Doc, p: refs.Program, occs: List[refs.Occ]) -> List[Sem] {
                 }
             },
             IType(a) => tes.push(a.body),
+            IUnit(_) => {},
         }
     }
     // the built-in capabilities named in types
@@ -1391,6 +1395,7 @@ fn semantic_tokens(d: Doc, p: refs.Program, occs: List[refs.Occ]) -> List[Sem] {
             "f" => (if name.contains("::") { "method" } else { "function" }, []),
             "t" => (kinds.get(name) ?? "type", if st.subst.authority.contains(name) { ["capability"] } else { [] }),
             "v" => ("enumMember", []),
+            "u" => ("type", []),
             "d" => ("property", if field_caps.contains(o.key) { ["capability"] } else { [] }),
             "m" => ("method", []),
             _ => (if params.contains(o.key) { "parameter" } else { "variable" }, (if mutables.contains(o.key) { ["mutable"] } else { ["readonly"] }) + if capl.contains(o.key) { ["capability"] } else { [] }),
