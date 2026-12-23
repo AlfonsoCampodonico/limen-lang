@@ -114,6 +114,7 @@ fn own() -> List[(Str, Bytes)] {
         ("types.lmn", embed_bytes("types.lmn")),
         ("versions.lmn", embed_bytes("versions.lmn")),
         ("walk.lmn", embed_bytes("walk.lmn")),
+        ("watch.lmn", embed_bytes("watch.lmn")),
         ("x64.lmn", embed_bytes("x64.lmn")),
     ]
 }

@@ -5199,7 +5199,7 @@ static int w_signal_of(WStr *name, const char *where) {
 static pthread_mutex_t w_stop_mu = PTHREAD_MUTEX_INITIALIZER;
 static WChan *w_stop_ch;
 static int w_stop_pipe[2] = { -1, -1 };
-static int w_stop_seen;
+static int w_stop_seen;   /* the first of them that came */
 /* End the program by the signal's default action. Process 1 of a container
    survives that, so it exits with the status a shell would report. Only
    async-signal-safe calls: the handler uses it. */
@@ -5214,7 +5214,7 @@ __attribute__((noreturn)) static void w_stop_die(int sig) {
 }
 static void w_stop_handler(int sig) {
   int e = errno;
-  if (__atomic_exchange_n(&w_stop_seen, 1, __ATOMIC_SEQ_CST)) w_stop_die(sig);
+  if (__atomic_exchange_n(&w_stop_seen, sig, __ATOMIC_SEQ_CST)) w_stop_die(sig);
   unsigned char b = (unsigned char)sig;
   ssize_t n = write(w_stop_pipe[1], &b, 1);
   (void)n;
@@ -8464,6 +8464,103 @@ static void w_exec_stop(pid_t pid) {
   kill(pid, SIGKILL);
   while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
 }
+#ifdef LIMEN_TOOL
+/* What `limen run --watch` (selfhost/watch.lmn) runs programs with, as
+   programs of these names, which only `limen` itself has:
+     limen:start PROGRAM ARGS...  start it with this process's terminal,
+                                  stdin and environment, and go on; its
+                                  process id is the output
+     limen:look PID               its exit status once it has ended, which
+                                  collects it; no output while it runs
+     limen:stop PID               SIGTERM, SIGKILL if it runs 5 s later;
+                                  back when it has ended
+     limen:end PID                the same, for when this process was told
+                                  to stop: a Ctrl-C told the program too,
+                                  and a second signal would cut short its
+                                  own stopping, so then none is sent for 5 s */
+static bool w_tool_ended(pid_t pid, int *status) {
+  pid_t r = waitpid(pid, status, WNOHANG);
+  return r == pid || (r < 0 && errno != EINTR);
+}
+static bool w_tool_ends(pid_t pid) {
+  int status;
+  for (int i = 0; i < 1000; i++) {
+    if (w_tool_ended(pid, &status)) return true;
+    w_nap(5);
+  }
+  return false;
+}
+static bool w_tool_ctrl_c(void) {
+  if (__atomic_load_n(&w_stop_seen, __ATOMIC_SEQ_CST) != SIGINT) return false;
+  int tty = open("/dev/tty", O_RDONLY | O_CLOEXEC | O_NOCTTY);
+  if (tty < 0) return false;
+  bool front = tcgetpgrp(tty) == getpgrp();
+  close(tty);
+  return front;
+}
+static void w_tool_int(WBuf *b, int n) {
+  char s[16];
+  snprintf(s, sizeof s, "%d", n);
+  buf_puts(b, s);
+}
+static WIo w_tool_child(const char *what, char **args, int64_t nargs) {
+  WBuf b; buf_init(&b);
+  int rc = EINVAL;
+  if (strcmp(what, "start") == 0 && nargs > 0) {
+    w_out_release_all();
+    fflush(stdout);
+    fflush(stderr);
+    for (int fd = 0; fd <= 2; fd++) {
+      int fl = fcntl(fd, F_GETFL);
+      if (fl >= 0 && (fl & O_NONBLOCK)) fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+    }
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawnattr_t sa;
+    posix_spawnattr_init(&sa);
+    short flags = POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF;
+#ifdef POSIX_SPAWN_CLOEXEC_DEFAULT
+    flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
+    for (int fd = 0; fd <= 2; fd++) posix_spawn_file_actions_addinherit_np(&fa, fd);
+#endif
+    posix_spawnattr_setflags(&sa, flags);
+    sigset_t set;
+    sigemptyset(&set);
+    posix_spawnattr_setsigmask(&sa, &set);
+    sigaddset(&set, SIGPIPE);
+    posix_spawnattr_setsigdefault(&sa, &set);
+    pid_t pid;
+    rc = posix_spawnp(&pid, args[0], &fa, &sa, args, environ);
+    posix_spawnattr_destroy(&sa);
+    posix_spawn_file_actions_destroy(&fa);
+    if (rc == 0) w_tool_int(&b, (int)pid);
+  } else if (nargs == 1 && atoll(args[0]) > 1) {
+    pid_t pid = (pid_t)atoll(args[0]);
+    int status = 0;
+    rc = 0;
+    if (strcmp(what, "look") == 0) {
+      if (w_tool_ended(pid, &status))
+        w_tool_int(&b, WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1);
+    } else if (!(strcmp(what, "end") == 0 && w_tool_ctrl_c() && w_tool_ends(pid)) && !w_tool_ended(pid, &status)) {
+      kill(pid, SIGTERM);
+      if (!w_tool_ends(pid)) {
+        kill(pid, SIGKILL);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+      }
+    }
+  }
+  if (rc != 0) {
+    buf_puts(&b, strerror(rc));
+    return (WIo){ 2, NULL, buf_take(&b), NULL };
+  }
+  WProc *p = (WProc *)w_raw(sizeof(WProc));
+  p->code = 0;
+  p->out = buf_take(&b);
+  buf_init(&b);
+  p->err = buf_take(&b);
+  return io_ok_ptr(p);
+}
+#endif
 W_RT WIo Cap_exec_run(WCap *x, WStr *prog_s, L_Str *args) {
   if (w_revoked(x)) return io_err(1, "exec: revoked");
   if (memchr(prog_s->data, 0, (size_t)prog_s->len)) return io_err(2, "exec: the program name contains a NUL byte");
@@ -8483,6 +8580,14 @@ W_RT WIo Cap_exec_run(WCap *x, WStr *prog_s, L_Str *args) {
     WIo r = { 1, NULL, buf_take(&b), NULL };
     return r;
   }
+#ifdef LIMEN_TOOL
+  if (strncmp(prog, "limen:", 6) == 0) {
+    WIo r = w_tool_child(prog + 6, argv + 1, args->len);
+    for (int64_t i = 0; i <= args->len; i++) free(argv[i]);
+    free(argv);
+    return r;
+  }
+#endif
   /* the temporary directory the sandbox lets this process write
      (w_sb_tmpdir): TMPDIR, else on macOS the user's own, else /tmp */
   const char *tmp = getenv("TMPDIR");

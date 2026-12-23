@@ -84,6 +84,7 @@ use target
 use text
 use typecheck
 use types
+use watch
 
 fn help_rows() -> List[Str] {
     embed("../bin/commands.txt").split("\n").filter(|line| line != "")
@@ -252,6 +253,18 @@ fn main(root: Root) -> Int {
         ["derive", file] => derive_cmd(cx, file),
         ["derive", ..] => die_usage(err, "derive takes one FILE"),
         ["run", ..rest] => run_cmd(cx, root, rest),
+        // what `limen run --watch` builds with (selfhost/watch.lmn): the
+        // build `run` makes, and only that. Where it needs a C compiler and
+        // there is none, `run` interprets the program, so that is no failure.
+        ["watch-build", file, ..rest] => {
+            let dir = scratch(cx, root.env, root.rand, "limen-native-")
+            let r = built(cx, root.exec, root.env, root.rand, file, run_mode(Some(dir + "/program"), rest.contains("--profile")), true)
+            remove_tree(cx.fs, place.locate(dir))
+            match r {
+                Err(code) if code != no_compiler() => code,
+                _ => 0,
+            }
+        },
         ["test", ..rest] => test_args(cx, root, rest),
         ["new", ..rest] => new_cmd(cx, rest),
         // the language server (selfhost/lsp.lmn)
@@ -3823,7 +3836,28 @@ fn toml_grants(cx: Ctx, file: Str) -> Result[List[Str], Int] {
     }
 }
 
-// `run FILE [grants] [-- ARGS]`: build the program for development (kept
+// How `run` builds: for development, kept in the cache (at `target` when
+// there is none).
+fn run_mode(target: Option[Str], profile: Bool) -> Mode {
+    Mode { target, on: None, dev: true, quick: false, emit_c: false, tests: false, profile, coverage: false, for_run: true, for_test: false, bench: false, fuzz: false, pattern: None, json: false }
+}
+
+// `run --watch`: `args` are all of run's (selfhost/watch.lmn).
+fn watch_cmd(cx: Ctx, root: Root, file: Str, args: List[Str], profile: Bool) -> Int {
+    let own = args.take_while(|a| a != "--")
+    // (the stamp is the one `watch-build` leaves)
+    let m = run_mode(None, profile)
+    let slot = cx.stamps.slot(cx.fs, "build", stamp_flags(m) + target.key(m.on, root.env), file)
+    let load = || {
+        let mut git = cx.git
+        git.offline = true
+        let p = loader.load_timed(cx.fs, sources.std(), cx.place, file, Some(git), None)
+        (slot.questions(p), p.inputs.is_some())
+    }
+    watch.Watch { exec: root.exec, fs: cx.fs, err: cx.err, clock: root.clock, signals: root.signals, place: cx.place, bin: root.env.get("LIMEN_BIN") ?? "limen", file, build: ["watch-build", file] + if profile { ["--profile"] } else { [] }, run: ["run"] + own.filter(|a| a != "--watch") + args.skip(own.len()), slot, load }.watch()
+}
+
+// `run FILE [grants] [--watch] [-- ARGS]`: build the program for development (kept
 // in the cache) and become it, with the grants and ARGS. With no C
 // compiler, the program is interpreted as `eval` does.
 fn run_cmd(cx: Ctx, root: Root, args: List[Str]) -> Int {
@@ -3852,11 +3886,23 @@ fn run_cmd(cx: Ctx, root: Root, args: List[Str]) -> Int {
     }
     let profile = rest.contains("--profile")
     // --native is the default now, and still accepted
-    let files = rest.filter(|a| a != "--native" && a != "--profile")
+    let files = rest.filter(|a| a != "--native" && a != "--profile" && a != "--watch")
     if files.len() != 1 || files[0] == "" || files[0].starts_with("-") {
         return die_usage(err, "run needs exactly one FILE")
     }
     let file = files[0]
+    if rest.contains("--watch") {
+        // each time the program runs, limen.toml's grants are read again;
+        // a mistake in the flags would only be made again
+        if let Err(m) = check_grants(cx.fs, cx.place, gs) {
+            return die_usage(err, m)
+        }
+        if !cx.fs.exists(cx.place.locate(file)) {
+            err.print("limen: cannot read {file}: no such file")
+            return 2
+        }
+        return watch_cmd(cx, root, file, args, profile)
+    }
     let n = native.setting(root.env, cx.place)
     let toml = match toml_grants(cx, file) {
         Ok(g) => g,
@@ -3875,7 +3921,8 @@ fn run_cmd(cx: Ctx, root: Root, args: List[Str]) -> Int {
     // one fs grant: a --grant fs=... flag replaces limen.toml's
     let fs_grants = gs.filter(|g| g.starts_with("fs="))
     let gs = gs.filter(|g| !g.starts_with("fs=")) + fs_grants.take(1).map(|_| fs_grants[fs_grants.len() - 1])
-    let m = Mode { target: Some(scratch(cx, root.env, root.rand, "limen-native-") + "/program"), on: None, dev: true, quick: false, emit_c: false, tests: false, profile, coverage: false, for_run: true, for_test: false, bench: false, fuzz: false, pattern: None, json: false }
+    let dir = scratch(cx, root.env, root.rand, "limen-native-")
+    let m = run_mode(Some(dir + "/program"), profile)
     let b = match built(cx, root.exec, root.env, root.rand, file, m, true) {
         Ok(b) => b,
         Err(code) if code == no_compiler() => {
@@ -3887,6 +3934,8 @@ fn run_cmd(cx: Ctx, root: Root, args: List[Str]) -> Int {
         },
     }
     let flags = gs.flat_map(|g| if g == "no-sandbox" { ["--no-sandbox"] } else if g.starts_with("seed=") { ["--seed", g.slice(5, g.len())] } else { ["--grant", g] })
+    // (empty, and gone, unless there was no cache to build in)
+    let _ = cx.fs.remove(cx.place.locate(dir))
     match root.exec.replace(b.path, flags + ["--"] + prog_args) {
         Ok(_) => 0,
         Err(e) => {

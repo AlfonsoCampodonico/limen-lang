@@ -186,6 +186,11 @@ What each file does, in pipeline order:
   schema there), runs the tests of `tests/gen/main.lmn` on them, and
   compares its command lines with `tests/gen/commands.out`;
   `GEN_ACCEPT=1 sh selfhost/check.sh` writes them anew.
+- `watch.lmn` is `limen run --watch`: it builds and runs the program in
+  other `limen` processes and watches the files its stamp lists. It starts
+  and stops them through commands the runtime has only under
+  `-DLIMEN_TOOL` (`limen:start` and the rest, in
+  `src/runtime/limen_rt.c`). `python3 test/watch.py` tests it.
 - `stamp.lmn` is the front-end stamp, which only this compiler has: what
   `check`, `build`, `run` and `test` said of a program, kept in the build
   cache (`front/KEY`) with every input that decided it, so a command on
