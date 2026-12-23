@@ -1,11 +1,12 @@
 use redis
+use secret
 
 fn main(root: Root) -> Result[(), IoError] {
     let admin = redis.connect(root.net, "127.0.0.1:REDISPORT")?
     admin.run(["CONFIG", "SET", "requirepass", "s3cret"])?
     let denied = redis.connect(root.net, "127.0.0.1:REDISPORT")
     root.stdout.print("no password: {denied.map(|c| c.ping())}")
-    let c = redis.connect(root.net, "127.0.0.1:REDISPORT", password: "s3cret")?
+    let c = redis.connect(root.net, "127.0.0.1:REDISPORT", password: Some(secret.hide("s3cret")))?
     root.stdout.print("ping {c.ping()?}")
     let raw = bytes([0, 255, 13, 10, 36, 42]).to_str()
     c.set("raw", raw)?
@@ -14,7 +15,7 @@ fn main(root: Root) -> Result[(), IoError] {
     c.set("b", "2")?
     root.stdout.print("{c.run(["MGET", "a", "b", "nope"])?}")
     root.stdout.print("del {c.del("a")?} {c.del("a")?} exists {c.exists("b")?}")
-    let pool = redis.pool(root.net, "127.0.0.1:REDISPORT", 3, password: "s3cret")?
+    let pool = redis.pool(root.net, "127.0.0.1:REDISPORT", 3, password: Some(secret.hide("s3cret")))?
     let results = group g {
         for i in 0..<30 {
             g.go(|| redis.using(pool, |x| x.incr("counter")))

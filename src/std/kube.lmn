@@ -33,6 +33,7 @@
 // on a 404 or a 409. `Err` is for what got no answer (the connection, TLS) or
 // an answer whose body is not JSON.
 use base64
+use format
 use http
 use json
 use secret
@@ -40,6 +41,13 @@ use path
 use time
 use url
 use yaml
+
+// The runtime's line to stderr, for a sync that panicked (as in http), and
+// where the panic the last `catch` stopped happened (as in supervisor).
+foreign "limen" {
+    fn limen_eprint(s: Str)
+    fn limen_panic_where() -> Str
+}
 
 // A connection to one API server. The fields are the module's own. Its
 // request methods take `mut self` (`let mut k = ...`), so a token they read
@@ -94,10 +102,10 @@ struct TokenFile {
 
 // What one run of the plugin gave.
 struct Credential {
-    token: Str,
+    token: secret.Secret[Str],
     expires_ms: Int[ms],
     // the client certificate and key (PEM), when it gave them
-    cert: Option[(Str, Str)],
+    cert: Option[(Str, secret.Secret[Str])],
 }
 
 fn failed(what: Str, e: IoError) -> IoError {
@@ -118,9 +126,10 @@ fn modified(f: TokenFile) -> Result[Int[ms], IoError] {
 
 // The token as it is in the file now, and the file's modified time, taken
 // first so that a write in between is seen next time.
-fn read_token(f: TokenFile) -> Result[(Str, Int[ms]), IoError] {
+fn read_token(f: TokenFile) -> Result[(secret.Secret[Str], Int[ms]), IoError] {
     let ms = modified(f)?
-    Ok(((f.fs.read(f.path).map_error(|e| failed(f.what, e))?).trim(), ms))
+    let text = f.fs.read(f.path).map_error(|e| failed(f.what, e))?
+    Ok((secret.hide(text.trim()), ms))
 }
 
 fn setting(env: Env, name: Str) -> Result[Str, IoError] {
@@ -144,7 +153,7 @@ pub fn in_cluster(fs: Fs, env: Env, net: Net) -> Result[Client, IoError] {
     let trusting = net.trusting(ca).map_error(|e| failed("the service account's ca.crt", e))?
     let ns = (read_account(fs, "namespace")?).trim()
     let addr = if host.contains(":") { "[{host}]:{port}" } else { "{host}:{port}" }
-    Ok(Client { net: trusting.only(addr), base: "https://{addr}", ns, token_file: Some(file), token: secret.hide(token), token_ms })
+    Ok(Client { net: trusting.only(addr), base: "https://{addr}", ns, token_file: Some(file), token, token_ms })
 }
 
 // The client through `kubectl proxy` (or any API server that needs no
@@ -184,9 +193,9 @@ struct NamedUser {
 struct UserEntry {
     cert_data: Option[Str] @key("client-certificate-data"),
     cert_file: Option[Str] @key("client-certificate"),
-    key_data: Option[Str] @key("client-key-data"),
+    key_data: Option[secret.Secret[Str]] @key("client-key-data"),
     key_file: Option[Str] @key("client-key"),
-    token: Option[Str],
+    token: Option[secret.Secret[Str]],
     token_file: Option[Str] @key("tokenFile"),
     exec: Option[ExecEntry],
     auth_provider: Option[yaml.Node] @key("auth-provider"),
@@ -211,10 +220,10 @@ struct ExecCredential {
 }
 
 struct ExecStatus {
-    token: Option[Str],
+    token: Option[secret.Secret[Str]],
     expiration: Option[Str] @key("expirationTimestamp"),
     cert: Option[Str] @key("clientCertificateData"),
-    key: Option[Str] @key("clientKeyData"),
+    key: Option[secret.Secret[Str]] @key("clientKeyData"),
 }
 
 // The Exec and Clock an exec plugin runs with.
@@ -227,7 +236,7 @@ struct Runner {
 // token to send, and the exec plugin to get one from, if it has one.
 struct Credentials {
     net: Net,
-    token: Str,
+    token: secret.Secret[Str],
     // the tokenFile the token came from, and its modified time then
     token_file: Option[TokenFile],
     token_ms: Int[ms],
@@ -250,6 +259,11 @@ fn given(s: Option[Str]) -> Option[Str] {
         Some(v) if v.trim() != "" => Some(v.trim()),
         _ => None,
     }
+}
+
+// As `given`, for a secret.
+fn given_secret(s: Option[secret.Secret[Str]]) -> Option[secret.Secret[Str]] {
+    given(s.map(|t| t.reveal())).map(secret.hide)
 }
 
 // `name`, a path the kubeconfig gives, as a path under `fs`: relative to
@@ -387,7 +401,7 @@ fn load_config(fs: Fs, file: Str, context: Str, net: Net, runner: Option[Runner]
     let c = credentials(fs, dir, user_name, user, trusting, runner)?
     let base = if prefix.ends_with("/") { prefix.slice(0, prefix.len() - 1) } else { prefix }
     let ns = given(ctx.namespace) ?? "default"
-    Ok((Client { net: c.net.only(hostport), base: "https://{hostport}{base}", ns, token_file: c.token_file, token: secret.hide(c.token), token_ms: c.token_ms }, c.plugin))
+    Ok((Client { net: c.net.only(hostport), base: "https://{hostport}{base}", ns, token_file: c.token_file, token: c.token, token_ms: c.token_ms }, c.plugin))
 }
 
 // The user's credentials: `net` presenting its client certificate, if it
@@ -397,7 +411,7 @@ fn credentials(fs: Fs, dir: Str, name: Str, entry: Option[UserEntry], net: Net, 
     let user = match entry {
         Some(u) => u,
         None => {
-            return Ok(Credentials { net, token: "", token_file: None, token_ms: 0ms, plugin: None })
+            return Ok(Credentials { net, token: secret.hide(""), token_file: None, token_ms: 0ms, plugin: None })
         },
     }
     let me = "user `{name}`"
@@ -405,7 +419,7 @@ fn credentials(fs: Fs, dir: Str, name: Str, entry: Option[UserEntry], net: Net, 
         return Err(Failed("kube: {me} uses an auth-provider, which Kubernetes has removed; use an exec plugin"))
     }
     let cert = data_or_file(fs, dir, "{me}'s", "client-certificate", user.cert_data, user.cert_file)?
-    let key = data_or_file(fs, dir, "{me}'s", "client-key", user.key_data, user.key_file)?
+    let key = data_or_file(fs, dir, "{me}'s", "client-key", user.key_data.map(|k| k.reveal()), user.key_file)?
     let n = match (cert, key) {
         (Some(c), Some(k)) => net.presenting(c, k).map_error(|e| failed("{me}'s client certificate", e))?,
         (Some(_), None) => {
@@ -416,7 +430,7 @@ fn credentials(fs: Fs, dir: Str, name: Str, entry: Option[UserEntry], net: Net, 
         },
         (None, None) => net,
     }
-    match given(user.token) {
+    match given_secret(user.token) {
         Some(t) => {
             return Ok(Credentials { net: n, token: t, token_file: None, token_ms: 0ms, plugin: None })
         },
@@ -433,7 +447,7 @@ fn credentials(fs: Fs, dir: Str, name: Str, entry: Option[UserEntry], net: Net, 
     let x = match user.exec {
         Some(x) => x,
         None => {
-            return Ok(Credentials { net: n, token: "", token_file: None, token_ms: 0ms, plugin: None })
+            return Ok(Credentials { net: n, token: secret.hide(""), token_file: None, token_ms: 0ms, plugin: None })
         },
     }
     let r = match runner {
@@ -451,7 +465,7 @@ fn credentials(fs: Fs, dir: Str, name: Str, entry: Option[UserEntry], net: Net, 
         return Err(Failed("kube: {me}'s exec plugin asks for `{api}`; Limen reads client.authentication.k8s.io/v1 and v1beta1"))
     }
     let p = Plugin { exec: r.exec, clock: r.clock, command: x.command, args: x.args ?? [], api }
-    Ok(Credentials { net: n, token: "", token_file: None, token_ms: 0ms, plugin: Some(p) })
+    Ok(Credentials { net: n, token: secret.hide(""), token_file: None, token_ms: 0ms, plugin: Some(p) })
 }
 
 fn known_api(api: Str) -> Bool {
@@ -496,7 +510,7 @@ fn run_plugin(p: Plugin) -> Result[Credential, IoError] {
         return Err(bad("printed an ExecCredential of `{c.api_version}`; Limen reads client.authentication.k8s.io/v1 and v1beta1"))
     }
     let status = c.status ?? ExecStatus { token: None, expiration: None, cert: None, key: None }
-    let cert = match (given(status.cert), given(status.key)) {
+    let cert = match (given(status.cert), given_secret(status.key)) {
         (Some(c), Some(k)) => Some((c, k)),
         (Some(_), None) => {
             return Err(bad("gave a client certificate but no client key"))
@@ -506,8 +520,8 @@ fn run_plugin(p: Plugin) -> Result[Credential, IoError] {
         },
         (None, None) => None,
     }
-    let token = given(status.token) ?? ""
-    if token == "" && cert.is_none() {
+    let token = given_secret(status.token) ?? secret.hide("")
+    if token.reveal() == "" && cert.is_none() {
         return Err(bad("gave no token"))
     }
     let expires_ms = match given(status.expiration) {
@@ -525,7 +539,7 @@ fn run_plugin(p: Plugin) -> Result[Credential, IoError] {
 // `net` presenting the credential's client certificate, if it has one.
 fn with_credential(net: Net, p: Plugin, c: Credential) -> Result[Net, IoError] {
     match c.cert {
-        Some((cert, key)) => net.presenting(cert, key).map_error(|e| failed("the exec plugin `{p.command}`'s client certificate", e)),
+        Some((cert, key)) => net.presenting(cert, key.reveal()).map_error(|e| failed("the exec plugin `{p.command}`'s client certificate", e)),
         None => Ok(net),
     }
 }
@@ -545,7 +559,7 @@ fn current_token(mut self: Client) -> Result[Str, IoError] {
         Some(f) => {
             if modified(f)? > self.token_ms {
                 let (token, read_ms) = read_token(f)?
-                self.token = secret.hide(token)
+                self.token = token
                 self.token_ms = read_ms
             }
         },
@@ -570,7 +584,7 @@ fn after_401(mut self: Client) -> Result[Bool, IoError] {
     match self.token_file {
         Some(f) => {
             let (token, ms) = read_token(f)?
-            self.token = secret.hide(token)
+            self.token = token
             self.token_ms = ms
             Ok(true)
         },
@@ -762,7 +776,7 @@ fn status_message(s: json.Value) -> Str {
 fn refresh(mut self: ExecClient, p: Plugin) -> Result[(), IoError] {
     let c = run_plugin(p)?
     self.client.net = with_credential(self.net, p, c)?
-    self.client.token = secret.hide(c.token)
+    self.client.token = c.token
     self.expires_ms = c.expires_ms
     Ok(())
 }
@@ -1458,7 +1472,8 @@ pub fn step_down(mut self: ExecClient, mut lease: Lease, now_ms: Int[ms]) -> Res
 pub enum Outcome {
     // in sync: its backoff starts over
     Synced,
-    // it failed: again after a backoff that doubles with each retry
+    // it failed: again after a backoff that doubles with each retry. A
+    // panic counts as this
     Retry,
     // again after this long (waiting on something), backoff reset
     RequeueAfter(Int[ms]),
@@ -1476,7 +1491,8 @@ pub type Workers = Int where 1..
 //     waits until that call ends, then goes again;
 //   - `Retry` sends it again after `base_ms`, doubled for each retry since
 //     it last went well, up to `max_ms`; `retries` counts them;
-//   - `RequeueAfter(ms)` sends it again once `ms` have passed.
+//   - `RequeueAfter(ms)` sends it again once `ms` have passed;
+//   - a panic in `f` is written to stderr and taken as `Retry`.
 //
 // Returns once `stop` closes (or gives a value), after the calls under way
 // end, or once `keys` closes and every key, retries and requeues
@@ -1497,7 +1513,7 @@ pub fn work(clock: Clock, keys: Chan[Str], stop: Chan[()], workers: Workers, f: 
         while w < workers {
             g.go(|| {
                 while let Some((key, n)) = jobs.recv() {
-                    results.send((key, f(key, n)))
+                    results.send((key, outcome(key, n, f)))
                 }
             })
             w = w + 1
@@ -1535,6 +1551,34 @@ pub fn work(clock: Clock, keys: Chan[Str], stop: Chan[()], workers: Workers, f: 
         }
         jobs.close()
     }
+}
+
+// What `f` says of `key`. A panic is reported on stderr and is a `Retry`: one
+// object that breaks `f` neither stops the others nor takes a worker away.
+fn outcome(key: Str, retries: Int, f: fn(Str, Int) -> Outcome) -> Outcome {
+    match catch(|| f(key, retries)) {
+        Ok(o) => o,
+        Err(why) => {
+            let at = limen_panic_where()
+            let place = if at == "" { "" } else { " ({at})" }
+            limen_eprint("kube: {one_line(key)}: panicked: {one_line(why)}{place}")
+            Retry
+        },
+    }
+}
+
+// `s` with its control characters escaped, so that it is one line.
+fn one_line(s: Str) -> Str {
+    s.chars().map(|c| {
+        let b = c.bytes()[0]
+        if b == 10 {
+            "\\n"
+        } else if b < 32 || b == 127 {
+            "\\u00" + (if b < 16 { "0" } else { "" }) + format.hex(b)
+        } else {
+            c
+        }
+    }).join("")
 }
 
 // The delay before retry number `n` (0 for the first).

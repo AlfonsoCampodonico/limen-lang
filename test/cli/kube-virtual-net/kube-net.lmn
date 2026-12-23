@@ -1,0 +1,117 @@
+// `kube` against an API server on a network in memory: what it does when
+// connections break, replicas compete and a sync panics. Time is virtual.
+use http
+use json
+use kube
+
+fn object(name: Str, version: Str) -> Str {
+    `{"metadata":{"name":"` + name + `","resourceVersion":"` + version + `"}}`
+}
+
+test "follow goes on after a broken watch without listing again" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, faults: Faults) {
+    let l = listen.on("api:80") ?? panic("cannot listen")
+    let asked: Shared[List[Str]] = shared([])
+    let seen: Shared[List[Str]] = shared([])
+    let stop: Chan[()] = channel(0)
+    let _ = group g {
+        g.go(|| http.server(clock).serve_until(l, stop, |r| {
+            let n = asked.update(|a| a + [r.path]).len()
+            if r.path.contains("watch=") {
+                if n == 2 {
+                    // breaks while the client waits for the first change
+                    clock.sleep(5s)
+                    faults.reset("api:80")
+                }
+                http.text(200, `{"type":"ADDED","object":` + object("b", "8") + "}\n")
+            } else {
+                http.json(200, `{"metadata":{"resourceVersion":"7"},"items":[` + object("a", "3") + "]}")
+            }
+        }))
+        let mut k = kube.proxy(net, "http://api")
+        let mut c = kube.cursor("/api/v1/pods")
+        let on = |change: kube.Change| match change {
+            kube.Listed(items) => {
+                let _ = seen.update(|s| s + ["listed {items.len()}"])
+                true
+            },
+            kube.Added(o) => {
+                let _ = seen.update(|s| s + ["added"])
+                false
+            },
+            _ => true,
+        }
+        assert(k.follow(mut c, on).is_err())
+        assert_eq(c.version(), "7")
+        assert_eq(k.follow(mut c, on), Ok(()))
+        stop.close()
+    }
+    assert_eq(seen.get(), ["listed 1", "added"])
+    // one list, and two watches from the version it gave
+    assert_eq(asked.get().map(|p| p.contains("watch=")), [false, true, true])
+    assert(asked.get().skip(1).all(|p| p.contains("resourceVersion=7")))
+}
+
+test "a replica takes over once the leader is gone" (net: virtual Net, listen: virtual Listen, clock: virtual Clock) {
+    let l = listen.on("api:80") ?? panic("cannot listen")
+    let held = shared("")
+    let stop: Chan[()] = channel(0)
+    let _ = group g {
+        g.go(|| http.server(clock).serve_until(l, stop, |r| {
+            if r.method != "GET" {
+                held.set(r.body)
+            }
+            if held.get() == "" { http.json(404, `{"code":404}`) } else { http.json(200, held.get()) }
+        }))
+        let mut k = kube.proxy(net, "http://api")
+        let mut a = kube.lease("d", "op", "a")
+        let mut b = kube.lease("d", "op", "b")
+        assert_eq(k.lead(mut a, clock.now_ms()), Ok(true))
+        assert_eq(k.lead(mut b, clock.now_ms()), Ok(false))
+        let start = clock.now_ms()
+        // `a` renews no more
+        while !(k.lead(mut b, clock.now_ms()) ?? false) {
+            clock.sleep(1s)
+        }
+        let waited = clock.now_ms() - start
+        assert(waited >= 15s && waited <= 17s)
+        assert_eq(k.lead(mut a, clock.now_ms()), Ok(false))
+        assert_eq(a.holder(), "b")
+        stop.close()
+    }
+}
+
+// Each panic is a line on stderr, a retry after a backoff, and no worker lost.
+test "a panic in work's function is a retry" (clock: virtual Clock) {
+    let keys: Chan[Str] = channel(8)
+    let calls: Shared[List[Str]] = shared([])
+    for k in ["bad", "good"] {
+        keys.send(k)
+    }
+    let start = clock.now_ms()
+    keys.close()
+    kube.work(clock, keys, channel(0), 1, |key, retries| {
+        let _ = calls.update(|c| c + ["{key}#{retries} {clock.now_ms() - start}"])
+        if key == "bad" && retries < 3 {
+            panic("two\nlines")
+        }
+        kube.Synced
+    })
+    assert_eq(calls.get(), ["bad#0 0", "good#0 0", "bad#1 1000", "bad#2 3000", "bad#3 7000"])
+}
+
+test "work ends when told to, whatever panics" (clock: virtual Clock) {
+    let keys: Chan[Str] = channel(8)
+    let stop: Chan[()] = channel(0)
+    let calls = atomic(0)
+    keys.send("bad")
+    let _ = group g {
+        g.go(|| kube.work(clock, keys, stop, 2, |_, _| {
+            let _ = calls.add(1)
+            panic("always")
+        }))
+        clock.sleep(10s)
+        stop.close()
+    }
+    // at 0, 1, 3 and 7 s
+    assert_eq(calls.get(), 4)
+}
