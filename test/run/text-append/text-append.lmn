@@ -1,0 +1,62 @@
+struct P {
+    s: Str,
+}
+
+@const
+fn table() -> Str {
+    let mut s = ""
+    for i in 0..<50 { s = s + "{i}," }
+    s
+}
+
+fn add(mut out: Str, x: Str) { out = out + x }
+
+fn twice(a: Str) -> Str { a + a }
+
+fn keep(a: Str) -> (Str, Str) {
+    let b = a + "!"
+    (a, b)
+}
+
+fn main(root: Root) {
+    let o = root.stdout
+    let mut s = "x"
+    let t = s
+    s = s + "y"
+    o.print("{t} {s} {twice(s)} {keep(s)}")
+    let mut l = []
+    for i in 0..<5 {
+        s = s + "{i}-long enough to need some spare room at the end of it"
+        l.push(s)
+    }
+    o.print(l.join("\n"))
+    let mut r = ""
+    for i in 0..<100 { add(mut r, "ab") }
+    o.print("{r.len()} {table()}")
+    let mut b = bytes([1])
+    let c = b
+    b = b + bytes([2, 3])
+    o.print("{b} {c}")
+    let mut p = P { s: "q" }
+    p.s = p.s + "w" + "e"
+    s = s + s
+    o.print("{p.s} {s.len()} " + "a" + "b" + s.slice(0, 3) + "c")
+    let f = ["a", "b", "c"].fold("", |a, x| a + x)
+    let g = group g {
+        for i in 0..<4 {
+            g.go(|| {
+                let mut z = s
+                z = z + "{i}"
+                z = z + "!"
+                z.len()
+            })
+        }
+    }
+    o.print("{f} {g} {s.len()}")
+    let mut w = "é"
+    match s.index_of("y") {
+        Some(i) => { w = w + "{i}" + w },
+        None => (),
+    }
+    o.print(w)
+}

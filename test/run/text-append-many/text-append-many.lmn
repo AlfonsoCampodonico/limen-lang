@@ -1,0 +1,73 @@
+// Building a text with `+` takes time in proportion to its length: copying
+// the whole text at each step, this would run for minutes.
+struct Page {
+    title: Str,
+}
+
+fn grow(mut out: Str, piece: Str) {
+    out = out + piece
+}
+
+fn main(root: Root) {
+    let parts = group g {
+        g.go(|| {
+            let mut s = ""
+            for _ in 0..<1000000 {
+                s = s + "ab"
+            }
+            s
+        })
+        g.go(|| {
+            let mut s = ""
+            for i in 0..<1000000 {
+                s = s + "a" + "b{i % 10}"
+            }
+            s
+        })
+        g.go(|| {
+            let mut s = ""
+            for _ in 0..<1000000 {
+                grow(mut s, "ab")
+            }
+            s
+        })
+        g.go(|| (0..<1000000).fold("", |a, _| a + "ab"))
+        g.go(|| {
+            let mut p = Page { title: "" }
+            for _ in 0..<1000000 {
+                p.title = p.title + "ab"
+            }
+            p.title
+        })
+        g.go(|| {
+            let mut m: Map[Str, Str] = map()
+            m["k"] = ""
+            for _ in 0..<1000000 {
+                m["k"] = m["k"] + "ab"
+            }
+            m["k"]
+        })
+        g.go(|| {
+            let mut s = ""
+            for i in 0..<1000000 {
+                s = "{s}a{i % 10}"
+            }
+            s
+        })
+    }
+    root.stdout.print("{parts.map(|p| p.len())}")
+    // shared by the tasks: each grows a copy of its own
+    let page = Page { title: parts[0].slice(0, 100) }
+    let lens = group g {
+        for i in 0..<8 {
+            g.go(|| {
+                let mut t = page.title
+                for _ in 0..<1000 {
+                    t = t + "{i}"
+                }
+                t.len()
+            })
+        }
+    }
+    root.stdout.print("{lens} {page.title.len()}")
+}

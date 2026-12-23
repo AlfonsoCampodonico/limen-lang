@@ -1,0 +1,327 @@
+// Text built piece by piece in a place other than a local variable. In
+//
+//   p.title = p.title + x        entry[k] = entry[k] + x
+//   out = out + x                (`out` a `mut` parameter)
+//   s = "{s},{x}"
+//
+// lowering reads the place, joins, and writes the result back. While the
+// two are joined the place still holds the old text, so the join copies it
+// all, and a loop of n such lines takes n * n time. Here they become
+// additions to the end of the place's text, as `b.push_all(x)` is for
+// Bytes: the runtime grows it in place when nothing else holds it, and
+// copies it once when something does.
+//
+// (`s = s + x` for a local variable needs none of this: own.lmn sees that
+// `s` is not read again and moves it into the join.)
+//
+// This runs before the ownership pass, for every backend.
+use ast
+use ir
+
+// What a temporary holds: the text at a place, with `parts` added after it.
+struct Chain {
+    root: ir.Var,
+    steps: List[ir.Step],
+    parts: List[ir.Atom],
+    // the statements the additions replace, by index in the block: what
+    // stands there instead, if anything
+    gone: List[(Int, Option[ir.Stmt])],
+}
+
+// Adding to text cannot fail, so where it stands is never printed.
+fn nowhere() -> ast.Span {
+    ast.Span { file: 0, lo: 0, hi: 0 }
+}
+
+// ---------- which functions to look at ----------
+
+// The statements inside a statement. (A chain of `else if`s, however long,
+// is walked with a list of what is left, not by recursion: own.live_block.)
+fn inside(s: ir.Stmt) -> List[List[ir.Stmt]] {
+    match s {
+        If(_, a, b) | Guard(_, a, b) => [a, b],
+        Loop(b) | Scope(_, b) => [b],
+        _ => [],
+    }
+}
+
+fn joins(ss: List[ir.Stmt]) -> Bool {
+    let mut left = [ss]
+    while true {
+        match left.pop() {
+            Some(b) => {
+                for s in b {
+                    match s {
+                        Let(_, Bin(Add, TStr | TBytes, V(_), _, _)) | Let(_, Format([IVal(V(_), TStr), ..])) => {
+                            return true
+                        },
+                        _ => {},
+                    }
+                    for x in inside(s) {
+                        left.push(x)
+                    }
+                }
+            },
+            None => {
+                break
+            },
+        }
+    }
+    false
+}
+
+// How many times each variable is read.
+fn count(ss: List[ir.Stmt]) -> Map[Int, Int] {
+    let mut uses: Map[Int, Int] = map()
+    let mut left = [ss]
+    while true {
+        match left.pop() {
+            Some(b) => {
+                for s in b {
+                    let xs = match s {
+                        Let(_, r) | Init(_, r) | Set(_, r, _) => ir.consumed(r) + ir.borrowed(r),
+                        Mutate(_, steps, m) => ir.step_atoms(steps) + ir.mut_atoms(m),
+                        If(a, _, _) | Scope(a, _) | Return(a) => [a],
+                        _ => [],
+                    }
+                    for x in xs {
+                        match ir.atom_var(x) {
+                            Some(v) => {
+                                uses[v.id] = (uses.get(v.id) ?? 0) + 1
+                            },
+                            None => {},
+                        }
+                    }
+                    for x in inside(s) {
+                        left.push(x)
+                    }
+                }
+            },
+            None => {
+                break
+            },
+        }
+    }
+    uses
+}
+
+// The variables a statement changes, wherever in it.
+fn changes(s: ir.Stmt) -> List[Int] {
+    let mut ids: List[Int] = []
+    let mut left = [[s]]
+    while true {
+        match left.pop() {
+            Some(b) => {
+                for s in b {
+                    let vs = match s {
+                        Let(_, r) => ir.place_roots(r),
+                        Init(v, r) | Set(v, r, _) => [v] + ir.place_roots(r),
+                        Mutate(v, _, _) => [v],
+                        _ => [],
+                    }
+                    for v in vs {
+                        ids.push(v.id)
+                    }
+                    for x in inside(s) {
+                        left.push(x)
+                    }
+                }
+            },
+            None => {
+                break
+            },
+        }
+    }
+    ids
+}
+
+// ---------- places ----------
+
+fn same_atom(a: ir.Atom, b: ir.Atom) -> Bool {
+    match (a, b) {
+        (V(v), V(w)) => v.id == w.id,
+        (AInt(x), AInt(y)) => x == y,
+        (ABool(x), ABool(y)) => x == y,
+        (AStr(x), AStr(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn same_step(a: ir.Step, b: ir.Step) -> Bool {
+    match (a, b) {
+        (PField(i), PField(j)) => i == j,
+        (PIndex(x, _) | PIndexU(x), PIndex(y, _) | PIndexU(y)) => same_atom(x, y),
+        (PKey(x, _), PKey(y, _)) => same_atom(x, y),
+        _ => false,
+    }
+}
+
+// Is `c` the text at this place?
+fn at(c: Chain, v: ir.Var, steps: List[ir.Step]) -> Bool {
+    c.root.id == v.id && c.steps.len() == steps.len() && steps.with_index().all(|x| same_step(c.steps[x.0], x.1))
+}
+
+// Reading the place cannot fail, so the read can go.
+fn sure(steps: List[ir.Step]) -> Bool {
+    steps.all(|s| match s {
+        PField(_) | PIndexU(_) => true,
+        _ => false,
+    })
+}
+
+fn mentions(c: Chain, ids: List[Int]) -> Bool {
+    ids.contains(c.root.id) || (ir.step_atoms(c.steps) + c.parts).any(|a| match ir.atom_var(a) {
+        Some(v) => ids.contains(v.id),
+        None => false,
+    })
+}
+
+// ---------- the rewrite ----------
+
+// The temporary `t` at index `i`, when it reads a place or adds to a chain.
+fn chain(open: Map[Int, Chain], uses: Map[Int, Int], i: Int, t: ir.Var, r: ir.Rhs) -> Option[Chain] {
+    let once = |v: ir.Var| uses.get(v.id) == Some(1)
+    match r {
+        Get(V(p), _, steps) => {
+            // a path into what an earlier step read is a path from its root
+            let (root, before) = match open.get(p.id) {
+                Some(c) if c.parts.is_empty() => (c.root, c.steps),
+                _ => (p, []),
+            }
+            let gone = if sure(steps) && once(t) { [(i, None)] } else { [] }
+            Some(Chain { root, steps: before + steps, parts: [], gone })
+        },
+        Prim("map_at", _, [V(m), k], sp) => {
+            let (root, before) = match open.get(m.id) {
+                Some(c) if c.parts.is_empty() => (c.root, c.steps),
+                _ => (m, []),
+            }
+            Some(Chain { root, steps: before + [PKey(k, sp)], parts: [], gone: [] })
+        },
+        Bin(Add, TStr | TBytes, V(u), x, _) if once(t) => {
+            let c = match open.get(u.id) {
+                Some(c) => c,
+                None if u.by_ref => Chain { root: u, steps: [], parts: [], gone: [] },
+                None => {
+                    return None
+                },
+            }
+            Some({ c with parts: c.parts + [x], gone: c.gone + [(i, None)] })
+        },
+        Format([IVal(V(u), TStr), ..rest]) if once(t) && !rest.is_empty() => {
+            let c = open.get(u.id) ?? Chain { root: u, steps: [], parts: [], gone: [] }
+            // the rest is written first, on its own, unless it is text already
+            Some(match rest {
+                [IStr(s)] => { c with parts: c.parts + [AStr(s)], gone: c.gone + [(i, None)] },
+                [IVal(x, TStr)] => { c with parts: c.parts + [x], gone: c.gone + [(i, None)] },
+                _ => { c with parts: c.parts + [V(t)], gone: c.gone + [(i, Some(Let(t, Format(rest))))] },
+            })
+        },
+        _ => None,
+    }
+}
+
+// The chain a statement writes back to the place it started from.
+fn closed(open: Map[Int, Chain], s: ir.Stmt) -> Option[Chain] {
+    let (v, steps, x) = match s {
+        Set(v, Use(V(x)), _) => (v, [], x),
+        Mutate(v, steps, MSet(V(x))) => (v, steps, x),
+        Mutate(v, steps, MPut(k, V(x))) => (v, steps + [PKey(k, nowhere())], x),
+        _ => {
+            return None
+        },
+    }
+    match open.get(x.id) {
+        // (the text added to must not be the variable itself)
+        Some(c) if !c.parts.is_empty() && at(c, v, steps) && !c.parts.any(|a| match ir.atom_var(a) {
+            Some(w) => w.id == v.id,
+            None => false,
+        }) => Some(c),
+        _ => None,
+    }
+}
+
+fn block(ss: List[ir.Stmt], uses: Map[Int, Int]) -> List[ir.Stmt] {
+    let mut links: List[(List[ir.Stmt], ir.Atom, List[ir.Stmt])] = []
+    let mut ss = ss
+    while true {
+        match ss.last() {
+            Some(If(c, a, b)) if !b.is_empty() => {
+                links.push((straight(ss.take(ss.len() - 1), uses), c, block(a, uses)))
+                ss = b
+            },
+            _ => {
+                break
+            },
+        }
+    }
+    let mut out = straight(ss, uses)
+    for l in links.reverse() {
+        out = l.0 + [If(l.1, l.2, out)]
+    }
+    out
+}
+
+fn straight(ss: List[ir.Stmt], uses: Map[Int, Int]) -> List[ir.Stmt] {
+    let mut open: Map[Int, Chain] = map()
+    // what stands for a statement instead of it
+    let mut instead: Map[Int, List[ir.Stmt]] = map()
+    for (i, s) in ss.with_index() {
+        match closed(open, s) {
+            Some(c) => {
+                for (j, x) in c.gone {
+                    instead[j] = match x {
+                        Some(x) => [x],
+                        None => [],
+                    }
+                }
+                instead[i] = c.parts.map(|a| Mutate(c.root, c.steps, MBytes("push_all", [a], nowhere())))
+            },
+            None => {},
+        }
+        if !open.is_empty() {
+            let ids = changes(s)
+            if !ids.is_empty() {
+                for (t, c) in open.entries() {
+                    if mentions(c, ids) {
+                        open.remove(t)
+                    }
+                }
+            }
+        }
+        match s {
+            Let(t, r) => match chain(open, uses, i, t, r) {
+                Some(c) => {
+                    open[t.id] = c
+                },
+                None => {},
+            },
+            _ => {},
+        }
+    }
+    let mut out: List[ir.Stmt] = []
+    for (i, s) in ss.with_index() {
+        match instead.get(i) {
+            Some(xs) => {
+                for x in xs {
+                    out.push(x)
+                }
+            },
+            None => out.push(match s {
+                If(c, a, b) => If(c, block(a, uses), block(b, uses)),
+                Guard(n, a, b) => Guard(n, block(a, uses), block(b, uses)),
+                Loop(b) => Loop(block(b, uses)),
+                Scope(g, b) => Scope(g, block(b, uses)),
+                _ => s,
+            }),
+        }
+    }
+    out
+}
+
+pub fn body(ss: List[ir.Stmt]) -> List[ir.Stmt] {
+    if !joins(ss) {
+        return ss
+    }
+    block(ss, count(ss))
+}

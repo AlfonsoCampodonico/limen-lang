@@ -1,0 +1,7 @@
+{
+  "kind": "panics",
+  "stderr_prefix": "panic: key 2 is not in the map\n",
+  "file": "text-append-missing-key.lmn",
+  "grants": [],
+  "args": []
+}

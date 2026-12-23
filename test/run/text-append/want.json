@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "stdout": "x xy xyxy (\"xy\", \"xy!\")\nxy0-long enough to need some spare room at the end of it\nxy0-long enough to need some spare room at the end of it1-long enough to need some spare room at the end of it\nxy0-long enough to need some spare room at the end of it1-long enough to need some spare room at the end of it2-long enough to need some spare room at the end of it\nxy0-long enough to need some spare room at the end of it1-long enough to need some spare room at the end of it2-long enough to need some spare room at the end of it3-long enough to need some spare room at the end of it\nxy0-long enough to need some spare room at the end of it1-long enough to need some spare room at the end of it2-long enough to need some spare room at the end of it3-long enough to need some spare room at the end of it4-long enough to need some spare room at the end of it\n200 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,\nbytes([1, 2, 3]) bytes([1])\nqwe 544 abxy0c\nabc [546, 546, 546, 546] 544\né1é\n",
+  "stderr": "",
+  "exit": 0,
+  "file": "text-append.lmn",
+  "grants": [],
+  "args": []
+}

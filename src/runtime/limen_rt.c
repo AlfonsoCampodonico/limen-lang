@@ -709,6 +709,26 @@ W_RT WStr *Str_concat(WStr *a, WStr *b) {
   memcpy(s->data, a->data, (size_t)a->len); memcpy(s->data + a->len, b->data, (size_t)b->len);
   return s;
 }
+W_RT WStr *Str_append(WStr *a, WStr *b) {
+  if (b->len > INT64_MAX - a->len) w_oom();
+  int64_t need = a->len + b->len;
+  if (!w_rc_unique(&a->rc) || a->cap < need) {
+    /* A short text gets no spare room, since most are never added to again;
+       from W_STR_GROW bytes on, half as much again, so that a text built in
+       a loop is copied a number of times that does not grow with its length. */
+    enum { W_STR_GROW = 64 };
+    int64_t cap = need;
+    if (a->len > 0 && need >= W_STR_GROW && need <= INT64_MAX / 2) cap += need / 2;
+    WStr *s = Str_new_cap(a->len, cap);
+    memcpy(s->data, a->data, (size_t)a->len);
+    Str_drop(a);
+    a = s;
+  }
+  memcpy(a->data + a->len, b->data, (size_t)b->len);
+  a->len = need;
+  a->data[need] = 0;
+  return a;
+}
 /* An interpolation builds its text in a WBuf and copies it out (buf_take):
    the block is kept for the thread's next buf_init, so a loop that prints
    or builds strings does not allocate twice for each. */
