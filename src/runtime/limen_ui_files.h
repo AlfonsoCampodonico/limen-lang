@@ -1,5 +1,7 @@
 /* The std `ui` module's file dialogs, the part both backends share; it is
    pasted into limen_ui_gtk.c and limen_ui_mac.m (selfhost/native.lmn).
+   limen_ui_ios.m takes it with UI_NO_HELPER: iOS has its own dialogs, in the
+   program, so there it is only what was picked that is shared.
 
    A program inside the sandbox cannot look around the disk, and so cannot
    show the user a dialog that does. So under `--grant ui=files` the program
@@ -33,7 +35,9 @@
 extern char **environ;
 #define UI_FILES_NAME "limen-ui-files"   /* the helper's argv[0] */
 #define UI_FILES_MAX (1 << 20)           /* a request or an answer, in bytes */
+static pthread_mutex_t uf_mu = PTHREAD_MUTEX_INITIALIZER;
 
+#ifndef UI_NO_HELPER
 static int ui_files_put(int fd, const void *p, size_t n) {
   for (const char *c = p; n > 0;) {
     ssize_t r = write(fd, c, n);
@@ -75,7 +79,6 @@ typedef struct { char kind; const char *title, *name, *kinds; } UiAsk;
 static void ui_files_loop(void);
 static void ui_files_show(const UiAsk *a);
 
-static pthread_mutex_t uf_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t uf_cv = PTHREAD_COND_INITIALIZER;
 static int uf_started, uf_done;   /* under uf_mu */
 static char *uf_path, *uf_why;
@@ -210,6 +213,8 @@ static void ui_files_start(void) {
   close(up[2]);
 }
 
+#endif /* !UI_NO_HELPER */
+
 /* What was picked, by number. A number is never used again, so a file that
    was closed gives an error and not another file. */
 typedef struct { char kind; int fd; char *text; } Picked;
@@ -226,6 +231,7 @@ static int ui_files_keep(char kind, int fd, char *text) {
   pthread_mutex_unlock(&uf_mu);
   return id;
 }
+#ifndef UI_NO_HELPER
 /* Show a dialog and wait for the user; the number of what they picked. */
 int64_t limen_ui_pick(const char *kind, const char *title, const char *name, const char *kinds) {
   size_t a = strlen(title) + 1, b = strlen(name) + 1, c = strlen(kinds) + 1;
@@ -257,6 +263,7 @@ int64_t limen_ui_pick(const char *kind, const char *title, const char *name, con
   if (k == 'f' && fd < 0) return ui_files_keep('e', -1, strdup("the file did not arrive"));
   return ui_files_keep(k, fd, text);
 }
+#endif /* !UI_NO_HELPER */
 /* 'f', 'n' or 'e' as above; then the file's name, or what went wrong */
 const char *limen_ui_file_kind(int64_t id) {
   pthread_mutex_lock(&uf_mu);
