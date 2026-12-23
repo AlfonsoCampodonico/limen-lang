@@ -594,7 +594,7 @@ of it breaks code, so it can land in a 1.x.
   One whose fields are all `Bool` is a set of flags as well. Left for later:
   a `bits` type inside another, repeated fields, making them from a chip's
   SVD file with `limen gen`, and passing one to C as it is. How a program
-  reaches a device's registers is a separate question, still open.
+  reaches a device's registers is under Microcontrollers.
 - `if let`, `while let` and `let ... else`, done. A pattern that can
   fail stands in a condition, joined to others by `&&`, or in a `let` whose
   `else` must leave (E0216): `if let Some((_, dep)) = deps.find(...) { ... }`,
@@ -879,12 +879,16 @@ of it breaks code, so it can land in a 1.x.
   `shuffle_with`, conversions between lane types, a length generic over
   `N`, and `Float32` and `Simd` in `@derive(shape)` and in the json,
   yaml and toml codecs (a `Simd` as an array of its lanes).
-- Builds without the runtime: no heap, no fibers and no poller, for
-  microcontrollers, with volatile reads and writes of device registers
-  and inline assembly. Rust's `no_std` is the model. Last, because it
-  needs cross-compilation (After 1.0) and goes against "Lower-level
-  code" there (no raw pointers; C is the way down), which has to be
-  decided again first.
+- Microcontrollers. Programs build for the Raspberry Pi Pico 2 with
+  `limen build --target rp2350`, and for QEMU's Cortex-M33, with the whole
+  language, tasks included (SPEC 17). Next, how a program reaches the
+  chip's devices: each one is a capability, `root.chip.uart0`, with typed
+  registers (`bits`) and no addresses or pointers; a register that takes
+  an address needs `Foreign`; a DMA transfer takes the `Bytes` it fills
+  and gives it back; functions written in assembly go in a `foreign`
+  block; and `limen gen` writes a chip's devices from its SVD file. Then
+  boards described in limen.toml, code that runs in an interrupt, and the
+  RP2040 and RISC-V chips.
 - Maybe: a data-oriented compiler, as Zig's is: the program held in
   flat arrays indexed by integers instead of a tree of nodes, so a pass
   reads memory in order and allocates little. The compiler written in
@@ -1053,7 +1057,7 @@ frames can hang or crash the program, and the debug backend does better.
   login.
 - Lower-level code. Limen stays a reference-counted language without raw
   pointers: calling C, under the `Foreign` capability, stays the way to go
-  lower.
+  lower, and a microcontroller's devices are capabilities, not addresses.
 
 ## Known and not planned
 

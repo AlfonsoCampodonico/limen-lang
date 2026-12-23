@@ -25,6 +25,11 @@
 #ifndef W_RT
 #define W_RT static
 #endif
+/* The builds with one thread (limen_rt.c, "the builds with one thread"):
+   WebAssembly, and a microcontroller with no operating system. */
+#if (defined(LIMEN_WASM) || defined(LIMEN_BOARD)) && !defined(LIMEN_ONE)   /* limen_sandbox.h says so too */
+#define LIMEN_ONE
+#endif
 /* never inlined: see "Thread-locals and fibers" below */
 #define W_TLS_FN __attribute__((noinline)) W_RT
 #ifndef _GNU_SOURCE
@@ -39,7 +44,7 @@
 #include <limits.h>
 #include <math.h>
 #include <unistd.h>
-#ifndef LIMEN_WASM   /* WebAssembly (WASI) starts no programs and looks up no names */
+#ifndef LIMEN_ONE   /* which starts no programs and looks up no names */
 #include <spawn.h>
 #include <sys/wait.h>
 #endif
@@ -50,7 +55,7 @@
 #include <errno.h>
 #include <signal.h>
 #include <fcntl.h>
-#ifndef LIMEN_WASM
+#ifndef LIMEN_ONE
 #include <netdb.h>
 #endif
 #include <netinet/in.h>
@@ -61,6 +66,10 @@
 #include <pthread.h>
 #include <setjmp.h>
 #include <unwind.h>
+
+#ifdef LIMEN_BOARD   /* one thread, and no register that says where its variables are */
+#define __thread
+#endif
 
 extern char **environ;
 typedef uint8_t W_Unit;
@@ -100,7 +109,7 @@ typedef struct WCatch {
    together, and w_wasm_abandon runs those above a boundary: unless the
    program has no task and never catches (LIMEN_WASM_NO_CATCH), when a panic
    ends it. */
-#if defined(LIMEN_WASM) && !(defined(LIMEN_WASM_NO_TASKS) && defined(LIMEN_WASM_NO_CATCH))
+#if defined(LIMEN_WASM) && !(defined(LIMEN_NO_TASKS) && defined(LIMEN_WASM_NO_CATCH))
 #define W_CL_CHAIN
 #endif
 #ifdef W_CL_CHAIN
@@ -110,7 +119,9 @@ static inline void w_cl_run(WCl *c) { w_cl_top = c->up; if (*c->o) { *c->o = 0; 
 #define W_CL(x, drop) WCl x##_cl __attribute__((cleanup(w_cl_run))) = { (void *)&x, (uint8_t *)&x##_o, drop, w_cl_top }; w_cl_top = &x##_cl
 #else
 typedef struct { void *v; uint8_t *o; void (*d)(void *); } WCl;
-static inline void w_cl_run(WCl *c) { if (*c->o) { *c->o = 0; c->d(c->v); } }
+/* always inlined, so that the compiler sees which locals gave up what they
+   own and leaves those out: gcc -Os keeps the call otherwise */
+__attribute__((always_inline)) static inline void w_cl_run(WCl *c) { if (*c->o) { *c->o = 0; c->d(c->v); } }
 #define W_CL(x, drop) WCl x##_cl __attribute__((cleanup(w_cl_run))) = { (void *)&x, (uint8_t *)&x##_o, drop }
 #endif
 #ifdef LIMEN_WASM
@@ -122,7 +133,7 @@ static inline void w_cl_run(WCl *c) { if (*c->o) { *c->o = 0; c->d(c->v); } }
 W_RT int w_guarded(WCatch *c, int (^body)(void));
 W_RT void w_guard_end(WCatch *c);
 #endif
-#ifndef LIMEN_WASM
+#ifndef LIMEN_ONE
 /* The boundary of a `defer` or of a group's deadline in a function Limen's
    own backend wrote, in that function's frame (mc.lmn, which leaves
    W_BOUND_ROOM bytes for it). The function sets it up (w_bound_start, or
@@ -1235,7 +1246,11 @@ extern bool w_mem_net;   /* a test's `virtual Net`: connections are in memory */
 #endif
 W_RT uint64_t w_rand_next(void);
 W_RT void w_os_random(unsigned char *p, int64_t n, const char *where);
+#ifdef LIMEN_BOARD
+#define W_RAND_BUF 64
+#else
 #define W_RAND_BUF 4096
+#endif
 extern __thread unsigned char w_rand_buf[W_RAND_BUF];
 extern __thread int w_rand_left;
 W_TLS_FN uint64_t w_rand_u64(const char *where);
@@ -1349,7 +1364,7 @@ W_RT WIo Cap_zone_data(WStr *name);
 #ifdef W_TSAN
 #include <sanitizer/tsan_interface.h>
 #endif
-#ifndef LIMEN_WASM
+#ifndef LIMEN_ONE
 #include <sys/mman.h>
 #endif
 #include <sched.h>
@@ -1385,8 +1400,10 @@ struct WFiber {
   struct WCap *cb_foreign;              /* in a foreign call: its Foreign, for callbacks that take one */
 #ifdef LIMEN_WASM
   WCl *cl;                              /* its innermost WCl while it is switched out */
-  struct { char *cur, *end; } saved;    /* what a switched-out fiber keeps of its wasm frames (w_wasm_resume) */
+  struct { char *cur, *end; } saved;    /* what a switched-out fiber keeps of its wasm frames (w_one_resume) */
   char *save; size_t save_cap;
+#endif
+#ifdef LIMEN_ONE
   void *upd; WCatch *upd_catch;         /* the Shared whose update runs, and the boundary around it (w_wasm_abandon) */
 #endif
 #ifdef W_ASAN
@@ -1422,9 +1439,11 @@ W_RT void w_frame_init(void **frame, WFiber *f);
    (with 8 it was 8 bytes off, and aligned SSE stores on the stack faulted) */
 #define W_FRAME_WORDS 7
 W_RT void w_frame_init(void **frame, WFiber *f);
+#elif defined(LIMEN_BOARD)
+/* see "the builds with one thread" in limen_rt.c */
 #elif defined(LIMEN_WASM)
 /* WebAssembly cannot switch stacks: a waiting fiber's frames are unwound and
-   rebuilt (see "the WebAssembly build" in limen_rt.c) */
+   rebuilt (see "the builds with one thread" in limen_rt.c) */
 #else
 #error "Limen fibers need arm64 or x86_64"
 #endif
@@ -1478,9 +1497,11 @@ W_RT void w_fiber_free(void *p);
 W_RT void w_fiber_stack(WFiber *f);
 W_RT void w_wake_one(void);
 W_RT void w_ready(WFiber *f);
+#ifdef LIMEN_ONE
+extern int64_t w_one_queued;  /* fibers ready to run */
+static inline uint32_t w_rq_len(WWorker *w) { (void)w; return (uint32_t)w_one_queued; }
+#endif
 #ifdef LIMEN_WASM
-extern int64_t w_wasm_queued;  /* fibers ready to run */
-static inline uint32_t w_rq_len(WWorker *w) { (void)w; return (uint32_t)w_wasm_queued; }
 W_RT void w_wasm_abandon(WCatch *c);
 #endif
 W_RT WFiber *w_take(WWorker *w);
@@ -1518,7 +1539,7 @@ typedef struct { void (*help)(const char *name); void (*files)(void); void (*con
 extern const WUiHooks *w_ui_hooks;
 #define W_UI_HELP "limen-ui-"
 W_RT bool Cap_ui_allows(WCap *c, WStr *what);
-#ifndef LIMEN_WASM
+#ifndef LIMEN_ONE
 extern struct sigaction w_old_segv, w_old_bus;
 W_RT void w_stack_fault(int sig, siginfo_t *si, void *uc);
 #endif
@@ -1595,28 +1616,34 @@ W_RT void w_cancel_fiber(WFiber *f);
    once landed, makes them look again (w_scope_land). */
 extern int64_t w_stopping;
 __attribute__((noinline, cold)) W_RT void w_checkpoint(void);
-#ifndef LIMEN_WASM
+#ifndef LIMEN_ONE
 #define W_CHECK() do { if (__builtin_expect(__atomic_load_n(&w_stopping, __ATOMIC_RELAXED) != 0, 0)) w_checkpoint(); } while (0)
 /* a check in a loop of the runtime's, after about n steps of a loop */
 #define W_CHECK_FAR(n) W_CHECK()
 #else
-/* WebAssembly has one thread and no guard pages. A task that computes for
-   long would hold up the deadlines, so now and then the check rings the
-   timers that are due, and it looks at how much of the task's stack is left */
+/* With one thread, a task that computes for long would hold up the
+   deadlines, so now and then the check rings the timers that are due. In
+   WebAssembly, which has no guard pages, it also looks at how much of the
+   task's stack is left. */
+#ifdef LIMEN_WASM
 __asm__(".globaltype __stack_pointer, i32\n");
 static inline char *w_wasm_sp(void) { char *p; __asm__ volatile("global.get __stack_pointer\nlocal.set %0" : "=r"(p)); return p; }
-#ifndef LIMEN_WASM_NO_TASKS
 extern char *w_wasm_sp_min;
-extern int32_t w_wasm_ticks;
 __attribute__((noreturn, noinline, cold)) W_RT void w_wasm_stack_over(void);
-__attribute__((noinline, cold)) W_RT void w_wasm_tick(void);
+#define W_CHECK_SP() do { if (__builtin_expect(w_wasm_sp() < w_wasm_sp_min, 0)) w_wasm_stack_over(); } while (0)
+#else
+#define W_CHECK_SP() do { } while (0)   /* the processor does (limen_board.c) */
+#endif
+#ifndef LIMEN_NO_TASKS
+extern int32_t w_one_ticks;
+__attribute__((noinline, cold)) W_RT void w_one_tick(void);
 #define W_CHECK() do { \
-    if (__builtin_expect(--w_wasm_ticks < 0, 0)) w_wasm_tick(); \
+    if (__builtin_expect(--w_one_ticks < 0, 0)) w_one_tick(); \
     if (__builtin_expect(w_stopping != 0, 0)) w_checkpoint(); \
-    if (__builtin_expect(w_wasm_sp() < w_wasm_sp_min, 0)) w_wasm_stack_over(); \
+    W_CHECK_SP(); \
   } while (0)
-#define W_CHECK_FAR(n) do { int64_t far_ = (n); w_wasm_ticks -= far_ < w_wasm_ticks ? (int32_t)far_ : w_wasm_ticks; W_CHECK(); } while (0)
-#else   /* no groups to cancel and only main's stack, which traps at its end */
+#define W_CHECK_FAR(n) do { int64_t far_ = (n); w_one_ticks -= far_ < w_one_ticks ? (int32_t)far_ : w_one_ticks; W_CHECK(); } while (0)
+#else   /* no groups to cancel and only main's stack, whose end stops the program by itself */
 #define W_CHECK() do { } while (0)
 #define W_CHECK_FAR(n) do { } while (0)
 #endif
@@ -1843,7 +1870,7 @@ W_RT int w_select(WSelOp *ops, int n, int has_default, const char *where);
    on Linux) which sockets are ready and runs their tasks (w_poll_net). One task at a time may wait on a given socket
    in a given direction. */
 
-#if defined(LIMEN_WASM)
+#if defined(LIMEN_ONE)
 struct addrinfo;   /* no sockets, so no poller */
 #elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
 #include <sys/event.h>

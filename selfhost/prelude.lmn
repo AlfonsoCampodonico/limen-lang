@@ -28,16 +28,18 @@ fn cause(self: WrappedError) -> Option[dyn Error] \{ Some(self.inner) }
 fn str_message(s: Str) -> Str \{ s }
 fn ioerror_message(e: IoError) -> Str \{ match e \{ Denied(m) => \"denied: \{m}\", Failed(m) => m } }
 fn no_cause[T](x: T) -> Option[dyn Error] \{ None }
-enum Os \{ Linux, MacOS, Wasi }
-enum Arch \{ X86_64, Arm64, Wasm32 }
+enum Os \{ Linux, MacOS, Wasi, Bare }
+enum Arch \{ X86_64, Arm64, Wasm32, Arm32 }
 fn platform_os() -> Os \{ Linux }
 fn platform_arch() -> Arch \{ X86_64 }
 fn platform_os_linux() -> Os \{ Linux }
 fn platform_os_macos() -> Os \{ MacOS }
 fn platform_os_wasi() -> Os \{ Wasi }
+fn platform_os_bare() -> Os \{ Bare }
 fn platform_arch_x86_64() -> Arch \{ X86_64 }
 fn platform_arch_arm64() -> Arch \{ Arm64 }
 fn platform_arch_wasm32() -> Arch \{ Wasm32 }
+fn platform_arch_arm32() -> Arch \{ Arm32 }
 fn platform_elsewhere[T]() -> T \{ panic(\"code for another platform\") }
 "
 }
@@ -95,7 +97,7 @@ fn as_builtin(i: ast.Item) -> ast.Item {
 // The prelude's own items are methods as above, and the functions behind
 // `Error` get names programs cannot write, which the backends call.
 fn rename(i: ast.Item) -> ast.Item {
-    let hidden = [("str_message", "$Str::message"), ("ioerror_message", "$IoError::message"), ("no_cause", "$no_cause"), ("platform_os", "$platform_os"), ("platform_arch", "$platform_arch"), ("platform_os_linux", "$platform_os_linux"), ("platform_os_macos", "$platform_os_macos"), ("platform_os_wasi", "$platform_os_wasi"), ("platform_arch_x86_64", "$platform_arch_x86_64"), ("platform_arch_arm64", "$platform_arch_arm64"), ("platform_arch_wasm32", "$platform_arch_wasm32"), ("platform_elsewhere", "$platform_elsewhere")]
+    let hidden = [("str_message", "$Str::message"), ("ioerror_message", "$IoError::message"), ("no_cause", "$no_cause"), ("platform_os", "$platform_os"), ("platform_arch", "$platform_arch"), ("platform_os_linux", "$platform_os_linux"), ("platform_os_macos", "$platform_os_macos"), ("platform_os_wasi", "$platform_os_wasi"), ("platform_os_bare", "$platform_os_bare"), ("platform_arch_x86_64", "$platform_arch_x86_64"), ("platform_arch_arm64", "$platform_arch_arm64"), ("platform_arch_wasm32", "$platform_arch_wasm32"), ("platform_arch_arm32", "$platform_arch_arm32"), ("platform_elsewhere", "$platform_elsewhere")]
     match as_method(i) {
         IFn(d) => match hidden.find(|h| h.0 == d.name) {
             Some(h) => IFn({ d with name: h.1 }),

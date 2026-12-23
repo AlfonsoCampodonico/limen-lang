@@ -1,0 +1,216 @@
+// Microcontrollers `limen build --target` makes programs for: what each
+// has, the linker script that puts a program in its memory, the file a
+// Raspberry Pi board takes over USB, and what a program for one cannot use.
+//
+// There is no operating system on them. src/runtime/limen_board.c starts the
+// program and does what the C library asks a kernel for, and the runtime runs
+// with one thread (LIMEN_BOARD in limen_rt.h). Everything else is as for a
+// static Linux program: the C compiler and the C library are Zig's.
+use ast
+use builtins
+use diag
+use typecheck
+use walk
+
+// Sizes and addresses are in bytes.
+pub struct Board {
+    pub name: Str,
+    // what limen_board.c knows it by: LIMEN_BOARD_<this>
+    pub macro: Str,
+    // Zig's names for its processor's code and calls
+    pub triple: Str,
+    pub cpu: Str,
+    // how often the processor's clock ticks in a second, once started
+    pub hz: Int,
+    // interrupts, besides the processor's own 16
+    pub irqs: Int,
+    pub flash: Int,
+    pub flash_size: Int,
+    pub ram: Int,
+    pub ram_size: Int,
+    // the main task's stack, another task's, and the one interrupts have
+    pub stack: Int,
+    pub task_stack: Int,
+    pub handler_stack: Int,
+    // the number UF2 files for it carry, when it takes them
+    pub uf2: Option[Int],
+}
+
+// QEMU's mps2-an505 is there to test with, so it gets the RP2350's memory.
+pub fn all() -> List[Board] {
+    let m33 = Board { name: "qemu-m33", macro: "QEMU", triple: "thumb-linux-musleabihf", cpu: "cortex_m33", hz: 20000000, irqs: 124, flash: 0x10000000, flash_size: 4 << 20, ram: 0x38000000, ram_size: 520 << 10, stack: 32 << 10, task_stack: 8 << 10, handler_stack: 2 << 10, uf2: None }
+    [m33, { m33 with name: "rp2350", macro: "RP2350", hz: 150000000, irqs: 52, ram: 0x20000000, uf2: Some(0xe48bff59) }]
+}
+
+pub fn named(name: Str) -> Option[Board] {
+    all().find(|b| b.name == name)
+}
+
+// The C compiler's flags for it, whoever's compiler it is. `words`: what the
+// program finds after its name, as if it had been started with them.
+pub fn flags(self: Board, words: List[Str]) -> List[Str] {
+    let encoded = words.map(|w| w.bytes().map(|b| if b > 32 && b < 127 && b != 37 && b != 34 && b != 92 { bytes([b]).to_str() } else { "%{hex(b / 16)}{hex(b % 16)}" }).join("")).join(" ")
+    ["-DLIMEN_BOARD", "-DLIMEN_BOARD_{self.macro}", "-DLIMEN_BOARD_HZ={self.hz}", "-DLIMEN_BOARD_IRQS={self.irqs}", "-DLIMEN_BOARD_TASK_STACK={self.task_stack}", "-DLIMEN_BOARD_SCHED_STACK=2048", "-DLIMEN_BOARD_WORDS=\"{encoded}\"", "-ffunction-sections", "-fdata-sections", "-nostartfiles"]
+}
+
+fn hex(n: Int) -> Str {
+    "0123456789abcdef".slice(n, n + 1)
+}
+
+// Where everything goes: the program in flash, its variables in RAM with
+// their first values in flash, and what RAM is left is the heap, up to the
+// stacks at the end.
+pub fn linker_script(self: Board) -> Str {
+    "MEMORY \{
+  FLASH (rx) : ORIGIN = {self.flash}, LENGTH = {self.flash_size}
+  RAM (rwx) : ORIGIN = {self.ram}, LENGTH = {self.ram_size}
+}
+ENTRY(Reset_Handler)
+SECTIONS \{
+  .text : \{
+    __flash_start = .;
+    KEEP(*(.vectors))
+    KEEP(*(.image_def))
+    *(.text .text.*)
+    *(.rodata .rodata.*)
+    . = ALIGN(8);
+  } > FLASH
+  .init_array : \{
+    __init_array_start = .;
+    KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*) .init_array))
+    __init_array_end = .;
+  } > FLASH
+  .fini_array : \{
+    __fini_array_start = .;
+    KEEP(*(SORT_BY_INIT_PRIORITY(.fini_array.*) .fini_array))
+    __fini_array_end = .;
+  } > FLASH
+  .ARM.extab : \{ *(.ARM.extab*) } > FLASH
+  .ARM.exidx : \{
+    __exidx_start = .;
+    *(.ARM.exidx*)
+    __exidx_end = .;
+    . = ALIGN(8);
+  } > FLASH
+  __flash_end = .;
+  .data : \{
+    __data_start = .;
+    *(.data .data.*)
+    *(.got .got.*)
+    . = ALIGN(8);
+    __data_end = .;
+  } > RAM AT > FLASH
+  __data_load = LOADADDR(.data);
+  .bss (NOLOAD) : \{
+    __bss_start = .;
+    *(.bss .bss.*)
+    *(COMMON)
+    . = ALIGN(8);
+    __bss_end = .;
+  } > RAM
+  __handler_top = ORIGIN(RAM) + LENGTH(RAM);
+  __handler_limit = __handler_top - {self.handler_stack};
+  __stack_top = __handler_limit;
+  __stack_limit = __stack_top - {self.stack};
+  __heap_start = __bss_end;
+  __heap_end = __stack_limit;
+  ASSERT(__heap_start + 4096 <= __heap_end, \"the program's variables leave no room for its heap\")
+}
+"
+}
+
+// ---------- the ELF file, as a board takes it ----------
+
+// The parts of `elf` (32 bits, little endian) that go to flash: the address
+// of each and its bytes. None when it is not such a file.
+fn loaded(elf: Bytes) -> Option[List[(Int, Bytes)]] {
+    if elf.len() < 52 || elf[0] != 127 || elf[4] != 1 || elf[5] != 1 {
+        return None
+    }
+    let word = |at: Int| elf.u32_le(at).to_int()
+    let half = |at: Int| elf.u16_le(at).to_int()
+    let mut parts: List[(Int, Bytes)] = []
+    for i in 0..<half(44) {
+        let h = word(28) + i * half(42)
+        let (kind, offset, address, size) = (word(h), word(h + 4), word(h + 12), word(h + 16))
+        if kind == 1 && size > 0 {
+            parts.push((address, elf.slice(offset, offset + size)))
+        }
+    }
+    Some(parts)
+}
+
+// How much of its flash and of its RAM a program takes, from its ELF file:
+// the RAM is what its variables take, before the heap and the stacks.
+pub fn sizes(self: Board, elf: Bytes) -> Option[(Int, Int)] {
+    let parts = loaded(elf)?
+    let flash = parts.map(|p| p.1.len()).fold(0, |a, b| a + b)
+    let word = |at: Int| elf.u32_le(at).to_int()
+    let mut ram = 0
+    for i in 0..<elf.u16_le(44).to_int() {
+        let h = word(28) + i * elf.u16_le(42).to_int()
+        let at = word(h + 8)
+        if word(h) == 1 && at >= self.ram && at < self.ram + self.ram_size {
+            ram = ram + word(h + 20)
+        }
+    }
+    Some((flash, ram))
+}
+
+// `elf` as a UF2 file: 512-byte blocks that each say where 256 bytes of
+// flash go, which the board writes as they are copied to it. None when `elf`
+// is not a program for this board.
+// (https://github.com/microsoft/uf2)
+pub fn uf2(self: Board, elf: Bytes) -> Option[Bytes] {
+    let family = self.uf2?
+    let parts = loaded(elf)?
+    let end = parts.map(|p| p.0 + p.1.len()).fold(self.flash, |a, b| if a > b { a } else { b })
+    if parts.any(|p| p.0 < self.flash) || end > self.flash + self.flash_size {
+        return None
+    }
+    let mut image = bytes([])
+    for (at, b) in parts.sort_by(|p| p.0) {
+        image.push_all(bytes_of(0, at - self.flash - image.len()))
+        image.push_all(b)
+    }
+    let count = (image.len() + 255) / 256
+    image.push_all(bytes_of(0, count * 256 - image.len()))
+    let mut out = bytes([])
+    for i in 0..<count {
+        let words = [0x0a324655, 0x9e5d5157, 0x2000, self.flash + i * 256, 256, i, count, family]
+        let mut block = bytes_of(0, 512)
+        for k in 0..<8 {
+            block.put_u32_le(k * 4, words[k].to_uint32())
+        }
+        block.put_u32_le(508, 0x0ab16f30.to_uint32())
+        out.push_all(block.slice(0, 32))
+        out.push_all(image.slice(i * 256, i * 256 + 256))
+        out.push_all(block.slice(288, 512))
+    }
+    Some(out)
+}
+
+// ---------- what a program cannot use ----------
+
+// The fields of `Root` a board has nothing for, and why.
+fn absent() -> List[(Str, Str)] {
+    [("net", "no network"), ("listen", "no network"), ("fs", "no files"), ("exec", "no other programs"), ("env", "no environment"), ("signals", "no signals"), ("ui", "no windows")]
+}
+
+// Each use of such a field in the program's items, as an error.
+pub fn refused(self: Board, items: List[ast.Item], c: typecheck.Checked) -> List[diag.Diag] {
+    let mut out: List[diag.Diag] = []
+    let has = builtins.root_fields().map(|f| f.0).filter(|f| !absent().any(|a| a.0 == f))
+    for i in items {
+        for e in walk.item(i) {
+            match e.desc {
+                EField(r, name, at) => match (absent().find(|a| a.0 == name), c.state.types.get(r.id)) {
+                    (Some((_, why)), Some(t)) if c.state.subst.repr(t) == TCap("Root") => out.push(diag.error("E0169", at, "a program for {self.name} has no `root.{name}`: a board has {why}").note("it has " + has.map(|f| "`root.{f}`").join(", "))),
+                    _ => {},
+                },
+                _ => {},
+            }
+        }
+    }
+    out
+}

@@ -96,14 +96,14 @@ static void w_sqlbuf_bytes(WSqlBuf *b, const void *d, int64_t n) { w_sqlbuf_int(
 static void w_sqlbuf_set(WSqlBuf *b, int64_t at, int64_t v) { memcpy(b->p + at, &v, 8); }
 
 static __thread const int *w_sql_stop;
-#ifdef LIMEN_WASM
-static int w_wasm_stopped(void);
+#ifdef LIMEN_ONE
+static int w_one_stopped(void);
 #endif
 static int w_sql_progress(void *arg) {
   (void)arg;
-#ifdef LIMEN_WASM
+#ifdef LIMEN_ONE
   /* one thread: nobody else is there to see that the task's time is up */
-  if (w_sql_stop && w_wasm_stopped()) *(int *)w_sql_stop = 1;
+  if (w_sql_stop && w_one_stopped()) *(int *)w_sql_stop = 1;
 #endif
   return w_sql_stop && __atomic_load_n(w_sql_stop, __ATOMIC_ACQUIRE);
 }

@@ -1794,9 +1794,9 @@ fn attr_usage(name: Str) -> Str {
     } else if name == "tag" {
         "`@tag` takes one or more strings, a library's own words for the field: `@tag(\"table.skip\")`"
     } else if name == "os" {
-        "`@os` takes one or more systems, of `\"linux\"`, `\"macos\"` and `\"wasi\"`: `@os(\"linux\")`"
+        "`@os` takes one or more systems, of `\"linux\"`, `\"macos\"`, `\"wasi\"` and `\"bare\"`: `@os(\"linux\")`"
     } else if name == "arch" {
-        "`@arch` takes one or more processors, of `\"x86_64\"`, `\"arm64\"` and `\"wasm32\"`: `@arch(\"arm64\")`"
+        "`@arch` takes one or more processors, of `\"x86_64\"`, `\"arm64\"`, `\"wasm32\"` and `\"arm32\"`: `@arch(\"arm64\")`"
     } else {
         "`@deprecated` takes one string: `@deprecated(\"message\")`"
     }

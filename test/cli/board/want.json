@@ -1,0 +1,136 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "what a board has not is an error where it is used",
+      "run": [
+        "limen",
+        "build",
+        "--target",
+        "rp2350",
+        "net.lmn"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr": "error[E0169]: a program for rp2350 has no `root.fs`: a board has no files\n  --> net.lmn:2:19\n   |\n 2 |     let fs = root.fs\n   |                   ^^\n  = note: it has `root.stdout`, `root.stderr`, `root.clock`, `root.rand`, `root.stdin`, `root.foreign`\n\nerror[E0169]: a program for rp2350 has no `root.env`: a board has no environment\n  --> net.lmn:3:47\n   |\n 3 |     root.stdout.print(\"{fs.exists(\"x\")} {root.env.get(\"HOME\").is_some()}\")\n   |                                               ^^^\n  = note: it has `root.stdout`, `root.stderr`, `root.clock`, `root.rand`, `root.stdin`, `root.foreign`\n\n2 errors\n"
+    },
+    {
+      "name": "and not on other platforms",
+      "run": [
+        "limen",
+        "check",
+        "net.lmn"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "no Zig: how to get it",
+      "run": [
+        "limen",
+        "build",
+        "--target",
+        "rp2350",
+        "app.lmn"
+      ],
+      "env": {
+        "PATH": "/nonexistent"
+      },
+      "exit": 2,
+      "stderr_has": [
+        "building for rp2350 needs Zig"
+      ]
+    },
+    {
+      "name": "a program for QEMU's board",
+      "when": "command -v zig && command -v qemu-system-arm",
+      "run": [
+        "limen",
+        "build",
+        "--target",
+        "qemu-m33",
+        "app.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "app.elf: ",
+        " KB of flash, "
+      ]
+    },
+    {
+      "name": "runs, tasks and all",
+      "when": "command -v zig && command -v qemu-system-arm",
+      "run": [
+        "sh",
+        "-c",
+        "qemu-system-arm -M mps2-an505 -nographic -monitor none -serial none -semihosting-config enable=on,target=native,arg='app' -kernel app.elf"
+      ],
+      "exit": 0,
+      "stdout": "on a board\nSome(1)\nSome(4)\nSome(9)\ntrue\nErr(\"index 3 is out of range for a list of length 3\")\n",
+      "stderr": "to stderr\n"
+    },
+    {
+      "name": "with arguments",
+      "when": "command -v zig && command -v qemu-system-arm",
+      "run": [
+        "sh",
+        "-c",
+        "qemu-system-arm -M mps2-an505 -nographic -monitor none -serial none -semihosting-config enable=on,target=native,arg='app -- last a%20b' -kernel app.elf"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "length 3\")\na b\n"
+      ]
+    },
+    {
+      "name": "a panic ends it as everywhere",
+      "when": "command -v zig && command -v qemu-system-arm",
+      "run": [
+        "sh",
+        "-c",
+        "qemu-system-arm -M mps2-an505 -nographic -monitor none -serial none -semihosting-config enable=on,target=native,arg='app -- out' -kernel app.elf"
+      ],
+      "exit": 1,
+      "stderr": "to stderr\npanic: index 3 is out of range for a list of length 3\n  --> app.lmn:40:32\n"
+    },
+    {
+      "name": "and so does a stack that ran out",
+      "when": "command -v zig && command -v qemu-system-arm",
+      "run": [
+        "sh",
+        "-c",
+        "qemu-system-arm -M mps2-an505 -nographic -monitor none -serial none -semihosting-config enable=on,target=native,arg='app -- deep' -kernel app.elf"
+      ],
+      "exit": 1,
+      "stderr": "to stderr\npanic: stack overflow\n"
+    },
+    {
+      "name": "a program for the Pico 2, also as the file it takes over USB",
+      "when": "command -v zig && command -v qemu-system-arm",
+      "run": [
+        "limen",
+        "build",
+        "--target",
+        "rp2350",
+        "app.lmn",
+        "-o",
+        "pico"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "pico.elf: ",
+        "pico.uf2: hold BOOTSEL"
+      ]
+    },
+    {
+      "name": "whose first block says where in flash it goes and for which chip, with the mark the chip looks for",
+      "when": "command -v zig && command -v qemu-system-arm",
+      "run": [
+        "python3",
+        "uf2.py",
+        "pico.uf2"
+      ],
+      "exit": 0,
+      "stdout": "ok\n"
+    }
+  ]
+}

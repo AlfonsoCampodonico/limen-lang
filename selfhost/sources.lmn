@@ -35,6 +35,11 @@ pub fn wasm_js() -> Str {
     embed("../src/runtime/limen_wasm.js")
 }
 
+// What starts a program on a microcontroller (native.lmn, build_board).
+pub fn board() -> Str {
+    embed("../src/runtime/limen_board.c")
+}
+
 // The TLS core, pasted in ahead of the runtime when a program may use TLS.
 pub fn tls() -> Str {
     embed("../src/runtime/limen_tls.h")
