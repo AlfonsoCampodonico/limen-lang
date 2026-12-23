@@ -118,7 +118,7 @@
       "run": [
         "sh",
         "-c",
-        "unset CC; rm -rf own-cache; cp $(command -v sleep) p4; ./p4 5 & limen build --dev main.lmn -o p4 && ./p4; echo $?; kill $!"
+        "unset CC; rm -rf own-cache; mkdir -p runs; cp $(command -v sleep) runs/sleep; runs/sleep 5 & limen build --dev main.lmn -o runs/sleep && runs/sleep; echo $?; kill $!"
       ],
       "env": {
         "LIMEN_CACHE": "@CASE@/own-cache"
