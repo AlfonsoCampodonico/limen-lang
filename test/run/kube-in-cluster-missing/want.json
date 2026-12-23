@@ -1,9 +1,9 @@
 {
   "kind": "out",
   "file": "kube-in-cluster-missing.lmn",
-  "grants": ["net=127.0.0.1", "listen=127.0.0.1:60825", "env=KUBERNETES_SERVICE_HOST", "env=KUBERNETES_SERVICE_PORT", "fs=@FIXTURE@"],
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:23023", "env=KUBERNETES_SERVICE_HOST", "env=KUBERNETES_SERVICE_PORT", "fs=@FIXTURE@"],
   "args": [],
-  "env": {"KUBERNETES_SERVICE_HOST": "127.0.0.1", "KUBERNETES_SERVICE_PORT": "60825"},
+  "env": {"KUBERNETES_SERVICE_HOST": "127.0.0.1", "KUBERNETES_SERVICE_PORT": "23023"},
   "stdout": "Err(Failed(\"kube: KUBERNETES_SERVICE_HOST is not set\"))\nErr(Failed(\"kube: the service account's token: fs: `token` does not exist\"))\nErr(Failed(\"kube: the service account's ca.crt: fs: `ca.crt` does not exist\"))\nErr(Failed(\"kube: the service account's ca.crt: tls: no PEM certificate in the CA text\"))\nErr(Failed(\"kube: the service account's namespace: fs: `namespace` does not exist\"))\nOk(\"web\")\n",
   "stderr": "",
   "exit": 0
