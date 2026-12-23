@@ -1682,6 +1682,11 @@ fn check_var(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, n: Str, sp:
     }
     if cx.owners.contains(n) {
         match variant_scope(cx, n, sp.file) {
+            // (a check of some modules: the enum is in another)
+            [en] if !cx.enums.contains(en) => {
+                st.report(diag.error("E0104", sp, "enum `{en}` is not among the modules checked"))
+                return TErr
+            },
             [en] => {
                 st.deprecated_use(cx, n, en + "." + n, sp)
                 st.plat_use(cx, n, en + "." + n, sp)

@@ -1,0 +1,13 @@
+use b
+use c
+
+// ```
+// assert_eq(b.total([1, 2]), 5)
+// ```
+fn main(root: Root) {
+    root.stdout.print("{b.total([1, 2, 3])} {c.name()}")
+}
+
+test "a total" {
+    assert_eq(b.total([2]), 4)
+}

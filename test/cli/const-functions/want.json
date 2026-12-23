@@ -10,7 +10,8 @@
       ],
       "env": {
         "LIMEN_CACHE": "@CASE@/own-cache",
-        "LIMEN_PHASES": "1"
+        "LIMEN_PHASES": "1",
+        "LIMEN_KEEP_CHECKED": "units"
       },
       "exit": 0,
       "stdout": "11 1\n",
@@ -32,7 +33,8 @@
       ],
       "env": {
         "LIMEN_CACHE": "@CASE@/own-cache",
-        "LIMEN_PHASES": "1"
+        "LIMEN_PHASES": "1",
+        "LIMEN_KEEP_CHECKED": "units"
       },
       "exit": 0,
       "stdout": "11 2\n",
@@ -57,7 +59,8 @@
       ],
       "env": {
         "LIMEN_CACHE": "@CASE@/own-cache",
-        "LIMEN_PHASES": "1"
+        "LIMEN_PHASES": "1",
+        "LIMEN_KEEP_CHECKED": "units"
       },
       "exit": 0,
       "stdout": "13 2\n",
@@ -79,7 +82,8 @@
       ],
       "env": {
         "LIMEN_CACHE": "@CASE@/own-cache",
-        "LIMEN_PHASES": "1"
+        "LIMEN_PHASES": "1",
+        "LIMEN_KEEP_CHECKED": "units"
       },
       "exit": 0,
       "stdout": "13 3\n",
@@ -100,6 +104,7 @@
       "env": {
         "LIMEN_CACHE": "@CASE@/own-cache",
         "LIMEN_PHASES": "1",
+        "LIMEN_KEEP_CHECKED": "units",
         "LIMEN_BACKEND": "c"
       },
       "exit": 0,
@@ -119,7 +124,8 @@
       ],
       "env": {
         "LIMEN_CACHE": "@CASE@/own-cache",
-        "LIMEN_PHASES": "1"
+        "LIMEN_PHASES": "1",
+        "LIMEN_KEEP_CHECKED": "units"
       },
       "exit": 1,
       "stdout": "",
@@ -169,7 +175,8 @@
       ],
       "env": {
         "LIMEN_CACHE": "@CASE@/own-cache",
-        "LIMEN_PHASES": "1"
+        "LIMEN_PHASES": "1",
+        "LIMEN_KEEP_CHECKED": "units"
       },
       "exit": 0,
       "stdout": "a:80\n"

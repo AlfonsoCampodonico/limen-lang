@@ -1674,6 +1674,7 @@ fn build_split(self: Builder, cflags: List[Str], libs: List[Str], prefix: Str, d
 // module's unit alone; the others' objects come from the cache.
 pub struct Unit {
     pub name: Str,
+    // (a digest)
     pub key: Str,
     // a library's unit (the standard library's or a dependency's): it has
     // only the functions other units call, its roots, and what they reach
@@ -1867,7 +1868,7 @@ fn keep_blobs(self: Builder, g: Got, dir: Str, tmp: Str) -> Bool {
 // `part` gives from the units' requests, split into pieces; `thunks` gives
 // the C of some of the debug backend's thunks. None when the
 // program builds as one instead. As unit_objects in src/native.ml.
-pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str, Option[List[Str]]) -> Option[UnitC], part: fn(List[Str]) -> Option[UnitC], thunks: fn(List[ir.Fn]) -> Str, tmp: Str) -> Option[(List[Str], List[Str])] {
+pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str, Option[List[Str]]) -> Option[UnitC], part: fn(List[Str]) -> Option[UnitC], thunks: fn(List[ir.Fn]) -> Str, tmp: Str, last: Option[Last] = None) -> Option[Objects] {
     let (n, exec, fs) = (self.setting, self.exec, self.fs)
     let dir = self.usable_cache()?
     let udir = paths.concat(dir, "units")
@@ -1898,14 +1899,13 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
         if !round.is_empty() {
             // each unit of the round: from its entry, or lowered now on every core
             let mut missing: List[(Str, Option[List[Str]], Str)] = []
+            let mut asked: List[(Str, Option[List[Str]], Str)] = []
             for (name, roots) in round {
-                let u = by_name.get(name)?
-                let key = match roots {
-                    Some(rs) => u.key + "\0roots\0" + rs.join("\0"),
-                    None => u.key,
-                }
-                let entry = paths.concat(udir, hash.md5_hex((name + "\0" + key + "\0" + ctx).to_bytes()))
-                match self.unit_entry(dir, entry, ctx, ours) {
+                asked.push((name, roots, unit_at(udir, by_name.get(name)?, roots, ctx)))
+            }
+            let read = par.tasks(asked.chunks(16), |xs| xs.map(|x| self.unit_entry(dir, x.2, ctx, ours))).flat_map(|gs| gs)
+            for (k, (name, roots, entry)) in asked.with_index() {
+                match read[k] {
                     Some(g) => {
                         done[name] = g
                     },
@@ -1936,6 +1936,35 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
                     }
                 }
             }
+        }
+        // the libraries' units as the last build left them, when the
+        // program's own ask what they asked then
+        match last {
+            Some(l) if round == users => {
+                let was = users.map(|r| match l.keys.get(r.0) {
+                    Some(key) => self.unit_entry(dir, unit_at(udir, Unit { name: r.0, key, lib: false }, None, ctx), ctx, ours),
+                    None => done.get(r.0),
+                })
+                let mut then: Map[Str, Bool] = map()
+                let mut now: Map[Str, Bool] = map()
+                for (k, r) in users.with_index() {
+                    for x in library_asks(was[k]?, by_name) {
+                        then[x] = true
+                    }
+                    for x in library_asks(done[r.0], by_name) {
+                        now[x] = true
+                    }
+                }
+                if then.len() == now.len() && then.keys().all(|x| now.contains(x)) {
+                    for (v, roots) in l.roots {
+                        wanted[v] = map()
+                        for x in roots {
+                            wanted[v][x] = true
+                        }
+                    }
+                }
+            },
+            _ => {},
         }
         // the libraries' units whose roots grew
         let mut next: List[(Str, Option[List[Str]])] = []
@@ -1996,7 +2025,40 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
     }
     let (thunk_got, indexed) = self.thunk_objects(plan, thunks, dir, ctx, ours)?
     plan.push(thunk_got)
-    self.compiled(dir, plan, indexed, tmp).map(|r| (r.0, r.1))
+    let (objs, tls_libs, _) = self.compiled(dir, plan, indexed, tmp)?
+    Some(Objects { objs, tls_libs, roots: wanted.keys().sort().map(|v| (v, wanted[v].keys().sort())) })
+}
+
+// What `unit_objects` made: the objects, the libraries TLS needs, and the
+// roots of each library's unit.
+pub struct Objects {
+    pub objs: List[Str],
+    pub tls_libs: List[Str],
+    pub roots: List[(Str, List[Str])],
+}
+
+// What an earlier build of the program had, some of whose own units have
+// changed since: those units' keys then, and the roots (`Objects.roots`). The
+// roots are found in rounds, whose units with fewer roots nothing keeps;
+// what a library's units come to depends only on what all the program's own
+// ask, so when they ask the same the last build's roots are this one's.
+pub struct Last {
+    pub keys: Map[Str, Str],
+    pub roots: List[(Str, List[Str])],
+}
+
+// What a unit asks of the libraries' units and of the shared part.
+fn library_asks(g: Got, by_name: Map[Str, Unit]) -> List[Str] {
+    g.calls.filter(|c| by_name.get(unit_of_fn(c)).map(|u| u.lib) ?? false) + g.requests
+}
+
+// Where unit `u` has its entry.
+fn unit_at(udir: Str, u: Unit, roots: Option[List[Str]], ctx: Str) -> Str {
+    let key = match roots {
+        Some(rs) => u.key + "\0roots\0" + rs.join("\0"),
+        None => u.key,
+    }
+    paths.concat(udir, hash.md5_hex((u.name + "\0" + key + "\0" + ctx).to_bytes()))
 }
 
 // The thunks the units of `plan` call, as one more of its objects, and the
@@ -2774,6 +2836,11 @@ pub fn run_units(self: Builder, objs: List[Str], tls_libs: List[Str], libs: List
     }
     n.prune_runs(fs, dir)
     if fs.exists(n.in_fs(exe)) { Ok((n.place.absolute(n.in_fs(exe)), kept)) } else { fresh() }
+}
+
+// What decides how a program made of units is linked, besides its objects.
+pub fn linked_with(self: Builder) -> Str {
+    hash.md5_hex((self.linker() + "\0" + self.unit_context()).to_bytes())
 }
 
 // The cache directory, when the Fs reaches it.

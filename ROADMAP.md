@@ -942,14 +942,23 @@ Done:
   C, so they need no C compiler on the machine, nor do `limen run` and
   `limen test`. Programs that use `Simd` or call C libraries of their own
   still do.
+- After an edit inside functions, a development build loads and checks only
+  the modules that changed and those they use, however many the program
+  has, and links them with the rest; with nothing changed it does not even
+  link. An edit to a module of the program above that uses no other takes
+  0.12 s (0.39 s before; Go 1.27 takes 0.35 s), and nothing changed 0.02 s
+  (0.42 s; Go 0.08 s). An edit to a declaration, or one that
+  needs a generic instance no build has made, takes as long as before, and
+  so does one in a module that converts json and the like, or where a
+  file the program embeds changes.
 
 Next, in order:
 
 - Development and `--quick` builds that need no C compiler on macOS
   either, where the linker also has to sign; then `Simd` values and calls
   to C libraries.
-- Keep the declarations' check between builds, and load modules from a
-  cache of their own.
+- Fewer modules made again when a declaration changes: every module is
+  now, whether it can reach the declaration or not.
 - Prefer clang for dev builds where both C compilers are installed. On
   Linux it compiles Limen's dev C about 1.6x faster than gcc, and it can
   use the precompiled header.

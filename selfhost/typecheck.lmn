@@ -263,6 +263,15 @@ pub fn check_program_skipping(tm: Option[phases.Timer], name: Str, items: List[a
     checking(tm, name, items, files, next_id, methods, forwarders, outside, None, skip, used, tasks, written)
 }
 
+// The program `items`, some modules of a whole one (loader.load_part),
+// checked as `check_program_skipping` does, but with only the bodies that
+// are not in the files `skip`: not those with type parameters elsewhere, nor
+// the built-in methods they call. `Checked.infos` is empty. `owners`: the
+// enums of the whole program that have each variant (env.Cx.owners).
+pub fn check_part(tm: Option[phases.Timer], items: List[ast.Item], files: List[diag.Source], next_id: Int, methods: Str, forwarders: List[Str], outside: List[Str], skip: Map[Int, Bool], owners: List[(Str, List[Str])]) -> Checked {
+    checking(tm, "check", items, files, next_id, methods, forwarders, outside, None, skip, [], true, false, Some(owners))
+}
+
 // `check_program` for the language server while the user types: every
 // declaration, and the bodies of file `only` alone, which is all its
 // diagnostics, hovers and tokens need. What a body's checking adds to the
@@ -271,8 +280,9 @@ pub fn check_file(tm: Option[phases.Timer], items: List[ast.Item], files: List[d
     checking(tm, "check", items, files, next_id, methods, forwarders, outside, Some(only), map(), [])
 }
 
-fn checking(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: List[diag.Source], next_id: Int, methods: Str, forwarders: List[Str], outside: List[Str], only: Option[Int], skip: Map[Int, Bool], used: List[Str], tasks: Bool = false, written: Bool = false) -> Checked {
+fn checking(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: List[diag.Source], next_id: Int, methods: Str, forwarders: List[Str], outside: List[Str], only: Option[Int], skip: Map[Int, Bool], used: List[Str], tasks: Bool = false, written: Bool = false, owners: Option[List[(Str, List[Str])]] = None) -> Checked {
     let t0 = phases.now(tm)
+    let brief = only.is_some() || owners.is_some()
     let prelude_file = files.len()
     let methods_file = prelude_file + 1
     let files = files + [diag.Source { path: prelude.file_name(), text: prelude.text() }, diag.Source { path: prelude.methods_name(), text: methods }]
@@ -339,6 +349,9 @@ fn checking(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: L
     type_bounds(mut cx, mut st, mut ds, all)
     iface_methods(mut cx, mut st, mut ds, all)
     fields_and_variants(mut cx, mut st, mut ds, all)
+    for (v, enums) in owners ?? [] {
+        cx.owners[v] = enums
+    }
     no_self_containing(cx, mut st, all)
     let grows = check_growing(cx, mut st, all)
     authority(cx, mut st, all)
@@ -364,6 +377,7 @@ fn checking(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: L
     let builtin = |f: Fn| f.decl.span.file == methods_file
     let wanted = |f: Fn| match only {
         Some(k) => f.decl.span.file == k,
+        None if owners.is_some() => !skip.contains(f.decl.span.file),
         None => !skip.contains(f.decl.span.file) || !f.decl.generics.is_empty() || ast.short(f.decl.body.span),
     }
     let bodies = sigs.filter(|f| f.decl.foreign.is_none() && !builtin(f) && wanted(f))
@@ -393,7 +407,7 @@ fn checking(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: L
         st.used[u] = true
     }
     let mut checked: List[Str] = []
-    while true {
+    while owners.is_none() {
         let todo = sigs.filter(|f| builtin(f) && st.used.contains(f.decl.name) && !checked.contains(f.decl.name))
         if todo.is_empty() {
             break
@@ -415,7 +429,7 @@ fn checking(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: L
     // them or passes them on to such a function, until nothing changes
     let mut cond: Map[Str, (List[Str], List[(Str, Int)])] = map()
     // (what `infos` says, which a check of one file leaves out)
-    for f in if only.is_some() { [] } else { sigs } {
+    for f in if brief { [] } else { sigs } {
         let fns = f.decl.params.zip(f.sig.params).flat_map(|x| match st.subst.repr(x.1) {
             TFn(..) => [x.0.name],
             _ => [],
@@ -463,7 +477,7 @@ fn checking(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: L
         }
     }
     // (what `infos` says, which a check of one file leaves out)
-    let mut more_libs = only.is_none()
+    let mut more_libs = !brief
     while more_libs {
         more_libs = false
         for f in sigs {
@@ -476,7 +490,7 @@ fn checking(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: L
             }
         }
     }
-    let infos = if only.is_some() { [] } else { reported.map(|f| fn_info(cx, st, f, cond.get(f.decl.name).map(|c| c.0) ?? [], libs.get(f.decl.name) ?? [])) }
+    let infos = if brief { [] } else { reported.map(|f| fn_info(cx, st, f, cond.get(f.decl.name).map(|c| c.0) ?? [], libs.get(f.decl.name) ?? [])) }
     let rw = st.rewrites
     // a check of one file rewrote only its bodies
     let rewrite = |i: ast.Item| match only {
