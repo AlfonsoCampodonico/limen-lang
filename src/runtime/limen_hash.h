@@ -4,7 +4,7 @@
    which they use wherever these say they cannot: another processor, one
    without the instructions, WebAssembly, and `limen eval`. So nothing here
    needs a slow path of its own, and the two are checked against each other
-   (test/programs/hash-both-ways.lmn). */
+   (test/run/hash-lengths). */
 #if defined(__x86_64__) && !defined(LIMEN_WASM)
 #include <cpuid.h>
 #include <smmintrin.h>

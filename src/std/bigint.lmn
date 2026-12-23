@@ -9,10 +9,17 @@
 // all go by value, as for an `Int`.
 //
 // Adding, subtracting, comparing, reading and writing take time in
-// proportion to the digits. Multiplying and dividing are the schoolbook
-// methods, the digits of one number times the digits of the other: fine
-// up to tens of thousands of digits, slow beyond. Numbers that fit in an
+// proportion to the digits. Multiplying and dividing small numbers takes
+// the digits of one times the digits of the other. From a few hundred
+// digits on they split the numbers in halves (Karatsuba's multiplication,
+// and division by Burnikel and Ziegler on top of it), so that twice the
+// digits take about three times as long, not four. Numbers that fit in an
 // `Int` take a short path through `Int` arithmetic.
+
+foreign "limen" {
+    fn limen_big_mul(a: Bytes, b: Bytes, signs: Int) -> Bytes
+    fn limen_big_div(a: Bytes, b: Bytes) -> Bytes
+}
 
 // An integer of any size. Make one with `from_int` or `parse`; the fields
 // are how it is stored, and a value built by hand with other contents is
@@ -65,7 +72,7 @@ pub fn from_int(n: Int) -> BigInt {
 // Nothing else is read: no spaces, no `_`, no point or exponent. The error
 // names the byte where it went wrong.
 pub fn parse(s: Str) -> Result[BigInt, Str] {
-    let bs = s.bytes()
+    let bs = s.to_bytes()
     let n = bs.len()
     let neg = n > 0 && bs[0] == 45
     let start = if n > 0 && (bs[0] == 45 || bs[0] == 43) { 1 } else { 0 }
@@ -82,7 +89,7 @@ pub fn parse(s: Str) -> Result[BigInt, Str] {
 
 // The digits `bs[lo..<hi]`, all of them `0` to `9`, as limbs, least
 // significant first.
-fn limbs_of_digits(bs: List[Int], lo: Int, hi: Int) -> List[Int] {
+fn limbs_of_digits(bs: Bytes, lo: Int, hi: Int) -> List[Int] {
     let mut m: List[Int] = []
     let mut end = hi
     while end > lo {
@@ -116,6 +123,9 @@ pub fn pow10(n: Int) -> BigInt {
 
 // The number as an `Int`, or `None` when it does not fit in one.
 pub fn to_int(self: BigInt) -> Option[Int] {
+    if self.fits() {
+        return Some(self.small())
+    }
     let n = self.size.abs()
     if n > 3 {
         return None
@@ -156,27 +166,35 @@ pub fn to_str(self: BigInt) -> Str {
     if self.fits() {
         return self.small().to_str()
     }
-    let m = self.mag()
-    let mut out = bytes([])
-    out.reserve(m.len() * 9 + 1)
-    if self.size < 0 {
-        out.push(45)
+    let n = self.size.abs()
+    let top = self.limb(n - 1).to_str()
+    let lead = if self.size < 0 { "-" + top } else { top }.to_bytes()
+    let mut at = lead.len()
+    let mut out = bytes_of(48, at + 9 * (n - 1))
+    for i in 0..<at {
+        out[i] = lead[i]
     }
-    let mut i = m.len() - 1
-    let top = m[i].to_str().to_bytes()
-    out.push_all(top)
-    i = i - 1
+    let mut i = n - 2
     while i >= 0 {
-        let mut d = m[i]
-        let mut div = 100000000
-        while div > 0 {
-            out.push(48 + d / div)
-            d = d % div
-            div = div / 10
-        }
+        let d = self.limb(i)
+        out[at] = 48 + d / 100000000
+        out.put_i64_le(at + 1, eight_digits(d % 100000000))
+        at = at + 9
         i = i - 1
     }
     out.to_str()
+}
+
+// The eight digits of `d`, below 10^8, as text in the bytes of an Int, the
+// first digit in the lowest byte.
+fn eight_digits(d: Int) -> Int {
+    // fours in 32 bits, twos in 16, ones in 8, all of them at once; the
+    // products divide by 100 and by 10, exactly for numbers this small
+    let fours = d / 10000 | d % 10000 << 32
+    let high = (fours * 10486).shift_right_unsigned(20) & 0x7f0000007f
+    let twos = high | (fours - high * 100) << 16
+    let tens = (twos * 103).shift_right_unsigned(10) & 0x000f000f000f000f
+    (tens | (twos - tens * 10) << 8) + 0x3030303030303030
 }
 
 // -1, 0 or 1: the number's sign.
@@ -231,24 +249,15 @@ pub fn add(self: BigInt, o: BigInt) -> BigInt {
     if self.fits() && o.fits() {
         return from_int(self.small() + o.small())
     }
-    let a = self.mag()
-    let b = o.mag()
-    if self.size < 0 == (o.size < 0) {
-        return make(self.size < 0, add_mag(a, b))
-    }
-    let c = cmp_mag(a, b)
-    if c == 0 {
-        zero()
-    } else if c > 0 {
-        make(self.size < 0, sub_mag(a, b))
-    } else {
-        make(o.size < 0, sub_mag(b, a))
-    }
+    sum(self, o, o.size < 0)
 }
 
 // The difference, `self` less `o`.
 pub fn sub(self: BigInt, o: BigInt) -> BigInt {
-    self.add(o.neg())
+    if self.fits() && o.fits() {
+        return from_int(self.small() - o.small())
+    }
+    sum(self, o, o.size > 0)
 }
 
 // The product.
@@ -259,7 +268,7 @@ pub fn mul(self: BigInt, o: BigInt) -> BigInt {
     if self.size.abs() == 1 && o.size.abs() == 1 {
         return from_int(self.small() * o.small())
     }
-    make(self.size < 0 != (o.size < 0), mul_mag(self.mag(), o.mag()))
+    product(self, o)
 }
 
 // The quotient and the remainder of dividing by `o`, as `/` and `%` give
@@ -274,18 +283,18 @@ pub fn div_rem(self: BigInt, o: BigInt) -> (BigInt, BigInt) {
         let b = o.small()
         return (from_int(a / b), from_int(a % b))
     }
-    let a = self.mag()
-    let b = o.mag()
-    if cmp_mag(a, b) < 0 {
+    let a = self.abs()
+    let b = o.abs()
+    if a < b {
         return (zero(), self)
     }
-    let (q, r) = if b.len() == 1 {
-        let short = div_small(a, b[0])
-        (short.0, [short.1])
+    let (q, r) = if b.size == 1 {
+        let short = div_small(a.mag(), b.small())
+        (make(false, short.0), from_int(short.1))
     } else {
-        div_mag(a, b)
+        divide(a, b)
     }
-    (make(self.size < 0 != (o.size < 0), q), make(self.size < 0, r))
+    (if self.size < 0 != (o.size < 0) { q.neg() } else { q }, if self.size < 0 { r.neg() } else { r })
 }
 
 // The quotient, rounded toward zero as `/` rounds an `Int`: -7 by 2 is -3.
@@ -405,97 +414,190 @@ fn zeros(n: Int) -> List[Int] {
     out
 }
 
-// How many limbs `m` has below its top zeros.
-fn used(m: List[Int]) -> Int {
-    let mut n = m.len()
-    while n > 0 && m[n - 1] == 0 {
-        n = n - 1
+// The limb `i` of the number without its sign, 0 for the least significant.
+fn limb(self: BigInt, i: Int) -> Int {
+    let d = self.limbs.u32_be(4 * (self.size.abs() - 1 - i)).to_int()
+    if self.size < 0 {
+        999999999 - d
+    } else {
+        d
     }
-    n
 }
 
-fn cmp_mag(a: List[Int], b: List[Int]) -> Int {
-    let n = used(a)
-    let k = used(b)
-    if n != k {
-        return if n < k { -1 } else { 1 }
+// `a` plus `b`, where `b` counts as negative when `bneg`, whatever its sign.
+fn sum(a: BigInt, b: BigInt, bneg: Bool) -> BigInt {
+    let neg = a.size < 0
+    let n = a.size.abs()
+    let k = b.size.abs()
+    if neg == bneg {
+        return if n >= k { add_abs(a, b, neg) } else { add_abs(b, a, neg) }
     }
+    // the larger less the smaller
+    let mut c = n - k
     let mut i = n - 1
-    while i >= 0 {
-        if a[i] != b[i] {
-            return if a[i] < b[i] { -1 } else { 1 }
-        }
+    while c == 0 && i >= 0 {
+        c = a.limb(i) - b.limb(i)
         i = i - 1
     }
-    0
+    if c == 0 {
+        zero()
+    } else if c > 0 {
+        sub_abs(a, b, neg)
+    } else {
+        sub_abs(b, a, bneg)
+    }
 }
 
-fn add_mag(a: List[Int], b: List[Int]) -> List[Int] {
-    let n = a.len().max(b.len())
-    let mut out: List[Int] = []
+// `a` and `b` without their signs, added, negative when `neg`; `a` has at
+// least as many limbs as `b`.
+fn add_abs(a: BigInt, b: BigInt, neg: Bool) -> BigInt {
+    let n = a.size.abs()
+    let k = b.size.abs()
+    let mut out = bytes_of(0, 4 * n)
     let mut carry = 0
     for i in 0..<n {
-        let s = (if i < a.len() { a[i] } else { 0 }) + (if i < b.len() { b[i] } else { 0 }) + carry
-        if s >= 1000000000 {
-            out.push(s - 1000000000)
-            carry = 1
-        } else {
-            out.push(s)
-            carry = 0
-        }
+        let s = a.limb(i) + (if i < k { b.limb(i) } else { 0 }) + carry
+        carry = (999999999 - s).shift_right_unsigned(63)
+        let d = s - carry * 1000000000
+        out.put_u32_be(4 * (n - 1 - i), if neg { 999999999 - d } else { d }.to_uint32())
     }
-    out.push(carry)
-    out
+    if carry == 0 {
+        return BigInt { size: if neg { -n } else { n }, limbs: out }
+    }
+    let mut longer = bytes_of(0, 4)
+    longer.reserve(4 * n)
+    longer.put_u32_be(0, if neg { 999999998 } else { 1 }.to_uint32())
+    longer.push_all(out)
+    BigInt { size: if neg { -n - 1 } else { n + 1 }, limbs: longer }
 }
 
-// `a` less `b`, for `a` not below `b`.
-fn sub_mag(a: List[Int], b: List[Int]) -> List[Int] {
-    let mut out: List[Int] = []
+// `a` less `b`, both without their signs and `a` the larger, negative when
+// `neg`.
+fn sub_abs(a: BigInt, b: BigInt, neg: Bool) -> BigInt {
+    let n = a.size.abs()
+    let k = b.size.abs()
+    let mut out = bytes_of(0, 4 * n)
     let mut borrow = 0
-    for i in 0..<a.len() {
-        let s = a[i] - (if i < b.len() { b[i] } else { 0 }) - borrow
-        if s < 0 {
-            out.push(s + 1000000000)
-            borrow = 1
-        } else {
-            out.push(s)
-            borrow = 0
+    // how many limbs there are up to the last that is not 0
+    let mut size = 0
+    for i in 0..<n {
+        let s = a.limb(i) - (if i < k { b.limb(i) } else { 0 }) - borrow
+        borrow = s.shift_right_unsigned(63)
+        let d = s + borrow * 1000000000
+        if d != 0 {
+            size = i + 1
         }
+        out.put_u32_be(4 * (n - 1 - i), if neg { 999999999 - d } else { d }.to_uint32())
     }
-    out
+    BigInt { size: if neg { -size } else { size }, limbs: if size == n { out } else { out.slice(4 * (n - size), 4 * n) } }
 }
 
-// Schoolbook multiplication. A limb times a limb, plus a limb and a carry,
-// is below 10^18 and fits an Int.
-fn mul_mag(a: List[Int], b: List[Int]) -> List[Int] {
-    let n = b.len()
-    let mut r = zeros(a.len() + n)
-    for i in 0..<a.len() {
-        let x = a[i]
-        if x != 0 {
-            let mut carry = 0
-            for j in 0..<n {
-                let t = x * b[j] + r[i + j] + carry
-                carry = t / 1000000000
-                r[i + j] = t % 1000000000
-            }
-            r[i + n] = carry
-        }
+// The product of numbers that are not 0. When one has up to 480 limbs it is
+// made limb by limb, in C where that is there; larger ones are halved.
+fn product(a: BigInt, b: BigInt) -> BigInt {
+    let n = a.size.abs()
+    let k = b.size.abs()
+    if n < k {
+        return product(b, a)
     }
-    r
+    let neg = a.size < 0 != (b.size < 0)
+    if k <= 480 {
+        let limbs = limen_big_mul(a.limbs, b.limbs, (if a.size < 0 { 1 } else { 0 }) + if b.size < 0 { 2 } else { 0 })
+        if limbs.is_empty() {
+            return make(neg, mul_school(a.mag(), b.mag()))
+        }
+        let size = limbs.len() / 4
+        return BigInt { size: if neg { -size } else { size }, limbs }
+    }
+    if a.size < 0 || b.size < 0 {
+        let p = product(a.abs(), b.abs())
+        return if neg { p.neg() } else { p }
+    }
+    let h = (n + 1) / 2
+    let (a1, a0) = (a.above(h), a.below(h))
+    if k <= h {
+        return a1.mul(b).shifted(h).add(a0.mul(b))
+    }
+    // Karatsuba: three products of halves in place of four
+    let (b1, b0) = (b.above(h), b.below(h))
+    let high = a1.mul(b1)
+    let low = a0.mul(b0)
+    let mid = a1.add(a0).mul(b1.add(b0)).sub(high).sub(low)
+    high.beside(low, 2 * h).add(mid.shifted(h))
 }
 
-// `a` times the limb `x`, one limb longer than `a`.
-fn mul_small(a: List[Int], x: Int) -> List[Int] {
-    let mut out: List[Int] = []
+// The limbs of a number that is not negative from the limb `n` up: the
+// number divided by 10^(9n).
+fn above(self: BigInt, n: Int) -> BigInt {
+    if n >= self.size {
+        return zero()
+    }
+    BigInt { size: self.size - n, limbs: self.limbs.slice(0, 4 * (self.size - n)) }
+}
+
+// The lowest `n` limbs of a number that is not negative: what is left of it
+// after dividing by 10^(9n).
+fn below(self: BigInt, n: Int) -> BigInt {
+    let mut k = n.min(self.size)
+    while k > 0 && self.limb(k - 1) == 0 {
+        k = k - 1
+    }
+    if k == self.size {
+        return self
+    }
+    BigInt { size: k, limbs: self.limbs.slice(4 * (self.size - k), 4 * self.size) }
+}
+
+// The number with `n` limbs of zeros after it: times 10^(9n).
+fn shifted(self: BigInt, n: Int) -> BigInt {
+    self.beside(zero(), n)
+}
+
+// `self` times 10^(9n), plus `low`, which has at most `n` limbs; neither is
+// negative.
+fn beside(self: BigInt, low: BigInt, n: Int) -> BigInt {
+    if self.size == 0 {
+        return low
+    }
+    let mut limbs = bytes([])
+    limbs.reserve(4 * (self.size + n))
+    limbs.push_all(self.limbs)
+    limbs.push_all(bytes_of(0, 4 * (n - low.size)))
+    limbs.push_all(low.limbs)
+    BigInt { size: self.size + n, limbs }
+}
+
+// Schoolbook multiplication, one limb of the product at a time. A limb
+// times a limb is below 10^18, so eight of them and a carry fit an Int, and
+// are divided once.
+fn mul_school(a: List[Int], b: List[Int]) -> List[Int] {
+    let n = a.len()
+    let k = b.len()
+    // turned around, so that both are read upward
+    let c = b.reverse()
+    let mut r: List[Int] = []
     let mut carry = 0
-    for i in 0..<a.len() {
-        let t = a[i] * x + carry
-        carry = t / 1000000000
-        out.push(t % 1000000000)
+    for at in 0..<n + k - 1 {
+        let mut i = (at - k + 1).max(0)
+        let end = (at + 1).min(n)
+        let j = k - 1 - at
+        let mut low = carry
+        carry = 0
+        while i + 8 <= end {
+            low = low + a[i] * c[j + i] + a[i + 1] * c[j + i + 1] + a[i + 2] * c[j + i + 2] + a[i + 3] * c[j + i + 3] + a[i + 4] * c[j + i + 4] + a[i + 5] * c[j + i + 5] + a[i + 6] * c[j + i + 6] + a[i + 7] * c[j + i + 7]
+            carry = carry + low / 1000000000
+            low = low % 1000000000
+            i = i + 8
+        }
+        while i < end {
+            low = low + a[i] * c[j + i]
+            i = i + 1
+        }
+        carry = carry + low / 1000000000
+        r.push(low % 1000000000)
     }
-    out.push(carry)
-    out
+    r.push(carry)
+    r
 }
 
 // `a` divided by the limb `x`: the quotient and the remainder.
@@ -512,17 +614,105 @@ fn div_small(a: List[Int], x: Int) -> (List[Int], Int) {
     (q, r)
 }
 
-// Long division (Knuth's Algorithm D, in base 10^9) of `a` by `b`, which
-// has at least two limbs, no zeros at the top, and is not above `a`: the
+// `a` divided by `b`, neither negative and `b` of at least two limbs: the
 // quotient and the remainder.
-fn div_mag(a: List[Int], b: List[Int]) -> (List[Int], List[Int]) {
-    let n = b.len()
-    let m = a.len() - n
+fn divide(a: BigInt, b: BigInt) -> (BigInt, BigInt) {
+    if b.size < 60 || a.size - b.size < 60 {
+        if let Some(both) = long_division(a, b) {
+            return both
+        }
+    }
     // scale both so that the divisor's top limb is at least half the base,
-    // which keeps each guessed digit within two of the right one
-    let d = 1000000000 / (b[n - 1] + 1)
-    let mut u = mul_small(a, d)
-    let v = mul_small(b, d)
+    // which keeps each guess at a part of the quotient within two of it
+    let scale = from_int(1000000000 / (b.limb(b.size - 1) + 1))
+    let u = a.mul(scale)
+    let v = b.mul(scale)
+    let n = v.size
+    // long division with `n` limbs as one digit
+    let mut at = u.size / n * n
+    let mut q = zero()
+    let mut r = u.above(at)
+    if r >= v {
+        r = r.sub(v)
+        q = one()
+    }
+    while at > 0 {
+        at = at - n
+        let (digit, rest) = div_two(r.beside(u.above(at).below(n), n), v, n)
+        q = q.beside(digit, n)
+        r = rest
+    }
+    (q, make(false, div_small(r.mag(), scale.small()).0))
+}
+
+// `a` divided by `b`, neither negative and `a` not below `b`, a limb of the
+// quotient at a time, in C. `None` where that is not there.
+fn long_division(a: BigInt, b: BigInt) -> Option[(BigInt, BigInt)] {
+    let both = limen_big_div(a.limbs, b.limbs)
+    if both.is_empty() {
+        return None
+    }
+    // the remainder's limbs are the last of them, two for each digit there
+    let size = both.len() / 4
+    let k = (b.size + 1) / 2 * 2
+    let q = BigInt { size: size - k, limbs: both.slice(0, 4 * (size - k)) }
+    let r = BigInt { size: k, limbs: both.slice(4 * (size - k), 4 * size) }
+    Some((q.below(size), r.below(size)))
+}
+
+// `a` divided by `b`, whose `n` limbs start with one of at least half the
+// base, where the quotient has at most `n`. This and `div_three` are
+// Burnikel and Ziegler's "Fast Recursive Division" (1998).
+fn div_two(a: BigInt, b: BigInt, n: Int) -> (BigInt, BigInt) {
+    if a < b {
+        return (zero(), a)
+    }
+    if a.size - n < 40 || n < 40 {
+        if let Some(both) = long_division(a, b) {
+            return both
+        }
+        let (q, r) = div_school(a.mag(), b.mag())
+        return (make(false, q), make(false, r))
+    }
+    if n % 2 == 1 {
+        let (q, r) = div_two(a.shifted(1), b.shifted(1), n + 1)
+        return (q, r.above(1))
+    }
+    let h = n / 2
+    let (high, r) = div_three(a.above(n), a.above(h).below(h), b, h)
+    let (low, rest) = div_three(r, a.below(h), b, h)
+    (high.beside(low, h), rest)
+}
+
+// `a` with the `h` limbs `next` after it, divided by `b`, of twice `h`,
+// where the quotient has at most `h`.
+fn div_three(a: BigInt, next: BigInt, b: BigInt, h: Int) -> (BigInt, BigInt) {
+    let top = b.above(h)
+    // guess from the top half of the divisor
+    let (guess, left) = if a.above(h) < top {
+        div_two(a, top, h)
+    } else {
+        // the largest there is, 10^(9h) - 1
+        (one().shifted(h).sub(one()), a.sub(top.shifted(h)).add(top))
+    }
+    // it is never too small, and at most two too large
+    let mut q = guess
+    let mut r = left.beside(next, h).sub(q.mul(b.below(h)))
+    while r.size < 0 {
+        q = q.sub(one())
+        r = r.add(b)
+    }
+    (q, r)
+}
+
+// Long division (Knuth's Algorithm D, in base 10^9) of `a` by `v`, which
+// has at least two limbs, the top one at least half the base, and is not
+// above `a`: the quotient and the remainder.
+fn div_school(a: List[Int], v: List[Int]) -> (List[Int], List[Int]) {
+    let n = v.len()
+    let m = a.len() - n
+    let mut u = a
+    u.push(0)
     let vt = v[n - 1]
     let vs = v[n - 2]
     let mut q = zeros(m + 1)
@@ -573,5 +763,5 @@ fn div_mag(a: List[Int], b: List[Int]) -> (List[Int], List[Int]) {
         q[j] = qh
         j = j - 1
     }
-    (q, div_small(u.take(n), d).0)
+    (q, u.take(n))
 }
