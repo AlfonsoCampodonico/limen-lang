@@ -46,12 +46,12 @@ pub fn ui_mac() -> Str {
 }
 
 pub fn ui_gtk() -> Str {
-    with_files(embed("../src/runtime/limen_ui_gtk.c")).replace("#include \"limen_ui_reader.h\"\n", embed("../src/runtime/limen_ui_reader.h"))
+    with_files(embed("../src/runtime/limen_ui_gtk.c")).replace("#include \"limen_ui_reader.h\"\n", embed("../src/runtime/limen_ui_reader.h")).replace("#include \"limen_ui_style.h\"\n", embed("../src/runtime/limen_ui_style.h"))
 }
 
 // The parts they share, each in the place of the line that includes it.
 fn with_files(text: Str) -> Str {
-    text.replace("#include \"limen_ui_files.h\"\n", embed("../src/runtime/limen_ui_files.h")).replace("#include \"limen_ui_clip.h\"\n", embed("../src/runtime/limen_ui_clip.h"))
+    text.replace("#include \"limen_ui_files.h\"\n", embed("../src/runtime/limen_ui_files.h")).replace("#include \"limen_ui_clip.h\"\n", embed("../src/runtime/limen_ui_clip.h")).replace("#include \"limen_ui_draw.h\"\n", embed("../src/runtime/limen_ui_draw.h"))
 }
 
 // The allocator of static Linux programs (native.lmn, allocator).

@@ -2,10 +2,12 @@
    UI_SCRIPT holds steps, "MS OP;...", MS from the start of the program, or
    later when the window is behind. KIND is a widget's letter in the backend
    and N counts those of a kind:
+     cdN X Y click in a drawing, in points of its place in the window
      cKINDN press    tKINDN TEXT type    xKINDN TEXT type and Enter at once
      kKINDN tick    oKINDN I choose    wKINDN I pick a row
      m I choose line I of the menus    b I press button I of the toolbar
      s I go to place I of the sidebar
+     l print the style, on Linux
      e Enter in the first field    p a picture, to UI_SHOT-0.png, UI_SHOT-1.png, ...
      q the close button; pN and qN are for the Nth window, 0 the first
    A file dialog is worked by UI_PICK, "PATH;PATH;...", one for each in turn:
@@ -40,6 +42,14 @@ static gboolean act(gpointer data) {
   char *c = data, *text = "";
   Ui *u = NULL;
   if (strcmp(c, "e") == 0) c = "ef0";
+  if (c[0] == 'l') {
+    gboolean dark;
+    char *font;
+    g_object_get(gtk_settings_get_default(), "gtk-application-prefer-dark-theme", &dark, "gtk-font-name", &font, NULL);
+    printf("%s, %s\n", dark ? "dark" : "light", font);
+    fflush(stdout);
+    return G_SOURCE_REMOVE;
+  }
   if (c[0] == 'm') {
     char name[40];
     snprintf(name, sizeof name, "menu.i%d", atoi(c + 1));
@@ -63,7 +73,12 @@ static gboolean act(gpointer data) {
     if (!(u = nth(c[1], c[2] - '0'))) { fprintf(stderr, "ui drive: no widget for %s\n", c); return G_SOURCE_REMOVE; }
   }
   switch (c[0]) {
-    case 'c': g_signal_emit_by_name(u->inner, "clicked"); break;
+    case 'c':
+      if (c[1] == 'd') {
+        const char *y = strchr(text, ' ');
+        g_signal_emit_by_name(g_object_get_data(G_OBJECT(u->inner), "limen-spot"), "pressed", 1, g_ascii_strtod(text, NULL), y ? g_ascii_strtod(y, NULL) : 0.0);
+      } else g_signal_emit_by_name(u->inner, "clicked");
+      break;
     case 'x': case 't': {
       int at = gtk_editable_get_position(GTK_EDITABLE(u->inner));
       gtk_editable_insert_text(GTK_EDITABLE(u->inner), text, -1, &at);
@@ -105,7 +120,7 @@ static gboolean tick(gpointer d) {
   left = end ? end + 1 : op + strlen(op);
   if (end) *end = 0;
   before = ms;
-  waits = op[1] != 'p' && strcmp(op + 1, "q") != 0;
+  waits = op[1] != 'p' && op[1] != 'l' && strcmp(op + 1, "q") != 0;
   acted = g_get_monotonic_time();
   act(op + 1);
   return G_SOURCE_CONTINUE;

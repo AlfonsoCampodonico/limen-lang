@@ -2876,7 +2876,7 @@ fn end_fn(mut self: Mc, name: Str, start: Int) {
 
 pub fn elem_of(t: types.Ty) -> types.Ty {
     match t {
-        TList(e) => e,
+        TList(e) | TSimd(e, _) => e,
         _ => panic("mc: a list type was expected"),
     }
 }
@@ -4112,7 +4112,7 @@ fn op_of(r: ir.Rhs) -> ast.BinOp {
 }
 
 // What the runtime calls a Simd's lanes (`kind` in limen_rt.c).
-fn lane_kind(l: types.Ty) -> Int {
+pub fn lane_kind(l: types.Ty) -> Int {
     match l {
         TFixed(true, 8) => 0,
         TFixed(true, 16) => 1,

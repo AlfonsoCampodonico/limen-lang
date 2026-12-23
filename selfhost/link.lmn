@@ -114,6 +114,8 @@ struct Sym {
     bind: Int,
     kind: Int,
     sect: Int,
+    // whether a library may not be told of it
+    hidden: Bool,
 }
 
 struct Object {
@@ -172,7 +174,7 @@ fn parse(b: Bytes, arm: Bool) -> Result[Object, Str] {
             let e = s.off + i * 24
             let info = b[e + 4]
             let name = if info >> 4 == 0 { "" } else { text_at(b, strs + r32(b, e)) }
-            syms.push(Sym { name, at: r32(b, e), value: r64(b, e + 8), size: r64(b, e + 16), bind: info >> 4, kind: info & 15, sect: r16(b, e + 6) })
+            syms.push(Sym { name, at: r32(b, e), value: r64(b, e + 8), size: r64(b, e + 16), bind: info >> 4, kind: info & 15, sect: r16(b, e + 6), hidden: b[e + 5] & 3 == 1 || b[e + 5] & 3 == 2 })
         }
     }
     let mut fdes = 0
@@ -270,14 +272,19 @@ fn library(name: Str, b: Bytes, arm: Bool) -> Result[Lib, Str] {
     Ok(lib)
 }
 
-// The number of the library's symbol `name`, in the version a program
-// linked now gets, or -1.
-fn find(l: Lib, name: Str) -> Int {
-    let b = l.b
+// The hash by which a library finds a name.
+fn hash_of(name: Str) -> Int {
     let mut h = 5381
     for c in name.bytes() {
         h = (h * 33 + c) & 4294967295
     }
+    h
+}
+
+// The number of the library's symbol `name`, in the version a program
+// linked now gets, or -1; `h` is the name's hash.
+fn find(l: Lib, name: Str, h: Int) -> Int {
+    let b = l.b
     let buckets = r32(b, l.hash)
     let first = r32(b, l.hash + 4)
     let table = l.hash + 16 + r32(b, l.hash + 8) * 8
@@ -1010,8 +1017,9 @@ pub fn link(input: Input, start: Bytes) -> Result[Bytes, Str] {
                 None => {},
             }
             let mut t = if s.bind == 2 { Zero } else { Missing(s.name) }
+            let h = hash_of(s.name)
             for (j, l) in libs.with_index() {
-                let at = find(l, s.name)
+                let at = find(l, s.name, h)
                 if at >= 0 {
                     t = Imp(imports.len())
                     imports.push(import_at(libs, j, at))
@@ -1060,6 +1068,19 @@ pub fn link(input: Input, start: Bytes) -> Result[Bytes, Str] {
             }
         }
     }
+    // what the program has in the place of a library's own: the libraries
+    // find it only if it is in the program's table
+    let mut taken: List[(Str, Int, Int)] = []
+    for (name, (k, i, _)) in defined.entries() {
+        let s = objects[k].syms[i]
+        if !s.hidden && s.sect != abs() && (s.kind == 1 || s.kind == 2) {
+            let h = hash_of(name)
+            if libs.any(|l| find(l, name, h) >= 0) {
+                taken.push((name, k, i))
+            }
+        }
+    }
+    let taken = taken.sort_by(|t| t.0)
 
     // the dynamic linker's tables
     let mut names = Names { b: bytes([0]), at: map() }
@@ -1101,10 +1122,14 @@ pub fn link(input: Input, start: Bytes) -> Result[Bytes, Str] {
         })
         let _ = name_in(mut names, m.name)
     }
+    for (name, _, _) in taken {
+        a16(mut versym, 1)
+        let _ = name_in(mut names, name)
+    }
     for j in used {
         let _ = name_in(mut names, libs[j].name)
     }
-    let n = imports.len()
+    let n = imports.len() + taken.len()
     let mut hash = bytes([])
     let buckets = (n / 2).max(1)
     let mut heads: List[Int] = []
@@ -1112,8 +1137,8 @@ pub fn link(input: Input, start: Bytes) -> Result[Bytes, Str] {
         heads.push(0)
     }
     let mut chain: List[Int] = [0]
-    for (i, m) in imports.with_index() {
-        let h = old_hash(m.name) % buckets
+    for (i, name) in (imports.map(|m| m.name) + taken.map(|t| t.0)).with_index() {
+        let h = old_hash(name) % buckets
         chain.push(heads[h])
         heads[h] = i + 1
     }
@@ -1283,6 +1308,15 @@ pub fn link(input: Input, start: Bytes) -> Result[Bytes, Str] {
             },
             None => zeros(mut out, out.len() + 18),
         }
+    }
+    for (name, k, i) in taken {
+        let s = objects[k].syms[i]
+        a32(mut out, name_in(mut names, name))
+        out.push(16 | s.kind)
+        out.push(0)
+        a16(mut out, 1)
+        a64(mut out, address(l, Def(k, i)))
+        a64(mut out, s.size)
     }
     out.push_all(names.b)
     zeros(mut out, versym_at)

@@ -98,6 +98,71 @@ pub enum Node[M] {
     // places to go in a bar at the window's side, the one it is at, the
     // message for another, and what the window shows: around the whole view only
     Sidebar(List[Place], Int, fn(Int) -> M, Node[M]),
+    // a drawing, no larger than it is unless it grows, and what it shows in
+    // words, for a screen reader
+    Drawing(Sketch, Str),
+    // the same, and the message for a click in it, by where it was
+    Clickable(Sketch, Str, fn(Float, Float) -> M),
+    ..
+}
+
+// A drawing: how wide and tall it is, and what is in it, the later over the
+// earlier. Places are in points from its top left corner, and scale with it.
+pub struct Sketch {
+    pub width: Float,
+    pub height: Float,
+    pub shapes: List[Shape],
+    ..
+}
+
+pub fn sketch(width: Float, height: Float, shapes: List[Shape]) -> Sketch {
+    Sketch { width: width, height: height, shapes: shapes }
+}
+
+pub enum Shape {
+    // a line through these points, so wide
+    Stroke(List[(Float, Float)], Float, Ink),
+    // what such a line has inside
+    Fill(List[(Float, Float)], Ink),
+    // a filled box: its left, top, width and height
+    Box(Float, Float, Float, Float, Ink),
+    // a filled circle: its middle and radius
+    Disc(Float, Float, Float, Ink),
+    // a circle's line: its middle, radius and width
+    Ring(Float, Float, Float, Float, Ink),
+    // a line of text, so tall, at this place: beside it, around it or before
+    // it, and as high as its middle
+    Words(Float, Float, Str, Float, Side, Ink),
+    ..
+}
+
+// Where words are from their place.
+pub enum Side {
+    Beside,
+    Around,
+    Before,
+    ..
+}
+
+// A colour. The named ones are the platform's own, which follow its light and
+// dark style.
+pub enum Ink {
+    // the text's, and a fainter one, for what matters less
+    Plain,
+    Faint,
+    // that of what is chosen
+    Accent,
+    Red,
+    Orange,
+    Yellow,
+    Green,
+    Blue,
+    Purple,
+    Grey,
+    // red, green and blue, 0 to 255 each
+    Rgb(Int, Int, Int),
+    // another, seen through: 0.0 is not there and 1.0 is all of it
+    Sheer(Ink, Float),
     ..
 }
 
@@ -112,12 +177,21 @@ pub enum Tool[M] {
     ..
 }
 
-// A line of a sidebar: a small text such as a count stands at its end, or
-// nothing where it is "".
-pub struct Place {
-    pub icon: Icon,
-    pub title: Str,
-    pub count: Str,
+// A line of a sidebar.
+pub enum Place {
+    // its icon and title
+    Place(Icon, Str),
+    // the same, and a small text at its end, such as a count
+    Counted(Icon, Str, Str),
+    ..
+}
+
+// Its icon, title and count, "" for none.
+fn line(p: Place) -> (Icon, Str, Str) {
+    match p {
+        Place(i, title) => (i, title, ""),
+        Counted(i, title, count) => (i, title, count),
+    }
 }
 
 // The small pictures there are: each platform's own, in the colour of the
@@ -203,21 +277,28 @@ fn drawn(i: Icon) -> Str {
     "{mac} {gtk}-symbolic"
 }
 
-// A window beside the first. It is there while the view has it: `key` says
-// which one it is from one view to the next, and `close` is the message for
-// its close button, which the program answers by leaving it out, or not.
-pub struct Window[M] {
-    pub key: Str,
-    pub title: Str,
-    pub close: M,
-    // its menus too, with a `Menus` around it
-    pub content: Node[M],
+// A window beside the first, there while the view has it.
+pub enum Window[M] {
+    // a key, which says which one it is from one view to the next; its title;
+    // the message for its close button, which the program answers by leaving
+    // it out, or not; and what it shows, its menus too, with a `Menus` around
+    Window(Str, Str, M, Node[M]),
+    ..
 }
 
-// A menu: its title and what is in it.
-pub struct Menu[M] {
-    pub title: Str,
-    pub entries: List[Entry[M]],
+// The same, with names.
+struct Aside[M] {
+    key: Str,
+    title: Str,
+    close: M,
+    content: Node[M],
+}
+
+// A menu.
+pub enum Menu[M] {
+    // its title and what is in it
+    Menu(Str, List[Entry[M]]),
+    ..
 }
 
 // A line of a menu.
@@ -276,6 +357,58 @@ fn face[M](n: Node[M]) -> Face {
         Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) => face(x),
         Image(data, s) => { plain("i") with text: s, data: data },
         IconButton(i, s, _) => { plain("a") with text: s, hint: drawn(i) },
+        Drawing(d, s) => { plain("d") with text: s, data: traced(d) },
+        Clickable(d, s, _) => { plain("d") with text: s, data: traced(d), value: 1 },
+    }
+}
+
+// A drawing as the backends know it (limen_ui_draw.h).
+fn traced(d: Sketch) -> Bytes {
+    let mut out = [number(d.width), number(d.height)]
+    for s in d.shapes {
+        out.push(match s {
+            Stroke(at, w, ink) => "s " + number(w) + coloured(ink, 1.0) + points(at),
+            Fill(at, ink) => "f " + coloured(ink, 1.0) + points(at),
+            Box(x, y, w, h, ink) => "b " + number(x) + number(y) + number(w) + number(h) + coloured(ink, 1.0),
+            Disc(x, y, r, ink) => "d " + number(x) + number(y) + number(r) + coloured(ink, 1.0),
+            Ring(x, y, r, w, ink) => "o " + number(x) + number(y) + number(r) + number(w) + coloured(ink, 1.0),
+            Words(x, y, text, size, side, ink) => {
+                let on = match side {
+                    Beside => "0 ",
+                    Around => "1 ",
+                    Before => "2 ",
+                }
+                "w " + number(x) + number(y) + number(size) + on + coloured(ink, 1.0) + "{text.len()} {text} "
+            },
+        })
+    }
+    out.join("").to_bytes()
+}
+
+fn points(at: List[(Float, Float)]) -> Str {
+    "{at.len()} " + at.map(|p| number(p.0) + number(p.1)).join("")
+}
+
+// Nothing is drawn at a place that is no number, or out of all reach.
+fn number(x: Float) -> Str {
+    if x > -1000000.0 && x < 1000000.0 { "{x} " } else { "0 " }
+}
+
+fn coloured(ink: Ink, much: Float) -> Str {
+    let own = |n: Int| "{n} " + number(much)
+    match ink {
+        Plain => own(-1),
+        Faint => own(-2),
+        Accent => own(-3),
+        Red => own(-4),
+        Orange => own(-5),
+        Yellow => own(-6),
+        Green => own(-7),
+        Blue => own(-8),
+        Purple => own(-9),
+        Grey => own(-10),
+        Rgb(r, g, b) => own(r.max(0).min(255) * 65536 + g.max(0).min(255) * 256 + b.max(0).min(255)),
+        Sheer(i, x) => coloured(i, much * x),
     }
 }
 
@@ -494,13 +627,14 @@ struct Pane[M] {
 }
 
 // The first window's content, and the other windows, one for each key.
-fn windows[M](n: Node[M]) -> (Node[M], List[Window[M]]) {
+fn windows[M](n: Node[M]) -> (Node[M], List[Aside[M]]) {
     match n {
         Windows(x, ws) => {
-            let mut one: List[Window[M]] = []
+            let mut one: List[Aside[M]] = []
             for w in ws {
-                if !one.any(|x| x.key == w.key) {
-                    one.push(w)
+                let Window(key, title, close, content) = w
+                if !one.any(|x| x.key == key) {
+                    one.push(Aside { key: key, title: title, close: close, content: content })
                 }
             }
             (x, one)
@@ -569,7 +703,7 @@ fn content[M](panes: List[Pane[M]], id: Int, n: Node[M]) -> Option[Node[M]] {
     if id == 0 { Some(windows(n).0) } else { window(panes, id, n).map(|w| w.content) }
 }
 
-fn window[M](panes: List[Pane[M]], id: Int, n: Node[M]) -> Option[Window[M]] {
+fn window[M](panes: List[Pane[M]], id: Int, n: Node[M]) -> Option[Aside[M]] {
     let p = panes.filter(|p| p.id == id).get(0)?
     windows(n).1.filter(|w| w.key == p.key).get(0)
 }
@@ -584,6 +718,11 @@ fn said[M](panes: List[Pane[M]], id: Int, seq: Int, value: Int, text: Str, mut o
     match n {
         Button(_, m) | DefaultButton(_, m) | IconButton(_, _, m) => {
             return Some(m)
+        },
+        // where, in thousandths
+        Clickable(_, _, f) => {
+            let at = text.split(" ").map(|s| (s.parse_int() ?? 0).to_float() / 1000.0)
+            return Some(f(at.get(0) ?? 0.0, at.get(1) ?? 0.0))
         },
         _ => {},
     }
@@ -609,8 +748,9 @@ struct Choosable[M] {
 }
 
 fn listed[M](m: Menu[M]) -> List[Choosable[M]] {
-    let mut out = [Choosable { fields: ["<", m.title, "", "u"], msg: None }]
-    for e in m.entries {
+    let Menu(title, entries) = m
+    let mut out = [Choosable { fields: ["<", title, "", "u"], msg: None }]
+    for e in entries {
         out = out + entry(e, true)
     }
     out.push(Choosable { fields: [">", "", "", ""], msg: None })
@@ -663,7 +803,10 @@ fn used[M](n: Node[M], i: Int, text: Str) -> Option[M] {
 // and count.
 fn places[M](n: Node[M]) -> List[Str] {
     match n {
-        Sidebar(ps, at, _, _) => ["{at}"] + ps.flat_map(|p| [drawn(p.icon), p.title, p.count]),
+        Sidebar(ps, at, _, _) => ["{at}"] + ps.flat_map(|p| {
+            let (icon, title, count) = line(p)
+            [drawn(icon), title, count]
+        }),
         Menus(_, x) | Toolbar(_, x) => places(x),
         _ => [],
     }
@@ -672,7 +815,7 @@ fn places[M](n: Node[M]) -> List[Str] {
 // The message for going to place `i`, if it is still the one titled `title`.
 fn gone[M](n: Node[M], i: Int, title: Str) -> Option[M] {
     match n {
-        Sidebar(ps, _, f, _) => if ps.get(i).map(|p| p.title) == Some(title) { Some(f(i)) } else { None },
+        Sidebar(ps, _, f, _) => if ps.get(i).map(|p| line(p).1) == Some(title) { Some(f(i)) } else { None },
         Menus(_, x) | Toolbar(_, x) => gone(x, i, title),
         _ => None,
     }
@@ -985,6 +1128,15 @@ pub fn click[S, M](mut self: Trial[S, M], text: Str) -> Bool {
     }).get(0))
 }
 
+// Click in the drawing that `text` says the words for, so far from its left
+// and its top; false when there is none that hears it.
+pub fn click_at[S, M](mut self: Trial[S, M], text: Str, x: Float, y: Float) -> Bool {
+    self.act(|n| match n {
+        Clickable(_, s, f) if s == text => Some(f(x, y)),
+        _ => None,
+    })
+}
+
 // Do what `pick` finds around the first window that has it.
 fn first[S, M](mut self: Trial[S, M], pick: fn(Node[M]) -> Option[M]) -> Bool {
     let v = self.view
@@ -1053,7 +1205,7 @@ pub fn choose[S, M](mut self: Trial[S, M], text: Str) -> Bool {
 
 fn titles[M](n: Node[M]) -> List[Str] {
     match n {
-        Sidebar(ps, _, _, _) => ps.map(|p| p.title),
+        Sidebar(ps, _, _, _) => ps.map(|p| line(p).1),
         Menus(_, x) | Toolbar(_, x) => titles(x),
         _ => [],
     }
