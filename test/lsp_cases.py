@@ -273,6 +273,44 @@ r = st.result("textDocument/documentSymbol", {"textDocument": {"uri": bits_uri}}
 ok("lsp-bits-symbols", [x["name"] for x in r] == ["Flags", "main"], r)
 bits_toks = tokens(bits_uri, bits_doc)
 sem_cases("lsp-semantic-bits", bits_toks, [("Flags", "Flags:struct.declaration"), ("syn", "syn:property.declaration"), ("syn", "syn:property", 3)])
+
+# ---------- devices ----------
+dev_uri = "file:///tmp/lsp-devices.lmn"
+dev_doc = """// Sends bytes.
+device Uart {
+    // the next byte
+    data: UInt32 at 0x00,
+    state: read UInt32 at 0x04,
+}
+
+chip Demo {
+    uart0: Uart at 0x4007_0000,
+}
+
+fn put(u: Uart, b: UInt32) {
+    while u.state.read() == 1 {}
+    u.data.write(b)
+}
+
+fn main(root: Root) {
+    if platform.os == Bare {
+        put(root.chip.uart0, 65)
+    }
+}
+
+test "puts" (u: virtual Uart) {
+    put(u, 1)
+}
+"""
+ok("lsp-devices-clean", codes(st.open(dev_uri, dev_doc), dev_uri) == [[]], "no diagnostics")
+h = hover("u.data", 3, u=dev_uri, text=dev_doc)
+ok("lsp-hover-register", "mmio.Reg[UInt32]" in h or "data: UInt32 at 0x00" in h, h)
+r = st.result("textDocument/rename", dict(tdp(dev_uri, dev_doc, "data: UInt32", 0), newName="byte"))
+ok("lsp-rename-register", len((r or {}).get("changes", {}).get(dev_uri, [])) == 2, r)
+r = st.result("textDocument/documentSymbol", {"textDocument": {"uri": dev_uri}})
+ok("lsp-devices-symbols", [x["name"] for x in r] == ["Uart", "Demo", "put", "main", "test \"puts\""], r)
+r = st.result("textDocument/completion", tdp(dev_uri, dev_doc, "u.data.write", 7))
+ok("lsp-complete-register", {"read", "write", "update"} <= {x["label"] for x in (r if isinstance(r, list) else (r or {}).get("items", []))}, r)
 r = st.result("textDocument/completion", tdp(bits_uri, bits_doc, "f.contains", 2))
 c = [i["label"] for i in (r["items"] if isinstance(r, dict) else (r or []))]
 ok("lsp-complete-bits", all(x in c for x in ["syn", "ack", "to_bits", "contains"]) and not any("$" in x for x in c), c)

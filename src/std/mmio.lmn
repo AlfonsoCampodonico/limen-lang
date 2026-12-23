@@ -1,0 +1,222 @@
+// The registers of a microcontroller's devices.
+//
+// A program declares what its hardware has, and the types here are what the
+// fields of a `device` become: `data: UInt32` is a `Reg[UInt32]`, `state:
+// read UartState` a `ReadReg[UartState]` and `clear: write UInt32` a
+// `WriteReg[UInt32]`.
+//
+//     bits UartState: UInt32 {
+//         full: Bool at 5,
+//     }
+//
+//     device Uart {
+//         data: UInt32 at 0x00,
+//         state: read UartState at 0x18,
+//     }
+//
+//     chip Rp2350 {
+//         uart0: Uart at 0x4007_0000,
+//     }
+//
+//     fn send(u: Uart, b: UInt8) {
+//         while u.state.read().full {}
+//         u.data.write(b.to_uint32())
+//     }
+//
+// A device is a capability: only code that is handed `root.chip.uart0`, or
+// all of `root.chip`, can touch it. A test takes one of its own, in memory:
+//
+//     test "sends a byte" (u: virtual Uart) {
+//         send(u, 65)
+//         assert_eq(u.data.writes(), [65])
+//     }
+
+foreign "limen" {
+    fn limen_mmio_load(at: UInt32, width: Int) -> UInt32
+    fn limen_mmio_store(at: UInt32, width: Int, v: UInt32)
+    fn limen_mmio_buffer(mut b: Bytes) -> UInt32
+    fn limen_mmio_bytes(b: Bytes) -> UInt32
+    fn limen_mmio_done(b: Bytes)
+    fn limen_mmio_feed(at: UInt32, v: UInt32)
+    fn limen_mmio_writes(at: UInt32) -> Bytes
+}
+
+// A register that is read and written. `T` is a `UInt8`, `UInt16` or
+// `UInt32`, or a `bits` type of one.
+pub struct Reg[T] {
+    at: Mmio,
+}
+
+// A register that is only read.
+pub struct ReadReg[T] {
+    at: Mmio,
+}
+
+// A register that is only written.
+pub struct WriteReg[T] {
+    at: Mmio,
+}
+
+// What the register holds now. Each call reads the hardware once.
+pub fn read[T](self: Reg[T]) -> T {
+    let at: UInt32 = mmio_at(self)
+    let width: Int = mmio_width(self)
+    let v: T = mmio_value(limen_mmio_load(at, width))
+    v
+}
+
+pub fn read[T](self: ReadReg[T]) -> T {
+    let at: UInt32 = mmio_at(self)
+    let width: Int = mmio_width(self)
+    let v: T = mmio_value(limen_mmio_load(at, width))
+    v
+}
+
+// Writes the whole register, once.
+pub fn write[T](self: Reg[T], v: T) {
+    let at: UInt32 = mmio_at(self)
+    let width: Int = mmio_width(self)
+    let n: UInt32 = mmio_word(v)
+    limen_mmio_store(at, width, n)
+}
+
+pub fn write[T](self: WriteReg[T], v: T) {
+    let at: UInt32 = mmio_at(self)
+    let width: Int = mmio_width(self)
+    let n: UInt32 = mmio_word(v)
+    limen_mmio_store(at, width, n)
+}
+
+// Reads the register, and writes what `f` makes of it: `u.control.update(|c|
+// { c with enable: true })`. Another task or the hardware may change the
+// register in between.
+pub fn update[T](self: Reg[T], f: fn(T) -> T) {
+    self.write(f(self.read()))
+}
+
+// In a test, on a virtual device: what the next reads of the register give,
+// one value each. The last one stays.
+pub fn feed[T](self: Reg[T], values: List[T]) {
+    let at: UInt32 = mmio_at(self)
+    for v in values {
+        let n: UInt32 = mmio_word(v)
+        limen_mmio_feed(at, n)
+    }
+}
+
+pub fn feed[T](self: ReadReg[T], values: List[T]) {
+    let at: UInt32 = mmio_at(self)
+    for v in values {
+        let n: UInt32 = mmio_word(v)
+        limen_mmio_feed(at, n)
+    }
+}
+
+// In a test, on a virtual device: every value written to the register, the
+// first one first.
+pub fn writes[T](self: Reg[T]) -> List[T] {
+    let at: UInt32 = mmio_at(self)
+    let b = limen_mmio_writes(at)
+    let mut out: List[T] = []
+    for i in 0..<b.len() / 4 {
+        let v: T = mmio_value(b.u32_le(i * 4))
+        out.push(v)
+    }
+    out
+}
+
+pub fn writes[T](self: WriteReg[T]) -> List[T] {
+    let at: UInt32 = mmio_at(self)
+    let b = limen_mmio_writes(at)
+    let mut out: List[T] = []
+    for i in 0..<b.len() / 4 {
+        let v: T = mmio_value(b.u32_le(i * 4))
+        out.push(v)
+    }
+    out
+}
+
+// ---------- addresses, and hardware that reaches memory ----------
+
+// An address the hardware is given: a register's, or that of bytes a
+// transfer reads or writes. It says nothing a program can use itself, as
+// there is no way to read or write what is there.
+pub struct Addr {
+    n: UInt32,
+}
+
+// A register that holds an address, declared as an `Addr`: `write_addr: Addr
+// at 0x04`. The hardware writes wherever such a register says, so a wrong
+// address there changes any memory, and writing to one takes a `Foreign`
+// that allows `mmio`, as calling C takes one.
+pub struct AddrReg {
+    at: Mmio,
+}
+
+pub fn write(self: AddrReg, v: Addr, foreign: Foreign) {
+    if !foreign.allows("mmio") {
+        panic("this Foreign does not allow `mmio`, which writing an address to a register needs")
+    }
+    let at: UInt32 = mmio_at(self)
+    limen_mmio_store(at, 4, v.n)
+}
+
+// The address the register holds now, as a number.
+pub fn read(self: AddrReg) -> UInt32 {
+    let at: UInt32 = mmio_at(self)
+    limen_mmio_load(at, 4)
+}
+
+// Where the register is, for hardware that reads or writes it itself, as a
+// DMA channel does.
+pub fn addr[T](self: Reg[T]) -> Addr {
+    let n: UInt32 = mmio_at(self)
+    Addr { n }
+}
+
+pub fn addr[T](self: ReadReg[T]) -> Addr {
+    let n: UInt32 = mmio_at(self)
+    Addr { n }
+}
+
+pub fn addr[T](self: WriteReg[T]) -> Addr {
+    let n: UInt32 = mmio_at(self)
+    Addr { n }
+}
+
+// The address `n` bytes further.
+pub fn offset(self: Addr, n: Int) -> Addr {
+    Addr { n: (self.n.to_int() + n).to_uint32() }
+}
+
+// Has the hardware write into `buf`, and gives it back: `run` is told where
+// the bytes are and how many there are, starts the transfer, and returns
+// once it is over.
+//
+//     fn receive(ch: Channel, from: Uart, buf: Bytes, foreign: Foreign) -> Bytes {
+//         mmio.fill(buf, |at, n| {
+//             defer ch.control.write(stopped)
+//             ch.read_addr.write(from.data.addr(), foreign)
+//             ch.write_addr.write(at, foreign)
+//             ch.count.write(n.to_uint32())
+//             ch.control.write(started)
+//             while ch.control.read().busy {}
+//         })
+//     }
+//
+// Nothing else sees the bytes meanwhile: another value that has them keeps
+// a copy of its own. `run` must not return, panic or be cancelled while the
+// hardware may still write, so it stops the transfer in a `defer`.
+pub fn fill(buf: Bytes, run: fn(Addr, Int)) -> Bytes {
+    let mut own = buf
+    let n = limen_mmio_buffer(mut own)
+    run(Addr { n }, own.len())
+    limen_mmio_done(own)
+    own
+}
+
+// Has the hardware read `buf`, as `fill` has it write.
+pub fn drain(buf: Bytes, run: fn(Addr, Int)) {
+    run(Addr { n: limen_mmio_bytes(buf) }, buf.len())
+    limen_mmio_done(buf)
+}

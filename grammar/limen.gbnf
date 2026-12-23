@@ -26,7 +26,7 @@ isep    ::= ws "," ws | sp "\n" ws
 stsep   ::= sp (";" | "\n") ws
 
 # ---------- items ----------
-top      ::= use | plat (dep asep)? ("pub" sp1)? (fn | struct | enum | interface | alias | bits) | ("pub" sp1)? unit | plat (der asep (dep asep)? | dep asep der asep) ("pub" sp1)? (struct | enum | bits) | plat (conv asep (dep asep)? | dep asep conv asep) ("pub" sp1)? convfn | plat (xport asep (dep asep)? | dep asep xport asep) ("pub" sp1)? convfn | plat (const asep (dep asep)? | dep asep const asep) ("pub" sp1)? constfn | plat (const asep xport asep | xport asep const asep) (dep asep)? ("pub" sp1)? constfn | plat (test | fuzz | bench | foreign)
+top      ::= use | plat (dep asep)? ("pub" sp1)? (fn | struct | enum | interface | alias | bits | device) | ("pub" sp1)? unit | plat (der asep (dep asep)? | dep asep der asep) ("pub" sp1)? (struct | enum | bits) | plat (conv asep (dep asep)? | dep asep conv asep) ("pub" sp1)? convfn | plat (xport asep (dep asep)? | dep asep xport asep) ("pub" sp1)? convfn | plat (const asep (dep asep)? | dep asep const asep) ("pub" sp1)? constfn | plat (const asep xport asep | xport asep const asep) (dep asep)? ("pub" sp1)? constfn | plat (test | fuzz | bench | foreign)
 use      ::= "use" sp1 ident ("/" ident)* (sp1 "as" sp1 ident)?
 # another name for a type: `type Pair[T] = (T, T)`
 alias    ::= "type" sp1 ident sp generics? sp "=" sp type (sp "where" sp1 refine)?
@@ -38,6 +38,10 @@ rbound   ::= ("-" sp)? int
 bits     ::= "bits" sp1 ident sp ":" sp type sp "{" ws (bfield (isep bfield)* (ws ",")?)? ws "}"
 bfield   ::= dep sp1 bnamed | bnamed ad?
 bnamed   ::= ident sp ":" sp type sp1 "at" sp1 int (sp "..=" sp int)?
+# registers at an address, and where a chip has them: `device Uart { data: UInt32 at 0x00, state: read State at 0x18 }`, `chip Rp { uart0: Uart at 0x4007_0000 }`
+device   ::= ("device" | "chip") sp1 ident sp "{" ws (dfield (isep dfield)* (ws ",")?)? ws "}"
+dfield   ::= dep sp1 dnamed | dnamed ad?
+dnamed   ::= ident sp ":" sp (("read" | "write") sp1)? type sp1 "at" sp1 int (sp1 "step" sp1 int)?
 interface ::= "interface" sp1 ident sp generics? sp "{" ws (imethod (isep imethod)* (ws ",")?)? ws "}"
 # a method with a body is a default: an implementation without the method gets it
 imethod  ::= "fn" sp1 ident sp "(" ws ("mut" sp1)? "self" (isep mparam)* (ws ",")? ws ")" (sp "->" sp type)? contract* (sp block | sp "\n" ws block)?
@@ -50,8 +54,8 @@ forall   ::= "for" sp1 "all" sp "(" ws param (isep param)* (ws ",")? ws ")" sp
 fuzz     ::= "fuzz" sp1 plainstr sp tparams? forall ("from" sp "[" ws (args ws)? "]" sp)? block
 bench    ::= "bench" sp1 plainstr sp tparams? block
 tparams  ::= "(" ws (tparam (isep tparam)* (ws ",")?)? ws ")" sp
-# `clock: virtual Clock`: a clock on virtual time; `fs: virtual Fs`, `net: virtual Net`: files, a network in memory
-tparam   ::= param | ident sp ":" sp "virtual" sp1 ("Clock" | "Fs" | "Net" | "Listen")
+# `clock: virtual Clock`: a clock on virtual time; `u: virtual Uart`: a device in memory; `fs: virtual Fs`, `net: virtual Net`: files, a network in memory
+tparam   ::= param | ident sp ":" sp "virtual" sp1 type
 fn       ::= "fn" sp1 ident sp bgenerics? sp "(" ws (dparam (isep dparam)* (ws ",")?)? ws ")" (sp "->" sp type)? contract* (sp block | sp "\n" ws block)
 # `requires c` and `ensures c`, on the signature's line or one a line after it
 contract ::= (sp1 | sp "\n" ws) ("requires" | "ensures") sp1 expr

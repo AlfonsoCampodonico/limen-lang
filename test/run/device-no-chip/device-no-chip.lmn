@@ -1,0 +1,5 @@
+device U {
+    a: UInt32 at 0,
+}
+
+fn main(root: Root) { root.chip.u.a.write(1) }

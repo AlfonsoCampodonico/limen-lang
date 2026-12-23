@@ -1,0 +1,10 @@
+use uartlib
+
+test "a driver from a package" (u: virtual uartlib.Uart) {
+    uartlib.put(u, 65)
+    assert_eq(u.data.writes(), [65])
+}
+
+fn main(root: Root) {
+    root.stdout.print("ok")
+}

@@ -353,6 +353,7 @@ fn checking(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: L
         cx.owners[v] = enums
     }
     no_self_containing(cx, mut st, all)
+    check_devices(cx, mut st, all)
     let grows = check_growing(cx, mut st, all)
     authority(cx, mut st, all)
     derives(cx, mut st, all, items, grows)
@@ -1680,6 +1681,7 @@ fn no_self_containing(cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
             IStruct(s) if registered_struct(cx, s) => {
                 let start = TNamed(s.name, s.generics.map(|g| TParam(g)))
                 match reaches(cx, st, s.name, [], start, []).0 {
+                    Some(path) if s.device.is_some() => st.report(diag.error("E0114", s.span, "device `{env.short(s.name)}` contains itself through `{path.join(".")}`")),
                     Some(path) => {
                         let d = diag.error("E0114", s.span, "struct `{s.name}` contains itself through `{path.join(".")}`, so it would be infinitely large").note("hold the inner value in an `Option`, an enum or a `List`, as in `next: Option[{s.name}]`; those store it indirectly")
                         st.report(d)
@@ -1690,6 +1692,177 @@ fn no_self_containing(cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
             _ => {},
         }
     }
+}
+
+// ---------- devices ----------
+
+// Something at an address in a device: the field it is of, where it starts
+// and how many bytes it has, and what a program may do with it.
+struct Placed {
+    field: ast.Field,
+    at: Int,
+    size: Int,
+    access: ast.Access,
+}
+
+// E0170: a device's registers are ones the hardware can have (8, 16 or 32
+// bits, each at a multiple of its size) and share no byte, except that
+// what is read somewhere may differ from what is written there; and a
+// chip's fields are devices.
+fn check_devices(cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
+    for i in items {
+        match i {
+            IStruct(s) if s.device.is_some() && registered_struct(cx, s) => match s.device {
+                Some(d) => check_device(cx, mut st, s, d),
+                None => {},
+            },
+            _ => {},
+        }
+    }
+}
+
+fn check_device(cx: env.Cx, mut st: env.State, s: ast.StructDecl, d: ast.Device) {
+    let mut placed: List[Placed] = []
+    for (f, r) in s.fields.zip(d.regs) {
+        let (el, count) = match cx.sfields[s.name].find(|x| x.0 == f.name).map(|x| st.subst.repr(x.1)) {
+            Some(TArray(el, TLen(n))) => (st.subst.repr(el), Some(n)),
+            Some(t) => (t, None),
+            None => (TErr, None),
+        }
+        let (size, align) = match check_register(cx, mut st, d, f, r, el) {
+            Some(x) => x,
+            None => {
+                continue
+            },
+        }
+        match (r.step, count) {
+            (Some((_, sp)), None) => {
+                st.report(diag.error("E0170", sp, "`{f.name}` is not an array, so it has no `step`").note("`step` is how far apart the elements of an array are, as in `Array[UInt32, 4] at 0x20 step 0x08`"))
+                continue
+            },
+            (None, Some(_)) if inner_device(cx, el).is_some() => {
+                st.report(diag.error("E0170", f.span, "`{f.name}` must say how far apart its devices are").note("as in `at {hex(r.at)} step {hex((size + align - 1) / align * align)}`"))
+                continue
+            },
+            _ => {},
+        }
+        let step = r.step.map(|x| x.0) ?? size
+        if step < size {
+            let sp = r.step.map(|x| x.1) ?? f.span
+            st.report(diag.error("E0170", sp, "the elements of `{f.name}` overlap: each has {size} byte{env.plural(size)}, and the next one starts after {step}"))
+            continue
+        }
+        let end = r.at + step * ((count ?? 1) - 1).max(0) + size
+        if end > 1 << 32 {
+            st.report(diag.error("E0170", r.at_span, "`{f.name}` is past the end of a chip's addresses, which have 32 bits"))
+            continue
+        }
+        if r.at % align != 0 || step % align != 0 {
+            let sp = if r.at % align != 0 { r.at_span } else { r.step.map(|x| x.1) ?? r.at_span }
+            st.report(diag.error("E0170", sp, "`{f.name}` is not at a multiple of {align} bytes, where a register of {align * 8} bits has to be"))
+            continue
+        }
+        // an array of many is checked by its first elements
+        for k in 0..<(count ?? 1).min(1024) {
+            placed.push(Placed { field: f, at: r.at + k * step, size, access: r.access })
+        }
+    }
+    let placed = placed.sort_by(|p| p.at)
+    let mut said: List[Str] = []
+    for k in 1..<placed.len().max(1) {
+        let (a, b) = (placed[k - 1], placed[k])
+        let apart = a.at == b.at && ((a.access == ReadOnly && b.access == WriteOnly) || (a.access == WriteOnly && b.access == ReadOnly))
+        if a.at + a.size > b.at && !apart && !said.contains(b.field.name) {
+            said.push(b.field.name)
+            let d = diag.error("E0170", b.field.span, "`{a.field.name}` and `{b.field.name}` are both at {hex(b.at)}")
+            st.report(if a.at == b.at { d.note("two registers can be in one place when one is `read` and the other `write`") } else { d.note("`{a.field.name}` starts at {hex(a.at)} and has {a.size} bytes") })
+        }
+    }
+}
+
+fn hex(n: Int) -> Str {
+    "0x{n:02x}"
+}
+
+fn inner_device(cx: env.Cx, t: types.Ty) -> Option[(Str, ast.Device)] {
+    match t {
+        TNamed(n, _) => env.device_of(cx, n).map(|d| (n, d)),
+        _ => None,
+    }
+}
+
+// How many bytes the field `f` of a device has, or one element of it, of
+// type `t`, and at a multiple of how many it must be; None when it cannot
+// be there, which is reported.
+fn check_register(cx: env.Cx, mut st: env.State, d: ast.Device, f: ast.Field, r: ast.Register, t: types.Ty) -> Option[(Int, Int)] {
+    if t == TErr {
+        return None
+    }
+    match inner_device(cx, t) {
+        Some((n, inner)) => {
+            if inner.chip {
+                st.report(diag.error("E0170", f.ty.span, "`{env.short(n)}` is a chip, which is not part of anything"))
+                return None
+            }
+            if r.access != ReadWrite {
+                st.report(diag.error("E0170", f.span, "`{f.name}` is a device, whose registers say themselves whether they are read or written"))
+                return None
+            }
+            let size = device_bytes(cx, st, n, 0)
+            // one that holds itself is E0114
+            return if size > 0 { Some((size, 4)) } else { None }
+        },
+        None => {},
+    }
+    if d.chip {
+        st.report(diag.error("E0170", f.ty.span, "`{f.name}` is not a device").note("a chip says where its devices are; put a register in a `device`"))
+        return None
+    }
+    let held = match t {
+        TNamed(_, [x]) => st.subst.repr(x),
+        // an address
+        _ => TFixed(false, 32),
+    }
+    match register_width(cx, st, held) {
+        Some(w) => Some((w / 8, w / 8)),
+        None => {
+            if held != TErr {
+                st.report(diag.error("E0170", f.ty.span, "a register cannot hold a `{st.show(held)}`").note("it holds a `UInt8`, `UInt16` or `UInt32`, or a `bits` type of one, or it is a device of its own"))
+            }
+            None
+        },
+    }
+}
+
+fn register_width(cx: env.Cx, st: env.State, t: types.Ty) -> Option[Int] {
+    match t {
+        TFixed(false, w) if w <= 32 => Some(w),
+        TNamed(n, []) => match cx.structs.get(n).flat_map(|s| s.bits) {
+            Some(b) if b.width <= 32 => Some(b.width),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+// How many bytes device `n` spans: up to the end of its last register.
+fn device_bytes(cx: env.Cx, st: env.State, n: Str, depth: Int) -> Int {
+    let s = cx.structs[n]
+    let mut end = 0
+    for (f, r) in s.fields.zip(s.device.map(|d| d.regs) ?? []) {
+        let (el, count) = match (cx.sfields.get(n) ?? []).find(|x| x.0 == f.name).map(|x| st.subst.repr(x.1)) {
+            Some(TArray(el, TLen(k))) => (st.subst.repr(el), k),
+            Some(t) => (t, 1),
+            None => (TErr, 1),
+        }
+        let size = match el {
+            TNamed(m, _) if env.device_of(cx, m).is_some() => if depth > 16 { 0 } else { device_bytes(cx, st, m, depth + 1) },
+            TNamed(_, [x]) => (register_width(cx, st, st.subst.repr(x)) ?? 32) / 8,
+            _ => 4,
+        }
+        end = end.max(r.at + (r.step.map(|x| x.0) ?? size) * (count - 1).max(0) + size)
+    }
+    end
 }
 
 // E0117: a struct or enum that holds itself, directly or through other
@@ -2201,7 +2374,7 @@ fn test_params(mut st: env.State, sigs: List[Fn]) {
                     TErr => {},
                     _ => {
                         let message = if seen.contains(t) { "a test can take `{st.show(t)}` only once" } else { "a test cannot take `{st.show(t)}`" }
-                        st.report(diag.error("E0306", p.span, message).note("a test can take `fs: Fs` (a fresh temporary directory) or `fs: virtual Fs` (files in memory), `clock: Clock`, `rand: Rand` (seeded, so a run repeats), and `net: virtual Net` and `listen: virtual Listen` (a network in memory), and `faults: Faults` (to make those in memory fail); pass anything else through an interface"))
+                        st.report(diag.error("E0306", p.span, message).note("a test can take `fs: Fs` (a fresh temporary directory) or `fs: virtual Fs` (files in memory), `clock: Clock`, `rand: Rand` (seeded, so a run repeats), and `net: virtual Net` and `listen: virtual Listen` (a network in memory), and `faults: Faults` (to make those in memory fail), and a device as `u: virtual Uart` (registers in memory); pass anything else through an interface"))
                     },
                 }
             }

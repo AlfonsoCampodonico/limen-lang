@@ -41,6 +41,9 @@
           "include": "#bits-decl"
         },
         {
+          "include": "#device-decl"
+        },
+        {
           "include": "#alias-decl"
         },
         {
@@ -243,6 +246,35 @@
         {
           "match": "\\b(at)\\b(?=\\s+[0-9])",
           "name": "keyword.other.at.limen"
+        },
+        {
+          "include": "#code"
+        }
+      ]
+    },
+    "device-decl": {
+      "begin": "^\\s*(?:pub\\s+)?(device|chip)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\{)",
+      "beginCaptures": {
+        "1": {
+          "name": "storage.type.device.limen"
+        },
+        "2": {
+          "name": "entity.name.type.limen"
+        }
+      },
+      "end": "\\}",
+      "patterns": [
+        {
+          "match": "\\b(at|step)\\b(?=\\s+[0-9])",
+          "name": "keyword.other.at.limen"
+        },
+        {
+          "match": "(?<=:)\\s*(read|write)\\b(?=\\s+[A-Z])",
+          "captures": {
+            "1": {
+              "name": "storage.modifier.access.limen"
+            }
+          }
         },
         {
           "include": "#code"

@@ -1,0 +1,69 @@
+// CMSDK UART of mps2-an505
+bits State: UInt32 {
+    tx_full: Bool at 0,
+    rx_full: Bool at 1,
+}
+
+bits Control: UInt32 {
+    tx: Bool at 0,
+    rx: Bool at 1,
+}
+
+device Uart {
+    data: UInt32 at 0x00,
+    state: read State at 0x04,
+    control: Control at 0x08,
+    baud: UInt32 at 0x10,
+}
+
+device Bank {
+    uarts: Array[Uart, 2] at 0x000 step 0x1000,
+    words: Array[UInt8, 4] at 0x3000,
+}
+
+chip Demo {
+    uart1: Uart at 0x5020_1000,
+    bank: Bank at 0x5020_0000,
+}
+
+fn put(u: Uart, b: UInt8) {
+    while u.state.read().tx_full {}
+    u.data.write(b.to_uint32())
+}
+
+fn send(u: Uart, s: Str) {
+    for b in s.bytes() {
+        put(u, b.to_uint8())
+    }
+}
+
+fn main(root: Root) {
+    let u = root.chip.uart1
+    u.baud.write(16)
+    u.control.update(|c| { c with tx: true })
+    send(u, "direct to the registers\n")
+    let mut n = 0
+    for x in root.chip.bank.uarts {
+        n = n + x.control.read().to_bits().to_int()
+    }
+    root.stdout.print("controls {n} {root.chip.bank.uarts[n % 2].control.read().tx}")
+}
+
+test "put waits, then writes" (u: virtual Uart) {
+    u.state.feed([State.from_bits(1), State.from_bits(1), State.from_bits(0)])
+    put(u, 65)
+    assert_eq(u.data.writes(), [65])
+    assert_eq(u.state.read().tx_full, false)
+}
+
+test "arrays" (b: virtual Bank, c: virtual Bank) {
+    let i = [0, 1].len() - 1
+    b.uarts[i].data.write(7)
+    b.uarts[1].data.write(8)
+    assert_eq(b.uarts[1].data.writes(), [7, 8])
+    b.words[2].write(255)
+    assert_eq(b.words[2].writes(), [255])
+    assert_eq(c.words[2].writes(), [])
+    let xs = b.uarts
+    assert_eq(xs[1].data.read(), 8)
+}

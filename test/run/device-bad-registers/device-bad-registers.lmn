@@ -1,0 +1,41 @@
+bits Wide: UInt64 {
+    x: Bool at 0,
+}
+
+bits St: UInt16 {
+    x: Bool at 0,
+}
+
+device Inner {
+    a: UInt32 at 0,
+    b: UInt8 at 9,
+}
+
+device Bad {
+    a: UInt32 at 0x02,
+    b: Str at 0x10,
+    c: Wide at 0x20,
+    d: UInt32 at 0x30,
+    e: UInt8 at 0x31,
+    f: read UInt32 at 0x40,
+    g: write UInt32 at 0x40,
+    h: Array[Inner, 2] at 0x50,
+    i: Array[UInt32, 4] at 0x90 step 2,
+    j: UInt32 at 0xffff_fffe,
+    k: UInt32 at 0x100 step 4,
+    l: read Inner at 0x200,
+    m: Int at 0x300,
+    n: St at 0x401,
+    o: Array[Array[UInt32, 2], 2] at 0x500,
+}
+
+chip C {
+    a: UInt32 at 0,
+    b: Bad at 0x1000,
+}
+
+device Self1 {
+    s: Self1 at 4,
+}
+
+fn main(root: Root) {}

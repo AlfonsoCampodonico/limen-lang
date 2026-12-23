@@ -110,7 +110,7 @@ fn grant_kinds() -> List[Str] {
 
 // what `caps` can grant a dependency
 pub fn cap_grants() -> List[Str] {
-    ["net", "fs", "listen", "stdout", "stderr", "clock", "rand", "stdin", "env", "exec", "signals", "ui"]
+    ["net", "fs", "listen", "stdout", "stderr", "clock", "rand", "stdin", "env", "exec", "signals", "ui", "mmio"]
 }
 
 // ---------- the TOML subset ----------

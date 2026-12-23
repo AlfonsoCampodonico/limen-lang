@@ -2131,6 +2131,40 @@ W_RT WStr *w_sql_run(const void *const *api, int64_t db, WStr *text, WStr *param
 W_RT WStr *w_sql_open(const void *const *api, WStr *root, WStr *name, int64_t flags);
 W_RT int64_t w_bytes_int(WStr *b, int64_t at, const char *where);
 W_RT double w_bytes_float(WStr *b, int64_t at, const char *where);
+/* Registers of a device (src/std/mmio.lmn): the chip's own on a
+   microcontroller; anywhere else a test's virtual device, in memory. */
+#ifdef LIMEN_BOARD
+static inline uint32_t w_mmio_load(uint32_t at, int64_t width) {
+  switch (width) {
+    case 1: return *(volatile uint8_t *)(uintptr_t)at;
+    case 2: return *(volatile uint16_t *)(uintptr_t)at;
+    default: return *(volatile uint32_t *)(uintptr_t)at;
+  }
+}
+static inline void w_mmio_store(uint32_t at, int64_t width, uint32_t v) {
+  switch (width) {
+    case 1: *(volatile uint8_t *)(uintptr_t)at = (uint8_t)v; break;
+    case 2: *(volatile uint16_t *)(uintptr_t)at = (uint16_t)v; break;
+    default: *(volatile uint32_t *)(uintptr_t)at = v;
+  }
+}
+/* The address of bytes the hardware is to read or write: what the program
+   wrote there is in memory before the hardware is told, and what the
+   hardware wrote there is read after it is done. */
+static inline uint32_t w_mmio_buffer(char *p) {
+  __asm__ volatile("dmb" : : "r"(p) : "memory");
+  return (uint32_t)(uintptr_t)p;
+}
+static inline void w_mmio_done(WStr *s) { __asm__ volatile("dmb" : : "r"(s->data) : "memory"); }
+#else
+W_RT uint32_t w_mmio_buffer(char *p);
+static inline void w_mmio_done(WStr *s) { (void)s; }
+W_RT uint32_t w_mmio_load(uint32_t at, int64_t width);
+W_RT void w_mmio_store(uint32_t at, int64_t width, uint32_t v);
+#endif
+W_RT uint32_t w_mmio_virtual(void);
+W_RT void w_mmio_feed(uint32_t at, uint32_t v, const char *where);
+W_RT WStr *w_mmio_writes(uint32_t at, const char *where);
 W_RT int64_t w_float_bits(double x);
 W_RT WStr *w_hash_blocks(int64_t op, WStr *state, WStr *data, int64_t from, int64_t count);
 W_RT int64_t w_crc32(int64_t crc, WStr *data);

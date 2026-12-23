@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "device-no-chip.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0103",
+  "says": "this program has no chip"
+}

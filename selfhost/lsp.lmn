@@ -20,6 +20,7 @@ use env
 use forwarders
 use gitdeps
 use hover
+use fmt
 use lexer
 use lint
 use loader
@@ -750,7 +751,7 @@ fn general_completions(sv: Server, st: State, d: Doc, off: Int) -> List[mcp.J] {
     for it in items {
         match it {
             IFn(f) if f.test.is_none() && !f.name.contains(":") => globals.push(item(3, f.name, hover.fn_signature(d.a.files, d.text, f))),
-            IStruct(s) => globals.push(item(22, s.name, doc.struct_word(s))),
+            IStruct(s) => globals.push(item(22, s.name, fmt.struct_word(s))),
             IEnum(e) => {
                 globals.push(item(13, e.name, "enum"))
                 for v in e.variants {
@@ -864,7 +865,7 @@ fn module_completions(sv: Server, st: State, d: Doc, name: Str) -> Option[List[m
     for it in f.items {
         match it {
             IFn(x) if x.public && x.test.is_none() && !(x.params.first().map(|p| p.name == "self") ?? false) => out.push(documented(3, x.name, doc.fn_sig(src, x), x.span)),
-            IStruct(x) if x.public => out.push(documented(22, x.name, doc.struct_word(x), x.span)),
+            IStruct(x) if x.public => out.push(documented(22, x.name, fmt.struct_word(x), x.span)),
             IIface(x) if x.public => out.push(documented(8, x.name, "interface", x.span)),
             IType(x) if x.public => out.push(documented(25, x.name, "type", x.span)),
             IEnum(x) if x.public => {
