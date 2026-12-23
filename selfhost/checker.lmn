@@ -596,16 +596,7 @@ pub fn expect(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: type
         },
         // the expected type reaches each branch, so `if` and `match` arms
         // can become `dyn` one by one, and closures in them get their types
-        (EIf(c, b, Some(other)), _) => {
-            expect(mut st, cx, fx, c, TBool)
-            let (outer, n) = (st.plat, platforms.narrow(c))
-            st.plat = ast.plat_meet(outer, n.then)
-            expect_block(mut st, cx, fx, b, want)
-            st.plat = ast.plat_meet(outer, n.other ?? ast.plat_any())
-            expect(mut st, cx, fx, other, want)
-            st.plat = outer
-            st.set_type(e, want)
-        },
+        (EIf(_, _, Some(_)), _) => expect_if(mut st, cx, fx, e, want),
         (EMatch(s, arms), _) if match_form(arms) != Condition(true) => {
             let t = check_match(mut st, cx, fx, s, arms, e.span, Some(want))
             st.set_type(e, t)
@@ -667,6 +658,36 @@ pub fn expect(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: type
             coerce(mut st, cx, e, t, env.Bound { iface: i, args: a })
         },
         _ => expect_plain(mut st, cx, fx, e, want),
+    }
+}
+
+// `expect` for an `if` with an `else`. Its `else if`s are walked in a loop:
+// one call inside another for each of a long chain is more than a task's
+// stack holds, and modules are checked in tasks.
+fn expect_if(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: types.Ty) {
+    let outer = st.plat
+    let mut ifs: List[ast.Expr] = []
+    let mut at = e
+    while true {
+        match env.form(st.rewrites, at) {
+            EIf(c, b, Some(other)) => {
+                expect(mut st, cx, fx, c, TBool)
+                let (here, n) = (st.plat, platforms.narrow(c))
+                st.plat = ast.plat_meet(here, n.then)
+                expect_block(mut st, cx, fx, b, want)
+                st.plat = ast.plat_meet(here, n.other ?? ast.plat_any())
+                ifs.push(at)
+                at = other
+            },
+            _ => {
+                break
+            },
+        }
+    }
+    expect(mut st, cx, fx, at, want)
+    st.plat = outer
+    for x in ifs.reverse() {
+        st.set_type(x, want)
     }
 }
 

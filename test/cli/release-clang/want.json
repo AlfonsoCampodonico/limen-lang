@@ -1,0 +1,70 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "write": {
+        "bin/clang": "#!/bin/sh\necho asked >> @CASE@/asked\nexit 1\n"
+      }
+    },
+    {
+      "run": [
+        "chmod",
+        "+x",
+        "bin/clang"
+      ]
+    },
+    {
+      "name": "CC says which compiler: clang is not asked",
+      "only": "linux",
+      "run": [
+        "sh",
+        "-c",
+        "CC=gcc PATH=@CASE@/bin:$PATH limen build main.lmn -o p1 && ./p1 && test ! -e asked && echo no"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "exit": 0,
+      "stdout": "hi\nno\n"
+    },
+    {
+      "write": {
+        "main.lmn": "fn main(root: Root) {\n    root.stdout.print(\"hello\")\n}\n"
+      }
+    },
+    {
+      "name": "without CC it is, and one that fails leaves the build to cc",
+      "only": "linux",
+      "run": [
+        "sh",
+        "-c",
+        "unset CC; PATH=@CASE@/bin:$PATH limen build main.lmn -o p2 && ./p2 && sort -u asked"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "exit": 0,
+      "stdout": "hello\nasked\n"
+    },
+    {
+      "write": {
+        "main.lmn": "fn main(root: Root) {\n    root.stdout.print(\"again\")\n}\n",
+        "asked": ""
+      }
+    },
+    {
+      "name": "which the cache remembers",
+      "only": "linux",
+      "run": [
+        "sh",
+        "-c",
+        "unset CC; PATH=@CASE@/bin:$PATH limen build main.lmn -o p3 && ./p3 && cat asked"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "exit": 0,
+      "stdout": "again\n"
+    }
+  ]
+}

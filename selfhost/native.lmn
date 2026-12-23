@@ -24,6 +24,7 @@
 // MACOSX_DEPLOYMENT_TARGET). The C compiler sees only the variables the
 // Env grants, where the OCaml compiler passes its whole environment.
 use disk
+use facts
 use fetched
 use gitdeps
 use hash
@@ -105,6 +106,47 @@ fn fast_linker(self: Setting, fs: Fs) -> Option[Str] {
     }
     let dirs = self.var("PATH").split(":").filter(|d| d != "")
     ["mold", "lld", "gold"].find(|l| dirs.any(|d| fs.exists(self.in_fs(paths.concat(d, "ld." + l)))))
+}
+
+// Whether the program `name` is on the PATH.
+fn on_path(self: Setting, fs: Fs, name: Str) -> Bool {
+    self.var("PATH").split(":").any(|d| d != "" && fs.exists(self.in_fs(paths.concat(d, name))))
+}
+
+// This builder with `name` as its C compiler.
+fn using(self: Builder, name: Str) -> Builder {
+    let mut vars = self.setting.vars
+    vars["CC"] = name
+    { self with setting: { self.setting with vars } }
+}
+
+// This builder with clang as its C compiler, where a release build made of
+// units prefers it: on Linux, when it is installed and CC does not say
+// otherwise. It makes a large program in about three quarters of gcc's
+// time, and most programs run as fast or faster. (On macOS `cc` is clang.)
+fn clang(self: Builder) -> Option[Builder] {
+    let (n, fs) = (self.setting, self.fs)
+    if self.dev || n.target.is_some() || n.var("CC") != "" || !fs.exists(n.in_fs("/proc/self")) || !n.on_path(fs, "clang") {
+        return None
+    }
+    Some(self.using("clang"))
+}
+
+// `clang`, if it can make these builds: it takes the flags and uses a
+// precompiled header, which the cache remembers.
+pub fn prefers_clang(self: Builder, tmp: Str) -> Option[Builder] {
+    let b = self.clang()?
+    let (n, fs) = (b.setting, b.fs)
+    let dir = b.usable_cache()?
+    let ready = n.make_dirs(fs, n.in_fs(tmp)) && b.precompiled(dir, object_mode() + b.header, [], tmp).is_some()
+    if ready { Some({ b with quick: true }) } else { None }
+}
+
+// The builder the runtime's object is made with: gcc where it is installed
+// beside a clang `prefers_clang` chose, since gcc can use every core for it
+// (`runtime_object`).
+fn for_runtime(self: Builder) -> Builder {
+    if self.quick && self.setting.on_path(self.fs, "gcc") { self.using("gcc") } else { self }
 }
 
 // The OpenSSL a build for a target downloads: None when LIMEN_TARGET_LIBS
@@ -458,7 +500,8 @@ pub fn take(self: Builder, k: Kept, exe: Str) -> Option[Str] {
             return None
         },
     }
-    if self.dev || self.context(n.command(false, cflags, tls_libs + linked, "prog.c", "prog")) != k.context {
+    let same = |b: Builder| b.context(b.setting.command(false, cflags, tls_libs + linked, "prog.c", "prog")) == k.context
+    if self.dev || !same(self) && !(self.clang().map(same) ?? false) {
         return None
     }
     let cached = paths.concat(dir, k.key)
@@ -605,6 +648,8 @@ pub struct Builder {
     pub ui_gtk: Str,
     // the allocator of static targets
     pub mimalloc: Str,
+    // set by `prefers_clang`: clang is this build's own choice
+    pub quick: Bool,
     // a program of tests, which are given no window to open
     pub tests: Bool,
     // where to say that a library is being downloaded, and what names a
@@ -1772,7 +1817,9 @@ fn unit_got(self: Builder, made: UnitC, entry: Str, split: Bool, decls: Str, ctx
         cs
     }
     let texts = pieces.map(|p| {
-        let text = decls + inlined(p)
+        // (a release build's static functions stay as they are: which to
+        // inline is for -O3 to say)
+        let text = decls + if self.dev { inlined(p) } else { p }
         (text, hash.md5_hex((text + "\0" + ctx).to_bytes()) + ".o")
     })
     let names = texts.map(|x| x.1) + blobs.map(|x| x.1)
@@ -2006,32 +2053,87 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
     }
     thunk_got.objs = thunk_objs.keys().sort().map(|k| paths.concat(dir, k))
     plan.push(thunk_got)
-    // what is not in the cache, compiled
+    self.compiled(dir, plan, indexed.map(|x| (thunk_entry(udir, ctx, x.0), x.1)), decls, obj_argv, tmp).map(|r| (r.0, r.1))
+}
+
+// `decls` as a header for the compiler to include in many files, with its
+// precompiled form next to it, where gcc looks for one: reading the
+// runtime's declarations takes it longer than compiling a small module.
+// Made again for each build that needs it (about as long as reading them
+// four times) and gone with it, so nothing in the cache has to match the
+// compiler that wrote it. gcc reads the header itself if it cannot use the
+// other. None when there is nothing to share (clang has them precompiled
+// already: see `precompiled`).
+fn shared_decls(self: Builder, decls: Str, obj_argv: fn(Str, Str) -> List[Str], tmp: Str) -> Option[Str] {
+    let h = paths.concat(tmp, "decls.h")
+    if decls.len() < 10000 || !self.write(h, decls) || self.setting.run_cc(self.exec, obj_argv(h, h + ".gch")).is_err() {
+        return None
+    }
+    Some(h)
+}
+
+// What gcc is run with to make `out` of the runtime read into `o`: its
+// link-time optimiser divides one file among the cores, `static` functions
+// and all, where compiling it at once takes one core several seconds. The
+// number of parts is fixed, so the object does not depend on the machine.
+fn runtime_parts(o: Str, out: Str) -> List[Str] {
+    ["-flto-partition=balanced", "--param", "lto-partitions=8", "-r", "-flinker-output=nolto-rel", "-nostdlib", "-o", out, o]
+}
+
+// The runtime's C `c` compiled to `out`, in parts; or at once, where this
+// gcc or its linker cannot.
+fn runtime_object(self: Builder, argv: fn(Str, Str) -> List[Str], c: Str, out: Str, tmp: Str) -> Bool {
+    let (n, exec) = (self.setting, self.exec)
+    let read = paths.concat(tmp, "runtime-read.o")
+    let split = n.run_cc(exec, argv(c, read) + ["-flto"]).is_ok() && n.run_cc(exec, n.compiler() + self.opt() + c_flags() + ["-flto={n.jobs()}"] + runtime_parts(read, out)).is_ok()
+    split || n.run_cc(exec, argv(c, out)).is_ok()
+}
+
+// The objects of the units `plan`, after the runtime's, with what the cache
+// does not have compiled now and kept there; the libraries TLS needs, and
+// whether the program may use it. `entries`: files to keep beside the units'
+// entries, once the objects they name are in place. `decls`: what the C of
+// each starts with. None when it failed.
+fn compiled(self: Builder, dir: Str, plan: List[Got], entries: List[(Str, Str)], decls: Str, obj_argv: fn(Str, Str) -> List[Str], tmp: Str) -> Option[(List[Str], List[Str], Bool)] {
+    let (n, exec, fs) = (self.setting, self.exec, self.fs)
+    let udir = paths.concat(dir, "units")
     let mut objs: List[Str] = []
     let mut jobs: List[List[Str]] = []
     let mut made: List[(Str, Str)] = []
     let mut tls = false
     let mut i = 0
+    // the longest first, so that no core is left with one at the end
+    let mut texts: List[(Str, Str)] = []
     for g in plan {
         if g.tls {
             tls = true
         }
         objs = objs + g.objs
-        for (text, key) in g.texts {
-            let at = paths.concat(dir, key)
-            if fs.exists(n.in_fs(at)) {
-                let _ = fs.touch(n.in_fs(at))
-                continue
-            }
-            i = i + 1
-            let f = paths.concat(tmp, "unit{i}.c")
-            let o = paths.concat(tmp, "unit{i}.o")
-            if !self.write(f, text) {
-                return None
-            }
-            jobs.push(obj_argv(f, o))
-            made.push((o, key))
+        texts = texts + g.texts
+    }
+    let mut missing: List[(Str, Str)] = []
+    for (text, key) in texts.sort_by(|x| -x.0.len()) {
+        let at = paths.concat(dir, key)
+        if fs.exists(n.in_fs(at)) {
+            let _ = fs.touch(n.in_fs(at))
+            continue
         }
+        missing.push((text, key))
+    }
+    let shared = if missing.len() >= 16 { self.shared_decls(decls, obj_argv, tmp) } else { None }
+    for (text, key) in missing {
+        i = i + 1
+        let f = paths.concat(tmp, "unit{i}.c")
+        let o = paths.concat(tmp, "unit{i}.o")
+        let (body, include) = match shared {
+            Some(h) if text.starts_with(decls) => (text.slice(decls.len(), text.len()), ["-include", h]),
+            _ => (text, []),
+        }
+        if !self.write(f, body) {
+            return None
+        }
+        jobs.push(obj_argv(f, o) + include)
+        made.push((o, key))
     }
     if tls && !n.has_openssl(fs) {
         // the whole-program build gets it, or says why it cannot
@@ -2039,23 +2141,31 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
     }
     // the runtime, compiled once
     let (tls_cflags, tls_libs) = if tls { n.openssl(fs, exec) } else { ([], []) }
-    let rt_argv = |c: Str, o: Str| n.compiler() + self.opt() + tls_cflags + c_flags() + ["-c", "-o", o, c]
+    let maker = self.for_runtime()
+    let rt_argv = |c: Str, o: Str| maker.setting.compiler() + self.opt() + tls_cflags + c_flags() + ["-c", "-o", o, c]
     let rt_text = object_mode() + (if tls { tls_defines() + self.tls_text } else { "" }) + self.runtime
-    let rt_key = self.cache_key(rt_text, rt_argv("prog.c", "prog.o")) + ".o"
+    // only gcc can: its units have the declarations as text (`shared_decls`)
+    let parts = !self.dev && n.target.is_none() && (decls.len() >= 10000 || maker.setting.cc() == "gcc")
+    let rt_key = maker.cache_key(rt_text, rt_argv("prog.c", "prog.o") + if parts { runtime_parts("prog.o", "prog.o") } else { [] }) + ".o"
     let rt = paths.concat(dir, rt_key)
     let rt_made = !fs.exists(n.in_fs(rt))
     if !rt_made {
         // kept from pruning while other builds write newer objects
         let _ = fs.touch(n.in_fs(rt))
     }
-    if rt_made {
-        let c = paths.concat(tmp, "runtime.c")
-        if !self.write(c, rt_text) {
-            return None
-        }
-        jobs = [rt_argv(c, paths.concat(tmp, "runtime.o"))] + jobs
+    let rt_c = paths.concat(tmp, "runtime.c")
+    let rt_o = paths.concat(tmp, "runtime.o")
+    if rt_made && !self.write(rt_c, rt_text) {
+        return None
     }
-    if n.run_all(exec, jobs).is_err() {
+    if rt_made && !parts {
+        jobs = [rt_argv(rt_c, rt_o)] + jobs
+    }
+    let done = group g {
+        g.go(|| !rt_made || !parts || maker.runtime_object(rt_argv, rt_c, rt_o, tmp))
+        g.go(|| n.run_all(exec, jobs).is_ok())
+    }
+    if !done.all(|ok| ok) {
         return None
     }
     if rt_made && !self.copy(paths.concat(tmp, "runtime.o"), rt) {
@@ -2068,14 +2178,222 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
     }
     // the entries after their objects, each whole: a build that reads one
     // finds every object it names
-    let entries = plan.filter(|g| g.entry != "" && (!g.texts.is_empty() || !g.blobs.is_empty())).map(|g| (g.entry, g.line)) + indexed.map(|x| (thunk_entry(udir, ctx, x.0), x.1))
+    let entries = plan.filter(|g| g.entry != "" && (!g.texts.is_empty() || !g.blobs.is_empty())).map(|g| (g.entry, g.line)) + entries
     if !par.map(entries, |e| self.publish_text(e.0, e.1, tmp)).all(|ok| ok) {
         return None
     }
     let most = if 2 * objs.len() > 1000 { 2 * objs.len() } else { 1000 }
     n.prune_by(fs, dir, |x| x.ends_with(".o") && x.index_of(".") == Some(x.len() - 2), most)
-    n.prune_by(fs, udir, |x| !x.contains("."), if 4 * plan.len() > 4000 { 4 * plan.len() } else { 4000 })
-    Some(([rt] + objs, tls_libs))
+    n.prune_by(fs, udir, |x| !x.contains("."), if 8 * plan.len() > 4000 { 8 * plan.len() } else { 4000 })
+    Some(([rt] + objs, tls_libs, tls))
+}
+
+// ---------- release builds made of units ----------
+//
+// A release build compiles each module on its own too, so that an edit
+// compiles its module and no other. It gives up nothing a build of the whole
+// program knows for that:
+//
+//   - what a unit's functions say of themselves is written down, and what
+//     all the units' lines come to is what each is compiled with
+//     (selfhost/facts.lmn): first every unit's lines, then every unit's C;
+//   - there is no shared part: a unit has its own copy of each generic
+//     instance, prelude function and short function of another module it
+//     calls, so the C compiler inlines them where they are called.
+//
+// The cache has two entries for a unit. The first, by what the unit is made
+// from, has the functions it calls in other units, the functions it has
+// copies of, each with a digest of its text and place (`g NAME DIGEST`: an
+// entry whose digests are not those of now is not used), and its lines. The
+// second, by that and what the other units say, names its object.
+
+// A unit lowered: what its first entry says, and its C once the other units
+// have said theirs.
+pub struct Lowered {
+    pub calls: List[Str],
+    pub copied: List[Str],
+    pub lines: List[Str],
+    pub c: fn(facts.Facts) -> Str,
+}
+
+// A unit under way: its first entry (`text`, empty when the cache has it),
+// and itself when it was lowered now.
+struct Said {
+    entry: Str,
+    text: Str,
+    calls: List[Str],
+    copied: List[Str],
+    lines: List[Str],
+    lowered: Option[Lowered],
+}
+
+// The objects of a release build made of `units`, the runtime's first, the
+// libraries TLS needs and whether the program may use it. `make` lowers a
+// unit, with its roots for a library's (None: this program can't be built
+// this way); `copy_digest` says what a copied function is. None when the
+// program builds as one instead.
+pub fn release_objects(self: Builder, units: List[Unit], make: fn(Str, Option[List[Str]]) -> Option[Lowered], copy_digest: fn(Str) -> Str, tmp: Str) -> Option[(List[Str], List[Str], Bool)] {
+    let (n, fs) = (self.setting, self.fs)
+    let dir = self.usable_cache()?
+    let udir = paths.concat(dir, "units")
+    if !n.make_dirs(fs, n.in_fs(udir)) || !n.make_dirs(fs, n.in_fs(tmp)) {
+        return None
+    }
+    let pch = self.precompiled(dir, object_mode() + self.header, [], tmp)
+    let use_pch = match pch {
+        Some(p) => ["-include-pch", p],
+        None => [],
+    }
+    let decls = if pch.is_none() { object_mode() + self.header + "\n" } else { object_mode() }
+    let obj_argv = |c: Str, o: Str| n.compiler() + self.opt() + use_pch + c_flags() + ["-c", "-o", o, c]
+    let ctx = self.context(obj_argv("unit.c", "unit.o"))
+    let mut by_name: Map[Str, Unit] = map()
+    for u in units {
+        by_name[u.name] = u
+    }
+    let mut digests: Map[Str, Str] = map()
+    // what each unit says, a library's again when more of it is called
+    let mut done: Map[Str, Said] = map()
+    let mut roots_of: Map[Str, List[Str]] = map()
+    let mut wanted: Map[Str, Map[Str, Bool]] = map()
+    let mut round: List[(Str, Option[List[Str]])] = units.filter(|u| !u.lib).map(|u| (u.name, None))
+    while !round.is_empty() {
+        let mut missing: List[(Str, Option[List[Str]], Str)] = []
+        for (name, roots) in round {
+            let key = (by_name.get(name)?).key + match roots {
+                Some(rs) => "\0roots\0" + rs.join("\0"),
+                None => "",
+            }
+            roots_of[name] = roots ?? []
+            let entry = paths.concat(udir, "says-" + hash.md5_hex((name + "\0" + key).to_bytes()))
+            match self.said(entry, copy_digest, mut digests) {
+                Some(s) => {
+                    done[name] = s
+                },
+                None => missing.push((name, roots, entry)),
+            }
+        }
+        let made = par.tasks(missing, |m| make(m.0, m.1))
+        for (k, m) in missing.with_index() {
+            let l = made[k]?
+            let mut copies: List[Str] = []
+            for c in l.copied {
+                copies.push("g {c} {digest_of(c, copy_digest, mut digests)}")
+            }
+            let text = (l.calls.map(|c| "c " + c) + copies + l.lines).join("\n")
+            done[m.0] = Said { entry: m.2, text, calls: l.calls, copied: copies, lines: l.lines, lowered: Some(l) }
+        }
+        for (name, _) in round {
+            for call in done[name].calls {
+                let v = unit_of_fn(call)
+                if (by_name.get(v)?).lib {
+                    if !wanted.contains(v) {
+                        wanted[v] = map()
+                    }
+                    wanted[v][call] = true
+                }
+            }
+        }
+        round = []
+        for v in wanted.keys().sort() {
+            let roots = wanted[v].keys().sort()
+            if roots_of.get(v) != Some(roots) {
+                round.push((v, Some(roots)))
+            }
+        }
+    }
+    // what they all come to, and each unit's object for that
+    let names = done.keys().sort()
+    let all = facts.solve(names.map(|k| done[k].lines))
+    let gots = par.tasks(names, |name| {
+        let s = done[name]
+        let known = facts.about(all, s.lines)
+        let entry = paths.concat(udir, "release-" + hash.md5_hex(([s.entry] + s.copied + [facts.text(known), ctx]).join("\0").to_bytes()))
+        match self.unit_entry(dir, entry, ctx) {
+            Some(g) => {
+                return Some(g)
+            },
+            None => {},
+        }
+        let l = match s.lowered {
+            Some(l) => l,
+            None => make(name, if (by_name.get(name)?).lib { Some(roots_of[name]) } else { None })?,
+        }
+        self.unit_got(UnitC { c: [(l.c)(known)], calls: [], requests: [], objs: [], thunks: [] }, entry, false, decls, ctx, dir)
+    })
+    let mut plan: List[Got] = []
+    for g in gots {
+        plan.push(g?)
+    }
+    self.compiled(dir, plan, names.map(|k| (done[k].entry, done[k].text)).filter(|e| e.1 != ""), decls, obj_argv, tmp)
+}
+
+fn digest_of(name: Str, copy_digest: fn(Str) -> Str, mut digests: Map[Str, Str]) -> Str {
+    match digests.get(name) {
+        Some(d) => d,
+        None => {
+            let d = copy_digest(name)
+            digests[name] = d
+            d
+        },
+    }
+}
+
+// What a unit's first entry says, if the cache has it and the functions the
+// unit has copies of are as they were.
+fn said(self: Builder, entry: Str, copy_digest: fn(Str) -> Str, mut digests: Map[Str, Str]) -> Option[Said] {
+    let n = self.setting
+    let text = match self.fs.read(n.in_fs(entry)) {
+        Ok(t) => t,
+        Err(_) => {
+            return None
+        },
+    }
+    let mut calls: List[Str] = []
+    let mut copied: List[Str] = []
+    let mut lines: List[Str] = []
+    for l in text.split("\n") {
+        if l.starts_with("c ") {
+            calls.push(l.slice(2, l.len()))
+        } else if l.starts_with("g ") {
+            let w = l.split(" ")
+            if w.len() != 3 || digest_of(w[1], copy_digest, mut digests) != w[2] {
+                return None
+            }
+            copied.push(l)
+        } else {
+            lines.push(l)
+        }
+    }
+    let _ = self.fs.touch(n.in_fs(entry))
+    Some(Said { entry, text: "", calls, copied, lines, lowered: None })
+}
+
+// Link a release build made of units at `exe`, or copy it from the cache,
+// which keeps it by its objects: what it is kept as.
+pub fn link_release(self: Builder, made: (List[Str], List[Str], Bool), libs: List[Str], exe: Str) -> Result[Option[Kept], Str] {
+    let (n, fs) = (self.setting, self.fs)
+    let (objs, tls_libs, tls) = made
+    let cflags = if tls { n.openssl(fs, self.exec).0 } else { [] }
+    let context = self.context(n.command(false, cflags, tls_libs + self.link_flags(libs)?, "prog.c", "prog"))
+    let kept = Kept { key: hash.md5_hex((["limen release 1"] + objs + [context]).join("\0").to_bytes()), context, run: false, tls, libs }
+    let dir = match self.usable_cache() {
+        Some(d) => d,
+        None => {
+            return self.link_units(objs, tls_libs, libs, exe, false).map(|_| None)
+        },
+    }
+    let cached = paths.concat(dir, kept.key)
+    if fs.exists(n.in_fs(cached)) && self.copy(cached, exe) {
+        let _ = fs.touch(n.in_fs(cached))
+        return Ok(Some(kept))
+    }
+    self.link_units(objs, tls_libs, libs, exe, false)?
+    if self.copy(exe, cached) {
+        n.prune(fs, dir)
+        return Ok(Some(kept))
+    }
+    Ok(None)
 }
 
 // Link a build made of units at `exe`. The objects stay in the cache, so on
@@ -2247,22 +2565,27 @@ pub fn build(self: Builder, c_text: Str, libs: List[Str], exe: Str) -> Result[()
 // `build`, giving what the cache keeps the binary as, None when it does
 // not keep it.
 pub fn build_kept(self: Builder, c_text: Str, libs: List[Str], exe: Str) -> Result[Option[Kept], Str] {
-    match self.compile_c(c_text, libs, exe) {
-        Ok(k) => Ok(k),
+    self.compile_c(c_text, libs, exe).map_err(|m| self.explained(m, c_text.starts_with(tls_marker()), libs))
+}
+
+// What the C compiler said of a program that did not build, and what is
+// most likely missing. `tls`: whether it may use TLS.
+pub fn explained(self: Builder, said: Str, tls: Bool, libs: List[Str]) -> Str {
+    if tls && said.contains("undefined symbol") && self.setting.own_openssl(self.fs).is_none() {
         // most likely an OpenSSL made for another C library
-        Err(m) if c_text.starts_with(tls_marker()) && m.contains("undefined symbol") && self.setting.own_openssl(self.fs).is_none() => match self.setting.target {
-            Some(t) => Err(m + "limen: the program links OpenSSL, which has to be one built for {t.libc()}: {t.libs_help()}\n"),
-            None => Err(m),
-        },
-        Err(m) if libs.is_empty() => Err(m),
-        Err(m) => {
-            let where_ = match self.setting.target {
-                Some(t) => "built for {t.name}: " + t.libs_help(),
-                None => "installed where the C compiler finds them",
-            }
-            Err(m + "limen: the program links foreign libraries ({libs.join(", ")}); check that they are {where_}\n")
-        },
+        return match self.setting.target {
+            Some(t) => said + "limen: the program links OpenSSL, which has to be one built for {t.libc()}: {t.libs_help()}\n",
+            None => said,
+        }
     }
+    if libs.is_empty() {
+        return said
+    }
+    let where_ = match self.setting.target {
+        Some(t) => "built for {t.name}: " + t.libs_help(),
+        None => "installed where the C compiler finds them",
+    }
+    said + "limen: the program links foreign libraries ({libs.join(", ")}); check that they are {where_}\n"
 }
 
 // ---------- WebAssembly ----------

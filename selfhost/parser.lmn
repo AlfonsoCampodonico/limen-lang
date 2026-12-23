@@ -2484,7 +2484,10 @@ fn parse_fn(p: Parser) -> Parsed[ast.Item] {
     let (params, p) = comma_list(p.need("(")?, ")", parse_fn_param)?
     let (ret, p) = parse_ret(p)?
     let (contracts, p) = parse_contracts(p)?
-    let (body, p) = if p.lazy && gs.is_empty() { skip_block(p)? } else { parse_block(p)? }
+    let (body, p) = if p.lazy && gs.is_empty() {
+        let (skipped, after) = skip_block(p)?
+        if ast.short(skipped.span) { parse_block(p)? } else { (skipped, after) }
+    } else { parse_block(p)? }
     let d = ast.FnDecl {
         name: name.text,
         span: name.span,

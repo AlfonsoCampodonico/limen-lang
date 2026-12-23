@@ -166,12 +166,20 @@ pub struct Info {
     pub cbs: List[Int],
 }
 
-// A function's closures and function parameters, and the calls it makes
-// with their arguments.
-struct Calls {
-    clos: Map[Int, Str],
-    own_cbs: List[Int],
-    calls: List[(Str, List[ir.Atom])],
+// An argument of a call, as far as purity asks: a function parameter of the
+// caller, passed on, a closure the caller made from a function it names, or
+// anything else.
+pub enum Passed {
+    OwnFn,
+    Made(Str),
+    Other,
+}
+
+// The functions of a program that nothing in their own bodies makes impure,
+// and the calls each makes: what `settle` decides from.
+pub struct Parts {
+    pub infos: Map[Str, Info],
+    pub calls: Map[Str, List[(Str, List[Passed])]],
 }
 
 // The pure functions of a program, by C name. Calls between functions are
@@ -183,13 +191,16 @@ struct Calls {
 // positions. A call to it is pure when each argument there is a closure
 // the caller made from a pure function. Storing such a parameter, sending
 // it, capturing it or returning it makes the function impure.
-pub fn analyse(p: ir.Program) -> Map[Str, Info] {
-    let names: Map[Str, Bool] = p.fns.fold(map(), |m, f| {
-        let mut m = m
-        m[f.fname] = true
-        m
-    })
-    let mut calls: Map[Str, Calls] = map()
+//
+// `known`: the pure functions of the program's other units, when `p` is one
+// unit of it (selfhost/facts.lmn).
+pub fn analyse(p: ir.Program, known: Option[Map[Str, Info]] = None) -> Map[Str, Info] {
+    settle(parts(p), known)
+}
+
+// What each function of `p` says of itself.
+pub fn parts(p: ir.Program) -> Parts {
+    let mut calls: Map[Str, List[(Str, List[Passed])]] = map()
     let mut candidates: Map[Str, Info] = map()
     for f in p.fns {
         // a `mut` parameter of function type is the caller's place, never a
@@ -239,9 +250,6 @@ pub fn analyse(p: ir.Program) -> Map[Str, Info] {
                 Some(Call(g, args)) => {
                     straight = false
                     callees.push((g, args))
-                    if !names.contains(g) {
-                        ok = false
-                    }
                 },
                 Some(CallMut(g, args)) => {
                     // as a Call: pure when the callee is; never kept or
@@ -251,9 +259,6 @@ pub fn analyse(p: ir.Program) -> Map[Str, Info] {
                         ByValue(x) => x,
                         ByPlace(v, _) => V(v),
                     })))
-                    if !names.contains(g) {
-                        ok = false
-                    }
                 },
                 Some(Prim(n, t, _, _)) => {
                     straight = false
@@ -273,9 +278,25 @@ pub fn analyse(p: ir.Program) -> Map[Str, Info] {
         if ok {
             let pos = f.params.with_index().flat_map(|x| if is_fn(x.1.ty) && !x.1.by_ref { [x.0] } else { [] })
             candidates[f.fname] = Info { heavy: !(scalar_only && straight), cbs: pos }
-            calls[f.fname] = Calls { clos: closures_of(f), own_cbs: cbs, calls: callees }
+            let clos = closures_of(f)
+            calls[f.fname] = callees.map(|c| (c.0, c.1.map(|a| match ir.atom_var(a) {
+                Some(v) if cbs.contains(v.id) => OwnFn,
+                Some(v) => match clos.get(v.id) {
+                    Some(h) => Made(h),
+                    None => Other,
+                },
+                None => Other,
+            })))
         }
     }
+    Parts { infos: candidates, calls }
+}
+
+// The functions of `parts` that are pure, with those already `known`.
+pub fn settle(parts: Parts, known: Option[Map[Str, Info]] = None) -> Map[Str, Info] {
+    let known = known ?? map()
+    let calls = parts.calls
+    let mut candidates = parts.infos
     // drop functions that call a non-pure one, or pass a function that is
     // not pure where a conditionally pure one takes one, until nothing
     // changes; a function calling a heavy one is heavy
@@ -283,32 +304,46 @@ pub fn analyse(p: ir.Program) -> Map[Str, Info] {
     while changed {
         changed = false
         let mut next: Map[Str, Info] = map()
+        let info_of = |g: Str| match candidates.get(g) {
+            Some(i) => Some(i),
+            None => known.get(g),
+        }
         for (name, info) in candidates.entries() {
-            let c = calls[name]
-            let arg_ok = |a: ir.Atom| match ir.atom_var(a) {
-                Some(v) => c.own_cbs.contains(v.id) || closure_pure(candidates, c.clos, v.id),
-                None => false,
-            }
-            let call_ok = |call: (Str, List[ir.Atom])| match candidates.get(call.0) {
-                Some(i) => i.cbs.all(|k| arg_ok(call.1[k])),
-                None => false,
-            }
-            if c.calls.all(call_ok) {
-                let now = info.heavy || c.calls.any(|g| match candidates.get(g.0) {
-                    Some(i) => i.heavy,
+            let made = calls[name]
+            let arg_ok = |a: Passed| match a {
+                OwnFn => true,
+                Made(h) => match info_of(h) {
+                    Some(i) => i.cbs.is_empty(),
                     None => false,
-                })
-                if now != info.heavy {
+                },
+                Other => false,
+            }
+            // whether the call is pure, and whether it is heavy
+            let mut ok = true
+            let mut heavy = info.heavy
+            for c in made {
+                match info_of(c.0) {
+                    Some(i) if i.cbs.all(|k| arg_ok(c.1[k])) => {
+                        heavy = heavy || i.heavy
+                    },
+                    _ => {
+                        ok = false
+                        break
+                    },
+                }
+            }
+            if ok {
+                if heavy != info.heavy {
                     changed = true
                 }
-                next[name] = { info with heavy: now }
+                next[name] = { info with heavy }
             } else {
                 changed = true
             }
         }
         candidates = next
     }
-    candidates
+    if known.is_empty() { candidates } else { known.merge(candidates) }
 }
 
 // Is variable `id` a closure made from a function pure whatever it is
@@ -519,9 +554,9 @@ fn cse_stmts(pure: Map[Str, Info], clos: Map[Int, Str], avail: List[(Key, ir.Var
     (out, avail)
 }
 
-// `tasks` as in own.program.
-pub fn cse(p: ir.Program, tasks: Bool = true) -> ir.Program {
-    let pure = analyse(p)
+// `tasks` as in own.program, `known` as in `analyse`.
+pub fn cse(p: ir.Program, tasks: Bool = true, known: Option[Map[Str, Info]] = None) -> ir.Program {
+    let pure = analyse(p, known)
     // function by function, on every core
     { p with fns: par.map(p.fns, |f| { f with body: cse_block(pure, closures_of(f), [], f.body) }, tasks) }
 }
