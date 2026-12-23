@@ -1,0 +1,31 @@
+// An error that holds the set it is in: such a set is a pointer, and still
+// prints as the error it holds.
+struct Step {
+    name: Str,
+    why: Option[Step | Str],
+}
+
+fn message(self: Step) -> Str {
+    match self.why {
+        Some(e) => "{self.name}: {e.message()}",
+        None => self.name,
+    }
+}
+
+fn run(n: Int) -> Result[Int, Step | Str] {
+    match n {
+        0 => Err("empty"),
+        1 => Err(Step { name: "one", why: None }),
+        2 => Err(Step { name: "two", why: Some("late") }),
+        _ => Ok(n),
+    }
+}
+
+fn main(root: Root) {
+    for i in 0..<4 {
+        match run(i) {
+            Ok(n) => root.stdout.print("{n}"),
+            Err(e) => root.stdout.print("{e} {[e]} {e.message()} {e == e}"),
+        }
+    }
+}

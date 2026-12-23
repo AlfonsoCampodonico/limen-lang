@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "error-set-boxed.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "empty [\"empty\"] empty true\nStep { name: \"one\", why: None } [Step { name: \"one\", why: None }] one true\nStep { name: \"two\", why: Some(\"late\") } [Step { name: \"two\", why: Some(\"late\") }] two: late true\n3\n",
+  "stderr": "",
+  "exit": 0
+}
