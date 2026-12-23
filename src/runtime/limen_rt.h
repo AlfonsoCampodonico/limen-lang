@@ -214,8 +214,9 @@ __attribute__((noreturn)) W_RT void w_unreachable(void);
 /* ---------- strings ---------- */
 
 /* rc == 0: immortal literal. cap: the bytes data has room for (a NUL
-   always follows the len bytes, in one more); a literal's is 0. Only
-   Bytes in a `mut` place grow into it (Bytes_own). */
+   always follows the len bytes, in one more); a literal's is 0. Bytes in
+   a `mut` place grow into it (Bytes_own), and so does the left side of a
+   `+` that nothing else holds (Str_append). */
 typedef struct WStr { int64_t rc; int64_t len; char *data; int64_t cap; } WStr;
 W_RT WStr *Str_new(int64_t len);
 W_RT WStr *Str_from(const char *p, int64_t len);
@@ -240,6 +241,9 @@ static inline bool w_same(WStr *a, WStr *b) {
 }
 W_RT int Str_cmp(WStr *a, WStr *b);
 W_RT WStr *Str_concat(WStr *a, WStr *b);
+/* a + b where nothing reads a afterwards (own.lmn): a is taken, and grows
+   in place when nothing else holds it and it has room; b is only read. */
+W_RT WStr *Str_append(WStr *a, WStr *b);
 
 /* ---------- buffers and printing ---------- */
 

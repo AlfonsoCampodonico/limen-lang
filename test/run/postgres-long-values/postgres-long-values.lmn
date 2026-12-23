@@ -1,0 +1,14 @@
+// Rows cut anywhere by the reads that bring them, and values that take many
+// reads each.
+use postgres
+
+fn main(root: Root) -> Result[(), IoError] {
+    let db = postgres.connect(root.net, root.rand, "postgres://app@127.0.0.1:{root.args()[0]}/app?sslmode=disable")?
+    // rows, bytes in each, bytes a write
+    for q in ["3 5 1", "4 300 7", "2 3000000 1000000", "1 0 3"] {
+        let rows = db.query(postgres.raw(q))?
+        let vs = rows.map(|r| r.text("v") ?? "?")
+        root.stdout.print("{q}: {vs.map(|v| (v.len(), v.slice(0, 5), v.slice(v.len() - 5, v.len())))}")
+    }
+    Ok(())
+}

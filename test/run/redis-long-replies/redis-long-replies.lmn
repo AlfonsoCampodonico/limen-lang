@@ -1,0 +1,16 @@
+// A reply that arrives in many reads: cut anywhere, and one long enough
+// to take hundreds of them.
+use redis
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let c = redis.connect(root.net, "127.0.0.1:{root.args()[0]}")?
+    for word in ["nested", "error", "nested"] {
+        out.print("{c.run(["ECHO", word])}")
+    }
+    match c.run(["ECHO", "list"])? {
+        Many(items) => out.print("{items.len()} {items[0]} {items[items.len() - 1]}"),
+        r => out.print("{r}"),
+    }
+    Ok(())
+}

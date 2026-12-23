@@ -1825,6 +1825,8 @@ Methods take the receiver by value and never modify it, except `push`, `truncate
 | `last_index_of(s)` | `Option[Int]`, byte offset of the last occurrence (`"a/b/c".last_index_of("/")` is `Some(3)`); an empty `s` is found at the end, `Some(len())` |
 | `bytes()` | `List[Int]`, each byte as 0-255; index it to scan a string fast |
 
+A text can be built piece by piece: `s = s + x` and `s = "{s}{x}"` add to the end of `s` in place while nothing else holds it, so building `n` bytes costs `O(n)`, as with `Bytes`. The same goes for a struct field (`p.title = p.title + x`), a list or map entry (`m[k] = m[k] + x`) and a `mut` parameter. A text something else holds is copied first, once.
+
 ### Bytes
 
 Binary data, kept apart from text so a byte buffer is never printed or concatenated as a string by mistake. Natively it is stored like a `Str`, so conversions cost one reference.
@@ -1860,7 +1862,7 @@ These change the bytes in place, so the receiver must be a `mut` place (E0205), 
 
 A read or a `put_` that does not fit inside the bytes panics with `4 bytes at offset 6 are out of range for bytes of length 8`: `put_` overwrites, it never grows the bytes, so append first (`b.push_all(bytes_of(0, 4))`) and write after.
 
-`+` concatenates, `==` and `<` compare byte by byte, and `Bytes` can be a map key. Building with `push` and `push_all` costs as much as the bytes built, where `+` in a loop copies everything each time. Capabilities still read and write `Str`; convert with `to_bytes()` and `to_str()`, which cost nothing when the bytes are held once.
+`+` concatenates, `==` and `<` compare byte by byte, and `Bytes` can be a map key. Building with `push` and `push_all` costs as much as the bytes built, and so does `b = b + x` in a loop (as with `Str`, below) while nothing else holds `b`. Capabilities still read and write `Str`; convert with `to_bytes()` and `to_str()`, which cost nothing when the bytes are held once.
 
 ### Int, Float, Float32, Bool
 
