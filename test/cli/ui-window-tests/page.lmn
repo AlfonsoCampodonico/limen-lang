@@ -1,0 +1,79 @@
+// A text that is written as it reads, of the std `ui` module, without a window,
+// and in one (test/ui.sh): a line that starts with "# " is a heading, "- " is
+// drawn as a dot, and a word in stars is bold, with no signs to be seen.
+use ui
+
+struct Page {
+    text: Str,
+    from: Int,
+    to: Int,
+    pressed: List[Int],
+}
+
+enum Msg {
+    Wrote(Str, Int, Int),
+    Pressed(Int),
+}
+
+fn view(p: Page) -> ui.Node[Msg] {
+    let (looks, blocks) = shape(p.text)
+    let d = { ui.draft("page", p.text, p.from, p.to) with looks: looks, blocks: blocks, size: 15.0, measure: 300.0 }
+    ui.Grow(ui.Page(d, "The page", |s, from, to| Wrote(s, from, to), |at| Pressed(at)))
+}
+
+fn shape(s: Str) -> (List[ui.Look], List[ui.Block]) {
+    let mut looks = []
+    let mut blocks = []
+    let mut at = 0
+    for line in s.split("\n") {
+        let end = at + line.len()
+        if line.starts_with("# ") {
+            looks.push({ ui.look(at, at + 2, ui.Faint) with shown: ui.Nothing })
+            if end > at + 2 { looks.push({ ui.look(at + 2, end, ui.Plain) with size: 1.6, bold: true }) }
+            blocks.push({ ui.block(at, end) with before: 8.0, after: 4.0 })
+        } else if line.starts_with("- ") {
+            let dot = ui.picture(20.0, 16.0, [ui.Disc(8.0, 9.0, 3.0, ui.Accent)])
+            looks.push({ ui.look(at, at + 2, ui.Plain) with leads: true, shown: ui.Instead(dot, 4.0) })
+            blocks.push({ ui.block(at, end) with inset: 20.0, hang: 20.0, ground: Some(ui.Sheer(ui.Accent, 0.1)), side: Some(ui.Accent) })
+        } else {
+            let mut on = false
+            let mut from = at
+            for (i, c) in line.bytes().with_index() {
+                if c != 42 { continue }
+                if on { looks.push({ ui.look(from, at + i, ui.Red) with bold: true, italic: true, struck: true, ground: Some(ui.Sheer(ui.Yellow, 0.3)) }) }
+                looks.push({ ui.look(at + i, at + i + 1, ui.Faint) with shown: ui.Nothing })
+                (on, from) = (!on, at + i + 1)
+            }
+        }
+        at = end + 1
+    }
+    (looks, blocks)
+}
+
+fn step(mut p: Page, m: Msg) {
+    match m {
+        Wrote(s, from, to) => { (p.text, p.from, p.to) = (s, from, to) },
+        Pressed(at) => p.pressed.push(at),
+    }
+}
+
+fn first() -> Page { Page { text: "# é one\n\n- two\nsome *bold* words", from: 0, to: 0, pressed: [] } }
+
+fn main(root: Root) -> Result[(), IoError] {
+    let end = ui.run(root.ui, "Page", first(), channel(0), view, step)?
+    root.stdout.print("{end.from} {end.to} {end.pressed} [{end.text}]")
+    Ok(())
+}
+
+test "a page" {
+    let mut t = ui.start(first(), view, step)
+    assert(t.shows("# é one\n\n- two\nsome *bold* words"))
+    assert(t.press("The page", 11))
+    assert_eq(t.state.pressed, [10])
+    assert(!t.press("The page", 13))
+    assert(!t.press("Another", 10))
+    assert(t.write("The page", "- a", 3, 3))
+    assert(t.shows("- a"))
+    assert(t.press("The page", 0))
+    assert_eq(t.state.pressed, [10, 0])
+}

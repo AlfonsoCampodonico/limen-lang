@@ -79,3 +79,13 @@ test "names" {
     assert(t.click("Both"))
     assert_eq(t.state.way, 1)
 }
+
+test "sections, and places with others under them" {
+    let ps = [ui.Section("Work"), ui.Under(1, ui.Fold(true, ui.Place(ui.Folder, "Plans"))), ui.Under(2, ui.Inked(ui.Red, ui.Place(ui.Document, "May")))]
+    let mut t = ui.start(1, |at: Int| ui.Sidebar(ps, at, |i| i, ui.Label("at {at}")), |mut at: Int, i: Int| { at = i })
+    assert(!t.choose("Work"))
+    assert(t.choose("May"))
+    assert(t.shows("at 2"))
+    assert(t.choose("Plans"))
+    assert_eq(t.state, 1)
+}
