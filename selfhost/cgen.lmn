@@ -4147,6 +4147,7 @@ fn value_fns(mut self: Cg, t: types.Ty) -> List[Str] {
             }
         } else {
             let fs = self.fields_of(t)
+            let hides = lower.hides(self.ro, t)
             out.push("static {ct} {n}_dup({ct} v) \{")
             for (i, f) in fs.with_index() {
                 if !is_scalar(f.1) {
@@ -4173,7 +4174,12 @@ fn value_fns(mut self: Cg, t: types.Ty) -> List[Str] {
             out.push("}")
             out = out + ["static bool {n}_eq({ct} a, {ct} b) \{", "  (void)a; (void)b;"]
             for (i, f) in fs.with_index() {
-                let eq = self.binop(Eq, f.1, "a.f{i}", "b.f{i}", diag.nowhere())
+                // a secret text takes as long to compare wherever it differs
+                let eq = if hides && (f.1 == TStr || f.1 == TBytes) {
+                    "w_same(a.f{i}, b.f{i})"
+                } else {
+                    self.binop(Eq, f.1, "a.f{i}", "b.f{i}", diag.nowhere())
+                }
                 out.push("  if (!({eq})) return false;")
             }
             out.push("  return true;\n}")
@@ -4183,6 +4189,10 @@ fn value_fns(mut self: Cg, t: types.Ty) -> List[Str] {
                 _ => "",
             }
             let tuple = ast.is_tuple_name(name)
+            if hides {
+                out.push("  buf_puts(b, \"***\");\n}")
+                return out
+            }
             out.push("  buf_puts(b, {c_string(if tuple { "(" } else { name + " \{ " })});")
             for (i, f) in fs.with_index() {
                 out.push("  buf_puts(b, {c_string((if i > 0 { ", " } else { "" }) + if tuple { "" } else { f.0 + ": " })});")

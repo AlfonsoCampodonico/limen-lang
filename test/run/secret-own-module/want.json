@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "secret-own-module.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "secret.Secret { value: 1 } Ok([***])\n",
+  "stderr": "",
+  "exit": 0
+}

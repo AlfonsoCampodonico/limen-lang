@@ -229,6 +229,14 @@ void w_fuzz_text(WStr *a, WStr *b);
 #define w_fuzz_text(a, b) ((void)0)
 #endif
 static inline bool Str_eq(WStr *a, WStr *b) { w_fuzz_text(a, b); return a->len == b->len && memcmp(a->data, b->data, (size_t)a->len) == 0; }
+/* == of two secret texts (std's secret.Secret): it reads all of both, so
+   the time it takes says nothing of where they differ, only of their lengths */
+static inline bool w_same(WStr *a, WStr *b) {
+  if (a->len != b->len) return false;
+  volatile unsigned char d = 0;
+  for (int64_t i = 0; i < a->len; i++) d = (unsigned char)(d | ((unsigned char)a->data[i] ^ (unsigned char)b->data[i]));
+  return d == 0;
+}
 W_RT int Str_cmp(WStr *a, WStr *b);
 W_RT WStr *Str_concat(WStr *a, WStr *b);
 

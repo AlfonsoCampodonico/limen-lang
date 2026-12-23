@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "secret-in-tag.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0151",
+  "says": "`.reveal()` gives a secret's value"
+}

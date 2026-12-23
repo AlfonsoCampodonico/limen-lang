@@ -446,6 +446,9 @@ pub struct StructDecl {
     // `@derive(eq, show)`: each name with where it is written, and the
     // attribute's span (SPEC 4)
     pub derive: Option[(List[(Str, Span)], Span)],
+    // std's `secret.Secret`, which shows as `***` wherever a value prints
+    // (rename.lmn sets it: no other struct can have it)
+    pub hides: Bool,
 }
 
 // A C struct: its library, and its field types as written.

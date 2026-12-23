@@ -2188,6 +2188,7 @@ String interpolation and `to_str()` use these rules. At the top level a `Str` pr
 | enum | `None`, `Some(3)`, `Rect(2.0, 3.0)` |
 | function | `<fn>` |
 | capability | `<Net>` |
+| `secret.Secret` | `***`, and by itself in a string it is error E0201 (section 19, secret) |
 
 ## 14. Optimizations that affect observable behavior
 
@@ -2775,7 +2776,7 @@ The standard library is checked like a dependency. `src/std/limen.toml` lists th
 
 | Module | May take |
 | --- | --- |
-| `json`, `list`, `text`, `format`, `regex`, `errors`, `hex`, `base64`, `hash`, `csv`, `url`, `flags`, `compress`, `unicode`, `hpack`, `qpack`, `collections`, `toml`, `bigint`, `decimal`, `shape`, `prop` | nothing: pure |
+| `json`, `list`, `text`, `format`, `regex`, `errors`, `hex`, `base64`, `hash`, `csv`, `url`, `flags`, `compress`, `unicode`, `hpack`, `qpack`, `collections`, `toml`, `bigint`, `decimal`, `shape`, `prop`, `secret` | nothing: pure |
 | `arena` | nothing; trusted with the runtime's own helpers that open and close an arena, which change where values are kept and nothing a program can see |
 | `http` | `net` (Net, Conn) and `listen` (Listener, Conn); trusted with the runtime's own helper that writes a line to stderr, for a handler that panicked |
 | `time` | `clock` and `fs`, for `within` and `load_zone` alone |
@@ -3692,9 +3693,9 @@ URLs (RFC 3986): parsing one into its parts and back, percent-encoding, and quer
 | Item | Meaning |
 | --- | --- |
 | `type Port = Int where 0..=65535` | a port number (section 4, refined types) |
-| `struct Url { scheme, user, password, host, port: Option[Port], path, query, fragment }` | `scheme` lowercased, `host` without the brackets of an IPv6 address, `query` without its `?`, `fragment` without its `#`; a part that is not there is `""` (or `None`). `path`, `query` and `fragment` stay percent-encoded as written, since decoding `%2F` would change a path's meaning; `user` and `password` are decoded |
+| `struct Url { scheme, user, password, host, port: Option[Port], path, query, fragment }` | `scheme` lowercased, `password` a `secret.Secret[Str]` (below), so a `Url` prints without it, `host` without the brackets of an IPv6 address, `query` without its `?`, `fragment` without its `#`; a part that is not there is `""` (or `None`). `path`, `query` and `fragment` stay percent-encoded as written, since decoding `%2F` would change a path's meaning; `user` and `password` are decoded |
 | `parse(s) -> Result[Url, Str]` | an absolute URL or a reference without a scheme (`/a?b`, `//host/x`); a bad scheme, a port that is not a number up to 65535, an unclosed `[`, a `[` or `]` in a host not in brackets, a space in the host or a control character is an error naming the byte |
-| `u.to_str()` | the URL as text, `user` and `password` encoded; `(parse(s)?).to_str()` gives `s` back for URLs in the usual form, and always text that `parse` reads as the same `Url` (a path starting with `//` gets an empty host before it, `////x`) |
+| `u.to_str()` | the URL as text, `user` and `password` encoded, the password in full; `(parse(s)?).to_str()` gives `s` back for URLs in the usual form, and always text that `parse` reads as the same `Url` (a path starting with `//` gets an empty host before it, `////x`) |
 | `u.params() -> Result[List[(Str, Str)], Str]` | the query's pairs, as `parse_query` reads them |
 | `resolve(base: Url, ref: Str) -> Result[Url, Str]` | the URL that the reference `ref` names in the document at `base`, as RFC 3986 section 5.2 resolves it (a link's `href` made absolute): a reference with a scheme stands alone, `//host/x` keeps the base's scheme, `/x` replaces the path, `x` and `../x` go from the base's directory, `?q` and `#f` change only the query or the fragment. Dot segments are removed, and `..` stops at the root: with the base `http://a/b/c/d;p?q`, `"../g"` is `http://a/b/g` and `"../../../g"` is `http://a/g`. An error if `ref` does not parse or `base` has no scheme |
 | `resolve_str(base: Str, ref: Str) -> Result[Str, Str]` | the same on text: `resolve_str("https://x.org/docs/", "../img/a.png")` is `Ok("https://x.org/img/a.png")` |
@@ -4277,6 +4278,32 @@ let report = arena.run(|| summarize(json.parse(body)))
 - A block over about 500 bytes, such as a long string or a large list's items, is allocated as usual, inside or out.
 - `http` and `http2` run each request's handler (`fn(Request) -> Response`) in one. Handlers that hold the connection or the call (`serve_stream`, `serve_calls`) are not, since they may last; they can call `arena.run` for each piece of work.
 - It pays off where much is made and then dropped: on a 4-core x86-64 Linux VM, an http handler that parses and rewrites JSON took 18% less CPU time with 200 records and 29% less with 1,000, and as much as before for a small request.
+
+### secret
+
+Passwords, tokens and keys that stay out of logs, errors and panics.
+
+| Item | Meaning |
+| --- | --- |
+| `Secret[T]` | a `T` that does not show |
+| `hide[T](value: T) -> Secret[T]` | the value as a secret: `root.env.get("DB_PASSWORD").map(secret.hide)` |
+| `s.reveal()` | the value, an ordinary one again |
+| `s.map(f)` | the secret `f` makes of the value |
+
+```
+struct Config { user: Str, password: secret.Secret[Str] }
+
+let config: Config = json.decode(text)?
+log.info("starting with {config}")    // Config { user: "app", password: *** }
+login(config.user, config.password.reveal())
+```
+
+- Inside any value that prints, a secret is `***`, whatever its type and length: in a struct, a list, an `Option`, a `dyn` value, or as a type parameter. That covers logs, returned errors, `assert_eq`, and the values a failed `requires` or `ensures` shows, which also leaves out an operand that is a call of `reveal()`.
+- By itself in a string it is E0201: `"Bearer {token}"` would send `Bearer ***`, so it says `{token.reveal()}` or does not compile. A tagged string refuses one too (E0151).
+- The `json`, `yaml`, `toml`, `sql`, `postgres`, `mysql` and `protobuf` conversions read a secret as they read a plain `T`. When the value is not a `T`, the error names the place and the type and not what was found: `` `password`: expected Str; what was found is not shown, since it is a secret ``. A document that does not parse, or a column of another type than the field's, is the format's own error. Writing a value that holds a secret is E0212.
+- `==` works. For a `Str` or `Bytes` it takes the same time wherever the two differ (their lengths are not hidden), as `hash.equal` does. There is no order, so no `<` or `sort()`, and a secret cannot be a map key (E0201, E0113).
+- It guards against showing a secret by mistake, not against the program's own code or machine: a revealed value prints as any other, a debugger or a core dump shows the memory, which is not wiped, and the text a secret was read from is still a plain `Str`.
+- `url.Url` keeps its password in one, and a `kube.Client` its token.
 
 ### ui
 

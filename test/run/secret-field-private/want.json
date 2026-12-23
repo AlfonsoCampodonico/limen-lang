@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "secret-field-private.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0402",
+  "says": "field `value` of `secret.Secret` is private"
+}

@@ -1596,6 +1596,15 @@ fn operand(e: ast.Expr) -> List[ast.Expr] {
     }
 }
 
+// Whether `e` is a secret's value (std's `secret`), `password.reveal()`,
+// which the message leaves out.
+fn reveals(e: ast.Expr) -> Bool {
+    match e.desc {
+        EMethod(_, "reveal", _, []) => true,
+        _ => false,
+    }
+}
+
 // `requires failed: TEXT (a = {a}, xs.len() = {xs.len()})`
 fn message(src: Str, kind: Str, c: ast.Expr) -> ast.Expr {
     let whole = one_line(src, c.span)
@@ -1603,7 +1612,7 @@ fn message(src: Str, kind: Str, c: ast.Expr) -> ast.Expr {
     let mut shown: List[ast.Expr] = []
     for l in leaves(c) {
         let t = one_line(src, l.span)
-        if t != "" && !seen.contains(t) && t != whole {
+        if t != "" && !seen.contains(t) && t != whole && !reveals(l) {
             seen.push(t)
             shown.push(l)
         }
@@ -1613,7 +1622,7 @@ fn message(src: Str, kind: Str, c: ast.Expr) -> ast.Expr {
         parts.push(SPLit(" ("))
         for (i, l) in shown.with_index() {
             parts.push(SPLit((if i > 0 { ", " } else { "" }) + one_line(src, l.span) + " = "))
-            parts.push(SPExpr(l))
+            parts.push(SPExpr(made(EMethod(l, "shown$", l.span, []), l.span)))
         }
         parts.push(SPLit(")"))
     }

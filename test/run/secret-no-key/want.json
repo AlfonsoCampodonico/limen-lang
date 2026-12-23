@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "secret-no-key.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0113",
+  "says": "cannot be a map key"
+}

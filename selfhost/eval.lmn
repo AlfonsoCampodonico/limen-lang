@@ -1296,6 +1296,7 @@ fn show_into(self: Ev, mut out: List[Str], v: eval_value.Value, t: types.Ty, top
                 out.push(")")
             }
         },
+        (TNamed(..), VRec(_)) if lower.hides(self.ro, t) => out.push("***"),
         (TNamed(n, _), VRec(fs)) => {
             let fts = lower.field_types(self.ro, t)
             let tuple = ast.is_tuple_name(n)

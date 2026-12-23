@@ -1,8 +1,9 @@
+use secret
 use url
 
 fn main(root: Root) {
     let out = root.stdout
-    let base = url.parse("http://a/b/c/d;p?q") ?? url.Url { scheme: "", user: "", password: "", host: "", port: None, path: "", query: "", fragment: "" }
+    let base = url.parse("http://a/b/c/d;p?q") ?? url.Url { scheme: "", user: "", password: secret.hide(""), host: "", port: None, path: "", query: "", fragment: "" }
     let normal = [
         ("g:h", "g:h"), ("g", "http://a/b/c/g"), ("./g", "http://a/b/c/g"), ("g/", "http://a/b/c/g/"),
         ("/g", "http://a/g"), ("//g", "http://g"), ("?y", "http://a/b/c/d;p?y"), ("g?y", "http://a/b/c/g?y"),
@@ -34,7 +35,7 @@ fn main(root: Root) {
         out.print("{right}/{cases.len()}")
     }
     let u = url.resolve(base, "//user:pw@h:81/x/../y?z#f") ?? base
-    out.print("{u.user} {u.password} {u.host} {u.port} {u.path} {u.query} {u.fragment}")
+    out.print("{u.user} {u.password.reveal()} {u.host} {u.port} {u.path} {u.query} {u.fragment}")
     out.print("{url.resolve_str("http://example.com", "a/b")} {url.resolve_str("https://x.org/docs/", "../img/a.png")} {url.resolve_str("http://x/a/b", "?")}")
     out.print("{url.resolve_str("/relative", "x")} {url.resolve_str("http://a/b", "%zz")} {url.resolve_str("http://a/b", "1x:y")}")
     out.print("{url.remove_dot_segments("/a/b/c/./../../g")} {url.remove_dot_segments("mid/content=5/../6")} {url.remove_dot_segments("../a/./b/..")} {url.remove_dot_segments("/..")}")

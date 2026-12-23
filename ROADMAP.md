@@ -806,6 +806,10 @@ of it breaks code, so it can land in a 1.x.
   stays, and no rule is needed to keep it inside. An http handler that
   rewrites a JSON body of 1,000 records takes 29% less CPU time; a small
   request takes as much as before.
+- Secrets that stay out of logs. Done: `secret.Secret[T]` (SPEC.md section
+  19) prints as `***` inside any value and cannot be put in a string by
+  itself, so `reveal()` marks every place that sees one. `url.Url` keeps its
+  password in one, and `kube.Client` its token.
 - SIMD: vector types of fixed width (`Vec[Float32, 8]`), with the
   arithmetic on them compiled to the machine's vector instructions, as
   Zig's `@Vector` does, for hashing, parsing and compression. Done:

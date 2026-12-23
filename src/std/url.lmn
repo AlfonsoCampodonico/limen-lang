@@ -9,6 +9,7 @@
 // written, since decoding `%2F` in a path would change its meaning; decode
 // them with `decode` or `parse_query`. `user` and `password` are decoded.
 use hex
+use secret
 use text
 
 // A port number, 0 to 65535.
@@ -20,7 +21,8 @@ pub struct Url {
     // lowercased: `https`
     pub scheme: Str,
     pub user: Str,
-    pub password: Str,
+    // `***` when a Url prints; `to_str()` writes it
+    pub password: secret.Secret[Str],
     // without the brackets of an IPv6 address: `::1`
     pub host: Str,
     pub port: Option[Port],
@@ -42,7 +44,7 @@ pub fn parse(s: Str) -> Result[Url, Str] {
             return Err("url: a control character at byte {i}")
         }
     }
-    let mut u = Url { scheme: "", user: "", password: "", host: "", port: None, path: "", query: "", fragment: "" }
+    let mut u = Url { scheme: "", user: "", password: secret.hide(""), host: "", port: None, path: "", query: "", fragment: "" }
     let mut rest = s
     let mut at = 0
     // the fragment and the query come off the end first
@@ -104,7 +106,7 @@ fn read_authority(u: Url, authority: Str, at: Int) -> Result[Url, Str] {
                 None => (info, ""),
             }
             out.user = decode(user).map_error(|e| "{e} in the user")?
-            out.password = decode(password).map_error(|e| "{e} in the password")?
+            out.password = secret.hide(decode(password).map_error(|e| "{e} in the password")?)
             hostport = authority.slice(k + 1, authority.len())
             start = at + k + 1
         },
@@ -163,7 +165,7 @@ fn read_authority(u: Url, authority: Str, at: Int) -> Result[Url, Str] {
     if port_text != "" {
         let p = port_text.bytes()
         if !p.all(text.is_digit) || p.len() > 5 || (port_text.parse_int() ?? 0) > 65535 {
-            return Err("url: `{port_text}` is not a port number (0 to 65535) at byte {start + hostport.len() - port_text.len()}")
+            return Err("url: the port is not a number from 0 to 65535 at byte {start + hostport.len() - port_text.len()}")
         }
         out.port = Some(Port.from(port_text.parse_int() ?? 0)?)
     }
@@ -183,12 +185,12 @@ pub fn to_str(self: Url) -> Str {
     // `file:///etc/hosts`: an empty host is written when the path is
     // absolute, and before a path starting with `//`, which would read as
     // a host
-    if self.host != "" || self.user != "" || self.password != "" || self.port.is_some() || (self.scheme != "" && self.path.starts_with("/")) || self.path.starts_with("//") {
+    if self.host != "" || self.user != "" || self.password.reveal() != "" || self.port.is_some() || (self.scheme != "" && self.path.starts_with("/")) || self.path.starts_with("//") {
         out = out + "//"
-        if self.user != "" || self.password != "" {
+        if self.user != "" || self.password.reveal() != "" {
             out = out + encode(self.user)
-            if self.password != "" {
-                out = out + ":" + encode(self.password)
+            if self.password.reveal() != "" {
+                out = out + ":" + encode(self.password.reveal())
             }
             out = out + "@"
         }
@@ -244,7 +246,7 @@ pub fn default_port(scheme: Str) -> Option[Port] {
 //     resolve(base, "../g?y")    // base http://a/b/c/d;p?q: http://a/b/g?y
 pub fn resolve(base: Url, ref: Str) -> Result[Url, Str] {
     if base.scheme == "" {
-        return Err("url: the base `{base.to_str()}` has no scheme")
+        return Err("url: the base has no scheme")
     }
     let r = parse(ref)?
     // whether `ref` has an authority and a query, even an empty one, which
@@ -285,7 +287,7 @@ pub fn resolve_str(base: Str, ref: Str) -> Result[Str, Str] {
 // A relative path joined to the base's directory: everything up to its
 // last `/` (RFC 3986 section 5.2.3).
 fn merge(base: Url, path: Str) -> Str {
-    if base.path == "" && (base.host != "" || base.user != "" || base.password != "" || base.port.is_some()) {
+    if base.path == "" && (base.host != "" || base.user != "" || base.password.reveal() != "" || base.port.is_some()) {
         return "/" + path
     }
     match base.path.last_index_of("/") {
