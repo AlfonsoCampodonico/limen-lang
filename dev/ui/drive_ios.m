@@ -7,7 +7,7 @@ static void drive_choose(char kind, NSString *name, void (^then)(NSURL *));
 #define UI_BOARD [UIPasteboard pasteboardWithName:@"limen-ui-drive" create:YES]   // the user's clipboard stays as it is
 #import "../../src/runtime/limen_ui_ios.m"
 static int shot;
-static BOOL wide;
+static BOOL ipad;
 static char *picks;
 // what the user picks: UI_PICK has the paths, "" for none
 static void drive_choose(char kind, NSString *name, void (^then)(NSURL *)) {
@@ -39,9 +39,9 @@ static void picture(void) {
   if (![d writeToFile:to atomically:NO]) fprintf(stderr, "ui drive: no picture at %s\n", to.UTF8String);
 }
 static void shape(void) {
-  CGSize z = wide ? CGSizeMake(1024, 768) : CGSizeMake(390, 844);
+  CGSize z = ipad ? CGSizeMake(1024, 768) : CGSizeMake(390, 844);
   ui_scene.sizeRestrictions.minimumSize = ui_scene.sizeRestrictions.maximumSize = z;
-  ui_glass.traitOverrides.horizontalSizeClass = wide ? UIUserInterfaceSizeClassRegular : UIUserInterfaceSizeClassCompact;
+  ui_glass.traitOverrides.horizontalSizeClass = ipad ? UIUserInterfaceSizeClassRegular : UIUserInterfaceSizeClassCompact;
 }
 static void on_canvas(LimenCanvas *v, char step, const char *text) {
   double at[4] = { 0 };
@@ -63,7 +63,7 @@ static void press(UIControl *b) {
 }
 static void act(const char *c) {
   LimenWin *first = ui_wins[@0];
-  if (c[0] == 'l') { wide = !wide; shape(); return; }
+  if (c[0] == 'l') { ipad = !ipad; shape(); return; }
   if (c[0] == 'm') { line(atoi(c + 1)); return; }
   if (c[0] == 'b') {
     for (UIBarButtonItem *b in first.screens[(NSUInteger)MAX(first.at, 0)].viewControllers.firstObject.navigationItem.rightBarButtonItems)
@@ -139,7 +139,7 @@ static void tick(void) {
   act(op + 1);
 }
 __attribute__((constructor)) static void drive(void) {
-  wide = getenv("UI_WIDE") != NULL;
+  ipad = getenv("UI_WIDE") != NULL;
   picks = strdup(getenv("UI_PICK") ?: "");
   left = strdup(getenv("UI_SCRIPT") ?: "");
   acted = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);

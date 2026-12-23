@@ -19,10 +19,10 @@ mkdir -p "$app/MacOS"
 : "${UI_SHOT:=$out/shot}"
 export UI_SCRIPT UI_SHOT
 sdk=$(xcrun --sdk macosx --show-sdk-path)
-target="-target $(uname -m)-apple-ios17.0-macabi -isysroot $sdk -iframework $sdk/System/iOSSupport/System/Library/Frameworks -L$sdk/System/iOSSupport/usr/lib"
+target="-target $(uname -m)-apple-ios17.0-macabi -isysroot $sdk -iframework $sdk/System/iOSSupport/System/Library/Frameworks"
 "$limen" build --emit-c "$program" -o "$out/program" > /dev/null
 clang $target -g -Wall -Wno-unused-function -fobjc-arc -c "$here/drive_ios.m" -o "$out/drive.o"
-clang $target -O1 -fwrapv -ffp-contract=off -fexceptions -w -o "$app/MacOS/Limen" "$out/program.c" "$out/drive.o" \
+clang $target -O1 -fwrapv -ffp-contract=off -fexceptions -w -o "$app/MacOS/Limen" "$out/program.c" "$out/drive.o" -L"$sdk/System/iOSSupport/usr/lib" \
   -framework UIKit -framework UniformTypeIdentifiers -framework QuartzCore
 cat > "$app/Info.plist" <<'P'
 <?xml version="1.0" encoding="UTF-8"?>
