@@ -1,0 +1,14 @@
+use geo
+
+pub fn weigh(self: geo.P, by: Int) -> Int {
+    let mut total = 0
+    let mut i = 0
+    while i < by {
+        total = total + self.x * i + geo.area(self)
+        i = i + 1
+        // long enough that a build may leave it unchecked
+    }
+    total
+}
+
+pub fn go() -> Int { geo.P { x: 2 }.weigh(3) }

@@ -1,0 +1,34 @@
+{
+ "kind": "steps",
+ "steps": [
+  {
+   "run": [
+    "limen",
+    "run",
+    "main.lmn"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache"
+   },
+   "exit": 0,
+   "stdout": "39 45\n"
+  },
+  {
+   "write": {
+    "geo.lmn": "pub struct P { pub x: Int }\n\npub fn area(p: P) -> Int {\n    let a = p.x * p.x\n    let b = a + 1\n    let c = b + 2\n    let d = c + 1\n    a + d\n}\n"
+   }
+  },
+  {
+   "run": [
+    "limen",
+    "run",
+    "main.lmn"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache"
+   },
+   "exit": 0,
+   "stdout": "42 47\n"
+  }
+ ]
+}
