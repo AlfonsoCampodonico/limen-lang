@@ -145,6 +145,16 @@ What each file does, in pipeline order:
   engine's (about 1 MB), and `eval.max_depth` (1200 calls) stops a
   program before it. `check.sh` compares it with the native binary on
   `tests/eval` and the repository's programs.
+- `repl.lmn` is `limen repl`. Each entry becomes a function of a program
+  of its own, the declarations so far and the entry, with the session's
+  variables as parameters; it goes through the loader, the checker and
+  the lowering as any program does, and `eval.Session` runs it and keeps
+  the values. A function value belongs to the program that made it, so
+  `eval.World` keeps those programs while a variable reaches them.
+  `eval_host.lmn` is the files, environment, programs and connections an
+  entry reaches, on capabilities `limen.lmn` narrowed to the grants (the
+  tool holds `net=*` for it; `limen` links no OpenSSL, so there is no
+  TLS). `lineedit.lmn` reads a line at a terminal, set through `stty`.
 - `../dev/wasm` builds this compiler to WebAssembly (`build.sh`: its C
   from `_build/limen`, clang for `wasm32-wasip1` with the runtime's
   `LIMEN_WASM` mode), runs it in node through the WASI shim the

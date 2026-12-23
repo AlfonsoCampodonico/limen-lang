@@ -1,0 +1,12 @@
+root.fs.read("f.txt")?
+root.fs.write("new.txt", "a")
+root.fs.read("../near.lmn")
+let sub = root.fs.under("sub")
+root.fs.make_dir("sub")
+sub.write("g.txt", "deep")
+root.fs.read("sub/g.txt")?
+root.env.get("REPL_TEST")
+root.env.get("PATH")
+(root.exec.run("echo", ["one", "two"])?).stdout
+root.exec.run("echo", ["three"])
+root.exec.run("ls", [])

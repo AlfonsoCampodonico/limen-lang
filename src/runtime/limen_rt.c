@@ -2080,8 +2080,8 @@ W_RT void w_usage(const char *m) {
 #ifdef LIMEN_TOOL
 /* Built with -DLIMEN_TOOL (dev/compiler-c.sh bin), the program is `limen`
    itself, the compiler written in Limen: it reads every argument as its
-   own (root.args()), holds every file, variable and program (fs=/, env=*,
-   exec=*) without the operating-system sandbox, as the compiler that
+   own (root.args()), holds every file, variable, program and host (fs=/,
+   env=*, exec=*, net=*: `limen repl` hands on what it is granted) without the operating-system sandbox, as the compiler that
    ships with Limen did when the OCaml `limen` started it, and finds the
    working directory in PWD, set here from getcwd. git never stops to ask
    for a password, and LIMEN_BIN names this executable, for `limen lsp`
@@ -2100,14 +2100,18 @@ static void w_tool_init(int argc, char **argv) {
   }
   g_args = argv + 1;
   g_nargs = argc - 1;
-  /* The CLI may style explicit help written to stdout. */
+  /* The CLI may style explicit help written to stdout, and `limen repl`
+     edits lines typed at a terminal. */
   setenv("LIMEN_STDOUT_TTY", isatty(STDOUT_FILENO) ? "1" : "0", 1);
+  setenv("LIMEN_STDIN_TTY", isatty(STDIN_FILENO) ? "1" : "0", 1);
   g_no_sandbox = true;
   g_fs_root = w_strdup("/");
   g_env = (char **)w_realloc(g_env, sizeof(char *));
   g_env[g_nenv++] = w_strdup("*");
   g_exec = (char **)w_realloc(g_exec, sizeof(char *));
   g_exec[g_nexec++] = w_exec_entry("*");
+  g_hosts = (char **)w_realloc(g_hosts, sizeof(char *));
+  g_hosts[g_nhosts++] = w_strdup("*");
   char cwd[PATH_MAX];
   if (getcwd(cwd, sizeof cwd)) setenv("PWD", cwd, 1);
   setenv("GIT_TERMINAL_PROMPT", "0", 1);

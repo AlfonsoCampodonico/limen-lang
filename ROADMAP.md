@@ -1052,6 +1052,12 @@ frames can hang or crash the program, and the debug backend does better.
   `DEVELOPER_DIR` is unset; reading it through `Fs` would need a grant on
   `/var/db` for every build, and an `Fs` holds one directory).
 
+- A REPL (done: `limen repl` keeps variables and declarations between
+  entries and runs each once, in the evaluator `limen eval` has, with
+  files, the environment, programs and plain TCP and HTTP behind the same
+  grants as `limen run`). Not there: tasks and channels, C calls, TLS and
+  `Listen`, and stopping an entry that runs without ending the session.
+
 ## Before any change
 
 `sh bootstrap/build.sh`, `python3 test/run.py --limen _build/limen` and

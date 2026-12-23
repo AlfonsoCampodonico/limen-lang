@@ -1,0 +1,111 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "values, declarations and variables across entries",
+      "run": [
+        "limen",
+        "repl",
+        "--",
+        "a1"
+      ],
+      "stdin_cmd": "cat values.txt",
+      "exit": 1,
+      "stdout": "it: Int = 3\nx: Int = 5\nxs: List[Int] = [1, 2, 3]\nit: List[Int] = [1, 2, 3, 5]\nit: Int = 4\nit: List[Int] = [2, 4, 6, 10]\nf: fn(Int) -> Int\nx: Str = \"shadowed\"\nit: Int = 15\nit: Int = 15\na: Int = 1\nb: Str = \"é→\"\nit: Str = \"é→\"\nit: Int = 3\nit: json.Value = Arr([Int(1), Int(2)])\nsq: Sq = Sq { n: 4 }\ns: dyn Shape = Sq { n: 4 }\nforgot `sq`, of the type declared before\nit: Int = 16\nit: Int = 16\nit: Int = 6\ncalls: Map[_, _] = {}\ncalls: Map[Str, fn(Int) -> Int] = {}\nit: Int = 2\nit: List[Int] = [2, 4]\none\n0\n1\nit: Option[Str] = Some(\"this line is the program's\")\nit: List[Str] = [\"a1\"]\nList[Str]\nit: List[Str] = [\"a1\"]\nx: Str = \"shadowed\"\nxs: List[Int] = [1, 2, 3, 5]\nf: fn(Int) -> Int\na: Int = 1\nb: Str = \"é→\"\ns: dyn Shape = Sq { n: 4 }\ncalls: Map[Str, fn(Int) -> Int] = {\"add\": <fn(Int) -> Int>}\n",
+      "stderr": "error[E0101]: unknown name `sq`\n  --> repl[26]:1:1\n   |\n 1 | sq\n   | ^^\n  = help: did you mean `s`?\n`calls` is not kept, as not all of its type is known: write it, `let calls: TYPE = ...`\nerror[E0101]: unknown name `xs`\n  --> repl[40]:1:1\n   |\n 1 | xs\n   | ^^\n"
+    },
+    {
+      "name": "an entry that fails leaves the variables as they were",
+      "run": [
+        "limen",
+        "repl"
+      ],
+      "stdin_cmd": "cat wrong.txt",
+      "exit": 1,
+      "stdout": "n: Int = 1\nit: Int = 1\nit: Int = 1\nit: Int = 1\nit: Result[Str, IoError] = Err(Denied(\"fs: no directory is granted (start the REPL with --grant fs=DIR)\"))\nit: Option[Str] = None\nit: Result[ProcessOutput, IoError] = Err(Denied(\"exec: `echo` is not granted\"))\nit: Result[Conn, IoError] = Err(Denied(\"net: 127.0.0.1:1 is not granted\"))\nit: Int = 1\n",
+      "stderr": "panic: division by zero\n  --> repl[2]:1:8\nerror[E0101]: unknown name `foo`\n  --> repl[4]:1:9\n   |\n 1 | let y = foo\n   |         ^^^\nerror[E0101]: unknown name `helper`\n  --> repl[5]:1:22\n   |\n 1 | fn use_it() -> Int { helper(1) }\n   |                      ^^^^^^\nerror[E0201]: `use_it` returns `Int`, but its body has type `Str`\n  --> repl[7]:2:5\n   |\n 2 |     helper(1)\n   |     ^^^^^^^^^\nerror[E0201]: expected `Str`, found `Int`\n  --> repl[7]:2:12\n   |\n 2 |     helper(1)\n   |            ^\npanic: index 5 is out of range for a list of length 1\n  --> repl[10]:1:1\nerror: no\npanic: index 0 is out of range for a list of length 0\n  --> repl[13]:2:5\nerror: more than 20000 nested calls\npanic: the REPL does not have channels\n  --> repl[17]:1:1\npanic: the REPL does not have tasks\n  --> repl[18]:1:1\npanic: the REPL does not have TLS: `limen run` has it\n  --> repl[19]:1:1\npanic: the REPL does not have the Listen capability\n  --> repl[20]:1:1\nerror[E0002]: unterminated string literal\n  --> repl[25]:1:1\n   |\n 1 | \"never closed\n   | ^^^^^^^^^^^^^\nunknown command :nope; :help lists them\n"
+    },
+    {
+      "name": "files, variables and programs, as granted",
+      "run": [
+        "limen",
+        "repl",
+        "--grant",
+        "fs=fixture",
+        "--grant",
+        "env=REPL_TEST",
+        "--grant",
+        "exec=echo one"
+      ],
+      "env": {
+        "REPL_TEST": "yes"
+      },
+      "stdin_cmd": "cat granted.txt",
+      "exit": 0,
+      "stdout": "it: Str = \"hi\\n\"\nit: Result[(), IoError] = Ok(())\nit: Result[Str, IoError] = Err(Denied(\"fs: path escapes the granted directory\"))\nsub: Fs\nit: Result[(), IoError] = Ok(())\nit: Result[(), IoError] = Ok(())\nit: Str = \"deep\"\nit: Option[Str] = Some(\"yes\")\nit: Option[Str] = None\nit: Str = \"one two\\n\"\nit: Result[ProcessOutput, IoError] = Err(Denied(\"exec: `echo` is not granted with these arguments\"))\nit: Result[ProcessOutput, IoError] = Err(Denied(\"exec: `ls` is not granted\"))\n",
+      "stderr": ""
+    },
+    {
+      "name": "limen.toml's grants",
+      "run": [
+        "limen",
+        "repl"
+      ],
+      "cwd": "granted",
+      "env": {
+        "REPL_TEST": "t"
+      },
+      "stdin_cmd": "cat in.txt",
+      "exit": 1,
+      "stdout": "it: Option[Str] = Some(\"t\")\n",
+      "stderr": "panic: the REPL does not have the Listen capability\n  --> repl[2]:1:1\n"
+    },
+    {
+      "name": "the network, as granted",
+      "run": [
+        "python3",
+        "net.py"
+      ],
+      "exit": 0,
+      "stdout": "it: Int = 200\nit: Str = \"hello /b\"\nc: Conn\nall: Str = \"\"\nit: Str = \"hello /c\"\nit: Result[HttpResponse, IoError] = Err(Denied(\"net: 127.0.0.1:1 is not granted\"))\nit: Bool = true\nexit 0\n",
+      "stderr": ""
+    },
+    {
+      "name": "a terminal: editing, history, Ctrl-C and Ctrl-D",
+      "run": [
+        "python3",
+        "terminal.py"
+      ],
+      "exit": 0,
+      "stdout": "banner: True\nvalue: ['it: Int = 3']\nleft, insert: ['it: Int = 3']\nup twice: ['it: Int = 3']\nhome, end: ['it: Str = \"ab\"']\nctrl-w, ctrl-u, backspace: ['it: Str = \"one three\"']\na character of two bytes: ['it: Str = \"è\"']\nctrl-c drops: ['^C']\npasted: ['a: Int = 40', 'b: Int = 2', 'it: Int = 42']\nthe program's own line: ['typed', 'it: Option[Str] = Some(\"typed\")']\nctrl-d: 0\n",
+      "stderr": ""
+    },
+    {
+      "name": "a FILE",
+      "run": [
+        "limen",
+        "repl",
+        "near.lmn"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "limen: repl takes --grant, and no FILE"
+      ]
+    },
+    {
+      "name": "a grant it does not have",
+      "run": [
+        "limen",
+        "repl",
+        "--grant",
+        "listen=127.0.0.1:0"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "limen: the REPL does not take listen"
+      ]
+    }
+  ]
+}
