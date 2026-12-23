@@ -1783,11 +1783,12 @@ W_RT void Cap_revoke(WCap *k) {
 char **g_hosts;
 int g_nhosts;
 char *g_fs_root;
-bool g_ui, g_ui_files;
+bool g_ui, g_ui_files, g_ui_clip;
 const WUiHooks *w_ui_hooks;
 W_RT bool Cap_ui_allows(WCap *c, WStr *what) {
   (void)c;
-  return (g_ui && what->len == 6 && memcmp(what->data, "window", 6) == 0) || (g_ui_files && what->len == 5 && memcmp(what->data, "files", 5) == 0);
+  return (g_ui && what->len == 6 && memcmp(what->data, "window", 6) == 0) || (g_ui_files && what->len == 5 && memcmp(what->data, "files", 5) == 0)
+         || (g_ui_clip && what->len == 9 && memcmp(what->data, "clipboard", 9) == 0);
 }
 bool g_fs_ro;
 char **g_listen;
@@ -1971,8 +1972,10 @@ W_RT void w_init(int argc, char **argv) {
       g_ui = true;
     } else if (strcmp(g, "ui=files") == 0) {
       g_ui_files = true;
+    } else if (strcmp(g, "ui=clipboard") == 0) {
+      g_ui_clip = true;
     } else if (strncmp(g, "ui=", 3) == 0) {
-      w_usage("ui grant: write ui=window or ui=files");
+      w_usage("ui grant: write ui=window, ui=files or ui=clipboard");
     } else w_usage("unknown grant");
   }
   /* restrict the whole process to the grants (limen_sandbox.h), before any

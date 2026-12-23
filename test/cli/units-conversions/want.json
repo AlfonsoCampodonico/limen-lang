@@ -1,0 +1,34 @@
+{
+ "kind": "steps",
+ "steps": [
+  {
+   "run": [
+    "limen",
+    "run",
+    "main.lmn"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache"
+   },
+   "exit": 0,
+   "stdout": "{\"x\":1}5{\"name\":\"n\",\"y\":2}\n"
+  },
+  {
+   "write": {
+    "m1.lmn": "use json\n\nstruct A {\n    x: Int,\n}\n\nstruct C {\n    z: Int,\n}\n\npub fn go() -> Str {\n    let c = C { z: 5 }\n    json.encode(A { x: 1 }) + json.encode(c)\n}\n"
+   }
+  },
+  {
+   "run": [
+    "limen",
+    "run",
+    "main.lmn"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache"
+   },
+   "exit": 0,
+   "stdout": "{\"x\":1}{\"z\":5}{\"name\":\"n\",\"y\":2}\n"
+  }
+ ]
+}

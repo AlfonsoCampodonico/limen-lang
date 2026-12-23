@@ -60,7 +60,7 @@
       ],
       "exit": 2,
       "stderr_has": [
-        "ui grant: write ui=window or ui=files"
+        "ui grant: write ui=window, ui=files or ui=clipboard"
       ]
     }
   ]

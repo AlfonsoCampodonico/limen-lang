@@ -1236,7 +1236,7 @@ Memory is managed by reference counting, natively, with no garbage collector (`a
 | `root.listen` | `Listen` | only with `--grant listen=HOST[:PORT]` (repeatable); with `/udp` after it, for UDP (section 10) |
 | `root.exec` | `Exec` | only with `--grant exec=PROGRAM` (repeatable), `--grant 'exec=PROGRAM ARGS\|ARGS...'` (that program with arguments starting with one of those, below) or `--grant exec=*` |
 | `root.foreign` | `Foreign` | only with `--grant foreign=LIB` (repeatable, or several at once: `foreign=z,sqlite3`) or `--grant foreign=*`: calls into C libraries |
-| `root.ui` | `Ui` | windows on the desktop, only with `--grant ui=window`, and files its user picks in a dialog, only with `--grant ui=files`: the `ui` module (section 19), experimental |
+| `root.ui` | `Ui` | windows on the desktop, only with `--grant ui=window`, files its user picks in a dialog, only with `--grant ui=files`, and the clipboard, only with `--grant ui=clipboard`: the `ui` module (section 19), experimental |
 
 `root.args()` is the `List[Str]` of command-line arguments after `--`: `limen run app.lmn -- a b`.
 
@@ -1477,7 +1477,7 @@ What the kernel enforces:
 
 A program granted `ui=window` that uses the `ui` module gets a little more on Linux: its connection to the Wayland compositor, made before the restriction since a program without `Net` cannot open a socket afterwards, and reading and writing the graphics devices (`/dev/dri`). The desktop's D-Bus services stay out of reach. For screen readers the program starts itself once more before the restriction: that second process stays outside it, runs none of the program's code, holds the connection to the accessibility bus, over which a program could read every other window and press keys in it, and passes on only what being read takes: the program making its own window known, telling of its changes and answering what it is asked (section 19, `ui`). On macOS nothing is added. One granted `ui=files` starts itself once more in the same way: that process only shows the file dialogs the program asks for and passes back, opened, the files the user picks.
 
-What stays in Limen's own checks, not the kernel's: which hosts and TCP ports `Net` and `Listen` allow (the kernel allows all TCP once either is granted), and which hosts for UDP, which of the programs in system locations `Exec` may run and with which arguments, which variables `Env` shows, `Fs`'s refusal of `..` and absolute paths (the kernel sees only the resolved file), and everything inside the process: C code with the foreign grant can still read and corrupt the program's own memory, and through it every capability the program holds.
+What stays in Limen's own checks, not the kernel's: which hosts and TCP ports `Net` and `Listen` allow (the kernel allows all TCP once either is granted), and which hosts for UDP, which of the programs in system locations `Exec` may run and with which arguments, which variables `Env` shows, whether `Ui` may use the clipboard, `Fs`'s refusal of `..` and absolute paths (the kernel sees only the resolved file), and everything inside the process: C code with the foreign grant can still read and corrupt the program's own memory, and through it every capability the program holds.
 
 How:
 
@@ -4685,6 +4685,8 @@ fn add_from(desk: Ui, inbox: Chan[Msg]) -> Result[(), IoError] {
 }
 ```
 
+**Clipboard.** Under `--grant ui=clipboard`, `ui.copy(ui, text) -> Result[(), IoError]` puts text on the clipboard and `ui.paste(ui) -> Result[Option[Str], IoError]` gives the text there, whichever program it is from, or `None` when there is none. The user's own copying and pasting in a `Field` needs no grant: the text goes where the user puts it. Both take an open window (`Err(Failed)` without one, `Err(Denied)` without the grant). On Linux a window sees the clipboard while the user is in it, and what a program copied goes when it ends, unless the desktop keeps it. macOS may ask the user before a program pastes, and `paste` waits for the answer, so it belongs in a task and not in `step`.
+
 **Windows.** A `ui.Window[M]` is `{ key: Str, title: Str, close: M, content: Node[M] }`, and is there while the view has it: a `step` opens a window by changing the state, and the view shows it for that state. `key` says which window it is from one view to the next (a key given twice counts once), so its title and content can change while it stays. Its close button sends `close`, and the window goes when the view leaves it out; until then it stays. Closing the first window ends `run`, and the others go with it. A window's `content` can have `Menus` of its own. macOS has one menu bar, with the menus of the window in front, or the first window's when that one has none.
 
 ```
@@ -4799,7 +4801,7 @@ A change that needs any of these waits for 2.0.
 The core language is close to complete; what is missing is mostly around it.
 
 - Platforms: no Windows (fibers, the poller and the sandbox are macOS and Linux only); `limen build --target` makes programs for Linux and for macOS on Apple silicon, not for Intel Macs, and WebAssembly (section 17), without C libraries but SQLite, sockets or more than one thread; `limen test` and `limen run` are for this machine only.
-- Desktop windows (`ui`, section 19) are experimental: no dialogs for folders, drawing or clipboard, and on Linux no X11.
+- Desktop windows (`ui`, section 19) are experimental: no dialogs for folders and no drawing, and on Linux no X11.
 - Standard library: no compatibility normal forms (NFKC, NFKD) or locale-specific case rules in `unicode`; no compression or connection balancing in `grpc`.
 - Tooling: `limen fmt --edition` waits for a second edition to move to.
 - Distribution: releases for macOS on Apple silicon (Homebrew) and Linux on x86-64 and arm64 (a signed apt repository, `.deb`s and tarballs).

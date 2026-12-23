@@ -3,7 +3,8 @@
 # platform's toolkit and worked by a script (dev/ui/drive.sh) inside the
 # sandbox, must leave the list it was given. Two items of it come from a file
 # outside the folder the program was granted, picked in the platform's dialog,
-# and a copy goes to another; the last dialog is cancelled. The examples' own tests too.
+# and a copy goes to another; the last dialog is cancelled. Then the list is copied
+# and pasted, which leaves it twice. The examples' own tests too.
 #   sh test/ui.sh LIMEN
 # On Linux it needs GTK 4's development files, weston, whose headless
 # backend is the Wayland session, and dbus and at-spi2-core for the screen
@@ -33,10 +34,10 @@ cd "$tmp/work"
 ( sleep 60; kill $$ ) > /dev/null 2>&1 &
 clock=$!
 sh "$root/dev/ui/drive.sh" "$limen" "$root/examples/todo_app.lmn" \
-  "3000 tf0 one;3500 e;4000 tf0 two;4500 e;5000 xf0 three;6000 kk0;6300 s2;6400 s0;6500 b3;7000 m1;7500 m2;8000 m1;8500 q" --grant fs=. || { echo "ui: the program failed"; exit 1; }
+  "3000 tf0 one;3500 e;4000 tf0 two;4500 e;5000 xf0 three;6000 kk0;6300 s2;6400 s0;6500 b3;7000 m1;7500 m2;8000 m1;8500 m12;9000 m13;9500 q" --grant fs=. || { echo "ui: the program failed"; exit 1; }
 kill $clock 2>/dev/null || true
 got=$(cat todo.json)
-want='[{"text":"two","done":false},{"text":"three","done":false},{"text":"four","done":false},{"text":"five","done":true}]'
+want='[{"text":"two","done":false},{"text":"three","done":false},{"text":"four","done":false},{"text":"five","done":true},{"text":"two","done":false},{"text":"three","done":false},{"text":"four","done":false},{"text":"five","done":true}]'
 [ "$got" = "$want" ] || { echo "ui: got $got"; echo "ui: want $want"; exit 1; }
 want=$(printf -- '- [ ] two\n- [ ] three\n- [ ] four\n- [x] five')
 [ "$(cat ../else/copy.md)" = "$want" ] || { echo "ui: the copy is"; cat ../else/copy.md; exit 1; }

@@ -2467,6 +2467,14 @@ fn plan_skips(p: loader.Program, tests: Bool, kept: Map[Str, Str], ran: Ran, mut
             }
         }
     }
+    // a file may have functions of more than one unit (a method on another
+    // module's type is in that module's unit): it is checked if one of its
+    // units is
+    for u in us.units.filter(|u| !u.lib && !skipped.contains(u.name)) {
+        for k in (us.own.get(u.name) ?? map()).keys() {
+            let _ = skip.remove(k)
+        }
+    }
     if run_again(p, us, ran, skipped, memo) { (map(), map()) } else { (skipped, skip) }
 }
 
@@ -3096,8 +3104,8 @@ fn check_grants(fs: Fs, place: disk.Place, gs: List[Str]) -> Result[List[Str], S
             }
             foreign = foreign + libs
         } else if kind == "ui" {
-            if v != "window" && v != "files" {
-                return Err("ui grant: write ui=window or ui=files")
+            if v != "window" && v != "files" && v != "clipboard" {
+                return Err("ui grant: write ui=window, ui=files or ui=clipboard")
             }
         } else if kind == "seed" {
             if v.parse_int().is_none() {

@@ -30,6 +30,7 @@
 // Windows need a grant, `--grant ui=window`; without it `run` gives
 // Err(Denied(...)). `open_file`, `edit_file` and `save_file` ask the user for
 // a file, under `--grant ui=files`, and give the program that file alone.
+// `copy` and `paste` reach the clipboard, under `--grant ui=clipboard`.
 // `start` runs the same three without a window, for tests.
 use list
 
@@ -45,6 +46,10 @@ foreign "limen_ui" {
     blocking fn limen_ui_file_write(id: Int, from: Bytes, n: Int) -> Int
     fn limen_ui_file_close(id: Int)
     fn limen_ui_why(e: Int) -> Str
+    blocking fn limen_ui_copy(text: Str, len: Int) -> Int
+    blocking fn limen_ui_paste() -> Int
+    fn limen_ui_pasted_size(id: Int) -> Int
+    fn limen_ui_pasted(id: Int, mut to: Bytes, n: Int)
 }
 
 // What a window shows. `M` is the program's message type: a widget holds
@@ -868,6 +873,43 @@ pub fn close(self: File) {
 
 fn count(self: File, n: Int) -> Result[Int, IoError] {
     if n < 0 { Err(Failed("{self.name}: {limen_ui_why(-n)}")) } else { Ok(n) }
+}
+
+// ---------- the clipboard ----------
+
+// Put `text` on the clipboard, in the place of what the user had there. The
+// user's own copying and pasting in a field needs neither this nor a grant.
+// On Linux it is gone when the program ends, unless the desktop keeps it.
+pub fn copy(ui: Ui, text: Str) -> Result[(), IoError] {
+    clip(ui, || limen_ui_copy(text, text.len()))?
+    Ok(())
+}
+
+// The text on the clipboard, whichever program it is from, or None when
+// there is none. It takes a window that is open, and on Linux one the user
+// is in: others see an empty clipboard. macOS may ask the user first, so
+// paste from a task of its own, not from `step`.
+pub fn paste(ui: Ui) -> Result[Option[Str], IoError] {
+    let id = clip(ui, || limen_ui_paste())?
+    if id < 0 {
+        return Ok(None)
+    }
+    let n = limen_ui_pasted_size(id)
+    let mut b = bytes_of(0, n)
+    limen_ui_pasted(id, mut b, n)
+    Ok(Some(b.to_str()))
+}
+
+// -1 is for no text; below it is what went wrong (limen_ui_clip.h).
+fn clip(ui: Ui, ask: fn() -> Int) -> Result[Int, IoError] {
+    if !ui.allows("clipboard") {
+        return Err(Denied("ui: the clipboard is not granted (--grant ui=clipboard)"))
+    }
+    match ask() {
+        -2 => Err(Failed("ui: the clipboard takes an open window")),
+        -3 => Err(Failed("ui: the clipboard did not answer")),
+        n => Ok(n),
+    }
 }
 
 // ---------- without a window, for tests ----------

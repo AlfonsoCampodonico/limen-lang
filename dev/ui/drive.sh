@@ -25,4 +25,4 @@ case "$(uname -s)" in
     libs=$(pkg-config --libs gtk4) ;;
 esac
 ${CC:-cc} -O1 -fwrapv -fexceptions -w -o "$out/program" "$out/program.c" "$out/drive.o" $libs -lm
-exec "$out/program" --grant ui=window --grant ui=files "$@"
+exec "$out/program" --grant ui=window --grant ui=files --grant ui=clipboard "$@"
