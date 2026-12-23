@@ -1,0 +1,17 @@
+fn f(xs: List[Int]) -> Result[Int, Str] {
+    for x in xs {
+        errdefer if x > 1 {
+            break
+        }
+    }
+    errdefer return Err("no")
+    errdefer {
+        let n = "3".parse_int()?
+    }
+    Ok(1)
+}
+
+fn values() -> Iter[Int] {
+    errdefer values()
+    yield 1
+}

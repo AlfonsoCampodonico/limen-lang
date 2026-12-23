@@ -116,7 +116,7 @@ grammar = {
             },
         },
         "keyword": {"patterns": [
-            {"match": r"\b(if|else|match|for|in|while|return|break|continue|select|defer|group|until)\b",
+            {"match": r"\b(if|else|match|for|in|while|return|break|continue|select|defer|errdefer|group|until)\b",
              "name": "keyword.control.limen"},
             {"match": r"\b(let|fn|struct|enum|interface)\b", "name": "storage.type.limen"},
             {"match": r"\b(mut|pub|dyn)\b", "name": "storage.modifier.limen"},

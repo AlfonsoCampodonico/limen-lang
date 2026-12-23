@@ -596,7 +596,7 @@ fn block(ix: Ix, mut acc: List[Occ], env: List[(Str, Str)], b: ast.Block) {
                 }
                 env = pat(ix, mut acc, env, p)
             },
-            SDefer(body) => block(ix, mut acc, env, body),
+            SDefer(_, body) => block(ix, mut acc, env, body),
             SLabelled(_, _, loop) => block(ix, mut acc, env, ast.Block { stmts: [loop], tail: None, span: loop.span }),
             SBreak | SContinue | SBreakTo(..) | SContinueTo(..) => {},
         }

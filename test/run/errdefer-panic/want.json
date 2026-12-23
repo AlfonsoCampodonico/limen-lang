@@ -1,0 +1,9 @@
+{
+  "kind": "panics",
+  "file": "errdefer-panic.lmn",
+  "grants": [],
+  "args": [],
+  "stderr_prefix": "undone\n",
+  "exit": 1,
+  "stdout": ""
+}

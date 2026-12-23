@@ -361,9 +361,9 @@ fn stmt(s: ast.Stmt, mut next: Int) -> ast.Stmt {
             }
             SLetElse(p, e, other)
         },
-        SDefer(body) => {
+        SDefer(when, body) => {
             let body = block(body, mut next)
-            SDefer(body)
+            SDefer(when, body)
         },
         SLabelled(l, lsp, inner) => SLabelled(l, lsp, stmt(inner, mut next)),
         SBreak | SContinue | SBreakTo(..) | SContinueTo(..) => s.desc,

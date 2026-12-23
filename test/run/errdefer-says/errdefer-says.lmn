@@ -1,0 +1,4 @@
+fn f() -> Result[Int, Str] {
+    errdefer return Err("no")
+    Ok(1)
+}

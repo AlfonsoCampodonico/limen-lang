@@ -350,7 +350,7 @@ fn block(mut lt: Lint, scope: Scope, b: ast.Block) {
                 let inner = pat(mut lt, scope, p, Variable, [e])
                 block(mut lt, inner, body)
             },
-            SDefer(body) => block(mut lt, scope, body),
+            SDefer(_, body) => block(mut lt, scope, body),
             SBreak | SContinue | SLetElse(..) | SWhileLet(..) | SLabelled(..) | SBreakTo(..) | SContinueTo(..) => {},
         }
     }

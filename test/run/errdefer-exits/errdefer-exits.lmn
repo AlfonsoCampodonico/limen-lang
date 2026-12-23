@@ -1,0 +1,166 @@
+// every way out of a function's block: `errdefer` runs only for the failing ones
+fn step(ok: Bool) -> Result[Int, Str] {
+    if ok { Ok(1) } else { Err("step") }
+}
+
+fn by_try(out: Stdout, ok: Bool) -> Result[Int, Str] {
+    defer out.print("  always")
+    errdefer out.print("  undo")
+    let n = step(ok)?
+    Ok(n + 1)
+}
+
+fn by_return(out: Stdout, how: Int) -> Result[Int, Str] {
+    errdefer out.print("  undo {how}")
+    if how == 0 {
+        return Err("no")
+    }
+    if how == 1 {
+        return Ok(1)
+    }
+    // known only when it runs
+    if how < 4 {
+        return step(how == 2)
+    }
+    step(how == 4)
+}
+
+// the block is the function's last value, through `if` and `match`
+fn by_value(out: Stdout, n: Int) -> Result[Int, Str] {
+    match n {
+        0 => {
+            errdefer out.print("  undo match")
+            Err("zero")
+        },
+        _ => if n == 1 {
+            errdefer out.print("  undo if")
+            step(false)
+        } else if n == 2 {
+            errdefer out.print("  undo else if")
+            step(false)
+        } else {
+            errdefer out.print("  undo else")
+            step(true)
+        },
+    }
+}
+
+fn find(out: Stdout, xs: List[Int], x: Int) -> Option[Int] {
+    errdefer out.print("  not found")
+    let first = xs.get(0)?
+    if first == x { Some(0) } else { None }
+}
+
+// Ok(None) is a success
+fn outer_only(out: Stdout) -> Result[Option[Int], Str] {
+    errdefer out.print("  never")
+    Ok(None)
+}
+
+// blocks that end while the function goes on
+fn goes_on(out: Stdout) -> Result[Int, Str] {
+    let r = {
+        errdefer out.print("  never: a value, not the function's")
+        step(false)
+    }
+    for i in 0..<4 {
+        errdefer out.print("  undo round {i}")
+        if i == 0 {
+            continue
+        }
+        if i == 2 {
+            break
+        }
+    }
+    for i in 0..<2 {
+        errdefer out.print("  undo round {i}")
+        step(i == 0)?
+    }
+    r
+}
+
+fn order(out: Stdout, ok: Bool) -> Result[(), Str] {
+    defer out.print("  1 defer")
+    errdefer out.print("  2 errdefer")
+    defer out.print("  3 defer")
+    errdefer out.print("  4 errdefer")
+    step(ok)?
+    errdefer out.print("  never: after the step")
+    Ok(())
+}
+
+fn no_result(out: Stdout, n: Int) -> Int {
+    errdefer out.print("  undo {n}")
+    if n == 0 {
+        panic("zero")
+    }
+    10 / n
+}
+
+// a panic in a deferred body is a failure for what is around it
+fn cleanup_panics(out: Stdout) -> Result[Int, Str] {
+    errdefer out.print("  undo after the cleanup's panic")
+    defer panic("cleanup")
+    Ok(1)
+}
+
+fn latest(out: Stdout) -> Result[Int, Str] {
+    let mut made: List[Str] = []
+    errdefer {
+        for m in made {
+            out.print("  delete {m}")
+        }
+    }
+    for name in ["a", "b", "c"] {
+        made.push(name)
+        if name == "b" {
+            let _ = step(false)?
+        }
+    }
+    Ok(made.len())
+}
+
+fn same[T](out: Stdout, x: T) -> T {
+    errdefer out.print("  undo generic")
+    x
+}
+
+fn convert(out: Stdout) -> Result[Int, dyn Error] {
+    errdefer out.print("  undo dyn")
+    step(false)? "converting"
+    Ok(1)
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print("{by_try(out, true)}")
+    out.print("{by_try(out, false)}")
+    for how in 0..<6 {
+        out.print("{how} {by_return(out, how)}")
+    }
+    for n in 0..<4 {
+        out.print("{n} {by_value(out, n)}")
+    }
+    out.print("{find(out, [], 1)}")
+    out.print("{find(out, [2], 1)}")
+    out.print("{find(out, [1], 1)}")
+    out.print("{outer_only(out)}")
+    out.print("{goes_on(out)}")
+    out.print("{order(out, true)}")
+    out.print("{order(out, false)}")
+    out.print("{no_result(out, 5)}")
+    out.print("{catch(|| no_result(out, 0))}")
+    out.print("{catch(|| cleanup_panics(out))}")
+    out.print("{latest(out)}")
+    out.print("{same(out, step(false))} {same(out, 3)}")
+    match convert(out) {
+        Ok(n) => out.print("{n}"),
+        Err(e) => out.print(e.message()),
+    }
+    // a closure is a function of its own
+    let f = |ok: Bool| {
+        errdefer out.print("  undo closure")
+        step(ok)
+    }
+    out.print("{f(true)} {f(false)}")
+}

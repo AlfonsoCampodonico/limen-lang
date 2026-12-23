@@ -550,6 +550,11 @@ of it breaks code, so it can land in a 1.x.
   gives no meaning, carried in `shape.Field.tags` and read with
   `shape.tag(f, "table.width")`. Macros are not done: derive and
   shapes have covered every case so far.
+- `errdefer`, done. A `defer` that runs only when the function fails: it
+  returns an `Err` or a `None`, panics, or its task is cancelled. It undoes
+  half-finished work (a pod created, a stream opened) without the flag that
+  `defer if !done { ... }` needs. Left out: handing the error to the cleanup
+  (Zig's `errdefer |e|`), since a panic or a cancellation has none.
 - `if let`, `while let` and `let ... else`, done. A pattern that can
   fail stands in a condition, joined to others by `&&`, or in a `let` whose
   `else` must leave (E0216): `if let Some((_, dep)) = deps.find(...) { ... }`,
