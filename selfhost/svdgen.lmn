@@ -1,0 +1,938 @@
+// `limen gen CHIP.svd`: the devices of a microcontroller, from the file its
+// maker describes them in (CMSIS-SVD, an XML file), as a Limen module: a
+// `device` for each kind of peripheral, with its registers and a `bits` type
+// for each that has fields, and a `chip` with the peripherals at their
+// addresses.
+//
+// An SVD file names every register by itself, `CH0_CTRL` to `CH15_CTRL`, so
+// those that repeat are put back together, as `ch: Array[DmaCh, 16]`. The
+// names are otherwise the file's, in small letters.
+use schemagen
+
+pub struct Opts {
+    // the file, as it was given
+    pub file: Str,
+    // the peripherals to write; all when it is empty
+    pub only: List[Str],
+    // registers that hold an address, besides those whose names say it:
+    // `NAME` or `PERIPHERAL.NAME`, a digit in it standing for any number
+    pub addrs: List[Str],
+}
+
+// ---------- XML ----------
+
+// An element: its name, its `derivedFrom` attribute, its text when it holds
+// no other, and those it holds.
+struct Xml {
+    tag: Str,
+    from: Str,
+    text: Str,
+    kids: List[Xml],
+}
+
+struct Reader {
+    s: Str,
+    bs: List[Int],
+    at: Int,
+}
+
+fn find(self: Reader, from: Int, c: Int) -> Int {
+    let mut i = from
+    while i < self.bs.len() && self.bs[i] != c {
+        i = i + 1
+    }
+    i
+}
+
+fn starts(self: Reader, at: Int, w: Str) -> Bool {
+    at + w.len() <= self.bs.len() && self.s.slice(at, at + w.len()) == w
+}
+
+// Past `end`, from `at` on.
+fn past(self: Reader, at: Int, end: Str) -> Int {
+    let last = end.bytes()[end.len() - 1]
+    let mut i = at
+    while i < self.bs.len() {
+        i = self.find(i, last) + 1
+        if i - end.len() >= at && self.starts(i - end.len(), end) {
+            return i
+        }
+    }
+    i
+}
+
+// The element that starts at the `<` the reader is at.
+fn element(mut self: Reader) -> Result[Xml, Str] {
+    let end = self.find(self.at, 62)
+    if end >= self.bs.len() {
+        return Err("it ends inside a tag")
+    }
+    let empty = self.bs[end - 1] == 47
+    let head = self.s.slice(self.at + 1, if empty { end - 1 } else { end })
+    let tag = head.split(" ").first().map(|t| t.trim()) ?? ""
+    let from = match head.split("derivedFrom=\"") {
+        [_, rest] => rest.split("\"")[0],
+        _ => "",
+    }
+    self.at = end + 1
+    let mut kids: List[Xml] = []
+    let mut text = ""
+    if empty {
+        return Ok(Xml { tag, from, text, kids })
+    }
+    while true {
+        let lt = self.find(self.at, 60)
+        if lt >= self.bs.len() {
+            return Err("`<{tag}>` does not end")
+        }
+        if kids.is_empty() && lt > self.at {
+            text = text + entities(self.s.slice(self.at, lt))
+        }
+        self.at = lt
+        if self.starts(lt, "</") {
+            self.at = self.find(lt, 62) + 1
+            return Ok(Xml { tag, from, text: text.trim(), kids })
+        } else if self.starts(lt, "<!--") {
+            self.at = self.past(lt + 4, "-->")
+        } else if self.starts(lt, "<![CDATA[") {
+            let stop = self.past(lt + 9, "]]>")
+            text = text + self.s.slice(lt + 9, (lt + 9).max(stop - 3))
+            self.at = stop
+        } else {
+            let k = self.element()?
+            kids.push(k)
+        }
+    }
+    Err("")
+}
+
+fn entities(s: Str) -> Str {
+    if !s.contains("&") {
+        return s
+    }
+    s.split("&").with_index().map(|q| {
+        let (i, t) = q
+        let Some(end) = t.index_of(";") else {
+            return if i == 0 { t } else { "&" + t }
+        }
+        let c = match t.slice(0, end) {
+            _ if i == 0 => None,
+            "lt" => Some("<"),
+            "gt" => Some(">"),
+            "amp" => Some("&"),
+            "quot" => Some("\""),
+            "apos" => Some("'"),
+            n if n.starts_with("#x") => number("0x" + n.slice(2, n.len())).map(|c| c.to_char()),
+            n if n.starts_with("#") => number(n.slice(1, n.len())).map(|c| c.to_char()),
+            _ => None,
+        }
+        match c {
+            Some(c) => c + t.slice(end + 1, t.len()),
+            None => if i == 0 { t } else { "&" + t },
+        }
+    }).join("")
+}
+
+// The file's one element, past what is said before it.
+fn document(s: Str) -> Result[Xml, Str] {
+    let mut r = Reader { s, bs: s.bytes(), at: 0 }
+    while true {
+        let lt = r.find(r.at, 60)
+        if lt >= r.bs.len() {
+            return Err("it has no `<device>`")
+        }
+        r.at = lt
+        if r.starts(lt, "<!--") {
+            r.at = r.past(lt + 4, "-->")
+        } else if r.starts(lt, "<?") || r.starts(lt, "<!") {
+            r.at = r.find(lt, 62) + 1
+        } else {
+            let x = r.element()?
+            return if x.tag == "device" { Ok(x) } else { Err("it holds a `<{x.tag}>`, not a `<device>`") }
+        }
+    }
+    Err("")
+}
+
+fn kid(self: Xml, tag: Str) -> Option[Xml] {
+    self.kids.find(|k| k.tag == tag)
+}
+
+fn all(self: Xml, tag: Str) -> List[Xml] {
+    self.kids.filter(|k| k.tag == tag)
+}
+
+fn get(self: Xml, tag: Str) -> Str {
+    self.kid(tag).map(|k| k.text) ?? ""
+}
+
+fn num(self: Xml, tag: Str) -> Option[Int] {
+    number(self.get(tag))
+}
+
+// `0x10`, `16`, `0b10000` and `#10000`.
+fn number(s: Str) -> Option[Int] {
+    let t = s.trim().to_lower()
+    let (digits, base) = if t.starts_with("0x") {
+        (t.slice(2, t.len()), 16)
+    } else if t.starts_with("0b") {
+        (t.slice(2, t.len()), 2)
+    } else if t.starts_with("#") {
+        (t.slice(1, t.len()), 2)
+    } else {
+        (t, 10)
+    }
+    if digits == "" || digits.len() > 15 && base != 2 || digits.len() > 60 {
+        return None
+    }
+    let mut n = 0
+    for c in digits.bytes() {
+        let d = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else { 99 }
+        if d >= base {
+            return None
+        }
+        n = n * base + d
+    }
+    Some(n)
+}
+
+// `x` with what it is derived from beneath: each thing it does not say
+// itself is as in `base`.
+fn over(x: Xml, base: Xml) -> Xml {
+    Xml { tag: x.tag, from: "", text: x.text, kids: x.kids + base.kids.filter(|k| x.kid(k.tag).is_none()) }
+}
+
+// The element with the name that `path` ends in, among `near`.
+fn derived(x: Xml, near: List[Xml]) -> Xml {
+    if x.from == "" {
+        return x
+    }
+    let want = x.from.split(".").last() ?? ""
+    match near.find(|k| k.get("name") == want && k.from == "") {
+        Some(b) => over(x, b),
+        None => x,
+    }
+}
+
+// The copies of an element with a `<dim>`, each with its name and how much
+// further on it is; one that has none is itself.
+fn copies(x: Xml) -> List[(Str, Int)] {
+    let name = x.get("name")
+    let Some(n) = x.num("dim") else {
+        return [(name, 0)]
+    }
+    let step = x.num("dimIncrement") ?? 0
+    let given = x.get("dimIndex")
+    let index = match given.split("-").map(|p| number(p)) {
+        [Some(a), Some(b)] => span(a, b),
+        _ if given != "" => given.split(",").map(|p| p.trim()),
+        _ => span(0, n - 1),
+    }
+    let plain = name.replace("[%s]", "%s")
+    index.take(n).with_index().map(|q| (plain.replace("%s", q.1), q.0 * step))
+}
+
+// The numbers from `a` to `b`, written.
+fn span(a: Int, b: Int) -> List[Str] {
+    let mut out: List[Str] = []
+    for i in a..<b + 1 {
+        out.push("{i}")
+    }
+    out
+}
+
+// ---------- registers ----------
+
+struct Value {
+    name: Str,
+    n: Int,
+    doc: Str,
+}
+
+struct Field {
+    name: Str,
+    lo: Int,
+    hi: Int,
+    doc: Str,
+    access: Str,
+    values: List[Value],
+}
+
+struct Reg {
+    name: Str,
+    at: Int,
+    // in bytes
+    size: Int,
+    // "read", "write", or "" for both
+    access: Str,
+    doc: Str,
+    fields: List[Field],
+    addr: Bool,
+}
+
+// What the registers of a peripheral or a cluster have when they don't say.
+struct Given {
+    size: Int,
+    access: Str,
+}
+
+fn given(x: Xml, up: Given) -> Given {
+    Given { size: x.num("size") ?? up.size, access: if x.kid("access").is_some() { access_of(x.get("access")) } else { up.access } }
+}
+
+fn access_of(s: Str) -> Str {
+    match s {
+        "read-only" => "read",
+        "write-only" | "writeOnce" => "write",
+        _ => "",
+    }
+}
+
+// The registers under `x`, those of its clusters with the clusters' names
+// before theirs.
+fn registers(x: Xml, up: Given, before: Str, base: Int, mut out: List[Reg]) {
+    for k in x.kids {
+        if k.tag == "register" {
+            let r = derived(k, x.all("register"))
+            let g = given(r, up)
+            for (name, off) in copies(r) {
+                let (access, fields) = fields_of(r, g)
+                // one field for all of it says no more than the register does
+                let whole = match fields {
+                    [f] if f.lo == 0 && f.hi == g.size - 1 => Some(f.doc),
+                    _ => None,
+                }
+                let effects = if r.kid("readAction").is_some() || (r.kid("fields").map(|fs| fs.kids.any(|f| f.kid("readAction").is_some())) ?? false) { " Reading it changes it." } else { "" }
+                out.push(Reg {
+                    name: before + name,
+                    at: base + off + (r.num("addressOffset") ?? 0),
+                    size: g.size / 8,
+                    access,
+                    doc: ((if r.get("description") == "" { whole ?? "" } else { sentence(r.get("description")) }) + effects).trim(),
+                    // a field with the register's name is its value
+                    fields: if whole.is_some() { [] } else { fields.map(|f| if f.name == name { { f with name: "value" } } else { f }) },
+                    addr: false,
+                })
+            }
+        } else if k.tag == "cluster" {
+            let c = derived(k, x.all("cluster"))
+            for (name, off) in copies(c) {
+                registers(c, given(c, up), before + name + "_", base + off + (c.num("addressOffset") ?? 0), mut out)
+            }
+        }
+    }
+}
+
+// Whether a register is only read or only written, which its fields may say
+// for it, and the fields.
+fn fields_of(r: Xml, g: Given) -> (Str, List[Field]) {
+    let xs = r.kid("fields").map(|f| f.all("field")) ?? []
+    let mut out: List[Field] = []
+    for x in xs {
+        let f = derived(x, xs)
+        let (lo, hi) = place(f)
+        if lo < 0 || hi < lo {
+            continue
+        }
+        let access = if f.kid("access").is_some() { access_of(f.get("access")) } else { g.access }
+        let effect = match f.get("modifiedWriteValues") {
+            "oneToClear" => " Writing {a_bit(1, lo, hi)} clears it.",
+            "oneToSet" => " Writing {a_bit(1, lo, hi)} sets it.",
+            "oneToToggle" => " Writing {a_bit(1, lo, hi)} flips it.",
+            "zeroToClear" => " Writing {a_bit(0, lo, hi)} clears it.",
+            _ => "",
+        }
+        for (name, off) in copies(f) {
+            out.push(Field { name, lo: lo + off, hi: hi + off, doc: (sentence(f.get("description")) + effect).trim(), access, values: values_of(f, xs) })
+        }
+    }
+    out = out.sort_by(|f| f.lo)
+    let access = if g.access != "" || out.is_empty() {
+        g.access
+    } else if out.all(|f| f.access == "read") {
+        "read"
+    } else if out.all(|f| f.access == "write") {
+        "write"
+    } else {
+        ""
+    }
+    (access, out)
+}
+
+fn a_bit(n: Int, lo: Int, hi: Int) -> Str {
+    if lo == hi { "{n}" } else { "{n} to a bit" }
+}
+
+fn place(f: Xml) -> (Int, Int) {
+    match f.get("bitRange").replace("[", "").replace("]", "").split(":").map(|p| number(p)) {
+        [Some(hi), Some(lo)] => (lo, hi),
+        _ => match (f.num("lsb"), f.num("msb"), f.num("bitOffset"), f.num("bitWidth")) {
+            (Some(lo), Some(hi), _, _) => (lo, hi),
+            (_, _, Some(lo), w) => (lo, lo + (w ?? 1) - 1),
+            _ => (-1, -1),
+        },
+    }
+}
+
+// The names of a field's values; none when some stand for several.
+fn values_of(f: Xml, near: List[Xml]) -> List[Value] {
+    let [e] = f.all("enumeratedValues") else {
+        return []
+    }
+    let e = if e.from == "" { e } else { near.flat_map(|x| x.all("enumeratedValues")).find(|k| k.get("name") == (e.from.split(".").last() ?? "")) ?? e }
+    let mut out: List[Value] = []
+    for v in e.all("enumeratedValue") {
+        if v.get("value") == "" {
+            continue
+        }
+        let Some(n) = v.num("value") else {
+            return []
+        }
+        if !out.any(|o| o.n == n) {
+            out.push(Value { name: v.get("name"), n, doc: sentence(v.get("description")) })
+        }
+    }
+    out.sort_by(|v| v.n)
+}
+
+// ---------- putting repeated registers back together ----------
+
+struct Item {
+    name: Str,
+    at: Int,
+    // 0 when there is one, which is no array
+    count: Int,
+    step: Int,
+    what: What,
+}
+
+enum What {
+    Word(Reg),
+    Group(List[Item]),
+}
+
+fn extent(xs: List[Item]) -> Int {
+    xs.fold(0, |n, x| {
+        let one = match x.what {
+            Word(r) => r.size,
+            Group(ys) => extent(ys),
+        }
+        n.max(x.at + (x.count - 1).max(0) * x.step + one)
+    })
+}
+
+// `CH12_CTRL` is ("CH", 12, "_CTRL"): what is before its first number, the
+// number, and the rest.
+fn numbered(name: Str) -> Option[(Str, Int, Str)] {
+    let bs = name.bytes()
+    let mut i = 0
+    while i < bs.len() && !digit(bs[i]) {
+        i = i + 1
+    }
+    let mut j = i
+    while j < bs.len() && digit(bs[j]) {
+        j = j + 1
+    }
+    if i == 0 || i == j || j - i > 4 {
+        return None
+    }
+    Some((name.slice(0, i), name.slice(i, j).parse_int()?, name.slice(j, bs.len())))
+}
+
+fn digit(c: Int) -> Bool {
+    c >= 48 && c <= 57
+}
+
+// Whether two registers are the same but for their number.
+fn alike(a: Reg, b: Reg) -> Bool {
+    let shape = |r: Reg| r.fields.map(|f| (f.name, f.lo, f.hi))
+    a.size == b.size && a.access == b.access && a.addr == b.addr && shape(a) == shape(b)
+}
+
+// One register to stand for all of `rs`: a field whose values are not named
+// the same in all is a number.
+fn merged(rs: List[Reg]) -> Reg {
+    let r = rs[0]
+    let fields = r.fields.with_index().map(|q| {
+        let (i, f) = q
+        let same = rs.all(|o| o.fields[i].values.map(|v| (v.name, v.n)) == f.values.map(|v| (v.name, v.n)))
+        if same { f } else { { f with values: [], doc: f.doc } }
+    })
+    { r with fields }
+}
+
+// Registers numbered from 0 that come at even distances and are alike.
+struct Run {
+    // what follows the number, and the registers, by number
+    rest: Str,
+    regs: List[Reg],
+    step: Int,
+}
+
+fn fold(regs: List[Reg]) -> List[Item] {
+    let mut groups: Map[Str, Map[Int, List[(Str, Reg)]]] = map()
+    for r in regs {
+        match numbered(r.name) {
+            Some((before, n, rest)) => {
+                let mut g = groups.get(before) ?? map()
+                g[n] = (g.get(n) ?? []) + [(rest, r)]
+                groups[before] = g
+            },
+            None => {},
+        }
+    }
+    let mut items: List[Item] = []
+    let mut taken: Map[Str, Bool] = map()
+    for before in groups.keys() {
+        let g = groups[before]
+        let n = g.len()
+        if n < 2 || (0..<n).any(|i| g.get(i).is_none()) {
+            continue
+        }
+        let mut runs: List[Run] = []
+        for (rest, _) in g[0] {
+            let mut rs: List[Reg] = []
+            for i in 0..<n {
+                match g[i].find(|x| x.0 == rest) {
+                    Some(x) => rs.push(x.1),
+                    None => {},
+                }
+            }
+            if rs.len() != n {
+                continue
+            }
+            let step = rs[1].at - rs[0].at
+            if step >= rs[0].size && rs.with_index().all(|q| alike(rs[0], q.1) && q.1.at == rs[0].at + q.0 * step) {
+                runs.push(Run { rest, regs: rs, step })
+            }
+        }
+        let mut first = true
+        for c in clusters(runs) {
+            let base = c[0].regs[0].at
+            let step = c[0].step
+            let last = c[c.len() - 1].regs[0]
+            let end = base + (n - 1) * step + (last.at + last.size - base)
+            let own = c.flat_map(|r| r.regs.map(|x| x.name))
+            // the next one starts where this one ends, with nothing between
+            if regs.any(|r| r.at < end && r.at + r.size > base && !own.contains(r.name)) {
+                continue
+            }
+            let stem = trimmed(before)
+            let item = match c {
+                [one] => Item { name: trimmed(before + one.rest), at: base, count: n, step, what: Word({ merged(one.regs) with name: trimmed(before + one.rest) }) },
+                _ => {
+                    // `CH0_DBG_TCR` far from the other `CH0_`s is `ch_dbg[0].tcr`
+                    let shared = if first { "" } else { common(c.map(|r| trimmed(r.rest))) }
+                    let named = |rest: Str| {
+                        let t = trimmed(rest)
+                        let t = if t.starts_with(shared + "_") { t.slice(shared.len() + 1, t.len()) } else { t }
+                        if t == "" { stem } else { t }
+                    }
+                    let inside = c.map(|r| { merged(r.regs) with name: named(r.rest), at: r.regs[0].at - base })
+                    let name = if shared == "" { stem } else { stem + "_" + shared }
+                    Item { name, at: base, count: n, step, what: Group(fold(inside)) }
+                },
+            }
+            first = false
+            for x in own {
+                taken[x] = true
+            }
+            items.push(item)
+        }
+    }
+    for r in regs {
+        if !taken.contains(r.name) {
+            items.push(Item { name: r.name, at: r.at, count: 0, step: 0, what: Word(r) })
+        }
+    }
+    items.sort_by(|i| i.at)
+}
+
+// The runs that go together: the same step, and all within one.
+fn clusters(runs: List[Run]) -> List[List[Run]] {
+    let mut out: List[List[Run]] = []
+    for r in runs.sort_by(|r| r.regs[0].at) {
+        let x = r.regs[0]
+        let home = out.with_index().find(|c| c.1[0].step == r.step && x.at + x.size <= c.1[0].regs[0].at + r.step).map(|c| c.0)
+        match home {
+            Some(i) => out[i].push(r),
+            None => out.push([r]),
+        }
+    }
+    out
+}
+
+// Without the `_`s around it.
+fn trimmed(s: Str) -> Str {
+    let mut t = s
+    while t.starts_with("_") {
+        t = t.slice(1, t.len())
+    }
+    while t.ends_with("_") {
+        t = t.slice(0, t.len() - 1)
+    }
+    t
+}
+
+// What all of `names` start with, without a number or a `_` at the end.
+fn common(names: List[Str]) -> Str {
+    let mut c = names[0]
+    for n in names {
+        while !n.starts_with(c) {
+            c = c.slice(0, c.len() - 1)
+        }
+    }
+    while c != "" && (digit(c.bytes()[c.len() - 1]) || c.ends_with("_")) {
+        c = c.slice(0, c.len() - 1)
+    }
+    c
+}
+
+// ---------- names ----------
+
+// A register's or a field's name: the file's in small letters.
+fn low(s: Str) -> Str {
+    let mut out = ""
+    for c in s.to_lower().bytes() {
+        if digit(c) || c >= 97 && c <= 122 {
+            out = out + c.to_char()
+        } else if out != "" && !out.ends_with("_") {
+            out = out + "_"
+        }
+    }
+    out = trimmed(out)
+    if out == "" || digit(out.bytes()[0]) {
+        out = "n" + out
+    }
+    if schemagen.keyword(out) { out + "_" } else { out }
+}
+
+// A type's or a variant's: `PLL_SYS` is `PllSys`.
+fn high(s: Str) -> Str {
+    let shouts = s == s.to_upper()
+    let words = s.split("_").flat_map(|w| w.split(" ")).flat_map(|w| w.split("-")).filter(|w| w != "")
+    let out = words.map(|w| w.slice(0, 1).to_upper() + (if shouts { w.slice(1, w.len()).to_lower() } else { w.slice(1, w.len()) })).join("")
+    let out = out.bytes().filter(|c| digit(c) || c >= 97 && c <= 122 || c >= 65 && c <= 90).map(|c| c.to_char()).join("")
+    if out == "" || digit(out.bytes()[0]) { "N" + out } else { out }
+}
+
+fn free(mut names: Map[Str, Bool], want: Str) -> Str {
+    let mut n = want
+    let mut k = 2
+    while names.contains(n) || schemagen.builtin_type(n) {
+        n = "{want}{k}"
+        k = k + 1
+    }
+    names[n] = true
+    n
+}
+
+// One line of text, its first letter and its end as the file has them.
+fn sentence(s: Str) -> Str {
+    s.replace("\n", " ").replace("\t", " ").replace("\r", " ").replace("\\n", " ").split(" ").filter(|w| w != "").join(" ")
+}
+
+fn comment(ind: Str, text: Str) -> Str {
+    if text == "" {
+        return ""
+    }
+    let mut out = ""
+    let mut line = ind + "//"
+    for w in text.split(" ") {
+        if line.len() + w.len() > 78 && line != ind + "//" {
+            out = out + line + "\n"
+            line = ind + "//"
+        }
+        line = line + " " + w
+    }
+    out + line + "\n"
+}
+
+fn hex(n: Int, digits: Int) -> Str {
+    let mut s = "{n:x}"
+    while s.len() < digits {
+        s = "0" + s
+    }
+    if s.len() > 4 { "0x{s.slice(0, s.len() - 4)}_{s.slice(s.len() - 4, s.len())}" } else { "0x" + s }
+}
+
+// ---------- the module ----------
+
+struct Gen {
+    names: Map[Str, Bool],
+    // the enums written, by what they hold
+    enums: Map[Str, Str],
+    // the module's types, in order
+    types: List[Str],
+    // registers that hold an address, and what was left out
+    addrs: List[Str],
+    left: List[Str],
+}
+
+// A register's own type: that of its fields, or its number's.
+fn word(mut self: Gen, owner: Str, r: Reg) -> Str {
+    if r.addr {
+        return "Addr"
+    }
+    let base = "UInt{r.size * 8}"
+    if r.fields.is_empty() {
+        return base
+    }
+    let mut out = ""
+    let mut names: Map[Str, Bool] = map()
+    let mut next = 0
+    let mut used = 0
+    let own = high(r.name)
+    let ty = free(mut self.names, if own.starts_with(owner) { own } else { owner + own })
+    for f in r.fields {
+        if f.lo < next || f.hi >= r.size * 8 {
+            self.left.push("the field {f.name} of {r.name}, which shares bits with another")
+            continue
+        }
+        next = f.hi + 1
+        used = used + 1
+        let mut name = low(f.name)
+        while names.contains(name) {
+            name = name + "_"
+        }
+        names[name] = true
+        let bits = f.hi - f.lo + 1
+        let (t, more) = if bits == 1 {
+            ("Bool", f.values.map(|v| "{v.n}: {if v.doc != "" { v.doc } else { v.name }}").join(", "))
+        } else if f.values.is_empty() || bits > 8 {
+            ("UInt{if bits <= 8 { 8 } else if bits <= 16 { 16 } else { 32 }}", "")
+        } else {
+            (self.enum_of(owner, own, f, bits), "")
+        }
+        let doc = f.doc + (if more == "" { "" } else if f.doc == "" { more } else { " ({more})" })
+        out = out + comment("    ", doc) + "    {name}: {t} at {if bits == 1 { "{f.lo}" } else { "{f.lo}..={f.hi}" }},\n"
+    }
+    self.types.push("pub bits {ty}: {base} \{\n{out}}\n")
+    ty
+}
+
+// The enum of a field's values, one for all fields of a device that have
+// the same.
+fn enum_of(mut self: Gen, owner: Str, reg: Str, f: Field, bits: Int) -> Str {
+    let mut names: Map[Str, Bool] = map()
+    let mut out = ""
+    let mut n = 0
+    for v in f.values {
+        if v.n >= 1 << bits {
+            continue
+        }
+        let mut name = high(v.name)
+        if name == "Reserved" {
+            continue
+        }
+        if ["Some", "None", "Ok", "Err"].contains(name) {
+            name = name + "_"
+        }
+        if names.contains(name) {
+            name = "{name}{v.n}"
+        }
+        names[name] = true
+        out = out + comment("    ", v.doc) + "    {name}{if v.n == n { "" } else { " @value({v.n})" }},\n"
+        n = n + 1
+    }
+    if n < 1 << bits {
+        out = out + "    Reserved(UInt8),\n"
+    }
+    let key = owner + out
+    if let Some(ty) = self.enums.get(key) {
+        return ty
+    }
+    let short = owner + high(f.name)
+    let ty = if self.names.contains(short) { free(mut self.names, owner + reg + high(f.name)) } else { free(mut self.names, short) }
+    self.enums[key] = ty
+    self.types.push("pub enum {ty} \{\n{out}}\n")
+    ty
+}
+
+// A device, and before it the types of its registers.
+fn device(mut self: Gen, ty: Str, doc: Str, xs: List[Item]) {
+    let mut out = ""
+    let mut names: Map[Str, Bool] = map()
+    let wide = if extent(xs) > 256 { 3 } else { 2 }
+    for x in xs {
+        let mut name = low(x.name)
+        while names.contains(name) {
+            name = name + "_"
+        }
+        names[name] = true
+        let (t, access, doc, own) = match x.what {
+            Word(r) => (self.word(ty, r), if r.access == "" { "" } else { r.access + " " }, r.doc, r.size),
+            Group(ys) => {
+                let own = free(mut self.names, ty + high(x.name))
+                self.device(own, "", ys)
+                (own, "", "", 0)
+            },
+        }
+        let whole = if x.count == 0 { "{access}{t}" } else { "{access}Array[{t}, {x.count}]" }
+        let step = if x.count == 0 || x.step == own { "" } else { " step {hex(x.step, 2)}" }
+        out = out + comment("    ", doc) + "    {name}: {whole} at {hex(x.at, wide)}{step},\n"
+    }
+    self.types.push("{comment("", doc)}pub device {ty} \{\n{out}}\n")
+}
+
+// Whether a register that holds a whole word holds an address, as its name
+// has it: `READ_ADDR`, `M0AR`, `CPAR`, `TXD_PTR`, `VTOR`.
+fn says_address(name: Str) -> Bool {
+    let n = name.to_upper()
+    if n == "VTOR" || n.contains("ADDR") {
+        return true
+    }
+    n.split("_").any(|w| {
+        let w = w.bytes().filter(|c| !digit(c)).map(|c| c.to_char()).join("")
+["PAR", "MAR", "CPAR", "CMAR", "SPAR", "SMAR", "SAR", "DAR", "CSAR", "CDAR"].contains(w) || w.ends_with("PTR") || w.ends_with("DLAR")
+    })
+}
+
+fn full(r: Reg) -> Bool {
+    r.size == 4 && r.access != "read" && r.fields.is_empty()
+}
+
+// `name` with `n` for each number in it.
+fn unnumbered(name: Str) -> Str {
+    let mut out = ""
+    for c in name.to_upper().bytes() {
+        if !digit(c) {
+            out = out + c.to_char()
+        } else if !out.ends_with("n") {
+            out = out + "n"
+        }
+    }
+    out
+}
+
+pub fn generate(text: Str, o: Opts) -> Result[Str, Str] {
+    let doc = match document(text) {
+        Ok(d) => d,
+        Err(m) => {
+            return Err("{o.file} is not an SVD file: {m}")
+        },
+    }
+    let ps = (doc.kid("peripherals").map(|p| p.all("peripheral")) ?? [])
+    if ps.is_empty() {
+        return Err("{o.file} describes no peripherals")
+    }
+    let up = given(doc, Given { size: 32, access: "" })
+    let known = ps.map(|p| p.get("name"))
+    for n in o.only {
+        if !known.any(|k| k.to_lower() == n.to_lower()) {
+            return Err("{o.file} has no peripheral {n}; it has {known.join(", ")}")
+        }
+    }
+    let wanted = ps.filter(|p| o.only.is_empty() || o.only.any(|n| n.to_lower() == p.get("name").to_lower()))
+    let mut g = Gen { names: map(), enums: map(), types: [], addrs: [], left: [] }
+    let chip = high(doc.get("name"))
+    g.names[chip] = true
+    let mut made: Map[Str, (Str, Int)] = map()
+    let mut unused = o.addrs
+    let mut places: List[(Str, Str, Int, Int, Str)] = []
+    for p in wanted {
+        let source = if p.from == "" || p.kid("registers").is_some() { p.get("name") } else { p.from }
+        let of = if source == p.get("name") { p } else { ps.find(|q| q.get("name") == source) ?? p }
+        let (ty, size) = match made.get(source) {
+            Some(m) => m,
+            None => {
+                let mut regs: List[Reg] = []
+                match of.kid("registers") {
+                    Some(rs) => registers(rs, given(of, up), "", 0, mut regs),
+                    None => {},
+                }
+                let mut kept: List[Reg] = []
+                for r in regs.sort_by(|r| r.at) {
+                    if ![1, 2, 4].contains(r.size) || r.at % r.size != 0 {
+                        g.left.push("{source}.{r.name}, of {r.size * 8} bits at {hex(r.at, 2)}")
+                        continue
+                    }
+                    match kept.find(|k| k.at < r.at + r.size && k.at + k.size > r.at && !(k.at == r.at && k.size == r.size && (k.access == "read" && r.access == "write" || k.access == "write" && r.access == "read"))) {
+                        Some(k) => {
+                            g.left.push("{source}.{r.name}, which is where {k.name} is")
+                            continue
+                        },
+                        None => {},
+                    }
+                    let asked = o.addrs.filter(|a| [unnumbered(r.name), unnumbered("{source}.{r.name}")].contains(unnumbered(a)))
+                    unused = unused.filter(|a| !asked.contains(a))
+                    let addr = full(r) && (says_address(r.name) || !asked.is_empty())
+                    if !asked.is_empty() && !addr {
+                        return Err("{source}.{r.name} holds no address: it {if r.access == "read" { "is only read" } else { "has fields, or is not 32 bits wide" }}")
+                    }
+                    if addr {
+                        g.addrs.push("{source}.{r.name}")
+                    }
+                    kept.push({ r with addr })
+                }
+                let items = fold(kept)
+                let kin = ps.filter(|q| q.from == source && q.kid("registers").is_none()).map(|q| q.get("name"))
+                let stem = if kin.is_empty() { source } else { common([source] + kin) }
+                let ty = free(mut g.names, high(if stem == "" { source } else { stem }))
+                if !items.is_empty() {
+                    g.device(ty, sentence(of.get("description")), items)
+                }
+                made[source] = (ty, extent(items))
+                (ty, extent(items))
+            },
+        }
+        let Some(at) = p.num("baseAddress") else {
+            return Err("{o.file}: {p.get("name")} has no address")
+        }
+        if size == 0 {
+            g.left.push("{p.get("name")}, which has no registers")
+        } else if places.any(|x| x.2 < at + size && x.2 + x.3 > at) {
+            g.left.push("{p.get("name")}, whose registers are where another's are")
+        } else {
+            places.push((low(p.get("name")), ty, at, size, sentence(p.get("description"))))
+        }
+    }
+    if let Some(a) = unused.first() {
+        return Err("{o.file} has no register {a} in what is written")
+    }
+    let mut out = comment("", "The devices of the {doc.get("name")}, from {base(o.file)}.")
+    out = out + "//\n" + "//     limen gen {base(o.file)}{if o.only.is_empty() { "" } else { " --only " + o.only.join(",") }}{if o.addrs.is_empty() { "" } else { " --addr " + o.addrs.join(",") }}\n"
+    if !g.addrs.is_empty() {
+        let mut shown: List[Str] = []
+        for a in g.addrs {
+            let s = unnumbered(a)
+            if !shown.contains(s) {
+                shown.push(s)
+            }
+        }
+        out = out + "//\n" + comment("", "These hold an address the hardware reads or writes, so writing one takes a `Foreign`: {shown.join(", ")}. The file does not say which registers do, so this is by their names. If the chip's manual has more, name them with --addr.")
+    }
+    if !g.left.is_empty() {
+        out = out + "//\n" + comment("", "Left out: {g.left.join("; ")}.")
+    }
+    let license = doc.get("licenseText")
+    if license != "" {
+        out = out + "//\n" + license.split("\n").map(|l| ("// " + sentence(l)).trim() + "\n").join("")
+    }
+    out = out + "\n" + g.types.join("\n")
+    let rows = places.sort_by(|p| p.2).map(|p| comment("    ", p.4) + "    {p.0}: {p.1} at {hex(p.2, 8)},\n").join("")
+    Ok("{out}\npub chip {chip} \{\n{rows}}\n")
+}
+
+fn base(path: Str) -> Str {
+    path.split("/").last() ?? path
+}
+
+test "a register's place in a row" {
+    assert_eq(numbered("CH12_CTRL"), Some(("CH", 12, "_CTRL")))
+    assert_eq(numbered("CTRL"), None)
+    assert_eq(common(["DBG_CTDREQ", "DBG_TCR"]), "DBG")
+    assert_eq(common(["UART0", "UART1"]), "UART")
+    assert_eq(number("0x1f"), Some(31))
+    assert_eq(number("#101"), Some(5))
+    assert_eq(number("0b1x"), None)
+    assert_eq(high("PLL_SYS"), "PllSys")
+    assert_eq(hex(0x40070000, 8), "0x4007_0000")
+}
+
+test "names that say an address" {
+    let yes = ["CH0_READ_ADDR", "CH0_AL2_WRITE_ADDR_TRIG", "S0M0AR", "S1PAR", "CPAR3", "CMAR1", "RXD_PTR", "VTOR"]
+    let no = ["CH0_CTRL", "PRESCALER", "CLEAR", "START", "PARITY"]
+    assert_eq(yes.filter(|n| !says_address(n)), [])
+    assert_eq(no.filter(|n| says_address(n)), [])
+}
