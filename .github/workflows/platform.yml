@@ -171,15 +171,48 @@ jobs:
           python3 test/sandbox.py _build/limen
           python3 test/packages.py _build/limen
 
-      # A real window, worked by a script. macOS's has to be drawn on a
-      # screen, which the runners may not have: there it is only built.
-      # apart from the tests that use it: on a slow mirror the 180 packages
-      # alone can take ten minutes
+      # before GTK's packages, which a slow mirror can hold up
+      - name: Grammar suite
+        timeout-minutes: 15
+        run: sh grammar/check-suite.sh
+
+      # GTK and what its test needs, about 90 MB: Ubuntu's mirror has taken
+      # more than 25 minutes to send them, so main keeps them for later runs
+      - uses: actions/cache/restore@v4
+        id: gtk
+        if: runner.os == 'Linux'
+        with:
+          path: ~/.gtk-debs/*.deb
+          key: gtk-${{ runner.os }}-${{ runner.arch }}-newest
+          restore-keys: gtk-${{ runner.os }}-${{ runner.arch }}-
+
       - name: GTK
         if: runner.os == 'Linux'
         timeout-minutes: 25
-        run: sudo apt-get install -y libgtk-4-dev weston dbus at-spi2-core
+        run: |
+          mkdir -p "$HOME/.gtk-debs/partial"
+          sudo apt-get install -y --no-install-recommends \
+            -o Dir::Cache::archives="$HOME/.gtk-debs" \
+            -o APT::Keep-Downloaded-Packages=true -o Acquire::Retries=3 \
+            libgtk-4-dev weston dbus at-spi2-core
 
+      # what came of it, also when the mirror was too slow for all of it;
+      # named after the packages, so it is saved only when they change
+      - name: Keep GTK's packages
+        id: debs
+        if: runner.os == 'Linux' && github.ref == 'refs/heads/main' && !cancelled()
+        run: |
+          sudo apt-get autoclean -o Dir::Cache::archives="$HOME/.gtk-debs"
+          echo "key=gtk-$RUNNER_OS-$RUNNER_ARCH-$(cd "$HOME/.gtk-debs" && ls | grep '[.]deb$' | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache/save@v4
+        if: runner.os == 'Linux' && github.ref == 'refs/heads/main' && !cancelled() && steps.debs.outputs.key != steps.gtk.outputs.cache-matched-key
+        with:
+          path: ~/.gtk-debs/*.deb
+          key: ${{ steps.debs.outputs.key }}
+
+      # A real window, worked by a script. macOS's has to be drawn on a
+      # screen, which the runners may not have: there it is only built.
       - name: Windows
         timeout-minutes: 10
         run: |
@@ -188,10 +221,6 @@ jobs:
           else
             _build/limen build examples/todo_app.lmn -o todo_app
           fi
-
-      - name: Grammar suite
-        timeout-minutes: 15
-        run: sh grammar/check-suite.sh
 
   # HTTP/3 asks OpenSSL for its handshake in one way since 3.5, which Ubuntu
   # 26.04 has, and in another before, as on Debian 12 (3.0): the tests that
