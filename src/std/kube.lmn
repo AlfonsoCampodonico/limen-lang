@@ -35,6 +35,7 @@
 use base64
 use http
 use json
+use secret
 use path
 use time
 use url
@@ -51,7 +52,8 @@ pub struct Client {
     // the file the token is read from, read again when it changes; None
     // through a proxy, or for a token that does not change
     token_file: Option[TokenFile],
-    token: Str,
+    // "" when there is none to send
+    token: secret.Secret[Str],
     // the token file's modified time when `token` was read
     token_ms: Int,
 }
@@ -142,7 +144,7 @@ pub fn in_cluster(fs: Fs, env: Env, net: Net) -> Result[Client, IoError] {
     let trusting = net.trusting(ca).map_error(|e| failed("the service account's ca.crt", e))?
     let ns = (read_account(fs, "namespace")?).trim()
     let addr = if host.contains(":") { "[{host}]:{port}" } else { "{host}:{port}" }
-    Ok(Client { net: trusting.only(addr), base: "https://{addr}", ns, token_file: Some(file), token, token_ms })
+    Ok(Client { net: trusting.only(addr), base: "https://{addr}", ns, token_file: Some(file), token: secret.hide(token), token_ms })
 }
 
 // The client through `kubectl proxy` (or any API server that needs no
@@ -150,7 +152,7 @@ pub fn in_cluster(fs: Fs, env: Env, net: Net) -> Result[Client, IoError] {
 // "default".
 pub fn proxy(net: Net, base: Str) -> Client {
     let b = if base.ends_with("/") { base.slice(0, base.len() - 1) } else { base }
-    Client { net, base: b, ns: "default", token_file: None, token: "", token_ms: 0 }
+    Client { net, base: b, ns: "default", token_file: None, token: secret.hide(""), token_ms: 0 }
 }
 
 // A kubeconfig, as much of it as the client reads.
@@ -385,7 +387,7 @@ fn load_config(fs: Fs, file: Str, context: Str, net: Net, runner: Option[Runner]
     let c = credentials(fs, dir, user_name, user, trusting, runner)?
     let base = if prefix.ends_with("/") { prefix.slice(0, prefix.len() - 1) } else { prefix }
     let ns = given(ctx.namespace) ?? "default"
-    Ok((Client { net: c.net.only(hostport), base: "https://{hostport}{base}", ns, token_file: c.token_file, token: c.token, token_ms: c.token_ms }, c.plugin))
+    Ok((Client { net: c.net.only(hostport), base: "https://{hostport}{base}", ns, token_file: c.token_file, token: secret.hide(c.token), token_ms: c.token_ms }, c.plugin))
 }
 
 // The user's credentials: `net` presenting its client certificate, if it
@@ -543,12 +545,12 @@ fn current_token(mut self: Client) -> Result[Str, IoError] {
         Some(f) => {
             if modified(f)? > self.token_ms {
                 let (token, read_ms) = read_token(f)?
-                self.token = token
+                self.token = secret.hide(token)
                 self.token_ms = read_ms
             }
         },
     }
-    Ok(self.token)
+    Ok(self.token.reveal())
 }
 
 fn headers(token: Str, content_type: Str, accept: Str = "application/json") -> List[http.Header] {
@@ -568,7 +570,7 @@ fn after_401(mut self: Client) -> Result[Bool, IoError] {
     match self.token_file {
         Some(f) => {
             let (token, ms) = read_token(f)?
-            self.token = token
+            self.token = secret.hide(token)
             self.token_ms = ms
             Ok(true)
         },
@@ -582,7 +584,7 @@ fn request(mut self: Client, method: Str, path: Str, content_type: Str, body: St
     let token = self.current_token()?
     let r = http.request(self.net, method, self.base + path, headers(token, content_type), body)?
     if r.status == 401 && self.after_401()? {
-        return http.request(self.net, method, self.base + path, headers(self.token, content_type), body)
+        return http.request(self.net, method, self.base + path, headers(self.token.reveal(), content_type), body)
     }
     Ok(r)
 }
@@ -716,7 +718,7 @@ pub fn watch(mut self: Client, path: Str, resource_version: Str, f: fn(Str) -> B
     let token = self.current_token()?
     let mut r = http.request_lines(self.net, "GET", target, headers(token, ""), "", each)?
     if r.status == 401 && self.after_401()? {
-        r = http.request_lines(self.net, "GET", target, headers(self.token, ""), "", each)?
+        r = http.request_lines(self.net, "GET", target, headers(self.token.reveal(), ""), "", each)?
     }
     match failed.get() {
         Some(s) => Ok(Watch { status: s.get("code").flat_map(|c| c.as_int()) ?? 500, resource_version: last.get(), message: status_message(s) }),
@@ -740,7 +742,7 @@ pub fn lines(mut self: Client, path: Str, f: fn(Str) -> Bool) -> Result[(Int, St
     let token = self.current_token()?
     let mut r = http.request_lines(self.net, "GET", self.base + path, headers(token, "", accept), "", f)?
     if r.status == 401 && self.after_401()? {
-        r = http.request_lines(self.net, "GET", self.base + path, headers(self.token, "", accept), "", f)?
+        r = http.request_lines(self.net, "GET", self.base + path, headers(self.token.reveal(), "", accept), "", f)?
     }
     if r.status < 300 {
         return Ok((r.status, ""))
@@ -760,7 +762,7 @@ fn status_message(s: json.Value) -> Str {
 fn refresh(mut self: ExecClient, p: Plugin) -> Result[(), IoError] {
     let c = run_plugin(p)?
     self.client.net = with_credential(self.net, p, c)?
-    self.client.token = c.token
+    self.client.token = secret.hide(c.token)
     self.expires_ms = c.expires_ms
     Ok(())
 }

@@ -1,8 +1,9 @@
+use secret
 use url
 
 fn show(s: Str) -> Str {
     match url.parse(s) {
-        Ok(u) => "{u.scheme}|{u.user}|{u.password}|{u.host}|{u.port}|{u.path}|{u.query}|{u.fragment} => {u.to_str()}",
+        Ok(u) => "{u.scheme}|{u.user}|{u.password.reveal()}|{u.host}|{u.port}|{u.path}|{u.query}|{u.fragment} => {u.to_str()}",
         Err(e) => e,
     }
 }
@@ -18,6 +19,6 @@ fn main(root: Root) {
     out.print("{url.param(q, "tag")} {url.param_all(q, "tag")} {url.param(q, "none")} {url.param(q, "flag")}")
     out.print(url.build_query([("q", "a b"), ("n", "1"), ("k&=", "v/é")]))
     out.print("{url.parse_query("a=%zz")} {url.parse_query("")}")
-    out.print("{(url.parse("http://x/?a=1&b=2") ?? url.Url { scheme: "", user: "", password: "", host: "", port: None, path: "", query: "", fragment: "" }).params()}")
+    out.print("{(url.parse("http://x/?a=1&b=2") ?? url.Url { scheme: "", user: "", password: secret.hide(""), host: "", port: None, path: "", query: "", fragment: "" }).params()}")
     out.print("{url.default_port("HTTPS")} {url.default_port("gopher")}")
 }

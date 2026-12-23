@@ -171,7 +171,7 @@ pub fn connect(net: Net, rand: Rand, address: Str, weak_login: Bool = false) -> 
         return Err(Failed("mysql: the address starts with mysql://, not {u.scheme}://"))
     }
     let user = url.decode(u.user) ?? u.user
-    let password = url.decode(u.password) ?? u.password
+    let password = url.decode(u.password.reveal()) ?? u.password.reveal()
     if user == "" {
         return Err(Failed("mysql: the address names no user"))
     }

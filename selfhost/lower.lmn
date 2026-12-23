@@ -691,6 +691,14 @@ fn is_named(te: ast.TyExpr) -> Bool {
     }
 }
 
+// Whether `t` is std's `secret.Secret`, which prints as `***`.
+pub fn hides(ro: Ro, t: types.Ty) -> Bool {
+    match t {
+        TNamed(n, _) => ro.structs.get(n).map(|s| s.hides) ?? false,
+        _ => false,
+    }
+}
+
 // The fields of struct type `t`, with their types.
 pub fn field_types(ro: Ro, t: types.Ty) -> List[(Str, types.Ty)] {
     match t {
