@@ -1161,6 +1161,12 @@ W_RT void w_each(void *p, int64_t n, size_t size, void (*f)(void *)) {
 W_RT bool w_str_same(WStr *a, WStr *b) { return Str_eq(a, b); }
 W_RT uint64_t w_shift_left(uint64_t a, uint64_t n, int64_t bits) { a = w_ushl_n(a, n, (int)bits); return bits == 64 ? a : a & (((uint64_t)1 << bits) - 1); }
 W_RT uint64_t w_shift_right(uint64_t a, uint64_t n, int64_t bits) { return w_ushr_n(a, n, (int)bits); }
+/* small signed integers, worked out as Int: the caller keeps the width's bits */
+#define W_SMALL(name) W_RT int64_t w_small_##name(int64_t a, int64_t b, int64_t bits, const char *where) { return (int64_t)((uint64_t)w_##name(a, b, where) << (64 - bits)) >> (64 - bits); }
+W_SMALL(shl)
+W_SMALL(shr)
+W_SMALL(div)
+W_SMALL(mod)
 W_RT void w_keep(void *at) { __asm__ volatile("" : : "r"(at) : "memory"); }
 W_RT void w_share_one(int64_t *rc) { w_rc_share(rc); }
 W_RT void w_share_deep(int64_t *rc, void (*kids)(void *)) { if (w_rc_share(rc)) w_share(rc, kids); }
@@ -1191,6 +1197,25 @@ W_RT void *w_list_slice(void *l, int64_t from, int64_t to, const WElem *e) {
   w_list_take(c, w_nth(a->data, from, e->size), to - from, e);
   return c;
 }
+/* An array's methods: `a` is its first item. */
+W_RT void *w_array_to_list(void *a, int64_t n, const WElem *e) {
+  WListAny *l = w_list_new(n, e);
+  w_list_take(l, a, n, e);
+  return l;
+}
+/* an Option, its payload and tag so far into `out` */
+W_RT void w_array_get(void *out, void *a, int64_t n, int64_t i, const WElem *e, int64_t at, int64_t tag) {
+  bool ok = i >= 0 && i < n;
+  if (ok) {
+    memcpy((char *)out + at, w_nth(a, i, e->size), (size_t)e->size);
+    if (e->dup) e->dup((char *)out + at);
+  }
+  *(int32_t *)((char *)out + tag) = ok ? 0 : 1;
+}
+W_RT bool w_array_contains(void *a, int64_t n, void *x, const WType *t) {
+  for (int64_t i = 0; i < n; i++) if (w_type_eq(w_nth(a, i, t->size), x, t)) return true;
+  return false;
+}
 W_RT void *w_list_concat(void *x, void *y, const WElem *e) {
   WListAny *a = (WListAny *)x, *b = (WListAny *)y, *c = w_list_new(a->len + b->len, e);
   w_list_take(c, a->data, a->len, e);
@@ -1219,6 +1244,208 @@ W_RT void w_list_truncate(void **p, int64_t n, const char *where, const WElem *e
   }
   if (e->drop) w_each(w_nth(l->data, n, e->size), l->len - n, (size_t)e->size, e->drop);
   l->len = n;
+}
+
+/* ---------- Simd values by description ----------
+   What a development or --quick build calls for its Simd values, where
+   cgen writes C's vector types: `kind` says what a lane is, `n` how many
+   there are, and a value is at an address, its lanes side by side as an
+   array's are (a Bool's a byte, 0 or 1). `out` may be one of the operands.
+   Each lane gets what the scalar operator gives it, as cgen.binop has it. */
+#define W_LANES_INT(X)                                                       \
+  X(0, int8_t, uint8_t) X(1, int16_t, uint16_t) X(2, int32_t, uint32_t) X(3, int64_t, uint64_t) \
+  X(4, uint8_t, uint8_t) X(5, uint16_t, uint16_t) X(6, uint32_t, uint32_t) X(7, uint64_t, uint64_t)
+#define W_LANES_SIGNED(X) X(0, int8_t, 8) X(1, int16_t, 16) X(2, int32_t, 32) X(3, int64_t, 64)
+#define W_LANES_UNSIGNED(X) X(4, uint8_t, 8) X(5, uint16_t, 16) X(6, uint32_t, 32) X(7, uint64_t, 64)
+#define W_LANES_FLOAT(X) X(8, float, float) X(9, double, double)
+#define W_LANES_BOOL(X) X(10, int8_t, int8_t)
+#define W_SIMD_MOST 64 /* lanes, and bytes */
+/* 16 bytes at a time where there are as many: a value's size is a power of
+   two. (What it reads need not be aligned as a vector is.) */
+#define W_SIMD_VECTOR(U, e)                                                  \
+  if (n * (int64_t)sizeof(U) >= 16) {                                        \
+    typedef U V __attribute__((vector_size(16), aligned(1), may_alias));     \
+    for (int64_t i = 0; i < n * (int64_t)sizeof(U); i += 16) {               \
+      V a = *(const V *)((const char *)p + i), b = *(const V *)((const char *)q + i); \
+      *(V *)((char *)out + i) = e;                                           \
+    }                                                                        \
+    return;                                                                  \
+  }
+#define W_SIMD_EACH(U, e) { W_SIMD_VECTOR(U, e) for (int64_t i = 0; i < n; i++) { U a = ((const U *)p)[i], b = ((const U *)q)[i]; ((U *)out)[i] = (U)(e); } return; }
+#define W_SIMD_ARITH(name, e)                                                \
+  W_RT void w_simd_##name(void *out, int64_t kind, const void *p, const void *q, int64_t n, const char *where) { \
+    (void)where;                                                             \
+    switch (kind) { W_LANES_INT(W_CASE_WRAP_##name) W_LANES_FLOAT(W_CASE_WRAP_##name) } \
+  }
+#define W_CASE_WRAP_add(k, T, U) case k: W_SIMD_EACH(U, a + b)
+#define W_CASE_WRAP_sub(k, T, U) case k: W_SIMD_EACH(U, a - b)
+/* (a small lane is an int to C, whose product could overflow) */
+#define W_CASE_WRAP_mul(k, T, U) case k: { W_SIMD_VECTOR(U, a * b) for (int64_t i = 0; i < n; i++) ((U *)out)[i] = (U)w_lane_mul(((const U *)p)[i], ((const U *)q)[i]); return; }
+#define w_lane_mul(a, b) _Generic((a), float: (a) * (b), double: (a) * (b), default: (uint64_t)(a) * (uint64_t)(b))
+W_SIMD_ARITH(add, +)
+W_SIMD_ARITH(sub, -)
+W_SIMD_ARITH(mul, *)
+#define W_SIMD_BITS(name, e)                                                 \
+  W_RT void w_simd_##name(void *out, int64_t kind, const void *p, const void *q, int64_t n, const char *where) { \
+    (void)where;                                                             \
+    n *= w_lane_size(kind);                                                  \
+    if (n == 8) { uint64_t a, b; memcpy(&a, p, 8); memcpy(&b, q, 8); a = e; memcpy(out, &a, 8); return; } \
+    W_SIMD_EACH(uint8_t, e)                                                  \
+  }
+static inline int64_t w_lane_size(int64_t kind) { return kind < 8 ? 1 << (kind & 3) : kind == 8 ? 4 : kind == 9 ? 8 : 1; }
+W_SIMD_BITS(and, a & b)
+W_SIMD_BITS(or, a | b)
+W_SIMD_BITS(xor, a ^ b)
+/* These may panic half way, so `out` is written at the end. */
+#define W_SIMD_SCALAR(k, T, e) case k: { T r[W_SIMD_MOST]; for (int64_t i = 0; i < n; i++) { T a = ((const T *)p)[i], b = ((const T *)q)[i]; r[i] = (T)(e); } memcpy(out, r, (size_t)n * sizeof(T)); return; }
+#define W_SIMD_PANICS(name)                                                  \
+  W_RT void w_simd_##name(void *out, int64_t kind, const void *p, const void *q, int64_t n, const char *where) { \
+    switch (kind) { W_LANES_SIGNED(W_CASE_S_##name) W_LANES_UNSIGNED(W_CASE_U_##name) W_FLOATS_##name } \
+  }
+#define W_CASE_S_div(k, T, bits) W_SIMD_SCALAR(k, T, w_div(a, b, where))
+#define W_CASE_U_div(k, T, bits) W_SIMD_SCALAR(k, T, w_udiv(a, b, where))
+#define W_FLOATS_div case 8: W_SIMD_EACH(float, a / b) case 9: W_SIMD_EACH(double, a / b)
+#define W_CASE_S_mod(k, T, bits) W_SIMD_SCALAR(k, T, w_mod(a, b, where))
+#define W_CASE_U_mod(k, T, bits) W_SIMD_SCALAR(k, T, w_umod(a, b, where))
+#define W_FLOATS_mod
+#define W_CASE_S_shl(k, T, bits) W_SIMD_SCALAR(k, T, w_shl(a, b, where))
+#define W_CASE_U_shl(k, T, bits) W_SIMD_SCALAR(k, T, w_ushl_n(a, b, bits))
+#define W_FLOATS_shl
+#define W_CASE_S_shr(k, T, bits) W_SIMD_SCALAR(k, T, w_shr(a, b, where))
+#define W_CASE_U_shr(k, T, bits) W_SIMD_SCALAR(k, T, w_ushr_n(a, b, bits))
+#define W_FLOATS_shr
+W_SIMD_PANICS(div)
+W_SIMD_PANICS(mod)
+W_SIMD_PANICS(shl)
+W_SIMD_PANICS(shr)
+#define W_LANES(X) W_LANES_INT(X) W_LANES_FLOAT(X) W_LANES_BOOL(X)
+/* a mask: a byte a lane (in a place of its own, since `out` may be p) */
+#define W_SIMD_COMPARE(name, o)                                              \
+  W_RT void w_simd_##name(void *out, int64_t kind, const void *p, const void *q, int64_t n) { \
+    int8_t r[W_SIMD_MOST];                                                   \
+    switch (kind) { W_LANES(W_CASE_##name) }                                 \
+    memcpy(out, r, (size_t)n);                                               \
+  }
+#define W_COMPARE(k, T, o) case k: for (int64_t i = 0; i < n; i++) r[i] = ((const T *)p)[i] o ((const T *)q)[i]; break;
+#define W_CASE_eq(k, T, U) W_COMPARE(k, T, ==)
+#define W_CASE_ne(k, T, U) W_COMPARE(k, T, !=)
+#define W_CASE_lt(k, T, U) W_COMPARE(k, T, <)
+#define W_CASE_le(k, T, U) W_COMPARE(k, T, <=)
+#define W_CASE_gt(k, T, U) W_COMPARE(k, T, >)
+#define W_CASE_ge(k, T, U) W_COMPARE(k, T, >=)
+W_SIMD_COMPARE(eq, ==)
+W_SIMD_COMPARE(ne, !=)
+W_SIMD_COMPARE(lt, <)
+W_SIMD_COMPARE(le, <=)
+W_SIMD_COMPARE(gt, >)
+W_SIMD_COMPARE(ge, >=)
+#define W_CASE_min(k, T, U) case k: for (int64_t i = 0; i < n; i++) { T a = ((const T *)p)[i], b = ((const T *)q)[i]; ((T *)out)[i] = b < a ? b : a; } return;
+#define W_CASE_max(k, T, U) case k: for (int64_t i = 0; i < n; i++) { T a = ((const T *)p)[i], b = ((const T *)q)[i]; ((T *)out)[i] = b > a ? b : a; } return;
+W_RT void w_simd_min(void *out, int64_t kind, const void *p, const void *q, int64_t n) { switch (kind) { W_LANES(W_CASE_min) } }
+W_RT void w_simd_max(void *out, int64_t kind, const void *p, const void *q, int64_t n) { switch (kind) { W_LANES(W_CASE_max) } }
+W_RT void w_simd_bitnot(void *out, int64_t kind, const void *p, int64_t n) {
+  n *= w_lane_size(kind);
+  for (int64_t i = 0; i < n; i++) ((uint8_t *)out)[i] = (uint8_t)~((const uint8_t *)p)[i];
+}
+#define W_CASE_neg(k, T, U) case k: for (int64_t i = 0; i < n; i++) ((U *)out)[i] = (U)-((const U *)p)[i]; return;
+W_RT void w_simd_neg(void *out, int64_t kind, const void *p, int64_t n) { switch (kind) { W_LANES_INT(W_CASE_neg) W_LANES_FLOAT(W_CASE_neg) } }
+W_RT void w_simd_not(void *out, int64_t kind, const void *p, int64_t n) {
+  (void)kind;
+  for (int64_t i = 0; i < n; i++) ((uint8_t *)out)[i] = ((const uint8_t *)p)[i] ^ 1;
+}
+W_RT void w_simd_sqrt(void *out, int64_t kind, const void *p, int64_t n) {
+  if (kind == 8) for (int64_t i = 0; i < n; i++) ((float *)out)[i] = sqrtf(((const float *)p)[i]);
+  else for (int64_t i = 0; i < n; i++) ((double *)out)[i] = sqrt(((const double *)p)[i]);
+}
+/* lane 0 first, then each in order, from 0, with the scalar `+` */
+#define W_CASE_sum(k, T, U) case k: { U s = 0; for (int64_t i = 0; i < n; i++) s = (U)(s + ((const U *)p)[i]); memcpy(out, &s, sizeof s); return; }
+#define W_CASE_min_lane(k, T, U) case k: { T m = ((const T *)p)[0]; for (int64_t i = 1; i < n; i++) if (((const T *)p)[i] < m) m = ((const T *)p)[i]; memcpy(out, &m, sizeof m); return; }
+#define W_CASE_max_lane(k, T, U) case k: { T m = ((const T *)p)[0]; for (int64_t i = 1; i < n; i++) if (((const T *)p)[i] > m) m = ((const T *)p)[i]; memcpy(out, &m, sizeof m); return; }
+W_RT void w_simd_sum(void *out, int64_t kind, const void *p, int64_t n) { switch (kind) { W_LANES_INT(W_CASE_sum) W_LANES_FLOAT(W_CASE_sum) } }
+W_RT void w_simd_min_lane(void *out, int64_t kind, const void *p, int64_t n) { switch (kind) { W_LANES(W_CASE_min_lane) } }
+W_RT void w_simd_max_lane(void *out, int64_t kind, const void *p, int64_t n) { switch (kind) { W_LANES(W_CASE_max_lane) } }
+W_RT int64_t w_simd_count(const uint8_t *p, int64_t n) {
+  int64_t k = 0;
+  for (int64_t i = 0; i < n; i++) k += p[i] != 0;
+  return k;
+}
+W_RT bool w_simd_any(const uint8_t *p, int64_t n) {
+  for (int64_t i = 0; i < n; i++) if (p[i]) return true;
+  return false;
+}
+W_RT bool w_simd_all(const uint8_t *p, int64_t n) {
+  for (int64_t i = 0; i < n; i++) if (!p[i]) return false;
+  return true;
+}
+#define W_BY_SIZE(size, X) switch (size) { case 1: X(uint8_t) case 2: X(uint16_t) case 4: X(uint32_t) default: X(uint64_t) }
+W_RT void w_simd_splat(void *out, const void *p, int64_t size, int64_t n) {
+#define X(T) { T a = *(const T *)p; for (int64_t i = 0; i < n; i++) ((T *)out)[i] = a; return; }
+  W_BY_SIZE(size, X)
+#undef X
+}
+W_RT void w_simd_copy(void *out, const void *p, int64_t size) { memmove(out, p, (size_t)size); }
+W_RT void w_simd_choose(void *out, const uint8_t *m, const void *p, const void *q, int64_t size, int64_t n) {
+#define X(T) { T r[W_SIMD_MOST]; for (int64_t i = 0; i < n; i++) r[i] = m[i] ? ((const T *)p)[i] : ((const T *)q)[i]; memcpy(out, r, (size_t)n * sizeof(T)); return; }
+  W_BY_SIZE(size, X)
+#undef X
+}
+W_RT void w_simd_load_bytes(void *out, WStr *b, int64_t at, int64_t size, int64_t mask, const char *where) {
+  const unsigned char *q = w_simd_rd(b, at, size, where);
+  if (!mask) { memcpy(out, q, (size_t)size); return; }
+  for (int64_t i = 0; i < size; i++) ((uint8_t *)out)[i] = q[i] != 0;
+}
+W_RT void w_simd_load_list(void *out, void *l, int64_t at, int64_t size, int64_t n, const char *where) {
+  WListAny *a = (WListAny *)l;
+  if (at < 0 || at > a->len - n) w_panic_list_span(at, n, a->len, where);
+  memcpy(out, w_nth(a->data, at, size), (size_t)(n * size));
+}
+/* m lanes, picked from p's n and then, where there is a q, from its */
+W_RT void w_simd_shuffle(void *out, const char *p, const char *q, const int64_t *at, int64_t size, int64_t n, int64_t m, const char *where) {
+  char r[W_SIMD_MOST];
+  int64_t top = q ? 2 * n : n;
+  for (int64_t i = 0; i < m; i++) {
+    int64_t k = at[i];
+    if ((uint64_t)k >= (uint64_t)top) w_panic_simd_lane(k, n, q != NULL, where);
+    memcpy(r + i * size, k < n ? p + k * size : q + (k - n) * size, (size_t)size);
+  }
+  memcpy(out, r, (size_t)(m * size));
+}
+/* `how`: the kind of lane to make * 16 + the kind there is; what the scalar
+   conversion gives (cgen.lane_conversion) */
+W_RT void w_simd_convert(void *out, int64_t how, const void *p, int64_t n) {
+  double r[W_SIMD_MOST];
+  int64_t from = how & 15, to = how >> 4;
+  for (int64_t i = 0; i < n; i++) {
+    int64_t x = 0;
+    double f = 0;
+    bool real = from == 8 || from == 9;
+    switch (from) {
+#define X(k, T, U) case k: x = (int64_t)((const T *)p)[i]; break;
+      W_LANES_INT(X)
+#undef X
+      case 8: f = ((const float *)p)[i]; break;
+      case 9: f = ((const double *)p)[i]; break;
+      default: x = ((const uint8_t *)p)[i]; break;
+    }
+    if (to == 8) ((float *)r)[i] = real ? (float)f : from == 7 ? (float)(uint64_t)x : (float)x;
+    else if (to == 9) r[i] = real ? f : from == 7 ? w_u2f((uint64_t)x) : (double)x;
+    else {
+      if (real) x = w_f2i(f);
+      memcpy((char *)r + i * w_lane_size(to), &x, (size_t)w_lane_size(to));
+    }
+  }
+  memcpy(out, r, (size_t)(n * w_lane_size(to)));
+}
+W_RT void w_bytes_put_simd(WStr **p, int64_t at, const void *v, int64_t size, const char *where) { memcpy(w_simd_wr(p, at, size, where), v, (size_t)size); }
+W_RT void w_list_put_simd(void **p, int64_t at, const void *v, int64_t n, const char *where, const WElem *e) {
+  WListAny *l = (WListAny *)*p;
+  if (!w_rc_unique(&l->rc)) {
+    *p = w_list_slice(l, 0, l->len, e);
+    if (w_rc_dec(&l->rc)) w_release(l);
+    l = (WListAny *)*p;
+  }
+  if (at < 0 || at > l->len - n) w_panic_list_span(at, n, l->len, where);
+  memcpy(w_nth(l->data, at, e->size), v, (size_t)(n * e->size));
 }
 
 static uint64_t w_key_hash(void *k, const WPair *t) {
@@ -1462,10 +1689,10 @@ W_TLS_FN void w_type_show(WBuf *b, void *p, const WType *t, bool top) {
       return;
     }
     case WT_STRUCT: case WT_ENUM: w_case_show(b, p, w_type_case(p, t)); return;
-    case WT_ARRAY:
-      buf_puts(b, "[");
+    case WT_ARRAY: case WT_SIMD:
+      buf_puts(b, t->kind == WT_SIMD ? "simd([" : "[");
       for (int64_t i = 0; i < t->n; i++) { if (i) buf_puts(b, ", "); w_type_show(b, w_nth(p, i, t->a->size), t->a, false); }
-      buf_puts(b, "]");
+      buf_puts(b, t->kind == WT_SIMD ? "])" : "]");
       return;
     default: w_show(b, t->show, *(void **)p, 0);
   }
@@ -1520,7 +1747,7 @@ W_TLS_FN bool w_type_eq(void *p, void *q, const WType *t) {
     case WT_STR: case WT_BYTES: return Str_eq(*(WStr **)p, *(WStr **)q);
     case WT_POINTER: return *(void **)p == *(void **)q;
     case WT_STRUCT: case WT_SECRET: case WT_BITS: case WT_ENUM: return w_case_eq(p, q, t);
-    case WT_ARRAY:
+    case WT_ARRAY: case WT_SIMD:
       for (int64_t i = 0; i < t->n; i++) if (!w_type_eq(w_nth(p, i, t->a->size), w_nth(q, i, t->a->size), t->a)) return false;
       return true;
     case WT_LIST: case WT_MAP:
@@ -1580,7 +1807,7 @@ W_TLS_FN int w_type_cmp(void *p, void *q, const WType *t) {
     case WT_UNIT: return 0;
     case WT_STR: case WT_BYTES: return Str_cmp(*(WStr **)p, *(WStr **)q);
     case WT_STRUCT: case WT_SECRET: case WT_BITS: case WT_ENUM: return w_case_cmp(p, q, 0, t, false);
-    case WT_ARRAY:
+    case WT_ARRAY: case WT_SIMD:
       for (int64_t i = 0; i < t->n; i++) { int r = w_type_cmp(w_nth(p, i, t->a->size), w_nth(q, i, t->a->size), t->a); if (r) return w_cmp_res(r); }
       return 0;
     default: return w_cmp(t->cmp, *(void **)p, *(void **)q, 0);

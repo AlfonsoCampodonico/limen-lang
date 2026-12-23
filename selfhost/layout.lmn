@@ -301,7 +301,7 @@ pub fn class(mut self: Layout, t: types.Ty) -> Class {
         TFloat | TFloat32 => {
             return Regs([true])
         },
-        // vectors: the backend leaves functions that pass them to C
+        // vectors: not as C passes them, since no C function takes one
         TSimd(..) => {
             return Memory
         },

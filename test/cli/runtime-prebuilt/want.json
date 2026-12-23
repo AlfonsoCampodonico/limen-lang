@@ -67,17 +67,17 @@
       "stderr": ""
     },
     {
-      "name": "a program with vectors says that it needs one, and limen run interprets it",
+      "name": "where the C compiler links, a build says that it needs one, and limen run interprets the program",
       "run": [
         "sh",
         "-c",
-        "unset CC; l=$(command -v limen); rm -rf own-cache; PATH=/none \"$l\" build --dev vector.lmn -o p1 2>&1; echo $?; PATH=/none \"$l\" run vector.lmn 2>&1; PATH=/none \"$l\" build main.lmn -o p1 2>&1; echo $?"
+        "unset CC; l=$(command -v limen); rm -rf own-cache; export LIMEN_LINK=cc; PATH=/none \"$l\" build --dev vector.lmn -o p1 2>&1; echo $?; PATH=/none \"$l\" run vector.lmn 2>&1; unset LIMEN_LINK; for m in --dev --quick; do PATH=/none \"$l\" build $m vector.lmn -o p1 && ./p1; done; PATH=/none \"$l\" build main.lmn -o p1 2>&1; echo $?"
       ],
       "env": {
         "LIMEN_CACHE": "@CASE@/own-cache"
       },
       "exit": 0,
-      "stdout": "limen: a program that uses `Simd`, calls C libraries, or uses OpenSSL 3 or SQLite where they are not installed, needs a C compiler, and `cc` is not on the PATH: install one or set CC\n2\nlimen: no C compiler (`cc`), which this program needs, so it is interpreted, as `limen eval` does\n20\nlimen: this build needs a C compiler, and `cc` is not on the PATH: install one or set CC\nlimen: a `--quick` or `--dev` build needs none\n2\n"
+      "stdout": "limen: a program that opens windows, or uses OpenSSL 3, SQLite or a C library that is not installed, needs a C compiler, and `cc` is not on the PATH: install one or set CC\n2\nlimen: no C compiler (`cc`), which this program needs, so it is interpreted, as `limen eval` does\n20\n20\n20\nlimen: this build needs a C compiler, and `cc` is not on the PATH: install one or set CC\nlimen: a `--quick` or `--dev` build needs none\n2\n"
     },
     {
       "name": "LIMEN_LINK=cc has it link",
