@@ -55,7 +55,8 @@ fn floor_div(a: Int, b: Int) -> Int {
 }
 
 fn floor_mod(a: Int, b: Int) -> Int {
-    a - floor_div(a, b) * b
+    let r = a % b
+    if r < 0 { r + b } else { r }
 }
 
 pub fn is_leap_year(y: Int) -> Bool {
@@ -103,7 +104,7 @@ pub fn from_parts(p: DateTime) -> Int[ms] {
 pub fn parts(ms: Int[ms]) -> DateTime {
     let t = ms.value()
     let z = floor_div(t, 86400000)
-    let in_day = t - z * 86400000
+    let in_day = floor_mod(t, 86400000)
     let zz = z + 719468
     let era = floor_div(zz, 146097)
     let doe = zz - era * 146097
@@ -609,7 +610,9 @@ pub fn zone_from_tzif(name: Str, data: Bytes) -> Result[Zone, Str] {
     let mut changes = []
     let mut i = 0
     while i < timecnt {
-        changes.push(be(bs, p + i * width, width))
+        // within 285,000 years of 1970, so that it fits in milliseconds: some
+        // files start with a time before the universe
+        changes.push(be(bs, p + i * width, width).max(-9000000000000).min(9000000000000))
         i = i + 1
     }
     p = p + timecnt * width

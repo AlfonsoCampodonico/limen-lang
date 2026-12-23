@@ -296,10 +296,11 @@ fn field_end(bs: Bytes, at: Int, end: Int) -> Int {
     while i + 8 <= end {
         // 8 bytes at once, the first lowest: the top bit of each that is
         // below 32 or is 127. A byte above the first such one may be marked
-        // wrongly, so only the lowest mark counts.
+        // wrongly, so only the lowest mark counts. The subtractions wrap: a
+        // byte above 127 at the top makes `w` negative.
         let w = bs.i64_le(i)
         let del = w ^ (ones * 127)
-        let marks = (((w - ones * 32) & (w ^ -1)) | ((del - ones) & (del ^ -1))) & (ones << 7)
+        let marks = (((w -% ones * 32) & (w ^ -1)) | ((del -% ones) & (del ^ -1))) & (ones << 7)
         if marks == 0 {
             i = i + 8
         } else {

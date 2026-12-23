@@ -6,4 +6,7 @@ fn main(root: Root) {
     out.print("{time.parse_iso("9999-12-31T23:59:59.999-00:01")} {time.parse_iso("0000-01-01T00:00+00:01")}")
     let last = time.parse_iso("9999-12-31T23:59:59.999Z") ?? 0ms
     out.print("{time.iso(last)} {time.parse_iso("0000-01-01T00:00Z")} {time.parse_iso("9999-12-31T23:59:59.999+01:00")}")
+    // the first and the last moment an Int holds
+    let end = 9223372036854775807ms
+    out.print("{time.iso(-end - 1ms)} {time.iso(end)}")
 }

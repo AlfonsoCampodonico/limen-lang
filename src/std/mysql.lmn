@@ -1690,8 +1690,10 @@ fn length(mut self: Cursor) -> Int {
 
 // Bytes after their length.
 fn counted(mut self: Cursor) -> Bytes {
+    // no longer than what is there: a broken server may say anything
     let n = self.length()
-    self.take(n)
+    let left = (self.data.len() - self.at).max(0)
+    self.take(if n < 0 || n > left { left } else { n })
 }
 
 // Text up to a zero byte, or to the end.
