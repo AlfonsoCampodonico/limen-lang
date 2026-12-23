@@ -1171,8 +1171,8 @@ fn stmt(mut self: F, ind: Int, s: ast.Stmt) {
         },
         SBreakTo(l, _) => self.add("break " + l),
         SContinueTo(l, _) => self.add("continue " + l),
-        SDefer(b) => {
-            self.add("defer ")
+        SDefer(when, b) => {
+            self.add(ast.cleanup_word(when) + " ")
             match (b.stmts, b.tail) {
                 ([], Some(e)) => self.expr(ind, e),
                 ([one], None) if jump_or_assign(one) => self.stmt(ind, one),
@@ -1458,9 +1458,10 @@ fn item(mut self: F, it: ast.Item) {
     }
 }
 
-fn is_clock(t: ast.TyExpr) -> Bool {
+// Is a test's parameter of this type written `virtual`?
+fn is_virtual(d: ast.FnDecl, t: ast.TyExpr) -> Bool {
     match t.desc {
-        TyName("Clock", []) => true,
+        TyName(n, []) => d.virtual.contains(n),
         _ => false,
     }
 }
@@ -1470,7 +1471,7 @@ fn test_item(mut self: F, d: ast.FnDecl, name: Str) {
     let title = if d.span.lo < self.bs.len() && self.bs[d.span.lo] == 96 { self.slice(d.span) } else { "\"" + escape(name) + "\"" }
     self.add(ast.test_word(d) + " " + title + " ")
     if !d.params.is_empty() {
-        let cap = |p: ast.Param| p.name + ": " + (if d.virtual && is_clock(p.ty) { "virtual " } else { "" }) + ty(p.ty)
+        let cap = |p: ast.Param| p.name + ": " + (if is_virtual(d, p.ty) { "virtual " } else { "" }) + ty(p.ty)
         self.add("(" + d.params.map(cap).join(", ") + ") ")
     }
     if !d.forall.is_empty() {

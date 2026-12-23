@@ -550,6 +550,11 @@ of it breaks code, so it can land in a 1.x.
   gives no meaning, carried in `shape.Field.tags` and read with
   `shape.tag(f, "table.width")`. Macros are not done: derive and
   shapes have covered every case so far.
+- `errdefer`, done. A `defer` that runs only when the function fails: it
+  returns an `Err` or a `None`, panics, or its task is cancelled. It undoes
+  half-finished work (a pod created, a stream opened) without the flag that
+  `defer if !done { ... }` needs. Left out: handing the error to the cleanup
+  (Zig's `errdefer |e|`), since a panic or a cancellation has none.
 - `if let`, `while let` and `let ... else`, done. A pattern that can
   fail stands in a condition, joined to others by `&&`, or in a `let` whose
   `else` must leave (E0216): `if let Some((_, dep)) = deps.find(...) { ... }`,
@@ -810,6 +815,10 @@ of it breaks code, so it can land in a 1.x.
   19) prints as `***` inside any value and cannot be put in a string by
   itself, so `reveal()` marks every place that sees one. `url.Url` keeps its
   password in one, and `kube.Client` its token.
+- Supervisors: tasks started again when they fail, as in Elixir. Done: the
+  `supervisor` module (SPEC.md section 19), with Elixir's strategies,
+  restart limits and order of stopping, checked against Elixir itself.
+  Not yet: adding children while it runs (Elixir's `DynamicSupervisor`).
 - SIMD: vector types of fixed width (`Vec[Float32, 8]`), with the
   arithmetic on them compiled to the machine's vector instructions, as
   Zig's `@Vector` does, for hashing, parsing and compression. Done:
@@ -899,6 +908,14 @@ Done:
   object of its own. A new program that uses `http` and `json` after
   others did compiles no C and builds in 0.31 s (0.50 s before), and a
   clean build of the compiler itself went from 7 s to 5.5 s.
+- A release build is made of units too, still through C at -O3, so an
+  edit compiles its module alone. What the optimiser needs of the whole
+  program (which functions are pure, which parameters are borrowed) goes
+  from unit to unit, and short functions are copied into the units that
+  call them, so programs run as fast as before. An edit to the program
+  above went from 3.8 s to 0.7 s; a clean build takes as long as it did
+  with gcc, and about a quarter less with clang, which release builds on
+  Linux now use when it is installed and `CC` is not set.
 
 Next, in order:
 

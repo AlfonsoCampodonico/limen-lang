@@ -44,8 +44,8 @@ forall   ::= "for" sp1 "all" sp "(" ws param (isep param)* (ws ",")? ws ")" sp
 fuzz     ::= "fuzz" sp1 plainstr sp tparams? forall ("from" sp "[" ws (args ws)? "]" sp)? block
 bench    ::= "bench" sp1 plainstr sp tparams? block
 tparams  ::= "(" ws (tparam (isep tparam)* (ws ",")?)? ws ")" sp
-# `clock: virtual Clock`: a clock on virtual time
-tparam   ::= param | ident sp ":" sp "virtual" sp1 "Clock"
+# `clock: virtual Clock`: a clock on virtual time; `net: virtual Net`: a network in memory
+tparam   ::= param | ident sp ":" sp "virtual" sp1 ("Clock" | "Net" | "Listen")
 fn       ::= "fn" sp1 ident sp bgenerics? sp "(" ws (dparam (isep dparam)* (ws ",")?)? ws ")" (sp "->" sp type)? contract* (sp block | sp "\n" ws block)
 # `requires c` and `ensures c`, on the signature's line or one a line after it
 contract ::= (sp1 | sp "\n" ws) ("requires" | "ensures") sp1 expr
@@ -164,8 +164,8 @@ stmt  ::= let | return | label? while | label? for | defer | yield | leave | exp
 # a loop's label, `outer: for ...`, which `break outer` and `continue outer` name
 label ::= ident sp ":" sp
 leave ::= ("break" | "continue") (sp1 ident)?
-# `defer` takes a block, or one statement other than `let`
-defer  ::= "defer" sp1 (block | return | label? while | label? for | leave | expr (sp "=" ws expr)?)
+# `defer` (and `errdefer`) takes a block, or one statement other than `let`
+defer  ::= ("defer" | "errdefer") sp1 (block | return | label? while | label? for | leave | expr (sp "=" ws expr)?)
 let    ::= "let" sp1 ("mut" sp1)? (ident sp (":" sp type sp)? | upat sp | spat sp) "=" ws expr | letpat
 # any pattern, with an `else` that leaves when it does not match (which the
 # grammar does not check); `else` may start a new line

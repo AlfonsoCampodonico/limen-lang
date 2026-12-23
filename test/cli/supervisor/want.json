@@ -1,0 +1,27 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "run": [
+        "limen",
+        "test",
+        "rules.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "9 tests, 0 failed"
+      ]
+    },
+    {
+      "run": [
+        "limen",
+        "test",
+        "elixir.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "1 test, 0 failed"
+      ]
+    }
+  ]
+}

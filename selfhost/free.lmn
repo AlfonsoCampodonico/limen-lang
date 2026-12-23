@@ -109,7 +109,7 @@ fn fv_block(bound: List[Str], acc: List[Str], b: ast.Block) -> List[Str] {
             SFor(n, _, e, body) => {
                 acc = fv_block([n] + bound, fv(bound, acc, e), body)
             },
-            SDefer(body) => {
+            SDefer(_, body) => {
                 acc = fv_block(bound, acc, body)
             },
             SLetPat(..) | SForPat(..) | SLetElse(..) | SWhileLet(..) => panic("destructuring is expanded when modules load"),
@@ -171,7 +171,7 @@ fn block_escape(b: ast.Block) -> Bool {
         SLabelled(..) | SBreakTo(..) | SContinueTo(..) => panic("labels are expanded when modules load"),
         SBreak | SContinue => false,
         // a deferred body cannot leave (E0115)
-        SDefer(_) => false,
+        SDefer(..) => false,
     }
     b.stmts.any(stmt_escapes) || match b.tail {
         Some(e) => has_escape(e),

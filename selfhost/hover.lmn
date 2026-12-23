@@ -206,7 +206,7 @@ fn block_exprs(b: ast.Block, mut acc: List[ast.Expr]) {
                     None => {},
                 }
             },
-            SDefer(body) => block_exprs(body, mut acc),
+            SDefer(_, body) => block_exprs(body, mut acc),
             SLabelled(_, _, loop) => block_exprs(ast.Block { stmts: [loop], tail: None, span: loop.span }, mut acc),
             SBreak | SContinue | SBreakTo(..) | SContinueTo(..) => {},
         }

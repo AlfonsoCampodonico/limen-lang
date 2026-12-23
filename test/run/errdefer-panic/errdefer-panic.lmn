@@ -1,0 +1,7 @@
+// the program's own panic runs it too
+fn main(root: Root) {
+    let out = root.stderr
+    errdefer out.print("undone")
+    let xs: List[Int] = []
+    out.print("{xs[0]}")
+}

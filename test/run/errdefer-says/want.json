@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "errdefer-says.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0115",
+  "says": "cannot leave an `errdefer` body"
+}

@@ -357,7 +357,7 @@ fn checking(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: L
     let builtin = |f: Fn| f.decl.span.file == methods_file
     let wanted = |f: Fn| match only {
         Some(k) => f.decl.span.file == k,
-        None => !(f.decl.generics.is_empty() && skip.contains(f.decl.span.file)),
+        None => !skip.contains(f.decl.span.file) || !f.decl.generics.is_empty() || ast.short(f.decl.body.span),
     }
     let bodies = sigs.filter(|f| f.decl.foreign.is_none() && !builtin(f) && wanted(f))
     let files_of = if tasks { by_file(bodies) } else { [] }
@@ -475,7 +475,7 @@ fn checking(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: L
     let rewrite = |i: ast.Item| match only {
         Some(k) if item_file(i) != k => i,
         // a body left unchecked is left as it is
-        None if !skip.is_empty() && skip.contains(item_file(i)) && !generic_fn(i) => i,
+        None if !skip.is_empty() && skip.contains(item_file(i)) && !always_checked(i) => i,
         _ => rewritten_item(rw, i),
     }
     let done = Checked { items: par.map(loaded, rewrite, tasks), diags: in_order(cx, st.diags), state: st, infos, cx, prelude: pre.map(|i| rewritten_item(rw, i)) }
@@ -1947,19 +1947,35 @@ fn test_params(mut st: env.State, sigs: List[Fn]) {
             let mut seen: List[types.Ty] = []
             for (p, t) in d.params.zip(f.sig.params) {
                 let t = st.subst.repr(t)
+                let virtual = match t {
+                    TCap(n) => d.virtual.contains(n),
+                    _ => false,
+                }
                 match t {
+                    // on a network of its own a test runs on virtual time
+                    TCap("Clock") if !virtual && !seen.contains(t) && !d.virtual.is_empty() => {
+                        seen.push(t)
+                        st.report(diag.error("E0306", p.span, "a test with a virtual network cannot take the real clock").note("its tasks run on virtual time, so that a timeout needs no waiting; write `{p.name}: virtual Clock`"))
+                    },
                     TCap("Fs") | TCap("Clock") | TCap("Rand") if !seen.contains(t) => seen.push(t),
+                    TCap("Net") | TCap("Listen") if !seen.contains(t) => {
+                        seen.push(t)
+                        if !virtual {
+                            st.report(diag.error("E0306", p.span, "a test cannot take the real `{st.show(t)}`").note("write `{p.name}: virtual {st.show(t)}` for a network in memory that only this test is on"))
+                        }
+                    },
                     TErr => {},
                     _ => {
                         let message = if seen.contains(t) { "a test can take `{st.show(t)}` only once" } else { "a test cannot take `{st.show(t)}`" }
-                        st.report(diag.error("E0306", p.span, message).note("a test can take `fs: Fs` (a fresh temporary directory), `clock: Clock` and `rand: Rand` (seeded, so a run repeats); pass anything else through an interface"))
+                        st.report(diag.error("E0306", p.span, message).note("a test can take `fs: Fs` (a fresh temporary directory), `clock: Clock`, `rand: Rand` (seeded, so a run repeats), and `net: virtual Net` and `listen: virtual Listen` (a network in memory); pass anything else through an interface"))
                     },
                 }
             }
         }
         // a bench measures real time
-        if d.bench && d.virtual {
-            st.report(diag.error("E0306", d.span, "a bench cannot take a virtual clock").note("a bench is timed on the real clock; take `clock: Clock`"))
+        if d.bench && !d.virtual.is_empty() {
+            let (what, note) = if d.virtual.contains("Clock") { ("clock", "a bench is timed on the real clock; take `clock: Clock`") } else { ("network", "a virtual network runs on virtual time, and a bench is timed on the real clock") }
+            st.report(diag.error("E0306", d.span, "a bench cannot take a virtual {what}").note(note))
         }
     }
 }
@@ -2041,7 +2057,7 @@ fn gen_yields_block(deferred: Bool, b: ast.Block, mut acc: List[(ast.Span, Bool)
                 gen_yields_expr(d, x, mut acc)
                 acc.push((s.span, d))
             },
-            SDefer(body) => {
+            SDefer(_, body) => {
                 d = true
                 gen_yields_block(true, body, mut acc)
             },
@@ -2188,7 +2204,7 @@ fn check_fn(cx: env.Cx, mut st: env.State, mut ds: Decls, d: ast.FnDecl, s: env.
     if gen.is_some() {
         for (sp, deferred) in yields {
             if deferred {
-                st.report(diag.error("E0134", sp, "`yield` cannot hand out a value while a `defer` waits to run").note("a generator may be dropped before it ends, and its `defer` would never run; run the cleanup before `yield`, or in the code that reads the values"))
+                st.report(diag.error("E0134", sp, "`yield` cannot hand out a value while a `defer` or `errdefer` waits to run").note("a generator may be dropped before it ends, and that cleanup would never run; run the cleanup before `yield`, or in the code that reads the values"))
             }
         }
         for p in d.params {
@@ -2202,7 +2218,7 @@ fn check_fn(cx: env.Cx, mut st: env.State, mut ds: Decls, d: ast.FnDecl, s: env.
     } else {
         Some(gen ?? TErr)
     }
-    let fx = env.Fx { ret: if gen.is_some() { TUnit } else { s.ret }, scopes: [scope], loops: 0, genv, in_group: 0, in_defer: 0, ret_te: d.ret, yield_ty }
+    let fx = env.Fx { ret: if gen.is_some() { TUnit } else { s.ret }, scopes: [scope], loops: 0, genv, in_group: 0, in_defer: None, ret_te: d.ret, yield_ty }
     // a default is checked here, once, against a type that is the same at
     // every call: one without the function's type parameters
     for (p, t) in d.params.zip(s.params) {
@@ -2477,6 +2493,15 @@ pub fn rewrite_with(rw: Map[Int, ast.ExprDesc], items: List[ast.Item]) -> List[a
     items.map(|i| rewritten_item(rw, i))
 }
 
+// Whether an item's body is checked even in a file left unchecked: another
+// module's code may have it in it (an instance, a copy of a short one).
+fn always_checked(i: ast.Item) -> Bool {
+    generic_fn(i) || match i {
+        IFn(d) => ast.short(d.body.span),
+        _ => false,
+    }
+}
+
 fn generic_fn(i: ast.Item) -> Bool {
     match i {
         IFn(d) => !d.generics.is_empty(),
@@ -2512,7 +2537,7 @@ fn stmt(rw: Map[Int, ast.ExprDesc], s: ast.Stmt) -> ast.Stmt {
         SForPat(p, e, b) => SForPat(p, x(e), block(rw, b)),
         // expanded when modules load
         SLetElse(..) | SWhileLet(..) => s.desc,
-        SDefer(b) => SDefer(block(rw, b)),
+        SDefer(when, b) => SDefer(when, block(rw, b)),
         SBreak | SContinue | SLabelled(..) | SBreakTo(..) | SContinueTo(..) => s.desc,
     }
     { s with desc }

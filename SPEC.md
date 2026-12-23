@@ -29,7 +29,7 @@ fn parse_names(body: Str) -> List[Str] {   // no capabilities: cannot do I/O
 - **Comments:** `//` to the end of the line. There are no block comments.
 - **Doc comments:** the `//` lines directly above an item, a struct field, an enum variant or an interface method, with no blank line in between, document it. The comment block at the very top of a file, followed by a blank line, documents the module. `limen doc` reads them; there is no special marker.
 - **Identifiers:** `[A-Za-z_][A-Za-z0-9_]*`. By convention types and enum variants start with an uppercase letter, everything else lowercase. Patterns rely on this (section 7).
-- **Keywords:** `fn let mut if else match for in while return struct enum true false group break continue pub use interface dyn select defer`. `type`, `test`, `bench`, `fuzz`, `foreign`, `until`, `interleaved` and `with` are words only where they start their construct, so they stay usable as names: a field can be called `type`.
+- **Keywords:** `fn let mut if else match for in while return struct enum true false group break continue pub use interface dyn select defer errdefer yield`. `type`, `test`, `bench`, `fuzz`, `foreign`, `until`, `interleaved` and `with` are words only where they start their construct, so they stay usable as names: a field can be called `type`.
 - **Integers:** decimal digits, `_` allowed as a separator (`1_000_000`); hex after `0x` (`0xff`, `0xFF_00`) and binary after `0b` (`0b1010`), with `_` too. A literal must fit in an `Int`: up to `9223372036854775807`, or `0x7fff_ffff_ffff_ffff` (E0005). A hex or binary literal with no digits, or a digit its base does not have (`0b102`), is E0005 too.
 - **Floats:** digits with a fraction (`1.5`), an exponent (`1e9`, `2.5E-3`), or both. `_` is allowed. There is no leading-dot form (`.5`).
 - **Strings:** `"..."`, may span lines. Escapes: `\n \t \r \\ \" \{ \} \0`, and `\u{...}` with 1 to 6 hex digits for a Unicode character, written as its UTF-8 bytes (`"caf\u{e9}"` is `"café"`). A code point past `10ffff`, or from `d800` to `dfff` (reserved for UTF-16), is not a character. Any other escape is error E0006.
@@ -881,6 +881,7 @@ continue
 outer: for row in grid { ... }   // a label, for `break outer` and `continue outer`
 defer f.close()           // runs when the enclosing block is left
 defer { ... }
+errdefer undo()           // runs when it is left because the function fails
 expr
 ```
 
@@ -981,6 +982,31 @@ fn copy(fs: Fs, from: Str, to: Str) -> Result[(), IoError] {
 - A panic inside a deferred body replaces the one that was leaving the block, if any.
 - In a native build, the variables a deferred body reads, and those declared before the `defer` that the code after it changes, are kept in memory rather than registers, so after a panic the body sees their latest values. Everything else compiles as usual; a cleanup `defer` costs nothing measurable in a hot loop.
 
+### errdefer
+
+`errdefer` is a `defer` that runs only when the function fails. It undoes half-finished work:
+
+```
+fn roll_out(cluster: Cluster, pod: Pod) -> Result[Pod, IoError] {
+    let made = cluster.create(pod)?
+    errdefer {
+        let _ = cluster.delete(made)   // only if a later step fails
+    }
+    cluster.wait_ready(made)?
+    cluster.expose(made)?
+    Ok(made)
+}
+```
+
+- The function fails when, with control in the `errdefer`'s block or in one inside it:
+  - it returns an `Err` or a `None`: by `?`, by `return`, or because the block's value is the function's own (the block is its body, or the last value of its body through blocks and the branches of `if`, `match` and `select`). A value known only at run time is tested then. Only the outer layer counts: `Ok(None)` is a success.
+  - it panics, whether or not a `catch` further out stops the panic.
+  - its task is cancelled, or the deadline of the `group` whose body it is in passes.
+- Nothing else is a failure: the end of a block after which the function goes on (a loop's round, a branch that is a statement, `let r = { ... }` even when `r` is an `Err`), `break`, `continue`, and returning any other value. A function that returns neither a `Result` nor an `Option` fails only by a panic or a cancellation. A type parameter counts as the type it stands for.
+- A closure is a function of its own: an `errdefer` in it goes by what the closure returns.
+- Everything else is as for `defer`: it takes a block or one statement other than `let`, sees the same names, cannot be left (E0115), and no `yield` can follow it in its block (E0134). `defer`s and `errdefer`s of one block run together, the last one written first.
+- A panic in a deferred body is a failure too, so the `errdefer`s written before that `defer` run.
+
 ### Generators: `yield` and `Iter[T]`
 
 A function whose body has a `yield`, outside its closures, is a generator: it returns an `Iter[T]` and hands out its values one at a time, running only as far as the code reading it asks. A tree walk, a paginated API or a tokenizer needs no channel, task or callback:
@@ -1013,7 +1039,7 @@ for x in walk(tree) { ... }
 - `for x in it` reads an `Iter` until `None`; `break` stops reading, and what was not read never runs. `map`, `filter`, `take`, `zip` and `to_list` on an `Iter` (section 11) are lazy except `to_list`: nothing runs until a value is pulled. `take(n)` never pulls more than `n`.
 - `.iter()` reads a `List`, a `Map` (its entries, `(K, V)`, in insertion order) and a `Set` (`collections`) the same way, and `stream.lines` and `stream.chunks` read a file. `List.map` and the other list methods stay eager and return lists.
 - An `Iter` is a value, as everything is: `let b = a` copies where `a` had got to, and each reads on separately. Like a closure, it can hold a capability, so it has none of `==`, an order or a printed form beyond its type, and it is not sendable.
-- `yield e` is a statement; `e` has type `T`. The body has no value of its own: it ends at its last statement, or at `return` with no value, and then the `Iter` gives `None`. `return value` in a generator is E0134, as is a `yield` in a function that does not return `Iter[T]`, in a closure, in a `defer` body, inside a `group`, or after a `defer` in a block around it (a generator can be dropped before it ends, and that deferred code would never run), and a `mut` parameter (the caller's place is gone by the time the body runs).
+- `yield e` is a statement; `e` has type `T`. The body has no value of its own: it ends at its last statement, or at `return` with no value, and then the `Iter` gives `None`. `return value` in a generator is E0134, as is a `yield` in a function that does not return `Iter[T]`, in a closure, in a `defer` or `errdefer` body, inside a `group`, or after one of those two in a block around it (a generator can be dropped before it ends, and that deferred code would never run), and a `mut` parameter (the caller's place is gone by the time the body runs).
 - A generator compiles to a state machine, natively and in `eval`: its variables live in a struct between values, and `next()` resumes where the last `yield` left. No stack is switched, so it needs no task or fiber and runs in `limen eval` too, and a value it holds is freed when the `Iter` is dropped, read to the end or not.
 
 ## 7. Patterns
@@ -2025,7 +2051,7 @@ test "adds small numbers" {
 ```
 
 - `test "name" { ... }` is a top-level item. Tests get no `root`, so by default they cannot do I/O; they can use groups and channels, and fakes through interfaces.
-- A test can ask the runner for capabilities, by declaring them like parameters: `fs: Fs` is a fresh, empty, writable temporary directory, removed when the test ends, `clock: Clock` is the real clock, and `rand: Rand` is seeded, so it gives the same numbers every run (others with `limen test --seed N`). `clock: virtual Clock` asks for a clock on virtual time instead (below). Each at most once; anything else is E0306.
+- A test can ask the runner for capabilities, by declaring them like parameters: `fs: Fs` is a fresh, empty, writable temporary directory, removed when the test ends, `clock: Clock` is the real clock, and `rand: Rand` is seeded, so it gives the same numbers every run (others with `limen test --seed N`). `clock: virtual Clock` asks for a clock on virtual time instead, and `net: virtual Net` and `listen: virtual Listen` for a network in memory (both below). Each at most once; anything else is E0306.
 
 ```
 test "saves the config" (fs: Fs) {
@@ -2059,13 +2085,40 @@ test "gives up after five seconds" (clock: virtual Clock) {
 - The clock starts at 2026-01-01T00:00:00Z: `clock.now_ms()` is `1767225600000` when the test starts, every run, and `clock.now_ns()` is that times a million.
 - It does not move while any task of the test can go on. When every task is waiting (on `clock.sleep`, a `clock.after` arm, a group's deadline, a channel or a group), the clock jumps to the earliest timer and that timer rings: its sleep returns, its `select` arm is chosen or its group's deadline passes. Then the woken tasks run until every task is waiting again, and the next timer rings. So a test that sleeps for an hour finishes at once, and `now_ms` afterwards is exactly an hour later.
 - Timers ring one at a time, in a fixed order: the earliest first, and of two set for the same instant, the one set first (a `sleep(5000)` started before a `select` with `clock.after(5000)` returns first, so a message it then sends wins). The next timer, even one due at the same instant, rings only once every task is waiting again. The tasks of such a test take turns on one thread in the order they become ready, so the same test does the same thing every run.
-- Work does not take time: while a task computes, writes files or calls C, the clock stands still. The same holds for a task waiting on real I/O (a socket, stdin): no timer rings until it has its data, since only the outside world can wake it. A test cannot take `Net`, `Listen` or `Stdin`, so in practice its tasks only ever wait on each other and on timers.
+- Work does not take time: while a task computes, writes files or calls C, the clock stands still. The same holds for a task waiting on real I/O (a socket, stdin): no timer rings until it has its data, since only the outside world can wake it. A test cannot take the real `Net` or `Listen`, or `Stdin`, so in practice its tasks only ever wait on each other and on timers.
 - When every task is waiting and no timer is set, nothing can ever wake one: the test fails with `all tasks are blocked (deadlock)`, as a program does.
 - Only `limen test` runs code on virtual time, and only in tests that ask for it; `limen run` and `limen build` always use the real clock, as do tests that take `clock: Clock`.
 - `limen test FILE` runs every test, each isolated, and prints `ok` (with the time it took) or `FAIL` with the panic message and location; it exits with status 1 if any test fails. The tests run as native code, built without optimisation (section 17); `--native`, the default, is still accepted.
 - `--run TEXT` runs only the tests (and benchmarks) whose name contains `TEXT`. `--json` prints one JSON object instead, for tools and agents: `{"tests": [{"name", "ok", "message"?, "where"?, "seconds"}], "benches": [...], "passed", "failed", "seconds"}`; a test's own output is left out of it.
 - Test names must be unique (E0106). Tests are type-checked by `limen check` and ignored by `limen run` and `limen build`.
 - **The whole project.** `limen test` with no FILE tests every `.lmn` file under the directory of the nearest limen.toml at or above the working directory: every subdirectory, except those whose names start with `.` and those holding a limen.toml of their own (another package), links not followed, in sorted order. Each file is built and tested as `limen test FILE` would, as its own program, so a module's tests run too (when a file is loaded as another's module, its tests are left out). A test is named by its file, as the working directory reaches it, and its name: `ok    util/more.lmn: bang (2ms)`; one summary closes the report, `5 tests in 3 files, 1 failed (1.20s)`, and the status is 1 if anything failed. A file that does not check counts as one failure, `FAIL  examples/broken.lmn` with its count of errors, its diagnostics on stderr, and the other files are still tested; a diagnostic two files share, in a module both use, is said once. `--run`, `--json` and `--bench` work across the project: with `--json` each test and benchmark has a `"file"`, and `"errors"` lists the files that do not check, `{"file", "diagnostics"}` as `limen check --json` gives them. `--coverage` takes a FILE.
+
+### A network in memory
+
+```
+use http
+use time
+
+test "gives up on a slow API" (net: virtual Net, listen: virtual Listen, clock: virtual Clock) {
+    let l = listen.on("api.internal:80") ?? panic("cannot listen")
+    let _ = group g {
+        g.go(|| http.serve(l, 1, |r| {
+            clock.sleep(60000)
+            http.text(200, "late")
+        }))
+        let r = time.within(clock, 5000, || http.get(net, "http://api.internal/"))
+        assert(r.is_err())
+    }
+}
+```
+
+- `net: virtual Net` and `listen: virtual Listen` give a test a network that only it is on. They are ordinary `Net` and `Listen` values that hold every address, so the code under test, and `http`, `http2`, `websocket`, `grpc`, `postgres`, `mysql`, `redis` and `kube`, run on them unchanged; `only`, `revocable`, `trusting`, `presenting` and `offering` work as usual. No socket is opened and nothing outside the process is reached. The two are on the same network, and a test may take either alone.
+- Any name can be listened on, `api.internal:443` as well as `127.0.0.1:0`. Connecting to a name nothing has listened on fails with `cannot resolve NAME`, and to a port nobody listens on now with `Connection refused`; an IP address and `localhost` always resolve. `localhost`, `127.0.0.1` and `[::1]` are one host, and a listener on `0.0.0.0` or `[::]` is reached there, not by other names. Port `0` picks the first free port from 49152. An address taken is `Address already in use`.
+- TLS is real: `listen.on_tls` takes a certificate and `net.trusting` the authority to check it with, and a certificate for another name is refused.
+- The test runs on virtual time, whether it takes `clock: virtual Clock` or not, so a timeout needs no waiting and a run repeats exactly. It cannot take the real `clock: Clock` as well, and a `bench` cannot take a virtual network (E0306). Data arrives as soon as it is written. A connection holds up to 256 KiB that has not been read; past that `write` waits for the reader.
+- Waiting on this network is waiting on the test's own tasks. When a client and a server both wait for the other, the test fails with `all tasks are blocked (deadlock)` instead of hanging.
+- A listener is closed once nothing will use it again, as a real one is: when a test only connects to it, `l.close()` at the end keeps it open until then.
+- There is no UDP on it, so no `quic` or `http3`: `net.udp` and `listen.udp` return an error that says so.
 
 ### Table tests
 
@@ -2264,7 +2317,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0112 | a value that cannot become `dyn` |
 | E0113 | a map key type that is not `Int`, `Str`, `Bytes`, `Bool`, or a tuple, struct or enum of them |
 | E0114 | a struct that contains itself by value |
-| E0115 | `return`, `?`, `break` or `continue` that would leave a `defer` body |
+| E0115 | `return`, `?`, `break` or `continue` that would leave a `defer` or `errdefer` body |
 | E0117 | a struct or enum that holds itself with type arguments that grow at each level (`Nested[T]` holding `Nested[List[T]]`) |
 | E0118 | a generic function that calls itself with type arguments that grow at each call (`f[T]` calling `f([x])`) |
 | E0119 | an operator on a program's own type whose method has the wrong shape or is not pure (section 5) |
@@ -2282,7 +2335,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0131 | a name `@derive` does not have |
 | E0132 | a `@derive` the type cannot have: a field without `==`, an order, a map key's form, a default or a shape (one whose type has a field private to another module included) |
 | E0133 | a `default()` or a `shape.of()` whose type is not known, or has no `@derive(default)` or `@derive(shape)`, or a `shape.of()` of a type with a field private to another module |
-| E0134 | a `yield` where no generator can take it (a function that does not return `Iter[T]`, a closure, a `defer` body, a `group`, after a `defer`), `return value` in a generator, or a generator with a `mut` parameter |
+| E0134 | a `yield` where no generator can take it (a function that does not return `Iter[T]`, a closure, a `defer` or `errdefer` body, a `group`, after a `defer` or `errdefer`), `return value` in a generator, or a generator with a `mut` parameter |
 | E0140 | a literal outside the range of the refined type expected where it is written (`let p: Port = 0`) |
 | E0141 | a refined type that is not one: a base other than `Int`, a fixed-size integer type or `Str`, type parameters, `len` or `matches` on an integer or neither on a `Str`, a pattern that is not one, an empty range, or one outside the base type |
 | E0142 | a contract's condition that does more than compute: it reads a parameter holding a capability, a function or a channel, or uses `?`, a `mut` place or tasks; a foreign function's reads an `Out` or a callback; a type holding a capability, a function or a channel used for an interface whose contracts read `self` |
@@ -2315,7 +2368,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0303 | bad `main` signature |
 | E0304 | no longer reported: functions can be stored in fields (section 4) |
 | E0305 | channel, `Atomic` or `Shared` stored in a field, or in a type argument of a struct or enum |
-| E0306 | a test parameter that is not `fs: Fs`, `clock: Clock` or `clock: virtual Clock`, or a bench that takes `virtual Clock` |
+| E0306 | a test parameter that is not `fs: Fs`, `clock: Clock`, `clock: virtual Clock`, `rand: Rand`, `net: virtual Net` or `listen: virtual Listen`; the real clock beside a virtual network; or a bench that takes something `virtual` |
 | E0310 | misuse of a group handle |
 | E0311 | `return` or `?` leaving a group |
 | E0312 | the function given to a `Shared` value's `update` can wait (a channel, `select`, `group`, `sleep`, stdin, a socket, a program, or another `Shared`) |
@@ -2384,7 +2437,7 @@ param      = IDENT ":" type ;
 fnparams   = fnparam { sep fnparam } [ "," ] ;
 fnparam    = [ "mut" ] IDENT ":" type ;          (* not in a test's parameters *)
 tparams    = tparam { sep tparam } [ "," ] ;
-tparam     = param | IDENT ":" "virtual" "Clock" ;             (* a clock on virtual time *)
+tparam     = param | IDENT ":" "virtual" ( "Clock" | "Net" | "Listen" ) ;   (* a clock on virtual time, a network in memory *)
 struct     = "struct" IDENT [ bgenerics ] "{" [ field { sep field } [ sep ".." ] [ "," ] | ".." [ "," ] ] "}" ;
 field      = { attr } [ "pub" ] IDENT ":" type { attr }   (* the attributes after it on the type's line *)
            | [ "pub" ] [ IDENT "." ] UPPER [ "[" typearg { "," typearg } "]" ] ;   (* an embedded struct *)
@@ -2407,7 +2460,7 @@ stmt       = "let" [ "mut" ] IDENT [ ":" type ] "=" expr
            | "while" cond block
            | "for" ( IDENT | tuplepat ) "in" expr_ns block
            | "break" | "continue"
-           | "defer" ( block | stmt )             (* not a `let` *)
+           | ( "defer" | "errdefer" ) ( block | stmt )   (* not a `let` *)
            | "yield" expr                         (* in a generator, section 6 *)
            | expr [ "=" expr ] ;                 (* a tuple of targets on the left: `(a, b) = e` *)
 
@@ -2563,8 +2616,9 @@ upat       = "_" | IDENT | tuplepat ;
 - **Coverage.** `limen test --coverage FILE` runs the tests native, in a development build whose statements record that they ran, and then says which lines of the program's own functions (not its tests, not the standard library, not the conversions the compiler writes) they ran: a line counts when a statement or a block's value the program wrote starts on it. It prints the share per file and the lines that did not run, as ranges (`not run: 51-53, 88`); with `--json` the result has a `coverage` list of files with `lines`, `ran` and `missed`. It cannot be combined with `--bench`. The test binary lists the places that ran on stderr at exit (a panicking test's too), one `limen-coverage: OFFSET FILE` line each, and `limen test` takes them out of what it reports; a test that crashes without exiting (a stack overflow) counts nothing. `limen build --coverage FILE --emit-c` gives the same C.
 - **The language server** publishes a file's diagnostics as soon as the program checks, and builds the index for go-to-definition, references, rename and highlighting only when one of those is asked for. Of edits that arrive faster than a large program checks, only the newest of each file is checked.
 - **Lints in the language server.** The language server lints with the linter `limen lint` runs, in its own process, and publishes the warnings L0001 to L0005 it finds in the file together with the checker's diagnostics, each lint's fix offered as a quick fix like the checker's. What is linted is what is saved, so a file is linted when it is opened, when it is saved (with the other open files whose program uses it), and when an edit brings the text back to what is saved. An edit withdraws the file's lints, whose places would no longer be right, until the next save; the text the editor alone holds is never linted. The checker's diagnostics always come first: they are published as soon as the program checks, and lints are found afterwards, only while the server has no message waiting, one file at a time (a file whose lint has begun is finished before the next message is read). A program that does not check is not linted, in any of its files, and neither is a file of the standard library or one of a dependency in the cache. Since a program is linted only after it checked, every git dependency it uses is already in the cache, and linting fetches nothing.
-- How a native build is put together: the runtime is compiled once, as an object kept in the build cache, and its declarations once, as a precompiled header where the C compiler is clang. The program's C is cut into pieces that compile at the same time (one per core, or `LIMEN_JOBS` at once) against a shared header, then linked with the runtime; a program of up to 3,000 lines of functions is one piece, compiled and linked in one step. A piece holds the functions of a few modules, and where it ends depends on the names of the functions around it, so a change to one function changes the text of its piece only; each piece's object is kept in the build cache by its text, so the other pieces are not compiled again. Generated names (a function's temporaries, closures, string literals, generic instances) are numbered within their function or named from what they are, never counted across the program, for the same reason. Measured on an Apple silicon Mac with the runtime already cached: hello world builds in 0.05 s, a 400-line HTTP and SQLite service in 0.65 s optimised and 0.2 s with `--dev`, and the self-hosted compiler (420,000 lines of C) in about 11 s. The first build with a new C compiler or flags compiles the runtime too, which takes about 0.8 s. The finished binary is cached by the exact C text and command line, and found again before any C is generated by what the program was built from: its source files, embedded files, the compiler, the flags and the environment variables that decide the build. So building an unchanged program again costs only loading its files, a few hundredths of a second (the compiler itself, 44,000 lines, in 0.2 s). With `LIMEN_CACHE=off`, a one-piece program is compiled as one file, which leaves out the parts of the runtime it doesn't use. `limen build --emit-c` writes that one file, which needs nothing but a C compiler.
-- A development build (`limen build --dev`, `limen run`, `limen test`) is made of units instead: each module of the program is lowered on its own and made one object, which the build cache keeps by the module's source, the program's interface (every file with the bodies of its functions without type parameters left out), the compiler and its flags. An edit to the bodies of one module's functions compiles that module alone, and the other modules' objects come from the cache: a one-line edit to a 200-module, 73,000-line program rebuilds in about 0.3 s on a 4-core Linux VM, and a clean build of it takes 1.4 s. On Linux (x86-64 and arm64) and macOS (arm64) the compiler writes a unit's machine code itself, unoptimised, and leaves to the C compiler only what it does not write yet (`select`, `defer`, `Simd` values, `@const` data and some library operations) and the runtime. That C is kept apart from the program: a library operation is named by its text and by the definitions of the types in it, and a standard library function the C compiler makes has an object of its own, so another program that uses them finds them in the cache, and a program that uses only what others have used runs no C compiler but to link. `LIMEN_BACKEND=c` has the C compiler make all of it, as a build does where `CC` names something other than `cc`, `gcc` or `clang` (a wrapper that adds a sanitizer sees all of the program) and one for `--target`, where `LIMEN_BACKEND=native` asks for the compiler's own. A unit calls the other units' functions by their C names. A module of the standard library or of a dependency has only the functions the program calls and what they reach. Every generic instance and prelude function the units use is in one shared part, split into pieces and kept the same way, which a unit calls by name. What one function learns of another (that it is pure, that it only borrows a parameter) stops at the unit's edge, so a development build may copy and free a little more than a release build, which stays one program. `LIMEN_UNITS=0` builds a development build as one program too, and so do `--profile` and `--coverage`.
+- How a program that builds as one is put together (below: which do not): the runtime is compiled once, as an object kept in the build cache, and its declarations once, as a precompiled header where the C compiler is clang. The program's C is cut into pieces that compile at the same time (one per core, or `LIMEN_JOBS` at once) against a shared header, then linked with the runtime; a program of up to 3,000 lines of functions is one piece, compiled and linked in one step. A piece holds the functions of a few modules, and where it ends depends on the names of the functions around it, so a change to one function changes the text of its piece only; each piece's object is kept in the build cache by its text, so the other pieces are not compiled again. Generated names (a function's temporaries, closures, string literals, generic instances) are numbered within their function or named from what they are, never counted across the program, for the same reason. Measured on an Apple silicon Mac with the runtime already cached: hello world builds in 0.05 s, a 400-line HTTP and SQLite service in 0.65 s optimised and 0.2 s with `--dev`, and the self-hosted compiler (420,000 lines of C) in about 11 s. The first build with a new C compiler or flags compiles the runtime too, which takes about 0.8 s. The finished binary is cached by the exact C text and command line, and found again before any C is generated by what the program was built from: its source files, embedded files, the compiler, the flags and the environment variables that decide the build. So building an unchanged program again costs only loading its files, a few hundredths of a second (the compiler itself, 44,000 lines, in 0.2 s). With `LIMEN_CACHE=off`, a one-piece program is compiled as one file, which leaves out the parts of the runtime it doesn't use. `limen build --emit-c` writes that one file, which needs nothing but a C compiler.
+- A development build (`limen build --dev`, `limen run`, `limen test`) is made of units instead: each module of the program is lowered on its own and made one object, which the build cache keeps by the module's source, the program's interface (every file with the bodies of its functions without type parameters left out), the compiler and its flags. An edit to the bodies of one module's functions compiles that module alone, and the other modules' objects come from the cache: a one-line edit to a 200-module, 73,000-line program rebuilds in about 0.3 s on a 4-core Linux VM, and a clean build of it takes 1.4 s. On Linux (x86-64 and arm64) and macOS (arm64) the compiler writes a unit's machine code itself, unoptimised, and leaves to the C compiler only what it does not write yet (`select`, `defer`, `errdefer`, `Simd` values, `@const` data and some library operations) and the runtime. That C is kept apart from the program: a library operation is named by its text and by the definitions of the types in it, and a standard library function the C compiler makes has an object of its own, so another program that uses them finds them in the cache, and a program that uses only what others have used runs no C compiler but to link. `LIMEN_BACKEND=c` has the C compiler make all of it, as a build does where `CC` names something other than `cc`, `gcc` or `clang` (a wrapper that adds a sanitizer sees all of the program) and one for `--target`, where `LIMEN_BACKEND=native` asks for the compiler's own. A unit calls the other units' functions by their C names. A module of the standard library or of a dependency has only the functions the program calls and what they reach. Every generic instance and prelude function the units use is in one shared part, split into pieces and kept the same way, which a unit calls by name. What one function learns of another (that it is pure, that it only borrows a parameter) stops at the unit's edge, so a development build may copy and free a little more than a release build. `LIMEN_UNITS=0` builds as one program, and so do `--profile` and `--coverage`.
+- A release build (`limen build`) is made of units too, each compiled by the C compiler at `-O3`, and gives up nothing that building the whole program at once knows. Each unit writes down what its functions say of themselves (which functions they call, which parameters they only borrow, what would make them impure, whether they cancel a task), and what all the units' lines come to is part of what each unit's C is made from and of its key in the cache. So when an edit changes what another module may rely on, that module is compiled again, and otherwise only the edited one is. There is no shared part: a unit has its own copy of each generic instance and prelude function it uses and of each short function (a body of 160 bytes or less) of another module it calls, so the C compiler inlines them, and is compiled again when one of them changes; a function no other unit calls is `static`. A one-line edit to the 200-module program above rebuilds in about 0.7 s (3.8 s as one program), and a clean build takes as long as it did. On Linux a release build made of units uses clang when it is installed and `CC` is not set, since it makes a large program in about three quarters of gcc's time and most programs run as fast; `CC=gcc` or `CC=cc` keeps the other, and a build clang cannot make goes to `cc`. With gcc the runtime's object is made in parts, on every core (`-flto`, and joined again), so the first build with a new compiler or flags takes about 2 s for a small program instead of 4.5 s. Programs for `--target` WebAssembly, `limen test`'s release builds, fuzzing, `--emit-c`, `--profile`, `--coverage`, `LIMEN_UNITS=0` and `LIMEN_CACHE=off` build as one program.
 - **The front-end stamp.** The compiler remembers what a command said of a program, so that a command on a program nothing has changed in does not parse or check it again: `limen check` prints the diagnostics it printed and ends with the status it ended with, and `limen build`, `limen run` and `limen test` go to the binary in the build cache without generating the C that names it. What is remembered is a file in the build cache, `front/KEY` beside `git/` and the binaries, kept and trimmed as they are (the newest 200 stay). KEY is a digest of which build of the compiler this is, the directory it may read and the working directory, the command and its flags, the main file as it was named, and the environment a result depends on: `LIMEN_CACHE`, `XDG_CACHE_HOME` and `HOME`, and for a build `CC`, `LIMEN_OPENSSL` and the variables the binary's own key includes. The file lists every input with a digest of what it was: each source file read (the program's, its modules', a path dependency's, file by file), `limen.toml` and `limen.lock`, each dependency's `limen.toml`, each file an `embed` names and every file with its name under an `embed_dir`, the hash `limen.lock` records for each git dependency, and each place a module was looked for and not found, so a `json.lmn` created beside a program that used the standard library's `json` is seen. Before a stamp is used every one of them is read and compared again; one difference, a stamp that cannot be read, a stamp another build of the compiler wrote, or a binary that is no longer in the cache, and the command runs in full and writes the stamp anew. The standard library is not listed, since it is part of the compiler, whose build is in the key: the compiler knows its build by a digest of its own sources. A stamp is never an error: one that cannot be read or written is not used. With `LIMEN_STAMP=off` in the environment every command runs in full, and so it does with `LIMEN_CACHE=off`, which leaves no cache to keep stamps in. The commands with a stamp are `check FILE` (with `--json` too), `build` (with `--tests` and `--profile`), `run`, and `test --bench`; `check` and `test` with no FILE, `test` without `--bench`, `build --dev`, `build --emit-c`, `--coverage`, `caps`, `derive`, `eval`, `lint`, `fmt` and `doc` always run in full.
 - **Phase times.** With `LIMEN_PHASES=1` in the environment the compiler says on stderr how long each phase of a command took, one line each, `limen: phase NAME N ms`: `manifest` (limen.toml and the dependencies), `parse` (reading and parsing every file, with their count), `rename` (the modules made one program), `check: declarations`, `check: bodies` and `check: summary` (the type checker), `derive` (writing the conversions `@derive`, `json.encode` and the like ask for) and then `recheck: declarations`, `recheck: bodies` and `recheck: summary` (the program checked again with them in it), `caps`, `lower`, `passes` and `cgen` (the IR, the passes over it, the C), `cc` (the C compiler, or the build cache) and `stamp` (reading or writing the front-end stamp, with `hit`, `miss`, `stale`, `unreadable` or `off`). Without the variable nothing is printed and nothing is measured.
 - **`eval`, for the playground.** The compiler (`selfhost/limen.lmn`) has a command for the playground: `limen eval FILE [-- ARGS...]` checks the program as `check` does (errors end it with status 1) and then runs it by interpreting its IR after the passes C generation runs, so it runs where there is no C compiler, as in the playground beside the book, where the compiler is built to WebAssembly. It runs a program with exactly the native build's output, panics (message and place) and exit status, or refuses it before it starts: a program that uses tasks, groups, channels, `select`, calls into C, or the Net, Fs, Listen, Env, Exec or Foreign capability gets `limen eval: FILE:LINE:COL: not available in the playground: WHAT` (WHAT is `tasks`, `channels`, `select`, `calls into C` or `the Fs capability` and so on, LINE and COL where the first such use's statement starts) on stderr and status 2. Stdout, Stderr, Stdin, Clock, Rand and `root.args()` work as natively, `--seed N` included. Its stack is the playground's, not main's 1 GB: past 1,200 nested calls it stops with `limen eval: the program ran out of stack in the playground (more than 1200 nested calls)` and status 1, which neither `catch` nor `defer` sees, as natively neither sees a stack overflow.
@@ -2778,6 +2832,7 @@ The standard library is checked like a dependency. `src/std/limen.toml` lists th
 | --- | --- |
 | `json`, `list`, `text`, `format`, `regex`, `errors`, `hex`, `base64`, `hash`, `csv`, `url`, `flags`, `compress`, `unicode`, `hpack`, `qpack`, `collections`, `toml`, `bigint`, `decimal`, `shape`, `prop`, `secret` | nothing: pure |
 | `arena` | nothing; trusted with the runtime's own helpers that open and close an arena, which change where values are kept and nothing a program can see |
+| `supervisor` | `clock`; trusted with the runtime's own helper that says where a caught panic happened |
 | `http` | `net` (Net, Conn) and `listen` (Listener, Conn); trusted with the runtime's own helper that writes a line to stderr, for a handler that panicked |
 | `time` | `clock` and `fs`, for `within` and `load_zone` alone |
 | `sql` | `fs` (the database file's directory); trusted with C (`[trust] foreign = ["sql"]`) to call SQLite |
@@ -4304,6 +4359,50 @@ login(config.user, config.password.reveal())
 - `==` works. For a `Str` or `Bytes` it takes the same time wherever the two differ (their lengths are not hidden), as `hash.equal` does. There is no order, so no `<` or `sort()`, and a secret cannot be a map key (E0201, E0113).
 - It guards against showing a secret by mistake, not against the program's own code or machine: a revealed value prints as any other, a debugger or a core dump shows the memory, which is not wiped, and the text a secret was read from is still a plain `Str`.
 - `url.Url` keeps its password in one, and a `kube.Client` its token.
+
+### supervisor
+
+Tasks that are started again when they fail, as Elixir's and Erlang's supervisors do it: instead of handling every odd failure where it happens, let the broken part end and start it from a clean state.
+
+```
+fn main(root: Root) -> Result[(), dyn Error] {
+    let clock = root.clock
+    let stop = root.signals.stop_requested()
+    let jobs: Chan[Str] = channel(100)
+    supervisor.run(clock, stop, |e| root.stderr.print(e.line()), supervisor.OneForOne, [
+        supervisor.child("watcher", supervisor.Always, |stop| watch(root.net, jobs, stop)),
+        supervisor.child("worker", supervisor.Always, |stop| work(jobs, stop)),
+    ])?
+    Ok(())
+}
+// watcher started
+// worker started
+// watcher panicked: index 3 is out of range for a list of length 3 (main.lmn:21:14)
+// watcher started again (1)
+```
+
+| Item | Meaning |
+| --- | --- |
+| `run(clock, stop, report, strategy, children, max_restarts: Int = 3, within_ms: Int = 5000) -> Result[(), GaveUp]` | runs `children` until the channel `stop` closes, starting again those that end. `Ok` once all have stopped, or once every child has ended with none to start again; `Err` when it gave up |
+| `child(name, restart, run, grace_ms: Int = 5000) -> Child` | a child that calls `run: fn(Chan[()]) -> Result[(), dyn Error]`, giving it a channel that closes when it should stop |
+| `child_after(name, restart, start, run, grace_ms: Int = 5000) -> Child` | one with something to open first: `run: fn(S, Chan[()]) -> Result[(), dyn Error]` gets what `start: fn() -> Result[S, dyn Error]` gave. The children after it wait for `start`, so they can count on it |
+| `nested(name, clock, strategy, children, max_restarts: Int = 3, within_ms: Int = 5000) -> Child` | a supervisor as the child of another, started again when it gives up |
+| `Strategy` | what starts again when a child fails: `OneForOne`, that child; `OneForAll`, all of them; `RestForOne`, that child and those after it in the list |
+| `Restart` | when a child starts again: `Always`; `OnFailure`, not when it returned `Ok`; `Never`, not even with the others |
+| `Event { child, what }` | what `report` gets: the child's name (`db/watcher` for one under the supervisor `db`) and a `What`: `Started(times)`, `Finished`, `Failed(why)`, `Panicked(why, where)`, `Stopped(why)`, `Cancelled`. `e.line()` is it as text for a log, `e.is_failure()` whether something went wrong |
+| `GaveUp { last, restarts, within_ms }` | the error of a supervisor that gave up, and the `Event` that made it |
+
+- A child fails when it panics or returns `Err`. One under `Always` that returns `Ok` starts again too, and counts as a restart.
+- Children start in the order of the list and stop in the opposite order, one at a time, also when `OneForAll` and `RestForOne` stop some to start them again.
+- To stop a child, the supervisor closes its channel and waits. One still running after `grace_ms` is cancelled, as at a group's deadline (section 10). The servers' `serve_until`, `kube.work` and the exporters take such a channel, so they finish what they are doing.
+- With more than `max_restarts` restarts in `within_ms`, for all its children together, a supervisor gives up: it stops the children and returns `Err`. Under `nested` that is a failure like any other, for the supervisor above to deal with. In `main`, `?` ends the program with status 1, and Kubernetes or a service manager takes over.
+- There is no wait before a restart. A child that depends on something that can be away for a while, such as a database, should try again by itself, with its own backoff, and fail only when that is no use.
+- A restart calls the child's function again. Its variables are new; what the function captured is not: a channel keeps the values nobody took, and a `Shared` what was put in it. Make a channel that must not outlive a crash inside the child.
+- `run` prints nothing, having no way to. `report` hears of every crash: write it to a log. Supervisors under `nested` call it from tasks of their own, and each waits for it. If it panics, the supervisor stops the children and passes the panic on.
+- A task a child starts in a group of its own is not supervised: its panic reaches the child, and the supervisor, only when that group ends (section 15). Give such tasks to `nested`.
+- What `catch` cannot stop, a supervisor cannot either: running out of stack or memory, a deadlock and a panic in a callback from C still end the program. A child inside a C call stops only when the call returns.
+- In a test, `clock: virtual Clock` (section 12) makes the restarts and the time to stop instant.
+- It starts, stops and gives up as Elixir's `Supervisor` does; the tests compare the two. What differs: a child that fails to start the first time is started again like any other, where Elixir's supervisor does not start; and there is no adding of children while it runs.
 
 ### ui
 

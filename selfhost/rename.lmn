@@ -218,7 +218,7 @@ pub fn own_items(items: List[ast.Item]) -> Map[Str, ast.Item] {
             // and those of an interface method's contracts (loader.vias),
             // functions that do not exist yet: each stands for itself
             if let IIface(f) = i {
-                let stub = |name: Str| IFn(ast.FnDecl { name, span: f.span, generics: [], params: [], ret: None, body: ast.Block { stmts: [], tail: None, span: f.span }, test: None, bench: false, fuzz: None, virtual: false, table: None, forall: [], contracts: [], public: f.public, bounds: [], foreign: None, deprecated: None, plat: None, convert: None, export: None, konst: None })
+                let stub = |name: Str| IFn(ast.FnDecl { name, span: f.span, generics: [], params: [], ret: None, body: ast.Block { stmts: [], tail: None, span: f.span }, test: None, bench: false, fuzz: None, virtual: [], table: None, forall: [], contracts: [], public: f.public, bounds: [], foreign: None, deprecated: None, plat: None, convert: None, export: None, konst: None })
                 for c in f.contracts {
                     let via = f.name + "$" + c.0 + "$via"
                     own[via] = stub(via)
@@ -1128,11 +1128,11 @@ fn stmt(mut st: State, cx: Context, mut inner: List[Str], label: Option[(Str, as
         },
         SBreakTo(l, lsp) => jump(mut st, true, l, lsp, s.span),
         SContinueTo(l, lsp) => jump(mut st, false, l, lsp, s.span),
-        SDefer(body) => {
+        SDefer(when, body) => {
             let saved = st.no_loops()
             let body = block(mut st, cx, inner, body)
             st.loops = saved
-            SDefer(body)
+            SDefer(when, body)
         },
         // the others are expanded already
         SBreak | SContinue | SLetPat(..) | SForPat(..) | SLetElse(..) | SWhileLet(..) => s.desc,

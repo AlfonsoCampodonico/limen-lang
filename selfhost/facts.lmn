@@ -1,0 +1,208 @@
+// What the units of a release build know of each other's functions.
+//
+// A release build compiles each module on its own (native.release_objects),
+// and still wants what a build of the whole program knows of a function that
+// is called: that it is pure (selfhost/pure.lmn), which parameters it only
+// borrows (selfhost/own.lmn), and whether any task of the program can be
+// cancelled. All three depend on the functions a function calls, wherever
+// they are. So each unit writes down what its functions say of themselves
+// and what they call (`of`), as lines of text the build cache keeps, and
+// `solve` puts the units' lines together, which gives what the whole program
+// would. A unit is compiled again when what it uses of that changes
+// (`about`), and not when only the insides of another unit do.
+//
+// The lines, words apart by a space:
+//
+//     b F N I,I       function F has N parameters and consumes these
+//     e F I G J       F passes its parameter I as G's J
+//     o F I           some call needs F's I owned (-1: all of them)
+//     p F HEAVY I,I   F is pure if what it calls is; its function parameters
+//     q F G A A ...   F calls G, with `o` its own function parameter, `=H`
+//                     a closure made from H, or `-`
+//     u               a group of the unit has an `until`
+//     x F             the unit calls F, another unit's
+//
+// A function that is the unit's own copy (an instance of a generic one, a
+// small one of another unit, a closure) is F@UNIT.
+use ir
+use own
+use pure
+
+pub struct Facts {
+    // each function's borrowed parameters, by position
+    pub borrowed: Map[Str, List[Bool]],
+    pub pure: Map[Str, pure.Info],
+    // whether a group has an `until`, so that tasks can be cancelled
+    pub cancels: Bool,
+    // the functions another unit calls; the C compiler may do as it likes
+    // with the rest, which is to inline them and leave them out
+    pub called: Map[Str, Bool],
+}
+
+fn numbers(xs: List[Int]) -> Str {
+    xs.map(|x| "{x}").join(",")
+}
+
+fn numbers_of(s: Str) -> List[Int] {
+    if s == "" { [] } else { s.split(",").map(|x| x.parse_int() ?? 0) }
+}
+
+// The lines of unit `unit`, whose functions other units may call are
+// `exported`, and which calls `externs` of theirs.
+pub fn of(p: ir.Program, unit: Str, exported: Map[Str, Bool], externs: List[Str]) -> List[Str] {
+    let mut mine: Map[Str, Str] = map()
+    for f in p.fns {
+        if !exported.contains(f.fname) {
+            mine[f.fname] = f.fname + "@" + unit
+        }
+    }
+    let name = |f: Str| mine.get(f) ?? f
+    let mut out: List[Str] = []
+    let l = own.lends(p)
+    for (f, n, own) in l.takes {
+        out.push("b {name(f)} {n} {numbers(own)}")
+    }
+    for ((f, i), (g, j)) in l.passes {
+        out.push("e {name(f)} {i} {name(g)} {j}")
+    }
+    for (f, i) in l.owned {
+        if f != "" {
+            out.push("o {name(f)} {i}")
+        }
+    }
+    let q = pure.parts(p)
+    for (f, info) in q.infos.entries() {
+        out.push("p {name(f)} {if info.heavy { 1 } else { 0 }} {numbers(info.cbs)}")
+        for (g, args) in q.calls[f] {
+            let words = args.map(|a| match a {
+                OwnFn => "o",
+                Made(h) => "=" + name(h),
+                Other => "-",
+            })
+            out.push((["q", name(f), name(g)] + words).join(" "))
+        }
+    }
+    if p.fns.any(|f| cancels(f.body)) {
+        out.push("u")
+    }
+    out + externs.map(|f| "x " + f)
+}
+
+fn cancels(body: List[ir.Stmt]) -> Bool {
+    pure.all_stmts(body).any(|s| match s {
+        Let(_, GroupNew(Some(_), _)) | Init(_, GroupNew(Some(_), _)) | Set(_, GroupNew(Some(_), _), _) => true,
+        _ => false,
+    })
+}
+
+// What the lines of every unit of a program come to.
+pub fn solve(units: List[List[Str]]) -> Facts {
+    let mut all: List[own.Lends] = []
+    let mut parts = pure.Parts { infos: map(), calls: map() }
+    let mut cancels = false
+    let mut called: Map[Str, Bool] = map()
+    for lines in units {
+        let mut l = own.Lends { takes: [], passes: [], owned: [] }
+        for line in lines {
+            let w = line.split(" ")
+            match w[0] {
+                "b" => l.takes.push((w[1], int(w[2]), numbers_of(w[3]))),
+                "e" => l.passes.push(((w[1], int(w[2])), (w[3], int(w[4])))),
+                "o" => l.owned.push((w[1], int(w[2]))),
+                "p" => {
+                    parts.infos[w[1]] = pure.Info { heavy: w[2] == "1", cbs: numbers_of(w[3]) }
+                    if !parts.calls.contains(w[1]) {
+                        parts.calls[w[1]] = []
+                    }
+                },
+                "q" => {
+                    let args = w.skip(3).map(|a| if a == "o" { pure.OwnFn } else if a.starts_with("=") { pure.Made(a.slice(1, a.len())) } else { pure.Other })
+                    parts.calls[w[1]].push((w[2], args))
+                },
+                "u" => {
+                    cancels = true
+                },
+                "x" => {
+                    called[w[1]] = true
+                },
+                _ => {},
+            }
+        }
+        all.push(l)
+    }
+    Facts { borrowed: own.lent(all), pure: pure.settle(parts), cancels, called }
+}
+
+fn int(s: Str) -> Int {
+    s.parse_int() ?? 0
+}
+
+// The part of `f` a unit with these lines is compiled with: what is known of
+// the functions it calls in other units, and which parameters of its own
+// they need owned or call at all.
+pub fn about(f: Facts, lines: List[Str]) -> Facts {
+    let mut borrowed: Map[Str, List[Bool]] = map()
+    let mut known: Map[Str, pure.Info] = map()
+    let mut mine: Map[Str, Bool] = map()
+    for l in lines {
+        let called = l.starts_with("x ")
+        if !called && !l.starts_with("b ") {
+            continue
+        }
+        let name = l.split(" ")[1]
+        if name.contains("@") {
+            continue
+        }
+        if !called && f.called.contains(name) {
+            mine[name] = true
+        }
+        match f.borrowed.get(name) {
+            Some(bs) => {
+                borrowed[name] = bs
+            },
+            None => {},
+        }
+        match f.pure.get(name) {
+            Some(i) if called => {
+                known[name] = i
+            },
+            _ => {},
+        }
+    }
+    Facts { borrowed, pure: known, cancels: f.cancels, called: mine }
+}
+
+// `f` as text, the same for the same facts: part of the key of a unit that
+// was compiled with them.
+pub fn text(f: Facts) -> Str {
+    let bs = f.borrowed.keys().sort().map(|n| n + " " + f.borrowed[n].map(|b| if b { "1" } else { "0" }).join(""))
+    let ps = f.pure.keys().sort().map(|n| "{n} {if f.pure[n].heavy { 1 } else { 0 }} {numbers(f.pure[n].cbs)}")
+    ((if f.cancels { ["cancels"] } else { [] }) + bs + ["pure"] + ps + ["called"] + f.called.keys().sort()).join("\n")
+}
+
+test "units learn of each other's functions" {
+    // a.f lends its parameter to b.g, which consumes one of its two; b.g is
+    // pure if c.h is, and c.h (another unit's, unknown) is not
+    let a = ["b a.f 1 ", "e a.f 0 b.g 0", "p a.f 0 ", "q a.f b.k -", "x b.g", "x b.k"]
+    let b = ["b b.g 2 1", "b b.k 1 ", "p b.g 1 ", "q b.g c.h", "p b.k 1 ", "b inner@b 1 "]
+    let all = solve([a, b])
+    let of_a = about(all, a)
+    assert(of_a.borrowed["b.g"] == [true, false])
+    assert(of_a.borrowed["a.f"] == [true])
+    assert(of_a.pure.contains("b.k"))
+    assert(!of_a.pure.contains("b.g"))
+    assert(of_a.called.is_empty())
+    let of_b = about(all, b)
+    assert(of_b.called.keys().sort() == ["b.g", "b.k"])
+    assert(!of_b.borrowed.contains("inner@b"))
+    // b's insides changed: a is compiled with the same as before
+    let again = solve([a, b.map(|l| if l == "b inner@b 1 " { "b inner@b 1 0" } else { l })])
+    assert(text(about(again, a)) == text(of_a))
+    // b.g consumes both now: a.f no longer only borrows its own
+    let changed = solve([a, b.map(|l| if l == "b b.g 2 1" { "b b.g 2 0,1" } else { l })])
+    assert(text(about(changed, a)) != text(of_a))
+    assert(changed.borrowed["a.f"] == [false])
+    // one group with an `until` anywhere keeps every checkpoint
+    assert(!of_a.cancels)
+    assert(about(solve([a, b + ["u"]]), a).cancels)
+}

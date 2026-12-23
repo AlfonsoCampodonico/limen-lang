@@ -321,7 +321,7 @@ fn examples(src: Str, items: List[ast.Item], mut next: Int) -> Result[List[ast.I
                 },
             }
             let sp = ast.Span { file: 0, lo: tick, hi: tick + 3 }
-            let d = ast.FnDecl { name: "example#{out.len() + 1}", span: sp, generics: [], params: [], ret: None, body, test: Some(name), bench: false, fuzz: None, virtual: false, table: None, forall: [], contracts: [], public: false, bounds: [], foreign: None, deprecated: None, plat: example_plat(bs, lines, j + 1, items), convert: None, export: None, konst: None }
+            let d = ast.FnDecl { name: "example#{out.len() + 1}", span: sp, generics: [], params: [], ret: None, body, test: Some(name), bench: false, fuzz: None, virtual: [], table: None, forall: [], contracts: [], public: false, bounds: [], foreign: None, deprecated: None, plat: example_plat(bs, lines, j + 1, items), convert: None, export: None, konst: None }
             out.push(ids.item(IFn(d), mut next))
         }
         k = j + 1
@@ -1112,7 +1112,7 @@ fn defaults(f: ast.IfaceDecl) -> List[ast.Item] {
                 let named = |n: Str| ast.TyExpr { desc: TyName(n, []), span: m.span }
                 let this = ast.Param { name: "self", span: m.span, ty: named("Self"), default: None, mutable: f.mut_self.contains(m.name) }
                 let bound = ast.Bound { name: "Self", ifaces: [ast.TyExpr { desc: TyName(f.name, f.generics.map(named)), span: m.span }] }
-                out.push(IFn(ast.FnDecl { name: f.name + "$" + m.name, span: m.span, generics: ["Self"] + f.generics, params: [this] + m.params, ret: m.ret, body, test: None, bench: false, fuzz: None, virtual: false, table: None, forall: [], contracts: [], public: f.public, bounds: [bound], foreign: None, deprecated: None, plat: f.plat, convert: None, export: None, konst: None }))
+                out.push(IFn(ast.FnDecl { name: f.name + "$" + m.name, span: m.span, generics: ["Self"] + f.generics, params: [this] + m.params, ret: m.ret, body, test: None, bench: false, fuzz: None, virtual: [], table: None, forall: [], contracts: [], public: f.public, bounds: [bound], foreign: None, deprecated: None, plat: f.plat, convert: None, export: None, konst: None }))
             },
             None => {},
         }
@@ -1137,7 +1137,7 @@ fn vias(f: ast.IfaceDecl) -> List[ast.FnDecl] {
                 let bound = ast.Bound { name: "Self", ifaces: [ast.TyExpr { desc: TyName(f.name, f.generics.map(named)), span: m.span }] }
                 let args = m.params.map(|p| if p.mutable { e(EMut(e(EVar(p.name)))) } else { e(EVar(p.name)) })
                 let body = ast.Block { stmts: [], tail: Some(e(EMethod(e(EVar("self")), m.name, m.span, args))), span: m.span }
-                out.push(ast.FnDecl { name: f.name + "$" + m.name + "$via", span: m.span, generics: ["Self"] + f.generics, params: [this] + m.params, ret: m.ret, body, test: None, bench: false, fuzz: None, virtual: false, table: None, forall: [], contracts: cs.1, public: f.public, bounds: [bound], foreign: None, deprecated: None, plat: f.plat, convert: None, export: None, konst: None })
+                out.push(ast.FnDecl { name: f.name + "$" + m.name + "$via", span: m.span, generics: ["Self"] + f.generics, params: [this] + m.params, ret: m.ret, body, test: None, bench: false, fuzz: None, virtual: [], table: None, forall: [], contracts: cs.1, public: f.public, bounds: [bound], foreign: None, deprecated: None, plat: f.plat, convert: None, export: None, konst: None })
             },
             None => {},
         }
@@ -1204,7 +1204,7 @@ fn refined_fns(a: ast.AliasDecl, r: ast.Refine) -> List[ast.Item] {
         test: None,
         bench: false,
         fuzz: None,
-        virtual: false,
+        virtual: [],
         table: None,
         public: true,
         bounds: [],
@@ -1568,7 +1568,7 @@ fn ty_names(t: ast.TyExpr) -> List[Str] {
 fn has_yield(b: ast.Block) -> Bool {
     b.stmts.any(|s| match s.desc {
         SYield(_) => true,
-        SWhile(_, b) | SFor(_, _, _, b) | SForPat(_, _, b) | SWhileLet(_, b) | SDefer(b) => has_yield(b),
+        SWhile(_, b) | SFor(_, _, _, b) | SForPat(_, _, b) | SWhileLet(_, b) | SDefer(_, b) => has_yield(b),
         SLabelled(_, _, s) => has_yield(ast.Block { stmts: [s], tail: None, span: s.span }),
         _ => false,
     })

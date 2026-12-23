@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "errdefer-exits.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "  always\nOk(2)\n  undo\n  always\nErr(\"step\")\n  undo 0\n0 Err(\"no\")\n1 Ok(1)\n2 Ok(1)\n  undo 3\n3 Err(\"step\")\n4 Ok(1)\n  undo 5\n5 Err(\"step\")\n  undo match\n0 Err(\"zero\")\n  undo if\n1 Err(\"step\")\n  undo else if\n2 Err(\"step\")\n3 Ok(1)\n  not found\nNone\n  not found\nNone\nSome(0)\nOk(None)\n  undo round 1\nErr(\"step\")\n  3 defer\n  1 defer\nOk(())\n  4 errdefer\n  3 defer\n  2 errdefer\n  1 defer\nErr(\"step\")\n2\n  undo 0\nErr(\"zero\")\n  undo after the cleanup's panic\nErr(\"cleanup\")\n  delete a\n  delete b\nErr(\"step\")\n  undo generic\nErr(\"step\") 3\n  undo dyn\nconverting: step\n  undo closure\nOk(1) Err(\"step\")\n",
+  "stderr": "",
+  "exit": 0
+}
