@@ -78,7 +78,7 @@ if [ ! -x "$bin" ]; then
   mv "$gz.part" "$gz"
   mv "$bin.c.part" "$bin.c"
   step "seed $seed: cc -O0"
-  OPT=-O0 sh dev/compiler-c.sh bin "$bin.c" "$bin.part" > /dev/null
+  PREBUILT=no OPT=-O0 sh dev/compiler-c.sh bin "$bin.c" "$bin.part" > /dev/null
   mv "$bin.part" "$bin"
   done_
 fi
@@ -101,7 +101,7 @@ while :; do
     exit 1
   fi
   step "round $round: cc -O0"
-  OPT=-O0 sh dev/compiler-c.sh bin "$tmp/c$round.c" "$tmp/stage$round" > /dev/null
+  PREBUILT=no OPT=-O0 sh dev/compiler-c.sh bin "$tmp/c$round.c" "$tmp/stage$round" > /dev/null
   done_
   cur=$tmp/stage$round
   from=$tmp/c$round.c

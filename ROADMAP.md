@@ -933,9 +933,16 @@ Done:
   above went from 3.8 s to 0.7 s; a clean build takes as long as it did
   with gcc, and about a quarter less with clang, which release builds on
   Linux now use when it is installed and `CC` is not set.
+- `limen` holds the runtime already compiled, and writes the code that
+  starts a program itself. The first build of a small program on a new
+  machine runs the C compiler only to link: 0.13 s instead of 1.1 s for a
+  development build, and 0.12 s instead of 2.1 s with `--quick`. (Not yet
+  for programs that use TLS, whose runtime is still compiled.)
 
 Next, in order:
 
+- Development and `--quick` builds with no C compiler at all: a linker of
+  our own, Linux first, then the operations still left to C.
 - Keep the declarations' check between builds, and load modules from a
   cache of their own.
 - Prefer clang for dev builds where both C compilers are installed. On
