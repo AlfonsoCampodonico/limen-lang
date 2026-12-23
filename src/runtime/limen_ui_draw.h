@@ -34,6 +34,22 @@ static double ui_sketch_num(const char **p, const char *end) {
   static locale_t c;
   if (!c) c = newlocale(LC_ALL_MASK, "C", NULL);
   if (*p >= end) return 0;
+  /* Few digits, as nearly all are: both parts are exact, so the quotient is
+     what strtod gives. */
+  static const double tens[] = {1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15};
+  const char *q = *p;
+  int minus = *q == '-', digits = 0, after = 0, dot = 0;
+  long long n = 0;
+  for (q += minus; q < end; q++) {
+    if (*q >= '0' && *q <= '9' && digits < 15) { n = n * 10 + (*q - '0'); digits++; after += dot; }
+    else if (*q == '.' && !dot) dot = 1;
+    else break;
+  }
+  if (digits && q < end && *q == ' ') {
+    *p = q + 1;
+    double y = (double)n / tens[after];
+    return minus ? -y : y;
+  }
   char *to;
   double x = strtod_l(*p, &to, c);
   *p = to < end ? to + 1 : end;

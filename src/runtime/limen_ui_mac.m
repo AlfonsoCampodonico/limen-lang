@@ -58,6 +58,7 @@ static NSImage *ui_icon(NSString *names, NSString *text) {
 // place, which is beside the page in a split view when there is one.
 @interface LimenWin : NSObject <NSToolbarDelegate, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate>
 @property int ident;
+@property BOOL shown;
 @property NSWindow *window;
 @property NSView *page;
 @property NSArray<NSString *> *menus, *tools, *places;
@@ -230,6 +231,31 @@ static NSFont *sketch_font(double size, int face) {
   [had setObject:f forKey:key];
   return f;
 }
+// Words laid out once: a drawing that comes again, as when a table scrolls,
+// has most of its words again. Their colour is the one that is set then.
+@interface LimenWords : NSObject
+@property id line;
+@property CGFloat wide, tall, up;
+@end
+@implementation LimenWords
+@end
+static LimenWords *sketch_words(const UiMark *m) {
+  static NSCache<NSString *, LimenWords *> *had;
+  if (!had) { had = [[NSCache alloc] init]; had.countLimit = 2000; }
+  NSString *text = ui_string(m->text, strlen(m->text)), *key = [NSString stringWithFormat:@"%d %g %@", m->face, m->w, text];
+  LimenWords *s = [had objectForKey:key];
+  if (s) return s;
+  NSFont *f = sketch_font(m->w, m->face);
+  NSAttributedString *a = [[NSAttributedString alloc] initWithString:text attributes:@{ NSFontAttributeName: f, (__bridge NSString *)kCTForegroundColorFromContextAttributeName: @YES }];
+  NSSize z = a.size;
+  s = [[LimenWords alloc] init];
+  s.line = (__bridge_transfer id)CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)a);
+  s.wide = z.width;
+  s.tall = z.height;
+  s.up = f.ascender;
+  [had setObject:s forKey:key];
+  return s;
+}
 static void sketch_marks(const UiSketch *k) {
   int deep = 0;
   for (int i = 0; i < k->n; i++) {
@@ -246,6 +272,10 @@ static void sketch_marks(const UiSketch *k) {
     }
     NSColor *c = sketch_color(m);
     [c set];
+    if (m->kind == 'b') {   // most of a table, and no path is needed
+      NSRectFillUsingOperation(CGRectStandardize(NSMakeRect(m->x, m->y, m->w, m->h)), NSCompositingOperationSourceOver);
+      continue;
+    }
     NSBezierPath *p = [NSBezierPath bezierPath];
     p.lineCapStyle = NSLineCapStyleRound;
     p.lineJoinStyle = NSLineJoinStyleRound;
@@ -258,16 +288,20 @@ static void sketch_marks(const UiSketch *k) {
         for (int j = 1; j < m->n; j++) [p lineToPoint:NSMakePoint(m->at[j * 2], m->at[j * 2 + 1])];
         if (m->kind == 'f') [p fill]; else if (m->size > 0) [p stroke];
         break;
-      case 'b':
-        [p appendBezierPathWithRect:CGRectStandardize(NSMakeRect(m->x, m->y, m->w, m->h))];
-        [p fill];
-        break;
       case 'd': case 'o':
         [p appendBezierPathWithOvalInRect:NSMakeRect(m->x - r, m->y - r, r * 2, r * 2)];
         if (m->kind == 'd') [p fill]; else if (m->size > 0) [p stroke];
         break;
       case 'w': {
         if (m->w <= 0) break;
+        if (!strpbrk(m->text, "\n\r\t")) {
+          LimenWords *s = sketch_words(m);
+          CGContextRef g = NSGraphicsContext.currentContext.CGContext;
+          CGContextSetTextMatrix(g, CGAffineTransformMakeScale(1, -1));
+          CGContextSetTextPosition(g, m->x - s.wide * m->side / 2, m->y - s.tall / 2 + s.up);
+          CTLineDraw((__bridge CTLineRef)s.line, g);
+          break;
+        }
         NSAttributedString *s = [[NSAttributedString alloc] initWithString:ui_string(m->text, strlen(m->text))
                                                                 attributes:@{ NSFontAttributeName: sketch_font(m->w, m->face), NSForegroundColorAttributeName: c }];
         NSSize z = s.size;
@@ -1173,7 +1207,18 @@ static void ui_usable(LimenUi *u) {
 // ---------- the program's menus ----------
 
 static NSMutableArray<NSMenuItem *> *ui_added;   // to the menus every program has
-static NSMutableSet<NSString *> *ui_taken;       // what those do to a text whose keys the program's have
+// Edit's own Copy goes while the program has one with its key: that one is
+// the text's too (chosen:). It gives up the key as well, and first, since
+// AppKit takes the key of a line that comes when another has it, hidden or not.
+static NSMutableArray<NSArray *> *ui_yielded;   // each of those lines, and its key
+static void ui_yield(SEL does) {
+  for (NSMenuItem *top in NSApp.mainMenu.itemArray) for (NSMenuItem *it in top.submenu.itemArray)
+    if (it.target != ui_target && it.action == does && it.keyEquivalent.length) {
+      [ui_yielded addObject:@[it, it.keyEquivalent]];
+      it.hidden = YES;
+      it.keyEquivalent = @"";
+    }
+}
 // `ours` is for a menu that is not one every program has; what is chosen
 // does `act`.
 static void ui_menu(NSMenu *m, NSArray<NSString *> *f, NSUInteger *i, BOOL ours, SEL act) {
@@ -1209,7 +1254,7 @@ static void ui_menu(NSMenu *m, NSArray<NSString *> *f, NSUInteger *i, BOOL ours,
         it.keyEquivalent = keys;
         it.keyEquivalentModifierMask = with;
         SEL does = act == @selector(chosen:) ? ui_text_does(keys, with) : NULL;
-        if (does) [ui_taken addObject:NSStringFromSelector(does)];
+        if (does) ui_yield(does);
       }
     }
     [m addItem:it];
@@ -1222,7 +1267,12 @@ static void ui_menus(NSArray<NSString *> *f) {
   NSMenu *bar = NSApp.mainMenu;
   for (NSMenuItem *it in ui_added) [it.menu removeItem:it];
   ui_added = [NSMutableArray array];
-  ui_taken = [NSMutableSet set];
+  for (NSArray *had in ui_yielded) {
+    NSMenuItem *it = had[0];
+    it.hidden = NO;
+    it.keyEquivalent = had[1];
+  }
+  ui_yielded = [NSMutableArray array];
   for (NSUInteger i = 0; i * 4 + 4 < f.count; i++) {
     NSString *title = f[i * 4 + 2];
     i++;
@@ -1243,11 +1293,6 @@ static void ui_menus(NSArray<NSString *> *f) {
     [bar insertItem:it atIndex:[title isEqual:@"File"] ? 1 : bar.numberOfItems - 1];
     [ui_added addObject:it];
   }
-  // Edit's own Copy goes while the program has one with its key: that one is
-  // the text's too (chosen:), and a line that is hidden has no key
-  for (NSMenuItem *top in bar.itemArray) for (NSMenuItem *it in top.submenu.itemArray)
-    if (it.target != ui_target && it.action && [@[@"undo:", @"redo:", @"cut:", @"copy:", @"paste:", @"selectAll:"] containsObject:NSStringFromSelector(it.action)])
-      it.hidden = [ui_taken containsObject:NSStringFromSelector(it.action)];
 }
 // The menu of a canvas, where the other button went down. Not from here: it
 // stays in its own loop until it goes, and the program's changes come in
@@ -1283,6 +1328,7 @@ static void ui_tools(LimenWin *w, NSArray<NSString *> *f) {
   BOOL same = was && was.count == f.count;
   for (NSUInteger i = 0; same && i < f.count; i++) same = i % 4 == 3 || [was[i] isEqual:f[i]];
   w.tools = f;
+  if (!w.shown) return;   // made once, as the window shows (ui_show)
   if (same) {
     for (NSToolbarItem *it in w.window.toolbar.items)
       if (it.action == @selector(tool:)) it.enabled = [f[(NSUInteger)it.tag * 4 + 3] containsString:@"u"];
@@ -1354,6 +1400,7 @@ static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
         [s.leadingAnchor constraintEqualToAnchor:all.leadingAnchor],
         [s.trailingAnchor constraintEqualToAnchor:all.trailingAnchor],
         [s.bottomAnchor constraintEqualToAnchor:all.bottomAnchor]]];
+      all.frame = NSMakeRect(0, 0, f.count && !f[0].length ? 240 : 200, NSHeight(w.page.frame));
       a.view = all;
       ui_search(w);
       b.view = w.page;
@@ -1366,7 +1413,6 @@ static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
       // the sidebar goes up beside the title
       w.window.styleMask |= NSWindowStyleMaskFullSizeContentView;
       w.window.contentViewController = split;
-      [split.splitView setPosition:f.count && !f[0].length ? 240 : 200 ofDividerAtIndex:0];
     } else {
       w.window.contentViewController = nil;
       w.window.styleMask &= ~NSWindowStyleMaskFullSizeContentView;
@@ -1374,7 +1420,7 @@ static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
       w.window.contentView = w.page;
     }
     // a new content brings a size of its own
-    [w.window setFrame:frame display:YES];
+    [w.window setFrame:frame display:w.shown];
     // the toolbar has the sidebar's button
     NSArray<NSString *> *tools = w.tools ?: @[];
     w.tools = nil;
@@ -1416,8 +1462,6 @@ static void ui_win_new(int ident, NSString *title, CGFloat width, CGFloat height
     ui_window = x;
   }
   ui_wins[@(ident)] = w;
-  // with a toolbar, though it has nothing in it, the title bar is the tall one
-  ui_tools(w, @[]);
 }
 // What is in it, whose widgets go.
 static void ui_empty(LimenWin *w) {
@@ -1434,6 +1478,20 @@ static void ui_win_end(LimenWin *w) {
 static void ui_show(LimenWin *w, LimenUi *u) {
   if (!u) return;
   NSView *page = w.page, *v = u.outer;
+  if (!w.shown) {
+    // with a toolbar, though it has nothing in it, the title bar is the tall one
+    NSArray<NSString *> *tools = w.tools ?: @[];
+    w.shown = YES;
+    w.tools = nil;
+    ui_tools(w, tools);
+    // a window grows by its toolbar, but not where the sidebar goes up beside
+    // it (a canvas has a size of its own, below)
+    if (u.kind != 'v' && w.window.styleMask & NSWindowStyleMaskFullSizeContentView) {
+      NSRect r = w.window.frame;
+      CGFloat bar = NSHeight(r) - NSHeight(w.window.contentLayoutRect);
+      [w.window setFrame:NSMakeRect(NSMinX(r), NSMinY(r) - bar, NSWidth(r), NSHeight(r) + bar) display:NO];
+    }
+  }
   ui_empty(w);
   for (NSView *k in [page.subviews copy]) [k removeFromSuperview];
   [page addSubview:v];
