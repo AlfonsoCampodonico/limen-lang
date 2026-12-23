@@ -43,5 +43,9 @@ cat > "$app/Info.plist" <<'P'
 </dict></plist>
 P
 codesign -s - --force "$out/Limen.app" 2> /dev/null
+# A program macOS has not seen before makes itself known as it starts, and
+# the system may be asked for its screen before that is done: it then says
+# "Client is not a UIKit application", and UIKit ends the program.
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$out/Limen.app"
 # iOS shuts every program in by itself, and there Limen's own sandbox stays out
 exec "$app/MacOS/Limen" --no-sandbox --grant ui=window --grant ui=files --grant ui=clipboard "$@"
