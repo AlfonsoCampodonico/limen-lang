@@ -1,0 +1,9 @@
+{
+  "kind": "steps",
+  "steps": [
+    {"name": "virtual-fs", "run": ["limen", "test", "files.lmn"], "exit": 0, "stdout_lacks": ["FAIL"], "stdout_has": ["5 tests, 0 failed"]},
+    {"name": "virtual-fs-as-a-disk", "run": ["sh", "-c", "for on in disk memory; do limen test --run $on same.lmn | grep '^      ' > $on.txt; done; grep -c write disk.txt; cmp disk.txt memory.txt && echo same"], "exit": 0, "stdout_has": ["12", "same"]},
+    {"name": "virtual-fs-wrong", "run": ["limen", "check", "--json", "wrong.lmn"], "exit": 1, "codes": ["E0306", "E0306"], "diags_say": ["a bench measures the real thing"]},
+    {"name": "virtual-fs-fmt", "run": ["limen", "fmt", "--check", "files.lmn", "same.lmn"], "exit": 0}
+  ]
+}

@@ -2023,7 +2023,7 @@ fn test_params(mut st: env.State, sigs: List[Fn]) {
                 }
                 match t {
                     // on a network of its own a test runs on virtual time
-                    TCap("Clock") if !virtual && !seen.contains(t) && !d.virtual.is_empty() => {
+                    TCap("Clock") if !virtual && !seen.contains(t) && ast.on_virtual_time(d) => {
                         seen.push(t)
                         st.report(diag.error("E0306", p.span, "a test with a virtual network cannot take the real clock").note("its tasks run on virtual time, so that a timeout needs no waiting; write `{p.name}: virtual Clock`"))
                     },
@@ -2037,14 +2037,14 @@ fn test_params(mut st: env.State, sigs: List[Fn]) {
                     TErr => {},
                     _ => {
                         let message = if seen.contains(t) { "a test can take `{st.show(t)}` only once" } else { "a test cannot take `{st.show(t)}`" }
-                        st.report(diag.error("E0306", p.span, message).note("a test can take `fs: Fs` (a fresh temporary directory), `clock: Clock`, `rand: Rand` (seeded, so a run repeats), and `net: virtual Net` and `listen: virtual Listen` (a network in memory); pass anything else through an interface"))
+                        st.report(diag.error("E0306", p.span, message).note("a test can take `fs: Fs` (a fresh temporary directory) or `fs: virtual Fs` (files in memory), `clock: Clock`, `rand: Rand` (seeded, so a run repeats), and `net: virtual Net` and `listen: virtual Listen` (a network in memory); pass anything else through an interface"))
                     },
                 }
             }
         }
         // a bench measures real time
         if d.bench && !d.virtual.is_empty() {
-            let (what, note) = if d.virtual.contains("Clock") { ("clock", "a bench is timed on the real clock; take `clock: Clock`") } else { ("network", "a virtual network runs on virtual time, and a bench is timed on the real clock") }
+            let (what, note) = if d.virtual.contains("Clock") { ("clock", "a bench is timed on the real clock; take `clock: Clock`") } else if d.virtual == ["Fs"] { ("`Fs`", "a bench measures the real thing; take `fs: Fs`, a fresh temporary directory") } else { ("network", "a virtual network runs on virtual time, and a bench is timed on the real clock") }
             st.report(diag.error("E0306", d.span, "a bench cannot take a virtual {what}").note(note))
         }
     }

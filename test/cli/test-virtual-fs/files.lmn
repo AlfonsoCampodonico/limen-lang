@@ -1,0 +1,60 @@
+// A test's own files: `fs: virtual Fs`.
+
+fn save(fs: Fs, port: Int) -> Result[(), IoError] {
+    fs.write("app.conf", "port = {port}")
+}
+
+test "files and directories" (fs: virtual Fs) {
+    assert_eq(fs.list(""), Ok([]))
+    assert_eq(save(fs, 80), Ok(()))
+    assert_eq(fs.read("app.conf"), Ok("port = 80"))
+    assert_eq(fs.make_dir("logs"), Ok(()))
+    assert_eq(fs.append("logs/a", "one\n"), Ok(()))
+    assert_eq(fs.append("logs/a", "two\n"), Ok(()))
+    assert_eq(fs.list("/"), Err(Denied("fs: absolute paths are not allowed; paths are relative to the granted directory")))
+    assert_eq(fs.list(""), Ok(["app.conf", "logs"]))
+    let logs = fs.under("logs")
+    assert_eq(logs.read("a"), Ok("one\ntwo\n"))
+    assert_eq(logs.rename("a", "b"), Ok(()))
+    assert_eq(fs.read("logs/b"), Ok("one\ntwo\n"))
+    assert(logs.read("../app.conf").is_err())
+    assert(save(fs.read_only(), 81).is_err())
+}
+
+test "the disk is not there" (fs: virtual Fs) {
+    assert(!fs.exists("etc/passwd"))
+    assert(!fs.exists("tmp"))
+    assert(fs.full_path("a").is_err())
+}
+
+test "times are the test's" (fs: virtual Fs, clock: virtual Clock) {
+    fs.write("a", "1") ?? panic("write")
+    let first = (fs.info("a") ?? panic("info")).modified_ms
+    assert_eq(first, clock.now_ms())
+    clock.sleep(5000)
+    fs.touch("a") ?? panic("touch")
+    assert_eq((fs.info("a") ?? panic("info")).modified_ms, first + 5000)
+}
+
+test "beside the real clock" (fs: virtual Fs, clock: Clock) {
+    let before = clock.now_ms()
+    clock.sleep(20)
+    fs.write("a", "1") ?? panic("write")
+    let at = (fs.info("a") ?? panic("info")).modified_ms
+    assert(at >= before + 20 && at <= clock.now_ms())
+}
+
+test "many tasks" (fs: virtual Fs) {
+    let _ = group g {
+        for i in 0..<8 {
+            g.go(|| {
+                for j in 0..<200 {
+                    fs.write("f{i}-{j % 10}", "x") ?? panic("write")
+                    fs.append("all", "x") ?? panic("append")
+                }
+            })
+        }
+    }
+    assert_eq((fs.list("") ?? panic("list")).len(), 81)
+    assert_eq((fs.info("all") ?? panic("info")).size, 1600)
+}

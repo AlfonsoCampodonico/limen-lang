@@ -2089,7 +2089,7 @@ test "adds small numbers" {
 ```
 
 - `test "name" { ... }` is a top-level item. Tests get no `root`, so by default they cannot do I/O; they can use groups and channels, and fakes through interfaces.
-- A test can ask the runner for capabilities, by declaring them like parameters: `fs: Fs` is a fresh, empty, writable temporary directory, removed when the test ends, `clock: Clock` is the real clock, and `rand: Rand` is seeded, so it gives the same numbers every run (others with `limen test --seed N`). `clock: virtual Clock` asks for a clock on virtual time instead, and `net: virtual Net` and `listen: virtual Listen` for a network in memory (both below). Each at most once; anything else is E0306.
+- A test can ask the runner for capabilities, by declaring them like parameters: `fs: Fs` is a fresh, empty, writable temporary directory, removed when the test ends, `clock: Clock` is the real clock, and `rand: Rand` is seeded, so it gives the same numbers every run (others with `limen test --seed N`). `clock: virtual Clock` asks for a clock on virtual time instead, `fs: virtual Fs` for files in memory, and `net: virtual Net` and `listen: virtual Listen` for a network in memory (all below). Each at most once; anything else is E0306.
 
 ```
 test "saves the config" (fs: Fs) {
@@ -2157,6 +2157,21 @@ test "gives up on a slow API" (net: virtual Net, listen: virtual Listen, clock: 
 - Waiting on this network is waiting on the test's own tasks. When a client and a server both wait for the other, the test fails with `all tasks are blocked (deadlock)` instead of hanging.
 - A listener is closed once nothing will use it again, as a real one is: when a test only connects to it, `l.close()` at the end keeps it open until then.
 - There is no UDP on it, so no `quic` or `http3`: `net.udp` and `listen.udp` return an error that says so.
+
+### Files in memory
+
+```
+test "saves the settings" (fs: virtual Fs) {
+    fs.write("app.conf", "port = 80\n") ?? panic("cannot write")
+    assert_eq(fs.list(""), Ok(["app.conf"]))
+}
+```
+
+- `fs: virtual Fs` gives a test an empty directory of its own that is kept in memory: nothing is written to the disk and nothing of the disk can be read. It is an ordinary `Fs` that may write, so the code under test runs on it unchanged, and `under`, `read_only` and `revocable` work as usual.
+- It does what `fs: Fs` does, with the same rules for paths and the same errors in the same words. A message that names the whole path shows it from `/`, as in `/app.conf: Is a directory`. There are no symbolic links on it, as an `Fs` cannot make one, and `info` gives a directory the size 0.
+- Modified times come from the test's clock: with `clock: virtual Clock` they are the same on every run. `virtual Fs` alone does not put a test on virtual time, so it can be taken beside `clock: Clock`.
+- `full_path` returns an error, since a C library or another program could not open the file. Code that hands a path to one, as `sqlite` does, needs `fs: Fs`.
+- A `bench` cannot take it (E0306): it would not measure the disk.
 
 ### Table tests
 
@@ -2408,7 +2423,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0303 | bad `main` signature |
 | E0304 | no longer reported: functions can be stored in fields (section 4) |
 | E0305 | channel, `Atomic` or `Shared` stored in a field, or in a type argument of a struct or enum |
-| E0306 | a test parameter that is not `fs: Fs`, `clock: Clock`, `clock: virtual Clock`, `rand: Rand`, `net: virtual Net` or `listen: virtual Listen`; the real clock beside a virtual network; or a bench that takes something `virtual` |
+| E0306 | a test parameter that is not `fs: Fs`, `fs: virtual Fs`, `clock: Clock`, `clock: virtual Clock`, `rand: Rand`, `net: virtual Net` or `listen: virtual Listen`; the real clock beside a virtual network; or a bench that takes something `virtual` |
 | E0310 | misuse of a group handle |
 | E0311 | `return` or `?` leaving a group |
 | E0312 | the function given to a `Shared` value's `update` can wait (a channel, `select`, `group`, `sleep`, stdin, a socket, a program, or another `Shared`) |
@@ -2481,7 +2496,7 @@ param      = IDENT ":" type ;
 fnparams   = fnparam { sep fnparam } [ "," ] ;
 fnparam    = [ "mut" ] IDENT ":" type ;          (* not in a test's parameters *)
 tparams    = tparam { sep tparam } [ "," ] ;
-tparam     = param | IDENT ":" "virtual" ( "Clock" | "Net" | "Listen" ) ;   (* a clock on virtual time, a network in memory *)
+tparam     = param | IDENT ":" "virtual" ( "Clock" | "Fs" | "Net" | "Listen" ) ;   (* a clock on virtual time, files or a network in memory *)
 struct     = "struct" IDENT [ bgenerics ] "{" [ field { sep field } [ sep ".." ] [ "," ] | ".." [ "," ] ] "}" ;
 field      = { attr } [ "pub" ] IDENT ":" type { attr }   (* the attributes after it on the type's line *)
            | [ "pub" ] [ IDENT "." ] UPPER [ "[" typearg { "," typearg } "]" ] ;   (* an embedded struct *)
