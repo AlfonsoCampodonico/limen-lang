@@ -1478,7 +1478,8 @@ extern WFiber *w_main_fiber;
    backend (limen_ui_gtk.c, limen_ui_mac.m), which puts its hooks here
    before main. Under `ui=files`, `files` starts the program once more to
    show file dialogs from outside the sandbox (limen_ui_files.h), and on
-   Linux `connect` does to reach screen readers (limen_ui_reader.h): each
+   Linux `connect` does to reach screen readers (limen_ui_reader.h) and to
+   follow the desktop's style (limen_ui_style.h): each
    helper is named W_UI_HELP and what it is for, and there `help` does the
    work and does not return. Under `ui=window`, `connect` runs before the
    sandbox is entered, `loop` on the process's first thread, which macOS

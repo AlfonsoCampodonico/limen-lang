@@ -45,6 +45,7 @@
                              "u" when it can be used and "t" when it is ticked */
 #define _GNU_SOURCE
 #include <gtk/gtk.h>
+#include <glib-unix.h>
 #include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -60,6 +61,7 @@ extern const WUiHooks *w_ui_hooks;
 #include "limen_ui_clip.h"
 #include "limen_ui_draw.h"
 #include "limen_ui_reader.h"
+#include "limen_ui_style.h"
 typedef void (*UiEvent)(int64_t id, int64_t seq, int64_t value, const char *text);
 
 /* a widget: what stands in the window, and the part that holds the text or
@@ -1055,6 +1057,7 @@ int64_t limen_ui_paste(void) { return ui_clip(NULL); }
    from WAYLAND_SOCKET when the first window opens. */
 static void ui_connect(int sandboxed) {
   if (sandboxed) {
+    ui_style_start();
     /* what GTK would ask the desktop's services for, over sockets it cannot
        open here, it does without */
     setenv("GSETTINGS_BACKEND", "memory", 1);
@@ -1096,6 +1099,7 @@ static void ui_run(void) {
   ui_named();
   if (ur_to >= 0 && !ui_reader_there()) setenv("GTK_A11Y", "none", 1);
   ui_failed = !gtk_init_check();
+  if (!ui_failed) ui_style_follow();
   ui_all = g_hash_table_new_full(NULL, NULL, NULL, ui_free);
   ui_wins = g_hash_table_new_full(NULL, NULL, NULL, ui_win_free);
   g_main_loop_run(ui_loop);
@@ -1157,6 +1161,7 @@ static void ui_files_show(const UiAsk *a) { g_idle_add(ui_files_dialog, (gpointe
 
 static void ui_help(const char *name) {
   if (strcmp(name, UI_READER_NAME) == 0) ui_reader_help();
+  if (strcmp(name, UI_STYLE_NAME) == 0) ui_style_help();
   ui_files_help();
 }
 static const WUiHooks ui_hooks = { ui_help, ui_files_start, ui_connect, ui_run, ui_done };
