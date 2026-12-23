@@ -38,6 +38,30 @@
       ]
     },
     {
+      "name": "ui-editor",
+      "run": [
+        "limen",
+        "test",
+        "write.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "1 test, 0 failed"
+      ]
+    },
+    {
+      "name": "ui-naming",
+      "run": [
+        "limen",
+        "test",
+        "name.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "1 test, 0 failed"
+      ]
+    },
+    {
       "name": "ui-example",
       "run": [
         "limen",

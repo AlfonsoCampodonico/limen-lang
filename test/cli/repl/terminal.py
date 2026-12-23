@@ -38,4 +38,10 @@ print("ctrl-c drops:", results("fn f() {\r", ". ") + results("\x03", "> "))
 print("pasted:", results("let a = 40\nlet b = 2\na + b\n", "42\r\n"))
 print("the program's own line:", results("root.stdin.read_line()\r", ")\x1b[K\r\n") + results("typed\r", ")\r\n"))
 os.write(fd, b"\x04")
+# macOS keeps a process whose last output to the terminal is not read
+try:
+    while os.read(fd, 65536):
+        pass
+except OSError:
+    pass
 print("ctrl-d:", os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))

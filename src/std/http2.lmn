@@ -569,7 +569,15 @@ fn send_body(self: Client, id: Int, body: Bytes, by: By, last: Bool) -> Result[(
         } else {
             let n = st.note
             let end = if last && at + n == body.len() { 1 } else { 0 }
-            self.send([frame(0, end, id, body.slice(at, at + n))])?
+            match self.send([frame(0, end, id, body.slice(at, at + n))]) {
+                Ok(_) => {},
+                Err(e) => {
+                    self.no_more("{e}")
+                    // a whole request goes on to its response, which may be
+                    // there (see `read_some`)
+                    return if last { Ok(()) } else { Err(e) }
+                },
+            }
             at = at + n
         }
     }
@@ -685,6 +693,9 @@ fn read_some(self: Client, by: By) -> Result[(), IoError] {
                 r
             })
         },
+        // a server that closes with something unread resets the connection
+        Err(Failed("Connection reset by peer")) => (self.hub.update)(|s| fail(s, -1, "the server closed the connection")),
+        Err(Failed(m)) => (self.hub.update)(|s| fail(s, -1, m)),
         Err(e) => (self.hub.update)(|s| fail(s, -1, "{e}")),
     }
     let sent = self.send(st.out)
@@ -708,12 +719,24 @@ fn read_some(self: Client, by: By) -> Result[(), IoError] {
         return Err(Failed("timed out"))
     }
     match sent {
-        Err(e) if st.error == "" => {
-            self.broken("{e}")
-            Err(e)
-        },
-        _ => Ok(()),
+        // the server may have answered and closed: what it sent before that is
+        // still there to read, and its end says when there is no more
+        Err(e) if st.error == "" => self.no_more("{e}"),
+        _ => (),
     }
+    Ok(())
+}
+
+// Nothing can be sent any more: no new requests, but the ones under way
+// read on.
+fn no_more(self: Client, why: Str) {
+    let _ = (self.hub.update)(|s| {
+        let mut r = s
+        if r.goaway == "" {
+            r.goaway = why
+        }
+        r
+    })
 }
 
 // Send frames, as one write, holding the writer.

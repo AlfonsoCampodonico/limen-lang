@@ -119,9 +119,14 @@ static inline void w_cl_run(WCl *c) { w_cl_top = c->up; if (*c->o) { *c->o = 0; 
 #define W_CL(x, drop) WCl x##_cl __attribute__((cleanup(w_cl_run))) = { (void *)&x, (uint8_t *)&x##_o, drop, w_cl_top }; w_cl_top = &x##_cl
 #else
 typedef struct { void *v; uint8_t *o; void (*d)(void *); } WCl;
-/* always inlined, so that the compiler sees which locals gave up what they
-   own and leaves those out: gcc -Os keeps the call otherwise */
-__attribute__((always_inline)) static inline void w_cl_run(WCl *c) { if (*c->o) { *c->o = 0; c->d(c->v); } }
+/* for size always inlined, so that the compiler sees which locals gave up
+   what they own and leaves those out: gcc -Os keeps the call otherwise. Not
+   elsewhere: gcc -O3 inlines it by itself, and with sanitizers a function of
+   thousands of locals (unicode's tables) took over twice as long to compile */
+#if defined(__OPTIMIZE_SIZE__) || defined(LIMEN_BOARD)
+__attribute__((always_inline))
+#endif
+static inline void w_cl_run(WCl *c) { if (*c->o) { *c->o = 0; c->d(c->v); } }
 #define W_CL(x, drop) WCl x##_cl __attribute__((cleanup(w_cl_run))) = { (void *)&x, (uint8_t *)&x##_o, drop }
 #endif
 #ifdef LIMEN_WASM
@@ -1287,10 +1292,11 @@ W_RT WStr *read_fd(int fd);
 
 /* Fs: every operation walks its path with the functions in
    limen_sandbox.h (w_fs_at and the ones after it), which the interpreter
-   uses too, from the granted directory g_fs_root down to the capability's
+   uses too, from the granted directory (w_fs_top) down to the capability's
    root and on to the file, through directory descriptors. */
 #define W_FS_NOT_GRANTED "fs: not granted (run with --grant fs=DIR)"
-#define W_FS_TOP (g_fs_root ? g_fs_root : "/")
+W_RT const char *w_fs_top(const char *root);
+W_RT WCap *Cap_root_folder(WCap *root, WStr *name);
 W_RT WCap *Cap_fs_under(WCap *fs, WStr *rel);
 W_RT WCap *Cap_fs_read_only(WCap *fs);
 W_RT bool Cap_fs_is_read_only(WCap *fs);

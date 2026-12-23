@@ -1324,6 +1324,7 @@ Memory is managed by reference counting, natively, with no garbage collector (`a
 | `root.env` | `Env` | only with `--grant env=NAME` (repeatable) or `--grant env=*`; other variables read as `None` |
 | `root.net` | `Net` | only with `--grant net=HOST[:PORT]` (repeatable) or `--grant net=*`; with `/udp` after it, for UDP (section 10) |
 | `root.fs` | `Fs` | only with `--grant fs=DIR` or `--grant fs=DIR:ro` |
+| `root.folder(name)` | `Fs` | another directory, only with `--grant folder=NAME=DIR` or `--grant folder=NAME=DIR:ro` (repeatable, each `NAME` once), for a program whose user opens several; not together with `exec` |
 | `root.listen` | `Listen` | only with `--grant listen=HOST[:PORT]` (repeatable); with `/udp` after it, for UDP (section 10) |
 | `root.exec` | `Exec` | only with `--grant exec=PROGRAM` (repeatable), `--grant 'exec=PROGRAM ARGS\|ARGS...'` (that program with arguments starting with one of those, below) or `--grant exec=*` |
 | `root.foreign` | `Foreign` | only with `--grant foreign=LIB` (repeatable, or several at once: `foreign=z,sqlite3`) or `--grant foreign=*`: calls into C libraries |
@@ -4814,7 +4815,9 @@ fn main(root: Root) -> Result[(), IoError] {
 | --- | --- |
 | `Column(nodes)`, `Row(nodes)` | the nodes one above the other, or side by side |
 | `Scroll(node)` | the node, scrolling up and down when it is too tall |
+| `Group(title, nodes)` | nodes that belong together: a line each on a ground of their own, with a thin line between one and the next, and `title` over it, `""` for none |
 | `Label(text)`, `Heading(text)` | text |
+| `Note(text)` | text that matters less, small and faint: a count, a status, an explanation |
 | `Text(text)` | text in a fixed-width font that scrolls, such as a log: it stays at its end as it grows, unless the user has scrolled up |
 | `Button(text, msg)`, `DefaultButton(text, msg)` | a button that sends `msg`; Enter in a field presses the default one |
 | `Field(text, hint, fn(Str) -> M)` | one line of text to edit |
@@ -4822,11 +4825,13 @@ fn main(root: Root) -> Result[(), IoError] {
 | `Choice(texts, chosen, fn(Int) -> M)` | one of several, by index |
 | `Progress(x)` | a bar, from 0.0 to 1.0 |
 | `Rows(texts, chosen, fn(Int) -> M)` | lines to pick one from; `chosen` is an `Option[Int]`. Only the lines in sight have widgets, so there can be many thousands |
+| `Listed(places, chosen, fn(Int) -> M)` | the same with a `ui.Place` for each line (Toolbar and sidebar, below): an icon, a title and a small text at the end, or a title with a text under it |
 | `Image(data, text)` | a picture: `data` is a PNG or JPEG file's bytes, from `embed_bytes`, `Fs.read_bytes` or a request. It is as large as it is in pixels, or smaller, in its shape, where there is less room. `text` says what it shows, for screen readers, and stands in its place when `data` is not a picture. Other formats may work on one platform and not on the other |
 | `IconButton(icon, text, msg)` | a button that is a small picture; `text` says what it does, for screen readers and under the pointer |
 | `Drawing(sketch, text)` | shapes the program draws (Drawing, below); `text` says what they show, for screen readers |
 | `Clickable(sketch, text, fn(Float, Float) -> M)` | the same, and a message for each click in it, by where it was |
 | `Canvas(board, text, entries, fn(Input) -> M)` | a drawing that fills the room it is given, and hears the keys, the pointer and the wheel (Canvas, below); `text` says what it shows, for screen readers, and `entries` are the menu the other button brings up, `[]` for none |
+| `Editor(draft, text, fn(Str, Int, Int) -> M)` | text to write, many lines of it, in a fixed-width font (Editor, below); `text` says what it is, for screen readers |
 | `Grow(node)` | the node, taking the space its column or row has left; several share it |
 | `Disabled(node)` | the node, shown but not for use |
 
@@ -4834,9 +4839,24 @@ fn main(root: Root) -> Result[(), IoError] {
 | `Toolbar(tools, node)` | the node, and buttons at the top of the window: around the whole view only |
 | `Sidebar(places, at, fn(Int) -> M, node)` | the node, and beside it a list of places to go, `at` the one it is at, by index: around the whole view only |
 | `Searched(text, hint, fn(Str) -> M, node)` | the node, and a field to search with over the window's sidebar, which must be there; its message has the new text: around the whole view only |
+| `Titled(title, under, node)` | the node, and the window's title, with a smaller text beside it, or `""` for none, where the platform has a place for one: around the whole view only |
+| `Naming(i, name, fn(Option[Str]) -> M, node)` | the node, with place `i` of the window's sidebar open for the user to write its name where it stands, `name` to begin with; its message has the name when they press Enter or go elsewhere, and `None` when they press Escape. It stays open while the view has it: around the whole view only |
+| `Marks(tools, node)` | the node, and buttons in a small bar beside what is selected in the window's editors, there while something is: around the whole view only |
 | `Windows(node, windows)` | the node, and other windows beside this one: around the whole view only |
 
 `Node` may gain variants (`..`, section 18).
+
+**How it looks.** The widgets, fonts and colours are the platform's own, light and dark, and follow the user's settings. What lies between them is the same in every program, so a view says what a thing is and not how large or in which colour:
+
+| | macOS, Linux | iOS |
+| --- | --- | --- |
+| around the page | 20 | 16 |
+| between the nodes of a `Column` | 12 | 16 |
+| between the nodes of a `Row`, and a title and its `Group` | 8 | 8 |
+| a line of a list, at least | 30 | 44 |
+| the corners of a `Group`, a list and a `Text` | 10 | 22 |
+
+in points (`src/runtime/limen_ui_look.h`). There are four sizes of text: `Heading` for the page, a `Group`'s title, `Label` for the rest, and `Note` for what matters less. The accent colour is for what is chosen and for the `DefaultButton` alone, of which a page has one. Settings go in a `Group`, a `Row` each with the control at its end; things to pick from in `Listed`; what the page says about itself, such as how many there are, in a `Note` at its foot.
 
 **Menus.** A `ui.Menu[M]` is `Menu(title, entries)`, and an entry is `Item(text, keys, msg)`, `Tick(text, keys, on, msg)` with a tick or room for one, `Off(entry)`, shown but not for use, `Line`, or `Submenu(menu)`; `Menu` and `Entry` may gain variants. `keys` is one letter, digit or sign, pressed with the platform's command key from anywhere in the window: `"S"` is Command-S on macOS and Ctrl+S on Linux. `"shift+S"` and `"alt+S"` ask for those keys too, and `""` is for none. Like the rest of the view the menus follow the state: a line that is chosen sends its message only if the menus of the state at that moment still have it, and for use.
 
@@ -4849,9 +4869,11 @@ ui.Menus([
 
 On macOS every program has the application's own menu (Hide, Quit), Edit (Undo, Redo, Cut, Copy, Paste, Select All) and Window (Close, Minimize), with their usual keys. A menu titled File goes before Edit and the others before Window, and one titled Edit or Window adds its lines to the end of the one there is. On Linux the menus are a bar at the top of the window, with only what the program gives.
 
-**Toolbar and sidebar.** A `ui.Tool[M]` is `Action(icon, text, msg)`, `NoAction(icon, text)`, shown but not for use, or `Space`, room between groups; `Tool` may gain variants. A `ui.Place` is `Place(icon, title)`, or `Counted(icon, title, count)` with a small text at the line's end, or `Noted(title, note)`, two lines without an icon, the note under the title; `Place` may gain variants. `Menus`, `Toolbar`, `Sidebar` and `Searched` go around each other in any order, in each window its own. The view has the last word here too: a sidebar shows the place the state is at, not the one clicked. On macOS the user can hide the sidebar and set its width.
+**Toolbar and sidebar.** A `ui.Tool[M]` is `Action(icon, text, msg)`, `NoAction(icon, text)`, shown but not for use, `Mode(icon, text, on, msg)`, one way of several to see the window, which stands in one group with the `Mode`s beside it and is marked when it is on, or `Space`, room between groups; `Tool` may gain variants. A `ui.Place` is `Place(icon, title)`, or `Counted(icon, title, count)` with a small text at the line's end, or `Noted(title, note)`, two lines without an icon, the note under the title, or `Under(steps, place)`, a place so many steps in, as a file in its folder; `Place` may gain variants. `Menus`, `Toolbar`, `Marks`, `Sidebar`, `Searched`, `Titled` and `Naming` go around each other in any order, in each window its own. The view has the last word here too: a sidebar shows the place the state is at, not the one clicked. On macOS the user can hide the sidebar and set its width.
 
-A `ui.Icon` is one of the platform's own small pictures, SF Symbols on macOS and the icon theme's on Linux, so the two differ in detail: `Plus`, `Minus`, `Trash`, `Pencil`, `Reload`, `Lens`, `Gear`, `Folder`, `Document`, `Import`, `Export`, `Copies`, `Back`, `Forward`, `Up`, `Down`, `Play`, `Pause`, `Stop`, `Done`, `Cross`, `Circle`, `Star`, `House`, `Person`, `Clock`, `Bell`, `Info`, `Warning`, `Bullets`, `Grid`, `Package`, `Server`, `Terminal`, `Lock`, `Bold`, `Italic`, `AlignLeft`, `AlignMiddle`, `AlignRight`, `Undo`, `Redo`, `Sum`, `Table`, `Percent`, `Money`. The icon themes have none for `Sum`, `Percent` and `Money`: a button on Linux shows the sign itself. `Icon` may gain variants. `Up` and `Down` are variants of `ui.Input` too, so where nothing says which is meant they are written `ui.Icon.Up` and `ui.Input.Up`.
+**The bar beside a selection.** `Marks` takes the toolbar's tools, for what is done to the words that are selected, as to make them bold. The bar stands over the first line selected, or under the last where there is no room, and the editor keeps the keys and the selection. In it each `Mode` is on or off by itself: the view says which are on, from what the editor's message last said is selected. On iOS its buttons are in the system's own menu over a selection.
+
+A `ui.Icon` is one of the platform's own small pictures, SF Symbols on macOS and the icon theme's on Linux, so the two differ in detail: `Plus`, `Minus`, `Trash`, `Pencil`, `Reload`, `Lens`, `Gear`, `Folder`, `Document`, `Import`, `Export`, `Copies`, `Back`, `Forward`, `Up`, `Down`, `Play`, `Pause`, `Stop`, `Done`, `Cross`, `Circle`, `Star`, `House`, `Person`, `Clock`, `Bell`, `Info`, `Warning`, `Bullets`, `Grid`, `Package`, `Server`, `Terminal`, `Lock`, `Bold`, `Italic`, `Strike`, `Marker` (a highlighter), `Code`, `Link`, `Quote`, `Numbers` (a list with numbers), `Ticks` (one with boxes to tick), `Letters(text)`, a letter or two such as `H1` where no picture says it, `AlignLeft`, `AlignMiddle`, `AlignRight`, `Undo`, `Redo`, `Sum`, `Table`, `Percent`, `Money`. The icon themes have none for `Sum`, `Percent`, `Money`, `Marker`, `Code`, `Quote`, `Numbers` and `Ticks`: a button on Linux shows the sign itself. `Icon` may gain variants. `Up` and `Down` are variants of `ui.Input` too, so where nothing says which is meant they are written `ui.Icon.Up` and `ui.Input.Up`.
 
 ```
 ui.Toolbar([ui.Action(ui.Plus, "New item", New), ui.Space, ui.Action(ui.Trash, "Delete", Delete)],
@@ -4871,6 +4893,7 @@ ui.Toolbar([ui.Action(ui.Plus, "New item", New), ui.Space, ui.Action(ui.Trash, "
 | `Disc(x, y, radius, ink)`, `Ring(x, y, radius, width, ink)` | a filled circle, or its line, from its middle |
 | `Words(x, y, text, size, side, ink)` | a line of text in the platform's font, `size` points tall, with `y` at its middle; `side` is `Beside`, starting at `x`, `Around` it or `Before` it |
 | `Lettered(x, y, text, size, bold, italic, side, ink)` | the same, in bold, italic or both |
+| `Coded(x, y, text, size, bold, italic, side, ink)` | the same in the platform's fixed-width font, as code is written |
 | `Within(x, y, width, height, shapes)` | the shapes, seen only inside that box; one may hold another |
 | `Placed(x, y, picture)` | a `ui.Picture`, made by `ui.picture(width, height, shapes)`, with its top left corner there; what goes past its edges is not seen |
 
@@ -4915,6 +4938,20 @@ Cut, copy, paste, undo, redo and select all (`"X"`, `"C"`, `"V"`, `"Z"`, `"shift
 
 `examples/grid_app.lmn` is a grid that scrolls, selects and edits. Canvas is made for macOS first. On Linux it does all of the above but for this: scrolling with a trackpad stops with the fingers; an input method's unfinished text is not seen, and its choices are not placed, until the field is there; and the field is no smaller than GTK's least size for one. On macOS what is selected is always given with `from` before `to`, whichever way it was made.
 
+**Editor.** `ui.draft(key, text, from, to)` makes the `ui.Draft` an `Editor` shows: its text, and what is selected in it, in bytes, `from` and `to` the same for a caret. The message has the same three after each change of the text or of what is selected, `from` before `to`. The view has the last word on all three, as for a `Field`, so `step` keeps them all. What `step` changes in the text goes in where it differs: the rest stays where it is on screen, and the user can undo it as what they typed.
+
+`key` says which text it is, such as a file's name. With another key the editor starts afresh, with the new text, at what is selected in it, and with nothing to undo; what the user did to the last text and the program had not heard of yet is dropped, so it never lands in the new one.
+
+```
+struct Note { file: Str, text: Str, from: Int, to: Int }
+
+ui.Grow(ui.Editor(ui.draft(n.file, n.text, n.from, n.to), "The note", |s, from, to| Wrote(s, from, to)))
+```
+
+A window with an editor in it, however its columns and rows stand, has the view to its edges, as one with a canvas alone or above other things does, and opens as large. What stands over or under it in a `Column`, as a line that says what was done, keeps off the edges.
+
+It writes what is typed, with no curly quotes or corrections, and has the platform's spelling marks on macOS. Cut, copy, paste, undo, redo and select all are its own, as in a `Field`. A `Draft`'s `inks` are the parts of its text in another colour than the rest, each `(from, to, ink)` in bytes, one after the other: `{ ui.draft(key, text, from, to) with inks: found }`. `Draft` may gain fields.
+
 **Files.** Under `--grant ui=files` a program can ask its user for a file, and gets that file and nothing else of the disk, whatever `Fs` it was granted: picking the file is what grants it.
 
 | Item | Meaning |
@@ -4939,6 +4976,10 @@ fn add_from(desk: Ui, inbox: Chan[Msg]) -> Result[(), IoError] {
 }
 ```
 
+**Colours.** `ui.palette(ui, own) -> Result[(), IoError]`, called before `run`, gives inks colours of the program's own: each of `own` is an ink, its `Rgb` in light windows and its `Rgb` in dark ones, as in `(ui.Accent, ui.Rgb(0, 159, 255), ui.Rgb(0, 159, 255))`. They are used wherever the ink is; on macOS and iOS also `Plain` for an editor's text, and on macOS `Paper` for the ground of the window and of an `Editor` and `Accent` for the caret and the place the sidebar is at. An ink that is left out stays the platform's. It needs `--grant ui=window`, and an ink that is an `Rgb` itself, or a colour that is none, is `Err(Failed)`.
+
+**Fonts.** `ui.code_font(ui, files) -> Result[(), IoError]`, called before `run`, has the program's own font stand where the platform's fixed-width one would: in `Coded`, `Editor` and `Text`. Each of `files` is the bytes of a TrueType or OpenType font, as `embed_bytes` gives them; which face it is, bold, italic, both or neither, is read from the font, and a face that no file has stays the platform's, as does a letter the font lacks. It needs `--grant ui=window` (`Err(Denied)` without it), gives `Err(Failed)` for bytes that are no font, and installs nothing: the font is the program's alone. On Linux code stays in the desktop's font.
+
 **Clipboard.** Under `--grant ui=clipboard`, `ui.copy(ui, text) -> Result[(), IoError]` puts text on the clipboard and `ui.paste(ui) -> Result[Option[Str], IoError]` gives the text there, whichever program it is from, or `None` when there is none. The user's own copying and pasting in a `Field` needs no grant: the text goes where the user puts it. Both take an open window (`Err(Failed)` without one, `Err(Denied)` without the grant). On Linux a window sees the clipboard while the user is in it, and what a program copied goes when it ends, unless the desktop keeps it. macOS may ask the user before a program pastes, and `paste` waits for the answer, so it belongs in a task and not in `step`.
 
 **Windows.** A `ui.Window[M]` is `Window(key, title, close, content)`, which may gain variants, and is there while the view has it: a `step` opens a window by changing the state, and the view shows it for that state. `key` says which window it is from one view to the next (a key given twice counts once), so its title and content can change while it stays. Its close button sends `close`, and the window goes when the view leaves it out; until then it stays. Closing the first window ends `run`, and the others go with it. A window's `content` can have `Menus` of its own. macOS has one menu bar, with the menus of the window in front, or the first window's when that one has none.
@@ -4947,7 +4988,7 @@ fn add_from(desk: Ui, inbox: Chan[Msg]) -> Result[(), IoError] {
 ui.Windows(list_of(a), a.open.map(|id| ui.Window(id, a.items[id].name, Closed(id), details(a.items[id]))))
 ```
 
-**Tests.** `ui.start(first, view, step)` runs the same three without a window, a display or a grant. `t.click(text)`, `t.enter(hint, text)` and `t.choose(text)` do what a user would to the first widget that matches and can be used, and give `false` when there is none; `click` presses the toolbar's buttons too and `choose` goes to the sidebar's places, and `enter` works its search field; `t.click_at(text, x, y)` clicks in the `Clickable` with those words, and `t.hear(text, input)` gives the `Canvas` with those words an `Input`; `t.menu(text)` chooses a line of the menus, or of a canvas's own; `t.close_window(title)` presses the close button of a window beside the first; all of them look at every window, the first one first; `t.tell(msg)` is a message from a task, `t.shows(text)` whether some widget shows exactly that, and `t.state` the state.
+**Tests.** `ui.start(first, view, step)` runs the same three without a window, a display or a grant. `t.click(text)`, `t.enter(hint, text)` and `t.choose(text)` do what a user would to the first widget that matches and can be used, and give `false` when there is none; `click` presses the toolbar's buttons too and `choose` goes to the sidebar's places, `enter` works its search field, and `t.name(Some(text))` or `t.name(None)` ends the `Naming`; `t.click_at(text, x, y)` clicks in the `Clickable` with those words, and `t.hear(text, input)` gives the `Canvas` with those words an `Input`; `t.write(text, s, from, to)` leaves the `Editor` with those words holding `s`; `t.menu(text)` chooses a line of the menus, or of a canvas's own; `t.close_window(title)` presses the close button of a window beside the first; all of them look at every window, the first one first; `t.tell(msg)` is a message from a task, `t.shows(text)` whether some widget shows exactly that, and `t.state` the state.
 
 ```
 test "clicking" {

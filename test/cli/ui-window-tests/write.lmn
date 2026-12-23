@@ -1,0 +1,81 @@
+// Two texts in one editor of the std `ui` module, without a window, and in one
+// (test/ui.sh).
+use ui
+
+struct Note {
+    file: Str,
+    text: Str,
+    from: Int,
+    to: Int,
+}
+
+struct App {
+    notes: List[Note],
+    at: Int,
+}
+
+enum Msg {
+    Wrote(Str, Int, Int),
+    Star,
+    Other,
+}
+
+fn view(a: App) -> ui.Node[Msg] {
+    let n = a.notes[a.at]
+    ui.Marks([ui.Mode(ui.Bold, "Bold", n.text.contains("*"), Star), ui.Space, ui.Action(ui.Letters("H1"), "Other note", Other)], ui.Column([
+        ui.Row([ui.Button("Star", Star), ui.Button("Other", Other)]),
+        ui.Grow(ui.Editor({ ui.draft(n.file, n.text, n.from, n.to) with inks: stars(n.text) }, "The note", |s, from, to| Wrote(s, from, to))),
+        ui.Drawing(ui.sketch(80.0, 20.0, [ui.Coded(0.0, 10.0, "let x = 1", 12.0, true, false, ui.Beside, ui.Plain)]), "some code"),
+    ]))
+}
+
+// The stars in another colour, and what is before the first in one's own.
+fn stars(s: Str) -> List[(Int, Int, ui.Ink)] {
+    let first = s.index_of("*") ?? 0
+    let all = s.bytes().with_index().filter(|x| x.1 == 42).map(|x| (x.0, x.0 + 1, ui.Red))
+    if first > 0 { [(0, first, ui.Sheer(ui.Accent, 0.8))] + all } else { all }
+}
+
+fn step(mut a: App, m: Msg) {
+    match m {
+        Wrote(s, from, to) => { a.notes[a.at] = { a.notes[a.at] with text: s, from: from, to: to } },
+        // two stars around what is selected, which stays so
+        Star => {
+            let n = a.notes[a.at]
+            let text = n.text.slice(0, n.from) + "*" + n.text.slice(n.from, n.to) + "*" + n.text.slice(n.to, n.text.len())
+            a.notes[a.at] = { n with text: text, from: n.from + 1, to: n.to + 1 }
+        },
+        Other => { a.at = 1 - a.at },
+    }
+}
+
+fn first() -> App {
+    App { notes: [Note { file: "a.md", text: "", from: 0, to: 0 }, Note { file: "b.md", text: "B", from: 0, to: 0 }], at: 0 }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    ui.palette(root.ui, [(ui.Accent, ui.Rgb(0, 128, 0), ui.Rgb(0, 255, 0))])?
+    assert(ui.palette(root.ui, [(ui.Accent, ui.Red, ui.Rgb(0, 0, 0))]).is_err())
+    let end = ui.run(root.ui, "Write", first(), channel(0), view, step)?
+    for n in end.notes {
+        root.stdout.print("{n.file} {n.to} [{n.text}]")
+    }
+    Ok(())
+}
+
+test "an editor" {
+    let mut t = ui.start(first(), view, step)
+    assert(t.write("The note", "a word", 2, 6))
+    assert(t.shows("a word"))
+    assert(t.click("Star"))
+    assert(t.shows("a *word*"))
+    assert_eq((t.state.notes[0].from, t.state.notes[0].to), (3, 7))
+    assert(t.click("Other"))
+    assert(t.shows("B"))
+    assert(t.write("The note", "B", 0, 1))
+    assert(t.click("Bold"))
+    assert(t.shows("*B*"))
+    assert(t.click("Other note"))
+    assert(t.shows("a *word*"))
+    assert(!t.write("Another", "", 0, 0))
+}

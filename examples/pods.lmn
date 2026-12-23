@@ -234,10 +234,14 @@ fn age(d: Int[ms]) -> Str {
     }
 }
 
-fn line(p: Pod) -> Str {
+fn state(p: Pod) -> Str {
     let n = restarts(p)
     let again = if n == 0 { "" } else if n == 1 { ", 1 restart" } else { ", {n} restarts" }
-    "{if well(p) { "" } else { "⚠ " }}{p.key}   {p.status} {ready(p)}/{p.containers.len()}{again}"
+    "{p.status} {ready(p)}/{p.containers.len()}{again}"
+}
+
+fn line(p: Pod) -> ui.Place {
+    ui.Counted(if well(p) { ui.Package } else { ui.Warning }, p.key, state(p))
 }
 
 fn detail(s: State, p: Pod) -> Str {
@@ -264,7 +268,7 @@ fn detail(s: State, p: Pod) -> Str {
 fn shown(s: State) -> List[Pod] {
     let words = s.find.to_lower().split(" ").filter(|w| w != "")
     let (good, bad) = s.pods.filter(|p| {
-        let l = line(p).to_lower()
+        let l = "{p.key} {state(p)}".to_lower()
         words.all(|w| l.contains(w))
     }).partition(well)
     if s.show == 0 { bad + good } else { bad }
@@ -337,13 +341,13 @@ fn view(s: State) -> ui.Node[Msg] {
     ]
     ui.Sidebar(places, s.show, |i| Show(i), ui.Column([
         ui.Field(s.find, "Filter by name, namespace or status", |t| Find(t)),
-        ui.Grow(ui.Rows(pods.map(line), at, |i| Pick(keys[i]))),
+        ui.Grow(ui.Listed(pods.map(line), at, |i| Pick(keys[i]))),
         ui.Row([
             ui.Grow(ui.Heading(s.picked ?? "No pod picked")),
             ui.Choice(turns.map(page_name), list.index_of(turns, s.page) ?? 0, |i| Turn(turns[i])),
         ]),
         ui.Grow(ui.Text(body)),
-        ui.Label(summary(s, pods.len())),
+        ui.Note(summary(s, pods.len())),
     ]))
 }
 
@@ -565,12 +569,12 @@ test "pods come, change and go" {
     assert(t.shows("Listing pods..."))
     t.tell(Pods(kube.Listed([a_pod("web", "running", 0), a_pod("api", "running", 1)])))
     assert(t.shows("2 pods, all well"))
-    assert(t.shows("shop/api   Running 1/1, 1 restart"))
+    assert(t.shows("shop/api") && t.shows("Running 1/1, 1 restart"))
     t.tell(Pods(kube.Modified(a_pod("api", "CrashLoopBackOff", 2))))
-    assert(t.shows("⚠ shop/api   CrashLoopBackOff 0/1, 2 restarts"))
+    assert(t.shows("CrashLoopBackOff 0/1, 2 restarts"))
     assert(t.choose("Not well"))
     assert(t.shows("2 pods, 1 not well, 1 shown"))
-    assert(!t.shows("shop/web   Running 1/1"))
+    assert(!t.shows("shop/web"))
     t.tell(Pods(kube.Deleted(a_pod("api", "running", 0))))
     assert(t.shows("1 pods, all well, 0 shown"))
 }
@@ -579,7 +583,7 @@ test "the picked pod stays picked while the list moves" {
     let mut t = ui.start(empty(3min), view, step)
     t.tell(Pods(kube.Listed([a_pod("web", "running", 0)])))
     t.tell(Events(kube.Listed([an_event("web", "BackOff")])))
-    assert(t.choose("shop/web   Running 1/1"))
+    assert(t.choose("shop/web"))
     t.tell(Pods(kube.Added(a_pod("api", "running", 0))))
     assert(t.shows("shop/web"))
     assert(detail(t.state, t.state.pods[1]).contains("2m ago  ⚠ BackOff (x4): restarting"))
@@ -592,7 +596,7 @@ test "the picked pod stays picked while the list moves" {
 test "a log is that of the page shown" {
     let mut t = ui.start(empty(0ms), view, step)
     t.tell(Pods(kube.Listed([a_pod("web", "running", 0), a_pod("api", "running", 1)])))
-    assert(t.choose("shop/api   Running 1/1, 1 restart"))
+    assert(t.choose("shop/api"))
     assert(t.choose("Log of app"))
     let path = log_path(t.state) ?? ""
     assert_eq(path, "/api/v1/namespaces/shop/pods/api/log?container=app&tailLines=1000&follow=true")
@@ -603,7 +607,7 @@ test "a log is that of the page shown" {
     assert(t.choose("Log of app before its restart"))
     t.tell(LogLine(path, "late"))
     assert_eq(t.state.log, "")
-    assert(t.choose("shop/web   Running 1/1"))
+    assert(t.choose("shop/web"))
     assert(t.shows("Containers and events"))
     assert(!t.shows("Log of app before its restart"))
 }

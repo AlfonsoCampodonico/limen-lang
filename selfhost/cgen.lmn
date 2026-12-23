@@ -2499,6 +2499,7 @@ fn prim(mut self: Cg, ind: Str, dst: Str, t: types.Ty, name: Str, rt: types.Ty, 
             self.set(ind, dst, "0")
         },
         ("cap_args", TCap("Root")) => self.set(ind, dst, "Cap_args()"),
+        ("cap_folder", TCap("Root")) => self.set(ind, dst, "Cap_root_folder({arg(0)}, {arg(1)})"),
         ("cap_read_line", TCap("Stdin")) => self.found(ind, dst, t, "bool ok_;\n{ind}  WStr *s_ = Cap_stdin_line(&ok_);", "ok_", "s_"),
         ("cap_read_all", TCap("Stdin")) => self.set(ind, dst, "Cap_stdin_all()"),
         ("cap_read", TCap("Stdin")) => self.set(ind, dst, "Cap_stdin_read({arg(1)})"),

@@ -1,0 +1,1647 @@
+// The std `ui` module's screens on iOS: UIKit. Being written: only
+// dev/ui/ios.sh uses it, which builds a program for iOS's frameworks on a
+// Mac (Mac Catalyst) and needs no Xcode; no target of `limen build` does yet.
+//
+// UIKit runs on the process's first thread alone; Limen's tasks run on
+// others. What they call here, the events they get back and the operations
+// on widgets are those of limen_ui_gtk.c, which describes them.
+//
+// A phone has no windows, no menu bar and no toolbar, so of a window's parts
+//   its sidebar is the tabs at the bottom, on an iPad a sidebar again,
+//   its toolbar is buttons in the bar at the top,
+//   its menus are behind a button at that bar's end, and their keys work,
+//   the windows beside the first are sheets over it,
+//   the field over the sidebar is in the bar at the top.
+//
+// Not here yet: a canvas's keys, its field and its menu.
+#import <UIKit/UIKit.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#include <pthread.h>
+#include <setjmp.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct { void (*help)(const char *name); void (*files)(void); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); } WUiHooks;
+extern const WUiHooks *w_ui_hooks;
+#define UI_NO_HELPER   // iOS shows its dialogs for the program itself
+#include "limen_ui_files.h"
+#include "limen_ui_clip.h"
+#include "limen_ui_font.h"
+#include "limen_ui_look.h"
+#include "limen_ui_draw.h"
+#include "limen_ui_ink.h"
+typedef void (*UiEvent)(int64_t id, int64_t seq, int64_t value, const char *text);
+
+static pthread_mutex_t ui_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t ui_cv = PTHREAD_COND_INITIALIZER;
+static BOOL ui_wanted, ui_over, ui_isopen;   // under ui_mu
+static UiEvent ui_event;
+static BOOL ui_applying, ui_live;            // a batch is being done; there is a first window
+static uint64_t ui_acked, ui_nth;            // when, and which window this is
+#include "limen_ui_board.h"
+
+static NSString *ui_string(const char *p, size_t len) {
+  NSString *s = [[NSString alloc] initWithBytes:p length:len encoding:NSUTF8StringEncoding];
+  // what is not UTF-8 is shown as Latin-1 rather than not at all
+  return s ?: [[NSString alloc] initWithBytes:p length:len encoding:NSISOLatin1StringEncoding] ?: @"";
+}
+
+// A widget: what stands on the page, and the part that holds the text or the
+// rows, where that is another.
+@interface LimenUi : NSObject <UITextFieldDelegate, UITextViewDelegate, UITableViewDataSource, UITableViewDelegate>
+@property int ident;
+@property char kind;
+@property BOOL grow, off;
+@property BOOL fresh, telling;         // an editor's: it waits for another text, or to say what changed
+@property int texts;                   // how many it has had
+@property int64_t seq, typed;   // the last change, and an editor's last one of its text
+@property UIView *outer, *inner;
+@property NSLayoutConstraint *whole;   // a Scroll's height, that of what it holds; a picture's, from its width
+@property NSInteger value;             // a Choice's
+@property NSMutableArray<NSString *> *rows;
+@property NSMutableArray<LimenUi *> *kids;
+@property (weak) LimenUi *box;
+@property NSMutableArray<NSLayoutConstraint *> *place;
+- (void)did:(int64_t)value text:(const char *)text;
+@end
+static NSMutableDictionary<NSNumber *, LimenUi *> *ui_all;
+
+// The first of an icon's two names is Apple's.
+static UIImage *ui_icon(NSString *names) {
+  if ([names hasPrefix:@"="]) return nil;   // letters: its words say it
+  return [UIImage systemImageNamed:[names componentsSeparatedByString:@" "].firstObject];
+}
+// a place's title without the tabs that say how far in it is
+static NSString *ui_flat(NSString *s) { return [s stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"\t"]]; }
+
+// ---------- windows ----------
+
+// Where a window's page is shown: it has the program's keys too.
+@interface LimenScreen : UIViewController
+@property int win;
+@end
+// A window: its page, and the fields of its menus, its toolbar and its
+// sidebar as they came. The first is the screen, the others sheets.
+@interface LimenWin : NSObject <UISearchResultsUpdating, UITabBarControllerDelegate, UIAdaptivePresentationControllerDelegate>
+@property int ident;
+@property NSString *title;
+@property UIView *page;
+@property UIColor *ground;   // behind the page: another where there are lists and groups
+@property NSArray<NSString *> *menus, *tools, *marks, *places;
+@property NSArray<NSString *> *searched;        // the search field's text and hint, or nothing
+@property UISearchController *search;
+@property NSInteger at;
+@property UIViewController *root;               // the tabs, or the one screen
+@property NSArray<UINavigationController *> *screens;   // one for each tab, or one
+@end
+static NSMutableDictionary<NSNumber *, LimenWin *> *ui_wins;
+static UIWindow *ui_glass;        // iOS's own window, once there is a scene
+static UIWindowScene *ui_scene;
+
+static LimenWin *ui_win_of(UIView *v) {
+  for (LimenWin *w in ui_wins.allValues) if ([v isDescendantOfView:w.page]) return w;
+  return nil;
+}
+
+// ---------- drawings ----------
+
+// The program's own colour for an ink (limen_ui_ink.h), or `els`.
+static UIColor *ui_ink(int which, UIColor *els) {
+  static UIColor *had[14];
+  if (!ui_has_ink(which)) return els;
+  if (!had[-which]) had[-which] = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *t) {
+    uint32_t c = uk_own[-which][t.userInterfaceStyle == UIUserInterfaceStyleDark];
+    return [UIColor colorWithRed:(c >> 16 & 255) / 255.0 green:(c >> 8 & 255) / 255.0 blue:(c & 255) / 255.0 alpha:1];
+  }];
+  return had[-which];
+}
+static UIColor *sketch_color(const UiMark *m) {
+  UIColor *c = m->color < 0 ? ui_ink(m->color, nil) : nil;
+  if (!c) switch (m->color) {
+    case UI_PLAIN: c = UIColor.labelColor; break;
+    case UI_FAINT: c = UIColor.secondaryLabelColor; break;
+    case UI_ACCENT: c = UIColor.tintColor; break;
+    case UI_RED: c = UIColor.systemRedColor; break;
+    case UI_ORANGE: c = UIColor.systemOrangeColor; break;
+    case UI_YELLOW: c = UIColor.systemYellowColor; break;
+    case UI_GREEN: c = UIColor.systemGreenColor; break;
+    case UI_BLUE: c = UIColor.systemBlueColor; break;
+    case UI_PURPLE: c = UIColor.systemPurpleColor; break;
+    case UI_GREY: c = UIColor.systemGrayColor; break;
+    case UI_PAPER: c = UIColor.systemBackgroundColor; break;
+    case UI_PINK: c = UIColor.systemPinkColor; break;
+    case UI_TEAL: c = UIColor.systemTealColor; break;
+    default: c = [UIColor colorWithRed:(m->color >> 16 & 255) / 255.0 green:(m->color >> 8 & 255) / 255.0 blue:(m->color & 255) / 255.0 alpha:1];
+  }
+  if (m->much >= 1) return c;
+  // of what the colour is now, which may be seen through itself
+  c = [c resolvedColorWithTraitCollection:UITraitCollection.currentTraitCollection];
+  return [c colorWithAlphaComponent:CGColorGetAlpha(c.CGColor) * MAX(m->much, 0)];
+}
+// The fixed-width font of code: the program's own (limen_ui_font.h), or the
+// system's.
+static UIFont *ui_fixed(double size, int face) {
+  UIFont *f = CFBridgingRelease(ui_own_font(size, face));
+  if (f) return f;
+  f = [UIFont monospacedSystemFontOfSize:size weight:face & 1 ? UIFontWeightBold : UIFontWeightRegular];
+  UIFontDescriptor *d = face & 2 ? [f.fontDescriptor fontDescriptorWithSymbolicTraits:f.fontDescriptor.symbolicTraits | UIFontDescriptorTraitItalic] : nil;
+  return d ? [UIFont fontWithDescriptor:d size:size] : f;
+}
+static UIFont *sketch_font(double size, int face) {
+  if (face & 4) return ui_fixed(size, face);
+  UIFont *f = face & 1 ? [UIFont boldSystemFontOfSize:size] : [UIFont systemFontOfSize:size];
+  UIFontDescriptor *d = face & 2 ? [f.fontDescriptor fontDescriptorWithSymbolicTraits:f.fontDescriptor.symbolicTraits | UIFontDescriptorTraitItalic] : nil;
+  return d ? [UIFont fontWithDescriptor:d size:size] : f;
+}
+static void sketch_marks(const UiSketch *k) {
+  CGContextRef g = UIGraphicsGetCurrentContext();
+  int deep = 0;
+  for (int i = 0; i < k->n; i++) {
+    UiMark *m = &k->marks[i];
+    CGRect box = CGRectStandardize(CGRectMake(m->x, m->y, m->w, m->h));
+    if (m->kind == 'p') {
+      CGContextSaveGState(g);
+      UIRectClip(box);
+      CGContextTranslateCTM(g, m->x, m->y);
+      sketch_marks(ui_sketch_inner(m));
+      CGContextRestoreGState(g);
+      continue;
+    }
+    if (m->kind == '(') { CGContextSaveGState(g); UIRectClip(box); deep++; continue; }
+    if (m->kind == ')') { if (deep) { CGContextRestoreGState(g); deep--; } continue; }
+    UIColor *c = sketch_color(m);
+    [c set];
+    if (m->kind == 'b') { UIRectFillUsingBlendMode(box, kCGBlendModeNormal); continue; }
+    if (m->kind == 'w') {
+      if (m->w <= 0) continue;
+      NSAttributedString *s = [[NSAttributedString alloc] initWithString:ui_string(m->text, strlen(m->text))
+                                                              attributes:@{ NSFontAttributeName: sketch_font(m->w, m->face), NSForegroundColorAttributeName: c }];
+      CGSize z = s.size;
+      [s drawAtPoint:CGPointMake(m->x - z.width * m->side / 2, m->y - z.height / 2)];
+      continue;
+    }
+    double r = MAX(m->w, 0);
+    UIBezierPath *p = [UIBezierPath bezierPath];
+    if (m->kind == 'd' || m->kind == 'o') p = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(m->x - r, m->y - r, r * 2, r * 2)];
+    else for (int j = 0; j < m->n; j++) {
+      CGPoint at = CGPointMake(m->at[j * 2], m->at[j * 2 + 1]);
+      if (j) [p addLineToPoint:at]; else [p moveToPoint:at];
+    }
+    p.lineCapStyle = kCGLineCapRound;
+    p.lineJoinStyle = kCGLineJoinRound;
+    p.lineWidth = m->size;
+    if (p.empty) continue;
+    if (m->kind == 'f' || m->kind == 'd') [p fill]; else if (m->size > 0) [p stroke];
+  }
+  while (deep--) CGContextRestoreGState(g);
+}
+
+// A drawing: as large as it says, or smaller where there is less room, and
+// larger when it grows.
+@interface LimenSketch : UIView
+@property UiSketch *sketch;
+@property BOOL grows, hears, off;
+@property (weak) LimenUi *of;
+@end
+@implementation LimenSketch
+- (CGSize)intrinsicContentSize { return self.sketch ? CGSizeMake(self.sketch->width, self.sketch->height) : CGSizeMake(UIViewNoIntrinsicMetric, UIViewNoIntrinsicMetric); }
+- (void)dealloc { ui_sketch_free(_sketch); }
+- (void)drawRect:(CGRect)dirty {
+  UiSketch *k = self.sketch;
+  CGSize z = self.bounds.size;
+  double x = 0, y = 0, by = k ? ui_sketch_fit(k, z.width, z.height, self.grows, &x, &y) : 0;
+  if (by <= 0) return;
+  CGContextRef g = UIGraphicsGetCurrentContext();
+  CGContextSaveGState(g);
+  UIRectClip(CGRectMake(x, y, k->width * by, k->height * by));
+  CGContextTranslateCTM(g, x, y);
+  CGContextScaleCTM(g, by, by);
+  sketch_marks(k);
+  CGContextRestoreGState(g);
+}
+- (void)tapped:(UITapGestureRecognizer *)t { [self hit:[t locationInView:self]]; }
+- (void)hit:(CGPoint)p {
+  char at[64];
+  if (self.hears && !self.off && self.sketch && ui_sketch_hit(self.sketch, self.bounds.size.width, self.bounds.size.height, self.grows, p.x, p.y, at, sizeof at)) [self.of did:0 text:at];
+}
+@end
+
+// A canvas: a finger is its pointer.
+@interface LimenCanvas : UIView {
+@public
+  UiBoard board;
+}
+@property UiSketch *sketch;
+@property BOOL off;
+@end
+@implementation LimenCanvas
+- (void)dealloc { ui_sketch_free(_sketch); }
+- (void)layoutSubviews {
+  [super layoutSubviews];
+  ui_board_size(&board, self.bounds.size.width, self.bounds.size.height);
+}
+- (void)drawRect:(CGRect)dirty { if (self.sketch) sketch_marks(self.sketch); }
+- (void)touchesBegan:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
+  UITouch *t = ts.anyObject;
+  CGPoint p = [t locationInView:self];
+  if (!self.off) ui_board_down(&board, p.x, p.y, (int)t.tapCount, 0);
+}
+- (void)touchesMoved:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
+  CGPoint p = [ts.anyObject locationInView:self];
+  if (!self.off) ui_board_move(&board, p.x, p.y);
+}
+- (void)touchesEnded:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
+  CGPoint p = [ts.anyObject locationInView:self];
+  if (!self.off) ui_board_at(&board, UI_UP, p.x, p.y);
+}
+- (void)touchesCancelled:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e { [self touchesEnded:ts withEvent:e]; }
+@end
+
+// ---------- widgets ----------
+
+// A picture, or the words for it, which then give the size.
+@interface LimenPicture : UIImageView
+@property UILabel *words;
+@end
+@implementation LimenPicture
+- (CGSize)intrinsicContentSize { return self.image ? super.intrinsicContentSize : CGSizeMake(UIViewNoIntrinsicMetric, UIViewNoIntrinsicMetric); }
+@end
+
+// A Check: its words, and a switch at the other end of the line.
+@interface LimenCheck : UIView
+@property UILabel *words;
+@property UISwitch *on;
+@end
+@implementation LimenCheck
+- (instancetype)initFor:(LimenUi *)u {
+  self = [super init];
+  self.words = [[UILabel alloc] init];
+  self.words.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+  self.words.adjustsFontForContentSizeCategory = YES;
+  self.words.numberOfLines = 0;
+  self.words.isAccessibilityElement = NO;   // the switch says them
+  [self.words setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+  self.on = [[UISwitch alloc] init];
+  [self.on setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+  [self.on addTarget:u action:@selector(act:) forControlEvents:UIControlEventValueChanged];
+  for (UIView *k in @[self.words, self.on]) {
+    k.translatesAutoresizingMaskIntoConstraints = NO;
+    [self addSubview:k];
+    [k.centerYAnchor constraintEqualToAnchor:self.centerYAnchor].active = YES;
+    [k.topAnchor constraintGreaterThanOrEqualToAnchor:self.topAnchor].active = YES;
+    [k.bottomAnchor constraintLessThanOrEqualToAnchor:self.bottomAnchor].active = YES;
+  }
+  [NSLayoutConstraint activateConstraints:@[
+    [self.heightAnchor constraintGreaterThanOrEqualToConstant:44],   // what a finger needs
+    [self.words.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
+    [self.on.leadingAnchor constraintEqualToAnchor:self.words.trailingAnchor constant:12],
+    [self.on.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-2]]];
+  return self;
+}
+@end
+
+// The ground of a Group, with a line between each of its nodes and the next,
+// and its title over it.
+@interface LimenCard : UIView
+@end
+@implementation LimenCard
+- (instancetype)init {
+  self = [super init];
+  self.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+  self.layer.cornerRadius = UI_ROUND;
+  self.layer.cornerCurve = kCACornerCurveContinuous;
+  self.clipsToBounds = YES;   // what it draws is square
+  self.contentMode = UIViewContentModeRedraw;
+  return self;
+}
+- (void)layoutSubviews { [super layoutSubviews]; [self setNeedsDisplay]; }
+- (void)drawRect:(CGRect)dirty {
+  [UIColor.separatorColor set];
+  CGFloat was = -1, thin = 1 / MAX(self.traitCollection.displayScale, 1);
+  for (UIView *k in [self.subviews sortedArrayUsingComparator:^(UIView *a, UIView *b) { return CGRectGetMinY(a.frame) < CGRectGetMinY(b.frame) ? NSOrderedAscending : NSOrderedDescending; }]) {
+    if (was >= 0) UIRectFillUsingBlendMode(CGRectMake(UI_CARD_SIDE, round((was + CGRectGetMinY(k.frame)) / 2), self.bounds.size.width - UI_CARD_SIDE * 2, thin), kCGBlendModeNormal);
+    was = CGRectGetMaxY(k.frame);
+  }
+}
+@end
+@interface LimenGroup : UIView
+@property UILabel *title;
+@property LimenCard *card;
+@property NSLayoutConstraint *close;   // the card at the top, without a title
+@end
+@implementation LimenGroup
+- (instancetype)init {
+  self = [super init];
+  self.title = [[UILabel alloc] init];
+  self.title.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
+  self.title.adjustsFontForContentSizeCategory = YES;
+  self.title.textColor = UIColor.secondaryLabelColor;
+  self.title.accessibilityTraits |= UIAccessibilityTraitHeader;
+  self.card = [[LimenCard alloc] init];
+  for (UIView *k in @[self.title, self.card]) {
+    k.translatesAutoresizingMaskIntoConstraints = NO;
+    [self addSubview:k];
+  }
+  NSLayoutConstraint *apart = [self.card.topAnchor constraintEqualToAnchor:self.title.bottomAnchor constant:UI_NEAR];
+  apart.priority = UILayoutPriorityRequired - 2;
+  NSLayoutConstraint *none = [self.card.heightAnchor constraintEqualToConstant:0];
+  none.priority = 5;   // with nothing in it
+  self.close = [self.card.topAnchor constraintEqualToAnchor:self.topAnchor];
+  [NSLayoutConstraint activateConstraints:@[
+    [self.title.topAnchor constraintEqualToAnchor:self.topAnchor],
+    [self.title.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:UI_CARD_SIDE],
+    [self.title.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-UI_CARD_SIDE],
+    [self.card.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
+    [self.card.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
+    [self.card.bottomAnchor constraintEqualToAnchor:self.bottomAnchor], apart, none]];
+  [self named:@""];
+  return self;
+}
+- (void)named:(NSString *)s {
+  self.title.text = s;
+  self.title.hidden = !s.length;
+  self.close.active = !s.length;
+}
+@end
+
+// A field: on a ground as round as the buttons beside it, or, in a Group,
+// whose line is its ground, with none.
+@interface LimenField : UITextField
+@property (nonatomic) BOOL bare;
+@end
+@implementation LimenField
+- (void)setBare:(BOOL)b {
+  _bare = b;
+  self.backgroundColor = b ? UIColor.clearColor : UIColor.secondarySystemGroupedBackgroundColor;
+  self.layer.cornerRadius = b ? 0 : UI_ROUND;
+  [self setNeedsLayout];
+}
+- (CGRect)room:(CGRect)r { return self.bare ? r : CGRectInset(r, UI_CARD_SIDE, 0); }
+- (CGRect)textRectForBounds:(CGRect)b { return [super textRectForBounds:[self room:b]]; }
+- (CGRect)editingRectForBounds:(CGRect)b { return [super editingRectForBounds:[self room:b]]; }
+- (CGRect)clearButtonRectForBounds:(CGRect)b { return [super clearButtonRectForBounds:[self room:b]]; }
+@end
+
+// An editor. What is undone it keeps itself: UIKit makes one step of all that
+// was typed and of what the program changed in between, and nothing it lets a
+// program do ends that step. It keeps its steps in a manager of its own, and
+// leaves alone the one that undoManager gives.
+@interface LimenStep : NSObject
+@property NSUInteger at;
+@property NSString *gone, *come;   // what was there, and what is
+@end
+@implementation LimenStep
+@end
+@interface LimenEditor : UITextView
+@property NSUndoManager *steps;
+@property NSString *was;      // the text at the last step
+@property LimenStep *typed;   // a step that what is typed next may join
+@end
+@implementation LimenEditor
+- (NSUndoManager *)undoManager { return self.steps; }
+- (void)start:(NSString *)s {
+  if (!self.steps) {
+    self.steps = [[NSUndoManager alloc] init];
+    self.steps.groupsByEvent = NO;
+  }
+  [self.steps removeAllActions];
+  self.was = [s copy];
+  self.typed = nil;
+}
+- (void)put:(NSString *)s in:(NSRange)at {
+  [self.textStorage replaceCharactersInRange:at withAttributedString:[[NSAttributedString alloc] initWithString:s attributes:self.typingAttributes]];
+}
+- (void)keep:(LimenStep *)k {
+  [self.steps beginUndoGrouping];
+  [self.steps registerUndoWithTarget:self handler:^(LimenEditor *t) { [t back:k]; }];
+  [self.steps endUndoGrouping];
+}
+- (void)back:(LimenStep *)k {
+  [self put:k.gone in:NSMakeRange(k.at, k.come.length)];
+  self.selectedRange = NSMakeRange(k.at + k.gone.length, 0);
+  LimenStep *again = [[LimenStep alloc] init];
+  again.at = k.at;
+  again.gone = k.come;
+  again.come = k.gone;
+  [self keep:again];
+  self.was = [self.text copy];
+  self.typed = nil;
+  [self.delegate textViewDidChange:self];
+}
+// The text changed: that is a step, or more of one while a line is typed.
+- (void)step:(BOOL)typed {
+  NSRange with, gone = ui_differs(self.was, self.text, &with);
+  if (!gone.length && !with.length) return;
+  NSString *new = [self.text substringWithRange:with];
+  LimenStep *k = self.typed;
+  BOOL line = [new rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location != NSNotFound;
+  if (typed && k && !gone.length && !line && gone.location == k.at + k.come.length) k.come = [k.come stringByAppendingString:new];
+  else {
+    k = [[LimenStep alloc] init];
+    k.at = gone.location;
+    k.gone = [self.was substringWithRange:gone];
+    k.come = new;
+    [self keep:k];
+    self.typed = typed ? k : nil;
+  }
+  self.was = [self.text copy];
+}
+@end
+@implementation LimenUi
+- (void)did:(int64_t)value text:(const char *)text {
+  if (ui_applying) return;
+  if (!strchr("bad", self.kind)) self.seq++;   // a click changes nothing
+  ui_event(self.ident, self.seq, value, text);
+}
+- (void)act:(id)sender { [self did:self.kind == 'k' ? ((UISwitch *)sender).on : 0 text:""]; }
+- (void)typed:(UITextField *)f { [self did:0 text:f.text.UTF8String ?: ""]; }
+// Return in a field, while the button it presses may show as not for use:
+// what was just typed may change that, so the program says
+- (BOOL)textFieldShouldReturn:(UITextField *)f {
+  LimenWin *w = ui_win_of(f);
+  if (w) ui_event(-3, 0, w.ident, "");
+  return NO;
+}
+- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s { return (NSInteger)self.rows.count; }
+- (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)i {
+  UITableViewCell *v = [t dequeueReusableCellWithIdentifier:@"row" forIndexPath:i];
+  // its text alone, or an icon, a title and a note, which without an icon is
+  // under the title
+  NSString *s = self.rows[(NSUInteger)i.row];
+  NSArray<NSString *> *p = [s componentsSeparatedByString:@"\x1f"];
+  if (p.count != 3) p = @[@"", s, @""];
+  UIListContentConfiguration *c = p[0].length ? UIListContentConfiguration.valueCellConfiguration : UIListContentConfiguration.subtitleCellConfiguration;
+  c.text = ui_flat(p[1]);
+  c.textProperties.numberOfLines = 1;
+  c.secondaryText = p[2].length ? p[2] : nil;
+  c.secondaryTextProperties.numberOfLines = 1;
+  c.secondaryTextProperties.color = UIColor.secondaryLabelColor;
+  if (p[0].length) {
+    c.image = ui_icon(p[0]);
+    c.imageProperties.tintColor = UIColor.secondaryLabelColor;
+    c.imageProperties.reservedLayoutSize = CGSizeMake(24, 0);
+  }
+  // a list's own margin is none on an iPhone
+  c.axesPreservingSuperviewLayoutMargins = UIAxisNeither;
+  NSDirectionalEdgeInsets m = c.directionalLayoutMargins;
+  m.leading = m.trailing = UI_CARD_SIDE;
+  c.directionalLayoutMargins = m;
+  v.contentConfiguration = c;
+  v.backgroundColor = UIColor.clearColor;   // the list has one
+  return v;
+}
+- (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)i { [self did:i.row text:""]; }
+// An editor's text or what is selected in it changed: said once for the two,
+// a moment later, and of what an input method is at once that is done.
+- (void)textViewDidChange:(UITextView *)t {
+  if (self.kind != 'e') return;
+  if (!t.markedTextRange) [(LimenEditor *)t step:YES];
+  [self wrote];
+  if (!ui_applying) self.typed = self.seq;
+}
+- (void)textViewDidChangeSelection:(UITextView *)t { [self wrote]; }
+// The buttons beside a selection are in the menu that iOS shows there.
+- (UIMenu *)textView:(UITextView *)t editMenuForTextInRange:(NSRange)r suggestedActions:(NSArray<UIMenuElement *> *)had API_AVAILABLE(ios(16.0)) {
+  LimenWin *w = ui_win_of(t);
+  if (self.kind != 'e' || !r.length || w.marks.count < 4) return nil;
+  NSMutableArray<UIMenuElement *> *all = [NSMutableArray array];
+  int win = w.ident;
+  for (NSUInteger i = 0; i * 4 + 3 < w.marks.count; i++) {
+    NSString *text = w.marks[i * 4 + 2], *how = w.marks[i * 4 + 3];
+    if ([w.marks[i * 4] isEqual:@"-"]) continue;
+    UIAction *x = [UIAction actionWithTitle:text image:ui_icon(w.marks[i * 4 + 1]) identifier:nil handler:^(UIAction *a) { ui_event(-10, win, (int64_t)i, text.UTF8String); }];
+    if ([how containsString:@"t"]) x.state = UIMenuElementStateOn;
+    if (![how containsString:@"u"]) x.attributes = UIMenuElementAttributesDisabled;
+    [all addObject:x];
+  }
+  UIMenu *format = [UIMenu menuWithTitle:@"Format" children:all];
+  return [UIMenu menuWithChildren:[had arrayByAddingObject:format]];
+}
+- (void)wrote {
+  if (ui_applying || self.kind != 'e') return;
+  self.seq++;   // what the program says from before this is late
+  if (self.telling) return;
+  self.telling = YES;
+  __weak LimenUi *me = self;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    LimenUi *u = me;
+    UITextView *t = (UITextView *)u.inner;
+    if (!u.telling) return;
+    u.telling = NO;
+    if (!t.markedTextRange) ui_wrote(u.ident, u.seq, u.texts, [t.text copy], t.selectedRange);
+  });
+}
+@end
+
+// The choices of a Choice, with a tick at the one it is at.
+static void ui_choices(LimenUi *u) {
+  UIButton *b = (UIButton *)u.inner;
+  NSMutableArray<UIAction *> *all = [NSMutableArray array];
+  __weak LimenUi *weak = u;
+  [u.rows enumerateObjectsUsingBlock:^(NSString *s, NSUInteger i, BOOL *stop) {
+    UIAction *a = [UIAction actionWithTitle:s image:nil identifier:nil handler:^(UIAction *x) {
+      LimenUi *v = weak;
+      if (!v || v.value == (NSInteger)i) return;
+      v.value = (NSInteger)i;
+      ui_choices(v);
+      [v did:(int64_t)i text:""];
+    }];
+    a.state = (NSInteger)i == u.value ? UIMenuElementStateOn : UIMenuElementStateOff;
+    [all addObject:a];
+  }];
+  b.menu = [UIMenu menuWithChildren:all];
+  UIButtonConfiguration *c = b.configuration;
+  c.title = u.value >= 0 && u.value < (NSInteger)u.rows.count ? u.rows[(NSUInteger)u.value] : @"";
+  b.configuration = c;
+}
+// The text of an editor, of which only what differs changes, so that the rest
+// stays where it is and the change can be undone, and what is selected: f as
+// for K.
+static void ui_write(LimenUi *u, NSArray<NSString *> *f, BOOL late) {
+  if (late && !u.fresh) return;
+  LimenEditor *t = (LimenEditor *)u.inner;
+  NSString *new = f[7];
+  BOOL changed = u.fresh || ![t.text isEqual:new];
+  if (u.fresh) {
+    u.fresh = u.telling = NO;
+    t.text = new;
+    [t start:new];
+    t.contentOffset = CGPointZero;
+  } else if (changed) {
+    NSRange with, gone = ui_differs(t.text, new, &with);
+    [t put:[new substringWithRange:with] in:gone];
+    [t step:NO];
+  }
+  NSUInteger a = ui_units(new, f[4].integerValue), b = ui_units(new, f[5].integerValue);
+  NSRange at = NSMakeRange(MIN(a, b), MAX(a, b) - MIN(a, b));
+  if (!NSEqualRanges(t.selectedRange, at)) t.selectedRange = at;
+  if (changed) [t scrollRangeToVisible:at];
+}
+// A button's shape, which a new configuration does not have.
+static void ui_capsule(UIButton *b) {
+  UIButtonConfiguration *c = b.configuration;
+  c.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+  c.titleLineBreakMode = NSLineBreakByTruncatingTail;
+  b.configuration = c;
+}
+// The colours of an editor's text, "FROM TO COLOUR MUCH " for each part, in
+// bytes. Only what is in another than it should be is touched. They are no
+// change of the text, so there is nothing to undo.
+static void ui_tint(LimenUi *u, const char *s, BOOL late) {
+  UITextView *t = (UITextView *)u.inner;
+  if (late || t.markedTextRange) return;   // the next text brings its own
+  NSTextStorage *all = t.textStorage;
+  NSString *text = all.string;
+  NSUInteger i = 0, n = text.length;
+  long long at = 0;
+  UIColor *plain = ui_ink(UI_PLAIN, UIColor.labelColor);
+  [all beginEditing];
+  while (i < n) {
+    long long part[2] = { LLONG_MAX, LLONG_MAX };
+    UiMark m = { 0 };
+    char *end = (char *)s;
+    part[0] = strtoll(s, &end, 10);
+    if (end == s) part[0] = LLONG_MAX;
+    else {
+      part[1] = strtoll(end, &end, 10);
+      m.color = (int)strtol(end, &end, 10);
+      m.much = strtod(end, &end);
+      s = end;
+    }
+    for (int k = 0; k < 2; k++) {
+      NSUInteger from = i;
+      while (i < n && at < part[k]) {
+        unichar c = [text characterAtIndex:i];
+        BOOL pair = CFStringIsSurrogateHighCharacter(c) && i + 1 < n;
+        at += c < 0x80 ? 1 : c < 0x800 ? 2 : pair ? 4 : 3;
+        i += pair ? 2 : 1;
+      }
+      if (i == from) continue;
+      UIColor *want = k ? sketch_color(&m) : plain;
+      NSRange in = NSMakeRange(from, i - from), had;
+      for (NSUInteger j = from; j < i; j = NSMaxRange(had)) {
+        UIColor *is = [all attribute:NSForegroundColorAttributeName atIndex:j longestEffectiveRange:&had inRange:in];
+        if (![is isEqual:want]) [all addAttribute:NSForegroundColorAttributeName value:want range:had];
+      }
+    }
+  }
+  [all endEditing];
+}
+static void ui_new(int ident, char kind) {
+  LimenUi *u = [[LimenUi alloc] init];
+  u.ident = ident;
+  u.kind = kind;
+  u.kids = [NSMutableArray array];
+  u.place = [NSMutableArray array];
+  UIView *x;
+  switch (kind) {
+    case 'c': case 'r': x = [[UIView alloc] init]; break;
+    case 's': {
+      UIScrollView *s = [[UIScrollView alloc] init];
+      UIView *page = [[UIView alloc] init];
+      page.translatesAutoresizingMaskIntoConstraints = NO;
+      s.keyboardDismissMode = UIScrollViewKeyboardDismissModeInteractive;
+      [s addSubview:page];
+      UILayoutGuide *all = s.contentLayoutGuide;
+      [NSLayoutConstraint activateConstraints:@[
+        [page.topAnchor constraintEqualToAnchor:all.topAnchor],
+        [page.bottomAnchor constraintEqualToAnchor:all.bottomAnchor],
+        [page.leadingAnchor constraintEqualToAnchor:all.leadingAnchor],
+        [page.trailingAnchor constraintEqualToAnchor:all.trailingAnchor],
+        [page.widthAnchor constraintEqualToAnchor:s.frameLayoutGuide.widthAnchor],
+        [s.heightAnchor constraintGreaterThanOrEqualToConstant:60]]];
+      // as tall as what it holds, while there is room
+      u.whole = [s.heightAnchor constraintEqualToAnchor:page.heightAnchor];
+      u.whole.priority = UILayoutPriorityDefaultLow;
+      u.whole.active = YES;
+      u.inner = page;
+      x = s;
+      break;
+    }
+    case 'g': {
+      LimenGroup *g = [[LimenGroup alloc] init];
+      u.inner = g.card;
+      x = g;
+      break;
+    }
+    case 'h': case 'l': case 'n': {
+      UILabel *l = [[UILabel alloc] init];
+      l.numberOfLines = 0;
+      l.font = [UIFont preferredFontForTextStyle:kind == 'n' ? UIFontTextStyleFootnote : UIFontTextStyleBody];
+      if (kind == 'n') l.textColor = UIColor.secondaryLabelColor;
+      if (kind == 'h') l.font = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleTitle2] scaledFontForFont:[UIFont boldSystemFontOfSize:22]];
+      l.adjustsFontForContentSizeCategory = YES;
+      if (kind == 'h') l.accessibilityTraits |= UIAccessibilityTraitHeader;
+      x = l;
+      break;
+    }
+    case 't': {
+      UITextView *t = [[UITextView alloc] init];
+      t.editable = NO;
+      t.font = ui_fixed(13, 0);
+      t.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+      t.textContainerInset = UIEdgeInsetsMake(14, UI_CARD_SIDE - 5, 14, UI_CARD_SIDE - 5);   // the container has 5 of its own
+      t.layer.cornerRadius = UI_ROUND;
+      [t.heightAnchor constraintGreaterThanOrEqualToConstant:120].active = YES;
+      x = t;
+      break;
+    }
+    case 'e': {
+      LimenEditor *t = [[LimenEditor alloc] init];
+      [t start:@""];
+      t.font = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleBody] scaledFontForFont:ui_fixed(15, 0)];
+      t.adjustsFontForContentSizeCategory = YES;
+      t.backgroundColor = UIColor.clearColor;   // it is the page (ui_show)
+      t.textContainerInset = UIEdgeInsetsMake(12, UI_CARD_SIDE - 5, 12, UI_CARD_SIDE - 5);
+      t.alwaysBounceVertical = YES;
+      t.keyboardDismissMode = UIScrollViewKeyboardDismissModeInteractive;
+      // it writes what is typed: no curly quotes in code
+      t.smartQuotesType = UITextSmartQuotesTypeNo;
+      t.smartDashesType = UITextSmartDashesTypeNo;
+      t.delegate = u;
+      [t.heightAnchor constraintGreaterThanOrEqualToConstant:120].active = YES;
+      x = t;
+      break;
+    }
+    case 'a': case 'b': case 'o': {
+      UIButton *b = [UIButton buttonWithConfiguration:kind == 'a' ? UIButtonConfiguration.plainButtonConfiguration : UIButtonConfiguration.grayButtonConfiguration primaryAction:nil];
+      ui_capsule(b);
+      if (kind == 'o') {
+        u.rows = [NSMutableArray array];
+        u.value = -1;
+        UIButtonConfiguration *c = b.configuration;
+        c.indicator = UIButtonConfigurationIndicatorPopup;
+        b.configuration = c;
+        b.showsMenuAsPrimaryAction = YES;
+      } else [b addTarget:u action:@selector(act:) forControlEvents:UIControlEventPrimaryActionTriggered];
+      if (kind == 'a') {
+        b.tintColor = UIColor.secondaryLabelColor;
+        [b.widthAnchor constraintGreaterThanOrEqualToConstant:UI_LINE].active = YES;
+      }
+      [b.heightAnchor constraintGreaterThanOrEqualToConstant:UI_LINE].active = YES;
+      x = b;
+      break;
+    }
+    case 'k': {
+      LimenCheck *k = [[LimenCheck alloc] initFor:u];
+      u.inner = k.on;
+      x = k;
+      break;
+    }
+    case 'f': {
+      LimenField *f = [[LimenField alloc] init];
+      f.bare = NO;
+      [f.heightAnchor constraintGreaterThanOrEqualToConstant:UI_LINE].active = YES;
+      f.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+      f.adjustsFontForContentSizeCategory = YES;
+      f.clearButtonMode = UITextFieldViewModeWhileEditing;
+      f.returnKeyType = UIReturnKeyDone;
+      f.delegate = u;
+      [f addTarget:u action:@selector(typed:) forControlEvents:UIControlEventEditingChanged];
+      [f.widthAnchor constraintGreaterThanOrEqualToConstant:80].active = YES;
+      x = f;
+      break;
+    }
+    case 'i': {
+      LimenPicture *v = [[LimenPicture alloc] init];
+      v.contentMode = UIViewContentModeScaleAspectFit;
+      v.isAccessibilityElement = YES;
+      v.accessibilityTraits = UIAccessibilityTraitImage;
+      x = v;
+      break;
+    }
+    case 'd': {
+      LimenSketch *v = [[LimenSketch alloc] init];
+      v.of = u;
+      v.opaque = NO;
+      v.contentMode = UIViewContentModeRedraw;
+      v.isAccessibilityElement = YES;
+      v.accessibilityTraits = UIAccessibilityTraitImage;
+      [v addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:v action:@selector(tapped:)]];
+      x = v;
+      break;
+    }
+    case 'v': {
+      LimenCanvas *v = [[LimenCanvas alloc] init];
+      v->board.id = ident;
+      v.opaque = NO;
+      v.contentMode = UIViewContentModeRedraw;
+      v.isAccessibilityElement = YES;
+      [v.heightAnchor constraintGreaterThanOrEqualToConstant:80].active = YES;
+      x = v;
+      break;
+    }
+    case 'p': x = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault]; break;
+    default: {   // 'w'
+      UITableView *t = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
+      [t registerClass:UITableViewCell.class forCellReuseIdentifier:@"row"];
+      t.separatorInset = UIEdgeInsetsMake(0, UI_CARD_SIDE, 0, UI_CARD_SIDE);
+      u.rows = [NSMutableArray array];
+      t.dataSource = u;
+      t.delegate = u;
+      t.layer.cornerRadius = UI_ROUND;
+      t.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+      [t.heightAnchor constraintGreaterThanOrEqualToConstant:160].active = YES;   // three lines, which are taller than UI_LINE in larger text
+      x = t;
+    }
+  }
+  x.translatesAutoresizingMaskIntoConstraints = NO;
+  u.outer = x;
+  if (!u.inner) u.inner = x;
+  // only a widget that says so takes the space left
+  if (strchr("abkoidlhnfp", kind)) [x setContentHuggingPriority:UILayoutPriorityRequired - 1 forAxis:UILayoutConstraintAxisVertical];
+  if (strchr("lhnk", kind)) [x setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+  // a picture gives way to the page's width, before a label does; in height
+  // the page scrolls first (ui_show)
+  if (strchr("id", kind)) {
+    [x setContentCompressionResistancePriority:UILayoutPriorityDefaultLow - 10 forAxis:UILayoutConstraintAxisHorizontal];
+    [x setContentCompressionResistancePriority:UILayoutPriorityDefaultLow + 20 forAxis:UILayoutConstraintAxisVertical];
+  }
+  ui_all[@(ident)] = u;
+}
+static LimenUi *ui_get(NSString *ident) { return ui_all[@(ident.intValue)]; }
+
+// How a picture's height goes with its width: as in the picture, though one
+// that grows is only as tall as that at most, or, growing downwards, as tall
+// as its place, and the picture is in the middle.
+static void ui_shape(LimenUi *u) {
+  UIView *v = u.inner;
+  CGSize z = CGSizeZero;
+  if (u.kind == 'd') {
+    LimenSketch *k = (LimenSketch *)v;
+    k.grows = u.grow;
+    if (k.sketch) z = CGSizeMake(k.sketch->width, k.sketch->height);
+    [k setNeedsDisplay];
+  } else if (((UIImageView *)v).image) z = ((UIImageView *)v).image.size;
+  BOOL down = u.grow && u.box && u.box.kind != 'r';
+  u.whole.active = NO;
+  u.whole = nil;
+  [v setContentHuggingPriority:down ? 1 : UILayoutPriorityRequired - 1 forAxis:UILayoutConstraintAxisVertical];
+  if (down || z.width <= 0) return;
+  u.whole = u.grow ? [v.heightAnchor constraintLessThanOrEqualToAnchor:v.widthAnchor multiplier:z.height / z.width]
+                   : [v.heightAnchor constraintEqualToAnchor:v.widthAnchor multiplier:z.height / z.width];
+  u.whole.priority = UILayoutPriorityRequired - 1;
+  u.whole.active = YES;
+}
+// Whether it fills the window to its edges: there is an editor in it, beside or
+// above other things, or a canvas above them.
+static BOOL ui_writes(LimenUi *u) {
+  if (u.kind == 'e' || (u.kind == 'c' && u.kids.firstObject.kind == 'v')) return YES;
+  if (u.kind == 'c' || u.kind == 'r') for (LimenUi *k in u.kids) if (ui_writes(k)) return YES;
+  return NO;
+}
+// Where a container's children stand, said again after each change of them:
+// one after the other, by limen_ui_look.h, and those that grow share alike
+// what the rest leave.
+static void ui_arrange(LimenUi *box) {
+  [NSLayoutConstraint deactivateConstraints:box.place];
+  [box.place removeAllObjects];
+  UIView *in = box.inner, *last = nil;
+  NSMutableArray<NSLayoutConstraint *> *cs = box.place;
+  if (box.kind == 's') {
+    for (LimenUi *k in box.kids) [cs addObjectsFromArray:@[
+      [k.outer.topAnchor constraintEqualToAnchor:in.topAnchor],
+      [k.outer.bottomAnchor constraintEqualToAnchor:in.bottomAnchor],
+      [k.outer.leadingAnchor constraintEqualToAnchor:in.leadingAnchor],
+      [k.outer.trailingAnchor constraintEqualToAnchor:in.trailingAnchor]]];
+    [NSLayoutConstraint activateConstraints:cs];
+    return;
+  }
+  BOOL row = box.kind == 'r', card = box.kind == 'g', wide = box.kind == 'c' && ui_writes(box);
+  CGFloat gap = row ? UI_NEAR : card ? UI_CARD_LINE * 2 : UI_GAP, foot = card ? UI_CARD_LINE : 0;
+  if (card) [in setNeedsLayout];
+  LimenUi *grown = nil;
+  for (LimenUi *k in box.kids) {
+    UIView *v = k.outer;
+    BOOL picture = k.kind == 'i' || k.kind == 'd', small = strchr("abo", k.kind) || picture, line = small || strchr("lhnfpk", k.kind);
+    // one that grows does not hold on to its own size
+    BOOL fills = k.grow && (row || picture);
+    if (small || k.grow) [v setContentHuggingPriority:fills ? 1 : UILayoutPriorityRequired - 1 forAxis:UILayoutConstraintAxisHorizontal];
+    if (picture) ui_shape(k);
+    // nor does a Scroll that grows downwards ask for the height of what it holds
+    if (k.kind == 's') k.whole.active = row || !k.grow;
+    if (row) {
+      [cs addObject:last ? [v.leadingAnchor constraintEqualToAnchor:last.trailingAnchor constant:gap] : [v.leadingAnchor constraintEqualToAnchor:in.leadingAnchor]];
+      if (line) {
+        [cs addObject:[v.centerYAnchor constraintEqualToAnchor:in.centerYAnchor]];
+        [cs addObject:[v.topAnchor constraintGreaterThanOrEqualToAnchor:in.topAnchor]];
+      } else {
+        [cs addObject:[v.topAnchor constraintEqualToAnchor:in.topAnchor]];
+        [cs addObject:[v.bottomAnchor constraintEqualToAnchor:in.bottomAnchor]];
+      }
+      if (k.grow && grown) [cs addObject:[v.widthAnchor constraintEqualToAnchor:grown.outer.widthAnchor]];
+    } else {
+      // what is over or under one that goes to the edges keeps off them
+      BOOL off = wide && k.kind != 'v' && !ui_writes(k);
+      CGFloat side = card ? UI_CARD_SIDE : off ? UI_CARD_SIDE : 0;
+      if (!card) foot = off ? 10 : 0;
+      [cs addObject:last ? [v.topAnchor constraintEqualToAnchor:last.bottomAnchor constant:gap] : [v.topAnchor constraintEqualToAnchor:in.topAnchor constant:foot]];
+      [cs addObject:[v.leadingAnchor constraintEqualToAnchor:in.leadingAnchor constant:side]];
+      [cs addObject:small && !fills ? [v.trailingAnchor constraintLessThanOrEqualToAnchor:in.trailingAnchor constant:-side] : [v.trailingAnchor constraintEqualToAnchor:in.trailingAnchor constant:-side]];
+      if (card && strchr("lnr", k.kind)) [cs addObject:[v.heightAnchor constraintGreaterThanOrEqualToConstant:UI_LINE]];
+      if (k.grow && grown) [cs addObject:[v.heightAnchor constraintEqualToAnchor:grown.outer.heightAnchor]];
+    }
+    // the rest keep to what they need, though not at the price of the page
+    if (!k.grow) {
+      NSLayoutConstraint *least = row ? [v.widthAnchor constraintEqualToConstant:0] : [v.heightAnchor constraintEqualToConstant:0];
+      least.priority = 20;
+      [cs addObject:least];
+    }
+    if (k.grow && !grown) grown = k;
+    last = v;
+  }
+  if (last) {
+    NSLayoutConstraint *end = row ? [last.trailingAnchor constraintEqualToAnchor:in.trailingAnchor] : [last.bottomAnchor constraintEqualToAnchor:in.bottomAnchor constant:-foot];
+    // with nothing to take it, the space left is after the last
+    if (!grown) {
+      [cs addObject:row ? [last.trailingAnchor constraintLessThanOrEqualToAnchor:in.trailingAnchor] : [last.bottomAnchor constraintLessThanOrEqualToAnchor:in.bottomAnchor constant:-foot]];
+      end.priority = 10;   // below `least`: a Row before it does not take that space
+    }
+    [cs addObject:end];
+  }
+  [NSLayoutConstraint activateConstraints:cs];
+}
+static void ui_forget(LimenUi *u) {
+  for (LimenUi *k in u.kids) ui_forget(k);
+  [ui_all removeObjectForKey:@(u.ident)];
+}
+static void ui_draw(LimenUi *u, const char *data, size_t len) {
+  LimenSketch *v = (LimenSketch *)u.inner;
+  double w = v.sketch ? v.sketch->width : 0, h = v.sketch ? v.sketch->height : 0;
+  ui_sketch_free(v.sketch);
+  v.sketch = ui_sketch(data, len);
+  [v setNeedsDisplay];
+  if (v.sketch->width == w && v.sketch->height == h) return;
+  [v invalidateIntrinsicContentSize];
+  if (u.box) ui_arrange(u.box); else ui_shape(u);
+}
+// A file's bytes, or the words for it when they are not a picture.
+static void ui_picture(LimenUi *u, const char *data, size_t len) {
+  LimenPicture *v = (LimenPicture *)u.inner;
+  v.image = len ? [UIImage imageWithData:[NSData dataWithBytes:data length:len]] : nil;   // a pixel is a point
+  ui_shape(u);
+  [v.words removeFromSuperview];
+  v.words = nil;
+  if (v.image) return;
+  UILabel *l = v.words = [[UILabel alloc] init];
+  l.numberOfLines = 0;
+  l.text = v.accessibilityLabel;
+  l.translatesAutoresizingMaskIntoConstraints = NO;
+  [v addSubview:l];
+  [NSLayoutConstraint activateConstraints:@[
+    [l.topAnchor constraintEqualToAnchor:v.topAnchor],
+    [l.bottomAnchor constraintEqualToAnchor:v.bottomAnchor],
+    [l.leadingAnchor constraintEqualToAnchor:v.leadingAnchor],
+    [l.trailingAnchor constraintEqualToAnchor:v.trailingAnchor]]];
+}
+static void ui_text(LimenUi *u, NSString *s, BOOL more) {
+  switch (u.kind) {
+    case 'b': {
+      UIButtonConfiguration *c = ((UIButton *)u.inner).configuration;
+      c.title = s;
+      ((UIButton *)u.inner).configuration = c;
+      break;
+    }
+    case 'k': ((LimenCheck *)u.outer).words.text = u.inner.accessibilityLabel = s; break;
+    case 'f': {
+      UITextField *f = (UITextField *)u.inner;
+      if ([f.text isEqual:s]) break;
+      // the cursor stays where it is
+      NSInteger at = [f offsetFromPosition:f.beginningOfDocument toPosition:f.selectedTextRange.end ?: f.beginningOfDocument];
+      f.text = s;
+      UITextPosition *p = [f positionFromPosition:f.beginningOfDocument offset:MIN(at, (NSInteger)s.length)];
+      if (f.editing && p) f.selectedTextRange = [f textRangeFromPosition:p toPosition:p];
+      break;
+    }
+    case 't': {
+      // it stays at its end as it grows, unless the user has scrolled up
+      UITextView *t = (UITextView *)u.inner;
+      BOOL end = t.contentOffset.y + t.bounds.size.height >= t.contentSize.height - 24;
+      if (more) [t.textStorage appendAttributedString:[[NSAttributedString alloc] initWithString:s attributes:@{ NSFontAttributeName: t.font, NSForegroundColorAttributeName: UIColor.labelColor }]];
+      else {
+        t.text = s;
+        t.textColor = UIColor.labelColor;
+      }
+      if (end) [t scrollRangeToVisible:NSMakeRange(t.textStorage.length, 0)];
+      break;
+    }
+    case 'g': [(LimenGroup *)u.outer named:s]; break;
+    case 'h': case 'l': case 'n': ((UILabel *)u.inner).text = s; break;
+    case 'i': ((LimenPicture *)u.inner).words.text = s;   // fallthrough
+    case 'a': case 'd': case 'e': case 'v': u.inner.accessibilityLabel = s; break;
+  }
+}
+static void ui_value(LimenUi *u, NSInteger v) {
+  switch (u.kind) {
+    case 'b': {   // the one Return presses stands out
+      UIButton *b = (UIButton *)u.inner;
+      UIButtonConfiguration *c = v ? UIButtonConfiguration.filledButtonConfiguration : UIButtonConfiguration.grayButtonConfiguration;
+      c.title = b.configuration.title;
+      b.configuration = c;
+      ui_capsule(b);
+      break;
+    }
+    case 'd': ((LimenSketch *)u.inner).hears = v != 0; break;
+    case 'k': [(UISwitch *)u.inner setOn:v != 0 animated:u.inner.window != nil]; break;
+    case 'o': u.value = v; ui_choices(u); break;
+    case 'p': ((UIProgressView *)u.inner).progress = (float)v / 1000; break;
+    case 'w': {
+      UITableView *t = (UITableView *)u.inner;
+      NSIndexPath *was = t.indexPathForSelectedRow;
+      if (v < 0 || v >= (NSInteger)u.rows.count) { if (was) [t deselectRowAtIndexPath:was animated:NO]; }
+      else if (!was || was.row != v) [t selectRowAtIndexPath:[NSIndexPath indexPathForRow:v inSection:0] animated:NO scrollPosition:UITableViewScrollPositionNone];
+      break;
+    }
+  }
+}
+static void ui_rows(LimenUi *u, NSUInteger at, NSUInteger gone, NSArray<NSString *> *new) {
+  [u.rows replaceObjectsInRange:NSMakeRange(at, gone) withObjectsFromArray:new];
+  if (u.kind == 'o') { ui_choices(u); return; }
+  UITableView *t = (UITableView *)u.inner;
+  if (!t.window) { [t reloadData]; return; }
+  NSMutableArray<NSIndexPath *> *out = [NSMutableArray array], *in = [NSMutableArray array];
+  for (NSUInteger i = 0; i < gone; i++) [out addObject:[NSIndexPath indexPathForRow:(NSInteger)(at + i) inSection:0]];
+  for (NSUInteger i = 0; i < new.count; i++) [in addObject:[NSIndexPath indexPathForRow:(NSInteger)(at + i) inSection:0]];
+  [UIView performWithoutAnimation:^{
+    [t performBatchUpdates:^{
+      [t deleteRowsAtIndexPaths:out withRowAnimation:UITableViewRowAnimationNone];
+      [t insertRowsAtIndexPaths:in withRowAnimation:UITableViewRowAnimationNone];
+    } completion:nil];
+  }];
+}
+// what a container is not for use, nothing in it is; and what it is in, which
+// this is asked again for, decides a field's ground
+static void ui_usable(LimenUi *u) {
+  BOOL yes = YES;
+  BOOL card = NO;
+  for (LimenUi *b = u; b; b = b.box) {
+    yes = yes && !b.off;
+    card = card || b.kind == 'g';
+  }
+  if (u.kind == 'f' && ((LimenField *)u.inner).bare != card) ((LimenField *)u.inner).bare = card;
+  if ([u.inner isKindOfClass:UIControl.class]) ((UIControl *)u.inner).enabled = yes;
+  if (u.kind == 'k') ((LimenCheck *)u.outer).words.enabled = yes;
+  if (u.kind == 'w') ((UITableView *)u.inner).allowsSelection = yes;
+  if (u.kind == 'd') ((LimenSketch *)u.inner).off = !yes;
+  if (u.kind == 'v') ((LimenCanvas *)u.inner).off = !yes;
+  if (u.kind == 'e') ((UITextView *)u.inner).editable = yes;
+  if (strchr("devw", u.kind)) u.inner.alpha = yes ? 1 : 0.5;
+  for (LimenUi *k in u.kids) ui_usable(k);
+}
+
+// ---------- menus and the toolbar ----------
+
+// The lines from *i on, to the end of the menu they are in. A line between
+// others starts a group, which iOS sets apart as a menu shown in place.
+static NSArray<UIMenuElement *> *ui_menu(NSArray<NSString *> *f, NSUInteger *i, int win) {
+  NSMutableArray<UIMenuElement *> *all = [NSMutableArray array], *group = [NSMutableArray array];
+  for (; *i * 4 + 3 < f.count; (*i)++) {
+    NSString *kind = f[*i * 4], *text = f[*i * 4 + 1], *state = f[*i * 4 + 3];
+    if ([kind isEqual:@">"]) break;
+    if ([kind isEqual:@"-"]) {
+      if (group.count) [all addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:group]];
+      group = [NSMutableArray array];
+      continue;
+    }
+    if ([kind isEqual:@"<"]) {
+      (*i)++;
+      [group addObject:[UIMenu menuWithTitle:text children:ui_menu(f, i, win)]];
+      continue;
+    }
+    NSUInteger nth = *i;
+    UIAction *a = [UIAction actionWithTitle:text image:nil identifier:nil handler:^(UIAction *x) { ui_event(-4, win, (int64_t)nth, text.UTF8String); }];
+    if (![state containsString:@"u"]) a.attributes = UIMenuElementAttributesDisabled;
+    if ([state containsString:@"t"]) a.state = UIMenuElementStateOn;
+    [group addObject:a];
+  }
+  if (!all.count) return group;
+  if (group.count) [all addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:group]];
+  return all;
+}
+// The bar at the top of the screen that has the page.
+static void ui_top(LimenWin *w) {
+  if (!w.screens.count) return;
+  UINavigationController *n = w.screens[w.at >= 0 && w.at < (NSInteger)w.screens.count ? (NSUInteger)w.at : 0];
+  UINavigationItem *top = n.viewControllers.firstObject.navigationItem;
+  NSMutableArray<UIBarButtonItem *> *all = [NSMutableArray array];
+  int win = w.ident;
+  for (NSUInteger i = 0; i * 4 + 3 < w.tools.count; i++) {
+    if ([w.tools[i * 4] isEqual:@"-"]) { [all addObject:[UIBarButtonItem fixedSpaceItemOfWidth:0]]; continue; }
+    NSString *text = w.tools[i * 4 + 2];
+    UIBarButtonItem *b = [[UIBarButtonItem alloc] initWithPrimaryAction:[UIAction actionWithTitle:text image:ui_icon(w.tools[i * 4 + 1]) identifier:nil handler:^(UIAction *x) { ui_event(-5, win, (int64_t)i, text.UTF8String); }]];
+    b.accessibilityLabel = text;
+    b.selected = [w.tools[i * 4 + 3] containsString:@"t"];   // the one of a group that is on
+    b.enabled = [w.tools[i * 4 + 3] containsString:@"u"];
+    b.tag = (NSInteger)i + 1;
+    [all addObject:b];
+  }
+  if (w.menus.count) {
+    NSUInteger i = 0;
+    UIBarButtonItem *b = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"ellipsis"] menu:[UIMenu menuWithChildren:ui_menu(w.menus, &i, win)]];
+    b.accessibilityLabel = @"More";
+    if (all.count) [all addObject:[UIBarButtonItem fixedSpaceItemOfWidth:0]];
+    [all addObject:b];
+  }
+  // they are said from the right
+  top.rightBarButtonItems = all.reverseObjectEnumerator.allObjects;
+}
+
+// The search field moves with the page.
+static void ui_search(LimenWin *w) {
+  NSArray<NSString *> *f = w.searched;
+  UINavigationItem *top = f.count > 1 && w.screens.count ? w.screens[w.at >= 0 && w.at < (NSInteger)w.screens.count ? (NSUInteger)w.at : 0].viewControllers.firstObject.navigationItem : nil;
+  if (!w.search && top) {
+    w.search = [[UISearchController alloc] initWithSearchResultsController:nil];
+    w.search.obscuresBackgroundDuringPresentation = NO;
+    w.search.searchResultsUpdater = w;
+  }
+  for (UINavigationController *n in w.screens) {
+    UINavigationItem *i = n.viewControllers.firstObject.navigationItem;
+    if (i != top && i.searchController) i.searchController = nil;
+  }
+  if (!top) return;
+  if (top.searchController != w.search) top.searchController = w.search;
+  top.hidesSearchBarWhenScrolling = NO;
+  UISearchBar *b = w.search.searchBar;
+  if (![b.text isEqual:f[0]]) b.text = f[0];
+  b.placeholder = f[1];
+}
+
+// ---------- screens ----------
+
+@implementation LimenScreen
+- (void)viewDidLoad {
+  [super viewDidLoad];
+  self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
+}
+// the menus' keys, for a keyboard that is there
+- (NSArray<UIKeyCommand *> *)keyCommands {
+  NSMutableArray *all = [NSMutableArray array];
+  NSArray<NSString *> *f = ui_wins[@(self.win)].menus;
+  for (NSUInteger i = 0; i * 4 + 3 < f.count; i++) {
+    NSString *keys = f[i * 4 + 2].lowercaseString;
+    UIKeyModifierFlags with = UIKeyModifierCommand;
+    for (;;) {
+      if ([keys hasPrefix:@"shift+"] && keys.length > 6) { with |= UIKeyModifierShift; keys = [keys substringFromIndex:6]; }
+      else if ([keys hasPrefix:@"alt+"] && keys.length > 4) { with |= UIKeyModifierAlternate; keys = [keys substringFromIndex:4]; }
+      else break;
+    }
+    if (!keys.length || ![f[i * 4 + 3] containsString:@"u"]) continue;
+    [all addObject:[UIKeyCommand commandWithTitle:f[i * 4 + 1] image:nil action:@selector(key:) input:keys modifierFlags:with propertyList:@[@(i), f[i * 4 + 1]]]];
+  }
+  return all;
+}
+- (void)key:(UIKeyCommand *)k { ui_event(-4, self.win, [k.propertyList[0] longLongValue], [k.propertyList[1] UTF8String]); }
+- (void)close { ui_event(0, 0, self.win, ""); }
+@end
+
+static UINavigationController *ui_screen(LimenWin *w, NSString *title) {
+  LimenScreen *s = [[LimenScreen alloc] init];
+  s.win = w.ident;
+  s.navigationItem.title = title;
+  if (w.ident) s.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemClose target:s action:@selector(close)];
+  return [[UINavigationController alloc] initWithRootViewController:s];
+}
+// The page is in the screen it is at, clear of the bars and of the keyboard.
+static void ui_move(LimenWin *w) {
+  NSUInteger at = w.at >= 0 && w.at < (NSInteger)w.screens.count ? (NSUInteger)w.at : 0;
+  UIView *in = w.screens[at].viewControllers.firstObject.view, *page = w.page;
+  in.backgroundColor = w.ground ?: UIColor.systemGroupedBackgroundColor;
+  if (page.superview != in) {
+    [page removeFromSuperview];
+    page.translatesAutoresizingMaskIntoConstraints = NO;
+    [in addSubview:page];
+    [NSLayoutConstraint activateConstraints:@[
+      [page.topAnchor constraintEqualToAnchor:in.safeAreaLayoutGuide.topAnchor],
+      [page.leadingAnchor constraintEqualToAnchor:in.safeAreaLayoutGuide.leadingAnchor],
+      [page.trailingAnchor constraintEqualToAnchor:in.safeAreaLayoutGuide.trailingAnchor],
+      [page.bottomAnchor constraintEqualToAnchor:in.keyboardLayoutGuide.topAnchor]]];
+  }
+  if ([w.root isKindOfClass:UITabBarController.class]) {
+    UITabBarController *t = (UITabBarController *)w.root;
+    if (t.selectedIndex != at) t.selectedIndex = at;
+  }
+  ui_top(w);
+  ui_search(w);
+}
+static void ui_sheets(void);
+// The first window is what iOS's own shows; that waits for a scene.
+static void ui_attach(void) {
+  LimenWin *w = ui_wins[@0];
+  if (!w || !ui_scene) return;
+  if (!ui_glass) ui_glass = [[UIWindow alloc] initWithWindowScene:ui_scene];
+  if (ui_glass.rootViewController != w.root) ui_glass.rootViewController = w.root;
+  [ui_glass makeKeyAndVisible];
+  ui_sheets();
+}
+static void ui_root(LimenWin *w) {
+  NSUInteger n = w.places.count / 3;
+  NSMutableArray *all = [NSMutableArray array];
+  for (NSUInteger i = 0; i < MAX(n, 1); i++) [all addObject:ui_screen(w, n ? ui_flat(w.places[i * 3 + 1]) : w.title)];
+  w.screens = all;
+  if (n) {
+    UITabBarController *t = [[UITabBarController alloc] init];
+    t.delegate = w;
+    t.viewControllers = all;
+    if (@available(iOS 18.0, *)) t.mode = UITabBarControllerModeTabSidebar;
+    w.root = t;
+  } else w.root = all[0];
+  w.root.modalPresentationStyle = UIModalPresentationPageSheet;
+  w.root.presentationController.delegate = w.ident ? w : nil;
+  if (w.ident) ui_sheets(); else ui_attach();
+}
+// A place's name, icon and count, which come again when any changes; the
+// screens are made again only when there are more of them, or fewer.
+static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
+  BOOL same = w.places.count == f.count;
+  w.places = f;
+  w.at = at;
+  if (!same) ui_root(w);
+  for (NSUInteger i = 0; i * 3 < f.count; i++) {
+    UINavigationController *n = w.screens[i];
+    UITabBarItem *b = n.tabBarItem;
+    NSString *title = ui_flat(f[i * 3 + 1]), *note = f[i * 3 + 2];
+    if (![b.title isEqual:title]) b.title = title;
+    b.image = ui_icon(f[i * 3]);
+    n.viewControllers.firstObject.navigationItem.title = title;
+    // a count is no alarm, so it is not red
+    b.badgeColor = UIColor.systemGrayColor;
+    b.badgeValue = f[i * 3].length && note.length ? note : nil;
+  }
+  ui_move(w);
+}
+
+@implementation LimenWin
+// iOS says this too when nothing was typed
+- (void)updateSearchResultsForSearchController:(UISearchController *)c {
+  NSString *s = c.searchBar.text ?: @"";
+  if (ui_applying || self.searched.count < 2 || [s isEqual:self.searched[0]]) return;
+  self.searched = @[s, self.searched[1]];
+  ui_event(-8, self.ident, 0, s.UTF8String);
+}
+// The program says where it goes: this only asks.
+- (BOOL)tabBarController:(UITabBarController *)t shouldSelectViewController:(UIViewController *)v {
+  NSUInteger i = [self.screens indexOfObjectIdenticalTo:(UINavigationController *)v];
+  if (i != NSNotFound && !ui_applying && (NSInteger)i != self.at) ui_event(-6, self.ident, (int64_t)i, self.places[i * 3 + 1].UTF8String);
+  return NO;
+}
+// a sheet that is pulled down stays until the program has let it go
+- (BOOL)presentationControllerShouldDismiss:(UIPresentationController *)p { return NO; }
+- (void)presentationControllerDidAttemptToDismiss:(UIPresentationController *)p { ui_event(0, 0, self.ident, ""); }
+@end
+
+// Show the windows beside the first as sheets, each over the one before. One
+// comes or goes at a time, and iOS says when it has.
+static void ui_sheets(void) {
+  static BOOL busy;
+  if (busy || !ui_glass.rootViewController) return;
+  UIViewController *over = ui_glass.rootViewController;
+  for (NSNumber *i in [ui_wins.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+    if (!i.intValue) continue;
+    UIViewController *want = ui_wins[i].root;
+    if (over.presentedViewController == want) { over = want; continue; }
+    if (over.presentedViewController) break;   // one that is gone: first that
+    busy = YES;
+    [over presentViewController:want animated:YES completion:^{ busy = NO; ui_sheets(); }];
+    return;
+  }
+  if (!over.presentedViewController || [over.presentedViewController isKindOfClass:UIDocumentPickerViewController.class]) return;
+  busy = YES;
+  [over dismissViewControllerAnimated:YES completion:^{ busy = NO; ui_sheets(); }];
+}
+static void ui_win_new(int ident, NSString *title) {
+  LimenWin *w = [[LimenWin alloc] init];
+  w.ident = ident;
+  w.title = title;
+  w.page = [[UIView alloc] init];
+  ui_wins[@(ident)] = w;
+  ui_root(w);
+  ui_move(w);
+}
+static void ui_empty(LimenWin *w) {
+  for (LimenUi *u in ui_all.allValues) if (!u.box && [u.outer isDescendantOfView:w.page]) ui_forget(u);
+  for (UIView *k in [w.page.subviews copy]) [k removeFromSuperview];
+}
+static void ui_win_end(LimenWin *w) {
+  ui_empty(w);
+  [ui_wins removeObjectForKey:@(w.ident)];
+  ui_sheets();
+}
+static void ui_show(LimenWin *w, LimenUi *u) {
+  if (!u) return;
+  ui_empty(w);
+  UIView *page = w.page, *v = u.outer;
+  BOOL whole = u.kind == 'v' || ui_writes(u);
+  // the grounds of lists and groups stand out from the grouped one
+  w.ground = whole ? UIColor.systemBackgroundColor : UIColor.systemGroupedBackgroundColor;
+  for (UINavigationController *n in w.screens) n.viewControllers.firstObject.view.backgroundColor = w.ground;
+  if (whole) {   // a canvas goes to the edges, and an editor
+    [page addSubview:v];
+    [NSLayoutConstraint activateConstraints:@[
+      [v.topAnchor constraintEqualToAnchor:page.topAnchor],
+      [v.leadingAnchor constraintEqualToAnchor:page.leadingAnchor],
+      [v.trailingAnchor constraintEqualToAnchor:page.trailingAnchor],
+      [v.bottomAnchor constraintEqualToAnchor:page.bottomAnchor]]];
+    return;
+  }
+  // a screen cannot be made larger as a window can: what needs more height
+  // than there is, as with the keyboard out, scrolls
+  UIScrollView *s = [[UIScrollView alloc] init];
+  s.translatesAutoresizingMaskIntoConstraints = NO;
+  s.keyboardDismissMode = UIScrollViewKeyboardDismissModeInteractive;
+  [page addSubview:s];
+  [s addSubview:v];
+  UILayoutGuide *all = s.contentLayoutGuide, *seen = s.frameLayoutGuide;
+  // what scrolls by itself gives way before this does
+  NSLayoutConstraint *fits = [all.heightAnchor constraintEqualToAnchor:seen.heightAnchor];
+  fits.priority = UILayoutPriorityDefaultLow + 10;
+  [NSLayoutConstraint activateConstraints:@[
+    [s.topAnchor constraintEqualToAnchor:page.topAnchor],
+    [s.leadingAnchor constraintEqualToAnchor:page.leadingAnchor],
+    [s.trailingAnchor constraintEqualToAnchor:page.trailingAnchor],
+    [s.bottomAnchor constraintEqualToAnchor:page.bottomAnchor],
+    [v.topAnchor constraintEqualToAnchor:all.topAnchor constant:UI_ROOM],
+    [v.leadingAnchor constraintEqualToAnchor:all.leadingAnchor constant:UI_ROOM],
+    [v.trailingAnchor constraintEqualToAnchor:all.trailingAnchor constant:-UI_ROOM],
+    [v.bottomAnchor constraintEqualToAnchor:all.bottomAnchor constant:-UI_ROOM],
+    [all.widthAnchor constraintEqualToAnchor:seen.widthAnchor],
+    [all.heightAnchor constraintGreaterThanOrEqualToAnchor:seen.heightAnchor], fits]];
+}
+
+// The name of a place: iOS has no field in its tabs, so it asks over them.
+static void ui_name(LimenWin *w, NSArray<NSString *> *f) {
+  static __weak UIAlertController *up;
+  if (up) [up dismissViewControllerAnimated:NO completion:nil];
+  up = nil;
+  if (f.count < 2) return;
+  int win = w.ident;
+  UIAlertController *a = [UIAlertController alertControllerWithTitle:f[1] message:nil preferredStyle:UIAlertControllerStyleAlert];
+  [a addTextFieldWithConfigurationHandler:^(UITextField *t) { t.text = f[1]; t.clearButtonMode = UITextFieldViewModeAlways; }];
+  __weak UIAlertController *it = a;
+  [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) { ui_event(-9, win, 0, ""); }]];
+  UIAlertAction *ok = [UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { ui_event(-9, win, 1, it.textFields[0].text.UTF8String ?: ""); }];
+  [a addAction:ok];
+  a.preferredAction = ok;
+  UIViewController *over = w.root;
+  while (over.presentedViewController) over = over.presentedViewController;
+  up = a;
+  [over presentViewController:a animated:YES completion:nil];
+}
+
+// ---------- operations ----------
+
+// raw is the third field, as it came
+static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
+  unichar op = [f[0] characterAtIndex:0];
+  if (op == 'N') { ui_new(f[1].intValue, (char)[f[2] characterAtIndex:0]); return; }
+  if (op == 'W' || op == 'X' || op == 'M' || op == 'C' || op == 'B' || op == 'S' || op == 'Q' || op == 'L' || op == 'Z') {   // a window's
+    LimenWin *w = ui_wins[@(f[1].intValue)];
+    NSArray<NSString *> *rest = [f subarrayWithRange:NSMakeRange(2, f.count - 2)];
+    if (op == 'W') {
+      if (!w) { ui_win_new(f[1].intValue, f[2]); return; }
+      w.title = f[2];
+      if (!w.places.count) w.screens[0].viewControllers.firstObject.navigationItem.title = f[2];
+    } else if (!w) return;
+    else if (op == 'X') ui_win_end(w);
+    else if (op == 'C') ui_show(w, ui_get(f[2]));
+    else if (op == 'B') { w.tools = rest; ui_top(w); }
+    else if (op == 'M') { w.menus = rest; ui_top(w); }
+    else if (op == 'Z') w.marks = rest;
+    else if (op == 'L') ui_name(w, rest);
+    else if (op == 'Q') { w.searched = rest; ui_search(w); }
+    else if (op == 'S') ui_side(w, rest.count ? rest[0].integerValue : -1, rest.count > 1 ? [rest subarrayWithRange:NSMakeRange(1, rest.count - 1)] : @[]);
+    return;
+  }
+  LimenUi *u = ui_get(f[1]);
+  if (!u) return;
+  switch (op) {
+    case 'T': if (u.kind != 'f' || f[2].longLongValue >= u.seq) ui_text(u, f[3], NO); break;
+    case 'V': if (f[2].longLongValue >= u.seq) ui_value(u, f[3].integerValue); break;
+    case 'A': ui_text(u, f[2], YES); break;
+    case 'P':
+      if (u.kind == 'v') {
+        LimenCanvas *c = (LimenCanvas *)u.inner;
+        ui_sketch_free(c.sketch);
+        c.sketch = ui_sketch(raw, len);
+        [c setNeedsDisplay];
+      } else if (u.kind == 'd') ui_draw(u, raw, len);
+      else ui_picture(u, raw, len);
+      break;
+    case 'H':
+      if (u.kind == 'e') { u.fresh = YES; u.typed = 0; u.texts++; break; }
+      if (u.kind == 'a') {
+        UIButtonConfiguration *c = ((UIButton *)u.inner).configuration;
+        c.image = ui_icon(f[2]);
+        ((UIButton *)u.inner).configuration = c;
+      } else ((UITextField *)u.inner).placeholder = f[2];
+      break;
+    case 'R': ui_rows(u, (NSUInteger)f[2].integerValue, (NSUInteger)f[3].integerValue, [f subarrayWithRange:NSMakeRange(4, f.count - 4)]); break;
+    case 'J': ui_tint(u, f[3].UTF8String, f[2].longLongValue < u.typed); break;
+    case 'K': if (u.kind == 'e') ui_write(u, [f subarrayWithRange:NSMakeRange(3, f.count - 3)], f[2].longLongValue < u.seq); break;
+    case 'Y': ui_board_heard(&((LimenCanvas *)u.inner)->board, f[2].longLongValue); break;
+    case 'E': u.off = !f[2].boolValue; ui_usable(u); break;
+    case 'G': u.grow = f[2].boolValue; if (u.box) ui_arrange(u.box); break;
+    case 'I': {
+      LimenUi *k = ui_get(f[2]);
+      if (!k) break;
+      [u.kids insertObject:k atIndex:MIN((NSUInteger)f[3].integerValue, u.kids.count)];
+      k.box = u;
+      [u.inner addSubview:k.outer];
+      ui_arrange(u);
+      ui_usable(k);
+      break;
+    }
+    case 'D': {
+      LimenUi *k = ui_get(f[2]);
+      if (!k) break;
+      ui_forget(k);
+      [u.kids removeObjectIdenticalTo:k];
+      [k.outer removeFromSuperview];
+      ui_arrange(u);
+      break;
+    }
+  }
+}
+// The next batch may come. No more than 120 a second are asked for, so a
+// program that changes all the time leaves the screen time to draw.
+static void ui_ack(void) {
+  uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), next = ui_acked + NSEC_PER_SEC / 120, nth = ui_nth;
+  dispatch_block_t ack = ^{
+    if (!ui_live || ui_nth != nth) return;
+    ui_acked = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    ui_event(-1, 0, 0, "");
+  };
+  if (now >= next) ack();
+  else dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(next - now)), dispatch_get_main_queue(), ack);
+}
+static void ui_batch(char *ops, size_t len) {
+  if (ui_live) {
+    ui_applying = YES;
+    char *p = ops, *end = ops + len;
+    while (p < end) {
+      long n = strtol(p, &p, 10);
+      p++;
+      NSMutableArray<NSString *> *f = [NSMutableArray array];
+      const char *raw = NULL;
+      size_t raw_len = 0;
+      for (long i = 0; i < n; i++) {
+        size_t k = strtoul(p, &p, 10);
+        p++;
+        if (i == 2) { raw = p; raw_len = k; }
+        [f addObject:i == 2 && [f[0] isEqualToString:@"P"] ? @"" : ui_string(p, k)];
+        p += k;
+      }
+      ui_do(f, raw, raw_len);
+    }
+    ui_applying = NO;
+    ui_ack();
+  }
+  free(ops);
+}
+static void ui_begin(NSString *title, UiEvent event) {
+  ui_event = event;
+  ui_nth++;
+  ui_live = YES;
+  ui_win_new(0, title);
+}
+static void ui_end(void) {
+  ui_applying = YES;   // a widget that goes says nothing
+  ui_live = NO;
+  for (LimenWin *w in ui_wins.allValues) ui_empty(w);
+  [ui_wins removeAllObjects];
+  [ui_all removeAllObjects];
+  ui_applying = NO;
+}
+
+// ---------- from Limen's tasks ----------
+
+// 0, or 1 when there is a window already
+int limen_ui_open(const char *title, UiEvent event) {
+  pthread_mutex_lock(&ui_mu);
+  BOOL busy = ui_isopen;
+  if (!busy) {
+    NSString *t = ui_string(title, strlen(title));
+    ui_isopen = ui_wanted = YES;
+    dispatch_async(dispatch_get_main_queue(), ^{ ui_begin(t, event); });
+    pthread_cond_signal(&ui_cv);
+  }
+  pthread_mutex_unlock(&ui_mu);
+  return busy;
+}
+void limen_ui_apply(const char *ops, int64_t len) {
+  char *own = malloc((size_t)len + 1);
+  if (!own) abort();
+  memcpy(own, ops, (size_t)len);
+  own[len] = 0;
+  dispatch_async(dispatch_get_main_queue(), ^{ ui_batch(own, (size_t)len); });
+}
+// another can be opened at once: the first thread takes these in order
+void limen_ui_close(void) {
+  pthread_mutex_lock(&ui_mu);
+  ui_isopen = NO;
+  dispatch_async(dispatch_get_main_queue(), ^{ ui_end(); });
+  pthread_mutex_unlock(&ui_mu);
+}
+
+// ---------- the clipboard ----------
+
+// On the task's own thread: iOS may ask the user first whether the program
+// may paste, and the screen goes on meanwhile.
+#ifndef UI_BOARD   // dev/ui/drive_ios.m has one that is not the user's
+#define UI_BOARD UIPasteboard.generalPasteboard
+#endif
+static pthread_mutex_t uc_turn = PTHREAD_MUTEX_INITIALIZER;
+static BOOL ui_clip_shut(void) {
+  pthread_mutex_lock(&ui_mu);
+  BOOL shut = !ui_isopen;
+  pthread_mutex_unlock(&ui_mu);
+  return shut;
+}
+int64_t limen_ui_copy(const char *text, int64_t len) {
+  if (ui_clip_shut()) return UI_CLIP_SHUT;
+  @autoreleasepool {
+    pthread_mutex_lock(&uc_turn);
+    UI_BOARD.string = ui_string(text, (size_t)len);
+    pthread_mutex_unlock(&uc_turn);
+    return 0;
+  }
+}
+int64_t limen_ui_paste(void) {
+  if (ui_clip_shut()) return UI_CLIP_SHUT;
+  @autoreleasepool {
+    pthread_mutex_lock(&uc_turn);
+    NSString *s = UI_BOARD.string;
+    pthread_mutex_unlock(&uc_turn);
+    NSData *d = [s dataUsingEncoding:NSUTF8StringEncoding allowLossyConversion:YES];
+    return d ? ui_clip_keep(d.bytes ?: "", d.length) : UI_CLIP_NONE;
+  }
+}
+
+// ---------- file dialogs ----------
+
+// iOS shows them for the program, which then may open what was picked and
+// nothing else.
+@interface LimenPick : NSObject <UIDocumentPickerDelegate>
+@property (copy) void (^then)(NSURL *);
+@end
+static LimenPick *ui_picking;   // the picker does not keep it
+@implementation LimenPick
+- (void)documentPicker:(UIDocumentPickerViewController *)p didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls { self.then(urls.firstObject); }
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)p { self.then(nil); }
+@end
+// On the first thread. To save, iOS moves a file the program has made to
+// where the user says, so there is an empty one with the name.
+static void ui_choose(char kind, NSString *name, NSArray<UTType *> *types, void (^then)(NSURL *)) {
+#ifdef UI_CHOOSE   // dev/ui/drive_ios.m picks for the user
+  UI_CHOOSE(kind, name, then);
+#else
+  UIDocumentPickerViewController *p;
+  if (kind == 's') {
+    NSURL *dir = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString] isDirectory:YES];
+    [NSFileManager.defaultManager createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSURL *file = [dir URLByAppendingPathComponent:name.length ? name.lastPathComponent : @"Untitled"];
+    [NSData.data writeToURL:file atomically:NO];
+    p = [[UIDocumentPickerViewController alloc] initForExportingURLs:@[file]];
+  } else p = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:types];
+  ui_picking = [[LimenPick alloc] init];
+  ui_picking.then = then;
+  p.delegate = ui_picking;
+  UIViewController *over = ui_glass.rootViewController;
+  while (over.presentedViewController) over = over.presentedViewController;
+  if (over) [over presentViewController:p animated:YES completion:nil]; else then(nil);
+#endif
+}
+int64_t limen_ui_pick(const char *kind, const char *title, const char *name, const char *kinds) {
+  (void)title;   // iOS's dialogs have none
+  static pthread_mutex_t turn = PTHREAD_MUTEX_INITIALIZER;   // one dialog at a time
+  @autoreleasepool {
+    char k = kind[0];
+    NSMutableArray<UTType *> *types = [NSMutableArray array];
+    for (NSString *s in [ui_string(kinds, strlen(kinds)) componentsSeparatedByString:@"\n"]) {
+      UTType *t = s.length ? [UTType typeWithFilenameExtension:s] : nil;
+      if (t) [types addObject:t];
+    }
+    if (!types.count) [types addObject:UTTypeItem];
+    NSString *called = ui_string(name, strlen(name));
+    __block NSURL *got = nil;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    pthread_mutex_lock(&turn);
+    dispatch_async(dispatch_get_main_queue(), ^{
+      ui_choose(k, called, types, ^(NSURL *u) { got = u; dispatch_semaphore_signal(done); });
+    });
+    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    pthread_mutex_unlock(&turn);
+    if (!got) return ui_files_keep('n', -1, strdup(""));
+    // the descriptor stays good after the access to its place has ended
+    BOOL held = [got startAccessingSecurityScopedResource];
+    int fd = open(got.fileSystemRepresentation, (k == 'o' ? O_RDONLY : k == 'e' ? O_RDWR : O_RDWR | O_CREAT) | O_CLOEXEC | O_NONBLOCK | O_NOCTTY, 0666);
+    int why = errno;
+    if (held) [got stopAccessingSecurityScopedResource];
+    const char *file = got.lastPathComponent.UTF8String;
+    struct stat st;
+    if (fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+      fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
+      return ui_files_keep('f', fd, strdup(file));
+    }
+    char text[1200];
+    snprintf(text, sizeof text, "%s: %s", file, fd < 0 ? strerror(why) : "not a file");
+    if (fd >= 0) close(fd);
+    return ui_files_keep('e', -1, strdup(text));
+  }
+}
+
+// ---------- the first thread ----------
+
+@interface LimenScene : UIResponder <UIWindowSceneDelegate>
+@end
+@implementation LimenScene
+- (void)scene:(UIScene *)s willConnectToSession:(UISceneSession *)x options:(UISceneConnectionOptions *)o {
+  ui_scene = (UIWindowScene *)s;
+  ui_attach();
+}
+// iOS may let go of the screen of a program it has put aside, and bring
+// another later: the widgets stay, in a window that is made again
+- (void)sceneDidDisconnect:(UIScene *)s {
+  if (s != ui_scene) return;
+  ui_glass.rootViewController = nil;
+  ui_glass = nil;
+  ui_scene = nil;
+}
+@end
+@interface LimenApp : UIResponder <UIApplicationDelegate>
+@end
+@implementation LimenApp
+- (UISceneConfiguration *)application:(UIApplication *)a configurationForConnectingSceneSession:(UISceneSession *)s options:(UISceneConnectionOptions *)o {
+  UISceneConfiguration *c = [[UISceneConfiguration alloc] initWithName:nil sessionRole:s.role];
+  c.delegateClass = LimenScene.class;
+  return c;
+}
+@end
+static void ui_connect(int sandboxed) { (void)sandboxed; }
+static void ui_nothing(void) {}
+static void ui_help(const char *name) { (void)name; }
+static jmp_buf ui_out;
+static void ui_run(void) {
+  pthread_mutex_lock(&ui_mu);
+  while (!ui_wanted && !ui_over) pthread_cond_wait(&ui_cv, &ui_mu);
+  BOOL over = !ui_wanted;
+  pthread_mutex_unlock(&ui_mu);
+  if (over) return;
+  ui_all = [NSMutableDictionary dictionary];
+  ui_wins = [NSMutableDictionary dictionary];
+  char *argv[] = { "limen", NULL };
+  // UIApplicationMain never returns. When the program ends, the runtime still
+  // has its error to print and its status to give, and then the process ends:
+  // nothing of UIKit's runs again.
+  if (setjmp(ui_out) == 0) UIApplicationMain(1, argv, nil, NSStringFromClass(LimenApp.class));
+}
+static void ui_done(void) {
+  pthread_mutex_lock(&ui_mu);
+  ui_over = YES;
+  if (ui_wanted) dispatch_async(dispatch_get_main_queue(), ^{ longjmp(ui_out, 1); });
+  pthread_cond_signal(&ui_cv);
+  pthread_mutex_unlock(&ui_mu);
+}
+static const WUiHooks ui_hooks = { ui_help, ui_nothing, ui_connect, ui_run, ui_done };
+__attribute__((constructor)) static void ui_register(void) { w_ui_hooks = &ui_hooks; }

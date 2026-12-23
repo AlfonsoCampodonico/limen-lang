@@ -4,14 +4,19 @@
    and N counts those of a kind:
      cdN X Y click in a drawing, in points of its place in the window
      cKINDN press    tKINDN TEXT type    xKINDN TEXT type and Enter at once
+     teN TEXT type at an editor's caret    zeN undo there
+     heN FROM TO select there, in characters
+     j I press button I of the bar beside that
      kKINDN tick    oKINDN I choose    wKINDN I pick a row
    and for a canvas, whose kind is v:
      cvN X Y press and let go    gvN X Y X2 Y2 drag    rvN X Y the other button
      uvN DX DY the wheel    tvN TEXT type in its field    ivN I choose line I
      of the menu the other button brought up    nvN KEY a key, as Pressed has
      it, with S- for shift, A- for alt or C- for Ctrl or Command before it
-     m I choose line I of the menus    b I press button I of the toolbar
+     m I choose line I of the menus, or on macOS the one that says I
+     b I press button I of the toolbar
      s I go to place I of the sidebar
+     y NAME and Enter, for the place being named; y alone gives up
      l print the style, on Linux
      e Enter in the first field    p a picture, to UI_SHOT-0.png, UI_SHOT-1.png, ...
      q the close button; pN and qN are for the Nth window, 0 the first
@@ -98,11 +103,25 @@ static gboolean act(gpointer data) {
     if (!gtk_widget_activate_action(ui_window, name, NULL)) fprintf(stderr, "ui drive: no menu line %s\n", c + 1);
     return G_SOURCE_REMOVE;
   }
+  if (c[0] == 'j') {
+    Ui *u = nth('e', 0);
+    GtkWidget *bar = u ? g_object_get_data(G_OBJECT(u->inner), "limen-marks") : NULL, *k = bar && gtk_widget_get_visible(bar) ? gtk_widget_get_first_child(bar) : NULL;
+    for (int i = atoi(c + 1); k && i > 0; i--) k = gtk_widget_get_next_sibling(k);
+    if (k) g_signal_emit_by_name(k, "clicked"); else fprintf(stderr, "ui drive: no button %s beside a selection\n", c + 1);
+    return G_SOURCE_REMOVE;
+  }
   if (c[0] == 'b') {
     GPtrArray *all = g_object_get_data(G_OBJECT(gtk_window_get_titlebar(GTK_WINDOW(ui_window))), "limen-tools");
     guint i = (guint)atoi(c + 1);
     if (all && i < all->len && GTK_IS_BUTTON(all->pdata[i]) && gtk_widget_get_sensitive(all->pdata[i])) g_signal_emit_by_name(all->pdata[i], "clicked");
     else fprintf(stderr, "ui drive: no button %s\n", c + 1);
+    return G_SOURCE_REMOVE;
+  }
+  if (c[0] == 'y') {   /* the place being named: its name and Enter, or "y" alone to give up */
+    Win *w = ui_win_of(ui_window);
+    if (!w->namer) fprintf(stderr, "ui drive: nothing is being named\n");
+    else if (c[1]) { gtk_editable_set_text(GTK_EDITABLE(w->namer), c + 1 + (c[1] == ' ')); g_signal_emit_by_name(w->namer, "activate"); }
+    else ui_name_end(w, FALSE);
     return G_SOURCE_REMOVE;
   }
   if (c[0] == 's') {
@@ -123,6 +142,7 @@ static gboolean act(gpointer data) {
       } else g_signal_emit_by_name(u->inner, "clicked");
       break;
     case 'x': case 't': {
+      if (c[1] == 'e') { gtk_text_buffer_insert_at_cursor(gtk_text_view_get_buffer(GTK_TEXT_VIEW(u->inner)), text, -1); break; }
       int at = gtk_editable_get_position(GTK_EDITABLE(u->inner));
       gtk_editable_insert_text(GTK_EDITABLE(u->inner), text, -1, &at);
       gtk_editable_set_position(GTK_EDITABLE(u->inner), at);
@@ -133,6 +153,17 @@ static gboolean act(gpointer data) {
     case 'o': gtk_drop_down_set_selected(GTK_DROP_DOWN(u->inner), (guint)atoi(text)); break;
     case 'w': gtk_single_selection_set_selected(GTK_SINGLE_SELECTION(gtk_list_view_get_model(GTK_LIST_VIEW(u->inner))), (guint)atoi(text)); break;
     case 'e': g_signal_emit_by_name(gtk_editable_get_delegate(GTK_EDITABLE(u->inner)), "activate"); break;
+    case 'h': {
+      int a = 0, b = 0;
+      GtkTextIter from, to;
+      sscanf(text, "%d %d", &a, &b);
+      GtkTextBuffer *all = gtk_text_view_get_buffer(GTK_TEXT_VIEW(u->inner));
+      gtk_text_buffer_get_iter_at_offset(all, &from, a);
+      gtk_text_buffer_get_iter_at_offset(all, &to, b);
+      gtk_text_buffer_select_range(all, &from, &to);
+      break;
+    }
+    case 'z': gtk_text_buffer_undo(gtk_text_view_get_buffer(GTK_TEXT_VIEW(u->inner))); break;
     case 'p': picture(window(c[1] ? c[1] - '0' : 0)); break;
     case 'q': gtk_window_close(GTK_WINDOW(window(c[1] ? c[1] - '0' : 0))); break;
   }

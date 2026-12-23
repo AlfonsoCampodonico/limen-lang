@@ -2055,6 +2055,29 @@ W_RT bool Cap_ui_allows(WCap *c, WStr *what) {
          || (g_ui_clip && what->len == 9 && memcmp(what->data, "clipboard", 9) == 0);
 }
 bool g_fs_ro;
+/* the `folder=NAME=DIR` grants */
+static WFolder *g_folders;
+static int g_nfolders;
+/* The granted directory that `root`, a capability's, is in. */
+W_RT const char *w_fs_top(const char *root) {
+  if (g_fs_root && w_fs_inside(g_fs_root, root)) return g_fs_root;
+  for (int i = 0; i < g_nfolders; i++) if (w_fs_inside(g_folders[i].dir, root)) return g_folders[i].dir;
+  return g_fs_root ? g_fs_root : "/";
+}
+/* `root.folder(name)`: refuses everything when no grant has the name. */
+W_RT WCap *Cap_root_folder(WCap *root, WStr *name) {
+  (void)root;
+  WCap *c = cap_new(CAP_FS);
+  c->ro = true;
+  for (int i = 0; i < g_nfolders; i++) {
+    WFolder *f = &g_folders[i];
+    if (strlen(f->name) != (size_t)name->len || memcmp(f->name, name->data, (size_t)name->len) != 0) continue;
+    c->root = w_strdup(f->dir);
+    c->ro = f->ro;
+    break;
+  }
+  return c;
+}
 char **g_listen;
 int g_nlisten;
 char **g_env;
@@ -2215,6 +2238,21 @@ W_RT void w_init(int argc, char **argv) {
       if (!r || stat(r, &st) != 0 || !S_ISDIR(st.st_mode)) w_usage("fs grant: no such directory");
       free(v);
       g_fs_root = r;
+    } else if (strncmp(g, "folder=", 7) == 0) {
+      const char *eq = strchr(g + 7, '=');
+      if (!eq || eq == g + 7) w_usage("folder grant: write folder=NAME=DIR, or folder=NAME=DIR:ro");
+      WFolder f = { w_strndup(g + 7, (size_t)(eq - g - 7)), NULL, 0 };
+      for (int k = 0; k < g_nfolders; k++) if (strcmp(g_folders[k].name, f.name) == 0) w_usage("folder grant: two have the same name");
+      char *v = w_strdup(eq + 1);
+      size_t n = strlen(v);
+      if (n > 3 && strcmp(v + n - 3, ":ro") == 0) { v[n - 3] = 0; f.ro = 1; }
+      f.dir = realpath(v, NULL);
+      struct stat st;
+      if (!f.dir || stat(f.dir, &st) != 0 || !S_ISDIR(st.st_mode)) w_usage("folder grant: no such directory");
+      free(v);
+      g_folders = (WFolder *)w_realloc(g_folders, sizeof(WFolder) * (size_t)(g_nfolders + 1));
+      g_folders[g_nfolders++] = f;
+      w_fs_top_more(f.dir);
     } else if (strncmp(g, "env=", 4) == 0) {
       g_env = (char **)w_realloc(g_env, sizeof(char *) * (size_t)(g_nenv + 1));
       g_env[g_nenv++] = w_strdup(g + 4);
@@ -2246,6 +2284,9 @@ W_RT void w_init(int argc, char **argv) {
       w_usage("ui grant: write ui=window, ui=files or ui=clipboard");
     } else w_usage("unknown grant");
   }
+  /* what Exec may start is kept apart from what the Fs can write (see
+     limen_sandbox.h), which counts on one directory */
+  if (g_nfolders > 0 && g_nexec > 0) w_usage("folder grant: not together with an exec grant");
   /* restrict the whole process to the grants (limen_sandbox.h), before any
      thread starts; --no-sandbox turns it off, for debugging */
 #ifndef LIMEN_ONE
@@ -2265,7 +2306,7 @@ W_RT void w_init(int argc, char **argv) {
       buf_putn(&pb, g_exec[i], nl ? (int64_t)(nl - g_exec[i]) : (int64_t)strlen(g_exec[i]));
     }
     buf_putn(&pb, "", 1);
-    WSandboxSpec sb = { g_fs_root, g_fs_root ? (int)g_fs_ro : 0, g_nhosts > 0 || g_nlisten > 0, g_nexec > 0, pb.p, udp_out, udp_in, g_ui && w_ui_hooks };
+    WSandboxSpec sb = { g_fs_root, g_fs_root ? (int)g_fs_ro : 0, g_nhosts > 0 || g_nlisten > 0, g_nexec > 0, pb.p, udp_out, udp_in, g_ui && w_ui_hooks, g_folders, g_nfolders };
     char err[512];
     if (w_sandbox_enter(&sb, err, sizeof err) < 0) {
       fprintf(stderr, "limen: %s (run with --no-sandbox to go without it)\n", err);
@@ -3017,7 +3058,7 @@ W_RT WCap *Cap_fs_under(WCap *fs, WStr *rel) {
     free(norm);
     return c;
   }
-  c->root = w_fs_under(W_FS_TOP, fs->root, rel->data, (size_t)rel->len);
+  c->root = w_fs_under(w_fs_top(fs->root), fs->root, rel->data, (size_t)rel->len);
   return c;
 }
 W_RT WCap *Cap_fs_read_only(WCap *fs) {
@@ -3034,7 +3075,7 @@ W_RT WIo Cap_fs_read(WCap *fs, WStr *rel) {
   if (w_vfs_on) { WIo r; if (w_vfs_fault(fs, "read", rel, NULL, &r)) return r; }
   if (w_vfs_on) return w_vfs_read(fs, rel, 0, INT64_MAX);
   WFsErr e;
-  int fd = w_fs_open(W_FS_TOP, fs->root, rel->data, (size_t)rel->len, W_FS_READ, &e);
+  int fd = w_fs_open(w_fs_top(fs->root), fs->root, rel->data, (size_t)rel->len, W_FS_READ, &e);
   if (fd < 0) return w_fs_fail(&e);
   WStr *s = read_file(fd);
   close(fd);
@@ -3053,7 +3094,7 @@ W_RT WIo Cap_fs_read_at(WCap *fs, WStr *rel, int64_t off, int64_t n) {
   if (w_vfs_on) { WIo r; if (w_vfs_fault(fs, "read_at", rel, NULL, &r)) return r; }
   if (w_vfs_on) return w_vfs_read(fs, rel, off, n);
   WFsErr e;
-  int fd = w_fs_open(W_FS_TOP, fs->root, rel->data, (size_t)rel->len, W_FS_READ, &e);
+  int fd = w_fs_open(w_fs_top(fs->root), fs->root, rel->data, (size_t)rel->len, W_FS_READ, &e);
   if (fd < 0) return w_fs_fail(&e);
   WStr *s = Str_new(n);
   int64_t got = 0;
@@ -3076,7 +3117,7 @@ W_RT WIo w_fs_put(WCap *fs, WStr *rel, WStr *data, int mode) {
   if (w_vfs_on) { WIo r; if (w_vfs_fault(fs, mode == W_FS_WRITE ? "write" : "append", rel, NULL, &r)) return r; }
   if (w_vfs_on) return w_vfs_write(fs, rel, data, mode);
   WFsErr e;
-  int fd = w_fs_open(W_FS_TOP, fs->root, rel->data, (size_t)rel->len, mode, &e);
+  int fd = w_fs_open(w_fs_top(fs->root), fs->root, rel->data, (size_t)rel->len, mode, &e);
   if (fd < 0) return w_fs_fail(&e);
   int err = w_fs_write_all(fd, data->data, (size_t)data->len);
   close(fd);
@@ -3091,7 +3132,7 @@ W_RT WIo Cap_fs_full_path(WCap *fs, WStr *rel) {
   if (!fs->root) return io_err(1, W_FS_NOT_GRANTED);
   if (w_vfs_on) return w_vfs_entry(fs, rel, W_FS_FOLLOW | W_FS_CREATE, "is in a test's memory (`virtual Fs`), so it has no path");
   WFsErr e;
-  char *p = w_fs_full_path(W_FS_TOP, fs->root, rel->data, (size_t)rel->len, &e);
+  char *p = w_fs_full_path(w_fs_top(fs->root), fs->root, rel->data, (size_t)rel->len, &e);
   if (!p) return w_fs_fail(&e);
   WStr *s = Str_from(p, (int64_t)strlen(p));
   free(p);
@@ -3101,7 +3142,7 @@ W_RT bool Cap_fs_exists(WCap *fs, WStr *rel) {
   if (w_revoked(fs) || !fs->root) return false;
   if (w_vfs_on) { WFileInfo i; WFsErr e; WIo r; if (w_vfs_fault(fs, "exists", rel, NULL, &r)) { Str_drop(r.msg); return false; } return w_vfs_stat(fs, rel, &i, &e) == 0; }
   WFsErr e; struct stat st;
-  return w_fs_stat(W_FS_TOP, fs->root, rel->data, (size_t)rel->len, &st, &e) == 0;
+  return w_fs_stat(w_fs_top(fs->root), fs->root, rel->data, (size_t)rel->len, &st, &e) == 0;
 }
 W_RT int w_cmp_cstr(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 W_RT WIo Cap_fs_list(WCap *fs, WStr *rel) {
@@ -3110,7 +3151,7 @@ W_RT WIo Cap_fs_list(WCap *fs, WStr *rel) {
   if (w_vfs_on) { WIo r; if (w_vfs_fault(fs, "list", rel, NULL, &r)) return r; }
   if (w_vfs_on) return w_vfs_list(fs, rel);
   WFsErr e;
-  DIR *d = w_fs_opendir(W_FS_TOP, fs->root, rel->data, (size_t)rel->len, &e);
+  DIR *d = w_fs_opendir(w_fs_top(fs->root), fs->root, rel->data, (size_t)rel->len, &e);
   if (!d) return w_fs_fail(&e);
   char **names = NULL; int n = 0;
   struct dirent *de;
@@ -3130,7 +3171,7 @@ W_RT bool Cap_fs_is_dir(WCap *fs, WStr *rel) {
   if (w_revoked(fs) || !fs->root) return false;
   if (w_vfs_on) { WFileInfo i; WFsErr e; WIo r; if (w_vfs_fault(fs, "is_dir", rel, NULL, &r)) { Str_drop(r.msg); return false; } return w_vfs_stat(fs, rel, &i, &e) == 0 && i.is_dir; }
   WFsErr e; struct stat st;
-  return w_fs_stat(W_FS_TOP, fs->root, rel->data, (size_t)rel->len, &st, &e) == 0 && S_ISDIR(st.st_mode);
+  return w_fs_stat(w_fs_top(fs->root), fs->root, rel->data, (size_t)rel->len, &st, &e) == 0 && S_ISDIR(st.st_mode);
 }
 W_RT WIo Cap_fs_remove(WCap *fs, WStr *rel) {
   if (w_revoked(fs)) return io_err(1, "fs: revoked");
@@ -3139,7 +3180,7 @@ W_RT WIo Cap_fs_remove(WCap *fs, WStr *rel) {
   if (w_vfs_on) { WIo r; if (w_vfs_fault(fs, "remove", rel, NULL, &r)) return r; }
   if (w_vfs_on) return w_vfs_remove(fs, rel);
   WFsErr e;
-  if (w_fs_remove(W_FS_TOP, fs->root, rel->data, (size_t)rel->len, &e) != 0) return w_fs_fail(&e);
+  if (w_fs_remove(w_fs_top(fs->root), fs->root, rel->data, (size_t)rel->len, &e) != 0) return w_fs_fail(&e);
   return io_ok(NULL);
 }
 W_RT WIo Cap_fs_make_dir(WCap *fs, WStr *rel) {
@@ -3149,7 +3190,7 @@ W_RT WIo Cap_fs_make_dir(WCap *fs, WStr *rel) {
   if (w_vfs_on) { WIo r; if (w_vfs_fault(fs, "make_dir", rel, NULL, &r)) return r; }
   if (w_vfs_on) return w_vfs_make_dir(fs, rel);
   WFsErr e;
-  if (w_fs_mkdir(W_FS_TOP, fs->root, rel->data, (size_t)rel->len, &e) != 0) return w_fs_fail(&e);
+  if (w_fs_mkdir(w_fs_top(fs->root), fs->root, rel->data, (size_t)rel->len, &e) != 0) return w_fs_fail(&e);
   return io_ok(NULL);
 }
 /* Move `from` to `to` in one step, replacing what is at `to` (rename(2));
@@ -3161,7 +3202,7 @@ W_RT WIo Cap_fs_rename(WCap *fs, WStr *from, WStr *to) {
   if (w_vfs_on) { WIo r; if (w_vfs_fault(fs, "rename", from, to, &r)) return r; }
   if (w_vfs_on) return w_vfs_rename(fs, from, to);
   WFsErr e;
-  if (w_fs_rename(W_FS_TOP, fs->root, from->data, (size_t)from->len, to->data, (size_t)to->len, &e) != 0) return w_fs_fail(&e);
+  if (w_fs_rename(w_fs_top(fs->root), fs->root, from->data, (size_t)from->len, to->data, (size_t)to->len, &e) != 0) return w_fs_fail(&e);
   return io_ok(NULL);
 }
 /* Fs.copy(from, to): the bytes and the permission bits, through a
@@ -3173,7 +3214,7 @@ W_RT WIo Cap_fs_copy(WCap *fs, WStr *from, WStr *to) {
   if (w_vfs_on) { WIo r; if (w_vfs_fault(fs, "copy", from, to, &r)) return r; }
   if (w_vfs_on) return w_vfs_copy(fs, from, to);
   WFsErr e;
-  if (w_fs_copy(W_FS_TOP, fs->root, from->data, (size_t)from->len, to->data, (size_t)to->len, &e) != 0) return w_fs_fail(&e);
+  if (w_fs_copy(w_fs_top(fs->root), fs->root, from->data, (size_t)from->len, to->data, (size_t)to->len, &e) != 0) return w_fs_fail(&e);
   return io_ok(NULL);
 }
 /* Fs.touch(path): the modified time set to now; an empty file when missing. */
@@ -3184,7 +3225,7 @@ W_RT WIo Cap_fs_touch(WCap *fs, WStr *rel) {
   if (w_vfs_on) { WIo r; if (w_vfs_fault(fs, "touch", rel, NULL, &r)) return r; }
   if (w_vfs_on) return w_vfs_write(fs, rel, NULL, W_FS_APPEND);
   WFsErr e;
-  if (w_fs_touch(W_FS_TOP, fs->root, rel->data, (size_t)rel->len, &e) != 0) return w_fs_fail(&e);
+  if (w_fs_touch(w_fs_top(fs->root), fs->root, rel->data, (size_t)rel->len, &e) != 0) return w_fs_fail(&e);
   return io_ok(NULL);
 }
 /* Fs.set_executable(path, on): all three execute bits set or cleared. */
@@ -3195,7 +3236,7 @@ W_RT WIo Cap_fs_set_executable(WCap *fs, WStr *rel, bool on) {
   if (w_vfs_on) { WIo r; if (w_vfs_fault(fs, "set_executable", rel, NULL, &r)) return r; }
   if (w_vfs_on) return w_vfs_entry(fs, rel, W_FS_FOLLOW | W_FS_EXIST, NULL);
   WFsErr e;
-  if (w_fs_set_executable(W_FS_TOP, fs->root, rel->data, (size_t)rel->len, on, &e) != 0) return w_fs_fail(&e);
+  if (w_fs_set_executable(w_fs_top(fs->root), fs->root, rel->data, (size_t)rel->len, on, &e) != 0) return w_fs_fail(&e);
   return io_ok(NULL);
 }
 /* Fs.read_link(path): the link's own text, not followed. */
@@ -3206,7 +3247,7 @@ W_RT WIo Cap_fs_read_link(WCap *fs, WStr *rel) {
   if (w_vfs_on) return w_vfs_entry(fs, rel, W_FS_EXIST, "is not a symbolic link");
   WFsErr e;
   size_t n;
-  char *t = w_fs_read_link(W_FS_TOP, fs->root, rel->data, (size_t)rel->len, &n, &e);
+  char *t = w_fs_read_link(w_fs_top(fs->root), fs->root, rel->data, (size_t)rel->len, &n, &e);
   if (!t) return w_fs_fail(&e);
   WStr *s = Str_from(t, (int64_t)n);
   free(t);
@@ -3223,7 +3264,7 @@ W_RT WIo Cap_fs_info(WCap *fs, WStr *rel) {
     return io_ok_ptr(i);
   }
   WFsErr e; struct stat st;
-  if (w_fs_stat(W_FS_TOP, fs->root, rel->data, (size_t)rel->len, &st, &e) != 0) return w_fs_fail(&e);
+  if (w_fs_stat(w_fs_top(fs->root), fs->root, rel->data, (size_t)rel->len, &st, &e) != 0) return w_fs_fail(&e);
   WFileInfo *i = (WFileInfo *)w_raw(sizeof(WFileInfo));
   i->size = (int64_t)st.st_size;
   i->mtime_ms = lc_mtime_ms(&st);
@@ -3834,6 +3875,7 @@ W_RT WFiber *w_find_work(WWorker *w, int steal_next) {
    W_SPIN_NEXT_NS, so the worker that readied it usually runs it itself. */
 #define W_SPIN_NS 50000
 #define W_SPIN_NEXT_NS 5000
+#define W_SPIN_UI_NS 6000   /* longer than that, so a task left in runnext is still taken */
 W_RT WFiber *w_spin(WWorker *w, int is_main, int counted) {
   int n = __atomic_load_n(&w_nworkers, __ATOMIC_ACQUIRE);
   if (!counted) {
@@ -3844,7 +3886,9 @@ W_RT WFiber *w_spin(WWorker *w, int is_main, int counted) {
   WFiber *f = NULL;
   int64_t t0 = w_real_ns(), now = t0;
   unsigned spins = 0;
-  while (now - t0 < W_SPIN_NS) {
+  /* a program with a window waits for a person, who takes far longer */
+  int64_t most = g_ui && w_ui_hooks ? W_SPIN_UI_NS : W_SPIN_NS;
+  while (now - t0 < most) {
     if (is_main && __atomic_load_n(&w_main_done, __ATOMIC_ACQUIRE)) break;
     if (w_any_work() && (f = w_find_work(w, now - t0 >= W_SPIN_NEXT_NS))) break;
     for (int i = 0; i < 32; i++) w_cpu_relax();
@@ -7425,7 +7469,7 @@ W_RT WStr *w_sql_open(const void *const *api, WStr *root, WStr *name, int64_t fl
   memcpy(r, root->data, (size_t)root->len); r[root->len] = 0;
   memcpy(n, name->data, (size_t)name->len); n[name->len] = 0;
   WSqlBuf o = { 0 };
-  w_sql_open_core(api, W_FS_TOP, r, n, (size_t)name->len, (int)flags, &o);
+  w_sql_open_core(api, w_fs_top(r), r, n, (size_t)name->len, (int)flags, &o);
   free(r); free(n);
   WStr *s = Str_from(o.p, o.len);
   free(o.p);

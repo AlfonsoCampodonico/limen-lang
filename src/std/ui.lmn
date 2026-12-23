@@ -38,6 +38,8 @@ foreign "limen_ui" {
     fn limen_ui_open(title: Str, event: Kept[fn(Int, Int, Int, Str)]) -> Int32
     fn limen_ui_apply(ops: Str, len: Int)
     fn limen_ui_close()
+    fn limen_ui_font(from: Bytes, n: Int) -> Int
+    fn limen_ui_ink(which: Int, light: Int, dark: Int)
     blocking fn limen_ui_pick(kind: Str, title: Str, name: Str, kinds: Str) -> Int
     fn limen_ui_file_kind(id: Int) -> Str
     fn limen_ui_file_text(id: Int) -> Str
@@ -61,8 +63,14 @@ pub enum Node[M] {
     Row(List[Node[M]]),
     // scrolls what does not fit
     Scroll(Node[M]),
+    // nodes that belong together, under a title or "" for none: a line each on
+    // a ground of their own, with a thin line between one and the next
+    Group(Str, List[Node[M]]),
     Label(Str),
     Heading(Str),
+    // text that matters less, small and faint: a count, a status, an
+    // explanation under what it explains
+    Note(Str),
     // text to read, in a fixed-width font, that keeps its end in sight
     Text(Str),
     Button(Str, M),
@@ -78,6 +86,9 @@ pub enum Node[M] {
     Progress(Float),
     // lines to pick from, any number: only those in sight have widgets
     Rows(List[Str], Option[Int], fn(Int) -> M),
+    // the same with lines like a sidebar's: an icon, a title and a small text
+    // at the end, or two lines
+    Listed(List[Place], Option[Int], fn(Int) -> M),
     // takes the space its column or row has left
     Grow(Node[M]),
     // shown, but not for use now
@@ -102,6 +113,17 @@ pub enum Node[M] {
     // its text, the hint while it is empty, the message for a change, and
     // the rest of the view
     Searched(Str, Str, fn(Str) -> M, Node[M]),
+    // the window's title, a smaller text beside it or "", and what the window
+    // shows: around the whole view only
+    Titled(Str, Str, Node[M]),
+    // a place of the window's sidebar whose name the user writes where it
+    // stands: which one, the name to begin with, the message with the name
+    // that was written, or None when they gave up, and the rest of the view
+    Naming(Int, Str, fn(Option[Str]) -> M, Node[M]),
+    // buttons in a small bar beside what is selected in the window's editors,
+    // there while something is, and the rest of the view. A `Mode` in it is
+    // on or off by itself
+    Marks(List[Tool[M]], Node[M]),
     // a drawing, no larger than it is unless it grows, and what it shows in
     // words, for a screen reader
     Drawing(Sketch, Str),
@@ -111,7 +133,29 @@ pub enum Node[M] {
     // pointer and the wheel: what is drawn, what it shows in words, the menu
     // the other button brings up ([] for none), and the message for each
     Canvas(Board, Str, List[Entry[M]], fn(Input) -> M),
+    // text to write, many lines of it, in a fixed-width font: what it holds,
+    // what it is in words, for a screen reader, and the message for a change
+    // of the text or of what is selected, which it is given in bytes
+    Editor(Draft, Str, fn(Str, Int, Int) -> M),
     ..
+}
+
+// What an editor holds: the text, and what is selected in it, in bytes.
+pub struct Draft {
+    // which text it is, such as a file's name: with another key the editor
+    // starts afresh, at the top and with nothing to undo
+    pub key: Str,
+    pub text: Str,
+    pub from: Int,
+    pub to: Int,
+    // the parts of the text in another colour than the rest: from which byte,
+    // to which, and the colour, each after the one before
+    pub inks: List[(Int, Int, Ink)],
+    ..
+}
+
+pub fn draft(key: Str, text: Str, from: Int, to: Int) -> Draft {
+    Draft { key: key, text: text, from: from, to: to, inks: [] }
 }
 
 // A drawing: how wide and tall it is, and what is in it, the later over the
@@ -146,6 +190,8 @@ pub enum Shape {
     // a line of text in a face: its place, the text, how tall, bold, italic,
     // and the rest as in Words
     Lettered(Float, Float, Str, Float, Bool, Bool, Side, Ink),
+    // the same in the fixed-width font, as code is written
+    Coded(Float, Float, Str, Float, Bool, Bool, Side, Ink),
     // a picture with its top left corner there
     Placed(Float, Float, Picture),
     ..
@@ -163,7 +209,9 @@ pub struct Picture {
 
 // A picture so wide and tall. What goes past its edges is not seen.
 pub fn picture(width: Float, height: Float, shapes: List[Shape]) -> Picture {
-    Picture { width: width, height: height, drawn: lines(shapes) }
+    let mut drawn = ""
+    lines(shapes, mut drawn)
+    Picture { width: width, height: height, drawn: drawn }
 }
 
 // Where words are from their place.
@@ -282,12 +330,16 @@ pub enum Tool[M] {
     Action(Icon, Str, M),
     // the same, shown but not for use now
     NoAction(Icon, Str),
+    // one way of several to see the window, which stands with those beside
+    // it: its picture, what it does in words, whether it is the one that is
+    // on, and its message
+    Mode(Icon, Str, Bool, M),
     // room between one group of buttons and the next
     Space,
     ..
 }
 
-// A line of a sidebar.
+// A line of a sidebar, or of Listed.
 pub enum Place {
     // its icon and title
     Place(Icon, Str),
@@ -295,17 +347,38 @@ pub enum Place {
     Counted(Icon, Str, Str),
     // two lines and no icon: the title, and a text under it
     Noted(Str, Str),
+    // a place so many steps in, under the one that it is part of
+    Under(Int, Place),
     ..
 }
 
 // Its icon's names, title and count, "" for none. Without an icon, the last
-// is the text under the title.
+// is the text under the title. A tab before the title is a step in.
 fn line(p: Place) -> (Str, Str, Str) {
     match p {
         Place(i, title) => (drawn(i), title, ""),
         Counted(i, title, count) => (drawn(i), title, count),
         Noted(title, note) => ("", title, note),
+        Under(steps, at) => {
+            if steps <= 0 { return line(at) }
+            let (i, title, note) = line(Under(steps - 1, at))
+            (i, "\t{title}", note)
+        },
     }
+}
+
+fn title_of(p: Place) -> Str {
+    match p {
+        Under(_, at) => title_of(at),
+        _ => line(p).1,
+    }
+}
+
+// A line of Listed as the backends know it: its three texts with a unit
+// separator between, and a line of Rows is its text alone.
+fn joined(p: Place) -> Str {
+    let (icon, title, note) = line(p)
+    "{icon}\u{1f}{title}\u{1f}{note}"
 }
 
 // The small pictures there are: each platform's own, in the colour of the
@@ -342,12 +415,26 @@ pub enum Icon {
     Warning,
     Bullets,
     Grid,
+    // a page with a pencil, to write a new one
+    Compose,
+    // two halves side by side
+    Columns,
     Package,
     Server,
     Terminal,
     Lock,
     Bold,
     Italic,
+    // a letter or two, as "H1", where no picture says it
+    Letters(Str),
+    Strike,
+    Marker,
+    Code,
+    Link,
+    Quote,
+    // a list with numbers, and one with boxes to tick
+    Numbers,
+    Ticks,
     AlignLeft,
     AlignMiddle,
     AlignRight,
@@ -395,12 +482,16 @@ fn drawn(i: Icon) -> Str {
         Warning => ("exclamationmark.triangle", "dialog-warning"),
         Bullets => ("list.bullet", "view-list"),
         Grid => ("square.grid.2x2", "view-grid"),
+        Compose => ("square.and.pencil", "document-new"),
+        Columns => ("rectangle.split.2x1", "view-dual"),
         Package => ("shippingbox", "package-x-generic"),
         Server => ("server.rack", "network-server"),
         Terminal => ("terminal", "utilities-terminal"),
         Lock => ("lock", "changes-prevent"),
         Bold => ("bold", "format-text-bold"),
         Italic => ("italic", "format-text-italic"),
+        Strike => ("strikethrough", "format-text-strikethrough"),
+        Link => ("link", "insert-link"),
         AlignLeft => ("text.alignleft", "format-justify-left"),
         AlignMiddle => ("text.aligncenter", "format-justify-center"),
         AlignRight => ("text.alignright", "format-justify-right"),
@@ -408,8 +499,27 @@ fn drawn(i: Icon) -> Str {
         Redo => ("arrow.uturn.forward", "edit-redo"),
         Table => ("tablecells", "x-office-spreadsheet"),
         // the themes have none for these: the sign itself
+        Marker => {
+            return "highlighter =▒"
+        },
+        Code => {
+            return "chevron.left.forwardslash.chevron.right =</>"
+        },
+        Quote => {
+            return "text.quote =❝"
+        },
+        Numbers => {
+            return "list.number =1."
+        },
+        Ticks => {
+            return "checklist =☑"
+        },
         Sum => {
             return "sum =∑"
+        },
+        Letters(s) => {
+            let s = s.replace(" ", "")
+            return "={s} ={s}"
         },
         Percent => {
             return "percent =%"
@@ -476,10 +586,13 @@ struct Face {
     grow: Bool,
     off: Bool,
     edit: Option[Edit],
+    // an editor's text as the program last had it, and its colours
+    wrote: Str,
+    inks: Str,
 }
 
 fn plain(kind: Str) -> Face {
-    Face { kind: kind, text: "", hint: "", value: 0, items: [], data: bytes([]), grow: false, off: false, edit: None }
+    Face { kind: kind, text: "", hint: "", value: 0, items: [], data: bytes([]), grow: false, off: false, edit: None, wrote: "", inks: "" }
 }
 
 fn kind[M](n: Node[M]) -> Str {
@@ -487,7 +600,9 @@ fn kind[M](n: Node[M]) -> Str {
         Column(_) => "c",
         Row(_) => "r",
         Scroll(_) => "s",
+        Group(_, _) => "g",
         Label(_) => "l",
+        Note(_) => "n",
         Heading(_) => "h",
         Text(_) => "t",
         Button(_, _) | DefaultButton(_, _) => "b",
@@ -495,19 +610,20 @@ fn kind[M](n: Node[M]) -> Str {
         Check(_, _, _) => "k",
         Choice(_, _, _) => "o",
         Progress(_) => "p",
-        Rows(_, _, _) => "w",
+        Rows(_, _, _) | Listed(_, _, _) => "w",
         Image(_, _) => "i",
         IconButton(_, _, _) => "a",
         Drawing(_, _) | Clickable(_, _, _) => "d",
         Canvas(_, _, _, _) => "v",
-        Grow(x) | Disabled(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) => kind(x),
+        Editor(_, _, _) => "e",
+        Grow(x) | Disabled(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) => kind(x),
     }
 }
 
 fn disabled[M](n: Node[M]) -> Bool {
     match n {
         Disabled(_) => true,
-        Grow(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) => disabled(x),
+        Grow(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) => disabled(x),
         _ => false,
     }
 }
@@ -516,55 +632,92 @@ fn face[M](n: Node[M]) -> Face {
     let own = plain(kind(n))
     match n {
         Column(_) | Row(_) | Scroll(_) => own,
-        Label(s) | Heading(s) | Text(s) | Button(s, _) => { own with text: s },
+        Label(s) | Note(s) | Heading(s) | Group(s, _) | Text(s) | Button(s, _) => { own with text: s },
         DefaultButton(s, _) => { own with text: s, value: 1 },
         Field(s, hint, _) => { own with text: s, hint: hint },
         Check(s, on, _) => { own with text: s, value: if on { 1 } else { 0 } },
         Choice(items, i, _) => { own with items: items, value: i },
         Progress(x) => { own with value: thousandths(x) },
         Rows(items, i, _) => { own with items: items, value: i ?? -1 },
+        Listed(ps, i, _) => { own with items: ps.map(|p| joined(p)), value: i ?? -1 },
         Grow(x) => { face(x) with grow: true },
         Disabled(x) => { face(x) with off: true },
-        Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) => face(x),
+        Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) => face(x),
         Image(data, s) => { own with text: s, data: data },
         IconButton(i, s, _) => { own with text: s, hint: drawn(i) },
         Drawing(d, s) => { own with text: s, data: traced(d) },
         Clickable(d, s, _) => { own with text: s, data: traced(d), value: 1 },
         // it has no size of its own: it takes the room there is
         Canvas(b, s, _, _) => { own with text: s, data: traced(sketch(0.0, 0.0, b.shapes)), edit: b.edit, grow: true },
+        Editor(d, s, _) => { own with text: s, hint: d.key, edit: Some(edit(0.0, 0.0, 0.0, 0.0, d.text, d.from, d.to)), wrote: d.text, inks: tinted(d.inks) },
     }
+}
+
+// An editor's colours as the backends know them.
+fn tinted(inks: List[(Int, Int, Ink)]) -> Str {
+    let mut out = ""
+    for (from, to, ink) in inks {
+        let (c, much) = coloured(ink)
+        out = out + "{from} {to} {c} {near(much)} "
+    }
+    out
 }
 
 // A drawing as the backends know it (limen_ui_draw.h).
 fn traced(d: Sketch) -> Bytes {
-    (number(d.width) + number(d.height) + lines(d.shapes)).to_bytes()
+    let mut out = "{near(d.width)} {near(d.height)} "
+    lines(d.shapes, mut out)
+    out.to_bytes()
 }
 
-fn lines(shapes: List[Shape]) -> Str {
-    let mut out: List[Str] = []
+// Each shape at the end of the one text: there may be hundreds, many times a
+// second.
+fn lines(shapes: List[Shape], mut out: Str) {
     for s in shapes {
-        out.push(match s {
-            Stroke(at, w, ink) => "s " + number(w) + coloured(ink, 1.0) + points(at),
-            Fill(at, ink) => "f " + coloured(ink, 1.0) + points(at),
-            Box(x, y, w, h, ink) => "b " + number(x) + number(y) + number(w) + number(h) + coloured(ink, 1.0),
-            Disc(x, y, r, ink) => "d " + number(x) + number(y) + number(r) + coloured(ink, 1.0),
-            Ring(x, y, r, w, ink) => "o " + number(x) + number(y) + number(r) + number(w) + coloured(ink, 1.0),
-            Words(x, y, text, size, side, ink) => written(x, y, text, size, 0, side, ink),
-            Lettered(x, y, text, size, bold, italic, side, ink) => written(x, y, text, size, face_of(bold, italic), side, ink),
-            Placed(x, y, p) => "p " + number(x) + number(y) + number(p.width) + number(p.height) + "{p.drawn.len()} {p.drawn} ",
-            Within(x, y, w, h, inner) => "( " + number(x) + number(y) + number(w) + number(h) + lines(inner) + ") ",
-        })
+        match s {
+            Stroke(at, w, ink) => {
+                let (c, much) = coloured(ink)
+                out = out + "s {near(w)} {c} {near(much)} {at.len()} "
+                points(at, mut out)
+            },
+            Fill(at, ink) => {
+                let (c, much) = coloured(ink)
+                out = out + "f {c} {near(much)} {at.len()} "
+                points(at, mut out)
+            },
+            Box(x, y, w, h, ink) => {
+                let (c, much) = coloured(ink)
+                out = out + "b {near(x)} {near(y)} {near(w)} {near(h)} {c} {near(much)} "
+            },
+            Disc(x, y, r, ink) => {
+                let (c, much) = coloured(ink)
+                out = out + "d {near(x)} {near(y)} {near(r)} {c} {near(much)} "
+            },
+            Ring(x, y, r, w, ink) => {
+                let (c, much) = coloured(ink)
+                out = out + "o {near(x)} {near(y)} {near(r)} {near(w)} {c} {near(much)} "
+            },
+            Words(x, y, text, size, side, ink) => written(x, y, text, size, 0, side, ink, mut out),
+            Lettered(x, y, text, size, bold, italic, side, ink) => written(x, y, text, size, face_of(bold, italic), side, ink, mut out),
+            Coded(x, y, text, size, bold, italic, side, ink) => written(x, y, text, size, 4 + face_of(bold, italic), side, ink, mut out),
+            Placed(x, y, p) => { out = out + "p {near(x)} {near(y)} {near(p.width)} {near(p.height)} {p.drawn.len()} {p.drawn} " },
+            Within(x, y, w, h, inner) => {
+                out = out + "( {near(x)} {near(y)} {near(w)} {near(h)} "
+                lines(inner, mut out)
+                out = out + ") "
+            },
+        }
     }
-    out.join("")
 }
 
-fn written(x: Float, y: Float, text: Str, size: Float, face: Int, side: Side, ink: Ink) -> Str {
+fn written(x: Float, y: Float, text: Str, size: Float, face: Int, side: Side, ink: Ink, mut out: Str) {
     let on = match side {
         Beside => 0,
         Around => 1,
         Before => 2,
     }
-    "w " + number(x) + number(y) + number(size) + "{on} {face} " + coloured(ink, 1.0) + "{text.len()} {text} "
+    let (c, much) = coloured(ink)
+    out = out + "w {near(x)} {near(y)} {near(size)} {on} {face} {c} {near(much)} {text.len()} {text} "
 }
 
 // 1 for bold and 2 for italic.
@@ -572,36 +725,36 @@ fn face_of(bold: Bool, italic: Bool) -> Int {
     (if bold { 1 } else { 0 }) + (if italic { 2 } else { 0 })
 }
 
-fn points(at: List[(Float, Float)]) -> Str {
-    "{at.len()} " + at.map(|p| number(p.0) + number(p.1)).join("")
+fn points(at: List[(Float, Float)], mut out: Str) {
+    for p in at { out = out + "{near(p.0)} {near(p.1)} " }
 }
 
 // Nothing is drawn at a place that is no number, or out of all reach.
-fn number(x: Float) -> Str {
-    if !(x > -1000000.0 && x < 1000000.0) { return "0 " }
-    // most are whole, and those are much quicker to write
-    let n = x.to_int()
-    if n.to_float() == x { "{n} " } else { "{x} " }
+fn near(x: Float) -> Float {
+    if x > -1000000.0 && x < 1000000.0 { x } else { 0.0 }
 }
 
-fn coloured(ink: Ink, much: Float) -> Str {
-    let own = |n: Int| "{n} " + number(much)
+// A colour's number for the backends, and how much of it.
+fn coloured(ink: Ink) -> (Int, Float) {
     match ink {
-        Plain => own(-1),
-        Faint => own(-2),
-        Accent => own(-3),
-        Red => own(-4),
-        Orange => own(-5),
-        Yellow => own(-6),
-        Green => own(-7),
-        Blue => own(-8),
-        Purple => own(-9),
-        Grey => own(-10),
-        Paper => own(-11),
-        Pink => own(-12),
-        Teal => own(-13),
-        Rgb(r, g, b) => own(r.max(0).min(255) * 65536 + g.max(0).min(255) * 256 + b.max(0).min(255)),
-        Sheer(i, x) => coloured(i, much * x),
+        Plain => (-1, 1.0),
+        Faint => (-2, 1.0),
+        Accent => (-3, 1.0),
+        Red => (-4, 1.0),
+        Orange => (-5, 1.0),
+        Yellow => (-6, 1.0),
+        Green => (-7, 1.0),
+        Blue => (-8, 1.0),
+        Purple => (-9, 1.0),
+        Grey => (-10, 1.0),
+        Paper => (-11, 1.0),
+        Pink => (-12, 1.0),
+        Teal => (-13, 1.0),
+        Rgb(r, g, b) => (r.max(0).min(255) * 65536 + g.max(0).min(255) * 256 + b.max(0).min(255), 1.0),
+        Sheer(i, x) => {
+            let (c, much) = coloured(i)
+            (c, much * x)
+        },
     }
 }
 
@@ -613,9 +766,9 @@ fn thousandths(x: Float) -> Int {
 
 fn children[M](n: Node[M]) -> List[Node[M]] {
     match n {
-        Column(xs) | Row(xs) => xs,
+        Column(xs) | Row(xs) | Group(_, xs) => xs,
         Scroll(x) => [x],
-        Grow(x) | Disabled(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) => children(x),
+        Grow(x) | Disabled(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) => children(x),
         _ => [],
     }
 }
@@ -623,7 +776,7 @@ fn children[M](n: Node[M]) -> List[Node[M]] {
 // The widget itself, out of what only places it.
 fn core[M](n: Node[M]) -> Node[M] {
     match n {
-        Grow(x) | Disabled(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) => core(x),
+        Grow(x) | Disabled(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) => core(x),
         _ => n,
     }
 }
@@ -657,6 +810,9 @@ struct Out {
     // the canvases that wait to hear that the program has kept up, each with
     // the number of the last event it took in
     heard: Map[Int, Int],
+    // how many texts each editor has had: what the user did to an earlier
+    // one may still be on its way
+    texts: Map[Int, Int],
     // the canvas whose menu was asked for
     asked: Option[Int],
 }
@@ -674,7 +830,7 @@ fn op(mut o: Out, fields: List[Str]) {
 fn now(o: Out, id: Int, f: Face) -> Face {
     match o.live.get(id) {
         Some(l) if f.kind == "f" => { f with text: l.text },
-        Some(l) if f.kind == "v" => { f with edit: f.edit.map(|e| { e with text: l.text, from: l.from, to: l.to }) },
+        Some(l) if f.kind == "v" || f.kind == "e" => { f with edit: f.edit.map(|e| { e with text: l.text, from: l.from, to: l.to }) },
         Some(l) => { f with value: l.value },
         None => f,
     }
@@ -713,6 +869,10 @@ fn dress(mut o: Out, id: Int, a: Face, b: Face) {
     }
     if a.hint != b.hint {
         op(mut o, ["H", "{id}", b.hint])
+        // the editor has another text from here on
+        if b.kind == "e" {
+            o.texts[id] = (o.texts.get(id) ?? 0) + 1
+        }
     }
     // changed rows can move the selection
     if a.value != b.value || a.items != b.items {
@@ -720,6 +880,10 @@ fn dress(mut o: Out, id: Int, a: Face, b: Face) {
     }
     if a.edit != b.edit {
         op(mut o, ["K", "{id}", "{seq}"] + (b.edit.map(|e| placed(e)) ?? []))
+    }
+    // what is typed has none yet, so each text gets them all again
+    if a.inks != b.inks || b.inks != "" && a.wrote != b.wrote {
+        op(mut o, ["J", "{id}", "{seq}", b.inks])
     }
     if a.off != b.off {
         op(mut o, ["E", "{id}", if b.off { "0" } else { "1" }])
@@ -740,7 +904,7 @@ fn dress(mut o: Out, id: Int, a: Face, b: Face) {
 
 // A canvas's field as the backends know it.
 fn placed(e: Edit) -> List[Str] {
-    [number(e.x), number(e.y), number(e.width), number(e.height), "{e.from}", "{e.to}", "{face_of(e.bold, e.italic)}", e.text] + e.takes
+    ["{near(e.x)}", "{near(e.y)}", "{near(e.width)}", "{near(e.height)}", "{e.from}", "{e.to}", "{face_of(e.bold, e.italic)}", e.text] + e.takes
 }
 
 fn make[M](n: Node[M], mut o: Out) -> Shown[M] {
@@ -760,6 +924,7 @@ fn make[M](n: Node[M], mut o: Out) -> Shown[M] {
 
 fn forget[M](s: Shown[M], mut o: Out) {
     o.live.remove(s.id)
+    o.texts.remove(s.id)
     for k in s.kids {
         forget(k, mut o)
     }
@@ -837,6 +1002,11 @@ struct Pane[M] {
     side: List[Str],
     // the field over the sidebar: its text and hint, or nothing
     search: List[Str],
+    // the title the view gives it, and the place that is being named
+    name: List[Str],
+    naming: List[Str],
+    // the bar beside a selection
+    marks: List[Str],
     shown: Shown[M],
 }
 
@@ -870,6 +1040,18 @@ fn windows[M](n: Node[M]) -> (Node[M], List[Beyond[M]]) {
             let (x, ws) = windows(x)
             (Searched(s, hint, f, x), ws)
         },
+        Titled(title, under, x) => {
+            let (x, ws) = windows(x)
+            (Titled(title, under, x), ws)
+        },
+        Naming(i, s, f, x) => {
+            let (x, ws) = windows(x)
+            (Naming(i, s, f, x), ws)
+        },
+        Marks(ts, x) => {
+            let (x, ws) = windows(x)
+            (Marks(ts, x), ws)
+        },
         _ => (n, []),
     }
 }
@@ -901,13 +1083,19 @@ fn draw[M](panes: List[Pane[M]], n: Node[M], mut o: Out) -> List[Pane[M]] {
 }
 
 fn pane[M](was: Option[Pane[M]], id: Int, key: Str, title: Str, n: Node[M], mut o: Out) -> Pane[M] {
-    let fields = sent(menus(n))
-    if fields != (was.map(|p| p.menus) ?? []) {
+    let mut fields = was.map(|p| p.menus) ?? []
+    // seldom new, and there may be hundreds of lines
+    if !as_sent(n, fields) {
+        fields = sent(menus(n))
         op(mut o, ["M", "{id}"] + fields)
     }
     let bar = sent(tools(n))
     if bar != (was.map(|p| p.tools) ?? []) {
         op(mut o, ["B", "{id}"] + bar)
+    }
+    let by = sent(marks(n))
+    if by != (was.map(|p| p.marks) ?? []) {
+        op(mut o, ["Z", "{id}"] + by)
     }
     let side = places(n)
     if side != (was.map(|p| p.side) ?? []) {
@@ -917,7 +1105,17 @@ fn pane[M](was: Option[Pane[M]], id: Int, key: Str, title: Str, n: Node[M], mut 
     if search != (was.map(|p| p.search) ?? []) {
         op(mut o, ["Q", "{id}"] + search)
     }
-    Pane { id: id, key: key, title: title, menus: fields, tools: bar, side: side, search: search, shown: redraw(id, was.map(|p| p.shown), n, mut o) }
+    let name = named(n)
+    if name != [] && name != (was.map(|p| p.name) ?? []) {
+        op(mut o, ["W", "{id}"] + name)
+    }
+    let shown = redraw(id, was.map(|p| p.shown), n, mut o)
+    // last, as it takes the keys from what the window shows
+    let at = naming(n).map(|x| ["{x.0}", x.1]) ?? []
+    if at != (was.map(|p| p.naming) ?? []) {
+        op(mut o, ["L", "{id}"] + at)
+    }
+    Pane { id: id, key: key, title: title, menus: fields, tools: bar, side: side, search: search, name: name, naming: at, marks: by, shown: shown }
 }
 
 // What the state's view has in window `id` now.
@@ -962,6 +1160,17 @@ fn said[M](panes: List[Pane[M]], id: Int, seq: Int, value: Int, text: Str, lates
             }
             return Some(f(what))
         },
+        Editor(d, _, f) => {
+            if value != (o.texts.get(id) ?? 0) {
+                o.live[id] = { o.live.get(id) ?? Live { text: d.text, value: 0, from: d.from, to: d.to, seq: seq } with seq: seq }
+                return None
+            }
+            if let Some(Edited(s, from, to)) = input(8, text) {
+                o.live[id] = Live { text: s, value: 0, from: from, to: to, seq: seq }
+                return Some(f(s, from, to))
+            }
+            return None
+        },
         _ => {},
     }
     o.live[id] = Live { text: text, value: value, from: 0, to: 0, seq: seq }
@@ -970,6 +1179,7 @@ fn said[M](panes: List[Pane[M]], id: Int, seq: Int, value: Int, text: Str, lates
         Check(_, _, f) => Some(f(value != 0)),
         Choice(_, _, f) => Some(f(value)),
         Rows(items, _, f) if value >= 0 && value < items.len() => Some(f(value)),
+        Listed(ps, _, f) if value >= 0 && value < ps.len() => Some(f(value)),
         _ => None,
     }
 }
@@ -1049,6 +1259,50 @@ fn sent[M](lines: List[Choosable[M]]) -> List[Str] {
     out
 }
 
+// Whether the menus are as they went to the window: `sent(menus(n)) == had`,
+// without the lists.
+fn as_sent[M](n: Node[M], had: List[Str]) -> Bool {
+    match n {
+        Menus(ms, _) => {
+            let mut at = 0
+            for m in ms {
+                if !menu_as(m, had, mut at) { return false }
+            }
+            at == had.len()
+        },
+        Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) => as_sent(x, had),
+        _ => had.is_empty(),
+    }
+}
+
+// The fields at `at`, which goes past them.
+fn line_as(had: List[Str], mut at: Int, kind: Str, text: Str, keys: Str, how: Str) -> Bool {
+    let i = at
+    at = at + 4
+    at <= had.len() && had[i] == kind && had[i + 1] == text && had[i + 2] == keys && had[i + 3] == how
+}
+
+fn menu_as[M](m: Menu[M], had: List[Str], mut at: Int) -> Bool {
+    let Menu(title, entries) = m
+    if !line_as(had, mut at, "<", title, "", "u") { return false }
+    for e in entries {
+        if !entry_as(e, true, had, mut at) { return false }
+    }
+    line_as(had, mut at, ">", "", "", "")
+}
+
+fn entry_as[M](e: Entry[M], on: Bool, had: List[Str], mut at: Int) -> Bool {
+    match e {
+        Item(text, keys, _) => line_as(had, mut at, "i", text, keys, if on { "u" } else { "" }),
+        Tick(text, keys, ticked, _) => line_as(had, mut at, "k", text, keys, if on {
+            if ticked { "ut" } else { "u" }
+        } else if ticked { "t" } else { "" }),
+        Off(x) => entry_as(x, false, had, mut at),
+        Line => line_as(had, mut at, "-", "", "", ""),
+        Submenu(m) => menu_as(m, had, mut at),
+    }
+}
+
 fn listed[M](m: Menu[M], mut out: List[Choosable[M]]) {
     let Menu(title, entries) = m
     out.push(Choosable { fields: ("<", title, "", "u"), msg: None })
@@ -1113,30 +1367,45 @@ fn menus[M](n: Node[M]) -> List[Choosable[M]] {
             }
             out
         },
-        Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) => menus(x),
+        Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) => menus(x),
         _ => [],
     }
 }
 
 // ---------- toolbar and sidebar ----------
 
-// The toolbar as the backends know it: "a" is a button and "-" is room; the
-// icon's names; the text; "u" when it can be used.
+// The toolbar as the backends know it: "a" is a button, "m" one of those of
+// which one is on, and "-" is room; the icon's names; the text; "u" when it
+// can be used and "t" when it is on.
 fn tools[M](n: Node[M]) -> List[Choosable[M]] {
     match n {
-        Toolbar(ts, _) => ts.map(|t| match t {
-            Action(i, s, m) => Choosable { fields: ("a", drawn(i), s, "u"), msg: Some(m) },
-            NoAction(i, s) => Choosable { fields: ("a", drawn(i), s, ""), msg: None },
-            Space => Choosable { fields: ("-", "", "", ""), msg: None },
-        }),
-        Menus(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) => tools(x),
+        Toolbar(ts, _) => buttons(ts),
+        Menus(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) => tools(x),
         _ => [],
     }
 }
 
-// The message of the toolbar's button that was number `i` and says `text`.
-fn used[M](n: Node[M], i: Int, text: Str) -> Option[M] {
-    let c = tools(n).get(i)?
+fn buttons[M](ts: List[Tool[M]]) -> List[Choosable[M]] {
+    ts.map(|t| match t {
+        Action(i, s, m) => Choosable { fields: ("a", drawn(i), s, "u"), msg: Some(m) },
+        Mode(i, s, on, m) => Choosable { fields: ("m", drawn(i), s, if on { "ut" } else { "u" }), msg: Some(m) },
+        NoAction(i, s) => Choosable { fields: ("a", drawn(i), s, ""), msg: None },
+        Space => Choosable { fields: ("-", "", "", ""), msg: None },
+    })
+}
+
+// The bar beside a selection, which is to the backends as a toolbar is.
+fn marks[M](n: Node[M]) -> List[Choosable[M]] {
+    match n {
+        Marks(ts, _) => buttons(ts),
+        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) => marks(x),
+        _ => [],
+    }
+}
+
+// The message of the button of these that was number `i` and says `text`.
+fn used[M](all: List[Choosable[M]], i: Int, text: Str) -> Option[M] {
+    let c = all.get(i)?
     if c.fields.2 == text { c.msg } else { None }
 }
 
@@ -1148,7 +1417,7 @@ fn places[M](n: Node[M]) -> List[Str] {
             let (icon, title, count) = line(p)
             [icon, title, count]
         }),
-        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) => places(x),
+        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) => places(x),
         _ => [],
     }
 }
@@ -1157,7 +1426,25 @@ fn places[M](n: Node[M]) -> List[Str] {
 fn searched[M](n: Node[M]) -> Option[(Str, Str, fn(Str) -> M)] {
     match n {
         Searched(s, hint, f, _) => Some((s, hint, f)),
-        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) => searched(x),
+        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) => searched(x),
+        _ => None,
+    }
+}
+
+// The window's title and what is beside it, or [].
+fn named[M](n: Node[M]) -> List[Str] {
+    match n {
+        Titled(title, under, _) => [title, under],
+        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Naming(_, _, _, x) | Marks(_, x) => named(x),
+        _ => [],
+    }
+}
+
+// The place whose name is being written: which, its name, and the message.
+fn naming[M](n: Node[M]) -> Option[(Int, Str, fn(Option[Str]) -> M)] {
+    match n {
+        Naming(i, s, f, _) => Some((i, s, f)),
+        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Marks(_, x) => naming(x),
         _ => None,
     }
 }
@@ -1166,7 +1453,15 @@ fn searched[M](n: Node[M]) -> Option[(Str, Str, fn(Str) -> M)] {
 fn gone[M](n: Node[M], i: Int, title: Str) -> Option[M] {
     match n {
         Sidebar(ps, _, f, _) => if ps.get(i).map(|p| line(p).1) == Some(title) { Some(f(i)) } else { None },
-        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) => gone(x, i, title),
+        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) => gone(x, i, title),
+        _ => None,
+    }
+}
+
+fn arrived[M](n: Node[M], i: Int) -> Option[M] {
+    match n {
+        Sidebar(_, _, f, _) => Some(f(i)),
+        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) => arrived(x, i),
         _ => None,
     }
 }
@@ -1176,6 +1471,47 @@ fn gone[M](n: Node[M], i: Int, title: Str) -> Option[M] {
 fn chosen[M](lines: List[Choosable[M]], i: Int, text: Str) -> Option[M] {
     let c = lines.get(i)?
     if c.fields.1 == text { c.msg } else { None }
+}
+
+// ---------- fonts ----------
+
+// Use the program's own font where the platform's fixed-width one would be:
+// in `Coded`, `Editor` and `Text`. Each of `files` is a TrueType or OpenType
+// font's bytes, as `embed_bytes` gives them; which is the bold and which the
+// italic is read from them, and a face that is in none stays the platform's.
+// Call it before `run`. It needs the window's grant and installs nothing.
+// On Linux code stays in the desktop's font.
+pub fn code_font(ui: Ui, files: List[Bytes]) -> Result[(), IoError] {
+    if !ui.allows("window") {
+        return Err(Denied("ui: windows are not granted (--grant ui=window)"))
+    }
+    for f in files {
+        if limen_ui_font(f, f.len()) < 1 {
+            return Err(Failed("ui: this is not a font"))
+        }
+    }
+    Ok(())
+}
+
+// ---------- colours ----------
+
+// Give colours of the program's own to inks that are the platform's: each with
+// one for light windows and one for dark, both `Rgb`. They are used wherever
+// the ink is, and on Apple's systems `Paper` is the ground of the window and
+// of an `Editor` too, `Plain` its text, and `Accent` marks the place the
+// sidebar is at. Call it before `run`; it needs the window's grant.
+pub fn palette(ui: Ui, own: List[(Ink, Ink, Ink)]) -> Result[(), IoError] {
+    if !ui.allows("window") {
+        return Err(Denied("ui: windows are not granted (--grant ui=window)"))
+    }
+    for (ink, light, dark) in own {
+        let (which, a, b) = (coloured(ink).0, coloured(light).0, coloured(dark).0)
+        if which >= 0 || a < 0 || b < 0 {
+            return Err(Failed("ui: a palette gives a named ink two `Rgb`s"))
+        }
+        limen_ui_ink(which, a, b)
+    }
+    Ok(())
 }
 
 // ---------- the window ----------
@@ -1198,7 +1534,7 @@ pub fn run[S, M](ui: Ui, title: Str, first: S, inbox: Chan[M], view: fn(S) -> No
     // however this ends, a cancelled task included, the window goes
     defer limen_ui_close()
     let mut state = first
-    let mut o = Out { ops: [], next: 0, live: map(), heard: map(), asked: None }
+    let mut o = Out { ops: [], next: 0, live: map(), heard: map(), texts: map(), asked: None }
     let mut panes = draw([], view(state), mut o)
     flush(mut o)
     // the window has taken in the last changes; until then steps gather
@@ -1241,8 +1577,21 @@ pub fn run[S, M](ui: Ui, title: Str, first: S, inbox: Chan[M], view: fn(S) -> No
                         panes = panes.map(|p| if p.id == seq { { p with search: [text] + p.search.skip(1) } } else { p })
                         dirty = true
                         content(panes, seq, view(state)).flat_map(|n| searched(n)).map(|x| (x.2)(text))
+                    } else if id == -9 {
+                        // it is over in the window, whatever comes of it
+                        panes = panes.map(|p| if p.id == seq { { p with naming: [] } } else { p })
+                        dirty = true
+                        content(panes, seq, view(state)).flat_map(|n| naming(n)).map(|x| (x.2)(if value == 1 { Some(text) } else { None }))
                     } else if id == -5 {
-                        content(panes, seq, view(state)).flat_map(|n| used(n, value, text))
+                        // the view has the last word on which way is on
+                        panes = panes.map(|p| if p.id == seq { { p with tools: [] } } else { p })
+                        dirty = true
+                        content(panes, seq, view(state)).flat_map(|n| used(tools(n), value, text))
+                    } else if id == -10 {
+                        // the view has the last word on what is on
+                        panes = panes.map(|p| if p.id == seq { { p with marks: [""] } } else { p })
+                        dirty = true
+                        content(panes, seq, view(state)).flat_map(|n| used(marks(n), value, text))
                     } else if id == -6 {
                         // the view has the last word on where it is
                         panes = panes.map(|p| if p.id == seq { { p with side: ["", "{value}"] } } else { p })
@@ -1473,14 +1822,15 @@ fn act[S, M](mut self: Trial[S, M], pick: fn(Node[M]) -> Option[M]) -> Bool {
     false
 }
 
-// Press the button, the toolbar's too, or tick or untick the box, that says
+// Press the button, the toolbar's and those beside a selection too, or tick
+// or untick the box, that says
 // `text`; false when there is none in use.
 pub fn click[S, M](mut self: Trial[S, M], text: Str) -> Bool {
     self.act(|n| match n {
         Button(s, m) | DefaultButton(s, m) | IconButton(_, s, m) if s == text => Some(m),
         Check(s, on, f) if s == text => Some(f(!on)),
         _ => None,
-    }) || self.first(|n| tools(n).filter(|c| c.fields.2 == text).flat_map(|c| match c.msg {
+    }) || self.first(|n| (tools(n) + marks(n)).filter(|c| c.fields.2 == text).flat_map(|c| match c.msg {
         Some(m) => [m],
         None => [],
     }).get(0))
@@ -1500,6 +1850,15 @@ pub fn click_at[S, M](mut self: Trial[S, M], text: Str, x: Float, y: Float) -> B
 pub fn hear[S, M](mut self: Trial[S, M], text: Str, what: Input) -> Bool {
     self.act(|n| match n {
         Canvas(_, s, _, f) if s == text => Some(f(what)),
+        _ => None,
+    })
+}
+
+// Leave the editor that `words` says the words for with `text`, and what is
+// selected in it, in bytes; false when there is none in use.
+pub fn write[S, M](mut self: Trial[S, M], words: Str, text: Str, from: Int, to: Int) -> Bool {
+    self.act(|n| match n {
+        Editor(_, s, f) if s == words => Some(f(text, from, to)),
         _ => None,
     })
 }
@@ -1564,17 +1923,22 @@ pub fn close_window[S, M](mut self: Trial[S, M], title: Str) -> Bool {
 pub fn choose[S, M](mut self: Trial[S, M], text: Str) -> Bool {
     self.act(|n| match n {
         Choice(items, _, f) | Rows(items, _, f) => list.index_of(items, text).map(|i| f(i)),
+        Listed(ps, _, f) => list.index_of(ps.map(|p| title_of(p)), text).map(|i| f(i)),
         _ => None,
     }) || self.first(|n| {
         let at = titles(n)
-        list.index_of(at, text).flat_map(|i| gone(n, i, text))
+        list.index_of(at, text).flat_map(|i| arrived(n, i))
     })
 }
 
+// Write `text` as the name of the sidebar's place that is being named, or
+// give up with None; false when none is.
+pub fn name[S, M](mut self: Trial[S, M], text: Option[Str]) -> Bool { self.first(|n| naming(n).map(|x| (x.2)(text))) }
+
 fn titles[M](n: Node[M]) -> List[Str] {
     match n {
-        Sidebar(ps, _, _, _) => ps.map(|p| line(p).1),
-        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) => titles(x),
+        Sidebar(ps, _, _, _) => ps.map(|p| title_of(p)),
+        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) => titles(x),
         _ => [],
     }
 }
@@ -1585,6 +1949,6 @@ pub fn shows[S, M](self: Trial[S, M], text: Str) -> Bool {
     let v = self.view
     everything(v(self.state)).any(|x| {
         let f = face(x.0)
-        f.edit.map(|e| e.text) == Some(text) || f.text == text && f.kind != "c" && f.kind != "r" && f.kind != "s" || f.items.contains(text)
+        f.edit.map(|e| e.text) == Some(text) || f.text == text && f.kind != "c" && f.kind != "r" && f.kind != "s" || f.items.any(|s| s == text || s.contains("\u{1f}") && s.split("\u{1f}").skip(1).any(|part| part.trim() == text))
     })
 }

@@ -30,6 +30,20 @@ static NSMenuItem *line(NSMenu *m, NSInteger tag) {
   }
   return nil;
 }
+// The line that a step names, by its number or its words.
+static NSMenuItem *titled(NSMenu *m, NSString *s) {
+  for (NSMenuItem *it in m.itemArray) {
+    if (it.representedObject && [it.title isEqual:s]) return it;
+    NSMenuItem *in = it.submenu ? titled(it.submenu, s) : nil;
+    if (in) return in;
+  }
+  return nil;
+}
+static NSMenuItem *said(const char *c) {
+  if (*c >= '0' && *c <= '9') return line(NSApp.mainMenu, atoi(c));
+  size_t n = strcspn(c, ";");
+  return titled(NSApp.mainMenu, [[NSString alloc] initWithBytes:c length:n encoding:NSUTF8StringEncoding]);
+}
 // A key pressed in the window: a canvas's step "n", as "S-Left" or "a", with
 // S- for shift, A- for option and C- for command before it.
 static void key(NSWindow *x, const char *name) {
@@ -83,15 +97,39 @@ static void on_canvas(LimenCanvas *v, char step, const char *text) {
 }
 static void act(const char *c) {
   if (c[0] == 'm') {
-    NSMenuItem *it = line(NSApp.mainMenu, atoi(c + 1));
+    NSMenuItem *it = said(c + 1);
     if (it) [it.menu performActionForItemAtIndex:[it.menu indexOfItem:it]];
     else fprintf(stderr, "ui drive: no menu line %s\n", c + 1);
     return;
   }
+  if (c[0] == 'j') {
+    for (NSView *k in nth('e', 0).inner.subviews)
+      if ([k isKindOfClass:LimenBar.class] && !k.hidden)
+        for (NSButton *b in ((LimenBar *)k).row.arrangedSubviews) if ([b isKindOfClass:NSButton.class] && b.tag == atoi(c + 1)) { [b performClick:nil]; return; }
+    fprintf(stderr, "ui drive: no button %s beside a selection\n", c + 1);
+    return;
+  }
   if (c[0] == 'b') {
     for (NSToolbarItem *it in ui_window.toolbar.items)
-      if (it.action == @selector(tool:) && it.tag == atoi(c + 1) && it.enabled) { [NSApp sendAction:it.action to:it.target from:it]; return; }
+      if ([it isKindOfClass:NSToolbarItemGroup.class]) {
+        NSToolbarItemGroup *g = (NSToolbarItemGroup *)it;
+        NSInteger k = atoi(c + 1) - g.itemIdentifier.integerValue;
+        if (k < 0 || k >= (NSInteger)g.subitems.count) continue;
+        g.selectedIndex = k;
+        [NSApp sendAction:g.action to:g.target from:g];
+        return;
+      } else if (it.action == @selector(tool:) && it.tag == atoi(c + 1) && it.enabled) { [NSApp sendAction:it.action to:it.target from:it]; return; }
     fprintf(stderr, "ui drive: no button %s\n", c + 1);
+    return;
+  }
+  if (c[0] == 'y') {   // the place being named: its name and Enter, or "y" alone to give up
+    LimenWin *w = ui_wins[@0];
+    NSTextView *t = (NSTextView *)w.namer.currentEditor;
+    if (!t) { fprintf(stderr, "ui drive: nothing is being named\n"); return; }
+    if (c[1]) {
+      [t insertText:@(c + 1 + (c[1] == ' ')) replacementRange:NSMakeRange(0, t.string.length)];
+      [t insertNewline:nil];
+    } else [t doCommandBySelector:@selector(cancelOperation:)];
     return;
   }
   if (c[0] == 's') {
@@ -115,6 +153,11 @@ static void act(const char *c) {
       }   // fallthrough
     case 'k': [(NSButton *)u.inner performClick:nil]; break;
     case 'x': case 't':
+      if (c[1] == 'e') {
+        [u.inner.window makeFirstResponder:u.inner];
+        [(NSTextView *)u.inner insertText:text replacementRange:NSMakeRange(NSNotFound, 0)];
+        break;
+      }
       if (!((NSTextField *)u.inner).currentEditor) [u.inner.window makeFirstResponder:u.inner];
       [(NSTextView *)((NSTextField *)u.inner).currentEditor insertText:text replacementRange:NSMakeRange(NSNotFound, 0)];
       if (c[0] == 'x') act((char[]){ 'e', c[1], c[2], 0 });
@@ -128,6 +171,13 @@ static void act(const char *c) {
       if (![x performKeyEquivalent:e]) [x sendEvent:e];
       break;
     }
+    case 'h': {
+      int a = 0, b = 0;
+      sscanf(text, "%d %d", &a, &b);
+      ((NSTextView *)u.inner).selectedRange = NSMakeRange((NSUInteger)a, (NSUInteger)(b - a));
+      break;
+    }
+    case 'z': [(LimenEditor *)u.inner undo:nil]; break;
     case 'p': picture(window(c[1] ? c[1] - '0' : 0)); break;
     case 'q': [window(c[1] ? c[1] - '0' : 0) performClose:nil]; break;
   }
@@ -146,7 +196,7 @@ static void tick(void) {
   if (since < (uint64_t)(ms - before) * NSEC_PER_MSEC || (waits && ui_acked <= acted && since < 5 * NSEC_PER_SEC)) return;
   if (!ui_window || !ui_acked) return;
   // a line that cannot be used may be waiting for a dialog's end
-  if (op[1] == 'm' && since < 20 * NSEC_PER_SEC && !line(NSApp.mainMenu, atoi(op + 2)).enabled) return;
+  if (op[1] == 'm' && since < 20 * NSEC_PER_SEC && !said(op + 2).enabled) return;
   char *end = strchr(op, ';');
   left = end ? end + 1 : op + strlen(op);
   if (end) *end = 0;
@@ -154,6 +204,10 @@ static void tick(void) {
   waits = op[1] != 'p' && strcmp(op + 1, "q") != 0;
   acted = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
   act(op + 1);
+  // AppKit ends a step to undo when it has handled an event, and a timer is
+  // none: without this one undo takes back all that was typed
+  [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0 timestamp:0
+                                  windowNumber:0 context:nil subtype:0 data1:0 data2:0] atStart:NO];
 }
 // ---------- in the helper that shows file dialogs ----------
 static char *picks;

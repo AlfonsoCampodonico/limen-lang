@@ -76,6 +76,8 @@ __attribute__((noreturn)) static void w_sb_oom(void) { fputs("panic: out of memo
 static void *w_sb_alloc(size_t n) { void *p = malloc(n ? n : 1); if (!p) w_sb_oom(); return p; }
 static char *w_sb_strndup(const char *s, size_t n) { char *p = strndup(s, n); if (!p) w_sb_oom(); return p; }
 
+/* A directory granted by a name of its own: `dir` is its real path. */
+typedef struct { char *name, *dir; int ro; } WFolder;
 /* UDP ports the grants name: all of them when `any`. */
 typedef struct { int any; int n; const int *ports; } WUdpPorts;
 typedef struct {
@@ -87,6 +89,8 @@ typedef struct {
   WUdpPorts udp_out;   /* with net: the ports UDP may be sent to */
   WUdpPorts udp_in;    /* with net: the ports UDP may be bound to */
   int ui;              /* the program shows windows (the ui module) */
+  const WFolder *folders; /* more directories; never with exec */
+  int nfolders;
 } WSandboxSpec;
 
 /* The programs Exec may start, as files: each granted name resolved as
@@ -560,6 +564,7 @@ static int w_sandbox_enter(const WSandboxSpec *s, char *err, size_t en) {
   /* writing: the Fs directory (unless read-only), the temp directory with Exec, and devices */
   w_sb_put(&b, "(deny file-write* (require-not (require-any (literal \"/dev/null\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\") (regex #\"^/dev/fd/\")");
   if (!s->fs_ro) w_sb_subpath(&b, s->fs_root);
+  for (int i = 0; i < s->nfolders; i++) if (!s->folders[i].ro) w_sb_subpath(&b, s->folders[i].dir);
   w_sb_subpath(&b, tmp);
   w_sb_subpath(&b, utmp);
   w_sb_put(&b, ")))\n");
@@ -570,6 +575,7 @@ static int w_sandbox_enter(const WSandboxSpec *s, char *err, size_t en) {
   for (int i = 0; sys[i]; i++) w_sb_subpath(&b, sys[i]);
   w_sb_subpath(&b, dev);
   w_sb_subpath(&b, s->fs_root);
+  for (int i = 0; i < s->nfolders; i++) w_sb_subpath(&b, s->folders[i].dir);
   w_sb_subpath(&b, tmp);
   w_sb_subpath(&b, utmp);
   w_sb_subpath(&b, cert_dir);
@@ -821,6 +827,7 @@ static int w_landlock(const WSandboxSpec *s, char *err, size_t en) {
   /* the graphics card, which windows are drawn with */
   if (s->ui) bad |= w_ll_allow(rs, "/dev/dri", W_LL_READ_FILE | W_LL_READ_DIR | W_LL_WRITE_FILE, handled);
   if (s->fs_root) bad |= w_ll_allow(rs, s->fs_root, s->fs_ro ? (W_LL_READ_FILE | W_LL_READ_DIR) : (handled & ~no_exec), handled);
+  for (int i = 0; i < s->nfolders; i++) bad |= w_ll_allow(rs, s->folders[i].dir, s->folders[i].ro ? (W_LL_READ_FILE | W_LL_READ_DIR) : (handled & ~no_exec), handled);
   if (progs) for (char **p = progs; *p; p++) bad |= w_ll_allow(rs, *p, W_LL_READ_FILE | W_LL_EXECUTE, handled);
   w_sb_free_progs(progs);
   /* OpenSSL's trust store may be named by the environment */
@@ -1030,7 +1037,17 @@ static char *w_fs_norm(const char *rel, size_t len, WFsErr *e) {
 static pthread_mutex_t w_fs_top_mu = PTHREAD_MUTEX_INITIALIZER;
 static char *w_fs_top_path;
 static int w_fs_top_cached = -1;
+/* those of the other granted directories, each opened once */
+static struct { char *path; int fd; } *w_fs_tops;
+static int w_fs_ntops;
+static void w_fs_top_more(const char *dir) {
+  w_fs_tops = realloc(w_fs_tops, sizeof *w_fs_tops * (size_t)(w_fs_ntops + 1));
+  if (!w_fs_tops) w_sb_oom();
+  w_fs_tops[w_fs_ntops].path = w_sb_strndup(dir, strlen(dir));
+  w_fs_tops[w_fs_ntops++].fd = open(dir, W_FS_DIRFLAGS);
+}
 static int w_fs_top_fd(const char *top) {
+  for (int i = 0; i < w_fs_ntops; i++) if (w_fs_tops[i].fd >= 0 && strcmp(w_fs_tops[i].path, top) == 0) return w_fs_tops[i].fd;
   pthread_mutex_lock(&w_fs_top_mu);
   if (!w_fs_top_path || strcmp(w_fs_top_path, top) != 0) {
     int fd = open(top, W_FS_DIRFLAGS);
