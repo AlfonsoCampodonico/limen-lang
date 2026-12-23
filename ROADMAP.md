@@ -970,6 +970,11 @@ Done:
   above went from 3.8 s to 0.7 s; a clean build takes as long as it did
   with gcc, and about a quarter less with clang, which release builds on
   Linux now use when it is installed and `CC` is not set.
+- After an edit to the bodies of functions a release build loads and
+  checks only the edited modules and those they use, as a development
+  build does. An edit to the program above went from 1.27 s to 0.46 s
+  (Go: 0.27 s on the same machine). About 0.3 s of it is clang at -O3 on
+  the edited module, and 0.07 s the link.
 - `limen` holds the runtime already compiled, and writes the code that
   starts a program itself. The first build of a small program on a new
   machine runs the C compiler only to link: 0.13 s instead of 1.1 s for a

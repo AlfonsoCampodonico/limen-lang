@@ -1,0 +1,8 @@
+use url
+
+fn main(root: Root) {
+    match url.parse("http://a:b@two/d") {
+        Ok(u) => root.stdout.print(u.host),
+        Err(e) => root.stdout.print(e),
+    }
+}
