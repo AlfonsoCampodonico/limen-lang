@@ -306,6 +306,7 @@ fn ty(t: ast.TyExpr) -> Str {
         TyInt(n) => n.to_str(),
         TyName("dyn", [i]) => "dyn " + ty(i),
         TyName(n, args) if ast.is_tuple_name(n) => "(" + args.map(ty).join(", ") + ")",
+        TyName("#errors", args) => args.map(ty).join(" | "),
         TyName(n, []) => n,
         TyName("#unit", _) => ast.unit_text(ast.unit_factors(t)),
         TyName(n, args) => n + "[" + args.map(ty).join(", ") + "]",
@@ -321,12 +322,27 @@ fn ty(t: ast.TyExpr) -> Str {
     }
 }
 
+// A type between a closure's bars, where an error set needs parentheses.
+fn in_bars(t: ast.TyExpr) -> Str {
+    let text = ty(t)
+    if ends_in_set(t) { "(" + text + ")" } else { text }
+}
+
+// Whether a `|` in `t` is outside any brackets.
+fn ends_in_set(t: ast.TyExpr) -> Bool {
+    match t.desc {
+        TyName("#errors", _) => true,
+        TyFn(_, r) => ends_in_set(r),
+        _ => false,
+    }
+}
+
 // A closure parameter: `x`, `x: T` or `mut x: T`.
 fn closure_param(p: ast.ClosureParam) -> Str {
     match p.ty {
         Some(t) => match t.desc {
-            TyMut(inner) => "mut " + p.name + ": " + ty(inner),
-            _ => p.name + ": " + ty(t),
+            TyMut(inner) => "mut " + p.name + ": " + in_bars(inner),
+            _ => p.name + ": " + in_bars(t),
         },
         None => p.name,
     }

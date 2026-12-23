@@ -1,0 +1,42 @@
+struct A {
+    n: Int,
+}
+
+fn message(self: A) -> Str { "a{self.n}" }
+
+struct B {
+    n: Int,
+}
+
+fn message(self: B) -> Str { "b{self.n}" }
+
+enum C {
+    X(Int),
+    Y,
+}
+
+fn message(self: C) -> Str { "c" }
+
+enum D {
+    X(Int),
+    Z,
+}
+
+fn message(self: D) -> Str { "d" }
+
+struct NoErr {
+    n: Int,
+}
+
+struct G[T] {
+    v: T,
+}
+
+fn message[T](self: G[T]) -> Str { "g" }
+
+@derive(shape)
+struct Q {
+    e: A | Str,
+}
+
+fn main(root: Root) {}

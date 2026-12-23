@@ -1,0 +1,15 @@
+type LoadError = IoError | ParseError
+
+type Any = LoadError
+type Long = IoError |
+    http.Timeout |
+    List[Int | Str]
+
+fn load(fs: Fs, g: fn(A | B) -> A | B) -> Result[Int, IoError | ParseError] {
+    let e: A|B = x
+    let f = |e: (A | B), n: Option[A | B], k: fn(A | B) -> A| e.message()
+    match e {
+        Err(http.Timeout(t)) | Err(ParseError { line: t }) => 1,
+        Err(other) => 2,
+    }
+}

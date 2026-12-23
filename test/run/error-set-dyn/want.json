@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "error-set-dyn.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0168",
+  "says": "use it instead of the set"
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "error-set-tasks.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "0t0 Some(\"root of 0\")\ng 1 None\nc X(2) None\ny or str None\ny or str None\n5t5 Some(\"root of 5\")\nbig g 6 None\nc X(7) None\ny or str None\ny or str None\nlater Err(\"deep\") Err(Y) Ok(1) Err(X(2))\nOk(2) Err(WrappedError { context: \"at 3\", inner: Y })\nErr(\"[1\") [Y, Y] [\"a0[\\\"t0\\\"]\", \"c\", \"c\", \"c\", \"s4\", \"a5[\\\"t5\\\"]\"] true\n",
+  "stderr": "",
+  "exit": 0
+}

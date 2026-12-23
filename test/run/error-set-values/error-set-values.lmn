@@ -1,0 +1,71 @@
+struct A {
+    n: Int,
+}
+
+fn message(self: A) -> Str { "a{self.n}" }
+
+fn message(self: B) -> Str { "b" }
+
+enum B {
+    P,
+    Q(Str),
+}
+
+type S = A | B | Str
+
+struct Box {
+    e: S,
+    es: List[S],
+    o: Option[S],
+}
+
+enum W {
+    One(S),
+    Two(S, Int),
+}
+
+fn mk(n: Int) -> S {
+    if n == 0 { return A { n } }
+    match n {
+        1 => P,
+        2 => "two",
+        _ => A { n },
+    }
+}
+
+fn dflt(e: S = "five") -> Str { e.message() }
+
+fn twice(g: fn(Int) -> S) -> Str { g(0).message() + g(1).message() }
+
+fn gen() -> Iter[S] {
+    yield A { n: 1 }
+
+    yield "y"
+}
+
+fn both() -> Result[Result[Int, S], A | B] { Ok(Err("in")) }
+
+fn main(root: Root) {
+    let mut e: S = "x"
+    e = A { n: 2 }
+    let mut xs: List[S] = []
+    xs.push("p")
+    xs.push(Q("q"))
+    xs[0] = A { n: 7 }
+    let nest: List[List[S]] = [["a", A { n: 1 }], []]
+    let t: (Int, S) = (1, "t")
+    let b = Box { e: "b", es: ["c", P], o: Some(Q("w")) }
+    let b2 = { b with e: P }
+    let w = One("w")
+    let w2: W = Two(A { n: 3 }, 1)
+    root.stdout.print("{e} {xs} {nest} {t} {b} {b2} {w} {w2}")
+    root.stdout.print(twice(|n| if n == 0 { "zero" } else { P }) + twice(mk) + dflt() + dflt("d") + dflt(e: P))
+    for i in 0..<4 { root.stdout.print("{mk(i)}") }
+    for x in gen() { root.stdout.print("{x}") }
+    root.stdout.print("{both()}")
+    let n: A | Str = "small"
+    let big: S = n
+    let r: Result[Int, A | Str] = Err(n)
+    let r2: Result[Int, S] = Err(n)
+    root.stdout.print("{big} {r} {r2}")
+}

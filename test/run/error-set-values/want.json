@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "error-set-values.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "A { n: 2 } [A { n: 7 }, Q(\"q\")] [[\"a\", A { n: 1 }], []] (1, \"t\") Box { e: \"b\", es: [\"c\", P], o: Some(Q(\"w\")) } Box { e: P, es: [\"c\", P], o: Some(Q(\"w\")) } One(\"w\") Two(A { n: 3 }, 1)\nzeroba0bfivedb\nA { n: 0 }\nP\ntwo\nA { n: 3 }\nA { n: 1 }\ny\nOk(Err(\"in\"))\nsmall Err(\"small\") Err(\"small\")\n",
+  "stderr": "",
+  "exit": 0
+}

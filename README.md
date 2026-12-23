@@ -132,6 +132,8 @@ where Go is still ahead).
 - Units of measure: `Int[ms]`, `5s`, `unit cpu = 1000 mcpu`. Adding
   milliseconds to bytes does not compile, and units cost nothing at run
   time.
+- Error sets: `Result[Config, IoError | ParseError]` says which errors a
+  function returns, and a `match` has to handle each.
 - Contracts: `requires` and `ensures` on functions.
 - Tagged strings: `sql"... where id = {id}"` makes a parameterized query and
   `html"<p>{name}</p>"` escapes, so injection can't be written by accident.

@@ -216,6 +216,7 @@ pub fn show(self: Subst, t: Ty) -> Str {
         TList(a) => "List[{self.show(a)}]",
         TFn(ps, r) => "fn({all(ps)}) -> {self.show(r)}",
         TNamed(n, args) if ast.is_tuple_name(n) => "({all(args)})",
+        TNamed(n, args) if ast.is_errors_name(n) => args.map(|x| self.show(x)).join(" | "),
         TNamed(n, []) => n,
         TNamed(n, args) => "{n}[{all(args)}]",
         TCap(c) => c,
@@ -588,6 +589,13 @@ pub fn chan_kind(self: Subst, t: Ty) -> Option[Str] {
 pub fn has_refined(self: Subst, t: Ty) -> Bool {
     self.exists(t, |u| match self.repr(u) {
         TRefined(_, _) | TUnits(_, _) => true,
+        _ => false,
+    })
+}
+
+pub fn has_error_set(self: Subst, t: Ty) -> Bool {
+    self.exists(t, |u| match self.repr(u) {
+        TNamed(n, _) => ast.is_errors_name(n),
         _ => false,
     })
 }

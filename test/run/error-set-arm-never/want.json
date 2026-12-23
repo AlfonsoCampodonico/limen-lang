@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "error-set-arm-never.lmn",
+  "grants": [],
+  "args": [],
+  "code": "W0002",
+  "says": "this arm can never match"
+}

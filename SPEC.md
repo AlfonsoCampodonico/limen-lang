@@ -357,7 +357,7 @@ fn swap[T](p: Pair[T]) -> Pair[T] {
 - An alias can take type parameters, and must be given exactly that many (E0109). `pub type` exports it; other modules write `shapes.Path`.
 - It cannot contain itself, directly or through other aliases (E0116): `type Tree = List[Tree]` would never end; declare an enum for that.
 - It cannot reuse the name of another type or item in its module, or of a built-in type (E0106).
-- A method declared on an alias is a method on the type it stands for: `fn total(self: Counts)` is a method on `Map[Str, Int]`, private to its file like any method on a built-in type.
+- A method declared on an alias is a method on the type it stands for: `fn total(self: Counts)` is a method on `Map[Str, Int]`, private to its file like any method on a built-in type. An error set, `type LoadError = IoError | ParseError`, cannot have methods (below).
 
 ### Refined types
 
@@ -721,6 +721,47 @@ fn load(fs: Fs) -> Result[Config, dyn Error] {
 }
 ```
 
+### Error sets
+
+`Result[T, IoError | ParseError]` says exactly which errors a function can return. `A | B` is a type, an error set: a value of it is one of its errors, and a `match` on it is checked like one on an enum.
+
+```
+struct ParseError {
+    line: Int,
+}
+
+fn message(self: ParseError) -> Str {
+    "bad line {self.line}"
+}
+
+type LoadError = IoError | ParseError
+
+fn load(fs: Fs) -> Result[Config, LoadError] {
+    let text = fs.read("app.toml")?       // IoError
+    let cfg = parse(text)?                 // ParseError
+    Ok(cfg)
+}
+
+fn load_or_default(fs: Fs) -> Result[Config, ParseError] {
+    match load(fs) {
+        Ok(cfg) => Ok(cfg),
+        Err(IoError(_)) => Ok(default()),
+        Err(other) => Err(other),          // only ParseError is left
+    }
+}
+```
+
+- **Members** are structs, enums and `Str`, each satisfying `Error`. Anything else is E0168: a type parameter (which errors a set holds must be known where it is written), `dyn Error` (which holds any error by itself), a function, a list or a capability. So are two types that differ only in their type arguments, `Bad[Int] | Bad[Str]`, and more than 16 members.
+- **Order and repeats do not matter**: `A | B`, `B | A` and `A | B | A` are one type, and messages show its members by name. An alias or a set inside a set adds its members: with `LoadError` above, `LoadError | Str` is `IoError | ParseError | Str`. `A | A` is `A`.
+- **Going into a set** needs nothing written: one of its errors, or a smaller set, becomes the set where the set is expected (an argument, a field, a `let` with its type, a returned value, `Err(e)`, an item of a list), and `?` does the same with the error it returns (section 5). A whole `Result` does not change its type: with `r: Result[Int, ParseError]`, write `Ok(r?)`.
+- **Matching** names one of the errors, with a pattern for its value: `Err(IoError(e))`, `Err(grpc.Status(s))`, `Err(ParseError(_))`. A struct pattern works alone, `Err(ParseError { line })`, and so does a variant that only one of the set's enums has, `Err(Denied(why))`; one that several have is E0104. A `match` that leaves out an error, or a variant of one, is E0204 and names it.
+- **The errors left.** In a `match`, a name that takes the rest holds only the errors that no arm before it took: `other` above is a `ParseError`, and with two left it would be the set of those two. An arm with a guard takes nothing, and neither does a pattern that matches only some of an error's values. Inside an or-pattern, and in `if let`, `while let` and `let ... else`, a name holds the whole set.
+- **A set satisfies `Error`**: `e.message()` and `e.cause()` are those of the error it holds, `?` turns it into `dyn Error`, it can be the argument for `[E: Error]`, and `main` can return it. It has no other methods, and none can be declared on it (E0110).
+- **It prints** as the error it holds, `ParseError { line: 3 }`. Two values of a set are equal when they hold the same error with equal values.
+- **Where it is written**: the first `|` is on the line of the type before it. Between a closure's bars a set needs parentheses, `|e: (IoError | ParseError)| e.message()`, since a bare `|` ends the parameters. In a function's result it takes the rest of the type, `fn(Str) -> IoError | ParseError`.
+
+Use a set when a caller can act on the errors, and `dyn Error` when it only reports them, or adds context: `x? "reading config"` returns a `dyn Error`.
+
 ### main
 
 `main` must be one of:
@@ -880,7 +921,7 @@ group g {
 
 ### The `?` operator
 
-On a `Result[T, E]`, `e?` evaluates to the `Ok` value or returns `Err(e)` from the enclosing function, which must return `Result[_, E]` with the same `E`, or `Result[_, dyn Error]` when `E` satisfies `Error` (section 4); then the error converts to `dyn Error`. Any other error type is E0202, which offers to change the function's error type to `dyn Error` when both types satisfy `Error`. Convert errors by hand with `.map_error(|e| ...)`. On an `Option[T]`, `?` returns `None` from a function returning `Option`.
+On a `Result[T, E]`, `e?` evaluates to the `Ok` value or returns `Err(e)` from the enclosing function, which must return `Result[_, E]` with the same `E`, an error set that has every error of `E` (`Result[_, IoError | ParseError]`, section 4), or `Result[_, dyn Error]` when `E` satisfies `Error`; then the error converts to the set or to `dyn Error`. Any other error type is E0202, which offers to add what is missing to the function's error set, or to change its error type to `dyn Error` when both types satisfy `Error`. Convert errors by hand with `.map_error(|e| ...)`. On an `Option[T]`, `?` returns `None` from a function returning `Option`.
 
 A string after `?` on the same line adds context: `x? "reading config"` returns early with an error whose message is `reading config: <the error's message>` and whose `cause()` is the original error. The function must return `Result[_, dyn Error]` (E0202, with a fix that changes its error type), and the error must satisfy `Error`. The string can interpolate (`"reading {path}"`) and is built only when there is an error. On an `Option`, `opt? "no port set"` returns an error with that message and no cause, so a missing value becomes an error in one step. The wrapper is the prelude struct `WrappedError { context: Str, inner: dyn Error }`; the `errors` module (section 19) walks and prints the chain.
 
@@ -1150,6 +1191,7 @@ Used in `match` arms, and in `if let`, `while let` and `let` (section 6):
 | `Variant` (uppercase) | a payload-less variant |
 | `Variant(p1, p2)` | a variant, matching its payload against sub-patterns |
 | `Enum.Variant(...)` | a variant, qualified |
+| `ParseError(p)`, `grpc.Status(p)` | one of the errors of an error set, by the name of its type, matching it against `p` (section 4) |
 | `(p1, p2)` | a tuple, matching each item |
 | `[]`, `[p1, p2]` | a list of exactly that length, matching each item |
 | `[p1, ..]`, `[.., pn]`, `[p1, ..rest]` | a list at least that long; `..rest` binds the items it skips, as a list |
@@ -2387,6 +2429,8 @@ String interpolation and `to_str()` use these rules. At the top level a `Str` pr
 | capability | `<Net>` |
 | `secret.Secret` | `***`, and by itself in a string it is error E0201 (section 19, secret) |
 
+An error in an error set prints as it would by itself.
+
 ## 14. Optimizations that affect observable behavior
 
 The native backend may run a chain like `xs.filter(p).map(f).fold(z, g)` as one fused loop, interleaving the stages per element. It does this only when the earlier stages are pure closure literals, which capture no capability (nor a value holding one, section 9) and no function, except one held in a variable that is never reassigned and was given a pure closure literal or a top-level function (`let inc = |x| x + 1`, then `xs.map(|x| inc(x)).filter(...)`). The only observable difference is **which panic happens first** when more than one stage would panic. Everything else (results, output order, values) is the same.
@@ -2495,6 +2539,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0165 | a `unit` declaration that is not one: built in, counted in itself, less than 1 or too large (section 4) |
 | E0166 | a `bits` type that is not one: a base other than `UInt8` to `UInt64`, no fields, two that share a bit, one past the end, or one of a type that bits cannot be (section 4, Bits types) |
 | E0167 | a number written for a field of a `bits` type that has more bits than the field |
+| E0168 | an error set, `A \| B`, with a member that is not an error known by name, two types of one name, or more than 16 members (section 4) |
 | E0201 | type mismatch |
 | E0202 | misuse of `?` |
 | E0203 | `if` without `else` produces a value |
@@ -2595,7 +2640,8 @@ field      = { attr } [ "pub" ] IDENT ":" type { attr }   (* the attributes afte
            | [ "pub" ] [ IDENT "." ] UPPER [ "[" typearg { "," typearg } "]" ] ;   (* an embedded struct *)
 enum       = "enum" IDENT [ bgenerics ] "{" [ variant { sep variant } [ sep ".." ] [ "," ] | ".." [ "," ] ] "}" ;
 variant    = { attr } IDENT [ "(" type { "," type } ")" ] { attr } ;   (* on the variant's line *)
-type       = "dyn" bound                          (* an interface value *)
+type       = type1 { "|" type1 } ;               (* an error set; the first "|" on the same line *)
+type1      = "dyn" bound                          (* an interface value *)
            | "(" type "," type { "," type } ")"     (* a tuple *)
            | IDENT [ "." IDENT ] [ "[" typearg { "," typearg } "]" ]
            | numtype "[" units "]"                  (* a number with a unit; numtype is Int ... UInt64, Float, Float32 *)
@@ -2642,7 +2688,7 @@ primary    = ( INT | FLOAT ) [ IDENT ]             (* a unit right after a numbe
 selarm     = ( IDENT "=" expr | expr | "_" ) [ "if" expr ] "=>" expr ;
                                                 (* ch.recv(), ch.send(v) or clock.after(ms) *)
 init       = IDENT [ ":" expr ] ;
-cparam     = IDENT [ ":" type ] | "mut" IDENT ":" type ;   (* a `mut` closure parameter has its type *)
+cparam     = IDENT [ ":" type ] | "mut" IDENT ":" type ;   (* a `mut` closure parameter has its type; an error set in parentheses *)
 pattern    = alt { "|" alt } [ "as" IDENT ] ;  (* an or-pattern, named; not in `let`, `for` or a table test *)
 alt        = "_" | IDENT | [ "-" ] INT | STRING | "true" | "false"
            | IDENT [ "." IDENT ] [ "(" items ")" ]

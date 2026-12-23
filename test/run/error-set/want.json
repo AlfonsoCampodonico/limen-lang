@@ -1,0 +1,8 @@
+{
+  "kind": "exits",
+  "file": "error-set.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "ok 1\nOk(1) Ok(1) Ok(1)\nline 3\nErr(ParseError { line: 3 }) Err(ParseError { line: 3 }) Err(ParseError { line: 3 })\nParseError { line: 3 } bad line 3 <bad line 3> true\nbad line 3\nloading: bad line 3\ndenied no\nErr(Denied(\"no\")) Ok(0) Ok(-1)\nDenied(\"no\") denied: no <denied: no> true\ndenied: no\nloading: denied: no\ntimeout 5\nErr(web.Timeout { ms: 5 }) Err(ParseError { line: 3 }) Err(web.Timeout { ms: 5 })\nweb.Timeout { ms: 5 } timed out after 5 ms <timed out after 5 ms> true\ntimed out after 5 ms\nloading: timed out after 5 ms\nbusy\nErr(Busy) Err(ParseError { line: 3 }) Ok(-2)\nBusy busy <busy> true\nbusy\nloading: busy\nmissing page\nErr(NotFound(\"page\")) Err(ParseError { line: 3 }) Err(NotFound(\"page\"))\nNotFound(\"page\") no page <no page> true\nno page\nloading: no page\nstr plain\nErr(\"plain\") Err(ParseError { line: 3 }) Ok(-1)\nplain plain <plain> true\nplain\nloading: plain\nbad line 9f\n[ParseError { line: 1 }, Denied(\"x\")] false true\nbad line 1,denied: x\np3\n",
+  "exit": 1
+}
