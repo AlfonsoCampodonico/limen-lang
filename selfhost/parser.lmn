@@ -2325,7 +2325,8 @@ fn parse_test(p: Parser, kind: Str, number: Int) -> Parsed[ast.FnDecl] {
         },
     }
     // the capabilities the runner hands the test: `(fs: Fs, clock: Clock)`;
-    // `clock: virtual Clock` asks for a clock on virtual time
+    // `clock: virtual Clock` asks for a clock on virtual time, `net: virtual
+    // Net` for a network of the test's own
     let (params, p) = if p.is_sym("(") { comma_list(p.skip(), ")", test_param)? } else { ([], p) }
     // a property test: `for all (xs: List[Int], n: Int)`, inputs the runner makes up
     let is_forall = p.is_kw("for") && is_ident(p.next_kind(), "all") && is_symbol(p.kind_at(p.pos + 2), "(")
@@ -2346,7 +2347,7 @@ fn parse_test(p: Parser, kind: Str, number: Int) -> Parsed[ast.FnDecl] {
         test: Some(name),
         bench: kind == "bench",
         fuzz,
-        virtual: params.any(|x| x.virtual),
+        virtual: params.flat_map(|x| x.virtual),
         table,
         forall,
         contracts: [],
@@ -2433,10 +2434,10 @@ fn forall_input(p: Parser) -> Parsed[ast.Param] {
     Ok((ast.Param { name: name.text, span: name.span, ty, default: None, mutable: false }, p))
 }
 
-// A test's parameter, and whether it asked for virtual time.
+// A test's parameter, and its type's name if it asked for a virtual one.
 struct TestParam {
     param: ast.Param,
-    virtual: Bool,
+    virtual: List[Str],
 }
 
 fn test_param(p: Parser) -> Parsed[TestParam] {
@@ -2446,16 +2447,17 @@ fn test_param(p: Parser) -> Parsed[TestParam] {
         return Err(missing_type(name))
     }
     let p = p.skip()
-    let virtual = p.is_word("virtual")
-    if virtual {
+    let virtual = if p.is_word("virtual") {
         match p.next_kind() {
-            Ident("Clock") => (),
+            Ident(n) if ["Clock", "Net", "Listen"].contains(n) => [n],
             _ => {
-                return Err(error("E0003", p.span(), "only a test's clock can be virtual: `clock: virtual Clock`"))
+                return Err(error("E0003", p.span(), "a test can take a `virtual Clock`, a `virtual Net` and a `virtual Listen`, and nothing else virtual"))
             },
         }
+    } else {
+        []
     }
-    let (ty, p) = parse_type(if virtual { p.skip() } else { p })?
+    let (ty, p) = parse_type(if virtual.is_empty() { p } else { p.skip() })?
     Ok((TestParam { param: ast.Param { name: name.text, span: name.span, ty, default: None, mutable: false }, virtual }, p))
 }
 
@@ -2484,7 +2486,10 @@ fn parse_fn(p: Parser) -> Parsed[ast.Item] {
     let (params, p) = comma_list(p.need("(")?, ")", parse_fn_param)?
     let (ret, p) = parse_ret(p)?
     let (contracts, p) = parse_contracts(p)?
-    let (body, p) = if p.lazy && gs.is_empty() { skip_block(p)? } else { parse_block(p)? }
+    let (body, p) = if p.lazy && gs.is_empty() {
+        let (skipped, after) = skip_block(p)?
+        if ast.short(skipped.span) { parse_block(p)? } else { (skipped, after) }
+    } else { parse_block(p)? }
     let d = ast.FnDecl {
         name: name.text,
         span: name.span,
@@ -2495,7 +2500,7 @@ fn parse_fn(p: Parser) -> Parsed[ast.Item] {
         test: None,
         bench: false,
         fuzz: None,
-        virtual: false,
+        virtual: [],
         table: None,
         forall: [],
         contracts,
@@ -2858,7 +2863,7 @@ fn foreign_fn(p: Parser, lib: Str, public: Bool, blocking: Bool) -> Parsed[ast.I
         test: None,
         bench: false,
         fuzz: None,
-        virtual: false,
+        virtual: [],
         table: None,
         forall: [],
         contracts,

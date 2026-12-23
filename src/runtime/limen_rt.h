@@ -138,6 +138,7 @@ W_RT void *w_alloc(size_t n);
 W_TLS_FN void w_free(void *p);
 W_TLS_FN void w_arena_open(void);
 W_TLS_FN void w_arena_close(void);
+W_TLS_FN void w_caught_at(char *where);
 /* Free an object whose count has reached zero: drop what it refers to
    (its kids function), then free it, by kind. Dropping a child that dies
    too does not recurse: the child is queued and the outermost call frees
@@ -1104,6 +1105,7 @@ W_RT void w_usage(const char *m);
 W_RT void w_init(int argc, char **argv);
 W_RT WCap *w_root(void);
 W_RT WCap *Cap_root_field(WCap *root, const char *f);
+extern bool w_mem_net;   /* a test's `virtual Net`: connections are in memory */
 
 /* Rand. Without --seed every number comes from the operating system's
    cryptographically secure generator (arc4random_buf on macOS, getrandom on
@@ -1962,6 +1964,7 @@ W_RT int64_t w_bytes_int(WStr *b, int64_t at, const char *where);
 W_RT double w_bytes_float(WStr *b, int64_t at, const char *where);
 W_RT int64_t w_float_bits(double x);
 W_RT WStr *w_runtime_stats(void);
+W_TLS_FN WStr *w_panic_where(void);
 W_RT double w_float_from_bits(int64_t n);
 /* ---------- Atomic and Shared ----------
    The shared mutable state tasks may hold besides channels. Both are shared,

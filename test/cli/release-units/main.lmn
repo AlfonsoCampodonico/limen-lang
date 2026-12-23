@@ -1,0 +1,8 @@
+use sums
+use util
+
+fn main(root: Root) {
+    let xs = [1, 2, 3]
+    root.stdout.print("{sums.sums(xs)}")
+    root.stdout.print("{util.pick(xs, 7)}")
+}

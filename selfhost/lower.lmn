@@ -162,6 +162,10 @@ pub struct Lx {
     // function and type arguments); the shared part has them as its own
     pub shared_part: Bool,
     pub requests: List[(Str, Str, List[(Str, types.Ty)])],
+    // a unit of a release build: it has its own copies of the instances and
+    // the prelude functions it uses, and of the other units' short functions
+    // (ast.copied), so that the C compiler inlines them
+    pub copies: Bool,
 }
 
 // The unit a function belongs to: its module, "" for the main file's.
@@ -177,7 +181,7 @@ pub fn unit_name(name: Str) -> Str {
 fn mine(self: Lx, name: Str) -> Bool {
     match self.unit {
         Some(_) if self.shared_part => self.prelude_fns.contains(name),
-        Some(u) => self.prelude_fns.contains(name) || unit_name(name) == u,
+        Some(u) => self.prelude_fns.contains(name) || unit_name(name) == u || self.copies && ast.copied(self.ro.fns[name]),
         None => true,
     }
 }
@@ -898,7 +902,7 @@ fn instance(mut self: Lx, name: Str, targs: List[(Str, types.Ty)]) -> Str {
     let units = self.unit.is_some()
     match self.instances.get(key) {
         Some(c) => c,
-        None if units && !self.shared_part && (!targs.is_empty() || self.prelude_fns.contains(name)) && self.ro.fns[name].foreign.is_none() => {
+        None if units && !self.shared_part && !self.copies && (!targs.is_empty() || self.prelude_fns.contains(name)) && self.ro.fns[name].foreign.is_none() => {
             // the shared part's
             let c = if targs.is_empty() { c_name(name) } else { unit_instance_name(c_name(name), key) }
             self.instances[key] = c
@@ -3192,6 +3196,8 @@ pub struct Uses {
     pub requests: List[(Str, Str, List[(Str, types.Ty)])],
     // the functions lowered, by their Limen names
     pub made: List[Str],
+    // of those, the other units' that a unit of a release build has copies of
+    pub copied: List[Str],
 }
 
 // What every unit's lowering reads of the whole program: its declarations
@@ -3303,13 +3309,18 @@ pub fn unit_fns(self: Decls, u: Str, roots: Option[List[Str]]) -> List[Str] {
 //
 // With `roots` and neither, those functions and all they reach, for the
 // compiler to run (selfhost/consts.lmn).
-pub fn lower_unit(ds: Decls, tests: Bool, unit: Option[Str], roots: Option[List[Str]] = None, part: Option[List[(Str, Str, List[(Str, types.Ty)])]] = None, exports: List[Str] = []) -> (ir.Program, Ro, Uses) {
+//
+// With `copies`, a unit of a release build, which asks nothing of a shared
+// part (Lx.copies).
+pub fn lower_unit(ds: Decls, tests: Bool, unit: Option[Str], roots: Option[List[Str]] = None, part: Option[List[(Str, Str, List[(Str, types.Ty)])]] = None, exports: List[Str] = [], copies: Bool = false) -> (ir.Program, Ro, Uses) {
     let ro = ds.ro
     let prelude_fns = ds.prelude_fns
-    let mut lx = Lx { ro, instances: map(), queue: [], next_job: 0, out: [], counter: 0, job: "", used: map(), vars: 0, guards: 0, cur: new_frame([], TUnit), parents: [], pure_fns: [], unit, prelude_fns, externs: [], extern_names: [], shared_part: part.is_some(), requests: [] }
+    let mut lx = Lx { ro, instances: map(), queue: [], next_job: 0, out: [], counter: 0, job: "", used: map(), vars: 0, guards: 0, cur: new_frame([], TUnit), parents: [], pure_fns: [], unit, prelude_fns, externs: [], extern_names: [], shared_part: part.is_some(), requests: [], copies }
     let field = |p: ast.Param| match p.ty.desc {
         TyName("Fs", _) => "fs",
         TyName("Rand", _) => "rand",
+        TyName("Net", _) => "virtual net",
+        TyName("Listen", _) => "virtual listen",
         _ => "clock",
     }
     let mut test_names: List[ir.Test] = []
@@ -3318,7 +3329,7 @@ pub fn lower_unit(ds: Decls, tests: Bool, unit: Option[Str], roots: Option[List[
         for d in ds.tests {
             if !d.bench {
                 let c = lx.instance(d.name, [])
-                test_names.push(ir.Test { cname: c, fields: d.params.map(field), virtual: d.virtual })
+                test_names.push(ir.Test { cname: c, fields: d.params.map(field), virtual: !d.virtual.is_empty() })
             }
         }
         for d in ds.tests {
@@ -3394,7 +3405,7 @@ pub fn lower_unit(ds: Decls, tests: Bool, unit: Option[Str], roots: Option[List[
         Some(d) => !d.params.is_empty(),
         None => false,
     }
-    (ir.Program { fns: lx.out, main, main_takes_root: takes_root, main_ret, tests: test_names, benches: bench_names, exports: exported, types: lx.ro.subst }, lx.ro, Uses { externs: lx.externs, calls: lx.extern_names, requests: lx.requests, made: lx.queue.map(|j| j.decl.name) })
+    (ir.Program { fns: lx.out, main, main_takes_root: takes_root, main_ret, tests: test_names, benches: bench_names, exports: exported, types: lx.ro.subst }, lx.ro, Uses { externs: lx.externs, calls: lx.extern_names, requests: lx.requests, made: lx.queue.map(|j| j.decl.name), copied: if copies { lx.queue.map(|j| j.decl.name).filter(|n| Some(unit_name(n)) != unit && !lx.prelude_fns.contains(n)).distinct() } else { [] } })
 }
 
 // A type as text that decode_ty reads back: the cache entry of a unit of

@@ -1,0 +1,396 @@
+// Tasks that are started again when they fail, as Elixir's and Erlang's
+// supervisors do it.
+//
+//     supervisor.run(clock, stop, |e| log.info(e.line()), supervisor.OneForOne, [
+//         supervisor.child("watcher", supervisor.Always, |stop| watch(kube, queue, stop)),
+//         supervisor.child("worker", supervisor.Always, |stop| work(queue, stop)),
+//     ])?
+//
+// A child that panics or returns `Err` is started again by calling its
+// function again, with nothing left of the run before but what the function
+// captured. When that happens too often the supervisor stops the others
+// and returns `Err` itself, for whoever runs it to deal with: a supervisor
+// above, or `main`, which ends the program.
+
+foreign "limen" {
+    // where the panic the last `catch` stopped happened, `main.lmn:7:3`
+    fn limen_panic_where() -> Str
+}
+
+// Which children start again when one fails.
+pub enum Strategy {
+    // that one: the children do not depend on each other
+    OneForOne,
+    // all of them: none can go on without the others
+    OneForAll,
+    // that one and those after it in the list: each depends on those before
+    RestForOne,
+}
+
+// When a child starts again after its function ends.
+pub enum Restart {
+    // always, also when it returns `Ok`
+    Always,
+    // when it panics or returns `Err`
+    OnFailure,
+    // never, whatever happens to it or to the others
+    Never,
+}
+
+// What happened to a child.
+pub enum What {
+    // it runs; how many times it was started before
+    Started(Int),
+    // it returned `Ok`
+    Finished,
+    // it returned `Err`, with the error's message
+    Failed(Str),
+    // it panicked, with the panic's message and where: `main.lmn:7:3`
+    Panicked(Str, Str),
+    // the supervisor told it to stop and it did, with the error's or the
+    // panic's message if it ended with one
+    Stopped(Option[Str]),
+    // it was told to stop, did not in its `grace_ms`, and was cancelled
+    Cancelled,
+}
+
+// What happened, and to which child: `name`, after the names of the
+// supervisors it is under, as `db/watcher`.
+pub struct Event {
+    pub child: Str,
+    pub what: What,
+}
+
+// The event as a line for a log: `watcher panicked: index 3 out of range`.
+pub fn line(self: Event) -> Str {
+    match self.what {
+        Started(0) => "{self.child} started",
+        Started(n) => "{self.child} started again ({n})",
+        Finished => "{self.child} finished",
+        Failed(why) => "{self.child} failed: {why}",
+        Panicked(why, at) => "{self.child} panicked: {why} ({at})",
+        Stopped(None) => "{self.child} stopped",
+        Stopped(Some(why)) => "{self.child} stopped: {why}",
+        Cancelled => "{self.child} did not stop in time and was cancelled",
+    }
+}
+
+// Whether the event is a failure: `Failed`, `Panicked`, `Cancelled`, or
+// `Stopped` with a message.
+pub fn is_failure(self: Event) -> Bool {
+    match self.what {
+        Failed(_) | Panicked(..) | Cancelled | Stopped(Some(_)) => true,
+        _ => false,
+    }
+}
+
+// The error of a supervisor that gave up: `last` came when there had
+// been `restarts` restarts in `within_ms` already.
+pub struct GaveUp {
+    pub last: Event,
+    pub restarts: Int,
+    pub within_ms: Int,
+}
+
+pub fn message(self: GaveUp) -> Str {
+    "gave up after {self.restarts} restarts in {self.within_ms} ms: {self.last.line()}"
+}
+
+// A task to supervise: its name, when it starts again, how long it may take
+// to stop (`None`: as long as it needs) and what it runs. `child`,
+// `child_after` and `nested` make one.
+pub type Child = (Str, Restart, Option[Int], fn(Chan[()], fn(), fn(Event)) -> Result[(), dyn Error])
+
+// A child that runs `run(stop)`. When `stop` closes it should return soon;
+// after `grace_ms` it is cancelled, as at a group's deadline.
+pub fn child(name: Str, restart: Restart, run: fn(Chan[()]) -> Result[(), dyn Error], grace_ms: Int = 5000) -> Child {
+    (name, restart, Some(grace_ms), |stop, up, _| {
+        up()
+        run(stop)
+    })
+}
+
+// A child with something to open first: `run` gets what `start` returned.
+// The children after it are not started before `start` is done, so they can
+// count on it. A failing `start` is a failure of the child.
+pub fn child_after[S](name: Str, restart: Restart, start: fn() -> Result[S, dyn Error], run: fn(S, Chan[()]) -> Result[(), dyn Error], grace_ms: Int = 5000) -> Child {
+    (name, restart, Some(grace_ms), |stop, up, _| {
+        let s = start()?
+        up()
+        run(s, stop)
+    })
+}
+
+// A supervisor as the child of another, started again when it gives up. It
+// takes what `run` takes. The children after it are started once all of its
+// own are up, and it has the time its own children take to stop.
+pub fn nested(name: Str, clock: Clock, strategy: Strategy, children: List[Child], max_restarts: Int = 3, within_ms: Int = 5000) -> Child {
+    (name, OnFailure, None, |stop, up, report| {
+        supervise(clock, stop, up, |e| report(Event { child: "{name}/{e.child}", what: e.what }), strategy, children, max_restarts, within_ms)?
+        Ok(())
+    })
+}
+
+// Run `children` until `stop` closes, starting again those that end.
+//
+// They are started in order and stopped in the opposite order, each once
+// the one before it in that order is up, or has stopped. More than
+// `max_restarts` restarts in `within_ms` and it gives up: it stops the
+// children and returns `Err`. `Ok` once `stop` closed and all have
+// stopped, or once every child has ended with none to start again.
+//
+// `report` gets every event, since a crash nobody hears of is a bug kept:
+// write them to a log. It is called from several tasks when supervisors are
+// nested, and the supervisor waits for it.
+pub fn run(clock: Clock, stop: Chan[()], report: fn(Event), strategy: Strategy, children: List[Child], max_restarts: Int = 3, within_ms: Int = 5000) -> Result[(), GaveUp] {
+    supervise(clock, stop, || (), report, strategy, children, max_restarts, within_ms)
+}
+
+enum State {
+    // to be started, in its turn
+    Waiting,
+    // started, and not up yet
+    Starting,
+    Up,
+    // ended, and not to be started again unless with another
+    Ended,
+    // ended for good
+    Gone,
+}
+
+enum Exit {
+    IsUp,
+    Returned,
+    Erred(Str),
+    Broke(Str, Str),
+    Cut,
+}
+
+// A child's place: `run` counts its starts, so that word from an earlier
+// run is told from this one's.
+struct Slot {
+    name: Str,
+    restart: Restart,
+    grace_ms: Option[Int],
+    state: State,
+    run: Int,
+}
+
+fn alive(self: Slot) -> Bool {
+    match self.state {
+        Starting | Up => true,
+        _ => false,
+    }
+}
+
+type Note = (Int, Int, Exit)
+
+fn supervise(clock: Clock, stop: Chan[()], up: fn(), report: fn(Event), strategy: Strategy, children: List[Child], max_restarts: Int, within_ms: Int) -> Result[(), GaveUp] {
+    let notes: Chan[Note] = channel(children.len() * 2)
+    let mut result: Result[(), GaveUp] = Ok(())
+    // a panic of `report`, for after the children have stopped
+    let mut broken: Option[Str] = None
+    let _ = group g interleaved {
+        let mut slots = children.map(|c| Slot { name: c.0, restart: c.1, grace_ms: c.2, state: Waiting, run: 0 })
+        // each child's own: told to stop, and cancelled
+        let mut stops: List[Chan[()]] = children.map(|_| channel(0))
+        let mut cuts: List[Chan[()]] = children.map(|_| channel(0))
+        // word that came while others were being stopped
+        let mut kept: List[Note] = []
+        let mut restarts: List[Int] = []
+        let mut told = false
+        let mut going = true
+        while going {
+            // start what waits, in order, up to one that is not up yet
+            let mut i = 0
+            while i < slots.len() && !is_starting(slots[i]) {
+                if is_waiting(slots[i]) {
+                    let at = i
+                    let n = slots[i].run + 1
+                    let body = children[i].3
+                    let name = slots[i].name
+                    let halt: Chan[()] = channel(0)
+                    let cut: Chan[()] = channel(0)
+                    stops[i] = halt
+                    cuts[i] = cut
+                    slots[i].run = n
+                    slots[i].state = Starting
+                    say(report, mut broken, name, Started(n - 1))
+                    g.go(|| {
+                        let got = group k interleaved until cut.recv() {
+                            k.go(|| ending(|| body(halt, || notes.send((at, n, IsUp)), report)))
+                        }
+                        notes.send((at, n, got[0] ?? Cut))
+                    })
+                } else {
+                    i = i + 1
+                }
+            }
+            if !told && i == slots.len() {
+                told = true
+                up()
+            }
+            if broken.is_some() || !slots.any(|s| s.alive()) {
+                going = false
+            } else {
+                let next = if !kept.is_empty() {
+                    let first = kept[0]
+                    kept = kept.skip(1)
+                    Some(first)
+                } else {
+                    select {
+                        _s = stop.recv() => None,
+                        n = notes.recv() => n,
+                    }
+                }
+                match next {
+                    None => { going = false },
+                    Some((at, n, exit)) => {
+                        if slots[at].alive() && slots[at].run == n {
+                            match exit {
+                                IsUp => { slots[at].state = Up },
+                                _ => {
+                                    let (what, failed) = ended(exit)
+                                    say(report, mut broken, slots[at].name, what)
+                                    slots[at].state = after(slots[at].restart, failed)
+                                    if is_waiting(slots[at]) {
+                                        let now = clock.now_ms()
+                                        restarts = restarts.filter(|t| t <= now && now - t <= within_ms)
+                                        restarts.push(now)
+                                        if restarts.len() > max_restarts {
+                                            result = Err(GaveUp { last: Event { child: slots[at].name, what }, restarts: max_restarts, within_ms })
+                                            slots[at].state = Ended
+                                            going = false
+                                        } else {
+                                            let from = match strategy {
+                                                OneForOne => slots.len(),
+                                                OneForAll => 0,
+                                                RestForOne => at + 1,
+                                            }
+                                            halt_from(clock, from, true, mut slots, stops, cuts, notes, mut kept, report, mut broken)
+                                        }
+                                    }
+                                },
+                            }
+                        }
+                    },
+                }
+            }
+        }
+        halt_from(clock, 0, false, mut slots, stops, cuts, notes, mut kept, report, mut broken)
+    }
+    if let Some(why) = broken {
+        panic(why)
+    }
+    result
+}
+
+// Run `f`, and how it ended.
+fn ending(f: fn() -> Result[(), dyn Error]) -> Exit {
+    match catch(f) {
+        Err(why) => Broke(why, limen_panic_where()),
+        Ok(Err(e)) => Erred(e.message()),
+        Ok(Ok(_)) => Returned,
+    }
+}
+
+fn is_waiting(s: Slot) -> Bool {
+    match s.state {
+        Waiting => true,
+        _ => false,
+    }
+}
+
+fn is_starting(s: Slot) -> Bool {
+    match s.state {
+        Starting => true,
+        _ => false,
+    }
+}
+
+// What to report of a child that ended by itself, and whether it failed.
+fn ended(exit: Exit) -> (What, Bool) {
+    match exit {
+        Erred(why) => (Failed(why), true),
+        Broke(why, at) => (Panicked(why, at), true),
+        _ => (Finished, false),
+    }
+}
+
+fn after(restart: Restart, failed: Bool) -> State {
+    match restart {
+        Always => Waiting,
+        OnFailure => if failed { Waiting } else { Ended },
+        Never => Gone,
+    }
+}
+
+// Stop the children from `from` on, the last first, each once the one after
+// it has stopped; `again` if they are to start again.
+fn halt_from(clock: Clock, from: Int, again: Bool, mut slots: List[Slot], stops: List[Chan[()]], cuts: List[Chan[()]], notes: Chan[Note], mut kept: List[Note], report: fn(Event), mut broken: Option[Str]) {
+    let mut i = slots.len() - 1
+    while i >= from {
+        if slots[i].alive() {
+            stops[i].close()
+            let what = wait_for(clock, i, slots[i].run, slots[i].grace_ms, cuts[i], notes, mut kept)
+            say(report, mut broken, slots[i].name, what)
+            slots[i].state = Ended
+        }
+        if again {
+            slots[i].state = match (slots[i].state, slots[i].restart) {
+                (Gone, _) | (_, Never) => Gone,
+                _ => Waiting,
+            }
+        }
+        i = i - 1
+    }
+}
+
+// Wait for run `n` of child `at`, told to stop, to end, cancelling it after
+// `grace_ms`. What the other children say meanwhile goes to `kept`.
+fn wait_for(clock: Clock, at: Int, n: Int, grace_ms: Option[Int], cut: Chan[()], notes: Chan[Note], mut kept: List[Note]) -> What {
+    let mut found: Option[What] = None
+    let mut mine: List[Note] = []
+    for k in kept {
+        if k.0 == at {
+            if k.1 == n && found.is_none() {
+                found = stopped(k.2)
+            }
+        } else {
+            mine.push(k)
+        }
+    }
+    kept = mine
+    let end = clock.now_ms() + (grace_ms ?? 0)
+    let mut timed = grace_ms.is_some()
+    while found.is_none() {
+        select {
+            m = notes.recv() => match m {
+                Some((i, r, exit)) if i != at => kept.push((i, r, exit)),
+                Some((_, r, exit)) if r == n => { found = stopped(exit) },
+                _ => (),
+            },
+            clock.after(end - clock.now_ms()) if timed => {
+                timed = false
+                cut.close()
+            },
+        }
+    }
+    found ?? Stopped(None)
+}
+
+fn stopped(exit: Exit) -> Option[What] {
+    match exit {
+        IsUp => None,
+        Returned => Some(Stopped(None)),
+        Erred(why) => Some(Stopped(Some(why))),
+        Broke(why, at) => Some(Stopped(Some("{why} ({at})"))),
+        Cut => Some(Cancelled),
+    }
+}
+
+fn say(report: fn(Event), mut broken: Option[Str], child: Str, what: What) {
+    if let Err(why) = catch(|| report(Event { child, what })) {
+        broken = Some("supervisor: reporting on {child}: {why} ({limen_panic_where()})")
+    }
+}

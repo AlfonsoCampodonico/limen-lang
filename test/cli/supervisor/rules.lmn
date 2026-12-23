@@ -1,0 +1,155 @@
+// The rules of std's `supervisor` that elixir.lmn does not cover.
+use supervisor
+
+fn told() -> Result[(), dyn Error] { Err("told") }
+
+fn idle(stop: Chan[()]) -> Result[(), dyn Error] {
+    let _ = stop.recv()
+    Ok(())
+}
+
+test "window: old restarts are forgotten" (clock: virtual Clock) {
+    let runs = atomic(0)
+    let stop: Chan[()] = channel(0)
+    let r = group g {
+        g.go(|| supervisor.run(clock, stop, |_| (), supervisor.OneForOne, [supervisor.child("a", supervisor.Always, |_| {
+            runs.add(1)
+            clock.sleep(2000)
+            told()
+        })]))
+        clock.sleep(100000)
+        stop.close()
+    }
+    assert(r[0].is_ok())
+    assert_eq(runs.get(), 50)
+}
+
+test "window: too many" (clock: virtual Clock) {
+    let runs = atomic(0)
+    let stop: Chan[()] = channel(0)
+    let t = clock.now_ms()
+    let r = supervisor.run(clock, stop, |_| (), supervisor.OneForOne, [supervisor.child("a", supervisor.Always, |_| {
+        runs.add(1)
+        clock.sleep(1000)
+        told()
+    }), supervisor.child("b", supervisor.Always, |s| idle(s))])
+    assert_eq(r.map_error(|e| e.message()), Err("gave up after 3 restarts in 5000 ms: a failed: told"))
+    assert_eq((runs.get(), clock.now_ms() - t), (4, 4000))
+}
+
+test "outer deadline cancels everything" (clock: virtual Clock) {
+    let downs = atomic(0)
+    let stop: Chan[()] = channel(0)
+    let r = group g until clock.after(500) {
+        g.go(|| supervisor.run(clock, stop, |_| (), supervisor.OneForOne, [supervisor.child("a", supervisor.Always, |s| {
+            defer {
+                let _ = downs.add(1)
+            }
+            idle(s)
+        }), supervisor.nested("n", clock, supervisor.OneForAll, [supervisor.child("b", supervisor.Always, |s| {
+            defer {
+                let _ = downs.add(1)
+            }
+            idle(s)
+        })])]))
+    }
+    assert(r[0].is_none())
+    assert_eq(downs.get(), 2)
+}
+
+test "a panicking report stops the children, then goes on" (clock: virtual Clock) {
+    let downs = atomic(0)
+    let stop: Chan[()] = channel(0)
+    let r = catch(|| supervisor.run(clock, stop, |e| if e.is_failure() { panic("no disk") }, supervisor.OneForOne, [supervisor.child("a", supervisor.Always, |s| {
+        let _ = s.recv()
+        downs.add(1)
+        Ok(())
+    }), supervisor.child("b", supervisor.Always, |_| {
+        clock.sleep(10)
+        told()
+    })]).is_ok())
+    match r {
+        Err(why) => assert(why.starts_with("supervisor: reporting on b: no disk (") && why.contains("rules.lmn:63:")),
+        Ok(_) => panic("it went on"),
+    }
+    assert_eq(downs.get(), 1)
+}
+
+test "a child that only computes is cancelled" (clock: Clock) {
+    let stop: Chan[()] = channel(0)
+    let log = shared("")
+    let r = group g {
+        g.go(|| supervisor.run(clock, stop, |e| {
+            log.update(|l| l + e.line() + ";");
+        }, supervisor.OneForOne, [supervisor.child("spin", supervisor.Always, |_| {
+            let mut x = 1
+            while x != 0 { x = (x * 3) | 1 }
+            Ok(())
+        }, grace_ms: 20)]))
+        clock.sleep(20)
+        stop.close()
+    }
+    assert(r[0].is_ok())
+    assert_eq(log.get(), "spin started;spin did not stop in time and was cancelled;")
+}
+
+test "start that fails counts; stop during start" (clock: virtual Clock) {
+    let stop: Chan[()] = channel(0)
+    let later = atomic(0)
+    let r = supervisor.run(clock, stop, |_| (), supervisor.OneForOne, [supervisor.child_after("db", supervisor.Always, || {
+        let x: Result[Int, dyn Error] = Err("refused")
+        x
+    }, |_, s| idle(s)), supervisor.child("api", supervisor.Always, |s| {
+        later.add(1)
+        idle(s)
+    })])
+    assert(r.is_err())
+    assert_eq(later.get(), 0)
+    let q = group g {
+        g.go(|| supervisor.run(clock, stop, |_| (), supervisor.OneForOne, [supervisor.child_after("db", supervisor.Always, || {
+            clock.sleep(1000000)
+            Ok(1)
+        }, |_, s| idle(s))]))
+        clock.sleep(10)
+        stop.close()
+    }
+    assert(q[0].is_ok())
+}
+
+test "jobs end it; no children" (clock: virtual Clock) {
+    let stop: Chan[()] = channel(0)
+    let n = atomic(0)
+    assert(supervisor.run(clock, stop, |_| (), supervisor.OneForAll, []).is_ok())
+    assert(supervisor.run(clock, stop, |_| (), supervisor.OneForOne, [supervisor.child("j", supervisor.OnFailure, |_| if n.add(1) < 3 { told() } else { Ok(()) }), supervisor.nested("n", clock, supervisor.OneForOne, [supervisor.child("k", supervisor.Never, |_| told())])]).is_ok())
+    assert_eq(n.get(), 3)
+}
+
+test "zero restarts" (clock: virtual Clock) {
+    let stop: Chan[()] = channel(0)
+    assert(supervisor.run(clock, stop, |_| (), supervisor.OneForOne, [supervisor.child("j", supervisor.Always, |_| told())], max_restarts: 0).is_err())
+}
+
+test "events, with where a panic was" (clock: virtual Clock) {
+    let stop: Chan[()] = channel(0)
+    let log = shared("")
+    let r = supervisor.run(clock, stop, |e| {
+        log.update(|l| l + e.line() + "\n");
+    }, supervisor.OneForAll, [
+        supervisor.child("a", supervisor.Always, |s| idle(s)),
+        supervisor.nested("n", clock, supervisor.OneForOne, [
+            supervisor.child("b", supervisor.Always, |_| {
+                clock.sleep(1)
+                let xs = [1]
+                panic("got {xs[clock.now_ms() % 1 + 1]}")
+            }),
+        ], max_restarts: 1),
+    ], max_restarts: 0)
+    let lines = log.get().trim().split("\n")
+    assert_eq(lines.take(3), ["a started", "n started", "n/b started"])
+    assert(lines[3].starts_with("n/b panicked: index 1 is out of range for a list of length 1 ("))
+    assert(lines[3].contains("rules.lmn:"))
+    assert_eq(lines[4], "n/b started again (1)")
+    assert(lines[6].starts_with("n failed: gave up after 1 restarts in 5000 ms: b panicked: index 1"))
+    assert_eq(lines[7], "a stopped")
+    assert_eq(r.map_error(|e| e.last.child), Err("n"))
+}

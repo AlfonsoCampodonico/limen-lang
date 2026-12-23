@@ -1,0 +1,266 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "run": [
+        "limen",
+        "build",
+        "main.lmn",
+        "-o",
+        "p1"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "exit": 0
+    },
+    {
+      "name": "the runtime and an object per module",
+      "run": [
+        "sh",
+        "-c",
+        "ls own-cache/*.o | wc -l | tr -d ' ' && ./p1"
+      ],
+      "exit": 1,
+      "stdout": "4\n[3, 7, 12, 4, 6]\n",
+      "stderr_has": [
+        "util.lmn:7:5"
+      ]
+    },
+    {
+      "write": {
+        "sums.lmn": "use util\n\n// Not short: called from main by name.\npub fn sums(xs: List[Int]) -> List[Int] {\n    let mut out: List[Int] = []\n    let mut t = 0\n    for x in xs {\n        t = 1 + t + util.twice(x, |n| n + 1)\n        out.push(t)\n    }\n    let extra = xs.map(|x| x * 2).filter(|x| x > 2)\n    for x in extra {\n        out.push(x)\n    }\n    out\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "build",
+        "main.lmn",
+        "-o",
+        "p2"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "exit": 0
+    },
+    {
+      "name": "a body compiles its module alone",
+      "run": [
+        "sh",
+        "-c",
+        "ls own-cache/*.o | wc -l | tr -d ' ' && ./p2"
+      ],
+      "exit": 1,
+      "stdout": "5\n[4, 9, 15, 4, 6]\n",
+      "stderr_has": [
+        "util.lmn:7:5"
+      ]
+    },
+    {
+      "write": {
+        "util.lmn": "// a line more\n// Copied into the modules that use them: a generic function, a short one.\npub fn twice[T](x: T, f: fn(T) -> T) -> T {\n    f(f(x))\n}\n\npub fn pick(xs: List[Int], i: Int) -> Int {\n    xs[i]\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "build",
+        "main.lmn",
+        "-o",
+        "p3"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "exit": 0
+    },
+    {
+      "name": "a function moved in its file: its copies say the new line",
+      "run": [
+        "sh",
+        "-c",
+        "ls own-cache/*.o | wc -l | tr -d ' ' && ./p3"
+      ],
+      "exit": 1,
+      "stdout": "7\n[4, 9, 15, 4, 6]\n",
+      "stderr_has": [
+        "util.lmn:8:5"
+      ]
+    },
+    {
+      "write": {
+        "util.lmn": "// a line more\n// Copied into the modules that use them: a generic function, a short one.\npub fn twice[T](x: T, f: fn(T) -> T) -> T {\n    f(f(f(x)))\n}\n\npub fn pick(xs: List[Int], i: Int) -> Int {\n    xs[i]\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "build",
+        "main.lmn",
+        "-o",
+        "p4"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "exit": 0
+    },
+    {
+      "name": "a copied function changed: who has a copy is compiled",
+      "run": [
+        "sh",
+        "-c",
+        "ls own-cache/*.o | wc -l | tr -d ' ' && ./p4"
+      ],
+      "exit": 1,
+      "stdout": "8\n[5, 11, 18, 4, 6]\n",
+      "stderr_has": [
+        "util.lmn:8:5"
+      ]
+    },
+    {
+      "run": [
+        "sh",
+        "-c",
+        "rm own-cache/*.o"
+      ]
+    },
+    {
+      "write": {
+        "main.lmn": "use sums\nuse util\n\nfn main(root: Root) {\n    let xs = [1, 2, 3]\n    root.stdout.print(\"{sums.sums(xs)}\")\n    root.stdout.print(\"{util.pick(xs, 8)}\")\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "build",
+        "main.lmn",
+        "-o",
+        "p5"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "exit": 0
+    },
+    {
+      "name": "the objects are lost",
+      "run": [
+        "sh",
+        "-c",
+        "ls own-cache/*.o | wc -l | tr -d ' ' && ./p5"
+      ],
+      "exit": 1,
+      "stdout": "4\n[5, 11, 18, 4, 6]\n",
+      "stderr_has": [
+        "util.lmn:8:5"
+      ]
+    },
+    {
+      "write": {
+        "main.lmn": "use sums\nuse util\n\nfn main(root: Root) {\n    let xs = [1, 2, 3]\n    root.stdout.print(\"{sums.sums(xs)}\")\n    root.stdout.print(\"{util.pick(xs, 9)}\")\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "build",
+        "main.lmn",
+        "-o",
+        "p6"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache",
+        "LIMEN_UNITS": "0"
+      },
+      "exit": 0
+    },
+    {
+      "name": "as one program",
+      "run": [
+        "./p6"
+      ],
+      "exit": 1,
+      "stdout": "[5, 11, 18, 4, 6]\n",
+      "stderr_has": [
+        "util.lmn:8:5"
+      ]
+    },
+    {
+      "write": {
+        "main.lmn": "use sums\n\nfn half(n: Int) -> Result[Int, Str] {\n    if n % 2 == 0 { Ok(n / 2) } else { Err(\"odd {n}\") }\n}\n\nfn main(root: Root) {\n    let codes = [4, 5].map(|n| half(n).map_err(|e| e.len()))\n    root.stdout.print(\"{codes} {sums.sums([1])}\")\n}\n"
+      }
+    },
+    {
+      "name": "a warning",
+      "run": [
+        "limen",
+        "build",
+        "main.lmn",
+        "-o",
+        "p7"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "exit": 0,
+      "stderr_has": [
+        "W0001"
+      ]
+    },
+    {
+      "write": {
+        "sums.lmn": "use util\n\n// Not short: called from main by name.\npub fn sums(xs: List[Int]) -> List[Int] {\n    let mut out: List[Int] = []\n    let mut t = 0\n    for x in xs {\n        t = 2 + t + util.twice(x, |n| n + 1)\n        out.push(t)\n    }\n    let extra = xs.map(|x| x * 2).filter(|x| x > 2)\n    for x in extra {\n        out.push(x)\n    }\n    out\n}\n"
+      }
+    },
+    {
+      "name": "the warning again, its module unchanged",
+      "run": [
+        "limen",
+        "build",
+        "main.lmn",
+        "-o",
+        "p8"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "exit": 0,
+      "stderr_has": [
+        "W0001"
+      ]
+    },
+    {
+      "name": "and the new body",
+      "run": [
+        "./p8"
+      ],
+      "exit": 0,
+      "stdout": "[Ok(2), Err(5)] [6]\n"
+    },
+    {
+      "write": {
+        "main.lmn": "use sums\n\nforeign \"limennosuch\" {\n    fn nosuch(n: Int) -> Int\n}\n\nfn main(root: Root) {\n    root.stdout.print(\"{sums.sums([1])} {nosuch(root.foreign, 1)}\")\n}\n"
+      }
+    },
+    {
+      "name": "a library that is not there",
+      "run": [
+        "limen",
+        "build",
+        "main.lmn",
+        "-o",
+        "p9"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "exit": 1,
+      "stderr_has": [
+        "links foreign libraries (limennosuch)"
+      ]
+    }
+  ]
+}

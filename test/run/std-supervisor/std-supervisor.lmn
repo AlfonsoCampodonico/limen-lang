@@ -1,0 +1,62 @@
+use supervisor
+
+// Children that fail at random times on every thread, under supervisors of
+// each kind: every run ends, and a child never runs twice at once.
+fn one(clock: Clock, rand: Rand, st: supervisor.Strategy, live: Atomic, bad: Atomic, starts: Atomic) -> Bool {
+    let stop: Chan[()] = channel(0)
+    let r = group g {
+        g.go(|| {
+            let mut kids: List[supervisor.Child] = []
+            for i in 0..<6 {
+                let me = atomic(0)
+                let f: fn(Chan[()]) -> Result[(), dyn Error] = |s| {
+                    if me.add(1) != 1 {
+                        bad.add(1);
+                    }
+                    live.add(1)
+                    starts.add(1)
+                    defer {
+                        let _ = live.add(-1)
+                        let _ = me.add(-1)
+                    }
+                    let ms = rand.int(0, 6)
+                    let how = rand.int(0, 5)
+                    select {
+                        _s = s.recv() => {
+                            if how == 0 { clock.sleep(1000) }
+                            if how == 1 { panic("late") }
+                        },
+                        clock.after(ms) => (),
+                    }
+                    if how == 2 { return Ok(()) }
+                    if how == 3 { return Err("e") }
+                    let xs = [1, 2, 3]
+                    if xs[how] == 9 { return Ok(()) }
+                    Ok(())
+                }
+                kids.push(if i % 3 == 2 { supervisor.nested("n{i}", clock, st, [supervisor.child("x", supervisor.Always, f, grace_ms: 3)], max_restarts: 5, within_ms: 50) } else { supervisor.child("c{i}", supervisor.Always, f, grace_ms: 3) })
+            }
+            supervisor.run(clock, stop, |_| (), st, kids, max_restarts: 100000000).is_ok()
+        })
+        clock.sleep(300)
+        stop.close()
+    }
+    r[0]
+}
+
+fn main(root: Root) {
+    let live = atomic(0)
+    let bad = atomic(0)
+    let starts = atomic(0)
+    let rs = group g {
+        for i in 0..<30 {
+            let st = match i % 3 {
+                0 => supervisor.OneForOne,
+                1 => supervisor.OneForAll,
+                _ => supervisor.RestForOne,
+            }
+            g.go(|| one(root.clock, root.rand, st, live, bad, starts))
+        }
+    }
+    root.stdout.print("{rs.count(|r| r)} ok, live {live.get()}, overlapping {bad.get()}, many starts: {starts.get() > 300}")
+}

@@ -1,0 +1,8 @@
+// Copied into the modules that use them: a generic function, a short one.
+pub fn twice[T](x: T, f: fn(T) -> T) -> T {
+    f(f(x))
+}
+
+pub fn pick(xs: List[Int], i: Int) -> Int {
+    xs[i]
+}

@@ -246,7 +246,7 @@ fn item(i: ast.Item) -> Str {
 
 fn test(d: ast.FnDecl, name: Str) -> Str {
     let kind = ast.test_word(d) + " "
-    let virtual = if d.virtual { " virtual" } else { "" }
+    let virtual = if d.virtual.is_empty() { "" } else if d.virtual == ["Clock"] { " virtual" } else { " virtual " + d.virtual.join(",") }
     let table = d.table.map(|t| "for " + pat(t.pat) + " in " + expr(t.cases)) ?? ""
     let forall = if d.forall.is_empty() { "" } else { "for all(" + commas(d.forall, |p| p.name + ":" + ty(p.ty)) + ")" }
     kind + escaped(name) + virtual + "(" + params(d.params) + ")" + forall + (d.fuzz.map(|e| "from " + expr(e)) ?? "") + table + block(d.body)

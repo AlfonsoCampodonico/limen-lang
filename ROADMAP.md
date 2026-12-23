@@ -806,6 +806,10 @@ of it breaks code, so it can land in a 1.x.
   stays, and no rule is needed to keep it inside. An http handler that
   rewrites a JSON body of 1,000 records takes 29% less CPU time; a small
   request takes as much as before.
+- Supervisors: tasks started again when they fail, as in Elixir. Done: the
+  `supervisor` module (SPEC.md section 19), with Elixir's strategies,
+  restart limits and order of stopping, checked against Elixir itself.
+  Not yet: adding children while it runs (Elixir's `DynamicSupervisor`).
 - SIMD: vector types of fixed width (`Vec[Float32, 8]`), with the
   arithmetic on them compiled to the machine's vector instructions, as
   Zig's `@Vector` does, for hashing, parsing and compression. Done:
@@ -895,6 +899,14 @@ Done:
   object of its own. A new program that uses `http` and `json` after
   others did compiles no C and builds in 0.31 s (0.50 s before), and a
   clean build of the compiler itself went from 7 s to 5.5 s.
+- A release build is made of units too, still through C at -O3, so an
+  edit compiles its module alone. What the optimiser needs of the whole
+  program (which functions are pure, which parameters are borrowed) goes
+  from unit to unit, and short functions are copied into the units that
+  call them, so programs run as fast as before. An edit to the program
+  above went from 3.8 s to 0.7 s; a clean build takes as long as it did
+  with gcc, and about a quarter less with clang, which release builds on
+  Linux now use when it is installed and `CC` is not set.
 
 Next, in order:
 

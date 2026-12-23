@@ -1,0 +1,400 @@
+0 +c0 | | | | | | | | | ok
+1 +c0 | +c0 | +c0 | +c0 | +c0 | gaveup
+2 +c0 +c1 +c2 +c3 | | -c2 -c1 +c3 | -c3 ok
+3 +c0 +c1 +c2 +c3 | -c3 -c2 -c1 | | | | gaveup
+4 +c0 +c1 +c2 +c3 | -c3 -c2 -c1 +c0 +c1 +c2 | | -c2 -c1 +c0 +c1 +c2 | | | -c2 -c1 +c0 +c1 +c2 | | -c2 -c0 gaveup
+5 +c0 | +c0 | | | | | ok
+6 +c0 +c1 +c2 | +c1 -c2 -c1 -c0 ok
+7 +c0 +c1 +c2 +c3 | | | | -c2 | | | | gaveup
+8 +c0 +c1 +c2 +c3 | | | | -c2 +c1 +c3 | | -c3 -c1 ok
+9 +c0 | +c0 | | | | | | | | gaveup
+10 +c0 | +c0 | +c0 | +c0 | +c0 | gaveup
+11 +c0 | | | | | | | | ok
+12 +c0 +c1 +c2 | -c2 -c1 +c0 +c1 +c2 | -c2 -c1 +c0 +c1 +c2 -c2 -c1 -c0 ok
+13 +c0 +c1 +c2 | +c0 | | +c1 -c1 -c0 ok
+14 +c0 | | | | | | ok
+15 +c0 +c1 | +c1 | +c1 | +c1 | +c1 | -c1 ok
+16 +c0 +c1 | -c1 +c0 | | +c0 -c0 ok
+17 +c0 +c1 | +c0 | +c0 | | | +c0 | +c0 | | | -c0 ok
+18 +c0 +c1 +c4 +c5 +c6 +c7 +c8 | | -c6 -c5 +c4 +c5 +c6 | -c6 -c4 -c8 -c1 -c0 | | gaveup
+19 +c1 +c2 +c3 +c5 +c6 +c7 +c8 | | | +c2 | +c2 | | | -c5 +c5 +c7 | -c7 -c8 +c5 +c6 +c7 +c8 -c8 -c7 -c6 -c5 -c2 -c1 ok
+20 +c0 +c1 +c2 +c3 | -c3 -c2 +c1 +c2 +c3 | +c3 | -c2 -c1 -c0 | | gaveup
+21 +c1 +c2 +c4 +c5 +c6 +c7 | | +c5 | +c4 | +c4 | -c5 +c4 +c5 | +c4 | | +c2 | +c5 -c6 -c5 -c4 -c2 ok
+22 +c0 +c1 | | | | | | | | | ok
+23 +c0 +c1 | +c1 | +c0 | +c0 | -c1 | | gaveup
+24 +c1 +c2 +c3 | +c1 | +c1 | +c2 | +c1 | -c3 -c1 | | gaveup
+25 +c1 +c3 +c4 +c5 +c6 +c7 +c10 +c11 +c12 | | +c11 | | +c11 | -c5 -c4 +c3 +c4 | +c12 -c12 -c11 -c7 -c4 -c3 -c1 ok
+26 +c0 +c1 +c2 +c3 | -c3 -c2 -c1 +c0 +c1 +c2 +c3 | -c3 -c2 -c1 +c0 +c1 +c2 +c3 | -c2 -c1 -c0 +c0 +c1 +c2 +c3 | -c2 -c1 -c0 | gaveup
+27 +c1 +c3 +c4 +c5 +c6 | -c5 -c4 -c1 +c1 +c3 +c4 +c5 | | | | | | | -c4 -c3 ok
+28 +c0 +c1 | +c0 | +c1 | -c1 | | | | | | gaveup
+29 +c1 +c2 +c3 +c4 | +c4 | | -c1 -c4 +c1 +c2 +c4 | -c4 -c2 -c1 ok
+30 +c0 | +c0 | +c0 | | | | | | | gaveup
+31 +c0 +c1 | +c1 -c1 -c0 ok
+32 +c0 +c2 +c3 +c4 +c5 | | -c5 -c4 -c3 +c2 +c4 +c5 | -c4 -c2 +c2 +c3 +c4 +c5 | -c5 -c4 -c2 ok
+33 +c0 +c1 | +c1 | +c0 | -c1 | | | | | | gaveup
+34 +c0 +c1 +c2 +c3 | | | | | +c2 | -c2 ok
+35 +c0 +c1 +c2 | | | | | | | | | -c0 ok
+36 +c0 +c1 +c2 | -c2 +c1 +c2 | | | +c1 +c2 | | -c2 +c1 +c2 -c2 -c1 ok
+37 +c1 +c3 +c5 +c6 +c8 +c9 +c10 +c12 +c13 | | -c6 -c5 +c3 +c5 +c6 | +c12 | -c6 -c5 +c3 +c5 +c6 | +c12 | -c13 -c9 -c8 +c8 +c9 +c12 +c13 | -c13 -c12 -c8 +c8 +c9 +c10 +c12 +c13 | -c6 -c5 -c3 +c1 +c3 +c5 +c6 | -c13 -c12 -c10 -c9 -c8 -c6 -c3 -c1 ok
+38 +c0 +c1 +c3 +c4 +c6 +c7 +c8 | -c8 -c7 -c6 -c4 -c3 -c1 | | | | gaveup
+39 +c0 +c1 +c2 | +c2 | +c1 -c2 -c1 -c0 ok
+40 +c0 +c1 +c2 +c3 | -c3 -c2 -c1 +c0 +c2 +c3 | | -c2 +c0 +c2 +c3 | -c3 +c2 +c3 | -c3 -c2 | | | gaveup
+41 +c1 +c2 +c4 | +c4 | -c4 -c2 ok
+42 +c0 | +c0 | | | | | ok
+43 +c0 +c1 +c2 +c3 | -c3 +c2 +c3 | -c3 -c2 -c1 +c0 +c1 +c2 +c3 | +c3 -c3 -c2 -c1 -c0 ok
+44 +c0 +c1 +c3 +c5 +c6 +c7 +c8 +c11 +c12 +c13 +c14 +c16 +c17 | +c6 | -c8 -c7 -c6 -c5 +c3 +c5 +c6 +c7 +c8 | +c1 | | -c16 -c14 -c13 -c12 -c11 -c8 -c7 -c6 -c5 -c3 -c0 | gaveup
+45 +c0 | | | | | | gaveup
+46 +c0 +c1 +c2 | +c2 -c2 -c1 -c0 ok
+47 +c0 +c1 +c2 +c3 | -c2 -c1 -c0 +c0 +c1 +c2 +c3 | -c3 -c2 -c0 | | | | | | | gaveup
+48 +c0 +c1 +c2 +c3 | | -c1 -c0 +c0 +c1 +c2 +c3 | -c3 -c2 -c1 | gaveup
+49 +c0 +c1 +c2 | -c1 -c0 | gaveup
+50 +c0 +c1 | -c1 +c0 +c1 | -c0 | | | gaveup
+51 +c0 +c1 +c3 +c4 | +c4 | -c4 -c3 -c0 gaveup
+52 +c2 +c3 +c4 +c5 +c7 +c8 +c10 | -c5 -c4 -c3 +c2 +c4 +c5 | +c5 | -c5 +c4 +c5 | | -c5 -c4 -c8 -c7 -c10 +c2 +c3 +c4 +c5 +c7 +c8 +c10 | | +c5 | -c8 -c5 -c4 -c2 -c10 gaveup
+53 +c0 +c1 +c2 +c3 | +c1 -c3 -c2 -c1 -c0 ok
+54 +c1 +c2 +c3 +c4 +c5 | | -c5 -c3 -c2 -c1 ok
+55 +c1 +c2 +c3 +c6 +c7 +c8 +c9 +c11 | +c11 | -c8 +c7 +c8 | -c7 -c6 -c9 -c11 -c3 -c2 -c1 +c1 +c2 +c6 +c7 +c8 +c9 +c11 | +c11 | -c1 -c11 -c9 -c8 -c7 -c6 +c1 +c2 +c6 +c7 +c8 +c9 +c11 | -c8 -c7 +c6 +c7 +c8 | -c7 -c6 -c9 -c11 -c2 -c1 +c1 +c2 +c6 +c7 +c8 +c9 +c11 | | -c11 -c8 -c7 -c6 -c2 -c1 ok
+56 +c0 +c1 | | | +c1 | | | | -c1 ok
+57 +c0 +c1 +c2 +c5 +c6 +c7 +c8 | | | | -c8 -c6 -c5 +c2 +c5 +c6 +c7 +c8 | -c8 -c7 -c6 -c5 -c2 ok
+58 +c0 | | gaveup
+59 +c1 | +c1 | +c1 | +c1 | +c1 | +c1 | | | | gaveup
+60 +c0 +c2 +c3 +c5 +c6 +c7 +c8 +c9 +c11 | +c7 -c11 -c9 -c8 -c7 -c6 -c5 -c3 -c2 -c0 ok
+61 +c0 +c1 +c2 +c3 | +c3 | | +c2 | -c3 -c1 | | | | gaveup
+62 +c0 +c1 | | | | | | | | | ok
+63 +c1 +c2 +c4 +c6 +c7 +c8 +c9 +c10 +c11 | -c8 -c7 +c6 +c7 | | -c11 -c7 -c6 -c4 -c2 -c1 ok
+64 +c0 | +c0 | | | ok
+65 +c0 | +c0 | +c0 | +c0 -c0 ok
+66 +c0 +c1 | +c0 -c1 -c0 ok
+67 +c1 +c2 +c3 +c5 +c6 +c7 | -c2 -c1 +c1 +c3 | | | | | | +c6 | | -c6 -c5 -c3 ok
+68 +c1 +c2 +c3 +c4 +c5 | +c3 | +c3 -c5 -c4 -c3 -c2 -c1 ok
+69 +c0 +c1 | -c1 +c0 +c1 | -c0 | gaveup
+70 +c0 +c1 | | -c0 ok
+71 +c0 +c1 +c2 | -c2 -c0 +c0 +c1 +c2 | -c1 -c0 +c0 +c1 +c2 | -c2 -c0 +c0 +c1 +c2 -c2 -c1 -c0 ok
+72 +c0 +c1 +c2 +c3 | +c0 | +c1 | | | +c1 | +c3 | -c2 -c1 ok
+73 +c0 +c3 +c4 +c5 +c6 | | +c5 | +c5 | -c5 -c4 -c3 +c3 +c4 +c5 +c6 | +c5 | | +c5 -c6 -c5 -c3 ok
+74 +c0 +c1 | +c0 | | | | | -c0 ok
+75 +c0 +c1 +c2 +c5 +c6 +c7 +c8 +c9 +c10 | | -c10 -c9 -c8 -c7 -c6 -c5 -c0 +c0 +c2 +c5 +c6 +c7 +c8 +c9 +c10 -c10 -c9 -c8 -c7 -c6 -c5 -c2 -c0 ok
+76 +c0 +c1 | -c0 | | | | | | | gaveup
+77 +c0 | +c0 | ok
+78 +c1 +c3 +c4 +c5 +c6 +c7 +c8 | +c8 | | -c5 -c1 +c1 +c3 +c4 | -c8 -c7 +c6 +c8 -c8 -c6 -c4 -c3 -c1 ok
+79 +c0 | +c0 | | | | ok
+80 +c0 | +c0 | | | | | | ok
+81 +c0 +c1 | | | | | | ok
+82 +c0 +c1 | | +c0 +c1 | -c1 gaveup
+83 +c0 +c1 +c3 +c4 | -c4 +c3 +c4 | -c3 +c3 +c4 | -c4 +c3 +c4 | -c4 -c3 -c1 gaveup
+84 +c0 +c1 | +c1 | -c1 +c0 +c1 | -c1 | gaveup
+85 +c0 +c1 +c2 +c3 | -c3 -c1 -c0 +c0 +c1 +c2 | -c2 -c0 | gaveup
+86 +c2 +c3 +c4 +c5 +c6 +c7 +c10 +c11 +c13 +c14 +c15 +c17 +c18 +c19 +c20 +c21 | -c5 -c4 -c3 -c6 +c2 +c3 +c4 +c5 +c6 | -c5 -c4 -c2 -c6 +c2 +c3 +c4 +c5 +c6 | -c19 -c17 -c20 -c15 -c14 -c13 -c11 -c10 -c21 +c10 +c11 +c13 +c14 +c15 +c17 +c18 +c19 +c20 +c21 | -c20 -c19 -c18 -c17 -c15 -c14 -c13 -c11 -c10 -c7 -c6 -c5 -c4 -c3 -c2 | | | | gaveup
+87 +c0 +c1 +c2 +c3 | -c3 -c2 -c0 +c0 +c1 +c3 | | -c1 -c0 +c0 +c1 +c3 | -c3 -c1 +c0 +c1 +c3 | | -c1 -c0 | | | gaveup
+88 +c2 +c3 +c4 +c5 +c6 +c7 | | -c6 -c5 -c3 -c2 +c2 +c3 +c4 +c5 +c6 | | -c6 -c4 -c3 -c2 +c2 +c3 +c4 +c5 +c6 | | -c6 -c3 -c2 +c2 +c3 +c4 +c5 +c6 | -c2 -c6 -c5 -c4 +c2 +c3 +c4 +c5 +c6 | | -c6 -c5 -c3 -c2 +c2 +c3 +c4 +c5 +c6 -c6 -c5 -c4 -c3 -c2 ok
+89 +c0 +c1 +c3 +c4 | | | | -c3 -c1 ok
+90 +c1 +c2 +c3 +c4 | -c3 -c2 -c4 +c1 +c2 +c3 +c4 | | -c2 -c4 +c1 +c2 +c3 +c4 | -c3 -c2 -c4 +c1 +c2 +c3 +c4 | | -c4 -c1 ok
+91 +c0 +c1 | +c1 | | -c1 ok
+92 +c0 +c1 +c3 +c4 | | -c3 -c0 +c0 +c1 +c3 -c3 -c1 -c0 ok
+93 +c0 +c1 +c2 | | | | -c1 +c0 +c1 | -c1 gaveup
+94 +c0 +c1 | +c0 | +c0 | | | gaveup
+95 +c0 | | ok
+96 +c0 +c2 +c3 | | | | | | ok
+97 +c0 | +c0 | | | | | gaveup
+98 +c0 +c1 +c2 | -c2 -c1 +c0 +c2 | | -c2 +c0 +c2 | -c2 | gaveup
+99 +c0 +c1 +c2 +c3 | -c2 -c1 -c0 gaveup
+100 +c0 +c1 +c3 +c4 +c5 | -c4 +c3 +c4 | | -c5 -c4 -c3 ok
+101 +c0 +c2 +c3 +c4 | +c4 | -c4 -c3 -c2 +c0 +c2 +c3 +c4 | +c2 | -c3 -c2 -c0 | | | | gaveup
+102 +c0 | | | ok
+103 +c0 | +c0 | | gaveup
+104 +c0 +c1 +c3 +c5 +c6 | -c6 -c5 -c3 -c1 +c0 +c1 +c3 +c5 +c6 | -c6 -c5 -c3 -c1 +c0 +c1 +c3 +c5 +c6 | -c5 -c3 -c1 -c0 ok
+105 +c0 +c1 +c2 | -c2 -c1 gaveup
+106 +c0 +c1 +c2 +c3 | -c3 +c2 -c2 -c1 -c0 ok
+107 +c0 +c1 +c2 | +c2 -c2 -c1 -c0 ok
+108 +c0 +c1 +c2 | | -c2 | | | | | | gaveup
+109 +c1 +c2 +c3 +c4 | | -c4 -c1 ok
+110 +c0 +c1 +c2 +c4 +c5 +c6 +c8 | | -c8 -c6 -c4 +c2 +c4 +c5 +c6 +c8 | | -c8 -c6 -c4 +c2 +c4 +c5 +c6 +c8 | -c8 -c6 -c5 -c2 -c1 -c0 gaveup
+111 +c0 +c1 +c2 | -c2 -c1 +c0 +c1 | -c1 -c0 ok
+112 +c0 +c1 +c2 +c3 | -c3 -c2 -c0 | | | | | | gaveup
+113 +c0 | ok
+114 +c0 | +c0 | +c0 | | | | | gaveup
+115 +c1 +c3 +c4 +c5 +c6 +c8 +c9 +c10 +c11 +c12 +c15 | -c15 -c12 -c11 -c10 -c9 -c8 -c6 -c5 -c3 -c1 ok
+116 +c1 +c3 +c4 +c5 | | | | +c5 | -c1 +c1 +c3 +c4 +c5 -c5 -c4 -c3 -c1 ok
+117 +c0 +c1 +c2 +c3 | | -c2 -c0 +c0 +c1 +c2 +c3 | -c2 -c1 -c0 +c0 +c1 +c2 +c3 | -c3 -c2 -c1 ok
+118 +c0 +c1 +c2 +c3 | -c3 -c1 -c0 | | | | | | gaveup
+119 +c0 +c2 | +c2 | | +c0 | | | | | gaveup
+120 +c0 +c1 +c4 +c5 +c6 +c7 +c9 +c10 +c11 | -c11 -c10 -c9 -c7 -c6 -c5 -c4 -c1 | | | | gaveup
+121 +c0 +c1 +c2 +c4 +c5 +c6 | -c6 -c5 -c4 -c2 +c1 +c4 +c5 +c6 | +c5 | -c6 -c5 -c4 +c1 +c4 +c5 +c6 | | -c6 -c5 -c0 | | | gaveup
+122 +c1 +c2 +c3 +c4 +c5 +c6 | -c3 -c1 -c6 -c5 -c4 +c1 +c2 +c3 +c4 +c5 | | -c3 -c5 -c4 +c1 +c2 +c3 +c4 +c5 | -c5 +c4 +c5 | +c5 | -c5 -c3 -c2 -c1 | | | gaveup
+123 +c0 +c1 +c3 +c4 +c5 +c6 | -c6 -c5 -c4 -c3 +c1 +c3 +c4 +c5 +c6 | -c5 -c3 +c3 +c4 +c5 -c6 -c5 -c4 -c3 -c1 -c0 ok
+124 +c0 +c1 +c2 | -c2 -c0 | | | | | | | | gaveup
+125 +c0 +c2 +c4 +c5 +c6 +c7 +c8 | | -c5 -c4 +c5 +c6 | | | | | -c7 -c6 -c5 +c0 +c2 +c4 +c5 +c6 -c6 -c5 -c4 -c2 -c0 ok
+126 +c0 +c1 | +c1 | -c0 | | | | | gaveup
+127 +c1 +c2 | -c2 +c1 +c2 | -c2 +c1 +c2 | | -c1 ok
+128 +c1 +c3 +c4 | +c1 -c4 -c3 -c1 ok
+129 +c0 +c2 +c3 +c4 +c5 | -c4 -c3 +c2 +c3 | | +c3 | -c5 -c3 -c2 -c0 ok
+130 +c0 +c2 +c3 | +c2 | | -c2 | | | | gaveup
+131 +c2 +c3 +c4 +c5 +c7 +c8 | +c3 | -c8 +c7 | -c7 -c5 -c3 -c2 +c2 +c3 +c4 +c5 +c7 +c8 | | -c7 -c4 -c3 -c2 ok
+132 +c1 +c2 +c3 | +c1 -c3 -c2 -c1 ok
+133 +c0 +c1 | +c1 | -c0 | | | | | gaveup
+134 +c0 +c1 +c2 | | | +c0 | -c0 ok
+135 +c0 +c1 +c2 | | -c2 +c0 +c2 | -c0 | | gaveup
+136 +c0 +c1 +c2 | | | -c2 -c1 ok
+137 +c1 +c2 +c3 +c4 +c5 +c6 | -c6 -c4 -c3 -c2 -c1 +c1 +c2 +c3 +c4 +c5 | | | | -c5 -c1 | | | | gaveup
+138 +c0 +c1 | +c0 | -c1 | | | | | | | gaveup
+139 +c0 | +c0 | | | | | | | gaveup
+140 +c2 +c3 +c4 +c5 +c7 +c8 +c9 | | -c3 -c2 +c4 | | | -c9 -c7 -c5 -c4 ok
+141 +c0 +c2 +c5 +c7 +c8 +c9 +c10 +c11 +c12 | -c10 -c9 -c7 +c7 +c8 +c10 | +c12 | | -c10 -c7 +c7 +c8 +c10 | -c8 -c7 -c11 -c5 +c5 +c7 +c8 +c9 +c10 +c11 | -c11 -c10 -c9 -c8 -c7 -c5 -c2 -c0 | | | gaveup
+142 +c0 +c1 +c2 +c3 | +c3 | -c3 -c2 +c1 +c2 +c3 -c3 -c2 -c1 -c0 ok
+143 +c0 +c1 | +c1 | +c1 | +c0 | -c0 | | | | | gaveup
+144 +c0 +c1 | -c0 +c0 +c1 | -c0 +c0 +c1 | -c0 +c0 +c1 -c1 -c0 ok
+145 +c0 +c1 | -c1 +c0 +c1 | -c1 +c0 +c1 | -c1 +c0 +c1 | -c0 +c0 +c1 | -c0 gaveup
+146 +c0 +c1 | -c0 | gaveup
+147 +c0 +c1 +c2 +c3 | | | | -c0 ok
+148 +c0 +c1 +c2 | | +c1 | | +c1 -c1 -c0 ok
+149 +c0 | | | ok
+150 +c0 +c1 +c2 | -c2 -c1 +c0 +c1 | +c1 | | +c1 | -c1 | gaveup
+151 +c0 +c3 +c4 +c5 +c6 +c7 | | | | | -c7 -c4 +c0 +c3 +c4 +c5 +c6 +c7 | -c7 -c6 -c5 -c4 -c0 ok
+152 +c0 +c1 | | | | +c0 | | | | | gaveup
+153 +c1 +c2 | +c2 | +c1 | -c2 +c1 +c2 | +c2 | +c1 | +c2 | -c1 gaveup
+154 +c2 +c3 +c4 +c5 +c6 +c7 | | | -c5 -c4 +c2 +c3 +c4 +c5 -c7 -c6 -c5 -c4 -c3 -c2 ok
+155 +c0 +c1 +c2 | +c0 | | | +c0 | | | | | gaveup
+156 +c0 +c1 +c2 +c3 | | -c1 -c0 | | | | | gaveup
+157 +c0 +c1 +c2 +c3 | | -c3 -c1 | | | | | | | gaveup
+158 +c0 +c1 +c3 +c4 | -c4 -c3 -c0 gaveup
+159 +c0 +c1 +c2 +c3 | -c3 -c2 -c1 +c0 +c2 +c3 | -c3 +c2 +c3 | +c3 | +c3 | | -c2 -c0 | | | gaveup
+160 +c0 | | | | | ok
+161 +c0 +c1 | | | | gaveup
+162 +c0 +c1 | -c0 +c0 +c1 | -c0 +c0 +c1 | -c1 +c0 +c1 | -c1 | gaveup
+163 +c0 | +c0 | +c0 | +c0 | | | gaveup
+164 +c1 +c2 +c4 +c5 +c6 +c7 | -c7 -c6 +c5 -c5 -c4 -c2 -c1 ok
+165 +c0 +c1 +c3 +c4 +c5 | | | +c5 | -c5 +c3 +c4 +c5 | | -c5 -c4 -c3 ok
+166 +c1 +c2 +c3 +c4 +c5 +c6 +c7 | +c4 | -c7 -c5 -c4 -c3 -c2 -c1 | | | gaveup
+167 +c0 +c1 +c2 | -c1 -c0 +c0 +c1 +c2 | -c1 -c0 +c0 +c1 +c2 | -c1 -c0 +c0 +c1 +c2 | -c2 -c1 +c0 +c1 +c2 | -c1 -c0 | | | | gaveup
+168 +c0 +c1 +c2 | -c2 -c0 | gaveup
+169 +c1 +c2 +c3 | | | -c1 +c1 +c2 | -c2 +c1 +c2 | -c2 +c1 +c2 | -c2 +c1 +c2 | -c1 | gaveup
+170 +c0 +c1 +c2 | | -c0 +c0 +c2 | -c0 +c0 +c2 | | | -c2 -c0 ok
+171 +c2 +c3 +c4 | | | -c4 +c2 +c3 +c4 | | -c2 ok
+172 +c0 +c1 +c2 | | | | | | | | | ok
+173 +c1 +c2 +c4 +c5 | | -c2 -c5 +c1 +c2 +c4 +c5 | -c2 -c5 -c4 +c1 +c2 +c4 +c5 -c5 -c4 -c2 -c1 ok
+174 +c0 +c1 +c2 | +c2 | | -c2 +c1 +c2 | | -c1 ok
+175 +c0 +c2 +c3 +c5 +c6 +c7 +c8 | | -c7 -c6 -c5 -c3 +c2 +c5 +c6 +c7 +c8 | | -c8 -c7 -c6 -c2 +c2 +c5 +c6 +c7 +c8 | -c8 -c7 -c6 -c5 -c2 ok
+176 +c0 | | | | | | | | | gaveup
+177 +c0 +c1 | -c1 +c0 +c1 | +c1 -c1 -c0 ok
+178 +c0 +c2 | -c2 +c0 +c2 | -c2 +c0 +c2 -c2 -c0 ok
+179 +c0 +c2 +c4 +c6 +c7 +c8 +c9 +c10 | -c9 -c8 -c6 +c7 +c8 +c9 | -c9 -c8 +c6 +c7 +c8 +c9 | +c10 | -c10 -c9 -c8 -c7 -c4 -c2 -c0 ok
+180 +c0 +c1 +c3 +c4 | -c4 -c3 -c1 +c0 +c1 +c3 +c4 | | | | -c3 -c1 | | | | gaveup
+181 +c0 | | | | | | | | ok
+182 +c0 | ok
+183 +c1 +c2 +c3 | -c2 -c1 +c1 +c2 +c3 | -c2 -c1 +c1 +c2 +c3 -c3 -c2 -c1 ok
+184 +c0 +c1 +c2 | -c1 -c0 +c0 +c1 +c2 -c2 -c1 -c0 ok
+185 +c0 +c1 | | | +c1 | +c1 | +c1 | | gaveup
+186 +c0 | +c0 | +c0 | +c0 -c0 ok
+187 +c1 +c2 +c3 | +c3 | -c3 +c2 +c3 -c3 -c2 -c1 ok
+188 +c0 | +c0 | +c0 | +c0 | +c0 | | | | gaveup
+189 +c0 +c1 +c3 +c5 +c7 +c8 +c9 +c10 +c11 +c13 | +c11 | -c11 -c10 -c9 -c8 -c7 -c5 +c3 +c5 +c7 +c8 +c9 +c10 +c11 | | -c11 -c10 -c9 -c8 -c7 -c5 +c3 +c5 +c7 +c8 +c9 +c10 +c11 | -c11 -c10 -c9 -c8 -c7 -c5 -c13 -c1 +c3 +c5 +c7 +c8 +c9 +c10 +c11 +c13 -c13 -c11 -c10 -c9 -c8 -c7 -c5 -c3 ok
+190 +c1 +c2 +c3 | | | -c1 ok
+191 +c1 | +c1 | gaveup
+192 +c0 +c1 | -c0 +c0 +c1 | -c0 | gaveup
+193 +c0 +c1 +c2 +c3 | +c2 | | | +c2 | +c3 | | +c2 -c3 -c2 ok
+194 +c0 +c1 +c2 +c3 | +c1 | | -c3 -c0 | gaveup
+195 +c0 +c1 | -c1 +c0 +c1 | -c1 +c0 +c1 | +c1 | -c0 | | | | | gaveup
+196 +c1 +c2 +c4 +c5 +c6 +c7 +c8 | | | | -c4 -c7 +c4 +c5 +c6 +c7 | | | | | -c5 -c4 -c7 +c4 +c5 +c6 +c7 -c7 -c6 -c5 -c4 -c1 ok
+197 +c0 +c1 | -c1 +c0 +c1 | -c1 +c0 +c1 | +c1 | -c1 +c0 +c1 | -c0 | | | | gaveup
+198 +c2 +c3 +c4 +c5 +c6 | | -c4 +c3 +c4 | -c6 -c5 -c4 -c3 ok
+199 +c0 +c1 +c2 +c4 +c5 +c6 | | -c6 -c5 +c4 +c5 +c6 | -c5 -c4 -c2 -c1 +c1 +c2 +c4 +c5 +c6 | -c6 -c5 -c4 -c1 +c1 +c2 +c4 +c5 +c6 | | -c6 -c5 -c2 -c1 ok
+200 +c2 +c4 +c5 +c6 +c7 | +c4 | | | +c7 | -c5 -c4 ok
+201 +c0 +c1 +c2 +c3 | | -c3 -c2 ok
+202 +c0 +c1 +c2 +c3 | | | +c3 | | | | | | -c3 -c0 ok
+203 +c0 +c1 | -c0 +c0 +c1 | -c1 | | | | | | gaveup
+204 +c0 +c1 +c2 +c3 | +c3 | | | | | | +c3 | | -c3 ok
+205 +c0 | | | | | | ok
+206 +c1 +c2 +c4 +c5 +c6 +c7 +c8 +c9 | | -c5 -c4 -c2 -c1 +c1 +c2 +c4 +c5 +c6 +c7 | | -c7 -c6 -c4 -c1 -c9 -c8 +c1 +c2 +c4 +c5 +c6 +c7 +c8 +c9 | -c7 -c5 -c4 -c2 -c1 +c1 +c2 +c4 +c5 +c6 +c7 | -c7 -c5 -c4 -c2 -c1 -c9 -c8 +c1 +c2 +c4 +c5 +c6 +c7 +c8 +c9 -c9 -c8 -c7 -c6 -c5 -c4 -c2 -c1 ok
+207 +c0 +c1 +c3 | -c3 -c0 +c1 +c3 | | -c1 +c1 +c3 | -c3 -c1 ok
+208 +c1 +c2 +c3 +c5 +c6 +c7 +c8 | | +c5 | | -c2 -c8 -c7 -c5 +c1 +c2 +c3 +c5 +c6 +c7 +c8 | -c8 -c7 -c6 -c5 -c2 -c1 | | | gaveup
+209 +c0 +c1 | +c0 | +c0 | -c0 | | | | | | gaveup
+210 +c1 +c2 +c4 +c5 +c7 +c8 +c9 | +c2 | | -c8 -c5 -c4 -c2 -c1 ok
+211 +c0 +c1 | +c0 | -c1 | | | | | | gaveup
+212 +c0 +c1 +c3 +c4 | -c3 -c1 -c0 +c0 +c1 +c3 +c4 | -c3 -c1 -c0 +c0 +c1 +c3 +c4 | -c4 -c3 -c1 +c0 +c1 +c3 +c4 | | -c1 -c0 +c0 +c1 +c3 +c4 | -c3 -c1 -c0 | | | gaveup
+213 +c0 +c1 +c2 | +c2 | | | +c2 | | | -c0 | | gaveup
+214 +c2 +c3 +c4 +c5 +c6 +c7 +c10 +c11 | +c10 | | | +c6 | -c4 +c2 +c3 +c4 | +c5 | +c10 | -c7 -c6 -c4 -c3 -c2 -c11 -c10 +c2 +c3 +c4 +c5 +c6 +c7 +c10 +c11 -c11 -c10 -c7 -c6 -c5 -c4 -c3 -c2 ok
+215 +c0 +c1 +c3 +c5 +c6 +c7 | -c7 -c6 -c5 -c3 +c1 +c3 +c5 +c6 +c7 | +c3 | -c7 -c6 +c5 +c7 | -c7 -c5 -c3 +c1 +c3 +c5 +c6 +c7 | +c3 | +c7 | -c7 -c6 -c5 -c3 +c1 +c3 +c5 +c6 +c7 | -c7 -c6 -c5 -c3 -c1 | gaveup
+216 +c1 +c2 +c3 +c4 +c5 +c6 | -c3 -c2 +c1 +c3 | -c6 -c5 +c4 +c5 +c6 -c6 -c5 -c4 -c3 -c1 ok
+217 +c1 +c4 +c6 +c7 +c8 +c9 +c10 +c11 | +c9 | -c6 -c9 -c8 +c6 +c7 +c9 | +c11 | -c6 -c9 -c4 -c11 -c10 -c1 | gaveup
+218 +c0 | +c0 | | | | gaveup
+219 +c0 +c1 +c2 +c5 +c6 +c7 +c8 | -c8 -c7 -c6 -c5 -c1 -c0 +c2 +c5 +c6 +c7 +c8 -c8 -c7 -c6 -c5 -c2 ok
+220 +c0 +c1 | | +c0 | | | | gaveup
+221 +c0 +c1 | -c1 +c0 +c1 | +c1 | -c1 | | | | | gaveup
+222 +c0 +c2 +c3 +c5 +c6 | | -c5 -c2 +c2 +c3 +c5 | +c5 | | -c2 +c2 +c3 +c5 | -c5 -c2 +c2 +c3 +c5 -c6 -c5 -c3 -c2 ok
+223 +c2 +c3 +c6 +c7 +c8 +c9 +c10 +c11 +c12 | | | | -c12 -c7 -c6 -c3 -c2 | | gaveup
+224 +c0 | +c0 | +c0 | +c0 | +c0 | gaveup
+225 +c0 | +c0 | +c0 | ok
+226 +c0 +c2 +c3 +c4 | -c3 -c2 +c2 +c3 +c4 | -c3 -c2 +c2 +c3 +c4 -c4 -c3 -c2 -c0 ok
+227 +c0 +c1 | | | | | | gaveup
+228 +c0 +c1 +c2 | -c1 -c0 | gaveup
+229 +c0 +c1 | +c1 | +c1 | -c1 ok
+230 +c0 +c1 +c2 +c3 | | | | +c3 | | -c3 | | gaveup
+231 +c0 | +c0 -c0 ok
+232 +c0 +c1 +c3 +c4 +c5 +c6 | +c0 | -c5 -c4 +c3 +c4 +c5 | -c4 -c3 +c3 +c4 +c5 | -c6 -c5 -c4 -c3 -c0 | | gaveup
+233 +c2 +c3 +c4 +c5 +c6 +c7 +c8 | +c5 | -c2 +c2 +c3 -c8 -c7 -c6 -c5 -c4 -c3 -c2 ok
+234 +c0 +c1 +c2 +c3 | -c3 +c2 -c2 -c1 -c0 ok
+235 +c2 +c3 +c4 +c5 | | -c2 +c2 +c3 -c4 -c3 -c2 ok
+236 +c0 +c1 | -c1 ok
+237 +c0 +c1 +c2 | -c1 -c0 +c0 +c2 | -c0 +c0 +c2 | -c2 +c0 +c2 -c2 -c0 ok
+238 +c0 +c1 +c3 +c4 | -c4 -c1 -c0 +c0 +c1 +c3 +c4 | -c4 -c3 -c1 +c0 +c1 +c3 +c4 | -c4 -c3 -c0 +c0 +c1 +c3 +c4 | -c4 -c3 -c1 | | | gaveup
+239 +c0 | | | | | | ok
+240 +c1 +c3 +c4 +c5 +c6 +c7 +c8 | -c4 -c3 +c3 +c4 +c5 | -c5 -c4 +c3 +c4 +c5 | | | -c7 -c5 -c4 -c3 +c1 +c3 +c4 +c5 +c6 +c7 | -c7 -c6 -c5 -c4 -c3 gaveup
+241 +c1 +c2 +c3 +c4 +c5 | -c3 -c2 +c1 +c2 +c3 | -c5 -c3 -c2 -c1 gaveup
+242 +c0 +c3 +c5 +c6 +c7 +c8 +c9 | -c9 -c8 -c7 -c6 -c5 -c3 +c0 +c3 +c5 +c6 +c7 +c8 +c9 | +c3 | -c9 -c7 -c6 -c5 -c3 -c0 +c0 +c3 +c5 +c6 +c7 +c8 +c9 | -c8 -c7 -c6 -c5 -c3 -c0 +c0 +c3 +c5 +c6 +c7 +c8 +c9 | -c8 -c7 -c6 -c5 -c3 -c0 +c0 +c3 +c5 +c6 +c7 +c8 +c9 -c9 -c8 -c7 -c6 -c5 -c3 -c0 ok
+243 +c0 +c3 +c4 +c5 +c6 +c7 +c8 | -c6 -c4 -c3 -c7 +c3 +c4 +c5 +c6 +c7 | +c0 | -c8 -c7 -c6 -c5 -c3 -c0 ok
+244 +c0 +c1 +c3 +c4 | -c4 -c3 +c1 +c3 +c4 | | | -c4 +c1 +c3 +c4 -c4 -c3 -c1 ok
+245 +c0 | | | | | | | | ok
+246 +c0 | | | ok
+247 +c0 +c1 +c2 | | | +c1 -c1 -c0 ok
+248 +c0 +c1 +c2 +c3 | | | -c3 | | | | | | gaveup
+249 +c0 +c1 | +c0 | +c0 | +c0 | | +c0 | | | | gaveup
+250 +c0 | | | | | ok
+251 +c0 | | | | ok
+252 +c0 | | | | | | | ok
+253 +c2 +c3 +c5 +c6 +c7 +c8 +c9 | | -c6 -c3 -c2 -c8 -c7 +c2 +c3 +c5 +c6 +c7 +c8 -c8 -c7 -c6 -c5 -c3 -c2 ok
+254 +c0 | +c0 -c0 ok
+255 +c0 +c1 +c2 +c3 | +c2 | +c2 | -c2 -c1 -c0 | | | | gaveup
+256 +c0 +c1 | +c0 | | +c0 | +c0 | | | gaveup
+257 +c0 | | | | ok
+258 +c0 +c1 +c2 | | -c1 ok
+259 +c1 +c2 +c3 +c5 +c6 +c7 +c8 | +c8 | -c3 +c2 +c3 | | +c6 -c8 -c7 -c6 -c5 -c3 -c2 ok
+260 +c0 +c1 +c3 +c4 +c6 +c7 +c8 +c9 | -c9 -c8 -c6 -c4 -c3 -c1 -c0 +c0 +c1 +c3 +c4 +c6 +c7 +c8 +c9 -c9 -c8 -c7 -c6 -c4 -c3 -c1 -c0 ok
+261 +c0 +c1 +c2 +c4 +c5 +c6 | | -c6 -c5 -c4 -c1 | | | gaveup
+262 +c1 +c2 +c3 +c4 +c5 | -c2 +c1 +c2 | -c2 +c1 +c2 | -c2 +c1 +c2 | -c2 -c5 -c4 -c3 +c1 +c2 +c3 +c4 | -c1 +c1 +c2 | -c1 +c1 +c2 | -c1 +c1 +c2 | -c1 -c4 -c3 | gaveup
+263 +c0 | +c0 | +c0 -c0 ok
+264 +c0 +c1 +c2 +c3 | -c3 -c2 -c1 | | | | | | gaveup
+265 +c1 +c3 +c4 +c5 +c6 +c7 +c8 +c10 +c11 +c13 +c14 +c15 +c16 | | | +c6 | | -c5 -c3 +c3 +c4 | | -c4 +c3 +c4 | -c14 -c10 -c16 -c7 -c6 -c4 -c3 -c1 +c1 +c3 +c4 +c5 +c6 +c7 +c8 +c10 +c11 +c13 +c14 +c15 -c15 -c14 -c13 -c11 -c10 -c8 -c7 -c6 -c5 -c4 -c3 -c1 ok
+266 +c0 +c1 +c3 +c4 | +c4 | -c3 -c1 -c0 | | | | | gaveup
+267 +c0 +c1 | | | | | ok
+268 +c1 +c3 +c4 +c5 +c6 +c7 +c8 | -c6 +c5 +c6 | -c6 -c5 +c4 +c5 +c6 | +c8 -c8 -c7 -c6 -c5 -c4 -c3 -c1 ok
+269 +c0 +c2 +c3 +c4 +c5 | -c5 -c4 -c3 +c2 +c3 +c4 +c5 | -c5 -c4 -c3 +c2 +c3 +c4 +c5 | -c5 -c3 -c2 +c2 +c3 +c4 +c5 | -c5 -c4 -c2 -c0 | | | | gaveup
+270 +c0 +c1 | +c1 | -c1 | | gaveup
+271 +c0 +c1 | +c1 | -c1 gaveup
+272 +c0 +c1 | -c0 +c0 +c1 -c1 -c0 ok
+273 +c1 +c2 +c3 +c4 +c5 | -c5 -c4 -c2 -c1 | | | | | gaveup
+274 +c0 | | | | | | ok
+275 +c0 +c1 +c2 | | | | | -c0 +c0 +c2 | -c2 -c0 ok
+276 +c0 +c1 | -c0 +c1 | | +c1 | | +c1 | | | | gaveup
+277 +c2 +c3 +c4 +c5 +c7 +c8 +c9 +c10 +c11 | -c9 -c7 -c11 -c10 +c7 +c8 +c9 +c10 +c11 | | | | -c11 -c9 -c8 -c5 -c4 -c3 -c2 | | gaveup
+278 +c0 +c1 +c3 +c4 | -c3 -c1 -c0 ok
+279 +c0 +c1 +c2 +c5 +c6 | | -c6 -c2 -c1 +c0 +c1 +c2 +c5 +c6 | -c6 -c5 -c1 -c0 | | | | | gaveup
+280 +c0 +c1 +c2 +c4 | -c4 -c2 -c0 +c0 +c1 +c4 | | | | +c4 | -c4 +c0 +c1 +c4 -c4 -c1 -c0 ok
+281 +c0 +c1 | +c0 | +c1 | +c0 | +c0 | -c0 gaveup
+282 +c0 +c1 | -c1 +c0 +c1 | -c1 +c0 +c1 | -c0 | | | | gaveup
+283 +c0 +c1 +c2 | -c2 -c1 +c0 +c2 | | +c2 | -c2 +c0 +c2 | | +c2 | -c0 gaveup
+284 +c0 +c1 +c2 | -c2 +c1 +c2 -c2 -c1 -c0 ok
+285 +c0 +c2 +c3 +c4 +c5 +c6 | -c3 -c2 +c2 +c3 +c4 | -c6 +c5 +c6 | -c6 +c5 +c6 | | -c6 +c5 +c6 | | -c6 -c4 -c3 -c2 ok
+286 +c0 +c1 | -c1 +c0 +c1 | -c0 | | | | | | | gaveup
+287 +c0 | +c0 | +c0 -c0 ok
+288 +c0 | | | | ok
+289 +c0 +c1 | -c1 +c0 +c1 | -c1 +c0 +c1 | -c1 gaveup
+290 +c0 +c1 | -c1 +c0 | +c0 | | -c0 ok
+291 +c1 +c2 +c3 +c5 +c6 | -c5 +c5 +c6 | -c6 -c5 -c3 -c1 +c1 +c2 +c3 +c5 +c6 | -c6 -c5 -c2 -c1 +c1 +c2 +c3 +c5 +c6 | -c6 -c5 -c3 -c1 +c1 +c2 +c3 +c5 +c6 | -c6 -c5 -c3 -c1 | | | | gaveup
+292 +c0 +c1 +c2 +c3 | -c3 -c2 -c0 +c0 +c1 +c2 +c3 | -c3 -c2 -c0 | | | | | | gaveup
+293 +c1 +c2 +c3 +c4 | | | | | | | ok
+294 +c0 +c1 +c4 +c5 | -c5 -c4 -c0 +c0 +c1 +c4 +c5 | -c5 -c4 -c1 +c0 +c1 +c4 +c5 | -c5 -c4 -c0 gaveup
+295 +c0 +c1 | +c0 | | +c1 | | | -c1 ok
+296 +c0 +c1 | | +c0 +c1 | -c1 +c0 +c1 | | +c0 +c1 | -c1 +c0 +c1 | -c1 gaveup
+297 +c2 +c3 +c5 | +c5 | +c2 -c5 -c3 -c2 ok
+298 +c0 +c1 +c2 +c3 | -c3 -c2 -c1 | | | | gaveup
+299 +c0 +c1 +c2 | -c2 -c1 | | gaveup
+300 +c0 | +c0 | +c0 -c0 ok
+301 +c0 +c1 +c2 | -c1 -c0 +c0 +c2 | -c2 +c0 +c2 | -c2 -c0 ok
+302 +c0 +c2 +c3 +c5 +c6 +c7 +c8 +c9 | -c9 -c8 -c7 -c6 -c5 -c3 -c2 +c0 +c2 +c3 +c5 +c6 +c7 +c8 +c9 | | | | | +c8 | +c9 | +c9 | -c9 -c8 -c5 -c3 -c0 ok
+303 +c2 +c3 +c4 | +c4 | -c2 +c2 +c3 | -c2 +c2 +c3 | -c2 +c2 +c3 | -c2 +c2 +c3 | +c2 | +c2 | -c3 +c2 +c3 -c4 -c3 -c2 ok
+304 +c0 +c1 | | | | | | | | | ok
+305 +c0 +c1 +c2 +c3 | +c3 | +c3 | | | +c3 | -c3 -c0 | | gaveup
+306 +c0 +c1 +c3 +c5 +c6 +c7 +c8 +c10 | -c10 -c8 -c7 -c6 -c5 +c3 +c5 +c6 +c7 +c8 +c10 | -c10 -c8 -c7 -c6 -c5 +c3 +c5 +c6 +c7 +c8 +c10 | -c8 -c7 -c6 -c5 -c3 +c3 +c5 +c6 +c7 +c8 +c10 | +c0 | -c10 -c8 -c7 -c6 -c5 +c3 +c5 +c6 +c7 +c8 +c10 | -c10 -c7 -c6 -c5 -c3 +c3 +c5 +c6 +c7 +c8 +c10 | +c1 | +c7 | +c5 -c10 -c8 -c7 -c6 -c5 -c3 -c1 -c0 ok
+307 +c0 | +c0 | +c0 | +c0 -c0 ok
+308 +c1 +c2 +c3 +c4 | +c1 | -c4 -c3 -c2 +c1 +c2 +c3 +c4 | +c3 | | | | -c4 -c1 ok
+309 +c0 +c1 +c2 +c4 +c5 +c6 +c7 | -c6 -c5 -c4 +c4 +c5 +c6 +c7 | -c7 -c6 -c5 -c4 -c2 -c0 | | gaveup
+310 +c2 +c3 +c4 +c6 +c7 +c8 +c9 +c10 | | | -c8 -c7 -c6 +c7 +c8 +c9 | -c9 -c8 -c7 -c2 +c2 +c3 +c4 +c6 +c7 +c8 +c9 +c10 | -c9 -c8 -c6 +c7 +c8 +c9 | -c9 -c8 -c7 -c4 -c3 -c2 +c2 +c3 +c4 +c6 +c7 +c8 +c9 +c10 -c10 -c9 -c8 -c7 -c6 -c4 -c3 -c2 ok
+311 +c1 +c2 +c3 +c5 +c6 +c7 +c8 +c9 +c11 | | +c1 | -c11 -c9 -c8 -c7 -c5 -c2 -c1 ok
+312 +c2 +c3 +c4 +c5 +c6 +c7 | -c7 -c5 -c4 -c3 -c2 | | | | gaveup
+313 +c0 +c1 +c2 | -c2 -c1 | gaveup
+314 +c1 +c2 +c3 | | | | | ok
+315 +c0 +c1 +c4 +c5 +c6 +c8 +c9 +c10 +c11 +c12 +c13 +c14 | +c8 | -c6 -c5 +c4 +c5 +c6 | | | | +c13 -c14 -c13 -c12 -c11 -c10 -c9 -c8 -c6 -c5 -c4 ok
+316 +c0 +c1 +c3 +c5 +c6 +c7 | -c6 +c5 +c6 | -c5 +c5 +c6 -c7 -c6 -c5 -c3 -c1 -c0 ok
+317 +c2 +c3 +c4 | +c2 -c4 -c3 -c2 ok
+318 +c0 +c1 | -c1 +c0 +c1 | -c1 +c0 +c1 | +c1 | -c0 | gaveup
+319 +c0 | +c0 | +c0 | +c0 | +c0 -c0 ok
+320 +c1 +c3 +c4 +c5 | | -c5 -c3 -c1 ok
+321 +c0 +c2 +c3 | -c2 +c2 +c3 -c3 -c2 -c0 ok
+322 +c1 +c2 +c4 +c5 +c6 | +c6 | | | | +c5 -c6 -c5 -c4 -c2 ok
+323 +c1 | +c1 -c1 ok
+324 +c0 +c1 | +c1 | +c1 | -c0 | | | gaveup
+325 +c0 | +c0 | +c0 | +c0 | +c0 | | | | | gaveup
+326 +c1 +c2 +c3 +c4 +c5 | | -c3 -c2 +c1 +c3 | -c4 -c3 -c1 ok
+327 +c1 +c3 +c4 +c5 +c6 +c8 +c9 +c10 | | -c5 -c4 +c3 +c5 | +c10 | | -c5 +c3 +c5 | -c3 -c8 -c6 -c1 -c10 +c1 +c3 +c4 +c5 +c6 +c8 +c9 +c10 | -c5 -c4 +c3 +c5 -c10 -c9 -c8 -c6 -c5 -c3 -c1 ok
+328 +c0 | | | | ok
+329 +c0 +c1 +c2 | +c0 | -c2 -c0 | gaveup
+330 +c1 +c2 +c3 | -c2 -c1 +c1 +c3 | | -c1 +c1 +c3 -c3 -c1 ok
+331 +c0 | +c0 | +c0 | gaveup
+332 +c0 +c1 +c2 | -c2 -c1 +c0 +c1 +c2 | -c2 -c1 +c0 +c1 +c2 | -c1 -c0 +c0 +c1 +c2 | | | -c2 | gaveup
+333 +c0 +c1 +c2 | | -c2 +c0 | | +c0 | | | | gaveup
+334 +c0 +c2 | +c2 | +c0 | +c2 | -c2 gaveup
+335 +c1 +c2 +c3 +c4 | -c4 -c3 -c1 +c1 +c2 +c3 +c4 -c4 -c3 -c2 -c1 ok
+336 +c0 +c1 +c2 +c3 | +c0 | +c3 | +c3 | +c0 -c3 -c2 -c1 -c0 ok
+337 +c0 +c1 +c2 | | -c2 +c1 +c2 | | -c2 +c1 +c2 | -c2 -c1 ok
+338 +c0 +c1 | | | +c0 +c1 | -c0 +c0 +c1 | -c1 +c0 +c1 | -c0 +c0 +c1 -c1 -c0 ok
+339 +c0 +c2 +c3 +c5 +c6 +c7 +c8 +c9 +c10 | | -c10 -c8 -c7 -c6 -c5 -c3 -c2 +c2 +c3 +c5 +c6 +c7 +c8 +c9 +c10 | -c9 -c8 -c7 -c6 -c5 -c3 -c2 +c2 +c3 +c5 +c6 +c7 +c8 +c9 +c10 | -c8 -c7 -c6 -c5 -c3 -c10 -c9 +c2 +c3 +c5 +c6 +c7 +c8 +c9 +c10 | -c8 -c7 -c5 -c3 -c2 -c10 -c9 gaveup
+340 +c1 +c2 +c3 +c5 +c7 +c8 +c9 +c10 +c11 +c13 +c14 | -c14 -c13 -c11 -c10 -c9 -c8 -c7 +c5 +c7 +c8 +c9 +c10 +c11 +c13 +c14 | | -c14 -c13 -c9 -c8 -c7 -c5 +c5 +c7 +c8 +c9 +c10 +c11 +c13 +c14 | | -c10 -c8 -c7 -c14 -c13 -c11 -c5 +c5 +c7 +c8 +c9 +c10 +c11 +c13 +c14 | -c14 -c11 -c10 -c9 -c8 -c7 -c5 -c3 -c2 ok
+341 +c1 +c2 +c3 | -c2 +c1 -c3 -c1 ok
+342 +c0 +c1 +c2 +c4 | -c2 -c1 -c0 | | gaveup
+343 +c2 +c3 +c4 +c5 +c6 +c7 +c8 | +c8 | +c4 | -c3 -c2 +c2 +c3 +c4 -c8 -c7 -c6 -c5 -c4 -c3 -c2 ok
+344 +c0 +c1 | +c0 | | | gaveup
+345 +c0 +c1 | +c1 | | | | +c0 +c1 | -c1 +c0 +c1 | -c1 | | gaveup
+346 +c0 +c1 | +c1 -c1 -c0 ok
+347 +c0 +c2 +c3 +c4 | -c4 -c2 -c0 | | | | | gaveup
+348 +c0 +c1 | -c1 +c0 +c1 | -c1 +c0 +c1 | -c1 +c0 +c1 -c1 -c0 ok
+349 +c0 +c1 | -c0 +c0 +c1 | | +c0 +c1 | -c1 +c0 +c1 | -c0 +c0 +c1 | -c0 | | gaveup
+350 +c0 +c1 +c4 +c5 +c6 | -c6 -c5 -c4 -c0 +c1 +c4 +c5 | -c5 +c4 +c5 | -c5 -c4 +c1 +c4 +c5 | -c5 -c4 +c1 +c4 +c5 -c5 -c4 -c1 ok
+351 +c0 +c1 +c3 +c4 +c5 +c6 | -c6 -c5 +c4 +c5 +c6 | +c6 | -c6 -c5 -c4 -c3 -c1 | | | | gaveup
+352 +c0 | | ok
+353 +c0 +c1 +c2 +c3 | +c2 | +c3 | +c2 | +c0 | -c3 -c2 -c1 | gaveup
+354 +c0 +c1 | | | +c0 | | | | +c0 | | ok
+355 +c0 +c1 | | | | | | ok
+356 +c0 +c3 +c4 | -c4 -c3 +c0 +c3 +c4 | | | -c3 -c0 ok
+357 +c0 +c1 +c2 | | | | | | | | ok
+358 +c0 +c1 +c2 +c3 | +c3 | | -c3 -c1 +c0 +c3 -c3 -c0 ok
+359 +c0 +c1 +c2 | | | | | | ok
+360 +c0 +c1 +c3 +c4 +c5 +c6 | | -c4 -c3 -c6 +c3 +c4 +c5 +c6 | -c5 -c4 -c6 +c3 +c4 +c5 +c6 | -c6 -c5 -c4 -c3 ok
+361 +c0 +c1 +c2 +c3 | -c3 -c1 -c0 +c0 +c1 +c2 | -c1 -c0 +c0 +c1 +c2 | | -c1 -c0 | | | | | gaveup
+362 +c1 +c2 +c3 | +c3 | -c3 -c2 +c1 +c2 +c3 | -c3 -c2 +c1 +c2 +c3 | -c3 -c2 +c1 +c2 +c3 | | -c3 +c1 +c2 +c3 | -c2 -c1 +c1 +c2 +c3 | -c3 +c2 +c3 -c3 -c2 -c1 ok
+363 +c0 +c3 +c4 +c5 +c6 | +c0 | -c6 -c5 -c4 +c3 +c4 +c5 +c6 -c6 -c5 -c4 -c3 -c0 ok
+364 +c0 +c1 +c2 | -c1 -c0 +c0 +c1 +c2 | -c2 -c0 | | | | | gaveup
+365 +c0 +c1 +c3 +c4 +c5 +c6 | +c6 | -c5 -c4 -c3 -c1 -c0 | | | | | | gaveup
+366 +c1 +c2 +c4 +c5 +c6 +c7 | -c2 -c7 -c6 -c5 -c4 | gaveup
+367 +c0 | +c0 | +c0 -c0 ok
+368 +c1 +c2 +c3 +c6 +c7 +c8 +c9 +c11 +c12 | | -c11 +c11 +c12 | -c7 +c6 +c7 | +c7 | -c6 -c8 +c6 +c7 +c8 | | | -c7 +c6 +c7 | -c11 +c11 +c12 -c12 -c11 -c8 -c7 -c6 -c3 -c2 ok
+369 +c0 +c1 | | +c0 | -c0 ok
+370 +c1 +c2 | -c2 +c1 +c2 | -c2 +c1 +c2 | -c1 +c1 +c2 | -c2 +c1 +c2 | -c2 +c1 +c2 | -c2 +c1 +c2 -c2 -c1 ok
+371 +c0 +c1 | +c0 -c1 -c0 ok
+372 +c0 +c1 | | | | +c0 | | +c0 | | | -c0 ok
+373 +c2 +c3 +c4 +c5 +c7 +c8 +c9 +c10 +c11 +c12 | -c8 -c7 +c7 +c8 +c9 | -c9 -c7 -c5 -c4 -c3 -c2 +c2 +c3 +c5 +c7 +c8 +c9 | -c9 -c8 -c7 -c3 -c2 +c2 +c3 +c5 +c7 +c8 +c9 | -c9 -c8 -c7 -c3 -c2 +c2 +c3 +c5 +c7 +c8 +c9 | -c8 -c7 +c7 +c8 +c9 | -c12 +c11 | | -c8 -c7 -c3 -c2 -c11 -c10 +c2 +c3 +c4 +c5 +c7 +c8 +c9 +c11 -c11 -c9 -c8 -c7 -c5 -c4 -c3 -c2 ok
+374 +c0 | | | | ok
+375 +c0 +c1 +c2 | -c2 -c0 +c1 +c2 | -c2 +c1 +c2 | -c2 +c1 +c2 | -c2 -c1 ok
+376 +c0 +c3 +c4 +c5 +c6 +c7 +c8 | -c6 -c5 -c4 -c7 +c3 +c4 +c5 +c6 +c7 | +c8 | -c6 -c4 -c3 -c7 -c8 -c0 | | gaveup
+377 +c0 | +c0 | +c0 | +c0 | +c0 -c0 ok
+378 +c0 +c1 +c3 +c5 +c6 +c7 +c8 +c10 +c11 +c12 +c14 +c15 +c16 +c17 | -c7 -c6 -c5 +c5 +c6 +c7 +c8 | | +c0 | -c11 -c8 -c7 -c6 -c5 -c3 +c3 +c5 +c6 +c7 +c8 +c10 +c11 +c12 | -c17 -c16 -c15 -c14 -c12 -c11 -c10 -c8 -c7 -c5 -c3 -c1 -c0 ok
+379 +c0 +c1 | | | | | | | | -c0 ok
+380 +c0 | +c0 | +c0 | +c0 | | | | | | gaveup
+381 +c1 +c2 +c3 +c4 | | +c2 | -c2 -c1 | | gaveup
+382 +c0 | +c0 | +c0 | | | ok
+383 +c0 +c1 | +c1 | | | | | | | | gaveup
+384 +c0 +c2 +c3 +c4 +c5 +c8 +c9 +c10 +c12 +c13 +c14 | -c5 -c4 -c3 +c2 +c4 +c5 | -c5 -c4 +c2 +c4 +c5 | -c10 -c9 +c8 +c9 +c10 | +c14 | -c10 -c9 +c8 +c9 +c10 | | -c10 -c9 +c8 +c9 +c10 -c14 -c13 -c12 -c10 -c9 -c8 -c5 -c2 -c0 ok
+385 +c0 +c1 +c2 | | -c0 +c0 +c1 +c2 | -c2 -c1 +c0 +c1 +c2 | -c2 -c1 | | | | gaveup
+386 +c0 +c2 +c3 | -c3 +c2 +c3 | -c3 +c2 +c3 | -c3 +c2 +c3 -c3 -c2 -c0 ok
+387 +c1 +c2 +c4 +c5 +c6 +c8 +c9 | -c6 -c4 +c4 +c5 +c6 | | | | -c9 -c6 -c4 -c2 -c1 ok
+388 +c0 | | | ok
+389 +c0 +c3 +c4 +c5 +c6 +c7 +c8 +c9 | | | +c5 | +c7 | | | | -c8 -c7 -c5 -c4 -c3 ok
+390 +c0 +c1 +c2 +c4 | -c4 +c2 +c4 -c4 -c2 -c1 -c0 ok
+391 +c0 | +c0 | +c0 | +c0 | | | | | | gaveup
+392 +c0 | | | | | | ok
+393 +c0 +c1 +c2 | +c2 | +c2 -c2 -c1 -c0 ok
+394 +c1 +c3 +c4 +c5 +c6 | -c3 -c1 +c1 +c3 +c4 | +c6 -c6 -c5 -c4 -c3 -c1 ok
+395 +c0 +c1 +c2 +c3 | -c3 +c2 +c3 | -c3 -c2 +c1 +c2 +c3 | -c3 +c2 +c3 -c3 -c2 -c1 -c0 ok
+396 +c0 | +c0 | | | | gaveup
+397 +c0 +c1 | +c1 | -c1 | | | | | | | gaveup
+398 +c0 +c1 | +c1 | -c1 +c0 +c1 | -c1 | gaveup
+399 +c0 | | ok

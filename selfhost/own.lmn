@@ -867,7 +867,12 @@ fn mark_rhs(pos: Map[Str, List[Bool]], r: ir.Rhs) -> ir.Rhs {
     }
 }
 
-pub fn borrows(p: ir.Program) -> ir.Program {
+//
+// `known`, when `p` is one unit of a program: the borrowed parameters, by
+// position, of the functions other units may call and of the others' that
+// this one calls (`lent`).
+pub fn borrows(p: ir.Program, known: Option[Map[Str, List[Bool]]] = None) -> ir.Program {
+    let known = known ?? map()
     let mut owning: Map[Str, Bool] = map()
     owning[p.main] = true
     for n in p.exports {
@@ -888,11 +893,16 @@ pub fn borrows(p: ir.Program) -> ir.Program {
         let mut names: Map[Int, Int] = map()
         aliases(f.body, mut names)
         alias.push(names)
-        let ps = if named(f) { f.params.filter(can_borrow) } else { [] }
+        let ps = if !named(f) { [] } else {
+            match known.get(f.fname) {
+                Some(bs) => f.params.zip(bs).filter(|x| x.1 && can_borrow(x.0)).map(|x| x.0),
+                None => f.params.filter(can_borrow),
+            }
+        }
         bor[f.fname] = intset.of_list((ps + f.captures.filter(can_borrow)).map(|v| v.id))
         params[f.fname] = f.params
     }
-    let mut pos: Map[Str, List[Bool]] = map()
+    let mut pos = known
     let mut changed = true
     while changed {
         changed = false
@@ -919,10 +929,178 @@ pub fn borrows(p: ir.Program) -> ir.Program {
     { p with fns }
 }
 
+// What one unit's functions say of who keeps the values passed to them, for
+// `lent` to put together with the other units'.
+pub struct Lends {
+    // each function that is not a closure's: how many parameters it has, and
+    // those it consumes whatever the functions it calls do (those that can't
+    // be borrowed among them)
+    pub takes: List[(Str, Int, List[Int])],
+    // a function's parameter it passes on as another's: consumed when the
+    // other consumes it
+    pub passes: List[((Str, Int), (Str, Int))],
+    // parameters some call needs owned; -1 is all of the function's
+    pub owned: List[(Str, Int)],
+}
+
+pub fn lends(p: ir.Program) -> Lends {
+    let mut takes: List[(Str, Int, List[Int])] = []
+    let mut passes: List[((Str, Int), (Str, Int))] = []
+    let mut owned: List[(Str, Int)] = []
+    let mut owning: Map[Str, Bool] = map()
+    owning[p.main] = true
+    for f in p.fns {
+        owning_in(mut owning, f.body)
+    }
+    for n in owning.keys().sort() {
+        owned.push((n, -1))
+    }
+    for f in p.fns {
+        // the calls it makes, as if they borrowed all they can
+        let mut calls: List[(Str, List[ir.Arg])] = []
+        calls_in(f.body, mut calls)
+        let mut pos: Map[Str, List[Bool]] = map()
+        for (n, args) in calls {
+            pos[n] = args.map(|_| true)
+            let places = place_vars(args)
+            for (j, a) in args.with_index() {
+                match a {
+                    ByValue(V(v)) if intset.mem(places, v.id) => owned.push((n, j)),
+                    _ => {},
+                }
+            }
+        }
+        if f.is_closure {
+            continue
+        }
+        let mut alias: Map[Int, Int] = map()
+        aliases(f.body, mut alias)
+        let ids = intset.of_list(f.params.filter(can_borrow).map(|v| v.id))
+        let mut taken = intset.empty()
+        consumed_in(pos, Cand { ids, alias }, f.body, mut taken)
+        let mut at: Map[Int, Int] = map()
+        let mut own: List[Int] = []
+        for (i, v) in f.params.with_index() {
+            if intset.mem(ids, v.id) && !intset.mem(taken, v.id) {
+                at[v.id] = i
+            } else {
+                own.push(i)
+            }
+        }
+        takes.push((f.fname, f.params.len(), own))
+        if at.is_empty() {
+            continue
+        }
+        for (n, args) in calls {
+            for (j, a) in args.with_index() {
+                match a {
+                    ByValue(V(v)) => match at.get(alias.get(v.id) ?? v.id) {
+                        Some(i) => passes.push(((f.fname, i), (n, j))),
+                        None => {},
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    Lends { takes, passes, owned }
+}
+
+// The calls of named functions in `stmts`, with their arguments.
+fn calls_in(stmts: List[ir.Stmt], mut out: List[(Str, List[ir.Arg])]) {
+    for s in stmts {
+        match s {
+            Let(_, r) | Init(_, r) | Set(_, r, _) => match r {
+                Call(n, xs) => out.push((n, xs.map(|x| ByValue(x)))),
+                CallMut(n, args) => out.push((n, args)),
+                _ => {},
+            },
+            If(_, a, b) | Guard(_, a, b) => {
+                calls_in(a, mut out)
+                calls_in(b, mut out)
+            },
+            Loop(b) | Scope(_, b) => calls_in(b, mut out),
+            _ => {},
+        }
+    }
+}
+
+// Every function's borrowed parameters by position, from what all the units
+// of a program say: what `borrows` finds of the program as one.
+pub fn lent(all: List[Lends]) -> Map[Str, List[Bool]] {
+    // the parameters, numbered: a function's are from its number on
+    let mut first: Map[Str, (Int, Int)] = map()
+    let mut borrowed: List[Bool] = []
+    let mut todo: List[Int] = []
+    for u in all {
+        for (f, n, own) in u.takes {
+            let at = borrowed.len()
+            first[f] = (at, n)
+            for _ in 0..<n {
+                borrowed.push(true)
+            }
+            for i in own {
+                todo.push(at + i)
+            }
+        }
+    }
+    let mut givers: Map[Int, List[Int]] = map()
+    for u in all {
+        for ((f, i), (g, j)) in u.passes {
+            let p = first[f].0 + i
+            match first.get(g) {
+                Some((at, n)) if j < n => {
+                    if givers.contains(at + j) {
+                        givers[at + j].push(p)
+                    } else {
+                        givers[at + j] = [p]
+                    }
+                },
+                _ => todo.push(p),
+            }
+        }
+        for (f, i) in u.owned {
+            match first.get(f) {
+                Some((at, n)) if i < 0 => {
+                    for k in 0..<n {
+                        todo.push(at + k)
+                    }
+                },
+                Some((at, n)) if i < n => todo.push(at + i),
+                _ => {},
+            }
+        }
+    }
+    while true {
+        match todo.pop() {
+            Some(p) => {
+                if borrowed[p] {
+                    borrowed[p] = false
+                    for q in givers.get(p) ?? [] {
+                        todo.push(q)
+                    }
+                }
+            },
+            None => {
+                break
+            },
+        }
+    }
+    let mut out: Map[Str, List[Bool]] = map()
+    for (f, (at, n)) in first.entries() {
+        let mut bs: List[Bool] = []
+        for k in 0..<n {
+            bs.push(borrowed[at + k])
+        }
+        out[f] = bs
+    }
+    out
+}
+
 // With `tasks` false (limen eval, which the WebAssembly build of the
 // playground runs, where there are no tasks) the functions go one at a time.
-pub fn program(p: ir.Program, tasks: Bool = true) -> ir.Program {
-    let p = borrows(p)
+pub fn program(p: ir.Program, tasks: Bool = true, known: Option[Map[Str, List[Bool]]] = None) -> ir.Program {
+    let p = borrows(p, known)
     // function by function, on every core
     { p with fns: par.map(p.fns, |f| placed(f, true), tasks) }
 }
