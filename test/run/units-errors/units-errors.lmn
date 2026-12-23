@@ -1,0 +1,60 @@
+fn sleep(d: Int[ms]) {}
+
+fn take(n: Int) {}
+
+fn main(root: Root) {
+    let n = 5
+    let t = 5ms
+    let s = 2s
+    let b = 3MiB
+    sleep(5000)
+    sleep(-5)
+    sleep(n)
+    sleep(1.5s)
+    sleep(b)
+    sleep(3MiB)
+    sleep(5us)
+    sleep(s)
+    sleep(s + s)
+    sleep(t.to(us))
+    take(t)
+    take(5ms)
+    let _ = t + s
+    let _ = t + 5
+    let _ = 5 + t
+    let _ = t + n
+    let _ = n + t
+    let _ = t & t
+    let _ = t << 2
+    let _ = t * 1.5
+    let _ = t / 2.0
+    let _ = t == 5
+    let _ = t < s
+    let _ = t.to(MiB)
+    let _ = t.to(5)
+    let _ = t.to()
+    let _ = n.to(ms)
+    let _ = t.with_unit(s)
+    let _ = t.sqrt()
+    let _ = t.to(furlong)
+    let _: Int[ms/ms] = 5
+    let _: Int8[ms] = 5s
+    let _: UInt8[ms] = -5ms
+    let _: Str[ms] = "a"
+    match t {
+        5 => {},
+        _ => {},
+    }
+    let _ = 9223372036854775807h + t
+    let _ = |x| x * t
+}
+
+fn shout(self: Int[ms]) {}
+
+type T = Int[ms] where 1..=5
+unit ms
+unit a = 2 b
+unit b = 2 a
+unit z = 0 ms
+unit big = 9223372036854775807 s
+unit foo

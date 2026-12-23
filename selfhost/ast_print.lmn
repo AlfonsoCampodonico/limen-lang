@@ -114,6 +114,7 @@ fn inits(fields: List[ast.FieldInit]) -> Str {
 pub fn expr(e: ast.Expr) -> Str {
     match e.desc {
         EInt(n) => n.to_str(),
+        EMeasure(x, u) => expr(x) + "#" + ast.unit_text(ast.unit_factors(u)),
         EFloat(f) => floats.hex(f),
         EBool(b) => b.to_str(),
         EUnit => "()",
@@ -241,6 +242,7 @@ fn item(i: ast.Item) -> Str {
             Some(r) => " where " + ast.refine_text(r),
             None => "",
         },
+        IUnit(u) => ast.unit_decl_text({ u with public: false }),
     }
 }
 
@@ -273,6 +275,7 @@ fn is_public(i: ast.Item) -> Bool {
         IEnum(e) => e.public,
         IIface(f) => f.public,
         IType(a) => a.public,
+        IUnit(u) => u.public,
     }
 }
 
@@ -288,6 +291,7 @@ fn item_deprecated(i: ast.Item) -> Option[(Str, ast.Span)] {
         IEnum(e) => e.deprecated,
         IIface(f) => f.deprecated,
         IType(a) => a.deprecated,
+        IUnit(_) => None,
     }
 }
 
@@ -395,6 +399,7 @@ fn expr_spans(w: Where, e: ast.Expr) -> Str {
         EMut(x) => expr_spans(w, x),
         EDyn(x, _) => expr_spans(w, x),
         EInt(_) | EFloat(_) | EBool(_) | EUnit | EVar(_) => "",
+        EMeasure(x, u) => expr_spans(w, x) + ty_spans(w, u),
     }
 }
 
@@ -452,6 +457,7 @@ fn item_spans(w: Where, i: ast.Item) -> Str {
         IEnum(e) => sp(w, e.span) + bound_spans(w, e.bounds) + all(e.variants, |v| sp(w, v.span) + all(v.payload, |x| ty_spans(w, x)) + maybe(v.num, |n| sp(w, n.1)) + maybe(v.deprecated, |d| sp(w, d.1))),
         IIface(f) => sp(w, f.span) + all(f.methods, |m| sp(w, m.span) + all(m.params, |x| param_spans(w, x)) + maybe(m.ret, |x| ty_spans(w, x)) + all(iface_contracts(f, m.name), |c| expr_spans(w, c.1)) + maybe(ast.default_body(f, m.name), |x| block_spans(w, x))),
         IType(a) => sp(w, a.span) + ty_spans(w, a.body) + maybe(a.refine, |r| sp(w, r.span)),
+        IUnit(u) => sp(w, u.span) + maybe(u.of, |o| sp(w, o.span)),
     }
     // an item's `@deprecated` attribute last
     spans + maybe(item_deprecated(i), |d| sp(w, d.1))

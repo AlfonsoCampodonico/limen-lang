@@ -22,6 +22,7 @@ use prelude
 use regex
 use release
 use types
+use units
 use walk
 
 pub struct Checked {
@@ -253,9 +254,11 @@ pub fn check_program_timed(tm: Option[phases.Timer], name: Str, items: List[ast.
 // the files `skip` are not checked (an earlier build checked them as they
 // are, against the same declarations, and its objects stand for them), and
 // the built-in methods those bodies called, `used`, are checked as if
-// called. `tasks`: whether the bodies are checked on every core.
-pub fn check_program_skipping(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: List[diag.Source], next_id: Int, methods: Str, forwarders: List[Str], outside: List[Str], skip: Map[Int, Bool], used: List[Str], tasks: Bool = false) -> Checked {
-    checking(tm, name, items, files, next_id, methods, forwarders, outside, None, skip, used, tasks)
+// called. `tasks`: whether the bodies are checked on every core. `written`:
+// whether the program was right already and has derive.lmn's conversions
+// now, which do not see units.
+pub fn check_program_skipping(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: List[diag.Source], next_id: Int, methods: Str, forwarders: List[Str], outside: List[Str], skip: Map[Int, Bool], used: List[Str], tasks: Bool = false, written: Bool = false) -> Checked {
+    checking(tm, name, items, files, next_id, methods, forwarders, outside, None, skip, used, tasks, written)
 }
 
 // `check_program` for the language server while the user types: every
@@ -266,7 +269,7 @@ pub fn check_file(tm: Option[phases.Timer], items: List[ast.Item], files: List[d
     checking(tm, "check", items, files, next_id, methods, forwarders, outside, Some(only), map(), [])
 }
 
-fn checking(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: List[diag.Source], next_id: Int, methods: Str, forwarders: List[Str], outside: List[Str], only: Option[Int], skip: Map[Int, Bool], used: List[Str], tasks: Bool = false) -> Checked {
+fn checking(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: List[diag.Source], next_id: Int, methods: Str, forwarders: List[Str], outside: List[Str], only: Option[Int], skip: Map[Int, Bool], used: List[Str], tasks: Bool = false, written: Bool = false) -> Checked {
     let t0 = phases.now(tm)
     let prelude_file = files.len()
     let methods_file = prelude_file + 1
@@ -303,14 +306,16 @@ fn checking(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: L
                 deprecate(mut cx, f.name, f.deprecated)
                 platformed(mut cx, f.name, f.plat)
             },
-            IType(_) => {},
+            IType(_) | IUnit(_) => {},
         }
     }
     makers(mut cx, items)
     let mut st = env.start(next_id)
+    st.subst.loose = written
     // refined types, `type Port = Int where 1..=65535`; the functions
     // written for one that is not one are not checked: its declaration's
     // error says what is wrong
+    declare_units(mut cx, mut st, items)
     refined_types(mut cx, mut st, pre + items)
     let loaded = items
     // the whole program once: made inside the filter, it was made again
@@ -1030,6 +1035,7 @@ fn item_plat(i: ast.Item) -> ast.Plat {
         IEnum(x) => x.plat,
         IIface(x) => x.plat,
         IType(x) => x.plat,
+        IUnit(_) => None,
     })
 }
 
@@ -1040,6 +1046,7 @@ fn item_file(i: ast.Item) -> Int {
         IEnum(e) => e.span.file,
         IIface(f) => f.span.file,
         IType(a) => a.span.file,
+        IUnit(u) => u.span.file,
     }
 }
 
@@ -1219,8 +1226,71 @@ fn register_types(mut cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
                     }
                 }
             },
-            IType(_) => {},
+            IType(_) | IUnit(_) => {},
         }
+    }
+}
+
+// The units the program declares, in `cx.units`, each in terms of the one it
+// is counted in.
+fn declare_units(mut cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
+    let mut decls: Map[Str, ast.UnitDecl] = map()
+    for i in items {
+        match i {
+            IUnit(u) => {
+                if units.is_builtin(env.short(u.name)) {
+                    st.report(diag.error("E0165", u.span, "unit `{env.short(u.name)}` is built in").note("built in are {units.names().join(", ")}"))
+                } else if decls.contains(u.name) {
+                    st.report(diag.error("E0106", u.span, "unit `{env.short(u.name)}` is defined more than once"))
+                } else {
+                    decls[u.name] = u
+                }
+            },
+            _ => {},
+        }
+    }
+    for u in decls.values() {
+        declare_unit(mut cx, mut st, decls, u, [])
+    }
+}
+
+// `under`: the units being declared that are counted in this one.
+fn declare_unit(mut cx: env.Cx, mut st: env.State, decls: Map[Str, ast.UnitDecl], u: ast.UnitDecl, under: List[Str]) {
+    if cx.units.contains(u.name) {
+        return
+    }
+    let own = units.Unit { same: u.name, root: u.name, scale: 1 }
+    match u.of {
+        None => {
+            cx.units[u.name] = own
+        },
+        Some(o) => {
+            if ([u.name] + under).contains(o.name) {
+                st.report(diag.error("E0165", o.span, "unit `{env.short(u.name)}` is counted in itself").note("one unit of the chain has no `= ...`"))
+                cx.units[u.name] = own
+                return
+            }
+            match decls.get(o.name) {
+                Some(next) => declare_unit(mut cx, mut st, decls, next, [u.name] + under),
+                None => {},
+            }
+            cx.units[u.name] = match (cx.units.get(o.name), o.count) {
+                // not a unit, which was reported when modules loaded
+                (None, _) => own,
+                (Some(base), None) => base,
+                (Some(_), Some(n)) if n < 1 => {
+                    st.report(diag.error("E0165", o.span, "unit `{env.short(u.name)}` has to be at least 1 {env.short(o.name)}"))
+                    own
+                },
+                (Some(base), Some(n)) => match units.mul(base.scale, n) {
+                    Some(scale) => units.Unit { same: u.name, root: base.root, scale },
+                    None => {
+                        st.report(diag.error("E0165", o.span, "unit `{env.short(u.name)}` is too large: its size in {env.short(base.root)} does not fit an Int"))
+                        own
+                    },
+                },
+            }
+        },
     }
 }
 
@@ -2549,6 +2619,7 @@ fn expr(rw: Map[Int, ast.ExprDesc], e: ast.Expr) -> ast.Expr {
     let form = rw.get(e.id) ?? e.desc
     let desc = match form {
         EInt(_) | EFloat(_) | EBool(_) | EUnit | EVar(_) => form,
+        EMeasure(a, u) => EMeasure(x(a), u),
         EStr(parts) => EStr(parts.map(|p| match p {
             SPExpr(v) => SPExpr(x(v)),
             SPLit(_) => p,

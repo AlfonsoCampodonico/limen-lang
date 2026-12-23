@@ -1,0 +1,14 @@
+// A thousandth of a CPU.
+pub unit mcpu
+
+pub unit cpu = 1000 mcpu
+unit secret
+
+pub struct Limits {
+    pub cpu: Int[mcpu],
+    pub memory: Int[MiB],
+}
+
+pub fn half(l: Limits) -> Int[cpu] {
+    (l.cpu / 2).to(cpu)
+}

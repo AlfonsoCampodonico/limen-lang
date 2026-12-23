@@ -1,0 +1,123 @@
+// Units of measure (SPEC 4): the units built in, and the arithmetic on a
+// number type's unit. A unit is a list of factors, each a unit's name and
+// its power (`MB/s` is `[("MB", 1), ("s", -1)]`), sorted by name, none to
+// the power 0. A number without a unit has none.
+
+// What a declared unit stands for: `scale` of `root`, a unit of its own
+// (`s` is 1000000000 `ns`). `same`: the unit it is another name for, or
+// itself; types hold that one.
+pub struct Unit {
+    pub same: Str,
+    pub root: Str,
+    pub scale: Int,
+}
+
+fn built_in() -> List[(Str, Str, Int)] {
+    [
+        ("ns", "ns", 1),
+        ("us", "ns", 1000),
+        ("ms", "ns", 1000000),
+        ("s", "ns", 1000000000),
+        ("min", "ns", 60000000000),
+        ("h", "ns", 3600000000000),
+        ("d", "ns", 86400000000000),
+        ("B", "B", 1),
+        ("KiB", "B", 1024),
+        ("MiB", "B", 1048576),
+        ("GiB", "B", 1073741824),
+        ("TiB", "B", 1099511627776),
+        ("kB", "B", 1000),
+        ("MB", "B", 1000000),
+        ("GB", "B", 1000000000),
+        ("TB", "B", 1000000000000),
+    ]
+}
+
+pub fn names() -> List[Str] {
+    built_in().map(|u| u.0)
+}
+
+pub fn is_builtin(n: Str) -> Bool {
+    built_in().any(|u| u.0 == n)
+}
+
+// The units built in, by name.
+pub fn table() -> Map[Str, Unit] {
+    let mut out: Map[Str, Unit] = map()
+    for (n, root, scale) in built_in() {
+        out[n] = Unit { same: n, root, scale }
+    }
+    out
+}
+
+// `fs` with each unit once, sorted by name, those to the power 0 left out.
+pub fn normal(fs: List[(Str, Int)]) -> List[(Str, Int)] {
+    let mut powers: Map[Str, Int] = map()
+    for (n, k) in fs {
+        powers[n] = (powers.get(n) ?? 0) + k
+    }
+    powers.entries().filter(|f| f.1 != 0).sort()
+}
+
+pub fn times(a: List[(Str, Int)], b: List[(Str, Int)]) -> List[(Str, Int)] {
+    normal(a + b)
+}
+
+pub fn over(a: List[(Str, Int)], b: List[(Str, Int)]) -> List[(Str, Int)] {
+    normal(a + b.map(|f| (f.0, -f.1)))
+}
+
+// `fs` in units of their own: `MB/s` in `B/ns`. Units with the same are
+// related, and convert into each other.
+fn roots(units: Map[Str, Unit], fs: List[(Str, Int)]) -> List[(Str, Int)] {
+    normal(fs.map(|f| (units.get(f.0).map(|u| u.root) ?? f.0, f.1)))
+}
+
+pub fn related(units: Map[Str, Unit], a: List[(Str, Int)], b: List[(Str, Int)]) -> Bool {
+    roots(units, a) == roots(units, b)
+}
+
+// `a * b`, both positive, None when it does not fit.
+pub fn mul(a: Int, b: Int) -> Option[Int] {
+    if a > 9223372036854775807 / b { None } else { Some(a * b) }
+}
+
+fn gcd(a: Int, b: Int) -> Int {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
+// How a number in `a` becomes one in `b`, a related unit: times the first,
+// over the second, in lowest terms; None when they do not fit an Int.
+pub fn ratio(units: Map[Str, Unit], a: List[(Str, Int)], b: List[(Str, Int)]) -> Option[(Int, Int)] {
+    let mut num = 1
+    let mut den = 1
+    for (n, k) in over(a, b) {
+        let scale = units.get(n).map(|u| u.scale) ?? 1
+        for _ in 0..<k.abs() {
+            // lowest terms as it goes, so a product fits when its result does
+            let (m, d) = if k > 0 { (scale, 1) } else { (1, scale) }
+            let g = gcd(m, den)
+            let h = gcd(num, d)
+            num = mul(num / h, m / g)?
+            den = mul(den / g, d / h)?
+        }
+    }
+    Some((num, den))
+}
+
+test "a unit's factors, each once and sorted" {
+    assert_eq(times([("s", 1)], [("MB", 1), ("s", -1)]), [("MB", 1)])
+    assert_eq(over([("MB", 1)], [("s", 1)]), [("MB", 1), ("s", -1)])
+    assert_eq(over([("s", 1)], [("s", 1)]), [])
+}
+
+test "ratios" {
+    let t = table()
+    assert_eq(ratio(t, [("s", 1)], [("ms", 1)]), Some((1000, 1)))
+    assert_eq(ratio(t, [("ms", 1)], [("s", 1)]), Some((1, 1000)))
+    assert_eq(ratio(t, [("KiB", 1)], [("kB", 1)]), Some((128, 125)))
+    assert_eq(ratio(t, [("MB", 1), ("s", -1)], [("kB", 1), ("ms", -1)]), Some((1, 1)))
+    assert_eq(ratio(t, [("TB", 2)], [("B", 2)]), None)
+    assert(related(t, [("MB", 1), ("s", -1)], [("KiB", 1), ("d", -1)]))
+    assert(!related(t, [("MB", 1)], [("s", 1)]))
+}

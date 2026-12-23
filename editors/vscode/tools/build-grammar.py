@@ -23,6 +23,7 @@ grammar = {
             {"include": "#fn-decl"},
             {"include": "#type-decl"},
             {"include": "#alias-decl"},
+            {"include": "#unit-decl"},
             {"include": "#use"},
             {"include": "#keyword"},
             {"include": "#capability"},
@@ -108,6 +109,16 @@ grammar = {
                 "2": {"name": "entity.name.type.limen"},
             },
         },
+        # `unit cpu = 1000 mcpu`, at the start of a line only
+        "unit-decl": {
+            "match": rf"^\s*(?:pub\s+)?(unit)\s+({ID})(?:\s*=\s*(\d[\d_]*)?\s*({ID}(?:\.{ID})?))?",
+            "captures": {
+                "1": {"name": "storage.type.unit.limen"},
+                "2": {"name": "keyword.other.unit.limen"},
+                "3": {"name": "constant.numeric.integer.limen"},
+                "4": {"name": "keyword.other.unit.limen"},
+            },
+        },
         "use": {
             "match": rf"\b(use)\s+({LOWER})",
             "captures": {
@@ -138,6 +149,12 @@ grammar = {
             {"match": r"\b[A-Z][A-Za-z0-9_]*\b", "name": "entity.name.type.limen"},
         ]},
         "number": {"patterns": [
+            # `5ms`, `1.5s`: a number and its unit
+            {"match": r"\b(?!0[xb])(\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?)(?![eE][+-]?\d)([A-Za-z][A-Za-z0-9_]*)\b",
+             "captures": {
+                 "1": {"name": "constant.numeric.limen"},
+                 "2": {"name": "keyword.other.unit.limen"},
+             }},
             {"match": r"\b\d[\d_]*(\.\d[\d_]*([eE][+-]?\d+)?|[eE][+-]?\d+)\b", "name": "constant.numeric.float.limen"},
             {"match": r"\b\d[\d_]*\b", "name": "constant.numeric.integer.limen"},
         ]},

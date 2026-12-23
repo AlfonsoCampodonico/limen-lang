@@ -1,0 +1,12 @@
+use kube
+
+unit foo = nope
+
+unit bar = kube.nope
+
+fn main(root: Root) {
+    let _: Int[parsec] = 5ms
+    let _ = 5zz
+    let _: Int[kube.mcp] = 1.with_unit(kube.secret)
+    let _: Int[cube.x] = 1
+}

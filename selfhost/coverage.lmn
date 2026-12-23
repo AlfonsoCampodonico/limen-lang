@@ -95,7 +95,7 @@ fn opt(mut out: List[(Int, Int)], e: Option[ast.Expr]) {
 
 fn expr(mut out: List[(Int, Int)], e: ast.Expr) {
     match e.desc {
-        EInt(_) | EFloat(_) | EBool(_) | EUnit | EVar(_) => {},
+        EInt(_) | EFloat(_) | EMeasure(..) | EBool(_) | EUnit | EVar(_) => {},
         EStr(parts) => {
             for p in parts {
                 match p {

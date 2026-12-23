@@ -3,6 +3,7 @@
 // built-in types, and the names other languages use for ambient I/O. The
 // same tables as src/check.ml, in the same order, which shows in
 // suggestions and in the lists a message gives.
+use ast
 use types
 
 pub struct Method {
@@ -78,6 +79,17 @@ pub fn methods(t: types.Ty, u: types.Ty) -> List[Method] {
     match t {
         // a refined value has its base's methods
         TRefined(_, b) => methods(b, u),
+        // a number with a unit keeps it where it makes sense; `to`, which
+        // takes a unit, is the checker's (checker.unit_method)
+        TUnits(b, us) => {
+            let measured = |x: types.Ty| if x == b { t } else { x }
+            [m("value", [], b)] + methods(b, u).flat_map(|x| match x.name {
+                "abs" | "min" | "max" => [m(x.name, x.params.map(measured), t)],
+                "to_str" | "to_fixed" => [x],
+                _ if simd_conversion(x.name).is_some() => [m(x.name, [], TUnits(x.result, us))],
+                _ => [],
+            })
+        },
         TStr => [
             m("len", [], TInt),
             m("is_empty", [], TBool),
@@ -288,6 +300,7 @@ pub fn shape(t: types.Ty) -> Option[(Str, types.Ty, List[(Str, types.Ty)])] {
         TInt => Some(("Int", t, [])),
         TFixed(sg, n) => Some(("Fixed {sg} {n}", t, [])),
         TFloat => Some(("Float", t, [])),
+        TUnits(b, us) => Some(("Units {lane_key(b)} {ast.unit_text(us)}", t, [])),
         TFloat32 => Some(("Float32", t, [])),
         TBool => Some(("Bool", t, [])),
         TAtomic => Some(("Atomic", t, [])),

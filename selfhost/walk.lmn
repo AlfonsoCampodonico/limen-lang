@@ -7,7 +7,7 @@ use ast
 pub fn item(i: ast.Item) -> List[ast.Expr] {
     match i {
         IFn(d) => from(maybe(d.table.map(|t| t.cases)) + maybe(d.fuzz) + block_kids(d.body)),
-        IStruct(_) | IEnum(_) | IIface(_) | IType(_) => [],
+        IStruct(_) | IEnum(_) | IIface(_) | IType(_) | IUnit(_) => [],
     }
 }
 
@@ -38,7 +38,7 @@ fn from(tops: List[ast.Expr]) -> List[ast.Expr] {
 pub fn roots(i: ast.Item) -> List[ast.Expr] {
     match i {
         IFn(d) => (maybe(d.table.map(|t| t.cases)) + maybe(d.fuzz) + block_kids(d.body)).reverse(),
-        IStruct(_) | IEnum(_) | IIface(_) | IType(_) => [],
+        IStruct(_) | IEnum(_) | IIface(_) | IType(_) | IUnit(_) => [],
     }
 }
 
@@ -117,6 +117,7 @@ pub fn below(e: ast.Expr) -> List[ast.Expr] {
             SPLit(_) => [],
         }),
         EList(items) => items,
+        EMeasure(a, _) => [a],
         EBin(_, a, b) | EPipe(a, b) | EIndex(a, b) | ESafe(a, _, b) => [a, b],
         EUn(_, a) | EField(a, _, _) | ENamed(_, _, a) | EMut(a) | EClosure(_, a) | EDyn(a, _) => [a],
         ECall(f, args) | EMethod(f, _, _, args) => [f] + args,

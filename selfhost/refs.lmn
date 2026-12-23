@@ -125,6 +125,7 @@ struct Decls {
     // newest first, as src/refs.ml keeps them
     enums: List[ast.EnumDecl],
     structs: Map[Str, ast.StructDecl],
+    units: Map[Str, Bool],
 }
 
 struct Ix {
@@ -204,6 +205,7 @@ fn field_ref(ix: Ix, mut acc: List[Occ], s: Str, f: Str, sp: ast.Span) {
 
 fn ty(ix: Ix, mut acc: List[Occ], te: ast.TyExpr) {
     match te.desc {
+        TyName("#unit", _) => unit(ix, mut acc, te),
         TyName(n, args) => {
             if ix.decls.types.contains(n) {
                 use_of(ix, mut acc, "t:" + n, bare(n), te.span)
@@ -220,6 +222,22 @@ fn ty(ix: Ix, mut acc: List[Occ], te: ast.TyExpr) {
         },
         TyMut(t) => ty(ix, mut acc, t),
         TyUnit | TyInt(_) => {},
+    }
+}
+
+// The units a program declares that `te` names; the ones built in have no
+// place to go to.
+fn unit(ix: Ix, mut acc: List[Occ], te: ast.TyExpr) {
+    match te.desc {
+        TyName(_, factors) => {
+            for f in factors {
+                match f.desc {
+                    TyName(n, _) if ix.decls.units.contains(n) => use_of(ix, mut acc, "u:" + n, bare(n), f.span),
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
     }
 }
 
@@ -361,6 +379,10 @@ fn inits(ix: Ix, mut acc: List[Occ], env: List[(Str, Str)], struct_name: Option[
 
 fn expr(ix: Ix, mut acc: List[Occ], env: List[(Str, Str)], e: ast.Expr) {
     match e.desc {
+        EMeasure(a, u) => {
+            expr(ix, mut acc, env, a)
+            unit(ix, mut acc, u)
+        },
         EVar(n) => {
             // a name the compiler made up
             if n.contains("$") {
@@ -619,6 +641,7 @@ pub fn index(p: Program) -> List[Occ] {
     let mut tys: Map[Str, Bool] = map()
     let mut enums: List[ast.EnumDecl] = []
     let mut structs: Map[Str, ast.StructDecl] = map()
+    let mut units: Map[Str, Bool] = map()
     for it in p.items {
         match it {
             IFn(d) => if d.test.is_none() {
@@ -638,9 +661,12 @@ pub fn index(p: Program) -> List[Occ] {
             IType(a) => {
                 tys[a.name] = true
             },
+            IUnit(u) => {
+                units[u.name] = true
+            },
         }
     }
-    let ix = Ix { texts: p.files.map(|f| (f.text, f.text.bytes())), state: p.state, decls: Decls { fns, types: tys, enums, structs } }
+    let ix = Ix { texts: p.files.map(|f| (f.text, f.text.bytes())), state: p.state, decls: Decls { fns, types: tys, enums, structs, units } }
     let mut acc: List[Occ] = []
     for it in p.items {
         match it {
@@ -694,6 +720,13 @@ pub fn index(p: Program) -> List[Occ] {
             IType(a) => {
                 def_of(ix, mut acc, "t:" + a.name, bare(a.name), a.span)
                 ty(ix, mut acc, a.body)
+            },
+            IUnit(u) => {
+                def_of(ix, mut acc, "u:" + u.name, bare(u.name), u.span)
+                match u.of {
+                    Some(o) if units.contains(o.name) => use_of(ix, mut acc, "u:" + o.name, bare(o.name), o.span),
+                    _ => {},
+                }
             },
         }
     }

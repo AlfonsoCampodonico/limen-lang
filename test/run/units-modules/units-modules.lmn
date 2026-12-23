@@ -1,0 +1,90 @@
+use json
+use kube
+use shape
+
+unit core = kube.cpu
+
+@derive(shape, default, show)
+struct Config {
+    timeout: Int[ms],
+    grace: Option[Int32[s]],
+    waits: List[Int[ms]],
+    rate: Float[MB/s],
+    cpu: Int[kube.mcpu],
+    by: Map[Str, Int[MiB]],
+}
+
+struct To {
+    n: Int,
+}
+
+fn to(self: To, k: Int) -> Int {
+    self.n * k
+}
+
+fn wait(d: Int[ms] = 5s) -> Int[ms]
+    requires d > 0ms && d < 1h
+{
+    d * 2
+}
+
+fn longest[T: Ordered](a: T, b: T) -> T {
+    if a < b { b } else { a }
+}
+
+fn budget(xs: List[Int[ms]]) -> Int[ms] {
+    let mut total = 0ms
+    for x in xs {
+        total = total + x
+    }
+    total
+}
+
+test "table" for (d, want) in [(1s, 1000ms), (2s, 2000ms)] {
+    assert_eq(d.to(ms), want)
+    assert(d.to(ms).to(s) == d)
+}
+
+test "prop" for all (d: Int[ms], xs: List[Int[kube.mcpu]]) {
+    assert_eq(d.value().with_unit(ms), d)
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let text = "\{\"timeout\":1500,\"grace\":30,\"waits\":[1,2],\"rate\":1.5,\"cpu\":250,\"by\":\{\"a\":64\}\}"
+    match json.decode(text) {
+        Ok(c) => {
+            let c: Config = c
+            out.print("{c}")
+            out.print(json.encode(c))
+            let s: shape.Of[Config] = shape.of()
+            out.print("{s.ty}")
+        },
+        Err(e) => out.print("bad {e}"),
+    }
+    let ws: List[Int[ms]] = json.decode("[1,2000]") ?? []
+    out.print("{ws[1].to(s)} {json.encode(ws)} {json.encode(5s)}")
+    match json.decode("[7000]") {
+        Ok(xs) => out.print("{budget(xs)} {xs[0].to(s)}"),
+        Err(_) => out.print("bad"),
+    }
+    let one: Int[ms] = json.decode("12") ?? 0ms
+    out.print("{one}")
+    let l = kube.Limits { cpu: 2500.with_unit(kube.mcpu), memory: 1GiB }
+    out.print("{kube.half(l)} {l.cpu.to(kube.cpu)} {l.memory.to(GiB)} {l.cpu.to(core)} {3core.to(kube.mcpu)}")
+    let ms = 7
+    out.print("{To { n: 6 }.to(ms)} {wait()} {wait(d: 3s)} {longest(200ms, 3s)}")
+    let c: Config = { default() with timeout: 3s }
+    out.print("{c}")
+    let mut m: Map[Int[s], Str] = map()
+    m[5s] = "five"
+    out.print("{m}")
+    out.print("{[3s, 1s].sort()} {(-5ms).abs()} {5ms:>8}|{1.25s:.1}|{255ms:x}")
+    let g = group g {
+        g.go(|| 5s)
+        g.go(|| 7s)
+    }
+    out.print("{g.sum()} {1.5s.to(ms)} {2.5s.to_int()} {90min.to_float().to(h)}")
+    let big: UInt8[s] = 200s
+    out.print("{big.to(min)} {big.to(ms)} {(big + 100s)}")
+}

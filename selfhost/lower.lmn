@@ -243,6 +243,7 @@ pub fn show(t: types.Ty) -> Str {
         TFixed(sg, n) => types.fixed_name(sg, n),
         TUnit => "()",
         TRefined(n, _) => n,
+        TUnits(b, _) => show(b),
         TList(a) => "List[" + show(a) + "]",
         TFn(ps, r) => "fn(" + show_all(ps) + ") -> " + show(r),
         TNamed(n, args) if ast.is_tuple_name(n) => "(" + show_all(args) + ")",
@@ -1033,6 +1034,8 @@ pub fn lower(mut self: Lx, e: ast.Expr) -> ir.Atom {
         // a Float32 literal: a variable of that type, so C rounds it once
         EFloat(x) if ty == TFloat32 => self.tmp(TFloat32, Use(AFloat(x))),
         EFloat(x) => AFloat(x),
+        // a unit is the checker's alone
+        EMeasure(a, _) => self.lower(a),
         EBool(b) => ABool(b),
         EUnit => AUnit,
         EStr([]) => AStr(""),
@@ -3311,7 +3314,7 @@ pub fn declare(checked_prelude: List[ast.Item], user_items: List[ast.Item], cx: 
                 },
                 None => {},
             },
-            IIface(_) => {},
+            IIface(_) | IUnit(_) => {},
         }
     }
     let mut ctors: Map[Str, Str] = map()
@@ -3492,6 +3495,7 @@ pub fn encode_ty(t: types.Ty) -> Str {
         TFixed(sg, n) => (if sg { "x1" } else { "x0" }) + "{n};",
         TUnit => "u",
         TRefined(n, b) => "r" + name(n) + encode_ty(b),
+        TUnits(b, us) => "U" + encode_ty(b) + "{us.len()};" + us.map(|u| name(u.0) + "{u.1};").join(""),
         TList(a) => "l" + encode_ty(a),
         TFn(ps, r) => "F" + all(ps) + encode_ty(r),
         TNamed(n, args) => "N" + name(n) + all(args),
@@ -3558,6 +3562,15 @@ pub fn decode_ty(s: Str, mut at: Int) -> types.Ty {
         "r" => {
             let n = decode_name(s, mut at)
             TRefined(n, decode_ty(s, mut at))
+        },
+        "U" => {
+            let b = decode_ty(s, mut at)
+            let mut us: List[(Str, Int)] = []
+            for _ in 0..<decode_int(s, mut at) {
+                let n = decode_name(s, mut at)
+                us.push((n, decode_int(s, mut at)))
+            }
+            TUnits(b, us)
         },
         "l" => TList(decode_ty(s, mut at)),
         "F" => {
