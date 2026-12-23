@@ -22,11 +22,11 @@ enum Msg {
 
 fn view(a: App) -> ui.Node[Msg] {
     let n = a.notes[a.at]
-    ui.Column([
+    ui.Marks([ui.Mode(ui.Bold, "Bold", n.text.contains("*"), Star), ui.Space, ui.Action(ui.Letters("H1"), "Other note", Other)], ui.Column([
         ui.Row([ui.Button("Star", Star), ui.Button("Other", Other)]),
         ui.Grow(ui.Editor({ ui.draft(n.file, n.text, n.from, n.to) with inks: stars(n.text) }, "The note", |s, from, to| Wrote(s, from, to))),
         ui.Drawing(ui.sketch(80.0, 20.0, [ui.Coded(0.0, 10.0, "let x = 1", 12.0, true, false, ui.Beside, ui.Plain)]), "some code"),
-    ])
+    ]))
 }
 
 // The stars in another colour, and what is before the first in one's own.
@@ -72,5 +72,10 @@ test "an editor" {
     assert_eq((t.state.notes[0].from, t.state.notes[0].to), (3, 7))
     assert(t.click("Other"))
     assert(t.shows("B"))
+    assert(t.write("The note", "B", 0, 1))
+    assert(t.click("Bold"))
+    assert(t.shows("*B*"))
+    assert(t.click("Other note"))
+    assert(t.shows("a *word*"))
     assert(!t.write("Another", "", 0, 0))
 }

@@ -287,7 +287,7 @@ fn cap_methods(c: Str, io: types.Ty) -> List[Method] {
         "Ui" => [m("allows", [TStr], TBool)],
         // what a test makes go wrong on its virtual Fs, Net and Listen
         "Faults" => [m("disk_space", [TInt], TUnit), m("fs", [TStr, TStr, TStr], TUnit), m("fs_at", [TInt, TStr], TUnit), m("fs_count", [], TInt), m("refuse", [TStr], TUnit), m("reset", [TStr], TUnit), m("silent", [TStr], TUnit), m("delay", [TStr, millis()], TUnit), m("pieces", [TInt], TUnit), m("clear", [], TUnit)],
-        "Root" => [m("args", [], TList(TStr))],
+        "Root" => [m("args", [], TList(TStr)), m("folder", [TStr], TCap("Fs"))],
         _ => [],
     }
 }
