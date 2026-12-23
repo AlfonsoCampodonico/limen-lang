@@ -1,0 +1,46 @@
+// Searches whose first byte, loops and `^` let the matcher skip ahead
+// (std regex): they must find what following every thread finds.
+use regex
+
+fn main(root: Root) {
+    let patterns = [
+        "[^b]*b",
+        "a*",
+        "a+?b",
+        "(a|ab)(c|bcd)(d*)",
+        "^a",
+        "(?m)^\\w+$",
+        "(\\w+)\\s(\\w+)",
+        "\\S+",
+        "x*y|ab",
+        "(a*)(a*)",
+        "(?i)AB?c",
+        "\\b\\w",
+        "\\B.",
+        "[^a]+a",
+        "(é|b)+",
+        ".*c",
+        "(.*?)(\\d+)",
+        "^(\\S+) [^ ]* (\\d+)$",
+        "a\{2,3\}",
+        "(?:a|b)*?c",
+        "(a+|b)*",
+        "\\d+\\.\\d+",
+        "$",
+        "^",
+        "(^a|b)c?",
+        "[^\\n]*\\n",
+        "((a)|b)+",
+    ]
+    let texts = ["", "aabcd ab", "abcd\nxyab\n", "éa bé 12.5 c", "GET /x 200", "aaaa", "bbca1 22"]
+    for p in patterns {
+        let r = regex.must(p)
+        for t in texts {
+            let all = r.find_all(t).map(|m| (m.start, m.end, [1, 2, 3].map(|i| m.capture(i) ?? "-").join(",")))
+            root.stdout.print("{p.replace("\n", "|")} {r.matches(t)} {r.find_from(t, 2).map(|m| (m.start, m.end))} {all}")
+        }
+    }
+    // a long text with no match, and one match at its end
+    let long = bytes_of(97, 30000).to_str()
+    root.stdout.print("{regex.must("needle").find(long).is_none()} {regex.must("(a+)b").find(long + "b").map(|m| (m.start, m.end))}")
+}
