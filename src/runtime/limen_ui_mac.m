@@ -912,6 +912,9 @@ void limen_ui_close(void) {
 
 // On the task's own thread: the system may ask the user first whether the
 // program may paste, and the window goes on meanwhile.
+#ifndef UI_BOARD   // dev/ui/drive_mac.m has one that is not the user's
+#define UI_BOARD NSPasteboard.generalPasteboard
+#endif
 static pthread_mutex_t uc_turn = PTHREAD_MUTEX_INITIALIZER;
 static BOOL ui_clip_shut(void) {
   pthread_mutex_lock(&ui_mu);
@@ -924,8 +927,8 @@ int64_t limen_ui_copy(const char *text, int64_t len) {
   @autoreleasepool {
     NSString *s = ui_string(text, (size_t)len);
     pthread_mutex_lock(&uc_turn);
-    [NSPasteboard.generalPasteboard clearContents];
-    BOOL ok = [NSPasteboard.generalPasteboard setString:s forType:NSPasteboardTypeString];
+    [UI_BOARD clearContents];
+    BOOL ok = [UI_BOARD setString:s forType:NSPasteboardTypeString];
     pthread_mutex_unlock(&uc_turn);
     return ok ? 0 : UI_CLIP_LATE;
   }
@@ -934,7 +937,7 @@ int64_t limen_ui_paste(void) {
   if (ui_clip_shut()) return UI_CLIP_SHUT;
   @autoreleasepool {
     pthread_mutex_lock(&uc_turn);
-    NSString *s = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString];
+    NSString *s = [UI_BOARD stringForType:NSPasteboardTypeString];
     pthread_mutex_unlock(&uc_turn);
     NSData *d = [s dataUsingEncoding:NSUTF8StringEncoding allowLossyConversion:YES];
     return d ? ui_clip_keep(d.bytes ?: "", d.length) : UI_CLIP_NONE;
