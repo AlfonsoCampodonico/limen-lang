@@ -122,7 +122,7 @@ static void act(const char *c) {
     if (c[1]) {
       [t insertText:@(c + 1 + (c[1] == ' ')) replacementRange:NSMakeRange(0, t.string.length)];
       [t insertNewline:nil];
-    } else [t cancelOperation:nil];
+    } else [t doCommandBySelector:@selector(cancelOperation:)];
     return;
   }
   if (c[0] == 's') {

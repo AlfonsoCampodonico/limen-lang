@@ -292,7 +292,7 @@ static void sketch_marks(const UiSketch *k) {
   [NSLayoutConstraint activateConstraints:@[
     [self.heightAnchor constraintGreaterThanOrEqualToConstant:44],   // what a finger needs
     [self.words.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
-    [self.on.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.words.trailingAnchor constant:12],
+    [self.on.leadingAnchor constraintEqualToAnchor:self.words.trailingAnchor constant:12],
     [self.on.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-2]]];
   return self;
 }
@@ -308,6 +308,7 @@ static void sketch_marks(const UiSketch *k) {
   self.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
   self.layer.cornerRadius = UI_ROUND;
   self.layer.cornerCurve = kCACornerCurveContinuous;
+  self.clipsToBounds = YES;   // what it draws is square
   self.contentMode = UIViewContentModeRedraw;
   return self;
 }
@@ -755,7 +756,7 @@ static void ui_new(int ident, char kind) {
       t.delegate = u;
       t.layer.cornerRadius = UI_ROUND;
       t.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
-      [t.heightAnchor constraintGreaterThanOrEqualToConstant:120].active = YES;
+      [t.heightAnchor constraintGreaterThanOrEqualToConstant:UI_LINE * 3].active = YES;
       x = t;
     }
   }
