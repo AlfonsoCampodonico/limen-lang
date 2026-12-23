@@ -25,11 +25,14 @@
 // Env grants, where the OCaml compiler passes its whole environment.
 use clocks
 use disk
+use elf
 use facts
 use fetched
 use gitdeps
 use hash
+use identity
 use ir
+use link
 use par
 use paths
 use target
@@ -47,7 +50,7 @@ pub struct Setting {
 }
 
 pub fn setting(env: Env, place: disk.Place) -> Setting {
-    let names = ["CC", "PATH", "LIMEN_CACHE", "XDG_CACHE_HOME", "HOME", "DEVELOPER_DIR", "LIMEN_OPENSSL", "LIBRARY_PATH", "CPATH", "C_INCLUDE_PATH", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "LIMEN_STAMP", "LIMEN_JOBS", "LIMEN_UNITS", "LIMEN_BACKEND", "LIMEN_MIRROR", "LIMEN_BIN"]
+    let names = ["CC", "PATH", "LIMEN_CACHE", "XDG_CACHE_HOME", "HOME", "DEVELOPER_DIR", "LIMEN_OPENSSL", "LIBRARY_PATH", "CPATH", "C_INCLUDE_PATH", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "LIMEN_STAMP", "LIMEN_JOBS", "LIMEN_UNITS", "LIMEN_BACKEND", "LIMEN_LINK", "LIMEN_MIRROR", "LIMEN_BIN"]
     let mut vars: Map[Str, Str] = map()
     for n in names {
         vars[n] = env.get(n) ?? ""
@@ -651,6 +654,9 @@ pub struct Builder {
     pub mimalloc: Str,
     // set by `prefers_clang`: clang is this build's own choice
     pub quick: Bool,
+    // the machine whose code Limen wrote itself (`uname -sm`'s words), so
+    // that it may link it itself too, or ""
+    pub made_for: Str,
     // a program of tests, which are given no window to open
     pub tests: Bool,
     // where to say that a library is being downloaded, and what names a
@@ -2469,7 +2475,7 @@ pub fn link_release(self: Builder, made: (List[Str], List[Str], Bool), libs: Lis
     let (objs, tls_libs, tls) = made
     let cflags = if tls { n.openssl(fs, self.exec).0 } else { [] }
     let context = self.context(n.command(false, cflags, tls_libs + self.link_flags(libs)?, "prog.c", "prog"))
-    let kept = Kept { key: hash.md5_hex((["limen release 1"] + objs + [context]).join("\0").to_bytes()), context, run: false, tls, libs }
+    let kept = Kept { key: hash.md5_hex((["limen release 1", self.linker()] + objs + [context]).join("\0").to_bytes()), context, run: false, tls, libs }
     let dir = match self.usable_cache() {
         Some(d) => d,
         None => {
@@ -2489,12 +2495,85 @@ pub fn link_release(self: Builder, made: (List[Str], List[Str], Bool), libs: Lis
     Ok(None)
 }
 
+// Whether this build's objects are ones Limen links itself
+// (selfhost/link.lmn): its own code for this machine, on Linux. LIMEN_LINK
+// is `cc` to have the C compiler link, and `limen` for a program Limen can't
+// link to be an error instead of the C compiler's to link.
+fn links_itself(self: Builder) -> Bool {
+    let n = self.setting
+    self.made_for.starts_with("Linux ") && !self.fuzz && n.target.is_none() && ["", "cc", "gcc", "clang"].contains(n.var("CC")) && n.var("LIMEN_LINK") != "cc"
+}
+
+// Who links, for the keys of what the cache keeps.
+fn linker(self: Builder) -> Str {
+    if self.links_itself() { "itself " + identity.digest() } else { "cc" }
+}
+
+// Link `objs` at `exe` with no C compiler. The C library, libm and libgcc_s
+// are the machine's; a machine that has them elsewhere, or another C
+// library, is an error, as is anything the linker does not know.
+fn link_itself(self: Builder, objs: List[Str], exe: Str) -> Result[(), Str] {
+    let (n, fs) = (self.setting, self.fs)
+    let arm = self.made_for == "Linux aarch64"
+    let triple = if arm { "aarch64-linux-gnu" } else { "x86_64-linux-gnu" }
+    let mut libs: List[(Str, Bytes)] = []
+    // (arm64's dynamic linker has the value gcc's stack checks compare with)
+    for name in ["libm.so.6", "libgcc_s.so.1", "libc.so.6"] + if arm { ["ld-linux-aarch64.so.1"] } else { [] } {
+        let places = ["/lib/" + triple, "/usr/lib/" + triple, "/lib64", "/usr/lib64", "/lib", "/usr/lib"].map(|d| n.in_fs(paths.concat(d, name)))
+        match places.find(|p| fs.exists(p)) {
+            Some(p) => libs.push((name, self.bytes_of(p)?)),
+            None => {
+                return Err("no {name}")
+            },
+        }
+    }
+    let mut read: List[Bytes] = []
+    for o in objs {
+        read.push(self.bytes_of(n.in_fs(o))?)
+    }
+    let made = link.link(link.Input { objs: read, libs, arm }, elf.write(link.startup(arm)))?
+    // the file is whole before it has its name, so that a program that runs
+    // is not written over; what is there and is no file (/dev/null) stays
+    let to = n.in_fs(exe)
+    match fs.info(to) {
+        Ok(i) if !i.is_file => {
+            return Err("{exe} is not a file")
+        },
+        _ => {},
+    }
+    let own = "{to}.tmp{self.nonce}"
+    let put = fs.write(own, made.to_str()).is_ok() && fs.set_executable(own, true).is_ok() && fs.rename(own, to).is_ok()
+    if !put {
+        let _ = fs.remove(own)
+        return Err("cannot write {exe}")
+    }
+    Ok(())
+}
+
+fn bytes_of(self: Builder, path: Str) -> Result[Bytes, Str] {
+    match self.fs.read(path) {
+        Ok(t) => Ok(t.to_bytes()),
+        Err(e) => Err("{path}: {e}"),
+    }
+}
+
 // Link a build made of units at `exe`. The objects stay in the cache, so on
 // macOS the debug information is read from them where they are, and
 // dsymutil runs only when `dsym`.
 pub fn link_units(self: Builder, objs: List[Str], tls_libs: List[Str], libs: List[Str], exe: Str, dsym: Bool) -> Result[(), Str] {
     let n = self.setting
     let flags = self.link_flags(libs)?
+    if tls_libs.is_empty() && flags.is_empty() && self.links_itself() {
+        match self.link_itself(objs, exe) {
+            Ok(_) => {
+                return Ok(())
+            },
+            Err(m) if n.var("LIMEN_LINK") == "limen" => {
+                return Err("limen: linking: {m}\n")
+            },
+            Err(_) => {},
+        }
+    }
     let link = |more: List[Str]| n.run_cc(self.exec, n.compiler() + self.opt() + more + ["-o", exe] + objs + tls_libs + flags + n.link_end(self.dev))
     // a linker the C compiler does not know, or that can't link this,
     // leaves it to the usual one
@@ -2521,7 +2600,7 @@ pub fn run_units(self: Builder, objs: List[Str], tls_libs: List[Str], libs: List
     }
     let context = self.context(["-O0", "-g", "--"] + libs)
     let ui = if libs.contains(ui_lib()) { self.ui_flags()? } else { [] }
-    let name = hash.md5_hex((["limen units run 1"] + objs + ui + [context]).join("\0").to_bytes())
+    let name = hash.md5_hex((["limen units run 1", self.linker()] + objs + ui + [context]).join("\0").to_bytes())
     let kept = Some(Kept { key: name, context, run: true, tls: false, libs })
     let d = paths.concat(dir, name + ".run")
     let exe = paths.concat(d, "program")
