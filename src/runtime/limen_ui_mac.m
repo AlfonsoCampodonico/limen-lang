@@ -56,14 +56,20 @@ static NSImage *ui_icon(NSString *names, NSString *text) {
 // those of the window in front, or the first window's when it has none. Its
 // toolbar's fields too, four to a button, and its sidebar's, three to a
 // place, which is beside the page in a split view when there is one.
-@interface LimenWin : NSObject <NSToolbarDelegate, NSTableViewDataSource, NSTableViewDelegate>
+@interface LimenWin : NSObject <NSToolbarDelegate, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate>
 @property int ident;
 @property NSWindow *window;
 @property NSView *page;
 @property NSArray<NSString *> *menus, *tools, *places;
 @property NSTableView *side;
+@property NSArray<NSString *> *searched;   // the text and hint of the field over the sidebar, or nothing
+@property NSSearchField *search;
+@property NSArray<NSLayoutConstraint *> *plain, *under;   // the sidebar's list without that field, and with it
 @end
 @implementation LimenWin
+- (void)controlTextDidChange:(NSNotification *)n {
+  if (!ui_applying && n.object == self.search) ui_event(-8, self.ident, 0, self.search.stringValue.UTF8String);
+}
 - (NSArray<NSToolbarItemIdentifier> *)toolbarDefaultItemIdentifiers:(NSToolbar *)t {
   NSMutableArray *ids = [NSMutableArray array];
   if (self.side) [ids addObjectsFromArray:@[NSToolbarToggleSidebarItemIdentifier, NSToolbarSidebarTrackingSeparatorItemIdentifier]];
@@ -89,7 +95,39 @@ static NSImage *ui_icon(NSString *names, NSString *text) {
 }
 - (void)tool:(NSToolbarItem *)it { ui_event(-5, self.ident, it.tag, it.label.UTF8String); }
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)t { return (NSInteger)self.places.count / 3; }
+// a place without an icon has two lines
+- (BOOL)noted:(NSInteger)i { return self.places[(NSUInteger)i * 3].length == 0; }
+- (CGFloat)tableView:(NSTableView *)t heightOfRow:(NSInteger)i { return [self noted:i] ? 44 : t.rowHeight; }
+- (NSView *)noted:(NSTableView *)t row:(NSInteger)i {
+  NSTableCellView *v = [t makeViewWithIdentifier:@"noted" owner:nil];
+  NSTextField *under;
+  if (!v) {
+    v = [[NSTableCellView alloc] init];
+    v.identifier = @"noted";
+    NSTextField *text = [NSTextField labelWithString:@""];
+    text.font = [NSFont systemFontOfSize:NSFont.systemFontSize weight:NSFontWeightSemibold];
+    under = [NSTextField labelWithString:@""];
+    under.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
+    under.textColor = NSColor.secondaryLabelColor;
+    under.tag = 1;
+    for (NSTextField *k in @[text, under]) {
+      k.translatesAutoresizingMaskIntoConstraints = NO;
+      k.lineBreakMode = NSLineBreakByTruncatingTail;
+      [k setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+      [v addSubview:k];
+      [k.leadingAnchor constraintEqualToAnchor:v.leadingAnchor constant:4].active = YES;
+      [k.trailingAnchor constraintLessThanOrEqualToAnchor:v.trailingAnchor constant:-4].active = YES;
+    }
+    [text.bottomAnchor constraintEqualToAnchor:v.centerYAnchor constant:1].active = YES;
+    [under.topAnchor constraintEqualToAnchor:v.centerYAnchor constant:2].active = YES;
+    v.textField = text;
+  } else under = [v viewWithTag:1];
+  v.textField.stringValue = self.places[(NSUInteger)i * 3 + 1];
+  under.stringValue = self.places[(NSUInteger)i * 3 + 2];
+  return v;
+}
 - (NSView *)tableView:(NSTableView *)t viewForTableColumn:(NSTableColumn *)c row:(NSInteger)i {
+  if ([self noted:i]) return [self noted:t row:i];
   NSTableCellView *v = [t makeViewWithIdentifier:@"place" owner:nil];
   NSTextField *count;
   if (!v) {
@@ -1258,15 +1296,28 @@ static void ui_tools(LimenWin *w, NSArray<NSString *> *f) {
   t.delegate = w;
   w.window.toolbar = t;
 }
+static void ui_search(LimenWin *w) {
+  NSArray<NSString *> *f = w.searched;
+  if (!w.search) return;
+  BOOL on = f.count > 1;
+  w.search.hidden = !on;
+  [NSLayoutConstraint deactivateConstraints:on ? w.plain : w.under];
+  [NSLayoutConstraint activateConstraints:on ? w.under : w.plain];
+  if (!on) return;
+  if (![w.search.stringValue isEqual:f[0]]) w.search.stringValue = f[0];
+  w.search.placeholderString = f[1];
+}
+// f is nil for no sidebar, which is not one with no places in it
 static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
   NSRect frame = w.window.frame;
   BOOL had = w.side != nil;
   NSArray<NSString *> *was = w.places;
   w.places = f;
-  if (had != (f.count > 0)) {
+  if (had != (f != nil)) {
     w.side = nil;
+    w.search = nil;
     [w.page removeFromSuperview];
-    if (f.count) {
+    if (f) {
       NSTableView *t = [[NSTableView alloc] init];
       [t addTableColumn:[[NSTableColumn alloc] initWithIdentifier:@"place"]];
       t.headerView = nil;
@@ -1286,7 +1337,25 @@ static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
       s.autohidesScrollers = YES;
       s.documentView = t;
       NSViewController *a = [[NSViewController alloc] init], *b = [[NSViewController alloc] init];
-      a.view = s;
+      NSView *all = [[NSView alloc] init];
+      NSSearchField *q = [[NSSearchField alloc] init];
+      q.delegate = w;
+      for (NSView *k in @[s, q]) {
+        k.translatesAutoresizingMaskIntoConstraints = NO;
+        [all addSubview:k];
+      }
+      w.search = q;
+      w.plain = @[[s.topAnchor constraintEqualToAnchor:all.topAnchor]];
+      w.under = @[[s.topAnchor constraintEqualToAnchor:q.bottomAnchor constant:6]];
+      [NSLayoutConstraint activateConstraints:@[
+        [q.topAnchor constraintEqualToAnchor:all.safeAreaLayoutGuide.topAnchor constant:4],
+        [q.leadingAnchor constraintEqualToAnchor:all.leadingAnchor constant:10],
+        [q.trailingAnchor constraintEqualToAnchor:all.trailingAnchor constant:-10],
+        [s.leadingAnchor constraintEqualToAnchor:all.leadingAnchor],
+        [s.trailingAnchor constraintEqualToAnchor:all.trailingAnchor],
+        [s.bottomAnchor constraintEqualToAnchor:all.bottomAnchor]]];
+      a.view = all;
+      ui_search(w);
       b.view = w.page;
       NSSplitViewController *split = [[NSSplitViewController alloc] init];
       NSSplitViewItem *side = [NSSplitViewItem sidebarWithViewController:a];
@@ -1297,7 +1366,7 @@ static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
       // the sidebar goes up beside the title
       w.window.styleMask |= NSWindowStyleMaskFullSizeContentView;
       w.window.contentViewController = split;
-      [split.splitView setPosition:200 ofDividerAtIndex:0];
+      [split.splitView setPosition:f.count && !f[0].length ? 240 : 200 ofDividerAtIndex:0];
     } else {
       w.window.contentViewController = nil;
       w.window.styleMask &= ~NSWindowStyleMaskFullSizeContentView;
@@ -1311,7 +1380,7 @@ static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
     w.tools = nil;
     ui_tools(w, tools);
   }
-  if (!f.count) return;
+  if (!f) return;
   if (![was isEqual:f]) [w.side reloadData];
   if (at >= 0 && at < (NSInteger)f.count / 3) [w.side selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)at] byExtendingSelection:NO];
   else [w.side deselectAll:nil];
@@ -1370,11 +1439,17 @@ static void ui_show(LimenWin *w, LimenUi *u) {
   [page addSubview:v];
   // clear of the title and toolbar, which a window with a sidebar has over it
   NSLayoutGuide *safe = page.safeAreaLayoutGuide;
+  // a canvas alone fills the window to its edges, and wants a large one
+  CGFloat room = u.kind == 'v' ? 0 : 20;
+  if (!room && !w.window.visible) {
+    [w.window setContentSize:NSMakeSize(1100, 700)];
+    if (!w.ident) [w.window center];
+  }
   [NSLayoutConstraint activateConstraints:@[
-    [v.topAnchor constraintEqualToAnchor:safe.topAnchor constant:20],
-    [v.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20],
-    [v.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-20],
-    [v.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-20]]];
+    [v.topAnchor constraintEqualToAnchor:safe.topAnchor constant:room],
+    [v.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:room],
+    [v.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-room],
+    [v.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-room]]];
   if (!w.window.visible) {
     // typing goes to the first field, not to the sidebar
     for (NSNumber *i in [ui_all.allKeys sortedArrayUsingSelector:@selector(compare:)])
@@ -1388,15 +1463,18 @@ static void ui_show(LimenWin *w, LimenUi *u) {
 static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
   unichar op = [f[0] characterAtIndex:0];
   if (op == 'N') { ui_new(f[1].intValue, (char)[f[2] characterAtIndex:0]); return; }
-  if (op == 'W' || op == 'X' || op == 'M' || op == 'C' || op == 'B' || op == 'S') {   // a window's
+  if (op == 'W' || op == 'X' || op == 'M' || op == 'C' || op == 'B' || op == 'S' || op == 'Q') {   // a window's
     LimenWin *w = ui_wins[@(f[1].intValue)];
     if (op == 'W') { if (w) w.window.title = f[2]; else ui_win_new(f[1].intValue, f[2], 480, 360); }
     else if (!w) return;
     else if (op == 'X') ui_win_end(w);
     else if (op == 'C') ui_show(w, ui_get(f[2]));
     else if (op == 'B') ui_tools(w, [f subarrayWithRange:NSMakeRange(2, f.count - 2)]);
-    else if (op == 'S') ui_side(w, f.count > 2 ? f[2].integerValue : -1, f.count > 2 ? [f subarrayWithRange:NSMakeRange(3, f.count - 3)] : @[]);
-    else {
+    else if (op == 'S') ui_side(w, f.count > 2 ? f[2].integerValue : -1, f.count > 2 ? [f subarrayWithRange:NSMakeRange(3, f.count - 3)] : nil);
+    else if (op == 'Q') {
+      w.searched = [f subarrayWithRange:NSMakeRange(2, f.count - 2)];
+      ui_search(w);
+    } else {
       w.menus = [@[@"M"] arrayByAddingObjectsFromArray:[f subarrayWithRange:NSMakeRange(2, f.count - 2)]];
       LimenWin *front = ui_win_of(NSApp.keyWindow);
       ui_bar(front ?: ui_wins[@(ui_front)] ?: w);
