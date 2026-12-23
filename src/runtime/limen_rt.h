@@ -847,6 +847,7 @@ W_RT void *w_list_concat(void *a, void *b, const WElem *e);
 W_RT void *w_list_reverse(void *l, const WElem *e);
 W_RT bool w_list_contains(void *l, void *x, int64_t kind);  /* kind as WPair's */
 W_RT void w_bytes_push(WStr **p, int64_t v, const char *where);
+W_RT int64_t w_bytes_at(WStr *s, int64_t i, const char *where);
 W_RT void w_bytes_set(WStr **p, int64_t i, int64_t v, const char *where);
 W_RT void w_list_truncate(void **p, int64_t n, const char *where, const WElem *e);
 W_RT void *w_map_new(const WPair *t);
@@ -888,7 +889,6 @@ W_RT L_Int *Str_bytes(WStr *s);
 #define Bytes_hash Str_hash
 W_RT void Bytes_show(WBuf *b, WStr *s, bool top);
 W_RT WStr *Bytes_from_list(L_Int *l, const char *where);
-W_RT int64_t Bytes_at(WStr *s, int64_t i, const char *where);
 W_RT WStr *Bytes_of(int64_t v, int64_t n, const char *where);
 /* Bytes that change in place, as lists do: a write first makes the bytes
    the place's own, copying them if anything else holds them (a literal and
@@ -896,11 +896,15 @@ W_RT WStr *Bytes_of(int64_t v, int64_t n, const char *where);
    Each takes the place, *p, and replaces it when it copies. */
 __attribute__((noreturn)) W_RT void w_panic_byte(int64_t v, const char *where);
 __attribute__((noreturn)) W_RT void w_panic_bytes_index(int64_t i, int64_t len, const char *where);
+static inline int64_t Bytes_at(WStr *s, int64_t i, const char *where) {
+  if (__builtin_expect((uint64_t)i >= (uint64_t)s->len, 0)) w_panic_bytes_index(i, s->len, where);
+  return (int64_t)(unsigned char)s->data[i];
+}
 __attribute__((noreturn)) W_RT void w_panic_bytes_span(int64_t at, int64_t n, int64_t len, const char *where);
 __attribute__((noreturn)) W_RT void w_panic_list_span(int64_t at, int64_t n, int64_t len, const char *where);
 __attribute__((noreturn)) W_RT void w_panic_simd_lane(int64_t i, int64_t n, int two, const char *where);
 __attribute__((noreturn)) W_RT void w_panic_bytes_count(int64_t n, const char *where);
-W_RT void Bytes_make(WStr **p, int64_t need);
+W_NOINLINE W_RT void Bytes_make(WStr **p, int64_t need);
 static inline void Bytes_own(WStr **p, int64_t need) {
   WStr *s = *p;
   if (__builtin_expect(!w_rc_unique(&s->rc) || s->cap < need, 0)) Bytes_make(p, need);
@@ -925,20 +929,32 @@ W_RT void Bytes_reserve(WStr **p, int64_t n, const char *where);
 /* The bytes a foreign `mut b: Bytes` parameter gets: its own, to write. */
 static inline void *Bytes_data_mut(WStr **p) { Bytes_own(p, (*p)->len); return (*p)->data; }
 /* Fixed-size integers at an offset: n bytes, big- or little-endian. */
+__attribute__((always_inline)) static inline uint64_t w_load(const char *q, int n, bool be) {
+  uint8_t a; uint16_t b; uint32_t c; uint64_t d;
+  switch (n) {
+    case 1: memcpy(&a, q, 1); return a;
+    case 2: memcpy(&b, q, 2); return be ? __builtin_bswap16(b) : b;
+    case 4: memcpy(&c, q, 4); return be ? __builtin_bswap32(c) : c;
+    default: memcpy(&d, q, 8); return be ? __builtin_bswap64(d) : d;
+  }
+}
+__attribute__((always_inline)) static inline void w_store(char *q, uint64_t x, int n, bool be) {
+  uint8_t a = (uint8_t)x; uint16_t b = (uint16_t)x; uint32_t c = (uint32_t)x;
+  switch (n) {
+    case 1: memcpy(q, &a, 1); return;
+    case 2: if (be) b = __builtin_bswap16(b); memcpy(q, &b, 2); return;
+    case 4: if (be) c = __builtin_bswap32(c); memcpy(q, &c, 4); return;
+    default: if (be) x = __builtin_bswap64(x); memcpy(q, &x, 8); return;
+  }
+}
 static inline uint64_t w_bytes_rd(WStr *b, int64_t at, int n, bool be, const char *where) {
   if (at < 0 || at > b->len - n) w_panic_bytes_span(at, n, b->len, where);
-  const unsigned char *q = (const unsigned char *)b->data + at;
-  uint64_t x = 0;
-  if (be) for (int i = 0; i < n; i++) x = (x << 8) | q[i];
-  else for (int i = n - 1; i >= 0; i--) x = (x << 8) | q[i];
-  return x;
+  return w_load(b->data + at, n, be);
 }
 static inline void w_bytes_wr(WStr **p, int64_t at, uint64_t x, int n, bool be, const char *where) {
   if (at < 0 || at > (*p)->len - n) w_panic_bytes_span(at, n, (*p)->len, where);
   Bytes_own(p, (*p)->len);
-  unsigned char *q = (unsigned char *)(*p)->data + at;
-  if (be) for (int i = n - 1; i >= 0; i--) { q[i] = (unsigned char)x; x >>= 8; }
-  else for (int i = 0; i < n; i++) { q[i] = (unsigned char)x; x >>= 8; }
+  w_store((*p)->data + at, x, n, be);
 }
 /* A Simd's n bytes at an offset, in the machine's order: little-endian
    on every target Limen builds for, so lane i is bytes at + i*size on. */

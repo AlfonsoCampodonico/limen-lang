@@ -3517,7 +3517,7 @@ fn prim(mut self: Mc, name: Str, pt: types.Ty, xs: List[ir.Atom], sp: ast.Span, 
             let x = self.atom_slot(raw(xs[1]), e)
             self.call("w_list_contains", [vals[0], At(x), Val(AInt(key_kind(e) ?? 0), TInt)], TBool, base, off)
         },
-        ("bytes_at", _) => self.call("Bytes_at", vals + [Where(sp)], t, base, off),
+        ("bytes_at", _) => self.call("w_bytes_at", vals + [Where(sp)], t, base, off),
         ("bytes_of", _) => self.call("Bytes_of", vals + [Where(sp)], t, base, off),
         ("cap_print" | "cap_write", TCap("Stdout" | "Stderr")) => {
             self.run(if pt == TCap("Stdout") { "Cap_print" } else { "Cap_eprint" }, [vals[1], Val(ABool(name == "cap_print"), TBool)])
