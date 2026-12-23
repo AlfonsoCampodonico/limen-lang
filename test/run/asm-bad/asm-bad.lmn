@@ -1,0 +1,9 @@
+foreign "asm" {
+    fn a(s: Str) -> Float = "x %[result]"
+    fn b(result: UInt32) = "x %[q]"
+    fn c() -> UInt32 = "mov r0, r1"
+    blocking fn d() = "nop"
+    fn e(n: Int, ..., m: Int) = "nop"
+}
+
+fn main(root: Root) {}

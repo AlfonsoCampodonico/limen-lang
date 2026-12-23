@@ -1613,6 +1613,11 @@ fn contract_lines(mut self: F, ind: Int, cs: List[(Bool, ast.Expr)]) {
     }
 }
 
+// The C function a foreign one is, or the assembly, an instruction a line.
+fn symbol(fo: ast.Foreign) -> Str {
+    if fo.lib == "asm" { fo.sym.split("\n").map(|l| escape(l)).join("\n") } else { escape(fo.sym) }
+}
+
 fn foreign_sig(d: ast.FnDecl, fo: ast.Foreign) -> Str {
     let params = d.params.map(param_sig)
     // a variadic function's `...` goes back among its parameters
@@ -1620,7 +1625,7 @@ fn foreign_sig(d: ast.FnDecl, fo: ast.Foreign) -> Str {
         Some(k) => params.take(k) + ["..."] + params.skip(k),
         None => params,
     }
-    pub_kw(d.public) + (if fo.blocking { "blocking " } else { "" }) + "fn " + d.name + "(" + params.join(", ") + ")" + (d.ret.map(|t| " -> " + ty(t)) ?? "") + (if fo.sym != d.name { " = \"" + escape(fo.sym) + "\"" } else { "" })
+    pub_kw(d.public) + (if fo.blocking { "blocking " } else { "" }) + "fn " + d.name + "(" + params.join(", ") + ")" + (d.ret.map(|t| " -> " + ty(t)) ?? "") + (if fo.sym != d.name { " = \"" + symbol(fo) + "\"" } else { "" })
 }
 
 // where the block's `foreign` keyword starts: the nearest line before `lo` that begins with it

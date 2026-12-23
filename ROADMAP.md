@@ -885,8 +885,8 @@ of it breaks code, so it can land in a 1.x.
   `root.chip.uart0`, with typed registers (`bits`) and no addresses or
   pointers; a register that takes an address needs `Foreign`; and a DMA
   transfer takes the `Bytes` it fills and gives it back (SPEC 4, Devices).
-  Next, functions written in assembly, in a `foreign` block, and `limen
-  gen` writing a chip's devices from its SVD file. Then
+  Functions written in assembly go in a `foreign "asm"` block (SPEC 9).
+  Next, `limen gen` writing a chip's devices from its SVD file. Then
   boards described in limen.toml, code that runs in an interrupt, and the
   RP2040 and RISC-V chips.
 - Maybe: a data-oriented compiler, as Zig's is: the program held in

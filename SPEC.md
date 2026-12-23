@@ -1579,6 +1579,27 @@ How:
 - A system without a sandbox (another OS, a Linux kernel without Landlock or seccomp filters, an emulator) runs the program without one, silently, as before. A sandbox that exists but cannot be entered stops the program with a message naming `--no-sandbox`.
 - `limen test` runs native tests in the sandbox too (a test that takes `fs: Fs` gets its temporary directory).
 
+### Assembly
+
+`foreign "asm"` declares functions made of the processor's own instructions, for what no library has, such as a microcontroller's `wfi`:
+
+```
+foreign "asm" {
+    fn wfi()
+    fn interrupts_off() = "cpsid i"
+    fn primask() -> UInt32 = "mrs %[result], primask"
+    fn reverse_bits(v: UInt32) -> UInt32 = "rbit %[result], %[v]"
+    fn divide(a: UInt32, b: UInt32, rest: Out[UInt32]) -> UInt32 = "udiv %[result], %[a], %[b]
+mls %[rest], %[result], %[b], %[a]"
+}
+```
+
+- The string after the signature is the assembly, one instruction a line; without one, it is the function's name. `%[v]` is the register the C compiler gave parameter `v`, `%[result]` the one the result is taken from, and `%%` a percent sign. A letter before the bracket asks for another way of writing the register, as in GNU C: `%w[v]` is its 32-bit half on Arm64. A `%[name]` that names nothing, and a result nothing is written to, are E0330.
+- Parameters and results are what fits a register: integers, `Bool` and `Handle`. An `Out[T]` is one more result, and a `mut` parameter is read and written in place. On a 32-bit processor an `Int` takes two registers, `%Q[v]` its low half and `%R[v]` its high one.
+- The call becomes the instructions themselves, with no call around them. Reads and writes of memory and of registers (section 4, Devices) stay on their side of it. The assembly may change its results' registers, the flags and memory. Any other register it changes it has to put back.
+- It is called as C is, with a `Foreign` that allows `asm` (`--grant foreign=asm`, or `foreign = "asm"` in `[grants]`), and a dependency needs `[trust]` for it: an instruction can do anything C can.
+- It belongs to one kind of processor. In a program for several, the block goes under `@arch("arm32")` (section 4, Platforms). What the instructions are is checked by the C compiler's assembler, so building such a program always takes a C compiler.
+
 ## 10. Concurrency
 
 ```
