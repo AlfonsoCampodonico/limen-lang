@@ -51,6 +51,10 @@ pub fn ui_mac() -> Str {
     with_files(embed("../src/runtime/limen_ui_mac.m"))
 }
 
+pub fn ui_ios() -> Str {
+    with_files(embed("../src/runtime/limen_ui_ios.m"))
+}
+
 pub fn ui_gtk() -> Str {
     with_files(embed("../src/runtime/limen_ui_gtk.c")).replace("#include \"limen_ui_reader.h\"\n", embed("../src/runtime/limen_ui_reader.h")).replace("#include \"limen_ui_style.h\"\n", embed("../src/runtime/limen_ui_style.h"))
 }

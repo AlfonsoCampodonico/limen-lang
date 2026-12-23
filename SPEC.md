@@ -292,13 +292,14 @@ fn backend() -> Str {
         MacOS => "kqueue",
         Wasi => "timers",
         Bare => "interrupts",
+        Ios => "kqueue",
     }
 }
 ```
 
-- `@os` names systems, `linux`, `macos`, `wasi` and `bare`; `@arch` names processors, `x86_64`, `arm64`, `wasm32` and `arm32`. WebAssembly is the system `wasi` on the processor `wasm32`, a microcontroller is `bare`, no system at all, on `arm32`, and none of these goes with another: `@os("wasi")` alone says it, and `@arch("arm64")` is for Linux and macOS. An item with both is for those systems on those processors. An item with neither is for every platform. On a `foreign` block they apply to each declaration in it, which may narrow them with its own.
+- `@os` names systems, `linux`, `macos`, `wasi`, `bare` and `ios`; `@arch` names processors, `x86_64`, `arm64`, `wasm32` and `arm32`. WebAssembly is the system `wasi` on the processor `wasm32`, a microcontroller is `bare`, no system at all, on `arm32`, and none of these goes with another: `@os("wasi")` alone says it, and `@arch("arm64")` is for Linux, macOS and iOS, which has no other processor. An app in the simulator is on `ios` too. An item with both is for those systems on those processors. An item with neither is for every platform. On a `foreign` block they apply to each declaration in it, which may narrow them with its own.
 - A method without its own is for the platforms of its receiver's type.
-- `platform.os` and `platform.arch` are the platform the program is built for, values of the prelude's `enum Os { Linux, MacOS, Wasi, Bare }` and `enum Arch { X86_64, Arm64, Wasm32, Arm32 }`. A local variable or module named `platform` hides them.
+- `platform.os` and `platform.arch` are the platform the program is built for, values of the prelude's `enum Os { Linux, MacOS, Wasi, Bare, Ios }` and `enum Arch { X86_64, Arm64, Wasm32, Arm32 }`. A local variable or module named `platform` hides them.
 - **Checking.** Every platform's code is checked, whatever machine the compiler runs on. An item is used (called, named as a type, built, matched, a method called) only in code that runs on no other platforms than it is for: an item marked the same or narrower, or a branch that only runs there. The branches that narrow are the `then` of an `if` whose condition is `platform.os == V` or `!=`, or `platform.arch` compared the same way, or such comparisons joined with `&&` (any other part of the `&&` changes nothing), with `!` before it swapping the two; the `else` of such an `if` when the whole condition is one comparison; and each arm of a `match platform.os` or `match platform.arch`, for the variants its pattern names (`_` and a name: those the arms before it left). Another use is E0160, at the use.
 - **One declaration per platform.** A function may be declared more than once when the declarations' platforms do not overlap. They have the same signature (E0161), so a call made where several of them can run is checked against any one; a call is fine where the platforms it runs on are all covered by one of them or another. Any other name declared twice is E0106 as before.
 - **Building.** A build keeps the items for the platform it is made for, the machine `limen` runs on or the one `limen build --target` names (section 17), and leaves the rest out, as if they were not written; in a narrowed branch or arm that cannot run there, the code is left out too (it would panic, and never runs). So a program uses a foreign function that only one system's C library has without failing to link on the other. `limen run`, `test` and `eval` build the same way. `limen check`, the editor and `limen caps` see every platform's items; `limen caps` says which platforms a function is for. A test or bench for other platforms is not run, and `limen test` says it was skipped.
@@ -2790,6 +2791,7 @@ upat       = "_" | IDENT | tuplepat ;
   | `linux-arm64`, `linux-x86_64` | a static Linux program: one file, with its C library (musl) in it, that runs on any distribution and in an empty (`FROM scratch`) image |
   | `linux-arm64-gnu`, `linux-x86_64-gnu` | a Linux program that uses the machine's glibc, 2.28 or later (Debian 10, RHEL 8) |
   | `macos-arm64` | a macOS program for Apple silicon |
+  | `ios-simulator` | an app for the iPhone and iPad simulators, on a Mac with Xcode (Apps for iOS, below) |
   | `wasi-wasm32` | a WebAssembly module: a library for JavaScript when the program has `@export` functions, or else a command (WebAssembly, below) |
   | `rp2350` | a program for the RP2350, the chip of the Raspberry Pi Pico 2, with no operating system (Microcontrollers, below) |
   | `qemu-m33` | the same for the board QEMU has with that processor, a Cortex-M33, to try and test programs on |
@@ -2827,6 +2829,23 @@ upat       = "_" | IDENT | tuplepat ;
   - **The end.** A panic no one catches prints what it prints everywhere. After it, or when `main` returns, the chip waits to be reset.
 
   `limen build --target qemu-m33 app.lmn` gives `app.elf` for `qemu-system-arm -M mps2-an505 -nographic -monitor none -serial none -semihosting-config enable=on,target=native -kernel app.elf`: its console is the terminal, its exit status QEMU's, and its memory as large as a Pico 2's. Arguments follow the program's name in `arg=`: `...,target=native,arg="app one two"`.
+- **Apps for iOS.** `limen build --target ios-simulator todo.lmn` makes `todo.app`, an app for the iPhone and iPad simulators, on a Mac with Xcode, whose compiler and SDK it takes. It runs on iOS 17 and later. This is experimental, as `ui` is, and a phone itself is not a target yet.
+
+  The program is one that uses `ui`, with a `main` as everywhere; UIKit draws it. The `[app]` table of limen.toml says what the app is called, and has these lines, none of which it must have:
+
+  ```
+  [app]
+  name = "To do"             # under its icon; the name of the .app file unless given
+  id = "com.example.todo"    # its identifier, which no other app has
+  icon = "icon.png"          # a square picture, relative to limen.toml, 1024 pixels wide
+  version = "1.2"            # one to three numbers; 1.0 unless given
+  ```
+
+  - **Grants.** Nobody starts an app with `--grant`, so they are in it: the `[grants]` of limen.toml, and those given to the build, `limen build --target ios-simulator todo.lmn --grant ui=window --grant fs=.`. They are readable in the app's `Info.plist` (`LimenGrants`), which its signature covers. `ui=window` has to be among them.
+  - **Files.** An app on iOS has a directory of its own and no other. A relative path is in its `Documents`, and so are the directories of the `fs` and `folder` grants, which are made when the app starts: `fs = "."` is all of `Documents`. An absolute directory, or one with `..`, is refused.
+  - **The sandbox.** iOS shuts in every app itself and takes no profile from it, so Limen's own (section 9) is not there. The capability checks are.
+  - **What is not there.** An `exec` grant is refused, since an app cannot start programs. TLS needs an OpenSSL built for iOS in `LIMEN_TARGET_LIBS`.
+  - **Tests** (`--tests`) build a program and not an app, for `xcrun simctl spawn booted`.
 - **WebAssembly.** `limen build --target wasi-wasm32 FILE` compiles the program with Zig to a `.wasm` file for WASI (preview 1). A program that waits (it uses `group`, channels, timers, `Shared`, `select`, or in a library `Net` or a function from JavaScript) also needs Binaryen's `wasm-opt` on the PATH (`brew install binaryen`, `npm install -g binaryen`), which makes a function able to stop and go on. `LIMEN_TARGET_CC` names another clang with a WASI C library, `"/opt/wasi-sdk/bin/clang --target=wasm32-wasip1"`.
 
   With no `@export` function the program is a command: it has its `main`, and a WASI host that has WebAssembly's exceptions runs it with the grants after its name, `wasmtime -W exceptions=y --dir . app.wasm --grant fs=. -- ARGS`.
@@ -3064,6 +3083,7 @@ roots = ["../assets"]
 
 - `[package]` takes `name`, and optionally `version`, `description`, `edition` (the edition the package's files are written in, `"2027"` when it names none) and `limen` (the oldest release it builds with); section 20 has the last two.
 - `[grants]` takes `net`, `fs`, `listen`, `env`, `exec`, `foreign` and `ui`, each a string or a list of strings written exactly like the text after `--grant KIND=` (`exec = ["git status|log", "make"]`; an empty argument prefix or prefixes for `*` are E0321). `limen caps` lists them, narrowing included (`grant exec=git status|log`, `"grants"` in `--json`). `fs` takes one directory, relative to limen.toml, with an optional `:ro`. Stdout, Stderr, Stdin, Clock, Rand and Signals are always granted, so listing them is an error. Flags on the command line add to these grants.
+- `[app]` says what the program is called as an app for iOS: `name`, `id`, `icon` and `version` (section 17, Apps for iOS). Only the program's own counts.
 - Grants belong to the program being run: only the limen.toml found for the main file is read for them. A dependency's own limen.toml never grants anything, so adding or updating a dependency cannot widen what the program may do. A dependency gets capabilities in exactly one way: your code passes them to it, and only of the kinds its `caps` allow. `[grants]` decides what reaches `main`; `caps` decides which of those may cross into each dependency.
 - `[embed] roots` lists directories, relative to limen.toml, whose files the program's own files may `embed` besides those of its package (section 11). Each must exist and be a directory, links followed (E0321 otherwise). Like grants, they belong to the program: a dependency embeds only its own directory's files, and a dependency whose limen.toml has an `[embed]` table is E0321. Embedding reads files at compile time, not at run time, so a root grants the program nothing when it runs; it only decides what can be built into it.
 - A dependency is a directory holding `NAME.lmn`, plus any modules that file uses from the same directory. It cannot be named `std`, which is the standard library's prefix (E0321).

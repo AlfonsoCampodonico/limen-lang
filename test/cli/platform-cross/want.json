@@ -28,6 +28,19 @@
       "stdout": "mac code\n16384\nmac code\narm64\n"
     },
     {
+      "name": "built as ios",
+      "run": [
+        "limen",
+        "run",
+        "plat.lmn"
+      ],
+      "env": {
+        "LIMEN_PLATFORM": "ios/arm64"
+      },
+      "exit": 0,
+      "stdout": "ios code\n65536\narm64\n"
+    },
+    {
       "name": "eval builds the same way",
       "run": [
         "limen",

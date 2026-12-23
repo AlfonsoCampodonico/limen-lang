@@ -1031,11 +1031,10 @@ frames can hang or crash the program, and the debug backend does better.
   own style, and one set of measures for every platform. Next for it: a release out of its experimental state.
 - Whole iPhone and iPad apps in Limen: the std `ui` module on UIKit
   (`src/runtime/limen_ui_ios.m`). It runs on a Mac, as a Mac Catalyst
-  program (`dev/ui/ios.sh`), and not yet on a phone. Left:
-  - The targets, for the simulator and then the phone, and the app around
-    the program: its name, icon and signature.
-  - iOS shuts in every app itself and does not allow the macOS profile, so
-    there Limen's own sandbox stays out. The capability checks stay.
+  program (`dev/ui/ios.sh`), and `limen build --target ios-simulator`
+  makes an app for Xcode's simulator, with its name, icon and grants from
+  limen.toml. Left:
+  - The target for a phone, and the app's signature for it.
   - TLS that trusts what the phone does (Security.framework).
   - Screens that open one from another, and a message when the app is put
     aside.

@@ -5,6 +5,7 @@ fn system() -> Str {
         MacOS => panic("no macOS here"),
         Wasi => "wasi",
         Bare => "bare",
+        Ios => "ios",
     }
 }
 

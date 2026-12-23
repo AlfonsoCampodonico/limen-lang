@@ -24,6 +24,7 @@
 // (diagnostics, the usage) it writes to stderr too.
 use ast
 use board
+use bundle
 use caps
 use cbind
 use cgen
@@ -312,9 +313,15 @@ fn main(root: Root) -> Int {
         ["build", ..rest] => {
             let mut file: Option[Str] = None
             let mut m = Mode { target: None, on: None, dev: false, quick: false, emit_c: false, tests: false, profile: false, coverage: false, for_run: false, for_test: false, bench: false, fuzz: false, pattern: None, json: false }
+            let mut grants: List[Str] = []
             let mut i = 0
             while i < rest.len() {
                 let a = rest[i]
+                if a == "--grant" && i + 1 < rest.len() {
+                    grants.push(rest[i + 1])
+                    i = i + 2
+                    continue
+                }
                 if a == "-o" && i + 1 < rest.len() {
                     m.target = Some(rest[i + 1])
                     i = i + 2
@@ -378,7 +385,11 @@ fn main(root: Root) -> Int {
             if m.quick && (m.dev || m.tests || m.emit_c || m.profile || m.on.is_some()) {
                 return die_usage(err, "--quick is a release build of a program for this machine: it goes with none of --dev, --tests, --emit-c, --profile, --coverage and --target")
             }
+            if !grants.is_empty() && !m.app() {
+                return die_usage(err, "--grant is for `limen run`, and for building an app for iOS, which has its grants in it: a program is given its own when it starts")
+            }
             match file {
+                Some(f) if m.app() => build_app(cx, root.exec, root.env, root.rand, f, m, grants),
                 Some(f) => build(cx, root.exec, root.env, root.rand, f, m),
                 None => die_usage(err, "build needs a FILE"),
             }
@@ -1034,6 +1045,15 @@ fn one_file(self: Mode) -> Bool {
     self.wasm() || self.board().is_some()
 }
 
+// Whether the build makes an app for iOS (selfhost/bundle.lmn): not of
+// tests, which are a program alone.
+fn app(self: Mode) -> Bool {
+    match self.on {
+        Some(t) => t.is_ios() && !self.tests && !self.emit_c,
+        None => false,
+    }
+}
+
 fn wasm(self: Mode) -> Bool {
     match self.on {
         Some(t) => t.is_wasm(),
@@ -1148,6 +1168,70 @@ fn build(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode) -> Int {
     }
 }
 
+// Build `file` as an app for iOS: NAME.app, or `-o`. `flags` are the
+// command line's grants, after limen.toml's.
+fn build_app(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, flags: List[Str]) -> Int {
+    let err = cx.err
+    let to = m.target ?? default_output(file)
+    let to = if to.ends_with(".app") { to } else { to + ".app" }
+    let on = match m.on {
+        Some(t) => t,
+        None => {
+            return 2
+        },
+    }
+    let man = match program_toml(cx, file) {
+        Ok(m) => m,
+        Err(code) => {
+            return code
+        },
+    }
+    let dir = man.map(|m| paths.dirname(m.path)) ?? ""
+    let grants = match check_grants(cx.fs, cx.place, flags.filter(|g| !g.starts_with("fs=") && !g.starts_with("folder="))).flat_map(|_| bundle.grants(dir, man.map(|m| m.grants) ?? [], flags)) {
+        Ok(gs) => gs,
+        Err(why) => {
+            err.print("limen: " + why)
+            return 2
+        },
+    }
+    // Xcode's own words for an SDK that is not there do not say what to do
+    if on.chosen && has_cc(cx.fs, cx.place, { native.setting(env, cx.place) with target: m.on }) {
+        match exec.run("xcrun", ["--sdk", on.apple_sdk(), "--show-sdk-path"]) {
+            Ok(r) if r.code == 0 => {},
+            Ok(r) => {
+                err.print("limen: building for {on.name} needs Apple's SDK for it, which comes with Xcode: install Xcode, open it once, and choose it with `sudo xcode-select -s /Applications/Xcode.app`, or for one command with DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer. xcrun says: {r.stderr.trim().split("\n")[0]}")
+                return 2
+            },
+            Err(_) => {},
+        }
+    }
+    let program = to + ".program"
+    let name = paths.basename(to)
+    let name = name.slice(0, name.len() - 4)
+    match built(cx, exec, env, rand, file, { m with target: Some(program) }, false) {
+        Ok(_) => {},
+        Err(code) => {
+            return code
+        },
+    }
+    let made = bundle.make(cx.fs, exec, cx.place, man.map(|m| m.app) ?? package.no_app(), dir, program, name, grants, on, to)
+    let _ = cx.fs.remove(cx.place.locate(program))
+    // a development build's debug information, which a debugger finds there
+    gitdeps.remove_all(cx.fs, cx.place.locate(to + ".dSYM"))
+    let _ = cx.fs.rename(cx.place.locate(program + ".dSYM"), cx.place.locate(to + ".dSYM"))
+    match made {
+        Ok(_) => {
+            let id = bundle.id(man.map(|m| m.app) ?? package.no_app(), name)
+            cx.out.print("{to}: with a simulator open, `xcrun simctl install booted {to}` and `xcrun simctl launch --console-pty booted {id}` start it")
+            0
+        },
+        Err(why) => {
+            err.print(why)
+            1
+        },
+    }
+}
+
 // What a build made: where the program is (`--for-run`: where it runs
 // from), the tests it lists, and the program, for the coverage report.
 struct Built {
@@ -1164,7 +1248,7 @@ struct Built {
 fn built(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, or_eval: Bool) -> Result[Built, Int] {
     let (out, err, fs) = (cx.out, cx.err, cx.fs)
     let n = { native.setting(env, cx.place) with target: m.on }
-    let builder = native.Builder { setting: n, exec, fs, dev: m.dev, fuzz: m.fuzz, runtime: sources.runtime(), header: sources.runtime_header(), tls_text: sources.tls(), ui_mac: sources.ui_mac(), ui_gtk: sources.ui_gtk(), mimalloc: sources.mimalloc(), quick: false, made_for: "", library_of, tests: m.for_test, say: |s| err.write(s), nonce: "{rand.int(0, 1 << 30)}-{rand.int(0, 1 << 30)}" }
+    let builder = native.Builder { setting: n, exec, fs, dev: m.dev, fuzz: m.fuzz, runtime: sources.runtime(), header: sources.runtime_header(), tls_text: sources.tls(), ui_mac: sources.ui_mac(), ui_ios: sources.ui_ios(), ui_gtk: sources.ui_gtk(), mimalloc: sources.mimalloc(), quick: false, made_for: "", library_of, tests: m.for_test, say: |s| err.write(s), nonce: "{rand.int(0, 1 << 30)}-{rand.int(0, 1 << 30)}" }
     let exe = output(file, m)
     // an unchanged program's build is found by its stamp, without its C
     let slot = if stamped(m) { cx.stamps.slot(fs, "build", stamp_flags(m) + target.key(m.on, env), file) } else { cx.stamps.no_slot(fs, file) }
@@ -1290,7 +1374,7 @@ fn no_compiler() -> Int {
 fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, or_eval: Bool, slot: stamp.Slot, f: Front, plan: Option[Plan]) -> Result[Built, Int] {
     let (out, err, fs) = (cx.out, cx.err, cx.fs)
     let n = { native.setting(env, cx.place) with target: m.on }
-    let builder = native.Builder { setting: n, exec, fs, dev: m.dev, fuzz: m.fuzz, runtime: sources.runtime(), header: sources.runtime_header(), tls_text: sources.tls(), ui_mac: sources.ui_mac(), ui_gtk: sources.ui_gtk(), mimalloc: sources.mimalloc(), quick: false, made_for: "", library_of, tests: m.for_test, say: |s| err.write(s), nonce: "{rand.int(0, 1 << 30)}-{rand.int(0, 1 << 30)}" }
+    let builder = native.Builder { setting: n, exec, fs, dev: m.dev, fuzz: m.fuzz, runtime: sources.runtime(), header: sources.runtime_header(), tls_text: sources.tls(), ui_mac: sources.ui_mac(), ui_ios: sources.ui_ios(), ui_gtk: sources.ui_gtk(), mimalloc: sources.mimalloc(), quick: false, made_for: "", library_of, tests: m.for_test, say: |s| err.write(s), nonce: "{rand.int(0, 1 << 30)}-{rand.int(0, 1 << 30)}" }
     let exe = output(file, m)
     if !f.errors.is_empty() {
         if m.json {
@@ -1383,6 +1467,10 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, or
         },
         _ => {},
     }
+    if m.app() && !ffi.libs(c.items).contains(native.ui_lib()) {
+        err.print("limen: an app for iOS shows a screen, and this program does not use `ui`")
+        return Err(1)
+    }
     if !m.emit_c && ffi.libs(c.items).contains(native.ui_lib()) {
         match builder.ui_flags() {
             Ok(_) => {},
@@ -1431,7 +1519,7 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, or
                         if kept.is_some() {
                             slot.write(f.loaded, stamp.Entry { out: "", err: warned(f), ended: None, kept, extra: listed.flat_map(listed_words) })
                         }
-                        if !m.for_run && n.var("LIMEN_LEAKCHECK") == "" {
+                        if !m.for_run && !m.app() && n.var("LIMEN_LEAKCHECK") == "" {
                             leave(exec, (f, c))
                         }
                         Ok(Built { path, listed, items: f.loaded.items, files: f.files })
@@ -1505,7 +1593,7 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, or
                             Some(p) if !m.for_run => keep_linked(cx, n, p, linked(cx, builder.linked_with(), exe, hash.md5_hex((objs + tls_libs).join("\0").to_bytes()))),
                             _ => {},
                         }
-                        if !m.for_run && !m.tests && n.var("LIMEN_LEAKCHECK") == "" {
+                        if !m.for_run && !m.tests && !m.app() && n.var("LIMEN_LEAKCHECK") == "" {
                             leave(exec, (f, c, ds, us, starts))
                         }
                         match (entry, kept) {
@@ -2622,7 +2710,7 @@ fn visit(mut self: Reached, k: Int) {
 // written alone depends on enums a module cannot reach too.
 fn shared_variants(items: List[ast.Item]) -> Str {
     let mut enums: Map[Str, List[Str]] = map()
-    for v in ["Some", "None", "Ok", "Err", "Denied", "Failed", "Linux", "MacOS", "Wasi", "Bare", "X86_64", "Arm64", "Wasm32", "Arm32"] {
+    for v in ["Some", "None", "Ok", "Err", "Denied", "Failed", "Linux", "MacOS", "Wasi", "Bare", "Ios", "X86_64", "Arm64", "Wasm32", "Arm32"] {
         enums[v] = [""]
     }
     for i in items {
@@ -3406,7 +3494,7 @@ fn rebuilt(cx: Ctx, exec: Exec, env: Env, builder: native.Builder, file: Str, m:
             slot.write_asked(files, w.asked, stamp.Entry { out: "", err: "", ended: None, kept, extra: [] })
         }
         let _ = phases.mark(tm, "record", t0)
-        if !m.for_run && n.var("LIMEN_LEAKCHECK") == "" {
+        if !m.for_run && !m.app() && n.var("LIMEN_LEAKCHECK") == "" {
             leave(exec, (part, decls, w, files))
         }
         return Some(Built { path, listed, items: [], files: [] })
@@ -4169,15 +4257,20 @@ fn check_grants(fs: Fs, place: disk.Place, gs: List[Str]) -> Result[List[Str], S
 // The [grants] of the program's limen.toml, as `--grant` values. They come
 // first, so flags add to them (and a --grant fs=... replaces the fs one).
 fn toml_grants(cx: Ctx, file: Str) -> Result[List[Str], Int] {
+    program_toml(cx, file).map(|m| m.map(|m| m.grants.map(|g| g.0 + "=" + g.1)) ?? [])
+}
+
+// The program's limen.toml, if it has one; what is wrong with it is said.
+fn program_toml(cx: Ctx, file: Str) -> Result[Option[package.Manifest], Int] {
     let toml = match loader.find_manifest(cx.fs, cx.place, file) {
         Some(t) => t,
         None => {
-            return Ok([])
+            return Ok(None)
         },
     }
     let src = cx.fs.read(cx.place.locate(toml)) ?? ""
     match package.parse(0, toml, src) {
-        Ok(m) => Ok(m.grants.map(|g| g.0 + "=" + g.1)),
+        Ok(m) => Ok(Some(m)),
         Err(d) => {
             cx.err.write(d.render([diag.Source { path: toml, text: src }]) + "\n")
             cx.err.print(count(1, "error"))

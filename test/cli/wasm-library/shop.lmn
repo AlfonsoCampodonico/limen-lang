@@ -125,6 +125,7 @@ fn built() -> Map[Str, Str] {
         MacOS => "macos",
         Wasi => "wasi",
         Bare => "bare",
+        Ios => "ios",
     }
     m["arch"] = match platform.arch {
         X86_64 => "x86_64",

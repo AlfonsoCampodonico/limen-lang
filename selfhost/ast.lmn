@@ -806,7 +806,7 @@ pub struct Plat {
 // listed, with the variants of the prelude's `Os` and `Arch` that stand for
 // them.
 pub fn plat_oses() -> List[(Str, Str)] {
-    [("linux", "Linux"), ("macos", "MacOS"), ("wasi", "Wasi"), ("bare", "Bare")]
+    [("linux", "Linux"), ("macos", "MacOS"), ("wasi", "Wasi"), ("bare", "Bare"), ("ios", "Ios")]
 }
 
 pub fn plat_arches() -> List[(Str, Str)] {
@@ -815,9 +815,9 @@ pub fn plat_arches() -> List[(Str, Str)] {
 
 // Whether there is such a platform: WebAssembly is a processor and a
 // system of its own, `wasi` on `wasm32`, and so is a microcontroller,
-// `bare` (no system) on `arm32`.
+// `bare` (no system) on `arm32`. iOS is on arm64 alone.
 fn plat_exists(os: Str, arch: Str) -> Bool {
-    (os == "wasi") == (arch == "wasm32") && (os == "bare") == (arch == "arm32")
+    (os == "wasi") == (arch == "wasm32") && (os == "bare") == (arch == "arm32") && (os != "ios" || arch == "arm64")
 }
 
 // Every platform: what an item without `@os` or `@arch` is for.
