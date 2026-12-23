@@ -7448,6 +7448,107 @@ W_RT double w_bytes_float(WStr *b, int64_t at, const char *where) {
 W_RT int64_t w_float_bits(double x) { int64_t v; memcpy(&v, &x, 8); return v; }
 W_RT double w_float_from_bits(int64_t n) { double v; memcpy(&v, &n, 8); return v; }
 
+/* ---------- registers ----------
+   A test's `u: virtual Uart` is a region of addresses that no other device
+   has. Each register in use there keeps the value it holds, what a test fed
+   it for the next reads, and every value written to it. A microcontroller
+   has real ones instead (limen_rt.h), and no tests. */
+#ifndef LIMEN_BOARD
+typedef struct WReg {
+  uint32_t at, value;
+  uint32_t *fed, *wrote;
+  size_t fed_n, fed_at, fed_cap, wrote_n, wrote_cap;
+  struct WReg *next;
+} WReg;
+static WReg *w_regs[1024];
+static uint32_t w_mmio_next = 0x40000000u;
+static pthread_mutex_t w_mmio_mu = PTHREAD_MUTEX_INITIALIZER;
+#define W_REGION 0x100000u   /* each virtual device has 1 MB */
+
+static WReg *w_reg(uint32_t at) {
+  WReg **p = &w_regs[(at >> 2 ^ at >> 20) % 1024];
+  for (WReg *r = *p; r; r = r->next) if (r->at == at) return r;
+  WReg *r = calloc(1, sizeof *r);
+  if (!r) w_oom();
+  r->at = at; r->next = *p;
+  return *p = r;
+}
+static void w_reg_push(uint32_t **p, size_t *n, size_t *cap, uint32_t v) {
+  if (*n == *cap) {
+    *cap = *cap ? *cap * 2 : 8;
+    *p = realloc(*p, *cap * sizeof **p);
+    if (!*p) w_oom();
+  }
+  (*p)[(*n)++] = v;
+}
+W_RT uint32_t w_mmio_virtual(void) {
+  pthread_mutex_lock(&w_mmio_mu);
+  uint32_t at = w_mmio_next;
+  w_mmio_next += W_REGION;
+  pthread_mutex_unlock(&w_mmio_mu);
+  return at;
+}
+/* An address for a buffer, which nothing here can reach: a test sees it
+   written to a register. */
+W_RT uint32_t w_mmio_buffer(char *p) {
+  static uint32_t next = 0x20000000u;
+  (void)p;
+  pthread_mutex_lock(&w_mmio_mu);
+  uint32_t at = next;
+  next = 0x20000000u + (next + 0x1000u) % 0x10000000u;
+  pthread_mutex_unlock(&w_mmio_mu);
+  return at;
+}
+W_RT uint32_t w_mmio_load(uint32_t at, int64_t width) {
+  (void)width;
+  pthread_mutex_lock(&w_mmio_mu);
+  WReg *r = w_reg(at);
+  if (r->fed_at < r->fed_n) r->value = r->fed[r->fed_at++];
+  uint32_t v = r->value;
+  pthread_mutex_unlock(&w_mmio_mu);
+  return v;
+}
+W_RT void w_mmio_store(uint32_t at, int64_t width, uint32_t v) {
+  (void)width;
+  pthread_mutex_lock(&w_mmio_mu);
+  WReg *r = w_reg(at);
+  r->value = v;
+  w_reg_push(&r->wrote, &r->wrote_n, &r->wrote_cap, v);
+  pthread_mutex_unlock(&w_mmio_mu);
+}
+W_RT void w_mmio_feed(uint32_t at, uint32_t v, const char *where) {
+  (void)where;
+  pthread_mutex_lock(&w_mmio_mu);
+  WReg *r = w_reg(at);
+  w_reg_push(&r->fed, &r->fed_n, &r->fed_cap, v);
+  pthread_mutex_unlock(&w_mmio_mu);
+}
+/* The values written to a register, four bytes each, the lowest first. */
+W_RT WStr *w_mmio_writes(uint32_t at, const char *where) {
+  (void)where;
+  pthread_mutex_lock(&w_mmio_mu);
+  WReg *r = w_reg(at);
+  char *p = malloc(r->wrote_n * 4 + 1);
+  if (!p) w_oom();
+  for (size_t i = 0; i < r->wrote_n; i++)
+    for (int k = 0; k < 4; k++) p[i * 4 + (size_t)k] = (char)(r->wrote[i] >> (8 * k));
+  WStr *s = Str_from(p, (int64_t)r->wrote_n * 4);
+  pthread_mutex_unlock(&w_mmio_mu);
+  free(p);
+  return s;
+}
+#else
+W_RT uint32_t w_mmio_virtual(void) { return 0; }
+W_RT void w_mmio_feed(uint32_t at, uint32_t v, const char *where) {
+  (void)at; (void)v;
+  w_panic_c("only a test's virtual device can be fed", where);
+}
+W_RT WStr *w_mmio_writes(uint32_t at, const char *where) {
+  (void)at;
+  w_panic_c("only a test's virtual device keeps what is written to it", where);
+}
+#endif
+
 /* ---------- the runtime's own numbers ----------
    `limen_runtime_stats()`, for the metrics module's `runtime`: ten int64s
    in the machine's order, read with limen_bytes_int: tasks started, tasks

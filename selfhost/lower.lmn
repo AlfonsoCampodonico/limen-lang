@@ -678,6 +678,7 @@ pub fn resolve(env: List[(Str, types.Ty)], te: ast.TyExpr) -> types.Ty {
                 ("Shared", [x]) => TShared(x),
                 ("Iter", [x]) => TDyn("Iter", [x]),
                 ("Map", [k, v]) => TMap(k, v),
+                ("#mmio", _) => TFixed(false, 32),
                 _ if is_cap(n) => TCap(n),
                 _ => assoc(n) ?? TNamed(n, a),
             }
@@ -714,7 +715,7 @@ pub fn hides(ro: Ro, t: types.Ty) -> Bool {
 }
 
 // The fields of struct type `t`, with their types: one, the integer, for a
-// `bits` type.
+// `bits` type, and one, its address, for a device.
 pub fn field_types(ro: Ro, t: types.Ty) -> List[(Str, types.Ty)] {
     match t {
         TNamed(n, args) => {
@@ -724,6 +725,10 @@ pub fn field_types(ro: Ro, t: types.Ty) -> List[(Str, types.Ty)] {
                     return [("bits", TFixed(false, b.width))]
                 },
                 None => {},
+            }
+            // a device is its address
+            if s.device.is_some() {
+                return [("at", TFixed(false, 32))]
             }
             let env = s.generics.zip(args)
             s.fields.map(|f| (f.name, resolve(env + ro.refined, f.ty)))
@@ -1453,6 +1458,11 @@ fn lower_call(mut self: Lx, e: ast.Expr, callee: ast.Expr, args: List[ast.Expr],
     match callee.desc {
         // a refined value is its base
         EVar("#refine") => self.lower(args[0]),
+        EVar("#device") => {
+            let at = self.mmio("limen_mmio_virtual", [], [], u32())
+            self.tmp(ty, MkStruct(ty, [at]))
+        },
+        EVar(n) if n.starts_with("#mmio_") => self.mmio_primitive(n, args[0], ty, sp),
         EVar(n) if ["#bits", "#raw", "#flag", "#get", "#set"].contains(n) => self.bits_primitive(n, args, ty, sp),
         EVar(n) => {
             let no_local = self.not_local(n)
@@ -1894,6 +1904,14 @@ fn access(mut self: Lx, e: ast.Expr, later: List[ast.Expr]) -> (ir.Atom, types.T
             let a = self.lower_arg(r, later)
             (self.get_bits(a, t, name), bit_field(self.ro, t, name).ty, [])
         },
+        EField(r, name, _) if register_at(self.ro, self.tyof(r), name).is_some() => {
+            let t = self.tyof(e)
+            (self.register(r, name, None, t, later), t, [])
+        },
+        EIndex(ast.Expr { desc: EField(r, name, _), .. }, i) if register_at(self.ro, self.tyof(r), name).is_some() => {
+            let t = self.tyof(e)
+            (self.register(r, name, Some((e, i)), t, later), t, [])
+        },
         EField(r, name, _) if is_struct(self.ro, self.tyof(r)) => {
             let (a, rt, steps) = self.access(r, later)
             (a, rt, steps + [PField(field_index(self.ro, self.tyof(r), name))])
@@ -1921,6 +1939,11 @@ fn access(mut self: Lx, e: ast.Expr, later: List[ast.Expr]) -> (ir.Atom, types.T
                 _ => false,
             }
             (a, rt, steps + [if known { PIndexU(ia) } else { PIndex(ia, e.span) }])
+        },
+        EField(r, "chip", _) if self.tyof(r) == TCap("Root") => {
+            let _ = self.lower(r)
+            let t = self.tyof(e)
+            (self.tmp(t, MkStruct(t, [AInt(0)])), t, [])
         },
         EField(r, name, _) if self.tyof(r) == TCap("Root") => {
             let a = self.lower(r)
@@ -2559,6 +2582,146 @@ fn or_chain(mut self: Lx, a: ir.Atom, t: types.Ty, branches: List[(ast.Pat, List
             self.or_chain(a, t, rest)
             let (other, _) = self.close(saved)
             self.emit(If(c, b, other))
+        },
+    }
+}
+
+// ---------- devices ----------
+//
+// A device, a chip and a register are structs to the checker and one
+// UInt32 here, an address: a struct of one field (`field_types`; the
+// registers' types are the mmio module's own such structs). `u.data` is
+// the device's address and the register's distance from it, worked out
+// where it is written, so a device is as cheap to pass as its address.
+
+fn u32() -> types.Ty {
+    TFixed(false, 32)
+}
+
+// Where field `name` of `t` is, when that is a device.
+fn register_at(ro: Ro, t: types.Ty, name: Str) -> Option[ast.Register] {
+    match t {
+        TNamed(n, _) => match ro.structs.get(n) {
+            Some(s) => match s.device {
+                Some(d) => s.fields.zip(d.regs).find(|p| p.0.name == name).map(|p| p.1),
+                None => None,
+            },
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+// How many bytes a register of type `t`, one of the mmio module's, has.
+pub fn register_bytes(ro: Ro, t: types.Ty) -> Int {
+    match t {
+        TNamed(_, [held]) => match held {
+            TFixed(_, w) => w / 8,
+            _ if is_bits(ro, held) => match base_of(ro, held) {
+                TFixed(_, w) => w / 8,
+                _ => 4,
+            },
+            _ => 4,
+        },
+        _ => 4,
+    }
+}
+
+// `r.name`, or `r.name[i]` as `at` says (the whole expression and `i`), of
+// a device `r`: a value of type `t`. An array read whole is made of its
+// elements' addresses.
+fn register(mut self: Lx, r: ast.Expr, name: Str, at: Option[(ast.Expr, ast.Expr)], t: types.Ty, later: List[ast.Expr]) -> ir.Atom {
+    let dt = self.tyof(r)
+    let reg = register_at(self.ro, dt, name) ?? panic("register")
+    let rest = match at {
+        Some((_, i)) => [i] + later,
+        None => later,
+    }
+    let (a, rt, steps) = self.access(r, rest)
+    let base = self.tmp(u32(), Get(a, rt, steps + [PField(0)]))
+    let sp = r.span
+    let start = if reg.at == 0 { base } else { self.tmp(u32(), Bin(WrapAdd, u32(), base, AInt(reg.at), sp)) }
+    let step = |el: types.Ty| reg.step.map(|s| s.0) ?? register_bytes(self.ro, el)
+    match (at, t) {
+        (Some((whole, i)), _) => {
+            let ia = self.lower_arg(i, later)
+            let len = match field_types_of(self.ro, dt, name) {
+                TArray(_, TLen(n)) => n,
+                _ => panic("register: array"),
+            }
+            let by = step(t)
+            let place = match ia {
+                AInt(k) if k >= 0 && k < len => AInt(k * by),
+                _ => {
+                    let low = self.tmp(TBool, Bin(Lt, TInt, ia, AInt(0), sp))
+                    let high = self.tmp(TBool, Bin(Ge, TInt, ia, AInt(len), sp))
+                    for bad in [low, high] {
+                        let saved = self.open()
+                        let msg = self.tmp(TStr, Format([IStr("index "), IVal(ia, TInt), IStr(" is out of range for a list of length {len}")]))
+                        let _ = self.tmp(TUnit, Panic(msg, whole.span))
+                        self.set_dead()
+                        let (fail, _) = self.close(saved)
+                        self.emit(If(bad, fail, []))
+                    }
+                    let n = self.tmp(TInt, Bin(Mul, TInt, ia, AInt(by), sp))
+                    self.tmp(u32(), Prim("int_to_uint32", TInt, [n], sp))
+                },
+            }
+            let x = self.tmp(u32(), Bin(WrapAdd, u32(), start, place, sp))
+            self.tmp(t, MkStruct(t, [x]))
+        },
+        (None, TArray(el, TLen(n))) => {
+            let by = step(el)
+            let mut xs: List[ir.Atom] = []
+            for k in 0..<n {
+                let x = self.tmp(u32(), Bin(WrapAdd, u32(), start, AInt(k * by), sp))
+                xs.push(self.tmp(el, MkStruct(el, [x])))
+            }
+            self.tmp(t, MkList(t, xs))
+        },
+        _ => self.tmp(t, MkStruct(t, [start])),
+    }
+}
+
+// The type of field `name` of device `t` as it is declared.
+fn field_types_of(ro: Ro, t: types.Ty, name: Str) -> types.Ty {
+    match t {
+        TNamed(n, _) => match ro.structs[n].fields.find(|f| f.name == name) {
+            Some(f) => resolve(ro.refined, f.ty),
+            None => panic("field_types_of"),
+        },
+        _ => panic("field_types_of"),
+    }
+}
+
+// A call of one of the runtime's functions on registers.
+fn mmio(mut self: Lx, sym: Str, tys: List[ffi.CTy], xs: List[ir.Atom], ret: types.Ty) -> ir.Atom {
+    let params = tys.map(|t| ffi.CParam { name: "x", cty: t, out: false, inout: false })
+    let cs = ffi.CSig { lib: "limen", sym, params, ret: Fixed(false, 32), trusted: true, fixed: None, blocking: false }
+    self.tmp(ret, CallC(cs, xs.map(|x| ByValue(x)), [], ast.made()))
+}
+
+// What the mmio module makes its functions of, where the type `T` a
+// register holds is known: `#mmio_at(r)` is a register's address,
+// `#mmio_width(r)` how many bytes it has, `#mmio_word(v)` a `T` as the
+// UInt32 to write, and `#mmio_value(n)` a UInt32 that was read as a `T`.
+fn mmio_primitive(mut self: Lx, what: Str, arg: ast.Expr, ty: types.Ty, sp: ast.Span) -> ir.Atom {
+    let x = self.lower(arg)
+    let t = self.tyof(arg)
+    match what {
+        "#mmio_at" => self.tmp(u32(), Get(x, t, [PField(0)])),
+        "#mmio_width" => AInt(register_bytes(self.ro, t)),
+        "#mmio_word" => {
+            let (n, from) = if is_bits(self.ro, t) { (self.raw_bits(t, x), base_of(self.ro, t)) } else { (x, t) }
+            if from == u32() { n } else { self.tmp(u32(), Prim("fixed_to_uint32", from, [n], sp)) }
+        },
+        _ => {
+            let to = if is_bits(self.ro, ty) { base_of(self.ro, ty) } else { ty }
+            let n = match to {
+                TFixed(false, w) if w != 32 => self.tmp(to, Prim("fixed_to_uint{w}", u32(), [x], sp)),
+                _ => x,
+            }
+            if to == ty { n } else { self.tmp(ty, MkStruct(ty, [n])) }
         },
     }
 }

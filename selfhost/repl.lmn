@@ -182,7 +182,7 @@ fn declares(text: Str) -> Bool {
     let toks = lexer.lex(text) ?? []
     match toks.map(|t| t.kind) {
         [Keyword("fn" | "struct" | "enum" | "interface" | "use" | "pub"), ..] | [Symbol("@"), ..] => true,
-        [Ident("type" | "bits" | "unit"), Ident(_), ..] => true,
+        [Ident("type" | "bits" | "device" | "chip" | "unit"), Ident(_), ..] => true,
         [Ident("foreign" | "test" | "bench" | "fuzz"), StrLit(_), ..] => true,
         _ => false,
     }

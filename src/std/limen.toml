@@ -51,6 +51,7 @@ metrics = { path = ".", caps = ["clock"] }
 trace = { path = ".", caps = ["net", "clock", "rand", "stdout", "stderr", "fs"] }
 otlp = { path = ".", caps = ["net", "clock", "stdout", "stderr", "fs"] }
 prop = { path = ".", caps = [] }
+mmio = { path = ".", caps = ["mmio", "foreign=mmio"] }
 arena = { path = ".", caps = [] }
 secret = { path = ".", caps = [] }
 supervisor = { path = ".", caps = ["clock"] }
@@ -60,4 +61,4 @@ ui = { path = ".", caps = ["ui", "foreign=limen_ui"] }
 # base: their C calls need no Foreign capability, so a program using them
 # only grants what the module's own functions take (sql: an Fs).
 [trust]
-foreign = ["sql", "mysql", "crypto", "protobuf", "http", "http2", "metrics", "prop", "arena", "ui", "quic", "http3", "supervisor", "kube", "hash", "compress", "bigint"]
+foreign = ["sql", "mysql", "crypto", "protobuf", "http", "http2", "metrics", "prop", "arena", "ui", "quic", "http3", "supervisor", "kube", "hash", "compress", "bigint", "mmio"]

@@ -1,0 +1,1 @@
+device A { pub a: UInt32 at 0 }

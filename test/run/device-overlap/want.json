@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "device-overlap.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0170",
+  "says": "`a` and `b` are both at 0x03"
+}

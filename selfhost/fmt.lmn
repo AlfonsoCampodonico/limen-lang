@@ -1278,10 +1278,32 @@ fn variant_end(v: ast.Variant) -> Int {
     after(base, [num_attr(v.num), num_attr(v.value), dep_attr(v.deprecated)])
 }
 
+// ` at 0x100 step 0x20`, with the numbers as they are written.
+pub fn register_place(text: Str, r: ast.Register) -> Str {
+    " at " + text.slice(r.at_span.lo, r.at_span.hi) + (r.step.map(|s| " step " + text.slice(s.1.lo, s.1.hi)) ?? "")
+}
+
+// The word a struct is declared with.
+pub fn struct_word(s: ast.StructDecl) -> Str {
+    match s.device {
+        Some(d) => if d.chip { "chip" } else { "device" },
+        None => if s.bits.is_some() { "bits" } else { "struct" },
+    }
+}
+
+// Where what follows the type of field `f` of a `bits` type or a device ends.
+fn place_end(s: ast.StructDecl, f: ast.Field) -> Int {
+    match (ast.place_of(s, f), ast.register_of(s, f)) {
+        (Some(r), _) => r.span.hi,
+        (_, Some(r)) => ast.register_end(r),
+        _ => 0,
+    }
+}
+
 fn struct_close(self: F, s: ast.StructDecl) -> Int {
     self.closing_brace(match (s.grows, s.fields.last()) {
         (Some(g), _) => g.hi,
-        (None, Some(f)) => field_end(f).max(ast.place_of(s, f).map(|r| r.span.hi) ?? 0),
+        (None, Some(f)) => field_end(f).max(place_end(s, f)),
         (None, None) => match s.bits {
             Some(b) => b.base.span.hi,
             None => s.span.hi,
@@ -1430,6 +1452,7 @@ fn item(mut self: F, it: ast.Item) {
         IStruct(s) => {
             self.new_line(0)
             let head = match s.bits {
+                _ if s.device.is_some() => struct_word(s) + " " + s.name,
                 Some(b) => "bits " + s.name + ": " + ty(b.base),
                 None => "struct " + s.name + bgens(s.generics, s.bounds),
             }
@@ -1445,12 +1468,13 @@ fn item(mut self: F, it: ast.Item) {
                 // attributes after its type, `@key` first
                 let attrs = self.attr(key_attr(f)) + self.attr(num_attr(f.num)) + self.attr(tag_attr(f)) + self.attr(dep_attr(f.deprecated))
                 let at = ast.place_of(s, f)
-                let field = match at {
-                    Some(r) => f.name + ": " + ty(f.ty) + " " + ast.at_text(r),
-                    None => pub_kw(f.public) + (if s.embeds.contains(f.name) { ty(f.ty) } else { f.name + ": " + ty(f.ty) }),
+                let field = match (at, ast.register_of(s, f)) {
+                    (Some(r), _) => f.name + ": " + ty(f.ty) + " " + ast.at_text(r),
+                    (_, Some(r)) => f.name + ": " + ast.access_text(r.access) + ty(f.ty) + register_place(self.src, r),
+                    _ => pub_kw(f.public) + (if s.embeds.contains(f.name) { ty(f.ty) } else { f.name + ": " + ty(f.ty) }),
                 }
                 self.add(field + attrs + ",")
-                let hi = field_end(f).max(at.map(|r| r.span.hi) ?? 0)
+                let hi = field_end(f).max(place_end(s, f))
                 if !single {
                     self.trailing(hi)
                 }

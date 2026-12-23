@@ -2113,6 +2113,8 @@ enum Place {
     AtField,
     // a field of a `bits` type
     AtBits,
+    // a field of a `device` or a `chip`
+    AtRegister,
     AtEmbed(Str),
     AtVariant,
     AtMethod,
@@ -2173,7 +2175,7 @@ fn apply_attrs(p: Parser, place: Place, attrs: List[Attr]) -> Result[Applied, Pa
         if a.name == "os" || a.name == "arch" {
             // its platforms are `plat_of`'s
             match place {
-                AtField | AtBits | AtEmbed(_) | AtVariant | AtMethod => {
+                AtField | AtBits | AtRegister | AtEmbed(_) | AtVariant | AtMethod => {
                     return Err(error("E0126", a.span, "`@{a.name}` goes on a function, a type, a foreign block, a test or a bench, not on a part of one").note("a field or a variant is there on every platform its type is for"))
                 },
                 AtAlias => {
@@ -2225,6 +2227,9 @@ fn apply_attrs(p: Parser, place: Place, attrs: List[Attr]) -> Result[Applied, Pa
         }
         if (a.name == "tag" || a.name == "field" || a.name == "key") && place == AtBits {
             return Err(error("E0126", a.span, "`@{a.name}` goes on a struct field, not a field of a `bits` type").note("json, yaml, sql and the others write a `bits` type as its integer"))
+        }
+        if (a.name == "tag" || a.name == "field" || a.name == "key") && place == AtRegister {
+            return Err(error("E0126", a.span, "`@{a.name}` goes on a struct field, not a register").note("a device is never written as json, yaml or sql"))
         }
         if a.name == "tag" {
             // its strings are `tags_of`'s
@@ -2320,6 +2325,9 @@ fn attach(p: Parser, attrs: List[Attr], item: ast.Item) -> Result[ast.Item, Pars
             match attrs.find(|a| a.name == "derive") {
                 Some(a) if s.foreign.is_some() => {
                     return Err(error("E0126", a.span, "`@derive` goes on a struct or an enum, not a C struct"))
+                },
+                Some(a) if s.device.is_some() => {
+                    return Err(error("E0126", a.span, "`@derive` goes on a struct or an enum, not on a device or a chip"))
                 },
                 _ => {},
             }
@@ -2434,6 +2442,7 @@ fn parse_item(p: Parser, number: Int) -> Parsed[ast.Item] {
         (Keyword("enum"), _) => parse_enum(p),
         (Keyword("interface"), _) => parse_interface(p),
         (Ident("bits"), Ident(_)) => parse_bits(p),
+        (Ident("device" | "chip"), Ident(_)) => parse_device(p),
         // `type` is a word only here, so it stays usable as a name elsewhere
         (Ident("type"), Ident(_)) => {
             let (name, p) = p.skip().expect_ident()?
@@ -2461,7 +2470,7 @@ fn parse_item(p: Parser, number: Int) -> Parsed[ast.Item] {
             let (u, p) = unit_name(p)?
             Ok((IUnit(ast.UnitDecl { name: name.text, span: name.span, of: Some(ast.UnitOf { count, name: u.text, span: u.span }), public: false }), p))
         },
-        _ => Err(p.unexpected(t, "an item (`fn`, `struct`, `enum`, `interface`, `type`, `bits` or `unit`)")),
+        _ => Err(p.unexpected(t, "an item (`fn`, `struct`, `enum`, `interface`, `type`, `bits`, `device`, `chip` or `unit`)")),
     }
 }
 
@@ -2598,17 +2607,18 @@ fn test_param(p: Parser) -> Parsed[TestParam] {
         return Err(missing_type(name))
     }
     let p = p.skip()
-    let virtual = if p.is_word("virtual") {
-        match p.next_kind() {
-            Ident(n) if ["Clock", "Fs", "Net", "Listen"].contains(n) => [n],
-            _ => {
-                return Err(error("E0003", p.span(), "a test can take a `virtual Clock`, `virtual Fs`, `virtual Net` and `virtual Listen`, and nothing else virtual"))
-            },
-        }
-    } else {
-        []
+    let asked = p.is_word("virtual") && (match p.next_kind() {
+        Ident(_) => true,
+        _ => false,
+    })
+    if p.is_word("virtual") && !asked {
+        return Err(error("E0003", p.span(), "a test can take a `virtual Clock`, `virtual Fs`, `virtual Net`, `virtual Listen` or a virtual device, and nothing else virtual"))
     }
-    let (ty, p) = parse_type(if virtual.is_empty() { p } else { p.skip() })?
+    let (ty, p) = parse_type(if asked { p.skip() } else { p })?
+    let virtual = match ty.desc {
+        TyName(n, _) if asked => [n],
+        _ => [],
+    }
     Ok((TestParam { param: ast.Param { name: name.text, span: name.span, ty, default: None, mutable: false }, virtual }, p))
 }
 
@@ -2714,6 +2724,7 @@ fn parse_struct(p: Parser) -> Parsed[ast.Item] {
         plat: None,
         derive: None,
         bits: None,
+        device: None,
         hides: false,
     }
     Ok((IStruct(d), p))
@@ -2754,6 +2765,7 @@ fn parse_bits(p: Parser) -> Parsed[ast.Item] {
         plat: None,
         derive: None,
         bits: Some(ast.Bits { base, width, at: fields.map(|f| f.1) }),
+        device: None,
         hides: false,
     }
     Ok((IStruct(d), p))
@@ -2807,6 +2819,86 @@ fn bit_range(p: Parser) -> Parsed[ast.BitRange] {
             Ok((ast.BitRange { lo, hi, span: merge(start, p.last_span()) }, p))
         },
         _ => Err(p.expected("the number of a bit after `..=`")),
+    }
+}
+
+// `device Uart { data: UInt32 at 0x00, state: read UartState at 0x04 }`: a
+// block of registers at an address; `chip Rp2350 { uart0: Uart at
+// 0x4007_0000 }`: where a chip has its devices. `device`, `chip`, `read`,
+// `write`, `at` and `step` are words only here.
+fn parse_device(p: Parser) -> Parsed[ast.Item] {
+    let chip = p.is_word("chip")
+    let word = if chip { "chip" } else { "device" }
+    let (name, p) = p.skip().expect_ident()?
+    if p.is_sym("[") {
+        return Err(error("E0003", p.span(), "a `{word}` cannot have type parameters"))
+    }
+    let (fields, p) = comma_list(p.need("\{")?, "\}", |p| register(p, chip))?
+    let d = ast.StructDecl {
+        name: name.text,
+        span: name.span,
+        generics: [],
+        fields: fields.map(|f| f.0),
+        bounds: [],
+        embeds: [],
+        public: false,
+        grows: None,
+        foreign: None,
+        deprecated: None,
+        plat: None,
+        derive: None,
+        bits: None,
+        device: Some(ast.Device { chip, regs: fields.map(|f| f.1) }),
+        hides: false,
+    }
+    Ok((IStruct(d), p))
+}
+
+// A register of a device, or a device of a chip: `state: read UartState at
+// 0x04`, `channels: Array[Channel, 16] at 0x000 step 0x40`.
+fn register(p: Parser, chip: Bool) -> Parsed[(ast.Field, ast.Register)] {
+    let word = if chip { "chip" } else { "device" }
+    if p.is_sym("..") {
+        return Err(error("E0003", p.span(), "a `{word}` cannot end with `..`: it need not name everything the hardware has"))
+    }
+    let (attrs, p) = parse_attrs(p)?
+    if p.is_kw("pub") {
+        return Err(error("E0003", p.span(), "a field of a `{word}` has no `pub`: every module that sees the type sees its fields"))
+    }
+    let (f, p) = p.expect_ident()?
+    let p = p.need(":")?
+    // a type can have the name `read`: the word is one before another type
+    let modifier: ast.Access = match (p.kind(), p.next_kind()) {
+        (Ident("read"), Ident(n)) if n != "at" => ReadOnly,
+        (Ident("write"), Ident(n)) if n != "at" => WriteOnly,
+        _ => ReadWrite,
+    }
+    if chip && modifier != ReadWrite {
+        return Err(error("E0003", p.span(), "a field of a `chip` is a device, which says itself what can be read and written"))
+    }
+    let (ty, p) = parse_type(if modifier == ReadWrite { p } else { p.skip() })?
+    if !p.is_word("at") {
+        let example = if chip { "0x4000_0000" } else { "0x04" }
+        let what = if chip { "at which address it is" } else { "how far from the start of the device it is" }
+        return Err(error("E0003", f.span, "`{f.text}` must say {what}, as in `at {example}`"))
+    }
+    let ((at, at_span), p) = offset(p.skip(), "at")?
+    let (step, p) = if p.is_word("step") {
+        let (s, p) = offset(p.skip(), "step")?
+        (Some(s), p)
+    } else {
+        (None, p)
+    }
+    let (attrs, p) = parse_attrs(p, Some(attrs))?
+    let a = apply_attrs(p, AtRegister, attrs)?
+    let field = ast.Field { name: f.text, span: f.span, ty, key: None, num: None, kind: None, tags: None, deprecated: a.deprecated, public: true }
+    Ok(((field, ast.Register { access: modifier, at, at_span, step }), p))
+}
+
+fn offset(p: Parser, word: Str) -> Parsed[(Int, ast.Span)] {
+    match p.kind() {
+        IntLit(n) => Ok(((n, p.span()), p.skip())),
+        _ => Err(p.expected("a number of bytes after `{word}`")),
     }
 }
 
@@ -3066,7 +3158,7 @@ fn foreign_struct(p: Parser, lib: Str, public: Bool) -> Parsed[ast.Item] {
         return Err(error("E0003", p.span(), "a foreign struct cannot have type parameters"))
     }
     let (fields, p) = comma_list(p.need("\{")?, "\}", foreign_field)?
-    let d = ast.StructDecl { name: name.text, span: name.span, generics: [], fields, bounds: [], embeds: [], public, grows: None, foreign: Some(ast.ForeignStruct { lib, types: fields.map(|f| f.ty), block: [] }), deprecated: None, plat: None, derive: None, bits: None, hides: false }
+    let d = ast.StructDecl { name: name.text, span: name.span, generics: [], fields, bounds: [], embeds: [], public, grows: None, foreign: Some(ast.ForeignStruct { lib, types: fields.map(|f| f.ty), block: [] }), deprecated: None, plat: None, derive: None, bits: None, device: None, hides: false }
     Ok((IStruct(d), p))
 }
 
@@ -3190,7 +3282,7 @@ fn is_test(item: ast.Item) -> Bool {
 // What can follow `pub`.
 fn starts_public_item(p: Parser) -> Bool {
     match p.kind() {
-        Keyword("fn" | "struct" | "enum" | "interface") | Ident("type" | "bits" | "unit") => true,
+        Keyword("fn" | "struct" | "enum" | "interface") | Ident("type" | "bits" | "device" | "chip" | "unit") => true,
         _ => false,
     }
 }

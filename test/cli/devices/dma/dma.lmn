@@ -1,0 +1,64 @@
+use mmio
+
+bits Control: UInt32 {
+    size: UInt16 at 0..=11,
+    src_width: UInt8 at 18..=20,
+    dst_width: UInt8 at 21..=23,
+    src_steps: Bool at 26,
+    dst_steps: Bool at 27,
+    interrupt: Bool at 31,
+}
+
+bits Config: UInt32 {
+    enable: Bool at 0,
+    active: Bool at 17,
+}
+
+device Channel {
+    from: Addr at 0x00,
+    to: Addr at 0x04,
+    next: UInt32 at 0x08,
+    control: Control at 0x0c,
+    config: Config at 0x10,
+}
+
+// An Arm PL081.
+device Dma {
+    raw_errors: read UInt32 at 0x18,
+    enabled: read UInt32 at 0x1c,
+    config: UInt32 at 0x30,
+    channels: Array[Channel, 2] at 0x100 step 0x20,
+}
+
+chip Mps2 {
+    dma0: Dma at 0x5011_0000,
+}
+
+// The bytes of `from`, copied by the hardware into those of `to`.
+fn copy(d: Dma, from: Bytes, to: Bytes, foreign: Foreign) -> Bytes {
+    let ch = d.channels[0]
+    mmio.fill(to, |dst, room| {
+        mmio.drain(from, |src, len| {
+            d.config.write(1)
+            defer ch.config.write(Config.from_bits(0))
+            ch.from.write(src, foreign)
+            ch.to.write(dst, foreign)
+            ch.next.write(0)
+            ch.control.write(Control { size: len.min(room).to_uint16(), src_width: 0, dst_width: 0, src_steps: true, dst_steps: true, interrupt: true })
+            ch.config.write({ Config.from_bits(0) with enable: true })
+            while ch.config.read().enable {}
+        })
+    })
+}
+
+fn main(root: Root) {
+    let zeros = bytes_of(0, 24)
+    let got = copy(root.chip.dma0, "written by the hardware".to_bytes(), zeros, root.foreign)
+    root.stdout.print("[{got.slice(0, 23).to_str()}] errors {root.chip.dma0.raw_errors.read()}")
+    root.stdout.print("what it was given: {zeros.slice(0, 3).to_list()}")
+    let mut b = got
+    for _ in 0..<1000 {
+        b = copy(root.chip.dma0, "again".to_bytes(), b, root.foreign)
+    }
+    root.stdout.print("[{b.slice(0, 23).to_str()}] [{got.slice(0, 23).to_str()}]")
+}

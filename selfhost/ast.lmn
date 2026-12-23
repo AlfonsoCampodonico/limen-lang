@@ -495,6 +495,10 @@ pub struct StructDecl {
     pub derive: Option[(List[(Str, Span)], Span)],
     // `bits Ctrl: UInt32 { on: Bool at 0 }`: an integer whose bits have names
     pub bits: Option[Bits],
+    // `device Uart { data: UInt32 at 0x00 }`: a block of registers at an
+    // address; or `chip Rp2350 { uart0: Uart at 0x4007_0000 }`: the devices
+    // of a chip, a device at address 0
+    pub device: Option[Device],
     // std's `secret.Secret`, which shows as `***` wherever a value prints
     // (rename.lmn sets it: no other struct can have it)
     pub hides: Bool,
@@ -515,6 +519,55 @@ pub struct BitRange {
     pub lo: Int,
     pub hi: Int,
     pub span: Span,
+}
+
+// What a `device` or a `chip` adds to a struct: where each field is, in the
+// order of the fields.
+pub struct Device {
+    pub chip: Bool,
+    pub regs: List[Register],
+}
+
+// What a program may do with a register.
+pub enum Access {
+    ReadWrite,
+    ReadOnly,
+    WriteOnly,
+}
+
+// `read UInt32 at 0x18`, `Channel at 0x100 step 0x40`: a field's distance
+// from the start of its device, and for an array the distance from one
+// element to the next. `at_span` and `step_span` are the two numbers'.
+pub struct Register {
+    pub access: Access,
+    pub at: Int,
+    pub at_span: Span,
+    pub step: Option[(Int, Span)],
+}
+
+// Where field `f` of `s`, one of the declaration's own, is in a device.
+pub fn register_of(s: StructDecl, f: Field) -> Option[Register] {
+    match s.device {
+        Some(d) => s.fields.zip(d.regs).find(|p| p.0.span == f.span).map(|p| p.1),
+        None => None,
+    }
+}
+
+// `read `, `write ` or nothing, as written before a register's type.
+pub fn access_text(a: Access) -> Str {
+    match a {
+        ReadWrite => "",
+        ReadOnly => "read ",
+        WriteOnly => "write ",
+    }
+}
+
+// Where the text of field `f` of `s` ends, without its attributes.
+pub fn register_end(r: Register) -> Int {
+    match r.step {
+        Some((_, sp)) => sp.hi,
+        None => r.at_span.hi,
+    }
 }
 
 // How many bits `r` is.
@@ -1078,9 +1131,15 @@ pub fn is_beside(d: FnDecl) -> Bool {
     d.test.is_none() && d.foreign.is_none() && d.body.span == d.span
 }
 
+// The capabilities a test can take as `virtual`; anything else it takes so
+// is a device.
+pub fn virtual_caps() -> List[Str] {
+    ["Clock", "Fs", "Net", "Listen"]
+}
+
 // Does this test run on virtual time? A `virtual Fs` alone does not ask for it.
 pub fn on_virtual_time(d: FnDecl) -> Bool {
-    d.virtual.any(|t| t != "Fs")
+    ["Clock", "Net", "Listen"].any(|t| d.virtual.contains(t))
 }
 
 // The word a test is written with.

@@ -865,7 +865,8 @@ fn c_callers(items: List[ast.Item], packages: List[(Str, Str)]) -> List[Str] {
             _ => {},
         }
     }
-    groups.sort().map(|g| {
+    // one that calls only the runtime's own functions calls no library
+    groups.filter(|g| !g.1.0.is_empty() || !g.1.1).sort().map(|g| {
         let (m, (libs, trusted)) = g
         let who = if m == "" {
             "the program itself (needs --grant foreign)"
@@ -1334,7 +1335,14 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, or
                 return Err(1)
             }
         },
-        None => {},
+        None => {
+            let wrong = if m.tests { [] } else { board.chipless(f.loaded.items, c) }
+            if !wrong.is_empty() {
+                let g = { f with errors: wrong, all: wrong + f.warnings }
+                if m.json { out.print(diag.list_to_json(wrong, f.files)) } else { report(err, g) }
+                return Err(1)
+            }
+        },
     }
     // what a build that failed says, and its exit status
     let failed = |msg: Str| {

@@ -362,6 +362,8 @@ pub fn ty(mut st: State, cx: Context, seen: List[Str], t: ast.TyExpr) -> ast.TyE
             }
             { t with desc: TyName("#unit", out) }
         },
+        // the capability a register holds, which only its module names
+        TyName("Mmio", []) if in_mmio(cx) => named(t, [], "#mmio"),
         TyName(n, args) => {
             let args = tys(mut st, cx, seen, args)
             match split_qualified(n) {
@@ -403,6 +405,84 @@ pub fn ty(mut st: State, cx: Context, seen: List[Str], t: ast.TyExpr) -> ast.TyE
         },
         TyMut(x) => { t with desc: TyMut(ty(mut st, cx, seen, x)) },
         TyUnit | TyInt(_) => t,
+    }
+}
+
+// Inside the standard library's mmio module, whose functions on registers
+// are the only code that names them and what they are made with.
+fn in_mmio(cx: Context) -> Bool {
+    is_std(cx.module) && std_name(cx.module) == "mmio"
+}
+
+fn mmio_word(callee: ast.Expr) -> Option[Str] {
+    match callee.desc {
+        EVar("mmio_at" | "mmio_width" | "mmio_word" | "mmio_value") => match callee.desc {
+            EVar(n) => Some("#" + n),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+// The name a module that declares a device gives the standard library's
+// mmio module, whose types its registers have: one no program can write.
+pub fn mmio_use() -> Str {
+    "mmio$"
+}
+
+// Whether `t`, as module `m` writes it, is a device or an array of them.
+fn is_device(cx: Context, m: Module, t: ast.TyExpr, depth: Int = 0) -> Bool {
+    match t.desc {
+        TyName("Array", [x, _]) => is_device(cx, m, x, depth),
+        TyName(n, []) => {
+            let (home, item) = match split_qualified(n) {
+                Some((a, b)) => match cx.mods.get(a) {
+                    Some(d) if m.name == cx.module.name => (d, d.members.get(b)),
+                    _ => (m, None),
+                },
+                None => (m, m.members.get(n)),
+            }
+            match item {
+                Some(IStruct(s)) => s.device.is_some(),
+                // an alias of itself is E0106's to report
+                Some(IType(a)) if a.refine.is_none() && depth < 8 => is_device(cx, home, a.body, depth + 1),
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+// The type of a field of a device written `t`: a device in it is itself,
+// and anything else is a register that holds a `t`, one of the mmio
+// module's types.
+fn register_ty(mut st: State, cx: Context, t: ast.TyExpr, access: ast.Access) -> ast.TyExpr {
+    if is_device(cx, cx.module, t) {
+        return ty(mut st, cx, [], t)
+    }
+    match t.desc {
+        TyName("Array", [x, n]) => {
+            let x = register_ty(mut st, cx, x, access)
+            return named(t, [x, n], "Array")
+        },
+        _ => {},
+    }
+    let m = match cx.mods.get(mmio_use()) {
+        Some(m) => qual(m, ""),
+        None => "",
+    }
+    let kind = match access {
+        ReadWrite => "Reg",
+        ReadOnly => "ReadReg",
+        WriteOnly => "WriteReg",
+    }
+    let held = match t.desc {
+        TyName("Addr", []) if !cx.own.contains("Addr") => named(t, [], m + "Addr"),
+        _ => ty(mut st, cx, [], t),
+    }
+    match held.desc {
+        TyName(n, []) if n == m + "Addr" && access != ReadOnly => named(t, [], m + "AddrReg"),
+        _ => named(t, [held], m + kind),
     }
 }
 
@@ -752,6 +832,11 @@ pub fn expr(mut st: State, cx: Context, locals: List[Str], e: ast.Expr) -> ast.E
                 lets.push(ast.Stmt { desc: SLet(false, n, inner.span, None, v), span: inner.span })
             }
             expr(mut st, cx, locals, set(e, EBlock(ast.Block { stmts: lets, tail: Some(inner), span: e.span })))
+        },
+        // what the mmio module makes its functions of (lower.mmio_primitive)
+        ECall(callee, args) if in_mmio(cx) && mmio_word(callee).is_some() => {
+            let args = exprs(mut st, cx, locals, args)
+            set(e, ECall({ callee with desc: EVar(mmio_word(callee) ?? "") }, args))
         },
         ECall(callee, args) => match embed_name(cx, locals, callee) {
             Some(name) => embed(mut st, cx, e, name, args),
@@ -1935,7 +2020,10 @@ pub fn item(mut st: State, cx: Context, i: ast.Item) -> ast.Item {
             let bs = bounds(mut st, cx, s.bounds)
             let mut fields: List[ast.Field] = []
             for f in s.fields {
-                let t = ty(mut st, cx, [], f.ty)
+                let t = match ast.register_of(s, f) {
+                    Some(r) => register_ty(mut st, cx, f.ty, r.access),
+                    None => ty(mut st, cx, [], f.ty),
+                }
                 fields.push({ f with ty: t })
             }
             let hides = s.name == "Secret" && is_std(cx.module) && std_name(cx.module) == "secret"
