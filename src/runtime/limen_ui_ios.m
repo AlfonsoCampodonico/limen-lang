@@ -29,6 +29,7 @@ extern const WUiHooks *w_ui_hooks;
 #include "limen_ui_clip.h"
 #include "limen_ui_font.h"
 #include "limen_ui_draw.h"
+#include "limen_ui_ink.h"
 typedef void (*UiEvent)(int64_t id, int64_t seq, int64_t value, const char *text);
 
 static pthread_mutex_t ui_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -53,7 +54,7 @@ static NSString *ui_string(const char *p, size_t len) {
 @property BOOL grow, off;
 @property BOOL fresh, telling;         // an editor's: it waits for another text, or to say what changed
 @property int texts;                   // how many it has had
-@property int64_t seq;
+@property int64_t seq, typed;   // the last change, and an editor's last one of its text
 @property UIView *outer, *inner;
 @property NSLayoutConstraint *whole;   // a Scroll's height, that of what it holds; a picture's, from its width
 @property NSInteger value;             // a Choice's
@@ -98,9 +99,19 @@ static LimenWin *ui_win_of(UIView *v) {
 
 // ---------- drawings ----------
 
+// The program's own colour for an ink (limen_ui_ink.h), or `els`.
+static UIColor *ui_ink(int which, UIColor *els) {
+  static UIColor *had[14];
+  if (!ui_has_ink(which)) return els;
+  if (!had[-which]) had[-which] = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *t) {
+    uint32_t c = uk_own[-which][t.userInterfaceStyle == UIUserInterfaceStyleDark];
+    return [UIColor colorWithRed:(c >> 16 & 255) / 255.0 green:(c >> 8 & 255) / 255.0 blue:(c & 255) / 255.0 alpha:1];
+  }];
+  return had[-which];
+}
 static UIColor *sketch_color(const UiMark *m) {
-  UIColor *c;
-  switch (m->color) {
+  UIColor *c = m->color < 0 ? ui_ink(m->color, nil) : nil;
+  if (!c) switch (m->color) {
     case UI_PLAIN: c = UIColor.labelColor; break;
     case UI_FAINT: c = UIColor.secondaryLabelColor; break;
     case UI_ACCENT: c = UIColor.tintColor; break;
@@ -380,6 +391,7 @@ static void sketch_marks(const UiSketch *k) {
   if (self.kind != 'e') return;
   if (!t.markedTextRange) [(LimenEditor *)t step:YES];
   [self wrote];
+  if (!ui_applying) self.typed = self.seq;
 }
 - (void)textViewDidChangeSelection:(UITextView *)t { [self wrote]; }
 - (void)wrote {
@@ -441,6 +453,49 @@ static void ui_write(LimenUi *u, NSArray<NSString *> *f, BOOL late) {
   NSRange at = NSMakeRange(MIN(a, b), MAX(a, b) - MIN(a, b));
   if (!NSEqualRanges(t.selectedRange, at)) t.selectedRange = at;
   if (changed) [t scrollRangeToVisible:at];
+}
+// The colours of an editor's text, "FROM TO COLOUR MUCH " for each part, in
+// bytes. Only what is in another than it should be is touched. They are no
+// change of the text, so there is nothing to undo.
+static void ui_tint(LimenUi *u, const char *s, BOOL late) {
+  UITextView *t = (UITextView *)u.inner;
+  if (late || t.markedTextRange) return;   // the next text brings its own
+  NSTextStorage *all = t.textStorage;
+  NSString *text = all.string;
+  NSUInteger i = 0, n = text.length;
+  long long at = 0;
+  UIColor *plain = ui_ink(UI_PLAIN, UIColor.labelColor);
+  [all beginEditing];
+  while (i < n) {
+    long long part[2] = { LLONG_MAX, LLONG_MAX };
+    UiMark m = { 0 };
+    char *end = (char *)s;
+    part[0] = strtoll(s, &end, 10);
+    if (end == s) part[0] = LLONG_MAX;
+    else {
+      part[1] = strtoll(end, &end, 10);
+      m.color = (int)strtol(end, &end, 10);
+      m.much = strtod(end, &end);
+      s = end;
+    }
+    for (int k = 0; k < 2; k++) {
+      NSUInteger from = i;
+      while (i < n && at < part[k]) {
+        unichar c = [text characterAtIndex:i];
+        BOOL pair = CFStringIsSurrogateHighCharacter(c) && i + 1 < n;
+        at += c < 0x80 ? 1 : c < 0x800 ? 2 : pair ? 4 : 3;
+        i += pair ? 2 : 1;
+      }
+      if (i == from) continue;
+      UIColor *want = k ? sketch_color(&m) : plain;
+      NSRange in = NSMakeRange(from, i - from), had;
+      for (NSUInteger j = from; j < i; j = NSMaxRange(had)) {
+        UIColor *is = [all attribute:NSForegroundColorAttributeName atIndex:j longestEffectiveRange:&had inRange:in];
+        if (![is isEqual:want]) [all addAttribute:NSForegroundColorAttributeName value:want range:had];
+      }
+    }
+  }
+  [all endEditing];
 }
 static void ui_new(int ident, char kind) {
   LimenUi *u = [[LimenUi alloc] init];
@@ -1155,7 +1210,7 @@ static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
       else ui_picture(u, raw, len);
       break;
     case 'H':
-      if (u.kind == 'e') { u.fresh = YES; u.texts++; break; }
+      if (u.kind == 'e') { u.fresh = YES; u.typed = 0; u.texts++; break; }
       if (u.kind == 'a') {
         UIButtonConfiguration *c = ((UIButton *)u.inner).configuration;
         c.image = ui_icon(f[2]);
@@ -1163,6 +1218,7 @@ static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
       } else ((UITextField *)u.inner).placeholder = f[2];
       break;
     case 'R': ui_rows(u, (NSUInteger)f[2].integerValue, (NSUInteger)f[3].integerValue, [f subarrayWithRange:NSMakeRange(4, f.count - 4)]); break;
+    case 'J': ui_tint(u, f[3].UTF8String, f[2].longLongValue < u.typed); break;
     case 'K': if (u.kind == 'e') ui_write(u, [f subarrayWithRange:NSMakeRange(3, f.count - 3)], f[2].longLongValue < u.seq); break;
     case 'Y': ui_board_heard(&((LimenCanvas *)u.inner)->board, f[2].longLongValue); break;
     case 'E': u.off = !f[2].boolValue; ui_usable(u); break;

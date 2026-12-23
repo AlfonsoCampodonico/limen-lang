@@ -39,6 +39,9 @@
                              the user has changed since `change` stays. For an
                              editor (e) its text and what is selected; what it
                              says has how many texts it has had as its value
+     J id seq (from to colour much)...
+                             an editor's colours, in one text; late when the
+                             user has typed since seq
      Y id nth                a canvas's events have been taken in up to that one
      U id (kind text keys state)...
                              show a canvas's menu, where it was asked for
@@ -81,6 +84,7 @@ extern const WUiHooks *w_ui_hooks;
 #include "limen_ui_files.h"
 #include "limen_ui_clip.h"
 #include "limen_ui_draw.h"
+#include "limen_ui_ink.h"
 #include "limen_ui_reader.h"
 #include "limen_ui_style.h"
 typedef void (*UiEvent)(int64_t id, int64_t seq, int64_t value, const char *text);
@@ -91,7 +95,7 @@ static UiEvent ui_event;
 /* a widget: what stands in the window, and the part that holds the text or
    the rows, inside a scrolled window for some kinds; def is for the button
    Enter presses */
-typedef struct { int id; char kind; gboolean grow, end, def, fresh; int texts; double at, tall; guint later; int64_t seq; GtkWidget *outer, *inner; } Ui;
+typedef struct { int id; char kind; gboolean grow, end, def, fresh; int texts; double at, tall; guint later; int64_t seq, typed; GtkWidget *outer, *inner; } Ui;
 
 static pthread_mutex_t ui_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t ui_cv = PTHREAD_COND_INITIALIZER;
@@ -324,7 +328,12 @@ static GdkRGBA sketch_color(GtkWidget *w, const UiMark *m) {
   GdkRGBA it;
   guint32 rgb = m->color >= 0 ? (guint32)m->color : m->color <= UI_RED && m->color >= UI_TEAL ? own[UI_RED - m->color] : own[4];
   it = (GdkRGBA){ (float)(rgb >> 16 & 255) / 255, (float)(rgb >> 8 & 255) / 255, (float)(rgb & 255) / 255, 1 };
-  if (m->color == UI_PLAIN || m->color == UI_FAINT) {
+  if (ui_has_ink(m->color)) {
+    gboolean dark = FALSE;
+    g_object_get(gtk_widget_get_settings(w), "gtk-application-prefer-dark-theme", &dark, NULL);
+    rgb = uk_own[-m->color][dark ? 1 : 0];
+    it = (GdkRGBA){ (float)(rgb >> 16 & 255) / 255, (float)(rgb >> 8 & 255) / 255, (float)(rgb & 255) / 255, 1 };
+  } else if (m->color == UI_PLAIN || m->color == UI_FAINT) {
     gtk_style_context_get_color(c, &it);
     if (m->color == UI_FAINT) it.alpha *= 0.55f;
   } else if (m->color == UI_ACCENT && !gtk_style_context_lookup_color(c, "accent_bg_color", &it)) gtk_style_context_lookup_color(c, "theme_selected_bg_color", &it);
@@ -770,7 +779,11 @@ static void write_changed(Ui *u) {
   u->seq++;
   if (!u->later) u->later = g_idle_add_full(G_PRIORITY_HIGH, write_tell, u, NULL);
 }
-static void on_wrote(GtkTextBuffer *b, gpointer u) { (void)b; write_changed(u); }
+static void on_wrote(GtkTextBuffer *b, gpointer u) {
+  (void)b;
+  write_changed(u);
+  if (!ui_applying) ((Ui *)u)->typed = ((Ui *)u)->seq;
+}
 static void on_mark(GtkTextBuffer *b, GtkTextIter *at, GtkTextMark *m, gpointer u) {
   (void)at;
   if (m == gtk_text_buffer_get_insert(b) || m == gtk_text_buffer_get_selection_bound(b)) write_changed(u);
@@ -814,6 +827,41 @@ static void write_place(Ui *u, char **f, gboolean late) {
   gtk_text_buffer_get_iter_at_offset(b, &to, (int)g_utf8_pointer_to_offset(new, new + CLAMP(atoll(f[5]), 0, (gint64)n)));
   gtk_text_buffer_select_range(b, &to, &from);
   if (changed) gtk_text_view_scroll_to_mark(t, gtk_text_buffer_get_insert(b), 0.02, FALSE, 0, 0);
+}
+
+/* The colours of the text, "FROM TO COLOUR MUCH " for each part, in bytes. */
+static void write_tint(Ui *u, const char *s, gboolean late) {
+  if (late) return;   /* the next text brings its own */
+  GtkTextBuffer *b = gtk_text_view_get_buffer(GTK_TEXT_VIEW(u->inner));
+  GtkTextIter from, to;
+  gtk_text_buffer_get_bounds(b, &from, &to);
+  gtk_text_buffer_remove_all_tags(b, &from, &to);
+  char *text = gtk_text_buffer_get_text(b, &from, &to, TRUE), *end;
+  gint64 n = (gint64)strlen(text), was = 0;
+  int at = 0;
+  for (;;) {
+    gint64 x = strtoll(s, &end, 10);
+    if (end == s) break;
+    gint64 y = strtoll(end, &end, 10);
+    UiMark m = { 0 };
+    m.color = (int)strtol(end, &end, 10);
+    m.much = g_ascii_strtod(end, &end);
+    s = end;
+    if (x < was || y < x || y > n) continue;
+    at += (int)g_utf8_pointer_to_offset(text + was, text + x);
+    gtk_text_buffer_get_iter_at_offset(b, &from, at);
+    at += (int)g_utf8_pointer_to_offset(text + x, text + y);
+    gtk_text_buffer_get_iter_at_offset(b, &to, at);
+    was = y;
+    GdkRGBA c = sketch_color(u->inner, &m);
+    char *name = g_strdup_printf("%d %g", m.color, m.much);
+    GtkTextTag *tag = gtk_text_tag_table_lookup(gtk_text_buffer_get_tag_table(b), name);
+    if (!tag) tag = gtk_text_buffer_create_tag(b, name, NULL);
+    g_object_set(tag, "foreground-rgba", &c, NULL);
+    gtk_text_buffer_apply_tag(b, tag, &from, &to);
+    g_free(name);
+  }
+  g_free(text);
 }
 
 static void ui_new(int id, char kind) {
@@ -1483,7 +1531,7 @@ static void ui_do(char **f, int n, const char *raw, size_t len) {
       if (u->kind == 'd') ui_draw(u, raw, len); else ui_picture(u, raw, len); break;
     case 'H':
       if (u->kind == 'a') { ui_pictured(GTK_BUTTON(u->inner), f[2]); break; }
-      if (u->kind == 'e') { u->fresh = TRUE; u->texts++; break; }
+      if (u->kind == 'e') { u->fresh = TRUE; u->typed = 0; u->texts++; break; }
       gtk_entry_set_placeholder_text(GTK_ENTRY(u->inner), f[2]); break;
     case 'R': {
       /* GTK keeps the row at the top where it is, which would hide a new
@@ -1493,6 +1541,7 @@ static void ui_do(char **f, int n, const char *raw, size_t len) {
       if (top) gtk_widget_activate_action(u->inner, "list.scroll-to-item", "u", 0);
       break;
     }
+    case 'J': write_tint(u, f[3], atoll(f[2]) < u->typed); break;
     case 'K':
       if (u->kind == 'e') { write_place(u, f + 3, atoll(f[2]) < u->seq); break; }
       canvas_place((LimenCanvas *)u->inner, f + 3, n - 3, atoll(f[2]) < u->seq); break;

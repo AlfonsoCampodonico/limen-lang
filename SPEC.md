@@ -4931,7 +4931,7 @@ ui.Grow(ui.Editor(ui.draft(n.file, n.text, n.from, n.to), "The note", |s, from, 
 
 A window with an editor in it, however its columns and rows stand, has the view to its edges, as one with a canvas alone does, and opens as large.
 
-It writes what is typed, with no curly quotes or corrections, and has the platform's spelling marks on macOS. Cut, copy, paste, undo, redo and select all are its own, as in a `Field`. `Draft` may gain fields.
+It writes what is typed, with no curly quotes or corrections, and has the platform's spelling marks on macOS. Cut, copy, paste, undo, redo and select all are its own, as in a `Field`. A `Draft`'s `inks` are the parts of its text in another colour than the rest, each `(from, to, ink)` in bytes, one after the other: `{ ui.draft(key, text, from, to) with inks: found }`. `Draft` may gain fields.
 
 **Files.** Under `--grant ui=files` a program can ask its user for a file, and gets that file and nothing else of the disk, whatever `Fs` it was granted: picking the file is what grants it.
 
@@ -4956,6 +4956,8 @@ fn add_from(desk: Ui, inbox: Chan[Msg]) -> Result[(), IoError] {
     Ok(())
 }
 ```
+
+**Colours.** `ui.palette(ui, own) -> Result[(), IoError]`, called before `run`, gives inks colours of the program's own: each of `own` is an ink, its `Rgb` in light windows and its `Rgb` in dark ones, as in `(ui.Accent, ui.Rgb(0, 159, 255), ui.Rgb(0, 159, 255))`. They are used wherever the ink is; on macOS and iOS also `Plain` for an editor's text, and on macOS `Paper` for the ground of the window and of an `Editor` and `Accent` for the caret and the place the sidebar is at. An ink that is left out stays the platform's. It needs `--grant ui=window`, and an ink that is an `Rgb` itself, or a colour that is none, is `Err(Failed)`.
 
 **Fonts.** `ui.code_font(ui, files) -> Result[(), IoError]`, called before `run`, has the program's own font stand where the platform's fixed-width one would: in `Coded`, `Editor` and `Text`. Each of `files` is the bytes of a TrueType or OpenType font, as `embed_bytes` gives them; which face it is, bold, italic, both or neither, is read from the font, and a face that no file has stays the platform's, as does a letter the font lacks. It needs `--grant ui=window` (`Err(Denied)` without it), gives `Err(Failed)` for bytes that are no font, and installs nothing: the font is the program's alone. On Linux code stays in the desktop's font.
 

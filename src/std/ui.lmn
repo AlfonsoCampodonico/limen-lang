@@ -39,6 +39,7 @@ foreign "limen_ui" {
     fn limen_ui_apply(ops: Str, len: Int)
     fn limen_ui_close()
     fn limen_ui_font(from: Bytes, n: Int) -> Int
+    fn limen_ui_ink(which: Int, light: Int, dark: Int)
     blocking fn limen_ui_pick(kind: Str, title: Str, name: Str, kinds: Str) -> Int
     fn limen_ui_file_kind(id: Int) -> Str
     fn limen_ui_file_text(id: Int) -> Str
@@ -134,11 +135,14 @@ pub struct Draft {
     pub text: Str,
     pub from: Int,
     pub to: Int,
+    // the parts of the text in another colour than the rest: from which byte,
+    // to which, and the colour, each after the one before
+    pub inks: List[(Int, Int, Ink)],
     ..
 }
 
 pub fn draft(key: Str, text: Str, from: Int, to: Int) -> Draft {
-    Draft { key: key, text: text, from: from, to: to }
+    Draft { key: key, text: text, from: from, to: to, inks: [] }
 }
 
 // A drawing: how wide and tall it is, and what is in it, the later over the
@@ -531,10 +535,13 @@ struct Face {
     grow: Bool,
     off: Bool,
     edit: Option[Edit],
+    // an editor's text as the program last had it, and its colours
+    wrote: Str,
+    inks: Str,
 }
 
 fn plain(kind: Str) -> Face {
-    Face { kind: kind, text: "", hint: "", value: 0, items: [], data: bytes([]), grow: false, off: false, edit: None }
+    Face { kind: kind, text: "", hint: "", value: 0, items: [], data: bytes([]), grow: false, off: false, edit: None, wrote: "", inks: "" }
 }
 
 fn kind[M](n: Node[M]) -> Str {
@@ -588,8 +595,18 @@ fn face[M](n: Node[M]) -> Face {
         Clickable(d, s, _) => { own with text: s, data: traced(d), value: 1 },
         // it has no size of its own: it takes the room there is
         Canvas(b, s, _, _) => { own with text: s, data: traced(sketch(0.0, 0.0, b.shapes)), edit: b.edit, grow: true },
-        Editor(d, s, _) => { own with text: s, hint: d.key, edit: Some(edit(0.0, 0.0, 0.0, 0.0, d.text, d.from, d.to)) },
+        Editor(d, s, _) => { own with text: s, hint: d.key, edit: Some(edit(0.0, 0.0, 0.0, 0.0, d.text, d.from, d.to)), wrote: d.text, inks: tinted(d.inks) },
     }
+}
+
+// An editor's colours as the backends know them.
+fn tinted(inks: List[(Int, Int, Ink)]) -> Str {
+    let mut out = ""
+    for (from, to, ink) in inks {
+        let (c, much) = coloured(ink)
+        out = out + "{from} {to} {c} {near(much)} "
+    }
+    out
 }
 
 // A drawing as the backends know it (limen_ui_draw.h).
@@ -809,6 +826,10 @@ fn dress(mut o: Out, id: Int, a: Face, b: Face) {
     }
     if a.edit != b.edit {
         op(mut o, ["K", "{id}", "{seq}"] + (b.edit.map(|e| placed(e)) ?? []))
+    }
+    // what is typed has none yet, so each text gets them all again
+    if a.inks != b.inks || b.inks != "" && a.wrote != b.wrote {
+        op(mut o, ["J", "{id}", "{seq}", b.inks])
     }
     if a.off != b.off {
         op(mut o, ["E", "{id}", if b.off { "0" } else { "1" }])
@@ -1390,6 +1411,27 @@ pub fn code_font(ui: Ui, files: List[Bytes]) -> Result[(), IoError] {
         if limen_ui_font(f, f.len()) < 1 {
             return Err(Failed("ui: this is not a font"))
         }
+    }
+    Ok(())
+}
+
+// ---------- colours ----------
+
+// Give colours of the program's own to inks that are the platform's: each with
+// one for light windows and one for dark, both `Rgb`. They are used wherever
+// the ink is, and on Apple's systems `Paper` is the ground of the window and
+// of an `Editor` too, `Plain` its text, and `Accent` marks the place the
+// sidebar is at. Call it before `run`; it needs the window's grant.
+pub fn palette(ui: Ui, own: List[(Ink, Ink, Ink)]) -> Result[(), IoError] {
+    if !ui.allows("window") {
+        return Err(Denied("ui: windows are not granted (--grant ui=window)"))
+    }
+    for (ink, light, dark) in own {
+        let (which, a, b) = (coloured(ink).0, coloured(light).0, coloured(dark).0)
+        if which >= 0 || a < 0 || b < 0 {
+            return Err(Failed("ui: a palette gives a named ink two `Rgb`s"))
+        }
+        limen_ui_ink(which, a, b)
     }
     Ok(())
 }
