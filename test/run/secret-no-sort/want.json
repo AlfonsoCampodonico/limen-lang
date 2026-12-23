@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "secret-no-sort.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0201",
+  "says": "has no order"
+}

@@ -3606,7 +3606,7 @@ pub struct Endpoint {
     clock: Clock,
     rand: Rand,
     // makes the tokens of stateless resets
-    secret: Bytes,
+    secret: secret.Secret[Bytes],
     // connections at once, and streams of each at once
     pub max_conns: Int,
     pub max_streams: Int,
@@ -3625,7 +3625,7 @@ pub fn listen(listen: Listen, clock: Clock, rand: Rand, addr: Str, cert: Str, ke
         l.close()
         return Err(Failed(r.slice(1, r.len()).to_str()))
     }
-    Ok(Endpoint { socket: l, clock, rand, secret: rand.bytes(32), max_conns: 10000, max_streams: 100, end_code: 0 })
+    Ok(Endpoint { socket: l, clock, rand, secret: secret.hide(rand.bytes(32)), max_conns: 10000, max_streams: 100, end_code: 0 })
 }
 
 pub fn port(self: Endpoint) -> Int {
@@ -3828,7 +3828,7 @@ fn answer(self: Endpoint, stop: Option[Chan[()]], cut: Chan[()], stop_ms: Int, f
 }
 
 fn reset_token(self: Endpoint, cid: Bytes) -> Bytes {
-    hash.hmac_sha256(self.secret, cid).slice(0, 16)
+    hash.hmac_sha256(self.secret.reveal(), cid).slice(0, 16)
 }
 
 // A packet of a connection this end no longer knows: tell the peer with a

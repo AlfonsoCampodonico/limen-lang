@@ -1,0 +1,82 @@
+use http
+
+fn app(r: http.Raw, mut out: http.Reply) {
+    if r.path_is("/boom") {
+        let xs: List[Int] = []
+        out.send(200, "text/plain", "{xs[1]}")
+    } else if r.path_is("/silent") {
+        ()
+    } else if r.path_is("/twice") {
+        out.send(200, "text/plain", "one")
+        out.send(200, "text/plain", "two")
+    } else if r.path_is("/bad-type") {
+        out.send(200, "text/plain\r\nX: y", "")
+    } else if r.path_is("/bad-header") {
+        out.send_with(200, [http.Header { name: "a b", value: "c" }], "")
+    } else if r.path_is("/with") {
+        out.send_with(201, [http.Header { name: "X-Made", value: "yes" }], "made")
+    } else if r.path_is("/last") {
+        out.send_with(200, [http.Header { name: "Connection", value: "close" }], "bye")
+    } else if r.path_is("/whole") {
+        out.send_message("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_bytes())
+    } else {
+        let agent = r.header("USER-agent") ?? "-"
+        out.send(200, "text/plain", "{r.method()} {r.path()} {r.version} get={r.method_is("GET")} agent={agent} closing={out.closing()} body={r.body}")
+    }
+}
+
+// Send the pieces one after another, then read until the server closes.
+fn talk(net: Net, clock: Clock, port: Int, pieces: List[Str]) -> Str {
+    let c = match net.connect("127.0.0.1:{port}") {
+        Ok(c) => c,
+        Err(e) => { return "{e}" },
+    }
+    for p in pieces {
+        let _ = c.write(p)
+        clock.sleep(5)
+    }
+    let mut got = ""
+    let mut open = true
+    while open {
+        match c.read() {
+            Ok("") => { open = false },
+            Ok(s) => { got = got + s },
+            Err(_) => { open = false },
+        }
+    }
+    c.close()
+    got.replace("\r\n", "|")
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let l = root.listen.on("127.0.0.1:0")?
+    let limited = root.listen.on("127.0.0.1:0")?
+    let clock = root.clock
+    let out = root.stdout
+    let mut limits = http.server(clock)
+    limits.head_ms = 100
+    let stop: Chan[()] = channel(0)
+    group g {
+        g.go(|| {
+            let _ = http.serve_raw(l, app)
+        })
+        g.go(|| {
+            let _ = limits.serve_raw_until(limited, stop, app)
+        })
+        let t = |pieces: List[Str]| out.print(talk(root.net, clock, l.port(), pieces))
+        // together, and cut in the middle of a name, a CRLF and a body
+        t(["GET /a HTTP/1.1\r\nHost: x\r\nUser-Agent: \t me \r\n\r\nPOST /b HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\nGET /c HTTP/1.1\r\nConnection: close\r\n\r\n"])
+        t(["POST /d HTTP/1.1\r\nCont", "ent-Length: 5\r", "\n\r\nhe", "lloGET /e HTTP/1.0\r\n\r\n"])
+        t(["GET /with HTTP/1.1\r\n\r\nHEAD /with HTTP/1.1\r\n\r\nHEAD /h HTTP/1.1\r\n\r\nGET /whole HTTP/1.1\r\n\r\nGET /last HTTP/1.1\r\n\r\nGET /never HTTP/1.1\r\n\r\n"])
+        t(["GET /boom HTTP/1.1\r\n\r\nGET /silent HTTP/1.1\r\n\r\nGET /twice HTTP/1.1\r\n\r\nGET /bad-type HTTP/1.1\r\n\r\nGET /bad-header HTTP/1.1\r\nConnection: close\r\n\r\n"])
+        // refused, after the answer to the request before
+        t(["GET /ok HTTP/1.1\r\n\r\nGET /f HTTP/1.1\r\nContent-Length : 5\r\n\r\n"])
+        t(["POST /g HTTP/1.1\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n"])
+        t(["GET /h HTTP/1.1\r\nA: b\nC: d\r\n\r\n"])
+        out.print(talk(root.net, clock, limited.port(), ["GET /slow HTTP/1.1\r\n"]))
+        out.print(talk(root.net, clock, limited.port(), []))
+        stop.close()
+        l.close()
+    }
+    Ok(())
+}

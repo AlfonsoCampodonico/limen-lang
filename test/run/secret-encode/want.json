@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "secret-encode.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0212",
+  "says": "it holds a secret"
+}

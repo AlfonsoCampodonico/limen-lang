@@ -483,6 +483,9 @@ pub struct StructDecl {
     pub derive: Option[(List[(Str, Span)], Span)],
     // `bits Ctrl: UInt32 { on: Bool at 0 }`: an integer whose bits have names
     pub bits: Option[Bits],
+    // std's `secret.Secret`, which shows as `***` wherever a value prints
+    // (rename.lmn sets it: no other struct can have it)
+    pub hides: Bool,
 }
 
 // What a `bits` type adds to a struct: the integer it is, and which of its

@@ -137,6 +137,9 @@ fn fill_template(mut st: env.State, cx: env.Cx, e: ast.Expr, v: types.Ty) {
                         for n in notes + forms {
                             d = d.note(n)
                         }
+                        if is_secret(st, cx, t) {
+                            d = d.note("`.reveal()` gives a secret's value")
+                        }
                         st.report(d)
                         values.push(x)
                     },
@@ -166,6 +169,7 @@ fn lift(mut st: env.State, cx: env.Cx, x: ast.Expr, t: types.Ty, v: types.Ty, va
     }
     if v == TStr {
         return match st.subst.refused(env.printing(), t) {
+            _ if is_secret(st, cx, t) => Err([]),
             None => {
                 let n = st.node(EStr([SPExpr(x)]), x.span)
                 st.set_type(n, TStr)
@@ -240,13 +244,21 @@ fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
             for part in parts {
                 match part {
                     SPExpr(x) if is_spec(st, x) => check_spec(mut st, cx, fx, x),
-                    SPExpr(x) => {
-                        let t = check_expr(mut st, cx, fx, x)
-                        match st.subst.refused(env.printing(), t) {
-                            Some(Itself) => st.report(diag.error("E0201", x.span, "cannot interpolate a value of type `{st.show(t)}`")),
-                            Some(Inside(u)) => st.report(diag.error("E0201", x.span, "cannot interpolate a value of type `{st.show(t)}`").note("`{st.show(t)}` holds `{st.show(u)}`, which cannot be interpolated")),
-                            None => {},
-                        }
+                    SPExpr(x) => match env.form(st.rewrites, x) {
+                        // a value a failed contract's message shows
+                        // (loader.message): a secret one is `***` there
+                        EMethod(v, "shown$", _, []) => {
+                            let t = check_expr(mut st, cx, fx, v)
+                            if !is_secret(st, cx, t) {
+                                printable(mut st, cx, v.span, t)
+                            }
+                            st.rewrite(x, env.form(st.rewrites, v))
+                            st.set_type(x, t)
+                        },
+                        _ => {
+                            let t = check_expr(mut st, cx, fx, x)
+                            printable(mut st, cx, x.span, t)
+                        },
                     },
                     SPLit(_) => {},
                 }
@@ -2611,6 +2623,28 @@ fn is_template_lit(st: env.State, lit: ast.Expr) -> Bool {
     }
 }
 
+// Whether `t` is std's `secret.Secret`: it prints as `***` inside another
+// value, and nothing prints it alone.
+pub fn is_secret(st: env.State, cx: env.Cx, t: types.Ty) -> Bool {
+    match st.subst.repr(t) {
+        TNamed(n, _) => cx.structs.get(n).map(|s| s.hides) ?? false,
+        _ => false,
+    }
+}
+
+// E0201 for a value of type `t` in a string, at `sp`, if it cannot be there.
+fn printable(mut st: env.State, cx: env.Cx, sp: ast.Span, t: types.Ty) {
+    if is_secret(st, cx, t) {
+        st.report(diag.error("E0201", sp, "a secret cannot be put in a string: it would read `***`").note("`.reveal()` gives the value, where the text really is to hold it; in a struct, a list or another value that is printed, a secret shows as `***`"))
+        return
+    }
+    match st.subst.refused(env.printing(), t) {
+        Some(Itself) => st.report(diag.error("E0201", sp, "cannot interpolate a value of type `{st.show(t)}`")),
+        Some(Inside(u)) => st.report(diag.error("E0201", sp, "cannot interpolate a value of type `{st.show(t)}`").note("`{st.show(t)}` holds `{st.show(u)}`, which cannot be interpolated")),
+        None => {},
+    }
+}
+
 // `{v:spec}` (fmtspec.lmn), as the parser writes it:
 // `v.fmt$("spec")`, with the code of the spec's width and precision, those
 // it has, as more arguments.
@@ -2731,11 +2765,7 @@ fn check_spec(mut st: env.State, cx: env.Cx, fx: env.Fx, x: ast.Expr) {
                 let k = lit(mut st, EStr([SPLit(sp.kind)]), TStr)
                 call(mut st, "$fmt_radix", [a, u, k])
             } else {
-                match st.subst.refused(env.printing(), t) {
-                    Some(Itself) => st.report(diag.error("E0201", v.span, "cannot interpolate a value of type `{st.show(t)}`")),
-                    Some(Inside(u)) => st.report(diag.error("E0201", v.span, "cannot interpolate a value of type `{st.show(t)}`").note("`{st.show(t)}` holds `{st.show(u)}`, which cannot be interpolated")),
-                    None => {},
-                }
+                printable(mut st, cx, v.span, t)
                 lit(mut st, EStr([SPExpr(v)]), TStr)
             }
             let every = if fmtspec.is_radix(sp.kind) { 4 } else { 3 }
@@ -3348,6 +3378,10 @@ fn first_in_way(st: env.State, cx: env.Cx, t: types.Ty, keys: Bool, seen: List[S
             }
             let mut seen = seen + [key]
             let parts = match cx.structs.get(n) {
+                // an order or a hash would tell of what it hides
+                Some(s) if s.hides => {
+                    return (Some(rt), seen)
+                },
                 Some(s) => {
                     let inst = s.generics.zip(args)
                     (cx.sfields.get(n) ?? []).map(|f| st.subst.subst(inst, f.1))

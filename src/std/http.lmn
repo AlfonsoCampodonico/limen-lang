@@ -39,13 +39,36 @@ pub struct Response {
 
 // The value of a header, matching its name without regard to case.
 pub fn find_header(headers: List[Header], name: Str) -> Option[Str] {
-    let want = name.to_lower()
     for h in headers {
-        if h.name.to_lower() == want {
+        if same_name(h.name, name) {
             return Some(h.value)
         }
     }
     None
+}
+
+// Whether two header names or tokens are the same, without regard to case.
+fn same_name(a: Str, b: Str) -> Bool {
+    a.len() == b.len() && same_at(a.to_bytes(), 0, b.to_bytes())
+}
+
+// Whether `bs`, which goes on for at least that long, holds `word` at `at`,
+// without regard to case.
+fn same_at(bs: Bytes, at: Int, word: Bytes) -> Bool {
+    let mut i = 0
+    while i < word.len() {
+        let x = bs[at + i]
+        let y = word[i]
+        if x != y && lower_byte(x) != lower_byte(y) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn lower_byte(b: Int) -> Int {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
 }
 
 // A header of a request or response: `req.header("content-type")`.
@@ -198,7 +221,7 @@ fn max_requests() -> Int {
 // ---------- message parsing, shared by client and server ----------
 
 struct Head {
-    first: Str,
+    line: Int,   // where the start line ends
     headers: List[Header],
 }
 
@@ -207,66 +230,189 @@ fn bad(msg: Str) -> IoError {
 }
 
 // A byte a token may hold (RFC 9110 5.6.2): letters, digits and
-// ! # $ % & ' * + - . ^ _ ` | ~
+// ! # $ % & ' * + - . ^ _ ` | ~, each a bit of one of these two words.
 fn token_byte(b: Int) -> Bool {
-    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || "!#$%&'*+-.^_`|~".bytes().contains(b)
+    if b < 64 {
+        (0x3ff6cfa00000000 >> b) & 1 == 1
+    } else {
+        b < 128 && (0x57ffffffc7fffffe >> (b - 64)) & 1 == 1
+    }
+}
+
+// Where the token from `at` on stops, `end` at the latest.
+fn token_end(bs: Bytes, at: Int, end: Int) -> Int {
+    let mut i = at
+    while i < end {
+        if i + 8 <= end {
+            i = i + name_bytes(bs.i64_le(i))
+            if i >= end || bs[i] == 58 {
+                return i
+            }
+        }
+        if !token_byte(bs[i]) {
+            return i
+        }
+        i = i + 1
+    }
+    end
+}
+
+// How many of the 8 bytes of `w`, the first lowest, are letters or `-`
+// before one that is not. 0 if one is above 127.
+fn name_bytes(w: Int) -> Int {
+    let ones = 0x0101010101010101
+    let top = ones << 7
+    if w & top != 0 {
+        return 0
+    }
+    // no byte carries into the next: each sum's top bit says whether the
+    // byte is at least `a`, is past `z`, and is not `-`
+    let low = w | (ones << 5)
+    let letter = (low + ones * 31) & ((low + ones * 5) ^ -1)
+    let other = (w ^ (ones * 45)) + ones * 127
+    let marks = other & (letter ^ -1) & top
+    if marks == 0 { 8 } else { first_mark(marks) }
+}
+
+// The position, 0 to 7, of the lowest byte of `marks`, not 0, whose top bit
+// is set; the others hold nothing.
+fn first_mark(marks: Int) -> Int {
+    let ones = 0x0101010101010101
+    let below = (marks - 1) & (marks ^ -1)
+    // all bits below the mark: one in each byte up to its own, counted
+    (((below & ones) * ones) >> 56) - 1
 }
 
 // Whether `s` is a token, as header names and methods must be.
 fn is_token(s: Str) -> Bool {
-    s != "" && s.bytes().all(|b| token_byte(b))
+    s != "" && token_end(s.to_bytes(), 0, s.len()) == s.len()
+}
+
+// Where the first control byte other than a tab is, from `at` on; `end` if
+// there is none.
+fn field_end(bs: Bytes, at: Int, end: Int) -> Int {
+    let ones = 0x0101010101010101
+    let mut i = at
+    while i + 8 <= end {
+        // 8 bytes at once, the first lowest: the top bit of each that is
+        // below 32 or is 127. A byte above the first such one may be marked
+        // wrongly, so only the lowest mark counts.
+        let w = bs.i64_le(i)
+        let del = w ^ (ones * 127)
+        let marks = (((w - ones * 32) & (w ^ -1)) | ((del - ones) & (del ^ -1))) & (ones << 7)
+        if marks == 0 {
+            i = i + 8
+        } else {
+            i = i + first_mark(marks)
+            if bs[i] != 9 {
+                return i
+            }
+            i = i + 1
+        }
+    }
+    while i < end {
+        let b = bs[i]
+        if (b < 32 && b != 9) || b == 127 {
+            return i
+        }
+        i = i + 1
+    }
+    end
 }
 
 // Whether `s` can go in a header value, a start line or a reason phrase:
 // no control bytes (CR, LF and NUL above all) other than the tab.
 fn is_field_text(s: Str) -> Bool {
-    s.bytes().all(|b| (b >= 32 || b == 9) && b != 127)
+    field_end(s.to_bytes(), 0, s.len()) == s.len()
 }
 
-// The start line and headers of a message (without the blank line). Lines
-// end in CRLF; a bare CR or LF, a NUL, a header name that is not a token
-// (`Content-Length : 5`), a folded line (one starting with a space or tab)
-// or a control byte in a value is an error rather than something to guess at.
-fn parse_head(text: Str) -> Result[Head, IoError] {
-    let bs = text.bytes()
-    let mut j = 0
-    while j < bs.len() {
-        let b = bs[j]
-        if b == 0 {
-            return Err(bad("NUL in the headers"))
-        }
-        if b == 13 && (j + 1 >= bs.len() || bs[j + 1] != 10) {
-            return Err(bad("bare CR in the headers"))
-        }
-        if b == 10 && (j == 0 || bs[j - 1] != 13) {
-            return Err(bad("bare LF in the headers"))
-        }
-        j = j + 1
+// Where the line that has no more field text at `at` ends, which must be
+// there: with CRLF, or because the head does (at `end`). With `more`, what
+// follows `end` has not been read yet, and `end` says the line is not whole.
+fn line_end(bs: Bytes, at: Int, end: Int, more: Bool, place: Str) -> Result[Int, IoError] {
+    if at == end || (bs[at] == 13 && at + 1 < end && bs[at + 1] == 10) {
+        return Ok(at)
     }
-    let lines = text.split("\r\n")
-    if !is_field_text(lines[0]) {
-        return Err(bad("control character in the start line"))
+    if more && bs[at] == 13 && at + 1 == end {
+        return Ok(end)
     }
+    Err(bad(match bs[at] {
+        0 => "NUL in the headers",
+        10 => "bare LF in the headers",
+        13 => "bare CR in the headers",
+        _ => "control character in " + place,
+    }))
+}
+
+// The header line at `at`: where its colon is and where it ends (see
+// `line_end`). A name that is not a token (`Content-Length : 5`), a folded
+// line (one starting with a space or tab) or a control byte in the value is
+// an error rather than something to guess at.
+fn header_line(bs: Bytes, at: Int, end: Int, more: Bool) -> Result[(Int, Int), IoError] {
+    if bs[at] == 32 || bs[at] == 9 {
+        return Err(bad("folded header line"))
+    }
+    let colon = token_end(bs, at, end)
+    let stop = line_end(bs, field_end(bs, colon, end), end, more, "a header value")?
+    if more && stop == end {
+        return Ok((colon, end))
+    }
+    if colon == at || colon == stop || bs[colon] != 58 {
+        let named = bs.slice(at, stop).to_str().contains(":")
+        return Err(bad(if named { "malformed header name" } else { "malformed header line" }))
+    }
+    Ok((colon, stop))
+}
+
+// The start line and headers of a message: `text` up to `end`, where its
+// blank line is. Lines end in CRLF; a bare CR or LF or a NUL is an error.
+fn parse_head(text: Str, end: Int) -> Result[Head, IoError] {
+    let bs = text.to_bytes()
+    let line = line_end(bs, field_end(bs, 0, end), end, false, "the start line")?
     let mut headers = []
-    let mut i = 1
-    while i < lines.len() {
-        let l = lines[i]
-        if l.starts_with(" ") || l.starts_with("\t") {
-            return Err(bad("folded header line"))
+    let mut at = line + 2
+    while at < end {
+        let (colon, stop) = header_line(bs, at, end, false)?
+        let (from, to) = trimmed(bs, colon + 1, stop)
+        headers.push(Header { name: text.slice(at, colon), value: text.slice(from, to) })
+        at = stop + 2
+    }
+    Ok(Head { line, headers })
+}
+
+// Where a request line, `at` to `line`, has the spaces around its target,
+// and its version.
+fn request_line(bs: Bytes, at: Int, line: Int) -> Result[(Int, Int, Str), IoError] {
+    let sp = token_end(bs, at, line)
+    let last = line - 9
+    if sp == at || last < sp + 2 || bs[sp] != 32 || bs[last] != 32 {
+        return Err(bad("malformed request line"))
+    }
+    let mut i = sp + 1
+    while i < last {
+        if bs[i] == 32 {
+            return Err(bad("malformed request line"))
         }
-        let k = l.index_of(":") ?? { return Err(bad("malformed header line")) }
-        let name = l.slice(0, k)
-        let value = l.slice(k + 1, l.len())
-        if !is_token(name) {
-            return Err(bad("malformed header name"))
-        }
-        if !is_field_text(value) {
-            return Err(bad("control character in a header value"))
-        }
-        headers.push(Header { name, value: value.trim() })
         i = i + 1
     }
-    Ok(Head { first: lines[0], headers })
+    match bs.i64_le(last + 1) {
+        3543824036068086856 => Ok((sp, last, "HTTP/1.1")),
+        3471766442030158920 => Ok((sp, last, "HTTP/1.0")),
+        _ => Err(bad("malformed request line")),
+    }
+}
+
+// `at` and `end` moved past the spaces and tabs at both ends.
+fn trimmed(bs: Bytes, at: Int, end: Int) -> (Int, Int) {
+    let mut a = at
+    let mut b = end
+    while a < b && (bs[a] == 32 || bs[a] == 9) {
+        a = a + 1
+    }
+    while b > a && (bs[b - 1] == 32 || bs[b - 1] == 9) {
+        b = b - 1
+    }
+    (a, b)
 }
 
 // A point in time a read or write must finish by, on the Clock that
@@ -325,13 +471,13 @@ fn read_by(c: Conn, by: By) -> Result[Str, IoError] {
     }
 }
 
-// Read from `c` until `buf` holds a whole head: its text and the bytes after
-// the blank line. None if the peer closed before sending anything.
-fn read_head(c: Conn, buf: Str, by: By) -> Result[Option[(Str, Str)], IoError] {
+// Read from `c` until `buf` holds a whole head: all that was read, and where
+// the head's last line ends. None if the peer closed before sending anything.
+fn read_head(c: Conn, buf: Str, by: By) -> Result[Option[(Str, Int)], IoError] {
     let mut data = buf
     while true {
         match data.index_of("\r\n\r\n") {
-            Some(i) => { return Ok(Some((data.slice(0, i), data.slice(i + 4, data.len())))) },
+            Some(i) => { return Ok(Some((data, i))) },
             None => (),
         }
         // a head ended by bare LFs would never match; refuse it at once
@@ -353,13 +499,18 @@ fn read_head(c: Conn, buf: Str, by: By) -> Result[Option[(Str, Str)], IoError] {
     Ok(None)
 }
 
+// What was read after the head that ends at `end`.
+fn after_head(text: Str, end: Int) -> Str {
+    if end + 4 == text.len() { "" } else { text.slice(end + 4, text.len()) }
+}
+
 // The Content-Length of a message, None without one. Every Content-Length
 // header must be digits only, and when there are several they must agree:
 // two lengths that differ are how one request gets smuggled inside another.
 fn content_length(headers: List[Header]) -> Result[Option[Int], IoError] {
     let mut found = None
     for h in headers {
-        if h.name.to_lower() == "content-length" {
+        if same_name(h.name, "content-length") {
             let v = h.value
             if v == "" || v.len() > 18 || !v.bytes().all(|b| b >= 48 && b <= 57) {
                 return Err(bad("bad Content-Length"))
@@ -380,7 +531,7 @@ fn transfer_codings(headers: List[Header]) -> Option[List[Str]] {
     let mut found = false
     let mut codings = []
     for h in headers {
-        if h.name.to_lower() == "transfer-encoding" {
+        if same_name(h.name, "transfer-encoding") {
             found = true
             for t in h.value.to_lower().split(",") {
                 let c = t.trim()
@@ -395,10 +546,26 @@ fn transfer_codings(headers: List[Header]) -> Option[List[Str]] {
 
 // Whether a comma-separated header such as Connection lists `token`.
 fn has_token(headers: List[Header], name: Str, token: Str) -> Bool {
-    match find_header(headers, name) {
-        Some(v) => v.to_lower().split(",").map(|t| t.trim()).contains(token),
-        None => false,
+    let v = find_header(headers, name) ?? { return false }
+    lists(v.to_bytes(), 0, v.len(), token)
+}
+
+// Whether the comma-separated list from `start` to `end` has `token`.
+fn lists(bs: Bytes, start: Int, end: Int, token: Str) -> Bool {
+    let word = token.to_bytes()
+    let mut at = start
+    while at < end {
+        let mut comma = at
+        while comma < end && bs[comma] != 44 {
+            comma = comma + 1
+        }
+        let (from, to) = trimmed(bs, at, comma)
+        if to - from == word.len() && same_at(bs, from, word) {
+            return true
+        }
+        at = comma + 1
     }
+    false
 }
 
 fn hex_value(s: Str) -> Option[Int] {
@@ -545,27 +712,48 @@ fn check_headers(headers: List[Header]) -> Result[(), IoError] {
     Ok(())
 }
 
-// A whole message: the start line, the headers and a Content-Length (unless
-// one is given), then the body. An error for a bad header, a start line with
-// a control byte, a Transfer-Encoding (the body goes whole) or a
-// Content-Length that is not a length.
-fn head_text(first: Str, headers: List[Header], body: Str) -> Result[Str, IoError] {
-    if !is_field_text(first) {
-        return Err(bad("control character in the start line"))
-    }
+// Refuse headers a message with a whole body cannot have: a bad one, a
+// Transfer-Encoding, or a Content-Length that is not a length.
+fn check_whole(headers: List[Header]) -> Result[(), IoError] {
     check_headers(headers)?
     if transfer_codings(headers).is_some() {
         return Err(bad("a whole message cannot have a Transfer-Encoding header"))
     }
-    let given = content_length(headers)?
-    let mut s = first + "\r\n"
+    let _ = content_length(headers)?
+    Ok(())
+}
+
+// A whole message: the start line, the headers, `last` (header lines too),
+// a Content-Length unless one is given, then the body unless `head_only`.
+// The headers have been through `check_whole`.
+fn message(first: Str, headers: List[Header], last: Str, body: Str, head_only: Bool) -> Str {
+    let mut size = first.len() + last.len() + 48
     for h in headers {
-        s = s + h.name + ": " + h.value + "\r\n"
+        size = size + h.name.len() + h.value.len() + 4
     }
-    if given.is_none() {
-        s = s + "Content-Length: {body.len()}\r\n"
+    let mut out = "".to_bytes()
+    out.reserve(if head_only { size } else { size + body.len() })
+    out.push_all(first.to_bytes())
+    out.push_all("\r\n".to_bytes())
+    let mut sized = false
+    for h in headers {
+        out.push_all(h.name.to_bytes())
+        out.push_all(": ".to_bytes())
+        out.push_all(h.value.to_bytes())
+        out.push_all("\r\n".to_bytes())
+        sized = sized || same_name(h.name, "content-length")
     }
-    Ok(s + "\r\n" + body)
+    out.push_all(last.to_bytes())
+    if !sized {
+        out.push_all("Content-Length: ".to_bytes())
+        out.push_all(body.len().to_str().to_bytes())
+        out.push_all("\r\n".to_bytes())
+    }
+    out.push_all("\r\n".to_bytes())
+    if !head_only {
+        out.push_all(body.to_bytes())
+    }
+    out.to_str()
 }
 
 // ---------- client ----------
@@ -604,9 +792,9 @@ fn target(text: Str) -> Result[Target, IoError] {
 
 // A response's status line and headers, and the bytes read after them.
 fn read_status(c: Conn) -> Result[(Response, Str), IoError] {
-    let (text, rest) = read_head(c, "", None)? ?? { return Err(bad("connection closed before the response")) }
-    let h = parse_head(text)?
-    let parts = h.first.split(" ")
+    let (text, end) = read_head(c, "", None)? ?? { return Err(bad("connection closed before the response")) }
+    let h = parse_head(text, end)?
+    let parts = text.slice(0, h.line).split(" ")
     if parts.len() < 2 || !parts[0].starts_with("HTTP/") {
         return Err(bad("malformed status line"))
     }
@@ -614,7 +802,7 @@ fn read_status(c: Conn) -> Result[(Response, Str), IoError] {
         return Err(bad("malformed status line"))
     }
     let status = parts[1].parse_int() ?? { return Err(bad("malformed status line")) }
-    Ok((Response { status, headers: h.headers, body: "" }, rest))
+    Ok((Response { status, headers: h.headers, body: "" }, after_head(text, end)))
 }
 
 // The body of `resp`, the first bytes already in `rest`, passed to `f`
@@ -662,10 +850,11 @@ fn send_request(net: Net, method: Str, url: Str, headers: List[Header], body: St
     for h in headers {
         all.push(h)
     }
-    let message = head_text("{method} {u.path} HTTP/1.1", all, body)?
+    check_whole(all)?
+    let sent = message("{method} {u.path} HTTP/1.1", all, "", body, false)
     // It speaks HTTP/1.1, so it offers no protocol by ALPN whatever net offers.
     let c = if u.tls { (net.offering([])?).connect_tls(u.addr)? } else { net.connect(u.addr)? }
-    match c.write(message) {
+    match c.write(sent) {
         Ok(_) => Ok(c),
         Err(e) => {
             c.close()
@@ -810,12 +999,10 @@ pub fn post(net: Net, url: Str, content_type: Str, body: Str) -> Result[Response
 // bytes after it (the start of the next one). None if the peer closed
 // before sending anything.
 fn read_message(c: Conn, buf: Str, limits: Option[Server], head_by: By) -> Result[Option[(Request, Str)], IoError] {
-    let (text, rest) = read_head(c, buf, head_by)? ?? { return Ok(None) }
-    let h = parse_head(text)?
-    let parts = h.first.split(" ")
-    if parts.len() != 3 || !is_token(parts[0]) || parts[1] == "" || (parts[2] != "HTTP/1.1" && parts[2] != "HTTP/1.0") {
-        return Err(bad("malformed request line"))
-    }
+    let (text, end) = read_head(c, buf, head_by)? ?? { return Ok(None) }
+    let h = parse_head(text, end)?
+    let (sp, last, version) = request_line(text.to_bytes(), 0, h.line)?
+    let path = text.slice(sp + 1, last)
     // RFC 9112 6.1 and 6.3, the strict way: a Transfer-Encoding must be
     // exactly `chunked`, never beside a Content-Length and never in an
     // HTTP/1.0 request; anything else is refused, not guessed at.
@@ -825,7 +1012,7 @@ fn read_message(c: Conn, buf: Str, limits: Option[Server], head_by: By) -> Resul
             if length.is_some() {
                 return Err(bad("both Transfer-Encoding and Content-Length"))
             }
-            if parts[2] == "HTTP/1.0" {
+            if version == "HTTP/1.0" {
                 return Err(bad("Transfer-Encoding in an HTTP/1.0 request"))
             }
             if codings != ["chunked"] {
@@ -839,13 +1026,18 @@ fn read_message(c: Conn, buf: Str, limits: Option[Server], head_by: By) -> Resul
     if !chunked && n > max_body() {
         return Err(bad("request body too large"))
     }
+    let rest = after_head(text, end)
+    let method = text.slice(0, sp)
+    if !chunked && n == 0 {
+        return Ok(Some((Request { method, path, version, headers: h.headers, body: "" }, rest)))
+    }
     let body_by = deadline(limits, |s| s.body_ms)
     let (body, after) = if chunked {
         read_chunked(c, rest, max_body(), "", |a, s| a + s, |_| false, body_by)?
     } else {
         read_sized(c, rest, n, "", |a, s| a + s, |_| false, body_by)?
     }
-    Ok(Some((Request { method: parts[0], path: parts[1], version: parts[2], headers: h.headers, body }, after)))
+    Ok(Some((Request { method, path, version, headers: h.headers, body }, after)))
 }
 
 // Read one request from a connection. Errors if the peer closes first or
@@ -870,15 +1062,31 @@ fn keeps_alive(r: Request) -> Bool {
 }
 
 fn send(c: Conn, r: Response, keep: Bool, head_only: Bool, by: By) -> Result[(), IoError] {
-    let mut hs = r.headers
-    if find_header(hs, "Connection").is_none() {
-        hs.push(Header { name: "Connection", value: if keep { "keep-alive" } else { "close" } })
-    }
     if r.status < 100 || r.status > 999 {
         return Err(bad("the status {r.status} is not three digits"))
     }
-    let t = head_text("HTTP/1.1 {r.status} {reason(r.status)}", hs, r.body)?
-    let out = if head_only { t.slice(0, t.len() - r.body.len()) } else { t }
+    check_whole(r.headers)?
+    send_checked(c, r, keep, head_only, by)
+}
+
+// `send`, for a response known to be `sendable`.
+fn send_checked(c: Conn, r: Response, keep: Bool, head_only: Bool, by: By) -> Result[(), IoError] {
+    write_by(c, response_text(r, keep, head_only), by)
+}
+
+fn response_text(r: Response, keep: Bool, head_only: Bool) -> Str {
+    let first = if r.status == 200 { "HTTP/1.1 200 OK" } else { "HTTP/1.1 {r.status} {reason(r.status)}" }
+    let last = if find_header(r.headers, "Connection").is_some() {
+        ""
+    } else if keep {
+        "Connection: keep-alive\r\n"
+    } else {
+        "Connection: close\r\n"
+    }
+    message(first, r.headers, last, r.body, head_only)
+}
+
+fn write_by(c: Conn, out: Str, by: By) -> Result[(), IoError] {
     match by {
         Some((clock, at)) => c.write_within(clock, (at - clock.now_ms()).max(0), out),
         None => c.write(out),
@@ -933,7 +1141,7 @@ fn one_line(s: Str) -> Str {
 
 // `r`, or a 500 if it could not be sent as it is (a bad header or status).
 fn sendable(r: Response) -> Response {
-    let ok = r.status >= 100 && r.status <= 999 && check_headers(r.headers).is_ok() && transfer_codings(r.headers).is_none() && content_length(r.headers).is_ok()
+    let ok = r.status >= 100 && r.status <= 999 && check_whole(r.headers).is_ok()
     if ok { r } else { text(500, "internal error") }
 }
 
@@ -1038,7 +1246,7 @@ fn conn_loop(c: Conn, limits: Option[Server], told: Told, handler: fn(Request) -
                     Err(msg) => failed(req, msg, limits),
                 })
                 let keep = keeps_alive(req) && answered.get() + 1 < max_requests() && !has_token(r.headers, "Connection", "close") && !is_told(told)
-                if send(c, r, keep, req.method == "HEAD", deadline(limits, |s| s.write_ms)).is_ok() {
+                if send_checked(c, r, keep, req.method == "HEAD", deadline(limits, |s| s.write_ms)).is_ok() {
                     let _ = answered.add(1)
                 } else {
                     open = false
@@ -1325,6 +1533,429 @@ pub fn serve_until(self: Server, l: Listener, stop: Chan[()], handler: fn(Reques
 // `stop` too and ends it there, or is cut off after `stop_ms`.
 pub fn serve_stream_until(self: Server, l: Listener, stop: Chan[()], handler: fn(Request, Conn) -> Result[(), IoError]) -> Result[(), IoError] {
     accept_until(l, stop, self.clock, self.stop_ms, |c, told| self.whole_conn(c, |count| stream_loop(c, Some(self), Some(told), handler, count)))
+}
+
+// ---------- raw handlers ----------
+
+// `serve_raw` is the server for handlers that count every allocation. The
+// handler gets the request as the bytes that came, and asks for the parts it
+// needs, and writes its answer into the buffer the connection sends:
+//
+//   fn app(r: http.Raw, mut out: http.Reply) {
+//       if r.path_is("/") {
+//           out.send(200, "text/plain", "hello")
+//       } else {
+//           out.send(404, "text/plain", "not found")
+//       }
+//   }
+//
+// Requests are read as strictly as `serve_conn` reads them, and answers to
+// requests that arrive together are sent together.
+
+// A request as it was received. Its method, path and headers are read out of
+// the received bytes when asked for.
+pub struct Raw {
+    text: Str,   // what was read, this request from `at` on
+    at: Int,
+    sp: Int,       // the end of the method
+    target: Int,   // the end of the path
+    heads: Int,    // the header lines
+    end: Int,      // the blank line after them
+    pub version: Str,   // "HTTP/1.1" or "HTTP/1.0"
+    pub body: Str,
+}
+
+pub fn method(self: Raw) -> Str {
+    self.text.slice(self.at, self.sp)
+}
+
+pub fn path(self: Raw) -> Str {
+    self.text.slice(self.sp + 1, self.target)
+}
+
+// `r.method() == method` and `r.path() == path`, without making the Str.
+pub fn method_is(self: Raw, method: Str) -> Bool {
+    is_at(self.text, self.at, self.sp, method)
+}
+
+pub fn path_is(self: Raw, path: Str) -> Bool {
+    is_at(self.text, self.sp + 1, self.target, path)
+}
+
+fn is_at(text: Str, at: Int, end: Int, want: Str) -> Bool {
+    if end - at != want.len() {
+        return false
+    }
+    let bs = text.to_bytes()
+    let word = want.to_bytes()
+    let mut i = 0
+    while i < word.len() {
+        if bs[at + i] != word[i] {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+// The value of a header, matching its name without regard to case.
+pub fn header(self: Raw, name: Str) -> Option[Str] {
+    let bs = self.text.to_bytes()
+    let word = name.to_bytes()
+    let mut at = self.heads
+    while at < self.end {
+        let colon = token_end(bs, at, self.end)
+        let stop = field_end(bs, colon, self.end)
+        if colon - at == word.len() && same_at(bs, at, word) {
+            let (from, to) = trimmed(bs, colon + 1, stop)
+            return Some(self.text.slice(from, to))
+        }
+        at = stop + 2
+    }
+    None
+}
+
+// Where a raw handler's answer goes: one `send`, `send_with` or
+// `send_message`. A handler that sends nothing, or something that cannot go
+// out (a bad header or status), has 500 sent for it; sending twice panics.
+pub struct Reply {
+    out: Bytes,
+    keep: Bool,
+    head_only: Bool,
+    sent: Bool,
+}
+
+// Whether the connection closes after this answer.
+pub fn closing(self: Reply) -> Bool {
+    !self.keep
+}
+
+// Answer with a body of the given type.
+pub fn send(mut self: Reply, status: Int, content_type: Str, body: Str) {
+    self.once()
+    if status < 100 || status > 999 || !is_field_text(content_type) {
+        return
+    }
+    self.out.reserve(content_type.len() + body.len() + 160)
+    if status == 200 {
+        self.out.push_all("HTTP/1.1 200 OK\r\nContent-Type: ".to_bytes())
+    } else {
+        self.out.push_all("HTTP/1.1 {status} {reason(status)}\r\nContent-Type: ".to_bytes())
+    }
+    self.out.push_all(content_type.to_bytes())
+    self.out.push_all("\r\nContent-Length: ".to_bytes())
+    put_int(mut self.out, body.len())
+    self.out.push_all(if self.keep { "\r\nConnection: keep-alive\r\n\r\n" } else { "\r\nConnection: close\r\n\r\n" }.to_bytes())
+    if !self.head_only {
+        self.out.push_all(body.to_bytes())
+    }
+    self.sent = true
+}
+
+// Answer with headers of your own; the server adds Content-Length and
+// Connection.
+pub fn send_with(mut self: Reply, status: Int, headers: List[Header], body: Str) {
+    self.once()
+    let r = Response { status, headers, body }
+    if status < 100 || status > 999 || check_whole(headers).is_err() {
+        return
+    }
+    if has_token(headers, "Connection", "close") {
+        self.keep = false
+    }
+    self.out.push_all(response_text(r, self.keep, self.head_only).to_bytes())
+    self.sent = true
+}
+
+// Answer with a whole message, status line, headers and body, made ahead of
+// time. It goes out as it is: its Content-Length must be right, and it must
+// have no body when the request is a HEAD.
+pub fn send_message(mut self: Reply, message: Bytes) {
+    self.once()
+    self.out.push_all(message)
+    self.sent = true
+}
+
+fn once(self: Reply) {
+    if self.sent {
+        panic("this request already has an answer")
+    }
+}
+
+// `n`, 0 or more, in decimal.
+fn put_int(mut out: Bytes, n: Int) {
+    let mut unit = 1
+    while n / unit >= 10 {
+        unit = unit * 10
+    }
+    while unit > 0 {
+        out.push(48 + n / unit % 10)
+        unit = unit / 10
+    }
+}
+
+// What the head of a raw request says.
+struct Scan {
+    raw: Raw,
+    length: Int,     // of the body; 0 without a Content-Length
+    chunked: Bool,
+    keep: Bool,      // the client wants the connection kept open
+}
+
+// The request whose head starts at `at` in `text`; None if the rest of it has
+// yet to be read. By the rules of `parse_head` and `read_message`.
+fn scan_request(text: Str, at: Int) -> Result[Option[Scan], IoError] {
+    let bs = text.to_bytes()
+    let len = bs.len()
+    let line = line_end(bs, field_end(bs, at, len), len, true, "the start line")?
+    if line == len {
+        return Ok(None)
+    }
+    let (sp, target, version) = request_line(bs, at, line)?
+    let mut length = -1
+    let mut chunked = false
+    let mut close = false
+    let mut alive = false
+    let mut p = line + 2
+    while p < len && bs[p] != 13 {
+        let mut colon = token_end(bs, p, len)
+        let mut stop = field_end(bs, colon, len)
+        // anything but a whole line as it should be: `header_line` says what
+        if colon == p || stop + 1 >= len || bs[colon] != 58 || bs[stop] != 13 || bs[stop + 1] != 10 {
+            let line = header_line(bs, p, len, true)?
+            if line.1 == len {
+                return Ok(None)
+            }
+            colon = line.0
+            stop = line.1
+        }
+        let n = colon - p
+        if n == 14 && same_at(bs, p, "content-length".to_bytes()) {
+            let (from, to) = trimmed(bs, colon + 1, stop)
+            let v = decimal(bs, from, to)
+            if v < 0 {
+                return Err(bad("bad Content-Length"))
+            }
+            if length >= 0 && length != v {
+                return Err(bad("conflicting Content-Length headers"))
+            }
+            length = v
+        } else if n == 17 && same_at(bs, p, "transfer-encoding".to_bytes()) {
+            let (from, to) = trimmed(bs, colon + 1, stop)
+            if chunked || to - from != 7 || !same_at(bs, from, "chunked".to_bytes()) {
+                return Err(bad("unsupported Transfer-Encoding"))
+            }
+            chunked = true
+        } else if n == 10 && same_at(bs, p, "connection".to_bytes()) {
+            close = close || lists(bs, colon + 1, stop, "close")
+            alive = alive || lists(bs, colon + 1, stop, "keep-alive")
+        }
+        p = stop + 2
+    }
+    if p + 1 >= len {
+        return Ok(None)
+    }
+    if bs[p + 1] != 10 {
+        return Err(bad("bare CR in the headers"))
+    }
+    if chunked && length >= 0 {
+        return Err(bad("both Transfer-Encoding and Content-Length"))
+    }
+    if chunked && version == "HTTP/1.0" {
+        return Err(bad("Transfer-Encoding in an HTTP/1.0 request"))
+    }
+    if length > max_body() {
+        return Err(bad("request body too large"))
+    }
+    let keep = !close && (alive || version == "HTTP/1.1")
+    let raw = Raw { text, at, sp, target, heads: line + 2, end: p, version, body: "" }
+    Ok(Some(Scan { raw, length: length.max(0), chunked, keep }))
+}
+
+// The digits from `at` to `end` as a number, -1 if they are not 1 to 18
+// digits.
+fn decimal(bs: Bytes, at: Int, end: Int) -> Int {
+    if end == at || end - at > 18 {
+        return -1
+    }
+    let mut n = 0
+    let mut i = at
+    while i < end {
+        let d = bs[i] - 48
+        if d < 0 || d > 9 {
+            return -1
+        }
+        n = n * 10 + d
+        i = i + 1
+    }
+    n
+}
+
+// Send the answers waiting in `out`, if any. False if they could not be.
+fn flush(c: Conn, mut out: Bytes, limits: Option[Server]) -> Bool {
+    if out.len() == 0 {
+        return true
+    }
+    let sent = write_by(c, out.to_str(), deadline(limits, |s| s.write_ms)).is_ok()
+    out = "".to_bytes()
+    sent
+}
+
+fn raw_loop(c: Conn, limits: Option[Server], told: Told, handler: fn(Raw, mut Reply), answered: Atomic) -> Int {
+    let mut out = "".to_bytes()   // answers not sent yet
+    while true {
+        // the first bytes of a request, as in `conn_loop`
+        let first = answered.get() == 0
+        let mut by = if first { deadline(limits, |s| s.head_ms) } else { deadline(limits, |s| s.idle_ms) }
+        let mut timed = first   // `by` is when this request's head must be in
+        let mut text = match first_bytes(c, by, limits, told, first) {
+            Ok(more) => more,
+            Err(_) => "",
+        }
+        if text == "" {
+            return answered.get()
+        }
+        let mut at = 0
+        while at < text.len() {
+            let next = match scan_request(text, at) {
+                Ok(Some(scan)) => raw_body(c, scan, mut text, mut at, mut out, limits),
+                Ok(None) if text.len() - at > max_head() => Err(bad("headers too large")),
+                Ok(None) => {
+                    if !flush(c, mut out, limits) {
+                        return answered.get()
+                    }
+                    if !timed {
+                        by = deadline(limits, |s| s.head_ms)
+                        timed = true
+                    }
+                    match read_by(c, by) {
+                        Ok("") => Err(bad("connection closed before the headers were complete")),
+                        Ok(more) => {
+                            text = text.slice(at, text.len()) + more
+                            at = 0
+                            continue
+                        },
+                        Err(e) => Err(e),
+                    }
+                },
+                Err(e) => Err(e),
+            }
+            let scan = match next {
+                Ok(scan) => scan,
+                Err(e) => {
+                    let r = if is_timeout(e) { text_408() } else { text_400() }
+                    out.push_all(response_text(r, false, false).to_bytes())
+                    let _ = flush(c, mut out, limits)
+                    return answered.get()
+                },
+            }
+            timed = false
+            let raw = scan.raw
+            let keep = scan.keep && answered.get() + 1 < max_requests() && !is_told(told)
+            let head_only = raw.method_is("HEAD")
+            let reply = match catch(|| {
+                let mut reply = Reply { out: "".to_bytes(), keep, head_only, sent: false }
+                handler(raw, mut reply)
+                reply
+            }) {
+                Ok(r) if r.sent => r,
+                Ok(_) => raw_failed(keep, head_only),
+                Err(msg) => {
+                    report_panic(limits, raw.method(), raw.path(), msg)
+                    raw_failed(keep, head_only)
+                },
+            }
+            if out.len() == 0 {
+                out = reply.out
+            } else {
+                out.push_all(reply.out)
+            }
+            let _ = answered.add(1)
+            if !reply.keep {
+                let _ = flush(c, mut out, limits)
+                return answered.get()
+            }
+            if out.len() > 65536 && !flush(c, mut out, limits) {
+                return answered.get()
+            }
+        }
+        if !flush(c, mut out, limits) {
+            return answered.get()
+        }
+    }
+    answered.get()
+}
+
+fn text_408() -> Response {
+    text(408, "request timeout\n")
+}
+
+fn text_400() -> Response {
+    text(400, "bad request\n")
+}
+
+fn raw_failed(keep: Bool, head_only: Bool) -> Reply {
+    Reply { out: response_text(text(500, "internal error"), keep, head_only).to_bytes(), keep, head_only, sent: true }
+}
+
+// `scan` with its body, and `at` moved to the request after it. What has to
+// be read for the body replaces `text`; the answers in `out` go first, as
+// the client may be waiting for them.
+fn raw_body(c: Conn, scan: Scan, mut text: Str, mut at: Int, mut out: Bytes, limits: Option[Server]) -> Result[Scan, IoError] {
+    let start = scan.raw.end + 2
+    if !scan.chunked && start + scan.length <= text.len() {
+        at = start + scan.length
+        if scan.length == 0 {
+            return Ok(scan)
+        }
+        return Ok(with_body(scan, text.slice(start, at)))
+    }
+    if !flush(c, mut out, limits) {
+        return Err(bad("the connection failed"))
+    }
+    let by = deadline(limits, |s| s.body_ms)
+    let rest = text.slice(start, text.len())
+    let (body, after) = if scan.chunked {
+        read_chunked(c, rest, max_body(), "", |a, s| a + s, |_| false, by)?
+    } else {
+        read_sized(c, rest, scan.length, "", |a, s| a + s, |_| false, by)?
+    }
+    text = after
+    at = 0
+    Ok(with_body(scan, body))
+}
+
+fn with_body(scan: Scan, body: Str) -> Scan {
+    let mut s = scan
+    s.raw.body = body
+    s
+}
+
+// `serve_conn` for a raw handler.
+pub fn serve_raw_conn(c: Conn, handler: fn(Raw, mut Reply)) -> Int {
+    let n = raw_loop(c, None, None, handler, atomic(0))
+    c.close()
+    n
+}
+
+// `serve_forever` for a raw handler.
+pub fn serve_raw(l: Listener, handler: fn(Raw, mut Reply)) -> IoError {
+    accept_forever(l, |c| serve_raw_conn(c, handler))
+}
+
+// `serve_raw_conn` within these limits.
+pub fn serve_raw_conn(self: Server, c: Conn, handler: fn(Raw, mut Reply)) -> Int {
+    self.whole_conn(c, |count| raw_loop(c, Some(self), None, handler, count))
+}
+
+// `serve_raw` within these limits.
+pub fn serve_raw(self: Server, l: Listener, handler: fn(Raw, mut Reply)) -> IoError {
+    accept_forever(l, |c| self.serve_raw_conn(c, handler))
+}
+
+// `serve_until` for a raw handler.
+pub fn serve_raw_until(self: Server, l: Listener, stop: Chan[()], handler: fn(Raw, mut Reply)) -> Result[(), IoError] {
+    accept_until(l, stop, self.clock, self.stop_ms, |c, told| self.whole_conn(c, |count| raw_loop(c, Some(self), Some(told), handler, count)))
 }
 
 // ---------- routing ----------

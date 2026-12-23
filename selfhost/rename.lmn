@@ -1755,7 +1755,8 @@ pub fn item(mut st: State, cx: Context, i: ast.Item) -> ast.Item {
                 let t = ty(mut st, cx, [], f.ty)
                 fields.push({ f with ty: t })
             }
-            IStruct({ s with name: qual(cx.module, s.name), fields, foreign, bounds: bs })
+            let hides = s.name == "Secret" && is_std(cx.module) && std_name(cx.module) == "secret"
+            IStruct({ s with name: qual(cx.module, s.name), fields, foreign, bounds: bs, hides })
         },
         IIface(f) => {
             let cx = with_gens(cx, f.generics)

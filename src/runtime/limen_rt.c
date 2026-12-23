@@ -2319,6 +2319,17 @@ pthread_mutex_t w_idle_mu = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t w_idle_cv = PTHREAD_COND_INITIALIZER;
 int64_t w_nidle;
 int64_t w_nspinning;
+/* Who watches the sockets: a worker with nothing to run asks the poller
+   for events, and the last one before going to sleep waits in it instead
+   (w_polling), so a socket's task runs on the thread that saw its event.
+   w_idle_n of the idle workers wait on w_idle_cv, and w_idle_wake of those
+   have been told to wake; both under w_idle_mu, like w_polling's changes
+   and w_poll_kicked (the one in the poller has been told to come out). */
+int w_polling, w_poll_kicked;
+static int64_t w_idle_n, w_idle_wake;
+W_RT void w_poll_kick(void);
+W_RT WFiber *w_poll_net(WWorker *w, int block);
+W_RT int w_poll_open(void);
 int64_t w_io_waiters;
 int64_t w_tm_count;
 int w_main_done;
@@ -2556,6 +2567,25 @@ static void w_rq_put(WWorker *w, WFiber *f) {
   }
 }
 static inline uint32_t w_rq_len(WWorker *w) { return W_LD(&w->rq_tail) - W_LD(&w->rq_head); }
+/* Whether tasks wait on something outside the program. Those that wait on a
+   descriptor are counted by the worker they start or end the wait on, in
+   its own fd_waits, since a counter all of them write would cost every
+   read of every socket. The sum is exact once no other worker runs tasks;
+   before that it can be off by the waits that begin or end meanwhile, and
+   the worker that runs those looks again before it goes idle. */
+W_RT int w_io_waiting(void) {
+  int64_t n = __atomic_load_n(&w_io_waiters, __ATOMIC_SEQ_CST);
+  int k = W_LD(&w_nworkers);
+  for (int i = 0; i < k; i++) {
+    WWorker *v = W_LD(&w_workers[i]);
+    if (v) n += __atomic_load_n(&v->fd_waits, __ATOMIC_ACQUIRE);
+  }
+  return n > 0;
+}
+static void w_fd_waits(int d) {
+  WWorker *w = w_self();
+  __atomic_store_n(&w->fd_waits, w->fd_waits + d, __ATOMIC_RELEASE);
+}
 W_RT int w_any_work(void) {
   if (W_LD(&w_global_head)) return 1;
   int n = W_LD(&w_nworkers);
@@ -2574,10 +2604,20 @@ W_RT void w_wake_one(void) {
   __atomic_thread_fence(__ATOMIC_SEQ_CST);
   if (__atomic_load_n(&w_nspinning, __ATOMIC_SEQ_CST) > 0) return;
   if (__atomic_load_n(&w_nidle, __ATOMIC_SEQ_CST) > 0) {
+    int kick = 0;
     pthread_mutex_lock(&w_idle_mu);
-    pthread_cond_signal(&w_idle_cv);
+    if (w_idle_n > w_idle_wake) { w_idle_wake++; pthread_cond_signal(&w_idle_cv); }
+    else if (w_polling && !w_poll_kicked) kick = w_poll_kicked = 1;
+    if (kick) w_poll_kick();
     pthread_mutex_unlock(&w_idle_mu);
   }
+}
+/* Tasks wait on sockets and no worker is free to notice: wake one, before
+   this one runs a task that may take long. */
+static inline void w_poll_cover(void) {
+  if (__atomic_load_n(&w_poll_fd, __ATOMIC_ACQUIRE) < 0) return;
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* a wait counted here, then w_nidle; a worker going idle, the other way round */
+  if (__atomic_load_n(&w_nidle, __ATOMIC_SEQ_CST) > 0 && !__atomic_load_n(&w_polling, __ATOMIC_SEQ_CST) && w_poll_open()) w_wake_one();
 }
 
 /* Make a fiber runnable. A worker puts it in its runnext slot, moving what
@@ -2647,9 +2687,14 @@ W_RT WFiber *w_find_work(WWorker *w, int steal_next) {
   WFiber *f;
   /* now and then the global queue first, so it is not starved by a ring
      that never empties */
-  if (++w->tick % W_GLOBAL_EVERY == 0 && (f = w_global_pop())) return f;
+  if (++w->tick % W_GLOBAL_EVERY == 0) {
+    if ((f = w_global_pop())) return f;
+    if (w_poll_open() && (f = w_poll_net(w, 0))) return f;
+  }
   if ((f = w_take(w))) return f;
   if ((f = w_global_pop())) return f;
+  /* a worker waiting in the poller has the events, if there are any */
+  if (!__atomic_load_n(&w_polling, __ATOMIC_ACQUIRE) && w_poll_open() && (f = w_poll_net(w, 0))) return f;
   if ((f = w->yielded)) { W_ST(&w->yielded, f->next); f->next = NULL; return f; }
   int n = W_LD(&w_nworkers);
   for (int k = 1; k < n; k++) {
@@ -2679,13 +2724,27 @@ W_RT WFiber *w_spin(WWorker *w, int is_main) {
     if (is_main && __atomic_load_n(&w_main_done, __ATOMIC_ACQUIRE)) break;
     if (w_any_work() && (f = w_find_work(w, now - t0 >= W_SPIN_NEXT_NS))) break;
     for (int i = 0; i < 32; i++) w_cpu_relax();
-    if ((++spins & 15) == 0) now = w_real_ns();
+    if ((++spins & 15) == 0) {
+      now = w_real_ns();
+      if (!__atomic_load_n(&w_polling, __ATOMIC_ACQUIRE) && w_poll_open() && (f = w_poll_net(w, 0))) break;
+    }
   }
   __atomic_fetch_sub(&w_nspinning, 1, __ATOMIC_SEQ_CST);
   /* it found work while others skipped waking anyone: if there is more,
      wake a worker for it */
   if (f && w_any_work()) w_wake_one();
   return f;
+}
+
+/* Wait on w_idle_cv, with w_idle_mu held, until told to wake or `ts`. */
+static int w_idle_wait(const struct timespec *ts) {
+  int rc = 0;
+  w_idle_n++;
+  while (!w_idle_wake && !__atomic_load_n(&w_main_done, __ATOMIC_ACQUIRE) && rc != ETIMEDOUT)
+    rc = ts ? pthread_cond_timedwait(&w_idle_cv, &w_idle_mu, ts) : pthread_cond_wait(&w_idle_cv, &w_idle_mu);
+  w_idle_n--;
+  if (w_idle_wake) { w_idle_wake--; rc = 0; }
+  return rc;
 }
 
 W_RT void w_sched_loop(WWorker *w, int is_main) {
@@ -2704,7 +2763,7 @@ W_RT void w_sched_loop(WWorker *w, int is_main) {
         /* Every worker idle, nothing runnable, nothing waiting on I/O or a
            timer: no task can ever wake another. Confirm after a short wait,
            then report the deadlock instead of hanging. */
-        int quiet = idle == __atomic_load_n(&w_nworkers, __ATOMIC_ACQUIRE) && __atomic_load_n(&w_io_waiters, __ATOMIC_SEQ_CST) == 0;
+        int quiet = idle == __atomic_load_n(&w_nworkers, __ATOMIC_ACQUIRE) && !w_io_waiting();
         if (quiet && w_virtual && __atomic_load_n(&w_tm_count, __ATOMIC_SEQ_CST) > 0) {
           /* virtual time: every task is blocked and none on I/O, so the
              clock jumps to the next timer. This worker is the last to go
@@ -2719,19 +2778,28 @@ W_RT void w_sched_loop(WWorker *w, int is_main) {
           struct timeval tv; gettimeofday(&tv, NULL);
           struct timespec ts = { tv.tv_sec, (long)tv.tv_usec * 1000 + 100000000L };
           if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-          int rc = pthread_cond_timedwait(&w_idle_cv, &w_idle_mu, &ts);
+          int rc = w_idle_wait(&ts);
           if (rc == ETIMEDOUT && !w_any_work()
               && __atomic_load_n(&w_nidle, __ATOMIC_SEQ_CST) == __atomic_load_n(&w_nworkers, __ATOMIC_ACQUIRE)
-              && __atomic_load_n(&w_io_waiters, __ATOMIC_SEQ_CST) == 0 && __atomic_load_n(&w_tm_count, __ATOMIC_SEQ_CST) == 0
+              && !w_io_waiting() && __atomic_load_n(&w_tm_count, __ATOMIC_SEQ_CST) == 0
               && !__atomic_load_n(&w_main_done, __ATOMIC_ACQUIRE))
             w_fatal_c("all tasks are blocked (deadlock)", "every task is waiting");
+        } else if (!w_polling && w_poll_open()) {
+          __atomic_store_n(&w_polling, 1, __ATOMIC_SEQ_CST);
+          pthread_mutex_unlock(&w_idle_mu);
+          f = w_poll_net(w, 1);
+          pthread_mutex_lock(&w_idle_mu);
+          __atomic_store_n(&w_polling, 0, __ATOMIC_SEQ_CST);
+          w_poll_kicked = 0;
         } else
-          pthread_cond_wait(&w_idle_cv, &w_idle_mu);
+          w_idle_wait(NULL);
       }
       __atomic_fetch_sub(&w_nidle, 1, __ATOMIC_SEQ_CST);
       pthread_mutex_unlock(&w_idle_mu);
-      continue;
+      if (!f) continue;
+      if (w_rq_len(w)) w_wake_one();
     }
+    w_poll_cover();
     if (!f->map) w_fiber_stack(f);
     w->current = f; w_stk_get()->arena = f->arena;
     w_switch(&w->sched, f, 0);
@@ -2874,13 +2942,14 @@ W_RT void w_yield(void) {
   if (!w || !w->current || w->current->in_cb || w->current->in_update) return;
   w_park(w_yield_after, w->current);
 }
-W_RT void w_wake(WFiber *f) {
-  int old = __atomic_exchange_n(&f->park_state, W_NOTIFIED, __ATOMIC_ACQ_REL);
-  if (old == W_PARKED) {
-    __atomic_store_n(&f->park_state, W_RUNNING, __ATOMIC_RELEASE);
-    w_ready(f);
-  }
+/* Whether f, just told to wake, was parked, so that the caller now has to
+   make it runnable; if not, it will do that itself as it parks. */
+static int w_wake_claim(WFiber *f) {
+  if (__atomic_exchange_n(&f->park_state, W_NOTIFIED, __ATOMIC_ACQ_REL) != W_PARKED) return 0;
+  __atomic_store_n(&f->park_state, W_RUNNING, __ATOMIC_RELEASE);
+  return 1;
 }
+W_RT void w_wake(WFiber *f) { if (w_wake_claim(f)) w_ready(f); }
 
 void w_fiber_main(WFiber *f) {
 #ifdef W_ASAN
@@ -2936,6 +3005,7 @@ W_RT void w_main_finished(void) {
   pthread_mutex_lock(&w_idle_mu);
   __atomic_store_n(&w_main_done, 1, __ATOMIC_RELEASE);
   pthread_cond_broadcast(&w_idle_cv);
+  if (w_polling) w_poll_kick();
   pthread_mutex_unlock(&w_idle_mu);
 }
 #endif /* !LIMEN_WASM */
@@ -4225,10 +4295,16 @@ W_RT int w_parse_addr(WStr *a, char *host, size_t hn, int *port) {
 #endif
 #ifndef LIMEN_WASM /* the poller, sockets, TLS and waiting for stdin: the WebAssembly build has its own (end of this file) */
 int w_poll_fd = -1;
+#ifdef W_KQUEUE
+#define W_KICK_ID ((uintptr_t)1)   /* w_poll_kick's event: a number of its own, as filters do not share them */
+#else
+static int w_kick_fd = -1;
+#endif
 pthread_once_t w_poll_once = PTHREAD_ONCE_INIT;
 WFdState w_fds[W_MAX_FD];
-pthread_mutex_t w_fd_mu[W_FD_LOCKS];
-W_RT pthread_mutex_t *w_fd_lock(int fd) { return &w_fd_mu[fd % W_FD_LOCKS]; }
+/* held for a few steps, or an epoll_ctl, and never while a task waits */
+static inline void w_fd_lock(WFdState *st) { while (__atomic_exchange_n(&st->lock, 1, __ATOMIC_ACQUIRE)) sched_yield(); }
+static inline void w_fd_unlock(WFdState *st) { __atomic_store_n(&st->lock, 0, __ATOMIC_RELEASE); }
 
 /* ---------- a test's own network ----------
    A test that takes `net: virtual Net` or `listen: virtual Listen` has a
@@ -4375,54 +4451,100 @@ static void w_mem_free(int fd) {
 }
 static WFdState *w_fd_state(int fd) { return w_is_mem(fd) ? &w_mem_end(fd)->st : &w_fds[fd]; }
 
-W_RT void w_fd_event(int fd, int readable, int writable) {
+/* Take the tasks waiting on fd that can go on: the reader in *wr and the
+   writer in *ww, for the caller to wake. ended: the other side has closed,
+   or the socket failed, and there may be no other event to say so (see
+   w_conn_drained). */
+static void w_fd_claim(int fd, int readable, int writable, int ended, WFiber **wr, WFiber **ww) {
+  *wr = *ww = NULL;
   if (fd < 0 || (fd >= W_MAX_FD && !w_is_mem(fd))) return;
   WFdState *st = w_fd_state(fd);
-  WFiber *wr = NULL, *ww = NULL;
-  pthread_mutex_lock(w_fd_lock(fd));
+  w_fd_lock(st);
+  if (ended) __atomic_store_n(&st->ended, 1, __ATOMIC_RELEASE);
   /* a waiter whose token was claimed by its cancellation removes itself */
-  if (readable) { if (st->r) { if (w_tok_claim(st->rt, 0)) wr = st->r; st->r = NULL; st->rt = NULL; } else st->rready = 1; }
-  if (writable) { if (st->w) { if (w_tok_claim(st->wt, 0)) ww = st->w; st->w = NULL; st->wt = NULL; } else st->wready = 1; }
-  pthread_mutex_unlock(w_fd_lock(fd));
+  if (readable) { if (st->r) { if (w_tok_claim(st->rt, 0)) *wr = st->r; st->r = NULL; st->rt = NULL; } else st->rready = 1; }
+  if (writable) { if (st->w) { if (w_tok_claim(st->wt, 0)) *ww = st->w; st->w = NULL; st->wt = NULL; } else st->wready = 1; }
+  w_fd_unlock(st);
+}
+W_RT void w_fd_event(int fd, int readable, int writable) {
+  WFiber *wr, *ww;
+  w_fd_claim(fd, readable, writable, 0, &wr, &ww);
   if (wr) w_wake(wr);
   if (ww) w_wake(ww);
 }
 
-W_RT void *w_poller(void *arg) {
-  (void)arg;
-  for (;;) {
-#ifdef W_KQUEUE
-    struct kevent evs[256];
-    int n = kevent(w_poll_fd, NULL, 0, evs, 256, NULL);
-    for (int i = 0; i < n; i++) {
-      int fd = (int)evs[i].ident;
-      int bad = (evs[i].flags & (EV_EOF | EV_ERROR)) != 0;
-      w_fd_event(fd, evs[i].filter == EVFILT_READ || bad, evs[i].filter == EVFILT_WRITE || bad);
-    }
-#else
-    struct epoll_event evs[256];
-    int n = epoll_wait(w_poll_fd, evs, 256, -1);
-    for (int i = 0; i < n; i++) {
-      uint32_t e = evs[i].events;
-      w_fd_event(evs[i].data.fd, (e & (EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR)) != 0, (e & (EPOLLOUT | EPOLLHUP | EPOLLERR)) != 0);
-    }
-#endif
-  }
-  return NULL;
-}
 W_RT void w_poll_start(void) {
-  for (int i = 0; i < W_FD_LOCKS; i++) pthread_mutex_init(&w_fd_mu[i], NULL);
 #ifdef W_KQUEUE
   int pfd = kqueue();
+  struct kevent ev;
+  EV_SET(&ev, W_KICK_ID, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+  if (pfd >= 0 && kevent(pfd, &ev, 1, NULL, 0, NULL) < 0) pfd = -1;
 #else
   int pfd = epoll_create1(EPOLL_CLOEXEC);
+  w_kick_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  struct epoll_event ev;
+  ev.events = EPOLLIN | EPOLLET;
+  ev.data.fd = w_kick_fd;
+  if (pfd >= 0 && (w_kick_fd < 0 || epoll_ctl(pfd, EPOLL_CTL_ADD, w_kick_fd, &ev) < 0)) pfd = -1;
 #endif
   if (pfd < 0) { fputs("panic: cannot create the socket poller\n", stderr); exit(1); }
   /* published atomically: closing a socket reads it without pthread_once */
   __atomic_store_n(&w_poll_fd, pfd, __ATOMIC_RELEASE);
-  pthread_t th;
-  pthread_create(&th, NULL, w_poller, NULL);
-  pthread_detach(th);
+}
+/* Make the worker waiting in the poller come out of it. */
+W_RT void w_poll_kick(void) {
+#ifdef W_KQUEUE
+  struct kevent ev;
+  EV_SET(&ev, W_KICK_ID, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+  kevent(w_poll_fd, &ev, 1, NULL, 0, NULL);
+#else
+  uint64_t one = 1;   /* edge-triggered: each write is an event, and nobody has to read it */
+  ssize_t k = write(w_kick_fd, &one, sizeof one);
+  (void)k;
+#endif
+}
+/* Whether a task may be waiting on a socket. */
+W_RT int w_poll_open(void) { return __atomic_load_n(&w_poll_fd, __ATOMIC_ACQUIRE) >= 0 && w_io_waiting(); }
+/* The tasks whose sockets are ready, put on w's ring behind those already
+   there (its own thread calls this), and the ring's next. No more than the
+   ring has room for: what overflows goes to the global queue, which has to
+   wait for as long as the ring is refilled. block: wait for an event or a
+   kick. */
+#define W_POLL_BATCH 64
+W_RT WFiber *w_poll_net(WWorker *w, int block) {
+  int any = 0;
+  if (w_rq_len(w) > W_RQ - 2 * W_POLL_BATCH) return NULL;
+#ifdef W_KQUEUE
+  struct kevent evs[W_POLL_BATCH];
+  struct timespec zero = { 0, 0 };
+  int n = kevent(w_poll_fd, NULL, 0, evs, W_POLL_BATCH, block ? NULL : &zero);
+#else
+  struct epoll_event evs[W_POLL_BATCH];
+  int n = epoll_wait(w_poll_fd, evs, W_POLL_BATCH, block ? -1 : 0);
+#endif
+  for (int i = 0; i < n; i++) {
+    WFiber *t[2];
+#ifdef W_KQUEUE
+    if (evs[i].filter == EVFILT_USER) continue;
+    int bad = (evs[i].flags & (EV_EOF | EV_ERROR)) != 0;
+    w_fd_claim((int)evs[i].ident, evs[i].filter == EVFILT_READ || bad, evs[i].filter == EVFILT_WRITE || bad, bad, &t[0], &t[1]);
+#else
+    if (evs[i].data.fd == w_kick_fd) continue;
+    uint32_t e = evs[i].events;
+    w_fd_claim(evs[i].data.fd, (e & (EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR)) != 0, (e & (EPOLLOUT | EPOLLHUP | EPOLLERR)) != 0,
+               (e & (EPOLLRDHUP | EPOLLHUP | EPOLLERR)) != 0, &t[0], &t[1]);
+#endif
+    for (int j = 0; j < 2; j++) {
+      if (!t[j] || !w_wake_claim(t[j])) continue;
+      t[j]->next = NULL;
+      w_rq_put(w, t[j]);
+      any = 1;
+    }
+  }
+  if (!any) return NULL;
+  WFiber *f = w_take(w);
+  if (f && !block && w_rq_len(w)) w_wake_one();
+  return f;
 }
 
 /* Park until fd may be ready in that direction. Returns -1 if another task
@@ -4435,10 +4557,10 @@ W_RT int w_wait_fd(int fd, int write) { return w_wait_fd_until(fd, write, 0); }
    task then takes itself off the descriptor, as a cancelled one does. */
 W_RT int w_wait_fd_until(int fd, int write, int64_t at) {
   if (fd < 0 || (fd >= W_MAX_FD && !w_is_mem(fd))) return -1;
-  int64_t outside = w_is_mem(fd) ? 0 : 1;   /* a test's own network: only its tasks can wake this one */
+  int outside = w_is_mem(fd) ? 0 : 1;   /* a test's own network: only its tasks can wake this one */
   pthread_once(&w_poll_once, w_poll_start);
   WFdState *st = w_fd_state(fd);
-  pthread_mutex_lock(w_fd_lock(fd));
+  w_fd_lock(st);
   if (!st->registered) {
     int bad;
 #ifdef W_KQUEUE
@@ -4455,35 +4577,35 @@ W_RT int w_wait_fd_until(int fd, int write, int64_t at) {
     ev.data.fd = fd;
     bad = epoll_ctl(w_poll_fd, EPOLL_CTL_ADD, fd, &ev) < 0;
 #endif
-    if (bad) { pthread_mutex_unlock(w_fd_lock(fd)); return -3; }   /* the poller cannot watch it */
+    if (bad) { w_fd_unlock(st); return -3; }   /* the poller cannot watch it */
     st->registered = 1;
   }
   uint8_t *ready = write ? &st->wready : &st->rready;
   WFiber **slot = write ? &st->w : &st->r;
   WSel **tslot = write ? &st->wt : &st->rt;
-  if (*ready) { *ready = 0; pthread_mutex_unlock(w_fd_lock(fd)); return 0; }
-  if (*slot) { pthread_mutex_unlock(w_fd_lock(fd)); return -1; }
-  if (at && w_mono_ns() >= at) { pthread_mutex_unlock(w_fd_lock(fd)); return -4; }
+  if (*ready) { *ready = 0; w_fd_unlock(st); return 0; }
+  if (*slot) { w_fd_unlock(st); return -1; }
+  if (at && w_mono_ns() >= at) { w_fd_unlock(st); return -4; }
   WSel tok;
   WTimer t;
-  if (!w_wait_begin(&tok)) { pthread_mutex_unlock(w_fd_lock(fd)); return -2; }
-  __atomic_fetch_add(&w_io_waiters, outside, __ATOMIC_SEQ_CST);
+  if (!w_wait_begin(&tok)) { w_fd_unlock(st); return -2; }
+  w_fd_waits(outside);
   *slot = w_current(); *tslot = &tok;
-  pthread_mutex_unlock(w_fd_lock(fd));
+  w_fd_unlock(st);
   if (at) {
     memset(&t, 0, sizeof t);
     t.at = at; t.pos = -1; t.f = w_current(); t.sel = &tok; t.idx = 1;
     w_tm_add(&t);
   }
   w_park_now();
+  w_fd_waits(-outside);
   w_wait_end();
-  __atomic_fetch_sub(&w_io_waiters, outside, __ATOMIC_SEQ_CST);
   if (at) w_tm_remove(&t);
   int fired = w_tok_fired(&tok);
   if (fired == W_CANCEL || fired == 1) {
-    pthread_mutex_lock(w_fd_lock(fd));
+    w_fd_lock(st);
     if (*tslot == &tok) { *slot = NULL; *tslot = NULL; }
-    pthread_mutex_unlock(w_fd_lock(fd));
+    w_fd_unlock(st);
     return fired == 1 ? -4 : -2;
   }
   return 0;
@@ -4497,9 +4619,11 @@ W_RT void w_fd_wake_all(int fd) { w_fd_event(fd, 1, 1); }
 W_RT void w_sock_release_fd(int fd) {
   if (w_is_mem(fd)) { w_mem_free(fd); return; }
   if (fd >= 0 && fd < W_MAX_FD && __atomic_load_n(&w_poll_fd, __ATOMIC_ACQUIRE) >= 0) {
-    pthread_mutex_lock(w_fd_lock(fd));
-    memset(&w_fds[fd], 0, sizeof(WFdState));
-    pthread_mutex_unlock(w_fd_lock(fd));
+    WFdState *st = &w_fds[fd];
+    w_fd_lock(st);
+    st->r = st->w = NULL; st->rt = st->wt = NULL;
+    st->rready = st->wready = st->registered = st->ended = 0;
+    w_fd_unlock(st);
   }
   if (fd >= 0) close(fd);
 }
@@ -4792,7 +4916,14 @@ W_RT WIo Cap_net_connect(WCap *n, WStr *addr) {
 W_RT ssize_t w_conn_step(WCap *c, int fd, int wr, char *buf, size_t n, int *dir, char *err, size_t en) {
   if (c->tls) return w_tls_step(c, wr, buf, n, dir, err, en);
   for (;;) {
+#if defined(__linux__) && !defined(W_TSAN)
+    /* the socket calls, which cost less than read and write, and without
+       the C library's part: a check for pthread_cancel, never used here */
+    ssize_t k = w_is_mem(fd) ? (wr ? w_mem_write(fd, buf, n) : w_mem_read(fd, buf, n)) :
+      wr ? syscall(SYS_sendto, fd, buf, n, MSG_NOSIGNAL, NULL, 0) : syscall(SYS_recvfrom, fd, buf, n, 0, NULL, NULL);
+#else
     ssize_t k = w_is_mem(fd) ? (wr ? w_mem_write(fd, buf, n) : w_mem_read(fd, buf, n)) : wr ? write(fd, buf, n) : read(fd, buf, n);
+#endif
     if (k >= 0) return k;
     if (errno == EINTR) continue;
     if (errno == EAGAIN || errno == EWOULDBLOCK) { *dir = wr; return -1; }
@@ -4833,29 +4964,54 @@ W_RT WIo Cap_conn_write_within(WCap *c, WCap *clock, int64_t ms, WStr *s) {
   (void)clock;
   return Cap_conn_write_until(c, s, w_deadline_ms(ms < 0 ? 0 : ms), ms);
 }
+#define W_READ_BYTES 65536
+/* This thread's buffer for reading into. Only until the task waits: it may
+   go on on another thread. */
+static __thread char *w_read_buf_tls;
+W_TLS_FN char *w_read_buf(void) {
+  if (!w_read_buf_tls) w_read_buf_tls = (char *)w_raw(W_READ_BYTES);
+  return w_read_buf_tls;
+}
+/* The last read took everything the socket had, and what comes later is an
+   event for the poller to report: wait for it, rather than ask for data
+   that is not there. Not once the other side has closed, which may have
+   been reported together with that data. */
+static int w_conn_drained(WCap *c, int fd) {
+#ifdef LIMEN_WASM
+  (void)c; (void)fd;
+  return 0;
+#else
+  return c->drained && !c->tls && fd < W_MAX_FD && !__atomic_load_n(&w_fds[fd].ended, __ATOMIC_ACQUIRE);
+#endif
+}
 W_RT WIo Cap_conn_read_until(WCap *c, int64_t at, int64_t ms) {
   int fd = w_sock_enter(c);
   if (fd < 0) return io_err(2, "connection is closed");
-  char *buf = (char *)w_raw(65536);
   int held = 0, cancelled = 0;
   WIo r;
   char err[300];
   for (;;) {
     int dir = 0;
-    ssize_t n = w_conn_step(c, fd, 0, buf, 65536, &dir, err, sizeof err);
-    if (n >= 0 && !w_sock_closing(c)) { r = io_ok(Str_from(buf, n)); break; }
+    /* the thread's own buffer: a waiting task holds none */
+    char *buf = w_read_buf();
+    ssize_t n = w_conn_drained(c, fd) ? -1 : w_conn_step(c, fd, 0, buf, W_READ_BYTES, &dir, err, sizeof err);
+    if (n >= 0 && !w_sock_closing(c)) {
+      c->drained = n > 0 && n < W_READ_BYTES && !c->tls;
+      r = io_ok(Str_from(buf, n));
+      break;
+    }
     if (n == -1 && !w_sock_closing(c)) {
       if (!w_sock_claim(&c->reading, &held)) { r = io_err(2, "another task is already reading this connection"); break; }
       int wr = w_conn_wait_until(fd, 0, dir, at);
       if (wr == -2) { cancelled = 1; break; }
       if (wr == -4) { r = w_timed_out(ms); break; }
       if (wr < 0) { r = io_err(2, "another task is already reading this connection"); break; }
+      c->drained = 0;
       continue;
     }
     r = w_sock_closing(c) ? io_err(2, "connection is closed") : io_err(2, err);
     break;
   }
-  free(buf);
   w_sock_unclaim(&c->reading, held);
   w_sock_leave(c);
   if (cancelled) w_cancel_unwind();

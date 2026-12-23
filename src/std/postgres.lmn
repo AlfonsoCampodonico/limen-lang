@@ -167,7 +167,7 @@ pub fn connect(net: Net, rand: Rand, address: Str, weak_login: Bool = false) -> 
         return Err(Failed("postgres: the address starts with postgres://, not {u.scheme}://"))
     }
     let user = url.decode(u.user) ?? u.user
-    let password = url.decode(u.password) ?? u.password
+    let password = url.decode(u.password.reveal()) ?? u.password.reveal()
     if user == "" {
         return Err(Failed("postgres: the address names no user"))
     }
