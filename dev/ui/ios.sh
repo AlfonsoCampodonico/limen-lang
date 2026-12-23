@@ -64,9 +64,25 @@ cat > "$app/Info.plist" <<'P'
 </dict></plist>
 P
 codesign -s - --force "$out/Limen.app" 2> /dev/null
-# A program macOS has not seen before makes itself known as it starts, and
-# the system may be asked for its screen before that is done: it then says
-# "Client is not a UIKit application", and UIKit ends the program.
+# (so that the Mac's own services know the app before it starts)
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$out/Limen.app"
+said=$out/said
 # iOS shuts every program in by itself, and there Limen's own sandbox stays out
-exec "$app/MacOS/Limen" --no-sandbox --grant ui=window --grant ui=files --grant ui=clipboard "$@"
+run() {
+  status=0
+  "$app/MacOS/Limen" --no-sandbox --grant ui=window --grant ui=files --grant ui=clipboard "$@" 2> "$said" &
+  # (it ends with this script, as when a test gives up on it)
+  trap "kill $! 2> /dev/null; exit 1" HUP INT TERM ALRM
+  wait $! || status=$?
+}
+# At the first start of an app from a new place macOS now and then takes the
+# process for no app at all ("Client is not a UIKit application" in its log),
+# gives it no screen, and UIKit ends it. No step of the script has run then,
+# and the next start works: start it once more, for that failure alone.
+run "$@"
+if [ $status != 0 ] && grep -q _mainSceneIdentifier "$said"; then
+  echo "ios.sh: macOS gave the app no screen at its first start; starting it again" >&2
+  run "$@"
+fi
+cat "$said" >&2
+exit $status
