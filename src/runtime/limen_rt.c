@@ -3834,6 +3834,7 @@ W_RT WFiber *w_find_work(WWorker *w, int steal_next) {
    W_SPIN_NEXT_NS, so the worker that readied it usually runs it itself. */
 #define W_SPIN_NS 50000
 #define W_SPIN_NEXT_NS 5000
+#define W_SPIN_UI_NS 6000   /* longer than that, so a task left in runnext is still taken */
 W_RT WFiber *w_spin(WWorker *w, int is_main, int counted) {
   int n = __atomic_load_n(&w_nworkers, __ATOMIC_ACQUIRE);
   if (!counted) {
@@ -3844,7 +3845,9 @@ W_RT WFiber *w_spin(WWorker *w, int is_main, int counted) {
   WFiber *f = NULL;
   int64_t t0 = w_real_ns(), now = t0;
   unsigned spins = 0;
-  while (now - t0 < W_SPIN_NS) {
+  /* a program with a window waits for a person, who takes far longer */
+  int64_t most = g_ui && w_ui_hooks ? W_SPIN_UI_NS : W_SPIN_NS;
+  while (now - t0 < most) {
     if (is_main && __atomic_load_n(&w_main_done, __ATOMIC_ACQUIRE)) break;
     if (w_any_work() && (f = w_find_work(w, now - t0 >= W_SPIN_NEXT_NS))) break;
     for (int i = 0; i < 32; i++) w_cpu_relax();

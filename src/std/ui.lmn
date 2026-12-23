@@ -163,7 +163,9 @@ pub struct Picture {
 
 // A picture so wide and tall. What goes past its edges is not seen.
 pub fn picture(width: Float, height: Float, shapes: List[Shape]) -> Picture {
-    Picture { width: width, height: height, drawn: lines(shapes) }
+    let mut drawn = ""
+    lines(shapes, mut drawn)
+    Picture { width: width, height: height, drawn: drawn }
 }
 
 // Where words are from their place.
@@ -537,34 +539,58 @@ fn face[M](n: Node[M]) -> Face {
 
 // A drawing as the backends know it (limen_ui_draw.h).
 fn traced(d: Sketch) -> Bytes {
-    (number(d.width) + number(d.height) + lines(d.shapes)).to_bytes()
+    let mut out = "{near(d.width)} {near(d.height)} "
+    lines(d.shapes, mut out)
+    out.to_bytes()
 }
 
-fn lines(shapes: List[Shape]) -> Str {
-    let mut out: List[Str] = []
+// Each shape at the end of the one text: there may be hundreds, many times a
+// second.
+fn lines(shapes: List[Shape], mut out: Str) {
     for s in shapes {
-        out.push(match s {
-            Stroke(at, w, ink) => "s " + number(w) + coloured(ink, 1.0) + points(at),
-            Fill(at, ink) => "f " + coloured(ink, 1.0) + points(at),
-            Box(x, y, w, h, ink) => "b " + number(x) + number(y) + number(w) + number(h) + coloured(ink, 1.0),
-            Disc(x, y, r, ink) => "d " + number(x) + number(y) + number(r) + coloured(ink, 1.0),
-            Ring(x, y, r, w, ink) => "o " + number(x) + number(y) + number(r) + number(w) + coloured(ink, 1.0),
-            Words(x, y, text, size, side, ink) => written(x, y, text, size, 0, side, ink),
-            Lettered(x, y, text, size, bold, italic, side, ink) => written(x, y, text, size, face_of(bold, italic), side, ink),
-            Placed(x, y, p) => "p " + number(x) + number(y) + number(p.width) + number(p.height) + "{p.drawn.len()} {p.drawn} ",
-            Within(x, y, w, h, inner) => "( " + number(x) + number(y) + number(w) + number(h) + lines(inner) + ") ",
-        })
+        match s {
+            Stroke(at, w, ink) => {
+                let (c, much) = coloured(ink)
+                out = out + "s {near(w)} {c} {near(much)} {at.len()} "
+                points(at, mut out)
+            },
+            Fill(at, ink) => {
+                let (c, much) = coloured(ink)
+                out = out + "f {c} {near(much)} {at.len()} "
+                points(at, mut out)
+            },
+            Box(x, y, w, h, ink) => {
+                let (c, much) = coloured(ink)
+                out = out + "b {near(x)} {near(y)} {near(w)} {near(h)} {c} {near(much)} "
+            },
+            Disc(x, y, r, ink) => {
+                let (c, much) = coloured(ink)
+                out = out + "d {near(x)} {near(y)} {near(r)} {c} {near(much)} "
+            },
+            Ring(x, y, r, w, ink) => {
+                let (c, much) = coloured(ink)
+                out = out + "o {near(x)} {near(y)} {near(r)} {near(w)} {c} {near(much)} "
+            },
+            Words(x, y, text, size, side, ink) => written(x, y, text, size, 0, side, ink, mut out),
+            Lettered(x, y, text, size, bold, italic, side, ink) => written(x, y, text, size, face_of(bold, italic), side, ink, mut out),
+            Placed(x, y, p) => { out = out + "p {near(x)} {near(y)} {near(p.width)} {near(p.height)} {p.drawn.len()} {p.drawn} " },
+            Within(x, y, w, h, inner) => {
+                out = out + "( {near(x)} {near(y)} {near(w)} {near(h)} "
+                lines(inner, mut out)
+                out = out + ") "
+            },
+        }
     }
-    out.join("")
 }
 
-fn written(x: Float, y: Float, text: Str, size: Float, face: Int, side: Side, ink: Ink) -> Str {
+fn written(x: Float, y: Float, text: Str, size: Float, face: Int, side: Side, ink: Ink, mut out: Str) {
     let on = match side {
         Beside => 0,
         Around => 1,
         Before => 2,
     }
-    "w " + number(x) + number(y) + number(size) + "{on} {face} " + coloured(ink, 1.0) + "{text.len()} {text} "
+    let (c, much) = coloured(ink)
+    out = out + "w {near(x)} {near(y)} {near(size)} {on} {face} {c} {near(much)} {text.len()} {text} "
 }
 
 // 1 for bold and 2 for italic.
@@ -572,36 +598,36 @@ fn face_of(bold: Bool, italic: Bool) -> Int {
     (if bold { 1 } else { 0 }) + (if italic { 2 } else { 0 })
 }
 
-fn points(at: List[(Float, Float)]) -> Str {
-    "{at.len()} " + at.map(|p| number(p.0) + number(p.1)).join("")
+fn points(at: List[(Float, Float)], mut out: Str) {
+    for p in at { out = out + "{near(p.0)} {near(p.1)} " }
 }
 
 // Nothing is drawn at a place that is no number, or out of all reach.
-fn number(x: Float) -> Str {
-    if !(x > -1000000.0 && x < 1000000.0) { return "0 " }
-    // most are whole, and those are much quicker to write
-    let n = x.to_int()
-    if n.to_float() == x { "{n} " } else { "{x} " }
+fn near(x: Float) -> Float {
+    if x > -1000000.0 && x < 1000000.0 { x } else { 0.0 }
 }
 
-fn coloured(ink: Ink, much: Float) -> Str {
-    let own = |n: Int| "{n} " + number(much)
+// A colour's number for the backends, and how much of it.
+fn coloured(ink: Ink) -> (Int, Float) {
     match ink {
-        Plain => own(-1),
-        Faint => own(-2),
-        Accent => own(-3),
-        Red => own(-4),
-        Orange => own(-5),
-        Yellow => own(-6),
-        Green => own(-7),
-        Blue => own(-8),
-        Purple => own(-9),
-        Grey => own(-10),
-        Paper => own(-11),
-        Pink => own(-12),
-        Teal => own(-13),
-        Rgb(r, g, b) => own(r.max(0).min(255) * 65536 + g.max(0).min(255) * 256 + b.max(0).min(255)),
-        Sheer(i, x) => coloured(i, much * x),
+        Plain => (-1, 1.0),
+        Faint => (-2, 1.0),
+        Accent => (-3, 1.0),
+        Red => (-4, 1.0),
+        Orange => (-5, 1.0),
+        Yellow => (-6, 1.0),
+        Green => (-7, 1.0),
+        Blue => (-8, 1.0),
+        Purple => (-9, 1.0),
+        Grey => (-10, 1.0),
+        Paper => (-11, 1.0),
+        Pink => (-12, 1.0),
+        Teal => (-13, 1.0),
+        Rgb(r, g, b) => (r.max(0).min(255) * 65536 + g.max(0).min(255) * 256 + b.max(0).min(255), 1.0),
+        Sheer(i, x) => {
+            let (c, much) = coloured(i)
+            (c, much * x)
+        },
     }
 }
 
@@ -740,7 +766,7 @@ fn dress(mut o: Out, id: Int, a: Face, b: Face) {
 
 // A canvas's field as the backends know it.
 fn placed(e: Edit) -> List[Str] {
-    [number(e.x), number(e.y), number(e.width), number(e.height), "{e.from}", "{e.to}", "{face_of(e.bold, e.italic)}", e.text] + e.takes
+    ["{near(e.x)}", "{near(e.y)}", "{near(e.width)}", "{near(e.height)}", "{e.from}", "{e.to}", "{face_of(e.bold, e.italic)}", e.text] + e.takes
 }
 
 fn make[M](n: Node[M], mut o: Out) -> Shown[M] {
@@ -901,8 +927,10 @@ fn draw[M](panes: List[Pane[M]], n: Node[M], mut o: Out) -> List[Pane[M]] {
 }
 
 fn pane[M](was: Option[Pane[M]], id: Int, key: Str, title: Str, n: Node[M], mut o: Out) -> Pane[M] {
-    let fields = sent(menus(n))
-    if fields != (was.map(|p| p.menus) ?? []) {
+    let mut fields = was.map(|p| p.menus) ?? []
+    // seldom new, and there may be hundreds of lines
+    if !as_sent(n, fields) {
+        fields = sent(menus(n))
         op(mut o, ["M", "{id}"] + fields)
     }
     let bar = sent(tools(n))
@@ -1047,6 +1075,50 @@ fn sent[M](lines: List[Choosable[M]]) -> List[Str] {
         out.push(how)
     }
     out
+}
+
+// Whether the menus are as they went to the window: `sent(menus(n)) == had`,
+// without the lists.
+fn as_sent[M](n: Node[M], had: List[Str]) -> Bool {
+    match n {
+        Menus(ms, _) => {
+            let mut at = 0
+            for m in ms {
+                if !menu_as(m, had, mut at) { return false }
+            }
+            at == had.len()
+        },
+        Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) => as_sent(x, had),
+        _ => had.is_empty(),
+    }
+}
+
+// The fields at `at`, which goes past them.
+fn line_as(had: List[Str], mut at: Int, kind: Str, text: Str, keys: Str, how: Str) -> Bool {
+    let i = at
+    at = at + 4
+    at <= had.len() && had[i] == kind && had[i + 1] == text && had[i + 2] == keys && had[i + 3] == how
+}
+
+fn menu_as[M](m: Menu[M], had: List[Str], mut at: Int) -> Bool {
+    let Menu(title, entries) = m
+    if !line_as(had, mut at, "<", title, "", "u") { return false }
+    for e in entries {
+        if !entry_as(e, true, had, mut at) { return false }
+    }
+    line_as(had, mut at, ">", "", "", "")
+}
+
+fn entry_as[M](e: Entry[M], on: Bool, had: List[Str], mut at: Int) -> Bool {
+    match e {
+        Item(text, keys, _) => line_as(had, mut at, "i", text, keys, if on { "u" } else { "" }),
+        Tick(text, keys, ticked, _) => line_as(had, mut at, "k", text, keys, if on {
+            if ticked { "ut" } else { "u" }
+        } else if ticked { "t" } else { "" }),
+        Off(x) => entry_as(x, false, had, mut at),
+        Line => line_as(had, mut at, "-", "", "", ""),
+        Submenu(m) => menu_as(m, had, mut at),
+    }
 }
 
 fn listed[M](m: Menu[M], mut out: List[Choosable[M]]) {
