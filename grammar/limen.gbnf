@@ -44,8 +44,8 @@ forall   ::= "for" sp1 "all" sp "(" ws param (isep param)* (ws ",")? ws ")" sp
 fuzz     ::= "fuzz" sp1 plainstr sp tparams? forall ("from" sp "[" ws (args ws)? "]" sp)? block
 bench    ::= "bench" sp1 plainstr sp tparams? block
 tparams  ::= "(" ws (tparam (isep tparam)* (ws ",")?)? ws ")" sp
-# `clock: virtual Clock`: a clock on virtual time; `net: virtual Net`: a network in memory
-tparam   ::= param | ident sp ":" sp "virtual" sp1 ("Clock" | "Net" | "Listen")
+# `clock: virtual Clock`: a clock on virtual time; `fs: virtual Fs`, `net: virtual Net`: files, a network in memory
+tparam   ::= param | ident sp ":" sp "virtual" sp1 ("Clock" | "Fs" | "Net" | "Listen")
 fn       ::= "fn" sp1 ident sp bgenerics? sp "(" ws (dparam (isep dparam)* (ws ",")?)? ws ")" (sp "->" sp type)? contract* (sp block | sp "\n" ws block)
 # `requires c` and `ensures c`, on the signature's line or one a line after it
 contract ::= (sp1 | sp "\n" ws) ("requires" | "ensures") sp1 expr

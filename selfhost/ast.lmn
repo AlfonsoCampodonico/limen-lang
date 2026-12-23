@@ -361,7 +361,7 @@ pub struct FnDecl {
     // moves them into the body)
     pub fuzz: Option[Expr],
     // the types a test takes as `virtual`: `Clock` in `clock: virtual Clock`,
-    // and `Net`, `Listen`
+    // and `Fs`, `Net`, `Listen`
     pub virtual: List[Str],
     pub table: Option[Table],
     // a property test, `for all (xs: List[Int], n: Int)`: its inputs, which
@@ -869,6 +869,11 @@ fn add_name(n: Str, span: Span, mut out: List[(Str, Span)]) {
 // Interface [i]'s default body for method [m], if it has one.
 pub fn default_body(i: IfaceDecl, m: Str) -> Option[Block] {
     i.bodies.find(|b| b.0 == m).map(|b| b.1)
+}
+
+// Does this test run on virtual time? A `virtual Fs` alone does not ask for it.
+pub fn on_virtual_time(d: FnDecl) -> Bool {
+    d.virtual.any(|t| t != "Fs")
 }
 
 // The word a test is written with.

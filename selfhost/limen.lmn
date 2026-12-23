@@ -1052,7 +1052,7 @@ fn listed_tests(items: List[ast.Item], m: Mode) -> List[Listed] {
                 IFn(d) => match d.test {
                     Some(name) if d.bench == bench => {
                         let fs = d.params.any(|p| match p.ty.desc {
-                            TyName(t, _) => t == "Fs",
+                            TyName(t, _) => t == "Fs" && !d.virtual.contains("Fs"),
                             _ => false,
                         })
                         let chosen = match m.pattern {

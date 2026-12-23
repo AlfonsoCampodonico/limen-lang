@@ -1,0 +1,2 @@
+bench "a" (fs: virtual Fs) {}
+test "b" (a: Fs, b: virtual Fs) {}

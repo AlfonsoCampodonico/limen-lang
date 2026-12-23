@@ -1,2 +1,2 @@
-test "t" (c: virtual Fs) {
+test "t" (c: virtual Rand) {
 }

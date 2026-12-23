@@ -1598,8 +1598,16 @@ W_RT void w_init(int argc, char **argv) {
 #endif
 }
 W_RT WCap *w_root(void) { return cap_new(CAP_ROOT); }
+static void w_vfs_start(void);
 W_RT WCap *Cap_root_field(WCap *root, const char *f) {
   (void)root;
+  /* a test's `virtual Fs`: files in memory (w_vfs_on) */
+  if (strcmp(f, "virtual fs") == 0) {
+    WCap *c = cap_new(CAP_FS);
+    c->root = w_strdup("/");
+    w_vfs_start();
+    return c;
+  }
 #ifndef LIMEN_WASM
   /* a test's `virtual Net` and `virtual Listen`: every address of a network
      of its own (w_mem_net). A test has no other Net or Listen, so all of
@@ -1937,11 +1945,289 @@ W_RT WStr *read_fd(int fd) {
 }
 W_RT WIo w_fs_fail(WFsErr *e);
 W_RT WIo w_fs_fail(WFsErr *e) { return io_err(e->kind, e->msg); }
+/* ---------- a test's files in memory ----------
+   A test that takes `fs: virtual Fs` has files of its own, a tree in this
+   process with "/" as the granted directory. Each Cap_fs_ function hands
+   its work to the w_vfs_ one below once it has checked the capability; the
+   path rules and the messages are limen_sandbox.h's (test-virtual-fs runs
+   both and compares). There are no links, since an Fs cannot make one. */
+typedef struct WVNode {
+  char *name; bool dir;
+  int64_t mtime;                       /* on the test's clock */
+  char *data; size_t len, cap;         /* a file's bytes */
+  struct WVNode **kids; int nkids, ckids;   /* a directory's entries, by name */
+} WVNode;
+static bool w_vfs_on;
+static WVNode w_vfs_root = { .dir = true };
+/* a test's tasks may run on several threads, unless it is on virtual time */
+static pthread_mutex_t w_vfs_mu = PTHREAD_MUTEX_INITIALIZER;
+/* Where a path leads: its directory and name there, and the entry if there is one */
+typedef struct { WVNode *dir, *node; const char *name; char *norm; bool is_root; } WVAt;
+
+static void w_vfs_start(void) {
+  if (!w_vfs_on) w_vfs_root.mtime = Cap_now_ms();
+  w_vfs_on = true;
+}
+/* The entry `name` of d; without one, NULL and in *at where it would go. */
+static WVNode *w_vfs_kid(WVNode *d, const char *name, int *at) {
+  int lo = 0, hi = d->nkids;
+  while (lo < hi) {
+    int mid = (lo + hi) / 2, c = strcmp(d->kids[mid]->name, name);
+    if (c == 0) { *at = mid; return d->kids[mid]; }
+    if (c < 0) lo = mid + 1; else hi = mid;
+  }
+  *at = lo;
+  return NULL;
+}
+static void w_vfs_add(WVNode *d, WVNode *n) {
+  int at;
+  w_vfs_kid(d, n->name, &at);
+  if (d->nkids == d->ckids) { d->ckids = d->ckids ? d->ckids * 2 : 8; d->kids = (WVNode **)w_realloc(d->kids, sizeof(WVNode *) * (size_t)d->ckids); }
+  memmove(d->kids + at + 1, d->kids + at, sizeof(WVNode *) * (size_t)(d->nkids - at));
+  d->kids[at] = n; d->nkids++;
+  d->mtime = Cap_now_ms();
+}
+static void w_vfs_take(WVNode *d, WVNode *n) {
+  int at;
+  if (!w_vfs_kid(d, n->name, &at)) return;
+  memmove(d->kids + at, d->kids + at + 1, sizeof(WVNode *) * (size_t)(--d->nkids - at));
+  d->mtime = Cap_now_ms();
+}
+static WVNode *w_vfs_make(WVNode *d, const char *name, bool dir) {
+  WVNode *n = (WVNode *)w_raw(sizeof(WVNode));
+  memset(n, 0, sizeof *n);
+  n->name = w_strdup(name); n->dir = dir; n->mtime = Cap_now_ms();
+  w_vfs_add(d, n);
+  return n;
+}
+/* only a file or an empty directory is ever freed */
+static void w_vfs_free(WVNode *n) { free(n->name); free(n->data); free(n->kids); free(n); }
+static void w_vfs_put(WVNode *n, const char *data, size_t len) {
+  if (n->len + len > n->cap) { n->cap = n->cap * 2 > n->len + len ? n->cap * 2 : n->len + len; n->data = (char *)w_realloc(n->data, n->cap); }
+  if (len) memcpy(n->data + n->len, data, len);
+  n->len += len;
+}
+/* Walk `rel` from fs's directory, as w_fs_at does on a disk: 0, or -1 with
+   e set. The caller frees at->norm. */
+static int w_vfs_at(WCap *fs, WStr *rel, int how, WVAt *at, WFsErr *e) {
+  memset(at, 0, sizeof *at);
+  size_t len = (size_t)rel->len;
+  if (!(at->norm = w_fs_norm(rel->data, len, e))) return -1;
+  WVNode *d = &w_vfs_root;
+  int k;
+  for (char *p = fs->root + 1; d && *p;) {   /* the directory it holds, maybe gone by now */
+    size_t n = strcspn(p, "/");
+    char *name = w_strndup(p, n);
+    d = w_vfs_kid(d, name, &k);
+    if (d && !d->dir) d = NULL;
+    free(name);
+    p += n + (p[n] == '/');
+  }
+  at->is_root = at->norm[0] == 0;
+  if (!d) { w_fs_missing(e, how, rel->data, len); goto bad; }
+  if (at->is_root) { at->node = d; at->name = "."; return 0; }
+  for (char *p = at->norm;;) {
+    size_t n = strcspn(p, "/");
+    bool last = p[n] == 0;
+    if (n > NAME_MAX) { w_fs_sys(e, rel->data, len, ENAMETOOLONG); goto bad; }
+    p[n] = 0;
+    WVNode *x = w_vfs_kid(d, p, &k);
+    if (last) {
+      if (!x && (how & W_FS_EXIST)) { w_fs_missing(e, 0, rel->data, len); goto bad; }
+      at->dir = d; at->node = x; at->name = p;
+      return 0;
+    }
+    if (!x || !x->dir) { w_fs_missing(e, how, rel->data, len); goto bad; }
+    d = x;
+    p += n + 1;
+  }
+bad:
+  free(at->norm);
+  at->norm = NULL;
+  return -1;
+}
+/* An open that the system refuses is told with the whole path. */
+static void w_vfs_is_dir(WCap *fs, WStr *rel, WFsErr *e) {
+  char *norm = w_fs_norm(rel->data, (size_t)rel->len, e);
+  e->kind = 2;
+  snprintf(e->msg, sizeof e->msg, "%s%s%s: %s", fs->root, norm && norm[0] && fs->root[1] ? "/" : "", norm ? norm : "", strerror(EISDIR));
+  free(norm);
+}
+static WVNode *w_vfs_file(WCap *fs, WStr *rel, WFsErr *e) {
+  WVAt at;
+  if (w_vfs_at(fs, rel, W_FS_FOLLOW, &at, e) != 0) return NULL;
+  free(at.norm);
+  if (!at.node) w_fs_missing(e, 0, rel->data, (size_t)rel->len);
+  else if (at.node->dir) w_vfs_is_dir(fs, rel, e);
+  else return at.node;
+  return NULL;
+}
+static WIo w_vfs_read(WCap *fs, WStr *rel, int64_t off, int64_t n) {
+  WFsErr e;
+  pthread_mutex_lock(&w_vfs_mu);
+  WVNode *f = w_vfs_file(fs, rel, &e);
+  WStr *s = NULL;
+  if (f) {
+    int64_t left = off < (int64_t)f->len ? (int64_t)f->len - off : 0;
+    s = Str_from(left ? f->data + off : "", n < left ? n : left);
+  }
+  pthread_mutex_unlock(&w_vfs_mu);
+  return s ? io_ok(s) : w_fs_fail(&e);
+}
+/* write (mode W_FS_WRITE), append (W_FS_APPEND) and, with no data, touch */
+static WIo w_vfs_write(WCap *fs, WStr *rel, WStr *data, int mode) {
+  WFsErr e; WVAt at;
+  pthread_mutex_lock(&w_vfs_mu);
+  int bad = w_vfs_at(fs, rel, W_FS_FOLLOW | W_FS_CREATE, &at, &e);
+  if (!bad) {
+    WVNode *f = at.node;
+    if (f && f->dir && data) { w_vfs_is_dir(fs, rel, &e); bad = 1; }
+    else {
+      if (!f) f = w_vfs_make(at.dir, at.name, false);
+      if (data && mode == W_FS_WRITE) f->len = 0;
+      if (data) w_vfs_put(f, data->data, (size_t)data->len);
+      f->mtime = Cap_now_ms();
+    }
+    free(at.norm);
+  }
+  pthread_mutex_unlock(&w_vfs_mu);
+  return bad ? w_fs_fail(&e) : io_ok(NULL);
+}
+static WIo w_vfs_list(WCap *fs, WStr *rel) {
+  WFsErr e; WVAt at;
+  L_Str *out = NULL;
+  pthread_mutex_lock(&w_vfs_mu);
+  if (w_vfs_at(fs, rel, W_FS_FOLLOW | W_FS_EXIST, &at, &e) == 0) {
+    if (!at.node->dir) { e.kind = 2; snprintf(e.msg, sizeof e.msg, "fs: `%.*s` is not a directory", (int)rel->len, rel->data); }
+    else {
+      out = L_Str_new(at.node->nkids);
+      for (int i = 0; i < at.node->nkids; i++) L_Str_push(&out, Str_from(at.node->kids[i]->name, (int64_t)strlen(at.node->kids[i]->name)));
+    }
+    free(at.norm);
+  }
+  pthread_mutex_unlock(&w_vfs_mu);
+  return out ? io_ok_ptr(out) : w_fs_fail(&e);
+}
+/* What a path names: 0, or -1 with e set. A directory's size is 0. */
+static int w_vfs_stat(WCap *fs, WStr *rel, WFileInfo *i, WFsErr *e) {
+  WVAt at;
+  pthread_mutex_lock(&w_vfs_mu);
+  int bad = w_vfs_at(fs, rel, W_FS_FOLLOW | W_FS_EXIST, &at, e);
+  if (!bad) {
+    i->size = (int64_t)at.node->len; i->mtime_ms = at.node->mtime;
+    i->is_dir = at.node->dir; i->is_file = !at.node->dir;
+    free(at.norm);
+  }
+  pthread_mutex_unlock(&w_vfs_mu);
+  return bad;
+}
+static WIo w_vfs_remove(WCap *fs, WStr *rel) {
+  WFsErr e; WVAt at;
+  pthread_mutex_lock(&w_vfs_mu);
+  int bad = w_vfs_at(fs, rel, W_FS_FOLLOW | W_FS_EXIST, &at, &e);
+  if (!bad) {
+    if (at.is_root) { bad = 1; e.kind = 1; snprintf(e.msg, sizeof e.msg, "fs: cannot remove the granted directory itself"); }
+    else if (at.node->nkids) { bad = 1; w_fs_sys(&e, rel->data, (size_t)rel->len, ENOTEMPTY); }
+    else { w_vfs_take(at.dir, at.node); w_vfs_free(at.node); }
+    free(at.norm);
+  }
+  pthread_mutex_unlock(&w_vfs_mu);
+  return bad ? w_fs_fail(&e) : io_ok(NULL);
+}
+static WIo w_vfs_make_dir(WCap *fs, WStr *rel) {
+  WFsErr e; WVAt at;
+  pthread_mutex_lock(&w_vfs_mu);
+  int bad = w_vfs_at(fs, rel, W_FS_FOLLOW | W_FS_CREATE, &at, &e);
+  if (!bad) {
+    if (at.node) { bad = 1; w_fs_sys(&e, rel->data, (size_t)rel->len, EEXIST); }
+    else w_vfs_make(at.dir, at.name, true);
+    free(at.norm);
+  }
+  pthread_mutex_unlock(&w_vfs_mu);
+  return bad ? w_fs_fail(&e) : io_ok(NULL);
+}
+static bool w_vfs_holds(WVNode *d, WVNode *n) {   /* is n d, or somewhere in it? */
+  if (d == n) return true;
+  for (int i = 0; i < d->nkids; i++) if (d->kids[i]->dir && w_vfs_holds(d->kids[i], n)) return true;
+  return false;
+}
+static WIo w_vfs_rename(WCap *fs, WStr *from, WStr *to) {
+  WFsErr e; WVAt a, b;
+  pthread_mutex_lock(&w_vfs_mu);
+  int bad = w_vfs_at(fs, from, W_FS_FOLLOW | W_FS_EXIST, &a, &e);
+  if (!bad) {
+    bad = w_vfs_at(fs, to, W_FS_FOLLOW | W_FS_CREATE, &b, &e);
+    if (!bad) {
+      WVNode *x = a.node, *old = b.node;
+      if (a.is_root || b.is_root) { bad = 1; e.kind = 1; snprintf(e.msg, sizeof e.msg, "fs: cannot rename the granted directory itself"); }
+      else if (x != old) {
+        /* as rename(2), in the order Linux looks */
+        int err = x->dir && w_vfs_holds(x, b.dir) ? EINVAL
+          : old && old->dir && w_vfs_holds(old, a.dir) ? ENOTEMPTY
+          : old && x->dir && !old->dir ? ENOTDIR
+          : old && !x->dir && old->dir ? EISDIR
+          : old && old->nkids ? ENOTEMPTY : 0;
+        if (err) { bad = 1; w_fs_sys(&e, from->data, (size_t)from->len, err); }
+        else {
+          if (old) { w_vfs_take(b.dir, old); w_vfs_free(old); }
+          w_vfs_take(a.dir, x);
+          free(x->name);
+          x->name = w_strdup(b.name);
+          w_vfs_add(b.dir, x);
+        }
+      }
+      free(b.norm);
+    }
+    free(a.norm);
+  }
+  pthread_mutex_unlock(&w_vfs_mu);
+  return bad ? w_fs_fail(&e) : io_ok(NULL);
+}
+static WIo w_vfs_copy(WCap *fs, WStr *from, WStr *to) {
+  WFsErr e; WVAt b;
+  pthread_mutex_lock(&w_vfs_mu);
+  WVNode *f = w_vfs_file(fs, from, &e);
+  int bad = !f || w_vfs_at(fs, to, W_FS_FOLLOW | W_FS_CREATE, &b, &e) != 0;
+  if (!bad) {
+    if (b.is_root) { bad = 1; e.kind = 1; snprintf(e.msg, sizeof e.msg, "fs: cannot copy over the granted directory itself"); }
+    else if (b.node && b.node->dir) { bad = 1; w_fs_sys(&e, to->data, (size_t)to->len, EISDIR); }
+    else {
+      WVNode *n = b.node ? b.node : w_vfs_make(b.dir, b.name, false);
+      if (n != f) { n->len = 0; w_vfs_put(n, f->data, f->len); }
+      n->mtime = b.dir->mtime = Cap_now_ms();
+    }
+    free(b.norm);
+  }
+  pthread_mutex_unlock(&w_vfs_mu);
+  return bad ? w_fs_fail(&e) : io_ok(NULL);
+}
+/* The operations that need no more than the entry: set_executable (nothing
+   an Fs can do shows the bits), read_link (there are no links) and
+   full_path (nothing outside the test could open it). */
+static WIo w_vfs_entry(WCap *fs, WStr *rel, int how, const char *refuse) {
+  WFsErr e; WVAt at;
+  pthread_mutex_lock(&w_vfs_mu);
+  int bad = w_vfs_at(fs, rel, how, &at, &e);
+  if (!bad) free(at.norm);
+  pthread_mutex_unlock(&w_vfs_mu);
+  if (!bad && refuse) { bad = 1; e.kind = 2; snprintf(e.msg, sizeof e.msg, "fs: `%.*s` %s", (int)rel->len, rel->data, refuse); }
+  return bad ? w_fs_fail(&e) : io_ok(NULL);
+}
 W_RT WCap *Cap_fs_under(WCap *fs, WStr *rel) {
   WCap *c = cap_new(CAP_FS);
   w_rv_inherit(c, fs);
   c->ro = fs->ro;
   if (!fs->root) return c;
+  if (w_vfs_on) {
+    WFsErr e;
+    char *norm = w_fs_norm(rel->data, (size_t)rel->len, &e);
+    if (!norm) return c;
+    size_t n = strlen(fs->root) + strlen(norm) + 2;
+    c->root = (char *)w_raw(n);
+    snprintf(c->root, n, "%s%s%s", fs->root, fs->root[1] && norm[0] ? "/" : "", norm);
+    free(norm);
+    return c;
+  }
   c->root = w_fs_under(W_FS_TOP, fs->root, rel->data, (size_t)rel->len);
   return c;
 }
@@ -1956,6 +2242,7 @@ W_RT bool Cap_fs_is_read_only(WCap *fs) { return fs->ro || w_revoked(fs); }
 W_RT WIo Cap_fs_read(WCap *fs, WStr *rel) {
   if (w_revoked(fs)) return io_err(1, "fs: revoked");
   if (!fs->root) return io_err(1, W_FS_NOT_GRANTED);
+  if (w_vfs_on) return w_vfs_read(fs, rel, 0, INT64_MAX);
   WFsErr e;
   int fd = w_fs_open(W_FS_TOP, fs->root, rel->data, (size_t)rel->len, W_FS_READ, &e);
   if (fd < 0) return w_fs_fail(&e);
@@ -1973,6 +2260,7 @@ W_RT WIo Cap_fs_read_at(WCap *fs, WStr *rel, int64_t off, int64_t n) {
   if (!fs->root) return io_err(1, W_FS_NOT_GRANTED);
   if (off < 0 || n < 0) return io_err(2, "fs: read_at needs an offset and a count of at least 0");
   if (n > W_READ_AT_MAX) return io_err(2, "fs: read_at reads at most 64 MB at a time");
+  if (w_vfs_on) return w_vfs_read(fs, rel, off, n);
   WFsErr e;
   int fd = w_fs_open(W_FS_TOP, fs->root, rel->data, (size_t)rel->len, W_FS_READ, &e);
   if (fd < 0) return w_fs_fail(&e);
@@ -1994,6 +2282,7 @@ W_RT WIo w_fs_put(WCap *fs, WStr *rel, WStr *data, int mode) {
   if (w_revoked(fs)) return io_err(1, "fs: revoked");
   if (fs->root && fs->ro) return io_err(1, "fs: this capability is read-only");
   if (!fs->root) return io_err(1, W_FS_NOT_GRANTED);
+  if (w_vfs_on) return w_vfs_write(fs, rel, data, mode);
   WFsErr e;
   int fd = w_fs_open(W_FS_TOP, fs->root, rel->data, (size_t)rel->len, mode, &e);
   if (fd < 0) return w_fs_fail(&e);
@@ -2008,6 +2297,7 @@ W_RT WIo Cap_fs_append(WCap *fs, WStr *rel, WStr *data) { return w_fs_put(fs, re
 W_RT WIo Cap_fs_full_path(WCap *fs, WStr *rel) {
   if (w_revoked(fs)) return io_err(1, "fs: revoked");
   if (!fs->root) return io_err(1, W_FS_NOT_GRANTED);
+  if (w_vfs_on) return w_vfs_entry(fs, rel, W_FS_FOLLOW | W_FS_CREATE, "is in a test's memory (`virtual Fs`), so it has no path");
   WFsErr e;
   char *p = w_fs_full_path(W_FS_TOP, fs->root, rel->data, (size_t)rel->len, &e);
   if (!p) return w_fs_fail(&e);
@@ -2017,6 +2307,7 @@ W_RT WIo Cap_fs_full_path(WCap *fs, WStr *rel) {
 }
 W_RT bool Cap_fs_exists(WCap *fs, WStr *rel) {
   if (w_revoked(fs) || !fs->root) return false;
+  if (w_vfs_on) { WFileInfo i; WFsErr e; return w_vfs_stat(fs, rel, &i, &e) == 0; }
   WFsErr e; struct stat st;
   return w_fs_stat(W_FS_TOP, fs->root, rel->data, (size_t)rel->len, &st, &e) == 0;
 }
@@ -2024,6 +2315,7 @@ W_RT int w_cmp_cstr(const void *a, const void *b) { return strcmp(*(char *const 
 W_RT WIo Cap_fs_list(WCap *fs, WStr *rel) {
   if (w_revoked(fs)) return io_err(1, "fs: revoked");
   if (!fs->root) return io_err(1, W_FS_NOT_GRANTED);
+  if (w_vfs_on) return w_vfs_list(fs, rel);
   WFsErr e;
   DIR *d = w_fs_opendir(W_FS_TOP, fs->root, rel->data, (size_t)rel->len, &e);
   if (!d) return w_fs_fail(&e);
@@ -2043,6 +2335,7 @@ W_RT WIo Cap_fs_list(WCap *fs, WStr *rel) {
 }
 W_RT bool Cap_fs_is_dir(WCap *fs, WStr *rel) {
   if (w_revoked(fs) || !fs->root) return false;
+  if (w_vfs_on) { WFileInfo i; WFsErr e; return w_vfs_stat(fs, rel, &i, &e) == 0 && i.is_dir; }
   WFsErr e; struct stat st;
   return w_fs_stat(W_FS_TOP, fs->root, rel->data, (size_t)rel->len, &st, &e) == 0 && S_ISDIR(st.st_mode);
 }
@@ -2050,6 +2343,7 @@ W_RT WIo Cap_fs_remove(WCap *fs, WStr *rel) {
   if (w_revoked(fs)) return io_err(1, "fs: revoked");
   if (fs->root && fs->ro) return io_err(1, "fs: this capability is read-only");
   if (!fs->root) return io_err(1, W_FS_NOT_GRANTED);
+  if (w_vfs_on) return w_vfs_remove(fs, rel);
   WFsErr e;
   if (w_fs_remove(W_FS_TOP, fs->root, rel->data, (size_t)rel->len, &e) != 0) return w_fs_fail(&e);
   return io_ok(NULL);
@@ -2058,6 +2352,7 @@ W_RT WIo Cap_fs_make_dir(WCap *fs, WStr *rel) {
   if (w_revoked(fs)) return io_err(1, "fs: revoked");
   if (fs->root && fs->ro) return io_err(1, "fs: this capability is read-only");
   if (!fs->root) return io_err(1, W_FS_NOT_GRANTED);
+  if (w_vfs_on) return w_vfs_make_dir(fs, rel);
   WFsErr e;
   if (w_fs_mkdir(W_FS_TOP, fs->root, rel->data, (size_t)rel->len, &e) != 0) return w_fs_fail(&e);
   return io_ok(NULL);
@@ -2068,6 +2363,7 @@ W_RT WIo Cap_fs_rename(WCap *fs, WStr *from, WStr *to) {
   if (w_revoked(fs)) return io_err(1, "fs: revoked");
   if (fs->root && fs->ro) return io_err(1, "fs: this capability is read-only");
   if (!fs->root) return io_err(1, W_FS_NOT_GRANTED);
+  if (w_vfs_on) return w_vfs_rename(fs, from, to);
   WFsErr e;
   if (w_fs_rename(W_FS_TOP, fs->root, from->data, (size_t)from->len, to->data, (size_t)to->len, &e) != 0) return w_fs_fail(&e);
   return io_ok(NULL);
@@ -2078,6 +2374,7 @@ W_RT WIo Cap_fs_copy(WCap *fs, WStr *from, WStr *to) {
   if (w_revoked(fs)) return io_err(1, "fs: revoked");
   if (fs->root && fs->ro) return io_err(1, "fs: this capability is read-only");
   if (!fs->root) return io_err(1, W_FS_NOT_GRANTED);
+  if (w_vfs_on) return w_vfs_copy(fs, from, to);
   WFsErr e;
   if (w_fs_copy(W_FS_TOP, fs->root, from->data, (size_t)from->len, to->data, (size_t)to->len, &e) != 0) return w_fs_fail(&e);
   return io_ok(NULL);
@@ -2087,6 +2384,7 @@ W_RT WIo Cap_fs_touch(WCap *fs, WStr *rel) {
   if (w_revoked(fs)) return io_err(1, "fs: revoked");
   if (fs->root && fs->ro) return io_err(1, "fs: this capability is read-only");
   if (!fs->root) return io_err(1, W_FS_NOT_GRANTED);
+  if (w_vfs_on) return w_vfs_write(fs, rel, NULL, W_FS_APPEND);
   WFsErr e;
   if (w_fs_touch(W_FS_TOP, fs->root, rel->data, (size_t)rel->len, &e) != 0) return w_fs_fail(&e);
   return io_ok(NULL);
@@ -2096,6 +2394,7 @@ W_RT WIo Cap_fs_set_executable(WCap *fs, WStr *rel, bool on) {
   if (w_revoked(fs)) return io_err(1, "fs: revoked");
   if (fs->root && fs->ro) return io_err(1, "fs: this capability is read-only");
   if (!fs->root) return io_err(1, W_FS_NOT_GRANTED);
+  if (w_vfs_on) return w_vfs_entry(fs, rel, W_FS_FOLLOW | W_FS_EXIST, NULL);
   WFsErr e;
   if (w_fs_set_executable(W_FS_TOP, fs->root, rel->data, (size_t)rel->len, on, &e) != 0) return w_fs_fail(&e);
   return io_ok(NULL);
@@ -2104,6 +2403,7 @@ W_RT WIo Cap_fs_set_executable(WCap *fs, WStr *rel, bool on) {
 W_RT WIo Cap_fs_read_link(WCap *fs, WStr *rel) {
   if (w_revoked(fs)) return io_err(1, "fs: revoked");
   if (!fs->root) return io_err(1, W_FS_NOT_GRANTED);
+  if (w_vfs_on) return w_vfs_entry(fs, rel, W_FS_EXIST, "is not a symbolic link");
   WFsErr e;
   size_t n;
   char *t = w_fs_read_link(W_FS_TOP, fs->root, rel->data, (size_t)rel->len, &n, &e);
@@ -2115,6 +2415,13 @@ W_RT WIo Cap_fs_read_link(WCap *fs, WStr *rel) {
 W_RT WIo Cap_fs_info(WCap *fs, WStr *rel) {
   if (w_revoked(fs)) return io_err(1, "fs: revoked");
   if (!fs->root) return io_err(1, W_FS_NOT_GRANTED);
+  if (w_vfs_on) {
+    WFsErr e; WFileInfo got;
+    if (w_vfs_stat(fs, rel, &got, &e) != 0) return w_fs_fail(&e);
+    WFileInfo *i = (WFileInfo *)w_raw(sizeof(WFileInfo));
+    *i = got;
+    return io_ok_ptr(i);
+  }
   WFsErr e; struct stat st;
   if (w_fs_stat(W_FS_TOP, fs->root, rel->data, (size_t)rel->len, &st, &e) != 0) return w_fs_fail(&e);
   WFileInfo *i = (WFileInfo *)w_raw(sizeof(WFileInfo));
