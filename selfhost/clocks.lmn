@@ -25,3 +25,15 @@ pub fn sleep(clock: Clock, ms: Int) {
 pub fn modified_ms(i: FileInfo) -> Int {
     plain("{i.modified_ms}")
 }
+
+// `ms` milliseconds as what the clock counts in: its own type, one
+// millisecond of it at a time.
+pub fn read_within(c: Conn, clock: Clock, ms: Int) -> Result[Str, IoError] {
+    let now = clock.now_ms()
+    c.read_within(clock, now / plain("{now}") * ms)
+}
+
+pub fn write_within(c: Conn, clock: Clock, ms: Int, s: Str) -> Result[(), IoError] {
+    let now = clock.now_ms()
+    c.write_within(clock, now / plain("{now}") * ms, s)
+}

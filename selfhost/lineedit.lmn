@@ -1,0 +1,245 @@
+// Reading a line from a terminal with the keys a shell has: the arrows, the
+// lines before (up and down), Home and End, and Ctrl with A, E, B, F, K, U,
+// W, L, C and D. `limen repl` reads its entries so (selfhost/repl.lmn).
+//
+// The terminal gives each key as it is pressed only once `stty` has told it
+// to, which it does while a line is read and undoes after, so what an entry
+// reads or prints finds the terminal as it was, and Ctrl-C stops an entry
+// that runs. A line longer than the terminal is wide shows the part around
+// the cursor.
+pub struct Terminal {
+    exec: Exec,
+    // how the terminal was set, as `stty -g` says it
+    saved: Str,
+}
+
+pub enum Read {
+    Typed(Str),
+    // Ctrl-C: the line, and what it was part of, is not wanted
+    Dropped,
+    // Ctrl-D on an empty line, or the end of the input
+    Closed,
+}
+
+fn stty(exec: Exec, args: Str) -> Option[Str] {
+    match exec.run("sh", ["-c", "stty " + args + " < /dev/tty"]) {
+        Ok(r) if r.code == 0 => Some(r.stdout.trim()),
+        _ => None,
+    }
+}
+
+// The terminal, when there is one that `stty` can set.
+pub fn terminal(exec: Exec) -> Option[Terminal] {
+    let saved = stty(exec, "-g")?
+    Some(Terminal { exec, saved })
+}
+
+// What is typed: its characters, and which one the cursor is before.
+struct Line {
+    chars: List[Str],
+    at: Int,
+}
+
+enum Key {
+    Char(Str),
+    Enter,
+    Back,
+    Delete,
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    Finish,
+    Ctrl(Str),
+    Ended,
+    Unknown,
+}
+
+fn byte(input: Stdin) -> Option[Int] {
+    input.read(1).get(0)
+}
+
+fn key(input: Stdin) -> Key {
+    let b = match byte(input) {
+        Some(b) => b,
+        None => {
+            return Ended
+        },
+    }
+    match b {
+        10 | 13 => Enter,
+        127 | 8 => Back,
+        9 => Char("    "),
+        27 => escape(input),
+        _ if b < 32 => Ctrl(bytes([b + 64]).to_str()),
+        _ if b < 128 => Char(bytes([b]).to_str()),
+        _ => {
+            // a character of two to four bytes
+            let more = if b >= 240 { 3 } else if b >= 224 { 2 } else { 1 }
+            let mut all = [b]
+            for _ in 0..<more {
+                all = all + [byte(input) ?? 63]
+            }
+            Char(bytes(all).to_str())
+        },
+    }
+}
+
+// The key whose sequence starts with an ESC already read.
+fn escape(input: Stdin) -> Key {
+    // ESC alone: nothing follows it
+    if !input.ready() {
+        return Unknown
+    }
+    let kind = byte(input) ?? 0
+    if kind != 91 && kind != 79 {
+        return Unknown
+    }
+    let mut digits = ""
+    let mut last = 0
+    while last < 64 {
+        last = byte(input) ?? 126
+        if last < 64 {
+            digits = digits + bytes([last]).to_str()
+        }
+    }
+    match last {
+        65 => Up,
+        66 => Down,
+        67 => Right,
+        68 => Left,
+        72 => Home,
+        70 => Finish,
+        126 => match digits {
+            "1" | "7" => Home,
+            "4" | "8" => Finish,
+            "3" => Delete,
+            _ => Unknown,
+        },
+        _ => Unknown,
+    }
+}
+
+fn insert(mut self: Line, s: Str) {
+    let new = if s == "    " { [" ", " ", " ", " "] } else { [s] }
+    self.chars = self.chars.take(self.at) + new + self.chars.skip(self.at)
+    self.at = self.at + new.len()
+}
+
+// Take out the `n` characters after the cursor.
+fn cut(mut self: Line, n: Int) {
+    self.chars = self.chars.take(self.at) + self.chars.skip(self.at + n)
+}
+
+fn back(mut self: Line, n: Int) {
+    let n = n.min(self.at)
+    self.at = self.at - n
+    self.cut(n)
+}
+
+fn whole(text: Str) -> Line {
+    let chars = text.chars()
+    Line { chars, at: chars.len() }
+}
+
+fn draw(out: Stdout, prompt: Str, l: Line, width: Int) {
+    let room = (width - prompt.len() - 1).max(10)
+    let from = (l.at - room).max(0)
+    let shown = l.chars.skip(from).take(room)
+    let left = shown.len() - (l.at - from)
+    out.write("\r" + prompt + shown.join("") + "\u{1b}[K" + if left > 0 { "\u{1b}[{left}D" } else { "" })
+}
+
+// Read a line, which goes in `history` too.
+pub fn read(self: Terminal, input: Stdin, out: Stdout, prompt: Str, mut history: List[Str]) -> Read {
+    let width = stty(self.exec, "size").flat_map(|s| s.split(" ").get(1)).flat_map(|c| c.parse_int()) ?? 80
+    let _ = stty(self.exec, "-icanon -echo -isig min 1 time 0")
+    let got = self.keys(input, out, prompt, if width < 20 { 80 } else { width }, history)
+    let _ = stty(self.exec, self.saved)
+    match got {
+        Typed(s) if s.trim() != "" && history.last() != Some(s) => history.push(s),
+        _ => {},
+    }
+    got
+}
+
+fn keys(self: Terminal, input: Stdin, out: Stdout, prompt: Str, width: Int, history: List[Str]) -> Read {
+    // the lines before and this one, each as it was left when another was
+    // gone to
+    let mut lines = history + [""]
+    let mut k = history.len()
+    let mut l = whole("")
+    draw(out, prompt, l, width)
+    while true {
+        let mut go = k
+        match key(input) {
+            Char(s) => l.insert(s),
+            Enter => {
+                l.at = l.chars.len()
+                draw(out, prompt, l, width)
+                out.write("\n")
+                return Typed(l.chars.join(""))
+            },
+            Back | Ctrl("H") => l.back(1),
+            Delete => l.cut(1),
+            Left | Ctrl("B") => {
+                l.at = (l.at - 1).max(0)
+            },
+            Right | Ctrl("F") => {
+                l.at = (l.at + 1).min(l.chars.len())
+            },
+            Home | Ctrl("A") => {
+                l.at = 0
+            },
+            Finish | Ctrl("E") => {
+                l.at = l.chars.len()
+            },
+            Up | Ctrl("P") => {
+                go = (k - 1).max(0)
+            },
+            Down | Ctrl("N") => {
+                go = (k + 1).min(lines.len() - 1)
+            },
+            Ctrl("K") => l.cut(l.chars.len()),
+            Ctrl("U") => l.back(l.at),
+            Ctrl("W") => {
+                let mut n = 0
+                while n < l.at && l.chars[l.at - 1 - n] == " " {
+                    n = n + 1
+                }
+                while n < l.at && l.chars[l.at - 1 - n] != " " {
+                    n = n + 1
+                }
+                l.back(n)
+            },
+            Ctrl("L") => out.write("\u{1b}[H\u{1b}[2J"),
+            Ctrl("C") => {
+                out.write("^C\n")
+                return Dropped
+            },
+            Ctrl("D") => {
+                if l.chars.is_empty() {
+                    out.write("\n")
+                    return Closed
+                }
+                l.cut(1)
+            },
+            Ended => {
+                out.write("\n")
+                return Closed
+            },
+            Ctrl(_) | Unknown => {},
+        }
+        if go != k {
+            lines[k] = l.chars.join("")
+            k = go
+            l = whole(lines[k])
+        }
+        // text pasted in is drawn once it is all there
+        if !input.ready() {
+            draw(out, prompt, l, width)
+        }
+    }
+    Closed
+}

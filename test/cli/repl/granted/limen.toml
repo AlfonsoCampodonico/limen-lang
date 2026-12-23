@@ -1,0 +1,3 @@
+[grants]
+env = ["REPL_TEST"]
+listen = ["127.0.0.1:0"]

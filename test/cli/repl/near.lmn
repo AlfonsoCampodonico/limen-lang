@@ -1,0 +1,3 @@
+pub fn thrice(n: Int) -> Int {
+    n * 3
+}
