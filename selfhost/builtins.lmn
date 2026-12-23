@@ -280,6 +280,8 @@ fn cap_methods(c: Str, io: types.Ty) -> List[Method] {
         "Revoker" => [m("revoke", [], TUnit), m("is_revoked", [], TBool)],
         "Signals" => [m("stop_requested", [], TChan(TUnit)), m("on", [TStr], TChan(TUnit))],
         "Ui" => [m("allows", [TStr], TBool)],
+        // what a test makes go wrong on its virtual Fs, Net and Listen
+        "Faults" => [m("disk_space", [TInt], TUnit), m("fs", [TStr, TStr, TStr], TUnit), m("fs_at", [TInt, TStr], TUnit), m("fs_count", [], TInt), m("refuse", [TStr], TUnit), m("reset", [TStr], TUnit), m("silent", [TStr], TUnit), m("delay", [TStr, TInt], TUnit), m("pieces", [TInt], TUnit), m("clear", [], TUnit)],
         "Root" => [m("args", [], TList(TStr))],
         _ => [],
     }
@@ -361,11 +363,11 @@ pub fn root_fields() -> List[(Str, types.Ty)] {
 }
 
 pub fn type_names() -> List[Str] {
-    ["Int", "Float", "Float32", "Bool", "Str", "Bytes", "List", "Array", "Simd", "Chan", "Atomic", "Shared", "Root", "Net", "Fs", "Stdout", "Stderr", "Clock", "Listen", "Listener", "Conn", "Rand", "Stdin", "Env", "Exec", "Foreign", "Revoker", "Signals", "UdpConn", "UdpListener", "UdpPeer", "Ui", "Map"]
+    ["Int", "Float", "Float32", "Bool", "Str", "Bytes", "List", "Array", "Simd", "Chan", "Atomic", "Shared", "Root", "Net", "Fs", "Stdout", "Stderr", "Clock", "Listen", "Listener", "Conn", "Rand", "Stdin", "Env", "Exec", "Foreign", "Revoker", "Signals", "UdpConn", "UdpListener", "UdpPeer", "Ui", "Faults", "Map"]
 }
 
 pub fn cap_names() -> List[Str] {
-    ["Root", "Net", "Fs", "Stdout", "Stderr", "Clock", "Listen", "Listener", "Conn", "Rand", "Stdin", "Env", "Exec", "Foreign", "Revoker", "Signals", "UdpConn", "UdpListener", "UdpPeer", "Ui"]
+    ["Root", "Net", "Fs", "Stdout", "Stderr", "Clock", "Listen", "Listener", "Conn", "Rand", "Stdin", "Env", "Exec", "Foreign", "Revoker", "Signals", "UdpConn", "UdpListener", "UdpPeer", "Ui", "Faults"]
 }
 
 // Built-in bounds with no methods: `Ordered` (the type has `<`) and `Key`

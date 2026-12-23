@@ -1,0 +1,10 @@
+test "no such operation" (fs: virtual Fs, faults: Faults) { faults.fs("raed", "a", "x") }
+
+test "a path outside" (fs: virtual Fs, faults: Faults) { faults.fs("read", "../a", "x") }
+
+test "no port" (net: virtual Net, faults: Faults) { faults.refuse("api") }
+
+test "silence without a timeout" (net: virtual Net, faults: Faults) {
+    faults.silent("api:80")
+    let _ = net.connect("api:80")
+}

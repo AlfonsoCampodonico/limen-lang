@@ -1,0 +1,178 @@
+// `faults: Faults`: files and a network in memory that fail when told to.
+use http
+use time
+
+fn save(fs: Fs, name: Str, text: Str) -> Result[(), IoError] {
+    fs.write(name + ".new", text)?
+    fs.rename(name + ".new", name)
+}
+
+test "a full disk keeps the old file" (fs: virtual Fs, faults: Faults) {
+    assert_eq(save(fs, "app.conf", "old"), Ok(()))
+    faults.disk_space(10)
+    assert_eq(save(fs, "app.conf", "new and longer"), Err(Failed("fs: `app.conf.new`: No space left on device")))
+    assert_eq(fs.read("app.conf"), Ok("old"))
+    // what fits was written
+    assert_eq(fs.read("app.conf.new"), Ok("new and lo"))
+    // removing it makes room again
+    assert(fs.append("app.conf", "!").is_err())
+    assert_eq(fs.remove("app.conf.new"), Ok(()))
+    assert_eq(fs.copy("app.conf", "copy"), Ok(()))
+    assert_eq(fs.write("b", "1234567"), Ok(()))
+    assert_eq(fs.copy("app.conf", "copy2"), Err(Failed("fs: `copy2`: No space left on device")))
+    assert(!fs.exists("copy2"))
+    faults.clear()
+    assert_eq(save(fs, "app.conf", "new and longer"), Ok(()))
+}
+
+test "one operation on one path" (fs: virtual Fs, faults: Faults) {
+    fs.make_dir("logs") ?? panic("make_dir")
+    fs.write("logs/a", "1") ?? panic("write")
+    fs.write("b", "2") ?? panic("write")
+    faults.fs("read", "logs/a", "Input/output error")
+    assert_eq(fs.read("logs/a"), Err(Failed("Input/output error")))
+    assert_eq(fs.under("logs").read("a"), Err(Failed("Input/output error")))
+    assert_eq(fs.under("logs").read("./a"), Err(Failed("Input/output error")))
+    assert_eq(fs.read("b"), Ok("2"))
+    assert_eq(fs.write("logs/a", "3"), Ok(()))
+    faults.fs("*", "b", "gone")
+    assert_eq(fs.rename("logs/a", "b"), Err(Failed("gone")))
+    assert(!fs.exists("b"))
+    faults.fs("list", "*", "no lists")
+    assert_eq(fs.list(""), Err(Failed("no lists")))
+    faults.clear()
+    assert_eq(fs.read("logs/a"), Ok("3"))
+}
+
+test "a save is safe wherever it stops" (fs: virtual Fs, faults: Faults) {
+    save(fs, "a", "old") ?? panic("save")
+    let before = faults.fs_count()
+    save(fs, "a", "old") ?? panic("save")
+    let steps = faults.fs_count() - before
+    assert_eq(steps, 2)
+    for n in 0..<steps {
+        faults.fs_at(n + 1, "stopped")
+        assert_eq(save(fs, "a", "new"), Err(Failed("stopped")))
+        assert_eq(fs.read("a"), Ok("old"))
+    }
+    assert_eq(save(fs, "a", "new"), Ok(()))
+}
+
+fn serve(l: Listener, n: Int) {
+    let _ = http.serve(l, n, |r: http.Request| http.text(200, "hello " + r.path))
+}
+
+test "refused, then back" (net: virtual Net, listen: virtual Listen, faults: Faults) {
+    let l = listen.on("api:80") ?? panic("listen")
+    let _ = group g {
+        g.go(|| serve(l, 1))
+        faults.refuse("api:80")
+        assert_eq(net.connect("api:80").map(|_| ()), Err(Failed("Connection refused")))
+        faults.clear()
+        assert(http.get(net, "http://api/").is_ok())
+    }
+    l.close()
+}
+
+test "an open connection is reset" (net: virtual Net, listen: virtual Listen, faults: Faults) {
+    let l = listen.on("db:5432") ?? panic("listen")
+    let _ = group g {
+        g.go(|| {
+            let c = l.accept() ?? panic("accept")
+            assert_eq(c.read(), Ok("hi"))
+            assert_eq(c.read(), Err(Failed("Connection reset by peer")))
+        })
+        let c = net.connect("db:5432") ?? panic("connect")
+        assert_eq(c.write("hi"), Ok(()))
+        g.go(|| faults.reset("db:5432"))
+        assert_eq(c.read(), Err(Failed("Connection reset by peer")))
+        assert_eq(c.write("more"), Err(Failed("Connection reset by peer")))
+    }
+    // a new one works
+    let c = net.connect("db:5432") ?? panic("connect")
+    assert_eq(c.write("hi"), Ok(()))
+    l.close()
+}
+
+test "silence is ended by a timeout" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, faults: Faults) {
+    let l = listen.on("api:80") ?? panic("listen")
+    let start = clock.now_ms()
+    let _ = group g {
+        g.go(|| {
+            let c = l.accept() ?? panic("accept")
+            assert_eq(c.read_within(clock, 1000), Err(Failed("timed out after 1000 ms")))
+            // what was said is not lost: it arrives when the network is back
+            assert_eq(c.read(), Ok("one"))
+            assert_eq(c.read(), Ok(""))
+        })
+        let c = net.connect("api:80") ?? panic("connect")
+        faults.silent("api:80")
+        assert_eq(c.write("one"), Ok(()))
+        c.close()
+        // nor does a new connection come about
+        assert(time.within(clock, 5000, || net.connect("api:80")).is_err())
+        assert_eq(clock.now_ms() - start, 5000)
+        g.go(|| {
+            clock.sleep(1000)
+            faults.clear()
+        })
+        assert(net.connect("api:80").is_ok())
+        assert_eq(clock.now_ms() - start, 6000)
+    }
+    l.close()
+}
+
+test "late data" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, faults: Faults) {
+    let l = listen.on("api:80") ?? panic("listen")
+    faults.delay("api:80", 300)
+    let _ = group g {
+        g.go(|| {
+            let c = l.accept() ?? panic("accept")
+            assert_eq(c.read(), Ok("a"))
+            assert_eq(c.read(), Ok("b"))
+            assert_eq(c.write("c"), Ok(()))
+            c.close()
+        })
+        let start = clock.now_ms()
+        let c = net.connect("api:80") ?? panic("connect")
+        assert_eq(c.write("a"), Ok(()))
+        clock.sleep(100)
+        assert_eq(c.write("b"), Ok(()))
+        assert_eq(c.read_within(clock, 200), Err(Failed("timed out after 200 ms")))
+        assert_eq(c.read(), Ok("c"))
+        assert_eq(clock.now_ms() - start, 700)
+        assert_eq(c.read(), Ok(""))
+    }
+    let _ = group g {
+        g.go(|| serve(l, 1))
+        let start = clock.now_ms()
+        assert(http.get(net, "http://api/").is_ok())
+        // the request and the answer
+        assert_eq(clock.now_ms() - start, 600)
+    }
+    l.close()
+}
+
+test "small pieces" (net: virtual Net, listen: virtual Listen, faults: Faults) {
+    let l = listen.on("api:80") ?? panic("listen")
+    faults.pieces(1)
+    let _ = group g {
+        g.go(|| serve(l, 1))
+        assert_eq((http.get(net, "http://api/abc") ?? panic("get")).body, "hello /abc")
+    }
+    l.close()
+}
+
+test "tls with late data in pieces" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, faults: Faults) {
+    let l = listen.on_tls("localhost:443", embed("server.pem"), embed("server-key.pem")) ?? panic("listen")
+    let net = net.trusting(embed("ca.pem")) ?? panic("trusting")
+    faults.pieces(3)
+    faults.delay("localhost:443", 50)
+    let start = clock.now_ms()
+    let _ = group g {
+        g.go(|| serve(l, 1))
+        assert_eq((http.get(net, "https://localhost/abc") ?? panic("get")).body, "hello /abc")
+    }
+    assert(clock.now_ms() - start >= 100)
+    l.close()
+}

@@ -109,7 +109,7 @@ Statements are separated by a newline or `;`. Two statements on one line without
 | `Handle` | `{ addr: Int }` | From the prelude: an opaque C pointer, for foreign functions (section 9). |
 | `FileInfo` | `{ size: Int, modified_ms: Int, is_file: Bool, is_dir: Bool, .. }` | From the prelude; returned by `Fs.info`. It may gain fields (section 18). |
 | `Template[V]` | `{ parts: List[Str], values: List[V] }` | From the prelude; what a tagged string gives its tag (section 2). |
-| `Root`, `Net`, `Fs`, `Stdout`, `Stderr`, `Clock`, `Listen`, `Listener`, `Conn`, `UdpConn`, `UdpListener`, `UdpPeer`, `Rand`, `Stdin`, `Env`, `Exec`, `Foreign`, `Signals`, `Ui` | capabilities | Cannot be created by programs; can be passed, returned and stored in struct fields, enum payloads and collections (section 9). |
+| `Root`, `Net`, `Fs`, `Stdout`, `Stderr`, `Clock`, `Listen`, `Listener`, `Conn`, `UdpConn`, `UdpListener`, `UdpPeer`, `Rand`, `Stdin`, `Env`, `Exec`, `Foreign`, `Signals`, `Ui`, `Faults` | capabilities | Cannot be created by programs; can be passed, returned and stored in struct fields, enum payloads and collections (section 9). |
 | user `struct` and `enum` | | Optionally generic (section 4). |
 
 There is no separate character type: a character is a `Str` holding one UTF-8 code point, and its number an `Int`. `s.chars()` gives them as a `List[Str]`, `for c in s.chars() { ... }` visits them, `s.bytes()` gives the bytes (section 11), and the `unicode` module the code points, full case mapping, case folding and the normal forms NFC and NFD (section 19). One type for text keeps the API small; `len()` still counts bytes.
@@ -2145,7 +2145,7 @@ test "adds small numbers" {
 ```
 
 - `test "name" { ... }` is a top-level item. Tests get no `root`, so by default they cannot do I/O; they can use groups and channels, and fakes through interfaces.
-- A test can ask the runner for capabilities, by declaring them like parameters: `fs: Fs` is a fresh, empty, writable temporary directory, removed when the test ends, `clock: Clock` is the real clock, and `rand: Rand` is seeded, so it gives the same numbers every run (others with `limen test --seed N`). `clock: virtual Clock` asks for a clock on virtual time instead, `fs: virtual Fs` for files in memory, and `net: virtual Net` and `listen: virtual Listen` for a network in memory (all below). Each at most once; anything else is E0306.
+- A test can ask the runner for capabilities, by declaring them like parameters: `fs: Fs` is a fresh, empty, writable temporary directory, removed when the test ends, `clock: Clock` is the real clock, and `rand: Rand` is seeded, so it gives the same numbers every run (others with `limen test --seed N`). `clock: virtual Clock` asks for a clock on virtual time instead, `fs: virtual Fs` for files in memory, and `net: virtual Net` and `listen: virtual Listen` for a network in memory; `faults: Faults` makes those in memory fail (all below). Each at most once; anything else is E0306.
 
 ```
 test "saves the config" (fs: Fs) {
@@ -2228,6 +2228,34 @@ test "saves the settings" (fs: virtual Fs) {
 - Modified times come from the test's clock: with `clock: virtual Clock` they are the same on every run. `virtual Fs` alone does not put a test on virtual time, so it can be taken beside `clock: Clock`.
 - `full_path` returns an error, since a C library or another program could not open the file. Code that hands a path to one, as `sqlite` does, needs `fs: Fs`.
 - A `bench` cannot take it (E0306): it would not measure the disk.
+
+### Making them fail
+
+```
+test "a full disk keeps the old settings" (fs: virtual Fs, faults: Faults) {
+    save(fs, "old") ?? panic("cannot save")
+    faults.disk_space(2)
+    assert(save(fs, "new").is_err())
+    assert_eq(load(fs), Ok("old"))
+}
+```
+
+`faults: Faults` breaks the files and the network a test has in memory, when the test says so. Only `limen test` gives one: `Root` has no such field. It is refused without a `virtual` `Fs`, `Net` or `Listen` beside it, and beside a real `fs: Fs`, which it could not break (E0306).
+
+| Call | What happens from then on |
+| --- | --- |
+| `disk_space(bytes)` | the disk has that many bytes free: a write past them writes what fits and fails with `No space left on device`, and removing or replacing a file gives its bytes back. A `copy` that does not fit leaves `to` as it was |
+| `fs(op, path, message)` | the operation `op`, an `Fs` method such as `"read"` or `"rename"`, fails on `path` with `Failed(message)` and does nothing; `exists` and `is_dir` give `false`. `"*"` is any operation or any path. The path is taken from the test's own `Fs`, also for one made with `under`, and either path of a `rename` or `copy` counts. An `op` that is no such method panics |
+| `fs_at(n, message)` | only the `n`th operation from now fails, the next one being number 1 |
+| `fs_count()` | `Int`: how many operations there have been |
+| `refuse(addr)` | connecting to `addr` (`HOST:PORT`) is `Connection refused` |
+| `reset(addr)` | the connections to `addr` that are open break, at both ends, with `Connection reset by peer`; later ones are not affected |
+| `silent(addr)` | nothing sent on a connection to `addr` arrives, either way, nor does closing it, and a new connection is not answered: only a timeout ends the wait |
+| `delay(addr, ms)` | what is sent on a connection to `addr` takes `ms` milliseconds of virtual time to arrive |
+| `pieces(n)` | a read from a connection gives at most `n` bytes, which finds code that takes one read for a whole message |
+| `clear()` | everything works again, and what a silence held back arrives |
+
+With `fs_count` and `fs_at` a test can stop a save at each of its operations in turn and check what is left. A timer is what ends a silence, so code with no timeout fails the test with `all tasks are blocked (deadlock)`.
 
 ### Table tests
 
@@ -2481,7 +2509,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0303 | bad `main` signature |
 | E0304 | no longer reported: functions can be stored in fields (section 4) |
 | E0305 | channel, `Atomic` or `Shared` stored in a field, or in a type argument of a struct or enum |
-| E0306 | a test parameter that is not `fs: Fs`, `fs: virtual Fs`, `clock: Clock`, `clock: virtual Clock`, `rand: Rand`, `net: virtual Net` or `listen: virtual Listen`; the real clock beside a virtual network; or a bench that takes something `virtual` |
+| E0306 | a test parameter that is not `fs: Fs`, `fs: virtual Fs`, `clock: Clock`, `clock: virtual Clock`, `rand: Rand`, `net: virtual Net`, `listen: virtual Listen` or `faults: Faults`; the real clock beside a virtual network; `faults: Faults` with nothing in memory to break; or a bench that takes something `virtual` |
 | E0310 | misuse of a group handle |
 | E0311 | `return` or `?` leaving a group |
 | E0312 | the function given to a `Shared` value's `update` can wait (a channel, `select`, `group`, `sleep`, stdin, a socket, a program, or another `Shared`) |

@@ -1112,7 +1112,7 @@ fn fn_name(mut self: Gen, want: Str) -> Str {
 
 fn builtin_type(n: Str) -> Bool {
     match n {
-        "Str" | "Int" | "Float" | "Bool" | "Bytes" | "List" | "Map" | "Option" | "Result" | "Iter" | "Array" | "Root" | "Stdout" | "Stderr" | "Stdin" | "Fs" | "Net" | "Listen" | "Env" | "Exec" | "Clock" | "Rand" | "Signals" | "Ui" | "Foreign" | "IoError" | "Chan" | "Atomic" | "Shared" | "Simd" | "Error" | "WrappedError" | "ProcessOutput" | "HttpResponse" | "Handle" | "FileInfo" | "Template" => true,
+        "Str" | "Int" | "Float" | "Bool" | "Bytes" | "List" | "Map" | "Option" | "Result" | "Iter" | "Array" | "Root" | "Stdout" | "Stderr" | "Stdin" | "Fs" | "Net" | "Listen" | "Env" | "Exec" | "Clock" | "Rand" | "Signals" | "Ui" | "Faults" | "Foreign" | "IoError" | "Chan" | "Atomic" | "Shared" | "Simd" | "Error" | "WrappedError" | "ProcessOutput" | "HttpResponse" | "Handle" | "FileInfo" | "Template" => true,
         _ => n.starts_with("Int") && n.slice(3, n.len()).parse_int().is_some() || n.starts_with("UInt") || n.starts_with("Float") && n.slice(5, n.len()).parse_int().is_some(),
     }
 }
