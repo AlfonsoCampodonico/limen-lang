@@ -99,7 +99,8 @@ Three things follow from that:
 - [SPEC.md](SPEC.md) is the full reference, written so that a person or a
   model can learn the whole language from it.
 - [`examples/`](examples) has programs to read, from `hello.lmn` to a
-  Kubernetes operator with leader election (`site_operator.lmn`).
+  Kubernetes operator with leader election (`site_operator.lmn`), and one
+  that keeps Postgres databases ([`database_operator`](examples/database_operator)).
 
 ## What else is in it
 

@@ -1,0 +1,271 @@
+// The Postgres server: a database and the role that owns it, made to be as
+// asked, and dropped.
+//
+// Whose a role is, is written on the role itself, as its comment: the
+// namespace, name and uid of the Database it was made for. The operator
+// touches no role that does not carry the right one, nor a database such a
+// role does not own, so a Database that names an existing database gets an
+// error and not that database.
+use postgres
+use secret
+use time
+use url
+
+// The server, and how to log in to it as a role that may create roles and
+// databases (a superuser, or CREATEROLE and CREATEDB).
+pub struct Server {
+    net: Net,
+    rand: Rand,
+    clock: Clock,
+    address: secret.Secret[Str],
+}
+
+pub fn server(net: Net, rand: Rand, clock: Clock, address: secret.Secret[Str]) -> Server {
+    Server { net, rand, clock, address }
+}
+
+// What a Database asks of the server. `name` is the database's and the
+// role's; `owner` says which Database it is for.
+pub struct Wanted {
+    pub name: Str,
+    pub owner: Owner,
+    pub password: secret.Secret[Str],
+    pub connection_limit: Option[Int],
+    pub extensions: List[Str],
+}
+
+pub struct Owner {
+    pub key: Str,
+    pub uid: Str,
+}
+
+pub enum Trouble {
+    // it cannot be done until someone changes something: the name is
+    // taken, or the server does not know an extension
+    Refused(Str),
+    // it may go well next time
+    Broken(Str),
+}
+
+fn mark(o: Owner) -> Str {
+    "limen.dev/Database {o.key} {o.uid}"
+}
+
+// The mark of a role whose Database is gone and which was kept: the next
+// Database with the same namespace and name may have it.
+fn kept_mark(o: Owner) -> Str {
+    "limen.dev/Database {o.key} kept"
+}
+
+fn broken(e: IoError) -> Trouble {
+    Broken("cannot reach Postgres: {e.message()}")
+}
+
+// What a query gave, or what is wrong. An error in class 42 or 0A is about
+// what was asked (no such extension, not allowed to), not about now.
+fn trouble(e: IoError) -> Trouble {
+    let why = e.message()
+    if why.contains(" (42") || why.contains(" (0A") { Refused(why) } else { Broken(why) }
+}
+
+// How long all that is done for one Database may take.
+fn patience() -> Int[ms] {
+    30s
+}
+
+// The address of `database` as `user`, on the same server.
+fn address_of(admin: Str, database: Str, user: Option[(Str, Str)]) -> Result[Str, IoError] {
+    let u = url.parse(admin).map_error(|e| Failed("the server's address: {e}"))?
+    let own = { u with path: "/" + database }
+    Ok(match user {
+        None => own.to_str(),
+        Some((name, password)) => { own with user: name, password: secret.hide(password) }.to_str(),
+    })
+}
+
+fn connect(s: Server, database: Str, user: Option[(Str, Str)] = None) -> Result[postgres.Db, IoError] {
+    postgres.connect(s.net, s.rand, address_of(s.address.reveal(), database, user)?)
+}
+
+// Make the role and the database, or put right what differs. Gives what it
+// did, for the log; nothing when all was as asked.
+pub fn ensure(s: Server, w: Wanted) -> Result[List[Str], Trouble] {
+    within(s, || {
+        let db = postgres.connect(s.net, s.rand, s.address.reveal()).map_error(broken)?
+        defer db.close()
+        let mut done = ensure_role(s, db, w)?
+        done = done + ensure_database(db, w)?
+        done = done + ensure_extensions(s, w)?
+        done = done + ensure_password(s, db, w)?
+        Ok(done)
+    })
+}
+
+// Drop the database, whoever is connected to it, and its role.
+pub fn drop(s: Server, name: Str, owner: Owner) -> Result[List[Str], Trouble] {
+    within(s, || {
+        let db = postgres.connect(s.net, s.rand, s.address.reveal()).map_error(broken)?
+        defer db.close()
+        if role_mark(db, name)? != Some(mark(owner)) {
+            return Ok([])
+        }
+        let mut done = []
+        if owner_of(db, name)? == Some(name) {
+            db.exec(postgres"DROP DATABASE {postgres.ident(name)} WITH (FORCE)").map_error(trouble)?
+            done.push("dropped database {name}")
+        }
+        db.exec(postgres"DROP ROLE {postgres.ident(name)}").map_error(trouble)?
+        done.push("dropped role {name}")
+        Ok(done)
+    })
+}
+
+// Leave the database and its role as they are, for a Database of the same
+// name to take up.
+pub fn keep(s: Server, name: Str, owner: Owner) -> Result[List[Str], Trouble] {
+    within(s, || {
+        let db = postgres.connect(s.net, s.rand, s.address.reveal()).map_error(broken)?
+        defer db.close()
+        if role_mark(db, name)? != Some(mark(owner)) {
+            return Ok([])
+        }
+        db.exec(postgres"COMMENT ON ROLE {postgres.ident(name)} IS {postgres.literal(kept_mark(owner))}").map_error(trouble)?
+        Ok(["kept database {name} and its role"])
+    })
+}
+
+// `f`, given up after `patience()`.
+fn within(s: Server, f: fn() -> Result[List[Str], Trouble]) -> Result[List[Str], Trouble] {
+    match time.within(s.clock, patience(), || Ok(f())) {
+        Ok(r) => r,
+        Err(e) => Err(broken(e)),
+    }
+}
+
+// The comment of role `name`, "" when it has none; None when there is no
+// such role.
+fn role_mark(db: postgres.Db, name: Str) -> Result[Option[Str], Trouble] {
+    let row = db.query_one(postgres"SELECT shobj_description(oid, 'pg_authid') AS mark FROM pg_roles WHERE rolname = {name}").map_error(trouble)?
+    Ok(row.map(|r| r.text("mark") ?? ""))
+}
+
+// The role that owns database `name`; None when there is no such database.
+fn owner_of(db: postgres.Db, name: Str) -> Result[Option[Str], Trouble] {
+    let row = db.query_one(postgres"SELECT pg_get_userbyid(datdba)::text AS owner FROM pg_database WHERE datname = {name}").map_error(trouble)?
+    Ok(row.flat_map(|r| r.text("owner")))
+}
+
+fn ensure_role(s: Server, db: postgres.Db, w: Wanted) -> Result[List[Str], Trouble] {
+    let role = postgres.ident(w.name)
+    let ours = postgres.literal(mark(w.owner))
+    match role_mark(db, w.name)? {
+        Some(m) if m == mark(w.owner) => Ok([]),
+        Some(m) if m == kept_mark(w.owner) => {
+            db.exec(postgres"COMMENT ON ROLE {role} IS {ours}").map_error(trouble)?
+            Ok(["took up role {w.name}, kept from before"])
+        },
+        Some(_) => Err(Refused("the role {w.name} exists and was not made for this Database")),
+        None => {
+            // a database of that name has another owner: say so before
+            // making a role that would be of no use
+            if let Some(owner) = owner_of(db, w.name)? {
+                return Err(Refused("the database {w.name} exists and belongs to {owner}"))
+            }
+            let kept = postgres.literal(postgres.password_verifier(s.rand, w.password))
+            // both or neither, so that no role is left that is nobody's
+            db.transaction(|| {
+                db.exec(postgres"CREATE ROLE {role} LOGIN PASSWORD {kept}")?
+                db.exec(postgres"COMMENT ON ROLE {role} IS {ours}")
+            }).map_error(trouble)?
+            Ok(["created role {w.name}"])
+        },
+    }
+}
+
+fn ensure_database(db: postgres.Db, w: Wanted) -> Result[List[Str], Trouble] {
+    let name = postgres.ident(w.name)
+    let mut done = []
+    match owner_of(db, w.name)? {
+        Some(owner) if owner == w.name => (),
+        Some(owner) => { return Err(Refused("the database {w.name} exists and belongs to {owner}")) },
+        None => {
+            // only a member of a role can give it a database, and before
+            // Postgres 16 a role with CREATEROLE was one without this
+            db.exec(postgres"GRANT {name} TO CURRENT_USER").map_error(trouble)?
+            db.exec(postgres"CREATE DATABASE {name} OWNER {name}").map_error(trouble)?
+            done.push("created database {w.name}")
+        },
+    }
+    // by default every role of the server may connect to every database
+    let row = db.query_one(postgres"SELECT datconnlimit AS most, (SELECT count(*) FROM aclexplode(coalesce(datacl, acldefault('d', datdba))) WHERE grantee = 0) AS public FROM pg_database WHERE datname = {w.name}").map_error(trouble)?
+    let (most, public) = match row {
+        Some(r) => (r.int("most") ?? -1, r.int("public") ?? 0),
+        None => { return Err(Broken("the database {w.name} is gone again")) },
+    }
+    if public > 0 {
+        db.exec(postgres"REVOKE ALL ON DATABASE {name} FROM PUBLIC").map_error(trouble)?
+        done.push("closed database {w.name} to other roles")
+    }
+    let limit = w.connection_limit ?? -1
+    if most != limit {
+        db.exec(postgres"ALTER DATABASE {name} CONNECTION LIMIT {postgres.raw(limit.to_str())}").map_error(trouble)?
+        done.push("set the connection limit of {w.name} to {limit}")
+    }
+    Ok(done)
+}
+
+fn ensure_extensions(s: Server, w: Wanted) -> Result[List[Str], Trouble] {
+    if w.extensions.is_empty() {
+        return Ok([])
+    }
+    let db = connect(s, w.name).map_error(broken)?
+    defer db.close()
+    let rows = db.query(postgres"SELECT extname::text AS name FROM pg_extension").map_error(trouble)?
+    let there = rows.map(|r| r.text("name") ?? "")
+    let mut done = []
+    for e in w.extensions {
+        if !there.contains(e) {
+            db.exec(postgres"CREATE EXTENSION IF NOT EXISTS {postgres.ident(e)} CASCADE").map_error(trouble)?
+            done.push("installed extension {e} in {w.name}")
+        }
+    }
+    Ok(done)
+}
+
+// Whether the role's password is the Secret's is found out by logging in
+// with it. When it is not, the Secret was deleted or edited, and what it
+// says now becomes the password: that is how to change one.
+fn ensure_password(s: Server, db: postgres.Db, w: Wanted) -> Result[List[Str], Trouble] {
+    match connect(s, w.name, user: Some((w.name, w.password.reveal()))) {
+        Ok(c) => {
+            c.close()
+            Ok([])
+        },
+        Err(e) if e.message().ends_with("(28P01)") => {
+            let kept = postgres.literal(postgres.password_verifier(s.rand, w.password))
+            db.exec(postgres"ALTER ROLE {postgres.ident(w.name)} PASSWORD {kept}").map_error(trouble)?
+            Ok(["set the password of {w.name} to its Secret's"])
+        },
+        // the database is full, which is no reason to touch it
+        Err(e) if e.message().ends_with("(53300)") => Ok([]),
+        Err(e) => Err(broken(e)),
+    }
+}
+
+// What the Secret of a Database holds, for a program to connect with.
+pub fn connection(s: Server, name: Str, password: secret.Secret[Str]) -> Result[Map[Str, Str], Str] {
+    let u = url.parse(s.address.reveal()).map_error(|e| "the server's address: {e}")?
+    let mut m = map()
+    m["host"] = u.host
+    m["port"] = (u.port ?? 5432).to_str()
+    m["database"] = name
+    m["username"] = name
+    m["password"] = password.reveal()
+    m["url"] = address_of(s.address.reveal(), name, Some((name, password.reveal()))).map_error(|e| e.message())?
+    Ok(m)
+}
+
+test "an address for another role and database" {
+    let a = address_of("postgres://admin:pw@db.internal:5433/postgres?sslmode=disable", "shop", Some(("shop", "a/b")))
+    assert_eq(a, Ok("postgres://shop:a%2Fb@db.internal:5433/shop?sslmode=disable"))
+}
