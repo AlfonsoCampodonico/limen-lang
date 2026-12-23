@@ -1985,6 +1985,16 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
         Some(g) => plan.push(g),
         None => {},
     }
+    let (thunk_got, indexed) = self.thunk_objects(plan, thunks, dir, decls, ctx)?
+    plan.push(thunk_got)
+    self.compiled(dir, plan, indexed, decls, obj_argv, tmp).map(|r| (r.0, r.1))
+}
+
+// The thunks the units of `plan` call, as one more of its objects, and the
+// cache's entries for those made now, whose C `thunks` gives.
+fn thunk_objects(self: Builder, plan: List[Got], thunks: fn(List[ir.Fn]) -> Str, dir: Str, decls: Str, ctx: Str) -> Option[(Got, List[(Str, Str)])] {
+    let (n, fs) = (self.setting, self.fs)
+    let udir = paths.concat(dir, "units")
     // the debug backend's thunks: each from the object the cache names,
     // whichever program made it, or compiled now
     let mut covered: Map[Str, Str] = map()
@@ -2030,7 +2040,8 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
         if !c.starts_with(self.runtime) {
             return None
         }
-        let text = decls + inlined(c.slice(self.runtime.len(), c.len()))
+        let c = c.slice(self.runtime.len(), c.len())
+        let text = decls + if self.dev { inlined(c) } else { c }
         Some((t, text, hash.md5_hex((text + "\0" + ctx).to_bytes()) + ".o", fns.map(|f| f.fname)))
     })
     for m in made_now {
@@ -2052,8 +2063,7 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
         thunk_objs[k] = true
     }
     thunk_got.objs = thunk_objs.keys().sort().map(|k| paths.concat(dir, k))
-    plan.push(thunk_got)
-    self.compiled(dir, plan, indexed.map(|x| (thunk_entry(udir, ctx, x.0), x.1)), decls, obj_argv, tmp).map(|r| (r.0, r.1))
+    Some((thunk_got, indexed.map(|x| (thunk_entry(udir, ctx, x.0), x.1))))
 }
 
 // `decls` as a header for the compiler to include in many files, with its
@@ -2208,12 +2218,12 @@ fn compiled(self: Builder, dir: Str, plan: List[Got], entries: List[(Str, Str)],
 // second, by that and what the other units say, names its object.
 
 // A unit lowered: what its first entry says, and its C once the other units
-// have said theirs.
+// have said theirs, or the debug backend's object (a quick build).
 pub struct Lowered {
     pub calls: List[Str],
     pub copied: List[Str],
     pub lines: List[Str],
-    pub c: fn(facts.Facts) -> Str,
+    pub c: fn(facts.Facts) -> UnitC,
 }
 
 // A unit under way: its first entry (`text`, empty when the cache has it),
@@ -2232,7 +2242,7 @@ struct Said {
 // unit, with its roots for a library's (None: this program can't be built
 // this way); `copy_digest` says what a copied function is. None when the
 // program builds as one instead.
-pub fn release_objects(self: Builder, units: List[Unit], make: fn(Str, Option[List[Str]]) -> Option[Lowered], copy_digest: fn(Str) -> Str, tmp: Str) -> Option[(List[Str], List[Str], Bool)] {
+pub fn release_objects(self: Builder, units: List[Unit], make: fn(Str, Option[List[Str]]) -> Option[Lowered], copy_digest: fn(Str) -> Str, thunks: fn(List[ir.Fn]) -> Str, tmp: Str) -> Option[(List[Str], List[Str], Bool)] {
     let (n, fs) = (self.setting, self.fs)
     let dir = self.usable_cache()?
     let udir = paths.concat(dir, "units")
@@ -2319,13 +2329,23 @@ pub fn release_objects(self: Builder, units: List[Unit], make: fn(Str, Option[Li
             Some(l) => l,
             None => make(name, if (by_name.get(name)?).lib { Some(roots_of[name]) } else { None })?,
         }
-        self.unit_got(UnitC { c: [(l.c)(known)], calls: [], requests: [], objs: [], thunks: [] }, entry, false, decls, ctx, dir)
+        match self.unit_got((l.c)(known), entry, false, decls, ctx, dir) {
+            Some(g) if self.keep_blobs(g, dir, tmp) => Some(g),
+            _ => None,
+        }
     })
     let mut plan: List[Got] = []
     for g in gots {
         plan.push(g?)
     }
-    self.compiled(dir, plan, names.map(|k| (done[k].entry, done[k].text)).filter(|e| e.1 != ""), decls, obj_argv, tmp)
+    let mut entries = names.map(|k| (done[k].entry, done[k].text)).filter(|e| e.1 != "")
+    if plan.any(|g| !g.thunks.is_empty()) {
+        // a quick build's (selfhost/mc.lmn)
+        let (thunk_got, indexed) = self.thunk_objects(plan, thunks, dir, decls, ctx)?
+        plan.push(thunk_got)
+        entries = entries + indexed
+    }
+    self.compiled(dir, plan, entries, decls, obj_argv, tmp)
 }
 
 fn digest_of(name: Str, copy_digest: fn(Str) -> Str, mut digests: Map[Str, Str]) -> Str {

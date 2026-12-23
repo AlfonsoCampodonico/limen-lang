@@ -150,7 +150,7 @@ fn relocations(o: obj.Obj, index: List[Int]) -> (Bytes, Bytes) {
 }
 
 // The compact unwind entries: each function's address and length, how its
-// frame is laid out (UNWIND_ARM64_MODE_FRAME, no other registers saved),
+// frame is laid out (UNWIND_ARM64_MODE_FRAME, and the pairs of registers saved),
 // its personality routine and its language-specific data. That goes by
 // its symbol: Apple's linker before macOS 26's loses the offset of a place
 // given by its section, and takes the section's first for every function.
@@ -162,7 +162,12 @@ fn unwind(o: obj.Obj, data_of: List[Int], personality: Int) -> (Bytes, Bytes) {
         u64(mut b, c.start)
         u32(mut b, c.len)
         // UNWIND_HAS_LSDA
-        u32(mut b, 0x04000000 | (if c.lsda >= 0 { 0x40000000 } else { 0 }))
+        let mut pairs = 0
+        for r in c.saved {
+            // each pair of x19 to x28, and of d8 to d15 (72 on), has a bit
+            pairs = pairs | (1 << (if r < 64 { (r - 19) / 2 } else { 8 + (r - 72) / 2 }))
+        }
+        u32(mut b, 0x04000000 | pairs | (if c.lsda >= 0 { 0x40000000 } else { 0 }))
         if c.lsda >= 0 {
             rel(mut rs, b.len(), personality, false, 3, true, 0)
             u64(mut b, 0)

@@ -1,0 +1,880 @@
+// Tidying a function's low-level form (selfhost/lir.lmn) before its
+// registers are chosen: what was worked out before is not worked out again
+// (a load of a list's length, a bounds check that passed, a multiplication),
+// copies are read through, constants go into the instructions that take
+// them, jumps to jumps and code never reached go, and the loads of a list's
+// header that a loop repeats move before it.
+//
+// One pass forward. Each virtual register has a value number, a new one each
+// time it is written with something new; what is known is a stack of
+// entries, each a computation (an operator and the numbers of its operands)
+// with its number and a register that has it. The stack only holds what was
+// worked out on every way here: at a label it goes back to what it was at
+// the jumps there, which are all behind in the code but for a loop's own.
+// What a store or a call may change is marked as gone wherever it is.
+use lir
+use x64
+
+struct Entry {
+    // the computation: its operator (`code`, or a compare's `100 + k`), the
+    // operands' numbers, and the rest of the instruction
+    o: Int,
+    a: Int,
+    b: Int,
+    x: Int,
+    y: Int,
+    z: Int,
+    k: Int,
+    // the kind of memory it read (lir.Ins.m), or -1
+    m: Int,
+    number: Int,
+    // a register that had the number then; -1 for a compare that did not hold
+    reg: Int,
+    // the entry before it under the same hash, or -1
+    prev: Int,
+    hash: Int,
+}
+
+// A label jumped to and not placed yet.
+struct Wait {
+    // the entries at the first jump there, and when that was
+    depth: Int,
+    time: Int,
+    // where the log of writes was
+    log: Int,
+    jumps: Int,
+    // the compare of the jump there
+    why: lir.Ins,
+}
+
+struct Loop {
+    top: Int,
+    end: Int,
+    // the kinds of memory it changes, as bits, and what it writes
+    kills: Int,
+    written: List[Int],
+}
+
+struct Tidy {
+    out: List[lir.Ins],
+    // each register's value number, and whether it is written once
+    number: List[Int],
+    once: List[Bool],
+    next: Int,
+    // the numbers that are constants
+    constants: Map[Int, Int],
+    known: List[Entry],
+    gone: List[Bool],
+    newest: Map[Int, Int],
+    // the entries that read memory
+    reads: List[Int],
+    waits: Map[Int, Wait],
+    // the times the stack was cut, and how low: each lower than those before
+    cuts: List[(Int, Int)],
+    time: Int,
+    // the registers written more than once, as they are written
+    log: List[Int],
+    fresh_from: Int,
+    fresh_to: Int,
+    dead: Bool,
+    // references added that may turn out not to be needed: where, and to what
+    added: List[(Int, Int)],
+}
+
+// ---------- jumps ----------
+
+// Where a jump to each label leads: past the jumps right after it.
+fn leads(f: lir.Fun) -> List[Int] {
+    let mut to = (0..<f.labels).map(|l| l)
+    let mut next = -1
+    let n = f.ins.len()
+    for back in 0..<n {
+        let i = f.ins[n - 1 - back]
+        match i.op {
+            OJump => {
+                next = to[i.e]
+            },
+            OLabel => {
+                if next >= 0 {
+                    to[i.e] = next
+                } else {
+                    next = i.e
+                }
+            },
+            ONop => {},
+            _ => {
+                next = -1
+            },
+        }
+    }
+    to
+}
+
+// ---------- loops ----------
+
+// What the instruction does to memory: the kinds it may change, as bits.
+fn kills(f: lir.Fun, i: lir.Ins) -> Int {
+    match i.op {
+        OStore | OFStore => 1 << i.m,
+        OCopyMem => 1,
+        ORetain => 4,
+        // (freeing changes nothing that is still read)
+        ORelease => 0,
+        OCall => if f.calls[i.e].ends { 0 } else { 5 },
+        OCold => {
+            let c = f.calls[i.e]
+            if c.ends {
+                return 0
+            }
+            if i.d >= 0 {
+                // a copy, of what it is given or of what is in memory there
+                return match c.args[0].src {
+                    SReg(v) if v == i.d => 0,
+                    _ => 1,
+                }
+            }
+            // a list that grew; or a check for cancellation
+            if i.m == lir.volatile() { 1 } else { 3 }
+        },
+        _ => 0,
+    }
+}
+
+// What the instruction writes.
+fn written(f: lir.Fun, i: lir.Ins, mut out: List[Int]) {
+    match i.op {
+        OCall | OEntry => {
+            for p in f.calls[i.e].rets {
+                match p.src {
+                    SReg(v) => out.push(v),
+                    _ => {},
+                }
+            }
+        },
+        _ => if i.d >= 0 {
+            out.push(i.d)
+        },
+    }
+}
+
+fn loops(f: lir.Fun) -> Map[Int, Loop] {
+    let mut out: Map[Int, Loop] = map()
+    let mut open: List[Loop] = []
+    for (at, i) in f.ins.with_index() {
+        match i.op {
+            OLoopTop => open.push(Loop { top: at, end: at, kills: 0, written: [] }),
+            OLoopEnd => {
+                let mut l = open[open.len() - 1]
+                open.truncate(open.len() - 1)
+                l.end = at
+                if !open.is_empty() {
+                    let k = open.len() - 1
+                    open[k].kills = open[k].kills | l.kills
+                    for v in l.written {
+                        open[k].written.push(v)
+                    }
+                }
+                out[i.e] = l
+            },
+            _ => if !open.is_empty() {
+                let k = open.len() - 1
+                open[k].kills = open[k].kills | kills(f, i)
+                written(f, i, mut open[k].written)
+            },
+        }
+    }
+    out
+}
+
+// ---------- what is known ----------
+
+fn hash_of(o: Int, a: Int, b: Int, x: Int, y: Int, z: Int, k: Int) -> Int {
+    let mut h = o
+    for v in [a, b, x, y * 64 + z * 16 + k] {
+        h = (h ^ v) * 0x2545F4914F6CDD1D
+        h = h ^ (h >> 29)
+    }
+    h
+}
+
+fn find(self: Tidy, o: Int, a: Int, b: Int, x: Int, y: Int, z: Int, k: Int) -> Int {
+    let mut at = self.newest.get(hash_of(o, a, b, x, y, z, k)) ?? -1
+    while at >= 0 {
+        let e = self.known[at]
+        if e.o == o && e.a == a && e.b == b && e.x == x && e.y == y && e.z == z && e.k == k && !self.gone[at] {
+            return at
+        }
+        at = e.prev
+    }
+    -1
+}
+
+fn know(mut self: Tidy, o: Int, a: Int, b: Int, x: Int, y: Int, z: Int, k: Int, m: Int, number: Int, reg: Int) {
+    let hash = hash_of(o, a, b, x, y, z, k)
+    let at = self.known.len()
+    self.known.push(Entry { o, a, b, x, y, z, k, m, number, reg, prev: self.newest.get(hash) ?? -1, hash })
+    self.gone.push(false)
+    self.newest[hash] = at
+    if m >= 0 && m != lir.frozen() {
+        self.reads.push(at)
+    }
+}
+
+fn cut(mut self: Tidy, depth: Int) {
+    if self.known.len() <= depth {
+        return
+    }
+    while self.known.len() > depth {
+        let at = self.known.len() - 1
+        let e = self.known[at]
+        if e.prev >= 0 {
+            self.newest[e.hash] = e.prev
+        } else {
+            self.newest.remove(e.hash)
+        }
+        self.known.truncate(at)
+        self.gone.truncate(at)
+    }
+    while !self.reads.is_empty() && self.reads[self.reads.len() - 1] >= depth {
+        self.reads.truncate(self.reads.len() - 1)
+    }
+    while !self.cuts.is_empty() && self.cuts[self.cuts.len() - 1].1 >= depth {
+        self.cuts.truncate(self.cuts.len() - 1)
+    }
+    self.time = self.time + 1
+    self.cuts.push((self.time, depth))
+}
+
+// The lowest the stack was cut to after `time`.
+fn lowest_since(self: Tidy, time: Int) -> Int {
+    let mut lo = 0
+    let mut hi = self.cuts.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if self.cuts[mid].0 > time {
+            hi = mid
+        } else {
+            lo = mid + 1
+        }
+    }
+    if lo < self.cuts.len() { self.cuts[lo].1 } else { self.known.len() }
+}
+
+// Memory of the kinds in `kinds` changed; a store only changes its own k
+// bytes at the address `at`.
+fn changed(mut self: Tidy, kinds: Int, at: Option[lir.Ins]) {
+    if kinds == 0 {
+        return
+    }
+    let mut left: List[Int] = []
+    for r in self.reads {
+        if self.gone[r] {
+            continue
+        }
+        let e = self.known[r]
+        if (kinds >> e.m) & 1 == 0 {
+            left.push(r)
+            continue
+        }
+        let apart = match at {
+            None => false,
+            // (a compare's k bytes are not told apart)
+            Some(i) => e.o < 100 && e.a == self.of(i.a) && e.b == self.of(i.b) && e.y == i.y && (i.x + i.k <= e.x || e.x + e.k <= i.x),
+        }
+        if apart {
+            left.push(r)
+        } else {
+            self.gone[r] = true
+        }
+    }
+    self.reads = left
+}
+
+// The value number of an operand: a register's; -1 and below stand for
+// themselves.
+fn of(self: Tidy, v: Int) -> Int {
+    if v < 0 { v } else { self.number[v] }
+}
+
+fn renew(mut self: Tidy, v: Int) {
+    self.number[v] = self.next
+    self.next = self.next + 1
+}
+
+fn wrote(mut self: Tidy, v: Int, number: Int) {
+    self.number[v] = number
+    if !self.once[v] {
+        self.log.push(v)
+    }
+}
+
+// The register to read in place of v: what v is a copy of, if that still
+// has the value.
+fn through(self: Tidy, copy_of: List[Int], v: Int) -> Int {
+    if v < 0 {
+        return v
+    }
+    let u = copy_of[v]
+    if u >= 0 && self.number[u] == self.number[v] { u } else { v }
+}
+
+fn code(op: lir.Op) -> Int {
+    match op {
+        OAlu => 1,
+        OMul => 2,
+        OShift => 3,
+        OMulHigh => 4,
+        ONeg => 5,
+        OExt => 6,
+        OLoad => 7,
+        OLea => 8,
+        OSymAt => 9,
+        OGotAt => 10,
+        OFLoad => 11,
+        OFAlu => 12,
+        OFSqrt => 13,
+        OFAbs => 14,
+        OFNeg => 15,
+        OFOfInt => 16,
+        OFToF => 17,
+        OFOfBits => 18,
+        OBitsOfF => 19,
+        ODiv => 20,
+        OMod => 21,
+        OFConst => 22,
+        OSetIf => 23,
+        _ => 0,
+    }
+}
+
+// The kind of memory an instruction reads, or -1.
+fn reading(i: lir.Ins) -> Int {
+    match i.op {
+        OLoad | OFLoad => i.m,
+        OJumpIf | OSetIf | OCold => if i.z >= 2 { i.m } else { -1 },
+        _ => -1,
+    }
+}
+
+// ---------- the pass ----------
+
+fn constant(self: Tidy, v: Int) -> Option[Int] {
+    if v < 0 {
+        return None
+    }
+    self.constants.get(self.number[v])
+}
+
+// Constants an instruction can hold go into it.
+fn folded(self: Tidy, i: lir.Ins) -> lir.Ins {
+    match i.op {
+        OAlu | OMul if i.b >= 0 => {
+            match self.constant(i.b) {
+                Some(c) if x64.fits32(c) => {
+                    return { i with b: -1, x: c }
+                },
+                _ => {},
+            }
+            match self.constant(i.a) {
+                Some(c) if x64.fits32(c) && (i.op == OMul || i.k != x64.op_sub()) => { i with a: i.b, b: -1, x: c },
+                _ => i,
+            }
+        },
+        OShift if i.b >= 0 => match self.constant(i.b) {
+            Some(c) => { i with b: -1, x: c },
+            None => i,
+        },
+        OMov => match self.constant(i.a) {
+            Some(c) => { lir.ins(OConst) with d: i.d, x: c },
+            None => i,
+        },
+        OStore if i.c >= 0 => match self.constant(i.c) {
+            Some(c) if x64.fits32(c) => { i with c: -1, z: c },
+            _ => i,
+        },
+        OJumpIf | OSetIf | OCold => {
+            if i.z == 2 {
+                // the word may be in a register already
+                let at = self.find(code(OLoad), self.of(i.b), -1, i.x, 0, 0, 8)
+                if at >= 0 {
+                    let r = self.known[at].reg
+                    if self.number[r] == self.known[at].number {
+                        return { i with b: r, x: 0, z: 0 }
+                    }
+                }
+                return i
+            }
+            if i.z == 0 {
+                match self.constant(i.b) {
+                    Some(c) if x64.fits32(c) => {
+                        return { i with b: -1, x: c, z: 1 }
+                    },
+                    _ => {},
+                }
+            }
+            i
+        },
+        _ => i,
+    }
+}
+
+// Whether a compare's outcome is known here.
+fn decided(self: Tidy, i: lir.Ins) -> Option[Bool] {
+    if i.m == lir.volatile() {
+        return None
+    }
+    if i.z == 1 {
+        match self.constant(i.a) {
+            Some(c) => match i.k {
+                4 => {
+                    return Some(c == i.x)
+                },
+                5 => {
+                    return Some(c != i.x)
+                },
+                12 => {
+                    return Some(c < i.x)
+                },
+                13 => {
+                    return Some(c >= i.x)
+                },
+                14 => {
+                    return Some(c <= i.x)
+                },
+                15 => {
+                    return Some(c > i.x)
+                },
+                _ => {},
+            },
+            None => {},
+        }
+    }
+    let (a, b) = (self.of(i.a), if i.z == 3 { i.c } else { self.of(i.b) })
+    if self.find(100 + i.k, a, b, i.x, i.y, i.z, 0) >= 0 {
+        return Some(false)
+    }
+    if self.find(100 + (i.k ^ 1), a, b, i.x, i.y, i.z, 0) >= 0 {
+        return Some(true)
+    }
+    None
+}
+
+// The compare in i does not hold with condition k.
+fn learn(mut self: Tidy, i: lir.Ins, k: Int) {
+    if i.m == lir.volatile() {
+        return
+    }
+    let (a, b) = (self.of(i.a), if i.z == 3 { i.c } else { self.of(i.b) })
+    self.know(100 + k, a, b, i.x, i.y, i.z, 0, if i.z >= 2 { i.m } else { -1 }, -1, -1)
+}
+
+fn jumped(mut self: Tidy, e: Int, why: lir.Ins) {
+    self.added = []
+    match self.waits.get(e) {
+        Some(w) => {
+            self.waits[e] = { w with depth: w.depth.min(self.lowest_since(w.time)).min(self.known.len()), time: self.time, jumps: w.jumps + 1 }
+        },
+        None => {
+            self.waits[e] = Wait { depth: self.known.len(), time: self.time, log: self.log.len(), jumps: 1, why }
+        },
+    }
+}
+
+// Label e is here.
+fn arrive(mut self: Tidy, e: Int) {
+    let w = match self.waits.get(e) {
+        Some(w) => w,
+        // nothing jumps here
+        None => {
+            return
+        },
+    }
+    self.waits.remove(e)
+    self.added = []
+    let n = self.out.len()
+    // a jump to what is next is none; one over a jump is that jump's
+    // opposite
+    let mut jumps = w.jumps
+    if self.dead && n > 0 && self.out[n - 1].op == OJump && self.out[n - 1].e == e {
+        self.out.truncate(n - 1)
+        self.dead = false
+        jumps = jumps - 1
+    } else if self.dead && n > 1 && self.out[n - 1].op == OJump && self.out[n - 2].op == OJumpIf && self.out[n - 2].e == e {
+        let to = self.out[n - 1].e
+        let i = self.out[n - 2]
+        self.out.truncate(n - 2)
+        self.out.push({ i with k: i.k ^ 1, e: to })
+        self.dead = false
+        jumps = jumps - 1
+        if jumps == 0 {
+            // the state is that of the compare, which held
+            self.cut(w.depth)
+            self.learn(i, i.k ^ 1)
+        }
+    }
+    if jumps == 0 {
+        return
+    }
+    let depth = w.depth.min(self.lowest_since(w.time))
+    let was_dead = self.dead
+    self.cut(depth)
+    self.renew_from(w.log)
+    self.out.push({ lir.ins(OLabel) with e })
+    self.dead = false
+    if was_dead && jumps == 1 && w.why.op == OJumpIf {
+        self.learn(w.why, w.why.k ^ 1)
+    }
+}
+
+// What was written since `log` may have another value here.
+fn renew_from(mut self: Tidy, log: Int) {
+    let end = self.log.len()
+    // (from fresh_from to fresh_to they are new already)
+    let (from, to) = (self.fresh_from, self.fresh_to)
+    let inside = log < to
+    for k in log..<(if inside { from.max(log) } else { end }) {
+        let v = self.log[k]
+        self.renew(v)
+    }
+    if inside {
+        for k in to..<end {
+            let v = self.log[k]
+            self.renew(v)
+        }
+    }
+    self.fresh_from = if inside { from.min(log) } else { log }
+    self.fresh_to = end
+}
+
+pub fn function(mut f: lir.Fun) {
+    let n = f.ins.len()
+    let to = leads(f)
+    let mut writes = f.floats.map(|_| 0)
+    let mut ws: List[Int] = []
+    for i in f.ins {
+        written(f, i, mut ws)
+        for v in ws {
+            writes[v] = writes[v] + 1
+        }
+        ws.truncate(0)
+    }
+    let mut t = Tidy {
+        out: [],
+        number: f.floats.with_index().map(|x| x.0),
+        once: writes.map(|w| w <= 1),
+        next: f.floats.len(),
+        constants: map(),
+        known: [],
+        gone: [],
+        newest: map(),
+        reads: [],
+        waits: map(),
+        cuts: [],
+        time: 0,
+        log: [],
+        fresh_from: 0,
+        fresh_to: 0,
+        dead: false,
+        added: [],
+    }
+    let ls = loops(f)
+    let mut copy_of = f.floats.map(|_| -1)
+    // the loops never reached
+    let mut gone: Map[Int, Bool] = map()
+    for at in 0..<n {
+        let i = f.ins[at]
+        match i.op {
+            ONop => {
+                continue
+            },
+            OLabel => {
+                if to[i.e] == i.e {
+                    t.arrive(i.e)
+                }
+                continue
+            },
+            OLoopTop => {
+                if t.dead {
+                    gone[i.e] = true
+                    continue
+                }
+                let l = ls[i.e]
+                t.enter(mut f, l, i, mut copy_of)
+                continue
+            },
+            OLoopEnd => {
+                if !gone.contains(i.e) {
+                    t.out.push(i)
+                }
+                continue
+            },
+            _ => {},
+        }
+        if t.dead {
+            continue
+        }
+        t.step(mut f, i, to, copy_of)
+        // a copy that is not written again
+        let last = t.out.len() - 1
+        if i.op == OMov || i.op == OFMov || code(i.op) != 0 {
+            if last >= 0 && (t.out[last].op == OMov || t.out[last].op == OFMov) && t.out[last].d == i.d && t.once[i.d] {
+                copy_of[i.d] = t.out[last].a
+            }
+        }
+    }
+    f.ins = t.out
+}
+
+// A loop starts: what it changes is not known in it.
+fn enter(mut self: Tidy, mut f: lir.Fun, l: Loop, i: lir.Ins, mut copy_of: List[Int]) {
+    self.added = []
+    if l.end - l.top < 4000 {
+        self.lift(mut f, l, mut copy_of)
+    }
+    self.changed(l.kills, None)
+    for v in l.written {
+        if !self.once[v] {
+            self.renew(v)
+            self.log.push(v)
+        }
+    }
+    self.out.push(i)
+}
+
+// The loads of lists' headers a loop repeats, from lists it does not
+// change, go before it.
+fn lift(mut self: Tidy, mut f: lir.Fun, l: Loop, mut copy_of: List[Int]) {
+    if l.kills & 2 != 0 {
+        return
+    }
+    let mut inside: Map[Int, Bool] = map()
+    for v in l.written {
+        inside[v] = true
+    }
+    let mut left = 6
+    for at in l.top..<l.end {
+        let i = f.ins[at]
+        let (p, x) = match i.op {
+            OLoad if i.m == 1 && i.b < 0 && i.k == 8 => (i.a, i.x),
+            OCold | OJumpIf | OSetIf if i.z == 2 => (i.b, i.x),
+            _ => (-1, 0),
+        }
+        if p < 0 || inside.contains(p) || left == 0 {
+            continue
+        }
+        let p = self.through(copy_of, p)
+        if self.find(code(OLoad), self.of(p), -1, x, 0, 0, 8) >= 0 {
+            continue
+        }
+        left = left - 1
+        let d = f.reg(false)
+        self.number.push(self.next)
+        self.once.push(true)
+        copy_of.push(-1)
+        self.next = self.next + 1
+        self.out.push({ lir.ins(OLoad) with d, a: p, x, m: 1 })
+        self.know(code(OLoad), self.of(p), -1, x, 0, 0, 8, 1, self.number[d], d)
+    }
+}
+
+fn step(mut self: Tidy, mut f: lir.Fun, i: lir.Ins, to: List[Int], copy_of: List[Int]) {
+    let c = lir.stored(i)
+    let i = { i with a: self.through(copy_of, i.a), b: self.through(copy_of, i.b) }
+    let i = if c >= 0 { { i with c: self.through(copy_of, c) } } else { i }
+    let i = self.folded(i)
+    match i.op {
+        OJump => {
+            let e = to[i.e]
+            self.jumped(e, i)
+            self.out.push({ i with e })
+            self.dead = true
+        },
+        OJumpIf => {
+            let e = to[i.e]
+            match self.decided(i) {
+                Some(true) => {
+                    self.jumped(e, i)
+                    self.out.push({ lir.ins(OJump) with e })
+                    self.dead = true
+                },
+                Some(false) => {},
+                None => {
+                    self.jumped(e, i)
+                    self.out.push({ i with e })
+                    self.learn(i, i.k)
+                },
+            }
+        },
+        OJumpUnlessF => {
+            let e = to[i.e]
+            self.jumped(e, i)
+            self.out.push({ i with e })
+        },
+        OCold => self.cold(mut f, i, copy_of),
+        OCall | ORet => {
+            self.arguments(mut f, i.e, copy_of)
+            self.out.push(i)
+            let c = f.calls[i.e]
+            for p in c.rets {
+                match p.src {
+                    SReg(v) => {
+                        let number = self.next
+                        self.next = self.next + 1
+                        self.wrote(v, number)
+                    },
+                    _ => {},
+                }
+            }
+            if i.op == ORet || c.ends {
+                self.dead = true
+            } else {
+                self.changed(kills(f, i), None)
+            }
+            self.added = []
+        },
+        OEntry => self.out.push(i),
+        ORetain => {
+            self.changed(4, None)
+            self.added.push((self.out.len(), self.of(i.a)))
+            self.out.push(i)
+        },
+        ORelease => {
+            // one more and one fewer is none
+            let v = self.of(i.a)
+            let n = self.added.len()
+            if n > 0 && self.added[n - 1].1 == v {
+                self.out[self.added[n - 1].0] = lir.ins(ONop)
+                self.added.truncate(n - 1)
+                return
+            }
+            self.added = []
+            self.out.push(i)
+        },
+        OStore | OFStore => {
+            self.changed(1 << i.m, Some(i))
+            self.out.push(i)
+            // what is stored is what a load there gives
+            if i.k == 8 && i.c >= 0 && i.a != -1 {
+                let o = if i.op == OStore { code(OLoad) } else { code(OFLoad) }
+                self.know(o, self.of(i.a), self.of(i.b), i.x, i.y, 0, 8, i.m, self.number[i.c], i.c)
+            }
+        },
+        OCopyMem => {
+            self.changed(1, None)
+            self.out.push(i)
+        },
+        OMov | OFMov => {
+            self.out.push(i)
+            self.wrote(i.d, self.number[i.a])
+        },
+        OConst => {
+            self.out.push(i)
+            let at = self.find(0, -1, -1, i.x, 0, 0, 8)
+            if at >= 0 {
+                self.wrote(i.d, self.known[at].number)
+                return
+            }
+            let number = self.next
+            self.next = self.next + 1
+            self.wrote(i.d, number)
+            self.constants[number] = i.x
+            self.know(0, -1, -1, i.x, 0, 0, 8, -1, number, i.d)
+        },
+        OUndef => {
+            self.out.push(i)
+            self.wrote(i.d, self.next)
+            self.next = self.next + 1
+        },
+        _ => self.make(i),
+    }
+}
+
+// An instruction that makes d from its operands, and from memory.
+fn make(mut self: Tidy, i: lir.Ins) {
+    if i.op == OSetIf {
+        match self.decided(i) {
+            Some(b) => {
+                let c = { lir.ins(OConst) with d: i.d, x: if b { 1 } else { 0 } }
+                self.out.push(c)
+                let number = self.next
+                self.next = self.next + 1
+                self.wrote(i.d, number)
+                self.constants[number] = c.x
+                return
+            },
+            None => {},
+        }
+    }
+    let o = code(i.op) + if i.op == OSetIf { 1000 * (i.k + 1) } else { 0 }
+    let (a, b, y) = (self.of(i.a), if i.op == OSetIf && i.z == 3 { i.c } else { self.of(i.b) }, if i.op == OSymAt || i.op == OGotAt { i.e } else { i.y })
+    let m = reading(i)
+    let plain = i.a != -1 || (i.op != OLoad && i.op != OFLoad)
+    let at = self.find(o, a, b, i.x, y, i.z, i.k)
+    if at >= 0 && plain {
+        let e = self.known[at]
+        if self.number[e.reg] == e.number && e.reg != i.d {
+            let float = match i.op {
+                OFLoad | OFAlu | OFSqrt | OFAbs | OFNeg | OFOfInt | OFToF | OFOfBits | OFConst => true,
+                _ => false,
+            }
+            self.out.push({ lir.ins(if float { OFMov } else { OMov }) with d: i.d, a: e.reg })
+            self.wrote(i.d, e.number)
+            return
+        }
+    }
+    self.out.push(i)
+    let number = self.next
+    self.next = self.next + 1
+    self.wrote(i.d, number)
+    // (what reads the register it writes says so with the old number)
+    if plain {
+        self.know(o, a, b, i.x, y, i.z, i.k, m, number, i.d)
+    }
+}
+
+fn arguments(mut self: Tidy, mut f: lir.Fun, e: Int, copy_of: List[Int]) {
+    let c = f.calls[e]
+    let mut args: List[lir.Pass] = []
+    for p in c.args {
+        args.push(match p.src {
+            SReg(v) => match self.constant(v) {
+                Some(x) if !p.float => { p with src: SImm(x) },
+                _ => { p with src: SReg(self.through(copy_of, v)) },
+            },
+            _ => p,
+        })
+    }
+    f.calls[e].args = args
+    if c.target >= 0 {
+        f.calls[e].target = self.through(copy_of, c.target)
+    }
+}
+
+fn cold(mut self: Tidy, mut f: lir.Fun, i: lir.Ins, copy_of: List[Int]) {
+    let c = f.calls[i.e]
+    let known = self.decided(i)
+    if known == Some(false) {
+        return
+    }
+    let what = kills(f, i)
+    self.arguments(mut f, i.e, copy_of)
+    self.out.push(i)
+    if !c.kept.is_empty() || i.m == 2 {
+        // (a panic there would drop what these references are to, and a check
+        // that nothing else refers to a list counts them)
+        self.added = []
+    }
+    if c.ends {
+        self.learn(i, i.k)
+        return
+    }
+    self.changed(what, None)
+    if i.d >= 0 {
+        self.wrote(i.d, self.next)
+        self.next = self.next + 1
+        if i.m == 2 {
+            // its own now, copied or not
+            self.learn({ i with a: i.d }, i.k)
+        }
+    }
+}

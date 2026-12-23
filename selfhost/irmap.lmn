@@ -1,0 +1,143 @@
+// Rewriting the IR (selfhost/ir.lmn): the same statements with other
+// variables, atoms, places or function names in them.
+use ir
+
+// What a rewrite does to each part. `def` renames a variable where it is
+// declared, set or changed whole; `place` where a path into one is read or
+// changed; `atom` an atom; `fname` a function's name.
+pub struct Rewrite {
+    pub atom: fn(ir.Atom) -> ir.Atom,
+    pub def: fn(ir.Var) -> ir.Var,
+    pub place: fn(ir.Var, List[ir.Step]) -> (ir.Var, List[ir.Step]),
+    pub fname: fn(Str) -> Str,
+}
+
+fn steps(self: Rewrite, ss: List[ir.Step]) -> List[ir.Step] {
+    ss.map(|s| match s {
+        PField(i) => PField(i),
+        PIndex(a, sp) => PIndex((self.atom)(a), sp),
+        PIndexU(a) => PIndexU((self.atom)(a)),
+        PKey(a, sp) => PKey((self.atom)(a), sp),
+    })
+}
+
+fn args(self: Rewrite, xs: List[ir.Arg]) -> List[ir.Arg] {
+    xs.map(|x| match x {
+        ByValue(a) => ByValue((self.atom)(a)),
+        ByPlace(v, ss) => {
+            let (w, ts) = (self.place)(v, self.steps(ss))
+            ByPlace(w, ts)
+        },
+    })
+}
+
+pub fn rhs(self: Rewrite, r: ir.Rhs) -> ir.Rhs {
+    let at = self.atom
+    match r {
+        Use(a) => Use(at(a)),
+        Bin(op, t, a, b, sp) => Bin(op, t, at(a), at(b), sp),
+        Negate(t, a) => Negate(t, at(a)),
+        Flip(a) => Flip(at(a)),
+        Call(f, xs) => Call((self.fname)(f), xs.map(at)),
+        CallMut(f, xs) => CallMut((self.fname)(f), self.args(xs)),
+        CallClo(c, xs) => CallClo(at(c), self.args(xs)),
+        Prim(n, t, xs, sp) => Prim(n, t, xs.map(at), sp),
+        MkStruct(t, xs) => MkStruct(t, xs.map(at)),
+        MkEnum(t, k, xs) => MkEnum(t, k, xs.map(at)),
+        MkList(t, xs) => MkList(t, xs.map(at)),
+        MkClosure(f, t, xs) => MkClosure((self.fname)(f), t, xs.map(at)),
+        Get(a, t, ss) => Get(at(a), t, self.steps(ss)),
+        Payload(a, t, k, i) => Payload(at(a), t, k, i),
+        IsTag(a, t, k) => IsTag(at(a), t, k),
+        PatTest(a, t, p) => PatTest(at(a), t, p),
+        Format(ps) => Format(ps.map(|p| match p {
+            IStr(s) => IStr(s),
+            IVal(a, t) => IVal(at(a), t),
+            IValQ(a, t) => IValQ(at(a), t),
+        })),
+        RootField(a, n) => RootField(at(a), n),
+        Panic(a, sp) => Panic(at(a), sp),
+        GroupNew(u, b) => GroupNew(u.map(|g| match g {
+            GAfter(c, ms) => GAfter(at(c), at(ms)),
+            GRecv(c) => GRecv(at(c)),
+        }), b),
+        Spawn(g, c, t, b) => Spawn(at(g), at(c), t, b),
+        GroupJoin(g, t, b) => GroupJoin(at(g), t, b),
+        ChanNew(t, a, sp) => ChanNew(t, at(a), sp),
+        ChanSend(c, v, sp) => ChanSend(at(c), at(v), sp),
+        MkDyn(t, k, a, ms) => MkDyn(t, k, at(a), ms.map(|m| { m with fname: (self.fname)(m.fname) })),
+        Select(n, ops, b, sp) => Select(n, ops.map(|o| match o {
+            SRecv(c, t, g) => SRecv(at(c), t, at(g)),
+            SSend(c, v, t, g) => SSend(at(c), at(v), t, at(g)),
+            SAfter(c, ms, g) => SAfter(at(c), at(ms), at(g)),
+        }), b, sp),
+        SelGot(..) | Static(..) => r,
+        Catch(c, t) => Catch(at(c), t),
+        CallDyn(k, ps, t, recv, xs) => CallDyn(k, ps, t, self.args([recv])[0], self.args(xs)),
+        CallC(cs, xs, cbs, sp) => CallC(cs, self.args(xs), cbs.map(|c| { c with cname: (self.fname)(c.cname) }), sp),
+    }
+}
+
+fn mutation(self: Rewrite, m: ir.Mutation) -> ir.Mutation {
+    let at = self.atom
+    match m {
+        MSet(a) => MSet(at(a)),
+        MPush(a) => MPush(at(a)),
+        MPut(k, v) => MPut(at(k), at(v)),
+        MRemove(k) => MRemove(at(k)),
+        MBytes(n, xs, sp) => MBytes(n, xs.map(at), sp),
+        MTruncate(a, sp) => MTruncate(at(a), sp),
+        MSimd(a, b, sp) => MSimd(at(a), at(b), sp),
+    }
+}
+
+// (A chain of `else if`s, however long, is walked in a loop: own.live_block.)
+pub fn stmts(self: Rewrite, ss: List[ir.Stmt]) -> List[ir.Stmt] {
+    let mut links: List[(List[ir.Stmt], ir.Atom, List[ir.Stmt])] = []
+    let mut ss = ss
+    while true {
+        match ss.last() {
+            Some(If(c, a, b)) if !b.is_empty() => {
+                links.push((ss.take(ss.len() - 1).map(|s| self.stmt(s)), (self.atom)(c), self.stmts(a)))
+                ss = b
+            },
+            _ => {
+                break
+            },
+        }
+    }
+    let mut out = ss.map(|s| self.stmt(s))
+    for l in links.reverse() {
+        out = l.0 + [If(l.1, l.2, out)]
+    }
+    out
+}
+
+pub fn stmt(self: Rewrite, s: ir.Stmt) -> ir.Stmt {
+    match s {
+        Let(v, r) => {
+            let r = self.rhs(r)
+            Let((self.def)(v), r)
+        },
+        Decl(v) => Decl((self.def)(v)),
+        Init(v, r) => Init((self.def)(v), self.rhs(r)),
+        Set(v, r, release) => Set((self.def)(v), self.rhs(r), release),
+        Mutate(v, ss, m) => {
+            let (w, ts) = (self.place)(v, self.steps(ss))
+            Mutate(w, ts, self.mutation(m))
+        },
+        If(c, a, b) => If((self.atom)(c), self.stmts(a), self.stmts(b)),
+        Loop(b) => Loop(self.stmts(b)),
+        Return(a) => Return((self.atom)(a)),
+        Drop(v) => Drop((self.def)(v)),
+        Guard(n, h, b) => Guard(n, self.stmts(h), self.stmts(b)),
+        Scope(g, b) => Scope((self.atom)(g), self.stmts(b)),
+        Break | Continue | GuardEnd(_) | Line(_) => s,
+    }
+}
+
+// `p` with its functions called what `name` says.
+pub fn renamed(p: ir.Program, name: fn(Str) -> Str) -> ir.Program {
+    let w = Rewrite { atom: |a| a, def: |v| v, place: |v, ss| (v, ss), fname: name }
+    { p with fns: p.fns.map(|f| { f with fname: name(f.fname), body: w.stmts(f.body) }) }
+}

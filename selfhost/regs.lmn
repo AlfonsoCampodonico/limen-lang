@@ -1,0 +1,650 @@
+// Machine registers for the virtual ones of a function (selfhost/lir.lmn).
+//
+// One pass backwards finds where each virtual register is live: ranges of
+// positions, with holes. An instruction i has four positions: it reads its
+// operands at 4i, calls and the like take machine registers at 4i + 1, and
+// it writes its result at 4i + 2. Since every jump goes forward, but for
+// those to a loop's top, one pass is enough: what is live at a loop's top is
+// live in all of it.
+//
+// Then the virtual registers get machine registers, the most used for their
+// length first, each one no other has at any of its positions; what finds
+// none stays in the frame. A register a call does not keep is taken at every
+// call (but not at an `OCold` or `ORelease`, whose call, out of the way,
+// saves what it must: `saves`).
+use lir
+
+pub struct Machine {
+    // the registers a variable can be in: those a call keeps, and those it
+    // does not; the same of the float registers
+    pub kept: List[Int],
+    pub free: List[Int],
+    pub kept_floats: List[Int],
+    pub free_floats: List[Int],
+    pub arm: Bool,
+}
+
+pub struct Places {
+    // where each virtual register is: a machine register, or -1 for the frame
+    // (and for one never read, which has no slot either)
+    pub at: List[Int],
+    // its slot in the frame, or -1 when it needs none
+    pub home: List[Int],
+    // for each OCold and ORelease in order, the virtual registers whose
+    // machine registers its call would lose
+    pub saves: List[List[Int]],
+    // the registers of the caller that the function must keep, of either kind
+    pub kept: List[Int],
+    pub kept_floats: List[Int],
+}
+
+struct Range {
+    from: Int,
+    to: Int,
+}
+
+struct Live {
+    // the bits of the virtual registers live here
+    now: List[Int],
+    // for one that is live, where its range ends
+    to: List[Int],
+    // the ranges found, the last ones in the code first
+    ranges: List[List[Range]],
+    // what is live at each label passed, and where each loop ends
+    at_label: Map[Int, List[Int]],
+    loop_end: Map[Int, Int],
+}
+
+fn has(bits: List[Int], v: Int) -> Bool {
+    (bits[v >> 6] >> (v & 63)) & 1 == 1
+}
+
+// The number of the lowest bit set in x, which is not 0.
+fn lowest(x: Int) -> Int {
+    let mut n = 0
+    let mut y = x
+    if y & 0xFFFFFFFF == 0 {
+        n = 32
+        y = y >> 32
+    }
+    if y & 0xFFFF == 0 {
+        n = n + 16
+        y = y >> 16
+    }
+    if y & 0xFF == 0 {
+        n = n + 8
+        y = y >> 8
+    }
+    if y & 0xF == 0 {
+        n = n + 4
+        y = y >> 4
+    }
+    if y & 3 == 0 {
+        n = n + 2
+        y = y >> 2
+    }
+    if y & 1 == 0 { n + 1 } else { n }
+}
+
+// v is read at a position whose end is `to`.
+fn read(mut self: Live, v: Int, to: Int) {
+    if !has(self.now, v) {
+        self.now[v >> 6] = self.now[v >> 6] | (1 << (v & 63))
+        self.to[v] = to
+    }
+}
+
+fn close(mut self: Live, v: Int, from: Int) {
+    self.now[v >> 6] = self.now[v >> 6] & (-1 - (1 << (v & 63)))
+    self.ranges[v].push(Range { from, to: self.to[v] })
+}
+
+fn write(mut self: Live, v: Int, at: Int) {
+    if has(self.now, v) {
+        self.close(v, at)
+    } else {
+        self.ranges[v].push(Range { from: at, to: at + 1 })
+    }
+}
+
+// After instruction i, only `next` is live: it jumps there, or ends.
+fn become(mut self: Live, next: List[Int], i: Int) {
+    for w in 0..<self.now.len() {
+        let mut gone = self.now[w] & (-1 - next[w])
+        while gone != 0 {
+            let b = lowest(gone)
+            gone = gone & (gone - 1)
+            self.close(w * 64 + b, 4 * i + 4)
+        }
+        self.join(next, w, i)
+    }
+}
+
+// What is live in `next` is live after instruction i too.
+fn join(mut self: Live, next: List[Int], w: Int, i: Int) {
+    let mut more = next[w] & (-1 - self.now[w])
+    while more != 0 {
+        let b = lowest(more)
+        more = more & (more - 1)
+        self.read(w * 64 + b, 4 * i + 4)
+    }
+}
+
+// The registers call `c` reads (its arguments and target).
+fn call_reads(c: lir.CallInfo) -> List[Int] {
+    let mut out: List[Int] = []
+    for a in c.args {
+        match a.src {
+            SReg(v) => out.push(v),
+            _ => {},
+        }
+    }
+    if c.target >= 0 {
+        out.push(c.target)
+    }
+    out
+}
+
+// The machine registers instruction `n` uses for itself, besides those every
+// call loses.
+fn taken(n: lir.Ins, arm: Bool) -> List[Int] {
+    match n.op {
+        // rdx
+        ODiv | OMod | OMulHigh => [2],
+        // rsi and rdi
+        OCopyMem if n.k >= 128 => [6, 7],
+        _ => [],
+    }
+}
+
+// The registers an instruction reads.
+fn reads(f: lir.Fun, s: lir.Ins, mut out: List[Int]) {
+    match s.op {
+        OCall | OCold | ORet => {
+            for a in f.calls[s.e].args {
+                match a.src {
+                    SReg(v) => out.push(v),
+                    _ => {},
+                }
+            }
+            if f.calls[s.e].target >= 0 {
+                out.push(f.calls[s.e].target)
+            }
+            for k in f.calls[s.e].kept {
+                for v in k.words {
+                    out.push(v)
+                }
+            }
+        },
+        _ => {},
+    }
+    if s.a >= 0 {
+        out.push(s.a)
+    }
+    if s.b >= 0 {
+        out.push(s.b)
+    }
+    let c = lir.stored(s)
+    if c >= 0 {
+        out.push(c)
+    }
+}
+
+// What is live at the top of each loop, but for what only an outer loop's
+// next turn reads.
+fn tops(f: lir.Fun, words: Int, writes: List[Int]) -> Map[Int, List[Int]] {
+    let empty = (0..<words).map(|_| 0)
+    let mut now = empty
+    let mut at_label: Map[Int, List[Int]] = map()
+    let mut out: Map[Int, List[Int]] = map()
+    let n = f.ins.len()
+    let mut rs: List[Int] = []
+    for back in 0..<n {
+        let s = f.ins[n - 1 - back]
+        if lir.only_makes(s.op) && !has(now, s.d) && writes[s.d] == 1 {
+            continue
+        }
+        match s.op {
+            OLabel => {
+                at_label[s.e] = now
+            },
+            OLoopTop => {
+                out[s.e] = now
+            },
+            OJump => {
+                now = at_label.get(s.e) ?? empty
+            },
+            OJumpIf | OJumpUnlessF => match at_label.get(s.e) {
+                // (a loop's top says nothing yet)
+                Some(next) => {
+                    for w in 0..<words {
+                        now[w] = now[w] | next[w]
+                    }
+                },
+                None => {},
+            },
+            ORet => {
+                now = empty
+            },
+            OCall | OEntry => {
+                if f.calls[s.e].ends {
+                    now = empty
+                }
+                for p in f.calls[s.e].rets {
+                    match p.src {
+                        SReg(v) => {
+                            now[v >> 6] = now[v >> 6] & (-1 - (1 << (v & 63)))
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+        if s.d >= 0 && s.op != OCold {
+            now[s.d >> 6] = now[s.d >> 6] & (-1 - (1 << (s.d & 63)))
+        }
+        reads(f, s, mut rs)
+        if s.op == OCold && s.d >= 0 {
+            rs.push(s.d)
+        }
+        for v in rs {
+            now[v >> 6] = now[v >> 6] | (1 << (v & 63))
+        }
+        rs.truncate(0)
+    }
+    out
+}
+
+// The ranges of two registers as one's, or None when they meet.
+fn joined(a: List[Range], b: List[Range]) -> Option[List[Range]] {
+    if a.len() + b.len() > 1000 {
+        return None
+    }
+    let mut out: List[Range] = []
+    let mut i = 0
+    let mut j = 0
+    // (the last in the code first)
+    while i < a.len() || j < b.len() {
+        let first = j >= b.len() || i < a.len() && a[i].from >= b[j].from
+        let g = if first { a[i] } else { b[j] }
+        if first {
+            i = i + 1
+        } else {
+            j = j + 1
+        }
+        if !out.is_empty() && g.to > out[out.len() - 1].from {
+            return None
+        }
+        out.push(g)
+    }
+    Some(out)
+}
+
+struct Alloc {
+    m: Machine,
+    // for each machine register the positions it is in use, as bits; float
+    // registers come after 32 others
+    busy: List[List[Int]],
+}
+
+fn range_mask(w: Int, from: Int, to: Int) -> Int {
+    let lo = if w == from >> 6 { -1 << (from & 63) } else { -1 }
+    let last = to - 1
+    let hi = if w == last >> 6 && last & 63 != 63 { (1 << ((last & 63) + 1)) - 1 } else { -1 }
+    lo & hi
+}
+
+fn is_free(self: Alloc, r: Int, rs: List[Range]) -> Bool {
+    for g in rs {
+        for w in (g.from >> 6)..<((g.to - 1) >> 6) + 1 {
+            if self.busy[r][w] & range_mask(w, g.from, g.to) != 0 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn take(mut self: Alloc, r: Int, from: Int, to: Int) {
+    for w in (from >> 6)..<((to - 1) >> 6) + 1 {
+        self.busy[r][w] = self.busy[r][w] | range_mask(w, from, to)
+    }
+}
+
+pub fn allocate(mut f: lir.Fun, m: Machine) -> Places {
+    let n = f.ins.len()
+    let vs = f.floats.len()
+    // how often each virtual register is written; how much it is used, a
+    // loop's uses eight times over; the registers it would do well to share,
+    // or as -1 - r the machine's
+    let mut writes = f.floats.map(|_| 0)
+    let mut weight = f.floats.map(|_| 0)
+    let mut near: List[List[Int]] = f.floats.map(|_| [])
+    let mut unit = 1
+    for i in f.ins {
+        for v in [i.a, i.b, lir.stored(i), i.d] {
+            if v >= 0 {
+                weight[v] = weight[v] + unit
+            }
+        }
+        if i.d >= 0 {
+            writes[i.d] = writes[i.d] + 1
+        }
+        match i.op {
+            OLoopTop => {
+                unit = (unit * 8).min(1 << 24)
+            },
+            OLoopEnd => {
+                unit = (unit / 8).max(1)
+            },
+            OMov | OFMov => {
+                near[i.d].push(i.a)
+                near[i.a].push(i.d)
+            },
+            OAlu | OShift | OMul | ONeg | OFAlu => {
+                if i.a >= 0 {
+                    near[i.d].push(i.a)
+                }
+            },
+            OCall | OEntry | ORet | OCold => {
+                let c = f.calls[i.e]
+                for p in c.args {
+                    match p.src {
+                        SReg(v) => {
+                            if i.op != OCold {
+                                weight[v] = weight[v] + unit
+                                near[v].push(-1 - p.reg)
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+                for p in c.rets {
+                    match p.src {
+                        SReg(v) => {
+                            writes[v] = writes[v] + 1
+                            if i.op != OCold {
+                                weight[v] = weight[v] + unit
+                                near[v].push(-1 - p.reg)
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    let words = vs / 64 + 1
+    let empty = (0..<words).map(|_| 0)
+    let mut l = Live { now: empty, to: f.floats.map(|_| 0), ranges: f.floats.map(|_| []), at_label: map(), loop_end: map() }
+    let has_loops = !f.ins.all(|i| i.op != OLoopTop)
+    let top_live = if has_loops { tops(f, words, writes) } else { map() }
+    let size = n * 4 / 64 + 2
+    let none = (0..<size).map(|_| 0)
+    let mut al = Alloc { m, busy: (0..<64).map(|_| none) }
+    let lost = m.free + m.free_floats.map(|r| r + 32)
+    for back in 0..<n {
+        let i = n - 1 - back
+        let s = f.ins[i]
+        if lir.only_makes(s.op) && !has(l.now, s.d) && writes[s.d] == 1 {
+            f.ins[i] = lir.ins(ONop)
+            continue
+        }
+        match s.op {
+            OLabel => {
+                l.at_label[s.e] = l.now
+            },
+            OLoopEnd => {
+                l.loop_end[s.e] = 4 * i + 4
+            },
+            OLoopTop => {
+                let end = l.loop_end[s.e]
+                for w in 0..<words {
+                    let mut x = l.now[w]
+                    while x != 0 {
+                        let v = w * 64 + lowest(x)
+                        x = x & (x - 1)
+                        if has(top_live[s.e], v) {
+                            // the jumps back said so
+                            continue
+                        }
+                        let mut to = l.to[v].max(end)
+                        while true {
+                            match l.ranges[v].last() {
+                                Some(g) if g.from <= to => {
+                                    to = to.max(g.to)
+                                    l.ranges[v].truncate(l.ranges[v].len() - 1)
+                                },
+                                _ => {
+                                    break
+                                },
+                            }
+                        }
+                        l.to[v] = to
+                    }
+                }
+            },
+            OJump => {
+                let next = l.at_label.get(s.e) ?? (top_live.get(s.e) ?? empty)
+                l.become(next, i)
+            },
+            OJumpIf | OJumpUnlessF => {
+                let there = match l.at_label.get(s.e) {
+                    Some(x) => Some(x),
+                    None => top_live.get(s.e),
+                }
+                match there {
+                    Some(next) => {
+                        for w in 0..<words {
+                            l.join(next, w, i)
+                        }
+                    },
+                    None => {},
+                }
+            },
+            ORet => l.become(empty, i),
+            OCall if f.calls[s.e].ends => l.become(empty, i),
+            _ => {},
+        }
+        match s.op {
+            OCall | OEntry => {
+                for p in f.calls[s.e].rets {
+                    match p.src {
+                        SReg(v) => l.write(v, 4 * i + 2),
+                        _ => {},
+                    }
+                }
+            },
+            // what it writes it may also leave
+            OCold => if s.d >= 0 {
+                l.read(s.d, 4 * i + 3)
+            },
+            _ => if s.d >= 0 {
+                l.write(s.d, 4 * i + 2)
+            },
+        }
+        match s.op {
+            OCall | OCold => {
+                for k in f.calls[s.e].kept {
+                    for v in k.words {
+                        l.read(v, 4 * i + 2)
+                    }
+                }
+            },
+            _ => {},
+        }
+        match s.op {
+            OCall => {
+                for r in lost {
+                    al.take(r, 4 * i + 1, 4 * i + 2)
+                }
+            },
+            _ => {
+                for r in taken(s, m.arm) {
+                    al.take(r, 4 * i, 4 * i + 2)
+                }
+            },
+        }
+        match s.op {
+            OCall | OCold | ORet => {
+                for v in call_reads(f.calls[s.e]) {
+                    l.read(v, 4 * i + 1)
+                }
+            },
+            _ => {},
+        }
+        if s.a >= 0 {
+            l.read(s.a, 4 * i + 1)
+        }
+        if s.b >= 0 {
+            l.read(s.b, 4 * i + 1)
+        }
+        let c = lir.stored(s)
+        if c >= 0 {
+            l.read(c, 4 * i + 1)
+        }
+    }
+    l.become(empty, -1)
+    // a copy whose two registers are never in use at once needs none
+    let mut one = f.floats.with_index().map(|x| x.0)
+    for i in f.ins {
+        if i.op != OMov && i.op != OFMov {
+            continue
+        }
+        let (d, a) = (root(one, i.d), root(one, i.a))
+        if d == a || l.ranges[d].is_empty() || l.ranges[a].is_empty() {
+            continue
+        }
+        match joined(l.ranges[d], l.ranges[a]) {
+            Some(rs) => {
+                one[d] = a
+                l.ranges[a] = rs
+                l.ranges[d] = []
+                weight[a] = weight[a] + weight[d]
+                for h in near[d] {
+                    near[a].push(h)
+                }
+            },
+            None => {},
+        }
+    }
+    // the most used for its length first
+    let mut order: List[(Int, Int)] = []
+    for v in 0..<vs {
+        let mut len = 0
+        for g in l.ranges[v] {
+            len = len + g.to - g.from
+        }
+        // (one never read, only written, needs no place)
+        if len > l.ranges[v].len() {
+            order.push((-(weight[v] * 256 / len), v))
+        }
+    }
+    order = order.sort()
+    let mut at = f.floats.map(|_| -1)
+    let mut home = f.floats.map(|_| -1)
+    let mut used = (0..<64).map(|_| false)
+    for (_, v) in order {
+        let float = f.floats[v]
+        let shift = if float { 32 } else { 0 }
+        let (free, kept) = if float { (m.free_floats, m.kept_floats) } else { (m.free, m.kept) }
+        let mut r = -1
+        for h in near[v] {
+            let c = if h >= 0 { at[root(one, h)] } else { -1 - h }
+            if c >= 0 && (free.contains(c) || kept.contains(c) && used[c + shift]) && al.is_free(c + shift, l.ranges[v]) {
+                r = c
+                break
+            }
+        }
+        if r < 0 {
+            for c in free {
+                if al.is_free(c + shift, l.ranges[v]) {
+                    r = c
+                    break
+                }
+            }
+        }
+        if r < 0 {
+            for c in kept {
+                // the first to use one pays for saving the caller's
+                if (used[c + shift] || weight[v] > 2) && al.is_free(c + shift, l.ranges[v]) {
+                    r = c
+                    break
+                }
+            }
+        }
+        if r < 0 {
+            home[v] = f.slot(8, 8)
+        } else {
+            at[v] = r
+            used[r + shift] = true
+            for g in l.ranges[v] {
+                al.take(r + shift, g.from, g.to)
+            }
+        }
+    }
+    let saves = saved(mut f, m, l.ranges, at, mut home, one)
+    for v in 0..<vs {
+        let r = root(one, v)
+        if r != v {
+            at[v] = at[r]
+            home[v] = home[r]
+        }
+    }
+    Places { at, home, saves, kept: m.kept.filter(|r| used[r]), kept_floats: m.kept_floats.filter(|r| used[r + 32]) }
+}
+
+// The register that stands for v's.
+fn root(one: List[Int], v: Int) -> Int {
+    let mut r = v
+    while one[r] != r {
+        r = one[r]
+    }
+    r
+}
+
+// For each call out of the way, in order, what it must save.
+fn saved(mut f: lir.Fun, m: Machine, ranges: List[List[Range]], at: List[Int], mut home: List[Int], one: List[Int]) -> List[List[Int]] {
+    let mut all: List[(Int, Int, Int)] = []
+    for (v, rs) in ranges.with_index() {
+        if at[v] >= 0 && (if f.floats[v] { m.free_floats } else { m.free }).contains(at[v]) {
+            for g in rs {
+                all.push((g.from, g.to, v))
+            }
+        }
+    }
+    all = all.sort()
+    let mut out: List[List[Int]] = []
+    let mut next = 0
+    let mut live: List[(Int, Int, Int)] = []
+    for i in 0..<f.ins.len() {
+        let s = f.ins[i]
+        let cold = match s.op {
+            OCold => true,
+            ORelease => true,
+            _ => false,
+        }
+        if !cold {
+            continue
+        }
+        let p = 4 * i + 1
+        while next < all.len() && all[next].0 <= p {
+            if all[next].1 > p {
+                live.push(all[next])
+            }
+            next = next + 1
+        }
+        live = live.filter(|g| g.1 > p)
+        let d = if s.d >= 0 { root(one, s.d) } else { -1 }
+        let vs = live.map(|g| g.2).filter(|v| v != d)
+        for v in vs {
+            if home[v] < 0 {
+                home[v] = f.slot(8, 8)
+            }
+        }
+        out.push(vs)
+    }
+    out
+}

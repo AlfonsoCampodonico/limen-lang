@@ -1,8 +1,8 @@
 // x86-64 machine code for the debug backend: an encoder for the small set
 // of instructions the backend uses, written into a byte buffer. Registers
 // are numbered as the hardware numbers them (rax 0 ... r15 15, xmm0 0 ...
-// xmm15 15). Memory operands are always a base register plus a 32-bit
-// displacement, so every load and store has one shape.
+// xmm15 15). Memory operands are a base register plus a displacement, of 32
+// bits or, where it fits, 8.
 //
 // The encoder knows nothing of symbols: an instruction that refers to one
 // (`call_rel`, `lea_rip`) returns where its 32-bit field is, and the
@@ -124,13 +124,19 @@ fn modrm(mut b: Bytes, md: Int, reg: Int, rm: Int) {
     u8(mut b, (md << 6) | ((reg & 7) << 3) | (rm & 7))
 }
 
-// [base + disp32]: mod 10, with a SIB byte when the base is rsp or r12.
+fn fits8(x: Int) -> Bool {
+    x >= -128 && x < 128
+}
+
+// [base + disp]: mod 10 (01 when it fits 8 bits), with a SIB byte when the
+// base is rsp or r12.
 fn mem(mut b: Bytes, reg: Int, base: Int, disp: Int) {
-    modrm(mut b, 2, reg, base)
+    let near = fits8(disp)
+    modrm(mut b, if near { 1 } else { 2 }, reg, base)
     if (base & 7) == 4 {
         u8(mut b, 36)
     }
-    u32(mut b, disp)
+    if near { u8(mut b, disp) } else { u32(mut b, disp) }
 }
 
 fn ops(mut b: Bytes, xs: List[Int]) {
@@ -153,6 +159,20 @@ fn rm_reg(mut b: Bytes, prefix: List[Int], w: Bool, op: List[Int], reg: Int, rm:
     rex(mut b, w, reg, rm, byte_regs)
     ops(mut b, op)
     modrm(mut b, 3, reg, rm)
+}
+
+// The same with an index: [base + (index << log) + disp].
+fn rm_index(mut b: Bytes, prefix: List[Int], w: Bool, op: List[Int], reg: Int, base: Int, index: Int, log: Int, disp: Int, byte_regs: Bool) {
+    ops(mut b, prefix)
+    let r = (if w { 8 } else { 0 }) | (if reg >= 8 { 4 } else { 0 }) | (if index >= 8 { 2 } else { 0 }) | (if base >= 8 { 1 } else { 0 })
+    if r != 0 || byte_regs && reg >= 4 {
+        u8(mut b, 64 | r)
+    }
+    ops(mut b, op)
+    let near = fits8(disp)
+    modrm(mut b, if near { 1 } else { 2 }, reg, 4)
+    u8(mut b, (log << 6) | ((index & 7) << 3) | (base & 7))
+    if near { u8(mut b, disp) } else { u32(mut b, disp) }
 }
 
 // ---------- moves ----------
@@ -339,7 +359,138 @@ pub fn lock_xadd(mut b: Bytes, base: Int, disp: Int, src: Int) {
     rm_mem(mut b, [240], true, [15, 193], src, base, disp, false)
 }
 
+// `dst op= x` for a constant of 32 bits, op one of op_add...; a compare for
+// op_cmp.
+pub fn alu_imm(mut b: Bytes, op: Int, dst: Int, x: Int) {
+    let ext = op >> 3
+    rex(mut b, true, 0, dst, false)
+    if fits8(x) {
+        u8(mut b, 131)
+        modrm(mut b, 3, ext, dst)
+        u8(mut b, x)
+    } else {
+        u8(mut b, 129)
+        modrm(mut b, 3, ext, dst)
+        u32(mut b, x)
+    }
+}
+
+// `dst op= [base + disp]`, 64 bits (a compare for op_cmp)
+pub fn alu_mem(mut b: Bytes, op: Int, dst: Int, base: Int, disp: Int) {
+    rm_mem(mut b, [], true, [op + 2], dst, base, disp, false)
+}
+
+// Compare the `size` bytes at [base + disp] with a constant.
+pub fn cmp_mem_imm(mut b: Bytes, base: Int, disp: Int, size: Int, x: Int) {
+    if size == 2 {
+        u8(mut b, 102)
+    }
+    rex(mut b, size == 8, 0, base, false)
+    let near = fits8(x)
+    u8(mut b, if size == 1 { 128 } else if near { 131 } else { 129 })
+    mem(mut b, 7, base, disp)
+    if size == 1 || near {
+        u8(mut b, x)
+    } else if size == 2 {
+        u16(mut b, x)
+    } else {
+        u32(mut b, x)
+    }
+}
+
+// add qword [base + disp], x (of 8 bits)
+pub fn add_mem_imm8(mut b: Bytes, base: Int, disp: Int, x: Int) {
+    rex(mut b, true, 0, base, false)
+    u8(mut b, 131)
+    mem(mut b, 0, base, disp)
+    u8(mut b, x)
+}
+
+// dst = src * x, for a constant of 32 bits
+pub fn imul_imm(mut b: Bytes, dst: Int, src: Int, x: Int) {
+    rm_reg(mut b, [], true, [if fits8(x) { 107 } else { 105 }], dst, src, false)
+    if fits8(x) { u8(mut b, x) } else { u32(mut b, x) }
+}
+
+// rdx:rax = rax * src, signed
+pub fn imul_wide(mut b: Bytes, src: Int) {
+    rm_reg(mut b, [], true, [247], 5, src, false)
+}
+
+// A shift of dst by a constant: 4 shl, 5 shr, 7 sar.
+pub fn shift_imm(mut b: Bytes, kind: Int, dst: Int, n: Int) {
+    rm_reg(mut b, [], true, [193], kind, dst, false)
+    u8(mut b, n)
+}
+
+// dst = the low `size` bytes of src, sign- or zero-extended
+pub fn extend(mut b: Bytes, dst: Int, src: Int, size: Int, signed: Bool) {
+    if size == 4 {
+        if signed {
+            rm_reg(mut b, [], true, [99], dst, src, false)
+        } else {
+            rm_reg(mut b, [], false, [139], dst, src, false)
+        }
+    } else if size == 2 {
+        rm_reg(mut b, [], signed, [15, if signed { 191 } else { 183 }], dst, src, false)
+    } else {
+        rm_reg(mut b, [], signed, [15, if signed { 190 } else { 182 }], dst, src, true)
+    }
+}
+
+// dst = base + (index << log); the index is not rsp
+pub fn lea_index(mut b: Bytes, dst: Int, base: Int, index: Int, log: Int) {
+    let r = 72 | (if dst >= 8 { 4 } else { 0 }) | (if index >= 8 { 2 } else { 0 }) | (if base >= 8 { 1 } else { 0 })
+    u8(mut b, r)
+    u8(mut b, 141)
+    modrm(mut b, 1, dst, 4)
+    u8(mut b, (log << 6) | ((index & 7) << 3) | (base & 7))
+    u8(mut b, 0)
+}
+
 // ---------- floats ----------
+
+// The same for either size: 8 bytes (sd) or 4 (ss).
+pub fn fop_n(mut b: Bytes, op: Int, x: Int, y: Int, size: Int) {
+    rm_reg(mut b, [if size == 8 { 242 } else { 243 }], false, [15, op], x, y, false)
+}
+
+// x op= the float at [base + disp]
+pub fn fop_mem(mut b: Bytes, op: Int, x: Int, base: Int, disp: Int, size: Int) {
+    rm_mem(mut b, [if size == 8 { 242 } else { 243 }], false, [15, op], x, base, disp, false)
+}
+
+pub fn op_fsqrt() -> Int { 81 }
+
+// x = y, all of the register
+pub fn fmov(mut b: Bytes, x: Int, y: Int) {
+    if x != y {
+        rm_reg(mut b, [], false, [15, 40], x, y, false)
+    }
+}
+
+// x = 0
+pub fn fzero(mut b: Bytes, x: Int) {
+    rm_reg(mut b, [], false, [15, 87], x, x, false)
+}
+
+pub fn ucomis(mut b: Bytes, x: Int, y: Int, size: Int) {
+    if size == 8 {
+        ucomisd(mut b, x, y)
+    } else {
+        rm_reg(mut b, [], false, [15, 46], x, y, false)
+    }
+}
+
+// x = (float) r, for a float of `size` bytes
+pub fn int_to_f(mut b: Bytes, x: Int, r: Int, size: Int) {
+    rm_reg(mut b, [if size == 8 { 242 } else { 243 }], true, [15, 42], x, r, false)
+}
+
+// x = y, of `size` bytes, made a float of the other size
+pub fn f_to_f(mut b: Bytes, x: Int, y: Int, size: Int) {
+    rm_reg(mut b, [if size == 8 { 242 } else { 243 }], false, [15, 90], x, y, false)
+}
 
 // xmm = the double at [base + disp]
 pub fn load_f64(mut b: Bytes, x: Int, base: Int, disp: Int) {
@@ -485,4 +636,51 @@ pub fn load_rip(mut b: Bytes, dst: Int) -> Int {
     let at = b.len()
     u32(mut b, 0)
     at
+}
+
+// The same as load_n and store_n with an index, which is not rsp.
+pub fn load_index(mut b: Bytes, dst: Int, base: Int, index: Int, log: Int, disp: Int, size: Int, signed: Bool) {
+    let (w, op) = match size {
+        8 => (true, [139]),
+        4 => (signed, [if signed { 99 } else { 139 }]),
+        2 => (signed, [15, if signed { 191 } else { 183 }]),
+        _ => (signed, [15, if signed { 190 } else { 182 }]),
+    }
+    rm_index(mut b, [], w, op, dst, base, index, log, disp, false)
+}
+
+pub fn store_index(mut b: Bytes, base: Int, index: Int, log: Int, disp: Int, src: Int, size: Int) {
+    rm_index(mut b, if size == 2 { [102] } else { [] }, size == 8, [if size == 1 { 136 } else { 137 }], src, base, index, log, disp, size == 1)
+}
+
+pub fn load_f_index(mut b: Bytes, x: Int, base: Int, index: Int, log: Int, disp: Int, size: Int) {
+    rm_index(mut b, [if size == 8 { 242 } else { 243 }], false, [15, 16], x, base, index, log, disp, false)
+}
+
+pub fn store_f_index(mut b: Bytes, base: Int, index: Int, log: Int, disp: Int, x: Int, size: Int) {
+    rm_index(mut b, [if size == 8 { 242 } else { 243 }], false, [15, 17], x, base, index, log, disp, false)
+}
+
+// the `size` bytes at [base + disp] = a constant (of 32 bits)
+pub fn store_imm(mut b: Bytes, base: Int, disp: Int, x: Int, size: Int) {
+    if size == 2 {
+        u8(mut b, 102)
+    }
+    rex(mut b, size == 8, 0, base, false)
+    u8(mut b, if size == 1 { 198 } else { 199 })
+    mem(mut b, 0, base, disp)
+    if size == 1 {
+        u8(mut b, x)
+    } else if size == 2 {
+        u16(mut b, x)
+    } else {
+        u32(mut b, x)
+    }
+}
+
+// x = |y| or -y, for a float: its sign bit cleared or changed (6 btr, 7 btc
+// on the bits in rax)
+pub fn sign_bit(mut b: Bytes, kind: Int, r: Int, bit: Int) {
+    rm_reg(mut b, [], true, [15, 186], kind, r, false)
+    u8(mut b, bit)
 }

@@ -302,3 +302,84 @@ pub fn epilogue(mut b: Bytes) {
     word(mut b, 0xA8C17BFD)
     word(mut b, 0xD65F03C0)
 }
+
+// ---------- for optimised code ----------
+
+// d = n shifted by a constant: 4 left, 5 right, 7 right keeping the sign
+pub fn shift_imm(mut b: Bytes, kind: Int, d: Int, n: Int, x: Int) {
+    if kind == 4 {
+        // ubfm d, n, #(-x mod 64), #(63 - x)
+        word(mut b, 0xD3400000 | (((64 - x) & 63) << 16) | ((63 - x) << 10) | nd(n, d))
+    } else {
+        word(mut b, (if kind == 5 { 0xD340FC00 } else { 0x9340FC00 }) | (x << 16) | nd(n, d))
+    }
+}
+
+// d = the low `size` bytes of n, sign- or zero-extended
+pub fn extend(mut b: Bytes, d: Int, n: Int, size: Int, signed: Bool) {
+    word(mut b, (if signed { 0x93400000 } else { 0xD3400000 }) | ((8 * size - 1) << 10) | nd(n, d))
+}
+
+// d = the high 64 bits of n * m, signed
+pub fn mul_high(mut b: Bytes, d: Int, n: Int, m: Int) {
+    alu(mut b, 0x9B407C00, d, n, m)
+}
+
+// d = n + (m << log)
+pub fn add_shifted(mut b: Bytes, d: Int, n: Int, m: Int, log: Int) {
+    alu(mut b, 0x8B000000 | (log << 10), d, n, m)
+}
+
+// t += 1 at [base] when it is above 0: returns where it jumps when not
+pub fn count_up(mut b: Bytes, base: Int) -> Int {
+    load_n(mut b, ip0(), base, 0, 8, false)
+    cmp_imm(mut b, ip0(), 0)
+    let at = jump_if(mut b, 13)
+    add_imm(mut b, ip0(), ip0(), 1)
+    store_n(mut b, base, 0, ip0(), 8)
+    at
+}
+
+// d = n op m on floats of `size` bytes: op 2 add, 3 sub, 0 mul, 1 div
+pub fn fop(mut b: Bytes, op: Int, d: Int, n: Int, m: Int, size: Int) {
+    word(mut b, 0x1E200800 | (if size == 8 { 0x400000 } else { 0 }) | (m << 16) | (op << 12) | nd(n, d))
+}
+
+// d = n; |n|; -n; the square root of n: kinds 0 to 3
+pub fn fone(mut b: Bytes, kind: Int, d: Int, n: Int, size: Int) {
+    word(mut b, 0x1E204000 | (if size == 8 { 0x400000 } else { 0 }) | (kind << 15) | nd(n, d))
+}
+
+pub fn fcmp(mut b: Bytes, n: Int, m: Int, size: Int) {
+    word(mut b, 0x1E202000 | (if size == 8 { 0x400000 } else { 0 }) | (m << 16) | (n << 5))
+}
+
+// v = the bits of r (`size` bytes), and r = the bits of v
+pub fn to_float(mut b: Bytes, v: Int, r: Int, size: Int) {
+    word(mut b, (if size == 8 { 0x9E670000 } else { 0x1E270000 }) | nd(r, v))
+}
+
+pub fn from_float(mut b: Bytes, r: Int, v: Int, size: Int) {
+    word(mut b, (if size == 8 { 0x9E660000 } else { 0x1E260000 }) | nd(v, r))
+}
+
+// v = the signed number in r as a float
+pub fn int_to_f(mut b: Bytes, v: Int, r: Int, size: Int) {
+    word(mut b, (if size == 8 { 0x9E620000 } else { 0x9E220000 }) | nd(r, v))
+}
+
+// v = n, of `size` bytes, made a float of the other size
+pub fn f_to_f(mut b: Bytes, v: Int, n: Int, size: Int) {
+    word(mut b, (if size == 8 { 0x1E624000 } else { 0x1E22C000 }) | nd(n, v))
+}
+
+// t = the count at [base] less 1, written back when that is above 0; else a
+// jump, whose place this returns
+pub fn count_down(mut b: Bytes, base: Int, t: Int) -> Int {
+    load_n(mut b, t, base, 0, 8, false)
+    // subs t, t, #1
+    word(mut b, 0xF1000400 | nd(t, t))
+    let at = jump_if(mut b, 13)
+    store_n(mut b, base, 0, t, 8)
+    at
+}
