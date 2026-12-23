@@ -1899,37 +1899,49 @@ W_RT bool w_list_has(void *l, void *x, const WType *t) {
   for (int64_t i = 0; i < a->len; i++) if (w_type_eq(w_nth(a->data, i, t->size), x, t)) return true;
   return false;
 }
-/* LIMEN_LIST_SORT's merge sort, of items that are t's */
+/* A sort of items that are t's, as LIMEN_LIST_SORT's. A comparison is told
+   the type and the size with the data. */
+typedef struct { char *data; int64_t size; const WType *t; } WSortData;
+static int w_type_by(const void *data, int64_t i, int64_t j) {
+  const WSortData *d = (const WSortData *)data;
+  return w_type_cmp(d->data + i * d->size, d->data + j * d->size, d->t);
+}
+/* what a t starts with: how far in it is goes to *at */
+static const WType *w_type_first(const WType *t, int64_t *at) {
+  while (t->kind == WT_STRUCT && ((const WCase *)t->of)->n > 0) {
+    const WPart *p = ((const WCase *)t->of)->parts;
+    *at += p->at;
+    t = p->type;
+  }
+  return t;
+}
+static uint64_t w_type_lead(void *p, const WType *t) {
+  switch (t->kind) {
+    case WT_INT: return w_lead_int(w_type_int(p, t));
+    case WT_UINT: return (uint64_t)w_type_int(p, t);
+    case WT_FLOAT: return w_lead_float(*(double *)p);
+    case WT_FLOAT32: return w_lead_float((double)*(float *)p);
+    case WT_BOOL: return *(bool *)p;
+    case WT_ENUM: return (uint64_t)*(int32_t *)((char *)p + t->tag);
+    default: return 0;
+  }
+}
 W_RT void *w_list_sort(void *o, const WElem *e, const WType *t) {
   if (t->kind == WT_INT && t->size == 8) return L_Int_sort((L_Int *)o);
   if (t->kind == WT_STR) return L_Str_sort((L_Str *)o);
   WListAny *l = (WListAny *)o;
-  int64_t n = l->len, z = e->size;
+  int64_t n = l->len, z = e->size, at = 0;
   uint8_t a_o = 1, b_o = 1;
-  char *a = (char *)w_raw((size_t)(z * (n ? n : 1))); W_CL(a, w_raw_drop);
-  char *b = (char *)w_raw((size_t)(z * (n ? n : 1))); W_CL(b, w_raw_drop);
-  if (n) memcpy(a, l->data, (size_t)(z * n));
-  for (int64_t w = 1; w < n; w *= 2) {
-    W_CHECK_FAR(n);
-    int64_t merges = 0;
-    for (int64_t lo = 0; lo < n; lo += 2 * w) {
-      if ((++merges & 4095) == 0) W_CHECK_FAR(4096);
-      int64_t mid = lo + w < n ? lo + w : n, hi = lo + 2 * w < n ? lo + 2 * w : n;
-      int64_t i = lo, j = mid;
-      char *k = b + lo * z;
-      for (; i < mid && j < hi; k += z) {
-        if (w_type_cmp(a + j * z, a + i * z, t) < 0) memcpy(k, a + j++ * z, (size_t)z);
-        else memcpy(k, a + i++ * z, (size_t)z);
-      }
-      if (i < mid) memcpy(k, a + i * z, (size_t)((mid - i) * z));
-      else memcpy(k, a + j * z, (size_t)((hi - j) * z));
-    }
-    char *s = a; a = b; b = s;
-  }
+  WSortItem *a = (WSortItem *)w_raw(w_bytes(n, sizeof *a)); W_CL(a, w_raw_drop);
+  WSortItem *b = (WSortItem *)w_raw(w_bytes(n, sizeof *b)); W_CL(b, w_raw_drop);
+  const WType *f = w_type_first(t, &at);
+  for (int64_t i = 0; i < n; i++) { a[i].k = w_type_lead(w_nth(l->data, i, z) + at, f); a[i].i = i; }
+  WSortData d = { (char *)l->data, z, t };
+  w_sort_items(a, b, n, &d, w_type_by, f->kind == WT_STR || f->kind == WT_BYTES ? (char *)l->data + at : NULL, z);
   free(b);
   b = NULL;
   WListAny *c = w_list_new(n, e);
-  w_list_take(c, a, n, e);
+  for (int64_t i = 0; i < n; i++) w_list_take(c, w_nth(l->data, a[i].i, z), 1, e);
   return c;
 }
 

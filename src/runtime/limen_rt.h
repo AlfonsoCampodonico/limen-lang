@@ -688,42 +688,54 @@ static inline int64_t w_idx(int64_t i, int64_t n, const char *where) {
     return false;                                                                             \
   }
 
-/* Stable merge sort, by the element type's P##_cmp order. It merges
-   borrowed copies of the elements back and forth between two raw buffers
-   and builds the sorted list only once the last pass is done: a
-   cancellation at one of its checkpoints (one per pass, and one every 4096
-   merges) frees the two buffers on the way out and leaves the list as it
-   was. Instantiated for Int and Str after W_CHECK, below. */
+/* A stable sort by the element type's P##_cmp order. What it moves are items:
+   an element's number with its lead, 64 bits that go in the order of what the
+   element starts with (limen_sort.h). The sorted list is built only once they
+   are in order: a cancellation at one of the checkpoints on the way frees the
+   two buffers of items and leaves the list as it was. LEAD is the lead of
+   element x, and CMP then L##_by, or NULL if a lead is all there is to an
+   element. Or TEXT is how far into an element the text it starts with is, -1
+   if there is none. Instantiated for Int and Str after W_CHECK, below. */
+typedef struct { uint64_t k; int64_t i; } WSortItem;
+typedef int (*WSortCmp)(const void *data, int64_t i, int64_t j);
+W_RT void w_sort_ints(int64_t *a, int64_t *b, int64_t n);
+W_RT void w_sort_items(WSortItem *a, WSortItem *b, int64_t n, const void *data, WSortCmp cmp, const void *texts, int64_t size);
+#define W_SORT_SMALL 12   /* so few are put in their places one by one */
+static inline uint64_t w_lead_int(int64_t x) { return (uint64_t)x ^ (uint64_t)1 << 63; }
+/* Float_cmp's order: a NaN first, and -0.0 with 0.0 */
+static inline uint64_t w_lead_float(double x) {
+  uint64_t k;
+  if (x != x) return 0;
+  x += 0.0;
+  memcpy(&k, &x, sizeof k);
+  return k >> 63 ? ~k : k | (uint64_t)1 << 63;
+}
 static inline void w_raw_drop(void *p) { free(*(void **)p); }
-#define LIMEN_LIST_SORT(L, T, P)                                                               \
+#define LIMEN_LIST_SORT(L, T, P, LEAD, CMP, TEXT)                                              \
+  static inline int L##_by(const void *data, int64_t i, int64_t j) { const T *d = (const T *)data; return P##_cmp(d[i], d[j]); } \
   static inline L *L##_sort(L *l) {                                                           \
     int64_t n = l->len;                                                                       \
-    uint8_t a_o = 1, b_o = 1;                                                                 \
-    T *a = (T *)w_raw(sizeof(T) * (size_t)(n ? n : 1)); W_CL(a, w_raw_drop);                  \
-    T *b = (T *)w_raw(sizeof(T) * (size_t)(n ? n : 1)); W_CL(b, w_raw_drop);                  \
-    if (n) memcpy(a, l->data, sizeof(T) * (size_t)n);                                         \
-    for (int64_t w = 1; w < n; w *= 2) {                                                      \
-      W_CHECK_FAR(n);                                                                         \
-      int64_t merges = 0;                                                                     \
-      for (int64_t lo = 0; lo < n; lo += 2 * w) {                                             \
-        if ((++merges & 4095) == 0) W_CHECK_FAR(4096);                                        \
-        int64_t mid = lo + w < n ? lo + w : n, hi = lo + 2 * w < n ? lo + 2 * w : n;          \
-        int64_t i = lo, j = mid, k = lo;                                                      \
-        /* a branch, not a select: a select makes each step wait for the     \
-           last comparison's loads, which is slow when elements are pointers */ \
-        while (i < mid && j < hi) {                                                           \
-          if (P##_cmp(a[j], a[i]) < 0) b[k++] = a[j++];                                       \
-          else b[k++] = a[i++];                                                               \
-        }                                                                                     \
-        while (i < mid) b[k++] = a[i++];                                                      \
-        while (j < hi) b[k++] = a[j++];                                                       \
+    if (n <= W_SORT_SMALL) {                                                                  \
+      L *c = L##_new(n);                                                                      \
+      for (int64_t i = 0; i < n; i++) {                                                       \
+        T x = l->data[i];                                                                     \
+        int64_t j = i;                                                                        \
+        for (; j > 0 && P##_cmp(x, c->data[j - 1]) < 0; j--) c->data[j] = c->data[j - 1];     \
+        c->data[j] = x;                                                                       \
       }                                                                                       \
-      T *t = a; a = b; b = t;                                                                 \
+      for (int64_t i = 0; i < n; i++) (void)P##_dup(c->data[i]);                              \
+      c->len = n;                                                                             \
+      return c;                                                                               \
     }                                                                                         \
+    uint8_t a_o = 1, b_o = 1;                                                                 \
+    WSortItem *a = (WSortItem *)w_raw(w_bytes(n, sizeof *a)); W_CL(a, w_raw_drop);            \
+    WSortItem *b = (WSortItem *)w_raw(w_bytes(n, sizeof *b)); W_CL(b, w_raw_drop);            \
+    for (int64_t i = 0; i < n; i++) { T x = l->data[i]; (void)x; a[i].k = LEAD; a[i].i = i; } \
+    w_sort_items(a, b, n, l->data, CMP, TEXT < 0 ? NULL : (char *)l->data + (TEXT), sizeof(T)); \
     free(b);                                                                                  \
     b = NULL;                                                                                 \
     L *c = L##_new(n);                                                                        \
-    for (int64_t i = 0; i < n; i++) c->data[c->len++] = P##_dup(a[i]);                      \
+    for (int64_t i = 0; i < n; i++) c->data[c->len++] = P##_dup(l->data[a[i].i]);           \
     return c;                                                                                 \
   }
 
@@ -1654,8 +1666,30 @@ __attribute__((noinline, cold)) W_RT void w_one_tick(void);
 #define W_CHECK_FAR(n) do { } while (0)
 #endif
 #endif
-LIMEN_LIST_SORT(L_Int, int64_t, Int)
-LIMEN_LIST_SORT(L_Str, WStr *, Str)
+static inline void w_ints_drop(void *p) { L_Int_drop(*(L_Int **)p); }
+/* an Int is its own lead */
+static inline L_Int *L_Int_sort(L_Int *l) {
+  int64_t n = l->len;
+  L_Int *c = L_Int_new(n);
+  if (n <= W_SORT_SMALL) {
+    for (int64_t i = 0; i < n; i++) {
+      int64_t x = l->data[i], j = i;
+      for (; j > 0 && x < c->data[j - 1]; j--) c->data[j] = c->data[j - 1];
+      c->data[j] = x;
+    }
+    c->len = n;
+    return c;
+  }
+  uint8_t b_o = 1, c_o = 1;
+  W_CL(c, w_ints_drop);
+  int64_t *b = (int64_t *)w_raw(w_bytes(n, sizeof *b)); W_CL(b, w_raw_drop);
+  memcpy(c->data, l->data, (size_t)n * sizeof *b);
+  w_sort_ints(c->data, b, n);
+  c->len = n;
+  c_o = 0;
+  return c;
+}
+LIMEN_LIST_SORT(L_Str, WStr *, Str, 0, L_Str_by, 0)
 static inline int w_tok_claim(WSel *tok, int idx) {
   int zero = 0;
   if (!__atomic_compare_exchange_n(&tok->done, &zero, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 0;

@@ -830,6 +830,37 @@ fn pat_cond(mut self: Cg, e: Str, t: types.Ty, p: ast.Pat) -> Str {
     }
 }
 
+// What LIMEN_LIST_SORT sorts elements `x` of type `t` by first: the C of
+// their lead, and of how far in the text they start with is.
+fn sort_lead(mut self: Cg, t: types.Ty) -> (Str, Str) {
+    let mut path = ""
+    let mut at = t
+    while true {
+        match at {
+            TInt => { return ("w_lead_int(x{path})", "-1") },
+            TFixed(true, _) => { return ("w_lead_int((int64_t)x{path})", "-1") },
+            TFixed(false, _) | TBool => { return ("(uint64_t)x{path}", "-1") },
+            TFloat => { return ("w_lead_float(x{path})", "-1") },
+            TFloat32 => { return ("w_lead_float((double)x{path})", "-1") },
+            TStr | TBytes => { return ("0", if path == "" { "0" } else { "(int64_t)offsetof({self.ctype(t)}, {path.slice(1, path.len())})" }) },
+            TNamed(_, _) => {
+                if self.is_enum(at) {
+                    return ("(uint64_t)x{path}{acc_of(self.is_boxed(at))}tag", "-1")
+                }
+                match self.fields_of(at).first() {
+                    Some(f) => {
+                        path = path + ".f0"
+                        at = f.1
+                    },
+                    None => { return ("0", "-1") },
+                }
+            },
+            _ => { return ("0", "-1") },
+        }
+    }
+    ("0", "-1")
+}
+
 // The prefix of the order function for `t` (used as <prefix>_cmp);
 // composite types get one generated, and so do the types inside them.
 fn cmp_prefix(mut self: Cg, t: types.Ty) -> Str {
@@ -4073,10 +4104,10 @@ fn type_defs(mut self: Cg) -> List[Str] {
                 let n = self.cname(t)
                 out.push("LIMEN_LIST_FUNCS({n}, {et}, {en})")
                 if e == TFloat {
-                    out.push("LIMEN_LIST_SORT({n}, double, Float)")
+                    out.push("LIMEN_LIST_SORT({n}, double, Float, w_lead_float(x), NULL, -1)")
                 }
                 if e == TFloat32 {
-                    out.push("LIMEN_LIST_SORT({n}, float, Float32)")
+                    out.push("LIMEN_LIST_SORT({n}, float, Float32, w_lead_float((double)x), NULL, -1)")
                 }
             },
             _ => {},
@@ -4643,7 +4674,12 @@ fn cmp_defs(mut self: Cg) -> List[Str] {
                 let cp = self.cmp_prefix(e)
                 let et = self.ctype(e)
                 let n = self.cname(t)
-                out.push("LIMEN_LIST_SORT({n}, {et}, {cp})")
+                let (lead, text) = self.sort_lead(e)
+                let by = match e {
+                    TFixed(_, _) => "NULL",
+                    _ => "{n}_by",
+                }
+                out.push("LIMEN_LIST_SORT({n}, {et}, {cp}, {lead}, {by}, {text})")
             },
             _ => {},
         }
