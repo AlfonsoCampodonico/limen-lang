@@ -35,7 +35,7 @@ cat > "$app/Info.plist" <<'P'
   <key>CFBundleShortVersionString</key><string>1.0</string>
   <key>CFBundleVersion</key><string>1</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
-  <key>UIDeviceFamily</key><array><integer>2</integer><integer>6</integer></array>
+  <key>UIDeviceFamily</key><array><integer>2</integer></array>
   <key>UIApplicationSceneManifest</key><dict>
     <key>UIApplicationSupportsMultipleScenes</key><false/>
     <key>UISceneConfigurations</key><dict/>
