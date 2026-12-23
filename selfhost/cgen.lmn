@@ -4214,7 +4214,13 @@ fn value_fns(mut self: Cg, t: types.Ty) -> List[Str] {
             }
             out.push("  }\n}")
             if boxed {
-                out = out + ["static void {n}_show(WBuf* b, {ct} v, bool top) \{", "  (void)top;", "  w_show(b, {n}_show_kids, v, 0);", "}"]
+                out = out + ["static void {n}_show(WBuf* b, {ct} v, bool top) \{", "  (void)top;"]
+                // a text in an error set prints without quotes, as alone
+                match vs.with_index().find(|x| ast.is_errors_name(head_name(t)) && x.1.1 == [TStr]) {
+                    Some((k, _)) => out.push("  if (top && v{acc}tag == {k}) \{ Str_show(b, v{acc}u.v{k}.f0, true); return; }"),
+                    None => {},
+                }
+                out = out + ["  w_show(b, {n}_show_kids, v, 0);", "}"]
             }
         } else {
             let fs = self.fields_of(t)
