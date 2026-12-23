@@ -2550,10 +2550,13 @@ fn own_files(own: Map[Str, Map[Int, Bool]], std_modules: List[(Str, Str)]) -> Ma
 
 // For each module's file, a digest of the interface (`ui`, by file) of the
 // modules it can reach: itself, those it uses, those with methods of its
-// types (`own`: the files of each unit), and all they reach.
+// types (`own`: the files of each unit), and all they reach. Their names count:
+// the standard library's `secret` is `std/secret` in a program with a module of
+// its own called that, and so are its functions.
 fn reached_digests(ui: List[Str], placed: List[loader.Placed], own: Map[Str, Map[Int, Bool]]) -> Map[Int, Str] {
     let mut r = Reached { ui, uses: map(), order: map(), low: map(), stack: [], out: map() }
     for p in placed {
+        r.ui[p.file] = p.name + "\0" + ui[p.file]
         r.uses[p.file] = p.uses.map(|u| u.1) + (own.get(p.name) ?? map()).keys().filter(|k| k != p.file)
     }
     for p in placed {
