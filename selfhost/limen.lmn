@@ -39,6 +39,7 @@ use explain
 use exports
 use fmt
 use gitdeps
+use facts
 use ffi
 use hash
 use identity
@@ -1108,7 +1109,7 @@ struct Built {
 fn built(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, need: Str) -> Result[Built, Int] {
     let (out, err, fs) = (cx.out, cx.err, cx.fs)
     let n = { native.setting(env, cx.place) with target: m.on }
-    let builder = native.Builder { setting: n, exec, fs, dev: m.dev, fuzz: m.fuzz, runtime: sources.runtime(), header: sources.runtime_header(), tls_text: sources.tls(), ui_mac: sources.ui_mac(), ui_gtk: sources.ui_gtk(), mimalloc: sources.mimalloc(), tests: m.for_test, say: |s| err.write(s), nonce: "{rand.int(0, 1 << 30)}-{rand.int(0, 1 << 30)}" }
+    let builder = native.Builder { setting: n, exec, fs, dev: m.dev, fuzz: m.fuzz, runtime: sources.runtime(), header: sources.runtime_header(), tls_text: sources.tls(), ui_mac: sources.ui_mac(), ui_gtk: sources.ui_gtk(), mimalloc: sources.mimalloc(), quick: false, tests: m.for_test, say: |s| err.write(s), nonce: "{rand.int(0, 1 << 30)}-{rand.int(0, 1 << 30)}" }
     let exe = output(file, m)
     // an unchanged program's build is found by its stamp, without its C
     let slot = if stamped(m) { cx.stamps.slot(fs, "build", stamp_flags(m) + target.key(m.on, env), file) } else { cx.stamps.no_slot(fs, file) }
@@ -1127,20 +1128,27 @@ fn built(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, need: St
     // a development build (`build --dev`, `run`, `test`) skips what only
     // finds mistakes: the warnings are for `check`, `check --strict` and
     // the editor
-    let (loaded, plan) = if units_build(n, m) && env.get("LIMEN_KEEP_CHECKED") != Some("0") { dev_load(cx, m.on, target.key(m.on, env), n, file, git, m.tests)? } else { (load_with(err, fs, cx.place, file, m.dev, git, cx.tm)?, None) }
+    let (loaded, plan) = if units_build(n, m) && env.get("LIMEN_KEEP_CHECKED") != Some("0") {
+        dev_load(cx, m.on, target.key(m.on, env) + (if m.dev { [] } else { ["release"] }), n, file, git, m.tests)?
+    } else { (load_with(err, fs, cx.place, file, m.dev, git, cx.tm)?, None) }
     let pf = if plan.is_some() { loaded } else { on_platform(cx, m.on, file, git, loaded) }
     let mut f = pf
     if m.dev {
         f.warnings = []
         f.all = f.errors
+    } else if plan.is_some() {
+        err.write(warned(f))
     }
     match built_front(cx, exec, env, rand, file, m, need, slot, f, plan) {
         // a unit whose bodies went unchecked has to be lowered after all
         // (its objects are gone from the cache): the whole program again
         Err(code) if code == unchecked() => {
-            let mut f = on_platform(cx, m.on, file, git, load_with(err, fs, cx.place, file, m.dev, git, cx.tm)?)
-            f.warnings = []
-            f.all = f.errors
+            // (what a release build warns of was said the first time)
+            let mut f = on_platform(cx, m.on, file, git, load_with(err, fs, cx.place, file, true, git, cx.tm)?)
+            if m.dev {
+                f.warnings = []
+                f.all = f.errors
+            }
             built_front(cx, exec, env, rand, file, m, need, slot, f, None)
         },
         r => r,
@@ -1182,11 +1190,11 @@ fn narrowed(cx: Ctx, on: Option[target.Target], p: loader.Program) -> Option[loa
     Some({ p with items: pr.items, next_id: pr.next_id, only: os + "/" + arch })
 }
 
-// Whether a build is made of units (native.unit_objects): a development
-// build, unless it writes C, profiles or measures coverage, or
-// LIMEN_UNITS=0.
+// Whether a build is made of units (native.unit_objects for a development
+// build, native.release_objects for a release one): unless it writes C,
+// profiles, measures coverage, or LIMEN_UNITS=0.
 fn units_build(n: native.Setting, m: Mode) -> Bool {
-    m.dev && !m.wasm() && !m.emit_c && !m.profile && !m.coverage && n.var("LIMEN_UNITS") != "0"
+    (m.dev || !m.tests && !m.fuzz) && !m.wasm() && !m.emit_c && !m.profile && !m.coverage && n.var("LIMEN_UNITS") != "0"
 }
 
 // What `built_front` says when a unit whose bodies were not checked has
@@ -1199,7 +1207,7 @@ fn unchecked() -> Int {
 fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, need: Str, slot: stamp.Slot, f: Front, plan: Option[Plan]) -> Result[Built, Int] {
     let (out, err, fs) = (cx.out, cx.err, cx.fs)
     let n = { native.setting(env, cx.place) with target: m.on }
-    let builder = native.Builder { setting: n, exec, fs, dev: m.dev, fuzz: m.fuzz, runtime: sources.runtime(), header: sources.runtime_header(), tls_text: sources.tls(), ui_mac: sources.ui_mac(), ui_gtk: sources.ui_gtk(), mimalloc: sources.mimalloc(), tests: m.for_test, say: |s| err.write(s), nonce: "{rand.int(0, 1 << 30)}-{rand.int(0, 1 << 30)}" }
+    let builder = native.Builder { setting: n, exec, fs, dev: m.dev, fuzz: m.fuzz, runtime: sources.runtime(), header: sources.runtime_header(), tls_text: sources.tls(), ui_mac: sources.ui_mac(), ui_gtk: sources.ui_gtk(), mimalloc: sources.mimalloc(), quick: false, tests: m.for_test, say: |s| err.write(s), nonce: "{rand.int(0, 1 << 30)}-{rand.int(0, 1 << 30)}" }
     let exe = output(file, m)
     if !f.errors.is_empty() {
         if m.json {
@@ -1295,9 +1303,36 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, ne
         },
         None => {},
     }
+    if units_build(n, m) && !m.dev {
+        match release(cx, builder, c, f, plan, m, exe, rand) {
+            Made(r) => {
+                return match r {
+                    Ok((path, kept)) => {
+                        n.remove_c(fs, exe)
+                        match (entry, kept) {
+                            (Some(e), Some(k)) => cx.stamps.program_write(fs, e, k),
+                            _ => {},
+                        }
+                        if kept.is_some() {
+                            slot.write(f.loaded, stamp.Entry { out: "", err: warned(f), ended: None, kept, extra: listed.flat_map(listed_words) })
+                        }
+                        Ok(Built { path, listed, items: f.loaded.items, files: f.files })
+                    },
+                    Err(msg) => {
+                        cc_failed(err, msg)
+                        Err(1)
+                    },
+                }
+            },
+            Unchecked => {
+                return Err(unchecked())
+            },
+            AsOne => {},
+        }
+    }
     // a development build is made of units, one per module, each compiled
     // on its own and kept in the cache (native.unit_objects)
-    if units_build(n, m) {
+    if units_build(n, m) && m.dev {
         let t0 = phases.now(cx.tm)
         let nonce = "{rand.int(0, 1 << 30)}-{rand.int(0, 1 << 30)}"
         let tmp = exe + ".units-" + nonce
@@ -1431,6 +1466,56 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, ne
         Err(msg) => {
             cc_failed(err, msg)
             Err(1)
+        },
+    }
+}
+
+// What came of building a release program of units: the program, where it
+// is and what the cache keeps it as; a unit whose bodies went unchecked has
+// to be lowered; or it is to be built as one.
+enum Release {
+    Made(Result[(Str, Option[native.Kept]), Str]),
+    Unchecked,
+    AsOne,
+}
+
+// A release build made of units (native.release_objects).
+fn release(cx: Ctx, builder: native.Builder, c: typecheck.Checked, f: Front, plan: Option[Plan], m: Mode, exe: Str, rand: Rand) -> Release {
+    let fs = cx.fs
+    let n = builder.setting
+    let t0 = phases.now(cx.tm)
+    let nonce = "{rand.int(0, 1 << 30)}-{rand.int(0, 1 << 30)}"
+    let tmp = exe + ".units-" + nonce
+    let (m0, k0, ran, skipped) = match plan {
+        Some(p) => (p.memo, p.known, p.ran.values, p.skipped),
+        None => (map(), map(), map(), map()),
+    }
+    let mut memo = m0
+    let mut known = k0
+    let us = units_of(f.loaded.items, f.loaded.files, f.loaded, m.tests, ran.merge(unit_values(f.consts)), mut memo, mut known)
+    let ds = lower.declare(c.prelude, c.items, c.cx, c.state, false, false)
+    let starts = diag.starts(f.files)
+    let chosen = builder.prefers_clang(tmp)
+    let builder = chosen ?? builder
+    let made = builder.release_objects(us.units, |u, roots| if skipped.contains(u) { None } else { Some(release_unit(ds, f.files, starts, u, roots)) }, |name| copy_digest(ds, f.loaded, f.files, starts, name), tmp)
+    gitdeps.remove_all(fs, cx.place.locate(tmp))
+    let t0 = phases.mark(cx.tm, "units", t0)
+    match made {
+        None => if skipped.is_empty() { AsOne } else { Unchecked },
+        Some(made) => {
+            match plan {
+                Some(p) => keep_checked(fs, n, p, us, f, c.state.used.keys(), memo),
+                None => {},
+            }
+            let libs = ffi.libs(c.items)
+            let r = if m.for_run { builder.run_units(made.0, made.1, libs, exe, nonce) } else { builder.link_release(made, libs, exe).map(|k| (exe, k)) }
+            if r.is_err() && chosen.is_some() {
+                // `cc` may find a library clang does not, or says what is wrong
+                return AsOne
+            }
+            let r = r.map_err(|said| builder.explained(said, made.2, libs))
+            let _ = phases.mark(cx.tm, "link", t0)
+            Made(r)
         },
     }
 }
@@ -2266,7 +2351,7 @@ fn dev_load(cx: Ctx, on: Option[target.Target], key: List[Str], n: native.Settin
     // (the conversions json and the others write) looks at them
     let bare = |items: List[ast.Item]| if skip.is_empty() { items } else {
         items.map(|i| match i {
-            IFn(d) if d.generics.is_empty() && skip.contains(d.span.file) => IFn({ d with body: ast.Block { stmts: [], tail: None, span: d.body.span } }),
+            IFn(d) if d.generics.is_empty() && !ast.short(d.body.span) && skip.contains(d.span.file) => IFn({ d with body: ast.Block { stmts: [], tail: None, span: d.body.span } }),
             _ => i,
         })
     }
@@ -2362,9 +2447,15 @@ fn keep_checked(fs: Fs, n: native.Setting, p: Plan, us: Units, f: Front, used: L
     for u in used + p.used {
         all[u] = true
     }
+    // a unit something is warned of is checked again, to warn again
+    let mut warned: Map[Int, Bool] = map()
+    for d in f.warnings {
+        warned[d.span.file] = true
+    }
+    let quiet = |u: native.Unit| !(us.own.get(u.name) ?? map()).keys().any(|k| warned.contains(k))
     let mut mods: List[Str] = []
     for u in us.units {
-        if !u.lib {
+        if !u.lib && quiet(u) {
             for k in (us.own.get(u.name) ?? map()).keys().sort() {
                 if k < files.len() {
                     mods.push("f {files[k].path}\t{us.ids[k]}")
@@ -2384,7 +2475,7 @@ fn keep_checked(fs: Fs, n: native.Setting, p: Plan, us: Units, f: Front, used: L
     }
     let values = p.ran.values.merge(unit_values(f.consts))
     let ran = if values.is_empty() { [] } else { ["c " + us.context] + values.entries().map(|e| "v {e.0}\t{e.1}") + from.entries().map(|e| "r {e.0}\t{e.1}") }
-    let lines = [checked_magic()] + us.units.map(|u| "u {u.name}\t{hash.md5_hex(u.key.to_bytes())}") + mods + digests + all.keys().sort().map(|u| "b " + u) + ran
+    let lines = [checked_magic()] + us.units.filter(quiet).map(|u| "u {u.name}\t{hash.md5_hex(u.key.to_bytes())}") + mods + digests + all.keys().sort().map(|u| "b " + u) + ran
     let _ = fs.write(n.in_fs(r), lines.join("\n") + "\n")
 }
 
@@ -2569,6 +2660,50 @@ fn unit_c(ds: lower.Decls, files: List[diag.Source], starts: List[List[Int]], te
         return native_c(ro, files, starts, prog, uses, exported, machine, 1, roots.is_some(), None)
     }
     native.UnitC { c: [cgen.unit_program(ro, files, starts, prog, sources.runtime(), uses.externs, exported)], calls: calls.keys().sort(), requests: requests.keys().sort(), objs: [], thunks: [] }
+}
+
+// A unit of a release build, lowered: what it says for the others, and its
+// C once they have said theirs (selfhost/facts.lmn).
+fn release_unit(ds: lower.Decls, files: List[diag.Source], starts: List[List[Int]], u: Str, roots: Option[List[Str]]) -> native.Lowered {
+    let (prog, ro, uses) = lower.lower_unit(ds, false, Some(u), roots, None, [], true)
+    let mut exported: Map[Str, Bool] = map()
+    for f in uses.externs {
+        exported[f.fname] = true
+    }
+    for n in ds.unit_fns(u, roots) {
+        exported[lower.c_name(n)] = true
+    }
+    native.Lowered {
+        calls: sorted_set(uses.calls),
+        copied: uses.copied.sort(),
+        lines: facts.of(prog, u, exported, uses.externs.map(|f| f.fname)),
+        c: |known| {
+            let p = own.program(pure.cse(prog, false, Some(known.pure)), false, Some(known.borrowed))
+            let mut seen = known.called
+            for f in uses.externs {
+                seen[f.fname] = true
+            }
+            cgen.unit_program(ro, files, starts, p, sources.runtime(), uses.externs, seen, Some(known))
+        },
+    }
+}
+
+// A function a unit of a release build has a copy of: its file, its text,
+// the line it starts at, which a panic in it says, and the files it embeds.
+fn copy_digest(ds: lower.Decls, loaded: loader.Program, files: List[diag.Source], starts: List[List[Int]], name: Str) -> Str {
+    let d = ds.ro.fns[name]
+    let (lo, hi) = (d.span.lo.min(d.body.span.lo), d.span.hi.max(d.body.span.hi))
+    let (path, text) = match files.get(d.span.file) {
+        Some(s) => (s.path, s.text.slice(lo.min(s.text.len()), hi.min(s.text.len()))),
+        None => ("", ""),
+    }
+    let embedded = if !text.contains("embed") { [] } else {
+        (loaded.inputs ?? []).flat_map(|i| match i {
+            Embed(file, _, call) if file == path => [call.name + "\0" + call.path + "\0" + stamp.found_digest(call.found)],
+            _ => [],
+        })
+    }
+    text_id("{path}\0{diag.line_col_in(files, starts, d.span.file, lo).0}\0{text}\0{embedded.join("\0")}")
 }
 
 // A unit's functions by the debug backend, which writes what it can; the

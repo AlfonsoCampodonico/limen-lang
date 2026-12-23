@@ -389,6 +389,21 @@ pub struct FnDecl {
     pub konst: Option[Span],
 }
 
+// Whether a function's body (its span) is short enough that a release build
+// gives each module that calls it a copy, for the C compiler to inline
+// (lower.lower_unit). A build that leaves unchanged bodies unparsed and
+// unchecked reads these all the same, as it does those of generic
+// functions.
+pub fn short(body: Span) -> Bool {
+    body.hi - body.lo <= 160
+}
+
+// Whether each module that calls `d` gets a copy of it. A `@const` function
+// has no code to inline.
+pub fn copied(d: FnDecl) -> Bool {
+    d.generics.is_empty() && short(d.body.span) && d.foreign.is_none() && d.test.is_none() && d.konst.is_none() && d.name != "main"
+}
+
 pub struct Field {
     pub name: Str,
     pub span: Span,

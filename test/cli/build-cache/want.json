@@ -19,7 +19,7 @@
       "run": [
         "sh",
         "-c",
-        "ls own-cache | grep -v '[.]' | grep -vx programs | wc -l | tr -d ' '"
+        "ls own-cache | grep -v '[.]' | grep -vxE 'programs|units|checked' | wc -l | tr -d ' '"
       ],
       "stdout": "1\n"
     },
@@ -41,7 +41,7 @@
       "run": [
         "sh",
         "-c",
-        "ls own-cache | grep -v '[.]' | grep -vx programs | wc -l | tr -d ' ' && cmp cached1 cached2 && ./cached2"
+        "ls own-cache | grep -v '[.]' | grep -vxE 'programs|units|checked' | wc -l | tr -d ' ' && cmp cached1 cached2 && ./cached2"
       ],
       "stdout": "1\ncached\n"
     },
@@ -64,13 +64,13 @@
       "exit": 0
     },
     {
-      "name": "two entries, the runtime's object and one piece",
+      "name": "two entries, the runtime's object and one for each text",
       "run": [
         "sh",
         "-c",
-        "ls own-cache | grep -v '[.]' | grep -vx programs | wc -l | tr -d ' ' && ls own-cache | grep '[.]o$' | wc -l | tr -d ' '"
+        "ls own-cache | grep -v '[.]' | grep -vxE 'programs|units|checked' | wc -l | tr -d ' ' && ls own-cache | grep '[.]o$' | wc -l | tr -d ' '"
       ],
-      "stdout": "2\n2\n"
+      "stdout": "2\n3\n"
     },
     {
       "run": [
@@ -90,7 +90,7 @@
       "run": [
         "sh",
         "-c",
-        "ls own-cache | grep -v '[.]' | grep -vx programs | wc -l | tr -d ' ' && ./cached4"
+        "ls own-cache | grep -v '[.]' | grep -vxE 'programs|units|checked' | wc -l | tr -d ' ' && ./cached4"
       ],
       "stdout": "2\nchanged\n"
     }
