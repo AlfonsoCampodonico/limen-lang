@@ -334,10 +334,73 @@ fn sym_at(mut self: Quick, name: Str) -> Int {
 
 // ---------- values ----------
 
-fn copy_bytes(mut self: Quick, to: Addr, from: Addr, size: Int) {
+// `vec`: it is a Simd's, which is written and read 16 bytes at a time (what
+// was written as words is slow to read as one).
+fn copy_bytes(mut self: Quick, to: Addr, from: Addr, size: Int, vec: Bool) {
     let to = self.plain(to)
     let from = self.plain(from)
-    self.put({ lir.ins(OCopyMem) with a: to.a, x: to.x, b: from.a, y: from.x, k: size })
+    self.put({ lir.ins(OCopyMem) with a: to.a, x: to.x, b: from.a, y: from.x, k: size, z: if vec { 1 } else { 0 } })
+}
+
+// ---------- Simd values ----------
+
+fn is_simd(t: types.Ty) -> Bool {
+    match t {
+        TSimd(..) => true,
+        _ => false,
+    }
+}
+
+// `a op b` for a Simd of type `t` in the machine's instructions (op:
+// lir.vec_add() and the rest), or None when they don't do it. `rt`: the
+// result's type.
+fn vec(mut self: Quick, op: Int, t: types.Ty, a: ir.Atom, b: ir.Atom, rt: types.Ty, want: Int) -> Option[Rep] {
+    let z = op * 16 + mc.lane_kind(mc.elem_of(t))
+    let size = self.size_of(t)
+    if size < 16 || asm.vec_op(self.m.o.arm, z) < 0 {
+        return None
+    }
+    let x = self.read(a)
+    let y = self.read(b)
+    let s = if want >= 0 { want } else { self.new_slot(rt) }
+    let p = self.plain(addr_of(x))
+    let q = addr_of(y)
+    let c = if q.x == 0 && q.b < 0 { q.a } else { self.lea(q) }
+    self.put({ lir.ins(OVec) with a: -2 - s, b: p.a, y: p.x, c, k: size, z })
+    Some(RSlot(s))
+}
+
+// The Simd of type `t` at item `at` of the list or Bytes `xs`, whose items
+// are from the word at `head` in its object.
+fn vec_load(mut self: Quick, xs: ir.Atom, at: ir.Atom, t: types.Ty, sp: ast.Span, want: Int) -> Rep {
+    let list = match ir.atom_ty(xs) {
+        TList(_) => true,
+        _ => false,
+    }
+    let size = self.size_of(t)
+    // (the items of a list are lanes, those of Bytes bytes)
+    let e = if list { mc.elem_of(t) } else { TFixed(false, 8) }
+    let n = if list { mc.lanes_of(t) } else { size }
+    let p = self.read_word(xs)
+    let i = self.operand(at)
+    let len = self.header(p, 8)
+    let room = self.alu(x64.op_sub(), len, Opd { v: -1, c: n })
+    let r = self.to_reg(i)
+    let w = self.at_span(sp)
+    let no = if list { "w_panic_list_span" } else { "w_panic_bytes_span" }
+    let said = [Word(SReg(r)), Word(SImm(n)), Word(SReg(len)), w]
+    self.cold({ lir.ins(ONop) with a: r, x: 0, z: 1, k: x64.cc_l() }, no, said, -1, true, true)
+    self.cold({ lir.ins(ONop) with a: r, b: room, z: 0, k: x64.cc_g() }, no, said, -1, true, true)
+    let s = if want >= 0 { want } else { self.new_slot(t) }
+    let from = if list {
+        let data = self.header(p, 24)
+        self.item(data, i, e)
+    } else {
+        let data = self.header(p, 16)
+        Addr { a: data, b: r, y: 0, x: 0 }
+    }
+    self.copy_bytes(at_slot(s, 0), from, size, true)
+    RSlot(s)
 }
 
 fn addr_of(r: Rep) -> Addr {
@@ -394,7 +457,7 @@ fn store(mut self: Quick, at: Addr, r: Rep, t: types.Ty) {
                 }
             }
         },
-        _ => self.copy_bytes(at, addr_of(r), size),
+        _ => self.copy_bytes(at, addr_of(r), size, is_simd(t)),
     }
 }
 
@@ -1845,6 +1908,20 @@ fn bin(mut self: Quick, op: ast.BinOp, t: types.Ty, a: ir.Atom, b: ir.Atom, sp: 
     }
 }
 
+// OVec's operator for one of the language's, or -1.
+fn vec_of(op: ast.BinOp) -> Int {
+    match op {
+        Add => lir.vec_add(),
+        Sub => lir.vec_sub(),
+        Mul => lir.vec_mul(),
+        Div => lir.vec_div(),
+        BitAnd => lir.vec_and(),
+        BitOr => lir.vec_or(),
+        BitXor => lir.vec_xor(),
+        _ => -1,
+    }
+}
+
 // ---------- conditions ----------
 
 // The value 1 or 0 of what is best tested by jumps.
@@ -2412,6 +2489,10 @@ fn direct(mut self: Quick, r: ir.Rhs, t: types.Ty, want: Int) -> Option[Rep] {
             let x = self.read_as(a, t)
             Some(RWords([self.unary(OFNeg, word(x), true, if t == TFloat { 8 } else { 4 })]))
         },
+        Bin(op, TSimd(l, n), a, b, _) if vec_of(op) >= 0 => self.vec(vec_of(op), TSimd(l, n), a, b, t, want),
+        Prim("simd_eq", TSimd(l, n), [a, b], _) => self.vec(lir.vec_eq(), TSimd(l, n), a, b, t, want),
+        Prim("simd_load_list", _, [xs, at], sp) => Some(self.vec_load(xs, at, t, sp, want)),
+        Prim("simd_load_bytes", TSimd(l, _), [xs, at], sp) if l != TBool => Some(self.vec_load(xs, at, t, sp, want)),
         Bin(op, bt, a, b, sp) => self.bin(op, bt, a, b, sp, t),
         MkStruct(TNamed(n, ts), xs) => {
             let st = TNamed(n, ts)

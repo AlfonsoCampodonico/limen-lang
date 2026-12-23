@@ -1364,17 +1364,25 @@ W_RT void w_simd_sqrt(void *out, int64_t kind, const void *p, int64_t n) {
 W_RT void w_simd_sum(void *out, int64_t kind, const void *p, int64_t n) { switch (kind) { W_LANES_INT(W_CASE_sum) W_LANES_FLOAT(W_CASE_sum) } }
 W_RT void w_simd_min_lane(void *out, int64_t kind, const void *p, int64_t n) { switch (kind) { W_LANES(W_CASE_min_lane) } }
 W_RT void w_simd_max_lane(void *out, int64_t kind, const void *p, int64_t n) { switch (kind) { W_LANES(W_CASE_max_lane) } }
+/* a mask's lanes are 0 or 1, so 8 of them add up in one byte of a word */
+static inline uint64_t w_lanes_8(const uint8_t *p) { uint64_t w; memcpy(&w, p, 8); return w; }
+#define W_EVERY_BYTE UINT64_C(0x0101010101010101)
 W_RT int64_t w_simd_count(const uint8_t *p, int64_t n) {
-  int64_t k = 0;
-  for (int64_t i = 0; i < n; i++) k += p[i] != 0;
+  int64_t k = 0, i = 0;
+  for (; i + 8 <= n; i += 8) k += (int64_t)((w_lanes_8(p + i) * W_EVERY_BYTE) >> 56);
+  for (; i < n; i++) k += p[i];
   return k;
 }
 W_RT bool w_simd_any(const uint8_t *p, int64_t n) {
-  for (int64_t i = 0; i < n; i++) if (p[i]) return true;
+  int64_t i = 0;
+  for (; i + 8 <= n; i += 8) if (w_lanes_8(p + i)) return true;
+  for (; i < n; i++) if (p[i]) return true;
   return false;
 }
 W_RT bool w_simd_all(const uint8_t *p, int64_t n) {
-  for (int64_t i = 0; i < n; i++) if (!p[i]) return false;
+  int64_t i = 0;
+  for (; i + 8 <= n; i += 8) if (w_lanes_8(p + i) != W_EVERY_BYTE) return false;
+  for (; i < n; i++) if (!p[i]) return false;
   return true;
 }
 #define W_BY_SIZE(size, X) switch (size) { case 1: X(uint8_t) case 2: X(uint16_t) case 4: X(uint32_t) default: X(uint64_t) }

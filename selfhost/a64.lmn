@@ -137,6 +137,20 @@ pub fn store_n(mut b: Bytes, base: Int, disp: Int, t: Int, size: Int) {
     access(mut b, 0x39000000 | (log << 30), 0x38000000 | (log << 30), log, t, base, disp)
 }
 
+// The same for all 16 bytes of the float register v.
+pub fn load_v(mut b: Bytes, v: Int, base: Int, disp: Int) {
+    access(mut b, 0x3DC00000, 0x3CC00000, 4, v, base, disp)
+}
+
+pub fn store_v(mut b: Bytes, base: Int, disp: Int, v: Int) {
+    access(mut b, 0x3D800000, 0x3C800000, 4, v, base, disp)
+}
+
+// d = n op m on 16 bytes, `op` the instruction without its registers
+pub fn vop(mut b: Bytes, op: Int, d: Int, n: Int, m: Int) {
+    word(mut b, op | (m << 16) | nd(n, d))
+}
+
 // The same for the float register v, of 8 or 4 bytes.
 pub fn load_f(mut b: Bytes, v: Int, base: Int, disp: Int, size: Int) {
     let log = log2(size)

@@ -492,6 +492,21 @@ pub fn f_to_f(mut b: Bytes, x: Int, y: Int, size: Int) {
     rm_reg(mut b, [if size == 8 { 242 } else { 243 }], false, [15, 90], x, y, false)
 }
 
+// xmm = the 16 bytes at [base + disp], wherever they are
+pub fn load_v(mut b: Bytes, x: Int, base: Int, disp: Int) {
+    rm_mem(mut b, [], false, [15, 16], x, base, disp, false)
+}
+
+pub fn store_v(mut b: Bytes, base: Int, disp: Int, x: Int) {
+    rm_mem(mut b, [], false, [15, 17], x, base, disp, false)
+}
+
+// x op= y on 16 bytes: the instruction 0F op, behind 66 unless it is of
+// floats of 4 bytes
+pub fn vop(mut b: Bytes, op: Int, x: Int, y: Int, single: Bool) {
+    rm_reg(mut b, if single { [] } else { [102] }, false, [15, op], x, y, false)
+}
+
 // xmm = the double at [base + disp]
 pub fn load_f64(mut b: Bytes, x: Int, base: Int, disp: Int) {
     rm_mem(mut b, [242], false, [15, 16], x, base, disp, false)

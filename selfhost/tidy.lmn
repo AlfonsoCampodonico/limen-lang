@@ -116,7 +116,7 @@ fn leads(f: lir.Fun) -> List[Int] {
 fn kills(f: lir.Fun, i: lir.Ins) -> Int {
     match i.op {
         OStore | OFStore => 1 << i.m,
-        OCopyMem => 1,
+        OCopyMem | OVec => 1,
         ORetain => 4,
         // (freeing changes nothing that is still read)
         ORelease => 0,
@@ -546,6 +546,47 @@ fn renew_from(mut self: Tidy, log: Int) {
     self.fresh_to = end
 }
 
+// A Simd made in a slot only to be copied to another (`s = s + x`) is made
+// where it goes: an instruction less, and less to wait for in a loop.
+fn vecs(mut f: lir.Fun) {
+    let mut uses: Map[Int, Int] = map()
+    let mut any = false
+    let count = |mut uses: Map[Int, Int], v: Int| if v <= -2 {
+        uses[v] = (uses.get(v) ?? 0) + 1
+    }
+    for i in f.ins {
+        any = any || i.op == OVec
+    }
+    if !any {
+        return
+    }
+    for i in f.ins {
+        count(mut uses, i.a)
+        count(mut uses, i.b)
+        if i.op == OVec {
+            count(mut uses, i.c)
+        }
+    }
+    for c in f.calls {
+        for a in c.args + c.rets {
+            match a.src {
+                SAt(s, _) => count(mut uses, -2 - s),
+                _ => {},
+            }
+        }
+        for k in c.kept {
+            count(mut uses, -2 - k.at)
+        }
+    }
+    for n in 1..<f.ins.len() {
+        let (v, c) = (f.ins[n - 1], f.ins[n])
+        if v.op == OVec && c.op == OCopyMem && c.z == 1 && c.b == v.a && c.y == v.x && c.k == v.k && c.a <= -2 && uses.get(v.a) == Some(2) {
+            f.ins[n - 1] = lir.ins(ONop)
+            f.ins[n] = { v with a: c.a, x: c.x }
+        }
+    }
+}
+
 pub fn function(mut f: lir.Fun) {
     let n = f.ins.len()
     let to = leads(f)
@@ -623,6 +664,7 @@ pub fn function(mut f: lir.Fun) {
         }
     }
     f.ins = t.out
+    vecs(mut f)
 }
 
 // A loop starts: what it changes is not known in it.
@@ -759,7 +801,7 @@ fn step(mut self: Tidy, mut f: lir.Fun, i: lir.Ins, to: List[Int], copy_of: List
                 self.know(o, self.of(i.a), self.of(i.b), i.x, i.y, 0, 8, i.m, self.number[i.c], i.c)
             }
         },
-        OCopyMem => {
+        OCopyMem | OVec => {
             self.changed(1, None)
             self.out.push(i)
         },
