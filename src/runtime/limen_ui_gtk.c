@@ -328,8 +328,20 @@ G_GNUC_END_IGNORE_DEPRECATIONS
 static void sketch_marks(GtkWidget *w, const UiSketch *k, cairo_t *c) {
   gboolean off = !gtk_widget_is_sensitive(w);
   int deep = 0;
+  double left, top, right, bottom;
+  cairo_clip_extents(c, &left, &top, &right, &bottom);
   for (int i = 0; i < k->n; i++) {
-    const UiMark *m = &k->marks[i];
+    UiMark *m = &k->marks[i];
+    if (m->kind == 'p') {
+      cairo_save(c);
+      cairo_new_path(c);
+      cairo_rectangle(c, m->x, m->y, m->w, m->h);
+      cairo_clip(c);
+      cairo_translate(c, m->x, m->y);
+      sketch_marks(w, ui_sketch_inner(m), c);
+      cairo_restore(c);
+      continue;
+    }
     if (m->kind == '(') { cairo_save(c); cairo_new_path(c); cairo_rectangle(c, m->x, m->y, m->w, m->h); cairo_clip(c); deep++; continue; }
     if (m->kind == ')') { if (deep) { cairo_restore(c); deep--; } continue; }
     GdkRGBA color = sketch_color(w, m);
@@ -348,6 +360,8 @@ static void sketch_marks(GtkWidget *w, const UiSketch *k, cairo_t *c) {
       case 'o': cairo_arc(c, m->x, m->y, MAX(m->w, 0), 0, 2 * G_PI); cairo_set_line_width(c, m->size); cairo_stroke(c); break;
       case 'w': {
         if (m->w <= 0) break;
+        /* a line out of sight, as most of a picture can be */
+        if (!strchr(m->text, '\n') && (m->y + m->w * 2 < top || m->y - m->w * 2 > bottom)) break;
         char *text = g_utf8_make_valid(m->text, -1);
         PangoLayout *l = gtk_widget_create_pango_layout(w, text);
         PangoFontDescription *f = pango_font_description_copy(pango_context_get_font_description(pango_layout_get_context(l)));
