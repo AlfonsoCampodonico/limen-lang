@@ -249,7 +249,7 @@ fn main(root: Root) -> Result[(), IoError] {
             Ok(Err(_)) => (),
         }
         let took = clock.now_ms() - started
-        if took > 1000 {
+        if took > 1s {
             bad = bad + 1
             out.print("SLOW {quote(input)}: {took} ms")
         }

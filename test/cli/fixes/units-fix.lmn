@@ -5,4 +5,5 @@ fn wait(d: Int[ms]) -> Int {
 fn main(root: Root) {
     let long: Int[s] = 2s
     root.stdout.print("{wait(5000)} {wait(long)} {wait(250ms) + 1}")
+    root.clock.sleep(5)
 }

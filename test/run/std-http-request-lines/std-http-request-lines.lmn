@@ -6,7 +6,7 @@ fn handler(clock: Clock, r: http.Request, c: Conn) -> Result[(), IoError] {
             http.write_head(c, 200, [])?
             for piece in ["a\nb", "\nc\r\n", "", "d"] {
                 http.write_chunk(c, piece)?
-                clock.sleep(2)
+                clock.sleep(2ms)
             }
             http.end_body(c)
         },
@@ -16,7 +16,7 @@ fn handler(clock: Clock, r: http.Request, c: Conn) -> Result[(), IoError] {
             while true {
                 http.write_chunk(c, "tick {i}\n")?
                 i = i + 1
-                clock.sleep(5)
+                clock.sleep(5ms)
             }
             Ok(())
         },

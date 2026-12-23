@@ -100,7 +100,7 @@ test "silence is ended by a timeout" (net: virtual Net, listen: virtual Listen, 
     let _ = group g {
         g.go(|| {
             let c = l.accept() ?? panic("accept")
-            assert_eq(c.read_within(clock, 1000), Err(Failed("timed out after 1000 ms")))
+            assert_eq(c.read_within(clock, 1s), Err(Failed("timed out after 1000 ms")))
             // what was said is not lost: it arrives when the network is back
             assert_eq(c.read(), Ok("one"))
             assert_eq(c.read(), Ok(""))
@@ -110,21 +110,21 @@ test "silence is ended by a timeout" (net: virtual Net, listen: virtual Listen, 
         assert_eq(c.write("one"), Ok(()))
         c.close()
         // nor does a new connection come about
-        assert(time.within(clock, 5000, || net.connect("api:80")).is_err())
-        assert_eq(clock.now_ms() - start, 5000)
+        assert(time.within(clock, 5s, || net.connect("api:80")).is_err())
+        assert_eq(clock.now_ms() - start, 5s)
         g.go(|| {
-            clock.sleep(1000)
+            clock.sleep(1s)
             faults.clear()
         })
         assert(net.connect("api:80").is_ok())
-        assert_eq(clock.now_ms() - start, 6000)
+        assert_eq(clock.now_ms() - start, 6s)
     }
     l.close()
 }
 
 test "late data" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, faults: Faults) {
     let l = listen.on("api:80") ?? panic("listen")
-    faults.delay("api:80", 300)
+    faults.delay("api:80", 300ms)
     let _ = group g {
         g.go(|| {
             let c = l.accept() ?? panic("accept")
@@ -136,11 +136,11 @@ test "late data" (net: virtual Net, listen: virtual Listen, clock: virtual Clock
         let start = clock.now_ms()
         let c = net.connect("api:80") ?? panic("connect")
         assert_eq(c.write("a"), Ok(()))
-        clock.sleep(100)
+        clock.sleep(100ms)
         assert_eq(c.write("b"), Ok(()))
-        assert_eq(c.read_within(clock, 200), Err(Failed("timed out after 200 ms")))
+        assert_eq(c.read_within(clock, 200ms), Err(Failed("timed out after 200 ms")))
         assert_eq(c.read(), Ok("c"))
-        assert_eq(clock.now_ms() - start, 700)
+        assert_eq(clock.now_ms() - start, 700ms)
         assert_eq(c.read(), Ok(""))
     }
     let _ = group g {
@@ -148,7 +148,7 @@ test "late data" (net: virtual Net, listen: virtual Listen, clock: virtual Clock
         let start = clock.now_ms()
         assert(http.get(net, "http://api/").is_ok())
         // the request and the answer
-        assert_eq(clock.now_ms() - start, 600)
+        assert_eq(clock.now_ms() - start, 600ms)
     }
     l.close()
 }
@@ -167,12 +167,12 @@ test "tls with late data in pieces" (net: virtual Net, listen: virtual Listen, c
     let l = listen.on_tls("localhost:443", embed("server.pem"), embed("server-key.pem")) ?? panic("listen")
     let net = net.trusting(embed("ca.pem")) ?? panic("trusting")
     faults.pieces(3)
-    faults.delay("localhost:443", 50)
+    faults.delay("localhost:443", 50ms)
     let start = clock.now_ms()
     let _ = group g {
         g.go(|| serve(l, 1))
         assert_eq((http.get(net, "https://localhost/abc") ?? panic("get")).body, "hello /abc")
     }
-    assert(clock.now_ms() - start >= 100)
+    assert(clock.now_ms() - start >= 100ms)
     l.close()
 }

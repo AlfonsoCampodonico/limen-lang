@@ -244,8 +244,8 @@ fn check_time(r: Report, rand: Rand, s: Str) -> Int {
     }
     // any moment from year 1 to 9998, printed in UTC and at an offset
     // (which near year 0 or 9999 could write a five-digit local year)
-    let ms = rand.int(-62135596800000, 253370764800000)
-    let off = rand.int(-1439, 1440)
+    let ms = rand.int(-62135596800000, 253370764800000).with_unit(ms)
+    let off = rand.int(-1439, 1440).with_unit(min)
     if time.parse_iso(time.iso(ms)) != Ok(ms) || time.parse_iso(time.iso_at(ms, off)) != Ok(ms) {
         bad = bad + problem(r, "TIME PRINT", time.iso_at(ms, off), "{ms} read back as {time.parse_iso(time.iso(ms))} and {time.parse_iso(time.iso_at(ms, off))}")
     }
@@ -336,7 +336,7 @@ fn main(root: Root) -> Result[(), IoError] {
             }
             let took = clock.now_ms() - started
             // generous: a CI machine is slower, and a hang takes far longer
-            if took > 10000 {
+            if took > 10s {
                 bad = bad + problem(r, "SLOW {names[k]} on", input, "{took} ms")
             }
         }

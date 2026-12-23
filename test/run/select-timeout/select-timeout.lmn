@@ -10,39 +10,39 @@ fn main(root: Root) {
             // nobody sends on quiet: the timeout fires
             let a = select {
                 m = quiet.recv() => m ?? "closed",
-                clock.after(100) => "timed out",
+                clock.after(100ms) => "timed out",
             }
             // a value comes long before the timeout
             let b = select {
                 m = busy.recv() => m ?? "closed",
-                clock.after(5000) => "timed out",
+                clock.after(5s) => "timed out",
             }
             // full stays full: the value is not sent, and is freed
             let c = select {
                 full.send("never {a}") => "sent",
-                clock.after(50) => "not sent",
+                clock.after(50ms) => "not sent",
             }
             // after(0) is ready at once, but an earlier ready arm wins
             busy.send("again")
             let d = select {
                 m = busy.recv() => m ?? "closed",
-                clock.after(0) => "zero",
+                clock.after(0ms) => "zero",
             }
             let e = select {
                 m = quiet.recv() => m ?? "closed",
-                clock.after(-1) => "zero",
+                clock.after(-1ms) => "zero",
             }
             // a guard turns the timeout off
             let on = false
             busy.send("guarded")
             let f = select {
                 m = busy.recv() => m ?? "closed",
-                clock.after(1) if on => "timed out",
+                clock.after(1ms) if on => "timed out",
             }
             "{a}, {b}, {c}, {d}, {e}, {f}"
         })
         g.go(|| {
-            clock.sleep(20)
+            clock.sleep(20ms)
             busy.send("hello")
             ""
         })
@@ -52,7 +52,7 @@ fn main(root: Root) {
     let ticks: Chan[Int] = channel(1)
     let got = group g {
         g.go(|| {
-            let deadline = clock.now_ms() + 300
+            let deadline = clock.now_ms() + 300ms
             let mut n = 0
             let mut more = true
             while more {

@@ -30,7 +30,7 @@ fn main(root: Root) {
     let total = sales.fold(0.0, |a, s| a + s.amount)
     out.print(format.align_right(format.grouped(total.to_fixed(2), ","), 31))
     out.print("order #{format.zero_pad(42, 6)}, id 0x{format.hex(48879)}")
-    let start = time.parse_iso("2026-11-01T09:30:00+01:00") ?? 0
+    let start = time.parse_iso("2026-11-01T09:30:00+01:00") ?? 0ms
     out.print("due {time.iso(time.add_months(start, 1))}, week {time.format(start, "%Y-%j")}")
     // the clock is a capability; everything above is pure
     let now = root.clock.now_ms()

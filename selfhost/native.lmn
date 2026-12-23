@@ -23,6 +23,7 @@
 // includes (LIBRARY_PATH, CPATH, C_INCLUDE_PATH, SDKROOT,
 // MACOSX_DEPLOYMENT_TARGET). The C compiler sees only the variables the
 // Env grants, where the OCaml compiler passes its whole environment.
+use clocks
 use disk
 use facts
 use fetched
@@ -405,7 +406,7 @@ fn compiler_id(self: Builder) -> Str {
     let behind = if dev == "" { [] } else { ["usr/bin/clang", "Toolchains/XcodeDefault.xctoolchain/usr/bin/clang"].map(|rel| paths.concat(dev, rel)) }
     let known = self.setting.stat(self.fs, candidates + behind)
     let shown = |p: Str| match known.get(p) {
-        Some(i) => "{p}:{i.size}:{i.modified_ms}",
+        Some(i) => "{p}:{i.size}:{clocks.modified_ms(i)}",
         None => p + ":?",
     }
     // a name with a slash is taken as it is, as OCaml's `which` does
@@ -567,7 +568,7 @@ fn prune_headers(self: Setting, fs: Fs, dir: Str) {
     }
     let known = self.stat(fs, (pchs + orphans).map(|n| paths.concat(dir, n)))
     let time = |n: Str| match known.get(paths.concat(dir, n)) {
-        Some(i) => i.modified_ms,
+        Some(i) => clocks.modified_ms(i),
         None => 0,
     }
     let oldest = pchs.map(time).min() ?? 0
@@ -609,7 +610,7 @@ fn prune_by(self: Setting, fs: Fs, dir: Str, kind: fn(Str) -> Bool, keep: Int) {
     }
     let known = self.stat(fs, names.map(|n| paths.concat(dir, n)))
     let time = |n: Str| match known.get(paths.concat(dir, n)) {
-        Some(i) => i.modified_ms,
+        Some(i) => clocks.modified_ms(i),
         None => 0,
     }
     let newest_first = names.sort_by(|n| 0 - time(n))
@@ -2805,9 +2806,9 @@ fn prune_runs(self: Setting, fs: Fs, dir: Str) {
     let time = |name: Str| {
         let p = paths.concat(at, name)
         match fs.info(paths.concat(p, "used")) {
-            Ok(i) => i.modified_ms,
+            Ok(i) => clocks.modified_ms(i),
             Err(_) => match fs.info(p) {
-                Ok(i) => i.modified_ms,
+                Ok(i) => clocks.modified_ms(i),
                 Err(_) => 0,
             },
         }

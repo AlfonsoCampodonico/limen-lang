@@ -7,15 +7,15 @@ fn main(root: Root) {
     let clock = root.clock
     let mut k = 0
     while k < 20 {
-        group g until clock.after(1) {
+        group g until clock.after(1ms) {
             g.go(|| {
                 usleep(f, 20000)
                 1
             })
         }
-        clock.sleep(25)
+        clock.sleep(25ms)
         k = k + 1
     }
-    clock.sleep(100)
+    clock.sleep(100ms)
     root.stdout.print("{k}")
 }

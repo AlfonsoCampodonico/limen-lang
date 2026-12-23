@@ -3,7 +3,7 @@ fn produce(c: Chan[Int], clock: Clock) -> Int {
     while i < 2000 {
         c.send(i)
         if i % 100 == 0 {
-            clock.sleep(2)
+            clock.sleep(2ms)
         }
         i = i + 1
     }
@@ -24,7 +24,7 @@ fn consume(c: Chan[Int], clock: Clock) -> Int {
                     more = false
                 },
             },
-            clock.after(1) => (),
+            clock.after(1ms) => (),
         }
     }
     sum

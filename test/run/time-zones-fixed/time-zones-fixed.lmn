@@ -10,10 +10,10 @@ fn show(l: time.Local) -> Str {
 
 fn main(root: Root) {
     let out = root.stdout
-    let india = time.fixed_zone(330)
-    let nfld = time.fixed_zone(-210)
-    let noon = time.parse_iso("2026-07-01T12:00:00Z") ?? 0
-    out.print("{india.name} {nfld.name} {time.utc().name} {time.fixed_zone(0) == time.utc()}")
+    let india = time.fixed_zone(330min)
+    let nfld = time.fixed_zone(-210min)
+    let noon = time.parse_iso("2026-07-01T12:00:00Z") ?? 0ms
+    out.print("{india.name} {nfld.name} {time.utc().name} {time.fixed_zone(0min) == time.utc()}")
     out.print("{time.iso_in(noon, india)} {time.iso_in(noon, nfld)} {time.iso_in(noon, time.utc())}")
     out.print("{time.format_in(noon, nfld, "%H:%M %z %Z")} | {time.format_in(noon, time.utc(), "%H:%M %z %Z")} | {time.abbr_in(noon, india)} {time.offset_in(noon, nfld)} {time.is_dst_in(noon, india)} {time.parts_in(noon, india).minute}")
     let p = time.DateTime { year: 2026, month: 3, day: 29, hour: 2, minute: 30, second: 0, ms: 0, weekday: 0, yday: 0 }
@@ -22,7 +22,7 @@ fn main(root: Root) {
     out.print("{time.parse_offset("")} {time.parse_offset("0530")} {time.parse_offset("+5")} {time.parse_offset("+24:00")} {time.parse_offset("+05:60")} {time.parse_offset("+05:30x")}")
     out.print("{time.parse_iso_at("2026-07-01T17:30:00+05:30")} {time.parse_iso_at("2026-07-01T08:30:00.250-03:30")} {time.parse_iso_at("2026-07-01T12:00:00Z")}")
     out.print("{time.parse_iso_at("2026-07-01T12:00:00")} {time.parse_iso_at("2026-07-01")} {time.parse_iso_at("2026-07-01T12:00:00+0x")} {time.parse_iso_at("0000-01-01T00:00:00+01:00")}")
-    out.print("{time.parse_iso_at(time.iso_at(noon, -210)) == Ok((noon, -210))} {time.parse_iso_at(time.iso(noon)) == Ok((noon, 0))} {time.parse_iso(time.iso_in(noon, india)) == Ok(noon)}")
+    out.print("{time.parse_iso_at(time.iso_at(noon, -210min)) == Ok((noon, -210min))} {time.parse_iso_at(time.iso(noon)) == Ok((noon, 0min))} {time.parse_iso(time.iso_in(noon, india)) == Ok(noon)}")
     for s in ["2026-07-01T17:30", "2026-07-01T17:30:00Z", "2026-07-01T17:30:00-03:30", "2026-07-01", "2026-07-01T17"] {
         out.print("{s}: {time.parse_iso_in(s, india).map(show)}")
     }

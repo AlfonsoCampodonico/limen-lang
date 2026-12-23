@@ -4,7 +4,7 @@ fn main(root: Root) {
     let r = group g {
         g.go(|| c.recv() ?? 0)
         g.go(|| {
-            clock.sleep(400)
+            clock.sleep(400ms)
             c.send(7)
             0
         })

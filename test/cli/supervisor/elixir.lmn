@@ -44,7 +44,7 @@ fn leaves(n: Node) -> List[Str] {
 
 fn build(n: Node, clock: Clock, log: Shared[Str], cmds: Map[Str, Chan[Str]]) -> supervisor.Child {
     match n {
-        Sup(s, max, name, ks) => supervisor.nested(name, clock, strat(s), ks.map(|k| build(k, clock, log, cmds)), max_restarts: max, within_ms: 60000),
+        Sup(s, max, name, ks) => supervisor.nested(name, clock, strat(s), ks.map(|k| build(k, clock, log, cmds)), max_restarts: max, within_ms: 1min),
         Leaf(name, r, kind) => {
             let cmd = cmds[name]
             supervisor.child_after(name, match r {
@@ -58,7 +58,7 @@ fn build(n: Node, clock: Clock, log: Shared[Str], cmds: Map[Str, Chan[Str]]) -> 
                 select {
                     _s = stop.recv() => {
                         log.update(|l| l + " -{name}")
-                        if kind == "stubborn" { clock.sleep(1000000) }
+                        if kind == "stubborn" { clock.sleep(1000s) }
                         if kind == "bad" { panic("bad stop") }
                         Ok(())
                     },
@@ -68,7 +68,7 @@ fn build(n: Node, clock: Clock, log: Shared[Str], cmds: Map[Str, Chan[Str]]) -> 
                         _ => Ok(()),
                     },
                 }
-            }, grace_ms: 40)
+            }, grace_ms: 40ms)
         },
     }
 }
@@ -80,17 +80,17 @@ fn play(s: Scen, clock: Clock) -> Str {
     let stop: Chan[()] = channel(0)
     let r = group g {
         g.go(|| match s.top {
-            Sup(st, max, _, ks) => supervisor.run(clock, stop, |_| (), strat(st), ks.map(|k| build(k, clock, log, cmds)), max_restarts: max, within_ms: 60000).is_ok(),
+            Sup(st, max, _, ks) => supervisor.run(clock, stop, |_| (), strat(st), ks.map(|k| build(k, clock, log, cmds)), max_restarts: max, within_ms: 1min).is_ok(),
             _ => false,
         })
-        clock.sleep(300)
+        clock.sleep(300ms)
         for (n, a) in s.steps {
             log.update(|l| l + " |")
             select {
                 cmds[n].send(a) => (),
                 _ => (),
             }
-            clock.sleep(300)
+            clock.sleep(300ms)
         }
         stop.close()
     }

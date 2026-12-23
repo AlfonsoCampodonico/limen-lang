@@ -55,7 +55,7 @@ pub struct Client {
     // "" when there is none to send
     token: secret.Secret[Str],
     // the token file's modified time when `token` was read
-    token_ms: Int,
+    token_ms: Int[ms],
 }
 
 // The client of a kubeconfig whose user gets its credentials from an exec
@@ -71,7 +71,7 @@ pub struct ExecClient {
     net: Net,
     // when the plugin's credential expires, in epoch milliseconds; 0 when
     // it gave no expiry
-    expires_ms: Int,
+    expires_ms: Int[ms],
 }
 
 // A kubeconfig user's exec plugin and what it takes to run it again.
@@ -95,7 +95,7 @@ struct TokenFile {
 // What one run of the plugin gave.
 struct Credential {
     token: Str,
-    expires_ms: Int,
+    expires_ms: Int[ms],
     // the client certificate and key (PEM), when it gave them
     cert: Option[(Str, Str)],
 }
@@ -112,13 +112,13 @@ fn read_account(fs: Fs, name: Str) -> Result[Str, IoError] {
 }
 
 // The file's modified time.
-fn modified(f: TokenFile) -> Result[Int, IoError] {
+fn modified(f: TokenFile) -> Result[Int[ms], IoError] {
     Ok((f.fs.info(f.path).map_error(|e| failed(f.what, e))?).modified_ms)
 }
 
 // The token as it is in the file now, and the file's modified time, taken
 // first so that a write in between is seen next time.
-fn read_token(f: TokenFile) -> Result[(Str, Int), IoError] {
+fn read_token(f: TokenFile) -> Result[(Str, Int[ms]), IoError] {
     let ms = modified(f)?
     Ok(((f.fs.read(f.path).map_error(|e| failed(f.what, e))?).trim(), ms))
 }
@@ -152,7 +152,7 @@ pub fn in_cluster(fs: Fs, env: Env, net: Net) -> Result[Client, IoError] {
 // "default".
 pub fn proxy(net: Net, base: Str) -> Client {
     let b = if base.ends_with("/") { base.slice(0, base.len() - 1) } else { base }
-    Client { net, base: b, ns: "default", token_file: None, token: secret.hide(""), token_ms: 0 }
+    Client { net, base: b, ns: "default", token_file: None, token: secret.hide(""), token_ms: 0ms }
 }
 
 // A kubeconfig, as much of it as the client reads.
@@ -230,7 +230,7 @@ struct Credentials {
     token: Str,
     // the tokenFile the token came from, and its modified time then
     token_file: Option[TokenFile],
-    token_ms: Int,
+    token_ms: Int[ms],
     plugin: Option[Plugin],
 }
 
@@ -308,7 +308,7 @@ pub fn from_config(fs: Fs, path: Str, context: Str, net: Net) -> Result[Client, 
 // here, when the client is made.
 pub fn from_config_exec(fs: Fs, path: Str, context: Str, net: Net, exec: Exec, clock: Clock) -> Result[ExecClient, IoError] {
     let (client, plugin) = load_config(fs, path, context, net, Some(Runner { exec, clock }))?
-    let mut k = ExecClient { client, plugin, net: client.net, expires_ms: 0 }
+    let mut k = ExecClient { client, plugin, net: client.net, expires_ms: 0ms }
     match plugin {
         Some(p) => k.refresh(p)?,
         None => (),
@@ -397,7 +397,7 @@ fn credentials(fs: Fs, dir: Str, name: Str, entry: Option[UserEntry], net: Net, 
     let user = match entry {
         Some(u) => u,
         None => {
-            return Ok(Credentials { net, token: "", token_file: None, token_ms: 0, plugin: None })
+            return Ok(Credentials { net, token: "", token_file: None, token_ms: 0ms, plugin: None })
         },
     }
     let me = "user `{name}`"
@@ -418,7 +418,7 @@ fn credentials(fs: Fs, dir: Str, name: Str, entry: Option[UserEntry], net: Net, 
     }
     match given(user.token) {
         Some(t) => {
-            return Ok(Credentials { net: n, token: t, token_file: None, token_ms: 0, plugin: None })
+            return Ok(Credentials { net: n, token: t, token_file: None, token_ms: 0ms, plugin: None })
         },
         None => (),
     }
@@ -433,7 +433,7 @@ fn credentials(fs: Fs, dir: Str, name: Str, entry: Option[UserEntry], net: Net, 
     let x = match user.exec {
         Some(x) => x,
         None => {
-            return Ok(Credentials { net: n, token: "", token_file: None, token_ms: 0, plugin: None })
+            return Ok(Credentials { net: n, token: "", token_file: None, token_ms: 0ms, plugin: None })
         },
     }
     let r = match runner {
@@ -451,7 +451,7 @@ fn credentials(fs: Fs, dir: Str, name: Str, entry: Option[UserEntry], net: Net, 
         return Err(Failed("kube: {me}'s exec plugin asks for `{api}`; Limen reads client.authentication.k8s.io/v1 and v1beta1"))
     }
     let p = Plugin { exec: r.exec, clock: r.clock, command: x.command, args: x.args ?? [], api }
-    Ok(Credentials { net: n, token: "", token_file: None, token_ms: 0, plugin: Some(p) })
+    Ok(Credentials { net: n, token: "", token_file: None, token_ms: 0ms, plugin: Some(p) })
 }
 
 fn known_api(api: Str) -> Bool {
@@ -517,7 +517,7 @@ fn run_plugin(p: Plugin) -> Result[Credential, IoError] {
                 return Err(bad("gave an expirationTimestamp `{t}` that is not RFC 3339: {e}"))
             },
         },
-        None => 0,
+        None => 0ms,
     }
     Ok(Credential { token, expires_ms, cert })
 }
@@ -771,7 +771,7 @@ fn refresh(mut self: ExecClient, p: Plugin) -> Result[(), IoError] {
 // or will within 60 s.
 fn fresh(mut self: ExecClient) -> Result[(), IoError] {
     match self.plugin {
-        Some(p) if self.expires_ms > 0 && p.clock.now_ms() >= self.expires_ms - 60000 => self.refresh(p),
+        Some(p) if self.expires_ms > 0ms && p.clock.now_ms() >= self.expires_ms - 1min => self.refresh(p),
         _ => Ok(()),
     }
 }
@@ -863,7 +863,7 @@ pub fn lines(mut self: ExecClient, path: Str, f: fn(Str) -> Bool) -> Result[(Int
 //   while true {
 //       match k.follow(mut c, |change| { ...; true }) {
 //           Ok(()) => break,                 // f returned false
-//           Err(e) => clock.sleep(2000),     // the next call resumes
+//           Err(e) => clock.sleep(2s),      // the next call resumes
 //       }
 //   }
 
@@ -1169,7 +1169,7 @@ pub fn follow(mut self: ExecClient, mut c: Cursor, f: fn(Change) -> Bool) -> Res
 //
 //   let mut lease = kube.lease(k.namespace(), "site-operator", pod_name)
 //   while !k.lead(mut lease, clock.now_ms())? {
-//       clock.sleep(2000)
+//       clock.sleep(2s)
 //   }
 //
 // Whether the holder's time is up is judged by when this replica last saw
@@ -1185,7 +1185,7 @@ pub struct Lease {
     namespace: Str,
     name: Str,
     identity: Str,
-    duration_ms: Int,
+    duration_ms: Int[ms],
     // the Lease as last read or written: its holder, its resourceVersion,
     // when the holder got it and how often it has changed hands
     holder: Str,
@@ -1195,7 +1195,7 @@ pub struct Lease {
     // the Lease's spec as last seen, and when it was seen to change, by the
     // caller's clock (0 before the first read)
     record: Str,
-    seen_ms: Int,
+    seen_ms: Int[ms],
     // whether the last `lead` made or renewed it for `identity`
     holds: Bool,
 }
@@ -1204,18 +1204,18 @@ pub struct Lease {
 // each replica: in a pod its name, from the downward API). A holder that
 // stops renewing loses the lease `duration_ms` (whole seconds, at least one)
 // after its last renewal was seen.
-pub fn lease(namespace: Str, name: Str, identity: Str, duration_ms: Int = 15000) -> Lease {
+pub fn lease(namespace: Str, name: Str, identity: Str, duration_ms: Int[ms] = 15s) -> Lease {
     Lease {
         namespace,
         name,
         identity,
-        duration_ms: if duration_ms < 1000 { 1000 } else { duration_ms / 1000 * 1000 },
+        duration_ms: if duration_ms < 1s { 1s } else { duration_ms - duration_ms % 1s },
         holder: "",
         version: "",
         acquired: "",
         transitions: 0,
         record: "",
-        seen_ms: 0,
+        seen_ms: 0ms,
         holds: false,
     }
 }
@@ -1258,13 +1258,13 @@ fn lease_manager() -> Str {
 }
 
 // A Lease's times are MicroTime: RFC 3339 with microseconds, in UTC.
-fn micro_time(ms: Int) -> Str {
+fn micro_time(ms: Int[ms]) -> Str {
     time.format(ms, "%Y-%m-%dT%H:%M:%S.%L000Z")
 }
 
 // The Lease object to write: held by `holder` for `seconds`, renewed at
 // `now_ms`, and `version` the resourceVersion read ("" to create it).
-fn lease_body(self: Lease, holder: Str, seconds: Int, acquired: Str, transitions: Int, now_ms: Int) -> json.Value {
+fn lease_body(self: Lease, holder: Str, seconds: Int[s], acquired: Str, transitions: Int, now_ms: Int[ms]) -> json.Value {
     let mut meta = [json.field("name", json.Str(self.name)), json.field("namespace", json.Str(self.namespace))]
     if self.version != "" {
         meta.push(json.field("resourceVersion", json.Str(self.version)))
@@ -1275,7 +1275,7 @@ fn lease_body(self: Lease, holder: Str, seconds: Int, acquired: Str, transitions
         json.field("metadata", json.Obj(meta)),
         json.field("spec", json.Obj([
             json.field("holderIdentity", json.Str(holder)),
-            json.field("leaseDurationSeconds", json.Int(seconds)),
+            json.field("leaseDurationSeconds", json.Int(seconds.value())),
             json.field("acquireTime", json.Str(acquired)),
             json.field("renewTime", json.Str(micro_time(now_ms))),
             json.field("leaseTransitions", json.Int(transitions)),
@@ -1298,10 +1298,10 @@ fn lease_failed(self: Lease, method: Str, code: Int, v: json.Value) -> IoError {
 }
 
 // Keep what a read or a write of the Lease gave: `v` is the object.
-fn saw(mut self: Lease, v: json.Value, now_ms: Int) {
+fn saw(mut self: Lease, v: json.Value, now_ms: Int[ms]) {
     let spec = v.get("spec") ?? json.Obj([])
     let record = json.stringify(spec)
-    if record != self.record || self.seen_ms == 0 {
+    if record != self.record || self.seen_ms == 0ms {
         self.record = record
         self.seen_ms = now_ms
     }
@@ -1314,8 +1314,8 @@ fn saw(mut self: Lease, v: json.Value, now_ms: Int) {
 // After reading the Lease (`code`, `v`): the write to make, `POST` to make
 // it or `PUT` to take or renew it, or None when another replica holds it
 // and its time is not up.
-fn next_write(mut self: Lease, code: Int, v: json.Value, now_ms: Int) -> Result[Option[(Str, json.Value)], IoError] {
-    let seconds = self.duration_ms / 1000
+fn next_write(mut self: Lease, code: Int, v: json.Value, now_ms: Int[ms]) -> Result[Option[(Str, json.Value)], IoError] {
+    let seconds = self.duration_ms.to(s)
     if code == 404 {
         self.version = ""
         let now = micro_time(now_ms)
@@ -1328,7 +1328,7 @@ fn next_write(mut self: Lease, code: Int, v: json.Value, now_ms: Int) -> Result[
     let spec = v.get("spec") ?? json.Obj([])
     let held_ms = match spec_int(spec, "leaseDurationSeconds") {
         0 => self.duration_ms,
-        s => s * 1000,
+        n => n.with_unit(s).to(ms),
     }
     if self.holder == self.identity {
         let acquired = if self.acquired == "" { micro_time(now_ms) } else { self.acquired }
@@ -1342,7 +1342,7 @@ fn next_write(mut self: Lease, code: Int, v: json.Value, now_ms: Int) -> Result[
 
 // After the write: true when it made or renewed the lease; false on a 409,
 // when another replica wrote it first.
-fn wrote(mut self: Lease, method: Str, code: Int, v: json.Value, now_ms: Int) -> Result[Bool, IoError] {
+fn wrote(mut self: Lease, method: Str, code: Int, v: json.Value, now_ms: Int[ms]) -> Result[Bool, IoError] {
     if code == 409 {
         self.holds = false
         return Ok(false)
@@ -1357,15 +1357,15 @@ fn wrote(mut self: Lease, method: Str, code: Int, v: json.Value, now_ms: Int) ->
 
 // The write that gives the lease up: no holder, for one second, so the
 // next replica takes it at once. None when this replica does not hold it.
-fn release_body(self: Lease, now_ms: Int) -> Option[json.Value] {
+fn release_body(self: Lease, now_ms: Int[ms]) -> Option[json.Value] {
     if !self.holds || self.holder != self.identity {
         return None
     }
-    Some(self.lease_body("", 1, micro_time(now_ms), self.transitions, now_ms))
+    Some(self.lease_body("", 1s, micro_time(now_ms), self.transitions, now_ms))
 }
 
 // After giving it up: a 409 or 404 means another replica has it already.
-fn released(mut self: Lease, code: Int, v: json.Value, now_ms: Int) -> Result[(), IoError] {
+fn released(mut self: Lease, code: Int, v: json.Value, now_ms: Int[ms]) -> Result[(), IoError] {
     self.holds = false
     if code == 409 || code == 404 {
         return Ok(())
@@ -1385,7 +1385,7 @@ fn released(mut self: Lease, code: Int, v: json.Value, now_ms: Int) -> Result[()
 // an `Err` naming the lease. A replica that gets `Err` or false while it was
 // leading has lost the lease, or may have: it stops what only the leader
 // does, or exits.
-pub fn lead(mut self: Client, mut lease: Lease, now_ms: Int) -> Result[Bool, IoError] {
+pub fn lead(mut self: Client, mut lease: Lease, now_ms: Int[ms]) -> Result[Bool, IoError] {
     let (code, v) = self.get(lease.lease_path())?
     match lease.next_write(code, v, now_ms)? {
         None => {
@@ -1407,7 +1407,7 @@ pub fn lead(mut self: Client, mut lease: Lease, now_ms: Int) -> Result[Bool, IoE
 // no holder, so another replica takes it at its next `lead` instead of
 // after `duration_ms`. Call it when stopping, once the leader's work has
 // stopped.
-pub fn step_down(mut self: Client, mut lease: Lease, now_ms: Int) -> Result[(), IoError] {
+pub fn step_down(mut self: Client, mut lease: Lease, now_ms: Int[ms]) -> Result[(), IoError] {
     match lease.release_body(now_ms) {
         None => {
             lease.holds = false
@@ -1421,7 +1421,7 @@ pub fn step_down(mut self: Client, mut lease: Lease, now_ms: Int) -> Result[(), 
 }
 
 // As for `Client`.
-pub fn lead(mut self: ExecClient, mut lease: Lease, now_ms: Int) -> Result[Bool, IoError] {
+pub fn lead(mut self: ExecClient, mut lease: Lease, now_ms: Int[ms]) -> Result[Bool, IoError] {
     let (code, v) = self.get(lease.lease_path())?
     match lease.next_write(code, v, now_ms)? {
         None => {
@@ -1439,7 +1439,7 @@ pub fn lead(mut self: ExecClient, mut lease: Lease, now_ms: Int) -> Result[Bool,
     }
 }
 
-pub fn step_down(mut self: ExecClient, mut lease: Lease, now_ms: Int) -> Result[(), IoError] {
+pub fn step_down(mut self: ExecClient, mut lease: Lease, now_ms: Int[ms]) -> Result[(), IoError] {
     match lease.release_body(now_ms) {
         None => {
             lease.holds = false
@@ -1460,8 +1460,8 @@ pub enum Outcome {
     Synced,
     // it failed: again after a backoff that doubles with each retry
     Retry,
-    // again after these milliseconds (waiting on something), backoff reset
-    RequeueAfter(Int),
+    // again after this long (waiting on something), backoff reset
+    RequeueAfter(Int[ms]),
 }
 
 // How many workers `work` runs at once: at least one.
@@ -1487,7 +1487,7 @@ pub type Workers = Int where 1..
 //       g.go(|| watch(keys))      // keys.send("default/hello") per change
 //       g.go(|| kube.work(clock, keys, stop, 2, |key, retries| sync(key)))
 //   }
-pub fn work(clock: Clock, keys: Chan[Str], stop: Chan[()], workers: Workers, f: fn(Str, Int) -> Outcome, base_ms: Int = 1000, max_ms: Int = 300000) {
+pub fn work(clock: Clock, keys: Chan[Str], stop: Chan[()], workers: Workers, f: fn(Str, Int) -> Outcome, base_ms: Int[ms] = 1s, max_ms: Int[ms] = 5min) {
     let jobs: Chan[(Str, Int)] = channel(0)
     let results: Chan[(Str, Outcome)] = channel(workers)
     // interleaved: what `f` prints goes out as it happens, since the
@@ -1513,9 +1513,9 @@ pub fn work(clock: Clock, keys: Chan[Str], stop: Chan[()], workers: Workers, f: 
             } else {
                 let give = !stopping && !ks.ready.is_empty()
                 let head = if give { ks.ready[0] } else { "" }
-                let mut wait = 3600000
+                let mut wait: Int[ms] = 1h
                 for (at, _) in ks.later {
-                    wait = wait.min((at - clock.now_ms()).max(0))
+                    wait = wait.min((at - clock.now_ms()).max(0ms))
                 }
                 select {
                     r = results.recv() => match r {
@@ -1538,7 +1538,7 @@ pub fn work(clock: Clock, keys: Chan[Str], stop: Chan[()], workers: Workers, f: 
 }
 
 // The delay before retry number `n` (0 for the first).
-fn backoff_ms(base_ms: Int, max_ms: Int, n: Int) -> Int {
+fn backoff_ms(base_ms: Int[ms], max_ms: Int[ms], n: Int) -> Int[ms] {
     let mut ms = base_ms
     let mut i = 0
     while i < n && ms < max_ms {
@@ -1556,7 +1556,7 @@ struct Keys {
     // under way, and whether it arrived again meanwhile
     held: Map[Str, Bool],
     // to send again later: when, and which
-    later: List[(Int, Str)],
+    later: List[(Int[ms], Str)],
     retries: Map[Str, Int],
 }
 
@@ -1570,8 +1570,8 @@ fn put(mut ks: Keys, key: Str) {
 }
 
 // Move what is due from `later` to `ready`.
-fn due(mut ks: Keys, now: Int) {
-    let mut keep: List[(Int, Str)] = []
+fn due(mut ks: Keys, now: Int[ms]) {
+    let mut keep: List[(Int[ms], Str)] = []
     let mut now_due: List[Str] = []
     for (at, key) in ks.later {
         if at <= now {
@@ -1595,7 +1595,7 @@ fn take(mut ks: Keys, key: Str) {
 
 // A worker is through with `key`. A key has one time to go again at most:
 // in sync it has none, and arriving again meanwhile it goes at once.
-fn finish(mut ks: Keys, key: Str, o: Outcome, now: Int, base_ms: Int, max_ms: Int) {
+fn finish(mut ks: Keys, key: Str, o: Outcome, now: Int[ms], base_ms: Int[ms], max_ms: Int[ms]) {
     let again = ks.held.get(key) ?? false
     ks.held.remove(key)
     ks.later = ks.later.filter(|l| l.1 != key)

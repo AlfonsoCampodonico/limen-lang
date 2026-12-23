@@ -54,7 +54,7 @@ fn requests(c: http3.Client, say: fn(Str)) {
         }
     }
     say("many: {rs.filter(|r| r).len()}")
-    say("too late: {whole(c.request_within(0, "GET", "/big", [], bytes([])))}")
+    say("too late: {whole(c.request_within(0ms, "GET", "/big", [], bytes([])))}")
     say("after: {c.get("/big").map(|r| r.body.len())}")
 }
 
@@ -118,7 +118,7 @@ fn calls(c: http3.Client, clock: Clock, say: fn(Str)) -> Result[(), IoError] {
     x.end()
     // tasks stopped at any moment leave the connection usable
     for i in 0..<300 {
-        let _ = group g until clock.after(i % 4) {
+        let _ = group g until clock.after((i % 4).with_unit(ms)) {
             g.go(|| outcome(c.get("/forever")))
             g.go(|| outcome(c.request("POST", "/up", [], bytes_of(1, 900))))
         }
@@ -158,7 +158,7 @@ fn main(root: Root) -> Result[(), IoError] {
     let l2 = http3.listen(root.listen, clock, root.rand, "127.0.0.1:0", cert, key)?
     let stop2: Chan[()] = channel(0)
     let _ = group g {
-        g.go(|| say("served {{ http3.server() with stop_ms: 300, max_body: 1000 }.serve_calls_until(l2, stop2, call)}"))
+        g.go(|| say("served {{ http3.server() with stop_ms: 300ms, max_body: 1000B }.serve_calls_until(l2, stop2, call)}"))
         g.go(|| {
             match http3.connect(root.net, clock, root.rand, "127.0.0.1:{l2.port()}") {
                 Err(e) => {

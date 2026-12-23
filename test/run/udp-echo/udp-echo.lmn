@@ -40,7 +40,7 @@ fn talk(root: Root, host: Str) -> Result[Str, IoError] {
                 out.push(ask(c, n) ?? "failed")
             }
             let big = c.send(bytes_of(0, 70000)).is_err()
-            let late = msg(c.recv_within(root.clock, 30))
+            let late = msg(c.recv_within(root.clock, 30ms))
             let still = ask(c, 5) ?? "failed"
             c.close()
             l.close()

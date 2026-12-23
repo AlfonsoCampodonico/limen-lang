@@ -1,6 +1,6 @@
 test "times out" (clock: virtual Clock) {
-    clock.sleep(3600000)
-    assert(clock.now_ms() == 1767229200000)
+    clock.sleep(1h)
+    assert(clock.now_ms() == 490897h)
 }
 
 test "with a dir" (fs: Fs, clock: virtual Clock) for n in [1, 2] {

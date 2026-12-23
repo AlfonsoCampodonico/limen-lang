@@ -4,21 +4,21 @@ fn main(root: Root) {
     // the earliest timeout wins, wherever it is written
     let a = select {
         v = quiet.recv() => "value",
-        clock.after(5000) => "late",
-        clock.after(20) => "early",
+        clock.after(5s) => "late",
+        clock.after(20ms) => "early",
     }
     // on a tie the first written wins
     let b = select {
         v = quiet.recv() => "value",
-        clock.after(10) => "first",
-        clock.after(10) => "second",
+        clock.after(10ms) => "first",
+        clock.after(10ms) => "second",
     }
     // a guard turns one off
     let on = false
     let c = select {
         v = quiet.recv() => "value",
-        clock.after(1) if on => "off",
-        clock.after(15) => "on",
+        clock.after(1ms) if on => "off",
+        clock.after(15ms) => "on",
     }
     root.stdout.print("{a} {b} {c}")
 }

@@ -69,11 +69,11 @@ fn main(root: Root) {
     // the task says when its defer is in place, so the deadline cannot
     // pass before it starts
     let started: Chan[Int] = channel(1)
-    let r = group g until clock.after(50) {
+    let r = group g until clock.after(50ms) {
         g.go(|| {
             defer out.print("cancelled task cleaned up")
             started.send(1)
-            clock.sleep(5000)
+            clock.sleep(5s)
             1
         })
         started.recv()

@@ -6,11 +6,11 @@ test "saves" (fs: Fs) {
     assert(save(fs, 3).is_ok())
 }
 
-test "clock and dir" (fs: Fs, clock: Clock,) {
-    assert(clock.now_ms() > 0)
+test "clock and dir" (fs: Fs, clock: Clock) {
+    assert(clock.now_ms() > 0ms)
 }
 
-test "empty list" () {
+test "empty list" {
     assert(true)
 }
 

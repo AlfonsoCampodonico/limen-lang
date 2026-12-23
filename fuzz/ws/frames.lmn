@@ -145,12 +145,12 @@ fn frames_of(b: Bytes) -> Option[List[Got]] {
 
 // Send `wire` after the handshake and read what comes back, up to `ms`
 // milliseconds of silence.
-fn exchange(net: Net, clock: Clock, addr: Str, wire: Bytes, ms: Int) -> Result[Bytes, Str] {
+fn exchange(net: Net, clock: Clock, addr: Str, wire: Bytes, ms: Int[ms]) -> Result[Bytes, Str] {
     let c = net.connect(addr).map_error(|e| "connect: {e}")?
-    let _ = c.write_within(clock, 2000, handshake())
+    let _ = c.write_within(clock, 2s, handshake())
     let mut got = ""
     while !got.contains("\r\n\r\n") {
-        match c.read_within(clock, 2000) {
+        match c.read_within(clock, 2s) {
             Ok("") => {
                 c.close()
                 return Err("closed during the handshake: {got}")
@@ -169,7 +169,7 @@ fn exchange(net: Net, clock: Clock, addr: Str, wire: Bytes, ms: Int) -> Result[B
         return Err("handshake answered {got}")
     }
     let mut back = got.slice((got.index_of("\r\n\r\n") ?? 0) + 4, got.len())
-    let _ = c.write_within(clock, 5000, wire.to_str())
+    let _ = c.write_within(clock, 5s, wire.to_str())
     while true {
         match c.read_within(clock, ms) {
             Ok("") => {
@@ -194,7 +194,7 @@ fn client(net: Net, clock: Clock, rand: Rand, addr: Str, n: Int) -> List[Str] {
         let damaged = rand.int(0, 2) == 0
         let input = if damaged { damage(rand, wire) } else { wire }
         let started = clock.now_ms()
-        match exchange(net, clock, addr, input, if damaged { 300 } else { 5000 }) {
+        match exchange(net, clock, addr, input, if damaged { 300ms } else { 5s }) {
             Err(e) => problems.push("FAILED {damaged}: {e}"),
             Ok(back) => match frames_of(back) {
                 None => problems.push("BAD FRAMES from the server: {back.slice(0, 100)}"),
@@ -213,7 +213,7 @@ fn client(net: Net, clock: Clock, rand: Rand, addr: Str, n: Int) -> List[Str] {
             },
         }
         let took = clock.now_ms() - started
-        if took > 30000 {
+        if took > 30s {
             problems.push("SLOW: {took} ms for {input.len()} bytes")
         }
     }
@@ -231,7 +231,7 @@ fn fragments(net: Net, clock: Clock, rand: Rand, addr: Str, n: Int) -> List[Str]
     }
     wire = wire + more.join("").to_bytes() + frame(rand, true, 0, bytes([3])) + frame(rand, true, 8, bytes([3, 232]))
     let started = clock.now_ms()
-    let r = exchange(net, clock, addr, wire, 20000)
+    let r = exchange(net, clock, addr, wire, 20s)
     let took = clock.now_ms() - started
     match r {
         Ok(back) => match frames_of(back) {
@@ -248,7 +248,7 @@ fn fragments(net: Net, clock: Clock, rand: Rand, addr: Str, n: Int) -> List[Str]
             return ["FRAGMENTS: {e}"]
         },
     }
-    if took > 20000 { ["SLOW: {n} one-byte fragments took {took} ms"] } else { [] }
+    if took > 20s { ["SLOW: {n} one-byte fragments took {took} ms"] } else { [] }
 }
 
 fn main(root: Root) -> Result[(), IoError] {

@@ -11,6 +11,7 @@
 // construct eval refuses before running (eval.refusal): `handled` lists
 // both, so selfhost/check.sh finds a Prim that cgen has and eval lacks.
 use builtins
+use clocks
 use eval_value
 use types
 
@@ -347,10 +348,10 @@ fn cap_call(name: Str, rt: types.Ty, args: List[eval_value.Value], io: eval_valu
             }
             Ok(VUnit)
         },
-        "cap_now_ms" => Ok(VInt(io.clock.now_ms())),
-        "cap_now_ns" => Ok(VInt(io.clock.now_ns())),
+        "cap_now_ms" => Ok(VInt(clocks.now_ms(io.clock))),
+        "cap_now_ns" => Ok(VInt(clocks.now_ns(io.clock))),
         "cap_sleep" => {
-            io.clock.sleep(eval_value.int_of(a(1)))
+            clocks.sleep(io.clock, eval_value.int_of(a(1)))
             Ok(VUnit)
         },
         "cap_int" => {

@@ -174,10 +174,10 @@ pub fn call[Req, Resp](self: Client, path: Str, req: Req, metadata: List[http.He
     panic("grpc.call: the compiler writes this for each pair of types it is used with")
 }
 
-// `call`, giving up after `ms` milliseconds on `clock`: the server is told
+// `call`, giving up after `ms` on `clock`: the server is told
 // the deadline (`grpc-timeout`), and a call still waiting when it passes
 // is DEADLINE_EXCEEDED, its stream reset. The connection stays usable.
-pub fn call_within[Req, Resp](self: Client, clock: Clock, ms: Int, path: Str, req: Req, metadata: List[http.Header] = []) -> Result[Resp, Status] {
+pub fn call_within[Req, Resp](self: Client, clock: Clock, ms: Int[ms], path: Str, req: Req, metadata: List[http.Header] = []) -> Result[Resp, Status] {
     panic("grpc.call_within: the compiler writes this for each pair of types it is used with")
 }
 
@@ -191,8 +191,8 @@ pub fn call_bytes(self: Client, path: Str, req: Bytes, metadata: List[http.Heade
 }
 
 // `call_within` with the messages as bytes.
-pub fn call_bytes_within(self: Client, clock: Clock, ms: Int, path: Str, req: Bytes, metadata: List[http.Header] = []) -> Result[Bytes, Status] {
-    if ms <= 0 {
+pub fn call_bytes_within(self: Client, clock: Clock, ms: Int[ms], path: Str, req: Bytes, metadata: List[http.Header] = []) -> Result[Bytes, Status] {
+    if ms <= 0ms {
         return Err(status(DeadlineExceeded, "the deadline of {ms} ms passed before the call"))
     }
     let headers = request_headers(metadata, timeout(ms))?
@@ -238,11 +238,11 @@ pub fn open(self: Client, path: Str, metadata: List[http.Header] = []) -> Result
     }
 }
 
-// `open`, the whole call ending `ms` milliseconds from now on `clock`: the
+// `open`, the whole call ending `ms` from now on `clock`: the
 // server is told the deadline, and a send or a receive still waiting when
 // it passes is DEADLINE_EXCEEDED.
-pub fn open_within(self: Client, clock: Clock, ms: Int, path: Str, metadata: List[http.Header] = []) -> Result[Stream, Status] {
-    if ms <= 0 {
+pub fn open_within(self: Client, clock: Clock, ms: Int[ms], path: Str, metadata: List[http.Header] = []) -> Result[Stream, Status] {
+    if ms <= 0ms {
         return Err(status(DeadlineExceeded, "the deadline of {ms} ms passed before the call"))
     }
     let headers = request_headers(metadata, timeout(ms))?
@@ -433,9 +433,9 @@ pub fn header(self: ServerCall, name: Str) -> Option[Str] {
     http.find_header(self.metadata, name)
 }
 
-// The deadline the client set (`grpc-timeout`), in milliseconds from when
+// The deadline the client set (`grpc-timeout`), from when
 // the call came, or None.
-pub fn deadline_ms(self: ServerCall) -> Option[Int] {
+pub fn deadline_ms(self: ServerCall) -> Option[Int[ms]] {
     match self.header("grpc-timeout") {
         None => None,
         Some(t) => {
@@ -451,17 +451,17 @@ pub fn deadline_ms(self: ServerCall) -> Option[Int] {
             }
             let unit = v.slice(v.len() - 1, v.len())
             if unit == "H" {
-                Some(n * 3600000)
+                Some(n.with_unit(h).to(ms))
             } else if unit == "M" {
-                Some(n * 60000)
+                Some(n.with_unit(min).to(ms))
             } else if unit == "S" {
-                Some(n * 1000)
+                Some(n.with_unit(s).to(ms))
             } else if unit == "m" {
-                Some(n)
+                Some(n.with_unit(ms))
             } else if unit == "u" {
-                Some((n + 999) / 1000)
+                Some(((n + 999) / 1000).with_unit(ms))
             } else if unit == "n" {
-                Some((n + 999999) / 1000000)
+                Some(((n + 999999) / 1000000).with_unit(ms))
             } else {
                 None
             }
@@ -656,7 +656,8 @@ fn request_headers(metadata: List[http.Header], deadline: Str) -> Result[List[ht
 }
 
 // A deadline as `grpc-timeout` writes it: at most eight digits and a unit.
-pub fn timeout(ms: Int) -> Str {
+pub fn timeout(ms: Int[ms]) -> Str {
+    let ms = ms.value()
     if ms <= 99999999 {
         return "{ms}m"
     }

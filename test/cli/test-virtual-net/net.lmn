@@ -27,14 +27,14 @@ test "a slow server times out at once" (net: virtual Net, listen: virtual Listen
     let start = clock.now_ms()
     let _ = group g {
         g.go(|| http.serve(l, 1, |_: http.Request| {
-            clock.sleep(60000)
+            clock.sleep(1min)
             http.text(200, "late")
         }))
-        let r = time.within(clock, 5000, || http.get(net, "http://api.internal/"))
+        let r = time.within(clock, 5s, || http.get(net, "http://api.internal/"))
         assert(r.is_err())
-        assert_eq(clock.now_ms() - start, 5000)
+        assert_eq(clock.now_ms() - start, 5s)
     }
-    assert_eq(clock.now_ms() - start, 60000)
+    assert_eq(clock.now_ms() - start, 1min)
 }
 
 test "names and ports" (net: virtual Net, listen: virtual Listen) {
@@ -109,7 +109,7 @@ test "more than a connection holds" (net: virtual Net, listen: virtual Listen) {
 test "deadlines and a closed peer" (net: virtual Net, listen: virtual Listen, clock: virtual Clock) {
     let l = listen.on("a:1") ?? panic("listen")
     let c = net.connect("a:1") ?? panic("connect")
-    assert_eq(c.read_within(clock, 5000), Err(Failed("timed out after 5000 ms")))
+    assert_eq(c.read_within(clock, 5s), Err(Failed("timed out after 5000 ms")))
     let s = l.accept() ?? panic("accept")
     assert(s.write("bye").is_ok())
     s.close()

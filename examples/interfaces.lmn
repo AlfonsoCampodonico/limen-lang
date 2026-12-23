@@ -6,7 +6,7 @@ interface Shape {
 }
 
 interface Ticker {
-    fn now_ms(self) -> Int
+    fn now_ms(self) -> Int[ms]
 }
 
 struct Circle {
@@ -59,15 +59,15 @@ fn describe_all[T: Shape](xs: List[T]) -> Str {
 }
 
 struct FakeClock {
-    t: Int,
+    t: Int[ms],
 }
 
-fn now_ms(self: FakeClock) -> Int {
+fn now_ms(self: FakeClock) -> Int[ms] {
     self.t
 }
 
 // works with the real Clock capability or a fake one
-fn elapsed[C: Ticker](c: C, since: Int) -> Int {
+fn elapsed[C: Ticker](c: C, since: Int[ms]) -> Int[ms] {
     c.now_ms() - since
 }
 
@@ -76,5 +76,5 @@ fn main(root: Root) {
     out.print("{total([Circle { r: 1.0 }, Circle { r: 2.0 }])} {total([Square { s: 3.0 }])}")
     out.print(describe(Square { s: 2.0 }))
     out.print(describe_all([Box { item: 1 }, Box { item: 2 }]))
-    out.print("{elapsed(FakeClock { t: 1500 }, 1000)} {elapsed(root.clock, 0) > 0}")
+    out.print("{elapsed(FakeClock { t: 1500ms }, 1s)} {elapsed(root.clock, 0ms) > 0ms}")
 }

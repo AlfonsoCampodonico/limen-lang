@@ -55,14 +55,14 @@ fn setp(mut x: Int, v: Int) {
 
 fn slow(clock: Clock, mut xs: List[Int]) {
     xs.push(1)
-    clock.sleep(1000)
+    clock.sleep(1s)
     xs.push(2)
 }
 
 fn main(root: Root) {
     let out = root.stdout
     let clock = root.clock
-    let r = group g until clock.after(200) {
+    let r = group g until clock.after(200ms) {
         g.go(|| {
             let mut b = Buf { items: [] }
             defer out.print("{b.items}")

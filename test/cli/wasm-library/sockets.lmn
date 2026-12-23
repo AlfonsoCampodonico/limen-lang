@@ -13,7 +13,7 @@ fn said(m: websocket.Message) -> Str {
 // sends each of `texts`, then `n` bytes, and closes with `code`: what came back
 @export
 fn talk(net: Net, rand: Rand, clock: Clock, url: Str, texts: List[Str], n: Int, code: Int) -> Result[List[Str], Str] {
-    match time.within(clock, 5000, || talked(net, rand, url, texts, n, code)) {
+    match time.within(clock, 5s, || talked(net, rand, url, texts, n, code)) {
         Ok(xs) => Ok(xs),
         Err(e) => Err(e.message()),
     }

@@ -1,6 +1,6 @@
 fn main(root: Root) {
     let stdin = root.stdin
-    let r = group g until root.clock.after(100) {
+    let r = group g until root.clock.after(100ms) {
         g.go(|| stdin.read_line() ?? "end")
     }
     root.stdout.print("{r} {stdin.read_line()}")

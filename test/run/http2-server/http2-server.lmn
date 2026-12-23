@@ -103,7 +103,7 @@ fn sorted_frames(line: Str) -> Str {
 
 // What the server answers to these bytes, after the preface, to its end or
 // 300 ms of quiet.
-fn raw(net: Net, clock: Clock, addr: Str, name: Str, data: Bytes, wait: Int = 300) -> Str {
+fn raw(net: Net, clock: Clock, addr: Str, name: Str, data: Bytes, wait: Int[ms] = 300ms) -> Str {
     let c = match net.connect(addr) {
         Ok(c) => c,
         Err(e) => { return "{name}: {e}" },
@@ -200,7 +200,7 @@ fn main(root: Root) -> Result[(), IoError] {
             Ok("")
         })
         g.go(|| {
-            let s = { http2.server(clock) with idle_ms: 150, wait_ms: 100, max_streams: 1, max_body: 10 }
+            let s = { http2.server(clock) with idle_ms: 150ms, wait_ms: 100ms, max_streams: 1, max_body: 10B }
             let _ = s.serve_forever(small, handle)
             Ok("")
         })
@@ -266,7 +266,7 @@ fn main(root: Root) -> Result[(), IoError] {
             for (name, data) in cases {
                 // a thousand streams can keep a slow machine busy past the
                 // usual wait between frames
-                let line = raw(net, clock, a, name, data, if name == "rapid" { 5000 } else { 300 })
+                let line = raw(net, clock, a, name, data, if name == "rapid" { 5s } else { 300ms })
                 // the reader's frames (the SETTINGS ack, a window update)
                 // and a response from the handler's task come in either order
                 let shown = if ["plain", "split", "padding"].contains(name) { sorted_frames(line) } else { line }
