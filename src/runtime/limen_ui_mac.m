@@ -1170,6 +1170,15 @@ static NSScrollView *scrolled(NSView *x, BOOL frame) {
 static NSDictionary *ui_writing(NSTextView *t) {
   return @{ NSFontAttributeName: t.font, NSForegroundColorAttributeName: NSColor.textColor, NSParagraphStyleAttributeName: t.defaultParagraphStyle };
 }
+// End what one undo takes back here. AppKit does so when it has handled an
+// event, and a change by the program comes with none: what was typed around it
+// would be undone with it.
+static void ui_undo_step(NSTextView *t) {
+  NSUndoManager *m = t.undoManager;
+  if (m.undoing || m.redoing) return;
+  [t breakUndoCoalescing];
+  while (m.groupingLevel > 0) [m endUndoGrouping];
+}
 // The text of an editor, of which only what differs changes, so that the rest
 // stays where it is and the change can be undone, and what is selected: f as
 // for K.
@@ -1186,10 +1195,12 @@ static void ui_write(LimenUi *u, NSArray<NSString *> *f, BOOL late) {
   } else if (changed) {
     NSRange with, gone = ui_differs(t.string, new, &with);
     NSString *part = [new substringWithRange:with];
+    ui_undo_step(t);
     if ([t shouldChangeTextInRange:gone replacementString:part]) {
       [t.textStorage replaceCharactersInRange:gone withAttributedString:[[NSAttributedString alloc] initWithString:part attributes:ui_writing(t)]];
       [t didChangeText];
     }
+    ui_undo_step(t);
   }
   t.typingAttributes = ui_writing(t);
   NSUInteger a = ui_units(new, f[4].integerValue), b = ui_units(new, f[5].integerValue);
