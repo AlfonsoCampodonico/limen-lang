@@ -8,7 +8,7 @@ on:
   workflow_call:
     inputs:
       os:
-        description: the runner to use (ubuntu-24.04, ubuntu-24.04-arm, macos-15)
+        description: the runner to use (ubuntu-26.04, ubuntu-26.04-arm, macos-15)
         required: true
         type: string
 
@@ -48,6 +48,13 @@ jobs:
         with:
           name: limen-${{ runner.os }}-${{ runner.arch }}
           path: _build/limen
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v4
+        if: inputs.os == 'ubuntu-26.04'
+        with:
+          name: limen-c
+          path: _build/limen.c
           retention-days: 7
 
   # The program tests (test/run, exported from the old suite, and test/cli,
@@ -182,17 +189,17 @@ jobs:
         timeout-minutes: 15
         run: sh grammar/check-suite.sh
 
-  # HTTP/3 asks OpenSSL for its handshake in one way since 3.5, which Debian
-  # 13 has, and in another before, as on Ubuntu 24.04: the tests that use
-  # OpenSSL, on that one, and the http3 module against aioquic (from PyPI).
-  # Privileged to set what the sanitizers need
-  # (see .github/actions/setup).
+  # HTTP/3 asks OpenSSL for its handshake in one way since 3.5, which Ubuntu
+  # 26.04 has, and in another before, as on Debian 12 (3.0): the tests that
+  # use OpenSSL, on that one, and the http3 module against aioquic (from
+  # PyPI). Privileged to set what the sanitizers need (see
+  # .github/actions/setup).
   http3:
-    if: inputs.os == 'ubuntu-24.04'
+    if: inputs.os == 'ubuntu-26.04'
     needs: build
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     container:
-      image: debian:13
+      image: debian:12
       options: --privileged
     timeout-minutes: 30
     steps:
@@ -200,7 +207,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: limen-Linux-X64
+          name: limen-c
           path: _build
 
       - name: Packages
@@ -208,9 +215,12 @@ jobs:
           apt-get update
           apt-get install -y gcc libc6-dev libssl-dev libsqlite3-dev openssl pkg-config procps python3-venv
           sysctl -w vm.mmap_rnd_bits=28
-          chmod +x _build/limen
           python3 -m venv /tmp/aioquic
           /tmp/aioquic/bin/pip install -q aioquic==1.10.0
+
+      # the build job's limen needs a newer glibc than Debian 12's
+      - name: limen, from its C
+        run: OPT=-O0 sh dev/compiler-c.sh bin _build/limen.c _build/limen
 
       - name: Programs that use OpenSSL
         run: python3 test/run.py --limen _build/limen --asan --tsan quic http3 qpack tls crypto http2 udp
