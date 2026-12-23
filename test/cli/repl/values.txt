@@ -1,0 +1,50 @@
+1 + 2
+let x = 5
+let mut xs = [1, 2, 3]
+xs.push(x)
+xs
+it.len()
+fn double(n: Int) -> Int {
+    n * 2
+}
+xs.map(double)
+let f = |n: Int| n + x
+let x = "shadowed"
+f(10)
+fn double(n: Int) -> Int { n * 3 }
+double(5)
+let (a, b) = (1, "é→")
+b
+use near
+near.thrice(a)
+use json
+json.parse("[1, 2]")?
+interface Shape { fn area(self) -> Int }
+struct Sq { n: Int }
+fn area(self: Sq) -> Int { self.n * self.n }
+let sq = Sq { n: 4 }
+let s: dyn Shape = sq
+struct Sq { n: Int, m: Int }
+sq
+s.area()
+fn area(self: Sq) -> Int { self.n * self.m }
+s.area()
+Sq { n: 2, m: 3 }.area()
+let mut calls = map()
+let mut calls: Map[Str, fn(Int) -> Int] = map()
+calls["add"] = |n| n + a
+calls["add"](1)
+[1, 2].map(|n| {
+    n * 2
+})
+if a == 1 {
+    root.stdout.print("one")
+}
+for i in 0..<2 { root.stdout.print("{i}") }
+root.stdin.read_line()
+this line is the program's
+root.args()
+:type xs.map(|v| v.to_str())
+:vars
+:reset
+xs

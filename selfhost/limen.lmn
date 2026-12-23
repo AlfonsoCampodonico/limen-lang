@@ -1,7 +1,7 @@
 // The compiler, written in Limen: `run`, `test`, `check`, `caps`, `build`,
 // `fmt`, `doc`, `new`, `spec`, `explain`, `mcp` and the package index
 // commands as the OCaml compiler's bin/main.ml has them, with the same
-// output and exit codes, and `eval` and `lint`, which only it has. `run` becomes the program it built
+// output and exit codes, and `eval`, `repl` and `lint`, which only it has. `run` becomes the program it built
 // (Exec.replace); `test` runs the test binary once per test. `build --tests` builds the test binary `limen test`
 // runs instead (`PROGRAM N` runs test N), which with `--emit-c` gives its
 // C, as selfhost/cdump does for the OCaml compiler. `build --coverage`
@@ -36,6 +36,7 @@ use elf
 use disk
 use doc
 use eval
+use eval_host
 use eval_value
 use explain
 use exports
@@ -52,6 +53,7 @@ use irmap
 use lint
 use loader
 use lexer
+use lineedit
 use lower
 use lsp
 use macho
@@ -72,6 +74,7 @@ use pure
 use quick
 use registry
 use release
+use repl
 use rename
 use scaffold
 use schemagen
@@ -247,6 +250,7 @@ fn main(root: Root) -> Int {
         ["index", "entry", dir] => registry.entry(index_cx(cx, root.env), dir),
         ["index", ..] => die_usage(err, "index takes `entry`, and optionally the package's directory"),
         ["eval", file] => eval_cmd(cx, root, file, []),
+        ["repl", ..rest] => repl_cmd(cx, root, rest),
         ["derive", file] => derive_cmd(cx, file),
         ["derive", ..] => die_usage(err, "derive takes one FILE"),
         ["run", ..rest] => run_cmd(cx, root, rest),
@@ -2187,6 +2191,79 @@ fn eval_cmd(cx: Ctx, root: Root, file: Str, args: List[Str]) -> Int {
         None => {},
     }
     eval.run(prog, ro, f.files, eval_value.Io { out: cx.out, err: cx.err, input: root.stdin, clock: root.clock, rand: root.rand, args })
+}
+
+// `repl [grants] [-- ARGS]`: run what is typed, entry by entry
+// (selfhost/repl.lmn), with what the grants and limen.toml's allow.
+fn repl_cmd(cx: Ctx, root: Root, args: List[Str]) -> Int {
+    let cut = args.take_while(|a| a != "--").len()
+    let (gs, rest) = match split_grants(args.take(cut)) {
+        Ok(x) => x,
+        Err(m) => {
+            return die_usage(cx.err, m)
+        },
+    }
+    if !rest.is_empty() {
+        return die_usage(cx.err, "repl takes --grant, and no FILE: `use NAME` takes a module of this directory")
+    }
+    for g in gs {
+        let kind = g.slice(0, g.index_of("=") ?? g.len())
+        if !["fs", "env", "net", "exec"].contains(kind) {
+            return die_usage(cx.err, "the REPL does not take {kind}: it can be granted fs, env, net and exec")
+        }
+    }
+    // the entries are a file of the working directory that is nowhere on
+    // disk. What limen.toml grants that the REPL does not have is said when
+    // an entry uses it
+    let file = "repl"
+    let gs = match toml_grants(cx, file) {
+        Ok(g) => g + gs,
+        Err(code) => {
+            return code
+        },
+    }
+    match check_grants(cx.fs, cx.place, gs) {
+        Ok(_) => {},
+        Err(m) => {
+            return die_usage(cx.err, m)
+        },
+    }
+    let given = |kind: Str| gs.filter(|g| g.starts_with(kind + "=")).map(|g| g.slice(kind.len() + 1, g.len()))
+    let fs = match given("fs").last() {
+        Some(v) => {
+            let ro = v.ends_with(":ro")
+            let dir = cx.fs.under(cx.place.locate(if ro { v.slice(0, v.len() - 3) } else { v }))
+            HFs(if ro { dir.read_only() } else { dir })
+        },
+        None => HNoFs,
+    }
+    // with nothing granted, one that is granted nothing, whose refusals are
+    // the runtime's own
+    let net = match given("net") {
+        [] => [root.net.only("nothing.invalid")],
+        hosts => hosts.map(|h| root.net.only(h)),
+    }
+    let exec = match given("exec") {
+        [] => [root.exec.only("nothing granted")],
+        programs => programs.map(|p| match p.index_of(" ") {
+            Some(i) => root.exec.only_args(p.slice(0, i), p.slice(i + 1, p.len()).split("|")),
+            None => root.exec.only(p),
+        }),
+    }
+    let mut hosts: Map[Str, eval_host.Host] = map()
+    hosts["fs"] = fs
+    hosts["env"] = HEnv(root.env, given("env"))
+    hosts["net"] = HNet(net)
+    hosts["exec"] = HExec(exec)
+    let check = |text: Str, cache: loader.Cache, change: fn(loader.Program) -> loader.Program| {
+        let p = loader.load_overlay(cx.fs, sources.std(), cx.place, file, text, Some(cx.git), map(), cache, cx.tm)
+        let p = if p.diags.is_empty() { narrowed(cx, None, p) ?? p } else { p }
+        let f = checked(cx.fs, cx.place, change(p), cx.tm)
+        repl.Checked { loaded: f.loaded, checked: f.checked, files: f.files, errors: f.errors }
+    }
+    let term = if root.env.get("LIMEN_STDIN_TTY") == Some("1") && root.env.get("TERM") != Some("dumb") { lineedit.terminal(root.exec) } else { None }
+    let io = eval_value.Io { out: cx.out, err: cx.err, input: root.stdin, clock: root.clock, rand: root.rand, args: args.skip(cut + 1) }
+    repl.serve(repl.Setup { out: cx.out, err: cx.err, io, hosts, check, term })
 }
 
 // The program's C, as Native.c_source makes it: lowered (as the test
