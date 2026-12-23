@@ -1,0 +1,82 @@
+// The helpers `limen` comes with, compiled. What the own backend leaves to
+// C is mostly one operation in a small function (a thunk, selfhost/mc.lmn),
+// and most of those are of built-in types alone: reading a file, the square
+// root of a Float, a number from Bytes. They are the same in every program,
+// so dev/compiler-c.sh compiles them once and puts them in `limen`
+// (selfhost/native.lmn, `helpers`), and a program that needs no others is
+// built without a C compiler.
+//
+// Which there are is found by compiling a program that uses everything:
+// every method of the built-in types, from the checker's own table, the
+// arithmetic of every number, and the whole standard library.
+use builtins
+use types
+
+// The types whose methods the program calls.
+fn receivers() -> List[types.Ty] {
+    let caps = builtins.cap_names().filter(|c| c != "Ui")
+    let ints = [8, 16, 32, 64].flat_map(|n| if n == 64 { [TFixed(false, n)] } else { [TFixed(true, n), TFixed(false, n)] })
+    [TInt, TFloat, TFloat32, TBool, TStr, TBytes, TAtomic, TNamed("IoError", []), TList(TStr), TList(TInt)] + ints + caps.map(|c| TCap(c))
+}
+
+// Whether a program can write this type, with nothing left open in it.
+fn written(t: types.Ty) -> Bool {
+    match t {
+        TVar(_) | TErr | TFn(..) | TSimd(..) => false,
+        TList(a) | TChan(a) => written(a),
+        TNamed(_, ts) => ts.all(written),
+        _ => true,
+    }
+}
+
+fn numbers() -> List[(Str, List[Str])] {
+    let ints = ["+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>"]
+    [("Float", ["+", "-", "*", "/"]), ("Float32", ["+", "-", "*", "/"]), ("Int", ints)] + ["Int8", "Int16", "Int32", "UInt8", "UInt16", "UInt32", "UInt64"].map(|t| (t, ints))
+}
+
+// The program. `modules`: the standard library's, but those that need a C
+// library only some machines have.
+pub fn program(modules: List[Str]) -> Str {
+    let show = |t: types.Ty| types.empty().show(t)
+    let mut out = modules.map(|m| "use {m}\n")
+    let mut i = 0
+    for t in receivers() {
+        for m in builtins.methods(t, TErr) {
+            // (`join` is of texts, `sum` of numbers)
+            let whose = match m.name {
+                "join" => TList(TStr),
+                "sum" => TList(TInt),
+                _ => t,
+            }
+            if whose != t || !written(m.result) || !m.params.all(written) {
+                continue
+            }
+            i = i + 1
+            let changes = builtins.mutator(m.name, t)
+            let ps = m.params.with_index().map(|p| ", a{p.0}: {show(p.1)}").join("")
+            let xs = m.params.with_index().map(|p| "a{p.0}").join(", ")
+            out.push("pub fn m{i}({if changes { "mut " } else { "" }}r: {show(t)}{ps}) -> {show(m.result)} \{\n    r.{m.name}({xs})\n}\n")
+        }
+    }
+    for (t, ops) in numbers() {
+        for op in ops {
+            i = i + 1
+            out.push("pub fn m{i}(a: {t}, b: {t}) -> {t} \{\n    a {op} b\n}\n")
+        }
+        for op in ["<", "<=", "==", "!="] {
+            i = i + 1
+            out.push("pub fn m{i}(a: {t}, b: {t}) -> Bool \{\n    a {op} b\n}\n")
+        }
+        if !t.starts_with("U") {
+            i = i + 1
+            out.push("pub fn m{i}(a: {t}) -> {t} \{\n    -a\n}\n")
+        }
+    }
+    out.push("pub fn made(n: Int, xs: List[Int]) -> (Atomic, Bytes) \{\n    (atomic(n), bytes(xs))\n}\n")
+    // (a function with type parameters is compiled where it is called)
+    if modules.contains("sql") {
+        out.push("pub fn changed(db: sql.Db) -> Result[Int, IoError] \{\n    db.transaction(|| Ok(1))\n}\n")
+    }
+    out.push("fn main(root: Root) \{\n    root.stdout.print(\"\")\n}\n")
+    out.join("")
+}

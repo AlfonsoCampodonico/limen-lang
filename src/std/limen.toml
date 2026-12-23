@@ -60,4 +60,4 @@ ui = { path = ".", caps = ["ui", "foreign=limen_ui"] }
 # base: their C calls need no Foreign capability, so a program using them
 # only grants what the module's own functions take (sql: an Fs).
 [trust]
-foreign = ["sql", "crypto", "protobuf", "http", "http2", "metrics", "prop", "arena", "ui", "quic", "http3", "supervisor", "kube", "hash", "compress"]
+foreign = ["sql", "mysql", "crypto", "protobuf", "http", "http2", "metrics", "prop", "arena", "ui", "quic", "http3", "supervisor", "kube", "hash", "compress"]

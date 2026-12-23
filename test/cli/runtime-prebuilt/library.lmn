@@ -1,0 +1,54 @@
+// What the C compiler made before `limen` held it compiled or wrote it
+// itself: SQLite, OpenSSL, `defer`, `select`, a deadline, `dyn`, `@const`
+// and shifts of unsigned numbers.
+use http
+use sql
+
+interface Shape {
+    fn area(self) -> Float
+}
+
+struct Square {
+    side: Float,
+}
+
+fn area(self: Square) -> Float {
+    self.side * self.side
+}
+
+@const
+fn squares() -> List[Int] {
+    (0..<5).map(|n| n * n)
+}
+
+fn stored() -> Result[Int, IoError] {
+    let db = sql.memory()?
+    defer db.close()
+    db.exec(sql"create table t (n integer)")?
+    db.exec(sql"insert into t values ({squares()[4]})")?
+    Ok(db.query(sql"select n from t")?[0].int("n") ?? 0)
+}
+
+fn first(clock: Clock) -> Str {
+    let late: Chan[Str] = channel(1)
+    select {
+        s = late.recv() => s ?? "closed",
+        clock.after(1ms) => "nothing came",
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    if root.args().len() > 0 {
+        print_page(root)?
+    }
+    let shapes: List[dyn Shape] = [Square { side: 1.5 }]
+    let n: UInt16 = 3
+    root.stdout.print("{stored()?} {first(root.clock)} {shapes[0].area()} {n << 4}")
+    Ok(())
+}
+
+fn print_page(root: Root) -> Result[(), IoError] {
+    let page = http.get(root.net, root.args()[0])?
+    root.stdout.print(page.status.to_str())
+    Ok(())
+}

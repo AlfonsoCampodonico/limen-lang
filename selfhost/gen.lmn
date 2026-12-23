@@ -578,7 +578,7 @@ pub fn transform(mut vars: Int, frame_name: Str, key: Str, f: ir.Fn, elt: types.
     }
     let fr = fresh(mut o, "frame", frame)
     let it = fresh(mut o, "iter", f.ret)
-    let body = parts.map(|p| p.1) + [Let(fr, MkStruct(frame, [AInt(0)] + parts.map(|p| V(p.0)))), Let(it, MkDyn(frame, key, V(fr), [ir.DynEntry { fname: next.fname, params: [], ret: option(elt) }])), Return(V(it))]
+    let body = parts.map(|p| p.1) + [Let(fr, MkStruct(frame, [AInt(0)] + parts.map(|p| V(p.0)))), Let(it, MkDyn(frame, key, V(fr), [ir.DynEntry { fname: next.fname, params: [], ret: option(elt), changes: next.params[0].by_ref }])), Return(V(it))]
     vars = o.vars
     Made { fn_: { f with body }, next, fields: field_tys }
 }

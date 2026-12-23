@@ -1159,6 +1159,9 @@ W_RT void w_each(void *p, int64_t n, size_t size, void (*f)(void *)) {
   for (int64_t i = 0; i < n; i++) f(w_nth(p, i, (int64_t)size));
 }
 W_RT bool w_str_same(WStr *a, WStr *b) { return Str_eq(a, b); }
+W_RT uint64_t w_shift_left(uint64_t a, uint64_t n, int64_t bits) { a = w_ushl_n(a, n, (int)bits); return bits == 64 ? a : a & (((uint64_t)1 << bits) - 1); }
+W_RT uint64_t w_shift_right(uint64_t a, uint64_t n, int64_t bits) { return w_ushr_n(a, n, (int)bits); }
+W_RT void w_keep(void *at) { __asm__ volatile("" : : "r"(at) : "memory"); }
 W_RT void w_share_one(int64_t *rc) { w_rc_share(rc); }
 W_RT void w_share_deep(int64_t *rc, void (*kids)(void *)) { if (w_rc_share(rc)) w_share(rc, kids); }
 W_RT void w_list_share_kids(void *l, const WElem *e) {
@@ -1218,8 +1221,14 @@ W_RT void w_list_truncate(void **p, int64_t n, const char *where, const WElem *e
   l->len = n;
 }
 
-static uint64_t w_key_hash(void *k, const WPair *t) { return t->kind ? Str_hash(*(WStr **)k) : Int_hash(*(int64_t *)k); }
-static bool w_key_same(void *a, void *b, const WPair *t) { return t->kind ? Str_eq(*(WStr **)a, *(WStr **)b) : *(int64_t *)a == *(int64_t *)b; }
+static uint64_t w_key_hash(void *k, const WPair *t) {
+  if (t->kind == 2) return w_type_hash(k, t->key);
+  return t->kind ? Str_hash(*(WStr **)k) : Int_hash(*(int64_t *)k);
+}
+static bool w_key_same(void *a, void *b, const WPair *t) {
+  if (t->kind == 2) return w_type_eq(a, b, t->key);
+  return t->kind ? Str_eq(*(WStr **)a, *(WStr **)b) : *(int64_t *)a == *(int64_t *)b;
+}
 W_RT void *w_map_new(const WPair *t) {
   WMapAny *m = (WMapAny *)w_alloc_k(sizeof(WMapAny), WK_MAP);
   w_set_kids(m, t->kids);
@@ -1318,7 +1327,8 @@ W_RT void *w_map_slot(void *m, void *k, const char *where, const WPair *t) {
   if (!v) {
     WBuf b;
     buf_init(&b);
-    if (t->kind) Str_show(&b, *(WStr **)k, false);
+    if (t->kind == 2) w_type_show(&b, k, t->key, false);
+    else if (t->kind) Str_show(&b, *(WStr **)k, false);
     else Int_show(&b, *(int64_t *)k, false);
     w_panic_key(&b, where);
   }
@@ -1346,6 +1356,30 @@ W_RT void w_map_remove(void **p, void *k, const WPair *t) {
   }
   if (t->k.drop) t->k.drop(k);
 }
+W_RT void *w_map_from(void *pairs, const WElem *item, int64_t part, const WPair *t) {
+  WListAny *l = (WListAny *)pairs;
+  void *m = w_map_new(t);
+  for (int64_t i = 0; i < l->len; i++) {
+    char *k = w_nth(l->data, i, item->size), *v = k + part;
+    if (t->k.dup) t->k.dup(k);
+    if (t->v.dup) t->v.dup(v);
+    w_map_put(&m, k, v, t);
+  }
+  return m;
+}
+W_RT void w_const_maps(WConstMaps *c) {
+  if (__atomic_load_n(&c->ready, __ATOMIC_ACQUIRE)) return;
+  w_const_lock();
+  if (!c->ready) {
+    for (int64_t i = 0; i < c->n; i++) {
+      WMapAny *m = c->maps[i].m;
+      memset(m->idx, 0xff, (size_t)m->icap * sizeof(int64_t));
+      for (int64_t j = 0; j < m->n; j++) w_map_place(m, j, c->maps[i].t);
+    }
+    __atomic_store_n(&c->ready, 1, __ATOMIC_RELEASE);
+  }
+  w_const_unlock();
+}
 /* The keys (part -1), the values (-2), or the entries: (key, value) pairs,
    the value part bytes in. */
 W_RT void *w_map_list(void *o, const WElem *item, int64_t part, const WPair *t) {
@@ -1359,6 +1393,280 @@ W_RT void *w_map_list(void *o, const WElem *item, int64_t part, const WPair *t) 
       if (item->dup) item->dup(to);
     }
   return l;
+}
+
+/* ---------- values by the description of their type (WType) ---------- */
+
+static int64_t w_type_int(void *p, const WType *t) {
+  bool sg = t->kind == WT_INT;
+  switch (t->size) {
+    case 1: return sg ? *(int8_t *)p : *(uint8_t *)p;
+    case 2: return sg ? *(int16_t *)p : *(uint16_t *)p;
+    case 4: return sg ? *(int32_t *)p : (int64_t)*(uint32_t *)p;
+    default: return *(int64_t *)p;
+  }
+}
+/* the case of the value whose body is at p */
+static const WCase *w_type_case(void *p, const WType *t) {
+  const WCase *c = (const WCase *)t->of;
+  return t->kind == WT_ENUM || t->kind == WT_BOXED ? &c[*(int32_t *)((char *)p + t->tag)] : c;
+}
+static void w_case_show(WBuf *b, void *p, const WCase *c) {
+  buf_puts(b, c->open);
+  for (int64_t i = 0; i < c->n; i++) {
+    buf_puts(b, c->parts[i].text);
+    w_type_show(b, (char *)p + c->parts[i].at, c->parts[i].type, false);
+  }
+  buf_puts(b, c->end);
+}
+/* the fields of a `bits` value, whose integer is x */
+static void w_bits_show(WBuf *b, uint64_t x, const WCase *c) {
+  buf_puts(b, c->open);
+  for (int64_t i = 0; i < c->n; i++) {
+    const WPart *f = &c->parts[i];
+    int64_t lo = f->at & 255, len = f->at >> 8;
+    uint64_t n = (x >> lo) & (len >= 64 ? ~(uint64_t)0 : ((uint64_t)1 << len) - 1);
+    buf_puts(b, f->text);
+    switch (f->type->kind) {
+      case WT_INT: { uint64_t s = (uint64_t)1 << (len - 1); Int_show(b, (int64_t)((n ^ s) - s), false); break; }
+      case WT_BOOL: Bool_show(b, n != 0, false); break;
+      case WT_NAMES: {
+        const WPart *q = (const WPart *)f->type->of, *found = NULL;
+        for (int64_t j = 0; j < f->type->n && (!found || found->type); j++)
+          if (q[j].type || (uint64_t)q[j].at == n) found = &q[j];
+        if (!found) break;
+        buf_puts(b, found->text);
+        if (found->type) { UInt_show(b, n, false); buf_puts(b, ")"); }
+        break;
+      }
+      default: UInt_show(b, n, false);
+    }
+  }
+  buf_puts(b, c->end);
+}
+W_TLS_FN void w_type_show(WBuf *b, void *p, const WType *t, bool top) {
+  switch (t->kind) {
+    case WT_INT: Int_show(b, w_type_int(p, t), top); return;
+    case WT_UINT: UInt_show(b, (uint64_t)w_type_int(p, t), top); return;
+    case WT_FLOAT: Float_show(b, *(double *)p, top); return;
+    case WT_FLOAT32: Float32_show(b, *(float *)p, top); return;
+    case WT_BOOL: Bool_show(b, *(bool *)p, top); return;
+    case WT_UNIT: Unit_show(b, *(W_Unit *)p, top); return;
+    case WT_STR: Str_show(b, *(WStr **)p, top); return;
+    case WT_BYTES: Bytes_show(b, *(WStr **)p, top); return;
+    case WT_POINTER: ((void (*)(WBuf *, void *, bool))t->of)(b, *(void **)p, top); return;
+    case WT_SECRET: buf_puts(b, "***"); return;
+    case WT_BITS: {
+      WType raw = { WT_UINT, t->size, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
+      w_bits_show(b, (uint64_t)w_type_int(p, &raw), (const WCase *)t->of + 1);
+      return;
+    }
+    case WT_STRUCT: case WT_ENUM: w_case_show(b, p, w_type_case(p, t)); return;
+    case WT_ARRAY:
+      buf_puts(b, "[");
+      for (int64_t i = 0; i < t->n; i++) { if (i) buf_puts(b, ", "); w_type_show(b, w_nth(p, i, t->a->size), t->a, false); }
+      buf_puts(b, "]");
+      return;
+    default: w_show(b, t->show, *(void **)p, 0);
+  }
+}
+W_TLS_FN void w_type_show_k(WBuf *b, void *o, int64_t i, const WType *t) {
+  if (t->kind == WT_BOXED) { w_case_show(b, o, w_type_case(o, t)); return; }
+  if (t->kind == WT_MAP) {
+    WMapAny *m = (WMapAny *)o;
+    bool first = true;
+    buf_puts(b, "{");
+    for (int64_t j = 0; j < m->n; j++)
+      if (((uint8_t *)m->live)[j]) {
+        if (!first) buf_puts(b, ", ");
+        first = false;
+        w_type_show(b, w_nth(m->keys, j, t->a->size), t->a, false);
+        buf_puts(b, ": ");
+        w_type_show(b, w_nth(m->vals, j, t->b->size), t->b, false);
+      }
+    buf_puts(b, "}");
+    return;
+  }
+  WListAny *l = (WListAny *)o;
+  if (i == 0) buf_puts(b, "[");
+  for (; i < l->len; i++) {
+    if (i) buf_puts(b, ", ");
+    int64_t n = w_show_n;
+    w_type_show(b, w_nth(l->data, i, t->a->size), t->a, false);
+    if (w_show_n != n && i + 1 < l->len) { w_show_push(b, t->show, l, i + 1); return; }
+  }
+  buf_puts(b, "]");
+}
+
+static bool w_case_eq(void *p, void *q, const WType *t) {
+  const WCase *c = w_type_case(p, t);
+  if (c != w_type_case(q, t)) return false;
+  for (int64_t i = 0; i < c->n; i++) {
+    const WPart *f = &c->parts[i];
+    char *x = (char *)p + f->at, *y = (char *)q + f->at;
+    /* a secret text takes as long to compare wherever it differs */
+    if (t->kind == WT_SECRET && (f->type->kind == WT_STR || f->type->kind == WT_BYTES)) { if (!w_same(*(WStr **)x, *(WStr **)y)) return false; }
+    else if (!w_type_eq(x, y, f->type)) return false;
+  }
+  return true;
+}
+W_TLS_FN bool w_type_eq(void *p, void *q, const WType *t) {
+  switch (t->kind) {
+    case WT_INT: case WT_UINT: return w_type_int(p, t) == w_type_int(q, t);
+    case WT_FLOAT: return *(double *)p == *(double *)q;
+    case WT_FLOAT32: return *(float *)p == *(float *)q;
+    case WT_BOOL: return *(bool *)p == *(bool *)q;
+    case WT_UNIT: return true;
+    case WT_STR: case WT_BYTES: return Str_eq(*(WStr **)p, *(WStr **)q);
+    case WT_POINTER: return *(void **)p == *(void **)q;
+    case WT_STRUCT: case WT_SECRET: case WT_BITS: case WT_ENUM: return w_case_eq(p, q, t);
+    case WT_ARRAY:
+      for (int64_t i = 0; i < t->n; i++) if (!w_type_eq(w_nth(p, i, t->a->size), w_nth(q, i, t->a->size), t->a)) return false;
+      return true;
+    case WT_LIST: case WT_MAP:
+      /* (len is in the same place in both) */
+      if ((*(WListAny **)p)->len != (*(WListAny **)q)->len) return false;
+      return w_eq(t->eq, *(void **)p, *(void **)q, 0);
+    default: return w_eq(t->eq, *(void **)p, *(void **)q, 0);
+  }
+}
+W_TLS_FN bool w_type_eq_k(void *p, void *q, int64_t i, const WType *t) {
+  if (t->kind == WT_BOXED) return w_case_eq(p, q, t);
+  if (t->kind == WT_MAP) {
+    WMapAny *a = (WMapAny *)p, *b = (WMapAny *)q;
+    const WPair *pair = (const WPair *)t->of;
+    for (int64_t j = 0; j < a->n; j++)
+      if (((uint8_t *)a->live)[j]) {
+        /* a key lookup needs a real answer: its own == starts a fresh walk */
+        int h = w_eq_hold(); void *w = w_map_get(b, w_nth(a->keys, j, t->a->size), pair); w_eq_resume(h);
+        if (!w || !w_type_eq(w_nth(a->vals, j, t->b->size), w, t->b)) return false;
+      }
+    return true;
+  }
+  WListAny *a = (WListAny *)p, *b = (WListAny *)q;
+  for (; i < a->len; i++) {
+    int64_t n = w_eq_n;
+    if (!w_type_eq(w_nth(a->data, i, t->a->size), w_nth(b->data, i, t->a->size), t->a)) return false;
+    if (w_eq_n != n) { if (i + 1 < a->len) w_eq_push(t->eq, a, b, i + 1); return true; }
+  }
+  return true;
+}
+
+/* The parts of p and q from i on, of the same case. `walk`: the object they
+   are is one of w_cmp's, so the rest may go on the stack. */
+static int w_parts_cmp(void *p, void *q, const WCase *c, int64_t i, const WType *t, bool walk) {
+  for (; i < c->n; i++) {
+    const WPart *f = &c->parts[i];
+    int64_t m = w_cmp_n;
+    int r = w_type_cmp((char *)p + f->at, (char *)q + f->at, f->type);
+    if (r) return w_cmp_res(r);
+    if (walk && i + 1 < c->n && w_cmp_n != m) { w_cmp_push(t->cmp, p, q, i + 1); return 0; }
+  }
+  return 0;
+}
+static int w_case_cmp(void *p, void *q, int64_t i, const WType *t, bool walk) {
+  const WCase *c = w_type_case(p, t), *d = w_type_case(q, t);
+  if (c != d) return w_cmp_res(c < d ? -1 : 1);
+  return w_parts_cmp(p, q, c, i, t, walk);
+}
+#define W_ORDER(a, b) ((a) < (b) ? -1 : (a) > (b))
+W_TLS_FN int w_type_cmp(void *p, void *q, const WType *t) {
+  switch (t->kind) {
+    case WT_INT: { int64_t x = w_type_int(p, t), y = w_type_int(q, t); return W_ORDER(x, y); }
+    case WT_UINT: { uint64_t x = (uint64_t)w_type_int(p, t), y = (uint64_t)w_type_int(q, t); return W_ORDER(x, y); }
+    case WT_FLOAT: return Float_cmp(*(double *)p, *(double *)q);
+    case WT_FLOAT32: return Float32_cmp(*(float *)p, *(float *)q);
+    case WT_BOOL: return Bool_cmp(*(bool *)p, *(bool *)q);
+    case WT_UNIT: return 0;
+    case WT_STR: case WT_BYTES: return Str_cmp(*(WStr **)p, *(WStr **)q);
+    case WT_STRUCT: case WT_SECRET: case WT_BITS: case WT_ENUM: return w_case_cmp(p, q, 0, t, false);
+    case WT_ARRAY:
+      for (int64_t i = 0; i < t->n; i++) { int r = w_type_cmp(w_nth(p, i, t->a->size), w_nth(q, i, t->a->size), t->a); if (r) return w_cmp_res(r); }
+      return 0;
+    default: return w_cmp(t->cmp, *(void **)p, *(void **)q, 0);
+  }
+}
+W_TLS_FN int w_type_cmp_k(void *p, void *q, int64_t i, const WType *t) {
+  if (t->kind == WT_BOXED) return w_case_cmp(p, q, i, t, true);
+  WListAny *a = (WListAny *)p, *b = (WListAny *)q;
+  int64_t n = a->len < b->len ? a->len : b->len;
+  for (; i < n; i++) {
+    int64_t m = w_cmp_n;
+    int r = w_type_cmp(w_nth(a->data, i, t->a->size), w_nth(b->data, i, t->a->size), t->a);
+    if (r) return w_cmp_res(r);
+    if (w_cmp_n != m) { w_cmp_push(t->cmp, a, b, i + 1); return 0; }
+  }
+  return a->len == b->len ? 0 : w_cmp_res(a->len < b->len ? -1 : 1);
+}
+
+W_TLS_FN uint64_t w_type_hash(void *p, const WType *t) {
+  switch (t->kind) {
+    case WT_INT: case WT_UINT: return UInt_hash_((uint64_t)w_type_int(p, t));
+    case WT_BOOL: return Bool_hash(*(bool *)p);
+    case WT_STR: case WT_BYTES: return Str_hash(*(WStr **)p);
+    case WT_STRUCT: case WT_SECRET: case WT_BITS: case WT_ENUM: return w_hash_outer(t->hash, p);
+    case WT_BOXED: return w_hash_outer(t->hash, *(void **)p);
+    default: return 0; /* (): no other type is a key */
+  }
+}
+/* o, a key's body, from part i on: an enum's first part is its tag */
+W_TLS_FN uint64_t w_type_hash_k(void *o, int64_t i, uint64_t h, const WType *t) {
+  const WCase *c = w_type_case(o, t);
+  int64_t first = 0;
+  if (t->kind == WT_ENUM || t->kind == WT_BOXED) {
+    first = 1;
+    if (i <= 0) h = w_hash_mix(h, Int_hash(c - (const WCase *)t->of));
+  }
+  for (int64_t j = i > first ? i - first : 0; j < c->n; j++) {
+    const WType *u = c->parts[j].type;
+    void *x = (char *)o + c->parts[j].at;
+    uint64_t k;
+    if (u->hash) {
+      k = w_hash(u->hash, u->kind == WT_BOXED ? *(void **)x : x);
+      if (w_hash_susp) { w_hash_wait(t->hash, o, j + first, h); return 0; }
+    } else k = w_type_hash(x, u);
+    h = w_hash_mix(h, k);
+  }
+  return h;
+}
+
+W_RT bool w_list_has(void *l, void *x, const WType *t) {
+  WListAny *a = (WListAny *)l;
+  for (int64_t i = 0; i < a->len; i++) if (w_type_eq(w_nth(a->data, i, t->size), x, t)) return true;
+  return false;
+}
+/* LIMEN_LIST_SORT's merge sort, of items that are t's */
+W_RT void *w_list_sort(void *o, const WElem *e, const WType *t) {
+  if (t->kind == WT_INT && t->size == 8) return L_Int_sort((L_Int *)o);
+  if (t->kind == WT_STR) return L_Str_sort((L_Str *)o);
+  WListAny *l = (WListAny *)o;
+  int64_t n = l->len, z = e->size;
+  uint8_t a_o = 1, b_o = 1;
+  char *a = (char *)w_raw((size_t)(z * (n ? n : 1))); W_CL(a, w_raw_drop);
+  char *b = (char *)w_raw((size_t)(z * (n ? n : 1))); W_CL(b, w_raw_drop);
+  if (n) memcpy(a, l->data, (size_t)(z * n));
+  for (int64_t w = 1; w < n; w *= 2) {
+    W_CHECK_FAR(n);
+    int64_t merges = 0;
+    for (int64_t lo = 0; lo < n; lo += 2 * w) {
+      if ((++merges & 4095) == 0) W_CHECK_FAR(4096);
+      int64_t mid = lo + w < n ? lo + w : n, hi = lo + 2 * w < n ? lo + 2 * w : n;
+      int64_t i = lo, j = mid;
+      char *k = b + lo * z;
+      for (; i < mid && j < hi; k += z) {
+        if (w_type_cmp(a + j * z, a + i * z, t) < 0) memcpy(k, a + j++ * z, (size_t)z);
+        else memcpy(k, a + i++ * z, (size_t)z);
+      }
+      if (i < mid) memcpy(k, a + i * z, (size_t)((mid - i) * z));
+      else memcpy(k, a + j * z, (size_t)((hi - j) * z));
+    }
+    char *s = a; a = b; b = s;
+  }
+  free(b);
+  b = NULL;
+  WListAny *c = w_list_new(n, e);
+  w_list_take(c, a, n, e);
+  return c;
 }
 
 W_RT void Clo_drop(WClo *c) {
@@ -1376,6 +1684,20 @@ W_RT void Dyn_share(WDyn *d) { if (w_rc_share(&d->rc)) w_share(d, (void (*)(void
 static void w_dyn_show_k(WBuf *b, void *o, int64_t top) { WDyn *d = (WDyn *)o; d->vt->h.show(b, d, top != 0); }
 W_RT void Dyn_show(WBuf *b, WDyn *d, bool top) { w_show(b, w_dyn_show_k, d, top); }
 W_RT void w_dyn_kids(void *o) { WDyn *d = (WDyn *)o; d->vt->h.drop(d); }
+W_RT WDyn *w_dyn_make(void *v, const WElem *e, const WVt *vt) {
+  WDyn *d = (WDyn *)w_alloc_k(sizeof(WDyn) + (size_t)e->size, WK_PLAIN);
+  d->rc = 1; d->vt = vt;
+  memcpy(d + 1, v, (size_t)e->size);
+  w_set_kids(d, w_dyn_kids);
+  return d;
+}
+W_RT void w_dyn_own(WDyn **d, const WElem *e) {
+  if (w_rc_unique(&(*d)->rc)) return;
+  if (e->dup) e->dup(*d + 1);
+  WDyn *n = w_dyn_make(*d + 1, e, (*d)->vt);
+  Dyn_drop(*d);
+  *d = n;
+}
 W_RT WCap *cap_new(int kind) { WCap *c = (WCap *)w_alloc_k(sizeof(WCap), WK_CAP); memset(c, 0, sizeof *c); c->rc = 1; c->kind = kind; c->fd = -1; return c; }
 W_RT void Cap_release(WCap *c) { if (c->rv) w_rv_release(c); for (int i = 0; i < c->nhosts; i++) free(c->hosts[i]); free(c->hosts); free(c->root); free(c->alpn); if (c->tls) w_tls_release(c); if (c->client) w_tls_client_drop(c->client); if (c->to) w_udp_to_free(c->to); if (c->fd >= 0) w_sock_release_fd(c->fd); w_free(c); }
 W_RT void Cap_drop(WCap *c) { if (w_rc_dec(&c->rc)) Cap_release(c); }
@@ -4109,6 +4431,27 @@ W_RT void w_scope_land(WCatch *c, WScope *sc) {
   free(c->msg); free(c->where);
   w_panic_c(m, w);
 }
+#ifndef LIMEN_WASM
+struct WBound { WCatch c; WScope sc; char m[1024], w[512]; };
+_Static_assert(sizeof(WBound) <= W_BOUND_ROOM, "a boundary's room in a frame");
+W_RT void w_bound_start(WBound *b) { w_catch_init(&b->c); }
+W_RT void w_bound_scope(WBound *b, WGroup *g) { w_scope_push(&b->sc, g); w_catch_init(&b->c); }
+W_RT void w_bound_enter(WBound *b) { WCatch **slot = w_catch_slot(); if (slot) *slot = &b->c; }
+W_RT void w_bound_leave(WBound *b) { WCatch **slot = w_catch_slot(); if (slot) *slot = b->c.prev; w_catch_end(&b->c); }
+W_RT void w_bound_land(WBound *b) { if (b->c.unwinding) _longjmp(b->c.jb, 1); }
+W_RT void w_bound_landed(WBound *b) {
+  w_catch_end(&b->c);
+  if (b->c.cancel) return;
+  snprintf(b->m, sizeof b->m, "%s", b->c.msg); snprintf(b->w, sizeof b->w, "%s", b->c.where);
+  free(b->c.msg); free(b->c.where);
+}
+__attribute__((noreturn)) W_RT void w_bound_pass(WBound *b) {
+  if (b->c.cancel) w_cancel_unwind();
+  w_panic_c(b->m, b->w);
+}
+W_RT void w_bound_scope_landed(WBound *b) { w_scope_land(&b->c, &b->sc); }
+W_RT void w_bound_scope_end(WBound *b) { w_scope_pop(&b->sc); }
+#endif
 W_RT void w_task_entry(void *p) {
   WTask *volatile t = (WTask *)p;
   WGroup *g = t->g;
@@ -4184,7 +4527,11 @@ static WFiber *w_task_start(WFiber *p) {
 /* The closure and everything it references become shared before any other
    thread can see them. */
 /* keep: the task's result goes in the group's list (false for a task that returns ()) */
-W_RT void w_spawn(WGroup *g, WClo *fn, void (*run)(WTask *), size_t slot, bool keep) {
+W_RT bool w_float_below(double a, double b) { return a < b; }
+W_RT bool w_float_up_to(double a, double b) { return a <= b; }
+W_RT bool w_float_below32(float a, float b) { return a < b; }
+W_RT bool w_float_up_to32(float a, float b) { return a <= b; }
+static void w_spawn_task(WGroup *g, WClo *fn, void (*run)(WTask *), size_t slot, bool keep, void (*call)(WClo *, void *), const WElem *of) {
 #ifndef LIMEN_WASM   /* one thread there */
   pthread_once(&w_pool_once, w_pool_start);
 #endif
@@ -4192,7 +4539,7 @@ W_RT void w_spawn(WGroup *g, WClo *fn, void (*run)(WTask *), size_t slot, bool k
   w_count_task(1);
   WTask *t = (WTask *)w_alloc(sizeof(WTask) + slot);
   t->next = NULL; t->start = w_task_start;
-  t->fn = fn; t->run = run; t->g = g; t->pmsg = NULL; t->pwhere = NULL; t->f = NULL; t->done = 0; t->cancelled = 0; t->keep = keep; t->linked = 0;
+  t->fn = fn; t->run = run; t->g = g; t->pmsg = NULL; t->pwhere = NULL; t->f = NULL; t->done = 0; t->cancelled = 0; t->keep = keep; t->linked = 0; t->call = call; t->of = of;
   memset(&t->out, 0, sizeof t->out);
   t->out.g = g;
   /* an ordered group holds the task's output in its WOut */
@@ -4258,6 +4605,53 @@ W_RT void w_spawn(WGroup *g, WClo *fn, void (*run)(WTask *), size_t slot, bool k
     WWorker *w = w_self();
     if (w && w_rq_len(w) >= W_SPAWN_YIELD) w_yield();
   }
+}
+W_RT void w_spawn(WGroup *g, WClo *fn, void (*run)(WTask *), size_t slot, bool keep) { w_spawn_task(g, fn, run, slot, keep, NULL, NULL); }
+static void w_run_as(WTask *t) {
+  t->call(t->fn, t->slot);
+  if (t->of->share) t->of->share(t->slot);
+  Clo_drop(t->fn);
+}
+W_RT void w_hold(int64_t n) { w_current()->hold += (int)n; }
+W_RT void w_spawn_as(WGroup *g, WClo *fn, const WElem *e, void (*call)(WClo *, void *), bool keep) { w_spawn_task(g, fn, w_run_as, (size_t)e->size, keep, call, e); }
+/* The results of the group's tasks, in start order, once they have all
+   finished: a list of `e`. With `tag` (not -1) each is an Option of the
+   task's result, None for a task that was cancelled. */
+W_RT void *w_group_results(WGroup *g, const WElem *e, int64_t size, int64_t at, int64_t tag) {
+  w_group_wait(g, 1);
+  w_group_reraise(g);
+  WListAny *l = w_list_new(g->n, e);
+  for (int64_t i = 0; i < g->n; i++) {
+    WTask *t = g->tasks[i];
+    if (!t || !t->keep) continue;
+    char *to = w_nth(l->data, l->len++, e->size);
+    if (tag < 0) { memcpy(to, t->slot, (size_t)size); continue; }
+    memset(to, 0, (size_t)e->size);
+    *(int32_t *)(to + tag) = t->cancelled ? 1 : 0;
+    if (!t->cancelled) memcpy(to + at, t->slot, (size_t)size);
+  }
+  w_group_release_tasks(g);
+  return l;
+}
+W_RT void w_catch_call(void *out, WClo *fn, void (*call)(WClo *, void *), int64_t at, int64_t err, int64_t tag) {
+  WCatch c;
+  w_catch_init(&c);
+  WCatch **slot = w_catch_slot();
+  if (_setjmp(c.jb) == 0) {
+    WCatch *guard __attribute__((cleanup(w_catch_land))) = &c;
+    *slot = &c;
+    call(fn, (char *)out + at);
+    *slot = c.prev;
+    w_catch_end(&c);
+    *(int32_t *)((char *)out + tag) = 0;
+    return;
+  }
+  w_catch_release(&c);
+  if (c.cancel) w_cancel_unwind();   /* a cancellation passes through `catch` */
+  WStr *m = Str_from(c.msg, (int64_t)strlen(c.msg));
+  free(c.msg); w_caught_at(c.where);
+  *(WStr **)((char *)out + err) = m;
+  *(int32_t *)((char *)out + tag) = 1;
 }
 /* Wait for every task, then take the deadline off the timer thread (after
    this, nothing else touches the group). A cancelled joiner stops waiting
@@ -4345,6 +4739,7 @@ W_RT WChan *w_chan_new(int64_t cap, size_t esz, void (*edrop)(void *), void (*es
   pthread_mutex_init(&c->mu, NULL);
   return c;
 }
+W_RT WChan *w_chan_make(int64_t cap, const WElem *e, const char *where) { return w_chan_new(cap, (size_t)e->size, e->drop, e->share, where); }
 W_RT void Chan_drop(WChan *c) {
   if (!w_rc_dec(&c->rc)) return;
   if (c->edrop) for (int64_t i = 0; i < c->len; i++) c->edrop(c->buf + ((c->head + i) % c->cap) * c->esz);
@@ -4466,6 +4861,10 @@ W_RT bool w_chan_recv(WChan *c, void *out) {
     w_cancel_unwind();
   }
   return me.ok;
+}
+W_RT void w_chan_next(void *out, WChan *c, int64_t at, int64_t tag) {
+  bool ok = w_chan_recv(c, (char *)out + at);
+  *(int32_t *)((char *)out + tag) = ok ? 0 : 1;
 }
 
 W_RT void w_chan_close(WChan *c, const char *where) {
@@ -7200,6 +7599,48 @@ W_RT void w_update_end(void *p) {
   if (!s) return;
   w_current()->in_update = 0;
   w_shared_unlock(s);
+}
+/* the value is the Shared's own reference, switched to shared: any task may
+   read it */
+W_RT WShared *w_shared_make(void *v, const WElem *e) {
+  WShared *s = w_shared_new((size_t)e->size, e->drop, e->share);
+  if (e->share) e->share(v);
+  memcpy(s->v, v, (size_t)e->size);
+  return s;
+}
+W_RT void w_shared_read(void *out, WShared *s, const WElem *e, const char *where) {
+  w_shared_lock(s, where);
+  memcpy(out, s->v, (size_t)e->size);
+  if (e->dup) e->dup(out);
+  w_shared_unlock(s);
+}
+W_RT void w_shared_write(WShared *s, void *v, const WElem *e, const char *where) {
+  size_t n = (size_t)e->size;
+  max_align_t old[n / sizeof(max_align_t) + 1];
+  if (e->share) e->share(v);
+  w_shared_lock(s, where);
+  memcpy(old, s->v, n); memcpy(s->v, v, n);
+  w_shared_unlock(s);
+  if (e->drop) e->drop(old);
+}
+/* the function runs holding the lock, on its own reference to the value (so
+   it copies what it changes, and a panic or a cancellation in it leaves the
+   value as it was: the cleanup lets go of the lock); its result becomes the
+   value */
+W_RT void w_shared_change(void *out, WShared *s, WClo *fn, const WElem *e, void (*call)(WClo *, void *, void *), const char *where) {
+  WShared *u __attribute__((cleanup(w_update_end))) = w_update_begin(s, where);
+  size_t n = (size_t)e->size;
+  max_align_t held[2 * (n / sizeof(max_align_t) + 1)];
+  char *a = (char *)held, *old = a + (n / sizeof(max_align_t) + 1) * sizeof(max_align_t);
+  memcpy(a, u->v, n);
+  if (e->dup) e->dup(a);
+  call(fn, a, out);
+  if (e->share) e->share(out);
+  memcpy(old, u->v, n); memcpy(u->v, out, n);
+  if (e->dup) e->dup(out);
+  w_update_end(&u);
+  u = NULL;
+  if (e->drop) e->drop(old);
 }
 /* Callbacks from C (see ffi_callback_def in cgen.ml). C may call one only
    during its foreign call, on the same thread: that is the calling task's

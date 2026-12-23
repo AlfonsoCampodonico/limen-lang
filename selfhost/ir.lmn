@@ -61,6 +61,8 @@ pub struct DynEntry {
     pub fname: Str,
     pub params: List[types.Ty],
     pub ret: types.Ty,
+    // whether the function takes the place of `self` (`mut self`)
+    pub changes: Bool,
 }
 
 // A callback passed to C: the top-level function's C name, its Limen

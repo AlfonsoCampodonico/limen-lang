@@ -55,6 +55,7 @@ fn own() -> List[(Str, Bytes)] {
         ("grow.lmn", embed_bytes("grow.lmn")),
         ("hoist.lmn", embed_bytes("hoist.lmn")),
         ("hover.lmn", embed_bytes("hover.lmn")),
+        ("helpers.lmn", embed_bytes("helpers.lmn")),
         ("identity.lmn", embed_bytes("identity.lmn")),
         ("ids.lmn", embed_bytes("ids.lmn")),
         ("intset.lmn", embed_bytes("intset.lmn")),
