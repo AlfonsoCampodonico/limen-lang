@@ -2161,9 +2161,12 @@ static WIo w_vfs_rename(WCap *fs, WStr *from, WStr *to) {
       WVNode *x = a.node, *old = b.node;
       if (a.is_root || b.is_root) { bad = 1; e.kind = 1; snprintf(e.msg, sizeof e.msg, "fs: cannot rename the granted directory itself"); }
       else if (x != old) {
-        /* as rename(2), in the order Linux looks */
+        /* as rename(2), in the order the system looks: only Linux asks
+           first whether what is replaced holds what is moved */
         int err = x->dir && w_vfs_holds(x, b.dir) ? EINVAL
+#ifndef __APPLE__
           : old && old->dir && w_vfs_holds(old, a.dir) ? ENOTEMPTY
+#endif
           : old && x->dir && !old->dir ? ENOTDIR
           : old && !x->dir && old->dir ? EISDIR
           : old && old->nkids ? ENOTEMPTY : 0;
