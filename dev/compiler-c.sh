@@ -54,7 +54,37 @@ case "$1" in
         ;;
     esac
     [ -s "$src" ] || { echo "compiler-c.sh: no C at $2" >&2; exit 1; }
-    ${CC:-cc} ${OPT:--O3} -fwrapv -ffp-contract=off -fstack-clash-protection -fexceptions -w -DLIMEN_TOOL -o "$3" "$src" -lm
+    # limen holds its own runtime already compiled (selfhost/native.lmn,
+    # `prebuilt`), so that a build does not have to: the limen just built
+    # writes that C, and is linked again with the object in it. PREBUILT=no
+    # leaves it out, as an older limen's C does: that limen compiles it.
+    work=$(mktemp -d)
+    trap 'rm -rf "$work" ${tmp:+"$tmp"}' EXIT
+    flags="-fwrapv -ffp-contract=off -fstack-clash-protection -fexceptions -w"
+    ${CC:-cc} ${OPT:--O3} $flags -DLIMEN_TOOL -c -o "$work/limen.o" "$src"
+    ${CC:-cc} -o "$3" "$work/limen.o" -lm
+    exe=$(cd "$(dirname "$3")" && pwd)/$(basename "$3")
+    if [ "${PREBUILT:-yes}" != no ] && key=$(cd "$work" && "$exe" runtime-source runtime.c 2> /dev/null); then
+      ${CC:-cc} -O3 $flags -c -o "$work/runtime.o" "$work/runtime.c"
+      {
+        printf 'LIMEN-PREBUILT-RUNTIME-1 %s %s\n' "$key" "$(wc -c < "$work/runtime.o" | tr -d ' ')"
+        cat "$work/runtime.o"
+      } > "$work/prebuilt"
+      case "$(uname -s)" in
+        Darwin) section='__DATA,__limen_rt' ;;
+        *) section='.limen_rt,"a"' ;;
+      esac
+      # (a symbol of its own keeps the macOS linker from dropping it)
+      cat > "$work/prebuilt.s" <<ASM
+        .section $section
+        .globl _limen_prebuilt
+_limen_prebuilt:
+        .incbin "$work/prebuilt"
+ASM
+      [ "$(uname -s)" = Darwin ] || echo '        .section .note.GNU-stack,"",%progbits' >> "$work/prebuilt.s"
+      ${CC:-cc} -c -o "$work/prebuilt.o" "$work/prebuilt.s"
+      ${CC:-cc} -o "$3" "$work/limen.o" "$work/prebuilt.o" -lm
+    fi
     ls -la "$3"
     ;;
   check)

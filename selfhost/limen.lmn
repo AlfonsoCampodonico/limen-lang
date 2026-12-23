@@ -56,6 +56,7 @@ use macho
 use mc
 use mcp
 use native
+use obj
 use own
 use package
 use par
@@ -74,6 +75,7 @@ use scaffold
 use schemagen
 use sources
 use stamp
+use start
 use target
 use text
 use typecheck
@@ -252,6 +254,20 @@ fn main(root: Root) -> Int {
         ["spec"] => {
             cx.out.write(sources.spec())
             0
+        },
+        // for dev/compiler-c.sh, which compiles it into `limen`
+        ["runtime-source", file] => {
+            let (text, key) = native.runtime_source(sources.runtime())
+            match cx.fs.write(cx.place.locate(file), text) {
+                Ok(_) => {
+                    cx.out.print(key)
+                    0
+                },
+                Err(e) => {
+                    err.print("limen: cannot write {file}: {e}")
+                    2
+                },
+            }
         },
         ["explain", code] => match explain.explain(code.to_upper()) {
             Some(t) => {
@@ -2681,6 +2697,7 @@ fn unit_c(ds: lower.Decls, files: List[diag.Source], starts: List[List[Int]], te
     // sharing repeated calls makes the program faster, not the build: the
     // debug backend goes without
     let prog = if machine.name == "" { pure.cse(prog, false) } else { prog }
+    let prog = if machine.name == "" { prog } else { with_runner(prog) }
     let prog = { prog with fns: prog.fns.map(own.function) }
     let mut calls: Map[Str, Bool] = map()
     for n in uses.calls {
@@ -2712,9 +2729,13 @@ fn release_unit(ds: lower.Decls, files: List[diag.Source], starts: List[List[Int
         copied: uses.copied.sort(),
         lines: facts.of(prog, u, exported, uses.externs.map(|f| f.fname)),
         c: |known| {
+            let prog = if machine.name == "" { prog } else { with_runner(prog) }
             let shared = pure.cse(prog, false, Some(known.pure))
             let mut kept = exported
             kept[prog.main] = true
+            for f in start.names() {
+                kept[f] = true
+            }
             let p = own.program(if machine.name != "" { inline.program(shared, kept) } else { shared }, false, Some(known.borrowed))
             if machine.name != "" {
                 // the unit's copies of other modules' functions get names
@@ -2764,8 +2785,7 @@ fn native_c(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], pro
             None => mc.unit(ro, files, starts, prog.fns, exported, machine.tag, machine.types, machine.name, k, cores),
         }
         let o = { m.obj with debug: { m.obj.debug with dir: machine.dir } }
-        let written = if o.apple { macho.write(o) } else { elf.write(o) }
-        (written.to_str(), m.side, m.natives)
+        (object_text(o), m.side, m.natives)
     })
     let natives = parts.flat_map(|p| p.2)
     // the same thunk may be in two of them
@@ -2809,7 +2829,8 @@ fn native_c(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], pro
         let others = uses.externs + natives + whole.filter(|f| !defined.contains(f.fname))
         weak_thunks(cgen.unit_program(ro, files, starts, p, sources.runtime(), others.filter(|f| names.contains(f.fname)), beside, known))
     }
-    let entry = prog.main != "" || !prog.tests.is_empty() || !prog.benches.is_empty()
+    let starts_here = start.here(prog)
+    let entry = !starts_here && (prog.main != "" || !prog.tests.is_empty() || !prog.benches.is_empty())
     // with nothing left for C (no fallbacks or entry), the unit is its
     // objects alone. A library's unit has other functions in each program,
     // so each it leaves to C is a file of its own
@@ -2834,7 +2855,22 @@ fn native_c(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], pro
         Some(ks) => ks + left.map(|f| f.fname),
         None => sorted_set(uses.requests.map(lower.encode_request)),
     }
-    native.UnitC { c: side, calls: sorted_set(uses.calls), requests: asked, objs: parts.map(|p| p.0), thunks }
+    let main = if starts_here { [object_text(start.object(prog, machine.name))] } else { [] }
+    native.UnitC { c: side, calls: sorted_set(uses.calls), requests: asked, objs: parts.map(|p| p.0) + main, thunks }
+}
+
+// An object file's bytes, as the cache keeps them.
+fn object_text(o: obj.Obj) -> Str {
+    if o.apple { macho.write(o) } else { elf.write(o) }.to_str()
+}
+
+// The program with the function that runs its `main` (selfhost/start.lmn),
+// which it starts with instead.
+fn with_runner(prog: ir.Program) -> ir.Program {
+    match start.runner(prog) {
+        Some(f) => { prog with fns: prog.fns + [f], main: f.fname, main_ret: f.ret },
+        None => prog,
+    }
 }
 
 // The C of thunks of the program that stand alone, from any of its units.

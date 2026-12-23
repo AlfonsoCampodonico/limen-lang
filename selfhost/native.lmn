@@ -21,7 +21,7 @@
 // and reads these variables through the Env: CC, PATH, LIMEN_CACHE,
 // XDG_CACHE_HOME, HOME, DEVELOPER_DIR, LIMEN_OPENSSL, and those the key
 // includes (LIBRARY_PATH, CPATH, C_INCLUDE_PATH, SDKROOT,
-// MACOSX_DEPLOYMENT_TARGET). The C compiler sees only the variables the
+// MACOSX_DEPLOYMENT_TARGET), and LIMEN_BIN, which names `limen` itself. The C compiler sees only the variables the
 // Env grants, where the OCaml compiler passes its whole environment.
 use clocks
 use disk
@@ -47,7 +47,7 @@ pub struct Setting {
 }
 
 pub fn setting(env: Env, place: disk.Place) -> Setting {
-    let names = ["CC", "PATH", "LIMEN_CACHE", "XDG_CACHE_HOME", "HOME", "DEVELOPER_DIR", "LIMEN_OPENSSL", "LIBRARY_PATH", "CPATH", "C_INCLUDE_PATH", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "LIMEN_STAMP", "LIMEN_JOBS", "LIMEN_UNITS", "LIMEN_BACKEND", "LIMEN_MIRROR"]
+    let names = ["CC", "PATH", "LIMEN_CACHE", "XDG_CACHE_HOME", "HOME", "DEVELOPER_DIR", "LIMEN_OPENSSL", "LIBRARY_PATH", "CPATH", "C_INCLUDE_PATH", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "LIMEN_STAMP", "LIMEN_JOBS", "LIMEN_UNITS", "LIMEN_BACKEND", "LIMEN_MIRROR", "LIMEN_BIN"]
     let mut vars: Map[Str, Str] = map()
     for n in names {
         vars[n] = env.get(n) ?? ""
@@ -1788,7 +1788,7 @@ fn inlined(c: Str) -> Str {
 
 // A unit's C, or the part's split into pieces (keeping the functions its
 // `requests` name), ready to compile.
-fn unit_got(self: Builder, made: UnitC, entry: Str, split: Bool, decls: Str, ctx: Str, dir: Str) -> Option[Got] {
+fn unit_got(self: Builder, made: UnitC, entry: Str, split: Bool, ctx: Str, dir: Str) -> Option[Got] {
     // a unit's C is the same with TLS or without: the runtime has it,
     // and the program links OpenSSL (prepare)
     let cs = made.c
@@ -1820,7 +1820,7 @@ fn unit_got(self: Builder, made: UnitC, entry: Str, split: Bool, decls: Str, ctx
     let texts = pieces.map(|p| {
         // (a release build's static functions stay as they are: which to
         // inline is for -O3 to say)
-        let text = decls + if self.dev { inlined(p) } else { p }
+        let text = if self.dev { inlined(p) } else { p }
         (text, hash.md5_hex((text + "\0" + ctx).to_bytes()) + ".o")
     })
     let names = texts.map(|x| x.1) + blobs.map(|x| x.1)
@@ -1859,15 +1859,7 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
     if !n.make_dirs(fs, n.in_fs(udir)) || !n.make_dirs(fs, n.in_fs(tmp)) {
         return None
     }
-    let pch = self.precompiled(dir, object_mode() + self.header, [], tmp)
-    let use_pch = match pch {
-        Some(p) => ["-include-pch", p],
-        None => [],
-    }
-    // with the declarations precompiled, a unit is its own part alone
-    let decls = if pch.is_none() { object_mode() + self.header + "\n" } else { object_mode() }
-    let obj_argv = |c: Str, o: Str| n.compiler() + self.opt() + use_pch + c_flags() + ["-c", "-o", o, c]
-    let ctx = self.context(obj_argv("unit.c", "unit.o"))
+    let ctx = self.unit_context()
     let mut by_name: Map[Str, Unit] = map()
     for u in units {
         by_name[u.name] = u
@@ -1908,7 +1900,7 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
             // the object the debug backend made goes into the cache here too,
             // so hashing and writing it happens on every core
             let gots = par.tasks(missing, |m| match make(m.0, m.1) {
-                Some(u) => match self.unit_got(u, m.2, false, decls, ctx, dir) {
+                Some(u) => match self.unit_got(u, m.2, false, ctx, dir) {
                     Some(g) if self.keep_blobs(g, dir, tmp) => Some(g),
                     _ => None,
                 },
@@ -1963,7 +1955,7 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
             Some(g) => g,
             None => {
                 // its requests are the names of the functions to keep
-                let g = self.unit_got(part(requests)?, entry, true, decls, ctx, dir)?
+                let g = self.unit_got(part(requests)?, entry, true, ctx, dir)?
                 if !self.keep_blobs(g, dir, tmp) {
                     return None
                 }
@@ -1986,14 +1978,14 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
         Some(g) => plan.push(g),
         None => {},
     }
-    let (thunk_got, indexed) = self.thunk_objects(plan, thunks, dir, decls, ctx)?
+    let (thunk_got, indexed) = self.thunk_objects(plan, thunks, dir, ctx)?
     plan.push(thunk_got)
-    self.compiled(dir, plan, indexed, decls, obj_argv, tmp).map(|r| (r.0, r.1))
+    self.compiled(dir, plan, indexed, tmp).map(|r| (r.0, r.1))
 }
 
 // The thunks the units of `plan` call, as one more of its objects, and the
 // cache's entries for those made now, whose C `thunks` gives.
-fn thunk_objects(self: Builder, plan: List[Got], thunks: fn(List[ir.Fn]) -> Str, dir: Str, decls: Str, ctx: Str) -> Option[(Got, List[(Str, Str)])] {
+fn thunk_objects(self: Builder, plan: List[Got], thunks: fn(List[ir.Fn]) -> Str, dir: Str, ctx: Str) -> Option[(Got, List[(Str, Str)])] {
     let (n, fs) = (self.setting, self.fs)
     let udir = paths.concat(dir, "units")
     // the debug backend's thunks: each from the object the cache names,
@@ -2042,7 +2034,7 @@ fn thunk_objects(self: Builder, plan: List[Got], thunks: fn(List[ir.Fn]) -> Str,
             return None
         }
         let c = c.slice(self.runtime.len(), c.len())
-        let text = decls + if self.dev { inlined(c) } else { c }
+        let text = if self.dev { inlined(c) } else { c }
         Some((t, text, hash.md5_hex((text + "\0" + ctx).to_bytes()) + ".o", fns.map(|f| f.fname)))
     })
     for m in made_now {
@@ -2100,12 +2092,85 @@ fn runtime_object(self: Builder, argv: fn(Str, Str) -> List[Str], c: Str, out: S
     split || n.run_cc(exec, argv(c, out)).is_ok()
 }
 
+// How a unit's C is compiled, and what decides its object besides that C:
+// the compiler, its flags, and the declarations every unit starts with.
+fn unit_argv(self: Builder, more: List[Str], c: Str, o: Str) -> List[Str] {
+    self.setting.compiler() + self.opt() + more + c_flags() + ["-c", "-o", o, c]
+}
+
+fn unit_context(self: Builder) -> Str {
+    self.context(self.unit_argv([], "unit.c", "unit.o")) + "\0" + digest(object_mode() + self.header)
+}
+
+// ---------- the runtime that comes with limen ----------
+//
+// `limen` holds its runtime already compiled, for the machine it runs on: a
+// program it writes the machine code of then needs the C compiler only for
+// what is left in C, and to link. dev/compiler-c.sh puts it there, from the
+// C `limen runtime-source` writes. In the file of `limen` it is the line
+// `MARK KEY LENGTH`, then the object. KEY is the runtime's text's digest: a
+// `limen` whose object is of another text, or that has none, compiles the
+// runtime as it did.
+
+// (In two parts, so that this program's own strings do not hold it.)
+fn prebuilt_mark() -> Str {
+    ["LIMEN-PREBUILT", "RUNTIME-1"].join("-") + " "
+}
+
+// The C of the runtime `limen` comes with, and its key.
+pub fn runtime_source(runtime: Str) -> (Str, Str) {
+    let text = object_mode() + runtime
+    (text, digest(text))
+}
+
+// The runtime `limen` comes with, as an object in the cache `dir`. None
+// when it has none, or this build asks for one of its own: for another
+// machine, with a C compiler we know nothing of, for an older macOS, or one
+// that says which of its code ran.
+fn prebuilt(self: Builder, dir: Str, tmp: Str) -> Option[Str] {
+    let (n, fs) = (self.setting, self.fs)
+    let bin = n.var("LIMEN_BIN")
+    if bin == "" || self.fuzz || n.target.is_some() || n.var("MACOSX_DEPLOYMENT_TARGET") != "" || !["", "cc", "gcc", "clang"].contains(n.var("CC")) {
+        return None
+    }
+    let info = n.stat(fs, [bin]).get(bin)?
+    let key = runtime_source(self.runtime).1
+    let name = hash.md5_hex("prebuilt 1\0{key}\0{bin}\0{info.size}\0{clocks.modified_ms(info)}".to_bytes())
+    let at = paths.concat(dir, name + ".o")
+    if fs.exists(n.in_fs(at)) {
+        return Some(at)
+    }
+    // that it has none is remembered too: its file is large to search
+    let none = paths.concat(dir, name + ".noprebuilt")
+    if fs.exists(n.in_fs(none)) {
+        return None
+    }
+    let file = fs.read(n.in_fs(bin)) ?? ""
+    match object_in(file, prebuilt_mark() + key + " ") {
+        Some(o) if self.publish_text(at, o, tmp) => Some(at),
+        _ => {
+            let _ = self.write(none, "")
+            None
+        },
+    }
+}
+
+// The bytes in `file` after the line that is `mark` and their number.
+fn object_in(file: Str, mark: Str) -> Option[Str] {
+    let from = file.index_of(mark)? + mark.len()
+    let line = file.slice(from, (from + 20).min(file.len()))
+    let end = line.index_of("\n")?
+    let len = line.slice(0, end).parse_int()?
+    let start = from + end + 1
+    if len < 1 || start + len > file.len() { None } else { Some(file.slice(start, start + len)) }
+}
+
 // The objects of the units `plan`, after the runtime's, with what the cache
 // does not have compiled now and kept there; the libraries TLS needs, and
 // whether the program may use it. `entries`: files to keep beside the units'
-// entries, once the objects they name are in place. `decls`: what the C of
-// each starts with. None when it failed.
-fn compiled(self: Builder, dir: Str, plan: List[Got], entries: List[(Str, Str)], decls: Str, obj_argv: fn(Str, Str) -> List[Str], tmp: Str) -> Option[(List[Str], List[Str], Bool)] {
+// entries, once the objects they name are in place. None when it failed.
+// With nothing to compile, the C compiler is not started.
+fn compiled(self: Builder, dir: Str, plan: List[Got], entries: List[(Str, Str)], tmp: Str) -> Option[(List[Str], List[Str], Bool)] {
     let (n, exec, fs) = (self.setting, self.exec, self.fs)
     let udir = paths.concat(dir, "units")
     let mut objs: List[Str] = []
@@ -2131,14 +2196,23 @@ fn compiled(self: Builder, dir: Str, plan: List[Got], entries: List[(Str, Str)],
         }
         missing.push((text, key))
     }
+    // the runtime's declarations, which each file starts with, precompiled
+    // where the C compiler can
+    let pch = if missing.is_empty() { None } else { self.precompiled(dir, object_mode() + self.header, [], tmp) }
+    let decls = object_mode() + if pch.is_none() { self.header + "\n" } else { "" }
+    let use_pch = match pch {
+        Some(p) => ["-include-pch", p],
+        None => [],
+    }
+    let obj_argv = |c: Str, o: Str| self.unit_argv(use_pch, c, o)
     let shared = if missing.len() >= 16 { self.shared_decls(decls, obj_argv, tmp) } else { None }
     for (text, key) in missing {
         i = i + 1
         let f = paths.concat(tmp, "unit{i}.c")
         let o = paths.concat(tmp, "unit{i}.o")
         let (body, include) = match shared {
-            Some(h) if text.starts_with(decls) => (text.slice(decls.len(), text.len()), ["-include", h]),
-            _ => (text, []),
+            Some(h) => (text, ["-include", h]),
+            None => (decls + text, []),
         }
         if !self.write(f, body) {
             return None
@@ -2150,15 +2224,20 @@ fn compiled(self: Builder, dir: Str, plan: List[Got], entries: List[(Str, Str)],
         // the whole-program build gets it, or says why it cannot
         return None
     }
-    // the runtime, compiled once
+    // the runtime, which comes with `limen` or is compiled once
     let (tls_cflags, tls_libs) = if tls { n.openssl(fs, exec) } else { ([], []) }
+    let ours = if tls { None } else { self.prebuilt(dir, tmp) }
     let maker = self.for_runtime()
     let rt_argv = |c: Str, o: Str| maker.setting.compiler() + self.opt() + tls_cflags + c_flags() + ["-c", "-o", o, c]
     let rt_text = object_mode() + (if tls { tls_defines() + self.tls_text } else { "" }) + self.runtime
-    // only gcc can: its units have the declarations as text (`shared_decls`)
-    let parts = !self.dev && n.target.is_none() && (decls.len() >= 10000 || maker.setting.cc() == "gcc")
-    let rt_key = maker.cache_key(rt_text, rt_argv("prog.c", "prog.o") + if parts { runtime_parts("prog.o", "prog.o") } else { [] }) + ".o"
-    let rt = paths.concat(dir, rt_key)
+    let (rt, parts) = match ours {
+        Some(o) => (o, false),
+        None => {
+            // only gcc can
+            let parts = !self.dev && n.target.is_none() && (maker.setting.cc() == "gcc" || self.precompiled(dir, object_mode() + self.header, [], tmp).is_none())
+            (paths.concat(dir, maker.cache_key(rt_text, rt_argv("prog.c", "prog.o") + if parts { runtime_parts("prog.o", "prog.o") } else { [] }) + ".o"), parts)
+        },
+    }
     let rt_made = !fs.exists(n.in_fs(rt))
     if !rt_made {
         // kept from pruning while other builds write newer objects
@@ -2250,14 +2329,7 @@ pub fn release_objects(self: Builder, units: List[Unit], make: fn(Str, Option[Li
     if !n.make_dirs(fs, n.in_fs(udir)) || !n.make_dirs(fs, n.in_fs(tmp)) {
         return None
     }
-    let pch = self.precompiled(dir, object_mode() + self.header, [], tmp)
-    let use_pch = match pch {
-        Some(p) => ["-include-pch", p],
-        None => [],
-    }
-    let decls = if pch.is_none() { object_mode() + self.header + "\n" } else { object_mode() }
-    let obj_argv = |c: Str, o: Str| n.compiler() + self.opt() + use_pch + c_flags() + ["-c", "-o", o, c]
-    let ctx = self.context(obj_argv("unit.c", "unit.o"))
+    let ctx = self.unit_context()
     let mut by_name: Map[Str, Unit] = map()
     for u in units {
         by_name[u.name] = u
@@ -2330,7 +2402,7 @@ pub fn release_objects(self: Builder, units: List[Unit], make: fn(Str, Option[Li
             Some(l) => l,
             None => make(name, if (by_name.get(name)?).lib { Some(roots_of[name]) } else { None })?,
         }
-        match self.unit_got((l.c)(known), entry, false, decls, ctx, dir) {
+        match self.unit_got((l.c)(known), entry, false, ctx, dir) {
             Some(g) if self.keep_blobs(g, dir, tmp) => Some(g),
             _ => None,
         }
@@ -2342,11 +2414,11 @@ pub fn release_objects(self: Builder, units: List[Unit], make: fn(Str, Option[Li
     let mut entries = names.map(|k| (done[k].entry, done[k].text)).filter(|e| e.1 != "")
     if plan.any(|g| !g.thunks.is_empty()) {
         // a quick build's (selfhost/mc.lmn)
-        let (thunk_got, indexed) = self.thunk_objects(plan, thunks, dir, decls, ctx)?
+        let (thunk_got, indexed) = self.thunk_objects(plan, thunks, dir, ctx)?
         plan.push(thunk_got)
         entries = entries + indexed
     }
-    self.compiled(dir, plan, entries, decls, obj_argv, tmp)
+    self.compiled(dir, plan, entries, tmp)
 }
 
 fn digest_of(name: Str, copy_digest: fn(Str) -> Str, mut digests: Map[Str, Str]) -> Str {

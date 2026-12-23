@@ -14,7 +14,8 @@ sh bootstrap/build.sh          # _build/limen, and _build/limen.c, its C
 sha256 of its C, and builds it at `-O0` into `_build/seed/`. The seed then emits
 `selfhost/limen.lmn` as C. When that is the C it was built from, the
 compiler reproduces itself (the fixed point) and `_build/limen` is built
-from it at `-O3` with `-DLIMEN_TOOL` (`dev/compiler-c.sh bin`). When it is
+from it at `-O3` with `-DLIMEN_TOOL` (`dev/compiler-c.sh bin`, which also
+compiles the runtime and puts its object in `limen`). When it is
 not (the code generator changed since the seed), that C is built and asked
 again: two rounds then, and more than three is an error. The result must
 emit its own C once more. A `_build/limen` that already emits

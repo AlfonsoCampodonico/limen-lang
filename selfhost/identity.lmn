@@ -103,6 +103,7 @@ fn own() -> List[(Str, Bytes)] {
         ("schemagen.lmn", embed_bytes("schemagen.lmn")),
         ("sources.lmn", embed_bytes("sources.lmn")),
         ("stamp.lmn", embed_bytes("stamp.lmn")),
+        ("start.lmn", embed_bytes("start.lmn")),
         ("target.lmn", embed_bytes("target.lmn")),
         ("tokens.lmn", embed_bytes("tokens.lmn")),
         ("tidy.lmn", embed_bytes("tidy.lmn")),
