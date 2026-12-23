@@ -5410,6 +5410,10 @@ W_RT int w_connect_one(struct addrinfo *a, char *err, size_t en) {
   int fd = socket(a->ai_family, SOCK_STREAM, 0);
   if (fd < 0) { snprintf(err, en, "%s", strerror(errno)); return -1; }
   w_nonblock(fd);
+  /* as on accepted connections: without it a small write waits, up to 40 ms,
+     for the peer to acknowledge the one before, as after a TLS handshake */
+  int one = 1;
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
   if (connect(fd, a->ai_addr, a->ai_addrlen) == 0) return fd;
   if (errno != EINPROGRESS) { snprintf(err, en, "%s", strerror(errno)); close(fd); return -1; }
   for (;;) {
