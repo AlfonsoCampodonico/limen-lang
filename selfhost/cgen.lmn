@@ -932,11 +932,33 @@ fn float_op(op: ast.BinOp) -> Str {
     }
 }
 
+// EXPERIMENT: a line ending in `//%` stands for the wrapping operators
+fn wraps(self: Cg, sp: ast.Span) -> Str {
+    if sp.file < 0 || sp.file >= self.files.len() {
+        return ""
+    }
+    let t = self.files[sp.file].text
+    let mut i = sp.lo
+    while i < t.len() && t.slice(i, i + 1) != "\n" {
+        i = i + 1
+    }
+    if i >= 3 && t.slice(i - 3, i) == "//%" { "_W" } else { "" }
+}
+
 fn binop(mut self: Cg, op: ast.BinOp, t: types.Ty, a: Str, b: Str, sp: ast.Span) -> Str {
     match (t, op) {
-        (TInt, Add) | (TFloat, Add) => "({a} + {b})",
-        (TInt, Sub) | (TFloat, Sub) => "({a} - {b})",
-        (TInt, Mul) | (TFloat, Mul) => "({a} * {b})",
+        (TInt, Add) => "W_ADD{self.wraps(sp)}({a}, {b}, {self.where(sp)})",
+        (TInt, Sub) => "W_SUB{self.wraps(sp)}({a}, {b}, {self.where(sp)})",
+        (TInt, Mul) => "W_MUL{self.wraps(sp)}({a}, {b}, {self.where(sp)})",
+        (TFixed(true, n), Add) => "W_XADD{self.wraps(sp)}(int{n}_t, {a}, {b}, {self.where(sp)})",
+        (TFixed(true, n), Sub) => "W_XSUB{self.wraps(sp)}(int{n}_t, {a}, {b}, {self.where(sp)})",
+        (TFixed(true, n), Mul) => "W_XMUL{self.wraps(sp)}(int{n}_t, {a}, {b}, {self.where(sp)})",
+        (TFixed(false, n), Add) => "W_XADD{self.wraps(sp)}(uint{n}_t, {a}, {b}, {self.where(sp)})",
+        (TFixed(false, n), Sub) => "W_XSUB{self.wraps(sp)}(uint{n}_t, {a}, {b}, {self.where(sp)})",
+        (TFixed(false, n), Mul) => "W_XMUL{self.wraps(sp)}(uint{n}_t, {a}, {b}, {self.where(sp)})",
+        (TFloat, Add) => "({a} + {b})",
+        (TFloat, Sub) => "({a} - {b})",
+        (TFloat, Mul) => "({a} * {b})",
         (TInt, Div) => "w_div({a}, {b}, {self.where(sp)})",
         (TInt, Mod) => "w_mod({a}, {b}, {self.where(sp)})",
         (TInt, BitAnd) => "({a} & {b})",
@@ -1351,6 +1373,11 @@ fn rhs_into(mut self: Cg, ind: Str, dst: Str, t: types.Ty, r: ir.Rhs) {
             let a = self.atom(x)
             self.set(ind, dst, a)
         },
+        // EXPERIMENT: the counter of a loop is below its limit
+        Bin(Add, TInt, V(c), AInt(1), _) if c.name == "$i" => {
+            let a = self.atom(V(c))
+            self.set(ind, dst, "({a} + 1)")
+        },
         Bin(op, ty, x, y, sp) => {
             let b = self.atom(y)
             let a = self.atom(x)
@@ -1359,7 +1386,7 @@ fn rhs_into(mut self: Cg, ind: Str, dst: Str, t: types.Ty, r: ir.Rhs) {
         },
         Negate(TInt, x) => {
             let a = self.atom(x)
-            self.set(ind, dst, "(int64_t)(0 - (uint64_t){a})")
+            self.set(ind, dst, "W_NEG({a}, \"negation\")")
         },
         Negate(TFixed(_, n), x) => {
             let a = self.atom(x)

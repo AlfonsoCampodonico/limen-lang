@@ -560,7 +560,7 @@ fn be(bs: List[Int], at: Int, n: Int) -> Int {
     let mut v = 0
     let mut k = 0
     while k < n {
-        v = v * 256 + bs[at + k]
+        v = v * 256 + bs[at + k] //%
         k = k + 1
     }
     // a 4-byte value is signed; an 8-byte one already wrapped into Int

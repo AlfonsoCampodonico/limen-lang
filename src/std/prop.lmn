@@ -58,8 +58,8 @@ struct Source {
 
 // splitmix64's step and mix, on Int's wrapping arithmetic.
 fn mix(z: Int) -> Int {
-    let a = (z ^ z.shift_right_unsigned(30)) * -4658895280553007687
-    let b = (a ^ a.shift_right_unsigned(27)) * -7723592293110705685
+    let a = (z ^ z.shift_right_unsigned(30)) * -4658895280553007687 //%
+    let b = (a ^ a.shift_right_unsigned(27)) * -7723592293110705685 //%
     b ^ b.shift_right_unsigned(31)
 }
 
@@ -69,7 +69,7 @@ fn draw(mut src: Source, n: Int) -> Int {
     let v = match src.replay {
         Some(r) => if i < r.len() { r[i].min(n - 1).max(0) } else { 0 },
         None => {
-            src.state = src.state + -7046029254386353131
+            src.state = src.state + -7046029254386353131 //%
             mix(src.state).shift_right_unsigned(1) % n
         },
     }
@@ -910,10 +910,10 @@ fn compared_ints(mut src: Source) -> Option[(Int, Int)] {
 
 fn changed_int(mut src: Source, n: Int) -> Int {
     match draw(mut src, 7) {
-        0 => n + 1 + draw(mut src, 16),
-        1 => n - 1 - draw(mut src, 16),
+        0 => n + 1 + draw(mut src, 16), //%
+        1 => n - 1 - draw(mut src, 16), //%
         2 => n ^ (1 << draw(mut src, 64)),
-        3 => 0 - n,
+        3 => 0 - n, //%
         4 => pick(mut src, interesting()),
         5 => int_of(mut src, 100),
         _ => match compared_ints(mut src) {
