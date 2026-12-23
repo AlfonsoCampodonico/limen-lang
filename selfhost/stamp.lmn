@@ -136,7 +136,7 @@ pub fn slot(self: Config, fs: Fs, command: Str, flags: List[Str], file: Str) -> 
     }
     let id = identity.digest()
     let place = n.place
-    let vars = ["LIMEN_CACHE", "XDG_CACHE_HOME", "HOME"] + if command == "check" { [] } else { ["CC", "LIMEN_OPENSSL"] + native.key_vars() }
+    let vars = ["LIMEN_CACHE", "XDG_CACHE_HOME", "HOME"] + if command == "check" { [] } else { ["CC", "LIMEN_LINK", "LIMEN_OPENSSL"] + native.key_vars() }
     let named = [magic(), id, place.root, place.absolute(place.cwd), command] + flags + ["", file] + vars.map(|v| v + "=" + n.var(v))
     let key = hash.md5_hex(named.join("\0").to_bytes())
     { off with path: Some(paths.concat(dir, key)), identity: id }

@@ -14,7 +14,8 @@
       ]
     },
     {
-      "name": "a development build starts the C compiler to link, and for nothing else",
+      "name": "a development build starts the C compiler to link on macOS, and for nothing else",
+      "only": "darwin",
       "run": [
         "sh",
         "-c",
@@ -27,18 +28,60 @@
       "stdout": "ends with 7\n7\nerror: asked to\n1\nlink\nlink\n"
     },
     {
-      "name": "so does a quick one",
+      "name": "a development build needs no C compiler on Linux",
       "only": "linux",
       "run": [
         "sh",
         "-c",
-        "unset CC; : > asked; rm -rf own-cache; PATH=@CASE@/bin:$PATH limen build --quick main.lmn -o p2 && ./p2; echo $?; PATH=@CASE@/bin:$PATH limen build --quick fails.lmn -o p2 && ./p2 2>&1; echo $?; cat asked"
+        "unset CC; l=$(command -v limen); rm -rf own-cache; PATH=/none \"$l\" build --dev main.lmn -o p1 && ./p1; echo $?; PATH=/none \"$l\" build --dev fails.lmn -o p1 && ./p1 2>&1; echo $?"
       ],
       "env": {
         "LIMEN_CACHE": "@CASE@/own-cache"
       },
       "exit": 0,
-      "stdout": "ends with 7\n7\nerror: asked to\n1\nlink\nlink\n"
+      "stdout": "ends with 7\n7\nerror: asked to\n1\n"
+    },
+    {
+      "name": "nor does a quick one",
+      "only": "linux",
+      "run": [
+        "sh",
+        "-c",
+        "unset CC; l=$(command -v limen); rm -rf own-cache; PATH=/none \"$l\" build --quick main.lmn -o p1 && ./p1; echo $?; PATH=/none \"$l\" build --quick fails.lmn -o p1 && ./p1 2>&1; echo $?"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "exit": 0,
+      "stdout": "ends with 7\n7\nerror: asked to\n1\n"
+    },
+    {
+      "name": "LIMEN_LINK=cc has it link",
+      "only": "linux",
+      "run": [
+        "sh",
+        "-c",
+        "unset CC; : > asked; rm -rf own-cache; export LIMEN_LINK=cc; PATH=@CASE@/bin:$PATH limen build --dev main.lmn -o p1 && ./p1; echo $?; PATH=@CASE@/bin:$PATH limen build --quick main.lmn -o p1 && ./p1; echo $?; cat asked"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "exit": 0,
+      "stdout": "ends with 7\n7\nends with 7\n7\nlink\nlink\n"
+    },
+    {
+      "name": "a program is put in place of one that runs",
+      "only": "linux",
+      "run": [
+        "sh",
+        "-c",
+        "unset CC; rm -rf own-cache; cp $(command -v sleep) p4; ./p4 5 & limen build --dev main.lmn -o p4 && ./p4; echo $?; kill $!"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "exit": 0,
+      "stdout": "ends with 7\n7\n"
     },
     {
       "name": "a test binary starts without C of its own",

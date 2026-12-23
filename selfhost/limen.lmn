@@ -1142,7 +1142,7 @@ fn built(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, need: St
         err.write("limen: --quick works only on Linux for now; build without it on this machine\n")
         return Err(2)
     }
-    let builder = native.Builder { setting: n, exec, fs, dev: m.dev, fuzz: m.fuzz, runtime: sources.runtime(), header: sources.runtime_header(), tls_text: sources.tls(), ui_mac: sources.ui_mac(), ui_gtk: sources.ui_gtk(), mimalloc: sources.mimalloc(), quick: false, tests: m.for_test, say: |s| err.write(s), nonce: "{rand.int(0, 1 << 30)}-{rand.int(0, 1 << 30)}" }
+    let builder = native.Builder { setting: n, exec, fs, dev: m.dev, fuzz: m.fuzz, runtime: sources.runtime(), header: sources.runtime_header(), tls_text: sources.tls(), ui_mac: sources.ui_mac(), ui_gtk: sources.ui_gtk(), mimalloc: sources.mimalloc(), quick: false, made_for: "", tests: m.for_test, say: |s| err.write(s), nonce: "{rand.int(0, 1 << 30)}-{rand.int(0, 1 << 30)}" }
     let exe = output(file, m)
     // an unchanged program's build is found by its stamp, without its C
     let slot = if stamped(m) { cx.stamps.slot(fs, "build", stamp_flags(m) + target.key(m.on, env), file) } else { cx.stamps.no_slot(fs, file) }
@@ -1240,7 +1240,7 @@ fn unchecked() -> Int {
 fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, need: Str, slot: stamp.Slot, f: Front, plan: Option[Plan]) -> Result[Built, Int] {
     let (out, err, fs) = (cx.out, cx.err, cx.fs)
     let n = { native.setting(env, cx.place) with target: m.on }
-    let builder = native.Builder { setting: n, exec, fs, dev: m.dev, fuzz: m.fuzz, runtime: sources.runtime(), header: sources.runtime_header(), tls_text: sources.tls(), ui_mac: sources.ui_mac(), ui_gtk: sources.ui_gtk(), mimalloc: sources.mimalloc(), quick: false, tests: m.for_test, say: |s| err.write(s), nonce: "{rand.int(0, 1 << 30)}-{rand.int(0, 1 << 30)}" }
+    let builder = native.Builder { setting: n, exec, fs, dev: m.dev, fuzz: m.fuzz, runtime: sources.runtime(), header: sources.runtime_header(), tls_text: sources.tls(), ui_mac: sources.ui_mac(), ui_gtk: sources.ui_gtk(), mimalloc: sources.mimalloc(), quick: false, made_for: "", tests: m.for_test, say: |s| err.write(s), nonce: "{rand.int(0, 1 << 30)}-{rand.int(0, 1 << 30)}" }
     let exe = output(file, m)
     if !f.errors.is_empty() {
         if m.json {
@@ -1372,6 +1372,7 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, ne
         let tmp = exe + ".units-" + nonce
         // the units' functions as machine code (selfhost/mc.lmn)
         let machine = if wants_native(n, m.on) { native_for(n, m.on, exec, env) } else { "" }
+        let builder = { builder with made_for: machine }
         let backend = if machine != "" { "native" } else { "c" }
         let (m0, k0) = match plan {
             Some(p) => (p.memo, p.known),
@@ -1532,7 +1533,7 @@ fn release(cx: Ctx, builder: native.Builder, c: typecheck.Checked, f: Front, pla
     let starts = diag.starts(f.files)
     // (a quick build has little C to compile)
     let chosen = if machine != "" { None } else { builder.prefers_clang(tmp) }
-    let builder = chosen ?? builder
+    let builder = { chosen ?? builder with made_for: machine }
     let how = if machine != "" {
         Machine { name: machine, tag: thunk_tag(machine), types: lower.type_digests(ds.ro), dir: "" }
     } else {

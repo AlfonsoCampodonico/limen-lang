@@ -938,11 +938,15 @@ Done:
   machine runs the C compiler only to link: 0.13 s instead of 1.1 s for a
   development build, and 0.12 s instead of 2.1 s with `--quick`. (Not yet
   for programs that use TLS, whose runtime is still compiled.)
+- On Linux `limen` links development and `--quick` builds itself
+  (selfhost/link.lmn), so a small program is built with no C compiler on
+  the machine. Programs that use TLS or a C library are still linked by it.
 
 Next, in order:
 
-- Development and `--quick` builds with no C compiler at all: a linker of
-  our own, Linux first, then the operations still left to C.
+- Development and `--quick` builds with no C compiler at all: the
+  operations still left to C, TLS and C libraries, then linking on macOS,
+  where the linker also has to sign.
 - Keep the declarations' check between builds, and load modules from a
   cache of their own.
 - Prefer clang for dev builds where both C compilers are installed. On

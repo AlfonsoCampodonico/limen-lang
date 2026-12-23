@@ -66,6 +66,15 @@ case "$1" in
     exe=$(cd "$(dirname "$3")" && pwd)/$(basename "$3")
     if [ "${PREBUILT:-yes}" != no ] && key=$(cd "$work" && "$exe" runtime-source runtime.c 2> /dev/null); then
       ${CC:-cc} -O3 $flags -c -o "$work/runtime.o" "$work/runtime.c"
+      # on arm64 gcc's atomics are functions of libgcc.a, which a program
+      # limen links itself does not have: they go in the object
+      case "$(uname -sm)" in
+        "Linux aarch64")
+          if ${CC:-cc} -r -nostdlib -o "$work/whole.o" "$work/runtime.o" -lgcc; then
+            mv "$work/whole.o" "$work/runtime.o"
+          fi
+          ;;
+      esac
       {
         printf 'LIMEN-PREBUILT-RUNTIME-1 %s %s\n' "$key" "$(wc -c < "$work/runtime.o" | tr -d ' ')"
         cat "$work/runtime.o"

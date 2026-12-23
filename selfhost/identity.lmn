@@ -65,6 +65,7 @@ fn own() -> List[(Str, Bytes)] {
         ("layout.lmn", embed_bytes("layout.lmn")),
         ("lexer.lmn", embed_bytes("lexer.lmn")),
         ("limen.lmn", embed_bytes("limen.lmn")),
+        ("link.lmn", embed_bytes("link.lmn")),
         ("lint.lmn", embed_bytes("lint.lmn")),
         ("lir.lmn", embed_bytes("lir.lmn")),
         ("load.lmn", embed_bytes("load.lmn")),
