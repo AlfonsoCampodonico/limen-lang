@@ -69,6 +69,8 @@ static NSMutableDictionary<NSNumber *, LimenUi *> *ui_all;
 
 // The first of an icon's two names is Apple's.
 static UIImage *ui_icon(NSString *names) { return [UIImage systemImageNamed:[names componentsSeparatedByString:@" "].firstObject]; }
+// a place's title without the tabs that say how far in it is
+static NSString *ui_flat(NSString *s) { return [s stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"\t"]]; }
 
 // ---------- windows ----------
 
@@ -1107,8 +1109,6 @@ static void ui_search(LimenWin *w) {
 - (void)close { ui_event(0, 0, self.win, ""); }
 @end
 
-// a place's title without the tabs that say how far in it is
-static NSString *ui_flat(NSString *s) { return [s stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"\t"]]; }
 static UINavigationController *ui_screen(LimenWin *w, NSString *title) {
   LimenScreen *s = [[LimenScreen alloc] init];
   s.win = w.ident;
