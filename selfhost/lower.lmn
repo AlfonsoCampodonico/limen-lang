@@ -3310,6 +3310,8 @@ pub fn lower_unit(ds: Decls, tests: Bool, unit: Option[Str], roots: Option[List[
     let field = |p: ast.Param| match p.ty.desc {
         TyName("Fs", _) => "fs",
         TyName("Rand", _) => "rand",
+        TyName("Net", _) => "virtual net",
+        TyName("Listen", _) => "virtual listen",
         _ => "clock",
     }
     let mut test_names: List[ir.Test] = []
@@ -3318,7 +3320,7 @@ pub fn lower_unit(ds: Decls, tests: Bool, unit: Option[Str], roots: Option[List[
         for d in ds.tests {
             if !d.bench {
                 let c = lx.instance(d.name, [])
-                test_names.push(ir.Test { cname: c, fields: d.params.map(field), virtual: d.virtual })
+                test_names.push(ir.Test { cname: c, fields: d.params.map(field), virtual: !d.virtual.is_empty() })
             }
         }
         for d in ds.tests {

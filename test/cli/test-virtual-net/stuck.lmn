@@ -1,0 +1,12 @@
+// Both ends wait for the other: a deadlock, not a test that hangs.
+test "both wait" (net: virtual Net, listen: virtual Listen) {
+    let l = listen.on("a:1") ?? panic("listen")
+    let _ = group g {
+        g.go(|| {
+            let s = l.accept() ?? panic("accept")
+            let _ = s.read()
+        })
+        let c = net.connect("a:1") ?? panic("connect")
+        let _ = c.read()
+    }
+}

@@ -1,0 +1,4 @@
+test "a" (net: Net) {}
+test "b" (net: virtual Net, clock: Clock) {}
+bench "c" (l: virtual Listen) {}
+test "d" (a: virtual Net, b: virtual Net) {}

@@ -2025,7 +2025,7 @@ test "adds small numbers" {
 ```
 
 - `test "name" { ... }` is a top-level item. Tests get no `root`, so by default they cannot do I/O; they can use groups and channels, and fakes through interfaces.
-- A test can ask the runner for capabilities, by declaring them like parameters: `fs: Fs` is a fresh, empty, writable temporary directory, removed when the test ends, `clock: Clock` is the real clock, and `rand: Rand` is seeded, so it gives the same numbers every run (others with `limen test --seed N`). `clock: virtual Clock` asks for a clock on virtual time instead (below). Each at most once; anything else is E0306.
+- A test can ask the runner for capabilities, by declaring them like parameters: `fs: Fs` is a fresh, empty, writable temporary directory, removed when the test ends, `clock: Clock` is the real clock, and `rand: Rand` is seeded, so it gives the same numbers every run (others with `limen test --seed N`). `clock: virtual Clock` asks for a clock on virtual time instead, and `net: virtual Net` and `listen: virtual Listen` for a network in memory (both below). Each at most once; anything else is E0306.
 
 ```
 test "saves the config" (fs: Fs) {
@@ -2059,13 +2059,40 @@ test "gives up after five seconds" (clock: virtual Clock) {
 - The clock starts at 2026-01-01T00:00:00Z: `clock.now_ms()` is `1767225600000` when the test starts, every run, and `clock.now_ns()` is that times a million.
 - It does not move while any task of the test can go on. When every task is waiting (on `clock.sleep`, a `clock.after` arm, a group's deadline, a channel or a group), the clock jumps to the earliest timer and that timer rings: its sleep returns, its `select` arm is chosen or its group's deadline passes. Then the woken tasks run until every task is waiting again, and the next timer rings. So a test that sleeps for an hour finishes at once, and `now_ms` afterwards is exactly an hour later.
 - Timers ring one at a time, in a fixed order: the earliest first, and of two set for the same instant, the one set first (a `sleep(5000)` started before a `select` with `clock.after(5000)` returns first, so a message it then sends wins). The next timer, even one due at the same instant, rings only once every task is waiting again. The tasks of such a test take turns on one thread in the order they become ready, so the same test does the same thing every run.
-- Work does not take time: while a task computes, writes files or calls C, the clock stands still. The same holds for a task waiting on real I/O (a socket, stdin): no timer rings until it has its data, since only the outside world can wake it. A test cannot take `Net`, `Listen` or `Stdin`, so in practice its tasks only ever wait on each other and on timers.
+- Work does not take time: while a task computes, writes files or calls C, the clock stands still. The same holds for a task waiting on real I/O (a socket, stdin): no timer rings until it has its data, since only the outside world can wake it. A test cannot take the real `Net` or `Listen`, or `Stdin`, so in practice its tasks only ever wait on each other and on timers.
 - When every task is waiting and no timer is set, nothing can ever wake one: the test fails with `all tasks are blocked (deadlock)`, as a program does.
 - Only `limen test` runs code on virtual time, and only in tests that ask for it; `limen run` and `limen build` always use the real clock, as do tests that take `clock: Clock`.
 - `limen test FILE` runs every test, each isolated, and prints `ok` (with the time it took) or `FAIL` with the panic message and location; it exits with status 1 if any test fails. The tests run as native code, built without optimisation (section 17); `--native`, the default, is still accepted.
 - `--run TEXT` runs only the tests (and benchmarks) whose name contains `TEXT`. `--json` prints one JSON object instead, for tools and agents: `{"tests": [{"name", "ok", "message"?, "where"?, "seconds"}], "benches": [...], "passed", "failed", "seconds"}`; a test's own output is left out of it.
 - Test names must be unique (E0106). Tests are type-checked by `limen check` and ignored by `limen run` and `limen build`.
 - **The whole project.** `limen test` with no FILE tests every `.lmn` file under the directory of the nearest limen.toml at or above the working directory: every subdirectory, except those whose names start with `.` and those holding a limen.toml of their own (another package), links not followed, in sorted order. Each file is built and tested as `limen test FILE` would, as its own program, so a module's tests run too (when a file is loaded as another's module, its tests are left out). A test is named by its file, as the working directory reaches it, and its name: `ok    util/more.lmn: bang (2ms)`; one summary closes the report, `5 tests in 3 files, 1 failed (1.20s)`, and the status is 1 if anything failed. A file that does not check counts as one failure, `FAIL  examples/broken.lmn` with its count of errors, its diagnostics on stderr, and the other files are still tested; a diagnostic two files share, in a module both use, is said once. `--run`, `--json` and `--bench` work across the project: with `--json` each test and benchmark has a `"file"`, and `"errors"` lists the files that do not check, `{"file", "diagnostics"}` as `limen check --json` gives them. `--coverage` takes a FILE.
+
+### A network in memory
+
+```
+use http
+use time
+
+test "gives up on a slow API" (net: virtual Net, listen: virtual Listen, clock: virtual Clock) {
+    let l = listen.on("api.internal:80") ?? panic("cannot listen")
+    let _ = group g {
+        g.go(|| http.serve(l, 1, |r| {
+            clock.sleep(60000)
+            http.text(200, "late")
+        }))
+        let r = time.within(clock, 5000, || http.get(net, "http://api.internal/"))
+        assert(r.is_err())
+    }
+}
+```
+
+- `net: virtual Net` and `listen: virtual Listen` give a test a network that only it is on. They are ordinary `Net` and `Listen` values that hold every address, so the code under test, and `http`, `http2`, `websocket`, `grpc`, `postgres`, `mysql`, `redis` and `kube`, run on them unchanged; `only`, `revocable`, `trusting`, `presenting` and `offering` work as usual. No socket is opened and nothing outside the process is reached. The two are on the same network, and a test may take either alone.
+- Any name can be listened on, `api.internal:443` as well as `127.0.0.1:0`. Connecting to a name nothing has listened on fails with `cannot resolve NAME`, and to a port nobody listens on now with `Connection refused`; an IP address and `localhost` always resolve. `localhost`, `127.0.0.1` and `[::1]` are one host, and a listener on `0.0.0.0` or `[::]` is reached there, not by other names. Port `0` picks the first free port from 49152. An address taken is `Address already in use`.
+- TLS is real: `listen.on_tls` takes a certificate and `net.trusting` the authority to check it with, and a certificate for another name is refused.
+- The test runs on virtual time, whether it takes `clock: virtual Clock` or not, so a timeout needs no waiting and a run repeats exactly. It cannot take the real `clock: Clock` as well, and a `bench` cannot take a virtual network (E0306). Data arrives as soon as it is written. A connection holds up to 256 KiB that has not been read; past that `write` waits for the reader.
+- Waiting on this network is waiting on the test's own tasks. When a client and a server both wait for the other, the test fails with `all tasks are blocked (deadlock)` instead of hanging.
+- A listener is closed once nothing will use it again, as a real one is: when a test only connects to it, `l.close()` at the end keeps it open until then.
+- There is no UDP on it, so no `quic` or `http3`: `net.udp` and `listen.udp` return an error that says so.
 
 ### Table tests
 
@@ -2314,7 +2341,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0303 | bad `main` signature |
 | E0304 | no longer reported: functions can be stored in fields (section 4) |
 | E0305 | channel, `Atomic` or `Shared` stored in a field, or in a type argument of a struct or enum |
-| E0306 | a test parameter that is not `fs: Fs`, `clock: Clock` or `clock: virtual Clock`, or a bench that takes `virtual Clock` |
+| E0306 | a test parameter that is not `fs: Fs`, `clock: Clock`, `clock: virtual Clock`, `rand: Rand`, `net: virtual Net` or `listen: virtual Listen`; the real clock beside a virtual network; or a bench that takes something `virtual` |
 | E0310 | misuse of a group handle |
 | E0311 | `return` or `?` leaving a group |
 | E0312 | the function given to a `Shared` value's `update` can wait (a channel, `select`, `group`, `sleep`, stdin, a socket, a program, or another `Shared`) |
@@ -2383,7 +2410,7 @@ param      = IDENT ":" type ;
 fnparams   = fnparam { sep fnparam } [ "," ] ;
 fnparam    = [ "mut" ] IDENT ":" type ;          (* not in a test's parameters *)
 tparams    = tparam { sep tparam } [ "," ] ;
-tparam     = param | IDENT ":" "virtual" "Clock" ;             (* a clock on virtual time *)
+tparam     = param | IDENT ":" "virtual" ( "Clock" | "Net" | "Listen" ) ;   (* a clock on virtual time, a network in memory *)
 struct     = "struct" IDENT [ bgenerics ] "{" [ field { sep field } [ sep ".." ] [ "," ] | ".." [ "," ] ] "}" ;
 field      = { attr } [ "pub" ] IDENT ":" type { attr }   (* the attributes after it on the type's line *)
            | [ "pub" ] [ IDENT "." ] UPPER [ "[" typearg { "," typearg } "]" ] ;   (* an embedded struct *)

@@ -1947,19 +1947,35 @@ fn test_params(mut st: env.State, sigs: List[Fn]) {
             let mut seen: List[types.Ty] = []
             for (p, t) in d.params.zip(f.sig.params) {
                 let t = st.subst.repr(t)
+                let virtual = match t {
+                    TCap(n) => d.virtual.contains(n),
+                    _ => false,
+                }
                 match t {
+                    // on a network of its own a test runs on virtual time
+                    TCap("Clock") if !virtual && !seen.contains(t) && !d.virtual.is_empty() => {
+                        seen.push(t)
+                        st.report(diag.error("E0306", p.span, "a test with a virtual network cannot take the real clock").note("its tasks run on virtual time, so that a timeout needs no waiting; write `{p.name}: virtual Clock`"))
+                    },
                     TCap("Fs") | TCap("Clock") | TCap("Rand") if !seen.contains(t) => seen.push(t),
+                    TCap("Net") | TCap("Listen") if !seen.contains(t) => {
+                        seen.push(t)
+                        if !virtual {
+                            st.report(diag.error("E0306", p.span, "a test cannot take the real `{st.show(t)}`").note("write `{p.name}: virtual {st.show(t)}` for a network in memory that only this test is on"))
+                        }
+                    },
                     TErr => {},
                     _ => {
                         let message = if seen.contains(t) { "a test can take `{st.show(t)}` only once" } else { "a test cannot take `{st.show(t)}`" }
-                        st.report(diag.error("E0306", p.span, message).note("a test can take `fs: Fs` (a fresh temporary directory), `clock: Clock` and `rand: Rand` (seeded, so a run repeats); pass anything else through an interface"))
+                        st.report(diag.error("E0306", p.span, message).note("a test can take `fs: Fs` (a fresh temporary directory), `clock: Clock`, `rand: Rand` (seeded, so a run repeats), and `net: virtual Net` and `listen: virtual Listen` (a network in memory); pass anything else through an interface"))
                     },
                 }
             }
         }
         // a bench measures real time
-        if d.bench && d.virtual {
-            st.report(diag.error("E0306", d.span, "a bench cannot take a virtual clock").note("a bench is timed on the real clock; take `clock: Clock`"))
+        if d.bench && !d.virtual.is_empty() {
+            let (what, note) = if d.virtual.contains("Clock") { ("clock", "a bench is timed on the real clock; take `clock: Clock`") } else { ("network", "a virtual network runs on virtual time, and a bench is timed on the real clock") }
+            st.report(diag.error("E0306", d.span, "a bench cannot take a virtual {what}").note(note))
         }
     }
 }

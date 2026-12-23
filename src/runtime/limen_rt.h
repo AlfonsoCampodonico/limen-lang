@@ -1103,6 +1103,7 @@ W_RT void w_usage(const char *m);
 W_RT void w_init(int argc, char **argv);
 W_RT WCap *w_root(void);
 W_RT WCap *Cap_root_field(WCap *root, const char *f);
+extern bool w_mem_net;   /* a test's `virtual Net`: connections are in memory */
 
 /* Rand. Without --seed every number comes from the operating system's
    cryptographically secure generator (arc4random_buf on macOS, getrandom on
