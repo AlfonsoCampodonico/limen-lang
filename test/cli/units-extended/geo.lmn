@@ -1,0 +1,11 @@
+pub struct P {
+    pub x: Int,
+}
+
+pub fn area(p: P) -> Int {
+    let a = p.x * p.x
+    let b = a + 1
+    let c = b + 1
+    let d = c + 1
+    a + d
+}

@@ -1,0 +1,14 @@
+use json
+
+struct A {
+    x: Int,
+}
+
+struct C {
+    z: Int,
+}
+
+pub fn go() -> Str {
+    let c = C { z: 5 }
+    json.encode(A { x: 1 }) + "{c.z}"
+}

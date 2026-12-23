@@ -12,8 +12,7 @@
 // Result[T, Str]`, built from the helpers at the end of json.lmn; for a
 // type that holds itself also `json.step$N`, its decoder a step at a time. Each use is pointed at a wrapper,
 // `json.encode$N` or `json.decode$N`, and the program is checked again with
-// the new functions. The functions come out in the order src/derive.ml
-// writes them, so both compilers emit the same C.
+// the new functions. N is a digest of the type (`tag`).
 //
 // `yaml.encode(x)` and `yaml.decode(s)` are written by the same walk, into
 // the yaml module, over `yaml.Node` in place of `json.Value`: yaml.lmn has
@@ -40,6 +39,7 @@ use ast
 use deriving
 use diag
 use env
+use hash
 use ids
 use typecheck
 use types
@@ -117,12 +117,11 @@ struct Gen {
     refined: List[Str],
     // the types with `@encode` or `@decode`, by name
     convs: Map[Str, Conv],
-    // a type, shown, and its number
-    names: Map[Str, Int],
+    // a type, shown, and what the names of its functions end with (`tag`)
+    names: Map[Str, Str],
     // `cyclic`'s and `plain`'s answers, by type shown (`classify`)
     cyc: Map[Str, Bool],
     pln: Map[Str, Bool],
-    count: Int,
     // the functions written, in order
     out: List[ast.Item],
     subst: types.Subst,
@@ -133,6 +132,15 @@ struct Gen {
 struct Fail {
     what: Str,
     g: Gen,
+}
+
+// What the names of the functions written for `key` (a type, or a use at a
+// type) end with, `$N` in the comments here: a digest of it. A number in the
+// order of the uses would change when a use is added before it, and the
+// object a development build keeps of another module would go on calling the
+// number it had, by then another type's function.
+fn tag(key: Str) -> Str {
+    hash.md5_hex(key.to_bytes()).slice(0, 12)
 }
 
 fn ex(g: Gen, d: ast.ExprDesc) -> ast.Expr {
@@ -499,8 +507,7 @@ fn coders(g: Gen, t: types.Ty) -> Result[((Str, Str), Gen), Fail] {
     }
     let key = show(g, t)
     let mut g = classify(g, t)
-    g.count = g.count + 1
-    let k = g.count
+    let k = tag(key)
     g.names[key] = k
     let put = names_of(g, t).0
     let from = jf(g, "from${k}")
@@ -560,7 +567,7 @@ fn names_of(g: Gen, t: types.Ty) -> (Str, Str) {
         TNamed(n, []) if n == jf(g, g.vt) => (jf(g, "of_value"), jf(g, "from_itself")),
         TNamed(n, []) if g.other != "" && n == g.other => (jf(g, "of_other"), jf(g, "from_other")),
         _ => {
-            let k = g.names.get(show(g, t)) ?? 0
+            let k = g.names.get(show(g, t)) ?? ""
             let kind = if plain(g, t) { "to" } else { "put" }
             (jf(g, "{kind}${k}"), jf(g, "from${k}"))
         },
@@ -568,7 +575,7 @@ fn names_of(g: Gen, t: types.Ty) -> (Str, Str) {
 }
 
 fn step_of(g: Gen, t: types.Ty) -> Str {
-    let k = g.names.get(show(g, t)) ?? 0
+    let k = g.names.get(show(g, t)) ?? ""
     jf(g, "step${k}")
 }
 
@@ -1069,8 +1076,7 @@ fn row_coders(g: Gen, t: types.Ty) -> Result[((Str, Str), Gen), Fail] {
         }
     }
     let mut g = g
-    g.count = g.count + 1
-    let k = g.count
+    let k = tag(key)
     g.names[key] = k
     let reader = jf(g, "row${k}")
     let writer = jf(g, "values${k}")
@@ -1434,8 +1440,7 @@ fn proto_coders(g: Gen, t: types.Ty) -> ((Str, Str, Int), Gen) {
         None => {},
     }
     let mut g = g
-    g.count = g.count + 1
-    let k = g.count
+    let k = tag(key)
     g.names[key] = k
     let to = jf(g, "to${k}")
     let from = jf(g, "from${k}")
@@ -1726,7 +1731,7 @@ pub fn conversions(items: List[ast.Item], c: typecheck.Checked) -> Conversions {
         }
     }
     let span0 = ast.Span { file: 0, lo: 0, hi: 0 }
-    let g = Gen { q: "", vt: "", other: "", foreign: [], fallible: false, sp: span0, structs, enums, refined, convs: map(), names: map(), cyc: map(), pln: map(), count: 0, out: [], subst: c.state.subst }
+    let g = Gen { q: "", vt: "", other: "", foreign: [], fallible: false, sp: span0, structs, enums, refined, convs: map(), names: map(), cyc: map(), pln: map(), out: [], subst: c.state.subst }
     let mut convs: Map[Str, Conv] = map()
     let mut order: List[Str] = []
     let mut diags: List[diag.Diag] = []
@@ -1975,7 +1980,7 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
         None => "",
     }
     let foreign = |ms: List[(Option[Str], Str)]| ms.map(|m| qualified(m.0, m.1)).filter(|n| n != "")
-    let mut g = Gen { q: json ?? "", vt: "Value", other: qualified(yaml, "Node"), foreign: foreign([(toml, "Value")]), fallible: false, sp: span0, structs, enums, refined: [], convs, names: map(), cyc: map(), pln: map(), count: 0, out: [], subst: c.state.subst }
+    let mut g = Gen { q: json ?? "", vt: "Value", other: qualified(yaml, "Node"), foreign: foreign([(toml, "Value")]), fallible: false, sp: span0, structs, enums, refined: [], convs, names: map(), cyc: map(), pln: map(), out: [], subst: c.state.subst }
     // yaml's conversions are json's, over yaml.Node, in the yaml module
     let mut y = { g with q: yaml ?? "", vt: "Node", other: qualified(json, "Value") }
     // toml's too, over its own Node, a toml.Value or the null TOML lacks,
@@ -1983,7 +1988,7 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
     let mut tg = { g with q: toml ?? "", vt: "Node", other: qualified(toml, "Value"), foreign: foreign([(json, "Value"), (yaml, "Node")]), fallible: true }
     // the modules that read rows into structs, each writing its own
     // conversions, and their problems
-    let mut rgs = rows.map(|q| Gen { q, vt: "Value", other: "", foreign: [], fallible: false, sp: span0, structs, enums, refined: [], convs, names: map(), cyc: map(), pln: map(), count: 0, out: [], subst: c.state.subst })
+    let mut rgs = rows.map(|q| Gen { q, vt: "Value", other: "", foreign: [], fallible: false, sp: span0, structs, enums, refined: [], convs, names: map(), cyc: map(), pln: map(), out: [], subst: c.state.subst })
     let mut rdiags: List[List[diag.Diag]] = rows.map(|_| [])
     // protobuf's, in the protobuf module
     let mut pg = { g with q: proto ?? "", vt: "", other: "", foreign: [] }
@@ -2105,7 +2110,7 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
                                 (Some(name), _) => name,
                                 (_, Some(name)) => name,
                                 _ => {
-                                    let name = "{q}.of${shape_fns.len() + 1}"
+                                    let name = "{q}.of${tag(key)}"
                                     shape_fns[key] = name
                                     let ret = ast.TyExpr { desc: TyName("{q}.Of", [as_written(g, e.span, t)]), span: e.span }
                                     shape_out.push(IFn(ast.FnDecl { name, span: e.span, generics: [], params: [], ret: Some(ret), body: ast.Block { stmts: [], tail: Some(made), span: e.span }, test: None, bench: false, fuzz: None, virtual: [], table: None, forall: [], contracts: [], public: false, bounds: [], foreign: None, deprecated: None, plat: None, convert: None, export: None, konst: None }))
@@ -2316,7 +2321,7 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
                             None => match row_coders(sg, t) {
                                 Ok(((reader, _), g2)) => {
                                     sg = g2
-                                    let w = jf(sg, "{m}${wrappers.len() + 1}")
+                                    let w = jf(sg, "{m}${tag(key)}")
                                     sg.out = sg.out + [all_or_one(sg, w, m, t, reader)]
                                     wrappers[key] = w
                                     Some(w)
@@ -2442,7 +2447,7 @@ fn convert(g0: Gen, m: Str, holds: Str, n: Str, e: ast.Expr, c: typecheck.Checke
     match coders(g, t) {
         Ok(((to, from), g2)) => {
             g = g2
-            let w = jf(g, "{op}${wrappers.len() + 1}")
+            let w = jf(g, "{op}${tag(key)}")
             // the types here have a form in `holds`, so they can be written
             let written_t = written(g, t) ?? te(g, TyUnit)
             let str_t = te(g, TyName("Str", []))
@@ -2517,7 +2522,7 @@ fn proto_wrapper(g0: Gen, encode: Bool, what: Str, e: ast.Expr, t: types.Ty, wra
     let ((to, from, _), g2) = proto_coders(g, t)
     g = g2
     let op = if encode { "encode" } else { "decode" }
-    let w = jf(g, "{op}${wrappers.len() + 1}")
+    let w = jf(g, "{op}${tag(key)}")
     let bt = te(g, TyName("Bytes", []))
     let item = if encode {
         fn_item(g, w, [param(g, "x", written(g, t) ?? te(g, TyUnit))], bt, only(g, call(g, to, [var(g, "x")])))
@@ -2610,7 +2615,7 @@ fn convert_stream(g0: Gen, q: Str, kind: Str, m: Str, e: ast.Expr, items: List[a
     }
     let held = if send { TUnit } else { TNamed("Option", [t]) }
     let ret = written(g, TNamed("Result", [held, TNamed(q + ".Status", [])])) ?? te(g, TyUnit)
-    let w = q + ".{m}${wrappers.len() + 1}"
+    let w = q + ".{m}${tag(key)}"
     g.out = g.out + [fn_item(g, w, params, ret, body)]
     wrappers[key] = w
     Converted { g, wrappers, rewrite: Some(EVar(w)), diag: None }
@@ -2672,7 +2677,7 @@ fn convert_call(g0: Gen, q: Str, m: Str, e: ast.Expr, items: List[ast.Item], c: 
     let bytes_call = ex(g, EMethod(var(g, "self"), if m == "call" { "call_bytes" } else { "call_bytes_within" }, g.sp, pass))
     let body = only(g, call(g, q + ".decoded", [bytes_call, var(g, dec)]))
     let ret = written(g, TNamed("Result", [resp, TNamed(q + ".Status", [])])) ?? te(g, TyUnit)
-    let w = q + ".{m}${wrappers.len() + 1}"
+    let w = q + ".{m}${tag(key)}"
     g.out = g.out + [fn_item(g, w, params, ret, body)]
     wrappers[key] = w
     Converted { g, wrappers, rewrite: Some(EVar(w)), diag: None }

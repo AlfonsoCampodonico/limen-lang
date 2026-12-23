@@ -2472,6 +2472,14 @@ fn plan_skips(p: loader.Program, tests: Bool, kept: Map[Str, Str], ran: Ran, mut
             }
         }
     }
+    // a file may have functions of more than one unit (a method on another
+    // module's type is in that module's unit): it is checked if one of its
+    // units is
+    for u in us.units.filter(|u| !u.lib && !skipped.contains(u.name)) {
+        for k in (us.own.get(u.name) ?? map()).keys() {
+            let _ = skip.remove(k)
+        }
+    }
     if run_again(p, us, ran, skipped, memo) { (map(), map()) } else { (skipped, skip) }
 }
 
