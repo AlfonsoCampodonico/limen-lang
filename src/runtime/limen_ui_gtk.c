@@ -44,6 +44,7 @@
                              show a canvas's menu, where it was asked for
      B win (kind icon text state)...
                              its toolbar, whole: a button each, of kind "a",
+                             "m" for one of a group of which one is on ("t"),
                              or room, "-"; icon is SF Symbols' name and the
                              icon theme's, or a sign after "="; state has "u"
                              when it can be used
@@ -51,7 +52,10 @@
                              its sidebar, whole, and the place it is at; a
                              place without an icon has its last text under it
      Q win (text hint)       the field over the sidebar, or none
-     W win title             a window beside the first, or its new title
+     L win (at name)         the place whose name is written where it stands,
+                             or none; -9 says that it is over, value 1 with
+                             the name and 0 without
+     W win title (under)     a window beside the first, or its new title
      X win                   and its end
      C win id                a window's content
      M win (kind text keys state)...
@@ -95,7 +99,7 @@ static gboolean ui_failed, ui_applying;
 /* a window: the bar, when there are menus, is over the middle in the page;
    there the sidebar, when there is one, is beside the content in its hold;
    and the window holds the menus' lines */
-typedef struct { int id; GtkWidget *window, *head, *page, *bar, *middle, *side, *search, *hold; GtkEventController *keys; GActionGroup *acts; } Win;
+typedef struct { int id; GtkWidget *window, *head, *page, *bar, *middle, *side, *search, *hold, *namer; GtkEventController *keys; GActionGroup *acts; } Win;
 static GtkWidget *ui_window;   /* the first, number 0 */
 static GHashTable *ui_all, *ui_wins;
 static GMainLoop *ui_loop;
@@ -1181,6 +1185,10 @@ static void ui_pop(LimenCanvas *c, char **f, int n) {
 
 /* ---------- toolbar and sidebar ---------- */
 
+static void on_mode(GtkToggleButton *b, gpointer text) {
+  Win *w = ui_win_of(GTK_WIDGET(b));
+  if (w && !ui_applying && gtk_toggle_button_get_active(b)) ui_event(-5, w->id, GPOINTER_TO_INT(g_object_get_data(G_OBJECT(b), "limen-line")), text);
+}
 static void on_tool(GtkButton *b, gpointer text) {
   Win *w = ui_win_of(GTK_WIDGET(b));
   if (w) ui_event(-5, w->id, GPOINTER_TO_INT(g_object_get_data(G_OBJECT(b), "limen-line")), text);
@@ -1199,15 +1207,20 @@ static void ui_tools(Win *w, char **f, int n) {
   if (!same) {
     for (guint i = 0; had && i < had->len; i++) gtk_header_bar_remove(GTK_HEADER_BAR(w->head), had->pdata[i]);
     had = g_ptr_array_new();
+    GtkWidget *first = NULL;   /* of a group */
     for (int i = 0; i < n; i++) {
       GtkWidget *b;
+      gboolean mode = f[i * 4][0] == 'm';
+      if (!mode) first = NULL;
       if (f[i * 4][0] == '-') { b = gtk_separator_new(GTK_ORIENTATION_VERTICAL); gtk_widget_add_css_class(b, "spacer"); }
       else {
-        b = gtk_button_new();
+        b = mode ? gtk_toggle_button_new() : gtk_button_new();
+        if (mode && first) gtk_toggle_button_set_group(GTK_TOGGLE_BUTTON(b), GTK_TOGGLE_BUTTON(first));
+        if (mode) first = b;
         ui_pictured(GTK_BUTTON(b), f[i * 4 + 1]);
         ui_worded(b, f[i * 4 + 2]);
         g_object_set_data(G_OBJECT(b), "limen-line", GINT_TO_POINTER(i));
-        g_signal_connect_data(b, "clicked", G_CALLBACK(on_tool), g_strdup(f[i * 4 + 2]), (GClosureNotify)(void (*)(void))g_free, 0);
+        g_signal_connect_data(b, mode ? "toggled" : "clicked", mode ? G_CALLBACK(on_mode) : G_CALLBACK(on_tool), g_strdup(f[i * 4 + 2]), (GClosureNotify)(void (*)(void))g_free, 0);
       }
       g_object_set_data_full(G_OBJECT(b), "limen-is", g_strconcat(f[i * 4], f[i * 4 + 1], "\n", f[i * 4 + 2], NULL), g_free);
       g_ptr_array_add(had, b);
@@ -1216,7 +1229,10 @@ static void ui_tools(Win *w, char **f, int n) {
     for (int i = n - 1; i >= 0; i--) gtk_header_bar_pack_end(GTK_HEADER_BAR(w->head), had->pdata[i]);
     g_object_set_data_full(G_OBJECT(w->head), "limen-tools", had, (GDestroyNotify)g_ptr_array_unref);
   }
-  for (int i = 0; i < n; i++) gtk_widget_set_sensitive(had->pdata[i], strchr(f[i * 4 + 3], 'u') != NULL);
+  for (int i = 0; i < n; i++) {
+    gtk_widget_set_sensitive(had->pdata[i], strchr(f[i * 4 + 3], 'u') != NULL);
+    if (f[i * 4][0] == 'm' && strchr(f[i * 4 + 3], 't')) gtk_toggle_button_set_active(had->pdata[i], TRUE);
+  }
 }
 static void on_place(GtkListBox *l, GtkListBoxRow *row, gpointer d) {
   (void)l;
@@ -1231,8 +1247,61 @@ static void ui_search(Win *w, char **f, int n) {
   if (strcmp(gtk_editable_get_text(GTK_EDITABLE(w->search)), f[0])) gtk_editable_set_text(GTK_EDITABLE(w->search), f[0]);
   gtk_search_entry_set_placeholder_text(GTK_SEARCH_ENTRY(w->search), f[1]);
 }
+/* The name of a place, written in a field in its row, whose own title is
+   not seen meanwhile. */
+static void ui_unname(Win *w) {
+  GtkWidget *e = w->namer;
+  if (!e) return;
+  w->namer = NULL;
+  g_signal_handlers_disconnect_by_data(e, w);
+  gtk_widget_set_visible(gtk_widget_get_next_sibling(gtk_widget_get_first_child(gtk_widget_get_parent(e))), TRUE);
+  gtk_box_remove(GTK_BOX(gtk_widget_get_parent(e)), e);
+}
+static void ui_name_end(Win *w, gboolean kept) {
+  if (!w->namer || ui_applying) return;
+  char *name = g_strdup(gtk_editable_get_text(GTK_EDITABLE(w->namer)));
+  ui_unname(w);
+  ui_event(-9, w->id, kept, kept ? name : "");
+  g_free(name);
+}
+static void on_name(GtkEntry *e, gpointer w) { (void)e; ui_name_end(w, TRUE); }
+static gboolean name_left(gpointer id) {
+  Win *w = ui_win(GPOINTER_TO_INT(id));
+  if (w && w->namer && !(gtk_widget_get_state_flags(w->namer) & GTK_STATE_FLAG_FOCUS_WITHIN)) ui_name_end(w, TRUE);
+  return G_SOURCE_REMOVE;
+}
+/* the field goes once GTK is done with moving the focus; a window that is no
+   longer in front is not the user going elsewhere in it */
+static void on_name_left(GtkEventControllerFocus *c, gpointer w) { (void)c; if (gtk_window_is_active(GTK_WINDOW(((Win *)w)->window))) g_idle_add(name_left, GINT_TO_POINTER(((Win *)w)->id)); }
+static gboolean on_name_key(GtkEventControllerKey *c, guint key, guint code, GdkModifierType with, gpointer w) {
+  (void)c; (void)code; (void)with;
+  if (key != GDK_KEY_Escape) return FALSE;
+  ui_name_end(w, FALSE);
+  return TRUE;
+}
+static void ui_name(Win *w, char **f, int n) {
+  ui_unname(w);
+  GtkListBoxRow *row = n > 1 && w->side ? gtk_list_box_get_row_at_index(GTK_LIST_BOX(w->side), atoi(f[0])) : NULL;
+  if (!row) return;
+  GtkWidget *box = gtk_list_box_row_get_child(row), *e = gtk_entry_new();
+  gtk_widget_set_visible(gtk_widget_get_next_sibling(gtk_widget_get_first_child(box)), FALSE);
+  gtk_editable_set_text(GTK_EDITABLE(e), f[1]);
+  gtk_editable_set_width_chars(GTK_EDITABLE(e), 8);
+  gtk_widget_set_hexpand(e, TRUE);
+  gtk_box_append(GTK_BOX(box), e);
+  w->namer = e;
+  g_signal_connect(e, "activate", G_CALLBACK(on_name), w);
+  GtkEventController *k = gtk_event_controller_key_new(), *l = gtk_event_controller_focus_new();
+  gtk_event_controller_set_propagation_phase(k, GTK_PHASE_CAPTURE);
+  g_signal_connect(k, "key-pressed", G_CALLBACK(on_name_key), w);
+  g_signal_connect(l, "leave", G_CALLBACK(on_name_left), w);
+  gtk_widget_add_controller(e, k);
+  gtk_widget_add_controller(e, l);
+  gtk_widget_grab_focus(e);
+}
 static void ui_side(Win *w, int at, char **f, int n) {
   if (n < 0) {
+    w->namer = NULL;
     if (w->side) while (gtk_widget_get_first_child(w->middle) != w->hold) gtk_box_remove(GTK_BOX(w->middle), gtk_widget_get_first_child(w->middle));
     w->side = w->search = NULL;
     return;
@@ -1287,6 +1356,8 @@ static void ui_side(Win *w, int at, char **f, int n) {
     gtk_accessible_update_property(GTK_ACCESSIBLE(row), GTK_ACCESSIBLE_PROPERTY_LABEL, f[i * 3 + 1], -1);
     g_object_set_data_full(G_OBJECT(row), "limen-title", g_strdup(f[i * 3 + 1]), g_free);
   }
+  /* what is written goes with its row, and the program says where it is */
+  if (w->namer && gtk_list_box_row_get_index(GTK_LIST_BOX_ROW(gtk_widget_get_ancestor(w->namer, GTK_TYPE_LIST_BOX_ROW))) >= n) ui_unname(w);
   for (GtkListBoxRow *row; (row = gtk_list_box_get_row_at_index(GTK_LIST_BOX(w->side), n));) gtk_list_box_remove(GTK_LIST_BOX(w->side), GTK_WIDGET(row));
   gtk_list_box_select_row(GTK_LIST_BOX(w->side), at >= 0 ? gtk_list_box_get_row_at_index(GTK_LIST_BOX(w->side), at) : NULL);
 }
@@ -1373,7 +1444,7 @@ static void ui_defaults(void) {
 /* raw is the third field, as it came */
 static void ui_do(char **f, int n, const char *raw, size_t len) {
   if (f[0][0] == 'N') { ui_new(atoi(f[1]), f[2][0]); return; }
-  if (strchr("WXMCBSQ", f[0][0])) {   /* a window's */
+  if (strchr("WXMCBSQL", f[0][0])) {   /* a window's */
     Win *w = ui_win(atoi(f[1]));
     if (f[0][0] == 'W') { if (w) gtk_window_set_title(GTK_WINDOW(w->window), f[2]); else ui_win_new(atoi(f[1]), f[2], 480, 360); }
     else if (!w) return;
@@ -1381,6 +1452,7 @@ static void ui_do(char **f, int n, const char *raw, size_t len) {
     else if (f[0][0] == 'M') ui_menus(w, f + 2, (n - 2) / 4);
     else if (f[0][0] == 'B') ui_tools(w, f + 2, (n - 2) / 4);
     else if (f[0][0] == 'S') ui_side(w, n > 2 ? atoi(f[2]) : -1, f + 3, n > 2 ? (n - 3) / 3 : -1);
+    else if (f[0][0] == 'L') ui_name(w, f + 2, n - 2);
     else if (f[0][0] == 'Q') ui_search(w, f + 2, n - 2);
     else ui_show(w, ui_get(f[2]));
     return;

@@ -855,6 +855,7 @@ static void ui_top(LimenWin *w) {
     NSString *text = w.tools[i * 4 + 2];
     UIBarButtonItem *b = [[UIBarButtonItem alloc] initWithPrimaryAction:[UIAction actionWithTitle:text image:ui_icon(w.tools[i * 4 + 1]) identifier:nil handler:^(UIAction *x) { ui_event(-5, win, (int64_t)i, text.UTF8String); }]];
     b.accessibilityLabel = text;
+    b.selected = [w.tools[i * 4 + 3] containsString:@"t"];   // the one of a group that is on
     b.enabled = [w.tools[i * 4 + 3] containsString:@"u"];
     b.tag = (NSInteger)i + 1;
     [all addObject:b];
@@ -1093,13 +1094,33 @@ static void ui_show(LimenWin *w, LimenUi *u) {
     [all.heightAnchor constraintGreaterThanOrEqualToAnchor:seen.heightAnchor], fits]];
 }
 
+// The name of a place: iOS has no field in its tabs, so it asks over them.
+static void ui_name(LimenWin *w, NSArray<NSString *> *f) {
+  static __weak UIAlertController *up;
+  if (up) [up dismissViewControllerAnimated:NO completion:nil];
+  up = nil;
+  if (f.count < 2) return;
+  int win = w.ident;
+  UIAlertController *a = [UIAlertController alertControllerWithTitle:f[1] message:nil preferredStyle:UIAlertControllerStyleAlert];
+  [a addTextFieldWithConfigurationHandler:^(UITextField *t) { t.text = f[1]; t.clearButtonMode = UITextFieldViewModeAlways; }];
+  __weak UIAlertController *it = a;
+  [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) { ui_event(-9, win, 0, ""); }]];
+  UIAlertAction *ok = [UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { ui_event(-9, win, 1, it.textFields[0].text.UTF8String ?: ""); }];
+  [a addAction:ok];
+  a.preferredAction = ok;
+  UIViewController *over = w.root;
+  while (over.presentedViewController) over = over.presentedViewController;
+  up = a;
+  [over presentViewController:a animated:YES completion:nil];
+}
+
 // ---------- operations ----------
 
 // raw is the third field, as it came
 static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
   unichar op = [f[0] characterAtIndex:0];
   if (op == 'N') { ui_new(f[1].intValue, (char)[f[2] characterAtIndex:0]); return; }
-  if (op == 'W' || op == 'X' || op == 'M' || op == 'C' || op == 'B' || op == 'S' || op == 'Q') {   // a window's
+  if (op == 'W' || op == 'X' || op == 'M' || op == 'C' || op == 'B' || op == 'S' || op == 'Q' || op == 'L') {   // a window's
     LimenWin *w = ui_wins[@(f[1].intValue)];
     NSArray<NSString *> *rest = [f subarrayWithRange:NSMakeRange(2, f.count - 2)];
     if (op == 'W') {
@@ -1111,6 +1132,7 @@ static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
     else if (op == 'C') ui_show(w, ui_get(f[2]));
     else if (op == 'B') { w.tools = rest; ui_top(w); }
     else if (op == 'M') { w.menus = rest; ui_top(w); }
+    else if (op == 'L') ui_name(w, rest);
     else if (op == 'Q') { w.searched = rest; ui_search(w); }
     else if (op == 'S') ui_side(w, rest.count ? rest[0].integerValue : -1, rest.count > 1 ? [rest subarrayWithRange:NSMakeRange(1, rest.count - 1)] : @[]);
     return;

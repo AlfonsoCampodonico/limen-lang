@@ -103,6 +103,13 @@ pub enum Node[M] {
     // its text, the hint while it is empty, the message for a change, and
     // the rest of the view
     Searched(Str, Str, fn(Str) -> M, Node[M]),
+    // the window's title, a smaller text beside it or "", and what the window
+    // shows: around the whole view only
+    Titled(Str, Str, Node[M]),
+    // a place of the window's sidebar whose name the user writes where it
+    // stands: which one, the name to begin with, the message with the name
+    // that was written, or None when they gave up, and the rest of the view
+    Naming(Int, Str, fn(Option[Str]) -> M, Node[M]),
     // a drawing, no larger than it is unless it grows, and what it shows in
     // words, for a screen reader
     Drawing(Sketch, Str),
@@ -306,6 +313,10 @@ pub enum Tool[M] {
     Action(Icon, Str, M),
     // the same, shown but not for use now
     NoAction(Icon, Str),
+    // one way of several to see the window, which stands with those beside
+    // it: its picture, what it does in words, whether it is the one that is
+    // on, and its message
+    Mode(Icon, Str, Bool, M),
     // room between one group of buttons and the next
     Space,
     ..
@@ -525,14 +536,14 @@ fn kind[M](n: Node[M]) -> Str {
         Drawing(_, _) | Clickable(_, _, _) => "d",
         Canvas(_, _, _, _) => "v",
         Editor(_, _, _) => "e",
-        Grow(x) | Disabled(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) => kind(x),
+        Grow(x) | Disabled(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) => kind(x),
     }
 }
 
 fn disabled[M](n: Node[M]) -> Bool {
     match n {
         Disabled(_) => true,
-        Grow(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) => disabled(x),
+        Grow(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) => disabled(x),
         _ => false,
     }
 }
@@ -550,7 +561,7 @@ fn face[M](n: Node[M]) -> Face {
         Rows(items, i, _) => { own with items: items, value: i ?? -1 },
         Grow(x) => { face(x) with grow: true },
         Disabled(x) => { face(x) with off: true },
-        Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) => face(x),
+        Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) => face(x),
         Image(data, s) => { own with text: s, data: data },
         IconButton(i, s, _) => { own with text: s, hint: drawn(i) },
         Drawing(d, s) => { own with text: s, data: traced(d) },
@@ -666,7 +677,7 @@ fn children[M](n: Node[M]) -> List[Node[M]] {
     match n {
         Column(xs) | Row(xs) => xs,
         Scroll(x) => [x],
-        Grow(x) | Disabled(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) => children(x),
+        Grow(x) | Disabled(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) => children(x),
         _ => [],
     }
 }
@@ -674,7 +685,7 @@ fn children[M](n: Node[M]) -> List[Node[M]] {
 // The widget itself, out of what only places it.
 fn core[M](n: Node[M]) -> Node[M] {
     match n {
-        Grow(x) | Disabled(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) => core(x),
+        Grow(x) | Disabled(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) => core(x),
         _ => n,
     }
 }
@@ -896,6 +907,9 @@ struct Pane[M] {
     side: List[Str],
     // the field over the sidebar: its text and hint, or nothing
     search: List[Str],
+    // the title the view gives it, and the place that is being named
+    name: List[Str],
+    naming: List[Str],
     shown: Shown[M],
 }
 
@@ -928,6 +942,14 @@ fn windows[M](n: Node[M]) -> (Node[M], List[Beyond[M]]) {
         Searched(s, hint, f, x) => {
             let (x, ws) = windows(x)
             (Searched(s, hint, f, x), ws)
+        },
+        Titled(title, under, x) => {
+            let (x, ws) = windows(x)
+            (Titled(title, under, x), ws)
+        },
+        Naming(i, s, f, x) => {
+            let (x, ws) = windows(x)
+            (Naming(i, s, f, x), ws)
         },
         _ => (n, []),
     }
@@ -978,7 +1000,17 @@ fn pane[M](was: Option[Pane[M]], id: Int, key: Str, title: Str, n: Node[M], mut 
     if search != (was.map(|p| p.search) ?? []) {
         op(mut o, ["Q", "{id}"] + search)
     }
-    Pane { id: id, key: key, title: title, menus: fields, tools: bar, side: side, search: search, shown: redraw(id, was.map(|p| p.shown), n, mut o) }
+    let name = named(n)
+    if name != [] && name != (was.map(|p| p.name) ?? []) {
+        op(mut o, ["W", "{id}"] + name)
+    }
+    let shown = redraw(id, was.map(|p| p.shown), n, mut o)
+    // last, as it takes the keys from what the window shows
+    let at = naming(n).map(|x| ["{x.0}", x.1]) ?? []
+    if at != (was.map(|p| p.naming) ?? []) {
+        op(mut o, ["L", "{id}"] + at)
+    }
+    Pane { id: id, key: key, title: title, menus: fields, tools: bar, side: side, search: search, name: name, naming: at, shown: shown }
 }
 
 // What the state's view has in window `id` now.
@@ -1132,7 +1164,7 @@ fn as_sent[M](n: Node[M], had: List[Str]) -> Bool {
             }
             at == had.len()
         },
-        Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) => as_sent(x, had),
+        Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) => as_sent(x, had),
         _ => had.is_empty(),
     }
 }
@@ -1229,23 +1261,25 @@ fn menus[M](n: Node[M]) -> List[Choosable[M]] {
             }
             out
         },
-        Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) => menus(x),
+        Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) => menus(x),
         _ => [],
     }
 }
 
 // ---------- toolbar and sidebar ----------
 
-// The toolbar as the backends know it: "a" is a button and "-" is room; the
-// icon's names; the text; "u" when it can be used.
+// The toolbar as the backends know it: "a" is a button, "m" one of those of
+// which one is on, and "-" is room; the icon's names; the text; "u" when it
+// can be used and "t" when it is on.
 fn tools[M](n: Node[M]) -> List[Choosable[M]] {
     match n {
         Toolbar(ts, _) => ts.map(|t| match t {
             Action(i, s, m) => Choosable { fields: ("a", drawn(i), s, "u"), msg: Some(m) },
+            Mode(i, s, on, m) => Choosable { fields: ("m", drawn(i), s, if on { "ut" } else { "u" }), msg: Some(m) },
             NoAction(i, s) => Choosable { fields: ("a", drawn(i), s, ""), msg: None },
             Space => Choosable { fields: ("-", "", "", ""), msg: None },
         }),
-        Menus(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) => tools(x),
+        Menus(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) => tools(x),
         _ => [],
     }
 }
@@ -1264,7 +1298,7 @@ fn places[M](n: Node[M]) -> List[Str] {
             let (icon, title, count) = line(p)
             [icon, title, count]
         }),
-        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) => places(x),
+        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) => places(x),
         _ => [],
     }
 }
@@ -1273,7 +1307,25 @@ fn places[M](n: Node[M]) -> List[Str] {
 fn searched[M](n: Node[M]) -> Option[(Str, Str, fn(Str) -> M)] {
     match n {
         Searched(s, hint, f, _) => Some((s, hint, f)),
-        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) => searched(x),
+        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) => searched(x),
+        _ => None,
+    }
+}
+
+// The window's title and what is beside it, or [].
+fn named[M](n: Node[M]) -> List[Str] {
+    match n {
+        Titled(title, under, _) => [title, under],
+        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Naming(_, _, _, x) => named(x),
+        _ => [],
+    }
+}
+
+// The place whose name is being written: which, its name, and the message.
+fn naming[M](n: Node[M]) -> Option[(Int, Str, fn(Option[Str]) -> M)] {
+    match n {
+        Naming(i, s, f, _) => Some((i, s, f)),
+        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Titled(_, _, x) => naming(x),
         _ => None,
     }
 }
@@ -1282,7 +1334,7 @@ fn searched[M](n: Node[M]) -> Option[(Str, Str, fn(Str) -> M)] {
 fn gone[M](n: Node[M], i: Int, title: Str) -> Option[M] {
     match n {
         Sidebar(ps, _, f, _) => if ps.get(i).map(|p| line(p).1) == Some(title) { Some(f(i)) } else { None },
-        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) => gone(x, i, title),
+        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) => gone(x, i, title),
         _ => None,
     }
 }
@@ -1377,7 +1429,15 @@ pub fn run[S, M](ui: Ui, title: Str, first: S, inbox: Chan[M], view: fn(S) -> No
                         panes = panes.map(|p| if p.id == seq { { p with search: [text] + p.search.skip(1) } } else { p })
                         dirty = true
                         content(panes, seq, view(state)).flat_map(|n| searched(n)).map(|x| (x.2)(text))
+                    } else if id == -9 {
+                        // it is over in the window, whatever comes of it
+                        panes = panes.map(|p| if p.id == seq { { p with naming: [] } } else { p })
+                        dirty = true
+                        content(panes, seq, view(state)).flat_map(|n| naming(n)).map(|x| (x.2)(if value == 1 { Some(text) } else { None }))
                     } else if id == -5 {
+                        // the view has the last word on which way is on
+                        panes = panes.map(|p| if p.id == seq { { p with tools: [] } } else { p })
+                        dirty = true
                         content(panes, seq, view(state)).flat_map(|n| used(n, value, text))
                     } else if id == -6 {
                         // the view has the last word on where it is
@@ -1716,10 +1776,14 @@ pub fn choose[S, M](mut self: Trial[S, M], text: Str) -> Bool {
     })
 }
 
+// Write `text` as the name of the sidebar's place that is being named, or
+// give up with None; false when none is.
+pub fn name[S, M](mut self: Trial[S, M], text: Option[Str]) -> Bool { self.first(|n| naming(n).map(|x| (x.2)(text))) }
+
 fn titles[M](n: Node[M]) -> List[Str] {
     match n {
         Sidebar(ps, _, _, _) => ps.map(|p| line(p).1),
-        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) => titles(x),
+        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) => titles(x),
         _ => [],
     }
 }

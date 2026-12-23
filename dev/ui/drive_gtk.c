@@ -106,6 +106,13 @@ static gboolean act(gpointer data) {
     else fprintf(stderr, "ui drive: no button %s\n", c + 1);
     return G_SOURCE_REMOVE;
   }
+  if (c[0] == 'l') {   /* the place being named: its name and Enter, or "l" alone to give up */
+    Win *w = ui_win_of(ui_window);
+    if (!w->namer) fprintf(stderr, "ui drive: nothing is being named\n");
+    else if (c[1]) { gtk_editable_set_text(GTK_EDITABLE(w->namer), c + 1 + (c[1] == ' ')); g_signal_emit_by_name(w->namer, "activate"); }
+    else ui_name_end(w, FALSE);
+    return G_SOURCE_REMOVE;
+  }
   if (c[0] == 's') {
     GtkListBox *l = GTK_LIST_BOX(ui_win_of(ui_window)->side);
     gtk_list_box_select_row(l, gtk_list_box_get_row_at_index(l, atoi(c + 1)));

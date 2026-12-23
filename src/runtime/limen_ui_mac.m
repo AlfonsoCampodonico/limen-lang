@@ -69,9 +69,22 @@ static NSImage *ui_icon(NSString *names, NSString *text) {
 @property NSTableView *side;
 @property NSArray<NSString *> *searched;   // the text and hint of the field over the sidebar, or nothing
 @property NSSearchField *search;
+@property NSArray<NSString *> *naming;     // the place whose name is written, and that name, or nothing
+@property NSTextField *namer;              // where, while it is
 @property NSArray<NSLayoutConstraint *> *plain, *under;   // the sidebar's list without that field, and with it
 @end
+static void ui_named(LimenWin *w, NSString *name, BOOL on);
 @implementation LimenWin
+// Enter, and going elsewhere, take the name; Escape gives up.
+- (void)controlTextDidEndEditing:(NSNotification *)n {
+  if (n.object != self.namer || ui_applying) return;
+  ui_named(self, self.namer.stringValue, [n.userInfo[@"NSTextMovement"] integerValue] == NSTextMovementReturn);
+}
+- (BOOL)control:(NSControl *)c textView:(NSTextView *)t doCommandBySelector:(SEL)does {
+  if (c != self.namer || does != @selector(cancelOperation:)) return NO;
+  ui_named(self, nil, YES);
+  return YES;
+}
 - (void)controlTextDidChange:(NSNotification *)n {
   if (!ui_applying && n.object == self.search) ui_event(-8, self.ident, 0, self.search.stringValue.UTF8String);
 }
@@ -80,13 +93,27 @@ static NSImage *ui_icon(NSString *names, NSString *text) {
   if (self.side) [ids addObjectsFromArray:@[NSToolbarToggleSidebarItemIdentifier, NSToolbarSidebarTrackingSeparatorItemIdentifier]];
   [ids addObject:NSToolbarFlexibleSpaceItemIdentifier];
   for (NSUInteger i = 0; i * 4 < self.tools.count; i++)
-    [ids addObject:[self.tools[i * 4] isEqual:@"-"] ? NSToolbarSpaceItemIdentifier : [NSString stringWithFormat:@"%lu", (unsigned long)i]];
+    if (![self.tools[i * 4] isEqual:@"m"] || !i || ![self.tools[i * 4 - 4] isEqual:@"m"])   // a group is one item
+      [ids addObject:[self.tools[i * 4] isEqual:@"-"] ? NSToolbarSpaceItemIdentifier : [NSString stringWithFormat:@"%lu", (unsigned long)i]];
   return ids;
 }
 - (NSArray<NSToolbarItemIdentifier> *)toolbarAllowedItemIdentifiers:(NSToolbar *)t { return [self toolbarDefaultItemIdentifiers:t]; }
 - (NSToolbarItem *)toolbar:(NSToolbar *)t itemForItemIdentifier:(NSToolbarItemIdentifier)name willBeInsertedIntoToolbar:(BOOL)now {
   NSUInteger i = (NSUInteger)name.integerValue;
   if (i * 4 + 3 >= self.tools.count) return nil;
+  if ([self.tools[i * 4] isEqual:@"m"]) {
+    NSMutableArray *images = [NSMutableArray array], *texts = [NSMutableArray array];
+    for (NSUInteger k = i; k * 4 < self.tools.count && [self.tools[k * 4] isEqual:@"m"]; k++) {
+      [images addObject:ui_icon(self.tools[k * 4 + 1], self.tools[k * 4 + 2]) ?: [[NSImage alloc] init]];
+      [texts addObject:self.tools[k * 4 + 2]];
+    }
+    NSToolbarItemGroup *g = [NSToolbarItemGroup groupWithItemIdentifier:name images:images selectionMode:NSToolbarItemGroupSelectionModeSelectOne labels:texts target:self action:@selector(mode:)];
+    for (NSUInteger k = 0; k < g.subitems.count; k++) g.subitems[k].toolTip = texts[k];
+    g.controlRepresentation = NSToolbarItemGroupControlRepresentationExpanded;
+    g.tag = (NSInteger)i;
+    [self modes:g];
+    return g;
+  }
   NSToolbarItem *it = [[NSToolbarItem alloc] initWithItemIdentifier:name];
   it.image = ui_icon(self.tools[i * 4 + 1], self.tools[i * 4 + 2]);
   it.label = it.toolTip = self.tools[i * 4 + 2];
@@ -97,6 +124,14 @@ static NSImage *ui_icon(NSString *names, NSString *text) {
   it.action = @selector(tool:);
   it.enabled = [self.tools[i * 4 + 3] containsString:@"u"];   // after the action, which turns it on
   return it;
+}
+// Which of a group is on.
+- (void)modes:(NSToolbarItemGroup *)g {
+  for (NSUInteger k = 0; k < g.subitems.count; k++) [g setSelected:[self.tools[((NSUInteger)g.tag + k) * 4 + 3] containsString:@"t"] atIndex:(NSInteger)k];
+}
+- (void)mode:(NSToolbarItemGroup *)g {
+  NSInteger k = g.selectedIndex;
+  if (k >= 0) ui_event(-5, self.ident, g.tag + k, self.tools[(NSUInteger)(g.tag + k) * 4 + 2].UTF8String);
 }
 - (void)tool:(NSToolbarItem *)it { ui_event(-5, self.ident, it.tag, it.label.UTF8String); }
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)t { return (NSInteger)self.places.count / 3; }
@@ -1730,7 +1765,8 @@ static void ui_tools(LimenWin *w, NSArray<NSString *> *f) {
   if (!w.shown) return;   // made once, as the window shows (ui_show)
   if (same) {
     for (NSToolbarItem *it in w.window.toolbar.items)
-      if (it.action == @selector(tool:)) it.enabled = [f[(NSUInteger)it.tag * 4 + 3] containsString:@"u"];
+      if ([it isKindOfClass:NSToolbarItemGroup.class]) [w modes:(NSToolbarItemGroup *)it];
+      else if (it.action == @selector(tool:)) it.enabled = [f[(NSUInteger)it.tag * 4 + 3] containsString:@"u"];
     return;
   }
   // toolbars of one name show the same buttons
@@ -1751,6 +1787,42 @@ static void ui_search(LimenWin *w) {
   if (!on) return;
   if (![w.search.stringValue isEqual:f[0]]) w.search.stringValue = f[0];
   w.search.placeholderString = f[1];
+}
+// The name of a place is written where it stands.
+static void ui_name(LimenWin *w, NSArray<NSString *> *f) {
+  NSTextField *had = w.namer;
+  w.namer = nil;
+  w.naming = f.count > 1 ? f : nil;
+  if (had) {
+    if (had.currentEditor) [w.window makeFirstResponder:nil];
+    had.editable = had.drawsBackground = NO;
+  }
+  NSInteger i = f.count > 1 ? f[0].integerValue : -1;
+  if (i < 0 || i >= w.side.numberOfRows) return;
+  [w.side scrollRowToVisible:i];
+  NSTextField *t = ((NSTableCellView *)[w.side viewAtColumn:0 row:i makeIfNecessary:YES]).textField;
+  if (!t) return;
+  t.stringValue = f[1];
+  t.delegate = w;
+  t.editable = t.drawsBackground = YES;
+  t.backgroundColor = NSColor.textBackgroundColor;
+  w.namer = t;
+  [w.window makeFirstResponder:t];   // which selects all of it
+}
+// It is over: the text gets the keys, unless the user went elsewhere.
+static void ui_named(LimenWin *w, NSString *name, BOOL on) {
+  NSTextField *t = w.namer;
+  if (!t) return;
+  w.namer = nil;
+  w.naming = nil;
+  t.editable = t.drawsBackground = NO;
+  if (on) {
+    NSView *next = nil;
+    for (NSNumber *i in [ui_all.allKeys sortedArrayUsingSelector:@selector(compare:)])
+      if (ui_all[i].kind == 'e' && ui_all[i].outer.window == w.window) { next = ui_all[i].inner; break; }
+    [w.window makeFirstResponder:next];
+  }
+  ui_event(-9, w.ident, name != nil, name.UTF8String ?: "");
 }
 // f is nil for no sidebar, which is not one with no places in it
 static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
@@ -1826,7 +1898,13 @@ static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
     ui_tools(w, tools);
   }
   if (!f) return;
-  if (![was isEqual:f]) [w.side reloadData];
+  if (![was isEqual:f]) {
+    // what is written so far goes on in the new list
+    NSArray<NSString *> *naming = w.namer ? @[w.naming[0], w.namer.stringValue] : nil;
+    if (naming) ui_name(w, nil);
+    [w.side reloadData];
+    if (naming) ui_name(w, naming);
+  }
   if (at >= 0 && at < (NSInteger)f.count / 3) [w.side selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)at] byExtendingSelection:NO];
   else [w.side deselectAll:nil];
 }
@@ -1928,14 +2006,19 @@ static void ui_show(LimenWin *w, LimenUi *u) {
 static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
   unichar op = [f[0] characterAtIndex:0];
   if (op == 'N') { ui_new(f[1].intValue, (char)[f[2] characterAtIndex:0]); return; }
-  if (op == 'W' || op == 'X' || op == 'M' || op == 'C' || op == 'B' || op == 'S' || op == 'Q') {   // a window's
+  if (op == 'W' || op == 'X' || op == 'M' || op == 'C' || op == 'B' || op == 'S' || op == 'Q' || op == 'L') {   // a window's
     LimenWin *w = ui_wins[@(f[1].intValue)];
-    if (op == 'W') { if (w) w.window.title = f[2]; else ui_win_new(f[1].intValue, f[2], 480, 360); }
+    if (op == 'W') {
+      if (!w) { ui_win_new(f[1].intValue, f[2], 480, 360); return; }
+      w.window.title = f[2];
+      w.window.subtitle = f.count > 3 ? f[3] : @"";
+    }
     else if (!w) return;
     else if (op == 'X') ui_win_end(w);
     else if (op == 'C') ui_show(w, ui_get(f[2]));
     else if (op == 'B') ui_tools(w, [f subarrayWithRange:NSMakeRange(2, f.count - 2)]);
     else if (op == 'S') ui_side(w, f.count > 2 ? f[2].integerValue : -1, f.count > 2 ? [f subarrayWithRange:NSMakeRange(3, f.count - 3)] : nil);
+    else if (op == 'L') ui_name(w, [f subarrayWithRange:NSMakeRange(2, f.count - 2)]);
     else if (op == 'Q') {
       w.searched = [f subarrayWithRange:NSMakeRange(2, f.count - 2)];
       ui_search(w);

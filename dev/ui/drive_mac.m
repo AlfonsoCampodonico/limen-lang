@@ -94,6 +94,16 @@ static void act(const char *c) {
     fprintf(stderr, "ui drive: no button %s\n", c + 1);
     return;
   }
+  if (c[0] == 'l') {   // the place being named: its name and Enter, or "l" alone to give up
+    LimenWin *w = ui_wins[@0];
+    NSTextView *t = (NSTextView *)w.namer.currentEditor;
+    if (!t) { fprintf(stderr, "ui drive: nothing is being named\n"); return; }
+    if (c[1]) {
+      [t insertText:@(c + 1 + (c[1] == ' ')) replacementRange:NSMakeRange(0, t.string.length)];
+      [t insertNewline:nil];
+    } else [t cancelOperation:nil];
+    return;
+  }
   if (c[0] == 's') {
     [ui_wins[@0].side selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)atoi(c + 1)] byExtendingSelection:NO];
     return;
