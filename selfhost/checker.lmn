@@ -4684,6 +4684,9 @@ fn op_name(op: ast.BinOp) -> Str {
         BitXor => "^",
         Shl => "<<",
         Shr => ">>",
+        WrapAdd => "+%",
+        WrapSub => "-%",
+        WrapMul => "*%",
     }
 }
 
@@ -4861,6 +4864,7 @@ fn check_bin_rest(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, op: as
                     TErr
                 },
                 Sub if is_measured(st, t) => t,
+                WrapAdd | WrapSub if is_measured(st, t) && is_whole(unmeasured(st, t)) => t,
                 Mod if is_measured(st, t) && is_whole(unmeasured(st, t)) => t,
                 Sub | Mul | Div => match t {
                     TInt | TFloat | TFloat32 | TFixed(_, _) | TErr | TVar(_) => t,
@@ -4869,7 +4873,7 @@ fn check_bin_rest(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, op: as
                         TErr
                     },
                 },
-                Mod | BitAnd | BitOr | BitXor | Shl | Shr => match t {
+                Mod | BitAnd | BitOr | BitXor | Shl | Shr | WrapAdd | WrapSub | WrapMul => match t {
                     TInt | TFixed(_, _) | TErr | TVar(_) => t,
                     _ => {
                         bad_operands(mut st, cx, sp, op, t)
@@ -4950,12 +4954,21 @@ fn simd_ok(op: ast.BinOp, lane: types.Ty) -> Bool {
     }
 }
 
+fn wraps(op: ast.BinOp) -> Bool {
+    match op {
+        WrapAdd | WrapSub | WrapMul => true,
+        _ => false,
+    }
+}
+
 fn bad_operands(mut st: env.State, cx: env.Cx, sp: ast.Span, op: ast.BinOp, t: types.Ty) {
     let d = diag.error("E0201", sp, "operator `{op_name(op)}` cannot be applied to `{st.show(t)}`")
     // a program's own type gets the operator from a method
     match (t, op_method(op)) {
         (TNamed(n, _), _) if cx.structs.get(n).map(|s| s.bits.is_some()) ?? false && flag_op(op).is_some() => st.report(d.note("a `bits` type is a flag set, which has `|`, `&`, `^` and `-`, when every field is a `Bool`; use `to_bits()` for the integer of any other")),
         (TNamed(n, _), Some(m)) if builtins.type_name(t).is_none() => st.report(d.note("`{n}` has no method `{m}`; {op_shape_short(n, m)} gives it `{op_name(op)}`")),
+        (TSimd(..), _) if wraps(op) => st.report(d.note("`+`, `-` and `*` on a `Simd` of integers wrap already")),
+        (_, _) if wraps(op) => st.report(d.note("`+%`, `-%` and `*%` are for integers")),
         (TUnits(b, _), _) if is_whole(b) => st.report(d.note("`.value()` gives the number without its unit")),
         _ => st.report(d),
     }

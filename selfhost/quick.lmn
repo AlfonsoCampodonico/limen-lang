@@ -1674,6 +1674,7 @@ fn alu_of(op: ast.BinOp) -> Int {
 
 // a op b on words, for the operators that cannot panic.
 fn word_op(mut self: Quick, op: ast.BinOp, a: ir.Atom, b: ir.Atom) -> Int {
+    let op = ir.plain(op)
     let mut x = self.operand(a)
     let mut y = self.operand(b)
     if x.v < 0 && op != Sub {
@@ -1686,6 +1687,72 @@ fn word_op(mut self: Quick, op: ast.BinOp, a: ir.Atom, b: ir.Atom) -> Int {
         return d
     }
     self.alu(alu_of(op), v, y)
+}
+
+// Panic if the compare in `i` holds: a result does not fit.
+fn overflows(mut self: Quick, i: lir.Ins, sp: ast.Span) {
+    let msg = self.text("integer overflow")
+    let w = self.at_span(sp)
+    self.cold(i, "w_panic_c", [msg, w], -1, true, true)
+}
+
+// a op b, an integer `+`, `-` or `*` that panics when the result does not
+// fit the type (ir.checks); not a product of UInt64s.
+fn checked(mut self: Quick, op: ast.BinOp, t: types.Ty, a: ir.Atom, b: ir.Atom, sp: ast.Span) -> Int {
+    let (size, sg) = mc.int_kind(t)
+    let r = self.word_op(op, a, b)
+    if size < 8 {
+        // nothing is lost in 64 bits
+        let d = self.extend(r, size, sg)
+        self.overflows({ lir.ins(ONop) with a: d, b: r, z: 0, k: x64.cc_ne() }, sp)
+        return d
+    }
+    let x = self.operand(a)
+    let y = self.operand(b)
+    if !sg {
+        // a sum below one of its terms, or more taken than there is
+        let u = self.to_reg(x)
+        if op == Add {
+            self.overflows({ lir.ins(ONop) with a: r, b: u, z: 0, k: x64.cc_b() }, sp)
+        } else {
+            let v = self.to_reg(y)
+            self.overflows({ lir.ins(ONop) with a: u, b: v, z: 0, k: x64.cc_b() }, sp)
+        }
+        return r
+    }
+    if op == Mul {
+        // the high word is what the sign of the low one makes it
+        let u = self.to_reg(x)
+        let v = self.to_reg(y)
+        let high = self.int()
+        self.put({ lir.ins(OMulHigh) with d: high, a: u, b: v })
+        let sign = self.shift(7, r, 63)
+        self.overflows({ lir.ins(ONop) with a: high, b: sign, z: 0, k: x64.cc_ne() }, sp)
+        return r
+    }
+    // with a constant, the result is on its right side of the other operand
+    match (a, b) {
+        (AInt(n), _) if op == Add => {
+            let v = self.to_reg(y)
+            self.overflows({ lir.ins(ONop) with a: r, b: v, z: 0, k: if n >= 0 { x64.cc_l() } else { x64.cc_g() } }, sp)
+            return r
+        },
+        (_, AInt(n)) => {
+            let u = self.to_reg(x)
+            self.overflows({ lir.ins(ONop) with a: r, b: u, z: 0, k: if n >= 0 == (op == Add) { x64.cc_l() } else { x64.cc_g() } }, sp)
+            return r
+        },
+        _ => {},
+    }
+    // the signs: of a sum, unlike both terms'; of a difference, unlike the
+    // first's when the two differ
+    let u = self.to_reg(x)
+    let v = self.to_reg(y)
+    let p = self.alu(x64.op_xor(), r, Opd { v: u, c: 0 })
+    let q = self.alu(x64.op_xor(), if op == Add { r } else { u }, Opd { v, c: 0 })
+    let both = self.alu(x64.op_and(), p, Opd { v: q, c: 0 })
+    self.overflows({ lir.ins(ONop) with a: both, x: 0, z: 1, k: x64.cc_l() }, sp)
+    r
 }
 
 // For division by a constant d of 2 or more: the high word of n * m, with n
@@ -1780,6 +1847,9 @@ fn div_mod(mut self: Quick, op: ast.BinOp, a: ir.Atom, b: ir.Atom, sp: ast.Span)
     let end = self.label()
     self.jump_if(x64.cc_ne(), d, -1, usual)
     if op == Div {
+        // the smallest Int has no negative
+        let least = self.constant(1 << 63)
+        self.overflows({ lir.ins(ONop) with a: n, b: least, z: 0, k: x64.cc_e() }, sp)
         self.put({ lir.ins(ONeg) with d: r, a: n })
     } else {
         self.put({ lir.ins(OConst) with d: r, x: 0 })
@@ -1829,7 +1899,8 @@ fn bin(mut self: Quick, op: ast.BinOp, t: types.Ty, a: ir.Atom, b: ir.Atom, sp: 
         (TInt, Div | Mod) => Some(RWords([self.div_mod(op, a, b, sp)])),
         (TInt, Shl) => Some(RWords([self.shift_by(4, a, b, sp)])),
         (TInt, Shr) => Some(RWords([self.shift_by(7, a, b, sp)])),
-        (TInt, Add | Sub | Mul | BitAnd | BitOr | BitXor) => Some(RWords([self.word_op(op, a, b)])),
+        (TInt | TFixed(_, _), Add | Sub | Mul) if ir.checks(op, t) => if op == Mul && t == TFixed(false, 64) { None } else { Some(RWords([self.checked(op, t, a, b, sp)])) },
+        (TInt, Add | Sub | Mul | WrapAdd | WrapSub | WrapMul | BitAnd | BitOr | BitXor) => Some(RWords([self.word_op(op, a, b)])),
         (TFixed(false, n), Shl | Shr) => match b {
             AInt(k) if k >= 0 && k < n => {
                 let x = self.operand(a)
@@ -1839,7 +1910,7 @@ fn bin(mut self: Quick, op: ast.BinOp, t: types.Ty, a: ir.Atom, b: ir.Atom, sp: 
             },
             _ => None,
         },
-        (TFixed(sg, n), Add | Sub | Mul | BitAnd | BitOr | BitXor) => {
+        (TFixed(sg, n), Add | Sub | Mul | WrapAdd | WrapSub | WrapMul | BitAnd | BitOr | BitXor) => {
             let v = self.word_op(op, a, b)
             Some(RWords([self.extend(v, n / 8, sg)]))
         },
@@ -2749,6 +2820,9 @@ fn prim(mut self: Quick, name: Str, pt: types.Ty, xs: List[ir.Atom], sp: ast.Spa
         },
         ("int_abs", _) => {
             let a = self.read_word(xs[0])
+            // the smallest Int has no negative
+            let least = self.constant(1 << 63)
+            self.overflows({ lir.ins(ONop) with a: a, b: least, z: 0, k: x64.cc_e() }, sp)
             let sign = self.shift(7, a, 63)
             let x = self.alu(x64.op_xor(), a, Opd { v: sign, c: 0 })
             Some(RWords([self.alu(x64.op_sub(), x, Opd { v: sign, c: 0 })]))

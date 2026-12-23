@@ -560,7 +560,7 @@ fn be(bs: List[Int], at: Int, n: Int) -> Int {
     let mut v = 0
     let mut k = 0
     while k < n {
-        v = v * 256 + bs[at + k] //%
+        v = v *% 256 +% bs[at + k]
         k = k + 1
     }
     // a 4-byte value is signed; an 8-byte one already wrapped into Int
@@ -693,7 +693,10 @@ fn read_num(c: Cursor) -> (Int, Cursor) {
     let mut at = c.at
     let mut v = 0
     while at < c.s.len() && c.s[at] >= 48 && c.s[at] <= 57 {
-        v = v * 10 + c.s[at] - 48
+        // (no rule has a number this large; more digits don't change it)
+        if v < 1000000 {
+            v = v * 10 + c.s[at] - 48
+        }
         at = at + 1
     }
     (v, { c with at })

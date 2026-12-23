@@ -14,6 +14,7 @@
 // What a store or a call may change is marked as gone wherever it is.
 use lir
 use x64
+use wrapping
 
 struct Entry {
     // the computation: its operator (`code`, or a compare's `100 + k`), the
@@ -191,7 +192,7 @@ fn loops(f: lir.Fun) -> Map[Int, Loop] {
 fn hash_of(o: Int, a: Int, b: Int, x: Int, y: Int, z: Int, k: Int) -> Int {
     let mut h = o
     for v in [a, b, x, y * 64 + z * 16 + k] {
-        h = (h ^ v) * 0x2545F4914F6CDD1D
+        h = wrapping.mul(h ^ v, 0x2545F4914F6CDD1D)
         h = h ^ (h >> 29)
     }
     h

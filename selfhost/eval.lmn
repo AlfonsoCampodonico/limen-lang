@@ -28,6 +28,7 @@ use ffi
 use ir
 use lower
 use types
+use wrapping
 
 // How a statement ends: on to the next, a loop's break or continue, a
 // return, or a panic (its message and place). Out is past every `catch`
@@ -914,7 +915,7 @@ fn rhs(mut self: Ev, mut env: Map[Int, eval_value.Value], t: types.Ty, r: ir.Rhs
         },
         Call(f, args) => self.call(f, atoms(env, args), []).0,
         Bin(op, ty, x, y, sp) => self.bin(op, ty, atom(env, x), atom(env, y), sp),
-        Negate(TInt, x) => Ok(VInt(0 - eval_value.int_of(atom(env, x)))),
+        Negate(TInt, x) => Ok(negate(TInt, atom(env, x))),
         Negate(TFixed(_, bits), x) => Ok(VInt(eval_value.sext(0 - eval_value.int_of(atom(env, x)), bits))),
         Negate(TFloat32, x) => Ok(VFloat32(-eval_value.float32_of(atom(env, x)))),
         Negate(TSimd(l, _), x) => Ok(VList(eval_value.list_of(atom(env, x)).map(|v| negate(l, v)))),
@@ -1073,7 +1074,7 @@ fn write_back(mut env: Map[Int, eval_value.Value], places: List[(ir.Var, List[Ho
 // `-x` on one lane of a Simd
 fn negate(l: types.Ty, v: eval_value.Value) -> eval_value.Value {
     match l {
-        TInt => VInt(0 - eval_value.int_of(v)),
+        TInt => VInt(wrapping.sub(0, eval_value.int_of(v))),
         TFixed(_, bits) => VInt(eval_value.sext(0 - eval_value.int_of(v), bits)),
         TFloat32 => VFloat32(-eval_value.float32_of(v)),
         _ => VFloat(-eval_value.float_of(v)),
@@ -1100,7 +1101,7 @@ fn lanewise(self: Ev, op: ast.BinOp, l: types.Ty, a: eval_value.Value, b: eval_v
             (TBool, BitAnd) => Ok(VBool(eval_value.bool_of(x) && eval_value.bool_of(y))),
             (TBool, BitOr) => Ok(VBool(eval_value.bool_of(x) || eval_value.bool_of(y))),
             (TBool, BitXor) => Ok(VBool(eval_value.bool_of(x) != eval_value.bool_of(y))),
-            _ => self.bin(op, l, x, y, sp),
+            _ => self.lane(op, l, x, y, sp),
         }
         match r {
             Ok(v) => out.push(v),
@@ -1110,6 +1111,44 @@ fn lanewise(self: Ev, op: ast.BinOp, l: types.Ty, a: eval_value.Value, b: eval_v
         }
     }
     Ok(VList(out))
+}
+
+// `op` on one lane of a Simd, where integers wrap.
+fn lane(self: Ev, op: ast.BinOp, l: types.Ty, x: eval_value.Value, y: eval_value.Value, sp: ast.Span) -> Result[eval_value.Value, Flow] {
+    match l {
+        TInt | TFixed(..) => match op {
+            Add => self.bin(WrapAdd, l, x, y, sp),
+            Sub => self.bin(WrapSub, l, x, y, sp),
+            Mul => self.bin(WrapMul, l, x, y, sp),
+            Div if l != TFixed(false, 64) && eval_value.int_of(y) == -1 => Ok(negate(l, x)),
+            _ => self.bin(op, l, x, y, sp),
+        },
+        _ => self.bin(op, l, x, y, sp),
+    }
+}
+
+fn is_arith(op: ast.BinOp) -> Bool {
+    match op {
+        Add | Sub | Mul | WrapAdd | WrapSub | WrapMul => true,
+        _ => false,
+    }
+}
+
+// Whether `a op b` is a division by -1, which is 0 - a.
+fn y_is(op: ast.BinOp, b: eval_value.Value) -> Bool {
+    op == Div && eval_value.int_of(b) == -1
+}
+
+// An integer `+`, `-` or `*`, wrapping or not.
+fn arith(self: Ev, op: ast.BinOp, t: types.Ty, x: Int, y: Int, sp: ast.Span) -> Result[eval_value.Value, Flow] {
+    let (r, fits) = eval_value.arith(ir.plain(op), t, x, y)
+    if !fits && ir.checks(op, t) {
+        return Err(self.panic_at("integer overflow", sp))
+    }
+    Ok(match t {
+        TFixed(false, _) => VUInt(r),
+        _ => VInt(r),
+    })
 }
 
 fn bin(self: Ev, op: ast.BinOp, ty: types.Ty, a: eval_value.Value, b: eval_value.Value, sp: ast.Span) -> Result[eval_value.Value, Flow] {
@@ -1122,10 +1161,8 @@ fn bin(self: Ev, op: ast.BinOp, ty: types.Ty, a: eval_value.Value, b: eval_value
         TInt => {
             let (x, y) = (eval_value.int_of(a), eval_value.int_of(b))
             match op {
-                Add => Ok(VInt(x + y)),
-                Sub => Ok(VInt(x - y)),
-                Mul => Ok(VInt(x * y)),
-                Div => if y == 0 { Err(self.panic_at("division by zero", sp)) } else { Ok(VInt(x / y)) },
+                Add | Sub | Mul | WrapAdd | WrapSub | WrapMul => self.arith(op, ty, x, y, sp),
+                Div => if y == 0 { Err(self.panic_at("division by zero", sp)) } else if y == -1 { self.arith(Sub, ty, 0, x, sp) } else { Ok(VInt(x / y)) },
                 Mod => if y == 0 { Err(self.panic_at("division by zero", sp)) } else { Ok(VInt(x % y)) },
                 BitAnd => Ok(VInt(x & y)),
                 BitOr => Ok(VInt(x | y)),
@@ -1168,6 +1205,8 @@ fn bin(self: Ev, op: ast.BinOp, ty: types.Ty, a: eval_value.Value, b: eval_value
             }
         },
         // Int8 to Int32: worked out as Int, then wrapped to the width
+        TFixed(true, _) if y_is(op, b) => self.arith(Sub, ty, 0, eval_value.int_of(a), sp),
+        TFixed(_, _) if is_arith(op) => self.arith(op, ty, eval_value.int_of(a), eval_value.int_of(b), sp),
         TFixed(true, bits) => match self.bin(op, TInt, VInt(eval_value.int_of(a)), VInt(eval_value.int_of(b)), sp) {
             Ok(VInt(n)) => Ok(VInt(eval_value.sext(n, bits))),
             r => r,
@@ -1176,9 +1215,6 @@ fn bin(self: Ev, op: ast.BinOp, ty: types.Ty, a: eval_value.Value, b: eval_value
             let (x, y) = (eval_value.u64(eval_value.int_of(a)), eval_value.u64(eval_value.int_of(b)))
             let w = |n: UInt64| Ok(VUInt(eval_value.wrap(n.to_int(), bits)))
             match op {
-                Add => w(x + y),
-                Sub => w(x - y),
-                Mul => w(x * y),
                 BitAnd => w(x & y),
                 BitOr => w(x | y),
                 BitXor => w(x ^ y),
@@ -1510,7 +1546,7 @@ fn prim(mut self: Ev, name: Str, rt: types.Ty, t: types.Ty, args: List[eval_valu
         ("simd_sum", TSimd(l, _)) => {
             let mut s = lane_zero(l)
             for x in eval_value.list_of(args[0]) {
-                match self.bin(Add, l, s, x, sp) {
+                match self.lane(Add, l, s, x, sp) {
                     Ok(v) => {
                         s = v
                     },

@@ -30,7 +30,7 @@ fn written(t: types.Ty) -> Bool {
 }
 
 fn numbers() -> List[(Str, List[Str])] {
-    let ints = ["+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>"]
+    let ints = ["+", "-", "*", "/", "%", "+%", "-%", "*%", "&", "|", "^", "<<", ">>"]
     [("Float", ["+", "-", "*", "/"]), ("Float32", ["+", "-", "*", "/"]), ("Int", ints)] + ["Int8", "Int16", "Int32", "UInt8", "UInt16", "UInt32", "UInt64"].map(|t| (t, ints))
 }
 

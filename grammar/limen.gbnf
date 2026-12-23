@@ -210,13 +210,13 @@ while  ::= "while" sp1 cond sp block
 cond   ::= expr | (cplain sp "&&" ws)* clet (sp "&&" ws (clet | cplain))*
 clet   ::= "let" sp1 pattern sp "=" ws cplain
 cplain ::= unary (sp cbinop ws unary)*
-cbinop ::= "??" | "==" | "!=" | "<=" | ">=" | "<" | ">" | "..<" | "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>"
+cbinop ::= "??" | "==" | "!=" | "<=" | ">=" | "<" | ">" | "..<" | "+" | "-" | "*" | "/" | "%" | "+%" | "-%" | "*%" | "&" | "|" | "^" | "<<" | ">>"
 for    ::= "for" sp1 (ident sp1 | upat sp | spat sp) "in" sp1 expr sp block
 
 # ---------- expressions ----------
 # `|>` may also start a line, to continue a pipeline
 expr    ::= unary (sp binop ws unary | ws "|>" ws unary)*
-binop   ::= "??" | "||" | "&&" | "==" | "!=" | "<=" | ">=" | "<" | ">" | "..<" | "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>"
+binop   ::= "??" | "||" | "&&" | "==" | "!=" | "<=" | ">=" | "<" | ">" | "..<" | "+" | "-" | "*" | "/" | "%" | "+%" | "-%" | "*%" | "&" | "|" | "^" | "<<" | ">>"
 unary   ::= ("-" | "!" | "~") sp unary | postfix
 postfix ::= primary suffix*
 # `?.` is safe navigation (a line may start with it, as with `.`)

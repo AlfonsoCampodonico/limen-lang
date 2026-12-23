@@ -1,0 +1,43 @@
+// Arithmetic on Int that wraps, for the compiler's own code. Elsewhere that
+// is `+%`, `-%` and `*%`; the compiler can't use them until the C seed it is
+// built from (bootstrap/seed.txt) knows them. A Simd's lanes wrap, in the
+// seed as now.
+
+fn pair(x: Int) -> Simd[Int, 2] {
+    splat(x)
+}
+
+pub fn add(a: Int, b: Int) -> Int {
+    (pair(a) + pair(b))[0]
+}
+
+pub fn sub(a: Int, b: Int) -> Int {
+    (pair(a) - pair(b))[0]
+}
+
+pub fn mul(a: Int, b: Int) -> Int {
+    (pair(a) * pair(b))[0]
+}
+
+// a - b when it fits an Int.
+pub fn difference(a: Int, b: Int) -> Option[Int] {
+    let r = sub(a, b)
+    if (a ^ b) & (a ^ r) < 0 { None } else { Some(r) }
+}
+
+// a + b when it fits an Int.
+pub fn sum(a: Int, b: Int) -> Option[Int] {
+    let r = add(a, b)
+    if (r ^ a) & (r ^ b) < 0 { None } else { Some(r) }
+}
+
+test "past either end" {
+    let most = 9223372036854775807
+    let least = -most - 1
+    assert(add(most, 1) == least)
+    assert(sub(least, 1) == most)
+    assert(mul(most, 2) == -2)
+    assert(mul(3, -7) == -21)
+    assert(sum(most, 1).is_none() && sum(least, -1).is_none() && sum(least, most) == Some(-1))
+    assert(difference(0, least).is_none() && difference(-1, least) == Some(most))
+}

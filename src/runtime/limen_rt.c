@@ -919,12 +919,7 @@ __attribute__((noreturn)) W_RT void w_panic_key(WBuf *key, const char *where) {
   w_panic_c(m, where);
 }
 
-#if W_OVF == 3 || W_OVFX == 3
-static int say_fd_ = -1;
-__attribute__((constructor)) static void say_open_(void) { say_fd_ = open("/root/ovf/ovf.log", O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666); }
-W_RT void w_say_ovf(const char *k, const char *w) { char b[400]; int n = snprintf(b, sizeof b, "%s %s\n", k, w); if (write(say_fd_, b, n) < 0) {} }
-#endif
-W_RT int64_t L_Int_sum(L_Int *l) { int64_t s = 0; for (int64_t i = 0; i < l->len; i++) s = W_ADD(s, l->data[i], "sum"); return s; }
+W_RT int64_t L_Int_sum(L_Int *l, const char *where) { int64_t s = 0; for (int64_t i = 0; i < l->len; i++) s = w_add(s, l->data[i], where); return s; }
 W_RT WStr *L_Str_join(L_Str *l, WStr *sep) {
   WBuf b; buf_init(&b);
   for (int64_t i = 0; i < l->len; i++) { if (i) buf_putn(&b, sep->data, sep->len); buf_putn(&b, l->data[i]->data, l->data[i]->len); }
@@ -1168,9 +1163,9 @@ W_RT uint64_t w_shift_left(uint64_t a, uint64_t n, int64_t bits) { a = w_ushl_n(
 W_RT uint64_t w_shift_right(uint64_t a, uint64_t n, int64_t bits) { return w_ushr_n(a, n, (int)bits); }
 /* small signed integers, worked out as Int: the caller keeps the width's bits */
 #define W_SMALL(name) W_RT int64_t w_small_##name(int64_t a, int64_t b, int64_t bits, const char *where) { return (int64_t)((uint64_t)w_##name(a, b, where) << (64 - bits)) >> (64 - bits); }
+W_RT int64_t w_small_div(int64_t a, int64_t b, int64_t bits, const char *where) { return w_div_n(a, b, (int)bits, where); }
 W_SMALL(shl)
 W_SMALL(shr)
-W_SMALL(div)
 W_SMALL(mod)
 W_RT void w_keep(void *at) { __asm__ volatile("" : : "r"(at) : "memory"); }
 W_RT void w_share_one(int64_t *rc) { w_rc_share(rc); }
@@ -1307,7 +1302,7 @@ W_SIMD_BITS(xor, a ^ b)
   W_RT void w_simd_##name(void *out, int64_t kind, const void *p, const void *q, int64_t n, const char *where) { \
     switch (kind) { W_LANES_SIGNED(W_CASE_S_##name) W_LANES_UNSIGNED(W_CASE_U_##name) W_FLOATS_##name } \
   }
-#define W_CASE_S_div(k, T, bits) W_SIMD_SCALAR(k, T, w_div(a, b, where))
+#define W_CASE_S_div(k, T, bits) W_SIMD_SCALAR(k, T, w_div_wrap(a, b, where))
 #define W_CASE_U_div(k, T, bits) W_SIMD_SCALAR(k, T, w_udiv(a, b, where))
 #define W_FLOATS_div case 8: W_SIMD_EACH(float, a / b) case 9: W_SIMD_EACH(double, a / b)
 #define W_CASE_S_mod(k, T, bits) W_SIMD_SCALAR(k, T, w_mod(a, b, where))

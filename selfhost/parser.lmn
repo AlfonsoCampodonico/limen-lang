@@ -468,6 +468,9 @@ fn binop(k: lexer.Kind) -> Option[(Int, ast.BinOp)] {
         Symbol("+") => Some((10, Add)),
         Symbol("-") => Some((10, Sub)),
         Symbol("*") => Some((12, Mul)),
+        Symbol("+%") => Some((10, WrapAdd)),
+        Symbol("-%") => Some((10, WrapSub)),
+        Symbol("*%") => Some((12, WrapMul)),
         Symbol("/") => Some((12, Div)),
         Symbol("%") => Some((12, Mod)),
         // as in Go: `|` and `^` with `+`, `&` and the shifts with `*`, so

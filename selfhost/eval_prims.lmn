@@ -177,6 +177,24 @@ pub fn bytes_change(b: Bytes, name: Str, args: List[eval_value.Value]) -> Bytes 
     b
 }
 
+// x without its sign; the smallest of `t` has none.
+fn absolute(x: Int, t: types.Ty) -> Result[eval_value.Value, Str] {
+    let (r, fits) = if x < 0 { eval_value.arith(Sub, t, 0, x) } else { (x, true) }
+    if fits { Ok(VInt(r)) } else { Err("integer overflow") }
+}
+
+fn total(xs: List[eval_value.Value]) -> Result[eval_value.Value, Str] {
+    let mut s = 0
+    for x in xs {
+        let (r, fits) = eval_value.arith(Add, TInt, s, eval_value.int_of(x))
+        if !fits {
+            return Err("integer overflow")
+        }
+        s = r
+    }
+    Ok(VInt(s))
+}
+
 // The built-in `name` on receiver type `rt`, with its arguments (the
 // receiver first).
 pub fn call(name: Str, rt: types.Ty, args: List[eval_value.Value], io: Option[eval_value.Io]) -> Result[eval_value.Value, Str] {
@@ -229,7 +247,7 @@ pub fn call(name: Str, rt: types.Ty, args: List[eval_value.Value], io: Option[ev
             Ok(VList(slice_list(xs, eval_value.int_of(a(1)), xs.len())))
         },
         "list_join" => Ok(VText(eval_value.list_of(a(0)).map(eval_value.str_of).join(eval_value.str_of(a(1))))),
-        "list_sum" => Ok(VInt(eval_value.list_of(a(0)).fold(0, |s, x| s + eval_value.int_of(x)))),
+        "list_sum" => total(eval_value.list_of(a(0))),
         "str_lines" => Ok(eval_value.strs(eval_value.str_of(a(0)).lines())),
         "str_split" => Ok(eval_value.strs(eval_value.str_of(a(0)).split(eval_value.str_of(a(1))))),
         "str_trim" => Ok(VText(eval_value.str_of(a(0)).trim())),
@@ -289,7 +307,7 @@ pub fn call(name: Str, rt: types.Ty, args: List[eval_value.Value], io: Option[ev
         "float_to_str" => Ok(VText("{eval_value.float_of(a(0))}")),
         "bool_to_str" => Ok(VText("{eval_value.bool_of(a(0))}")),
         "int_to_float" => Ok(VFloat(eval_value.int_of(a(0)).to_float())),
-        "int_abs" => Ok(VInt(eval_value.int_of(a(0)).abs())),
+        "int_abs" => absolute(eval_value.int_of(a(0)), TInt),
         "int_shift_right_unsigned" => {
             let (x, n) = (eval_value.int_of(a(0)), eval_value.int_of(a(1)))
             catch(|| VInt(x.shift_right_unsigned(n)))
@@ -306,7 +324,7 @@ pub fn call(name: Str, rt: types.Ty, args: List[eval_value.Value], io: Option[ev
         "fixed_to_float" => Ok(VFloat(if signed(rt) { eval_value.int_of(a(0)).to_float() } else { eval_value.u64(eval_value.int_of(a(0))).to_float() })),
         "fixed_min" => Ok(if eval_value.cmp(a(0), a(1)) <= 0 { a(0) } else { a(1) }),
         "fixed_max" => Ok(if eval_value.cmp(a(0), a(1)) >= 0 { a(0) } else { a(1) }),
-        "fixed_abs" => Ok(VInt(eval_value.sext(eval_value.int_of(a(0)).abs(), bits_of(rt)))),
+        "fixed_abs" => absolute(eval_value.int_of(a(0)), rt),
         "fixed_rotate_left" | "fixed_rotate_right" => {
             let bits = bits_of(rt)
             let r = rotate(eval_value.wrap(eval_value.int_of(a(0)), bits), eval_value.int_of(a(1)), bits, name == "fixed_rotate_left")

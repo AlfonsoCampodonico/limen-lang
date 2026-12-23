@@ -125,6 +125,11 @@ pub enum BinOp {
     BitXor,
     Shl,
     Shr,
+    // `+%`, `-%` and `*%`: on integers, wrapping where `+`, `-` and `*`
+    // panic
+    WrapAdd,
+    WrapSub,
+    WrapMul,
 }
 
 pub enum UnOp {

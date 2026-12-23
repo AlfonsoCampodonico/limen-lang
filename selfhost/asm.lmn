@@ -51,6 +51,9 @@ fn reg(r: Int) -> Int {
 // A condition, from x86-64's code for it (after a compare).
 fn cond(cc: Int) -> Int {
     match cc {
+        // o, no
+        0 => 6,
+        1 => 7,
         // b, ae, e, ne, be, a
         2 => 3,
         3 => 2,
@@ -253,6 +256,26 @@ pub fn imul(mut o: obj.Obj, dst: Int, src: Int) {
     } else {
         x64.imul(mut o.text, dst, src)
     }
+}
+
+// dst = dst op src, where op is x64's add or sub, or -1 for a product; the
+// jump, to the place returned, is taken when the result fits 64 bits with a
+// sign. Neither is rdx on arm64, where x16 is used too.
+pub fn fits(mut o: obj.Obj, op: Int, dst: Int, src: Int) -> Int {
+    if !o.arm {
+        if op < 0 { x64.imul(mut o.text, dst, src) } else { x64.alu(mut o.text, op, dst, src) }
+        return x64.jcc(mut o.text, x64.cc_no())
+    }
+    let (d, s) = (reg(dst), reg(src))
+    if op >= 0 {
+        a64.alu(mut o.text, if op == x64.op_add() { a64.op_adds() } else { a64.op_subs() }, d, d, s)
+        return a64.jump_if(mut o.text, cond(x64.cc_no()))
+    }
+    // the high word is what the sign of the low one makes it
+    a64.mul_high(mut o.text, 16, d, s)
+    a64.mul(mut o.text, d, d, s)
+    a64.cmp_sign(mut o.text, 16, d)
+    a64.jump_if(mut o.text, cond(x64.cc_e()))
 }
 
 // rax = rax / rcx, rdx = the remainder; signed

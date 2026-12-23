@@ -1168,6 +1168,10 @@ fn rhs_to(mut self: Mc, r: ir.Rhs, t: types.Ty, base: Int, off: Int) {
     match r {
         Use(a) => self.atom_to(a, t, base, off),
         Call(f, xs) => self.call(f, xs.map(|x| Val(x, ir.atom_ty(x))), t, base, off),
+        Bin(op, TInt, a, b, sp) if ir.checks(op, TInt) => {
+            self.checked(op, TInt, a, b, sp)
+            asm.store(mut self.o, base, off, rax())
+        },
         Bin(op, TInt, a, b, _) if native_bin(op) => {
             self.load_atom(a, rax())
             self.load_atom(b, rcx())
@@ -1182,7 +1186,7 @@ fn rhs_to(mut self: Mc, r: ir.Rhs, t: types.Ty, base: Int, off: Int) {
             asm.store_n(mut self.o, base, off, rax(), 1)
         },
         Bin(op, TInt, a, b, sp) if op == Div || op == Mod => {
-            // w_div, w_mod: 0 panics, -1 can't overflow
+            // w_div, w_mod: 0 panics, and so does the smallest over -1
             self.load_atom(b, rcx())
             asm.test(mut self.o, rcx())
             let nonzero = asm.jcc(mut self.o, x64.cc_ne())
@@ -1197,7 +1201,16 @@ fn rhs_to(mut self: Mc, r: ir.Rhs, t: types.Ty, base: Int, off: Int) {
             asm.cmp_imm(mut self.o, rcx(), -1)
             let plain = asm.jcc(mut self.o, x64.cc_ne())
             if op == Div {
-                asm.neg(mut self.o, rax())
+                // the smallest Int has no negative
+                asm.mov(mut self.o, rcx(), rax())
+                asm.mov_imm(mut self.o, rax(), 0)
+                let ok = asm.fits(mut self.o, x64.op_sub(), rax(), rcx())
+                let msg = self.cstr("integer overflow")
+                self.address(rdi(), msg)
+                let w = self.where(sp)
+                self.address(x64.rsi(), w)
+                self.emit_call("w_panic_c")
+                asm.bind(mut self.o, ok, self.o.text.len())
             } else {
                 asm.mov_imm(mut self.o, rax(), 0)
             }
@@ -1229,7 +1242,7 @@ fn rhs_to(mut self: Mc, r: ir.Rhs, t: types.Ty, base: Int, off: Int) {
 
 fn native_bin(op: ast.BinOp) -> Bool {
     match op {
-        Add | Sub | Mul | BitAnd | BitOr | BitXor => true,
+        Add | Sub | Mul | WrapAdd | WrapSub | WrapMul | BitAnd | BitOr | BitXor => true,
         _ => native_cmp(op),
     }
 }
@@ -1241,9 +1254,50 @@ fn native_cmp(op: ast.BinOp) -> Bool {
     }
 }
 
+// rax = a op b, an integer `+`, `-` or `*`, which panics when the result does
+// not fit the type (ir.checks). A UInt64's product is left to C.
+fn checked(mut self: Mc, op: ast.BinOp, t: types.Ty, a: ir.Atom, b: ir.Atom, sp: ast.Span) {
+    let (size, sg) = int_kind(t)
+    let code = match op {
+        Add => x64.op_add(),
+        Sub => x64.op_sub(),
+        _ => -1,
+    }
+    self.load_atom(a, rax())
+    self.load_atom(b, rcx())
+    let ok = if size == 8 && sg {
+        asm.fits(mut self.o, code, rax(), rcx())
+    } else if size == 8 {
+        // the sum is below what was added, or more is taken than there is
+        if op == Sub {
+            asm.cmp(mut self.o, rax(), rcx())
+        }
+        self.bin_int(op)
+        if op == Add {
+            asm.cmp(mut self.o, rax(), rcx())
+        }
+        // (a subtraction leaves x86-64 the flags of the compare; on arm64 it
+        // leaves them alone)
+        asm.jcc(mut self.o, x64.cc_ae())
+    } else {
+        // in 64 bits, where nothing is lost but in a product of two UInt32,
+        // whose low 64 bits are right and are compared as they are
+        self.bin_int(op)
+        asm.extend(mut self.o, rcx(), rax(), size, sg)
+        asm.cmp(mut self.o, rcx(), rax())
+        asm.jcc(mut self.o, x64.cc_e())
+    }
+    let msg = self.cstr("integer overflow")
+    self.address(rdi(), msg)
+    let w = self.where(sp)
+    self.address(x64.rsi(), w)
+    self.emit_call("w_panic_c")
+    asm.bind(mut self.o, ok, self.o.text.len())
+}
+
 // rax = rax op rcx, wrapping, comparisons giving 0 or 1.
 fn bin_int(mut self: Mc, op: ast.BinOp) {
-    match op {
+    match ir.plain(op) {
         Add => asm.alu(mut self.o, x64.op_add(), rax(), rcx()),
         Sub => asm.alu(mut self.o, x64.op_sub(), rax(), rcx()),
         Mul => asm.imul(mut self.o, rax(), rcx()),
@@ -4681,7 +4735,14 @@ fn bin(mut self: Mc, op: ast.BinOp, t: types.Ty, a: ir.Atom, b: ir.Atom, sp: ast
             }
             asm.store(mut self.o, base, off, rax())
         },
-        (TFixed(sg, n), Add | Sub | Mul | BitAnd | BitOr | BitXor) => {
+        (TFixed(sg, n), Add | Sub | Mul) if ir.checks(op, t) => {
+            if op == Mul && n == 64 && !sg {
+                return false
+            }
+            self.checked(op, t, a, b, sp)
+            asm.store_n(mut self.o, base, off, rax(), n / 8)
+        },
+        (TFixed(sg, n), Add | Sub | Mul | WrapAdd | WrapSub | WrapMul | BitAnd | BitOr | BitXor) => {
             self.load_atom(a, rax())
             self.load_atom(b, rcx())
             self.bin_int(op)
@@ -4766,7 +4827,6 @@ pub fn plain_prim(name: Str) -> Str {
         "str_chars" => "Str_chars",
         "int_range" => "L_Int_range",
         "int_to_char" => "Int_to_char",
-        "list_sum" => "L_Int_sum",
         _ => "",
     }
 }

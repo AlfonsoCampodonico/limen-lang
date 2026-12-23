@@ -11,6 +11,8 @@
 // keeps the order inside a bucket. Listing goes through the buckets in
 // order, each from its front.
 
+use wrapping
+
 // The keys of a table that got them in this order, each once, in the
 // order Hashtbl.to_seq_keys lists them.
 pub fn order(keys: List[Str]) -> List[Str] {
@@ -49,9 +51,9 @@ pub fn hash(s: Str) -> Int {
     h = h ^ bs.len()
     // the final mix
     h = h ^ h >> 16
-    h = h * 2246822507 & mask() //%
+    h = wrapping.mul(h, 2246822507) & mask()
     h = h ^ h >> 13
-    h = h * 3266489909 & mask() //%
+    h = wrapping.mul(h, 3266489909) & mask()
     h = h ^ h >> 16
     h & 1073741823
 }
@@ -61,7 +63,7 @@ fn mask() -> Int {
 }
 
 fn mix(h: Int, d: Int) -> Int {
-    let d = rotl(d * 3432918353 & mask(), 15) * 461845907 & mask() //%
+    let d = wrapping.mul(rotl(wrapping.mul(d, 3432918353) & mask(), 15), 461845907) & mask()
     let h = rotl(h ^ d, 13)
     (h * 5 + 3864292196) & mask()
 }

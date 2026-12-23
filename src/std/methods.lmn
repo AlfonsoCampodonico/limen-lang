@@ -498,7 +498,7 @@ fn fmt_radix(n: Int, unsigned: Bool, kind: Str) -> Str {
     let digits = if kind == "X" { "0123456789ABCDEF" } else { "0123456789abcdef" }
     let negative = !unsigned && n < 0
     // the smallest Int is its own negation, which as 64 bits is right
-    let mut v = if negative { 0 - n } else { n }
+    let mut v = if negative { 0 -% n } else { n }
     if v == 0 {
         return "0"
     }

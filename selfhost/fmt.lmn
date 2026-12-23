@@ -438,8 +438,8 @@ fn prec(op: ast.BinOp) -> Int {
         Eq | Ne => 6,
         Lt | Le | Gt | Ge => 8,
         Range => 9,
-        Add | Sub | BitOr | BitXor => 10,
-        Mul | Div | Mod | BitAnd | Shl | Shr => 12,
+        Add | Sub | WrapAdd | WrapSub | BitOr | BitXor => 10,
+        Mul | WrapMul | Div | Mod | BitAnd | Shl | Shr => 12,
         Else => 14,
     }
 }
@@ -466,6 +466,9 @@ fn op_str(op: ast.BinOp) -> Str {
         BitXor => "^",
         Shl => "<<",
         Shr => ">>",
+        WrapAdd => "+%",
+        WrapSub => "-%",
+        WrapMul => "*%",
     }
 }
 

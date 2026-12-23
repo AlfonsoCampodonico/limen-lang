@@ -204,9 +204,10 @@ fn whole(mut self: Seen, b: Bytes) -> Bool {
         let kind = b[self.at]
         let mut next = end + 2
         if kind == 36 || kind == 42 {
-            let size = b.slice(self.at + 1, end).to_str().parse_int() ?? -1
+            // (at most 2^40, so the sums below fit; none is ever that long)
+            let size = (b.slice(self.at + 1, end).to_str().parse_int() ?? -1).min(1 << 40)
             if kind == 42 && size > 0 {
-                self.left = self.left + size
+                self.left = (self.left + size).min(1 << 40)
             } else if kind == 36 && size >= 0 {
                 next = next + size + 2
                 if b.len() < next {
@@ -242,7 +243,7 @@ fn parse(b: Bytes, at: Int) -> Option[(Reply, Int)] {
             return Some((Nil, next))
         }
         // the string, then \r\n
-        if b.len() < next + size + 2 {
+        if b.len() - next - 2 < size {
             return None
         }
         Some((Bulk(b.slice(next, next + size).to_str()), next + size + 2))

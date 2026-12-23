@@ -51,6 +51,9 @@ fn two_byte_symbol(a: Int, b: Int) -> Str {
     if b == 61 {
         return if a == 61 { "==" } else if a == 33 { "!=" } else if a == 60 { "<=" } else if a == 62 { ">=" } else { "" }
     }
+    if b == 37 {
+        return if a == 43 { "+%" } else if a == 45 { "-%" } else if a == 42 { "*%" } else { "" }
+    }
     if a != b {
         return ""
     }
