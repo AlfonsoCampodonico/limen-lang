@@ -68,19 +68,19 @@ pub struct CSig {
 // backends: at most 8 integer-like and 8 Float values, each field of a
 // struct counting as one; a struct has 1 to 8 fields; a variadic function
 // has 1 to 6 integer-like parameters before the `...` and at most 8 after.
-fn max_ints() -> Int {
+pub fn max_ints() -> Int {
     8
 }
 
-fn max_floats() -> Int {
+pub fn max_floats() -> Int {
     8
 }
 
-fn max_fields() -> Int {
+pub fn max_fields() -> Int {
     8
 }
 
-fn max_fixed() -> Int {
+pub fn max_fixed() -> Int {
     6
 }
 
@@ -188,11 +188,11 @@ fn counts(ps: List[CParam]) -> (Int, Int) {
     (ints, floats)
 }
 
-fn lib_ok(l: Str) -> Bool {
+pub fn lib_ok(l: Str) -> Bool {
     l != "" && !l.starts_with("-") && l.bytes().all(|c| is_alnum(c) || c == 95 || c == 46 || c == 43 || c == 45)
 }
 
-fn ident_ok(s: Str) -> Bool {
+pub fn ident_ok(s: Str) -> Bool {
     let bs = s.bytes()
     s != "" && !(bs[0] >= 48 && bs[0] <= 57) && bs.all(|c| is_alnum(c) || c == 95)
 }

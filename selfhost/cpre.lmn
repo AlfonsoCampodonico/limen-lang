@@ -1,0 +1,1235 @@
+// The C preprocessor `limen gen` reads a header with (selfhost/cbind.lmn),
+// so that making a C library's declarations takes no C compiler: a header's
+// tokens, its `#include`s, `#if`s and macros, and the value of a constant
+// expression. It reads the system's own headers, as a compiler for this
+// machine would; those that belong to the compiler (stddef.h, stdint.h,
+// limits.h ...) are written here, and so are the few types of the C
+// library's that others need, for a machine without its headers.
+use paths
+
+pub enum Kind {
+    Word,
+    Num,
+    // a string or character literal, with its quotes
+    Text,
+    Char,
+    Sym,
+    // `#pragma pack`: from here on, structs are packed ("on") or not
+    Pack,
+}
+
+pub struct Tok {
+    pub kind: Kind,
+    pub text: Str,
+    // a space before it; the first of its line
+    pub sp: Bool,
+    pub nl: Bool,
+    // where it is: a file of `Pre.files`, a line. What a macro gives is
+    // where the macro is used.
+    pub file: Int,
+    pub line: Int,
+    // the macros it came out of, which do not expand it again
+    pub hide: List[Str],
+}
+
+fn is_digit(b: Int) -> Bool {
+    b >= 48 && b <= 57
+}
+
+fn is_start(b: Int) -> Bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || b == 95 || b == 36
+}
+
+fn is_word(b: Int) -> Bool {
+    is_start(b) || is_digit(b)
+}
+
+// How many bytes the operator at `i` has.
+fn sym_len(bs: List[Int], i: Int) -> Int {
+    let a = bs[i]
+    let b = bs.get(i + 1) ?? 0
+    let c = bs.get(i + 2) ?? 0
+    if a == 46 && b == 46 && c == 46 {
+        return 3
+    }
+    if (a == 60 || a == 62) && b == a {
+        return if c == 61 { 3 } else { 2 }
+    }
+    // `##`, `&&`, `||`, `++`, `--`, `==`
+    if a == b && (a == 35 || a == 38 || a == 124 || a == 43 || a == 45 || a == 61) {
+        return 2
+    }
+    if a == 45 && b == 62 {
+        return 2
+    }
+    // an operator with `=`
+    if b == 61 && (a == 33 || a == 60 || a == 62 || a == 43 || a == 45 || a == 42 || a == 47 || a == 37 || a == 38 || a == 124 || a == 94) {
+        return 2
+    }
+    1
+}
+
+// The tokens of a file, comments and line splices taken out. A byte C has
+// no use for is an operator of its own, which matters only where it is read.
+pub fn lex(src: Str, file: Int) -> List[Tok] {
+    let bs = src.bytes()
+    let n = bs.len()
+    let mut out: List[Tok] = []
+    let mut i = 0
+    let mut line = 1
+    let mut sp = false
+    let mut nl = true
+    while i < n {
+        let b = bs[i]
+        if b == 10 {
+            line = line + 1
+            nl = true
+            i = i + 1
+            continue
+        }
+        if b == 32 || b == 9 || b == 13 || b == 12 || b == 11 {
+            sp = true
+            i = i + 1
+            continue
+        }
+        let next = bs.get(i + 1) ?? 0
+        if b == 92 && (next == 10 || (next == 13 && bs.get(i + 2) == Some(10))) {
+            line = line + 1
+            sp = true
+            i = i + (if next == 10 { 2 } else { 3 })
+            continue
+        }
+        if b == 47 && next == 47 {
+            while i < n && bs[i] != 10 {
+                if bs[i] == 92 && bs.get(i + 1) == Some(10) {
+                    line = line + 1
+                    i = i + 1
+                }
+                i = i + 1
+            }
+            continue
+        }
+        if b == 47 && next == 42 {
+            i = i + 2
+            while i < n && !(bs[i] == 42 && bs.get(i + 1) == Some(47)) {
+                if bs[i] == 10 {
+                    line = line + 1
+                }
+                i = i + 1
+            }
+            i = i + 2
+            sp = true
+            continue
+        }
+        let lo = i
+        let at = line
+        let kind = if is_start(b) {
+            while i < n && is_word(bs[i]) {
+                i = i + 1
+            }
+            Word
+        } else if is_digit(b) || (b == 46 && is_digit(next)) {
+            while i < n && (is_word(bs[i]) || bs[i] == 46 || ((bs[i] == 43 || bs[i] == 45) && [101, 69, 112, 80].contains(bs[i - 1]))) {
+                // `0x1e+2` is a sum
+                if (bs[i] == 43 || bs[i] == 45) && (bs[i - 1] == 101 || bs[i - 1] == 69) && bs.get(lo + 1).map(|x| x == 120 || x == 88) == Some(true) {
+                    break
+                }
+                i = i + 1
+            }
+            Num
+        } else if b == 34 || b == 39 {
+            i = i + 1
+            while i < n && bs[i] != b && bs[i] != 10 {
+                if bs[i] == 92 {
+                    if bs.get(i + 1) == Some(10) {
+                        line = line + 1
+                    }
+                    i = i + 1
+                }
+                i = i + 1
+            }
+            i = (i + 1).min(n)
+            if b == 34 { Text } else { Char }
+        } else {
+            i = i + sym_len(bs, i)
+            Sym
+        }
+        out.push(Tok { kind, text: src.slice(lo, i), sp, nl, file, line: at, hide: [] })
+        sp = false
+        nl = false
+    }
+    out
+}
+
+pub struct Macro {
+    pub name: Str,
+    // of a macro with arguments, their names, `__VA_ARGS__` (or the name
+    // before `...`) last when it takes any number
+    pub params: Option[List[Str]],
+    pub variadic: Bool,
+    pub body: List[Tok],
+    pub file: Int,
+}
+
+pub struct File {
+    pub path: Str,
+    // the library's own: the header itself, and what it includes that is
+    // part of it
+    pub own: Bool,
+    // where in `Pre.dirs` it was found, for `#include_next`; -1 otherwise
+    dir: Int,
+}
+
+pub struct Pre {
+    pub files: List[File],
+    pub macros: Map[Str, Macro],
+    // the header's tokens, expanded
+    pub out: List[Tok],
+    // the macros that only say a header was read (`#ifndef ZLIB_H`)
+    pub guards: Map[Str, Bool],
+    // the directories searched, the compiler's own headers at `builtin`
+    dirs: List[Str],
+    os: Str,
+    read: fn(Str) -> Option[Str],
+    // files read already, by path
+    lexed: Map[Str, List[Tok]],
+    once: Map[Str, Bool],
+    depth: Int,
+}
+
+struct Cond {
+    // the code around it is read; one of its branches was; this one is
+    outer: Bool,
+    taken: Bool,
+    on: Bool,
+}
+
+// The place among the directories of the headers in `builtin`.
+fn builtin_dir() -> Str {
+    "<limen>"
+}
+
+// `header` read for a machine of `os` and `arch`. `defines` are the -D macros,
+// `dirs` the -I directories and `system` the system's; `read` gives a file's text.
+pub fn preprocess(header: Str, os: Str, arch: Str, defines: List[Str], dirs: List[Str], system: List[Str], read: fn(Str) -> Option[Str]) -> Result[Pre, Str] {
+    let mut p = Pre { files: [File { path: "<limen>", own: false, dir: -1 }], macros: map(), out: [], guards: map(), dirs: dirs + [builtin_dir()] + system, os, read, lexed: map(), once: map(), depth: 0 }
+    let told = defines.map(|d| match d.index_of("=") {
+        Some(i) => "#define {d.slice(0, i)} {d.slice(i + 1, d.len())}\n",
+        None => "#define {d} 1\n",
+    })
+    p.text(lex(predefined(os, arch) + told.join(""), 0), 0)?
+    p.out = []
+    // a path, or a name the compiler would find (`zlib.h`)
+    match read(header) {
+        Some(src) => {
+            p.lexed[header] = lex(src, 1)
+            p.enter(header, true, -1)?
+        },
+        None => match p.search(header, 0) {
+            Some((path, dir)) => p.enter(path, true, dir)?,
+            None => {
+                return Err("{header}: No such file, here or among the system's headers; name its directory with -I")
+            },
+        },
+    }
+    Ok(p)
+}
+
+fn where_(self: Pre, t: Tok) -> Str {
+    "{self.files[t.file].path}:{t.line}"
+}
+
+// Where `name` is found from directory `from` on.
+fn search(self: Pre, name: Str, from: Int) -> Option[(Str, Int)] {
+    for i in from..<self.dirs.len() {
+        if self.dirs[i] == builtin_dir() {
+            // stdint.h is the C library's, where there is one
+            let theirs = name == "stdint.h" && (i + 1..<self.dirs.len()).any(|k| (self.read)(paths.concat(self.dirs[k], name)).is_some())
+            if builtin(name) != "" && !theirs {
+                return Some(("<limen>/" + name, i))
+            }
+            continue
+        }
+        let path = paths.concat(self.dirs[i], name)
+        if self.lexed.contains(path) || (self.read)(path).is_some() {
+            return Some((path, i))
+        }
+    }
+    None
+}
+
+// Reads the file at `path` into `out`.
+fn enter(mut self: Pre, path: Str, own: Bool, dir: Int) -> Result[(), Str] {
+    if self.once.contains(path) {
+        return Ok(())
+    }
+    if self.depth > 200 {
+        return Err("{path}: it includes itself")
+    }
+    let id = self.files.len()
+    self.files.push(File { path, own, dir })
+    let toks = match self.lexed.get(path) {
+        Some(ts) => ts,
+        None => {
+            let src = if path.starts_with("<limen>/") { builtin(path.slice(8, path.len())) } else { (self.read)(path) ?? "" }
+            let ts = lex(src, id)
+            self.lexed[path] = ts
+            ts
+        },
+    }
+    self.depth = self.depth + 1
+    self.text(toks, id)?
+    self.depth = self.depth - 1
+    Ok(())
+}
+
+fn text(mut self: Pre, toks: List[Tok], file: Int) -> Result[(), Str] {
+    let n = toks.len()
+    let mut conds: List[Cond] = []
+    // the tokens since the last directive, a macro call may go over lines
+    let mut run: List[Tok] = []
+    let mut on = true
+    // the name the first directive asks about
+    let mut guard = ""
+    let mut seen = 0
+    let mut i = 0
+    while i < n {
+        let t = toks[i]
+        if !(t.nl && t.text == "#") {
+            if on {
+                run.push({ t with file })
+            }
+            i = i + 1
+            continue
+        }
+        let mut hi = i + 1
+        while hi < n && !toks[hi].nl {
+            hi = hi + 1
+        }
+        let line = (i + 1..<hi).map(|k| { toks[k] with file })
+        i = hi
+        if line.is_empty() {
+            continue
+        }
+        let word = line[0].text
+        let rest = line.skip(1)
+        seen = seen + 1
+        if seen == 1 {
+            guard = guard_name(word, rest)
+        } else if seen == 2 && word == "define" && guard != "" && rest.first().map(|r| r.text) == Some(guard) {
+            self.guards[guard] = true
+        }
+        if on && !run.is_empty() {
+            let ready = self.expand(run)
+            add_all(mut self.out, ready)
+            run = []
+        }
+        match word {
+            "if" | "ifdef" | "ifndef" => {
+                let yes = on && self.holds(word, rest, line[0])?
+                conds.push(Cond { outer: on, taken: yes, on: yes })
+                on = yes
+            },
+            "elif" | "elifdef" | "elifndef" | "else" => {
+                let Some(c) = conds.last() else {
+                    return Err("{self.where_(line[0])}: #{word} without #if")
+                }
+                let yes = c.outer && !c.taken && (word == "else" || self.holds(word.slice(2, word.len()), rest, line[0])?)
+                conds[conds.len() - 1] = Cond { outer: c.outer, taken: c.taken || yes, on: yes }
+                on = yes
+            },
+            "endif" => {
+                match conds.pop() {
+                    Some(c) => {
+                        on = c.outer
+                    },
+                    None => {
+                        return Err("{self.where_(line[0])}: #endif without #if")
+                    },
+                }
+            },
+            _ if !on => {},
+            "define" => self.define(rest, file),
+            "undef" => {
+                if let Some(name) = rest.first() {
+                    self.macros.remove(name.text)
+                }
+            },
+            "include" | "include_next" | "import" => self.include(rest, file, word)?,
+            "error" => {
+                return Err("{self.where_(line[0])}: #error {spelled(rest)}")
+            },
+            "pragma" => self.pragma(rest, file),
+            _ => {},
+        }
+    }
+    if !run.is_empty() {
+        let ready = self.expand(run)
+        add_all(mut self.out, ready)
+    }
+    if !conds.is_empty() {
+        return Err("{self.files[file].path}: an #if without its #endif")
+    }
+    Ok(())
+}
+
+// `#ifndef NAME` or `#if !defined(NAME)`, as a header's first directive.
+fn guard_name(word: Str, rest: List[Tok]) -> Str {
+    let ts = rest.map(|t| t.text)
+    match (word, ts) {
+        ("ifndef", [name, ..]) => name,
+        ("if", ["!", "defined", "(", name, ")"]) => name,
+        ("if", ["!", "defined", name]) => name,
+        _ => "",
+    }
+}
+
+fn pragma(mut self: Pre, rest: List[Tok], file: Int) {
+    let ts = rest.map(|t| t.text)
+    match ts {
+        ["once", ..] => {
+            self.once[self.files[file].path] = true
+        },
+        ["pack", "(", ..more] => {
+            let on = more.any(|t| t != "" && is_digit(t.bytes()[0]))
+            self.out.push({ rest[0] with kind: Pack, text: if on { "on" } else { "off" } })
+        },
+        _ => {},
+    }
+}
+
+fn define(mut self: Pre, rest: List[Tok], file: Int) {
+    let Some(name) = rest.first() else {
+        return
+    }
+    let mut params: Option[List[Str]] = None
+    let mut variadic = false
+    let mut at = 1
+    if rest.len() > 1 && rest[1].text == "(" && !rest[1].sp {
+        let mut ps: List[Str] = []
+        at = 2
+        while at < rest.len() && rest[at].text != ")" {
+            let t = rest[at].text
+            if t == "..." {
+                variadic = true
+                // `args...` names what `...` calls __VA_ARGS__
+                if rest[at - 1].kind != Word {
+                    ps.push("__VA_ARGS__")
+                }
+            } else if t != "," {
+                ps.push(t)
+            }
+            at = at + 1
+        }
+        at = at + 1
+        params = Some(ps)
+    }
+    self.macros[name.text] = Macro { name: name.text, params, variadic, body: rest.skip(at), file }
+}
+
+// The header an #include names, and whether it is quoted.
+fn named(ts: List[Tok]) -> Option[(Str, Bool)] {
+    let t = ts.first()?
+    if t.kind == Text {
+        return Some((t.text.slice(1, t.text.len() - 1), true))
+    }
+    if t.text != "<" {
+        return None
+    }
+    let mut name = ""
+    for k in ts.skip(1) {
+        if k.text == ">" {
+            return Some((name, false))
+        }
+        name = name + k.text
+    }
+    None
+}
+
+// Where the header an #include in `file` names is.
+fn find(self: Pre, name: Str, quoted: Bool, file: Int, word: Str) -> Option[(Str, Int)] {
+    if name.starts_with("/") {
+        return (self.read)(name).map(|_| (name, -1))
+    }
+    let here = self.files[file]
+    if word == "include_next" {
+        return self.search(name, here.dir + 1)
+    }
+    if quoted {
+        let beside = match here.path.last_index_of("/") {
+            Some(i) => here.path.slice(0, i + 1) + name,
+            None => name,
+        }
+        if (self.read)(beside).is_some() {
+            return Some((beside, here.dir))
+        }
+    }
+    self.search(name, 0)
+}
+
+fn include(mut self: Pre, rest: List[Tok], file: Int, word: Str) -> Result[(), Str] {
+    let (name, quoted) = match named(rest) {
+        Some(n) => n,
+        None => match named(self.expand(rest)) {
+            Some(n) => n,
+            None => {
+                return Ok(())
+            },
+        },
+    }
+    // what a header includes in quotes is its library's; <bits/fcntl.h>
+    // and <_stdio.h> are how the C library splits its own
+    let part = name.split("/").any(|c| c.starts_with("_")) || name.starts_with("bits/")
+    let own = self.files[file].own && (quoted || part) && !common(name)
+    match self.find(name, quoted, file, word) {
+        Some((path, dir)) => self.enter(path, own, dir),
+        // the C library's: the types others use of it are enough
+        None if word == "include_next" => Ok(()),
+        None if common(name) => self.enter("<limen>/types", false, -1),
+        None => {
+            let at = rest.first().map(|t| self.where_(t)) ?? self.files[file].path
+            Err("{at}: cannot find the header {name}; name its directory with -I")
+        },
+    }
+}
+
+// Whether the condition of an `if`, `ifdef` or `ifndef` holds.
+fn holds(mut self: Pre, word: Str, rest: List[Tok], at: Tok) -> Result[Bool, Str] {
+    let Some(first) = rest.first() else {
+        return Err("{self.where_(at)}: #{word} without a condition")
+    }
+    if word != "if" {
+        return Ok(self.is_defined(first.text) == (word == "ifdef" || word == "def"))
+    }
+    // `defined` and `__has_include` are answered before macros are expanded
+    let mut ts: List[Tok] = []
+    let mut i = 0
+    while i < rest.len() {
+        let t = rest[i]
+        let paren = rest.get(i + 1).map(|x| x.text == "(") ?? false
+        if t.text == "defined" {
+            let name = rest.get(if paren { i + 2 } else { i + 1 }).map(|x| x.text) ?? ""
+            ts.push(number(t, self.is_defined(name)))
+            i = i + (if paren { 4 } else { 2 })
+        } else if paren && (t.text == "__has_include" || t.text == "__has_include_next") {
+            let close = closing(rest, i + 1)
+            let there = match named(rest.skip(i + 2)) {
+                Some((name, quoted)) => self.find(name, quoted, t.file, if t.text == "__has_include" { "include" } else { "include_next" }).is_some(),
+                None => false,
+            }
+            ts.push(number(t, there))
+            i = close + 1
+        } else {
+            ts.push(t)
+            i = i + 1
+        }
+    }
+    let ready = self.expand(ts)
+    let ev = Eval { toks: ready, i: 0, names: |_| None, cast: |_| None, size: |_| None, wide: true }
+    match value(ev) {
+        Some(v) => Ok(truth(v)),
+        None => Err("{self.where_(at)}: cannot read the condition: {spelled(rest)}"),
+    }
+}
+
+fn is_defined(self: Pre, name: Str) -> Bool {
+    self.macros.contains(name) || name == "__has_include" || name == "__has_include_next" || name == "__FILE__" || name == "__LINE__"
+}
+
+fn number(t: Tok, yes: Bool) -> Tok {
+    { t with kind: Num, text: if yes { "1" } else { "0" } }
+}
+
+// The index of the `)` that closes the `(` at `i`, or the end.
+fn closing(ts: List[Tok], i: Int) -> Int {
+    let mut depth = 0
+    let mut k = i
+    while k < ts.len() {
+        if ts[k].text == "(" {
+            depth = depth + 1
+        } else if ts[k].text == ")" {
+            depth = depth - 1
+            if depth == 0 {
+                return k
+            }
+        }
+        k = k + 1
+    }
+    k
+}
+
+// The tokens as one would write them.
+pub fn spelled(ts: List[Tok]) -> Str {
+    let mut s = ""
+    for t in ts {
+        s = s + (if t.sp && s != "" { " " } else { "" }) + t.text
+    }
+    s
+}
+
+fn union(a: List[Str], b: List[Str]) -> List[Str] {
+    if a.is_empty() { b } else { a + b.filter(|x| !a.contains(x)) }
+}
+
+// The tokens with their macros expanded.
+pub fn expand(mut self: Pre, toks: List[Tok]) -> List[Tok] {
+    // what is still to read, its next token last
+    let mut todo = toks.reverse()
+    let mut out: List[Tok] = []
+    while let Some(t) = todo.pop() {
+        if t.kind != Word {
+            out.push(t)
+            continue
+        }
+        if t.text == "__LINE__" {
+            out.push({ t with kind: Num, text: "{t.line}" })
+            continue
+        }
+        if t.text == "__FILE__" {
+            out.push({ t with kind: Text, text: "\"{self.files[t.file].path}\"" })
+            continue
+        }
+        let called = todo.last().map(|x| x.text == "(") ?? false
+        if t.text == "_Pragma" && called {
+            let hi = call_end(todo)
+            todo.truncate(hi.max(0))
+            continue
+        }
+        let m = match self.macros.get(t.text) {
+            Some(m) if !t.hide.contains(t.text) => m,
+            _ => {
+                out.push(t)
+                continue
+            },
+        }
+        let Some(ps) = m.params else {
+            let body = self.subst(m, [], [], union(t.hide, [m.name]), t)
+            add_all(mut todo, body.reverse())
+            continue
+        }
+        let end = if called { call_end(todo) } else { -1 }
+        if end < 0 {
+            out.push(t)
+            continue
+        }
+        let args = arguments(todo, end, ps.len(), m.variadic)
+        // C hides what both the name and the `)` came out of
+        let close = todo[end].hide
+        todo.truncate(end)
+        let body = self.subst(m, ps, args, union(t.hide.filter(|h| close.contains(h)), [m.name]), t)
+        add_all(mut todo, body.reverse())
+    }
+    out
+}
+
+// The index in `todo` (read from its end) of the `)` of the call whose `(`
+// is next, or -1.
+fn call_end(todo: List[Tok]) -> Int {
+    let mut depth = 0
+    let mut k = todo.len() - 1
+    while k >= 0 {
+        let x = todo[k].text
+        if x == "(" {
+            depth = depth + 1
+        } else if x == ")" {
+            depth = depth - 1
+            if depth == 0 {
+                return k
+            }
+        }
+        k = k - 1
+    }
+    -1
+}
+
+fn arguments(todo: List[Tok], end: Int, count: Int, variadic: Bool) -> List[List[Tok]] {
+    let mut args: List[List[Tok]] = []
+    let mut arg: List[Tok] = []
+    let mut depth = 0
+    let mut k = todo.len() - 2
+    while k > end {
+        let t = todo[k]
+        if t.text == "," && depth == 0 && !(variadic && args.len() == count - 1) {
+            args.push(arg)
+            arg = []
+        } else {
+            if t.text == "(" {
+                depth = depth + 1
+            } else if t.text == ")" {
+                depth = depth - 1
+            }
+            arg.push(t)
+        }
+        k = k - 1
+    }
+    args.push(arg)
+    while args.len() < count {
+        args.push([])
+    }
+    args
+}
+
+// The macro's body with its arguments in place, where `at` is.
+fn subst(mut self: Pre, m: Macro, ps: List[Str], args: List[List[Tok]], hide: List[Str], at: Tok) -> List[Tok] {
+    let body = m.body
+    let n = body.len()
+    let arg = |t: Tok| if t.kind == Word { place(ps, t.text) } else { None }
+    // an empty argument beside `##` is held by a token without text
+    let nothing = { at with kind: Sym, text: "" }
+    let mut out: List[Tok] = []
+    let mut i = 0
+    while i < n {
+        let b = body[i]
+        if b.text == "#" && m.params.is_some() && i + 1 < n {
+            if let Some(k) = arg(body[i + 1]) {
+                out.push({ b with kind: Text, text: "\"{spelled(args[k]).replace("\\", "\\\\").replace("\"", "\\\"")}\"" })
+                i = i + 2
+                continue
+            }
+        }
+        if b.text == "##" && !out.is_empty() && i + 1 < n {
+            let r = body[i + 1]
+            let k = arg(r)
+            let rhs = match k {
+                Some(k) => args[k],
+                None => [r],
+            }
+            let left = out[out.len() - 1]
+            // `, ## __VA_ARGS__`: the comma goes when there are none
+            if left.text == "," && m.variadic && k == Some(ps.len() - 1) {
+                if rhs.is_empty() {
+                    let _ = out.pop()
+                } else {
+                    add_all(mut out, rhs)
+                }
+            } else if !rhs.is_empty() {
+                let _ = out.pop()
+                let glued = lex(left.text + rhs[0].text, at.file).map(|t| { t with sp: left.sp, hide: left.hide })
+                add_all(mut out, glued)
+                add_all(mut out, rhs.skip(1))
+            }
+            i = i + 2
+            continue
+        }
+        match arg(b) {
+            None => out.push(b),
+            Some(k) => {
+                let glued = i + 1 < n && body[i + 1].text == "##"
+                let v = if glued { args[k] } else { self.expand(args[k]) }
+                if v.is_empty() {
+                    if glued {
+                        out.push(nothing)
+                    }
+                } else {
+                    out.push({ v[0] with sp: b.sp })
+                    add_all(mut out, v.skip(1))
+                }
+            },
+        }
+        i = i + 1
+    }
+    let mut done: List[Tok] = []
+    for t in out {
+        if t.text != "" {
+            done.push({ t with sp: if done.is_empty() { at.sp } else { t.sp }, nl: false, file: at.file, line: at.line, hide: union(t.hide, hide) })
+        }
+    }
+    done
+}
+
+// Where `x` is among `xs`.
+fn place(xs: List[Str], x: Str) -> Option[Int] {
+    for (i, y) in xs.with_index() {
+        if y == x {
+            return Some(i)
+        }
+    }
+    None
+}
+
+// Adds `ys` to the end of `xs`.
+fn add_all[T](mut xs: List[T], ys: List[T]) {
+    for y in ys {
+        xs.push(y)
+    }
+}
+
+// ---------- constant expressions ----------
+
+pub enum Val {
+    // an integer of so many bits, unsigned or not; one of 64 bits that is
+    // unsigned holds them as a signed one
+    IntVal(Int, Bool, Int),
+    // a double, or a float
+    Real(Float, Bool),
+    Quoted(Str),
+    // a number cast to a pointer
+    Addr(Int),
+}
+
+// What a cast makes of a value.
+pub enum Cast {
+    ToWhole(Bool, Int),
+    ToReal(Bool),
+    ToAddr,
+}
+
+pub struct Eval {
+    pub toks: List[Tok],
+    pub i: Int,
+    pub names: fn(Str) -> Option[Val],
+    // the tokens between parentheses as a type: what casting to it does,
+    // and its size
+    pub cast: fn(List[Tok]) -> Option[Cast],
+    pub size: fn(List[Tok]) -> Option[Int],
+    // in an #if, every number has 64 bits and an unknown name is 0
+    pub wide: Bool,
+}
+
+// The value of the tokens, all of them; None when it is not a constant.
+pub fn value(e: Eval) -> Option[Val] {
+    if e.toks.is_empty() {
+        return None
+    }
+    let mut e = e
+    let v = e.ternary()?
+    if e.i == e.toks.len() { Some(v) } else { None }
+}
+
+fn truth(v: Val) -> Bool {
+    match v {
+        IntVal(n, _, _) => n != 0,
+        Real(f, _) => f != 0.0,
+        Quoted(_) => true,
+        Addr(n) => n != 0,
+    }
+}
+
+fn peek(self: Eval) -> Str {
+    self.toks.get(self.i).map(|t| t.text) ?? ""
+}
+
+fn accept(mut self: Eval, s: Str) -> Bool {
+    if self.peek() == s {
+        self.i = self.i + 1
+        return true
+    }
+    false
+}
+
+fn ternary(mut self: Eval) -> Option[Val] {
+    let c = self.binary(1)?
+    if !self.accept("?") {
+        return Some(c)
+    }
+    let a = self.ternary()?
+    if !self.accept(":") {
+        return None
+    }
+    let b = self.ternary()?
+    Some(if truth(c) { a } else { b })
+}
+
+fn power(op: Str) -> Int {
+    match op {
+        "||" => 1,
+        "&&" => 2,
+        "|" => 3,
+        "^" => 4,
+        "&" => 5,
+        "==" | "!=" => 6,
+        "<" | ">" | "<=" | ">=" => 7,
+        "<<" | ">>" => 8,
+        "+" | "-" => 9,
+        "*" | "/" | "%" => 10,
+        _ => 0,
+    }
+}
+
+fn binary(mut self: Eval, least: Int) -> Option[Val] {
+    let mut a = self.unary()?
+    while true {
+        let op = self.peek()
+        let p = power(op)
+        if p == 0 || p < least {
+            break
+        }
+        self.i = self.i + 1
+        let b = self.binary(p + 1)?
+        a = apply(op, a, b)?
+    }
+    Some(a)
+}
+
+// `n` as an integer of `bits` bits holds it.
+pub fn fit(n: Int, unsigned: Bool, bits: Int) -> Int {
+    if bits >= 64 {
+        return n
+    }
+    let low = n & ((1 << bits) - 1)
+    if !unsigned && low >> (bits - 1) == 1 { low - (1 << bits) } else { low }
+}
+
+fn flag(b: Bool) -> Val {
+    IntVal(if b { 1 } else { 0 }, false, 32)
+}
+
+fn apply(op: Str, a: Val, b: Val) -> Option[Val] {
+    match (a, b) {
+        _ if op == "||" => Some(flag(truth(a) || truth(b))),
+        _ if op == "&&" => Some(flag(truth(a) && truth(b))),
+        (IntVal(x, xu, xb), IntVal(y, yu, yb)) => {
+            if op == "<<" || op == ">>" {
+                if y < 0 || y > 63 {
+                    return None
+                }
+                let v = if op == "<<" { x << y } else if xu { x.shift_right_unsigned(y) } else { x >> y }
+                let bits = xb.max(32)
+                return Some(IntVal(fit(v, xu && xb >= 32, bits), xu && xb >= 32, bits))
+            }
+            // C's usual conversions: to int at least, then to the wider one,
+            // unsigned if one of that width is
+            let bits = xb.max(yb).max(32)
+            let un = (xu && xb == bits) || (yu && yb == bits)
+            let (x, y) = (fit(x, un, bits), fit(y, un, bits))
+            // unsigned 64-bit numbers compare as signed ones half the range up
+            let half = if un && bits == 64 { 1 << 63 } else { 0 }
+            let less = |p: Int, q: Int| (p ^ half) < (q ^ half)
+            let n = match op {
+                "+" => x + y,
+                "-" => x - y,
+                "*" => x * y,
+                "/" | "%" => {
+                    if y == 0 {
+                        return None
+                    }
+                    if un && bits == 64 {
+                        let (q, r) = (x.to_uint64() / y.to_uint64(), x.to_uint64() % y.to_uint64())
+                        if op == "/" { q.to_int() } else { r.to_int() }
+                    } else if op == "/" {
+                        x / y
+                    } else {
+                        x % y
+                    }
+                },
+                "&" => x & y,
+                "|" => x | y,
+                "^" => x ^ y,
+                "==" => {
+                    return Some(flag(x == y))
+                },
+                "!=" => {
+                    return Some(flag(x != y))
+                },
+                "<" => {
+                    return Some(flag(less(x, y)))
+                },
+                ">" => {
+                    return Some(flag(less(y, x)))
+                },
+                "<=" => {
+                    return Some(flag(!less(y, x)))
+                },
+                _ => {
+                    return Some(flag(!less(x, y)))
+                },
+            }
+            Some(IntVal(fit(n, un, bits), un, bits))
+        },
+        _ => {
+            let (x, xs) = real(a)?
+            let (y, ys) = real(b)?
+            let one = xs && ys
+            match op {
+                "+" => Some(Real(x + y, one)),
+                "-" => Some(Real(x - y, one)),
+                "*" => Some(Real(x * y, one)),
+                "/" => Some(Real(x / y, one)),
+                _ => None,
+            }
+        },
+    }
+}
+
+// A number as a double, and whether C computes with it as a float.
+fn real(v: Val) -> Option[(Float, Bool)] {
+    match v {
+        Real(f, one) => Some((f, one)),
+        IntVal(n, _, _) => Some((n.to_float(), true)),
+        _ => None,
+    }
+}
+
+fn unary(mut self: Eval) -> Option[Val] {
+    let t = self.toks.get(self.i)?
+    self.i = self.i + 1
+    match t.kind {
+        Num => {
+            let v = literal(t.text)?
+            return Some(match v {
+                IntVal(n, un, _) if self.wide => IntVal(n, un, 64),
+                _ => v,
+            })
+        },
+        Char => {
+            let bs = unescape(t.text)?
+            return Some(IntVal(if bs.len() == 1 { fit(bs[0], false, 8) } else { 0 }, false, if self.wide { 64 } else { 32 }))
+        },
+        Text => {
+            let mut bs = unescape(t.text)?
+            while let Some(next) = self.toks.get(self.i) {
+                if next.kind != Text {
+                    break
+                }
+                add_all(mut bs, unescape(next.text)?)
+                self.i = self.i + 1
+            }
+            return Some(Quoted(bytes(bs).to_str()))
+        },
+        Word => {
+            if t.text == "sizeof" || t.text == "_Alignof" {
+                let hi = closing(self.toks, self.i)
+                if self.peek() != "(" || hi >= self.toks.len() || t.text == "_Alignof" {
+                    return None
+                }
+                let inner = slice(self.toks, self.i + 1, hi)
+                self.i = hi + 1
+                return (self.size)(inner).map(|n| IntVal(n, true, 64))
+            }
+            // a wide or Unicode character
+            if ["L", "u", "U", "u8"].contains(t.text) && self.toks.get(self.i).map(|x| x.kind == Char && !x.sp) == Some(true) {
+                return self.unary()
+            }
+            if let Some(v) = (self.names)(t.text) {
+                return Some(v)
+            }
+            if !self.wide {
+                return None
+            }
+            // `__has_feature(x)` of a compiler this is not
+            if self.peek() == "(" {
+                self.i = closing(self.toks, self.i) + 1
+            }
+            return Some(IntVal(0, false, 64))
+        },
+        _ => {},
+    }
+    match t.text {
+        "(" => {
+            let hi = closing(self.toks, self.i - 1)
+            if hi >= self.toks.len() {
+                return None
+            }
+            if let Some(c) = (self.cast)(slice(self.toks, self.i, hi)) {
+                self.i = hi + 1
+                let v = self.unary()?
+                return convert(v, c)
+            }
+            let v = self.ternary()?
+            if self.accept(")") { Some(v) } else { None }
+        },
+        "-" => match self.unary()? {
+            IntVal(n, un, bits) => {
+                let b = bits.max(32)
+                Some(IntVal(fit(-n, un && bits >= 32, b), un && bits >= 32, b))
+            },
+            Real(f, one) => Some(Real(-f, one)),
+            _ => None,
+        },
+        "+" => self.unary(),
+        "~" => match self.unary()? {
+            IntVal(n, un, bits) => {
+                let b = bits.max(32)
+                Some(IntVal(fit(-n - 1, un && bits >= 32, b), un && bits >= 32, b))
+            },
+            _ => None,
+        },
+        "!" => Some(flag(!truth(self.unary()?))),
+        _ => None,
+    }
+}
+
+fn slice(ts: List[Tok], lo: Int, hi: Int) -> List[Tok] {
+    (lo..<hi).map(|i| ts[i])
+}
+
+fn convert(v: Val, c: Cast) -> Option[Val] {
+    match (v, c) {
+        (IntVal(n, _, _) | Addr(n), ToWhole(un, bits)) => Some(IntVal(fit(n, un, bits), un, bits)),
+        (Real(f, _), ToWhole(un, bits)) => Some(IntVal(fit(f.to_int(), un, bits), un, bits)),
+        (IntVal(n, _, _), ToReal(one)) => Some(Real(n.to_float(), one)),
+        (Real(f, _), ToReal(one)) => Some(Real(f, one)),
+        (IntVal(n, _, _) | Addr(n), ToAddr) => Some(Addr(n)),
+        // a string cast to a `const char *` is still one
+        (Quoted(s), ToAddr) => Some(Quoted(s)),
+        _ => None,
+    }
+}
+
+fn hex(b: Int) -> Int {
+    if is_digit(b) {
+        b - 48
+    } else if b >= 97 && b <= 102 {
+        b - 87
+    } else if b >= 65 && b <= 70 {
+        b - 55
+    } else {
+        99
+    }
+}
+
+// A number as C writes it, with the type C gives it.
+fn literal(s: Str) -> Option[Val] {
+    let low = s.to_lower()
+    let is_hex = low.starts_with("0x")
+    if !is_hex && !low.starts_with("0b") && (low.contains(".") || low.contains("e")) {
+        let one = low.ends_with("f")
+        let digits = if one || low.ends_with("l") { low.slice(0, low.len() - 1) } else { low }
+        let digits = if digits.starts_with(".") { "0" + digits } else { digits }
+        let digits = digits.replace(".e", ".0e")
+        let whole = if digits.ends_with(".") { digits + "0" } else { digits }
+        return whole.parse_float().map(|f| Real(f, one))
+    }
+    let bs = low.bytes()
+    let (base, start) = if is_hex { (16, 2) } else if low.starts_with("0b") { (2, 2) } else if bs[0] == 48 { (8, 0) } else { (10, 0) }
+    let mut i = start
+    let mut n = 0
+    while i < bs.len() && hex(bs[i]) < base {
+        n = n * base + hex(bs[i])
+        i = i + 1
+    }
+    let suffix = low.slice(i, low.len())
+    let un = suffix.contains("u")
+    if !["", "u", "l", "ul", "lu", "ll", "ull", "llu"].contains(suffix) {
+        return None
+    }
+    let long = suffix.contains("l")
+    Some(if n < 0 {
+        IntVal(n, true, 64)
+    } else if !long && n < 2147483648 {
+        IntVal(n, un, 32)
+    } else if !long && n < 4294967296 && (un || base != 10) {
+        IntVal(n, true, 32)
+    } else {
+        IntVal(n, un, 64)
+    })
+}
+
+// The bytes of a string or character literal; None for an escape C does
+// not have.
+fn unescape(s: Str) -> Option[List[Int]] {
+    let bs = s.bytes()
+    let mut out: List[Int] = []
+    let mut i = 1
+    while i < bs.len() - 1 {
+        if bs[i] != 92 {
+            out.push(bs[i])
+            i = i + 1
+            continue
+        }
+        let c = bs[i + 1]
+        i = i + 2
+        if c >= 48 && c <= 55 {
+            let mut n = c - 48
+            let mut k = 1
+            while k < 3 && bs[i] >= 48 && bs[i] <= 55 {
+                n = n * 8 + bs[i] - 48
+                i = i + 1
+                k = k + 1
+            }
+            out.push(n & 255)
+            continue
+        }
+        if c == 120 {
+            let mut n = 0
+            while hex(bs[i]) < 16 {
+                n = n * 16 + hex(bs[i])
+                i = i + 1
+            }
+            out.push(n & 255)
+            continue
+        }
+        match c {
+            110 => out.push(10),
+            116 => out.push(9),
+            114 => out.push(13),
+            97 => out.push(7),
+            98 => out.push(8),
+            102 => out.push(12),
+            118 => out.push(11),
+            101 => out.push(27),
+            // a line splice
+            10 => {},
+            34 | 39 | 92 | 63 => out.push(c),
+            _ => {
+                return None
+            },
+        }
+    }
+    Some(out)
+}
+
+// ---------- what a C compiler brings ----------
+
+// What a compiler for this machine defines before it reads a line. It says
+// it is GCC 4.2, as Clang does, which every system's headers know.
+fn predefined(os: Str, arch: Str) -> Str {
+    let mut names = ["__STDC__ 1", "__STDC_VERSION__ 201112L", "__STDC_HOSTED__ 1", "__GNUC__ 4", "__GNUC_MINOR__ 2", "__GNUC_PATCHLEVEL__ 1", "__GNUC_STDC_INLINE__ 1", "__CHAR_BIT__ 8", "__LP64__ 1", "_LP64 1"]
+    add_all(mut names, ["__SCHAR_MAX__ 127", "__SHRT_MAX__ 32767", "__INT_MAX__ 2147483647", "__LONG_MAX__ 9223372036854775807L", "__LONG_LONG_MAX__ 9223372036854775807LL"])
+    add_all(mut names, ["__SIZEOF_SHORT__ 2", "__SIZEOF_INT__ 4", "__SIZEOF_LONG__ 8", "__SIZEOF_LONG_LONG__ 8", "__SIZEOF_POINTER__ 8", "__SIZEOF_SIZE_T__ 8", "__SIZEOF_PTRDIFF_T__ 8", "__SIZEOF_FLOAT__ 4", "__SIZEOF_DOUBLE__ 8", "__SIZEOF_WCHAR_T__ 4"])
+    add_all(mut names, ["__ORDER_LITTLE_ENDIAN__ 1234", "__ORDER_BIG_ENDIAN__ 4321", "__BYTE_ORDER__ 1234", "__LITTLE_ENDIAN__ 1"])
+    add_all(mut names, ["__SIZE_TYPE__ unsigned long", "__PTRDIFF_TYPE__ long", "__WCHAR_TYPE__ int", "__WINT_TYPE__ {if os == "macos" { "int" } else { "unsigned int" }}", "__INTPTR_TYPE__ long", "__UINTPTR_TYPE__ unsigned long", "__INTMAX_TYPE__ long", "__UINTMAX_TYPE__ unsigned long"])
+    add_all(mut names, ["__INT8_TYPE__ signed char", "__INT16_TYPE__ short", "__INT32_TYPE__ int", "__INT64_TYPE__ {if os == "macos" { "long long" } else { "long" }}", "__UINT8_TYPE__ unsigned char", "__UINT16_TYPE__ unsigned short", "__UINT32_TYPE__ unsigned int", "__UINT64_TYPE__ unsigned {if os == "macos" { "long long" } else { "long" }}"])
+    add_all(mut names, ["__inline__ inline", "__inline inline", "__const const", "__const__ const", "__signed__ signed", "__signed signed", "__volatile__ volatile", "__volatile volatile", "__alignof__ _Alignof", "__alignof _Alignof"])
+    add_all(mut names, if arch == "arm64" { ["__aarch64__ 1", "__ARM_ARCH 8", "__ARM_NEON 1"] } else { ["__x86_64__ 1", "__x86_64 1", "__amd64__ 1", "__amd64 1", "__SSE__ 1", "__SSE2__ 1"] })
+    add_all(mut names, if os == "macos" {
+        ["__APPLE__ 1", "__MACH__ 1", "__APPLE_CC__ 6000", "__DYNAMIC__ 1", "__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ 140000", "__ENVIRONMENT_OS_VERSION_MIN_REQUIRED__ 140000"] + (if arch == "arm64" { ["__arm64__ 1", "__arm64 1", "__AARCH64EL__ 1"] } else { [] })
+    } else {
+        ["__linux__ 1", "__linux 1", "linux 1", "__gnu_linux__ 1", "__unix__ 1", "__unix 1", "unix 1", "__ELF__ 1", "_DEFAULT_SOURCE 1"]
+    })
+    names.map(|n| "#define {n}\n").join("")
+}
+
+// The C library's headers that others include: when the machine has none
+// of its own, `types` stands for each.
+fn common(name: Str) -> Bool {
+    let known = ["assert.h", "ctype.h", "errno.h", "fcntl.h", "inttypes.h", "locale.h", "math.h", "pthread.h", "setjmp.h", "signal.h", "stdio.h", "stdlib.h", "string.h", "strings.h", "time.h", "unistd.h", "wchar.h", "sys/types.h", "sys/time.h", "sys/stat.h", "sys/socket.h", "sys/select.h", "sys/param.h", "sys/cdefs.h", "sys/uio.h", "netinet/in.h"]
+    known.contains(name) || builtin(name) != ""
+}
+
+// A header of the compiler's own, "" for any other. `types` has what
+// headers use of the C library's.
+fn builtin(name: Str) -> Str {
+    let types = "#pragma once\n#define NULL ((void *)0)\ntypedef __SIZE_TYPE__ size_t;\ntypedef __PTRDIFF_TYPE__ ptrdiff_t;\n"
+    match name {
+        // GCC's answers `#define __need_size_t` with that alone; having all
+        // of them does no harm
+        "stddef.h" => types + "typedef __WCHAR_TYPE__ wchar_t;\ntypedef __WINT_TYPE__ wint_t;\ntypedef struct \{ long long a; long double b; } max_align_t;\n#define offsetof(t, m) __builtin_offsetof(t, m)\n",
+        "stdarg.h" => "#pragma once\ntypedef __builtin_va_list va_list;\ntypedef __builtin_va_list __gnuc_va_list;\n#define __GNUC_VA_LIST\n#define va_start(v, l) __builtin_va_start(v, l)\n#define va_end(v) __builtin_va_end(v)\n#define va_arg(v, l) __builtin_va_arg(v, l)\n#define va_copy(d, s) __builtin_va_copy(d, s)\n",
+        "stdbool.h" => "#pragma once\n#define bool _Bool\n#define true 1\n#define false 0\n#define __bool_true_false_are_defined 1\n",
+        "stdalign.h" => "#pragma once\n#define alignas _Alignas\n#define alignof _Alignof\n",
+        "stdnoreturn.h" => "#pragma once\n#define noreturn _Noreturn\n",
+        "iso646.h" => "#pragma once\n#define and &&\n#define or ||\n#define not !\n",
+        "stdatomic.h" => "#pragma once\n#define _Atomic\n",
+        "float.h" => "#pragma once\n#define FLT_MAX 3.402823466e+38F\n#define FLT_MIN 1.175494351e-38F\n#define FLT_EPSILON 1.192092896e-07F\n#define FLT_DIG 6\n#define FLT_MANT_DIG 24\n#define FLT_RADIX 2\n#define DBL_MAX 1.7976931348623157e+308\n#define DBL_MIN 2.2250738585072014e-308\n#define DBL_EPSILON 2.2204460492503131e-16\n#define DBL_DIG 15\n#define DBL_MANT_DIG 53\n#define DBL_MAX_EXP 1024\n#define DBL_MIN_EXP (-1021)\n",
+        "limits.h" => "#pragma once\n#define _GCC_LIMITS_H_\n#define CHAR_BIT 8\n#define SCHAR_MIN (-128)\n#define SCHAR_MAX 127\n#define UCHAR_MAX 255\n#define CHAR_MIN SCHAR_MIN\n#define CHAR_MAX SCHAR_MAX\n#define SHRT_MIN (-32768)\n#define SHRT_MAX 32767\n#define USHRT_MAX 65535\n#define INT_MAX 2147483647\n#define INT_MIN (-INT_MAX - 1)\n#define UINT_MAX 4294967295U\n#define LONG_MAX 9223372036854775807L\n#define LONG_MIN (-LONG_MAX - 1L)\n#define ULONG_MAX 18446744073709551615UL\n#define LLONG_MAX 9223372036854775807LL\n#define LLONG_MIN (-LLONG_MAX - 1LL)\n#define ULLONG_MAX 18446744073709551615ULL\n#define SSIZE_MAX LONG_MAX\n#define PATH_MAX 4096\n#define NAME_MAX 255\n#define IOV_MAX 1024\n#include_next <limits.h>\n",
+        "stdint.h" => stdint(),
+        // vector types and functions only a compiler can make
+        "emmintrin.h" | "xmmintrin.h" | "immintrin.h" | "arm_neon.h" | "x86intrin.h" | "intrin.h" | "mm_malloc.h" => "#pragma once\n",
+        "types" => types + "typedef __WCHAR_TYPE__ wchar_t;\ntypedef __WINT_TYPE__ wint_t;\ntypedef long ssize_t;\ntypedef long off_t;\ntypedef long time_t;\ntypedef long clock_t;\ntypedef int pid_t;\ntypedef unsigned int uid_t;\ntypedef unsigned int gid_t;\ntypedef unsigned int mode_t;\ntypedef unsigned int socklen_t;\ntypedef unsigned short sa_family_t;\ntypedef struct _FILE FILE;\nstruct tm;\nstruct sockaddr;\nstruct stat;\nstruct timespec \{ long tv_sec; long tv_nsec; };\ntypedef __builtin_va_list va_list;\n" + stdint(),
+        _ => "",
+    }
+}
+
+fn stdint() -> Str {
+    let mut s = "#pragma once\n"
+    for b in [8, 16, 32, 64] {
+        // the C library's sys/types.h has the signed ones too
+        s = s + "#ifndef __int{b}_t_defined\ntypedef __INT{b}_TYPE__ int{b}_t;\n#endif\ntypedef __UINT{b}_TYPE__ uint{b}_t;\n"
+        for k in ["least", "fast"] {
+            s = s + "typedef __INT{b}_TYPE__ int_{k}{b}_t;\ntypedef __UINT{b}_TYPE__ uint_{k}{b}_t;\n"
+        }
+    }
+    s = s + "typedef __INTPTR_TYPE__ intptr_t;\ntypedef __UINTPTR_TYPE__ uintptr_t;\ntypedef __INTMAX_TYPE__ intmax_t;\ntypedef __UINTMAX_TYPE__ uintmax_t;\n"
+    s + "#define INT8_MIN (-128)\n#define INT8_MAX 127\n#define UINT8_MAX 255\n#define INT16_MIN (-32768)\n#define INT16_MAX 32767\n#define UINT16_MAX 65535\n#define INT32_MAX 2147483647\n#define INT32_MIN (-INT32_MAX - 1)\n#define UINT32_MAX 4294967295U\n#define INT64_MAX 9223372036854775807L\n#define INT64_MIN (-INT64_MAX - 1)\n#define UINT64_MAX 18446744073709551615UL\n#define SIZE_MAX UINT64_MAX\n#define INTPTR_MAX INT64_MAX\n#define INTPTR_MIN INT64_MIN\n#define UINTPTR_MAX UINT64_MAX\n#define INTMAX_MAX INT64_MAX\n#define INTMAX_MIN INT64_MIN\n#define UINTMAX_MAX UINT64_MAX\n#define INT64_C(c) c ## L\n#define UINT64_C(c) c ## UL\n#define INT32_C(c) c\n#define UINT32_C(c) c ## U\n#define INT16_C(c) c\n#define UINT16_C(c) c\n#define INT8_C(c) c\n#define UINT8_C(c) c\n#define INTMAX_C(c) c ## L\n#define UINTMAX_C(c) c ## UL\n"
+}

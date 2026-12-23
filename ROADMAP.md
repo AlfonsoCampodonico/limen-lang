@@ -826,6 +826,14 @@ of it breaks code, so it can land in a 1.x.
   credentials its `security` names (an `Auth` per security scheme:
   bearer, basic, API key) and decoding a documented error body into
   `ApiError.Failed`.
+- Calling a C library without writing its declarations. Done: `limen gen
+  zlib.h --lib z` (SPEC.md section 17) writes the `foreign` block, the
+  constants and the layouts of structs from the C header, with a
+  preprocessor and a reader of C declarations of its own, so it needs no C
+  compiler. Its prototypes, constants and layouts were compared with
+  gcc's over about a thousand headers of a Linux system. Left for later:
+  a safe wrapper beside the declarations, reading documentation comments,
+  and structs reached through a pointer as Limen values.
 - Evaluation at compile time: done, with `@const` on a function without
   parameters (SPEC.md section 14). The compiler runs it, by interpreting
   its IR as `limen eval` does, and its value is data in the program; a
@@ -956,6 +964,9 @@ Done:
   signs), and writes or holds compiled what it once left to C, so they
   need no C compiler on the machine, nor do `limen run` and
   `limen test`. Programs that open windows still do.
+- `limen run --watch` builds and runs the program again when a file it was
+  built from is saved. A mistake leaves the program that was running up,
+  and the new one starts once the old one has ended.
 - After an edit inside functions, a development build loads and checks only
   the modules that changed and those they use, however many the program
   has, and links them with the rest; with nothing changed it does not even

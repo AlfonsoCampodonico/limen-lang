@@ -1,0 +1,810 @@
+// The declarations of a C header, out of its preprocessed tokens
+// (selfhost/cpre.lmn), for `limen gen` (selfhost/cbind.lmn): its functions
+// with their types, its typedefs, structs, unions and enums, and how the
+// structs are laid out. A declaration it cannot read is passed over and
+// remembered, so one oddity in a system header does not stop the rest.
+use cpre
+
+pub enum CT {
+    Void,
+    // char, whose sign is the processor's; _Bool
+    Char,
+    Bool8,
+    // unsigned or not, and its bits; `Real` a float's or double's
+    Integer(Bool, Int),
+    Real(Int),
+    // what has no Limen type: long double, __int128, va_list ...
+    Odd(Str),
+    // whether what it points to, or holds, is const
+    Ptr(CT, Bool),
+    Arr(CT, Option[Int], Bool),
+    Fun(CT, List[Arg], Bool),
+    // a struct or union, an enum: a key of `Decls.recs`, `Decls.enums`
+    Rec(Str),
+    Enum(Str),
+    Named(Str),
+}
+
+pub struct Arg {
+    pub name: Str,
+    pub ty: CT,
+    // `const uuid_t id`, where uuid_t is an array: what it holds is const
+    pub is_const: Bool,
+}
+
+pub struct Field {
+    pub name: Str,
+    pub ty: CT,
+    // so many bits of an integer
+    pub bits: Bool,
+}
+
+pub struct Record {
+    pub is_union: Bool,
+    // none known: only pointers to it are of use
+    pub fields: Option[List[Field]],
+    // laid out by an attribute or a `#pragma pack`
+    pub packed: Bool,
+    pub file: Int,
+}
+
+pub struct Func {
+    pub name: Str,
+    // what the library calls it
+    pub sym: Str,
+    pub ret: CT,
+    pub args: List[Arg],
+    pub variadic: Bool,
+    // `static inline`: it is in the header, not in the library
+    pub is_static: Bool,
+    pub file: Int,
+}
+
+pub struct Decls {
+    pub types: Map[Str, (CT, Bool)],
+    pub recs: Map[Str, Record],
+    // an enum's bits, and whether it is unsigned
+    pub enums: Map[Str, (Bool, Int)],
+    // the enums' constants, with the file each is in
+    pub consts: Map[Str, (cpre.Val, Int)],
+    pub funcs: List[Func],
+    // the variables a header declares, and the lines that could not be read
+    pub vars: List[(Str, Int)],
+    pub unread: List[(Int, Int)],
+    // the typedef that names a struct, by the struct's key
+    pub names: Map[Str, Str],
+    pub arch: Str,
+    pub os: Str,
+}
+
+// Where the reading is.
+struct Reader {
+    toks: List[cpre.Tok],
+    i: Int,
+    d: Decls,
+    packed: Bool,
+    // whether an attribute has laid out the struct being read, or a part
+    laid_out: Bool,
+}
+
+// What comes before the names of a declaration.
+struct Spec {
+    ty: CT,
+    is_const: Bool,
+    is_typedef: Bool,
+    is_static: Bool,
+    is_inline: Bool,
+}
+
+// A name being declared, with its type.
+struct Made {
+    name: Str,
+    ty: CT,
+    is_const: Bool,
+}
+
+pub fn read(p: cpre.Pre, os: Str, arch: Str) -> Decls {
+    let mut d = Decls { types: map(), recs: map(), enums: map(), consts: map(), funcs: [], vars: [], unread: [], names: map(), arch, os }
+    d.types[long_long(false)] = (Integer(false, 64), false)
+    d.types[long_long(true)] = (Integer(true, 64), false)
+    // names gcc and clang know with no declaration
+    for w in ["__int128_t", "__uint128_t", "_Float16", "__bf16", "_Float128", "_Float64x"] {
+        d.types[w] = (Odd(w), false)
+    }
+    let mut r = Reader { toks: p.out, i: 0, d, packed: false, laid_out: false }
+    while r.i < r.toks.len() {
+        let start = r.i
+        let t = r.toks[start]
+        if t.kind == Pack {
+            r.packed = t.text == "on"
+            r.i = start + 1
+            continue
+        }
+        if r.declaration().is_none() {
+            r.d.unread.push((t.file, t.line))
+            r.i = start
+            r.pass()
+        }
+    }
+    r.d
+}
+
+fn long_long(un: Bool) -> Str {
+    if un { "unsigned long long" } else { "long long" }
+}
+
+// Goes past the declaration at hand: to its `;`, or the end of a body.
+fn pass(mut self: Reader) {
+    while self.i < self.toks.len() {
+        let t = self.peek()
+        if t == "\{" {
+            self.bracket()
+            // a struct's body has more after it, a function's does not
+            if self.peek() != ";" && !self.word_next() && self.peek() != "*" {
+                return
+            }
+        } else if t == "(" || t == "[" {
+            self.bracket()
+        } else {
+            self.i = self.i + 1
+            if t == ";" {
+                return
+            }
+        }
+    }
+}
+
+fn peek(self: Reader) -> Str {
+    if self.i < self.toks.len() { self.toks[self.i].text } else { "" }
+}
+
+fn peek_at(self: Reader, k: Int) -> Str {
+    self.toks.get(self.i + k).map(|t| t.text) ?? ""
+}
+
+fn word_next(self: Reader) -> Bool {
+    self.i < self.toks.len() && self.toks[self.i].kind == cpre.Word
+}
+
+fn accept(mut self: Reader, s: Str) -> Bool {
+    if self.peek() == s {
+        self.i = self.i + 1
+        return true
+    }
+    false
+}
+
+fn need(mut self: Reader, s: Str) -> Option[()] {
+    if self.accept(s) { Some(()) } else { None }
+}
+
+// Goes past the bracket at hand and what is in it, which it gives.
+fn balanced(mut self: Reader) -> List[cpre.Tok] {
+    let mut depth = 0
+    let mut inside: List[cpre.Tok] = []
+    while self.i < self.toks.len() {
+        let t = self.toks[self.i]
+        self.i = self.i + 1
+        match t.text {
+            "(" | "[" | "\{" => {
+                depth = depth + 1
+                if depth == 1 {
+                    continue
+                }
+            },
+            ")" | "]" | "\}" => {
+                depth = depth - 1
+                if depth == 0 {
+                    break
+                }
+            },
+            _ => {},
+        }
+        inside.push(t)
+    }
+    inside
+}
+
+fn bracket(mut self: Reader) {
+    let _ = self.balanced()
+}
+
+// What an `__attribute__` says that matters here.
+struct Attrs {
+    // the struct's layout is not C's own
+    packed: Bool,
+    // the bits of `mode(QI)` and the like, or 0
+    mode: Int,
+    // a vector of them (`vector_size(16)`)
+    vector: Bool,
+    // the symbol of an `__asm__("name")`
+    sym: Str,
+}
+
+fn attrs(mut self: Reader) -> Attrs {
+    let mut a = Attrs { packed: false, mode: 0, vector: false, sym: "" }
+    while true {
+        match self.peek() {
+            "__attribute__" | "__attribute" | "__declspec" | "_Alignas" => {
+                let aligned = self.peek() == "_Alignas"
+                self.i = self.i + 1
+                for t in self.balanced() {
+                    match t.text.replace("__", "") {
+                        "packed" | "aligned" => {
+                            a.packed = true
+                        },
+                        "vector_size" | "ext_vector_type" | "neon_vector_type" => {
+                            a.vector = true
+                        },
+                        "QI" => {
+                            a.mode = 8
+                        },
+                        "HI" => {
+                            a.mode = 16
+                        },
+                        "SI" => {
+                            a.mode = 32
+                        },
+                        "DI" => {
+                            a.mode = 64
+                        },
+                        _ => {},
+                    }
+                }
+                a.packed = a.packed || aligned
+                self.laid_out = self.laid_out || a.packed
+            },
+            "__asm__" | "__asm" | "asm" => {
+                self.i = self.i + 1
+                let mut sym = ""
+                for t in self.balanced() {
+                    if t.kind == cpre.Text {
+                        sym = sym + t.text.slice(1, t.text.len() - 1)
+                    }
+                }
+                a.sym = sym
+            },
+            "__extension__" | "_Nullable" | "_Nonnull" | "_Null_unspecified" | "__restrict" | "__restrict__" | "restrict" => {
+                self.i = self.i + 1
+            },
+            _ => {
+                break
+            },
+        }
+    }
+    a
+}
+
+// One declaration, or one of what a header has between them.
+fn declaration(mut self: Reader) -> Option[()] {
+    if self.accept(";") {
+        return Some(())
+    }
+    if self.peek() == "_Static_assert" || self.peek() == "static_assert" {
+        self.i = self.i + 1
+        self.bracket()
+        self.accept(";")
+        return Some(())
+    }
+    if self.peek() == "__asm__" || self.peek() == "asm" {
+        let _ = self.attrs()
+        self.accept(";")
+        return Some(())
+    }
+    let at = self.toks[self.i].file
+    let s = self.spec()?
+    if self.accept(";") {
+        return Some(())
+    }
+    while true {
+        let m = self.declarator(s.ty, s.is_const)?
+        let a = self.attrs()
+        if m.name == "" {
+            return None
+        }
+        // `mode` in the attributes makes the type another width
+        let ty = if a.vector { Odd("a vector") } else if a.mode > 0 { sized(m.ty, a.mode) } else { m.ty }
+        if s.is_typedef {
+            self.d.types[m.name] = (ty, m.is_const)
+            if let Rec(k) | Enum(k) = ty && !self.d.names.contains(k) {
+                self.d.names[k] = m.name
+            }
+            if let Rec(k) = ty {
+                if let Some(r) = self.d.recs.get(k) {
+                    self.d.recs[k] = { r with packed: r.packed || a.packed }
+                }
+            }
+        } else {
+            match self.seen_through(ty) {
+                Fun(ret, args, variadic) => {
+                    let sym = if a.sym == "" { m.name } else if self.d.os == "macos" && a.sym.starts_with("_") { a.sym.slice(1, a.sym.len()) } else { a.sym }
+                    self.d.funcs.push(Func { name: m.name, sym, ret, args, variadic, is_static: s.is_static || s.is_inline, file: at })
+                    if self.peek() == "\{" {
+                        self.bracket()
+                        return Some(())
+                    }
+                },
+                _ => self.d.vars.push((m.name, at)),
+            }
+        }
+        if self.accept("=") {
+            while self.i < self.toks.len() && self.peek() != "," && self.peek() != ";" {
+                if self.peek() == "\{" || self.peek() == "(" {
+                    self.bracket()
+                } else {
+                    self.i = self.i + 1
+                }
+            }
+        }
+        if !self.accept(",") {
+            break
+        }
+    }
+    self.need(";")
+}
+
+// A typedef of a function type is one: `extern handler on_exit;`.
+fn seen_through(self: Reader, t: CT) -> CT {
+    self.d.resolve(t)
+}
+
+fn sized(t: CT, bits: Int) -> CT {
+    match t {
+        Integer(un, _) => Integer(un, bits),
+        _ => t,
+    }
+}
+
+// The type behind a typedef's name.
+pub fn resolve(self: Decls, t: CT) -> CT {
+    let mut t = t
+    while let Named(n) = t {
+        match self.types.get(n) {
+            Some(to) => {
+                t = to.0
+            },
+            None => {
+                return Odd(n)
+            },
+        }
+    }
+    t
+}
+
+fn spec(mut self: Reader) -> Option[Spec] {
+    let mut s = Spec { ty: Void, is_const: false, is_typedef: false, is_static: false, is_inline: false }
+    let mut found = false
+    // int's words: its sign, how many `long`s, `short`, and a type's name
+    let mut sign = ""
+    let mut longs = 0
+    let mut base = ""
+    while self.i < self.toks.len() && self.toks[self.i].kind == cpre.Word {
+        let w = self.peek()
+        match w {
+            "typedef" => {
+                s.is_typedef = true
+            },
+            "static" => {
+                s.is_static = true
+            },
+            "inline" => {
+                s.is_inline = true
+            },
+            "const" => {
+                s.is_const = true
+            },
+            "extern" | "register" | "volatile" | "auto" | "_Noreturn" | "_Thread_local" | "__thread" | "constexpr" => {},
+            "_Atomic" => {
+                if self.peek_at(1) == "(" {
+                    return None
+                }
+            },
+            "signed" | "unsigned" => {
+                sign = w
+            },
+            "long" => {
+                longs = longs + 1
+            },
+            "short" | "int" | "char" | "float" | "double" | "void" | "_Bool" | "__int128" | "_Complex" | "__float128" | "__builtin_va_list" => {
+                // `short int`, `double _Complex`
+                base = if base == "" || base == "int" { w } else if w == "int" { base } else { "_Complex" }
+            },
+            "struct" | "union" => {
+                self.i = self.i + 1
+                s.ty = self.record(w == "union")?
+                found = true
+                continue
+            },
+            "enum" => {
+                self.i = self.i + 1
+                s.ty = self.enumeration()?
+                found = true
+                continue
+            },
+            "typeof" | "__typeof__" | "__typeof" => {
+                self.i = self.i + 1
+                self.bracket()
+                s.ty = Odd("typeof")
+                found = true
+                continue
+            },
+            "__attribute__" | "__attribute" | "__declspec" | "_Alignas" | "__extension__" | "_Nullable" | "_Nonnull" => {
+                let a = self.attrs()
+                if a.mode > 0 {
+                    s.ty = Integer(sign == "unsigned", a.mode)
+                    found = true
+                }
+                continue
+            },
+            _ => {
+                if found || sign != "" || longs > 0 || base != "" {
+                    break
+                }
+                let Some(t) = self.d.types.get(w) else {
+                    break
+                }
+                s.ty = Named(w)
+                s.is_const = s.is_const || t.1
+                found = true
+            },
+        }
+        self.i = self.i + 1
+    }
+    if found {
+        return Some(s)
+    }
+    let un = sign == "unsigned"
+    s.ty = match base {
+        "char" => if sign == "" { Char } else { Integer(un, 8) },
+        "short" => Integer(un, 16),
+        "" | "int" => {
+            if base == "" && sign == "" && longs == 0 {
+                return None
+            }
+            // as wide as a `long`, but another type: it keeps its name
+            if longs > 1 { Named(long_long(un)) } else {
+                Integer(un, if longs > 0 { 64 } else { 32 })
+            }
+        },
+        "float" => Real(32),
+        "double" => if longs > 0 { Odd("long double") } else { Real(64) },
+        "void" => Void,
+        "_Bool" => Bool8,
+        "__builtin_va_list" => Odd("va_list"),
+        _ => Odd(base),
+    }
+    Some(s)
+}
+
+// A struct or union, after that word.
+fn record(mut self: Reader, is_union: Bool) -> Option[CT] {
+    let word = if is_union { "union" } else { "struct" }
+    let before = self.attrs()
+    let file = self.toks.get(self.i).map(|t| t.file) ?? 0
+    let tag = if self.word_next() { self.peek() } else { "" }
+    if tag != "" {
+        self.i = self.i + 1
+    }
+    let key = if tag == "" { "{word} #{self.d.recs.len()}" } else { "{word} {tag}" }
+    if self.peek() != "\{" {
+        if tag == "" {
+            return None
+        }
+        if !self.d.recs.contains(key) {
+            self.d.recs[key] = Record { is_union, fields: None, packed: false, file }
+        }
+        return Some(Rec(key))
+    }
+    // known from here on, for the pointers to it inside it
+    self.d.recs[key] = Record { is_union, fields: None, packed: false, file }
+    self.i = self.i + 1
+    let mut fields: List[Field] = []
+    let outer = self.laid_out
+    self.laid_out = before.packed || self.packed
+    while self.peek() != "}" {
+        if self.i >= self.toks.len() {
+            return None
+        }
+        if self.accept(";") {
+            continue
+        }
+        let s = self.spec()?
+        if self.accept(";") {
+            // an anonymous struct's fields are this one's
+            if let Rec(_) = s.ty {
+                fields.push(Field { name: "", ty: s.ty, bits: false })
+            }
+            continue
+        }
+        while true {
+            let m = if self.peek() == ":" { Made { name: "", ty: s.ty, is_const: false } } else { self.declarator(s.ty, s.is_const)? }
+            let bits = self.accept(":")
+            if bits {
+                while !["", ",", ";", "}"].contains(self.peek()) {
+                    self.i = self.i + 1
+                }
+            }
+            let _ = self.attrs()
+            fields.push(Field { name: m.name, ty: m.ty, bits })
+            if !self.accept(",") {
+                break
+            }
+        }
+        self.need(";")?
+    }
+    self.i = self.i + 1
+    let _ = self.attrs()
+    self.d.recs[key] = Record { is_union, fields: Some(fields), packed: self.laid_out, file }
+    self.laid_out = outer
+    Some(Rec(key))
+}
+
+fn enumeration(mut self: Reader) -> Option[CT] {
+    let _ = self.attrs()
+    let tag = if self.word_next() { self.peek() } else { "" }
+    if tag != "" {
+        self.i = self.i + 1
+    }
+    let key = if tag == "" { "enum #{self.d.enums.len()}" } else { "enum " + tag }
+    let mut given: Option[(Bool, Int)] = None
+    // `enum E : uint32_t`, as Apple's headers and C23 have it
+    if self.accept(":") {
+        let s = self.spec()?
+        given = match self.d.resolve(s.ty) {
+            Integer(un, bits) => Some((un, bits)),
+            _ => None,
+        }
+    }
+    if !self.accept("\{") {
+        return Some(Enum(key))
+    }
+    let mut next: Option[cpre.Val] = Some(cpre.IntVal(0, false, 32))
+    let mut added: List[Str] = []
+    let mut unsigned64 = false
+    let mut low = 0
+    let mut high = 0
+    while !self.accept("}") {
+        if !self.word_next() {
+            return None
+        }
+        let t = self.toks[self.i]
+        self.i = self.i + 1
+        let _ = self.attrs()
+        if self.accept("=") {
+            let from = self.i
+            while !["", ",", "}"].contains(self.peek()) {
+                if self.peek() == "(" {
+                    self.bracket()
+                } else {
+                    self.i = self.i + 1
+                }
+            }
+            next = self.d.value((from..<self.i).map(|k| self.toks[k]))
+        }
+        if let Some(IntVal(n, un, bits)) = next {
+            // an enumerator is an int when it fits one
+            let huge = un && bits == 64 && n < 0
+            let v = if !huge && n >= -2147483648 && n <= 2147483647 { cpre.IntVal(n, false, 32) } else { cpre.IntVal(n, un, bits) }
+            self.d.consts[t.text] = (v, t.file)
+            added.push(t.text)
+            unsigned64 = unsigned64 || huge
+            low = low.min(if huge { 0 } else { n })
+            high = high.max(n)
+            next = Some(cpre.IntVal(n + 1, un, if n == 2147483647 { 64 } else { bits }))
+        }
+        if !self.accept(",") && self.peek() != "}" {
+            return None
+        }
+    }
+    let _ = self.attrs()
+    let size = given ?? (if unsigned64 { (true, 64) } else if low >= -2147483648 && high <= 2147483647 { (false, 32) } else if low >= 0 && high <= 4294967295 { (true, 32) } else { (false, 64) })
+    self.d.enums[key] = size
+    // one that does not fit an int makes them all the enum's type
+    if size != (false, 32) {
+        for n in added {
+            if let Some((IntVal(v, _, _), f)) = self.d.consts.get(n) {
+                self.d.consts[n] = (cpre.IntVal(v, size.0, size.1), f)
+            }
+        }
+    }
+    Some(Enum(key))
+}
+
+// A name with the `*`, `[]` and `()` around it, or those alone.
+fn declarator(mut self: Reader, base: CT, is_const: Bool) -> Option[Made] {
+    let mut ty = base
+    let mut konst = is_const
+    while true {
+        let _ = self.attrs()
+        let t = self.peek()
+        if t == "*" || t == "^" {
+            ty = Ptr(ty, konst)
+            konst = false
+        } else if t == "const" {
+            konst = true
+        } else if t != "volatile" && t != "_Atomic" {
+            break
+        }
+        self.i = self.i + 1
+    }
+    let mut name = ""
+    // `(*name)(...)`: what is inside is around what follows
+    if self.peek() == "(" && self.nested() {
+        let from = self.i + 1
+        self.bracket()
+        let whole = self.suffixes(ty, konst)?
+        let end = self.i
+        self.i = from
+        let m = self.declarator(whole, konst)?
+        self.need(")")?
+        self.i = end
+        return Some(m)
+    }
+    if self.word_next() {
+        name = self.peek()
+        self.i = self.i + 1
+    }
+    Some(Made { name, ty: self.suffixes(ty, konst)?, is_const: konst })
+}
+
+// Whether the `(` at hand opens a declarator, and not parameters.
+fn nested(self: Reader) -> Bool {
+    let t = self.peek_at(1)
+    if t == "*" || t == "^" || t == "(" || t == "__attribute__" {
+        return true
+    }
+    match self.toks.get(self.i + 1) {
+        Some(x) => x.kind == cpre.Word && !self.d.types.contains(t) && !starts_type(t),
+        None => false,
+    }
+}
+
+fn starts_type(w: Str) -> Bool {
+    ["void", "char", "short", "int", "long", "float", "double", "signed", "unsigned", "const", "volatile", "struct", "union", "enum", "_Bool", "__int128", "__float128", "_Complex", "register", "__builtin_va_list", "__extension__", "typeof", "__typeof__", "_Atomic", "restrict"].contains(w)
+}
+
+fn suffixes(mut self: Reader, t: CT, is_const: Bool) -> Option[CT] {
+    if self.peek() == "[" {
+        let inside = self.balanced().filter(|x| !["static", "const", "restrict", "__restrict"].contains(x.text))
+        let n = match self.d.value(inside) {
+            Some(IntVal(n, _, _)) => Some(n),
+            _ => None,
+        }
+        // of an array of arrays, the first length is the outer one's
+        let of = self.suffixes(t, is_const)?
+        return Some(Arr(of, n, is_const))
+    }
+    if self.accept("(") {
+        let mut args: List[Arg] = []
+        let mut variadic = false
+        if self.peek() == "void" && self.peek_at(1) == ")" {
+            self.i = self.i + 1
+        }
+        while !self.accept(")") {
+            if self.accept("...") {
+                variadic = true
+            } else {
+                let s = self.spec()?
+                let m = self.declarator(s.ty, s.is_const)?
+                let _ = self.attrs()
+                args.push(Arg { name: m.name, ty: m.ty, is_const: m.is_const })
+            }
+            if !self.accept(",") && self.peek() != ")" {
+                return None
+            }
+        }
+        return Some(Fun(t, args, variadic))
+    }
+    Some(t)
+}
+
+// ---------- values and sizes ----------
+
+// The tokens as a type, `char *` or `struct tm`; None when they are not.
+fn type_of(self: Decls, ts: List[cpre.Tok]) -> Option[CT] {
+    let first = ts.first()?
+    if first.kind != cpre.Word || !(starts_type(first.text) || self.types.contains(first.text)) {
+        return None
+    }
+    let mut r = Reader { toks: ts, i: 0, d: self, packed: false, laid_out: false }
+    let s = r.spec()?
+    let m = r.declarator(s.ty, s.is_const)?
+    if r.i == ts.len() && m.name == "" { Some(m.ty) } else { None }
+}
+
+// The value of a constant expression.
+pub fn value(self: Decls, ts: List[cpre.Tok]) -> Option[cpre.Val] {
+    let cast = |inner: List[cpre.Tok]| match self.type_of(inner).map(|t| self.resolve(t)) {
+        Some(Integer(un, bits)) => Some(cpre.ToWhole(un, bits)),
+        Some(Char) => Some(cpre.ToWhole(false, 8)),
+        Some(Bool8) => Some(cpre.ToWhole(true, 8)),
+        Some(Enum(k)) => self.enums.get(k).map(|e| cpre.ToWhole(e.0, e.1)),
+        Some(Real(bits)) => Some(cpre.ToReal(bits == 32)),
+        Some(Ptr(_, _)) => Some(cpre.ToAddr),
+        _ => None,
+    }
+    let size = |inner: List[cpre.Tok]| self.type_of(inner).flat_map(|t| self.layout(t)).map(|l| l.0)
+    cpre.value(cpre.Eval { toks: ts, i: 0, names: |n| self.consts.get(n).map(|c| c.0), cast, size, wide: false })
+}
+
+// A type's size and alignment in bytes; None when they are not known.
+pub fn layout(self: Decls, t: CT) -> Option[(Int, Int)] {
+    match self.resolve(t) {
+        Char | Bool8 => Some((1, 1)),
+        Integer(_, bits) | Real(bits) => Some((bits / 8, bits / 8)),
+        Ptr(_, _) => Some((8, 8)),
+        Odd("long double") => if self.os == "macos" && self.arch == "arm64" { Some((8, 8)) } else { Some((16, 16)) },
+        Enum(k) => self.enums.get(k).map(|e| (e.1 / 8, e.1 / 8)),
+        Arr(of, n, _) => self.layout(of).map(|l| (l.0 * (n ?? 0), l.1)),
+        Rec(k) => self.offsets(k).map(|o| (o.1, o.2)),
+        _ => None,
+    }
+}
+
+// Where each field of a struct is, and the struct's size and alignment;
+// None when it has bit fields, is packed, or is not complete.
+pub fn offsets(self: Decls, key: Str) -> Option[(List[Int], Int, Int)] {
+    let r = self.recs.get(key)?
+    let fields = r.fields?
+    if r.packed {
+        return None
+    }
+    let mut at: List[Int] = []
+    let mut end = 0
+    let mut align = 1
+    for f in fields {
+        if f.bits {
+            return None
+        }
+        let (size, a) = self.layout(f.ty)?
+        let lo = if r.is_union { 0 } else { (end + a - 1) / a * a }
+        at.push(lo)
+        end = end.max(lo + size)
+        align = align.max(a)
+    }
+    Some((at, (end + align - 1) / align * align, align))
+}
+
+// ---------- as C writes them ----------
+
+// The type with `inner`, a name or what is around one, in its place.
+pub fn spell(self: Decls, t: CT, is_const: Bool, inner: Str) -> Str {
+    let word = match t {
+        Ptr(to, k) => {
+            let gap = if inner == "" { "" } else { " " }
+            let p = "*" + (if is_const { " const" + gap } else { "" }) + inner
+            return self.spell(to, k, match to {
+                Fun(_, _, _) | Arr(_, _, _) => "({p})",
+                _ => p,
+            })
+        },
+        Arr(of, n, k) => {
+            return self.spell(of, k, "{inner}[{n.map(|k| "{k}") ?? ""}]")
+        },
+        Fun(ret, args, variadic) => {
+            return self.spell(ret, false, "{inner}({self.spell_args(args, variadic)})")
+        },
+        Void => "void",
+        Char => "char",
+        Bool8 => "_Bool",
+        Integer(un, bits) => (if un { "unsigned " } else if bits == 8 { "signed " } else { "" }) + (match bits {
+            8 => "char",
+            16 => "short",
+            32 => "int",
+            _ => "long",
+        }),
+        Real(bits) => if bits == 32 { "float" } else { "double" },
+        Odd(n) | Named(n) => n,
+        Rec(k) | Enum(k) => if k.contains("#") { self.names.get(k) ?? k.split(" ")[0] } else { k },
+    }
+    (if is_const { "const " } else { "" }) + word + (if inner == "" { "" } else { " " + inner })
+}
+
+fn spell_args(self: Decls, args: List[Arg], variadic: Bool) -> Str {
+    let all = args.map(|a| self.spell(a.ty, a.is_const, a.name)) + (if variadic { ["..."] } else { [] })
+    if all.is_empty() { "void" } else { all.join(", ") }
+}
+
+pub fn prototype(self: Decls, f: Func) -> Str {
+    self.spell(f.ret, false, "{f.name}({self.spell_args(f.args, f.variadic)})") + ";"
+}
