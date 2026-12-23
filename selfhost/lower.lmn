@@ -1965,12 +1965,22 @@ fn lower_place(mut self: Lx, e: ast.Expr, later: List[ast.Expr]) -> (ir.Var, Lis
 fn mk_dyn(mut self: Lx, t: types.Ty, i: Str, args: List[types.Ty], a: ir.Atom) -> ir.Atom {
     let mut entries: List[ir.DynEntry] = []
     for m in iface_methods(self.ro, i, args) {
-        let f = if !self.own_method(t, m.name) && self.ro.fns.contains(i + "$" + m.name) {
+        let default = !self.own_method(t, m.name) && self.ro.fns.contains(i + "$" + m.name)
+        let f = if default {
             self.default_fn(t, i, args, m.name)
         } else {
             self.method_fn(t, m.name, m.params)
         }
-        entries.push(ir.DynEntry { fname: f, params: m.params, ret: m.ret })
+        let key = match t {
+            _ if default => i + "$" + m.name,
+            TNamed(n, _) => n + "::" + m.name,
+            _ => "",
+        }
+        let changes = match self.ro.fns.get(key) {
+            Some(d) => !d.params.is_empty() && d.params[0].mutable,
+            None => false,
+        }
+        entries.push(ir.DynEntry { fname: f, params: m.params, ret: m.ret, changes })
     }
     // the vtable is per interface and arguments
     let key = if args.is_empty() { i } else { show(TDyn(i, args)) }

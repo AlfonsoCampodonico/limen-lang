@@ -1353,6 +1353,30 @@ W_RT void w_map_remove(void **p, void *k, const WPair *t) {
   }
   if (t->k.drop) t->k.drop(k);
 }
+W_RT void *w_map_from(void *pairs, const WElem *item, int64_t part, const WPair *t) {
+  WListAny *l = (WListAny *)pairs;
+  void *m = w_map_new(t);
+  for (int64_t i = 0; i < l->len; i++) {
+    char *k = w_nth(l->data, i, item->size), *v = k + part;
+    if (t->k.dup) t->k.dup(k);
+    if (t->v.dup) t->v.dup(v);
+    w_map_put(&m, k, v, t);
+  }
+  return m;
+}
+W_RT void w_const_maps(WConstMaps *c) {
+  if (__atomic_load_n(&c->ready, __ATOMIC_ACQUIRE)) return;
+  w_const_lock();
+  if (!c->ready) {
+    for (int64_t i = 0; i < c->n; i++) {
+      WMapAny *m = c->maps[i].m;
+      memset(m->idx, 0xff, (size_t)m->icap * sizeof(int64_t));
+      for (int64_t j = 0; j < m->n; j++) w_map_place(m, j, c->maps[i].t);
+    }
+    __atomic_store_n(&c->ready, 1, __ATOMIC_RELEASE);
+  }
+  w_const_unlock();
+}
 /* The keys (part -1), the values (-2), or the entries: (key, value) pairs,
    the value part bytes in. */
 W_RT void *w_map_list(void *o, const WElem *item, int64_t part, const WPair *t) {
@@ -1657,6 +1681,20 @@ W_RT void Dyn_share(WDyn *d) { if (w_rc_share(&d->rc)) w_share(d, (void (*)(void
 static void w_dyn_show_k(WBuf *b, void *o, int64_t top) { WDyn *d = (WDyn *)o; d->vt->h.show(b, d, top != 0); }
 W_RT void Dyn_show(WBuf *b, WDyn *d, bool top) { w_show(b, w_dyn_show_k, d, top); }
 W_RT void w_dyn_kids(void *o) { WDyn *d = (WDyn *)o; d->vt->h.drop(d); }
+W_RT WDyn *w_dyn_make(void *v, const WElem *e, const WVt *vt) {
+  WDyn *d = (WDyn *)w_alloc_k(sizeof(WDyn) + (size_t)e->size, WK_PLAIN);
+  d->rc = 1; d->vt = vt;
+  memcpy(d + 1, v, (size_t)e->size);
+  w_set_kids(d, w_dyn_kids);
+  return d;
+}
+W_RT void w_dyn_own(WDyn **d, const WElem *e) {
+  if (w_rc_unique(&(*d)->rc)) return;
+  if (e->dup) e->dup(*d + 1);
+  WDyn *n = w_dyn_make(*d + 1, e, (*d)->vt);
+  Dyn_drop(*d);
+  *d = n;
+}
 W_RT WCap *cap_new(int kind) { WCap *c = (WCap *)w_alloc_k(sizeof(WCap), WK_CAP); memset(c, 0, sizeof *c); c->rc = 1; c->kind = kind; c->fd = -1; return c; }
 W_RT void Cap_release(WCap *c) { if (c->rv) w_rv_release(c); for (int i = 0; i < c->nhosts; i++) free(c->hosts[i]); free(c->hosts); free(c->root); free(c->alpn); if (c->tls) w_tls_release(c); if (c->client) w_tls_client_drop(c->client); if (c->to) w_udp_to_free(c->to); if (c->fd >= 0) w_sock_release_fd(c->fd); w_free(c); }
 W_RT void Cap_drop(WCap *c) { if (w_rc_dec(&c->rc)) Cap_release(c); }
@@ -4390,6 +4428,27 @@ W_RT void w_scope_land(WCatch *c, WScope *sc) {
   free(c->msg); free(c->where);
   w_panic_c(m, w);
 }
+#ifndef LIMEN_WASM
+struct WBound { WCatch c; WScope sc; char m[1024], w[512]; };
+_Static_assert(sizeof(WBound) <= W_BOUND_ROOM, "a boundary's room in a frame");
+W_RT void w_bound_start(WBound *b) { w_catch_init(&b->c); }
+W_RT void w_bound_scope(WBound *b, WGroup *g) { w_scope_push(&b->sc, g); w_catch_init(&b->c); }
+W_RT void w_bound_enter(WBound *b) { WCatch **slot = w_catch_slot(); if (slot) *slot = &b->c; }
+W_RT void w_bound_leave(WBound *b) { WCatch **slot = w_catch_slot(); if (slot) *slot = b->c.prev; w_catch_end(&b->c); }
+W_RT void w_bound_land(WBound *b) { if (b->c.unwinding) _longjmp(b->c.jb, 1); }
+W_RT void w_bound_landed(WBound *b) {
+  w_catch_end(&b->c);
+  if (b->c.cancel) return;
+  snprintf(b->m, sizeof b->m, "%s", b->c.msg); snprintf(b->w, sizeof b->w, "%s", b->c.where);
+  free(b->c.msg); free(b->c.where);
+}
+__attribute__((noreturn)) W_RT void w_bound_pass(WBound *b) {
+  if (b->c.cancel) w_cancel_unwind();
+  w_panic_c(b->m, b->w);
+}
+W_RT void w_bound_scope_landed(WBound *b) { w_scope_land(&b->c, &b->sc); }
+W_RT void w_bound_scope_end(WBound *b) { w_scope_pop(&b->sc); }
+#endif
 W_RT void w_task_entry(void *p) {
   WTask *volatile t = (WTask *)p;
   WGroup *g = t->g;

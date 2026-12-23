@@ -398,6 +398,13 @@ pub fn take_args(mut o: obj.Obj) {
     }
 }
 
+// And its third, in rdx.
+pub fn take_third(mut o: obj.Obj) {
+    if o.arm {
+        a64.mov(mut o.text, reg(x64.rdx()), 2)
+    }
+}
+
 // At the start of a landing pad: the exception in rax.
 pub fn take_exception(mut o: obj.Obj) {
     if o.arm {

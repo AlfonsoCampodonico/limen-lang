@@ -1414,6 +1414,17 @@ fn lend(mut self: Quick, v: ir.Var, steps: List[ir.Step]) -> lir.Src {
     SAt(s, c.off)
 }
 
+// The word at `off` in slot `s`, where a variable is lent from once the call
+// is made: until then, in the variable's own register.
+fn lent_word(mut self: Quick, s: Int, off: Int) -> Int {
+    for (_, words, at) in self.lent {
+        if at == s {
+            return words[off / 8]
+        }
+    }
+    self.load_word(at_slot(s, off), 8, false)
+}
+
 // ---------- helper functions of the unit ----------
 
 // The name of a helper: 0, a list's own copy, given it and returned; 1, the
@@ -2353,6 +2364,22 @@ fn direct(mut self: Quick, r: ir.Rhs, t: types.Ty, want: Int) -> Option[Rep] {
             let k = self.read_word(c)
             let target = self.load_word(at_reg(k, 8), 8, false)
             Some(self.invoke("", target, [Word(SReg(k))] + args, t, want, true, false))
+        },
+        CallDyn(k, ps, _, recv, xs) => {
+            if ps.any(mc.has_simd) || mc.has_simd(t) {
+                return None
+            }
+            let args = self.args_of([mc.looked(recv)] + xs, [ir.atom_ty(mc.receiver(recv))] + ps)?
+            // the `dyn` value: the first argument, or at the place that is
+            let me = match (recv, args[0]) {
+                (ByValue(a), _) => self.read_word(a),
+                (_, Word(SAt(s, off))) => self.lent_word(s, off),
+                (_, Word(SReg(p))) => self.load_word(at_reg(p, 0), 8, false),
+                _ => panic("quick: a receiver"),
+            }
+            let vt = self.load_word(at_reg(me, 8), 8, false)
+            let target = self.load_word(at_reg(vt, 24 + 8 * k), 8, false)
+            Some(self.invoke("", target, args, t, want, true, false))
         },
         Flip(a) => {
             let v = self.read_word(a)
@@ -3674,7 +3701,11 @@ pub fn unit(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], fns
     let mut natives: List[ir.Fn] = []
     for f in fns {
         if mc.native_ok(f) {
-            q.function(f)
+            if mc.plain_only(f.body) {
+                q.m.function(f, true)
+            } else {
+                q.function(f)
+            }
             natives.push(f)
         } else {
             q.m.side.push(f)

@@ -122,6 +122,26 @@ static inline void w_cl_run(WCl *c) { if (*c->o) { *c->o = 0; c->d(c->v); } }
 W_RT int w_guarded(WCatch *c, int (^body)(void));
 W_RT void w_guard_end(WCatch *c);
 #endif
+#ifndef LIMEN_WASM
+/* The boundary of a `defer` or of a group's deadline in a function Limen's
+   own backend wrote, in that function's frame (mc.lmn, which leaves
+   W_BOUND_ROOM bytes for it). The function sets it up (w_bound_start, or
+   w_bound_scope for a deadline), calls _setjmp on it, enters it, and leaves
+   it at the end of what it guards; unwinding lands there through
+   w_bound_land, which the function's landing pad calls. */
+#define W_BOUND_ROOM 2304
+typedef struct WBound WBound;
+struct WGroup;
+W_RT void w_bound_start(WBound *b);
+W_RT void w_bound_scope(WBound *b, struct WGroup *g);
+W_RT void w_bound_enter(WBound *b);
+W_RT void w_bound_leave(WBound *b);
+W_RT void w_bound_land(WBound *b);
+W_RT void w_bound_landed(WBound *b);  /* before the deferred code */
+__attribute__((noreturn)) W_RT void w_bound_pass(WBound *b);  /* after it: the panic or cancellation goes on */
+W_RT void w_bound_scope_landed(WBound *b);
+W_RT void w_bound_scope_end(WBound *b);
+#endif
 W_RT WCatch **w_catch_slot(void);  /* the current fiber's innermost boundary, or NULL outside fibers */
 W_RT void w_mark_unwinding(void);  /* the current fiber's cancellation is unwinding it */
 W_RT void w_update_waits(void);  /* a wait refused in update's function: panic */
@@ -902,6 +922,12 @@ W_RT void w_bytes_push(WStr **p, int64_t v, const char *where);
 W_RT int64_t w_bytes_at(WStr *s, int64_t i, const char *where);
 W_RT void w_bytes_set(WStr **p, int64_t i, int64_t v, const char *where);
 W_RT void w_list_truncate(void **p, int64_t n, const char *where, const WElem *e);
+/* A map of the pairs in a list, the value part bytes into each. */
+W_RT void *w_map_from(void *pairs, const WElem *item, int64_t part, const WPair *t);
+/* The maps in a `@const` function's value, whose tables are filled the first
+   time it is read: hashes are the program's to work out. */
+typedef struct { int64_t ready, n; struct { WMapAny *m; const WPair *t; } maps[]; } WConstMaps;
+W_RT void w_const_maps(WConstMaps *c);
 W_RT void *w_map_new(const WPair *t);
 W_RT void w_map_kids(void *m, const WPair *t);
 W_RT void w_map_share_kids(void *m, const WPair *t);
@@ -1078,6 +1104,10 @@ W_RT void Dyn_share(WDyn *d);
 static inline bool Dyn_eq(WDyn *a, WDyn *b) { return a == b; }
 W_RT void Dyn_show(WBuf *b, WDyn *d, bool top);
 W_RT void w_dyn_kids(void *o);
+/* A `dyn` value of the value at v, taken over, and the box at *d made the
+   place's own before a `mut self` method changes the value in it. */
+W_RT WDyn *w_dyn_make(void *v, const WElem *e, const WVt *vt);
+W_RT void w_dyn_own(WDyn **d, const WElem *e);
 
 /* ---------- capabilities ---------- */
 
