@@ -383,10 +383,25 @@ W_TLS_FN void *w_alloc_k(size_t n, int kind) {
 }
 /* a buffer owned by an object (list data, map tables): never on a list */
 W_RT void *w_alloc(size_t n) { return w_alloc_k(n, WK_BUF); }
+/* The texts of one long list (Str_split and the like), cut one after another
+   from blocks of W_SLAB_BYTES: a text's size_class is W_SLAB more than how
+   many steps of 8 bytes into its block it is. Any thread may drop one, and
+   the last to go frees the block, so a text kept from a long list keeps at
+   most W_SLAB_BYTES. While a block is being cut from, `live` is W_SLAB_OPEN
+   more than what it holds. */
+#define W_SLAB_BYTES 4096
+#define W_SLAB_ITEM 512     /* a longer text has a block of its own */
+#define W_SLAB_AFTER 64     /* and so have a list's first ones */
+#define W_SLAB (1 << 20)
+#define W_SLAB_OPEN ((int64_t)1 << 32)
+typedef struct { int64_t live, pad; } WSlab;
+typedef struct { WStacks *s; WHdr *objs; WSlab *slab; char *p; int64_t n; } WSlabs;
+static inline void w_slab_less(WSlab *b, int64_t n) { if (__atomic_sub_fetch(&b->live, n, __ATOMIC_ACQ_REL) == 0) free(b); }
 static inline void w_free_block(WStacks *s, WHdr *h) {
   w_hdr_unlink(h);
   W_COUNT(s->live, -1);
   int32_t c = h->size_class;
+  if (__builtin_expect(c >= W_SLAB, 0)) { w_slab_less((WSlab *)(void *)((char *)h - (size_t)(c - W_SLAB) * 8), 1); return; }
 #if W_ARENA_ON
   if (c < 0) { w_arena_free(s, h); return; }
 #endif
@@ -960,23 +975,79 @@ W_RT int64_t Str_rfind(WStr *s, WStr *sub) {
     if (memcmp(s->data + i, sub->data, (size_t)sub->len) == 0) return i;
   return -1;
 }
+/* The texts of one byte: many are made of a text taken apart, so they are
+   the program's, like its literals. */
+#ifndef LIMEN_BOARD
+#define W_B4(f, i) f(i), f((i) + 1), f((i) + 2), f((i) + 3)
+#define W_B16(f, i) W_B4(f, i), W_B4(f, (i) + 4), W_B4(f, (i) + 8), W_B4(f, (i) + 12)
+#define W_B64(f, i) W_B16(f, i), W_B16(f, (i) + 16), W_B16(f, (i) + 32), W_B16(f, (i) + 48)
+#define W_B256(f) W_B64(f, 0), W_B64(f, 64), W_B64(f, 128), W_B64(f, 192)
+#define W_BYTE_TEXT(i) { (char)(i), 0 }
+#define W_BYTE_STR(i) { 0, 1, w_byte_text[i], 0 }
+static char w_byte_text[256][2] = { W_B256(W_BYTE_TEXT) };
+static WStr w_byte_strs[256] = { W_B256(W_BYTE_STR) };
+static inline WStr *w_str_piece(const char *p, int64_t len) { return len == 1 ? &w_byte_strs[(unsigned char)*p] : Str_from(p, len); }
+#else
+static inline WStr *w_str_piece(const char *p, int64_t len) { return Str_from(p, len); }
+#endif
+/* w_str_piece for a list that has n texts so far; w_slabs_end after the last */
+#if W_POOL_ON
+W_NOINLINE static void w_slabs_end(WSlabs *k) {
+  if (!k->slab) return;
+  W_COUNT(k->s->live, k->n);
+  W_COUNT(k->s->allocs, k->n);
+  w_slab_less(k->slab, W_SLAB_OPEN - k->n);
+  k->slab = NULL;
+}
+W_TLS_FN void w_slabs_next(WSlabs *k) {
+  w_slabs_end(k);
+  if (!(k->slab = (WSlab *)malloc(W_SLAB_BYTES))) w_oom();
+  k->slab->live = W_SLAB_OPEN;
+  k->p = (char *)(k->slab + 1); k->n = 0;
+  k->s = w_stk_get();
+  WWorker *w = k->s->self;
+  k->objs = w && w->current && w->current->catch_top ? &w->current->catch_top->objs : NULL;
+}
+static WStr *w_str_nth_piece(WSlabs *k, int64_t n, const char *p, int64_t len) {
+  if (n < W_SLAB_AFTER || len < 2 || len > W_SLAB_ITEM) return w_str_piece(p, len);
+  size_t size = (sizeof(WHdr) + sizeof(WStr) + (size_t)len + 1 + 7) & ~(size_t)7;
+  if (!k->slab || (size_t)((char *)k->slab + W_SLAB_BYTES - k->p) < size) w_slabs_next(k);
+  WHdr *h = (WHdr *)(void *)k->p;
+  k->p += size; k->n++;
+  h->prev = h->next = NULL; h->kind = WK_PLAIN; h->kids = NULL;
+  h->size_class = (int32_t)(W_SLAB + ((char *)h - (char *)k->slab) / 8);
+  if (k->objs) w_hdr_link(k->objs, h);
+  WStr *s = (WStr *)(h + 1);
+  s->rc = 1; s->len = len; s->cap = len; s->data = (char *)(s + 1);
+  memcpy(s->data, p, (size_t)len);
+  s->data[len] = 0;
+  return s;
+}
+#else
+static void w_slabs_end(WSlabs *k) { (void)k; }
+static WStr *w_str_nth_piece(WSlabs *k, int64_t n, const char *p, int64_t len) { (void)k; (void)n; return w_str_piece(p, len); }
+#endif
 W_RT L_Str *Str_split(WStr *s, WStr *sep) {
   L_Str *out = L_Str_new(sep->len == 0 ? s->len : 4);
+  WSlabs k = { 0 };
   size_t pos = 0, start, len;
   while (lc_split_next(s->data, (size_t)s->len, sep->data, (size_t)sep->len, &pos, &start, &len))
-    L_Str_push(&out, Str_from(s->data + start, (int64_t)len));
+    L_Str_push_u(&out, w_str_nth_piece(&k, out->len, s->data + start, (int64_t)len));
+  w_slabs_end(&k);
   return out;
 }
 W_RT L_Str *Str_lines(WStr *s) {
   L_Str *out = L_Str_new(4);
+  WSlabs k = { 0 };
   size_t pos = 0, start, len;
-  while (lc_lines_next(s->data, (size_t)s->len, &pos, &start, &len)) L_Str_push(&out, Str_from(s->data + start, (int64_t)len));
+  while (lc_lines_next(s->data, (size_t)s->len, &pos, &start, &len)) L_Str_push_u(&out, w_str_nth_piece(&k, out->len, s->data + start, (int64_t)len));
+  w_slabs_end(&k);
   return out;
 }
 W_RT WStr *Str_trim(WStr *s) {
   size_t a, b;
   lc_trim(s->data, (size_t)s->len, &a, &b);
-  return Str_from(s->data + a, (int64_t)(b - a));
+  return w_str_piece(s->data + a, (int64_t)(b - a));
 }
 W_RT WStr *Str_map_case(WStr *s, bool upper) {
   WStr *r = Str_from(s->data, s->len);
@@ -1010,7 +1081,7 @@ W_RT WStr *Str_slice(WStr *s, int64_t lo, int64_t hi) {
   if (lo > s->len) lo = s->len;
   if (hi > s->len) hi = s->len;
   if (hi < lo) hi = lo;
-  return Str_from(s->data + lo, hi - lo);
+  return w_str_piece(s->data + lo, hi - lo);
 }
 W_RT L_Int *Str_bytes(WStr *s) {
   L_Int *out = L_Int_new(s->len);
@@ -1139,11 +1210,13 @@ W_RT void Bytes_reserve(WStr **p, int64_t n, const char *where) {
 /* The characters (UTF-8 code points) of a string, each as a string. */
 W_RT L_Str *Str_chars(WStr *s) {
   L_Str *out = L_Str_new(s->len);
+  WSlabs b = { 0 };
   for (int64_t i = 0; i < s->len;) {
-    int64_t k = (int64_t)lc_utf8_len((const unsigned char *)s->data, (size_t)i, (size_t)s->len);
-    L_Str_push(&out, Str_from(s->data + i, k));
+    int64_t k = (unsigned char)s->data[i] < 128 ? 1 : (int64_t)lc_utf8_len((const unsigned char *)s->data, (size_t)i, (size_t)s->len);
+    L_Str_push_u(&out, w_str_nth_piece(&b, out->len, s->data + i, k));
     i += k;
   }
+  w_slabs_end(&b);
   return out;
 }
 /* lo..<hi as a list */
@@ -1159,7 +1232,7 @@ W_RT L_Int *L_Int_range(int64_t lo, int64_t hi) {
 W_RT WStr *Int_to_char(int64_t n) {
   char b[4];
   size_t k = lc_utf8_encode(n, b);
-  return Str_from(b, (int64_t)k);
+  return w_str_piece(b, (int64_t)k);
 }
 /* Fixed-point text with [d] decimals, clamped to 0..30 (lc_to_fixed). */
 W_RT WStr *Float_to_fixed(double x, int64_t d) {
