@@ -869,9 +869,8 @@ W_RT WStr *L_Str_join(L_Str *l, WStr *sep) {
 
 W_RT int64_t Str_find(WStr *s, WStr *sub, int64_t from) {
   if (sub->len == 0) return from;
-  for (int64_t i = from; i + sub->len <= s->len; i++)
-    if (memcmp(s->data + i, sub->data, (size_t)sub->len) == 0) return i;
-  return -1;
+  size_t i = lc_find(s->data, (size_t)s->len, sub->data, (size_t)sub->len, (size_t)from);
+  return i == SIZE_MAX ? -1 : (int64_t)i;
 }
 /* the last occurrence; an empty sub is found at the end */
 W_RT int64_t Str_rfind(WStr *s, WStr *sub) {
@@ -908,10 +907,16 @@ W_RT WStr *Str_map_case(WStr *s, bool upper) {
 }
 W_RT WStr *Str_replace(WStr *s, WStr *a, WStr *b) {
   if (a->len == 0) return Str_dup(s);
-  L_Str *parts = Str_split(s, a);
-  WStr *r = L_Str_join(parts, b);
-  L_Str_drop(parts);
-  return r;
+  size_t n = (size_t)s->len, m = (size_t)a->len, at = 0, i = lc_find(s->data, n, a->data, m, 0);
+  if (i == SIZE_MAX) return Str_dup(s);
+  WBuf r; buf_init(&r);
+  for (; i != SIZE_MAX; i = lc_find(s->data, n, a->data, m, at)) {
+    buf_putn(&r, s->data + at, (int64_t)(i - at));
+    buf_putn(&r, b->data, b->len);
+    at = i + m;
+  }
+  buf_putn(&r, s->data + at, (int64_t)(n - at));
+  return buf_take(&r);
 }
 W_RT bool Str_starts(WStr *s, WStr *p) { w_fuzz_text(s, p); return p->len <= s->len && memcmp(s->data, p->data, (size_t)p->len) == 0; }
 W_RT bool Str_ends(WStr *s, WStr *p) { w_fuzz_text(s, p); return p->len <= s->len && memcmp(s->data + s->len - p->len, p->data, (size_t)p->len) == 0; }
