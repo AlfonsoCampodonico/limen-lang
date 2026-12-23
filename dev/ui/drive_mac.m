@@ -257,7 +257,8 @@ static void pick(void) {
   }
 }
 // With UI_BEHIND the windows open behind the others and never take the keys, for
-// a Mac that someone is working on; the program is told that it has them.
+// a Mac that someone is working on: macOS brings a program that is an
+// application to the front by itself, so it is none; the program is told that it has them.
 static void stead(Class k, SEL s, id block) {
   Method m = class_getInstanceMethod(k, s);
   if (!class_addMethod(k, s, imp_implementationWithBlock(block), method_getTypeEncoding(m))) method_setImplementation(m, imp_implementationWithBlock(block));
@@ -265,7 +266,7 @@ static void stead(Class k, SEL s, id block) {
 static void behind(void) {
   Method m = class_getInstanceMethod(NSApplication.class, @selector(setActivationPolicy:));
   BOOL (*as)(id, SEL, NSInteger) = (BOOL (*)(id, SEL, NSInteger))method_getImplementation(m);
-  stead(NSApplication.class, @selector(setActivationPolicy:), ^BOOL(NSApplication *a, NSInteger p) { return as(a, @selector(setActivationPolicy:), NSApplicationActivationPolicyAccessory); });
+  stead(NSApplication.class, @selector(setActivationPolicy:), ^BOOL(NSApplication *a, NSInteger p) { return as(a, @selector(setActivationPolicy:), NSApplicationActivationPolicyProhibited); });
   stead(NSApplication.class, @selector(activateIgnoringOtherApps:), ^(NSApplication *a, BOOL over) {});
   stead(NSApplication.class, @selector(activate), ^(NSApplication *a) {});
   stead(NSApplication.class, @selector(keyWindow), ^NSWindow *(NSApplication *a) { return ui_window; });
