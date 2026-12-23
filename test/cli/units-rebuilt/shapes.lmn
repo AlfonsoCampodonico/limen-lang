@@ -1,0 +1,15 @@
+pub enum Shape {
+    Square(Int),
+    Dot,
+}
+
+pub fn area(s: Shape) -> Int {
+    match s {
+        Square(n) => n * n,
+        Dot => 0,
+    }
+}
+
+pub fn both[T](x: T) -> (T, T) {
+    (x, x)
+}

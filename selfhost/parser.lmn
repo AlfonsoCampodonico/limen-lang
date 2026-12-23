@@ -33,6 +33,8 @@ pub struct Parser {
     // the bodies of functions without type parameters are skipped, not
     // parsed (`parse_file_lazy`)
     pub lazy: Bool,
+    // and so is every other body (`parse_bare`)
+    pub bare: Bool,
 }
 
 // How deep expressions, types and patterns may nest, as in src/parser.ml:
@@ -879,7 +881,7 @@ fn interpolated(p: Parser, code: Str, at: Int, after: Str) -> Parsed[ast.Expr] {
         },
     }
     // its own tokens, but the file's count of `?.`
-    let (e, sub) = parse_expr(Parser { toks, pos: 0, safes: p.safes, file: p.file, depth: p.depth, src: p.src, lazy: false })?
+    let (e, sub) = parse_expr(Parser { toks, pos: 0, safes: p.safes, file: p.file, depth: p.depth, src: p.src, lazy: false, bare: false })?
     if !sub.at_end() {
         return Err(sub.expected(after))
     }
@@ -2609,7 +2611,9 @@ fn parse_fn(p: Parser) -> Parsed[ast.Item] {
     let (params, p) = comma_list(p.need("(")?, ")", parse_fn_param)?
     let (ret, p) = parse_ret(p)?
     let (contracts, p) = parse_contracts(p)?
-    let (body, p) = if p.lazy && gs.is_empty() {
+    let (body, p) = if p.bare {
+        skip_block(p)?
+    } else if p.lazy && gs.is_empty() {
         let (skipped, after) = skip_block(p)?
         if ast.short(skipped.span) { parse_block(p)? } else { (skipped, after) }
     } else { parse_block(p)? }
@@ -3183,7 +3187,7 @@ pub fn parse_example(src: Str, base: Int, text: Str, file: Int) -> Result[ast.Bl
             return Err(lex_error(e, file))
         },
     }
-    let (b, p) = parse_block(Parser { toks, pos: 0, safes: 0, file, depth: 0, src, lazy: false })?
+    let (b, p) = parse_block(Parser { toks, pos: 0, safes: 0, file, depth: 0, src, lazy: false, bare: false })?
     if !p.at_end() {
         return Err(p.expected("the end of the example"))
     }
@@ -3213,15 +3217,24 @@ pub fn parse_file_lazy(src: Str, file: Int, first_id: Int, lazy: Bool) -> Result
     Ok((f, next))
 }
 
+// `parse_file` with no function's body, for a file only whose declarations
+// matter (loader.load_part).
+pub fn parse_bare(src: Str, file: Int, first_id: Int) -> Result[(ast.File, Int), ParseError] {
+    let f = parse_unnumbered(src, file, true, true)?
+    let mut next = first_id
+    let f = ids.file(f, mut next)
+    Ok((f, next))
+}
+
 // A file before its expressions are numbered (ids.file).
-pub fn parse_unnumbered(src: Str, file: Int, lazy: Bool) -> Result[ast.File, ParseError] {
+pub fn parse_unnumbered(src: Str, file: Int, lazy: Bool, bare: Bool = false) -> Result[ast.File, ParseError] {
     let toks = match lexer.lex(src) {
         Ok(toks) => toks,
         Err(e) => {
             return Err(lex_error(e, file))
         },
     }
-    let mut p = Parser { toks, pos: 0, safes: 0, file, depth: 0, src, lazy }
+    let mut p = Parser { toks, pos: 0, safes: 0, file, depth: 0, src, lazy, bare }
     let mut uses: List[ast.Use] = []
     let mut items: List[ast.Item] = []
     let mut tests = 0
