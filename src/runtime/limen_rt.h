@@ -1258,10 +1258,11 @@ typedef struct WOut WOut;
    the group's cancelled flag. */
 typedef struct WScope { struct WScope *prev; int *stop; struct WGroup *g; } WScope;
 struct WFiber {
+  WFiber *next;                         /* these two first, as in WTask: a queue holds both */
+  WFiber *(*start)(WFiber *);           /* NULL: it is a fiber, not a task that has none yet */
   void *sp;
   char *map; size_t map_size;          /* mmap'd stack: NULL for a worker's own context, and until the fiber first runs */
   void (*entry)(void *); void *arg;
-  WFiber *next;
   int park_state;                       /* W_RUNNING, W_PARKING, W_PARKED or W_NOTIFIED */
   WCatch *catch_top;                    /* innermost panic boundary */
   struct WArena *arena;                 /* the arena it has open, innermost (limen_rt.c) */
@@ -1365,7 +1366,8 @@ extern int w_main_done;
 W_RT int w_tm_advance(void);
 extern size_t w_stack_size;  /* reserved lazily, so 10k tasks are cheap */
 #define W_GUARD_BYTES (64 * 1024)                                 /* larger than any runtime stack frame */
-extern int64_t w_fibers_alive;  /* created and not yet freed */
+W_TLS_FN void w_count_fiber(int n);
+W_RT int64_t w_fibers_alive(void);  /* created and not yet freed */
 __attribute__((noinline)) W_RT WWorker *w_self(void);
 W_RT void w_switch(WFiber *from, WFiber *to, int from_exiting);
 W_RT WFiber *w_fiber_new(void (*entry)(void *), void *arg, size_t size);
@@ -1383,7 +1385,7 @@ W_RT WFiber *w_steal(WWorker *me, WWorker *v, int steal_next);
 W_RT void w_global_push(WFiber *first, WFiber *last, int64_t n);
 W_RT WFiber *w_global_pop(void);
 W_RT WFiber *w_find_work(WWorker *w, int steal_next);
-W_RT WFiber *w_spin(WWorker *w, int is_main);
+W_RT WFiber *w_spin(WWorker *w, int is_main, int counted);
 W_RT void w_sched_loop(WWorker *w, int is_main);
 W_RT void w_yield(void);
 #define W_SPAWN_YIELD 256
@@ -1569,13 +1571,21 @@ struct WOut {
   char *buf; size_t len, cap;           /* what it holds */
   int done;                             /* the task has finished */
 };
+/* What w_spawn queues is the task alone. The worker that takes it makes its
+   fiber (`start`), out of blocks that worker freed itself, so a task that
+   runs on another thread than the one that started it has less to move
+   between them. */
 struct WTask {
-  WClo *fn; void (*run)(WTask *); WGroup *g; char *pmsg; char *pwhere;
-  WFiber *f;                            /* its fiber while it runs (under g->mu) */
+  WFiber *next; WFiber *(*start)(WFiber *);   /* as in WFiber */
+  WClo *fn; void (*run)(WTask *);
+  WGroup *g;
+  WFiber *f;                            /* its fiber, from when a worker takes it until it has finished (w_task_let_go) */
+  WTask *below;                         /* the one that finished before it, in g->finished */
+  int64_t idx;                          /* its place in g->tasks (under g->mu) */
+  char *pmsg; char *pwhere;
   int done, cancelled;                  /* finished; ended by cancellation (no result) */
   bool keep;                            /* its result goes in the group's list (not a () task) */
   bool linked;                          /* its output is in the group's start-order list */
-  int64_t idx;                          /* its place in g->tasks (under g->mu) */
   WOut out;                             /* its output, in an ordered group */
   max_align_t slot[];
 };
@@ -1586,7 +1596,9 @@ struct WTask {
    (w_ch_wake). */
 typedef struct WChWait { WFiber *f; void *val; int ok; struct WChWait *next; WSel *sel; int idx; WGroup *g; struct WChWait *prev; int queued; } WChWait;
 struct WGroup {
-  int64_t rc; pthread_mutex_t mu; int64_t pending;
+  int64_t rc; pthread_mutex_t mu;
+  int64_t pending;                      /* tasks not finished: it reaches 0 only under mu */
+  WTask *finished;                      /* those that finished since the body started one, newest first */
   WFiber *waiter; WSel *wtok;           /* the task joining it, and its wait token */
   int64_t n, cap; WTask **tasks;        /* in spawn order; grown under mu. A finished task
                                            nobody needs any more (no result, no panic, no held
@@ -1624,8 +1636,8 @@ extern __thread int w_out_locked;  /* this thread holds w_out_mu (never across a
 extern size_t w_held;  /* bytes held in every WOut */
 extern WGroup *w_live_groups;  /* ordered groups still running, newest (innermost) first */
 W_TLS_FN void w_out_lock(void);
+W_TLS_FN void w_count_task(int start);
 W_TLS_FN void w_out_unlock(void);
-W_TLS_FN int w_out_trylock(void);
 W_RT WOut *w_cur_out(void);
 W_RT void w_live_remove(WGroup *g);
 W_RT int w_out_through(WOut *o);

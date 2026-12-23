@@ -19,6 +19,8 @@
    allocation: with them nothing is kept. */
 #define W_POOL_CLASSES 32
 #define W_POOL_KEEP (4 << 20)
+#define W_SPARE_KEEP (8 << 20)
+#define W_SPARE_BATCH 64
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
 #define W_POOL_ON 0
 #elif defined(__has_feature)
@@ -80,11 +82,14 @@ typedef struct WStacks {
   int64_t sh_cap, eq_cap, show_cap, show_tmp_cap, text_cap, cmp_cap, hash_cap;
   char *buf_spare; int64_t buf_spare_cap;   /* a WBuf's block, kept for the next buf_init */
   WHdr *pool[W_POOL_CLASSES + 1]; int64_t pool_n;   /* freed blocks, see w_alloc_k, and how many steps of 16 bytes they are */
+  WHdr *over[W_POOL_CLASSES + 1]; int32_t over_n[W_POOL_CLASSES + 1];   /* freed blocks beyond W_POOL_KEEP, on their way to w_spare */
   WHdr *rel_queue; int rel_busy;            /* w_release's */
   WWorker *self;                            /* w_self_tls, for w_alloc_k: one thread-local read, not two */
   struct WArena *arena;                     /* the one the running task has open: set on every switch */
   struct WArena *arenas; int64_t arenas_n;  /* idle ones */
   int64_t live, allocs;                     /* this thread's part of w_live and w_allocs */
+  int64_t started, finished;                /* and of the tasks started and finished, for w_runtime_stats */
+  int64_t fibers;                           /* and of w_fibers_alive: those it made less those it freed */
   struct WStacks *prev, *next;              /* in w_stk_all */
 } WStacks;
 static __thread WStacks *w_stk;
@@ -92,10 +97,8 @@ static __thread WStacks *w_stk;
    counts its own, since a shared counter would cost every allocation an
    atomic operation, and the counts of the threads that ended are here. */
 static pthread_mutex_t w_stk_mu = PTHREAD_MUTEX_INITIALIZER;
-/* tasks started and finished, for w_runtime_stats */
-static int64_t w_tasks_started, w_tasks_finished;
 static WStacks *w_stk_all;
-static int64_t w_live_ended, w_allocs_ended;
+static int64_t w_live_ended, w_allocs_ended, w_started_ended, w_finished_ended, w_fibers_ended;
 #define W_COUNT(field, n) __atomic_store_n(&(field), (field) + (n), __ATOMIC_RELAXED)   /* only its thread writes it */
 W_RT int64_t w_live(void) {
   pthread_mutex_lock(&w_stk_mu);
@@ -111,6 +114,23 @@ W_RT int64_t w_allocs(void) {
   pthread_mutex_unlock(&w_stk_mu);
   return n;
 }
+static void w_tasks_counted(int64_t *started, int64_t *finished) {
+  pthread_mutex_lock(&w_stk_mu);
+  *started = w_started_ended; *finished = w_finished_ended;
+  for (WStacks *s = w_stk_all; s; s = s->next) {
+    /* finished first: one that finished had started */
+    *finished += __atomic_load_n(&s->finished, __ATOMIC_ACQUIRE);
+  }
+  for (WStacks *s = w_stk_all; s; s = s->next) *started += __atomic_load_n(&s->started, __ATOMIC_ACQUIRE);
+  pthread_mutex_unlock(&w_stk_mu);
+}
+W_RT int64_t w_fibers_alive(void) {
+  pthread_mutex_lock(&w_stk_mu);
+  int64_t n = w_fibers_ended;
+  for (WStacks *s = w_stk_all; s; s = s->next) n += __atomic_load_n(&s->fibers, __ATOMIC_ACQUIRE);
+  pthread_mutex_unlock(&w_stk_mu);
+  return n;
+}
 static pthread_key_t w_stacks_key;
 static pthread_once_t w_stacks_once = PTHREAD_ONCE_INIT;
 /* w_stk still points at the block after this has freed it; nothing reads
@@ -121,13 +141,15 @@ static void w_stacks_free(void *p) {
   w_arenas_orphan(s);
   pthread_mutex_lock(&w_stk_mu);
   w_live_ended += s->live; w_allocs_ended += s->allocs;
+  w_started_ended += s->started; w_finished_ended += s->finished; w_fibers_ended += s->fibers;
   if (s->prev) s->prev->next = s->next; else w_stk_all = s->next;
   if (s->next) s->next->prev = s->prev;
   pthread_mutex_unlock(&w_stk_mu);
   free(s->sh); free(s->eq); free(s->show); free(s->show_tmp); free(s->text); free(s->cmp); free(s->hash);
   free(s->buf_spare);
   for (int c = 1; c <= W_POOL_CLASSES; c++)
-    for (WHdr *h = s->pool[c], *n; h; h = n) { n = h->next; free(h); }
+    for (int k = 0; k < 2; k++)
+      for (WHdr *h = k ? s->over[c] : s->pool[c], *n; h; h = n) { n = h->next; free(h); }
   free(s);
 }
 static void w_stacks_key_new(void) { pthread_key_create(&w_stacks_key, w_stacks_free); }
@@ -298,6 +320,41 @@ static void w_arenas_orphan(WStacks *s) { (void)s; }
 W_TLS_FN void w_arena_open(void) {}
 W_TLS_FN void w_arena_close(void) {}
 #endif
+/* Freed blocks any thread may take, in batches of W_SPARE_BATCH linked by
+   `next`, the batches of a class by their first block's `prev`. Where one
+   thread makes what others free (a loop starting tasks, a task sending to a
+   channel), the others' own blocks are soon enough for them, and giving the
+   rest back to malloc one at a time has every thread wait for the lock of
+   the arena they came from. */
+static struct WSpare { pthread_mutex_t mu; WHdr *first; } __attribute__((aligned(64))) w_spare[W_POOL_CLASSES + 1] = { [0 ... W_POOL_CLASSES] = { PTHREAD_MUTEX_INITIALIZER, NULL } };
+static int64_t w_spare_n;   /* how many steps of 16 bytes they are */
+__attribute__((noinline)) static void w_spare_put(WStacks *s, WHdr *h, int32_t c) {
+  if (__atomic_load_n(&w_spare_n, __ATOMIC_RELAXED) >= W_SPARE_KEEP / 16) { free(h); return; }
+  h->next = s->over[c]; s->over[c] = h;
+  if (++s->over_n[c] < W_SPARE_BATCH) return;
+  s->over[c] = NULL; s->over_n[c] = 0;
+  __atomic_fetch_add(&w_spare_n, (int64_t)c * W_SPARE_BATCH, __ATOMIC_RELAXED);
+  w_mu_lock(&w_spare[c].mu);
+  h->prev = w_spare[c].first;
+  __atomic_store_n(&w_spare[c].first, h, __ATOMIC_RELAXED);
+  pthread_mutex_unlock(&w_spare[c].mu);
+}
+/* A block for a thread that has none of class c. */
+__attribute__((noinline)) static WHdr *w_spare_take(WStacks *s, size_t c) {
+  WHdr *h = s->over[c];
+  int64_t n = s->over_n[c];
+  if (h) { s->over[c] = NULL; s->over_n[c] = 0; }
+  else if (__atomic_load_n(&w_spare[c].first, __ATOMIC_RELAXED)) {
+    w_mu_lock(&w_spare[c].mu);
+    if ((h = w_spare[c].first)) __atomic_store_n(&w_spare[c].first, h->prev, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&w_spare[c].mu);
+    n = W_SPARE_BATCH;
+    if (h) __atomic_fetch_sub(&w_spare_n, (int64_t)c * W_SPARE_BATCH, __ATOMIC_RELAXED);
+  }
+  if (!h) return (WHdr *)malloc(c * 16);
+  s->pool[c] = h->next; s->pool_n += (n - 1) * (int64_t)c;
+  return h;
+}
 /* Never inlined, like everything that reads the thread's variables. */
 W_TLS_FN void *w_alloc_k(size_t n, int kind) {
   if (n > SIZE_MAX - sizeof(WHdr)) w_oom();
@@ -310,7 +367,7 @@ W_TLS_FN void *w_alloc_k(size_t n, int kind) {
 #endif
   if (c && (h = s->pool[c])) { s->pool[c] = h->next; s->pool_n -= (int64_t)c; }
   else {
-    h = (WHdr *)malloc(c ? c * 16 : size);
+    h = c ? w_spare_take(s, c) : (WHdr *)malloc(size);
     if (!h) w_oom();
   }
   h->prev = h->next = NULL; h->kind = kind; h->size_class = (int32_t)c; h->kids = NULL;
@@ -332,9 +389,13 @@ static inline void w_free_block(WStacks *s, WHdr *h) {
   if (c < 0) { w_arena_free(s, h); return; }
 #endif
   if (c && (s->pool_n < W_POOL_KEEP / 16 || !s->pool[c])) { h->next = s->pool[c]; s->pool[c] = h; s->pool_n += c; }
+  else if (c) w_spare_put(s, h, c);
   else free(h);
 }
 static inline void w_free_buf(WStacks *s, void *p) { if (p) w_free_block(s, (WHdr *)p - 1); }
+W_TLS_FN void w_count_task(int start) { WStacks *s = w_stk_get(); if (start) W_COUNT(s->started, 1); else W_COUNT(s->finished, 1); }
+/* released: the exit frees what fibers used once it sees none alive */
+W_TLS_FN void w_count_fiber(int n) { WStacks *s = w_stk_get(); __atomic_store_n(&s->fibers, s->fibers + n, __ATOMIC_RELEASE); }
 W_TLS_FN void w_count_live(int n) { WStacks *s = w_stk_get(); W_COUNT(s->live, n); }   /* an object freed elsewhere (TLS clients) */
 W_TLS_FN void w_free(void *p) { if (p) w_free_block(w_stk_get(), (WHdr *)p - 1); }
 W_TLS_FN void w_release(void *o) {
@@ -2790,7 +2851,6 @@ int w_main_done;
    8 MB, as a thread gets, holds a compiler pass over a match of thousands
    of arms (an `else if` chain as deep as it is long) */
 size_t w_stack_size = (size_t)8 * 1024 * 1024;
-int64_t w_fibers_alive;
 
 /* A fiber may resume on another thread, so the worker is never cached
    across a switch: always read it through this function. */
@@ -2906,7 +2966,7 @@ W_RT WFiber *w_fiber_new(void (*entry)(void *), void *arg, size_t size) {
   WFiber *f = (WFiber *)w_alloc(sizeof(WFiber));
   memset(f, 0, sizeof *f);
   f->entry = entry; f->arg = arg; f->want = size; f->poolable = size == w_stack_size;
-  __atomic_fetch_add(&w_fibers_alive, 1, __ATOMIC_RELAXED);
+  w_count_fiber(1);
   return f;
 }
 
@@ -2962,7 +3022,7 @@ W_RT void w_fiber_free(void *p) {
     } else munmap(f->map, f->map_size);
   }
   w_free(f);
-  __atomic_fetch_sub(&w_fibers_alive, 1, __ATOMIC_RELEASE);
+  w_count_fiber(-1);
 }
 
 /* ---- run queues ---- */
@@ -3049,21 +3109,37 @@ W_RT int w_any_work(void) {
   return 0;
 }
 
+/* Signal an idle worker, if `looking` still says how many look for work. The
+   worker counts as one of them from here on. */
+static void w_wake_idle(int64_t looking) {
+  if (__atomic_load_n(&w_nidle, __ATOMIC_SEQ_CST) <= 0) return;
+  if (!__atomic_compare_exchange_n(&w_nspinning, &looking, looking + 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return;
+  int kick = 0, woken = 0;
+  pthread_mutex_lock(&w_idle_mu);
+  if (w_idle_n > w_idle_wake) { __atomic_store_n(&w_idle_wake, w_idle_wake + 1, __ATOMIC_RELAXED); woken = 1; pthread_cond_signal(&w_idle_cv); }
+  else if (w_polling && !w_poll_kicked) kick = w_poll_kicked = 1;
+  if (kick) w_poll_kick();
+  /* before unlocking: a worker about to sleep then looks at the queues
+     after whoever relied on this count has put its fiber there */
+  if (!woken) __atomic_fetch_sub(&w_nspinning, 1, __ATOMIC_SEQ_CST);
+  pthread_mutex_unlock(&w_idle_mu);
+}
 W_RT void w_wake_one(void) {
-  /* a spinning worker will find the new work, or wake another when it does.
-     The fence orders the fiber's publication before these loads, as the
-     idle path orders its count before looking at the queues: one of the
+  /* a spinning worker will find the new work, or wake another when it does
+     (w_sched_loop), and so will one that is being woken: that costs the
+     caller microseconds, so a task starting many short ones pays it once at
+     a time. The fence orders the fiber's publication before these loads, as
+     the idle path orders its count before looking at the queues: one of the
      two sees the other, so no wakeup is lost. */
   __atomic_thread_fence(__ATOMIC_SEQ_CST);
-  if (__atomic_load_n(&w_nspinning, __ATOMIC_SEQ_CST) > 0) return;
-  if (__atomic_load_n(&w_nidle, __ATOMIC_SEQ_CST) > 0) {
-    int kick = 0;
-    pthread_mutex_lock(&w_idle_mu);
-    if (w_idle_n > w_idle_wake) { w_idle_wake++; pthread_cond_signal(&w_idle_cv); }
-    else if (w_polling && !w_poll_kicked) kick = w_poll_kicked = 1;
-    if (kick) w_poll_kick();
-    pthread_mutex_unlock(&w_idle_mu);
-  }
+  if (__atomic_load_n(&w_nspinning, __ATOMIC_SEQ_CST) == 0) w_wake_idle(0);
+}
+/* This worker is about to run a fiber, for who knows how long, and has more
+   queued than the workers on their way here will take at first: wake another
+   now, so that a few long tasks do not start one after another. */
+static inline void w_wake_more(WWorker *w) {
+  int64_t looking = __atomic_load_n(&w_nspinning, __ATOMIC_RELAXED);
+  if (looking > 0 && w_rq_len(w) > looking && looking <= __atomic_load_n(&w_idle_wake, __ATOMIC_RELAXED)) w_wake_idle(looking);
 }
 /* Tasks wait on sockets and no worker is free to notice: wake one, before
    this one runs a task that may take long. */
@@ -3165,11 +3241,13 @@ W_RT WFiber *w_find_work(WWorker *w, int steal_next) {
    W_SPIN_NEXT_NS, so the worker that readied it usually runs it itself. */
 #define W_SPIN_NS 50000
 #define W_SPIN_NEXT_NS 5000
-W_RT WFiber *w_spin(WWorker *w, int is_main) {
+W_RT WFiber *w_spin(WWorker *w, int is_main, int counted) {
   int n = __atomic_load_n(&w_nworkers, __ATOMIC_ACQUIRE);
-  if (n < 2 || w_virtual) return NULL;
-  if (2 * __atomic_load_n(&w_nspinning, __ATOMIC_SEQ_CST) >= n) return NULL;
-  __atomic_fetch_add(&w_nspinning, 1, __ATOMIC_SEQ_CST);
+  if (!counted) {
+    if (n < 2 || w_virtual) return NULL;
+    if (2 * __atomic_load_n(&w_nspinning, __ATOMIC_SEQ_CST) >= n) return NULL;
+    __atomic_fetch_add(&w_nspinning, 1, __ATOMIC_SEQ_CST);
+  }
   WFiber *f = NULL;
   int64_t t0 = w_real_ns(), now = t0;
   unsigned spins = 0;
@@ -3189,22 +3267,29 @@ W_RT WFiber *w_spin(WWorker *w, int is_main) {
   return f;
 }
 
-/* Wait on w_idle_cv, with w_idle_mu held, until told to wake or `ts`. */
-static int w_idle_wait(const struct timespec *ts) {
+/* Wait on w_idle_cv, with w_idle_mu held, until told to wake or `ts`.
+   Woken by w_wake_one, the worker counts as spinning (*counted). */
+static int w_idle_wait(const struct timespec *ts, int *counted) {
   int rc = 0;
   w_idle_n++;
   while (!w_idle_wake && !__atomic_load_n(&w_main_done, __ATOMIC_ACQUIRE) && rc != ETIMEDOUT)
     rc = ts ? pthread_cond_timedwait(&w_idle_cv, &w_idle_mu, ts) : pthread_cond_wait(&w_idle_cv, &w_idle_mu);
   w_idle_n--;
-  if (w_idle_wake) { w_idle_wake--; rc = 0; }
+  if (w_idle_wake) { __atomic_store_n(&w_idle_wake, w_idle_wake - 1, __ATOMIC_RELAXED); rc = 0; *counted = 1; }
   return rc;
 }
 
 W_RT void w_sched_loop(WWorker *w, int is_main) {
+  int counted = 0;   /* this worker is in w_nspinning: it was woken to look for work */
   for (;;) {
     if (is_main && __atomic_load_n(&w_main_done, __ATOMIC_ACQUIRE)) return;
     WFiber *f = w_find_work(w, 1);
-    if (!f) f = w_spin(w, is_main);
+    if (!f) f = w_spin(w, is_main, counted);
+    else if (counted) {
+      __atomic_fetch_sub(&w_nspinning, 1, __ATOMIC_SEQ_CST);
+      if (w_any_work()) w_wake_one();
+    }
+    counted = 0;
     if (!f) {
       /* nothing to run here: write out what was printed before going idle,
          so output is not held while the program waits */
@@ -3231,7 +3316,7 @@ W_RT void w_sched_loop(WWorker *w, int is_main) {
           struct timeval tv; gettimeofday(&tv, NULL);
           struct timespec ts = { tv.tv_sec, (long)tv.tv_usec * 1000 + 100000000L };
           if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-          int rc = w_idle_wait(&ts);
+          int rc = w_idle_wait(&ts, &counted);
           if (rc == ETIMEDOUT && !w_any_work()
               && __atomic_load_n(&w_nidle, __ATOMIC_SEQ_CST) == __atomic_load_n(&w_nworkers, __ATOMIC_ACQUIRE)
               && !w_io_waiting() && __atomic_load_n(&w_tm_count, __ATOMIC_SEQ_CST) == 0
@@ -3245,7 +3330,7 @@ W_RT void w_sched_loop(WWorker *w, int is_main) {
           __atomic_store_n(&w_polling, 0, __ATOMIC_SEQ_CST);
           w_poll_kicked = 0;
         } else
-          w_idle_wait(NULL);
+          w_idle_wait(NULL, &counted);
       }
       __atomic_fetch_sub(&w_nidle, 1, __ATOMIC_SEQ_CST);
       pthread_mutex_unlock(&w_idle_mu);
@@ -3253,6 +3338,8 @@ W_RT void w_sched_loop(WWorker *w, int is_main) {
       if (w_rq_len(w)) w_wake_one();
     }
     w_poll_cover();
+    w_wake_more(w);
+    if (f->start) f = f->start(f);
     if (!f->map) w_fiber_stack(f);
     w->current = f; w_stk_get()->arena = f->arena;
     w_switch(&w->sched, f, 0);
@@ -3452,7 +3539,7 @@ static void w_run_here(void (*entry)(void *), void *arg) {
   w_sched_loop(w, 1);
   /* main has returned, so every task has finished; wait for the workers to
      finish freeing the last fibers they switched off */
-  while (__atomic_load_n(&w_fibers_alive, __ATOMIC_ACQUIRE) != 0) sched_yield();
+  while (w_fibers_alive() != 0) sched_yield();
 }
 W_RT void w_main_finished(void) {
   pthread_mutex_lock(&w_idle_mu);
@@ -3683,11 +3770,6 @@ __thread int w_out_locked;
 size_t w_held;
 WGroup *w_live_groups;
 W_TLS_FN void w_out_lock(void) { w_mu_lock(&w_out_mu); w_out_locked = 1; }
-W_TLS_FN int w_out_trylock(void) {
-  if (pthread_mutex_trylock(&w_out_mu) != 0) return 0;
-  w_out_locked = 1;
-  return 1;
-}
 W_TLS_FN void w_out_unlock(void) { w_out_locked = 0; pthread_mutex_unlock(&w_out_mu); }
 W_RT WOut *w_cur_out(void) { WWorker *w = w_self(); return w && w->current ? w->current->out : NULL; }
 W_RT void w_live_remove(WGroup *g) {
@@ -3885,12 +3967,31 @@ static void w_group_unwatch(WGroup *g) {
   free(g->uw.val);
   Chan_drop(c);
 }
+/* What a task's f says while w_group_cancel uses the fiber. */
+#define W_TASK_HELD ((WFiber *)1)
+/* The task no longer has a fiber anyone may cancel. */
+static void w_task_let_go(WTask *t) {
+  for (int i = 1;; i++) {
+    WFiber *f = __atomic_load_n(&t->f, __ATOMIC_ACQUIRE);
+    if (f != W_TASK_HELD && __atomic_compare_exchange_n(&t->f, &f, NULL, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+    if (i % 100) w_cpu_relax(); else sched_yield();
+  }
+}
 /* Cancel every task still running, and every task started from now on. */
 W_RT void w_group_cancel(WGroup *g) {
   w_mu_lock(&g->mu);
-  __atomic_store_n(&g->cancelled, 1, __ATOMIC_RELEASE);
+  __atomic_store_n(&g->cancelled, 1, __ATOMIC_SEQ_CST);
   if (!g->stopping) { g->stopping = 1; __atomic_fetch_add(&w_stopping, 1, __ATOMIC_RELAXED); }
-  for (int64_t i = 0; i < g->n; i++) if (g->tasks[i] && !g->tasks[i]->done && g->tasks[i]->f) w_cancel_fiber(g->tasks[i]->f);
+  for (int64_t i = 0; i < g->n; i++) {
+    WTask *t = g->tasks[i];
+    if (!t) continue;
+    /* borrowed for a moment, so a task finishing now waits to let go of it;
+       one that has no fiber yet sees g->cancelled when it gets one */
+    WFiber *f = __atomic_load_n(&t->f, __ATOMIC_SEQ_CST);
+    if (!f || !__atomic_compare_exchange_n(&t->f, &f, W_TASK_HELD, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) continue;
+    w_cancel_fiber(f);
+    __atomic_store_n(&t->f, f, __ATOMIC_RELEASE);
+  }
   if (g->body) w_interrupt_fiber(g->body, 0);   /* the body stops at its next wait too */
   pthread_mutex_unlock(&g->mu);
 }
@@ -3970,37 +4071,51 @@ W_RT void w_task_entry(void *p) {
     else { t->pmsg = c.msg; t->pwhere = c.where; }
   }
   /* finished: its output goes out once the tasks before it have. Until the
-     body has ended nothing goes out, so the output lock, which every task
-     finishing would otherwise queue on, is only taken after: whichever of
-     this store and the body's end (w_group_wait) comes second sees the
-     other and releases what can go. */
+     body has ended nothing goes out, and only the body starts tasks, so the
+     task takes neither the output lock nor the group's, which every task
+     finishing would otherwise queue on: it leaves itself on g->finished for
+     w_spawn to take off the group's lists. Whichever of this store and the
+     body's end (w_group_wait) comes second sees the other and releases what
+     can go. */
   __atomic_store_n(&t->out.done, 1, __ATOMIC_SEQ_CST);
-  __atomic_fetch_add(&w_tasks_finished, 1, __ATOMIC_RELAXED);
-  int unlinked = 0;
-  if (__atomic_load_n(&g->body_done, __ATOMIC_SEQ_CST)) {
+  w_count_task(0);
+  w_task_let_go(t);
+  WFiber *wake = NULL;
+  WTask *dead = NULL;
+  if (!__atomic_load_n(&g->body_done, __ATOMIC_SEQ_CST)) {
+    WTask *top = __atomic_load_n(&g->finished, __ATOMIC_RELAXED);
+    do t->below = top; while (!__atomic_compare_exchange_n(&g->finished, &top, t, 1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
+    /* another task is still running: the group stays until that one is done.
+       The last takes the lock, so it is done with the group before whoever
+       waits for it frees it. */
+    int64_t left = __atomic_load_n(&g->pending, __ATOMIC_RELAXED);
+    while (left > 1) if (__atomic_compare_exchange_n(&g->pending, &left, left - 1, 1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+    w_mu_lock(&g->mu);
+  } else {
     w_out_lock();
     w_out_advance(g);
     w_out_unlock();
-  } else if (w_out_trylock()) {
-    /* it printed nothing: take it off the list wherever it is, so it is
-       freed now; if the lock is busy, w_spawn or the group's end does */
-    if (t->out.inlist && !t->out.buf) { w_out_unlink(g, &t->out); unlinked = 1; }
-    w_out_unlock();
+    w_mu_lock(&g->mu);
+    t->done = 1;
+    /* nothing will read it again: free it now, not when the group ends */
+    if (!t->keep && !t->linked && !t->pmsg) { g->tasks[t->idx] = NULL; g->holes++; dead = t; }
   }
-  w_mu_lock(&g->mu);
-  if (unlinked) t->linked = 0;
-  WFiber *wake = NULL;
-  t->done = 1; t->f = NULL;
-  /* nothing will read it again: free it now, not when the group ends */
-  int gone = !t->keep && !t->linked && !t->pmsg;
-  if (gone) { g->tasks[t->idx] = NULL; g->holes++; }
-  if (--g->pending == 0 && g->waiter) {
+  if (__atomic_sub_fetch(&g->pending, 1, __ATOMIC_ACQ_REL) == 0 && g->waiter) {
     if (w_tok_claim(g->wtok, 0)) wake = g->waiter;
     g->waiter = NULL; g->wtok = NULL;
   }
   pthread_mutex_unlock(&g->mu);
-  if (gone) w_free(t);
+  if (dead) w_free(dead);
   if (wake) w_wake(wake);
+}
+/* The fiber of a task a worker has taken off a queue. */
+static WFiber *w_task_start(WFiber *p) {
+  WTask *t = (WTask *)p;
+  WFiber *f = w_fiber_new(w_task_entry, t, w_stack_size);
+  f->out = t->linked ? &t->out : t->g->parent;
+  __atomic_store_n(&t->f, f, __ATOMIC_SEQ_CST);
+  if (__atomic_load_n(&t->g->cancelled, __ATOMIC_SEQ_CST)) __atomic_store_n(&f->cancelled, 1, __ATOMIC_RELEASE);
+  return f;
 }
 /* The closure and everything it references become shared before any other
    thread can see them. */
@@ -4010,46 +4125,40 @@ W_RT void w_spawn(WGroup *g, WClo *fn, void (*run)(WTask *), size_t slot, bool k
   pthread_once(&w_pool_once, w_pool_start);
 #endif
   Clo_share(fn);
-  __atomic_fetch_add(&w_tasks_started, 1, __ATOMIC_RELAXED);
+  w_count_task(1);
   WTask *t = (WTask *)w_alloc(sizeof(WTask) + slot);
+  t->next = NULL; t->start = w_task_start;
   t->fn = fn; t->run = run; t->g = g; t->pmsg = NULL; t->pwhere = NULL; t->f = NULL; t->done = 0; t->cancelled = 0; t->keep = keep; t->linked = 0;
   memset(&t->out, 0, sizeof t->out);
   t->out.g = g;
-  WFiber *f = w_fiber_new(w_task_entry, t, w_stack_size);
   /* an ordered group holds the task's output in its WOut */
+  /* The tasks finished since the last one was started: those that printed
+     nothing have nothing to hold, so take them off the list. After the body
+     ends w_out_advance does this. */
+  WTask *finished = __atomic_load_n(&g->finished, __ATOMIC_RELAXED) ? __atomic_exchange_n(&g->finished, NULL, __ATOMIC_ACQUIRE) : NULL;
   w_out_lock();
-  /* The finished tasks at the front that printed nothing have nothing to
-     hold: take them off the list, so they can be freed now rather than when
-     the group ends (a loop starting a million tasks would otherwise keep
-     them all). After the body ends w_out_advance does this. */
-  WOut *pruned = NULL;
-  if (g->ordered && !g->body_done) {
-    WOut *o;
-    while ((o = g->first) && !o->buf && __atomic_load_n(&o->done, __ATOMIC_SEQ_CST)) {
-      w_out_unlink(g, o);
-      o->next = pruned; pruned = o;
-    }
+  for (WTask *p = finished; p; p = p->below) {
+    if (p->out.inlist && !p->out.buf) w_out_unlink(g, &p->out);
+    if (!p->out.inlist) p->linked = 0;
   }
   if (g->ordered) {
     t->linked = 1;
     t->out.prev = g->last; t->out.next = NULL; t->out.inlist = 1;
     if (g->last) g->last->next = &t->out; else g->first = &t->out;
     g->last = &t->out;
-    f->out = &t->out;
-  } else f->out = g->parent;
+  }
   w_out_unlock();
   w_mu_lock(&g->mu);
-  /* the pruned tasks are no longer linked: free those that have finished
-     (under g->mu, so not before w_task_entry is done with them) and need
-     nothing kept; w_task_entry frees the others when they finish */
+  /* and free those nobody needs any more now, not when the group ends (a
+     loop starting a million tasks would otherwise keep them all) */
   WTask *dead = NULL;
-  while (pruned) {
-    WTask *p = (WTask *)((char *)pruned - offsetof(WTask, out));
-    pruned = pruned->next;
-    p->linked = 0;
-    if (p->done && !p->keep && !p->pmsg) {
+  while (finished) {
+    WTask *p = finished;
+    finished = p->below;
+    p->done = 1;
+    if (!p->keep && !p->linked && !p->pmsg) {
       g->tasks[p->idx] = NULL; g->holes++;
-      p->out.next = (WOut *)dead; dead = p;
+      p->below = dead; dead = p;
     }
   }
   if (g->n == g->cap && g->holes * 2 >= g->n) {
@@ -4064,20 +4173,18 @@ W_RT void w_spawn(WGroup *g, WClo *fn, void (*run)(WTask *), size_t slot, bool k
   if (g->cancelled) {   /* past the deadline: the task never runs */
     t->done = 1; t->cancelled = 1;
     pthread_mutex_unlock(&g->mu);
-    while (dead) { WTask *n = (WTask *)dead->out.next; w_free(dead); dead = n; }
+    while (dead) { WTask *n = dead->below; w_free(dead); dead = n; }
     w_out_lock();
     t->out.done = 1;
     w_out_advance(g);
     w_out_unlock();
-    w_fiber_free(f);
     Clo_drop(fn);
     return;
   }
-  t->f = f;
-  g->pending++;
+  __atomic_fetch_add(&g->pending, 1, __ATOMIC_ACQ_REL);
   pthread_mutex_unlock(&g->mu);
-  while (dead) { WTask *n = (WTask *)dead->out.next; w_free(dead); dead = n; }
-  w_ready(f);
+  while (dead) { WTask *n = dead->below; w_free(dead); dead = n; }
+  w_ready((WFiber *)t);
   /* A body starting many tasks without waiting would otherwise start them
      all before any runs, holding them all at once (with one thread, a
      million of them). Once this worker has W_SPAWN_YIELD queued, the body
@@ -4098,7 +4205,7 @@ W_RT void w_group_wait(WGroup *g, int cancellable) {
   if (!g->body_done) { __atomic_store_n(&g->body_done, 1, __ATOMIC_SEQ_CST); w_out_advance(g); }
   w_out_unlock();
   w_mu_lock(&g->mu);
-  if (g->pending > 0) {
+  if (__atomic_load_n(&g->pending, __ATOMIC_ACQUIRE) > 0) {
     WSel tok;
     if (cancellable) {
       if (!w_wait_begin(&tok)) { pthread_mutex_unlock(&g->mu); w_cancel_unwind(); }
@@ -6635,8 +6742,7 @@ static int64_t w_open_fds(void) {
 extern int w_nworkers;
 W_RT WStr *w_runtime_stats(void) {
   int64_t v[10] = { 0 };
-  v[0] = __atomic_load_n(&w_tasks_started, __ATOMIC_RELAXED);
-  v[1] = __atomic_load_n(&w_tasks_finished, __ATOMIC_RELAXED);
+  w_tasks_counted(&v[0], &v[1]);
   v[2] = w_live();
   v[3] = w_allocs();
 #ifndef LIMEN_WASM
@@ -7926,6 +8032,7 @@ static int64_t w_wasm_run(const int32_t *done, int64_t until) {
     f->next = NULL;
     w_wasm_queued--;
 #ifndef LIMEN_WASM_NO_TASKS
+    if (f->start) f = f->start(f);
     if (!f->map && f != w_main_fiber) w_wasm_stack(f);
 #endif
     w->current = f;
