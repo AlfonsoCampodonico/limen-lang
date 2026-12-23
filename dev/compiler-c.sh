@@ -88,6 +88,12 @@ case "$1" in
           printf 'LIMEN-PREBUILT-HELPERS-1 %s %s\n' "$key" "$(wc -c < "$work/helpers" | tr -d ' ')"
           cat "$work/helpers"
         } >> "$work/prebuilt"
+        # and those of the std sql module, which need SQLite
+        ${CC:-cc} -O2 $flags -c -o "$work/sql.o" "$work/helpers.c.sql.c"
+        {
+          printf 'LIMEN-PREBUILT-SQL-1 %s %s\n' "$key" "$(wc -c < "$work/sql.o" | tr -d ' ')"
+          cat "$work/sql.o"
+        } >> "$work/prebuilt"
         # the runtime of programs that may use TLS, and their helpers, as one
         # object, where the machine has OpenSSL 3 to compile it with (Linux
         # only: elsewhere limen compiles that runtime when a program needs it)

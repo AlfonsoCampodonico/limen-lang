@@ -73,6 +73,10 @@ pub fn program(modules: List[Str]) -> Str {
         }
     }
     out.push("pub fn made(n: Int, xs: List[Int]) -> (Atomic, Bytes) \{\n    (atomic(n), bytes(xs))\n}\n")
+    // (a function with type parameters is compiled where it is called)
+    if modules.contains("sql") {
+        out.push("pub fn changed(db: sql.Db) -> Result[Int, IoError] \{\n    db.transaction(|| Ok(1))\n}\n")
+    }
     out.push("fn main(root: Root) \{\n    root.stdout.print(\"\")\n}\n")
     out.join("")
 }

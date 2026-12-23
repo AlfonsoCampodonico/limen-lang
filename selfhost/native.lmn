@@ -661,8 +661,8 @@ pub struct Builder {
     // the machine whose code Limen wrote itself (`uname -sm`'s words), so
     // that it may link it itself too, or ""
     pub made_for: Str,
-    // whether a helper's C needs OpenSSL
-    pub needs_openssl: fn(ir.Fn) -> Bool,
+    // the library a helper's C needs besides C's: "tls", "sql" or ""
+    pub library_of: fn(ir.Fn) -> Str,
     // a program of tests, which are given no window to open
     pub tests: Bool,
     // where to say that a library is being downloaded, and what names a
@@ -1740,7 +1740,7 @@ fn unit_of_fn(name: Str) -> Str {
 
 // A unit (or the shared part) as its entry left it, while the cache has
 // its objects.
-fn unit_entry(self: Builder, dir: Str, entry: Str, ctx: Str, ours: Map[Str, Bool]) -> Option[Got] {
+fn unit_entry(self: Builder, dir: Str, entry: Str, ctx: Str, ours: Map[Str, Str]) -> Option[Got] {
     let (n, fs) = (self.setting, self.fs)
     let lines = match fs.read(n.in_fs(entry)) {
         Ok(t) => t.split("\n"),
@@ -1905,7 +1905,7 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
                     None => u.key,
                 }
                 let entry = paths.concat(udir, hash.md5_hex((name + "\0" + key + "\0" + ctx).to_bytes()))
-                match self.unit_entry(dir, entry, ctx, ours.1) {
+                match self.unit_entry(dir, entry, ctx, ours) {
                     Some(g) => {
                         done[name] = g
                     },
@@ -1967,7 +1967,7 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
             break
         }
         let entry = paths.concat(udir, "part-" + hash.md5_hex(("part\0" + program + "\0" + keys.join("\0") + "\0" + ctx).to_bytes()))
-        let g = match self.unit_entry(dir, entry, ctx, ours.1) {
+        let g = match self.unit_entry(dir, entry, ctx, ours) {
             Some(g) => g,
             None => {
                 // its requests are the names of the functions to keep
@@ -2001,7 +2001,7 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
 
 // The thunks the units of `plan` call, as one more of its objects, and the
 // cache's entries for those made now, whose C `thunks` gives.
-fn thunk_objects(self: Builder, plan: List[Got], thunks: fn(List[ir.Fn]) -> Str, dir: Str, ctx: Str, ours: (Str, Map[Str, Bool])) -> Option[(Got, List[(Str, Str)])] {
+fn thunk_objects(self: Builder, plan: List[Got], thunks: fn(List[ir.Fn]) -> Str, dir: Str, ctx: Str, ours: Map[Str, Str]) -> Option[(Got, List[(Str, Str)])] {
     let (n, fs) = (self.setting, self.fs)
     let udir = paths.concat(dir, "units")
     // the debug backend's thunks: each from the object the cache names,
@@ -2014,15 +2014,12 @@ fn thunk_objects(self: Builder, plan: List[Got], thunks: fn(List[ir.Fn]) -> Str,
             if covered.contains(t) {
                 continue
             }
-            match ours.1.get(t) {
-                // (in the runtime's object)
-                Some(true) => {
-                    covered[t] = ""
-                    thunk_got.tls = true
-                    continue
-                },
-                Some(false) => {
-                    covered[t] = ours.0
+            match ours.get(t) {
+                Some(o) => {
+                    covered[t] = o
+                    if o == "" {
+                        thunk_got.tls = true
+                    }
                     continue
                 },
                 None => {},
@@ -2055,10 +2052,9 @@ fn thunk_objects(self: Builder, plan: List[Got], thunks: fn(List[ir.Fn]) -> Str,
     }
     // a few dozen to a C file: each file repeats what its types need
     let size = ((left.len() + 3) / 4).max(8).min(48)
-    // (those that need OpenSSL apart: another program may use the rest)
-    let secure = left.filter(self.needs_openssl)
-    let plain = left.filter(|f| !(self.needs_openssl)(f))
-    let made_now = par.tasks(plain.chunks(size) + secure.chunks(size), |fns| {
+    // (those that need a library apart: another program may use the rest)
+    let files = ["", "tls", "sql"].flat_map(|kind| left.filter(|f| (self.library_of)(f) == kind).chunks(size))
+    let made_now = par.tasks(files, |fns| {
         let c = thunks(fns)
         let t = c.starts_with(tls_marker())
         let c = if t { c.slice(tls_marker().len(), c.len()) } else { c }
@@ -2168,6 +2164,11 @@ fn prebuilt_tls_mark() -> Str {
     ["LIMEN-PREBUILT", "TLS-1"].join("-") + " "
 }
 
+// And the helpers that need SQLite, an object of their own.
+fn prebuilt_sql_mark() -> Str {
+    ["LIMEN-PREBUILT", "SQL-1"].join("-") + " "
+}
+
 // `limen` holds the helpers most programs need (selfhost/helpers.lmn) in
 // the same way, their names before the object, one a line, and an empty one.
 fn helpers_mark() -> Str {
@@ -2181,15 +2182,15 @@ pub fn helpers_text(c: Str, runtime: Str, header: Str) -> Str {
     object_mode() + header + "\n" + c.slice(runtime.len(), c.len())
 }
 
-// The helpers `limen` comes with: their object's name in the cache `dir`,
-// and their names, each with whether it needs OpenSSL: those are in the
-// runtime's object, `prebuilt_tls`. No names when it has none, or this build
-// has its own runtime (`prebuilt`).
-fn helpers(self: Builder, dir: Str, tmp: Str) -> (Str, Map[Str, Bool]) {
-    if self.made_for == "" { ("", map()) } else { self.helpers_at(dir, tmp) ?? ("", map()) }
+// The helpers `limen` comes with, each with its object's name in the cache
+// `dir`: "" for one that needs OpenSSL, which is in the runtime's object
+// (`prebuilt_tls`). None when it has none, or this build has its own runtime
+// (`prebuilt`).
+fn helpers(self: Builder, dir: Str, tmp: Str) -> Map[Str, Str] {
+    if self.made_for == "" { map() } else { self.helpers_at(dir, tmp) ?? map() }
 }
 
-fn helpers_at(self: Builder, dir: Str, tmp: Str) -> Option[(Str, Map[Str, Bool])] {
+fn helpers_at(self: Builder, dir: Str, tmp: Str) -> Option[Map[Str, Str]] {
     let (n, fs) = (self.setting, self.fs)
     let runtime = self.prebuilt(dir, tmp)?
     let name = paths.basename(runtime).replace(".o", "-helpers")
@@ -2214,16 +2215,24 @@ fn helpers_at(self: Builder, dir: Str, tmp: Str) -> Option[(Str, Map[Str, Bool])
         return None
     }
     let secure = self.prebuilt_tls(dir, tmp).is_some()
-    let mut names: Map[Str, Bool] = map()
+    let sql = self.held(dir, tmp, prebuilt_sql_mark(), "-sql")
+    let mut names: Map[Str, Str] = map()
     for l in text.split("\n") {
-        if !l.ends_with(" tls") {
-            names[l] = false
-        } else if secure {
-            names[l.slice(0, l.len() - 4)] = true
+        match (l.split(" "), sql) {
+            ([t], _) => {
+                names[t] = name + ".o"
+            },
+            ([t, "tls"], _) if secure => {
+                names[t] = ""
+            },
+            ([t, "sql"], Some(o)) => {
+                names[t] = paths.basename(o)
+            },
+            _ => {},
         }
     }
     let _ = fs.touch(n.in_fs(at))
-    Some((name + ".o", names))
+    Some(names)
 }
 
 // The runtime `limen` comes with, as an object in the cache `dir`. None
@@ -2515,7 +2524,7 @@ pub fn release_objects(self: Builder, units: List[Unit], make: fn(Str, Option[Li
         let s = done[name]
         let known = facts.about(all, s.lines)
         let entry = paths.concat(udir, "release-" + hash.md5_hex(([s.entry] + s.copied + [facts.text(known), ctx]).join("\0").to_bytes()))
-        match self.unit_entry(dir, entry, ctx, ours.1) {
+        match self.unit_entry(dir, entry, ctx, ours) {
             Some(g) => {
                 return Some(g)
             },
@@ -2633,15 +2642,32 @@ fn machine_library(self: Builder, name: Str) -> Option[Str] {
     ["/lib/" + triple, "/usr/lib/" + triple, "/lib64", "/usr/lib64", "/lib", "/usr/lib"].map(|d| n.in_fs(paths.concat(d, name))).find(|p| self.fs.exists(p))
 }
 
-// Link `objs` at `exe` with no C compiler, `tls` with OpenSSL. The C
-// library, libm and libgcc_s are the machine's; a machine that has them elsewhere, or another C
+// The files of the libraries linker flags ask for, where they are ones
+// Limen links itself.
+fn known_libraries(flags: List[Str]) -> Option[List[Str]] {
+    let mut out: List[Str] = []
+    for f in flags {
+        match f {
+            "-lssl" => out.push("libssl.so.3"),
+            "-lcrypto" => out.push("libcrypto.so.3"),
+            "-lsqlite3" => out.push("libsqlite3.so.0"),
+            _ => {
+                return None
+            },
+        }
+    }
+    Some(out)
+}
+
+// Link `objs` at `exe` with no C compiler, and with the libraries `more`. The
+// C library, libm and libgcc_s are the machine's; a machine that has them elsewhere, or another C
 // library, is an error, as is anything the linker does not know.
-fn link_itself(self: Builder, objs: List[Str], exe: Str, tls: Bool) -> Result[(), Str] {
+fn link_itself(self: Builder, objs: List[Str], exe: Str, more: List[Str]) -> Result[(), Str] {
     let (n, fs) = (self.setting, self.fs)
     let arm = self.made_for == "Linux aarch64"
     let mut libs: List[(Str, Bytes)] = []
     // (arm64's dynamic linker has the value gcc's stack checks compare with)
-    for name in (if tls { openssl_names() } else { [] }) + ["libm.so.6", "libgcc_s.so.1", "libc.so.6"] + if arm { ["ld-linux-aarch64.so.1"] } else { [] } {
+    for name in more + ["libm.so.6", "libgcc_s.so.1", "libc.so.6"] + if arm { ["ld-linux-aarch64.so.1"] } else { [] } {
         match self.machine_library(name) {
             Some(p) => libs.push((name, self.bytes_of(p)?)),
             None => {
@@ -2685,8 +2711,8 @@ fn bytes_of(self: Builder, path: Str) -> Result[Bytes, Str] {
 pub fn link_units(self: Builder, objs: List[Str], tls_libs: List[Str], libs: List[Str], exe: Str, dsym: Bool) -> Result[(), Str] {
     let n = self.setting
     let flags = self.link_flags(libs)?
-    if (tls_libs.is_empty() || tls_libs == plain_openssl()) && flags.is_empty() && self.links_itself() {
-        match self.link_itself(objs, exe, !tls_libs.is_empty()) {
+    match known_libraries(tls_libs + flags) {
+        Some(more) if self.links_itself() => match self.link_itself(objs, exe, more) {
             Ok(_) => {
                 return Ok(())
             },
@@ -2694,7 +2720,8 @@ pub fn link_units(self: Builder, objs: List[Str], tls_libs: List[Str], libs: Lis
                 return Err("limen: linking: {m}\n")
             },
             Err(_) => {},
-        }
+        },
+        _ => {},
     }
     let link = |more: List[Str]| n.run_cc(self.exec, n.compiler() + self.opt() + more + ["-o", exe] + objs + tls_libs + flags + n.link_end(self.dev))
     // a linker the C compiler does not know, or that can't link this,
