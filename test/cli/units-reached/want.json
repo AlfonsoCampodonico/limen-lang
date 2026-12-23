@@ -1,0 +1,120 @@
+{
+ "kind": "steps",
+ "steps": [
+  {
+   "name": "the whole program",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 0,
+   "stderr_has": [
+    "(0 units kept)"
+   ]
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "box 3 1 1\n"
+  },
+  {
+   "write": {
+    "boxes.lmn": "pub struct Box {\n    pub name: Str,\n    pub extra: Float,\n    pub wide: Int,\n}\n\npub fn make(n: Int) -> Box {\n    Box { wide: n + 1, name: \"crate\", extra: 0.5 }\n}\n"
+   }
+  },
+  {
+   "name": "a struct changed: what cannot reach it is kept",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 0,
+   "stderr_has": [
+    "(2 units kept)"
+   ]
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "crate 4 1 1\n"
+  },
+  {
+   "write": {
+    "boxes.lmn": "pub struct Box {\n    pub name: Str,\n    pub extra: Float,\n    pub wide: Int,\n}\n\npub fn make(n: Int) -> Box {\n    Box { wide: n + 1, name: \"crate\", extra: 0.5 }\n}\n\npub enum Lift {\n    Up,\n    Off,\n}\n"
+   }
+  },
+  {
+   "name": "a variant another enum has too",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 0,
+   "stderr_has": [
+    "(0 units kept)"
+   ]
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "crate 4 1 1\n"
+  },
+  {
+   "write": {
+    "boxes.lmn": "pub struct Box {\n    pub name: Str,\n    pub extra: Float,\n    pub wide: Int,\n}\n\npub fn make(n: Int) -> Box {\n    Box { wide: n + 1, name: \"crate\", extra: 0.5 }\n}\n"
+   }
+  },
+  {
+   "name": "and gone again",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 0,
+   "stderr_has": [
+    "(0 units kept)"
+   ]
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "crate 4 1 1\n"
+  }
+ ]
+}

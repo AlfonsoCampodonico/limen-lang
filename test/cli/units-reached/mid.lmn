@@ -1,0 +1,6 @@
+use boxes
+
+pub fn shown(n: Int) -> Str {
+    let b = boxes.make(n)
+    "{b.name} {b.wide}"
+}

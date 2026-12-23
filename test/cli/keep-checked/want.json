@@ -106,11 +106,11 @@
       },
       "exit": 0,
       "stderr_has": [
-        "(0 units kept)"
+        "(1 units kept)"
       ]
     },
     {
-      "name": "a signature changed: everything checked",
+      "name": "a signature changed: a, which cannot reach it, is kept",
       "run": [
         "./p4"
       ],

@@ -1,0 +1,15 @@
+pub enum Way {
+    Up,
+    Down,
+}
+
+pub fn step(w: Way) -> Int {
+    match w {
+        Up => 1,
+        Down => -1,
+    }
+}
+
+pub fn first() -> Int {
+    step(Up)
+}

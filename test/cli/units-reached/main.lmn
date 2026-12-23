@@ -1,0 +1,7 @@
+use mid
+use far
+use user
+
+fn main(root: Root) {
+    root.stdout.print("{mid.shown(3)} {far.first()} {user.ahead()}")
+}
