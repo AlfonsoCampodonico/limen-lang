@@ -1,0 +1,4 @@
+fn main(root: Root) {
+    let fs = root.fs
+    root.stdout.print("{fs.exists("x")} {root.env.get("HOME").is_some()}")
+}

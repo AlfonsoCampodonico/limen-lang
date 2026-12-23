@@ -128,8 +128,8 @@ value    ::= "@value(" ws int (ws ",")? ws ")"
 # processors it is for; each at most once (which a grammar does not count)
 plat     ::= (pattr asep)*
 pattr    ::= "@os(" ws osw (isep osw)* (ws ",")? ws ")" | "@arch(" ws archw (isep archw)* (ws ",")? ws ")"
-osw      ::= "\"linux\"" | "\"macos\"" | "\"wasi\""
-archw    ::= "\"x86_64\"" | "\"arm64\"" | "\"wasm32\""
+osw      ::= "\"linux\"" | "\"macos\"" | "\"wasi\"" | "\"bare\""
+archw    ::= "\"x86_64\"" | "\"arm64\"" | "\"wasm32\"" | "\"arm32\""
 xport    ::= "@export"
 dep      ::= "@deprecated(" fkey ")"
 key      ::= "@key(" fkey ")"

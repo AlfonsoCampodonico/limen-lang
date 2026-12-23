@@ -21,3 +21,7 @@ fn table() -> List[Int] {
 
 @export @const
 pub fn other() -> Str { "x" }
+
+@os("bare")
+@arch("arm32")
+fn board() -> Int { 32 }

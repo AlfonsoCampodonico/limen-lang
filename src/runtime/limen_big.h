@@ -6,7 +6,7 @@
    highest first. */
 
 #define W_BIG_LIMBS 512
-#if defined(__SIZEOF_INT128__) && !defined(LIMEN_WASM)
+#if defined(__SIZEOF_INT128__) && !defined(LIMEN_ONE)
 #define W_BIG 1
 /* `acc` divided by 10^18: what is left goes to `rem`. The quotient has more
    than 64 bits. Division by a constant with a reciprocal computed ahead

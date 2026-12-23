@@ -1,0 +1,596 @@
+/* What stands in for an operating system on a microcontroller (an Arm
+   Cortex-M of the v8-M mainline kind, such as the Cortex-M33): `limen build
+   --target qemu-m33` and `--target rp2350` compile this file next to the
+   program (selfhost/board.lmn, which also writes the linker script).
+
+   The program is the same C as everywhere else, with the runtime's one-thread
+   mode (LIMEN_BOARD, limen_rt.c), and it is linked with the same C library as
+   Limen's static Linux programs, musl. That library asks the kernel for
+   everything it cannot do itself with one instruction, `svc 0`, and here that
+   instruction comes to w_svc below. So this file has:
+
+   - the vector table, and the start: what the chip needs before C can run,
+     then the C library's own start with the arguments a kernel would pass;
+   - w_svc, with the few calls a program without files can make: write, read,
+     exit, the clocks, sleep, random bytes;
+   - malloc, over the memory the program leaves free;
+   - the faults: a stack that ran out ends the program as an unhandled panic
+     does, and any other fault says where it was;
+   - the board: how to write a byte, read one, and end.
+
+   Stacks. Exceptions have a small stack of their own (msp); the program and
+   its tasks run on psp, with psplim at the end of the stack in use, below
+   which the processor itself refuses to go. Priorities: `svc` has the lowest,
+   so everything can interrupt the calls, the clock's tick above all.
+
+   Three things a chip has are different from board to board, chosen by
+   LIMEN_BOARD_QEMU or LIMEN_BOARD_RP2350: board_init, the console and
+   board_exit. */
+#include <errno.h>
+#include <elf.h>
+#include <fcntl.h>
+#include <link.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <time.h>
+
+#define REG(at) (*(volatile uint32_t *)(uintptr_t)(at))
+#define IRQ_OFF() __asm__ volatile("cpsid i" : : : "memory")
+
+/* the linker script's */
+extern char __data_load[], __data_start[], __data_end[], __bss_start[], __bss_end[];
+extern char __flash_start[], __flash_end[], __exidx_start[], __exidx_end[];
+extern char __heap_start[], __heap_end[], __stack_limit[], __stack_top[], __handler_limit[], __handler_top[];
+
+static void board_init(void);
+static void board_write(int fd, const char *p, size_t n);
+static long board_read(char *p, size_t n);        /* waits for the first byte; 0 at the end */
+static long board_random(unsigned char *p, size_t n);
+static int64_t board_time(void);                  /* seconds since 1970, or since the start where the chip can't know */
+__attribute__((noreturn)) static void board_exit(int code);
+
+static void say(const char *s) { board_write(2, s, strlen(s)); }
+static void say_hex(uint32_t v) {
+  char t[11] = "0x00000000";
+  for (int i = 9; i > 1; i--, v >>= 4) t[i] = "0123456789abcdef"[v & 15];
+  say(t);
+}
+
+/* ---- the clock: SysTick, a thousand times a second ---- */
+
+static volatile uint32_t ticks_lo, ticks_hi;
+void SysTick_Handler(void) { if (++ticks_lo == 0) ticks_hi++; }
+static int64_t start_time;
+static int64_t mono_ns(void) {
+  uint32_t lo, hi, left;
+  do {
+    hi = ticks_hi; lo = ticks_lo;
+    left = REG(0xE000E018);
+  } while (lo != ticks_lo || hi != ticks_hi);
+  uint32_t done = LIMEN_BOARD_HZ / 1000 - 1 - left;
+  return (int64_t)((uint64_t)hi << 32 | lo) * 1000000 + (int64_t)((uint64_t)done * 1000000 / (LIMEN_BOARD_HZ / 1000));
+}
+
+/* ---- the calls ---- */
+
+static uint32_t thread_pointer;
+static long now(int clock, int64_t *s, int64_t *ns) {
+  int64_t t = mono_ns();
+  *s = t / 1000000000 + (clock == CLOCK_REALTIME ? start_time : 0);
+  *ns = t % 1000000000;
+  return 0;
+}
+static long nap(int clock, int until, int64_t s, int64_t ns) {
+  if (ns < 0 || ns > 999999999 || s < 0) return -EINVAL;
+  int64_t t = s > INT64_MAX / 1000000000 - 1 ? INT64_MAX : s * 1000000000 + ns;
+  if (!until) t = t > INT64_MAX - mono_ns() ? INT64_MAX : t + mono_ns();
+  else if (clock == CLOCK_REALTIME) t -= start_time * 1000000000;
+  while (mono_ns() < t) __asm__ volatile("wfi");   /* the next tick, at the latest */
+  return 0;
+}
+/* The only file there is: the random bytes. */
+#define FD_RANDOM 3
+static long open_file(const char *path) { return strcmp(path, "/dev/urandom") == 0 ? FD_RANDOM : -ENOENT; }
+
+long w_svc_call(uint32_t *f, uint32_t nr, uint32_t r4) {
+  uint32_t a = f[0], b = f[1], c = f[2], d = f[3];
+  switch (nr) {
+  case SYS_write:
+    if (a != 1 && a != 2) return -EBADF;
+    board_write((int)a, (const char *)b, c);
+    return (long)c;
+  case SYS_writev: {
+    if (a != 1 && a != 2) return -EBADF;
+    const struct iovec *v = (const struct iovec *)b;
+    long n = 0;
+    for (uint32_t i = 0; i < c; i++) if (v[i].iov_len) { board_write((int)a, v[i].iov_base, v[i].iov_len); n += (long)v[i].iov_len; }
+    return n;
+  }
+  case SYS_read: return a == 0 ? board_read((char *)b, c) : a == FD_RANDOM ? board_random((unsigned char *)b, c) : -EBADF;
+  case SYS_readv: {   /* what fread does */
+    if (a != 0 && a != FD_RANDOM) return -EBADF;
+    const struct iovec *v = (const struct iovec *)b;
+    for (uint32_t i = 0; i < c; i++) if (v[i].iov_len) return a == 0 ? board_read(v[i].iov_base, v[i].iov_len) : board_random(v[i].iov_base, v[i].iov_len);
+    return 0;
+  }
+  case SYS_open: return open_file((const char *)a);
+  case SYS_openat: return open_file((const char *)b);
+  case SYS_close: return 0;
+  case SYS_ioctl: return a <= 2 ? 0 : -ENOTTY;   /* the console is a terminal, so stdout goes out a line at a time */
+  case SYS_getrandom: return board_random((unsigned char *)a, b);
+  case SYS_exit: case SYS_exit_group: board_exit((int)a);
+  case SYS_clock_gettime32: {
+    int64_t s, ns; now((int)a, &s, &ns);
+    ((int32_t *)b)[0] = (int32_t)s; ((int32_t *)b)[1] = (int32_t)ns;
+    return 0;
+  }
+  case SYS_clock_gettime64: return now((int)a, (int64_t *)b, (int64_t *)b + 1);
+  case SYS_gettimeofday_time32: {
+    int64_t s, ns; now(CLOCK_REALTIME, &s, &ns);
+    if (a) { ((int32_t *)a)[0] = (int32_t)s; ((int32_t *)a)[1] = (int32_t)(ns / 1000); }
+    return 0;
+  }
+  case SYS_nanosleep: return nap(CLOCK_MONOTONIC, 0, ((const int32_t *)a)[0], ((const int32_t *)a)[1]);
+  case SYS_clock_nanosleep_time32: return nap((int)a, (int)b, ((const int32_t *)c)[0], ((const int32_t *)c)[1]);
+  case SYS_clock_nanosleep_time64: return nap((int)a, (int)b, ((const int64_t *)c)[0], (int32_t)((const int64_t *)c)[1]);
+  case 0xf0005: thread_pointer = a; return 0;     /* __ARM_NR_set_tls */
+  case SYS_set_tid_address: case SYS_getpid: case SYS_gettid: return 1;
+  case SYS_rt_sigaction: case SYS_rt_sigprocmask: case SYS_futex: case SYS_membarrier: return 0;
+  case SYS_tkill: case SYS_kill: case SYS_tgkill: say("panic: aborted\n"); board_exit(134);
+  }
+  (void)d; (void)r4;
+  return -ENOSYS;
+}
+/* The call's number is in r7 and its first arguments in the frame the
+   processor pushed, where the result goes as well. */
+__attribute__((naked)) void SVC_Handler(void) {
+  __asm__ volatile(
+    "mrs r0, psp\n"
+    "mov r1, r7\n"
+    "mov r2, r4\n"
+    "push {r0, lr}\n"
+    "bl w_svc_call\n"
+    "pop {r1, lr}\n"
+    "str r0, [r1]\n"
+    "bx lr\n");
+}
+
+/* ---- faults ---- */
+
+#define CFSR 0xE000ED28
+#define STKOF (1u << 20)   /* a push below psplim */
+#define NOCP (1u << 19)
+/* musl reads its thread pointer from a register the larger Arm processors
+   have and these do not: do that instruction for it. It is rare: the
+   runtime's own variables are ordinary ones here (limen_rt.h). */
+static int thread_pointer_read(uint32_t *f, uint32_t *high) {
+  const uint16_t *pc = (const uint16_t *)f[6];
+  if (pc[0] != 0xEE1D || (pc[1] & 0x0FFF) != 0x0F70) return 0;
+  uint32_t r = pc[1] >> 12;
+  if (r < 4) f[r] = thread_pointer;
+  else if (r == 12) f[4] = thread_pointer;
+  else if (r == 14) f[5] = thread_pointer;
+  else if (r < 12) high[r - 4] = thread_pointer;
+  else return 0;
+  f[6] += 4;
+  return 1;
+}
+void w_fault(uint32_t *f, uint32_t *high, uint32_t ret) {
+  uint32_t why = REG(CFSR);
+  REG(CFSR) = why;
+  if ((why & NOCP) && thread_pointer_read(f, high)) return;
+  if (why & STKOF) {
+    say("panic: stack overflow\n");
+    board_exit(1);
+  }
+  say("panic: the processor stopped the program (fault status ");
+  say_hex(why);
+  if (why & 0x8200) { say(", address "); say_hex(REG(0xE000ED38)); }
+  if (ret & 4) { say(", at "); say_hex(f[6]); }
+  say(")\n");
+  board_exit(1);
+}
+__attribute__((naked)) void Fault_Handler(void) {
+  __asm__ volatile(
+    "tst lr, #4\n"
+    "ite eq\n"
+    "mrseq r0, msp\n"
+    "mrsne r0, psp\n"
+    "push {r4-r11}\n"
+    "mov r1, sp\n"
+    "mov r2, lr\n"
+    "push {r2, r3}\n"
+    "bl w_fault\n"
+    "pop {r2, r3}\n"
+    "mov lr, r2\n"
+    "pop {r4-r11}\n"
+    "bx lr\n");
+}
+void Unexpected_Handler(void) { say("panic: an interrupt nothing handles\n"); board_exit(1); }
+
+/* ---- memory ----
+   Blocks are multiples of 8 bytes, each with one word before it: its size,
+   whether it is used, and whether the one before it is. A free block also
+   has its size at its end, for the block after it, and its place in the list
+   of its size. A size has a list of its own up to 256 bytes, and from there
+   each power of two is split in four. The search takes the first block of the
+   first list all of whose blocks are large enough, so both malloc and free
+   take the same time whatever the heap holds. Freed neighbours become one. */
+
+typedef struct Block { uint32_t head; struct Block *next, *prev; } Block;
+#define USED 1u
+#define PREV_USED 2u
+#define SIZE(b) ((b)->head & ~7u)
+#define AFTER(b) ((Block *)((char *)(b) + SIZE(b)))
+#define LEAST 16u
+#define LISTS (32 + 24 * 4)
+static Block *lists[LISTS];
+static uint32_t full[LISTS / 32];
+
+/* the list a free block of n bytes is in */
+static uint32_t list_of(uint32_t n) {
+  if (n < 256) return n >> 3;
+  uint32_t top = 31 - (uint32_t)__builtin_clz(n);
+  return 32 + (top - 8) * 4 + (n >> (top - 2) & 3);
+}
+static void put(Block *b, uint32_t n) {
+  uint32_t k = list_of(n);
+  b->head = n | PREV_USED;   /* two free blocks are never neighbours */
+  *(uint32_t *)((char *)b + n - 4) = n;
+  AFTER(b)->head &= ~PREV_USED;
+  b->prev = NULL; b->next = lists[k];
+  if (b->next) b->next->prev = b;
+  lists[k] = b;
+  full[k / 32] |= 1u << k % 32;
+}
+static void take(Block *b) {
+  uint32_t k = list_of(SIZE(b));
+  if (b->next) b->next->prev = b->prev;
+  if (b->prev) b->prev->next = b->next;
+  else if (!(lists[k] = b->next)) full[k / 32] &= ~(1u << k % 32);
+}
+/* b, which is used and has all of n bytes, keeps the first `want` */
+static void trim(Block *b, uint32_t n, uint32_t want) {
+  if (n - want < LEAST) { b->head = n | USED | (b->head & PREV_USED); AFTER(b)->head |= PREV_USED; return; }
+  b->head = want | USED | (b->head & PREV_USED);
+  put(AFTER(b), n - want);
+}
+static void heap_init(void) {
+  /* a block's word is 4 bytes before a multiple of 8 */
+  uintptr_t from = ((uintptr_t)__heap_start + 11 & ~(uintptr_t)7) - 4, to = ((uintptr_t)__heap_end & ~(uintptr_t)7) - 4;
+  ((Block *)to)->head = USED;
+  put((Block *)from, (uint32_t)(to - from));
+}
+static uint32_t rounded(size_t n) { return n <= LEAST - 4 ? LEAST : ((uint32_t)n + 4 + 7) & ~7u; }
+#define TOO_LARGE(n) ((n) > 0x7FFFFFF0u)
+
+void *malloc(size_t n) {
+  if (TOO_LARGE(n)) { errno = ENOMEM; return NULL; }
+  uint32_t want = rounded(n), look = want;
+  /* from the next list on, every block is large enough */
+  if (look >= 256) look += (1u << (31 - __builtin_clz(look) - 2)) - 1;
+  uint32_t k = list_of(look);
+  for (uint32_t w = k / 32, bits = k < LISTS ? full[w] & ~0u << k % 32 : 0; w < LISTS / 32; bits = ++w < LISTS / 32 ? full[w] : 0)
+    if (bits) {
+      Block *b = lists[w * 32 + (uint32_t)__builtin_ctz(bits)];
+      take(b);
+      trim(b, SIZE(b), want);
+      return (char *)b + 4;
+    }
+  /* nearly out: a block of its own list may still do */
+  for (Block *b = lists[list_of(want)]; b; b = b->next)
+    if (SIZE(b) >= want) { take(b); trim(b, SIZE(b), want); return (char *)b + 4; }
+  errno = ENOMEM;
+  return NULL;
+}
+void free(void *p) {
+  if (!p) return;
+  Block *b = (Block *)((char *)p - 4), *a = AFTER(b);
+  uint32_t n = SIZE(b);
+  if (!(a->head & USED)) { take(a); n += SIZE(a); }
+  if (!(b->head & PREV_USED)) {
+    b = (Block *)((char *)b - ((uint32_t *)b)[-1]);
+    take(b);
+    n += SIZE(b);
+  }
+  put(b, n);
+}
+void *calloc(size_t n, size_t m) {
+  size_t all;
+  if (__builtin_mul_overflow(n, m, &all)) { errno = ENOMEM; return NULL; }
+  void *p = malloc(all);
+  return p ? memset(p, 0, all) : NULL;
+}
+size_t malloc_usable_size(void *p) { return p ? SIZE((Block *)((char *)p - 4)) - 4 : 0; }
+void *realloc(void *p, size_t n) {
+  if (!p) return malloc(n);
+  if (TOO_LARGE(n)) { errno = ENOMEM; return NULL; }
+  Block *b = (Block *)((char *)p - 4), *a = AFTER(b);
+  uint32_t have = SIZE(b), want = rounded(n);
+  if (want > have && !(a->head & USED) && have + SIZE(a) >= want) { have += SIZE(a); take(a); }
+  else if (want > have) {
+    void *q = malloc(n);
+    if (q) { memcpy(q, p, have - 4); free(p); }
+    return q;
+  }
+  else if (have - want < LEAST) return p;
+  else if (!(a->head & USED)) { have += SIZE(a); take(a); }
+  trim(b, have, want);
+  return p;
+}
+int posix_memalign(void **to, size_t align, size_t n) {
+  if (align > 8) return EINVAL;
+  return (*to = malloc(n)) ? 0 : ENOMEM;
+}
+void *aligned_alloc(size_t align, size_t n) { return align > 8 ? (errno = EINVAL, NULL) : malloc(n); }
+void *memalign(size_t align, size_t n) { return aligned_alloc(align, n); }
+
+/* ---- the start ---- */
+
+extern int main(int, char **);
+int __libc_start_main(int (*)(int, char **), int, char **, void (*)(void), void (*)(void), void (*)(void));
+
+/* The program as the kernel would describe it: where its code is, and where
+   the table is that says how to unwind each function (.ARM.exidx). */
+static Elf32_Phdr parts[2];
+#define WORDS 48
+static char *start_words[2 * WORDS + 16], *words[WORDS], *env[WORDS];
+static int nwords, nenv;
+/* What the program is started with: `limen build` gives it the words of
+   LIMEN_BOARD_WORDS, and the board may have more (start_text). A word is
+   what stands between spaces, and %20 in it is a character by its number.
+   The board's are the environment (NAME=value), the program's name and then
+   its arguments. */
+static char *start_text(void);
+static void split(char *p, int named) {
+  int first = named;
+  while (p && *p) {
+    char *w = p, *to = p;
+    for (; *p && *p != ' '; p++) {
+      char c = *p;
+      if (c == '%' && p[1] && p[2]) {
+        int hi = p[1] <= '9' ? p[1] - '0' : (p[1] | 32) - 'a' + 10, lo = p[2] <= '9' ? p[2] - '0' : (p[2] | 32) - 'a' + 10;
+        c = (char)(hi * 16 + lo);
+        p += 2;
+      }
+      *to++ = c;
+    }
+    if (*p) p++;
+    *to = 0;
+    if (first && strchr(w, '=')) { if (nenv < WORDS) env[nenv++] = w; }
+    else if (first) first = 0;
+    else if (nwords < WORDS) words[nwords++] = w;
+  }
+}
+
+__attribute__((noreturn, used)) static void start(void) {
+  heap_init();
+  parts[0] = (Elf32_Phdr){ .p_type = PT_LOAD, .p_vaddr = (uintptr_t)__flash_start, .p_memsz = (uint32_t)(__flash_end - __flash_start), .p_flags = PF_R | PF_X };
+  parts[1] = (Elf32_Phdr){ .p_type = PT_ARM_EXIDX, .p_vaddr = (uintptr_t)__exidx_start, .p_memsz = (uint32_t)(__exidx_end - __exidx_start), .p_flags = PF_R };
+  /* argv, a NULL, the environment, a NULL, and what else a kernel says */
+  static char built_in[] = LIMEN_BOARD_WORDS;
+  words[nwords++] = "limen";
+  split(built_in, 0);
+  split(start_text(), 1);
+  int n = 0;
+  for (int i = 0; i < nwords; i++) start_words[n++] = words[i];
+  start_words[n++] = NULL;
+  for (int i = 0; i < nenv; i++) start_words[n++] = env[i];
+  start_words[n++] = NULL;
+  static uint32_t canary[4];
+  board_random((unsigned char *)canary, sizeof canary);
+  uint32_t aux[][2] = { { AT_PHDR, (uintptr_t)parts }, { AT_PHENT, sizeof parts[0] }, { AT_PHNUM, 2 }, { AT_PAGESZ, 4096 }, { AT_RANDOM, (uintptr_t)canary }, { AT_NULL, 0 } };
+  memcpy(&start_words[n], aux, sizeof aux);
+  __libc_start_main(main, nwords, start_words, NULL, NULL, NULL);
+  board_exit(0);
+}
+
+__attribute__((noreturn, used)) static void reset(void) {
+  memcpy(__data_start, __data_load, (size_t)(__data_end - __data_start));
+  memset(__bss_start, 0, (size_t)(__bss_end - __bss_start));
+  REG(0xE000ED08) = (uintptr_t)__flash_start;        /* VTOR */
+  REG(0xE000ED24) |= 7u << 16;                       /* memory, bus and usage faults have handlers of their own */
+  REG(0xE000ED14) |= 1u << 4;                        /* dividing by zero is a fault, not 0 */
+  REG(0xE000ED1C) = 0xFFu << 24;                     /* svc: the lowest priority */
+  board_init();
+  REG(0xE000E014) = LIMEN_BOARD_HZ / 1000 - 1;       /* SysTick: reload, value, on with its interrupt and the processor's clock */
+  REG(0xE000E018) = 0;
+  REG(0xE000E010) = 7;
+  start_time = board_time();
+  __asm__ volatile(
+    "msr psp, %0\n"
+    "msr psplim, %1\n"
+    "movs r0, #2\n"
+    "msr control, r0\n"     /* thread code uses psp from here on */
+    "isb\n"
+    "b %2\n"
+    : : "r"(__stack_top), "r"(__stack_limit), "i"(start) : "r0");
+  __builtin_unreachable();
+}
+/* No stack frame: msplim comes first, and the FPU before anything that may
+   use it. */
+__attribute__((naked, noreturn)) void Reset_Handler(void) {
+  __asm__ volatile(
+    "cpsid i\n"
+    "ldr r0, =__handler_limit\n"
+    "msr msplim, r0\n"
+    "ldr r0, =__handler_top\n"
+    "mov sp, r0\n"
+    "ldr r0, =0xE000ED88\n"       /* CPACR: the FPU, for everyone */
+    "ldr r1, [r0]\n"
+    "orr r1, r1, #0xF00000\n"
+    "str r1, [r0]\n"
+    "dsb\n"
+    "isb\n"
+    "cpsie i\n"
+    "b %0\n"
+    : : "i"(reset));
+}
+
+#define VECTORS (16 + LIMEN_BOARD_IRQS)
+__attribute__((section(".vectors"), used)) void (*const vectors[VECTORS])(void) = {
+  (void (*)(void))__handler_top, Reset_Handler,
+  Fault_Handler, Fault_Handler, Fault_Handler, Fault_Handler, Fault_Handler, Fault_Handler,
+  0, 0, 0, SVC_Handler, Unexpected_Handler, 0, Unexpected_Handler, SysTick_Handler,
+  [16 ... VECTORS - 1] = Unexpected_Handler,
+};
+
+/* ================ the boards ================ */
+
+#if defined(LIMEN_BOARD_QEMU)
+/* ---- QEMU's mps2-an505 ----
+   The console, the arguments and the exit status go through semihosting:
+   `bkpt 0xab` asks the program that runs this one. */
+static int semi(int op, const void *block) {
+  register int r0 __asm__("r0") = op;
+  register const void *r1 __asm__("r1") = block;
+  __asm__ volatile("bkpt 0xab" : "+r"(r0) : "r"(r1) : "memory");
+  return r0;
+}
+static int semi_open(const char *name, uint32_t mode) {
+  uint32_t b[3] = { (uintptr_t)name, mode, strlen(name) };
+  return semi(0x01, b);
+}
+static int console[3], randoms;
+static void board_init(void) {
+  /* QEMU's own console, ":tt", has stdout and stderr in one, so its files first */
+  static const struct { const char *name; uint32_t mode, tt; } files[3] = { { "/dev/stdin", 0, 0 }, { "/dev/stdout", 8, 4 }, { "/dev/stderr", 8, 8 } };
+  for (int i = 0; i < 3; i++) {
+    console[i] = semi_open(files[i].name, files[i].mode);
+    if (console[i] < 0) console[i] = semi_open(":tt", files[i].tt);
+  }
+  randoms = semi_open("/dev/urandom", 1);
+}
+static void board_write(int fd, const char *p, size_t n) {
+  uint32_t b[3] = { (uint32_t)console[fd], (uintptr_t)p, n };
+  semi(0x05, b);
+}
+static long board_read(char *p, size_t n) {
+  uint32_t b[3] = { (uint32_t)console[0], (uintptr_t)p, n };
+  return (long)n - semi(0x06, b);
+}
+static long board_random(unsigned char *p, size_t n) {
+  uint32_t b[3] = { (uint32_t)randoms, (uintptr_t)p, n };
+  return randoms < 0 || semi(0x06, b) != 0 ? -EIO : (long)n;
+}
+static int64_t board_time(void) { return (uint32_t)semi(0x11, NULL); }
+static char *start_text(void) {
+  static char text[2048];
+  uint32_t b[2] = { (uintptr_t)text, sizeof text };
+  return semi(0x15, b) == 0 ? text : NULL;
+}
+__attribute__((noreturn)) static void board_exit(int code) {
+  uint32_t b[2] = { 0x20026, (uint32_t)code };   /* the program ended */
+  for (;;) semi(0x20, b);
+}
+
+#elif defined(LIMEN_BOARD_RP2350)
+/* ---- the RP2350, on a Raspberry Pi Pico 2 ----
+   The console is UART0 at 115200 baud: GPIO 0 (pin 1) sends and GPIO 1
+   (pin 2) receives. The addresses and bits are those of the chip's SVD. */
+#define SET(at, bits) (REG((at) + 0x2000) = (bits))     /* each register again, to set bits in it... */
+#define CLEAR(at, bits) (REG((at) + 0x3000) = (bits))   /* ...and to clear them */
+#define RESETS 0x40020000
+#define CLOCKS 0x40010000
+#define XOSC 0x40048000
+#define PLL 0x40050000
+#define UART 0x40070000
+#define TRNG 0x400F0000
+
+/* What the chip's own start-up code looks for in the first 4 KB of flash to
+   know that this is a program, for this chip's Arm cores: an "image
+   definition" of the smallest kind (RP2350 datasheet, 5.9.5.1). */
+__attribute__((section(".image_def"), used)) const uint32_t image_def[5] = {
+  0xFFFFDED3, 0x10210142, 0x000001FF, 0x00000000, 0xAB123579,
+};
+
+static void out_of_reset(uint32_t bits) {
+  CLEAR(RESETS, bits);
+  while (~REG(RESETS + 0x8) & bits) {}
+}
+static void board_init(void) {
+  /* the crystal, 12 MHz, instead of the oscillator the chip starts on */
+  REG(XOSC + 0x0C) = 47 * 64;                       /* how long it gets to settle: about 64 ms */
+  REG(XOSC) = 0xAA0;
+  SET(XOSC, 0xFABu << 12);
+  while (!(REG(XOSC + 0x4) & 1u << 31)) {}
+  REG(CLOCKS + 0x30) = 2;                           /* clk_ref: the crystal */
+  while (!(REG(CLOCKS + 0x38) & 1u << 2)) {}
+  CLEAR(CLOCKS + 0x3C, 1);                          /* clk_sys: clk_ref, while the PLL changes */
+  while (!(REG(CLOCKS + 0x44) & 1)) {}
+  /* 12 MHz x 125 / 5 / 2 = 150 MHz */
+  SET(RESETS, 1u << 14);
+  out_of_reset(1u << 14);
+  REG(PLL) = 1;
+  REG(PLL + 0x8) = 125;
+  CLEAR(PLL + 0x4, 1u << 0 | 1u << 5);
+  while (!(REG(PLL) & 1u << 31)) {}
+  REG(PLL + 0xC) = 5u << 16 | 2u << 12;
+  CLEAR(PLL + 0x4, 1u << 3);
+  REG(CLOCKS + 0x3C) = 0;                           /* clk_sys: the PLL */
+  SET(CLOCKS + 0x3C, 1);
+  while (!(REG(CLOCKS + 0x44) & 2)) {}
+  REG(CLOCKS + 0x48) = 1u << 11;                    /* clk_peri: clk_sys */
+  /* IO_BANK0, PADS_BANK0, UART0, TRNG */
+  out_of_reset(1u << 6 | 1u << 9 | 1u << 26 | 1u << 25);
+  REG(UART + 0x24) = LIMEN_BOARD_HZ / (16 * 115200);
+  REG(UART + 0x28) = (LIMEN_BOARD_HZ % (16 * 115200) * 64 + 8 * 115200) / (16 * 115200);
+  REG(UART + 0x2C) = 3u << 5 | 1u << 4;             /* 8 bits, with the FIFOs */
+  REG(UART + 0x30) = 1u << 9 | 1u << 8 | 1u;
+  for (int pin = 0; pin < 2; pin++) {
+    REG(0x40028004 + 8 * pin) = 2;                  /* the pin's function: UART0 */
+    REG(0x40038004 + 4 * pin) = 1u << 6 | 1u << 4 | (pin ? 1u << 3 : 0) | 1u << 1;   /* connected, input on, and a pull-up for what is received */
+  }
+}
+static void uart_put(char c) {
+  while (REG(UART + 0x18) & 1u << 5) {}
+  REG(UART) = (uint8_t)c;
+}
+static void board_write(int fd, const char *p, size_t n) {
+  (void)fd;
+  for (size_t i = 0; i < n; i++) { if (p[i] == '\n') uart_put('\r'); uart_put(p[i]); }
+}
+static long board_read(char *p, size_t n) {
+  size_t k = 0;
+  while (k < n) {
+    if (REG(UART + 0x18) & 1u << 4) { if (k) break; continue; }
+    char c = (char)REG(UART);
+    if (c == '\r') c = '\n';   /* what a terminal's Enter key sends */
+    p[k++] = c;
+    if (c == '\n') break;
+  }
+  return (long)k;
+}
+/* the chip's random number generator: 192 bits at a time */
+static long board_random(unsigned char *p, size_t n) {
+  size_t k = 0;
+  while (k < n) {
+    REG(TRNG + 0x140) = 1;             /* reset it, or an error would stop it for good */
+    (void)REG(TRNG + 0x140);
+    do REG(TRNG + 0x130) = 1000; while (REG(TRNG + 0x130) != 1000);   /* cycles between samples: written until it is out of reset */
+    REG(TRNG + 0x12C) = 1;
+    while (!(REG(TRNG + 0x104) & 15)) {}
+    if (!(REG(TRNG + 0x110) & 1)) continue;   /* its own tests refused the sample */
+    for (int i = 0; i < 6 && k < n; i++) {
+      uint32_t v = REG(TRNG + 0x114 + 4 * i);
+      for (int j = 0; j < 4 && k < n; j++, v >>= 8) p[k++] = (unsigned char)v;
+    }
+  }
+  REG(TRNG + 0x12C) = 0;
+  return (long)n;
+}
+static int64_t board_time(void) { return 0; }
+static char *start_text(void) { return NULL; }
+/* Nothing is left to run: wait for the reset button, after the last byte. */
+__attribute__((noreturn)) static void board_exit(int code) {
+  (void)code;
+  while (REG(UART + 0x18) & 1u << 3) {}
+  IRQ_OFF();
+  for (;;) __asm__ volatile("wfi");
+}
+#else
+#error "limen_board.c: which board?"
+#endif

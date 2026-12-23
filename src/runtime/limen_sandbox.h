@@ -48,6 +48,9 @@
    system has no sandbox, -1 with a message in err when it failed. Must be
    called while the process has a single thread. */
 /* first in every program (the runtime follows it), so before any header */
+#if (defined(LIMEN_WASM) || defined(LIMEN_BOARD)) && !defined(LIMEN_ONE)   /* before limen_rt.h, which says what it means */
+#define LIMEN_ONE
+#endif
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -180,7 +183,7 @@ static int w_sb_within(const char *a, const char *dir) {
   return strncmp(a, dir, n) == 0 && (a[n] == 0 || a[n] == '/' || (n == 1 && dir[0] == '/'));
 }
 
-#ifndef LIMEN_WASM /* the WebAssembly build has no users, set-user-ID or other programs, and the empty sandbox below */
+#ifndef LIMEN_ONE /* WebAssembly and a microcontroller have no users, set-user-ID or other programs, and the empty sandbox below */
 /* System directories that start programs even inside a writable Fs
    directory (`fs=/`, say), since nothing this process does can change
    them: the OS's own, for a process that is not root and cannot write what
@@ -324,7 +327,7 @@ static char *w_sb_sealed(const char *dir, char *const rw[2]) {
   }
   return real;
 }
-#endif /* !LIMEN_WASM */
+#endif /* !LIMEN_ONE */
 
 #if defined(__APPLE__)
 
@@ -677,7 +680,7 @@ static int w_sandbox_enter(const WSandboxSpec *s, char *err, size_t en) {
   return 0;
 }
 
-#elif defined(__linux__)
+#elif defined(__linux__) && !defined(LIMEN_ONE)
 
 /* Landlock restricts files (and, from ABI 6, abstract Unix sockets and
    signals); a seccomp filter refuses sockets without Net/Listen, execve

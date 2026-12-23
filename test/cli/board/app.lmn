@@ -1,0 +1,47 @@
+// What a microcontroller's program can do: tasks, `catch`, the clock.
+fn square(clock: Clock, n: Int) -> Int {
+    clock.sleep(n * 10ms)
+    n * n
+}
+
+@os("bare")
+fn place() -> Str {
+    "on a board"
+}
+
+@os("linux", "macos", "wasi")
+fn place() -> Str {
+    "elsewhere"
+}
+
+fn deep(n: Int) -> Int {
+    if n == 0 { 0 } else { 1 + deep(n - 1) }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print(place())
+    let done = channel(4)
+    let before = root.clock.now_ms()
+    group g {
+        for n in [3, 1, 2] {
+            g.go(|| done.send(square(root.clock, n)))
+        }
+        for _ in 0..<3 {
+            out.print("{done.recv()}")
+        }
+    }
+    out.print("{root.clock.now_ms() - before >= 30ms}")
+    let xs = [1, 2, 3]
+    out.print("{catch(|| xs[root.args().len() + 3])}")
+    root.stderr.print("to stderr")
+    match root.args() {
+        ["deep"] => out.print("{deep(1000000)}"),
+        ["out"] => out.print("{xs[3]}"),
+        ["last", x] => out.print(x),
+        _ => {},
+    }
+    if platform.os != Bare {
+        out.print("{root.net.connect("localhost:1").is_ok()}")
+    }
+}

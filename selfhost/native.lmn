@@ -23,6 +23,7 @@
 // includes (LIBRARY_PATH, CPATH, C_INCLUDE_PATH, SDKROOT,
 // MACOSX_DEPLOYMENT_TARGET), and LIMEN_BIN, which names `limen` itself. The C compiler sees only the variables the
 // Env grants, where the OCaml compiler passes its whole environment.
+use board
 use clocks
 use disk
 use elf
@@ -3102,6 +3103,15 @@ fn c_calls(c_text: Str) -> List[Str] {
     c_text.split("\n").filter(|l| l.starts_with(start) && l.ends_with(");")).map(|l| l.slice(start.len(), l.len() - 2))
 }
 
+// The program's part of `c_text`, which follows the runtime.
+fn after_runtime(c_text: Str) -> Str {
+    let last = "#endif /* LIMEN_ONE */\n"
+    match c_text.last_index_of(last) {
+        Some(i) => c_text.slice(i + last.len(), c_text.len()),
+        None => c_text,
+    }
+}
+
 // SQLite for a WebAssembly build: the flags that find its header and the
 // ones that link it.
 fn wasm_sqlite(self: Builder) -> Result[(List[Str], List[Str]), Str] {
@@ -3132,18 +3142,13 @@ pub fn build_wasm(self: Builder, c_text: Str, exe: Str, lib: Bool) -> Result[(),
         return Err("limen: a WebAssembly build has no C libraries but SQLite, and this program calls them: {some}\n")
     }
     let (sql_flags, sql_libs) = if sql.is_empty() { ([], []) } else { self.wasm_sqlite()? }
-    // what follows the runtime is the program's
-    let last = "#endif /* LIMEN_WASM */\n"
-    let program = match c_text.last_index_of(last) {
-        Some(i) => c_text.slice(i + last.len(), c_text.len()),
-        None => c_text,
-    }
+    let program = after_runtime(c_text)
     let waits = waiting(lib).any(|f| program.contains(f))
     let own = match n.target {
         Some(t) => !t.chosen,
         None => false,
     }
-    let flags = (if self.dev { ["-O1"] } else { ["-O2"] }) + ["-DLIMEN_WASM"] + (if waits { [] } else { ["-DLIMEN_WASM_NO_TASKS"] }) + (if program.contains("w_try_") || program.contains("w_guarded(") { [] } else { ["-DLIMEN_WASM_NO_CATCH"] }) + (if lib { ["-DLIMEN_WASM_LIB", "-mexec-model=reactor"] } else { [] }) + ["-fwrapv", "-ffp-contract=off", "-fblocks", "-w", "-mexception-handling", "-mllvm", "-wasm-enable-sjlj", "-mllvm", "-wasm-use-legacy-eh=" + (if lib || waits { "true" } else { "false" }), "-D_WASI_EMULATED_SIGNAL", "-D_WASI_EMULATED_PROCESS_CLOCKS", "-D_WASI_EMULATED_GETPID"] + sql_flags
+    let flags = (if self.dev { ["-O1"] } else { ["-O2"] }) + ["-DLIMEN_WASM"] + (if waits { [] } else { ["-DLIMEN_NO_TASKS"] }) + (if program.contains("w_try_") || program.contains("w_guarded(") { [] } else { ["-DLIMEN_WASM_NO_CATCH"] }) + (if lib { ["-DLIMEN_WASM_LIB", "-mexec-model=reactor"] } else { [] }) + ["-fwrapv", "-ffp-contract=off", "-fblocks", "-w", "-mexception-handling", "-mllvm", "-wasm-enable-sjlj", "-mllvm", "-wasm-use-legacy-eh=" + (if lib || waits { "true" } else { "false" }), "-D_WASI_EMULATED_SIGNAL", "-D_WASI_EMULATED_PROCESS_CLOCKS", "-D_WASI_EMULATED_GETPID"] + sql_flags
     // the stack below the data, so that one too deep stops the program
     // instead of overwriting it: Zig does this itself
     let link = (if own { ["-Wl,--stack-first"] } else { [] }) + ["-Wl,-z,stack-size=8388608", "-Wl,--max-memory=4294901760", if self.dev { "-Wl,-S" } else { "-Wl,-s" }] + (if own { ["-lsetjmp"] } else { [] }) + ["-lwasi-emulated-signal", "-lwasi-emulated-process-clocks", "-lwasi-emulated-getpid", "-lm"]
@@ -3196,6 +3201,57 @@ pub fn build_wasm(self: Builder, c_text: Str, exe: Str, lib: Bool) -> Result[(),
         _ => {},
     }
     Ok(())
+}
+
+// ---------- microcontrollers ----------
+//
+// The program and the runtime as one C file, and limen_board.c, which
+// starts it (`start`). The debug information stays in the .elf file: it
+// takes no flash, and a debugger or a crash's address is read with it.
+
+// Compile `c_text` for `b` to `exe`, a .elf file, and next to it the .uf2
+// file where the board takes one. Ok holds what to say of it. `grants`: what
+// limen.toml grants, since nothing starts the program with arguments.
+pub fn build_board(self: Builder, c_text: Str, start: Str, libs: List[Str], b: board.Board, grants: List[Str], exe: Str) -> Result[Str, Str] {
+    let (n, fs) = (self.setting, self.fs)
+    let wrong = |to: Str, e: IoError| "limen: cannot write {to}: {e.message()}\n"
+    let t = n.target ?? { return Err("limen: no target\n") }
+    if t.root == "" {
+        let calls = c_calls(c_text).filter(|c| c.starts_with("sqlite3_"))
+        if !calls.is_empty() {
+            return Err("limen: {b.name} has no SQLite, and this program calls it\n")
+        }
+    }
+    let waits = waiting(false).any(|f| after_runtime(c_text).contains(f))
+    // the linker drops what nothing calls; its script says where the rest goes
+    let flags = [if self.dev { "-O1" } else { "-Os" }, "-g", "-fwrapv", "-ffp-contract=off", "-fexceptions", "-w"] + (if t.chosen { ["-mthread-model", "single"] } else { [] }) + b.flags(grants) + (if waits { [] } else { ["-DLIMEN_NO_TASKS"] })
+    let (c_file, start_file, script) = (exe + ".c", exe + ".start.c", exe + ".ld")
+    for (path, text) in [(c_file, c_text), (start_file, start), (script, b.linker_script())] {
+        fs.write(n.in_fs(path), text).map_error(|e| wrong(path, e))?
+    }
+    // (std's sql links SQLite also where the program never calls it)
+    let linked = libs.filter(|l| l != "c" && l != "m" && (l != "sqlite3" || t.root != "")).map(|l| "-l" + l)
+    n.run_cc(self.exec, n.compiler() + flags + ["-static", "-o", exe, c_file, start_file, "-Wl,--gc-sections", "-Wl,-z,norelro", "-Wl,-T," + script] + linked + n.link_end(self.dev))?
+    for path in [c_file, start_file, script] {
+        let _ = fs.remove(n.in_fs(path))
+    }
+    let size = fs.info(n.in_fs(exe)).map(|i| i.size).map_error(|e| wrong(exe, e))?
+    let elf = fs.read_at(n.in_fs(exe), 0, size).map_error(|e| wrong(exe, e))?
+    let (flash, ram) = b.sizes(elf) ?? { return Err("limen: {exe} is not a program for {b.name}\n") }
+    let mut said = "{exe}: {kb(flash)} of flash, {kb(ram)} of RAM for its variables, {kb(b.ram_size - ram - b.stack - b.handler_stack)} left for the heap\n"
+    match b.uf2(elf) {
+        Some(u) => {
+            let to = exe.slice(0, exe.len() - 4) + ".uf2"
+            fs.write(n.in_fs(to), u.to_str()).map_error(|e| wrong(to, e))?
+            said = said + "{to}: hold BOOTSEL while you plug the board in, and copy this file to the drive that appears\n"
+        },
+        None => {},
+    }
+    Ok(said)
+}
+
+fn kb(n: Int) -> Str {
+    "{(n + 1023) / 1024} KB"
 }
 
 // Remove the C file a successful build leaves next to the binary.

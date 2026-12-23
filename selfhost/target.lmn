@@ -17,9 +17,12 @@
 // build_wasm). LIMEN_TARGET_CC can name a clang with a WASI sysroot, such
 // as wasi-sdk's: "/opt/wasi-sdk/bin/clang --target=wasm32-wasip1".
 //
+// `qemu-m33` and `rp2350` are microcontrollers, with no system (board.lmn).
+//
 // Libraries besides the C library come from $LIMEN_TARGET_LIBS/NAME/include
 // and lib, NAME the target's. OpenSSL, when it is not there, is one built
 // for the target that the compiler downloads (`openssl`).
+use board
 use fetched
 use hash
 
@@ -39,7 +42,7 @@ pub struct Target {
 }
 
 pub fn names() -> List[Str] {
-    ["linux-arm64", "linux-x86_64", "linux-arm64-gnu", "linux-x86_64-gnu", "macos-arm64", "wasi-wasm32"]
+    ["linux-arm64", "linux-x86_64", "linux-arm64-gnu", "linux-x86_64-gnu", "macos-arm64", "wasi-wasm32"] + board.all().map(|b| b.name)
 }
 
 // The variables a target reads; a build's stamp includes them.
@@ -66,7 +69,8 @@ pub fn named(name: Str, exec: Exec, env: Env) -> Result[Target, Str] {
         return Err("unknown target {name}: the targets are {names().join(", ")}")
     }
     let parts = known.split("-")
-    let (os, arch) = (parts[0], parts[1])
+    let chip = board.named(known)
+    let (os, arch) = if chip.is_some() { ("bare", "arm32") } else { (parts[0], parts[1]) }
     let libs = env.get("LIMEN_TARGET_LIBS") ?? ""
     let root = if libs == "" { "" } else { libs + "/" + known }
     let t = Target { name: known, os, arch, cc: [], libs: [], root, chosen: true }
@@ -75,6 +79,12 @@ pub fn named(name: Str, exec: Exec, env: Env) -> Result[Target, Str] {
             return Ok({ t with cc: c.split(" ").filter(|w| w != ""), chosen: false })
         },
         _ => {},
+    }
+    match chip {
+        Some(b) => {
+            return Ok({ t with cc: ["zig", "cc", "-target", b.triple, "-mcpu=" + b.cpu, "-fno-sanitize=undefined"], libs: ["-lunwind"] })
+        },
+        None => {},
     }
     if os == "wasi" {
         return Ok({ t with cc: ["zig", "cc", "-target", "wasm32-wasi", "-fno-sanitize=undefined"] })
@@ -141,6 +151,11 @@ pub fn sqlite(self: Target) -> fetched.Library {
 // libraries, and output that is not a program of this machine's kind.
 pub fn is_wasm(self: Target) -> Bool {
     self.os == "wasi"
+}
+
+// The microcontroller the target is, if it is one.
+pub fn board(self: Target) -> Option[board.Board] {
+    if self.os == "bare" { board.named(self.name) } else { None }
 }
 
 // Whether its programs are linked statically, with Zig's musl.
