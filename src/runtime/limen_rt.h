@@ -119,9 +119,14 @@ static inline void w_cl_run(WCl *c) { w_cl_top = c->up; if (*c->o) { *c->o = 0; 
 #define W_CL(x, drop) WCl x##_cl __attribute__((cleanup(w_cl_run))) = { (void *)&x, (uint8_t *)&x##_o, drop, w_cl_top }; w_cl_top = &x##_cl
 #else
 typedef struct { void *v; uint8_t *o; void (*d)(void *); } WCl;
-/* always inlined, so that the compiler sees which locals gave up what they
-   own and leaves those out: gcc -Os keeps the call otherwise */
-__attribute__((always_inline)) static inline void w_cl_run(WCl *c) { if (*c->o) { *c->o = 0; c->d(c->v); } }
+/* for size always inlined, so that the compiler sees which locals gave up
+   what they own and leaves those out: gcc -Os keeps the call otherwise. Not
+   elsewhere: gcc -O3 inlines it by itself, and with sanitizers a function of
+   thousands of locals (unicode's tables) took over twice as long to compile */
+#if defined(__OPTIMIZE_SIZE__) || defined(LIMEN_BOARD)
+__attribute__((always_inline))
+#endif
+static inline void w_cl_run(WCl *c) { if (*c->o) { *c->o = 0; c->d(c->v); } }
 #define W_CL(x, drop) WCl x##_cl __attribute__((cleanup(w_cl_run))) = { (void *)&x, (uint8_t *)&x##_o, drop }
 #endif
 #ifdef LIMEN_WASM
