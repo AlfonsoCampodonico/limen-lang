@@ -273,6 +273,71 @@ static void sketch_marks(const UiSketch *k) {
 }
 @end
 
+// An editor. What is undone it keeps itself: UIKit makes one step of all that
+// was typed and of what the program changed in between, and nothing it lets a
+// program do ends that step. It keeps its steps in a manager of its own, and
+// leaves alone the one that undoManager gives.
+@interface LimenStep : NSObject
+@property NSUInteger at;
+@property NSString *old, *new;
+@end
+@implementation LimenStep
+@end
+@interface LimenEditor : UITextView
+@property NSUndoManager *steps;
+@property NSString *was;      // the text at the last step
+@property LimenStep *typed;   // a step that what is typed next may join
+@end
+@implementation LimenEditor
+- (NSUndoManager *)undoManager { return self.steps; }
+- (void)start:(NSString *)s {
+  if (!self.steps) {
+    self.steps = [[NSUndoManager alloc] init];
+    self.steps.groupsByEvent = NO;
+  }
+  [self.steps removeAllActions];
+  self.was = [s copy];
+  self.typed = nil;
+}
+- (void)put:(NSString *)s in:(NSRange)at {
+  [self.textStorage replaceCharactersInRange:at withAttributedString:[[NSAttributedString alloc] initWithString:s attributes:self.typingAttributes]];
+}
+- (void)keep:(LimenStep *)k {
+  [self.steps beginUndoGrouping];
+  [self.steps registerUndoWithTarget:self handler:^(LimenEditor *t) { [t back:k]; }];
+  [self.steps endUndoGrouping];
+}
+- (void)back:(LimenStep *)k {
+  [self put:k.old in:NSMakeRange(k.at, k.new.length)];
+  self.selectedRange = NSMakeRange(k.at + k.old.length, 0);
+  LimenStep *again = [[LimenStep alloc] init];
+  again.at = k.at;
+  again.old = k.new;
+  again.new = k.old;
+  [self keep:again];
+  self.was = [self.text copy];
+  self.typed = nil;
+  [self.delegate textViewDidChange:self];
+}
+// The text changed: that is a step, or more of one while a line is typed.
+- (void)step:(BOOL)typed {
+  NSRange with, gone = ui_differs(self.was, self.text, &with);
+  if (!gone.length && !with.length) return;
+  NSString *new = [self.text substringWithRange:with];
+  LimenStep *k = self.typed;
+  BOOL line = [new rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location != NSNotFound;
+  if (typed && k && !gone.length && !line && gone.location == k.at + k.new.length) k.new = [k.new stringByAppendingString:new];
+  else {
+    k = [[LimenStep alloc] init];
+    k.at = gone.location;
+    k.old = [self.was substringWithRange:gone];
+    k.new = new;
+    [self keep:k];
+    self.typed = typed ? k : nil;
+  }
+  self.was = [self.text copy];
+}
+@end
 @implementation LimenUi
 - (void)did:(int64_t)value text:(const char *)text {
   if (ui_applying) return;
@@ -301,7 +366,11 @@ static void sketch_marks(const UiSketch *k) {
 - (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)i { [self did:i.row text:""]; }
 // An editor's text or what is selected in it changed: said once for the two,
 // a moment later, and of what an input method is at once that is done.
-- (void)textViewDidChange:(UITextView *)t { [self wrote]; }
+- (void)textViewDidChange:(UITextView *)t {
+  if (self.kind != 'e') return;
+  if (!t.markedTextRange) [(LimenEditor *)t step:YES];
+  [self wrote];
+}
 - (void)textViewDidChangeSelection:(UITextView *)t { [self wrote]; }
 - (void)wrote {
   if (ui_applying || self.kind != 'e') return;
@@ -340,39 +409,23 @@ static void ui_choices(LimenUi *u) {
   c.title = u.value >= 0 && u.value < (NSInteger)u.rows.count ? u.rows[(NSUInteger)u.value] : @"";
   b.configuration = c;
 }
-// UIKit leaves the step to undo open, for more that is typed to join it.
-static void ui_step(NSUndoManager *m) {
-  if (!m.undoing && !m.redoing) while (m.groupingLevel > 0) [m endUndoGrouping];
-}
-// Put `new` in the place of what is at `gone`, as a step of its own to undo.
-static void ui_swap(UITextView *t, NSRange gone, NSString *new) {
-  ui_step(t.undoManager);
-  NSString *old = [t.textStorage.string substringWithRange:gone];
-  NSRange at = t.selectedRange, now = NSMakeRange(gone.location, new.length);
-  [t.textStorage replaceCharactersInRange:gone withAttributedString:[[NSAttributedString alloc] initWithString:new attributes:t.typingAttributes]];
-  [t.undoManager registerUndoWithTarget:t handler:^(UITextView *v) {
-    ui_swap(v, now, old);
-    v.selectedRange = at;
-    [v.delegate textViewDidChange:v];
-  }];
-  ui_step(t.undoManager);
-}
 // The text of an editor, of which only what differs changes, so that the rest
 // stays where it is and the change can be undone, and what is selected: f as
 // for K.
 static void ui_write(LimenUi *u, NSArray<NSString *> *f, BOOL late) {
   if (late && !u.fresh) return;
-  UITextView *t = (UITextView *)u.inner;
+  LimenEditor *t = (LimenEditor *)u.inner;
   NSString *new = f[7];
   BOOL changed = u.fresh || ![t.text isEqual:new];
   if (u.fresh) {
     u.fresh = u.telling = NO;
     t.text = new;
-    [t.undoManager removeAllActions];
+    [t start:new];
     t.contentOffset = CGPointZero;
   } else if (changed) {
     NSRange with, gone = ui_differs(t.text, new, &with);
-    ui_swap(t, gone, [new substringWithRange:with]);
+    [t put:[new substringWithRange:with] in:gone];
+    [t step:NO];
   }
   NSUInteger a = ui_units(new, f[4].integerValue), b = ui_units(new, f[5].integerValue);
   NSRange at = NSMakeRange(MIN(a, b), MAX(a, b) - MIN(a, b));
@@ -432,7 +485,8 @@ static void ui_new(int ident, char kind) {
       break;
     }
     case 'e': {
-      UITextView *t = [[UITextView alloc] init];
+      LimenEditor *t = [[LimenEditor alloc] init];
+      [t start:@""];
       t.font = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleBody] scaledFontForFont:[UIFont monospacedSystemFontOfSize:15 weight:UIFontWeightRegular]];
       t.adjustsFontForContentSizeCategory = YES;
       t.backgroundColor = UIColor.secondarySystemBackgroundColor;
