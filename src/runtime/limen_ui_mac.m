@@ -501,6 +501,7 @@ typedef struct {
   int count;
 }
 @property NSMutableArray<CALayer *> *plain;   // those of the boxes
+@property NSMutableArray<CALayer *> *made;    // those of the pieces, until they are in the layer
 @property CGFloat scale;
 - (void)show:(UiSketch *)k;
 - (void)forget;
@@ -558,6 +559,7 @@ static char *sketch_key(const UiMark *m, double x, double y, size_t *len) {
 - (instancetype)init {
   if (!(self = [super initWithFrame:NSZeroRect])) return nil;
   self.plain = [NSMutableArray array];
+  self.made = [NSMutableArray array];
   CALayer *l = [CALayer layer];
   l.geometryFlipped = YES;
   l.masksToBounds = YES;
@@ -571,7 +573,7 @@ static char *sketch_key(const UiMark *m, double x, double y, size_t *len) {
 - (NSView *)hitTest:(NSPoint)p { return nil; }
 - (BOOL)isAccessibilityElement { return NO; }
 - (void)forget {
-  for (int i = 0; i < count; i++) { [pieces[i].layer removeFromSuperlayer]; free(pieces[i].key); }
+  for (int i = 0; i < count; i++) free(pieces[i].key);
   count = 0;
 }
 - (CGImageRef)draw:(UiMark *)m from:(NSPoint)at wide:(size_t)w tall:(size_t)h CF_RETURNS_RETAINED {
@@ -603,7 +605,7 @@ static char *sketch_key(const UiMark *m, double x, double y, size_t *len) {
     l.contentsScale = self.scale;
     l.contents = (__bridge id)image;
     CGImageRelease(image);
-    [self.layer addSublayer:l];   // which keeps it
+    [self.made addObject:l];   // which keeps it
     pieces = realloc(pieces, sizeof *pieces * (size_t)(count + 1));
     if (!pieces) abort();
     p = &pieces[count++];
@@ -623,7 +625,7 @@ static char *sketch_key(const UiMark *m, double x, double y, size_t *len) {
   [CATransaction setDisableActions:YES];
   for (int i = 0; i < count; i++) pieces[i].used = NO;
   NSUInteger boxes = 0;
-  CGFloat z = 0;
+  NSMutableArray<CALayer *> *order = [NSMutableArray array];   // from the bottom
   NSRect clips[32], clip = self.bounds;
   int deep = 0;
   for (int i = 0; i < k->n; i++) {
@@ -646,11 +648,9 @@ static char *sketch_key(const UiMark *m, double x, double y, size_t *len) {
       if (boxes == self.plain.count) {
         l = [CALayer layer];
         l.contentsScale = scale;
-        [self.layer addSublayer:l];
         [self.plain addObject:l];
       }
       l = self.plain[boxes++];
-      l.hidden = NO;
       l.backgroundColor = sketch_color(m).CGColor;
       l.frame = all;
     } else {
@@ -676,13 +676,16 @@ static char *sketch_key(const UiMark *m, double x, double y, size_t *len) {
       m->inner = at.inner;   // read there, perhaps, and freed with the drawing
       if (!l) continue;
     }
-    l.zPosition = z++;
+    [order addObject:l];
   }
-  while (self.plain.count > boxes) { [self.plain.lastObject removeFromSuperlayer]; [self.plain removeLastObject]; }
+  // not zPosition, which only the window server heeds
+  if (![order isEqualToArray:self.layer.sublayers ?: @[]]) self.layer.sublayers = order;
+  [self.made removeAllObjects];
+  while (self.plain.count > boxes) [self.plain removeLastObject];
   int kept = 0;
   for (int i = 0; i < count; i++) {
     if (pieces[i].used) pieces[kept++] = pieces[i];
-    else { [pieces[i].layer removeFromSuperlayer]; free(pieces[i].key); }
+    else free(pieces[i].key);
   }
   count = kept;
   [CATransaction commit];
