@@ -1028,7 +1028,7 @@ frames can hang or crash the program, and the debug backend does better.
     (Security.framework on iOS).
 - Desktop windows: the std `ui` module (AppKit on macOS, GTK 4 on Linux
   under Wayland) is in, experimental, with menus, toolbars, sidebars,
-  images, drawings, several windows, file dialogs that grant the file
+  images, drawings, canvases that hear the keys and the pointer, several windows, file dialogs that grant the file
   picked, the clipboard behind a grant, screen readers and the desktop's
   own style. Next for it: a release out of its experimental state.
 - A native UI for phones written in Limen, after Limen runs there: calling
