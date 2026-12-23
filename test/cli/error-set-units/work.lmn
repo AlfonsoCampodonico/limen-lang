@@ -1,0 +1,9 @@
+use errs
+
+pub type Any = errs.Late | Str
+
+pub fn step(n: Int) -> Result[Int, Any] {
+    if n > 5 { return Err(errs.Late { ms: n }) }
+    if n < 0 { return Err("negative") }
+    Ok(n)
+}

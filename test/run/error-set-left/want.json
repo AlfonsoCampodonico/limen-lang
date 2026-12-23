@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "error-set-left.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0201",
+  "says": "found `B | C`"
+}

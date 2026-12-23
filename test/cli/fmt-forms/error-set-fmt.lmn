@@ -1,0 +1,5 @@
+type LoadError=IoError|ParseError
+fn load(g:fn(A|Str)->A|Str,xs:List[A|Str])->Result[Int,LoadError|Str]{
+let h=|e:(A|Str), k: (fn(Int)->A|Str), n:Option[A|Str]| e.message()
+match x { Err(IoError(e)) => 1, Err(http.Late{ms}) => 2, Err(other) => 3 }
+}

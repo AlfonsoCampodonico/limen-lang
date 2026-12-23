@@ -3684,6 +3684,9 @@ fn builtin_method_call(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, r
                 TCap("Clock") if name == "after" => {
                     d = d.note("`clock.after(ms)` is a timeout: use it as a `select` arm, `clock.after(ms) => ...`, or as a group deadline, `group g until clock.after(ms) \{ ... }`").note("to wait, call `clock.sleep(ms)`")
                 },
+                TNamed(n, _) if ast.is_errors_name(n) => {
+                    d = d.note("an error set has `message` and `cause`; `match` on it to use one of its errors")
+                },
                 TNamed(n, _) if ms.is_empty() => match user_methods(cx, n) {
                     [] => {
                         d = d.note("`{n}` has no methods; define one as `fn {name}(self: {n}) \{ ... }`")

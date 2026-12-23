@@ -1,0 +1,41 @@
+struct A {
+    n: Int,
+}
+
+fn message(self: A) -> Str { "a{self.n}" }
+
+struct B {
+    n: Int,
+}
+
+fn message(self: B) -> Str { "b{self.n}" }
+
+enum C {
+    X(Int),
+    Y,
+}
+
+fn message(self: C) -> Str { "c" }
+
+enum D {
+    X(Int),
+    Z,
+}
+
+fn message(self: D) -> Str { "d" }
+
+struct NoErr {
+    n: Int,
+}
+
+struct G[T] {
+    v: T,
+}
+
+fn message[T](self: G[T]) -> Str { "g" }
+
+fn f() -> Result[Int, G[Int] | G[Str]] { Ok(1) }
+
+fn main(root: Root) {
+    let _ = f()
+}

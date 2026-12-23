@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "error-set-same-name.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0168",
+  "says": "cannot hold both `G[Int]` and `G[Str]`"
+}

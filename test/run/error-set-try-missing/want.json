@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "error-set-try-missing.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0202",
+  "says": "`?` would return an error of type `A | B | C`"
+}

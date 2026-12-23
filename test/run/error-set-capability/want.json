@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "error-set-capability.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0168",
+  "says": "`Stdout` cannot be in an error set"
+}

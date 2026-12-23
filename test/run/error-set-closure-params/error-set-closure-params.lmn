@@ -1,0 +1,18 @@
+struct A {
+    n: Int,
+}
+
+fn message(self: A) -> Str { "a{self.n}" }
+
+type E = A | Str
+
+fn pick(g: fn(A | Str) -> A | Str, e: E) -> Str { g(e).message() }
+
+fn main(root: Root) {
+    let h = |e: (A | Str), k: (fn(Int) -> A | Str)| e.message() + k(2).message()
+    root.stdout.print(h("x", |n| A { n }) + h(A { n: 1 }, |_| "q"))
+    root.stdout.print(pick(|e| match e {
+        A(a) => "was {a.n}",
+        s => A { n: s.message().len() },
+    }, A { n: 4 }))
+}

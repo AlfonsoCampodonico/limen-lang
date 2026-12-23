@@ -166,11 +166,17 @@ fn enum_with_variant(ix: Ix, file: Int, v: Str) -> Option[Str] {
     }
 }
 
-// The struct or enum `v` that `file` declares.
-fn type_of_file(ix: Ix, file: Int, v: Str) -> Option[Str] {
-    match ix.decls.enums.find(|e| e.span.file == file && bare(e.name) == v) {
+// The struct or enum whose name, `ParseError` or `http.Timeout`, is written
+// at the start of `sp`.
+fn type_at(ix: Ix, sp: ast.Span) -> Option[Str] {
+    let text = ix.texts[sp.file].0.slice(sp.lo, sp.hi)
+    let word = text.split("(")[0].trim()
+    let v = bare(word)
+    let own = word == v
+    let fits = |n: Str, at: ast.Span| bare(n) == v && (at.file == sp.file) == own
+    match ix.decls.enums.find(|e| fits(e.name, e.span)) {
         Some(e) => Some(e.name),
-        None => ix.decls.structs.entries().find(|s| s.1.span.file == file && bare(s.0) == v).map(|s| s.0),
+        None => ix.decls.structs.entries().find(|s| fits(s.0, s.1.span)).map(|s| s.0),
     }
 }
 
@@ -266,21 +272,29 @@ fn pat(ix: Ix, mut acc: List[Occ], env: List[(Str, Str)], p: ast.Pat) -> List[(S
             def_of(ix, mut acc, local(p.span), n, p.span)
             [(n, local(p.span))] + env
         },
+        // a member of an error set, as the checker rewrites it: its type's
+        // name, unless the pattern is for a value of that type
+        PVariant(Some(q), _, args) if ast.is_errors_name(q) => {
+            if !args.any(|a| a.span == p.span) {
+                match type_at(ix, p.span) {
+                    Some(n) => type_ref(ix, mut acc, n, p.span),
+                    None => {},
+                }
+            }
+            let mut env = env
+            for a in args {
+                env = pat(ix, mut acc, env, a)
+            }
+            env
+        },
         PVariant(q, v, args) => {
             let en = match q {
                 Some(q) if ix.decls.types.contains(q) => Some(q),
-                Some("#type") => None,
                 _ => enum_with_variant(ix, p.span.file, v),
             }
-            match (en, q) {
-                // a member of an error set, by its type's name
-                (_, Some("#type")) => type_ref(ix, mut acc, v, p.span),
-                (Some(en), _) => use_of(ix, mut acc, "v:" + en + "#" + v, v, p.span),
-                (None, None) => match type_of_file(ix, p.span.file, v) {
-                    Some(n) => type_ref(ix, mut acc, n, p.span),
-                    None => {},
-                },
-                _ => {},
+            match en {
+                Some(en) => use_of(ix, mut acc, "v:" + en + "#" + v, v, p.span),
+                None => {},
             }
             match q {
                 Some(q) => type_ref(ix, mut acc, q, p.span),

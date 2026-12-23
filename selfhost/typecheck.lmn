@@ -2090,6 +2090,9 @@ fn check_self(cx: env.Cx, mut st: env.State, d: ast.FnDecl, ps: List[types.Ty]) 
     }
     let builtin = |n: Str| ["Option", "Result", "IoError", "ProcessOutput", "HttpResponse", "Handle"].contains(n)
     match t0 {
+        TNamed(n, _) if ast.is_errors_name(n) => {
+            st.report(diag.error("E0110", p.span, "an error set, `{st.show(t0)}`, cannot have methods of its own").note("write a plain function that takes the value instead, and rename the parameter"))
+        },
         TNamed(n, _) if (cx.structs.contains(n) || cx.enums.contains(n)) && !builtin(n) => {},
         TErr => {},
         // an interface's default method

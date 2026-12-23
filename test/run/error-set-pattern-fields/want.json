@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "error-set-pattern-fields.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0107",
+  "says": "variant `A` has 1 field, the pattern has 2"
+}

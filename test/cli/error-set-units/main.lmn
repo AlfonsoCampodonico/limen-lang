@@ -1,0 +1,19 @@
+use errs
+use work
+
+fn run(n: Int) -> Result[Int, errs.Full | work.Any] {
+    if n == 3 { return Err(errs.Full { size: n }) }
+    Ok(work.step(n)? + 1)
+}
+
+fn show(n: Int) -> Str {
+    match run(n) {
+        Ok(k) => "ok {k}",
+        Err(errs.Late(l)) => "late {l.ms}",
+        Err(other) => "other {other.message()}",
+    }
+}
+
+fn main(root: Root) {
+    root.stdout.print([1, 3, 7, -1].map(show).join(", "))
+}

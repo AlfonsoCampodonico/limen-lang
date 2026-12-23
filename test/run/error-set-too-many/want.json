@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "error-set-too-many.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0168",
+  "says": "at most 16 errors, this one has 17"
+}

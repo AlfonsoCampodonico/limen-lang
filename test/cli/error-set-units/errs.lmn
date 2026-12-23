@@ -1,0 +1,11 @@
+pub struct Late {
+    pub ms: Int,
+}
+
+pub fn message(self: Late) -> Str { "late by {self.ms} ms" }
+
+pub struct Full {
+    pub size: Int,
+}
+
+pub fn message(self: Full) -> Str { "full at {self.size}" }

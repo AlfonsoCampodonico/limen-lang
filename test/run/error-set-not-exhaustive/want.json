@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "error-set-not-exhaustive.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0204",
+  "says": "`Err(B(_))`, `Err(C(Y))`"
+}

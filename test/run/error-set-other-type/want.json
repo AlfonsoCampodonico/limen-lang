@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "error-set-other-type.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0104",
+  "says": "`B` is not one of the errors in `A | C`"
+}

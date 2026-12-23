@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "error-set-patterns.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "A 0 / a0 0\nT 1 / one timed out after 1 ms\nstr / s!\nelse busy / busy\nfine / ok\n4zqnone\n4z-\n{\"a\": \"x\", \"b\": A { n: 9 }} true [\"x\"]\nErr(\"timed out after 1 ms\") 7\n",
+  "stderr": "",
+  "exit": 0
+}

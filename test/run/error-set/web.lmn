@@ -1,0 +1,26 @@
+pub struct Timeout {
+    pub ms: Int,
+}
+
+pub fn message(self: Timeout) -> Str { "timed out after {self.ms} ms" }
+
+pub enum Http {
+    NotFound(Str),
+    Busy,
+}
+
+pub fn message(self: Http) -> Str {
+    match self {
+        NotFound(p) => "no {p}",
+        Busy => "busy",
+    }
+}
+
+pub type Any = Timeout | Http
+
+pub fn get(p: Str) -> Result[Str, Any] {
+    if p == "slow" { return Err(Timeout { ms: 5 }) }
+    if p == "busy" { return Err(Busy) }
+    if p == "" { return Err(NotFound("page")) }
+    Ok(p)
+}

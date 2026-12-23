@@ -563,6 +563,12 @@ of it breaks code, so it can land in a 1.x.
   half-finished work (a pod created, a stream opened) without the flag that
   `defer if !done { ... }` needs. Left out: handing the error to the cleanup
   (Zig's `errdefer |e|`), since a panic or a cancellation has none.
+- Error sets, done: `Result[T, IoError | ParseError]` names the errors a
+  function returns, `?` puts each into the set, and a `match` is checked
+  for all of them (SPEC.md section 4). After arms for some, a name holds
+  only those left. Left for later: a set the compiler infers for a private
+  function, errors that are only a name, and a set with a type parameter in
+  it (`E | Timeout`), which a generic retry or timeout would return.
 - `bits` types, done: an integer whose bits have names, for registers,
   packet headers and flags (SPEC.md section 4). Fields say where they are,
   so there is no layout to guess, and bits without a name survive a change.

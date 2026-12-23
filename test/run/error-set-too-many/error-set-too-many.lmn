@@ -1,0 +1,107 @@
+struct E0 {
+    n: Int,
+}
+
+fn message(self: E0) -> Str { "e" }
+
+struct E1 {
+    n: Int,
+}
+
+fn message(self: E1) -> Str { "e" }
+
+struct E2 {
+    n: Int,
+}
+
+fn message(self: E2) -> Str { "e" }
+
+struct E3 {
+    n: Int,
+}
+
+fn message(self: E3) -> Str { "e" }
+
+struct E4 {
+    n: Int,
+}
+
+fn message(self: E4) -> Str { "e" }
+
+struct E5 {
+    n: Int,
+}
+
+fn message(self: E5) -> Str { "e" }
+
+struct E6 {
+    n: Int,
+}
+
+fn message(self: E6) -> Str { "e" }
+
+struct E7 {
+    n: Int,
+}
+
+fn message(self: E7) -> Str { "e" }
+
+struct E8 {
+    n: Int,
+}
+
+fn message(self: E8) -> Str { "e" }
+
+struct E9 {
+    n: Int,
+}
+
+fn message(self: E9) -> Str { "e" }
+
+struct E10 {
+    n: Int,
+}
+
+fn message(self: E10) -> Str { "e" }
+
+struct E11 {
+    n: Int,
+}
+
+fn message(self: E11) -> Str { "e" }
+
+struct E12 {
+    n: Int,
+}
+
+fn message(self: E12) -> Str { "e" }
+
+struct E13 {
+    n: Int,
+}
+
+fn message(self: E13) -> Str { "e" }
+
+struct E14 {
+    n: Int,
+}
+
+fn message(self: E14) -> Str { "e" }
+
+struct E15 {
+    n: Int,
+}
+
+fn message(self: E15) -> Str { "e" }
+
+struct E16 {
+    n: Int,
+}
+
+fn message(self: E16) -> Str { "e" }
+
+fn f() -> Result[Int, E0 | E1 | E2 | E3 | E4 | E5 | E6 | E7 | E8 | E9 | E10 | E11 | E12 | E13 | E14 | E15 | E16] { Ok(1) }
+
+fn main(root: Root) {
+    let _ = f()
+}

@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "error-set-variant-ambiguous.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0104",
+  "says": "qualify it"
+}
