@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "std-base64-lengths.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "AJcuxVzziiG4T+Z9FKtC2XAHnjXMY/qRKL9W7YQbskngdw6lPNNqAZgvxl30iyK5\nAJcuxVzziiG4T-Z9FKtC2XAHnjXMY_qRKL9W7YQbskngdw6lPNNqAZgvxl30iyK5\n937256738 799550355 0\n3071 refused\n",
+  "stderr": "",
+  "exit": 0
+}

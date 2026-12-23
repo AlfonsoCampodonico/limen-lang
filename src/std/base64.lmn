@@ -23,35 +23,27 @@ pub fn encode_url(data: Bytes) -> Str {
 // `data` in the URL-safe alphabet if `url`, else the standard one, padded
 // with `=` to a multiple of four characters if `pad`.
 pub fn encode_with(data: Bytes, url: Bool, pad: Bool) -> Str {
-    let abc = alphabet(url).bytes()
     let n = data.len()
-    let mut out = bytes([])
-    out.reserve((n + 2) / 3 * 4)
+    let rest = n % 3
+    let size = n / 3 * 4 + if rest == 0 { 0 } else if pad { 4 } else { rest + 1 }
+    let mut out = bytes_of(61, size)
     let mut i = 0
-    while i + 2 < n {
-        let w = data[i] << 16 | data[i + 1] << 8 | data[i + 2]
-        out.push(abc[w >> 18])
-        out.push(abc[w >> 12 & 63])
-        out.push(abc[w >> 6 & 63])
-        out.push(abc[w & 63])
-        i = i + 3
+    let mut j = 0
+    // six bytes at a time, though eight are read
+    while i + 8 <= n {
+        out.put_i64_be(j, letters(data.i64_be(i).shift_right_unsigned(16), url))
+        i = i + 6
+        j = j + 8
     }
-    if n - i == 1 {
-        let w = data[i] << 16
-        out.push(abc[w >> 18])
-        out.push(abc[w >> 12 & 63])
-        if pad {
-            out.push(61)
-            out.push(61)
+    while i < n {
+        let left = n - i
+        let w = data[i] << 16 | (if left > 1 { data[i + 1] << 8 } else { 0 }) | if left > 2 { data[i + 2] } else { 0 }
+        let four = letters(w, url)
+        for k in 0..<left.min(3) + 1 {
+            out[j + k] = four >> (24 - 8 * k) & 255
         }
-    } else if n - i == 2 {
-        let w = data[i] << 16 | data[i + 1] << 8
-        out.push(abc[w >> 18])
-        out.push(abc[w >> 12 & 63])
-        out.push(abc[w >> 6 & 63])
-        if pad {
-            out.push(61)
-        }
+        i = i + 3
+        j = j + 4
     }
     out.to_str()
 }
@@ -74,12 +66,52 @@ pub fn decode_url(s: Str) -> Result[Bytes, Str] {
     decode_with(s, true)
 }
 
-fn alphabet(url: Bool) -> Str {
+// Eight bytes, each `x`, from 0 to 127. The functions below work on eight
+// characters at once, one in each byte of an Int.
+fn each(x: Int) -> Int {
+    x * 0x0101010101010101
+}
+
+// 1 in each byte of `x` that is at least `k`, 0 in the others; the bytes and
+// `k` are from 1 to 127.
+fn from(x: Int, k: Int) -> Int {
+    (x + each(128 - k)) >> 7 & each(1)
+}
+
+// The eight characters for the low 48 bits of `w`, the first in the top byte.
+fn letters(w: Int, url: Bool) -> Int {
+    // six bits to a byte: apart in halves, then in quarters, then in eighths
+    let a = (w & 0xffffff000000) << 8 | w & 0xffffff
+    let b = (a & 0x00fff00000fff000) << 4 | a & 0x00000fff00000fff
+    let x = (b & 0x0fc00fc00fc00fc0) << 2 | b & 0x003f003f003f003f
+    // each range of the alphabet is some distance from its values
+    let letter = x + each(65) + from(x, 26) * 6 - from(x, 52) * 75
     if url {
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+        letter - from(x, 62) * 13 + from(x, 63) * 49
     } else {
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        letter - from(x, 62) * 15 + from(x, 63) * 3
     }
+}
+
+// The 48 bits that the eight characters `c` stand for, or -1 if one of them
+// is not in the alphabet.
+fn sextets(c: Int, url: Bool) -> Int {
+    if c & (each(1) << 7) != 0 {
+        return -1
+    }
+    let upper = from(c, 65) - from(c, 91)
+    let lower = from(c, 97) - from(c, 123)
+    let digit = from(c, 48) - from(c, 58)
+    let (p, q) = if url { (45, 95) } else { (43, 47) }
+    let plus = from(c, p) - from(c, p + 1)
+    let slash = from(c, q) - from(c, q + 1)
+    if upper + lower + digit + plus + slash != each(1) {
+        return -1
+    }
+    let x = c - upper * 65 - lower * 71 + digit * 4 + plus * (62 - p) + slash * (63 - q)
+    let b = (x & 0x3f003f003f003f00) >> 2 | x & 0x003f003f003f003f
+    let a = (b & 0x0fff00000fff0000) >> 4 | b & 0x00000fff00000fff
+    (a & 0x00ffffff00000000) >> 8 | a & 0xffffff
 }
 
 // The value of one character of the alphabet, or -1.
@@ -100,7 +132,7 @@ fn value(b: Int, url: Bool) -> Int {
 }
 
 fn decode_with(s: Str, url: Bool) -> Result[Bytes, Str] {
-    let bs = s.bytes()
+    let bs = s.to_bytes()
     // the text without its padding, which must make a multiple of four
     let mut n = bs.len()
     while n > 0 && bs[n - 1] == 61 {
@@ -110,10 +142,22 @@ fn decode_with(s: Str, url: Bool) -> Result[Bytes, Str] {
     if padding > 0 && (bs.len() % 4 != 0 || padding > 2) {
         return Err("base64: wrong padding at byte {n}")
     }
-    let mut out = bytes([])
-    out.reserve(n / 4 * 3 + 2)
-    let mut w = 0
+    // eight characters at a time, as long as they are all of the alphabet;
+    // eight bytes are written, of which six count
+    let mut out = bytes_of(0, n / 4 * 3 + 8)
     let mut i = 0
+    let mut j = 0
+    while i + 8 <= n {
+        let w = sextets(bs.i64_be(i), url)
+        if w < 0 {
+            break
+        }
+        out.put_i64_be(j, w << 16)
+        i = i + 8
+        j = j + 6
+    }
+    out.truncate(j)
+    let mut w = 0
     while i < n {
         let v = value(bs[i], url)
         if v < 0 {
