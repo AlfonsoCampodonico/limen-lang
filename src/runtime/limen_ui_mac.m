@@ -1740,8 +1740,10 @@ static void ui_ground(NSScrollView *s) {
   s.layer.cornerRadius = UI_ROUND;
   s.layer.masksToBounds = YES;
 }
-// The bar beside what is selected in an editor. It stands in the text, over the
-// first line selected or, at the text's top, under the last.
+// The bar beside what is selected in an editor. It stands in the text where it
+// hides none of it: over the first line selected, under the last, or under the
+// end of a paragraph that is near. With no such room it is over the first line
+// or, at the text's top, under the last.
 @interface LimenBar : NSView
 @property (weak) LimenWin *win;
 @property NSArray<NSString *> *as;
@@ -1794,6 +1796,24 @@ static void ui_ground(NSScrollView *s) {
   }
 }
 @end
+// How far right `at`, which is in the text container, has to begin to have
+// nothing written in it: where it does already, or after the lines it is on.
+static CGFloat ui_bare_from(NSTextView *t, NSRect at) {
+  NSLayoutManager *m = t.layoutManager;
+  __block CGFloat from = NSMinX(at);
+  at.size.width = MAX(NSWidth(at), t.textContainer.size.width - from);   // what it could move onto too
+  NSRange g = [m glyphRangeForBoundingRect:at inTextContainer:t.textContainer];
+  [m enumerateLineFragmentsForGlyphRange:g usingBlock:^(NSRect r, NSRect used, NSTextContainer *c, NSRange line, BOOL *stop) {
+    if (NSMaxX(used) < from) return;
+    // the letters themselves: a line's rectangle has the room around it too
+    NSUInteger i = [m characterIndexForGlyphAtIndex:line.location];
+    if (i >= t.textStorage.length || [t.string characterAtIndex:i] == '\n') return;
+    NSFont *font = [t.textStorage attribute:NSFontAttributeName atIndex:i effectiveRange:NULL] ?: t.font;
+    CGFloat base = NSMinY(r) + [m locationForGlyphAtIndex:line.location].y;
+    if (base - font.capHeight < NSMaxY(at) && base - font.descender > NSMinY(at)) from = NSMaxX(used) + 4;
+  }];
+  return from;
+}
 static void ui_selected(LimenUi *u) {
   NSTextView *t = (NSTextView *)u.inner;
   LimenWin *w = ui_win_of(t.window);
@@ -1807,11 +1827,11 @@ static void ui_selected(LimenUi *u) {
     bar.wantsLayer = YES;
     bar.layer.cornerRadius = 8;
     bar.layer.borderWidth = 1;
-    NSShadow *under = [[NSShadow alloc] init];
-    under.shadowColor = [NSColor.blackColor colorWithAlphaComponent:0.22];
-    under.shadowBlurRadius = 10;
-    under.shadowOffset = NSMakeSize(0, -3);
-    bar.shadow = under;
+    NSShadow *shade = [[NSShadow alloc] init];
+    shade.shadowColor = [NSColor.blackColor colorWithAlphaComponent:0.22];
+    shade.shadowBlurRadius = 10;
+    shade.shadowOffset = NSMakeSize(0, -3);
+    bar.shadow = shade;
     bar.row = [[NSStackView alloc] init];
     bar.row.spacing = 1;
     bar.row.edgeInsets = NSEdgeInsetsMake(3, 4, 3, 4);
@@ -1831,10 +1851,24 @@ static void ui_selected(LimenUi *u) {
   NSRect last = [m lineFragmentUsedRectForGlyphAtIndex:NSMaxRange(g) - 1 effectiveRange:&line];
   NSPoint o = t.textContainerOrigin;
   NSRect seen = t.visibleRect;
-  CGFloat y = NSMinY(first) + o.y - z.height - 4;
-  if (y < NSMinY(seen) + 4) y = NSMaxY(last) + o.y + 4;
+  NSRange whole = [m glyphRangeForCharacterRange:[t.string paragraphRangeForRange:NSMakeRange(NSMaxRange(r) - 1, 0)] actualCharacterRange:NULL];
+  NSRect end = whole.length ? [m lineFragmentUsedRectForGlyphAtIndex:NSMaxRange(whole) - 1 effectiveRange:NULL] : last;
+  CGFloat y = NSMinY(first) + o.y - z.height - 4, under = NSMaxY(last) + o.y + 4;
+  if (y < NSMinY(seen) + 4) y = under;
   if (y + z.height > NSMaxY(seen) - 4) y = NSMinY(seen) + 8;   // both ends are out of sight
   x = MAX(MIN(x + o.x, NSMaxX(seen) - z.width - 10), NSMinX(seen) + 6);
+  // it may begin anywhere along what is selected
+  CGFloat most = MAX(x, MIN(NSMaxX([m boundingRectForGlyphRange:g inTextContainer:t.textContainer]) + o.x, NSMaxX(seen) - z.width - 10));
+  CGFloat rooms[] = {y, under, NSMaxY(end) + o.y + 3};
+  for (int i = 0; i < 3; i++) {
+    CGFloat at = rooms[i];
+    if (at < NSMinY(seen) + 4 || at + z.height > NSMaxY(seen) - 4 || at > under + 60) continue;
+    CGFloat from = ui_bare_from(t, NSMakeRect(x - o.x, at - o.y, z.width, z.height)) + o.x;
+    if (from > most) continue;
+    x = from;
+    y = at;
+    break;
+  }
   bar.frame = NSMakeRect(x, y, z.width, z.height);
   bar.row.frame = bar.bounds;
   bar.hidden = NO;
