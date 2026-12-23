@@ -4826,6 +4826,7 @@ fn main(root: Root) -> Result[(), IoError] {
 }
 ```
 
+- `ui.soon(ui, title) -> Result[(), IoError]` says that `run` comes. What the platform needs before it can show a window (some 50 ms on macOS) starts then, while the program reads what the window is to show. It is optional, and goes after `ui.code_font` and `ui.palette`; without the grant it gives `Err(Denied)`, and on iOS it does nothing.
 - `ui.run(ui, title, first, inbox, view, step) -> Result[S, IoError]` shows a window until the user closes it, and gives the last state. `view(state)` says what the window shows and `step(mut state, msg)` changes the state for each message; both are ordinary functions, pure when written so. After a step the new view is compared with the last one and only what differs changes on screen, so the cursor, the focus and how far a list is scrolled stay. A widget is kept where the new view has one of the same kind in the same place.
 - `inbox` brings messages from other tasks: that is how slow work, or a clock, reaches the window. The window's changes wait while `step` runs, so slow work belongs in a task. Closing `inbox` closes the window, and so does cancelling the task that called `run`. Changes are gathered: the window is brought up to date at most 120 times a second, however many messages come.
 - The view has the last word on what a widget holds. A `Field` shows its text, so a `step` that ignores a change puts the old text back, and one that stores it in capitals shows capitals. Letters typed while a step runs are not lost: their messages come first.

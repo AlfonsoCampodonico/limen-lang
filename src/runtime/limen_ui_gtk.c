@@ -1805,6 +1805,14 @@ static gboolean ui_quit(gpointer d) { (void)d; g_main_loop_quit(ui_loop); return
 /* ---------- from Limen's tasks ---------- */
 
 /* 0, or 1 when there is a window already */
+// A window comes: GTK starts meanwhile.
+void limen_ui_soon(const char *title) {
+  (void)title;
+  pthread_mutex_lock(&ui_mu);
+  ui_wanted = TRUE;
+  pthread_cond_signal(&ui_cv);
+  pthread_mutex_unlock(&ui_mu);
+}
 int limen_ui_open(const char *title, UiEvent event) {
   pthread_mutex_lock(&ui_mu);
   gboolean busy = ui_isopen;

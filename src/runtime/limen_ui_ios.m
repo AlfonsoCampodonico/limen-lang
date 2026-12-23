@@ -1457,6 +1457,7 @@ static void ui_end(void) {
 // ---------- from Limen's tasks ----------
 
 // 0, or 1 when there is a window already
+void limen_ui_soon(const char *title) { (void)title; }   // UIKit starts with the window
 int limen_ui_open(const char *title, UiEvent event) {
   pthread_mutex_lock(&ui_mu);
   BOOL busy = ui_isopen;
