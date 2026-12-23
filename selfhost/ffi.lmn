@@ -88,7 +88,7 @@ fn max_varargs() -> Int {
     8
 }
 
-fn limen_ty(c: CTy) -> types.Ty {
+pub fn limen_ty(c: CTy) -> types.Ty {
     match c {
         Int => TInt,
         Fixed(sg, n) => TFixed(sg, n),

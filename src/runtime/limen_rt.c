@@ -1161,6 +1161,12 @@ W_RT void w_each(void *p, int64_t n, size_t size, void (*f)(void *)) {
 W_RT bool w_str_same(WStr *a, WStr *b) { return Str_eq(a, b); }
 W_RT uint64_t w_shift_left(uint64_t a, uint64_t n, int64_t bits) { a = w_ushl_n(a, n, (int)bits); return bits == 64 ? a : a & (((uint64_t)1 << bits) - 1); }
 W_RT uint64_t w_shift_right(uint64_t a, uint64_t n, int64_t bits) { return w_ushr_n(a, n, (int)bits); }
+/* small signed integers, worked out as Int: the caller keeps the width's bits */
+#define W_SMALL(name) W_RT int64_t w_small_##name(int64_t a, int64_t b, int64_t bits, const char *where) { return (int64_t)((uint64_t)w_##name(a, b, where) << (64 - bits)) >> (64 - bits); }
+W_SMALL(shl)
+W_SMALL(shr)
+W_SMALL(div)
+W_SMALL(mod)
 W_RT void w_keep(void *at) { __asm__ volatile("" : : "r"(at) : "memory"); }
 W_RT void w_share_one(int64_t *rc) { w_rc_share(rc); }
 W_RT void w_share_deep(int64_t *rc, void (*kids)(void *)) { if (w_rc_share(rc)) w_share(rc, kids); }
@@ -1191,6 +1197,25 @@ W_RT void *w_list_slice(void *l, int64_t from, int64_t to, const WElem *e) {
   w_list_take(c, w_nth(a->data, from, e->size), to - from, e);
   return c;
 }
+/* An array's methods: `a` is its first item. */
+W_RT void *w_array_to_list(void *a, int64_t n, const WElem *e) {
+  WListAny *l = w_list_new(n, e);
+  w_list_take(l, a, n, e);
+  return l;
+}
+/* an Option, its payload and tag so far into `out` */
+W_RT void w_array_get(void *out, void *a, int64_t n, int64_t i, const WElem *e, int64_t at, int64_t tag) {
+  bool ok = i >= 0 && i < n;
+  if (ok) {
+    memcpy((char *)out + at, w_nth(a, i, e->size), (size_t)e->size);
+    if (e->dup) e->dup((char *)out + at);
+  }
+  *(int32_t *)((char *)out + tag) = ok ? 0 : 1;
+}
+W_RT bool w_array_contains(void *a, int64_t n, void *x, const WType *t) {
+  for (int64_t i = 0; i < n; i++) if (w_type_eq(w_nth(a, i, t->size), x, t)) return true;
+  return false;
+}
 W_RT void *w_list_concat(void *x, void *y, const WElem *e) {
   WListAny *a = (WListAny *)x, *b = (WListAny *)y, *c = w_list_new(a->len + b->len, e);
   w_list_take(c, a->data, a->len, e);
@@ -1219,6 +1244,208 @@ W_RT void w_list_truncate(void **p, int64_t n, const char *where, const WElem *e
   }
   if (e->drop) w_each(w_nth(l->data, n, e->size), l->len - n, (size_t)e->size, e->drop);
   l->len = n;
+}
+
+/* ---------- Simd values by description ----------
+   What a development or --quick build calls for its Simd values, where
+   cgen writes C's vector types: `kind` says what a lane is, `n` how many
+   there are, and a value is at an address, its lanes side by side as an
+   array's are (a Bool's a byte, 0 or 1). `out` may be one of the operands.
+   Each lane gets what the scalar operator gives it, as cgen.binop has it. */
+#define W_LANES_INT(X)                                                       \
+  X(0, int8_t, uint8_t) X(1, int16_t, uint16_t) X(2, int32_t, uint32_t) X(3, int64_t, uint64_t) \
+  X(4, uint8_t, uint8_t) X(5, uint16_t, uint16_t) X(6, uint32_t, uint32_t) X(7, uint64_t, uint64_t)
+#define W_LANES_SIGNED(X) X(0, int8_t, 8) X(1, int16_t, 16) X(2, int32_t, 32) X(3, int64_t, 64)
+#define W_LANES_UNSIGNED(X) X(4, uint8_t, 8) X(5, uint16_t, 16) X(6, uint32_t, 32) X(7, uint64_t, 64)
+#define W_LANES_FLOAT(X) X(8, float, float) X(9, double, double)
+#define W_LANES_BOOL(X) X(10, int8_t, int8_t)
+#define W_SIMD_MOST 64 /* lanes, and bytes */
+/* 16 bytes at a time where there are as many: a value's size is a power of
+   two. (What it reads need not be aligned as a vector is.) */
+#define W_SIMD_VECTOR(U, e)                                                  \
+  if (n * (int64_t)sizeof(U) >= 16) {                                        \
+    typedef U V __attribute__((vector_size(16), aligned(1), may_alias));     \
+    for (int64_t i = 0; i < n * (int64_t)sizeof(U); i += 16) {               \
+      V a = *(const V *)((const char *)p + i), b = *(const V *)((const char *)q + i); \
+      *(V *)((char *)out + i) = e;                                           \
+    }                                                                        \
+    return;                                                                  \
+  }
+#define W_SIMD_EACH(U, e) { W_SIMD_VECTOR(U, e) for (int64_t i = 0; i < n; i++) { U a = ((const U *)p)[i], b = ((const U *)q)[i]; ((U *)out)[i] = (U)(e); } return; }
+#define W_SIMD_ARITH(name, e)                                                \
+  W_RT void w_simd_##name(void *out, int64_t kind, const void *p, const void *q, int64_t n, const char *where) { \
+    (void)where;                                                             \
+    switch (kind) { W_LANES_INT(W_CASE_WRAP_##name) W_LANES_FLOAT(W_CASE_WRAP_##name) } \
+  }
+#define W_CASE_WRAP_add(k, T, U) case k: W_SIMD_EACH(U, a + b)
+#define W_CASE_WRAP_sub(k, T, U) case k: W_SIMD_EACH(U, a - b)
+/* (a small lane is an int to C, whose product could overflow) */
+#define W_CASE_WRAP_mul(k, T, U) case k: { W_SIMD_VECTOR(U, a * b) for (int64_t i = 0; i < n; i++) ((U *)out)[i] = (U)w_lane_mul(((const U *)p)[i], ((const U *)q)[i]); return; }
+#define w_lane_mul(a, b) _Generic((a), float: (a) * (b), double: (a) * (b), default: (uint64_t)(a) * (uint64_t)(b))
+W_SIMD_ARITH(add, +)
+W_SIMD_ARITH(sub, -)
+W_SIMD_ARITH(mul, *)
+#define W_SIMD_BITS(name, e)                                                 \
+  W_RT void w_simd_##name(void *out, int64_t kind, const void *p, const void *q, int64_t n, const char *where) { \
+    (void)where;                                                             \
+    n *= w_lane_size(kind);                                                  \
+    if (n == 8) { uint64_t a, b; memcpy(&a, p, 8); memcpy(&b, q, 8); a = e; memcpy(out, &a, 8); return; } \
+    W_SIMD_EACH(uint8_t, e)                                                  \
+  }
+static inline int64_t w_lane_size(int64_t kind) { return kind < 8 ? 1 << (kind & 3) : kind == 8 ? 4 : kind == 9 ? 8 : 1; }
+W_SIMD_BITS(and, a & b)
+W_SIMD_BITS(or, a | b)
+W_SIMD_BITS(xor, a ^ b)
+/* These may panic half way, so `out` is written at the end. */
+#define W_SIMD_SCALAR(k, T, e) case k: { T r[W_SIMD_MOST]; for (int64_t i = 0; i < n; i++) { T a = ((const T *)p)[i], b = ((const T *)q)[i]; r[i] = (T)(e); } memcpy(out, r, (size_t)n * sizeof(T)); return; }
+#define W_SIMD_PANICS(name)                                                  \
+  W_RT void w_simd_##name(void *out, int64_t kind, const void *p, const void *q, int64_t n, const char *where) { \
+    switch (kind) { W_LANES_SIGNED(W_CASE_S_##name) W_LANES_UNSIGNED(W_CASE_U_##name) W_FLOATS_##name } \
+  }
+#define W_CASE_S_div(k, T, bits) W_SIMD_SCALAR(k, T, w_div(a, b, where))
+#define W_CASE_U_div(k, T, bits) W_SIMD_SCALAR(k, T, w_udiv(a, b, where))
+#define W_FLOATS_div case 8: W_SIMD_EACH(float, a / b) case 9: W_SIMD_EACH(double, a / b)
+#define W_CASE_S_mod(k, T, bits) W_SIMD_SCALAR(k, T, w_mod(a, b, where))
+#define W_CASE_U_mod(k, T, bits) W_SIMD_SCALAR(k, T, w_umod(a, b, where))
+#define W_FLOATS_mod
+#define W_CASE_S_shl(k, T, bits) W_SIMD_SCALAR(k, T, w_shl(a, b, where))
+#define W_CASE_U_shl(k, T, bits) W_SIMD_SCALAR(k, T, w_ushl_n(a, b, bits))
+#define W_FLOATS_shl
+#define W_CASE_S_shr(k, T, bits) W_SIMD_SCALAR(k, T, w_shr(a, b, where))
+#define W_CASE_U_shr(k, T, bits) W_SIMD_SCALAR(k, T, w_ushr_n(a, b, bits))
+#define W_FLOATS_shr
+W_SIMD_PANICS(div)
+W_SIMD_PANICS(mod)
+W_SIMD_PANICS(shl)
+W_SIMD_PANICS(shr)
+#define W_LANES(X) W_LANES_INT(X) W_LANES_FLOAT(X) W_LANES_BOOL(X)
+/* a mask: a byte a lane (in a place of its own, since `out` may be p) */
+#define W_SIMD_COMPARE(name, o)                                              \
+  W_RT void w_simd_##name(void *out, int64_t kind, const void *p, const void *q, int64_t n) { \
+    int8_t r[W_SIMD_MOST];                                                   \
+    switch (kind) { W_LANES(W_CASE_##name) }                                 \
+    memcpy(out, r, (size_t)n);                                               \
+  }
+#define W_COMPARE(k, T, o) case k: for (int64_t i = 0; i < n; i++) r[i] = ((const T *)p)[i] o ((const T *)q)[i]; break;
+#define W_CASE_eq(k, T, U) W_COMPARE(k, T, ==)
+#define W_CASE_ne(k, T, U) W_COMPARE(k, T, !=)
+#define W_CASE_lt(k, T, U) W_COMPARE(k, T, <)
+#define W_CASE_le(k, T, U) W_COMPARE(k, T, <=)
+#define W_CASE_gt(k, T, U) W_COMPARE(k, T, >)
+#define W_CASE_ge(k, T, U) W_COMPARE(k, T, >=)
+W_SIMD_COMPARE(eq, ==)
+W_SIMD_COMPARE(ne, !=)
+W_SIMD_COMPARE(lt, <)
+W_SIMD_COMPARE(le, <=)
+W_SIMD_COMPARE(gt, >)
+W_SIMD_COMPARE(ge, >=)
+#define W_CASE_min(k, T, U) case k: for (int64_t i = 0; i < n; i++) { T a = ((const T *)p)[i], b = ((const T *)q)[i]; ((T *)out)[i] = b < a ? b : a; } return;
+#define W_CASE_max(k, T, U) case k: for (int64_t i = 0; i < n; i++) { T a = ((const T *)p)[i], b = ((const T *)q)[i]; ((T *)out)[i] = b > a ? b : a; } return;
+W_RT void w_simd_min(void *out, int64_t kind, const void *p, const void *q, int64_t n) { switch (kind) { W_LANES(W_CASE_min) } }
+W_RT void w_simd_max(void *out, int64_t kind, const void *p, const void *q, int64_t n) { switch (kind) { W_LANES(W_CASE_max) } }
+W_RT void w_simd_bitnot(void *out, int64_t kind, const void *p, int64_t n) {
+  n *= w_lane_size(kind);
+  for (int64_t i = 0; i < n; i++) ((uint8_t *)out)[i] = (uint8_t)~((const uint8_t *)p)[i];
+}
+#define W_CASE_neg(k, T, U) case k: for (int64_t i = 0; i < n; i++) ((U *)out)[i] = (U)-((const U *)p)[i]; return;
+W_RT void w_simd_neg(void *out, int64_t kind, const void *p, int64_t n) { switch (kind) { W_LANES_INT(W_CASE_neg) W_LANES_FLOAT(W_CASE_neg) } }
+W_RT void w_simd_not(void *out, int64_t kind, const void *p, int64_t n) {
+  (void)kind;
+  for (int64_t i = 0; i < n; i++) ((uint8_t *)out)[i] = ((const uint8_t *)p)[i] ^ 1;
+}
+W_RT void w_simd_sqrt(void *out, int64_t kind, const void *p, int64_t n) {
+  if (kind == 8) for (int64_t i = 0; i < n; i++) ((float *)out)[i] = sqrtf(((const float *)p)[i]);
+  else for (int64_t i = 0; i < n; i++) ((double *)out)[i] = sqrt(((const double *)p)[i]);
+}
+/* lane 0 first, then each in order, from 0, with the scalar `+` */
+#define W_CASE_sum(k, T, U) case k: { U s = 0; for (int64_t i = 0; i < n; i++) s = (U)(s + ((const U *)p)[i]); memcpy(out, &s, sizeof s); return; }
+#define W_CASE_min_lane(k, T, U) case k: { T m = ((const T *)p)[0]; for (int64_t i = 1; i < n; i++) if (((const T *)p)[i] < m) m = ((const T *)p)[i]; memcpy(out, &m, sizeof m); return; }
+#define W_CASE_max_lane(k, T, U) case k: { T m = ((const T *)p)[0]; for (int64_t i = 1; i < n; i++) if (((const T *)p)[i] > m) m = ((const T *)p)[i]; memcpy(out, &m, sizeof m); return; }
+W_RT void w_simd_sum(void *out, int64_t kind, const void *p, int64_t n) { switch (kind) { W_LANES_INT(W_CASE_sum) W_LANES_FLOAT(W_CASE_sum) } }
+W_RT void w_simd_min_lane(void *out, int64_t kind, const void *p, int64_t n) { switch (kind) { W_LANES(W_CASE_min_lane) } }
+W_RT void w_simd_max_lane(void *out, int64_t kind, const void *p, int64_t n) { switch (kind) { W_LANES(W_CASE_max_lane) } }
+W_RT int64_t w_simd_count(const uint8_t *p, int64_t n) {
+  int64_t k = 0;
+  for (int64_t i = 0; i < n; i++) k += p[i] != 0;
+  return k;
+}
+W_RT bool w_simd_any(const uint8_t *p, int64_t n) {
+  for (int64_t i = 0; i < n; i++) if (p[i]) return true;
+  return false;
+}
+W_RT bool w_simd_all(const uint8_t *p, int64_t n) {
+  for (int64_t i = 0; i < n; i++) if (!p[i]) return false;
+  return true;
+}
+#define W_BY_SIZE(size, X) switch (size) { case 1: X(uint8_t) case 2: X(uint16_t) case 4: X(uint32_t) default: X(uint64_t) }
+W_RT void w_simd_splat(void *out, const void *p, int64_t size, int64_t n) {
+#define X(T) { T a = *(const T *)p; for (int64_t i = 0; i < n; i++) ((T *)out)[i] = a; return; }
+  W_BY_SIZE(size, X)
+#undef X
+}
+W_RT void w_simd_copy(void *out, const void *p, int64_t size) { memmove(out, p, (size_t)size); }
+W_RT void w_simd_choose(void *out, const uint8_t *m, const void *p, const void *q, int64_t size, int64_t n) {
+#define X(T) { T r[W_SIMD_MOST]; for (int64_t i = 0; i < n; i++) r[i] = m[i] ? ((const T *)p)[i] : ((const T *)q)[i]; memcpy(out, r, (size_t)n * sizeof(T)); return; }
+  W_BY_SIZE(size, X)
+#undef X
+}
+W_RT void w_simd_load_bytes(void *out, WStr *b, int64_t at, int64_t size, int64_t mask, const char *where) {
+  const unsigned char *q = w_simd_rd(b, at, size, where);
+  if (!mask) { memcpy(out, q, (size_t)size); return; }
+  for (int64_t i = 0; i < size; i++) ((uint8_t *)out)[i] = q[i] != 0;
+}
+W_RT void w_simd_load_list(void *out, void *l, int64_t at, int64_t size, int64_t n, const char *where) {
+  WListAny *a = (WListAny *)l;
+  if (at < 0 || at > a->len - n) w_panic_list_span(at, n, a->len, where);
+  memcpy(out, w_nth(a->data, at, size), (size_t)(n * size));
+}
+/* m lanes, picked from p's n and then, where there is a q, from its */
+W_RT void w_simd_shuffle(void *out, const char *p, const char *q, const int64_t *at, int64_t size, int64_t n, int64_t m, const char *where) {
+  char r[W_SIMD_MOST];
+  int64_t top = q ? 2 * n : n;
+  for (int64_t i = 0; i < m; i++) {
+    int64_t k = at[i];
+    if ((uint64_t)k >= (uint64_t)top) w_panic_simd_lane(k, n, q != NULL, where);
+    memcpy(r + i * size, k < n ? p + k * size : q + (k - n) * size, (size_t)size);
+  }
+  memcpy(out, r, (size_t)(m * size));
+}
+/* `how`: the kind of lane to make * 16 + the kind there is; what the scalar
+   conversion gives (cgen.lane_conversion) */
+W_RT void w_simd_convert(void *out, int64_t how, const void *p, int64_t n) {
+  double r[W_SIMD_MOST];
+  int64_t from = how & 15, to = how >> 4;
+  for (int64_t i = 0; i < n; i++) {
+    int64_t x = 0;
+    double f = 0;
+    bool real = from == 8 || from == 9;
+    switch (from) {
+#define X(k, T, U) case k: x = (int64_t)((const T *)p)[i]; break;
+      W_LANES_INT(X)
+#undef X
+      case 8: f = ((const float *)p)[i]; break;
+      case 9: f = ((const double *)p)[i]; break;
+      default: x = ((const uint8_t *)p)[i]; break;
+    }
+    if (to == 8) ((float *)r)[i] = real ? (float)f : from == 7 ? (float)(uint64_t)x : (float)x;
+    else if (to == 9) r[i] = real ? f : from == 7 ? w_u2f((uint64_t)x) : (double)x;
+    else {
+      if (real) x = w_f2i(f);
+      memcpy((char *)r + i * w_lane_size(to), &x, (size_t)w_lane_size(to));
+    }
+  }
+  memcpy(out, r, (size_t)(n * w_lane_size(to)));
+}
+W_RT void w_bytes_put_simd(WStr **p, int64_t at, const void *v, int64_t size, const char *where) { memcpy(w_simd_wr(p, at, size, where), v, (size_t)size); }
+W_RT void w_list_put_simd(void **p, int64_t at, const void *v, int64_t n, const char *where, const WElem *e) {
+  WListAny *l = (WListAny *)*p;
+  if (!w_rc_unique(&l->rc)) {
+    *p = w_list_slice(l, 0, l->len, e);
+    if (w_rc_dec(&l->rc)) w_release(l);
+    l = (WListAny *)*p;
+  }
+  if (at < 0 || at > l->len - n) w_panic_list_span(at, n, l->len, where);
+  memcpy(w_nth(l->data, at, e->size), v, (size_t)(n * e->size));
 }
 
 static uint64_t w_key_hash(void *k, const WPair *t) {
@@ -1462,10 +1689,10 @@ W_TLS_FN void w_type_show(WBuf *b, void *p, const WType *t, bool top) {
       return;
     }
     case WT_STRUCT: case WT_ENUM: w_case_show(b, p, w_type_case(p, t)); return;
-    case WT_ARRAY:
-      buf_puts(b, "[");
+    case WT_ARRAY: case WT_SIMD:
+      buf_puts(b, t->kind == WT_SIMD ? "simd([" : "[");
       for (int64_t i = 0; i < t->n; i++) { if (i) buf_puts(b, ", "); w_type_show(b, w_nth(p, i, t->a->size), t->a, false); }
-      buf_puts(b, "]");
+      buf_puts(b, t->kind == WT_SIMD ? "])" : "]");
       return;
     default: w_show(b, t->show, *(void **)p, 0);
   }
@@ -1520,7 +1747,7 @@ W_TLS_FN bool w_type_eq(void *p, void *q, const WType *t) {
     case WT_STR: case WT_BYTES: return Str_eq(*(WStr **)p, *(WStr **)q);
     case WT_POINTER: return *(void **)p == *(void **)q;
     case WT_STRUCT: case WT_SECRET: case WT_BITS: case WT_ENUM: return w_case_eq(p, q, t);
-    case WT_ARRAY:
+    case WT_ARRAY: case WT_SIMD:
       for (int64_t i = 0; i < t->n; i++) if (!w_type_eq(w_nth(p, i, t->a->size), w_nth(q, i, t->a->size), t->a)) return false;
       return true;
     case WT_LIST: case WT_MAP:
@@ -1580,7 +1807,7 @@ W_TLS_FN int w_type_cmp(void *p, void *q, const WType *t) {
     case WT_UNIT: return 0;
     case WT_STR: case WT_BYTES: return Str_cmp(*(WStr **)p, *(WStr **)q);
     case WT_STRUCT: case WT_SECRET: case WT_BITS: case WT_ENUM: return w_case_cmp(p, q, 0, t, false);
-    case WT_ARRAY:
+    case WT_ARRAY: case WT_SIMD:
       for (int64_t i = 0; i < t->n; i++) { int r = w_type_cmp(w_nth(p, i, t->a->size), w_nth(q, i, t->a->size), t->a); if (r) return w_cmp_res(r); }
       return 0;
     default: return w_cmp(t->cmp, *(void **)p, *(void **)q, 0);
@@ -5778,7 +6005,8 @@ W_RT void w_sock_release_fd(int fd) {
     WFdState *st = &w_fds[fd];
     w_fd_lock(st);
     st->r = st->w = NULL; st->rt = st->wt = NULL;
-    st->rready = st->wready = st->registered = st->ended = 0;
+    st->rready = st->wready = st->registered = 0;
+    __atomic_store_n(&st->ended, 0, __ATOMIC_RELEASE);   /* w_conn_drained reads it without the lock */
     w_fd_unlock(st);
   }
   if (fd >= 0) close(fd);
@@ -6143,7 +6371,7 @@ static int w_conn_drained(WCap *c, int fd) {
   (void)c; (void)fd;
   return 0;
 #else
-  return c->drained && !c->tls && fd < W_MAX_FD && !__atomic_load_n(&w_fds[fd].ended, __ATOMIC_ACQUIRE);
+  return __atomic_load_n(&c->drained, __ATOMIC_RELAXED) && !c->tls && fd < W_MAX_FD && !__atomic_load_n(&w_fds[fd].ended, __ATOMIC_ACQUIRE);
 #endif
 }
 W_RT WIo Cap_conn_read_until(WCap *c, int64_t at, int64_t ms) {
@@ -6158,7 +6386,7 @@ W_RT WIo Cap_conn_read_until(WCap *c, int64_t at, int64_t ms) {
     char *buf = w_read_buf();
     ssize_t n = w_conn_drained(c, fd) ? -1 : w_conn_step(c, fd, 0, buf, W_READ_BYTES, &dir, err, sizeof err);
     if (n >= 0 && !w_sock_closing(c)) {
-      c->drained = n > 0 && n < W_READ_BYTES && !c->tls;
+      __atomic_store_n(&c->drained, n > 0 && n < W_READ_BYTES && !c->tls, __ATOMIC_RELAXED);
       r = io_ok(Str_from(buf, n));
       break;
     }
@@ -6168,7 +6396,7 @@ W_RT WIo Cap_conn_read_until(WCap *c, int64_t at, int64_t ms) {
       if (wr == -2) { cancelled = 1; break; }
       if (wr == -4) { r = w_timed_out(ms); break; }
       if (wr < 0) { r = io_err(2, "another task is already reading this connection"); break; }
-      c->drained = 0;
+      __atomic_store_n(&c->drained, 0, __ATOMIC_RELAXED);
       continue;
     }
     r = w_sock_closing(c) ? io_err(2, "connection is closed") : io_err(2, err);
@@ -7661,6 +7889,341 @@ __attribute__((noreturn)) W_RT void w_cb_fatal(WCatch *c, const char *where) {
   snprintf(m, n, "in a callback from C: %s", c->msg);
   w_fatal_c(m, c->where ? c->where : where);
 }
+#ifndef LIMEN_WASM
+/* ---------- C functions the own backend calls ----------
+   A call of a `foreign` function from a description of it (WFfi), which
+   cgen would write as C: the arguments become C values, those go where the
+   machine's C passes them, and the results come back. The call itself is one
+   of a few C types that fill every argument register, and the stack where
+   there are more, so that C puts everything in its place: a function reads
+   only what it was declared with. */
+#if defined(__x86_64__)
+#define W_FFI_INTS 6
+#else
+#define W_FFI_INTS 8
+#endif
+/* What a kind's low bits say is its size in C. A struct is W_FFI_STRUCT, its
+   fields in a table. */
+#define W_FFI_SIZE(k) ((k) & 15)
+#define W_FFI_IS_FLOAT(k) (((k) & ~15) == 0x20)
+typedef struct {
+  uint64_t g[8]; double f[8]; uint64_t s[24];
+  int64_t ng, nf, ns;                   /* used: registers, and bytes of the stack */
+  union { uint64_t w[8]; double d[8]; } v[17]; /* C's memory for each parameter, and last for the result */
+} WFfiCall;
+typedef struct { WBlock h; const WFfi *d; WFfiCall c; } WFfiJob;
+static int64_t w_ffi_round(int64_t n, int64_t to) { return (n + to - 1) / to * to; }
+/* A Limen value at `v` as C has it in memory, at `c`, and back. A Str or
+   Bytes is lent; one that comes from C is copied. */
+static void w_ffi_to_c(int64_t kind, const void *v, void *c) {
+  switch (kind) {
+  case W_FFI_BOOL: { int b = *(const bool *)v ? 1 : 0; memcpy(c, &b, sizeof b); break; }
+  case W_FFI_STR: case W_FFI_BYTES: { const char *p = (*(WStr *const *)v)->data; memcpy(c, &p, sizeof p); break; }
+  default: memcpy(c, v, (size_t)W_FFI_SIZE(kind));
+  }
+}
+static void w_ffi_from_c(int64_t kind, const void *c, void *v) {
+  switch (kind) {
+  case W_FFI_BOOL: { int b; memcpy(&b, c, sizeof b); *(bool *)v = b != 0; break; }
+  case W_FFI_STR: { const char *p; memcpy(&p, c, sizeof p); *(WStr **)v = w_ffi_str(p); break; }
+  default: memcpy(v, c, (size_t)W_FFI_SIZE(kind));
+  }
+}
+/* The size of the C struct `a` describes; with `to`, one is copied there as
+   well, to C or from it. */
+static int64_t w_ffi_struct(const WFfiArg *a, const void *from, void *to, bool to_c) {
+  const WFfiField *fs = (const WFfiField *)a->p;
+  int64_t at = 0, align = 1;
+  for (int64_t i = 0; i < a->n; i++) {
+    int64_t k = fs[i].kind, n = W_FFI_SIZE(k);
+    at = w_ffi_round(at, n);
+    if (n > align) align = n;
+    if (to && to_c) w_ffi_to_c(k, (const char *)from + fs[i].off, (char *)to + at);
+    else if (to) w_ffi_from_c(k, (const char *)from + at, (char *)to + fs[i].off);
+    at += n;
+  }
+  return w_ffi_round(at, align);
+}
+static void w_ffi_value(const WFfiArg *a, const void *from, void *to, bool to_c) {
+  if (a->kind == W_FFI_STRUCT) (void)w_ffi_struct(a, from, to, to_c);
+  else if (to_c) w_ffi_to_c(a->kind, from, to);
+  else w_ffi_from_c(a->kind, from, to);
+}
+/* A number in C's memory as the 64 bits a register has. */
+static uint64_t w_ffi_word(int64_t kind, const void *c) {
+  switch (kind) {
+  case 0x01: { int8_t x; memcpy(&x, c, 1); return (uint64_t)(int64_t)x; }
+  case 0x02: { int16_t x; memcpy(&x, c, 2); return (uint64_t)(int64_t)x; }
+  case 0x04: case W_FFI_BOOL: { int32_t x; memcpy(&x, c, 4); return (uint64_t)(int64_t)x; }
+  case 0x11: { uint8_t x; memcpy(&x, c, 1); return x; }
+  case 0x12: { uint16_t x; memcpy(&x, c, 2); return x; }
+  case 0x14: case W_FFI_F32: { uint32_t x; memcpy(&x, c, 4); return x; }
+  default: { uint64_t x; memcpy(&x, c, 8); return x; }
+  }
+}
+/* `n` bytes on the stack. A word of its own each, but for Apple's arm64. */
+static void w_ffi_push(WFfiCall *c, const void *p, int64_t n, bool rest) {
+#if defined(__APPLE__) && defined(__aarch64__)
+  int64_t align = rest || n >= 8 ? 8 : n;
+#else
+  int64_t align = 8;
+  (void)rest;
+#endif
+  c->ns = w_ffi_round(c->ns, align);
+  memcpy((char *)c->s + c->ns, p, (size_t)n);
+  c->ns = w_ffi_round(c->ns + n, align);
+}
+/* `rest`: an argument for a variadic function's `...`. */
+static void w_ffi_pass(WFfiCall *c, uint64_t w, int64_t size, bool isfloat, bool rest) {
+#if defined(__APPLE__) && defined(__aarch64__)
+  if (rest) { w_ffi_push(c, &w, 8, true); return; }
+#endif
+  if (isfloat && c->nf < 8) memcpy(&c->f[c->nf++], &w, 8);
+  else if (!isfloat && c->ng < W_FFI_INTS) c->g[c->ng++] = w;
+  else w_ffi_push(c, &w, size, rest);
+}
+/* Whether a struct is all floats of one kind, at most four: arm64 passes
+   those in float registers of their own. */
+static bool w_ffi_floats(const WFfiArg *a) {
+  const WFfiField *fs = (const WFfiField *)a->p;
+  if (a->n > 4 || !W_FFI_IS_FLOAT(fs[0].kind)) return false;
+  for (int64_t i = 1; i < a->n; i++) if (fs[i].kind != fs[0].kind) return false;
+  return true;
+}
+/* Whether each word of a struct of 16 bytes at most holds only floats: what
+   x86-64 passes in float registers. */
+static void w_ffi_classes(const WFfiArg *a, bool isfloat[2]) {
+  const WFfiField *fs = (const WFfiField *)a->p;
+  int64_t at = 0;
+  isfloat[0] = isfloat[1] = true;
+  for (int64_t i = 0; i < a->n; i++) {
+    int64_t n = W_FFI_SIZE(fs[i].kind);
+    at = w_ffi_round(at, n);
+    if (!W_FFI_IS_FLOAT(fs[i].kind)) isfloat[at / 8] = false;
+    at += n;
+  }
+}
+static void w_ffi_pass_struct(WFfiCall *c, const WFfiArg *a, const uint64_t *w) {
+  int64_t size = w_ffi_struct(a, NULL, NULL, true), words = (size + 7) / 8;
+#if defined(__x86_64__)
+  bool isfloat[2];
+  if (size <= 16) {
+    w_ffi_classes(a, isfloat);
+    int64_t nf = 0;
+    for (int64_t i = 0; i < words; i++) nf += isfloat[i];
+    if (c->nf + nf <= 8 && c->ng + words - nf <= W_FFI_INTS) {
+      for (int64_t i = 0; i < words; i++) w_ffi_pass(c, w[i], 8, isfloat[i], false);
+      return;
+    }
+  }
+  w_ffi_push(c, w, words * 8, false);
+#else
+  if (w_ffi_floats(a)) {
+    int64_t n = W_FFI_SIZE(((const WFfiField *)a->p)[0].kind);
+    if (c->nf + a->n > 8) {
+      c->nf = 8;
+      w_ffi_push(c, w, size, false);
+      return;
+    }
+    for (int64_t i = 0; i < a->n; i++) w_ffi_pass(c, w_ffi_word(n == 4 ? W_FFI_F32 : W_FFI_F64, (const char *)w + i * n), n, true, false);
+  } else if (size > 16) w_ffi_pass(c, (uint64_t)(uintptr_t)w, 8, false, false);
+  else if (c->ng + words <= W_FFI_INTS) for (int64_t i = 0; i < words; i++) w_ffi_pass(c, w[i], 8, false, false);
+  else { c->ng = W_FFI_INTS; w_ffi_push(c, w, words * 8, false); }
+#endif
+}
+/* How a result comes back: in which registers, or in memory. */
+typedef struct { uint64_t a, b; } WFfiII;
+typedef struct { double a, b; } WFfiFF;
+typedef struct { uint64_t a; double b; } WFfiIF;
+typedef struct { double a; uint64_t b; } WFfiFI;
+typedef struct { double a, b, c, d; } WFfiF4;
+typedef struct { uint64_t w[8]; } WFfiMem;
+#if defined(__x86_64__)
+/* (`...`, so that the number of float registers goes along, which a variadic
+   function reads) */
+#define W_FFI_TYPE(R, ...) (R (*)(uint64_t, ...))
+#define W_FFI_REGS g[0], g[1], g[2], g[3], g[4], g[5], f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]
+#else
+#define W_FFI_G8 uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t
+#define W_FFI_TYPE(R, ...) (R (*)(W_FFI_G8, double, double, double, double, double, double, double, double __VA_ARGS__))
+#define W_FFI_REGS g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7], f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]
+#define W_FFI_MORE , W_FFI_G8, W_FFI_G8, W_FFI_G8
+#endif
+#define W_FFI_S8(i) s[i], s[i + 1], s[i + 2], s[i + 3], s[i + 4], s[i + 5], s[i + 6], s[i + 7]
+#define W_FFI_CALL(R, to) do { \
+    R r_ = c->ns == 0 ? (W_FFI_TYPE(R) fn)(W_FFI_REGS) : (W_FFI_TYPE(R, W_FFI_MORE) fn)(W_FFI_REGS, W_FFI_S8(0), W_FFI_S8(8), W_FFI_S8(16)); \
+    memcpy(to, &r_, sizeof r_); \
+  } while (0)
+/* Call `fn`; the result, as C has it in memory, is at `r`. */
+static void w_ffi_invoke(void *fn, WFfiCall *c, const WFfiArg *ret, uint64_t *r) {
+  const uint64_t *g = c->g, *s = c->s;
+  const double *f = c->f;
+  if (ret->kind != W_FFI_STRUCT) {
+    if (W_FFI_IS_FLOAT(ret->kind)) W_FFI_CALL(WFfiFF, r);
+    else W_FFI_CALL(WFfiII, r);
+    return;
+  }
+  int64_t size = w_ffi_struct(ret, NULL, NULL, true);
+#if defined(__x86_64__)
+  bool isfloat[2];
+  /* (in memory whose address was the first argument) */
+  if (size > 16) { WFfiII at; W_FFI_CALL(WFfiII, &at); return; }
+  w_ffi_classes(ret, isfloat);
+  if (isfloat[0] && isfloat[1]) W_FFI_CALL(WFfiFF, r);
+  else if (isfloat[0]) W_FFI_CALL(WFfiFI, r);
+  else if (isfloat[1] && size > 8) W_FFI_CALL(WFfiIF, r);
+  else W_FFI_CALL(WFfiII, r);
+#else
+  if (w_ffi_floats(ret)) {
+    double d[4];
+    W_FFI_CALL(WFfiF4, d);
+    int64_t n = W_FFI_SIZE(((const WFfiField *)ret->p)[0].kind);
+    for (int64_t i = 0; i < ret->n; i++) memcpy((char *)r + i * n, &d[i], (size_t)n);
+  } else if (size > 16) W_FFI_CALL(WFfiMem, r);
+  else W_FFI_CALL(WFfiII, r);
+#endif
+}
+static void w_ffi_begin(WFfiCall *c, const WFfiArg *ret) {
+  c->ng = c->nf = c->ns = 0;
+#if defined(__x86_64__)
+  if (ret->kind == W_FFI_STRUCT && w_ffi_struct(ret, NULL, NULL, true) > 16) c->g[c->ng++] = (uint64_t)(uintptr_t)c->v[16].w;
+#else
+  (void)ret;
+#endif
+}
+/* The arguments, `a` the addresses of Limen's. A blocking call's job keeps
+   the text and bytes it is lent. */
+static void w_ffi_args(const WFfi *d, WFfiCall *c, void **a, WBlock *job, const char *where) {
+  w_ffi_begin(c, &d->ret);
+  for (int64_t i = 0; i < d->n; i++) {
+    const WFfiArg *p = &d->args[i];
+    bool rest = d->fixed >= 0 && i >= d->fixed;
+    uint64_t *w = c->v[i].w;
+    const void *at = NULL;
+    switch (p->how) {
+    case W_FFI_OUT:
+      w[0] = 0;
+      at = w;
+      break;
+    case W_FFI_PLACE:
+      if (p->kind == W_FFI_BYTES) {
+        WStr **s = (WStr **)*a++;
+        at = Bytes_data_mut(s);
+        if (job) (void)w_block_keep(job, *s);
+      } else {
+        w_ffi_value(p, *a++, w, true);
+        at = w;
+      }
+      break;
+    case W_FFI_CALLBACK: at = p->p; break;
+    case W_FFI_KEPT: at = ((void *const *)p->p)[w_kept_slot(*(WChan **)*a++, where)]; break;
+    default: {
+      void *v = *a++;
+      if (job && (p->kind == W_FFI_STR || p->kind == W_FFI_BYTES)) (void)w_block_keep(job, *(WStr **)v);
+      w_ffi_value(p, v, w, true);
+      if (p->kind == W_FFI_STRUCT) w_ffi_pass_struct(c, p, w);
+      else if (rest && p->kind == W_FFI_F32) {
+        float x;
+        memcpy(&x, w, 4);
+        double y = x;
+        memcpy(w, &y, 8);
+        w_ffi_pass(c, w[0], 8, true, true);
+      } else w_ffi_pass(c, w_ffi_word(p->kind, w), W_FFI_SIZE(p->kind), W_FFI_IS_FLOAT(p->kind), rest);
+      continue;
+    }
+    }
+    w_ffi_pass(c, (uint64_t)(uintptr_t)at, 8, false, rest);
+  }
+}
+/* What C left, as Limen's values: the places it was lent, the result, and
+   the out-parameters. */
+static void w_ffi_results(void *out, const WFfi *d, WFfiCall *c, void **a, WBlock *job) {
+  for (int64_t i = 0; i < d->n; i++) {
+    const WFfiArg *p = &d->args[i];
+    if (p->how == W_FFI_OUT) w_ffi_from_c(p->kind, c->v[i].w, (char *)out + p->off);
+    else if (p->how != W_FFI_CALLBACK) {
+      void *v = *a++;
+      if (p->how == W_FFI_PLACE && p->kind != W_FFI_BYTES) w_ffi_value(p, c->v[i].w, v, false);
+    }
+  }
+  if (job && d->ret.kind == W_FFI_STR) *(WStr **)((char *)out + d->ret.off) = w_block_str(job);
+  else if (d->ret.kind) w_ffi_value(&d->ret, c->v[16].w, (char *)out + d->ret.off, false);
+}
+static void w_ffi_job_run(WBlock *b) {
+  WFfiJob *j = (WFfiJob *)b;
+  w_ffi_invoke(j->d->fn, &j->c, &j->d->ret, j->c.v[16].w);
+  if (j->d->ret.kind == W_FFI_STR) b->res = w_ffi_str((const char *)(uintptr_t)j->c.v[16].w[0]);
+}
+W_RT void w_ffi_call(void *out, const WFfi *d, WCap *cap, const char *where, void *a0, void *a1, void *a2, void *a3, void *a4, void *a5, void *a6, void *a7, void *a8, void *a9, void *a10, void *a11, void *a12, void *a13, void *a14, void *a15) {
+  void *a[16] = { a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15 };
+  if (cap) w_foreign_check(cap, d->lib, where);
+  if (d->blocking) {
+    WFfiJob *j __attribute__((cleanup(w_block_end))) = (WFfiJob *)w_block_new(sizeof(WFfiJob), w_ffi_job_run);
+    j->d = d;
+    w_ffi_args(d, &j->c, a, &j->h, where);
+    w_block_wait(&j->h);
+    w_ffi_results(out, d, &j->c, a, &j->h);
+    return;
+  }
+  WFfiCall c;
+  w_ffi_args(d, &c, a, NULL, where);
+  if (d->lends) {
+    /* the Foreign value for callbacks that take one, kept on the task's fiber */
+    WFiber *f = w_current();
+    WCap *was = f->cb_foreign;
+    f->cb_foreign = cap;
+    w_ffi_invoke(d->fn, &c, &d->ret, c.v[16].w);
+    f->cb_foreign = was;
+  } else w_ffi_invoke(d->fn, &c, &d->ret, c.v[16].w);
+  w_ffi_results(out, d, &c, a, NULL);
+}
+/* C calls a callback: a few instructions the own backend writes for each put
+   the argument registers at `g` and `f` and come here, with the address of
+   the arguments on the stack. A kept one sends its arguments; any other calls
+   the Limen function under a panic boundary of its own. Nothing may unwind
+   through C's frames, so a panic there ends the program (w_cb_fatal), and so
+   does waiting (see w_park). */
+W_RT uint64_t w_ffi_called(const WFfiBack *b, const uint64_t *g, const double *f, const char *stack) {
+  int64_t ng = 0, nf = 0;
+  uint64_t v[16];
+  WFfiCall c;
+  WFiber *me = NULL;
+  const char *was = NULL;
+  c.ng = c.nf = c.ns = 0;
+  if (b->slot < 0) {
+    me = w_cb_fiber(b->where);
+    was = me->in_cb;
+    me->in_cb = b->where;
+    if (b->foreign) c.g[c.ng++] = (uint64_t)(uintptr_t)Cap_dup(me->cb_foreign);
+  }
+  for (int64_t i = 0; i < b->n; i++) {
+    int64_t k = b->params[i].kind;
+    uint64_t w;
+    if (W_FFI_IS_FLOAT(k) && nf < 8) memcpy(&w, &f[nf++], 8);
+    else if (!W_FFI_IS_FLOAT(k) && ng < W_FFI_INTS) w = g[ng++];
+    else { memcpy(&w, stack, 8); stack += 8; }
+    if (b->slot >= 0) { w_ffi_from_c(k, &w, (char *)v + b->params[i].off); continue; }
+    uint64_t x = 0;
+    w_ffi_from_c(k, &w, &x);
+    w_ffi_pass(&c, k == W_FFI_BOOL || k == W_FFI_STR ? x : w_ffi_word(k, &x), W_FFI_SIZE(k), W_FFI_IS_FLOAT(k), false);
+  }
+  if (b->slot >= 0) { w_kept_send(b->slot, v); return 0; }
+  const WFfiArg ret = { b->ret, 0, 0, 0, NULL };
+  uint64_t r[2] = { 0, 0 };
+  WCatch k;
+  w_catch_init(&k);
+  WCatch **slot = &me->catch_top;
+  if (_setjmp(k.jb) == 0) {
+    WCatch *guard __attribute__((cleanup(w_catch_land), unused)) = &k;
+    *slot = &k;
+    w_ffi_invoke(b->fn, &c, &ret, r);
+    *slot = k.prev;
+    w_catch_end(&k);
+  } else w_cb_fatal(&k, b->where);
+  me->in_cb = was;
+  return b->ret == W_FFI_BOOL ? (r[0] & 0xff) != 0 : r[0];
+}
+#endif /* !LIMEN_WASM */
 W_RT WStr *w_ffi_copy(int64_t p, int64_t n, const char *where) {
   if (n < 0) { char m[128]; snprintf(m, sizeof m, "foreign.copy: negative length %lld", (long long)n); w_panic_c(m, where); }
   if (p == 0 && n > 0) w_panic_c("foreign.copy: null pointer", where);

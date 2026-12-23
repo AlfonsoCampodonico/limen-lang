@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "simd-places.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "simd([27.5, 28.5, 29.5, 30.5, 31.5, 32.5, 33.5, 34.5]) Small { v: simd([0.5, 1.5]), n: 7 }\nsimd([2.0, 3.0, 4.0, 5.0]) Big { name: \"b\", v: simd([1, 4, 9, 16]), m: simd([false, false, false, true]) } Big { name: \"b\", v: simd([1, 2, 3, 4]), m: simd([false, false, false, false]) } false true\n[simd([-1.0, -2.0, -3.0, -4.0]), simd([2.0, 3.0, 4.0, 5.0]), simd([2.0, 6.0, 12.0, 20.0]), simd([0.25, 0.25, 0.25, 0.25])] 3 true false [simd([0.25, 0.25, 0.25, 0.25]), simd([2.0, 6.0, 12.0, 20.0])] [simd([2.0, 3.0, 4.0, 5.0]), simd([2.0, 6.0, 12.0, 20.0])]\nSome(simd([-1.0, -2.0, -3.0, -4.0])) None 7 [-10.0, 14.0, 40.0, 1.0] 2 simd([3.25, 7.25, 13.25, 21.25])\n[simd([-1.0, -2.0, -3.0, -4.0])] Ok(simd([2.0, 3.0, 4.0, 5.0])) Err(\"none\")\n{\"a\": simd([3.0, 5.0, 7.0, 9.0]), \"b\": simd([2.0, 3.0, 4.0, 5.0])} Some(simd([3.0, 5.0, 7.0, 9.0])) None [simd([3.0, 5.0, 7.0, 9.0]), simd([2.0, 3.0, 4.0, 5.0])] true\npoint 3.0 simd([1.0, 2.0]) Point(simd([1.0, 2.0])) false\nbox x 4.0 simd([1.0, 2.0, 3.0, 4.0]) Box(simd([1.0, 2.0, 3.0, 4.0]), \"x\") true\nempty Empty false\nsimd([1.0, 2.0, 3.0, 4.0]) simd([1, 1, 1, 1]) (simd([1.0, 2.0, 3.0, 4.0]), simd([1, 1, 1, 1]))\n[simd([1, 2]), simd([3, 4]), simd([5, 6])] 4 [simd([1, 2]), simd([3, 4]), simd([5, 6])] Some(simd([5, 6])) None true\nsimd([12.0, 14.0, 16.0, 18.0])\nsimd([2.0, 8.0, 18.0, 32.0])\n76\nsent\ngot Some(simd([0.0, 0.0, 0.0, 0.0]))\n[simd([0.0, 0.0, 0.0, 0.0]), simd([1.0, 2.0, 3.0, 4.0]), simd([2.0, 4.0, 6.0, 8.0])]\nsimd([1.0, 4.0, 9.0, 16.0])\nsimd([1.5, 1.5, 1.5, 1.5])\n",
+  "stderr": "",
+  "exit": 0
+}

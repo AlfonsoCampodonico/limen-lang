@@ -1154,11 +1154,6 @@ struct Built {
 fn built(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, or_eval: Bool) -> Result[Built, Int] {
     let (out, err, fs) = (cx.out, cx.err, cx.fs)
     let n = { native.setting(env, cx.place) with target: m.on }
-    // (LIMEN_BACKEND=native: to test it on a Mac)
-    if m.quick && target.platform(None, exec, env).0 != "linux" && n.var("LIMEN_BACKEND") != "native" {
-        err.write("limen: --quick works only on Linux for now; build without it on this machine\n")
-        return Err(2)
-    }
     let builder = native.Builder { setting: n, exec, fs, dev: m.dev, fuzz: m.fuzz, runtime: sources.runtime(), header: sources.runtime_header(), tls_text: sources.tls(), ui_mac: sources.ui_mac(), ui_gtk: sources.ui_gtk(), mimalloc: sources.mimalloc(), quick: false, made_for: "", library_of, tests: m.for_test, say: |s| err.write(s), nonce: "{rand.int(0, 1 << 30)}-{rand.int(0, 1 << 30)}" }
     let exe = output(file, m)
     // an unchanged program's build is found by its stamp, without its C
@@ -1330,8 +1325,8 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, or
         } else if or_eval {
             no_compiler()
         } else {
-            let own = native_for(n, None, exec, env).starts_with("Linux")
-            let code = need_cc(err, n, if own && (m.dev || m.quick) && units_build(n, m) { "a program that uses `Simd`, calls C libraries, or uses OpenSSL 3 or SQLite where they are not installed," } else { "this build" })
+            let own = native_for(n, None, exec, env) != ""
+            let code = need_cc(err, n, if own && (m.dev || m.quick) && units_build(n, m) { "a program that opens windows, or uses OpenSSL 3, SQLite or a C library that is not installed," } else { "this build" })
             if own && !m.dev && !m.quick && !m.tests {
                 err.print("limen: a `--quick` or `--dev` build needs none")
             }

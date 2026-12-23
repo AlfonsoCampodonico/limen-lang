@@ -1,6 +1,6 @@
 // QUIC version 1 (RFC 9000, 9001 and 9002), the transport HTTP/3 runs on,
 // written in Limen over UDP sockets: packets and their protection, streams,
-// flow control, loss recovery, congestion control (CUBIC) and clients that
+// flow control, loss recovery, congestion control (BBR) and clients that
 // change address. OpenSSL does the TLS 1.3 handshake, so trust and
 // certificates work as they do for `Net.connect_tls`. Experimental: it may
 // change in any release (SPEC.md section 20).
@@ -733,6 +733,7 @@ enum Item {
 
 struct Sent {
     at: Int,
+    mark: Mark,
     size: Int,
     items: List[Item],
 }
@@ -807,32 +808,586 @@ struct Flow {
     released: Bool,
 }
 
-// How the congestion window grows: CUBIC (RFC 9438), with a slow start that
-// ends when round trips get longer (HyStart++, RFC 9406).
-struct Growth {
-    window: Int,
-    threshold: Int,
-    // the window that was too large, when growing back to it began (0 for
-    // not yet), and how many ms later it is reached
-    top: Int,
-    since: Int,
-    reach: Int,
-    // the window Reno would have, and the part of a byte that is left over
-    reno: Float,
-    rest: Float,
-    // slow start's round: the packet number that ends it, its shortest
-    // round trip and how many were measured, and the round before's
-    round: Int,
-    low: Int,
-    seen: Int,
-    before: Int,
-    // rounds since they got longer, and the round trip that was (0 for not)
-    wary: Int,
-    wary_low: Int,
+// ---------- how fast to send ----------
+
+// What the connection sends keeps to what its path delivers: BBR version 3
+// (draft-ietf-ccwg-bbr). It measures the two things a path is made of, the
+// rate at which data arrives and the shortest round trip, and sends at that
+// rate with about as much on its way as the path holds. Now and then it
+// sends a little faster, to see if there is room for more, and then slower,
+// so that no queue stays behind. A lost packet alone says little: radio
+// links lose some of them without being full. Many lost in a round trip
+// mean that less may be on its way, and any do while a queue builds up,
+// which is what a full path looks like and what others that use it cause.
+//
+// Times are in microseconds here, and rates in bytes per microsecond.
+enum Phase {
+    // send faster and faster, until more no longer arrives, then let the
+    // queue this made drain
+    Startup,
+    Drain,
+    // the cycle after that: slower than the path, as fast as it, with it
+    // full again, and faster
+    Down,
+    Cruise,
+    Refill,
+    Up,
+    // little for a moment, to see how long an empty path takes
+    Rest,
 }
 
-fn growth() -> Growth {
-    Growth { window: 10 * datagram_size(), threshold: 1 << 40, top: 0, since: 0, reach: 0, reno: 0.0, rest: 0.0, round: 0, low: 1 << 40, seen: 0, before: 0, wary: 0, wary_low: 0 }
+// What a probe's acknowledgements are about: nothing, the round before the
+// faster one, its first, the ones with its results and its last
+enum Feedback {
+    Nothing,
+    Refilling,
+    Starting,
+    Results,
+    Stopping,
+}
+
+// How things stood when a packet left.
+struct Mark {
+    at: Int,
+    // what had arrived by then, when the last of that did, and when the
+    // packet that told so had left
+    arrived: Int,
+    arrived_at: Int,
+    from: Int,
+    // on its way with this packet, and lost by then
+    flying: Int,
+    lost: Int,
+    // there was less to send than the path would have taken
+    idle: Bool,
+}
+
+struct Model {
+    phase: Phase,
+    feedback: Feedback,
+    // bytes that arrived, and were lost, in all, when the last arrived, and
+    // when the newest packet known to have arrived had left
+    arrived: Int,
+    arrived_at: Int,
+    from: Int,
+    lost: Int,
+    // there was too little to send until this much arrives (0 for not)
+    idle_to: Int,
+    // since the last look: bytes arrived and lost, and the newest packet
+    fresh: Int,
+    gone: Int,
+    newest: Option[Mark],
+    // round trips, counted by what arrives: where this one ends, whether
+    // one just did, how many there were, and since the last probe
+    round_to: Int,
+    turned: Bool,
+    rounds: Int,
+    since: Int,
+    // the largest rate of the cycle before and of this one, a bound on it
+    // for now, and the rate to go by
+    rate_was: Float,
+    rate_is: Float,
+    rate_low: Float,
+    rate: Float,
+    // how fast to send, and how much may be on its way
+    pace: Float,
+    window: Int,
+    // the shortest round trip and when it was, the shortest of the last
+    // seconds, until when to rest for it (0 for not yet), and whether a
+    // round of rest is over
+    least: Int,
+    least_at: Int,
+    recent: Int,
+    recent_at: Int,
+    stale: Bool,
+    rest_to: Int,
+    rested: Bool,
+    window_was: Int,
+    // sending starts again after a pause
+    resumed: Bool,
+    // the path is full: the largest rate, for this many rounds
+    full: Bool,
+    full_now: Bool,
+    full_rate: Float,
+    full_rounds: Int,
+    // the most that may be on its way, from probes and for now
+    high: Int,
+    low: Int,
+    high_was: Int,
+    // the round by which losses are counted: where it ends, the best rate
+    // and volume in it, the bytes and packets lost
+    lost_to: Int,
+    best_rate: Float,
+    best_in: Int,
+    lost_in: Int,
+    lost_n: Int,
+    // round trips as they are lately, and their longest in this round and
+    // in the last
+    smooth: Int,
+    long: Int,
+    long_was: Int,
+    // the cycle: when the phase began, how long until the next probe,
+    // whether this one still counts, and how `high` grows in it
+    began: Int,
+    wait: Int,
+    probing: Bool,
+    up_step: Int,
+    up_have: Int,
+    up_rounds: Int,
+    // what arrives at once, more than the rate explains: since when, the
+    // bytes, and the most in the last rounds and those before
+    extra_at: Int,
+    extra: Int,
+    extra_is: Int,
+    extra_was: Int,
+    extra_round: Int,
+}
+
+// No bound.
+fn endless() -> Int {
+    1 << 40
+}
+
+fn model() -> Model {
+    Model { phase: Startup, feedback: Nothing, arrived: 0, arrived_at: 0, from: 0, lost: 0, idle_to: 0, fresh: 0, gone: 0, newest: None, round_to: 0, turned: false, rounds: 0, since: 0, rate_was: 0.0, rate_is: 0.0, rate_low: 1.0e12, rate: 0.0, pace: 0.0, window: 10 * datagram_size(), least: endless(), least_at: 0, recent: endless(), recent_at: 0, stale: false, rest_to: 0, rested: false, window_was: 0, resumed: false, full: false, full_now: false, full_rate: 0.0, full_rounds: 0, high: endless(), low: endless(), high_was: endless(), lost_to: 0, best_rate: 0.0, best_in: 0, lost_in: 0, lost_n: 0, smooth: 0, long: 0, long_was: 0, began: 0, wait: 0, probing: false, up_step: endless(), up_have: 0, up_rounds: 0, extra_at: 0, extra: 0, extra_is: 0, extra_was: 0, extra_round: 0 }
+}
+
+// The largest rate seen of late.
+fn most(self: Model) -> Float {
+    if self.rate_was > self.rate_is { self.rate_was } else { self.rate_is }
+}
+
+fn cycling(self: Model) -> Bool {
+    match self.phase {
+        Down | Cruise | Refill | Up => true,
+        _ => false,
+    }
+}
+
+// The bytes a path of `rate` holds, `gain` times: at least what is sent at
+// once, a millisecond's worth, three times.
+fn holds(self: Model, rate: Float, gain: Float, mtu: Int) -> Int {
+    if self.least == endless() {
+        return 10 * mtu
+    }
+    let once = (self.pace * 1000.0).to_int().max(2 * mtu).min(65536)
+    let n = (gain * rate * self.least.to_float()).to_int().max(3 * once).max(4 * mtu)
+    if self.phase == Up { n + 2 * mtu } else { n }
+}
+
+// A packet of `size` bytes leaves, with `flying` on their way before it.
+fn leaves(mut self: Model, at: Int, size: Int, flying: Int) -> Mark {
+    if flying == 0 {
+        self.from = at
+        self.arrived_at = at
+        if self.idle_to > 0 {
+            self.resumed = true
+            self.extra_at = at
+            self.extra = 0
+            if self.cycling() {
+                self.pace = self.rate
+            } else if self.phase == Rest {
+                self.end_rest(at)
+            }
+        }
+    }
+    Mark { at, arrived: self.arrived, arrived_at: self.arrived_at, from: self.from, flying: flying + size, lost: self.lost, idle: self.idle_to > 0 }
+}
+
+// There is nothing more to send, though the path would take it: rates
+// measured now say nothing of the path.
+fn runs_dry(mut self: Model, flying: Int) {
+    self.idle_to = (self.arrived + flying).max(1)
+}
+
+// A packet arrived.
+fn arrives(mut self: Model, m: Mark, size: Int, at: Int) {
+    self.arrived = self.arrived + size
+    self.arrived_at = at
+    self.fresh = self.fresh + size
+    let newer = match self.newest {
+        Some(n) => m.arrived > n.arrived || (m.arrived == n.arrived && m.at >= n.at),
+        None => true,
+    }
+    if newer {
+        self.newest = Some(m)
+        self.from = m.at
+    }
+}
+
+// Is that much lost, of what was on its way, more than the path may lose by
+// itself? With a queue on it two in a hundred are, as for others that use
+// it, and without one fifteen: a path that drops what is too fast without
+// making it wait drops a fifth when it is sent a quarter too much.
+fn too_many(self: Model, lost: Int, flying: Int, mtu: Int) -> Bool {
+    if self.queued() { lost * 50 > flying } else { lost > 3 * mtu && lost * 100 > flying * 15 }
+}
+
+// Do packets wait on the path? Round trips are longer than the shortest
+// then, by more than the clocks and tasks of two machines explain.
+fn queued(self: Model) -> Bool {
+    self.long.max(self.long_was) > self.least + (self.least / 8).max(3000)
+}
+
+// A packet was lost.
+fn goes_missing(mut self: Model, m: Mark, size: Int, at: Int, mtu: Int) {
+    self.lost = self.lost + size
+    self.gone = self.gone + size
+    self.lost_in = self.lost_in + size
+    self.lost_n = self.lost_n + 1
+    if !self.probing {
+        return
+    }
+    let lost = self.lost - m.lost
+    if self.too_many(lost, m.flying, mtu) {
+        // how much was on its way when it became too much
+        let share = if self.queued() { 0.02 } else { 0.15 }
+        let before = m.flying - size
+        let part = (share * before.to_float() - (lost - size).to_float()) / (1.0 - share)
+        self.too_much(before + part.to_int().max(0), m.idle, at, mtu)
+    }
+}
+
+// A probe found the most the path takes: `n` bytes on their way.
+fn too_much(mut self: Model, n: Int, idle: Bool, at: Int, mtu: Int) {
+    self.probing = false
+    if !idle {
+        self.high_was = self.high
+        self.high = n.max(self.holds(self.rate, 1.0, mtu).min(self.window) * 7 / 10)
+    }
+    if self.phase == Up {
+        self.go_down(at)
+    }
+}
+
+// Losses were none after all, only packets out of their order.
+fn forgive(mut self: Model) {
+    self.low = endless()
+    self.rate_low = 1.0e12
+    self.high = self.high.max(self.high_was)
+}
+
+// Look at what arrived and was lost since the last look, with a round trip
+// of `rtt` (-1 for none) and `flying` bytes still on their way.
+fn look(mut self: Model, at: Int, flying: Int, rtt: Int, mtu: Int) {
+    let Some(m) = self.newest else {
+        return
+    }
+    self.newest = None
+    if self.idle_to > 0 && self.arrived > self.idle_to {
+        self.idle_to = 0
+    }
+    // what arrived while this packet was on its way, in the time it took to
+    // send or to arrive, whichever is longer
+    let here = self.arrived - m.arrived
+    let took = (m.at - m.from).max(self.arrived_at - m.arrived_at)
+    let rate = if took > 0 && (self.least == endless() || took >= self.least) { here.to_float() / took.to_float() } else { 0.0 }
+    let lost = self.lost - m.lost
+    self.turned = m.arrived >= self.round_to
+    if self.turned {
+        self.round_to = self.arrived
+        self.rounds = self.rounds + 1
+        self.since = self.since + 1
+        self.long_was = self.long
+        self.long = 0
+    }
+    if rtt >= 0 {
+        self.smooth = if self.smooth == 0 { rtt } else { (7 * self.smooth + rtt) / 8 }
+        self.long = self.long.max(self.smooth)
+    }
+    if rate > 0.0 && (!m.idle || rate >= self.most()) {
+        self.rate_is = if rate > self.rate_is { rate } else { self.rate_is }
+    }
+    // losses, by rounds of their own
+    self.best_rate = if rate > self.best_rate { rate } else { self.best_rate }
+    self.best_in = self.best_in.max(here)
+    let counted = m.arrived >= self.lost_to
+    if counted {
+        self.lost_to = self.arrived
+        self.bound(here)
+    }
+    self.pile_up(at)
+    self.see_full(rate, m.idle, counted, lost, m.flying, mtu)
+    if self.phase == Startup && self.full {
+        self.phase = Drain
+    }
+    if self.phase == Drain && flying <= self.holds(self.most(), 1.0, mtu) {
+        self.go_down(at)
+    }
+    if self.full {
+        self.cycle(at, flying, m, lost, mtu)
+    }
+    self.see_least(at, rtt)
+    self.rest(at, flying, mtu)
+    if counted {
+        self.best_rate = rate
+        self.best_in = here
+        self.lost_in = 0
+        self.lost_n = 0
+    }
+    let top = self.most()
+    self.rate = if self.rate_low < top { self.rate_low } else { top }
+    self.steer(flying, mtu)
+    self.fresh = 0
+    self.gone = 0
+}
+
+// After a round with losses, outside a probe: keep to what arrived in it.
+fn bound(mut self: Model, here: Int) {
+    let probe = match self.phase {
+        Startup | Refill | Up => true,
+        _ => false,
+    }
+    if probe || self.lost_in == 0 || !(self.queued() || self.lost_in * 100 > (self.lost_in + here) * 15) {
+        return
+    }
+    let low = 0.7 * (if self.rate_low < self.most() { self.rate_low } else { self.most() })
+    self.rate_low = if self.best_rate > low { self.best_rate } else { low }
+    self.low = self.best_in.max(self.low.min(self.window) * 7 / 10)
+}
+
+// Acknowledgements may come many at once, for which more has to be on its
+// way.
+fn pile_up(mut self: Model, at: Int) {
+    let due = (self.rate * (at - self.extra_at).to_float()).to_int()
+    if self.extra <= due {
+        self.extra = 0
+        self.extra_at = at
+    }
+    self.extra = self.extra + self.fresh
+    let more = (self.extra - (if self.extra_at == at { 0 } else { due })).max(0).min(self.window)
+    if self.rounds >= self.extra_round + (if self.full { 5 } else { 1 }) {
+        self.extra_round = self.rounds
+        self.extra_was = self.extra_is
+        self.extra_is = 0
+    }
+    self.extra_is = self.extra_is.max(more)
+}
+
+// Does the rate still grow? The path is full when it has not by a quarter
+// in three rounds, or when a round lost too much.
+fn see_full(mut self: Model, rate: Float, idle: Bool, counted: Bool, lost: Int, flying: Int, mtu: Int) {
+    if self.phase == Startup && counted && self.lost_n >= 6 && self.too_many(lost, flying, mtu) {
+        self.full = true
+        self.high = self.holds(self.most(), 1.0, mtu).max(self.best_in)
+        return
+    }
+    if self.full_now || idle {
+        return
+    }
+    if rate >= self.full_rate * 1.25 {
+        self.full_rate = rate
+        self.full_rounds = 0
+    } else if self.turned {
+        self.full_rounds = self.full_rounds + 1
+        if self.full_rounds >= 3 {
+            self.full_now = true
+            self.full = true
+        }
+    }
+}
+
+fn turn(mut self: Model, phase: Phase, at: Int) {
+    self.phase = phase
+    self.began = at
+    self.round_to = self.arrived
+}
+
+fn go_down(mut self: Model, at: Int) {
+    self.turn(Down, at)
+    self.feedback = Stopping
+    self.best_rate = 0.0
+    self.best_in = 0
+    self.lost_in = 0
+    self.up_step = endless()
+    // others that probe do so at other times: the clock's last digits are
+    // as good as chance
+    self.since = at / 7 % 2
+    self.wait = 2000000 + at % 1000000
+}
+
+fn go_refill(mut self: Model, at: Int) {
+    self.turn(Refill, at)
+    self.feedback = Refilling
+    self.low = endless()
+    self.rate_low = 1.0e12
+    self.up_rounds = 0
+    self.up_have = 0
+}
+
+fn go_up(mut self: Model, at: Int, rate: Float) {
+    self.turn(Up, at)
+    self.feedback = Starting
+    self.probing = true
+    self.full_now = false
+    self.full_rate = rate
+    self.full_rounds = 0
+    self.steeper(1)
+}
+
+// `high` grows by a datagram for each `up_step` bytes, twice as fast every
+// round.
+fn steeper(mut self: Model, mtu: Int) {
+    self.up_step = (self.window / (1 << self.up_rounds)).max(mtu)
+    self.up_rounds = (self.up_rounds + 1).min(20)
+}
+
+// Go through the phases, and learn from the probes how much may be on its
+// way.
+fn cycle(mut self: Model, at: Int, flying: Int, m: Mark, lost: Int, mtu: Int) {
+    if self.turned {
+        match self.feedback {
+            Starting => {
+                self.feedback = Results
+            },
+            Stopping => {
+                self.feedback = Nothing
+                self.probing = false
+                if self.cycling() && !m.idle && self.rate_is > 0.0 {
+                    self.rate_was = self.rate_is
+                    self.rate_is = 0.0
+                }
+            },
+            _ => {},
+        }
+    }
+    let tight = flying + self.fresh + self.gone + 3 * mtu >= self.window
+    if self.too_many(lost, m.flying, mtu) {
+        if self.probing {
+            self.too_much(m.flying, m.idle, at, mtu)
+        }
+    } else if self.high < endless() {
+        self.high = self.high.max(m.flying)
+        if self.phase == Up && tight && self.window >= self.high {
+            self.up_have = self.up_have + self.fresh
+            let n = self.up_have / self.up_step
+            self.up_have = self.up_have - n * self.up_step
+            self.high = self.high + n * mtu
+            if self.turned {
+                self.steeper(mtu)
+            }
+        }
+    }
+    match self.phase {
+        Down => if self.time_to_probe(at, mtu) {
+            self.go_refill(at)
+        } else if flying <= self.below_high(mtu) && flying <= self.holds(self.most(), 1.0, mtu) {
+            self.phase = Cruise
+        },
+        Cruise => if self.time_to_probe(at, mtu) {
+            self.go_refill(at)
+        },
+        Refill => if self.turned {
+            self.go_up(at, self.most())
+        },
+        Up => if tight && self.window >= self.high {
+            // it is that bound that keeps the rate from growing
+            self.full_now = false
+            self.full_rounds = 0
+            self.full_rate = self.best_rate
+        } else if self.full_now {
+            self.go_down(at)
+        },
+        _ => {},
+    }
+}
+
+// Some seconds after the last probe, or as many round trips as Reno would
+// need to grow by what a loss took from it, so as not to lose out to it.
+fn time_to_probe(self: Model, at: Int, mtu: Int) -> Bool {
+    at > self.began + self.wait || self.since >= (self.holds(self.rate, 1.0, mtu).min(self.window) / mtu).min(63)
+}
+
+// Some of what the path takes is left to others.
+fn below_high(self: Model, mtu: Int) -> Int {
+    if self.high == endless() { self.high } else { (self.high * 17 / 20).max(4 * mtu) }
+}
+
+// The shortest round trip of the last ten seconds, and whether none was as
+// short for five.
+fn see_least(mut self: Model, at: Int, rtt: Int) {
+    self.stale = self.recent < endless() && at > self.recent_at + 5000000
+    if rtt >= 0 && (rtt <= self.recent || self.stale) {
+        self.recent = rtt
+        self.recent_at = at
+    }
+    if self.recent < self.least || at > self.least_at + 10000000 {
+        self.least = self.recent
+        self.least_at = self.recent_at
+    }
+}
+
+fn rest(mut self: Model, at: Int, flying: Int, mtu: Int) {
+    if self.phase != Rest && self.stale && !self.resumed {
+        self.window_was = self.window
+        self.turn(Rest, at)
+        self.feedback = Stopping
+        self.rest_to = 0
+    }
+    if self.phase == Rest {
+        // rates are low on purpose
+        self.runs_dry(flying)
+        if self.rest_to == 0 {
+            if flying <= self.little(mtu) {
+                self.rest_to = at + 200000
+                self.rested = false
+                self.round_to = self.arrived
+            }
+        } else {
+            self.rested = self.rested || self.turned
+            if self.rested {
+                self.end_rest(at)
+            }
+        }
+    }
+    self.resumed = false
+}
+
+fn end_rest(mut self: Model, at: Int) {
+    if self.rest_to == 0 || at <= self.rest_to {
+        return
+    }
+    self.recent_at = at
+    self.window = self.window.max(self.window_was)
+    self.low = endless()
+    self.rate_low = 1.0e12
+    if self.full {
+        self.go_down(at)
+        self.phase = Cruise
+    } else {
+        self.phase = Startup
+    }
+}
+
+fn little(self: Model, mtu: Int) -> Int {
+    if self.least == endless() { 4 * mtu } else { (self.rate * self.least.to_float() / 2.0).to_int().max(4 * mtu) }
+}
+
+// From what is known of the path, how fast to send and how much.
+fn steer(mut self: Model, flying: Int, mtu: Int) {
+    let gain = match self.phase {
+        Startup => 2.77,
+        Drain => 0.5,
+        Down => 0.9,
+        Up => 1.25,
+        _ => 1.0,
+    }
+    let pace = 0.99 * gain * self.rate
+    if self.full || pace > self.pace {
+        self.pace = pace
+    }
+    let goal = self.holds(self.most(), if self.phase == Up { 2.25 } else { 2.0 }, mtu) + self.extra_is.max(self.extra_was)
+    if self.full {
+        self.window = goal.min(self.window + self.fresh)
+    } else if self.window < goal || self.arrived < 20 * mtu {
+        self.window = self.window + self.fresh
+    }
+    let bound = match self.phase {
+        Startup => endless(),
+        Rest => self.below_high(mtu).min(self.little(mtu)),
+        Cruise => self.below_high(mtu),
+        _ => self.high,
+    }
+    self.window = self.window.min(bound).min(self.low).max(4 * mtu).min(16777216)
 }
 
 struct Core {
@@ -905,14 +1460,10 @@ struct Core {
     rtt_min: Int,
     ptos: Int,
     // congestion control
-    grow: Growth,
+    model: Model,
     flying: Int,
-    recovery_at: Int,
-    acked_at: Int,
-    // how the window was before the last cut
-    uncut: Option[Growth],
-    // pacing: the bytes that may leave now, as of when, and when more may
-    // while something waits for that (0 for not)
+    // pacing: the bytes that may leave now, as of when (in microseconds),
+    // and when more may while something waits for that (0 for not)
     credit: Int,
     credit_at: Int,
     paced_at: Int,
@@ -950,8 +1501,9 @@ struct Core {
     queue: List[Int],
     // frames to send
     due: List[Item],
-    // the time, as of the step being taken
+    // the time, as of the step being taken, in ms and in microseconds
     now: Int,
+    fine: Int,
     // when the peer was last heard from, or first written to after that
     active_at: Int,
     quiet: Bool,
@@ -1063,11 +1615,8 @@ fn new_core(server: Bool, tls: fn(Int, Bytes) -> Bytes, ids: List[(Bytes, Bytes)
         rtt_var: 0,
         rtt_min: 0,
         ptos: 0,
-        grow: growth(),
+        model: model(),
         flying: 0,
-        recovery_at: -1,
-        acked_at: now,
-        uncut: None,
         credit: 0,
         credit_at: 0,
         paced_at: 0,
@@ -1094,6 +1643,7 @@ fn new_core(server: Bool, tls: fn(Int, Bytes) -> Bytes, ids: List[(Bytes, Bytes)
         queue: [],
         due: [],
         now,
+        fine: now * 1000,
         active_at: now,
         quiet: true,
         idle_ms: idle_limit(),
@@ -1474,9 +2024,7 @@ fn next_id(mut self: Core) {
 // What was known of the path is of no use on another, and what was on its
 // way is lost, most likely.
 fn afresh(mut self: Core) {
-    self.grow = { growth() with round: self.spaces[2].next }
-    self.uncut = None
-    self.recovery_at = self.now
+    self.model = model()
     self.rtt = 0
     self.ptos = 0
     self.credit = 0
@@ -1747,13 +2295,12 @@ fn on_ack(mut self: Core, mut r: Reader, sp: Int, ecn: Bool, now: Int) {
         return
     }
     let mut newest: Option[Sent] = None
+    let mut rtt = -1
     let mut any = false
     let mut hi = largest
     let mut lo = largest - first
     let mut i = 0
     let mut late: List[Int] = []
-    // was the window in use? Only then does it grow
-    let full = self.flying * 2 >= self.grow.window
     while true {
         let mut pn = hi
         let low = self.spaces[sp].low
@@ -1765,7 +2312,8 @@ fn on_ack(mut self: Core, mut r: Reader, sp: Int, ecn: Bool, now: Int) {
                 if pn == largest {
                     newest = Some(s)
                 }
-                self.on_acked(s, sp, full)
+                self.model.arrives(s.mark, s.size, self.fine)
+                self.on_acked(s, sp)
             }
             pn = pn - 1
         }
@@ -1802,11 +2350,13 @@ fn on_ack(mut self: Core, mut r: Reader, sp: Int, ecn: Bool, now: Int) {
     }
     if let Some(s) = newest {
         let p = self.peer ?? no_params()
-        let ms = (now - s.at).max(0)
-        if sp == 2 {
-            self.round_trip(ms, largest)
+        let waited = if sp == 2 { (delay.min(1 << 40) << p.ack_exp).min(p.ack_delay * 1000) } else { 0 }
+        self.measure((now - s.at).max(0), waited / 1000)
+        // the time the peer waited is not the path's
+        rtt = (self.fine - s.mark.at).max(1)
+        if rtt - waited >= self.model.least {
+            rtt = rtt - waited
         }
-        self.measure(ms, if sp == 2 { ((delay.min(1 << 40) << p.ack_exp) / 1000).min(p.ack_delay) } else { 0 })
     }
     if !late.is_empty() {
         self.only_late(sp, late)
@@ -1814,25 +2364,23 @@ fn on_ack(mut self: Core, mut r: Reader, sp: Int, ecn: Bool, now: Int) {
     if !any {
         return
     }
-    self.acked_at = now
     self.settle_low(sp)
     if self.confirmed || self.server || sp > 0 {
         self.ptos = 0
     }
     self.find_lost(sp, now)
+    self.model.look(self.fine, self.flying, rtt, self.mtu)
 }
 
 // Packets called lost arrived after all: this path changes their order. Be
-// slower to call one lost, and take back the last cut of the window, which
-// had no reason.
+// slower to call one lost, and take back what followed from it.
 fn only_late(mut self: Core, sp: Int, late: List[Int]) {
     self.spaces[sp].given_up = self.spaces[sp].given_up.filter(|pn| !late.contains(pn))
     self.reorder = (self.reorder * 2).min(64)
     self.slack = (self.slack * 2).min(self.rtt.max(1))
-    if let Some(g) = self.uncut && g.window > self.grow.window && self.spaces[sp].given_up.is_empty() {
-        self.grow = g
+    if self.spaces[sp].given_up.is_empty() {
+        self.model.forgive()
     }
-    self.uncut = None
 }
 
 // Keep `low` a number no larger than any packet's still on its way.
@@ -1861,99 +2409,7 @@ fn measure(mut self: Core, ms: Int, delay: Int) {
     self.rtt = ((7 * self.rtt + took) / 8).max(1)
 }
 
-// `n` more bytes arrived, so the congestion window may grow, if it was
-// `full`.
-fn widen(mut self: Core, n: Int, full: Bool) {
-    let w = self.grow.window
-    if !full {
-        // time in which the window was not used does not count
-        if self.grow.since > 0 {
-            self.grow.since = self.grow.since + (self.now - self.acked_at).max(0)
-        }
-        return
-    }
-    if w >= 16777216 {
-        return
-    }
-    if w < self.grow.threshold {
-        self.grow.window = w + (if self.grow.wary > 0 { n / 4 } else { n })
-        return
-    }
-    if self.grow.since == 0 {
-        self.grow.since = self.now.max(1)
-        self.grow.reno = w.to_float()
-        self.grow.rest = 0.0
-        let below = (self.grow.top - w).max(0)
-        self.grow.reach = (cube_root(below.to_float() / self.mtu.to_float() / 0.4) * 1000.0).to_int()
-        self.grow.top = self.grow.top.max(w)
-    }
-    let mss = self.mtu.to_float()
-    let part = n.to_float() / w.to_float()
-    let t = (self.now - self.grow.since + self.rtt - self.grow.reach).to_float() / 1000.0
-    // where the curve is a round trip from now, but no more than half as
-    // much again
-    let to = (self.grow.top + (0.4 * t * t * t * mss).to_int()).min(w * 3 / 2).max(w)
-    // as fast as Reno at least, whose cuts are deeper
-    self.grow.reno = self.grow.reno + (if self.grow.reno < self.grow.top.to_float() { 0.53 } else { 1.0 }) * mss * part
-    let curve = w.to_float() + (to - w).to_float() * part
-    let add = (if curve > self.grow.reno { curve } else { self.grow.reno }) - w.to_float() + self.grow.rest
-    let whole = add.to_int().max(0)
-    self.grow.rest = if whole > 0 { add - whole.to_float() } else { add }
-    self.grow.window = w + whole
-}
-
-fn cube_root(x: Float) -> Float {
-    if x <= 0.0 {
-        return 0.0
-    }
-    let mut y = if x > 1.0 { x.sqrt() } else { 1.0 }
-    for _ in 0..<40 {
-        y = (2.0 * y + x / (y * y)) / 3.0
-    }
-    y
-}
-
-// Slow start watches the round trips, one of `ms` for packet `pn`: when a
-// round's shortest is longer than the round's before, a queue builds up on
-// the path, so the window grows more slowly, and after five such rounds
-// slow start is over.
-fn round_trip(mut self: Core, ms: Int, pn: Int) {
-    if self.grow.window >= self.grow.threshold {
-        return
-    }
-    if pn >= self.grow.round {
-        self.grow.round = self.spaces[2].next
-        self.grow.before = if self.grow.seen > 0 { self.grow.low } else { 0 }
-        self.grow.low = 1 << 40
-        self.grow.seen = 0
-        if self.grow.wary > 0 {
-            self.grow.wary = self.grow.wary + 1
-            if self.grow.wary > 5 {
-                self.grow.threshold = self.grow.window
-                return
-            }
-        }
-    }
-    self.grow.low = self.grow.low.min(ms)
-    self.grow.seen = self.grow.seen + 1
-    if self.grow.seen < 8 {
-        return
-    }
-    if self.grow.wary > 0 {
-        if self.grow.low < self.grow.wary_low {
-            // it was not a queue
-            self.grow.wary = 0
-        }
-    } else if self.grow.before > 0 && self.grow.low >= self.grow.before + (self.grow.before / 8).max(4).min(16) {
-        self.grow.wary = 1
-        self.grow.wary_low = self.grow.low
-    }
-}
-
-fn on_acked(mut self: Core, s: Sent, sp: Int, full: Bool) {
-    if s.at > self.recovery_at {
-        self.widen(s.size, full)
-    }
+fn on_acked(mut self: Core, s: Sent, sp: Int) {
     for i in s.items {
         match i {
             Acked(n) => {
@@ -2056,23 +2512,13 @@ fn find_lost(mut self: Core, sp: Int, now: Int) {
         self.spaces[sp].given_up = recent.skip((recent.len() - 64).max(0))
     }
     for s in lost {
+        self.model.goes_missing(s.mark, s.size, self.fine, self.mtu)
         self.resend(s, sp)
     }
     let last = lost[lost.len() - 1].at
-    if last > self.recovery_at {
-        self.recovery_at = now
-        self.uncut = Some(self.grow)
-        let w = self.grow.window
-        // a window smaller than at the last loss: others want room too
-        self.grow.top = if w < self.grow.top { w * 17 / 20 } else { w }
-        self.grow.window = (w * 7 / 10).max(2 * self.mtu)
-        self.grow.threshold = self.grow.window
-        self.grow.since = 0
-    }
     // nothing got through for a long while: start over slowly
     if last - lost[0].at > 3 * self.pto(sp) && lost.len() > 2 {
-        self.grow.window = 2 * self.mtu
-        self.grow.since = 0
+        self.model.window = 4 * self.mtu
     }
 }
 
@@ -2380,7 +2826,7 @@ fn room(self: Core, id: Int) -> Int {
 }
 
 fn keep(self: Core) -> Int {
-    (2 * self.grow.window).max(stream_buffer()).min(8 * stream_buffer())
+    (2 * self.model.window).max(stream_buffer()).min(8 * stream_buffer())
 }
 
 // Everything this end wrote was acknowledged, or given up.
@@ -2705,7 +3151,7 @@ fn finish(mut self: Core, d: Draft, now: Int) -> Bytes {
         if self.spaces[sp].sent.is_empty() {
             self.spaces[sp].low = d.pn
         }
-        self.spaces[sp].sent[d.pn] = Sent { at: now, size: packet.len(), items: d.items }
+        self.spaces[sp].sent[d.pn] = Sent { at: now, mark: self.model.leaves(self.fine, packet.len(), self.flying), size: packet.len(), items: d.items }
         self.spaces[sp].last_at = now
         if self.quiet {
             self.quiet = false
@@ -2721,25 +3167,15 @@ fn finish(mut self: Core, d: Draft, now: Int) -> Bytes {
     packet
 }
 
-// The bytes that may leave in a round trip: more than the window, for it to
-// be used and to grow.
-fn speed(self: Core) -> Int {
-    let w = self.grow.window
-    if w < self.grow.threshold { 2 * w } else { w * 5 / 4 }
-}
-
-// A window that left at once would overflow the queues on its way, so it is
-// spread over the round trip: time gives credit, and sending uses it.
-fn earn(mut self: Core, now: Int) {
+// What left at once would overflow the queues on its way, so it leaves at the
+// path's rate: time gives credit, and sending uses it.
+fn earn(mut self: Core) {
     self.paced_at = 0
-    if self.rtt == 0 {
-        return
-    }
-    let ms = (now - self.credit_at).max(0)
+    let past = (self.fine - self.credit_at).max(0).min(1000000).to_float()
     // tasks wake up a little late, so two ms may leave together
-    let most = (2 * self.speed() / self.rtt).max(10 * self.mtu)
-    self.credit = if ms > 1000 { most } else { (self.credit + self.speed() * ms / self.rtt).min(most) }
-    self.credit_at = now
+    let most = (2000.0 * self.model.pace).to_int().max(10 * self.mtu)
+    self.credit = if self.model.pace == 0.0 { most } else { (self.credit + (self.model.pace * past).to_int()).min(most) }
+    self.credit_at = self.fine
 }
 
 // A datagram that is only there to be large, when the path is to be tried
@@ -2749,7 +3185,7 @@ fn trial(mut self: Core, now: Int) -> Option[Bytes] {
         return None
     }
     let n = self.next_size()
-    if n == 0 || self.flying + n > self.grow.window {
+    if n == 0 || self.flying + n > self.model.window {
         return None
     }
     let mut payload = bytes_of(0, n - self.overhead(2, 4))
@@ -2769,10 +3205,10 @@ fn datagram(mut self: Core, now: Int) -> Option[Bytes] {
             return None
         }
     }
-    let mut may = self.flying + limit <= self.grow.window
-    if may && self.credit < limit && self.rtt > 0 {
+    let mut may = self.flying + limit <= self.model.window
+    if may && self.credit < limit && self.model.pace > 0.0 {
         may = false
-        self.paced_at = now + ((limit - self.credit) * self.rtt / self.speed()).max(1)
+        self.paced_at = now + (((limit - self.credit).to_float() / self.model.pace).to_int() / 1000).max(1)
     }
     let mut drafts: List[Draft] = []
     let mut room = limit
@@ -2905,7 +3341,7 @@ fn datagrams(mut self: Core, now: Int) -> List[Bytes] {
         // long before the cipher's limit (RFC 9001, 6.6)
         self.turn(false)
     }
-    self.earn(now)
+    self.earn()
     while out.len() < 16 {
         match self.datagram(now) {
             Some(d) => out.push(d),
@@ -2914,6 +3350,9 @@ fn datagrams(mut self: Core, now: Int) -> List[Bytes] {
     }
     if let Some(d) = self.trial(now) {
         out.push(d)
+    }
+    if self.queue.is_empty() && self.flying + self.mtu <= self.model.window {
+        self.model.runs_dry(self.flying)
     }
     out
 }
@@ -2993,9 +3432,11 @@ pub struct Connection {
 // half changed for the others, so `limen_hold` puts that off. `busy`
 // is the ticket of the task that sends, 0 for none, and `me` this one's;
 // `left` are the streams that tasks gave up.
-fn step(mut c: Core, mut g: Got, f: fn(mut Core) -> Got, now: Int, busy: Atomic, me: Int, left: Shared[List[(Int, Int)]]) {
+fn step(mut c: Core, mut g: Got, f: fn(mut Core) -> Got, fine: Int, busy: Atomic, me: Int, left: Shared[List[(Int, Int)]]) {
     limen_hold(1)
     defer limen_hold(-1)
+    c.fine = fine
+    let now = fine / 1000
     c.now = now
     let gone = left.get()
     if !gone.is_empty() {
@@ -3073,7 +3514,7 @@ fn hub_of(core: Core, clock: Clock, send: fn(Int, Bytes) -> Result[(), IoError],
                     wake(k)
                 }
             }
-            step(mut c, mut g, f, clock.now_ms().value(), busy, me, left)
+            step(mut c, mut g, f, clock.now_ns().value() / 1000, busy, me, left)
             g
         },
         ticket: || tickets.add(1),

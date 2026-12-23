@@ -33,6 +33,7 @@ use hash
 use identity
 use ir
 use link
+use maclink
 use par
 use paths
 use target
@@ -103,7 +104,7 @@ fn link_end(self: Setting, dev: Bool) -> List[Str] {
 // A linker faster than the usual one of binutils, for a development build
 // on Linux, where linking is a good part of the time after an edit: the
 // first of these on the PATH. Not for a C compiler we know nothing of, and
-// not on macOS, whose own linker is fast and the only one that signs.
+// not on macOS, whose own linker is fast.
 fn fast_linker(self: Setting, fs: Fs) -> Option[Str] {
     if self.target.is_some() || !["", "cc", "gcc", "clang"].contains(self.var("CC")) || !fs.exists(self.in_fs("/proc/self")) {
         return None
@@ -426,6 +427,15 @@ fn compiler_id(self: Builder) -> Str {
         }
     }
     ([first] + behind.filter(|p| known.contains(p)).map(shown)).join("|")
+}
+
+// Whether macOS's developer tools are installed: the programs /usr/bin has
+// for them ask the person to install them when they are not.
+fn developer_tools(self: Builder) -> Bool {
+    self.setting.var("DEVELOPER_DIR") != "" || self.fs.is_dir(self.setting.in_fs("/Library/Developer/CommandLineTools")) || match self.exec.run("readlink", ["/var/db/xcode_select_link"]) {
+        Ok(r) => r.code == 0,
+        Err(_) => false,
+    }
 }
 
 // The variables a key includes.
@@ -2309,10 +2319,24 @@ fn prebuilt(self: Builder, dir: Str, tmp: Str) -> Option[Str] {
 // the OpenSSL it was compiled for is the machine's.
 fn prebuilt_tls(self: Builder, dir: Str, tmp: Str) -> Option[Str] {
     let n = self.setting
-    if !self.links_itself() || n.var("LIMEN_OPENSSL") != "" || openssl_names().any(|l| self.machine_library(l).is_none()) {
+    if !self.links_itself() || n.var("LIMEN_OPENSSL") != "" {
         return None
     }
-    self.held(dir, tmp, prebuilt_tls_mark(), "-tls")
+    let there = if self.on_mac() { self.homebrew_openssl().is_some() } else { openssl_names().all(|l| self.machine_library(l).is_some()) }
+    if there { self.held(dir, tmp, prebuilt_tls_mark(), "-tls") } else { None }
+}
+
+// Where Homebrew has OpenSSL 3's libraries.
+fn homebrew_openssl(self: Builder) -> Option[Str] {
+    ["/opt/homebrew/opt/openssl@3/lib", "/opt/homebrew/opt/openssl/lib"].find(|d| ["libssl.3.dylib", "libcrypto.3.dylib"].all(|l| self.fs.exists(self.setting.in_fs(paths.concat(d, l)))))
+}
+
+// What a program with that object is linked with.
+fn openssl_libs(self: Builder) -> List[Str] {
+    match self.homebrew_openssl() {
+        Some(d) if self.on_mac() => ["-L" + d] + plain_openssl(),
+        _ => plain_openssl(),
+    }
 }
 
 fn openssl_names() -> List[Str] {
@@ -2419,7 +2443,7 @@ fn compiled(self: Builder, dir: Str, plan: List[Got], entries: List[(Str, Str)],
     }
     // the runtime, which comes with `limen` or is compiled once
     let ours = if tls { self.prebuilt_tls(dir, tmp) } else { self.prebuilt(dir, tmp) }
-    let (tls_cflags, tls_libs) = if !tls { ([], []) } else if ours.is_some() { ([], plain_openssl()) } else { n.openssl(fs, exec) }
+    let (tls_cflags, tls_libs) = if !tls { ([], []) } else if ours.is_some() { ([], self.openssl_libs()) } else { n.openssl(fs, exec) }
     let maker = self.for_runtime()
     let rt_argv = |c: Str, o: Str| maker.setting.compiler() + self.opt() + tls_cflags + c_flags() + ["-c", "-o", o, c]
     let rt_text = object_mode() + (if tls { tls_defines() + self.tls_text } else { "" }) + self.runtime
@@ -2684,12 +2708,18 @@ pub fn link_release(self: Builder, made: (List[Str], List[Str], Bool), libs: Lis
 }
 
 // Whether this build's objects are ones Limen links itself
-// (selfhost/link.lmn): its own code for this machine, on Linux. LIMEN_LINK
+// (selfhost/link.lmn, and selfhost/maclink.lmn on macOS): its own code for
+// this machine, for no older macOS than Limen makes code for. LIMEN_LINK
 // is `cc` to have the C compiler link, and `limen` for a program Limen can't
 // link to be an error instead of the C compiler's to link.
 fn links_itself(self: Builder) -> Bool {
     let n = self.setting
-    self.made_for.starts_with("Linux ") && !self.fuzz && n.target.is_none() && ["", "cc", "gcc", "clang"].contains(n.var("CC")) && n.var("LIMEN_LINK") != "cc"
+    (self.made_for.starts_with("Linux ") || self.on_mac() && n.var("MACOSX_DEPLOYMENT_TARGET") == "") && !self.fuzz && n.target.is_none() && ["", "cc", "gcc", "clang"].contains(n.var("CC")) && n.var("LIMEN_LINK") != "cc"
+}
+
+// Whether this build's objects are for macOS.
+fn on_mac(self: Builder) -> Bool {
+    self.made_for.starts_with("Darwin ")
 }
 
 // Who links, for the keys of what the cache keeps.
@@ -2705,14 +2735,23 @@ fn machine_library(self: Builder, name: Str) -> Option[Str] {
 }
 
 // The files of the libraries linker flags ask for, where they are ones
-// Limen links itself.
-fn known_libraries(flags: List[Str]) -> Option[List[Str]] {
+// Limen links itself. On macOS OpenSSL is Homebrew's, where `-L` says, and
+// SQLite and others the system's, which no file is.
+fn known_libraries(self: Builder, flags: List[Str]) -> Option[List[Str]] {
+    let mac = self.on_mac()
     let mut out: List[Str] = []
+    let mut dir = ""
     for f in flags {
         match f {
-            "-lssl" => out.push("libssl.so.3"),
-            "-lcrypto" => out.push("libcrypto.so.3"),
-            "-lsqlite3" => out.push("libsqlite3.so.0"),
+            "-lssl" => out.push(if mac { paths.concat(dir, "libssl.3.dylib") } else { "libssl.so.3" }),
+            "-lcrypto" => out.push(if mac { paths.concat(dir, "libcrypto.3.dylib") } else { "libcrypto.so.3" }),
+            "-lsqlite3" => out.push(if mac { sqlite_name() } else { "libsqlite3.so.0" }),
+            // in the C library, which every program has
+            "-lm" | "-lpthread" | "-ldl" => {},
+            _ if mac && f.starts_with("-L") => {
+                dir = f.slice(2, f.len())
+            },
+            _ if f.starts_with("-l") => out.push(self.library_file(f.slice(2, f.len()))?),
             _ => {
                 return None
             },
@@ -2721,16 +2760,68 @@ fn known_libraries(flags: List[Str]) -> Option[List[Str]] {
     Some(out)
 }
 
-// Link `objs` at `exe` with no C compiler, and with the libraries `more`. The
+// The file of a C library a program names (`foreign "z"`), where the C
+// compiler would look for it: LIBRARY_PATH's directories, then the
+// machine's. None where Limen can't link it: a static library, or one whose
+// file is a text for the linker.
+fn library_file(self: Builder, name: Str) -> Option[Str] {
+    let n = self.setting
+    let mac = self.on_mac()
+    let file = "lib{name}" + if mac { ".dylib" } else { ".so" }
+    let given = n.var("LIBRARY_PATH").split(":").filter(|d| d != "").map(|d| n.place.absolute(n.in_fs(d)))
+    let triple = if self.made_for == "Linux aarch64" { "aarch64-linux-gnu" } else { "x86_64-linux-gnu" }
+    let dirs = given + if mac { ["/usr/local/lib"] } else { ["/usr/local/lib/" + triple, "/lib/" + triple, "/usr/lib/" + triple, "/usr/local/lib", "/lib64", "/usr/lib64", "/lib", "/usr/lib"] }
+    match dirs.map(|d| paths.concat(d, file)).find(|p| self.fs.exists(n.in_fs(p))) {
+        Some(p) => Some(p),
+        None if mac && ["z", "curl", "xml2", "xslt", "iconv", "bz2", "ncurses", "edit", "resolv", "compression", "archive", "ffi"].contains(name) => Some("/usr/lib/" + file),
+        None => None,
+    }
+}
+
+// SQLite on macOS, which no file is but the dynamic linker finds.
+fn sqlite_name() -> Str {
+    "/usr/lib/libsqlite3.dylib"
+}
+
+// `link_itself` on macOS.
+fn link_for_mac(self: Builder, objs: List[Str], exe: Str, more: List[Str]) -> Result[Bytes, Str] {
+    let (n, fs) = (self.setting, self.fs)
+    let mut libs: List[maclink.Library] = []
+    let mut system: List[Str] = []
+    for l in more {
+        if l.starts_with("/usr/lib/") && l != sqlite_name() {
+            system.push(l)
+            continue
+        }
+        libs.push(if l == sqlite_name() {
+            // version 9.0, as the system's says of itself
+            maclink.Library { name: l, current: 0x00090000, oldest: 0x00090000, has: |s| s.starts_with("_sqlite3_") }
+        } else {
+            maclink.library(self.bytes_of(n.in_fs(l))?).map_error(|m| "{l}: {m}")?
+        })
+    }
+    let mut read: List[maclink.File] = []
+    for o in objs {
+        let at = n.in_fs(o)
+        let time = match fs.info(at) {
+            Ok(i) => clocks.modified_ms(i) / 1000,
+            Err(_) => 0,
+        }
+        read.push(maclink.File { path: n.place.absolute(at), time, b: self.bytes_of(at)? })
+    }
+    maclink.link(maclink.Input { objs: read, libs, system, name: paths.basename(exe) })
+}
+
+// The program `objs` make, on Linux, with the libraries `more`. The
 // C library, libm and libgcc_s are the machine's; a machine that has them elsewhere, or another C
 // library, is an error, as is anything the linker does not know.
-fn link_itself(self: Builder, objs: List[Str], exe: Str, more: List[Str]) -> Result[(), Str] {
-    let (n, fs) = (self.setting, self.fs)
+fn link_for_linux(self: Builder, objs: List[Str], more: List[Str]) -> Result[Bytes, Str] {
+    let n = self.setting
     let arm = self.made_for == "Linux aarch64"
     let mut libs: List[(Str, Bytes)] = []
     // (arm64's dynamic linker has the value gcc's stack checks compare with)
     for name in more + ["libm.so.6", "libgcc_s.so.1", "libc.so.6"] + if arm { ["ld-linux-aarch64.so.1"] } else { [] } {
-        match self.machine_library(name) {
+        match if name.starts_with("/") { Some(n.in_fs(name)) } else { self.machine_library(name) } {
             Some(p) => libs.push((name, self.bytes_of(p)?)),
             None => {
                 return Err("no {name}")
@@ -2741,7 +2832,13 @@ fn link_itself(self: Builder, objs: List[Str], exe: Str, more: List[Str]) -> Res
     for o in objs {
         read.push(self.bytes_of(n.in_fs(o))?)
     }
-    let made = link.link(link.Input { objs: read, libs, arm }, elf.write(link.startup(arm)))?
+    link.link(link.Input { objs: read, libs, arm }, elf.write(link.startup(arm)))
+}
+
+// Link `objs` at `exe` with no C compiler, and with the libraries `more`.
+fn link_itself(self: Builder, objs: List[Str], exe: Str, more: List[Str]) -> Result[(), Str] {
+    let (n, fs) = (self.setting, self.fs)
+    let made = if self.on_mac() { self.link_for_mac(objs, exe, more)? } else { self.link_for_linux(objs, more)? }
     // the file is whole before it has its name, so that a program that runs
     // is not written over; what is there and is no file (/dev/null) stays
     let to = n.in_fs(exe)
@@ -2773,15 +2870,23 @@ fn bytes_of(self: Builder, path: Str) -> Result[Bytes, Str] {
 pub fn link_units(self: Builder, objs: List[Str], tls_libs: List[Str], libs: List[Str], exe: Str, dsym: Bool) -> Result[(), Str] {
     let n = self.setting
     let flags = self.link_flags(libs)?
-    match known_libraries(tls_libs + flags) {
-        Some(more) if self.links_itself() => match self.link_itself(objs, exe, more) {
+    // the `ui` module's part is an object of its own
+    let is_object = |f: Str| f.ends_with(".o")
+    match self.known_libraries((tls_libs + flags).filter(|f| !is_object(f))) {
+        Some(more) if self.links_itself() => match self.link_itself(objs + flags.filter(is_object), exe, more) {
             Ok(_) => {
+                if dsym && self.on_mac() && self.developer_tools() {
+                    let _ = self.exec.run("/usr/bin/dsymutil", [exe])
+                }
                 return Ok(())
             },
             Err(m) if n.var("LIMEN_LINK") == "limen" => {
                 return Err("limen: linking: {m}\n")
             },
             Err(_) => {},
+        },
+        None if self.links_itself() && n.var("LIMEN_LINK") == "limen" => {
+            return Err("limen: linking: not all of {(tls_libs + flags).join(" ")} are shared libraries Limen finds\n")
         },
         _ => {},
     }
@@ -2840,7 +2945,7 @@ pub fn run_units(self: Builder, objs: List[Str], tls_libs: List[Str], libs: List
 
 // What decides how a program made of units is linked, besides its objects.
 pub fn linked_with(self: Builder) -> Str {
-    hash.md5_hex((self.linker() + "\0" + self.unit_context()).to_bytes())
+    hash.md5_hex([self.linker(), self.unit_context(), self.setting.var("LIBRARY_PATH"), self.setting.var("LIMEN_LINK")].join("\0").to_bytes())
 }
 
 // The cache directory, when the Fs reaches it.

@@ -12,14 +12,17 @@
 // called with the values it needs. Thunks are named by their text, which
 // leaves out variable names and source places (a place a panic reports is
 // an argument), so an edit to a function's body rarely makes a new one and
-// the C beside a unit stays as it was. A function the backend cannot
-// write yet (one with `defer`, a `select`, or a closure's body) is left to
-// cgen whole: a fallback.
+// the C beside a unit stays as it was. Few are made: what the runtime can
+// do when told the types is one call of it (`planned`), and the thunks of
+// built-in types alone come compiled with `limen` (helpers.lmn). A Simd
+// value is in memory as an array is, and its operations are such calls.
 use asm
 use ast
+use builtins
 use diag
 use eval_value
 use exhaust
+use ffi
 use hash
 use ir
 use layout
@@ -61,6 +64,10 @@ pub struct Mc {
     pub side: List[ir.Fn],
     // thunk text -> its name
     thunks: Map[Str, Str],
+    // what C calls: a callback or a table of them -> its name
+    backs: Map[Str, Str],
+    // the functions among them, and what each is of
+    enters: List[(Str, Str)],
     // the tables .data has so far (`table`)
     tables: Int,
     // and the pieces of `@const` functions' values
@@ -147,53 +154,6 @@ fn round(x: Int, a: Int) -> Int {
 
 // ---------- what the backend writes itself ----------
 
-pub fn has_simd(t: types.Ty) -> Bool {
-    match t {
-        TSimd(..) => true,
-        _ => false,
-    }
-}
-
-// Whether a statement list holds something only cgen can write: a `select`
-// that passes vectors on.
-fn needs_c(ss: List[ir.Stmt]) -> Bool {
-    for s in ss {
-        let bad = match s {
-            Let(_, r) | Init(_, r) | Set(_, r, _) => match r {
-                Select(_, ops, _, _) => ops.any(|op| match op {
-                    SRecv(_, t, _) | SSend(_, _, t, _) => has_simd(t),
-                    SAfter(..) => false,
-                }),
-                _ => false,
-            },
-            If(_, a, b) | Guard(_, a, b) => needs_c(a) || needs_c(b),
-            Loop(b) | Scope(_, b) => needs_c(b),
-            _ => false,
-        }
-        if bad {
-            return true
-        }
-    }
-    false
-}
-
-// Whether a variable of the statements holds a vector, which C passes in
-// registers the backend does not use yet.
-fn simd_vars(ss: List[ir.Stmt]) -> Bool {
-    for s in ss {
-        let bad = match s {
-            Let(v, _) | Init(v, _) | Set(v, _, _) | Decl(v) => has_simd(v.ty),
-            If(_, a, b) | Guard(_, a, b) => simd_vars(a) || simd_vars(b),
-            Loop(b) | Scope(_, b) => simd_vars(b),
-            _ => false,
-        }
-        if bad {
-            return true
-        }
-    }
-    false
-}
-
 // Whether a function holds what only this backend writes, not the one for
 // quick builds (quick.lmn): a panic boundary (`defer`, a group's deadline),
 // a `select`, or a `@const` function's value.
@@ -210,10 +170,6 @@ pub fn plain_only(ss: List[ir.Stmt]) -> Bool {
     })
 }
 
-pub fn native_ok(f: ir.Fn) -> Bool {
-    !has_simd(f.ret) && !f.captures.any(|v| has_simd(v.ty)) && !f.params.any(|v| has_simd(v.ty)) && !needs_c(f.body) && !simd_vars(f.body)
-}
-
 // ---------- the unit ----------
 
 // The start of a unit's object, with none of `fns` written yet.
@@ -228,6 +184,8 @@ pub fn new(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], fns:
         o: obj.new(machine),
         side: [],
         thunks: map(),
+        backs: map(),
+        enters: [],
         tables: 0,
         fixeds: 0,
         cstrs: map(),
@@ -283,13 +241,9 @@ pub fn unit(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], fns
         if k % of != every {
             continue
         }
-        if native_ok(f) {
-            // global even when no other unit calls it: the C beside it may
-            m.function(f, true)
-            natives.push(f)
-        } else {
-            m.side.push(f)
-        }
+        // global even when no other unit calls it: the C beside it may
+        m.function(f, true)
+        natives.push(f)
     }
     m.write_glue()
     Unit { obj: m.o, side: m.side, natives }
@@ -2238,6 +2192,9 @@ fn rc_dec(mut self: Mc, free: Str) {
 // Every glue helper asked for, each a local function taking the value's
 // address in rdi; writing one may ask for more.
 pub fn write_glue(mut self: Mc) {
+    for (n, d) in self.enters {
+        self.enter_fn(n, d)
+    }
     for n in self.vtables.keys().sort() {
         let (t, ms) = self.vtables[n]
         self.vtable(n, t, ms)
@@ -2577,8 +2534,8 @@ fn pointer_show(t: types.Ty) -> Str {
 // Whether the runtime can be told what a value of type `t` is (a WType).
 pub fn describable(t: types.Ty) -> Bool {
     match t {
-        TGroup(_) | TSimd(..) | TMut(_) => false,
-        _ => !has_simd(t),
+        TGroup(_) | TMut(_) => false,
+        _ => true,
     }
 }
 
@@ -2724,6 +2681,11 @@ fn type_data(mut self: Mc, name: Str, t: types.Ty) {
         },
         TArray(e, TLen(len)) => {
             kind = 16
+            n = len
+            a = self.glue_name(e, 7)
+        },
+        TSimd(e, TLen(len)) => {
+            kind = 18
             n = len
             a = self.glue_name(e, 7)
         },
@@ -3099,7 +3061,7 @@ fn mutate(mut self: Mc, v: ir.Var, steps: List[ir.Step], m: ir.Mutation) -> Bool
             let n = self.size_of(t)
             self.copy(r11(), 0, rbp(), tmp, n)
         },
-        (MPush(a), TList(e)) if !has_simd(e) => {
+        (MPush(a), TList(e)) => {
             let tmp = self.atom_slot(a, e)
             if steps.is_empty() {
                 let (b, o) = self.place_of(v, r11())
@@ -3136,6 +3098,17 @@ fn mutate(mut self: Mc, v: ir.Var, steps: List[ir.Step], m: ir.Mutation) -> Bool
                     _ => {},
                 }
             }
+        },
+        (MBytes("put_simd", [k, x], sp), TBytes) => {
+            let xs = self.atom_slot(raw(x), ir.atom_ty(x))
+            let n = self.size_of(ir.atom_ty(x))
+            self.run("w_bytes_put_simd", [Path(v, steps), Val(raw(k), TInt), At(xs), Val(AInt(n), TInt), Where(sp)])
+        },
+        (MSimd(k, x, sp), TList(e)) => {
+            let xs = self.atom_slot(raw(x), ir.atom_ty(x))
+            let n = lanes_of(ir.atom_ty(x))
+            let d = self.elem(e)
+            self.run("w_list_put_simd", [Path(v, steps), Val(raw(k), TInt), At(xs), Val(AInt(n), TInt), Where(sp), Data(d)])
         },
         (MRemove(k), TMap(kt, vt)) if key_kind(kt).is_some() => {
             let ks = self.atom_slot(k, kt)
@@ -3258,7 +3231,7 @@ pub fn steps_to(self: Mc, t: types.Ty, steps: List[ir.Step]) -> Option[types.Ty]
     for s in steps {
         u = match (s, u) {
             (PField(i), TNamed(..)) if !self.lay.is_enum(u) => lower.field_types(self.ro, u)[i].1,
-            (PIndexU(_) | PIndex(..), TList(e) | TArray(e, TLen(_))) => e,
+            (PIndexU(_) | PIndex(..), TList(e) | TArray(e, TLen(_)) | TSimd(e, TLen(_))) => e,
             (PKey(..), TMap(k, v)) if key_kind(k).is_some() => v,
             _ => {
                 return None
@@ -3312,7 +3285,7 @@ fn walk(mut self: Mc, t: types.Ty, steps: List[ir.Step], own: Bool) -> types.Ty 
                 self.nth(e)
                 u = e
             },
-            (PIndexU(a) | PIndex(a, _), TArray(e, TLen(n))) => {
+            (PIndexU(a) | PIndex(a, _), TArray(e, TLen(n)) | TSimd(e, TLen(n))) => {
                 self.load_index(a)
                 match s {
                     PIndex(_, sp) => {
@@ -3388,6 +3361,8 @@ fn nth(mut self: Mc, e: types.Ty) {
 enum Hop {
     Off(Int),
     Deref,
+    // from a list's object to its item so many from the end, of this size
+    Back(Int, Int),
 }
 
 // r11 = where the path from variable `v` leads.
@@ -3399,6 +3374,14 @@ fn follow(mut self: Mc, v: ir.Var, path: List[Hop]) {
                 asm.add_imm(mut self.o, r11(), n)
             },
             Deref => asm.load(mut self.o, r11(), r11(), 0),
+            Back(n, size) => {
+                asm.load(mut self.o, rax(), r11(), 8)
+                asm.sub_imm(mut self.o, rax(), n)
+                asm.mov_imm(mut self.o, rcx(), size)
+                asm.imul(mut self.o, rax(), rcx())
+                asm.load(mut self.o, r11(), r11(), 24)
+                asm.alu(mut self.o, x64.op_add(), r11(), rax())
+            },
         }
     }
 }
@@ -3447,11 +3430,8 @@ pub fn pat_ok(mut self: Mc, t: types.Ty, p: ast.Pat) -> Bool {
                 },
             }
             let (before, _, after) = exhaust.list_parts(ps)
-            if !after.is_empty() {
-                return false
-            }
             let mut ok = true
-            for q in before {
+            for q in before + after {
                 if !self.pat_ok(el, q) {
                     ok = false
                 }
@@ -3534,8 +3514,8 @@ fn pat(mut self: Mc, v: ir.Var, path: List[Hop], t: types.Ty, p: ast.Pat, mut fa
                 TList(el) => el,
                 _ => panic("mc.pat: list"),
             }
-            let (before, rest, _) = exhaust.list_parts(ps)
-            let k = before.len()
+            let (before, rest, after) = exhaust.list_parts(ps)
+            let k = before.len() + after.len()
             self.follow(v, path + [Deref])
             asm.load(mut self.o, rax(), r11(), 8)
             asm.cmp_imm(mut self.o, rax(), k)
@@ -3543,6 +3523,9 @@ fn pat(mut self: Mc, v: ir.Var, path: List[Hop], t: types.Ty, p: ast.Pat, mut fa
             let es = self.size_of(el)
             for (i, q) in before.with_index() {
                 self.pat(v, path + [Deref, Off(24), Deref, Off(i * es)], el, q, mut fails)
+            }
+            for (i, q) in after.with_index() {
+                self.pat(v, path + [Deref, Back(after.len() - i, es)], el, q, mut fails)
             }
         },
         // the one field of a `bits` value (quick.pat)
@@ -3672,13 +3655,10 @@ fn shape_rhs(mut self: Mc, r: ir.Rhs, t: types.Ty, base: Int, off: Int) -> Bool 
             true
         },
         MkList(TList(e), xs) => {
-            if has_simd(e) {
-                return false
-            }
             self.mk_list(TList(e), xs, base, off)
             true
         },
-        MkList(TArray(e, _), xs) => {
+        MkList(TArray(e, _) | TSimd(e, _), xs) => {
             if xs.is_empty() {
                 self.zero(t, base, off)
             }
@@ -3709,9 +3689,6 @@ fn shape_rhs(mut self: Mc, r: ir.Rhs, t: types.Ty, base: Int, off: Int) -> Bool 
                     return false
                 },
             }
-            if ps.any(has_simd) || has_simd(t) {
-                return false
-            }
             match self.args_of(xs, ps) {
                 Some(args) => {
                     self.call("", [Val(V(v), TInt)] + args, t, base, off)
@@ -3720,7 +3697,7 @@ fn shape_rhs(mut self: Mc, r: ir.Rhs, t: types.Ty, base: Int, off: Int) -> Bool 
                 None => false,
             }
         },
-        CallDyn(k, ps, _, recv, xs) if !ps.any(has_simd) && !has_simd(t) => match self.args_of([looked(recv)] + xs, [ir.atom_ty(receiver(recv))] + ps) {
+        CallDyn(k, ps, _, recv, xs) => match self.args_of([looked(recv)] + xs, [ir.atom_ty(receiver(recv))] + ps) {
             Some(args) => {
                 self.method = Some((k, is_place(recv)))
                 self.call("", args, t, base, off)
@@ -3803,7 +3780,7 @@ fn shape_rhs(mut self: Mc, r: ir.Rhs, t: types.Ty, base: Int, off: Int) -> Bool 
             }
             true
         },
-        Prim("list_len" | "array_len", TArray(_, TLen(n)), _, _) => {
+        Prim("list_len" | "array_len" | "simd_len", TArray(_, TLen(n)) | TSimd(_, TLen(n)), _, _) => {
             asm.mov_imm(mut self.o, rax(), n)
             asm.store(mut self.o, base, off, rax())
             true
@@ -4048,7 +4025,7 @@ fn put_static(mut self: Mc, mut d: Fixed, at: Int, t: types.Ty, v: eval_value.Va
             let i = self.lit(b.to_str())
             d.syms.push((at, i))
         },
-        (TArray(e, _), VList(xs)) => {
+        (TArray(e, _) | TSimd(e, _), VList(xs)) => {
             let n = self.size_of(e)
             for (i, x) in xs.with_index() {
                 self.put_static(mut d, at + n * i, e, x, mut maps)
@@ -4123,6 +4100,39 @@ pub enum Put {
     PutSym(Int),
     PutNum(Int),
     PutWhere(ast.Span),
+    // a variable's address, or that of a place inside one
+    PutPlace(ir.Var, List[ir.Step]),
+}
+
+fn op_of(r: ir.Rhs) -> ast.BinOp {
+    match r {
+        Bin(op, ..) => op,
+        _ => panic("mc.op_of"),
+    }
+}
+
+// What the runtime calls a Simd's lanes (`kind` in limen_rt.c).
+fn lane_kind(l: types.Ty) -> Int {
+    match l {
+        TFixed(true, 8) => 0,
+        TFixed(true, 16) => 1,
+        TFixed(true, 32) => 2,
+        TInt => 3,
+        TFixed(false, 8) => 4,
+        TFixed(false, 16) => 5,
+        TFixed(false, 32) => 6,
+        TFixed(false, _) => 7,
+        TFloat32 => 8,
+        TFloat => 9,
+        _ => 10,
+    }
+}
+
+pub fn lanes_of(t: types.Ty) -> Int {
+    match t {
+        TSimd(_, TLen(n)) => n,
+        _ => 0,
+    }
 }
 
 // A right-hand side as one call of a function of the runtime's that is told
@@ -4138,22 +4148,34 @@ pub fn planned(mut self: Mc, r: ir.Rhs, t: types.Ty) -> Option[Plan] {
     // the runtime's to look at, or its own from here on
     let look = |a: ir.Atom| PutVal(raw(a), ir.atom_ty(a))
     let give = |a: ir.Atom| PutVal(a, ir.atom_ty(a))
+    let at = |a: ir.Atom| PutAt(raw(a), ir.atom_ty(a))
     let plan = |f: Str, args: List[Put], out: Bool| Some(Plan { f, args, out })
     let flag = |b: Bool| PutNum(if b { 1 } else { 0 })
     match r {
         Bin(Shl, TFixed(false, n), a, b, _) => plan("w_shift_left", [look(a), look(b), PutNum(n)], false),
         Bin(Shr, TFixed(false, n), a, b, _) => plan("w_shift_right", [look(a), look(b), PutNum(n)], false),
-        Prim("keep", _, [x], _) if !has_simd(ir.atom_ty(x)) => plan("w_keep", [PutAt(raw(x), ir.atom_ty(x))], false),
+        // of a small signed integer: worked out as Int, then cut to the width
+        Bin(Shl | Shr | Div | Mod, TFixed(true, n), a, b, sp) => {
+            let f = match op_of(r) {
+                Shl => "w_small_shl",
+                Shr => "w_small_shr",
+                Div => "w_small_div",
+                _ => "w_small_mod",
+            }
+            plan(f, [look(a), look(b), PutNum(n), PutWhere(sp)], false)
+        },
+        Prim("keep", _, [x], _) => plan("w_keep", [PutAt(raw(x), ir.atom_ty(x))], false),
         CallC(cs, [ByValue(n)], [], _) if cs.trusted && cs.sym == "limen_hold" => plan("w_hold", [look(n)], false),
+        CallC(cs, xs, cbs, sp) if cs.lib != "limen" && !(cs.trusted && cs.lib == "sqlite3") && !self.lay.is_boxed(t) => self.foreign_call(cs, xs, cbs, sp, t),
         GroupNew(None, il) => plan("w_group_new", [flag(!il)], false),
         GroupNew(Some(GRecv(ch)), il) => plan("w_group_new_until_recv", [look(ch), flag(!il)], false),
         GroupNew(Some(GAfter(_, ms)), il) => plan("w_group_new_until", [look(ms), flag(!il)], false),
-        Spawn(g, task, rt, keep) if !has_simd(rt) => {
+        Spawn(g, task, rt, keep) => {
             let e = self.elem(rt)
             let k = self.glue_sym(rt, 12)
             plan("w_spawn_as", [look(g), give(task), PutSym(e), PutSym(k), flag(keep)], false)
         },
-        GroupJoin(g, TList(el), until) if !has_simd(el) => {
+        GroupJoin(g, TList(el), until) => {
             let e = self.elem(el)
             let (size, at, tag) = match el {
                 TNamed("Option", [u]) if until => (self.size_of(u), self.lay.payload(el, 0)[0].offset, self.lay.tag_offset(el)),
@@ -4161,52 +4183,314 @@ pub fn planned(mut self: Mc, r: ir.Rhs, t: types.Ty) -> Option[Plan] {
             }
             plan("w_group_results", [look(g), PutSym(e), PutNum(size), PutNum(at), PutNum(tag)], false)
         },
-        ChanNew(TChan(el), cap, sp) if !has_simd(el) => {
+        ChanNew(TChan(el), cap, sp) => {
             let e = self.elem(el)
             plan("w_chan_make", [look(cap), PutSym(e), PutWhere(sp)], false)
         },
         ChanSend(ch, v, sp) => match ir.atom_ty(ch) {
-            TChan(el) if !has_simd(el) => plan("w_chan_send", [look(ch), PutAt(v, el), PutWhere(sp)], false),
+            TChan(el) => plan("w_chan_send", [look(ch), PutAt(v, el), PutWhere(sp)], false),
             _ => None,
         },
-        Prim("chan_recv", TChan(el), [ch], _) if !has_simd(el) && !self.lay.is_boxed(t) => plan("w_chan_next", [look(ch), PutNum(self.lay.payload(t, 0)[0].offset), PutNum(self.lay.tag_offset(t))], true),
+        Prim("chan_recv", TChan(el), [ch], _) if !self.lay.is_boxed(t) => plan("w_chan_next", [look(ch), PutNum(self.lay.payload(t, 0)[0].offset), PutNum(self.lay.tag_offset(t))], true),
         Prim("chan_close", _, [ch], sp) => plan("w_chan_close", [look(ch), PutWhere(sp)], false),
-        Prim("shared_new", TShared(el), [x], _) if !has_simd(el) => {
+        Prim("shared_new", TShared(el), [x], _) => {
             let e = self.elem(el)
             plan("w_shared_make", [PutAt(own(x), el), PutSym(e)], false)
         },
-        Prim("shared_get", TShared(el), [s], sp) if !has_simd(el) => {
+        Prim("shared_get", TShared(el), [s], sp) => {
             let e = self.elem(el)
             plan("w_shared_read", [look(s), PutSym(e), PutWhere(sp)], true)
         },
-        Prim("shared_set", TShared(el), [s, x], sp) if !has_simd(el) => {
+        Prim("shared_set", TShared(el), [s, x], sp) => {
             let e = self.elem(el)
             plan("w_shared_write", [look(s), PutAt(own(x), el), PutSym(e), PutWhere(sp)], false)
         },
-        Prim("shared_update", TShared(el), [s, f], sp) if !has_simd(el) => {
+        Prim("shared_update", TShared(el), [s, f], sp) => {
             let e = self.elem(el)
             let k = self.glue_sym(el, 13)
             plan("w_shared_change", [look(s), look(f), PutSym(e), PutSym(k), PutWhere(sp)], true)
         },
-        MkDyn(ty, i, x, ms) if describable(ty) && !ms.any(|m| has_simd(m.ret) || m.params.any(has_simd)) => {
+        MkDyn(ty, i, x, ms) if describable(ty) => {
             let e = self.elem(ty)
             let name = "mcv_" + hash.md5_hex((lower.show(ty) + " as " + i).to_bytes()).slice(0, 16)
             self.vtables[name] = (ty, ms)
             let vt = obj.sym(mut self.o, name)
             plan("w_dyn_make", [PutAt(x, ty), PutSym(e), PutSym(vt)], false)
         },
-        Prim("map_from", TMap(k, v), [xs], _) if key_kind(k).is_some() && !has_simd(v) => {
+        Prim("map_from", TMap(k, v), [xs], _) if key_kind(k).is_some() => {
             let item = TNamed(ast.tuple_name(2), [k, v])
             let e = self.elem(item)
             let d = self.pair(k, v)
             plan("w_map_from", [look(xs), PutSym(e), PutNum(self.lay.fields(item)[1].offset), PutSym(d)], false)
         },
-        Catch(clo, rt) if !has_simd(rt) && !self.lay.is_boxed(t) => {
+        Catch(clo, rt) if !self.lay.is_boxed(t) => {
             let k = self.glue_sym(rt, 12)
             plan("w_catch_call", [look(clo), PutSym(k), PutNum(self.lay.payload(t, 0)[0].offset), PutNum(self.lay.payload(t, 1)[0].offset), PutNum(self.lay.tag_offset(t))], true)
         },
+        Prim("array_get", TArray(el, TLen(n)), [xs, i], _) if !self.lay.is_boxed(t) => {
+            let e = self.elem(el)
+            plan("w_array_get", [at(xs), PutNum(n), look(i), PutSym(e), PutNum(self.lay.payload(t, 0)[0].offset), PutNum(self.lay.tag_offset(t))], true)
+        },
+        Prim("array_contains", TArray(el, TLen(n)), [xs, x], _) if describable(el) => {
+            let d = self.type_of(el)
+            plan("w_array_contains", [at(xs), PutNum(n), at(x), PutSym(d)], false)
+        },
+        Prim("array_to_list", TArray(el, TLen(n)), [xs], _) => {
+            let e = self.elem(el)
+            plan("w_array_to_list", [at(xs), PutNum(n), PutSym(e)], false)
+        },
+        Negate(TSimd(l, TLen(n)), a) => plan("w_simd_neg", [PutNum(lane_kind(l)), at(a), PutNum(n)], true),
+        Bin(op, TSimd(l, TLen(n)), a, b, sp) => {
+            let f = match op {
+                Add => "add",
+                Sub => "sub",
+                Mul => "mul",
+                Div => "div",
+                Mod => "mod",
+                BitAnd => "and",
+                BitOr => "or",
+                BitXor => "xor",
+                Shl => "shl",
+                Shr => "shr",
+                _ => {
+                    return None
+                },
+            }
+            plan("w_simd_" + f, [PutNum(lane_kind(l)), at(a), at(b), PutNum(n), PutWhere(sp)], true)
+        },
+        Prim(name, TSimd(l, TLen(n)), xs, sp) if name.starts_with("simd_") => {
+            let k = PutNum(lane_kind(l))
+            let size = self.size_of(l)
+            match name {
+                "simd_splat" => plan("w_simd_splat", [at(xs[0]), PutNum(size), PutNum(n)], true),
+                // the same bytes, in both
+                "simd_from_array" | "simd_to_array" => plan("w_simd_copy", [at(xs[0]), PutNum(size * n)], true),
+                "simd_bitnot" | "simd_not" | "simd_sqrt" | "simd_sum" | "simd_min_lane" | "simd_max_lane" => plan("w_" + name, [k, at(xs[0]), PutNum(n)], true),
+                "simd_eq" | "simd_ne" | "simd_lt" | "simd_le" | "simd_gt" | "simd_ge" | "simd_min" | "simd_max" => plan("w_" + name, [k, at(xs[0]), at(xs[1]), PutNum(n)], true),
+                "simd_any" | "simd_all" | "simd_count" => plan("w_" + name, [at(xs[0]), PutNum(n)], false),
+                "simd_choose" => plan("w_simd_choose", [at(xs[0]), at(xs[1]), at(xs[2]), PutNum(self.size_of(t) / n), PutNum(n)], true),
+                "simd_load_bytes" => plan("w_simd_load_bytes", [look(xs[0]), look(xs[1]), PutNum(size * n), PutNum(if l == TBool { 1 } else { 0 }), PutWhere(sp)], true),
+                "simd_load_list" => plan("w_simd_load_list", [look(xs[0]), look(xs[1]), PutNum(size), PutNum(n), PutWhere(sp)], true),
+                "simd_shuffle" => plan("w_simd_shuffle", [at(xs[0]), PutNum(0), at(xs[1]), PutNum(size), PutNum(n), PutNum(lanes_of(t)), PutWhere(sp)], true),
+                "simd_shuffle_with" => plan("w_simd_shuffle", [at(xs[0]), at(xs[1]), at(xs[2]), PutNum(size), PutNum(n), PutNum(lanes_of(t)), PutWhere(sp)], true),
+                _ => {
+                    let u = builtins.simd_conversion(name.slice(5, name.len()))?
+                    plan("w_simd_convert", [PutNum(lane_kind(u) * 16 + lane_kind(l)), at(xs[0]), PutNum(n)], true)
+                },
+            }
+        },
         _ => None,
     }
+}
+
+// ---------- C functions ----------
+
+// What the runtime calls a boundary type (W_FFI_...).
+fn boundary(c: ffi.CTy) -> Int {
+    match c {
+        Int => 8,
+        Fixed(signed, bits) => bits / 8 + if signed { 0 } else { 0x10 },
+        Float32 => 0x24,
+        Float => 0x28,
+        Bool => 0x34,
+        Str => 0x48,
+        Bytes => 0x58,
+        Handle => 0x68,
+        Struct(..) => 0x70,
+        Unit | Fn(..) | Kept(..) | Cap(_) => 0,
+    }
+}
+
+// The table of a C struct's fields (WFfiField), or "".
+fn struct_table(mut self: Mc, c: ffi.CTy) -> (Int, Str) {
+    match c {
+        Struct(name, fs) => {
+            let places = self.lay.fields(TNamed(name, []))
+            let n = self.table()
+            for (f, at) in fs.zip(places) {
+                x64.u64(mut self.o.data, boundary(f.1))
+                x64.u64(mut self.o.data, at.offset)
+            }
+            (fs.len(), n)
+        },
+        _ => (0, ""),
+    }
+}
+
+// A WFfiArg's words.
+fn ffi_arg(mut self: Mc, c: ffi.CTy, how: Int, off: Int, table: (Int, Str)) {
+    for x in [boundary(c), how, off, table.0] {
+        x64.u64(mut self.o.data, x)
+    }
+    self.word_of(table.1)
+}
+
+// A call of a C function: the runtime makes it, from a WFfi that says what
+// crosses (w_ffi_call).
+fn foreign_call(mut self: Mc, cs: ffi.CSig, xs: List[ir.Arg], cbs: List[ir.Callback], sp: ast.Span, t: types.Ty) -> Option[Plan] {
+    let most = 16
+    let mut args: List[Put] = []
+    // the parameters Limen passes, after Foreign
+    let mut given = cs.params.filter(|p| !p.out && !is_callback(p.cty)).map(|p| ffi.limen_ty(p.cty))
+    let mut cap = PutNum(0)
+    let mut rest = xs
+    if !cs.trusted {
+        match xs {
+            [ByValue(c), ..more] => {
+                cap = PutVal(raw(c), TCap("Foreign"))
+                rest = more
+            },
+            _ => {
+                return None
+            },
+        }
+    }
+    if rest.len() != given.len() || rest.len() > most {
+        return None
+    }
+    for (x, u) in rest.zip(given) {
+        args.push(match x {
+            ByValue(a) => PutAt(raw(a), u),
+            ByPlace(v, steps) => {
+                let _ = self.steps_to(v.ty, steps)?
+                PutPlace(v, steps)
+            },
+        })
+    }
+    while args.len() < most {
+        args.push(PutNum(0))
+    }
+    // what the description points at first: a table is in one piece
+    let places = if ffi.results(cs).len() > 1 { self.lay.fields(t).map(|f| f.offset) } else { [0] }
+    let mut place = if cs.ret == Unit { 0 } else { 1 }
+    let mut parts: List[(ffi.CTy, Int, Int, (Int, Str))] = []
+    let mut left = cbs
+    for p in cs.params {
+        parts.push(match p.cty {
+            _ if p.out => {
+                place = place + 1
+                (p.cty, 1, places[place - 1], (0, ""))
+            },
+            Fn(ps, r) => match left {
+                [cb, ..more] => {
+                    left = more
+                    let n = self.callback(cb, ps, r)
+                    (p.cty, 3, 0, (0, n))
+                },
+                [] => panic("mc: foreign callback"),
+            },
+            Kept(ps) => {
+                let n = self.kept_table(ps)
+                (p.cty, 4, 0, (0, n))
+            },
+            c => {
+                let fields = self.struct_table(c)
+                (c, if p.inout { 2 } else { 0 }, 0, fields)
+            },
+        })
+    }
+    let ret = self.struct_table(cs.ret)
+    let lib = self.cstr(cs.lib)
+    let n = self.table()
+    self.word_of(cs.sym)
+    obj.reloc(mut self.o, obj.data(), self.o.data.len(), lib, obj.abs64(), 0)
+    let flag = |b: Bool| if b { 1 } else { 0 }
+    for x in [0, flag(cs.blocking), flag(cbs.any(|cb| cb.takes_foreign)), cs.fixed ?? -1, cs.params.len()] {
+        x64.u64(mut self.o.data, x)
+    }
+    self.ffi_arg(cs.ret, 0, places[0], ret)
+    for (c, how, off, fields) in parts {
+        self.ffi_arg(c, how, off, fields)
+    }
+    let d = obj.sym(mut self.o, n)
+    Some(Plan { f: "w_ffi_call", args: [PutSym(d), cap, PutWhere(sp)] + args, out: true })
+}
+
+fn is_callback(c: ffi.CTy) -> Bool {
+    match c {
+        Fn(..) => true,
+        _ => false,
+    }
+}
+
+// What C calls for a callback, a top-level function: made on first use.
+fn callback(mut self: Mc, cb: ir.Callback, ps: List[ffi.CTy], r: ffi.CTy) -> Str {
+    let wh = self.where(cb.span)
+    self.back("{cb.cname} {cb.takes_foreign} {wh}", cb.cname, wh, -1, cb.takes_foreign, r, ps.map(|p| (p, 0)))
+}
+
+// The functions C may keep for a kept callback of this signature, one for
+// each of the runtime's slots (W_KEPT), in a table.
+fn kept_table(mut self: Mc, ps: List[ffi.CTy]) -> Str {
+    let key = "kept " + ps.map(|p| "{boundary(p)}").join(" ")
+    match self.backs.get(key) {
+        Some(n) => n,
+        None => {
+            let offs = if ps.len() > 1 { self.lay.fields(ffi.kept_elem(ps)).map(|f| f.offset) } else { [0] }
+            let wh = self.cstr("")
+            let mut names: List[Str] = []
+            for k in 0..<32 {
+                let n = self.back("{key} at {k}", "", wh, k, false, Unit, ps.zip(offs))
+                names.push(n)
+            }
+            let n = self.table()
+            for x in names {
+                self.word_of(x)
+            }
+            self.backs[key] = n
+            n
+        },
+    }
+}
+
+// A function for C to call, and its WFfiBack: it puts the argument registers
+// in its frame and leaves the rest to the runtime (w_ffi_called). The answer
+// goes back both as an integer and as a float. This is the WFfiBack.
+fn back(mut self: Mc, key: Str, f: Str, wh: Int, slot: Int, foreign: Bool, r: ffi.CTy, ps: List[(ffi.CTy, Int)]) -> Str {
+    match self.backs.get(key) {
+        Some(n) => {
+            return n
+        },
+        None => {},
+    }
+    let d = self.table()
+    self.word_of(f)
+    obj.reloc(mut self.o, obj.data(), self.o.data.len(), wh, obj.abs64(), 0)
+    for x in [0, slot, if foreign { 1 } else { 0 }, boundary(r), ps.len()] {
+        x64.u64(mut self.o.data, x)
+    }
+    for (p, off) in ps {
+        x64.u64(mut self.o.data, boundary(p))
+        x64.u64(mut self.o.data, off)
+    }
+    let n = ".Lb{self.backs.len()}"
+    self.backs[key] = n
+    self.enters.push((n, d))
+    n
+}
+
+// Its code (after the functions': one is being written when it is asked for).
+fn enter_fn(mut self: Mc, n: Str, d: Str) {
+    let start = self.o.text.len()
+    let at = asm.prologue(mut self.o)
+    asm.patch_frame(mut self.o, at, 144)
+    let arm = self.o.arm
+    for (k, g) in if arm { (0..<8).map(|k| asm.arg(k)) } else { x64.int_args() }.with_index() {
+        asm.store(mut self.o, rbp(), -144 + 8 * k, g)
+    }
+    for k in 0..<8 {
+        asm.store_f64(mut self.o, rbp(), -80 + 8 * k, k)
+    }
+    let to = if arm { (0..<4).map(|k| asm.arg(k)) } else { x64.int_args() }
+    let what = obj.sym(mut self.o, d)
+    asm.lea_sym(mut self.o, to[0], what)
+    asm.lea(mut self.o, to[1], rbp(), -144)
+    asm.lea(mut self.o, to[2], rbp(), -80)
+    asm.lea(mut self.o, to[3], rbp(), 16)
+    let runtime = obj.sym(mut self.o, "w_ffi_called")
+    asm.call(mut self.o, runtime)
+    asm.f_of_bits(mut self.o, 0, if arm { asm.arg(0) } else { rax() }, 8)
+    self.end_fn(n, start)
 }
 
 // The symbol of a helper of type `t`'s (glue_name).
@@ -4236,6 +4520,8 @@ fn plan_to(mut self: Mc, p: Plan, t: types.Ty, base: Int, off: Int) {
             PutSym(i) => Data(i),
             PutNum(n) => Val(AInt(n), TInt),
             PutWhere(sp) => Where(sp),
+            PutPlace(v, []) => Addr(v),
+            PutPlace(v, steps) => Path(v, steps),
         })
     }
     if p.out {
@@ -4422,7 +4708,7 @@ fn bin(mut self: Mc, op: ast.BinOp, t: types.Ty, a: ir.Atom, b: ir.Atom, sp: ast
             self.bin_int(op)
             asm.store_n(mut self.o, base, off, rax(), 1)
         },
-        (TList(e), Add) if !has_simd(e) => {
+        (TList(e), Add) => {
             let d = self.elem(e)
             self.call("w_list_concat", [Val(raw(a), t), Val(raw(b), t), Data(d)], t, base, off)
         },

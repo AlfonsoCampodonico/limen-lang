@@ -937,11 +937,11 @@ Done:
   starts a program itself. The first build of a small program on a new
   machine runs the C compiler only to link: 0.13 s instead of 1.1 s for a
   development build, and 0.12 s instead of 2.1 s with `--quick`.
-- On Linux `limen` links development and `--quick` builds itself
-  (selfhost/link.lmn), and writes or holds compiled what it once left to
-  C, so they need no C compiler on the machine, nor do `limen run` and
-  `limen test`. Programs that use `Simd` or call C libraries of their own
-  still do.
+- `limen` links development and `--quick` builds itself
+  (selfhost/link.lmn, and selfhost/maclink.lmn on macOS, which also
+  signs), and writes or holds compiled what it once left to C, so they
+  need no C compiler on the machine, nor do `limen run` and
+  `limen test`. Programs that open windows still do.
 - After an edit inside functions, a development build loads and checks only
   the modules that changed and those they use, however many the program
   has, and links them with the rest; with nothing changed it does not even
@@ -954,9 +954,8 @@ Done:
 
 Next, in order:
 
-- Development and `--quick` builds that need no C compiler on macOS
-  either, where the linker also has to sign; then `Simd` values and calls
-  to C libraries.
+- `Simd` operations in the instructions of `--quick` builds, in place of
+  calls to the runtime.
 - Fewer modules made again when a declaration changes: every module is
   now, whether it can reach the declaration or not.
 - Prefer clang for dev builds where both C compilers are installed. On
@@ -1008,11 +1007,9 @@ frames can hang or crash the program, and the debug backend does better.
 - HTTP/3 is done: UDP sockets as a capability (`Net.udp` and
   `Listen.udp`, under `/udp` grants), QUIC over them, written in Limen with
   the TLS handshake in OpenSSL (`quic`), and HTTP/3 with QPACK's static
-  table (`http3`, `qpack`), whose handlers are `http2`'s. It has CUBIC,
-  finds the datagram size a path takes and goes on when a client changes
-  address. Left for later: a congestion control that does not take every
-  loss for a full queue, for paths that lose 1% or more by themselves
-  (BBR).
+  table (`http3`, `qpack`), whose handlers are `http2`'s. It keeps
+  its speed on paths that lose packets by themselves (BBR), finds the
+  datagram size a path takes and goes on when a client changes address.
 - MySQL is done, with MariaDB: `mysql` in the standard library, used as
   `postgres` is, with a pool that replaces connections the server closed,
   statements that stay prepared between runs, and MariaDB's `ed25519`

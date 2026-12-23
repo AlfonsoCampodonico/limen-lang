@@ -1,0 +1,39 @@
+// Short connections on many threads, so a descriptor's number goes from one
+// thread's closed connection to another's new one. The second read of each
+// looks at what the poller noted for that number.
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let listen = root.listen
+    let net = root.net.only("127.0.0.1")
+    let mut listeners = []
+    for _ in 0..<8 {
+        listeners.push(listen.on("127.0.0.1:0")?)
+    }
+    let r = group g {
+        for l in listeners {
+            let addr = "127.0.0.1:{l.port()}"
+            g.go(|| {
+                let mut got = 0
+                for _ in 0..<100 {
+                    let c = l.accept() ?? { return "no accept" }
+                    let first = c.read() ?? ""
+                    let rest = c.read() ?? "error"
+                    if first == "hello" && rest == "" { got = got + 1 }
+                    c.close()
+                }
+                "{got} read"
+            })
+            g.go(|| {
+                let mut sent = 0
+                for _ in 0..<100 {
+                    let c = net.connect(addr) ?? { return "no connect" }
+                    if c.write("hello").is_ok() { sent = sent + 1 }
+                    c.close()
+                }
+                "{sent} sent"
+            })
+        }
+    }
+    out.print(r.join("\n"))
+    Ok(())
+}

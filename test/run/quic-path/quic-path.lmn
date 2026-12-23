@@ -2,9 +2,11 @@ use quic
 
 // QUIC over a path of the test's own: a relay that carries no datagram above
 // a size, and after a while calls on the server from another port, as a NAT
-// does that forgot the connection. With `swap` it sends every second
-// datagram ahead of the one before it.
-fn relay(l: UdpListener, before: UdpConn, after: UdpConn, most: Int, move_at: Int, swap: Bool, stop: Chan[()]) {
+// does that forgot the connection: at datagram `move_at`, or later, once the
+// server has noted (`seen`) the port it knew first. With `swap` it sends every
+// second datagram ahead of the one before it, and with `lose` it loses one
+// datagram in so many, each way.
+fn relay(l: UdpListener, before: UdpConn, after: UdpConn, most: Int, move_at: Int, seen: Shared[List[Str]], swap: Bool, lose: Int, stop: Chan[()]) {
     let client: Chan[UdpPeer] = channel(1)
     let now = atomic(0)
     let _ = group g until stop.recv() {
@@ -16,8 +18,10 @@ fn relay(l: UdpListener, before: UdpConn, after: UdpConn, most: Int, move_at: In
             let _ = group h {
                 for (u, i) in [(before, 0), (after, 1)] {
                     h.go(|| {
+                        let mut count = 0
                         while let Ok(d) = u.recv() {
-                            if d.len() <= most && now.get() == i {
+                            count = count + 1
+                            if d.len() <= most && now.get() == i && !(lose > 0 && count % lose == 0) {
                                 let _ = p.send(d)
                             }
                         }
@@ -33,8 +37,11 @@ fn relay(l: UdpListener, before: UdpConn, after: UdpConn, most: Int, move_at: In
             if count == 1 {
                 client.send(p)
             }
-            if count == move_at {
+            if move_at > 0 && count >= move_at && !seen.get().is_empty() {
                 now.set(1)
+            }
+            if lose > 0 && count % lose == 0 {
+                continue
             }
             if swap && held.is_empty() {
                 held = [d]
@@ -95,7 +102,7 @@ fn whole(c: quic.Connection, n: Int) -> Result[Bool, IoError] {
 }
 
 // Echo through a relay, and how many addresses the server saw.
-fn through(root: Root, most: Int, move_at: Int) -> Result[Str, IoError] {
+fn through(root: Root, most: Int, move_at: Int, lose: Int = 0) -> Result[Str, IoError] {
     let clock = root.clock
     let e = quic.listen(root.listen, clock, root.rand, "127.0.0.1:0", root.fs.read("server.pem")?, root.fs.read("server-key.pem")?, ["echo"])?
     let l = root.listen.udp("127.0.0.1:0")?
@@ -107,7 +114,7 @@ fn through(root: Root, most: Int, move_at: Int) -> Result[Str, IoError] {
         g.go(|| {
             let _ = e.serve(|c| echo(c, seen))
         })
-        g.go(|| relay(l, before, after, most, move_at, false, stop))
+        g.go(|| relay(l, before, after, most, move_at, seen, false, lose, stop))
         out = match quic.connect(root.net, clock, root.rand, "127.0.0.1:{l.port()}", ["echo"]) {
             Ok(c) => {
                 let sizes = [1000000, 10, 300000]
@@ -147,7 +154,7 @@ fn overtaken(root: Root) -> Result[Str, IoError] {
                 }
             })
         })
-        g.go(|| relay(l, before, after, 65535, 0, true, stop))
+        g.go(|| relay(l, before, after, 65535, 0, shared([]), true, 0, stop))
         if let Ok(c) = quic.connect(root.net, clock, root.rand, "127.0.0.1:{l.port()}", ["pour"]) {
             for _ in 0..<50 {
                 if let Ok(s) = c.open() {
@@ -181,6 +188,7 @@ fn main(root: Root) -> Result[(), IoError] {
     root.stdout.print("the least: {through(root, 1200, 0)?}")
     root.stdout.print("moved: {through(root, 65535, 200)?}")
     root.stdout.print("moved early: {through(root, 1400, 12)?}")
+    root.stdout.print("lossy: {through(root, 65535, 0, lose: 20)?}")
     root.stdout.print("overtaken: {overtaken(root)?}")
     Ok(())
 }
