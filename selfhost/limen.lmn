@@ -1532,7 +1532,7 @@ fn release(cx: Ctx, builder: native.Builder, c: typecheck.Checked, f: Front, pla
                 // `cc` may find a library clang does not, or says what is wrong
                 return AsOne
             }
-            let r = r.map_err(|said| builder.explained(said, made.2, libs))
+            let r = r.map_error(|said| builder.explained(said, made.2, libs))
             let _ = phases.mark(cx.tm, "link", t0)
             Made(r)
         },
