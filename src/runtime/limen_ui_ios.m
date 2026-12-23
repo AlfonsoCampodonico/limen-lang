@@ -1635,8 +1635,10 @@ char **limen_app_args(int *argc, char **argv) {
   to[n++] = *argc > 0 ? argv[0] : "limen";
   for (NSString *g in grants) {
     if (![g isKindOfClass:NSString.class]) continue;
-    if ([g hasPrefix:@"fs="]) {
-      NSString *dir = [g substringFromIndex:3];
+    NSArray *parts = [g componentsSeparatedByString:@"="];
+    NSUInteger skip = [parts[0] isEqual:@"fs"] ? 1 : [parts[0] isEqual:@"folder"] ? 2 : 0;
+    if (skip && parts.count > skip) {
+      NSString *dir = [[parts subarrayWithRange:NSMakeRange(skip, parts.count - skip)] componentsJoinedByString:@"="];
       if ([dir hasSuffix:@":ro"]) dir = [dir substringToIndex:dir.length - 3];
       [files createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
     }

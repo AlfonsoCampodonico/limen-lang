@@ -2842,7 +2842,7 @@ upat       = "_" | IDENT | tuplepat ;
   ```
 
   - **Grants.** Nobody starts an app with `--grant`, so they are in it: the `[grants]` of limen.toml, and those given to the build, `limen build --target ios-simulator todo.lmn --grant ui=window --grant fs=.`. They are readable in the app's `Info.plist` (`LimenGrants`), which its signature covers. `ui=window` has to be among them.
-  - **Files.** An app on iOS has a directory of its own and no other. A relative path is in its `Documents`, and so is the directory of the `fs` grant, which is made when the app starts: `fs = "."` is all of `Documents`. An absolute directory, or one with `..`, is refused.
+  - **Files.** An app on iOS has a directory of its own and no other. A relative path is in its `Documents`, and so are the directories of the `fs` and `folder` grants, which are made when the app starts: `fs = "."` is all of `Documents`. An absolute directory, or one with `..`, is refused.
   - **The sandbox.** iOS shuts in every app itself and takes no profile from it, so Limen's own (section 9) is not there. The capability checks are.
   - **What is not there.** An `exec` grant is refused, since an app cannot start programs. TLS needs an OpenSSL built for iOS in `LIMEN_TARGET_LIBS`.
   - **Tests** (`--tests`) build a program and not an app, for `xcrun simctl spawn booted`.

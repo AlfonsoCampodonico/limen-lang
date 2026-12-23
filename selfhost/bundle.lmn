@@ -65,14 +65,22 @@ pub fn id(app: package.App, program: Str) -> Str {
 
 // The grants an app is given, from those of limen.toml in `dir` and of the
 // command line, as `--grant` takes them; the last `fs` counts. An app's
-// files are in a directory of its own, so an `fs` grant is a directory
-// there, which is made when the app starts.
+// files are in a directory of its own, so an `fs` or a `folder` grant is a
+// directory there, which is made when the app starts.
 pub fn grants(dir: Str, toml: List[(Str, Str)], flags: List[Str]) -> Result[List[Str], Str] {
     let own = toml.map(|g| if g.0 == "fs" && dir != "" && g.1.starts_with(paths.concat(dir, "")) { "fs=" + g.1.slice(paths.concat(dir, "").len(), g.1.len()) } else { g.0 + "=" + g.1 })
     let all = own + flags
     let (fs, rest) = all.partition(|g| g.starts_with("fs="))
-    for g in fs {
-        let at = g.slice(3, g.len())
+    let folders = rest.filter(|g| g.starts_with("folder="))
+    let names = folders.map(|g| g.split("=").get(1) ?? "")
+    if folders.any(|g| g.split("=").len() < 3) || names.contains("") {
+        return Err("folder grant: write folder=NAME=DIR, or folder=NAME=DIR:ro")
+    }
+    if names.any(|n| names.count(|m| m == n) > 1) {
+        return Err("folder grant: two have the same name")
+    }
+    for g in fs + folders {
+        let at = g.split("=").skip(if g.starts_with("fs=") { 1 } else { 2 }).join("=")
         if !paths.is_relative(at) || at.split("/").contains("..") {
             return Err("an app on iOS has the files of its own directory alone: grant it `fs = \".\"` or a directory in it, not `{at}`")
         }
@@ -126,4 +134,9 @@ test "an app's grants" {
     assert(grants("", [], ["ui=window", "fs=/tmp"]).is_err())
     assert(grants("", [], ["ui=window", "exec=ls"]).is_err())
     assert(grants("", [], ["fs=."]).is_err())
+    assert(grants("", [], ["ui=window", "folder=notes=notes:ro", "folder=b=c=d"]) == Ok(["ui=window", "folder=notes=notes:ro", "folder=b=c=d"]))
+    assert(grants("", [], ["ui=window", "folder=notes=/tmp"]).is_err())
+    assert(grants("", [], ["ui=window", "folder=notes=../up"]).is_err())
+    assert(grants("", [], ["ui=window", "folder=notes"]).is_err())
+    assert(grants("", [], ["ui=window", "folder=a=x", "folder=a=y"]).is_err())
 }
