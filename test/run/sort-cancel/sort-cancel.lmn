@@ -3,8 +3,9 @@ fn main(root: Root) {
     let clock = root.clock
     let mut xs: List[Int] = []
     let mut i = 0
+    // numbers that differ in all eight bytes: a sort takes a pass for each
     while i < 3000000 {
-        xs.push((i * 7919) % 3000017)
+        xs.push(((i * 7919) % 3000017) * 3000000000000 + i)
         i = i + 1
     }
     let start = clock.now_ms()
