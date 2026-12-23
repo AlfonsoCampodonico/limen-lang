@@ -2410,6 +2410,16 @@ fn prim(mut self: Cg, ind: Str, dst: Str, t: types.Ty, name: Str, rt: types.Ty, 
         ("cap_int", TCap("Rand")) => self.set(ind, dst, "Cap_rand_int({arg(1)}, {arg(2)}, {self.where(sp)})"),
         ("cap_float", TCap("Rand")) => self.set(ind, dst, "Cap_rand_float()"),
         ("cap_bytes", TCap("Rand")) => self.set(ind, dst, "Cap_rand_bytes({arg(1)}, {self.where(sp)})"),
+        ("cap_fs_count", TCap("Faults")) => self.set(ind, dst, "Cap_faults_fs_count()"),
+        ("cap_disk_space" | "cap_fs" | "cap_fs_at" | "cap_refuse" | "cap_reset" | "cap_silent" | "cap_delay" | "cap_pieces", TCap("Faults")) => {
+            let given = a.skip(1).map(|x| x + ", ").join("")
+            self.line(ind, "Cap_faults_{name.slice(4, name.len())}({given}{self.where(sp)});")
+            self.set(ind, dst, "0")
+        },
+        ("cap_clear", TCap("Faults")) => {
+            self.line(ind, "Cap_faults_clear();")
+            self.set(ind, dst, "0")
+        },
         ("cap_args", TCap("Root")) => self.set(ind, dst, "Cap_args()"),
         ("cap_read_line", TCap("Stdin")) => self.found(ind, dst, t, "bool ok_;\n{ind}  WStr *s_ = Cap_stdin_line(&ok_);", "ok_", "s_"),
         ("cap_read_all", TCap("Stdin")) => self.set(ind, dst, "Cap_stdin_all()"),
