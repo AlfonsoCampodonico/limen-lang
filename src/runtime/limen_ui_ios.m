@@ -479,6 +479,11 @@ static void sketch_marks(const UiSketch *k) {
     c.imageProperties.tintColor = UIColor.secondaryLabelColor;
     c.imageProperties.reservedLayoutSize = CGSizeMake(24, 0);
   }
+  // a list's own margin is none on an iPhone
+  c.axesPreservingSuperviewLayoutMargins = UIAxisNeither;
+  NSDirectionalEdgeInsets m = c.directionalLayoutMargins;
+  m.leading = m.trailing = UI_CARD_SIDE;
+  c.directionalLayoutMargins = m;
   v.contentConfiguration = c;
   v.backgroundColor = UIColor.clearColor;   // the list has one
   return v;
@@ -751,6 +756,7 @@ static void ui_new(int ident, char kind) {
     default: {   // 'w'
       UITableView *t = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
       [t registerClass:UITableViewCell.class forCellReuseIdentifier:@"row"];
+      t.separatorInset = UIEdgeInsetsMake(0, UI_CARD_SIDE, 0, UI_CARD_SIDE);
       u.rows = [NSMutableArray array];
       t.dataSource = u;
       t.delegate = u;
