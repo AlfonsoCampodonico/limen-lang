@@ -1156,7 +1156,7 @@ static UINavigationController *ui_screen(LimenWin *w, NSString *title) {
   return n;
 }
 // The screens over window w, from the lowest.
-static NSArray<LimenWin *> *ui_over(LimenWin *w) {
+static NSArray<LimenWin *> *ui_above(LimenWin *w) {
   NSMutableArray<LimenWin *> *all = [NSMutableArray array];
   for (LimenWin *under = w, *next; under; under = next) {
     next = nil;
@@ -1168,7 +1168,7 @@ static NSArray<LimenWin *> *ui_over(LimenWin *w) {
 // Have the window's screens be those that the program has, in the place that
 // it is at; what comes or goes slides.
 static void ui_stack(LimenWin *w) {
-  NSArray<LimenWin *> *over = ui_over(w);
+  NSArray<LimenWin *> *over = ui_above(w);
   NSUInteger at = ui_at(w);
   for (NSUInteger i = 0; i < w.screens.count; i++) {
     UINavigationController *n = w.screens[i];
@@ -1254,7 +1254,7 @@ static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
 // first. Those that it keeps come again (ui_stack).
 - (void)navigationController:(UINavigationController *)n didShowViewController:(UIViewController *)v animated:(BOOL)animated {
   if (n != self.screens[ui_at(self)]) return;
-  for (LimenWin *s in ui_over(self).reverseObjectEnumerator) {
+  for (LimenWin *s in ui_above(self).reverseObjectEnumerator) {
     if (!s.shown || [n.viewControllers containsObject:s.root]) continue;
     s.shown = NO;
     ui_event(0, 0, s.ident, "");
