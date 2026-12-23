@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "stdout": "tonetwo|2|t!t t t\ntonetwo|2|t!ttonetwo|2|t!ttonetwo|2|t!ttonetwo|2|t!t\ntxt t\nntonetwo|2|t!ttonetwo|2|t!ttonetwo|2|t!ttonetwo|2|t!tn tonetwo|2|t!ttonetwo|2|t!ttonetwo|2|t!ttonetwo|2|t!t\ntonetwo|2|t!ttonetwo|2|t!ttonetwo|2|t!ttonetwo|2|t!tnntonetwo|2|t!ttonetwo|2|t!ttonetwo|2|t!ttonetwo|2|t!tn [\"t\", \"bt\"] [\"t\", \"b\"]\n3 e012\n{\"a\": \"21x22y\", \"b\": \"21x22\"} {\"a\": \"1\", \"b\": \"2\"}\n{\"z\": \"01234\"} [\"p024\", \"b13\"]\n[[\"a0\", \"bqc\"], [\"c1[\\\"a\\\", \\\"b\\\"]\"]] [\"a\", \"b\"]\noldx\nnote a\noldxa\nnote b\nnote y\nnote xy\n{1: \"oneb\"} [\"xy\", \"yxy\"]\n[\"0.\", \"0.0\\195\\1693true1.\", \"0.0\\195\\1693true1.2\\195\\16913long2.\", \"0.0\\195\\1693true1.2\\195\\16913long2.4\\195\\16924true3.\"] 0.0é3true1.2é13long2.4é24true3.6é35long\nabababab-abababab\n44 44\n",
+  "stderr": "",
+  "exit": 0,
+  "file": "text-append-places.lmn",
+  "grants": [],
+  "args": []
+}

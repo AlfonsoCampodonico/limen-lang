@@ -9,8 +9,16 @@
 // in chunks or is too big to hold at once: start a Hasher, feed it with
 // `update`, and `finish` it. Any split of the data gives the same digest.
 //
-// A 32-bit word is an Int from 0 to 2^32 - 1, kept there with `& mask()`.
+// A 32-bit word of SHA-1 and MD5 is an Int from 0 to 2^32 - 1, kept there
+// with `& mask()`.
+//
+// SHA-256 and SHA-1 use the processor's instructions for them where it has
+// them. The functions here give the same digests everywhere else.
 use hex
+
+foreign "limen" {
+    fn limen_hash_blocks(op: Int, state: Bytes, data: Bytes, from: Int, count: Int) -> Bytes
+}
 
 // The SHA-256 digest of `data`: 32 bytes.
 pub fn sha256(data: Bytes) -> Bytes {
@@ -104,8 +112,8 @@ pub enum Algo {
 //     let digest = h.finish()
 pub struct Hasher {
     algo: Algo,
-    // the words after every full 64-byte block so far
-    state: List[Int],
+    // the 32-bit words after every full 64-byte block so far, low byte first
+    state: Bytes,
     // the bytes after them: fewer than 64
     pending: Bytes,
     // how many bytes have been fed
@@ -148,7 +156,7 @@ pub fn new(algo: Algo) -> Hasher {
         Sha1 => [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0],
         Md5 => [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476],
     }
-    Hasher { algo, state, pending: bytes([]), length: 0, outer: bytes([]) }
+    Hasher { algo, state: words_little(state), pending: bytes([]), length: 0, outer: bytes([]) }
 }
 
 // The hasher fed `data` after what it was fed before. Whole 64-byte
@@ -184,7 +192,7 @@ pub fn finish(self: Hasher) -> Bytes {
     }
     let tail = padding(self.pending, self.length, big)
     let words = blocks(self.algo, self.state, tail, 0, tail.len() / 64)
-    let digest = if big { words_big(words) } else { words_little(words) }
+    let digest = if big { words_big(words) } else { words }
     if self.outer.is_empty() {
         digest
     } else {
@@ -268,39 +276,47 @@ fn blake2b_sigma() -> List[List[Int]] {
 // The state after the 128-byte block of `data` at `at`, with `count` bytes
 // of the message fed so far (this block's included).
 fn blake2b_compress(h: List[UInt64], iv: List[UInt64], data: Bytes, at: Int, count: Int, last: Bool) -> List[UInt64] {
-    let m = (0..<16).map(|i| data.u64_le(at + i * 8))
-    let mut v = h + iv
-    v[12] = v[12] ^ count.to_uint64()
-    if last {
-        v[14] = ~v[14]
-    }
+    let mut v0 = h[0]
+    let mut v1 = h[1]
+    let mut v2 = h[2]
+    let mut v3 = h[3]
+    let mut v4 = h[4]
+    let mut v5 = h[5]
+    let mut v6 = h[6]
+    let mut v7 = h[7]
+    let mut v8 = iv[0]
+    let mut v9 = iv[1]
+    let mut v10 = iv[2]
+    let mut v11 = iv[3]
+    let mut v12 = iv[4] ^ count.to_uint64()
+    let mut v13 = iv[5]
+    let mut v14 = if last { ~iv[6] } else { iv[6] }
+    let mut v15 = iv[7]
     let sigma = blake2b_sigma()
     for r in 0..<12 {
         let s = sigma[r % 10]
-        v = blake2b_g(v, 0, 4, 8, 12, m[s[0]], m[s[1]])
-        v = blake2b_g(v, 1, 5, 9, 13, m[s[2]], m[s[3]])
-        v = blake2b_g(v, 2, 6, 10, 14, m[s[4]], m[s[5]])
-        v = blake2b_g(v, 3, 7, 11, 15, m[s[6]], m[s[7]])
-        v = blake2b_g(v, 0, 5, 10, 15, m[s[8]], m[s[9]])
-        v = blake2b_g(v, 1, 6, 11, 12, m[s[10]], m[s[11]])
-        v = blake2b_g(v, 2, 7, 8, 13, m[s[12]], m[s[13]])
-        v = blake2b_g(v, 3, 4, 9, 14, m[s[14]], m[s[15]])
+        (v0, v4, v8, v12) = blake2b_g(v0, v4, v8, v12, data.u64_le(at + s[0] * 8), data.u64_le(at + s[1] * 8))
+        (v1, v5, v9, v13) = blake2b_g(v1, v5, v9, v13, data.u64_le(at + s[2] * 8), data.u64_le(at + s[3] * 8))
+        (v2, v6, v10, v14) = blake2b_g(v2, v6, v10, v14, data.u64_le(at + s[4] * 8), data.u64_le(at + s[5] * 8))
+        (v3, v7, v11, v15) = blake2b_g(v3, v7, v11, v15, data.u64_le(at + s[6] * 8), data.u64_le(at + s[7] * 8))
+        (v0, v5, v10, v15) = blake2b_g(v0, v5, v10, v15, data.u64_le(at + s[8] * 8), data.u64_le(at + s[9] * 8))
+        (v1, v6, v11, v12) = blake2b_g(v1, v6, v11, v12, data.u64_le(at + s[10] * 8), data.u64_le(at + s[11] * 8))
+        (v2, v7, v8, v13) = blake2b_g(v2, v7, v8, v13, data.u64_le(at + s[12] * 8), data.u64_le(at + s[13] * 8))
+        (v3, v4, v9, v14) = blake2b_g(v3, v4, v9, v14, data.u64_le(at + s[14] * 8), data.u64_le(at + s[15] * 8))
     }
-    (0..<8).map(|i| h[i] ^ v[i] ^ v[i + 8])
+    [h[0] ^ v0 ^ v8, h[1] ^ v1 ^ v9, h[2] ^ v2 ^ v10, h[3] ^ v3 ^ v11, h[4] ^ v4 ^ v12, h[5] ^ v5 ^ v13, h[6] ^ v6 ^ v14, h[7] ^ v7 ^ v15]
 }
 
-// The mixing function G on words a, b, c and d of `v`.
-fn blake2b_g(v: List[UInt64], a: Int, b: Int, c: Int, d: Int, x: UInt64, y: UInt64) -> List[UInt64] {
-    let mut v = v
-    v[a] = v[a] + v[b] + x
-    v[d] = (v[d] ^ v[a]).rotate_right(32)
-    v[c] = v[c] + v[d]
-    v[b] = (v[b] ^ v[c]).rotate_right(24)
-    v[a] = v[a] + v[b] + y
-    v[d] = (v[d] ^ v[a]).rotate_right(16)
-    v[c] = v[c] + v[d]
-    v[b] = (v[b] ^ v[c]).rotate_right(63)
-    v
+// The mixing function G on four words of the state, with two of the message.
+fn blake2b_g(a: UInt64, b: UInt64, c: UInt64, d: UInt64, x: UInt64, y: UInt64) -> (UInt64, UInt64, UInt64, UInt64) {
+    let a1 = a + b + x
+    let d1 = (d ^ a1).rotate_right(32)
+    let c1 = c + d1
+    let b1 = (b ^ c1).rotate_right(24)
+    let a2 = a1 + b1 + y
+    let d2 = (d1 ^ a2).rotate_right(16)
+    let c2 = c1 + d2
+    (a2, (b1 ^ c2).rotate_right(63), c2, d2)
 }
 
 // ---------- HMAC ----------
@@ -322,25 +338,38 @@ fn hmac_new(algo: Algo, key: Bytes) -> Hasher {
 }
 
 // The state after `count` 64-byte blocks of `data` starting at byte `at`.
-fn blocks(algo: Algo, state: List[Int], data: Bytes, at: Int, count: Int) -> List[Int] {
+fn blocks(algo: Algo, state: Bytes, data: Bytes, at: Int, count: Int) -> Bytes {
     if count == 0 {
         return state
     }
-    match algo {
-        Sha256 => sha256_blocks(state, data, at, count),
-        Sha1 => sha1_blocks(state, data, at, count),
-        Md5 => md5_blocks(state, data, at, count),
+    let op = match algo {
+        Sha256 => 1,
+        Sha1 => 2,
+        Md5 => 0,
     }
+    if op != 0 {
+        let quick = limen_hash_blocks(op, state, data, at, count)
+        if !quick.is_empty() {
+            return quick
+        }
+    }
+    blocks_by_hand(algo, state, data, at, count)
+}
+
+// `blocks` for a processor without instructions for `algo`.
+fn blocks_by_hand(algo: Algo, state: Bytes, data: Bytes, at: Int, count: Int) -> Bytes {
+    let words = (0..<state.len() / 4).map(|i| state.u32_le(i * 4).to_int())
+    words_little(match algo {
+        Sha256 => sha256_blocks(words, data, at, count),
+        Sha1 => sha1_blocks(words, data, at, count),
+        Md5 => md5_blocks(words, data, at, count),
+    })
 }
 
 // ---------- the compression functions ----------
 
 fn mask() -> Int {
     0xffff_ffff
-}
-
-fn rotr(x: Int, n: Int) -> Int {
-    (x >> n | x << (32 - n)) & mask()
 }
 
 fn rotl(x: Int, n: Int) -> Int {
@@ -377,11 +406,13 @@ fn words_little(ws: List[Int]) -> Bytes {
     out
 }
 
-// Words as bytes, high byte first.
-fn words_big(ws: List[Int]) -> Bytes {
-    let mut out = bytes_of(0, ws.len() * 4)
-    for (i, w) in ws.with_index() {
-        out.put_u32_be(i * 4, w.to_uint32())
+// The words of `state` as bytes, high byte first.
+fn words_big(state: Bytes) -> Bytes {
+    let mut out = bytes_of(0, state.len())
+    let mut i = 0
+    while i < state.len() {
+        out.put_u32_be(i, state.u32_le(i))
+        i = i + 4
     }
     out
 }
@@ -459,30 +490,29 @@ fn sha256_k() -> List[Int] {
 
 fn sha256_blocks(state: List[Int], data: Bytes, from: Int, count: Int) -> List[Int] {
     let k = sha256_k()
-    let m = mask()
-    let mut h0 = state[0]
-    let mut h1 = state[1]
-    let mut h2 = state[2]
-    let mut h3 = state[3]
-    let mut h4 = state[4]
-    let mut h5 = state[5]
-    let mut h6 = state[6]
-    let mut h7 = state[7]
-    let mut w: List[Int] = []
+    let mut h0 = state[0].to_uint32()
+    let mut h1 = state[1].to_uint32()
+    let mut h2 = state[2].to_uint32()
+    let mut h3 = state[3].to_uint32()
+    let mut h4 = state[4].to_uint32()
+    let mut h5 = state[5].to_uint32()
+    let mut h6 = state[6].to_uint32()
+    let mut h7 = state[7].to_uint32()
+    let mut w: List[UInt32] = []
     for _ in 0..<64 {
-        w.push(0)
+        w.push(0.to_uint32())
     }
     for blk in 0..<count {
         let at = from + blk * 64
         for t in 0..<16 {
-            w[t] = data.u32_be(at + t * 4).to_int()
+            w[t] = data.u32_be(at + t * 4)
         }
         for t in 16..<64 {
             let x = w[t - 15]
             let y = w[t - 2]
-            let s0 = rotr(x, 7) ^ rotr(x, 18) ^ x >> 3
-            let s1 = rotr(y, 17) ^ rotr(y, 19) ^ y >> 10
-            w[t] = (w[t - 16] + s0 + w[t - 7] + s1) & m
+            let s0 = x.rotate_right(7) ^ x.rotate_right(18) ^ x >> 3
+            let s1 = y.rotate_right(17) ^ y.rotate_right(19) ^ y >> 10
+            w[t] = w[t - 16] + s0 + w[t - 7] + s1
         }
         let mut a = h0
         let mut b = h1
@@ -493,30 +523,30 @@ fn sha256_blocks(state: List[Int], data: Bytes, from: Int, count: Int) -> List[I
         let mut g = h6
         let mut h = h7
         for t in 0..<64 {
-            let s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25)
             let ch = e & f ^ ~e & g
-            let t1 = (h + s1 + ch + k[t] + w[t]) & m
-            let s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)
+            let t1 = h + s1 + ch + k[t].to_uint32() + w[t]
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22)
             let maj = a & b ^ a & c ^ b & c
             h = g
             g = f
             f = e
-            e = (d + t1) & m
+            e = d + t1
             d = c
             c = b
             b = a
-            a = (t1 + s0 + maj) & m
+            a = t1 + s0 + maj
         }
-        h0 = (h0 + a) & m
-        h1 = (h1 + b) & m
-        h2 = (h2 + c) & m
-        h3 = (h3 + d) & m
-        h4 = (h4 + e) & m
-        h5 = (h5 + f) & m
-        h6 = (h6 + g) & m
-        h7 = (h7 + h) & m
+        h0 = h0 + a
+        h1 = h1 + b
+        h2 = h2 + c
+        h3 = h3 + d
+        h4 = h4 + e
+        h5 = h5 + f
+        h6 = h6 + g
+        h7 = h7 + h
     }
-    [h0, h1, h2, h3, h4, h5, h6, h7]
+    [h0, h1, h2, h3, h4, h5, h6, h7].map(|x| x.to_int())
 }
 
 fn sha1_blocks(state: List[Int], data: Bytes, from: Int, count: Int) -> List[Int] {

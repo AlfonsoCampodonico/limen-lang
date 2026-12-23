@@ -34,9 +34,24 @@ enum Op {
 
 pub struct Regex {
     pattern: Str,
-    ops: List[Op],
+    prog: Prog,
     groups: Int,        // capture groups, not counting the whole match
     names: List[Str],   // each group's name, "" when unnamed; index 0 is the whole match
+}
+
+// The program in a form that is quick to run: for instruction `i`, what it
+// does (`kind[i]`, one of the numbers in `prog_of`) and its operands.
+struct Prog {
+    kind: List[Int],
+    x: List[Int],
+    y: List[Int],
+    sets: List[List[Bool]],   // the tables of the OpSets, `x` says which
+    first: List[Bool],        // the bytes a match can start with; empty when a match can be empty
+    // for an instruction that reads a byte: whether a loop comes back to it,
+    // as in `[^"]*"`, and all else that can follow starts with other bytes,
+    // so that while its bytes last nothing else can match
+    runs: List[Bool],
+    at_start: Bool,           // every match starts at the text's start (`^`)
 }
 
 pub struct Match {
@@ -671,6 +686,119 @@ fn emit(ops: List[Op], n: Node) -> List[Op] {
     o
 }
 
+fn prog_of(ops: List[Op]) -> Prog {
+    let mut p = Prog { kind: [], x: [], y: [], sets: [], first: [], runs: [], at_start: false }
+    for op in ops {
+        let (k, x, y) = match op {
+            OpByte(b) => (0, b, 0),
+            OpRange(lo, hi) => (1, lo, hi),
+            OpSet(t) => {
+                p.sets.push(t)
+                (2, p.sets.len() - 1, 0)
+            },
+            OpDone => (3, 0, 0),
+            OpSplit(a, b) => (4, a, b),
+            OpJump(to) => (5, to, 0),
+            OpSave(k) => (6, k, 0),
+            OpAssert(k) => (7, k, 0),
+        }
+        p.kind.push(k)
+        p.x.push(x)
+        p.y.push(y)
+    }
+    // the instructions a match can start at
+    let mut first = blank()
+    let mut empty = false
+    let mut loose = false   // reached without passing `^`
+    let mut seen = p.kind.map(|_| 0)
+    let mut todo = [(0, 1)]
+    while true {
+        let Some((i, how)) = todo.pop() else {
+            break
+        }
+        // (1: with no `^` before it, 2: after one)
+        if seen[i] & how != 0 {
+            continue
+        }
+        seen[i] = seen[i] | how
+        match p.kind[i] {
+            4 => {
+                todo.push((p.x[i], how))
+                todo.push((p.y[i], how))
+            },
+            5 => todo.push((p.x[i], how)),
+            6 => todo.push((i + 1, how)),
+            7 => todo.push((i + 1, if p.x[i] == 0 { 2 } else { how })),
+            k => {
+                if how == 1 {
+                    loose = true
+                }
+                if k == 0 {
+                    first[p.x[i]] = true
+                } else if k == 1 {
+                    for b in p.x[i]..<p.y[i] + 1 {
+                        first[b] = true
+                    }
+                } else if k == 2 {
+                    for (b, inside) in p.sets[p.x[i]].with_index() {
+                        if inside {
+                            first[b] = true
+                        }
+                    }
+                } else {
+                    empty = true
+                }
+            },
+        }
+    }
+    p.first = if empty { [] } else { first }
+    p.at_start = !loose
+    p.runs = p.kind.with_index().map(|x| x.1 < 3 && p.is_run(x.0))
+    p
+}
+
+// Whether instruction `i` takes the byte `b`.
+fn takes(self: Prog, i: Int, b: Int) -> Bool {
+    match self.kind[i] {
+        0 => b == self.x[i],
+        1 => b >= self.x[i] && b <= self.y[i],
+        2 => b >= 0 && self.sets[self.x[i]][b],
+        _ => false,
+    }
+}
+
+fn is_run(self: Prog, i: Int) -> Bool {
+    // where the thread can be once `i` has taken a byte, looked at for a
+    // few steps: an instruction, and whether a capture was set on the way
+    let mut todo = [(i + 1, false)]
+    let mut again = false
+    let mut others: List[Int] = []
+    for _ in 0..<24 {
+        let Some((k, saved)) = todo.pop() else {
+            return again && !others.any(|k| (0..<256).any(|b| self.takes(i, b) && self.takes(k, b)))
+        }
+        match self.kind[k] {
+            3 | 7 => {
+                return false
+            },
+            4 => {
+                todo.push((self.x[k], saved))
+                todo.push((self.y[k], saved))
+            },
+            5 => todo.push((self.x[k], saved)),
+            6 => todo.push((k + 1, true)),
+            _ => if k != i {
+                others.push(k)
+            } else if saved {
+                return false
+            } else {
+                again = true
+            },
+        }
+    }
+    false
+}
+
 // Compile a pattern. The error names what is wrong and where.
 pub fn compile(pattern: Str) -> Result[Regex, Str] {
     let lx = lex(pattern)?
@@ -684,7 +812,7 @@ pub fn compile(pattern: Str) -> Result[Regex, Str] {
     let mut ops = emit([OpSave(0)], n)
     ops.push(OpSave(1))
     ops.push(OpDone)
-    Ok(Regex { pattern, ops, groups: lx.names.len() - 1, names: lx.names })
+    Ok(Regex { pattern, prog: prog_of(ops), groups: lx.names.len() - 1, names: lx.names })
 }
 
 // Compile a pattern known to be valid; panics if it is not.
@@ -709,16 +837,49 @@ pub fn escape(s: Str) -> Str {
 
 // ---------- running a program ----------
 
+// The threads waiting at one position, in priority order: the instruction
+// each is at and its captures, `slots` of them each, one after another.
 struct Threads {
     pcs: List[Int],
-    caps: List[List[Int]],
+    caps: List[Int],
 }
 
-fn word_at(bs: List[Int], i: Int) -> Bool {
+// A search under way, its lists kept from one search of a text to the next.
+struct Vm {
+    p: Prog,
+    slots: Int,          // capture positions kept: 0 when only whether it matches is asked
+    cur: Threads,
+    next: Threads,
+    seen: List[Int],     // the instructions already followed at this position: those marked `gen`
+    gen: Int,
+    caps: List[Int],     // the captures of the thread being followed
+    // what is left to follow: an instruction, or `-1 - slot` and the value
+    // to put back there
+    todo: List[Int],
+}
+
+fn vm(p: Prog, slots: Int) -> Vm {
+    let mut caps: List[Int] = []
+    for _ in 0..<slots {
+        caps.push(-1)
+    }
+    Vm {
+        p,
+        slots,
+        cur: Threads { pcs: [], caps: [] },
+        next: Threads { pcs: [], caps: [] },
+        seen: p.kind.map(|_| 0),
+        gen: 0,
+        caps,
+        todo: [],
+    }
+}
+
+fn word_at(bs: Bytes, i: Int) -> Bool {
     i >= 0 && i < bs.len() && is_word(bs[i])
 }
 
-fn assert_ok(kind: Int, bs: List[Int], pos: Int) -> Bool {
+fn assert_ok(kind: Int, bs: Bytes, pos: Int) -> Bool {
     match kind {
         0 => pos == 0,
         1 => pos == bs.len(),
@@ -729,119 +890,163 @@ fn assert_ok(kind: Int, bs: List[Int], pos: Int) -> Bool {
     }
 }
 
-// Add the thread at `pc`, following jumps, splits, saves and assertions to
-// the instructions that read a byte (or finish), in priority order. `seen`
-// marks the instructions already on the list with `gen`.
-fn add(ops: List[Op], t: Threads, seen: List[Int], gen: Int, pc: Int, caps: List[Int], bs: List[Int], pos: Int) -> (Threads, List[Int]) {
-    let mut t = t
-    let mut seen = seen
-    let mut st_pc = [pc]
-    let mut st_caps = [caps]
-    let mut sp = 1
-    while sp > 0 {
-        sp = sp - 1
-        let p = st_pc[sp]
-        if seen[p] == gen {
-            continue
-        }
-        seen[p] = gen
-        let c = st_caps[sp]
-        // the instructions to continue at, the preferred one last
-        let mut more: List[Int] = []
-        let mut c2 = c
-        match ops[p] {
-            OpJump(to) => more.push(to),
-            OpSplit(a, b) => {
-                more.push(b)
-                more.push(a)
-            },
-            OpSave(k) => {
-                c2[k] = pos
-                more.push(p + 1)
-            },
-            OpAssert(k) => if assert_ok(k, bs, pos) {
-                more.push(p + 1)
-            },
-            _ => {
-                t.pcs.push(p)
-                t.caps.push(c)
-            },
-        }
-        for m in more {
-            if sp < st_pc.len() {
-                st_pc[sp] = m
-                st_caps[sp] = c2
-            } else {
-                st_pc.push(m)
-                st_caps.push(c2)
+// Add the thread at `pc`, its captures in `self.caps`, to `next`: follow
+// jumps, splits, saves and assertions, in priority order, to the
+// instructions that read the byte at `pos` (or finish). One that would not
+// take that byte is left out.
+fn add(mut self: Vm, pc: Int, bs: Bytes, pos: Int) {
+    let byte = if pos < bs.len() { bs[pos] } else { -1 }
+    let mut p = pc
+    while true {
+        if self.seen[p] != self.gen {
+            self.seen[p] = self.gen
+            let kind = self.p.kind[p]
+            let x = self.p.x[p]
+            if kind < 4 {
+                if kind == 3 || self.p.takes(p, byte) {
+                    self.next.pcs.push(p)
+                    for k in 0..<self.slots {
+                        self.next.caps.push(self.caps[k])
+                    }
+                }
+            } else if kind == 4 {
+                self.todo.push(self.p.y[p])
+                p = x
+                continue
+            } else if kind == 5 {
+                p = x
+                continue
+            } else if kind == 6 {
+                if x < self.slots {
+                    self.todo.push(self.caps[x])
+                    self.todo.push(-1 - x)
+                    self.caps[x] = pos
+                }
+                p = p + 1
+                continue
+            } else if assert_ok(x, bs, pos) {
+                p = p + 1
+                continue
             }
-            sp = sp + 1
+        }
+        // back to what is left: captures put back on the way
+        p = -1
+        while p < 0 {
+            match self.todo.pop() {
+                Some(t) => {
+                    if t >= 0 {
+                        p = t
+                    } else {
+                        self.caps[-1 - t] = self.todo.pop() ?? -1
+                    }
+                },
+                None => {
+                    return
+                },
+            }
         }
     }
-    (t, seen)
 }
 
-// Run the program over `bs` from `from`: the capture positions of the
-// leftmost match (preferring what the pattern prefers), or None. `anchored`
-// matches only at `from`; `full` only accepts a match that ends at the end.
-fn exec(re: Regex, bs: List[Int], from: Int, anchored: Bool, full: Bool) -> Option[List[Int]] {
-    let ops = re.ops
-    let mut blank_caps: List[Int] = []
-    for _ in re.names {
-        blank_caps.push(-1)
-        blank_caps.push(-1)
+// Run the program over `bs` from `from`: whether it matches, and then
+// `self.caps` are the capture positions of the leftmost match (preferring
+// what the pattern prefers). `anchored` matches only at `from`; `full` only
+// accepts a match that ends at the end.
+fn exec(mut self: Vm, bs: Bytes, from: Int, anchored: Bool, full: Bool) -> Bool {
+    let anchored = anchored || self.p.at_start
+    if self.p.at_start && from > 0 {
+        return false
     }
-    let mut seen: List[Int] = []
-    for _ in ops {
-        seen.push(-1)
-    }
-    let mut cur = Threads { pcs: [], caps: [] }
-    let mut found: Option[List[Int]] = None
+    let n = bs.len()
+    let picky = !self.p.first.is_empty()
+    let slots = self.slots
+    let mut best: List[Int] = []
+    let mut found = false
+    self.cur.pcs.truncate(0)
+    self.cur.caps.truncate(0)
     let mut pos = from
     while true {
-        if found.is_none() && (!anchored || pos == from) {
-            let (t, s) = add(ops, cur, seen, pos + 1, 0, blank_caps, bs, pos)
-            cur = t
-            seen = s
+        if !found && (!anchored || pos == from) {
+            if picky {
+                if self.cur.pcs.is_empty() && !anchored {
+                    // nothing under way: on to where a match can start
+                    while pos < n && !self.p.first[bs[pos]] {
+                        pos = pos + 1
+                    }
+                }
+                if pos >= n && self.cur.pcs.is_empty() {
+                    break
+                }
+            }
+            if !picky || (pos < n && self.p.first[bs[pos]]) {
+                // the start comes after the threads under way, which are
+                // in `cur` already with this position's marks
+                if self.cur.pcs.is_empty() {
+                    self.gen = self.gen + 1
+                }
+                for k in 0..<slots {
+                    self.caps[k] = -1
+                }
+                swap(mut self)
+                self.add(0, bs, pos)
+                swap(mut self)
+            }
         }
         // with no thread left, only an unanchored search that has not
         // matched yet goes on, to start again at the next byte
-        if cur.pcs.is_empty() && (found.is_some() || anchored) {
+        if self.cur.pcs.is_empty() && (found || anchored) {
             break
         }
-        let mut next = Threads { pcs: [], caps: [] }
-        let byte = if pos < bs.len() { bs[pos] } else { -1 }
-        let mut i = 0
-        while i < cur.pcs.len() {
-            let pc = cur.pcs[i]
-            let ok = match ops[pc] {
-                OpByte(b) => byte == b,
-                OpRange(lo, hi) => byte >= lo && byte <= hi,
-                OpSet(table) => byte >= 0 && table[byte],
-                OpDone => {
-                    if !full || pos == bs.len() {
-                        // a match: the threads after this one have lower priority
-                        found = Some(cur.caps[i])
-                        i = cur.pcs.len()
-                    }
-                    false
-                },
-                _ => false,
+        if self.cur.pcs.len() == 1 && (found || anchored) {
+            // one thread, in a loop only it can stay in
+            let pc = self.cur.pcs[0]
+            if self.p.runs[pc] {
+                while pos + 1 < n && self.p.takes(pc, bs[pos + 1]) {
+                    pos = pos + 1
+                }
             }
-            if ok {
-                let (t, s) = add(ops, next, seen, pos + 2, pc + 1, cur.caps[i], bs, pos + 1)
-                next = t
-                seen = s
+        }
+        self.gen = self.gen + 1
+        self.next.pcs.truncate(0)
+        self.next.caps.truncate(0)
+        let count = self.cur.pcs.len()
+        let mut i = 0
+        while i < count {
+            let pc = self.cur.pcs[i]
+            if self.p.kind[pc] == 3 {
+                if !full || pos == n {
+                    // a match: the threads after this one have lower priority
+                    found = true
+                    best.truncate(0)
+                    for k in 0..<slots {
+                        best.push(self.cur.caps[i * slots + k])
+                    }
+                    break
+                }
+            } else {
+                for k in 0..<slots {
+                    self.caps[k] = self.cur.caps[i * slots + k]
+                }
+                self.add(pc + 1, bs, pos + 1)
             }
             i = i + 1
         }
-        cur = next
-        if pos >= bs.len() {
+        swap(mut self)
+        if pos >= n {
             break
         }
         pos = pos + 1
     }
+    if found {
+        self.caps = best
+    }
     found
+}
+
+fn swap(mut m: Vm) {
+    let t = m.cur
+    m.cur = m.next
+    m.next = t
 }
 
 fn to_match(re: Regex, s: Str, caps: List[Int]) -> Match {
@@ -858,7 +1063,8 @@ fn to_match(re: Regex, s: Str, caps: List[Int]) -> Match {
 
 // Whether the whole of `s` matches.
 pub fn matches(self: Regex, s: Str) -> Bool {
-    exec(self, s.bytes(), 0, true, true).is_some()
+    let mut m = vm(self.prog, 0)
+    m.exec(s.to_bytes(), 0, true, true)
 }
 
 // The leftmost match in `s`.
@@ -872,11 +1078,11 @@ pub fn find_from(self: Regex, s: Str, start: Int) -> Option[Match] {
     if start < 0 || start > s.len() {
         return None
     }
-    let re = self
-    exec(re, s.bytes(), start, false, false).map(|c| to_match(re, s, c))
+    let mut m = vm(self.prog, 2 * self.names.len())
+    if m.exec(s.to_bytes(), start, false, false) { Some(to_match(self, s, m.caps)) } else { None }
 }
 
-fn next_char(bs: List[Int], i: Int) -> Int {
+fn next_char(bs: Bytes, i: Int) -> Int {
     let mut j = i + 1
     while j < bs.len() && bs[j] >= 128 && bs[j] < 192 {
         j = j + 1
@@ -887,22 +1093,20 @@ fn next_char(bs: List[Int], i: Int) -> Int {
 // Every match in `s`, left to right, without overlaps. An empty match right
 // after the previous match is skipped.
 pub fn find_all(self: Regex, s: Str) -> List[Match] {
-    let bs = s.bytes()
+    let bs = s.to_bytes()
+    let mut m = vm(self.prog, 2 * self.names.len())
     let mut out: List[Match] = []
     let mut pos = 0
     let mut last_end = -1
-    while pos <= bs.len() {
-        match exec(self, bs, pos, false, false) {
-            None => { break },
-            Some(c) => {
-                if c[0] == c[1] && c[0] == last_end {
-                    pos = next_char(bs, c[0])
-                } else {
-                    out.push(to_match(self, s, c))
-                    last_end = c[1]
-                    pos = if c[0] == c[1] { next_char(bs, c[1]) } else { c[1] }
-                }
-            },
+    while pos <= bs.len() && m.exec(bs, pos, false, false) {
+        let start = m.caps[0]
+        let end = m.caps[1]
+        if start == end && start == last_end {
+            pos = next_char(bs, start)
+        } else {
+            out.push(to_match(self, s, m.caps))
+            last_end = end
+            pos = if start == end { next_char(bs, end) } else { end }
         }
     }
     out

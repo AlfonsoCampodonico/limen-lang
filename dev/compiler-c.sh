@@ -54,7 +54,80 @@ case "$1" in
         ;;
     esac
     [ -s "$src" ] || { echo "compiler-c.sh: no C at $2" >&2; exit 1; }
-    ${CC:-cc} ${OPT:--O3} -fwrapv -ffp-contract=off -fstack-clash-protection -fexceptions -w -DLIMEN_TOOL -o "$3" "$src" -lm
+    # limen holds its own runtime already compiled (selfhost/native.lmn,
+    # `prebuilt`), so that a build does not have to: the limen just built
+    # writes that C, and is linked again with the object in it. PREBUILT=no
+    # leaves it out, as an older limen's C does: that limen compiles it.
+    work=$(mktemp -d)
+    trap 'rm -rf "$work" ${tmp:+"$tmp"}' EXIT
+    flags="-fwrapv -ffp-contract=off -fstack-clash-protection -fexceptions -w"
+    ${CC:-cc} ${OPT:--O3} $flags -DLIMEN_TOOL -c -o "$work/limen.o" "$src"
+    ${CC:-cc} -o "$3" "$work/limen.o" -lm
+    exe=$(cd "$(dirname "$3")" && pwd)/$(basename "$3")
+    if [ "${PREBUILT:-yes}" != no ] && key=$(cd "$work" && "$exe" runtime-source runtime.c 2> /dev/null); then
+      ${CC:-cc} -O3 $flags -c -o "$work/runtime.o" "$work/runtime.c"
+      # on arm64 gcc's atomics are functions of libgcc.a, which a program
+      # limen links itself does not have: they go in the object
+      case "$(uname -sm)" in
+        "Linux aarch64")
+          if ${CC:-cc} -r -nostdlib -o "$work/whole.o" "$work/runtime.o" -lgcc; then
+            mv "$work/whole.o" "$work/runtime.o"
+          fi
+          ;;
+      esac
+      {
+        printf 'LIMEN-PREBUILT-RUNTIME-1 %s %s\n' "$key" "$(wc -c < "$work/runtime.o" | tr -d ' ')"
+        cat "$work/runtime.o"
+      } > "$work/prebuilt"
+      # and the helpers its own backend leaves to C (selfhost/helpers.lmn),
+      # after their names
+      if (cd "$work" && "$exe" helpers-source helpers.c); then
+        ${CC:-cc} -O2 $flags -c -o "$work/helpers.o" "$work/helpers.c"
+        { cat "$work/helpers.c.names"; echo; cat "$work/helpers.o"; } > "$work/helpers"
+        {
+          printf 'LIMEN-PREBUILT-HELPERS-1 %s %s\n' "$key" "$(wc -c < "$work/helpers" | tr -d ' ')"
+          cat "$work/helpers"
+        } >> "$work/prebuilt"
+        # and those of the std sql module, which need SQLite
+        ${CC:-cc} -O2 $flags -c -o "$work/sql.o" "$work/helpers.c.sql.c"
+        {
+          printf 'LIMEN-PREBUILT-SQL-1 %s %s\n' "$key" "$(wc -c < "$work/sql.o" | tr -d ' ')"
+          cat "$work/sql.o"
+        } >> "$work/prebuilt"
+        # the runtime of programs that may use TLS, and their helpers, as one
+        # object, where the machine has OpenSSL 3 to compile it with (Linux
+        # only: elsewhere limen compiles that runtime when a program needs it)
+        if [ "$(uname -s)" = Linux ] && echo '#include <openssl/ssl.h>
+#if OPENSSL_VERSION_MAJOR != 3
+#error
+#endif' | ${CC:-cc} -E - > /dev/null 2>&1; then
+          ${CC:-cc} -O3 $flags -c -o "$work/tls-runtime.o" "$work/runtime.c.tls.c"
+          ${CC:-cc} -O2 $flags -c -o "$work/tls-helpers.o" "$work/helpers.c.tls.c"
+          ${CC:-cc} -r -nostdlib -o "$work/tls.o" "$work/tls-runtime.o" "$work/tls-helpers.o"
+          if [ "$(uname -m)" = aarch64 ] && ${CC:-cc} -r -nostdlib -o "$work/whole.o" "$work/tls.o" -lgcc; then
+            mv "$work/whole.o" "$work/tls.o"
+          fi
+          {
+            printf 'LIMEN-PREBUILT-TLS-1 %s %s\n' "$key" "$(wc -c < "$work/tls.o" | tr -d ' ')"
+            cat "$work/tls.o"
+          } >> "$work/prebuilt"
+        fi
+      fi
+      case "$(uname -s)" in
+        Darwin) section='__DATA,__limen_rt' ;;
+        *) section='.limen_rt,"a"' ;;
+      esac
+      # (a symbol of its own keeps the macOS linker from dropping it)
+      cat > "$work/prebuilt.s" <<ASM
+        .section $section
+        .globl _limen_prebuilt
+_limen_prebuilt:
+        .incbin "$work/prebuilt"
+ASM
+      [ "$(uname -s)" = Darwin ] || echo '        .section .note.GNU-stack,"",%progbits' >> "$work/prebuilt.s"
+      ${CC:-cc} -c -o "$work/prebuilt.o" "$work/prebuilt.s"
+      ${CC:-cc} -o "$3" "$work/limen.o" "$work/prebuilt.o" -lm
+    fi
     ls -la "$3"
     ;;
   check)

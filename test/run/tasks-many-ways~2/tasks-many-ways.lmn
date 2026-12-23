@@ -1,0 +1,53 @@
+// Groups whose tasks finish, print, give results, panic or are cancelled
+// before they start, many at a time: the group's lists hold up whichever
+// thread finishes which task.
+fn main(root: Root) {
+    let out = root.stdout
+    let c = root.clock
+    // results in start order
+    let xs = group g { for i in 0..<20000 { g.go(|| i * 2) } }
+    out.print("{xs.len()} {xs.sum()} {xs[0]} {xs[19999]}")
+    // no results, some printing, in start order
+    let ran = atomic(0)
+    group g {
+        for i in 0..<20000 {
+            g.go(|| {
+                let _ = ran.add(1)
+                if i % 5000 == 0 {
+                    out.print("task {i}")
+                }
+            })
+        }
+        out.print("body")
+    }
+    out.print("{ran.get()}")
+    // groups inside tasks
+    let sums = group g { for i in 0..<200 { g.go(|| {
+        let ys = group h { for j in 0..<50 { h.go(|| i * j) } }
+        ys.sum()
+    }) } }
+    out.print("{sums.sum()}")
+    // stopped by the deadline: most never start, and all of them are over
+    let started = atomic(0)
+    let ended = atomic(0)
+    group g until c.after(20ms) {
+        for _ in 0..<500 {
+            g.go(|| {
+                let _ = started.add(1)
+                defer { let _ = ended.add(1) }
+                c.sleep(60000ms)
+            })
+        }
+    }
+    out.print("{started.get() == ended.get()}")
+    // a panic reaches the group once the others are done
+    let done = atomic(0)
+    let r = catch(|| {
+        group g {
+            for i in 0..<5000 {
+                g.go(|| if i == 700 { panic("task {i}") } else { let _ = done.add(1) })
+            }
+        }
+    })
+    out.print("{r} {done.get()}")
+}

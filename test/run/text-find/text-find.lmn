@@ -1,0 +1,11 @@
+// Finding, replacing and splitting text: at the ends, overlapping, one byte
+// and several, and in long text.
+fn main(root: Root) {
+    for s in ["", "a", "aa", "aaa", "baab", "abab", "é\0é"] {
+        for x in ["a", "aa", "ab", "b", "abab", "ababa", "\0", "é"] {
+            root.stdout.print("{(s.index_of(x), s.last_index_of(x), s.contains(x), s.replace(x, "<{x}>"), s.split(x))}")
+        }
+    }
+    let long = bytes_of(97, 200000).to_str()
+    root.stdout.print("{long.index_of(long.slice(0, 1000) + "b")} {(long + "b").index_of("ab")} {long.replace("aa", "b").len()} {long.split("aaaa").len()}")
+}

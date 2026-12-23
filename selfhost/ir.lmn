@@ -61,6 +61,8 @@ pub struct DynEntry {
     pub fname: Str,
     pub params: List[types.Ty],
     pub ret: types.Ty,
+    // whether the function takes the place of `self` (`mut self`)
+    pub changes: Bool,
 }
 
 // A callback passed to C: the top-level function's C name, its Limen
@@ -198,12 +200,20 @@ pub enum Mutation {
     // a map: key
     MRemove(Atom),
     // Bytes: a method that changes them (`push`, `put_u32_be`, ...) or
-    // "set" for `b[i] = x`, with its arguments, which it borrows
+    // "set" for `b[i] = x`, with its arguments, which it borrows. On a Str,
+    // "push_all" alone (selfhost/grow.lmn)
     MBytes(Str, List[Atom], ast.Span),
     // a list: keep the first n items
     MTruncate(Atom, ast.Span),
     // a list: a Simd's lanes written from an index
     MSimd(Atom, Atom, ast.Span),
+}
+
+// The runtime function own.lmn calls for `a + b` on text whose `a` nothing
+// reads afterwards: it takes `a` and borrows `b`. The one name in a `Call`
+// that is not a function of the program's.
+pub fn append() -> Str {
+    "Str_append"
 }
 
 pub fn mut_atoms(m: Mutation) -> List[Atom] {

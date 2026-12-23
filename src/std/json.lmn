@@ -447,9 +447,9 @@ fn num_text(x: Float) -> Str {
         return s
     }
     if x < 0.0 {
-        "-" + longer(0.0 - x, s.slice(1, s.len()))
+        "-" + more_digits(0.0 - x, s.slice(1, s.len()))
     } else {
-        longer(x, s)
+        more_digits(x, s)
     }
 }
 
@@ -488,10 +488,31 @@ fn scaled(m: Int, e: Int) -> Float {
 }
 
 // The shortest text for a positive finite `x` that needs more than the 15
-// digits of `s`, its to_str. With q chosen so x / 10^q lies in [10^16,
-// 10^18], it finds the whole numbers m from `low` to `high` for which
-// m * 10^q reads back as x (reading text rounds to nearest, so they are
-// one unbroken run, found by bisection). Then, with 16 digits and else
+// digits of `s`, its to_str: x rounded to 16 digits, and else to 17, which
+// always read back as x. (Below a power of two floats are closer together,
+// so the text of 16 digits next to the nearest can read back when the
+// nearest does not. And `s` may have been rounded up to the next power of
+// ten, 9.99... to 10, which puts the digits asked for one short.)
+fn more_digits(x: Float, s: Str) -> Str {
+    let e = decimal_exponent(s)
+    // (to_fixed gives 0 to 30 decimals)
+    if e >= -13 && e <= 15 {
+        for (digits, off) in [(16, 0), (16, 1), (16, -1), (17, 0), (18, 0)] {
+            let places = digits - 1 - e
+            let m = x.to_fixed(places.min(30)).replace(".", "").parse_int() ?? 0
+            let t = digits_text(m + off, 0 - places.min(30))
+            if t.parse_float() == Some(x) {
+                return t
+            }
+        }
+    }
+    longer(x, s)
+}
+
+// The same for any `x`, more slowly. With q chosen so x / 10^q lies in
+// [10^16, 10^18], it finds the whole numbers m from `low` to `high` for
+// which m * 10^q reads back as x (reading text rounds to nearest, so they
+// are one unbroken run, found by bisection). Then, with 16 digits and else
 // 17, it takes the one in that run nearest its middle, which is nearest x
 // (to within the 18th digit; any of them reads back as x).
 fn longer(x: Float, s: Str) -> Str {

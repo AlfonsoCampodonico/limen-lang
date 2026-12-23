@@ -122,6 +122,26 @@ static inline void w_cl_run(WCl *c) { if (*c->o) { *c->o = 0; c->d(c->v); } }
 W_RT int w_guarded(WCatch *c, int (^body)(void));
 W_RT void w_guard_end(WCatch *c);
 #endif
+#ifndef LIMEN_WASM
+/* The boundary of a `defer` or of a group's deadline in a function Limen's
+   own backend wrote, in that function's frame (mc.lmn, which leaves
+   W_BOUND_ROOM bytes for it). The function sets it up (w_bound_start, or
+   w_bound_scope for a deadline), calls _setjmp on it, enters it, and leaves
+   it at the end of what it guards; unwinding lands there through
+   w_bound_land, which the function's landing pad calls. */
+#define W_BOUND_ROOM 2304
+typedef struct WBound WBound;
+struct WGroup;
+W_RT void w_bound_start(WBound *b);
+W_RT void w_bound_scope(WBound *b, struct WGroup *g);
+W_RT void w_bound_enter(WBound *b);
+W_RT void w_bound_leave(WBound *b);
+W_RT void w_bound_land(WBound *b);
+W_RT void w_bound_landed(WBound *b);  /* before the deferred code */
+__attribute__((noreturn)) W_RT void w_bound_pass(WBound *b);  /* after it: the panic or cancellation goes on */
+W_RT void w_bound_scope_landed(WBound *b);
+W_RT void w_bound_scope_end(WBound *b);
+#endif
 W_RT WCatch **w_catch_slot(void);  /* the current fiber's innermost boundary, or NULL outside fibers */
 W_RT void w_mark_unwinding(void);  /* the current fiber's cancellation is unwinding it */
 W_RT void w_update_waits(void);  /* a wait refused in update's function: panic */
@@ -214,8 +234,9 @@ __attribute__((noreturn)) W_RT void w_unreachable(void);
 /* ---------- strings ---------- */
 
 /* rc == 0: immortal literal. cap: the bytes data has room for (a NUL
-   always follows the len bytes, in one more); a literal's is 0. Only
-   Bytes in a `mut` place grow into it (Bytes_own). */
+   always follows the len bytes, in one more); a literal's is 0. Bytes in
+   a `mut` place grow into it (Bytes_own), and so does the left side of a
+   `+` that nothing else holds (Str_append). */
 typedef struct WStr { int64_t rc; int64_t len; char *data; int64_t cap; } WStr;
 W_RT WStr *Str_new(int64_t len);
 W_RT WStr *Str_from(const char *p, int64_t len);
@@ -240,6 +261,9 @@ static inline bool w_same(WStr *a, WStr *b) {
 }
 W_RT int Str_cmp(WStr *a, WStr *b);
 W_RT WStr *Str_concat(WStr *a, WStr *b);
+/* a + b where nothing reads a afterwards (own.lmn): a is taken, and grows
+   in place when nothing else holds it and it has room; b is only read. */
+W_RT WStr *Str_append(WStr *a, WStr *b);
 
 /* ---------- buffers and printing ---------- */
 
@@ -844,21 +868,71 @@ __attribute__((noreturn)) W_RT void w_panic_key(WBuf *key, const char *where);
    told its size and how to copy, drop and share a value at an address
    (NULL: its bytes are all there is to it). The objects are the same. */
 typedef struct { int64_t size; void (*dup)(void *), (*drop)(void *), (*share)(void *), (*kids)(void *); } WElem;
-/* kind: a key's hash and ==, 0 an Int's (or any 8-byte integer's), 1 a Str's */
-typedef struct { WElem k, v; int64_t kind; void (*kids)(void *); } WPair;
+/* What the values of a type are, for showing, comparing, ordering and
+   hashing one at an address, as the functions cgen writes for each type do
+   (the w_type_ functions). `of` points to the cases of a struct (one) or an
+   enum, `a` to the type of what a list or an array holds; show, eq, cmp and
+   hash are the walks of what an object holds, for w_show and the like: they
+   call w_type_show_k and the rest with their type. */
+typedef struct WType WType;
+/* a part: how far into the value, its type, and the text shown before it */
+typedef struct { int64_t at; const WType *type; const char *text; } WPart;
+/* the text a case's show starts with, its parts, and the text it ends with */
+typedef struct { const char *open; int64_t n; const WPart *parts; const char *end; } WCase;
+enum { WT_INT, WT_UINT, WT_FLOAT, WT_FLOAT32, WT_BOOL, WT_UNIT, WT_STR, WT_BYTES, /* 0 to 7 */
+       WT_POINTER, /* shown by the function `of`, equal when it is the same */
+       WT_STRUCT, WT_SECRET, /* 9, 10 */
+       WT_BITS,  /* a struct of its integer; a second case has its fields: at is the first bit | how many << 8 */
+       WT_ENUM, WT_BOXED, WT_LIST, WT_MAP, WT_ARRAY, /* 12 to 16 */
+       WT_NAMES  /* an enum in a bit field: a part for each number (at), and one of a type for the others */ };
+struct WType {
+  int64_t kind, size;
+  int64_t n;            /* an array's items, WT_NAMES' parts */
+  int64_t tag;          /* where an enum's tag is */
+  const void *of;
+  const WType *a, *b;   /* b: a map's values (a: its keys) */
+  void (*show)(WBuf *, void *, int64_t);
+  bool (*eq)(void *, void *, int64_t);
+  int (*cmp)(void *, void *, int64_t);
+  uint64_t (*hash)(void *, int64_t, uint64_t);
+};
+W_TLS_FN void w_type_show(WBuf *b, void *p, const WType *t, bool top);
+W_TLS_FN bool w_type_eq(void *p, void *q, const WType *t);
+W_TLS_FN int w_type_cmp(void *p, void *q, const WType *t);
+W_TLS_FN uint64_t w_type_hash(void *p, const WType *t);
+W_TLS_FN void w_type_show_k(WBuf *b, void *o, int64_t i, const WType *t);
+W_TLS_FN bool w_type_eq_k(void *p, void *q, int64_t i, const WType *t);
+W_TLS_FN int w_type_cmp_k(void *p, void *q, int64_t i, const WType *t);
+W_TLS_FN uint64_t w_type_hash_k(void *o, int64_t i, uint64_t h, const WType *t);
+/* kind: a key's hash and ==, 0 an Int's (or any 8-byte integer's), 1 a
+   Str's, 2 what `key` says */
+typedef struct { WElem k, v; int64_t kind; void (*kids)(void *); const WType *key; } WPair;
 W_RT void w_each(void *p, int64_t n, size_t size, void (*f)(void *));
 W_RT bool w_str_same(WStr *a, WStr *b);
+/* What cgen writes in place, for the backends of selfhost/mc.lmn. */
+W_RT uint64_t w_shift_left(uint64_t a, uint64_t n, int64_t bits);
+W_RT uint64_t w_shift_right(uint64_t a, uint64_t n, int64_t bits);
+W_RT void w_keep(void *at);
+W_RT void w_hold(int64_t n);
 W_RT void w_share_one(int64_t *rc);
 W_RT void w_share_deep(int64_t *rc, void (*kids)(void *));
 W_RT void w_list_share_kids(void *l, const WElem *e);
 W_RT void *w_list_slice(void *l, int64_t from, int64_t to, const WElem *e);
 W_RT void *w_list_concat(void *a, void *b, const WElem *e);
 W_RT void *w_list_reverse(void *l, const WElem *e);
-W_RT bool w_list_contains(void *l, void *x, int64_t kind);  /* kind as WPair's */
+W_RT bool w_list_contains(void *l, void *x, int64_t kind);  /* kind as WPair's: 0 or 1 */
+W_RT bool w_list_has(void *l, void *x, const WType *t);
+W_RT void *w_list_sort(void *l, const WElem *e, const WType *t);
 W_RT void w_bytes_push(WStr **p, int64_t v, const char *where);
 W_RT int64_t w_bytes_at(WStr *s, int64_t i, const char *where);
 W_RT void w_bytes_set(WStr **p, int64_t i, int64_t v, const char *where);
 W_RT void w_list_truncate(void **p, int64_t n, const char *where, const WElem *e);
+/* A map of the pairs in a list, the value part bytes into each. */
+W_RT void *w_map_from(void *pairs, const WElem *item, int64_t part, const WPair *t);
+/* The maps in a `@const` function's value, whose tables are filled the first
+   time it is read: hashes are the program's to work out. */
+typedef struct { int64_t ready, n; struct { WMapAny *m; const WPair *t; } maps[]; } WConstMaps;
+W_RT void w_const_maps(WConstMaps *c);
 W_RT void *w_map_new(const WPair *t);
 W_RT void w_map_kids(void *m, const WPair *t);
 W_RT void w_map_share_kids(void *m, const WPair *t);
@@ -1035,6 +1109,10 @@ W_RT void Dyn_share(WDyn *d);
 static inline bool Dyn_eq(WDyn *a, WDyn *b) { return a == b; }
 W_RT void Dyn_show(WBuf *b, WDyn *d, bool top);
 W_RT void w_dyn_kids(void *o);
+/* A `dyn` value of the value at v, taken over, and the box at *d made the
+   place's own before a `mut self` method changes the value in it. */
+W_RT WDyn *w_dyn_make(void *v, const WElem *e, const WVt *vt);
+W_RT void w_dyn_own(WDyn **d, const WElem *e);
 
 /* ---------- capabilities ---------- */
 
@@ -1254,10 +1332,11 @@ typedef struct WOut WOut;
    the group's cancelled flag. */
 typedef struct WScope { struct WScope *prev; int *stop; struct WGroup *g; } WScope;
 struct WFiber {
+  WFiber *next;                         /* these two first, as in WTask: a queue holds both */
+  WFiber *(*start)(WFiber *);           /* NULL: it is a fiber, not a task that has none yet */
   void *sp;
   char *map; size_t map_size;          /* mmap'd stack: NULL for a worker's own context, and until the fiber first runs */
   void (*entry)(void *); void *arg;
-  WFiber *next;
   int park_state;                       /* W_RUNNING, W_PARKING, W_PARKED or W_NOTIFIED */
   WCatch *catch_top;                    /* innermost panic boundary */
   struct WArena *arena;                 /* the arena it has open, innermost (limen_rt.c) */
@@ -1361,7 +1440,8 @@ extern int w_main_done;
 W_RT int w_tm_advance(void);
 extern size_t w_stack_size;  /* reserved lazily, so 10k tasks are cheap */
 #define W_GUARD_BYTES (64 * 1024)                                 /* larger than any runtime stack frame */
-extern int64_t w_fibers_alive;  /* created and not yet freed */
+W_TLS_FN void w_count_fiber(int n);
+W_RT int64_t w_fibers_alive(void);  /* created and not yet freed */
 __attribute__((noinline)) W_RT WWorker *w_self(void);
 W_RT void w_switch(WFiber *from, WFiber *to, int from_exiting);
 W_RT WFiber *w_fiber_new(void (*entry)(void *), void *arg, size_t size);
@@ -1379,7 +1459,7 @@ W_RT WFiber *w_steal(WWorker *me, WWorker *v, int steal_next);
 W_RT void w_global_push(WFiber *first, WFiber *last, int64_t n);
 W_RT WFiber *w_global_pop(void);
 W_RT WFiber *w_find_work(WWorker *w, int steal_next);
-W_RT WFiber *w_spin(WWorker *w, int is_main);
+W_RT WFiber *w_spin(WWorker *w, int is_main, int counted);
 W_RT void w_sched_loop(WWorker *w, int is_main);
 W_RT void w_yield(void);
 #define W_SPAWN_YIELD 256
@@ -1436,6 +1516,7 @@ W_RT void w_wake(WFiber *f);
 void w_fiber_main(WFiber *f);
 W_RT void w_run(void (*entry)(void *), void *arg);
 W_RT void w_main_finished(void);
+W_RT W_Unit w_main_error(WStr *text);
 
 /* ---------- timers ----------
    Sleeps, `select` timeouts and group deadlines. A timer thread keeps a
@@ -1565,13 +1646,23 @@ struct WOut {
   char *buf; size_t len, cap;           /* what it holds */
   int done;                             /* the task has finished */
 };
+/* What w_spawn queues is the task alone. The worker that takes it makes its
+   fiber (`start`), out of blocks that worker freed itself, so a task that
+   runs on another thread than the one that started it has less to move
+   between them. */
 struct WTask {
-  WClo *fn; void (*run)(WTask *); WGroup *g; char *pmsg; char *pwhere;
-  WFiber *f;                            /* its fiber while it runs (under g->mu) */
+  WFiber *next; WFiber *(*start)(WFiber *);   /* as in WFiber */
+  WClo *fn; void (*run)(WTask *);
+  WGroup *g;
+  WFiber *f;                            /* its fiber, from when a worker takes it until it has finished (w_task_let_go) */
+  WTask *below;                         /* the one that finished before it, in g->finished */
+  int64_t idx;                          /* its place in g->tasks (under g->mu) */
+  char *pmsg; char *pwhere;
   int done, cancelled;                  /* finished; ended by cancellation (no result) */
   bool keep;                            /* its result goes in the group's list (not a () task) */
   bool linked;                          /* its output is in the group's start-order list */
-  int64_t idx;                          /* its place in g->tasks (under g->mu) */
+  void (*call)(WClo *, void *);         /* of w_spawn_as: what calls fn, and its result's type */
+  const WElem *of;
   WOut out;                             /* its output, in an ordered group */
   max_align_t slot[];
 };
@@ -1582,7 +1673,9 @@ struct WTask {
    (w_ch_wake). */
 typedef struct WChWait { WFiber *f; void *val; int ok; struct WChWait *next; WSel *sel; int idx; WGroup *g; struct WChWait *prev; int queued; } WChWait;
 struct WGroup {
-  int64_t rc; pthread_mutex_t mu; int64_t pending;
+  int64_t rc; pthread_mutex_t mu;
+  int64_t pending;                      /* tasks not finished: it reaches 0 only under mu */
+  WTask *finished;                      /* those that finished since the body started one, newest first */
   WFiber *waiter; WSel *wtok;           /* the task joining it, and its wait token */
   int64_t n, cap; WTask **tasks;        /* in spawn order; grown under mu. A finished task
                                            nobody needs any more (no result, no panic, no held
@@ -1620,8 +1713,8 @@ extern __thread int w_out_locked;  /* this thread holds w_out_mu (never across a
 extern size_t w_held;  /* bytes held in every WOut */
 extern WGroup *w_live_groups;  /* ordered groups still running, newest (innermost) first */
 W_TLS_FN void w_out_lock(void);
+W_TLS_FN void w_count_task(int start);
 W_TLS_FN void w_out_unlock(void);
-W_TLS_FN int w_out_trylock(void);
 W_RT WOut *w_cur_out(void);
 W_RT void w_live_remove(WGroup *g);
 W_RT int w_out_through(WOut *o);
@@ -1982,6 +2075,8 @@ W_RT WStr *w_sql_open(const void *const *api, WStr *root, WStr *name, int64_t fl
 W_RT int64_t w_bytes_int(WStr *b, int64_t at, const char *where);
 W_RT double w_bytes_float(WStr *b, int64_t at, const char *where);
 W_RT int64_t w_float_bits(double x);
+W_RT WStr *w_hash_blocks(int64_t op, WStr *state, WStr *data, int64_t from, int64_t count);
+W_RT int64_t w_crc32(int64_t crc, WStr *data);
 W_RT WStr *w_runtime_stats(void);
 W_TLS_FN WStr *w_panic_where(void);
 W_RT double w_float_from_bits(int64_t n);
@@ -2036,6 +2131,20 @@ static inline bool w_atomic_cas(WAtomic *a, int64_t old, int64_t v) {
 
 /* A task waiting for a WLock, on its own stack. */
 typedef struct WLockWait { WFiber *f; struct WLockWait *next; } WLockWait;
+/* Tasks, channels, Shared and `catch` for values the own backend describes:
+   what cgen writes in place for a type, as functions told its size and how
+   to share and drop it. `call` calls a closure of that type and puts its
+   result where the last argument says; an Option or Result is written at
+   `out`, `at` its payload's offset and `tag` its tag's. */
+W_RT bool w_float_below(double a, double b);
+W_RT bool w_float_up_to(double a, double b);
+W_RT bool w_float_below32(float a, float b);
+W_RT bool w_float_up_to32(float a, float b);
+W_RT void w_spawn_as(WGroup *g, WClo *fn, const WElem *e, void (*call)(WClo *, void *), bool keep);
+W_RT void *w_group_results(WGroup *g, const WElem *e, int64_t size, int64_t at, int64_t tag);
+W_RT WChan *w_chan_make(int64_t cap, const WElem *e, const char *where);
+W_RT void w_chan_next(void *out, WChan *c, int64_t at, int64_t tag);
+W_RT void w_catch_call(void *out, WClo *fn, void (*call)(WClo *, void *), int64_t at, int64_t err, int64_t tag);
 typedef struct {
   int held;                             /* 1 while a task holds it */
   int nwait;                            /* tasks parked or about to park (under mu) */
@@ -2063,6 +2172,10 @@ W_RT void w_shared_lock(WShared *s, const char *where);
 static inline void w_shared_unlock(WShared *s) { w_lock_release(&s->lk); }
 W_RT WShared *w_update_begin(WShared *s, const char *where);
 W_RT void w_update_end(void *p);
+W_RT WShared *w_shared_make(void *v, const WElem *e);
+W_RT void w_shared_read(void *out, WShared *s, const WElem *e, const char *where);
+W_RT void w_shared_write(WShared *s, void *v, const WElem *e, const char *where);
+W_RT void w_shared_change(void *out, WShared *s, WClo *fn, const WElem *e, void (*call)(WClo *, void *, void *), const char *where);
 W_RT WFiber *w_cb_fiber(const char *where);
 __attribute__((noreturn)) W_RT void w_cb_fatal(WCatch *c, const char *where);
 W_RT WStr *w_ffi_copy(int64_t p, int64_t n, const char *where);

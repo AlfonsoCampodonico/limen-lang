@@ -1,0 +1,146 @@
+// How a program starts, for the builds whose machine code Limen writes
+// itself: what cgen.main_fn says in C, as an object and a function of the
+// program's IR, so that a program needs no C of its own to start.
+//
+// The object has `main`, which calls the runtime's `w_program` (limen_rt.c)
+// with a table: the program's `main`, or its tests and benchmarks. `main`
+// goes through `runner`, which turns its result into the exit status.
+use ast
+use asm
+use ir
+use obj
+use types
+use x64
+
+// The C name of the function `runner` makes. (No function of a program has
+// it: theirs start with `wf_`.)
+pub fn run_name() -> Str {
+    "w_run_main"
+}
+
+// The names `runner` brings, its own and the runtime's function it calls:
+// a unit that renames its functions leaves them.
+pub fn names() -> List[Str] {
+    [run_name(), "w_main_error"]
+}
+
+// How many root fields a test or a benchmark can take: as many as
+// WProgramFn has.
+fn max_fields() -> Int { 16 }
+
+// Whether the program starts from this unit, and with the object below.
+pub fn here(prog: ir.Program) -> Bool {
+    (prog.main != "" || !prog.tests.is_empty() || !prog.benches.is_empty()) && (prog.tests + prog.benches).all(|t| t.fields.len() <= max_fields())
+}
+
+// The function that runs the program's `main`: it returns the exit status,
+// of which the system keeps the low 8 bits, or gives the runtime an error to
+// report. None for a test binary.
+pub fn runner(prog: ir.Program) -> Option[ir.Fn] {
+    if prog.main == "" || !prog.tests.is_empty() || !prog.benches.is_empty() {
+        return None
+    }
+    let rt = prog.main_ret
+    let sp = ast.Span { file: 0, lo: 0, hi: 0 }
+    // the ids of variables are the program's; these are past them
+    let var = |k: Int, name: Str, ty: types.Ty| ir.Var { id: (1 << 40) + k, name, ty, by_ref: false }
+    let root = var(0, "root", TCap("Root"))
+    let r = var(1, "result", rt)
+    let params = if prog.main_takes_root { [root] } else { [] }
+    let mut body: List[ir.Stmt] = [Let(r, Call(prog.main, params.map(|v| V(v))))]
+    match rt {
+        TNamed("Result", [_, et]) => {
+            let failed = var(2, "failed", TBool)
+            let e = var(3, "error", et)
+            let text = var(4, "text", TStr)
+            let said = var(5, "said", TUnit)
+            let mut arm: List[ir.Stmt] = [Let(e, Payload(V(r), rt, 1, 0))]
+            match et {
+                // reported by its message
+                TDyn("Error", []) => {
+                    let m = var(6, "message", TStr)
+                    arm = arm + [Let(m, CallDyn(0, [], TStr, ByValue(V(e)), [])), Let(text, Format([IVal(V(m), TStr)]))]
+                },
+                _ => arm.push(Let(text, Format([IVal(V(e), et)]))),
+            }
+            arm = arm + [Let(said, Call("w_main_error", [V(text)])), Return(AInt(1))]
+            body = body + [Let(failed, IsTag(V(r), rt, 1)), If(V(failed), arm, [])]
+        },
+        _ => {},
+    }
+    let code = var(7, "code", TInt)
+    match rt {
+        TInt => body.push(Let(code, Bin(BitAnd, TInt, V(r), AInt(255), sp))),
+        TNamed("Result", [TInt, _]) => {
+            let n = var(8, "ok", TInt)
+            body = body + [Let(n, Payload(V(r), rt, 0, 0)), Let(code, Bin(BitAnd, TInt, V(n), AInt(255), sp))]
+        },
+        _ => body.push(Let(code, Use(AInt(0)))),
+    }
+    body.push(Return(V(code)))
+    Some(ir.Fn { fname: run_name(), params, captures: [], is_closure: false, borrowed: [], views: [], ret: TInt, body })
+}
+
+// `main` and the table it gives the runtime: a WProgram, then a WProgramFn
+// for each test and benchmark, as limen_rt.c declares them.
+pub fn object(prog: ir.Program, machine: Str) -> obj.Obj {
+    let mut o = obj.new(machine)
+    let fns = prog.tests + prog.benches
+    let table = obj.sym(mut o, ".Lprogram")
+    let run = if fns.is_empty() { run_name() } else { "" }
+    pointer(mut o, run)
+    x64.u64(mut o.data, prog.tests.len())
+    x64.u64(mut o.data, prog.benches.len())
+    x64.u64(mut o.data, if prog.main_takes_root { 1 } else { 0 })
+    let mut names: Map[Str, Int] = map()
+    for t in fns {
+        pointer(mut o, t.cname)
+        x64.u64(mut o.data, if t.virtual { 1 } else { 0 })
+        for k in 0..<max_fields() {
+            match t.fields.get(k) {
+                Some(f) => {
+                    let i = match names.get(f) {
+                        Some(i) => i,
+                        None => {
+                            let at = o.rodata.len()
+                            o.rodata.push_all(f.to_bytes())
+                            o.rodata.push(0)
+                            let i = obj.define(mut o, ".Lc{names.len()}", obj.rodata(), at, f.len() + 1, false, false)
+                            names[f] = i
+                            i
+                        },
+                    }
+                    word(mut o, i)
+                },
+                None => x64.u64(mut o.data, 0),
+            }
+        }
+    }
+    let _ = obj.define(mut o, ".Lprogram", obj.data(), 0, o.data.len(), false, false)
+    // the arguments are in their registers already, but for the table
+    let at = asm.prologue(mut o)
+    asm.patch_frame(mut o, at, 16)
+    asm.lea_sym(mut o, if o.arm { asm.arg(2) } else { x64.rdx() }, table)
+    let program = obj.sym(mut o, "w_program")
+    asm.call(mut o, program)
+    asm.epilogue(mut o)
+    let _ = obj.define(mut o, "main", obj.text(), 0, o.text.len(), true, true)
+    o.codes.push(obj.code(0, o.text.len()))
+    o
+}
+
+// The address of the function `name` in the table, or 0 for none.
+fn pointer(mut o: obj.Obj, name: Str) {
+    if name == "" {
+        x64.u64(mut o.data, 0)
+    } else {
+        let i = obj.sym(mut o, name)
+        word(mut o, i)
+    }
+}
+
+fn word(mut o: obj.Obj, sym: Int) {
+    let at = o.data.len()
+    x64.u64(mut o.data, 0)
+    obj.reloc(mut o, obj.data(), at, sym, obj.abs64(), 0)
+}

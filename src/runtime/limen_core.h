@@ -60,6 +60,24 @@ LC_FN bool lc_lines_next(const char *s, size_t n, size_t *pos, size_t *start, si
   return true;
 }
 
+/* Where sep[0..m), m > 0, first is in s[from..n), or SIZE_MAX. The C library
+   looks at many bytes at once, and its memmem takes time in proportion to
+   n + m whatever the two hold. */
+LC_FN size_t lc_find(const char *s, size_t n, const char *sep, size_t m, size_t from) {
+  if (from > n || m > n - from) return SIZE_MAX;
+  const char *p = s + from, *end = s + n;
+#ifndef __wasm__
+  p = m == 1 ? (const char *)memchr(p, (unsigned char)sep[0], (size_t)(end - p)) : (const char *)memmem(p, (size_t)(end - p), sep, m);
+  return p ? (size_t)(p - s) : SIZE_MAX;
+#else
+  while ((size_t)(end - p) >= m && (p = (const char *)memchr(p, (unsigned char)sep[0], (size_t)(end - p) - m + 1))) {
+    if (memcmp(p, sep, m) == 0) return (size_t)(p - s);
+    p++;
+  }
+  return SIZE_MAX;
+#endif
+}
+
 /* Str.split: the next piece of s[0..n) split on sep[0..m), walked as
    lc_lines_next. An empty sep gives one piece per byte (none for an empty
    s); otherwise the pieces between non-overlapping occurrences of sep, left
@@ -74,13 +92,13 @@ LC_FN bool lc_split_next(const char *s, size_t n, const char *sep, size_t m, siz
     *pos = from + 1;
     return true;
   }
-  for (size_t i = from; m <= n && i <= n - m; i++)
-    if (memcmp(s + i, sep, m) == 0) {
-      *start = from;
-      *len = i - from;
-      *pos = i + m;
-      return true;
-    }
+  size_t i = lc_find(s, n, sep, m, from);
+  if (i != SIZE_MAX) {
+    *start = from;
+    *len = i - from;
+    *pos = i + m;
+    return true;
+  }
   *start = from;
   *len = n - from;
   *pos = SIZE_MAX;

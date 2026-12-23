@@ -1,0 +1,9 @@
+{
+  "kind": "tsan",
+  "file": "tasks-many-ways.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "20000 399980000 0 39998\nbody\ntask 0\ntask 5000\ntask 10000\ntask 15000\n20000\n24377500\ntrue\nErr(\"task 700\") 4999\n",
+  "stderr": "",
+  "exit": 0
+}

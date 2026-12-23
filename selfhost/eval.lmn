@@ -23,6 +23,7 @@ use diag
 use eval_prims
 use eval_value
 use exhaust
+use ffi
 use ir
 use lower
 use types
@@ -120,11 +121,22 @@ struct Scan {
     found: Option[Str],
 }
 
+// What a runtime helper answers here when the module that calls it has the
+// same function written in Limen, for where C cannot do it.
+fn by_hand(cs: ffi.CSig) -> Option[eval_value.Value] {
+    match cs.sym {
+        "limen_hash_blocks" if cs.trusted => Some(VBytes(bytes([]))),
+        "limen_crc32" if cs.trusted => Some(VInt(-1)),
+        _ => None,
+    }
+}
+
 fn what_rhs(r: ir.Rhs) -> Option[Str] {
     match r {
         GroupNew(..) | Spawn(..) | GroupJoin(..) => Some("tasks"),
         ChanNew(..) | ChanSend(..) => Some("channels"),
         Select(..) | SelGot(..) => Some("select"),
+        CallC(cs, _, _, _) if by_hand(cs).is_some() => None,
         CallC(..) => Some("calls into C"),
         RootField(_, f) => match f {
             "stdout" | "stderr" | "stdin" | "clock" | "rand" => None,
@@ -401,6 +413,7 @@ fn spend(mut self: Ev, n: Int) -> Bool {
 fn makes(r: ir.Rhs) -> Bool {
     match r {
         Bin(..) | Format(_) | MkList(..) => true,
+        Call(f, _) => f == ir.append(),
         _ => false,
     }
 }
@@ -537,7 +550,7 @@ fn exec(mut self: Ev, mut env: Map[Int, eval_value.Value], ss: List[ir.Stmt]) ->
             Return(x) => {
                 return Ret(atom(env, x))
             },
-            Let(v, Call(f, args)) | Init(v, Call(f, args)) | Set(v, Call(f, args), _) => {
+            Let(v, Call(f, args)) | Init(v, Call(f, args)) | Set(v, Call(f, args), _) if f != ir.append() => {
                 match self.call(f, atoms(env, args), []).0 {
                     Ok(x) => {
                         env[v.id] = fit(v.ty, x)
@@ -629,6 +642,8 @@ fn stmt(mut self: Ev, mut env: Map[Int, eval_value.Value], s: ir.Stmt) -> Flow {
                         },
                         MBytes(n, xs, sp) => {
                             let fault = match self.get(env, env[v.id], steps) {
+                                // (text only has more put after it)
+                                Ok(VText(_)) => None,
                                 Ok(cur) => eval_prims.bytes_fault(eval_value.bytes_of(cur), n, bytes_args(env, n, xs)),
                                 Err(_) => None,
                             }
@@ -760,6 +775,7 @@ fn set_at(v: eval_value.Value, hops: List[Hop], i: Int, leaf: Leaf) -> eval_valu
                 m.remove(eval_value.key(k))
                 VMap(m)
             },
+            LBytes(_, [VText(x)]) => VText(eval_value.str_of(v) + x),
             LBytes(n, args) => VBytes(eval_prims.bytes_change(eval_value.bytes_of(v), n, args)),
             LTruncate(k) => VList(eval_value.list_of(v).take(k)),
             LSimd(at, lanes) => {
@@ -836,6 +852,10 @@ fn get(self: Ev, env: Map[Int, eval_value.Value], root: eval_value.Value, steps:
 fn rhs(mut self: Ev, mut env: Map[Int, eval_value.Value], t: types.Ty, r: ir.Rhs) -> Result[eval_value.Value, Flow] {
     match r {
         Use(x) => Ok(atom(env, x)),
+        Call(f, [x, y]) if f == ir.append() => match (atom(env, x), atom(env, y)) {
+            (VBytes(a), VBytes(b)) => Ok(VBytes(a + b)),
+            (a, b) => Ok(VText(eval_value.str_of(a) + eval_value.str_of(b))),
+        },
         Call(f, args) => self.call(f, atoms(env, args), []).0,
         Bin(op, ty, x, y, sp) => self.bin(op, ty, atom(env, x), atom(env, y), sp),
         Negate(TInt, x) => Ok(VInt(0 - eval_value.int_of(atom(env, x)))),
@@ -935,6 +955,7 @@ fn rhs(mut self: Ev, mut env: Map[Int, eval_value.Value], t: types.Ty, r: ir.Rhs
             },
             _ => panic("eval: catch of a value that is not a closure"),
         },
+        CallC(cs, _, _, _) if by_hand(cs).is_some() => Ok(by_hand(cs) ?? VUnit),
         GroupNew(..) | Spawn(..) | GroupJoin(..) | ChanNew(..) | ChanSend(..) | Select(..) | SelGot(..) | CallC(..) => match what_rhs(r) {
             // (`refusal` has kept a program from getting here)
             Some(w) if self.counted => Err(Out("it uses {w}")),

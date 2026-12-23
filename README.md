@@ -22,10 +22,11 @@ limen new hello && limen run hello/main.lmn
 ```
 
 macOS on Apple silicon (through Homebrew when you have it) and Linux on x86-64
-and arm64 (a `.deb` on Debian 12+ and Ubuntu 22.04+). Limen compiles through
-C, so you also need a C compiler. Or skip installing and use the
-[playground](https://book.limen-lang.org/play), which runs the compiler in your
-browser.
+and arm64 (a `.deb` on Debian 12+ and Ubuntu 22.04+). On Linux `limen run`,
+`limen test` and `limen build --quick` need nothing else. An optimised
+`limen build`, and any build on macOS, goes through C and needs a C compiler.
+Or skip installing and use the [playground](https://book.limen-lang.org/play),
+which runs the compiler in your browser.
 
 ## How it works
 

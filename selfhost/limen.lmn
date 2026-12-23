@@ -43,6 +43,7 @@ use gitdeps
 use facts
 use ffi
 use hash
+use helpers
 use identity
 use inline
 use ir
@@ -56,6 +57,7 @@ use macho
 use mc
 use mcp
 use native
+use obj
 use own
 use package
 use par
@@ -74,6 +76,7 @@ use scaffold
 use schemagen
 use sources
 use stamp
+use start
 use target
 use text
 use typecheck
@@ -252,6 +255,29 @@ fn main(root: Root) -> Int {
         ["spec"] => {
             cx.out.write(sources.spec())
             0
+        },
+        // for dev/compiler-c.sh, which compiles it into `limen`
+        ["runtime-source", file] => {
+            // and beside it, FILE.tls.c, the one a program that may use TLS has
+            let (text, key) = native.runtime_source(sources.runtime())
+            let tls = native.tls_runtime(sources.runtime(), sources.tls())
+            match cx.fs.write(cx.place.locate(file), text).flat_map(|_| cx.fs.write(cx.place.locate(file + ".tls.c"), tls)) {
+                Ok(_) => {
+                    cx.out.print(key)
+                    0
+                },
+                Err(e) => {
+                    err.print("limen: cannot write {file}: {e}")
+                    2
+                },
+            }
+        },
+        ["helpers-source", file] => match helpers_source(cx, root.exec, root.env, file) {
+            Ok(_) => 0,
+            Err(msg) => {
+                err.print("limen: " + msg)
+                2
+            },
         },
         ["explain", code] => match explain.explain(code.to_upper()) {
             Some(t) => {
@@ -1091,7 +1117,7 @@ fn listed_json(t: Listed) -> Str {
 }
 
 fn build(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode) -> Int {
-    match built(cx, exec, env, rand, file, m, "") {
+    match built(cx, exec, env, rand, file, m, false) {
         Ok(b) => {
             if m.for_run {
                 cx.out.print(b.path)
@@ -1116,9 +1142,9 @@ struct Built {
 
 // Build `file` as `m` says, saying what is wrong on the way; Err is the
 // exit status. With `for_test` and nothing selected it builds nothing.
-// `need` names the command when it needs a C compiler, which is looked for
-// once there is something to build.
-fn built(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, need: Str) -> Result[Built, Int] {
+// `or_eval`: a build that needs a C compiler, where there is none, says
+// nothing and is Err(no_compiler()).
+fn built(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, or_eval: Bool) -> Result[Built, Int] {
     let (out, err, fs) = (cx.out, cx.err, cx.fs)
     let n = { native.setting(env, cx.place) with target: m.on }
     // (LIMEN_BACKEND=native: to test it on a Mac)
@@ -1126,7 +1152,7 @@ fn built(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, need: St
         err.write("limen: --quick works only on Linux for now; build without it on this machine\n")
         return Err(2)
     }
-    let builder = native.Builder { setting: n, exec, fs, dev: m.dev, fuzz: m.fuzz, runtime: sources.runtime(), header: sources.runtime_header(), tls_text: sources.tls(), ui_mac: sources.ui_mac(), ui_gtk: sources.ui_gtk(), mimalloc: sources.mimalloc(), quick: false, tests: m.for_test, say: |s| err.write(s), nonce: "{rand.int(0, 1 << 30)}-{rand.int(0, 1 << 30)}" }
+    let builder = native.Builder { setting: n, exec, fs, dev: m.dev, fuzz: m.fuzz, runtime: sources.runtime(), header: sources.runtime_header(), tls_text: sources.tls(), ui_mac: sources.ui_mac(), ui_gtk: sources.ui_gtk(), mimalloc: sources.mimalloc(), quick: false, made_for: "", library_of, tests: m.for_test, say: |s| err.write(s), nonce: "{rand.int(0, 1 << 30)}-{rand.int(0, 1 << 30)}" }
     let exe = output(file, m)
     // an unchanged program's build is found by its stamp, without its C
     let slot = if stamped(m) { cx.stamps.slot(fs, "build", stamp_flags(m) + target.key(m.on, env), file) } else { cx.stamps.no_slot(fs, file) }
@@ -1156,7 +1182,7 @@ fn built(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, need: St
     } else if plan.is_some() {
         err.write(warned(f))
     }
-    match built_front(cx, exec, env, rand, file, m, need, slot, f, plan) {
+    match built_front(cx, exec, env, rand, file, m, or_eval, slot, f, plan) {
         // a unit whose bodies went unchecked has to be lowered after all
         // (its objects are gone from the cache): the whole program again
         Err(code) if code == unchecked() => {
@@ -1166,7 +1192,7 @@ fn built(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, need: St
                 f.warnings = []
                 f.all = f.errors
             }
-            built_front(cx, exec, env, rand, file, m, need, slot, f, None)
+            built_front(cx, exec, env, rand, file, m, or_eval, slot, f, None)
         },
         r => r,
     }
@@ -1220,11 +1246,16 @@ fn unchecked() -> Int {
     -1
 }
 
+// And when it needs a C compiler and there is none (`or_eval`).
+fn no_compiler() -> Int {
+    -2
+}
+
 // `built` once `file` is loaded and checked as `f`, its stamp `slot`.
-fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, need: Str, slot: stamp.Slot, f: Front, plan: Option[Plan]) -> Result[Built, Int] {
+fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, or_eval: Bool, slot: stamp.Slot, f: Front, plan: Option[Plan]) -> Result[Built, Int] {
     let (out, err, fs) = (cx.out, cx.err, cx.fs)
     let n = { native.setting(env, cx.place) with target: m.on }
-    let builder = native.Builder { setting: n, exec, fs, dev: m.dev, fuzz: m.fuzz, runtime: sources.runtime(), header: sources.runtime_header(), tls_text: sources.tls(), ui_mac: sources.ui_mac(), ui_gtk: sources.ui_gtk(), mimalloc: sources.mimalloc(), quick: false, tests: m.for_test, say: |s| err.write(s), nonce: "{rand.int(0, 1 << 30)}-{rand.int(0, 1 << 30)}" }
+    let builder = native.Builder { setting: n, exec, fs, dev: m.dev, fuzz: m.fuzz, runtime: sources.runtime(), header: sources.runtime_header(), tls_text: sources.tls(), ui_mac: sources.ui_mac(), ui_gtk: sources.ui_gtk(), mimalloc: sources.mimalloc(), quick: false, made_for: "", library_of, tests: m.for_test, say: |s| err.write(s), nonce: "{rand.int(0, 1 << 30)}-{rand.int(0, 1 << 30)}" }
     let exe = output(file, m)
     if !f.errors.is_empty() {
         if m.json {
@@ -1276,8 +1307,21 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, ne
             return Err(1)
         },
     }
-    if need != "" && !has_cc(fs, cx.place, n) {
-        return Err(need_cc(err, n, need))
+    // what a build that failed says, and its exit status
+    let failed = |msg: Str| {
+        if m.on.is_some() || has_cc(fs, cx.place, n) {
+            cc_failed(err, msg)
+            1
+        } else if or_eval {
+            no_compiler()
+        } else {
+            let own = native_for(n, None, exec, env).starts_with("Linux")
+            let code = need_cc(err, n, if own && (m.dev || m.quick) && units_build(n, m) { "a program that uses `Simd`, calls C libraries, or uses OpenSSL 3 or SQLite where they are not installed," } else { "this build" })
+            if own && !m.dev && !m.quick && !m.tests {
+                err.print("limen: a `--quick` or `--dev` build needs none")
+            }
+            code
+        }
     }
     match m.on {
         Some(t) if !m.emit_c && !has_cc(fs, cx.place, n) => {
@@ -1337,8 +1381,7 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, ne
                         Ok(Built { path, listed, items: f.loaded.items, files: f.files })
                     },
                     Err(msg) => {
-                        cc_failed(err, msg)
-                        Err(1)
+                        Err(failed(msg))
                     },
                 }
             },
@@ -1356,6 +1399,7 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, ne
         let tmp = exe + ".units-" + nonce
         // the units' functions as machine code (selfhost/mc.lmn)
         let machine = if wants_native(n, m.on) { native_for(n, m.on, exec, env) } else { "" }
+        let builder = { builder with made_for: machine }
         let backend = if machine != "" { "native" } else { "c" }
         let (m0, k0) = match plan {
             Some(p) => (p.memo, p.known),
@@ -1417,8 +1461,7 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, ne
                         Ok(Built { path, listed, items: f.loaded.items, files: f.files })
                     },
                     Err(msg) => {
-                        cc_failed(err, msg)
-                        Err(1)
+                        Err(failed(msg))
                     },
                 }
             },
@@ -1443,8 +1486,7 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, ne
         match made {
             Ok(_) => {},
             Err(msg) => {
-                cc_failed(err, msg)
-                return Err(1)
+                return Err(failed(msg))
             },
         }
         if library {
@@ -1482,8 +1524,7 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, ne
             Ok(Built { path, listed, items: f.loaded.items, files: f.files })
         },
         Err(msg) => {
-            cc_failed(err, msg)
-            Err(1)
+            Err(failed(msg))
         },
     }
 }
@@ -1516,7 +1557,7 @@ fn release(cx: Ctx, builder: native.Builder, c: typecheck.Checked, f: Front, pla
     let starts = diag.starts(f.files)
     // (a quick build has little C to compile)
     let chosen = if machine != "" { None } else { builder.prefers_clang(tmp) }
-    let builder = chosen ?? builder
+    let builder = { chosen ?? builder with made_for: machine }
     let how = if machine != "" {
         Machine { name: machine, tag: thunk_tag(machine), types: lower.type_digests(ds.ro), dir: "" }
     } else {
@@ -2681,6 +2722,7 @@ fn unit_c(ds: lower.Decls, files: List[diag.Source], starts: List[List[Int]], te
     // sharing repeated calls makes the program faster, not the build: the
     // debug backend goes without
     let prog = if machine.name == "" { pure.cse(prog, false) } else { prog }
+    let prog = if machine.name == "" { prog } else { with_runner(prog) }
     let prog = { prog with fns: prog.fns.map(own.function) }
     let mut calls: Map[Str, Bool] = map()
     for n in uses.calls {
@@ -2712,16 +2754,20 @@ fn release_unit(ds: lower.Decls, files: List[diag.Source], starts: List[List[Int
         copied: uses.copied.sort(),
         lines: facts.of(prog, u, exported, uses.externs.map(|f| f.fname)),
         c: |known| {
+            let prog = if machine.name == "" { prog } else { with_runner(prog) }
             let shared = pure.cse(prog, false, Some(known.pure))
             let mut kept = exported
             kept[prog.main] = true
+            for f in start.names() {
+                kept[f] = true
+            }
             let p = own.program(if machine.name != "" { inline.program(shared, kept) } else { shared }, false, Some(known.borrowed))
             if machine.name != "" {
                 // the unit's copies of other modules' functions get names
                 // of their own: they are symbols of its object, and other
                 // units have copies too
                 let tag = "_q" + hash.md5_hex(u.to_bytes()).slice(0, 8)
-                return native_c(ro, files, starts, irmap.renamed(p, |f| if kept.contains(f) { f } else { f + tag }), uses, kept, machine, 1, roots.is_some(), None, Some({ known with pure: map() }))
+                return native_c(ro, files, starts, irmap.renamed(p, |f| if kept.contains(f) || f == ir.append() { f } else { f + tag }), uses, kept, machine, 1, roots.is_some(), None, Some({ known with pure: map() }))
             }
             let mut seen = known.called
             for f in uses.externs {
@@ -2764,8 +2810,7 @@ fn native_c(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], pro
             None => mc.unit(ro, files, starts, prog.fns, exported, machine.tag, machine.types, machine.name, k, cores),
         }
         let o = { m.obj with debug: { m.obj.debug with dir: machine.dir } }
-        let written = if o.apple { macho.write(o) } else { elf.write(o) }
-        (written.to_str(), m.side, m.natives)
+        (object_text(o), m.side, m.natives)
     })
     let natives = parts.flat_map(|p| p.2)
     // the same thunk may be in two of them
@@ -2779,13 +2824,8 @@ fn native_c(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], pro
             }
         }
     }
-    // (only this unit knows its generators' frames)
-    let shared = |f: ir.Fn| f.fname.starts_with("wth_") && f.body.all(|s| match s {
-        Let(_, r) => cgen.stands_alone(r),
-        _ => true,
-    }) && !"{f.params.map(|v| v.ty)} {f.ret}".contains(lower.frame_prefix())
-    let thunks = left.filter(shared)
-    let whole = left.filter(|f| !shared(f))
+    let thunks = left.filter(is_shared)
+    let whole = left.filter(|f| !is_shared(f))
     let mut beside = exported
     // in the shared part, a function left to C whole is written as static:
     // splitting the C moves those, and leaves the ones it keeps to be called
@@ -2809,7 +2849,8 @@ fn native_c(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], pro
         let others = uses.externs + natives + whole.filter(|f| !defined.contains(f.fname))
         weak_thunks(cgen.unit_program(ro, files, starts, p, sources.runtime(), others.filter(|f| names.contains(f.fname)), beside, known))
     }
-    let entry = prog.main != "" || !prog.tests.is_empty() || !prog.benches.is_empty()
+    let starts_here = start.here(prog)
+    let entry = !starts_here && (prog.main != "" || !prog.tests.is_empty() || !prog.benches.is_empty())
     // with nothing left for C (no fallbacks or entry), the unit is its
     // objects alone. A library's unit has other functions in each program,
     // so each it leaves to C is a file of its own
@@ -2834,7 +2875,99 @@ fn native_c(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], pro
         Some(ks) => ks + left.map(|f| f.fname),
         None => sorted_set(uses.requests.map(lower.encode_request)),
     }
-    native.UnitC { c: side, calls: sorted_set(uses.calls), requests: asked, objs: parts.map(|p| p.0), thunks }
+    let main = if starts_here { [object_text(start.object(prog, machine.name))] } else { [] }
+    native.UnitC { c: side, calls: sorted_set(uses.calls), requests: asked, objs: parts.map(|p| p.0) + main, thunks }
+}
+
+// The library a thunk's C needs besides C's: "tls" for OpenSSL, "sql" for
+// SQLite, or "".
+fn library_of(f: ir.Fn) -> Str {
+    let uses = |what: fn(ir.Rhs) -> Bool| f.body.any(|s| match s {
+        Let(_, r) => what(r),
+        _ => false,
+    })
+    if uses(cgen.uses_openssl) { "tls" } else if uses(cgen.uses_sqlite) { "sql" } else { "" }
+}
+
+// Whether `f` is a thunk that is the same C in every program that has it.
+// (Only this unit knows its generators' frames.)
+fn is_shared(f: ir.Fn) -> Bool {
+    f.fname.starts_with("wth_") && f.body.all(|s| match s {
+        Let(_, r) => cgen.stands_alone(r),
+        _ => true,
+    }) && !"{f.params.map(|v| v.ty)} {f.ret}".contains(lower.frame_prefix())
+}
+
+// The C of the helpers `limen` comes with (selfhost/helpers.lmn), into
+// `file`; the program that needs them all beside it (`file`.lmn), and their
+// names, one a line (`file`.names). Those that need OpenSSL are in a file of
+// their own, `file`.tls.c, with ` tls` after their names, and those that
+// need SQLite in `file`.sql.c.
+fn helpers_source(cx: Ctx, exec: Exec, env: Env, file: Str) -> Result[(), Str] {
+    let std = sources.std().keys().filter(|n| n.ends_with(".lmn")).map(|n| n.slice(0, n.len() - 4))
+    let text = helpers.program(std.filter(|m| m != "methods" && m != "ui").sort())
+    let put = |name: Str, text: Str| cx.fs.write(cx.place.locate(name), text).map_error(|e| "cannot write {name}: {e}")
+    put(file + ".lmn", text)?
+    let f = front(cx.fs, cx.place, file + ".lmn", cx.git, cx.tm)
+    if !f.errors.is_empty() {
+        return Err(f.errors.map(|d| d.render(f.files)).join("\n"))
+    }
+    let c = match f.checked {
+        Some(c) => c,
+        None => {
+            return Err("the helpers' program is not checked")
+        },
+    }
+    let machine = native_for(native.setting(env, cx.place), None, exec, env)
+    if machine == "" {
+        return Err("no backend for this machine")
+    }
+    let starts = diag.starts(f.files)
+    let mut names: Map[Str, Bool] = map()
+    for i in f.loaded.items {
+        match i {
+            IFn(d) if d.generics.is_empty() && d.test.is_none() => {
+                names[unit_name(d.name)] = true
+            },
+            _ => {},
+        }
+    }
+    let units = names.keys().sort()
+    let mut seen: Map[Str, Bool] = map()
+    let mut fns: List[ir.Fn] = []
+    // as a development build makes the units, then as a quick one does
+    let ds = lower.declare(c.prelude, c.items, c.cx, c.state, false, false)
+    let how = Machine { name: machine, tag: thunk_tag(machine), types: lower.type_digests(ds.ro), dir: "" }
+    let quicks = units.map(|u| release_unit(ds, f.files, starts, u, None, how))
+    let known = facts.solve(quicks.map(|q| q.lines))
+    let made = units.map(|u| unit_c(ds, f.files, starts, false, u, None, how)) + quicks.map(|q| (q.c)(known))
+    for m in made {
+        for t in m.thunks {
+            if !seen.contains(t.fname) {
+                seen[t.fname] = true
+                fns.push(t)
+            }
+        }
+    }
+    for kind in ["", "tls", "sql"] {
+        let own = fns.filter(|t| library_of(t) == kind)
+        put(if kind == "" { file } else { "{file}.{kind}.c" }, native.helpers_text(thunks_c(ds, f.files, starts, own), sources.runtime(), sources.runtime_header()))?
+    }
+    put(file + ".names", fns.map(|t| "{t.fname} {library_of(t)}".trim() + "\n").join(""))
+}
+
+// An object file's bytes, as the cache keeps them.
+fn object_text(o: obj.Obj) -> Str {
+    if o.apple { macho.write(o) } else { elf.write(o) }.to_str()
+}
+
+// The program with the function that runs its `main` (selfhost/start.lmn),
+// which it starts with instead.
+fn with_runner(prog: ir.Program) -> ir.Program {
+    match start.runner(prog) {
+        Some(f) => { prog with fns: prog.fns + [f], main: f.fname, main_ret: f.ret },
+        None => prog,
+    }
 }
 
 // The C of thunks of the program that stand alone, from any of its units.
@@ -3037,10 +3170,6 @@ fn run_cmd(cx: Ctx, root: Root, args: List[Str]) -> Int {
     }
     let file = files[0]
     let n = native.setting(root.env, cx.place)
-    if !has_cc(cx.fs, cx.place, n) {
-        err.print("limen: no C compiler (`{n.cc()}`), so the program is interpreted, as `limen eval` does")
-        return eval_cmd(cx, root, file, prog_args)
-    }
     let toml = match toml_grants(cx, file) {
         Ok(g) => g,
         Err(code) => {
@@ -3059,8 +3188,12 @@ fn run_cmd(cx: Ctx, root: Root, args: List[Str]) -> Int {
     let fs_grants = gs.filter(|g| g.starts_with("fs="))
     let gs = gs.filter(|g| !g.starts_with("fs=")) + fs_grants.take(1).map(|_| fs_grants[fs_grants.len() - 1])
     let m = Mode { target: Some(scratch(cx, root.env, root.rand, "limen-native-") + "/program"), on: None, dev: true, quick: false, emit_c: false, tests: false, profile, coverage: false, for_run: true, for_test: false, bench: false, fuzz: false, pattern: None, json: false }
-    let b = match built(cx, root.exec, root.env, root.rand, file, m, "") {
+    let b = match built(cx, root.exec, root.env, root.rand, file, m, true) {
         Ok(b) => b,
+        Err(code) if code == no_compiler() => {
+            err.print("limen: no C compiler (`{n.cc()}`), which this program needs, so it is interpreted, as `limen eval` does")
+            return eval_cmd(cx, root, file, prog_args)
+        },
         Err(code) => {
             return code
         },
@@ -3274,7 +3407,7 @@ fn test_project(cx: Ctx, root: Root, o: TestOpts) -> Int {
             remove_tree(cx.fs, cx.place.locate(dir))
             continue
         }
-        let built = built_front({ cx with git }, root.exec, root.env, root.rand, file, m, "test", cx.stamps.no_slot(cx.fs, file), f, None)
+        let built = built_front({ cx with git }, root.exec, root.env, root.rand, file, m, false, cx.stamps.no_slot(cx.fs, file), f, None)
         let code = match built {
             Ok(b) => {
                 let mut ran: Map[Str, Bool] = map()
@@ -3374,7 +3507,7 @@ fn test_cmd(cx: Ctx, root: Root, file: Str, o: TestOpts) -> Int {
     let start = clocks.now_ms(root.clock)
     let dir = scratch(cx, root.env, root.rand, "limen-native-")
     let m = Mode { target: Some(dir + "/program"), on: None, dev: o.bench.is_none() && o.fuzz.is_none(), quick: false, emit_c: false, tests: true, profile: false, coverage: o.coverage, for_run: false, for_test: true, bench: o.bench.is_some(), fuzz: o.fuzz.is_some(), pattern: o.pattern, json: o.json }
-    let b = built(cx, root.exec, root.env, root.rand, file, m, "test")
+    let b = built(cx, root.exec, root.env, root.rand, file, m, false)
     let code = match b {
         Ok(b) => run_tests(cx, root, o, file, b, start),
         Err(code) => code,

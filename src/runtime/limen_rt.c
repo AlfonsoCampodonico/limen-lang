@@ -19,6 +19,8 @@
    allocation: with them nothing is kept. */
 #define W_POOL_CLASSES 32
 #define W_POOL_KEEP (4 << 20)
+#define W_SPARE_KEEP (8 << 20)
+#define W_SPARE_BATCH 64
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
 #define W_POOL_ON 0
 #elif defined(__has_feature)
@@ -80,11 +82,14 @@ typedef struct WStacks {
   int64_t sh_cap, eq_cap, show_cap, show_tmp_cap, text_cap, cmp_cap, hash_cap;
   char *buf_spare; int64_t buf_spare_cap;   /* a WBuf's block, kept for the next buf_init */
   WHdr *pool[W_POOL_CLASSES + 1]; int64_t pool_n;   /* freed blocks, see w_alloc_k, and how many steps of 16 bytes they are */
+  WHdr *over[W_POOL_CLASSES + 1]; int32_t over_n[W_POOL_CLASSES + 1];   /* freed blocks beyond W_POOL_KEEP, on their way to w_spare */
   WHdr *rel_queue; int rel_busy;            /* w_release's */
   WWorker *self;                            /* w_self_tls, for w_alloc_k: one thread-local read, not two */
   struct WArena *arena;                     /* the one the running task has open: set on every switch */
   struct WArena *arenas; int64_t arenas_n;  /* idle ones */
   int64_t live, allocs;                     /* this thread's part of w_live and w_allocs */
+  int64_t started, finished;                /* and of the tasks started and finished, for w_runtime_stats */
+  int64_t fibers;                           /* and of w_fibers_alive: those it made less those it freed */
   struct WStacks *prev, *next;              /* in w_stk_all */
 } WStacks;
 static __thread WStacks *w_stk;
@@ -92,10 +97,8 @@ static __thread WStacks *w_stk;
    counts its own, since a shared counter would cost every allocation an
    atomic operation, and the counts of the threads that ended are here. */
 static pthread_mutex_t w_stk_mu = PTHREAD_MUTEX_INITIALIZER;
-/* tasks started and finished, for w_runtime_stats */
-static int64_t w_tasks_started, w_tasks_finished;
 static WStacks *w_stk_all;
-static int64_t w_live_ended, w_allocs_ended;
+static int64_t w_live_ended, w_allocs_ended, w_started_ended, w_finished_ended, w_fibers_ended;
 #define W_COUNT(field, n) __atomic_store_n(&(field), (field) + (n), __ATOMIC_RELAXED)   /* only its thread writes it */
 W_RT int64_t w_live(void) {
   pthread_mutex_lock(&w_stk_mu);
@@ -111,6 +114,23 @@ W_RT int64_t w_allocs(void) {
   pthread_mutex_unlock(&w_stk_mu);
   return n;
 }
+static void w_tasks_counted(int64_t *started, int64_t *finished) {
+  pthread_mutex_lock(&w_stk_mu);
+  *started = w_started_ended; *finished = w_finished_ended;
+  for (WStacks *s = w_stk_all; s; s = s->next) {
+    /* finished first: one that finished had started */
+    *finished += __atomic_load_n(&s->finished, __ATOMIC_ACQUIRE);
+  }
+  for (WStacks *s = w_stk_all; s; s = s->next) *started += __atomic_load_n(&s->started, __ATOMIC_ACQUIRE);
+  pthread_mutex_unlock(&w_stk_mu);
+}
+W_RT int64_t w_fibers_alive(void) {
+  pthread_mutex_lock(&w_stk_mu);
+  int64_t n = w_fibers_ended;
+  for (WStacks *s = w_stk_all; s; s = s->next) n += __atomic_load_n(&s->fibers, __ATOMIC_ACQUIRE);
+  pthread_mutex_unlock(&w_stk_mu);
+  return n;
+}
 static pthread_key_t w_stacks_key;
 static pthread_once_t w_stacks_once = PTHREAD_ONCE_INIT;
 /* w_stk still points at the block after this has freed it; nothing reads
@@ -121,13 +141,15 @@ static void w_stacks_free(void *p) {
   w_arenas_orphan(s);
   pthread_mutex_lock(&w_stk_mu);
   w_live_ended += s->live; w_allocs_ended += s->allocs;
+  w_started_ended += s->started; w_finished_ended += s->finished; w_fibers_ended += s->fibers;
   if (s->prev) s->prev->next = s->next; else w_stk_all = s->next;
   if (s->next) s->next->prev = s->prev;
   pthread_mutex_unlock(&w_stk_mu);
   free(s->sh); free(s->eq); free(s->show); free(s->show_tmp); free(s->text); free(s->cmp); free(s->hash);
   free(s->buf_spare);
   for (int c = 1; c <= W_POOL_CLASSES; c++)
-    for (WHdr *h = s->pool[c], *n; h; h = n) { n = h->next; free(h); }
+    for (int k = 0; k < 2; k++)
+      for (WHdr *h = k ? s->over[c] : s->pool[c], *n; h; h = n) { n = h->next; free(h); }
   free(s);
 }
 static void w_stacks_key_new(void) { pthread_key_create(&w_stacks_key, w_stacks_free); }
@@ -298,6 +320,41 @@ static void w_arenas_orphan(WStacks *s) { (void)s; }
 W_TLS_FN void w_arena_open(void) {}
 W_TLS_FN void w_arena_close(void) {}
 #endif
+/* Freed blocks any thread may take, in batches of W_SPARE_BATCH linked by
+   `next`, the batches of a class by their first block's `prev`. Where one
+   thread makes what others free (a loop starting tasks, a task sending to a
+   channel), the others' own blocks are soon enough for them, and giving the
+   rest back to malloc one at a time has every thread wait for the lock of
+   the arena they came from. */
+static struct WSpare { pthread_mutex_t mu; WHdr *first; } __attribute__((aligned(64))) w_spare[W_POOL_CLASSES + 1] = { [0 ... W_POOL_CLASSES] = { PTHREAD_MUTEX_INITIALIZER, NULL } };
+static int64_t w_spare_n;   /* how many steps of 16 bytes they are */
+__attribute__((noinline)) static void w_spare_put(WStacks *s, WHdr *h, int32_t c) {
+  if (__atomic_load_n(&w_spare_n, __ATOMIC_RELAXED) >= W_SPARE_KEEP / 16) { free(h); return; }
+  h->next = s->over[c]; s->over[c] = h;
+  if (++s->over_n[c] < W_SPARE_BATCH) return;
+  s->over[c] = NULL; s->over_n[c] = 0;
+  __atomic_fetch_add(&w_spare_n, (int64_t)c * W_SPARE_BATCH, __ATOMIC_RELAXED);
+  w_mu_lock(&w_spare[c].mu);
+  h->prev = w_spare[c].first;
+  __atomic_store_n(&w_spare[c].first, h, __ATOMIC_RELAXED);
+  pthread_mutex_unlock(&w_spare[c].mu);
+}
+/* A block for a thread that has none of class c. */
+__attribute__((noinline)) static WHdr *w_spare_take(WStacks *s, size_t c) {
+  WHdr *h = s->over[c];
+  int64_t n = s->over_n[c];
+  if (h) { s->over[c] = NULL; s->over_n[c] = 0; }
+  else if (__atomic_load_n(&w_spare[c].first, __ATOMIC_RELAXED)) {
+    w_mu_lock(&w_spare[c].mu);
+    if ((h = w_spare[c].first)) __atomic_store_n(&w_spare[c].first, h->prev, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&w_spare[c].mu);
+    n = W_SPARE_BATCH;
+    if (h) __atomic_fetch_sub(&w_spare_n, (int64_t)c * W_SPARE_BATCH, __ATOMIC_RELAXED);
+  }
+  if (!h) return (WHdr *)malloc(c * 16);
+  s->pool[c] = h->next; s->pool_n += (n - 1) * (int64_t)c;
+  return h;
+}
 /* Never inlined, like everything that reads the thread's variables. */
 W_TLS_FN void *w_alloc_k(size_t n, int kind) {
   if (n > SIZE_MAX - sizeof(WHdr)) w_oom();
@@ -310,7 +367,7 @@ W_TLS_FN void *w_alloc_k(size_t n, int kind) {
 #endif
   if (c && (h = s->pool[c])) { s->pool[c] = h->next; s->pool_n -= (int64_t)c; }
   else {
-    h = (WHdr *)malloc(c ? c * 16 : size);
+    h = c ? w_spare_take(s, c) : (WHdr *)malloc(size);
     if (!h) w_oom();
   }
   h->prev = h->next = NULL; h->kind = kind; h->size_class = (int32_t)c; h->kids = NULL;
@@ -332,9 +389,13 @@ static inline void w_free_block(WStacks *s, WHdr *h) {
   if (c < 0) { w_arena_free(s, h); return; }
 #endif
   if (c && (s->pool_n < W_POOL_KEEP / 16 || !s->pool[c])) { h->next = s->pool[c]; s->pool[c] = h; s->pool_n += c; }
+  else if (c) w_spare_put(s, h, c);
   else free(h);
 }
 static inline void w_free_buf(WStacks *s, void *p) { if (p) w_free_block(s, (WHdr *)p - 1); }
+W_TLS_FN void w_count_task(int start) { WStacks *s = w_stk_get(); if (start) W_COUNT(s->started, 1); else W_COUNT(s->finished, 1); }
+/* released: the exit frees what fibers used once it sees none alive */
+W_TLS_FN void w_count_fiber(int n) { WStacks *s = w_stk_get(); __atomic_store_n(&s->fibers, s->fibers + n, __ATOMIC_RELEASE); }
 W_TLS_FN void w_count_live(int n) { WStacks *s = w_stk_get(); W_COUNT(s->live, n); }   /* an object freed elsewhere (TLS clients) */
 W_TLS_FN void w_free(void *p) { if (p) w_free_block(w_stk_get(), (WHdr *)p - 1); }
 W_TLS_FN void w_release(void *o) {
@@ -709,6 +770,26 @@ W_RT WStr *Str_concat(WStr *a, WStr *b) {
   memcpy(s->data, a->data, (size_t)a->len); memcpy(s->data + a->len, b->data, (size_t)b->len);
   return s;
 }
+W_RT WStr *Str_append(WStr *a, WStr *b) {
+  if (b->len > INT64_MAX - a->len) w_oom();
+  int64_t need = a->len + b->len;
+  if (!w_rc_unique(&a->rc) || a->cap < need) {
+    /* A short text gets no spare room, since most are never added to again;
+       from W_STR_GROW bytes on, half as much again, so that a text built in
+       a loop is copied a number of times that does not grow with its length. */
+    enum { W_STR_GROW = 64 };
+    int64_t cap = need;
+    if (a->len > 0 && need >= W_STR_GROW && need <= INT64_MAX / 2) cap += need / 2;
+    WStr *s = Str_new_cap(a->len, cap);
+    memcpy(s->data, a->data, (size_t)a->len);
+    Str_drop(a);
+    a = s;
+  }
+  memcpy(a->data + a->len, b->data, (size_t)b->len);
+  a->len = need;
+  a->data[need] = 0;
+  return a;
+}
 /* An interpolation builds its text in a WBuf and copies it out (buf_take):
    the block is kept for the thread's next buf_init, so a loop that prints
    or builds strings does not allocate twice for each. */
@@ -849,9 +930,8 @@ W_RT WStr *L_Str_join(L_Str *l, WStr *sep) {
 
 W_RT int64_t Str_find(WStr *s, WStr *sub, int64_t from) {
   if (sub->len == 0) return from;
-  for (int64_t i = from; i + sub->len <= s->len; i++)
-    if (memcmp(s->data + i, sub->data, (size_t)sub->len) == 0) return i;
-  return -1;
+  size_t i = lc_find(s->data, (size_t)s->len, sub->data, (size_t)sub->len, (size_t)from);
+  return i == SIZE_MAX ? -1 : (int64_t)i;
 }
 /* the last occurrence; an empty sub is found at the end */
 W_RT int64_t Str_rfind(WStr *s, WStr *sub) {
@@ -888,10 +968,16 @@ W_RT WStr *Str_map_case(WStr *s, bool upper) {
 }
 W_RT WStr *Str_replace(WStr *s, WStr *a, WStr *b) {
   if (a->len == 0) return Str_dup(s);
-  L_Str *parts = Str_split(s, a);
-  WStr *r = L_Str_join(parts, b);
-  L_Str_drop(parts);
-  return r;
+  size_t n = (size_t)s->len, m = (size_t)a->len, at = 0, i = lc_find(s->data, n, a->data, m, 0);
+  if (i == SIZE_MAX) return Str_dup(s);
+  WBuf r; buf_init(&r);
+  for (; i != SIZE_MAX; i = lc_find(s->data, n, a->data, m, at)) {
+    buf_putn(&r, s->data + at, (int64_t)(i - at));
+    buf_putn(&r, b->data, b->len);
+    at = i + m;
+  }
+  buf_putn(&r, s->data + at, (int64_t)(n - at));
+  return buf_take(&r);
 }
 W_RT bool Str_starts(WStr *s, WStr *p) { w_fuzz_text(s, p); return p->len <= s->len && memcmp(s->data, p->data, (size_t)p->len) == 0; }
 W_RT bool Str_ends(WStr *s, WStr *p) { w_fuzz_text(s, p); return p->len <= s->len && memcmp(s->data + s->len - p->len, p->data, (size_t)p->len) == 0; }
@@ -1073,6 +1159,9 @@ W_RT void w_each(void *p, int64_t n, size_t size, void (*f)(void *)) {
   for (int64_t i = 0; i < n; i++) f(w_nth(p, i, (int64_t)size));
 }
 W_RT bool w_str_same(WStr *a, WStr *b) { return Str_eq(a, b); }
+W_RT uint64_t w_shift_left(uint64_t a, uint64_t n, int64_t bits) { a = w_ushl_n(a, n, (int)bits); return bits == 64 ? a : a & (((uint64_t)1 << bits) - 1); }
+W_RT uint64_t w_shift_right(uint64_t a, uint64_t n, int64_t bits) { return w_ushr_n(a, n, (int)bits); }
+W_RT void w_keep(void *at) { __asm__ volatile("" : : "r"(at) : "memory"); }
 W_RT void w_share_one(int64_t *rc) { w_rc_share(rc); }
 W_RT void w_share_deep(int64_t *rc, void (*kids)(void *)) { if (w_rc_share(rc)) w_share(rc, kids); }
 W_RT void w_list_share_kids(void *l, const WElem *e) {
@@ -1132,8 +1221,14 @@ W_RT void w_list_truncate(void **p, int64_t n, const char *where, const WElem *e
   l->len = n;
 }
 
-static uint64_t w_key_hash(void *k, const WPair *t) { return t->kind ? Str_hash(*(WStr **)k) : Int_hash(*(int64_t *)k); }
-static bool w_key_same(void *a, void *b, const WPair *t) { return t->kind ? Str_eq(*(WStr **)a, *(WStr **)b) : *(int64_t *)a == *(int64_t *)b; }
+static uint64_t w_key_hash(void *k, const WPair *t) {
+  if (t->kind == 2) return w_type_hash(k, t->key);
+  return t->kind ? Str_hash(*(WStr **)k) : Int_hash(*(int64_t *)k);
+}
+static bool w_key_same(void *a, void *b, const WPair *t) {
+  if (t->kind == 2) return w_type_eq(a, b, t->key);
+  return t->kind ? Str_eq(*(WStr **)a, *(WStr **)b) : *(int64_t *)a == *(int64_t *)b;
+}
 W_RT void *w_map_new(const WPair *t) {
   WMapAny *m = (WMapAny *)w_alloc_k(sizeof(WMapAny), WK_MAP);
   w_set_kids(m, t->kids);
@@ -1232,7 +1327,8 @@ W_RT void *w_map_slot(void *m, void *k, const char *where, const WPair *t) {
   if (!v) {
     WBuf b;
     buf_init(&b);
-    if (t->kind) Str_show(&b, *(WStr **)k, false);
+    if (t->kind == 2) w_type_show(&b, k, t->key, false);
+    else if (t->kind) Str_show(&b, *(WStr **)k, false);
     else Int_show(&b, *(int64_t *)k, false);
     w_panic_key(&b, where);
   }
@@ -1260,6 +1356,30 @@ W_RT void w_map_remove(void **p, void *k, const WPair *t) {
   }
   if (t->k.drop) t->k.drop(k);
 }
+W_RT void *w_map_from(void *pairs, const WElem *item, int64_t part, const WPair *t) {
+  WListAny *l = (WListAny *)pairs;
+  void *m = w_map_new(t);
+  for (int64_t i = 0; i < l->len; i++) {
+    char *k = w_nth(l->data, i, item->size), *v = k + part;
+    if (t->k.dup) t->k.dup(k);
+    if (t->v.dup) t->v.dup(v);
+    w_map_put(&m, k, v, t);
+  }
+  return m;
+}
+W_RT void w_const_maps(WConstMaps *c) {
+  if (__atomic_load_n(&c->ready, __ATOMIC_ACQUIRE)) return;
+  w_const_lock();
+  if (!c->ready) {
+    for (int64_t i = 0; i < c->n; i++) {
+      WMapAny *m = c->maps[i].m;
+      memset(m->idx, 0xff, (size_t)m->icap * sizeof(int64_t));
+      for (int64_t j = 0; j < m->n; j++) w_map_place(m, j, c->maps[i].t);
+    }
+    __atomic_store_n(&c->ready, 1, __ATOMIC_RELEASE);
+  }
+  w_const_unlock();
+}
 /* The keys (part -1), the values (-2), or the entries: (key, value) pairs,
    the value part bytes in. */
 W_RT void *w_map_list(void *o, const WElem *item, int64_t part, const WPair *t) {
@@ -1273,6 +1393,280 @@ W_RT void *w_map_list(void *o, const WElem *item, int64_t part, const WPair *t) 
       if (item->dup) item->dup(to);
     }
   return l;
+}
+
+/* ---------- values by the description of their type (WType) ---------- */
+
+static int64_t w_type_int(void *p, const WType *t) {
+  bool sg = t->kind == WT_INT;
+  switch (t->size) {
+    case 1: return sg ? *(int8_t *)p : *(uint8_t *)p;
+    case 2: return sg ? *(int16_t *)p : *(uint16_t *)p;
+    case 4: return sg ? *(int32_t *)p : (int64_t)*(uint32_t *)p;
+    default: return *(int64_t *)p;
+  }
+}
+/* the case of the value whose body is at p */
+static const WCase *w_type_case(void *p, const WType *t) {
+  const WCase *c = (const WCase *)t->of;
+  return t->kind == WT_ENUM || t->kind == WT_BOXED ? &c[*(int32_t *)((char *)p + t->tag)] : c;
+}
+static void w_case_show(WBuf *b, void *p, const WCase *c) {
+  buf_puts(b, c->open);
+  for (int64_t i = 0; i < c->n; i++) {
+    buf_puts(b, c->parts[i].text);
+    w_type_show(b, (char *)p + c->parts[i].at, c->parts[i].type, false);
+  }
+  buf_puts(b, c->end);
+}
+/* the fields of a `bits` value, whose integer is x */
+static void w_bits_show(WBuf *b, uint64_t x, const WCase *c) {
+  buf_puts(b, c->open);
+  for (int64_t i = 0; i < c->n; i++) {
+    const WPart *f = &c->parts[i];
+    int64_t lo = f->at & 255, len = f->at >> 8;
+    uint64_t n = (x >> lo) & (len >= 64 ? ~(uint64_t)0 : ((uint64_t)1 << len) - 1);
+    buf_puts(b, f->text);
+    switch (f->type->kind) {
+      case WT_INT: { uint64_t s = (uint64_t)1 << (len - 1); Int_show(b, (int64_t)((n ^ s) - s), false); break; }
+      case WT_BOOL: Bool_show(b, n != 0, false); break;
+      case WT_NAMES: {
+        const WPart *q = (const WPart *)f->type->of, *found = NULL;
+        for (int64_t j = 0; j < f->type->n && (!found || found->type); j++)
+          if (q[j].type || (uint64_t)q[j].at == n) found = &q[j];
+        if (!found) break;
+        buf_puts(b, found->text);
+        if (found->type) { UInt_show(b, n, false); buf_puts(b, ")"); }
+        break;
+      }
+      default: UInt_show(b, n, false);
+    }
+  }
+  buf_puts(b, c->end);
+}
+W_TLS_FN void w_type_show(WBuf *b, void *p, const WType *t, bool top) {
+  switch (t->kind) {
+    case WT_INT: Int_show(b, w_type_int(p, t), top); return;
+    case WT_UINT: UInt_show(b, (uint64_t)w_type_int(p, t), top); return;
+    case WT_FLOAT: Float_show(b, *(double *)p, top); return;
+    case WT_FLOAT32: Float32_show(b, *(float *)p, top); return;
+    case WT_BOOL: Bool_show(b, *(bool *)p, top); return;
+    case WT_UNIT: Unit_show(b, *(W_Unit *)p, top); return;
+    case WT_STR: Str_show(b, *(WStr **)p, top); return;
+    case WT_BYTES: Bytes_show(b, *(WStr **)p, top); return;
+    case WT_POINTER: ((void (*)(WBuf *, void *, bool))t->of)(b, *(void **)p, top); return;
+    case WT_SECRET: buf_puts(b, "***"); return;
+    case WT_BITS: {
+      WType raw = { WT_UINT, t->size, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
+      w_bits_show(b, (uint64_t)w_type_int(p, &raw), (const WCase *)t->of + 1);
+      return;
+    }
+    case WT_STRUCT: case WT_ENUM: w_case_show(b, p, w_type_case(p, t)); return;
+    case WT_ARRAY:
+      buf_puts(b, "[");
+      for (int64_t i = 0; i < t->n; i++) { if (i) buf_puts(b, ", "); w_type_show(b, w_nth(p, i, t->a->size), t->a, false); }
+      buf_puts(b, "]");
+      return;
+    default: w_show(b, t->show, *(void **)p, 0);
+  }
+}
+W_TLS_FN void w_type_show_k(WBuf *b, void *o, int64_t i, const WType *t) {
+  if (t->kind == WT_BOXED) { w_case_show(b, o, w_type_case(o, t)); return; }
+  if (t->kind == WT_MAP) {
+    WMapAny *m = (WMapAny *)o;
+    bool first = true;
+    buf_puts(b, "{");
+    for (int64_t j = 0; j < m->n; j++)
+      if (((uint8_t *)m->live)[j]) {
+        if (!first) buf_puts(b, ", ");
+        first = false;
+        w_type_show(b, w_nth(m->keys, j, t->a->size), t->a, false);
+        buf_puts(b, ": ");
+        w_type_show(b, w_nth(m->vals, j, t->b->size), t->b, false);
+      }
+    buf_puts(b, "}");
+    return;
+  }
+  WListAny *l = (WListAny *)o;
+  if (i == 0) buf_puts(b, "[");
+  for (; i < l->len; i++) {
+    if (i) buf_puts(b, ", ");
+    int64_t n = w_show_n;
+    w_type_show(b, w_nth(l->data, i, t->a->size), t->a, false);
+    if (w_show_n != n && i + 1 < l->len) { w_show_push(b, t->show, l, i + 1); return; }
+  }
+  buf_puts(b, "]");
+}
+
+static bool w_case_eq(void *p, void *q, const WType *t) {
+  const WCase *c = w_type_case(p, t);
+  if (c != w_type_case(q, t)) return false;
+  for (int64_t i = 0; i < c->n; i++) {
+    const WPart *f = &c->parts[i];
+    char *x = (char *)p + f->at, *y = (char *)q + f->at;
+    /* a secret text takes as long to compare wherever it differs */
+    if (t->kind == WT_SECRET && (f->type->kind == WT_STR || f->type->kind == WT_BYTES)) { if (!w_same(*(WStr **)x, *(WStr **)y)) return false; }
+    else if (!w_type_eq(x, y, f->type)) return false;
+  }
+  return true;
+}
+W_TLS_FN bool w_type_eq(void *p, void *q, const WType *t) {
+  switch (t->kind) {
+    case WT_INT: case WT_UINT: return w_type_int(p, t) == w_type_int(q, t);
+    case WT_FLOAT: return *(double *)p == *(double *)q;
+    case WT_FLOAT32: return *(float *)p == *(float *)q;
+    case WT_BOOL: return *(bool *)p == *(bool *)q;
+    case WT_UNIT: return true;
+    case WT_STR: case WT_BYTES: return Str_eq(*(WStr **)p, *(WStr **)q);
+    case WT_POINTER: return *(void **)p == *(void **)q;
+    case WT_STRUCT: case WT_SECRET: case WT_BITS: case WT_ENUM: return w_case_eq(p, q, t);
+    case WT_ARRAY:
+      for (int64_t i = 0; i < t->n; i++) if (!w_type_eq(w_nth(p, i, t->a->size), w_nth(q, i, t->a->size), t->a)) return false;
+      return true;
+    case WT_LIST: case WT_MAP:
+      /* (len is in the same place in both) */
+      if ((*(WListAny **)p)->len != (*(WListAny **)q)->len) return false;
+      return w_eq(t->eq, *(void **)p, *(void **)q, 0);
+    default: return w_eq(t->eq, *(void **)p, *(void **)q, 0);
+  }
+}
+W_TLS_FN bool w_type_eq_k(void *p, void *q, int64_t i, const WType *t) {
+  if (t->kind == WT_BOXED) return w_case_eq(p, q, t);
+  if (t->kind == WT_MAP) {
+    WMapAny *a = (WMapAny *)p, *b = (WMapAny *)q;
+    const WPair *pair = (const WPair *)t->of;
+    for (int64_t j = 0; j < a->n; j++)
+      if (((uint8_t *)a->live)[j]) {
+        /* a key lookup needs a real answer: its own == starts a fresh walk */
+        int h = w_eq_hold(); void *w = w_map_get(b, w_nth(a->keys, j, t->a->size), pair); w_eq_resume(h);
+        if (!w || !w_type_eq(w_nth(a->vals, j, t->b->size), w, t->b)) return false;
+      }
+    return true;
+  }
+  WListAny *a = (WListAny *)p, *b = (WListAny *)q;
+  for (; i < a->len; i++) {
+    int64_t n = w_eq_n;
+    if (!w_type_eq(w_nth(a->data, i, t->a->size), w_nth(b->data, i, t->a->size), t->a)) return false;
+    if (w_eq_n != n) { if (i + 1 < a->len) w_eq_push(t->eq, a, b, i + 1); return true; }
+  }
+  return true;
+}
+
+/* The parts of p and q from i on, of the same case. `walk`: the object they
+   are is one of w_cmp's, so the rest may go on the stack. */
+static int w_parts_cmp(void *p, void *q, const WCase *c, int64_t i, const WType *t, bool walk) {
+  for (; i < c->n; i++) {
+    const WPart *f = &c->parts[i];
+    int64_t m = w_cmp_n;
+    int r = w_type_cmp((char *)p + f->at, (char *)q + f->at, f->type);
+    if (r) return w_cmp_res(r);
+    if (walk && i + 1 < c->n && w_cmp_n != m) { w_cmp_push(t->cmp, p, q, i + 1); return 0; }
+  }
+  return 0;
+}
+static int w_case_cmp(void *p, void *q, int64_t i, const WType *t, bool walk) {
+  const WCase *c = w_type_case(p, t), *d = w_type_case(q, t);
+  if (c != d) return w_cmp_res(c < d ? -1 : 1);
+  return w_parts_cmp(p, q, c, i, t, walk);
+}
+#define W_ORDER(a, b) ((a) < (b) ? -1 : (a) > (b))
+W_TLS_FN int w_type_cmp(void *p, void *q, const WType *t) {
+  switch (t->kind) {
+    case WT_INT: { int64_t x = w_type_int(p, t), y = w_type_int(q, t); return W_ORDER(x, y); }
+    case WT_UINT: { uint64_t x = (uint64_t)w_type_int(p, t), y = (uint64_t)w_type_int(q, t); return W_ORDER(x, y); }
+    case WT_FLOAT: return Float_cmp(*(double *)p, *(double *)q);
+    case WT_FLOAT32: return Float32_cmp(*(float *)p, *(float *)q);
+    case WT_BOOL: return Bool_cmp(*(bool *)p, *(bool *)q);
+    case WT_UNIT: return 0;
+    case WT_STR: case WT_BYTES: return Str_cmp(*(WStr **)p, *(WStr **)q);
+    case WT_STRUCT: case WT_SECRET: case WT_BITS: case WT_ENUM: return w_case_cmp(p, q, 0, t, false);
+    case WT_ARRAY:
+      for (int64_t i = 0; i < t->n; i++) { int r = w_type_cmp(w_nth(p, i, t->a->size), w_nth(q, i, t->a->size), t->a); if (r) return w_cmp_res(r); }
+      return 0;
+    default: return w_cmp(t->cmp, *(void **)p, *(void **)q, 0);
+  }
+}
+W_TLS_FN int w_type_cmp_k(void *p, void *q, int64_t i, const WType *t) {
+  if (t->kind == WT_BOXED) return w_case_cmp(p, q, i, t, true);
+  WListAny *a = (WListAny *)p, *b = (WListAny *)q;
+  int64_t n = a->len < b->len ? a->len : b->len;
+  for (; i < n; i++) {
+    int64_t m = w_cmp_n;
+    int r = w_type_cmp(w_nth(a->data, i, t->a->size), w_nth(b->data, i, t->a->size), t->a);
+    if (r) return w_cmp_res(r);
+    if (w_cmp_n != m) { w_cmp_push(t->cmp, a, b, i + 1); return 0; }
+  }
+  return a->len == b->len ? 0 : w_cmp_res(a->len < b->len ? -1 : 1);
+}
+
+W_TLS_FN uint64_t w_type_hash(void *p, const WType *t) {
+  switch (t->kind) {
+    case WT_INT: case WT_UINT: return UInt_hash_((uint64_t)w_type_int(p, t));
+    case WT_BOOL: return Bool_hash(*(bool *)p);
+    case WT_STR: case WT_BYTES: return Str_hash(*(WStr **)p);
+    case WT_STRUCT: case WT_SECRET: case WT_BITS: case WT_ENUM: return w_hash_outer(t->hash, p);
+    case WT_BOXED: return w_hash_outer(t->hash, *(void **)p);
+    default: return 0; /* (): no other type is a key */
+  }
+}
+/* o, a key's body, from part i on: an enum's first part is its tag */
+W_TLS_FN uint64_t w_type_hash_k(void *o, int64_t i, uint64_t h, const WType *t) {
+  const WCase *c = w_type_case(o, t);
+  int64_t first = 0;
+  if (t->kind == WT_ENUM || t->kind == WT_BOXED) {
+    first = 1;
+    if (i <= 0) h = w_hash_mix(h, Int_hash(c - (const WCase *)t->of));
+  }
+  for (int64_t j = i > first ? i - first : 0; j < c->n; j++) {
+    const WType *u = c->parts[j].type;
+    void *x = (char *)o + c->parts[j].at;
+    uint64_t k;
+    if (u->hash) {
+      k = w_hash(u->hash, u->kind == WT_BOXED ? *(void **)x : x);
+      if (w_hash_susp) { w_hash_wait(t->hash, o, j + first, h); return 0; }
+    } else k = w_type_hash(x, u);
+    h = w_hash_mix(h, k);
+  }
+  return h;
+}
+
+W_RT bool w_list_has(void *l, void *x, const WType *t) {
+  WListAny *a = (WListAny *)l;
+  for (int64_t i = 0; i < a->len; i++) if (w_type_eq(w_nth(a->data, i, t->size), x, t)) return true;
+  return false;
+}
+/* LIMEN_LIST_SORT's merge sort, of items that are t's */
+W_RT void *w_list_sort(void *o, const WElem *e, const WType *t) {
+  if (t->kind == WT_INT && t->size == 8) return L_Int_sort((L_Int *)o);
+  if (t->kind == WT_STR) return L_Str_sort((L_Str *)o);
+  WListAny *l = (WListAny *)o;
+  int64_t n = l->len, z = e->size;
+  uint8_t a_o = 1, b_o = 1;
+  char *a = (char *)w_raw((size_t)(z * (n ? n : 1))); W_CL(a, w_raw_drop);
+  char *b = (char *)w_raw((size_t)(z * (n ? n : 1))); W_CL(b, w_raw_drop);
+  if (n) memcpy(a, l->data, (size_t)(z * n));
+  for (int64_t w = 1; w < n; w *= 2) {
+    W_CHECK_FAR(n);
+    int64_t merges = 0;
+    for (int64_t lo = 0; lo < n; lo += 2 * w) {
+      if ((++merges & 4095) == 0) W_CHECK_FAR(4096);
+      int64_t mid = lo + w < n ? lo + w : n, hi = lo + 2 * w < n ? lo + 2 * w : n;
+      int64_t i = lo, j = mid;
+      char *k = b + lo * z;
+      for (; i < mid && j < hi; k += z) {
+        if (w_type_cmp(a + j * z, a + i * z, t) < 0) memcpy(k, a + j++ * z, (size_t)z);
+        else memcpy(k, a + i++ * z, (size_t)z);
+      }
+      if (i < mid) memcpy(k, a + i * z, (size_t)((mid - i) * z));
+      else memcpy(k, a + j * z, (size_t)((hi - j) * z));
+    }
+    char *s = a; a = b; b = s;
+  }
+  free(b);
+  b = NULL;
+  WListAny *c = w_list_new(n, e);
+  w_list_take(c, a, n, e);
+  return c;
 }
 
 W_RT void Clo_drop(WClo *c) {
@@ -1290,6 +1684,20 @@ W_RT void Dyn_share(WDyn *d) { if (w_rc_share(&d->rc)) w_share(d, (void (*)(void
 static void w_dyn_show_k(WBuf *b, void *o, int64_t top) { WDyn *d = (WDyn *)o; d->vt->h.show(b, d, top != 0); }
 W_RT void Dyn_show(WBuf *b, WDyn *d, bool top) { w_show(b, w_dyn_show_k, d, top); }
 W_RT void w_dyn_kids(void *o) { WDyn *d = (WDyn *)o; d->vt->h.drop(d); }
+W_RT WDyn *w_dyn_make(void *v, const WElem *e, const WVt *vt) {
+  WDyn *d = (WDyn *)w_alloc_k(sizeof(WDyn) + (size_t)e->size, WK_PLAIN);
+  d->rc = 1; d->vt = vt;
+  memcpy(d + 1, v, (size_t)e->size);
+  w_set_kids(d, w_dyn_kids);
+  return d;
+}
+W_RT void w_dyn_own(WDyn **d, const WElem *e) {
+  if (w_rc_unique(&(*d)->rc)) return;
+  if (e->dup) e->dup(*d + 1);
+  WDyn *n = w_dyn_make(*d + 1, e, (*d)->vt);
+  Dyn_drop(*d);
+  *d = n;
+}
 W_RT WCap *cap_new(int kind) { WCap *c = (WCap *)w_alloc_k(sizeof(WCap), WK_CAP); memset(c, 0, sizeof *c); c->rc = 1; c->kind = kind; c->fd = -1; return c; }
 W_RT void Cap_release(WCap *c) { if (c->rv) w_rv_release(c); for (int i = 0; i < c->nhosts; i++) free(c->hosts[i]); free(c->hosts); free(c->root); free(c->alpn); if (c->tls) w_tls_release(c); if (c->client) w_tls_client_drop(c->client); if (c->to) w_udp_to_free(c->to); if (c->fd >= 0) w_sock_release_fd(c->fd); w_free(c); }
 W_RT void Cap_drop(WCap *c) { if (w_rc_dec(&c->rc)) Cap_release(c); }
@@ -1944,6 +2352,29 @@ W_RT WStr *read_fd(int fd) {
   free(tmp);
   return buf_take(&b);
 }
+/* What is left to read of a file, read into place when its size is known
+   (that of a file in /proc is 0, and one may grow or shrink meanwhile). */
+static WStr *read_file(int fd) {
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) return read_fd(fd);
+  WStr *s = Str_new_cap(0, (int64_t)st.st_size);
+  for (;;) {
+    if (s->len == s->cap) {
+      char t[256];
+      ssize_t n = read(fd, t, sizeof t);
+      if (n <= 0) break;          /* the end, as a rule */
+      WStr *a = Str_from(t, n), *b = read_fd(fd);
+      s = Str_append(Str_append(s, a), b);
+      Str_drop(a); Str_drop(b);
+      break;
+    }
+    ssize_t n = read(fd, s->data + s->len, (size_t)(s->cap - s->len));
+    if (n <= 0) break;
+    s->len += n;
+  }
+  s->data[s->len] = 0;
+  return s;
+}
 W_RT WIo w_fs_fail(WFsErr *e);
 W_RT WIo w_fs_fail(WFsErr *e) { return io_err(e->kind, e->msg); }
 /* ---------- a test's files in memory ----------
@@ -2334,7 +2765,7 @@ W_RT WIo Cap_fs_read(WCap *fs, WStr *rel) {
   WFsErr e;
   int fd = w_fs_open(W_FS_TOP, fs->root, rel->data, (size_t)rel->len, W_FS_READ, &e);
   if (fd < 0) return w_fs_fail(&e);
-  WStr *s = read_fd(fd);
+  WStr *s = read_file(fd);
   close(fd);
   return io_ok(s);
 }
@@ -2742,7 +3173,6 @@ int w_main_done;
    8 MB, as a thread gets, holds a compiler pass over a match of thousands
    of arms (an `else if` chain as deep as it is long) */
 size_t w_stack_size = (size_t)8 * 1024 * 1024;
-int64_t w_fibers_alive;
 
 /* A fiber may resume on another thread, so the worker is never cached
    across a switch: always read it through this function. */
@@ -2858,7 +3288,7 @@ W_RT WFiber *w_fiber_new(void (*entry)(void *), void *arg, size_t size) {
   WFiber *f = (WFiber *)w_alloc(sizeof(WFiber));
   memset(f, 0, sizeof *f);
   f->entry = entry; f->arg = arg; f->want = size; f->poolable = size == w_stack_size;
-  __atomic_fetch_add(&w_fibers_alive, 1, __ATOMIC_RELAXED);
+  w_count_fiber(1);
   return f;
 }
 
@@ -2914,7 +3344,7 @@ W_RT void w_fiber_free(void *p) {
     } else munmap(f->map, f->map_size);
   }
   w_free(f);
-  __atomic_fetch_sub(&w_fibers_alive, 1, __ATOMIC_RELEASE);
+  w_count_fiber(-1);
 }
 
 /* ---- run queues ---- */
@@ -3001,21 +3431,37 @@ W_RT int w_any_work(void) {
   return 0;
 }
 
+/* Signal an idle worker, if `looking` still says how many look for work. The
+   worker counts as one of them from here on. */
+static void w_wake_idle(int64_t looking) {
+  if (__atomic_load_n(&w_nidle, __ATOMIC_SEQ_CST) <= 0) return;
+  if (!__atomic_compare_exchange_n(&w_nspinning, &looking, looking + 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return;
+  int kick = 0, woken = 0;
+  pthread_mutex_lock(&w_idle_mu);
+  if (w_idle_n > w_idle_wake) { __atomic_store_n(&w_idle_wake, w_idle_wake + 1, __ATOMIC_RELAXED); woken = 1; pthread_cond_signal(&w_idle_cv); }
+  else if (w_polling && !w_poll_kicked) kick = w_poll_kicked = 1;
+  if (kick) w_poll_kick();
+  /* before unlocking: a worker about to sleep then looks at the queues
+     after whoever relied on this count has put its fiber there */
+  if (!woken) __atomic_fetch_sub(&w_nspinning, 1, __ATOMIC_SEQ_CST);
+  pthread_mutex_unlock(&w_idle_mu);
+}
 W_RT void w_wake_one(void) {
-  /* a spinning worker will find the new work, or wake another when it does.
-     The fence orders the fiber's publication before these loads, as the
-     idle path orders its count before looking at the queues: one of the
+  /* a spinning worker will find the new work, or wake another when it does
+     (w_sched_loop), and so will one that is being woken: that costs the
+     caller microseconds, so a task starting many short ones pays it once at
+     a time. The fence orders the fiber's publication before these loads, as
+     the idle path orders its count before looking at the queues: one of the
      two sees the other, so no wakeup is lost. */
   __atomic_thread_fence(__ATOMIC_SEQ_CST);
-  if (__atomic_load_n(&w_nspinning, __ATOMIC_SEQ_CST) > 0) return;
-  if (__atomic_load_n(&w_nidle, __ATOMIC_SEQ_CST) > 0) {
-    int kick = 0;
-    pthread_mutex_lock(&w_idle_mu);
-    if (w_idle_n > w_idle_wake) { w_idle_wake++; pthread_cond_signal(&w_idle_cv); }
-    else if (w_polling && !w_poll_kicked) kick = w_poll_kicked = 1;
-    if (kick) w_poll_kick();
-    pthread_mutex_unlock(&w_idle_mu);
-  }
+  if (__atomic_load_n(&w_nspinning, __ATOMIC_SEQ_CST) == 0) w_wake_idle(0);
+}
+/* This worker is about to run a fiber, for who knows how long, and has more
+   queued than the workers on their way here will take at first: wake another
+   now, so that a few long tasks do not start one after another. */
+static inline void w_wake_more(WWorker *w) {
+  int64_t looking = __atomic_load_n(&w_nspinning, __ATOMIC_RELAXED);
+  if (looking > 0 && w_rq_len(w) > looking && looking <= __atomic_load_n(&w_idle_wake, __ATOMIC_RELAXED)) w_wake_idle(looking);
 }
 /* Tasks wait on sockets and no worker is free to notice: wake one, before
    this one runs a task that may take long. */
@@ -3117,11 +3563,13 @@ W_RT WFiber *w_find_work(WWorker *w, int steal_next) {
    W_SPIN_NEXT_NS, so the worker that readied it usually runs it itself. */
 #define W_SPIN_NS 50000
 #define W_SPIN_NEXT_NS 5000
-W_RT WFiber *w_spin(WWorker *w, int is_main) {
+W_RT WFiber *w_spin(WWorker *w, int is_main, int counted) {
   int n = __atomic_load_n(&w_nworkers, __ATOMIC_ACQUIRE);
-  if (n < 2 || w_virtual) return NULL;
-  if (2 * __atomic_load_n(&w_nspinning, __ATOMIC_SEQ_CST) >= n) return NULL;
-  __atomic_fetch_add(&w_nspinning, 1, __ATOMIC_SEQ_CST);
+  if (!counted) {
+    if (n < 2 || w_virtual) return NULL;
+    if (2 * __atomic_load_n(&w_nspinning, __ATOMIC_SEQ_CST) >= n) return NULL;
+    __atomic_fetch_add(&w_nspinning, 1, __ATOMIC_SEQ_CST);
+  }
   WFiber *f = NULL;
   int64_t t0 = w_real_ns(), now = t0;
   unsigned spins = 0;
@@ -3141,22 +3589,29 @@ W_RT WFiber *w_spin(WWorker *w, int is_main) {
   return f;
 }
 
-/* Wait on w_idle_cv, with w_idle_mu held, until told to wake or `ts`. */
-static int w_idle_wait(const struct timespec *ts) {
+/* Wait on w_idle_cv, with w_idle_mu held, until told to wake or `ts`.
+   Woken by w_wake_one, the worker counts as spinning (*counted). */
+static int w_idle_wait(const struct timespec *ts, int *counted) {
   int rc = 0;
   w_idle_n++;
   while (!w_idle_wake && !__atomic_load_n(&w_main_done, __ATOMIC_ACQUIRE) && rc != ETIMEDOUT)
     rc = ts ? pthread_cond_timedwait(&w_idle_cv, &w_idle_mu, ts) : pthread_cond_wait(&w_idle_cv, &w_idle_mu);
   w_idle_n--;
-  if (w_idle_wake) { w_idle_wake--; rc = 0; }
+  if (w_idle_wake) { __atomic_store_n(&w_idle_wake, w_idle_wake - 1, __ATOMIC_RELAXED); rc = 0; *counted = 1; }
   return rc;
 }
 
 W_RT void w_sched_loop(WWorker *w, int is_main) {
+  int counted = 0;   /* this worker is in w_nspinning: it was woken to look for work */
   for (;;) {
     if (is_main && __atomic_load_n(&w_main_done, __ATOMIC_ACQUIRE)) return;
     WFiber *f = w_find_work(w, 1);
-    if (!f) f = w_spin(w, is_main);
+    if (!f) f = w_spin(w, is_main, counted);
+    else if (counted) {
+      __atomic_fetch_sub(&w_nspinning, 1, __ATOMIC_SEQ_CST);
+      if (w_any_work()) w_wake_one();
+    }
+    counted = 0;
     if (!f) {
       /* nothing to run here: write out what was printed before going idle,
          so output is not held while the program waits */
@@ -3183,7 +3638,7 @@ W_RT void w_sched_loop(WWorker *w, int is_main) {
           struct timeval tv; gettimeofday(&tv, NULL);
           struct timespec ts = { tv.tv_sec, (long)tv.tv_usec * 1000 + 100000000L };
           if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-          int rc = w_idle_wait(&ts);
+          int rc = w_idle_wait(&ts, &counted);
           if (rc == ETIMEDOUT && !w_any_work()
               && __atomic_load_n(&w_nidle, __ATOMIC_SEQ_CST) == __atomic_load_n(&w_nworkers, __ATOMIC_ACQUIRE)
               && !w_io_waiting() && __atomic_load_n(&w_tm_count, __ATOMIC_SEQ_CST) == 0
@@ -3197,7 +3652,7 @@ W_RT void w_sched_loop(WWorker *w, int is_main) {
           __atomic_store_n(&w_polling, 0, __ATOMIC_SEQ_CST);
           w_poll_kicked = 0;
         } else
-          w_idle_wait(NULL);
+          w_idle_wait(NULL, &counted);
       }
       __atomic_fetch_sub(&w_nidle, 1, __ATOMIC_SEQ_CST);
       pthread_mutex_unlock(&w_idle_mu);
@@ -3205,6 +3660,8 @@ W_RT void w_sched_loop(WWorker *w, int is_main) {
       if (w_rq_len(w)) w_wake_one();
     }
     w_poll_cover();
+    w_wake_more(w);
+    if (f->start) f = f->start(f);
     if (!f->map) w_fiber_stack(f);
     w->current = f; w_stk_get()->arena = f->arena;
     w_switch(&w->sched, f, 0);
@@ -3285,8 +3742,72 @@ W_RT void *w_worker_thread(void *arg) {
   return NULL;
 }
 pthread_once_t w_pool_once = PTHREAD_ONCE_INIT;
-W_RT void w_pool_start(void) {
+/* How many CPUs' worth of time the program may use, for the number of
+   workers: those it may run on (`taskset`, a cpuset), and no more than the
+   time its cgroup gives it (a container's CPU limit), rounded up. With more
+   workers than that, a limited program spends its share early in each period
+   and all of it stands still for the rest. */
+#if defined(__linux__) && !defined(LIMEN_WASM)
+/* The CPUs' worth that `dir`/`file` allows ("max 100000", "150000 100000" or,
+   with the period in another file, "150000"), or 0 for no limit. */
+static long w_cgroup_cpus(const char *dir, const char *file, const char *period_file) {
+  char at[4352];
+  long long quota = 0, period = 0;
+  snprintf(at, sizeof at, "%s/%s", dir, file);
+  FILE *f = fopen(at, "re");
+  if (!f) return 0;
+  int got = fscanf(f, "%lld %lld", &quota, &period);
+  fclose(f);
+  if (got < 1 || quota <= 0) return 0;
+  if (period_file) {
+    snprintf(at, sizeof at, "%s/%s", dir, period_file);
+    if (!(f = fopen(at, "re"))) return 0;
+    if (fscanf(f, "%lld", &period) != 1) period = 0;
+    fclose(f);
+  }
+  return period > 0 ? (long)((quota + period - 1) / period) : 0;
+}
+static long w_cpu_count(void) {
   long n = sysconf(_SC_NPROCESSORS_ONLN);
+  cpu_set_t set;
+  if (sched_getaffinity(0, sizeof set, &set) == 0 && CPU_COUNT(&set) > 0 && CPU_COUNT(&set) < n) n = CPU_COUNT(&set);
+  /* "0::/path" is cgroup v2, "N:cpu,cpuacct:/path" v1. A container usually
+     sees its own cgroup as the root of the mount, whatever the path says, so
+     the root is looked at too, as is each group on the way: any may limit. */
+  FILE *f = fopen("/proc/self/cgroup", "re");
+  if (!f) return n;
+  char line[4096];
+  while (fgets(line, sizeof line, f)) {
+    line[strcspn(line, "\n")] = 0;
+    char *names = strchr(line, ':'), *path = names ? strchr(names + 1, ':') : NULL;
+    if (!path) continue;
+    *path++ = 0; names++;
+    int v2 = !*names, v1 = 0;
+    char list[256];
+    snprintf(list, sizeof list, "%s", names);
+    for (char *save, *c = strtok_r(list, ",", &save); c; c = strtok_r(NULL, ",", &save)) v1 |= strcmp(c, "cpu") == 0;
+    if (!v2 && !v1) continue;
+    if (strstr(path, "..")) path = "";   /* outside what this mount shows */
+    char dir[4200];
+    int root = snprintf(dir, sizeof dir, "/sys/fs/cgroup%s%s", v1 ? "/" : "", names);
+    if (root < 0 || root >= 300) continue;
+    snprintf(dir + root, sizeof dir - (size_t)root, "%s", path);
+    for (;;) {
+      long c = v2 ? w_cgroup_cpus(dir, "cpu.max", NULL) : w_cgroup_cpus(dir, "cpu.cfs_quota_us", "cpu.cfs_period_us");
+      if (c > 0 && c < n) n = c;
+      char *slash = strrchr(dir + root, '/');
+      if (!slash) break;
+      *slash = 0;
+    }
+  }
+  fclose(f);
+  return n;
+}
+#else
+static long w_cpu_count(void) { return sysconf(_SC_NPROCESSORS_ONLN); }
+#endif
+W_RT void w_pool_start(void) {
+  long n = w_cpu_count();
   const char *e = getenv("LIMEN_THREADS");
   if (e) n = atol(e);
   if (n > W_MAX_WORKERS) n = W_MAX_WORKERS;
@@ -3404,7 +3925,7 @@ static void w_run_here(void (*entry)(void *), void *arg) {
   w_sched_loop(w, 1);
   /* main has returned, so every task has finished; wait for the workers to
      finish freeing the last fibers they switched off */
-  while (__atomic_load_n(&w_fibers_alive, __ATOMIC_ACQUIRE) != 0) sched_yield();
+  while (w_fibers_alive() != 0) sched_yield();
 }
 W_RT void w_main_finished(void) {
   pthread_mutex_lock(&w_idle_mu);
@@ -3635,11 +4156,6 @@ __thread int w_out_locked;
 size_t w_held;
 WGroup *w_live_groups;
 W_TLS_FN void w_out_lock(void) { w_mu_lock(&w_out_mu); w_out_locked = 1; }
-W_TLS_FN int w_out_trylock(void) {
-  if (pthread_mutex_trylock(&w_out_mu) != 0) return 0;
-  w_out_locked = 1;
-  return 1;
-}
 W_TLS_FN void w_out_unlock(void) { w_out_locked = 0; pthread_mutex_unlock(&w_out_mu); }
 W_RT WOut *w_cur_out(void) { WWorker *w = w_self(); return w && w->current ? w->current->out : NULL; }
 W_RT void w_live_remove(WGroup *g) {
@@ -3837,12 +4353,31 @@ static void w_group_unwatch(WGroup *g) {
   free(g->uw.val);
   Chan_drop(c);
 }
+/* What a task's f says while w_group_cancel uses the fiber. */
+#define W_TASK_HELD ((WFiber *)1)
+/* The task no longer has a fiber anyone may cancel. */
+static void w_task_let_go(WTask *t) {
+  for (int i = 1;; i++) {
+    WFiber *f = __atomic_load_n(&t->f, __ATOMIC_ACQUIRE);
+    if (f != W_TASK_HELD && __atomic_compare_exchange_n(&t->f, &f, NULL, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+    if (i % 100) w_cpu_relax(); else sched_yield();
+  }
+}
 /* Cancel every task still running, and every task started from now on. */
 W_RT void w_group_cancel(WGroup *g) {
   w_mu_lock(&g->mu);
-  __atomic_store_n(&g->cancelled, 1, __ATOMIC_RELEASE);
+  __atomic_store_n(&g->cancelled, 1, __ATOMIC_SEQ_CST);
   if (!g->stopping) { g->stopping = 1; __atomic_fetch_add(&w_stopping, 1, __ATOMIC_RELAXED); }
-  for (int64_t i = 0; i < g->n; i++) if (g->tasks[i] && !g->tasks[i]->done && g->tasks[i]->f) w_cancel_fiber(g->tasks[i]->f);
+  for (int64_t i = 0; i < g->n; i++) {
+    WTask *t = g->tasks[i];
+    if (!t) continue;
+    /* borrowed for a moment, so a task finishing now waits to let go of it;
+       one that has no fiber yet sees g->cancelled when it gets one */
+    WFiber *f = __atomic_load_n(&t->f, __ATOMIC_SEQ_CST);
+    if (!f || !__atomic_compare_exchange_n(&t->f, &f, W_TASK_HELD, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) continue;
+    w_cancel_fiber(f);
+    __atomic_store_n(&t->f, f, __ATOMIC_RELEASE);
+  }
   if (g->body) w_interrupt_fiber(g->body, 0);   /* the body stops at its next wait too */
   pthread_mutex_unlock(&g->mu);
 }
@@ -3896,6 +4431,27 @@ W_RT void w_scope_land(WCatch *c, WScope *sc) {
   free(c->msg); free(c->where);
   w_panic_c(m, w);
 }
+#ifndef LIMEN_WASM
+struct WBound { WCatch c; WScope sc; char m[1024], w[512]; };
+_Static_assert(sizeof(WBound) <= W_BOUND_ROOM, "a boundary's room in a frame");
+W_RT void w_bound_start(WBound *b) { w_catch_init(&b->c); }
+W_RT void w_bound_scope(WBound *b, WGroup *g) { w_scope_push(&b->sc, g); w_catch_init(&b->c); }
+W_RT void w_bound_enter(WBound *b) { WCatch **slot = w_catch_slot(); if (slot) *slot = &b->c; }
+W_RT void w_bound_leave(WBound *b) { WCatch **slot = w_catch_slot(); if (slot) *slot = b->c.prev; w_catch_end(&b->c); }
+W_RT void w_bound_land(WBound *b) { if (b->c.unwinding) _longjmp(b->c.jb, 1); }
+W_RT void w_bound_landed(WBound *b) {
+  w_catch_end(&b->c);
+  if (b->c.cancel) return;
+  snprintf(b->m, sizeof b->m, "%s", b->c.msg); snprintf(b->w, sizeof b->w, "%s", b->c.where);
+  free(b->c.msg); free(b->c.where);
+}
+__attribute__((noreturn)) W_RT void w_bound_pass(WBound *b) {
+  if (b->c.cancel) w_cancel_unwind();
+  w_panic_c(b->m, b->w);
+}
+W_RT void w_bound_scope_landed(WBound *b) { w_scope_land(&b->c, &b->sc); }
+W_RT void w_bound_scope_end(WBound *b) { w_scope_pop(&b->sc); }
+#endif
 W_RT void w_task_entry(void *p) {
   WTask *volatile t = (WTask *)p;
   WGroup *g = t->g;
@@ -3922,86 +4478,98 @@ W_RT void w_task_entry(void *p) {
     else { t->pmsg = c.msg; t->pwhere = c.where; }
   }
   /* finished: its output goes out once the tasks before it have. Until the
-     body has ended nothing goes out, so the output lock, which every task
-     finishing would otherwise queue on, is only taken after: whichever of
-     this store and the body's end (w_group_wait) comes second sees the
-     other and releases what can go. */
+     body has ended nothing goes out, and only the body starts tasks, so the
+     task takes neither the output lock nor the group's, which every task
+     finishing would otherwise queue on: it leaves itself on g->finished for
+     w_spawn to take off the group's lists. Whichever of this store and the
+     body's end (w_group_wait) comes second sees the other and releases what
+     can go. */
   __atomic_store_n(&t->out.done, 1, __ATOMIC_SEQ_CST);
-  __atomic_fetch_add(&w_tasks_finished, 1, __ATOMIC_RELAXED);
-  int unlinked = 0;
-  if (__atomic_load_n(&g->body_done, __ATOMIC_SEQ_CST)) {
+  w_count_task(0);
+  w_task_let_go(t);
+  WFiber *wake = NULL;
+  WTask *dead = NULL;
+  if (!__atomic_load_n(&g->body_done, __ATOMIC_SEQ_CST)) {
+    WTask *top = __atomic_load_n(&g->finished, __ATOMIC_RELAXED);
+    do t->below = top; while (!__atomic_compare_exchange_n(&g->finished, &top, t, 1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
+    /* another task is still running: the group stays until that one is done.
+       The last takes the lock, so it is done with the group before whoever
+       waits for it frees it. */
+    int64_t left = __atomic_load_n(&g->pending, __ATOMIC_RELAXED);
+    while (left > 1) if (__atomic_compare_exchange_n(&g->pending, &left, left - 1, 1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+    w_mu_lock(&g->mu);
+  } else {
     w_out_lock();
     w_out_advance(g);
     w_out_unlock();
-  } else if (w_out_trylock()) {
-    /* it printed nothing: take it off the list wherever it is, so it is
-       freed now; if the lock is busy, w_spawn or the group's end does */
-    if (t->out.inlist && !t->out.buf) { w_out_unlink(g, &t->out); unlinked = 1; }
-    w_out_unlock();
+    w_mu_lock(&g->mu);
+    t->done = 1;
+    /* nothing will read it again: free it now, not when the group ends */
+    if (!t->keep && !t->linked && !t->pmsg) { g->tasks[t->idx] = NULL; g->holes++; dead = t; }
   }
-  w_mu_lock(&g->mu);
-  if (unlinked) t->linked = 0;
-  WFiber *wake = NULL;
-  t->done = 1; t->f = NULL;
-  /* nothing will read it again: free it now, not when the group ends */
-  int gone = !t->keep && !t->linked && !t->pmsg;
-  if (gone) { g->tasks[t->idx] = NULL; g->holes++; }
-  if (--g->pending == 0 && g->waiter) {
+  if (__atomic_sub_fetch(&g->pending, 1, __ATOMIC_ACQ_REL) == 0 && g->waiter) {
     if (w_tok_claim(g->wtok, 0)) wake = g->waiter;
     g->waiter = NULL; g->wtok = NULL;
   }
   pthread_mutex_unlock(&g->mu);
-  if (gone) w_free(t);
+  if (dead) w_free(dead);
   if (wake) w_wake(wake);
+}
+/* The fiber of a task a worker has taken off a queue. */
+static WFiber *w_task_start(WFiber *p) {
+  WTask *t = (WTask *)p;
+  WFiber *f = w_fiber_new(w_task_entry, t, w_stack_size);
+  f->out = t->linked ? &t->out : t->g->parent;
+  __atomic_store_n(&t->f, f, __ATOMIC_SEQ_CST);
+  if (__atomic_load_n(&t->g->cancelled, __ATOMIC_SEQ_CST)) __atomic_store_n(&f->cancelled, 1, __ATOMIC_RELEASE);
+  return f;
 }
 /* The closure and everything it references become shared before any other
    thread can see them. */
 /* keep: the task's result goes in the group's list (false for a task that returns ()) */
-W_RT void w_spawn(WGroup *g, WClo *fn, void (*run)(WTask *), size_t slot, bool keep) {
+W_RT bool w_float_below(double a, double b) { return a < b; }
+W_RT bool w_float_up_to(double a, double b) { return a <= b; }
+W_RT bool w_float_below32(float a, float b) { return a < b; }
+W_RT bool w_float_up_to32(float a, float b) { return a <= b; }
+static void w_spawn_task(WGroup *g, WClo *fn, void (*run)(WTask *), size_t slot, bool keep, void (*call)(WClo *, void *), const WElem *of) {
 #ifndef LIMEN_WASM   /* one thread there */
   pthread_once(&w_pool_once, w_pool_start);
 #endif
   Clo_share(fn);
-  __atomic_fetch_add(&w_tasks_started, 1, __ATOMIC_RELAXED);
+  w_count_task(1);
   WTask *t = (WTask *)w_alloc(sizeof(WTask) + slot);
-  t->fn = fn; t->run = run; t->g = g; t->pmsg = NULL; t->pwhere = NULL; t->f = NULL; t->done = 0; t->cancelled = 0; t->keep = keep; t->linked = 0;
+  t->next = NULL; t->start = w_task_start;
+  t->fn = fn; t->run = run; t->g = g; t->pmsg = NULL; t->pwhere = NULL; t->f = NULL; t->done = 0; t->cancelled = 0; t->keep = keep; t->linked = 0; t->call = call; t->of = of;
   memset(&t->out, 0, sizeof t->out);
   t->out.g = g;
-  WFiber *f = w_fiber_new(w_task_entry, t, w_stack_size);
   /* an ordered group holds the task's output in its WOut */
+  /* The tasks finished since the last one was started: those that printed
+     nothing have nothing to hold, so take them off the list. After the body
+     ends w_out_advance does this. */
+  WTask *finished = __atomic_load_n(&g->finished, __ATOMIC_RELAXED) ? __atomic_exchange_n(&g->finished, NULL, __ATOMIC_ACQUIRE) : NULL;
   w_out_lock();
-  /* The finished tasks at the front that printed nothing have nothing to
-     hold: take them off the list, so they can be freed now rather than when
-     the group ends (a loop starting a million tasks would otherwise keep
-     them all). After the body ends w_out_advance does this. */
-  WOut *pruned = NULL;
-  if (g->ordered && !g->body_done) {
-    WOut *o;
-    while ((o = g->first) && !o->buf && __atomic_load_n(&o->done, __ATOMIC_SEQ_CST)) {
-      w_out_unlink(g, o);
-      o->next = pruned; pruned = o;
-    }
+  for (WTask *p = finished; p; p = p->below) {
+    if (p->out.inlist && !p->out.buf) w_out_unlink(g, &p->out);
+    if (!p->out.inlist) p->linked = 0;
   }
   if (g->ordered) {
     t->linked = 1;
     t->out.prev = g->last; t->out.next = NULL; t->out.inlist = 1;
     if (g->last) g->last->next = &t->out; else g->first = &t->out;
     g->last = &t->out;
-    f->out = &t->out;
-  } else f->out = g->parent;
+  }
   w_out_unlock();
   w_mu_lock(&g->mu);
-  /* the pruned tasks are no longer linked: free those that have finished
-     (under g->mu, so not before w_task_entry is done with them) and need
-     nothing kept; w_task_entry frees the others when they finish */
+  /* and free those nobody needs any more now, not when the group ends (a
+     loop starting a million tasks would otherwise keep them all) */
   WTask *dead = NULL;
-  while (pruned) {
-    WTask *p = (WTask *)((char *)pruned - offsetof(WTask, out));
-    pruned = pruned->next;
-    p->linked = 0;
-    if (p->done && !p->keep && !p->pmsg) {
+  while (finished) {
+    WTask *p = finished;
+    finished = p->below;
+    p->done = 1;
+    if (!p->keep && !p->linked && !p->pmsg) {
       g->tasks[p->idx] = NULL; g->holes++;
-      p->out.next = (WOut *)dead; dead = p;
+      p->below = dead; dead = p;
     }
   }
   if (g->n == g->cap && g->holes * 2 >= g->n) {
@@ -4016,20 +4584,18 @@ W_RT void w_spawn(WGroup *g, WClo *fn, void (*run)(WTask *), size_t slot, bool k
   if (g->cancelled) {   /* past the deadline: the task never runs */
     t->done = 1; t->cancelled = 1;
     pthread_mutex_unlock(&g->mu);
-    while (dead) { WTask *n = (WTask *)dead->out.next; w_free(dead); dead = n; }
+    while (dead) { WTask *n = dead->below; w_free(dead); dead = n; }
     w_out_lock();
     t->out.done = 1;
     w_out_advance(g);
     w_out_unlock();
-    w_fiber_free(f);
     Clo_drop(fn);
     return;
   }
-  t->f = f;
-  g->pending++;
+  __atomic_fetch_add(&g->pending, 1, __ATOMIC_ACQ_REL);
   pthread_mutex_unlock(&g->mu);
-  while (dead) { WTask *n = (WTask *)dead->out.next; w_free(dead); dead = n; }
-  w_ready(f);
+  while (dead) { WTask *n = dead->below; w_free(dead); dead = n; }
+  w_ready((WFiber *)t);
   /* A body starting many tasks without waiting would otherwise start them
      all before any runs, holding them all at once (with one thread, a
      million of them). Once this worker has W_SPAWN_YIELD queued, the body
@@ -4039,6 +4605,53 @@ W_RT void w_spawn(WGroup *g, WClo *fn, void (*run)(WTask *), size_t slot, bool k
     WWorker *w = w_self();
     if (w && w_rq_len(w) >= W_SPAWN_YIELD) w_yield();
   }
+}
+W_RT void w_spawn(WGroup *g, WClo *fn, void (*run)(WTask *), size_t slot, bool keep) { w_spawn_task(g, fn, run, slot, keep, NULL, NULL); }
+static void w_run_as(WTask *t) {
+  t->call(t->fn, t->slot);
+  if (t->of->share) t->of->share(t->slot);
+  Clo_drop(t->fn);
+}
+W_RT void w_hold(int64_t n) { w_current()->hold += (int)n; }
+W_RT void w_spawn_as(WGroup *g, WClo *fn, const WElem *e, void (*call)(WClo *, void *), bool keep) { w_spawn_task(g, fn, w_run_as, (size_t)e->size, keep, call, e); }
+/* The results of the group's tasks, in start order, once they have all
+   finished: a list of `e`. With `tag` (not -1) each is an Option of the
+   task's result, None for a task that was cancelled. */
+W_RT void *w_group_results(WGroup *g, const WElem *e, int64_t size, int64_t at, int64_t tag) {
+  w_group_wait(g, 1);
+  w_group_reraise(g);
+  WListAny *l = w_list_new(g->n, e);
+  for (int64_t i = 0; i < g->n; i++) {
+    WTask *t = g->tasks[i];
+    if (!t || !t->keep) continue;
+    char *to = w_nth(l->data, l->len++, e->size);
+    if (tag < 0) { memcpy(to, t->slot, (size_t)size); continue; }
+    memset(to, 0, (size_t)e->size);
+    *(int32_t *)(to + tag) = t->cancelled ? 1 : 0;
+    if (!t->cancelled) memcpy(to + at, t->slot, (size_t)size);
+  }
+  w_group_release_tasks(g);
+  return l;
+}
+W_RT void w_catch_call(void *out, WClo *fn, void (*call)(WClo *, void *), int64_t at, int64_t err, int64_t tag) {
+  WCatch c;
+  w_catch_init(&c);
+  WCatch **slot = w_catch_slot();
+  if (_setjmp(c.jb) == 0) {
+    WCatch *guard __attribute__((cleanup(w_catch_land))) = &c;
+    *slot = &c;
+    call(fn, (char *)out + at);
+    *slot = c.prev;
+    w_catch_end(&c);
+    *(int32_t *)((char *)out + tag) = 0;
+    return;
+  }
+  w_catch_release(&c);
+  if (c.cancel) w_cancel_unwind();   /* a cancellation passes through `catch` */
+  WStr *m = Str_from(c.msg, (int64_t)strlen(c.msg));
+  free(c.msg); w_caught_at(c.where);
+  *(WStr **)((char *)out + err) = m;
+  *(int32_t *)((char *)out + tag) = 1;
 }
 /* Wait for every task, then take the deadline off the timer thread (after
    this, nothing else touches the group). A cancelled joiner stops waiting
@@ -4050,7 +4663,7 @@ W_RT void w_group_wait(WGroup *g, int cancellable) {
   if (!g->body_done) { __atomic_store_n(&g->body_done, 1, __ATOMIC_SEQ_CST); w_out_advance(g); }
   w_out_unlock();
   w_mu_lock(&g->mu);
-  if (g->pending > 0) {
+  if (__atomic_load_n(&g->pending, __ATOMIC_ACQUIRE) > 0) {
     WSel tok;
     if (cancellable) {
       if (!w_wait_begin(&tok)) { pthread_mutex_unlock(&g->mu); w_cancel_unwind(); }
@@ -4126,6 +4739,7 @@ W_RT WChan *w_chan_new(int64_t cap, size_t esz, void (*edrop)(void *), void (*es
   pthread_mutex_init(&c->mu, NULL);
   return c;
 }
+W_RT WChan *w_chan_make(int64_t cap, const WElem *e, const char *where) { return w_chan_new(cap, (size_t)e->size, e->drop, e->share, where); }
 W_RT void Chan_drop(WChan *c) {
   if (!w_rc_dec(&c->rc)) return;
   if (c->edrop) for (int64_t i = 0; i < c->len; i++) c->edrop(c->buf + ((c->head + i) % c->cap) * c->esz);
@@ -4247,6 +4861,10 @@ W_RT bool w_chan_recv(WChan *c, void *out) {
     w_cancel_unwind();
   }
   return me.ok;
+}
+W_RT void w_chan_next(void *out, WChan *c, int64_t at, int64_t tag) {
+  bool ok = w_chan_recv(c, (char *)out + at);
+  *(int32_t *)((char *)out + tag) = ok ? 0 : 1;
 }
 
 W_RT void w_chan_close(WChan *c, const char *where) {
@@ -5411,6 +6029,10 @@ W_RT int w_connect_one(struct addrinfo *a, char *err, size_t en) {
   int fd = socket(a->ai_family, SOCK_STREAM, 0);
   if (fd < 0) { snprintf(err, en, "%s", strerror(errno)); return -1; }
   w_nonblock(fd);
+  /* as on accepted connections: without it a small write waits, up to 40 ms,
+     for the peer to acknowledge the one before, as after a TLS handshake */
+  int one = 1;
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
   if (connect(fd, a->ai_addr, a->ai_addrlen) == 0) return fd;
   if (errno != EINPROGRESS) { snprintf(err, en, "%s", strerror(errno)); close(fd); return -1; }
   for (;;) {
@@ -6584,8 +7206,7 @@ static int64_t w_open_fds(void) {
 extern int w_nworkers;
 W_RT WStr *w_runtime_stats(void) {
   int64_t v[10] = { 0 };
-  v[0] = __atomic_load_n(&w_tasks_started, __ATOMIC_RELAXED);
-  v[1] = __atomic_load_n(&w_tasks_finished, __ATOMIC_RELAXED);
+  w_tasks_counted(&v[0], &v[1]);
   v[2] = w_live();
   v[3] = w_allocs();
 #ifndef LIMEN_WASM
@@ -6979,6 +7600,48 @@ W_RT void w_update_end(void *p) {
   if (!s) return;
   w_current()->in_update = 0;
   w_shared_unlock(s);
+}
+/* the value is the Shared's own reference, switched to shared: any task may
+   read it */
+W_RT WShared *w_shared_make(void *v, const WElem *e) {
+  WShared *s = w_shared_new((size_t)e->size, e->drop, e->share);
+  if (e->share) e->share(v);
+  memcpy(s->v, v, (size_t)e->size);
+  return s;
+}
+W_RT void w_shared_read(void *out, WShared *s, const WElem *e, const char *where) {
+  w_shared_lock(s, where);
+  memcpy(out, s->v, (size_t)e->size);
+  if (e->dup) e->dup(out);
+  w_shared_unlock(s);
+}
+W_RT void w_shared_write(WShared *s, void *v, const WElem *e, const char *where) {
+  size_t n = (size_t)e->size;
+  max_align_t old[n / sizeof(max_align_t) + 1];
+  if (e->share) e->share(v);
+  w_shared_lock(s, where);
+  memcpy(old, s->v, n); memcpy(s->v, v, n);
+  w_shared_unlock(s);
+  if (e->drop) e->drop(old);
+}
+/* the function runs holding the lock, on its own reference to the value (so
+   it copies what it changes, and a panic or a cancellation in it leaves the
+   value as it was: the cleanup lets go of the lock); its result becomes the
+   value */
+W_RT void w_shared_change(void *out, WShared *s, WClo *fn, const WElem *e, void (*call)(WClo *, void *, void *), const char *where) {
+  WShared *u __attribute__((cleanup(w_update_end))) = w_update_begin(s, where);
+  size_t n = (size_t)e->size;
+  max_align_t held[2 * (n / sizeof(max_align_t) + 1)];
+  char *a = (char *)held, *old = a + (n / sizeof(max_align_t) + 1) * sizeof(max_align_t);
+  memcpy(a, u->v, n);
+  if (e->dup) e->dup(a);
+  call(fn, a, out);
+  if (e->share) e->share(out);
+  memcpy(old, u->v, n); memcpy(u->v, out, n);
+  if (e->dup) e->dup(out);
+  w_update_end(&u);
+  u = NULL;
+  if (e->drop) e->drop(old);
 }
 /* Callbacks from C (see ffi_callback_def in cgen.ml). C may call one only
    during its foreign call, on the same thread: that is the calling task's
@@ -7624,6 +8287,123 @@ W_RT WIo Cap_net_get(WCap *n, WStr *url_s) {
   return r;
 }
 
+#ifndef LIMEN_WASM
+/* ---------- starting a program Limen wrote the machine code of ----------
+   What cgen.main_fn writes in C for the others. The program's object has
+   the tables (selfhost/start.lmn), and a `main` that calls w_program. */
+#define W_PROGRAM_FIELDS 16
+typedef struct {
+  void (*fn)(void);                         /* it takes the capabilities the root fields name */
+  int64_t virt;                             /* a test on virtual time */
+  const char *fields[W_PROGRAM_FIELDS];
+} WProgramFn;
+typedef struct {
+  int64_t (*run)(WCap *);                   /* NULL in a test binary */
+  int64_t ntests, nbenches;
+  int64_t takes_root;
+  WProgramFn fns[];                         /* the tests, then the benchmarks */
+} WProgram;
+static const WProgram *w_prog;
+static const WProgramFn *w_prog_fn;
+static WCap *w_prog_caps[W_PROGRAM_FIELDS];
+static WStr *w_prog_error;
+static int64_t w_prog_code, w_prog_budget, w_prog_fixed;
+/* The error `main` returned, as text: the program ends with it. */
+W_RT W_Unit w_main_error(WStr *text) { w_prog_error = text; return 0; }
+static void w_prog_main(void *a) {
+  (void)a;
+  w_prog_code = w_prog->run(w_prog->takes_root ? w_root() : NULL);
+  w_main_finished();
+}
+/* A function that takes fewer arguments does not look at the others. */
+static void w_prog_call(void) {
+  WCap **c = w_prog_caps;
+  ((void (*)(WCap *, WCap *, WCap *, WCap *, WCap *, WCap *, WCap *, WCap *, WCap *, WCap *, WCap *, WCap *, WCap *, WCap *, WCap *, WCap *))w_prog_fn->fn)
+    (c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]);
+}
+static void w_prog_take_caps(void) {
+  for (int i = 0; i < W_PROGRAM_FIELDS && w_prog_fn->fields[i]; i++) w_prog_caps[i] = Cap_root_field(NULL, w_prog_fn->fields[i]);
+}
+static void w_prog_test(void *a) {
+  (void)a;
+  if (w_prog_fn) { w_prog_take_caps(); w_prog_call(); }
+  w_main_finished();
+}
+/* Go's scaling: run once, then grow the count toward the time budget, at
+   most 100 times per round, until one round fills the budget. */
+static void w_prog_bench(void *a) {
+  (void)a;
+  if (w_prog_fn) {
+    w_prog_take_caps();
+    int64_t n = w_prog_fixed > 0 ? w_prog_fixed : 1;
+    for (;;) {
+      int64_t a0 = w_allocs();
+      int64_t t0 = w_mono_ns();
+      for (int64_t i = 0; i < n; i++) {
+        for (int k = 0; k < W_PROGRAM_FIELDS && w_prog_caps[k]; k++) Cap_dup(w_prog_caps[k]);
+        w_prog_call();
+      }
+      int64_t ns = w_mono_ns() - t0;
+      int64_t al = w_allocs() - a0;
+      if (w_prog_fixed > 0 || ns >= w_prog_budget || n >= 1000000000) {
+        fflush(stdout);
+        fprintf(stderr, "limen-bench: %lld %lld %lld\n", (long long)n, (long long)ns, (long long)al);
+        break;
+      }
+      int64_t next = ns > 0 ? (int64_t)(1.2 * (double)w_prog_budget * (double)n / (double)ns) : n * 100;
+      if (next > n * 100) next = n * 100;
+      if (next <= n) next = n + 1;
+      if (next > 1000000000) next = 1000000000;
+      n = next;
+    }
+    for (int k = 0; k < W_PROGRAM_FIELDS && w_prog_caps[k]; k++) Cap_drop(w_prog_caps[k]);
+  }
+  w_main_finished();
+}
+/* The test binary: `PROGRAM N` runs test N, `PROGRAM bench N NS ITERS` runs
+   benchmark N, ITERS times, or (ITERS = 0) as many as fit in NS. */
+static int w_prog_tests(int argc, char **argv) {
+  if (argc < 2) return 2;
+  int skip = 1;
+  bool bench = strcmp(argv[1], "bench") == 0;
+  int64_t i, n = bench ? w_prog->nbenches : w_prog->ntests;
+  if (bench) {
+    if (argc < 5) return 2;
+    i = atoi(argv[2]);
+    w_prog_budget = atoll(argv[3]);
+    w_prog_fixed = atoll(argv[4]);
+    skip = 4;
+  } else if (strcmp(argv[1], "fuzz") == 0) {
+    if (argc < 8) return 2;
+    i = atoi(argv[2]);
+    w_fuzz_start(argv[3], argv[4], atoll(argv[5]), atoll(argv[6]), argv[7]);
+    skip = 7;
+  } else i = atoi(argv[1]);
+  if (i >= 0 && i < n) w_prog_fn = &w_prog->fns[bench ? w_prog->ntests + i : i];
+  /* virtual time starts before any thread does */
+  if (!bench && w_prog_fn && w_prog_fn->virt) w_virtual_start();
+  w_init(argc - skip, argv + skip);   /* `--grant fs=DIR` for one that takes Fs */
+  w_run(bench ? w_prog_bench : w_prog_test, NULL);
+  fflush(stdout);
+  w_leakcheck();
+  return 0;
+}
+W_RT int w_program(int argc, char **argv, const WProgram *p) {
+  w_prog = p;
+  if (!p->run) return w_prog_tests(argc, argv);
+  w_init(argc, argv);
+  w_run(w_prog_main, NULL);
+  fflush(stdout);
+  if (w_prog_error) {
+    fputs("error: ", stderr);
+    fwrite(w_prog_error->data, 1, (size_t)w_prog_error->len, stderr);
+    fputc('\n', stderr);
+    return 1;
+  }
+  w_leakcheck();
+  return (int)w_prog_code;
+}
+#endif
 #ifdef LIMEN_WASM
 /* ---------- the WebAssembly build ----------
    With LIMEN_WASM the runtime is built for wasm32-wasip1, which has one
@@ -7875,6 +8655,7 @@ static int64_t w_wasm_run(const int32_t *done, int64_t until) {
     f->next = NULL;
     w_wasm_queued--;
 #ifndef LIMEN_WASM_NO_TASKS
+    if (f->start) f = f->start(f);
     if (!f->map && f != w_main_fiber) w_wasm_stack(f);
 #endif
     w->current = f;
