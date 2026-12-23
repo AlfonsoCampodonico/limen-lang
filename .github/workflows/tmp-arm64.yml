@@ -1,0 +1,14 @@
+# Temporary: this branch's tests on arm64 Linux. Removed before the merge.
+name: tmp-arm64
+on:
+  pull_request:
+concurrency:
+  group: tmp-arm64-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  arm64:
+    uses: ./.github/workflows/platform.yml
+    with:
+      os: ubuntu-26.04-arm
