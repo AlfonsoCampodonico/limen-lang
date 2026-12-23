@@ -64,10 +64,13 @@ pub struct Code {
     pub start: Int,
     pub len: Int,
     pub lsda: Int,
+    // the registers of the caller's it keeps in its frame, one below the
+    // other from the frame pointer down, by their DWARF numbers
+    pub saved: List[Int],
 }
 
 pub fn code(start: Int, len: Int) -> Code {
-    Code { start, len, lsda: -1 }
+    Code { start, len, lsda: -1, saved: [] }
 }
 
 // Debug information (selfhost/dwarf.lmn). A type, by its index in

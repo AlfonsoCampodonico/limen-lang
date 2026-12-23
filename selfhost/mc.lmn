@@ -47,17 +47,17 @@ struct LoopAt {
     breaks: List[Int],
 }
 
-struct Mc {
+pub struct Mc {
     tag: Str,
     // the program's types' digests (lower.type_digests), for the same
     types: Map[Str, Str],
-    ro: lower.Ro,
-    files: List[diag.Source],
+    pub ro: lower.Ro,
+    pub files: List[diag.Source],
     // diag.starts(files)
-    starts: List[List[Int]],
-    lay: layout.Layout,
-    o: obj.Obj,
-    side: List[ir.Fn],
+    pub starts: List[List[Int]],
+    pub lay: layout.Layout,
+    pub o: obj.Obj,
+    pub side: List[ir.Fn],
     // thunk text -> its name
     thunks: Map[Str, Str],
     // a string's symbol in .rodata (places for panics) or .data (Str
@@ -82,7 +82,7 @@ struct Mc {
     glue_done: Map[Str, Bool],
     // the captures of the unit's closures, by function; the functions that
     // drop and share a closure's captures (name -> captures, glue kind)
-    captures: Map[Str, List[types.Ty]],
+    pub captures: Map[Str, List[types.Ty]],
     env_glue: Map[Str, (List[types.Ty], Int)],
     // the runtime's descriptions of element types and maps (WElem, WPair)
     elems: Map[Str, Int],
@@ -122,7 +122,7 @@ fn round(x: Int, a: Int) -> Int {
 
 // ---------- what the backend writes itself ----------
 
-fn has_simd(t: types.Ty) -> Bool {
+pub fn has_simd(t: types.Ty) -> Bool {
     match t {
         TSimd(..) => true,
         _ => false,
@@ -168,21 +168,14 @@ fn simd_vars(ss: List[ir.Stmt]) -> Bool {
     false
 }
 
-fn native_ok(f: ir.Fn) -> Bool {
+pub fn native_ok(f: ir.Fn) -> Bool {
     !has_simd(f.ret) && !f.captures.any(|v| has_simd(v.ty)) && !f.params.any(|v| has_simd(v.ty)) && !needs_c(f.body) && !simd_vars(f.body)
 }
 
 // ---------- the unit ----------
 
-// The machine code of `fns`, the functions of one unit (or a whole
-// program), with the thunks and fallbacks cgen writes beside it. `exported`
-// names the functions other units call, which get global symbols.
-// With `every` and `of`, only one function in so many, from the `every`th
-// on: a unit written on several cores.
-// `tag` goes on the thunks' names, and `types`, the digests of the program's
-// types (lower.type_digests), into them: the same thunk text makes different
-// C with other types or another compiler.
-pub fn unit(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], fns: List[ir.Fn], exported: Map[Str, Bool], tag: Str, types: Map[Str, Str], machine: Str, every: Int = 0, of: Int = 1) -> Unit {
+// The start of a unit's object, with none of `fns` written yet.
+pub fn new(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], fns: List[ir.Fn], tag: Str, types: Map[Str, Str], machine: Str) -> Mc {
     let mut m = Mc {
         tag,
         types,
@@ -215,12 +208,25 @@ pub fn unit(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], fns
         file_at: map(),
         type_at: map(),
     }
-    let mut natives: List[ir.Fn] = []
     for f in fns {
         if !f.captures.is_empty() {
             m.captures[f.fname] = f.captures.map(|v| v.ty)
         }
     }
+    m
+}
+
+// The machine code of `fns`, the functions of one unit (or a whole
+// program), with the thunks and fallbacks cgen writes beside it. `exported`
+// names the functions other units call, which get global symbols.
+// With `every` and `of`, only one function in so many, from the `every`th
+// on: a unit written on several cores.
+// `tag` goes on the thunks' names, and `types`, the digests of the program's
+// types (lower.type_digests), into them: the same thunk text makes different
+// C with other types or another compiler.
+pub fn unit(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], fns: List[ir.Fn], exported: Map[Str, Bool], tag: Str, types: Map[Str, Str], machine: Str, every: Int = 0, of: Int = 1) -> Unit {
+    let mut m = new(ro, files, starts, fns, tag, types, machine)
+    let mut natives: List[ir.Fn] = []
     for (k, f) in fns.with_index() {
         if k % of != every {
             continue
@@ -309,14 +315,14 @@ fn size_of(mut self: Mc, t: types.Ty) -> Int {
 
 // The 64 bits of a Float, through a vector's memory (Limen has no other
 // way to see them).
-fn float_bits(x: Float) -> Int {
+pub fn float_bits(x: Float) -> Int {
     let v: Simd[Float, 2] = splat(x)
     let mut b = bytes_of(0, 16)
     b.put_simd(0, v)
     b.i64_le(0)
 }
 
-fn float32_bits(x: Float) -> Int {
+pub fn float32_bits(x: Float) -> Int {
     let v: Simd[Float32, 4] = splat(x.to_float32())
     let mut b = bytes_of(0, 16)
     b.put_simd(0, v)
@@ -324,7 +330,7 @@ fn float32_bits(x: Float) -> Int {
 }
 
 // A C string in .rodata (a place for panics), once per text.
-fn cstr(mut self: Mc, s: Str) -> Int {
+pub fn cstr(mut self: Mc, s: Str) -> Int {
     match self.cstrs.get(s) {
         Some(i) => i,
         None => {
@@ -339,7 +345,7 @@ fn cstr(mut self: Mc, s: Str) -> Int {
 }
 
 // A Str literal: an immortal WStr { rc 0, len, data, cap } in .data.
-fn lit(mut self: Mc, s: Str) -> Int {
+pub fn lit(mut self: Mc, s: Str) -> Int {
     match self.lits.get(s) {
         Some(i) => i,
         None => {
@@ -365,7 +371,7 @@ fn address(mut self: Mc, r: Int, sym: Int) {
 }
 
 // `"file:line:col"`, as cgen.where writes it.
-fn where(mut self: Mc, sp: ast.Span) -> Int {
+pub fn where(mut self: Mc, sp: ast.Span) -> Int {
     let (l, c) = diag.line_col_in(self.files, self.starts, sp.file, sp.lo)
     self.cstr("{diag.path_of(self.files, sp.file)}:{l}:{c}")
 }
@@ -414,7 +420,7 @@ fn atom_to(mut self: Mc, a: ir.Atom, t: types.Ty, base: Int, off: Int) {
     }
 }
 
-fn layout_scalar(t: types.Ty) -> Bool {
+pub fn layout_scalar(t: types.Ty) -> Bool {
     match t {
         TInt | TFloat | TFloat32 | TBool | TUnit | TFixed(_, _) | TSimd(_, _) => true,
         _ => false,
@@ -424,7 +430,7 @@ fn layout_scalar(t: types.Ty) -> Bool {
 // ---------- calls ----------
 
 // An argument of a call.
-enum Arg {
+pub enum Arg {
     // a value of a type
     Val(ir.Atom, types.Ty),
     // a variable's address
@@ -767,7 +773,7 @@ fn emit_call(mut self: Mc, name: Str) {
 }
 
 // The size and signedness of an integer-like scalar.
-fn int_kind(t: types.Ty) -> (Int, Bool) {
+pub fn int_kind(t: types.Ty) -> (Int, Bool) {
     match t {
         TBool | TUnit => (1, false),
         TFixed(sg, b) => (b / 8, sg),
@@ -833,19 +839,19 @@ fn store_part(mut self: Mc, base: Int, off: Int, r: Int, n: Int) {
 
 // ---------- thunks ----------
 
-fn param(id: Int, t: types.Ty, by_ref: Bool) -> ir.Var {
+pub fn param(id: Int, t: types.Ty, by_ref: Bool) -> ir.Var {
     ir.Var { id, name: "p", ty: t, by_ref }
 }
 
-fn result_var(id: Int, t: types.Ty) -> ir.Var {
+pub fn result_var(id: Int, t: types.Ty) -> ir.Var {
     ir.Var { id, name: "r", ty: t, by_ref: false }
 }
 
 // The name of a thunk: from its text, which has no variable names or
 // places in it, and the definitions of the types it names. Programs whose
 // types agree so share its C.
-fn thunk_named(mut self: Mc, f: ir.Fn) -> Str {
-    let key = "{f.params}\0{f.borrowed}\0{f.ret}\0{f.body}"
+pub fn thunk_named(mut self: Mc, f: ir.Fn) -> Str {
+    let key = "{f.params}\0{f.borrowed}\0{f.ret}\0{f.body}" + if f.views.is_empty() { "" } else { "\0{f.views}" }
     match self.thunks.get(key) {
         Some(n) => n,
         None => {
@@ -860,13 +866,13 @@ fn thunk_named(mut self: Mc, f: ir.Fn) -> Str {
 
 // What a thunk is being built from: its parameters so far and the
 // arguments to pass them.
-struct Th {
-    params: List[ir.Var],
-    borrowed: List[Int],
-    args: List[Arg],
+pub struct Th {
+    pub params: List[ir.Var],
+    pub borrowed: List[Int],
+    pub args: List[Arg],
 }
 
-fn new_th() -> Th {
+pub fn new_th() -> Th {
     Th { params: [], borrowed: [], args: [] }
 }
 
@@ -882,7 +888,7 @@ fn th_val(mut th: Th, v: ir.Var, owned: Bool) -> ir.Var {
 }
 
 // A `mut` parameter standing for variable `v`'s place.
-fn th_place(mut th: Th, v: ir.Var) -> ir.Var {
+pub fn th_place(mut th: Th, v: ir.Var) -> ir.Var {
     let p = param(th.params.len() + 1, v.ty, true)
     th.params.push(p)
     th.borrowed.push(p.id)
@@ -918,7 +924,7 @@ fn th_atoms(mut th: Th, xs: List[ir.Atom], owned: Bool) -> List[ir.Atom] {
     out
 }
 
-fn th_steps(mut th: Th, ss: List[ir.Step]) -> List[ir.Step] {
+pub fn th_steps(mut th: Th, ss: List[ir.Step]) -> List[ir.Step] {
     let mut out: List[ir.Step] = []
     for s in ss {
         out.push(match s {
@@ -954,7 +960,7 @@ fn th_args(mut th: Th, xs: List[ir.Arg], owned: Bool) -> List[ir.Arg] {
 // The right-hand side `r` with its variables and places replaced by
 // parameters, consumed ones owned and the rest borrowed (ir.consumed,
 // ir.borrowed).
-fn th_rhs(mut th: Th, r: ir.Rhs) -> ir.Rhs {
+pub fn th_rhs(mut th: Th, r: ir.Rhs) -> ir.Rhs {
     match r {
         Use(a) => Use(th_atom(mut th, a, true)),
         Bin(op, t, a, b, sp) => {
@@ -1038,7 +1044,7 @@ fn th_rhs(mut th: Th, r: ir.Rhs) -> ir.Rhs {
     }
 }
 
-fn th_mutation(mut th: Th, m: ir.Mutation) -> ir.Mutation {
+pub fn th_mutation(mut th: Th, m: ir.Mutation) -> ir.Mutation {
     match m {
         MSet(a) => MSet(th_atom(mut th, a, true)),
         MPush(a) => MPush(th_atom(mut th, a, true)),
@@ -1577,7 +1583,7 @@ fn function(mut self: Mc, f: ir.Fn, global: Bool) {
         asm.patch_frame(mut self.o, at, round(self.peak, 16))
     }
     let _ = obj.define(mut self.o, f.fname, obj.text(), start, self.o.text.len() - start, global, true)
-    self.o.codes.push(obj.Code { start, len: self.o.text.len() - start, lsda })
+    self.o.codes.push(obj.Code { start, len: self.o.text.len() - start, lsda, saved: [] })
     self.describe(f, start, after)
 }
 
@@ -1769,7 +1775,7 @@ fn variants(mut self: Mc, t: types.Ty, vs: List[(Str, List[types.Ty])], tags: In
 // (owns_memory): a value that is not a scalar and not a group (whose
 // tasks may still run; the boundary waits for them), and not a `mut`
 // parameter, which the caller's place owns.
-fn owns(v: ir.Var) -> Bool {
+pub fn owns(v: ir.Var) -> Bool {
     if v.by_ref {
         return false
     }
@@ -1895,7 +1901,7 @@ fn uleb(mut b: Bytes, x: Int) {
 // The runtime function that frees a counted object of type `t` when its
 // count runs out, or "" when `t` is not a pointer to one freed so. Every
 // counted object starts with its count.
-fn rc_free(mut self: Mc, t: types.Ty) -> Str {
+pub fn rc_free(mut self: Mc, t: types.Ty) -> Str {
     match t {
         TStr | TBytes | TAtomic => "w_free",
         TList(_) | TMap(..) => "w_release",
@@ -1909,7 +1915,7 @@ fn rc_free(mut self: Mc, t: types.Ty) -> Str {
 
 // The runtime function that drops a value of type `t`, a pointer to a
 // counted object it frees in its own way, or "".
-fn rc_drop(t: types.Ty) -> Str {
+pub fn rc_drop(t: types.Ty) -> Str {
     match t {
         TFn(..) => "Clo_drop",
         TCap(_) => "Cap_drop",
@@ -1932,7 +1938,7 @@ fn glue_call(mut self: Mc, t: types.Ty, kind: Int) {
 // that drops what its object holds (w_set_kids), 3 a list's push, 4 a
 // list's copy, 5 its share, 6 the function that shares what its object
 // holds.
-fn glue_name(mut self: Mc, t: types.Ty, kind: Int) -> Str {
+pub fn glue_name(mut self: Mc, t: types.Ty, kind: Int) -> Str {
     let name = "mcg_" + ["u", "d", "k", "p", "c", "s", "h"][kind] + hash.md5_hex(lower.show(t).to_bytes()).slice(0, 16)
     if !self.glue.contains(name) {
         self.glue[name] = (t, kind)
@@ -1941,7 +1947,7 @@ fn glue_name(mut self: Mc, t: types.Ty, kind: Int) -> Str {
 }
 
 // The same for the captures of closure function `f`.
-fn env_glue_name(mut self: Mc, f: Str, tys: List[types.Ty], kind: Int) -> Str {
+pub fn env_glue_name(mut self: Mc, f: Str, tys: List[types.Ty], kind: Int) -> Str {
     let name = "mce_" + ["u", "d"][kind.min(1)] + (if kind == 5 { "s" } else { "" }) + f
     self.env_glue[name] = (tys, kind)
     name
@@ -1993,7 +1999,7 @@ fn rc_dec(mut self: Mc, free: Str) {
 
 // Every glue helper asked for, each a local function taking the value's
 // address in rdi; writing one may ask for more.
-fn write_glue(mut self: Mc) {
+pub fn write_glue(mut self: Mc) {
     for n in self.env_glue.keys().sort() {
         let (tys, kind) = self.env_glue[n]
         let start = self.begin_fn(16)
@@ -2216,7 +2222,7 @@ fn elem_words(mut self: Mc, t: types.Ty) {
     }
 }
 
-fn elem(mut self: Mc, t: types.Ty) -> Int {
+pub fn elem(mut self: Mc, t: types.Ty) -> Int {
     let k = lower.show(t)
     match self.elems.get(k) {
         Some(i) => i,
@@ -2232,7 +2238,7 @@ fn elem(mut self: Mc, t: types.Ty) -> Int {
 }
 
 // Whether the runtime's described maps know keys of this type.
-fn key_kind(t: types.Ty) -> Option[Int] {
+pub fn key_kind(t: types.Ty) -> Option[Int] {
     match t {
         TInt => Some(0),
         TStr => Some(1),
@@ -2241,7 +2247,7 @@ fn key_kind(t: types.Ty) -> Option[Int] {
 }
 
 // The WPair of maps from `kt` to `vt`.
-fn pair(mut self: Mc, kt: types.Ty, vt: types.Ty) -> Int {
+pub fn pair(mut self: Mc, kt: types.Ty, vt: types.Ty) -> Int {
     let t = TMap(kt, vt)
     let k = lower.show(t)
     match self.elems.get(k) {
@@ -2317,7 +2323,7 @@ fn end_fn(mut self: Mc, name: Str, start: Int) {
     self.o.codes.push(obj.code(start, self.o.text.len() - start))
 }
 
-fn elem_of(t: types.Ty) -> types.Ty {
+pub fn elem_of(t: types.Ty) -> types.Ty {
     match t {
         TList(e) => e,
         _ => panic("mc: a list type was expected"),
@@ -2454,7 +2460,7 @@ fn copy_fn(mut self: Mc, name: Str, t: types.Ty) {
 
 // An atom that is only read: the variable's own bytes, with no reference
 // made.
-fn raw(a: ir.Atom) -> ir.Atom {
+pub fn raw(a: ir.Atom) -> ir.Atom {
     match a {
         VDup(v) => V(v),
         _ => a,
@@ -2556,7 +2562,7 @@ fn mutate(mut self: Mc, v: ir.Var, steps: List[ir.Step], m: ir.Mutation) -> Bool
 
 // The runtime's show function for a scalar or a Str in a format string,
 // or "".
-fn show_fn(t: types.Ty) -> Str {
+pub fn show_fn(t: types.Ty) -> Str {
     match t {
         TInt => "Int_show",
         TFixed(true, _) => "Int_show",
@@ -2636,7 +2642,7 @@ fn addr_of(mut self: Mc, v: ir.Var) {
     asm.lea(mut self.o, r11(), b, o)
 }
 
-fn atom_var(a: ir.Atom) -> Option[ir.Var] {
+pub fn atom_var(a: ir.Atom) -> Option[ir.Var] {
     match a {
         V(v) | VB(v) | VDup(v) => Some(v),
         _ => None,
@@ -2653,7 +2659,7 @@ fn dup_at(mut self: Mc, t: types.Ty, base: Int, off: Int) {
 
 // The type of the place a path of steps leads to from a value of type
 // `t`, or None when the backend can't follow it.
-fn steps_to(self: Mc, t: types.Ty, steps: List[ir.Step]) -> Option[types.Ty] {
+pub fn steps_to(self: Mc, t: types.Ty, steps: List[ir.Step]) -> Option[types.Ty] {
     let mut u = t
     for s in steps {
         u = match (s, u) {
@@ -2804,7 +2810,7 @@ fn follow(mut self: Mc, v: ir.Var, path: List[Hop]) {
 }
 
 // Whether the backend tests pattern `p` on a value of type `t` itself.
-fn pat_ok(mut self: Mc, t: types.Ty, p: ast.Pat) -> Bool {
+pub fn pat_ok(mut self: Mc, t: types.Ty, p: ast.Pat) -> Bool {
     match p.desc {
         PWild | PBind(_) | PRest(_) => true,
         PInt(_) => match t {
@@ -3382,7 +3388,7 @@ fn bin(mut self: Mc, op: ast.BinOp, t: types.Ty, a: ir.Atom, b: ir.Atom, sp: ast
 
 // The runtime function that is a built-in operation, given its arguments
 // as they are, or "".
-fn plain_prim(name: Str) -> Str {
+pub fn plain_prim(name: Str) -> Str {
     match name {
         "list_join" => "L_Str_join",
         "str_lines" => "Str_lines",

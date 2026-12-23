@@ -1,0 +1,842 @@
+// The machine code of a function in low-level form (selfhost/lir.lmn), its
+// virtual registers placed by selfhost/regs.lmn.
+//
+// The frame, from the frame pointer down: the registers of the caller's the
+// function uses, the slots (the function's own, and those of the virtual
+// registers without a machine one), and the area of the arguments that go on
+// the stack. A virtual register that is in the frame is read into a scratch
+// register (rax, rcx or r11) by each instruction that wants it, and written
+// back.
+//
+// After the function's own code come the calls it makes out of the way
+// (`OCold`, and the end of an object `ORelease` drops), which keep the
+// registers in use around the call, and then its landing pads: one for each
+// set of values a call that panics leaves to drop. A pad drops the last of
+// its values and goes on with the pad of the rest, so sets that begin alike
+// share them.
+use asm
+use lir
+use obj
+use regs
+use x64
+
+struct Stub {
+    // the jump there, and where to go on
+    from: Int,
+    back: Int,
+    ins: Int,
+    // the virtual registers to keep
+    saves: List[Int],
+}
+
+// A call that can panic: its code, and what is dropped then.
+struct Site {
+    at: Int,
+    end: Int,
+    kept: List[lir.Kept],
+}
+
+struct Emit {
+    f: lir.Fun,
+    p: regs.Places,
+    // where each slot is, from the frame pointer
+    off: List[Int],
+    // the jumps to each label, and the labels' places
+    jumps: List[(Int, Int)],
+    labels: List[Int],
+    stubs: List[Stub],
+    sites: List[Site],
+    // the caller's registers and where they are kept
+    held: List[(Int, Int, Bool)],
+    free: List[Int],
+}
+
+fn rax() -> Int { 0 }
+
+fn rcx() -> Int { 1 }
+
+fn rsp() -> Int { 4 }
+
+fn rbp() -> Int { 5 }
+
+fn rdi() -> Int { 7 }
+
+fn r11() -> Int { 11 }
+
+pub fn machine(o: obj.Obj) -> regs.Machine {
+    regs.Machine { kept: asm.kept_regs(o), free: asm.free_regs(o), kept_floats: asm.kept_floats(o), free_floats: asm.free_floats(o), arm: o.arm }
+}
+
+// ---------- virtual registers ----------
+
+fn home(self: Emit, v: Int) -> Int {
+    self.off[self.p.home[v]]
+}
+
+// The machine register with v's value: its own, or `s` after a load.
+fn taken(self: Emit, mut o: obj.Obj, v: Int, s: Int) -> Int {
+    let r = self.p.at[v]
+    if r >= 0 {
+        return r
+    }
+    if self.f.floats[v] {
+        asm.load_f64(mut o, s, rbp(), self.home(v))
+    } else {
+        asm.load(mut o, s, rbp(), self.home(v))
+    }
+    s
+}
+
+// The register to make v's value in; `made` then puts it in its place.
+fn dest(self: Emit, v: Int, s: Int) -> Int {
+    let r = self.p.at[v]
+    if r >= 0 { r } else { s }
+}
+
+fn made(self: Emit, mut o: obj.Obj, v: Int, r: Int) {
+    if self.p.at[v] < 0 && self.p.home[v] >= 0 {
+        if self.f.floats[v] {
+            asm.store_f64(mut o, rbp(), self.home(v), r)
+        } else {
+            asm.store(mut o, rbp(), self.home(v), r)
+        }
+    }
+}
+
+// An address's base, index (or -1) and displacement in machine registers.
+fn address(self: Emit, mut o: obj.Obj, i: lir.Ins, s: Int, t: Int) -> (Int, Int, Int) {
+    let (base, disp) = if i.a >= 0 {
+        (self.taken(mut o, i.a, s), i.x)
+    } else if i.a == -1 {
+        (rsp(), i.x)
+    } else {
+        (rbp(), self.off[-2 - i.a] + i.x)
+    }
+    (base, if i.b >= 0 { self.taken(mut o, i.b, t) } else { -1 }, disp)
+}
+
+// ---------- moves at once ----------
+
+// Move each register to its other, as if all at once: a cycle goes through
+// a scratch register, rax or a float register nothing is kept in.
+fn shuffle(mut o: obj.Obj, moves: List[(Int, Int)], float: Bool) {
+    let spare = if !float { rax() } else if o.arm { 31 } else { 15 }
+    let mut left = moves.filter(|m| m.0 != m.1)
+    while !left.is_empty() {
+        // one whose target no other reads
+        let mut next = -1
+        for (k, m) in left.with_index() {
+            if !left.any(|n| n.1 == m.0) {
+                next = k
+                break
+            }
+        }
+        if next < 0 {
+            let d = left[0].0
+            if float { asm.fmov(mut o, spare, d, 8) } else { asm.mov(mut o, spare, d) }
+            left = left.map(|n| if n.1 == d { (n.0, spare) } else { n })
+            next = 0
+        }
+        let (d, s) = left[next]
+        if float { asm.fmov(mut o, d, s, 8) } else { asm.mov(mut o, d, s) }
+        left = left.take(next) + left.skip(next + 1)
+    }
+}
+
+fn passed(self: Emit, mut o: obj.Obj, args: List[lir.Pass]) {
+    let mut ints: List[(Int, Int)] = []
+    let mut floats: List[(Int, Int)] = []
+    for a in args {
+        match a.src {
+            SReg(v) if self.p.at[v] >= 0 => if a.float { floats.push((a.reg, self.p.at[v])) } else { ints.push((a.reg, self.p.at[v])) },
+            _ => {},
+        }
+    }
+    shuffle(mut o, ints, false)
+    shuffle(mut o, floats, true)
+    for a in args {
+        match a.src {
+            SReg(v) => if self.p.at[v] < 0 {
+                let _ = self.taken(mut o, v, a.reg)
+            },
+            SImm(x) => asm.mov_imm(mut o, a.reg, x),
+            SAt(s, x) => asm.lea(mut o, a.reg, rbp(), self.off[s] + x),
+            SSym(i) => asm.lea_sym(mut o, a.reg, i),
+        }
+    }
+}
+
+// The other way: a call's results, or the function's parameters.
+fn received(self: Emit, mut o: obj.Obj, rets: List[lir.Pass]) {
+    let mut ints: List[(Int, Int)] = []
+    let mut floats: List[(Int, Int)] = []
+    for a in rets {
+        match a.src {
+            SReg(v) => if self.p.at[v] < 0 {
+                self.made(mut o, v, a.reg)
+            } else if a.float {
+                floats.push((self.p.at[v], a.reg))
+            } else {
+                ints.push((self.p.at[v], a.reg))
+            },
+            _ => {},
+        }
+    }
+    shuffle(mut o, ints, false)
+    shuffle(mut o, floats, true)
+}
+
+fn call(mut self: Emit, mut o: obj.Obj, c: lir.CallInfo) {
+    if c.target >= 0 {
+        let r = self.taken(mut o, c.target, r11())
+        asm.mov(mut o, r11(), r)
+    }
+    self.passed(mut o, c.args)
+    let at = o.text.len()
+    if c.target >= 0 {
+        asm.call_reg(mut o, r11())
+    } else {
+        asm.call(mut o, c.sym)
+    }
+    if !c.kept.is_empty() {
+        self.sites.push(Site { at, end: o.text.len(), kept: c.kept })
+    }
+}
+
+// ---------- instructions ----------
+
+// Compare as instruction i says (lir.OJumpIf).
+fn compare(self: Emit, mut o: obj.Obj, i: lir.Ins) {
+    match i.z {
+        0 => {
+            let a = self.taken(mut o, i.a, rax())
+            let v = self.taken(mut o, i.b, rcx())
+            asm.cmp(mut o, a, v)
+        },
+        1 => {
+            let a = self.taken(mut o, i.a, rax())
+            asm.cmp_const(mut o, a, i.x)
+        },
+        2 => {
+            let a = self.taken(mut o, i.a, rax())
+            let v = self.taken(mut o, i.b, rcx())
+            asm.cmp_mem(mut o, a, v, i.x)
+        },
+        _ => {
+            let (base, _, disp) = self.address(mut o, { i with b: -1 }, rax(), rcx())
+            asm.cmp_mem_imm(mut o, base, disp, i.y, true, i.c)
+        },
+    }
+}
+
+fn jump_to(mut self: Emit, at: Int, label: Int) {
+    self.jumps.push((at, label))
+}
+
+fn copy_mem(self: Emit, mut o: obj.Obj, i: lir.Ins) {
+    let at = |mut o: obj.Obj, v: Int, x: Int, s: Int| if v >= 0 {
+        (self.taken(mut o, v, s), x)
+    } else if v == -1 {
+        (rsp(), x)
+    } else {
+        (rbp(), self.off[-2 - v] + x)
+    }
+    let (db, doff) = at(mut o, i.a, i.x, r11())
+    let (sb, soff) = at(mut o, i.b, i.y, rcx())
+    let mut k = 0
+    if i.k >= 128 {
+        k = i.k / 8 * 8
+        asm.copy_words(mut o, db, doff, sb, soff, k / 8)
+        if k < i.k {
+            // the bases may be in registers that copying used
+            let (sb, soff) = at(mut o, i.b, i.y, rcx())
+            self.copy_part(mut o, db, doff, sb, soff, k, i.k)
+        }
+        return
+    }
+    self.copy_part(mut o, db, doff, sb, soff, 0, i.k)
+}
+
+fn copy_part(self: Emit, mut o: obj.Obj, db: Int, doff: Int, sb: Int, soff: Int, from: Int, size: Int) {
+    let mut at = from
+    while at < size {
+        let left = size - at
+        let n = if left >= 8 { 8 } else if left >= 4 { 4 } else if left >= 2 { 2 } else { 1 }
+        asm.load_n(mut o, rax(), sb, soff + at, n, false)
+        asm.store_n(mut o, db, doff + at, rax(), n)
+        at = at + n
+    }
+}
+
+fn leave(self: Emit, mut o: obj.Obj) {
+    for (r, at, float) in self.held {
+        if float {
+            asm.load_f64(mut o, r, rbp(), at)
+        } else {
+            asm.load(mut o, r, rbp(), at)
+        }
+    }
+    asm.epilogue(mut o)
+}
+
+fn one(mut self: Emit, mut o: obj.Obj, n: Int, i: lir.Ins, mut cold: Int) {
+    match i.op {
+        ONop | OUndef => {},
+        OLabel | OLoopTop => {
+            self.labels[i.e] = o.text.len()
+        },
+        OLoopEnd => {},
+        OJump => {
+            // not to what comes next
+            let mut k = n + 1
+            while k < self.f.ins.len() {
+                match self.f.ins[k].op {
+                    OLabel => if self.f.ins[k].e == i.e {
+                        return
+                    },
+                    ONop | OLoopEnd => {},
+                    _ => {
+                        break
+                    },
+                }
+                k = k + 1
+            }
+            let at = asm.jmp(mut o)
+            self.jump_to(at, i.e)
+        },
+        OJumpIf => {
+            self.compare(mut o, i)
+            let at = asm.jcc(mut o, i.k)
+            self.jump_to(at, i.e)
+        },
+        OSetIf => {
+            self.compare(mut o, i)
+            let d = self.dest(i.d, rax())
+            asm.setcc(mut o, i.k, d)
+            self.made(mut o, i.d, d)
+        },
+        OJumpUnlessF => {
+            let a = self.taken(mut o, i.a, 0)
+            let b = self.taken(mut o, i.b, 1)
+            for at in asm.fjump_unless(mut o, i.z, a, b, i.k) {
+                self.jump_to(at, i.e)
+            }
+        },
+        OMov => {
+            let d = self.p.at[i.d]
+            if d >= 0 {
+                let v = self.taken(mut o, i.a, d)
+                asm.mov(mut o, d, v)
+            } else if self.p.at[i.a] >= 0 || self.p.home[i.a] != self.p.home[i.d] {
+                let v = self.taken(mut o, i.a, rax())
+                self.made(mut o, i.d, v)
+            }
+        },
+        OConst => {
+            let d = self.dest(i.d, rax())
+            asm.mov_imm(mut o, d, i.x)
+            self.made(mut o, i.d, d)
+        },
+        OAlu => {
+            let a = self.taken(mut o, i.a, rax())
+            let d = self.dest(i.d, rax())
+            if i.b >= 0 {
+                let v = self.taken(mut o, i.b, rcx())
+                asm.op3(mut o, i.k, d, a, v)
+            } else {
+                asm.op_imm(mut o, i.k, d, a, i.x)
+            }
+            self.made(mut o, i.d, d)
+        },
+        OMul => {
+            let a = self.taken(mut o, i.a, rax())
+            let d = self.dest(i.d, rax())
+            if i.b >= 0 {
+                let v = self.taken(mut o, i.b, rcx())
+                asm.mul3(mut o, d, a, v)
+            } else {
+                asm.mul_imm(mut o, d, a, i.x)
+            }
+            self.made(mut o, i.d, d)
+        },
+        OShift => {
+            if i.b < 0 {
+                let a = self.taken(mut o, i.a, rax())
+                let d = self.dest(i.d, rax())
+                asm.shift_imm(mut o, i.k, d, a, i.x)
+                self.made(mut o, i.d, d)
+                return
+            }
+            let v = self.taken(mut o, i.b, rcx())
+            asm.mov(mut o, rcx(), v)
+            let v = self.taken(mut o, i.a, rax())
+            asm.mov(mut o, rax(), v)
+            match i.k {
+                4 => asm.shl_cl(mut o, rax()),
+                5 => asm.shr_cl(mut o, rax()),
+                _ => asm.sar_cl(mut o, rax()),
+            }
+            let d = self.dest(i.d, rax())
+            asm.mov(mut o, d, rax())
+            self.made(mut o, i.d, d)
+        },
+        OMulHigh => {
+            let b = self.taken(mut o, i.b, rcx())
+            let v = self.taken(mut o, i.a, rax())
+            asm.mov(mut o, rax(), v)
+            asm.mul_high(mut o, b)
+            let d = self.dest(i.d, x64.rdx())
+            asm.mov(mut o, d, x64.rdx())
+            self.made(mut o, i.d, d)
+        },
+        ODiv | OMod => {
+            let v = self.taken(mut o, i.b, rcx())
+            asm.mov(mut o, rcx(), v)
+            let v = self.taken(mut o, i.a, rax())
+            asm.mov(mut o, rax(), v)
+            asm.divmod(mut o)
+            let r = match i.op {
+                ODiv => rax(),
+                _ => x64.rdx(),
+            }
+            let d = self.dest(i.d, r)
+            asm.mov(mut o, d, r)
+            self.made(mut o, i.d, d)
+        },
+        ONeg => {
+            let a = self.taken(mut o, i.a, rax())
+            let d = self.dest(i.d, rax())
+            asm.mov(mut o, d, a)
+            asm.neg(mut o, d)
+            self.made(mut o, i.d, d)
+        },
+        OExt => {
+            let a = self.taken(mut o, i.a, rax())
+            let d = self.dest(i.d, rax())
+            asm.extend(mut o, d, a, i.k, i.z == 1)
+            self.made(mut o, i.d, d)
+        },
+        OLoad => {
+            let (b, x, disp) = self.address(mut o, i, rax(), rcx())
+            let d = self.dest(i.d, rax())
+            asm.load_at(mut o, d, b, x, i.y, disp, i.k, i.z == 1)
+            self.made(mut o, i.d, d)
+        },
+        OStore => {
+            let (b, x, disp) = self.address(mut o, i, rax(), rcx())
+            if i.c < 0 && x < 0 {
+                asm.store_const(mut o, b, disp, i.z, i.k)
+            } else if i.c < 0 {
+                asm.mov_imm(mut o, r11(), i.z)
+                asm.store_at(mut o, b, x, i.y, disp, r11(), i.k)
+            } else {
+                let v = self.taken(mut o, i.c, r11())
+                asm.store_at(mut o, b, x, i.y, disp, v, i.k)
+            }
+        },
+        OLea => {
+            let (b, x, disp) = self.address(mut o, i, rax(), rcx())
+            let d = self.dest(i.d, rax())
+            if x < 0 {
+                asm.lea(mut o, d, b, disp)
+            } else {
+                asm.lea_index(mut o, d, b, x, i.y)
+                if disp != 0 {
+                    asm.add_imm(mut o, d, disp)
+                }
+            }
+            self.made(mut o, i.d, d)
+        },
+        OSymAt => {
+            let d = self.dest(i.d, rax())
+            asm.lea_sym(mut o, d, i.e)
+            self.made(mut o, i.d, d)
+        },
+        OGotAt => {
+            let d = self.dest(i.d, rax())
+            asm.load_got(mut o, d, i.e)
+            self.made(mut o, i.d, d)
+        },
+        OFMov => {
+            let d = self.p.at[i.d]
+            if d >= 0 {
+                let v = self.taken(mut o, i.a, d)
+                asm.fmov(mut o, d, v, 8)
+            } else if self.p.at[i.a] >= 0 || self.p.home[i.a] != self.p.home[i.d] {
+                let v = self.taken(mut o, i.a, 0)
+                self.made(mut o, i.d, v)
+            }
+        },
+        OFConst => {
+            let d = self.dest(i.d, 0)
+            if i.x == 0 {
+                asm.fzero(mut o, d)
+            } else {
+                asm.mov_imm(mut o, rax(), i.x)
+                asm.f_of_bits(mut o, d, rax(), 8)
+            }
+            self.made(mut o, i.d, d)
+        },
+        OFLoad => {
+            let (b, x, disp) = self.address(mut o, i, rax(), rcx())
+            let d = self.dest(i.d, 0)
+            asm.load_f_at(mut o, d, b, x, i.y, disp, i.k)
+            self.made(mut o, i.d, d)
+        },
+        OFStore => {
+            let (b, x, disp) = self.address(mut o, i, rax(), rcx())
+            let v = self.taken(mut o, i.c, 0)
+            asm.store_f_at(mut o, b, x, i.y, disp, v, i.k)
+        },
+        OFAlu => {
+            let a = self.taken(mut o, i.a, 0)
+            let b = self.taken(mut o, i.b, 1)
+            let d = self.dest(i.d, 0)
+            asm.fop3(mut o, i.z, d, a, b, i.k)
+            self.made(mut o, i.d, d)
+        },
+        OFSqrt | OFAbs | OFNeg | OFToF => {
+            let a = self.taken(mut o, i.a, 0)
+            let d = self.dest(i.d, 0)
+            match i.op {
+                OFSqrt => asm.fsqrt(mut o, d, a, i.k),
+                OFAbs => asm.fabs(mut o, d, a, i.k),
+                OFNeg => asm.fneg(mut o, d, a, i.k),
+                _ => asm.f_to_f(mut o, d, a, i.k),
+            }
+            self.made(mut o, i.d, d)
+        },
+        OFOfInt => {
+            let a = self.taken(mut o, i.a, rax())
+            let d = self.dest(i.d, 0)
+            asm.int_to_f(mut o, d, a, i.k)
+            self.made(mut o, i.d, d)
+        },
+        OFOfBits => {
+            let a = self.taken(mut o, i.a, rax())
+            let d = self.dest(i.d, 0)
+            asm.f_of_bits(mut o, d, a, 8)
+            self.made(mut o, i.d, d)
+        },
+        OBitsOfF => {
+            let a = self.taken(mut o, i.a, 0)
+            let d = self.dest(i.d, rax())
+            asm.bits_of_f(mut o, d, a)
+            self.made(mut o, i.d, d)
+        },
+        ORetain => {
+            let a = self.taken(mut o, i.a, rax())
+            let from = asm.count_up(mut o, a)
+            self.stubs.push(Stub { from, back: o.text.len(), ins: n, saves: [] })
+        },
+        ORelease => {
+            let a = self.taken(mut o, i.a, rcx())
+            let from = asm.count_down(mut o, a)
+            self.stubs.push(Stub { from, back: o.text.len(), ins: n, saves: self.p.saves[cold] })
+            cold = cold + 1
+        },
+        OCold => {
+            self.compare(mut o, i)
+            let from = asm.jcc(mut o, i.k)
+            self.stubs.push(Stub { from, back: o.text.len(), ins: n, saves: self.p.saves[cold] })
+            cold = cold + 1
+        },
+        OCall => {
+            let c = self.f.calls[i.e]
+            self.call(mut o, c)
+            if c.ends {
+                // (the return address stays inside the function)
+                asm.trap(mut o)
+            } else {
+                self.received(mut o, c.rets)
+            }
+        },
+        OEntry => self.received(mut o, self.f.calls[i.e].rets),
+        ORet => {
+            self.passed(mut o, self.f.calls[i.e].args)
+            self.leave(mut o)
+        },
+        OCopyMem => self.copy_mem(mut o, i),
+    }
+}
+
+// ---------- out of the way ----------
+
+fn keep(self: Emit, mut o: obj.Obj, vs: List[Int], back: Bool) {
+    for v in vs {
+        let r = self.p.at[v]
+        match (self.f.floats[v], back) {
+            (true, false) => asm.store_f64(mut o, rbp(), self.home(v), r),
+            (true, true) => asm.load_f64(mut o, r, rbp(), self.home(v)),
+            (false, false) => asm.store(mut o, rbp(), self.home(v), r),
+            (false, true) => asm.load(mut o, r, rbp(), self.home(v)),
+        }
+    }
+}
+
+fn stub(mut self: Emit, mut o: obj.Obj, s: Stub) {
+    asm.bind(mut o, s.from, o.text.len())
+    let i = self.f.ins[s.ins]
+    match i.op {
+        // the count is 0, of an object that is never freed, or below: shared
+        // between tasks, and changed at once for all
+        ORetain => {
+            let never = asm.jcc(mut o, x64.cc_e())
+            let a = self.taken(mut o, i.a, rcx())
+            asm.mov_imm(mut o, rax(), -1)
+            asm.fetch_add(mut o, a, rax())
+            asm.bind(mut o, never, s.back)
+        },
+        // rax: the count, less 1
+        ORelease => {
+            let last = asm.jcc(mut o, x64.cc_e())
+            asm.cmp_const(mut o, rax(), -1)
+            let never = asm.jcc(mut o, x64.cc_e())
+            asm.bind(mut o, never, s.back)
+            let a = self.taken(mut o, i.a, rcx())
+            asm.mov_imm(mut o, rax(), 1)
+            asm.fetch_add(mut o, a, rax())
+            asm.cmp_const(mut o, rax(), -1)
+            let others = asm.jcc(mut o, x64.cc_ne())
+            asm.bind(mut o, others, s.back)
+            asm.bind(mut o, last, o.text.len())
+            self.keep(mut o, s.saves, false)
+            let a = self.taken(mut o, i.a, rcx())
+            asm.mov(mut o, if o.arm { asm.arg(0) } else { rdi() }, a)
+            asm.call(mut o, i.e)
+            self.keep(mut o, s.saves, true)
+        },
+        _ => {
+            let c = self.f.calls[i.e]
+            // one that never returns keeps only what is dropped
+            let saves = if c.ends { s.saves.filter(|v| c.kept.any(|k| k.words.contains(v))) } else { s.saves }
+            self.keep(mut o, saves, false)
+            self.call(mut o, c)
+            if c.ends {
+                asm.trap(mut o)
+                return
+            }
+            if i.d >= 0 {
+                let r = if o.arm { asm.arg(0) } else { rax() }
+                let d = self.dest(i.d, r)
+                asm.mov(mut o, d, r)
+                self.made(mut o, i.d, d)
+            }
+            self.keep(mut o, saves, true)
+        },
+    }
+    let at = asm.jmp(mut o)
+    asm.bind(mut o, at, s.back)
+}
+
+// The landing pads, and for each site where it lands.
+fn pads(mut self: Emit, mut o: obj.Obj, exc: Int, tmp: Int) -> List[Int] {
+    // a set of values, by the set without its last one's number and that
+    // one's key; 0 is the empty set
+    let mut sets: Map[(Int, Int), Int] = map()
+    let mut above = [0]
+    let mut last: List[lir.Kept] = []
+    let mut lands: List[Int] = []
+    for s in self.sites {
+        let mut at = 0
+        for k in s.kept {
+            at = match sets.get((at, k.key)) {
+                Some(n) => n,
+                None => {
+                    let n = above.len()
+                    above.push(at)
+                    last.push(k)
+                    sets[(at, k.key)] = n
+                    n
+                },
+            }
+        }
+        lands.push(at)
+    }
+    // where each set's landing pad begins, and its drops
+    let mut entry = above.map(|_| -1)
+    let mut code = above.map(|_| -1)
+    for n in lands {
+        if entry[n] >= 0 {
+            continue
+        }
+        entry[n] = o.text.len()
+        asm.take_exception(mut o)
+        asm.store(mut o, rbp(), exc, rax())
+        let mut at = n
+        while true {
+            if code[at] >= 0 {
+                let j = asm.jmp(mut o)
+                asm.bind(mut o, j, code[at])
+                break
+            }
+            code[at] = o.text.len()
+            if at == 0 {
+                asm.load(mut o, rdi(), rbp(), exc)
+                let go_on = obj.sym(mut o, "_Unwind_Resume")
+                asm.call_c(mut o, go_on)
+                asm.trap(mut o)
+                break
+            }
+            self.drop(mut o, last[at - 1], tmp)
+            at = above[at]
+        }
+    }
+    lands.map(|n| entry[n])
+}
+
+fn drop(self: Emit, mut o: obj.Obj, k: lir.Kept, tmp: Int) {
+    let mut at = tmp
+    if k.at >= 0 {
+        at = self.off[k.at]
+    } else {
+        for (n, v) in k.words.with_index() {
+            // a register that calls lose was kept in its slot
+            let lost = self.p.at[v] >= 0 && !self.f.floats[v] && self.free.contains(self.p.at[v])
+            if self.f.floats[v] {
+                // (only a value of several words has one)
+                if self.p.home[v] >= 0 {
+                    asm.load_f64(mut o, 0, rbp(), self.home(v))
+                    asm.store_f64(mut o, rbp(), tmp + 8 * n, 0)
+                }
+                continue
+            }
+            let r = if lost {
+                asm.load(mut o, rax(), rbp(), self.home(v))
+                rax()
+            } else {
+                self.taken(mut o, v, rax())
+            }
+            asm.store(mut o, rbp(), tmp + 8 * n, r)
+        }
+    }
+    asm.lea(mut o, rdi(), rbp(), at)
+    asm.call_c(mut o, k.drop)
+}
+
+fn uleb(mut b: Bytes, x: Int) {
+    let mut v = x
+    while v >= 128 {
+        b.push((v & 127) | 128)
+        v = v >> 7
+    }
+    b.push(v)
+}
+
+// The language-specific data for __gcc_personality_v0: one call site for
+// each call that has something to drop, by offsets from the function's
+// start. A call in none lets the panic pass.
+fn lsda(self: Emit, mut o: obj.Obj, start: Int, lands: List[Int]) -> Int {
+    if o.pers < 0 {
+        obj.align(mut o.data, 8)
+        o.pers = o.data.len()
+        let s = obj.sym(mut o, "__gcc_personality_v0")
+        obj.reloc(mut o, obj.data(), o.pers, s, obj.abs64(), 0)
+        x64.u64(mut o.data, 0)
+    }
+    obj.align(mut o.except, 4)
+    let at = o.except.len()
+    let mut b = bytes([])
+    for (s, land) in self.sites.zip(lands) {
+        uleb(mut b, s.at - start)
+        uleb(mut b, s.end - s.at)
+        uleb(mut b, land - start)
+        uleb(mut b, 0)
+    }
+    o.except.push(255)
+    o.except.push(255)
+    o.except.push(1)
+    uleb(mut o.except, b.len())
+    o.except.push_all(b)
+    at
+}
+
+// ---------- the function ----------
+
+// Whether `r` is used, or the register it is kept in a pair with (arm64's
+// compact unwind entries know pairs only).
+fn with_pairs(all: List[Int], used: List[Int], arm: Bool) -> List[Int] {
+    if !arm {
+        return used
+    }
+    let mut out: List[Int] = []
+    for (k, r) in all.with_index() {
+        if used.contains(r) || used.contains(all[k ^ 1]) {
+            out.push(r)
+        }
+    }
+    out
+}
+
+fn round(x: Int, a: Int) -> Int {
+    (x + a - 1) / a * a
+}
+
+// Write function `f` into `o`: its code, unwind entry and landing pads.
+pub fn function(mut o: obj.Obj, name: Str, fun: lir.Fun, global: Bool) {
+    let mut f = fun
+    let m = machine(o)
+    let p = regs.allocate(mut f, m)
+    // the frame
+    let mut held: List[(Int, Int, Bool)] = []
+    let mut saved: List[Int] = []
+    let mut used = 0
+    for (all, rs, float) in [(m.kept, p.kept, false), (m.kept_floats, p.kept_floats, true)] {
+        for r in with_pairs(all, rs, o.arm) {
+            used = used + 8
+            held.push((r, -used, float))
+            saved.push(asm.dwarf_reg(o, r, float))
+        }
+    }
+    let mut off: List[Int] = []
+    for s in f.slots {
+        if s.fixed != 0 {
+            off.push(s.fixed)
+        } else {
+            used = round(used + round(s.size, 8), s.align.max(8))
+            off.push(-used)
+        }
+    }
+    let mut most = 0
+    for c in f.calls {
+        for k in c.kept {
+            most = most.max(k.words.len())
+        }
+    }
+    used = used + 8 * most
+    let tmp = -used
+    used = used + 8
+    let exc = -used
+    let frame = round(used + f.area, 16)
+    if !o.arm {
+        obj.align(mut o.text, 16)
+    }
+    let start = o.text.len()
+    let at = asm.prologue(mut o)
+    asm.patch_frame(mut o, at, frame)
+    for (r, x, float) in held {
+        if float {
+            asm.store_f64(mut o, rbp(), x, r)
+        } else {
+            asm.store(mut o, rbp(), x, r)
+        }
+    }
+    let mut e = Emit { f, p, off, jumps: [], labels: (0..<f.labels).map(|_| 0), stubs: [], sites: [], held, free: m.free }
+    let mut cold = 0
+    for n in 0..<e.f.ins.len() {
+        e.one(mut o, n, e.f.ins[n], mut cold)
+    }
+    for k in 0..<e.stubs.len() {
+        e.stub(mut o, e.stubs[k])
+    }
+    for (at, l) in e.jumps {
+        asm.bind(mut o, at, e.labels[l])
+    }
+    let mut lsda = -1
+    if !e.sites.is_empty() {
+        let lands = e.pads(mut o, exc, tmp)
+        lsda = e.lsda(mut o, start, lands)
+    }
+    let _ = obj.define(mut o, name, obj.text(), start, o.text.len() - start, global, true)
+    o.codes.push(obj.Code { start, len: o.text.len() - start, lsda, saved })
+}
