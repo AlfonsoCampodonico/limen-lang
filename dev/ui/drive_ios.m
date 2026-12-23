@@ -99,6 +99,7 @@ static void act(const char *c) {
       break;
     }
     case 'x': case 't': {
+      if (c[1] == 'e') { [(UITextView *)u.inner insertText:text]; break; }
       UITextField *f = (UITextField *)u.inner;
       [f becomeFirstResponder];
       [f insertText:text];
@@ -112,6 +113,7 @@ static void act(const char *c) {
       break;
     case 'w': [u tableView:(UITableView *)u.inner didSelectRowAtIndexPath:[NSIndexPath indexPathForRow:text.integerValue inSection:0]]; break;
     case 'e': [u textFieldShouldReturn:(UITextField *)u.inner]; break;
+    case 'z': [((UITextView *)u.inner).undoManager undo]; break;
     case 'p': picture(c[1] ? c[1] - '0' : 0); break;
     case 'q': ui_event(0, 0, window(c[1] ? c[1] - '0' : 0).ident, ""); break;
   }

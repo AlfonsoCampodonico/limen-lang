@@ -49,6 +49,11 @@ picked=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/examples/chart_app.lmn" "100
 cells=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/examples/grid_app.lmn" "1000 cv0 60 30;1200 nv0 é;1400 tv0 yz;1600 nv0 Enter;1800 nv0 S-Down;2000 nv0 Backspace;2200 uv0 0 100;2400 uv0 0 -100;2600 rv0 150 30;3000 iv0 0;3400 gv0 60 30 60 60;3600 nv0 Tab;3800 nv0 7;4000 nv0 Enter;4500 q") || { echo "ui: the grid failed"; exit 1; }
 want=$(printf 'A1 éyz\nB1 7\nB2 431.50\nB3 18')
 [ "$cells" = "$want" ] || { echo "ui: the cells are $cells"; exit 1; }
+# an editor: what is typed, what the program changes in it, undone, and another
+# text, which has nothing to undo
+said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/write.lmn" "1000 te0 é one;1500 cb0;2000 te0 two;2500 ze0;3000 cb1;3500 ze0;4000 te0 new;4500 cb1;5000 q") || { echo "ui: the editor failed"; exit 1; }
+want=$(printf 'a.md 7 [é one**]\nb.md 3 [newB]')
+[ "$said" = "$want" ] || { echo "ui: the editor left $said"; exit 1; }
 # screen readers and the desktop's style, each over a D-Bus session of its own
 if [ -n "$weston" ]; then
   dbus-run-session -- sh "$root/test/ui_reader.sh" "$limen" 2> "$tmp/bus.log" || { cat "$tmp/bus.log"; exit 1; }

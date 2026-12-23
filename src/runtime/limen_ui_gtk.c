@@ -25,7 +25,8 @@
                              changes too, a field's text and any value, is left
                              alone if they have changed it since `change`
      A id text               more text at the end
-     H id text               the hint of an empty field
+     H id text               the hint of an empty field; for an editor, that
+                             it has another text from here on
      P id data               a picture: a PNG or JPEG file's bytes, as they are,
                              or a drawing's shapes (limen_ui_draw.h)
      R id at gone rows...    replace rows
@@ -35,7 +36,9 @@
                              a canvas's field, or none: what is selected is in
                              bytes, face as in limen_ui_draw.h, and keys those
                              that go to the program and not to the field; what
-                             the user has changed since `change` stays
+                             the user has changed since `change` stays. For an
+                             editor (e) its text and what is selected; what it
+                             says has how many texts it has had as its value
      Y id nth                a canvas's events have been taken in up to that one
      U id (kind text keys state)...
                              show a canvas's menu, where it was asked for
@@ -83,7 +86,7 @@ static UiEvent ui_event;
 /* a widget: what stands in the window, and the part that holds the text or
    the rows, inside a scrolled window for some kinds; def is for the button
    Enter presses */
-typedef struct { int id; char kind; gboolean grow, end, def; double at, tall; guint later; int64_t seq; GtkWidget *outer, *inner; } Ui;
+typedef struct { int id; char kind; gboolean grow, end, def, fresh; int texts; double at, tall; guint later; int64_t seq; GtkWidget *outer, *inner; } Ui;
 
 static pthread_mutex_t ui_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t ui_cv = PTHREAD_COND_INITIALIZER;
@@ -366,6 +369,7 @@ static void sketch_marks(GtkWidget *w, const UiSketch *k, cairo_t *c) {
         PangoLayout *l = gtk_widget_create_pango_layout(w, text);
         PangoFontDescription *f = pango_font_description_copy(pango_context_get_font_description(pango_layout_get_context(l)));
         pango_font_description_set_absolute_size(f, m->w * PANGO_SCALE);
+        if (m->face & 4) pango_font_description_set_family(f, "monospace");
         if (m->face & 1) pango_font_description_set_weight(f, PANGO_WEIGHT_BOLD);
         if (m->face & 2) pango_font_description_set_style(f, PANGO_STYLE_ITALIC);
         pango_layout_set_font_description(l, f);
@@ -735,6 +739,78 @@ static void limen_canvas_class_init(LimenCanvasClass *k) {
   G_OBJECT_CLASS(k)->finalize = canvas_finalize;
   gtk_widget_class_set_accessible_role(w, GTK_ACCESSIBLE_ROLE_GROUP);
 }
+/* ---------- an editor ---------- */
+
+/* What it holds and what is selected, in bytes, once for the several signals
+   that one change gives. */
+static gboolean write_tell(gpointer p) {
+  Ui *u = p;
+  u->later = 0;
+  GtkTextBuffer *b = gtk_text_view_get_buffer(GTK_TEXT_VIEW(u->inner));
+  GtkTextIter start, end, from, to;
+  gtk_text_buffer_get_bounds(b, &start, &end);
+  gtk_text_buffer_get_selection_bounds(b, &from, &to);
+  char *text = gtk_text_buffer_get_text(b, &start, &end, TRUE);
+  glong a = g_utf8_offset_to_pointer(text, gtk_text_iter_get_offset(&from)) - text, z = g_utf8_offset_to_pointer(text, gtk_text_iter_get_offset(&to)) - text;
+  size_t n = strlen(text) + 64;
+  char *s = g_malloc(n);
+  snprintf(s, n, "%ld %ld %s", a, z, text);
+  ui_event(u->id, u->seq, u->texts, s);
+  g_free(s);
+  g_free(text);
+  return G_SOURCE_REMOVE;
+}
+static void write_changed(Ui *u) {
+  if (ui_applying) return;
+  u->seq++;
+  if (!u->later) u->later = g_idle_add_full(G_PRIORITY_HIGH, write_tell, u, NULL);
+}
+static void on_wrote(GtkTextBuffer *b, gpointer u) { (void)b; write_changed(u); }
+static void on_mark(GtkTextBuffer *b, GtkTextIter *at, GtkTextMark *m, gpointer u) {
+  (void)at;
+  if (m == gtk_text_buffer_get_insert(b) || m == gtk_text_buffer_get_selection_bound(b)) write_changed(u);
+}
+/* The text, of which only what differs changes, so that the rest stays where
+   it is and the change can be undone, and what is selected: f as for K. */
+static void write_place(Ui *u, char **f, gboolean late) {
+  if (late && !u->fresh) return;
+  GtkTextView *t = GTK_TEXT_VIEW(u->inner);
+  GtkTextBuffer *b = gtk_text_view_get_buffer(t);
+  const char *new = f[7];
+  GtkTextIter from, to;
+  gboolean fresh = u->fresh, changed = fresh;
+  if (fresh) {
+    if (u->later) g_source_remove(u->later);
+    u->later = 0;
+    u->fresh = FALSE;
+    gtk_text_buffer_set_text(b, new, -1);   /* and nothing to undo */
+  } else {
+    gtk_text_buffer_get_bounds(b, &from, &to);
+    char *old = gtk_text_buffer_get_text(b, &from, &to, TRUE);
+    size_t a = strlen(old), z = strlen(new), head = 0, tail = 0;
+    if (a != z || memcmp(old, new, a)) {
+      changed = TRUE;
+      while (head < a && head < z && old[head] == new[head]) head++;
+      while (head && ((unsigned char)old[head] & 0xc0) == 0x80) head--;
+      while (head && ((unsigned char)new[head] & 0xc0) == 0x80) head--;
+      while (tail < a - head && tail < z - head && old[a - 1 - tail] == new[z - 1 - tail]) tail++;
+      while (tail && ((unsigned char)new[z - tail] & 0xc0) == 0x80) tail--;
+      gtk_text_buffer_get_iter_at_offset(b, &from, (int)g_utf8_pointer_to_offset(old, old + head));
+      gtk_text_buffer_get_iter_at_offset(b, &to, (int)g_utf8_pointer_to_offset(old, old + a - tail));
+      gtk_text_buffer_begin_user_action(b);
+      gtk_text_buffer_delete(b, &from, &to);
+      gtk_text_buffer_insert(b, &from, new + head, (int)(z - head - tail));
+      gtk_text_buffer_end_user_action(b);
+    }
+    g_free(old);
+  }
+  size_t n = strlen(new);
+  gtk_text_buffer_get_iter_at_offset(b, &from, (int)g_utf8_pointer_to_offset(new, new + CLAMP(atoll(f[4]), 0, (gint64)n)));
+  gtk_text_buffer_get_iter_at_offset(b, &to, (int)g_utf8_pointer_to_offset(new, new + CLAMP(atoll(f[5]), 0, (gint64)n)));
+  gtk_text_buffer_select_range(b, &to, &from);
+  if (changed) gtk_text_view_scroll_to_mark(t, gtk_text_buffer_get_insert(b), 0.02, FALSE, 0, 0);
+}
+
 static void ui_new(int id, char kind) {
   Ui *u = g_new0(Ui, 1);
   u->id = id;
@@ -780,6 +856,23 @@ static void ui_new(int id, char kind) {
       GtkAdjustment *a = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(x));
       g_signal_connect(a, "changed", G_CALLBACK(text_grew), u);
       g_signal_connect(a, "value-changed", G_CALLBACK(text_moved), u);
+      break;
+    }
+    case 'e': {
+      u->inner = gtk_text_view_new();
+      GtkTextView *t = GTK_TEXT_VIEW(u->inner);
+      gtk_text_view_set_monospace(t, TRUE);
+      gtk_text_view_set_wrap_mode(t, GTK_WRAP_WORD_CHAR);
+      gtk_text_view_set_left_margin(t, 10);
+      gtk_text_view_set_right_margin(t, 10);
+      gtk_text_view_set_top_margin(t, 10);
+      gtk_text_view_set_bottom_margin(t, 10);
+      gtk_text_view_set_pixels_below_lines(t, 3);
+      gtk_text_view_set_pixels_inside_wrap(t, 3);
+      gtk_text_buffer_set_enable_undo(gtk_text_view_get_buffer(t), TRUE);
+      g_signal_connect(gtk_text_view_get_buffer(t), "changed", G_CALLBACK(on_wrote), u);
+      g_signal_connect(gtk_text_view_get_buffer(t), "mark-set", G_CALLBACK(on_mark), u);
+      x = scrolled(u->inner, 120);
       break;
     }
     case 'a':
@@ -845,6 +938,7 @@ static void ui_free(gpointer p) {
   g_signal_handlers_disconnect_by_data(u->inner, u);
   if (u->kind == 'd') g_signal_handlers_disconnect_by_data(g_object_get_data(G_OBJECT(u->inner), "limen-spot"), u);
   if (u->kind == 't') g_signal_handlers_disconnect_by_data(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(u->outer)), u);
+  if (u->kind == 'e') g_signal_handlers_disconnect_by_data(gtk_text_view_get_buffer(GTK_TEXT_VIEW(u->inner)), u);
   if (u->kind == 'w') g_signal_handlers_disconnect_by_data(gtk_list_view_get_model(GTK_LIST_VIEW(u->inner)), u);
   g_object_unref(u->outer);
   g_free(u);
@@ -921,7 +1015,7 @@ static void ui_text(Ui *u, const char *s, gboolean more) {
       break;
     }
     case 'l': case 'h': gtk_label_set_text(GTK_LABEL(u->inner), s); break;
-    case 'd': case 'v': gtk_accessible_update_property(GTK_ACCESSIBLE(u->inner), GTK_ACCESSIBLE_PROPERTY_LABEL, s, -1); break;
+    case 'd': case 'e': case 'v': gtk_accessible_update_property(GTK_ACCESSIBLE(u->inner), GTK_ACCESSIBLE_PROPERTY_LABEL, s, -1); break;
     case 'i':
       gtk_accessible_update_property(GTK_ACCESSIBLE(u->inner), GTK_ACCESSIBLE_PROPERTY_LABEL, s, -1);
       gtk_label_set_text(GTK_LABEL(gtk_widget_get_next_sibling(u->inner)), s);
@@ -1227,6 +1321,16 @@ static void ui_win_free(gpointer p) {
   gtk_window_destroy(GTK_WINDOW(w->window));
   g_free(w);
 }
+/* Whether there is an editor in it, beside or above other things. */
+static gboolean ui_writes(Ui *u) {
+  if (u->kind == 'e') return TRUE;
+  if (u->kind != 'c' && u->kind != 'r') return FALSE;
+  for (GtkWidget *k = gtk_widget_get_first_child(u->outer); k; k = gtk_widget_get_next_sibling(k)) {
+    Ui *in = g_object_get_data(G_OBJECT(k), "limen-ui");
+    if (in && ui_writes(in)) return TRUE;
+  }
+  return FALSE;
+}
 static void ui_show(Win *w, Ui *u) {
   GtkWidget *old = gtk_widget_get_first_child(w->hold);
   if (!u) return;
@@ -1234,8 +1338,9 @@ static void ui_show(Win *w, Ui *u) {
     ui_forget(old);
     gtk_box_remove(GTK_BOX(w->hold), old);
   }
-  /* a canvas alone fills the window to its edges, and wants a large one */
-  int room = u->kind == 'v' ? 0 : 12;
+  /* a canvas alone fills the window to its edges, as an editor and what is
+     around it do, and wants a large one */
+  int room = u->kind == 'v' || ui_writes(u) ? 0 : 12;
   if (!room && !gtk_widget_get_visible(w->window)) gtk_window_set_default_size(GTK_WINDOW(w->window), 1100, 700);
   gtk_widget_set_vexpand(u->outer, TRUE);
   gtk_box_append(GTK_BOX(w->hold), u->outer);
@@ -1297,6 +1402,7 @@ static void ui_do(char **f, int n, const char *raw, size_t len) {
       if (u->kind == 'd') ui_draw(u, raw, len); else ui_picture(u, raw, len); break;
     case 'H':
       if (u->kind == 'a') { ui_pictured(GTK_BUTTON(u->inner), f[2]); break; }
+      if (u->kind == 'e') { u->fresh = TRUE; u->texts++; break; }
       gtk_entry_set_placeholder_text(GTK_ENTRY(u->inner), f[2]); break;
     case 'R': {
       /* GTK keeps the row at the top where it is, which would hide a new
@@ -1306,7 +1412,9 @@ static void ui_do(char **f, int n, const char *raw, size_t len) {
       if (top) gtk_widget_activate_action(u->inner, "list.scroll-to-item", "u", 0);
       break;
     }
-    case 'K': canvas_place((LimenCanvas *)u->inner, f + 3, n - 3, atoll(f[2]) < u->seq); break;
+    case 'K':
+      if (u->kind == 'e') { write_place(u, f + 3, atoll(f[2]) < u->seq); break; }
+      canvas_place((LimenCanvas *)u->inner, f + 3, n - 3, atoll(f[2]) < u->seq); break;
     case 'Y': ui_board_heard(&((LimenCanvas *)u->inner)->board, atoll(f[2])); break;
     case 'U': ui_pop((LimenCanvas *)u->inner, f + 2, (n - 2) / 4); break;
     case 'E': gtk_widget_set_sensitive(u->outer, f[2][0] == '1'); break;
