@@ -1969,6 +1969,29 @@ W_RT WStr *read_fd(int fd) {
   free(tmp);
   return buf_take(&b);
 }
+/* What is left to read of a file, read into place when its size is known
+   (that of a file in /proc is 0, and one may grow or shrink meanwhile). */
+static WStr *read_file(int fd) {
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) return read_fd(fd);
+  WStr *s = Str_new_cap(0, (int64_t)st.st_size);
+  for (;;) {
+    if (s->len == s->cap) {
+      char t[256];
+      ssize_t n = read(fd, t, sizeof t);
+      if (n <= 0) break;          /* the end, as a rule */
+      WStr *a = Str_from(t, n), *b = read_fd(fd);
+      s = Str_append(Str_append(s, a), b);
+      Str_drop(a); Str_drop(b);
+      break;
+    }
+    ssize_t n = read(fd, s->data + s->len, (size_t)(s->cap - s->len));
+    if (n <= 0) break;
+    s->len += n;
+  }
+  s->data[s->len] = 0;
+  return s;
+}
 W_RT WIo w_fs_fail(WFsErr *e);
 W_RT WIo w_fs_fail(WFsErr *e) { return io_err(e->kind, e->msg); }
 /* ---------- a test's files in memory ----------
@@ -2359,7 +2382,7 @@ W_RT WIo Cap_fs_read(WCap *fs, WStr *rel) {
   WFsErr e;
   int fd = w_fs_open(W_FS_TOP, fs->root, rel->data, (size_t)rel->len, W_FS_READ, &e);
   if (fd < 0) return w_fs_fail(&e);
-  WStr *s = read_fd(fd);
+  WStr *s = read_file(fd);
   close(fd);
   return io_ok(s);
 }
