@@ -1,0 +1,5 @@
+test "a" (faults: Faults) {}
+
+test "b" (fs: Fs, net: virtual Net, faults: Faults) {}
+
+test "c" (fs: virtual Fs, faults: Faults, again: Faults) {}

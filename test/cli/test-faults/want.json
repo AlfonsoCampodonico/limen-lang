@@ -1,0 +1,11 @@
+{
+  "kind": "steps",
+  "steps": [
+    {"name": "certificates", "run": ["sh", "-c", "cp @TEST@/tls/server.pem @TEST@/tls/server-key.pem @TEST@/tls/ca.pem ."], "exit": 0},
+    {"name": "faults", "run": ["limen", "test", "faults.lmn"], "exit": 0, "stdout_lacks": ["FAIL"], "stdout_has": ["9 tests, 0 failed"]},
+    {"name": "faults-wrong-calls", "run": ["limen", "test", "calls.lmn"], "exit": 1, "stdout_has": ["`Fs` has no operation `raed` that can fail", "path escapes the granted directory", "faults.refuse: `api` is not HOST:PORT", "all tasks are blocked (deadlock)"]},
+    {"name": "faults-wrong", "run": ["limen", "check", "--json", "wrong.lmn"], "exit": 1, "codes": ["E0306", "E0306", "E0306"], "diags_say": ["has nothing here to break", "cannot break a real directory", "`Faults` only once"]},
+    {"name": "faults-only-in-tests", "run": ["limen", "check", "--json", "main.lmn"], "exit": 1, "codes": ["E0103"]},
+    {"name": "faults-fmt", "run": ["limen", "fmt", "--check", "faults.lmn", "calls.lmn"], "exit": 0}
+  ]
+}

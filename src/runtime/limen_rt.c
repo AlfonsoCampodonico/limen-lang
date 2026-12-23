@@ -1295,7 +1295,7 @@ W_RT void Cap_release(WCap *c) { if (c->rv) w_rv_release(c); for (int i = 0; i <
 W_RT void Cap_drop(WCap *c) { if (w_rc_dec(&c->rc)) Cap_release(c); }
 W_RT void Cap_show(WBuf *b, WCap *c, bool top) {
   (void)top;
-  static const char *names[] = { "<Root>", "<Net>", "<Fs>", "<Stdout>", "<Clock>", "<Listen>", "<Listener>", "<Conn>", "<Rand>", "<Stdin>", "<Env>", "<Exec>", "<Foreign>", "<Stderr>", "<Revoker>", "<Signals>", "<UdpConn>", "<UdpListener>", "<UdpPeer>", "<Ui>" };
+  static const char *names[] = { "<Root>", "<Net>", "<Fs>", "<Stdout>", "<Clock>", "<Listen>", "<Listener>", "<Conn>", "<Rand>", "<Stdin>", "<Env>", "<Exec>", "<Foreign>", "<Stderr>", "<Revoker>", "<Signals>", "<UdpConn>", "<UdpListener>", "<UdpPeer>", "<Ui>", "<Faults>" };
   buf_puts(b, names[c->kind]);
 }
 pthread_mutex_t w_rv_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1658,6 +1658,7 @@ W_RT WCap *Cap_root_field(WCap *root, const char *f) {
     return c;
   }
   if (strcmp(f, "rand") == 0) return cap_new(CAP_RAND);
+  if (strcmp(f, "faults") == 0) return cap_new(CAP_FAULTS);   /* only a test asks: Root has no such field */
   if (strcmp(f, "stdin") == 0) return cap_new(CAP_STDIN);
   if (strcmp(f, "ui") == 0) return cap_new(CAP_UI);
   if (strcmp(f, "signals") == 0) return cap_new(CAP_SIGNALS);
@@ -1968,6 +1969,82 @@ static void w_vfs_start(void) {
   if (!w_vfs_on) w_vfs_root.mtime = Cap_now_ms();
   w_vfs_on = true;
 }
+/* What `Faults` asked for, under w_vfs_mu */
+typedef struct { char *op, *path, *say; } WVFault;   /* op or path "*": any */
+static WVFault *w_vf;
+static int w_nvf;
+static int64_t w_vf_count, w_vf_at;          /* operations so far, and the one to fail (0: none) */
+static char *w_vf_at_say;
+static int64_t w_vfs_space = INT64_MAX;      /* bytes free on the disk */
+static void w_vfs_freed(size_t n) { if (w_vfs_space != INT64_MAX) w_vfs_space += (int64_t)n; }
+static bool w_vf_on(WCap *fs, const char *path, WStr *rel) {   /* is `rel` of fs this path? */
+  WFsErr e;
+  char *norm = rel ? w_fs_norm(rel->data, (size_t)rel->len, &e) : NULL;
+  if (!norm) return false;
+  const char *root = fs->root + 1;   /* "/a/b" is the directory `a/b` */
+  size_t n = strlen(root);
+  bool same = n == 0 ? strcmp(path, norm) == 0
+    : strncmp(path, root, n) == 0 && (norm[0] ? path[n] == '/' && strcmp(path + n + 1, norm) == 0 : path[n] == 0);
+  free(norm);
+  return same;
+}
+/* Every operation starts here: does the test want this one to fail? Then
+   *r is the error it returns. `to` is a second path, or NULL. */
+static bool w_vfs_fault(WCap *fs, const char *op, WStr *rel, WStr *to, WIo *r) {
+  const char *say = NULL;
+  pthread_mutex_lock(&w_vfs_mu);
+  if (++w_vf_count == w_vf_at) say = w_vf_at_say;
+  for (int i = 0; i < w_nvf && !say; i++)
+    if ((strcmp(w_vf[i].op, "*") == 0 || strcmp(w_vf[i].op, op) == 0)
+        && (strcmp(w_vf[i].path, "*") == 0 || w_vf_on(fs, w_vf[i].path, rel) || w_vf_on(fs, w_vf[i].path, to))) say = w_vf[i].say;
+  if (say) *r = io_err(2, say);
+  pthread_mutex_unlock(&w_vfs_mu);
+  return say != NULL;
+}
+W_RT void Cap_faults_disk_space(int64_t bytes, const char *where) {
+  if (bytes < 0) w_panic_c("faults.disk_space: a disk cannot have less than 0 bytes free", where);
+  pthread_mutex_lock(&w_vfs_mu);
+  w_vfs_space = bytes;
+  pthread_mutex_unlock(&w_vfs_mu);
+}
+W_RT void Cap_faults_fs(WStr *op, WStr *path, WStr *message, const char *where) {
+  static const char *ops[] = { "*", "read", "read_at", "write", "append", "list", "remove", "make_dir", "rename", "copy", "touch", "set_executable", "read_link", "info", "exists", "is_dir" };
+  bool known = false;
+  for (size_t i = 0; i < sizeof ops / sizeof *ops; i++) known = known || strcmp(ops[i], op->data) == 0;
+  char m[400];
+  if (!known) { snprintf(m, sizeof m, "faults.fs: `Fs` has no operation `%.100s` that can fail", op->data); w_panic_c(m, where); }
+  WFsErr e;
+  bool any = strcmp(path->data, "*") == 0;
+  char *norm = any ? w_strdup("*") : w_fs_norm(path->data, (size_t)path->len, &e);
+  if (!norm) { snprintf(m, sizeof m, "faults.%.300s", e.msg); w_panic_c(m, where); }
+  pthread_mutex_lock(&w_vfs_mu);
+  w_vf = (WVFault *)w_realloc(w_vf, sizeof(WVFault) * (size_t)(w_nvf + 1));
+  memmove(w_vf + 1, w_vf, sizeof(WVFault) * (size_t)w_nvf++);   /* the newest is looked at first */
+  w_vf[0] = (WVFault){ w_strdup(op->data), norm, w_strdup(message->data) };
+  pthread_mutex_unlock(&w_vfs_mu);
+}
+W_RT void Cap_faults_fs_at(int64_t n, WStr *message, const char *where) {
+  if (n < 1) w_panic_c("faults.fs_at: the next operation is number 1", where);
+  pthread_mutex_lock(&w_vfs_mu);
+  free(w_vf_at_say);
+  w_vf_at_say = w_strdup(message->data);
+  w_vf_at = w_vf_count + n;
+  pthread_mutex_unlock(&w_vfs_mu);
+}
+W_RT int64_t Cap_faults_fs_count(void) {
+  pthread_mutex_lock(&w_vfs_mu);
+  int64_t n = w_vf_count;
+  pthread_mutex_unlock(&w_vfs_mu);
+  return n;
+}
+static void w_vfs_clear(void) {
+  pthread_mutex_lock(&w_vfs_mu);
+  for (int i = 0; i < w_nvf; i++) { free(w_vf[i].op); free(w_vf[i].path); free(w_vf[i].say); }
+  free(w_vf); free(w_vf_at_say);
+  w_vf = NULL; w_nvf = 0; w_vf_at_say = NULL; w_vf_at = 0;
+  w_vfs_space = INT64_MAX;
+  pthread_mutex_unlock(&w_vfs_mu);
+}
 /* The entry `name` of d; without one, NULL and in *at where it would go. */
 static WVNode *w_vfs_kid(WVNode *d, const char *name, int *at) {
   int lo = 0, hi = d->nkids;
@@ -2001,11 +2078,16 @@ static WVNode *w_vfs_make(WVNode *d, const char *name, bool dir) {
   return n;
 }
 /* only a file or an empty directory is ever freed */
-static void w_vfs_free(WVNode *n) { free(n->name); free(n->data); free(n->kids); free(n); }
-static void w_vfs_put(WVNode *n, const char *data, size_t len) {
+static void w_vfs_free(WVNode *n) { w_vfs_freed(n->len); free(n->name); free(n->data); free(n->kids); free(n); }
+/* Add to a file, or as much as the disk has room for: false if that is not all. */
+static bool w_vfs_put(WVNode *n, const char *data, size_t len) {
+  bool all = w_vfs_space == INT64_MAX || (int64_t)len <= w_vfs_space;
+  if (!all) len = (size_t)w_vfs_space;
+  if (w_vfs_space != INT64_MAX) w_vfs_space -= (int64_t)len;
   if (n->len + len > n->cap) { n->cap = n->cap * 2 > n->len + len ? n->cap * 2 : n->len + len; n->data = (char *)w_realloc(n->data, n->cap); }
   if (len) memcpy(n->data + n->len, data, len);
   n->len += len;
+  return all;
 }
 /* Walk `rel` from fs's directory, as w_fs_at does on a disk: 0, or -1 with
    e set. The caller frees at->norm. */
@@ -2084,8 +2166,8 @@ static WIo w_vfs_write(WCap *fs, WStr *rel, WStr *data, int mode) {
     if (f && f->dir && data) { w_vfs_is_dir(fs, rel, &e); bad = 1; }
     else {
       if (!f) f = w_vfs_make(at.dir, at.name, false);
-      if (data && mode == W_FS_WRITE) f->len = 0;
-      if (data) w_vfs_put(f, data->data, (size_t)data->len);
+      if (data && mode == W_FS_WRITE) { w_vfs_freed(f->len); f->len = 0; }
+      if (data && !w_vfs_put(f, data->data, (size_t)data->len)) { bad = 1; w_fs_sys(&e, rel->data, (size_t)rel->len, ENOSPC); }
       f->mtime = Cap_now_ms();
     }
     free(at.norm);
@@ -2194,9 +2276,11 @@ static WIo w_vfs_copy(WCap *fs, WStr *from, WStr *to) {
   if (!bad) {
     if (b.is_root) { bad = 1; e.kind = 1; snprintf(e.msg, sizeof e.msg, "fs: cannot copy over the granted directory itself"); }
     else if (b.node && b.node->dir) { bad = 1; w_fs_sys(&e, to->data, (size_t)to->len, EISDIR); }
+    /* it is written beside `to` first, so a full disk leaves `to` as it was */
+    else if (w_vfs_space != INT64_MAX && (int64_t)f->len > w_vfs_space) { bad = 1; w_fs_sys(&e, to->data, (size_t)to->len, ENOSPC); }
     else {
       WVNode *n = b.node ? b.node : w_vfs_make(b.dir, b.name, false);
-      if (n != f) { n->len = 0; w_vfs_put(n, f->data, f->len); }
+      if (n != f) { w_vfs_freed(n->len); n->len = 0; w_vfs_put(n, f->data, f->len); }
       n->mtime = b.dir->mtime = Cap_now_ms();
     }
     free(b.norm);
@@ -2245,6 +2329,7 @@ W_RT bool Cap_fs_is_read_only(WCap *fs) { return fs->ro || w_revoked(fs); }
 W_RT WIo Cap_fs_read(WCap *fs, WStr *rel) {
   if (w_revoked(fs)) return io_err(1, "fs: revoked");
   if (!fs->root) return io_err(1, W_FS_NOT_GRANTED);
+  if (w_vfs_on) { WIo r; if (w_vfs_fault(fs, "read", rel, NULL, &r)) return r; }
   if (w_vfs_on) return w_vfs_read(fs, rel, 0, INT64_MAX);
   WFsErr e;
   int fd = w_fs_open(W_FS_TOP, fs->root, rel->data, (size_t)rel->len, W_FS_READ, &e);
@@ -2263,6 +2348,7 @@ W_RT WIo Cap_fs_read_at(WCap *fs, WStr *rel, int64_t off, int64_t n) {
   if (!fs->root) return io_err(1, W_FS_NOT_GRANTED);
   if (off < 0 || n < 0) return io_err(2, "fs: read_at needs an offset and a count of at least 0");
   if (n > W_READ_AT_MAX) return io_err(2, "fs: read_at reads at most 64 MB at a time");
+  if (w_vfs_on) { WIo r; if (w_vfs_fault(fs, "read_at", rel, NULL, &r)) return r; }
   if (w_vfs_on) return w_vfs_read(fs, rel, off, n);
   WFsErr e;
   int fd = w_fs_open(W_FS_TOP, fs->root, rel->data, (size_t)rel->len, W_FS_READ, &e);
@@ -2285,6 +2371,7 @@ W_RT WIo w_fs_put(WCap *fs, WStr *rel, WStr *data, int mode) {
   if (w_revoked(fs)) return io_err(1, "fs: revoked");
   if (fs->root && fs->ro) return io_err(1, "fs: this capability is read-only");
   if (!fs->root) return io_err(1, W_FS_NOT_GRANTED);
+  if (w_vfs_on) { WIo r; if (w_vfs_fault(fs, mode == W_FS_WRITE ? "write" : "append", rel, NULL, &r)) return r; }
   if (w_vfs_on) return w_vfs_write(fs, rel, data, mode);
   WFsErr e;
   int fd = w_fs_open(W_FS_TOP, fs->root, rel->data, (size_t)rel->len, mode, &e);
@@ -2310,7 +2397,7 @@ W_RT WIo Cap_fs_full_path(WCap *fs, WStr *rel) {
 }
 W_RT bool Cap_fs_exists(WCap *fs, WStr *rel) {
   if (w_revoked(fs) || !fs->root) return false;
-  if (w_vfs_on) { WFileInfo i; WFsErr e; return w_vfs_stat(fs, rel, &i, &e) == 0; }
+  if (w_vfs_on) { WFileInfo i; WFsErr e; WIo r; if (w_vfs_fault(fs, "exists", rel, NULL, &r)) { Str_drop(r.msg); return false; } return w_vfs_stat(fs, rel, &i, &e) == 0; }
   WFsErr e; struct stat st;
   return w_fs_stat(W_FS_TOP, fs->root, rel->data, (size_t)rel->len, &st, &e) == 0;
 }
@@ -2318,6 +2405,7 @@ W_RT int w_cmp_cstr(const void *a, const void *b) { return strcmp(*(char *const 
 W_RT WIo Cap_fs_list(WCap *fs, WStr *rel) {
   if (w_revoked(fs)) return io_err(1, "fs: revoked");
   if (!fs->root) return io_err(1, W_FS_NOT_GRANTED);
+  if (w_vfs_on) { WIo r; if (w_vfs_fault(fs, "list", rel, NULL, &r)) return r; }
   if (w_vfs_on) return w_vfs_list(fs, rel);
   WFsErr e;
   DIR *d = w_fs_opendir(W_FS_TOP, fs->root, rel->data, (size_t)rel->len, &e);
@@ -2338,7 +2426,7 @@ W_RT WIo Cap_fs_list(WCap *fs, WStr *rel) {
 }
 W_RT bool Cap_fs_is_dir(WCap *fs, WStr *rel) {
   if (w_revoked(fs) || !fs->root) return false;
-  if (w_vfs_on) { WFileInfo i; WFsErr e; return w_vfs_stat(fs, rel, &i, &e) == 0 && i.is_dir; }
+  if (w_vfs_on) { WFileInfo i; WFsErr e; WIo r; if (w_vfs_fault(fs, "is_dir", rel, NULL, &r)) { Str_drop(r.msg); return false; } return w_vfs_stat(fs, rel, &i, &e) == 0 && i.is_dir; }
   WFsErr e; struct stat st;
   return w_fs_stat(W_FS_TOP, fs->root, rel->data, (size_t)rel->len, &st, &e) == 0 && S_ISDIR(st.st_mode);
 }
@@ -2346,6 +2434,7 @@ W_RT WIo Cap_fs_remove(WCap *fs, WStr *rel) {
   if (w_revoked(fs)) return io_err(1, "fs: revoked");
   if (fs->root && fs->ro) return io_err(1, "fs: this capability is read-only");
   if (!fs->root) return io_err(1, W_FS_NOT_GRANTED);
+  if (w_vfs_on) { WIo r; if (w_vfs_fault(fs, "remove", rel, NULL, &r)) return r; }
   if (w_vfs_on) return w_vfs_remove(fs, rel);
   WFsErr e;
   if (w_fs_remove(W_FS_TOP, fs->root, rel->data, (size_t)rel->len, &e) != 0) return w_fs_fail(&e);
@@ -2355,6 +2444,7 @@ W_RT WIo Cap_fs_make_dir(WCap *fs, WStr *rel) {
   if (w_revoked(fs)) return io_err(1, "fs: revoked");
   if (fs->root && fs->ro) return io_err(1, "fs: this capability is read-only");
   if (!fs->root) return io_err(1, W_FS_NOT_GRANTED);
+  if (w_vfs_on) { WIo r; if (w_vfs_fault(fs, "make_dir", rel, NULL, &r)) return r; }
   if (w_vfs_on) return w_vfs_make_dir(fs, rel);
   WFsErr e;
   if (w_fs_mkdir(W_FS_TOP, fs->root, rel->data, (size_t)rel->len, &e) != 0) return w_fs_fail(&e);
@@ -2366,6 +2456,7 @@ W_RT WIo Cap_fs_rename(WCap *fs, WStr *from, WStr *to) {
   if (w_revoked(fs)) return io_err(1, "fs: revoked");
   if (fs->root && fs->ro) return io_err(1, "fs: this capability is read-only");
   if (!fs->root) return io_err(1, W_FS_NOT_GRANTED);
+  if (w_vfs_on) { WIo r; if (w_vfs_fault(fs, "rename", from, to, &r)) return r; }
   if (w_vfs_on) return w_vfs_rename(fs, from, to);
   WFsErr e;
   if (w_fs_rename(W_FS_TOP, fs->root, from->data, (size_t)from->len, to->data, (size_t)to->len, &e) != 0) return w_fs_fail(&e);
@@ -2377,6 +2468,7 @@ W_RT WIo Cap_fs_copy(WCap *fs, WStr *from, WStr *to) {
   if (w_revoked(fs)) return io_err(1, "fs: revoked");
   if (fs->root && fs->ro) return io_err(1, "fs: this capability is read-only");
   if (!fs->root) return io_err(1, W_FS_NOT_GRANTED);
+  if (w_vfs_on) { WIo r; if (w_vfs_fault(fs, "copy", from, to, &r)) return r; }
   if (w_vfs_on) return w_vfs_copy(fs, from, to);
   WFsErr e;
   if (w_fs_copy(W_FS_TOP, fs->root, from->data, (size_t)from->len, to->data, (size_t)to->len, &e) != 0) return w_fs_fail(&e);
@@ -2387,6 +2479,7 @@ W_RT WIo Cap_fs_touch(WCap *fs, WStr *rel) {
   if (w_revoked(fs)) return io_err(1, "fs: revoked");
   if (fs->root && fs->ro) return io_err(1, "fs: this capability is read-only");
   if (!fs->root) return io_err(1, W_FS_NOT_GRANTED);
+  if (w_vfs_on) { WIo r; if (w_vfs_fault(fs, "touch", rel, NULL, &r)) return r; }
   if (w_vfs_on) return w_vfs_write(fs, rel, NULL, W_FS_APPEND);
   WFsErr e;
   if (w_fs_touch(W_FS_TOP, fs->root, rel->data, (size_t)rel->len, &e) != 0) return w_fs_fail(&e);
@@ -2397,6 +2490,7 @@ W_RT WIo Cap_fs_set_executable(WCap *fs, WStr *rel, bool on) {
   if (w_revoked(fs)) return io_err(1, "fs: revoked");
   if (fs->root && fs->ro) return io_err(1, "fs: this capability is read-only");
   if (!fs->root) return io_err(1, W_FS_NOT_GRANTED);
+  if (w_vfs_on) { WIo r; if (w_vfs_fault(fs, "set_executable", rel, NULL, &r)) return r; }
   if (w_vfs_on) return w_vfs_entry(fs, rel, W_FS_FOLLOW | W_FS_EXIST, NULL);
   WFsErr e;
   if (w_fs_set_executable(W_FS_TOP, fs->root, rel->data, (size_t)rel->len, on, &e) != 0) return w_fs_fail(&e);
@@ -2406,6 +2500,7 @@ W_RT WIo Cap_fs_set_executable(WCap *fs, WStr *rel, bool on) {
 W_RT WIo Cap_fs_read_link(WCap *fs, WStr *rel) {
   if (w_revoked(fs)) return io_err(1, "fs: revoked");
   if (!fs->root) return io_err(1, W_FS_NOT_GRANTED);
+  if (w_vfs_on) { WIo r; if (w_vfs_fault(fs, "read_link", rel, NULL, &r)) return r; }
   if (w_vfs_on) return w_vfs_entry(fs, rel, W_FS_EXIST, "is not a symbolic link");
   WFsErr e;
   size_t n;
@@ -2419,7 +2514,7 @@ W_RT WIo Cap_fs_info(WCap *fs, WStr *rel) {
   if (w_revoked(fs)) return io_err(1, "fs: revoked");
   if (!fs->root) return io_err(1, W_FS_NOT_GRANTED);
   if (w_vfs_on) {
-    WFsErr e; WFileInfo got;
+    WFsErr e; WIo r; if (w_vfs_fault(fs, "info", rel, NULL, &r)) return r; WFileInfo got;
     if (w_vfs_stat(fs, rel, &got, &e) != 0) return w_fs_fail(&e);
     WFileInfo *i = (WFileInfo *)w_raw(sizeof(WFileInfo));
     *i = got;
@@ -4628,12 +4723,17 @@ static inline void w_fd_unlock(WFdState *st) { __atomic_store_n(&st->lock, 0, __
    jumps, and a deadlock is reported, as with channels. */
 #define W_MEM_FD (1 << 24)
 #define W_MEM_CAP (256 * 1024)   /* what an end holds unread: a writer then waits */
+typedef struct { size_t n; int64_t at; } WMemLate;
 typedef struct {
   int kind;                  /* 0 free, 1 a connection's end, 2 a listener */
   int peer;                  /* the other end, -1 once it is gone */
   bool shut;                 /* this end was closed */
   char *buf; size_t at, n;   /* what has arrived and was not read: n bytes from buf[at] */
-  char *host; int port;      /* a listener's address */
+  size_t late;               /* bytes after those still on their way (`Faults`), in pieces */
+  WMemLate *way; int nway, cway;   /* each with when it arrives, in order */
+  int64_t end_at;            /* when the other end's close arrives */
+  bool reset;                /* cut by `faults.reset` */
+  char *host; int port;      /* a listener's address, or the one connected to */
   int *back; int nback, cback;   /* and the connections it has not accepted */
   WFdState st;
 } WMemEnd;
@@ -4693,8 +4793,109 @@ static int w_mem_listen(const char *host, int *port) {
   w_mem_end(fd)->host = w_strdup(host); w_mem_end(fd)->port = *port;
   return fd;
 }
+/* ---------- what `Faults` does to that network ---------- */
+#define W_MEM_NEVER INT64_MAX
+typedef struct { char *host; int port, kind; int64_t ms; } WNFault;
+enum { W_NF_REFUSE, W_NF_SILENT, W_NF_DELAY };
+static WNFault *w_nf;
+static int w_nnf;
+static int64_t w_mem_pieces;   /* the most bytes one read gives, 0 for no limit */
+static WNFault *w_nf_find(const char *host, int port, int kind) {
+  for (int i = 0; i < w_nnf; i++)
+    if (w_nf[i].kind == kind && w_nf[i].port == port && w_mem_same(w_nf[i].host, host)) return &w_nf[i];
+  return NULL;
+}
+/* When what is sent now to e arrives: 0 for at once, never before what was
+   sent earlier. */
+static int64_t w_mem_when(WMemEnd *e) {
+  int64_t last = e->nway ? e->way[e->nway - 1].at : 0, at = 0;
+  WNFault *d;
+  if (w_nnf && e->host) {
+    if (w_nf_find(e->host, e->port, W_NF_SILENT)) return W_MEM_NEVER;
+    if ((d = w_nf_find(e->host, e->port, W_NF_DELAY))) at = w_mono_ns() + d->ms * 1000000;
+  }
+  return at > last ? at : last;
+}
+/* Take in what has arrived by now, and say when the next piece or the end
+   of the connection does (0: nothing is on its way). */
+static int64_t w_mem_arrive(WMemEnd *e) {
+  if (!e->nway && !e->end_at) return 0;
+  int64_t now = w_mono_ns();
+  int k = 0;
+  while (k < e->nway && e->way[k].at <= now) { e->n += e->way[k].n; e->late -= e->way[k].n; k++; }
+  if (k) memmove(e->way, e->way + k, sizeof(WMemLate) * (size_t)(e->nway -= k));
+  if (e->nway) return e->way[0].at;
+  if (e->end_at && e->end_at <= now) e->end_at = 0;
+  return e->end_at;
+}
+static bool w_mem_ended(WMemEnd *e) { w_mem_arrive(e); return e->n == 0 && (e->shut || (e->peer < 0 && !e->late && !e->end_at)); }
+static void w_nf_addr(const char *what, WStr *addr, char *host, size_t hn, int *port, const char *where) {
+  if (w_parse_addr(addr, host, hn, port)) return;
+  char m[400];
+  snprintf(m, sizeof m, "faults.%s: `%.200s` is not HOST:PORT", what, addr->data);
+  w_panic_c(m, where);
+}
+static void w_nf_add(int kind, const char *what, WStr *addr, int64_t ms, const char *where) {
+  char h[256]; int port;
+  w_nf_addr(what, addr, h, sizeof h, &port, where);
+  WNFault *f = w_nf_find(h, port, kind);
+  if (!f) {
+    w_nf = (WNFault *)w_realloc(w_nf, sizeof(WNFault) * (size_t)(w_nnf + 1));
+    f = &w_nf[w_nnf++];
+    f->host = w_strdup(h); f->port = port; f->kind = kind;
+  }
+  f->ms = ms;
+}
+W_RT void Cap_faults_refuse(WStr *addr, const char *where) { w_nf_add(W_NF_REFUSE, "refuse", addr, 0, where); }
+W_RT void Cap_faults_silent(WStr *addr, const char *where) { w_nf_add(W_NF_SILENT, "silent", addr, 0, where); }
+W_RT void Cap_faults_delay(WStr *addr, int64_t ms, const char *where) {
+  if (ms < 0 || ms > 1000000000000) w_panic_c("faults.delay: the milliseconds must be between 0 and 1000000000000", where);
+  w_nf_add(W_NF_DELAY, "delay", addr, ms, where);
+}
+W_RT void Cap_faults_pieces(int64_t n, const char *where) {
+  if (n < 1) w_panic_c("faults.pieces: a read gives at least 1 byte", where);
+  w_mem_pieces = n;
+}
+W_RT void Cap_faults_reset(WStr *addr, const char *where) {
+  char h[256]; int port;
+  w_nf_addr("reset", addr, h, sizeof h, &port, where);
+  for (int i = 0; i < w_nmem; i++) {
+    WMemEnd *e = w_mem[i];
+    if (e->kind != 1 || e->shut || e->peer < 0 || e->port != port || !w_mem_same(e->host, h)) continue;
+    e->reset = true;
+    e->n = e->late = 0; e->nway = 0; e->end_at = 0;
+    w_fd_event(W_MEM_FD + i, 1, 1);
+  }
+}
+W_RT void Cap_faults_clear(void) {
+  w_vfs_clear();
+  for (int i = 0; i < w_nnf; i++) free(w_nf[i].host);
+  free(w_nf);
+  w_nf = NULL; w_nnf = 0; w_mem_pieces = 0;
+  /* what a silence held back arrives now, as it would be sent again */
+  int64_t now = w_mono_ns();
+  for (int i = 0; i < w_nmem; i++) {
+    WMemEnd *e = w_mem[i];
+    if (e->kind != 1) continue;
+    for (int k = 0; k < e->nway; k++) if (e->way[k].at == W_MEM_NEVER) e->way[k].at = now;
+    if (e->end_at == W_MEM_NEVER) e->end_at = now;
+    w_fd_event(W_MEM_FD + i, 1, 1);
+  }
+}
+static void w_mem_free(int fd);
+/* An end connected to host:port. -1 with err set; -2 if the task was
+   cancelled while the other side kept silent. */
 static int w_mem_connect(const char *host, int port, char *err, size_t en) {
   int lf;
+  if (w_nnf && w_nf_find(host, port, W_NF_SILENT)) {
+    int wait = w_mem_new(1);   /* nothing answers: it waits until the fault is cleared */
+    w_mem_end(wait)->host = w_strdup(host); w_mem_end(wait)->port = port;
+    int c = 0;
+    while (c != -2 && w_nf_find(host, port, W_NF_SILENT)) c = w_wait_fd(wait, 1);
+    w_mem_free(wait);
+    if (c == -2) return -2;
+  }
+  if (w_nnf && w_nf_find(host, port, W_NF_REFUSE)) { snprintf(err, en, "%s", strerror(ECONNREFUSED)); return -1; }
   WMemEnd *l = w_mem_at(host, port, &lf);
   if (!l) {
     if (w_mem_known(host)) snprintf(err, en, "%s", strerror(ECONNREFUSED)); else snprintf(err, en, "cannot resolve %s", host);
@@ -4702,6 +4903,8 @@ static int w_mem_connect(const char *host, int port, char *err, size_t en) {
   }
   int a = w_mem_new(1), b = w_mem_new(1);
   w_mem_end(a)->peer = b; w_mem_end(b)->peer = a;
+  w_mem_end(a)->host = w_strdup(host); w_mem_end(b)->host = w_strdup(host);
+  w_mem_end(a)->port = w_mem_end(b)->port = port;
   if (l->nback == l->cback) { l->cback = l->cback ? l->cback * 2 : 8; l->back = (int *)w_realloc(l->back, sizeof(int) * (size_t)l->cback); }
   l->back[l->nback++] = b;
   w_fd_event(lf, 1, 0);
@@ -4718,13 +4921,14 @@ static int w_mem_accept(int fd) {
 static ssize_t w_mem_read(int fd, char *b, size_t n) {
   WMemEnd *e = w_mem_end(fd);
   if (e->shut) return 0;
+  if (e->reset) { errno = ECONNRESET; return -1; }
   if (e->n == 0) {
-    if (e->peer < 0) return 0;
-    errno = EAGAIN;
-    return -1;
+    if (w_mem_ended(e)) return 0;
+    if (e->n == 0) { errno = EAGAIN; return -1; }
   }
   if (n > e->n) n = e->n;
-  bool full = e->n == W_MEM_CAP;
+  if (w_mem_pieces && n > (size_t)w_mem_pieces) n = (size_t)w_mem_pieces;
+  bool full = e->n + e->late == W_MEM_CAP;
   memcpy(b, e->buf + e->at, n);
   e->at += n; e->n -= n;
   if (full && e->peer >= 0) w_fd_event(e->peer, 0, 1);
@@ -4732,15 +4936,25 @@ static ssize_t w_mem_read(int fd, char *b, size_t n) {
 }
 static ssize_t w_mem_write(int fd, const char *b, size_t n) {
   WMemEnd *e = w_mem_end(fd);
+  if (e->reset) { errno = ECONNRESET; return -1; }
+  if (!e->shut && e->peer < 0 && w_mem_arrive(e)) return (ssize_t)n;   /* gone, but it cannot know yet */
   if (e->shut || e->peer < 0) { errno = EPIPE; return -1; }
   if (n == 0) return 0;
   WMemEnd *p = w_mem_end(e->peer);
-  if (p->n == W_MEM_CAP) { errno = EAGAIN; return -1; }
+  w_mem_arrive(p);
+  size_t held = p->n + p->late;
+  if (held == W_MEM_CAP) { errno = EAGAIN; return -1; }
   if (!p->buf) p->buf = (char *)w_raw(W_MEM_CAP);
-  if (p->at + p->n + n > W_MEM_CAP) { memmove(p->buf, p->buf + p->at, p->n); p->at = 0; }
-  if (n > W_MEM_CAP - p->n) n = W_MEM_CAP - p->n;
-  memcpy(p->buf + p->at + p->n, b, n);
-  p->n += n;
+  if (p->at + held + n > W_MEM_CAP) { memmove(p->buf, p->buf + p->at, held); p->at = 0; }
+  if (n > W_MEM_CAP - held) n = W_MEM_CAP - held;
+  memcpy(p->buf + p->at + held, b, n);
+  int64_t at = w_mem_when(p);
+  if (!at) p->n += n;
+  else {
+    if (p->nway == p->cway) { p->cway = p->cway ? p->cway * 2 : 8; p->way = (WMemLate *)w_realloc(p->way, sizeof(WMemLate) * (size_t)p->cway); }
+    p->way[p->nway++] = (WMemLate){ n, at };
+    p->late += n;
+  }
   w_fd_event(e->peer, 1, 0);
   return (ssize_t)n;
 }
@@ -4750,13 +4964,18 @@ static void w_mem_shut(int fd) {
   WMemEnd *e = w_mem_end(fd);
   if (e->shut) return;
   e->shut = true;
-  if (e->peer >= 0) { int p = e->peer; e->peer = -1; w_mem_end(p)->peer = -1; w_fd_event(p, 1, 1); }
+  if (e->peer >= 0) {
+    int p = e->peer;
+    e->peer = -1; w_mem_end(p)->peer = -1;
+    w_mem_end(p)->end_at = w_mem_when(w_mem_end(p));
+    w_fd_event(p, 1, 1);
+  }
   while (e->nback > 0) w_sock_release_fd(e->back[--e->nback]);
 }
 static void w_mem_free(int fd) {
   w_mem_shut(fd);
   WMemEnd *e = w_mem_end(fd);
-  free(e->buf); free(e->host); free(e->back);
+  free(e->buf); free(e->host); free(e->back); free(e->way);
   memset(e, 0, sizeof *e);
 }
 static WFdState *w_fd_state(int fd) { return w_is_mem(fd) ? &w_mem_end(fd)->st : &w_fds[fd]; }
@@ -4868,6 +5087,12 @@ W_RT int w_wait_fd(int fd, int write) { return w_wait_fd_until(fd, write, 0); }
 W_RT int w_wait_fd_until(int fd, int write, int64_t at) {
   if (fd < 0 || (fd >= W_MAX_FD && !w_is_mem(fd))) return -1;
   int outside = w_is_mem(fd) ? 0 : 1;   /* a test's own network: only its tasks can wake this one */
+  bool arrives = false;
+  if (!outside && !write) {   /* or data that `Faults` made late */
+    int64_t next = w_mem_arrive(w_mem_end(fd));
+    if (w_mem_end(fd)->n) return 0;
+    if (next && next != W_MEM_NEVER && (!at || next < at)) { at = next; arrives = true; }
+  }
   pthread_once(&w_poll_once, w_poll_start);
   WFdState *st = w_fd_state(fd);
   w_fd_lock(st);
@@ -4895,7 +5120,7 @@ W_RT int w_wait_fd_until(int fd, int write, int64_t at) {
   WSel **tslot = write ? &st->wt : &st->rt;
   if (*ready) { *ready = 0; w_fd_unlock(st); return 0; }
   if (*slot) { w_fd_unlock(st); return -1; }
-  if (at && w_mono_ns() >= at) { w_fd_unlock(st); return -4; }
+  if (at && w_mono_ns() >= at) { w_fd_unlock(st); return arrives ? 0 : -4; }
   WSel tok;
   WTimer t;
   if (!w_wait_begin(&tok)) { w_fd_unlock(st); return -2; }
@@ -4916,7 +5141,7 @@ W_RT int w_wait_fd_until(int fd, int write, int64_t at) {
     w_fd_lock(st);
     if (*tslot == &tok) { *slot = NULL; *tslot = NULL; }
     w_fd_unlock(st);
-    return fired == 1 ? -4 : -2;
+    return fired != 1 ? -2 : arrives ? 0 : -4;
   }
   return 0;
 }
@@ -5210,6 +5435,7 @@ W_RT WIo Cap_net_connect(WCap *n, WStr *addr) {
   /* each address in turn, as the resolver ordered them (IPv6 first where
      the host has a route for it); the last failure is the error */
   int fd = w_mem_net ? w_mem_connect(h, port, err, sizeof err) : -1;
+  if (fd == -2) w_cancel_unwind();
   for (struct addrinfo *a = res; a && fd < 0; a = a->ai_next) {
     if (a->ai_family != AF_INET && a->ai_family != AF_INET6) continue;
     fd = w_connect_one(a, err, sizeof err);
@@ -5224,6 +5450,7 @@ W_RT WIo Cap_net_connect(WCap *n, WStr *addr) {
   return io_ok_ptr(c);
 }
 W_RT ssize_t w_conn_step(WCap *c, int fd, int wr, char *buf, size_t n, int *dir, char *err, size_t en) {
+  if (!wr && w_mem_pieces && n > (size_t)w_mem_pieces) n = (size_t)w_mem_pieces;
   if (c->tls) return w_tls_step(c, wr, buf, n, dir, err, en);
   for (;;) {
 #if defined(__linux__) && !defined(W_TSAN)
@@ -5596,7 +5823,7 @@ static int w_mem_bio_write(BIO *b, const char *p, int n) {
 static long w_mem_bio_ctrl(BIO *b, int cmd, long n, void *p) {
   (void)n; (void)p;
   if (cmd == BIO_CTRL_FLUSH) return 1;
-  if (cmd == BIO_CTRL_EOF) { WMemEnd *e = w_mem_end((int)(intptr_t)BIO_get_data(b)); return e->n == 0 && (e->shut || e->peer < 0); }
+  if (cmd == BIO_CTRL_EOF) return w_mem_ended(w_mem_end((int)(intptr_t)BIO_get_data(b)));
   return 0;
 }
 static VTls *w_mem_tls(VTls *t, int fd) {

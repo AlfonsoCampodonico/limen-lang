@@ -1038,7 +1038,7 @@ W_RT void w_dyn_kids(void *o);
 
 /* ---------- capabilities ---------- */
 
-enum { CAP_ROOT, CAP_NET, CAP_FS, CAP_STDOUT, CAP_CLOCK, CAP_LISTEN, CAP_LISTENER, CAP_CONN, CAP_RAND, CAP_STDIN, CAP_ENV, CAP_EXEC, CAP_FOREIGN, CAP_STDERR, CAP_REVOKER, CAP_SIGNALS, CAP_UDP_CONN, CAP_UDP_LISTENER, CAP_UDP_PEER, CAP_UI };
+enum { CAP_ROOT, CAP_NET, CAP_FS, CAP_STDOUT, CAP_CLOCK, CAP_LISTEN, CAP_LISTENER, CAP_CONN, CAP_RAND, CAP_STDIN, CAP_ENV, CAP_EXEC, CAP_FOREIGN, CAP_STDERR, CAP_REVOKER, CAP_SIGNALS, CAP_UDP_CONN, CAP_UDP_LISTENER, CAP_UDP_PEER, CAP_UI, CAP_FAULTS };
 typedef struct WCap WCap;
 /* A revocation switch (`x.revocable()`): once `off`, every capability made
    from it, narrowed from those or obtained through them, is withdrawn.
@@ -1135,6 +1135,17 @@ W_TLS_FN uint64_t w_rand_u64(const char *where);
 W_RT int64_t Cap_rand_int(int64_t lo, int64_t hi, const char *where);
 W_RT double Cap_rand_float(void);
 W_RT WStr *Cap_rand_bytes(int64_t n, const char *where);
+/* a test's `Faults`: what goes wrong on its virtual Fs, Net and Listen */
+W_RT void Cap_faults_disk_space(int64_t bytes, const char *where);
+W_RT void Cap_faults_fs(WStr *op, WStr *path, WStr *message, const char *where);
+W_RT void Cap_faults_fs_at(int64_t n, WStr *message, const char *where);
+W_RT int64_t Cap_faults_fs_count(void);
+W_RT void Cap_faults_refuse(WStr *addr, const char *where);
+W_RT void Cap_faults_reset(WStr *addr, const char *where);
+W_RT void Cap_faults_silent(WStr *addr, const char *where);
+W_RT void Cap_faults_delay(WStr *addr, int64_t ms, const char *where);
+W_RT void Cap_faults_pieces(int64_t n, const char *where);
+W_RT void Cap_faults_clear(void);
 W_RT L_Str *Cap_args(void);
 W_RT WStr *Cap_env_get(WCap *env, WStr *name, bool *ok);
 
