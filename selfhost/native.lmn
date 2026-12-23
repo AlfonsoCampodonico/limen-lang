@@ -2808,8 +2808,10 @@ fn bytes_of(self: Builder, path: Str) -> Result[Bytes, Str] {
 pub fn link_units(self: Builder, objs: List[Str], tls_libs: List[Str], libs: List[Str], exe: Str, dsym: Bool) -> Result[(), Str] {
     let n = self.setting
     let flags = self.link_flags(libs)?
-    match self.known_libraries(tls_libs + flags) {
-        Some(more) if self.links_itself() => match self.link_itself(objs, exe, more) {
+    // the `ui` module's part is an object of its own
+    let is_object = |f: Str| f.ends_with(".o")
+    match self.known_libraries((tls_libs + flags).filter(|f| !is_object(f))) {
+        Some(more) if self.links_itself() => match self.link_itself(objs + flags.filter(is_object), exe, more) {
             Ok(_) => {
                 if dsym && self.on_mac() && self.developer_tools() {
                     let _ = self.exec.run("/usr/bin/dsymutil", [exe])
