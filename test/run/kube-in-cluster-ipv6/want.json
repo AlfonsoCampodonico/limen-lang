@@ -1,7 +1,7 @@
 {
   "kind": "out",
   "file": "kube-in-cluster-ipv6.lmn",
-  "grants": ["net=127.0.0.1", "listen=127.0.0.1:44179", "env=KUBERNETES_SERVICE_HOST", "env=KUBERNETES_SERVICE_PORT", "fs=@FIXTURE@"],
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:23012", "env=KUBERNETES_SERVICE_HOST", "env=KUBERNETES_SERVICE_PORT", "fs=@FIXTURE@"],
   "args": [],
   "env": {"KUBERNETES_SERVICE_HOST": "::1", "KUBERNETES_SERVICE_PORT": "6443"},
   "stdout": "Denied(\"net: [::1]:6443 is not granted\")\n",

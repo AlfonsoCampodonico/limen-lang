@@ -2,9 +2,9 @@
   "kind": "out",
   "file": "kube-config-presenting.lmn",
   "server": "sh @TEST@/tls/s_server.sh",
-  "grants": ["net=127.0.0.1", "listen=127.0.0.1:38171", "env=KUBERNETES_SERVICE_HOST", "env=KUBERNETES_SERVICE_PORT", "fs=@FIXTURE@"],
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:23007", "env=KUBERNETES_SERVICE_HOST", "env=KUBERNETES_SERVICE_PORT", "fs=@FIXTURE@"],
   "args": ["@PORT@"],
-  "env": {"KUBERNETES_SERVICE_HOST": "127.0.0.1", "KUBERNETES_SERVICE_PORT": "38171"},
+  "env": {"KUBERNETES_SERVICE_HOST": "127.0.0.1", "KUBERNETES_SERVICE_PORT": "23007"},
   "stdout": "page\nrefused\npage\n",
   "stderr": "",
   "exit": 0
