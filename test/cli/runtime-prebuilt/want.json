@@ -56,6 +56,49 @@
       "stdout": "ends with 7\n7\nerror: asked to\n1\n"
     },
     {
+      "name": "nor does a program that uses SQLite, OpenSSL and what the compiler once left to C",
+      "only": "linux",
+      "run": [
+        "sh",
+        "-c",
+        "unset CC; l=$(command -v limen); rm -rf own-cache; for m in --dev --quick; do PATH=/none \"$l\" build $m library.lmn -o p1 && ./p1; done"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "exit": 0,
+      "stdout": "16 nothing came 2.25 48\n16 nothing came 2.25 48\n"
+    },
+    {
+      "name": "nor do limen run and limen test",
+      "only": "linux",
+      "run": [
+        "sh",
+        "-c",
+        "unset CC; l=$(command -v limen); rm -rf own-cache; PATH=/none \"$l\" run main.lmn; echo $?; PATH=/none \"$l\" test tests.lmn > out; tail -n 1 out | sed 's/ (.*//'"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "exit": 0,
+      "stdout": "ends with 7\n7\n4 tests, 1 failed\n",
+      "stderr": ""
+    },
+    {
+      "name": "a program with vectors says that it needs one, and limen run interprets it",
+      "only": "linux",
+      "run": [
+        "sh",
+        "-c",
+        "unset CC; l=$(command -v limen); rm -rf own-cache; PATH=/none \"$l\" build --dev vector.lmn -o p1 2>&1; echo $?; PATH=/none \"$l\" run vector.lmn 2>&1; PATH=/none \"$l\" build main.lmn -o p1 2>&1; echo $?"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "exit": 0,
+      "stdout": "limen: a program that uses `Simd` or calls C libraries needs a C compiler, and `cc` is not on the PATH: install one or set CC\n2\nlimen: no C compiler (`cc`), which this program needs, so it is interpreted, as `limen eval` does\n20\nlimen: this build needs a C compiler, and `cc` is not on the PATH: install one or set CC\nlimen: a `--quick` or `--dev` build needs none\n2\n"
+    },
+    {
       "name": "LIMEN_LINK=cc has it link",
       "only": "linux",
       "run": [

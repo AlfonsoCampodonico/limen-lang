@@ -1473,7 +1473,7 @@ fn float_of_bits(n: Int) -> Float32 {
     } else {
         limen_float_from_bits((if e == 255 { 0x7ff } else { e + 896 }) << 52 | m << 29)
     }
-    (if n >> 31 & 1 == 1 { -size } else { size }).to_float32()
+    if n >> 31 & 1 == 1 { -size } else { size }.to_float32()
 }
 
 // A `FLOAT` as the server writes it in text, with 6 digits, when that is

@@ -1,0 +1,4 @@
+fn main(root: Root) {
+    let v: Simd[Int, 4] = simd([1, 2, 3, 4])
+    root.stdout.print("{(v + v).sum()}")
+}
