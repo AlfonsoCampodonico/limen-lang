@@ -1,0 +1,16 @@
+use log
+use time
+
+// What a line escapes, wherever in the text it stands, and what it leaves.
+fn main(root: Root) {
+    let out = root.stdout
+    let odd = ["", "\"", "\\", "\n", "\r", "\t", "\u{1}\u{1f}", "\u{7f}", "\u{80}é日🎉", "a\"b\\c", "\n\nend", "start\t", "long enough text, then \u{0} and more of it"]
+    for s in odd {
+        out.print(log.format_line(log.Json, None, log.Info, s, [(s, s)]))
+        out.print(log.format_line(log.Text, None, log.Warn, s, [(s, s)]))
+    }
+    // years of more or fewer than four digits go the long way round
+    for t in [0ms, 999ms, -62167219200001ms, -62167219200000ms, 253402300799999ms, 253402300800000ms] {
+        out.print(time.iso(t))
+    }
+}

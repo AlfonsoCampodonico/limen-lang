@@ -14,6 +14,10 @@
 // each block with the codes that make it smallest: Huffman codes made for
 // the block, the fixed ones, or none (stored).
 
+foreign "limen" {
+    fn limen_crc32(crc: Int, data: Bytes) -> Int
+}
+
 // A compression level: 0 stores, 1 is fastest, 9 compresses most.
 pub type Level = Int where 0..=9
 
@@ -267,6 +271,16 @@ pub fn crc32(data: Bytes) -> Int {
 // The CRC-32 of what came before and then `data`, from `crc`, the CRC-32
 // of what came before (0 at the start): for data that arrives in pieces.
 pub fn crc32_more(crc: Int, data: Bytes) -> Int {
+    let quick = limen_crc32(crc, data)
+    if quick >= 0 {
+        return quick
+    }
+    crc32_by_hand(crc, data)
+}
+
+// `crc32_more` for short data, and where the processor has no instructions
+// for it.
+fn crc32_by_hand(crc: Int, data: Bytes) -> Int {
     let table = crc_table()
     let mut c = crc ^ 0xffff_ffff
     for i in 0..<data.len() {
