@@ -430,10 +430,22 @@ pub fn short(body: Span) -> Bool {
     body.hi - body.lo <= 160
 }
 
+// Whether `name` is a conversion written for a type (derive.lmn), such as
+// `json.from$0a1b2c3d4e5f`: it ends with a digest of the type (derive.tag).
+fn converts(name: Str) -> Bool {
+    match name.last_index_of("$") {
+        Some(i) => name.len() - i == 13 && name.slice(i + 1, name.len()).bytes().all(|b| b >= 48 && b <= 57 || b >= 97 && b <= 102),
+        None => false,
+    }
+}
+
 // Whether each module that calls `d` gets a copy of it. A `@const` function
-// has no code to inline.
+// has no code to inline. A conversion's span is that of the use it was
+// written for, whatever its size, and it brings those of every type inside
+// its own: its module's unit has it, so an edit to a module that uses it
+// does not compile them all again.
 pub fn copied(d: FnDecl) -> Bool {
-    d.generics.is_empty() && short(d.body.span) && d.foreign.is_none() && d.test.is_none() && d.konst.is_none() && d.name != "main"
+    d.generics.is_empty() && short(d.body.span) && !converts(d.name) && d.foreign.is_none() && d.test.is_none() && d.konst.is_none() && d.name != "main"
 }
 
 pub struct Field {
