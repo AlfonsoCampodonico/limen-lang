@@ -1,0 +1,76 @@
+// The stores of the session module, against real servers.
+use http
+use mysql
+use postgres
+use redis
+use secret
+use session
+use sql
+
+fn send(method: Str, cookie: Str, site: Str = "same-origin") -> http.Request {
+    http.new_request(method, "/", [http.Header { name: "Cookie", value: cookie }, http.Header { name: "Sec-Fetch-Site", value: site }])
+}
+
+fn cookie(r: Result[http.Response, IoError]) -> Str {
+    match r {
+        Ok(r) => (r.header("set-cookie") ?? "none").split(";")[0],
+        Err(e) => e.message(),
+    }
+}
+
+fn try_it(rand: Rand, clock: Clock, store: session.Store) -> Str {
+    let s = session.new(store, rand, clock)
+    let out = http.redirect("/")
+    let made = group g {
+        for _ in 0..<4 {
+            g.go(|| s.setup())
+        }
+    }
+    let ada = cookie(s.start(send("POST", ""), "ada", out))
+    let phone = cookie(s.start(send("POST", ""), "ada", out))
+    let odd = cookie(s.start(send("POST", ""), "ADA", out))
+    let spaced = cookie(s.start(send("POST", ""), "ada ", out))
+    let long = "é 'x\" $1 ?{(0..<100).map(|_| "ab").join("")}"
+    let named = cookie(s.start(send("POST", ""), long, out))
+    let who = |c: Str| s.user(send("POST", c))
+    let mut lines = ["{made} {who(ada)} {who(phone)} {who(odd)} {who(spaced)} {who(named) == Ok(Some(long))} {who("")}"]
+    let moved = cookie(s.start(send("POST", ada), "ada", out))
+    lines.push("again {who(ada)} {who(moved)}")
+    let _ = s.end(send("POST", moved), out)
+    lines.push("out {who(moved)} {who(phone)}")
+    lines.push("all {s.end_all("ada")} {who(phone)} {who(odd)} {who(spaced)}")
+    lines.push("nobody {s.end_all("nobody")} {s.setup()}")
+    let short = session.new(store, rand, clock, lasts: 400ms)
+    let brief = cookie(short.start(send("POST", ""), "bo", out))
+    let before = short.user(send("GET", brief))
+    clock.sleep(500ms)
+    lines.push("ends {before} {short.user(send("GET", brief))} {who(odd)}")
+    let many = group g {
+        for i in 0..<200 {
+            g.go(|| {
+                let c = cookie(short.start(send("POST", ""), "u{i % 10}", out))
+                let there = short.user(send("GET", c)).is_ok()
+                clock.sleep(420ms)
+                there && s.start(send("POST", ""), "v", out).is_ok()
+            })
+        }
+    }
+    lines.push("many {many.all(|x| x)}")
+    lines.join("\n")
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let say = |name: Str, store: session.Store| root.stdout.print("{name}\n{try_it(root.rand, root.clock, store)}")
+    say("memory", session.in_memory())
+    say("sqlite", sql.sessions(sql.memory()?))
+    let pg = postgres.pool(root.net, root.rand, "postgres://app:secret@127.0.0.1:PGPORT/app?sslmode=disable", 8)?
+    say("postgres", postgres.sessions(pg))
+    let left = postgres.using(pg, |db| db.query_one(postgres"SELECT count(*) AS n FROM limen_sessions WHERE owner LIKE 'u%'"))?
+    root.stdout.print("left {left.flat_map(|r| r.int("n"))}")
+    say("mysql", mysql.sessions(mysql.pool(root.net, root.rand, "mysql://app:secret@127.0.0.1:MYSQLPORT/app?ssl-mode=disabled", 8, weak_login: true)?))
+    say("mariadb", mysql.sessions(mysql.pool(root.net, root.rand, "mysql://app:secret@127.0.0.1:MARIAPORT/app?ssl-mode=disabled", 8, weak_login: true)?))
+    let cache = redis.pool(root.net, "127.0.0.1:REDISPORT", 8)?
+    say("redis", redis.sessions(cache))
+    root.stdout.print("left {redis.using(cache, |c| c.run(["KEYS", "limen:session*:u*"]))?}")
+    Ok(())
+}

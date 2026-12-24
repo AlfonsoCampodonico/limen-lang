@@ -19,6 +19,7 @@
 // request and its reply. For a server, `redis.pool` opens a few and
 // `redis.using(pool, |c| ...)` lends one to each request.
 use secret
+use session
 
 // The runtime's look at a connection nobody is reading: 1 while it is open
 // and the server has sent nothing.
@@ -331,4 +332,51 @@ fn is_cut(self: Client) -> Bool {
     let was = (self.waits)(1)
     let _ = (self.waits)(was)
     was == 1
+}
+
+// ---------- sessions ----------
+
+// Sessions kept in Redis, for `session.new`: the user of session ID at
+// `limen:session:ID`, which expires with it, and the ids of a user's
+// sessions at `limen:sessions:USER`, by when they expire.
+pub fn sessions(pool: Chan[Client]) -> session.Store {
+    session.Store {
+        setup: || Ok(()),
+        save: |id, user, expires, now| using(pool, |c| {
+            let theirs = "limen:sessions:" + user
+            // listed first, so that no session can be missing from the list
+            c.run(["ZADD", theirs, expires.value().to_str(), id])?
+            c.run(["ZREMRANGEBYSCORE", theirs, "-inf", now.value().to_str()])?
+            c.run(["SET", "limen:session:" + id, "{expires.value()} {user}", "PX", (expires - now).value().max(1).to_str()])?
+            let last = c.run(["ZREVRANGE", theirs, "0", "0"])?
+            // the list lasts as long as the last of them
+            if let Many([Bulk(last)]) = last && last == id {
+                c.run(["PEXPIREAT", theirs, expires.value().to_str()])?;
+            }
+            Ok(())
+        }),
+        find: |id| using(pool, |c| {
+            let Some(kept) = c.get("limen:session:" + id)? else { return Ok(None) }
+            let at = kept.index_of(" ") ?? 0
+            Ok(Some((kept.slice(at + 1, kept.len()), (kept.slice(0, at).parse_int() ?? 0) * 1ms)))
+        }),
+        remove: |id| using(pool, |c| c.del("limen:session:" + id).map(|_| ())),
+        remove_user: |user| using(pool, |c| {
+            let theirs = "limen:sessions:" + user
+            match c.run(["ZRANGE", theirs, "0", "-1"])? {
+                Many(ids) => {
+                    for id in ids {
+                        if let Bulk(id) = id {
+                            c.del("limen:session:" + id)?;
+                        }
+                    }
+                },
+                r => {
+                    return Err(unexpected("ZRANGE", r))
+                },
+            }
+            c.del(theirs)?
+            Ok(())
+        }),
+    }
 }
