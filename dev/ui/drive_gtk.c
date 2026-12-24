@@ -19,7 +19,10 @@
      of the menu the other button brought up    nvN KEY a key, as Pressed has
      it, with S- for shift, A- for alt or C- for Ctrl or Command before it
      m I choose line I of the menus, or on macOS the one that says I
-     b I press button I of the toolbar
+     b I press button I of the toolbar, or on macOS the one that says I, a line of
+     a menu there too
+     W N the window N points wide, and what its toolbar then has no room for is
+     printed: on macOS
      f TEXT in the field over the sidebar, or f Down, Up, Enter or Escape there
      s I go to place I of the sidebar
      y NAME and Enter, for the place being named; y alone gives up
