@@ -1863,6 +1863,7 @@ pub fn encode[T](x: T) -> Result[Str, Str] {
     panic("toml.encode: the compiler writes this for each type")
 }
 
+// A value from its TOML text; Err says which field does not fit, and how.
 pub fn decode[T](s: Str) -> Result[T, Str] {
     panic("toml.decode: the compiler writes this for each type")
 }

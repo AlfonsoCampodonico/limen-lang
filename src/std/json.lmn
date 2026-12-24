@@ -1,5 +1,13 @@
-// JSON: parse text into a Value, turn a Value back into text, and read
-// fields out of it.
+// JSON: a type of your own to text and back, or a `Value` for text whose
+// shape is not known ahead.
+//
+//   struct Todo { id: Int, title: Str, done: Bool }
+//
+//   let t: Todo = json.decode(body)?
+//   let text = json.encode(t)                   // {"id":1,"title":"tea","done":false}
+//
+//   let v = json.parse(body)?
+//   v.get("title").flat_map(|x| x.as_str())     // Some("tea")
 use hex
 
 // The shortest decimal that reads back as `x`, positive and finite: its
@@ -46,6 +54,7 @@ pub struct Field {
     pub value: Value,
 }
 
+// One field of an object, for `Obj([json.field("id", Int(1))])`.
 pub fn field(key: Str, value: Value) -> Field {
     Field { key, value }
 }
@@ -76,6 +85,8 @@ pub fn at(self: Value, i: Int) -> Option[Value] {
     }
 }
 
+// The text of a `Str`; None for any other kind of value, as with the ones
+// below.
 pub fn as_str(self: Value) -> Option[Str] {
     match self {
         Str(s) => Some(s),
@@ -91,6 +102,7 @@ pub fn as_num(self: Value) -> Option[Float] {
     }
 }
 
+// A whole number, `3` or `3.0`.
 pub fn as_int(self: Value) -> Option[Int] {
     match self {
         Num(x) => if x == x.to_int().to_float() { Some(x.to_int()) } else { None },
@@ -106,6 +118,7 @@ pub fn as_bool(self: Value) -> Option[Bool] {
     }
 }
 
+// The items of an array.
 pub fn as_list(self: Value) -> Option[List[Value]] {
     match self {
         Arr(items) => Some(items),
@@ -1525,6 +1538,8 @@ pub fn encode[T](x: T) -> Str {
     panic("json.encode: the compiler writes this for each type")
 }
 
+// A value from its JSON text, as `encode` writes it; Err says which field
+// does not fit, and how.
 pub fn decode[T](s: Str) -> Result[T, Str] {
     panic("json.decode: the compiler writes this for each type")
 }

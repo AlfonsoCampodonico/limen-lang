@@ -3,8 +3,9 @@
 //
 // A doc comment is the block of `//` lines directly above an item, a struct
 // field, an enum variant or an interface method, with no blank line in
-// between. The comment block at the top of a file, followed by a blank line,
-// documents the module. Only `pub` items are documented unless `all` is set;
+// between. The comment block at the top of a file, followed by a blank line
+// or a `use`, documents the module. Lines indented by two or more spaces
+// under a blank line are code. Only `pub` items are documented unless `all` is set;
 // methods are listed under their type. Output is Markdown or one static
 // HTML page in the design shared with limen-lang.org (src/design, embedded
 // as the OCaml compiler's Design module has it). Files are only parsed, not
@@ -86,20 +87,67 @@ pub fn doc_above(text: Str, bs: List[Int], off: Int) -> Str {
     acc.reverse().join("\n")
 }
 
-// The comment block that opens the file, when a blank line separates it
-// from what follows.
+// The comment block that opens the file, when a blank line separates it from
+// what follows, or the file's first `use` does.
 fn module_comment(text: Str) -> Str {
     let mut acc: List[Str] = []
     for l in text.split("\n") {
         if is_comment_line(l) {
             acc.push(strip_comment(l))
-        } else if l.trim() == "" && !acc.is_empty() {
+        } else if (l.trim() == "" || l.starts_with("use ")) && !acc.is_empty() {
             return acc.join("\n")
         } else {
             return ""
         }
     }
     ""
+}
+
+fn indent(l: Str) -> Int {
+    l.bytes().take_while(|c| c == 32).len()
+}
+
+// `doc` with the code in it that is only indented, under a blank line or a
+// line that ends in a colon, put in a fence, which says it is code to
+// Markdown and to a page alike.
+pub fn fenced(doc: Str) -> Str {
+    let ls = doc.split("\n")
+    let mut out: List[Str] = []
+    // inside a fence the comment wrote itself
+    let mut open = false
+    let mut i = 0
+    while i < ls.len() {
+        let l = ls[i]
+        let after = i == 0 || ls[i - 1].trim() == "" || (ls[i - 1].ends_with(":") && !ls[i - 1].starts_with("- "))
+        if l.trim().starts_with("```") {
+            open = !open
+        } else if !open && after && l.trim() != "" && indent(l) >= 2 {
+            let mut end = i + 1
+            let mut j = i + 1
+            while j < ls.len() && (ls[j].trim() == "" || indent(ls[j]) >= 2) {
+                j = j + 1
+                if ls[j - 1].trim() != "" {
+                    end = j
+                }
+            }
+            let code = ls.skip(i).take(end - i)
+            let by = code.filter(|c| c.trim() != "").map(indent).min() ?? 0
+            if i > 0 && ls[i - 1].trim() != "" {
+                out.push("")
+            }
+            out.push("```limen")
+            out = out + code.map(|c| c.slice(by.min(c.len()), c.len()))
+            out.push("```")
+            if end < ls.len() && ls[end].trim() != "" {
+                out.push("")
+            }
+            i = end
+            continue
+        }
+        out.push(l)
+        i = i + 1
+    }
+    out.join("\n")
 }
 
 // ---------- signatures ----------
@@ -409,7 +457,7 @@ fn code_block(s: Str) -> Str {
 }
 
 fn para(d: Str) -> Str {
-    if d != "" { d + "\n\n" } else { "" }
+    if d != "" { fenced(d) + "\n\n" } else { "" }
 }
 
 fn md_members(title: Str, ms: List[Member]) -> Str {
@@ -471,44 +519,54 @@ pub fn escape(s: Str) -> Str {
     s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
 }
 
-// Doc text: paragraphs split at blank lines, `code` spans, fenced blocks.
+// Doc text: paragraphs split at blank lines, `code` spans, lists of `- `
+// items, and code (`fenced`).
 fn prose(s: Str) -> Str {
     let inline = |l: Str| l.split("`").with_index().map(|x| if x.0 % 2 == 1 { "<code>" + escape(x.1) + "</code>" } else { escape(x.1) }).join("")
     let mut out: List[Str] = []
+    // the lines of the open paragraph, or of the open list's items
     let mut cur: List[Str] = []
+    let mut items: List[Str] = []
     // a fenced block, as an example (loader.lmn's examples) is, stays as written
     let mut code: Option[List[Str]] = None
-    for l in s.split("\n") {
-        let fence = l.trim().starts_with("```")
+    let shown = |ls: List[Str]| "<pre><code>" + highlight(ls.join("\n")) + "</code></pre>\n"
+    for l in fenced(s).split("\n") + [""] {
+        let t = l.trim()
+        let fence = t.starts_with("```")
         match code {
             Some(ls) => {
                 if fence {
-                    out.push("<pre><code>" + escape(ls.join("\n")) + "</code></pre>\n")
+                    out.push(shown(ls))
                     code = None
                 } else {
                     code = Some(ls + [l])
                 }
             },
             None => {
-                if fence || l.trim() == "" {
-                    if !cur.is_empty() {
-                        out.push("<p>" + inline(cur.join(" ")) + "</p>\n")
-                        cur = []
-                    }
-                    if fence {
-                        code = Some([])
-                    }
-                } else {
-                    cur.push(l.trim())
+                let item = t.starts_with("- ")
+                if (fence || t == "" || item) && !cur.is_empty() {
+                    out.push("<p>" + inline(cur.join(" ")) + "</p>\n")
+                    cur = []
+                }
+                if (fence || t == "") && !items.is_empty() {
+                    out.push("<ul>\n" + items.map(|i| "<li>" + inline(i) + "</li>\n").join("") + "</ul>\n")
+                    items = []
+                }
+                if fence {
+                    code = Some([])
+                } else if item {
+                    items.push(t.slice(2, t.len()))
+                } else if t != "" && !items.is_empty() {
+                    let last = items.len() - 1
+                    items[last] = items[last] + " " + t
+                } else if t != "" {
+                    cur.push(t)
                 }
             },
         }
     }
-    if !cur.is_empty() {
-        out.push("<p>" + inline(cur.join(" ")) + "</p>\n")
-    }
     match code {
-        Some(ls) => out.push("<pre><code>" + escape(ls.join("\n")) + "</code></pre>\n"),
+        Some(ls) => out.push(shown(ls)),
         None => {},
     }
     out.join("")
