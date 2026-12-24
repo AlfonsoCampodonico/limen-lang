@@ -1,0 +1,31 @@
+use time
+
+pub enum Node {
+    Empty,
+    Obj(Int),
+    Leaf,
+}
+
+pub struct Local {
+    pub n: Int,
+}
+
+// a local, a parameter and a field may have the main file's names
+pub fn twice(helper: fn(Int) -> Int, n: Int) -> Int {
+    let mine = helper(n)
+    let other = |helper: Int| helper + mine
+    other(1)
+}
+
+pub fn nodes() -> List[Node] {
+    [Empty, Obj(3), Leaf]
+}
+
+pub fn generic[Mine](x: Mine) -> List[Mine] {
+    [x]
+}
+
+pub fn secs() -> Int {
+    let d = 2min
+    d.to(s).value()
+}

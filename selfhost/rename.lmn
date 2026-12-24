@@ -29,6 +29,7 @@ use ast
 use builtins
 use diag
 use embeds
+use prelude
 use release
 use units
 use walk
@@ -109,6 +110,28 @@ pub struct Context {
     // entry it is given, as `old$m`: `old(e)` is read as `{ let m = old$m;
     // e }` for those `e` reads (loader.contracts)
     pub olds: List[Str],
+    // the main file's items (outer_items), which keep their names, so a
+    // module that names one without qualifying it would reach it: each such
+    // name is reported. Empty for the main file itself.
+    pub outer: Map[Str, ast.Item],
+}
+
+// The items of `main` whose names mean nothing in a module that does not
+// have its own: its functions and types, but for those named like a
+// built-in one, which that module may mean.
+pub fn outer_items(main: Module) -> Map[Str, ast.Item] {
+    let known = builtins.functions() + builtins.type_names() + builtins.bounds() + prelude.type_names() + ["Out"]
+    let mut outer: Map[Str, ast.Item] = map()
+    for (n, i) in main.members.entries() {
+        match i {
+            IUnit(_) => {},
+            IFn(d) if d.test.is_some() => {},
+            _ => if !known.contains(n) {
+                outer[n] = i
+            },
+        }
+    }
+    outer
 }
 
 // A file `embed` read: the module (main for the main file), the path as
@@ -292,7 +315,7 @@ fn with_gens(cx: Context, gens: List[Str]) -> Context {
 
 fn within(cx: Context, m: Module, own: Map[Str, ast.Item], gens: List[Str]) -> Context {
     let mods = if m.path == cx.module.path { cx.mods } else { cx.views.get(m.path) ?? map() }
-    Context { module: m, mods, views: cx.views, own, gens, found: cx.found, trusted: cx.trusted, olds: cx.olds }
+    Context { module: m, mods, views: cx.views, own, gens, found: cx.found, trusted: cx.trusted, olds: cx.olds, outer: cx.outer }
 }
 
 // The module `name` names here, if the file uses it.
@@ -337,6 +360,38 @@ fn no_member(mut st: State, m: Module, name: Str, span: ast.Span) {
     let exported = m.items.filter(|i| is_public(i) && !is_method(i)).map(item_name).sort()
     let d = diag.error("E0403", span, "module `{m.name}` has no `{name}`")
     st.fail(if exported.is_empty() { d } else { d.note("it exports: " + exported.join(", ")) })
+}
+
+pub fn is_type(i: ast.Item) -> Bool {
+    match i {
+        IFn(_) => false,
+        _ => true,
+    }
+}
+
+// Reports `name`, which nothing in this module is, when the main file has
+// it: a module sees its own names and, through `use`, other modules'.
+fn outside(mut st: State, cx: Context, name: Str, span: ast.Span, call: Bool = false) {
+    if ast.is_made(span) || cx.own.contains(name) {
+        return
+    }
+    let d = match cx.outer.get(name) {
+        Some(IFn(_)) if call => diag.error("E0101", span, "unknown name `{name}`").note("the main file has a function `{name}`, which a module cannot name: take it as a parameter, or move it to a module that both files `use`"),
+        Some(IStruct(_) | IEnum(_) | IIface(_) | IType(_)) if !call => diag.error("E0102", span, "unknown type `{name}`").note("the main file has a type `{name}`, which a module cannot name: move it to a module that both files `use`"),
+        _ => {
+            return
+        },
+    }
+    st.fail(d)
+}
+
+// The same for `name` before a `.`, as in `Shape.Dot`: a type, unless it is
+// a local or one of this module's variants.
+fn outside_enum(mut st: State, cx: Context, locals: List[Str], r: ast.Expr) {
+    match r.desc {
+        EVar(n) if !locals.contains(n) && !cx.module.variants.contains(n) => outside(mut st, cx, n, r.span),
+        _ => {},
+    }
 }
 
 fn unknown_module(mut st: State, name: Str, span: ast.Span) {
@@ -401,7 +456,10 @@ pub fn ty(mut st: State, cx: Context, seen: List[Str], t: ast.TyExpr) -> ast.TyE
                         Some(IType(alias)) if alias.refine.is_some() => named(t, args, qual(cx.module, n)),
                         Some(IType(alias)) => expand(mut st, cx, seen, cx.module, alias, args, t),
                         Some(IStruct(_) | IEnum(_) | IIface(_)) => named(t, args, qual(cx.module, n)),
-                        _ => named(t, args, n),
+                        _ => {
+                            outside(mut st, cx, n, t.span)
+                            named(t, args, n)
+                        },
                     }
                 },
             }
@@ -749,7 +807,10 @@ fn pat(mut st: State, cx: Context, locals: List[Str], p: ast.Pat) -> ast.Pat {
             } else {
                 match cx.own.get(q) {
                     Some(IEnum(_)) => qual(cx.module, q),
-                    _ => q,
+                    _ => {
+                        outside(mut st, cx, q, p.span)
+                        q
+                    },
                 }
             }
             { p with desc: PVariant(Some(q), v, ps) }
@@ -833,6 +894,9 @@ pub fn expr(mut st: State, cx: Context, locals: List[Str], e: ast.Expr) -> ast.E
                 _ if cx.module.name != "" && !is_module(cx, locals, n) && builtins.functions().contains(n) => set(e, EVar(builtins.marked(n))),
                 _ => {
                     if !is_module(cx, locals, n) {
+                        if !cx.module.variants.contains(n) {
+                            outside(mut st, cx, n, e.span, call: true)
+                        }
                         return e
                     }
                     st.fail(diag.error("E0404", e.span, "module `{n}` is not a value; use one of its items, such as `{n}.name`"))
@@ -1293,6 +1357,7 @@ fn method(mut st: State, cx: Context, locals: List[Str], e: ast.Expr, r: ast.Exp
                 },
                 _ => exprs(mut st, cx, locals, args),
             }
+            outside_enum(mut st, cx, locals, r)
             let r = expr(mut st, cx, locals, r)
             set(e, EMethod(r, name, nsp, args))
         },
@@ -1304,6 +1369,8 @@ fn method(mut st: State, cx: Context, locals: List[Str], e: ast.Expr, r: ast.Exp
 // checker reports it if it is taken as a value.
 fn unit_as_value(mut st: State, cx: Context, locals: List[Str], a: ast.Expr) -> ast.Expr {
     match a.desc {
+        // a unit alone: not the main file's function of that name
+        EVar(n) if !locals.contains(n) && !cx.own.contains(n) && !is_module(cx, locals, n) => a,
         EField(ast.Expr { desc: EVar(m), .. }, n, _) if is_module(cx, locals, m) => match cx.mods.get(m) {
             Some(d) if !d.members.contains(n) && !d.variants.contains(n) => {
                 // says so when the unit is private
@@ -1390,6 +1457,7 @@ fn field(mut st: State, cx: Context, locals: List[Str], e: ast.Expr, r: ast.Expr
         },
         EVar(en) if own_enum(cx, locals, en) => set(e, EField({ r with desc: EVar(qual(cx.module, en)) }, name, nsp)),
         _ => {
+            outside_enum(mut st, cx, locals, r)
             let r = expr(mut st, cx, locals, r)
             set(e, EField(r, name, nsp))
         },
@@ -1421,7 +1489,10 @@ fn struct_name(mut st: State, cx: Context, locals: List[Str], n: Str, span: ast.
         },
         None => match cx.own.get(n) {
             Some(IStruct(_)) => qual(cx.module, n),
-            _ => n,
+            _ => {
+                outside(mut st, cx, n, span)
+                n
+            },
         },
     }
 }

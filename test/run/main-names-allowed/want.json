@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "main-names-allowed.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "9 [Empty, Obj(3), Leaf] [Mine { n: 1 }]\n120 1 Empty { n: 1 } Obj { n: 2 } Local { n: 3 } lib.Local { n: 4 }\n[1,2]\n",
+  "stderr": "",
+  "exit": 0
+}

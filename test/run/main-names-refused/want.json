@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "main-names-refused.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0101", "E0101", "E0102", "E0102", "E0102", "E0102"]
+}

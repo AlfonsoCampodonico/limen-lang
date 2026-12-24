@@ -1,0 +1,25 @@
+pub fn call() -> Int {
+    helper()
+}
+
+pub fn value() -> Int {
+    let f = helper
+    f()
+}
+
+pub fn typed(x: Mine) -> Int {
+    0
+}
+
+pub fn built() -> Int {
+    let m = Mine { a: 1 }
+    m.a
+}
+
+pub fn variant() -> Str {
+    "{Shape.Dot}"
+}
+
+pub fn bounded[T: Named](x: T) -> Str {
+    x.name()
+}

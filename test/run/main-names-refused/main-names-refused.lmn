@@ -1,0 +1,19 @@
+// A module cannot name what the main file declares.
+use lib
+
+struct Mine {
+    a: Int,
+}
+
+enum Shape {
+    Dot,
+    Line,
+}
+
+interface Named {
+    fn name(self) -> Str
+}
+
+fn helper() -> Int { 5 }
+
+fn main(root: Root) { root.stdout.print("{lib.call()}") }
