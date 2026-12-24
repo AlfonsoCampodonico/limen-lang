@@ -24,3 +24,14 @@ back it up and when to extend it. The apt repository is
 GitHub Pages; each release replaces its one commit. `linux.sh`, `macos.sh` and
 `wasm.sh` still build one platform each. The book's release page and
 playground are updated by hand.
+
+## npm
+
+`limen-lang` on npm is the compiler and the Vite plugin in `npm/`, with a
+package for each platform beside it. After a release, from the same archives:
+
+```sh
+node npm/pack.mjs dist-release     # writes dist-npm/, and prints what to publish
+```
+
+Run the `npm publish` commands it prints, in that order.

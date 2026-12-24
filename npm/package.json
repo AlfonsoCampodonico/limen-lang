@@ -1,0 +1,19 @@
+{
+  "name": "limen-lang",
+  "version": "0.0.0",
+  "description": "The Limen compiler, and a Vite plugin to import Limen from JavaScript and TypeScript",
+  "homepage": "https://limen-lang.org",
+  "repository": { "type": "git", "url": "git+https://github.com/AlfonsoCampodonico/limen-lang.git", "directory": "npm" },
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "engines": { "node": ">=20.19" },
+  "bin": { "limen": "bin.js" },
+  "exports": {
+    ".": { "types": "./index.d.ts", "default": "./index.js" },
+    "./vite": { "types": "./vite.d.ts", "default": "./vite.js" }
+  },
+  "files": ["bin.js", "index.js", "index.d.ts", "vite.js", "vite.d.ts", "zig.js"],
+  "dependencies": { "binaryen": "134.0.0" },
+  "peerDependencies": { "vite": ">=6" },
+  "peerDependenciesMeta": { "vite": { "optional": true } }
+}

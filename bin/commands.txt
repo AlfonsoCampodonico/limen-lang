@@ -1,5 +1,5 @@
 Build and run
-new	Create a project: a program, a website, an API or a Kubernetes operator.	DIR [--web | --api | --operator]
+new	Create a project: a program, a website, an API, an API with a TypeScript page or a Kubernetes operator.	DIR [--web | --api | --app | --operator]
 run	Build and run a program.	FILE [OPTIONS] [-- ARGS...]
 build	Compile a program to an executable or C.	FILE [-o OUT] [--dev | --quick] [--target PLATFORM] [--emit-c]
 eval	Run a program in the interpreter.	FILE [-- ARGS...]

@@ -1,0 +1,68 @@
+// The API. Its types and routes are also the page's: web/src/api.ts is written
+// from them, and a test in main.lmn says when it is out of date.
+use api
+use shape
+use sql
+
+pub type Title = Str where len 1..=200
+
+@derive(shape)
+pub struct Todo {
+    pub id: Int,
+    pub title: Title,
+    pub done: Bool,
+}
+
+@derive(shape)
+pub struct NewTodo {
+    pub title: Title,
+}
+
+// A field left out stays as it is.
+@derive(shape)
+pub struct Change {
+    pub title: Option[Title],
+    pub done: Option[Bool],
+}
+
+fn find(db: sql.Db, id: Int) -> Result[Todo, api.Fail] {
+    match db.one(sql"SELECT * FROM todos WHERE id = {id}")? {
+        Some(t) => Ok(t),
+        None => Err(api.fault(404, "no such todo")),
+    }
+}
+
+fn add(db: sql.Db, new: NewTodo) -> Result[Todo, api.Fail] {
+    db.exec(sql"INSERT INTO todos (title) VALUES ({new.title})")?
+    find(db, db.last_id()?)
+}
+
+fn change(db: sql.Db, id: Int, c: Change) -> Result[Todo, api.Fail] {
+    db.exec(sql"UPDATE todos SET title = coalesce({c.title}, title), done = coalesce({c.done}, done) WHERE id = {id}")?
+    find(db, id)
+}
+
+fn remove(db: sql.Db, id: Int) -> Result[(), api.Fail] {
+    db.exec(sql"DELETE FROM todos WHERE id = {id}")?
+    Ok(())
+}
+
+// Each is a method of the page's client: `await api.add({ title: "tea" })`.
+pub fn routes(db: sql.Db) -> List[api.Route] {
+    [
+        api.get("list", "/api/todos", shape.of(), |_| {
+            let all: List[Todo] = db.all(sql"SELECT * FROM todos ORDER BY id")?
+            Ok(all)
+        }),
+        api.post("add", "/api/todos", shape.of(), shape.of(), |_, new| add(db, new)),
+        api.patch("change", "/api/todos/:id", shape.of(), shape.of(), |c, to| change(db, c.int("id")?, to)),
+        api.delete("remove", "/api/todos/:id", |c| remove(db, c.int("id")?)),
+    ]
+}
+
+// Brings the tables up to date: runs the files of migrations/ that this
+// database has not had yet, in order. To change a table add a file, such as
+// `0002_due.sql`; one that ran somewhere has to stay as it is.
+pub fn migrate(db: sql.Db) -> Result[List[Str], IoError] {
+    db.migrate(embed_dir("migrations"))
+}
