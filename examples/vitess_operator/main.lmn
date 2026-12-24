@@ -5,6 +5,7 @@
 //   reconcile.lmn      one VitessCluster, brought in step
 //   cluster_parts.lmn  the Kubernetes objects a cluster is made of
 //   vtctld.lmn         what Vitess is told and asked, over gRPC
+//   etcd.lmn           Vitess's locks, whose owner may have died
 //   cluster.lmn        the types of the custom resource, by `limen gen`
 use cluster_parts
 use http

@@ -1,0 +1,87 @@
+// The locks Vitess keeps in etcd, over etcd's gRPC API.
+//
+// Vitess locks a workflow by its name while it compares rows or moves
+// traffic, and the lock lasts 24 hours unless its owner removes it. One whose
+// owner died stops all work on the workflow for as long, and Vitess has no
+// command to remove it. The lock on the keyspace lasts minutes, in which
+// writes may have stopped. Both say which host made them and when, though.
+use grpc
+use json
+use time
+
+struct Range {
+    key: Bytes @field(1),
+    range_end: Bytes @field(2),
+}
+
+struct Found {
+    kvs: List[KeyValue] @field(2),
+}
+
+struct KeyValue {
+    key: Bytes @field(1),
+    value: Bytes @field(5),
+}
+
+struct Empty {}
+
+pub struct Lock {
+    key: Bytes,
+    // the pod's name
+    pub host: Str,
+    pub action: Str,
+    pub since: Int[ms],
+}
+
+pub struct Etcd {
+    client: grpc.Client,
+    clock: Clock,
+}
+
+pub fn connect(net: Net, clock: Clock, address: Str) -> Result[Etcd, Str] {
+    match time.within(clock, 5s, || grpc.connect_plain(net, address)) {
+        Ok(client) => Ok(Etcd { client, clock }),
+        Err(e) => Err("etcd: {e.message()}"),
+    }
+}
+
+pub fn close(self: Etcd) {
+    self.client.close()
+}
+
+// The locks on a keyspace and its workflows.
+pub fn locks(self: Etcd, keyspace: Str) -> Result[List[Lock], Str] {
+    let named = self.under("/vitess/global/internal/named_locks/{keyspace}")?
+    Ok(named + self.under("/vitess/global/keyspaces/{keyspace}/locks")?)
+}
+
+fn under(self: Etcd, dir: Str) -> Result[List[Lock], Str] {
+    // `0` comes after `/`: all keys that start with `dir/`
+    let req = Range { key: "{dir}/".to_bytes(), range_end: "{dir}0".to_bytes() }
+    let r: Result[Found, grpc.Status] = self.client.call_within(self.clock, 5s, "/etcdserverpb.KV/Range", req)
+    match r {
+        Ok(f) => Ok(f.kvs.flat_map(|x| match read(x) {
+            Some(l) => [l],
+            None => [],
+        })),
+        Err(s) => Err("etcd: locks: {s.message}"),
+    }
+}
+
+fn read(x: KeyValue) -> Option[Lock] {
+    let v = json.parse(x.value.to_str()).ok()?
+    let at = |name: Str| v.get(name).flat_map(|s| s.as_str())
+    Some(Lock { key: x.key, host: at("HostName")?, action: at("Action") ?? "", since: time.parse_iso(at("Time")?).ok()? })
+}
+
+pub fn unlock(self: Etcd, l: Lock) -> Result[(), Str] {
+    let r: Result[Empty, grpc.Status] = self.client.call_within(self.clock, 5s, "/etcdserverpb.KV/DeleteRange", Range { key: l.key, range_end: "".to_bytes() })
+    r.map(|_| ()).map_error(|s| "etcd: unlock: {s.message}")
+}
+
+test "a lock says whose it is" {
+    let of = |text: Str| read(KeyValue { key: "k".to_bytes(), value: text.to_bytes() })
+    let l = of(`{"Action":"vdiff","HostName":"db-x-80-0","Time":"2026-12-24T15:03:46Z"}`) ?? panic("not read")
+    assert_eq((l.host, l.action, time.iso(l.since)), ("db-x-80-0", "vdiff", "2026-12-24T15:03:46.000Z"))
+    assert(of("lock").is_none())
+}

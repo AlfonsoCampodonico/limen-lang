@@ -101,6 +101,198 @@ struct ApplyVSchema {
     strict: Bool @field(7),
 }
 
+struct Shards {
+    shards: Map[Str, ShardInfo] @field(1),
+}
+
+struct ShardInfo {
+    shard: ShardRecord @field(3),
+}
+
+struct ShardRecord {
+    is_primary_serving: Bool @field(7),
+}
+
+struct GetSchema {
+    tablet_alias: Alias @field(1),
+    include_views: Bool @field(4),
+    table_schema_only: Bool @field(7),
+}
+
+struct GotSchema {
+    schema: Schema @field(1),
+}
+
+struct Schema {
+    tables: List[TableSchema] @field(2),
+}
+
+struct TableSchema {
+    name: Str @field(1),
+    schema: Str @field(2),
+    // BASE TABLE or VIEW
+    kind: Str @field(5),
+}
+
+struct Fetch {
+    tablet_alias: Alias @field(1),
+    query: Str @field(2),
+    max_rows: Int @field(3),
+}
+
+struct Fetched {
+    result: Rows @field(1),
+}
+
+struct TabletControl {
+    keyspace: Str @field(1),
+    shard: Str @field(2),
+    tablet_type: Int @field(3),
+    disable_query_service: Bool @field(6),
+}
+
+struct UpdateWorkflow {
+    keyspace: Str @field(1),
+    tablet_request: UpdateStreams @field(2),
+}
+
+struct UpdateStreams {
+    workflow: Str @field(1),
+    cells: List[Str] @field(2),
+    tablet_types: List[Int] @field(3),
+    // 4 is Running
+    state: Int @field(6),
+}
+
+struct CopySchema {
+    source: Alias @field(1),
+    include_views: Bool @field(4),
+    wait: Seconds @field(6),
+    keyspace: Str @field(7),
+    shard: Str @field(8),
+}
+
+struct DeleteShards {
+    shards: List[ShardOf] @field(1),
+    recursive: Bool @field(2),
+}
+
+struct ShardOf {
+    keyspace: Str @field(1),
+    name: Str @field(2),
+}
+
+struct ReshardCreate {
+    workflow: Str @field(1),
+    keyspace: Str @field(2),
+    source_shards: List[Str] @field(3),
+    target_shards: List[Str] @field(4),
+    on_ddl: Str @field(9),
+    auto_start: Bool @field(12),
+}
+
+struct GetWorkflows {
+    keyspace: Str @field(1),
+    workflow: Str @field(4),
+    shards: List[Str] @field(6),
+}
+
+struct Workflows {
+    workflows: List[Workflow] @field(1),
+}
+
+struct Workflow {
+    source: Place @field(2),
+    target: Place @field(3),
+    shard_streams: Map[Str, Streams] @field(5),
+}
+
+struct Place {
+    keyspace: Str @field(1),
+    shards: List[Str] @field(2),
+}
+
+struct Streams {
+    streams: List[Stream] @field(1),
+}
+
+struct Stream {
+    state: Str @field(7),
+    message: Str @field(11),
+    copy_states: List[CopyState] @field(12),
+}
+
+struct CopyState {
+    table: Str @field(1),
+}
+
+struct OfWorkflow {
+    keyspace: Str @field(1),
+    workflow: Str @field(2),
+}
+
+struct WorkflowStatus {
+    table_copy_state: Map[Str, TableCopied] @field(1),
+    traffic_state: Str @field(3),
+}
+
+struct TableCopied {
+    rows_copied: Int @field(1),
+    rows_total: Int @field(2),
+}
+
+struct SwitchTraffic {
+    keyspace: Str @field(1),
+    workflow: Str @field(2),
+    // 1 is PRIMARY, 2 REPLICA, 3 RDONLY
+    tablet_types: List[Int] @field(4),
+    max_lag: Seconds @field(5),
+    timeout: Seconds @field(8),
+    force: Bool @field(12),
+}
+
+struct Complete {
+    workflow: Str @field(1),
+    target_keyspace: Str @field(3),
+    ignore_source_keyspace: Bool @field(9),
+}
+
+struct CreateVDiff {
+    workflow: Str @field(1),
+    target_keyspace: Str @field(2),
+    auto_retry: Bool @field(17),
+}
+
+struct ShowVDiff {
+    workflow: Str @field(1),
+    target_keyspace: Str @field(2),
+    arg: Str @field(3),
+}
+
+struct VDiffs {
+    of_shard: Map[Str, VDiff] @field(1),
+}
+
+struct VDiff {
+    output: Rows @field(2),
+}
+
+// A result of MySQL: a row is its values one after the other, and how long
+// each is, -1 for NULL.
+struct Rows {
+    fields: List[Column] @field(1),
+    rows: List[Row] @field(4),
+}
+
+struct Column {
+    name: Str @field(1),
+}
+
+struct Row {
+    lengths: List[Int] @field(1, sint),
+    values: Bytes @field(2),
+}
+
 struct GotVSchema {
     v_schema: VSchema @field(1),
 }
@@ -197,6 +389,297 @@ pub fn set_vschema(self: Vtctld, keyspace: Str, want: VSchema) -> Result[Bool, S
         Ok(_) => Ok(true),
         Err(s) => Err(failed("ApplyVSchema {keyspace}", s)),
     }
+}
+
+// ---------- moving rows to other shards ----------
+
+// Vitess's shards, and whether each serves its rows.
+pub fn shards(self: Vtctld, keyspace: Str) -> Result[Map[Str, Bool], Str] {
+    let r: Result[Shards, grpc.Status] = self.client.call_within(self.clock, soon(), path("FindAllShardsInKeyspace"), OfKeyspace { keyspace })
+    match r {
+        Ok(all) => {
+            let mut serves = map()
+            for (name, s) in all.shards.entries() {
+                serves[name] = s.shard.is_primary_serving
+            }
+            Ok(serves)
+        },
+        Err(s) => Err(failed("FindAllShardsInKeyspace {keyspace}", s)),
+    }
+}
+
+// The tables that are not the same in the two servers.
+pub fn other_tables(self: Vtctld, one: Alias, two: Alias) -> Result[List[Str], Str] {
+    let a = self.tables(one)?
+    let b = self.tables(two)?
+    Ok((a.keys() + b.keys()).distinct().filter(|t| a.get(t) != b.get(t)).sort())
+}
+
+// Give a new shard the tables and views of the server `from`, empty, when it
+// has none. To be done as soon as it has a primary: a router that comes to
+// know of one reads the list of all tables from it, and with none there would
+// refuse an INSERT that does not name its columns.
+pub fn give_tables(self: Vtctld, from: Alias, keyspace: Str, shard: Str, to: Alias) -> Result[Bool, Str] {
+    if !(self.schema_of(to)?).is_empty() || (self.schema_of(from)?).is_empty() {
+        return Ok(false)
+    }
+    let req = CopySchema { source: from, include_views: true, wait: Seconds { seconds: 1 }, keyspace, shard }
+    done("CopySchemaShard {shard}", self.client.call_within(self.clock, 1min, path("CopySchemaShard"), req))?
+    Ok(true)
+}
+
+fn tables(self: Vtctld, of: Alias) -> Result[Map[Str, Str], Str] {
+    let mut m = map()
+    for t in self.schema_of(of)? {
+        m[t.name] = t.schema
+    }
+    Ok(m)
+}
+
+fn schema_of(self: Vtctld, of: Alias) -> Result[List[TableSchema], Str] {
+    let r: Result[GotSchema, grpc.Status] = self.client.call_within(self.clock, 1min, path("GetSchema"), GetSchema { tablet_alias: of, include_views: true, table_schema_only: true })
+    r.map(|got| got.schema.tables).map_error(|s| failed("GetSchema {of.cell}-{of.uid}", s))
+}
+
+// The server's tables of which the VSchema does not say which shard a row
+// goes to.
+pub fn without_rule(self: Vtctld, keyspace: Str, of: Alias) -> Result[List[Str], Str] {
+    let r: Result[GotVSchema, grpc.Status] = self.client.call_within(self.clock, soon(), path("GetVSchema"), OfKeyspace { keyspace })
+    let known = (r.map_error(|s| failed("GetVSchema {keyspace}", s))?).v_schema
+    Ok(ruleless(known, self.schema_of(of)?))
+}
+
+fn ruleless(known: VSchema, tables: List[TableSchema]) -> List[Str] {
+    let ruled = |name: Str| match known.tables.get(name) {
+        // a reference table is whole in every shard
+        Some(t) => known.sharded && (t.type_ == "reference" || !t.column_vindexes.is_empty()),
+        None => false,
+    }
+    tables.filter(|t| t.kind != "VIEW" && !t.name.starts_with("_vt_") && !ruled(t.name)).map(|t| t.name).sort()
+}
+
+fn done(what: Str, r: Result[Empty, grpc.Status]) -> Result[(), Str] {
+    r.map(|_| ()).map_error(|s| failed(what, s))
+}
+
+// Forget shards that serve nothing, and their tablets. Vitess refuses for
+// one that serves.
+pub fn delete_shards(self: Vtctld, keyspace: Str, names: List[Str]) -> Result[(), Str] {
+    let req = DeleteShards { shards: names.map(|name| ShardOf { keyspace, name }), recursive: true }
+    done("DeleteShards {names.join(", ")}", self.client.call_within(self.clock, soon(), path("DeleteShards"), req))
+}
+
+// Have the routers send everything to the shards that serve, reads too.
+pub fn rebuild(self: Vtctld, keyspace: Str) -> Result[(), Str] {
+    done("RebuildKeyspaceGraph {keyspace}", self.client.call_within(self.clock, soon(), path("RebuildKeyspaceGraph"), OfKeyspace { keyspace }))
+}
+
+// The one that moves the rows: a Vitess workflow, which copies them and then
+// follows what is written.
+fn workflow() -> Str {
+    "reshard"
+}
+
+pub fn start_moving(self: Vtctld, keyspace: Str, from: List[Str], to: List[Str]) -> Result[(), Str] {
+    // A table that is made or changed meanwhile is so in the new shards too.
+    // Where several shards become one, each would do it there: it stops.
+    let on_ddl = if from.len() < to.len() { "EXEC" } else { "STOP" }
+    let req = ReshardCreate { workflow: workflow(), keyspace, source_shards: from, target_shards: to, on_ddl, auto_start: true }
+    done("Reshard create", self.client.call_within(self.clock, 1min, path("ReshardCreate"), req))
+}
+
+pub enum Moving {
+    Copying,
+    // all there, and what is written follows
+    Following,
+    // it has stopped, and why
+    Stuck(Str),
+    // the new shards serve: Vitess says it is frozen
+    Moved,
+}
+
+pub struct Move {
+    pub from: List[Str],
+    pub to: List[Str],
+    pub at: Moving,
+}
+
+// What moves rows into any of `shards`, which all need a primary.
+pub fn moving(self: Vtctld, keyspace: Str, shards: List[Str]) -> Result[Option[Move], Str] {
+    let r: Result[Workflows, grpc.Status] = self.client.call_within(self.clock, soon(), path("GetWorkflows"), GetWorkflows { keyspace, workflow: workflow(), shards })
+    match r {
+        Ok(all) => Ok(all.workflows.first().map(|w| Move { from: w.source.shards, to: w.target.shards, at: where_at(w.shard_streams.values().flat_map(|s| s.streams)) })),
+        Err(s) => Err(failed("GetWorkflows {keyspace}", s)),
+    }
+}
+
+fn where_at(streams: List[Stream]) -> Moving {
+    if streams.any(|s| s.message == "FROZEN") {
+        return Moved
+    }
+    // Vitess stops it for a moment to begin to compare
+    if streams.any(|s| s.state == "Stopped" && (s.message == "for vdiff" || s.message.ends_with("already reached") || s.message.starts_with("Stop position") || s.message.starts_with("Stopped at position"))) {
+        return Following
+    }
+    if let Some(s) = streams.find(|s| s.state == "Error" || s.state == "Stopped") {
+        return Stuck("{s.state}: {s.message}")
+    }
+    if streams.all(|s| s.state == "Running" && s.copy_states.is_empty()) { Following } else { Copying }
+}
+
+// How many of the rows are copied, of how many, by MySQL's own estimates.
+pub fn copied(self: Vtctld, keyspace: Str) -> Result[(Int, Int), Str] {
+    let r: Result[WorkflowStatus, grpc.Status] = self.client.call_within(self.clock, soon(), path("WorkflowStatus"), OfWorkflow { keyspace, workflow: workflow() })
+    match r {
+        Ok(s) => Ok((s.table_copy_state.values().map(|t| t.rows_copied).sum(), s.table_copy_state.values().map(|t| t.rows_total).sum())),
+        Err(s) => Err(failed("WorkflowStatus {workflow()}", s)),
+    }
+}
+
+// Vitess's words for how far a switch is.
+fn half(traffic: Str) -> Bool {
+    traffic.ends_with("Writes Not Switched") && !traffic.starts_with("Reads Not Switched")
+}
+
+test "a switch that stopped halfway is known" {
+    assert_eq(["", "Reads Not Switched. Writes Not Switched", "All Reads Switched. Writes Not Switched", "All Replica Reads Switched. Rdonly not switched. Writes Not Switched", "All Reads Switched. Writes Switched"].map(|s| half(s)), [false, false, true, true, false])
+}
+
+// Whether a switch is half done. One that is cut off, as when vtctld dies, may
+// have stopped the writes, and nothing in Vitess lets them go on.
+pub fn switching(self: Vtctld, keyspace: Str) -> Result[Bool, Str] {
+    let r: Result[WorkflowStatus, grpc.Status] = self.client.call_within(self.clock, soon(), path("WorkflowStatus"), OfWorkflow { keyspace, workflow: workflow() })
+    match r {
+        Ok(s) => Ok(half(s.traffic_state)),
+        Err(s) => Err(failed("WorkflowStatus {workflow()}", s)),
+    }
+}
+
+// Reads and writes go to the new shards from here on. Vitess holds writes
+// back until the new shards have the last one, and undoes it if that takes
+// over 30 s.
+pub fn switch(self: Vtctld, keyspace: Str) -> Result[(), Str] {
+    self.switch_with(keyspace, 30, false)
+}
+
+// Go on with a switch that was cut off after the old shards wrote down where
+// their last write is, in a journal. That is after they had stopped, and it
+// has to go on from there. What copied the rows may have stood still since,
+// so that it is behind says nothing. The old servers do not say any more that
+// they have heard of a change (Vitess 24 has them wait for transactions they
+// no longer know of), and Vitess goes on only when told not to mind.
+pub fn switch_on(self: Vtctld, keyspace: Str) -> Result[(), Str] {
+    self.switch_with(keyspace, 30 * 24 * 3600, true)
+}
+
+// Whether the server, a primary of an old shard, has such a journal.
+pub fn journaled(self: Vtctld, of: Alias) -> Result[Bool, Str] {
+    let r: Result[Fetched, grpc.Status] = self.client.call_within(self.clock, soon(), path("ExecuteFetchAsDBA"), Fetch { tablet_alias: of, query: "SELECT id FROM _vt.resharding_journal LIMIT 1", max_rows: 1 })
+    match r {
+        Ok(f) => Ok(!f.result.rows.is_empty()),
+        Err(s) => Err(failed("ExecuteFetchAsDBA {of.cell}-{of.uid}", s)),
+    }
+}
+
+// Take back a switch that was cut off before there is a journal: the shards
+// take writes again, and what copies the rows goes on.
+pub fn undo_switch(self: Vtctld, keyspace: Str, old: List[Str]) -> Result[(), Str] {
+    for shard in old {
+        // for primaries
+        done("SetShardTabletControl {shard}", self.client.call_within(self.clock, 1min, path("SetShardTabletControl"), TabletControl { keyspace, shard, tablet_type: 1, disable_query_service: false }))?
+        done("RefreshStateByShard {shard}", self.client.call_within(self.clock, 1min, path("RefreshStateByShard"), CreateShard { keyspace, shard }))?
+    }
+    // Vitess's own words for what is to stay as it is
+    let run = UpdateStreams { workflow: workflow(), cells: ["NULL"], tablet_types: [-1], state: 4 }
+    done("WorkflowUpdate", self.client.call_within(self.clock, 1min, path("WorkflowUpdate"), UpdateWorkflow { keyspace, tablet_request: run }))
+}
+
+fn switch_with(self: Vtctld, keyspace: Str, behind: Int, force: Bool) -> Result[(), Str] {
+    let req = SwitchTraffic { keyspace, workflow: workflow(), tablet_types: [1, 2, 3], max_lag: Seconds { seconds: behind }, timeout: Seconds { seconds: 30 }, force }
+    done("SwitchTraffic", self.client.call_within(self.clock, 4min, path("WorkflowSwitchTraffic"), req))
+}
+
+// Forget the shards of before, and what moved the rows. `gone` when they are
+// forgotten already.
+pub fn finish(self: Vtctld, keyspace: Str, gone: Bool) -> Result[(), Str] {
+    let req = Complete { workflow: workflow(), target_keyspace: keyspace, ignore_source_keyspace: gone }
+    done("Reshard complete", self.client.call_within(self.clock, 1min, path("MoveTablesComplete"), req))
+}
+
+// ---------- comparing the rows ----------
+
+pub enum Compared {
+    NotYet,
+    Comparing,
+    Same,
+    Differ(Str),
+    Broken(Str),
+}
+
+pub fn compare(self: Vtctld, keyspace: Str) -> Result[(), Str] {
+    done("VDiff create", self.client.call_within(self.clock, 1min, path("VDiffCreate"), CreateVDiff { workflow: workflow(), target_keyspace: keyspace, auto_retry: true }))
+}
+
+pub fn compared(self: Vtctld, keyspace: Str) -> Result[Compared, Str] {
+    let r: Result[VDiffs, grpc.Status] = self.client.call_within(self.clock, soon(), path("VDiffShow"), ShowVDiff { workflow: workflow(), target_keyspace: keyspace, arg: "last" })
+    match r {
+        Ok(d) => Ok(verdict(d.of_shard.values().map(|x| x.output))),
+        Err(s) => Err(failed("VDiff show", s)),
+    }
+}
+
+// By column.
+fn cells(r: Rows) -> List[Map[Str, Str]] {
+    r.rows.map(|row| {
+        let mut m = map()
+        let mut at = 0
+        for (i, n) in row.lengths.with_index() {
+            if n > 0 {
+                m[r.fields[i].name] = row.values.slice(at, at + n).to_str()
+                at = at + n
+            }
+        }
+        m
+    })
+}
+
+// Of the answers of all the new shards, each a row for every table.
+fn verdict(shards: List[Rows]) -> Compared {
+    let all = shards.map(|r| cells(r))
+    if all.is_empty() || all.any(|rows| rows.is_empty()) {
+        return NotYet
+    }
+    let rows = all.flat_map(|x| x)
+    let of = |row: Map[Str, Str], name: Str| row.get(name) ?? ""
+    let odd = rows.filter(|r| of(r, "has_mismatch") == "1").map(|r| of(r, "table_name")).distinct()
+    if !odd.is_empty() {
+        return Differ(odd.join(", "))
+    }
+    if let Some(r) = rows.find(|r| of(r, "vdiff_state") == "error") {
+        return Broken(of(r, "last_error"))
+    }
+    if rows.all(|r| of(r, "vdiff_state") == "completed") { Same } else { Comparing }
+}
+
+test "shards are the same when every one of them says so" {
+    let rows = |all: List[(Str, Str, Str)]| Rows {
+        fields: ["vdiff_state", "last_error", "table_name", "has_mismatch"].map(|name| Column { name }),
+        rows: all.map(|r| Row { lengths: [r.0.len(), -1, r.1.len(), r.2.len()], values: "{r.0}{r.1}{r.2}".to_bytes() }),
+    }
+    let word = |shards: List[List[(Str, Str, Str)]]| match verdict(shards.map(|s| rows(s))) {
+        NotYet => "not yet",
+        Comparing => "comparing",
+        Same => "same",
+        Differ(t) => "differ: {t}",
+        Broken(_) => "broken",
+    }
+    let good = ("completed", "customer", "0")
+    assert_eq(word([]), "not yet")
+    assert_eq(word([[good], []]), "not yet")
+    assert_eq(word([[good], [("started", "orders", "0")]]), "comparing")
+    assert_eq(word([[good, ("completed", "orders", "1")], [good]]), "differ: orders")
+    assert_eq(word([[good], [("error", "orders", "0")]]), "broken")
+    assert_eq(word([[good], [good]]), "same")
 }
 
 // ---------- which server is a shard's primary ----------
@@ -316,6 +799,15 @@ fn flag(v: json.Value, name: Str, at: Str) -> Result[Bool, Str] {
         Some(json.Bool(b)) => Ok(b),
         Some(_) => Err("{at}.{name} is not true or false"),
     }
+}
+
+test "tables without a rule for their rows are named" {
+    let v = json.parse("\{\"sharded\":true,\"vindexes\":\{\"hash\":\{\"type\":\"xxhash\"}},\"tables\":\{\"customer\":\{\"column_vindexes\":[\{\"column\":\"id\",\"name\":\"hash\"}]},\"country\":\{\"type\":\"reference\"},\"half\":\{}}}") ?? panic("json")
+    let s = vschema(v) ?? panic("vschema")
+    let table = |name: Str, kind: Str| TableSchema { name, schema: "", kind }
+    let there = [table("half", "BASE TABLE"), table("customer", "BASE TABLE"), table("country", "BASE TABLE"), table("extra", "BASE TABLE"), table("all_of_it", "VIEW"), table("_vt_hld_1", "BASE TABLE")]
+    assert_eq(ruleless(s, there), ["extra", "half"])
+    assert_eq(ruleless({ s with sharded: false }, there), ["country", "customer", "extra", "half"])
 }
 
 test "a VSchema is read whole or not at all" {
