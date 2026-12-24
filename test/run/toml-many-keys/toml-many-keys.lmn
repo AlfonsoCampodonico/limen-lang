@@ -1,0 +1,83 @@
+// Tables of more keys than are looked at one by one, and the errors in them.
+use toml
+
+struct Item {
+    id: Int,
+    label: Str,
+    on: Option[Bool],
+}
+
+struct Conf {
+    a: Int,
+    b: Int,
+    c: Int,
+    d: Int,
+    e: Int,
+    f: Int,
+    g: Int,
+    h: Int,
+    i: Int,
+    j: Int,
+    items: List[Item],
+    more: Map[Str, List[Int]],
+}
+
+fn keys(n: Int, eq: Str) -> List[Str] {
+    (0..<n).map(|i| "k{i}{eq}{i}")
+}
+
+fn text_of(v: toml.Value) -> Str {
+    toml.stringify(v) ?? panic("cannot be written")
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    // the last key again, in tables on both sides of the change
+    for n in [1, 7, 8, 9, 10, 40] {
+        let body = keys(n, " = ").join("\n")
+        out.print("{n}: {toml.parse(body).map(|v| text_of(v).split("\n").len())}")
+        out.print("  again: {toml.parse("{body}\nk{n - 1} = 1").err()}")
+        out.print("  as a table: {toml.parse("{body}\n[k0]").err()}")
+        out.print("  under a value: {toml.parse("{body}\nk0.x = 1").err()}")
+        let inline = keys(n, " = ").join(", ")
+        out.print("  inline: {toml.parse("t = \{ {inline} }").map(|v| text_of(v).split("\n").len())}")
+        out.print("  inline again: {toml.parse("t = \{ {inline}, k0 = 1 }").err()}")
+        out.print("  added to: {toml.parse("t = \{ {inline} }\nt.new = 1").err()}")
+        let heads = (0..<n).map(|i| "[t.s{i}]\nv = {i}").join("\n")
+        out.print("  headers: {toml.parse("{heads}\n[t]\nz = 1").is_ok()} {toml.parse("{heads}\n[t.s{n - 1}]").err()}")
+    }
+
+    // an order kept, dotted keys between others, and arrays of tables
+    let text = "z.y = 1\na = [1, 2, [3, \{ q = 'x' }]]\nz.x.w = 2\n[[r]]\nn = 1\n[r.s]\nt = 1979-05-27T07:32:00Z\n[[r]]\nn = 2\n[[r.u]]\n[[r.u]]\nv = \"\\u00e9\\n\"\n"
+    match toml.parse(text) {
+        Ok(v) => {
+            out.write(text_of(v))
+            out.print("{toml.parse(text_of(v)) == Ok(v)}")
+        },
+        Err(e) => out.print("{e}"),
+    }
+
+    // decoding, and where an error in it is
+    let head = "a=1\nb=2\nc=3\nd=4\ne=5\nf=6\ng=7\nh=8\ni=9\nj=10\n"
+    let item = |i: Int| "[[items]]\nid = {i}\nlabel = \"n{i}\"\n"
+    let items = (0..<12).map(item).join("")
+    let back: Result[Conf, Str] = toml.decode(head + "more.x = [1]\nmore.\"y z\" = []\n" + items)
+    out.print("{back.map(|c| (c.j, c.items.len(), c.items.last(), c.more))}")
+    for bad in [
+        head + "more = \{}\n" + items + "[[items]]\nid = \"x\"\nlabel = \"\"\n",
+        head + "more.x = [1, 2, 'three']\n" + items,
+        head + "more = \{}\n" + items + "on = 1\n",
+        head + "more = \{}\n[[items]]\nid = 1\n",
+        head.replace("j=10\n", "") + "items = []\nmore = \{}\n",
+        head + "items = 3\nmore = \{}\n",
+    ] {
+        let r: Result[Conf, Str] = toml.decode(bad)
+        out.print("{r.err()}")
+    }
+
+    // text that is not UTF-8 or has a control character, far enough in
+    for at in [0, 5, 8, 13, 64] {
+        let pad = (0..<at).map(|_| "a").join("")
+        out.print("{toml.parse("s = \"{pad}\u{1}\"").err()} {toml.parse("s = \"{pad}é\"").is_ok()} {toml.parse("# {pad}\u{7f}").err()}")
+    }
+}
