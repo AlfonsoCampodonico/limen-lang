@@ -45,6 +45,8 @@ pub struct Manifest {
     // the program's own grants: (kind, value) as `--grant KIND=VALUE`
     // would give them, an fs directory made relative to the manifest
     pub grants: List[(Str, Str)],
+    // what [test] grants the tests that ask for it, written the same way
+    pub tests: List[(Str, Str)],
     // the dependencies that may call C
     pub trust: List[Str],
     // the directories besides the package whose files the program may
@@ -128,6 +130,11 @@ pub fn brought_by(d: Dep) -> Str {
 // what [grants] can grant the program
 fn grant_kinds() -> List[Str] {
     ["net", "fs", "listen", "env", "exec", "foreign", "ui"]
+}
+
+// what [test] can grant the tests that ask for it
+pub fn test_kinds() -> List[Str] {
+    ["net", "env"]
 }
 
 // what `caps` can grant a dependency
@@ -388,13 +395,13 @@ pub fn tables(file: Int, src: Str) -> Result[List[Table], diag.Diag] {
 pub fn parse(file: Int, path: Str, src: Str) -> Result[Manifest, diag.Diag] {
     let dir = paths.dirname(path)
     let bad = |span: ast.Span, message: Str| diag.error("E0321", span, message)
-    let mut m = Manifest { name: "", path, deps: [], grants: [], trust: [], embed_roots: [], pkg_caps: [], app: no_app() }
+    let mut m = Manifest { name: "", path, deps: [], grants: [], tests: [], trust: [], embed_roots: [], pkg_caps: [], app: no_app() }
     let mut has_roots = false
     for t in tables(file, src)? {
-        let known = t.name == "" || ["package", "dependencies", "grants", "trust", "caps", "embed", "app"].contains(t.name)
+        let known = t.name == "" || ["package", "dependencies", "grants", "test", "trust", "caps", "embed", "app"].contains(t.name)
         if t.array || !known {
             let header = if t.array { "[[{t.name}]]" } else { "[{t.name}]" }
-            return Err(bad(t.span, "unknown table {header}; limen.toml has [package], [grants], [dependencies], [caps], [trust], [embed] and [app]"))
+            return Err(bad(t.span, "unknown table {header}; limen.toml has [package], [grants], [test], [dependencies], [caps], [trust], [embed] and [app]"))
         }
         for k in t.keys {
             m = match (t.name, k.value) {
@@ -429,6 +436,12 @@ pub fn parse(file: Int, path: Str, src: Str) -> Result[Manifest, diag.Diag] {
                     return Err(bad(k.span, "write a line of [caps] as `name = [\"net\", ...]`: what a package that a dependency brings may use"))
                 },
                 ("grants", v) => { m with grants: m.grants + grant(k.name, v, k.span, dir, m.grants)? },
+                ("test", v) => {
+                    if !test_kinds().contains(k.name) {
+                        return Err(bad(k.span, "[test] takes `net` and `env`: what tests that ask for `net: Net` or `env: Env` may reach"))
+                    }
+                    { m with tests: m.tests + grant(k.name, v, k.span, dir, m.tests)? }
+                },
                 ("trust", VArr(names)) if k.name == "foreign" => {
                     if !m.trust.is_empty() {
                         return Err(bad(k.span, "[trust] foreign is listed twice"))
@@ -467,7 +480,7 @@ pub fn parse(file: Int, path: Str, src: Str) -> Result[Manifest, diag.Diag] {
                     return Err(bad(k.span, "a line of [app] is `{k.name} = \"...\"`"))
                 },
                 _ => {
-                    return Err(bad(k.span, "keys belong in [package], [grants], [dependencies], [caps], [trust], [embed] or [app]"))
+                    return Err(bad(k.span, "keys belong in [package], [grants], [test], [dependencies], [caps], [trust], [embed] or [app]"))
                 },
             }
         }

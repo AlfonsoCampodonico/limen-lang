@@ -587,7 +587,7 @@ fn add_to(cx: Ctx, spec: Str) -> Result[Bool, Str] {
     let mine = x.modules_of(name)
     // the package at that tag may use no more than the index lists: the same
     // check as for any dependency, with exactly those caps
-    let as_listed = package.Manifest { name: "", path: toml, deps: [{ got with caps: cs }], grants: [], trust: if calls_c { [name] } else { [] }, embed_roots: [], pkg_caps: [], app: package.no_app() }
+    let as_listed = package.Manifest { name: "", path: toml, deps: [{ got with caps: cs }], grants: [], tests: [], trust: if calls_c { [name] } else { [] }, embed_roots: [], pkg_caps: [], app: package.no_app() }
     match caps.enforce([], false, as_listed, mine, x.infos) {
         [] => {},
         [d, ..] => {
