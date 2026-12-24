@@ -1,0 +1,12 @@
+{
+  "kind": "out",
+  "file": "std-http-events.lmn",
+  "grants": [
+    "net=127.0.0.1",
+    "listen=127.0.0.1:0"
+  ],
+  "args": [],
+  "stdout": "[Ok(\"served 1\"), Ok(\"Content-Type: Some(\\\"text/event-stream\\\")\\nCache-Control: Some(\\\"no-cache\\\")\\nX-Accel-Buffering: Some(\\\"no\\\")\\nX-From: Some(\\\"6\\\")\\ndata: one||event: note|id: 7|data: two|data: lines|data: ||:||data: ||\")]\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,118 @@
+// Typed routes: what they answer, what they refuse, and their TypeScript.
+use api
+use http
+use shape
+
+@derive(shape)
+pub enum Status {
+    Open,
+    Done,
+}
+
+@derive(shape)
+pub enum Event {
+    Opened(Int),
+    Moved(Float, Str),
+    Closed,
+}
+
+@derive(shape)
+pub struct User {
+    pub name: Str,
+    pub password: Str @tag("hidden"),
+    pub big: UInt64 @tag("api.string"),
+}
+
+@derive(shape)
+pub struct Page[T] {
+    pub items: List[T],
+    pub next: Option[Int],
+}
+
+type Title = Str where len 1..=20
+
+@derive(shape)
+pub struct Todo {
+    pub id: Int @tag("api.string"),
+    pub title: Title,
+    pub status: Status,
+    pub note: Option[Str],
+    pub last: Option[Event],
+    pub kids: List[Todo],
+    pub by: User,
+    pub tags: Map[Str, List[Option[Int]]],
+    pub at: (Int, Float32),
+    pub kind: Str @key("the-kind"),
+}
+
+@derive(shape)
+pub struct NewTodo {
+    pub title: Title,
+    pub last: Option[Event],
+    pub secret: Option[Str] @tag("hidden"),
+    pub id: Option[Int] @tag("api.string"),
+}
+
+@derive(shape)
+pub struct Filter {
+    pub status: Option[Status],
+    pub tag: List[Str],
+    pub done: Option[Bool],
+    pub limit: Option[Int],
+}
+
+fn made(id: Int, title: Title) -> Todo {
+    Todo { id, title, status: Open, note: None, last: Some(Moved(1.5, "é")), kids: [], by: User { name: "ann", password: "p", big: (0 - 1).to_uint64() }, tags: map(), at: (1, 0.1.to_float32()), kind: "x" }
+}
+
+fn todos() -> List[api.Route] {
+    [
+        api.get("todo", "/v1/todos/:id", shape.of(), |c| {
+            let id = c.int("id")?
+            if id == 500 { return Err(Failed("db gone")) }
+            if id != 1 { return Err(api.fault(404, "no todo {id}")) }
+            let t = made(9_007_199_254_740_993, "tea")
+            Ok({ t with kids: [made(2, "kid")], tags: {
+                let mut m: Map[Str, List[Option[Int]]] = map()
+                m["a"] = [Some(1), None]
+                m
+            } })
+        }),
+        api.query("todos", "/v1/todos", shape.of(), shape.of(), |_, f: Filter| Ok(Page { items: [made(1, "a")], next: Some(f.tag.len() + (f.limit ?? 0)) })),
+        api.query("users", "/v1/users", shape.of(), shape.of(), |_, _: Filter| {
+            let p: Page[User] = Page { items: [], next: None }
+            Ok(p)
+        }),
+        api.post("add", "/v1/todos", shape.of(), shape.of(), |_, new: NewTodo| Ok({ made(new.id ?? 0, new.title) with last: new.last, note: new.secret })),
+        api.delete("remove", "/v1/todos/:id", |c| {
+            let _ = c.int("id")?
+            Ok(())
+        }),
+        api.get("file", "/files/*path", shape.of(), |c| Ok([c.str("path")])),
+    ]
+}
+
+fn main(root: Root) {
+    let say = |s: Str| root.stdout.print(s)
+    say(api.typescript(todos()))
+    say(api.types([shape.List([shape.Option([shape.StrType])]), shape.Struct("Show", [shape.field("a-b", "a-b", shape.Option([shape.IntType]))])]))
+    let rs = api.routes(todos(), |why| say("reported: {why}"))
+    let ask = |method: Str, path: Str, body: Str, kind: Str| {
+        let r = http.route(http.new_request(method, path, [http.Header { name: "Content-Type", value: kind }], body), rs)
+        say("{method} {path} {body}: {r.status} {r.header("content-type") ?? "-"} {r.body}")
+    }
+    for path in ["/v1/todos/1", "/v1/todos/7", "/v1/todos/x", "/v1/todos/500", "/v1/todos?tag=a&tag=b%26c&status=Done&limit=3&done=true", "/v1/todos?status=Nope", "/v1/todos?limit=x", "/v1/todos?done=1", "/v1/users", "/files/a/b%20c"] {
+        ask("GET", path, "", "")
+    }
+    ask("DELETE", "/v1/todos/3", "", "")
+    let json = "application/json"
+    for body in [`{"title":"milk","last":{"Opened":3},"id":"9007199254740993","secret":"s"}`, `{"title":"milk","last":"Closed","id":4}`, `{"title":""}`, `{"title":3}`, `{}`, `[]`, `{"title":"x","last":{"Moved":[1,2]}}`, `{"title":"x","last":{"Moved":[1]}}`, `{"title":"x","last":"Nah"}`, `{"title":"x","last":"Opened"}`, `{"title":"x","last":{"Closed":[]}}`, `{"title":"x","id":"4x"}`, `{`] {
+        ask("POST", "/v1/todos", body, json)
+    }
+    ask("POST", "/v1/todos", `{"title":"a"}`, "text/plain")
+    ask("POST", "/v1/todos", `{"title":"a"}`, "Application/Problem+JSON; charset=utf-8")
+    // what cannot be a route panics where it is made
+    let one = |name: Str, path: Str| api.delete(name, path, |_| Ok(()))
+    say("{catch(|| one("a-b", "/")).is_err()} {catch(|| one("a", "x")).is_err()} {catch(|| api.typescript([one("a", "/"), one("a", "/b")])).is_err()}")
+    say("{catch(|| api.get("a", "/", shape.of(), |_| Ok("x".to_bytes()))).is_err()} {catch(|| api.query("a", "/", shape.of(), shape.of(), |_, t: Todo| Ok(t.id))).is_err()}")
+}
