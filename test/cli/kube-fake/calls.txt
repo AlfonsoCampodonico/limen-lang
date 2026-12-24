@@ -1,0 +1,35 @@
+nothing there: true
+add: ok {"p":"1","q":"1"} "a"
+add again: 409 AlreadyExists
+add with no name: 422 Invalid
+a name made: true
+apply another field: ok {"p":"1","q":"2","r":"2"}
+apply less: ok {"p":"1","q":"2"}
+apply none: ok {"p":"1"}
+applying the same again changes nothing: true
+apply makes: ok {"z":"1"}
+another name in the body: 400 BadRequest
+app=x: a
+app!=x: b
+app in (x, y): a,b
+app notin (x): b
+app: a,b
+!app: 
+by name: b
+merge patch: 200 ok {"s":"3"}
+an old version: 409 Conflict
+PUT: 200
+PUT where nothing is: 404 NotFound
+patch where nothing is: 404 NotFound
+a status given with the rest: none, generation 1
+the status alone: 0, generation 1
+a new spec: generation 2
+a status of nothing: 404 NotFound
+events: "Normal" "Said" "two é" x1 "a", "Warning" "Said" "one" x3 "a"
+another's: not owned
+another uid: 409 Conflict
+held: true
+released: true
+what it owned: true
+remove what is gone: false
+followed: listed 0, added w, modified w, deleted w, added w, deleted w

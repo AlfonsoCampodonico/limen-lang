@@ -1,0 +1,112 @@
+// `kube.fake`: an API server in memory. What it answers is what a real one
+// does; test/integration/kube-fake.sh runs the same calls on both.
+use json
+use kube
+use calls
+
+fn role() -> Str {
+    `
+kind: Deployment
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: op }
+rules:
+  - { apiGroups: [x.dev], resources: [apps], verbs: [get, list, watch] }
+  - { apiGroups: [x.dev], resources: [apps/status], verbs: ["*"] }
+  - { apiGroups: [""], resources: [configmaps], verbs: [get, patch] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: op, namespace: ops }
+rules:
+  - { apiGroups: [""], resources: [configmaps], verbs: [create] }
+  - { apiGroups: [""], resources: [secrets], resourceNames: [mine], verbs: [get] }
+`
+}
+
+test "every call, as a cluster answers it" (net: virtual Net, listen: virtual Listen, clock: virtual Clock) {
+    let said: Shared[List[Str]] = shared([])
+    kube.fake(net, listen, |_, k| {
+        calls.all(k, "d", clock, |line| {
+            let _ = said.update(|s| s + [line])
+        })?
+        Ok(())
+    })
+    assert_eq(said.get().join("\n") + "\n", embed("calls.txt"))
+}
+
+test "the first client may do what the role allows" (net: virtual Net, listen: virtual Listen) {
+    let apps = calls.some("x.dev/v1", "App", "apps", "d")
+    let maps = |ns: Str| calls.some("v1", "ConfigMap", "configmaps", ns)
+    let secrets = calls.some("v1", "Secret", "secrets", "ops")
+    let a = calls.object("a", `{}`)
+    let refused = |r: Result[json.Value, kube.Error]| match r {
+        Ok(_) => "allowed",
+        Err(e) => e.message(),
+    }
+    kube.fake(net, listen, |k, user| {
+        let mut k = k
+        let mut user = user
+        assert_eq(refused(k.add(apps, "me", a)), `403 Forbidden: the role does not let it create apps in the namespace d: no rule has apiGroups: ["x.dev"], resources: ["apps"], verbs: ["create"]`)
+        user.add(apps, "me", a)?
+        assert((k.read(apps, "a")?).is_some())
+        assert_eq((k.all(apps)?).len(), 1)
+        k.put_status(apps, "me", calls.object("a", `{"status":{"ok":true}}`))?
+        // an apply that makes the object needs `create` as well
+        assert_eq(refused(k.put(maps("d"), "me", a)), `403 Forbidden: the role does not let it create configmaps in the namespace d: no rule has apiGroups: [""], resources: ["configmaps"], verbs: ["create"]`)
+        k.put(maps("ops"), "me", a)?
+        user.put(maps("d"), "me", a)?
+        k.put(maps("d"), "me", a)?
+        // a name that is given
+        assert((k.read(secrets, "mine")?).is_none())
+        assert(k.read(secrets, "other").is_err())
+        Ok(())
+    }, role: role())
+}
+
+fn wrong(_: kube.Client, _: kube.Client) -> Result[(), dyn Error] {
+    Err(Failed("no"))
+}
+
+// A ConfigMap for each App.
+fn sync(client: kube.Client, ns: Str, name: Str) -> Result[kube.Outcome, dyn Error] {
+    let mut k = client
+    let apps = calls.some("x.dev/v1", "App", "apps", ns)
+    let Some(a) = k.read(apps, name)? else { return Ok(kube.Synced) }
+    let maps = calls.some("v1", "ConfigMap", "configmaps", ns)
+    k.put(maps, "op", calls.object(name, `{"data":{"x":"1"}}`), owner: Some(kube.owner(apps, a)))?
+    Ok(kube.Synced)
+}
+
+test "an error of the body fails the test" (net: virtual Net, listen: virtual Listen) {
+    let done = catch(|| kube.fake(net, listen, wrong))
+    assert_eq(done, Err("kube.fake: no"))
+}
+
+test "an operator runs on it" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, rand: Rand) {
+    let apps = calls.some("x.dev/v1", "App", "apps", "")
+    let maps = calls.some("v1", "ConfigMap", "configmaps", "")
+    let quit: Chan[()] = channel(0)
+    kube.fake(net, listen, |k, user| {
+        let watches = [kube.watch(apps), kube.owned(maps, "App")]
+        group g {
+            g.go(|| {
+                let _ = k.operate(watches, clock, rand, quit, |_| (), sync, lease: Some(kube.lease("d", "op", "me")))
+            })
+            g.go(|| {
+                let mut u = user
+                let mine = calls.some("v1", "ConfigMap", "configmaps", "d")
+                let _ = u.add(calls.some("x.dev/v1", "App", "apps", "d"), "me", calls.object("a", `{}`))
+                clock.sleep(1s)
+                let made = (u.read(mine, "a") ?? None) ?? panic("no ConfigMap")
+                // deleted by hand, it comes back
+                assert_eq(u.remove(mine, made), Ok(true))
+                clock.sleep(1s)
+                assert((u.read(mine, "a") ?? None).is_some())
+                quit.close()
+            })
+        }
+        Ok(())
+    })
+}

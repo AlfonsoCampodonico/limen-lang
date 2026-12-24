@@ -8,6 +8,9 @@ pods are ready.
 limen test     # needs no cluster
 ```
 
+One of the tests runs `sync` on an API server in memory that lets the operator
+do what `deploy.yaml` does, so a rule you forget there fails the test.
+
 - `crd.yaml` describes your resource. `app.lmn` has its types, which
   `limen gen crd.yaml > app.lmn` writes again after a change.
 - `main.lmn` is the operator. `plan` says what should exist for an `App`, and

@@ -1,0 +1,8 @@
+// The calls of calls.lmn on a real cluster, through `kubectl proxy`
+// (test/integration/kube-fake.sh).
+use calls
+use kube
+
+fn main(root: Root) -> Result[(), dyn Error] {
+    calls.all(kube.proxy(root.net, "http://127.0.0.1:8001"), "limen-fake", root.clock, |line| root.stdout.print(line))
+}

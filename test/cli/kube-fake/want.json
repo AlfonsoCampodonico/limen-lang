@@ -1,0 +1,7 @@
+{
+  "kind": "steps",
+  "steps": [
+    {"name": "kube-fake", "run": ["limen", "test", "fake.lmn"], "exit": 0, "stdout_lacks": ["FAIL"], "stdout_has": ["4 tests, 0 failed"]},
+    {"name": "kube-fake-fmt", "run": ["limen", "fmt", "--check", "fake.lmn", "calls.lmn", "real.lmn"], "exit": 0}
+  ]
+}
