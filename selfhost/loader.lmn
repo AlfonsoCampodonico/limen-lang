@@ -1205,8 +1205,9 @@ fn check_aliases(st: rename.State, m: rename.Module) -> rename.State {
 // body }`, becomes one test per case, named by the case's text ("add (1,
 // 2, 3)"), whose body starts with `let (a, b, want) = (1, 2, 3)`; each
 // copy is numbered again, so its expressions have ids of their own. A
-// bench's value is passed to `keep`, so the work that made it is not
-// optimized away. `src` is the text of the item's file.
+// bench's value is passed to `#keep`, the built-in `keep` whatever the
+// program calls by that name, so the work that made it is not optimized
+// away. `src` is the text of the item's file.
 // A default method, `fn describe(self) -> Str { ... }` in `Shape`, becomes
 // `fn Shape$describe[Self: Shape](self: Self) -> Str { ... }`: a type that
 // has the other methods and not its own `describe` gets this one, through
@@ -1914,7 +1915,7 @@ fn expand_table(st: rename.State, src: Str, i: ast.Item) -> (List[ast.Item], ren
         },
         _ => match d.body.tail {
             Some(e) if d.bench => {
-                let keep_var = ast.Expr { desc: EVar("keep"), span: e.span, id: st.next_id }
+                let keep_var = ast.Expr { desc: EVar("#keep"), span: e.span, id: st.next_id }
                 let keep = ast.Expr { desc: ECall(keep_var, [e]), span: e.span, id: st.next_id + 1 }
                 ([IFn({ d with body: { d.body with tail: Some(keep) } })], { st with next_id: st.next_id + 2 })
             },

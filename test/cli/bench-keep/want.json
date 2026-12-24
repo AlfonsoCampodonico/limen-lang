@@ -1,0 +1,21 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "cli-bench-keep",
+      "run": [
+        "limen",
+        "test",
+        "--bench",
+        "--bench-time",
+        "1x",
+        "keep.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "a function named keep",
+        "a local named keep"
+      ]
+    }
+  ]
+}
