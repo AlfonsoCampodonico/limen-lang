@@ -9,11 +9,6 @@ use sql
 use accounts
 use pages
 
-// Where it serves: limen.toml must grant the same address.
-fn address() -> Str {
-    "127.0.0.1:8080"
-}
-
 // Whether visitors reach the site over HTTPS, as they must once it is on the
 // internet: change it to true then, and the login's cookie is sent over
 // nothing else. On your own machine there is no HTTPS.
@@ -65,8 +60,10 @@ fn main(root: Root) -> Result[(), IoError] {
     let db = sql.open(root.fs, "site.db")?
     let a = accounts.open(db, root.rand, root.clock, https())?
     let routes = routes(a, log.to_stderr(root.stderr).with_clock(root.clock))
-    let l = root.listen.on(address())?
-    root.stdout.print("serving on http://{address()}")
+    // limen.toml must grant the same address, and Dockerfile another one
+    let address = root.env.get("ADDRESS") ?? "127.0.0.1:8080"
+    let l = root.listen.on(address)?
+    root.stdout.print("serving on http://{address}")
     // told to stop, it answers the requests under way and returns
     http.server(root.clock).serve_until(l, root.signals.stop_requested(), |r| answer(a, routes, r))
 }
