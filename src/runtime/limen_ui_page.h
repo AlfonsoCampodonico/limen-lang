@@ -15,10 +15,11 @@
      FROM TO BEFORE AFTER INSET HANG GROUND SIDE    room over and under it and
                                before its lines, of which the first starts
                                HANG earlier; SIDE is the COLOR of a line
-                               beside it. */
+                               beside it;
+   then len HINT, what stands there while there is no text. */
 typedef struct { long long from, to; double size, w, h, drop; UiMark ink, ground; int flags, shown; const char *drawn; size_t len; } UiLook;
 typedef struct { long long from, to; double before, after, inset, hang; UiMark ground, side; } UiBlock;
-typedef struct { double size, measure; int looks, blocks; UiLook *look; UiBlock *block; } UiPage;
+typedef struct { double size, measure; int looks, blocks; UiLook *look; UiBlock *block; const char *hint; size_t len; } UiPage;
 
 static UiMark ui_page_ink(const char **p, const char *end) {
   UiMark m;
@@ -27,7 +28,7 @@ static UiMark ui_page_ink(const char **p, const char *end) {
   m.much = ui_sketch_num(p, end);
   return m;
 }
-/* `drawn` stays in the text it is given. Those that are not one after the
+/* `drawn` and `hint` stay in the text it is given. Those that are not one after the
    other are left out. */
 static UiPage ui_page(const char *p) {
   const char *end = p + strlen(p);
@@ -83,6 +84,9 @@ static UiPage ui_page(const char *p) {
     was = b->to;
     g.blocks++;
   }
+  g.len = (size_t)ui_sketch_num(&p, end);
+  if (g.len > (size_t)(end - p)) g.len = (size_t)(end - p);
+  g.hint = p;
   return g;
 }
 static void ui_page_free(UiPage *g) { free(g->look); free(g->block); }
