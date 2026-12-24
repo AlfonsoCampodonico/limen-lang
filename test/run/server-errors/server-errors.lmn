@@ -1,0 +1,19 @@
+use mysql
+use postgres
+
+fn main(root: Root) {
+    let pg = |text: Str| root.stdout.print("{postgres.server_error(Failed(text))}")
+    pg("postgres: duplicate key value violates unique constraint \"users_name_key\": Key (name)=(ada) already exists. (23505, users_name_key)")
+    pg("postgres: relation \"t\" does not exist (42P01)")
+    pg("postgres: broken (23514, an odd (name) of it)")
+    pg("postgres:  (42P01)")
+    pg("postgres: the pool is closed")
+    pg("postgres: closed (by the server)")
+    pg("mysql: no (23505)")
+    root.stdout.print("{postgres.server_error(Denied("postgres: no (23505)"))}")
+    let my = |text: Str| root.stdout.print("{mysql.server_error(Failed(text))}")
+    my("mysql: Duplicate entry 'a (b)' for key 't.PRIMARY' (1062, 23000)")
+    my("mysql: Too many connections (1040)")
+    my("mysql: the pool is closed")
+    my("mysql: closed (by the server)")
+}

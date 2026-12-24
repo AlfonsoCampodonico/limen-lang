@@ -1,0 +1,108 @@
+// `migrate`, `server_error` and how times read, on a real Postgres. Run by
+// databases.sh, with the server's address in TEST_POSTGRES.
+use postgres
+
+fn files(fs: List[(Str, Str)]) -> Map[Str, Bytes] {
+    let mut m: Map[Str, Bytes] = map()
+    for (name, text) in fs {
+        m[name] = text.to_bytes()
+    }
+    m
+}
+
+fn on_new(net: Net, env: Env, rand: Rand, body: fn(postgres.Db, Str)) {
+    let server = env.get("TEST_POSTGRES") ?? panic("no TEST_POSTGRES")
+    postgres.scratch(net, rand, server, |address| body(postgres.connect(net, rand, address) ?? panic("no connection"), address))
+}
+
+fn count(db: postgres.Db, q: postgres.Query) -> Int {
+    match db.query_one(q) {
+        Ok(Some(r)) => r.int("n") ?? -1,
+        r => panic("{r}"),
+    }
+}
+
+test "files run once, in order, whole or not at all" (net: Net, env: Env, rand: Rand) {
+    on_new(net, env, rand, |db, _| {
+        let first = [("10_y.sql", "ALTER TABLE t ADD y INT"), ("2_t.sql", "CREATE TABLE t (x INT);\nINSERT INTO t VALUES (1);"), ("README.md", "not SQL")]
+        assert_eq(db.migrate(files(first)), Ok(["2_t.sql", "10_y.sql"]))
+        assert_eq(db.migrate(files(first)), Ok([]))
+        let more = first + [("11_z.sql", "ALTER TABLE t ADD z INT"), ("12_bad.sql", "CREATE TABLE u (x INT); INSERT INTO nowhere VALUES (1)")]
+        let e = db.migrate(files(more)).err() ?? panic("no error")
+        assert_eq(e, Failed("postgres: 12_bad.sql: relation \"nowhere\" does not exist (42P01)"))
+        assert_eq(postgres.server_error(e).map(|s| s.code), Some("42P01"))
+        assert_eq(count(db, postgres"SELECT count(*) AS n FROM pg_class WHERE relname = 'u'"), 0)
+        // an older copy of the program does not know 11_z.sql
+        assert_eq(db.migrate(files(first)), Ok([]))
+        let ends = db.migrate(files(first + [("11_z.sql", "ALTER TABLE t ADD z INT"), ("12_ends.sql", "CREATE TABLE v (x INT); COMMIT")]))
+        assert(ends.err().map(|e| e.message().contains("12_ends.sql ends the transaction")) ?? false)
+        // the lock is free again: another connection can take it
+        assert_eq(count(db, postgres"SELECT count(*) AS n FROM pg_locks WHERE locktype = 'advisory'"), 0)
+    })
+}
+
+test "copies that start together, with an index made CONCURRENTLY" (net: Net, env: Env, rand: Rand) {
+    on_new(net, env, rand, |db, address| {
+        let m = files([
+            ("1_t.sql", "CREATE TABLE t (x INT); INSERT INTO t SELECT generate_series(1, 1000)"),
+            ("2_index.sql", "-- limen: no transaction\nCREATE INDEX CONCURRENTLY t_x ON t (x)"),
+            ("3_slow.sql", "SELECT pg_sleep(0.3); INSERT INTO t VALUES (0)"),
+        ])
+        let ran = group g {
+            for _ in 0..<6 {
+                g.go(|| {
+                    let own = postgres.connect(net, rand, address) ?? panic("no connection")
+                    defer own.close()
+                    match own.migrate(m) {
+                        Ok(names) => names.len(),
+                        Err(e) => panic(e.message()),
+                    }
+                })
+            }
+        }
+        assert_eq(ran.sort(), [0, 0, 0, 0, 0, 3])
+        assert_eq(count(db, postgres"SELECT count(*) AS n FROM t"), 1001)
+    })
+}
+
+test "what the server says of a duplicate" (net: Net, env: Env, rand: Rand) {
+    on_new(net, env, rand, |db, _| {
+        let _ = db.exec(postgres"CREATE TABLE users (id INT PRIMARY KEY, name TEXT CONSTRAINT one_name UNIQUE)")
+        let _ = db.exec(postgres"INSERT INTO users VALUES (1, 'ada')")
+        let broken = |q: postgres.Query| db.exec(q).err().flat_map(postgres.server_error).map(|s| (s.code, s.constraint))
+        assert_eq(broken(postgres"INSERT INTO users VALUES ({2}, {"ada"})"), Some(("23505", "one_name")))
+        assert_eq(broken(postgres"INSERT INTO users VALUES ({1}, {"bo"})"), Some(("23505", "users_pkey")))
+        assert_eq(broken(postgres"INSERT INTO nowhere VALUES (1)"), Some(("42P01", "")))
+        db.close()
+        assert_eq(broken(postgres"SELECT 1"), None)
+    })
+}
+
+test "times are RFC 3339" (net: Net, env: Env, rand: Rand) {
+    on_new(net, env, rand, |db, _| {
+        let read = |zone: Str, value: Str| {
+            let _ = db.exec(postgres.raw("SET TIME ZONE {postgres.literal(zone).text}"))
+            match db.query_one(postgres.raw("SELECT {value} AS t")) {
+                Ok(Some(r)) => r.text("t") ?? "NULL",
+                r => "{r}",
+            }
+        }
+        let at = "timestamptz '2026-12-24 17:20:31.5+00'"
+        assert_eq(read("UTC", at), "2026-12-24T17:20:31.5Z")
+        assert_eq(read("UTC", "timestamptz '2026-12-24 17:20:31+00'"), "2026-12-24T17:20:31Z")
+        assert_eq(read("America/Argentina/Buenos_Aires", at), "2026-12-24T14:20:31.5-03:00")
+        assert_eq(read("Asia/Kolkata", at), "2026-12-24T22:50:31.5+05:30")
+        assert_eq(read("UTC", "timestamp '2026-12-24 17:20:31.123456'"), "2026-12-24T17:20:31.123456")
+        // these stay as the server writes them
+        assert_eq(read("UTC", "timestamptz 'infinity'"), "infinity")
+        assert_eq(read("UTC", "timestamptz '0044-03-15 12:00:00+00 BC'"), "0044-03-15 12:00:00+00 BC")
+        assert_eq(read("UTC", "timestamp '0044-03-15 12:00:00 BC'"), "0044-03-15 12:00:00 BC")
+        assert_eq(read("UTC", "timestamptz '12026-03-15 12:00:00+00'"), "12026-03-15 12:00:00+00")
+        assert_eq(read("Africa/Monrovia", "timestamptz '1960-01-01 12:00:00+00'"), "1960-01-01 11:15:30-00:44:30")
+        assert_eq(read("UTC", "date '2026-12-24'"), "2026-12-24")
+        assert_eq(read("UTC", "({at})::text"), "2026-12-24 17:20:31.5+00")
+        // and go back in as they came out
+        let back = db.query_one(postgres"SELECT ({"2026-12-24T17:20:31.5Z"}::timestamptz = '2026-12-24 17:20:31.5+00') AS same") ?? None
+        assert_eq(back.flat_map(|r| r.int("same")), Some(1))
+    })
+}

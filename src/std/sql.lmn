@@ -24,6 +24,7 @@
 // database has been moved; ATTACH (and VACUUM, which attaches) is turned
 // off, so SQL cannot open other files; URI filenames and extensions stay
 // off; temporary tables live in memory.
+use hash
 use session
 
 // ---------- SQLite's C API, as much as this module needs ----------
@@ -769,6 +770,102 @@ fn row_as[T](row: Option[Row], read: fn(Row) -> Result[T, IoError]) -> Result[Op
         Some(r) => Ok(Some(read(r)?)),
         None => Ok(None),
     }
+}
+
+// ---------- migrations ----------
+
+// The files of `files` that are migrations, in the order they run in: by the
+// number their name starts with, then by name, so `2_b.sql` comes before
+// `10_a.sql`. Other files, such as a README, are left alone.
+fn migrations(files: Map[Str, Bytes]) -> List[Str] {
+    files.keys().filter(|n| n.ends_with(".sql")).sort_by(migration_order)
+}
+
+fn migration_order(name: Str) -> (Int, Str) {
+    let digits = name.bytes().take_while(|c| c >= 48 && c <= 57).len()
+    (name.slice(0, digits.min(18)).parse_int() ?? 0, name)
+}
+
+// The migrations still to run in a database where those of `ran` did, each a
+// name and its file's sha256. One it knows that the program has not is from a
+// newer copy of the program, and no error. Err says what is wrong.
+fn migrations_left(files: Map[Str, Bytes], ran: Map[Str, Str]) -> Result[List[Str], Str] {
+    let mut left: List[Str] = []
+    let last = ran.keys().sort_by(migration_order).last()
+    for name in migrations(files) {
+        match (ran.get(name), last) {
+            (Some(sha), _) => {
+                if sha != hash.sha256_hex(files[name]) {
+                    return Err("the migration {name} was changed after it ran in this database: put it back as it was, and write the change in a new file")
+                }
+            },
+            (None, Some(l)) if migration_order(name) < migration_order(l) => {
+                return Err("the migration {name} comes before {l}, which already ran in this database: give it a later name")
+            },
+            _ => left.push(name),
+        }
+    }
+    Ok(left)
+}
+
+// Whether a migration asks not to run in a transaction.
+fn runs_alone(text: Str) -> Bool {
+    text.split("\n")[0].trim() == "-- limen: no transaction"
+}
+
+// Bring the database's tables up to date: run the SQL files of `files` that
+// it has not had yet, in order, and return their names. A program calls it
+// when it starts:
+//
+//   db.migrate(embed_dir("migrations"))?
+//
+// Each file (`0001_todos.sql`) runs in a transaction of its own, which also
+// writes its name in the table `limen_migrations`, so it runs whole and once,
+// or not at all. It is an error when a file changed after it ran, and when a
+// new one sorts before one that ran. A file whose first line is
+// `-- limen: no transaction` runs outside one, which some PRAGMAs ask for.
+pub fn migrate(self: Db, files: Map[Str, Bytes]) -> Result[List[Str], IoError] {
+    self.exec(raw("CREATE TABLE IF NOT EXISTS limen_migrations (name TEXT PRIMARY KEY, sha256 TEXT NOT NULL, applied TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')))"))?
+    let left = || {
+        let mut ran: Map[Str, Str] = map()
+        for r in self.query(raw("SELECT name, sha256 FROM limen_migrations"))? {
+            ran[r.text("name") ?? ""] = r.text("sha256") ?? ""
+        }
+        migrations_left(files, ran).map_error(|e| Failed("sql: " + e))
+    }
+    let mut all: List[Str] = []
+    for name in left()? {
+        let text = files[name].to_str()
+        let run = || self.exec(raw(text)).map_error(|e| match e {
+            Failed(m) if m.starts_with("sql: ") => Failed("sql: {name}: {m.slice(5, m.len())}"),
+            e => e,
+        })
+        let done = || self.exec(raw("INSERT INTO limen_migrations (name, sha256) VALUES (?, ?)", [Text(name), Text(hash.sha256_hex(files[name]))]))
+        if runs_alone(text) {
+            run()?
+            done()?
+            all.push(name)
+            continue
+        }
+        let new = self.transaction(|| {
+            // a write first, so that another program at the same file waits
+            // here, and then sees what this one did
+            self.exec(raw("DELETE FROM limen_migrations WHERE false"))?
+            if !(left()?).contains(name) {
+                return Ok(false)
+            }
+            run()?
+            if self.using(|db| Ok(sqlite3_get_autocommit(db)))? {
+                return Err(Failed("sql: {name} ends the transaction it runs in: take its COMMIT or ROLLBACK out, or start it with `-- limen: no transaction`"))
+            }
+            done()?
+            Ok(true)
+        })?
+        if new {
+            all.push(name)
+        }
+    }
+    Ok(all)
 }
 
 // ---------- sessions ----------

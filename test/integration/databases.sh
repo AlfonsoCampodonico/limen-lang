@@ -93,15 +93,17 @@ run mysql localhost
 run redis 127.0.0.1
 run tls localhost
 run sessions 127.0.0.1
-# `postgres.scratch`, from `limen test`
-mkdir -p "$out/scratch" && cp test/integration/scratch.lmn "$out/scratch/main.lmn"
-if (cd "$out/scratch" && TEST_POSTGRES="postgres://app:secret@127.0.0.1:$pg/app?sslmode=disable" "$limen" test main.lmn --grant "net=127.0.0.1:$pg" --grant env=TEST_POSTGRES) > "$out/scratch.got" 2>&1; then
-  echo "ok    scratch"
-else
-  cat "$out/scratch.got"
-  echo "FAIL  scratch"
-  failed=1
-fi
+# `postgres.scratch`, and `migrate` in databases of its own, from `limen test`
+for name in scratch migrate; do
+  mkdir -p "$out/$name" && cp "test/integration/$name.lmn" "$out/$name/main.lmn"
+  if (cd "$out/$name" && TEST_POSTGRES="postgres://app:secret@127.0.0.1:$pg/app?sslmode=disable" "$limen" test main.lmn --grant "net=127.0.0.1:$pg" --grant env=TEST_POSTGRES) > "$out/$name.got" 2>&1; then
+    echo "ok    $name"
+  else
+    cat "$out/$name.got"
+    echo "FAIL  $name"
+    failed=1
+  fi
+done
 # 0.7's test: a gzipped log, read line by line, written to Postgres (over
 # TLS); 300,000 lines in two gzip members, the same every time
 python3 -I -c "

@@ -101,6 +101,18 @@ fn check(root: Root, port: Str) -> Result[(), IoError] {
     })
     out.print("{r} {(db.query(mysql"SELECT id FROM samples")?).len()}")
 
+    // what the server says of a statement it refused
+    db.exec(mysql"CREATE TABLE told (id INT PRIMARY KEY, parent INT, FOREIGN KEY (parent) REFERENCES told (id))")?
+    let told = |r: Result[Int, IoError]| r.err().flat_map(mysql.server_error).map(|e| (e.number, e.code))
+    out.print("{[
+        db.exec(mysql"INSERT INTO told VALUES ({1}, NULL)"),
+        db.exec(mysql"INSERT INTO told VALUES ({1}, NULL)"),
+        db.exec(mysql"INSERT INTO told VALUES ({2}, {9})"),
+        db.exec(mysql"SELEC 1"),
+        db.transaction(|| db.transaction(|| Ok(1))),
+    ].map(told)}")
+    db.exec(mysql"DROP TABLE told")?
+
     // the pool: 20 tasks share 4 connections
     let pool = mysql.pool(root.net, root.rand, address, 4)?
     let counts = group g {
