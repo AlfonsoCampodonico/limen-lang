@@ -37,10 +37,6 @@ pub fn label() -> (Str, Str) {
     ("app.kubernetes.io/managed-by", manager())
 }
 
-pub fn collection() -> Str {
-    "/apis/limen.dev/v1/databases"
-}
-
 // A Database in sync is looked at again this often, for what the operator
 // does not see change: the server.
 fn resync() -> Int[ms] {
@@ -116,20 +112,10 @@ fn owner(a: Asked) -> server.Owner {
 
 // ---------- the Secret ----------
 
-fn secret_path(a: Asked) -> Str {
-    "/api/v1/namespaces/{a.namespace}/secrets/{a.secret_name}"
-}
-
-// The password in the Secret as the API gave it (`code`, `v`): None when
-// there is none to use, an Err when the Secret is someone else's.
-fn password_in(a: Asked, code: Int, v: json.Value) -> Result[Option[secret.Secret[Str]], Str] {
-    if code == 404 {
-        return Ok(None)
-    }
-    if code != 200 {
-        return Err("GET {secret_path(a)}: {code}")
-    }
-    let s: k8s.Secret = json.from_value(v).map_error(|e| "Secret {a.secret_name}: {e}")?
+// The password in the Secret, if there is one: None when there is none to
+// use, an Err when the Secret is someone else's.
+fn password_in(a: Asked, there: Option[k8s.Secret]) -> Result[Option[secret.Secret[Str]], Str] {
+    let Some(s) = there else { return Ok(None) }
     let owners = s.metadata?.owner_references ?? []
     if !owners.any(|o| o.uid == a.uid) {
         return Err("the Secret {a.secret_name} exists and was not made for this Database")
@@ -159,7 +145,6 @@ fn secret_for(a: Asked, values: Map[Str, Str]) -> k8s.Secret {
             name: Some(a.secret_name),
             namespace: Some(a.namespace),
             labels: Some(labels),
-            owner_references: Some([k8s.owner_reference("limen.dev/v1", "Database", a.name, a.uid, controller: Some(true))]),
         )),
         data: Some(data),
         type: Some("Opaque"),
@@ -199,16 +184,6 @@ fn status_for(a: Asked, s: State, now: Str) -> Option[database.DatabaseStatus] {
 
 // ---------- in step ----------
 
-// An answer from the API server; a status of 300 or more is an error too.
-fn call(what: Str, r: Result[(Int, json.Value), IoError]) -> Result[json.Value, Str] {
-    let (code, v) = r.map_error(|e| "{what}: {e.message()}")?
-    if code >= 300 {
-        let why = v.get("message").flat_map(|m| m.as_str()) ?? ""
-        return Err("{what}: {code} {why}")
-    }
-    Ok(v)
-}
-
 fn now(o: Operator) -> Str {
     time.format(o.clock.now_ms(), "%Y-%m-%dT%H:%M:%SZ")
 }
@@ -235,15 +210,14 @@ fn tell(o: Operator, mut k: kube.Client, a: Asked, s: State) {
         count: Some(1),
         source: Some(k8s.event_source(component: Some(manager()), host: Some(o.identity))),
     )
-    if let Err(why) = call("event", k.create("/api/v1/namespaces/{a.namespace}/events", manager(), json.to_value(e))) {
-        (o.log)("{key(a)}: {why}")
+    if let Err(why) = k.add(k8s.events(a.namespace), manager(), e) {
+        (o.log)("{key(a)}: event: {why.message()}")
     }
 }
 
-fn report(o: Operator, mut k: kube.Client, d: database.Database, a: Asked, s: State) -> Result[(), Str] {
+fn report(o: Operator, mut k: kube.Client, d: database.Database, a: Asked, s: State) -> Result[(), dyn Error] {
     if let Some(st) = status_for(a, s, now(o)) {
-        let patch = json.Obj([json.field("status", json.to_value(st))])
-        call("status", k.patch_status(d.path(), patch))?
+        k.put_status(database.databases(), manager(), { d with status: Some(st) })?
         let was = (a.status?.conditions ?? []).find(|c| c.type_ == "Ready")
         if was?.reason != Some(s.reason) || was?.message != Some(s.message) {
             tell(o, mut k, a, s)
@@ -264,24 +238,18 @@ pub fn reconcile(o: Operator, mut k: kube.Client, ns_name: Str) -> kube.Outcome 
     match step(o, mut k, ns_name) {
         Ok(outcome) => outcome,
         Err(e) => {
-            (o.log)("{ns_name}: {e}")
+            (o.log)("{ns_name}: {e.message()}")
             kube.Retry
         },
     }
 }
 
-fn step(o: Operator, mut k: kube.Client, ns_name: Str) -> Result[kube.Outcome, Str] {
-    let parts = ns_name.split("/")
-    let path = "/apis/limen.dev/v1/namespaces/{parts[0]}/databases/{parts[1]}"
-    let r = k.get(path)
-    if let Ok((404, _)) = r {
-        return Ok(kube.Synced)
-    }
-    let item = call("GET {path}", r)?
-    let d: database.Database = json.from_value(item).map_error(|e| "{path}: {e}")?
+fn step(o: Operator, mut k: kube.Client, ns_name: Str) -> Result[kube.Outcome, dyn Error] {
+    let [namespace, name] = ns_name.split("/") else { return Ok(kube.Synced) }
+    let Some(d) = k.read(database.databases(namespace), name)? else { return Ok(kube.Synced) }
     let a = asked(d)?
-    if kube.deleting(item) {
-        return finish(o, mut k, d, a, item)
+    if d.metadata?.deletion_timestamp != None {
+        return finish(o, mut k, d, a)
     }
     if let Some(why) = problem(a) {
         report(o, mut k, d, a, State { ready: false, reason: "Invalid", message: why })?
@@ -289,11 +257,8 @@ fn step(o: Operator, mut k: kube.Client, ns_name: Str) -> Result[kube.Outcome, S
     }
     // before anything is made, so that nothing is left behind should the
     // Database be deleted meanwhile
-    if !kube.has_finalizer(item, finalizer()) {
-        let _ = call("finalizer", k.patch(path, manager(), kube.with_finalizer(item, finalizer())))?
-    }
-    let (code, v) = k.get(secret_path(a)).map_error(|e| e.message())?
-    let password = match password_in(a, code, v) {
+    k.hold(database.databases(), manager(), d, finalizer())?
+    let password = match password_in(a, k.read(k8s.secrets(namespace), a.secret_name)?) {
         Ok(Some(p)) => p,
         Ok(None) => new_password(o.rand),
         Err(why) => {
@@ -304,8 +269,7 @@ fn step(o: Operator, mut k: kube.Client, ns_name: Str) -> Result[kube.Outcome, S
     // the Secret first: a password set on the server and then lost would
     // only be set again, but one the Secret has is never lost
     let values = server.connection(o.server, a.database, password)?
-    let s = secret_for(a, values)
-    call("Secret {a.secret_name}", k.apply(s.path(), manager(), json.to_value(s)))?
+    k.put(k8s.secrets(), manager(), secret_for(a, values), owner: Some(kube.owner(database.databases(), d)))?
     let w = server.Wanted {
         name: a.database,
         owner: owner(a),
@@ -332,8 +296,8 @@ fn step(o: Operator, mut k: kube.Client, ns_name: Str) -> Result[kube.Outcome, S
 
 // Deleted: do what its deletionPolicy says to the database, and then let the
 // Database go. While the server cannot be reached it stays.
-fn finish(o: Operator, mut k: kube.Client, d: database.Database, a: Asked, item: json.Value) -> Result[kube.Outcome, Str] {
-    if !kube.has_finalizer(item, finalizer()) {
+fn finish(o: Operator, mut k: kube.Client, d: database.Database, a: Asked) -> Result[kube.Outcome, dyn Error] {
+    if !(d.metadata?.finalizers ?? []).contains(finalizer()) {
         return Ok(kube.Synced)
     }
     let r = if a.drops { server.drop(o.server, a.database, owner(a)) } else { server.keep(o.server, a.database, owner(a)) }
@@ -344,14 +308,9 @@ fn finish(o: Operator, mut k: kube.Client, d: database.Database, a: Asked, item:
             return Ok(kube.Retry)
         },
     }
-    match k.patch(d.path(), manager(), kube.without_finalizer(item, finalizer())) {
-        Ok((404, _)) => Ok(kube.Synced),
-        r => {
-            call("finalizer", r)?
-            (o.log)("{key(a)}: deleted")
-            Ok(kube.Synced)
-        },
-    }
+    k.release(database.databases(), manager(), d, finalizer())?
+    (o.log)("{key(a)}: deleted")
+    Ok(kube.Synced)
 }
 
 // ---------- tests ----------
@@ -384,13 +343,16 @@ test "a password is taken from the Database's own Secret alone" {
     let a = asked_of("orders", database.database_spec())
     let mut values = map()
     values["password"] = "pw"
-    let mine = secret_for(a, values)
-    assert_eq(password_in(a, 200, json.to_value(mine)).map(|p| p?.reveal()), Ok(Some("pw")))
-    assert_eq(password_in(a, 404, json.Null).map(|p| p.is_some()), Ok(false))
+    let owned = |uid: Str| {
+        let s = secret_for(a, values)
+        { s with metadata: s.metadata.map(|m| { m with owner_references: Some([k8s.owner_reference("limen.dev/v1", "Database", a.name, uid)]) }) }
+    }
+    let mine = owned(a.uid)
+    assert_eq(password_in(a, Some(mine)).map(|p| p?.reveal()), Ok(Some("pw")))
+    assert_eq(password_in(a, None).map(|p| p.is_some()), Ok(false))
     // someone emptied it: a new password
-    assert_eq(password_in(a, 200, json.to_value({ mine with data: Some(map()) })).map(|p| p.is_some()), Ok(false))
-    let other = secret_for({ a with uid: "u-2" }, values)
-    assert_eq(password_in(a, 200, json.to_value(other)).map(|p| p.is_some()), Err("the Secret orders-db exists and was not made for this Database"))
+    assert_eq(password_in(a, Some({ mine with data: Some(map()) })).map(|p| p.is_some()), Ok(false))
+    assert_eq(password_in(a, Some(owned("u-2"))).map(|p| p.is_some()), Err("the Secret orders-db exists and was not made for this Database"))
 }
 
 test "the status is written when it changes" {

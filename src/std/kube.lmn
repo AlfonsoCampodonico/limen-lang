@@ -1299,6 +1299,368 @@ fn finalizers_patch(object: json.Value, names: List[Str]) -> json.Value {
     ]))])
 }
 
+// ---------- typed objects ----------
+//
+// The calls above take a path and `json.Value`. These take a collection,
+// which says where the objects are and what type they have, and give and take
+// that type. The `k8s` package has one for each of Kubernetes's own kinds,
+// and `limen gen` writes one for a custom resource:
+//
+//   let mut k = kube.in_cluster(sa, root.env, root.net)?
+//   if let Some(a) = k.read(app.apps("shop"), "web")? {
+//       let me = kube.owner(app.apps("shop"), a)
+//       k.put(k8s.deployments("shop"), "app-operator", deployment(a), owner: Some(me))?
+//   }
+//
+// They fail with a `kube.Error`, an answer such as a 403 or a 409 included.
+
+// The objects of one kind in one namespace, or with "" in all of them. The
+// fields are the module's own.
+pub struct Collection[T] {
+    api: Str,
+    kind: Str,
+    plural: Str,
+    namespaced: Bool,
+    namespace: Str,
+    // a labelSelector, "" for none
+    labels: Str,
+    decode: fn(json.Value) -> Result[T, Str],
+    encode: fn(T) -> json.Value,
+}
+
+// The collection of a kind: `api` is its apiVersion ("v1", "apps/v1"), and
+// `decode` and `encode` are `|v| json.from_value(v)` and `|x|
+// json.to_value(x)`, written where the type is known.
+pub fn collection[T](api: Str, kind: Str, plural: Str, namespaced: Bool, namespace: Str, decode: fn(json.Value) -> Result[T, Str], encode: fn(T) -> json.Value) -> Collection[T] {
+    Collection { api, kind, plural, namespaced, namespace, labels: "", decode, encode }
+}
+
+// Those of `self` that have these labels, a selector as kubectl's `-l`
+// takes: `"app=web"`, `"app=web,tier!=cache"`. For `all` and `send_keys`.
+pub fn labelled[T](self: Collection[T], selector: Str) -> Collection[T] {
+    { self with labels: if self.labels == "" { selector } else { "{self.labels},{selector}" } }
+}
+
+// Its path in the API, for the calls that take one.
+pub fn path[T](self: Collection[T]) -> Str {
+    let path = place(self, self.namespace)
+    if self.labels == "" { path } else { "{path}?labelSelector={url.encode(self.labels)}" }
+}
+
+fn place[T](c: Collection[T], namespace: Str) -> Str {
+    let base = if c.api.contains("/") { "/apis/{c.api}" } else { "/api/{c.api}" }
+    if namespace == "" || !c.namespaced { "{base}/{c.plural}" } else { "{base}/namespaces/{url.encode(namespace)}/{c.plural}" }
+}
+
+// Why a typed call failed.
+pub enum Error {
+    // there was no answer, or it was not JSON
+    NoAnswer(IoError),
+    // the API server said no: the HTTP status, and its reason
+    // (`"Conflict"`) and message
+    Refused(Int, Str, Str),
+    // an object of that name is there and belongs to another owner, or to
+    // none
+    NotOwned(Str),
+    // the object does not fit its type, or the call does not fit its
+    // collection
+    Mismatch(Str),
+}
+
+pub fn message(self: Error) -> Str {
+    match self {
+        NoAnswer(e) => e.message(),
+        Refused(code, reason, why) => "{code}{if reason == "" { "" } else { " " + reason }}{if why == "" { "" } else { ": " + why }}",
+        NotOwned(m) | Mismatch(m) => m,
+    }
+}
+
+// What the typed calls need of a client, which both have.
+interface Api {
+    fn get(mut self, path: Str) -> Result[(Int, json.Value), IoError]
+    fn list_all(mut self, path: Str, page: Int) -> Result[(Int, json.Value), IoError]
+    fn create(mut self, path: Str, manager: Str, body: json.Value) -> Result[(Int, json.Value), IoError]
+    fn apply(mut self, path: Str, manager: Str, body: json.Value) -> Result[(Int, json.Value), IoError]
+    fn patch(mut self, path: Str, manager: Str, body: json.Value) -> Result[(Int, json.Value), IoError]
+    fn delete(mut self, path: Str, uid: Option[Str]) -> Result[(Int, json.Value), IoError]
+}
+
+fn said(r: Result[(Int, json.Value), IoError]) -> Result[json.Value, Error] {
+    let (code, v) = r.map_error(|e| NoAnswer(e))?
+    if code >= 200 && code < 300 {
+        return Ok(v)
+    }
+    let word = |key: Str| v.get(key).flat_map(|x| x.as_str()) ?? ""
+    Err(Refused(code, word("reason"), word("message")))
+}
+
+// `said`, with None for a 404: nothing of that name, or no such kind.
+fn found(r: Result[(Int, json.Value), IoError]) -> Result[Option[json.Value], Error] {
+    match said(r) {
+        Ok(v) => Ok(Some(v)),
+        Err(Refused(404, _, _)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn typed[T](c: Collection[T], v: json.Value) -> Result[T, Error] {
+    (c.decode)(v).map_error(|e| Mismatch("kube: the {c.kind} {list_meta(v, "name")}: {e}"))
+}
+
+// The path of the object `name`, whose own namespace is `own`.
+fn object_path[T](c: Collection[T], own: Str, name: Str) -> Result[Str, Error] {
+    if name == "" {
+        return Err(Mismatch("kube: a {c.kind} without a name"))
+    }
+    let namespace = if c.namespace == "" { own } else { c.namespace }
+    if c.namespaced && namespace == "" {
+        return Err(Mismatch("kube: the {c.kind} {name} is in a namespace, and none is given"))
+    }
+    Ok("{place(c, namespace)}/{url.encode(name)}")
+}
+
+// The path of `v`, one of `c`.
+fn path_of[T](c: Collection[T], v: json.Value) -> Result[Str, Error] {
+    object_path(c, list_meta(v, "namespace"), list_meta(v, "name"))
+}
+
+fn read_from[A: Api, T](mut api: A, c: Collection[T], name: Str) -> Result[Option[T], Error] {
+    match found(api.get(object_path(c, "", name)?))? {
+        Some(v) => Ok(Some(typed(c, v)?)),
+        None => Ok(None),
+    }
+}
+
+fn all_from[A: Api, T](mut api: A, c: Collection[T]) -> Result[List[T], Error] {
+    let v = said(api.list_all(c.path(), 500))?
+    let mut out: List[T] = []
+    for x in v.get("items").flat_map(|l| l.as_list()) ?? [] {
+        out.push(typed(c, x)?)
+    }
+    Ok(out)
+}
+
+// The object others belong to (`owner`): Kubernetes deletes them with it.
+// The fields are the module's own.
+pub struct Owner {
+    api: Str,
+    kind: Str,
+    name: Str,
+    uid: Str,
+}
+
+// `x`, one of `c` as read, as the owner of what `put` makes.
+pub fn owner[T](c: Collection[T], x: T) -> Owner {
+    let v = (c.encode)(x)
+    Owner { api: c.api, kind: c.kind, name: list_meta(v, "name"), uid: list_meta(v, "uid") }
+}
+
+fn owners(v: json.Value) -> List[json.Value] {
+    v.get("metadata").flat_map(|m| m.get("ownerReferences")).flat_map(|l| l.as_list()) ?? []
+}
+
+fn str_in(v: json.Value, key: Str) -> Str {
+    v.get(key).flat_map(|s| s.as_str()) ?? ""
+}
+
+// `x` as it is sent: with its apiVersion and kind, which the items of a list
+// lack, and without managedFields, which only the server writes.
+fn whole[T](c: Collection[T], x: T) -> json.Value {
+    let v = with_member(with_member((c.encode)(x), "apiVersion", json.Str(c.api)), "kind", json.Str(c.kind))
+    match v.get("metadata") {
+        Some(json.Obj(fields)) => with_member(v, "metadata", json.Obj(fields.filter(|f| f.key != "managedFields"))),
+        _ => v,
+    }
+}
+
+fn put_to[A: Api, T](mut api: A, c: Collection[T], manager: Str, x: T, owner: Option[Owner]) -> Result[T, Error] {
+    let v = whole(c, x)
+    let path = path_of(c, v)?
+    let body = match owner {
+        None => v,
+        Some(o) => {
+            if o.uid == "" {
+                return Err(Mismatch("kube: the owner {o.kind} {o.name} has no uid: read it first"))
+            }
+            if let Some(there) = found(api.get(path))? && !owners(there).any(|r| str_in(r, "uid") == o.uid) {
+                return Err(NotOwned("the {c.kind} {list_meta(v, "name")} exists and does not belong to the {o.kind} {o.name}"))
+            }
+            let mine = json.Obj([
+                json.field("apiVersion", json.Str(o.api)),
+                json.field("kind", json.Str(o.kind)),
+                json.field("name", json.Str(o.name)),
+                json.field("uid", json.Str(o.uid)),
+                json.field("controller", json.Bool(true)),
+            ])
+            let others = owners(v).filter(|r| str_in(r, "uid") != o.uid)
+            with_member(v, "metadata", with_member(v.get("metadata") ?? json.Obj([]), "ownerReferences", json.Arr(others + [mine])))
+        },
+    }
+    typed(c, said(api.apply(path, manager, body))?)
+}
+
+fn add_to[A: Api, T](mut api: A, c: Collection[T], manager: Str, x: T) -> Result[T, Error] {
+    let v = whole(c, x)
+    let namespace = if c.namespace == "" { list_meta(v, "namespace") } else { c.namespace }
+    if c.namespaced && namespace == "" {
+        return Err(Mismatch("kube: a {c.kind} is in a namespace, and none is given"))
+    }
+    typed(c, said(api.create(place(c, namespace), manager, v))?)
+}
+
+// The status alone, applied: a field that `manager` set before and `x` does
+// not have goes, which a merge patch would leave.
+fn put_status_to[A: Api, T](mut api: A, c: Collection[T], manager: Str, x: T) -> Result[(), Error] {
+    let v = whole(c, x)
+    let body = json.Obj([
+        json.field("apiVersion", json.Str(c.api)),
+        json.field("kind", json.Str(c.kind)),
+        json.field("metadata", json.Obj([json.field("name", json.Str(list_meta(v, "name")))])),
+        json.field("status", v.get("status") ?? json.Obj([])),
+    ])
+    let _ = said(api.apply(path_of(c, v)? + "/status", manager, body))?
+    Ok(())
+}
+
+fn remove_from[A: Api, T](mut api: A, c: Collection[T], x: T) -> Result[Bool, Error] {
+    let v = (c.encode)(x)
+    let uid = list_meta(v, "uid")
+    let gone = found(api.delete(path_of(c, v)?, if uid == "" { None } else { Some(uid) }))?
+    Ok(gone.is_some())
+}
+
+fn hold_in[A: Api, T](mut api: A, c: Collection[T], manager: Str, x: T, finalizer: Str) -> Result[T, Error] {
+    let v = (c.encode)(x)
+    if has_finalizer(v, finalizer) {
+        return Ok(x)
+    }
+    typed(c, said(api.patch(path_of(c, v)?, manager, with_finalizer(v, finalizer)))?)
+}
+
+fn release_in[A: Api, T](mut api: A, c: Collection[T], manager: Str, x: T, finalizer: Str) -> Result[(), Error] {
+    let v = (c.encode)(x)
+    if has_finalizer(v, finalizer) {
+        let _ = found(api.patch(path_of(c, v)?, manager, without_finalizer(v, finalizer)))?
+    }
+    Ok(())
+}
+
+// The keys `send_keys` sends for a change.
+fn keys_of(change: Change, owned_by: Str) -> List[Str] {
+    let objects = match change {
+        Listed(items) => items,
+        Added(v) | Modified(v) | Deleted(v) => [v],
+    }
+    objects.flat_map(|v| {
+        let names = if owned_by == "" { [list_meta(v, "name")] } else { owners(v).filter(|r| str_in(r, "kind") == owned_by).map(|r| str_in(r, "name")) }
+        let namespace = list_meta(v, "namespace")
+        names.map(|n| if namespace == "" { n } else { "{namespace}/{n}" })
+    })
+}
+
+// The object `name` of `c`, or None when it is not there.
+pub fn read[T](mut self: Client, c: Collection[T], name: Str) -> Result[Option[T], Error] {
+    read_from(mut self, c, name)
+}
+
+// Every object of `c`, read page by page (`list_all`).
+pub fn all[T](mut self: Client, c: Collection[T]) -> Result[List[T], Error] {
+    all_from(mut self, c)
+}
+
+// Make `x` as given, by server-side apply (`apply`): it is made when it is
+// not there. With an `owner` it belongs to that object, and one of its name
+// that is there and does not is left alone and is a `NotOwned`; that takes a
+// `get` first.
+pub fn put[T](mut self: Client, c: Collection[T], manager: Str, x: T, owner: Option[Owner] = None) -> Result[T, Error] {
+    put_to(mut self, c, manager, x, owner)
+}
+
+// Create `x` (`create`): `Refused(409, ...)` when its name is taken. With
+// `metadata.generateName` the server names it, as for an Event.
+pub fn add[T](mut self: Client, c: Collection[T], manager: Str, x: T) -> Result[T, Error] {
+    add_to(mut self, c, manager, x)
+}
+
+// Write the status of `x`, and nothing else of it, by server-side apply: of a
+// status written like this before, what `x` does not have goes.
+pub fn put_status[T](mut self: Client, c: Collection[T], manager: Str, x: T) -> Result[(), Error] {
+    put_status_to(mut self, c, manager, x)
+}
+
+// Delete `x`, that very object when it was read (its uid): false when it was
+// gone, `Refused(409, ...)` when another of its name has taken its place.
+pub fn remove[T](mut self: Client, c: Collection[T], x: T) -> Result[Bool, Error] {
+    remove_from(mut self, c, x)
+}
+
+// Put the finalizer on `x` as read, if it has it not: `x` as it is then.
+pub fn hold[T](mut self: Client, c: Collection[T], manager: Str, x: T, finalizer: Str) -> Result[T, Error] {
+    hold_in(mut self, c, manager, x, finalizer)
+}
+
+// Take the finalizer off `x` as read. One that is gone is no error.
+pub fn release[T](mut self: Client, c: Collection[T], manager: Str, x: T, finalizer: Str) -> Result[(), Error] {
+    release_in(mut self, c, manager, x, finalizer)
+}
+
+// Send the key, `"namespace/name"` or for a kind that is in no namespace
+// `"name"`, of each object of `c` on `keys`, now and whenever it changes, for
+// good (`keep_following`); with `owned_by`, a kind, the keys of the objects
+// of that kind the changed ones belong to. For `work`.
+pub fn send_keys[T](mut self: Client, c: Collection[T], keys: Chan[Str], clock: Clock, rand: Rand, report: fn(Str), owned_by: Str = "") {
+    let mut at = cursor(c.path())
+    self.keep_following(mut at, clock, rand, report, |change| {
+        for key in keys_of(change, owned_by) {
+            keys.send(key)
+        }
+        true
+    })
+}
+
+// As for `Client`.
+pub fn read[T](mut self: ExecClient, c: Collection[T], name: Str) -> Result[Option[T], Error] {
+    read_from(mut self, c, name)
+}
+
+pub fn all[T](mut self: ExecClient, c: Collection[T]) -> Result[List[T], Error] {
+    all_from(mut self, c)
+}
+
+pub fn put[T](mut self: ExecClient, c: Collection[T], manager: Str, x: T, owner: Option[Owner] = None) -> Result[T, Error] {
+    put_to(mut self, c, manager, x, owner)
+}
+
+pub fn add[T](mut self: ExecClient, c: Collection[T], manager: Str, x: T) -> Result[T, Error] {
+    add_to(mut self, c, manager, x)
+}
+
+pub fn put_status[T](mut self: ExecClient, c: Collection[T], manager: Str, x: T) -> Result[(), Error] {
+    put_status_to(mut self, c, manager, x)
+}
+
+pub fn remove[T](mut self: ExecClient, c: Collection[T], x: T) -> Result[Bool, Error] {
+    remove_from(mut self, c, x)
+}
+
+pub fn hold[T](mut self: ExecClient, c: Collection[T], manager: Str, x: T, finalizer: Str) -> Result[T, Error] {
+    hold_in(mut self, c, manager, x, finalizer)
+}
+
+pub fn release[T](mut self: ExecClient, c: Collection[T], manager: Str, x: T, finalizer: Str) -> Result[(), Error] {
+    release_in(mut self, c, manager, x, finalizer)
+}
+
+pub fn send_keys[T](mut self: ExecClient, c: Collection[T], keys: Chan[Str], clock: Clock, rand: Rand, report: fn(Str), owned_by: Str = "") {
+    let mut at = cursor(c.path())
+    self.keep_following(mut at, clock, rand, report, |change| {
+        for key in keys_of(change, owned_by) {
+            keys.send(key)
+        }
+        true
+    })
+}
+
 // ---------- leader election ----------
 //
 // Replicas of one program take turns through a Lease

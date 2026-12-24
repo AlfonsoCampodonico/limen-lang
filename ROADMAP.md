@@ -304,6 +304,13 @@ kubeconfig.
   instead of starting each watch again from now.
   `k.keep_following` goes on after an error, with a backoff and jitter, and
   is what the three operators among the examples use.
+- Typed calls (done): `k.read`, `k.all`, `k.put`, `k.add`, `k.put_status`,
+  `k.remove`, `k.hold` and `k.release` take a `kube.Collection[T]`, which the
+  `k8s` package has for each kind and `limen gen` writes for a custom
+  resource, in place of a path and `json.Value`. `k.put` with an owner leaves
+  an object that belongs to someone else alone, and `k.send_keys` watches a
+  collection for `kube.work`. The site and database operators use them; the
+  Vitess operator does not yet.
 - A work queue (done): `kube.work` takes the keys of what changed on a
   channel and hands them to worker tasks, a burst as one call, a key to one
   worker at a time, with exponential backoff for `Retry` and a delay for
