@@ -21,6 +21,12 @@ say(() => [app.add(2 ** 53 - 1, -1), app.add(-(2 ** 53) + 1, 0)]);
 say(() => [app.port(80), app.port(0), app.port(-1)]);
 say(() => app.system());
 say(() => app.built());
+// short and long strings, ASCII or not, wherever the first other letter is
+const long = (n) => "x".repeat(n);
+const texts = ["", "a", "\0\x7f", "\x80", "é", "abcé", "éabc", "日本", "a😀", long(63), long(64), long(62) + "é", long(300), "\ud800"];
+const [same, sizes] = app.texts(texts);
+say(() => [same.every((x, i) => x === texts[i].toWellFormed()), sizes, texts.every((x, i) => sizes[i] === Buffer.byteLength(x))]);
+say(() => app.texts(Array.from({ length: 200 }, (_, i) => (i % 2 ? "é" : "e").repeat(i)))[1].reduce((a, b) => a + b));
 // what does not fit says where
 say(() => app.total([items[0], { name: "x", "unit-price": "4", tags: [] }]));
 say(() => app.shapes({ tag: "Hex" }, "Red", { value: 1, kids: [] }));
