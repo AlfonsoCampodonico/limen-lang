@@ -1516,7 +1516,10 @@ static NSDictionary *ui_writing(LimenEditor *t);
   [super setFrameSize:z];
 }
 - (void)drawRect:(NSRect)dirty {
+  // which leaves only the text's own column to draw in
+  [NSGraphicsContext saveGraphicsState];
   [super drawRect:dirty];
+  [NSGraphicsContext restoreGraphicsState];
   if (self.led) ui_arrows(self);
   if (!self.hint.length || self.textStorage.length) return;
   NSMutableDictionary *a = [ui_writing(self) mutableCopy];
@@ -2533,7 +2536,8 @@ static void ui_reach(NSTextView *t) {
   NSRange g = [t.layoutManager glyphRangeForCharacterRange:NSMakeRange(i, 1) actualCharacterRange:NULL];
   if (!g.length) return;
   NSRect at = NSOffsetRect([t.layoutManager lineFragmentRectForGlyphAtIndex:g.location effectiveRange:NULL], 0, t.textContainerOrigin.y);
-  if (NSMinY(at) < NSMinY(t.visibleRect) || NSMaxY(at) > NSMaxY(t.visibleRect)) [t scrollPoint:NSMakePoint(0, MAX(NSMinY(at) - 24, 0))];
+  // in the last of it there would be nothing seen of what is under a heading
+  if (NSMinY(at) < NSMinY(t.visibleRect) || NSMaxY(at) > NSMaxY(t.visibleRect) - NSHeight(t.visibleRect) / 4) [t scrollPoint:NSMakePoint(0, MAX(NSMinY(at) - 24, 0))];
 }
 // The text of an editor, of which only what differs changes, so that the rest
 // stays where it is and the change can be undone, and what is selected: f as
