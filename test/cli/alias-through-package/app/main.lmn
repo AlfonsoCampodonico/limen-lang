@@ -1,0 +1,16 @@
+use dep
+use web
+
+fn sum(c: dep.Ctx, p: dep.Pair[dep.Ctx]) -> Int {
+    c.n + p.a.n + p.b.n
+}
+
+fn run(h: dep.Handler, c: dep.Ctx) -> Int {
+    sum(c, h(c))
+}
+
+fn main(root: Root) {
+    let mine = web.Ctx { other: "mine" }
+    let h: dep.Handler = |c| dep.pair(c, dep.ctx(c.n * 2))
+    root.stdout.print("{run(h, dep.ctx(1))} {mine.other}")
+}

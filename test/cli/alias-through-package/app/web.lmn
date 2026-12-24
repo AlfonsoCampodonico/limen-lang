@@ -1,0 +1,4 @@
+// Not the `web` the aliases of `dep` name.
+pub struct Ctx {
+    pub other: Str,
+}
