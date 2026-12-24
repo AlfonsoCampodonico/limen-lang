@@ -17,6 +17,8 @@ uses beside it, and want.json, what it must give:
   setup   a shell command run in the case directory first (links that
           point outside fixture/, a file's time), which must succeed
   native_only  true: not run through `limen eval` (too slow interpreted)
+  board_stdout  what it prints on a microcontroller (--target qemu-m33), where
+          that is not `stdout`: a program with `@os("bare")` parts
   server  a shell command started in the case directory first and stopped
           after: the first line it prints that ends in a port (`33419`,
           `ACCEPT 127.0.0.1:33419`) gives @PORT@ in args and env
@@ -345,6 +347,7 @@ class Runner:
             r, problem = self.run_wasm(case, want)
         elif self.opts.target == BOARD:
             r, problem = self.run_board(case, want)
+            want = dict(want, stdout=want.get("board_stdout", want.get("stdout")))
         else:
             r, problem = self.run_native(case, want, self.native_env, "bin")
         if problem and self.target and ("links foreign libraries" in problem or "cannot download OpenSSL" in problem or "has no C libraries" in problem or "has no SQLite" in problem or "error[E0169]" in problem):
