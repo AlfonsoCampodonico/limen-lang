@@ -98,7 +98,7 @@ static NSColor *ui_own_ink(NSString *icon);
 @property (weak) id<LimenAsked> win;   // of a sidebar's line
 @property NSButton *dots;              // which brings its menu up, while the pointer is over it
 @property BOOL over;                   // the pointer is
-@property NSFont *font;                // of its title
+@property BOOL kept, chosen;           // its row says whether it is the chosen one
 @property unsigned is;
 @property NSArray<NSLayoutConstraint *> *before, *after;   // where the arrow is: before the icon, after a section's title
 @property NSArray<NSLayoutConstraint *> *clear;            // the title keeps clear of that button
@@ -175,7 +175,7 @@ static NSColor *ui_own_ink(NSString *icon);
   self.imageView.contentTintColor = self.ink ?: NSColor.secondaryLabelColor;
   self.imageView.image = icon.length ? ui_icon(icon, nil) : nil;
   self.imageView.hidden = !icon.length;
-  self.font = self.textField.font = [NSFont systemFontOfSize:over ? NSFont.smallSystemFontSize : NSFont.systemFontSize weight:two || over ? NSFontWeightSemibold : NSFontWeightRegular];
+  self.textField.font = [NSFont systemFontOfSize:over ? NSFont.smallSystemFontSize : NSFont.systemFontSize weight:two || over ? NSFontWeightSemibold : NSFontWeightRegular];
   self.textField.textColor = over ? NSColor.secondaryLabelColor : NSColor.labelColor;
   self.textField.stringValue = s;
   self.start.constant = self.side + 14 * (CGFloat)steps;
@@ -183,10 +183,13 @@ static NSColor *ui_own_ink(NSString *icon);
   self.note.stringValue = n;
   [self hovered];
 }
-// macOS sets the chosen line of a sidebar in bold, but not always when another
-// is chosen: the icon's colour and the ground say which it is.
+// macOS sets the chosen line of a sidebar in bold, but may leave it at that
+// when the program chooses another.
 - (void)viewWillDraw {
-  if (self.font && ![self.textField.font isEqual:self.font]) self.textField.font = self.font;
+  if (self.kept && !(self.is & UI_SECTION) && self.textField.stringValue.length) {
+    NSFont *f = [NSFont systemFontOfSize:NSFont.systemFontSize weight:self.chosen || (self.imageView.hidden && self.note.stringValue.length) ? NSFontWeightSemibold : NSFontWeightRegular];
+    if (![self.textField.font isEqual:f]) self.textField.font = f;
+  }
   [super viewWillDraw];
 }
 // Whether the pointer is over it, which a list that came anew, or was scrolled
@@ -287,8 +290,13 @@ static BOOL ui_offer_key(NSTextView *t, NSString *key);
   [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 10, 0) xRadius:7 yRadius:7] fill];
 }
 - (void)tint {
-  for (NSView *v in self.subviews)
-    if ([v isKindOfClass:LimenLine.class]) ((LimenLine *)v).imageView.contentTintColor = ((LimenLine *)v).ink ?: (self.selected ? ui_ink(UI_ACCENT, nil) : NSColor.secondaryLabelColor);
+  for (LimenLine *v in self.subviews) {
+    if (![v isKindOfClass:LimenLine.class]) continue;
+    v.imageView.contentTintColor = v.ink ?: (self.selected ? ui_ink(UI_ACCENT, nil) : NSColor.secondaryLabelColor);
+    v.kept = YES;
+    v.chosen = self.selected;
+    v.needsDisplay = YES;
+  }
 }
 - (void)setSelected:(BOOL)on { [super setSelected:on]; [self tint]; self.needsDisplay = YES; }
 - (void)didAddSubview:(NSView *)v { [super didAddSubview:v]; [self tint]; }
