@@ -1447,6 +1447,7 @@ fn semantic_tokens(d: Doc, p: refs.Program, occs: List[refs.Occ]) -> List[Sem] {
                 for e in hover.exprs(f.body) {
                     match e.desc {
                         EVar(n) => {
+                            let n = builtins.written(n)
                             ty_at[e.span.lo] = st.type_of(e)
                             if n != "" && !n.contains(".") && !n.contains(":") && !n.contains("$") {
                                 let c = n.bytes()[0]

@@ -1,0 +1,13 @@
+// A main file's own `panic` returns, so it does not leave the block.
+fn panic(x: Str) {}
+
+fn first(xs: List[Int]) -> Int {
+    let Some(x) = xs.first() else {
+        panic("no first")
+    }
+    x
+}
+
+fn main(root: Root) {
+    root.stdout.print("{first([])}")
+}

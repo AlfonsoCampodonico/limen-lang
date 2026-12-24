@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "builtin-names-leaves.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0216"]
+}

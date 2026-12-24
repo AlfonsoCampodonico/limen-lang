@@ -1,0 +1,12 @@
+pub enum Shape {
+    Dot,
+    Rect(Int),
+}
+
+enum Hidden {
+    Dot,
+}
+
+pub struct Point {
+    pub x: Int,
+}

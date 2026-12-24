@@ -1339,10 +1339,16 @@ fn parse_pat1(p: Parser) -> Parsed[ast.Pat] {
         Keyword("false") => Ok((pat(PBool(false), start), p.skip())),
         Ident(first) => {
             let p = p.skip()
-            // `Shape.Rect` names the enum too
+            // `Shape.Rect` names the enum too, `geo.Rect` its module and
+            // `geo.Shape.Rect` both
             let (qualifier, variant, p) = if p.is_sym(".") {
                 let (v, p) = p.skip().expect_ident()?
-                (Some(first), v, p)
+                if p.is_sym(".") {
+                    let (w, p) = p.skip().expect_ident()?
+                    (Some(first + "." + v.text), w, p)
+                } else {
+                    (Some(first), v, p)
+                }
             } else {
                 (None, ast.Name { text: first, span: start }, p)
             }
