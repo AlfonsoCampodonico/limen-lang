@@ -62,16 +62,16 @@ fn requests() -> List[Str] {
         "POST /a HTTP/1.0\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
         "GET /a HTTP/1.1\r\nHost: x\r\nX-A: 1\r\n folded\r\n\r\n",
         "GET /a HTTP/1.1\nHost: x\n\n",
-        "GET /a HTTP/1.1\r\nX-A: 1\nX-B: 2\r\n\r\n",
-        "GET /a HTTP/1.1\r\nX-A: 1\rX-B: 2\r\n\r\n",
-        "GET /a HTTP/1.1\r\nX-A: 1" + nul + "\r\n\r\n",
-        "GET /a HTTP/1.1\r\nX A: 1\r\n\r\n",
-        "GET /a HTTP/1.1\r\n: 1\r\n\r\n",
+        "GET /a HTTP/1.1\r\nHost: x\r\nX-A: 1\nX-B: 2\r\n\r\n",
+        "GET /a HTTP/1.1\r\nHost: x\r\nX-A: 1\rX-B: 2\r\n\r\n",
+        "GET /a HTTP/1.1\r\nHost: x\r\nX-A: 1" + nul + "\r\n\r\n",
+        "GET /a HTTP/1.1\r\nHost: x\r\nX A: 1\r\n\r\n",
+        "GET /a HTTP/1.1\r\nHost: x\r\n: 1\r\n\r\n",
         "GET /a HTTP/9.9\r\n\r\n",
-        "G(T /a HTTP/1.1\r\n\r\n",
-        "POST /ok HTTP/1.1\r\nContent-Length: 5\r\ncontent-length: 5\r\nConnection: close\r\n\r\nhello",
-        "POST /ok HTTP/1.1\r\nTransfer-Encoding: Chunked\r\nConnection: close\r\n\r\n2\r\nhi\r\n0\r\n\r\n",
-        "GET /split HTTP/1.1\r\nConnection: close\r\n\r\n",
+        "G(T /a HTTP/1.1\r\nHost: x\r\n\r\n",
+        "POST /ok HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\ncontent-length: 5\r\nConnection: close\r\n\r\nhello",
+        "POST /ok HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: Chunked\r\nConnection: close\r\n\r\n2\r\nhi\r\n0\r\n\r\n",
+        "GET /split HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
     ]
 }
 
@@ -105,7 +105,10 @@ fn main(root: Root) -> Result[(), IoError] {
     let l2 = root.listen.on("127.0.0.1:0")?
     let p2 = l2.port()
     let second = group g {
-        g.go(|| match l2.accept() { Ok(c) => "{http.serve_stream(c, stream)}", Err(e) => "{e}" })
+        g.go(|| match l2.accept() {
+            Ok(c) => "{http.serve_stream(c, stream)}",
+            Err(e) => "{e}",
+        })
         g.go(|| match http.get(net, "http://127.0.0.1:{p2}/") {
             Ok(r) => r.body,
             Err(e) => "{e}",

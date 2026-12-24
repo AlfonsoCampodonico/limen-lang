@@ -41,11 +41,11 @@ fn raw(net: Net, port: Int, data: Str) -> Str {
 }
 
 fn raw_client(net: Net, port: Int) -> Str {
-    let pipelined = "GET /a HTTP/1.1\r\nHost: x\r\n\r\nPOST /b HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2;ext=1\r\nde\r\n0\r\nX-Trailer: 1\r\n\r\nGET /boom HTTP/1.1\r\n\r\nGET /c HTTP/1.1\r\nConnection: close\r\n\r\n"
+    let pipelined = "GET /a HTTP/1.1\r\nHost: x\r\n\r\nPOST /b HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2;ext=1\r\nde\r\n0\r\nX-Trailer: 1\r\n\r\nGET /boom HTTP/1.1\r\nHost: x\r\n\r\nGET /c HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
     [
         raw(net, port, pipelined),
         raw(net, port, "GET /old HTTP/1.0\r\n\r\n"),
-        raw(net, port, "HEAD /h HTTP/1.1\r\nConnection: close\r\n\r\n"),
+        raw(net, port, "HEAD /h HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
         raw(net, port, "BAD\r\n\r\n"),
     ].join("\n")
 }
