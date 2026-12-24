@@ -211,12 +211,20 @@ pub fn max_depth() -> Int {
 // from 1: "line 3, column 1: the table `server` is defined twice". The text
 // must be UTF-8; a byte-order mark at the start is skipped.
 pub fn parse(s: Str) -> Result[Value, Str] {
+    let mut r = read(s, false)?
+    Ok(r.build(0))
+}
+
+// The tables of the document `s`, the first one the document itself. With
+// `lazy` the pairs of an item of an array of tables may be left in the text.
+fn read(s: Str, lazy: Bool) -> Result[Rd, Str] {
     let bs = s.to_bytes()
-    let mut r = Rd { s, bs, n: bs.len(), tabs: [], made: 0, index: map(), keys: (0..<slots()).map(|_| "") }
+    let mut r = Rd { s, bs, n: bs.len(), tabs: [], made: 0, index: map(), keys: (0..<slots()).map(|_| ""), last: [], none: [], lazy }
     r.check_utf8()?
     let root = r.table(1)
     let mut cur = root
     let mut i = if r.n >= 3 && r.bs[0] == 239 && r.bs[1] == 187 && r.bs[2] == 191 { 3 } else { 0 }
+    i = r.body(cur, i)?
     while i < r.n {
         i = r.blanks(i)
         if i >= r.n {
@@ -233,7 +241,8 @@ pub fn parse(s: Str) -> Result[Value, Str] {
                 return Err(r.fail(j, if aot { "expected `]]` after the table's name" } else { "expected `]` after the table's name" }))
             }
             cur = r.header(path, aot, i)?
-            i = r.line_end(j + open)?
+            let from = r.line_end(j + open)?
+            i = if r.lazy && aot { r.row(cur, from)? } else { r.body(cur, from)? }
         } else {
             let (path, j) = r.key(i)?
             if j >= r.n || r.bs[j] != 61 {
@@ -245,7 +254,7 @@ pub fn parse(s: Str) -> Result[Value, Str] {
             i = r.line_end(k)?
         }
     }
-    Ok(r.build(root))
+    Ok(r)
 }
 
 // The reader: the text, and the tables read so far that may still get
@@ -264,6 +273,13 @@ struct Rd {
     // bare keys read before, each at its `slot`: the tables of an array have
     // the same keys again and again, which then share one string
     keys: List[Str],
+    // the keys `body` read last, in order, and the `subs` of its table: the
+    // next table often has the same ones
+    last: List[Str],
+    none: List[Int],
+    // whether the items of an array of tables are left in the text, until
+    // one that cannot be shows that it may not pay
+    lazy: Bool,
 }
 
 fn slots() -> Int {
@@ -294,13 +310,15 @@ fn bare_key(mut self: Rd, j: Int, k: Int) -> Str {
 // says what made a table: 0 a header naming a table under it (`[a.b]` makes
 // `a`), 1 its own header, 2 a dotted key (`a.b = 1` makes `a`), 3 an inline
 // table. For each of its pairs `subs` has the number of the table or array of
-// tables that is its value, or -1 when `pairs` has the value itself.
+// tables that is its value, or -1 when `pairs` has the value itself. When
+// `from` is not -1, the table's pairs are still in the text from there on.
 struct Tab {
     serial: Int,
     aot: Bool,
     how: Int,
     pairs: List[Pair],
     subs: List[Int],
+    from: Int,
 }
 
 // How many keys of a table are looked through one by one.
@@ -378,7 +396,7 @@ fn check_utf8(self: Rd) -> Result[(), Str] {
 // A new table made `how`; its number.
 fn table(mut self: Rd, how: Int) -> Int {
     self.made = self.made + 1
-    self.tabs.push(Tab { serial: self.made, aot: false, how, pairs: [], subs: [] })
+    self.tabs.push(Tab { serial: self.made, aot: false, how, pairs: [], subs: [], from: -1 })
     self.tabs.len() - 1
 }
 
@@ -509,6 +527,15 @@ fn is_bare(b: Int) -> Bool {
     (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 45
 }
 
+// Where the bare key at `i` ends.
+fn bare_end(self: Rd, i: Int) -> Int {
+    let mut k = i
+    while k < self.n && is_bare(self.bs[k]) {
+        k = k + 1
+    }
+    k
+}
+
 // A key, bare or quoted, dotted or not, from `i` (blanks before it are
 // skipped): its parts, and where the blanks after it end.
 fn key(mut self: Rd, i: Int) -> Result[(List[Str], Int), Str] {
@@ -520,10 +547,7 @@ fn key(mut self: Rd, i: Int) -> Result[(List[Str], Int), Str] {
         }
         let b = self.bs[j]
         if is_bare(b) {
-            let mut k = j + 1
-            while k < self.n && is_bare(self.bs[k]) {
-                k = k + 1
-            }
+            let k = self.bare_end(j)
             parts.push(self.bare_key(j, k))
             j = k
         } else if b == 34 || b == 39 {
@@ -611,6 +635,7 @@ fn header(mut self: Rd, path: List[Str], aot: Bool, at: Int) -> Result[Int, Str]
             return Err(self.fail(at, "`{path_text(path.take(k + 1))}` is a value already, not a table"))
         }
         cur = if self.tabs[c].aot { self.tabs[c].subs[self.tabs[c].subs.len() - 1] } else { c }
+        self.fill(cur)
     }
     let pos = self.find(cur, path[last])
     let c = if pos < 0 { -1 } else { self.tabs[cur].subs[pos] }
@@ -642,6 +667,241 @@ fn header(mut self: Rd, path: List[Str], aot: Bool, at: Int) -> Result[Int, Str]
     Err(self.fail(at, if table { "the table `{path_text(path)}` is defined twice" } else { "`{path_text(path)}` is defined already, and not as a table" }))
 }
 
+// The first pairs of table `t` from the line at `i0` on, when it has none
+// yet, put in it all at once. Gives the line to go on from.
+fn body(mut self: Rd, t: Int, i0: Int) -> Result[Int, Str] {
+    if !self.tabs[t].pairs.is_empty() {
+        return Ok(i0)
+    }
+    let (pairs, i) = self.first_pairs(i0)?
+    if !pairs.is_empty() {
+        self.tabs[t].subs = if self.none.len() == pairs.len() { self.none } else { self.none.take(pairs.len()) }
+        self.tabs[t].pairs = pairs
+    }
+    Ok(i)
+}
+
+// The pairs from the line at `i0` on: those with a bare key and an `=`
+// after it, up to `few()` of them; and the line after them.
+fn first_pairs(mut self: Rd, i0: Int) -> Result[(List[Pair], Int), Str] {
+    let mut pairs: List[Pair] = []
+    let mut i = i0
+    // whether the keys so far are those of the last table read here, which
+    // are not twice in it
+    let mut same = true
+    while i < self.n && pairs.len() < few() {
+        let j = self.blanks(i)
+        if j >= self.n {
+            break
+        }
+        let b = self.bs[j]
+        if b == 10 {
+            i = j + 1
+            continue
+        }
+        if b == 35 || b == 13 {
+            i = self.line_end(j)?
+            continue
+        }
+        let at = pairs.len()
+        same = same && at < self.last.len() && key_at(self.last[at], self.bs, j)
+        let k = if same { j + self.last[at].len() } else { self.bare_end(j) }
+        let e = self.blanks(k)
+        if k == j || e >= self.n || self.bs[e] != 61 {
+            break
+        }
+        let key = if same { self.last[at] } else { self.bare_key(j, k) }
+        if !same && has_key(pairs, key) {
+            break
+        }
+        let (value, m) = self.value(self.blanks(e + 1))?
+        pairs.push(Pair { key, value })
+        i = if m < self.n && self.bs[m] == 10 { m + 1 } else { self.line_end(m)? }
+    }
+    if !same {
+        self.last = pairs.map(|p| p.key)
+        self.none = pairs.map(|_| -1)
+    }
+    Ok((pairs, i))
+}
+
+// `body` for an item of an array of tables, whose pairs stay in the text
+// when they are all that comes before the next header.
+fn row(mut self: Rd, t: Int, i0: Int) -> Result[Int, Str] {
+    let end = self.skim(i0)
+    if end >= 0 {
+        self.tabs[t].from = i0
+        return Ok(end)
+    }
+    let i = self.body(t, i0)?
+    if i == self.n || self.bs[i] == 91 {
+        self.tabs[t].from = i0
+        self.tabs[t].pairs = []
+        self.tabs[t].subs = []
+    } else {
+        self.lazy = false
+    }
+    Ok(i)
+}
+
+// Where the pairs of the table whose first line is at `i0` end, when they
+// are plain to see: keys in the order of `last`, and values that are whole
+// numbers, strings without escapes, `true` and `false`, and arrays of them,
+// each at the end of its line. -1 when there is anything else, right or
+// wrong. `first_pairs` reads what this goes past.
+fn skim(self: Rd, i0: Int) -> Int {
+    let mut i = i0
+    let mut at = 0
+    while i < self.n {
+        let b = self.bs[i]
+        if b == 10 {
+            i = i + 1
+            continue
+        }
+        if b == 91 {
+            return i
+        }
+        if at == self.last.len() || !key_at(self.last[at], self.bs, i) {
+            return -1
+        }
+        let e = self.blanks(i + self.last[at].len())
+        if e >= self.n || self.bs[e] != 61 {
+            return -1
+        }
+        let v = self.blanks(e + 1)
+        i = if v < self.n && self.bs[v] == 91 { self.skim_array(v) } else { self.skim_scalar(v) }
+        if i < 0 || i >= self.n || self.bs[i] != 10 {
+            return -1
+        }
+        i = i + 1
+        at = at + 1
+    }
+    self.n
+}
+
+// The end of the scalar at `i`, or -1.
+fn skim_scalar(self: Rd, i: Int) -> Int {
+    if i + 8 > self.n {
+        return -1
+    }
+    let b = self.bs[i]
+    if b == 34 {
+        let e = plain_end(self.bs, i + 1)
+        return if e < 0 || (e == i + 1 && self.bs[i + 2] == 34) { -1 } else { e + 1 }
+    }
+    if is_digit(b) {
+        let mut j = i + 1
+        while j < self.n && is_digit(self.bs[j]) {
+            j = j + 1
+        }
+        // more digits may be too many, and a zero comes alone
+        return if j - i > 18 || (b == 48 && j > i + 1) || j == self.n || !(self.bs[j] == 10 || self.bs[j] == 44 || self.bs[j] == 93) { -1 } else { j }
+    }
+    if b == 116 && self.s.slice(i, i + 4) == "true" {
+        return i + 4
+    }
+    if b == 102 && self.s.slice(i, i + 5) == "false" {
+        return i + 5
+    }
+    -1
+}
+
+// The end of the array at `i`, or -1.
+fn skim_array(self: Rd, i: Int) -> Int {
+    let mut j = self.skim_gaps(i + 1)
+    while j < self.n && self.bs[j] != 93 {
+        let k = self.skim_scalar(j)
+        if k < 0 {
+            return -1
+        }
+        j = self.skim_gaps(k)
+        if j < self.n && self.bs[j] == 44 {
+            j = self.skim_gaps(j + 1)
+        } else if j < self.n && self.bs[j] != 93 {
+            return -1
+        }
+    }
+    if j < self.n { j + 1 } else { -1 }
+}
+
+fn skim_gaps(self: Rd, i: Int) -> Int {
+    let mut j = i
+    while j < self.n && (self.bs[j] == 32 || self.bs[j] == 10) {
+        j = j + 1
+    }
+    j
+}
+
+// Reads the pairs of table `t` that are still in the text.
+fn fill(mut self: Rd, t: Int) {
+    let from = self.tabs[t].from
+    if from >= 0 {
+        self.lazy = false
+        self.tabs[t].from = -1
+        match self.body(t, from) {
+            Ok(_) => {},
+            Err(e) => panic("toml: {e}"),
+        }
+    }
+}
+
+// Whether the bare key at `i` is `key`; false near the end of the text.
+fn key_at(key: Str, bs: Bytes, i: Int) -> Bool {
+    let k = key.to_bytes()
+    let n = k.len()
+    if i + n + 8 > bs.len() || is_bare(bs[i + n]) {
+        return false
+    }
+    let mut j = 0
+    while j + 8 <= n {
+        if k.i64_le(j) != bs.i64_le(i + j) {
+            return false
+        }
+        j = j + 8
+    }
+    while j < n {
+        if k[j] != bs[i + j] {
+            return false
+        }
+        j = j + 1
+    }
+    true
+}
+
+fn has_key(pairs: List[Pair], key: Str) -> Bool {
+    for p in pairs {
+        if p.key == key {
+            return true
+        }
+    }
+    false
+}
+
+// The array of scalars at `i0`, and where it ends; None for one that has
+// another array or a table in it.
+fn flat(self: Rd, i0: Int) -> Result[Option[(Value, Int)], Str] {
+    let mut items: List[Value] = []
+    let mut i = self.gaps(i0 + 1)?
+    while i < self.n {
+        let b = self.bs[i]
+        if b == 93 {
+            return Ok(Some((Array(items), i + 1)))
+        }
+        if b == 91 || b == 123 {
+            return Ok(None)
+        }
+        let (v, k) = self.scalar(i)?
+        items.push(v)
+        i = self.gaps(k)?
+        if i < self.n && self.bs[i] == 44 {
+            i = self.gaps(i + 1)?
+        } else if i >= self.n || self.bs[i] != 93 {
+            return Err(self.fail(i, "expected `,` or `]` in an array"))
+        }
+    }
+    Err(self.fail(i, "expected a value"))
+}
+
 // A frame of `value`: an array it is inside, with its items so far, or
 // (`table` not -1) an inline table, with the table and the position in it
 // where the value being read goes.
@@ -657,6 +917,12 @@ struct Frame {
 fn value(mut self: Rd, i0: Int) -> Result[(Value, Int), Str] {
     if i0 < self.n && self.bs[i0] != 91 && self.bs[i0] != 123 {
         return self.scalar(i0)
+    }
+    if i0 < self.n && self.bs[i0] == 91 {
+        match self.flat(i0)? {
+            Some(done) => { return Ok(done) },
+            None => {},
+        }
     }
     let mut open: List[Frame] = []
     let mut i = i0
@@ -798,6 +1064,10 @@ fn time_at(self: Rd, i: Int) -> Bool {
 fn scalar(self: Rd, i: Int) -> Result[(Value, Int), Str] {
     let b = self.bs[i]
     if b == 34 {
+        let e = plain_end(self.bs, i + 1)
+        if e > i + 1 {
+            return Ok((Str(self.s.slice(i + 1, e)), e + 1))
+        }
         let (s, j) = if i + 2 < self.n && self.bs[i + 1] == 34 && self.bs[i + 2] == 34 { self.multi_basic(i)? } else { self.basic(i)? }
         return Ok((Str(s), j))
     }
@@ -1095,6 +1365,27 @@ fn tops() -> Int {
     0x0101010101010101 << 7
 }
 
+// The position, 0 to 7, of the lowest marked byte of `m`, which is not 0.
+fn first_mark(m: Int) -> Int {
+    let below = (m -% 1) & (m ^ -1)
+    (((below & 0x0101010101010101) *% 0x0101010101010101) >> 56) - 1
+}
+
+// The `"` that ends the string whose text starts at `i`, or -1 when there is
+// anything in it to look at closely, or the text ends soon.
+fn plain_end(bs: Bytes, i: Int) -> Int {
+    let mut j = i
+    while j + 8 <= bs.len() {
+        let m = stops(bs.i64_le(j))
+        if m != 0 {
+            let e = j + first_mark(m)
+            return if bs[e] == 34 { e } else { -1 }
+        }
+        j = j + 8
+    }
+    -1
+}
+
 // Eight bytes at once: 0 when none of them is `"`, `\`, a control character
 // or DEL, and may be something else when a byte is past ASCII.
 fn stops(w: Int) -> Int {
@@ -1112,7 +1403,13 @@ fn basic(self: Rd, i: Int) -> Result[(Str, Int), Str] {
     let mut start = i + 1
     let mut j = i + 1
     while j < self.n {
-        while j + 8 <= self.n && stops(self.bs.i64_le(j)) == 0 {
+        while j + 8 <= self.n {
+            let m = stops(self.bs.i64_le(j))
+            if m != 0 {
+                // the first one may be a byte that is fine
+                j = j + first_mark(m)
+                break
+            }
             j = j + 8
         }
         if j == self.n {
@@ -1587,6 +1884,8 @@ enum Node {
     // as `Seq`, of so many tables made one by one as they are written: with
     // all of them made first, most of the time goes to memory
     Each(Int, fn(Int) -> Node),
+    // an array of tables being read: where the pairs of each are in the text
+    Rows(Rd, List[Int]),
     Map(List[Field]),
 }
 
@@ -1743,6 +2042,9 @@ fn settle(n: Node) -> Result[Value, Str] {
             },
             Text(x) => {
                 done = Some(Str(x))
+            },
+            Rows(rd, froms) => {
+                done = Some(Array(tables_at(rd, froms)))
             },
             Each(n, f) => open.push(Settling { table: false, items: (0..<n).map(f), fields: [], at: 0, vals: [], pairs: [] }),
             Seq(items) => open.push(Settling { table: false, items, fields: [], at: 0, vals: [], pairs: [] }),
@@ -1933,6 +2235,7 @@ fn put_node_inline(mut out: Bytes, n: Node, depth: Int) -> Bool {
             true
         },
         Each(n, item) => put_node_inline(mut out, Seq((0..<n).map(item)), depth),
+        Rows(_, _) => false,
         Seq(items) => {
             out.push(91)
             for (i, x) in items.with_index() {
@@ -2178,11 +2481,64 @@ fn put_variant(name: Str, payload: List[Part]) -> List[Part] {
 // Decoding. A syntax error keeps its line and column; a value of the wrong
 // kind names where it is.
 fn from_text[T](s: Str, f: fn(Node, Str) -> Result[T, Str]) -> Result[T, Str] {
-    let v = parse(s)?
-    match f(Is(v), nowhere()) {
+    match f(document(s)?, nowhere()) {
         Ok(x) => Ok(x),
-        // again, for where it went wrong
-        Err(_) => f(Is(v), ""),
+        // again, for where it went wrong, and with nothing left in the text
+        Err(_) => f(Is(parse(s)?), ""),
+    }
+}
+
+// The document `s`, its arrays of tables as `Rows` when they can be: each
+// table is then made when it is converted, so there are never many.
+fn document(s: Str) -> Result[Node, Str] {
+    let mut r = read(s, true)?
+    // the document's keys that are such arrays, and where their tables are
+    let mut rows: Map[Int, List[Int]] = map()
+    for (k, c) in r.tabs[0].subs.with_index() {
+        if c < 0 || !r.tabs[c].aot {
+            continue
+        }
+        let froms = r.tabs[c].subs.map(|t| r.tabs[t].from)
+        if froms.all(|i| i >= 0) {
+            rows[k] = froms
+            for t in r.tabs[c].subs {
+                r.tabs[t].from = -1
+            }
+            r.tabs[c].subs = []
+        }
+    }
+    for t in 0..<r.tabs.len() {
+        r.fill(t)
+    }
+    let v = r.build(0)
+    if rows.is_empty() {
+        return Ok(Is(v))
+    }
+    let mut fields: List[Field] = []
+    for (k, p) in (v.pairs() ?? []).with_index() {
+        fields.push(Field { key: p.key, value: match rows.get(k) {
+            Some(froms) => Rows(r, froms),
+            None => Is(p.value),
+        } })
+    }
+    Ok(Map(fields))
+}
+
+// The tables of `Rows`, as values.
+fn tables_at(rd: Rd, froms: List[Int]) -> List[Value] {
+    let mut r = rd
+    let mut out: List[Value] = []
+    for i in froms {
+        out.push(Table(r.pairs_at(i)))
+    }
+    out
+}
+
+// The pairs of a table, which `skim` has gone past, from the line at `i`.
+fn pairs_at(mut self: Rd, i: Int) -> List[Pair] {
+    match self.first_pairs(i) {
+        Ok(x) => x.0,
+        Err(e) => panic("toml: {e}"),
     }
 }
 
@@ -2197,7 +2553,7 @@ fn node_kind(n: Node) -> Str {
         Null => "nothing",
         Is(v) => value_kind(v),
         Text(_) => "a string",
-        Seq(_) | Each(_, _) => "an array",
+        Seq(_) | Each(_, _) | Rows(_, _) => "an array",
         Map(_) => "a table",
     }
 }
@@ -2347,6 +2703,7 @@ fn from_itself(n: Node, at: Str) -> Result[Node, Str] {
 fn from_other(n: Node, at: Str) -> Result[Value, Str] {
     match n {
         Is(v) => Ok(v),
+        Rows(rd, froms) => Ok(Array(tables_at(rd, froms))),
         _ => Err(wrong(at, "a value", n)),
     }
 }
@@ -2367,6 +2724,14 @@ fn from_list[T](n: Node, at: Str, f: fn(Node, Str) -> Result[T, Str]) -> Result[
             }
             Ok(out)
         },
+        Rows(rd, froms) => {
+            let mut r = rd
+            let mut out: List[T] = []
+            for i in froms {
+                out.push(f(Is(Table(r.pairs_at(i))), item_at(at, out.len()))?)
+            }
+            Ok(out)
+        },
         _ => Err(wrong(at, "an array", n)),
     }
 }
@@ -2377,6 +2742,13 @@ fn from_map[V](n: Node, at: Str, f: fn(Node, Str) -> Result[V, Str]) -> Result[M
             let mut out: Map[Str, V] = map()
             for p in pairs {
                 out[p.key] = f(Is(p.value), inside(at, p.key))?
+            }
+            Ok(out)
+        },
+        Map(fields) => {
+            let mut out: Map[Str, V] = map()
+            for x in fields {
+                out[x.key] = f(x.value, inside(at, x.key))?
             }
             Ok(out)
         },
@@ -2398,7 +2770,7 @@ fn item_at(at: Str, i: Int) -> Str {
 
 fn need_object(n: Node, at: Str) -> Result[(), Str] {
     match n {
-        Is(Table(_)) => Ok(()),
+        Is(Table(_)) | Map(_) => Ok(()),
         _ => Err(wrong(at, "a table", n)),
     }
 }
