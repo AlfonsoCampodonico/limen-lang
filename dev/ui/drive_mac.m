@@ -140,6 +140,21 @@ static void act(const char *c) {
     if (!ui_offer_key((NSTextView *)nth('e', 0).inner, @(c + 2))) fprintf(stderr, "ui drive: nothing is offered\n");
     return;
   }
+  if (c[0] == 'W') {   // the window as wide as that, and what its toolbar then has no room for
+    NSRect r = ui_window.frame;
+    r.size.width = atof(c + 1);
+    [ui_window setFrame:r display:YES];
+    [ui_window layoutIfNeeded];
+    for (NSToolbarItem *it in ui_window.toolbar.items) if (![ui_window.toolbar.visibleItems containsObject:it]) fprintf(stderr, "no room: %s\n", it.label.UTF8String);
+    return;
+  }
+  if (c[0] == 'b' && c[1] && (c[1] < '0' || c[1] > '9')) {   // by its words
+    NSArray<NSString *> *f = ui_win_of(ui_window).tools;
+    for (NSUInteger i = 0; i * 4 < f.count; i++)
+      if ([f[i * 4 + 2] isEqual:@(c + 1)] || ([f[i * 4] isEqual:@"i"] && [f[i * 4 + 1] isEqual:@(c + 1)])) { char n[24]; snprintf(n, sizeof n, "b%lu", (unsigned long)i); act(n); return; }
+    fprintf(stderr, "ui drive: no button %s\n", c + 1);
+    return;
+  }
   if (c[0] == 'b') {
     for (NSToolbarItem *it in ui_window.toolbar.items)
       if ([it isKindOfClass:NSToolbarItemGroup.class]) {
