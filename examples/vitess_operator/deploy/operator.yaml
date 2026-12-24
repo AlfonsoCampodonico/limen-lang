@@ -17,7 +17,8 @@ metadata:
   namespace: limen-vitess
 ---
 # What a VitessCluster is made of, in any namespace. It deletes only pods, to
-# start them again: Kubernetes deletes the rest when their VitessCluster goes.
+# start them again, and the CronJobs of backups no longer asked for:
+# Kubernetes deletes the rest when their VitessCluster goes.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -40,6 +41,9 @@ rules:
   - apiGroups: [apps]
     resources: [statefulsets, deployments]
     verbs: [get, create, patch]
+  - apiGroups: [batch]
+    resources: [cronjobs]
+    verbs: [get, create, patch, delete]
   - apiGroups: [policy]
     resources: [poddisruptionbudgets]
     verbs: [get, create, patch]

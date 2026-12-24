@@ -5,6 +5,7 @@
 //   NAME-vtorc      a Deployment, which promotes a replica when a primary dies
 //   NAME-s0, -s1..  a StatefulSet for each shard: MySQL with a vttablet beside it
 //   NAME            a Deployment and a Service, the vtgates applications connect to
+//   NAME-s0-backup  a CronJob for each shard, when backups are asked for
 //   NAME-app        a Secret with where to connect and as whom
 use base64
 use cluster
@@ -30,6 +31,7 @@ pub struct Asked {
     pub mysql_resources: cluster.VitessClusterSpecMysqlResources,
     pub vschema: Option[json.Value],
     pub drops: Bool,
+    pub backup: Option[cluster.VitessClusterSpecBackup],
     pub status: Option[cluster.VitessClusterStatus],
 }
 
@@ -58,6 +60,7 @@ pub fn asked(c: cluster.VitessCluster) -> Result[Asked, Str] {
         mysql_resources: s.mysql_resources ?? cluster.vitess_cluster_spec_mysql_resources(),
         vschema: s.vschema,
         drops: s.deletion_policy == Some("Delete"),
+        backup: s.backup,
         status: c.status,
     })
 }
@@ -269,6 +272,96 @@ fn topology_flags(a: Asked) -> List[Str] {
     ["--topo-implementation=etcd2", "--topo-global-server-address={etcd_address(a)}", "--topo-global-root=/vitess/global"]
 }
 
+// ---------- backups ----------
+
+// Where they are, for a vttablet, which makes them and starts from them, and
+// for vtctld, which lists and removes them. The CustomResourceDefinition
+// lets through no character that means something to a shell.
+fn backup_flags(a: Asked) -> List[Str] {
+    let b = a.backup ?? { return [] }
+    let prefix = match b.prefix {
+        Some(p) => "{p}",
+        None => "{a.namespace}/{a.name}",
+    }
+    let region = match b.region {
+        Some(r) => "{r}",
+        None => "us-east-1",
+    }
+    let flags = [
+        "--backup-storage-implementation=s3",
+        "--s3-backup-storage-bucket={b.bucket}",
+        "--s3-backup-storage-root={prefix}",
+        "--s3-backup-aws-region={region}",
+    ]
+    flags + (match b.endpoint {
+        Some(url) => ["--s3-backup-aws-endpoint={url}"],
+        None => [],
+    }) + (if b.force_path_style == Some(true) { ["--s3-backup-force-path-style"] } else { [] })
+}
+
+fn backup_env(a: Asked) -> List[k8s.EnvVar] {
+    let b = a.backup ?? { return [] }
+    [("AWS_ACCESS_KEY_ID", "accessKeyId"), ("AWS_SECRET_ACCESS_KEY", "secretAccessKey")].map(|e| k8s.env_var(e.0, value_from: Some(k8s.env_var_source(secret_key_ref: Some(k8s.secret_key_selector(e.1, name: Some("{b.secret_name}")))))))
+}
+
+pub fn backup_name(a: Asked, i: Int) -> Str {
+    "{shard_name(a, i)}-backup"
+}
+
+// It asks vtctld for a backup of the shard, which has a replica make it, and
+// then removes those over the number to keep. A backup that fails removes
+// none. Its pods are not the cluster's: they come and go.
+pub fn backup_job(a: Asked, i: Int, b: cluster.VitessClusterSpecBackup) -> json.Value {
+    let name = backup_name(a, i)
+    let shard = "{a.keyspace}/{a.shards[i]}"
+    let keep = match b.keep {
+        Some(n) => n + 0,
+        None => 7,
+    }
+    let script = "set -eo pipefail
+vt() \{ /vt/bin/vtctldclient --server {vtctld_address(a)} --action-timeout 24h \"$@\"; }
+vt BackupShard {shard}
+all=$(vt GetBackups {shard} | grep . | sort)
+echo \"$all\" | head -n -{keep} | while read -r old; do
+  echo \"removing $old\"
+  vt RemoveBackup {shard} \"$old\"
+done
+"
+    let c = k8s.container(
+        "backup",
+        image: Some(a.image),
+        command: Some(["bash", "-c", script]),
+        security_context: unprivileged(),
+        resources: Some(k8s.resource_requirements(requests: amounts([("cpu", "10m"), ("memory", "32Mi")]), limits: amounts([("memory", "256Mi")]))),
+    )
+    let mut its = map()
+    its["app.kubernetes.io/managed-by"] = manager()
+    its["limen.dev/vitess-backup"] = a.name
+    let pod = k8s.pod_template_spec(
+        metadata: Some(k8s.object_meta(labels: Some(its))),
+        spec: Some(k8s.pod_spec(
+            [c],
+            restart_policy: Some("Never"),
+            automount_service_account_token: Some(false),
+            enable_service_links: Some(false),
+            security_context: Some(k8s.pod_security_context(run_as_non_root: Some(true), run_as_user: Some(999), run_as_group: Some(999), seccomp_profile: Some(k8s.seccomp_profile("RuntimeDefault")))),
+        )),
+    )
+    json.to_value(k8s.cron_job(
+        k8s.cron_job_spec(
+            k8s.job_template_spec(spec: Some(k8s.job_spec(pod, backoff_limit: Some(2)))),
+            b.schedule ?? "0 3 * * *",
+            time_zone: Some("Etc/UTC"),
+            concurrency_policy: Some("Forbid"),
+            // a missed one is made up for within the hour
+            starting_deadline_seconds: Some(3600),
+            successful_jobs_history_limit: Some(1),
+            failed_jobs_history_limit: Some(2),
+        ),
+        metadata: meta(a, name, shard_part(i)),
+    ))
+}
+
 // ---------- the servers without a disk ----------
 
 fn vitess(a: Asked, program: Str, flags: List[Str], ports: List[(Str, Int)], ready: Str, memory: Str) -> k8s.Container {
@@ -291,7 +384,8 @@ fn deployment(a: Asked, name: Str, part: Str, replicas: Int, c: k8s.Container, v
 
 pub fn control(a: Asked) -> List[json.Value] {
     let name = "{a.name}-vtctld"
-    let c = vitess(a, "vtctld", ["--grpc-port=15999", "--service-map=grpc-vtctld"], [("web", 15000), ("grpc", 15999)], "/debug/health", "512Mi")
+    let base = vitess(a, "vtctld", ["--grpc-port=15999", "--service-map=grpc-vtctld"] + backup_flags(a), [("web", 15000), ("grpc", 15999)], "/debug/health", "512Mi")
+    let c = if a.backup.is_some() { { base with env: Some(backup_env(a)) } } else { base }
     [
         json.to_value(service(a, name, "vtctld", [("web", 15000), ("grpc", 15999)], false)),
         deployment(a, name, "vtctld", 1, c, [], 30),
@@ -389,7 +483,20 @@ exec /vt/bin/mysqlctld --tablet-uid=$uid --mysql-port=3306 --socket-file=/vt/soc
         "--service-map=grpc-queryservice,grpc-tabletmanager,grpc-updatestream",
         "--health-check-interval=5s",
         "--log-format=text",
-    ]
+    ] + backup_flags(a) + (if a.backup.is_some() {
+        [
+            // an empty disk is filled from the last backup, if there is one,
+            // and the server then catches up with its primary
+            "--restore-from-backup",
+            // copies MySQL's files while it runs, so the replica stays up
+            "--backup-engine-implementation=xtrabackup",
+            "--xtrabackup-root-path=/usr/bin",
+            "--xtrabackup-stream-mode=xbstream",
+            "--xtrabackup-user=vt_dba",
+        ]
+    } else {
+        []
+    })
     let tablet_script = "uid=$(({first_uid(i)} + $\{POD_NAME##*-}))
 until [ -S /vt/socket/mysqlctl.sock ]; do sleep 0.2; done
 exec /vt/bin/vttablet {flags.join(" ")}
@@ -398,7 +505,7 @@ exec /vt/bin/vttablet {flags.join(" ")}
         "vttablet",
         image: Some(a.image),
         command: Some(["bash", "-c", tablet_script]),
-        env: Some(env),
+        env: Some(env + backup_env(a)),
         ports: Some([k8s.container_port(15002, name: Some("web")), k8s.container_port(16002, name: Some("grpc"))]),
         readiness_probe: http_probe("/debug/health", 15002, 3, 3),
         // it waits for MySQL, which takes a while to make its files
@@ -464,4 +571,25 @@ test "shards are named by their ranges" {
     assert_eq(shard_names(2), ["-80", "80-"])
     assert_eq(shard_names(4), ["-40", "40-80", "80-c0", "c0-"])
     assert_eq(shard_names(16)[15], "f0-")
+}
+
+test "servers are told where the backups are, when they are asked for" {
+    let of = |spec: Str| {
+        let text = `{"metadata":{"name":"a","namespace":"n"},"spec":{"keyspace":"k"` + spec + "}}"
+        let v = json.parse(text) ?? panic("not JSON")
+        let c: cluster.VitessCluster = json.from_value(v) ?? panic("not a VitessCluster")
+        asked(c) ?? panic("not asked")
+    }
+    let without = of("")
+    assert_eq(backup_flags(without), [])
+    assert_eq(backup_env(without).len(), 0)
+    let with_ = of(`,"backup":{"bucket":"my-backups","secretName":"s"}`)
+    assert_eq(backup_flags(with_), [
+        "--backup-storage-implementation=s3",
+        "--s3-backup-storage-bucket=my-backups",
+        "--s3-backup-storage-root=n/a",
+        "--s3-backup-aws-region=us-east-1",
+    ])
+    assert(json.stringify(shard(with_, 0)[1]).contains("--restore-from-backup"))
+    assert(!json.stringify(shard(without, 0)[1]).contains("--restore-from-backup"))
 }
