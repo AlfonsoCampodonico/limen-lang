@@ -6,6 +6,8 @@
      cKINDN press    tKINDN TEXT type    xKINDN TEXT type and Enter at once
      teN TEXT type at an editor's caret    zeN undo there
      heN FROM TO select there, in characters
+     veN PATH paste a file there, veN picture one of 40 by 30, veN what is on
+     the driver's own clipboard, deN the same dropped: on macOS
      j I press button I of the bar beside that
      a KEY Down, Up, Enter or Escape, for what is offered at the caret
      kKINDN tick    oKINDN I choose    wKINDN I pick a row
@@ -23,7 +25,8 @@
      e Enter in the first field    p a picture, to UI_SHOT-0.png, UI_SHOT-1.png, ...
      q the close button; pN and qN are for the Nth window, 0 the first
    A file dialog is worked by UI_PICK, "PATH;PATH;...", one for each in turn:
-   the file to pick, or "" to cancel. A picture of it goes to UI_SHOT-pick.png. */
+   the file to pick, or "" to cancel; on macOS also "yes" or "" for a
+   file that was dropped or pasted. A picture of it goes to UI_SHOT-pick.png. */
 #include "../../src/runtime/limen_ui_gtk.c"
 #include <fcntl.h>
 #include <stdio.h>

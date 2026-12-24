@@ -279,7 +279,7 @@ pub fn ui_lib() -> Str {
 
 // The backend of a test: no window, no file and no clipboard.
 fn no_ui() -> Str {
-    "int limen_ui_open(void) \{ return 1; }\nvoid limen_ui_apply(void) \{}\nvoid limen_ui_close(void) \{}\n" + "long long limen_ui_pick(void) \{ return 0; }\nconst char *limen_ui_file_kind(void) \{ return \"n\"; }\nconst char *limen_ui_file_text(void) \{ return \"\"; }\n" + "long long limen_ui_file_size(void) \{ return 0; }\nlong long limen_ui_file_read(void) \{ return 0; }\nlong long limen_ui_file_write(void) \{ return 0; }\n" + "void limen_ui_file_close(void) \{}\nconst char *limen_ui_why(void) \{ return \"\"; }\n" + "long long limen_ui_copy(void) \{ return 0; }\nlong long limen_ui_paste(void) \{ return -1; }\nlong long limen_ui_pasted_size(void) \{ return 0; }\nvoid limen_ui_pasted(void) \{}\nlong long limen_ui_font(void) \{ return 1; }\nvoid limen_ui_ink(void) \{}\nvoid limen_ui_soon(void) \{}\nlong long limen_ui_stacks(void) \{ return 0; }\n"
+    "int limen_ui_open(void) \{ return 1; }\nvoid limen_ui_apply(void) \{}\nvoid limen_ui_close(void) \{}\n" + "long long limen_ui_pick(void) \{ return 0; }\nconst char *limen_ui_file_kind(void) \{ return \"n\"; }\nconst char *limen_ui_file_text(void) \{ return \"\"; }\n" + "long long limen_ui_file_size(void) \{ return 0; }\nlong long limen_ui_file_read(void) \{ return 0; }\nlong long limen_ui_file_write(void) \{ return 0; }\n" + "void limen_ui_file_close(void) \{}\nconst char *limen_ui_why(void) \{ return \"\"; }\n" + "long long limen_ui_copy(void) \{ return 0; }\nlong long limen_ui_paste(void) \{ return -1; }\nlong long limen_ui_pasted_size(void) \{ return 0; }\nvoid limen_ui_pasted(void) \{}\nlong long limen_ui_font(void) \{ return 1; }\nvoid limen_ui_ink(void) \{}\nvoid limen_ui_soon(void) \{}\nlong long limen_ui_stacks(void) \{ return 0; }\nlong long limen_ui_photo(void) \{ return -1; }\nlong long limen_ui_photo_size(void) \{ return 0; }\nvoid limen_ui_photo_forget(void) \{}\n"
 }
 
 // What a program with windows is linked with: the platform's backend
@@ -302,9 +302,9 @@ pub fn ui_flags(self: Builder) -> Result[List[Str], Str] {
     let (text, ext, cflags, libs) = if self.tests {
         (no_ui(), ".c", [], [])
     } else if ios {
-        (self.ui_ios, ".m", ["-fobjc-arc"], ["UIKit", "Foundation", "CoreFoundation", "CoreGraphics", "CoreText", "QuartzCore", "UniformTypeIdentifiers"].flat_map(|f| ["-framework", f]))
+        (self.ui_ios, ".m", ["-fobjc-arc"], ["UIKit", "Foundation", "CoreFoundation", "CoreGraphics", "CoreText", "QuartzCore", "ImageIO", "UniformTypeIdentifiers"].flat_map(|f| ["-framework", f]))
     } else if mac {
-        (self.ui_mac, ".m", ["-fobjc-arc"], ["-framework", "AppKit", "-framework", "QuartzCore", "-framework", "UniformTypeIdentifiers"])
+        (self.ui_mac, ".m", ["-fobjc-arc"], ["-framework", "AppKit", "-framework", "QuartzCore", "-framework", "ImageIO", "-framework", "UniformTypeIdentifiers"])
     } else {
         match (ask("--cflags"), ask("--libs")) {
             (Some(cflags), Some(libs)) => (self.ui_gtk, ".c", cflags, libs),

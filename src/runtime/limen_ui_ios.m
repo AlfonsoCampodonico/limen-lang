@@ -33,6 +33,7 @@ extern const WUiHooks *w_ui_hooks;
 #include "limen_ui_look.h"
 #include "limen_ui_draw.h"
 #include "limen_ui_page.h"
+#include "limen_ui_photo.h"
 #include "limen_ui_ink.h"
 typedef void (*UiEvent)(int64_t id, int64_t seq, int64_t value, const char *text);
 
@@ -178,6 +179,7 @@ static void sketch_marks(const UiSketch *k) {
       CGContextRestoreGState(g);
       continue;
     }
+    if (m->kind == 'i') { ui_photo_draw(g, m); continue; }
     if (m->kind == '(') { CGContextSaveGState(g); UIRectClip(box); deep++; continue; }
     if (m->kind == ')') { if (deep) { CGContextRestoreGState(g); deep--; } continue; }
     UIColor *c = sketch_color(m);
@@ -1934,7 +1936,7 @@ static void ui_name(LimenWin *w, NSArray<NSString *> *f) {
 static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
   unichar op = [f[0] characterAtIndex:0];
   if (op == 'N') { ui_new(f[1].intValue, (char)[f[2] characterAtIndex:0]); return; }
-  if (op == 'W' || op == 'X' || op == 'M' || op == 'C' || op == 'B' || op == 'S' || op == 'Q' || op == 'L' || op == 'Z' || op == 'O' || op == 'w') {   // a window's
+  if (op == 'W' || op == 'X' || op == 'M' || op == 'C' || op == 'B' || op == 'S' || op == 'Q' || op == 'L' || op == 'Z' || op == 'O' || op == 'w' || op == 'g') {   // a window's
     LimenWin *w = ui_wins[@(f[1].intValue)];
     NSArray<NSString *> *rest = [f subarrayWithRange:NSMakeRange(2, f.count - 2)];
     if (op == 'w') { if (!w) ui_win_new(f[1].intValue, f[2], f[3].intValue); return; }
@@ -1951,6 +1953,7 @@ static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
     else if (op == 'B') { w.tools = rest; ui_top(w); }
     else if (op == 'M') { w.menus = rest; ui_top(w); }
     else if (op == 'Z') w.marks = rest;
+    else if (op == 'g') {}   // no files are dropped or pasted yet
     else if (op == 'O') {}   // nothing is offered at the caret yet
     else if (op == 'L') ui_name(w, rest);
     else if (op == 'Q') { w.searched = rest; ui_search(w); }

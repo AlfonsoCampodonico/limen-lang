@@ -14,11 +14,14 @@
                                fixed-width font, added up
      p X Y W H len BYTES       a picture there: shapes of its own, seen only
                                inside its box
+     i X Y W H ID              a photo that fills that box, by its number
      ( X Y W H                 what follows is seen only inside this box
      )                         and that ends
    COLOR is two numbers: the red, green and blue as one, or, below 0, a
    colour of the platform's (UI_PLAIN and on); and how much of it, 0 to 1. */
 #include <locale.h>
+#include <pthread.h>
+#include <stdint.h>
 #ifdef __APPLE__
 #include <xlocale.h>
 #endif
@@ -79,10 +82,11 @@ static UiSketch *ui_sketch_shapes(const char *p, const char *end) {
       m->x = ui_sketch_num(&p, end);
       m->y = ui_sketch_num(&p, end);
       m->w = ui_sketch_num(&p, end);
-      if (m->kind == 'b' || m->kind == '(' || m->kind == 'p') m->h = ui_sketch_num(&p, end);
+      if (m->kind == 'b' || m->kind == '(' || m->kind == 'p' || m->kind == 'i') m->h = ui_sketch_num(&p, end);
       if (m->kind == 'o') m->size = ui_sketch_num(&p, end);
       if (m->kind == 'w') { m->side = (int)ui_sketch_num(&p, end); m->face = (int)ui_sketch_num(&p, end); }
-      if (m->kind == '(') continue;
+      if (m->kind == 'i') m->n = (int)ui_sketch_num(&p, end);
+      if (m->kind == '(' || m->kind == 'i') continue;
     }
     if (m->kind != 'p') {
       m->color = (int)ui_sketch_num(&p, end);
@@ -138,4 +142,44 @@ static int ui_sketch_hit(const UiSketch *s, double width, double height, int gro
   if (px < 0 || py < 0 || px > s->width || py > s->height) return 0;
   snprintf(out, n, "%lld %lld", (long long)(px * 1000), (long long)(py * 1000));
   return 1;
+}
+/* The photos a program has read, by number, which is never used again. What one
+   is is the platform's, as is having one more hold of it and one less, on any
+   thread. */
+typedef struct { void *is; double w, h; } UiPhoto;
+static void *ui_photo_hold(void *is);
+static void ui_photo_drop(void *is);
+static UiPhoto *up_all;           /* under up_mu, with up_n */
+static int64_t up_n;
+static pthread_mutex_t up_mu = PTHREAD_MUTEX_INITIALIZER;
+static int64_t ui_photo_keep(void *is, double w, double h) {
+  pthread_mutex_lock(&up_mu);
+  UiPhoto *more = realloc(up_all, sizeof *more * (size_t)(up_n + 1));
+  if (!more) abort();
+  up_all = more;
+  up_all[up_n] = (UiPhoto){ is, w, h };
+  int64_t id = up_n++;
+  pthread_mutex_unlock(&up_mu);
+  return id;
+}
+/* the caller drops it; NULL when it was given back */
+static void *ui_photo_get(int64_t id) {
+  pthread_mutex_lock(&up_mu);
+  void *is = id >= 0 && id < up_n && up_all[id].is ? ui_photo_hold(up_all[id].is) : NULL;
+  pthread_mutex_unlock(&up_mu);
+  return is;
+}
+/* in thousandths of a point */
+int64_t limen_ui_photo_size(int64_t id, int64_t tall) {
+  pthread_mutex_lock(&up_mu);
+  double x = id >= 0 && id < up_n ? (tall ? up_all[id].h : up_all[id].w) : 0;
+  pthread_mutex_unlock(&up_mu);
+  return (int64_t)(x * 1000);
+}
+void limen_ui_photo_forget(int64_t id) {
+  pthread_mutex_lock(&up_mu);
+  void *is = id >= 0 && id < up_n ? up_all[id].is : NULL;
+  if (is) up_all[id].is = NULL;
+  pthread_mutex_unlock(&up_mu);
+  if (is) ui_photo_drop(is);
 }

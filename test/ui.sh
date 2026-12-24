@@ -63,6 +63,31 @@ said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/offer
 [ "$said" = "5 false [- one]" ] || { echo "ui: the offers left $said"; exit 1; }
 said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/offers.lmn" "1000 te0 /;1500 a Escape;2000 q") || { echo "ui: the offers failed"; exit 1; }
 [ "$said" = "1 true [/]" ] || { echo "ui: the offers given up left $said"; exit 1; }
+# a picture that is pasted, then the same as a file outside the sandbox, which
+# another program has put on the driver's clipboard, dropped before it
+if [ "$(uname -s)" = Darwin ]; then
+  printf 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAADklEQVR4nGP4z8AAQv8BD/kD/YURmXYAAAAASUVORK5CYII=' | base64 -D > "$tmp/else/dot.png"
+  given() { osascript -l JavaScript -e "ObjC.import('AppKit'); const b = \$.NSPasteboard.pasteboardWithName('limen-ui-drive'); b.clearContents; b.writeObjects(\$([\$.NSURL.fileURLWithPath('$1')]))" > /dev/null; }
+  said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/given.lmn" "1000 te0 ab;1500 he0 1 1;2000 ve0 picture;3500 q") || { echo "ui: the pasted picture failed"; exit 1; }
+  [ "$said" = "2 [a#b] picture.png 40x30 " ] || { echo "ui: the pasted picture left $said"; exit 1; }
+  # macOS lets the program into what some programs put there, osascript as the
+  # Finder, and then nobody is asked; from others the user says yes, then no
+  cat > "$tmp/put.m" <<'M'
+#import <AppKit/AppKit.h>
+int main(int n, char **a) {
+  NSPasteboard *b = [NSPasteboard pasteboardWithName:@"limen-ui-drive"];
+  [b clearContents];
+  return n == 2 && [b writeObjects:@[[NSURL fileURLWithPath:@(a[1])]]] ? 0 : 1;
+}
+M
+  ${CC:-clang} -fobjc-arc "$tmp/put.m" -framework AppKit -o "$tmp/put"
+  for way in "given yes|1 [#ab] dot.png 2x1 " "$tmp/put yes|1 [#ab] dot.png 2x1 " "$tmp/put |0 [ab] "; do
+    how=${way%%|*}
+    ${how% *} "$tmp/else/dot.png"
+    said=$(UI_PICK="${how##* }" sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/given.lmn" "1000 te0 ab;2000 de0;4500 q") || { echo "ui: the dropped file failed"; exit 1; }
+    [ "$said" = "${way#*|}" ] || { echo "ui: the dropped file left $said"; exit 1; }
+  done
+fi
 # screens over each other, of which the last is in the window, and a button to
 # go back: the program keeps the one that has no note yet
 said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/stack.lmn" "1000 ww0 1;1500 b2;2000 b0;2500 tf0 x;3000 b0;3500 q") || { echo "ui: the screens failed"; exit 1; }
