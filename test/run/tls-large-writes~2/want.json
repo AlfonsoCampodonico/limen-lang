@@ -1,0 +1,14 @@
+{
+  "kind": "tsan",
+  "file": "tls-large-writes.lmn",
+  "grants": [
+    "net=127.0.0.1",
+    "net=localhost",
+    "listen=127.0.0.1:0",
+    "fs=@TEST@/tls:ro"
+  ],
+  "args": [],
+  "stdout": "client read 1297075 727332614\ndeadline: Failed(\"timed out after 200 ms\")\nserver read 1297075 727332614\nsent 1297075 727332614\n",
+  "stderr": "",
+  "exit": 0
+}

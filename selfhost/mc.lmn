@@ -3144,7 +3144,7 @@ fn mutate(mut self: Mc, v: ir.Var, steps: List[ir.Step], m: ir.Mutation) -> Bool
             let d = self.pair(kt, vt)
             self.run("w_map_put", [Path(v, steps), At(ks), At(xs), Data(d)])
         },
-        (MBytes("push" | "set" | "push_all" | "truncate" | "clear" | "reserve", _, _), TBytes | TStr) => {
+        (MBytes("push" | "set" | "push_all" | "push_slice" | "truncate" | "clear" | "reserve", _, _), TBytes | TStr) => {
             let (name, xs, sp) = match m {
                 MBytes(n, xs, sp) => (n, xs, sp),
                 _ => panic("mc.mutate"),

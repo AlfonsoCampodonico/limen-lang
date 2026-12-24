@@ -39,12 +39,21 @@
 /* One connection. The lock is held only around a single non-blocking
    OpenSSL call, never while a task waits, so a reader and a writer of the
    same connection can use it from different threads. */
-typedef struct VTls { SSL *ssl; pthread_mutex_t mu; int server; } VTls;
+typedef struct VTls {
+  SSL *ssl; pthread_mutex_t mu; int server;
+  int fd;
+  BIO *out;               /* what the session writes to: vtls_out_write */
+  char *gather;           /* where records go instead, during one step; NULL else */
+  size_t gathered;
+  char *held;             /* records the socket had no room for: they go first */
+  size_t held_at, held_n; /* the first of them, and how many bytes are left */
+} VTls;
 
 enum { VTLS_READ, VTLS_WRITE, VTLS_HANDSHAKE };
 #define VTLS_WANT_READ (-1)
 #define VTLS_WANT_WRITE (-2)
 #define VTLS_ERROR (-3)
+#define VTLS_SENT_NONE (-1000)   /* vtls_write: the socket failed, as errno says */
 
 /* A stream that ends without the peer's close message (close_notify) may
    have been cut short by an attacker, so it is an error with this exact
@@ -453,13 +462,69 @@ static VTlsClient *vtls_offering(const VTlsClient *from, const unsigned char *wi
   return vtls_client_make(trust, from ? from->cert : NULL, from ? from->chain : NULL, from ? from->key : NULL, wire, (unsigned)n, err, en);
 }
 
+/* ---------- what a session writes ----------
+   A large write is many records of 16 KB. OpenSSL hands each to the socket
+   by itself, and each such call costs more than encrypting the record. So
+   vtls_write has it put them side by side in a buffer of the thread's, and
+   sends that in one call. What the socket has no room for is kept with the
+   session and goes before anything else. */
+#define VTLS_RECORD 16384
+#define VTLS_GATHER (8 * (VTLS_RECORD + 1024))
+
+/* 1 once nothing is held, 0 when the socket has no room, -1 with errno. */
+static int vtls_unhold(VTls *t) {
+  while (t->held_n > 0) {
+    ssize_t k = write(t->fd, t->held + t->held_at, t->held_n);
+    if (k < 0 && errno == EINTR) continue;
+    if (k < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
+    if (k < 0) return -1;
+    t->held_at += (size_t)k;
+    __atomic_store_n(&t->held_n, t->held_n - (size_t)k, __ATOMIC_RELAXED);
+  }
+  if (t->held) { free(t->held); t->held = NULL; }
+  return 1;
+}
+static int vtls_out_write(BIO *b, const char *p, int n) {
+  VTls *t = (VTls *)BIO_get_data(b);
+  BIO_clear_retry_flags(b);
+  if (t->gather) {
+    if ((size_t)n > VTLS_GATHER - t->gathered) { BIO_set_retry_write(b); return -1; }
+    memcpy(t->gather + t->gathered, p, (size_t)n);
+    t->gathered += (size_t)n;
+    return n;
+  }
+  int k = vtls_unhold(t);
+  if (k > 0) k = (int)write(t->fd, p, (size_t)n);
+  else if (k == 0) { errno = EAGAIN; k = -1; }
+  if (k < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) BIO_set_retry_write(b);
+  return k;
+}
+static long vtls_out_ctrl(BIO *b, int cmd, long n, void *p) {
+  (void)b; (void)n; (void)p;
+  return cmd == BIO_CTRL_FLUSH || cmd == BIO_CTRL_DUP;
+}
+static int vtls_out_create(BIO *b) { BIO_set_init(b, 1); return 1; }
+static BIO_METHOD *vtls_out_method;
+static pthread_once_t vtls_out_once = PTHREAD_ONCE_INIT;
+static void vtls_out_init(void) {
+  BIO_METHOD *m = BIO_meth_new(BIO_get_new_index() | BIO_TYPE_SOURCE_SINK, "limen socket");
+  if (!m) return;
+  BIO_meth_set_write(m, vtls_out_write);
+  BIO_meth_set_ctrl(m, vtls_out_ctrl);
+  BIO_meth_set_create(m, vtls_out_create);
+  vtls_out_method = m;
+}
+
 static VTls *vtls_new(SSL_CTX *ctx, int fd, int server, char *err, size_t en) {
   SSL *s = SSL_new(ctx);
   if (!s) { vtls_queue_err(err, en, "cannot start a session"); return NULL; }
   if (SSL_set_fd(s, fd) != 1) { SSL_free(s); vtls_queue_err(err, en, "cannot start a session"); return NULL; }
   VTls *t = (VTls *)calloc(1, sizeof *t);
   if (!t) { SSL_free(s); snprintf(err, en, "tls: out of memory"); return NULL; }
-  t->ssl = s; t->server = server;
+  t->ssl = s; t->server = server; t->fd = fd;
+  pthread_once(&vtls_out_once, vtls_out_init);
+  t->out = vtls_out_method ? BIO_new(vtls_out_method) : NULL;
+  if (t->out) { BIO_set_data(t->out, t); SSL_set0_wbio(s, t->out); }
   pthread_mutex_init(&t->mu, NULL);
   if (server) SSL_set_accept_state(s); else SSL_set_connect_state(s);
   return t;
@@ -611,6 +676,44 @@ static int vtls_is_cut(int e) {
   return e == SSL_ERROR_SYSCALL && errno == 0 && ERR_peek_last_error() == 0;
 }
 
+/* SSL_write, of several records when there are that many bytes. */
+static int vtls_write(VTls *t, const char *p, int n) {
+  static __thread char *room;
+  if (n <= VTLS_RECORD || !SSL_is_init_finished(t->ssl) || SSL_get_wbio(t->ssl) != t->out) return SSL_write(t->ssl, p, n);
+  if (!room && !(room = (char *)malloc(VTLS_GATHER))) return SSL_write(t->ssl, p, n);
+  int done = 0, r = 1;
+  t->gather = room; t->gathered = 0;
+  while (done < n && VTLS_GATHER - t->gathered >= VTLS_RECORD + 1024) {
+    r = SSL_write(t->ssl, p + done, n - done < VTLS_RECORD ? n - done : VTLS_RECORD);
+    if (r <= 0) break;
+    done += r;
+  }
+  t->gather = NULL;
+  size_t sent = 0;
+  int e = 0;
+  while (sent < t->gathered) {
+    ssize_t k = write(t->fd, room + sent, t->gathered - sent);
+    if (k < 0 && errno == EINTR) continue;
+    if (k < 0) { e = errno; break; }
+    sent += (size_t)k;
+  }
+  if (sent < t->gathered && (e == EAGAIN || e == EWOULDBLOCK)) {
+    size_t left = t->gathered - sent;
+    t->held = (char *)malloc(left);
+    if (t->held) {
+      memcpy(t->held, room + sent, left);
+      t->held_at = 0;
+      __atomic_store_n(&t->held_n, left, __ATOMIC_RELAXED);
+      e = 0;
+    } else e = ENOMEM;
+  }
+  if (e != 0) { errno = e; return VTLS_SENT_NONE; }
+  return done > 0 ? done : r;
+}
+/* Whether bytes of a write that vtls_step has taken are still to go: a
+   write of none goes on with them. */
+static int vtls_holds(VTls *t) { return __atomic_load_n(&t->held_n, __ATOMIC_RELAXED) > 0; }
+
 /* One non-blocking step. VTLS_READ returns the bytes read, 0 at the end of
    the stream; VTLS_WRITE the bytes written (at least 1); VTLS_HANDSHAKE 0
    once the handshake is done. Otherwise VTLS_WANT_READ / VTLS_WANT_WRITE
@@ -620,9 +723,18 @@ static int vtls_step(VTls *t, int op, void *buf, int n, char *err, size_t en) {
   pthread_mutex_lock(&t->mu);
   ERR_clear_error();
   errno = 0;
-  int r = op == VTLS_READ ? SSL_read(t->ssl, buf, n) : op == VTLS_WRITE ? SSL_write(t->ssl, buf, n) : SSL_do_handshake(t->ssl);
-  int res;
+  int res, r;
+  if (op == VTLS_WRITE && (t->held_n > 0 || n == 0)) {
+    r = vtls_unhold(t);
+    if (r <= 0 || n == 0) {
+      if (r < 0) snprintf(err, en, "tls: %s", strerror(errno));
+      pthread_mutex_unlock(&t->mu);
+      return r < 0 ? VTLS_ERROR : r == 0 ? VTLS_WANT_WRITE : 0;
+    }
+  }
+  r = op == VTLS_READ ? SSL_read(t->ssl, buf, n) : op == VTLS_WRITE ? vtls_write(t, (const char *)buf, n) : SSL_do_handshake(t->ssl);
   if (r > 0) res = op == VTLS_HANDSHAKE ? 0 : r;
+  else if (r == VTLS_SENT_NONE) { snprintf(err, en, "tls: %s", strerror(errno)); res = VTLS_ERROR; }
   else {
     int e = SSL_get_error(t->ssl, r);
     if (e == SSL_ERROR_WANT_READ) res = VTLS_WANT_READ;
@@ -655,6 +767,7 @@ static void vtls_free(VTls *t) {
   if (!t) return;
   SSL_free(t->ssl);
   pthread_mutex_destroy(&t->mu);
+  free(t->held);
   free(t);
 }
 

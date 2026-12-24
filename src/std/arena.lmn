@@ -11,6 +11,7 @@
 foreign "limen" {
     fn limen_arena_open()
     fn limen_arena_close()
+    fn limen_forever(on: Bool)
 }
 
 // What `f` returns, with the small values it makes allocated together.
@@ -23,4 +24,31 @@ pub fn run[T](f: fn() -> T) -> T {
     limen_arena_open()
     defer limen_arena_close()
     f()
+}
+
+// `x`, kept in memory until the program ends, for data that is made once and
+// that many tasks read: tables, settings, a list every request looks things
+// up in.
+//
+//     let items: List[Item] = arena.forever(json.decode(text)?)
+//
+// It is the value it was. Tasks that share a value otherwise count who holds
+// each part of it, and where many processors do that at once they wait for
+// one another; what lives forever needs no counting. A part that other tasks
+// held before the call is counted as before. A change of it makes a copy, as
+// always, and that copy is an ordinary value.
+pub fn forever[T](x: T) -> T {
+    let c = channel(1)
+    hand(c, x)
+    match c.recv() {
+        Some(v) => v,
+        None => x,
+    }
+}
+
+// Sending is what shares a value.
+fn hand[T](c: Chan[T], x: T) {
+    limen_forever(true)
+    defer limen_forever(false)
+    c.send(x)
 }
