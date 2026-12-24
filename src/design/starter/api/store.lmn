@@ -35,8 +35,7 @@ pub fn migrate(db: postgres.Db) -> Result[(), IoError] {
 }
 
 pub fn add(db: postgres.Db, new: NewTodo) -> Result[Option[Todo], IoError] {
-    let title: Str = new.title
-    db.one(postgres"INSERT INTO todos (title) VALUES ({title}) RETURNING *")
+    db.one(postgres"INSERT INTO todos (title) VALUES ({new.title}) RETURNING *")
 }
 
 // The `limit` todos after the one with the id `after`.
@@ -49,9 +48,8 @@ pub fn find(db: postgres.Db, id: Int) -> Result[Option[Todo], IoError] {
 }
 
 pub fn change(db: postgres.Db, id: Int, c: Change) -> Result[Option[Todo], IoError] {
-    let title: Option[Str] = c.title.map(|t| t + "")
     db.one(postgres"""
-        UPDATE todos SET title = coalesce({title}, title), done = coalesce({c.done}, done)
+        UPDATE todos SET title = coalesce({c.title}, title), done = coalesce({c.done}, done)
         WHERE id = {id}
         RETURNING *
         """)

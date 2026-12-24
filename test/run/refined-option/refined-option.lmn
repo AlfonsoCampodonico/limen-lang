@@ -1,0 +1,42 @@
+// An `Option` of a refined type goes where one of its base is expected.
+type Port = Int where 1..=65535
+type Name = Str where len 1..=9
+type Small = UInt8 where ..=9
+
+struct Spec {
+    port: Option[Port],
+    name: Option[Name],
+    small: Option[Option[Small]],
+}
+
+struct Plain {
+    port: Option[Int],
+    name: Option[Str],
+    small: Option[Option[UInt8]],
+}
+
+fn plain(s: Spec) -> Plain {
+    Plain { port: s.port, name: s.name, small: s.small }
+}
+
+fn shown(p: Option[Int], n: Option[Str] = None) -> Str {
+    "{p} {n}"
+}
+
+fn first(ps: List[Port]) -> Option[Int] {
+    ps.first()
+}
+
+fn made(p: Port, on: Bool) -> Option[Int] {
+    if on { Some(p) } else { None }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let s = Spec { port: Some(80), name: Some("web"), small: Some(Some(7)) }
+    out.print("{plain(s)}")
+    out.print("{plain(Spec { port: None, name: None, small: Some(None) })}")
+    out.print(shown(s.port, n: s.name))
+    let p: Option[Int] = s.port
+    out.print("{p == Some(80)} {first([22, 80])} {first([])} {made(443, true)} {made(443, false)}")
+}

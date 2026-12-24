@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "refined-tagged.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "a = $1 AND b = $2 AND c = $3 [Text(\"web\"), Int(3), Null]\na = ? AND b = ? AND c = ? [Text(\"web\"), Int(3), Null]\n[Copies(5), Copies(3), Whole(1), Whole(6)]\n6\n",
+  "stderr": "",
+  "exit": 0
+}
