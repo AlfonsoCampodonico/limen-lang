@@ -815,6 +815,127 @@ static int vcrypto(int op, const unsigned char *a, size_t an, const unsigned cha
   return -1;
 }
 
+/* ---------- QUIC packets (RFC 9001, section 5) ----------
+
+   A connection protects each packet with the same keys, and setting a cipher
+   up costs more than using it on a packet. So each thread keeps the ciphers
+   of the keys it used last, set up. `keys` is a suite (1 AES-128-GCM, 2
+   AES-256-GCM, 3 ChaCha20-Poly1305), the 12-byte IV, the header key and the
+   key. */
+#define VQK_MAX 77
+typedef struct { int n, open; unsigned char keys[VQK_MAX]; EVP_CIPHER_CTX *aead, *head; } VQKeys;
+enum { VQK_SLOTS = 64 };
+static __thread VQKeys *vqk_tls;
+static pthread_key_t vqk_key;
+static pthread_once_t vqk_once = PTHREAD_ONCE_INIT;
+static void vqk_clear(VQKeys *k) {
+  EVP_CIPHER_CTX_free(k->aead);
+  EVP_CIPHER_CTX_free(k->head);
+  OPENSSL_cleanse(k, sizeof *k);
+}
+static void vqk_end(void *p) {
+  VQKeys *t = (VQKeys *)p;
+  for (int i = 0; i < VQK_SLOTS; i++) if (t[i].n) vqk_clear(&t[i]);
+  free(t);
+}
+static void vqk_init(void) { pthread_key_create(&vqk_key, vqk_end); }
+/* The ciphers of `keys`, to seal or to open with, or NULL. */
+static VQKeys *vqk_find(const unsigned char *keys, size_t n, int open) {
+  int suite = n ? keys[0] : 0;
+  size_t kn = suite == 1 ? 16 : 32;
+  if (suite < 1 || suite > 3 || n != 13 + 2 * kn) return NULL;
+  VQKeys *t = vqk_tls;
+  if (!t) {
+    pthread_once(&vqk_once, vqk_init);
+    t = (VQKeys *)calloc(VQK_SLOTS, sizeof *t);
+    if (!t) return NULL;
+    pthread_setspecific(vqk_key, t);
+    vqk_tls = t;
+  }
+  /* the IV is as good as random */
+  VQKeys *k = &t[(keys[1] ^ open) & (VQK_SLOTS - 1)];
+  if (k->n == (int)n && k->open == open && memcmp(k->keys, keys, n) == 0) return k;
+  if (k->n) vqk_clear(k);
+  const EVP_CIPHER *c = suite == 1 ? EVP_aes_128_gcm() : suite == 2 ? EVP_aes_256_gcm() : EVP_chacha20_poly1305();
+  const EVP_CIPHER *h = suite == 1 ? EVP_aes_128_ecb() : suite == 2 ? EVP_aes_256_ecb() : EVP_chacha20();
+  k->n = (int)n; k->open = open;
+  memcpy(k->keys, keys, n);
+  k->aead = EVP_CIPHER_CTX_new();
+  k->head = EVP_CIPHER_CTX_new();
+  if (k->aead && k->head && EVP_CipherInit_ex(k->aead, c, NULL, keys + 13 + kn, NULL, !open) == 1 &&
+      EVP_CIPHER_CTX_ctrl(k->aead, EVP_CTRL_AEAD_SET_IVLEN, 12, NULL) == 1 &&
+      EVP_EncryptInit_ex(k->head, h, NULL, keys + 13, NULL) == 1 && EVP_CIPHER_CTX_set_padding(k->head, 0) == 1)
+    return k;
+  vqk_clear(k);
+  ERR_clear_error();
+  return NULL;
+}
+static int vqk_mask(VQKeys *k, const unsigned char *sample, unsigned char mask[32]) {
+  static const unsigned char zero[5];
+  int len = 0;
+  if (k->keys[0] == 3)   /* the sample is the block counter, then the nonce, as OpenSSL takes them */
+    return EVP_EncryptInit_ex(k->head, NULL, NULL, NULL, sample) == 1 && EVP_EncryptUpdate(k->head, mask, &len, zero, 5) == 1 && len == 5;
+  return EVP_EncryptUpdate(k->head, mask, &len, sample, 16) == 1 && len == 16;
+}
+static void vqk_nonce(VQKeys *k, uint64_t pn, unsigned char iv[12]) {
+  memcpy(iv, k->keys + 1, 12);
+  for (int i = 0; i < 8; i++) iv[11 - i] ^= (unsigned char)(pn >> (8 * i));
+}
+/* Protect in place the packet p, n bytes: a header whose last pl bytes are
+   the packet number pn, from `at` on, the payload, and 16 bytes for the tag. */
+static int vquic_seal(const unsigned char *keys, size_t kn, uint64_t pn, unsigned char *p, size_t n, size_t at, int pl) {
+  size_t head = at + (size_t)pl;
+  if (pl < 1 || pl > 4 || n > INT_MAX || head + 16 > n || at + 20 > n) return -1;
+  VQKeys *k = vqk_find(keys, kn, 0);
+  if (!k) return -1;
+  unsigned char iv[12], mask[32];
+  int len = 0;
+  size_t text = n - head - 16;
+  vqk_nonce(k, pn, iv);
+  if (EVP_CipherInit_ex(k->aead, NULL, NULL, NULL, iv, 1) != 1 || EVP_CipherUpdate(k->aead, NULL, &len, p, (int)head) != 1 ||
+      EVP_CipherUpdate(k->aead, p + head, &len, p + head, (int)text) != 1 || EVP_CipherFinal_ex(k->aead, p + head + text, &len) != 1 ||
+      EVP_CIPHER_CTX_ctrl(k->aead, EVP_CTRL_AEAD_GET_TAG, 16, p + head + text) != 1 || !vqk_mask(k, p + at + 4, mask)) {
+    ERR_clear_error();
+    return -1;
+  }
+  p[0] ^= mask[0] & (p[0] & 128 ? 15 : 31);
+  for (int i = 0; i < pl; i++) p[at + (size_t)i] ^= mask[1 + i];
+  return 0;
+}
+/* The reverse: the packet p, n bytes, whose number is at `at`; `largest` is
+   the largest number received, `phase` the key phase these keys are for (-1:
+   a long header, which has none). The header, its first `at` + 4 bytes at
+   most, is written to head without its mask, the payload to out, which has
+   room for n bytes. 0, 1 when it does not open, or 2, before trying, when it
+   is of the other key phase. */
+static int vquic_open(const unsigned char *keys, size_t kn, const unsigned char *p, size_t n, size_t at, int64_t largest, int phase,
+                      unsigned char *first, uint64_t *number, unsigned char *out, size_t *outn) {
+  if (n > INT_MAX || at + 20 > n || at > 600) return 1;
+  VQKeys *k = vqk_find(keys, kn, 1);
+  unsigned char mask[32], head[604], iv[12];
+  if (!k || !vqk_mask(k, p + at + 4, mask)) { ERR_clear_error(); return 1; }
+  memcpy(head, p, at + 4);
+  head[0] ^= mask[0] & (p[0] & 128 ? 15 : 31);
+  *first = head[0];
+  if (phase >= 0 && (head[0] >> 2 & 1) != phase) return 2;
+  int pl = (head[0] & 3) + 1, len = 0;
+  uint64_t cut = 0;
+  for (int i = 0; i < pl; i++) { head[at + (size_t)i] ^= mask[1 + i]; cut = cut << 8 | head[at + (size_t)i]; }
+  /* the nearest number to the one after the largest (RFC 9000, A.3) */
+  int64_t want = largest + 1, win = (int64_t)1 << (8 * pl), pn = (int64_t)(((uint64_t)want & ~(uint64_t)(win - 1)) | cut);
+  if (pn <= want - win / 2 && pn < ((int64_t)1 << 62) - win) pn += win;
+  else if (pn > want + win / 2 && pn >= win) pn -= win;
+  size_t hn = at + (size_t)pl, text = n - hn - 16;
+  vqk_nonce(k, (uint64_t)pn, iv);
+  if (EVP_CipherInit_ex(k->aead, NULL, NULL, NULL, iv, 0) != 1 || EVP_CipherUpdate(k->aead, NULL, &len, head, (int)hn) != 1 ||
+      EVP_CipherUpdate(k->aead, out, &len, p + hn, (int)text) != 1 ||
+      EVP_CIPHER_CTX_ctrl(k->aead, EVP_CTRL_AEAD_SET_TAG, 16, (void *)(p + hn + text)) != 1 || EVP_CipherFinal_ex(k->aead, out + text, &len) != 1) {
+    ERR_clear_error();
+    return 1;
+  }
+  *number = (uint64_t)pn; *outn = text;
+  return 0;
+}
 
 /* ---------- the TLS handshake of a QUIC connection ----------
 

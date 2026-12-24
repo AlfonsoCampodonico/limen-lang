@@ -393,7 +393,18 @@ fn connection_header(name: Str) -> Bool {
 
 // A field name in lower case, of the bytes a token has.
 fn field_name(name: Str) -> Bool {
-    !name.is_empty() && name.bytes().all(|c| c >= 97 && c <= 122 || c >= 48 && c <= 57 || [33, 35, 36, 37, 38, 39, 42, 43, 45, 46, 94, 95, 96, 124, 126].contains(c))
+    // a bit for each character a name may have: digits, small letters and
+    // !#$%&'*+-.^_`|~
+    let low = 0x3ff6cfa00000000
+    let high = 0x57ffffffc0000000
+    let b = name.to_bytes()
+    for i in 0..<b.len() {
+        let c = b[i]
+        if c >= 128 || (if c < 64 { low >> c } else { high >> (c - 64) }) & 1 == 0 {
+            return false
+        }
+    }
+    !b.is_empty()
 }
 
 fn field_value(v: Str) -> Bool {

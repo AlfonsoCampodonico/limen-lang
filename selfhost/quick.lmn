@@ -2912,7 +2912,9 @@ fn prim(mut self: Quick, name: Str, pt: types.Ty, xs: List[ir.Atom], sp: ast.Spa
         ("map_at", TMap(k, v)) if mc.key_kind(k).is_some() => {
             let p = self.map_slot("w_map_slot", xs, k, v, Some(sp))
             let r = self.load(at_reg(p, 0), v)
-            self.count(v, r, true)
+            if !self.lending {
+                self.count(v, r, true)
+            }
             Some(r)
         },
         ("map_new", TMap(k, v)) if mc.key_kind(k).is_some() => {
