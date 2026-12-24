@@ -52,7 +52,7 @@ fn conversation(rand: Rand) -> (Bytes, List[Sent]) {
         } else {
             let kind = rand.int(1, 3)
             let size = if rand.int(0, 10) == 0 { rand.int(126, 70000) } else { rand.int(0, 200) }
-            let body = if kind == 1 { (0..<size).map(|_| "aé€😀".chars()[rand.int(0, 4)]).join("").slice(0, size).to_bytes() } else { rand.bytes(size) }
+            let body = if kind == 1 { (0..<size).map(|_| "aé€😀".chars()[rand.int(0, 4)]).join("").to_bytes() } else { rand.bytes(size) }
             // in fragments, a ping may come between them
             let pieces = rand.int(1, 4)
             let mut at = 0
