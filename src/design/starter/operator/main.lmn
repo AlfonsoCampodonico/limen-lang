@@ -61,7 +61,7 @@ fn status(a: app.App, d: k8s.Deployment) -> app.AppStatus {
 // Bring one App in step. It is called for an App that changed, and for one
 // whose Deployment or Service did. An error is logged and tried again,
 // waiting longer each time.
-fn sync(client: kube.Client, namespace: Str, name: Str) -> Result[kube.Outcome, dyn Error] {
+fn sync(client: kube.Client, clock: Clock, namespace: Str, name: Str) -> Result[kube.Outcome, dyn Error] {
     let mut k = client
     // deleted: Kubernetes deletes what it owned
     let Some(a) = k.read(app.apps(namespace), name)? else { return Ok(kube.Synced) }
@@ -71,9 +71,11 @@ fn sync(client: kube.Client, namespace: Str, name: Str) -> Result[kube.Outcome, 
     // one of that name that isn't this App's
     let d = k.put(k8s.deployments(), manager(), wanted.deployment, owner: me)?
     k.put(k8s.services(), manager(), wanted.service, owner: me)?
-    let s = Some(status(a, d))
-    if a.status != s {
-        k.put_status(app.apps(), manager(), { a with status: s })?
+    let s = status(a, d)
+    if a.status != Some(s) {
+        k.put_status(app.apps(), manager(), { a with status: Some(s) })?
+        // an Event, for `kubectl describe`; the work goes on without it
+        let _ = k.event(app.apps(), a, manager(), clock, "Status", "{s.ready ?? ""} ready: {s.message ?? ""}")
     }
     // look again now and then, should a change go unseen
     Ok(kube.RequeueAfter(5min))
@@ -95,7 +97,7 @@ fn main(root: Root) -> Result[(), dyn Error] {
         kube.owned(k8s.services(), "App"),
     ]
     l.info("watching Apps")
-    k.operate(watches, root.clock, root.rand, root.signals.stop_requested(), |line| l.info(line), sync, lease: lease)?
+    k.operate(watches, root.clock, root.rand, root.signals.stop_requested(), |line| l.info(line), |k, namespace, name| sync(k, root.clock, namespace, name), lease: lease)?
     l.info("stopped")
     Ok(())
 }
@@ -123,4 +125,22 @@ test "waiting, then running" for (ready, shown, message) in [
     let d = k8s.deployment(status: Some(k8s.deployment_status(ready_replicas: ready)))
     let s = status(example(), d)
     assert_eq((s.ready, s.message), (Some(shown), Some(message)))
+}
+
+// `kube.fake` is an API server in memory. `k` may do what deploy.yaml lets the
+// operator do, so a rule that is missing there fails the test; `user` may do
+// everything.
+test "an App runs, and says so" (net: virtual Net, listen: virtual Listen, clock: virtual Clock) {
+    kube.fake(net, listen, |k, user| {
+        let mut user = user
+        user.add(app.apps(), "test", example())?
+        sync(k, clock, "shop", "web")?
+        let d = user.read(k8s.deployments("shop"), "web")? ?? panic("no Deployment")
+        // it starts no pods, so say that they are ready
+        user.put_status(k8s.deployments(), "test", { d with status: Some(k8s.deployment_status(ready_replicas: Some(2))) })?
+        sync(k, clock, "shop", "web")?
+        let a = user.read(app.apps("shop"), "web")? ?? panic("no App")
+        assert_eq(a.status?.message, Some("running"))
+        Ok(())
+    }, role: embed("deploy.yaml"))
 }

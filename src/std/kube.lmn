@@ -35,6 +35,7 @@
 use base64
 use collections
 use format
+use hash
 use http
 use json
 use secret
@@ -1545,6 +1546,79 @@ fn release_in[A: Api, T](mut api: A, c: Collection[T], manager: Str, x: T, final
     Ok(())
 }
 
+// The time as an Event has it: RFC 3339, in UTC, whole seconds.
+fn event_time(now: Int[ms]) -> Str {
+    time.format(now, "%Y-%m-%dT%H:%M:%SZ")
+}
+
+// The start of `s`, `n` bytes at most, ending where a character does.
+fn cut(s: Str, n: Int) -> Str {
+    if s.len() <= n {
+        return s
+    }
+    let bs = s.to_bytes()
+    let mut end = n
+    while end > 0 && bs[end] >= 128 && bs[end] < 192 {
+        end = end - 1
+    }
+    s.slice(0, end)
+}
+
+// The name of the Event that says this: the same one each time, so that it
+// counts. An object's name may be as long as an Event's.
+fn event_name(name: Str, about: List[Str]) -> Str {
+    let mut start = cut(name, 230)
+    while start.ends_with(".") || start.ends_with("-") {
+        start = start.slice(0, start.len() - 1)
+    }
+    "{start}.{hash.sha256_hex(about.join("\n").to_bytes()).slice(0, 16)}"
+}
+
+fn tell_event[A: Api, T](mut api: A, c: Collection[T], x: T, manager: Str, clock: Clock, reason: Str, message: Str, warning: Bool) -> Result[(), Error] {
+    let v = (c.encode)(x)
+    let uid = list_meta(v, "uid")
+    if uid == "" {
+        return Err(Mismatch("kube: the {c.kind} {list_meta(v, "name")} has no uid: read it before an Event about it"))
+    }
+    let now = json.Str(event_time(clock.now_ms()))
+    let kind = if warning { "Warning" } else { "Normal" }
+    let own = list_meta(v, "namespace")
+    let namespace = if own == "" { "default" } else { own }
+    let name = event_name(list_meta(v, "name"), [uid, manager, kind, reason, message])
+    let place = "/api/v1/namespaces/{url.encode(namespace)}/events"
+    let about = [
+        json.field("apiVersion", json.Str(c.api)),
+        json.field("kind", json.Str(c.kind)),
+        json.field("name", json.Str(list_meta(v, "name"))),
+        json.field("uid", json.Str(uid)),
+        json.field("resourceVersion", json.Str(list_meta(v, "resourceVersion"))),
+    ]
+    let body = json.Obj([
+        json.field("apiVersion", json.Str("v1")),
+        json.field("kind", json.Str("Event")),
+        json.field("metadata", json.Obj([json.field("name", json.Str(name)), json.field("namespace", json.Str(namespace))])),
+        json.field("involvedObject", json.Obj(if own == "" { about } else { about + [json.field("namespace", json.Str(own))] })),
+        json.field("type", json.Str(kind)),
+        json.field("reason", json.Str(reason)),
+        json.field("message", json.Str(cut(message, 1024))),
+        json.field("source", json.Obj([json.field("component", json.Str(manager))])),
+        json.field("count", json.Int(1)),
+        json.field("firstTimestamp", now),
+        json.field("lastTimestamp", now),
+    ])
+    match said(api.create(place, manager, body)) {
+        Err(Refused(409, _, _)) => (),
+        Err(e) => { return Err(e) },
+        Ok(_) => { return Ok(()) },
+    }
+    // it was said before: once more
+    let Some(there) = found(api.get("{place}/{name}"))? else { return Ok(()) }
+    let count = there.get("count").flat_map(|n| n.as_int()) ?? 1
+    let more = json.Obj([json.field("count", json.Int(count + 1)), json.field("lastTimestamp", now)])
+    let _ = found(api.patch("{place}/{name}", manager, more))?
+    Ok(())
+}
+
 // The keys `send_keys` sends for a change.
 fn keys_of(change: Change, owned_by: Str) -> List[Str] {
     let objects = match change {
@@ -1604,6 +1678,15 @@ pub fn release[T](mut self: Client, c: Collection[T], manager: Str, x: T, finali
     release_in(mut self, c, manager, x, finalizer)
 }
 
+// Say something about `x`, one of `c` as read, that `kubectl describe` shows
+// under it: an Event, with a `reason` in one word (`"Created"`) and a
+// message. Said again, it raises the count of the one that is there; the
+// cluster forgets an Event after an hour. It takes `create`, `get` and `patch`
+// of events. An error need not stop the work: `let _ = k.event(...)`.
+pub fn event[T](mut self: Client, c: Collection[T], x: T, manager: Str, clock: Clock, reason: Str, message: Str, warning: Bool = false) -> Result[(), Error] {
+    tell_event(mut self, c, x, manager, clock, reason, message, warning)
+}
+
 // Send the key, `"namespace/name"` or for a kind that is in no namespace
 // `"name"`, of each object of `c` on `keys`, now and whenever it changes, for
 // good (`keep_following`); with `owned_by`, a kind, the keys of the objects
@@ -1649,6 +1732,10 @@ pub fn hold[T](mut self: ExecClient, c: Collection[T], manager: Str, x: T, final
 
 pub fn release[T](mut self: ExecClient, c: Collection[T], manager: Str, x: T, finalizer: Str) -> Result[(), Error] {
     release_in(mut self, c, manager, x, finalizer)
+}
+
+pub fn event[T](mut self: ExecClient, c: Collection[T], x: T, manager: Str, clock: Clock, reason: Str, message: Str, warning: Bool = false) -> Result[(), Error] {
+    tell_event(mut self, c, x, manager, clock, reason, message, warning)
 }
 
 pub fn send_keys[T](mut self: ExecClient, c: Collection[T], keys: Chan[Str], clock: Clock, rand: Rand, report: fn(Str), owned_by: Str = "") {
@@ -2431,5 +2518,666 @@ fn sync_key(client: Client, key: Str, report: fn(Str), sync: fn(Client, Str, Str
             report("{key}: failed, will retry: {e.message()}")
             Retry
         },
+    }
+}
+
+// ---------- a cluster for tests ----------
+
+// For tests: an API server in memory, on the test's own network, that is
+// there while `body` runs. An `Err` of `body` is a panic, so that the test
+// fails with its message.
+//
+//   test "an App gets its Deployment" (net: virtual Net, listen: virtual Listen) {
+//       kube.fake(net, listen, |k, user| {
+//           let mut k = k
+//           let mut user = user
+//           user.add(app.apps(), "test", example())?
+//           sync(k, "shop", "web")?
+//           assert((k.read(k8s.deployments("shop"), "web")?).is_some())
+//           Ok(())
+//       }, role: embed("deploy.yaml"))
+//   }
+//
+// `body` gets two clients of it: the first is the operator's, the second is
+// for what others do, such as making the App. With a `role`, a manifest with
+// ClusterRoles and Roles in it, the first may do only what those allow, as if
+// each was bound to it, and gets a 403 for anything else. The second may
+// do everything.
+//
+// It keeps objects of any kind and answers what this module asks: reads,
+// lists and watches with their selectors, creating, applying, replacing,
+// patching, the status, and deleting with finalizers and owners. It does not
+// check objects against a schema, asks for no Namespace to exist, and runs no
+// controllers: a Deployment gets no pods, so a test writes the status it
+// wants to see. An applied list replaces the one there, but for the owners
+// and finalizers of an object, where a cluster merges some others too. Its
+// address is `kubernetes:80`, for a test's `Faults`.
+pub fn fake(net: Net, listen: Listen, body: fn(Client, Client) -> Result[(), dyn Error], role: Str = "") {
+    let l = match listen.on("kubernetes:80") {
+        Ok(l) => l,
+        Err(e) => panic("kube.fake: {e.message()}: it needs a test's `listen: virtual Listen`"),
+    }
+    let rules = if role == "" { None } else { Some(rules_in(role)) }
+    let user = proxy(net, "http://kubernetes")
+    let operator = { user with token: secret.hide("operator") }
+    // whoever holds the cluster gives it back; with it goes a channel that is
+    // closed at the next change
+    let state: Chan[(Cluster, Chan[()])] = channel(1)
+    state.send((Cluster { objects: [], version: 1, made: 0, log: [] }, channel(0)))
+    let done: Chan[()] = channel(0)
+    let result: Shared[Option[Result[(), dyn Error]]] = shared(None)
+    let _ = group g interleaved until done.recv() {
+        g.go(|| {
+            let _ = http.accept_forever(l, |c| http.serve_stream(c, |r, c| answer_fake(state, rules, r, c)))
+        })
+        g.go(|| {
+            result.set(Some(body(operator, user)))
+            done.close()
+        })
+    }
+    if let Some(Err(e)) = result.get() {
+        panic("kube.fake: {e.message()}")
+    }
+}
+
+// An object, and the fields each writer set, as paths into it.
+struct Kept {
+    place: Place,
+    value: json.Value,
+    fields: Map[Str, List[List[Str]]],
+}
+
+// What a path names: a collection, an object when it has a `name`, or a part
+// of one such as its status (`sub`).
+struct Place {
+    api_group: Str,
+    version: Str,
+    namespace: Str,
+    plural: Str,
+    name: Str,
+    sub: Str,
+}
+
+// An object before and after a change.
+struct Changed {
+    version: Int,
+    place: Place,
+    old: Option[json.Value],
+    new: Option[json.Value],
+}
+
+struct Cluster {
+    objects: List[Kept],
+    version: Int,
+    made: Int,
+    log: List[Changed],
+}
+
+struct Rule {
+    // the namespace of a Role, "" for a ClusterRole
+    namespace: Str,
+    groups: List[Str],
+    resources: List[Str],
+    names: List[Str],
+    verbs: List[Str],
+}
+
+fn rules_in(role: Str) -> List[Rule] {
+    let docs = match yaml.parse_all(role) {
+        Ok(d) => d,
+        Err(e) => panic("kube.fake: the role: {e}"),
+    }
+    let words = |n: yaml.Node, key: Str| (n.get(key).flat_map(|l| l.as_seq()) ?? []).flat_map(|w| match w.as_str() {
+        Some(s) => [s],
+        None => [],
+    })
+    let mut out: List[Rule] = []
+    let mut any = false
+    for d in docs {
+        let kind = d.get("kind").flat_map(|k| k.as_str()) ?? ""
+        if kind != "Role" && kind != "ClusterRole" {
+            continue
+        }
+        any = true
+        let own = d.get("metadata").flat_map(|m| m.get("namespace")).flat_map(|n| n.as_str())
+        for r in d.get("rules").flat_map(|l| l.as_seq()) ?? [] {
+            out.push(Rule {
+                namespace: if kind == "Role" { own ?? "default" } else { "" },
+                groups: words(r, "apiGroups"),
+                resources: words(r, "resources"),
+                names: words(r, "resourceNames"),
+                verbs: words(r, "verbs"),
+            })
+        }
+    }
+    if !any {
+        panic("kube.fake: the role has no ClusterRole and no Role in it")
+    }
+    out
+}
+
+fn allows(rules: List[Rule], verb: Str, p: Place) -> Bool {
+    let resource = if p.sub == "" { p.plural } else { "{p.plural}/{p.sub}" }
+    rules.any(|r| {
+        let there = r.namespace == "" || r.namespace == p.namespace
+        let kind = r.groups.any(|g| g == "*" || g == p.api_group) && r.resources.any(|x| x == "*" || x == resource || (p.sub != "" && x == "*/{p.sub}"))
+        let named = r.names.is_empty() || (p.name != "" && r.names.contains(p.name))
+        there && kind && named && r.verbs.any(|v| v == "*" || v == verb)
+    })
+}
+
+fn place_in(path: Str) -> Option[Place] {
+    let parts = path.split("/").filter(|s| s != "").map(|s| url.decode(s) ?? s)
+    let (api_group, version, rest) = match parts {
+        ["api", v, ..rest] => ("", v, rest),
+        ["apis", g, v, ..rest] => (g, v, rest),
+        _ => { return None },
+    }
+    // `namespaces/x/pods` is in a namespace; `namespaces/x` is one
+    let (namespace, rest) = match rest {
+        ["namespaces", n, "status"] | ["namespaces", n, "finalize"] => ("", rest),
+        ["namespaces", n, _, ..] => (n, rest.skip(2)),
+        _ => ("", rest),
+    }
+    let at = |i: Int| if i < rest.len() { rest[i] } else { "" }
+    if rest.is_empty() || rest.len() > 3 {
+        return None
+    }
+    Some(Place { api_group, version, namespace, plural: at(0), name: at(1), sub: at(2) })
+}
+
+// The answer with an error status, as a cluster words one.
+fn refuse(code: Int, reason: Str, message: Str) -> (Int, json.Value) {
+    (code, json.Obj([
+        json.field("kind", json.Str("Status")),
+        json.field("apiVersion", json.Str("v1")),
+        json.field("status", json.Str("Failure")),
+        json.field("message", json.Str(message)),
+        json.field("reason", json.Str(reason)),
+        json.field("code", json.Int(code)),
+    ]))
+}
+
+fn forbidden(verb: Str, p: Place) -> (Int, json.Value) {
+    let resource = if p.sub == "" { p.plural } else { "{p.plural}/{p.sub}" }
+    let where_ = if p.namespace == "" { "" } else { " in the namespace {p.namespace}" }
+    let q = json.quote
+    refuse(403, "Forbidden", "the role does not let it {verb} {resource}{where_}: no rule has apiGroups: [{q(p.api_group)}], resources: [{q(resource)}], verbs: [{q(verb)}]")
+}
+
+fn missing(p: Place) -> (Int, json.Value) {
+    let kind = if p.api_group == "" { p.plural } else { "{p.plural}.{p.api_group}" }
+    refuse(404, "NotFound", "{kind} {json.quote(p.name)} not found")
+}
+
+fn answer_fake(state: Chan[(Cluster, Chan[()])], rules: Option[List[Rule]], r: http.Request, c: Conn) -> Result[(), IoError] {
+    let (path, _) = cut_at(r.path, "?") ?? (r.path, "")
+    let query = r.query()
+    let asked = |key: Str| query.get(key) ?? ""
+    let reply = |a: (Int, json.Value)| http.write_response(c, http.json(a.0, json.stringify(a.1)))
+    let Some(p) = place_in(path) else { return reply(refuse(404, "NotFound", "kube.fake: no such path: {path}")) }
+    let watching = r.method == "GET" && p.name == "" && ["1", "true"].contains(asked("watch"))
+    let verb = match r.method {
+        "GET" => if watching { "watch" } else if p.name == "" { "list" } else { "get" },
+        "POST" => "create",
+        "PUT" => "update",
+        "PATCH" => "patch",
+        "DELETE" => "delete",
+        _ => { return reply(refuse(405, "MethodNotAllowed", "kube.fake: {r.method} {path}")) },
+    }
+    let limits = if r.header("Authorization").is_some() { rules } else { None }
+    if let Some(rs) = limits && !allows(rs, verb, p) {
+        return reply(forbidden(verb, p))
+    }
+    let matches = match selector(asked("labelSelector"), asked("fieldSelector")) {
+        Ok(f) => f,
+        Err(e) => { return reply(refuse(400, "BadRequest", e)) },
+    }
+    if watching {
+        return stream(state, p, matches, asked("resourceVersion"), c)
+    }
+    let body = if r.body.trim() == "" { json.Obj([]) } else {
+        match json.parse(r.body) {
+            Ok(v) => v,
+            Err(e) => { return reply(refuse(400, "BadRequest", "the body is not JSON: {e}")) },
+        }
+    }
+    let (before, changed) = state.recv() ?? { return Ok(()) }
+    let mut now = before
+    let may_make = match limits {
+        Some(rs) => allows(rs, "create", p),
+        None => true,
+    }
+    let a = match verb {
+        "list" => now.list(p, matches),
+        "get" => match now.find(p) {
+            Some(i) => (200, now.objects[i].value),
+            None => missing(p),
+        },
+        "create" => now.make(p, asked("fieldManager"), body),
+        "delete" => now.drop(p, body),
+        _ => now.write(p, r.method, r.header("Content-Type") ?? "", asked("fieldManager"), asked("force") == "true", body, may_make),
+    }
+    if now.version == before.version {
+        state.send((now, changed))
+    } else {
+        state.send((now, channel(0)))
+        changed.close()
+    }
+    reply(a)
+}
+
+// ---------- its selectors ----------
+
+fn selector(labels: Str, fields: Str) -> Result[fn(json.Value) -> Bool, Str] {
+    let mut all: List[fn(json.Value) -> Bool] = []
+    for part in requirements(labels) {
+        all.push(label_rule(part)?)
+    }
+    for part in requirements(fields) {
+        let (key, want) = cut_at(part, "=") ?? { return Err("kube.fake: the fieldSelector {part}") }
+        if key != "metadata.name" && key != "metadata.namespace" {
+            return Err("kube.fake: a fieldSelector by {key}; it knows metadata.name and metadata.namespace")
+        }
+        all.push(|v| list_meta(v, key.slice(9, key.len())) == want)
+    }
+    let rules = all
+    Ok(|v| rules.all(|f| f(v)))
+}
+
+// What is before and after the first `sep` in `s`.
+fn cut_at(s: Str, sep: Str) -> Option[(Str, Str)] {
+    let i = s.index_of(sep)?
+    Some((s.slice(0, i), s.slice(i + sep.len(), s.len())))
+}
+
+// The parts of a selector: at its commas, but not those between brackets.
+fn requirements(s: Str) -> List[Str] {
+    let mut out: List[Str] = []
+    let mut part = ""
+    for piece in s.split(",") {
+        part = if part == "" { piece } else { "{part},{piece}" }
+        if !part.contains("(") || part.contains(")") {
+            if part.trim() != "" {
+                out.push(part.trim())
+            }
+            part = ""
+        }
+    }
+    out
+}
+
+fn label_rule(part: Str) -> Result[fn(json.Value) -> Bool, Str] {
+    let label = |v: json.Value, key: Str| v.get("metadata").flat_map(|m| m.get("labels")).flat_map(|l| l.get(key)).flat_map(|x| x.as_str())
+    if let Some((key, list)) = cut_at(part, "(") {
+        let wanted = list.replace(")", "").split(",").map(|w| w.trim())
+        return match key.trim().split(" ").filter(|w| w != "") {
+            [k, "in"] => Ok(|v| match label(v, k) {
+                Some(x) => wanted.contains(x),
+                None => false,
+            }),
+            [k, "notin"] => Ok(|v| match label(v, k) {
+                Some(x) => !wanted.contains(x),
+                None => true,
+            }),
+            _ => Err("kube.fake: the labelSelector {part}"),
+        }
+    }
+    if let Some((k, x)) = cut_at(part, "!=") {
+        return Ok(|v| label(v, k.trim()) != Some(x.trim()))
+    }
+    if let Some((k, x)) = cut_at(part.replace("==", "="), "=") {
+        return Ok(|v| label(v, k.trim()) == Some(x.trim()))
+    }
+    if part.starts_with("!") {
+        return Ok(|v| label(v, part.slice(1, part.len()).trim()).is_none())
+    }
+    Ok(|v| label(v, part).is_some())
+}
+
+// ---------- its objects ----------
+
+fn same_kind(a: Place, b: Place) -> Bool {
+    a.api_group == b.api_group && a.plural == b.plural && (b.namespace == "" || a.namespace == b.namespace)
+}
+
+fn find(self: Cluster, p: Place) -> Option[Int] {
+    for (i, k) in self.objects.with_index() {
+        if same_kind(k.place, p) && k.place.namespace == p.namespace && k.place.name == p.name {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn list(self: Cluster, p: Place, matches: fn(json.Value) -> Bool) -> (Int, json.Value) {
+    let items = self.objects.filter(|k| same_kind(k.place, p) && matches(k.value)).map(|k| k.value)
+    (200, json.Obj([
+        json.field("kind", json.Str("List")),
+        json.field("apiVersion", json.Str("v1")),
+        json.field("metadata", json.Obj([json.field("resourceVersion", json.Str("{self.version}"))])),
+        json.field("items", json.Arr(items)),
+    ]))
+}
+
+// Send the changes after `from`, and go on as more come. Without a `from`,
+// what is there now comes first.
+fn stream(state: Chan[(Cluster, Chan[()])], p: Place, matches: fn(json.Value) -> Bool, from: Str, c: Conn) -> Result[(), IoError] {
+    http.write_head(c, 200, [http.Header { name: "Content-Type", value: "application/json" }])?
+    let chosen = |v: json.Value| if matches(v) { Some(v) } else { None }
+    let mut seen = from.parse_int() ?? -1
+    while true {
+        let (now, changed) = state.recv() ?? { return Ok(()) }
+        state.send((now, changed))
+        let mut out = ""
+        let line = |kind: Str, v: json.Value| json.stringify(json.Obj([json.field("type", json.Str(kind)), json.field("object", v)])) + "\n"
+        if seen < 0 {
+            for k in now.objects {
+                if same_kind(k.place, p) && matches(k.value) {
+                    out = out + line("ADDED", k.value)
+                }
+            }
+        } else {
+            for e in now.log {
+                if e.version <= seen || !same_kind(e.place, p) {
+                    continue
+                }
+                let old = e.old.flat_map(chosen)
+                match e.new.flat_map(chosen) {
+                    Some(v) => {
+                        out = out + line(if old.is_some() { "MODIFIED" } else { "ADDED" }, v)
+                    },
+                    None => if let Some(v) = old {
+                        // the last of it, at the version it went
+                        let last = e.new ?? v
+                        out = out + line("DELETED", with_meta(last, "resourceVersion", json.Str("{e.version}")))
+                    },
+                }
+            }
+        }
+        seen = now.version
+        http.write_chunk(c, out)?
+        let _ = changed.recv()
+    }
+    Ok(())
+}
+
+fn with_meta(v: json.Value, key: Str, x: json.Value) -> json.Value {
+    with_member(v, "metadata", with_member(v.get("metadata") ?? json.Obj([]), key, x))
+}
+
+fn without_member(v: json.Value, key: Str) -> json.Value {
+    match v {
+        json.Obj(fields) => json.Obj(fields.filter(|f| f.key != key)),
+        other => other,
+    }
+}
+
+fn note(mut self: Cluster, place: Place, old: Option[json.Value], new: Option[json.Value]) {
+    self.log.push(Changed { version: self.version, place, old, new })
+}
+
+fn make(mut self: Cluster, p: Place, manager: Str, body: json.Value) -> (Int, json.Value) {
+    let mut name = list_meta(body, "name")
+    if name == "" && list_meta(body, "generateName") != "" {
+        self.made = self.made + 1
+        name = "{list_meta(body, "generateName")}{self.made}"
+    }
+    if name == "" {
+        return refuse(422, "Invalid", "metadata.name: Required value: name or generateName is required")
+    }
+    let there = { p with name: name }
+    if self.find(there).is_some() {
+        return refuse(409, "AlreadyExists", "{p.plural} {json.quote(name)} already exists")
+    }
+    self.store_new(there, "{manager} Update", body)
+}
+
+// Keep a new object, as the server completes it.
+fn store_new(mut self: Cluster, p: Place, writer: Str, body: json.Value) -> (Int, json.Value) {
+    let own = list_meta(body, "namespace")
+    if own != "" && own != p.namespace {
+        return refuse(400, "BadRequest", "the namespace of the object ({own}) does not match the namespace of the request ({p.namespace})")
+    }
+    self.version = self.version + 1
+    self.made = self.made + 1
+    let mut meta = with_member(body.get("metadata") ?? json.Obj([]), "name", json.Str(p.name))
+    if p.namespace != "" {
+        meta = with_member(meta, "namespace", json.Str(p.namespace))
+    }
+    let uid = "{self.made}"
+    meta = with_member(meta, "uid", json.Str("00000000-0000-4000-8000-" + "000000000000".slice(0, 12 - uid.len()) + uid))
+    meta = with_member(meta, "resourceVersion", json.Str("{self.version}"))
+    meta = with_member(meta, "generation", json.Int(1))
+    meta = with_member(meta, "creationTimestamp", json.Str("2026-01-01T00:00:00Z"))
+    // the status is written by itself
+    let value = without_member(with_member(body, "metadata", meta), "status")
+    let mut fields: Map[Str, List[List[Str]]] = map()
+    fields[writer] = leaves(without_member(body, "status"), [])
+    self.objects.push(Kept { place: p, value, fields })
+    self.note(p, None, Some(value))
+    (201, value)
+}
+
+// PUT and PATCH, of an object or of its status.
+fn write(mut self: Cluster, p: Place, method: Str, content_type: Str, manager: Str, force: Bool, body: json.Value, may_make: Bool) -> (Int, json.Value) {
+    let applied = content_type.starts_with("application/apply-patch")
+    let status = p.sub == "status"
+    if p.sub != "" && !status {
+        return refuse(404, "NotFound", "kube.fake: it has no {p.plural}/{p.sub}")
+    }
+    if method == "PATCH" && !applied && !content_type.starts_with("application/merge-patch+json") {
+        return refuse(415, "UnsupportedMediaType", "kube.fake: a patch of type {content_type}")
+    }
+    let named = list_meta(body, "name")
+    if named != "" && named != p.name {
+        return refuse(400, "BadRequest", "the name of the object ({named}) does not match the name on the URL ({p.name})")
+    }
+    let i = match self.find({ p with sub: "" }) {
+        Some(i) => i,
+        None if applied && !status => {
+            if list_meta(body, "uid") != "" || list_meta(body, "resourceVersion") != "" {
+                return refuse(409, "Conflict", "{p.plural} {json.quote(p.name)} is not there, and a uid or resourceVersion was given")
+            }
+            return if may_make { self.store_new({ p with sub: "" }, "{manager} Apply", body) } else { forbidden("create", p) }
+        },
+        None => { return missing(p) },
+    }
+    let kept = self.objects[i]
+    let old = kept.value
+    for key in ["uid", "resourceVersion"] {
+        let want = list_meta(body, key)
+        if want != "" && want != list_meta(old, key) {
+            return refuse(409, "Conflict", "the object has been modified; please apply your changes to the latest version and try again ({key} {want}, and it is {list_meta(old, key)})")
+        }
+    }
+    // only the status, or everything but
+    let part = if status { json.Obj([json.field("status", body.get("status") ?? json.Obj([]))]) } else { without_member(body, "status") }
+    let mut fields = kept.fields
+    let writer = if applied { "{manager} Apply" } else { "{manager} Update" }
+    let mut value = old
+    if applied {
+        let mine = leaves(part, [])
+        let before = fields.get(writer) ?? []
+        // another writer's field that would change
+        if !force {
+            for (who, theirs) in fields.entries() {
+                for f in theirs {
+                    if who != writer && mine.contains(f) && at_path(old, f) != at_path(part, f) {
+                        return refuse(409, "Conflict", "Apply failed with 1 conflict: conflict with {json.quote(who)}: .{f.join(".")}")
+                    }
+                }
+            }
+        }
+        // what it set before and leaves out now goes, unless it is shared
+        for f in before {
+            let of_status = f.len() > 0 && f[0] == "status"
+            if of_status == status && !mine.contains(f) && !fields.entries().any(|e| e.0 != writer && e.1.contains(f)) {
+                value = without_path(value, f)
+            }
+        }
+        value = merge(value, part, true)
+        fields[writer] = before.filter(|f| (f.len() > 0 && f[0] == "status") != status) + mine
+    } else if method == "PATCH" {
+        value = merge(value, part, false)
+    } else if status {
+        value = with_member(value, "status", part.get("status") ?? json.Obj([]))
+    } else {
+        value = match old.get("status") {
+            Some(s) => with_member(part, "status", s),
+            None => part,
+        }
+    }
+    // the server's own fields stay as they are
+    let mut meta = value.get("metadata") ?? json.Obj([])
+    for key in ["name", "namespace", "uid", "resourceVersion", "generation", "creationTimestamp", "deletionTimestamp"] {
+        meta = match old.get("metadata").flat_map(|m| m.get(key)) {
+            Some(x) => with_member(meta, key, x),
+            None => without_member(meta, key),
+        }
+    }
+    value = with_member(value, "metadata", if status { old.get("metadata") ?? meta } else { meta })
+    if same(value, old) {
+        self.objects[i] = { kept with fields: fields }
+        return (200, old)
+    }
+    // a field that changed is no longer that of others
+    for (who, theirs) in fields.entries() {
+        if who != writer {
+            fields[who] = theirs.filter(|f| at_path(value, f) == at_path(old, f))
+        }
+    }
+    if !applied {
+        let mine = fields.get(writer) ?? []
+        fields[writer] = mine + leaves(value, []).filter(|f| !mine.contains(f) && at_path(value, f) != at_path(old, f))
+    }
+    self.version = self.version + 1
+    let spec = |v: json.Value| without_member(without_member(v, "status"), "metadata")
+    if !same(spec(value), spec(old)) {
+        let n = old.get("metadata").flat_map(|m| m.get("generation")).flat_map(|g| g.as_int()) ?? 0
+        value = with_meta(value, "generation", json.Int(n + 1))
+    }
+    value = with_meta(value, "resourceVersion", json.Str("{self.version}"))
+    self.objects[i] = Kept { place: kept.place, value, fields }
+    if deleting(value) && finalizers(value).is_empty() {
+        self.gone(i, old)
+    } else {
+        self.note(kept.place, Some(old), Some(value))
+    }
+    (200, value)
+}
+
+fn drop(mut self: Cluster, p: Place, options: json.Value) -> (Int, json.Value) {
+    if p.name == "" || p.sub != "" {
+        return refuse(405, "MethodNotAllowed", "kube.fake: it deletes one object at a time")
+    }
+    let i = self.find(p) ?? { return missing(p) }
+    let value = self.objects[i].value
+    let want = options.get("preconditions").flat_map(|x| x.get("uid")).flat_map(|u| u.as_str()) ?? ""
+    if want != "" && want != list_meta(value, "uid") {
+        return refuse(409, "Conflict", "the UID in the precondition ({want}) does not match the UID in record ({list_meta(value, "uid")})")
+    }
+    self.end(i)
+    (200, match self.find(p) {
+        Some(i) => self.objects[i].value,
+        None => value,
+    })
+}
+
+// Delete the object at `i`, or mark it when a finalizer holds it.
+fn end(mut self: Cluster, i: Int) {
+    let old = self.objects[i].value
+    if finalizers(old).is_empty() {
+        self.version = self.version + 1
+        self.gone(i, old)
+    } else if !deleting(old) {
+        self.version = self.version + 1
+        let marked = with_meta(old, "deletionTimestamp", json.Str("2026-01-01T00:00:00Z"))
+        let value = with_meta(marked, "resourceVersion", json.Str("{self.version}"))
+        self.objects[i].value = value
+        self.note(self.objects[i].place, Some(old), Some(value))
+    }
+}
+
+// Take the object at `i` out, and then those with no other owner.
+fn gone(mut self: Cluster, i: Int, old: json.Value) {
+    let place = self.objects[i].place
+    self.objects = self.objects.take(i) + self.objects.skip(i + 1)
+    self.note(place, Some(old), None)
+    let uid = list_meta(old, "uid")
+    let there = |k: Kept, all: List[Kept]| owners(k.value).any(|o| all.any(|x| list_meta(x.value, "uid") == str_in(o, "uid")))
+    let orphans = self.objects.filter(|k| owners(k.value).any(|o| str_in(o, "uid") == uid) && !there(k, self.objects))
+    for k in orphans {
+        if let Some(j) = self.find(k.place) {
+            self.end(j)
+        }
+    }
+}
+
+// ---------- its fields ----------
+
+// The paths of the values in `v`. A list is one value.
+fn leaves(v: json.Value, at: List[Str]) -> List[List[Str]] {
+    match v {
+        json.Obj(fields) if !fields.is_empty() => fields.flat_map(|f| leaves(f.value, at + [f.key])),
+        _ => if at.is_empty() { [] } else { [at] },
+    }
+}
+
+fn at_path(v: json.Value, path: List[Str]) -> Option[json.Value] {
+    let mut x = v
+    for key in path {
+        x = x.get(key)?
+    }
+    Some(x)
+}
+
+// `v` without the value at `path`, nor the objects that leaves empty.
+fn without_path(v: json.Value, path: List[Str]) -> json.Value {
+    match path {
+        [] => v,
+        [key] => without_member(v, key),
+        [key, ..rest] => match v.get(key) {
+            Some(x) => match without_path(x, rest) {
+                json.Obj([]) => without_member(v, key),
+                less => with_member(v, key, less),
+            },
+            None => v,
+        },
+    }
+}
+
+// `patch` merged into `v`: a null takes a member away, a list replaces one.
+// When it is applied, owners and finalizers are added to those there.
+fn merge(v: json.Value, patch: json.Value, applied: Bool) -> json.Value {
+    let json.Obj(fields) = patch else { return patch }
+    let mut out = match v {
+        json.Obj(_) => v,
+        _ => json.Obj([]),
+    }
+    for f in fields {
+        out = match f.value {
+            json.Null => without_member(out, f.key),
+            json.Arr(new) if applied && (f.key == "ownerReferences" || f.key == "finalizers") => {
+                let id = |x: json.Value| x.as_str() ?? str_in(x, "uid")
+                let there = out.get(f.key).flat_map(|l| l.as_list()) ?? []
+                let kept = there.map(|x| new.find(|n| id(n) == id(x)) ?? x)
+                with_member(out, f.key, json.Arr(kept + new.filter(|n| !there.any(|x| id(x) == id(n)))))
+            },
+            x => with_member(out, f.key, merge(out.get(f.key) ?? json.Null, x, applied)),
+        }
+    }
+    out
+}
+
+// Whether two values are equal, in whatever order their members are.
+fn same(a: json.Value, b: json.Value) -> Bool {
+    match (a, b) {
+        (json.Obj(x), json.Obj(y)) => x.len() == y.len() && x.all(|f| match b.get(f.key) {
+            Some(v) => same(f.value, v),
+            None => false,
+        }),
+        (json.Arr(x), json.Arr(y)) => x.len() == y.len() && x.with_index().all(|p| same(p.1, y[p.0])),
+        _ => a == b,
     }
 }
