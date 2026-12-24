@@ -410,6 +410,16 @@
         "error-set-fmt.out.lmn"
       ],
       "exit": 0
+    },
+    {
+      "name": "twice-tried-fmt",
+      "run": [
+        "limen",
+        "fmt",
+        "twice-tried-fmt.lmn"
+      ],
+      "exit": 0,
+      "stdout": "fn f(x: Result[Option[A], Str]) -> Result[Option[Int], Str] {\n    let a = (x?)?.b\n    let c = ((x?)?).b\n    let d = (x?)?\n    let e = (x?).b\n    let g = x? ?? 1\n    Ok(a)\n}\n"
     }
   ]
 }
