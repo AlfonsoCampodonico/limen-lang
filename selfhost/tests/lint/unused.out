@@ -48,23 +48,23 @@ warning[L0001]: `n` is never used
   = help: name it `_n`, or remove it
 
 warning[L0001]: `hidden` is never used
-  --> unused.lmn:36:9
+  --> unused.lmn:38:9
     |
- 36 |     let hidden = 6
+ 38 |     let hidden = 6
     |         ^^^^^^
   = note: name it with a `_` in front, or remove it
 
 warning[L0001]: `y` is never used
-  --> unused.lmn:42:25
+  --> unused.lmn:44:25
     |
- 42 |         Some(Point { x, y } as q) => x,
+ 44 |         Some(Point { x, y } as q) => x,
     |                         ^
   = help: write `y: _y`, or `..` for the fields left out
 
 warning[L0001]: `q` is never used
-  --> unused.lmn:42:32
+  --> unused.lmn:44:32
     |
- 42 |         Some(Point { x, y } as q) => x,
+ 44 |         Some(Point { x, y } as q) => x,
     |                                ^
   = help: name it `_q`, or remove it
 
