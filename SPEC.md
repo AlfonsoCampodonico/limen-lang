@@ -3182,6 +3182,7 @@ The standard library is checked like a dependency. `src/std/limen.toml` lists th
 | `http3`, `quic` | `net`, `listen` (the server), `clock` (deadlines, and QUIC's own timers) and `rand` (connection ids); trusted with the runtime's own helpers that do QUIC's TLS handshake and packet encryption with OpenSSL, and with the stderr helper of `http` |
 | `grpc` | `net`, `listen` (`serve_forever`) and `clock` (deadlines) |
 | `crypto` | `rand` (keys and nonces); trusted with the runtime's own helper, which calls OpenSSL as TLS does |
+| `password` | `rand` (salts) |
 | `protobuf` | nothing: pure; trusted with the runtime's own helper for a `Float`'s bits |
 | `metrics` | `clock`, for `instrument` alone, which times requests; trusted with the same helper for a `Float`'s bits, to keep one in an `Atomic`, and with the runtime's own numbers (tasks, memory, CPU time, descriptors) for `runtime` |
 | `trace` | `clock` (a span's times), `rand` (its ids) and `net` (`otlp_http`, `otlp_grpc` and a span's `request`), and what a Logger holds (`stdout`, `stderr`, `fs`), for `span.logger`; nothing trusted |
@@ -4074,7 +4075,7 @@ fn checksum(chunks: List[Bytes]) -> Str {
 
 ### crypto
 
-Encryption and signatures beyond TLS, on OpenSSL as TLS is. The algorithms are fixed, so there is nothing to choose wrong: ChaCha20-Poly1305 for sealing (RFC 8439), Ed25519 for signatures (RFC 8032) and X25519 for agreeing a key (RFC 7748). Keys are plain `Bytes`; keep secret ones out of logs, since printing shows them. Fresh keys and nonces come from `Rand`, so a function that makes one takes it.
+Encryption and signatures beyond TLS, on OpenSSL as TLS is. The algorithms are fixed, so there is nothing to choose wrong: ChaCha20-Poly1305 for sealing (RFC 8439), Ed25519 for signatures (RFC 8032), X25519 for agreeing a key (RFC 7748) and scrypt for a key made from a password (RFC 7914). Keys are plain `Bytes`; keep secret ones out of logs, since printing shows them. Fresh keys and nonces come from `Rand`, so a function that makes one takes it.
 
 | Item | Meaning |
 | --- | --- |
@@ -4084,6 +4085,7 @@ Encryption and signatures beyond TLS, on OpenSSL as TLS is. The algorithms are f
 | `encrypt(key, nonce, plaintext, associated = "")`, `decrypt(...)` | ChaCha20-Poly1305 with a nonce you choose, for another program's format; a nonce must never repeat under one key |
 | `signing_key(rand)`, `public_key(signing)`, `sign(signing, message) -> Bytes`, `verify(public, message, signature) -> Bool` | Ed25519: a 32-byte secret, its 32-byte public key, 64-byte signatures |
 | `agreement_key(rand)`, `agreement_public(private)`, `agree(private, peer_public) -> Result[Bytes, Str]` | X25519: both sides get the same 32-byte secret from their own private key and the other's public key; hash it with what the two sides agreed on before using it as a key. An all-zero result (a bad public key) is an Err |
+| `scrypt(password, salt, cost = 15, r = 8, p = 3, size = 32) -> Bytes` | `size` bytes from a password and a salt, slow and using much memory (`128 * r * 2^cost` bytes) on purpose, so that trying many passwords is dear. `cost` is the logarithm of scrypt's N. It runs beside the other tasks, as a blocking call does (section 9), and only as many at once as the program has cores. To check people's passwords use `password` (below) |
 
 A key of the wrong size is a panic where it was passed. The bytes are checked against the RFCs' test vectors.
 
@@ -4096,6 +4098,32 @@ fn main(root: Root) {
     root.stdout.print("{crypto.open(key, sealed).map(|b| b.to_str())}")      // Ok("a secret")
 }
 ```
+
+### password
+
+Keeping people's passwords, so that whoever reads the database does not learn them. On `crypto.scrypt`, so it needs OpenSSL.
+
+| Item | Meaning |
+| --- | --- |
+| `hash_of(rand, password: secret.Secret[Str]) -> Str` | what to keep: text with the settings, a fresh salt and the hash, `$scrypt$ln=15,r=8,p=3$...`, 88 characters |
+| `check(kept: Option[Str], password: secret.Secret[Str]) -> Bool` | whether `password` is the one `kept` was made from. `None`, for a name nobody has, takes as long as a wrong password and is false, so the time an answer takes does not tell which names exist. So is text that `hash_of` did not write |
+| `outdated(kept) -> Bool` | whether `kept` was made with weaker settings than `hash_of` uses now, or by something else: after a `check` that is true, keep a new `hash_of` in its place |
+
+```
+use password
+use secret
+
+fn sign_up(rand: Rand, db: sql.Db, name: Str, given: secret.Secret[Str]) -> Result[Int, IoError] {
+    db.exec(sql"INSERT INTO users (name, password) VALUES ({name}, {password.hash_of(rand, given)})")
+}
+
+fn sign_in(db: sql.Db, name: Str, given: secret.Secret[Str]) -> Result[Bool, IoError] {
+    let row = db.query_one(sql"SELECT password FROM users WHERE name = {name}")?
+    Ok(password.check(row.flat_map(|r| r.text("password")), given))
+}
+```
+
+The settings are one of those OWASP gives as a minimum for scrypt: 32 MB and about a sixth of a second for each check. As many run at once as the program has cores (the container's CPU limit, or `LIMEN_THREADS`), so a program with two cores uses up to 64 MB for them however many people sign in; the others wait their turn without holding up other tasks.
 
 ### csv
 

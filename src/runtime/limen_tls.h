@@ -786,8 +786,11 @@ static void vtls_free(VTls *t) {
    open (as 1 and 2, with a 16 or 32-byte key), 10, the 5-byte mask that
    hides a packet's number (a: the key, b: the 16-byte sample, c: one byte,
    0 for AES and 1 for ChaCha20), and 11, HKDF-Expand (a: the secret, b:
-   the info, c: the length wanted, then 0 for SHA-256 or 1 for SHA-384). 0
-   and *out (malloc'd) on success, -1 and err on failure. */
+   the info, c: the length wanted, then 0 for SHA-256 or 1 for SHA-384). 12
+   is scrypt (RFC 7914; a: the password, b: the salt, c: one byte each for
+   the log2 of N, r, p and the length wanted), slow on purpose, which w_crypto runs
+   on the blocking-call pool. 0 and *out (malloc'd) on success, -1 and err
+   on failure. */
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 static int vcrypto(int op, const unsigned char *a, size_t an, const unsigned char *b, size_t bn,
@@ -926,6 +929,15 @@ static int vcrypto(int op, const unsigned char *a, size_t an, const unsigned cha
     OPENSSL_cleanse(in, sizeof in);
     if (!ok) { free(o); ERR_clear_error(); snprintf(err, en, "crypto: HKDF-Expand failed"); return -1; }
     *out = o; *outn = want;
+    return 0;
+  }
+  if (op == 12) {
+    if (cn != 4 || c[0] < 1 || c[0] > 24 || c[1] < 1 || c[2] < 1 || c[3] < 1) { snprintf(err, en, "crypto: scrypt cannot run with those settings"); return -1; }
+    uint64_t n = (uint64_t)1 << c[0], r = c[1], p = c[2];
+    unsigned char *o = (unsigned char *)malloc(c[3]);
+    int ok = o && EVP_PBE_scrypt((const char *)a, an, b, bn, n, r, p, 128 * r * (n + p + 2) + 4096, o, c[3]) == 1;
+    if (!ok) { free(o); ERR_clear_error(); snprintf(err, en, "crypto: scrypt failed: it needs %llu MB of memory", (unsigned long long)(128 * r * n >> 20)); return -1; }
+    *out = o; *outn = c[3];
     return 0;
   }
   snprintf(err, en, "crypto: unknown operation %d", op);

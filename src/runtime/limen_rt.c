@@ -7982,18 +7982,35 @@ W_RT WIo w_net_connect_tls(WCap *n, WStr *addr, int offer) {
 }
 W_RT WIo Cap_net_connect_tls(WCap *n, WStr *addr) { return w_net_connect_tls(n, addr, 1); }
 /* The crypto module's runtime helper (vcrypto in limen_tls.h): the result
-   after a status byte, 0 for success, 1 for an error message. */
-W_RT WStr *w_crypto(int64_t op, WStr *a, WStr *b, WStr *c, WStr *d) {
+   after a status byte, 0 for success, 1 for an error message. scrypt takes
+   long and much memory by design, so it is a heavy blocking call. */
+typedef struct { WBlock h; WStr *a, *b, *c, *d; int op; } WCryptoJob;
+static void w_crypto_run(WBlock *h) {
+  WCryptoJob *j = (WCryptoJob *)h;
   unsigned char *out = NULL; size_t n = 0; char err[300];
-  int r = vcrypto((int)op, (const unsigned char *)a->data, (size_t)a->len, (const unsigned char *)b->data, (size_t)b->len,
-                  (const unsigned char *)c->data, (size_t)c->len, (const unsigned char *)d->data, (size_t)d->len, &out, &n, err, sizeof err);
-  if (r != 0) { size_t m = strlen(err); WStr *s = Str_new((int64_t)m + 1); s->data[0] = 1; memcpy(s->data + 1, err, m); return s; }
+  int r = vcrypto(j->op, (const unsigned char *)j->a->data, (size_t)j->a->len, (const unsigned char *)j->b->data, (size_t)j->b->len,
+                  (const unsigned char *)j->c->data, (size_t)j->c->len, (const unsigned char *)j->d->data, (size_t)j->d->len, &out, &n, err, sizeof err);
+  if (r != 0) { size_t m = strlen(err); WStr *s = Str_new((int64_t)m + 1); s->data[0] = 1; memcpy(s->data + 1, err, m); h->res = s; return; }
   WStr *s = Str_new((int64_t)n + 1);
   s->data[0] = 0;
   if (n) memcpy(s->data + 1, out, n);
   OPENSSL_cleanse(out, n);
   free(out);
-  return s;
+  h->res = s;
+}
+W_RT WStr *w_crypto(int64_t op, WStr *a, WStr *b, WStr *c, WStr *d) {
+  if (op != 12) {
+    WCryptoJob j = { .a = a, .b = b, .c = c, .d = d, .op = (int)op };
+    w_crypto_run(&j.h);
+    return j.h.res;
+  }
+  WCryptoJob *j __attribute__((cleanup(w_block_end))) = (WCryptoJob *)w_block_new(sizeof(WCryptoJob), w_crypto_run);
+  j->op = (int)op;
+  j->a = a; j->b = b; j->c = c; j->d = d;
+  (void)w_block_keep(&j->h, a); (void)w_block_keep(&j->h, b); (void)w_block_keep(&j->h, c); (void)w_block_keep(&j->h, d);
+  j->h.heavy = 1;
+  w_block_wait(&j->h);
+  return w_block_str(&j->h);
 }
 /* A QUIC packet protected: buf from `from` on is its header, with the last pl
    bytes the packet number pn, at `at`, its payload, and 16 bytes of room for
@@ -8511,6 +8528,7 @@ W_RT WStr *w_block_str(WBlock *b) {
   return s;
 }
 #ifndef LIMEN_ONE /* the blocking-call pool: the WebAssembly build has its own (end of this file) */
+static void w_bl_next_heavy(void);
 W_RT void *w_bl_thread(void *arg) {
   (void)arg;
   pthread_mutex_lock(&w_bl_mu);
@@ -8531,9 +8549,11 @@ W_RT void *w_bl_thread(void *arg) {
     WBlock *b = w_bl_head;
     __atomic_store_n(&w_bl_head, b->next, __ATOMIC_RELAXED);
     if (!w_bl_head) w_bl_tail = NULL;
+    int heavy = b->heavy, wanted = b->state == 0;
     pthread_mutex_unlock(&w_bl_mu);
-    b->run(b);
+    if (wanted) b->run(b);   /* a task may have been cancelled before its turn came */
     pthread_mutex_lock(&w_bl_mu);
+    if (heavy) w_bl_next_heavy();
     if (b->state == 2) { pthread_mutex_unlock(&w_bl_mu); w_block_free(b); pthread_mutex_lock(&w_bl_mu); continue; }
     b->state = 1;
     WFiber *f = b->f;
@@ -8544,14 +8564,13 @@ W_RT void *w_bl_thread(void *arg) {
   }
   return NULL;
 }
-/* Hand the job to the pool (with w_bl_mu held). */
-W_RT void w_bl_submit(WBlock *b) {
+/* Give the job to a thread of the pool (with w_bl_mu held). */
+static void w_bl_put(WBlock *b) {
   if (!w_bl_max) {
     const char *e = getenv("LIMEN_BLOCKING_THREADS");
     w_bl_max = e && atoi(e) > 0 ? atoi(e) : 64;
   }
   b->next = NULL;
-  b->pooled = 1;
   if (w_bl_tail) w_bl_tail->next = b; else __atomic_store_n(&w_bl_head, b, __ATOMIC_RELEASE);
   w_bl_tail = b;
   if (w_bl_spinning > 0) { /* a watching thread takes it */ }
@@ -8565,6 +8584,38 @@ W_RT void w_bl_submit(WBlock *b) {
     else if (w_bl_threads == 0) w_fatal_c("cannot start a thread for a blocking C call", "?");
     pthread_attr_destroy(&at);
   }
+}
+/* Heavy jobs (scrypt, for passwords) take a core and tens of megabytes each,
+   so only as many run at once as the program has cores. The rest wait here,
+   not on threads of the pool, which other calls need. */
+static WBlock *w_bl_held, *w_bl_held_tail;
+static int w_bl_heavy, w_bl_heavy_max;
+/* A heavy job has ended: the next one's turn (with w_bl_mu held). */
+static void w_bl_next_heavy(void) {
+  WBlock *b = w_bl_held;
+  if (!b) { w_bl_heavy--; return; }
+  w_bl_held = b->next;
+  if (!w_bl_held) w_bl_held_tail = NULL;
+  w_bl_put(b);
+}
+/* Hand the job to the pool (with w_bl_mu held). */
+W_RT void w_bl_submit(WBlock *b) {
+  b->pooled = 1;
+  if (b->heavy) {
+    if (!w_bl_heavy_max) {
+      const char *e = getenv("LIMEN_THREADS");
+      long n = e && atol(e) > 0 ? atol(e) : w_cpu_count();
+      w_bl_heavy_max = n < 1 ? 1 : n > 1024 ? 1024 : (int)n;
+    }
+    if (w_bl_heavy >= w_bl_heavy_max) {
+      b->next = NULL;
+      if (w_bl_held_tail) w_bl_held_tail->next = b; else w_bl_held = b;
+      w_bl_held_tail = b;
+      return;
+    }
+    w_bl_heavy++;
+  }
+  w_bl_put(b);
 }
 /* Run the job on the pool and wait for it. A cancelled task abandons it and
    unwinds; the job is then the pool's to free. */

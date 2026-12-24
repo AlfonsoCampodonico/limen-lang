@@ -13,7 +13,8 @@
 //
 // The algorithms are fixed, so there is nothing to choose wrong:
 // ChaCha20-Poly1305 for sealing (RFC 8439), Ed25519 for signatures
-// (RFC 8032) and X25519 for agreeing keys (RFC 7748). Keys are plain
+// (RFC 8032), X25519 for agreeing keys (RFC 7748) and scrypt for keys made
+// from passwords (RFC 7914). Keys are plain
 // `Bytes`: keep secret ones out of logs, since printing shows them.
 
 foreign "limen" {
@@ -102,6 +103,25 @@ pub fn agreement_public(private: Bytes) -> Bytes {
 // as a key (`hash.hmac_sha256(secret, "my protocol v1".to_bytes())`).
 pub fn agree(private: Bytes, peer_public: Bytes) -> Result[Bytes, Str] {
     run(7, private, peer_public, empty(), empty())
+}
+
+// ---------- a key from a password: scrypt ----------
+
+// `size` bytes made from a password and a salt with scrypt (RFC 7914),
+// which is slow and takes much memory on purpose, so that trying many
+// passwords is dear: with these settings 32 MB and about a sixth of a
+// second. To encrypt with a password, keep the salt (16 random bytes) next
+// to what `seal` gives. To check people's passwords use the `password`
+// module, which keeps the settings and the salt with the result.
+//
+// `cost` is the logarithm of scrypt's N, `r` its block size and `p` how many
+// times it runs; it takes `128 * r * 2^cost` bytes. The call runs beside the
+// other tasks, and only as many at once as the program has cores.
+pub fn scrypt(password: Bytes, salt: Bytes, cost: Int = 15, r: Int = 8, p: Int = 3, size: Int = 32) -> Bytes {
+    if cost < 1 || cost > 24 || r < 1 || r > 255 || p < 1 || p > 255 || size < 1 || size > 255 {
+        panic("crypto: scrypt takes a cost from 1 to 24, and r, p and size from 1 to 255")
+    }
+    value(run(12, password, salt, bytes([cost, r, p, size]), empty()))
 }
 
 // ---------- the runtime's side ----------
