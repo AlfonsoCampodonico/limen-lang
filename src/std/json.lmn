@@ -19,6 +19,8 @@ foreign "limen" {
     fn limen_json_text(b: Bytes, at: Int, end: Int) -> Bytes
     fn limen_json_float(b: Bytes, at: Int, end: Int) -> Float
     fn limen_json_next(b: Bytes, at: Int) -> Int
+    fn limen_json_field(mut at: Int, mut want: Int, b: Bytes, keys: Str) -> Int
+    fn limen_json_pass(b: Bytes, next: Int) -> Int
     fn limen_json_string(mut at: Int, b: Bytes) -> Str
     fn limen_json_key(mut head: Int, mut hash: Int, b: Bytes, at: Int) -> Int
     fn limen_json_hash(mut head: Int, b: Bytes, at: Int, end: Int) -> Int
@@ -738,7 +740,7 @@ pub fn parse(s: Str) -> Result[Value, Str] {
     let bs = s.to_bytes()
     // not in `limen eval`, which has none of the readers in C
     if limen_json_next(bs, 0) >= 0 {
-        let mut r = Reader { s, bs, at: 0, objects: 0, keys: Keys { head: [], text: [] }, seen: [] }
+        let mut r = reader(s, bs)
         let v = read_value(mut r, limen_json_next(bs, 0), 0)
         if r.at >= 0 && limen_json_next(bs, r.at) == bs.len() << 8 {
             return Ok(v)
@@ -764,6 +766,12 @@ struct Reader {
     keys: Keys,
     // see `repeated`
     seen: List[Map[(Int, Str), Bool]],
+    // see `deeper`
+    depth: Int,
+}
+
+fn reader(s: Str, bs: Bytes) -> Reader {
+    Reader { s, bs, at: 0, objects: 0, keys: Keys { head: [], text: [] }, seen: [], depth: 0 }
 }
 
 fn read_levels() -> Int {
@@ -1921,6 +1929,281 @@ fn some[T](x: T) -> Option[T] {
 fn from_text[T](s: Str, f: fn(Value, Str) -> Result[T, Str]) -> Result[T, Str] {
     let v = parse(s)?
     f(v, "")
+}
+
+// ---------- text to values, straight ----------
+
+// `decode` first tries to read the text into the type without a `Value` in
+// between. For each type the compiler writes `json.read$N(mut r: Reader) ->
+// T`, or `-> Option[T]` for a type that has no value to stand for one that
+// could not be read, out of the functions below. Before one of them `at` is
+// what `limen_json_next` gives for the value, and after it where the value
+// ended; or -1 once something is not as expected, and then every one of them
+// gives an empty value and leaves it so. What is expected is a right text
+// whose values have the type's own kinds, with no escape in a key. Any other
+// text goes the longer way, through `from_text`, which says what is wrong
+// with it, if anything is.
+
+fn started_at(s: Str) -> Reader {
+    let mut r = reader(s, s.to_bytes())
+    r.at = limen_json_next(r.bs, 0)
+    r
+}
+
+// Whether all of the text was read.
+fn all_read(r: Reader) -> Bool {
+    r.at >= 0 && limen_json_next(r.bs, r.at) == r.bs.len() << 8
+}
+
+fn lost(mut r: Reader) {
+    r.at = -1
+}
+
+fn is_lost(r: Reader) -> Bool {
+    r.at < 0
+}
+
+fn nothing() -> Value {
+    Null
+}
+
+// Whether what was read is what there had to be.
+fn all_there(mut r: Reader, got: Int, need: Int) {
+    if got != need {
+        r.at = -1
+    }
+}
+
+fn get_int(mut r: Reader) -> Int {
+    if r.at >= 0 {
+        let mut n = 0
+        let mut x = 0.0
+        let i = r.at >> 8
+        let end = limen_json_number(mut n, mut x, r.bs, i)
+        if end > 0 && (end & 1) == 0 {
+            r.at = end >> 1
+            return n
+        }
+        if end == 0 {
+            if let Int(big) = read_scalar(mut r, i, r.at & 255) {
+                return big
+            }
+        }
+    }
+    r.at = -1
+    0
+}
+
+fn get_within(mut r: Reader, lo: Int, hi: Int) -> Int {
+    let n = get_int(mut r)
+    if n >= lo && n <= hi {
+        return n
+    }
+    r.at = -1
+    0
+}
+
+fn get_int8(mut r: Reader) -> Int8 {
+    get_within(mut r, -128, 127).to_int8()
+}
+
+fn get_int16(mut r: Reader) -> Int16 {
+    get_within(mut r, -32768, 32767).to_int16()
+}
+
+fn get_int32(mut r: Reader) -> Int32 {
+    get_within(mut r, -2147483648, 2147483647).to_int32()
+}
+
+fn get_uint8(mut r: Reader) -> UInt8 {
+    get_within(mut r, 0, 255).to_uint8()
+}
+
+fn get_uint16(mut r: Reader) -> UInt16 {
+    get_within(mut r, 0, 65535).to_uint16()
+}
+
+fn get_uint32(mut r: Reader) -> UInt32 {
+    get_within(mut r, 0, 4294967295).to_uint32()
+}
+
+fn get_uint64(mut r: Reader) -> UInt64 {
+    get_within(mut r, 0, 9223372036854775807).to_uint64()
+}
+
+fn get_float(mut r: Reader) -> Float {
+    if r.at >= 0 {
+        let mut n = 0
+        let mut x = 0.0
+        let i = r.at >> 8
+        let end = limen_json_number(mut n, mut x, r.bs, i)
+        if end > 0 {
+            r.at = end >> 1
+            return if (end & 1) == 0 { n.to_float() } else { x }
+        }
+        if let Some(big) = read_scalar(mut r, i, r.at & 255).as_num() {
+            return big
+        }
+    }
+    r.at = -1
+    0.0
+}
+
+fn get_float32(mut r: Reader) -> Float32 {
+    let x = get_float(mut r)
+    let y = x.to_float32()
+    if x - x == 0.0 && y - y != 0.0 {
+        r.at = -1
+    }
+    y
+}
+
+fn get_str(mut r: Reader) -> Str {
+    if (r.at & 255) != 34 {
+        r.at = -1
+        return ""
+    }
+    let mut at = (r.at >> 8) + 1
+    let text = limen_json_string(mut at, r.bs)
+    r.at = at
+    text
+}
+
+fn get_bool(mut r: Reader) -> Bool {
+    let i = r.at >> 8
+    if (r.at & 255) == 116 && word_at(r.bs, i, 0x65757274) {
+        r.at = i + 4
+        return true
+    }
+    r.at = if (r.at & 255) == 102 && word_at(r.bs, i + 1, 0x65736c61) { i + 5 } else { -1 }
+    false
+}
+
+fn get_value(mut r: Reader) -> Value {
+    if r.at < 0 {
+        return Null
+    }
+    read_value(mut r, r.at, 0)
+}
+
+// Whether the value is null, which is then read.
+fn get_null(mut r: Reader) -> Bool {
+    if (r.at & 255) != 110 || !word_at(r.bs, r.at >> 8, 0x6c6c756e) {
+        return false
+    }
+    r.at = (r.at >> 8) + 4
+    true
+}
+
+// Goes into an array or an object, whose first byte is `open`; whether
+// there is anything in it.
+fn enter(mut r: Reader, open: Int, close: Int) -> Bool {
+    if (r.at & 255) != open {
+        r.at = -1
+        return false
+    }
+    let next = limen_json_next(r.bs, (r.at >> 8) + 1)
+    if (next & 255) == close {
+        r.at = (next >> 8) + 1
+        return false
+    }
+    r.at = next
+    true
+}
+
+// Whether there is more after an item; if not, `at` is after the `close`.
+fn more(mut r: Reader, close: Int) -> Bool {
+    if r.at < 0 {
+        return false
+    }
+    let next = limen_json_next(r.bs, r.at)
+    if (next & 255) == 44 {
+        r.at = limen_json_next(r.bs, (next >> 8) + 1)
+        return true
+    }
+    r.at = if (next & 255) == close { (next >> 8) + 1 } else { -1 }
+    false
+}
+
+// The same for an array that has to have so many items.
+fn item_next(mut r: Reader, first: Bool) {
+    if !if first { enter(mut r, 91, 93) } else { more(mut r, 93) } {
+        r.at = -1
+    }
+}
+
+fn items_end(mut r: Reader) {
+    if more(mut r, 93) {
+        r.at = -1
+    }
+}
+
+// The key of a map's next member.
+fn get_key(mut r: Reader) -> Str {
+    let key = get_str(mut r)
+    if r.at >= 0 {
+        let next = limen_json_next(r.bs, r.at)
+        r.at = if (next & 255) == 58 { limen_json_next(r.bs, (next >> 8) + 1) } else { -1 }
+    }
+    key
+}
+
+// Which of the struct's fields the next member is, by `limen_json_field`:
+// below 0 for none of them, 1000 or more when there is no next one.
+fn field_at(mut r: Reader, mut want: Int, keys: Str) -> Int {
+    // in `limen eval`, where that is not there, nothing was read before either
+    if r.at < 0 {
+        return 1000
+    }
+    limen_json_field(mut r.at, mut want, r.bs, keys)
+}
+
+// Goes past the value of a member that is not a field. `others` holds the
+// object's keys that are none, as `limen_json_field` gives them.
+fn not_field(mut r: Reader, mut others: List[Int], key: Int) {
+    if others.contains(key) || others.len() == 64 {
+        r.at = -1
+        return
+    }
+    others.push(key)
+    let end = limen_json_pass(r.bs, r.at)
+    if end > 0 {
+        r.at = end
+    } else {
+        let _ = get_value(mut r)
+    }
+}
+
+// Which of the enum's variants comes next, or -1: its place in `keys` for
+// one that is only a name, and 1000 more for one with a payload, which is
+// read next, and then `closed`.
+fn variant_at(mut r: Reader, keys: Str) -> Int {
+    let object = (r.at & 255) == 123
+    let mut want = if object { -1 } else { -2 }
+    let k = limen_json_field(mut r.at, mut want, r.bs, keys)
+    if k < 0 || k >= 1000 {
+        r.at = -1
+        return -1
+    }
+    if object { k + 1000 } else { k }
+}
+
+fn closed(mut r: Reader) {
+    if more(mut r, 125) {
+        r.at = -1
+    }
+}
+
+// A type that holds itself is read by recursion, down to so many levels.
+fn deeper(mut r: Reader) {
+    r.depth = r.depth + 1
+    if r.depth > read_levels() {
+        r.at = -1
+    }
+}
+
+fn back(mut r: Reader) {
+    r.depth = r.depth - 1
 }
 
 fn kind(v: Value) -> Str {

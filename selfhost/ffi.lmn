@@ -283,6 +283,8 @@ fn runtime_fns() -> List[(Str, List[CTy], CTy)] {
         ("limen_json_hash", [Int, Bytes, Int, Int], Int),
         ("limen_json_number", [Int, Float, Bytes, Int], Int),
         ("limen_json_next", [Bytes, Int], Int),
+        ("limen_json_field", [Int, Int, Bytes, Str], Int),
+        ("limen_json_pass", [Bytes, Int], Int),
         ("limen_json_float", [Bytes, Int, Int], Float),
         ("limen_big_mul", [Bytes, Bytes, Int], Bytes),
         ("limen_huff_decode", [Bytes, Int, Int], Bytes),

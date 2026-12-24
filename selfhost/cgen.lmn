@@ -1586,7 +1586,7 @@ fn rhs_into(mut self: Cg, ind: Str, dst: Str, t: types.Ty, r: ir.Rhs) {
                 ("limen_float_digits", [x]) => self.set(ind, dst, "w_float_digits({x})"),
                 ("limen_float_exponent", [x]) => self.set(ind, dst, "w_float_exponent({x})"),
                 ("limen_crc32", [crc, data]) => self.set(ind, dst, "w_crc32({crc}, {data})"),
-                ("limen_json_end" | "limen_json_close" | "limen_json_next" | "limen_json_text" | "limen_json_float", _) => self.set(ind, dst, "w{cs.sym.slice(5, cs.sym.len())}({xs.join(", ")})"),
+                ("limen_json_end" | "limen_json_close" | "limen_json_next" | "limen_json_pass" | "limen_json_text" | "limen_json_float", _) => self.set(ind, dst, "w{cs.sym.slice(5, cs.sym.len())}({xs.join(", ")})"),
                 ("limen_huff_decode", [raw, from, to]) => self.set(ind, dst, "w_huff_decode({raw}, {from}, {to})"),
                 ("limen_big_mul", [a, b, signs]) => self.set(ind, dst, "w_big_mul({a}, {b}, {signs})"),
                 ("limen_big_div", [a, b]) => self.set(ind, dst, "w_big_div({a}, {b})"),
@@ -3923,7 +3923,7 @@ pub fn stands_alone(r: ir.Rhs) -> Bool {
     match r {
         // the runtime's own functions (call_c)
         CallC(_, _, [], _) if uses_openssl(r) || uses_sqlite(r) => true,
-        CallC(cs, _, [], _) => cs.trusted && ["limen_copy", "limen_handle_new", "limen_handle_acquire", "limen_handle_release", "limen_handle_close", "limen_bytes_int", "limen_bytes_float", "limen_float_bits", "limen_float_from_bits", "limen_float_digits", "limen_float_exponent", "limen_hash_blocks", "limen_crc32", "limen_json_8", "limen_json_str", "limen_json_int", "limen_json_num", "limen_json_end", "limen_json_close", "limen_json_text", "limen_json_string", "limen_json_key", "limen_json_hash", "limen_json_number", "limen_json_next", "limen_json_float", "limen_huff_decode", "limen_big_mul", "limen_big_div", "limen_runtime_stats", "limen_fs_dir", "limen_eprint", "limen_panic_where", "limen_arena_open", "limen_arena_close", "limen_mmio_load", "limen_mmio_store", "limen_mmio_virtual", "limen_mmio_feed", "limen_mmio_writes", "limen_mmio_buffer", "limen_mmio_bytes", "limen_mmio_done"].contains(cs.sym),
+        CallC(cs, _, [], _) => cs.trusted && ["limen_copy", "limen_handle_new", "limen_handle_acquire", "limen_handle_release", "limen_handle_close", "limen_bytes_int", "limen_bytes_float", "limen_float_bits", "limen_float_from_bits", "limen_float_digits", "limen_float_exponent", "limen_hash_blocks", "limen_crc32", "limen_json_8", "limen_json_str", "limen_json_int", "limen_json_num", "limen_json_end", "limen_json_close", "limen_json_text", "limen_json_string", "limen_json_key", "limen_json_hash", "limen_json_number", "limen_json_next", "limen_json_field", "limen_json_pass", "limen_json_float", "limen_huff_decode", "limen_big_mul", "limen_big_div", "limen_runtime_stats", "limen_fs_dir", "limen_eprint", "limen_panic_where", "limen_arena_open", "limen_arena_close", "limen_mmio_load", "limen_mmio_store", "limen_mmio_virtual", "limen_mmio_feed", "limen_mmio_writes", "limen_mmio_buffer", "limen_mmio_bytes", "limen_mmio_done"].contains(cs.sym),
         Call(..) | CallMut(..) | MkClosure(..) | MkDyn(..) | CallC(..) | Static(..) => false,
         _ => true,
     }

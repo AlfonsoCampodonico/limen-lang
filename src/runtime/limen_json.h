@@ -23,6 +23,7 @@ static inline uint64_t w_json_marks(uint64_t w) {
   uint64_t q = (w ^ ones * 0x22) - ones, s = (w ^ ones * 0x5c) - ones, c = w - ones * 32;
   return (q | s | c) & ~w & ones << 7;
 }
+static inline int w_json_get2(const char *s) { return (unsigned char)s[0] | (unsigned char)s[1] << 8; }
 static inline uint64_t w_json_get8(const char *s) { uint64_t w; memcpy(&w, s, 8); return w; }
 #if defined(__SSE2__)
 /* the same of 16 bytes: a bit for each (without emmintrin.h, which takes
@@ -307,6 +308,9 @@ bad:
 W_NOINLINE W_RT int64_t w_json_skip(WStr *b, int64_t at) {
   int64_t n = b->len;
   if (at < 0) return 0;
+  /* a new line, and the spaces before what is on it */
+  if (at < n && b->data[at] == '\n') at++;
+  while (at + 8 <= n && w_json_get8(b->data + at) == 0x2020202020202020ull) at += 8;
   while (at < n && (b->data[at] == ' ' || b->data[at] == '\n' || b->data[at] == '\r' || b->data[at] == '\t')) at++;
   return at >= n ? n << 8 : at << 8 | (unsigned char)b->data[at];
 }
@@ -419,6 +423,190 @@ W_RT int64_t w_json_number(int64_t *n, double *x, WStr *b, int64_t at) {
 #endif
   *x = neg ? -r : r;
   return (s - b->data) * 2 + 1;
+}
+
+/* ---------- straight into a struct ----------
+   What a reader that the compiler writes for a type calls for each member of
+   an object. `keys` holds the names it knows: for each, how many bytes follow
+   that are it and a quote, then those; and 8 bytes that are none of them. */
+
+/* Whether the n bytes at `at`, a name and the quote after it, are those at k. */
+static inline bool w_json_is(const char *k, WStr *b, int64_t at, int64_t n) {
+  const char *s = b->data + at;
+  if (__builtin_expect(at + 8 > b->len || n > 16, 0)) return at + n <= b->len && !memcmp(k, s, (size_t)n);
+  if (n <= 8) return !((w_json_get8(k) ^ w_json_get8(s)) << (64 - n * 8));
+  return at + n <= b->len && w_json_get8(k) == w_json_get8(s) && w_json_get8(k + n - 8) == w_json_get8(s + n - 8);
+}
+/* A number below 0 for the name of n bytes at s; two names that share one
+   are taken to be the same one until somebody looks. */
+static inline int64_t w_json_name(const char *s, int64_t n, int64_t room) {
+  int64_t head;
+  uint64_t h = (uint64_t)w_json_hash_of(&head, s, n, room);
+  for (int64_t i = 8; i + 8 < n; i += 8) h = (h ^ h >> 32 ^ w_json_get8(s + i)) * 0x9e3779b97f4a7c15ull;
+  return (int64_t)(h | 1ull << 63);
+}
+
+/* Which of `keys` the next member's is. *at is where the value before it
+   ended, or with *want at -1 what w_json_next gave for the object; it is then
+   what w_json_next gives for the member's value. *want is where in `keys` to
+   look first: members mostly come in the order that they are written in.
+   Below 0 for a key that is not there; W_JSON_DONE after the last member,
+   with *at after the object; W_JSON_ODD, and *at -1, where the text is wrong
+   or a key has an escape in it. With *want at -2 it is a string that is one
+   of `keys` which goes on there, and nothing after it is looked at. */
+#define W_JSON_DONE 1000
+#define W_JSON_ODD 1001
+W_RT int64_t w_json_field(int64_t *at, int64_t *want, WStr *b, WStr *keys) {
+  int64_t next = *at, from = *want, i;
+  /* the usual case: the next name in `keys`, with no space before it */
+  if (from >= 0 && next >= 0 && next + 24 <= b->len && w_json_get2(b->data + next) == (',' | '"' << 8)) {
+    const char *k = keys->data + (from >> 16), *s = b->data + next + 2;
+    int64_t n = (unsigned char)*k++;
+    if (n <= 16 && (n <= 8 ? !((w_json_get8(k) ^ w_json_get8(s)) << (64 - n * 8))
+                           : w_json_get8(k) == w_json_get8(s) && w_json_get8(k + n - 8) == w_json_get8(s + n - 8)) && s[n] == ':') {
+      *want = from + ((n + 1) << 16) + 1;
+      *at = w_json_next(b, next + n + 3);
+      return from & 65535;
+    }
+  }
+  if (next < 0) return W_JSON_ODD;
+  if (from >= 0) {
+    next = w_json_next(b, next);
+    if ((next & 255) == ',') {
+      next = w_json_next(b, (next >> 8) + 1);
+      if ((next & 255) != '"') goto odd;
+    } else if ((next & 255) != '}') goto odd;
+  } else {
+    if (from == -1) {
+      if ((next & 255) != '{') goto odd;
+      next = w_json_next(b, (next >> 8) + 1);
+    } else if ((next & 255) != '"') goto odd;
+    from = 0;
+  }
+  if ((next & 255) == '}') { *at = (next >> 8) + 1; return W_JSON_DONE; }
+  if ((next & 255) != '"') goto odd;
+  i = (next >> 8) + 1;
+  int64_t place = from >> 16, k = from & 65535, last = keys->len - 8, first = place, found;
+  if (place >= last) { place = 0; k = 0; first = 0; }
+  for (;;) {
+    if (last <= 0) break;
+    int64_t n = (unsigned char)keys->data[place];
+    bool same = w_json_is(keys->data + place + 1, b, i, n);
+    place += n + 1;
+    if (same) {
+      found = k;
+      i += n;
+      if (*want == -2) { *at = i; return found; }
+      *want = place << 16 | (k + 1);
+      goto value;
+    }
+    k++;
+    if (place >= last) { place = 0; k = 0; }
+    if (place == first) break;
+  }
+  if (*want == -2) goto odd;
+  if (*want < 0) *want = 0;
+  {
+    int64_t end = w_json_plain(b->data, i, b->len);
+    if (end >= b->len || b->data[end] != '"') goto odd;
+    found = w_json_name(b->data + i, end - i, b->len - i);
+    i = end + 1;
+  }
+value:
+  next = w_json_next(b, i);
+  if ((next & 255) != ':') goto odd;
+  *at = w_json_next(b, (next >> 8) + 1);
+  return found;
+odd:
+  *at = -1;
+  return W_JSON_ODD;
+}
+
+/* Where the string that goes on at i ends, after its closing quote, or 0
+   where it has none or this can't tell whether it is right. A `name` is also
+   not told when it could be written in another way with only such escapes. */
+static int64_t w_json_pass_string(WStr *b, int64_t i, bool name) {
+  const char *s = b->data;
+  for (;;) {
+    i = w_json_plain(s, i, b->len);
+    if (i >= b->len || (unsigned char)s[i] < 32) return 0;
+    if (s[i] == '"') return i + 1;
+    char c = s[i + 1];
+    if (c == 'u') {
+      int u = !name && i + 6 <= b->len ? w_json_hex4(s + i + 2) : -1;
+      if (u < 0 || (u >= 0xd800 && u < 0xe000)) return 0;
+      i += 6;
+    } else if (c == '"' || c == '\\' || c == 'n' || c == 't' || c == 'r' || c == 'b' || c == 'f' || (c == '/' && !name)) i += 2;
+    else return 0;
+  }
+}
+
+typedef struct { int64_t names[128]; int used, depth; } WJsonPass;
+static int64_t w_json_pass_value(WStr *b, int64_t next, WJsonPass *p) {
+  int64_t i = next >> 8;
+  switch (next & 255) {
+    case '"': return w_json_pass_string(b, i + 1, false);
+    case 't': return i + 4 <= b->len && !memcmp(b->data + i, "true", 4) ? i + 4 : 0;
+    case 'f': return i + 5 <= b->len && !memcmp(b->data + i, "false", 5) ? i + 5 : 0;
+    case 'n': return i + 4 <= b->len && !memcmp(b->data + i, "null", 4) ? i + 4 : 0;
+    case '[':
+      next = w_json_next(b, i + 1);
+      if ((next & 255) == ']') return (next >> 8) + 1;
+      if (p->depth == 32) return 0;
+      p->depth++;
+      for (;;) {
+        i = w_json_pass_value(b, next, p);
+        if (!i) return 0;
+        next = w_json_next(b, i);
+        if ((next & 255) == ']') break;
+        if ((next & 255) != ',') return 0;
+        next = w_json_next(b, (next >> 8) + 1);
+      }
+      p->depth--;
+      return (next >> 8) + 1;
+    case '{': {
+      next = w_json_next(b, i + 1);
+      if ((next & 255) == '}') return (next >> 8) + 1;
+      if (p->depth == 32) return 0;
+      p->depth++;
+      int first = p->used;
+      uint64_t marks = 0;
+      for (;;) {
+        if ((next & 255) != '"' || p->used == 128) return 0;
+        int64_t at = (next >> 8) + 1;
+        i = w_json_pass_string(b, at, true);
+        if (!i) return 0;
+        int64_t name = w_json_name(b->data + at, i - 1 - at, b->len - at);
+        uint64_t mark = 1ull << (name >> 40 & 63) | 1ull << (name >> 50 & 63);
+        if ((marks & mark) == mark) for (int k = first; k < p->used; k++) if (p->names[k] == name) return 0;
+        marks |= mark;
+        p->names[p->used++] = name;
+        next = w_json_next(b, i);
+        if ((next & 255) != ':') return 0;
+        i = w_json_pass_value(b, w_json_next(b, (next >> 8) + 1), p);
+        if (!i) return 0;
+        next = w_json_next(b, i);
+        if ((next & 255) == '}') break;
+        if ((next & 255) != ',') return 0;
+        next = w_json_next(b, (next >> 8) + 1);
+      }
+      p->used = first;
+      p->depth--;
+      return (next >> 8) + 1;
+    }
+    default: {
+      int64_t n;
+      double x;
+      return w_json_number(&n, &x, b, i) >> 1;
+    }
+  }
+}
+/* Where the value that `next` says starts ends, or 0 where it is wrong, or
+   deeper or larger than is looked at here: then the module reads it. */
+W_RT int64_t w_json_pass(WStr *b, int64_t next) {
+  WJsonPass p;
+  p.used = p.depth = 0;
+  return next < 0 ? 0 : w_json_pass_value(b, next, &p);
 }
 
 /* ---------- HPACK's Huffman code ----------
