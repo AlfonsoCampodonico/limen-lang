@@ -10,7 +10,7 @@
 # makes, with the script's hand in it, in the simulator that is open (or the
 # one UI_DEVICE names), which takes Xcode. Its files are in the app's own
 # directory: `xcrun simctl get_app_container booted org.limen-lang.app.Limen
-# data` says where.
+# data` says where, with the id of its limen.toml for one that has it there.
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 [ $# -ge 3 ] || { sed -n 2,14p "$0" >&2; exit 2; }
@@ -21,13 +21,16 @@ out=$here/../../_build/ui-ios
 : "${UI_SHOT:=$out/shot}"
 export UI_SCRIPT UI_SHOT
 if [ "$UI_ON" = simulator ]; then
-  out=$out-simulator device=${UI_DEVICE:-booted} id=org.limen-lang.app.Limen
+  out=$out-simulator device=${UI_DEVICE:-booted}
   mkdir -p "$out"
   "$limen" build --target ios-simulator "$program" -o "$out/Limen.app" --grant ui=window --grant ui=files --grant ui=clipboard "$@" > /dev/null
+  # what the program's limen.toml calls it
+  id=$(plutil -extract CFBundleIdentifier raw "$out/Limen.app/Info.plist")
+  exe=$(plutil -extract CFBundleExecutable raw "$out/Limen.app/Info.plist")
   "$limen" build --target ios-simulator --emit-c "$program" -o "$out/program" > /dev/null
   cc="xcrun --sdk iphonesimulator clang -target arm64-apple-ios17.0-simulator"
   $cc -g -Wall -Wno-unused-function -fobjc-arc -c "$here/drive_ios.m" -o "$out/drive.o"
-  $cc -O1 -fwrapv -ffp-contract=off -fexceptions -w -o "$out/Limen.app/Limen" "$out/program.c" "$out/drive.o" \
+  $cc -O1 -fwrapv -ffp-contract=off -fexceptions -w -o "$out/Limen.app/$exe" "$out/program.c" "$out/drive.o" \
     -framework UIKit -framework Foundation -framework CoreFoundation -framework CoreGraphics -framework CoreText -framework UniformTypeIdentifiers -framework QuartzCore
   codesign -s - --force "$out/Limen.app" 2> /dev/null
   xcrun simctl install "$device" "$out/Limen.app"
