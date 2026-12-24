@@ -2668,6 +2668,8 @@ struct Quick {
     buf: Bytes,
     at: Int,
     out: Bytes,
+    // how much was written last: about what the next answers need
+    wrote: Int,
     max_frame: Int,
     initial_window: Int,
     window: Int,
@@ -2750,6 +2752,7 @@ fn quick(limits: Limits) -> Quick {
         now: none_arriving(),
         others: map(),
         unsent: [],
+        wrote: 0,
         answered: 0,
         stopping: false,
         over: false,
@@ -2769,6 +2772,7 @@ fn quick_loop(c: Conn, limits: Limits, told: Option[Chan[()]], shared: fn(Raw, m
         if !q.out.is_empty() {
             let text = q.out.to_str()
             q.out = bytes([])
+            q.wrote = text.len()
             let sent = match limits.clock {
                 Some(k) if limits.wait_ms > 0ms => c.write_within(k, limits.wait_ms, text),
                 _ => c.write(text),
@@ -3300,9 +3304,10 @@ fn put_reply(mut q: Quick, id: Int, r: Reply, head_only: Bool, window: Int) {
     let n = if none || head_only { 0 } else { r.body.len() }
     let last = n == 0 && r.trailers.is_empty()
     let start = q.out.len()
+    // what is written next is about as long as what was written last
+    q.out.reserve(if start == 0 { q.wrote.max(n + 256) } else { n + 256 })
     if r.headers.is_empty() {
         // the few fields every answer has
-        q.out.reserve(n + r.content_type.len() + 64)
         put_frame(mut q.out, 1, if last { 5 } else { 4 }, id, 0)
         put_status(mut q.out, r.status)
         if r.content_type != "" {

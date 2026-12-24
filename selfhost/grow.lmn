@@ -14,6 +14,12 @@
 // (`s = s + x` for a local variable needs none of this: own.lmn sees that
 // `s` is not read again and moves it into the join.)
 //
+// And where what is added is a slice made only for that,
+//
+//   out.push_all(data.slice(i, j))
+//
+// the bytes go from `data` to `out` at once.
+//
 // This runs before the ownership pass, for every backend.
 use ast
 use ir
@@ -52,7 +58,7 @@ fn joins(ss: List[ir.Stmt]) -> Bool {
             Some(b) => {
                 for s in b {
                     match s {
-                        Let(_, Bin(Add, TStr | TBytes, V(_), _, _)) | Let(_, Format([IVal(V(_), TStr), ..])) => {
+                        Let(_, Bin(Add, TStr | TBytes, V(_), _, _)) | Let(_, Format([IVal(V(_), TStr), ..])) | Mutate(_, _, MBytes("push_all", _, _)) => {
                             return true
                         },
                         _ => {},
@@ -262,6 +268,17 @@ fn block(ss: List[ir.Stmt], uses: Map[Int, Int]) -> List[ir.Stmt] {
     out
 }
 
+// `t = x.slice(i, j)` and then `v.push_all(t)`, as one statement: the first
+// is the last of `out`. Not when `x` is `v` itself, which the push changes.
+fn put(mut out: List[ir.Stmt], s: ir.Stmt, uses: Map[Int, Int]) {
+    match (out.last(), s) {
+        (Some(Let(t, Prim("bytes_slice" | "str_slice", _, [V(x), i, j], _))), Mutate(v, steps, MBytes("push_all", [V(u)], sp))) if u.id == t.id && uses.get(t.id) == Some(1) && x.id != v.id => {
+            out[out.len() - 1] = Mutate(v, steps, MBytes("push_slice", [V(x), i, j], sp))
+        },
+        _ => out.push(s),
+    }
+}
+
 fn straight(ss: List[ir.Stmt], uses: Map[Int, Int]) -> List[ir.Stmt] {
     let mut open: Map[Int, Chain] = map()
     // what stands for a statement instead of it
@@ -304,16 +321,16 @@ fn straight(ss: List[ir.Stmt], uses: Map[Int, Int]) -> List[ir.Stmt] {
         match instead.get(i) {
             Some(xs) => {
                 for x in xs {
-                    out.push(x)
+                    put(mut out, x, uses)
                 }
             },
-            None => out.push(match s {
+            None => put(mut out, match s {
                 If(c, a, b) => If(c, block(a, uses), block(b, uses)),
                 Guard(n, a, b) => Guard(n, block(a, uses), block(b, uses)),
                 Loop(b) => Loop(block(b, uses)),
                 Scope(g, b) => Scope(g, block(b, uses)),
                 _ => s,
-            }),
+            }, uses),
         }
     }
     out

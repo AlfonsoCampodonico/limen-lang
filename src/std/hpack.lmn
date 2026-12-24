@@ -16,6 +16,12 @@
 // for the next one. Header fields are (name, value) pairs of byte strings.
 use collections
 
+// The runtime's reader of Huffman codes (src/runtime/limen_json.h): no bytes
+// where it leaves the text to `huff_decode`.
+foreign "limen" {
+    fn limen_huff_decode(raw: Bytes, from: Int, to: Int) -> Bytes
+}
+
 // The dynamic table of one direction, and its limits.
 pub struct Table {
     // the entries, newest first
@@ -483,8 +489,14 @@ fn huff_starts() -> List[Int] {
 // The text of a Huffman-coded string. The code is canonical, so a symbol
 // ends where the bits read so far fall among the codes of their length.
 // Padding must be at most 7 bits, all ones; end-of-string inside the
-// string is an error, as RFC 7541 requires.
+// string is an error, as RFC 7541 requires. The runtime reads the texts whose
+// symbols have codes of up to 10 bits; the rest, and what is wrong, is read
+// here.
 fn huff_decode(raw: Bytes, from: Int, to: Int) -> Result[Str, Str] {
+    let text = limen_huff_decode(raw, from, to)
+    if !text.is_empty() {
+        return Ok(text.to_str())
+    }
     let starts = huff_starts()
     let mut out = bytes([])
     out.reserve((to - from) + (to - from) / 2)

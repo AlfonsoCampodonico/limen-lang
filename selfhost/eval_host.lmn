@@ -95,6 +95,8 @@ pub fn call(h: Host, name: Str, a: List[eval_value.Value], clock: Clock) -> Answ
             "cap_is_read_only" => Gives(VBool(fs.is_read_only())),
             "cap_under" => Makes(HFs(fs.under(s(0)))),
             "cap_read_only" => Makes(HFs(fs.read_only())),
+            // it only says how long a read takes
+            "cap_cached" => Makes(HFs(fs)),
             "cap_rename" => done(fs.rename(s(0), s(1))),
             "cap_copy" => done(fs.copy(s(0), s(1))),
             "cap_touch" => done(fs.touch(s(0))),
@@ -107,7 +109,7 @@ pub fn call(h: Host, name: Str, a: List[eval_value.Value], clock: Clock) -> Answ
         HNoFs => match name {
             "cap_is_dir" | "cap_exists" => Gives(VBool(false)),
             "cap_is_read_only" => Gives(VBool(true)),
-            "cap_under" | "cap_read_only" => Makes(HNoFs),
+            "cap_under" | "cap_read_only" | "cap_cached" => Makes(HNoFs),
             "cap_revocable" => Lacks("`Fs.revocable`"),
             _ => Gives(failure(Denied("fs: no directory is granted (start the REPL with --grant fs=DIR)"))),
         },

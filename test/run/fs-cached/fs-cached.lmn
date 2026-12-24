@@ -1,0 +1,97 @@
+// `fs.cached(n)` gives what is on the disk at each read, kept or not.
+fn text(r: Result[Str, IoError]) -> Str {
+    match r {
+        Ok(s) => if s.len() > 20 { "{s.len()} bytes" } else { s },
+        Err(e) => "{e}",
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let clock = root.clock
+    let plain = root.fs
+    let fs = plain.cached(100000)
+    plain.write("a.txt", "one")?
+    plain.make_dir("sub")?
+    plain.write("sub/b.txt", "bee")?
+    // old enough to be kept
+    clock.sleep(150ms)
+    out.print("{text(fs.read("a.txt"))} {text(fs.read("a.txt"))} {text(fs.under("sub").read("b.txt"))} {text(fs.read("sub/b.txt"))} {text(fs.read("./sub/../a.txt"))}")
+    // the same size, by another name for the directory, right after a read
+    plain.write("a.txt", "two")?
+    out.print("{text(fs.read("a.txt"))}")
+    plain.write("a.txt", "six")?
+    out.print("{text(fs.read("a.txt"))} {text(fs.read("./sub/../a.txt"))}")
+    clock.sleep(150ms)
+    out.print(text(fs.read("a.txt")))
+    // another file moved over it
+    plain.write("new.txt", "ten")?
+    plain.rename("new.txt", "a.txt")?
+    out.print(text(fs.read("a.txt")))
+    // through the cached one
+    fs.append("a.txt", "!")?
+    out.print("{text(fs.read("a.txt"))} {text(fs.read_only().read("a.txt"))} {fs.read_only().write("a.txt", "")}")
+    // gone, and back
+    plain.remove("a.txt")?
+    out.print(text(fs.read("a.txt")))
+    plain.write("a.txt", "back")?
+    out.print(text(fs.read("a.txt")))
+    // a directory where the file's was
+    plain.rename("sub", "old")?
+    out.print(text(fs.read("sub/b.txt")))
+    let dir = match fs.read("old") {
+        Ok(_) => "read",
+        Err(_) => "not read",
+    }
+    out.print("{dir} {text(fs.read("../x"))}")
+    // what is read may be changed by its reader
+    clock.sleep(150ms)
+    let mut s = fs.read("a.txt")?
+    s = s + "?"
+    out.print("{s} {text(fs.read("a.txt"))}")
+    // more than there is room for, larger than all of it, and no room
+    let many = "0123456789".to_bytes()
+    let mut big = bytes([])
+    for _ in 0..<3000 {
+        big.push_all(many)
+    }
+    for i in 0..<8 {
+        plain.write("f{i}", big.to_str())?
+    }
+    plain.write("large", "{big.to_str()}{big.to_str()}{big.to_str()}{big.to_str()}")?
+    clock.sleep(150ms)
+    let mut total = 0
+    for round in 0..<3 {
+        for i in 0..<8 {
+            total = total + (fs.read("f{i}")?).len() + round
+        }
+        total = total + (fs.read("large")?).len()
+    }
+    out.print("{total} {text(plain.cached(0).read("a.txt"))} {text(plain.cached(-1).read("a.txt"))}")
+    // several tasks, one of them writing
+    let _ = group g {
+        for t in 0..<4 {
+            g.go(|| {
+                for i in 0..<300 {
+                    let s = fs.read("f{(i + t) % 8}") ?? ""
+                    if s.len() != 30000 && s.len() != 5 {
+                        out.print("wrong length {s.len()}")
+                    }
+                }
+            })
+        }
+        g.go(|| {
+            for i in 0..<8 {
+                let _ = plain.write("w{i}", "short")
+                let _ = plain.rename("w{i}", "f{i}")
+                clock.sleep(5ms)
+            }
+        })
+    }
+    out.print("{text(fs.read("f0"))} {text(fs.read("f7"))}")
+    let (lent, switch) = fs.revocable()
+    out.print(text(lent.read("a.txt")))
+    switch.revoke()
+    out.print(text(lent.read("a.txt")))
+    Ok(())
+}

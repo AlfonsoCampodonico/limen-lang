@@ -1,0 +1,49 @@
+// `out.push_all(data.slice(i, j))` is one step, without the slice: the same
+// bytes as with it, whatever the bounds and whoever else holds them.
+struct Page {
+    out: Bytes,
+    body: Bytes,
+}
+
+fn add(mut p: Page, a: Int, b: Int) {
+    p.out.push_all(p.body.slice(a, b))
+}
+
+fn show(b: Bytes) -> Str {
+    b.to_str()
+}
+
+fn main(root: Root) {
+    let data = "abcdefgh".to_bytes()
+    let mut out = bytes([])
+    for (i, j) in [(0, 3), (3, 3), (5, 2), (-4, 2), (6, 99), (8, 9), (99, 100), (0, 8)] {
+        out.push_all(data.slice(i, j))
+        out.push(46)
+    }
+    root.stdout.print(show(out))
+    // another name for the same bytes
+    let same = out
+    out.push_all(same.slice(0, 4))
+    root.stdout.print("{show(out.slice(out.len() - 6, out.len()))} {same.len()} {out.len()}")
+    // its own bytes
+    out.push_all(out.slice(0, 3))
+    root.stdout.print("{show(out.slice(out.len() - 7, out.len()))} {out.len()}")
+    // a slice used again
+    let part = data.slice(1, 4)
+    out.push_all(part)
+    root.stdout.print("{show(part)} {out.len()}")
+    // a text's bytes, and fields of one value
+    let mut p = Page { out: bytes([]), body: "0123456789".to_bytes() }
+    let kept = p
+    add(mut p, 2, 5)
+    add(mut p, 8, 20)
+    p.out.push_all(p.out.slice(1, 3))
+    p.out.push_all("xyz".slice(1, 3).to_bytes())
+    root.stdout.print("{show(p.out)} {kept.out.len()}")
+    // large enough to grow a few times
+    let mut big = bytes([])
+    for i in 0..<5000 {
+        big.push_all(data.slice(i % 8, i % 8 + 3))
+    }
+    root.stdout.print("{big.len()} {show(big.slice(0, 24))}")
+}

@@ -420,3 +420,67 @@ W_RT int64_t w_json_number(int64_t *n, double *x, WStr *b, int64_t at) {
   *x = neg ? -r : r;
   return (s - b->data) * 2 + 1;
 }
+
+/* ---------- HPACK's Huffman code ----------
+   For the std hpack module (limen_huff_decode), as above: a text of the
+   symbols whose codes have up to 10 bits, which are all but a few marks and
+   what is not ASCII. NULL bytes, so an empty text, where it holds another or
+   the code is wrong: the module's own reader says what it is. */
+/* For each 10 bits, the symbol whose code they start with, as `length |
+   symbol << 4`, or 0; and the one or two such symbols, as `length | first << 4
+   | second << 12 | (symbols - 1) << 20`. */
+static uint32_t w_huff_one[1024], w_huff_two[1024];
+static int w_huff_ready;
+static void w_huff_make(void) {
+  /* the symbols by the length of their codes, which count up from the first */
+  static const struct { int bits, first; const char *syms; } groups[] = {
+    { 5, 0x0, "012aceiost" }, { 6, 0x14, " %-./3456789=A_bdfghlmnpru" },
+    { 7, 0x5c, ":BCDEFGHIJKLMNOPQRSTUVWYjkqvwxyz" }, { 8, 0xf8, "&*,;XZ" }, { 10, 0x3f8, "!\"()?" },
+  };
+  for (size_t g = 0; g < sizeof groups / sizeof *groups; g++) {
+    int more = 10 - groups[g].bits;
+    for (int i = 0; groups[g].syms[i]; i++)
+      for (int k = 0; k < 1 << more; k++)
+        w_huff_one[((groups[g].first + i) << more) + k] = (uint32_t)(groups[g].bits | (unsigned char)groups[g].syms[i] << 4);
+  }
+  for (unsigned i = 0; i < 1024; i++) {
+    uint32_t a = w_huff_one[i], n = a & 15;
+    if (a) {
+      uint32_t b = w_huff_one[i << n & 1023], m = b & 15;
+      if (b && n + m <= 10) a = (n + m) | (a >> 4) << 4 | (b >> 4) << 12 | 1u << 20;
+    }
+    w_huff_two[i] = a;
+  }
+  __atomic_store_n(&w_huff_ready, 1, __ATOMIC_RELEASE);
+}
+W_RT WStr *w_huff_decode(WStr *raw, int64_t from, int64_t to) {
+  static pthread_once_t once = PTHREAD_ONCE_INIT;
+  if (from < 0 || to > raw->len || from >= to) return Str_new_cap(0, 0);
+  if (!__atomic_load_n(&w_huff_ready, __ATOMIC_ACQUIRE)) pthread_once(&once, w_huff_make);
+  const unsigned char *s = (const unsigned char *)raw->data + from, *end = (const unsigned char *)raw->data + to;
+  /* the shortest codes have 5 bits, and two symbols are written at a time */
+  WStr *out = Str_new_cap(0, (to - from) * 8 / 5 + 2);
+  char *d = out->data;
+  uint64_t acc = 0;             /* its low `bits` are not decoded yet */
+  int bits = 0;
+  for (;;) {
+    if (end - s >= 4 && bits < 30) {
+      acc = acc << 32 | (uint64_t)s[0] << 24 | (uint64_t)s[1] << 16 | (uint64_t)s[2] << 8 | s[3];
+      bits += 32;
+      s += 4;
+    }
+    while (s < end && bits < 30) { acc = acc << 8 | *s++; bits += 8; }
+    /* the last ones on their own, with ones after them */
+    uint32_t e = bits >= 10 ? w_huff_two[acc >> (bits - 10) & 1023] : w_huff_one[(acc << (10 - bits) | 1023u >> bits) & 1023];
+    if (!e || (int)(e & 15) > bits) break;
+    d[0] = (char)(e >> 4);
+    d[1] = (char)(e >> 12);
+    d += 1 + (e >> 20);
+    bits -= (int)(e & 15);
+  }
+  /* the padding: at most 7 bits, all ones */
+  uint64_t rest = ((uint64_t)1 << bits) - 1;
+  out->len = bits > 7 || (acc & rest) != rest ? 0 : d - out->data;
+  out->data[out->len] = 0;
+  return out;
+}

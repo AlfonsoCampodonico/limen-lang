@@ -593,8 +593,8 @@ NOT_BOARD = ["cancel-checkpoints", "crypto-vectors"]
 NOT_BOARD += """
     bytes-build-linear bytes-mutable cell-in-place chan-many-tasks clock-sleep deep-json
     deep-values deep-walks drop-long-chain every-native-closure-in-place
-    fill-cancel group-nested group-shared-captures group-until-stress kube-work-many
-    map-places mut-native-in-place mut-native-in-place-path
+    fill-cancel group-nested group-shared-captures group-until-stress json-to-value-deep
+    kube-work-many map-places mut-native-in-place mut-native-in-place-path
     output-order-limit proto-recursive refined-value sort-cancel
     sort-cancel-keeps sort-leads split-long
     std-arena-escapes std-arena-stops std-compress std-compress-level-from

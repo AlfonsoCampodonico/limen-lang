@@ -267,6 +267,7 @@ fn cap_methods(c: Str, io: types.Ty) -> List[Method] {
             m("exists", [TStr], TBool),
             m("under", [TStr], TCap("Fs")),
             m("read_only", [], TCap("Fs")),
+            m("cached", [TInt], TCap("Fs")),
             m("rename", [TStr, TStr], res(TUnit)),
             m("info", [TStr], res(TNamed("FileInfo", []))),
             m("copy", [TStr, TStr], res(TUnit)),

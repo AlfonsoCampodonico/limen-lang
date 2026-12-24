@@ -216,14 +216,18 @@ static inline bool w_rc_unique(int64_t *rc) {
   int64_t r = __atomic_load_n(rc, __ATOMIC_RELAXED);
   return r == 1 || (r == -1 && w_rc_mine(rc));
 }
-/* Switch to shared; returns true if it was owned (so children need sharing too). */
+/* Switch to shared; returns true if it was owned (so children need sharing too).
+   Within limen_forever it becomes immortal instead: nobody else can be
+   counting an owned one at that moment. What was shared before stays so. */
+W_TLS_FN int64_t w_share_count(int64_t *rc, int64_t r);
+W_TLS_FN void w_forever(int64_t on);
 static inline bool w_rc_share(int64_t *rc) {
   int64_t r = __atomic_load_n(rc, __ATOMIC_RELAXED);
   if (r > 0) {
     /* another task may hold it now, so it is no longer this boundary's to free
        (every shared object has its count first, right after the header) */
     w_hdr_unlink((WHdr *)rc - 1);
-    __atomic_store_n(rc, -r, __ATOMIC_RELAXED);
+    __atomic_store_n(rc, w_share_count(rc, r), __ATOMIC_RELAXED);
     return true;
   }
   return false;
@@ -1106,6 +1110,7 @@ static inline void Bytes_push(WStr **p, int64_t v, const char *where) {
   s->data[s->len] = 0;
 }
 W_RT void Bytes_push_all(WStr **p, WStr *b, const char *where);
+W_RT void Bytes_push_slice(WStr **p, WStr *b, int64_t lo, int64_t hi, const char *where);
 static inline void Bytes_set(WStr **p, int64_t i, int64_t v, const char *where) {
   if ((uint64_t)i >= (uint64_t)(*p)->len) w_panic_bytes_index(i, (*p)->len, where);
   if ((uint64_t)v > 255) w_panic_byte(v, where);
@@ -1243,6 +1248,7 @@ struct WCap {
   WRevoke *rv;                   /* the switch that can withdraw it (Revoker: its own), or NULL */
   void *to;                      /* UdpPeer: its WUdpTo */
   void *train;                   /* UdpConn, UdpListener: its WUdpTrain once QUIC runs over it, or NULL */
+  struct WKept *kept;            /* Fs: the files it keeps in memory (`cached`), or NULL */
   WCap *rnext, *rprev;           /* a socket with a switch: in w_revocable_socks, closed at revoke */
 };
 W_RT WCap *cap_new(int kind);
@@ -1362,6 +1368,8 @@ W_RT const char *w_fs_top(const char *root);
 W_RT WCap *Cap_root_folder(WCap *root, WStr *name);
 W_RT WCap *Cap_fs_under(WCap *fs, WStr *rel);
 W_RT WCap *Cap_fs_read_only(WCap *fs);
+W_RT WCap *Cap_fs_cached(WCap *fs, int64_t max);
+W_RT void w_kept_drop(struct WKept *k);
 W_RT bool Cap_fs_is_read_only(WCap *fs);
 W_RT WIo Cap_fs_read(WCap *fs, WStr *rel);
 W_RT WIo w_fs_put(WCap *fs, WStr *rel, WStr *data, int mode);
@@ -2024,6 +2032,7 @@ W_RT void w_sock_really_close(WCap *c);
 W_RT void w_sock_leave(WCap *c);
 W_RT int w_sock_closing(WCap *c);
 W_RT void w_tls_close_notify(WCap *c);
+W_RT bool w_tls_holds(WCap *c);
 W_RT void Cap_sock_close(WCap *c);
 W_RT void w_nonblock(int fd);
 W_RT int w_parse_addr(WStr *a, char *host, size_t hn, int *port);
@@ -2091,6 +2100,7 @@ W_RT void w_tls_release(WCap *c);
 W_RT void *w_tls_client_dup(void *v);
 W_RT void w_tls_client_drop(void *v);
 W_RT void w_tls_close_notify(WCap *c);
+W_RT bool w_tls_holds(WCap *c);
 W_RT int w_tls_step(WCap *c, int wr, char *buf, size_t n, int *dir, char *err, size_t en);
 W_RT int w_tls_accept(WCap *l, WCap *conn, WIo *r);
 W_RT WIo Cap_net_connect_tls(WCap *n, WStr *addr);
@@ -2329,6 +2339,7 @@ W_RT int64_t w_float_exponent(double x);
 W_RT WStr *w_hash_blocks(int64_t op, WStr *state, WStr *data, int64_t from, int64_t count);
 W_RT int64_t w_crc32(int64_t crc, WStr *data);
 W_RT WStr *w_big_mul(WStr *a, WStr *b, int64_t signs);
+W_RT WStr *w_huff_decode(WStr *raw, int64_t from, int64_t to);
 W_RT WStr *w_big_div(WStr *a, WStr *b);
 W_RT WStr *w_runtime_stats(void);
 W_TLS_FN WStr *w_panic_where(void);

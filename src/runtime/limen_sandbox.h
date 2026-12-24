@@ -1104,13 +1104,14 @@ static int w_fs_open_plain(int dfd, const char *path, int flags) {
   return openat(dfd, path, flags | O_NOFOLLOW_ANY);
 #elif defined(__linux__)
   static int none;
-  if (__atomic_load_n(&none, __ATOMIC_RELAXED)) return -1;
+  if (__atomic_load_n(&none, __ATOMIC_RELAXED)) { errno = ENOSYS; return -1; }
   struct { uint64_t flags, mode, resolve; } how = { (uint64_t)flags, 0, 0x04 | 0x08 /* RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH */ };
   long fd = syscall(SYS_openat2, dfd, path, &how, sizeof how);
   if (fd < 0 && (errno == ENOSYS || errno == EPERM)) __atomic_store_n(&none, 1, __ATOMIC_RELAXED);
   return fd < 0 ? -1 : (int)fd;
 #else
   (void)dfd; (void)path; (void)flags;
+  errno = ENOSYS;
   return -1;
 #endif
 }
@@ -1337,7 +1338,7 @@ static void w_fs_sys(WFsErr *e, const char *rel, size_t len, int err) {
 /* Open a file for reading (W_FS_READ), writing from the start or appending;
    the descriptor, or -1 with e set. A directory is not read. */
 enum { W_FS_READ, W_FS_WRITE, W_FS_APPEND };
-static int w_fs_open(const char *top, const char *root, const char *rel, size_t len, int mode, WFsErr *e) {
+static int w_fs_open_st(const char *top, const char *root, const char *rel, size_t len, int mode, struct stat *st, WFsErr *e) {
   int how = mode == W_FS_READ ? W_FS_FOLLOW : (W_FS_FOLLOW | W_FS_CREATE);
   int flags = mode == W_FS_READ ? O_RDONLY : mode == W_FS_WRITE ? (O_WRONLY | O_CREAT | O_TRUNC) : (O_WRONLY | O_CREAT | O_APPEND);
   for (int tries = 0;; tries++) {
@@ -1347,8 +1348,8 @@ static int w_fs_open(const char *top, const char *root, const char *rel, size_t 
     int err = errno;
     if (fd < 0 && err == ELOOP && tries < 8) { w_fs_at_free(&at); continue; } /* became a link: walk again */
     if (fd >= 0 && mode == W_FS_READ) {
-      struct stat st;
-      if (fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) { close(fd); fd = -1; err = EISDIR; }
+      if (fstat(fd, st) != 0) st->st_mode = 0;
+      if (S_ISDIR(st->st_mode)) { close(fd); fd = -1; err = EISDIR; }
     }
     if (fd < 0) {
       e->kind = 2;
@@ -1358,6 +1359,41 @@ static int w_fs_open(const char *top, const char *root, const char *rel, size_t 
     w_fs_at_free(&at);
     return fd;
   }
+}
+static int w_fs_open(const char *top, const char *root, const char *rel, size_t len, int mode, WFsErr *e) {
+  struct stat st;
+  return w_fs_open_st(top, root, rel, len, mode, &st, e);
+}
+/* The same for reading, and what the file is in st. Most paths have no
+   symbolic link in them, so the kernel is asked to open the whole of it in
+   one step, below the granted directory and through no link. Where it does
+   not, for any reason but that the file is not there, the walk above says
+   what the path is. The path of a file opened in one step, from the granted
+   directory, goes to `plain` if it fits in its `cap` bytes. */
+static int w_fs_open_read(const char *top, const char *root, const char *rel, size_t len, struct stat *st, char *plain, size_t cap, WFsErr *e) {
+  size_t tn = strcmp(top, "/") == 0 ? 0 : strlen(top), rn = strlen(root);
+  char path[1024];
+  if (w_fs_inside(top, root) && rn - tn + len + 2 <= sizeof path) {
+    char *norm = w_fs_norm(rel, len, e);
+    if (!norm) return -1;
+    const char *below = root + tn;
+    while (*below == '/') below++;
+    snprintf(path, sizeof path, "%s%s%s", below, *below ? "/" : "", norm);
+    int tfd = norm[0] ? w_fs_top_fd(top) : -1;
+    free(norm);
+    if (tfd >= 0) {
+      int fd = w_fs_open_plain(tfd, path, O_RDONLY | O_CLOEXEC | O_NOCTTY);
+      if (fd >= 0) {
+        if (fstat(fd, st) == 0 && !S_ISDIR(st->st_mode)) {
+          size_t n = strlen(path) + 1;
+          if (n <= cap) memcpy(plain, path, n);
+          return fd;
+        }
+        close(fd);
+      } else if (errno == ENOENT) { w_fs_missing(e, 0, rel, len); return -1; }
+    }
+  }
+  return w_fs_open_st(top, root, rel, len, W_FS_READ, st, e);
 }
 /* write all of data; 0, or an errno */
 static int w_fs_write_all(int fd, const char *data, size_t n) {

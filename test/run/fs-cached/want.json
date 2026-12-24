@@ -1,0 +1,11 @@
+{
+  "kind": "out",
+  "file": "fs-cached.lmn",
+  "grants": [
+    "fs=@FIXTURE@"
+  ],
+  "args": [],
+  "stdout": "one one bee bee one\ntwo\nsix six\nsix\nten\nten! ten! Err(Denied(\"fs: this capability is read-only\"))\nFailed(\"fs: `a.txt` does not exist\")\nback\nFailed(\"fs: `sub/b.txt` does not exist\")\nnot read Denied(\"fs: path escapes the granted directory\")\nback? back\n1080024 back back\nshort short\nback\nDenied(\"fs: revoked\")\n",
+  "stderr": "",
+  "exit": 0
+}
