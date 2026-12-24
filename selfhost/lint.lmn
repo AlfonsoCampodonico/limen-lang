@@ -28,13 +28,15 @@ use wrapping
 enum Kind {
     // a `let`, a `for` variable, a pattern's name
     Variable,
-    // a closure's parameter: a closure cannot change what it captures, so
+    // a closure's only parameter: a closure cannot change what it captures, so
     // it is handed what it works on under the name it has outside
     // (`xs.fold(acc, |acc, x| ...)`), and that is not reported as shadowing
     Closure,
     // a function's parameter
     Parameter,
-    // a group's handle, a `select` arm's name, a table test's names
+    // a group's handle, a `select` arm's name, a table test's names, and the
+    // parameters of a closure with several: whoever calls it says how many
+    // it has, so a route's `|r, p|` may leave both unused
     Other,
 }
 
@@ -279,7 +281,7 @@ fn expr(mut lt: Lint, scope: Scope, e: ast.Expr) {
         EClosure(ps, body) => {
             let mut scope = scope
             for p in ps {
-                scope = bind(mut lt, scope, p.name, p.span, Closure, [], false)
+                scope = bind(mut lt, scope, p.name, p.span, if ps.len() == 1 { Closure } else { Other }, [], false)
             }
             expr(mut lt, scope, body)
         },
