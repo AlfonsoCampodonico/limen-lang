@@ -1,0 +1,103 @@
+use quic
+
+// One address, which a server on Linux reads through a socket for each
+// thread: a second server cannot have it, clients whose own address changes
+// are still answered, whichever socket their packets then come to, and it is
+// free again once the server has stopped.
+
+// Carries one client's datagrams to the server from each of `ways` in turn,
+// changing after every 40.
+fn hop(l: UdpListener, ways: List[UdpConn], stop: Chan[()]) {
+    let client: Chan[UdpPeer] = channel(1)
+    let _ = group g until stop.recv() {
+        g.go(|| {
+            let Some(p) = client.recv() else {
+                return
+            }
+            let _ = group h {
+                for u in ways {
+                    h.go(|| {
+                        while let Ok(d) = u.recv() {
+                            let _ = p.send(d)
+                        }
+                        0
+                    })
+                }
+            }
+        })
+        let mut count = 0
+        while let Ok((d, p)) = l.recv() {
+            if count == 0 {
+                client.send(p)
+            }
+            let _ = ways[count / 40 % ways.len()].send(d)
+            count = count + 1
+        }
+    }
+}
+
+fn asks(root: Root, port: Int, n: Int) -> Result[Int, IoError] {
+    let l = root.listen.udp("127.0.0.1:0")?
+    let mut ways: List[UdpConn] = []
+    for _ in 0..<5 {
+        ways.push(root.net.udp("127.0.0.1:{port}")?)
+    }
+    let stop: Chan[()] = channel(0)
+    let mut good = 0
+    let _ = group g {
+        g.go(|| hop(l, ways, stop))
+        if let Ok(c) = quic.connect(root.net, root.clock, root.rand, "127.0.0.1:{l.port()}", ["echo"]) {
+            for i in 0..<n {
+                if let Ok(s) = c.open() {
+                    let said = "{i}".to_bytes()
+                    let _ = s.write_last(said)
+                    if let Ok(Some(b)) = s.read() && b == said {
+                        good = good + 1
+                    }
+                    s.release()
+                }
+            }
+            c.close()
+        }
+        stop.close()
+    }
+    Ok(good)
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let (cert, key) = (root.fs.read("server.pem")?, root.fs.read("server-key.pem")?)
+    let open = |port: Int| quic.listen(root.listen, root.clock, root.rand, "127.0.0.1:{port}", cert, key, ["echo"])
+    let e = open(0)?
+    let port = e.port()
+    root.stdout.print("a second server: {match open(port) {
+        Ok(_) => "has it too",
+        Err(_) => "is refused",
+    }}")
+    let stop: Chan[()] = channel(0)
+    let good = atomic(0)
+    group all {
+        all.go(|| {
+            let r = e.serve_direct_until(stop, 5s, |mut d: quic.Direct| {
+                while d.turn() {
+                    if d.stopping() {
+                        break
+                    }
+                    for (id, data) in d.asked() {
+                        d.reply(id, data, bytes([]))
+                    }
+                }
+            })
+            root.stdout.print("the server: {r}")
+        })
+        let _ = group g {
+            for _ in 0..<8 {
+                g.go(|| good.add(asks(root, port, 200) ?? 0))
+            }
+        }
+        root.stdout.print("answered: {good.get()}")
+        // the value goes to one task, and all the sockets are to stop
+        stop.send(())
+    }
+    root.stdout.print("after it: {open(port).is_ok()}")
+    Ok(())
+}

@@ -2121,6 +2121,7 @@ W_TLS_FN WStr *w_quic_seal(WStr *keys, int64_t pn, int64_t from, int64_t at, int
 W_TLS_FN WStr *w_quic_open(WStr *keys, WStr *d, int64_t from, int64_t at, int64_t end, int64_t largest, int64_t phase);
 W_RT WStr *w_udp_train(WCap *c, WStr *s, int64_t seg);
 W_RT int64_t w_udp_same(WCap *a, WCap *b);
+W_RT WCap *w_udp_again(WCap *l, int64_t n);
 W_RT WStr *w_quic(WCap *s, int64_t op, int64_t id, int64_t level, WStr *a, WStr *b, WStr *c);
 /* `--profile`: a sampling CPU profile. Every function counts its calls and
    says it is the thread's current one (W_PROF, at its start, restored as it

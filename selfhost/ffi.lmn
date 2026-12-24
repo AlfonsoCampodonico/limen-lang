@@ -298,6 +298,7 @@ fn runtime_fns() -> List[(Str, List[CTy], CTy)] {
         ("limen_udp_conn_train", [Cap("UdpConn"), Bytes, Int], Bytes),
         ("limen_udp_peer_train", [Cap("UdpPeer"), Bytes, Int], Bytes),
         ("limen_udp_same", [Cap("UdpPeer"), Cap("UdpPeer")], Int),
+        ("limen_udp_again", [Cap("UdpListener"), Int], Cap("UdpListener")),
         ("limen_fs_dir", [Cap("Fs"), Str], Str),
         ("limen_conn_idle", [Cap("Conn")], Int),
         ("limen_eprint", [Str], Unit),
