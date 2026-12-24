@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "refined-option.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Plain { port: Some(80), name: Some(\"web\"), small: Some(Some(7)) }\nPlain { port: None, name: None, small: Some(None) }\nSome(80) Some(\"web\")\ntrue Some(22) None Some(443) None\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -77,10 +77,7 @@ pub fn asked(d: database.Database) -> Result[Asked, Str] {
             Some(n) => n,
             None => "{name}-db",
         },
-        connection_limit: match spec.connection_limit {
-            Some(n) => Some(n + 0),
-            None => None,
-        },
+        connection_limit: spec.connection_limit,
         extensions: spec.extensions ?? [],
         drops: spec.deletion_policy == Some("Delete"),
         status: d.status,

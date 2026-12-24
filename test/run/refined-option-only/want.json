@@ -1,0 +1,13 @@
+{
+  "kind": "errs",
+  "file": "refined-option-only.lmn",
+  "grants": [],
+  "args": [],
+  "codes": [
+    "E0201",
+    "E0201",
+    "E0201",
+    "E0201",
+    "E0201"
+  ]
+}
