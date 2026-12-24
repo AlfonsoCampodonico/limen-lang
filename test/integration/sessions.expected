@@ -1,0 +1,50 @@
+memory
+[Ok(()), Ok(()), Ok(()), Ok(())] Ok(Some("ada")) Ok(Some("ada")) Ok(Some("ADA")) Ok(Some("ada ")) true Ok(None)
+again Ok(None) Ok(Some("ada"))
+out Ok(None) Ok(Some("ada"))
+all Ok(()) Ok(None) Ok(Some("ADA")) Ok(Some("ada "))
+nobody Ok(()) Ok(())
+ends Ok(Some("bo")) Ok(None) Ok(Some("ADA"))
+many true
+sqlite
+[Ok(()), Ok(()), Ok(()), Ok(())] Ok(Some("ada")) Ok(Some("ada")) Ok(Some("ADA")) Ok(Some("ada ")) true Ok(None)
+again Ok(None) Ok(Some("ada"))
+out Ok(None) Ok(Some("ada"))
+all Ok(()) Ok(None) Ok(Some("ADA")) Ok(Some("ada "))
+nobody Ok(()) Ok(())
+ends Ok(Some("bo")) Ok(None) Ok(Some("ADA"))
+many true
+postgres
+[Ok(()), Ok(()), Ok(()), Ok(())] Ok(Some("ada")) Ok(Some("ada")) Ok(Some("ADA")) Ok(Some("ada ")) true Ok(None)
+again Ok(None) Ok(Some("ada"))
+out Ok(None) Ok(Some("ada"))
+all Ok(()) Ok(None) Ok(Some("ADA")) Ok(Some("ada "))
+nobody Ok(()) Ok(())
+ends Ok(Some("bo")) Ok(None) Ok(Some("ADA"))
+many true
+left Some(0)
+mysql
+[Ok(()), Ok(()), Ok(()), Ok(())] Ok(Some("ada")) Ok(Some("ada")) Ok(Some("ADA")) Ok(Some("ada ")) true Ok(None)
+again Ok(None) Ok(Some("ada"))
+out Ok(None) Ok(Some("ada"))
+all Ok(()) Ok(None) Ok(Some("ADA")) Ok(Some("ada "))
+nobody Ok(()) Ok(())
+ends Ok(Some("bo")) Ok(None) Ok(Some("ADA"))
+many true
+mariadb
+[Ok(()), Ok(()), Ok(()), Ok(())] Ok(Some("ada")) Ok(Some("ada")) Ok(Some("ADA")) Ok(Some("ada ")) true Ok(None)
+again Ok(None) Ok(Some("ada"))
+out Ok(None) Ok(Some("ada"))
+all Ok(()) Ok(None) Ok(Some("ADA")) Ok(Some("ada "))
+nobody Ok(()) Ok(())
+ends Ok(Some("bo")) Ok(None) Ok(Some("ADA"))
+many true
+redis
+[Ok(()), Ok(()), Ok(()), Ok(())] Ok(Some("ada")) Ok(Some("ada")) Ok(Some("ADA")) Ok(Some("ada ")) true Ok(None)
+again Ok(None) Ok(Some("ada"))
+out Ok(None) Ok(Some("ada"))
+all Ok(()) Ok(None) Ok(Some("ADA")) Ok(Some("ada "))
+nobody Ok(()) Ok(())
+ends Ok(Some("bo")) Ok(None) Ok(Some("ADA"))
+many true
+left Many([])

@@ -31,6 +31,7 @@ use base64
 use bigint
 use hash
 use secret
+use session
 use url
 
 foreign "limen" {
@@ -2086,5 +2087,39 @@ fn row_as[T](row: Option[Row], read: fn(Row) -> Result[T, IoError]) -> Result[Op
     match row {
         Some(r) => Ok(Some(read(r)?)),
         None => Ok(None),
+    }
+}
+
+// ---------- sessions ----------
+
+// Sessions kept in the database, for `session.new`: in the table
+// `limen_sessions`, which its `setup` makes.
+pub fn sessions(pool: Chan[Db]) -> session.Store {
+    let run = |text: Str, params: List[Value]| using(pool, |db| db.exec(raw(text, params))).map(|_| ())
+    session.Store {
+        setup: || {
+            run("CREATE TABLE IF NOT EXISTS limen_sessions (id CHAR(64) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY, owner VARBINARY(255) NOT NULL, expires BIGINT NOT NULL, INDEX (owner), INDEX (expires))", [])
+        },
+        save: |id, user, expires, now| {
+            if user.len() > 255 {
+                return Err(Failed("mysql: the user of a session is at most 255 bytes"))
+            }
+            run("INSERT INTO limen_sessions (id, owner, expires) VALUES (?, ?, ?)", [Text(id), Text(user), Int(expires.value())])?
+            // Those that have expired, a few at a time. The session is kept
+            // even if this fails.
+            let _ = run("DELETE FROM limen_sessions WHERE expires <= ? LIMIT 100", [Int(now.value())])
+            Ok(())
+        },
+        find: |id| {
+            let row = using(pool, |db| db.query_one(raw("SELECT owner, expires FROM limen_sessions WHERE id = ?", [Text(id)])))?
+            let owner = |r: Row| match r.get("owner") {
+                Blob(b) => b.to_str(),
+                Text(s) => s,
+                _ => "",
+            }
+            Ok(row.map(|r| (owner(r), (r.int("expires") ?? 0) * 1ms)))
+        },
+        remove: |id| run("DELETE FROM limen_sessions WHERE id = ?", [Text(id)]),
+        remove_user: |user| run("DELETE FROM limen_sessions WHERE owner = ?", [Text(user)]),
     }
 }

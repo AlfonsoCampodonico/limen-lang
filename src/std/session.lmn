@@ -1,0 +1,162 @@
+// Who is signed in: sessions kept in a database, and the cookie that names
+// one.
+//
+//   let sessions = session.new(postgres.sessions(pool), root.rand, root.clock)
+//   sessions.setup()?                                  // makes the table
+//
+//   sessions.start(r, name, http.redirect("/"))?       // signs `name` in
+//   sessions.user(r)?                                  // Some("ada"), or None
+//   sessions.end(r, http.redirect("/login"))?          // signs out
+//   sessions.end_all(name)?                            // everywhere
+//
+// A session holds the user's name (or id) and nothing else; what a program
+// knows about the user is in its own tables. It lasts a week from signing
+// in, or `lasts`.
+//
+// What is taken care of: the browser gets 32 random bytes, of which the
+// store keeps the SHA-256, so who reads the store cannot sign in with it.
+// Signing in makes a new session and ends the browser's old one. The cookie
+// goes over HTTPS only and page scripts cannot read it. A session does not
+// count for a POST, PUT, PATCH or DELETE that a page of another site made
+// the browser send (`http.from_other_site`), so forms need no hidden token;
+// a GET must change nothing.
+//
+// Stores are `sql.sessions(db)`, `postgres.sessions(pool)`,
+// `mysql.sessions(pool)`, `redis.sessions(pool)` and, for tests and
+// programs that may forget everyone when they restart, `in_memory()`.
+use hash
+use hex
+use http
+
+// Where sessions are kept, for a store of your own. An `id` is 64 hex
+// digits.
+pub struct Store {
+    // makes what the store needs, such as its table, if it is not there
+    pub setup: fn() -> Result[(), IoError],
+    // keeps session `id` of `user` until `expires`. `now` is for removing
+    // those that have expired
+    pub save: fn(Str, Str, Int[ms], Int[ms]) -> Result[(), IoError],
+    // the user of session `id`, and when it expires
+    pub find: fn(Str) -> Result[Option[(Str, Int[ms])], IoError],
+    pub remove: fn(Str) -> Result[(), IoError],
+    // removes every session of a user
+    pub remove_user: fn(Str) -> Result[(), IoError],
+}
+
+pub struct Sessions {
+    store: Store,
+    rand: Rand,
+    clock: Clock,
+    lasts: Int[ms],
+    secure: Bool,
+    trusted: List[Str],
+}
+
+// Sessions kept in `store`, which end `lasts` after signing in. `secure:
+// false` is for a program served over plain HTTP other than on localhost;
+// `trusted` are the other sites that may post to this one, such as
+// `["https://admin.example.com"]`.
+pub fn new(store: Store, rand: Rand, clock: Clock, lasts: Int[ms] = 7d, secure: Bool = true, trusted: List[Str] = []) -> Sessions {
+    Sessions { store, rand, clock, lasts, secure, trusted }
+}
+
+// Make what the store needs, such as its table. Call it when the program
+// starts; it does nothing when all is there.
+pub fn setup(self: Sessions) -> Result[(), IoError] {
+    (self.store.setup)()
+}
+
+// The user signed in on the browser that sent `r`. None when nobody is, when
+// the session has ended, and for a request that another site's page made the
+// browser send.
+pub fn user(self: Sessions, r: http.Request) -> Result[Option[Str], IoError] {
+    if http.from_other_site(r, self.trusted) {
+        return Ok(None)
+    }
+    let Some(id) = self.id(r) else { return Ok(None) }
+    match (self.store.find)(id)? {
+        Some((user, expires)) if expires > self.clock.now_ms() => Ok(Some(user)),
+        _ => Ok(None),
+    }
+}
+
+// Sign `user` in: `answer`, with the cookie of a new session. The one the
+// browser had ends. The answer is a 403 page instead when another site's
+// page made the browser send the request, which could otherwise sign a
+// visitor in as somebody else.
+pub fn start(self: Sessions, r: http.Request, user: Str, answer: http.Response) -> Result[http.Response, IoError] {
+    if http.from_other_site(r, self.trusted) {
+        return Ok(refusal())
+    }
+    let token = hex.encode(self.rand.bytes(32))
+    let now = self.clock.now_ms()
+    (self.store.save)(kept(token), user, now + self.lasts, now)?
+    if let Some(old) = self.id(r) {
+        (self.store.remove)(old)?
+    }
+    Ok(answer.with_cookie(self.cookie(), token, lasts: self.lasts, secure: self.secure))
+}
+
+// Sign out: `answer`, telling the browser to forget the session, which
+// ends. A 403 page instead for another site's request.
+pub fn end(self: Sessions, r: http.Request, answer: http.Response) -> Result[http.Response, IoError] {
+    if http.from_other_site(r, self.trusted) {
+        return Ok(refusal())
+    }
+    if let Some(id) = self.id(r) {
+        (self.store.remove)(id)?
+    }
+    Ok(answer.without_cookie(self.cookie(), secure: self.secure))
+}
+
+// End every session of `user`, on all their browsers: after a change of
+// password, or when the user is removed. `start` a new one for the browser
+// that asked.
+pub fn end_all(self: Sessions, user: Str) -> Result[(), IoError] {
+    (self.store.remove_user)(user)
+}
+
+fn refusal() -> http.Response {
+    http.error_page(403, "This form came from another site.")
+}
+
+// Browsers take a cookie whose name starts with `__Host-` only from the
+// site itself over HTTPS, so a subdomain cannot plant one.
+fn cookie(self: Sessions) -> Str {
+    if self.secure { "__Host-session" } else { "session" }
+}
+
+// What the store calls the session of the browser that sent `r`.
+fn id(self: Sessions, r: http.Request) -> Option[Str] {
+    r.cookie(self.cookie()).flat_map(|t| if t.len() == 64 { Some(kept(t)) } else { None })
+}
+
+fn kept(token: Str) -> Str {
+    hash.sha256_hex(token.to_bytes())
+}
+
+// Sessions kept in this program's memory: they are gone when it stops, and
+// no other copy of the program knows them.
+pub fn in_memory() -> Store {
+    let all: Shared[Map[Str, (Str, Int[ms])]] = shared(map())
+    Store {
+        setup: || Ok(()),
+        save: |id, user, expires, now| {
+            all.update(|m| {
+                let mut m = m.filter(|_, s| s.1 > now)
+                m[id] = (user, expires)
+                m
+            })
+            Ok(())
+        },
+        find: |id| Ok(all.get().get(id)),
+        remove: |id| {
+            all.update(|m| m.filter(|k, _| k != id))
+            Ok(())
+        },
+        remove_user: |user| {
+            all.update(|m| m.filter(|_, s| s.0 != user))
+            Ok(())
+        },
+    }
+}

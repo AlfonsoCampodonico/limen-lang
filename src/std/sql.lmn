@@ -24,6 +24,7 @@
 // database has been moved; ATTACH (and VACUUM, which attaches) is turned
 // off, so SQL cannot open other files; URI filenames and extensions stay
 // off; temporary tables live in memory.
+use session
 
 // ---------- SQLite's C API, as much as this module needs ----------
 
@@ -767,5 +768,33 @@ fn row_as[T](row: Option[Row], read: fn(Row) -> Result[T, IoError]) -> Result[Op
     match row {
         Some(r) => Ok(Some(read(r)?)),
         None => Ok(None),
+    }
+}
+
+// ---------- sessions ----------
+
+// Sessions kept in the database, for `session.new`: in the table
+// `limen_sessions`, which its `setup` makes.
+pub fn sessions(db: Db) -> session.Store {
+    let run = |text: Str, params: List[Value]| db.exec(raw(text, params)).map(|_| ())
+    session.Store {
+        setup: || {
+            run("CREATE TABLE IF NOT EXISTS limen_sessions (id TEXT PRIMARY KEY, owner TEXT NOT NULL, expires INTEGER NOT NULL) WITHOUT ROWID", [])?
+            run("CREATE INDEX IF NOT EXISTS limen_sessions_owner ON limen_sessions (owner)", [])?
+            run("CREATE INDEX IF NOT EXISTS limen_sessions_expires ON limen_sessions (expires)", [])
+        },
+        save: |id, user, expires, now| {
+            run("INSERT INTO limen_sessions (id, owner, expires) VALUES (?, ?, ?)", [Text(id), Text(user), Int(expires.value())])?
+            // Those that have expired, a few at a time. The session is kept
+            // even if this fails.
+            let _ = run("DELETE FROM limen_sessions WHERE id IN (SELECT id FROM limen_sessions WHERE expires <= ? LIMIT 100)", [Int(now.value())])
+            Ok(())
+        },
+        find: |id| {
+            let row = db.query_one(raw("SELECT owner, expires FROM limen_sessions WHERE id = ?", [Text(id)]))?
+            Ok(row.map(|r| (r.text("owner") ?? "", (r.int("expires") ?? 0) * 1ms)))
+        },
+        remove: |id| run("DELETE FROM limen_sessions WHERE id = ?", [Text(id)]),
+        remove_user: |user| run("DELETE FROM limen_sessions WHERE owner = ?", [Text(user)]),
     }
 }

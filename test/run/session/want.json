@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "session.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "memory\nOk(()) Ok(())\n303 __Host-session 79 [\"Max-Age=604800\", \"Path=/\", \"Secure\", \"HttpOnly\", \"SameSite=Lax\"]\nOk(Some(\"ada\")) Ok(Some(\"ada\")) Ok(Some(\"bo\")) Ok(None) Ok(None) Ok(None) Ok(None)\nOk(None) Ok(None) Ok(Some(\"ada\"))\n403 no cookie 9 [], 403 no cookie 9 [], Ok(Some(\"ada\"))\nOk(Some(\"ada\"))\nOk(None) Ok(Some(\"ada\")) false\n303 __Host-session 15 [\"Max-Age=0\", \"Path=/\", \"Secure\", \"HttpOnly\", \"SameSite=Lax\"] Ok(None) Ok(Some(\"ada\"))\n303 __Host-session 15 [\"Max-Age=0\", \"Path=/\", \"Secure\", \"HttpOnly\", \"SameSite=Lax\"]\nOk(()) Ok(None) Ok(Some(\"bo\"))\n303 session 72 [\"Max-Age=1\", \"Path=/\", \"HttpOnly\", \"SameSite=Lax\"]\nOk(Some(\"cy\")) Ok(None) Ok(Some(\"bo\"))\nsqlite\nOk(()) Ok(())\n303 __Host-session 79 [\"Max-Age=604800\", \"Path=/\", \"Secure\", \"HttpOnly\", \"SameSite=Lax\"]\nOk(Some(\"ada\")) Ok(Some(\"ada\")) Ok(Some(\"bo\")) Ok(None) Ok(None) Ok(None) Ok(None)\nOk(None) Ok(None) Ok(Some(\"ada\"))\n403 no cookie 9 [], 403 no cookie 9 [], Ok(Some(\"ada\"))\nOk(Some(\"ada\"))\nOk(None) Ok(Some(\"ada\")) false\n303 __Host-session 15 [\"Max-Age=0\", \"Path=/\", \"Secure\", \"HttpOnly\", \"SameSite=Lax\"] Ok(None) Ok(Some(\"ada\"))\n303 __Host-session 15 [\"Max-Age=0\", \"Path=/\", \"Secure\", \"HttpOnly\", \"SameSite=Lax\"]\nOk(()) Ok(None) Ok(Some(\"bo\"))\n303 session 72 [\"Max-Age=1\", \"Path=/\", \"HttpOnly\", \"SameSite=Lax\"]\nOk(Some(\"cy\")) Ok(None) Ok(Some(\"bo\"))\n[Some(\"bo\"), Some(\"di\")] false\nErr(Failed(\"sql: prepare: no such table: limen_sessions\"))\n",
+  "stderr": "",
+  "exit": 0
+}

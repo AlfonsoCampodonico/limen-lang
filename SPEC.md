@@ -3183,6 +3183,7 @@ The standard library is checked like a dependency. `src/std/limen.toml` lists th
 | `grpc` | `net`, `listen` (`serve_forever`) and `clock` (deadlines) |
 | `crypto` | `rand` (keys and nonces); trusted with the runtime's own helper, which calls OpenSSL as TLS does |
 | `password` | `rand` (salts) |
+| `session` | `rand` (ids) and `clock` (when they end) |
 | `protobuf` | nothing: pure; trusted with the runtime's own helper for a `Float`'s bits |
 | `metrics` | `clock`, for `instrument` alone, which times requests; trusted with the same helper for a `Float`'s bits, to keep one in an `Atomic`, and with the runtime's own numbers (tasks, memory, CPU time, descriptors) for `runtime` |
 | `trace` | `clock` (a span's times), `rand` (its ids) and `net` (`otlp_http`, `otlp_grpc` and a span's `request`), and what a Logger holds (`stdout`, `stderr`, `fs`), for `span.logger`; nothing trusted |
@@ -4124,6 +4125,41 @@ fn sign_in(db: sql.Db, name: Str, given: secret.Secret[Str]) -> Result[Bool, IoE
 ```
 
 The settings are one of those OWASP gives as a minimum for scrypt: 32 MB and about a sixth of a second for each check. As many run at once as the program has cores (the container's CPU limit, or `LIMEN_THREADS`), so a program with two cores uses up to 64 MB for them however many people sign in; the others wait their turn without holding up other tasks.
+
+### session
+
+Who is signed in: sessions kept in a database, and the cookie that names one. A session holds the user's name or id and nothing else.
+
+| Item | Meaning |
+| --- | --- |
+| `new(store, rand, clock, lasts: Int[ms] = 7d, secure = true, trusted: List[Str] = []) -> Sessions` | sessions kept in `store`, which end `lasts` after signing in. `secure: false` is for a program served over plain HTTP other than on localhost; `trusted` are other sites that may post to this one (`"https://admin.example.com"`) |
+| `s.setup() -> Result[(), IoError]` | makes the store's table if it is not there. For a program to call when it starts, also when many copies start at once |
+| `s.user(r) -> Result[Option[Str], IoError]` | the user signed in on the browser that sent request `r` |
+| `s.start(r, user, answer) -> Result[http.Response, IoError]` | signs `user` in: `answer` with a new session's cookie. The browser's old session ends |
+| `s.end(r, answer) -> Result[http.Response, IoError]` | signs out: the session ends, and `answer` has the browser forget it |
+| `s.end_all(user) -> Result[(), IoError]` | ends the user's sessions on every browser, after a change of password say |
+| `sql.sessions(db)`, `postgres.sessions(pool)`, `mysql.sessions(pool)`, `redis.sessions(pool)`, `in_memory()` | stores. The databases keep a table `limen_sessions`; Redis, keys that start with `limen:session`; `in_memory` forgets everyone when the program stops |
+| `struct Store { setup, save, find, remove, remove_user }` | functions, for a store of your own |
+
+```
+use http
+use postgres
+use session
+
+fn routes(sessions: session.Sessions, or_500: fn(Result[http.Response, IoError]) -> http.Response) -> List[http.Route] {
+    [
+        http.on("GET /", |r, p| or_500(sessions.user(r).map(|user| match user {
+            Some(name) => http.text(200, "hello {name}"),
+            None => http.redirect("/login"),
+        }))),
+        http.on("POST /logout", |r, p| or_500(sessions.end(r, http.redirect("/login")))),
+    ]
+}
+```
+
+- The browser gets 32 random bytes in a cookie that goes over HTTPS only and that page scripts cannot read. The store keeps their SHA-256, so who reads it cannot sign in with what is there.
+- **Other sites' forms.** For a POST, PUT, PATCH or DELETE that another site's page made the browser send (`http.from_other_site`), `user` is `None`, and `start` and `end` answer 403. So forms need no hidden token. A GET is not checked, and must change nothing.
+- Each `start` also removes some of the sessions that have expired, so the table does not grow for good.
 
 ### csv
 

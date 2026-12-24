@@ -1,0 +1,74 @@
+// The `session` module, on sessions in memory and in SQLite. The stores for
+// Postgres, MySQL and Redis are in test/integration/sessions.lmn.
+use http
+use session
+use sql
+
+fn send(method: Str, cookie: Str, site: Str = "same-origin") -> http.Request {
+    http.new_request(method, "/", [http.Header { name: "Cookie", value: "a=b; {cookie}" }, http.Header { name: "Sec-Fetch-Site", value: site }, http.Header { name: "Origin", value: "https://admin.example.com" }])
+}
+
+fn cookie(r: Result[http.Response, IoError]) -> Str {
+    match r {
+        Ok(r) => (r.header("set-cookie") ?? "none").split(";")[0],
+        Err(e) => e.message(),
+    }
+}
+
+fn shown(r: Result[http.Response, IoError]) -> Str {
+    match r {
+        Ok(r) => {
+            let c = r.header("set-cookie") ?? "no cookie"
+            "{r.status} {c.split("=")[0]} {(c.split(";").first() ?? "").len()} {c.split("; ").skip(1)}"
+        },
+        Err(e) => e.message(),
+    }
+}
+
+fn try_it(rand: Rand, clock: Clock, say: fn(Str), store: session.Store) {
+    let s = session.new(store, rand, clock)
+    let home = http.redirect("/")
+    say("{s.setup()} {s.setup()}")
+    say(shown(s.start(send("POST", ""), "ada", home)))
+    let ada = cookie(s.start(send("POST", ""), "ada", home))
+    let phone = cookie(s.start(send("POST", ""), "ada", home))
+    let bo = cookie(s.start(send("POST", ""), "bo", home))
+    let who = |c: Str| s.user(send("POST", c))
+    say("{who(ada)} {who(phone)} {who(bo)} {who("")} {who("__Host-session=")} {who(ada + "0")} {who("session=" + ada.split("=")[1])}")
+    // another site's page
+    say("{s.user(send("POST", ada, "cross-site"))} {s.user(send("DELETE", ada, "same-site"))} {s.user(send("GET", ada, "cross-site"))}")
+    say("{shown(s.start(send("POST", ada, "cross-site"), "eve", home))}, {shown(s.end(send("POST", ada, "cross-site"), home))}, {who(ada)}")
+    let friend = session.new(store, rand, clock, trusted: ["https://admin.example.com"])
+    say("{friend.user(send("POST", ada, "same-site"))}")
+    // signing in again ends the session before
+    let again = cookie(s.start(send("POST", ada), "ada", home))
+    say("{who(ada)} {who(again)} {again == ada}")
+    say("{shown(s.end(send("POST", again), home))} {who(again)} {who(phone)}")
+    say("{shown(s.end(send("POST", ""), home))}")
+    say("{s.end_all("ada")} {who(phone)} {who(bo)}")
+    // over plain HTTP, and for a short time
+    let short = session.new(store, rand, clock, lasts: 500ms, secure: false)
+    say(shown(short.start(send("POST", ""), "cy", home)))
+    let cy = cookie(short.start(send("POST", ""), "cy", home))
+    let before = short.user(send("GET", cy))
+    clock.sleep(600ms)
+    say("{before} {short.user(send("GET", cy))} {who(bo)}")
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let say = |s: Str| root.stdout.print(s)
+    say("memory")
+    try_it(root.rand, root.clock, say, session.in_memory())
+    say("sqlite")
+    let db = sql.memory()?
+    try_it(root.rand, root.clock, say, sql.sessions(db))
+    // the token itself is not kept, and sessions that expired go when another starts
+    let s = session.new(sql.sessions(db), root.rand, root.clock)
+    let last = cookie(s.start(send("POST", ""), "di", http.redirect("/"))).split("=")[1]
+    let rows = db.query(sql"SELECT id, owner FROM limen_sessions ORDER BY owner")?
+    say("{rows.map(|r| r.text("owner"))} {rows.any(|r| r.text("id") == Some(last))}")
+    // a store that fails is an error, not a visitor nobody knows
+    db.exec(sql"DROP TABLE limen_sessions")?
+    say("{s.user(send("GET", "__Host-session={last}"))}")
+    Ok(())
+}
