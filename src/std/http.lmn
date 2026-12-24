@@ -1753,6 +1753,21 @@ pub fn header(self: Raw, name: Str) -> Option[Str] {
     None
 }
 
+// All the headers, in their order.
+pub fn headers(self: Raw) -> List[Header] {
+    let bs = self.text.to_bytes()
+    let mut out: List[Header] = []
+    let mut at = self.heads
+    while at < self.end {
+        let colon = token_end(bs, at, self.end)
+        let stop = field_end(bs, colon, self.end)
+        let (from, to) = trimmed(bs, colon + 1, stop)
+        out.push(Header { name: self.text.slice(at, colon), value: self.text.slice(from, to) })
+        at = stop + 2
+    }
+    out
+}
+
 // Where a raw handler's answer goes: one `send`, `send_with` or
 // `send_message`. A handler that sends nothing, or something that cannot go
 // out (a bad header or status), has 500 sent for it; sending twice panics.
@@ -1934,19 +1949,37 @@ fn flush(c: Conn, mut out: Bytes, limits: Option[Server]) -> Bool {
     if out.len() == 0 {
         return true
     }
-    let sent = write_by(c, out.to_str(), deadline(limits, |s| s.write_ms)).is_ok()
+    let sent = match limits {
+        Some(s) if s.write_ms > 0ms => c.write_within(s.clock, s.write_ms, out.to_str()),
+        _ => c.write(out.to_str()),
+    }.is_ok()
     out = "".to_bytes()
     sent
 }
 
 fn raw_loop(c: Conn, limits: Option[Server], told: Told, handler: fn(Raw, mut Reply), answered: Atomic) -> Int {
+    // All connections share `handler`, and a count of who holds it. This one
+    // is the connection's own, so that each request changes only its count:
+    // one that every processor writes would be the limit of a big machine.
+    let mine = |r: Raw, mut out: Reply| handler(r, mut out)
     let mut out = "".to_bytes()   // answers not sent yet
     while true {
         // the first bytes of a request, as in `conn_loop`
         let first = answered.get() == 0
-        let mut by = if first { deadline(limits, |s| s.head_ms) } else { deadline(limits, |s| s.idle_ms) }
+        let mut by: By = None
         let mut timed = first   // `by` is when this request's head must be in
-        let mut text = match first_bytes(c, by, limits, told, first) {
+        let came = if first {
+            by = deadline(limits, |s| s.head_ms)
+            first_bytes(c, by, limits, told, true)
+        } else if told.is_some() {
+            first_bytes(c, deadline(limits, |s| s.idle_ms), limits, told, false)
+        } else {
+            match limits {
+                Some(s) if s.idle_ms > 0ms => c.read_within(s.clock, s.idle_ms),
+                _ => c.read(),
+            }
+        }
+        let mut text = match came {
             Ok(more) => more,
             Err(_) => "",
         }
@@ -1993,7 +2026,7 @@ fn raw_loop(c: Conn, limits: Option[Server], told: Told, handler: fn(Raw, mut Re
             let head_only = raw.method_is("HEAD")
             let reply = match catch(|| {
                 let mut reply = Reply { out: "".to_bytes(), keep, head_only, sent: false }
-                handler(raw, mut reply)
+                mine(raw, mut reply)
                 reply
             }) {
                 Ok(r) if r.sent => r,
@@ -2048,6 +2081,10 @@ fn raw_body(c: Conn, scan: Scan, mut text: Str, mut at: Int, mut out: Bytes, lim
         }
         return Ok(with_body(scan, text.slice(start, at)))
     }
+    if scan.chunked && let Some((body, end)) = chunks_in(text.to_bytes(), start) {
+        at = end
+        return Ok(with_body(scan, body))
+    }
     if !flush(c, mut out, limits) {
         return Err(bad("the connection failed"))
     }
@@ -2061,6 +2098,47 @@ fn raw_body(c: Conn, scan: Scan, mut text: Str, mut at: Int, mut out: Bytes, lim
     text = after
     at = 0
     Ok(with_body(scan, body))
+}
+
+// The chunked body that starts at `at`, and where it ends, if all of it is in
+// `bs` and it is as plain as most are: no extensions and no trailers. None
+// leaves it to `read_chunked`, which also says what is wrong with one.
+fn chunks_in(bs: Bytes, at: Int) -> Option[(Str, Int)] {
+    let n = bs.len()
+    let mut body = "".to_bytes()
+    let mut p = at
+    while true {
+        let from = p
+        let mut size = 0
+        while p < n && p - from < 9 && bs[p] != 13 {
+            let d = hex.digit(bs[p])
+            if d < 0 {
+                return None
+            }
+            size = size * 16 + d
+            p = p + 1
+        }
+        if p == from || p + size + 4 > n || bs[p] != 13 || bs[p + 1] != 10 {
+            return None
+        }
+        p = p + 2 + size
+        if bs[p] != 13 || bs[p + 1] != 10 {
+            return None
+        }
+        if size == 0 {
+            return Some((body.to_str(), p + 2))
+        }
+        if body.is_empty() {
+            body = bs.slice(p - size, p)
+        } else {
+            body.push_all(bs.slice(p - size, p))
+        }
+        if body.len() > max_body() {
+            return None
+        }
+        p = p + 2
+    }
+    None
 }
 
 fn with_body(scan: Scan, body: Str) -> Scan {

@@ -182,6 +182,7 @@ W_TLS_FN void w_caught_at(char *where);
    deep, is freed with constant stack. Dropping never waits, so the queue
    can be the thread's. */
 typedef struct { int64_t rc, len, cap; void *data; } WListAny;
+extern WListAny w_no_list;  /* the list `[]` of every type: immortal, so its first change copies it */
 typedef struct { int64_t rc, len, n, cap, icap; void *keys, *vals, *live, *idx; } WMapAny;
 W_TLS_FN void w_release(void *o);
 W_RT void w_catch_init(WCatch *c);
@@ -1521,6 +1522,28 @@ W_RT void w_frame_init(void **frame, WFiber *f);
 #error "Limen fibers need arm64 or x86_64"
 #endif
 
+struct WTimers;
+typedef struct WTimer {
+  int64_t at;                           /* monotonic deadline, ns */
+  int64_t seq;                          /* orders timers due at the same time: the one set first */
+  int64_t pos;                          /* index in the heap, -1 when not in it */
+  struct WTimers *in;                   /* whose heap it was put in */
+  WFiber *f; struct WSel *sel; int idx; /* claim sel (fired = idx), then wake f */
+  bool quiet;                           /* not what keeps a program alive (w_tm_pending): the wait it limits is */
+  void (*fire)(void *); void *arg;      /* or call fire(arg) */
+} WTimer;
+/* A heap of timers, the earliest first. Each worker has one, for what its
+   tasks set, and rings them itself; the monitor does it for a worker that
+   is busy with one long task. */
+typedef struct WTimers {
+  pthread_mutex_t mu;
+  WTimer **heap;
+  int64_t n, cap, seq;
+  int64_t loud;                         /* those not `quiet` (atomic) */
+  int64_t next;                         /* when the earliest is due, W_NEVER if none (atomic) */
+} WTimers;
+#define W_NEVER INT64_MAX
+
 #define W_RQ 256
 #define W_GLOBAL_EVERY 61
 #define W_NEXT_STREAK 64
@@ -1536,15 +1559,26 @@ typedef struct WWorker {
   WFiber *rq[W_RQ];
   WFiber *runnext;                      /* the fiber this worker readied last, run before the ring (atomic) */
   int next_streak;                      /* fibers run from runnext in a row (owner only) */
-  int64_t fd_waits;                     /* see w_io_waiting */
   WFiber *yielded;                      /* fibers that stepped aside (w_yield), linked by next, under yielded_lock (read
                                            without it to see there is work); one that `stays` is resumed by this
                                            worker, since a task changes threads only where it waits */
   WFiber *yielded_last;                 /* the last of them, while there is one */
   int yielded_lock;
-  uint32_t tick;                        /* fibers run (owner only): every W_GLOBAL_EVERY, one that is not from the ring */
+  uint32_t tick;                        /* rounds of w_find_work (owner only): every W_GLOBAL_EVERY, one that is not from the ring */
   char *pool; int npool;                /* default-size stacks of finished fibers, kept for reuse (owner only) */
+  int64_t spin_ns;                      /* how long it is worth looking for work before sleeping (owner only) */
+  uint32_t slept;                       /* times it went to sleep (owner only) */
+  int64_t looked_at, task_ns;           /* when it last asked its poller, and what a fiber has taken since, on average (owner only) */
+  uint32_t looked_ran;                  /* `ran` at that time (owner only) */
+  /* what other threads look at, away from the rest */
+  _Alignas(64) int state;               /* W_AWAKE, W_ASLEEP or W_TOLD */
+  uint32_t ran;                         /* fibers run: the monitor sees by it that one takes long */
+  int poll_fd, kick_fd;                 /* its poller, and the eventfd in it that gets it out of there */
+  WTimers tm;                           /* the timers set by the tasks it ran */
+  _Alignas(64) int64_t fds;             /* sockets its poller watches */
+  int64_t fd_waits;                     /* tasks that wait on one of them, see w_io_waiting */
 } WWorker;
+enum { W_AWAKE, W_ASLEEP, W_TOLD };
 
 #define W_MAX_WORKERS 256
 extern WWorker *w_workers[W_MAX_WORKERS];
@@ -1553,12 +1587,10 @@ extern __thread WWorker *w_self_tls;
 extern pthread_mutex_t w_global_mu;  /* global queue, for wakeups from non-workers */
 extern WFiber *w_global_head, *w_global_tail;
 W_RT int w_any_work(void);  /* some queue holds a runnable fiber */
-extern pthread_mutex_t w_idle_mu;
-extern pthread_cond_t w_idle_cv;
 extern int64_t w_nidle;
 extern int64_t w_nspinning;  /* workers looking for work before they sleep */
 extern int64_t w_io_waiters;  /* fibers parked on sockets */
-extern int64_t w_tm_count;  /* pending timers (sleeps, timeouts, deadlines) */
+W_RT int w_tm_pending(void);  /* some timer (a sleep, a timeout, a deadline) will ring */
 extern int w_main_done;
 W_RT int w_tm_advance(void);
 extern size_t w_stack_size;  /* reserved lazily, so 10k tasks are cheap */
@@ -1584,7 +1616,7 @@ W_RT WFiber *w_steal(WWorker *me, WWorker *v, int steal_next);
 W_RT void w_global_push(WFiber *first, WFiber *last, int64_t n);
 W_RT WFiber *w_global_pop(void);
 W_RT WFiber *w_find_work(WWorker *w, int steal_next);
-W_RT WFiber *w_spin(WWorker *w, int is_main, int counted);
+W_RT WFiber *w_spin(WWorker *w, int is_main, int counted, int *looked);
 W_RT void w_sched_loop(WWorker *w, int is_main);
 W_RT void w_yield(void);
 #define W_SPAWN_YIELD 256
@@ -1755,32 +1787,14 @@ static inline int w_tok_claim(WSel *tok, int idx) {
 }
 static inline int w_tok_fired(WSel *tok) { return __atomic_load_n(&tok->fired, __ATOMIC_ACQUIRE); }
 
-typedef struct WTimer {
-  int64_t at;                           /* monotonic deadline, ns */
-  int64_t seq;                          /* orders timers due at the same time: the one set first */
-  int64_t pos;                          /* index in the heap, -1 when not in it */
-  WFiber *f; WSel *sel; int idx;        /* claim sel (fired = idx), then wake f */
-  void (*fire)(void *); void *arg;      /* or call fire(arg) */
-} WTimer;
-
-extern pthread_mutex_t w_tm_mu;
-extern pthread_cond_t w_tm_cv;
-extern WTimer **w_tm_heap;
-extern int64_t w_tm_n, w_tm_cap, w_tm_seq;
-extern pthread_once_t w_tm_once;
+extern WTimers w_tm_main;  /* those set outside the workers, and all of them on virtual time and in the builds with one thread */
 /* fuzz tests (std's prop module, `limen test --fuzz`) */
 W_RT void w_fuzz_start(const char *dir, const char *worker, int64_t ns, int64_t execs, const char *corpus);
 W_RT int64_t w_fuzz(int64_t what, WStr *b);
 W_RT WStr *w_fuzz_bytes(int64_t what, int64_t i);
 W_RT int64_t w_mono_ns(void);
 W_RT int64_t w_deadline_ms(int64_t ms);
-W_RT void w_tm_swap(int64_t i, int64_t j);
-W_RT int w_tm_before(WTimer *a, WTimer *b);
-W_RT void w_tm_up(int64_t i);
-W_RT void w_tm_down(int64_t i);
-W_RT void w_tm_unlink(WTimer *t);
 W_RT void *w_timer_thread(void *arg);
-W_RT void w_tm_start(void);
 W_RT void w_tm_add(WTimer *t);
 W_RT int w_tm_advance(void);
 W_RT void w_tm_remove(WTimer *t);
@@ -1979,18 +1993,25 @@ struct addrinfo;   /* no sockets, so no poller */
 #include <sys/syscall.h>
 #endif
 
-extern int w_poll_fd;
-extern pthread_once_t w_poll_once;
 
 /* Per-descriptor waiters: one reader slot and one writer slot. Each
-   descriptor is registered once, edge-triggered, for both directions; an
-   event with nobody waiting sets a ready flag, so a task that registers
-   just after the event still sees it. */
-#define W_MAX_FD 65536
-typedef struct { WFiber *r, *w; WSel *rt, *wt; uint8_t rready, wready, registered, ended; int lock; } WFdState;
-extern WFdState w_fds[W_MAX_FD];
+   descriptor is registered once, edge-triggered, for both directions, with
+   the poller of one worker (`home`), which runs the tasks that wait on it
+   unless another takes them; an event with nobody waiting sets a ready
+   flag, so a task that registers just after the event still sees it. The
+   states come in blocks, made as the numbers are first used. */
+#define W_FD_BLOCK 65536
+#define W_FD_BLOCKS 64
+#define W_MAX_FD (W_FD_BLOCK * W_FD_BLOCKS)
+struct WFdTimer;
+typedef struct {
+  WFiber *r, *w; WSel *rt, *wt;
+  struct WFdTimer *tm[2];               /* the deadlines of the reader and the writer, once one had any */
+  uint8_t rready, wready, registered, ended;
+  int16_t home;                         /* the worker's number, and one more; 0 if not chosen yet */
+  int lock;
+} WFdState;
 W_RT void w_fd_event(int fd, int readable, int writable);
-W_RT void w_poll_start(void);
 W_RT int w_wait_fd(int fd, int write);
 W_RT int w_wait_fd_until(int fd, int write, int64_t at);
 W_RT void w_fd_wake_all(int fd);
@@ -2268,6 +2289,8 @@ W_RT uint32_t w_mmio_virtual(void);
 W_RT void w_mmio_feed(uint32_t at, uint32_t v, const char *where);
 W_RT WStr *w_mmio_writes(uint32_t at, const char *where);
 W_RT int64_t w_float_bits(double x);
+W_RT int64_t w_float_digits(double x);
+W_RT int64_t w_float_exponent(double x);
 W_RT WStr *w_hash_blocks(int64_t op, WStr *state, WStr *data, int64_t from, int64_t count);
 W_RT int64_t w_crc32(int64_t crc, WStr *data);
 W_RT WStr *w_big_mul(WStr *a, WStr *b, int64_t signs);

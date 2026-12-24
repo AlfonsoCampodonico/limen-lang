@@ -4,6 +4,8 @@ fn app(r: http.Raw, mut out: http.Reply) {
     if r.path_is("/boom") {
         let xs: List[Int] = []
         out.send(200, "text/plain", "{xs[1]}")
+    } else if r.path_is("/headers") {
+        out.send(200, "text/plain", "{r.headers().map(|h| "{h.name}={h.value};")}")
     } else if r.path_is("/silent") {
         ()
     } else if r.path_is("/twice") {
@@ -73,6 +75,7 @@ fn main(root: Root) -> Result[(), IoError] {
         t(["GET /ok HTTP/1.1\r\n\r\nGET /f HTTP/1.1\r\nContent-Length : 5\r\n\r\n"])
         t(["POST /g HTTP/1.1\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n"])
         t(["GET /h HTTP/1.1\r\nA: b\nC: d\r\n\r\n"])
+        t(["GET /headers HTTP/1.1\r\nHost: x\r\nEmpty:\r\nA:b\r\nA: \t c \r\n\r\nGET /headers HTTP/1.1\r\nConnection: close\r\n\r\n"])
         out.print(talk(root.net, clock, limited.port(), ["GET /slow HTTP/1.1\r\n"]))
         out.print(talk(root.net, clock, limited.port(), []))
         stop.close()

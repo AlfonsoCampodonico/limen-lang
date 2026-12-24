@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "json-encode-direct.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "{\"a\":-9223372036854775808,\"flag\":false,\"x\":0.30000000000000004,\"y\":0.1,\"small\":255,\"wide\":5,\"s\":\"tab\\t \\\"q\\\" \\\\ é \\u0001\",\"any\":{\"k\":[null,1.5]},\"lanes\":[1,-2,3,-4],\"pair\":[7,\"seven\"],\"empty\":{}}\ntrue\n{\"third\":true} true\n{\"first\":1,\"third\":false,\"fourth\":[]} true\n{\"second\":\"b\",\"third\":false,\"fourth\":[1,2]} true\n{\"first\":1,\"second\":\"\",\"third\":true} true\n{} true\n{\"only\":1} true\n{\"other\":{}} true\n{\"only\":2,\"other\":{\"inner\":true}} true\n{\"a \\\"quoted\\\"\\n key, longer than eight\":\"k\",\"añadido\":1,\"last\":2} true\n[\"Point\",{\"Circle\":1.5},{\"Box\":[1,\"b,\",[true,false]]},{\"Wrapped\":null},{\"Wrapped\":{\"third\":true}}] true\n{\"rows\":[[],[null,1],[2]],\"by_name\":{\"x\\n\":{},\"y\":{\"p\":\"Point\",\"c\":{\"Circle\":0}}},\"days\":[\"day 1\",\"day 2\"],\"maybe\":null,\"none\":[],\"nothing\":{}} true\n3 \"s\" true 1e+300 null [1,false]\nnull 4 {}\ntrue 206046\ntrue\n0\n",
+  "stderr": "",
+  "exit": 0
+}

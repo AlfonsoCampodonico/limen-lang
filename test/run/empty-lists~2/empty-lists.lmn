@@ -1,0 +1,71 @@
+// `[]` and `bytes([])` are one object each, shared by all that hold it: what
+// is done to one of them must not show in another.
+struct Cart {
+    items: List[Str],
+    sizes: List[Int],
+}
+
+fn empty() -> List[Int] {
+    []
+}
+
+fn fill(mut xs: List[Int], n: Int) {
+    for i in 0..<n {
+        xs.push(i)
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let mut a: List[Int] = []
+    let mut b = a
+    let c = a
+    a.push(1)
+    b.push(2)
+    b.push(3)
+    out.print("{a} {b} {c} {empty()}")
+    let mut rows: List[List[Int]] = (0..<4).map(|_| [])
+    rows[1].push(7)
+    rows[3] = rows[3] + rows[1]
+    out.print("{rows}")
+    let mut cart = Cart { items: [], sizes: [] }
+    let before = cart
+    cart.items.push("tea")
+    cart.sizes.push(3)
+    out.print("{cart.items} {cart.sizes} {before.items} {before.sizes}")
+    let mut d = empty()
+    d.truncate(0)
+    out.print("{d} {d.len()} {d.pop()} {d.sort()} {d.reverse()} {d.first()} {d.get(0)} {d.contains(1)} {d.sum()} {d == empty()}")
+    fill(mut d, 5)
+    out.print("{d} {empty()}")
+    let mut e = empty()
+    fill(mut e, 0)
+    e = [9] + e
+    out.print("{e} {empty()} {d.take(0) == []} {empty() + empty()}")
+    let mut p = bytes([])
+    let mut q = p
+    p.push(65)
+    q.push_all("bc".to_bytes())
+    let mut r = bytes([])
+    r.reserve(10)
+    r.clear()
+    out.print("{p.to_str()} {q.to_str()} {r.len()} {bytes([]).len()} {bytes([]) == r}")
+    // and between tasks, which count references to it at once
+    let sums = group g {
+        for t in 0..<8 {
+            g.go(|| {
+                let mut n = 0
+                for i in 0..<2_000 {
+                    let mut xs: List[Int] = []
+                    let same = xs
+                    let mut bs = bytes([])
+                    xs.push(i + t)
+                    bs.push(i & 255)
+                    n = n + xs.len() + bs.len() + same.len()
+                }
+                n
+            })
+        }
+    }
+    out.print("{sums.sum()} {empty()}")
+}

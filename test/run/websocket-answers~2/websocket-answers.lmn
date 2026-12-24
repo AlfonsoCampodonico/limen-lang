@@ -1,0 +1,162 @@
+use http
+use websocket
+
+fn u16(n: Int) -> Bytes {
+    bytes([n >> 8, n & 255])
+}
+
+// A client's frame, masked.
+fn fr(first: Int, p: Bytes) -> Bytes {
+    let n = p.len()
+    let len = if n < 126 { bytes([128 | n]) } else { bytes([254]) + u16(n) }
+    let key = [7, 77, 177, 33]
+    bytes([first]) + len + bytes(key) + bytes((0..<n).map(|i| p[i] ^ key[i % 4]))
+}
+
+// What the server says to `pieces`, sent one after another, until it closes
+// or is quiet: its frames.
+fn talk(net: Net, clock: Clock, port: Int, name: Str, pieces: List[Bytes]) -> Str {
+    let c = match net.connect("127.0.0.1:{port}") {
+        Ok(c) => c,
+        Err(e) => { return "{e}" },
+    }
+    let _ = c.write("GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+    // the answer to that, which a client waits for
+    let mut got = bytes([])
+    while !got.to_str().contains("\r\n\r\n") {
+        match c.read_within(clock, 5s) {
+            Ok(s) if s != "" => got.push_all(s.to_bytes()),
+            _ => { return "{name}: no answer" },
+        }
+    }
+    for p in pieces {
+        let _ = c.write(p.to_str())
+        clock.sleep(5ms)
+    }
+    let mut end = "open"
+    while end == "open" {
+        match c.read_within(clock, 200ms) {
+            Ok("") => { end = "closed" },
+            Ok(s) => got.push_all(s.to_bytes()),
+            Err(Failed(m)) if m.starts_with("timed out") => { break },
+            Err(_) => { end = "closed" },
+        }
+    }
+    c.close()
+    let text = got.to_str()
+    let mut at = (text.index_of("\r\n\r\n") ?? -4) + 4
+    let mut out: List[Str] = []
+    while got.len() - at >= 2 {
+        let kind = got[at]
+        let mut n = got[at + 1]
+        at = at + 2
+        if n == 126 {
+            n = got[at] << 8 | got[at + 1]
+            at = at + 2
+        } else if n == 127 {
+            n = got.i64_be(at)
+            at = at + 8
+        }
+        let p = got.slice(at, at + n)
+        at = at + n
+        out.push(match kind {
+            129 => if n > 20 { "text({n})" } else { "text {p.to_str()}" },
+            130 => "bytes {p}",
+            136 => if n >= 2 { "close {p[0] << 8 | p[1]}" } else { "close" },
+            138 => "pong {p.to_str()}",
+            _ => "frame {kind}",
+        })
+    }
+    "{name}: {out.join(", ")}; {end}"
+}
+
+fn answer(m: websocket.Message, mut out: websocket.Replies) {
+    match m {
+        websocket.Text("twice") => {
+            out.send("one")
+            out.send("two")
+        },
+        websocket.Text("quiet") => {},
+        websocket.Text(t) => out.send(t),
+        websocket.Binary(b) => out.send_bytes(b),
+        websocket.Close(_, _) => {},
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let l = root.listen.on("127.0.0.1:0")?
+    let clock = root.clock
+    let port = l.port()
+    let stop: Chan[()] = channel(0)
+    let text = |s: Str| fr(0x81, s.to_bytes())
+    let big = (0..<20_000).map(|_| "é").join("")
+    let lines = group g {
+        g.go(|| {
+            let r = http.server(clock).serve_stream_until(l, stop, |r, conn| {
+                websocket.answer_messages_until(websocket.accept(r, conn)?, stop, answer, max: 50_000)
+            })
+            ["served {r}"]
+        })
+        g.go(|| {
+            let t = |name: Str, pieces: List[Bytes]| talk(root.net, clock, port, name, pieces)
+            let hello = text("hello, world")
+            let mut out = [
+                t("one", [text("hi")]),
+                t("many in one", [text("a") + text("") + text("twice") + text("quiet") + text("b") + fr(0x82, bytes([0, 1, 255]))]),
+                t("cut", (0..<hello.len()).map(|i| hello.slice(i, i + 1))),
+                t("cut later", [text("a") + hello.slice(0, 9), hello.slice(9, hello.len()) + text("b")]),
+                t("large", [text(big), text("after")]),
+                t("fragments", [fr(0x01, "ab".to_bytes()) + fr(0x89, "p".to_bytes()) + fr(0x00, "cd".to_bytes()), fr(0x80, "ef".to_bytes()) + text("g")]),
+                t("ping", [fr(0x89, "x".to_bytes())]),
+                t("close", [text("a") + fr(0x88, u16(1000)) + text("never")]),
+                t("too big", [text("a") + bytes([0x81, 254]) + u16(60_000) + bytes([1, 2, 3, 4])]),
+                t("too many parts", [text("a") + fr(0x01, big.to_bytes()), fr(0x80, big.to_bytes())]),
+                // what the protocol does not allow, after a message that is answered
+                t("reserved bits", [text("a") + fr(0xc1, "b".to_bytes()) + text("never")]),
+                t("unknown kind", [text("a") + fr(0x83, "b".to_bytes())]),
+                t("unknown control", [text("a") + fr(0x8b, bytes([]))]),
+                t("no mask", [text("a") + bytes([0x81, 1, 98])]),
+                t("long ping", [fr(0x89, bytes_of(98, 126))]),
+                t("ping in parts", [fr(0x09, "x".to_bytes())]),
+                t("the rest of nothing", [text("a") + fr(0x80, "b".to_bytes())]),
+                t("one inside another", [fr(0x01, "a".to_bytes()) + text("b")]),
+                t("half a code", [fr(0x88, bytes([3]))]),
+                t("bad code", [fr(0x88, u16(1005))]),
+                t("bad reason", [fr(0x88, u16(1000) + bytes([255]))]),
+                t("cut é", [fr(0x81, bytes([97, 0xc3]))]),
+                t("surrogate", [fr(0x81, bytes([0xed, 0xa0, 0x80]))]),
+                t("too long a form", [fr(0x81, bytes([0xc0, 0xaf]))]),
+                t("past the last", [fr(0x81, bytes([0xf4, 0x90, 0x80, 0x80]))]),
+                t("late byte", [fr(0x81, "abcdefgh".to_bytes() + bytes([0x80]))]),
+                t("good text", [text("né€😀"), fr(0x01, bytes([0xc3])) + fr(0x80, bytes([0xa9]))]),
+                t("bytes as they are", [fr(0x82, bytes([0xc0, 0xff]))]),
+            ]
+            // the client of this library, and a stop
+            let ws = match websocket.connect(root.net, root.rand, "ws://127.0.0.1:{port}/") {
+                Ok(ws) => ws,
+                Err(e) => { return ["{e}"] },
+            }
+            for i in 0..<100 {
+                let _ = ws.send("{i}")
+            }
+            let seen = websocket.fold_messages(ws, 0, |n, m| match m {
+                websocket.Text(t) => {
+                    if n == 99 {
+                        stop.close()
+                    }
+                    if t == "{n}" { n + 1 } else { -1000 }
+                },
+                websocket.Close(code, _) => n + code * 1000,
+                _ => -1000,
+            })
+            out.push("seen {seen}")
+            out
+        })
+    }
+    for ls in lines.reverse() {
+        for s in ls {
+            root.stdout.print(s)
+        }
+    }
+    Ok(())
+}

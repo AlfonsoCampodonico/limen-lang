@@ -1,0 +1,15 @@
+// A task that computes without end holds up none of the others: another worker
+// takes what waits behind it, also when its look for work was a short one.
+fn main(root: Root) {
+    for i in 0..<100 {
+        let flag = atomic(0)
+        group g {
+            g.go(|| {
+                while flag.get() < 2 {}
+            })
+            g.go(|| { flag.add(1) })
+            g.go(|| { flag.add(1) })
+        }
+    }
+    root.stdout.print("ok")
+}

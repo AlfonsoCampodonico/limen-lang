@@ -19,7 +19,7 @@ use collections
 // The dynamic table of one direction, and its limits.
 pub struct Table {
     // the entries, newest first
-    entries: collections.Deque[(Str, Str)],
+    entries: collections.Deque[Field],
     // the sum of their sizes: name and value bytes, plus 32 for each
     size: Int,
     // the most `size` may be
@@ -31,6 +31,26 @@ pub struct Table {
     announce: List[Int],
 }
 
+// A field read from a block, and what it is to a message, which is found
+// once: a field of the table is not looked at again when a block names it.
+pub struct Field {
+    pub name: Str,
+    pub value: Str,
+    pub kind: Kind,
+}
+
+pub enum Kind {
+    Plain,
+    Method,
+    Path,
+    Scheme,
+    Authority,
+    Cookie,
+    Length,   // a content-length
+    Wrong,    // no message may have it
+    Nothing,  // no field: the block had none left
+}
+
 // An empty table whose maximum size, and the most a size update may set,
 // is `max` bytes (HTTP/2's default is 4096).
 pub fn table(max: Int = 4096) -> Table {
@@ -39,7 +59,7 @@ pub fn table(max: Int = 4096) -> Table {
 
 // The table's entries, newest first.
 pub fn entries(self: Table) -> List[(Str, Str)] {
-    self.entries.to_list()
+    self.entries.to_list().map(|f| (f.name, f.value))
 }
 
 // The sum of the entries' sizes: name and value bytes, plus 32 for each.
@@ -70,34 +90,117 @@ fn entry_size(name: Str, value: Str) -> Int {
 // `t` with the oldest entries evicted until `room` more bytes fit.
 fn fit(t: Table, room: Int) -> Table {
     let mut r = t
-    while r.size + room > r.max && let Some((name, value)) = r.entries.pop_back() {
-        r.size = r.size - entry_size(name, value)
-    }
+    evict(mut r, room)
     r
+}
+
+fn evict(mut t: Table, room: Int) {
+    while t.size + room > t.max && let Some(f) = t.entries.pop_back() {
+        t.size = t.size - entry_size(f.name, f.value)
+    }
 }
 
 // `t` with a field added as its newest entry, after evicting what it
 // needs; a field larger than the whole table empties it and is not added.
 fn add(t: Table, name: Str, value: Str) -> Table {
-    let n = entry_size(name, value)
-    let mut r = fit(t, n)
-    if n <= r.max {
-        r.entries.push_front((name, value))
-        r.size = r.size + n
-    }
+    let mut r = t
+    insert(mut r, Field { name, value, kind: Plain })
     r
 }
 
+fn insert(mut t: Table, f: Field) {
+    let n = entry_size(f.name, f.value)
+    evict(mut t, n)
+    if n <= t.max {
+        t.entries.push_front(f)
+        t.size = t.size + n
+    }
+}
+
 // The field at `index` (1 to 61: the static table, then the dynamic one).
-fn field_at(t: Table, index: Int) -> Result[(Str, Str), Str] {
+fn field_at(t: Table, index: Int) -> Result[Field, Str] {
     let st = static_table()
     if index >= 1 && index <= st.len() {
-        return Ok(st[index - 1])
+        return Ok(Field { name: st[index - 1].0, value: st[index - 1].1, kind: static_kinds()[index - 1] })
     }
     match t.entries.get(index - st.len() - 1) {
         Some(f) => Ok(f),
         None => Err("hpack: index {index} is not in the table"),
     }
+}
+
+// The kinds of the static table's fields.
+@const
+fn static_kinds() -> List[Kind] {
+    static_table().map(|f| kind_of(f.0, f.1))
+}
+
+// What a field is to a message of HTTP/2: `Wrong` when no message may have
+// it, which is a name with other bytes than those of a token in lower case,
+// one that speaks of the connection, or a line break or a NUL in its value.
+fn kind_of(name: Str, value: Str) -> Kind {
+    if !clean(value) {
+        return Wrong
+    }
+    match name {
+        ":method" => Method,
+        ":path" => Path,
+        ":scheme" => Scheme,
+        ":authority" => Authority,
+        "cookie" => Cookie,
+        "content-length" => Length,
+        "te" => if value == "trailers" { Plain } else { Wrong },
+        "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade" => Wrong,
+        _ => if token(name) { Plain } else { Wrong },
+    }
+}
+
+// The bytes a token has, in lower case.
+@const
+fn token_bytes() -> List[Bool] {
+    let marks = "!#$%&'*+-.^_`|~".to_bytes().to_list()
+    (0..<256).map(|c| c >= 97 && c <= 122 || c >= 48 && c <= 57 || marks.contains(c))
+}
+
+fn token(name: Str) -> Bool {
+    let ok = token_bytes()
+    let b = name.to_bytes()
+    let mut i = 0
+    while i < b.len() {
+        if !ok[b[i]] {
+            return false
+        }
+        i = i + 1
+    }
+    b.len() > 0
+}
+
+// No line break or NUL. Eight bytes at a time: only where one of them is
+// below 14 is it looked at.
+fn clean(v: Str) -> Bool {
+    let b = v.to_bytes()
+    let n = b.len()
+    let mut i = 0
+    while i + 8 <= n {
+        let w = b.i64_le(i)
+        if (w -% 0x0e0e0e0e0e0e0e0e) & (w ^ -1) & -9187201950435737472 != 0 && !clean_bytes(b, i, i + 8) {
+            return false
+        }
+        i = i + 8
+    }
+    clean_bytes(b, i, n)
+}
+
+fn clean_bytes(b: Bytes, from: Int, to: Int) -> Bool {
+    let mut i = from
+    while i < to {
+        let c = b[i]
+        if c == 13 || c == 10 || c == 0 {
+            return false
+        }
+        i = i + 1
+    }
+    true
 }
 
 // ---------- decoding ----------
@@ -111,65 +214,72 @@ pub fn decode(t: Table, block: Bytes, max_list: Int = 262144) -> Result[(List[(S
     let mut fields: List[(Str, Str)] = []
     let mut total = 0
     let mut at = 0
-    let n = block.len()
-    while at < n {
-        let b = block[at]
-        let mut got: Option[(Str, Str)] = None
-        if b & 128 != 0 {
-            let (i, p) = int_at(block, at, 7)?
-            if i == 0 {
-                return Err("hpack: index 0")
+    while at < block.len() {
+        let (f, next) = field(mut tab, block, at, block.len(), at == 0)?
+        at = next
+        if f.kind != Nothing {
+            total = total + entry_size(f.name, f.value)
+            if total > max_list {
+                return Err("hpack: the header list is larger than {max_list} bytes")
             }
-            got = Some(field_at(tab, i)?)
-            at = p
-        } else if b & 224 == 32 {
-            // a dynamic table size update: only before the first field
-            let (m, p) = int_at(block, at, 5)?
-            if !fields.is_empty() {
-                return Err("hpack: a table size update after a header field")
-            }
-            if m > tab.limit {
-                return Err("hpack: a table size update to {m}, above the limit of {tab.limit}")
-            }
-            tab = fit(Table { entries: tab.entries, size: tab.size, max: m, limit: tab.limit, announce: tab.announce }, 0)
-            at = p
-        } else {
-            // a literal: with incremental indexing (01), or without (0000),
-            // or never indexed (0001)
-            let indexing = b & 192 == 64
-            let (i, p) = int_at(block, at, if indexing { 6 } else { 4 })?
-            let mut q = p
-            let name = if i == 0 {
-                let (s, p2) = str_at(block, q)?
-                q = p2
-                s
-            } else {
-                (field_at(tab, i)?).0
-            }
-            let (value, p3) = str_at(block, q)?
-            if indexing {
-                tab = add(tab, name, value)
-            }
-            got = Some((name, value))
-            at = p3
-        }
-        match got {
-            Some(f) => {
-                total = total + entry_size(f.0, f.1)
-                if total > max_list {
-                    return Err("hpack: the header list is larger than {max_list} bytes")
-                }
-                fields.push(f)
-            },
-            None => {},
+            fields.push((f.name, f.value))
         }
     }
     Ok((fields, tab))
 }
 
+// The next field of a block that is `b` up to `to`, and where the one after
+// it starts; `first` at the start of the block, the only place for a change
+// of the table's size. After an error the table is of no use, as the
+// connection it belongs to is not either.
+pub fn field(mut t: Table, b: Bytes, from: Int, to: Int, first: Bool) -> Result[(Field, Int), Str] {
+    let mut at = from
+    while at < to && b[at] & 224 == 32 {
+        let (m, p) = int_at(b, at, to, 5)?
+        if !first {
+            return Err("hpack: a table size update after a header field")
+        }
+        if m > t.limit {
+            return Err("hpack: a table size update to {m}, above the limit of {t.limit}")
+        }
+        t.max = m
+        evict(mut t, 0)
+        at = p
+    }
+    if at >= to {
+        return Ok((Field { name: "", value: "", kind: Nothing }, at))
+    }
+    let head = b[at]
+    if head & 128 != 0 {
+        let (i, p) = int_at(b, at, to, 7)?
+        if i == 0 {
+            return Err("hpack: index 0")
+        }
+        return Ok((field_at(t, i)?, p))
+    }
+    // a literal: with incremental indexing (01), or without (0000), or never
+    // indexed (0001)
+    let indexing = head & 192 == 64
+    let (i, p) = int_at(b, at, to, if indexing { 6 } else { 4 })?
+    let mut q = p
+    let name = if i == 0 {
+        let (s, p2) = str_at(b, q, to)?
+        q = p2
+        s
+    } else {
+        (field_at(t, i)?).name
+    }
+    let (value, end) = str_at(b, q, to)?
+    let f = Field { name, value, kind: kind_of(name, value) }
+    if indexing {
+        insert(mut t, f)
+    }
+    Ok((f, end))
+}
+
 // An integer with an `prefix`-bit prefix starting in the byte at `at`, and
-// where what follows it starts.
-fn int_at(b: Bytes, at: Int, prefix: Int) -> Result[(Int, Int), Str] {
+// where what follows it starts. The block ends at `to`.
+fn int_at(b: Bytes, at: Int, to: Int, prefix: Int) -> Result[(Int, Int), Str] {
     let mask = (1 << prefix) - 1
     let mut v = b[at] & mask
     let mut p = at + 1
@@ -178,7 +288,7 @@ fn int_at(b: Bytes, at: Int, prefix: Int) -> Result[(Int, Int), Str] {
     }
     let mut shift = 0
     while true {
-        if p >= b.len() {
+        if p >= to {
             return Err("hpack: an integer is cut short")
         }
         if shift > 28 {
@@ -197,17 +307,16 @@ fn int_at(b: Bytes, at: Int, prefix: Int) -> Result[(Int, Int), Str] {
 
 // A string literal starting at `at`, decoded from Huffman if it is in it,
 // and where what follows it starts.
-fn str_at(b: Bytes, at: Int) -> Result[(Str, Int), Str] {
-    if at >= b.len() {
+fn str_at(b: Bytes, at: Int, to: Int) -> Result[(Str, Int), Str] {
+    if at >= to {
         return Err("hpack: a string is missing")
     }
     let huffman = b[at] & 128 != 0
-    let (n, p) = int_at(b, at, 7)?
-    if n > b.len() - p {
+    let (n, p) = int_at(b, at, to, 7)?
+    if n > to - p {
         return Err("hpack: a string is cut short")
     }
-    let raw = b.slice(p, p + n)
-    let s = if huffman { huff_decode(raw)? } else { raw.to_str() }
+    let s = if huffman { huff_decode(b, p, p + n)? } else { b.slice(p, p + n).to_str() }
     Ok((s, p + n))
 }
 
@@ -264,12 +373,12 @@ fn find(t: Table, name: Str, value: Str) -> (Int, Int) {
         i = i + 1
     }
     for i in 0..<t.entries.len() {
-        if let Some(e) = t.entries.get(i) && e.0 == name {
+        if let Some(e) = t.entries.get(i) && e.name == name {
             let at = st.len() + i + 1
             if named == 0 {
                 named = at
             }
-            if e.1 == value {
+            if e.value == value {
                 return (named, at)
             }
         }
@@ -327,7 +436,7 @@ pub fn huffman(s: Str) -> Bytes {
 
 // The string whose Huffman code `raw` is.
 pub fn unhuffman(raw: Bytes) -> Result[Str, Str] {
-    huff_decode(raw)
+    huff_decode(raw, 0, raw.len())
 }
 
 // Append the Huffman code of `raw`, padded to a whole byte with the high
@@ -375,16 +484,16 @@ fn huff_starts() -> List[Int] {
 // ends where the bits read so far fall among the codes of their length.
 // Padding must be at most 7 bits, all ones; end-of-string inside the
 // string is an error, as RFC 7541 requires.
-fn huff_decode(raw: Bytes) -> Result[Str, Str] {
+fn huff_decode(raw: Bytes, from: Int, to: Int) -> Result[Str, Str] {
     let starts = huff_starts()
     let mut out = bytes([])
-    out.reserve(raw.len() + raw.len() / 2)
+    out.reserve((to - from) + (to - from) / 2)
     // `bits` bits not decoded yet, the low ones of `acc`
     let mut acc = 0
     let mut bits = 0
-    let mut at = 0
+    let mut at = from
     while true {
-        while bits < 32 && at < raw.len() {
+        while bits < 32 && at < to {
             acc = acc << 8 | raw[at]
             bits = bits + 8
             at = at + 1
