@@ -1,6 +1,6 @@
 """A Postgres server that takes any login and answers each query with its
 own text, 300 ms late for one that says `slow`. `BEGIN` opens a transaction,
-`die` ends the connection."""
+`die` ends the connection, and `last` does once it is answered."""
 import socket
 import struct
 import threading
@@ -31,6 +31,9 @@ def serve(sock):
         row = struct.pack(">HI", 1, len(text)) + text
         sock.sendall(message(b"T", struct.pack(">H", 1) + b"v\0" + struct.pack(">IHIhIH", 0, 0, 25, -1, 0, 0))
                      + message(b"D", row) + message(b"C", b"SELECT 1\0") + message(b"Z", state))
+        if text == b"last":
+            sock.shutdown(socket.SHUT_RDWR)
+            return
 
 
 def run(sock):

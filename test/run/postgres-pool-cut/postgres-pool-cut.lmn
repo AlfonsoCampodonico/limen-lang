@@ -25,6 +25,10 @@ fn main(root: Root) -> Result[(), IoError] {
     out.print(texts(postgres.using(pool, |c| c.query(postgres"after it died"))))
     out.print(texts(postgres.using(pool, |c| c.query(postgres"BEGIN"))))
     out.print(texts(postgres.using(pool, |c| c.query(postgres"after BEGIN"))))
+    // a connection the server closes while it waits in the pool
+    out.print(texts(postgres.using(pool, |c| c.query(postgres"last"))))
+    root.clock.sleep(100ms)
+    out.print(texts(postgres.using(pool, |c| c.query(postgres"after a restart"))))
     // the same on a connection of one's own
     let db = postgres.connect(root.net, root.rand, address)?
     let _ = group g until root.clock.after(100ms) {

@@ -27,10 +27,19 @@
 // A `Db` is one connection, used by one task at a time: a query is a
 // request and its whole answer. For a server, `postgres.pool` opens a few
 // and `postgres.using(pool, |db| ...)` lends one to each request.
+//
+// Nothing here knows the time, so a server that stops answering is waited
+// for: `time.within(clock, 5s, || postgres.using(pool, |db| ...))` gives up.
 use base64
 use hash
 use secret
 use url
+
+// The runtime's look at a connection nobody is reading: 1 while it is open
+// and the server has sent nothing.
+foreign "limen" {
+    fn limen_conn_idle(c: Conn) -> Int
+}
 
 // One connection.
 pub struct Db {
@@ -923,7 +932,8 @@ pub fn pool(net: Net, rand: Rand, address: Str, size: PoolSize, weak_login: Bool
 // in use; it goes back when `body` returns or panics. One that comes back
 // in the middle of a statement (its task was cancelled, the connection
 // lost) or of a transaction is closed, which rolls the transaction back,
-// and replaced when it is next wanted.
+// and replaced when it is next wanted. So is one the server closed while it
+// waited in the pool, as it does when it restarts.
 pub fn using[T](pool: Chan[Db], body: fn(Db) -> Result[T, IoError]) -> Result[T, IoError] {
     let mut db = match pool.recv() {
         Some(d) => d,
@@ -932,7 +942,8 @@ pub fn using[T](pool: Chan[Db], body: fn(Db) -> Result[T, IoError]) -> Result[T,
         },
     }
     defer give_back(pool, db)
-    if (db.state)() == busy() {
+    if (db.state)() == busy() || limen_conn_idle(db.conn) != 1 {
+        db.conn.close()
         db = (db.again)()?
     }
     body(db)
