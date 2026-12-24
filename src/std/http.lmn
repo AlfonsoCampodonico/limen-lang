@@ -87,6 +87,169 @@ pub fn new_request(method: Str, path: Str, headers: List[Header] = [], body: Str
     Request { method, path, version: "HTTP/1.1", headers, body }
 }
 
+// ---------- forms, queries and cookies ----------
+
+// The fields of the address's query string: `r.query().get("page")`.
+// `+` is a space, a field without `=` is empty, and an escape that is not
+// one (`100%`) is kept as it is written, as browsers read them.
+pub fn query(self: Request) -> Params {
+    match self.path.index_of("?") {
+        Some(at) => Params { pairs: fields(self.path.slice(at + 1, self.path.len())) },
+        None => Params { pairs: [] },
+    }
+}
+
+// The fields of a form sent as the body, as an HTML form with
+// `method="post"` sends one: `r.form().get("name")`. Read as `query` reads
+// them. There are none when the Content-Type is another one, such as the
+// `multipart/form-data` of a form that sends files.
+pub fn form(self: Request) -> Params {
+    let kind = (self.header("content-type") ?? "").split(";")[0].trim()
+    if same_name(kind, "application/x-www-form-urlencoded") {
+        Params { pairs: fields(self.body) }
+    } else {
+        Params { pairs: [] }
+    }
+}
+
+fn fields(s: Str) -> List[(Str, Str)] {
+    let mut out: List[(Str, Str)] = []
+    for part in s.split("&") {
+        if !part.is_empty() {
+            let (k, v) = match part.index_of("=") {
+                Some(e) => (part.slice(0, e), part.slice(e + 1, part.len())),
+                None => (part, ""),
+            }
+            out.push((unescape(k, true), unescape(v, true)))
+        }
+    }
+    out
+}
+
+// `s` with each `%XX` replaced by its byte, and each `+` by a space when
+// `plus`. What is no escape stays as it is.
+fn unescape(s: Str, plus: Bool) -> Str {
+    if !s.contains("%") && !(plus && s.contains("+")) {
+        return s
+    }
+    let bs = s.to_bytes()
+    let mut out: List[Int] = []
+    let mut i = 0
+    while i < bs.len() {
+        let b = bs[i]
+        let hi = if b == 37 && i + 2 < bs.len() { hex.digit(bs[i + 1]) } else { -1 }
+        let lo = if hi >= 0 { hex.digit(bs[i + 2]) } else { -1 }
+        if lo >= 0 {
+            out.push(hi * 16 + lo)
+            i = i + 3
+        } else {
+            out.push(if plus && b == 43 { 32 } else { b })
+            i = i + 1
+        }
+    }
+    bytes(out).to_str()
+}
+
+// The value of a cookie the browser sent: `r.cookie("theme")`. Escapes that
+// `with_cookie` wrote are read back. When two have the name, the first one.
+pub fn cookie(self: Request, name: Str) -> Option[Str] {
+    // HTTP/2 may send each cookie in a header of its own
+    for h in self.headers {
+        if same_name(h.name, "cookie") {
+            for part in h.value.split(";") {
+                if let Some(at) = part.index_of("=") && part.slice(0, at).trim() == name {
+                    let v = part.slice(at + 1, part.len()).trim()
+                    let quoted = v.len() >= 2 && v.starts_with("\"") && v.ends_with("\"")
+                    return Some(unescape(if quoted { v.slice(1, v.len() - 1) } else { v }, false))
+                }
+            }
+        }
+    }
+    None
+}
+
+// The response, with a cookie for the browser to keep and send back:
+// `http.redirect("/").with_cookie("theme", "dark", lasts: 365d)`. Without
+// `lasts` it is kept until the browser closes.
+//
+// It is sent back over HTTPS only (`secure`), is hidden from the page's
+// scripts (`http_only`), and is not sent with forms and requests that other
+// sites make (`same_site: "Lax"`; `"Strict"` leaves it out of links from
+// them too, and `"None"` sends it always). Browsers take `localhost` as
+// HTTPS, some only in part, so `secure: false` is for a program served over
+// plain HTTP. `domain: "example.com"` sends it to subdomains as well.
+//
+// Any `value` can be kept: what a cookie cannot hold is escaped. It panics
+// for a name that is not a token, or a `path`, `domain` or `same_site` that
+// could not be written.
+pub fn with_cookie(self: Response, name: Str, value: Str, lasts: Int[ms] = 0ms, path: Str = "/", domain: Str = "", secure: Bool = true, http_only: Bool = true, same_site: Str = "Lax") -> Response {
+    let age = if lasts > 0ms { "; Max-Age={(lasts.value() / 1000).max(1)}" } else { "" }
+    self.keep_cookie(name, cookie_value(value) + age, path, domain, secure, http_only, same_site)
+}
+
+// The response, telling the browser to forget a cookie. `path` and `domain`
+// are those it was made with.
+pub fn without_cookie(self: Response, name: Str, path: Str = "/", domain: Str = "", secure: Bool = true) -> Response {
+    self.keep_cookie(name, "; Max-Age=0", path, domain, secure, true, "Lax")
+}
+
+fn keep_cookie(self: Response, name: Str, value: Str, path: Str, domain: Str, secure: Bool, http_only: Bool, same_site: Str) -> Response {
+    if !is_token(name) {
+        panic("http: `{name}` cannot be the name of a cookie")
+    }
+    for part in [path, domain] {
+        if part.bytes().any(|b| b < 32 || b == 59 || b > 126) {
+            panic("http: a cookie's path or domain cannot be `{part}`")
+        }
+    }
+    if !["Lax", "Strict", "None"].contains(same_site) {
+        panic("http: a cookie's same_site is \"Lax\", \"Strict\" or \"None\", not \"{same_site}\"")
+    }
+    let to = if domain.is_empty() { "" } else { "; Domain={domain}" }
+    let flags = (if secure { "; Secure" } else { "" }) + (if http_only { "; HttpOnly" } else { "" })
+    let line = "{name}={value}; Path={path}{to}{flags}; SameSite={same_site}"
+    { self with headers: self.headers + [Header { name: "Set-Cookie", value: line }] }
+}
+
+// `s` with what RFC 6265 keeps out of a cookie's value, and `%`, escaped.
+fn cookie_value(s: Str) -> Str {
+    let plain = |b: Int| b > 32 && b < 127 && b != 34 && b != 37 && b != 44 && b != 59 && b != 92
+    if s.bytes().all(plain) {
+        return s
+    }
+    s.bytes().map(|b| if plain(b) { bytes([b]).to_str() } else { "%" + hex.encode(bytes([b])).to_upper() }).join("")
+}
+
+// True when a page of another site made the browser send this request, and
+// it is one that may change something (not a GET, HEAD or OPTIONS). Refuse
+// it unless it is meant to come from anywhere: the browser sends the
+// visitor's cookies along, so it can do in their name what they never asked
+// for.
+//
+// The browser says so itself, in Sec-Fetch-Site; for browsers from before
+// 2023 the Origin header is compared with Host. A request with neither is
+// not from a browser, or from a very old one, and is let through. Another
+// subdomain or port is another site too. `trusted` are the origins to let
+// through all the same: `["https://admin.example.com"]`.
+pub fn from_other_site(r: Request, trusted: List[Str] = []) -> Bool {
+    if ["GET", "HEAD", "OPTIONS"].contains(r.method) {
+        return false
+    }
+    let origin = r.header("origin") ?? ""
+    let other = match r.header("sec-fetch-site") ?? "" {
+        "same-origin" | "none" => false,
+        "" => {
+            let host = match origin.index_of("://") {
+                Some(at) => origin.slice(at + 3, origin.len()),
+                None => "",
+            }
+            !origin.is_empty() && (host.is_empty() || !same_name(host, r.header("host") ?? ""))
+        },
+        _ => true,
+    }
+    other && !(origin.contains("://") && trusted.contains(origin))
+}
+
 // A response with a body of `body`.
 pub fn respond(status: Int, headers: List[Header], body: Str) -> Response {
     Response { status, headers, body }
@@ -106,6 +269,15 @@ pub fn html(status: Int, body: Str) -> Response {
 // A response with a JSON body (already serialized).
 pub fn json(status: Int, body: Str) -> Response {
     Response { status, headers: [Header { name: "Content-Type", value: "application/json" }], body }
+}
+
+// A response that sends the browser to another address: `/`, or
+// `https://example.com/a`. The status is 303, after which the browser gets
+// the address whatever this request was, so reloading does not send a form
+// again. Do not pass an address that came with the request without checking
+// it, or the program sends visitors wherever a link tells it to.
+pub fn redirect(to: Str, status: Int = 303) -> Response {
+    Response { status, headers: [Header { name: "Location", value: to }], body: "" }
 }
 
 // A page for an error status in the design of limen-lang.org, light or dark
@@ -2176,18 +2348,25 @@ pub fn serve_raw_until(self: Server, l: Listener, stop: Chan[()], handler: fn(Ra
 
 // ---------- routing ----------
 
-// What a route's pattern captured from the path: `id` in
-// "GET /todos/:id". Values are percent-decoded.
+// Names and their values: what a route's pattern captured from the path
+// (`id` in "GET /todos/:id"), a query's fields (`r.query()`) or a form's
+// (`r.form()`). Values are percent-decoded.
 pub struct Params {
     pairs: List[(Str, Str)],
 }
 
-// The value captured as `:name` or `*name`.
+// The value captured as `:name` or `*name`, or a field's first value.
 pub fn get(self: Params, name: Str) -> Option[Str] {
     self.pairs.find(|p| p.0 == name).map(|p| p.1)
 }
 
-// The value captured as `:name`, if it is a whole number.
+// Every value of `name`, in order: a form's ticked boxes, or the `tag`s of
+// `?tag=a&tag=b`.
+pub fn all(self: Params, name: Str) -> List[Str] {
+    self.pairs.filter(|p| p.0 == name).map(|p| p.1)
+}
+
+// The value of `name`, if it is a whole number.
 pub fn int(self: Params, name: Str) -> Option[Int] {
     self.get(name).flat_map(|s| s.parse_int())
 }

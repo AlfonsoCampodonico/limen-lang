@@ -1,0 +1,69 @@
+// Forms, queries, cookies, redirects and requests that other sites make.
+use http
+
+fn with(method: Str, headers: List[(Str, Str)], body: Str = "") -> http.Request {
+    http.new_request(method, "/a", headers.map(|h| http.Header { name: h.0, value: h.1 }), body)
+}
+
+fn main(root: Root) {
+    let say = |s: Str| root.stdout.print(s)
+
+    let q = http.new_request("GET", "/find?q=a+b%21&n=12&tag=x&tag=&&flag&b%20c=%C3%A9&bad=100%&worse=%zz%4").query()
+    say("{q.get("q")} {q.int("n")} {q.all("tag")} {q.get("flag")} {q.get("b c")} {q.get("bad")} {q.get("worse")} {q.get("none")} {q.int("q")}")
+    say("{http.new_request("GET", "/find").query().get("q")} {http.new_request("GET", "/find?").query().all("q")}")
+
+    let form = ("content-type", "Application/X-WWW-Form-Urlencoded; charset=UTF-8")
+    let f = with("POST", [form], "name=Ada+L%2E&text=a%26b%3Dc%0D%0Ad&box=1&box=2").form()
+    say("{f.get("name")} {f.get("text")} {f.all("box")}")
+    say("{with("POST", [("Content-Type", "multipart/form-data; boundary=x")], "a=1").form().get("a")} {with("POST", [], "a=1").form().get("a")}")
+
+    let r = with("GET", [("Cookie", "a=1; session=x=y; b=; =z; c"), ("cookie", "late=2;quoted=\"q r\"; esc=a%3Bb%"), ("X", "d=1")])
+    for name in ["a", "session", "b", "c", "d", "late", "quoted", "esc", "A"] {
+        say("{name}: {r.cookie(name)}")
+    }
+
+    let odd = "a;b, \"c\"\\ é%\r\n="
+    let made = http.redirect("/").with_cookie("theme", "dark", lasts: 365d).with_cookie("odd", odd).with_cookie("t", "1", lasts: 10ms, path: "/a", domain: "example.com", secure: false, http_only: false, same_site: "Strict").without_cookie("old")
+    say("{made.status} {made.header("location")}")
+    for h in made.headers {
+        say("{h.name}: {h.value}")
+    }
+    let sent = made.headers[2].value.split(";")[0]
+    say("{with("GET", [("Cookie", sent)]).cookie("odd") == Some(odd)}")
+    say("{http.redirect("https://example.com/x", status: 308)}")
+    say("{catch(|| http.text(200, "").with_cookie("a b", "")).is_err()} {catch(|| http.text(200, "").with_cookie("a", "", path: "/;x")).is_err()} {catch(|| http.text(200, "").with_cookie("a", "", same_site: "lax")).is_err()}")
+
+    // the cases of Go's net/http/csrf_test.go
+    let host = ("Host", "example.com")
+    let site = |s: Str| ("Sec-Fetch-Site", s)
+    let from = |s: Str| ("Origin", s)
+    let other = |method: Str, hs: List[(Str, Str)]| http.from_other_site(with(method, hs + [host]), trusted: ["https://trusted.example"])
+    let let_in = [
+        ("POST", [site("same-origin")]),
+        ("POST", [site("none")]),
+        ("POST", []),
+        ("POST", [from("https://example.com")]),
+        ("POST", [from("https://EXAMPLE.com")]),
+        ("GET", [site("cross-site")]),
+        ("HEAD", [site("cross-site")]),
+        ("OPTIONS", [site("cross-site")]),
+        ("POST", [site("cross-site"), from("https://trusted.example")]),
+        ("POST", [from("https://trusted.example")]),
+    ]
+    let refused = [
+        ("POST", [site("cross-site")]),
+        ("POST", [site("same-site")]),
+        ("PUT", [site("cross-site")]),
+        ("DELETE", [site("cross-site")]),
+        ("POST", [from("https://attacker.example")]),
+        ("POST", [from("https://example.com:8443")]),
+        ("POST", [from("https://example.com.attacker.example")]),
+        ("POST", [from("null")]),
+        ("POST", [from("example.com")]),
+        ("PATCH", [from("null")]),
+        ("POST", [site("cross-site"), from("https://trusted.example.attacker.example")]),
+        ("POST", [site("cross-site"), from("https://example.com")]),
+    ]
+    say("{let_in.map(|c| other(c.0, c.1))}")
+    say("{refused.map(|c| other(c.0, c.1))}")
+}

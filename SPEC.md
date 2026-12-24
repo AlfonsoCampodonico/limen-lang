@@ -3414,8 +3414,13 @@ HTTP/1.1, plain or over TLS. The server keeps connections alive between requests
 | `serve_forever(listener, handler) -> IoError` | serve every connection in its own task until the listener is closed (by another task holding it) or fails; returns that error. The tasks are an `interleaved` group (section 10): what a handler prints goes out at once |
 | `route(request, routes) -> Response` | answer with the first `Route` whose pattern matches the method and path, calling its handler; 404 when no path matches, 405 with an `Allow` header when a path matches but no method does (below) |
 | `error_page(status, detail) -> Response`, `accepts_html(request) -> Bool` | an HTML page for an error status in the design of limen-lang.org, light or dark as the visitor's system is, with nothing fetched; `detail` is escaped. `accepts_html` is true when the Accept header names `text/html`. `route`'s 404 and 405 and the server's 500 for a handler that panics are this page when the request accepts HTML, and plain text (`not found`, `method not allowed`, `internal error`) otherwise; 400 and 408 for a request that could not be read are always plain text |
+| `r.query() -> Params`, `r.form() -> Params` | the fields of the address's query string, and of a form sent as the body (`application/x-www-form-urlencoded`; there are none for another Content-Type, such as the `multipart/form-data` of a form with files). They are read as browsers write them: `+` is a space, and a `%` that starts no escape stays as it is, so reading never fails |
+| `r.cookie(name) -> Option[Str]` | a cookie the browser sent |
+| `resp.with_cookie(name, value, lasts: Int[ms] = 0ms, path = "/", domain = "", secure = true, http_only = true, same_site = "Lax") -> Response`, `resp.without_cookie(name, path = "/", domain = "", secure = true) -> Response` | the response with a cookie for the browser to keep (until it closes, without `lasts`), or to forget. Unless told otherwise it goes over HTTPS only, page scripts cannot read it, and requests other sites make do not carry it. A value may hold anything: what a cookie cannot is escaped, and `r.cookie` reads it back. A name, path, domain or `same_site` that could not be written panics. `secure: false` is for a program served over plain HTTP |
+| `redirect(to, status = 303) -> Response` | sends the browser to `to`. After a 303 it gets the page whatever the request was, so reloading does not send a form again |
+| `from_other_site(r, trusted: List[Str] = []) -> Bool` | true when a page of another site made the browser send this POST, PUT, PATCH or DELETE (below) |
 | `on(pattern, handler) -> Route`, `type Route = (Str, fn(Request, Params) -> Response)` | a route, its pattern checked now (a malformed one panics) |
-| `struct Params`, `p.get(name) -> Option[Str]`, `p.int(name) -> Option[Int]` | what a pattern captured, percent-decoded; `int` is `None` unless the value is a whole number |
+| `struct Params`, `p.get(name) -> Option[Str]`, `p.int(name) -> Option[Int]`, `p.all(name) -> List[Str]` | what a pattern captured, a query's fields or a form's, percent-decoded; `int` is `None` unless the value is a whole number; `all` gives every value of a repeated field |
 | `serve(listener, count, handler) -> Int` | the same for `count` connections; returns how many requests were answered |
 | `serve_conn(conn, handler) -> Int` | answer requests on one connection until the client closes it or asks to (`Connection: close`, or HTTP/1.0 without keep-alive); 400 and close on a malformed request, 500 if the handler panics, headers only for HEAD |
 | `handle(conn, handler) -> Bool` | answer one request, then close |
@@ -3492,6 +3497,20 @@ fn main(root: Root) -> Result[(), IoError] {
     Err(http.serve_forever(l, |r| http.route(r, api)))
 }
 ```
+
+A form posted to a program is read with `r.form()`, and answered with a redirect:
+
+```
+fn save(r: http.Request) -> http.Response {
+    if http.from_other_site(r) {
+        return http.error_page(403, "This form came from another site.")
+    }
+    let theme = r.form().get("theme") ?? "light"
+    http.redirect("/").with_cookie("theme", theme, lasts: 365d)
+}
+```
+
+`from_other_site` keeps other sites from acting in a visitor's name (cross-site request forgery), without a hidden token in each form. A browser sends the visitor's cookies along with a form that another site's page posts, and says where the request came from in `Sec-Fetch-Site`; for browsers from before 2023, which do not, `Origin` is compared with `Host`. A request with neither header is not from a browser, or from a very old one, and counts as the site's own. A GET, HEAD or OPTIONS never counts as another site's, so they must change nothing. Another subdomain or port is another site; `trusted` lists the origins (`"https://admin.example.com"`) that are not.
 
 A streamed response:
 
