@@ -1,0 +1,84 @@
+// `max_body` of a server: a request body over it is 413, however it is
+// framed, with a line on stderr unless `log_panics` is off. `serve_conn`,
+// `serve_stream` and `serve_raw` must answer alike.
+use http
+use text
+
+fn size(r: http.Request) -> http.Response {
+    http.text(200, "got {r.body.len()}")
+}
+
+fn stream(r: http.Request, c: Conn) -> Result[(), IoError] {
+    http.write_response(c, size(r))
+}
+
+fn raw(r: http.Raw, mut out: http.Reply) {
+    out.send(200, "text/plain", "got {r.body.len()}")
+}
+
+// The status and the last line of the answer to a request.
+fn ask(net: Net, port: Int, head: Str, body: Str) -> Str {
+    match talk(net, port, head, body) {
+        Ok(s) => s,
+        Err(e) => "{e}",
+    }
+}
+
+fn talk(net: Net, port: Int, head: Str, body: Str) -> Result[Str, IoError] {
+    let c = net.connect("127.0.0.1:{port}")?
+    defer c.close()
+    c.write("POST /up HTTP/1.1\r\nHost: h\r\nConnection: close\r\n{head}\r\n\r\n")?
+    if body != "" {
+        c.write(body)?
+    }
+    let lines = (c.read()?).trim().split("\r\n")
+    Ok("{lines[0].slice(9, 12)} {lines[lines.len() - 1]}")
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let net = root.net
+    let small = { http.server(root.clock) with max_body: 10B }
+    let quiet = { small with log_panics: false }
+    let large = { http.server(root.clock) with max_body: 10MiB }
+    let stop: Chan[()] = channel(0)
+    let ten = "0123456789"
+    let long = text.repeat(ten, 900000)
+    let one = root.listen.on("127.0.0.1:0")?
+    let two = root.listen.on("127.0.0.1:0")?
+    let three = root.listen.on("127.0.0.1:0")?
+    let four = root.listen.on("127.0.0.1:0")?
+    let five = root.listen.on("127.0.0.1:0")?
+    group g {
+        let ports = [("serve", one.port()), ("stream", two.port()), ("raw", three.port())]
+        g.go(|| {
+            let _ = small.serve_until(one, stop, size)
+        })
+        g.go(|| {
+            let _ = small.serve_stream_until(two, stop, stream)
+        })
+        g.go(|| {
+            let _ = small.serve_raw_until(three, stop, raw)
+        })
+        g.go(|| {
+            let _ = quiet.serve_until(four, stop, size)
+        })
+        g.go(|| {
+            let _ = large.serve_until(five, stop, size)
+        })
+        let chunked = "Transfer-Encoding: chunked"
+        for (name, port) in ports {
+            root.stdout.print("{name}")
+            root.stdout.print("  as large as it may be: {ask(net, port, "Content-Length: 10", ten)}")
+            root.stdout.print("  one more: {ask(net, port, "Content-Length: 11", "")}")
+            root.stdout.print("  in chunks: {ask(net, port, chunked, "5\r\nabcde\r\n5\r\nabcde\r\n0\r\n\r\n")}")
+            root.stdout.print("  one more in chunks: {ask(net, port, chunked, "5\r\nabcde\r\n6\r\nabcdef\r\n0\r\n\r\n")}")
+            root.stdout.print("  a large chunk: {ask(net, port, chunked, "ffffff\r\n")}")
+            root.stdout.print("  all of it sent first: {ask(net, port, "Content-Length: {long.len()}", long)}")
+            root.stdout.print("  not asked to go on: {ask(net, port, "Expect: 100-continue\r\nContent-Length: 11", "")}")
+        }
+        root.stdout.print("without the line: {ask(net, four.port(), "Content-Length: 11", "")}")
+        root.stdout.print("over the default: {ask(net, five.port(), "Content-Length: {long.len()}", long)}")
+        stop.close()
+    }
+    Ok(())
+}

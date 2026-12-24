@@ -1,0 +1,12 @@
+{
+  "kind": "out",
+  "file": "http-max-body.lmn",
+  "grants": [
+    "net=127.0.0.1",
+    "listen=127.0.0.1:0"
+  ],
+  "args": [],
+  "stdout": "serve\n  as large as it may be: 200 got 10\n  one more: 413 the body is too large\n  in chunks: 200 got 10\n  one more in chunks: 413 the body is too large\n  a large chunk: 413 the body is too large\n  all of it sent first: 413 the body is too large\n  not asked to go on: 413 the body is too large\nstream\n  as large as it may be: 200 got 10\n  one more: 413 the body is too large\n  in chunks: 200 got 10\n  one more in chunks: 413 the body is too large\n  a large chunk: 413 the body is too large\n  all of it sent first: 413 the body is too large\n  not asked to go on: 413 the body is too large\nraw\n  as large as it may be: 200 got 10\n  one more: 413 the body is too large\n  in chunks: 200 got 10\n  one more in chunks: 413 the body is too large\n  a large chunk: 413 the body is too large\n  all of it sent first: 413 the body is too large\n  not asked to go on: 413 the body is too large\nwithout the line: 413 the body is too large\nover the default: 200 got 9000000\n",
+  "stderr": "http: body too large: POST /up: 11 bytes, and the limit is 10\nhttp: body too large: POST /up: chunked, and the limit is 10\nhttp: body too large: POST /up: chunked, and the limit is 10\nhttp: body too large: POST /up: 9000000 bytes, and the limit is 10\nhttp: body too large: POST /up: 11 bytes, and the limit is 10\nhttp: body too large: POST /up: 11 bytes, and the limit is 10\nhttp: body too large: POST /up: chunked, and the limit is 10\nhttp: body too large: POST /up: chunked, and the limit is 10\nhttp: body too large: POST /up: 9000000 bytes, and the limit is 10\nhttp: body too large: POST /up: 11 bytes, and the limit is 10\nhttp: body too large: POST /up: 11 bytes, and the limit is 10\nhttp: body too large: POST /up: chunked, and the limit is 10\nhttp: body too large: POST /up: chunked, and the limit is 10\nhttp: body too large: POST /up: 9000000 bytes, and the limit is 10\nhttp: body too large: POST /up: 11 bytes, and the limit is 10\n",
+  "exit": 0
+}
