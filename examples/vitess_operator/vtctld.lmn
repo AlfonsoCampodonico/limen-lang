@@ -3,6 +3,7 @@
 // topodata.proto and vschema.proto, without the fields not used here.
 use grpc
 use json
+use time
 
 // ---------- messages ----------
 
@@ -111,8 +112,10 @@ pub struct Vtctld {
     clock: Clock,
 }
 
+// Within 5 s: the address of a pod that has just gone answers nothing at all,
+// and the system itself tries for over two minutes.
 pub fn connect(net: Net, clock: Clock, address: Str) -> Result[Vtctld, Str] {
-    match grpc.connect_plain(net, address) {
+    match time.within(clock, 5s, || grpc.connect_plain(net, address)) {
         Ok(client) => Ok(Vtctld { client, clock }),
         Err(e) => Err("vtctld: {e.message()}"),
     }
@@ -328,4 +331,14 @@ test "the primary is the one of the latest term" {
     let all = [t(100, 1, 10), t(101, 1, 20), t(102, 2, 0)]
     assert_eq(primary(all, "-80").map(|p| p.pod()), Some("db-s0-1"))
     assert_eq(primary(all, "80-").is_none(), true)
+}
+
+test "a vtctld that does not answer is given up on" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, faults: Faults) {
+    let _l = listen.on("v:15999") ?? panic("cannot listen")
+    faults.silent("v:15999")
+    let start = clock.now_ms()
+    let v = connect(net, clock, "v:15999")
+    let r = v.flat_map(|v| v.tablets("k"))
+    assert(r.is_err())
+    assert(clock.now_ms() - start <= 20s)
 }

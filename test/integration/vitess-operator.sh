@@ -2,7 +2,8 @@
 # The Vitess operator (examples/vitess_operator) in a real cluster, with
 # real Vitess: a database over two shards, rows on both, a primary killed
 # while rows are written, a change that starts every server again meanwhile,
-# a password reset, a name that is taken, and the end of it all. Needs
+# backups to an S3 server, a disk that is lost, a password reset, a name that
+# is taken, the end of it all, and the database made again from its backups. Needs
 # Docker, kubectl, zig, some 6 GB of memory, and kind, whose cluster it makes
 # and deletes at the end:
 #   sh test/integration/vitess-operator.sh
@@ -54,10 +55,10 @@ until_ok() {
 reason() { [ "$(kc -n shop get vtc "$1" -o jsonpath='{.status.conditions[0].reason}')" = "$2" ]; }
 primary() { kc -n shop get vtc commerce -o jsonpath="{.status.shards[$1].primary}"; }
 password() { kc -n shop get secret commerce-app -o jsonpath='{.data.password}' | base64 -d; }
-# As an application does: over the network, through a vtgate. The client runs
-# in vtctld's pod, which nothing here takes down.
+# As an application does: over the network, through a vtgate, from a pod of
+# its own.
 sql() {
-  kc -n shop exec deploy/commerce-vtctld -- mysql -h commerce -P 3306 -u commerce "-p$(password)" -NBe "$1" "${2:-commerce}" 2>"$tmp/sql.err" ||
+  kc -n shop exec client -- mysql -h commerce -P 3306 -u commerce "-p$(password)" -NBe "$1" "${2:-commerce}" 2>"$tmp/sql.err" ||
     { cat "$tmp/sql.err" >&2; return 1; }
 }
 is() { got=$(sql "$1" "$3") && [ "$got" = "$2" ]; }
@@ -86,7 +87,9 @@ kc -n limen-vitess rollout status deploy/vitess-operator --timeout=120s
 
 # --- made, and split
 sed 's/10Gi/1Gi/' "$op/deploy/example.yaml" | kc apply -f -
+kc -n shop run client --image=vitess/lite:v24.0.6 --restart=Never --command -- sleep infinity
 until_ok 400 "a cluster of two shards is ready" reason commerce Ready
+kc -n shop wait pod/client --for=condition=ready --timeout=60s
 sql "CREATE TABLE customer (customer_id BIGINT PRIMARY KEY, name VARCHAR(64)); CREATE TABLE orders (order_id BIGINT PRIMARY KEY, customer_id BIGINT)"
 sleep 6 # vtgate learns of new tables from the vttablets
 sql "INSERT INTO customer VALUES (1,'a'),(2,'b'),(3,'c'),(4,'d'),(5,'e'),(6,'f'),(7,'g'),(8,'h')"
@@ -112,7 +115,7 @@ while [ ! -e /tmp/stop ]; do
 done
 touch /tmp/done
 IN
-client() { kc -n shop exec deploy/commerce-vtctld -- bash -c "$1"; }
+client() { kc -n shop exec client -- bash -c "$1"; }
 start_writer() {
   client "rm -f /tmp/done; cat >/tmp/writer.sh <<'IN'
 $(cat "$tmp/writer.sh")
@@ -144,13 +147,72 @@ until_ok 60 "the primary $was was killed, and another took its place" moved "$wa
 until_ok 180 "all servers are up again" reason commerce Ready
 check_writer "a primary killed"
 
-# --- every server starts again, for a change
+# --- every server starts again, for a change: backups are asked for too
+kc apply -f - <<'IN'
+apiVersion: v1
+kind: Namespace
+metadata: { name: s3 }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: s3, namespace: s3 }
+spec:
+  selector: { matchLabels: { app: s3 } }
+  template:
+    metadata: { labels: { app: s3 } }
+    spec:
+      containers:
+        - name: s3
+          image: versity/versitygw:v1.12.0
+          command: [sh, -c, 'mkdir -p /data/backups && exec versitygw --port :7070 --access test --secret testsecret posix /data']
+          readinessProbe: { tcpSocket: { port: 7070 }, periodSeconds: 1 }
+          volumeMounts: [{ name: data, mountPath: /data }]
+      volumes: [{ name: data, emptyDir: {} }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: s3, namespace: s3 }
+spec: { selector: { app: s3 }, ports: [{ port: 7070 }] }
+IN
+kc -n s3 rollout status deploy/s3 --timeout=120s
+kc -n shop create secret generic backups --from-literal=accessKeyId=test --from-literal=secretAccessKey=testsecret
+backup='"backup":{"bucket":"backups","endpoint":"http://s3.s3.svc:7070","forcePathStyle":true,"secretName":"backups","keep":1}'
 start_writer
-kc -n shop patch vtc commerce --type=merge -p '{"spec":{"mysqlResources":{"requests":{"cpu":"50m","memory":"300Mi"}}}}'
+kc -n shop patch vtc commerce --type=merge -p "{\"spec\":{$backup,\"mysqlResources\":{\"requests\":{\"cpu\":\"50m\",\"memory\":\"300Mi\"}}}}"
 until_ok 30 "a change is being made" reason commerce Updating
 until_ok 400 "every MySQL server started again" updated
 until_ok 180 "and the cluster is ready" reason commerce Ready
 check_writer "every server started again"
+
+# --- backups, while rows are written
+back_up() {
+  for i in 0 1; do kc -n shop create job "--from=cronjob/commerce-s$i-backup" "$1-s$i"; done
+  kc -n shop wait "job/$1-s0" "job/$1-s1" --for=condition=complete --timeout=180s || fail "no backup"
+}
+backed_up() { kc -n shop get vtc commerce -o jsonpath='{.status.shards[*].lastBackup}' | grep -q ' '; }
+start_writer
+back_up first
+check_writer "both shards backed up"
+until_ok 60 "the status says when" backed_up
+back_up second
+for i in -80 80-; do
+  [ "$(client "/vt/bin/vtctldclient --server commerce-vtctld:15999 GetBackups commerce/$i" | grep -c .)" = 1 ] || fail "not 1 backup of $i"
+done
+say "the older backups are removed"
+
+# --- a disk is lost, and the logs do not go back to the start
+mysql_of() { kc -n shop exec "$1" -c mysqld -- sh -c 'mysql -S "$(ls /vt/vtdataroot/vt_*/mysql.sock)" -u vt_dba -NBe "$0"' "$2"; }
+for i in 0 1 2; do mysql_of "commerce-s0-$i" "FLUSH BINARY LOGS; PURGE BINARY LOGS BEFORE NOW() + INTERVAL 1 DAY"; done
+hurt=commerce-s0-0
+[ "$(primary 0)" != "$hurt" ] || hurt=commerce-s0-1
+sql "INSERT INTO customer VALUES (9,'i'),(10,'j'),(11,'k'),(12,'l')"
+kc -n shop delete pvc "data-$hurt" --wait=false
+kc -n shop delete pod "$hurt" --grace-period=0 --force 2>/dev/null
+count="SELECT COUNT(*) FROM vt_commerce.customer"
+filled() { [ "$(mysql_of "$hurt" "$count")" = "$(mysql_of "$(primary 0)" "$count")" ]; }
+until_ok 180 "$hurt lost its disk, and has all the rows again" filled
+until_ok 60 "and is up" reason commerce Ready
+sql "DELETE FROM customer WHERE customer_id > 8"
 
 # --- the operator dies
 leader=$(kc -n limen-vitess get lease vitess-operator -o jsonpath='{.spec.holderIdentity}')
@@ -159,8 +221,8 @@ other() { l=$(kc -n limen-vitess get lease vitess-operator -o jsonpath='{.spec.h
 until_ok 60 "another operator leads" other
 
 # --- the VSchema is put back
-client "/vt/bin/vtctldclient --server localhost:15999 ApplyVSchema --vschema '{\"sharded\":true}' commerce" >/dev/null
-back() { client "/vt/bin/vtctldclient --server localhost:15999 GetVSchema commerce" | grep -q xxhash; }
+client "/vt/bin/vtctldclient --server commerce-vtctld:15999 ApplyVSchema --vschema '{\"sharded\":true}' commerce" >/dev/null
+back() { client "/vt/bin/vtctldclient --server commerce-vtctld:15999 GetVSchema commerce" | grep -q xxhash; }
 until_ok 60 "a VSchema changed by hand is put back" back
 
 # --- a new password
@@ -196,4 +258,11 @@ until_ok 60 "its rows are still there" is "SELECT COUNT(*) FROM customer" 8
 kc -n shop delete vtc commerce
 nodisk() { [ -z "$(kc -n shop get pvc -o name)" ]; }
 until_ok 180 "deleted with its disks, as asked" nodisk
+
+# --- made again from its backups, with no disk left
+sed 's/10Gi/1Gi/' "$op/deploy/example.yaml" | sed "s|^spec:|spec:\n  deletionPolicy: Delete\n  backup: $(echo "$backup" | cut -d: -f2-)|" | kc apply -f -
+until_ok 400 "made again from its backups" reason commerce Ready
+until_ok 60 "with the rows it had then" is "SELECT COUNT(*) FROM customer" 8
+kc -n shop delete vtc commerce
+until_ok 180 "deleted" nodisk
 say "all good"

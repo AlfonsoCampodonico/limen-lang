@@ -53,13 +53,15 @@ pub struct VitessClusterSpec {
     // How rows are spread over the shards, as Vitess's VSchema. The operator puts it back when it is changed elsewhere. Left alone when left out.
     // Any JSON value (x-kubernetes-preserve-unknown-fields).
     pub vschema: Option[json.Value],
+    // Backups of each shard to an S3 bucket, taken from a replica while it goes on. A server whose disk is empty fills it from the last one. No backups when left out.
+    pub backup: Option[VitessClusterSpecBackup],
     // Whether deleting this VitessCluster deletes the disks and their data, or leaves them.
     // One of "Retain", "Delete". Default: "Retain".
     pub deletion_policy: Option[Str] @key("deletionPolicy"),
 }
 
-pub fn vitess_cluster_spec(keyspace: VitessClusterSpecKeyspace, shards: Option[Int] = None, tablets: Option[VitessClusterSpecTablets] = None, routers: Option[VitessClusterSpecRouters] = None, topology_servers: Option[Int] = None, image: Option[Str] = None, topology_image: Option[Str] = None, storage: Option[VitessClusterSpecStorage] = None, mysql_resources: Option[VitessClusterSpecMysqlResources] = None, vschema: Option[json.Value] = None, deletion_policy: Option[Str] = None) -> VitessClusterSpec {
-    VitessClusterSpec { keyspace, shards, tablets, routers, topology_servers, image, topology_image, storage, mysql_resources, vschema, deletion_policy }
+pub fn vitess_cluster_spec(keyspace: VitessClusterSpecKeyspace, shards: Option[Int] = None, tablets: Option[VitessClusterSpecTablets] = None, routers: Option[VitessClusterSpecRouters] = None, topology_servers: Option[Int] = None, image: Option[Str] = None, topology_image: Option[Str] = None, storage: Option[VitessClusterSpecStorage] = None, mysql_resources: Option[VitessClusterSpecMysqlResources] = None, vschema: Option[json.Value] = None, backup: Option[VitessClusterSpecBackup] = None, deletion_policy: Option[Str] = None) -> VitessClusterSpec {
+    VitessClusterSpec { keyspace, shards, tablets, routers, topology_servers, image, topology_image, storage, mysql_resources, vschema, backup, deletion_policy }
 }
 
 pub type VitessClusterSpecKeyspace = Str where len ..=20, matches "^[a-z][a-z0-9_]*$"
@@ -92,6 +94,44 @@ pub fn vitess_cluster_spec_mysql_resources(requests: Option[Map[Str, Str]] = Non
     VitessClusterSpecMysqlResources { requests, limits }
 }
 
+// Backups of each shard to an S3 bucket, taken from a replica while it goes on. A server whose disk is empty fills it from the last one. No backups when left out.
+pub struct VitessClusterSpecBackup {
+    pub bucket: VitessClusterSpecBackupBucket,
+    // Where in the bucket they are. NAMESPACE/NAME when left out. Only one VitessCluster may write to a place, and a new one starts with the backups that are there.
+    pub prefix: Option[VitessClusterSpecBackupPrefix],
+    // Default: "us-east-1".
+    pub region: Option[VitessClusterSpecBackupRegion],
+    // The server's URL, when it is not Amazon's.
+    pub endpoint: Option[VitessClusterSpecBackupEndpoint],
+    // Whether the bucket goes in the path of the URL and not in its host, as most servers but Amazon's want.
+    // Default: false.
+    pub force_path_style: Option[Bool] @key("forcePathStyle"),
+    // A Secret with accessKeyId and secretAccessKey.
+    pub secret_name: VitessClusterSpecBackupSecretName @key("secretName"),
+    // When, as a CronJob's schedule, in UTC.
+    // Default: "0 3 * * *".
+    pub schedule: Option[Str],
+    // How many backups of a shard stay; older ones are removed after each new one.
+    // Default: 7.
+    pub keep: Option[VitessClusterSpecBackupKeep],
+}
+
+pub fn vitess_cluster_spec_backup(bucket: VitessClusterSpecBackupBucket, secret_name: VitessClusterSpecBackupSecretName, prefix: Option[VitessClusterSpecBackupPrefix] = None, region: Option[VitessClusterSpecBackupRegion] = None, endpoint: Option[VitessClusterSpecBackupEndpoint] = None, force_path_style: Option[Bool] = None, schedule: Option[Str] = None, keep: Option[VitessClusterSpecBackupKeep] = None) -> VitessClusterSpecBackup {
+    VitessClusterSpecBackup { bucket, prefix, region, endpoint, force_path_style, secret_name, schedule, keep }
+}
+
+pub type VitessClusterSpecBackupBucket = Str where len 3..=63, matches "^[a-z0-9][a-z0-9.-]*$"
+
+pub type VitessClusterSpecBackupPrefix = Str where len ..=200, matches "^[A-Za-z0-9_][A-Za-z0-9._/-]*[A-Za-z0-9_]$"
+
+pub type VitessClusterSpecBackupRegion = Str where len ..=40, matches "^[a-z0-9-]+$"
+
+pub type VitessClusterSpecBackupEndpoint = Str where len ..=200, matches "^https?://[A-Za-z0-9.:-]+$"
+
+pub type VitessClusterSpecBackupSecretName = Str where len ..=253
+
+pub type VitessClusterSpecBackupKeep = Int where 1..=1000
+
 pub struct VitessClusterStatus {
     pub observed_generation: Option[Int] @key("observedGeneration"),
     // Shards with a primary and every server up, of all.
@@ -116,10 +156,13 @@ pub struct VitessClusterStatusShard {
     // How many of its servers are up.
     pub ready: Int,
     pub tablets: Int,
+    // When its last backup was done.
+    // Format: date-time.
+    pub last_backup: Option[Str] @key("lastBackup"),
 }
 
-pub fn vitess_cluster_status_shard(name: Str, ready: Int, tablets: Int, primary: Option[Str] = None) -> VitessClusterStatusShard {
-    VitessClusterStatusShard { name, primary, ready, tablets }
+pub fn vitess_cluster_status_shard(name: Str, ready: Int, tablets: Int, primary: Option[Str] = None, last_backup: Option[Str] = None) -> VitessClusterStatusShard {
+    VitessClusterStatusShard { name, primary, ready, tablets, last_backup }
 }
 
 pub struct VitessClusterStatusCondition {

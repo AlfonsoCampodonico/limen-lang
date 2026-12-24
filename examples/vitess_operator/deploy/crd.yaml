@@ -110,6 +110,41 @@ spec:
                   type: object
                   description: How rows are spread over the shards, as Vitess's VSchema. The operator puts it back when it is changed elsewhere. Left alone when left out.
                   x-kubernetes-preserve-unknown-fields: true
+                backup:
+                  type: object
+                  description: Backups of each shard to an S3 bucket, taken from a replica while it goes on. A server whose disk is empty fills it from the last one. No backups when left out.
+                  required: [bucket, secretName]
+                  properties:
+                    bucket: { type: string, minLength: 3, maxLength: 63, pattern: '^[a-z0-9][a-z0-9.-]*$' }
+                    prefix:
+                      type: string
+                      description: Where in the bucket they are. NAMESPACE/NAME when left out. Only one VitessCluster may write to a place, and a new one starts with the backups that are there.
+                      maxLength: 200
+                      pattern: '^[A-Za-z0-9_][A-Za-z0-9._/-]*[A-Za-z0-9_]$'
+                    region: { type: string, maxLength: 40, pattern: '^[a-z0-9-]+$', default: us-east-1 }
+                    endpoint:
+                      type: string
+                      description: The server's URL, when it is not Amazon's.
+                      maxLength: 200
+                      pattern: '^https?://[A-Za-z0-9.:-]+$'
+                    forcePathStyle:
+                      type: boolean
+                      description: Whether the bucket goes in the path of the URL and not in its host, as most servers but Amazon's want.
+                      default: false
+                    secretName:
+                      type: string
+                      description: A Secret with accessKeyId and secretAccessKey.
+                      maxLength: 253
+                    schedule:
+                      type: string
+                      description: When, as a CronJob's schedule, in UTC.
+                      default: '0 3 * * *'
+                    keep:
+                      type: integer
+                      description: How many backups of a shard stay; older ones are removed after each new one.
+                      minimum: 1
+                      maximum: 1000
+                      default: 7
                 deletionPolicy:
                   type: string
                   description: Whether deleting this VitessCluster deletes the disks and their data, or leaves them.
@@ -136,6 +171,7 @@ spec:
                       primary: { type: string, description: The pod that takes its writes. }
                       ready: { type: integer, description: How many of its servers are up. }
                       tablets: { type: integer }
+                      lastBackup: { type: string, format: date-time, description: When its last backup was done. }
                 conditions:
                   type: array
                   x-kubernetes-list-type: map
