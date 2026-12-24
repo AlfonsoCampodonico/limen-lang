@@ -28,10 +28,8 @@ fn plan(a: app.App) -> Result[Plan, dyn Error] {
     labels["app.kubernetes.io/name"] = name
     labels["app.kubernetes.io/managed-by"] = manager()
     let named = Some(k8s.object_meta(name: Some(name), namespace: meta.namespace, labels: Some(labels)))
-    let image: Str = a.spec.image
-    let replicas: Int = a.spec.replicas ?? 1
     let env = (a.spec.env ?? map()).entries().map(|e| k8s.env_var(e.0, value: Some(e.1)))
-    let container = k8s.container("app", image: Some(image), ports: Some([k8s.container_port(a.spec.port)]), env: Some(env))
+    let container = k8s.container("app", image: Some(a.spec.image), ports: Some([k8s.container_port(a.spec.port)]), env: Some(env))
     let deployment = k8s.deployment(
         metadata: named,
         spec: Some(k8s.deployment_spec(
@@ -40,7 +38,7 @@ fn plan(a: app.App) -> Result[Plan, dyn Error] {
                 metadata: Some(k8s.object_meta(labels: Some(labels))),
                 spec: Some(k8s.pod_spec([container])),
             ),
-            replicas: Some(replicas),
+            replicas: Some(a.spec.replicas ?? 1),
         )),
     )
     let port = k8s.service_port(80, target_port: Some(k8s.port(a.spec.port)))

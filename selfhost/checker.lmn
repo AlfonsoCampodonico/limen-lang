@@ -79,9 +79,9 @@ pub fn unfilled_templates(mut st: env.State, before: Int) {
 // `Template[V]` it stands for, `Template \{ parts: ["text ", " more"],
 // values: [x as a V] }`, by the rules of check.ml's fill_template: a
 // value is a `V` as it is, as its text when `V` is `Str`, wrapped in `V`'s
-// one variant that holds just its type, or, for an `Option`, `None` as
-// `V`'s one variant that holds nothing and `Some(u)` as `u` is. Anything
-// else is E0151.
+// one variant that holds just its type (for a refined type, or its base), or,
+// for an `Option`, `None` as `V`'s one variant that holds nothing and
+// `Some(u)` as `u` is. Anything else is E0151.
 fn fill_template(mut st: env.State, cx: env.Cx, e: ast.Expr, v: types.Ty) {
     let (lit, tsp) = match env.form(st.rewrites, e) {
         EMethod(lit, _, tsp, []) => (lit, tsp),
@@ -166,7 +166,12 @@ fn fill_template(mut st: env.State, cx: env.Cx, e: ast.Expr, v: types.Ty) {
 // One value `x` of type `t` as a `V`, or the notes saying why not.
 fn lift(mut st: env.State, cx: env.Cx, x: ast.Expr, t: types.Ty, v: types.Ty, variants: Option[(Str, List[(Str, List[types.Ty])])], mut count: Int) -> Result[ast.Expr, List[Str]] {
     let same = |a: types.Ty, b: types.Ty| st.show(a) == st.show(b)
-    if same(t, v) {
+    // a refined value is a value of its base
+    let base = |u: types.Ty| match u {
+        TRefined(_, b) => st.subst.repr(b),
+        _ => u,
+    }
+    if same(t, v) || same(base(t), v) && v != TStr {
         return Ok(x)
     }
     if v == TStr {
@@ -186,10 +191,15 @@ fn lift(mut st: env.State, cx: env.Cx, x: ast.Expr, t: types.Ty, v: types.Ty, va
             return Err([])
         },
     }
-    let holding = |u: types.Ty| vs.filter(|vt| match vt.1 {
-        [p] => same(p, u),
-        _ => false,
-    })
+    // a variant of the refined type itself comes first
+    let holding = |u: types.Ty| {
+        let just = |w: types.Ty| vs.filter(|vt| match vt.1 {
+            [p] => same(p, w),
+            _ => false,
+        })
+        let own = just(u)
+        if own.is_empty() { just(base(u)) } else { own }
+    }
     let direct = holding(t)
     if direct.len() == 1 {
         return Ok(wrap(mut st, en, direct[0].0, direct[0].1[0], v, x))
@@ -1246,10 +1256,11 @@ pub fn unrefined(st: env.State, t: types.Ty) -> types.Ty {
 }
 
 // `got` as it goes where `want` is expected: a refined value where its
-// base is expected is the base.
+// base is expected is the base, and so is one in an `Option`.
 pub fn widened(st: env.State, got: types.Ty, want: types.Ty) -> types.Ty {
     match (st.subst.repr(got), st.subst.repr(want)) {
         (TRefined(_, b), TInt) | (TRefined(_, b), TStr) | (TRefined(_, b), TFixed(_, _)) => b,
+        (TNamed("Option", [g]), TNamed("Option", [w])) => types.opt(widened(st, g, w)),
         _ => got,
     }
 }

@@ -1,0 +1,34 @@
+// A refined value in a tagged string is its base's, alone or in an `Option`,
+// unless the tag has a variant for the refined type itself.
+use postgres
+use sql
+
+type Name = Str where len 1..=9
+type Replicas = Int where 0..=100
+
+enum Arg {
+    Whole(Int),
+    Copies(Replicas),
+    Nothing,
+}
+
+fn t(x: Template[Arg]) -> List[Arg] {
+    x.values
+}
+
+fn n(x: Template[Int]) -> Int {
+    x.values.sum()
+}
+
+fn main(root: Root) {
+    let name: Name = "web"
+    let some: Option[Replicas] = Some(3)
+    let none: Option[Name] = None
+    let p = postgres"a = {name} AND b = {some} AND c = {none}"
+    root.stdout.print("{p.text} {p.params}")
+    let q = sql"a = {name} AND b = {some} AND c = {none}"
+    root.stdout.print("{q.text} {q.params}")
+    let r: Replicas = 5
+    root.stdout.print("{t"{r} {some} {1} {r + 1}"}")
+    root.stdout.print("{n"{r} {1}"}")
+}

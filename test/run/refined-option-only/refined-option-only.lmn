@@ -1,0 +1,28 @@
+// Only an `Option`, only toward the base, and not where it could be written.
+type Port = Int where 1..=65535
+type Other = Int where 1..=9
+
+fn list(ps: List[Port]) -> List[Int] {
+    ps
+}
+
+fn inside(ps: Option[List[Port]]) -> Option[List[Int]] {
+    ps
+}
+
+fn back(n: Option[Int]) -> Option[Port] {
+    n
+}
+
+fn other(p: Option[Port]) -> Option[Other] {
+    p
+}
+
+fn set(mut n: Option[Int]) {
+    n = Some(0)
+}
+
+fn main(root: Root) {
+    let mut p: Option[Port] = Some(80)
+    set(mut p)
+}
