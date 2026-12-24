@@ -4,7 +4,6 @@ use json
 use postgres
 use store
 use time
-use url
 
 type Pool = Chan[postgres.Db]
 
@@ -28,9 +27,7 @@ fn not_found() -> http.Response {
 
 // A whole number from `lo` to `hi` in the query, or `default`.
 fn number(r: http.Request, name: Str, default: Int, lo: Int, hi: Int) -> Result[Int, Str] {
-    let Some(at) = r.path.index_of("?") else { return Ok(default) }
-    let params = url.parse_query(r.path.slice(at + 1, r.path.len()))?
-    let Some(text) = url.param(params, name) else { return Ok(default) }
+    let Some(text) = r.query().get(name) else { return Ok(default) }
     match text.parse_int() {
         Some(n) if n >= lo && n <= hi => Ok(n),
         _ => Err("`{name}` is a whole number from {lo} to {hi}"),
