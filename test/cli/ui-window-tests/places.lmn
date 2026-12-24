@@ -6,16 +6,18 @@ struct App {
     work: Bool,
     notes: List[Str],
     at: Int,
+    liked: Bool,
 }
 
 enum Msg {
     Go(Int),
     More(Str),
     Gone(Int),
+    Like,
 }
 
 fn view(a: App) -> ui.Node[Msg] {
-    let mut places = [ui.WithMenu(ui.Fold(a.work, ui.Section("Work")))]
+    let mut places = [ui.Adding(ui.Fold(a.work, ui.Section("Work")))]
     if a.work {
         for n in a.notes { places.push(ui.WithMenu(ui.Place(ui.Document, n))) }
     }
@@ -24,7 +26,9 @@ fn view(a: App) -> ui.Node[Msg] {
     let menu = |i: Int| if i == 0 { [ui.Item("New Note", "", More("new"))] } else {
         [ui.Item("Copy", "", More("{a.notes[i - 1]} too")), ui.Line, ui.Off(ui.Item("Share", "", More("no"))), ui.Item("Remove", "", Gone(i - 1))]
     }
-    ui.PlaceMenu(menu, ui.Sidebar(places, a.at, |i| Go(i), ui.Label("at {a.at}")))
+    let copy = ui.Item("Copy It", "", More("{a.notes.get(a.at - 1) ?? ""} too"))
+    let tools = [ui.TrailMenu([ui.Noted("Work", ""), ui.Place(ui.Document, a.notes.get(a.at - 1) ?? "None")], "What is done to it", [copy]), ui.Toggle(ui.Star, "Favorite", a.liked, Like)]
+    ui.Toolbar(tools, ui.PlaceMenu(menu, ui.Sidebar(places, a.at, |i| Go(i), ui.Label("at {a.at}"))))
 }
 
 fn step(mut a: App, m: Msg) {
@@ -32,17 +36,31 @@ fn step(mut a: App, m: Msg) {
         // the section's words are pressed to show its places or not
         Go(0) => { a.work = !a.work },
         Go(i) => { a.at = i },
+        Like => { a.liked = !a.liked },
         More(s) => a.notes.push(s),
         Gone(i) => { a.notes = a.notes.take(i) + a.notes.skip(i + 1) },
     }
 }
 
-fn first() -> App { App { work: true, notes: ["May", "June"], at: 1 } }
+fn first() -> App { App { work: true, notes: ["May", "June"], at: 1, liked: false } }
 
 fn main(root: Root) -> Result[(), IoError] {
     let end = ui.run(root.ui, "Places", first(), channel(0), view, step)?
     root.stdout.print("{end.work} {end.at} {end.notes}")
     Ok(())
+}
+
+test "a + adds to a place, the title has a menu, and a button is on or off" {
+    let mut t = ui.start(first(), view, step)
+    assert(t.add("Work"))
+    assert(!t.add("May"))
+    assert(!t.add("Garden"))
+    assert(t.menu("Copy It"))
+    assert_eq(t.state.notes, ["May", "June", "new", "May too"])
+    assert(t.click("Favorite"))
+    assert(t.state.liked)
+    assert(t.click("Favorite"))
+    assert(!t.state.liked)
 }
 
 test "sections fold, and places have menus" {
