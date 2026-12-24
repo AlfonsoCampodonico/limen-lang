@@ -77,7 +77,7 @@ static UIImage *ui_icon(NSString *names) {
   return [UIImage systemImageNamed:[names componentsSeparatedByString:@" "].firstObject];
 }
 // a place's title without the tabs that say how far in it is
-static NSString *ui_flat(NSString *s) { return [s stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"\t\x02\x03\x04\x05"]]; }
+static NSString *ui_flat(NSString *s) { return [s stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"\t\x02\x03\x04\x05\x06"]]; }
 
 // ---------- windows ----------
 

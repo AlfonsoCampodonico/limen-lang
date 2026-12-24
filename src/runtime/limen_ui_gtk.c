@@ -208,7 +208,7 @@ static void place_set(GtkWidget *b, const char *icon, const char *text, const ch
      after an icon's names and \x1d is its ink */
   int steps = 0, is = 0;
   gboolean over = FALSE;
-  for (; *text && strchr("\t\2\3\4\5", *text); text++) if (*text == '\t') steps++; else if (*text == 2) over = TRUE; else if (*text < 5) is = *text;
+  for (; *text && strchr("\t\2\3\4\5\6", *text); text++) if (*text == '\t') steps++; else if (*text == 2) over = TRUE; else if (*text < 5) is = *text;
   char *names = g_strdup(icon), *ink = strchr(names, '\x1d');
   if (ink) *ink++ = 0;
   icon = names;
@@ -2239,7 +2239,7 @@ static void ui_side(Win *w, int at, char **f, int n) {
       row = gtk_list_box_get_row_at_index(GTK_LIST_BOX(w->side), i);
     }
     place_set(gtk_list_box_row_get_child(row), f[i * 3], f[i * 3 + 1], f[i * 3 + 2]);
-    gtk_accessible_update_property(GTK_ACCESSIBLE(row), GTK_ACCESSIBLE_PROPERTY_LABEL, f[i * 3 + 1] + strspn(f[i * 3 + 1], "\t\2\3\4\5"), -1);
+    gtk_accessible_update_property(GTK_ACCESSIBLE(row), GTK_ACCESSIBLE_PROPERTY_LABEL, f[i * 3 + 1] + strspn(f[i * 3 + 1], "\t\2\3\4\5\6"), -1);
     /* a section is only pressed to show what is under it */
     gboolean goes = !strchr(f[i * 3 + 1], 2) || strpbrk(f[i * 3 + 1], "\3\4");
     gtk_list_box_row_set_selectable(row, goes);
@@ -2305,7 +2305,7 @@ static void ui_tabs(Win *w, int at, char **f, int n) {
   gtk_widget_set_margin_top(w->strip, 4);
   gtk_widget_set_margin_bottom(w->strip, 4);
   for (int i = 0; i < n; i++) {
-    const char *said = f[i * 3 + 1], *title = said + strspn(said, "\t\2\3\4\5");
+    const char *said = f[i * 3 + 1], *title = said + strspn(said, "\t\2\3\4\5\6");
     GtkWidget *both = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0), *b[2] = { gtk_button_new_with_label(title), gtk_button_new_from_icon_name("window-close-symbolic") };
     gtk_widget_add_css_class(both, "linked");
     ui_worded(b[1], "Close Tab");

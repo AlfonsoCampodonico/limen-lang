@@ -48,6 +48,13 @@ static NSMenuItem *said(const char *c) {
   size_t n = strcspn(c, ";");
   return titled(NSApp.mainMenu, [[NSString alloc] initWithBytes:c length:n encoding:NSUTF8StringEncoding]);
 }
+// Choose the line of a toolbar's menu that is line n of the toolbar.
+static BOOL tagged(NSMenu *m, NSInteger n) {
+  for (NSMenuItem *it in m.itemArray)
+    if (it.submenu) { if (tagged(it.submenu, n)) return YES; }
+    else if (it.action && it.enabled && it.tag == n) { [m performActionForItemAtIndex:[m indexOfItem:it]]; return YES; }
+  return NO;
+}
 // A key pressed in the window: a canvas's step "n", as "S-Left" or "a", with
 // S- for shift, A- for option and C- for command before it.
 static void key(NSWindow *x, const char *name) {
@@ -133,6 +140,21 @@ static void act(const char *c) {
     if (!ui_offer_key((NSTextView *)nth('e', 0).inner, @(c + 2))) fprintf(stderr, "ui drive: nothing is offered\n");
     return;
   }
+  if (c[0] == 'W') {   // the window as wide as that, and what its toolbar then has no room for
+    NSRect r = ui_window.frame;
+    r.size.width = atof(c + 1);
+    [ui_window setFrame:r display:YES];
+    [ui_window layoutIfNeeded];
+    for (NSToolbarItem *it in ui_window.toolbar.items) if (![ui_window.toolbar.visibleItems containsObject:it]) fprintf(stderr, "no room: %s\n", it.label.UTF8String);
+    return;
+  }
+  if (c[0] == 'b' && c[1] && (c[1] < '0' || c[1] > '9')) {   // by its words
+    NSArray<NSString *> *f = ui_win_of(ui_window).tools;
+    for (NSUInteger i = 0; i * 4 < f.count; i++)
+      if ([f[i * 4 + 2] isEqual:@(c + 1)] || ([f[i * 4] isEqual:@"i"] && [f[i * 4 + 1] isEqual:@(c + 1)])) { char n[24]; snprintf(n, sizeof n, "b%lu", (unsigned long)i); act(n); return; }
+    fprintf(stderr, "ui drive: no button %s\n", c + 1);
+    return;
+  }
   if (c[0] == 'b') {
     for (NSToolbarItem *it in ui_window.toolbar.items)
       if ([it isKindOfClass:NSToolbarItemGroup.class]) {
@@ -143,6 +165,10 @@ static void act(const char *c) {
         [NSApp sendAction:g.action to:g.target from:g];
         return;
       } else if (it.action == @selector(tool:) && ui_win_of(ui_window).heads[(NSUInteger)it.tag].integerValue == atoi(c + 1) && it.enabled) { [NSApp sendAction:it.action to:it.target from:it]; return; }
+    for (NSToolbarItem *it in ui_window.toolbar.items) {   // a line of a menu there
+      NSMenu *m = [it isKindOfClass:NSMenuToolbarItem.class] ? ((NSMenuToolbarItem *)it).menu : [it.view isKindOfClass:LimenTrail.class] ? ((LimenTrail *)it.view).last.menu : nil;
+      if (m && tagged(m, atoi(c + 1))) return;
+    }
     fprintf(stderr, "ui drive: no button %s\n", c + 1);
     return;
   }
@@ -164,12 +190,18 @@ static void act(const char *c) {
     }
     return;
   }
-  if (c[0] == 'l') {   // the sidebar's place N: "lN" its menu, "loN" the pointer over it, "liN" line N of the menu that is up
+  if (c[0] == 'l' && c[1] == '+') {   // the + of the sidebar's place N
+    LimenLine *v = [ui_win_of(ui_window).side viewAtColumn:0 row:atoi(c + 2) makeIfNecessary:YES];
+    [v hover:YES];
+    [v.plus performClick:nil];
+    return;
+  }
+  if (c[0] == 'l') {   // the sidebar's place N: "lN" its menu, "l+N" its +, "loN" the pointer over it, "liN" line N of the menu that is up
     LimenWin *w = ui_win_of(ui_window);
     if (c[1] == 'i') { NSMenuItem *it = ui_popped ? line(ui_popped, atoi(c + 2)) : nil; if (!it) { fprintf(stderr, "ui drive: no line %s\n", c + 2); return; } [ui_popped cancelTracking]; [it.menu performActionForItemAtIndex:[it.menu indexOfItem:it]]; return; }
     LimenLine *v = [w.side viewAtColumn:0 row:atoi(c + (c[1] == 'o' ? 2 : 1)) makeIfNecessary:YES];
     [v hover:YES];
-    if (c[1] != 'o') [v.dots performClick:nil];
+    if (c[1] != 'o') [w asks:atoi(c + 1) at:NSMakePoint(NSMaxX(v.frame), NSMaxY([w.side rectOfRow:atoi(c + 1)]))];
     return;
   }
   if (c[0] == 's' && ui_is_section(ui_win_of(ui_window).places[(NSUInteger)atoi(c + 1) * 3 + 1])) { [ui_win_of(ui_window) press:atoi(c + 1)]; return; }

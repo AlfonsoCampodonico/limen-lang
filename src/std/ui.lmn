@@ -471,12 +471,18 @@ pub enum Tool[M] {
     // it: its picture, what it does in words, whether it is the one that is
     // on, and its message
     Mode(Icon, Str, Bool, M),
+    // a button that is on or off by itself: its picture, what it does in
+    // words, whether it is on, and its message
+    Toggle(Icon, Str, Bool, M),
     // room between one group of buttons and the next
     Space,
     // where what the window shows is, in place of the window's title: the
     // places that lead to it, with that itself last. What is before it stands
     // at its left and what is after it at the window's end, all of it plain
     Trail(List[Place]),
+    // the same, where that itself, the last, opens a menu of what is done to
+    // it: what is in there in words, and the menu's lines
+    TrailMenu(List[Place], Str, List[Entry[M]]),
     // a button that opens a menu: its picture, what is in there in words, and
     // the menu's lines
     More(Icon, Str, List[Entry[M]]),
@@ -501,17 +507,20 @@ pub enum Place {
     // words over the places after it, which is no place to go. In a `Fold` it
     // is one to press, to show those places or not
     Section(Str),
-    // one that has a menu, which the view's `PlaceMenu` gives the lines of: the
-    // other button brings it up, and a button at the line's end while the
-    // pointer is over it
+    // one that has a menu, which the view's `PlaceMenu` gives the lines of, and
+    // the other button brings up. What is in it should be elsewhere too, as in
+    // the window's menus: nothing in the line says that it is there
     WithMenu(Place),
+    // one with a menu whose first line adds something to it, as a note to a
+    // folder: a + at the line's end does that, while the pointer is over it
+    Adding(Place),
     ..
 }
 
 // Its icon's names, title and count, "" for none. Without an icon, the last
 // is the text under the title. Before the title a tab is a step in, \u{3} an
 // arrow that points down, \u{4} one that points to the title, \u{2} says that it
-// is a section and \u{5} that it has a menu. An ink is after the names and \u{1d}.
+// is a section, \u{5} that it has a menu and \u{6} that it has a + too. An ink is after the names and \u{1d}.
 fn line(p: Place) -> (Str, Str, Str) {
     match p {
         Place(i, title) => (drawn(i), title, ""),
@@ -536,15 +545,19 @@ fn line(p: Place) -> (Str, Str, Str) {
             let (i, title, note) = line(at)
             (i, "\u{5}{title}", note)
         },
+        Adding(at) => {
+            let (i, title, note) = line(at)
+            (i, "\u{5}\u{6}{title}", note)
+        },
     }
 }
 
 // A title without what `line` puts before it.
-fn bare(title: Str) -> Str { ["\u{2}", "\u{3}", "\u{4}", "\u{5}"].fold(title, |s, sign| s.replace(sign, "")).trim() }
+fn bare(title: Str) -> Str { ["\u{2}", "\u{3}", "\u{4}", "\u{5}", "\u{6}"].fold(title, |s, sign| s.replace(sign, "")).trim() }
 
 fn title_of(p: Place) -> Str {
     match p {
-        Under(_, at) | Fold(_, at) | Inked(_, at) | WithMenu(at) => title_of(at),
+        Under(_, at) | Fold(_, at) | Inked(_, at) | WithMenu(at) | Adding(at) => title_of(at),
         Section(title) => title,
         _ => line(p).1,
     }
@@ -554,7 +567,7 @@ fn title_of(p: Place) -> Str {
 fn is_words(p: Place) -> Bool {
     match p {
         Section(_) => true,
-        Under(_, at) | Inked(_, at) | WithMenu(at) => is_words(at),
+        Under(_, at) | Inked(_, at) | WithMenu(at) | Adding(at) => is_words(at),
         _ => false,
     }
 }
@@ -633,6 +646,10 @@ pub enum Icon {
     Landscape,
     Percent,
     Money,
+    // a page with its words, an open book, and dots with lines between them
+    Sheet,
+    Book,
+    Web,
     ..
 }
 
@@ -689,6 +706,8 @@ fn drawn(i: Icon) -> Str {
         Redo => ("arrow.uturn.forward", "edit-redo"),
         Table => ("tablecells", "x-office-spreadsheet"),
         Landscape => ("photo", "image-x-generic"),
+        Sheet => ("doc.text", "x-office-document"),
+        Book => ("book", "accessories-dictionary"),
         // the themes have none for these: the sign itself
         Marker => {
             return "highlighter =▒"
@@ -717,6 +736,9 @@ fn drawn(i: Icon) -> Str {
         },
         Money => {
             return "dollarsign =$"
+        },
+        Web => {
+            return "point.3.connected.trianglepath.dotted =∴"
         },
     }
     "{mac} {gtk}-symbolic"
@@ -1802,8 +1824,9 @@ fn menus[M](n: Node[M]) -> List[Choosable[M]] {
 
 // The toolbar as the backends know it: "a" is a button, "m" one of those of
 // which one is on, "-" is room, "p" is one of the places of a trail, and "o" is
-// a menu, whose lines come after it as the menus' do, until ">"; the icon's
-// names; the text; "u" when it can be used and "t" when it is on.
+// a menu, whose lines come after it as the menus' do, until ">", with "p" when
+// it is that of the trail before it; the icon's names; the text; "u" when it
+// can be used and "t" when it is on.
 fn tools[M](n: Node[M]) -> List[Choosable[M]] {
     match n {
         Toolbar(ts, _) => buttons(ts),
@@ -1816,19 +1839,28 @@ fn buttons[M](ts: List[Tool[M]]) -> List[Choosable[M]] {
     ts.flat_map(|t| match t {
         Action(i, s, m) => [Choosable { fields: ("a", drawn(i), s, "u"), msg: Some(m) }],
         Mode(i, s, on, m) => [Choosable { fields: ("m", drawn(i), s, if on { "ut" } else { "u" }), msg: Some(m) }],
+        Toggle(i, s, on, m) => [Choosable { fields: ("a", drawn(i), s, if on { "ut" } else { "u" }), msg: Some(m) }],
         NoAction(i, s) => [Choosable { fields: ("a", drawn(i), s, ""), msg: None }],
         Space => [Choosable { fields: ("-", "", "", ""), msg: None }],
-        Trail(ps) => ps.map(|p| {
-            let (icon, title, _) = line(p)
-            Choosable { fields: ("p", icon, bare(title), ""), msg: None }
-        }),
-        More(i, s, es) => {
-            let mut out = [Choosable { fields: ("o", drawn(i), s, "u"), msg: None }]
-            for e in es { entry(e, true, mut out) }
-            out.push(Choosable { fields: (">", "", "", ""), msg: None })
-            out
-        },
+        Trail(ps) => trail(ps),
+        TrailMenu(ps, s, es) => trail(ps) + opening(Icon.Down, s, "up", es),
+        More(i, s, es) => opening(i, s, "u", es),
     })
+}
+
+fn trail[M](ps: List[Place]) -> List[Choosable[M]] {
+    ps.map(|p| {
+        let (icon, title, _) = line(p)
+        Choosable { fields: ("p", icon, bare(title), ""), msg: None }
+    })
+}
+
+// A button that opens a menu, and its lines.
+fn opening[M](i: Icon, s: Str, state: Str, es: List[Entry[M]]) -> List[Choosable[M]] {
+    let mut out = [Choosable { fields: ("o", drawn(i), s, state), msg: None }]
+    for e in es { entry(e, true, mut out) }
+    out.push(Choosable { fields: (">", "", "", ""), msg: None })
+    out
 }
 
 // The bar beside a selection, which is to the backends as a toolbar is.
@@ -2027,6 +2059,13 @@ fn place_menu[M](n: Node[M]) -> Option[fn(Int) -> List[Entry[M]]] {
     }
 }
 
+// What the + of place `i` does, if it is still the one titled `title`: the
+// first line of its menu.
+fn added[M](n: Node[M], i: Int, title: Str) -> Option[M] {
+    if !title.contains("\u{6}") { return None }
+    lines_of(n, i, title).get(0)?.msg
+}
+
 // The message of the line that was number `i` and says `text`, if it still
 // does and can be used.
 fn chosen[M](lines: List[Choosable[M]], i: Int, text: Str) -> Option[M] {
@@ -2190,9 +2229,10 @@ pub fn run[S, M](ui: Ui, title: Str, first: S, inbox: Chan[M], view: fn(S) -> No
                         }
                         None
                     } else if id == -14 {
-                        // which place, its title and what the line says
+                        // which place, its title and what the line says; -1 is its +
                         let at = text.split("\u{1f}")
-                        content(panes, seq, view(state)).flat_map(|n| chosen(lines_of(n, (at.get(0) ?? "").parse_int() ?? -1, at.get(1) ?? ""), value, at.skip(2).join("\u{1f}")))
+                        let place = (at.get(0) ?? "").parse_int() ?? -1
+                        content(panes, seq, view(state)).flat_map(|n| if value < 0 { added(n, place, at.get(1) ?? "") } else { chosen(lines_of(n, place, at.get(1) ?? ""), value, at.skip(2).join("\u{1f}")) })
                     } else if id == -15 {
                         // the files' numbers; what could not be opened is none
                         let files = text.split(" ").flat_map(|i| i.parse_int().map(|i| [i]) ?? []).filter(|i| limen_ui_file_kind(i) == "f").map(|i| File { id: i, name: limen_ui_file_text(i), held: None })
@@ -2690,6 +2730,14 @@ pub fn menu_at[S, M](mut self: Trial[S, M], place: Str, text: Str) -> Bool {
     self.first(|n| {
         let i = list.index_of(titles(n), place)?
         lines_of(n, i, places(n)[i * 3 + 2]).find(|c| c.fields.1 == text && c.msg.is_some()).flat_map(|c| c.msg)
+    })
+}
+
+// Press the + of the sidebar's place that is titled so; false when it has none.
+pub fn add[S, M](mut self: Trial[S, M], place: Str) -> Bool {
+    self.first(|n| {
+        let i = list.index_of(titles(n), place)?
+        added(n, i, places(n)[i * 3 + 2])
     })
 }
 

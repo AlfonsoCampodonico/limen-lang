@@ -80,13 +80,13 @@ static NSImage *ui_icon(NSString *names, NSString *text) {
 
 // A place's title without what is before it: a tab for each step it is in, and
 // what else it is, a bit for each sign: 2 for a section, 3 and 4 for one that
-// is open and closed, 5 for one that has a menu.
-enum { UI_SECTION = 1 << 2, UI_OPEN = 1 << 3, UI_CLOSED = 1 << 4, UI_MENUED = 1 << 5, UI_FOLDS = UI_OPEN | UI_CLOSED };
+// is open and closed, 5 for one that has a menu, 6 for one that has a + too.
+enum { UI_SECTION = 1 << 2, UI_OPEN = 1 << 3, UI_CLOSED = 1 << 4, UI_MENUED = 1 << 5, UI_ADDS = 1 << 6, UI_FOLDS = UI_OPEN | UI_CLOSED };
 static NSString *ui_steps(NSString *title, NSUInteger *steps, unsigned *is) {
   NSUInteger n = 0, in = 0;
   unichar c;
   unsigned signs = 0;
-  for (; n < title.length && ((c = [title characterAtIndex:n]) == '\t' || (c >= 2 && c <= 5)); n++)
+  for (; n < title.length && ((c = [title characterAtIndex:n]) == '\t' || (c >= 2 && c <= 6)); n++)
     if (c == '\t') in++;
     else signs |= 1u << c;
   if (steps) *steps = in;
@@ -100,11 +100,11 @@ static NSColor *ui_own_ink(NSString *icon);
 // or, without an icon, the note under the title.
 @class LimenLine;
 @protocol LimenAsked
-- (void)moreOf:(LimenLine *)v;   // the button at the line's end
+- (void)addTo:(LimenLine *)v;   // the button at the line's end
 @end
 @interface LimenLine : NSTableCellView
 @property (weak) id<LimenAsked> win;   // of a sidebar's line
-@property NSButton *dots;              // which brings its menu up, while the pointer is over it
+@property NSButton *plus;              // which adds something to it, while the pointer is over it
 @property BOOL over;                   // the pointer is
 @property NSTextField *title;          // the textField too, but where its row marks the chosen one (tint)
 @property BOOL chosen;                 // its row says so
@@ -218,28 +218,28 @@ static NSColor *ui_own_ink(NSString *icon);
 - (void)hover:(BOOL)on {
   self.over = on;
   self.arrow.hidden = !(self.is & UI_FOLDS) || (self.is & UI_SECTION && self.is & UI_OPEN && !on);
-  BOOL has = on && self.is & UI_MENUED && !self.title.editable;
-  if (has && !self.dots) {
-    NSButton *b = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"ellipsis" accessibilityDescription:@"More"] target:self action:@selector(asked:)];
+  BOOL has = on && self.is & UI_ADDS && !self.title.editable;
+  if (has && !self.plus) {
+    NSButton *b = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"plus" accessibilityDescription:@"Add"] target:self action:@selector(adds:)];
     b.bordered = NO;
     b.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:13 weight:NSFontWeightMedium];
     b.contentTintColor = NSColor.secondaryLabelColor;
-    b.toolTip = @"More";
+    b.toolTip = @"Add";
     b.translatesAutoresizingMaskIntoConstraints = NO;
     [self addSubview:b];
-    self.dots = b;
+    self.plus = b;
     self.clear = @[[self.title.trailingAnchor constraintLessThanOrEqualToAnchor:b.leadingAnchor constant:-4]];
     [NSLayoutConstraint activateConstraints:@[
-      [b.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-self.side + 1],   // its dots end where a note does
+      [b.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-self.side + 1],   // it ends where a note does
       [b.centerYAnchor constraintEqualToAnchor:self.title.centerYAnchor],
       [b.widthAnchor constraintEqualToConstant:20],
-      [b.heightAnchor constraintEqualToConstant:20]]];   // or it is as low as its dots, which are then drawn smaller
+      [b.heightAnchor constraintEqualToConstant:20]]];
   }
-  self.dots.hidden = !has;
+  self.plus.hidden = !has;
   self.note.hidden = has;
   if (has) [NSLayoutConstraint activateConstraints:self.clear]; else if (self.clear) [NSLayoutConstraint deactivateConstraints:self.clear];
 }
-- (void)asked:(id)from { [self.win moreOf:self]; }
+- (void)adds:(id)from { [self.win addTo:self]; }
 @end
 // The sidebar's list, whose places can have a menu.
 @interface LimenPlaces : NSTableView
@@ -279,6 +279,7 @@ static NSArray<NSString *> *ui_parts(NSString *s) {
 @property NSArray<NSString *> *naming;     // the place whose name is written, and that name, or nothing
 @property NSTextField *namer;              // where, while it is
 @property NSArray<NSLayoutConstraint *> *plain, *under;   // the sidebar's list without that field, and with it
+- (NSMenu *)more:(NSUInteger)i;
 @end
 static void ui_named(LimenWin *w, NSString *name, BOOL on);
 static void ui_to_text(LimenWin *w);
@@ -322,9 +323,16 @@ static BOOL ui_has_parts(NSTextView *t);
 - (void)setSelected:(BOOL)on { [super setSelected:on]; [self tint]; self.needsDisplay = YES; }
 - (void)didAddSubview:(NSView *)v { [super didAddSubview:v]; [self tint]; }
 @end
+// The button that hides the sidebar, beside a trail: macOS's own keeps its bezel.
+#define UI_HIDES @"limen-sidebar"
+static NSImage *ui_dyed(NSImage *is, NSColor *ink) { return [is imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPaletteColors:@[ink]]] ?: is; }
+// Whether line i of a toolbar is the menu of the trail before it.
+static BOOL ui_of_trail(NSArray<NSString *> *f, NSUInteger i) { return [f[i * 4] isEqual:@"o"] && [f[i * 4 + 3] containsString:@"p"]; }
 // Where what the window shows is, in the title's place: the places that lead to
 // it, faint, and that itself.
 @interface LimenTrail : NSStackView
+@property (weak) LimenWin *win;
+@property NSPopUpButton *last;   // that itself, when it opens a menu
 @end
 @implementation LimenTrail
 - (instancetype)init {
@@ -334,22 +342,63 @@ static BOOL ui_has_parts(NSTextView *t);
   self.edgeInsets = NSEdgeInsetsMake(0, 4, 0, 4);
   return self;
 }
+// Where there is no room the places before the last shrink, the first of them
+// first: one with no room for its name is not shown, nor the sign after it.
+- (void)layout {
+  [super layout];
+  CGFloat shown = 1;
+  for (NSTextField *t in self.arrangedSubviews) {
+    if (![t isKindOfClass:NSTextField.class]) continue;
+    if (![t.stringValue isEqual:@"/"]) shown = NSWidth(t.frame) < MIN(t.intrinsicContentSize.width - 1, 28) ? 0 : 1;
+    t.alphaValue = shown;
+  }
+}
 - (void)holds:(NSArray<NSString *> *)f from:(NSUInteger)i {
   for (NSView *v in self.arrangedSubviews.copy) [v removeFromSuperview];
+  self.last = nil;
   for (NSUInteger first = i; i * 4 < f.count && [f[i * 4] isEqual:@"p"]; i++) {
     BOOL last = i * 4 + 4 >= f.count || ![f[i * 4 + 4] isEqual:@"p"];
-    if (i > first) [self says:@"/" bold:NO faint:NSColor.tertiaryLabelColor keeps:NSLayoutPriorityRequired];
+    float keeps = 200 + (float)MIN(i - first, 90) * 2;
+    if (i > first) [self says:@"/" bold:NO faint:NSColor.tertiaryLabelColor keeps:keeps - 1];
     NSImage *is = f[i * 4 + 1].length ? ui_icon([f[i * 4 + 1] componentsSeparatedByString:@"\x1d"].firstObject, @"") : nil;
     if (is) {
       NSColor *own = ui_own_ink(f[i * 4 + 1]);
       // a toolbar draws a template in its own gray, whatever its tint
-      if (own && is.template) is = [is imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPaletteColors:@[own]]] ?: is;
+      if (is.template) is = ui_dyed(is, own ?: NSColor.secondaryLabelColor);
+    }
+    if (last && i * 4 + 7 < f.count && ui_of_trail(f, i + 1)) {
+      [self opens:f[i * 4 + 2] image:is menu:[self.win more:i + 1] said:f[i * 4 + 6]];
+      return;
+    }
+    if (is) {
+      NSColor *own = ui_own_ink(f[i * 4 + 1]);
       NSImageView *v = [NSImageView imageViewWithImage:is];
       v.contentTintColor = own ?: NSColor.secondaryLabelColor;
       [self addArrangedSubview:v];
     }
-    [self says:f[i * 4 + 2] bold:last faint:last ? NSColor.labelColor : NSColor.secondaryLabelColor keeps:last ? 400 : 200];
+    [self says:f[i * 4 + 2] bold:last faint:last ? NSColor.labelColor : NSColor.secondaryLabelColor keeps:last ? 400 : keeps];
   }
+}
+// A pull-down button shows its menu's first line, and not in the menu.
+- (void)opens:(NSString *)s image:(NSImage *)is menu:(NSMenu *)m said:(NSString *)what {
+  NSPopUpButton *b = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:YES];
+  b.bezelStyle = NSBezelStyleAccessoryBar;
+  b.showsBorderOnlyWhileMouseInside = YES;
+  NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:s action:NULL keyEquivalent:@""];
+  it.attributedTitle = [[NSAttributedString alloc] initWithString:s attributes:@{ NSFontAttributeName: [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold], NSForegroundColorAttributeName: NSColor.labelColor }];
+  it.image = is;
+  [m insertItem:it atIndex:0];
+  b.menu = m;
+  b.imagePosition = NSImageLeading;
+  b.toolTip = what;
+  b.accessibilityLabel = [NSString stringWithFormat:@"%@, %@", s, what];
+  ((NSPopUpButtonCell *)b.cell).lineBreakMode = NSLineBreakByTruncatingTail;
+  [b setContentCompressionResistancePriority:400 forOrientation:NSLayoutConstraintOrientationHorizontal];
+  NSView *before = self.arrangedSubviews.lastObject;
+  [self addArrangedSubview:b];
+  [b.widthAnchor constraintLessThanOrEqualToConstant:240].active = YES;   // a long one leaves the buttons their room
+  if (before) [self setCustomSpacing:0 afterView:before];   // the button has room of its own at its sides
+  self.last = b;
 }
 - (void)says:(NSString *)s bold:(BOOL)bold faint:(NSColor *)ink keeps:(NSLayoutPriority)p {
   NSTextField *t = [NSTextField labelWithString:s];
@@ -361,8 +410,8 @@ static BOOL ui_has_parts(NSTextView *t);
 }
 @end
 static void ui_menu(NSMenu *m, NSArray<NSString *> *f, NSUInteger *i, BOOL ours, SEL act);
-// The toolbar's first line for each of its items: a group and a trail are one,
-// and so is a menu with its lines.
+// The toolbar's first line for each of its items: a group is one, a trail with
+// its menu, and a menu with its lines.
 static NSArray<NSNumber *> *ui_heads(NSArray<NSString *> *f) {
   NSMutableArray *all = [NSMutableArray array];
   NSString *had = @"";
@@ -371,6 +420,7 @@ static NSArray<NSNumber *> *ui_heads(NSArray<NSString *> *f) {
     NSString *kind = f[i * 4];
     if (in) { if ([kind isEqual:@"<"]) in++; else if ([kind isEqual:@">"]) in--; continue; }
     if ([kind isEqual:@"o"]) in = 1;
+    if (ui_of_trail(f, i)) continue;
     if (!([kind isEqual:had] && ([kind isEqual:@"m"] || [kind isEqual:@"p"]))) [all addObject:@(i)];
     had = kind;
   }
@@ -384,6 +434,7 @@ static NSArray<NSString *> *ui_kept(NSArray<NSString *> *f) {
     NSString *kind = f[i * 4];
     if (in) { if ([kind isEqual:@"<"]) in++; else if ([kind isEqual:@">"]) in--; continue; }
     if ([kind isEqual:@"o"]) in = 1;
+    if (ui_of_trail(f, i)) continue;
     if (![kind isEqual:@"p"]) [all addObject:[NSString stringWithFormat:@"%@%@\n%@", kind, f[i * 4 + 1], f[i * 4 + 2]]];
     else if (![all.lastObject isEqual:@"p"]) [all addObject:@"p"];
   }
@@ -431,7 +482,7 @@ static NSArray<NSString *> *ui_kept(NSArray<NSString *> *f) {
 }
 - (NSArray<NSToolbarItemIdentifier> *)toolbarDefaultItemIdentifiers:(NSToolbar *)t {
   NSMutableArray *ids = [NSMutableArray array];
-  if (self.side) [ids addObjectsFromArray:@[NSToolbarToggleSidebarItemIdentifier, NSToolbarSidebarTrackingSeparatorItemIdentifier]];
+  if (self.side) [ids addObjectsFromArray:@[self.trails ? UI_HIDES : NSToolbarToggleSidebarItemIdentifier, NSToolbarSidebarTrackingSeparatorItemIdentifier]];
   if (!self.trails) [ids addObject:NSToolbarFlexibleSpaceItemIdentifier];
   for (NSUInteger k = 0; k < self.heads.count; k++) {
     NSString *kind = self.tools[self.heads[k].unsignedIntegerValue * 4];
@@ -442,11 +493,20 @@ static NSArray<NSString *> *ui_kept(NSArray<NSString *> *f) {
 }
 - (NSArray<NSToolbarItemIdentifier> *)toolbarAllowedItemIdentifiers:(NSToolbar *)t { return [self toolbarDefaultItemIdentifiers:t]; }
 - (NSToolbarItem *)toolbar:(NSToolbar *)t itemForItemIdentifier:(NSToolbarItemIdentifier)name willBeInsertedIntoToolbar:(BOOL)now {
+  if ([name isEqual:UI_HIDES]) {
+    NSToolbarItem *it = [[NSToolbarItem alloc] initWithItemIdentifier:name];
+    it.image = [NSImage imageWithSystemSymbolName:@"sidebar.left" accessibilityDescription:@"Sidebar"];
+    it.label = it.toolTip = @"Sidebar";
+    it.bordered = NO;
+    it.action = @selector(toggleSidebar:);
+    return it;
+  }
   if ((NSUInteger)name.integerValue >= self.heads.count) return nil;
   NSUInteger i = self.heads[(NSUInteger)name.integerValue].unsignedIntegerValue;
   if ([self.tools[i * 4] isEqual:@"p"]) {
     NSToolbarItem *it = [[NSToolbarItem alloc] initWithItemIdentifier:name];
     LimenTrail *t = [[LimenTrail alloc] init];
+    t.win = self;
     it.view = t;
     it.bordered = NO;
     it.visibilityPriority = NSToolbarItemVisibilityPriorityHigh;
@@ -473,19 +533,32 @@ static NSArray<NSString *> *ui_kept(NSArray<NSString *> *f) {
     NSToolbarItemGroup *g = [NSToolbarItemGroup groupWithItemIdentifier:name images:images selectionMode:NSToolbarItemGroupSelectionModeSelectOne labels:texts target:self action:@selector(mode:)];
     for (NSUInteger k = 0; k < g.subitems.count; k++) g.subitems[k].toolTip = texts[k];
     g.controlRepresentation = NSToolbarItemGroupControlRepresentationExpanded;
+    g.label = @"View";   // in the menu of what there is no room for
     [self modes:g];
     return g;
   }
   NSToolbarItem *it = [[NSToolbarItem alloc] initWithItemIdentifier:name];
-  it.image = ui_icon(self.tools[i * 4 + 1], self.tools[i * 4 + 2]);
   it.label = it.toolTip = self.tools[i * 4 + 2];
   it.bordered = !self.trails;   // plain beside a trail
   it.autovalidates = NO;   // the program says what can be used
   it.tag = name.integerValue;
   it.target = self;
   it.action = @selector(tool:);
-  it.enabled = [self.tools[i * 4 + 3] containsString:@"u"];   // after the action, which turns it on
+  [self usable:it];   // after the action, which turns it on
   return it;
+}
+// Whether a button can be used, and its picture: one that is on is filled, if
+// there is such a one, and in the accent.
+- (void)usable:(NSToolbarItem *)it {
+  NSUInteger i = self.heads[(NSUInteger)it.tag].unsignedIntegerValue * 4;
+  NSString *names = self.tools[i + 1], *text = self.tools[i + 2];
+  NSImage *is = ui_icon(names, text);
+  if ([self.tools[i + 3] containsString:@"t"] && is) {
+    NSString *full = [[names componentsSeparatedByString:@" "].firstObject stringByAppendingString:@".fill"];
+    is = ui_dyed([NSImage imageWithSystemSymbolName:full accessibilityDescription:text] ?: is, ui_ink(UI_ACCENT, nil));
+  }
+  it.image = is;
+  it.enabled = [self.tools[i + 3] containsString:@"u"];
 }
 // Which of a group is on. A group does not keep a tag (it is -1), so where its
 // first button is comes from its name.
@@ -545,9 +618,9 @@ static NSArray<NSString *> *ui_kept(NSArray<NSString *> *f) {
   self.asked = at;
   ui_event(-13, self.ident, i, title.UTF8String);
 }
-- (void)moreOf:(LimenLine *)v {
-  NSRect r = [self.side convertRect:v.dots.bounds fromView:v.dots];
-  [self asks:[self.side rowForView:v] at:NSMakePoint(NSMinX(r), NSMaxY(r) + 4)];
+- (void)addTo:(LimenLine *)v {
+  NSInteger i = [self.side rowForView:v];
+  if (i >= 0) ui_event(-14, self.ident, -1, [NSString stringWithFormat:@"%ld\x1f%@", (long)i, self.places[(NSUInteger)i * 3 + 1]].UTF8String);
 }
 - (void)ofPlace:(NSMenuItem *)it { ui_event(-14, self.ident, it.tag, [NSString stringWithFormat:@"%@\x1f%@", self.menued, it.representedObject].UTF8String); }
 @end
@@ -3572,7 +3645,7 @@ static void ui_tools(LimenWin *w, NSArray<NSString *> *f) {
   if (same) {
     for (NSToolbarItem *it in w.window.toolbar.items)
       if ([it isKindOfClass:NSToolbarItemGroup.class]) [w modes:(NSToolbarItemGroup *)it];
-      else if (it.action == @selector(tool:)) it.enabled = [f[w.heads[(NSUInteger)it.tag].unsignedIntegerValue * 4 + 3] containsString:@"u"];
+      else if (it.action == @selector(tool:)) [w usable:it];
       else if ([it.view isKindOfClass:LimenTrail.class]) [(LimenTrail *)it.view holds:f from:w.heads[(NSUInteger)it.itemIdentifier.integerValue].unsignedIntegerValue];
       else if ([it isKindOfClass:NSMenuToolbarItem.class]) ((NSMenuToolbarItem *)it).menu = [w more:w.heads[(NSUInteger)it.itemIdentifier.integerValue].unsignedIntegerValue];
     return;
