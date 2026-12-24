@@ -1,3 +1,5 @@
+use path
+
 // A test's own files: `fs: virtual Fs`.
 
 fn save(fs: Fs, port: Int) -> Result[(), IoError] {
@@ -57,4 +59,15 @@ test "many tasks" (fs: virtual Fs) {
     }
     assert_eq((fs.list("") ?? panic("list")).len(), 81)
     assert_eq((fs.info("all") ?? panic("info")).size, 1600)
+}
+
+test "path.walk goes through them" (fs: virtual Fs) {
+    assert_eq(fs.make_dir("b"), Ok(()))
+    assert_eq(fs.make_dir("b/d"), Ok(()))
+    assert_eq(save(fs, 80), Ok(()))
+    assert_eq(fs.write("b/d/f", ""), Ok(()))
+    assert_eq(fs.write("b/c", ""), Ok(()))
+    assert_eq(path.walk(fs, "").map(|found| found.map(|e| e.path)), Ok(["app.conf", "b", "b/c", "b/d", "b/d/f"]))
+    assert_eq(path.walk(fs, "b/d").map(|found| found.map(|e| e.path)), Ok(["b/d/f"]))
+    assert(path.walk(fs, "none").is_err())
 }

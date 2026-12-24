@@ -3296,6 +3296,62 @@ W_RT WIo Cap_fs_list(WCap *fs, WStr *rel) {
   free(names);
   return io_ok_ptr(out);
 }
+/* What std `path.walk` needs of a directory in one go: which one it is, then
+   its names in order, a directory's with a `/` after it, with a NUL between
+   them. Reading a directory tells what most of its entries are, so only
+   links are looked at one by one. Empty when it cannot be read, and in a
+   test's memory: `Fs.list` then says why, or does it. */
+W_RT WStr *w_fs_dir(WCap *fs, WStr *rel) {
+  WFsErr e; struct stat st;
+  DIR *d = w_revoked(fs) || !fs->root || w_vfs_on ? NULL : w_fs_opendir(w_fs_top(fs->root), fs->root, rel->data, (size_t)rel->len, &e);
+  if (!d) return Str_new(0);
+  if (fstat(dirfd(d), &st) != 0) { closedir(d); return Str_new(0); }
+  char who[64];
+  size_t total = (size_t)snprintf(who, sizeof who, "%llu:%llu", (unsigned long long)st.st_dev, (unsigned long long)st.st_ino);
+  char **names = NULL; size_t n = 0, cap = 0;
+  struct dirent *de;
+  while ((de = readdir(d))) {
+    const char *name = de->d_name;
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
+    size_t len = strlen(name);
+    int type = de->d_type;
+    if (type == DT_UNKNOWN && fstatat(dirfd(d), name, &st, AT_SYMLINK_NOFOLLOW) == 0) type = S_ISDIR(st.st_mode) ? DT_DIR : S_ISLNK(st.st_mode) ? DT_LNK : DT_REG;
+    if (type == DT_LNK) {
+      /* where it leads has to be inside the grant, as for any path */
+      size_t rn = (size_t)rel->len;
+      char *path = (char *)w_raw(rn + len + 2);
+      memcpy(path, rel->data, rn);
+      if (rn) path[rn++] = '/';
+      memcpy(path + rn, name, len + 1);
+      if (w_fs_stat(w_fs_top(fs->root), fs->root, path, rn + len, &st, &e) == 0 && S_ISDIR(st.st_mode)) type = DT_DIR;
+      free(path);
+    }
+    /* the mark goes after the NUL until they are sorted, to sort by name */
+    char *item = (char *)w_raw(len + 2);
+    memcpy(item, name, len + 1);
+    item[len + 1] = type == DT_DIR;
+    if (n == cap) { cap = cap ? cap * 2 : 64; names = (char **)w_realloc(names, sizeof(char *) * cap); }
+    names[n++] = item;
+    total += len + 2;
+  }
+  closedir(d);
+  if (n > 1) qsort(names, n, sizeof(char *), w_cmp_cstr);
+  WStr *out = Str_new((int64_t)total);
+  char *to = out->data;
+  size_t k = strlen(who);
+  memcpy(to, who, k); to += k;
+  for (size_t i = 0; i < n; i++) {
+    k = strlen(names[i]);
+    *to++ = 0;
+    memcpy(to, names[i], k); to += k;
+    if (names[i][k + 1]) *to++ = '/';
+    free(names[i]);
+  }
+  free(names);
+  out->len = to - out->data;
+  *to = 0;
+  return out;
+}
 W_RT bool Cap_fs_is_dir(WCap *fs, WStr *rel) {
   if (w_revoked(fs) || !fs->root) return false;
   if (w_vfs_on) { WFileInfo i; WFsErr e; WIo r; if (w_vfs_fault(fs, "is_dir", rel, NULL, &r)) { Str_drop(r.msg); return false; } return w_vfs_stat(fs, rel, &i, &e) == 0 && i.is_dir; }
