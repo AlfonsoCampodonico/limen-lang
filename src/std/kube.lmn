@@ -2302,3 +2302,126 @@ fn finish(mut ks: Keys, key: Str, o: Outcome, now: Int[ms], base_ms: Int[ms], ma
         put(mut ks, key)
     }
 }
+
+// ---------- a whole operator ----------
+
+// A collection that `operate` follows.
+pub struct Watched {
+    path: Str,
+    // the kind whose objects its own belong to, "" for a collection of them
+    owner: Str,
+}
+
+// The operator's own kind: a change is about the object that changed.
+pub fn watch[T](c: Collection[T]) -> Watched {
+    Watched { path: c.path(), owner: "" }
+}
+
+// A kind the operator makes: a change is about the object of the kind
+// `owner` that the changed one belongs to.
+pub fn owned[T](c: Collection[T], owner: Str) -> Watched {
+    Watched { path: c.path(), owner }
+}
+
+// Run an operator until `stop` closes: follow `watches` and have `sync` bring
+// in step each object that a change is about, given a copy of the client, its
+// namespace ("" for a kind that is in none) and its name. `workers` objects at
+// once, an object by one worker at a time (`work`). An `Err` of `sync` goes to
+// `report` and is tried again after a backoff, as a panic in it is.
+//
+// With a `lease` it waits to lead first, and works only while it leads. Told
+// to stop, it lets the calls of `sync` under way end, gives the lease up and
+// returns `Ok`. When it loses the lease it returns the `Err`, having stopped
+// before another replica can lead: a call of `sync` that takes longer than a
+// fifth of the lease's duration (3 s of 15 s) is cancelled. End the program
+// then, for Kubernetes to start it again.
+//
+//   let watches = [kube.watch(app.apps()), kube.owned(k8s.deployments(), "App")]
+//   k.operate(watches, clock, rand, root.signals.stop_requested(), report, sync, lease: Some(lease))?
+//
+//   fn sync(k: kube.Client, namespace: Str, name: Str) -> Result[kube.Outcome, dyn Error]
+pub fn operate(self: Client, watches: List[Watched], clock: Clock, rand: Rand, stop: Chan[()], report: fn(Str), sync: fn(Client, Str, Str) -> Result[Outcome, dyn Error], lease: Option[Lease] = None, workers: Workers = 4) -> Result[(), IoError] {
+    let client = self
+    let mut held = lease
+    if let Some(first) = lease {
+        let mut k = client
+        let mut l = first
+        report("waiting to lead, as {l.identity()}")
+        if !k.wait_to_lead(mut l, clock, stop, report) {
+            return Ok(())
+        }
+        report("leading, as {l.identity()}")
+        held = Some(l)
+    }
+    let halt: Chan[()] = channel(0)    // no more work
+    let worked: Chan[()] = channel(0)  // the work has ended
+    let lost: Chan[()] = channel(0)    // another replica may lead soon
+    let cut: Chan[()] = channel(0)     // the work did not end in time
+    let ended: Shared[Result[(), IoError]] = shared(Ok(()))
+    let leading = held
+    let _ = group g interleaved {
+        g.go(|| {
+            select {
+                stop.recv() => (),
+                lost.recv() => (),
+                worked.recv() => (),
+            }
+            halt.close()
+        })
+        if let Some(l) = leading {
+            g.go(|| {
+                let mut k = client
+                let mut l = l
+                // it gives the lease up once the work has ended
+                if let Err(e) = k.keep_leading(mut l, clock, worked, report) {
+                    ended.set(Err(e))
+                    lost.close()
+                    select {
+                        worked.recv() => (),
+                        clock.after(l.duration_ms / 5) => cut.close(),
+                    }
+                }
+            })
+        }
+        g.go(|| {
+            let keys: Chan[Str] = channel(256)
+            let _ = group w interleaved until cut.recv() {
+                w.go(|| follow_all(client, watches, keys, clock, rand, halt, report))
+                w.go(|| work(clock, keys, halt, workers, |key, _| sync_key(client, key, report, sync)))
+            }
+            worked.close()
+        })
+    }
+    ended.get()
+}
+
+fn follow_all(client: Client, watches: List[Watched], keys: Chan[Str], clock: Clock, rand: Rand, halt: Chan[()], report: fn(Str)) {
+    let _ = group g interleaved until halt.recv() {
+        for w in watches {
+            g.go(|| {
+                let mut k = client
+                let mut at = cursor(w.path)
+                k.keep_following(mut at, clock, rand, report, |change| {
+                    for key in keys_of(change, w.owner) {
+                        keys.send(key)
+                    }
+                    true
+                })
+            })
+        }
+    }
+}
+
+fn sync_key(client: Client, key: Str, report: fn(Str), sync: fn(Client, Str, Str) -> Result[Outcome, dyn Error]) -> Outcome {
+    let (namespace, name) = match key.split("/") {
+        [ns, n] => (ns, n),
+        _ => ("", key),
+    }
+    match sync(client, namespace, name) {
+        Ok(o) => o,
+        Err(e) => {
+            report("{key}: failed, will retry: {e.message()}")
+            Retry
+        },
+    }
+}

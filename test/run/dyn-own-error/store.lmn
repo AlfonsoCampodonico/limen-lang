@@ -1,0 +1,21 @@
+// A module whose own error is called `Error`, and `dyn Error` beside it.
+pub enum Error {
+    Missing(Str),
+}
+
+pub fn message(self: Error) -> Str {
+    match self {
+        Missing(name) => "no {name}",
+    }
+}
+
+pub fn find(name: Str) -> Result[Int, Error] {
+    if name == "a" { Ok(1) } else { Err(Missing(name)) }
+}
+
+pub fn each(names: List[Str], f: fn(Int) -> Result[(), dyn Error]) -> Result[Int, dyn Error] {
+    for n in names {
+        f(find(n)?)?
+    }
+    Ok(names.len())
+}
