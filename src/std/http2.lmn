@@ -2655,6 +2655,35 @@ fn once(mut self: Reply) {
     self.sent = true
 }
 
+// A raw request made by hand: to call a raw handler with no connection, as a
+// test does.
+//
+//   let a = http2.ask(http2.raw(http2.new_request("GET", "/", [], bytes([]))), app)
+//   assert_eq(a.answer().status, 200)
+pub fn raw(r: Request) -> Raw {
+    Raw { head: RawHead { req: r, length: -1, why: "" }, body: r.body.to_str() }
+}
+
+// What `handler` answers: a 500 if it sends nothing, or something that
+// cannot go out.
+pub fn ask(r: Raw, handler: fn(Raw, mut Reply)) -> Reply {
+    let mut out = no_reply()
+    handler(r, mut out)
+    if out.status != 0 { out } else { failed_reply() }
+}
+
+// The answer as the client would have it, but for the content-length.
+pub fn answer(self: Reply) -> Response {
+    let headers = if self.content_type == "" { self.headers } else { [http.Header { name: "content-type", value: self.content_type }] }
+    respond(self.status, headers, self.body.to_bytes(), self.trailers)
+}
+
+// Its parts: `parts` is `(status, content type, headers, body, trailers)`,
+// with a content type of "" or no headers.
+pub fn parts(self: Reply) -> (Int, Str, List[http.Header], Str, List[http.Header]) {
+    (self.status, self.content_type, self.headers, self.body, self.trailers)
+}
+
 fn no_reply() -> Reply {
     Reply { status: 0, content_type: "", headers: [], body: "", trailers: [], sent: false }
 }
@@ -2985,7 +3014,7 @@ fn quick_request(mut q: Quick, from: Int, to: Int) -> Result[RawHead, Str] {
             Cookie => {
                 // a client may send each cookie in a field of its own
                 plain = true
-                cookies.push(f.value)
+                add_cookie(mut cookies, f.value)
             },
             Length => {
                 plain = true
@@ -3010,6 +3039,11 @@ fn quick_request(mut q: Quick, from: Int, to: Int) -> Result[RawHead, Str] {
     }
     let host = authority ?? (http.find_header(headers, "host") ?? "")
     Ok(RawHead { req: Request { method, path, scheme, authority: host, headers, body: bytes([]), trailers: [] }, length, why: "" })
+}
+
+// Apart, so that a head with no cookies makes no list of them.
+fn add_cookie(mut cookies: List[Str], value: Str) {
+    cookies.push(value)
 }
 
 // A whole header block: a new request's head, or a request's trailers.

@@ -141,6 +141,18 @@ fn static_kinds() -> List[Kind] {
     static_table().map(|f| kind_of(f.0, f.1))
 }
 
+// A field and what it is in a request, for `qpack`, whose blocks have the same
+// fields.
+pub fn new_field(name: Str, value: Str) -> Field {
+    Field { name, value, kind: kind_of(name, value) }
+}
+
+// `f`, whose name is one that a message may have with any value, with this
+// one.
+pub fn with_value(f: Field, value: Str) -> Field {
+    Field { name: f.name, value, kind: if clean(value) { f.kind } else { Wrong } }
+}
+
 // What a field is to a message of HTTP/2: `Wrong` when no message may have
 // it, which is a name with other bytes than those of a token in lower case,
 // one that speaks of the connection, or a line break or a NUL in its value.
@@ -443,6 +455,11 @@ pub fn huffman(s: Str) -> Bytes {
 // The string whose Huffman code `raw` is.
 pub fn unhuffman(raw: Bytes) -> Result[Str, Str] {
     huff_decode(raw, 0, raw.len())
+}
+
+// `unhuffman` of the bytes of `raw` from `from` to `to`.
+pub fn unhuffman_at(raw: Bytes, from: Int, to: Int) -> Result[Str, Str] {
+    huff_decode(raw, from, to)
 }
 
 // Append the Huffman code of `raw`, padded to a whole byte with the high

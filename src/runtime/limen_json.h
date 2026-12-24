@@ -426,10 +426,10 @@ W_RT int64_t w_json_number(int64_t *n, double *x, WStr *b, int64_t at) {
    symbols whose codes have up to 10 bits, which are all but a few marks and
    what is not ASCII. NULL bytes, so an empty text, where it holds another or
    the code is wrong: the module's own reader says what it is. */
-/* For each 10 bits, the symbol whose code they start with, as `length |
+/* For each 12 bits, the symbol whose code they start with, as `length |
    symbol << 4`, or 0; and the one or two such symbols, as `length | first << 4
    | second << 12 | (symbols - 1) << 20`. */
-static uint32_t w_huff_one[1024], w_huff_two[1024];
+static uint32_t w_huff_one[4096], w_huff_two[4096];
 static int w_huff_ready;
 static void w_huff_make(void) {
   /* the symbols by the length of their codes, which count up from the first */
@@ -438,16 +438,16 @@ static void w_huff_make(void) {
     { 7, 0x5c, ":BCDEFGHIJKLMNOPQRSTUVWYjkqvwxyz" }, { 8, 0xf8, "&*,;XZ" }, { 10, 0x3f8, "!\"()?" },
   };
   for (size_t g = 0; g < sizeof groups / sizeof *groups; g++) {
-    int more = 10 - groups[g].bits;
+    int more = 12 - groups[g].bits;
     for (int i = 0; groups[g].syms[i]; i++)
       for (int k = 0; k < 1 << more; k++)
         w_huff_one[((groups[g].first + i) << more) + k] = (uint32_t)(groups[g].bits | (unsigned char)groups[g].syms[i] << 4);
   }
-  for (unsigned i = 0; i < 1024; i++) {
+  for (unsigned i = 0; i < 4096; i++) {
     uint32_t a = w_huff_one[i], n = a & 15;
     if (a) {
-      uint32_t b = w_huff_one[i << n & 1023], m = b & 15;
-      if (b && n + m <= 10) a = (n + m) | (a >> 4) << 4 | (b >> 4) << 12 | 1u << 20;
+      uint32_t b = w_huff_one[i << n & 4095], m = b & 15;
+      if (b && n + m <= 12) a = (n + m) | (a >> 4) << 4 | (b >> 4) << 12 | 1u << 20;
     }
     w_huff_two[i] = a;
   }
@@ -461,26 +461,39 @@ W_RT WStr *w_huff_decode(WStr *raw, int64_t from, int64_t to) {
   /* the shortest codes have 5 bits, and two symbols are written at a time */
   WStr *out = Str_new_cap(0, (to - from) * 8 / 5 + 2);
   char *d = out->data;
-  uint64_t acc = 0;             /* its low `bits` are not decoded yet */
+  uint64_t acc = 0;             /* its high `bits` are not decoded yet */
   int bits = 0;
-  for (;;) {
-    if (end - s >= 4 && bits < 30) {
-      acc = acc << 32 | (uint64_t)s[0] << 24 | (uint64_t)s[1] << 16 | (uint64_t)s[2] << 8 | s[3];
-      bits += 32;
-      s += 4;
+  uint32_t e;
+#define w_huff_put() (d[0] = (char)(e >> 4), d[1] = (char)(e >> 12), d += 1 + (e >> 20), acc <<= e & 15, bits -= (int)(e & 15))
+  while (end - s >= 8) {
+    uint64_t next = 0;
+    for (int i = 0; i < 8; i++) next = next << 8 | s[i];
+    /* the bytes there is room for; what is there of the one after them stays,
+       and is the same when it is read again */
+    acc |= next >> bits;
+    s += (63 - bits) >> 3;
+    bits |= 56;
+    for (int i = 0; i < 4; i++) {
+      if (!(e = w_huff_two[acc >> 52])) goto wrong;
+      w_huff_put();
     }
-    while (s < end && bits < 30) { acc = acc << 8 | *s++; bits += 8; }
+  }
+  for (;;) {
+    while (s < end && bits <= 56) { acc |= (uint64_t)*s++ << (56 - bits); bits += 8; }
     /* the last ones on their own, with ones after them */
-    uint32_t e = bits >= 10 ? w_huff_two[acc >> (bits - 10) & 1023] : w_huff_one[(acc << (10 - bits) | 1023u >> bits) & 1023];
+    uint64_t ones = bits < 12 ? acc | ~(uint64_t)0 >> bits : acc;
+    e = w_huff_two[ones >> 52];
+    if ((int)(e & 15) > bits) e = w_huff_one[ones >> 52];
     if (!e || (int)(e & 15) > bits) break;
-    d[0] = (char)(e >> 4);
-    d[1] = (char)(e >> 12);
-    d += 1 + (e >> 20);
-    bits -= (int)(e & 15);
+    w_huff_put();
   }
   /* the padding: at most 7 bits, all ones */
-  uint64_t rest = ((uint64_t)1 << bits) - 1;
-  out->len = bits > 7 || (acc & rest) != rest ? 0 : d - out->data;
+  if (bits > 7 || (bits && acc >> (64 - bits) != ((uint64_t)1 << bits) - 1)) {
+  wrong:
+    d = out->data;
+  }
+#undef w_huff_put
+  out->len = d - out->data;
   out->data[out->len] = 0;
   return out;
 }

@@ -1,0 +1,327 @@
+use http
+use http2
+use http3
+use qpack
+use quic
+
+// `http3.serve_raw`: whole requests in one packet and in many, answers that
+// fit a packet and that do not, a path that loses packets, what a client may
+// not send, limits, and stopping.
+fn hd(name: Str, value: Str) -> http.Header {
+    http.Header { name, value }
+}
+
+fn long(c: Str, n: Int) -> Str {
+    bytes_of(c.to_bytes()[0], n).to_str()
+}
+
+fn show(r: Result[http2.Response, IoError]) -> Str {
+    match r {
+        Ok(x) => {
+            let b = x.body.to_str()
+            let hs = x.headers.map(|h| "{h.name}={h.value}").join(",")
+            let ts = x.trailers.map(|h| "{h.name}={h.value}").join(",")
+            "{x.status} [{hs}] {if b.len() > 60 { "({b.len()} bytes)" } else { b }} [{ts}]"
+        },
+        Err(e) => "{e}",
+    }
+}
+
+fn handle(r: http2.Raw, mut out: http2.Reply) {
+    let path = r.path()
+    if path == "/panic" {
+        panic("no")
+    } else if path == "/silent" {
+        ()
+    } else if path == "/twice" {
+        out.send(200, "text/plain", "one")
+        out.send(200, "text/plain", "two")
+    } else if path == "/echo" {
+        out.send_with(200, [], r.body)
+    } else if path == "/trailers" {
+        out.send_with(200, [hd("content-type", "text/x"), hd("x-a", "b")], "data", [hd("x-sum", "1")])
+    } else if path == "/long" {
+        // more header than a packet holds, and a name and a value whose
+        // lengths take a second byte
+        out.send_with(503, [hd("x-a-long-name", long("v", 20000))], "end")
+    } else if path == "/end" {
+        out.send(200, "application/json", "", [hd("x-end", "yes")])
+    } else if path == "/empty" {
+        out.send_with(204, [], "")
+    } else if path == "/bad" {
+        out.send_with(200, [hd("Connection", "close")], "")
+    } else if path.starts_with("/big") {
+        out.send(200, "text/plain", long("x", path.slice(4, path.len()).parse_int() ?? 0))
+    } else {
+        out.send(200, "text/plain", "{r.method()} {path} {r.header("x-who") ?? "-"} {r.header("cookie") ?? "-"} {r.headers().len()} {r.authority()}")
+    }
+}
+
+fn whole(r: http2.Request) -> http2.Response {
+    http2.ask(http2.raw(r), |r, mut out: http2.Reply| handle(r, mut out)).answer()
+}
+
+fn exercise(c: http3.Client, at: Str, say: fn(Str)) {
+    say("get: {show(c.get("/hello", [hd("X-Who", "me")])).replace(at, "AT")}")
+    say("cookies: {show(c.get("/hello", [hd("Cookie", "a=1"), hd("cookie", "b=2")])).replace(at, "AT")}")
+    let big = (0..<400000).map(|i| "{i % 7}").join("")
+    let r = c.request("POST", "/echo", [], big.to_bytes())
+    say("echo: same {match r { Ok(x) => x.body.to_str() == big, Err(_) => false }}")
+    say("small echo: {show(c.request("POST", "/echo", [], "hi".to_bytes()))}")
+    // sizes around what fits one packet
+    say("sizes: {(1000..<1100).filter(|n| (c.get("/big{n}").map(|r| r.body.len()) ?? -1) == n).len()}")
+    say("trailers: {show(c.get("/trailers"))}")
+    say("long: {match c.get("/long") { Ok(x) => "{x.status} {x.header("x-a-long-name").map(|v| v.len())} {x.body.to_str()}", Err(e) => "{e}" }}")
+    say("empty: {show(c.get("/empty"))}")
+    say("head: {show(c.request("HEAD", "/big5000", [], bytes([])))}")
+    say("panic: {show(c.get("/panic"))}")
+    say("bad: {show(c.get("/bad"))}")
+    say("silent: {show(c.get("/silent"))}")
+    say("twice: {show(c.get("/twice"))}")
+    say("end: {show(c.get("/end"))}")
+}
+
+// `n` requests, 50 at once, most of them small: how many came back right.
+fn many(c: http3.Client, n: Int) -> Int {
+    let next = atomic(0)
+    let rs = group g {
+        for _ in 0..<50 {
+            g.go(|| {
+                let mut good = 0
+                while true {
+                    let i = next.add(1)
+                    if i > n {
+                        break
+                    }
+                    let ok = match i % 10 {
+                        0 => c.get("/big{i * 10}").map(|r| r.body.len() == i * 10),
+                        1 => c.request("POST", "/echo", [], "{i}".to_bytes()).map(|r| r.body.to_str() == "{i}"),
+                        _ => c.get("/n{i}").map(|r| r.body.to_str().starts_with("GET /n{i} ")),
+                    }
+                    good = good + (if ok ?? false { 1 } else { 0 })
+                }
+                good
+            })
+        }
+    }
+    rs.sum()
+}
+
+// Carry datagrams between a client and the server at `to`, but for one in
+// `lose`, each way.
+fn relay(l: UdpListener, to: UdpConn, lose: Int, stop: Chan[()]) {
+    let client: Chan[UdpPeer] = channel(1)
+    let _ = group g until stop.recv() {
+        g.go(|| {
+            let Some(p) = client.recv() else {
+                return
+            }
+            let mut n = 0
+            while let Ok(d) = to.recv() {
+                n = n + 1
+                if n % lose != 0 {
+                    let _ = p.send(d)
+                }
+            }
+        })
+        let mut n = 0
+        while let Ok((d, p)) = l.recv() {
+            n = n + 1
+            if n == 1 {
+                client.send(p)
+            }
+            if n % lose != 0 {
+                let _ = to.send(d)
+            }
+        }
+    }
+}
+
+fn frame(kind: Int, body: Bytes) -> Bytes {
+    quic.varint(kind) + quic.varint(body.len()) + body
+}
+
+fn head(more: List[(Str, Str)] = [], path: Str = "/x") -> Bytes {
+    frame(1, qpack.encode([(":method", "GET"), (":scheme", "https"), (":authority", "a"), (":path", path)] + more))
+}
+
+// What the server makes of these bytes on a request's stream, in the pieces
+// given, after these on one-way streams: an answer, or the code it gives the
+// stream or the connection up with.
+fn sent(net: Net, clock: Clock, rand: Rand, at: Str, lines: List[Bytes], pieces: List[Bytes], end: Bool = true) -> Result[Str, IoError] {
+    let c = quic.connect(net, clock, rand, at, ["h3"])?
+    defer c.close()
+    for b in lines {
+        (c.open_uni()?).write(b)?
+    }
+    let s = c.open_within(5s)?
+    let mut n = 0
+    for p in pieces {
+        n = n + 1
+        let _ = s.write(p)
+        if n < pieces.len() {
+            // in a packet of its own
+            let _ = s.flush()
+        }
+    }
+    if end {
+        let _ = s.finish()
+    }
+    let mut got = bytes([])
+    while true {
+        match s.read() {
+            Ok(Some(b)) => got.push_all(b),
+            Ok(None) => { return Ok("answer of {if got.len() > 0 && got[0] == 1 { "HEADERS" } else { "{got.len()} bytes" }}") },
+            Err(e) => {
+                return Ok(match s.given_up() {
+                    Some(code) => "stream {code}",
+                    None => match c.ended_code() {
+                        Some(code) => "connection {code}",
+                        None => "{e}",
+                    },
+                })
+            },
+        }
+    }
+    Ok("")
+}
+
+// The same to a raw server and to one of whole requests, which are to agree.
+fn strict(root: Root, raw: Str, plain: Str, say: fn(Str)) {
+    let settings = bytes([0]) + frame(4, bytes([]))
+    let get = head()
+    let large = head([("x-long", long("v", 3000))])
+    let cases = [
+        ("a request", [settings], [get]),
+        ("in two pieces", [settings], [get.slice(0, 5), get.slice(5, get.len())]),
+        ("larger than a packet", [settings], [large]),
+        ("with a body", [settings], [get + frame(0, "abc".to_bytes())]),
+        ("a body in pieces", [settings], [get, frame(0, "abc".to_bytes()), frame(0, "de".to_bytes())]),
+        ("an unknown frame first", [settings], [frame(33, bytes([1, 2])) + get]),
+        ("trailers", [settings], [get + frame(1, qpack.encode([("x-t", "1")]))]),
+        ("a good length", [settings], [head([("content-length", "3")]) + frame(0, "abc".to_bytes())]),
+        ("a bad length", [settings], [head([("content-length", "4")]) + frame(0, "abc".to_bytes())]),
+        ("a length and no body", [settings], [head([("content-length", "4")])]),
+        ("a length that is no number", [settings], [head([("content-length", "4x")])]),
+        ("nothing", [settings], [bytes([])]),
+        ("a cut frame", [settings], [get.slice(0, get.len() - 1)]),
+        ("DATA first", [settings], [frame(0, "abc".to_bytes()) + get]),
+        ("SETTINGS on a request", [settings], [frame(4, bytes([]))]),
+        ("a name in upper case", [settings], [head([("X-A", "1")])]),
+        ("a line break", [settings], [head([("x-a", "1\r\nb: 2")])]),
+        ("a connection header", [settings], [head([("connection", "close")])]),
+        ("a header before :path", [settings], [frame(1, qpack.encode([(":method", "GET"), (":scheme", "https"), ("x-a", "1"), (":authority", "a"), (":path", "/")]))]),
+        ("no :path", [settings], [frame(1, qpack.encode([(":method", "GET"), (":scheme", "https"), (":authority", "a")]))]),
+        ("no :authority", [settings], [frame(1, qpack.encode([(":method", "GET"), (":scheme", "https"), (":path", "/")]))]),
+        ("host for :authority", [settings], [frame(1, qpack.encode([(":method", "GET"), (":scheme", "https"), (":path", "/"), ("host", "a")]))]),
+        ("another host", [settings], [head([("host", "b")])]),
+        ("a path of no kind", [settings], [head([], "x")]),
+        ("a pseudo-header twice", [settings], [head([(":method", "GET")])]),
+        ("a pseudo-header in trailers", [settings], [get + frame(1, qpack.encode([(":path", "/")]))]),
+        ("a dynamic table", [settings], [frame(1, bytes([2, 0, 128]))]),
+        ("a static index too large", [settings], [frame(1, bytes([0, 0, 255, 60]))]),
+        ("no SETTINGS", [bytes([0]) + frame(7, bytes([0]))], [get.slice(0, 3)]),
+        ("SETTINGS twice", [settings + frame(4, bytes([]))], [get.slice(0, 3)]),
+        ("two control streams", [settings, settings], [get.slice(0, 3)]),
+        ("a push stream", [settings, bytes([1])], [get.slice(0, 3)]),
+        ("QPACK's streams", [settings, bytes([2]), bytes([3])], [get]),
+        ("a stream of an unknown kind", [settings, bytes([33, 1, 2, 3])], [get]),
+    ]
+    for (name, lines, pieces) in cases {
+        // what the first piece leaves open only the lines can end
+        let end = pieces != [get.slice(0, 3)]
+        let a = sent(root.net, root.clock, root.rand, raw, lines, pieces, end) ?? "nothing"
+        let b = sent(root.net, root.clock, root.rand, plain, lines, pieces, end) ?? "nothing"
+        say("{name}: {a}{if a == b { "" } else { ", but {b}" }}")
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let say = |s: Str| root.stdout.print(s)
+    let clock = root.clock
+    let cert = root.fs.read("server.pem")?
+    let key = root.fs.read("server-key.pem")?
+    let serve = || http3.listen(root.listen, clock, root.rand, "127.0.0.1:0", cert, key)
+    let raw = serve()?
+    let plain = serve()?
+    let (at, at2) = ("127.0.0.1:{raw.port()}", "127.0.0.1:{plain.port()}")
+    let stop: Chan[()] = channel(0)
+    let handler = |r: http2.Raw, mut out: http2.Reply| handle(r, mut out)
+    let _ = group g {
+        g.go(|| say("served {http3.server().serve_raw_until(raw, stop, handler)}"))
+        g.go(|| {
+            let _ = http3.server().serve_until(plain, stop, whole)
+        })
+        g.go(|| {
+            match http3.connect(root.net, clock, root.rand, at) {
+                Err(e) => say("connect: {e}"),
+                Ok(c) => {
+                    exercise(c, at, say)
+                    say("many: {many(c, 2000)}")
+                    c.close()
+                },
+            }
+            let l = root.listen.udp("127.0.0.1:0")
+            let to = root.net.udp(at)
+            if let (Ok(l), Ok(to)) = (l, to) {
+                let done: Chan[()] = channel(0)
+                let _ = group h {
+                    h.go(|| relay(l, to, 7, done))
+                    h.go(|| {
+                        match http3.connect(root.net, clock, root.rand, "127.0.0.1:{l.port()}") {
+                            Err(e) => say("connect: {e}"),
+                            Ok(c) => {
+                                say("one packet in 7 lost: {many(c, 1000)}")
+                                c.close()
+                            },
+                        }
+                        done.close()
+                    })
+                }
+            }
+            strict(root, at, at2, say)
+            stop.close()
+        })
+    }
+    // limits, and a server that stops while a request is under way
+    let l = serve()?
+    let stop2: Chan[()] = channel(0)
+    let _ = group g {
+        g.go(|| say("served {{ http3.server() with max_body: 1000B, wait_ms: 700ms, max_streams: 4 }.serve_raw_until(l, stop2, handler)}"))
+        g.go(|| {
+            let at = "127.0.0.1:{l.port()}"
+            match http3.connect(root.net, clock, root.rand, at) {
+                Err(e) => say("connect: {e}"),
+                Ok(c) => {
+                    say("large: {show(c.request("POST", "/echo", [], bytes_of(1, 30000)))}")
+                    say("few at once: {many(c, 90)}")
+                    if let Ok(x) = c.open("POST", "/echo", []) {
+                        say("never whole: {x.head().is_err()}")
+                        x.end()
+                    }
+                    c.close()
+                },
+            }
+            match http3.connect(root.net, clock, root.rand, at) {
+                Err(e) => say("connect: {e}"),
+                Ok(c) => {
+                    if let Ok(x) = c.open("POST", "/echo", []) {
+                        let _ = x.send("under".to_bytes())
+                        let _ = c.get("/")
+                        stop2.close()
+                        clock.sleep(100ms)
+                        let _ = x.send(" way".to_bytes())
+                        let _ = x.close_send()
+                        let r = x.head()
+                        let b = x.read()
+                        say("under way: {r.map(|h| h.0)} {b.map(|b| b.map(|b| b.to_str()))}")
+                        x.end()
+                    }
+                    say("after: {c.get("/").is_err()}")
+                    c.close()
+                },
+            }
+        })
+    }
+    Ok(())
+}

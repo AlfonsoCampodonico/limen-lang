@@ -763,6 +763,8 @@ enum Item {
     Ping,
     // a packet of this many bytes, to see if the path takes it
     Probe(Int),
+    // whole streams, one STREAM frame each, as they were sent, and how many
+    Whole(Bytes, Int),
 }
 
 struct Sent {
@@ -1535,6 +1537,21 @@ struct Core {
     queue: List[Int],
     // frames to send
     due: List[Item],
+    // one task has the connection (`Direct`). A stream of the peer's that
+    // comes whole in one frame is then no `Flow`, but its number and bytes
+    // here, for that task to take
+    direct: Bool,
+    asked: List[(Int, Bytes)],
+    // and an answer that fits one frame is none either, but that frame. The
+    // frames to send, one after another, in as many pieces as they were
+    // given; how much of the first piece is sent; the bytes such a frame may
+    // carry; and how many were given and not acknowledged
+    whole: List[Bytes],
+    whole_at: Int,
+    whole_most: Int,
+    whole_out: Int,
+    // when a stream last moved, either way
+    moved_at: Int,
     // the time, as of the step being taken, in ms and in microseconds
     now: Int,
     fine: Int,
@@ -1676,6 +1693,13 @@ fn new_core(server: Bool, tls: fn(Int, Bytes) -> Bytes, ids: List[(Bytes, Bytes)
         arrived: [],
         queue: [],
         due: [],
+        direct: false,
+        asked: [],
+        whole: [],
+        whole_at: 0,
+        whole_most: 0,
+        whole_out: 0,
+        moved_at: now,
         now,
         fine: now * 1000,
         active_at: now,
@@ -1805,6 +1829,7 @@ fn meet(mut self: Core, b: Bytes) {
     self.peer = Some(p)
     self.reset_token = p.reset_token
     self.out_max = p.max_data
+    self.whole_most = p.own_bidi.min(1024)
     self.allowed[0] = p.streams_bidi
     self.allowed[1] = p.streams_uni
     if p.idle_ms > 0 {
@@ -2457,6 +2482,7 @@ fn on_acked(mut self: Core, s: Sent, sp: Int) {
             },
             Crypto(lo, hi) => self.spaces[sp].crypto_out.ack(lo, hi),
             Data(id, lo, hi, fin) => {
+                self.moved_at = self.now
                 if self.streams.contains(id) {
                     let keep = self.keep()
                     if self.streams[id].arrived(lo, hi, fin, keep) {
@@ -2477,6 +2503,11 @@ fn on_acked(mut self: Core, s: Sent, sp: Int) {
                 }
                 self.mtu_try = 0
                 self.mtu_lost = 0
+            },
+            Whole(_, n) => {
+                self.moved_at = self.now
+                self.whole_out = self.whole_out - n
+                self.done_with(2, n)
             },
             MaxData | MaxStream(_) | MaxStreams(_) | Stop(_) | Done | Retire(_) | NewId(_) | Aside | Ping => {},
         }
@@ -2512,6 +2543,7 @@ fn resend(mut self: Core, s: Sent, sp: Int) {
                     self.want(id)
                 }
             },
+            Whole(b, _) => self.whole.push(b),
             Acked(_) | Ping | Aside | Probe(_) => {},
             MaxStream(id) | Reset(id) | Stop(id) if !self.streams.contains(id) => {},
             _ => self.owe(i),
@@ -2706,6 +2738,16 @@ fn on_time(mut self: Core, now: Int) {
         while pn < self.spaces[sp].next && again.len() < 2 {
             if let Some(s) = self.spaces[sp].sent.get(pn) {
                 again.push(s)
+                if s.items.any(|i| match i {
+                    Whole(_, _) => true,
+                    _ => false,
+                }) {
+                    // those count once: with the packet that has them next
+                    self.spaces[sp].sent[pn].items = s.items.map(|i| match i {
+                        Whole(_, _) => Ping,
+                        _ => i,
+                    })
+                }
             }
             pn = pn + 1
         }
@@ -2774,6 +2816,15 @@ fn receivable(mut self: Core, id: Int) -> Bool {
 }
 
 fn on_data(mut self: Core, id: Int, off: Int, data: Bytes, fin: Bool) {
+    self.moved_at = self.now
+    if self.direct && fin && off == 0 && id & 3 == 0 && id >> 2 == self.opened[2] && self.opened[2] < self.allowed[2] && data.len() <= stream_window() && self.in_sum + data.len() <= self.in_max {
+        // all of a new stream
+        self.opened[2] = self.opened[2] + 1
+        self.in_sum = self.in_sum + data.len()
+        self.read_more(data.len())
+        self.asked.push((id, data))
+        return
+    }
     if !self.receivable(id) {
         return
     }
@@ -2930,12 +2981,17 @@ fn reap(mut self: Core, id: Int) {
     let k = self.kind_of(id)
     self.talks = self.talks - 1 + (k & 1)
     if k >= 2 {
-        // the peer may open another
-        self.ended[k - 2] = self.ended[k - 2] + 1
-        self.allowed[k] = self.allowed[k] + 1
-        if self.ended[k - 2] % 8 == 0 || self.allowed[k] - self.opened[k] < 9 {
-            self.owe(MaxStreams(k == 3))
-        }
+        self.done_with(k, 1)
+    }
+}
+
+// `n` of the peer's streams of kind `k` ended: it may open as many others.
+fn done_with(mut self: Core, k: Int, n: Int) {
+    let before = self.ended[k - 2]
+    self.ended[k - 2] = before + n
+    self.allowed[k] = self.allowed[k] + n
+    if before / 8 != (before + n) / 8 || self.allowed[k] - self.opened[k] < 9 {
+        self.owe(MaxStreams(k == 3))
     }
 }
 
@@ -3001,7 +3057,7 @@ fn put_item(mut self: Core, mut out: Bytes, i: Item) {
             out.push_all(id)
             out.push_all(token)
         },
-        Acked(_) | Crypto(_, _) | Data(_, _, _, _) | Ping | Aside | Probe(_) => out.push(1),
+        Acked(_) | Crypto(_, _) | Data(_, _, _, _) | Ping | Aside | Probe(_) | Whole(_, _) => out.push(1),
     }
 }
 
@@ -3074,7 +3130,7 @@ fn draft(mut self: Core, mut out: Bytes, sp: Int, room: Int, may: Bool, now: Int
     let mut talks = false
     if can {
         talks = self.spaces[sp].crypto_out.waits()
-        wants = talks || probe || (sp == 2 && (!self.due.is_empty() || !self.queue.is_empty()))
+        wants = talks || probe || (sp == 2 && (!self.due.is_empty() || !self.queue.is_empty() || !self.whole.is_empty()))
     }
     if has_got && (ack_due || (wants && self.spaces[sp].unacked > 0)) {
         self.put_ack(mut out, sp, room - out.len(), now)
@@ -3120,6 +3176,9 @@ fn draft(mut self: Core, mut out: Bytes, sp: Int, room: Int, may: Bool, now: Int
             if used > 0 {
                 self.due = self.due.skip(used)
             }
+            if !self.whole.is_empty() {
+                self.put_whole(mut out, mut items, room)
+            }
             self.put_streams(mut out, mut items, room)
         }
         if items.all(|i| match i {
@@ -3131,6 +3190,44 @@ fn draft(mut self: Core, mut out: Bytes, sp: Int, room: Int, may: Bool, now: Int
         }
     }
     items
+}
+
+// The streams that are one frame each: as many as fit, copied at once.
+fn put_whole(mut self: Core, mut out: Bytes, mut items: List[Item], room: Int) {
+    while !self.whole.is_empty() {
+        let b = self.whole[0]
+        let from = self.whole_at
+        let most = from + room - out.len()
+        let mut to = from
+        let mut n = 0
+        while to < b.len() {
+            let end = whole_end(b, to)
+            if end > most {
+                break
+            }
+            to = end
+            n = n + 1
+        }
+        if n == 0 {
+            return
+        }
+        let run = if from == 0 && to == b.len() { b } else { b.slice(from, to) }
+        out.push_all(run)
+        items.push(Whole(run, n))
+        if to < b.len() {
+            self.whole_at = to
+            return
+        }
+        self.whole = self.whole.skip(1)
+        self.whole_at = 0
+    }
+}
+
+// Where the frame at `at` ends, one that `reply` wrote: its type, the
+// stream's number, and the length in two bytes.
+fn whole_end(b: Bytes, at: Int) -> Int {
+    let p = at + 1 + (1 << (b[at + 1] >> 6))
+    p + 2 + ((b[p] & 63) << 8 | b[p + 1])
 }
 
 // STREAM frames, each stream in its turn.
@@ -3513,7 +3610,7 @@ fn transmit(mut self: Core, now: Int) -> List[Train] {
             if out.len() > 3 {
                 break
             }
-        } else if n == 1 && !self.queue.is_empty() {
+        } else if n == 1 && !(self.queue.is_empty() && self.whole.is_empty()) {
             // there is more to come, most likely
             data.reserve(((self.model.window - self.flying) / each + 1).max(1).min(train_length()) * each)
         }
@@ -3524,7 +3621,7 @@ fn transmit(mut self: Core, now: Int) -> List[Train] {
     if let Some(d) = self.trial(now) {
         out.push(alone(self.path, d))
     }
-    if self.queue.is_empty() && self.flying + self.mtu <= self.model.window {
+    if self.queue.is_empty() && self.whole.is_empty() && self.flying + self.mtu <= self.model.window {
         self.model.runs_dry(self.flying)
     }
     out
@@ -4036,36 +4133,40 @@ pub fn read(self: Stream) -> Result[Option[Bytes], IoError] {
 // reader that is told so need not come back for it. No bytes are the end.
 pub fn read_to_end(self: Stream) -> Result[(Bytes, Bool), IoError] {
     let id = self.id
-    let g = self.conn.until(id * 2, self.by, |mut c: Core| {
-        if !c.streams.contains(id) || !c.streams[id].receives {
-            return closed_stream(c)
-        }
-        let code = c.streams[id].peer_reset
-        if code >= 0 {
-            return fault("quic: the peer reset the stream (code {code})")
-        }
-        if c.streams[id].ignored {
-            return closed_stream(c)
-        }
-        let n = c.streams[id].inp.held
-        if n == 0 {
-            let done = c.streams[id].size == c.streams[id].inp.got
-            return if done { got(1) } else { dead(c) ?? got(-2) }
-        }
-        let data = c.streams[id].inp.take()
-        c.read_more(n)
-        let f = c.streams[id]
-        if f.size < 0 && f.in_max - f.inp.got <= f.in_window / 2 {
-            if c.soon(f.in_at) {
-                c.streams[id].in_window = (f.in_window * 2).min(8 * stream_window())
-            }
-            c.streams[id].in_at = c.now
-            c.streams[id].in_max = f.inp.got + c.streams[id].in_window
-            c.owe(MaxStream(id))
-        }
-        got_data(if f.size == f.inp.got { 1 } else { 0 }, data)
-    })?
+    let g = self.conn.until(id * 2, self.by, |mut c: Core| c.take_in(id))?
     Ok((g.data, g.n == 1))
+}
+
+// The bytes of a stream that came and were not taken, and 1 when they are its
+// last; -2 when there are none yet.
+fn take_in(mut self: Core, id: Int) -> Got {
+    if !self.streams.contains(id) || !self.streams[id].receives {
+        return closed_stream(self)
+    }
+    let code = self.streams[id].peer_reset
+    if code >= 0 {
+        return fault("quic: the peer reset the stream (code {code})")
+    }
+    if self.streams[id].ignored {
+        return closed_stream(self)
+    }
+    let n = self.streams[id].inp.held
+    if n == 0 {
+        let done = self.streams[id].size == self.streams[id].inp.got
+        return if done { got(1) } else { dead(self) ?? got(-2) }
+    }
+    let data = self.streams[id].inp.take()
+    self.read_more(n)
+    let f = self.streams[id]
+    if f.size < 0 && f.in_max - f.inp.got <= f.in_window / 2 {
+        if self.soon(f.in_at) {
+            self.streams[id].in_window = (f.in_window * 2).min(8 * stream_window())
+        }
+        self.streams[id].in_at = self.now
+        self.streams[id].in_max = f.inp.got + self.streams[id].in_window
+        self.owe(MaxStream(id))
+    }
+    got_data(if f.size == f.inp.got { 1 } else { 0 }, data)
 }
 
 // Send bytes. Returns once they are taken, not once the peer has them; it
@@ -4345,7 +4446,7 @@ pub fn close(self: Endpoint) {
 // its own. A connection is closed when `f` returns.
 pub fn serve(self: Endpoint, f: fn(Connection)) -> IoError {
     let never: Chan[()] = channel(0)
-    match self.answer(None, never, 0ms, |c, _| f(c)) {
+    match self.answer(None, never, 0ms, None, |c, _| f(c)) {
         Ok(_) => Failed("quic: the socket is closed"),
         Err(e) => e,
     }
@@ -4357,10 +4458,19 @@ pub fn serve(self: Endpoint, f: fn(Connection)) -> IoError {
 // once every connection has ended.
 pub fn serve_until(self: Endpoint, stop: Chan[()], stop_ms: Int[ms], f: fn(Connection, Chan[()])) -> Result[(), IoError] {
     let cut: Chan[()] = channel(0)
-    self.answer(Some(stop), cut, stop_ms, f)
+    self.answer(Some(stop), cut, stop_ms, None, f)
 }
 
-fn answer(self: Endpoint, stop: Option[Chan[()]], cut: Chan[()], stop_ms: Int[ms], f: fn(Connection, Chan[()])) -> Result[(), IoError] {
+// `serve_until` for an `f` that answers without waiting: it has the
+// connection to itself, so no lock is taken and no task started for a
+// stream. See `Direct`.
+pub fn serve_direct_until(self: Endpoint, stop: Chan[()], stop_ms: Int[ms], f: fn(mut Direct)) -> Result[(), IoError] {
+    let cut: Chan[()] = channel(0)
+    self.answer(Some(stop), cut, stop_ms, Some(f), |_c, _t| ())
+}
+
+// Each connection is `f`'s, or with `alone` its own task's.
+fn answer(self: Endpoint, stop: Option[Chan[()]], cut: Chan[()], stop_ms: Int[ms], alone: Option[fn(mut Direct)], f: fn(Connection, Chan[()])) -> Result[(), IoError] {
     let l = self.socket
     let told: Chan[()] = channel(0)
     let ending: Chan[()] = channel(0)
@@ -4477,15 +4587,22 @@ fn answer(self: Endpoint, stop: Option[Chan[()]], cut: Chan[()], stop_ms: Int[ms
                 let places: Shared[List[(Int, UdpPeer)]] = shared([(0, from)])
                 let count = atomic(1)
                 let at = |path: Int| places.get().find(|p| p.0 == path)
-                let hub = hub_of(core, self.clock, |t| match at(t.path) {
+                let send = |t: Train| match at(t.path) {
                     Some((_, to)) => limen_udp_peer_train(to, t.data, t.each).to_str(),
                     None => "",
-                }, |path| at(path).map(|p| p.1.address()) ?? "", || false, None, || (), || select {
-                    // a full inbox wakes its task anyway
-                    inbox.send((None, empty())) => (),
-                    _ => (),
-                })
-                let c = Connection { clock: self.clock, server: true, hubs: [hub] }
+                }
+                let place = |peer: UdpPeer, used: List[Int]| {
+                    let known = places.get()
+                    match known.find(|p| limen_udp_same(p.1, peer) == 1) {
+                        Some((n, _)) => n,
+                        None => {
+                            let n = count.add(1) - 1
+                            let kept = if known.len() < 8 { known } else { known.filter(|p| used.contains(p.0)) }
+                            let _ = places.update(|_| kept + [(n, peer)])
+                            n
+                        },
+                    }
+                }
                 let mut names = [odcid]
                 for (id, _) in ids {
                     names.push(id)
@@ -4506,18 +4623,22 @@ fn answer(self: Endpoint, stop: Option[Chan[()]], cut: Chan[()], stop_ms: Int[ms
                             l.close()
                         }
                     }
-                    c.serve_one(inbox, |peer, used| {
-                        let known = places.get()
-                        match known.find(|p| limen_udp_same(p.1, peer) == 1) {
-                            Some((n, _)) => n,
-                            None => {
-                                let n = count.add(1) - 1
-                                let kept = if known.len() < 8 { known } else { known.filter(|p| used.contains(p.0)) }
-                                let _ = places.update(|_| kept + [(n, peer)])
-                                n
-                            },
-                        }
-                    }, shut, ending, self.end_code, |k| f(k, told))
+                    match alone {
+                        None => {
+                            let hub = hub_of(core, self.clock, send, |path| at(path).map(|p| p.1.address()) ?? "", || false, None, || (), || select {
+                                // a full inbox wakes its task anyway
+                                inbox.send((None, empty())) => (),
+                                _ => (),
+                            })
+                            let c = Connection { clock: self.clock, server: true, hubs: [hub] }
+                            c.serve_one(inbox, place, shut, ending, self.end_code, |k| f(k, told))
+                        },
+                        Some(g) => {
+                            let mut d = Direct { core, clock: self.clock, send, take: |ms, heed| next_news(self.clock, inbox, shut, ending, told, ms, heed), place, code: self.end_code, heed: 2, wait_ms: 0 }
+                            d.core.direct = true
+                            d.run(g)
+                        },
+                    }
                 })
             }
             shut.close()
@@ -4617,5 +4738,291 @@ fn drive(self: Connection, inbox: Chan[Come], place: fn(UdpPeer, List[Int]) -> I
                 _ => { more = false },
             }
         }
+    }
+}
+
+// ---------- one task for a connection ----------
+
+// What a connection's task waited for.
+enum News {
+    // these, or nothing in time
+    Came(List[Come]),
+    // the socket is closed; time is up; no more is to be started
+    Shut,
+    Ending,
+    Told,
+}
+
+// Wait `ms` for the next datagrams. `heed`: what else to wait for, 2 all, 1
+// not to be told to stop, 0 nor that time is up, as those were heard.
+fn next_news(clock: Clock, inbox: Chan[Come], shut: Chan[()], ending: Chan[()], told: Chan[()], ms: Int, heed: Int) -> News {
+    let mut batch: List[Come] = []
+    let mut news = 0
+    let mut more = false
+    select {
+        d = inbox.recv() => {
+            batch.push(d ?? (None, empty()))
+            more = true
+        },
+        _ => (),
+    }
+    if !more {
+        if heed == 2 {
+            select {
+                d = inbox.recv() => batch.push(d ?? (None, empty())),
+                _s = shut.recv() => { news = 1 },
+                _e = ending.recv() => { news = 2 },
+                _t = told.recv() => { news = 3 },
+                clock.after(ms.with_unit(ms)) => (),
+            }
+        } else {
+            let last = if heed == 1 { ending } else { shut }
+            select {
+                d = inbox.recv() => batch.push(d ?? (None, empty())),
+                _s = shut.recv() => { news = 1 },
+                _e = last.recv() => {
+                    news = if heed == 1 { 2 } else { 1 }
+                },
+                clock.after(ms.with_unit(ms)) => (),
+            }
+        }
+        more = !batch.is_empty()
+    }
+    while more && batch.len() < 64 {
+        select {
+            d = inbox.recv() => batch.push(d ?? (None, empty())),
+            _ => { more = false },
+        }
+    }
+    match news {
+        1 => Shut,
+        2 => Ending,
+        3 => Told,
+        _ => Came(batch),
+    }
+}
+
+// A server's connection in the hands of one task, which `Endpoint`'s
+// `serve_direct_until` starts once the handshake is done. The task goes round
+// `turn`, which sends what there is to send and waits for the client, and
+// then sees to what came: whole streams in `asked`, others in `readable`.
+// Nothing else is to make it wait. It returns to end the connection.
+//
+//   fn echo(mut d: quic.Direct) {
+//       while d.turn() {
+//           for (id, data) in d.asked() {
+//               d.reply(id, data, bytes([]))
+//           }
+//       }
+//   }
+pub struct Direct {
+    core: Core,
+    clock: Clock,
+    send: fn(Train) -> Str,
+    take: fn(Int, Int) -> News,
+    place: fn(UdpPeer, List[Int]) -> Int,
+    // the application's code for ending a connection with no error
+    code: Int,
+    heed: Int,
+    // end the connection when streams are open and none moved for so long
+    // (0: never)
+    wait_ms: Int,
+}
+
+fn run(mut self: Direct, f: fn(mut Direct)) {
+    while !self.core.ready {
+        if !self.turn() {
+            return
+        }
+    }
+    f(mut self)
+    self.close(self.code)
+    // for as long as the client may have to hear it again
+    while self.turn() {
+    }
+}
+
+fn look(mut self: Direct) {
+    self.core.fine = self.clock.now_ns().value() / 1000
+    self.core.now = self.core.fine / 1000
+}
+
+// Send what there is to send, and take in what comes next. False once the
+// connection is over; until then it may bring nothing.
+pub fn turn(mut self: Direct) -> Bool {
+    self.look()
+    let mut more = true
+    while more {
+        let out = self.core.transmit(self.core.now)
+        more = !out.is_empty()
+        for t in out {
+            // a datagram that cannot be sent is a lost one
+            let _ = (self.send)(t)
+        }
+        if more {
+            self.look()
+        }
+    }
+    let now = self.core.now
+    if self.core.error != "" && now >= self.core.over_at {
+        return false
+    }
+    let mut at = self.core.next_time()
+    if self.wait_ms > 0 && self.core.talks > 0 && self.core.error == "" {
+        at = at.min(self.core.moved_at + self.wait_ms)
+    }
+    self.core.wakes = []
+    self.core.arrived = []
+    let news = (self.take)((at - now).max(0), self.heed)
+    self.look()
+    match news {
+        Came(batch) => {
+            for (from, d) in batch {
+                if let Some(peer) = from {
+                    self.core.receive(d, self.core.now, (self.place)(peer, [self.core.path, self.core.trial]))
+                }
+            }
+        },
+        Shut => {
+            self.core.over("quic: the socket is closed")
+            return false
+        },
+        Ending => {
+            self.heed = 0
+            self.close(self.code)
+        },
+        Told => { self.heed = 1 },
+    }
+    self.core.on_time(self.core.now)
+    if self.wait_ms > 0 && self.core.talks > 0 && self.core.now >= self.core.moved_at + self.wait_ms {
+        self.close(self.code)
+    }
+    true
+}
+
+// End the connection when, with streams open, none moves for `ms`.
+pub fn give_up_after(mut self: Direct, ms: Int[ms]) {
+    self.wait_ms = ms.value()
+}
+
+// The streams that came whole since the last time, and their bytes: each is
+// the client's, goes both ways, and awaits its `reply` or `refuse`.
+pub fn asked(mut self: Direct) -> List[(Int, Bytes)] {
+    let all = self.core.asked
+    self.core.asked = []
+    all
+}
+
+// The other streams on which something came with the last `turn`.
+pub fn readable(self: Direct) -> List[Int] {
+    let mut out: List[Int] = []
+    for k in self.core.wakes {
+        if k >= 0 && k & 1 == 0 && !out.contains(k >> 1) {
+            out.push(k >> 1)
+        }
+    }
+    out
+}
+
+// What came on a stream and was not read, and whether that is its end. Err
+// once the client gave the stream up.
+pub fn read(mut self: Direct, id: Int) -> Result[(Bytes, Bool), Str] {
+    let g = self.core.take_in(id)
+    if g.n == -1 { Err(g.why) } else { Ok((g.data, g.n == 1)) }
+}
+
+// Open a stream only this side writes to, or None when the client allows no
+// more.
+pub fn open_uni(mut self: Direct) -> Option[Int] {
+    let n = self.core.opened[1]
+    if n >= self.core.allowed[1] {
+        return None
+    }
+    let id = n << 2 | 3
+    self.core.streams[id] = self.core.new_stream(id)
+    self.core.opened[1] = n + 1
+    Some(id)
+}
+
+// Send bytes on a stream, however many the client takes now.
+pub fn write(mut self: Direct, id: Int, data: Bytes) {
+    if self.core.unwritable(id).is_none() {
+        self.core.streams[id].out.put(data, 0, data.len())
+        self.core.want(id)
+    }
+}
+
+// Send the last of a client's stream, `data` and then `rest`, and be done
+// with the stream.
+pub fn reply(mut self: Direct, id: Int, data: Bytes, rest: Bytes) {
+    let n = data.len()
+    if rest.is_empty() && n <= self.core.whole_most && self.core.out_sum + n <= self.core.out_max && !self.core.streams.contains(id) && self.core.error == "" {
+        self.core.out_sum = self.core.out_sum + n
+        self.core.whole_out = self.core.whole_out + 1
+        let last = self.core.whole.len() - 1
+        if last < 0 || self.core.whole[last].len() > 65536 {
+            self.core.whole.push(empty())
+        }
+        self.core.put_reply(id, data)
+        return
+    }
+    self.core.known(id)
+    if self.core.unwritable(id).is_none() {
+        self.core.streams[id].out.put(data, 0, n)
+        self.core.streams[id].out.put(rest, 0, rest.len())
+        self.core.streams[id].fin = true
+        self.core.want(id)
+    }
+    self.core.release(id, self.code)
+}
+
+// A frame that is a whole stream, for `put_whole`.
+fn put_reply(mut self: Core, id: Int, data: Bytes) {
+    let last = self.whole.len() - 1
+    let n = data.len()
+    self.whole[last].push(11)
+    put_var(mut self.whole[last], id)
+    self.whole[last].push(64 | n >> 8)
+    self.whole[last].push(n & 255)
+    self.whole[last].push_all(data)
+}
+
+// Give a stream up both ways, with a code.
+pub fn refuse(mut self: Direct, id: Int, code: Int) {
+    self.core.known(id)
+    self.core.release(id, code)
+}
+
+// A stream that came whole, as any other: there is more to do with it.
+fn known(mut self: Core, id: Int) {
+    if self.error != "" || self.streams.contains(id) || id & 3 != 0 || id >> 2 >= self.opened[2] {
+        return
+    }
+    self.streams[id] = { self.new_stream(id) with size: 0, ignored: true }
+    self.talks = self.talks + 1
+}
+
+// Whether the server is to stop: then the task answers what was asked, and
+// returns.
+pub fn stopping(self: Direct) -> Bool {
+    self.heed < 2
+}
+
+// Whether the client has every answer, and asks for nothing.
+pub fn settled(self: Direct) -> Bool {
+    self.core.talks == 0 && self.core.whole_out == 0
+}
+
+// The number of the client's next two-way stream.
+pub fn next_id(self: Direct) -> Int {
+    self.core.opened[2] << 2
+}
+
+// End the connection, with an application's error code and a reason. The
+// task goes on with `turn` for as long as that says so.
+pub fn close(mut self: Direct, code: Int, why: Str = "") {
+    if self.core.error == "" {
+        self.core.fail(code, why, app: true)
+        self.core.error = if why == "" { "quic: the connection is closed" } else { why }
     }
 }
