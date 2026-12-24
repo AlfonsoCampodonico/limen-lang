@@ -1,0 +1,68 @@
+// A value handed from task to task through a channel is its last holder's,
+// who changes it in place; whoever else still holds it sees no change.
+struct State {
+    seen: Map[Int, Str],
+    order: List[Int],
+    names: List[List[Str]],
+}
+
+fn change(cell: Chan[State], k: Int) {
+    let Some(taken) = cell.recv() else {
+        return
+    }
+    let mut s = taken
+    s.seen[k] = "v{k}"
+    s.order.push(k)
+    s.names[k % 4].push("n{k}")
+    cell.send(s)
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let cell: Chan[State] = channel(1)
+    cell.send(State { seen: map(), order: [], names: [[], [], [], []] })
+    group g {
+        for t in 0..<4 {
+            g.go(|| {
+                for i in 0..<1000 {
+                    change(cell, t * 1000 + i)
+                }
+            })
+        }
+    }
+    let end = cell.recv() ?? panic("no state")
+    out.print("{end.seen.len()} {end.order.sort().len()} {end.names.map(|n| n.len())} {end.seen[3999]}")
+
+    // a copy kept by another task stays as it was
+    let before = channel(1)
+    let kept: Chan[List[Int]] = channel(1)
+    let mut xs = [1, 2, 3]
+    group g {
+        g.go(|| {
+            let ys = before.recv() ?? []
+            kept.send(ys)
+        })
+        before.send(xs)
+    }
+    xs.push(4)
+    let mut ys = kept.recv() ?? []
+    ys.push(5)
+    out.print("{xs} {ys}")
+
+    // and one that panics while it holds the value leaves nothing behind
+    let c2: Chan[List[List[Int]]] = channel(1)
+    group g {
+        g.go(|| {
+            c2.send([[1], [2]])
+        })
+    }
+    let r = catch(|| {
+        let mut zs = c2.recv() ?? []
+        zs[0].push(9)
+        zs.push([3])
+        if zs.len() == 3 {
+            panic("stop at {zs}")
+        }
+    })
+    out.print("{r}")
+}

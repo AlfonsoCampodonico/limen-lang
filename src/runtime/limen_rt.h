@@ -192,7 +192,8 @@ W_RT void *w_brealloc(void *p, size_t n);
 /* Reference counts. rc > 0: owned by one thread, plain arithmetic.
    rc < 0: shared between threads (count is -rc), atomic arithmetic.
    rc == 0: immortal (string literals). An object is switched to shared,
-   together with everything it references, before a task can see it. */
+   together with everything it references, before a task can see it, and back
+   by the task that has its last reference, when it changes it. */
 static inline void w_rc_inc(int64_t *rc) {
   int64_t r = __atomic_load_n(rc, __ATOMIC_RELAXED);
   if (r > 0) *rc = r + 1;
@@ -205,7 +206,15 @@ static inline bool w_rc_dec(int64_t *rc) {
   if (r < 0) return __atomic_fetch_add(rc, 1, __ATOMIC_ACQ_REL) == -1;
   return false;
 }
-static inline bool w_rc_unique(int64_t *rc) { return __atomic_load_n(rc, __ATOMIC_RELAXED) == 1; }
+/* Whether the caller holds the only reference, and may change the object in
+   place. One that other threads had a part in, and all let go of, is owned by
+   this one again: what a channel hands from task to task is not copied by
+   each. What it refers to stays shared until it is changed itself. */
+W_TLS_FN bool w_rc_mine(int64_t *rc);
+static inline bool w_rc_unique(int64_t *rc) {
+  int64_t r = __atomic_load_n(rc, __ATOMIC_RELAXED);
+  return r == 1 || (r == -1 && w_rc_mine(rc));
+}
 /* Switch to shared; returns true if it was owned (so children need sharing too). */
 static inline bool w_rc_share(int64_t *rc) {
   int64_t r = __atomic_load_n(rc, __ATOMIC_RELAXED);
@@ -1440,6 +1449,7 @@ struct WFiber {
   char *map; size_t map_size;          /* mmap'd stack: NULL for a worker's own context, and until the fiber first runs */
   void (*entry)(void *); void *arg;
   int park_state;                       /* W_RUNNING, W_PARKING, W_PARKED or W_NOTIFIED */
+  bool stays;                           /* stepped aside where it may not change threads (w_step_aside) */
   WCatch *catch_top;                    /* innermost panic boundary */
   struct WArena *arena;                 /* the arena it has open, innermost (limen_rt.c) */
   int cancelled;                        /* its group cancelled it: stop at the next wait */
@@ -1524,10 +1534,12 @@ typedef struct WWorker {
   WFiber *runnext;                      /* the fiber this worker readied last, run before the ring (atomic) */
   int next_streak;                      /* fibers run from runnext in a row (owner only) */
   int64_t fd_waits;                     /* see w_io_waiting */
-  WFiber *yielded;                      /* fibers that stepped aside (w_yield), linked by next: only this worker
-                                           resumes them, so a fiber never changes thread by yielding (written
-                                           by the owner only, read by others to see there is work) */
-  uint32_t tick;                        /* fibers run (owner only): every W_GLOBAL_EVERY, the global queue first */
+  WFiber *yielded;                      /* fibers that stepped aside (w_yield), linked by next, under yielded_lock (read
+                                           without it to see there is work); one that `stays` is resumed by this
+                                           worker, since a task changes threads only where it waits */
+  WFiber *yielded_last;                 /* the last of them, while there is one */
+  int yielded_lock;
+  uint32_t tick;                        /* fibers run (owner only): every W_GLOBAL_EVERY, one that is not from the ring */
   char *pool; int npool;                /* default-size stacks of finished fibers, kept for reuse (owner only) */
 } WWorker;
 
@@ -2015,8 +2027,7 @@ W_RT WIo Cap_net_connect(WCap *n, WStr *addr);
    the other way round), or -2 with a message in err. */
 W_RT int w_tls_step(WCap *c, int wr, char *buf, size_t n, int *dir, char *err, size_t en);
 W_RT ssize_t w_conn_step(WCap *c, int fd, int wr, char *buf, size_t n, int *dir, char *err, size_t en);
-W_RT int w_conn_wait(int fd, int own, int dir);
-W_RT int w_conn_wait_until(int fd, int own, int dir, int64_t at);
+W_RT int w_conn_wait_until(int fd, int own, int dir, int64_t at, int *naps);
 W_RT WIo Cap_conn_read(WCap *c);
 W_RT WIo Cap_conn_write(WCap *c, WStr *s);
 W_RT WIo Cap_conn_read_until(WCap *c, int64_t at, int64_t ms);

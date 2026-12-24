@@ -1,0 +1,9 @@
+{
+  "kind": "tsan",
+  "file": "cell-in-place.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "4000 4000 [1000, 1000, 1000, 1000] v3999\n[1, 2, 3, 4] [1, 2, 3, 5]\nErr(\"stop at [[1, 9], [2], [3]]\")\n",
+  "stderr": "",
+  "exit": 0
+}
