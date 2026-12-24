@@ -1,6 +1,7 @@
 #!/bin/sh
 # Build OpenSSL's static libraries for a target of `limen build --target`,
-# with Zig's C compiler, as the archive the compiler downloads.
+# with Zig's C compiler, as the archive the compiler downloads. It runs on
+# Linux: it needs GNU tar, and on a Mac Zig does not take the iOS headers.
 #   sh dev/openssl/build.sh TARGET [DIR]
 # writes DIR/openssl-VERSION-BUILD-TARGET.tar.gz (DIR is _build/openssl unless given) and
 # prints its sha256, the TARGET= line of
