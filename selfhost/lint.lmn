@@ -74,6 +74,8 @@ struct Lint {
     // the functions with a `requires`: their parameters' names and the
     // conditions (L0007)
     requires: Map[Str, (List[Str], List[ast.Expr])],
+    // whether the main file has a function `panic`, which may return
+    own_panic: Bool,
 }
 
 // The names in scope, newest first, each with its binding's index.
@@ -773,7 +775,7 @@ fn let_else(mut lt: Lint, s: ast.Stmt, name: Str, e: ast.Expr) {
         PVariant(_, "Some" | "Ok", [q]) => !takes_apart(q),
         _ => false,
     }
-    if !gives || plain || name.contains("$") || !takes_apart(arm.pat) || arm.guard.is_some() || rest.guard.is_some() || !ast.pat_names(rest.pat).is_empty() || !checker.leaves(rest.body) || !source(lt, e.span).starts_with("match") {
+    if !gives || plain || name.contains("$") || !takes_apart(arm.pat) || arm.guard.is_some() || rest.guard.is_some() || !ast.pat_names(rest.pat).is_empty() || !checker.leaves(rest.body, lt.own_panic) || !source(lt, e.span).starts_with("match") {
         return
     }
     let d = diag.warning("L0006", { e.span with hi: e.span.lo + 5 }, "this `match` is what `let ... else` says")
@@ -905,7 +907,11 @@ pub fn program(p: loader.Program, c: typecheck.Checked, files: List[diag.Source]
             requires[d.name.slice(0, d.name.len() - 9)] = (d.params.map(|q| q.name), conds)
         }
     }
-    let mut lt = Lint { files, state: c.state, bindings: [], diags: [], temps: map(), names: map(), values: map(), caps: [], requires }
+    let own_panic = p.items.any(|i| match i {
+        IFn(d) => d.name == "panic",
+        _ => false,
+    })
+    let mut lt = Lint { files, state: c.state, bindings: [], diags: [], temps: map(), names: map(), values: map(), caps: [], requires, own_panic }
     for it in p.items {
         match it {
             IFn(d) => if (own.get(d.span.file) ?? false) && !ast.by_compiler(d) && !p.forwarders.contains(d.name) {

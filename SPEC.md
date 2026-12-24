@@ -921,7 +921,7 @@ let p = -a + b * 2.0            // a.neg().add(b.mul(2.0))
 - `[1, 2, 3]` is a `List[Int]`. Where an `Array[T, N]` is expected (an annotated `let`, an argument, a field), a list literal of exactly `N` elements builds the array. A wrong count is error E0201.
 - Struct literal: `Pair { first: 1, second: "a" }`. Every field must be set (E0206). `Pair { first, second }` is shorthand for `first: first`. A struct literal cannot appear directly as the condition of `if`, `while`, `for` or `match`; wrap it in parentheses.
 - Copy with changes: `{ p with x: 3, y: 4 }` is a new struct value equal to `p` except for the fields named, as in F# and C#'s `with`. The base is any expression of a struct type (E0201 otherwise), `default()` included where the type is known; each field must exist (E0103), appear once (E0106) and have the field's type, and the shorthand `{ p with name }` works as in a literal. The fields not named are kept, so nothing is "missing". `with` must follow the base on the same line; the fields may go on their own lines. The base is evaluated first, then the new values in order, except that a base that is just a variable is read after them, which only matters if a field expression assigns to that variable. Natively, when the base is not used afterwards (`p = { p with x: p.x + 1 }`, or a parameter returned changed), its storage is reused: the replaced fields are overwritten in place and the others are not touched; otherwise the struct is copied first.
-- Enum variants are built by name: `Some(3)`, `None`, `Circle(1.0)`, `Point`. A bare name means a variant of the file's own enums first, then of the prelude (`Some`, `None`, `Ok`, `Err`, `Denied`, `Failed`), then of other modules' enums, so a module's `Num` never clashes with `json.Num`, and a file that defines its own `Some` shadows the prelude's. If two enums at the nearest of those levels define the name, qualify it: `Shape.Point` or `json.Num(1.0)` (E0104). In patterns the type being matched decides, so qualifying is rarely needed there.
+- Enum variants are built by name: `Some(3)`, `None`, `Circle(1.0)`, `Point`. A bare name means a variant of the file's own enums first, then of the prelude (`Some`, `None`, `Ok`, `Err`, `Denied`, `Failed`), then of other modules' enums, so a module's `Num` never clashes with `json.Num`, and a file that defines its own `Some` shadows the prelude's. If two enums at the nearest of those levels define the name, qualify it: `Shape.Point` or `json.Num(1.0)` (E0104), or `geo.Shape.Point` when two enums of one module define it. In patterns the type being matched decides, so qualifying is rarely needed there.
 
 ### Blocks, if and match
 
@@ -1240,7 +1240,7 @@ Used in `match` arms, and in `if let`, `while let` and `let` (section 6):
 | `42`, `-1`, `"text"`, `true` | that literal; an integer literal matches a value of a fixed-size integer type too (`Int8`, `UInt16`, ...), and must fit in it |
 | `Variant` (uppercase) | a payload-less variant |
 | `Variant(p1, p2)` | a variant, matching its payload against sub-patterns |
-| `Enum.Variant(...)` | a variant, qualified |
+| `Enum.Variant(...)`, `geo.Variant(...)`, `geo.Enum.Variant(...)` | a variant, qualified by its enum, its module or both |
 | `ParseError(p)`, `grpc.Status(p)` | one of the errors of an error set, by the name of its type, matching it against `p` (section 4) |
 | `(p1, p2)` | a tuple, matching each item |
 | `[]`, `[p1, p2]` | a list of exactly that length, matching each item |
@@ -2154,6 +2154,8 @@ A sum or a minimum is in a fixed lane order, so it gives the same result everywh
 | `embed_bytes("path")` | `Bytes`: the file's contents, read when the program is compiled |
 | `embed_dir("path")` | `Map[Str, Bytes]`: every file under a directory, by its path inside it (`"css/site.css"`), read when the program is compiled |
 
+A function or variable of your own with one of these names is the one called in its scope: a function in its file, a variable in its block. Other files, the modules a file uses, the standard library and the built-in methods still call the built-in one.
+
 **Embedding files.** `embed`, `embed_bytes` and `embed_dir` read files at compile time and put its contents into the program as a literal, so a program that serves its own page or assets needs no `Fs`:
 
 ```
@@ -2796,7 +2798,7 @@ init       = IDENT [ ":" expr ] ;
 cparam     = IDENT [ ":" type ] | "mut" IDENT ":" type ;   (* a `mut` closure parameter has its type; an error set in parentheses *)
 pattern    = alt { "|" alt } [ "as" IDENT ] ;  (* an or-pattern, named; not in `let`, `for` or a table test *)
 alt        = "_" | IDENT | [ "-" ] INT | STRING | "true" | "false"
-           | IDENT [ "." IDENT ] [ "(" items ")" ]
+           | IDENT [ "." IDENT [ "." IDENT ] ] [ "(" items ")" ]
            | [ IDENT "." ] UPPER "{" [ fpat { sep fpat } [ sep ".." ] [ "," ] | ".." [ "," ] ] "}"   (* a struct *)
            | "(" items ")"                       (* a tuple, or one pattern in parentheses *)
            | "[" [ items ] "]" ;                (* a list *)
@@ -3025,7 +3027,7 @@ pub fn load(text: Str) -> Result[json.Value, Str] {
 - `use PATH as NAME` gives the module a name of the file's own: `use json as j` then `j.parse(text)`, and `use util/json as ujson` beside `use json`. The name is the file's alone; other files use the module by their own. Two `use` lines that give one name to two modules are E0407.
 - A standard library module's `use NAME` always means the standard library's `NAME`, so no file or dependency of the program changes what the standard library does. A program can then hold a module `NAME` of its own (a file or a dependency) and the standard library's at once: its own is `NAME`, and the standard library's is named `std/NAME` wherever the program shows names, in messages, in types (`std/url.Url`) and in `limen caps`. The two never meet: natively each module's functions have C names of their own.
 - A module is a file, and belongs to the package it was found in: each file's `use NAME` means the `NAME` that file finds, so two packages can each have a private module `util.lmn`, and a program's own `json.lmn` is not what `use json` means inside a dependency. When modules of one name meet in a program, the plain name is the program's own module's, else that of the package named so, and a package's other modules are named `PKG/NAME` wherever the program shows names (`fetch/util.T`). A file two packages share is one module.
-- Refer to a module's items as `NAME.item`: functions `json.parse(s)`, types `json.Value`, struct literals `json.Field { key, value }`, variants `json.Num(1.0)` and patterns `json.Num(x)`. A function can be used as a value: `let f = json.parse`.
+- Refer to a module's items as `NAME.item`: functions `json.parse(s)`, types `json.Value`, struct literals `json.Field { key, value }`, variants `json.Num(1.0)` or, with the enum too, `json.Value.Num(1.0)`, and patterns `json.Num(x)` and `json.Value.Num(x)`. A function can be used as a value: `let f = json.parse`.
 - Only items marked `pub` (`pub fn`, `pub struct`, `pub enum`) can be used from another module (E0402). The variants of a `pub` enum all can, and the fields of a `pub` struct only when they are `pub` too (below). A variant may have the name of a type of its module, as in `pub enum Window { Window(Str) }`: `ui.Window("A")` is then the variant, and `ui.Window` where a type is written the type.
 - Inside a module, its own items are used unqualified. A local variable shadows a module name.
 - Variants are matched by name, so `match v { Num(x) => ... }` works without the module prefix when the type is known.

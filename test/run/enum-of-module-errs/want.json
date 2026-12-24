@@ -1,0 +1,7 @@
+{
+  "kind": "errs",
+  "file": "enum-of-module-errs.lmn",
+  "grants": [],
+  "args": [],
+  "codes": ["E0403", "E0401", "E0402", "E0403"]
+}

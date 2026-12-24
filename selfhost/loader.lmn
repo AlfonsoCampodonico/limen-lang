@@ -1476,7 +1476,7 @@ fn property(d: ast.FnDecl) -> ast.FnDecl {
         None => ("check", []),
     }
     let check = made(EMethod(made(EVar("prop"), sp), what, sp, [seed, made(EList(names), sp), shape_of] + [closure] + starts), sp)
-    let panic = made(ECall(made(EVar("panic"), sp), [made(EVar(said), sp)]), sp)
+    let panic = made(ECall(made(EVar("#panic"), sp), [made(EVar(said), sp)]), sp)
     let fail = ast.Block { stmts: [ast.Stmt { desc: SExpr(panic), span: sp }], tail: None, span: sp }
     let differs = made(EBin(Ne, made(EVar(said), sp), made(EStr([]), sp)), sp)
     let run = [ast.Stmt { desc: SLet(false, said, sp, None, check), span: sp }, ast.Stmt { desc: SExpr(made(EIf(differs, fail, None), sp)), span: sp }]
@@ -1631,7 +1631,7 @@ fn contracts(mut st: rename.State, src: Str, d: ast.FnDecl, plain_calls: Bool) -
         ast.Block { stmts, tail: Some(e(EStr([]))), span: sp }
     }
     let fail_unless = |var: Str, check: ast.Expr| {
-        let panic = e(ECall(e(EVar("panic")), [e(EVar(var))]))
+        let panic = e(ECall(e(EVar("#panic")), [e(EVar(var))]))
         let fail = ast.Block { stmts: [stmt(SExpr(panic))], tail: None, span: sp }
         [stmt(SLet(false, var, sp, None, check)), stmt(SExpr(e(EIf(e(EBin(Ne, e(EVar(var)), e(EStr([])))), fail, None))))]
     }

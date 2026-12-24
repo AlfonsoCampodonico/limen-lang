@@ -1213,7 +1213,7 @@ fn is_int_literal(st: env.State, e: ast.Expr) -> Bool {
 
 fn is_simd_maker(st: env.State, e: ast.Expr) -> Bool {
     match env.form(st.rewrites, e) {
-        EVar(n) => n == "splat" || n == "simd",
+        EVar(n) => ["splat", "simd"].contains(builtins.written(n)),
         _ => false,
     }
 }
@@ -1825,6 +1825,7 @@ fn check_var(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, n: Str, sp:
             },
         }
     }
+    let n = builtins.written(n)
     match builtins.ambient(n) {
         Some(a) => {
             let d = diag.error("E0302", sp, "`{n}` does not exist: Limen has no ambient I/O").note("I/O goes through capabilities: take a `{a.cap}` parameter and call `{a.how}`").note("in `main`, the capabilities live on `root`, for example `root.stdout.print(\"hi\")`")
@@ -2217,12 +2218,13 @@ fn method_defaults(cx: env.Cx, key: Str) -> List[Option[ast.Expr]] {
 }
 
 // The built-in functions: `assert(c)`, `channel(n)`, `map()`, ...,
-// unless a local or a function of the program has the name.
+// unless a local or a function of the main file has the name. A module's
+// are marked (builtins.marked): those functions are not its own.
 fn builtin_call(mut st: env.State, cx: env.Cx, fx: env.Fx, n: Str, args: List[ast.Expr], sp: ast.Span, want: Option[types.Ty]) -> Option[types.Ty] {
     if fx.is_local(n) || cx.fns.contains(n) {
         return None
     }
-    match n {
+    match builtins.written(n) {
         "assert" => {
             match args {
                 [a] => expect(mut st, cx, fx, a, TBool),
@@ -2251,7 +2253,7 @@ fn builtin_call(mut st: env.State, cx: env.Cx, fx: env.Fx, n: Str, args: List[as
         },
         // `keep(x)`: x counts as used, so a benchmark's work is not
         // optimized away
-        "keep" | "#keep" => {
+        "keep" => {
             match args {
                 [a] => {
                     let _ = check_expr(mut st, cx, fx, a)
@@ -2444,7 +2446,7 @@ fn check_call(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, callee: as
         // enum with `@derive(default)`. The use keeps the type, and
         // derive.lmn's `expand` points it at the type's function once the
         // program has checked.
-        EVar("default") if !fx.is_local("default") && !cx.fns.contains("default") => {
+        EVar(n) if builtins.written(n) == "default" && !fx.is_local(n) && !cx.fns.contains(n) => {
             if !args.is_empty() {
                 wrong_count(mut st, cx, fx, args, sp, "`default` takes no arguments")
             }
@@ -5509,15 +5511,17 @@ fn match_form(arms: List[ast.Arm]) -> MatchForm {
 
 // Does `e`, the `else` of a `let`, leave the block for sure? Asked of the
 // code as written, not of its type: a type still unknown does not mean the
-// code leaves.
-pub fn leaves(e: ast.Expr) -> Bool {
+// code leaves. `own_panic`: a bare `panic` is the main file's function, or a
+// local, which may return.
+pub fn leaves(e: ast.Expr, own_panic: Bool) -> Bool {
     match e.desc {
-        EBlock(b) => block_leaves(b),
-        EIf(_, b, Some(els)) => block_leaves(b) && leaves(els),
-        EMatch(s, [_, other]) if is_made_chain(e) => chain_leaves(s) && leaves(other.body),
-        EMatch(_, arms) => !arms.is_empty() && arms.all(|a| leaves(a.body)),
+        EBlock(b) => block_leaves(b, own_panic),
+        EIf(_, b, Some(els)) => block_leaves(b, own_panic) && leaves(els, own_panic),
+        EMatch(s, [_, other]) if is_made_chain(e) => chain_leaves(s, own_panic) && leaves(other.body, own_panic),
+        EMatch(_, arms) => !arms.is_empty() && arms.all(|a| leaves(a.body, own_panic)),
         ECall(callee, _) => match callee.desc {
-            EVar("panic") => true,
+            EVar("#panic") => true,
+            EVar("panic") => !own_panic,
             _ => false,
         },
         _ => false,
@@ -5531,20 +5535,20 @@ fn is_made_chain(e: ast.Expr) -> Bool {
     }
 }
 
-fn block_leaves(b: ast.Block) -> Bool {
+fn block_leaves(b: ast.Block, own_panic: Bool) -> Bool {
     b.stmts.any(|s| match s.desc {
         SReturn(_) | SBreak | SContinue => true,
-        SExpr(e) => leaves(e),
+        SExpr(e) => leaves(e, own_panic),
         _ => false,
-    }) || (b.tail.map(leaves) ?? false)
+    }) || (b.tail.map(|e| leaves(e, own_panic)) ?? false)
 }
 
 // The body of a chain, inside the `Some(...)` its parts lead to.
-fn chain_leaves(e: ast.Expr) -> Bool {
+fn chain_leaves(e: ast.Expr, own_panic: Bool) -> Bool {
     match e.desc {
-        ECall(_, [body]) => leaves(body),
-        EIf(_, b, _) => b.tail.map(chain_leaves) ?? false,
-        EMatch(_, [first, ..]) => chain_leaves(first.body),
+        ECall(_, [body]) => leaves(body, own_panic),
+        EIf(_, b, _) => b.tail.map(|e| chain_leaves(e, own_panic)) ?? false,
+        EMatch(_, [first, ..]) => chain_leaves(first.body, own_panic),
         _ => false,
     }
 }
@@ -5571,7 +5575,7 @@ fn check_arm(mut st: env.State, cx: env.Cx, fx: env.Fx, form: MatchForm, arm: as
             st.set_type(arm.body, t)
         },
         (EBlock(b), _) if form == LetElse && ast.is_made(arm.pat.span) => {
-            if !block_leaves(b) {
+            if !block_leaves(b, fx.is_local("panic") || cx.fns.contains("panic")) {
                 let d = diag.error("E0216", { b.span with lo: b.span.lo.max(b.span.hi - 1) }, "the `else` of a `let` must leave the block: what follows needs the names of the pattern").note("end it with `return`, `break`, `continue` or `panic(...)`")
                 st.report(d)
             }

@@ -387,6 +387,18 @@ pub fn functions() -> List[Str] {
     ["panic", "channel", "atomic", "shared", "assert", "assert_eq", "map", "catch", "bytes", "bytes_of", "keep", "embed", "embed_bytes", "embed_dir", "default", "splat", "simd"]
 }
 
+// Built-in function `name` by the name the compiler writes it with where a
+// function of the main file's, which keeps its bare name, could have the
+// same one: `#channel`, a name no program can write.
+pub fn marked(name: Str) -> Str {
+    "#" + name
+}
+
+// The name a marked one was written with; any other name is itself.
+pub fn written(name: Str) -> Str {
+    if name.starts_with("#") { name.slice(1, name.len()) } else { name }
+}
+
 // A name other languages use for ambient I/O: the capability Limen uses
 // instead, and how to call it.
 pub struct Ambient {

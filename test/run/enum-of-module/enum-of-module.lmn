@@ -1,0 +1,27 @@
+// `plan.Fn.Add` names the module, the enum and the variant.
+use plan
+
+fn arith(x: plan.Arith) -> Str {
+    match x {
+        plan.Arith.Add => "add",
+        plan.Arith.Num(n) => "num {n}",
+    }
+}
+
+fn call(x: plan.Fn) -> Str {
+    if let plan.Fn.Num(s) = x {
+        return "fn {s}"
+    }
+    "fn"
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print("{arith(plan.Arith.Add)} {arith(plan.Arith.Num(3))}")
+    out.print("{call(plan.Fn.Add)} {call(plan.Fn.Num("len"))}")
+    let make = plan.Fn.Num
+    let plan.Fn.Num(s) = make("x") else {
+        return
+    }
+    out.print("{s} {["a", "b"].map(plan.Fn.Num)}")
+}
