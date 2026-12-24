@@ -567,6 +567,10 @@ static SSL_CTX *vtls_server_ctx(const char *cert, size_t cl, const char *key, si
     snprintf(err, en, "tls: the private key does not match the certificate");
     return NULL;
   }
+  /* a record's head and its body in one read. Not for clients: whether a
+     connection is still good to use again is seen by what waits in its
+     socket (w_conn_idle). */
+  SSL_CTX_set_read_ahead(c, 1);
   if (an) {
     pthread_once(&vtls_alpn_once, vtls_alpn_init);
     VTlsAlpn *a = (VTlsAlpn *)malloc(sizeof *a + an);

@@ -170,7 +170,8 @@ fn check(pattern: Str, re: regex.Regex, s: Str) -> Option[Str] {
                     }
                 },
                 Err(e) => {
-                    if !e.contains("too large") {
+                    // one group more can be the one that is too many
+                    if !e.contains("too large") && !e.contains("nested deeper") {
                         return Some("{show(other)} does not compile: {e}")
                     }
                 },
