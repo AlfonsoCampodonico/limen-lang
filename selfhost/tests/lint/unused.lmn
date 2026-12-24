@@ -31,10 +31,12 @@ fn pick(p: Point, unused_parameter: Int) -> Int {
         count = count + 1
     }
     let doubled = [1, 2].map(|n| 2)
+    // a closure with several parameters has those its caller asks for
+    let sum = [1, 2].fold(0, |acc, n| 1)
     // `_hidden` is taken, so `hidden` gets no fix
     let _hidden = 5
     let hidden = 6
-    x + a + first + count + doubled.len() + whole(p) + _hidden
+    x + a + first + count + doubled.len() + sum + whole(p) + _hidden
 }
 
 fn whole(p: Point) -> Int {
