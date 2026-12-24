@@ -212,7 +212,7 @@ pub fn max_depth() -> Int {
 // must be UTF-8; a byte-order mark at the start is skipped.
 pub fn parse(s: Str) -> Result[Value, Str] {
     let bs = s.to_bytes()
-    let mut r = Rd { s, bs, n: bs.len(), tabs: [], made: 0, index: map() }
+    let mut r = Rd { s, bs, n: bs.len(), tabs: [], made: 0, index: map(), keys: (0..<slots()).map(|_| "") }
     r.check_utf8()?
     let root = r.table(1)
     let mut cur = root
@@ -261,6 +261,33 @@ struct Rd {
     // where a key is in a table, by the table's `serial`, for tables of more
     // than `few()` keys
     index: Map[(Int, Str), Int],
+    // bare keys read before, each at its `slot`: the tables of an array have
+    // the same keys again and again, which then share one string
+    keys: List[Str],
+}
+
+fn slots() -> Int {
+    64
+}
+
+// The bare key from `j` to `k`.
+fn bare_key(mut self: Rd, j: Int, k: Int) -> Str {
+    let len = k - j
+    let slot = (self.bs[j] +% len *% 7 +% self.bs[k - 1] *% 3) & (slots() - 1)
+    let old = self.keys[slot]
+    if old.len() == len {
+        let ob = old.to_bytes()
+        let mut i = 0
+        while i < len && ob[i] == self.bs[j + i] {
+            i = i + 1
+        }
+        if i == len {
+            return old
+        }
+    }
+    let key = self.s.slice(j, k)
+    self.keys[slot] = key
+    key
 }
 
 // A table, or (`aot`) an array of tables, whose `subs` are its items. `how`
@@ -484,7 +511,7 @@ fn is_bare(b: Int) -> Bool {
 
 // A key, bare or quoted, dotted or not, from `i` (blanks before it are
 // skipped): its parts, and where the blanks after it end.
-fn key(self: Rd, i: Int) -> Result[(List[Str], Int), Str] {
+fn key(mut self: Rd, i: Int) -> Result[(List[Str], Int), Str] {
     let mut parts: List[Str] = []
     let mut j = self.blanks(i)
     while true {
@@ -497,7 +524,7 @@ fn key(self: Rd, i: Int) -> Result[(List[Str], Int), Str] {
             while k < self.n && is_bare(self.bs[k]) {
                 k = k + 1
             }
-            parts.push(self.s.slice(j, k))
+            parts.push(self.bare_key(j, k))
             j = k
         } else if b == 34 || b == 39 {
             if j + 2 < self.n && self.bs[j + 1] == b && self.bs[j + 2] == b {
@@ -1286,19 +1313,20 @@ pub fn stringify(v: Value) -> Result[Str, Str] {
         },
     }
     let mut out = bytes([])
+    put_table(mut out, "", root, false)
+    Ok(out.to_str())
+}
+
+// A table under its header (none at the top), and those in it.
+fn put_table(mut out: Bytes, path: Str, pairs: List[Pair], aot: Bool) {
     // the tables left to write, the next one last
-    let mut todo: List[Section] = [Section { path: "", pairs: root, aot: false }]
+    let mut todo = [Section { path, pairs, aot }]
     while !todo.is_empty() {
         let s = todo.pop() ?? Section { path: "", pairs: [], aot: false }
         let tables = s.pairs.count(|p| under_header(p.value))
         // a table with nothing but tables in it is named by theirs
         if !s.path.is_empty() && (s.aot || tables < s.pairs.len() || tables == 0) {
-            if !out.is_empty() {
-                out.push(10)
-            }
-            put(mut out, if s.aot { "[[" } else { "[" })
-            put(mut out, s.path)
-            put(mut out, if s.aot { "]]\n" } else { "]\n" })
+            put_header(mut out, s.path, s.aot)
         }
         for p in s.pairs {
             if tables == 0 || !under_header(p.value) {
@@ -1328,7 +1356,15 @@ pub fn stringify(v: Value) -> Result[Str, Str] {
             k = k - 1
         }
     }
-    Ok(out.to_str())
+}
+
+fn put_header(mut out: Bytes, path: Str, aot: Bool) {
+    if !out.is_empty() {
+        out.push(10)
+    }
+    put(mut out, if aot { "[[" } else { "[" })
+    put(mut out, path)
+    put(mut out, if aot { "]]\n" } else { "]\n" })
 }
 
 // Whether a value is written under a header of its own: a table, or an
@@ -1468,6 +1504,10 @@ fn put_quoted(mut out: Bytes, s: Str) {
     while from + 8 <= bs.len() && stops(bs.i64_le(from)) == 0 {
         from = from + 8
     }
+    // the last few with some before them again
+    if from > 0 && from + 8 > bs.len() && stops(bs.i64_le(bs.len() - 8)) == 0 {
+        from = bs.len()
+    }
     for i in from..<bs.len() {
         let b = bs[i]
         if b >= 32 && b != 34 && b != 92 && b != 127 {
@@ -1541,7 +1581,12 @@ pub fn decode[T](s: Str) -> Result[T, Str] {
 enum Node {
     Null,
     Is(Value),
+    // a string to write; what is read has it as a value
+    Text(Str),
     Seq(List[Node]),
+    // as `Seq`, of so many tables made one by one as they are written: with
+    // all of them made first, most of the time goes to memory
+    Each(Int, fn(Int) -> Node),
     Map(List[Field]),
 }
 
@@ -1604,7 +1649,7 @@ fn float32_number(x: Float32) -> Float {
 }
 
 fn of_str(x: Str) -> Node {
-    Is(Str(x))
+    Text(x)
 }
 
 fn of_bool(x: Bool) -> Node {
@@ -1638,6 +1683,11 @@ fn of_map[V](m: Map[Str, V], f: fn(V) -> Node) -> Node {
 
 fn of_variant(name: Str, payload: Node) -> Node {
     Map([field(name, payload)])
+}
+
+// The array of a struct for each of `xs`.
+fn of_tables[T](xs: List[T], f: fn(T) -> Node) -> Node {
+    Each(xs.len(), |i| f(xs[i]))
 }
 
 fn of_list(items: List[Node]) -> Node {
@@ -1691,6 +1741,10 @@ fn settle(n: Node) -> Result[Value, Str] {
             Is(v) => {
                 done = Some(v)
             },
+            Text(x) => {
+                done = Some(Str(x))
+            },
+            Each(n, f) => open.push(Settling { table: false, items: (0..<n).map(f), fields: [], at: 0, vals: [], pairs: [] }),
             Seq(items) => open.push(Settling { table: false, items, fields: [], at: 0, vals: [], pairs: [] }),
             Map(fields) => open.push(Settling { table: true, items: [], fields, at: 0, vals: [], pairs: [] }),
         }
@@ -1741,9 +1795,177 @@ struct Settling {
     pairs: List[Pair],
 }
 
-// The document for a node.
+// The document for a node, written as `stringify` writes the value it
+// settles to, but straight from the node. What that cannot do, a `None`
+// where there has to be a value, something that is not a table, or tables in
+// each other past `node_levels`, goes the long way, which has the errors.
 fn node_text(n: Node) -> Result[Str, Str] {
-    stringify(settle(n)?)
+    let mut out = bytes([])
+    let whole = match n {
+        Map(fields) => put_node_table(mut out, "", fields, false, 0),
+        _ => false,
+    }
+    if whole { Ok(out.to_str()) } else { stringify(settle(n)?) }
+}
+
+fn node_levels() -> Int {
+    64
+}
+
+// `put_table` for a node's fields; false when it met what it cannot write.
+fn put_node_table(mut out: Bytes, path: Str, fields: List[Field], aot: Bool, depth: Int) -> Bool {
+    if depth == node_levels() {
+        return false
+    }
+    let mut count = 0
+    let mut tables = 0
+    for f in fields {
+        match f.value {
+            Null => {},
+            v => {
+                count = count + 1
+                if node_under_header(v) {
+                    tables = tables + 1
+                }
+            },
+        }
+    }
+    if !path.is_empty() && (aot || tables < count || tables == 0) {
+        put_header(mut out, path, aot)
+    }
+    if tables < count {
+        for f in fields {
+            match f.value {
+                Null => {},
+                v => if tables == 0 || !node_under_header(v) {
+                    put_key(mut out, f.key)
+                    if !put_node_inline(mut out, v, depth) {
+                        return false
+                    }
+                    out.push(10)
+                },
+            }
+        }
+    }
+    if tables == 0 {
+        return true
+    }
+    for f in fields {
+        if !node_under_header(f.value) {
+            continue
+        }
+        let key = key_text(f.key)
+        let under = if path.is_empty() { key } else { path + "." + key }
+        match f.value {
+            Map(fs) => if !put_node_table(mut out, under, fs, false, depth + 1) {
+                return false
+            },
+            Seq(items) => {
+                for x in items {
+                    match x {
+                        Map(fs) => if !put_node_table(mut out, under, fs, true, depth + 1) {
+                            return false
+                        },
+                        Is(v) => put_table(mut out, under, v.pairs() ?? [], true),
+                        _ => {},
+                    }
+                }
+            },
+            Each(n, item) => {
+                for i in 0..<n {
+                    match item(i) {
+                        Map(fs) => if !put_node_table(mut out, under, fs, true, depth + 1) {
+                            return false
+                        },
+                        _ => {
+                            return false
+                        },
+                    }
+                }
+            },
+            Is(Table(ps)) => put_table(mut out, under, ps, false),
+            Is(Array(items)) => {
+                for x in items {
+                    put_table(mut out, under, x.pairs() ?? [], true)
+                }
+            },
+            _ => {},
+        }
+    }
+    true
+}
+
+// `under_header` for a node.
+fn node_under_header(n: Node) -> Bool {
+    match n {
+        Map(_) => true,
+        Each(n, _) => n > 0,
+        Is(v) => under_header(v),
+        Seq(items) => {
+            for x in items {
+                match x {
+                    Map(_) => {},
+                    Is(Table(_)) => {},
+                    _ => {
+                        return false
+                    },
+                }
+            }
+            !items.is_empty()
+        },
+        _ => false,
+    }
+}
+
+// `put_inline` for a node; false when it met what it cannot write.
+fn put_node_inline(mut out: Bytes, n: Node, depth: Int) -> Bool {
+    if depth == node_levels() {
+        return false
+    }
+    match n {
+        Null => false,
+        Is(v) => {
+            put_inline(mut out, v)
+            true
+        },
+        Text(x) => {
+            put_quoted(mut out, x)
+            true
+        },
+        Each(n, item) => put_node_inline(mut out, Seq((0..<n).map(item)), depth),
+        Seq(items) => {
+            out.push(91)
+            for (i, x) in items.with_index() {
+                if i > 0 {
+                    put(mut out, ", ")
+                }
+                if !put_node_inline(mut out, x, depth + 1) {
+                    return false
+                }
+            }
+            out.push(93)
+            true
+        },
+        Map(fields) => {
+            let mut some = false
+            out.push(123)
+            for f in fields {
+                match f.value {
+                    Null => {},
+                    v => {
+                        put(mut out, if some { ", " } else { " " })
+                        some = true
+                        put_key(mut out, f.key)
+                        if !put_node_inline(mut out, v, depth + 1) {
+                            return false
+                        }
+                    },
+                }
+            }
+            put(mut out, if some { " \}" } else { "\}" })
+            true
+        },
+    }
 }
 
 // A node in pieces: a finished node, the start of an array or (true) a
@@ -1868,7 +2090,7 @@ fn put_float(x: Float) -> List[Part] {
 }
 
 fn put_str(x: Str) -> List[Part] {
-    [Leaf(Is(Str(x)))]
+    [Leaf(Text(x))]
 }
 
 fn put_bool(x: Bool) -> List[Part] {
@@ -1974,7 +2196,8 @@ fn node_kind(n: Node) -> Str {
     match n {
         Null => "nothing",
         Is(v) => value_kind(v),
-        Seq(_) => "an array",
+        Text(_) => "a string",
+        Seq(_) | Each(_, _) => "an array",
         Map(_) => "a table",
     }
 }
@@ -1995,7 +2218,14 @@ fn inside(at: Str, key: Str) -> Str {
 // The value under `key` in a table node.
 fn node_get(n: Node, key: Str) -> Option[Node] {
     match n {
-        Is(v) => v.get(key).map(|x| Is(x)),
+        Is(Table(pairs)) => {
+            for p in pairs {
+                if p.key == key {
+                    return Some(Is(p.value))
+                }
+            }
+            None
+        },
         Map(fields) => fields.find(|f| f.key == key).map(|f| f.value),
         _ => None,
     }

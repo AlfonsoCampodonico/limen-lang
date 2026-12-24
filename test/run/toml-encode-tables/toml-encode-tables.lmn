@@ -1,0 +1,156 @@
+// `toml.encode` writes a list of structs one table at a time, each struct
+// made as it is written: the text is the one its value would have.
+use toml
+
+struct Port {
+    name: Str,
+    number: Int,
+    note: Option[Str],
+}
+
+struct Limits {
+    cpu: Option[Float],
+    tags: Map[Str, Str],
+    ports: List[Port],
+}
+
+struct Service {
+    name: Str,
+    image: Option[Str],
+    ports: List[Port],
+    limits: Limits,
+    args: List[Str],
+    pair: (Port, Int),
+    shape: Shape,
+    shapes: List[Shape],
+    last: Bool,
+}
+
+enum Shape {
+    Dot,
+    Circle(Float),
+    Boxed(Port),
+    Many(List[Port]),
+    Two(Int, List[Port]),
+}
+
+struct Cluster {
+    title: Str,
+    services: List[Service],
+    grid: List[List[Port]],
+    by_name: Map[Str, List[Port]],
+    raw: toml.Value,
+    raws: List[toml.Value],
+    empty: List[Port],
+    versions: List[Version],
+    maybe: Option[List[Port]],
+    end: Int,
+}
+
+struct Version {
+    major: Int,
+    minor: Int,
+}
+
+@encode
+fn version_out(v: Version) -> Str {
+    "{v.major}.{v.minor}"
+}
+
+// a table whose representation is another struct
+struct Hidden {
+    n: Int,
+}
+
+@encode
+fn hidden_out(h: Hidden) -> Port {
+    Port { name: "h{h.n}", number: h.n, note: None }
+}
+
+struct Holder {
+    hidden: List[Hidden],
+    opts: List[Option[Port]],
+}
+
+// a type that holds itself, with a list of structs that do not
+struct Tree {
+    name: Str,
+    ports: List[Port],
+    kids: List[Tree],
+}
+
+struct Bad {
+    rows: List[Row],
+}
+
+struct Row {
+    ok: Int,
+    cells: List[Option[Int]],
+}
+
+struct Wrap {
+    trees: List[Tree],
+    odd: Option[Int],
+}
+
+fn port(i: Int) -> Port {
+    Port { name: "p{i}", number: i, note: if i % 2 == 0 { Some("say \"{i}\"\n\ttab \u{7f} é") } else { None } }
+}
+
+fn service(i: Int) -> Service {
+    Service {
+        name: "s{i}",
+        image: if i == 1 { None } else { Some("img:{i}") },
+        ports: (0..<i).map(port),
+        limits: Limits { cpu: if i == 0 { None } else { Some(0.5) }, tags: map([("a b", "1"), ("plain", "2")]), ports: (0..<(i - 1).max(0)).map(port) },
+        args: ["-x", "a long argument, past sixteen bytes", "with \\ late in it, here: \\"],
+        pair: (port(i), i),
+        shape: match i {
+            0 => Dot,
+            1 => Circle(1.0),
+            2 => Boxed(port(2)),
+            _ => Many([port(1), port(2)]),
+        },
+        shapes: if i == 1 { [Boxed(port(1)), Many([port(3)])] } else { [Dot, Two(1, [port(4)])] },
+        last: i == 3,
+    }
+}
+
+fn show[T](x: Result[Str, T]) -> Str {
+    match x {
+        Ok(s) => s,
+        Err(_) => "error",
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let raw = toml.parse("a = 1\n[t]\nb = [1, 2]\n[[t.u]]\nc = 1979-05-27\n[[t.u]]\n") ?? toml.Bool(false)
+    let c = Cluster {
+        title: "",
+        services: (0..<4).map(service),
+        grid: [[port(1), port(2)], []],
+        by_name: map([("x", [port(1)]), ("y.z", []), ("", [port(2), port(3)])]),
+        raw,
+        raws: [raw, raw],
+        empty: [],
+        versions: [Version { major: 1, minor: 2 }, Version { major: 0, minor: 9 }],
+        maybe: Some([port(5)]),
+        end: -1,
+    }
+    let text = show(toml.encode(c))
+    out.print(text)
+    // the same as through its value
+    out.print("same: {toml.parse(text).flat_map(|v| toml.stringify(v)) == Ok(text)}")
+    out.print("---")
+    out.print(show(toml.encode(Holder { hidden: [Hidden { n: 1 }, Hidden { n: 2 }], opts: [Some(port(1)), Some(port(2))] })))
+    let tree = Tree { name: "root", ports: [port(1), port(2)], kids: [Tree { name: "kid", ports: [], kids: [] }, Tree { name: "kid 2", ports: [port(3)], kids: [] }] }
+    out.print(show(toml.encode(tree)))
+    out.print(show(toml.encode(Wrap { trees: [tree], odd: None })))
+    // a None that no table can leave out, with its place
+    out.print("{toml.encode(Bad { rows: [Row { ok: 1, cells: [Some(1)] }, Row { ok: 2, cells: [Some(1), None] }] })}")
+    out.print("{toml.encode(Holder { hidden: [], opts: [Some(port(1)), None] })}")
+    out.print("{toml.encode([port(1)])}")
+    out.print("{toml.encode(7)}")
+    out.print(show(toml.encode(map([("k", port(2)), ("l m", port(1))]))))
+}

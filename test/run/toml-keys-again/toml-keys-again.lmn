@@ -1,0 +1,44 @@
+// Keys that come again and again, and different ones of the same length and
+// ends, each read as itself.
+use toml
+
+fn main(root: Root) {
+    let mut text = ""
+    let names = ["abca", "acba", "aXYa", "a--a", "a__a", "a", "b", "ab", "ba", "a_long_key_past_eight", "a_lonG_key_past_eight", "0", "00"]
+    for i in 0..<40 {
+        text = text + "[[row]]\n"
+        for (k, n) in names.with_index() {
+            if (i + k) % 3 != 0 {
+                text = text + "{n} = {i * 100 + k}\n"
+            }
+        }
+        text = text + "at.{names[i % names.len()]}.x = {i}\n"
+    }
+    // enough others to have the first ones forgotten
+    for i in 0..<300 {
+        text = text + "more{i}.k{i % 7} = \{ k{i % 5} = {i}, \"k{i % 5} \" = 1 \}\n"
+    }
+    let doc = toml.parse(text) ?? toml.Bool(false)
+    let items = doc.get("row").flat_map(|v| v.as_array()) ?? []
+    let mut wrong = 0
+    for (i, r) in items.with_index() {
+        for (k, n) in names.with_index() {
+            let want = if (i + k) % 3 != 0 { Some(i * 100 + k) } else { None }
+            if r.get(n).flat_map(|v| v.as_int()) != want {
+                wrong = wrong + 1
+            }
+        }
+        if r.get("at").flat_map(|a| a.get(names[i % names.len()])).flat_map(|a| a.get("x")).flat_map(|x| x.as_int()) != Some(i) {
+            wrong = wrong + 1
+        }
+    }
+    let last = items[items.len() - 1]
+    for i in 0..<300 {
+        let t = last.get("more{i}").flat_map(|m| m.get("k{i % 7}"))
+        if t.flat_map(|m| m.get("k{i % 5}")).flat_map(|x| x.as_int()) != Some(i) || t.flat_map(|m| m.get("k{i % 5} ")).is_none() {
+            wrong = wrong + 1
+        }
+    }
+    root.stdout.print("{items.len()} rows, {wrong} wrong")
+    root.stdout.print("{toml.parse("ab = 1\nba = 2\nab = 3\n")}")
+}
