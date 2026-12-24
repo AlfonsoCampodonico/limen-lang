@@ -1,0 +1,193 @@
+use kube
+use json
+
+// A fake Kubernetes API server for the kube tests, pasted in front of each
+// test program (it has no main of its own). It answers `n` requests, one per
+// connection, from a table of routes, and returns a line for each request it
+// saw: the method, the path, the headers the client is expected to send and
+// the body.
+use http
+
+// An answer: to the first route whose method matches and whose path the
+// request's path starts with. A route with `uses` above 0 is used up after
+// that many requests.
+struct Route {
+    method: Str,
+    path: Str,
+    status: Int,
+    body: Str,
+    uses: Int,
+}
+
+fn route(method: Str, path: Str, status: Int, body: Str) -> Route {
+    Route { method, path, status, body, uses: 0 }
+}
+
+// The Status object the API server answers an error with.
+fn status_body(code: Int, reason: Str, message: Str) -> Str {
+    "\{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"status\":\"Failure\",\"message\":\"{message}\",\"reason\":\"{reason}\",\"code\":{code}}"
+}
+
+fn seen(r: http.Request) -> Str {
+    let h = |name: Str| r.header(name) ?? "-"
+    "{r.method} {r.path} auth={h("Authorization")} accept={h("Accept")} type={h("Content-Type")} body={r.body}"
+}
+
+// Answer `n` requests on `l`. `before(i)` runs before the i-th answer (from
+// 0), so a test can change something the client will read next.
+fn fake(l: Listener, n: Int, routes: List[Route], before: fn(Int) -> ()) -> Str {
+    let mut table = routes
+    let mut log: List[Str] = []
+    let mut i = 0
+    while i < n {
+        match l.accept() {
+            Ok(c) => {
+                match http.read_request(c) {
+                    Ok(r) => {
+                        log.push(seen(r))
+                        before(i)
+                        let mut answer = http.json(404, status_body(404, "NotFound", "no route for {r.method} {r.path}"))
+                        let mut found = false
+                        let mut next: List[Route] = []
+                        for t in table {
+                            if !found && t.method == r.method && r.path.starts_with(t.path) {
+                                answer = http.json(t.status, t.body)
+                                found = true
+                                if t.uses != 1 {
+                                    next.push(if t.uses > 1 { { t with uses: t.uses - 1 } } else { t })
+                                }
+                            } else {
+                                next.push(t)
+                            }
+                        }
+                        table = next
+                        let _ = http.write_response(c, answer)
+                    },
+                    Err(e) => log.push("bad request: {e}"),
+                }
+                c.close()
+            },
+            Err(e) => log.push("accept: {e}"),
+        }
+        i = i + 1
+    }
+    log.join("\n")
+}
+
+fn none(_: Int) {}
+
+struct Meta {
+    name: Option[Str],
+    namespace: Option[Str],
+    uid: Option[Str],
+    resource_version: Option[Str] @key("resourceVersion"),
+    finalizers: Option[List[Str]],
+    owners: Option[List[json.Value]] @key("ownerReferences"),
+    managed: Option[json.Value] @key("managedFields"),
+}
+
+struct Site {
+    metadata: Meta,
+    size: Int,
+    status: Option[Str],
+}
+
+fn sites(namespace: Str = "") -> kube.Collection[Site] {
+    kube.collection("limen.dev/v1", "Site", "sites", true, namespace, |v| json.from_value(v), |x| json.to_value(x))
+}
+
+fn zones() -> kube.Collection[Site] {
+    kube.collection("v1", "Zone", "zones", false, "", |v| json.from_value(v), |x| json.to_value(x))
+}
+
+fn meta(name: Str) -> Meta {
+    Meta { name: Some(name), namespace: None, uid: None, resource_version: None, finalizers: None, owners: None, managed: None }
+}
+
+fn site(name: Str, size: Int) -> Site {
+    Site { metadata: meta(name), size, status: None }
+}
+
+fn body(name: Str, size: Str, more: Str = "") -> Str {
+    "\{\"metadata\":\{\"name\":\"{name}\",\"namespace\":\"a\",\"uid\":\"u-{name}\",\"resourceVersion\":\"7\",\"managedFields\":[]{more}},\"size\":{size}}"
+}
+
+fn say[T](r: Result[T, kube.Error], f: fn(T) -> Str) -> Str {
+    match r {
+        Ok(x) => f(x),
+        Err(kube.Refused(code, reason, _)) => "refused {code} {reason}: {r.err()?.message() ?? ""}",
+        Err(kube.NotOwned(m)) => "not owned: {m}",
+        Err(kube.Mismatch(m)) => "mismatch: {m}",
+        Err(kube.NoAnswer(_)) => "no answer",
+    }
+}
+
+fn one(s: Site) -> Str {
+    "{s.metadata.name ?? ""} {s.size}"
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let l = root.listen.on("127.0.0.1:0")?
+    let base = "http://127.0.0.1:{l.port()}"
+    let at = "/apis/limen.dev/v1/namespaces/a/sites"
+    let owned = ",\"ownerReferences\":[\{\"kind\":\"Site\",\"name\":\"web\",\"uid\":\"u-web\"}]"
+    let held = ",\"finalizers\":[\"x/other\",\"x/mine\"]"
+    let got = group g {
+        g.go(|| fake(l, 21, [
+            route("GET", "{at}/web", 200, body("web", "3")),
+            route("GET", "{at}/bad", 200, body("bad", "\"big\"")),
+            route("GET", "{at}/shut", 403, status_body(403, "Forbidden", "no sites for you")),
+            route("GET", "/api/v1/zones/z", 200, body("z", "1")),
+            route("GET", "/apis/limen.dev/v1/sites?labelSelector=team%3Dred%2Ctier%21%3Dx&limit=500&continue=t", 200, "\{\"metadata\":\{},\"items\":[{body("two", "2")}]}"),
+            route("GET", "/apis/limen.dev/v1/sites?labelSelector=team%3Dred%2Ctier%21%3Dx&limit=500", 200, "\{\"metadata\":\{\"continue\":\"t\"},\"items\":[{body("one", "1")}]}"),
+            route("GET", "{at}/mine", 200, body("mine", "1", owned)),
+            route("GET", "{at}/theirs", 200, body("theirs", "1")),
+            route("PATCH", "{at}/held", 200, body("held", "1", held)),
+            route("PATCH", "{at}/gone", 404, status_body(404, "NotFound", "gone")),
+            route("PATCH", at, 200, body("web", "4")),
+            route("POST", at, 409, status_body(409, "AlreadyExists", "there is one")),
+            route("DELETE", "{at}/web", 200, "\{\"kind\":\"Status\"}"),
+        ], none))
+        g.go(|| {
+            let mut k = kube.proxy(root.net, base)
+            let web = say(k.read(sites("a"), "web"), |s| s.map(one) ?? "none")
+            let owner = match k.read(sites("a"), "web") {
+                Ok(Some(s)) => kube.owner(sites("a"), s),
+                _ => panic("no owner"),
+            }
+            let in_a = { site("web", 4) with metadata: { meta("web") with namespace: Some("a"), managed: Some(json.Arr([])) } }
+            let read = { site("web", 4) with metadata: { meta("web") with uid: Some("u-web"), resource_version: Some("7") } }
+            let held = { site("held", 1) with metadata: { meta("held") with uid: Some("u"), resource_version: Some("7"), finalizers: Some(["x/other", "x/mine"]) } }
+            let r = [
+                web,
+                say(k.read(sites("a"), "nothing"), |s| s.map(one) ?? "none"),
+                say(k.read(sites("a"), "bad"), |s| s.map(one) ?? "none"),
+                say(k.read(sites("a"), "shut"), |s| s.map(one) ?? "none"),
+                // these two ask the server nothing
+                say(k.read(sites(), "web"), |s| s.map(one) ?? "none"),
+                say(k.read(sites("a"), ""), |s| s.map(one) ?? "none"),
+                say(k.read(zones(), "z"), |s| s.map(one) ?? "none"),
+                say(k.all(sites().labelled("team=red").labelled("tier!=x")), |all| all.map(one).join(", ")),
+                // the object's own namespace, when the collection has none
+                say(k.put(sites(), "m", in_a), one),
+                say(k.put(sites("a"), "m", site("mine", 1), owner: Some(owner)), one),
+                say(k.put(sites("a"), "m", site("theirs", 1), owner: Some(owner)), one),
+                say(k.put(sites("a"), "m", site("new", 1), owner: Some(owner)), one),
+                say(k.put(sites("a"), "m", site("x", 1), owner: Some(kube.owner(sites("a"), site("unread", 1)))), one),
+                say(k.add(sites("a"), "m", site("web", 1)), one),
+                say(k.put_status(sites("a"), "m", { read with status: Some("ready") }), |_| "written"),
+                say(k.remove(sites("a"), read), |b| "{b}"),
+                say(k.remove(sites("a"), site("nothing", 1)), |b| "{b}"),
+                // it has this one, and lacks that
+                say(k.hold(sites("a"), "m", held, "x/mine"), one),
+                say(k.hold(sites("a"), "m", read, "x/mine"), one),
+                say(k.release(sites("a"), "m", held, "x/mine"), |_| "released"),
+                say(k.release(sites("a"), "m", { held with metadata: { held.metadata with name: Some("gone") } }, "x/mine"), |_| "released"),
+            ].join("\n")
+            l.close()
+            r
+        })
+    }
+    root.stdout.print(got.join("\n"))
+    Ok(())
+}

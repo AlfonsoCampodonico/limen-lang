@@ -64,6 +64,7 @@ pub fn generate(text: Str, o: Opts) -> Result[Str, Str] {
         defs: map(),
         uses_json: false,
         uses_k8s: false,
+        uses_kube: false,
         uses_http: false,
         uses_url: false,
         uses_base64: false,
@@ -104,6 +105,9 @@ pub fn generate(text: Str, o: Opts) -> Result[Str, Str] {
     }
     if g.uses_k8s {
         head = head + "use k8s\n"
+    }
+    if g.uses_kube {
+        head = head + "use kube\n"
     }
     if g.uses_url {
         head = head + "use url\n"
@@ -155,6 +159,7 @@ struct Gen {
     defs: Map[Str, json.Value],
     uses_json: Bool,
     uses_k8s: Bool,
+    uses_kube: Bool,
     uses_http: Bool,
     uses_url: Bool,
     uses_base64: Bool,
@@ -223,6 +228,12 @@ fn crd(mut self: Gen, d: json.Value, want: Option[Str]) -> Result[Str, Str] {
         text = text + "    let ns = self.metadata?.namespace ?? \"default\"\n"
     }
     text = text + "    let name = self.metadata?.name ?? \"\"\n    \"/apis/{api_version}/{ns_part}{plural}/\{name}\"\n}\n"
+    // after the constructor's name is taken: `endpoints` is a plural too
+    let all = self.fn_name(snake(plural))
+    self.uses_json = true
+    self.uses_kube = true
+    text = text + "\n// {if namespaced { "The {kind} objects of a namespace, or of all of them" } else { "The {kind} objects" }}, for the calls of `kube`: `k.read({all}({if namespaced { "\"shop\"" } else { "" }}), \"web\")`.\n"
+    text = text + "pub fn {all}({if namespaced { "namespace: Str = \"\"" } else { "" }}) -> kube.Collection[{name}] \{\n    kube.collection({quote(api_version)}, {quote(kind)}, {quote(plural)}, {namespaced}, {if namespaced { "namespace" } else { "\"\"" }}, |v| json.from_value(v), |x| json.to_value(x))\n}\n"
     self.blocks[slot] = text
     let list = self.type_name(kind + "List")
     let list_fields = [

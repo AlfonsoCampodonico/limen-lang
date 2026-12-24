@@ -5,8 +5,9 @@
 //   reconcile.lmn  one Database, brought in step
 //   server.lmn     the Postgres server
 //   database.lmn   the types of the custom resource, by `limen gen`
+use database
 use http
-use json
+use k8s
 use kube
 use metrics
 use reconcile
@@ -126,43 +127,25 @@ fn parts(o: reconcile.Operator, k: kube.Client, m: Measures) -> List[supervisor.
         Ok(())
     }, 4s)
     let (label, who) = reconcile.label()
-    let watched = [
-        ("databases", reconcile.collection(), |v: json.Value| name_of(v)),
-        ("secrets", "/api/v1/secrets?labelSelector={label}%3D{who}", |v: json.Value| v.get("metadata").flat_map(|x| x.get("labels")).flat_map(|x| x.get("limen.dev/database")).flat_map(|x| x.as_str())),
+    let secrets = k8s.secrets().labelled("{label}={who}")
+    // each has its own copy of the client
+    let watched: List[(Str, fn())] = [
+        ("databases", || {
+            let mut k = k
+            k.send_keys(database.databases(), keys, o.clock, o.rand, o.log)
+        }),
+        ("secrets", || {
+            let mut k = k
+            k.send_keys(secrets, keys, o.clock, o.rand, o.log, owned_by: "Database")
+        }),
     ]
     [worker] + watched.map(|w| supervisor.child("watch {w.0}", supervisor.Always, |stop| {
         // a watch waits for the next change, so it is cancelled
         let _ = group g interleaved until stop.recv() {
-            g.go(|| {
-                let mut mine = k
-                watch(o, mut mine, w.1, w.2, keys)
-            })
+            g.go(w.1)
         }
         Ok(())
     }))
-}
-
-fn name_of(v: json.Value) -> Option[Str] {
-    v.get("metadata").flat_map(|m| m.get("name")).flat_map(|n| n.as_str())
-}
-
-// Send the key of the Database that each change to the collection at `path`
-// is about, for good.
-fn watch(o: reconcile.Operator, mut k: kube.Client, path: Str, about: fn(json.Value) -> Option[Str], keys: Chan[Str]) {
-    let mut c = kube.cursor(path)
-    k.keep_following(mut c, o.clock, o.rand, o.log, |change| {
-        let objects = match change {
-            kube.Listed(items) => items,
-            kube.Added(x) | kube.Modified(x) | kube.Deleted(x) => [x],
-        }
-        for x in objects {
-            let ns = x.get("metadata").flat_map(|m| m.get("namespace")).flat_map(|n| n.as_str())
-            if let (Some(ns), Some(name)) = (ns, about(x)) {
-                keys.send("{ns}/{name}")
-            }
-        }
-        true
-    })
 }
 
 // Logs what went wrong with a part, and not each start and stop.
