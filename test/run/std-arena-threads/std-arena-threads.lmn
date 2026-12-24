@@ -3,11 +3,18 @@
 // arenas must get back to the threads that open them: each of these
 // requests once cost a new one, 4 KB of memory or more.
 use arena
+use metrics
 
-// The pages of memory this program has: Linux only, and 0 elsewhere.
-fn pages(fs: Fs) -> Int {
-    let text = fs.read("self/statm") ?? ""
-    text.split(" ").get(1)?.parse_int() ?? 0
+// The memory this program has, in KB.
+fn memory() -> Int {
+    let reg = metrics.registry()
+    reg.runtime()
+    for line in reg.render().lines() {
+        if line.starts_with("process_resident_memory_bytes ") {
+            return (line.split(" ")[1].parse_float() ?? 0.0).to_int() / 1024
+        }
+    }
+    panic("no memory in the runtime's metrics")
 }
 
 fn echo(c: Conn) {
@@ -54,8 +61,9 @@ fn main(root: Root) {
         }
     }
     run(500)
-    let from = pages(root.fs)
+    // steady is a few MB more, and an arena lost for each request 160 MB
+    let from = memory()
     run(10_000)
-    let more = pages(root.fs) - from
-    root.stdout.print(if more < 2000 { "steady" } else { "grew by {more} pages" })
+    let more = memory() - from
+    root.stdout.print(if from > 0 && more < 40_000 { "steady" } else { "grew by {more} KB from {from}" })
 }

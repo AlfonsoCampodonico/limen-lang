@@ -19,6 +19,9 @@ uses beside it, and want.json, what it must give:
   native_only  true: not run through `limen eval` (too slow interpreted)
   board_stdout  what it prints on a microcontroller (--target qemu-m33), where
           that is not `stdout`: a program with `@os("bare")` parts
+  blocks  true: a case about the memory the runtime keeps to use again, of
+          which it keeps none under a sanitizer. So with --asan it is built
+          without, and `tsan` checks the threads that share that memory
   server  a shell command started in the case directory first and stopped
           after: the first line it prints that ends in a port (`33419`,
           `ACCEPT 127.0.0.1:33419`) gives @PORT@ in args and env
@@ -146,6 +149,7 @@ class Runner:
         if opts.asan:
             self.native_env["CC"] = cc_wrapper(tmp, ["-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"])
         self.tsan_env = dict(self.env, CC=cc_wrapper(tmp, ["-O1", "-g", "-fsanitize=thread"]))
+        self.tsan_blocks_env = dict(self.env, CC=cc_wrapper(tmp, ["-O1", "-g", "-fsanitize=thread", "-DW_POOL_ON=1"]))
         # OpenSSL (3.5 on) looks its algorithms up in a table that is read
         # without a lock (crypto/hashtable): an entry is written, then
         # published with an atomic store. ThreadSanitizer cannot see the
@@ -335,7 +339,7 @@ class Runner:
         if kind == "tsan":
             if not self.opts.tsan:
                 return []
-            r, problem = self.run_native(case, want, self.tsan_env, "tsan", {"TSAN_OPTIONS": self.tsan_options, "LIMEN_THREADS": "8"})
+            r, problem = self.run_native(case, want, self.tsan_blocks_env if want.get("blocks") else self.tsan_env, "tsan", {"TSAN_OPTIONS": self.tsan_options, "LIMEN_THREADS": "8"})
             if problem:
                 return [problem]
             code, out, err = r
@@ -349,7 +353,7 @@ class Runner:
             r, problem = self.run_board(case, want)
             want = dict(want, stdout=want.get("board_stdout", want.get("stdout")))
         else:
-            r, problem = self.run_native(case, want, self.native_env, "bin")
+            r, problem = self.run_native(case, want, self.env if want.get("blocks") else self.native_env, "bin")
         if problem and self.target and ("links foreign libraries" in problem or "cannot download OpenSSL" in problem or "has no C libraries" in problem or "has no SQLite" in problem or "error[E0169]" in problem):
             self.left_out += 1
             return []
@@ -602,7 +606,7 @@ NOT_BOARD += """
     output-order-limit proto-recursive refined-value sort-cancel
     sort-cancel-keeps sort-leads split-long
     std-arena-escapes std-arena-stops std-compress std-compress-level-from
-    std-hash std-otlp std-regex-depth std-supervisor std-trace-otlp
+    std-hash std-http-uploads std-otlp std-regex-depth std-supervisor std-trace-otlp
     tasks-many-ways text-append-many text-find toml-keys-again toml-parse-errors xc-long
     yaml-large yaml-nested-collection-keys yaml-stringify-edge
     yaml-stringify-odd-tags
