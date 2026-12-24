@@ -4048,6 +4048,7 @@ static void w_guard_none(void) {
      the mappings, when it switches away. That is two calls to the kernel
      each time such a task runs. */
 #define W_MADV_GUARD_INSTALL 102
+#define W_MADV_POPULATE_READ 22
 #define W_STACK_SLAB 128
 struct WStackSlab {
   WStackSlab *next, *prev;                   /* the slabs with a free stack */
@@ -4096,11 +4097,14 @@ static WStackSlab *w_stkslab_new(size_t each) {
   return s;
 }
 /* Whether the kernel marks guards, tried on the first. Some emulators take
-   any advice and do nothing, so a call that reads the guard must fail too. */
+   any advice and do nothing, so the kernel must also refuse to fill the
+   guard with pages (MADV_POPULATE_READ: EFAULT). It is not asked with a call
+   that reads a path there: Rosetta, which runs x86-64 containers on Macs,
+   reads the path itself and dies of it. */
 static int w_guard_marked(char *at, size_t guard) {
   int how = __atomic_load_n(&w_guard_mark, __ATOMIC_RELAXED);
   if (how == 0) return 0;
-  if (madvise(at, guard, W_MADV_GUARD_INSTALL) == 0 && (how == 1 || (access(at, F_OK) != 0 && errno == EFAULT))) {
+  if (madvise(at, guard, W_MADV_GUARD_INSTALL) == 0 && (how == 1 || (madvise(at, guard, W_MADV_POPULATE_READ) != 0 && errno == EFAULT))) {
     if (how != 1) __atomic_store_n(&w_guard_mark, 1, __ATOMIC_RELAXED);
     return 1;
   }
