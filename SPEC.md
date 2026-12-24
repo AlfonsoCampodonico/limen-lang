@@ -3450,13 +3450,16 @@ HTTP/1.1, plain or over TLS. The server keeps connections alive between requests
 | `serve_forever(listener, handler) -> IoError` | serve every connection in its own task until the listener is closed (by another task holding it) or fails; returns that error. The tasks are an `interleaved` group (section 10): what a handler prints goes out at once |
 | `route(request, routes) -> Response` | answer with the first `Route` whose pattern matches the method and path, calling its handler; 404 when no path matches, 405 with an `Allow` header when a path matches but no method does (below) |
 | `error_page(status, detail) -> Response`, `accepts_html(request) -> Bool` | an HTML page for an error status in the design of limen-lang.org, light or dark as the visitor's system is, with nothing fetched; `detail` is escaped. `accepts_html` is true when the Accept header names `text/html`. `route`'s 404 and 405 and the server's 500 for a handler that panics are this page when the request accepts HTML, and plain text (`not found`, `method not allowed`, `internal error`) otherwise; those for a request that could not be read (400, 408, 413, 414, 431) are always plain text |
-| `r.query() -> Params`, `r.form() -> Params` | the fields of the address's query string, and of a form sent as the body (`application/x-www-form-urlencoded`; there are none for another Content-Type, such as the `multipart/form-data` of a form with files). They are read as browsers write them: `+` is a space, and a `%` that starts no escape stays as it is, so reading never fails |
+| `r.query() -> Params`, `r.form() -> Params` | the fields of the address's query string, and of a form sent as the body: `application/x-www-form-urlencoded`, or `multipart/form-data`, which has files too (below). There are none for another Content-Type. They are read as browsers write them: `+` is a space, and a `%` that starts no escape stays as it is, so reading never fails |
+| `form.file(name) -> Option[Upload]`, `form.files(name) -> List[Upload]`, `struct Upload { name, content_type, body }` | the first file, or every file, sent in the form's field `name` (below) |
+| `form.problem() -> Option[Str]` | why a `multipart/form-data` body could not be read; the form is then empty |
+| `multipart(fields: List[(Str, Str)], files: List[(Str, Upload)] = []) -> (Str, Str)` | a form with files as a browser sends it: the Content-Type and the body, for `post` or a request in a test |
 | `r.cookie(name) -> Option[Str]` | a cookie the browser sent |
 | `resp.with_cookie(name, value, lasts: Int[ms] = 0ms, path = "/", domain = "", secure = true, http_only = true, same_site = "Lax") -> Response`, `resp.without_cookie(name, path = "/", domain = "", secure = true) -> Response` | the response with a cookie for the browser to keep (until it closes, without `lasts`), or to forget. Unless told otherwise it goes over HTTPS only, page scripts cannot read it, and requests other sites make do not carry it. A value may hold anything: what a cookie cannot is escaped, and `r.cookie` reads it back. A name, path, domain or `same_site` that could not be written panics. `secure: false` is for a program served over plain HTTP |
 | `redirect(to, status = 303) -> Response` | sends the browser to `to`. After a 303 it gets the page whatever the request was, so reloading does not send a form again |
 | `from_other_site(r, trusted: List[Str] = []) -> Bool` | true when a page of another site made the browser send this POST, PUT, PATCH or DELETE (below) |
 | `on(pattern, handler) -> Route`, `type Route = (Str, fn(Request, Params) -> Response)` | a route, its pattern checked now (a malformed one panics) |
-| `struct Params`, `p.get(name) -> Option[Str]`, `p.int(name) -> Option[Int]`, `p.all(name) -> List[Str]` | what a pattern captured, a query's fields or a form's, percent-decoded; `int` is `None` unless the value is a whole number; `all` gives every value of a repeated field |
+| `struct Params`, `p.get(name) -> Option[Str]`, `p.int(name) -> Option[Int]`, `p.all(name) -> List[Str]`, `p.pairs() -> List[(Str, Str)]` | what a pattern captured, a query's fields or a form's, percent-decoded; `int` is `None` unless the value is a whole number; `all` gives every value of a repeated field, and `pairs` every name and value in order |
 | `serve(listener, count, handler) -> Int` | the same for `count` connections; returns how many requests were answered |
 | `serve_conn(conn, handler) -> Int` | answer requests on one connection until the client closes it or asks to (`Connection: close`, or HTTP/1.0 without keep-alive); 400 and close on a malformed request, 500 if the handler panics, headers only for HEAD |
 | `handle(conn, handler) -> Bool` | answer one request, then close |
@@ -3549,6 +3552,23 @@ fn save(r: http.Request) -> http.Response {
     http.redirect("/").with_cookie("theme", theme, lasts: 365d)
 }
 ```
+
+A form that sends files has `enctype="multipart/form-data"`, and `r.form()` reads it as any other form, with its files:
+
+```
+let form = r.form()
+if let Some(why) = form.problem() {
+    return http.text(400, why)
+}
+let Some(photo) = form.file("photo") else { return http.text(400, "choose a photo") }
+fs.write("photos/{id}", photo.body)?
+```
+
+- `body` is what is in the file, any bytes. `name` is the file's name on the sender's machine, without its folders, and `content_type` what the sender says it is (`application/octet-stream` when it says nothing). Neither can be trusted: store a file under a name of your own, and look at its first bytes to know what it holds.
+- A file field left empty sends no file: `file` is `None`. A field that sends a file is not among `get`, `all` and `pairs`.
+- The whole form is in memory, up to the server's `max_body` (8 MiB; a larger one is a 413 before the handler runs). Raise it for larger files: `{ http.server(clock) with max_body: 50MiB }`.
+- `problem` tells a body that was cut short, has no boundary, more than 1000 parts, or more than 16 KiB of headers in one, from a form with nothing in it. Without asking, such a form is empty, so its fields are missing.
+- `multipart` writes a form as `form` reads it. Names may hold anything: `"` and the ends of lines are written `%22`, `%0D` and `%0A`, as browsers do, and read back.
 
 `from_other_site` keeps other sites from acting in a visitor's name (cross-site request forgery), without a hidden token in each form. A browser sends the visitor's cookies along with a form that another site's page posts, and says where the request came from in `Sec-Fetch-Site`; for browsers from before 2023, which do not, `Origin` is compared with `Host`. A request with neither header is not from a browser, or from a very old one, and counts as the site's own. A GET, HEAD or OPTIONS never counts as another site's, so they must change nothing. Another subdomain or port is another site; `trusted` lists the origins (`"https://admin.example.com"`) that are not.
 
