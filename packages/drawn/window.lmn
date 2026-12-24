@@ -1,0 +1,117 @@
+// A stage in a window of its own: the C and Objective-C half in lib/, behind
+// `foreign`. It draws, tells what the user does, and measures text.
+use drawn
+
+foreign "drawn" {
+    fn drawn_open(title: Str, w: Float, h: Float, event: Kept[fn(Int, Float, Float, Float)]) -> Int32
+    fn drawn_scale() -> Float
+    fn drawn_shape(text: Str, len: Int, size: Float, weight: Int, scale: Float, mut out: Bytes, cap: Int, width: Out[Float], up: Out[Float], down: Out[Float]) -> Int
+    fn drawn_present(shapes: Bytes, n: Int, ground: Int, more: Int)
+    fn drawn_snap(shapes: Bytes, n: Int, w: Int, h: Int, scale: Float, ground: Int, mut out: Bytes)
+    fn drawn_gpu_snap(shapes: Bytes, n: Int, w: Int, h: Int, scale: Float, ground: Int, mut out: Bytes) -> Int32
+}
+
+// Text as the platform sets it, for a screen of `scale` pixels a point.
+pub fn letters(f: Foreign, scale: Float) -> drawn.Measure {
+    |s: Str, size: Float, weight: Int| {
+        let cap = s.len() + 8
+        let mut b = bytes_of(0, cap * drawn.glyph_size())
+        let (n0, w0, u0, d0) = drawn_shape(f, s, s.len(), size, weight, scale, mut b, cap)
+        if n0 <= cap {
+            b.truncate(n0 * drawn.glyph_size())
+            return drawn.Line { width: w0, up: u0, down: d0, letters: b }
+        }
+        let mut b = bytes_of(0, n0 * drawn.glyph_size())
+        let (_, width, up, down) = drawn_shape(f, s, s.len(), size, weight, scale, mut b, n0)
+        drawn.Line { width: width, up: up, down: down, letters: b }
+    }
+}
+
+// What a stage's last frame looks like, without a window: a PPM picture. The
+// GPU draws it when `gpu` is true and there is one, else the processor.
+pub fn picture[S, M](f: Foreign, s: drawn.Stage[S, M], width: Int, height: Int, scale: Float, ground: Int, gpu: Bool = false) -> Bytes {
+    let w = (width.to_float() * scale).to_int()
+    let h = (height.to_float() * scale).to_int()
+    let mut px = bytes_of(0, w * h * 4)
+    if !gpu || drawn_gpu_snap(f, s.shapes(), s.shape_count(), w, h, scale, ground, mut px).to_int() != 0 {
+        drawn_snap(f, s.shapes(), s.shape_count(), w, h, scale, ground, mut px)
+    }
+    let mut out = "P6\n{w} {h}\n255\n".to_bytes()
+    let mut rows = bytes_of(0, w * h * 3)
+    for i in 0..<w * h {
+        rows[i * 3] = px[i * 4]
+        rows[i * 3 + 1] = px[i * 4 + 1]
+        rows[i * 3 + 2] = px[i * 4 + 2]
+    }
+    out.push_all(rows)
+    out
+}
+
+// Shows a stage until its window is closed, and gives the state it ended
+// with. `inbox` is for messages from other tasks. Frames are drawn only while
+// there is something new to see.
+pub fn run[S, M](f: Foreign, title: Str, first: S, inbox: Chan[M], view: fn(S) -> drawn.El[M], step: fn(mut S, M), width: Float, height: Float, ground: Int) -> Result[S, Str] {
+    let events: Chan[(Int, Float, Float, Float)] = channel(64)
+    match drawn_open(f, title, width, height, events).to_int() {
+        0 => {},
+        1 => {
+            return Err("drawn: no window here (--grant ui=window, on macOS)")
+        },
+        _ => {
+            return Err("drawn: no GPU")
+        },
+    }
+    let mut s = drawn.stage(first, view, step, letters(f, drawn_scale(f)), width, height)
+    let mut last = 0.0
+    // a tick is on its way: until it is here, changes gather
+    let mut waiting = false
+    show(f, mut s, 0.0, ground)
+    drawn_present(f, bytes([]), -1, 0, 1)
+    waiting = true
+    while true {
+        select {
+            e = events.recv() => match e {
+                Some((what, x, y, z)) => match what {
+                    0 => {
+                        // after a rest, time goes on from here
+                        let dt = if last > 0.0 && x - last < 0.1 { x - last } else { 1.0 / 120.0 }
+                        waiting = false
+                        show(f, mut s, dt, ground)
+                        last = if s.busy() { x } else { 0.0 }
+                    },
+                    1 => s.hear(drawn.Pointer(x, y)),
+                    2 => s.hear(drawn.Down(x, y)),
+                    3 => s.hear(drawn.Up(x, y)),
+                    4 => s.hear(drawn.Wheel(x, y, z)),
+                    5 => s.hear(drawn.Resized(x, y)),
+                    6 => s.hear(drawn.Left),
+                    7 => s.hear(drawn.Next),
+                    8 => s.hear(drawn.Press),
+                    _ => {
+                        return Ok(s.state)
+                    },
+                },
+                None => {
+                    return Ok(s.state)
+                },
+            },
+            m = inbox.recv() => match m {
+                Some(m) => s.tell(m),
+                None => {
+                    return Ok(s.state)
+                },
+            },
+        }
+        if !waiting && s.busy() {
+            waiting = true
+            drawn_present(f, bytes([]), -1, 0, 1)
+        }
+    }
+    Ok(s.state)
+}
+
+fn show[S, M](f: Foreign, mut s: drawn.Stage[S, M], dt: Float, ground: Int) {
+    if s.frame(dt) {
+        drawn_present(f, s.shapes(), s.shape_count(), ground, 0)
+    }
+}

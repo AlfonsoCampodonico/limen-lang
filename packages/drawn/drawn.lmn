@@ -1,0 +1,1669 @@
+// Windows whose every pixel the program draws, on the GPU: its own layout,
+// springs and text, after Rune (https://github.com/anomalyco/rune, MIT; see
+// NOTICE). For an app that wants its own look; the std `ui` module gives the
+// platform's widgets instead. A prototype: macOS only, and it will change.
+//
+//   fn view(on: Bool) -> drawn.El[Msg] {
+//       drawn.col().full().center().gap(16.0).fill(drawn.rgb(0x101114)).kids([
+//           drawn.text(if on { "Lights on" } else { "Lights off" }),
+//           drawn.box().size(38.0, 22.0).radius(11.0).spring(drawn.snappy()).press(Flip).kids([
+//               drawn.box().size(18.0, 18.0).radius(9.0).at(if on { 18.0 } else { 2.0 }, 2.0),
+//           ]),
+//       ])
+//   }
+//
+// The program is a state, a `view` of it and a `step` for each message, as in
+// `ui`. A `Stage` holds what stays from one view to the next: where each
+// element is on its way to, what the pointer is over, how far a list is
+// scrolled. It needs no window: `frame` moves time on and gives the shapes to
+// draw, which is how the tests here run.
+
+fn max(self: Float, o: Float) -> Float {
+    if o > self { o } else { self }
+}
+
+fn min(self: Float, o: Float) -> Float {
+    if o < self { o } else { self }
+}
+
+// ---- colours ----
+
+pub struct Color {
+    // 0xRRGGBBAA
+    bits: UInt32,
+}
+
+pub fn rgb(hex: Int) -> Color {
+    Color { bits: (((hex & 0xffffff) << 8) | 255).to_uint32() }
+}
+
+pub fn clear() -> Color {
+    Color { bits: 0 }
+}
+
+pub fn alpha(self: Color, a: Float) -> Color {
+    Color { bits: (self.bits & 0xffffff00) | (a * 255.0 + 0.5).to_int().max(0).min(255).to_uint32() }
+}
+
+fn none(self: Color) -> Bool {
+    self.bits == 0
+}
+
+fn part(c: Color, shift: Int) -> Float32 {
+    ((c.bits.to_int() >> shift) & 255).to_float32()
+}
+
+// ---- springs ----
+
+// A spring as people tune it: how long it seems to take, in seconds, and how
+// much it bounces, above -1 and below 1. 0 comes to rest without passing its
+// end, more passes it, less is slower to arrive.
+pub struct Spring {
+    seconds: Float,
+    bounce: Float,
+}
+
+pub fn spring(seconds: Float, bounce: Float) -> Spring {
+    assert(seconds > 0.0 && bounce > -1.0 && bounce < 1.0)
+    Spring { seconds: seconds, bounce: bounce }
+}
+
+pub fn smooth() -> Spring {
+    spring(0.5, 0.0)
+}
+
+pub fn snappy() -> Spring {
+    spring(0.5, 0.15)
+}
+
+pub fn bouncy() -> Spring {
+    spring(0.5, 0.3)
+}
+
+// e to the x, for the x of a spring.
+fn exp(x: Float) -> Float {
+    if x < -700.0 {
+        return 0.0
+    }
+    if x > 700.0 {
+        return exp(700.0)
+    }
+    // x is n ln 2 + r, with r small enough for a short series
+    let n = (x / 0.6931471805599453 + (if x < 0.0 { -0.5 } else { 0.5 })).to_int()
+    let r = x - n.to_float() * 0.6931471805599453
+    let mut sum = 1.0
+    let mut i = 14
+    while i > 0 {
+        sum = 1.0 + sum * r / i.to_float()
+        i = i - 1
+    }
+    let mut two = if n < 0 { 0.5 } else { 2.0 }
+    let mut k = n.abs()
+    while k > 0 {
+        if k & 1 == 1 {
+            sum = sum * two
+        }
+        two = two * two
+        k = k >> 1
+    }
+    sum
+}
+
+// The sine and cosine of x radians, for x from 0.
+fn sin_cos(x: Float) -> (Float, Float) {
+    let quarter = 1.5707963267948966
+    let n = (x / quarter + 0.5).to_int()
+    let r = x - n.to_float() * quarter
+    let q = r * r
+    let s = r * (1.0 - q / 6.0 * (1.0 - q / 20.0 * (1.0 - q / 42.0 * (1.0 - q / 72.0 * (1.0 - q / 110.0 * (1.0 - q / 156.0))))))
+    let c = 1.0 - q / 2.0 * (1.0 - q / 12.0 * (1.0 - q / 30.0 * (1.0 - q / 56.0 * (1.0 - q / 90.0 * (1.0 - q / 132.0)))))
+    match n & 3 {
+        0 => (s, c),
+        1 => (c, -s),
+        2 => (-s, -c),
+        _ => (-c, s),
+    }
+}
+
+// What is left after `t` seconds. A spring is linear in where it starts, so
+// four numbers do for everything that moves on it: the distance left is
+// `far * a + speed * b`, and its speed `far * c + speed * d`.
+pub struct Moved {
+    pub a: Float,
+    pub b: Float,
+    pub c: Float,
+    pub d: Float,
+}
+
+pub fn after(self: Spring, t: Float) -> Moved {
+    let w = 6.283185307179586 / self.seconds
+    let z = if self.bounce >= 0.0 { 1.0 - self.bounce } else { 1.0 / (1.0 + self.bounce) }
+    if z == 1.0 {
+        let e = exp(-w * t)
+        return Moved { a: e * (1.0 + w * t), b: e * t, c: -w * w * t * e, d: e * (1.0 - w * t) }
+    }
+    let s = z * w
+    if z < 1.0 {
+        let wd = w * (1.0 - z * z).sqrt()
+        let (sin, cos) = sin_cos(wd * t)
+        let (e, q) = (exp(-s * t), sin / wd)
+        return Moved { a: e * (cos + s * q), b: e * q, c: -e * w * w * q, d: e * (cos - s * q) }
+    }
+    let r = w * (z * z - 1.0).sqrt()
+    let (p, m) = (exp((r - s) * t), exp((-r - s) * t))
+    let (cosh, q) = ((p + m) / 2.0, (p - m) / (2.0 * r))
+    Moved { a: cosh + s * q, b: q, c: -w * w * q, d: cosh - s * q }
+}
+
+// ---- elements ----
+
+// How an element looks and how it is laid out. A size is points, or one of
+// the two below.
+struct Look {
+    // children go down, not across
+    down: Bool,
+    wide: Float32,
+    tall: Float32,
+    grow: Float32,
+    // what may be made smaller where there is no room
+    shrink: Bool,
+    left: Float32,
+    top: Float32,
+    right: Float32,
+    bottom: Float32,
+    gap: Float32,
+    // along the children's way: 0 start, 1 middle, 2 end, 3 apart
+    justify: UInt8,
+    // across it: 0 start, 1 middle, 2 end, 3 stretched
+    align: UInt8,
+    // out of its parent's row or column, at (x, y) in it
+    loose: Bool,
+    x: Float32,
+    y: Float32,
+    fill: Color,
+    over: Color,
+    border: Color,
+    edge: Float32,
+    radius: Float32,
+    shadow: Float32,
+    opacity: Float32,
+    spring: Spring,
+    moves: Bool,
+    scrolls: Bool,
+}
+
+// as wide or tall as what it holds
+fn hug() -> Float32 {
+    -1.0
+}
+
+// as wide or tall as its parent has room for
+fn whole() -> Float32 {
+    -2.0
+}
+
+struct Words {
+    text: Str,
+    size: Float32,
+    weight: Int16,
+    // 0 one line, 1 lines as wide as there is room, 2 one line cut with "…"
+    fit: UInt8,
+    ink: Color,
+}
+
+// What a window shows: a box, a row or a column of others, or a text. `M` is
+// the program's message type.
+pub struct El[M] {
+    key: Str,
+    look: Look,
+    words: Option[Words],
+    press: Option[M],
+    kids: List[El[M]],
+}
+
+fn plain(down: Bool) -> Look {
+    Look {
+        down: down,
+        wide: hug(),
+        tall: hug(),
+        grow: 0.0,
+        shrink: false,
+        left: 0.0,
+        top: 0.0,
+        right: 0.0,
+        bottom: 0.0,
+        gap: 0.0,
+        justify: 0,
+        align: 3,
+        loose: false,
+        x: 0.0,
+        y: 0.0,
+        fill: clear(),
+        over: clear(),
+        border: clear(),
+        edge: 0.0,
+        radius: 0.0,
+        shadow: 0.0,
+        opacity: 1.0,
+        spring: Spring { seconds: 0.5, bounce: 0.0 },
+        moves: false,
+        scrolls: false,
+    }
+}
+
+// Its children side by side.
+pub fn row[M]() -> El[M] {
+    El { key: "", look: plain(false), words: None, press: None, kids: [] }
+}
+
+// Its children one above the other.
+pub fn col[M]() -> El[M] {
+    El { key: "", look: plain(true), words: None, press: None, kids: [] }
+}
+
+pub fn box[M]() -> El[M] {
+    row()
+}
+
+pub fn text[M](s: Str) -> El[M] {
+    let words = Words { text: s, size: 13.0, weight: 400, ink: rgb(0xffffff), fit: 0 }
+    El { key: "", look: plain(false), words: Some(words), press: None, kids: [] }
+}
+
+// Names it among its parent's children, so that it is the same one after they
+// change places.
+pub fn key[M](self: El[M], k: Str) -> El[M] {
+    { self with key: k }
+}
+
+pub fn kids[M](self: El[M], kids: List[El[M]]) -> El[M] {
+    { self with kids: kids }
+}
+
+// The message a click on it sends.
+pub fn press[M](self: El[M], m: M) -> El[M] {
+    { self with press: Some(m) }
+}
+
+pub fn width[M](self: El[M], w: Float) -> El[M] {
+    { self with look: { self.look with wide: w.to_float32() } }
+}
+
+pub fn height[M](self: El[M], h: Float) -> El[M] {
+    { self with look: { self.look with tall: h.to_float32() } }
+}
+
+pub fn size[M](self: El[M], w: Float, h: Float) -> El[M] {
+    { self with look: { self.look with wide: w.to_float32(), tall: h.to_float32() } }
+}
+
+pub fn wide[M](self: El[M]) -> El[M] {
+    { self with look: { self.look with wide: whole(), shrink: true } }
+}
+
+pub fn full[M](self: El[M]) -> El[M] {
+    { self with look: { self.look with wide: whole(), tall: whole(), shrink: true } }
+}
+
+// Takes this share of the room its row or column has left.
+pub fn grow[M](self: El[M], share: Float) -> El[M] {
+    { self with look: { self.look with grow: share.to_float32(), shrink: true } }
+}
+
+pub fn pad[M](self: El[M], p: Float) -> El[M] {
+    { self with look: { self.look with left: p.to_float32(), top: p.to_float32(), right: p.to_float32(), bottom: p.to_float32() } }
+}
+
+pub fn pads[M](self: El[M], across: Float, down: Float) -> El[M] {
+    { self with look: { self.look with left: across.to_float32(), right: across.to_float32(), top: down.to_float32(), bottom: down.to_float32() } }
+}
+
+pub fn gap[M](self: El[M], g: Float) -> El[M] {
+    { self with look: { self.look with gap: g.to_float32() } }
+}
+
+// Its children in its middle, both ways.
+pub fn center[M](self: El[M]) -> El[M] {
+    { self with look: { self.look with justify: 1, align: 1 } }
+}
+
+// Its children in the middle across their way.
+pub fn middle[M](self: El[M]) -> El[M] {
+    { self with look: { self.look with align: 1 } }
+}
+
+// The room left goes between its children.
+pub fn apart[M](self: El[M]) -> El[M] {
+    { self with look: { self.look with justify: 3 } }
+}
+
+// Out of its parent's row or column, at this place in it.
+pub fn at[M](self: El[M], x: Float, y: Float) -> El[M] {
+    { self with look: { self.look with loose: true, x: x.to_float32(), y: y.to_float32() } }
+}
+
+pub fn fill[M](self: El[M], c: Color) -> El[M] {
+    { self with look: { self.look with fill: c } }
+}
+
+// Its fill while the pointer is over it.
+pub fn hover[M](self: El[M], c: Color) -> El[M] {
+    { self with look: { self.look with over: c } }
+}
+
+pub fn border[M](self: El[M], w: Float, c: Color) -> El[M] {
+    { self with look: { self.look with edge: w.to_float32(), border: c } }
+}
+
+pub fn radius[M](self: El[M], r: Float) -> El[M] {
+    { self with look: { self.look with radius: r.to_float32() } }
+}
+
+pub fn shadow[M](self: El[M], blur: Float) -> El[M] {
+    { self with look: { self.look with shadow: blur.to_float32() } }
+}
+
+pub fn opacity[M](self: El[M], o: Float) -> El[M] {
+    { self with look: { self.look with opacity: o.to_float32() } }
+}
+
+// Whatever changes in its place, size and colours goes there on this spring.
+pub fn spring_on[M](self: El[M], s: Spring) -> El[M] {
+    { self with look: { self.look with spring: s, moves: true } }
+}
+
+// Shows as much of its children as fits, and scrolls the rest.
+pub fn scroll[M](self: El[M]) -> El[M] {
+    { self with look: { self.look with scrolls: true, shrink: true } }
+}
+
+fn said[M](self: El[M], f: fn(Words) -> Words) -> El[M] {
+    { self with words: self.words.map(f) }
+}
+
+// A text's size in points, and its weight: 400 is regular, 700 bold.
+pub fn font[M](self: El[M], size: Float, weight: Int) -> El[M] {
+    self.said(|w| { w with size: size.to_float32(), weight: weight.to_int16() })
+}
+
+pub fn ink[M](self: El[M], c: Color) -> El[M] {
+    self.said(|w| { w with ink: c })
+}
+
+// A text in as many lines as it needs.
+pub fn wrap[M](self: El[M]) -> El[M] {
+    let e = self.said(|w| { w with fit: 1 })
+    { e with look: { e.look with shrink: true } }
+}
+
+// A text cut short, with "…", where there is no room.
+pub fn cut[M](self: El[M]) -> El[M] {
+    let e = self.said(|w| { w with fit: 2 })
+    { e with look: { e.look with shrink: true } }
+}
+
+// ---- text ----
+
+// A line of text, measured: how wide it is, how far it goes above and below
+// its baseline, and its letters, `glyph_size` bytes each:
+//
+//   0  Float32  where the pen is, in points from the line's start
+//   4  UInt32   the byte of the text it is for
+//   8  4 Float32  its picture's left (from the pen), top (from the baseline, down), width and height, in points
+//   24 2 UInt32 its corners in the sheet of letters, 16 bits each way
+pub struct Line {
+    pub width: Float,
+    pub up: Float,
+    pub down: Float,
+    pub letters: Bytes,
+}
+
+pub fn glyph_size() -> Int {
+    32
+}
+
+// How a program measures text: the window's, or a made up one in a test.
+// A text, its size and its weight.
+pub type Measure = fn(Str, Float, Int) -> Line
+
+// Letters all half as wide as the size, which look like nothing.
+pub fn blocks() -> Measure {
+    |s: Str, size: Float, weight: Int| {
+        let n = s.len()
+        let mut b = bytes_of(0, n * glyph_size())
+        for i in 0..<n {
+            let at = i * glyph_size()
+            let to: Array[Float32, 4] = [0.0, (-size * 0.7).to_float32(), (size * 0.5).to_float32(), (size * 0.7).to_float32()]
+            let start: Array[Float32, 2] = [(i.to_float() * size * 0.5).to_float32(), 0.0]
+            b.put_simd(at, simd(start))
+            b.put_u32_le(at + 4, i.to_uint32())
+            b.put_simd(at + 8, simd(to))
+        }
+        Line { width: n.to_float() * size * 0.5, up: size, down: size * 0.25, letters: b }
+    }
+}
+
+struct Shaped {
+    text: Str,
+    size: Float32,
+    weight: Int16,
+    line: Line,
+    // the width it was last broken for, and what came of it: the first letter
+    // of each line, the one after its last, and where the pen is at its first
+    broken: Float,
+    rows: List[(Int, Int, Float)],
+}
+
+fn pen(b: Bytes, i: Int) -> Float {
+    let v: Simd[Float32, 2] = simd(b, i * glyph_size())
+    v[0].to_float()
+}
+
+// The lines `s` makes in `room`: as many words in each as fit.
+fn broken(s: Shaped, room: Float) -> List[(Int, Int, Float)] {
+    let b = s.line.letters
+    let n = b.len() / glyph_size()
+    if s.line.width <= room || n == 0 {
+        return [(0, n, 0.0)]
+    }
+    let mut rows: List[(Int, Int, Float)] = []
+    // the line's first letter, and the first one after the last space
+    let mut first = 0
+    let mut from = 0.0
+    let mut word = 0
+    let mut i = 0
+    while i < n {
+        let end = if i + 1 < n { pen(b, i + 1) } else { s.line.width }
+        let space = s.text.to_bytes().get(b.u32_le(i * glyph_size() + 4).to_int()) == Some(32)
+        if space {
+            word = i + 1
+        } else if end - from > room && i > first {
+            // the word goes on the next line, or is cut when it fills this one
+            let next = if word > first { word } else { i }
+            rows.push((first, next, from))
+            first = next
+            word = next
+            from = pen(b, next)
+            i = i.max(next)
+        }
+        i = i + 1
+    }
+    rows.push((first, n, from))
+    rows
+}
+
+// ---- the tree, flat ----
+
+// The elements of one view in the order they are drawn, each before its
+// children: the children of `i` are `i + 1`, the one at that one's `end`, and
+// so on up to `i`'s own `end`.
+struct Tree[M] {
+    look: List[Look],
+    key: List[Str],
+    press: List[Option[M]],
+    words: List[Option[Words]],
+    parent: List[Int],
+    end: List[Int],
+    // which of the stage's shaped texts, or -1
+    shape: List[Int],
+    // where it is in its parent, and how large
+    x: List[Float],
+    y: List[Float],
+    w: List[Float],
+    h: List[Float],
+    // for the layout: what children come to, along their way and across it
+    along: List[Float],
+    across: List[Float],
+}
+
+fn empty[M]() -> Tree[M] {
+    Tree { look: [], key: [], press: [], words: [], parent: [], end: [], shape: [], x: [], y: [], w: [], h: [], along: [], across: [] }
+}
+
+// Emptied, with its room kept for the next view.
+fn cleared[M](mut t: Tree[M]) {
+    t.look.truncate(0)
+    t.key.truncate(0)
+    t.press.truncate(0)
+    t.words.truncate(0)
+    t.parent.truncate(0)
+    t.end.truncate(0)
+}
+
+fn flatten[M](mut t: Tree[M], e: El[M], parent: Int) {
+    let i = t.look.len()
+    t.look.push(e.look)
+    t.key.push(e.key)
+    t.press.push(e.press)
+    t.words.push(e.words)
+    t.parent.push(parent)
+    t.end.push(0)
+    for k in e.kids {
+        flatten(mut t, k, i)
+    }
+    t.end[i] = t.look.len()
+}
+
+// `n` zeros, in the room the list has.
+fn zeroed(mut xs: List[Float], n: Int) {
+    xs.truncate(0)
+    for _ in 0..<n {
+        xs.push(0.0)
+    }
+}
+
+fn refill(mut xs: List[Int], n: Int, x: Int) {
+    xs.truncate(0)
+    for _ in 0..<n {
+        xs.push(x)
+    }
+}
+
+fn filled(n: Int, x: Int) -> List[Int] {
+    let mut xs: List[Int] = []
+    for _ in 0..<n {
+        xs.push(x)
+    }
+    xs
+}
+
+// Room for one child along its parent's way, once the others have theirs.
+fn share(want: Float, l: Look, left: Float, grows: Float, shrinks: Float) -> Float {
+    if left > 0.0 && l.grow.to_float() > 0.0 {
+        want + left * l.grow.to_float() / grows
+    } else if left < 0.0 && l.shrink && shrinks > 0.0 {
+        (want + left * want / shrinks).max(0.0)
+    } else {
+        want
+    }
+}
+
+// Four walks over the list, whatever is in it: the widths things want, from
+// the inside out; the widths they get, from the outside in; then the same
+// for heights, which depend on widths where texts have lines.
+fn lay_out[M](mut t: Tree[M], mut shapes: List[Shaped], w: Float, h: Float) {
+    let n = t.look.len()
+    zeroed(mut t.along, n)
+    zeroed(mut t.across, n)
+    zeroed(mut t.w, n)
+    zeroed(mut t.h, n)
+    zeroed(mut t.x, n)
+    zeroed(mut t.y, n)
+    let mut i = n - 1
+    while i >= 0 {
+        let l = t.look[i]
+        let mut want = l.wide.to_float()
+        if want < 0.0 {
+            let shape = t.shape[i]
+            let inner = if shape >= 0 { shapes[shape].line.width } else if l.down { t.across[i] } else { (t.along[i] - l.gap.to_float()).max(0.0) }
+            want = inner + l.left.to_float() + l.right.to_float()
+        }
+        t.w[i] = want
+        let p = t.parent[i]
+        if p >= 0 && !l.loose {
+            if t.look[p].down {
+                t.across[p] = t.across[p].max(want)
+            } else {
+                t.along[p] = t.along[p] + want + t.look[p].gap.to_float()
+            }
+        }
+        i = i - 1
+    }
+    t.w[0] = w
+    for i in 0..<n {
+        let l = t.look[i]
+        let inner = (t.w[i] - l.left.to_float() - l.right.to_float()).max(0.0)
+        let (first, end) = (i + 1, t.end[i])
+        if first == end {
+            continue
+        }
+        if l.down {
+            let mut c = first
+            while c < end {
+                let k = t.look[c]
+                if k.wide == whole() || (k.wide.to_float() < 0.0 && !k.loose && l.align == 3) {
+                    t.w[c] = inner
+                } else if k.wide.to_float() < 0.0 && !k.loose {
+                    t.w[c] = t.w[c].min(inner)
+                }
+                c = t.end[c]
+            }
+        } else {
+            let mut left = inner + l.gap.to_float()
+            let mut grows = 0.0
+            let mut shrinks = 0.0
+            let mut c = first
+            while c < end {
+                let k = t.look[c]
+                if k.wide == whole() {
+                    t.w[c] = inner
+                } else if k.wide < 0.0 && k.grow > 0.0 && !k.loose {
+                    // its share is of all the room, whatever is in it
+                    t.w[c] = 0.0
+                }
+                if !k.loose {
+                    left = left - t.w[c] - l.gap.to_float()
+                    grows = grows + k.grow.to_float()
+                    if k.shrink {
+                        shrinks = shrinks + t.w[c]
+                    }
+                }
+                c = t.end[c]
+            }
+            if (left > 0.0 && grows > 0.0) || (left < 0.0 && shrinks > 0.0) {
+                c = first
+                while c < end {
+                    let k = t.look[c]
+                    if !k.loose {
+                        t.w[c] = share(t.w[c], k, left, grows, shrinks)
+                    }
+                    c = t.end[c]
+                }
+            }
+        }
+    }
+    zeroed(mut t.along, n)
+    zeroed(mut t.across, n)
+    i = n - 1
+    while i >= 0 {
+        let l = t.look[i]
+        let mut want = l.tall.to_float()
+        if want < 0.0 {
+            let shape = t.shape[i]
+            let mut inner = if l.down { (t.along[i] - l.gap.to_float()).max(0.0) } else { t.across[i] }
+            if shape >= 0 {
+                let line = shapes[shape].line.up + shapes[shape].line.down
+                let mut rows = 1
+                if (t.words[i].map(|w| w.fit) ?? 0) == 1 {
+                    let room = t.w[i] - l.left.to_float() - l.right.to_float() + 0.01
+                    if shapes[shape].broken != room {
+                        shapes[shape].rows = broken(shapes[shape], room)
+                        shapes[shape].broken = room
+                    }
+                    rows = shapes[shape].rows.len()
+                }
+                inner = line * rows.to_float()
+            }
+            want = inner + l.top.to_float() + l.bottom.to_float()
+        }
+        t.h[i] = want
+        let p = t.parent[i]
+        if p >= 0 && !l.loose {
+            if t.look[p].down {
+                t.along[p] = t.along[p] + want + t.look[p].gap.to_float()
+            } else {
+                t.across[p] = t.across[p].max(want)
+            }
+        }
+        i = i - 1
+    }
+    t.h[0] = h
+    for i in 0..<n {
+        let l = t.look[i]
+        let (first, end) = (i + 1, t.end[i])
+        if first == end {
+            continue
+        }
+        let (iw, ih) = ((t.w[i] - l.left.to_float() - l.right.to_float()).max(0.0), (t.h[i] - l.top.to_float() - l.bottom.to_float()).max(0.0))
+        // heights
+        let mut left = (if l.down { ih } else { iw }) + l.gap.to_float()
+        let mut grows = 0.0
+        let mut shrinks = 0.0
+        let mut count = 0
+        let mut c = first
+        while c < end {
+            let k = t.look[c]
+            if k.tall == whole() || (!l.down && k.tall.to_float() < 0.0 && !k.loose && l.align == 3) {
+                t.h[c] = ih
+            } else if l.down && !l.scrolls && k.tall < 0.0 && k.grow > 0.0 && !k.loose {
+                t.h[c] = 0.0
+            }
+            if !k.loose {
+                left = left - (if l.down { t.h[c] } else { t.w[c] }) - l.gap.to_float()
+                grows = grows + k.grow.to_float()
+                count = count + 1
+                if k.shrink {
+                    shrinks = shrinks + t.h[c]
+                }
+            }
+            c = t.end[c]
+        }
+        if l.down && !l.scrolls && ((left > 0.0 && grows > 0.0) || (left < 0.0 && shrinks > 0.0)) {
+            c = first
+            while c < end {
+                let k = t.look[c]
+                if !k.loose {
+                    t.h[c] = share(t.h[c], k, left, grows, shrinks)
+                }
+                c = t.end[c]
+            }
+            left = 0.0
+        }
+        if left.abs() < 0.001 || (l.scrolls && left < 0.0) {
+            left = 0.0
+        }
+        // places
+        let mut at = (if l.down { l.top.to_float() } else { l.left.to_float() }) + (match l.justify {
+            1 => left / 2.0,
+            2 => left,
+            _ => 0.0,
+        })
+        let between = l.gap.to_float() + (if l.justify == 3 && count > 1 { (left / (count - 1).to_float()).max(0.0) } else { 0.0 })
+        c = first
+        while c < end {
+            let k = t.look[c]
+            if k.loose {
+                t.x[c] = k.x.to_float()
+                t.y[c] = k.y.to_float()
+            } else {
+                let spare = if l.down { iw - t.w[c] } else { ih - t.h[c] }
+                let off = match l.align {
+                    1 => spare / 2.0,
+                    2 => spare,
+                    _ => 0.0,
+                }
+                if l.down {
+                    t.x[c] = l.left.to_float() + off
+                    t.y[c] = at
+                    at = at + t.h[c] + between
+                } else {
+                    t.x[c] = at
+                    t.y[c] = l.top.to_float() + off
+                    at = at + t.w[c] + between
+                }
+            }
+            c = t.end[c]
+        }
+    }
+}
+
+// ---- the stage ----
+
+// Everything of an element that a spring moves, in one vector: its place and
+// size, its fill and its border's colour, how solid it is (0 to 255), and
+// its radius, border's width and shadow.
+type Pose = Simd[Float32, 16]
+
+fn pose[M](t: Tree[M], i: Int, over: Bool) -> Pose {
+    let l = t.look[i]
+    let f = if over && !l.over.none() { l.over } else { l.fill }
+    let a: Array[Float32, 16] = [
+        t.x[i].to_float32(),
+        t.y[i].to_float32(),
+        t.w[i].to_float32(),
+        t.h[i].to_float32(),
+        part(f, 24),
+        part(f, 16),
+        part(f, 8),
+        part(f, 0),
+        part(l.border, 24),
+        part(l.border, 16),
+        part(l.border, 8),
+        part(l.border, 0),
+        l.opacity * 255.0,
+        l.radius,
+        l.edge,
+        l.shadow,
+    ]
+    simd(a)
+}
+
+// An element on its way: where to, how far that was at `since` and how fast.
+struct Track {
+    node: Int,
+    to: Pose,
+    far: Pose,
+    speed: Pose,
+    since: Float,
+    spring: Spring,
+}
+
+fn far_at(k: Track, now: Float) -> (Pose, Pose) {
+    let m = k.spring.after(now - k.since)
+    let far = k.far * splat(m.a.to_float32()) + k.speed * splat(m.b.to_float32())
+    let speed = k.far * splat(m.c.to_float32()) + k.speed * splat(m.d.to_float32())
+    (far, speed)
+}
+
+// What is on screen and can be clicked or scrolled, from the back to the front.
+struct Spot {
+    node: Int,
+    x0: Float,
+    y0: Float,
+    x1: Float,
+    y1: Float,
+}
+
+fn holds(s: Spot, x: Float, y: Float) -> Bool {
+    x >= s.x0 && x < s.x1 && y >= s.y0 && y < s.y1
+}
+
+// What a window hears. Places are in points from its top left corner.
+pub enum Input {
+    Pointer(Float, Float),
+    Down(Float, Float),
+    Up(Float, Float),
+    // the wheel or the trackpad: how much further down to look
+    Wheel(Float, Float, Float),
+    Resized(Float, Float),
+    // the pointer left the window
+    Left,
+    // Tab, and Space or Enter
+    Next,
+    Press,
+}
+
+pub struct Stage[S, M] {
+    pub state: S,
+    view: fn(S) -> El[M],
+    step: fn(mut S, M),
+    measure: Measure,
+    width: Float,
+    height: Float,
+    now: Float,
+    // the view has to run again
+    stale: Bool,
+    // something else than time has changed what is drawn
+    dirty: Bool,
+    tree: Tree[M],
+    shapes: List[Shaped],
+    tracks: List[Track],
+    // each element's track, or -1
+    moving: List[Int],
+    // how far each element is scrolled
+    scrolled: List[Float],
+    spots: List[Spot],
+    // the view before this one, for its room
+    last: Tree[M],
+    last_moving: List[Int],
+    last_scrolled: List[Float],
+    over: Int,
+    held: Int,
+    focus: Int,
+    // the shapes to draw, `shape_size` bytes each, and how many there are
+    out: Bytes,
+    count: Int,
+}
+
+pub fn stage[S, M](first: S, view: fn(S) -> El[M], step: fn(mut S, M), measure: Measure, width: Float, height: Float) -> Stage[S, M] {
+    Stage {
+        state: first,
+        view: view,
+        step: step,
+        measure: measure,
+        width: width,
+        height: height,
+        now: 0.0,
+        stale: true,
+        dirty: true,
+        tree: empty(),
+        shapes: [],
+        tracks: [],
+        moving: [],
+        scrolled: [],
+        spots: [],
+        last: empty(),
+        last_moving: [],
+        last_scrolled: [],
+        over: -1,
+        held: -1,
+        focus: -1,
+        out: bytes_of(0, 256 * shape_size()),
+        count: 0,
+    }
+}
+
+// The view has to run again, for a state changed from outside.
+pub fn changed[S, M](mut self: Stage[S, M]) {
+    self.stale = true
+}
+
+// Moves time on by `dt` seconds. True when there is something new to draw.
+pub fn frame[S, M](mut self: Stage[S, M], dt: Float) -> Bool {
+    self.now = self.now + dt
+    if !self.stale && !self.dirty && self.tracks.is_empty() {
+        return false
+    }
+    if self.stale {
+        self.stale = false
+        self.commit()
+    }
+    self.settle()
+    self.dirty = false
+    self.paint()
+    true
+}
+
+// True while something moves by itself, so that another frame is due.
+pub fn busy[S, M](self: Stage[S, M]) -> Bool {
+    self.stale || self.dirty || !self.tracks.is_empty()
+}
+
+// The shapes the last frame drew.
+pub fn shapes[S, M](self: Stage[S, M]) -> Bytes {
+    self.out.slice(0, self.count * shape_size())
+}
+
+pub fn shape_count[S, M](self: Stage[S, M]) -> Int {
+    self.count
+}
+
+// Runs the view, lays it out, and sets off whatever is now meant to be
+// elsewhere, from where it is at this moment.
+fn commit[S, M](mut self: Stage[S, M]) {
+    let view = self.view
+    let mut t = self.last
+    self.last = empty()
+    cleared(mut t)
+    flatten(mut t, view(self.state), -1)
+    let n = t.look.len()
+    let was = matched(self.tree, t)
+    self.shape_all(mut t, was)
+    lay_out(mut t, mut self.shapes, self.width, self.height)
+    let mut tracks: List[Track] = []
+    let mut moving = self.last_moving
+    self.last_moving = []
+    refill(mut moving, n, -1)
+    let mut scrolled = self.last_scrolled
+    self.last_scrolled = []
+    zeroed(mut scrolled, n)
+    let mut over = -1
+    let mut held = -1
+    let mut focus = -1
+    for i in 0..<n {
+        let o = was[i]
+        if o < 0 {
+            continue
+        }
+        if o == self.over { over = i }
+        if o == self.held { held = i }
+        if o == self.focus { focus = i }
+        let l = t.look[i]
+        if l.scrolls {
+            scrolled[i] = self.scrolled[o].min(depth(t, i)).max(0.0)
+        }
+        if l.moves {
+            match retrack(self.tree, self.tracks, self.moving[o], o, o == self.over, pose(t, i, o == self.over), l.spring, self.now, i) {
+                Some(k) => {
+                    moving[i] = tracks.len()
+                    tracks.push(k)
+                },
+                None => {},
+            }
+        }
+    }
+    self.last = self.tree
+    self.last_moving = self.moving
+    self.last_scrolled = self.scrolled
+    self.tree = t
+    self.tracks = tracks
+    self.moving = moving
+    self.scrolled = scrolled
+    self.over = over
+    self.held = held
+    self.focus = focus
+}
+
+// How much of a scrolling element is out of sight.
+fn depth[M](t: Tree[M], i: Int) -> Float {
+    let mut end = 0.0
+    let mut c = i + 1
+    while c < t.end[i] {
+        end = end.max(t.y[c] + t.h[c])
+        c = t.end[c]
+    }
+    (end + t.look[i].bottom.to_float() - t.h[i]).max(0.0)
+}
+
+// The track that takes an element from where it is now to `to`, if it is not
+// there. It keeps its speed.
+fn retrack[M](t: Tree[M], tracks: List[Track], track: Int, o: Int, over: Bool, to: Pose, s: Spring, now: Float, i: Int) -> Option[Track] {
+    if track >= 0 {
+        let k = tracks[track]
+        if k.to.eq(to).all() {
+            return Some({ k with node: i })
+        }
+        let (far, speed) = far_at(k, now)
+        return Some(Track { node: i, to: to, far: k.to + far - to, speed: speed, since: now, spring: s })
+    }
+    let from = pose(t, o, over)
+    if from.eq(to).all() {
+        return None
+    }
+    Some(Track { node: i, to: to, far: from - to, speed: splat(0.0), since: now, spring: s })
+}
+
+// For each element of `t`, which one of `old` it is, or -1: under the same
+// parent, the one with its key, or the one in its place when it has none.
+fn matched[M](old: Tree[M], t: Tree[M]) -> List[Int] {
+    let n = t.look.len()
+    let mut was = filled(n, -1)
+    if old.look.is_empty() {
+        return was
+    }
+    was[0] = 0
+    for i in 0..<n {
+        let o = was[i]
+        if o < 0 {
+            continue
+        }
+        let (end, oend) = (t.end[i], old.end[o])
+        let mut c = i + 1
+        let mut d = o + 1
+        while c < end && d < oend && t.key[c] == old.key[d] {
+            was[c] = d
+            c = t.end[c]
+            d = old.end[d]
+        }
+        if c < end && d < oend {
+            // from here on they differ: by name, and in turn those without one
+            let mut names: Map[Str, Int] = map()
+            let mut rest: List[Int] = []
+            while d < oend {
+                if old.key[d] == "" { rest.push(d) } else { names[old.key[d]] = d }
+                d = old.end[d]
+            }
+            let mut next = 0
+            while c < end {
+                if t.key[c] == "" {
+                    was[c] = rest.get(next) ?? -1
+                    next = next + 1
+                } else {
+                    was[c] = names.get(t.key[c]) ?? -1
+                }
+                c = t.end[c]
+            }
+        }
+    }
+    was
+}
+
+// Gives each text its measured line: the one it had, if it says the same.
+fn shape_all[S, M](mut self: Stage[S, M], mut t: Tree[M], was: List[Int]) {
+    let n = t.look.len()
+    refill(mut t.shape, n, -1)
+    let mut known: Map[(Str, Int, Int), Int] = map()
+    let mut listed = false
+    let mut live = 0
+    for i in 0..<n {
+        match t.words[i] {
+            Some(w) => {
+                live = live + 1
+                let o = was[i]
+                if o >= 0 && self.tree.shape[o] >= 0 {
+                    let s = self.tree.shape[o]
+                    if self.shapes[s].size == w.size && self.shapes[s].weight == w.weight && self.shapes[s].text == w.text {
+                        t.shape[i] = s
+                        continue
+                    }
+                }
+                if !listed {
+                    listed = true
+                    for (s, at) in self.shapes.with_index() {
+                        known[(at.text, (at.size * 64.0).to_int(), at.weight.to_int())] = s
+                    }
+                }
+                let name = (w.text, (w.size * 64.0).to_int(), w.weight.to_int())
+                t.shape[i] = match known.get(name) {
+                    Some(s) => s,
+                    None => {
+                        let measure = self.measure
+                        self.shapes.push(Shaped { text: w.text, size: w.size, weight: w.weight, line: measure(w.text, w.size.to_float(), w.weight.to_int()), broken: -1.0, rows: [] })
+                        known[name] = self.shapes.len() - 1
+                        self.shapes.len() - 1
+                    },
+                }
+            },
+            None => {},
+        }
+    }
+    if self.shapes.len() > 2 * live + 1000 {
+        // most are of texts that are gone
+        let mut kept: List[Shaped] = []
+        let mut to = filled(self.shapes.len(), -1)
+        for i in 0..<n {
+            let s = t.shape[i]
+            if s >= 0 {
+                if to[s] < 0 {
+                    to[s] = kept.len()
+                    kept.push(self.shapes[s])
+                }
+                t.shape[i] = to[s]
+            }
+        }
+        self.shapes = kept
+        // the old tree's numbers are of the old list, and it is about to go
+        self.tree.shape = filled(self.tree.shape.len(), -1)
+    }
+}
+
+// How far from its end a thing may be and count as there, as Rune has it: a
+// 128th of a pixel on a screen of two pixels a point, and a quarter of a step
+// of a colour.
+fn there() -> Pose {
+    let p: Float32 = 0.00390625
+    let c: Float32 = 0.25
+    let a: Array[Float32, 16] = [p, p, p, p, c, c, c, c, c, c, c, c, c, p, p, p]
+    simd(a)
+}
+
+// Lets go of what has arrived, and is too slow to go on.
+fn settle[S, M](mut self: Stage[S, M]) {
+    let near = there() * there()
+    let slow = near * splat(100.0)
+    let mut i = 0
+    while i < self.tracks.len() {
+        let (far, speed) = far_at(self.tracks[i], self.now)
+        if (far * far).lt(near).all() && (speed * speed).lt(slow).all() {
+            self.moving[self.tracks[i].node] = -1
+            let last = self.tracks.len() - 1
+            if i < last {
+                self.tracks[i] = self.tracks[last]
+                self.moving[self.tracks[i].node] = i
+            }
+            self.tracks.truncate(last)
+        } else {
+            i = i + 1
+        }
+    }
+}
+
+// ---- input ----
+
+fn spot_at[S, M](self: Stage[S, M], x: Float, y: Float, scrolls: Bool) -> Int {
+    let mut i = self.spots.len() - 1
+    while i >= 0 {
+        let s = self.spots[i]
+        if holds(s, x, y) && (if scrolls { self.tree.look[s.node].scrolls } else { self.tree.press[s.node].is_some() }) {
+            return s.node
+        }
+        i = i - 1
+    }
+    -1
+}
+
+fn hovered[S, M](mut self: Stage[S, M], now: Int) {
+    let before = self.over
+    if before == now {
+        return
+    }
+    self.over = now
+    for i in [before, now] {
+        if i < 0 || self.tree.look[i].over.none() {
+            continue
+        }
+        self.dirty = true
+        let l = self.tree.look[i]
+        if l.moves {
+            let at = self.moving[i]
+            match retrack(self.tree, self.tracks, at, i, i == before, pose(self.tree, i, i == now), l.spring, self.now, i) {
+                Some(k) => {
+                    if at >= 0 {
+                        self.tracks[at] = k
+                    } else {
+                        self.moving[i] = self.tracks.len()
+                        self.tracks.push(k)
+                    }
+                },
+                None => {},
+            }
+        }
+    }
+}
+
+fn sent[S, M](mut self: Stage[S, M], node: Int) {
+    match self.tree.press[node] {
+        Some(m) => {
+            let step = self.step
+            step(mut self.state, m)
+            self.stale = true
+        },
+        None => {},
+    }
+}
+
+// Sends the program a message, as a click does.
+pub fn tell[S, M](mut self: Stage[S, M], m: M) {
+    let step = self.step
+    step(mut self.state, m)
+    self.stale = true
+}
+
+pub fn hear[S, M](mut self: Stage[S, M], e: Input) {
+    match e {
+        Pointer(x, y) => self.hovered(self.spot_at(x, y, false)),
+        Left => self.hovered(-1),
+        Down(x, y) => {
+            self.held = self.spot_at(x, y, false)
+            self.focus = -1
+            self.dirty = true
+        },
+        Up(x, y) => {
+            let held = self.held
+            self.held = -1
+            if held >= 0 && self.spot_at(x, y, false) == held {
+                self.sent(held)
+            }
+        },
+        Wheel(x, y, by) => {
+            let i = self.spot_at(x, y, true)
+            if i >= 0 {
+                let to = (self.scrolled[i] + by).min(depth(self.tree, i)).max(0.0)
+                if to != self.scrolled[i] {
+                    self.scrolled[i] = to
+                    self.dirty = true
+                }
+            }
+        },
+        Resized(w, h) => {
+            self.width = w
+            self.height = h
+            self.stale = true
+        },
+        Next => {
+            let n = self.tree.look.len()
+            for k in 1..<n + 1 {
+                let i = (self.focus + k) % n
+                if self.tree.press[i].is_some() {
+                    self.focus = i
+                    self.dirty = true
+                    break
+                }
+            }
+        },
+        Press => {
+            if self.focus >= 0 {
+                self.sent(self.focus)
+            }
+        },
+    }
+}
+
+// Where the element with this key is on screen now, on its way included: its
+// left, top, width and height.
+pub fn find[S, M](self: Stage[S, M], key: Str) -> Option[(Float, Float, Float, Float)] {
+    let i = (0..<self.tree.key.len()).find(|i| self.tree.key[i] == key)?
+    let p = self.shown(i)
+    let mut x = p[0].to_float()
+    let mut y = p[1].to_float()
+    let mut up = self.tree.parent[i]
+    while up >= 0 {
+        let q = self.shown(up)
+        x = x + q[0].to_float()
+        y = y + q[1].to_float() - self.scrolled[up]
+        up = self.tree.parent[up]
+    }
+    Some((x, y, p[2].to_float(), p[3].to_float()))
+}
+
+fn shown[S, M](self: Stage[S, M], i: Int) -> Pose {
+    let k = self.moving[i]
+    if k < 0 {
+        return pose(self.tree, i, i == self.over)
+    }
+    self.tracks[k].to + far_at(self.tracks[k], self.now).0
+}
+
+// ---- drawing ----
+
+// A shape is
+//
+//   0   4 Float32  its left, top, width and height, in points
+//   16  4 Float32  what it is cut to: left, top, right and bottom
+//   32  4 Float32  its corners' radius, its border's width, its shadow's blur, and its kind: 0 box, 1 letter, 2 shadow
+//   48  UInt32     its fill, red in the lowest byte
+//   52  UInt32     its border's colour
+//   56  2 UInt32   a letter's corners in the sheet of letters
+pub fn shape_size() -> Int {
+    64
+}
+
+fn packed(c: Color, solid: Float) -> UInt32 {
+    let b = c.bits.to_int()
+    let a = if solid >= 1.0 { b & 255 } else { ((b & 255).to_float() * solid + 0.5).to_int() }
+    ((b >> 24) & 255 | (b >> 8) & 0xff00 | (b << 8) & 0xff0000 | (a << 24)).to_uint32()
+}
+
+fn level(x: Float32) -> Int {
+    (x.to_float() + 0.5).to_int().max(0).min(255)
+}
+
+// The colour in four lanes of a pose.
+fn mixed(p: Pose, at: Int) -> Color {
+    Color { bits: ((level(p[at]) << 24) | (level(p[at + 1]) << 16) | (level(p[at + 2]) << 8) | level(p[at + 3])).to_uint32() }
+}
+
+type Four = Simd[Float32, 4]
+
+fn four(a: Float, b: Float, c: Float, d: Float) -> Four {
+    let v: Array[Float32, 4] = [a.to_float32(), b.to_float32(), c.to_float32(), d.to_float32()]
+    simd(v)
+}
+
+fn room(mut out: Bytes, count: Int) {
+    if (count + 1) * shape_size() > out.len() {
+        out.push_all(bytes_of(0, out.len()))
+    }
+}
+
+fn put(mut out: Bytes, mut count: Int, at: Four, clip: Four, how: Four, fill: UInt32, border: UInt32) {
+    room(mut out, count)
+    let b = count * shape_size()
+    out.put_simd(b, at)
+    out.put_simd(b + 16, clip)
+    out.put_simd(b + 32, how)
+    out.put_u32_le(b + 48, fill)
+    out.put_u32_le(b + 52, border)
+    count = count + 1
+}
+
+// The letters `from` to `to` of a line, with the pen at `x` and the baseline
+// at `y`.
+fn letters(mut out: Bytes, mut count: Int, b: Bytes, from: Int, to: Int, x: Float, y: Float, clip: Four, ink: UInt32) {
+    let base = four(x, y, 0.0, 0.0)
+    let how = four(0.0, 0.0, 0.0, 1.0)
+    for i in from..<to {
+        let g = i * glyph_size()
+        let near: Four = simd(b, g + 8)
+        // a space has no picture
+        if near[2] == 0.0 {
+            continue
+        }
+        room(mut out, count)
+        let at = count * shape_size()
+        let first: Simd[Float32, 2] = simd(b, g)
+        let pen: Array[Float32, 4] = [first[0], 0.0, 0.0, 0.0]
+        out.put_simd(at, near + base + simd(pen))
+        out.put_simd(at + 16, clip)
+        out.put_simd(at + 32, how)
+        out.put_u32_le(at + 48, ink)
+        out.put_u32_le(at + 56, b.u32_le(g + 24))
+        out.put_u32_le(at + 60, b.u32_le(g + 28))
+        count = count + 1
+    }
+}
+
+fn whole_pixel(x: Float) -> Float {
+    // half points are pixels on the screens there are
+    let d = x * 2.0 + 0.5
+    let n = d.to_int()
+    if d < n.to_float() { n - 1 } else { n }.to_float() / 2.0
+}
+
+// What an element passes on to its children: where they start, what they are
+// cut to, and how solid they are.
+struct Under {
+    x: Float,
+    y: Float,
+    x0: Float,
+    y0: Float,
+    x1: Float,
+    y1: Float,
+    solid: Float,
+}
+
+fn paint[S, M](mut self: Stage[S, M]) {
+    let t = self.tree
+    let n = t.look.len()
+    let mut out = self.out
+    self.out = bytes([])
+    let mut count = 0
+    let mut spots: List[Spot] = []
+    // the elements around this one, outermost first, and where each ends
+    let mut around = [Under { x: 0.0, y: 0.0, x0: 0.0, y0: 0.0, x1: self.width, y1: self.height, solid: 1.0 }]
+    let mut ends = [n]
+    let mut i = 0
+    while i < n {
+        while ends[ends.len() - 1] <= i {
+            ends.truncate(ends.len() - 1)
+            around.truncate(around.len() - 1)
+        }
+        let u = around[around.len() - 1]
+        let l = t.look[i]
+        let mut x = t.x[i]
+        let mut y = t.y[i]
+        let mut w = t.w[i]
+        let mut h = t.h[i]
+        let mut fill = if i == self.over && !l.over.none() { l.over } else { l.fill }
+        let mut border = l.border
+        let mut solid = l.opacity.to_float()
+        let mut radius = l.radius.to_float()
+        let mut edge = l.edge.to_float()
+        let mut shadow = l.shadow.to_float()
+        if self.moving[i] >= 0 {
+            let p = self.shown(i)
+            x = p[0].to_float()
+            y = p[1].to_float()
+            w = p[2].to_float()
+            h = p[3].to_float()
+            fill = mixed(p, 4)
+            border = mixed(p, 8)
+            solid = p[12].to_float() / 255.0
+            radius = p[13].to_float()
+            edge = p[14].to_float()
+            shadow = p[15].to_float()
+        }
+        x = x + u.x
+        y = y + u.y
+        solid = solid * u.solid
+        // out of sight, with all it holds
+        if solid <= 0.0 || y >= u.y1 || y + h <= u.y0 || x >= u.x1 || x + w <= u.x0 {
+            i = t.end[i]
+            continue
+        }
+        let clip = four(u.x0, u.y0, u.x1, u.y1)
+        if shadow > 0.0 {
+            put(mut out, mut count, four(x, y + shadow / 2.0, w, h), clip, four(radius, 0.0, shadow, 2.0), packed(rgb(0).alpha(0.35), solid), 0.to_uint32())
+        }
+        if fill.bits & 255 != 0 || (edge > 0.0 && border.bits & 255 != 0) {
+            put(mut out, mut count, four(x, y, w, h), clip, four(radius, edge, 0.0, 0.0), packed(fill, solid), packed(border, solid))
+        }
+        if i == self.focus {
+            put(mut out, mut count, four(x - 3.0, y - 3.0, w + 6.0, h + 6.0), clip, four(radius + 3.0, 2.0, 0.0, 0.0), 0.to_uint32(), packed(rgb(0x5b9dff), solid))
+        }
+        if l.scrolls || t.press[i].is_some() {
+            spots.push(Spot { node: i, x0: x.max(u.x0), y0: y.max(u.y0), x1: (x + w).min(u.x1), y1: (y + h).min(u.y1) })
+        }
+        let s = t.shape[i]
+        if s >= 0 {
+            match t.words[i] {
+                Some(words) => {
+                    let ink = packed(words.ink, solid)
+                    let line = self.shapes[s].line
+                    let all = line.letters.len() / glyph_size()
+                    let left = whole_pixel(x + l.left.to_float())
+                    let first = whole_pixel(y + l.top.to_float() + line.up)
+                    let inner = w - l.left.to_float() - l.right.to_float()
+                    if words.fit == 1 {
+                        let mut k = 0
+                        for (a, b, from) in self.shapes[s].rows {
+                            letters(mut out, mut count, line.letters, a, b, whole_pixel(left - from), whole_pixel(first + k.to_float() * (line.up + line.down)), clip, ink)
+                            k = k + 1
+                        }
+                    } else if words.fit == 2 && line.width > inner + 0.01 {
+                        let measure = self.measure
+                        let dots = measure("…", words.size.to_float(), words.weight.to_int())
+                        let mut k = all
+                        while k > 0 && (if k < all { pen(line.letters, k) } else { line.width }) + dots.width > inner {
+                            k = k - 1
+                        }
+                        letters(mut out, mut count, line.letters, 0, k, left, first, clip, ink)
+                        letters(mut out, mut count, dots.letters, 0, dots.letters.len() / glyph_size(), left + (if k < all { pen(line.letters, k) } else { line.width }), first, clip, ink)
+                    } else {
+                        letters(mut out, mut count, line.letters, 0, all, left, first, clip, ink)
+                    }
+                },
+                None => {},
+            }
+        }
+        if t.end[i] > i + 1 {
+            around.push(if l.scrolls {
+                Under { x: x, y: y - self.scrolled[i], x0: x.max(u.x0), y0: y.max(u.y0), x1: (x + w).min(u.x1), y1: (y + h).min(u.y1), solid: solid }
+            } else {
+                { u with x: x, y: y, solid: solid }
+            })
+            ends.push(t.end[i])
+        }
+        i = i + 1
+    }
+    self.out = out
+    self.count = count
+    self.spots = spots
+}
+
+// ---- tests ----
+
+enum Msg {
+    Flip,
+}
+
+fn lamp(on: Bool) -> El[Msg] {
+    let knob = box().key("knob").size(18.0, 18.0).radius(9.0).fill(rgb(0xffffff)).at(if on { 18.0 } else { 2.0 }, 2.0).spring_on(snappy())
+    let track = box().key("switch").size(38.0, 22.0).radius(11.0).fill(rgb(if on { 0x3478f6 } else { 0x444444 })).spring_on(snappy()).press(Flip).kids([knob])
+    col().full().center().gap(16.0).kids([text(if on { "Lights on" } else { "Lights off" }).key("label"), track])
+}
+
+fn flip(mut on: Bool, m: Msg) {
+    match m {
+        Flip => { on = !on },
+    }
+}
+
+fn lamps() -> Stage[Bool, Msg] {
+    let mut s = stage(false, lamp, flip, blocks(), 320.0, 200.0)
+    s.frame(0.0)
+    s
+}
+
+fn near(a: Float, b: Float) -> Bool {
+    (a - b).abs() < 0.01
+}
+
+fn left_of[S, M](s: Stage[S, M], key: Str) -> Float {
+    (s.find(key) ?? (0.0, 0.0, 0.0, 0.0)).0
+}
+
+test "a click flips the switch and the knob springs across" {
+    let mut s = lamps()
+    assert_eq(s.find("switch"), Some((141.0, 105.125, 38.0, 22.0)))
+    let off = left_of(s, "knob")
+    s.hear(Down(150.0, 110.0))
+    s.hear(Up(150.0, 110.0))
+    for _ in 0..<6 { s.frame(1.0 / 60.0) }
+    assert(s.state)
+    let mid = left_of(s, "knob")
+    // it goes a little past, as its spring bounces
+    let mut most = 0.0
+    for _ in 0..<90 {
+        s.frame(1.0 / 60.0)
+        most = most.max(left_of(s, "knob"))
+    }
+    let on = left_of(s, "knob")
+    assert(off < mid && mid < on && most > on)
+    assert(near(on - off, 16.0))
+    // it has come to rest: nothing more to draw
+    assert(!s.busy())
+    assert(!s.frame(1.0 / 60.0))
+}
+
+test "turned back on its way, it keeps its speed" {
+    let mut s = lamps()
+    s.tell(Flip)
+    for _ in 0..<8 { s.frame(1.0 / 120.0) }
+    let a = left_of(s, "knob")
+    s.frame(1.0 / 120.0)
+    let b = left_of(s, "knob")
+    s.tell(Flip)
+    s.frame(1.0 / 120.0)
+    let c = left_of(s, "knob")
+    // still on its way right, for a moment
+    assert(b > a && c > b)
+    for _ in 0..<200 { s.frame(1.0 / 120.0) }
+    assert(near(left_of(s, "knob"), 143.0))
+}
+
+test "a press let go elsewhere is none" {
+    let mut s = lamps()
+    s.hear(Down(150.0, 110.0))
+    s.hear(Up(10.0, 10.0))
+    s.frame(0.0)
+    assert(!s.state)
+    s.hear(Next)
+    s.hear(Press)
+    assert(s.state)
+}
+
+// Against a spring worked out in small steps.
+test "springs are exact" {
+    for bounce in [0.3, 0.15, 0.0, -0.4] {
+        let sp = spring(0.5, bounce)
+        let w = 6.283185307179586 / 0.5
+        let z = if bounce >= 0.0 { 1.0 - bounce } else { 1.0 / (1.0 + bounce) }
+        let mut x = 1.0
+        let mut v = 3.0
+        let dt = 0.000005
+        for _ in 0..<40000 {
+            // half a step for the speed first, which makes the error small
+            v = v + (-w * w * x - 2.0 * z * w * v) * dt / 2.0
+            x = x + v * dt
+            v = v + (-w * w * x - 2.0 * z * w * v) * dt / 2.0
+        }
+        let m = sp.after(0.2)
+        assert((m.a + 3.0 * m.b - x).abs() < 0.0001)
+        assert((m.c + 3.0 * m.d - v).abs() < 0.001)
+    }
+}
+
+fn still(e: El[Msg], w: Float, h: Float) -> Stage[(), Msg] {
+    let mut s = stage((), |_| e, |mut _: (), _| (), blocks(), w, h)
+    s.frame(0.0)
+    s
+}
+
+test "rows share out their room" {
+    let e = row().full().pad(10.0).gap(5.0).kids([
+        box().key("a").size(20.0, 10.0),
+        box().key("b").grow(1.0).height(10.0),
+        box().key("c").grow(3.0),
+        text("abcd").key("t").font(10.0, 400),
+    ])
+    let s = still(e, 215.0, 60.0)
+    // 195 less three gaps, 20 and the text's 20 leaves 140
+    assert_eq(s.find("a"), Some((10.0, 10.0, 20.0, 10.0)))
+    assert_eq(s.find("b"), Some((35.0, 10.0, 35.0, 10.0)))
+    assert_eq(s.find("c"), Some((75.0, 10.0, 105.0, 40.0)))
+    assert_eq(s.find("t"), Some((185.0, 10.0, 20.0, 40.0)))
+}
+
+test "text goes on as many lines as it needs" {
+    // letters are 5 wide, lines 12.5 high
+    let e = col().full().kids([text("one two three four").key("t").font(10.0, 400).wrap(), box().key("under").height(1.0)])
+    assert_eq(still(e, 100.0, 100.0).find("under"), Some((0.0, 12.5, 100.0, 1.0)))
+    assert_eq(still(e, 50.0, 100.0).find("under"), Some((0.0, 25.0, 50.0, 1.0)))
+    assert_eq(still(e, 30.0, 100.0).find("under"), Some((0.0, 50.0, 30.0, 1.0)))
+    // a word wider than the line is cut
+    assert_eq(still(e, 20.0, 100.0).find("under"), Some((0.0, 62.5, 20.0, 1.0)))
+}
+
+test "a list scrolls to its end and no further, and draws what is in sight" {
+    let lines = (0..<1000).map(|i| box().key("r{i}").height(20.0).fill(rgb(0x202020)))
+    let mut s = still(col().full().scroll().kids(lines), 100.0, 100.0)
+    assert_eq(s.shape_count(), 5)
+    s.hear(Wheel(50.0, 50.0, 30.0))
+    s.frame(0.0)
+    assert_eq(s.shape_count(), 6)
+    s.hear(Wheel(50.0, 50.0, 100000.0))
+    s.frame(0.0)
+    assert_eq(s.find("r999"), Some((0.0, 80.0, 100.0, 20.0)))
+}
+
+test "keys follow their elements when they change places" {
+    let row_of = |ks: List[Str]| col().full().kids(ks.map(|k| box().key(k).height(10.0).spring_on(smooth())))
+    let mut s = stage(["a", "b", "c"], row_of, |mut ks: List[Str], _: Msg| { ks = ["c", "a", "b"] }, blocks(), 50.0, 50.0)
+    s.frame(0.0)
+    s.tell(Flip)
+    s.frame(0.0)
+    assert_eq((s.find("c") ?? (0.0, 0.0, 0.0, 0.0)).1, 20.0)
+    for _ in 0..<200 { s.frame(1.0 / 60.0) }
+    assert_eq((s.find("c") ?? (9.0, 9.0, 9.0, 9.0)).1, 0.0)
+}
