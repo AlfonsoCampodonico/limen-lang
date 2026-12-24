@@ -1,0 +1,29 @@
+// Server-sent events, as the bytes a page gets.
+use http
+
+fn feed(r: http.Request, c: Conn) -> Result[(), IoError] {
+    let e = http.events(c, [http.Header { name: "X-From", value: r.header("last-event-id") ?? "start" }])?
+    e.send("one")?
+    e.send("two\r\nlines\n", event: "note", id: "7")?
+    e.ping()?
+    if e.send("x", event: "a\ndata: b").is_ok() || e.send("x", id: "a\rb").is_ok() {
+        e.send("a field of two lines went out")?
+    }
+    e.send("")?
+    e.finish()
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let l = root.listen.on("127.0.0.1:0")?
+    let url = "http://127.0.0.1:{l.port()}/"
+    let ran = group g {
+        g.go(|| Ok("served {http.serve_stream(l.accept()?, feed)}"))
+        g.go(|| {
+            let r = http.request(root.net, "GET", url, [http.Header { name: "Last-Event-ID", value: "6" }])?
+            let head = ["Content-Type", "Cache-Control", "X-Accel-Buffering", "X-From"].map(|h| "{h}: {r.header(h)}")
+            Ok(head.join("\n") + "\n" + r.body.replace("\n", "|"))
+        })
+    }
+    root.stdout.print("{ran}")
+    Ok(())
+}

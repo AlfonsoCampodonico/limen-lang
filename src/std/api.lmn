@@ -1,0 +1,966 @@
+// An HTTP API whose routes say what they take and give, and the TypeScript
+// client that calls it.
+//
+//     @derive(shape)
+//     pub struct Todo { pub id: Int, pub title: Str, pub note: Option[Str] }
+//
+//     @derive(shape)
+//     pub struct NewTodo { pub title: Str, pub note: Option[Str] }
+//
+//     fn todos(db: Db) -> List[api.Route] {
+//         [
+//             api.get("todo", "/v1/todos/:id", shape.of(), |c| find(db, c.int("id")?)),
+//             api.post("add", "/v1/todos", shape.of(), shape.of(), |_, new: NewTodo| add(db, new)),
+//         ]
+//     }
+//
+// `routes` makes `http` routes of them, and `typescript` the client, in
+// which `await api.todo(7)` is a `Todo`. Values are the JSON that
+// `json.encode` writes: a field that is `None` is left out.
+//
+// Two tags on a field change it. `@tag("hidden")` keeps it here: it is not
+// sent, not read and not in the client. `@tag("api.string")`, on an integer,
+// sends it as a string, since JavaScript's numbers are exact only up to 2^53.
+use http
+use json
+use shape
+
+// What a handler refuses a request with: the answer's status, and what its
+// JSON, `{"error": "..."}`, says.
+pub struct Fault {
+    pub status: Int,
+    pub error: Str,
+}
+
+pub fn message(self: Fault) -> Str {
+    self.error
+}
+
+// `Err(api.fault(404, "no such todo"))`.
+pub fn fault(status: Int, error: Str) -> Fault {
+    Fault { status, error }
+}
+
+// What a handler fails with. An `IoError`, a database that is gone say, is
+// not the sender's to know about: they get a 500 that says no more.
+pub type Fail = Fault | IoError
+
+// A request to a route.
+pub struct Call {
+    pub request: http.Request,
+    pub params: http.Params,
+}
+
+// The path's `:name`, "" when it has none.
+pub fn str(self: Call, name: Str) -> Str {
+    self.params.get(name) ?? ""
+}
+
+// The path's `:name` as a whole number. Another text is a 404, since nothing
+// is there.
+pub fn int(self: Call, name: Str) -> Result[Int, Fault] {
+    match self.params.int(name) {
+        Some(n) => Ok(n),
+        None => Err(fault(404, "`{name}` is not a whole number")),
+    }
+}
+
+// Where a route's input comes from.
+enum Input {
+    Nothing,
+    Query(shape.Type),
+    Body(shape.Type),
+}
+
+// A route, made with `get`, `query`, `post`, `put`, `patch` or `delete`.
+// `status` is that of an answer that went well: `{ api.post(...) with
+// status: 200 }`.
+pub struct Route {
+    pub name: Str,
+    pub method: Str,
+    pub path: Str,
+    pub status: Int,
+    input: Input,
+    // None when the answer has no body
+    output: Option[shape.Type],
+    run: fn(http.Request, http.Params) -> Result[Str, Fail],
+}
+
+fn route(name: Str, method: Str, path: Str, status: Int, input: Input, output: Option[shape.Type], run: fn(http.Request, http.Params) -> Result[Str, Fail]) -> Route {
+    if !is_name(name) {
+        panic("api: `{name}` cannot be the name of a method in the client")
+    }
+    // a malformed path panics
+    let _ = http.on("{method} {path}", |_, _| http.text(200, ""))
+    match input {
+        Nothing => {},
+        Query(t) => check_query(name, t),
+        Body(t) => check(name, t),
+    }
+    if let Some(t) = output {
+        check(name, t)
+    }
+    Route { name, method, path, status, input, output, run }
+}
+
+// A route that reads: `name` is the client's method, `gives` the shape of
+// what `f` returns, written `shape.of()`.
+pub fn get[T](name: Str, path: Str, gives: shape.Of[T], f: fn(Call) -> Result[T, Fail]) -> Route {
+    let written = writer_of(gives)
+    route(name, "GET", path, 200, Nothing, Some(gives.ty), |request, params| Ok(written(f(Call { request, params })?)))
+}
+
+// A `get` with fields in the address, `/v1/todos?done=true&limit=20`, read
+// into a `Q`. They are texts, numbers, `Bool`s and enums that hold nothing,
+// an `Option` of one, or a `List` for a field that repeats.
+pub fn query[Q, T](name: Str, path: Str, takes: shape.Of[Q], gives: shape.Of[T], f: fn(Call, Q) -> Result[T, Fail]) -> Route {
+    let written = writer_of(gives)
+    route(name, "GET", path, 200, Query(takes.ty), Some(gives.ty), |request, params| {
+        let q = match from_query(takes.ty, request.query()) {
+            Ok(v) => fits((takes.from)(v))?,
+            Err(why) => { return Err(fault(400, why)) },
+        }
+        Ok(written(f(Call { request, params }, q)?))
+    })
+}
+
+// A route that makes something of the JSON it is sent, and answers 201.
+pub fn post[A, T](name: Str, path: Str, takes: shape.Of[A], gives: shape.Of[T], f: fn(Call, A) -> Result[T, Fail]) -> Route {
+    sent(name, "POST", path, 201, takes, gives, f)
+}
+
+// A route that puts the JSON it is sent in a place.
+pub fn put[A, T](name: Str, path: Str, takes: shape.Of[A], gives: shape.Of[T], f: fn(Call, A) -> Result[T, Fail]) -> Route {
+    sent(name, "PUT", path, 200, takes, gives, f)
+}
+
+// A route that changes what the JSON it is sent names.
+pub fn patch[A, T](name: Str, path: Str, takes: shape.Of[A], gives: shape.Of[T], f: fn(Call, A) -> Result[T, Fail]) -> Route {
+    sent(name, "PATCH", path, 200, takes, gives, f)
+}
+
+// A route that removes, and answers 204 with no body.
+pub fn delete(name: Str, path: Str, f: fn(Call) -> Result[(), Fail]) -> Route {
+    route(name, "DELETE", path, 204, Nothing, None, |request, params| {
+        f(Call { request, params })?
+        Ok("")
+    })
+}
+
+fn sent[A, T](name: Str, method: Str, path: Str, status: Int, takes: shape.Of[A], gives: shape.Of[T], f: fn(Call, A) -> Result[T, Fail]) -> Route {
+    let read = reader_of(takes)
+    let written = writer_of(gives)
+    route(name, method, path, status, Body(takes.ty), Some(gives.ty), |request, params| {
+        let a = read(request)?
+        Ok(written(f(Call { request, params }, a)?))
+    })
+}
+
+// ---------- serving ----------
+
+// `rs` as `http` routes, which can stand beside others:
+// `http.route(r, api.routes(rs, |why| l.error(why)) + others)`. `report`
+// gets a line for each `IoError`. Two routes of one name panic.
+pub fn routes(rs: List[Route], report: fn(Str)) -> List[http.Route] {
+    check_names(rs)
+    rs.map(|t| http.on("{t.method} {t.path}", |r, params| match (t.run)(r, params) {
+        Ok(_) if t.output.is_none() => http.respond(t.status, [], ""),
+        Ok(body) => http.json(t.status, body),
+        Err(Fault(f)) => refused(f.status, f.error),
+        Err(IoError(e)) => {
+            report("{r.method} {r.path.split("?")[0]}: {e.message()}")
+            refused(500, "internal error")
+        },
+    }))
+}
+
+fn refused(status: Int, error: Str) -> http.Response {
+    http.json(status, json.stringify(json.Obj([json.field("error", json.Str(error))])))
+}
+
+fn check_names(rs: List[Route]) {
+    let mut seen: Map[Str, Bool] = map()
+    for r in rs {
+        if seen.contains(r.name) {
+            panic("api: two routes are named `{r.name}`")
+        }
+        seen[r.name] = true
+    }
+}
+
+// What turns a `T` into its JSON.
+fn writer_of[T](s: shape.Of[T]) -> fn(T) -> Str {
+    let write = writes(s.ty, map())
+    |x| {
+        let mut out = ""
+        write((s.to)(x), mut out)
+        out
+    }
+}
+
+// The JSON of a request. It must say that it is JSON: a page of another site
+// can make a browser send a form or plain text, but not that, without the
+// server's leave (`http.cors`).
+fn reader_of[A](s: shape.Of[A]) -> fn(http.Request) -> Result[A, Fault] {
+    let one = reads(s.ty, map())
+    |r| {
+        let kind = (r.header("content-type") ?? "").split(";")[0].trim().to_lower()
+        if kind != "application/json" && !kind.ends_with("+json") {
+            return Err(fault(415, "the body must be JSON, with `Content-Type: application/json`"))
+        }
+        let v = match json.parse(r.body) {
+            Ok(v) => v,
+            Err(why) => { return Err(fault(400, why)) },
+        }
+        match one(v) {
+            Ok(v) => fits((s.from)(v)),
+            Err(e) => Err(fault(400, e.text())),
+        }
+    }
+}
+
+fn fits[A](r: Result[A, Str]) -> Result[A, Fault] {
+    r.map_error(|why| fault(400, if why.starts_with("shape: ") { why.slice(7, why.len()) } else { why }))
+}
+
+// ---------- shapes and JSON ----------
+
+// Panics when `t` has no JSON form.
+fn check(route: Str, t: shape.Type) {
+    match t {
+        shape.BytesType => panic("api: `{route}`: Bytes have no JSON form; send them as a Str, with base64"),
+        shape.Map([k, v]) => {
+            if k != shape.StrType {
+                panic("api: `{route}`: a map's keys are Str in JSON, not {shape.name(k)}")
+            }
+            check(route, v)
+        },
+        shape.List(ts) | shape.Option(ts) | shape.Tuple(ts) | shape.Simd(ts, _) => {
+            for t in ts {
+                check(route, t)
+            }
+        },
+        shape.Struct(_, fs) => {
+            for f in shown(fs) {
+                if as_string(f) && !is_int(f.ty) {
+                    panic("api: `{route}`: `{f.name}` is tagged `api.string` and is no integer")
+                }
+                check(route, f.ty)
+            }
+        },
+        shape.Enum(_, cs) => {
+            for c in cs {
+                for t in c.payload {
+                    check(route, t)
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+fn check_query(route: Str, t: shape.Type) {
+    let plain = |t: shape.Type| match t {
+        shape.StrType | shape.IntType | shape.FloatType | shape.Float32Type | shape.BoolType | shape.Fixed(_) => true,
+        shape.Enum(_, cs) => cs.all(|c| c.payload.is_empty()),
+        _ => false,
+    }
+    let shape.Struct(_, fs) = t else { panic("api: `{route}`: a query is a struct, not {shape.name(t)}") }
+    for f in shown(fs) {
+        let ok = match f.ty {
+            shape.Option([a]) | shape.List([a]) => plain(a),
+            a => plain(a),
+        }
+        if !ok {
+            panic("api: `{route}`: `{f.name}` cannot be in a query, it is {shape.name(f.ty)}")
+        }
+    }
+    check(route, t)
+}
+
+fn shown(fs: List[shape.Field]) -> List[shape.Field] {
+    fs.filter(|f| !f.tags.contains("hidden"))
+}
+
+fn as_string(f: shape.Field) -> Bool {
+    f.tags.contains("api.string")
+}
+
+fn is_int(t: shape.Type) -> Bool {
+    match t {
+        shape.IntType | shape.Fixed(_) => true,
+        shape.Option([a]) => is_int(a),
+        _ => false,
+    }
+}
+
+// The types around the one being read, for `Again`.
+type Around = Map[Str, shape.Type]
+
+fn named(t: shape.Type, around: Around) -> shape.Type {
+    match t {
+        shape.Again(n) => around[n],
+        _ => t,
+    }
+}
+
+fn inside(t: shape.Type, around: Around) -> Around {
+    match t {
+        shape.Struct(n, _) | shape.Enum(n, _) => {
+            let mut more = around
+            more[n] = t
+            more
+        },
+        _ => around,
+    }
+}
+
+// What writes a value of type `t` as the end of a JSON text. The walk over
+// the type is done once, here, and not for each value.
+type Write = fn(shape.Value, mut Str)
+
+fn writes(t: shape.Type, around: Around) -> Write {
+    let around = inside(t, around)
+    match t {
+        // made when a value gets there, or it would never end
+        shape.Again(n) => |v: shape.Value, mut out: Str| writes(around[n], around)(v, mut out),
+        shape.Option([a]) => {
+            let some = writes(a, around)
+            |v: shape.Value, mut out: Str| if v == shape.Null { out = out + "null" } else { some(v, mut out) }
+        },
+        shape.List([a]) | shape.Simd([a], _) => {
+            let item = writes(a, around)
+            |v: shape.Value, mut out: Str| {
+                out = out + "["
+                if let shape.Items(xs) = v {
+                    for (i, x) in xs.with_index() {
+                        if i > 0 {
+                            out = out + ","
+                        }
+                        item(x, mut out)
+                    }
+                }
+                out = out + "]"
+            }
+        },
+        shape.Map([_, a]) => {
+            let item = writes(a, around)
+            |v: shape.Value, mut out: Str| {
+                out = out + "\{"
+                if let shape.Items(xs) = v {
+                    for (i, x) in xs.with_index() {
+                        if let shape.Items([shape.Str(k), y]) = x {
+                            out = out + (if i > 0 { "," } else { "" }) + json.quote(k) + ":"
+                            item(y, mut out)
+                        }
+                    }
+                }
+                out = out + "}"
+            }
+        },
+        shape.Tuple(ts) => all_of(ts, around),
+        shape.Struct(_, fs) => struct_of(fs, around),
+        shape.Enum(_, cs) => {
+            let all = cs.map(|c| match c.payload {
+                [] => (json.quote(c.name), None),
+                [a] => ("\{" + json.quote(c.name) + ":", Some(first_of(a, around))),
+                ts => ("\{" + json.quote(c.name) + ":", Some(all_of(ts, around))),
+            })
+            |v: shape.Value, mut out: Str| if let shape.Variant(i, _) = v {
+                let (head, held) = all[i]
+                out = out + head
+                if let Some(f) = held {
+                    f(v, mut out)
+                    out = out + "}"
+                }
+            }
+        },
+        // past the largest Int, a UInt64 is the Int of the same bits
+        shape.Fixed("UInt64") => |v: shape.Value, mut out: Str| if let shape.Int(n) = v {
+            out = out + json.stringify(if n < 0 { json.to_value(n.to_uint64()) } else { json.Int(n) })
+        },
+        shape.Float32Type => |v: shape.Value, mut out: Str| if let shape.Float(x) = v { out = out + json.encode(x.to_float32()) },
+        shape.FloatType => |v: shape.Value, mut out: Str| if let shape.Float(x) = v { out = out + json.encode(x) },
+        shape.StrType => |v: shape.Value, mut out: Str| if let shape.Str(s) = v { out = out + json.quote(s) },
+        shape.BoolType => |v: shape.Value, mut out: Str| {
+            out = out + if v == shape.Bool(true) { "true" } else { "false" }
+        },
+        _ => |v: shape.Value, mut out: Str| if let shape.Int(n) = v { out = out + n.to_str() },
+    }
+}
+
+fn struct_of(fs: List[shape.Field], around: Around) -> Write {
+    // each field's place, its key as JSON, whether it may be left out
+    let all = fs.with_index().filter(|f| !f.1.tags.contains("hidden")).map(|f| {
+        let one: Write = if as_string(f.1) {
+            let big = unsigned(f.1.ty)
+            |v: shape.Value, mut out: Str| if let shape.Int(n) = v {
+                out = out + "\"" + (if big { n.to_uint64().to_str() } else { n.to_str() }) + "\""
+            }
+        } else {
+            writes(f.1.ty, around)
+        }
+        let leaves = match f.1.ty {
+            shape.Option(_) => true,
+            _ => false,
+        }
+        (f.0, json.quote(f.1.key) + ":", leaves, one)
+    })
+    |v: shape.Value, mut out: Str| {
+        let mut sep = "\{"
+        if let shape.Fields(xs) = v {
+            for (i, key, leaves, one) in all {
+                if leaves && xs[i] == shape.Null {
+                    continue
+                }
+                out = out + sep + key
+                one(xs[i], mut out)
+                sep = ","
+            }
+        }
+        out = out + if sep == "," { "}" } else { "\{}" }
+    }
+}
+
+// The one item of a variant.
+fn first_of(t: shape.Type, around: Around) -> Write {
+    let one = writes(t, around)
+    |v: shape.Value, mut out: Str| if let shape.Variant(_, [x]) = v { one(x, mut out) }
+}
+
+// A tuple's items, or a variant's, as an array.
+fn all_of(ts: List[shape.Type], around: Around) -> Write {
+    let all = ts.map(|t| writes(t, around))
+    |v: shape.Value, mut out: Str| {
+        let xs = match v {
+            shape.Fields(xs) | shape.Variant(_, xs) => xs,
+            _ => [],
+        }
+        out = out + "["
+        for (i, x) in xs.with_index() {
+            if i > 0 {
+                out = out + ","
+            }
+            all[i](x, mut out)
+        }
+        out = out + "]"
+    }
+}
+
+fn unsigned(t: shape.Type) -> Bool {
+    t == shape.Fixed("UInt64") || t == shape.Option([shape.Fixed("UInt64")])
+}
+
+// Why a value does not fit, and where: `todos[2].title`, "" for the whole.
+struct Bad {
+    at: Str,
+    why: Str,
+}
+
+fn bad(why: Str) -> Result[shape.Value, Bad] {
+    Err(Bad { at: "", why })
+}
+
+fn text(self: Bad) -> Str {
+    if self.at == "" { self.why } else {
+        "`{self.at}`" + (if self.why == "is missing" { " " } else { ": " }) + self.why
+    }
+}
+
+// The same from further out, where the value is at `step`.
+fn under(self: Bad, step: Str) -> Bad {
+    { self with at: step + (if self.at == "" || self.at.starts_with("[") { "" } else { "." }) + self.at }
+}
+
+fn wanted(what: Str, v: json.Value) -> Result[shape.Value, Bad] {
+    let found = match v {
+        json.Null => "null",
+        json.Bool(_) => "a boolean",
+        json.Int(_) | json.Num(_) => "a number",
+        json.Str(_) => "a string",
+        json.Arr(_) => "an array",
+        json.Obj(_) => "an object",
+    }
+    bad("expected {what}, found {found}")
+}
+
+// What reads a value of type `t`: made once for a type, as `writes` is.
+type Read = fn(json.Value) -> Result[shape.Value, Bad]
+
+fn reads(t: shape.Type, around: Around) -> Read {
+    let around = inside(t, around)
+    match t {
+        shape.Again(n) => |v| reads(around[n], around)(v),
+        shape.Option([a]) => {
+            let some = reads(a, around)
+            |v| if v == json.Null { Ok(shape.Null) } else { some(v) }
+        },
+        shape.BoolType => |v| match v {
+            json.Bool(b) => Ok(shape.Bool(b)),
+            _ => wanted("a boolean", v),
+        },
+        shape.StrType => |v| match v {
+            json.Str(s) => Ok(shape.Str(s)),
+            _ => wanted("a string", v),
+        },
+        shape.IntType | shape.Fixed(_) => |v: json.Value| match v.as_int() {
+            Some(n) => Ok(shape.Int(n)),
+            None => wanted("a whole number", v),
+        },
+        shape.FloatType | shape.Float32Type => |v: json.Value| match v.as_num() {
+            Some(x) => Ok(shape.Float(x)),
+            None => wanted("a number", v),
+        },
+        shape.List([a]) | shape.Simd([a], _) => {
+            let item = reads(a, around)
+            |v| {
+                let json.Arr(xs) = v else { return wanted("an array", v) }
+                let mut out: List[shape.Value] = []
+                for (i, x) in xs.with_index() {
+                    match item(x) {
+                        Ok(y) => out.push(y),
+                        Err(e) => { return Err(e.under("[{i}]")) },
+                    }
+                }
+                Ok(shape.Items(out))
+            }
+        },
+        shape.Map([_, a]) => {
+            let item = reads(a, around)
+            |v| {
+                let json.Obj(fs) = v else { return wanted("an object", v) }
+                let mut out: List[shape.Value] = []
+                for f in fs {
+                    match item(f.value) {
+                        Ok(y) => out.push(shape.Items([shape.Str(f.key), y])),
+                        Err(e) => { return Err(e.under(f.key)) },
+                    }
+                }
+                Ok(shape.Items(out))
+            }
+        },
+        shape.Tuple(ts) => {
+            let all = ts.map(|t| reads(t, around))
+            |v| Ok(shape.Fields(several(all, v)?))
+        },
+        shape.Struct(_, fs) => {
+            let all = fs.map(|f| (f.key, reads_field(f, around)))
+            |v| {
+                let json.Obj(_) = v else { return wanted("an object", v) }
+                let mut out: List[shape.Value] = []
+                for (key, one) in all {
+                    match one(v) {
+                        Ok(y) => out.push(y),
+                        Err(e) => { return Err(e.under(key)) },
+                    }
+                }
+                Ok(shape.Fields(out))
+            }
+        },
+        shape.Enum(_, cs) => {
+            let all = cs.map(|c| c.payload.map(|t| reads(t, around)))
+            |v| {
+                let (name, held) = match v {
+                    json.Str(s) => (s, None),
+                    json.Obj([f]) => (f.key, Some(f.value)),
+                    _ => { return wanted("one of {names(cs)}", v) },
+                }
+                for (i, c) in cs.with_index() {
+                    if c.name != name {
+                        continue
+                    }
+                    let q = json.quote(name)
+                    if c.payload.is_empty() && held.is_some() {
+                        return bad("{q} holds nothing, so it is written {q}")
+                    }
+                    if !c.payload.is_empty() && held.is_none() {
+                        return bad("{q} holds a value, so it is written \{{q}: ...\}")
+                    }
+                    let xs = match (all[i], held) {
+                        ([one], Some(x)) => one(x).map(|y| [y]),
+                        (some, Some(x)) => several(some, x),
+                        _ => Ok([]),
+                    }
+                    return match xs {
+                        Ok(xs) => Ok(shape.Variant(i, xs)),
+                        Err(e) => Err(e.under(name)),
+                    }
+                }
+                bad("expected one of {names(cs)}, found {json.quote(name)}")
+            }
+        },
+        _ => |v| wanted(shape.name(t), v),
+    }
+}
+
+// What reads field `f` out of its struct's object.
+fn reads_field(f: shape.Field, around: Around) -> Read {
+    let missing = match f.ty {
+        shape.Option(_) => Ok(shape.Null),
+        _ => bad("is missing"),
+    }
+    if f.tags.contains("hidden") {
+        return |_| missing
+    }
+    let one = reads(f.ty, around)
+    let text = as_string(f)
+    let big = unsigned(f.ty)
+    |v| match v.get(f.key) {
+        None => missing,
+        Some(json.Str(s)) if text => match whole(s, big) {
+            Some(n) => Ok(shape.Int(n)),
+            None => bad("expected a whole number in a string"),
+        },
+        Some(x) => one(x),
+    }
+}
+
+fn several(all: List[Read], v: json.Value) -> Result[List[shape.Value], Bad] {
+    let json.Arr(xs) = v else { return wanted("an array of {all.len()}", v).map(|_| []) }
+    if xs.len() != all.len() {
+        return bad("expected an array of {all.len()}, found one of {xs.len()}").map(|_| [])
+    }
+    let mut out: List[shape.Value] = []
+    for (i, x) in xs.with_index() {
+        match all[i](x) {
+            Ok(y) => out.push(y),
+            Err(e) => { return Err(e.under("[{i}]")) },
+        }
+    }
+    Ok(out)
+}
+
+fn whole(s: Str, big: Bool) -> Option[Int] {
+    if big {
+        // past the largest Int, a UInt64 is the Int of the same bits
+        if s.is_empty() || s.len() > 20 || s.bytes().any(|b| b < 48 || b > 57) {
+            return None
+        }
+        let n = s.bytes().fold(0.to_uint64(), |n, b| n * 10 + (b - 48).to_uint64())
+        return if n.to_str() == s { Some(n.to_int()) } else { None }
+    }
+    s.parse_int()
+}
+
+fn names(cs: List[shape.Case]) -> Str {
+    cs.map(|c| "\"{c.name}\"").join(", ")
+}
+
+// A query's fields as the value of the struct `t`.
+fn from_query(t: shape.Type, q: http.Params) -> Result[shape.Value, Str] {
+    let shape.Struct(_, fs) = t else { return Err("not a struct") }
+    let one = |f: shape.Field, t: shape.Type, s: Str| {
+        let wrong = |what: Str| Err("`{f.key}`: expected {what}, found {json.quote(s)}")
+        match t {
+            shape.StrType => Ok(shape.Str(s)),
+            shape.IntType | shape.Fixed(_) => match whole(s, unsigned(t)) {
+                Some(n) => Ok(shape.Int(n)),
+                None => wrong("a whole number"),
+            },
+            shape.FloatType | shape.Float32Type => match s.parse_float() {
+                Some(x) => Ok(shape.Float(x)),
+                None => wrong("a number"),
+            },
+            shape.BoolType => match s {
+                "true" => Ok(shape.Bool(true)),
+                "false" => Ok(shape.Bool(false)),
+                _ => wrong("true or false"),
+            },
+            shape.Enum(_, cs) => match cs.with_index().find(|c| c.1.name == s) {
+                Some((i, _)) => Ok(shape.Variant(i, [])),
+                None => wrong("one of {names(cs)}"),
+            },
+            _ => wrong(shape.name(t)),
+        }
+    }
+    let mut out: List[shape.Value] = []
+    for f in fs {
+        let given = if f.tags.contains("hidden") { [] } else { q.all(f.key) }
+        out.push(match (f.ty, given) {
+            (shape.List([a]), xs) => {
+                let mut ys: List[shape.Value] = []
+                for x in xs {
+                    ys.push(one(f, a, x)?)
+                }
+                shape.Items(ys)
+            },
+            (shape.Option(_), []) => shape.Null,
+            (_, []) => {
+                return Err("`{f.key}` is missing")
+            },
+            (shape.Option([a]), xs) => one(f, a, xs[0])?,
+            (a, xs) => one(f, a, xs[0])?,
+        })
+    }
+    Ok(shape.Fields(out))
+}
+
+// ---------- TypeScript ----------
+
+// The TypeScript client of `rs`: a type for each struct and enum, and
+// `client(base)`, which has a method for each route. Keep the text in a file
+// of the frontend, and have a test say when it is out of date:
+//
+//     test "the client is up to date" {
+//         assert_eq(embed("../web/src/api.ts"), api.typescript(todos(...)))
+//     }
+//
+// A method returns what the route gives, and throws an `ApiError`, with the
+// answer's `status`, when it is refused.
+pub fn typescript(rs: List[Route]) -> Str {
+    check_names(rs)
+    let mut w = writer()
+    let mut methods: List[Str] = []
+    let mut queries = false
+    for r in rs {
+        let mut ps: List[Str] = []
+        let mut path = ""
+        for s in r.path.split("/").filter(|s| !s.is_empty()) {
+            let name = param(s.slice(1, s.len()))
+            path = path + "/" + if s.starts_with(":") {
+                ps.push("{name}: string | number")
+                "$\{encodeURIComponent({name})}"
+            } else if s.starts_with("*") {
+                ps.push("{name}: string")
+                "$\{{name}.split(\"/\").map(encodeURIComponent).join(\"/\")}"
+            } else {
+                s.replace("\\", "\\\\").replace("`", "\\`").replace("$", "\\$")
+            }
+        }
+        let path = if path == "" { "/" } else { path }
+        let mut address = "`{path}`"
+        let mut body = ""
+        match r.input {
+            Nothing => {},
+            Query(t) => {
+                queries = true
+                address = "`{path}$\{search(query)}`"
+                ps.push("query: {w.typed(t, map())}" + if optional(t) { " = \{}" } else { "" })
+            },
+            Body(t) => {
+                body = ", body"
+                ps.push("body: {w.typed(t, map())}")
+            },
+        }
+        ps.push("init?: RequestInit")
+        let gives = match r.output {
+            Some(t) => w.typed(t, map()),
+            None => "void",
+        }
+        methods.push("    {r.name}: ({ps.join(", ")}): Promise<{gives}> =>\n      call(\"{r.method}\", {address}, init{body}),\n")
+    }
+    let search = if queries { "\n" + search_ts() } else { "" }
+    "// Written by the API's program (api.typescript): do not edit.\n\n" + w.out.map(|d| d + "\n").join("") + client_ts() + methods.join("") + "  };\n}\n" + search
+}
+
+// The TypeScript types of `ts`, and of what they hold, each as
+// `export interface` or `export type`: for another way to send values than
+// these routes, in the same JSON.
+pub fn types(ts: List[shape.Type]) -> Str {
+    let mut w = writer()
+    for t in ts {
+        let _ = w.typed(t, map())
+    }
+    w.out.join("\n")
+}
+
+struct Made {
+    name: Str,
+    ty: shape.Type,
+    around: Around,
+}
+
+struct Writer {
+    made: List[Made],
+    out: List[Str],
+}
+
+fn writer() -> Writer {
+    Writer { made: [], out: [] }
+}
+
+fn typed(mut self: Writer, t: shape.Type, around: Around) -> Str {
+    let t = named(t, around)
+    match t {
+        shape.BoolType => "boolean",
+        shape.StrType => "string",
+        shape.IntType | shape.FloatType | shape.Float32Type | shape.Fixed(_) => "number",
+        shape.List([a]) | shape.Simd([a], _) => {
+            let x = self.typed(a, around)
+            if x.contains(" | ") && !x.starts_with("[") && !x.starts_with("Record<") { "({x})[]" } else { x + "[]" }
+        },
+        shape.Option([a]) => {
+            let x = self.typed(a, around)
+            if x.ends_with(" | null") { x } else { x + " | null" }
+        },
+        shape.Map([_, a]) => "Record<string, {self.typed(a, around)}>",
+        shape.Tuple(ts) => self.tuple(ts, around),
+        shape.Struct(n, _) | shape.Enum(n, _) => self.declared(n, t, around),
+        _ => "unknown",
+    }
+}
+
+fn tuple(mut self: Writer, ts: List[shape.Type], around: Around) -> Str {
+    let mut xs: List[Str] = []
+    for t in ts {
+        xs.push(self.typed(t, around))
+    }
+    "[{xs.join(", ")}]"
+}
+
+// The name of struct or enum `t`, declared once. Another type of the same
+// name (of another module, or a generic one of other types) gets a number.
+fn declared(mut self: Writer, n: Str, t: shape.Type, around: Around) -> Str {
+    let around = inside(t, around)
+    for m in self.made {
+        if same(m.ty, m.around, t, around, []) {
+            return m.name
+        }
+    }
+    // what the client's own code calls by name
+    let taken = ["ApiError", "Array", "Error", "Headers", "JSON", "Object", "Promise", "Record", "RequestInit", "String", "URLSearchParams"]
+    let mut name = n
+    let mut i = 2
+    while taken.contains(name) || self.made.any(|m| m.name == name) {
+        name = "{n}{i}"
+        i = i + 1
+    }
+    self.made.push(Made { name, ty: t, around })
+    let place = self.out.len()
+    self.out.push("")
+    let text = match t {
+        shape.Struct(_, fs) => {
+            let mut s = "export interface {name} \{\n"
+            for f in shown(fs) {
+                let key = if is_name(f.key) { f.key } else { json.quote(f.key) }
+                s = s + match f.ty {
+                    shape.Option([a]) => "  {key}?: {if as_string(f) { "string" } else { self.typed(a, around) }};\n",
+                    a => "  {key}: {if as_string(f) { "string" } else { self.typed(a, around) }};\n",
+                }
+            }
+            s + "}\n"
+        },
+        shape.Enum(_, cs) => {
+            let mut s = "export type {name} ="
+            for c in cs {
+                s = s + "\n  | " + match c.payload {
+                    [] => "\"{c.name}\"",
+                    [a] => "\{ {c.name}: {self.typed(a, around)} }",
+                    ts => "\{ {c.name}: {self.tuple(ts, around)} }",
+                }
+            }
+            s + ";\n"
+        },
+        _ => "",
+    }
+    self.out[place] = text
+    name
+}
+
+// Whether two descriptions are of the same type. One type reads differently
+// from inside another that it holds, where `Again` stands for that one;
+// `assumed` are the names being compared already.
+fn same(a: shape.Type, around_a: Around, b: shape.Type, around_b: Around, assumed: List[Str]) -> Bool {
+    let a = named(a, around_a)
+    let b = named(b, around_b)
+    let all = |xs: List[shape.Type], ys: List[shape.Type], ia: Around, ib: Around, held: List[Str]| xs.len() == ys.len() && xs.zip(ys).all(|p| same(p.0, ia, p.1, ib, held))
+    match (a, b) {
+        (shape.Struct(n, fs), shape.Struct(m, gs)) => {
+            if n != m || fs.len() != gs.len() {
+                return false
+            }
+            if assumed.contains(n) {
+                return true
+            }
+            fs.zip(gs).all(|p| p.0.key == p.1.key && p.0.tags == p.1.tags) && all(fs.map(|f| f.ty), gs.map(|f| f.ty), inside(a, around_a), inside(b, around_b), assumed + [n])
+        },
+        (shape.Enum(n, cs), shape.Enum(m, ds)) => {
+            if n != m || cs.len() != ds.len() {
+                return false
+            }
+            if assumed.contains(n) {
+                return true
+            }
+            cs.zip(ds).all(|p| p.0.name == p.1.name && all(p.0.payload, p.1.payload, inside(a, around_a), inside(b, around_b), assumed + [n]))
+        },
+        (shape.List(xs), shape.List(ys)) | (shape.Option(xs), shape.Option(ys)) | (shape.Map(xs), shape.Map(ys)) | (shape.Tuple(xs), shape.Tuple(ys)) => all(xs, ys, around_a, around_b, assumed),
+        (shape.Simd(xs, n), shape.Simd(ys, m)) => n == m && all(xs, ys, around_a, around_b, assumed),
+        _ => a == b,
+    }
+}
+
+// Whether every field of a query may be left out.
+fn optional(t: shape.Type) -> Bool {
+    match t {
+        shape.Struct(_, fs) => shown(fs).all(|f| match f.ty {
+            shape.Option(_) => true,
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
+fn is_name(s: Str) -> Bool {
+    let b = s.bytes()
+    !b.is_empty() && !(b[0] >= 48 && b[0] <= 57) && b.all(|c| c == 95 || (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57))
+}
+
+// A path's parameter as a variable: JavaScript's words, and the names the
+// method uses itself, get a `_`.
+fn param(n: Str) -> Str {
+    let name = n.bytes().map(|b| if is_name("a" + bytes([b]).to_str()) { bytes([b]).to_str() } else { "_" }).join("")
+    let reserved = ["arguments", "await", "body", "break", "call", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "encodeURIComponent", "enum", "eval", "export", "extends", "false", "finally", "for", "function", "if", "implements", "import", "in", "init", "instanceof", "interface", "let", "new", "null", "package", "private", "protected", "public", "query", "return", "search", "static", "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while", "with", "yield"]
+    if reserved.contains(name) || !is_name(name) { "_" + name } else { name }
+}
+
+fn client_ts() -> Str {
+    """
+    /** An answer that is not the one a method promises. */
+    export class ApiError extends Error \{
+      readonly status: number;
+      constructor(status: number, message: string) \{
+        super(message);
+        this.name = "ApiError";
+        this.status = status;
+      \}
+    \}
+
+    export type Client = ReturnType<typeof client>;
+
+    /** The API at `base`: `init` goes with every request, and a method's own `init` over it. */
+    export function client(base = "", init: RequestInit = \{\}) \{
+      async function call<T>(method: string, path: string, own?: RequestInit, body?: unknown): Promise<T> \{
+        const headers = new Headers(init.headers);
+        new Headers(own?.headers).forEach((value, name) => headers.set(name, value));
+        const sent: RequestInit = \{ ...init, ...own, method, headers \};
+        if (body !== undefined) \{
+          headers.set("Content-Type", "application/json");
+          sent.body = JSON.stringify(body);
+        \}
+        const answer = await fetch(base.replace(/\\/$/, "") + path, sent);
+        if (!answer.ok) \{
+          const why = await answer.json().catch(() => null);
+          throw new ApiError(answer.status, typeof why?.error === "string" ? why.error : answer.statusText);
+        \}
+        return answer.status === 204 ? (undefined as T) : answer.json();
+      \}
+      return \{
+
+    """
+}
+
+fn search_ts() -> Str {
+    """
+    function search(query: object): string \{
+      const all = new URLSearchParams();
+      for (const [name, value] of Object.entries(query)) \{
+        for (const one of Array.isArray(value) ? value : [value]) \{
+          if (one !== undefined && one !== null) all.append(name, String(one));
+        \}
+      \}
+      const text = all.toString();
+      return text === "" ? "" : "?" + text;
+    \}
+
+    """
+}

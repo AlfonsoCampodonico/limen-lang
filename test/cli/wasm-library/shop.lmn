@@ -53,6 +53,12 @@ fn numbers(a: Int8, b: UInt64, c: Float32, d: Bytes, e: Array[Int16, 3], f: Map[
     (a, b, c, d, e, f, g)
 }
 
+// `xs` as they came, and how many bytes each has here.
+@export
+fn texts(xs: List[Str]) -> (List[Str], List[Int]) {
+    (xs, xs.map(|x| x.len()))
+}
+
 @export
 fn add(a: Int, b: Int) -> Int {
     a + b

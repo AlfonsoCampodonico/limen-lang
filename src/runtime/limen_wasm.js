@@ -117,6 +117,15 @@ const bool = {
 const str = {
   write(out, v) {
     if (typeof v !== "string") throw new Mismatch("a string", v);
+    // a short ASCII string is copied here: calling the encoder costs more
+    const n = v.length;
+    if (n < 64) {
+      const at = out.room(4 + n), to = out.bytes;
+      let i = 0;
+      for (let c; i < n && (c = v.charCodeAt(i)) < 128; i++) to[at + 4 + i] = c;
+      if (i === n) { out.view.setUint32(at, n, true); return; }
+      out.at = at;
+    }
     out.put(encoder.encode(v));
   },
   read(from) { return decoder.decode(from.take()); },

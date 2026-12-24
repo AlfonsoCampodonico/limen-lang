@@ -619,6 +619,7 @@ for name, caps, why in [("http", ["net", "listen", "clock"], "server time limits
                         ("crypto", ["rand"], "keys and nonces"),
                         ("password", ["rand"], "salts"),
                         ("session", ["rand", "clock"], "ids, when they end"),
+                        ("api", [], ""),
                         ("redis", ["net"], ""),
                         ("kube", ["net", "listen", "fs", "env", "exec", "clock", "rand"], "the service account and the API server's address, a kubeconfig's exec plugin, the wait before a watch is tried again, and kube.fake's server in tests"),
                         ("http2", ["net", "listen", "clock"], "the server, deadlines"),

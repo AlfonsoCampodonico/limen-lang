@@ -1,0 +1,42 @@
+// Pages of other origins (cors) and compressed answers (gzipped).
+use compress
+use http
+
+fn ask(method: Str, headers: List[(Str, Str)]) -> http.Request {
+    http.new_request(method, "/", headers.map(|h| http.Header { name: h.0, value: h.1 }))
+}
+
+fn main(root: Root) {
+    let say = |r: http.Response| root.stdout.print("{r.status} {r.headers.map(|h| h.name + ": " + h.value).join(" | ")} [{r.body}]")
+    let app = |_: http.Request| http.json(200, "1")
+    let one = http.cors(app, ["https://a.example"], credentials: true, expose: ["ETag"])
+    let any = http.cors(app, ["*"])
+    let a = ("Origin", "https://a.example")
+    say(one(ask("GET", [])))
+    say(one(ask("GET", [a])))
+    say(one(ask("GET", [("Origin", "https://b.example")])))
+    say(one(ask("OPTIONS", [a, ("Access-Control-Request-Method", "PUT"), ("Access-Control-Request-Headers", "content-type,x-a")])))
+    say(one(ask("OPTIONS", [("Origin", "https://b.example"), ("Access-Control-Request-Method", "PUT")])))
+    say(one(ask("OPTIONS", [a])))
+    say(any(ask("GET", [a])))
+    say(any(ask("GET", [])))
+    root.stdout.print("{catch(|| http.cors(app, ["*"], credentials: true)).is_err()} {["https://a.example/", "a.example", "https://"].map(|o| catch(|| http.cors(app, [o])).is_err())}")
+
+    let long = "123456789".split("").flat_map(|a| "0123456789".split("").map(|b| "é1234567{a}{b}")).join("").replace("1", "1 1")
+    let zip = |kind: Str, more: List[(Str, Str)], accept: Str| {
+        let r = http.gzipped(|_| http.respond(200, [http.Header { name: "Content-Type", value: kind }] + more.map(|h| http.Header { name: h.0, value: h.1 }), long))(ask("GET", [("Accept-Encoding", accept)]))
+        let back = compress.gunzip(r.body.to_bytes(), 10000).map(|b| b == long.to_bytes())
+        root.stdout.print("{r.headers.map(|h| h.name + ": " + h.value).join(" | ")} {back == Ok(true)} {r.body == long}")
+    }
+    zip("application/json", [("ETag", "\"x\"")], "gzip, deflate, br")
+    zip("text/html; charset=utf-8", [("ETag", "W/\"x\"")], "*")
+    zip("image/svg+xml", [], "br;q=1.0, GZIP;q=0.5")
+    zip("application/json", [], "")
+    zip("application/json", [], "gzip;q=0, *")
+    zip("application/json", [], "*;q=0.0")
+    zip("image/png", [], "gzip")
+    zip("text/event-stream", [], "gzip")
+    zip("text/css", [("Content-Encoding", "br")], "gzip")
+    zip("text/css", [("Cache-Control", "public, no-transform")], "gzip")
+    say(http.gzipped(app)(ask("GET", [("Accept-Encoding", "gzip")])))
+}
