@@ -1,0 +1,15 @@
+{
+  "kind": "steps",
+  "steps": [
+    {"name": "test-grants-none", "run": ["sh", "-c", "limen test reach.lmn"], "exit": 0, "stdout_has": ["ok    asks for nothing", "skip  the network (needs net=...: [test] in limen.toml, or --grant)", "skip  the environment (needs env=...", "1 test, 0 failed, 2 skipped"]},
+    {"name": "test-grants-json", "run": ["sh", "-c", "limen test reach.lmn --json"], "exit": 0, "stdout_has": ["\"name\":\"the network\",\"ok\":true,\"skipped\":true,\"needs\":\"net\""]},
+    {"name": "test-grants-not-the-programs", "run": ["sh", "-c", "cp program.toml limen.toml && limen test reach.lmn"], "exit": 0, "stdout_has": ["1 test, 0 failed, 2 skipped"]},
+    {"name": "test-grants-flags", "run": ["sh", "-c", "LIMEN_TEST_WORD=tea limen test reach.lmn --grant net=127.0.0.1:1 --grant env=LIMEN_TEST_WORD"], "exit": 0, "stdout_has": ["3 tests, 0 failed ("]},
+    {"name": "test-grants-table", "run": ["sh", "-c", "cp tests.toml limen.toml && LIMEN_TEST_WORD=tea limen test reach.lmn && LIMEN_TEST_WORD=tea limen test reach.lmn"], "exit": 0, "stdout_has": ["3 tests, 0 failed ("]},
+    {"name": "test-grants-fails", "run": ["sh", "-c", "LIMEN_TEST_WORD=milk limen test reach.lmn"], "exit": 1, "stdout_has": ["FAIL  the environment", "3 tests, 1 failed"]},
+    {"name": "test-grants-bad-flag", "run": ["sh", "-c", "limen test reach.lmn --grant fs=."], "exit": 2, "stderr_has": ["test takes --grant net=HOST and --grant env=NAME"]},
+    {"name": "test-grants-bad-table", "run": ["sh", "-c", "cp bad.toml limen.toml && limen test reach.lmn; s=$?; rm limen.toml; exit $s"], "exit": 1, "stderr_has": ["[test] takes `net` and `env`"]},
+    {"name": "test-grants-wrong", "run": ["limen", "check", "--json", "wrong.lmn"], "exit": 1, "codes": ["E0306", "E0306", "E0306", "E0306"], "diags_say": ["a test on virtual time cannot take the real `Net`", "only once"]},
+    {"name": "test-grants-fmt", "run": ["limen", "fmt", "--check", "reach.lmn"], "exit": 0}
+  ]
+}

@@ -1,0 +1,45 @@
+// `postgres.scratch`: a database for each test, gone when it ends. Run by
+// databases.sh, with the server's address in TEST_POSTGRES.
+use postgres
+
+fn count(db: postgres.Db) -> Int {
+    let row = db.query_one(postgres"SELECT count(*) AS n FROM pg_database WHERE datname LIKE 'limen_test_%'") ?? None
+    row.flat_map(|r| r.int("n")) ?? -1
+}
+
+test "a database of its own, dropped at the end" (net: Net, env: Env, rand: Rand) {
+    let server = env.get("TEST_POSTGRES") ?? panic("no TEST_POSTGRES")
+    let outside = postgres.connect(net, rand, server) ?? panic("no server")
+    let seen = shared([])
+    for _ in 0..<2 {
+        postgres.scratch(net, rand, server, |address| {
+            assert_eq(count(outside), 1)
+            seen.update(|s| s + [address])
+            // connections left open don't keep the database
+            let pool = postgres.pool(net, rand, address, 2) ?? panic("no pool")
+            let made = postgres.using(pool, |db| db.exec(postgres"CREATE TABLE t (id INT CHECK (id > 0)); INSERT INTO t VALUES (1)"))
+            assert(made.is_ok())
+            assert(postgres.using(pool, |db| db.exec(postgres"INSERT INTO t VALUES ({0})")).is_err())
+        })
+        assert_eq(count(outside), 0)
+    }
+    assert(seen.get()[0] != seen.get()[1])
+}
+
+test "dropped when the test panics" (net: Net, env: Env, rand: Rand) {
+    let server = env.get("TEST_POSTGRES") ?? panic("no TEST_POSTGRES")
+    let outside = postgres.connect(net, rand, server) ?? panic("no server")
+    let end = catch(|| postgres.scratch(net, rand, server, |address| panic("on purpose")))
+    assert_eq(end, Err("on purpose"))
+    assert_eq(count(outside), 0)
+}
+
+test "one left behind is dropped a day later" (net: Net, env: Env, rand: Rand) {
+    let server = env.get("TEST_POSTGRES") ?? panic("no TEST_POSTGRES")
+    let outside = postgres.connect(net, rand, server) ?? panic("no server")
+    let _ = outside.exec(postgres"CREATE DATABASE limen_test_1000_0a") ?? panic("not made")
+    let _ = outside.exec(postgres"CREATE DATABASE limen_test_mine") ?? panic("not made")
+    postgres.scratch(net, rand, server, |address| assert_eq(count(outside), 2))
+    assert_eq(count(outside), 1)
+    let _ = outside.exec(postgres"DROP DATABASE limen_test_mine")
+}
