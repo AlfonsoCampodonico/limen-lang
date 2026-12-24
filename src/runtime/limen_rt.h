@@ -2218,6 +2218,7 @@ typedef struct WBlock {
   WStr *res;                            /* a Str result, copied on the pool thread */
   int stoppable;                        /* the call watches `stop`: a cancelled task sets it and waits for the call to end */
   int stop;
+  int heavy;                            /* it takes a core and much memory: only as many run at once as there are cores (w_bl_put) */
 } WBlock;
 extern pthread_mutex_t w_bl_mu;
 extern pthread_cond_t w_bl_cv;
