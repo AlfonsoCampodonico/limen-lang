@@ -4326,6 +4326,10 @@ W_RT WFiber *w_spin(WWorker *w, int is_main, int counted, int *looked) {
       if ((f = w_poll_net(w))) break;
     }
   }
+  /* The last look is at all there is, however the time above went by (this
+     thread may not have run for all of it): a task that a worker cannot come
+     to is found by nobody else, as whoever queued it left it to this one. */
+  if (!f && w_any_work() && !(is_main && __atomic_load_n(&w_main_done, __ATOMIC_ACQUIRE))) f = w_find_work(w, 2);
   w->spin_ns = f ? W_SPIN_NS : w->spin_ns > W_SPIN_TOLD_NS ? w->spin_ns / 2 : 0;
   __atomic_fetch_sub(&w_nspinning, 1, __ATOMIC_SEQ_CST);
   /* it found work while others skipped waking anyone: if there is more,
