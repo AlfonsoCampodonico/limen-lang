@@ -63,6 +63,14 @@ fn run(o: reconcile.Operator, k: kube.Client, lease: kube.Lease, listener: Liste
         let (outcome, _) = r?
         Ok(outcome)
     }
+    // what most passes wait for is servers that come and go, which their
+    // StatefulSet or Deployment counts: the pods are not the cluster's own
+    let mine = cluster_parts.cluster_label()
+    let watches = [
+        kube.watch(cluster.vitessclusters()),
+        kube.owned(k8s.statefulsets().labelled(mine), "VitessCluster"),
+        kube.owned(k8s.deployments().labelled(mine), "VitessCluster"),
+    ]
     let quit: Chan[()] = channel(0)
     let ended: Shared[Result[(), IoError]] = shared(Ok(()))
     let _ = group g interleaved {
@@ -73,29 +81,8 @@ fn run(o: reconcile.Operator, k: kube.Client, lease: kube.Lease, listener: Liste
                 (o.log)("metrics: {e.message()}")
             }
         })
-        ended.set(operate(o, k, lease, leading, stop, sync))
+        ended.set(k.operate(watches, o.clock, o.rand, stop, o.log, sync, lease: Some(lease), max_ms: 1min, leading: Some(|now| leading.set(if now { 1.0 } else { 0.0 }))))
         quit.close()
     }
     ended.get()
-}
-
-// `k.operate` waits to lead too, but does not say when it does: the gauge
-// is why this waits first.
-fn operate(o: reconcile.Operator, client: kube.Client, first: kube.Lease, leading: metrics.Gauge, stop: Chan[()], sync: fn(kube.Client, Str, Str) -> Result[kube.Outcome, dyn Error]) -> Result[(), IoError] {
-    let mut k = client
-    let mut lease = first
-    if !k.wait_to_lead(mut lease, o.clock, stop, o.log) {
-        return Ok(())
-    }
-    leading.set(1.0)
-    defer leading.set(0.0)
-    // what most passes wait for is servers that come and go, which their
-    // StatefulSet or Deployment counts: the pods are not the cluster's own
-    let mine = cluster_parts.cluster_label()
-    let watches = [
-        kube.watch(cluster.vitessclusters()),
-        kube.owned(k8s.statefulsets().labelled(mine), "VitessCluster"),
-        kube.owned(k8s.deployments().labelled(mine), "VitessCluster"),
-    ]
-    k.operate(watches, o.clock, o.rand, stop, o.log, sync, lease: Some(lease))
 }

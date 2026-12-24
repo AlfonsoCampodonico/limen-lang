@@ -314,8 +314,8 @@ kubeconfig.
 - A whole operator in one call (done): `k.operate` waits to lead, follows the
   collections, hands the work to `sync` and stops in the right order. The
   site and Vitess operators use it; the database operator keeps an
-  arrangement of its own, for its metrics. Open in it: saying when it leads,
-  for a gauge, and a choice of the longest backoff, as `kube.work` has.
+  arrangement of its own, for its metrics. `operate` says when it leads, for
+  a gauge, and takes a longest backoff.
 - Projects to start from (done): `limen new DIR --operator` writes an operator
   with its resource, permissions and image, and `limen new DIR --api` a JSON
   API over Postgres, also with what runs it in a cluster.
