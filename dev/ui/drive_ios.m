@@ -116,7 +116,7 @@ static void act(const char *c) {
     return;
   }
   if (c[0] == 'y') { [first.screens[ui_at(first)] popViewControllerAnimated:YES]; return; }
-  if (c[0] == 'n') {
+  if (c[0] == 'n' && c[1] != 'v') {
     if (c[1] == '1') [ui_scene.delegate sceneDidEnterBackground:ui_scene]; else [ui_scene.delegate sceneWillEnterForeground:ui_scene];
     return;
   }
