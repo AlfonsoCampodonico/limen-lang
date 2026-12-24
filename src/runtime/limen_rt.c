@@ -74,7 +74,8 @@
 #define W_CHUNK_BYTES 65536
 #define W_CHUNK_KEEP 128   /* chunks (8 MB) an empty arena keeps for the next task... */
 #define W_CHUNK_IDLE 8     /* ...and one with a newer idle arena before it */
-#define W_ARENA_KEEP 8     /* idle arenas a thread keeps, if the others are empty */
+#define W_ARENA_KEEP 8     /* idle arenas a thread keeps, before it shares half of them */
+#define W_ARENA_SHARED 32  /* idle arenas all threads share, if the others are empty */
 #define W_FREED (-1)       /* the kind of an arena's free block, for w_arena_sweep */
 typedef struct WChunk { struct WArena *arena; struct WChunk *next; char *end; int64_t pad; } WChunk;   /* aligned to its size; end: where its blocks end, once it is full */
 struct WArena {
@@ -279,18 +280,57 @@ static void w_arena_sweep(struct WArena *a, int over) {
   a->p = kept ? kept->end : NULL; a->e = kept ? (char *)kept + W_CHUNK_BYTES : NULL;
   a->sweep_at = a->chunks * 2;
 }
-/* The idle arenas of threads that ended, for any thread to take */
-static struct WArena *w_arena_orphans;
+/* The idle arenas of no thread, for any to take. A task that waits may go on
+   in another thread, which then has the arena when it closes. So a thread
+   that mostly ends requests gets more arenas than it opens, and one that
+   mostly starts them has to find them again here. */
+static struct { pthread_mutex_t mu; struct WArena *first, **last; int64_t n; } w_arena_idle = { PTHREAD_MUTEX_INITIALIZER, NULL, NULL, 0 };
+/* All of these with w_arena_idle.mu held. */
+static void w_arena_idle_add(struct WArena *a) {
+  a->next = NULL;
+  if (w_arena_idle.first) *w_arena_idle.last = a; else __atomic_store_n(&w_arena_idle.first, a, __ATOMIC_RELAXED);
+  w_arena_idle.last = &a->next;
+  __atomic_store_n(&w_arena_idle.n, w_arena_idle.n + 1, __ATOMIC_RELAXED);
+}
+static struct WArena *w_arena_idle_pop(void) {
+  struct WArena *a = w_arena_idle.first;
+  if (!a) return NULL;
+  __atomic_store_n(&w_arena_idle.first, a->next, __ATOMIC_RELAXED);
+  __atomic_store_n(&w_arena_idle.n, w_arena_idle.n - 1, __ATOMIC_RELAXED);
+  return a;
+}
+/* Give back what is empty of the first `look`, while there are too many.
+   The others go to the end, so the next look is at others. */
+static void w_arena_idle_trim(int look) {
+  while (look-- > 0 && w_arena_idle.n > W_ARENA_SHARED) {
+    struct WArena *a = w_arena_idle_pop();
+    w_arena_take_remote(a);
+    if (a->live) w_arena_idle_add(a); else w_arena_destroy(a);
+  }
+}
 static void w_arenas_orphan(WStacks *s) {
+  pthread_mutex_lock(&w_arena_idle.mu);
   for (struct WArena *a = s->arenas, *n; a; a = n) {
     n = a->next;
     w_arena_take_remote(a);
-    if (!a->live) { w_arena_destroy(a); continue; }
-    pthread_mutex_lock(&w_stk_mu);
-    a->next = w_arena_orphans; __atomic_store_n(&w_arena_orphans, a, __ATOMIC_RELAXED);
-    pthread_mutex_unlock(&w_stk_mu);
+    if (a->live) w_arena_idle_add(a); else w_arena_destroy(a);
   }
-  s->arenas = NULL;
+  pthread_mutex_unlock(&w_arena_idle.mu);
+  s->arenas = NULL; s->arenas_n = 0;
+}
+/* This thread has too many: the half it used last stays */
+__attribute__((noinline)) static void w_arenas_share(WStacks *s) {
+  struct WArena **at = &s->arenas, *a;
+  for (int i = 0; i < W_ARENA_KEEP / 2; i++) at = &(*at)->next;
+  a = *at; *at = NULL; s->arenas_n = W_ARENA_KEEP / 2;
+  for (struct WArena *b = a; b; b = b->next) {
+    w_arena_take_remote(b);
+    if (!b->live) w_arena_reset(b, W_CHUNK_IDLE);
+  }
+  pthread_mutex_lock(&w_arena_idle.mu);
+  for (struct WArena *n; a; a = n) { n = a->next; w_arena_idle_add(a); }
+  w_arena_idle_trim(W_ARENA_KEEP * 2);
+  pthread_mutex_unlock(&w_arena_idle.mu);
 }
 /* Open an arena for the running task, inside the one it may have open. */
 W_TLS_FN void w_arena_open(void) {
@@ -298,10 +338,10 @@ W_TLS_FN void w_arena_open(void) {
   WFiber *f = s->self->current;
   struct WArena *a = s->arenas;
   if (a) { s->arenas = a->next; s->arenas_n--; }
-  else if (__atomic_load_n(&w_arena_orphans, __ATOMIC_RELAXED)) {
-    pthread_mutex_lock(&w_stk_mu);
-    if ((a = w_arena_orphans)) __atomic_store_n(&w_arena_orphans, a->next, __ATOMIC_RELAXED);
-    pthread_mutex_unlock(&w_stk_mu);
+  else if (__atomic_load_n(&w_arena_idle.first, __ATOMIC_RELAXED)) {
+    pthread_mutex_lock(&w_arena_idle.mu);
+    a = w_arena_idle_pop();
+    pthread_mutex_unlock(&w_arena_idle.mu);
   }
   if (!a) {
     a = (struct WArena *)calloc(1, sizeof *a);
@@ -311,14 +351,9 @@ W_TLS_FN void w_arena_open(void) {
   if (!a->live) w_arena_reset(a, W_CHUNK_KEEP); else w_arena_sweep(a, W_CHUNK_IDLE);
   a->next = f->arena; f->arena = s->arena = a;
   /* after many tasks at once: give an empty one back each time */
-  if (s->arenas_n > W_ARENA_KEEP) {
-    struct WArena **at = &s->arenas;
-    for (int i = 0; i < W_ARENA_KEEP && *at; i++) {
-      struct WArena *d = *at;
-      w_arena_take_remote(d);
-      if (!d->live) { *at = d->next; s->arenas_n--; w_arena_destroy(d); break; }
-      at = &d->next;
-    }
+  if (__atomic_load_n(&w_arena_idle.n, __ATOMIC_RELAXED) > W_ARENA_SHARED && pthread_mutex_trylock(&w_arena_idle.mu) == 0) {
+    w_arena_idle_trim(1);
+    pthread_mutex_unlock(&w_arena_idle.mu);
   }
 }
 W_TLS_FN void w_arena_close(void) {
@@ -333,7 +368,8 @@ W_TLS_FN void w_arena_close(void) {
     w_arena_take_remote(b);
     if (!b->live) w_arena_reset(b, W_CHUNK_IDLE);
   }
-  a->next = s->arenas; s->arenas = a; s->arenas_n++;
+  a->next = s->arenas; s->arenas = a;
+  if (++s->arenas_n > W_ARENA_KEEP) w_arenas_share(s);
 }
 #else
 static void w_arenas_orphan(WStacks *s) { (void)s; }

@@ -175,14 +175,6 @@ fn store(self: Setting, fs: Fs) -> Option[fetched.Store] {
     }
 }
 
-fn has_openssl(self: Setting, fs: Fs) -> Bool {
-    match (self.own_openssl(fs), self.store(fs)) {
-        (Some(lib), Some(s)) => s.has(fs, lib),
-        (Some(_), None) => false,
-        _ => true,
-    }
-}
-
 // Have what a program that may use TLS links: a target's OpenSSL.
 fn get_openssl(self: Builder) -> Result[(), Str] {
     let (n, fs) = (self.setting, self.fs)
@@ -2472,8 +2464,8 @@ fn compiled(self: Builder, dir: Str, plan: List[Got], entries: List[(Str, Str)],
         jobs.push(obj_argv(f, o) + include)
         made.push((o, key))
     }
-    if tls && !n.has_openssl(fs) {
-        // the whole-program build gets it, or says why it cannot
+    if tls && self.get_openssl().is_err() {
+        // the whole-program build says why
         return None
     }
     // the runtime, which comes with `limen` or is compiled once
