@@ -1467,7 +1467,7 @@ fn lower_call(mut self: Lx, e: ast.Expr, callee: ast.Expr, args: List[ast.Expr],
         EVar(n) => {
             let no_local = self.not_local(n)
             if no_local && !self.ro.fns.contains(n) {
-                match n {
+                match builtins.written(n) {
                     "assert" => {
                         let c = self.lower(args[0])
                         let fail = self.panic_block(AStr("assertion failed"), sp)
@@ -1508,7 +1508,7 @@ fn lower_call(mut self: Lx, e: ast.Expr, callee: ast.Expr, args: List[ast.Expr],
                         }
                         return self.tmp(ty, Catch(c, inner))
                     },
-                    "keep" | "#keep" => {
+                    "keep" => {
                         let x = self.lower(args[0])
                         return self.tmp(TUnit, Prim("keep", self.tyof(args[0]), [x], sp))
                     },

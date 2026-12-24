@@ -1,0 +1,68 @@
+// The main file's functions with the names of built-in ones: its own calls
+// reach them, and the calls of a module, of the standard library and of the
+// built-in methods written in Limen still reach the built-in ones.
+use arena
+use helper
+use json
+
+fn panic(x: Str) -> Str { "own panic {x}" }
+
+fn channel(name: Str) -> Str { "own channel {name}" }
+
+fn atomic(x: Str) -> Str { "own atomic {x}" }
+
+fn shared(x: Str) -> Str { "own shared {x}" }
+
+fn assert(x: Str) -> Str { "own assert {x}" }
+
+fn assert_eq(x: Str) -> Str { "own assert_eq {x}" }
+
+fn map(x: Str) -> Str { "own map {x}" }
+
+fn catch(x: Str) -> Str { "own catch {x}" }
+
+fn bytes(x: Str) -> Str { "own bytes {x}" }
+
+fn bytes_of(x: Str) -> Str { "own bytes_of {x}" }
+
+fn keep(x: Str) -> Str { "own keep {x}" }
+
+fn embed(x: Str) -> Str { "own embed {x}" }
+
+fn embed_bytes(x: Str) -> Str { "own embed_bytes {x}" }
+
+fn embed_dir(x: Str) -> Str { "own embed_dir {x}" }
+
+fn default(x: Str) -> Str { "own default {x}" }
+
+fn splat(x: Str) -> Str { "own splat {x}" }
+
+fn simd(x: Str) -> Str { "own simd {x}" }
+
+// derived code calls the built-in `map()`
+@derive(default, eq)
+struct Job {
+    name: Str,
+    labels: Map[Str, Int],
+}
+
+// and so do contracts `panic`
+fn third(n: Int) -> Int
+    requires n % 3 == 0
+{
+    n / 3
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    for line in [panic("a"), channel("b"), atomic("c"), shared("d"), assert("e"), assert_eq("f"), map("g"), catch("h"), bytes("i"), bytes_of("j"), keep("k"), embed("l"), embed_bytes("m"), embed_dir("n"), default("o"), splat("p"), simd("q")] {
+        out.print(line)
+    }
+    let f = channel
+    out.print(f("as a value"))
+    out.print(helper.all())
+    out.print("{helper.first([4])} {helper.half(8)} {third(9)}")
+    out.print("{[1, 1, 2].distinct()} {[1, 2, 3].group_by(|x| x % 2)}")
+    let job: Result[Job, Str] = json.decode("\{\"name\": \"x\", \"labels\": \{\"a\": 1}}")
+    out.print("{job}")
+}

@@ -131,7 +131,7 @@ pub fn default_of(t: Tables, gen: List[Str], seen: List[Str], sp: ast.Span, ty: 
         TyName("Str", []) => Ok(ex(sp, EStr([]))),
         TyName("Bytes", []) => Ok(ex(sp, EMethod(ex(sp, EStr([])), "to_bytes", sp, []))),
         TyName("List", [_]) => Ok(ex(sp, EList([]))),
-        TyName("Map", [_, _]) => Ok(ex(sp, ECall(ex(sp, EVar("map")), []))),
+        TyName("Map", [_, _]) => Ok(ex(sp, ECall(ex(sp, EVar("#map")), []))),
         TyName("Option", [_]) => Ok(ex(sp, EField(ex(sp, EVar("Option")), "None", sp))),
         TyName(n, args) if ast.is_tuple_name(n) => {
             let mut fields: List[ast.FieldInit] = []
@@ -646,7 +646,7 @@ fn show_expr(e: ast.Expr) -> Str {
         EStr(_) => "\"\{self}\"",
         EList(_) => "[]",
         ECall(f, _) => match f.desc {
-            EVar("map") => "map()",
+            EVar("#map") => "map()",
             _ => "default()",
         },
         EMethod(x, m, _, _) => show_expr(x) + "." + m + "()",

@@ -1304,7 +1304,7 @@ fn read_body(g0: Gen, t: types.Ty, tt: ast.TyExpr) -> Result[(ast.Block, Gen), F
             let start = var_(g, "going", None, call(g, jf(g, "enter"), [r, num(g, 123), num(g, 125)]))
             // a key that is there twice
             let check = do_(g, call(g, jf(g, "all_there"), [r, ex(g, EMethod(var(g, "out"), "len", g.sp, [])), var(g, "n")]))
-            Ok((block([var_(g, "out", Some(tt), call(g, "map", [])), var_(g, "n", None, num(g, 0)), start, loop, check], var(g, "out")), g))
+            Ok((block([var_(g, "out", Some(tt), call(g, "#map", [])), var_(g, "n", None, num(g, 0)), start, loop, check], var(g, "out")), g))
         },
         TNamed(n, args) if ast.is_tuple_name(n) => {
             let (ss, es, g) = read_items(g, args)?
@@ -1334,7 +1334,7 @@ fn read_body(g0: Gen, t: types.Ty, tt: ast.TyExpr) -> Result[(ast.Block, Gen), F
                     TNamed("Option", _) => (none, true),
                     TNamed(v, []) if v == jf(g, g.vt) => (call(g, jf(g, "nothing"), []), true),
                     TList(_) => (ex(g, EList([])), false),
-                    TMap(..) => (call(g, "map", []), false),
+                    TMap(..) => (call(g, "#map", []), false),
                     TStr => (text(g, ""), false),
                     TBool => (ex(g, EBool(false)), false),
                     TFloat | TFloat32 => (ex(g, EFloat(0.0)), false),
@@ -2542,7 +2542,7 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
     // too, after the value's receiver, as in OCaml's rewritten tree
     // in the tree. Only the expressions looked at below are kept, each with
     // its place in the walk, since most are neither a use nor a value
-    let fn_names = json_fns + yaml_fns + toml_fns + proto_fns + row_fns.flat_map(|ns| ns) + (shape_of.map(|n| [n]) ?? []) + ["default"]
+    let fn_names = json_fns + yaml_fns + toml_fns + proto_fns + row_fns.flat_map(|ns| ns) + (shape_of.map(|n| [n]) ?? []) + ["default", "#default"]
     let mut raw: List[(Int, ast.Expr)] = []
     let mut at = 0
     // the dependencies' functions, whether something names each, and where
@@ -2673,7 +2673,7 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
                 }
             },
             // `default()`: pointed at the function of the type expected there
-            EVar("default") if is_default(c, e) => {
+            EVar("default" | "#default") if is_default(c, e) => {
                 found = true
                 let say = "say the type: `let c: Config = default()`"
                 let t = c.state.subst.repr(c.state.insts.get(e.id).map(|x| x[0].1) ?? TErr)

@@ -290,6 +290,7 @@ fn checking(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: L
     let methods_file = prelude_file + 1
     let files = files + [diag.Source { path: prelude.file_name(), text: prelude.text() }, diag.Source { path: prelude.methods_name(), text: methods }]
     let (pre, next_id) = prelude.items(prelude_file, methods, methods_file, next_id)
+    let pre = if items.any(is_named_builtin) { rewrite_with(builtin_calls(pre), pre) } else { pre }
     // a method is for its type's platforms, unless it says (SPEC 4, Platforms)
     let items = platforms.inherit(items)
     let mut cx = env.empty_cx(files, prelude_file, methods_file, forwarders, outside)
@@ -2912,6 +2913,33 @@ pub fn rewrite_items(st: env.State, items: List[ast.Item]) -> List[ast.Item] {
 // `items` with the expressions `rw` names given new forms.
 pub fn rewrite_with(rw: Map[Int, ast.ExprDesc], items: List[ast.Item]) -> List[ast.Item] {
     items.map(|i| rewritten_item(rw, i))
+}
+
+// Is `i` a function of the main file with a built-in function's name?
+fn is_named_builtin(i: ast.Item) -> Bool {
+    match i {
+        IFn(d) => builtins.functions().contains(d.name),
+        _ => false,
+    }
+}
+
+// The names of the built-in functions that `items`, the prelude's, call,
+// marked (builtins.marked): the main file has a function with such a name,
+// and it is not the one they mean.
+fn builtin_calls(items: List[ast.Item]) -> Map[Int, ast.ExprDesc] {
+    let mut rw: Map[Int, ast.ExprDesc] = map()
+    for e in items.flat_map(walk.item) {
+        match e.desc {
+            ECall(callee, _) => match callee.desc {
+                EVar(n) if builtins.functions().contains(n) => {
+                    rw[callee.id] = EVar(builtins.marked(n))
+                },
+                _ => {},
+            },
+            _ => {},
+        }
+    }
+    rw
 }
 
 // Whether an item's body is checked even in a file left unchecked: another

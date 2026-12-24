@@ -26,6 +26,7 @@
 // an `if` from its `else` back to its condition, and a call's arguments
 // before its callee. The temporaries are numbered in that order too.
 use ast
+use builtins
 use diag
 use embeds
 use release
@@ -813,6 +814,9 @@ pub fn expr(mut st: State, cx: Context, locals: List[Str], e: ast.Expr) -> ast.E
             }
             match cx.own.get(n) {
                 Some(IFn(_)) => set(e, EVar(qual(cx.module, n))),
+                // the main file's functions keep their names, so a module
+                // says that it means the built-in one
+                _ if cx.module.name != "" && !is_module(cx, locals, n) && builtins.functions().contains(n) => set(e, EVar(builtins.marked(n))),
                 _ => {
                     if !is_module(cx, locals, n) {
                         return e
@@ -1441,7 +1445,7 @@ fn file_map(mut st: State, e: ast.Expr, files: List[(Str, Str)]) -> ast.Expr {
         pairs.push(st.node(EStruct(ast.tuple_name(2), sp, fields), sp))
     }
     let list = st.node(EList(pairs), sp)
-    let callee = st.node(EVar("map"), sp)
+    let callee = st.node(EVar("#map"), sp)
     set(e, ECall(callee, [list]))
 }
 

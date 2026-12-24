@@ -1,0 +1,45 @@
+// Calls the built-in functions by their bare names, whatever functions
+// the main file has under them.
+@derive(default, eq)
+pub struct Config {
+    pub port: Int,
+    pub tags: Map[Str, Int],
+}
+
+pub fn all() -> Str {
+    let ch: Chan[Int] = channel(2)
+    ch.send(7)
+    let got = ch.recv() ?? 0
+    let n = atomic(3)
+    let s = shared([1, 2])
+    let mut m: Map[Str, Int] = map()
+    m["a"] = 1
+    let pairs = map([("b", 2)])
+    let bs = bytes([104, 105])
+    let same = bytes_of(65, 3)
+    let caught: Result[Int, Str] = catch(|| panic("helper"))
+    let c: Config = default()
+    let v: Simd[Int, 4] = splat(2)
+    let a: Array[Int, 4] = [1, 2, 3, 4]
+    let w = simd(a)
+    keep(got)
+    assert(got == 7)
+    assert_eq(c.port, 0)
+    let text = embed("note.txt").trim()
+    let raw = embed_bytes("note.txt").len()
+    let dir = embed_dir("files").len()
+    "{got} {n.get()} {s.get()} {m} {pairs} {bs.to_str()} {same.to_str()} {caught} {c.tags.len()} {(v + w).sum()} {text} {raw} {dir}"
+}
+
+pub fn first(xs: List[Int]) -> Int {
+    let Some(x) = xs.first() else {
+        panic("no first")
+    }
+    x
+}
+
+pub fn half(n: Int) -> Int
+    requires n % 2 == 0
+{
+    n / 2
+}

@@ -2154,6 +2154,8 @@ A sum or a minimum is in a fixed lane order, so it gives the same result everywh
 | `embed_bytes("path")` | `Bytes`: the file's contents, read when the program is compiled |
 | `embed_dir("path")` | `Map[Str, Bytes]`: every file under a directory, by its path inside it (`"css/site.css"`), read when the program is compiled |
 
+A function or variable of your own with one of these names is the one called in its scope: a function in its file, a variable in its block. Other files, the modules a file uses, the standard library and the built-in methods still call the built-in one.
+
 **Embedding files.** `embed`, `embed_bytes` and `embed_dir` read files at compile time and put its contents into the program as a literal, so a program that serves its own page or assets needs no `Fs`:
 
 ```
