@@ -1,0 +1,9 @@
+use hidden
+
+pub struct Client {
+    pub region: Str,
+}
+
+pub fn client(region: Str) -> Client {
+    Client { region: region + "-" + hidden.key() }
+}

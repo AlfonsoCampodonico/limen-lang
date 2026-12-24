@@ -1,0 +1,3 @@
+[package]
+name = "cloud"
+modules = ["s3", "util/dates"]

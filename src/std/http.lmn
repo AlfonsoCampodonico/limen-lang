@@ -1393,7 +1393,10 @@ fn target(text: Str) -> Result[Target, IoError] {
     let port = u.port ?? if tls { 443 } else { 80 }
     let path = if u.path == "" { "/" } else { u.path }
     let query = if u.query == "" { "" } else { "?" + u.query }
-    Ok(Target { tls, addr: "{host}:{port}", host, path: path + query })
+    let addr = "{host}:{port}"
+    // the port too, unless the scheme says it already (RFC 9110, 7.2)
+    let shown = if port == (if tls { 443 } else { 80 }) { host } else { addr }
+    Ok(Target { tls, addr, host: shown, path: path + query })
 }
 
 // A response's status line and headers, and the bytes read after them.

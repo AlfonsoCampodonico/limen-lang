@@ -1,0 +1,20 @@
+use cloud
+use hidden
+use util/dates
+
+pub struct Bucket {
+    pub of: cloud.Client,
+    pub name: Str,
+}
+
+pub fn bucket(of: cloud.Client, name: Str) -> Bucket {
+    Bucket { of, name: name + "." + hidden.key() }
+}
+
+pub fn show(out: Stdout, b: Bucket) {
+    out.print("{b.name} {dates.year(1)}")
+}
+
+pub fn here() -> Int {
+    2
+}

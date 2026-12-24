@@ -1,0 +1,6 @@
+use cloud
+use cloud/hidden
+
+fn main(root: Root) {
+    root.stdout.print(hidden.key())
+}

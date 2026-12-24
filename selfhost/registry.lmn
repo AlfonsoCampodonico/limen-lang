@@ -303,7 +303,14 @@ pub fn examine(cx: Ctx, deps: List[package.Dep], name: Str) -> Result[Examined, 
     gitdeps.make_dirs(fs, cx.place.locate(work))
     let toml = "[dependencies]\n" + deps.map(|d| "{d.name} = \{ path = {quote(d.dir)} \}\n").join("")
     let main = paths.concat(work, "main.lmn")
-    let wrote = fs.write(cx.place.locate(paths.concat(work, "limen.toml")), toml).flat_map(|_| fs.write(cx.place.locate(main), "use {name}\n\nfn main(root: Root) \{\n}\n"))
+    // the modules it lets others use count as its own module does
+    let own = deps.find(|d| d.name == name).flat_map(|d| {
+        let toml = paths.concat(d.dir, "limen.toml")
+        let src = fs.read(cx.place.locate(toml)) ?? ""
+        package.parse_package(name, 0, toml, src).ok()
+    })
+    let more = (own.map(|p| p.modules) ?? []).with_index().map(|x| "use {name}/{x.1} as m{x.0}\n").join("")
+    let wrote = fs.write(cx.place.locate(paths.concat(work, "limen.toml")), toml).flat_map(|_| fs.write(cx.place.locate(main), "use {name}\n{more}\nfn main(root: Root) \{\n}\n"))
     let got = match wrote {
         Ok(_) => (cx.check)(main),
         Err(e) => Err("cannot write {work}: {e}"),
@@ -441,7 +448,7 @@ fn entry_of(cx: Ctx, given: Str) -> Result[Bool, Str] {
             return Err("its dependency `{d.name}` is at {d.dir}, outside the repository, where nobody who fetches it with git has it: give it as `git`, with a `tag`")
         }
     }
-    let itself = package.Dep { name, dir, caps: [], span: diag.nowhere(), git: None, listed: true, by: [], needs: [] }
+    let itself = package.Dep { name, dir, caps: [], span: diag.nowhere(), git: None, listed: true, by: [], needs: [], modules: [] }
     let x = examine(cx, [itself] + deps.filter(|d| d.name != name), name)?
     let cs = caps_used(x.modules_of(name), x.infos)?
     let out = cx.out
@@ -587,7 +594,7 @@ fn add_to(cx: Ctx, spec: Str) -> Result[Bool, Str] {
     let mine = x.modules_of(name)
     // the package at that tag may use no more than the index lists: the same
     // check as for any dependency, with exactly those caps
-    let as_listed = package.Manifest { name: "", path: toml, deps: [{ got with caps: cs }], grants: [], tests: [], trust: if calls_c { [name] } else { [] }, embed_roots: [], pkg_caps: [], app: package.no_app() }
+    let as_listed = package.Manifest { name: "", path: toml, modules: [], deps: [{ got with caps: cs }], grants: [], tests: [], trust: if calls_c { [name] } else { [] }, embed_roots: [], pkg_caps: [], app: package.no_app() }
     match caps.enforce([], false, as_listed, mine, x.infos) {
         [] => {},
         [d, ..] => {
