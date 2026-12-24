@@ -43,3 +43,7 @@ pub fn half(n: Int) -> Int
 {
     n / 2
 }
+
+pub fn labels() -> Map[Str, Int] {
+    map([("a", 1)])
+}

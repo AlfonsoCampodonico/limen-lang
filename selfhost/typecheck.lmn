@@ -2925,18 +2925,25 @@ fn is_named_builtin(i: ast.Item) -> Bool {
 
 // The names of the built-in functions that `items`, the prelude's, call,
 // marked (builtins.marked): the main file has a function with such a name,
-// and it is not the one they mean.
+// and it is not the one they mean. A parameter with one hides it; the prelude
+// calls no other variable with one.
 fn builtin_calls(items: List[ast.Item]) -> Map[Int, ast.ExprDesc] {
     let mut rw: Map[Int, ast.ExprDesc] = map()
-    for e in items.flat_map(walk.item) {
-        match e.desc {
-            ECall(callee, _) => match callee.desc {
-                EVar(n) if builtins.functions().contains(n) => {
-                    rw[callee.id] = EVar(builtins.marked(n))
+    for i in items {
+        let params = match i {
+            IFn(d) => d.params.map(|p| p.name),
+            _ => [],
+        }
+        for e in walk.item(i) {
+            match e.desc {
+                ECall(callee, _) => match callee.desc {
+                    EVar(n) if builtins.functions().contains(n) && !params.contains(n) => {
+                        rw[callee.id] = EVar(builtins.marked(n))
+                    },
+                    _ => {},
                 },
                 _ => {},
-            },
-            _ => {},
+            }
         }
     }
     rw

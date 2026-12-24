@@ -53,6 +53,12 @@ fn third(n: Int) -> Int
     n / 3
 }
 
+fn job_labels() -> Map[Str, Int] {
+    let mut m: Map[Str, Int] = Job { name: "", labels: helper.labels() }.labels
+    m["b"] = 2
+    m
+}
+
 fn main(root: Root) {
     let out = root.stdout
     for line in [panic("a"), channel("b"), atomic("c"), shared("d"), assert("e"), assert_eq("f"), map("g"), catch("h"), bytes("i"), bytes_of("j"), keep("k"), embed("l"), embed_bytes("m"), embed_dir("n"), default("o"), splat("p"), simd("q")] {
@@ -63,6 +69,9 @@ fn main(root: Root) {
     out.print(helper.all())
     out.print("{helper.first([4])} {helper.half(8)} {third(9)}")
     out.print("{[1, 1, 2].distinct()} {[1, 2, 3].group_by(|x| x % 2)}")
+    // `Map.filter` has a parameter named `keep`
+    let few: Map[Str, Int] = job_labels().filter(|k, v| v > 1)
+    out.print("{few}")
     let job: Result[Job, Str] = json.decode("\{\"name\": \"x\", \"labels\": \{\"a\": 1}}")
     out.print("{job}")
 }
