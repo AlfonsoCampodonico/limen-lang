@@ -1,0 +1,15 @@
+use store
+
+fn refuse(n: Int) -> Result[(), dyn Error] {
+    Err("refused {n}")
+}
+
+fn main(root: Root) {
+    let say = |r: Result[Int, dyn Error]| match r {
+        Ok(n) => root.stdout.print("{n}"),
+        Err(e) => root.stdout.print(e.message()),
+    }
+    say(store.each(["a", "a"], |_| Ok(())))
+    say(store.each(["a", "b"], |_| Ok(())))
+    say(store.each(["a"], refuse))
+}

@@ -311,6 +311,10 @@ kubeconfig.
   an object that belongs to someone else alone, and `k.send_keys` watches a
   collection for `kube.work`. The site and database operators use them; the
   Vitess operator does not yet.
+- A whole operator in one call (done): `k.operate` waits to lead, follows the
+  collections, hands the work to `sync` and stops in the right order. The
+  site operator uses it; the database operator keeps an arrangement of its
+  own, for its metrics.
 - A work queue (done): `kube.work` takes the keys of what changed on a
   channel and hands them to worker tasks, a burst as one call, a key to one
   worker at a time, with exponential backoff for `Retry` and a delay for
@@ -344,7 +348,7 @@ kubeconfig.
   talks to a Service in any namespace has to have `net=*` and narrow it with
   `net.only`. A grant by port or by the end of a name (`*.svc:15999`) would
   say what it needs.
-- Open: an `ExecClient` has no `wait_to_lead` and `keep_leading`.
+- Open: an `ExecClient` has no `wait_to_lead`, `keep_leading` and `operate`.
 
 ## 0.9: installing and sharing
 
