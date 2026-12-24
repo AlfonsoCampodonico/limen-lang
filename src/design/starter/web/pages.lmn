@@ -1,0 +1,45 @@
+// The pages: the layout around them, and the files served beside them. All
+// are read into the program when it is built.
+use html
+use http
+use path
+
+// A page from pages/, inside the layout. `user` is who is signed in.
+pub fn page(user: Option[Str], title: Str, file: Str) -> http.Response {
+    match embed_dir("pages").get(file) {
+        Some(body) => show(200, user, title, html.trusted(body.to_str())),
+        None => http.error_page(404, "There is no page {file}."),
+    }
+}
+
+// What a function wrote, inside the layout.
+pub fn show(status: Int, user: Option[Str], title: Str, body: html.Html) -> http.Response {
+    let account = match user {
+        Some(name) => html"<a class='button button-secondary button-small' href='/account'>{name}</a>",
+        None => html"<a class='button button-secondary button-small' href='/login'>Sign in</a>",
+    }
+    let layout = embed("pages/layout.html").replace("$title", html"{title}".to_str()).replace("$account", account.to_str())
+    http.html(status, layout.replace("$content", body.to_str()))
+}
+
+fn content_type(file: Str) -> Str {
+    match path.ext(file) {
+        ".css" => "text/css; charset=utf-8",
+        ".js" => "text/javascript; charset=utf-8",
+        ".svg" => "image/svg+xml",
+        ".woff2" => "font/woff2",
+        ".png" => "image/png",
+        _ => "application/octet-stream",
+    }
+}
+
+// A file from assets/, which browsers may keep for an hour.
+pub fn asset(r: http.Request, file: Str) -> http.Response {
+    match embed_dir("assets").get(file) {
+        Some(data) => http.respond(200, [
+            http.Header { name: "Content-Type", value: content_type(file) },
+            http.Header { name: "Cache-Control", value: "public, max-age=3600" },
+        ], data.to_str()),
+        None => if http.accepts_html(r) { http.error_page(404, "There is no file {file}.") } else { http.text(404, "not found\n") },
+    }
+}
