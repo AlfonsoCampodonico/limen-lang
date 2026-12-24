@@ -136,6 +136,8 @@ c = complete(with_line("    let ys = [1, 2]\n    ys."), "    ys.", 7)
 ok("lsp-complete-list", all(x in c for x in ["len", "group_by", "tally"]), c)
 c = complete(with_line("    let op = Some(pt)\n    op?."), "    op?.", 8)
 ok("lsp-complete-safe", "x" in c and "y" in c and "is_some" not in c, c)
+c = complete(with_line("    let q = dist(pt."), "dist(pt.", 8)
+ok("lsp-complete-in-a-call", "x" in c and "y" in c, c)
 c = complete(doc, "    let n", 4)
 ok("lsp-complete-general", all(x in c for x in ["total", "dist", "while"]), c)
 c = complete(with_line("    let q = dist("), "    let q = dist(", 17)
@@ -606,6 +608,80 @@ for name, needle, want in [("rest", "other)", "let other: IoError"), ("result", 
 r = sets_ask("rename", "ParseError(p)", 1, newName="Bad")
 places = sorted((e["range"]["start"]["line"], e["range"]["start"]["character"]) for e in r["changes"][sets_uri])
 ok("lsp-error-set-rename", places == [(0, 7), (2, 17), (4, 27), (7, 20), (13, 12)], places)
+# parameter hints: the signature of the call the cursor is in, and which
+# parameter it is at (| marks the cursor)
+help_doc = """use http
+use json
+
+struct Shape {
+    w: Int,
+}
+
+fn area(self: Shape, scale: Int, unit: Str = ", (") -> Int {
+    self.w * scale
+}
+
+fn join[T](xs: List[T], f: fn(T, T) -> T, start: T) -> T {
+    xs.fold(start, f)
+}
+
+fn main(root: Root) {
+    let s = Shape { w: 2 }
+    let double = |n: Int| n * 2
+    LINE
+    root.stdout.print("end")
+}
+"""
+hdir = tempfile.mkdtemp(dir=tmp)
+huri = "file://" + hdir + "/help.lmn"
+st.open(huri, help_doc.replace("LINE", "let z = 1"))
+
+
+def signature(line):
+    """(the signature, the parameter the cursor is at)"""
+    text = help_doc.replace("LINE", line)
+    off = text.index("|", text.index("let double") + 25) if line.count("|") == 1 else text.index("^")
+    text = text[:off] + text[off + 1:]
+    st.change(huri, text)
+    before = text[:off]
+    r = st.result("textDocument/signatureHelp", {"textDocument": {"uri": huri}, "position": {"line": before.count("\n"), "character": off - before.rfind("\n") - 1}})
+    if not r:
+        return None
+    sig = r["signatures"][0]
+    ps = [sig["label"][a:b] for a, b in (p["label"] for p in sig["parameters"])]
+    k = r["activeParameter"]
+    return sig["label"], ps[k] if k < len(ps) else None
+
+
+AREA = 'fn area(self: Shape, scale: Int, unit: Str = ", (") -> Int'
+JOIN = "fn join[T](xs: List[T], f: fn(T, T) -> T, start: T) -> T"
+for name, line, want in [
+    ("method", "s.area(|)", (AREA, "scale: Int")),
+    ("method-open", "s.area(|", (AREA, "scale: Int")),
+    ("method-second", "s.area(3, |", (AREA, 'unit: Str = ", ("')),
+    ("in-a-string", 's.area(3, "a, (|', (AREA, 'unit: Str = ", ("')),
+    ("in-a-call", "let y = double(s.area(|", (AREA, "scale: Int")),
+    ("in-an-if", "if s.area(|", (AREA, "scale: Int")),
+    ("named", 's.area(unit: "m|", scale: 1)', (AREA, 'unit: Str = ", ("')),
+    ("past-the-last", "s.area(1, \"m\", |", (AREA, None)),
+    ("fn", "join(|)", (JOIN, "xs: List[T]")),
+    ("fn-open", "let j = join([1, 2], |", (JOIN, "f: fn(T, T) -> T")),
+    ("fn-in-a-list", "join([1, |2], |a, b| a, 0)".replace("|2", "^2"), (JOIN, "xs: List[T]")),
+    ("fn-after-a-closure", "join([1, 2], |a, b| a + b, ^", (JOIN, "start: T")),
+    ("lines", "join(\n        [1, 2],\n        |", (JOIN, "f: fn(T, T) -> T")),
+    ("lines-closed", "join(\n        [1, 2],\n        |\n    )", (JOIN, "f: fn(T, T) -> T")),
+    ("method-lines", "s.area(\n        3,\n        |", (AREA, 'unit: Str = ", ("')),
+    ("method-lines-closed", "s.area(\n        3 +,\n        |\n    )", (AREA, 'unit: Str = ", ("')),
+    ("closure", "double(|", ("double(Int) -> Int", "Int")),
+    ("builtin", 'root.stdout.print(|', ("print(Str) -> ()", "Str")),
+    ("not-a-call", "let q = (1, |", None),
+    ("in-a-block", "join([1, 2], |a, b| { ^ }, 0)", None),
+]:
+    got = signature(line)
+    ok("lsp-help-" + name, got == want, got)
+got = signature("http.text(200, |")
+ok("lsp-help-module", got is not None and got[0].startswith("pub fn text(") and got[1] == "body: Str", got)
+
 st.close()
 
 st = Server()
