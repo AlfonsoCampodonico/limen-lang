@@ -98,7 +98,7 @@ Content-Type: text/plain
     show(out, "headers", sent("multipart/form-data; boundary=b", body("--b\n" + text.repeat("a: b\n", 4000) + "\nv\n--b--")))
     // the cost is that of the bytes: with one look at all that follows for
     // each part, this would copy 20 GB
-    let long = text.repeat("0123456789", 2_000_000)
+    let long = text.repeat(text.repeat("0123456789", 1000), 2000)
     out.print("{sent("multipart/form-data; boundary=b", body(text.repeat(part, 999) + part) + long + "\r\n--b--").problem()}")
     let last = sent("multipart/form-data; boundary=b", body(text.repeat(part, 999) + part.slice(0, part.len() - 2)) + long + "\r\n--b--")
     out.print("{last.pairs().len()} {last.all("k")[999].len()}")
