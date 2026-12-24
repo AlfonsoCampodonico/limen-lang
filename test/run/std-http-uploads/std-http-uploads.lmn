@@ -1,0 +1,116 @@
+// Forms with files: reading what browsers and other clients send, and writing one.
+use http
+use text
+
+fn sent(kind: Str, body: Str) -> http.Params {
+    http.new_request("POST", "/", [http.Header { name: "content-type", value: kind }], body).form()
+}
+
+fn show(out: Stdout, what: Str, f: http.Params) {
+    out.print("{what}: {f.pairs()} {f.problem()}")
+}
+
+// A body whose lines are written with \n.
+fn body(lines: Str) -> Str {
+    lines.replace("\n", "\r\n")
+}
+
+fn file(out: Stdout, what: Str, disposition: Str) {
+    let f = sent("multipart/form-data; boundary=b", body("--b\nContent-Disposition: {disposition}\n\nx\n--b--\n"))
+    out.print("{what}: {f.pairs()} {f.file("f").map(|u| u.name)} {f.problem()}")
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    // Chromium's, with a file field left empty and two files in another
+    let chromium = "----WebKitFormBoundary7MA4YWxkTrZu0gW"
+    let f = sent("multipart/form-data; boundary={chromium}", body(
+        `--{chromium}
+Content-Disposition: form-data; name="title"
+
+Two
+cats & 100%
+--{chromium}
+Content-Disposition: form-data; name="n"
+
+7
+--{chromium}
+Content-Disposition: form-data; name="tag"
+
+a
+--{chromium}
+Content-Disposition: form-data; name="tag"
+
+
+--{chromium}
+Content-Disposition: form-data; name="none"; filename=""
+Content-Type: application/octet-stream
+
+
+--{chromium}
+Content-Disposition: form-data; name="photos"; filename="a %22b%22.jpg"
+Content-Type: image/jpeg
+
+one
+--{chromium}
+Content-Disposition: form-data; name="photos"; filename="é.txt"
+Content-Type: text/plain
+
+------WebKitForm
+
+--{chromium}--
+`.replace("\{chromium}", chromium),
+    ))
+    show(out, "chromium", f)
+    out.print("{f.get("title")} {f.int("n")} {f.all("tag")} {f.file("none")} {f.files("none").len()}")
+    for u in f.files("photos") {
+        out.print("{u}")
+    }
+    out.print("{f.file("photos").map(|u| u.name)} {f.file("title")} {f.get("photos")}")
+    // names
+    file(out, "folders", `form-data; name="f"; filename="C:\\photos\\cat.jpg"`)
+    file(out, "raw folders", `form-data; name="f"; filename="C:\photos\cat.jpg"`)
+    file(out, "up", `form-data; name="f"; filename="../../etc/passwd"`)
+    file(out, "dots", `form-data; name="f"; filename=".."`)
+    file(out, "escaped", `form-data; name="f"; filename="a \"b\".txt"`)
+    file(out, "unquoted", "Form-Data;name=f ;filename=a.txt")
+    file(out, "encoded", `form-data; name="f"; filename*=utf-8''na%C3%AFve%20.txt`)
+    file(out, "both", `form-data; name="f"; filename="x"; filename*=utf-8''y`)
+    file(out, "semicolon", `form-data; filename="a;name=b"; name="f"`)
+    file(out, "not a file", `form-data; name="f"`)
+    // what is allowed and rare
+    show(out, "around", sent("Multipart/Form-Data; charset=x; Boundary=\"a b\"", body("before\n--a b  \ncontent-disposition: form-data; name=\"k\"\nX-Odd: 1\n\nv\n--a b--after")))
+    show(out, "no parts", sent("multipart/form-data; boundary=b", "--b--\r\n"))
+    show(out, "bytes", sent("multipart/form-data; boundary=b", "--b\r\nContent-Disposition: form-data; name=\"k\"\r\n\r\n\0\r\n-\r\r\n--\n\r\n--b--"))
+    // what is wrong
+    let part = "--b\nContent-Disposition: form-data; name=\"k\"\n\nv\n"
+    show(out, "no boundary", sent("multipart/form-data", body(part + "--b--")))
+    show(out, "another", sent("multipart/form-data; boundary=c", body(part + "--b--")))
+    show(out, "empty", sent("multipart/form-data; boundary=b", ""))
+    show(out, "cut", sent("multipart/form-data; boundary=b", body(part)))
+    show(out, "cut later", sent("multipart/form-data; boundary=b", body(part + "--b")))
+    show(out, "cut in a head", sent("multipart/form-data; boundary=b", body(part + "--b\nContent-Disp")))
+    show(out, "bare", sent("multipart/form-data; boundary=b", body("--b\n\nv\n--b--")))
+    show(out, "nameless", sent("multipart/form-data; boundary=b", body("--b\nContent-Disposition: form-data\n\nv\n--b--")))
+    show(out, "line", sent("multipart/form-data; boundary=b", body("--bc\nContent-Disposition: form-data; name=k\n\nv\n--b--")))
+    let many = |n: Int| sent("multipart/form-data; boundary=b", body(text.repeat(part, n) + "--b--"))
+    out.print("{many(1000).pairs().len()} {many(1001).pairs().len()} {many(1001).problem()}")
+    show(out, "headers", sent("multipart/form-data; boundary=b", body("--b\n" + text.repeat("a: b\n", 4000) + "\nv\n--b--")))
+    // the cost is that of the bytes: with one look at all that follows for
+    // each part, this would copy 20 GB
+    let long = text.repeat(text.repeat("0123456789", 1000), 2000)
+    out.print("{sent("multipart/form-data; boundary=b", body(text.repeat(part, 999) + part) + long + "\r\n--b--").problem()}")
+    let last = sent("multipart/form-data; boundary=b", body(text.repeat(part, 999) + part.slice(0, part.len() - 2)) + long + "\r\n--b--")
+    out.print("{last.pairs().len()} {last.all("k")[999].len()}")
+    // written, and read back
+    let odd = http.Upload { name: "a\"b\r\n.txt", content_type: "", body: "limen-form-0 \0\r\n--limen-form-1" }
+    let (kind, form) = http.multipart([("k\"", "v\r\n"), ("k\"", "")], [("f", odd), ("f", { odd with content_type: "image/png", body: "" })])
+    out.print(kind)
+    let back = sent(kind, form)
+    out.print("{back.pairs()} {back.files("f")}")
+    out.print("{http.multipart([])}")
+    // the other kinds are as they were
+    show(out, "plain", sent("application/x-www-form-urlencoded", "a=1&b=2&a=%20"))
+    show(out, "json", sent("application/json", `{}`))
+    out.print("{http.new_request("GET", "/?a=1&a=2").query().pairs()}")
+}

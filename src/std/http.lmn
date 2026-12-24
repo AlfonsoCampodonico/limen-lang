@@ -106,21 +106,33 @@ pub fn new_request(method: Str, path: Str, headers: List[Header] = [], body: Str
 // one (`100%`) is kept as it is written, as browsers read them.
 pub fn query(self: Request) -> Params {
     match self.path.index_of("?") {
-        Some(at) => Params { pairs: fields(self.path.slice(at + 1, self.path.len())) },
-        None => Params { pairs: [] },
+        Some(at) => plain(fields(self.path.slice(at + 1, self.path.len()))),
+        None => plain([]),
     }
 }
 
 // The fields of a form sent as the body, as an HTML form with
-// `method="post"` sends one: `r.form().get("name")`. Read as `query` reads
-// them. There are none when the Content-Type is another one, such as the
-// `multipart/form-data` of a form that sends files.
+// `method="post"` sends one: `r.form().get("name")`. Both kinds of form are
+// read: the usual one as `query` reads its fields, and
+// `multipart/form-data`, which a form with `enctype="multipart/form-data"`
+// sends, with its files: `r.form().file("photo")`. There are none when the
+// Content-Type is another one, or when a multipart body cannot be read, and
+// then `problem` says why.
 pub fn form(self: Request) -> Params {
-    let kind = (self.header("content-type") ?? "").split(";")[0].trim()
-    if same_name(kind, "application/x-www-form-urlencoded") {
-        Params { pairs: fields(self.body) }
+    let kind = self.header("content-type") ?? ""
+    let name = kind.split(";")[0].trim()
+    if same_name(name, "application/x-www-form-urlencoded") {
+        plain(fields(self.body))
+    } else if same_name(name, "multipart/form-data") {
+        match boundary(kind) {
+            Some(b) => match parts(self.body, b) {
+                Ok(p) => p,
+                Err(why) => { plain([]) with wrong: Some(why) },
+            },
+            None => { plain([]) with wrong: Some("the Content-Type has no boundary") },
+        }
     } else {
-        Params { pairs: [] }
+        plain([])
     }
 }
 
@@ -160,6 +172,228 @@ fn unescape(s: Str, plus: Bool) -> Str {
         }
     }
     bytes(out).to_str()
+}
+
+// ---------- forms with files (RFC 7578) ----------
+
+// A file sent with a form. The name and the type are what the sender says,
+// so neither is a safe name to store it under nor proof of what it holds.
+pub struct Upload {
+    // the file's name, without folders
+    pub name: Str,
+    pub content_type: Str,
+    pub body: Str,
+}
+
+// The most parts a form may have. Each costs more than its bytes, so a body
+// of nothing but parts would cost far more to read than to send.
+fn max_parts() -> Int {
+    1000
+}
+
+// The boundary in the Content-Type of a multipart body.
+fn boundary(kind: Str) -> Option[Str] {
+    let at = kind.index_of(";")?
+    let b = parameter(kind.slice(at, kind.len()), "boundary")?
+    if b.is_empty() || b.len() > 70 { None } else { Some(b) }
+}
+
+// The most bytes of headers a part may have.
+fn max_part_head() -> Int {
+    16_384
+}
+
+// Where `sub` is in `s`, from `at` on. It looks at more and more at a time,
+// since each look copies what it looks at: this costs what is between `at`
+// and what it finds, not all that follows.
+fn find_from(s: Str, sub: Str, at: Int) -> Option[Int] {
+    let mut from = at
+    let mut size = 1024
+    while from < s.len() {
+        match s.slice(from, from + size + sub.len()).index_of(sub) {
+            Some(i) => { return Some(from + i) },
+            None => {
+                from = from + size
+                size = size * 2
+            },
+        }
+    }
+    None
+}
+
+// The parts of `body`, between lines of `--` and the boundary. What comes
+// before the first and after the last is nobody's.
+fn parts(body: Str, boundary: Str) -> Result[Params, Str] {
+    let line = "--" + boundary
+    let between = "\r\n" + line
+    // `at` is after a boundary
+    let mut at = if body.starts_with(line) { line.len() } else {
+        match body.index_of(between) {
+            Some(i) => i + between.len(),
+            None => { return Err("the boundary is not in the body") },
+        }
+    }
+    let mut out = plain([])
+    let mut n = 0
+    while body.slice(at, at + 2) != "--" {
+        n = n + 1
+        if n > max_parts() {
+            return Err("more than {max_parts()} parts")
+        }
+        // the rest of the boundary's line, the headers and an empty line
+        let text = body.slice(at, at + max_part_head())
+        let end = text.index_of("\r\n\r\n") ?? {
+            return Err(if at + text.len() == body.len() { "the body ends in part {n}" } else { "part {n} has more than {max_part_head()} bytes of headers" })
+        }
+        let first = text.index_of("\r\n") ?? end
+        // spaces may follow the boundary
+        if !text.slice(0, first).trim().is_empty() {
+            return Err("text after the boundary of part {n}")
+        }
+        let start = at + end + 4
+        let stop = find_from(body, between, start) ?? { return Err("the body ends in part {n}") }
+        add_part(mut out, text.slice(first, end), body.slice(start, stop)).map_error(|why| "part {n} {why}")?
+        at = stop + between.len()
+    }
+    Ok(out)
+}
+
+// Adds what a part holds to `out`: a file when it has a file name, else a field.
+fn add_part(mut out: Params, head: Str, data: Str) -> Result[(), Str] {
+    let mut told = ""
+    let mut kind = ""
+    for l in head.split("\r\n") {
+        let at = l.index_of(":") ?? { continue }
+        let name = l.slice(0, at)
+        if same_name(name, "content-disposition") {
+            told = l.slice(at + 1, l.len()).trim()
+        } else if same_name(name, "content-type") {
+            kind = l.slice(at + 1, l.len()).trim()
+        }
+    }
+    if !same_name(told.split(";")[0].trim(), "form-data") {
+        return Err("has no Content-Disposition: form-data")
+    }
+    let args = told.slice(9, told.len())
+    let name = parameter(args, "name") ?? { return Err("has no name") }
+    let file = match parameter(args, "filename*") {
+        Some(s) => {
+            // UTF-8'en'na%C3%AFve.txt
+            let words = s.split("'")
+            Some(if words.len() == 3 { unescape(words[2], false) } else { s })
+        },
+        None => parameter(args, "filename"),
+    }
+    match file {
+        Some(f) => {
+            // a file field left empty sends no name and nothing in it
+            if !f.is_empty() || !data.is_empty() {
+                let body = Upload { name: base_name(f), content_type: if kind.is_empty() { "application/octet-stream" } else { kind }, body: data }
+                out.files.push((name, body))
+            }
+        },
+        None => out.fields.push((name, data)),
+    }
+    Ok(())
+}
+
+// `C:\photos\cat.jpg` and `../cat.jpg` are `cat.jpg`.
+fn base_name(s: Str) -> Str {
+    let from = |mark: Str, s: Str| match s.last_index_of(mark) {
+        Some(at) => s.slice(at + 1, s.len()),
+        None => s,
+    }
+    let name = from("\\", from("/", s))
+    if name == "." || name == ".." { "" } else { name }
+}
+
+// The value of a parameter in `; name="a"; filename="b.txt"`. Quoted values
+// are written in two ways: browsers write `%22`, `%0D` and `%0A` for a quote
+// and the ends of lines and leave the rest alone, others put a backslash
+// before a quote and before a backslash.
+fn parameter(s: Str, want: Str) -> Option[Str] {
+    let bs = s.to_bytes()
+    let mut i = 0
+    while i < bs.len() {
+        while i < bs.len() && (bs[i] == 59 || bs[i] == 32 || bs[i] == 9) {
+            i = i + 1
+        }
+        let from = i
+        while i < bs.len() && bs[i] != 61 && bs[i] != 59 {
+            i = i + 1
+        }
+        let name = s.slice(from, i).trim()
+        if i >= bs.len() || bs[i] == 59 {
+            continue
+        }
+        i = i + 1
+        while i < bs.len() && (bs[i] == 32 || bs[i] == 9) {
+            i = i + 1
+        }
+        let mut value = ""
+        if i < bs.len() && bs[i] == 34 {
+            i = i + 1
+            let mut out = bytes([])
+            while i < bs.len() && bs[i] != 34 {
+                // the last quote ends the value, whatever is before it
+                if bs[i] == 92 && i + 1 < bs.len() && (bs[i + 1] == 92 || (bs[i + 1] == 34 && i + 2 < bs.len())) {
+                    i = i + 1
+                }
+                out.push(bs[i])
+                i = i + 1
+            }
+            i = i + 1
+            value = out.to_str().replace("%22", "\"").replace("%0D", "\r").replace("%0A", "\n")
+        } else {
+            let start = i
+            while i < bs.len() && bs[i] != 59 {
+                i = i + 1
+            }
+            value = s.slice(start, i).trim()
+        }
+        if same_name(name, want) {
+            return Some(value)
+        }
+    }
+    None
+}
+
+// A form with files, as a browser sends it: the Content-Type and the body.
+// For a client, or a request in a test:
+//
+//   let photo = http.Upload { name: "cat.jpg", content_type: "image/jpeg", body }
+//   let (kind, sent) = http.multipart([("title", "Cat")], [("photo", photo)])
+//   http.post(root.net, "https://example.com/photos", kind, sent)?
+//
+// A Content-Type that cannot be in a header panics.
+pub fn multipart(fields: List[(Str, Str)], files: List[(Str, Upload)] = []) -> (Str, Str) {
+    let mut n = 0
+    let mut mark = "limen-form-0"
+    // a boundary must not be in what it separates
+    while fields.any(|f| f.1.contains(mark)) || files.any(|f| f.1.body.contains(mark)) {
+        n = n + 1
+        mark = "limen-form-{n}"
+    }
+    let mut out: List[Str] = []
+    for (name, value) in fields {
+        out.push("--{mark}\r\nContent-Disposition: form-data; name=\"{quoted(name)}\"\r\n\r\n")
+        out.push(value)
+        out.push("\r\n")
+    }
+    for (name, f) in files {
+        if !is_field_text(f.content_type) {
+            panic("http.multipart: a content type with a line end or control character")
+        }
+        out.push("--{mark}\r\nContent-Disposition: form-data; name=\"{quoted(name)}\"; filename=\"{quoted(f.name)}\"\r\nContent-Type: {f.content_type}\r\n\r\n")
+        out.push(f.body)
+        out.push("\r\n")
+    }
+    out.push("--{mark}--\r\n")
+    ("multipart/form-data; boundary={mark}", out.join(""))
+}
+
+fn quoted(s: Str) -> Str {
+    s.replace("\"", "%22").replace("\r", "%0D").replace("\n", "%0A")
 }
 
 // The value of a cookie the browser sent: `r.cookie("theme")`. Escapes that
@@ -2720,20 +2954,48 @@ pub fn serve_raw_until(self: Server, l: Listener, stop: Chan[()], handler: fn(Ra
 
 // Names and their values: what a route's pattern captured from the path
 // (`id` in "GET /todos/:id"), a query's fields (`r.query()`) or a form's
-// (`r.form()`). Values are percent-decoded.
+// (`r.form()`), which may have files too. Values are percent-decoded.
 pub struct Params {
-    pairs: List[(Str, Str)],
+    fields: List[(Str, Str)],
+    files: List[(Str, Upload)],
+    wrong: Option[Str],
+}
+
+fn plain(fields: List[(Str, Str)]) -> Params {
+    Params { fields, files: [], wrong: None }
 }
 
 // The value captured as `:name` or `*name`, or a field's first value.
 pub fn get(self: Params, name: Str) -> Option[Str] {
-    self.pairs.find(|p| p.0 == name).map(|p| p.1)
+    self.fields.find(|p| p.0 == name).map(|p| p.1)
 }
 
 // Every value of `name`, in order: a form's ticked boxes, or the `tag`s of
 // `?tag=a&tag=b`.
 pub fn all(self: Params, name: Str) -> List[Str] {
-    self.pairs.filter(|p| p.0 == name).map(|p| p.1)
+    self.fields.filter(|p| p.0 == name).map(|p| p.1)
+}
+
+// Every name with its value, in order.
+pub fn pairs(self: Params) -> List[(Str, Str)] {
+    self.fields
+}
+
+// The file sent in the form's field `name`, the first if there are more.
+// None when no file was chosen.
+pub fn file(self: Params, name: Str) -> Option[Upload] {
+    self.files.find(|f| f.0 == name).map(|f| f.1)
+}
+
+// Every file sent in the form's field `name`: `<input type="file" multiple>`.
+pub fn files(self: Params, name: Str) -> List[Upload] {
+    self.files.filter(|f| f.0 == name).map(|f| f.1)
+}
+
+// Why a form with files could not be read, such as a body that was cut
+// short; it then has no fields and no files. A 400 is the answer to it.
+pub fn problem(self: Params) -> Option[Str] {
+    self.wrong
 }
 
 // The value of `name`, if it is a whole number.
@@ -2843,7 +3105,7 @@ pub fn route(r: Request, routes: List[Route]) -> Response {
             None => {},
             Some(pairs) => {
                 if method == "" || method == r.method || (method == "GET" && r.method == "HEAD") {
-                    return handler(r, Params { pairs })
+                    return handler(r, plain(pairs))
                 }
                 if !allowed.contains(method) {
                     allowed.push(method)
