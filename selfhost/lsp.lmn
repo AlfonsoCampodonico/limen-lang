@@ -995,7 +995,7 @@ fn patches(text: Str, head: Str, off: Int, cut: Int) -> List[Str] {
     let (here, all) = (close(open.filter(|o| o.lo >= line)), close(open))
     let block = if text.slice(off, eol).trim().ends_with("\{") { " \{" } else { "" }
     let ways = [head + after, head + text.slice(stop, text.len()), head + here + block + after, head + all + block + after, head + here + " \{}" + after]
-    (if cut > off { ways + [text.slice(0, off + 1) + after] } else { ways }).distinct()
+    if cut > off { ways + [text.slice(0, off + 1) + after] } else { ways }.distinct()
 }
 
 // A bracket that is open: `(` or `[`, where it is, the name it calls
