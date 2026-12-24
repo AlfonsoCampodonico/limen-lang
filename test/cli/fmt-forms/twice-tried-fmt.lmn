@@ -1,0 +1,8 @@
+fn f(x: Result[Option[A], Str]) -> Result[Option[Int], Str] {
+    let a = (x?)?.b
+    let c = (((x?))?).b
+    let d = ((x?)?)
+    let e = (x?).b
+    let g = x? ?? 1
+    Ok(a)
+}
