@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "server-errors.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Some(postgres.ServerError { code: \"23505\", constraint: \"users_name_key\", message: \"duplicate key value violates unique constraint \\\"users_name_key\\\": Key (name)=(ada) already exists.\" })\nSome(postgres.ServerError { code: \"42P01\", constraint: \"\", message: \"relation \\\"t\\\" does not exist\" })\nSome(postgres.ServerError { code: \"23514\", constraint: \"an odd (name) of it\", message: \"broken\" })\nSome(postgres.ServerError { code: \"42P01\", constraint: \"\", message: \"\" })\nNone\nNone\nNone\nNone\nSome(mysql.ServerError { number: 1062, code: \"23000\", message: \"Duplicate entry 'a (b)' for key 't.PRIMARY'\" })\nSome(mysql.ServerError { number: 1040, code: \"\", message: \"Too many connections\" })\nNone\nNone\n",
+  "stderr": "",
+  "exit": 0
+}

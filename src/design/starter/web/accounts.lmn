@@ -16,11 +16,13 @@ pub struct Accounts {
     sessions: session.Sessions,
 }
 
-// Makes the tables that are not there yet. `https` is whether visitors reach
-// the site over HTTPS: the cookie is then never sent without it.
+// Brings the tables up to date first: the files of migrations/ that this
+// database has not had yet, in order. To change a table add a file, such as
+// `0002_email.sql`; one that ran somewhere has to stay as it is. `https` is
+// whether visitors reach the site over HTTPS: the cookie is then never sent
+// without it.
 pub fn open(db: sql.Db, rand: Rand, clock: Clock, https: Bool) -> Result[Accounts, IoError] {
-    db.exec(sql"CREATE TABLE IF NOT EXISTS users (name TEXT PRIMARY KEY, password TEXT NOT NULL)")?
-    db.exec(sql"CREATE TABLE IF NOT EXISTS tries (name TEXT PRIMARY KEY, count INTEGER NOT NULL, until INTEGER NOT NULL)")?
+    db.migrate(embed_dir("migrations"))?
     let sessions = session.new(sql.sessions(db), rand, clock, secure: https)
     sessions.setup()?
     Ok(Accounts { db, rand, clock, sessions })

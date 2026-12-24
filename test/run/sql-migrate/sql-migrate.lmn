@@ -1,0 +1,33 @@
+use sql
+
+fn files(fs: List[(Str, Str)]) -> Map[Str, Bytes] {
+    let mut m: Map[Str, Bytes] = map()
+    for (name, text) in fs {
+        m[name] = text.to_bytes()
+    }
+    m
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let db = sql.memory()?
+    let first = [("10_y.sql", "ALTER TABLE t ADD y INT"), ("2_t.sql", "CREATE TABLE t (x INT);\nINSERT INTO t VALUES (1);"), ("README.md", "not SQL")]
+    out.print("{db.migrate(files(first))?}")
+    out.print("{db.migrate(files(first))?}")
+    let show = |r: Result[List[Str], IoError]| match r {
+        Ok(names) => out.print("ran {names}"),
+        Err(e) => out.print(e.message()),
+    }
+    // the whole of a file or nothing of it, and the ones before it stay
+    show(db.migrate(files(first + [("11_z.sql", "ALTER TABLE t ADD z INT"), ("12_bad.sql", "CREATE TABLE u (x INT); INSERT INTO nowhere VALUES (1)")])))
+    out.print("{(db.query_one(sql"SELECT count(*) AS n FROM sqlite_master WHERE name = 'u'")?).flat_map(|r| r.int("n"))}")
+    // an older copy of the program does not know 11_z.sql
+    show(db.migrate(files(first)))
+    let now = first + [("11_z.sql", "ALTER TABLE t ADD z INT")]
+    show(db.migrate(files(now + [("3_late.sql", "SELECT 1")])))
+    show(db.migrate(files([("2_t.sql", "CREATE TABLE t (x TEXT)")])))
+    show(db.migrate(files(now + [("12_ends.sql", "CREATE TABLE v (x INT); COMMIT")])))
+    show(db.migrate(files(now + [("13_alone.sql", "-- limen: no transaction\nPRAGMA foreign_keys = ON")])))
+    out.print("{(db.query(sql"SELECT name, length(sha256) AS n FROM limen_migrations ORDER BY applied, rowid")?).map(|r| r.values)}")
+    db.close()
+}

@@ -23,7 +23,10 @@ curl -X DELETE localhost:8080/v1/todos/1
 - `main.lmn` has the settings, the logs (JSON, a line for each request), the
   metrics (`/metrics`) and the start and stop.
 - `api.lmn` has the routes: what a request may say, and the answers.
-- `store.lmn` has the queries and the table.
+- `store.lmn` has the queries.
+- `migrations/` has the tables, as SQL files that are inside the program. It
+  runs those that the database has not had yet when it starts. To change a
+  table add a file, `0002_due.sql`; a file that ran is not changed any more.
 
 ## Tests
 

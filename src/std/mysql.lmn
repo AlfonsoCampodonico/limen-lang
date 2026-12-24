@@ -281,7 +281,7 @@ fn run(self: Login, conn: Conn) -> Result[(), IoError] {
         return Err(strange())
     }
     if hello[0] == 255 {
-        return Err(server_error(hello))
+        return Err(refused(hello))
     }
     if hello[0] != 10 {
         return Err(Failed("mysql: the server speaks version {hello[0]} of the protocol, not 10"))
@@ -374,7 +374,7 @@ fn finish(self: Login, mut r: Reader, first: Str, first_nonce: Bytes) -> Result[
                 return Ok(())
             },
             255 => {
-                return Err(server_error(p))
+                return Err(refused(p))
             },
             // another login than the one tried
             254 => {
@@ -1044,7 +1044,7 @@ fn run(self: Db, text: Str, params: List[Value]) -> Result[(List[Row], Int), IoE
     }
     if !p.is_empty() && p[0] == 255 {
         self.done(was)
-        return Err(server_error(p))
+        return Err(refused(p))
     }
     if p.len() < 12 {
         return Err(strange())
@@ -1258,7 +1258,7 @@ fn answer(self: Db, mut r: Reader, binary: Bool, was: Int, mut stale: Bool) -> R
         } else if p[0] == 255 {
             stale = is_stale(number_of(p))
             self.done(state)
-            return Err(server_error(p))
+            return Err(refused(p))
         } else if p[0] == 251 {
             // LOAD DATA LOCAL: the server asks for a file of this machine,
             // which this client never said it would send
@@ -1283,7 +1283,7 @@ fn answer(self: Db, mut r: Reader, binary: Bool, was: Int, mut stale: Bool) -> R
                 }
                 if p[0] == 255 {
                     self.done(state)
-                    return Err(server_error(p))
+                    return Err(refused(p))
                 }
                 rows.push(Row { columns: names, values: if binary { binary_row(p, columns) } else { text_row(p, columns) } })
             }
@@ -1520,7 +1520,34 @@ fn fraction(micros: Int, decimals: Int) -> Str {
 }
 
 // ERR: the error's number, its SQLSTATE (not before the login) and its text.
-fn server_error(p: Bytes) -> IoError {
+// What the server says of a statement it refused. It may gain fields.
+pub struct ServerError {
+    // MySQL's number for it: 1062 is a value that has to be unique and is
+    // there already, 1452 a foreign key that refers to nothing
+    pub number: Int,
+    // the SQLSTATE code, such as `23000`, "" when the server gave none
+    pub code: Str,
+    // the server's words for it, in the server's language
+    pub message: Str,
+    ..
+}
+
+// The server's answer in `e`; None for an error of another kind, such as a
+// connection that was lost.
+pub fn server_error(e: IoError) -> Option[ServerError] {
+    let Failed(text) = e else { return None }
+    // `refused` writes `mysql: MESSAGE (NUMBER, CODE)`, or `(NUMBER)`
+    if !text.starts_with("mysql: ") || !text.ends_with(")") {
+        return None
+    }
+    let at = text.last_index_of(" (")?
+    let inside = text.slice(at + 2, text.len() - 1).split(", ")
+    let number = inside[0].parse_int()?
+    Some(ServerError { number, code: inside.get(1) ?? "", message: text.slice(7, at.max(7)) })
+}
+
+// The error of a server's ERR packet.
+fn refused(p: Bytes) -> IoError {
     if p.len() < 3 {
         return strange()
     }

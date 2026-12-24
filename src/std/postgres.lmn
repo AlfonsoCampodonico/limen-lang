@@ -338,7 +338,7 @@ fn log_in(self: Db, rand: Rand, user: Str, password: Str, database: Str, weak_lo
             },
             // 'E': an error, such as a wrong password
             69 => {
-                return Err(server_error(m))
+                return Err(refused(m))
             },
             // 'Z': ready for queries, after a login that was checked
             90 => {
@@ -545,7 +545,7 @@ fn run(self: Db, text: Str, params: List[Value]) -> Result[(List[Row], Int), IoE
             // 'E': an error; the server still sends 'Z' after it
             69 => {
                 if failed.is_none() {
-                    failed = Some(server_error(m))
+                    failed = Some(refused(m))
                 }
             },
             // 'Z': ready again, with 'I' outside a transaction
@@ -577,10 +577,49 @@ fn hex_of(b: Bytes) -> Str {
     b.to_list().map(|x| digits.slice(x / 16, x / 16 + 1) + digits.slice(x % 16, x % 16 + 1)).join("")
 }
 
-fn server_error(m: Msg) -> IoError {
+// What the server says of a statement it refused. It may gain fields.
+pub struct ServerError {
+    // the SQLSTATE code: `23505` is a value that has to be unique and is
+    // there already, `23503` a foreign key that refers to nothing
+    // (https://www.postgresql.org/docs/current/errcodes-appendix.html)
+    pub code: Str,
+    // the constraint the statement broke, "" when it is not about one
+    pub constraint: Str,
+    // the server's words for it, in the server's language
+    pub message: Str,
+    ..
+}
+
+// The server's answer in `e`; None for an error of another kind, such as a
+// connection that was lost.
+//
+//   if let Err(e) = added && let Some(s) = postgres.server_error(e) && s.code == "23505" { ... }
+pub fn server_error(e: IoError) -> Option[ServerError] {
+    let Failed(text) = e else { return None }
+    // `refused` writes `postgres: MESSAGE (CODE)`, or `(CODE, CONSTRAINT)`
+    if !text.starts_with("postgres: ") || !text.ends_with(")") {
+        return None
+    }
+    let mut end = text.len()
+    while true {
+        let at = text.slice(0, end).last_index_of(" (")?
+        let inside = text.slice(at + 2, text.len() - 1)
+        let is_code = inside.len() >= 5 && inside.bytes().take(5).all(|c| (c >= 48 && c <= 57) || (c >= 65 && c <= 90))
+        if is_code && (inside.len() == 5 || inside.slice(5, inside.len()).starts_with(", ")) {
+            let constraint = if inside.len() == 5 { "" } else { inside.slice(7, inside.len()) }
+            return Some(ServerError { code: inside.slice(0, 5), constraint, message: text.slice(10, at.max(10)) })
+        }
+        end = at
+    }
+    None
+}
+
+// The error of a server's ErrorResponse.
+fn refused(m: Msg) -> IoError {
     let mut text = ""
     let mut code = ""
     let mut detail = ""
+    let mut constraint = ""
     let mut i = 0
     let d = m.data
     while i < d.len() && d[i] != 0 {
@@ -596,11 +635,13 @@ fn server_error(m: Msg) -> IoError {
             code = value
         } else if field == 68 {
             detail = value
+        } else if field == 110 {
+            constraint = ", " + value
         }
         i = j + 1
     }
     let more = if detail == "" { "" } else { ": {detail}" }
-    Failed("postgres: {text}{more} ({code})")
+    Failed("postgres: {text}{more} ({code}{constraint})")
 }
 
 fn send(self: Db, data: Bytes) -> Result[(), IoError] {
@@ -859,9 +900,43 @@ fn typed(text: Str, oid: Int) -> Value {
         }
     } else if oid == 17 && text.starts_with("\\x") {
         Blob(unhex(text.slice(2, text.len())))
+    } else if oid == 1184 || oid == 1114 {
+        Text(iso(text, oid == 1184))
     } else {
         Text(text)
     }
+}
+
+// A `timestamptz` as RFC 3339 has it, `2026-12-24T17:20:31.5Z`, and a
+// `timestamp`, which has no offset (`zoned` false), as far as that goes. The
+// server writes `2026-12-24 17:20:31.5+00`, since the client asks for no
+// other DateStyle. What has another shape stays as it is: `infinity`, a year
+// before 1 or after 9999, another DateStyle, and the offsets with seconds
+// that some zones had long ago.
+fn iso(text: Str, zoned: Bool) -> Str {
+    let b = text.to_bytes()
+    let digit = |i: Int| i < b.len() && b[i] >= 48 && b[i] <= 57
+    if b.len() < 19 || b[4] != 45 || b[7] != 45 || b[10] != 32 || b[13] != 58 || b[16] != 58 || !digit(18) {
+        return text
+    }
+    let mut i = 19
+    if i < b.len() && b[i] == 46 {
+        i = i + 1
+        while digit(i) {
+            i = i + 1
+        }
+    }
+    let (rest, time) = (text.slice(i, b.len()), text.slice(0, 10) + "T" + text.slice(11, i))
+    if !zoned {
+        return if rest == "" { time } else { text }
+    }
+    if rest == "+00" {
+        return time + "Z"
+    }
+    if rest.len() < 3 || (b[i] != 43 && b[i] != 45) || !digit(i + 2) {
+        return text
+    }
+    if rest.len() == 3 { time + rest + ":00" } else if rest.len() == 6 && b[i + 3] == 58 { time + rest } else { text }
 }
 
 fn unhex(s: Str) -> Bytes {
@@ -1295,6 +1370,106 @@ fn row_as[T](row: Option[Row], read: fn(Row) -> Result[T, IoError]) -> Result[Op
         Some(r) => Ok(Some(read(r)?)),
         None => Ok(None),
     }
+}
+
+// ---------- migrations ----------
+
+// The files of `files` that are migrations, in the order they run in: by the
+// number their name starts with, then by name, so `2_b.sql` comes before
+// `10_a.sql`. Other files, such as a README, are left alone.
+fn migrations(files: Map[Str, Bytes]) -> List[Str] {
+    files.keys().filter(|n| n.ends_with(".sql")).sort_by(migration_order)
+}
+
+fn migration_order(name: Str) -> (Int, Str) {
+    let digits = name.bytes().take_while(|c| c >= 48 && c <= 57).len()
+    (name.slice(0, digits.min(18)).parse_int() ?? 0, name)
+}
+
+// The migrations still to run in a database where those of `ran` did, each a
+// name and its file's sha256. One it knows that the program has not is from a
+// newer copy of the program, and no error. Err says what is wrong.
+fn migrations_left(files: Map[Str, Bytes], ran: Map[Str, Str]) -> Result[List[Str], Str] {
+    let mut left: List[Str] = []
+    let last = ran.keys().sort_by(migration_order).last()
+    for name in migrations(files) {
+        match (ran.get(name), last) {
+            (Some(sha), _) => {
+                if sha != hash.sha256_hex(files[name]) {
+                    return Err("the migration {name} was changed after it ran in this database: put it back as it was, and write the change in a new file")
+                }
+            },
+            (None, Some(l)) if migration_order(name) < migration_order(l) => {
+                return Err("the migration {name} comes before {l}, which already ran in this database: give it a later name")
+            },
+            _ => left.push(name),
+        }
+    }
+    Ok(left)
+}
+
+// Whether a migration asks not to run in a transaction.
+fn runs_alone(text: Str) -> Bool {
+    text.split("\n")[0].trim() == "-- limen: no transaction"
+}
+
+// What `q` says in its column `yes`.
+fn says(self: Db, q: Query) -> Result[Bool, IoError] {
+    Ok((self.query_one(q)?).flat_map(|r| r.int("yes")) == Some(1))
+}
+
+// Bring the database's tables up to date: run the SQL files of `files` that
+// it has not had yet, in order, and return their names. A program calls it
+// when it starts:
+//
+//   db.migrate(embed_dir("migrations"))?
+//
+// Each file (`0001_todos.sql`) runs in a transaction of its own, which also
+// writes its name in the table `limen_migrations`, so it runs whole and once,
+// or not at all. Copies of the program that start together take turns. It is
+// an error when a file changed after it ran, and when a new one sorts before
+// one that ran. A file whose first line is `-- limen: no transaction` runs
+// outside one, which `CREATE INDEX CONCURRENTLY` asks for.
+pub fn migrate(self: Db, files: Map[Str, Bytes]) -> Result[List[Str], IoError] {
+    // The lock is asked for again and again, not waited for: a statement that
+    // waits is a transaction, and CREATE INDEX CONCURRENTLY waits for every
+    // transaction, so the two would wait for each other. The number is this
+    // module's own.
+    while !self.says(raw("SELECT pg_try_advisory_lock(7813206945526142821) AS yes"))? {
+        self.query(raw("SELECT pg_sleep(0.1)"))?
+    }
+    defer {
+        let _ = self.query(raw("SELECT pg_advisory_unlock(7813206945526142821)"))
+    }
+    if !self.says(raw("SELECT to_regclass('limen_migrations') IS NOT NULL AS yes"))? {
+        let _ = self.exec(raw("CREATE TABLE limen_migrations (name text PRIMARY KEY, sha256 text NOT NULL, applied timestamptz NOT NULL DEFAULT now())"))?
+    }
+    let mut ran: Map[Str, Str] = map()
+    for r in self.query(raw("SELECT name, sha256 FROM limen_migrations"))? {
+        ran[r.text("name") ?? ""] = r.text("sha256") ?? ""
+    }
+    let left = migrations_left(files, ran).map_error(|e| Failed("postgres: " + e))?
+    for name in left {
+        let text = files[name].to_str()
+        let run = || self.exec(raw(text)).map_error(|e| match e {
+            Failed(m) if m.starts_with("postgres: ") => Failed("postgres: {name}: {m.slice(10, m.len())}"),
+            e => e,
+        })
+        let done = || self.exec(raw("INSERT INTO limen_migrations (name, sha256) VALUES ($1, $2)", [Text(name), Text(hash.sha256_hex(files[name]))]))
+        if runs_alone(text) {
+            run()?
+            done()?
+        } else {
+            self.transaction(|| {
+                run()?
+                if (self.state)() != in_transaction() {
+                    return Err(Failed("postgres: {name} ends the transaction it runs in: take its COMMIT or ROLLBACK out, or start it with `-- limen: no transaction`"))
+                }
+                done()
+            })?
+        }
+    }
+    Ok(left)
 }
 
 // ---------- sessions ----------

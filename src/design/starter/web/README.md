@@ -20,6 +20,9 @@ limen build main.lmn    # build one binary that serves the whole site
 - `assets/` is served under `/assets/`: `style.css` (the design's tokens and
   components; change it freely), `forms.css`, the logo, the fonts and the
   theme switch.
+- `migrations/` has the tables, as SQL files that are inside the program. It
+  runs those that the database has not had yet when it starts. To change a
+  table add a file, `0002_email.sql`; a file that ran is not changed any more.
 - `data/` has the database, `site.db`, made when the site first runs. It is
   SQLite; on Linux that needs the packages `libsqlite3-dev` and `libssl-dev`
   (Debian and Ubuntu's names).

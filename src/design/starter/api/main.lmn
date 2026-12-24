@@ -42,7 +42,10 @@ fn main(root: Root) -> Result[(), dyn Error] {
     let address = root.env.get("DATABASE_URL")? "DATABASE_URL is not set: README.md has how to start a Postgres and what to set"
 
     let db = postgres.pool(root.net, root.rand, address, 8)? "connecting to the database"
-    postgres.using(db, store.migrate)? "making the tables"
+    let ran = postgres.using(db, store.migrate)? "bringing the tables up to date"
+    for name in ran {
+        l.field("file", name).info("migration")
+    }
 
     let reg = metrics.registry()
     reg.runtime()

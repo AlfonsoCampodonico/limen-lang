@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "sql-migrate.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[\"2_t.sql\", \"10_y.sql\"]\n[]\nsql: 12_bad.sql: no such table: nowhere\nSome(0)\nran []\nsql: the migration 3_late.sql comes before 11_z.sql, which already ran in this database: give it a later name\nsql: the migration 2_t.sql was changed after it ran in this database: put it back as it was, and write the change in a new file\nsql: 12_ends.sql ends the transaction it runs in: take its COMMIT or ROLLBACK out, or start it with `-- limen: no transaction`\nran [\"13_alone.sql\"]\n[[Text(\"2_t.sql\"), Int(64)], [Text(\"10_y.sql\"), Int(64)], [Text(\"11_z.sql\"), Int(64)], [Text(\"13_alone.sql\"), Int(64)]]\n",
+  "stderr": "",
+  "exit": 0
+}

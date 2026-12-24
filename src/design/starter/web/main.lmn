@@ -74,7 +74,7 @@ fn main(root: Root) -> Result[(), IoError] {
 fn site(rand: Rand, clock: Clock) -> fn(http.Request) -> http.Response {
     let db = sql.memory() ?? panic("no database")
     let a = accounts.open(db, rand, clock, true) ?? panic("no tables")
-    let routes = routes(a, log.to(|line| ()))
+    let routes = routes(a, log.to(|_| ()))
     |r| answer(a, routes, r)
 }
 

@@ -21,17 +21,11 @@ pub struct Change {
     pub done: Option[Bool],
 }
 
-// Run at each start, so it has to be right for a database that has the table.
-pub fn migrate(db: postgres.Db) -> Result[(), IoError] {
-    db.exec(postgres"""
-        CREATE TABLE IF NOT EXISTS todos (
-            id bigserial PRIMARY KEY,
-            title text NOT NULL,
-            done boolean NOT NULL DEFAULT false,
-            created_at timestamptz NOT NULL DEFAULT now()
-        )
-        """)?
-    Ok(())
+// Bring the tables up to date: run the files of migrations/ that this database
+// has not had yet, in order. To change a table add a file, such as
+// `0002_due.sql`; one that ran somewhere has to stay as it is.
+pub fn migrate(db: postgres.Db) -> Result[List[Str], IoError] {
+    db.migrate(embed_dir("migrations"))
 }
 
 pub fn add(db: postgres.Db, new: NewTodo) -> Result[Option[Todo], IoError] {
@@ -67,7 +61,7 @@ fn with_tables(net: Net, env: Env, rand: Rand, body: fn(postgres.Db)) {
     let server = env.get("DATABASE_URL") ?? "postgres://postgres:dev@127.0.0.1:5432/postgres?sslmode=disable"
     postgres.scratch(net, rand, server, |address| {
         let db = postgres.connect(net, rand, address) ?? panic("no connection")
-        migrate(db) ?? panic("no tables")
+        migrate(db).map_error(|e| panic(e.message()))
         body(db)
     })
 }
