@@ -4868,12 +4868,17 @@ static long w_cpu_count(void) {
 #else
 static long w_cpu_count(void) { return sysconf(_SC_NPROCESSORS_ONLN); }
 #endif
-W_RT void w_pool_start(void) {
+/* The threads that run tasks. */
+static long w_pool_size(void) {
   long n = w_cpu_count();
   const char *e = getenv("LIMEN_THREADS");
   if (e) n = atol(e);
   if (n > W_MAX_WORKERS) n = W_MAX_WORKERS;
   if (w_virtual) n = 1;   /* virtual time: tasks take turns on one thread, in start order, the same every run */
+  return n;
+}
+W_RT void w_pool_start(void) {
+  long n = w_pool_size();
   for (long i = 1; i < n; i++) {
     pthread_t th;
     pthread_create(&th, NULL, w_worker_thread, NULL);
@@ -7670,6 +7675,41 @@ W_RT WIo Cap_listen_udp(WCap *l, WStr *addr) {
   WCap *c = w_udp_cap(CAP_UDP_LISTENER, fd, l);
   c->port = port;
   return io_ok_ptr(c);
+}
+/* Another socket on the address of the UDP listener `l`, its n-th, so that
+   several tasks can receive: Linux gives each sender's datagrams to one of
+   them. There are as many as threads that run tasks; past that, elsewhere,
+   and if it cannot be had, the one that comes back is closed, with port 0.
+   The first is bound before it lets others in, so that a second program finds
+   the port taken. */
+W_RT WCap *w_udp_again(WCap *l, int64_t n) {
+  int fd = -1;
+#if defined(__linux__) && defined(SO_REUSEPORT)
+  int have = n < w_pool_size() ? w_sock_enter(l) : -1, one = 1;
+  if (have >= 0) {
+    union { struct sockaddr a; struct sockaddr_in v4; struct sockaddr_in6 v6; } sa;
+    socklen_t sl = sizeof sa;
+    int only = 0; socklen_t ol = sizeof only;
+    if (getsockname(have, &sa.a, &sl) == 0 && setsockopt(have, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one) == 0)
+      fd = socket(sa.a.sa_family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd >= 0) {
+      if (sa.a.sa_family == AF_INET6 && getsockopt(have, IPPROTO_IPV6, IPV6_V6ONLY, &only, &ol) == 0) setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &only, sizeof only);
+      if (setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one) < 0 || bind(fd, &sa.a, sl) < 0) { close(fd); fd = -1; }
+      else w_nonblock(fd);
+    }
+    w_sock_leave(l);
+  }
+#else
+  (void)n;
+#endif
+  if (fd >= 0) {
+    WCap *c = w_udp_cap(CAP_UDP_LISTENER, fd, l);
+    c->port = l->port;
+    return c;
+  }
+  WCap *c = cap_new(CAP_UDP_LISTENER);
+  c->fd = -1; c->port = 0;
+  return c;
 }
 #if defined(__linux__) && !defined(UDP_GRO)
 #define UDP_GRO 104
@@ -11182,6 +11222,7 @@ W_REFUSE(void, w_udp_train_free, (void *p))
 W_REFUSE(WStr *, w_quic_seal, (WStr *keys, int64_t pn, int64_t from, int64_t at, int64_t pl, WStr *buf))
 W_REFUSE(WStr *, w_quic_open, (WStr *keys, WStr *d, int64_t from, int64_t at, int64_t end, int64_t largest, int64_t phase))
 W_REFUSE(int64_t, w_udp_same, (WCap *a, WCap *b))
+W_REFUSE(WCap *, w_udp_again, (WCap *l, int64_t n))
 W_REFUSE(WStr *, w_udp_train, (WCap *c, WStr *s, int64_t seg))
 W_REFUSE(WStr *, w_quic, (WCap *u, int64_t op, int64_t id, int64_t level, WStr *a, WStr *b, WStr *c))
 W_REFUSE(void, w_tls_release, (WCap *c))

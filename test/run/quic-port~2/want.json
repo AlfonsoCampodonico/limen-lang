@@ -1,0 +1,13 @@
+{
+  "kind": "tsan",
+  "file": "quic-port.lmn",
+  "grants": [
+    "net=127.0.0.1/udp",
+    "listen=127.0.0.1/udp",
+    "fs=@TEST@/tls:ro"
+  ],
+  "args": [],
+  "stdout": "a second server: is refused\nanswered: 1600\nthe server: Ok(())\nafter it: true\n",
+  "stderr": "",
+  "exit": 0
+}
