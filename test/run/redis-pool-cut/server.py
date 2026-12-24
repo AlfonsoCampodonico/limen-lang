@@ -1,5 +1,5 @@
 """A Redis server that answers each command with its last word, 300 ms late
-for `slow`. `die` ends the connection."""
+for `slow`. `die` ends the connection, and `last` does once it is answered."""
 import socket
 import threading
 import time
@@ -21,6 +21,9 @@ def serve(sock):
         if word == b"slow":
             time.sleep(0.3)
         sock.sendall(b"$%d\r\n%s\r\n" % (len(word), word))
+        if word == b"last":
+            sock.shutdown(socket.SHUT_RDWR)
+            return
 
 
 def run(sock):
