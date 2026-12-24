@@ -1,0 +1,15 @@
+// What of a built-in net grant LIMEN_GRANTS leaves.
+fn main(root: Root) {
+    for host in ["one.invalid", "two.invalid:80", "three.invalid"] {
+        let (name, port) = match host.split(":") {
+            [h, p] => (h, p),
+            _ => (host, "443"),
+        }
+        let said = match root.net.connect(name + ":" + port) {
+            Err(Denied(_)) => "denied",
+            _ => "allowed",
+        }
+        root.stdout.print(host + " " + said)
+    }
+    root.stdout.print("home {root.env.get("HOME").is_some()}")
+}

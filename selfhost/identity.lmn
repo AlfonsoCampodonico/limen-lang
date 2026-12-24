@@ -19,6 +19,7 @@ fn own() -> List[(Str, Bytes)] {
         ("asm.lmn", embed_bytes("asm.lmn")),
         ("ast.lmn", embed_bytes("ast.lmn")),
         ("board.lmn", embed_bytes("board.lmn")),
+        ("builtin.lmn", embed_bytes("builtin.lmn")),
         ("builtins.lmn", embed_bytes("builtins.lmn")),
         ("bundle.lmn", embed_bytes("bundle.lmn")),
         ("caps.lmn", embed_bytes("caps.lmn")),

@@ -1,0 +1,690 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "build-grants",
+      "run": [
+        "limen",
+        "build",
+        "main.lmn",
+        "-o",
+        "ro",
+        "--grant",
+        "fs=args:ro"
+      ],
+      "exit": 0,
+      "stdout": "built in: fs=args:ro\n"
+    },
+    {
+      "name": "build-grants-caps",
+      "run": [
+        "limen",
+        "caps",
+        "ro"
+      ],
+      "exit": 0,
+      "stdout": "built in fs=args:ro\n"
+    },
+    {
+      "name": "build-grants-caps-json",
+      "run": [
+        "limen",
+        "caps",
+        "ro",
+        "--json"
+      ],
+      "exit": 0,
+      "stdout": "{\"built_in\":[\"fs=args:ro\"],\"takes_grants\":false}\n"
+    },
+    {
+      "name": "build-grants-read",
+      "run": [
+        "./ro",
+        "read",
+        "a",
+        "./a",
+        "@CASE@/a",
+        "dir/../a"
+      ],
+      "exit": 0,
+      "stdout": "a: hello\n./a: hello\n@CASE@/a: hello\ndir/../a: hello\n"
+    },
+    {
+      "name": "build-grants-not-files",
+      "run": [
+        "./ro",
+        "read",
+        "dir",
+        "gone",
+        "--grant",
+        "fs=.",
+        "--"
+      ],
+      "exit": 0,
+      "stdout": "dir: denied, fs: `dir` is a directory: only the files the command line names are granted\ngone: failed, fs: `gone` does not exist\n--grant: failed, fs: `--grant` does not exist\nfs=.: failed, fs: `fs=.` does not exist\n--: failed, fs: `--` does not exist\n"
+    },
+    {
+      "name": "build-grants-beside",
+      "run": [
+        "./ro",
+        "beside",
+        "a"
+      ],
+      "exit": 0,
+      "stdout": "a: denied, fs: `main.lmn` is not a file the command line names\n"
+    },
+    {
+      "name": "build-grants-cached",
+      "run": [
+        "./ro",
+        "cached",
+        "a"
+      ],
+      "exit": 0,
+      "stdout": "a: hello\nhello\n"
+    },
+    {
+      "name": "build-grants-part",
+      "run": [
+        "./ro",
+        "part",
+        "a"
+      ],
+      "exit": 0,
+      "stdout": "a: ell\n"
+    },
+    {
+      "name": "build-grants-stdin",
+      "run": [
+        "./ro",
+        "read",
+        "/dev/stdin"
+      ],
+      "exit": 0,
+      "stdin_cmd": "echo piped",
+      "stdout": "/dev/stdin: piped\n"
+    },
+    {
+      "name": "build-grants-info",
+      "run": [
+        "./ro",
+        "info",
+        "a",
+        "dir",
+        "gone"
+      ],
+      "exit": 0,
+      "stdout": "a: true false 6 true false\ndir: true true 0 false true\ngone: false false failed, fs: `gone` does not exist\n"
+    },
+    {
+      "name": "build-grants-read-only",
+      "run": [
+        "./ro",
+        "write",
+        "a"
+      ],
+      "exit": 0,
+      "stdout": "a: denied, fs: this capability is read-onlyhello\n"
+    },
+    {
+      "name": "build-grants-list",
+      "run": [
+        "./ro",
+        "list",
+        "a",
+        "dir"
+      ],
+      "exit": 0,
+      "stdout": "a: denied, fs: `a`: the files the command line names can be read and written, and nothing else\ndir: denied, fs: `dir`: the files the command line names can be read and written, and nothing else\n"
+    },
+    {
+      "name": "build-grants-under",
+      "run": [
+        "./ro",
+        "under",
+        "dir"
+      ],
+      "exit": 0,
+      "stdout": "dir: denied, fs: not granted\n"
+    },
+    {
+      "name": "build-grants--dev",
+      "run": [
+        "limen",
+        "build",
+        "main.lmn",
+        "-o",
+        "rw",
+        "--dev",
+        "--grant",
+        "fs=args"
+      ],
+      "exit": 0,
+      "stdout": "built in: fs=args\n"
+    },
+    {
+      "write": {
+        "w": "hello\n"
+      }
+    },
+    {
+      "name": "build-grants-write--dev",
+      "run": [
+        "./rw",
+        "write",
+        "w"
+      ],
+      "exit": 0,
+      "stdout": "w: written new\n"
+    },
+    {
+      "name": "build-grants-append--dev",
+      "run": [
+        "./rw",
+        "append",
+        "w"
+      ],
+      "exit": 0,
+      "stdout": "w: added new\nmore\n"
+    },
+    {
+      "name": "build-grants-written--dev",
+      "run": [
+        "cat",
+        "w"
+      ],
+      "exit": 0,
+      "stdout": "new\nmore\n"
+    },
+    {
+      "name": "build-grants--quick",
+      "run": [
+        "limen",
+        "build",
+        "main.lmn",
+        "-o",
+        "rw",
+        "--quick",
+        "--grant",
+        "fs=args"
+      ],
+      "exit": 0,
+      "stdout": "built in: fs=args\n"
+    },
+    {
+      "write": {
+        "w": "hello\n"
+      }
+    },
+    {
+      "name": "build-grants-write--quick",
+      "run": [
+        "./rw",
+        "write",
+        "w"
+      ],
+      "exit": 0,
+      "stdout": "w: written new\n"
+    },
+    {
+      "name": "build-grants-append--quick",
+      "run": [
+        "./rw",
+        "append",
+        "w"
+      ],
+      "exit": 0,
+      "stdout": "w: added new\nmore\n"
+    },
+    {
+      "name": "build-grants-written--quick",
+      "run": [
+        "cat",
+        "w"
+      ],
+      "exit": 0,
+      "stdout": "new\nmore\n"
+    },
+    {
+      "name": "build-grants-not-made",
+      "run": [
+        "./rw",
+        "write",
+        "gone"
+      ],
+      "exit": 0,
+      "stdout": "gone: failed, fs: `gone` does not existfailed, fs: `gone` does not exist\n"
+    },
+    {
+      "name": "build-grants-narrowed",
+      "run": [
+        "./rw",
+        "narrowed",
+        "w"
+      ],
+      "exit": 0,
+      "stdout": "w: denied, fs: this capability is read-only\n"
+    },
+    {
+      "name": "build-grants-move",
+      "run": [
+        "./rw",
+        "move",
+        "w"
+      ],
+      "exit": 0,
+      "stdout": "w: denied, fs: `w`: the files the command line names can be read and written, and nothing else, denied, fs: `w`: the files the command line names can be read and written, and nothing else\n"
+    },
+    {
+      "name": "limen-grants-none",
+      "run": [
+        "./rw",
+        "append",
+        "w"
+      ],
+      "exit": 0,
+      "env": {
+        "LIMEN_GRANTS": "none"
+      },
+      "stdout": "w: denied, fs: not granteddenied, fs: not granted\n"
+    },
+    {
+      "name": "limen-grants-other",
+      "run": [
+        "./rw",
+        "append",
+        "w"
+      ],
+      "exit": 0,
+      "env": {
+        "LIMEN_GRANTS": "net"
+      },
+      "stdout": "w: denied, fs: not granteddenied, fs: not granted\n"
+    },
+    {
+      "name": "limen-grants-ro",
+      "run": [
+        "./rw",
+        "append",
+        "w"
+      ],
+      "exit": 0,
+      "env": {
+        "LIMEN_GRANTS": "fs=args:ro"
+      },
+      "stdout": "w: denied, fs: this capability is read-onlynew\nmore\n"
+    },
+    {
+      "name": "limen-grants-dir",
+      "run": [
+        "./rw",
+        "read",
+        "w",
+        "dir/b"
+      ],
+      "exit": 0,
+      "env": {
+        "LIMEN_GRANTS": "fs=dir"
+      },
+      "stdout": "w: denied, fs: `w` is not granted\ndir/b: inside\n"
+    },
+    {
+      "name": "limen-grants-dir-ro",
+      "run": [
+        "./rw",
+        "write",
+        "dir/b"
+      ],
+      "exit": 0,
+      "env": {
+        "LIMEN_GRANTS": "net=x,fs=dir:ro"
+      },
+      "stdout": "dir/b: denied, fs: this capability is read-onlyinside\n"
+    },
+    {
+      "name": "limen-grants-no-more",
+      "run": [
+        "./ro",
+        "write",
+        "a"
+      ],
+      "exit": 0,
+      "env": {
+        "LIMEN_GRANTS": "fs=args,net=*"
+      },
+      "stdout": "a: denied, fs: this capability is read-onlyhello\n"
+    },
+    {
+      "name": "limen-grants-kind",
+      "run": [
+        "./rw",
+        "read",
+        "w"
+      ],
+      "exit": 0,
+      "env": {
+        "LIMEN_GRANTS": "fs"
+      },
+      "stdout": "w: new\nmore\n"
+    },
+    {
+      "name": "build-grants-net",
+      "run": [
+        "limen",
+        "build",
+        "net.lmn",
+        "--grant",
+        "net=one.invalid",
+        "--grant",
+        "net=two.invalid",
+        "--grant",
+        "env=HOME"
+      ],
+      "exit": 0,
+      "stdout": "built in: net=one.invalid, net=two.invalid, env=HOME\n"
+    },
+    {
+      "name": "build-grants-net-run",
+      "run": [
+        "./net"
+      ],
+      "exit": 0,
+      "stdout": "one.invalid allowed\ntwo.invalid:80 allowed\nthree.invalid denied\nhome true\n",
+      "env": {
+        "HOME": "/"
+      }
+    },
+    {
+      "name": "limen-grants-net",
+      "run": [
+        "./net"
+      ],
+      "exit": 0,
+      "env": {
+        "LIMEN_GRANTS": "net=two.invalid:80,net=three.invalid"
+      },
+      "stdout": "one.invalid denied\ntwo.invalid:80 allowed\nthree.invalid denied\nhome false\n"
+    },
+    {
+      "name": "limen-grants-net-all",
+      "run": [
+        "./net"
+      ],
+      "exit": 0,
+      "env": {
+        "LIMEN_GRANTS": "net=*"
+      },
+      "stdout": "one.invalid allowed\ntwo.invalid:80 allowed\nthree.invalid denied\nhome false\n"
+    },
+    {
+      "name": "build-grants-dir",
+      "run": [
+        "limen",
+        "build",
+        "main.lmn",
+        "-o",
+        "in",
+        "--grant",
+        "fs=dir:ro"
+      ],
+      "exit": 0,
+      "stdout": "built in: fs=dir:ro\n"
+    },
+    {
+      "name": "build-grants-dir-read",
+      "run": [
+        "./in",
+        "read",
+        "b"
+      ],
+      "exit": 0,
+      "stdout": "b: inside\n"
+    },
+    {
+      "name": "build-grants-dir-gone",
+      "run": [
+        "../in",
+        "read",
+        "b"
+      ],
+      "exit": 2,
+      "cwd": "sub",
+      "stderr": "limen: fs grant: no such directory\n"
+    },
+    {
+      "name": "build-grants-none",
+      "run": [
+        "limen",
+        "build",
+        "main.lmn",
+        "-o",
+        "bare",
+        "--grant",
+        "none"
+      ],
+      "exit": 0,
+      "stdout": "built in: none\n"
+    },
+    {
+      "name": "build-grants-none-run",
+      "run": [
+        "./bare",
+        "read",
+        "a"
+      ],
+      "exit": 0,
+      "stdout": "a: denied, fs: not granted\n"
+    },
+    {
+      "name": "build-grants-without",
+      "run": [
+        "limen",
+        "build",
+        "main.lmn",
+        "-o",
+        "plain"
+      ],
+      "exit": 0,
+      "stdout": ""
+    },
+    {
+      "name": "build-grants-without-caps",
+      "run": [
+        "limen",
+        "caps",
+        "plain"
+      ],
+      "exit": 0,
+      "stdout": "no grants built in: it is given its own when it starts, plain --grant KIND=VALUE -- ARGS\n"
+    },
+    {
+      "name": "build-grants-without-run",
+      "run": [
+        "./plain",
+        "read",
+        "a"
+      ],
+      "exit": 2,
+      "stderr_has": [
+        "unknown argument",
+        "usage: PROGRAM"
+      ]
+    },
+    {
+      "name": "fs-args-flag",
+      "run": [
+        "./plain",
+        "--grant",
+        "fs=args:ro",
+        "--",
+        "read",
+        "a"
+      ],
+      "exit": 0,
+      "stdout": "a: hello\n",
+      "env": {
+        "LIMEN_GRANTS": "none"
+      }
+    },
+    {
+      "name": "fs-args-run",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "fs=args:ro",
+        "--",
+        "read",
+        "a",
+        "dir"
+      ],
+      "exit": 0,
+      "stdout": "a: hello\ndir: denied, fs: `dir` is a directory: only the files the command line names are granted\n"
+    },
+    {
+      "write": {
+        "p/limen.toml": "[grants]\nfs = \"args:ro\"\n",
+        "p/main.lmn": "fn main(root: Root) {\n    root.stdout.print(root.fs.read(root.args()[0]) ?? \"none\")\n}\n"
+      }
+    },
+    {
+      "name": "fs-args-toml",
+      "run": [
+        "limen",
+        "run",
+        "p/main.lmn",
+        "--",
+        "a"
+      ],
+      "exit": 0,
+      "stdout": "hello\n\n"
+    },
+    {
+      "name": "build-grants-bad-twice",
+      "run": [
+        "limen",
+        "build",
+        "main.lmn",
+        "-o",
+        "bad",
+        "--grant",
+        "fs=args",
+        "--grant",
+        "fs=."
+      ],
+      "exit": 2,
+      "stderr_has": [
+        "fs grant: a program has one directory, or fs=args"
+      ]
+    },
+    {
+      "name": "build-grants-bad-kind",
+      "run": [
+        "limen",
+        "build",
+        "main.lmn",
+        "-o",
+        "bad",
+        "--grant",
+        "disk=/"
+      ],
+      "exit": 2,
+      "stderr_has": [
+        "unknown grant `disk=/`"
+      ]
+    },
+    {
+      "name": "build-grants-bad-sandbox",
+      "run": [
+        "limen",
+        "build",
+        "main.lmn",
+        "-o",
+        "bad",
+        "--grant",
+        "no-sandbox"
+      ],
+      "exit": 2,
+      "stderr_has": [
+        "a program cannot have `no-sandbox` built in"
+      ]
+    },
+    {
+      "name": "build-grants-bad-none-more",
+      "run": [
+        "limen",
+        "build",
+        "main.lmn",
+        "-o",
+        "bad",
+        "--grant",
+        "none",
+        "--grant",
+        "fs=."
+      ],
+      "exit": 2,
+      "stderr_has": [
+        "a program cannot have `none` built in beside other grants"
+      ]
+    },
+    {
+      "name": "build-grants-bad-folder",
+      "run": [
+        "limen",
+        "build",
+        "main.lmn",
+        "-o",
+        "bad",
+        "--grant",
+        "folder=x"
+      ],
+      "exit": 2,
+      "stderr_has": [
+        "folder grant: write folder=NAME=DIR"
+      ]
+    },
+    {
+      "name": "build-grants-emit-c",
+      "run": [
+        "limen",
+        "build",
+        "main.lmn",
+        "-o",
+        "bad",
+        "--emit-c",
+        "--grant",
+        "fs=."
+      ],
+      "exit": 2,
+      "stderr_has": [
+        "not with --tests"
+      ]
+    },
+    {
+      "name": "caps-not-limen",
+      "run": [
+        "limen",
+        "caps",
+        "/bin/sh"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "is not a program `limen build` made"
+      ]
+    },
+    {
+      "name": "repl-args",
+      "run": [
+        "limen",
+        "repl",
+        "--grant",
+        "fs=args"
+      ],
+      "exit": 2,
+      "stderr_has": [
+        "the REPL does not take fs=args"
+      ]
+    }
+  ]
+}

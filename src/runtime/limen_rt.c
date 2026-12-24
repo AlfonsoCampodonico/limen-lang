@@ -2260,6 +2260,7 @@ W_RT WCap *Cap_copy_kind(WCap *x) {
   c->nhosts = x->nhosts;
   c->root = x->root ? w_strdup(x->root) : NULL;
   c->ro = x->ro;
+  c->named = x->named;
   if (x->client) c->client = w_tls_client_dup(x->client);
   if (x->alpn) { c->alpn = (char *)w_raw((size_t)x->nalpn); memcpy(c->alpn, x->alpn, (size_t)x->nalpn); c->nalpn = x->nalpn; }
   return c;
@@ -2297,6 +2298,10 @@ W_RT bool Cap_ui_allows(WCap *c, WStr *what) {
          || (g_ui_clip && what->len == 9 && memcmp(what->data, "clipboard", 9) == 0);
 }
 bool g_fs_ro;
+static bool g_fs_named;   /* `fs=args` */
+#ifndef LIMEN_ONE
+static void w_named_open(bool ro, const char *within);
+#endif
 /* the `folder=NAME=DIR` grants */
 static WFolder *g_folders;
 static int g_nfolders;
@@ -2408,7 +2413,11 @@ W_RT char *w_exec_entry(const char *g) {
   return e;
 }
 
+/* whether the grants are the binary's own (w_built_grants): its command
+   line then has none */
+static bool g_built_in;
 W_RT void w_usage(const char *m) {
+  if (g_built_in) { fprintf(stderr, "%s%s\n", strncmp(m, "limen: ", 7) == 0 ? "" : "limen: ", m); exit(2); }
   fprintf(stderr, "%s\nusage: PROGRAM [--grant KIND=VALUE]... [--seed N] [--no-sandbox] [-- ARGS...]\n", m);
   exit(2);
 }
@@ -2473,6 +2482,172 @@ static WUdpPorts w_udp_ports(char **grants, int n, int *ports) {
   return u;
 }
 #endif
+/* One `--grant KIND=VALUE`. */
+static void w_grant(const char *g) {
+  if (strncmp(g, "net=", 4) == 0 || strncmp(g, "listen=", 7) == 0) {
+    /* refused as the CLI refuses it (Caps.entry_error) */
+    const char *v = strchr(g, '=') + 1;
+    char why[600];
+    if (w_entry_error(v, why, sizeof why)) {
+      char m[700];
+      snprintf(m, sizeof m, "limen: %.*s grant %s", (int)(v - g - 1), g, why);
+      w_usage(m);
+    }
+  }
+  if (strncmp(g, "net=", 4) == 0) {
+    g_hosts = (char **)w_realloc(g_hosts, sizeof(char *) * (size_t)(g_nhosts + 1));
+    g_hosts[g_nhosts++] = w_strdup(g + 4);
+  } else if (strncmp(g, "fs=", 3) == 0) {
+    char *v = w_strdup(g + 3);
+    size_t n = strlen(v);
+    if (n > 3 && strcmp(v + n - 3, ":ro") == 0) { v[n - 3] = 0; g_fs_ro = true; }
+    /* one fs grant, the last; the files are opened once the arguments are known */
+    g_fs_named = strcmp(v, "args") == 0;
+    if (g_fs_named) { free(v); g_fs_root = NULL; return; }
+    char *r = realpath(v, NULL);
+    struct stat st;
+    if (!r || stat(r, &st) != 0 || !S_ISDIR(st.st_mode)) w_usage("fs grant: no such directory");
+    free(v);
+    g_fs_root = r;
+  } else if (strncmp(g, "folder=", 7) == 0) {
+    const char *eq = strchr(g + 7, '=');
+    if (!eq || eq == g + 7) w_usage("folder grant: write folder=NAME=DIR, or folder=NAME=DIR:ro");
+    WFolder f = { w_strndup(g + 7, (size_t)(eq - g - 7)), NULL, 0 };
+    for (int k = 0; k < g_nfolders; k++) if (strcmp(g_folders[k].name, f.name) == 0) w_usage("folder grant: two have the same name");
+    char *v = w_strdup(eq + 1);
+    size_t n = strlen(v);
+    if (n > 3 && strcmp(v + n - 3, ":ro") == 0) { v[n - 3] = 0; f.ro = 1; }
+    f.dir = realpath(v, NULL);
+    struct stat st;
+    if (!f.dir || stat(f.dir, &st) != 0 || !S_ISDIR(st.st_mode)) w_usage("folder grant: no such directory");
+    free(v);
+    g_folders = (WFolder *)w_realloc(g_folders, sizeof(WFolder) * (size_t)(g_nfolders + 1));
+    g_folders[g_nfolders++] = f;
+    w_fs_top_more(f.dir);
+  } else if (strncmp(g, "env=", 4) == 0) {
+    g_env = (char **)w_realloc(g_env, sizeof(char *) * (size_t)(g_nenv + 1));
+    g_env[g_nenv++] = w_strdup(g + 4);
+  } else if (strncmp(g, "exec=", 5) == 0) {
+    g_exec = (char **)w_realloc(g_exec, sizeof(char *) * (size_t)(g_nexec + 1));
+    g_exec[g_nexec] = w_exec_entry(g + 5);
+    if (!g_exec[g_nexec++]) w_usage("exec grant: write PROGRAM, or PROGRAM ARGS|ARGS... with no empty prefix and not for *");
+  } else if (strncmp(g, "foreign=", 8) == 0) {
+    /* one library, or several separated by commas: foreign=z,sqlite3 */
+    for (const char *p = g + 8;;) {
+      const char *comma = strchr(p, ',');
+      size_t n = comma ? (size_t)(comma - p) : strlen(p);
+      if (n == 0) w_usage("foreign grant: name C libraries, as in foreign=z or foreign=z,sqlite3");
+      g_foreign = (char **)w_realloc(g_foreign, sizeof(char *) * (size_t)(g_nforeign + 1));
+      g_foreign[g_nforeign++] = w_strndup(p, n);
+      if (!comma) break;
+      p = comma + 1;
+    }
+  } else if (strncmp(g, "listen=", 7) == 0) {
+    g_listen = (char **)w_realloc(g_listen, sizeof(char *) * (size_t)(g_nlisten + 1));
+    g_listen[g_nlisten++] = w_strdup(g + 7);
+  } else if (strcmp(g, "ui=window") == 0) {
+    g_ui = true;
+  } else if (strcmp(g, "ui=files") == 0) {
+    g_ui_files = true;
+  } else if (strcmp(g, "ui=clipboard") == 0) {
+    g_ui_clip = true;
+  } else if (strncmp(g, "ui=", 3) == 0) {
+    w_usage("ui grant: write ui=window, ui=files or ui=clipboard");
+  } else w_usage("unknown grant");
+}
+#ifndef LIMEN_ONE
+/* ---------- the grants in the binary ----------
+   `limen build --grant KIND=VALUE` writes the grants here, one a line, into
+   the program it has linked (selfhost/builtin.lmn finds the place by its
+   first 16 bytes, and `limen caps PROGRAM` reads it). Such a program has
+   those, and its whole command line is its own: `--grant` in it is an
+   argument like any other. LIMEN_GRANTS, for whoever runs it, takes grants
+   away and never adds one. Empty in every other program. */
+#define W_BUILT_IN_MAX 2032
+__attribute__((used, aligned(16))) static const volatile char w_built_in[16 + W_BUILT_IN_MAX] = "\177LIMEN\177GRANTS\177\n";
+/* What two entries of a `net` or a `listen` grant both permit: one of them,
+   or NULL for nothing. */
+static const char *w_entry_shared(const char *a, const char *b) {
+  char ha[512], hb[512]; int pa, pb; bool ua, ub;
+  if (!parse_entry(a, ha, sizeof ha, &pa, &ua) || !parse_entry(b, hb, sizeof hb, &pb, &ub) || ua != ub) return NULL;
+  bool same = strcmp(ha, hb) == 0;
+  if ((same || strcmp(ha, "*") == 0) && (pa < 0 || pa == pb)) return b;
+  if ((same || strcmp(hb, "*") == 0) && (pb < 0 || pa == pb)) return a;
+  return NULL;
+}
+/* whether what grant `a` permits holds all of what `b` does; `a` may be a kind alone */
+static bool w_grant_covers(const char *a, const char *b) {
+  if (strcmp(a, b) == 0) return true;
+  const char *ea = strchr(a, '='), *eb = strchr(b, '=');
+  if (!eb) return false;
+  if (!ea) return strlen(a) == (size_t)(eb - b) && strncmp(a, b, strlen(a)) == 0;
+  if (ea - a != eb - b || strncmp(a, b, (size_t)(ea - a)) != 0) return false;
+  size_t k = (size_t)(ea - a);
+#define IS(s) (k == strlen(s) && strncmp(a, s, k) == 0)
+  if (IS("net") || IS("listen")) return w_entry_shared(ea + 1, eb + 1) == eb + 1;
+  if (IS("env")) return strcmp(ea + 1, "*") == 0;
+  if (IS("exec")) return strcmp(ea + 1, "*") == 0 || (!strchr(ea + 1, ' ') && strncmp(ea + 1, eb + 1, strlen(ea + 1)) == 0 && eb[1 + strlen(ea + 1)] == ' ');
+  if (IS("fs") || IS("folder")) {
+    /* the same with `:ro`, or without it on both */
+    size_t na = strlen(a), nb = strlen(b);
+    return nb == na + 3 && strcmp(b + na, ":ro") == 0 && strncmp(a, b, na) == 0;
+  }
+#undef IS
+  return false;
+}
+/* The directory of a grant `fs=DIR` or `fs=DIR:ro`, or NULL */
+static char *w_grant_dir(const char *g, bool *ro) {
+  if (strncmp(g, "fs=", 3) != 0) return NULL;
+  char *v = w_strdup(g + 3);
+  size_t n = strlen(v);
+  *ro = n > 3 && strcmp(v + n - 3, ":ro") == 0;
+  if (*ro) v[n - 3] = 0;
+  char *r = strcmp(v, "args") == 0 ? NULL : realpath(v, NULL);
+  free(v);
+  return r;
+}
+/* Take the grants in the binary; false when it has none. `*within` is the
+   directory LIMEN_GRANTS keeps the files of `fs=args` to, if any. */
+static bool w_built_grants(char **within) {
+  char text[W_BUILT_IN_MAX + 1];
+  for (int i = 0; i < W_BUILT_IN_MAX; i++) text[i] = w_built_in[16 + i];
+  text[W_BUILT_IN_MAX] = 0;
+  if (!text[0]) return false;
+  g_built_in = true;
+  const char *only = getenv("LIMEN_GRANTS");
+  char *keep = only ? w_strdup(only) : NULL, *save = NULL;
+  const char *kept[256]; int nk = 0;
+  for (char *e = keep ? strtok_r(keep, ",", &save) : NULL; e; e = strtok_r(NULL, ",", &save)) {
+    if (nk == 256) w_usage("LIMEN_GRANTS: too many grants");
+    kept[nk++] = e;
+  }
+  char *lines = NULL;
+  for (char *g = strtok_r(text, "\n", &lines); g; g = strtok_r(NULL, "\n", &lines)) {
+    if (strcmp(g, "none") == 0) continue;
+    if (!only) { w_grant(g); continue; }
+    bool whole = false, args = strcmp(g, "fs=args") == 0 || strcmp(g, "fs=args:ro") == 0;
+    for (int i = 0; i < nk; i++) whole = whole || w_grant_covers(kept[i], g);
+    if (whole) { w_grant(g); continue; }
+    for (int i = 0; i < nk; i++) {
+      bool ro, mine;
+      char *dir = w_grant_dir(kept[i], &ro);
+      if (dir && args) {
+        if (*within) w_usage("LIMEN_GRANTS: fs takes one directory");
+        *within = dir;
+        w_grant(ro ? "fs=args:ro" : g);
+        continue;
+      }
+      char *own = dir ? w_grant_dir(g, &mine) : NULL;
+      /* the same directory or one that holds it, by another name or read-only */
+      if (own && w_fs_inside(dir, own)) { w_grant(g); g_fs_ro = g_fs_ro || ro; }
+      else if (strchr(kept[i], '=') && w_grant_covers(g, kept[i])) w_grant(kept[i]);
+      free(dir); free(own);
+    }
+  }
+  free(keep);
+  return true;
+}
+#endif
 #if LIMEN_IOS
 /* Nobody starts an app with arguments. The `ui` module's part, which every
    app has, gives those that its Info.plist holds; without it (a program of
@@ -2500,79 +2675,20 @@ W_RT void w_init(int argc, char **argv) {
   w_tool_init(argc, argv);
   argc = 0;
 #endif
+#ifndef LIMEN_ONE
+  char *within = NULL;
+  if (argc > 0 && w_built_grants(&within)) {
+    g_args = argv + 1;
+    g_nargs = argc - 1;
+    argc = 0;
+  }
+#endif
   for (int i = 1; i < argc; i++) {
     if (strcmp(argv[i], "--") == 0) { g_args = argv + i + 1; g_nargs = argc - i - 1; break; }
     if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) { g_rand_state = (uint64_t)strtoll(argv[++i], NULL, 10); g_rand_seeded = true; continue; }
     if (strcmp(argv[i], "--no-sandbox") == 0) { g_no_sandbox = true; continue; }
     if (strcmp(argv[i], "--grant") != 0 || i + 1 >= argc) w_usage("unknown argument");
-    const char *g = argv[++i];
-    if (strncmp(g, "net=", 4) == 0 || strncmp(g, "listen=", 7) == 0) {
-      /* refused as the CLI refuses it (Caps.entry_error) */
-      const char *v = strchr(g, '=') + 1;
-      char why[600];
-      if (w_entry_error(v, why, sizeof why)) {
-        char m[700];
-        snprintf(m, sizeof m, "limen: %.*s grant %s", (int)(v - g - 1), g, why);
-        w_usage(m);
-      }
-    }
-    if (strncmp(g, "net=", 4) == 0) {
-      g_hosts = (char **)w_realloc(g_hosts, sizeof(char *) * (size_t)(g_nhosts + 1));
-      g_hosts[g_nhosts++] = w_strdup(g + 4);
-    } else if (strncmp(g, "fs=", 3) == 0) {
-      char *v = w_strdup(g + 3);
-      size_t n = strlen(v);
-      if (n > 3 && strcmp(v + n - 3, ":ro") == 0) { v[n - 3] = 0; g_fs_ro = true; }
-      char *r = realpath(v, NULL);
-      struct stat st;
-      if (!r || stat(r, &st) != 0 || !S_ISDIR(st.st_mode)) w_usage("fs grant: no such directory");
-      free(v);
-      g_fs_root = r;
-    } else if (strncmp(g, "folder=", 7) == 0) {
-      const char *eq = strchr(g + 7, '=');
-      if (!eq || eq == g + 7) w_usage("folder grant: write folder=NAME=DIR, or folder=NAME=DIR:ro");
-      WFolder f = { w_strndup(g + 7, (size_t)(eq - g - 7)), NULL, 0 };
-      for (int k = 0; k < g_nfolders; k++) if (strcmp(g_folders[k].name, f.name) == 0) w_usage("folder grant: two have the same name");
-      char *v = w_strdup(eq + 1);
-      size_t n = strlen(v);
-      if (n > 3 && strcmp(v + n - 3, ":ro") == 0) { v[n - 3] = 0; f.ro = 1; }
-      f.dir = realpath(v, NULL);
-      struct stat st;
-      if (!f.dir || stat(f.dir, &st) != 0 || !S_ISDIR(st.st_mode)) w_usage("folder grant: no such directory");
-      free(v);
-      g_folders = (WFolder *)w_realloc(g_folders, sizeof(WFolder) * (size_t)(g_nfolders + 1));
-      g_folders[g_nfolders++] = f;
-      w_fs_top_more(f.dir);
-    } else if (strncmp(g, "env=", 4) == 0) {
-      g_env = (char **)w_realloc(g_env, sizeof(char *) * (size_t)(g_nenv + 1));
-      g_env[g_nenv++] = w_strdup(g + 4);
-    } else if (strncmp(g, "exec=", 5) == 0) {
-      g_exec = (char **)w_realloc(g_exec, sizeof(char *) * (size_t)(g_nexec + 1));
-      g_exec[g_nexec] = w_exec_entry(g + 5);
-      if (!g_exec[g_nexec++]) w_usage("exec grant: write PROGRAM, or PROGRAM ARGS|ARGS... with no empty prefix and not for *");
-    } else if (strncmp(g, "foreign=", 8) == 0) {
-      /* one library, or several separated by commas: foreign=z,sqlite3 */
-      for (const char *p = g + 8;;) {
-        const char *comma = strchr(p, ',');
-        size_t n = comma ? (size_t)(comma - p) : strlen(p);
-        if (n == 0) w_usage("foreign grant: name C libraries, as in foreign=z or foreign=z,sqlite3");
-        g_foreign = (char **)w_realloc(g_foreign, sizeof(char *) * (size_t)(g_nforeign + 1));
-        g_foreign[g_nforeign++] = w_strndup(p, n);
-        if (!comma) break;
-        p = comma + 1;
-      }
-    } else if (strncmp(g, "listen=", 7) == 0) {
-      g_listen = (char **)w_realloc(g_listen, sizeof(char *) * (size_t)(g_nlisten + 1));
-      g_listen[g_nlisten++] = w_strdup(g + 7);
-    } else if (strcmp(g, "ui=window") == 0) {
-      g_ui = true;
-    } else if (strcmp(g, "ui=files") == 0) {
-      g_ui_files = true;
-    } else if (strcmp(g, "ui=clipboard") == 0) {
-      g_ui_clip = true;
-    } else if (strncmp(g, "ui=", 3) == 0) {
-      w_usage("ui grant: write ui=window, ui=files or ui=clipboard");
-    } else w_usage("unknown grant");
+    w_grant(argv[++i]);
   }
   /* what Exec may start is kept apart from what the Fs can write (see
      limen_sandbox.h), which counts on one directory */
@@ -2580,6 +2696,8 @@ W_RT void w_init(int argc, char **argv) {
   /* restrict the whole process to the grants (limen_sandbox.h), before any
      thread starts; --no-sandbox turns it off, for debugging */
 #ifndef LIMEN_ONE
+  if (g_fs_named) w_named_open(g_fs_ro, within);
+  free(within);
   if (g_ui_files && w_ui_hooks) w_ui_hooks->files(w_folder_picked);
   if (g_ui && w_ui_hooks) w_ui_hooks->connect(!g_no_sandbox);   /* the display, which the sandbox puts out of reach */
   if (!g_no_sandbox) {
@@ -2599,7 +2717,7 @@ W_RT void w_init(int argc, char **argv) {
     WSandboxSpec sb = { g_fs_root, g_fs_root ? (int)g_fs_ro : 0, g_nhosts > 0 || g_nlisten > 0, g_nexec > 0, pb.p, udp_out, udp_in, g_ui && w_ui_hooks, g_folders, g_nfolders, g_ui_files && w_ui_hooks && g_nexec == 0 };
     char err[512];
     if (w_sandbox_enter(&sb, err, sizeof err) < 0) {
-      fprintf(stderr, "limen: %s (run with --no-sandbox to go without it)\n", err);
+      fprintf(stderr, g_built_in ? "limen: %s\n" : "limen: %s (run with --no-sandbox to go without it)\n", err);
       exit(1);
     }
     free(pb.p);
@@ -2641,7 +2759,8 @@ W_RT WCap *Cap_root_field(WCap *root, const char *f) {
   if (strcmp(f, "fs") == 0) {
     WCap *c = cap_new(CAP_FS);
     c->root = g_fs_root ? w_strdup(g_fs_root) : NULL;
-    c->ro = g_fs_root ? g_fs_ro : true;
+    c->named = g_fs_named;
+    c->ro = g_fs_root || g_fs_named ? g_fs_ro : true;
     return c;
   }
   if (strcmp(f, "stdout") == 0) return cap_new(CAP_STDOUT);
@@ -3469,11 +3588,155 @@ static void w_kept_put(WCap *fs, WStr *rel, uint64_t h, const char *path, const 
 static void w_kept_inherit(WCap *c, WCap *fs) {
   if (fs->kept) { w_rc_inc(&fs->kept->rc); c->kept = fs->kept; }
 }
+/* ---------- the files the command line names ----------
+   `fs=args` grants the files that are arguments of the program, and nothing
+   else: an Fs with no root, whose paths are the arguments' own texts. They
+   are opened when the program starts, before the sandbox is entered, so the
+   sandbox needs to let no path through; an operation works on the open file
+   (pread, pwrite), which a file put in its place later does not change. A
+   directory is never one of them: `.` is a common argument. */
+typedef struct WNamed { const char *text; size_t len; int fd; int err; bool plain; } WNamed;   /* fd < 0: err says why; plain: a regular file */
+static WNamed *g_named;
+static int g_nnamed;
+#ifndef LIMEN_ONE
+/* `within`: only files in that directory (LIMEN_GRANTS), or NULL */
+static void w_named_open(bool ro, const char *within) {
+  g_named = (WNamed *)w_raw(sizeof(WNamed) * (size_t)(g_nargs + 1));
+  for (int i = 0; i < g_nargs; i++) {
+    WNamed a = { g_args[i], strlen(g_args[i]), -1, 0, false };
+    struct stat st;
+    if (a.len == 0 || stat(a.text, &st) != 0) a.err = a.len ? errno : ENOENT;
+    else if (S_ISDIR(st.st_mode)) a.err = EISDIR;
+    else {
+      /* (a pipe opened for writing as well would never end) */
+      bool rw = !ro && !S_ISFIFO(st.st_mode);
+      a.fd = open(a.text, (rw ? O_RDWR : O_RDONLY) | O_CLOEXEC | O_NOCTTY);
+      if (a.fd < 0 && rw) a.fd = open(a.text, O_RDONLY | O_CLOEXEC | O_NOCTTY);
+      if (a.fd < 0) a.err = errno;
+      else if (fstat(a.fd, &st) != 0 || S_ISDIR(st.st_mode)) { close(a.fd); a.fd = -1; a.err = EISDIR; }
+      a.plain = a.fd >= 0 && S_ISREG(st.st_mode);
+      if (a.fd >= 0 && within) {
+        struct stat at;
+        char *real = realpath(a.text, NULL);
+        if (!real || !w_fs_inside(within, real) || stat(real, &at) != 0 || at.st_dev != st.st_dev || at.st_ino != st.st_ino) { close(a.fd); a.fd = -1; a.err = EPERM; }
+        free(real);
+      }
+    }
+    g_named[g_nnamed++] = a;
+  }
+}
+#endif
+static WNamed *w_named(WStr *rel) {
+  for (int i = 0; i < g_nnamed; i++) if (g_named[i].len == (size_t)rel->len && memcmp(g_named[i].text, rel->data, g_named[i].len) == 0) return &g_named[i];
+  return NULL;
+}
+static WIo w_named_err(int kind, WStr *rel, const char *why) {
+  char m[1300];
+  snprintf(m, sizeof m, "fs: `%.*s`%s", (int)(rel->len < 1000 ? rel->len : 1000), rel->data, why);
+  return io_err(kind, m);
+}
+static WIo w_named_sys(WStr *rel, int err) {
+  char m[200];
+  if (err == ENOENT) return w_named_err(2, rel, " does not exist");
+  snprintf(m, sizeof m, ": %s", strerror(err));
+  return w_named_err(2, rel, m);
+}
+/* The file `rel` names, open; NULL with *r saying why not. */
+static WNamed *w_named_file(WStr *rel, WIo *r) {
+  WNamed *a = w_named(rel);
+  if (!a) { *r = w_named_err(1, rel, " is not a file the command line names"); return NULL; }
+  if (a->fd >= 0) return a;
+  if (a->err == EISDIR) *r = w_named_err(1, rel, " is a directory: only the files the command line names are granted");
+  else if (a->err == EPERM) *r = w_named_err(1, rel, " is not granted");
+  else *r = w_named_sys(rel, a->err);
+  return NULL;
+}
+/* The refusal of what an Fs with no root cannot do. */
+static WIo w_named_no(WCap *fs, WStr *rel) {
+  if (!fs->named) return io_err(1, g_built_in ? "fs: not granted" : W_FS_NOT_GRANTED);
+  return w_named_err(1, rel, ": the files the command line names can be read and written, and nothing else");
+}
+/* The whole file (off < 0), or up to n bytes from off. */
+static WIo w_named_read(WStr *rel, int64_t off, int64_t n) {
+  WIo r = { 0 };
+  WNamed *a = w_named_file(rel, &r);
+  if (!a) return r;
+  struct stat st;
+  if (fstat(a->fd, &st) != 0) return w_named_sys(rel, errno);
+  if (!a->plain && off < 0) return io_ok(read_fd(a->fd));   /* a pipe or a terminal: what is left of it */
+  bool whole = off < 0;
+  if (whole) { off = 0; n = (int64_t)st.st_size + 1; }
+  WStr *s = Str_new_cap(0, n);
+  for (;;) {
+    if (s->len == n) {
+      if (!whole) break;
+      /* it has grown since */
+      WStr *more = Str_new(65536);
+      ssize_t k = pread(a->fd, more->data, 65536, (off_t)s->len);
+      if (k < 0 && errno == EINTR) { Str_drop(more); continue; }
+      if (k <= 0) { int err = errno; Str_drop(more); if (k == 0) break; Str_drop(s); return w_named_sys(rel, err); }
+      more->len = k; more->data[k] = 0;
+      s = Str_append(s, more);
+      Str_drop(more);
+      n = s->len;
+      continue;
+    }
+    ssize_t k = pread(a->fd, s->data + s->len, (size_t)(n - s->len), (off_t)(off + s->len));
+    if (k < 0 && errno == EINTR) continue;
+    if (k < 0) { int err = errno; Str_drop(s); return w_named_sys(rel, err); }
+    if (k == 0) break;
+    s->len += k;
+    if (whole && s->len == (int64_t)st.st_size) break;
+  }
+  s->data[s->len] = 0;
+  return io_ok(s);
+}
+static WIo w_named_write(WStr *rel, WStr *data, int mode) {
+  WIo r = { 0 };
+  WNamed *a = w_named_file(rel, &r);
+  if (!a) return r;
+  int flags = fcntl(a->fd, F_GETFL);
+  if (flags < 0 || (flags & O_ACCMODE) == O_RDONLY) return w_named_sys(rel, EACCES);
+  int err = 0;
+  if (!a->plain) err = w_fs_write_all(a->fd, data->data, (size_t)data->len);
+  else {
+    struct stat st = { 0 };
+    if (mode == W_FS_WRITE ? ftruncate(a->fd, 0) != 0 : fstat(a->fd, &st) != 0) return w_named_sys(rel, errno);
+    int64_t at = mode == W_FS_WRITE ? 0 : (int64_t)st.st_size;
+    for (int64_t done = 0; done < data->len && !err;) {
+      ssize_t k = pwrite(a->fd, data->data + done, (size_t)(data->len - done), (off_t)(at + done));
+      if (k < 0 && errno == EINTR) continue;
+      if (k <= 0) err = k < 0 ? errno : EIO; else done += k;
+    }
+  }
+  return err ? w_named_sys(rel, err) : io_ok(NULL);
+}
+static WIo w_named_info(WStr *rel) {
+  WIo r = { 0 };
+  WNamed *a = w_named(rel);
+  if (a && a->err == EISDIR) {
+    WFileInfo *i = (WFileInfo *)w_raw(sizeof(WFileInfo));
+    memset(i, 0, sizeof *i);
+    i->is_dir = true;
+    return io_ok_ptr(i);
+  }
+  a = w_named_file(rel, &r);
+  if (!a) return r;
+  struct stat st;
+  if (fstat(a->fd, &st) != 0) return w_named_sys(rel, errno);
+  WFileInfo *i = (WFileInfo *)w_raw(sizeof(WFileInfo));
+  i->size = (int64_t)st.st_size;
+  i->mtime_ms = lc_mtime_ms(&st);
+  i->is_file = a->plain;
+  i->is_dir = false;
+  return io_ok_ptr(i);
+}
 W_RT WCap *Cap_fs_cached(WCap *fs, int64_t max) {
   WCap *c = cap_new(CAP_FS);
   w_rv_inherit(c, fs);
   c->root = fs->root ? w_strdup(fs->root) : NULL;
   c->ro = fs->ro;
+  c->named = fs->named;
   if (max <= 0 || !fs->root || w_vfs_on) return c;
   WKept *k = (WKept *)w_raw(sizeof *k);
   memset(k, 0, sizeof *k);
@@ -3508,12 +3771,13 @@ W_RT WCap *Cap_fs_read_only(WCap *fs) {
   w_kept_inherit(c, fs);
   c->root = fs->root ? w_strdup(fs->root) : NULL;
   c->ro = true;
+  c->named = fs->named;
   return c;
 }
 W_RT bool Cap_fs_is_read_only(WCap *fs) { return fs->ro || w_revoked(fs); }
 W_RT WIo Cap_fs_read(WCap *fs, WStr *rel) {
   if (w_revoked(fs)) return io_err(1, "fs: revoked");
-  if (!fs->root) return io_err(1, W_FS_NOT_GRANTED);
+  if (!fs->root) return fs->named ? w_named_read(rel, -1, 0) : w_named_no(fs, rel);
   if (w_vfs_on) { WIo r; if (w_vfs_fault(fs, "read", rel, NULL, &r)) return r; }
   if (w_vfs_on) return w_vfs_read(fs, rel, 0, INT64_MAX);
   WFsErr e;
@@ -3542,9 +3806,10 @@ W_RT WIo Cap_fs_read(WCap *fs, WStr *rel) {
 #define W_READ_AT_MAX ((int64_t)64 << 20)
 W_RT WIo Cap_fs_read_at(WCap *fs, WStr *rel, int64_t off, int64_t n) {
   if (w_revoked(fs)) return io_err(1, "fs: revoked");
-  if (!fs->root) return io_err(1, W_FS_NOT_GRANTED);
+  if (!fs->root && !fs->named) return w_named_no(fs, rel);
   if (off < 0 || n < 0) return io_err(2, "fs: read_at needs an offset and a count of at least 0");
   if (n > W_READ_AT_MAX) return io_err(2, "fs: read_at reads at most 64 MB at a time");
+  if (!fs->root) return w_named_read(rel, off, n);
   if (w_vfs_on) { WIo r; if (w_vfs_fault(fs, "read_at", rel, NULL, &r)) return r; }
   if (w_vfs_on) return w_vfs_read(fs, rel, off, n);
   WFsErr e;
@@ -3566,8 +3831,8 @@ W_RT WIo Cap_fs_read_at(WCap *fs, WStr *rel, int64_t off, int64_t n) {
 }
 W_RT WIo w_fs_put(WCap *fs, WStr *rel, WStr *data, int mode) {
   if (w_revoked(fs)) return io_err(1, "fs: revoked");
-  if (fs->root && fs->ro) return io_err(1, "fs: this capability is read-only");
-  if (!fs->root) return io_err(1, W_FS_NOT_GRANTED);
+  if ((fs->root || fs->named) && fs->ro) return io_err(1, "fs: this capability is read-only");
+  if (!fs->root) return fs->named ? w_named_write(rel, data, mode) : w_named_no(fs, rel);
   if (w_vfs_on) { WIo r; if (w_vfs_fault(fs, mode == W_FS_WRITE ? "write" : "append", rel, NULL, &r)) return r; }
   if (w_vfs_on) return w_vfs_write(fs, rel, data, mode);
   WFsErr e;
@@ -3583,7 +3848,7 @@ W_RT WIo Cap_fs_append(WCap *fs, WStr *rel, WStr *data) { return w_fs_put(fs, re
 /* The absolute path of `rel`, checked as for writing: for handing to C. */
 W_RT WIo Cap_fs_full_path(WCap *fs, WStr *rel) {
   if (w_revoked(fs)) return io_err(1, "fs: revoked");
-  if (!fs->root) return io_err(1, W_FS_NOT_GRANTED);
+  if (!fs->root) return w_named_no(fs, rel);
   if (w_vfs_on) return w_vfs_entry(fs, rel, W_FS_FOLLOW | W_FS_CREATE, "is in a test's memory (`virtual Fs`), so it has no path");
   WFsErr e;
   char *p = w_fs_full_path(w_fs_top(fs->root), fs->root, rel->data, (size_t)rel->len, &e);
@@ -3593,7 +3858,8 @@ W_RT WIo Cap_fs_full_path(WCap *fs, WStr *rel) {
   return io_ok(s);
 }
 W_RT bool Cap_fs_exists(WCap *fs, WStr *rel) {
-  if (w_revoked(fs) || !fs->root) return false;
+  if (w_revoked(fs)) return false;
+  if (!fs->root) { WNamed *a = fs->named ? w_named(rel) : NULL; return a && (a->fd >= 0 || a->err != ENOENT); }
   if (w_vfs_on) { WFileInfo i; WFsErr e; WIo r; if (w_vfs_fault(fs, "exists", rel, NULL, &r)) { Str_drop(r.msg); return false; } return w_vfs_stat(fs, rel, &i, &e) == 0; }
   WFsErr e; struct stat st;
   return w_fs_stat(w_fs_top(fs->root), fs->root, rel->data, (size_t)rel->len, &st, &e) == 0;
@@ -3601,7 +3867,7 @@ W_RT bool Cap_fs_exists(WCap *fs, WStr *rel) {
 W_RT int w_cmp_cstr(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 W_RT WIo Cap_fs_list(WCap *fs, WStr *rel) {
   if (w_revoked(fs)) return io_err(1, "fs: revoked");
-  if (!fs->root) return io_err(1, W_FS_NOT_GRANTED);
+  if (!fs->root) return w_named_no(fs, rel);
   if (w_vfs_on) { WIo r; if (w_vfs_fault(fs, "list", rel, NULL, &r)) return r; }
   if (w_vfs_on) return w_vfs_list(fs, rel);
   WFsErr e;
@@ -3678,15 +3944,16 @@ W_RT WStr *w_fs_dir(WCap *fs, WStr *rel) {
   return out;
 }
 W_RT bool Cap_fs_is_dir(WCap *fs, WStr *rel) {
-  if (w_revoked(fs) || !fs->root) return false;
+  if (w_revoked(fs)) return false;
+  if (!fs->root) { WNamed *a = fs->named ? w_named(rel) : NULL; return a && a->err == EISDIR; }
   if (w_vfs_on) { WFileInfo i; WFsErr e; WIo r; if (w_vfs_fault(fs, "is_dir", rel, NULL, &r)) { Str_drop(r.msg); return false; } return w_vfs_stat(fs, rel, &i, &e) == 0 && i.is_dir; }
   WFsErr e; struct stat st;
   return w_fs_stat(w_fs_top(fs->root), fs->root, rel->data, (size_t)rel->len, &st, &e) == 0 && S_ISDIR(st.st_mode);
 }
 W_RT WIo Cap_fs_remove(WCap *fs, WStr *rel) {
   if (w_revoked(fs)) return io_err(1, "fs: revoked");
-  if (fs->root && fs->ro) return io_err(1, "fs: this capability is read-only");
-  if (!fs->root) return io_err(1, W_FS_NOT_GRANTED);
+  if ((fs->root || fs->named) && fs->ro) return io_err(1, "fs: this capability is read-only");
+  if (!fs->root) return w_named_no(fs, rel);
   if (w_vfs_on) { WIo r; if (w_vfs_fault(fs, "remove", rel, NULL, &r)) return r; }
   if (w_vfs_on) return w_vfs_remove(fs, rel);
   WFsErr e;
@@ -3695,8 +3962,8 @@ W_RT WIo Cap_fs_remove(WCap *fs, WStr *rel) {
 }
 W_RT WIo Cap_fs_make_dir(WCap *fs, WStr *rel) {
   if (w_revoked(fs)) return io_err(1, "fs: revoked");
-  if (fs->root && fs->ro) return io_err(1, "fs: this capability is read-only");
-  if (!fs->root) return io_err(1, W_FS_NOT_GRANTED);
+  if ((fs->root || fs->named) && fs->ro) return io_err(1, "fs: this capability is read-only");
+  if (!fs->root) return w_named_no(fs, rel);
   if (w_vfs_on) { WIo r; if (w_vfs_fault(fs, "make_dir", rel, NULL, &r)) return r; }
   if (w_vfs_on) return w_vfs_make_dir(fs, rel);
   WFsErr e;
@@ -3707,8 +3974,8 @@ W_RT WIo Cap_fs_make_dir(WCap *fs, WStr *rel) {
    never the granted directory itself. */
 W_RT WIo Cap_fs_rename(WCap *fs, WStr *from, WStr *to) {
   if (w_revoked(fs)) return io_err(1, "fs: revoked");
-  if (fs->root && fs->ro) return io_err(1, "fs: this capability is read-only");
-  if (!fs->root) return io_err(1, W_FS_NOT_GRANTED);
+  if ((fs->root || fs->named) && fs->ro) return io_err(1, "fs: this capability is read-only");
+  if (!fs->root) return w_named_no(fs, from);
   if (w_vfs_on) { WIo r; if (w_vfs_fault(fs, "rename", from, to, &r)) return r; }
   if (w_vfs_on) return w_vfs_rename(fs, from, to);
   WFsErr e;
@@ -3719,8 +3986,8 @@ W_RT WIo Cap_fs_rename(WCap *fs, WStr *from, WStr *to) {
    temporary name and a rename, replacing what is at `to`. */
 W_RT WIo Cap_fs_copy(WCap *fs, WStr *from, WStr *to) {
   if (w_revoked(fs)) return io_err(1, "fs: revoked");
-  if (fs->root && fs->ro) return io_err(1, "fs: this capability is read-only");
-  if (!fs->root) return io_err(1, W_FS_NOT_GRANTED);
+  if ((fs->root || fs->named) && fs->ro) return io_err(1, "fs: this capability is read-only");
+  if (!fs->root) return w_named_no(fs, from);
   if (w_vfs_on) { WIo r; if (w_vfs_fault(fs, "copy", from, to, &r)) return r; }
   if (w_vfs_on) return w_vfs_copy(fs, from, to);
   WFsErr e;
@@ -3730,8 +3997,8 @@ W_RT WIo Cap_fs_copy(WCap *fs, WStr *from, WStr *to) {
 /* Fs.touch(path): the modified time set to now; an empty file when missing. */
 W_RT WIo Cap_fs_touch(WCap *fs, WStr *rel) {
   if (w_revoked(fs)) return io_err(1, "fs: revoked");
-  if (fs->root && fs->ro) return io_err(1, "fs: this capability is read-only");
-  if (!fs->root) return io_err(1, W_FS_NOT_GRANTED);
+  if ((fs->root || fs->named) && fs->ro) return io_err(1, "fs: this capability is read-only");
+  if (!fs->root) return w_named_no(fs, rel);
   if (w_vfs_on) { WIo r; if (w_vfs_fault(fs, "touch", rel, NULL, &r)) return r; }
   if (w_vfs_on) return w_vfs_write(fs, rel, NULL, W_FS_APPEND);
   WFsErr e;
@@ -3741,8 +4008,8 @@ W_RT WIo Cap_fs_touch(WCap *fs, WStr *rel) {
 /* Fs.set_executable(path, on): all three execute bits set or cleared. */
 W_RT WIo Cap_fs_set_executable(WCap *fs, WStr *rel, bool on) {
   if (w_revoked(fs)) return io_err(1, "fs: revoked");
-  if (fs->root && fs->ro) return io_err(1, "fs: this capability is read-only");
-  if (!fs->root) return io_err(1, W_FS_NOT_GRANTED);
+  if ((fs->root || fs->named) && fs->ro) return io_err(1, "fs: this capability is read-only");
+  if (!fs->root) return w_named_no(fs, rel);
   if (w_vfs_on) { WIo r; if (w_vfs_fault(fs, "set_executable", rel, NULL, &r)) return r; }
   if (w_vfs_on) return w_vfs_entry(fs, rel, W_FS_FOLLOW | W_FS_EXIST, NULL);
   WFsErr e;
@@ -3752,7 +4019,7 @@ W_RT WIo Cap_fs_set_executable(WCap *fs, WStr *rel, bool on) {
 /* Fs.read_link(path): the link's own text, not followed. */
 W_RT WIo Cap_fs_read_link(WCap *fs, WStr *rel) {
   if (w_revoked(fs)) return io_err(1, "fs: revoked");
-  if (!fs->root) return io_err(1, W_FS_NOT_GRANTED);
+  if (!fs->root) return w_named_no(fs, rel);
   if (w_vfs_on) { WIo r; if (w_vfs_fault(fs, "read_link", rel, NULL, &r)) return r; }
   if (w_vfs_on) return w_vfs_entry(fs, rel, W_FS_EXIST, "is not a symbolic link");
   WFsErr e;
@@ -3765,7 +4032,7 @@ W_RT WIo Cap_fs_read_link(WCap *fs, WStr *rel) {
 }
 W_RT WIo Cap_fs_info(WCap *fs, WStr *rel) {
   if (w_revoked(fs)) return io_err(1, "fs: revoked");
-  if (!fs->root) return io_err(1, W_FS_NOT_GRANTED);
+  if (!fs->root) return fs->named ? w_named_info(rel) : w_named_no(fs, rel);
   if (w_vfs_on) {
     WFsErr e; WIo r; if (w_vfs_fault(fs, "info", rel, NULL, &r)) return r; WFileInfo got;
     if (w_vfs_stat(fs, rel, &got, &e) != 0) return w_fs_fail(&e);

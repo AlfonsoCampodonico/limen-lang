@@ -1,0 +1,30 @@
+// The files of the command line (`fs=args`), one operation on each.
+fn main(root: Root) {
+    let (out, fs, args) = (root.stdout, root.fs, root.args())
+    let op = args.get(0) ?? ""
+    for p in args.skip(1) {
+        let said = match op {
+            "read" => show(fs.read(p)),
+            "cached" => show(fs.cached(100).read(p)) + show(fs.read_only().read(p)),
+            "part" => show(fs.read_at(p, 1, 3).map(|b| b.to_str())),
+            "write" => show(fs.write(p, "new\n").map(|_| "written ")) + show(fs.read(p)),
+            "append" => show(fs.append(p, "more\n").map(|_| "added ")) + show(fs.read(p)),
+            "narrowed" => show(fs.read_only().write(p, "new\n").map(|_| "written")),
+            "list" => show(fs.list(p).map(|names| names.join(" "))),
+            "move" => show(fs.rename(p, p + "2").map(|_| "moved")) + ", " + show(fs.remove(p).map(|_| "removed")),
+            "under" => show(fs.under(p).read("b")),
+            "beside" => show(fs.read("main.lmn")),
+            "info" => "{fs.exists(p)} {fs.is_dir(p)} " + show(fs.info(p).map(|i| "{i.size} {i.is_file} {i.is_dir}")),
+            _ => "?",
+        }
+        out.print(p + ": " + said.trim())
+    }
+}
+
+fn show(r: Result[Str, IoError]) -> Str {
+    match r {
+        Ok(s) => s,
+        Err(Denied(m)) => "denied, " + m,
+        Err(e) => "failed, " + e.message(),
+    }
+}
