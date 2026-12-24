@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "std-http-forms.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Some(\"a b!\") Some(12) [\"x\", \"\"] Some(\"\") Some(\"\\195\\169\") Some(\"100%\") Some(\"%zz%4\") None None\nNone []\nSome(\"Ada L.\") Some(\"a&b=c\\r\\nd\") [\"1\", \"2\"]\nNone None\na: Some(\"1\")\nsession: Some(\"x=y\")\nb: Some(\"\")\nc: None\nd: None\nlate: Some(\"2\")\nquoted: Some(\"q r\")\nesc: Some(\"a;b%\")\nA: None\n303 Some(\"/\")\nLocation: /\nSet-Cookie: theme=dark; Max-Age=31536000; Path=/; Secure; HttpOnly; SameSite=Lax\nSet-Cookie: odd=a%3Bb%2C%20%22c%22%5C%20%C3%A9%25%0D%0A=; Path=/; Secure; HttpOnly; SameSite=Lax\nSet-Cookie: t=1; Max-Age=1; Path=/a; Domain=example.com; SameSite=Strict\nSet-Cookie: old=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Lax\ntrue\nhttp.Response { status: 308, headers: [http.Header { name: \"Location\", value: \"https://example.com/x\" }], body: \"\" }\ntrue true true\n[false, false, false, false, false, false, false, false, false, false]\n[true, true, true, true, true, true, true, true, true, true, true, true]\n",
+  "stderr": "",
+  "exit": 0
+}
