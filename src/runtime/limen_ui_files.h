@@ -21,7 +21,13 @@
    through all that is in it, and the sandbox refuses that whatever it holds
    open. The answer is 'd' and three texts with a \x1f between: what widens the
    program's sandbox by that folder (the runtime's `picked`), the name of the
-   file in it that was pointed at, or nothing, and where the folder is. */
+   file in it that was pointed at, or nothing, and where the folder is.
+
+   'g' has the paths of files that the user gave a window, dropped or pasted,
+   one to a line in the name's place. The helper can't know that they did: a
+   program can put any path on the clipboard and say so. So it opens them and
+   asks the user, by where they really are, before the first is handed over;
+   'h' asks for the next, until there is none. */
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -173,6 +179,45 @@ static void ui_files_folder(int to, const char *path) {
   free(token);
   free(dir);
 }
+#ifdef __APPLE__
+enum { UI_GIVEN_MOST = 8 };   /* no more than the question can name */
+static int uf_given[UI_GIVEN_MOST], uf_givens, uf_gave;   /* the serving thread's own */
+/* Opens those that are files, and says where they are, one to a line. */
+static char *ui_files_hold(const char *paths) {
+  while (uf_gave < uf_givens) close(uf_given[uf_gave++]);
+  uf_givens = uf_gave = 0;
+  size_t n = 0;
+  char *shown = calloc(1, 1), *all = strdup(paths), *rest = all;
+  if (!shown || !all) abort();
+  for (char *p; (p = strsep(&rest, "\n")) && uf_givens < UI_GIVEN_MOST;) {
+    char at[4096];   /* PATH_MAX is less */
+    struct stat st;
+    int fd = *p == '/' ? open(p, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY) : -1;
+    if (fd < 0) continue;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || fcntl(fd, F_GETPATH, at) != 0 || strchr(at, '\n')) { close(fd); continue; }
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
+    uf_given[uf_givens++] = fd;
+    size_t k = strlen(at);
+    shown = realloc(shown, n + k + 2);
+    if (!shown) abort();
+    if (n) shown[n++] = '\n';
+    memcpy(shown + n, at, k + 1);
+    n += k;
+  }
+  free(all);
+  return shown;
+}
+/* the next of them, or none */
+static void ui_files_next(int to) {
+  if (uf_gave == uf_givens) { ui_files_answer(to, 'n', "", -1); return; }
+  int fd = uf_given[uf_gave++];
+  char at[4096] = "";
+  fcntl(fd, F_GETPATH, at);
+  const char *slash = strrchr(at, '/');
+  ui_files_answer(to, 'f', slash ? slash + 1 : "file", fd);
+  close(fd);
+}
+#endif
 static void *ui_files_serve(void *arg) {
   (void)arg;
   uint32_t n;
@@ -185,6 +230,14 @@ static void *ui_files_serve(void *arg) {
     if (a.name >= b + n) break;
     a.kinds = a.name + strlen(a.name) + 1;
     if (a.kinds >= b + n) break;
+#ifdef __APPLE__
+    char *shown = NULL;
+    if (a.kind == 'h') { ui_files_next(3); free(b); continue; }
+    if (a.kind == 'g') {
+      a.name = shown = ui_files_hold(a.name);
+      if (!uf_givens) { ui_files_answer(3, 'n', "", -1); free(shown); free(b); continue; }
+    }
+#endif
     pthread_mutex_lock(&uf_mu);
     uf_done = 0;
     uf_started = 1;
@@ -195,12 +248,21 @@ static void *ui_files_serve(void *arg) {
     while (!uf_done) pthread_cond_wait(&uf_cv, &uf_mu);
     char *path = uf_path, *why = uf_why;
     pthread_mutex_unlock(&uf_mu);
+#ifdef __APPLE__
+    if (a.kind == 'g') {
+      if (!path) free(ui_files_hold(""));
+      ui_files_next(3);
+    } else
+#endif
     if (why) ui_files_answer(3, 'e', why, -1);
     else if (path && a.kind == 'd') ui_files_folder(3, path);
     else if (path) ui_files_open(3, a.kind, path);
     else ui_files_answer(3, 'n', "", -1);
     free(path);
     free(why);
+#ifdef __APPLE__
+    free(shown);
+#endif
     free(b);
   }
   _exit(0);
@@ -263,7 +325,8 @@ static void ui_files_start(const char *(*picked)(const char *token, const char *
 
 /* What was picked, by number. A number is never used again, so a file that
    was closed gives an error and not another file. */
-typedef struct { char kind; int fd; char *text; } Picked;
+/* `data`, when it is no file but bytes, `size` of them: a picture that was pasted */
+typedef struct { char kind; int fd; char *text, *data; int64_t size; } Picked;
 static Picked *uf_files;          /* under uf_mu, with uf_n */
 static int uf_n;
 
@@ -272,7 +335,7 @@ static int ui_files_keep(char kind, int fd, char *text) {
   Picked *more = realloc(uf_files, sizeof *more * (size_t)(uf_n + 1));
   if (!more) abort();
   uf_files = more;
-  uf_files[uf_n] = (Picked){ kind, fd, text };
+  uf_files[uf_n] = (Picked){ kind, fd, text, NULL, 0 };
   int id = uf_n++;
   pthread_mutex_unlock(&uf_mu);
   return id;
@@ -344,8 +407,20 @@ static int ui_files_fd(int64_t id) {
   pthread_mutex_unlock(&uf_mu);
   return own;
 }
+/* The bytes of one that is no file: how many there are, or -1, with up to n of
+   them put at `to`. */
+static int64_t ui_files_held(int64_t id, char *to, int64_t n) {
+  pthread_mutex_lock(&uf_mu);
+  const Picked *p = &uf_files[id];
+  int64_t had = p->data ? p->size : -1;
+  if (had > 0 && to) memcpy(to, p->data, (size_t)(n < had ? n : had));
+  pthread_mutex_unlock(&uf_mu);
+  return had;
+}
 /* These give a count, or an error number below 0. */
 int64_t limen_ui_file_size(int64_t id) {
+  int64_t held = ui_files_held(id, NULL, 0);
+  if (held >= 0) return held;
   int fd = ui_files_fd(id);
   if (fd < 0) return -errno;
   int64_t n = lseek(fd, 0, SEEK_END);
@@ -354,6 +429,8 @@ int64_t limen_ui_file_size(int64_t id) {
   return n;
 }
 int64_t limen_ui_file_read(int64_t id, char *to, int64_t n) {
+  int64_t held = ui_files_held(id, to, n);
+  if (held >= 0) return n < held ? n : held;
   int fd = ui_files_fd(id);
   if (fd < 0) return -errno;
   int64_t at = 0;
@@ -386,6 +463,8 @@ void limen_ui_file_close(int64_t id) {
   pthread_mutex_lock(&uf_mu);
   if (uf_files[id].fd >= 0) close(uf_files[id].fd);
   uf_files[id].fd = -1;
+  free(uf_files[id].data);
+  uf_files[id].data = NULL;
   pthread_mutex_unlock(&uf_mu);
 }
 /* what an error number says */

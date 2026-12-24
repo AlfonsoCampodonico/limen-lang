@@ -101,6 +101,13 @@ static void on_canvas(LimenCanvas *v, char step, const char *text) {
     }
   }
 }
+// What is dragged over an editor, as far as it asks.
+@interface LimenDropped : NSObject
+@property NSPoint draggingLocation;
+@end
+@implementation LimenDropped
+- (NSPasteboard *)draggingPasteboard { return UI_BOARD; }
+@end
 static void act(const char *c) {
   if (c[0] == 'm') {
     NSMenuItem *it = said(c + 1);
@@ -204,6 +211,21 @@ static void act(const char *c) {
       break;
     }
     case 'z': [(LimenEditor *)u.inner undo:nil]; break;
+    // paste: the file at that path, or "picture", one of 40 by 30, or else what
+    // another program has put there; "d" drops it at the top left
+    case 'v': case 'd': {
+      NSPasteboard *b = UI_BOARD;
+      if (text.length) [b clearContents];
+      if ([text isEqual:@"picture"]) {
+        NSImage *of = [NSImage imageWithSize:NSMakeSize(40, 30) flipped:NO drawingHandler:^BOOL(NSRect r) { [NSColor.systemOrangeColor set]; NSRectFill(r); return YES; }];
+        [b setData:of.TIFFRepresentation forType:NSPasteboardTypeTIFF];
+      } else if (text.length) [b writeObjects:@[[NSURL fileURLWithPath:text]]];
+      if (c[0] == 'v') { [(NSTextView *)u.inner paste:nil]; break; }
+      LimenDropped *d = [LimenDropped new];
+      d.draggingLocation = [u.inner convertPoint:NSMakePoint(1, 1) toView:nil];
+      [u.inner performDragOperation:(id)d];
+      break;
+    }
     case 'p': picture(window(c[1] ? c[1] - '0' : 0)); break;
     case 'q': [window(c[1] ? c[1] - '0' : 0) performClose:nil]; break;
   }
@@ -303,6 +325,18 @@ static void behind(void) {
     return NO;
   });
 }
+// What the helper asks about files that were given: the next of UI_PICK says yes
+// with anything, and no with "".
+static void allows(void) {
+  stead(NSAlert.class, @selector(runModal), ^NSModalResponse(NSAlert *q) {
+    if (getenv("UI_TITLES")) fprintf(stderr, "ask: %s: %s\n", q.messageText.UTF8String, q.informativeText.UTF8String);
+    char *end = strchr(picks, ';');
+    if (end) *end = 0;
+    BOOL yes = *picks != 0;
+    picks = end ? end + 1 : picks + strlen(picks);
+    return yes ? NSAlertFirstButtonReturn : NSAlertSecondButtonReturn;
+  });
+}
 // The helper's dialogs too: none is shown, and each is answered as if it had been.
 static void unseen(void) {
   stead(NSApplication.class, @selector(setActivationPolicy:), ^BOOL(NSApplication *a, NSInteger p) { return YES; });
@@ -321,6 +355,7 @@ static void unseen(void) {
 __attribute__((constructor)) static void drive(int argc, char **argv) {
   if (argc > 0 && strcmp(argv[0], UI_FILES_NAME) == 0) {
     picks = strdup(getenv("UI_PICK") ?: "");
+    allows();
     if (getenv("UI_BEHIND")) { unseen(); return; }
     answers(NSOpenPanel.class);   // before the class it is one of
     answers(NSSavePanel.class);
