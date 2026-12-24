@@ -98,7 +98,8 @@ static NSColor *ui_own_ink(NSString *icon);
 @property (weak) id<LimenAsked> win;   // of a sidebar's line
 @property NSButton *dots;              // which brings its menu up, while the pointer is over it
 @property BOOL over;                   // the pointer is
-@property BOOL kept, chosen;           // its row says whether it is the chosen one
+@property NSTextField *title;          // the textField too, but where its row marks the chosen one (tint)
+@property BOOL chosen;                 // its row says so
 @property unsigned is;
 @property NSArray<NSLayoutConstraint *> *before, *after;   // where the arrow is: before the icon, after a section's title
 @property NSArray<NSLayoutConstraint *> *clear;            // the title keeps clear of that button
@@ -154,7 +155,7 @@ static NSColor *ui_own_ink(NSString *icon);
     [text.trailingAnchor constraintLessThanOrEqualToAnchor:self.trailingAnchor constant:-side - 2],
     [text.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-5]];
   self.imageView = image;
-  self.textField = text;
+  self.textField = self.title = text;
   self.note = note;
   return self;
 }
@@ -175,22 +176,20 @@ static NSColor *ui_own_ink(NSString *icon);
   self.imageView.contentTintColor = self.ink ?: NSColor.secondaryLabelColor;
   self.imageView.image = icon.length ? ui_icon(icon, nil) : nil;
   self.imageView.hidden = !icon.length;
-  self.textField.font = [NSFont systemFontOfSize:over ? NSFont.smallSystemFontSize : NSFont.systemFontSize weight:two || over ? NSFontWeightSemibold : NSFontWeightRegular];
-  self.textField.textColor = over ? NSColor.secondaryLabelColor : NSColor.labelColor;
-  self.textField.stringValue = s;
+  self.note.stringValue = n;
+  [self weigh];
+  self.title.textColor = over ? NSColor.secondaryLabelColor : NSColor.labelColor;
+  self.title.stringValue = s;
   self.start.constant = self.side + 14 * (CGFloat)steps;
   self.startUnder.constant = self.side + 2 + 14 * (CGFloat)steps;
-  self.note.stringValue = n;
   [self hovered];
 }
-// macOS sets the chosen line of a sidebar in bold, but may leave it at that
-// when the program chooses another.
-- (void)viewWillDraw {
-  if (self.kept && !(self.is & UI_SECTION) && self.textField.stringValue.length) {
-    NSFont *f = [NSFont systemFontOfSize:NSFont.systemFontSize weight:self.chosen || (self.imageView.hidden && self.note.stringValue.length) ? NSFontWeightSemibold : NSFontWeightRegular];
-    if (![self.textField.font isEqual:f]) self.textField.font = f;
-  }
-  [super viewWillDraw];
+// The title of a section, a line of two, and the chosen one stand out; where
+// the row marks that one, a section's is as large as the others and only faint.
+- (void)weigh {
+  BOOL over = (self.is & UI_SECTION) != 0, two = self.imageView.hidden && self.note.stringValue.length;
+  BOOL faint = over && !self.textField;
+  self.title.font = [NSFont systemFontOfSize:over && !faint ? NSFont.smallSystemFontSize : NSFont.systemFontSize weight:!faint && (over || two || self.chosen) ? NSFontWeightSemibold : NSFontWeightRegular];
 }
 // Whether the pointer is over it, which a list that came anew, or was scrolled
 // under it, does not say by itself.
@@ -211,7 +210,7 @@ static NSColor *ui_own_ink(NSString *icon);
 - (void)hover:(BOOL)on {
   self.over = on;
   self.arrow.hidden = !(self.is & UI_FOLDS) || (self.is & UI_SECTION && self.is & UI_OPEN && !on);
-  BOOL has = on && self.is & UI_MENUED && !self.textField.editable;
+  BOOL has = on && self.is & UI_MENUED && !self.title.editable;
   if (has && !self.dots) {
     NSButton *b = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"ellipsis" accessibilityDescription:@"More"] target:self action:@selector(asked:)];
     b.bordered = NO;
@@ -221,11 +220,12 @@ static NSColor *ui_own_ink(NSString *icon);
     b.translatesAutoresizingMaskIntoConstraints = NO;
     [self addSubview:b];
     self.dots = b;
-    self.clear = @[[self.textField.trailingAnchor constraintLessThanOrEqualToAnchor:b.leadingAnchor constant:-4]];
+    self.clear = @[[self.title.trailingAnchor constraintLessThanOrEqualToAnchor:b.leadingAnchor constant:-4]];
     [NSLayoutConstraint activateConstraints:@[
       [b.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-self.side + 1],   // its dots end where a note does
-      [b.centerYAnchor constraintEqualToAnchor:self.textField.centerYAnchor],
-      [b.widthAnchor constraintEqualToConstant:20]]];
+      [b.centerYAnchor constraintEqualToAnchor:self.title.centerYAnchor],
+      [b.widthAnchor constraintEqualToConstant:20],
+      [b.heightAnchor constraintEqualToConstant:20]]];   // or it is as low as its dots, which are then drawn smaller
   }
   self.dots.hidden = !has;
   self.note.hidden = has;
@@ -284,7 +284,7 @@ static BOOL ui_offer_key(NSTextView *t, NSString *key);
 - (void)drawBackgroundInRect:(NSRect)dirty {
   [super drawBackgroundInRect:dirty];
   BOOL named = NO;   // its name is being written
-  for (NSView *v in self.subviews) if ([v isKindOfClass:LimenLine.class]) named = ((LimenLine *)v).textField.editable;
+  for (NSView *v in self.subviews) if ([v isKindOfClass:LimenLine.class]) named = ((LimenLine *)v).title.editable;
   if (!self.selected && !named) return;
   [[NSColor.labelColor colorWithAlphaComponent:0.08] set];
   [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 10, 0) xRadius:7 yRadius:7] fill];
@@ -293,9 +293,11 @@ static BOOL ui_offer_key(NSTextView *t, NSString *key);
   for (LimenLine *v in self.subviews) {
     if (![v isKindOfClass:LimenLine.class]) continue;
     v.imageView.contentTintColor = v.ink ?: (self.selected ? ui_ink(UI_ACCENT, nil) : NSColor.secondaryLabelColor);
-    v.kept = YES;
+    // macOS sets a cell's textField in bold when its line is chosen in a sidebar,
+    // and may leave it at that when another is: here it has none to set
+    v.textField = nil;
     v.chosen = self.selected;
-    v.needsDisplay = YES;
+    [v weigh];
   }
 }
 - (void)setSelected:(BOOL)on { [super setSelected:on]; [self tint]; self.needsDisplay = YES; }
@@ -926,9 +928,9 @@ static void sketch_marks(const UiSketch *k) {
     v = [[LimenLine alloc] initWith:2];
     v.identifier = name;
     if ([name isEqual:@"row"]) v.beside = @[
-      [v.textField.leadingAnchor constraintEqualToAnchor:v.leadingAnchor constant:4],
-      [v.textField.trailingAnchor constraintEqualToAnchor:v.trailingAnchor constant:-4],
-      [v.textField.centerYAnchor constraintEqualToAnchor:v.centerYAnchor]];
+      [v.title.leadingAnchor constraintEqualToAnchor:v.leadingAnchor constant:4],
+      [v.title.trailingAnchor constraintEqualToAnchor:v.trailingAnchor constant:-4],
+      [v.title.centerYAnchor constraintEqualToAnchor:v.centerYAnchor]];
   }
   [v icon:p[0] text:p[1] note:p[2]];
   return v;
@@ -2980,18 +2982,20 @@ static void ui_christen(LimenWin *w, NSArray<NSString *> *f) {
   NSInteger i = f.count > 1 ? f[0].integerValue : -1;
   if (i < 0 || i >= w.side.numberOfRows) return;
   [w.side scrollRowToVisible:i];
-  NSTextField *t = ((NSTableCellView *)[w.side viewAtColumn:0 row:i makeIfNecessary:YES]).textField;
+  NSTextField *t = ((LimenLine *)[w.side viewAtColumn:0 row:i makeIfNecessary:YES]).title;
   if (!t) return;
   t.stringValue = so ?: f[1];
   t.delegate = w;
   t.editable = YES;
   NSView *row = [w.side rowViewAtRow:i makeIfNecessary:YES];
   t.drawsBackground = ![row isKindOfClass:LimenRow.class];   // which has a ground of its own for it
+  t.focusRingType = t.drawsBackground ? NSFocusRingTypeDefault : NSFocusRingTypeNone;
   t.backgroundColor = NSColor.textBackgroundColor;
   row.needsDisplay = YES;
   w.namer = t;
   if ([t.superview isKindOfClass:LimenLine.class]) [(LimenLine *)t.superview hovered];   // without its button meanwhile
   [w.window makeFirstResponder:t];   // which selects all of it
+  if (!t.drawsBackground) ((NSTextView *)t.currentEditor).drawsBackground = NO;   // it would all the same
   if (so && ![so isEqual:f[1]]) t.currentEditor.selectedRange = NSMakeRange(so.length, 0);
 }
 // It is over: the text gets the keys, unless the user went elsewhere.

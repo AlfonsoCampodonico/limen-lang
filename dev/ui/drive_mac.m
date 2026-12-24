@@ -286,6 +286,14 @@ static void behind(void) {
   stead(NSWindow.class, @selector(canBecomeKeyWindow), ^BOOL(NSWindow *w) { return NO; });
   stead(NSWindow.class, @selector(canBecomeMainWindow), ^BOOL(NSWindow *w) { return NO; });
   stead(NSWindow.class, @selector(makeKeyAndOrderFront:), ^(NSWindow *w, id from) { [w orderBack:from]; });
+  // and drawn as it is in front, where macOS does not dim the text
+  stead(NSWindow.class, @selector(isKeyWindow), ^BOOL(NSWindow *w) { return w == ui_window; });
+  stead(NSWindow.class, @selector(isMainWindow), ^BOOL(NSWindow *w) { return w == ui_window; });
+  stead(NSApplication.class, @selector(isActive), ^BOOL(NSApplication *a) { return YES; });
+  // (AppKit's own names for it, where this macOS has them)
+  for (NSString *n in @[@"hasKeyAppearance", @"hasMainAppearance", @"_hasActiveAppearance", @"_hasActiveAppearanceIgnoringKeyFocus", @"_hasActiveControls", @"_hasKeyAppearance", @"_hasMainAppearance"])
+    if (class_getInstanceMethod(NSWindow.class, NSSelectorFromString(n))) stead(NSWindow.class, NSSelectorFromString(n), ^BOOL(NSWindow *w) { return w == ui_window; });
+  stead(NSVisualEffectView.class, @selector(state), ^NSVisualEffectState(NSVisualEffectView *v) { return NSVisualEffectStateActive; });
   // a menu would come up over the others' windows: it is only held, for the steps
   // that choose from it, and with UI_TITLES its lines are said
   stead(NSMenu.class, @selector(popUpMenuPositioningItem:atLocation:inView:), ^BOOL(NSMenu *m, NSMenuItem *it, NSPoint at, NSView *v) {
