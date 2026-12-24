@@ -1432,6 +1432,7 @@ typedef struct WOut WOut;
    the body at its next wait, as it does the group's tasks. stop points at
    the group's cancelled flag. */
 typedef struct WScope { struct WScope *prev; int *stop; struct WGroup *g; } WScope;
+typedef struct WStackSlab WStackSlab;
 struct WFiber {
   WFiber *next;                         /* these two first, as in WTask: a queue holds both */
   WFiber *(*start)(WFiber *);           /* NULL: it is a fiber, not a task that has none yet */
@@ -1454,6 +1455,8 @@ struct WFiber {
   WOut *out;                            /* where its output goes (NULL: stdout); see Cap_print */
   size_t want;                          /* the stack size it asked for: the stack is mapped when it first runs */
   int poolable;                         /* its stack is the default size: it can go back to a worker's pool */
+  int bare;                             /* its stack's guard is protected only while it runs (WStackSlab) */
+  struct WStackSlab *slab;                   /* where its stack is from, if from one */
   struct WCap *cb_foreign;              /* in a foreign call: its Foreign, for callbacks that take one */
 #ifdef LIMEN_WASM
   WCl *cl;                              /* its innermost WCl while it is switched out */

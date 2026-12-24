@@ -1,0 +1,94 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "wait",
+      "only": "linux",
+      "run": [
+        "limen",
+        "run",
+        "wait.lmn"
+      ],
+      "exit": 0,
+      "stdout": "80000\n",
+      "stderr": ""
+    },
+    {
+      "name": "over",
+      "run": [
+        "limen",
+        "run",
+        "over.lmn"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr_has": [
+        "panic: stack overflow\n  --> a task, whose stack is 8192 KB"
+      ]
+    },
+    {
+      "name": "wait, no guard kept",
+      "run": [
+        "limen",
+        "run",
+        "wait.lmn"
+      ],
+      "env": {
+        "LIMEN_STACK_GUARDS": "0"
+      },
+      "only": "linux",
+      "exit": 0,
+      "stdout": "80000\n",
+      "stderr": ""
+    },
+    {
+      "name": "over, no guard kept",
+      "run": [
+        "limen",
+        "run",
+        "over.lmn"
+      ],
+      "env": {
+        "LIMEN_STACK_GUARDS": "0"
+      },
+      "only": "linux",
+      "exit": 1,
+      "stdout": "",
+      "stderr_has": [
+        "panic: stack overflow\n  --> a task, whose stack is 8192 KB"
+      ]
+    },
+    {
+      "name": "wait, some guards kept",
+      "run": [
+        "limen",
+        "run",
+        "wait.lmn"
+      ],
+      "env": {
+        "LIMEN_STACK_GUARDS": "150"
+      },
+      "only": "linux",
+      "exit": 0,
+      "stdout": "80000\n",
+      "stderr": ""
+    },
+    {
+      "name": "over, some guards kept",
+      "run": [
+        "limen",
+        "run",
+        "over.lmn"
+      ],
+      "env": {
+        "LIMEN_STACK_GUARDS": "150"
+      },
+      "only": "linux",
+      "exit": 1,
+      "stdout": "",
+      "stderr_has": [
+        "panic: stack overflow\n  --> a task, whose stack is 8192 KB"
+      ]
+    }
+  ]
+}
