@@ -1,0 +1,48 @@
+// The keys at the start of a table are read together: tables with few keys
+// and many, keys that end such a run, and what is wrong in one.
+use toml
+
+fn keys(n: Int) -> Str {
+    (0..<n).map(|i| "k{i + 1} = {i + 1}\n").join("")
+}
+
+fn main(root: Root) {
+    let texts = [
+        "a = 1 # c\n\n# d\n  b=2\n\"c\" = 3\nd.e = 4\nd.f = 5\ng = 6\n",
+        "a = 1\na = 2\n",
+        "a = 1\na.b = 2\n",
+        "a.b = 1\na = 2\n",
+        keys(8) + "[t]\n" + keys(9),
+        keys(8) + "k3 = 0\n",
+        keys(12) + "k3 = 0\n",
+        keys(12) + "k11 = 0\n",
+        "[a.b]\nx = 1\n[a]\ny = 2\n[a.c]\nz = 3\n",
+        "[a]\nx = 1\n[a]\ny = 2\n",
+        "[a]\nx = 1\n[a.x]\ny = 2\n",
+        "[[p]]\nn = 1\n[p.q]\nr = 2\n[[p]]\nn = 3\n[p.q]\nr = 4\n",
+        "a = [\n  1, # one\n  \"x\",\n  2.5,\n]\nb = []\nc = [[1], [2, \{ d = 3 }]]\n",
+        "a = \{ b = [1, 2], c = \{ d = [\"e\"] } }\n",
+        "a = [1, 2\nb = 3\n",
+        "a = [1 2]\n",
+        "a = [1,, 2]\n",
+        "a = [,]\n",
+        "a = [\n",
+        "a = 1 b = 2\n",
+        "a = \n",
+        "a\n",
+        "a = \"x\ny\"\n",
+        "a = \"tab\there, é and \\u00e9\"\n",
+        "a = \"\u{7f}\"\n",
+        "a = 1\r\nb = 2\r\n",
+        "a = 1\rb = 2\n",
+        " = 1\n",
+    ]
+    for s in texts {
+        let r = match toml.parse(s) {
+            Ok(v) => "{v}",
+            Err(e) => "error: {e}",
+        }
+        root.stdout.print("{[s]}")
+        root.stdout.print("  {r}")
+    }
+}

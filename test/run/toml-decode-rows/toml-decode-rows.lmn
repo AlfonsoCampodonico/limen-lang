@@ -1,0 +1,74 @@
+// Arrays of tables read into structs, whose tables are made from the text
+// one by one: plain ones, ones with more in them, and mistakes.
+use toml
+
+struct Pkg {
+    name: Str,
+    version: Option[Str],
+    size: Int,
+    deps: Option[List[Str]],
+}
+
+struct Sub {
+    on: Bool,
+}
+
+struct Srv {
+    host: Str,
+    sub: Option[Sub],
+}
+
+struct Doc {
+    title: Str,
+    pkg: List[Pkg],
+    srv: Option[List[Srv]],
+}
+
+struct Loose {
+    pkg: toml.Value,
+}
+
+struct Pair2 {
+    pkg: (Pkg, Pkg),
+}
+
+fn show(r: Result[Doc, Str]) -> Str {
+    match r {
+        Ok(d) => "{d}",
+        Err(e) => "error: {e}",
+    }
+}
+
+fn main(root: Root) {
+    let plain = "title = \"t\"\n\n[[pkg]]\nname = \"a\"\nversion = \"1\"\nsize = 1\ndeps = [\n \"x\",\n \"y\",\n]\n\n[[pkg]]\nname = \"b\"\nsize = 2\ndeps = []\n\n[[pkg]]\nname = \"\"\nversion = \"3\"\nsize = 3\n"
+    let texts = [
+        plain,
+        plain + "[[srv]]\nhost = \"h\"\n[srv.sub]\non = true\n[[srv]]\nhost = \"i\"\n",
+        plain + "[[srv]]\nhost = \"h\"\n[[srv]]\nhost = \"i\"\nsub = \{ on = false }\n[[pkg]]\nsize = 0x10 # c\nname = 'd\\e'\n",
+        plain + "[[srv]]\nsub.on = true\nhost = \"\\u00e9\"\n",
+        plain + "[[pkg]]\nname = \"c\"\nsize = \"4\"\n",
+        plain + "[[pkg]]\nname = \"c\"\n",
+        plain + "[[pkg]]\nname = \"c\"\nsize = 4\nsize = 5\n",
+        plain + "[[pkg]]\nname = \"c\"\nsize = 04\n",
+        plain + "[[pkg]]\nname = \"c\"\nsize = 99999999999999999999\n",
+        plain + "[[pkg]]\nname = \"c\"\nsize = 4\ndeps = [\"a\" \"b\"]\n",
+        plain + "[[pkg]]\nname = \"c\"\nsize = 4\ndeps = [\"a\", 1]\n",
+        plain + "[pkg]\n",
+        plain + "[pkg.x]\ny = 1\n[[pkg]]\nname = \"c\"\nsize = 4\n",
+        "title = 1\n[[pkg]]\n",
+        "title = \"\"\npkg = 3\n",
+        "title = \"\"\npkg = [\{ name = \"q\", size = 1 }]\n",
+        "[[pkg]]\nname = \"a\"\nsize = 1\n",
+    ]
+    for s in texts {
+        root.stdout.print(show(toml.decode(s)))
+    }
+    let loose: Result[Loose, Str] = toml.decode(plain)
+    root.stdout.print("{loose}")
+    let both: Result[Pair2, Str] = toml.decode("[[pkg]]\nname = \"a\"\nsize = 1\n[[pkg]]\nname = \"b\"\nsize = 2\n")
+    root.stdout.print("{both}")
+    let maps: Result[Map[Str, List[Map[Str, Int]]], Str] = toml.decode("[[a]]\nx = 1\ny = 2\n[[b]]\n[[a]]\nx = 3\n")
+    root.stdout.print("{maps}")
+    let whole: Result[toml.Value, Str] = toml.decode("[[a]]\nx = 1\n[[a]]\nx = true\n")
+    root.stdout.print("{whole}")
+}
