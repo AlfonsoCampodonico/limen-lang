@@ -2240,7 +2240,7 @@ fn builtin_call(mut st: env.State, cx: env.Cx, fx: env.Fx, n: Str, args: List[as
         },
         // `keep(x)`: x counts as used, so a benchmark's work is not
         // optimized away
-        "keep" => {
+        "keep" | "#keep" => {
             match args {
                 [a] => {
                     let _ = check_expr(mut st, cx, fx, a)

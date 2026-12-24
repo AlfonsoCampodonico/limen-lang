@@ -1,0 +1,12 @@
+fn keep(n: Int, least: Int) -> Bool {
+    n >= least
+}
+
+bench "a function named keep" {
+    keep(3, 2)
+}
+
+bench "a local named keep" {
+    let keep = 3
+    keep * 2
+}
