@@ -1,0 +1,39 @@
+// A server whose client changes its keys now and then, and asks it to change
+// its own (openssl s_client, run by test/tls/key_client.py).
+
+// The lines of one connection, each sent back as it came, and how it ended.
+fn echo(c: Conn) -> Str {
+    let mut seen: List[Str] = []
+    let mut line = ""
+    while true {
+        match c.read() {
+            Ok("") => { return seen.join(" ") + ", closed" },
+            Ok(s) => {
+                line = line + s
+                if line.ends_with("\n") {
+                    seen.push(if line.len() > 100 { "{line.len()} bytes" } else { line.trim() })
+                    if c.write("echo " + line).is_err() {
+                        return "cannot answer"
+                    }
+                    line = ""
+                }
+            },
+            Err(Failed(e)) => { return seen.join(" ") + ", " + e },
+            Err(e) => { return "{e}" },
+        }
+    }
+    ""
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let l = root.listen.on_tls("127.0.0.1:0", root.fs.read("server.pem")?, root.fs.read("server-key.pem")?)?
+    let ask = root.net.connect("127.0.0.1:{root.args()[0]}")?
+    ask.write("{l.port()}\n")?
+    for _ in 0..<6 {
+        let c = l.accept()?
+        root.stdout.print(echo(c))
+        c.close()
+    }
+    root.stdout.print(ask.read()?)
+    Ok(())
+}

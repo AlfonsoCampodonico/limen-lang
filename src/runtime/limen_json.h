@@ -8,7 +8,8 @@
 /* Room for `need` bytes. What is new holds nothing in particular: the module
    writes each byte before it gives any away. */
 W_NOINLINE W_RT WStr *w_json_grow(WStr **p, int64_t need) {
-  int64_t n = (*p)->len * ((*p)->len < 4096 ? 4 : 2);
+  int64_t n = (*p)->len * 2;
+  if (n < 4000) n = 4000;   /* the text gets a block of its own size at the end */
   if (n < need) n = need;
   Bytes_make(p, n);
   (*p)->len = n;
