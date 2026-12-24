@@ -1,0 +1,53 @@
+// Which statements a connection keeps on the server, and what it does when
+// the server lost one or a table changed. Each answer is the kinds of the
+// messages the query came in: `P` parses one, `C` drops one.
+use postgres
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let connect = |more: Str| postgres.connect(root.net, root.rand, "postgres://app@127.0.0.1:{root.args()[0]}/app?sslmode=disable{more}")
+    let ask = |db: postgres.Db, q: postgres.Query| match db.query(q) {
+        Ok(rows) => out.print("  {rows.map(|r| "{r.columns[0]} = {r.text("v") ?? "?"}").join("; ")}"),
+        Err(e) => out.print("  {e.message()}"),
+    }
+    let a = postgres"a {1}"
+    let b = postgres"b"
+
+    out.print("sent once, then by name:")
+    let db = connect("")?
+    for _ in 0..<2 {
+        ask(db, a)
+        ask(db, b)
+    }
+    out.print("a table changed:")
+    db.exec(postgres"alter")?
+    ask(db, a)
+    ask(db, a)
+    let _ = db.transaction(|| {
+        ask(db, b)
+        ask(db, a)
+        Ok(1)
+    })
+    ask(db, b)
+    out.print("the server has none of them:")
+    ask(db, postgres"c")
+    db.exec(postgres"forget")?
+    ask(db, postgres"c")
+    ask(db, postgres"d")
+    ask(db, postgres"d")
+
+    out.print("two at most:")
+    let two = connect("&statement_cache_capacity=2")?
+    for q in [a, b, postgres"c", b, a] {
+        ask(two, q)
+    }
+    out.print("none:")
+    let none = connect("&statement_cache_capacity=0")?
+    ask(none, a)
+    ask(none, a)
+    match connect("&statement_cache_capacity=few") {
+        Ok(_) => out.print("connected"),
+        Err(e) => out.print(e.message()),
+    }
+    Ok(())
+}
