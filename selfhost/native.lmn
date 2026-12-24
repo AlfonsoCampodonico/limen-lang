@@ -2515,6 +2515,8 @@ fn compiled(self: Builder, dir: Str, plan: List[Got], entries: List[(Str, Str)],
 //   - there is no shared part: a unit has its own copy of each generic
 //     instance, prelude function and short function of another module it
 //     calls, so the C compiler inlines them where they are called.
+//     A type's conversions (ast.converts) are not among them: they are in
+//     json's unit, or yaml's and the like.
 //
 // The cache has two entries for a unit. The first, by what the unit is made
 // from, has the functions it calls in other units, the functions it has

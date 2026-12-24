@@ -1,0 +1,10 @@
+use json
+
+pub struct Point {
+    pub x: Int,
+    pub name: Str,
+}
+
+pub fn show(p: Point) -> Str {
+    json.stringify(json.to_value(p))
+}

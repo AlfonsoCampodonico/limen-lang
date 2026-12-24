@@ -979,7 +979,10 @@ Done:
   edit compiles its module alone. What the optimiser needs of the whole
   program (which functions are pure, which parameters are borrowed) goes
   from unit to unit, and short functions are copied into the units that
-  call them, so programs run as fast as before. An edit to the program
+  call them, so programs run as fast as before. A type's conversions are
+  in json's own unit (yaml's, sql's), not in each unit that uses them:
+  an operator with the `k8s` types went from 34 s to 3.3 s after an
+  edit. An edit to the program
   above went from 3.8 s to 0.7 s; a clean build takes as long as it did
   with gcc, and about a quarter less with clang, which release builds on
   Linux now use when it is installed and `CC` is not set.
