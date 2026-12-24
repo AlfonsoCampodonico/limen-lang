@@ -1,0 +1,60 @@
+# The operator in a namespace of its own, as two replicas: one works, the
+# other takes over when it stops.
+apiVersion: v1
+kind: Namespace
+metadata: { name: __NAME__ }
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: __NAME__, namespace: __NAME__ }
+---
+# What it may do, in every namespace. A kind that `sync` also writes needs a
+# line here.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: __NAME__ }
+rules:
+  - { apiGroups: [example.com], resources: [apps], verbs: [get, list, watch] }
+  - { apiGroups: [example.com], resources: [apps/status], verbs: [patch] }
+  - { apiGroups: [apps], resources: [deployments], verbs: [get, list, watch, create, patch] }
+  - { apiGroups: [""], resources: [services], verbs: [get, list, watch, create, patch] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: { name: __NAME__ }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: __NAME__ }
+subjects: [{ kind: ServiceAccount, name: __NAME__, namespace: __NAME__ }]
+---
+# The lease that says which replica works.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: __NAME__, namespace: __NAME__ }
+rules:
+  - { apiGroups: [coordination.k8s.io], resources: [leases], verbs: [create] }
+  - { apiGroups: [coordination.k8s.io], resources: [leases], resourceNames: [__NAME__], verbs: [get, update] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: __NAME__, namespace: __NAME__ }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: __NAME__ }
+subjects: [{ kind: ServiceAccount, name: __NAME__, namespace: __NAME__ }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: __NAME__, namespace: __NAME__ }
+spec:
+  replicas: 2
+  selector: { matchLabels: { app.kubernetes.io/name: __NAME__ } }
+  template:
+    metadata: { labels: { app.kubernetes.io/name: __NAME__ } }
+    spec:
+      serviceAccountName: __NAME__
+      securityContext: { runAsNonRoot: true, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: operator
+          image: __NAME__:dev
+          imagePullPolicy: IfNotPresent
+          args: [--grant, "net=$(KUBERNETES_SERVICE_HOST):$(KUBERNETES_SERVICE_PORT)"]
+          env: [{ name: POD_NAME, valueFrom: { fieldRef: { fieldPath: metadata.name } } }]
+          resources: { requests: { cpu: 10m, memory: 16Mi }, limits: { memory: 64Mi } }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }

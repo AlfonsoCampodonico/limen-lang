@@ -1,0 +1,54 @@
+# __NAME__
+
+A Kubernetes operator, in Limen. It runs each `App` you make as a Deployment
+and a Service, keeps them as the `App` says, and shows in its status how many
+pods are ready.
+
+```
+limen test     # needs no cluster
+```
+
+- `crd.yaml` describes your resource. `app.lmn` has its types, which
+  `limen gen crd.yaml > app.lmn` writes again after a change.
+- `main.lmn` is the operator. `plan` says what should exist for an `App`, and
+  `sync` brings one in step. `k.operate` calls it for each `App` that changed
+  and for each whose Deployment or Service did, tries again what failed, and
+  lets one replica work at a time.
+- `deploy.yaml` runs it in a cluster with the permissions it needs. A new kind
+  goes in three places: `plan` and `sync`, `watches` in `main`, and the rules
+  in `deploy.yaml`.
+
+## Run it from here
+
+With a cluster in your kubeconfig, such as one from `kind create cluster`:
+
+```
+kubectl apply -f crd.yaml
+kubectl config view --minify | grep server     # its HOST:PORT, for `net`
+limen run main.lmn --grant fs=$HOME/.kube:ro --grant net=127.0.0.1:PORT --grant env=KUBERNETES_SERVICE_HOST
+```
+
+Then, in another terminal:
+
+```
+kubectl apply -f example.yaml
+kubectl get apps
+kubectl delete service hello     # it comes back
+```
+
+A kubeconfig that signs in by running a program, as EKS's and GKE's do, can't
+be used this way. Run the operator in the cluster there.
+
+## Run it in the cluster
+
+The image has the program and nothing else, for amd64 and arm64. Building for
+both needs [Zig](https://ziglang.org) (`brew install zig`).
+
+```
+limen build --target linux-amd64 main.lmn -o __NAME__-amd64
+limen build --target linux-arm64 main.lmn -o __NAME__-arm64
+docker build -t __NAME__:dev .
+kind load docker-image __NAME__:dev     # or push it, and name it in deploy.yaml
+kubectl apply -f crd.yaml -f deploy.yaml
+kubectl -n __NAME__ logs -l app.kubernetes.io/name=__NAME__
+```

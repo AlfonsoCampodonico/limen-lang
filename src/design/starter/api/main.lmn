@@ -1,0 +1,58 @@
+// __NAME__: a small JSON API over Postgres.
+//
+//   limen test
+//
+// README.md has how to run it, here and in a cluster.
+use api
+use http
+use log
+use metrics
+use postgres
+use store
+use uuid
+
+type Handler = fn(http.Request) -> http.Response
+
+// A line for each request, with an id that is also sent back.
+fn logged(l: log.Logger, clock: Clock, rand: Rand, next: Handler) -> Handler {
+    |r| {
+        let id = r.header("x-request-id") ?? uuid.v7(rand, clock).to_str()
+        let start = clock.now_ms()
+        let resp = next(r)
+        let path = r.path.split("?")[0]
+        let line = l.field("request_id", id)
+            .field("method", r.method)
+            .field("path", path)
+            .int("status", resp.status)
+            .int("ms", (clock.now_ms() - start).value())
+        // Kubernetes asks these two every few seconds
+        if ["/healthz", "/readyz"].contains(path) && resp.status == 200 {
+            line.debug("request")
+        } else {
+            line.info("request")
+        }
+        { resp with headers: resp.headers + [http.Header { name: "X-Request-Id", value: id }] }
+    }
+}
+
+fn main(root: Root) -> Result[(), dyn Error] {
+    let clock = root.clock
+    let level = log.parse_level(root.env.get("LOG_LEVEL") ?? "info")? "LOG_LEVEL"
+    let l = log.to_stdout(root.stdout).json().with_clock(clock).level(level)
+    let address = root.env.get("DATABASE_URL")? "DATABASE_URL is not set: README.md has how to start a Postgres and what to set"
+
+    let db = postgres.pool(root.net, root.rand, address, 8)? "connecting to the database"
+    postgres.using(db, store.migrate)? "making the tables"
+
+    let reg = metrics.registry()
+    reg.runtime()
+    let routes = reg.instrument(clock, api.routes(clock, db, |line| l.error(line))) + api.health(clock, db) + [reg.route()]
+
+    // every address, since a container is reached from outside it
+    let listener = root.listen.on("0.0.0.0:8080")?
+    l.info("listening on port 8080")
+    // told to stop, it answers what it has begun first
+    http.server(clock).serve_until(listener, root.signals.stop_requested(), logged(l, clock, root.rand, |r| http.route(r, routes)))?
+    l.info("stopped")
+    Ok(())
+}
