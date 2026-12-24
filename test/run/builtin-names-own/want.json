@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "builtin-names-own.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "own panic a\nown channel b\nown atomic c\nown shared d\nown assert e\nown assert_eq f\nown map g\nown catch h\nown bytes i\nown bytes_of j\nown keep k\nown embed l\nown embed_bytes m\nown embed_dir n\nown default o\nown splat p\nown simd q\nown channel as a value\n7 3 [1, 2] {\"a\": 1} {\"b\": 2} hi AAA Err(\"helper\") 0 18 a note 7 1\n4 4 3\n[1, 2] {1: [1, 3], 0: [2]}\n{\"b\": 2}\nOk(Job { name: \"x\", labels: {\"a\": 1} })\n",
+  "stderr": "",
+  "exit": 0
+}

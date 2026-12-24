@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "enum-of-module.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "add num 3\nfn fn len\nx [Num(\"a\"), Num(\"b\")]\n",
+  "stderr": "",
+  "exit": 0
+}
