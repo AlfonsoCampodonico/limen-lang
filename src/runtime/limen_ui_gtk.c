@@ -112,7 +112,7 @@ static gboolean ui_failed, ui_applying;
 /* a window: the bar, when there are menus, is over the middle in the page;
    there the sidebar, when there is one, is beside the content in its hold;
    and the window holds the menus' lines */
-typedef struct { int id; GtkWidget *window, *head, *page, *bar, *middle, *side, *search, *hold, *namer; GtkEventController *keys; GActionGroup *acts; char **marks, **offers; int marks_n, offers_n, offer, sought; } Win;
+typedef struct { int id; GtkWidget *window, *head, *page, *bar, *middle, *side, *search, *hold, *namer, *strip; GtkEventController *keys; GActionGroup *acts; char **marks, **offers; int marks_n, offers_n, offer, sought; } Win;
 static GtkWidget *ui_window;   /* the first, number 0 */
 static GHashTable *ui_all, *ui_wins;
 static GMainLoop *ui_loop;
@@ -969,6 +969,9 @@ static void write_place(Ui *u, char **f, gboolean late) {
   size_t n = strlen(new);
   gtk_text_buffer_get_iter_at_offset(b, &from, (int)g_utf8_pointer_to_offset(new, new + CLAMP(atoll(f[4]), 0, (gint64)n)));
   gtk_text_buffer_get_iter_at_offset(b, &to, (int)g_utf8_pointer_to_offset(new, new + CLAMP(atoll(f[5]), 0, (gint64)n)));
+  GtkTextIter had_from, had_to;
+  gtk_text_buffer_get_selection_bounds(b, &had_from, &had_to);
+  if (!changed && !(gtk_text_iter_equal(&from, &had_from) && gtk_text_iter_equal(&to, &had_to))) changed = TRUE;
   gtk_text_buffer_select_range(b, &to, &from);
   if (changed) {   /* what is in sight already stays where it is */
     GdkRectangle at, seen;
@@ -1646,6 +1649,9 @@ static char *ui_accel(const char *keys) {
     else if (g_ascii_strncasecmp(keys, "alt+", 4) == 0 && keys[4]) { alt = TRUE; keys += 4; }
     else break;
   }
+  static const struct { const char *name; guint key; } arrows[] = { { "up", GDK_KEY_Up }, { "down", GDK_KEY_Down }, { "left", GDK_KEY_Left }, { "right", GDK_KEY_Right } };
+  for (int i = 0; i < 4; i++)
+    if (g_ascii_strcasecmp(keys, arrows[i].name) == 0) return gtk_accelerator_name(arrows[i].key, GDK_CONTROL_MASK | (shift ? GDK_SHIFT_MASK : 0) | (alt ? GDK_ALT_MASK : 0));
   gunichar c = g_utf8_get_char_validated(keys, -1);
   if (!*keys || c == (gunichar)-1 || c == (gunichar)-2 || *g_utf8_next_char(keys)) return NULL;
   return gtk_accelerator_name(gdk_unicode_to_keyval(g_unichar_tolower(c)),
@@ -2283,8 +2289,40 @@ static void ui_win_free(gpointer p) {
   g_strfreev(w->offers);
   g_free(w);
 }
+/* The tabs over what the window shows: a button for each, and one that closes
+   it. */
+static void on_tab(GtkWidget *b, gpointer d) {
+  Win *w = d;
+  if (!ui_applying) ui_event(-17, w->id, GPOINTER_TO_INT(g_object_get_data(G_OBJECT(b), "limen-line")), g_object_get_data(G_OBJECT(b), "limen-title"));
+}
+static void ui_tabs(Win *w, int at, char **f, int n) {
+  if (w->strip) gtk_box_remove(GTK_BOX(w->hold), w->strip);
+  w->strip = NULL;
+  if (!n) return;
+  w->strip = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+  gtk_widget_set_margin_start(w->strip, UI_NEAR);
+  gtk_widget_set_margin_top(w->strip, 4);
+  gtk_widget_set_margin_bottom(w->strip, 4);
+  for (int i = 0; i < n; i++) {
+    const char *said = f[i * 3 + 1], *title = said + strspn(said, "\t\2\3\4\5");
+    GtkWidget *both = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0), *b[2] = { gtk_button_new_with_label(title), gtk_button_new_from_icon_name("window-close-symbolic") };
+    gtk_widget_add_css_class(both, "linked");
+    ui_worded(b[1], "Close Tab");
+    for (int k = 0; k < 2; k++) {
+      if (i != at) gtk_widget_add_css_class(b[k], "flat");
+      gtk_widget_set_focus_on_click(b[k], FALSE);
+      g_object_set_data(G_OBJECT(b[k]), "limen-line", GINT_TO_POINTER(k ? -1 - i : i));
+      g_object_set_data_full(G_OBJECT(b[k]), "limen-title", g_strdup(said), g_free);
+      g_signal_connect(b[k], "clicked", G_CALLBACK(on_tab), w);
+      gtk_box_append(GTK_BOX(both), b[k]);
+    }
+    gtk_box_append(GTK_BOX(w->strip), both);
+  }
+  gtk_box_prepend(GTK_BOX(w->hold), w->strip);
+}
 static void ui_show(Win *w, Ui *u) {
-  GtkWidget *old = gtk_widget_get_first_child(w->hold);
+  GtkWidget *old = gtk_widget_get_last_child(w->hold);
+  if (old == w->strip) old = NULL;
   if (!u) return;
   if (old) {
     ui_forget(old);
@@ -2325,11 +2363,12 @@ static void ui_defaults(void) {
 /* raw is the third field, as it came */
 static void ui_do(char **f, int n, const char *raw, size_t len) {
   if (f[0][0] == 'N') { ui_new(atoi(f[1]), f[2][0]); return; }
-  if (strchr("WXMCBSQLZOFg", f[0][0])) {   /* a window's */
+  if (strchr("WXMCBSQLZOFght", f[0][0])) {   /* a window's */
     Win *w = ui_win(atoi(f[1]));
     if (f[0][0] == 'W') { if (w) gtk_window_set_title(GTK_WINDOW(w->window), f[2]); else ui_win_new(atoi(f[1]), f[2], 480, 360); }
     else if (!w) return;
-    else if (f[0][0] == 'g') return;   /* no files are dropped or pasted here yet */
+    else if (f[0][0] == 'g' || f[0][0] == 'h') return;   /* no files are dropped or pasted here yet, nor parts moved */
+    else if (f[0][0] == 't') ui_tabs(w, n > 2 ? atoi(f[2]) : -1, f + 3, n > 2 ? (n - 3) / 3 : 0);
     else if (f[0][0] == 'X') g_hash_table_remove(ui_wins, GINT_TO_POINTER(w->id));
     else if (f[0][0] == 'M') ui_menus(w, f + 2, (n - 2) / 4);
     else if (f[0][0] == 'B') ui_tools(w, f + 2, (n - 2) / 4);
