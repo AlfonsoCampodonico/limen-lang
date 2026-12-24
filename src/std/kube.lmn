@@ -2327,7 +2327,8 @@ pub fn owned[T](c: Collection[T], owner: Str) -> Watched {
 // in step each object that a change is about, given a copy of the client, its
 // namespace ("" for a kind that is in none) and its name. `workers` objects at
 // once, an object by one worker at a time (`work`). An `Err` of `sync` goes to
-// `report` and is tried again after a backoff, as a panic in it is.
+// `report` and is tried again after a backoff of up to `max_ms`, as a panic in
+// it is.
 //
 // With a `lease` it waits to lead first, and works only while it leads. Told
 // to stop, it lets the calls of `sync` under way end, gives the lease up and
@@ -2336,11 +2337,15 @@ pub fn owned[T](c: Collection[T], owner: Str) -> Watched {
 // fifth of the lease's duration (3 s of 15 s) is cancelled. End the program
 // then, for Kubernetes to start it again.
 //
+// `leading` is given `true` when the work begins, once this replica leads if
+// there is a lease, and `false` when `operate` is done: for a gauge, say. A
+// replica that is told to stop while it waits calls it not at all.
+//
 //   let watches = [kube.watch(app.apps()), kube.owned(k8s.deployments(), "App")]
 //   k.operate(watches, clock, rand, root.signals.stop_requested(), report, sync, lease: Some(lease))?
 //
 //   fn sync(k: kube.Client, namespace: Str, name: Str) -> Result[kube.Outcome, dyn Error]
-pub fn operate(self: Client, watches: List[Watched], clock: Clock, rand: Rand, stop: Chan[()], report: fn(Str), sync: fn(Client, Str, Str) -> Result[Outcome, dyn Error], lease: Option[Lease] = None, workers: Workers = 4) -> Result[(), IoError] {
+pub fn operate(self: Client, watches: List[Watched], clock: Clock, rand: Rand, stop: Chan[()], report: fn(Str), sync: fn(Client, Str, Str) -> Result[Outcome, dyn Error], lease: Option[Lease] = None, workers: Workers = 4, max_ms: Int[ms] = 5min, leading: Option[fn(Bool)] = None) -> Result[(), IoError] {
     let client = self
     let mut held = lease
     if let Some(first) = lease {
@@ -2353,12 +2358,15 @@ pub fn operate(self: Client, watches: List[Watched], clock: Clock, rand: Rand, s
         report("leading, as {l.identity()}")
         held = Some(l)
     }
+    let tell = |now: Bool| if let Some(f) = leading { f(now) }
+    tell(true)
+    defer tell(false)
     let halt: Chan[()] = channel(0)    // no more work
     let worked: Chan[()] = channel(0)  // the work has ended
     let lost: Chan[()] = channel(0)    // another replica may lead soon
     let cut: Chan[()] = channel(0)     // the work did not end in time
     let ended: Shared[Result[(), IoError]] = shared(Ok(()))
-    let leading = held
+    let ours = held
     let _ = group g interleaved {
         g.go(|| {
             select {
@@ -2368,7 +2376,7 @@ pub fn operate(self: Client, watches: List[Watched], clock: Clock, rand: Rand, s
             }
             halt.close()
         })
-        if let Some(l) = leading {
+        if let Some(l) = ours {
             g.go(|| {
                 let mut k = client
                 let mut l = l
@@ -2387,7 +2395,7 @@ pub fn operate(self: Client, watches: List[Watched], clock: Clock, rand: Rand, s
             let keys: Chan[Str] = channel(256)
             let _ = group w interleaved until cut.recv() {
                 w.go(|| follow_all(client, watches, keys, clock, rand, halt, report))
-                w.go(|| work(clock, keys, halt, workers, |key, _| sync_key(client, key, report, sync)))
+                w.go(|| work(clock, keys, halt, workers, |key, _| sync_key(client, key, report, sync), max_ms: max_ms))
             }
             worked.close()
         })

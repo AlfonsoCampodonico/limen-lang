@@ -315,10 +315,63 @@ test "an operator told to stop ends its work, then gives up the lease" (net: vir
             let r: Result[kube.Outcome, dyn Error] = Ok(kube.Synced)
             r
         }
-        assert_eq(k.operate(followed(), clock, rand, quit, say, sync, lease: Some(kube.lease("d", "op", "a"))), Ok(()))
+        let leading = |now: Bool| say("leading: {now}")
+        assert_eq(k.operate(followed(), clock, rand, quit, say, sync, lease: Some(kube.lease("d", "op", "a")), leading: Some(leading)), Ok(()))
         stop.close()
     }
-    assert_eq(said.get(), ["waiting to lead, as a", "leading, as a", "x is done", "gave up the lease"])
+    assert_eq(said.get(), ["waiting to lead, as a", "leading, as a", "leading: true", "x is done", "gave up the lease", "leading: false"])
+}
+
+test "an operator told to stop while another leads never does" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, rand: Rand) {
+    let l = listen.on("api:80") ?? panic("cannot listen")
+    let stop: Chan[()] = channel(0)
+    let quit: Chan[()] = channel(0)
+    let calls = atomic(0)
+    let _ = group g {
+        g.go(|| cluster(l, clock, stop, shared("")))
+        let k = kube.proxy(net, "http://api")
+        let mut first = k
+        let mut a = kube.lease("d", "op", "a")
+        assert_eq(first.lead(mut a, clock.now_ms()), Ok(true))
+        g.go(|| {
+            clock.sleep(5s)
+            quit.close()
+        })
+        let sync = |_: kube.Client, _: Str, _: Str| {
+            calls.add(1)
+            let r: Result[kube.Outcome, dyn Error] = Ok(kube.Synced)
+            r
+        }
+        assert_eq(k.operate(followed(), clock, rand, quit, |_| (), sync, lease: Some(kube.lease("d", "op", "b")), leading: Some(|_| {
+            let _ = calls.add(1)
+        })), Ok(()))
+        stop.close()
+    }
+    assert_eq(calls.get(), 0)
+}
+
+test "an operator waits no longer than max_ms after an error" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, rand: Rand) {
+    let l = listen.on("api:80") ?? panic("cannot listen")
+    let stop: Chan[()] = channel(0)
+    let quit: Chan[()] = channel(0)
+    let at: Shared[List[Int[ms]]] = shared([])
+    let _ = group g {
+        g.go(|| cluster(l, clock, stop, shared("")))
+        g.go(|| {
+            clock.sleep(12500ms)
+            quit.close()
+        })
+        let k = kube.proxy(net, "http://api")
+        let start = clock.now_ms()
+        let sync = |_: kube.Client, _: Str, _: Str| {
+            let _ = at.update(|l| l + [clock.now_ms() - start])
+            let r: Result[kube.Outcome, dyn Error] = Err(Failed("no"))
+            r
+        }
+        assert_eq(k.operate([followed()[0]], clock, rand, quit, |_| (), sync, max_ms: 3s), Ok(()))
+        stop.close()
+    }
+    assert_eq(at.get(), [0ms, 1s, 3s, 6s, 9s, 12s])
 }
 
 // The lease is renewed for the last time 2 s before the API server goes, or
