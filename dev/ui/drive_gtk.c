@@ -8,6 +8,8 @@
      heN FROM TO select there, in characters
      veN PATH paste a file there, veN picture one of 40 by 30, veN what is on
      the driver's own clipboard, deN the same dropped: on macOS
+     geN Y the pointer at the part of its text that is so far down, and geN Y
+     Y2 that part drawn there by its grip, for a moment, then let go: on macOS
      j I press button I of the bar beside that
      a KEY Down, Up, Enter or Escape, for what is offered at the caret
      kKINDN tick    oKINDN I choose    wKINDN I pick a row

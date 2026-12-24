@@ -219,6 +219,24 @@ static void act(const char *c) {
       break;
     }
     case 'z': [(LimenEditor *)u.inner undo:nil]; break;
+    case 'g': {   // the pointer at a part, by how far down in the editor, and what is taken there drawn to another place
+      double y = 0, to = -1;
+      sscanf(text.UTF8String, "%lf %lf", &y, &to);
+      LimenEditor *t = (LimenEditor *)u.inner;
+      NSEvent *(^at)(NSEventType, double, double) = ^(NSEventType k, double x, double y) {
+        return [NSEvent mouseEventWithType:k location:[t convertPoint:NSMakePoint(x, y) toView:nil] modifierFlags:0 timestamp:0
+                              windowNumber:t.window.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1];
+      };
+      ui_grip(t, at(NSEventTypeMouseMoved, ui_text_left(t) + 20, y));
+      LimenGrip *g = ui_grip_in(t);
+      if (!g || g.hidden) { fprintf(stderr, "ui drive: no grip at %g\n", y); break; }
+      if (to < 0) break;
+      [g mouseDown:at(NSEventTypeLeftMouseDown, NSMinX(g.frame) + 8, y)];
+      [g mouseDragged:at(NSEventTypeLeftMouseDragged, NSMinX(g.frame) + 8, to)];
+      // seen for a while before it is let go
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 700 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ [g mouseUp:at(NSEventTypeLeftMouseUp, NSMinX(g.frame) + 8, to)]; });
+      break;
+    }
     // paste: the file at that path, or "picture", one of 40 by 30, or else what
     // another program has put there; "d" drops it at the top left
     case 'v': case 'd': {
