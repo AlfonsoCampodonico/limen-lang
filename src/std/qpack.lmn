@@ -62,18 +62,7 @@ pub fn encode(fields: List[(Str, Str)], huffman: Bool = true) -> Bytes {
     let st = static_table()
     let mut out = bytes([0, 0])
     for (name, value) in fields {
-        let mut named = -1
-        let mut whole = -1
-        for i in 0..<st.len() {
-            if whole < 0 && st[i].0 == name {
-                if named < 0 {
-                    named = i
-                }
-                if st[i].1 == value {
-                    whole = i
-                }
-            }
-        }
+        let (named, whole) = find(st, name, value)
         if whole >= 0 {
             put_int(mut out, 192, 6, whole)
         } else if named >= 0 {
@@ -85,6 +74,20 @@ pub fn encode(fields: List[(Str, Str)], huffman: Bool = true) -> Bytes {
         }
     }
     out
+}
+
+// Where the static table has a field `name` first, and where one that has this
+// value too; -1 for none.
+fn find(st: List[(Str, Str)], name: Str, value: Str) -> (Int, Int) {
+    let Some(at) = static_names().get(name) else {
+        return (-1, -1)
+    }
+    for i in at {
+        if st[i].1 == value {
+            return (at[0], i)
+        }
+    }
+    (at[0], -1)
 }
 
 fn static_at(st: List[(Str, Str)], i: Int) -> Result[(Str, Str), Str] {
@@ -164,6 +167,17 @@ fn put_str(mut out: Bytes, flags: Int, prefix: Int, s: Str, huffman: Bool) {
 }
 
 // ---------- the static table (RFC 9204, appendix A) ----------
+
+// Where the fields of each name are.
+@const
+fn static_names() -> Map[Str, List[Int]] {
+    let mut m: Map[Str, List[Int]] = map()
+    let st = static_table()
+    for i in 0..<st.len() {
+        m[st[i].0] = (m.get(st[i].0) ?? []) + [i]
+    }
+    m
+}
 
 @const
 fn static_table() -> List[(Str, Str)] {
