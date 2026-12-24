@@ -7352,6 +7352,47 @@ W_RT WIo Cap_listen_on(WCap *l, WStr *addr) {
   w_rv_inherit(c, l);
   return io_ok_ptr(c);
 }
+/* Another socket on the address of l, which is bound: Linux deals what comes
+   out to all of them. -1 where there is none to be had. l lets others in only
+   now, after it was bound alone, so that a second program finds the port
+   taken. */
+static int w_bind_again(WCap *l, int type) {
+#if defined(__linux__) && defined(SO_REUSEPORT)
+  int have = w_revoked(l) ? -1 : w_sock_enter(l), fd = -1, one = 1;
+  if (have < 0) return -1;
+  union { struct sockaddr a; struct sockaddr_in v4; struct sockaddr_in6 v6; } sa;
+  socklen_t sl = sizeof sa;
+  int only = 0; socklen_t ol = sizeof only;
+  if (!w_is_mem(have) && getsockname(have, &sa.a, &sl) == 0 && setsockopt(have, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one) == 0)
+    fd = socket(sa.a.sa_family, type | SOCK_CLOEXEC, 0);
+  if (fd >= 0) {
+    if (sa.a.sa_family == AF_INET6 && getsockopt(have, IPPROTO_IPV6, IPV6_V6ONLY, &only, &ol) == 0) setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &only, sizeof only);
+    if (type == SOCK_STREAM) { setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one); w_tcp_options(fd); }
+    if (setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one) < 0 || bind(fd, &sa.a, sl) < 0 || (type == SOCK_STREAM && listen(fd, 4096) < 0)) { close(fd); fd = -1; }
+    else w_nonblock(fd);
+  }
+  w_sock_leave(l);
+  return fd;
+#else
+  (void)l; (void)type;
+  return -1;
+#endif
+}
+/* The n-th further socket for a server that accepts from several, one for
+   every four threads: a task accepts some 130,000 connections a second, and
+   with many processors that is what a server waits for. Where there are
+   enough, or no other can be had, the one that comes back is closed, with
+   port 0. */
+W_RT WCap *w_listen_again(WCap *l, int64_t n) {
+  int fd = n < w_pool_size() / 4 ? w_bind_again(l, SOCK_STREAM) : -1;
+  WCap *c = cap_new(CAP_LISTENER);
+  c->fd = fd; c->port = fd < 0 ? 0 : l->port;
+  if (fd >= 0) {
+    w_rv_inherit(c, l);
+    if (l->tls) c->tls = w_tls_server_dup(l->tls);
+  }
+  return c;
+}
 #endif /* !LIMEN_ONE */
 #if W_HAS_CONNS   /* and in a WebAssembly library, whose connections are JavaScript's */
 /* One task at a time may wait to read (or accept) and one to write: an
@@ -7683,25 +7724,7 @@ W_RT WIo Cap_listen_udp(WCap *l, WStr *addr) {
    The first is bound before it lets others in, so that a second program finds
    the port taken. */
 W_RT WCap *w_udp_again(WCap *l, int64_t n) {
-  int fd = -1;
-#if defined(__linux__) && defined(SO_REUSEPORT)
-  int have = n < w_pool_size() ? w_sock_enter(l) : -1, one = 1;
-  if (have >= 0) {
-    union { struct sockaddr a; struct sockaddr_in v4; struct sockaddr_in6 v6; } sa;
-    socklen_t sl = sizeof sa;
-    int only = 0; socklen_t ol = sizeof only;
-    if (getsockname(have, &sa.a, &sl) == 0 && setsockopt(have, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one) == 0)
-      fd = socket(sa.a.sa_family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-    if (fd >= 0) {
-      if (sa.a.sa_family == AF_INET6 && getsockopt(have, IPPROTO_IPV6, IPV6_V6ONLY, &only, &ol) == 0) setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &only, sizeof only);
-      if (setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one) < 0 || bind(fd, &sa.a, sl) < 0) { close(fd); fd = -1; }
-      else w_nonblock(fd);
-    }
-    w_sock_leave(l);
-  }
-#else
-  (void)n;
-#endif
+  int fd = n < w_pool_size() ? w_bind_again(l, SOCK_DGRAM) : -1;
   if (fd >= 0) {
     WCap *c = w_udp_cap(CAP_UDP_LISTENER, fd, l);
     c->port = l->port;
@@ -7937,6 +7960,8 @@ W_RT void w_tls_release(WCap *c) {
 /* A Net's client context, counted among the live objects so the leak check
    sees one that is never dropped */
 W_RT void *w_tls_client_dup(void *v) { return vtls_client_dup((VTlsClient *)v); }
+/* a listener's certificate and key, for another one */
+W_RT void *w_tls_server_dup(void *v) { SSL_CTX_up_ref((SSL_CTX *)v); return v; }
 W_RT void w_tls_client_drop(void *v) { if (vtls_client_drop((VTlsClient *)v)) w_count_live(-1); }
 /* A Net like n (allowlist, switch) whose TLS clients use the context v */
 static WIo w_net_with_client(WCap *n, VTlsClient *v) {
@@ -8285,6 +8310,7 @@ W_RT WIo Cap_listen_on_tls(WCap *l, WStr *addr, WStr *cert, WStr *key) {
 W_RT void w_tls_release(WCap *c) { c->tls = NULL; }
 /* without TLS no Net gets a client context */
 W_RT void *w_tls_client_dup(void *v) { return v; }
+W_RT void *w_tls_server_dup(void *v) { return v; }
 W_RT void w_tls_client_drop(void *v) { (void)v; }
 W_RT WIo Cap_net_trusting(WCap *n, WStr *pem) {
   (void)pem;
@@ -11223,6 +11249,8 @@ W_REFUSE(WStr *, w_quic_seal, (WStr *keys, int64_t pn, int64_t from, int64_t at,
 W_REFUSE(WStr *, w_quic_open, (WStr *keys, WStr *d, int64_t from, int64_t at, int64_t end, int64_t largest, int64_t phase))
 W_REFUSE(int64_t, w_udp_same, (WCap *a, WCap *b))
 W_REFUSE(WCap *, w_udp_again, (WCap *l, int64_t n))
+/* one task does everything */
+W_RT WCap *w_listen_again(WCap *l, int64_t n) { (void)l; (void)n; WCap *c = cap_new(CAP_LISTENER); c->fd = -1; return c; }
 W_REFUSE(WStr *, w_udp_train, (WCap *c, WStr *s, int64_t seg))
 W_REFUSE(WStr *, w_quic, (WCap *u, int64_t op, int64_t id, int64_t level, WStr *a, WStr *b, WStr *c))
 W_REFUSE(void, w_tls_release, (WCap *c))

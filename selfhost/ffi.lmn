@@ -299,6 +299,7 @@ fn runtime_fns() -> List[(Str, List[CTy], CTy)] {
         ("limen_udp_peer_train", [Cap("UdpPeer"), Bytes, Int], Bytes),
         ("limen_udp_same", [Cap("UdpPeer"), Cap("UdpPeer")], Int),
         ("limen_udp_again", [Cap("UdpListener"), Int], Cap("UdpListener")),
+        ("limen_listen_again", [Cap("Listener"), Int], Cap("Listener")),
         ("limen_fs_dir", [Cap("Fs"), Str], Str),
         ("limen_conn_idle", [Cap("Conn")], Int),
         ("limen_eprint", [Str], Unit),
@@ -351,7 +352,7 @@ pub fn of_decl(d: ast.FnDecl, structs: Map[Str, ast.StructDecl]) -> Result[CSig,
         TyName("Str", []) => (Some(Str), errs),
         TyName("Bytes", []) => (Some(Bytes), errs),
         TyName("Handle", []) => (Some(Handle), errs),
-        TyName("UdpConn" | "UdpListener" | "UdpPeer" | "Fs" | "Conn", []) if f.lib == "limen" && f.trusted => match te.desc {
+        TyName("UdpConn" | "UdpListener" | "UdpPeer" | "Fs" | "Conn" | "Listener", []) if f.lib == "limen" && f.trusted => match te.desc {
             TyName(n, _) => (Some(Cap(n)), errs),
             _ => (None, errs),
         },

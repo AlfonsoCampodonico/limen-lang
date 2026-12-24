@@ -1,0 +1,67 @@
+use http
+
+// A server on a machine with many threads accepts from several sockets on
+// its one address (LIMEN_THREADS makes any machine such a one). A second
+// server still cannot have the port, every connection is answered, with TLS
+// too, and once the server has stopped the port is free and nothing answers.
+
+fn hello(r: http.Request) -> http.Response {
+    http.text(200, r.path)
+}
+
+// How many of `n` connections at once, each new, are answered.
+fn asks(n: Int, open: fn() -> Result[Conn, IoError]) -> Int {
+    let good = atomic(0)
+    group g {
+        for i in 0..<n {
+            g.go(|| {
+                if let Ok(c) = open() {
+                    let _ = c.write("GET /{i} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+                    let mut said = ""
+                    while let Ok(s) = c.read() && !s.is_empty() {
+                        said = said + s
+                    }
+                    if said.starts_with("HTTP/1.1 200") && said.ends_with("/{i}") {
+                        let _ = good.add(1)
+                    }
+                    c.close()
+                }
+            })
+        }
+    }
+    good.get()
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let server = http.server(root.clock)
+    let (cert, key) = (root.fs.read("server.pem")?, root.fs.read("server-key.pem")?)
+    for tls in [false, true] {
+        let l = if tls { root.listen.on_tls("127.0.0.1:0", cert, key)? } else { root.listen.on("127.0.0.1:0")? }
+        let at = "localhost:{l.port()}"
+        let open = || if tls { root.net.connect_tls(at) } else { root.net.connect(at) }
+        let stop: Chan[()] = channel(0)
+        group g {
+            g.go(|| {
+                let r = server.serve_until(l, stop, hello)
+                root.stdout.print("stopped: {r}")
+            })
+            root.stdout.print("tls {tls}: {asks(400, open)} answered")
+            root.stdout.print("a second server: {root.listen.on("127.0.0.1:{l.port()}").is_ok()}")
+            stop.close()
+        }
+        root.stdout.print("after it: {asks(20, open)} answered, the port is free: {root.listen.on("127.0.0.1:{l.port()}").is_ok()}")
+    }
+    // closed by another task
+    let l = root.listen.on("127.0.0.1:0")?
+    let at = "localhost:{l.port()}"
+    group g {
+        g.go(|| {
+            let e = http.serve_forever(l, hello)
+            root.stdout.print("ended: {e}")
+        })
+        root.stdout.print("{asks(100, || root.net.connect(at))} answered")
+        l.close()
+    }
+    root.stdout.print("after it: {asks(20, || root.net.connect(at))} answered")
+    Ok(())
+}
