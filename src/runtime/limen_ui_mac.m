@@ -3630,17 +3630,16 @@ static void ui_files_loop(void) {
 // Whether the program may have files that the user is said to have given it.
 static BOOL ui_files_let(NSArray<NSString *> *paths) {
   NSString *who = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleName"] ?: NSBundle.mainBundle.executablePath.lastPathComponent ?: @"the program";
+  // every one of them, and none with signs that turn its letters around
+  NSString *(^plain)(NSString *) = ^(NSString *s) { return [[s componentsSeparatedByCharactersInSet:NSCharacterSet.controlCharacterSet] componentsJoinedByString:@"\ufffd"]; };
   NSAlert *q = [NSAlert new];
-  q.messageText = paths.count == 1 ? [NSString stringWithFormat:@"Let %@ read “%@”?", who, paths[0].lastPathComponent]
+  q.messageText = paths.count == 1 ? [NSString stringWithFormat:@"Let %@ read “%@”?", who, plain(paths[0].lastPathComponent)]
                                    : [NSString stringWithFormat:@"Let %@ read these %lu files?", who, (unsigned long)paths.count];
   NSMutableArray<NSString *> *at = [NSMutableArray array];
-  for (NSString *p in paths) [at addObject:p.stringByAbbreviatingWithTildeInPath];
-  if (at.count > 8) {
-    [at removeObjectsInRange:NSMakeRange(7, at.count - 7)];
-    [at addObject:[NSString stringWithFormat:@"and %lu more", (unsigned long)(paths.count - 7)]];
-  }
+  for (NSString *p in paths) [at addObject:plain(p.stringByAbbreviatingWithTildeInPath)];
   q.informativeText = [at componentsJoinedByString:@"\n"];
-  [q addButtonWithTitle:@"Allow"];
+  // not with Enter, which may be on its way to the program
+  [q addButtonWithTitle:@"Allow"].keyEquivalent = @"";
   [q addButtonWithTitle:@"Don’t Allow"].keyEquivalent = @"\033";
   q.window.level = NSModalPanelWindowLevel;
   [NSApp activateIgnoringOtherApps:YES];

@@ -180,7 +180,7 @@ static void ui_files_folder(int to, const char *path) {
   free(dir);
 }
 #ifdef __APPLE__
-enum { UI_GIVEN_MOST = 64 };
+enum { UI_GIVEN_MOST = 8 };   /* no more than the question can name */
 static int uf_given[UI_GIVEN_MOST], uf_givens, uf_gave;   /* the serving thread's own */
 /* Opens those that are files, and says where they are, one to a line. */
 static char *ui_files_hold(const char *paths) {
