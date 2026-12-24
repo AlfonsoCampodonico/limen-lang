@@ -33,6 +33,7 @@ stream = { path = ".", caps = ["fs"] }
 websocket = { path = ".", caps = ["net", "rand"] }
 crypto = { path = ".", caps = ["rand"] }
 password = { path = ".", caps = ["rand"] }
+session = { path = ".", caps = ["rand", "clock"] }
 unicode = { path = ".", caps = [] }
 yaml = { path = ".", caps = [] }
 kube = { path = ".", caps = ["net", "fs", "env", "exec", "clock", "rand"] }
