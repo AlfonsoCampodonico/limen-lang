@@ -323,6 +323,8 @@ static BOOL ui_has_parts(NSTextView *t);
 - (void)setSelected:(BOOL)on { [super setSelected:on]; [self tint]; self.needsDisplay = YES; }
 - (void)didAddSubview:(NSView *)v { [super didAddSubview:v]; [self tint]; }
 @end
+// The button that hides the sidebar, beside a trail: macOS's own keeps its bezel.
+#define UI_HIDES @"limen-sidebar"
 static NSImage *ui_dyed(NSImage *is, NSColor *ink) { return [is imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPaletteColors:@[ink]]] ?: is; }
 // Whether line i of a toolbar is the menu of the trail before it.
 static BOOL ui_of_trail(NSArray<NSString *> *f, NSUInteger i) { return [f[i * 4] isEqual:@"o"] && [f[i * 4 + 3] containsString:@"p"]; }
@@ -340,12 +342,24 @@ static BOOL ui_of_trail(NSArray<NSString *> *f, NSUInteger i) { return [f[i * 4]
   self.edgeInsets = NSEdgeInsetsMake(0, 4, 0, 4);
   return self;
 }
+// Where there is no room the places before the last shrink, the first of them
+// first: one with no room for its name is not shown, nor the sign after it.
+- (void)layout {
+  [super layout];
+  CGFloat shown = 1;
+  for (NSTextField *t in self.arrangedSubviews) {
+    if (![t isKindOfClass:NSTextField.class]) continue;
+    if (![t.stringValue isEqual:@"/"]) shown = NSWidth(t.frame) < MIN(t.intrinsicContentSize.width - 1, 28) ? 0 : 1;
+    t.alphaValue = shown;
+  }
+}
 - (void)holds:(NSArray<NSString *> *)f from:(NSUInteger)i {
   for (NSView *v in self.arrangedSubviews.copy) [v removeFromSuperview];
   self.last = nil;
   for (NSUInteger first = i; i * 4 < f.count && [f[i * 4] isEqual:@"p"]; i++) {
     BOOL last = i * 4 + 4 >= f.count || ![f[i * 4 + 4] isEqual:@"p"];
-    if (i > first) [self says:@"/" bold:NO faint:NSColor.tertiaryLabelColor keeps:NSLayoutPriorityRequired];
+    float keeps = 200 + (float)MIN(i - first, 90) * 2;
+    if (i > first) [self says:@"/" bold:NO faint:NSColor.tertiaryLabelColor keeps:keeps - 1];
     NSImage *is = f[i * 4 + 1].length ? ui_icon([f[i * 4 + 1] componentsSeparatedByString:@"\x1d"].firstObject, @"") : nil;
     if (is) {
       NSColor *own = ui_own_ink(f[i * 4 + 1]);
@@ -362,7 +376,7 @@ static BOOL ui_of_trail(NSArray<NSString *> *f, NSUInteger i) { return [f[i * 4]
       v.contentTintColor = own ?: NSColor.secondaryLabelColor;
       [self addArrangedSubview:v];
     }
-    [self says:f[i * 4 + 2] bold:last faint:last ? NSColor.labelColor : NSColor.secondaryLabelColor keeps:last ? 400 : 200];
+    [self says:f[i * 4 + 2] bold:last faint:last ? NSColor.labelColor : NSColor.secondaryLabelColor keeps:last ? 400 : keeps];
   }
 }
 // A pull-down button shows its menu's first line, and not in the menu.
@@ -380,7 +394,10 @@ static BOOL ui_of_trail(NSArray<NSString *> *f, NSUInteger i) { return [f[i * 4]
   b.accessibilityLabel = [NSString stringWithFormat:@"%@, %@", s, what];
   ((NSPopUpButtonCell *)b.cell).lineBreakMode = NSLineBreakByTruncatingTail;
   [b setContentCompressionResistancePriority:400 forOrientation:NSLayoutConstraintOrientationHorizontal];
+  NSView *before = self.arrangedSubviews.lastObject;
   [self addArrangedSubview:b];
+  [b.widthAnchor constraintLessThanOrEqualToConstant:240].active = YES;   // a long one leaves the buttons their room
+  if (before) [self setCustomSpacing:0 afterView:before];   // the button has room of its own at its sides
   self.last = b;
 }
 - (void)says:(NSString *)s bold:(BOOL)bold faint:(NSColor *)ink keeps:(NSLayoutPriority)p {
@@ -465,7 +482,7 @@ static NSArray<NSString *> *ui_kept(NSArray<NSString *> *f) {
 }
 - (NSArray<NSToolbarItemIdentifier> *)toolbarDefaultItemIdentifiers:(NSToolbar *)t {
   NSMutableArray *ids = [NSMutableArray array];
-  if (self.side) [ids addObjectsFromArray:@[NSToolbarToggleSidebarItemIdentifier, NSToolbarSidebarTrackingSeparatorItemIdentifier]];
+  if (self.side) [ids addObjectsFromArray:@[self.trails ? UI_HIDES : NSToolbarToggleSidebarItemIdentifier, NSToolbarSidebarTrackingSeparatorItemIdentifier]];
   if (!self.trails) [ids addObject:NSToolbarFlexibleSpaceItemIdentifier];
   for (NSUInteger k = 0; k < self.heads.count; k++) {
     NSString *kind = self.tools[self.heads[k].unsignedIntegerValue * 4];
@@ -476,6 +493,14 @@ static NSArray<NSString *> *ui_kept(NSArray<NSString *> *f) {
 }
 - (NSArray<NSToolbarItemIdentifier> *)toolbarAllowedItemIdentifiers:(NSToolbar *)t { return [self toolbarDefaultItemIdentifiers:t]; }
 - (NSToolbarItem *)toolbar:(NSToolbar *)t itemForItemIdentifier:(NSToolbarItemIdentifier)name willBeInsertedIntoToolbar:(BOOL)now {
+  if ([name isEqual:UI_HIDES]) {
+    NSToolbarItem *it = [[NSToolbarItem alloc] initWithItemIdentifier:name];
+    it.image = [NSImage imageWithSystemSymbolName:@"sidebar.left" accessibilityDescription:@"Sidebar"];
+    it.label = it.toolTip = @"Sidebar";
+    it.bordered = NO;
+    it.action = @selector(toggleSidebar:);
+    return it;
+  }
   if ((NSUInteger)name.integerValue >= self.heads.count) return nil;
   NSUInteger i = self.heads[(NSUInteger)name.integerValue].unsignedIntegerValue;
   if ([self.tools[i * 4] isEqual:@"p"]) {
@@ -508,6 +533,7 @@ static NSArray<NSString *> *ui_kept(NSArray<NSString *> *f) {
     NSToolbarItemGroup *g = [NSToolbarItemGroup groupWithItemIdentifier:name images:images selectionMode:NSToolbarItemGroupSelectionModeSelectOne labels:texts target:self action:@selector(mode:)];
     for (NSUInteger k = 0; k < g.subitems.count; k++) g.subitems[k].toolTip = texts[k];
     g.controlRepresentation = NSToolbarItemGroupControlRepresentationExpanded;
+    g.label = @"View";   // in the menu of what there is no room for
     [self modes:g];
     return g;
   }
