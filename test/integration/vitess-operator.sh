@@ -2,10 +2,11 @@
 # The Vitess operator (examples/vitess_operator) in a real cluster, with
 # real Vitess: a database over two shards, rows on both, a primary killed
 # while rows are written, a change that starts every server again meanwhile,
-# backups to an S3 server, a disk that is lost, a password reset, a name that
-# is taken, the end of it all, and the database made again from its backups. Needs
-# Docker, kubectl, zig, some 6 GB of memory, and kind, whose cluster it makes
-# and deletes at the end:
+# backups to an S3 server, a disk that is lost, two shards made four and two
+# again while rows are written, with vtctld killed as it hands them over, a
+# password reset, a name that is taken, the end of it all, and the database
+# made again from its backups. Needs Docker, kubectl, zig, some 10 GB of
+# memory, and kind, whose cluster it makes and deletes at the end:
 #   sh test/integration/vitess-operator.sh
 # or, with KUBECTL and LOAD set, a cluster that is there already, which has
 # to be one to throw away. LOAD gets the name of an image to load:
@@ -65,7 +66,7 @@ is() { got=$(sql "$1" "$3") && [ "$got" = "$2" ]; }
 moved() { now=$(primary 0) && [ -n "$now" ] && [ "$now" != "$1" ]; }
 updated() {
   kc -n shop get pods -l limen.dev/vitess=commerce -o jsonpath='{range .items[*]}{.metadata.name} {.spec.containers[0].resources.requests.memory}{"\n"}{end}' |
-    grep -- '-s[01]-' | grep -vc 300Mi | grep -qx 0
+    grep -- '-x-80-\|-80-x-' | grep -vc 300Mi | grep -qx 0
 }
 gone() { [ -z "$(kc -n shop get pods -l "limen.dev/vitess=$1" -o name)" ]; }
 
@@ -129,13 +130,20 @@ check_writer() {
   slowest=$(client "sort -k2 -n /tmp/ok | tail -1 | cut -d' ' -f2")
   bad=$(client "grep -c ERROR /tmp/failed || true")
   client "cut -d' ' -f1 /tmp/ok" | sort >"$tmp/told"
-  sql "SELECT customer_id FROM customer WHERE customer_id > 1000 LIMIT 100000" | sort >"$tmp/there"
+  # Vitess returns 10,000 rows of a shard at most, and changes as many
+  : >"$tmp/there"
+  from=1000
+  while [ "$from" -lt $((1000 + n + bad + 5000)) ]; do
+    sql "SELECT customer_id FROM customer WHERE customer_id > $from AND customer_id <= $((from + 5000))" >>"$tmp/there"
+    sql "DELETE FROM customer WHERE customer_id > $from AND customer_id <= $((from + 5000))"
+    from=$((from + 5000))
+  done
+  sort -o "$tmp/there" "$tmp/there"
   lost=$(comm -23 "$tmp/told" "$tmp/there" | wc -l)
   [ "$n" -gt 0 ] || fail "$1: no row was written"
   say "$1: $n rows written, the slowest in $slowest ms; $bad failed; $lost lost"
   [ "$bad" = 0 ] || client "grep ERROR /tmp/failed | cut -c1-200 | sort | uniq -c | sort -rn | head -3"
   [ "$lost" = 0 ] || fail "$1: rows were lost"
-  sql "DELETE FROM customer WHERE customer_id > 1000"
 }
 
 # --- a primary dies, with no time to say goodbye
@@ -186,8 +194,8 @@ check_writer "every server started again"
 
 # --- backups, while rows are written
 back_up() {
-  for i in 0 1; do kc -n shop create job "--from=cronjob/commerce-s$i-backup" "$1-s$i"; done
-  kc -n shop wait "job/$1-s0" "job/$1-s1" --for=condition=complete --timeout=180s || fail "no backup"
+  for i in x-80 80-x; do kc -n shop create job "--from=cronjob/commerce-$i-backup" "$1-$i"; done
+  kc -n shop wait "job/$1-x-80" "job/$1-80-x" --for=condition=complete --timeout=180s || fail "no backup"
 }
 backed_up() { kc -n shop get vtc commerce -o jsonpath='{.status.shards[*].lastBackup}' | grep -q ' '; }
 start_writer
@@ -202,9 +210,9 @@ say "the older backups are removed"
 
 # --- a disk is lost, and the logs do not go back to the start
 mysql_of() { kc -n shop exec "$1" -c mysqld -- sh -c 'mysql -S "$(ls /vt/vtdataroot/vt_*/mysql.sock)" -u vt_dba -NBe "$0"' "$2"; }
-for i in 0 1 2; do mysql_of "commerce-s0-$i" "FLUSH BINARY LOGS; PURGE BINARY LOGS BEFORE NOW() + INTERVAL 1 DAY"; done
-hurt=commerce-s0-0
-[ "$(primary 0)" != "$hurt" ] || hurt=commerce-s0-1
+for i in 0 1 2; do mysql_of "commerce-x-80-$i" "FLUSH BINARY LOGS; PURGE BINARY LOGS BEFORE NOW() + INTERVAL 1 DAY"; done
+hurt=commerce-x-80-0
+[ "$(primary 0)" != "$hurt" ] || hurt=commerce-x-80-1
 sql "INSERT INTO customer VALUES (9,'i'),(10,'j'),(11,'k'),(12,'l')"
 kc -n shop delete pvc "data-$hurt" --wait=false
 kc -n shop delete pod "$hurt" --grace-period=0 --force 2>/dev/null
@@ -229,7 +237,11 @@ until_ok 60 "a VSchema changed by hand is put back" back
 old=$(password)
 kc -n shop patch secret commerce-app --type=json -p '[{"op":"remove","path":"/data/password"}]'
 kc -n shop annotate vtc commerce "touched=$(date +%s)" --overwrite
-new() { [ -n "$(password)" ] && [ "$(password)" != "$old" ] && is "SELECT 1" 1; }
+# each vtgate reads it in its own time, and any of them may answer
+new() {
+  [ -n "$(password)" ] && [ "$(password)" != "$old" ] || return 1
+  for _ in 1 2 3 4 5 6 7 8 9 10; do is "SELECT 1" 1 || return 1; done
+}
 until_ok 180 "a new password works" new
 
 # --- someone else's objects are left alone
@@ -244,9 +256,40 @@ until_ok 30 "a name that is taken is refused" reason taken Refused
 kc -n shop delete vtc taken
 [ "$(kc -n shop get service taken -o jsonpath='{.spec.ports[0].port}')" = 80 ] || fail "the other's Service was changed"
 
-# --- what cannot change
-if kc -n shop patch vtc commerce --type=merge -p '{"spec":{"shards":4}}' 2>/dev/null; then fail "shards could be changed"; fi
-say "a change of shards is refused"
+# --- more shards, and fewer
+if kc -n shop patch vtc commerce --type=merge -p '{"spec":{"shards":3}}' 2>/dev/null; then fail "3 shards were not refused"; fi
+split() { kc -n shop patch vtc commerce --type=merge -p "{\"spec\":{\"shards\":$1}}"; }
+serve() { [ "$(kc -n shop get vtc commerce -o jsonpath='{.status.shards[*].name}')" = "$1" ] && reason commerce Ready; }
+drop_disks() { for i in "$@"; do kc -n shop delete pvc "data-commerce-$i-0" "data-commerce-$i-1" "data-commerce-$i-2"; done; }
+copying() { kc -n shop get vtc commerce -o jsonpath='{.status.conditions[0].message}' | grep -q "the rows"; }
+sql "CREATE TABLE extra (id BIGINT PRIMARY KEY)"
+split 4
+until_ok 60 "a table the VSchema does not know holds up a change of shards" reason commerce ReshardRefused
+sql "DROP TABLE extra"
+start_writer
+until_ok 240 "the rows go to four shards" copying
+split 2
+until_ok 120 "and stay where they were, as the change is taken back" serve "-80 80-"
+split 4
+until_ok 400 "four shards have the rows" serve "-40 40-80 80-c0 c0-"
+check_writer "two shards made four"
+is "SELECT COUNT(*) FROM customer c JOIN orders o ON c.customer_id = o.customer_id" 8 || fail "the join is not 8 rows"
+split 2
+until_ok 60 "the disks of the old shards are in the way" reason commerce ReshardRefused
+drop_disks x-80 80-x
+start_writer
+control() { kc -n shop get pods -o name | grep commerce-vtctld; }
+until_ok 240 "the rows go to two shards" copying
+# it says so in its log
+timeout 300 $KUBECTL -n shop logs -f --since=1s "$(control)" | {
+  grep -q "Stopping source writes" || fail "not in time: the hand-over to two shards"
+  kc -n shop delete "$(control)" --grace-period=0 --force 2>/dev/null
+}
+until_ok 400 "two shards have the rows, and vtctld was killed as it handed them over" serve "-80 80-"
+check_writer "four shards made two"
+drop_disks x-40 40-80 80-c0 c0-x
+until_ok 180 "both are backed up" backed_up
+back_up last
 
 # --- deleted, and made again on the disks it left
 kc -n shop delete vtc commerce

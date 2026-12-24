@@ -1,8 +1,10 @@
 [package]
 name = "__NAME__"
 
-# What `limen run` grants the program: the address it serves on, and the
-# directory its database is in. The pages are built in.
+# What `limen run` grants the program: the address it serves on, the
+# variable that names another, and the directory its database is in. The pages
+# are built in.
 [grants]
 listen = "127.0.0.1:8080"
+env = "ADDRESS"
 fs = "data"

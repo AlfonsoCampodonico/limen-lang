@@ -3,8 +3,9 @@
 # It asks each VitessCluster's vtctld, NAME-vtctld.NAMESPACE.svc:15999, so
 # its net grant is for any address: a grant names one host, and clusters may
 # be in any namespace. The program narrows that to one vtctld at a time
-# (`net.only` in reconcile.lmn), and the NetworkPolicy below holds it to
-# port 15999, the API server and DNS where the cluster enforces policies.
+# (`net.only` in reconcile.lmn), and the NetworkPolicy below holds it to the
+# ports of vtctld, etcd and the vtgates' pages, the API server and DNS where
+# the cluster enforces policies.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -17,7 +18,8 @@ metadata:
   namespace: limen-vitess
 ---
 # What a VitessCluster is made of, in any namespace. It deletes only pods, to
-# start them again, and the CronJobs of backups no longer asked for:
+# start them again, the CronJobs of backups no longer asked for, and the
+# servers of shards that serve nothing after `shards` has changed:
 # Kubernetes deletes the rest when their VitessCluster goes.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -40,13 +42,23 @@ rules:
     verbs: [get, create, patch]
   - apiGroups: [apps]
     resources: [statefulsets, deployments]
-    verbs: [get, create, patch]
+    verbs: [get, list, create, patch]
+  # of the shards before a change of their number
+  - apiGroups: [apps]
+    resources: [statefulsets]
+    verbs: [delete]
   - apiGroups: [batch]
     resources: [cronjobs]
-    verbs: [get, create, patch, delete]
+    verbs: [get, list, create, patch, delete]
+  - apiGroups: [batch]
+    resources: [jobs]
+    verbs: [create]
   - apiGroups: [policy]
     resources: [poddisruptionbudgets]
-    verbs: [get, create, patch]
+    verbs: [get, list, create, patch, delete]
+  - apiGroups: [""]
+    resources: [persistentvolumeclaims]
+    verbs: [list]
   - apiGroups: [""]
     resources: [pods]
     verbs: [get, list, watch, delete]
@@ -176,3 +188,5 @@ spec:
         - { port: 443, protocol: TCP }
         - { port: 6443, protocol: TCP }
         - { port: 15999, protocol: TCP }
+        - { port: 15001, protocol: TCP }
+        - { port: 2379, protocol: TCP }
