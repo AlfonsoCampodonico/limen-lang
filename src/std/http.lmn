@@ -496,6 +496,110 @@ pub fn from_other_site(r: Request, trusted: List[Str] = []) -> Bool {
     other && !(origin.contains("://") && trusted.contains(origin))
 }
 
+// `handler`, with pages of the `allowed` origins let in: a browser gives a
+// page of another origin (another scheme, host or port) an answer only when
+// the answer says that it may (CORS). An origin is `https://app.example.com`,
+// with no path and no `/` at the end; `"*"` is any.
+//
+// It also answers what a browser asks before a request that a form could
+// not make, one with JSON or an Authorization header say: an OPTIONS, which
+// does not reach `handler` when the page is let in. The page may then send
+// the method and headers it asked for.
+//
+// `credentials` lets those pages send the visitor's cookies, and read what
+// comes back in the visitor's name, so it needs the origins by name: with
+// `"*"` it panics. `expose` names the headers of an answer a page may read
+// beyond the usual few.
+//
+// This keeps no request out: a client that is no browser sends what it
+// likes, and a browser sends a plain form without asking (`from_other_site`).
+pub fn cors(handler: fn(Request) -> Response, allowed: List[Str], credentials: Bool = false, expose: List[Str] = []) -> fn(Request) -> Response {
+    let any = allowed.contains("*")
+    if any && credentials {
+        panic("http.cors: `credentials` with the origin `*` would let any site act for a visitor: name the origins")
+    }
+    for o in allowed {
+        let host = o.split("://")
+        if o != "*" && (host.len() != 2 || host[1].is_empty() || host[1].contains("/")) {
+            panic("http.cors: `{o}` is not an origin, such as `https://app.example.com`")
+        }
+    }
+    |r| {
+        // the answer depends on who asks, unless anyone may
+        let vary = if any { [] } else { [Header { name: "Vary", value: "Origin" }] }
+        let origin = r.header("origin") ?? ""
+        if origin == "" || !(any || allowed.contains(origin)) {
+            let resp = handler(r)
+            return { resp with headers: resp.headers + vary }
+        }
+        let mut hs = [Header { name: "Access-Control-Allow-Origin", value: if any { "*" } else { origin } }]
+        if credentials {
+            hs.push(Header { name: "Access-Control-Allow-Credentials", value: "true" })
+        }
+        if r.method == "OPTIONS" {
+            if let Some(method) = r.header("access-control-request-method") {
+                hs.push(Header { name: "Access-Control-Allow-Methods", value: method })
+                if let Some(names) = r.header("access-control-request-headers") {
+                    hs.push(Header { name: "Access-Control-Allow-Headers", value: names })
+                }
+                // browsers keep this answer for so many seconds
+                hs.push(Header { name: "Access-Control-Max-Age", value: "600" })
+                return respond(204, hs + [Header { name: "Vary", value: "Origin, Access-Control-Request-Method, Access-Control-Request-Headers" }], "")
+            }
+        }
+        if !expose.is_empty() {
+            hs.push(Header { name: "Access-Control-Expose-Headers", value: expose.join(", ") })
+        }
+        let resp = handler(r)
+        { resp with headers: resp.headers + hs + vary }
+    }
+}
+
+// `handler`, its answers compressed with gzip for the clients that take it:
+// text, JSON, scripts, SVG and WebAssembly of `min` bytes or more. An answer
+// that has a Content-Encoding, or whose Cache-Control says `no-transform`, is
+// left as it is.
+//
+// A page that shows a secret beside what the sender chose tells, by how well
+// it compresses, whether the two are alike (BREACH): leave such pages out.
+pub fn gzipped(handler: fn(Request) -> Response, min: Int = 1024) -> fn(Request) -> Response {
+    |r| {
+        let resp = handler(r)
+        if resp.body.len() < min || resp.status == 206 || resp.header("content-encoding").is_some() || !compresses(resp.header("content-type") ?? "") || has_token(resp.headers, "Cache-Control", "no-transform") {
+            return resp
+        }
+        let vary = Header { name: "Vary", value: "Accept-Encoding" }
+        if !takes_gzip(r.header("accept-encoding") ?? "") {
+            return { resp with headers: resp.headers + [vary] }
+        }
+        // a strong ETag names the exact bytes, which these are not
+        let hs = resp.headers.filter(|h| !same_name(h.name, "Content-Length")).map(|h| if same_name(h.name, "ETag") && !h.value.starts_with("W/") { { h with value: "W/" + h.value } } else { h })
+        { resp with headers: hs + [Header { name: "Content-Encoding", value: "gzip" }, vary], body: compress.gzip(resp.body.to_bytes(), 5).to_str() }
+    }
+}
+
+fn compresses(content_type: Str) -> Bool {
+    let t = content_type.split(";")[0].trim().to_lower()
+    t.starts_with("text/") && t != "text/event-stream" || t.ends_with("+json") || t.ends_with("+xml") || ["application/json", "application/javascript", "application/xml", "application/wasm"].contains(t)
+}
+
+// Whether an Accept-Encoding takes gzip: by name, or by `*` when it does not
+// name it. `q=0` refuses.
+fn takes_gzip(accept: Str) -> Bool {
+    let mut any = false
+    for part in accept.to_lower().split(",") {
+        let words = part.split(";").map(|w| w.trim())
+        let refused = words.skip(1).any(|w| w.starts_with("q=") && w.slice(2, w.len()).parse_float() == Some(0.0))
+        if words[0] == "gzip" || words[0] == "x-gzip" {
+            return !refused
+        }
+        if words[0] == "*" {
+            any = !refused
+        }
+    }
+    any
+}
+
 // A response with a body of `body`.
 pub fn respond(status: Int, headers: List[Header], body: Str) -> Response {
     Response { status, headers, body }
@@ -2010,6 +2114,59 @@ pub fn write_chunk(c: Conn, data: Str) -> Result[(), IoError] {
 // End a body started with `write_head`.
 pub fn end_body(c: Conn) -> Result[(), IoError] {
     c.write("0\r\n\r\n")
+}
+
+// A stream of server-sent events, which a page reads with `new
+// EventSource("/changes")`. It is for the handler of `serve_stream`:
+//
+//     let e = http.events(c)?
+//     while true {
+//         e.send(json.encode(next()))?
+//     }
+//
+// A write to a page that has gone is an error, so `?` ends the handler.
+pub struct Events {
+    conn: Conn,
+}
+
+// Starts the answer. A `Server`'s `conn_ms` (10 minutes) ends it like any
+// other, and the page connects again.
+pub fn events(c: Conn, headers: List[Header] = []) -> Result[Events, IoError] {
+    // proxies such as nginx would keep the events to send them together
+    write_head(c, 200, headers + [Header { name: "Content-Type", value: "text/event-stream" }, Header { name: "Cache-Control", value: "no-cache" }, Header { name: "X-Accel-Buffering", value: "no" }])?
+    Ok(Events { conn: c })
+}
+
+// Sends `data`, of any number of lines. `event` is its name, for
+// `addEventListener(event, ...)`; without one it goes to `onmessage`. A page
+// that connects again sends the last `id` it got as the header
+// `Last-Event-ID`.
+pub fn send(self: Events, data: Str, event: Str = "", id: Str = "") -> Result[(), IoError] {
+    let mut out = ""
+    for (name, value) in [("event", event), ("id", id)] {
+        if value.bytes().any(|b| b == 10 || b == 13 || b == 0) {
+            return Err(bad("the {name} of a server-sent event is one line"))
+        }
+        if value != "" {
+            out = out + "{name}: {value}\n"
+        }
+    }
+    for line in data.replace("\r\n", "\n").replace("\r", "\n").split("\n") {
+        out = out + "data: {line}\n"
+    }
+    write_chunk(self.conn, out + "\n")
+}
+
+// Sends a line that the page ignores: every 15 seconds or so, it keeps
+// proxies from closing a quiet stream, and finds out whether the page is
+// still there.
+pub fn ping(self: Events) -> Result[(), IoError] {
+    write_chunk(self.conn, ":\n\n")
+}
+
+// Ends the answer. The page connects again unless it closed its EventSource.
+pub fn finish(self: Events) -> Result[(), IoError] {
+    end_body(self.conn)
 }
 
 // Answer one request on a connection with `handler`'s response, then

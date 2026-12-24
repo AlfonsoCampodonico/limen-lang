@@ -3458,6 +3458,8 @@ HTTP/1.1, plain or over TLS. The server keeps connections alive between requests
 | `resp.with_cookie(name, value, lasts: Int[ms] = 0ms, path = "/", domain = "", secure = true, http_only = true, same_site = "Lax") -> Response`, `resp.without_cookie(name, path = "/", domain = "", secure = true) -> Response` | the response with a cookie for the browser to keep (until it closes, without `lasts`), or to forget. Unless told otherwise it goes over HTTPS only, page scripts cannot read it, and requests other sites make do not carry it. A value may hold anything: what a cookie cannot is escaped, and `r.cookie` reads it back. A name, path, domain or `same_site` that could not be written panics. `secure: false` is for a program served over plain HTTP |
 | `redirect(to, status = 303) -> Response` | sends the browser to `to`. After a 303 it gets the page whatever the request was, so reloading does not send a form again |
 | `from_other_site(r, trusted: List[Str] = []) -> Bool` | true when a page of another site made the browser send this POST, PUT, PATCH or DELETE (below) |
+| `cors(handler, allowed: List[Str], credentials: Bool = false, expose: List[Str] = []) -> fn(Request) -> Response` | the handler, for pages of the `allowed` origins too (below) |
+| `gzipped(handler, min: Int = 1024) -> fn(Request) -> Response` | the handler, its answers compressed for clients that take gzip (below) |
 | `on(pattern, handler) -> Route`, `type Route = (Str, fn(Request, Params) -> Response)` | a route, its pattern checked now (a malformed one panics) |
 | `struct Params`, `p.get(name) -> Option[Str]`, `p.int(name) -> Option[Int]`, `p.all(name) -> List[Str]`, `p.pairs() -> List[(Str, Str)]` | what a pattern captured, a query's fields or a form's, percent-decoded; `int` is `None` unless the value is a whole number; `all` gives every value of a repeated field, and `pairs` every name and value in order |
 | `serve(listener, count, handler) -> Int` | the same for `count` connections; returns how many requests were answered |
@@ -3475,6 +3477,7 @@ HTTP/1.1, plain or over TLS. The server keeps connections alive between requests
 | `struct Raw { version, body, .. }`, `r.method_is(method) -> Bool`, `r.path_is(path) -> Bool`, `r.method()`, `r.path()`, `r.header(name) -> Option[Str]`, `r.headers() -> List[Header]` | a request as it was received; each part is read out of the received bytes when asked for |
 | `struct Reply`, `out.send(status, content_type, body)`, `out.send_with(status, headers, body)`, `out.send_message(message: Bytes)`, `out.closing() -> Bool` | where a raw handler's answer goes: one of the three, once. `send_message` sends a whole message made ahead of time as it is; `closing` is whether the connection closes after it |
 | `write_head(conn, status, headers)`, `write_chunk(conn, piece)`, `end_body(conn)` | write a response whose body follows in pieces (`Transfer-Encoding: chunked`) |
+| `events(conn, headers = []) -> Result[Events, IoError]`, `e.send(data, event = "", id = "")`, `e.ping()`, `e.finish()` | write a stream of server-sent events, for a page's `EventSource` (below) |
 | `read_request(conn)`, `write_response(conn, r)` | one message on a connection; `write_response` says the connection will close |
 
 Messages are read strictly, against request smuggling (RFC 9112): lines end in CRLF, and a bare CR or LF, a NUL, a folded header line, a header name that is not a token (`Content-Length : 5`), a control byte in a header value, a Content-Length that is not digits or two that differ, a Transfer-Encoding other than `chunked`, one beside a Content-Length, one in an HTTP/1.0 request, a control byte or a leading space in the line of a chunk's size, and a byte above 127 in the target is a malformed request (400, connection closed). So is an HTTP/1.1 request without a Host header, one with two, and a Host that is not a name or an address with maybe a port (an empty one is taken). The client refuses the same in a response, except that a Transfer-Encoding not ending in `chunked` reads to the end of the connection. Writing is strict too: `write_response`, `write_head` and the client return an error, with nothing sent, for a header name that is not a token, a value holding CR, LF, NUL or another control byte (response splitting), a status outside 100 to 999, a Transfer-Encoding header on a whole message, or a Content-Length that is not digits; `write_head` also refuses Content-Length and Transfer-Encoding, since it frames the body itself. A handler of `serve_conn` or `handle` whose response cannot be sent gets 500 instead.
@@ -3572,6 +3575,33 @@ fs.write("photos/{id}", photo.body)?
 
 `from_other_site` keeps other sites from acting in a visitor's name (cross-site request forgery), without a hidden token in each form. A browser sends the visitor's cookies along with a form that another site's page posts, and says where the request came from in `Sec-Fetch-Site`; for browsers from before 2023, which do not, `Origin` is compared with `Host`. A request with neither header is not from a browser, or from a very old one, and counts as the site's own. A GET, HEAD or OPTIONS never counts as another site's, so they must change nothing. Another subdomain or port is another site; `trusted` lists the origins (`"https://admin.example.com"`) that are not.
 
+`cors` lets pages of other origins call the server. A page served from `https://app.example.com` that calls `https://api.example.com` gets no answer unless the API names its origin, and neither does one on `http://localhost:5173` in development:
+
+```
+let handler = http.cors(|r| http.route(r, routes), ["https://app.example.com", "http://localhost:5173"])
+```
+
+- An origin is a scheme, a host and a port if it is not the usual one, with no `/` at the end; anything else panics when the handler is made. `"*"` is any origin.
+- Before a request that a form could not make (JSON, an Authorization header, a PUT) the browser asks with an OPTIONS. For an allowed origin `cors` answers it with 204, letting through the method and headers it names for 10 minutes, and `handler` does not see it.
+- `credentials` lets those pages send the visitor's cookies too. With `"*"` it panics, since any site could then read what the visitor may. `expose` names headers of the answer that a page may read beyond the usual few, `["ETag"]`.
+- It keeps nothing out: a client that is no browser never asks, and the request of an origin that is not allowed still runs, without the page seeing the answer. `from_other_site` is for that.
+
+`gzipped` compresses answers of `min` bytes or more that are text, JSON, a script, XML, SVG or WebAssembly, when the request's Accept-Encoding takes gzip. It leaves alone one that has a Content-Encoding, a 206, and one whose Cache-Control says `no-transform`. A strong `ETag` becomes a weak one (`W/"..."`), so compare `If-None-Match` without the `W/`. Leave out pages that show a secret beside something the sender chose: how well they compress tells the two apart (BREACH). Around both, `http.cors(http.gzipped(handler), origins)`.
+
+Server-sent events, which a page reads with `new EventSource("/changes")`, are for a handler of `serve_stream`:
+
+```
+fn changes(r: http.Request, c: Conn) -> Result[(), IoError] {
+    let e = http.events(c)?
+    for change in changes_after(r.header("last-event-id")) {
+        e.send(json.encode(change), id: change.id.to_str())?
+    }
+    e.finish()
+}
+```
+
+`data` may have any number of lines; an `event` or `id` of more than one is an error. `event` names it for `addEventListener`, and without it `onmessage` gets it. A page that loses the connection comes back by itself, with the last `id` it got in `Last-Event-ID`; after `finish` too, unless it closes its `EventSource`. `ping` sends what the page ignores: every 15 seconds or so it keeps proxies from closing a quiet stream, and is an error once the page has gone. Over HTTP/1.1 a browser opens six connections to a host at most, all its tabs together.
+
 A streamed response:
 
 ```
@@ -3601,6 +3631,70 @@ fn app(r: http.Raw, mut out: http.Reply) {
 ```
 
 Requests are read by the same strict rules and limits as for the other handlers, and a `Transfer-Encoding` must be exactly `chunked`. Answers to requests that arrived together (pipelined) are sent together, in order. The server adds `Content-Length` and `Connection`, and leaves the body out for HEAD, except in `send_message`, whose message goes out as it is: its framing is the handler's to get right. A handler that sends nothing, or a header or status that cannot go out, has 500 sent for it, and so does one that panics, as one that sends twice does. A raw handler does not run in an arena; use `arena.run` around work that allocates a lot.
+
+### api
+
+Routes that say what they take and give, in Limen's types, and the TypeScript client that calls them. The types derive `shape` (section 4, Derive).
+
+```
+use api
+use http
+use shape
+
+@derive(shape)
+pub struct Todo { pub id: Int, pub title: Str, pub note: Option[Str] }
+
+@derive(shape)
+pub struct NewTodo { pub title: Str, pub note: Option[Str] }
+
+pub fn todos(db: Db) -> List[api.Route] {
+    [
+        api.get("todo", "/v1/todos/:id", shape.of(), |c| find(db, c.int("id")?)),
+        api.post("add", "/v1/todos", shape.of(), shape.of(), |_, new: NewTodo| add(db, new)),
+        api.delete("remove", "/v1/todos/:id", |c| remove(db, c.int("id")?)),
+    ]
+}
+
+// in main
+let routes = api.routes(todos(db), |why| l.error(why))
+http.server(root.clock).serve_forever(listener, |r| http.route(r, routes))
+```
+
+| Item | Meaning |
+| --- | --- |
+| `get(name, path, gives, f)` | a route that reads. `name` is the client's method, `path` a pattern of `http.on` without the method, `gives` the shape of what `f: fn(Call) -> Result[T, Fail]` returns, written `shape.of()` |
+| `query(name, path, takes, gives, f)` | a `get` with fields in the address (`?done=true&limit=20`), read into the struct that `f: fn(Call, Q) -> Result[T, Fail]` takes: texts, numbers, `Bool`s and enums that hold nothing, an `Option` of one, or a `List` for a field that repeats |
+| `post`, `put`, `patch` `(name, path, takes, gives, f)` | a route that is sent JSON, which `f: fn(Call, A) -> Result[T, Fail]` gets as an `A`. `post` answers 201, the others 200 |
+| `delete(name, path, f)` | a route that removes: `f: fn(Call) -> Result[(), Fail]`, and the answer is 204 |
+| `struct Route { name, method, path, status, .. }` | a route; `{ api.post(...) with status: 200 }` answers otherwise |
+| `struct Call { request, params }`, `c.str(name) -> Str`, `c.int(name) -> Result[Int, Fault]` | the request, and the path's `:name`: `str` is `""` when there is none, and `int` refuses what is no whole number with a 404 |
+| `type Fail = Fault \| IoError`, `struct Fault { status, error }`, `fault(status, error) -> Fault` | what a handler fails with: `Err(api.fault(404, "no such todo"))` |
+| `routes(rs, report: fn(Str)) -> List[http.Route]` | the routes for `http.route`, beside others if there are any. `report` gets a line for each `IoError` |
+| `typescript(rs) -> Str` | the client (below) |
+| `types(ts: List[shape.Type]) -> Str` | the TypeScript types alone, for values that go another way in the same JSON |
+
+- **Values** are the JSON `json.encode` writes (section 19, json): a field that is `None` is left out, and an enum's variant that holds something is `{"Moved": [1, 2]}`. A type with no JSON form (`Bytes`, a map whose keys are not `Str`) panics where the route is made.
+- **A field's tags.** `@tag("hidden")` keeps a field here, a password's hash say: it is not sent, never read from a request (it must then be an `Option`), and not in the client. `@tag("api.string")` on an integer sends it as a string, for ids past 2^53, which a JavaScript number does not hold exactly.
+- **What is refused** is answered `{"error": "why"}`: a body or query that does not fit with 400 and the place (`` `items[2].title`: expected a string, found a number ``), a body whose Content-Type is not JSON with 415, a `Fault` with its status. A value outside a refined type is a 400 that says the range and not the field. The check of the Content-Type also keeps other sites' forms out, as a browser sends JSON to another origin only when it may (`http.cors`). An `IoError` is a 500 that says "internal error", and `report` is told why.
+
+**The client.** `api.typescript(todos(db))` is a file for the frontend: an `interface` or `type` for each struct and enum, `ApiError`, and `client`.
+
+```ts
+import { client, ApiError } from "./api";
+
+const api = client("https://api.example.com", { credentials: "include" });
+const todo = await api.todo(7);                          // Todo
+await api.add({ title: "milk" }, { signal });            // the last argument is fetch's own
+await api.remove(8).catch((e) => { if (e instanceof ApiError && e.status === 404) return; throw e; });
+```
+
+A method takes the path's parameters in order, then the query or the body, and throws an `ApiError` with the answer's `status` when it is refused. It needs `fetch` and nothing else. Two types of one name, from two modules or a generic one used twice, are told apart by a number (`Page`, `Page2`). Keep the file with the frontend, written by the program itself (`limen run main.lmn -- client > web/src/api.ts`), and let a test say when it is out of date:
+
+```
+test "the client is up to date" {
+    assert_eq(embed("web/src/api.ts"), api.typescript(todos(db)))
+}
+```
 
 ### html
 
