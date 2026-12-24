@@ -225,7 +225,10 @@ fn fold_frames[T](ws: Socket, stop: Option[Chan[()]], init: T, f: fn(T, Message)
             },
             Ping(p) => ws.frame(10, p)?,
             Closing(p) => {
-                let _ = ws.frame(8, p.slice(0, 2.min(p.len())))
+                // the answer to the close this end sent gets none
+                if stop.is_none() || watching.is_some() {
+                    let _ = ws.frame(8, p.slice(0, 2.min(p.len())))
+                }
                 ws.conn.close()
                 return Ok(f(acc, closed_by(p)))
             },
@@ -348,7 +351,9 @@ fn answer_frames(ws: Socket, stop: Option[Chan[()]], f: fn(Message, mut Replies)
             },
             Ping(p) => put_frame(mut to.out, to.rand, 10, p),
             Closing(p) => {
-                put_frame(mut to.out, to.rand, 8, p.slice(0, 2.min(p.len())))
+                if stop.is_none() || watching.is_some() {
+                    put_frame(mut to.out, to.rand, 8, p.slice(0, 2.min(p.len())))
+                }
                 let _ = to.write(ws)
                 ws.conn.close()
                 return Ok(f(closed_by(p), mut to))
