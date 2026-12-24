@@ -405,6 +405,8 @@ pub struct Edit {
     pub to: Int,
     pub bold: Bool,
     pub italic: Bool,
+    // in the fixed-width font, as Coded has it
+    pub coded: Bool,
     // the keys the program wants before the field does, as Pressed names them
     pub takes: List[Str],
     // buttons over the phone's keyboard, on iOS: those that `takes` has are
@@ -415,7 +417,7 @@ pub struct Edit {
 
 // A plain one that takes no keys: `{ ui.edit(...) with takes: ["Enter"] }`.
 pub fn edit(x: Float, y: Float, width: Float, height: Float, text: Str, from: Int, to: Int) -> Edit {
-    Edit { x: x, y: y, width: width, height: height, text: text, from: from, to: to, bold: false, italic: false, takes: [], strip: [] }
+    Edit { x: x, y: y, width: width, height: height, text: text, from: from, to: to, bold: false, italic: false, coded: false, takes: [], strip: [] }
 }
 
 // What a Canvas hears. Places are in points from its top left corner.
@@ -1133,7 +1135,7 @@ fn dress(mut o: Out, id: Int, a: Face, b: Face) {
 
 // A canvas's field as the backends know it.
 fn placed(e: Edit) -> List[Str] {
-    ["{near(e.x)}", "{near(e.y)}", "{near(e.width)}", "{near(e.height)}", "{e.from}", "{e.to}", "{face_of(e.bold, e.italic)}", e.text] + e.takes
+    ["{near(e.x)}", "{near(e.y)}", "{near(e.width)}", "{near(e.height)}", "{e.from}", "{e.to}", "{face_of(e.bold, e.italic) + (if e.coded { 4 } else { 0 })}", e.text] + e.takes
 }
 
 fn make[M](n: Node[M], mut o: Out) -> Shown[M] {

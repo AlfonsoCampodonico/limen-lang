@@ -782,6 +782,7 @@ static void canvas_place(LimenCanvas *c, char **f, int n, gboolean late) {
   pango_attr_list_insert(as, pango_attr_size_new_absolute(13 * PANGO_SCALE));
   if (face & 1) pango_attr_list_insert(as, pango_attr_weight_new(PANGO_WEIGHT_BOLD));
   if (face & 2) pango_attr_list_insert(as, pango_attr_style_new(PANGO_STYLE_ITALIC));
+  if (face & 4) pango_attr_list_insert(as, pango_attr_family_new("monospace"));
   gtk_text_set_attributes(GTK_TEXT(c->text), as);
   pango_attr_list_unref(as);
   g_strfreev(c->takes);
