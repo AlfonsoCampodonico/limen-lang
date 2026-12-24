@@ -1,0 +1,145 @@
+use json
+
+// `json.encode` writes text as it goes; it is what `json.stringify` makes of
+// `json.to_value`, for every kind of type and wherever a None is left out.
+
+struct Empty {}
+
+struct Kinds {
+    a: Int,
+    flag: Bool,
+    x: Float,
+    y: Float32,
+    small: UInt8,
+    wide: Int[ms],
+    s: Str,
+    any: json.Value,
+    lanes: Simd[Int32, 4],
+    pair: (Int, Str),
+    empty: Empty,
+}
+
+struct Early {
+    first: Option[Int],
+    second: Option[Str],
+    third: Bool,
+    fourth: Option[List[Int]],
+}
+
+struct Maybe {
+    only: Option[Int],
+    other: Option[Maybe2],
+}
+
+struct Maybe2 {
+    inner: Option[Bool],
+}
+
+struct Keys {
+    kind: Str @key("a \"quoted\"\n key, longer than eight"),
+    accent: Int @key("añadido"),
+    last: Option[Int] @key("last"),
+}
+
+enum Shape {
+    Point,
+    Circle(Float),
+    Box(Int, Str, List[Bool]),
+    Wrapped(Option[Early]),
+}
+
+struct Day {
+    n: Int,
+}
+
+@encode
+fn day_text(d: Day) -> Str {
+    "day {d.n}"
+}
+
+@decode
+fn day_of(s: Str) -> Result[Day, Str] {
+    Ok(Day { n: s.len() })
+}
+
+struct Deep {
+    rows: List[List[Option[Int]]],
+    by_name: Map[Str, Map[Str, Shape]],
+    days: List[Day],
+    maybe: Option[Option[Int]],
+    none: List[Int],
+    nothing: Map[Str, Int],
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let kinds = Kinds {
+        a: -9223372036854775807 - 1,
+        flag: false,
+        x: 0.1 + 0.2,
+        y: 0.1,
+        small: 255,
+        wide: 5ms,
+        s: "tab\t \"q\" \\ é \u{1}",
+        any: json.Obj([json.field("k", json.Arr([json.Null, json.Num(1.5)]))]),
+        lanes: [1, -2, 3, -4],
+        pair: (7, "seven"),
+        empty: Empty {},
+    }
+    out.print(json.encode(kinds))
+    out.print("{json.encode(kinds) == json.stringify(json.to_value(kinds))}")
+    for e in [
+        Early { first: None, second: None, third: true, fourth: None },
+        Early { first: Some(1), second: None, third: false, fourth: Some([]) },
+        Early { first: None, second: Some("b"), third: false, fourth: Some([1, 2]) },
+        Early { first: Some(1), second: Some(""), third: true, fourth: None },
+    ] {
+        out.print("{json.encode(e)} {json.encode(e) == json.stringify(json.to_value(e))}")
+    }
+    for m in [
+        Maybe { only: None, other: None },
+        Maybe { only: Some(1), other: None },
+        Maybe { only: None, other: Some(Maybe2 { inner: None }) },
+        Maybe { only: Some(2), other: Some(Maybe2 { inner: Some(true) }) },
+    ] {
+        out.print("{json.encode(m)} {json.encode(m) == json.stringify(json.to_value(m))}")
+    }
+    let keys = Keys { kind: "k", accent: 1, last: Some(2) }
+    out.print("{json.encode(keys)} {json.encode(keys) == json.stringify(json.to_value(keys))}")
+    let shapes = [Shape.Point, Shape.Circle(1.5), Shape.Box(1, "b,", [true, false]), Shape.Wrapped(None), Shape.Wrapped(Some(Early { first: None, second: None, third: true, fourth: None }))]
+    out.print("{json.encode(shapes)} {json.encode(shapes) == json.stringify(json.to_value(shapes))}")
+    let mut by_name: Map[Str, Map[Str, Shape]] = map()
+    by_name["x\n"] = map()
+    let mut y: Map[Str, Shape] = map()
+    y["p"] = Shape.Point
+    y["c"] = Shape.Circle(-0.0)
+    by_name["y"] = y
+    let deep = Deep { rows: [[], [None, Some(1)], [Some(2)]], by_name, days: [Day { n: 1 }, Day { n: 2 }], maybe: Some(None), none: [], nothing: map() }
+    out.print("{json.encode(deep)} {json.encode(deep) == json.stringify(json.to_value(deep))}")
+    // simple values, and more than the buffer starts with
+    out.print("{json.encode(3)} {json.encode("s")} {json.encode(true)} {json.encode(1e300)} {json.encode(0.0 / 0.0)} {json.encode((1, false))}")
+    let none: Option[Int] = None
+    out.print("{json.encode(none)} {json.encode(Some(4))} {json.encode(Empty {})}")
+    let many = (0..<3000).map(|i| Early { first: if i % 2 == 0 { Some(i) } else { None }, second: Some("a longer text, of up to fifty characters or so here".slice(0, i % 40)), third: i % 3 == 0, fourth: Some(0..<(i % 5)) })
+    out.print("{json.encode(many) == json.stringify(json.to_value(many))} {json.encode(many).len()}")
+    let back: Result[List[Early], Str] = json.decode(json.encode(many))
+    out.print("{back == Ok(many)}")
+    // numbers of every size
+    let mut wrong = 0
+    let mut bits = 88172645463325252
+    for i in 0..<20000 {
+        bits = bits ^ (bits << 13)
+        bits = bits ^ ((bits >> 7) & 0x1ffffffffffffff)
+        bits = bits ^ (bits << 17)
+        let digits = ((bits >> 3) & 0xffffffffffffff).to_float()
+        let mut x = digits
+        for _ in 0..<(i % 24) {
+            x = x / 10.0
+        }
+        let text = json.encode(x)
+        if text.parse_float() != Some(x) {
+            wrong = wrong + 1
+        }
+    }
+    out.print("{wrong}")
+}

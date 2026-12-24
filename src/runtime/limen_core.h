@@ -24,6 +24,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <float.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -179,6 +180,131 @@ LC_FN size_t lc_written(int k, size_t cap) {
   return (size_t)k < cap ? (size_t)k : cap - 1;
 }
 
+/* ---- the digits of a Float ----
+   Reading a decimal and writing the shortest one that reads back are both a
+   multiplication by a power of ten, of which 128 bits are enough: Lemire,
+   "Number Parsing at a Gigabyte per Second" (2021), and Giulietti, "The
+   Schubfach way to render doubles" (2020). Without a 128-bit type the C
+   library does both, more slowly. */
+#ifdef __SIZEOF_INT128__
+#define LC_POW10_MIN (-342)
+#define LC_POW10_MAX 325
+/* 10^k over the power of two that leaves its top bit in bit 127, rounded up
+   (up to 10^55 it is exact); worked out the first time it is asked for. */
+LC_FN unsigned __int128 lc_pow10_work(int k) {
+  enum { N = 40 };
+  uint32_t a[N] = { 1 };                       /* 5^|k|, lowest first; 5^342 has 795 bits */
+  int n = 1;
+  for (int i = 0; i < (k < 0 ? -k : k); i++) {
+    uint64_t c = 0;
+    for (int j = 0; j < n; j++) { c += (uint64_t)a[j] * 5; a[j] = (uint32_t)c; c >>= 32; }
+    if (c) a[n++] = (uint32_t)c;
+  }
+  unsigned __int128 top = 0;
+  int bits = 32 * n - __builtin_clz(a[n - 1]);
+  if (k >= 0) {
+    int lost = 0;
+    for (int i = 0; i < bits; i++) {
+      int at = bits - 1 - i, one = a[at / 32] >> (at % 32) & 1;
+      if (i < 128) top = top << 1 | (unsigned)one; else lost |= one;
+    }
+    return bits < 128 ? top << (128 - bits) : top + (unsigned)lost;
+  }
+  /* 2^(bits - 1 + 128) / 5^-k by long division: 1 <= it / 2^127 < 2, as
+     5^-k is no power of two */
+  uint32_t r[N] = { 0 };
+  r[(bits - 1) / 32] = (uint32_t)1 << ((bits - 1) % 32);
+  for (int i = 0; i < 128; i++) {
+    uint32_t c = 0, t[N];
+    for (int j = 0; j <= n; j++) { uint32_t v = r[j]; r[j] = v << 1 | c; c = v >> 31; }
+    uint64_t b = 0;
+    for (int j = 0; j <= n; j++) { uint64_t d = (uint64_t)r[j] - (j < n ? a[j] : 0) - b; t[j] = (uint32_t)d; b = d >> 63; }
+    top <<= 1;
+    if (!b) { memcpy(r, t, sizeof(uint32_t) * (size_t)(n + 1)); top |= 1; }
+  }
+  return top + 1;
+}
+LC_FN void lc_pow10(int k, uint64_t *hi, uint64_t *lo) {
+  static uint64_t known[LC_POW10_MAX - LC_POW10_MIN + 1][2];
+  uint64_t *p = known[k - LC_POW10_MIN];
+  *hi = __atomic_load_n(&p[0], __ATOMIC_ACQUIRE);
+  *lo = __atomic_load_n(&p[1], __ATOMIC_RELAXED);
+  if (*hi) return;
+  unsigned __int128 v = lc_pow10_work(k);
+  *hi = (uint64_t)(v >> 64); *lo = (uint64_t)v;
+  __atomic_store_n(&p[1], *lo, __ATOMIC_RELAXED);
+  __atomic_store_n(&p[0], *hi, __ATOMIC_RELEASE);
+}
+LC_FN uint64_t lc_to_odd(uint64_t hi, uint64_t lo, uint64_t c) {
+  unsigned __int128 x = (unsigned __int128)lo * c, y = (unsigned __int128)hi * c + (uint64_t)(x >> 64);
+  return (uint64_t)(y >> 64) | ((uint64_t)y > 1);
+}
+/* The shortest decimal m * 10^e that reads back as x, positive and finite,
+   and of those the nearest to it. m has at most 17 digits and does not end
+   in 0. */
+LC_FN int64_t lc_float_digits(double x, int *e) {
+  uint64_t b;
+  memcpy(&b, &x, 8);
+  uint64_t f = b & (((uint64_t)1 << 52) - 1), m;
+  int be = (int)(b >> 52 & 2047), k, near = f == 0 && be > 1;
+  uint64_t c = be ? f | (uint64_t)1 << 52 : f;
+  int q = (be ? be : 1) - 1075;
+  if (q <= 0 && q > -53 && (c & (((uint64_t)1 << -q) - 1)) == 0) { m = c >> -q; k = 0; }
+  else {
+    int odd = (int)(c & 1);
+    k = (q * 1262611 - (near ? 524031 : 0)) >> 22;
+    int h = q + ((-k * 1741647) >> 19) + 1;
+    uint64_t hi, lo;
+    lc_pow10(-k, &hi, &lo);
+    uint64_t low = lc_to_odd(hi, lo, (4 * c - 2 + (uint64_t)near) << h) + (uint64_t)odd;
+    uint64_t v = lc_to_odd(hi, lo, 4 * c << h);
+    uint64_t high = lc_to_odd(hi, lo, (4 * c + 2) << h) - (uint64_t)odd;
+    uint64_t s = v / 4, t = s / 10;
+    int under = low <= 40 * t, over = 40 * t + 40 <= high;
+    if (s >= 10 && under != over) { m = t + (uint64_t)over; k++; }
+    else {
+      under = low <= 4 * s; over = 4 * s + 4 <= high;
+      if (under != over) m = s + (uint64_t)over;
+      else m = s + (v > 4 * s + 2 || (v == 4 * s + 2 && (s & 1)));
+    }
+  }
+  while (m >= 10 && m % 10 == 0) { m /= 10; k++; }
+  *e = k;
+  return (int64_t)m;
+}
+/* m * 10^e read as a Float, rounded to nearest and even: false for the few
+   it leaves to the C library (what is too large, or too small for all of a
+   Float's bits). m is not 0. */
+LC_FN bool lc_float_of(uint64_t m, int e, double *out) {
+  static const double tens[] = { 1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22 };
+  if (m <= (uint64_t)1 << 53 && e >= -22 && e <= 22 && FLT_EVAL_METHOD == 0) {
+    *out = e < 0 ? (double)m / tens[-e] : (double)m * tens[e];
+    return true;
+  }
+  if (e < LC_POW10_MIN || e > 308) return false;
+  uint64_t hi, lo;
+  lc_pow10(e, &hi, &lo);
+  if (e > 55 && lo-- == 0) hi--;               /* rounded down here */
+  int lz = __builtin_clzll(m);
+  m <<= lz;
+  unsigned __int128 p = (unsigned __int128)m * hi;
+  if (((uint64_t)(p >> 64) & 511) == 511) p += (uint64_t)((unsigned __int128)m * lo >> 64);
+  uint64_t top = (uint64_t)(p >> 64), low = (uint64_t)p;
+  if (low == UINT64_MAX && (e < -27 || e > 55)) return false;
+  int up = (int)(top >> 63);
+  uint64_t f = top >> (up + 9);
+  int be = ((217706 * e) >> 16) + 63 + up - lz + 1023;
+  if (be <= 0) return false;
+  if (low <= 1 && e >= -4 && e <= 23 && (f & 3) == 1 && f << (up + 9) == top) f &= ~(uint64_t)1;
+  f = (f + (f & 1)) >> 1;
+  if (f >> 53) { f >>= 1; be++; }
+  if (be >= 2047) return false;
+  f = (f & (((uint64_t)1 << 52) - 1)) | (uint64_t)be << 52;
+  memcpy(out, &f, 8);
+  return true;
+}
+#endif
+
 /* Float.to_str and a Float in interpolation: nan for any NaN (no sign),
    inf or -inf, one decimal for a whole number
    under 1e16, else 15 significant digits. LC_FLOAT_MAX bytes always hold
@@ -187,6 +313,43 @@ LC_FN size_t lc_written(int k, size_t cap) {
 #define LC_FLOAT_MAX 32
 LC_FN size_t lc_fmt_float(char *out, size_t cap, double x) {
   int k;
+#ifdef __SIZEOF_INT128__
+  /* Digits that read back as x, if there are at most 15, are those %.15g
+     gives, and this lays them out as it does. Not so for what is too small
+     for all of a Float's bits. */
+  if (cap >= LC_FLOAT_MAX && fabs(x) >= DBL_MIN && fabs(x) <= DBL_MAX && !(x == floor(x) && fabs(x) < 1e16)) {
+    int e;
+    int64_t m = lc_float_digits(fabs(x), &e);
+    if (m < INT64_C(1000000000000000)) {
+      char d[16], *p = out;
+      int n = 0;
+      for (int64_t v = m; v; v /= 10) n++;
+      for (int i = n; i > 0; m /= 10) d[--i] = (char)('0' + m % 10);
+      int point = n + e;                       /* digits before the point */
+      if (x < 0) *p++ = '-';
+      if (point > 15 || point < -3) {
+        *p++ = d[0];
+        if (n > 1) { *p++ = '.'; memcpy(p, d + 1, (size_t)n - 1); p += n - 1; }
+        int g = point - 1;
+        *p++ = 'e'; *p++ = g < 0 ? '-' : '+';
+        if (g < 0) g = -g;
+        if (g >= 100) { *p++ = (char)('0' + g / 100); g %= 100; }
+        *p++ = (char)('0' + g / 10); *p++ = (char)('0' + g % 10);
+      } else if (point <= 0) {
+        *p++ = '0'; *p++ = '.';
+        for (int i = point; i < 0; i++) *p++ = '0';
+        memcpy(p, d, (size_t)n); p += n;
+      } else {
+        for (int i = 0; i < n || i < point; i++) {
+          if (i == point) *p++ = '.';
+          *p++ = i < n ? d[i] : '0';
+        }
+      }
+      *p = 0;
+      return (size_t)(p - out);
+    }
+  }
+#endif
   if (isnan(x)) k = snprintf(out, cap, "nan"); /* %.15g would print "-nan" for a sign-bit NaN on glibc */
   else if (x == floor(x) && fabs(x) < 1e16) k = snprintf(out, cap, "%.1f", x);
   else k = snprintf(out, cap, "%.15g", x);
@@ -238,6 +401,36 @@ LC_FN lc_float_parse lc_parse_float(const char *s, size_t n, double *out) {
     else if (!(c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E')) return LC_FLOAT_BAD;
   }
   if (!digit) return LC_FLOAT_BAD;
+#ifdef __SIZEOF_INT128__
+  {
+    size_t i = a;
+    bool neg = s[i] == '-', any = false;
+    if (s[i] == '-' || s[i] == '+') i++;
+    uint64_t m = 0;
+    int kept = 0, e = 0;                       /* digits after the leading zeros */
+    for (bool after = false; i < b; i++) {
+      if (s[i] == '.' && !after) { after = true; continue; }
+      if (s[i] < '0' || s[i] > '9') break;
+      any = true;
+      if (m || s[i] != '0') { m = m * 10 + (uint64_t)(s[i] - '0'); if (++kept > 19) break; }
+      if (after) e--;
+    }
+    if (any && m && kept <= 19 && e > -1000) {
+      if (i < b && (s[i] == 'e' || s[i] == 'E')) {
+        i++;
+        bool down = i < b && s[i] == '-';
+        if (i < b && (s[i] == '-' || s[i] == '+')) i++;
+        int v = 0;
+        size_t from = i;
+        for (; i < b && i - from < 5 && s[i] >= '0' && s[i] <= '9'; i++) v = v * 10 + (s[i] - '0');
+        if (i == from) i = b + 1;              /* no digits: for strtod to refuse */
+        e += down ? -v : v;
+      }
+      double x;
+      if (i == b && lc_float_of(m, e, &x)) { *out = neg ? -x : x; return LC_FLOAT_OK; }
+    }
+  }
+#endif
   size_t len = b - a;
   char small[408];
   char *t = len < sizeof small ? small : (char *)malloc(len + 1);

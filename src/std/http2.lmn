@@ -1802,8 +1802,32 @@ fn field_name(name: Str) -> Bool {
     b.len() > 0
 }
 
+// No line break or NUL. Eight bytes at a time: only where one of them is
+// below 14 is it looked at.
 fn field_value(v: Str) -> Bool {
-    !v.contains("\r") && !v.contains("\n") && !v.contains("\0")
+    let b = v.to_bytes()
+    let n = b.len()
+    let mut i = 0
+    while i + 8 <= n {
+        let w = b.i64_le(i)
+        if (w -% 0x0e0e0e0e0e0e0e0e) & (w ^ -1) & -9187201950435737472 != 0 && !plain_bytes(b, i, i + 8) {
+            return false
+        }
+        i = i + 8
+    }
+    plain_bytes(b, i, n)
+}
+
+fn plain_bytes(b: Bytes, from: Int, to: Int) -> Bool {
+    let mut i = from
+    while i < to {
+        let c = b[i]
+        if c == 13 || c == 10 || c == 0 {
+            return false
+        }
+        i = i + 1
+    }
+    true
 }
 
 // ---------- a connection being served ----------
@@ -2534,4 +2558,919 @@ fn serve_fail(mut s: Serving, code: Int, why: Str) {
 fn wake_stream(mut s: Serving, id: Int) {
     s.wakes.push(reads(id))
     s.wakes.push(sends(id))
+}
+
+// ---------- raw handlers ----------
+
+// `serve_raw` is the server for handlers that count every allocation, and
+// answer without waiting. A connection's requests are answered by the task
+// that reads them, one after another, where `serve_forever` starts a task for
+// each: a handler that waits holds up the requests behind it on the same
+// connection. The answers to all that one read brought go out in one write.
+//
+//   fn app(r: http2.Raw, mut out: http2.Reply) {
+//       if r.path() == "/" {
+//           out.send(200, "text/plain", "hello")
+//       } else {
+//           out.send(404, "text/plain", "not found")
+//       }
+//   }
+//
+// Requests are read as strictly as `serve_conn` reads them, and their bodies
+// whole.
+
+// A request as `serve_raw` gives it to its handler.
+pub struct Raw {
+    head: RawHead,
+    pub body: Str,
+}
+
+struct RawHead {
+    req: Request,
+    length: Int,   // its content-length, -1 without one
+    why: Str,      // what is wrong with it, "" if nothing
+}
+
+pub fn method(self: Raw) -> Str {
+    self.head.req.method
+}
+
+pub fn path(self: Raw) -> Str {
+    self.head.req.path
+}
+
+pub fn authority(self: Raw) -> Str {
+    self.head.req.authority
+}
+
+pub fn headers(self: Raw) -> List[http.Header] {
+    self.head.req.headers
+}
+
+// The value of a header; names are in lower case.
+pub fn header(self: Raw, name: Str) -> Option[Str] {
+    http.find_header(self.head.req.headers, name)
+}
+
+// Where a raw handler's answer goes: one `send` or `send_with`. A handler
+// that sends nothing, or something that cannot go out (a bad header or
+// status), has 500 sent for it; sending twice panics.
+pub struct Reply {
+    status: Int,   // 0 until there is an answer
+    content_type: Str,
+    headers: List[http.Header],
+    body: Str,
+    trailers: List[http.Header],
+    sent: Bool,
+}
+
+// Answer with a body of the given type, and trailers after it if there are
+// any.
+pub fn send(mut self: Reply, status: Int, content_type: Str, body: Str, trailers: List[http.Header] = []) {
+    self.once()
+    if status >= 200 && status <= 999 && field_value(content_type) && (trailers.is_empty() || check_trailers(trailers).is_ok()) {
+        self.status = status
+        self.content_type = content_type
+        self.body = body
+        self.trailers = trailers
+    }
+}
+
+// Answer with headers of your own, their names in lower case, and trailers;
+// the server adds content-length when there are none of those.
+pub fn send_with(mut self: Reply, status: Int, headers: List[http.Header], body: Str, trailers: List[http.Header] = []) {
+    self.once()
+    if head_fields(status, headers).is_ok() && check_trailers(trailers).is_ok() {
+        self.status = status
+        self.headers = headers
+        self.body = body
+        self.trailers = trailers
+    }
+}
+
+fn once(mut self: Reply) {
+    if self.sent {
+        panic("this request already has an answer")
+    }
+    self.sent = true
+}
+
+fn no_reply() -> Reply {
+    Reply { status: 0, content_type: "", headers: [], body: "", trailers: [], sent: false }
+}
+
+// A connection served by one task.
+struct Quick {
+    limits: Limits,
+    greeted: Bool,
+    settled: Bool,
+    // what was read, and where the first frame not handled yet starts
+    buf: Bytes,
+    at: Int,
+    out: Bytes,
+    max_frame: Int,
+    initial_window: Int,
+    window: Int,
+    dec: hpack.Table,
+    // a header block in pieces: its stream, or 0
+    block_id: Int,
+    block: Bytes,
+    block_end: Bool,
+    last_id: Int,
+    resets: Int,
+    // bytes of bodies taken since the connection's window was last opened
+    taken: Int,
+    // the requests whose bodies are still coming: the last one that started
+    // (0: none), as its body most often comes next, and the others
+    now_id: Int,
+    now: Arriving,
+    others: Map[Int, Arriving],
+    // answers that wait for a window to open
+    unsent: List[Unsent],
+    answered: Int,
+    stopping: Bool,
+    over: Bool,
+}
+
+struct Arriving {
+    head: RawHead,
+    body: Bytes,
+    room: Int,      // what the client may still send on the stream
+    window: Int,    // and this end
+}
+
+struct Unsent {
+    id: Int,
+    body: Bytes,
+    at: Int,
+    window: Int,
+    trailers: List[http.Header],
+}
+
+fn none_arriving() -> Arriving {
+    Arriving { head: no_head(""), body: bytes([]), room: 0, window: 0 }
+}
+
+fn no_head(why: Str) -> RawHead {
+    RawHead { req: new_request("", "", [], bytes([])), length: -1, why }
+}
+
+// What a client may send ahead: on one stream, and on the connection.
+@const
+fn stream_room() -> Int {
+    65535
+}
+
+@const
+fn conn_room() -> Int {
+    1048576
+}
+
+fn quick(limits: Limits) -> Quick {
+    let mut out = frame(4, 0, 0, setting(3, limits.max_streams) + setting(6, 65536))
+    put_window(mut out, 0, conn_room() - 65535)
+    Quick {
+        limits,
+        greeted: false,
+        settled: false,
+        buf: bytes([]),
+        at: 0,
+        out,
+        max_frame: 16384,
+        initial_window: 65535,
+        window: 65535,
+        dec: hpack.table(),
+        block_id: 0,
+        block: bytes([]),
+        block_end: false,
+        last_id: 0,
+        resets: 0,
+        taken: 0,
+        now_id: 0,
+        now: none_arriving(),
+        others: map(),
+        unsent: [],
+        answered: 0,
+        stopping: false,
+        over: false,
+    }
+}
+
+fn quick_loop(c: Conn, limits: Limits, told: Option[Chan[()]], shared: fn(Raw, mut Reply)) -> Int {
+    let mut q = quick(limits)
+    let mut told = told
+    // the connection's own, as `http.serve_raw` has it
+    let handler = |r: Raw, mut out: Reply| shared(r, mut out)
+    while true {
+        let more = quick_frames(mut q, handler)
+        if !q.unsent.is_empty() {
+            send_waiting(mut q)
+        }
+        if !q.out.is_empty() {
+            let text = q.out.to_str()
+            q.out = bytes([])
+            let sent = match limits.clock {
+                Some(k) if limits.wait_ms > 0ms => c.write_within(k, limits.wait_ms, text),
+                _ => c.write(text),
+            }
+            if sent.is_err() {
+                return q.answered
+            }
+            // there is room again for what waits for more than a window
+            if more || (!q.unsent.is_empty() && q.window > 0 && q.unsent.any(|u| u.window > 0)) {
+                continue
+            }
+        }
+        let idle = q.now_id == 0 && q.others.is_empty() && q.unsent.is_empty()
+        if q.over || (q.stopping && idle) {
+            return q.answered
+        }
+        let ms = if idle { limits.idle_ms } else { limits.wait_ms }
+        let got = quick_next(c, limits.clock, ms, told)
+        match got {
+            Some(Ok(text)) if text != "" => {
+                let bs = text.to_bytes()
+                q.buf = if q.at == q.buf.len() { bs } else { q.buf.slice(q.at, q.buf.len()) + bs }
+                q.at = 0
+            },
+            Some(Err(Failed(m))) if m.starts_with("timed out") => quick_fail(mut q, 0, ""),
+            Some(_) => { return q.answered },
+            None => {
+                told = None
+                q.stopping = true
+                q.out.push_all(frame(7, 0, 0, u32(q.last_id) + u32(0)))
+            },
+        }
+    }
+    q.answered
+}
+
+// What comes next, or None once `told` closes.
+fn quick_next(c: Conn, clock: Option[Clock], ms: Int[ms], told: Option[Chan[()]]) -> Option[Result[Str, IoError]] {
+    let stop = told ?? { return Some(quick_read(c, clock, ms)) }
+    let mut got: Option[Result[Str, IoError]] = None
+    group g until stop.recv() {
+        got = Some(quick_read(c, clock, ms))
+    }
+    got
+}
+
+fn quick_read(c: Conn, clock: Option[Clock], ms: Int[ms]) -> Result[Str, IoError] {
+    match clock {
+        Some(k) if ms > 0ms => c.read_within(k, ms),
+        _ => c.read(),
+    }
+}
+
+// A connection error, or with code 0 no error: GOAWAY, and nothing after it.
+fn quick_fail(mut q: Quick, code: Int, why: Str) {
+    if !q.over {
+        q.out.push_all(frame(7, 0, 0, u32(q.last_id) + u32(code) + why.to_bytes()))
+        q.over = true
+    }
+}
+
+// Handle the frames in `buf`, but no more once there is much to write. True
+// if it stopped for that.
+fn quick_frames(mut q: Quick, handler: fn(Raw, mut Reply)) -> Bool {
+    if !q.greeted {
+        let preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_bytes()
+        let n = q.buf.len().min(24)
+        if q.buf.slice(0, n) != preface.slice(0, n) {
+            quick_fail(mut q, 1, "the client does not speak HTTP/2")
+            return false
+        }
+        if n < 24 {
+            return false
+        }
+        q.greeted = true
+        q.at = 24
+    }
+    while !q.over && q.buf.len() - q.at >= 9 {
+        if q.out.len() > most_out() {
+            return true
+        }
+        let word = q.buf.u32_be(q.at).to_int()
+        let len = word >> 8
+        if len > 16384 {
+            quick_fail(mut q, 6, "the client sent a frame of {len} bytes, more than the 16384 allowed")
+            return false
+        }
+        let from = q.at + 9
+        if q.buf.len() < from + len {
+            return false
+        }
+        let kind = word & 255
+        let flags = q.buf[q.at + 4]
+        let id = q.buf.u32_be(q.at + 5).to_int() & 2147483647
+        q.at = from + len
+        quick_frame(mut q, kind, flags, id, from, from + len, handler)
+    }
+    false
+}
+
+// Handle one frame, whose payload is in `buf` at `from` to `to`.
+fn quick_frame(mut q: Quick, kind: Int, flags: Int, id: Int, from: Int, to: Int, handler: fn(Raw, mut Reply)) {
+    if !q.settled && (kind != 4 || flags & 1 != 0) {
+        return quick_fail(mut q, 1, "the first frame is not SETTINGS")
+    }
+    if q.block_id != 0 && (kind != 9 || id != q.block_id) {
+        return quick_fail(mut q, 1, "a header block was interrupted by another frame")
+    }
+    if kind <= 3 && id == 0 {
+        return quick_fail(mut q, 1, "a frame of type {kind} on stream 0")
+    }
+    if (kind == 4 || kind == 6 || kind == 7) && id != 0 {
+        return quick_fail(mut q, 1, "a frame of type {kind} on stream {id}")
+    }
+    if (kind == 0 || kind == 3 || kind == 8) && id > q.last_id {
+        return quick_fail(mut q, 1, "a frame of type {kind} on idle stream {id}")
+    }
+    let mut from = from
+    let mut to = to
+    if kind <= 1 && flags & 8 != 0 {
+        // padded: its length first, and that much at the end
+        if from == to || q.buf[from] >= to - from {
+            return quick_fail(mut q, 1, "a frame with more padding than its length")
+        }
+        if kind == 0 {
+            quick_room(mut q, id, q.buf[from] + 1)
+        }
+        to = to - q.buf[from]
+        from = from + 1
+    }
+    match kind {
+        1 => {
+            if flags & 32 != 0 {
+                from = from + 5
+                if from > to {
+                    return quick_fail(mut q, 6, "a HEADERS frame too short for its priority")
+                }
+            }
+            if id % 2 == 0 {
+                return quick_fail(mut q, 1, "the client used stream {id}, an even number")
+            }
+            if flags & 4 != 0 {
+                quick_head(mut q, id, from, to, flags & 1 != 0, handler)
+            } else {
+                q.block_id = id
+                q.block = q.buf.slice(from, to)
+                q.block_end = flags & 1 != 0
+            }
+        },
+        0 => quick_data(mut q, id, from, to, flags & 1 != 0, handler),
+        8 => quick_window(mut q, id, from, to),
+        _ => quick_other(mut q, kind, flags, id, q.buf.slice(from, to), handler),
+    }
+}
+
+// Take `n` bytes of the client's room, and give the connection's back now
+// and then.
+fn quick_room(mut q: Quick, id: Int, n: Int) {
+    q.taken = q.taken + n
+    if q.taken >= conn_room() / 2 {
+        put_window(mut q.out, 0, q.taken)
+        q.taken = 0
+    }
+    if q.now_id == id {
+        q.now.room = q.now.room - n
+    } else if q.others.contains(id) {
+        q.others[id].room = q.others[id].room - n
+    }
+}
+
+// The head of the request whose block is in `buf` at `from` to `to`, read in
+// one pass. What is wrong with a head is `why`, for its stream; an error is
+// the connection's.
+fn quick_request(mut q: Quick, from: Int, to: Int) -> Result[RawHead, Str] {
+    let mut method = ""
+    let mut path = ""
+    let mut scheme = ""
+    let mut authority: Option[Str] = None
+    let mut headers: List[http.Header] = []
+    let mut cookies: List[Str] = []
+    let mut length = -1
+    let mut wrong = false
+    let mut plain = false
+    let mut total = 0
+    let mut at = from
+    while at < to {
+        let (f, next) = hpack.field(mut q.dec, q.buf, at, to, at == from)?
+        at = next
+        total = total + f.name.len() + f.value.len() + 32
+        if total > 262144 {
+            return Err("hpack: the header list is larger than 262144 bytes")
+        }
+        match f.kind {
+            Method => {
+                wrong = wrong || plain || method != ""
+                method = f.value
+            },
+            Path => {
+                wrong = wrong || plain || path != ""
+                path = f.value
+            },
+            Scheme => {
+                wrong = wrong || plain || scheme != ""
+                scheme = f.value
+            },
+            Authority => {
+                wrong = wrong || plain || authority.is_some()
+                authority = Some(f.value)
+            },
+            Cookie => {
+                // a client may send each cookie in a field of its own
+                plain = true
+                cookies.push(f.value)
+            },
+            Length => {
+                plain = true
+                let n = if digits(f.value) { f.value.parse_int() ?? -1 } else { -1 }
+                wrong = wrong || n < 0 || (length >= 0 && n != length)
+                length = n
+                headers.push(http.Header { name: f.name, value: f.value })
+            },
+            Plain => {
+                plain = true
+                headers.push(http.Header { name: f.name, value: f.value })
+            },
+            Wrong => { wrong = true },
+            Nothing => {},
+        }
+    }
+    if wrong || method == "" || path == "" || scheme == "" || (!path.starts_with("/") && path != "*") {
+        return Ok(no_head("not the head of a request"))
+    }
+    if !cookies.is_empty() {
+        headers.push(http.Header { name: "cookie", value: cookies.join("; ") })
+    }
+    let host = authority ?? (http.find_header(headers, "host") ?? "")
+    Ok(RawHead { req: Request { method, path, scheme, authority: host, headers, body: bytes([]), trailers: [] }, length, why: "" })
+}
+
+// A whole header block: a new request's head, or a request's trailers.
+fn quick_head(mut q: Quick, id: Int, from: Int, to: Int, end: Bool, handler: fn(Raw, mut Reply)) {
+    if id <= q.last_id {
+        return quick_trailers(mut q, id, from, to, end, handler)
+    }
+    let head = match quick_request(mut q, from, to) {
+        Ok(h) => h,
+        Err(m) => { return quick_fail(mut q, 9, m) },
+    }
+    q.last_id = id
+    if head.why != "" || (end && head.length > 0) {
+        return put_reset(mut q.out, id, 1)
+    }
+    if q.stopping || (!end && q.others.len() >= q.limits.max_streams) || q.unsent.len() >= q.limits.max_streams {
+        // REFUSED_STREAM: safe to send again
+        return put_reset(mut q.out, id, 7)
+    }
+    if end {
+        return quick_answer(mut q, id, Raw { head, body: "" }, q.initial_window, handler)
+    }
+    if q.now_id != 0 {
+        q.others[q.now_id] = q.now
+    }
+    q.now_id = id
+    q.now = Arriving { head, body: bytes([]), room: stream_room(), window: q.initial_window }
+}
+
+// The request `id` whose body is coming, taken out of those; None if there
+// is none.
+fn take_arriving(mut q: Quick, id: Int) -> Option[Arriving] {
+    if q.now_id == id {
+        let a = q.now
+        q.now = none_arriving()
+        q.now_id = 0
+        return Some(a)
+    }
+    if q.others.is_empty() {
+        return None
+    }
+    let a = q.others.get(id)?
+    q.others.remove(id)
+    Some(a)
+}
+
+fn quick_data(mut q: Quick, id: Int, from: Int, to: Int, end: Bool, handler: fn(Raw, mut Reply)) {
+    let n = to - from
+    if n > 0 {
+        quick_room(mut q, id, n)
+    }
+    let Some(arrived) = take_arriving(mut q, id) else {
+        // STREAM_CLOSED: its request has ended, or was refused
+        return put_reset(mut q.out, id, 5)
+    }
+    let mut a = arrived
+    if a.room < 0 {
+        return put_reset(mut q.out, id, 3)
+    }
+    let length = a.head.length
+    let size = a.body.len() + n
+    if length >= 0 && (size > length || (end && size != length)) {
+        return put_reset(mut q.out, id, 1)
+    }
+    if size > q.limits.max_body.value() {
+        let mut out = no_reply()
+        out.send(413, "text/plain; charset=utf-8", "the request body is too large\n")
+        put_reply(mut q, id, out, false, a.window)
+        return if end { () } else { put_reset(mut q.out, id, 0) }
+    }
+    if n > 0 {
+        let piece = q.buf.slice(from, to)
+        if a.body.is_empty() {
+            a.body = piece
+        } else {
+            a.body.push_all(piece)
+        }
+    }
+    if end {
+        return quick_answer(mut q, id, Raw { head: a.head, body: a.body.to_str() }, a.window, handler)
+    }
+    if a.room < stream_room() / 2 {
+        put_window(mut q.out, id, stream_room() - a.room)
+        a.room = stream_room()
+    }
+    if q.now_id == 0 {
+        q.now_id = id
+        q.now = a
+    } else {
+        q.others[id] = a
+    }
+}
+
+// Reads the block of a request's trailers: whether they may be that.
+fn quick_trailing(mut q: Quick, from: Int, to: Int) -> Result[Bool, Str] {
+    let mut good = true
+    let mut at = from
+    while at < to {
+        let (f, next) = hpack.field(mut q.dec, q.buf, at, to, at == from)?
+        at = next
+        good = good && match f.kind {
+            Plain | Cookie | Length | Nothing => true,
+            _ => false,
+        }
+    }
+    Ok(good)
+}
+
+fn quick_trailers(mut q: Quick, id: Int, from: Int, to: Int, end: Bool, handler: fn(Raw, mut Reply)) {
+    // always decoded, so the table stays in step with the client's
+    let good = match quick_trailing(mut q, from, to) {
+        Ok(g) => g,
+        Err(m) => { return quick_fail(mut q, 9, m) },
+    }
+    let Some(a) = take_arriving(mut q, id) else {
+        return put_reset(mut q.out, id, 5)
+    }
+    let length = a.head.length
+    if !end || !good || (length >= 0 && a.body.len() != length) {
+        return put_reset(mut q.out, id, 1)
+    }
+    quick_answer(mut q, id, Raw { head: a.head, body: a.body.to_str() }, a.window, handler)
+}
+
+fn quick_window(mut q: Quick, id: Int, from: Int, to: Int) {
+    if to - from != 4 {
+        return quick_fail(mut q, 6, "a WINDOW_UPDATE frame of {to - from} bytes")
+    }
+    let n = q.buf.u32_be(from).to_int() & 2147483647
+    if id == 0 {
+        if n == 0 {
+            return quick_fail(mut q, 1, "a WINDOW_UPDATE of 0 for the connection")
+        }
+        q.window = q.window + n
+        return if q.window > 2147483647 { quick_fail(mut q, 3, "the connection's window grew past 2^31 - 1") } else { () }
+    }
+    let mut window = 0
+    if q.now_id == id {
+        q.now.window = q.now.window + n
+        window = q.now.window
+    } else if q.others.contains(id) {
+        q.others[id].window = q.others[id].window + n
+        window = q.others[id].window
+    } else {
+        let mut i = 0
+        while i < q.unsent.len() && q.unsent[i].id != id {
+            i = i + 1
+        }
+        if i == q.unsent.len() {
+            return
+        }
+        q.unsent[i].window = q.unsent[i].window + n
+        window = q.unsent[i].window
+    }
+    if n == 0 || window > 2147483647 {
+        forget_stream(mut q, id)
+        put_reset(mut q.out, id, if n == 0 { 1 } else { 3 })
+    }
+}
+
+fn forget_stream(mut q: Quick, id: Int) {
+    let _ = take_arriving(mut q, id)
+    if !q.unsent.is_empty() {
+        q.unsent = q.unsent.filter(|u| u.id != id)
+    }
+}
+
+fn quick_other(mut q: Quick, kind: Int, flags: Int, id: Int, p: Bytes, handler: fn(Raw, mut Reply)) {
+    match kind {
+        2 if p.len() != 5 => quick_fail(mut q, 6, "a PRIORITY frame of {p.len()} bytes"),
+        3 => {
+            // a client that keeps starting requests and taking them back
+            // makes work at no cost to itself, so there is a limit
+            if p.len() != 4 {
+                return quick_fail(mut q, 6, "an RST_STREAM frame of {p.len()} bytes")
+            }
+            forget_stream(mut q, id)
+            q.resets = q.resets + 1
+            if q.resets > 1000 {
+                quick_fail(mut q, 11, "too many requests taken back")
+            }
+        },
+        4 => quick_settings(mut q, flags, p),
+        5 => quick_fail(mut q, 1, "PUSH_PROMISE from a client"),
+        6 => {
+            if p.len() != 8 {
+                return quick_fail(mut q, 6, "a PING frame of {p.len()} bytes")
+            }
+            if flags & 1 == 0 {
+                q.out.push_all(frame(6, 1, 0, p))
+            }
+        },
+        7 if p.len() < 8 => quick_fail(mut q, 6, "a GOAWAY frame of {p.len()} bytes"),
+        9 => {
+            if q.block_id == 0 {
+                return quick_fail(mut q, 1, "a CONTINUATION frame with no header block before it")
+            }
+            // an empty one that is not the last only costs time
+            if q.block.len() + p.len() > 65536 || (p.is_empty() && flags & 4 == 0) {
+                return quick_fail(mut q, 11, "a header block larger than 64 KB")
+            }
+            q.block.push_all(p)
+            if flags & 4 != 0 {
+                // the block, where a frame's payload would be
+                let rest = q.buf.slice(q.at, q.buf.len())
+                let n = q.block.len()
+                q.buf = q.block + rest
+                q.at = n
+                q.block = bytes([])
+                q.block_id = 0
+                quick_head(mut q, id, 0, n, q.block_end, handler)
+            }
+        },
+        _ => {},
+    }
+}
+
+fn quick_settings(mut q: Quick, flags: Int, p: Bytes) {
+    if flags & 1 != 0 {
+        return if p.len() != 0 { quick_fail(mut q, 6, "a SETTINGS acknowledgement with a payload") } else { () }
+    }
+    if p.len() % 6 != 0 {
+        return quick_fail(mut q, 6, "a SETTINGS frame of {p.len()} bytes")
+    }
+    q.settled = true
+    let mut i = 0
+    while i < p.len() {
+        let key = p[i] << 8 | p[i + 1]
+        let v = read_u32(p, i + 2)
+        if key == 2 && v > 1 {
+            return quick_fail(mut q, 1, "SETTINGS_ENABLE_PUSH of {v}")
+        }
+        if key == 4 {
+            if v > 2147483647 {
+                return quick_fail(mut q, 3, "SETTINGS_INITIAL_WINDOW_SIZE of {v}")
+            }
+            let delta = v - q.initial_window
+            q.now.window = q.now.window + delta
+            for sid in q.others.keys() {
+                q.others[sid].window = q.others[sid].window + delta
+            }
+            for k in 0..<q.unsent.len() {
+                q.unsent[k].window = q.unsent[k].window + delta
+            }
+            let past = |w: Int| w > 2147483647
+            if past(q.now.window) || q.others.values().any(|a| past(a.window)) || q.unsent.any(|u| past(u.window)) {
+                return quick_fail(mut q, 3, "a stream's window grew past 2^31 - 1")
+            }
+            q.initial_window = v
+        }
+        if key == 5 {
+            if v < 16384 || v > 16777215 {
+                return quick_fail(mut q, 1, "SETTINGS_MAX_FRAME_SIZE of {v}")
+            }
+            q.max_frame = v
+        }
+        i = i + 6
+    }
+    put_frame(mut q.out, 4, 1, 0, 0)
+}
+
+fn quick_answer(mut q: Quick, id: Int, r: Raw, window: Int, handler: fn(Raw, mut Reply)) {
+    let reply = match catch(|| {
+        let mut out = no_reply()
+        handler(r, mut out)
+        out
+    }) {
+        Ok(out) if out.status != 0 => out,
+        Ok(_) => failed_reply(),
+        Err(msg) => {
+            if q.limits.log_panics {
+                limen_eprint(http.panic_line(r.method(), r.path(), msg))
+            }
+            failed_reply()
+        },
+    }
+    put_reply(mut q, id, reply, r.method() == "HEAD", window)
+    q.answered = q.answered + 1
+    if q.resets > 0 {
+        q.resets = q.resets - 1
+    }
+}
+
+fn failed_reply() -> Reply {
+    let mut out = no_reply()
+    out.send(500, "text/plain; charset=utf-8", "internal error\n")
+    out
+}
+
+fn put_reply(mut q: Quick, id: Int, r: Reply, head_only: Bool, window: Int) {
+    let none = r.status == 204 || r.status == 304
+    let n = if none || head_only { 0 } else { r.body.len() }
+    let last = n == 0 && r.trailers.is_empty()
+    let start = q.out.len()
+    if r.headers.is_empty() {
+        // the few fields every answer has
+        q.out.reserve(n + r.content_type.len() + 64)
+        put_frame(mut q.out, 1, if last { 5 } else { 4 }, id, 0)
+        put_status(mut q.out, r.status)
+        if r.content_type != "" {
+            // content-type, the 31st of the static table, and its value
+            q.out.push(15)
+            q.out.push(16)
+            put_text(mut q.out, r.content_type)
+        }
+        if !none && r.trailers.is_empty() {
+            // content-length, the 28th
+            q.out.push(15)
+            q.out.push(13)
+            put_digits(mut q.out, r.body.len())
+        }
+    } else {
+        put_frame(mut q.out, 1, if last { 5 } else { 4 }, id, 0)
+        put_status(mut q.out, r.status)
+        put_fields(mut q.out, r.headers)
+        if !none && r.trailers.is_empty() && http.find_header(r.headers, "content-length").is_none() {
+            q.out.push(15)
+            q.out.push(13)
+            put_digits(mut q.out, r.body.len())
+        }
+    }
+    put_sizes(mut q.out, id, start, last, q.max_frame)
+    if last {
+        return
+    }
+    let mut u = Unsent { id, body: r.body.to_bytes(), at: if n == 0 { r.body.len() } else { 0 }, window, trailers: r.trailers }
+    if !put_unsent(mut q, mut u) {
+        q.unsent.push(u)
+    }
+}
+
+// Header fields as literals that name nothing in a table.
+fn put_fields(mut out: Bytes, hs: List[http.Header]) {
+    for h in hs {
+        out.push(0)
+        put_text(mut out, h.name)
+        put_text(mut out, h.value)
+    }
+}
+
+// The header block written after the empty HEADERS frame at `start` is
+// that frame's, and CONTINUATIONs' when it is longer than a frame may be.
+fn put_sizes(mut out: Bytes, id: Int, start: Int, last: Bool, max: Int) {
+    let n = out.len() - start - 9
+    if n <= max {
+        return out.put_u32_be(start, (n << 8 | 1).to_uint32())
+    }
+    let block = out.slice(start + 9, out.len())
+    out.truncate(start)
+    put_head(mut out, id, block, last, max)
+}
+
+// Put as much of an answer's body in `out` as may go now. True once all of
+// it is there.
+fn put_unsent(mut q: Quick, mut u: Unsent) -> Bool {
+    let n = u.body.len()
+    let bare = u.trailers.is_empty()
+    while u.at < n {
+        let size = (n - u.at).min(q.max_frame).min(q.window).min(u.window)
+        if size <= 0 || q.out.len() > most_out() {
+            return false
+        }
+        let end = bare && u.at + size == n
+        put_frame(mut q.out, 0, if end { 1 } else { 0 }, u.id, size)
+        q.out.push_all(if size == n { u.body } else { u.body.slice(u.at, u.at + size) })
+        u.at = u.at + size
+        u.window = u.window - size
+        q.window = q.window - size
+    }
+    if !bare {
+        let start = q.out.len()
+        put_frame(mut q.out, 1, 5, u.id, 0)
+        put_fields(mut q.out, u.trailers)
+        put_sizes(mut q.out, u.id, start, true, q.max_frame)
+    }
+    true
+}
+
+fn send_waiting(mut q: Quick) {
+    let mut still: List[Unsent] = []
+    for one in q.unsent {
+        let mut u = one
+        if !put_unsent(mut q, mut u) {
+            still.push(u)
+        }
+    }
+    q.unsent = still
+}
+
+// `:status` in a header block.
+fn put_status(mut out: Bytes, status: Int) {
+    match status {
+        200 => out.push(136),
+        204 => out.push(137),
+        206 => out.push(138),
+        304 => out.push(139),
+        400 => out.push(140),
+        404 => out.push(141),
+        500 => out.push(142),
+        _ => {
+            out.push(8)
+            put_digits(mut out, status)
+        },
+    }
+}
+
+// A string of a header block, as it is.
+fn put_text(mut out: Bytes, s: Str) {
+    let n = s.len()
+    if n < 127 {
+        out.push(n)
+    } else {
+        out.push(127)
+        let mut rest = n - 127
+        while rest >= 128 {
+            out.push(rest & 127 | 128)
+            rest = rest >> 7
+        }
+        out.push(rest)
+    }
+    out.push_all(s.to_bytes())
+}
+
+// And one that is `n` in decimal.
+fn put_digits(mut out: Bytes, n: Int) {
+    let mut unit = 1
+    let mut size = 1
+    while n / unit >= 10 {
+        unit = unit * 10
+        size = size + 1
+    }
+    out.push(size)
+    while unit > 0 {
+        out.push(48 + n / unit % 10)
+        unit = unit / 10
+    }
+}
+
+fn raw_conn(c: Conn, limits: Limits, told: Option[Chan[()]], handler: fn(Raw, mut Reply)) -> Int {
+    let n = quick_loop(c, limits, told, handler)
+    c.close()
+    n
+}
+
+// `serve_conn` for a raw handler.
+pub fn serve_raw_conn(c: Conn, handler: fn(Raw, mut Reply)) -> Int {
+    raw_conn(c, no_limits(), None, handler)
+}
+
+// `serve_forever` for a raw handler.
+pub fn serve_raw(l: Listener, handler: fn(Raw, mut Reply)) -> IoError {
+    http.accept_forever(l, |c| serve_raw_conn(c, handler))
+}
+
+// `serve_raw_conn` within these limits.
+pub fn serve_raw_conn(self: Server, c: Conn, handler: fn(Raw, mut Reply)) -> Int {
+    raw_conn(c, limits_of(self), None, handler)
+}
+
+// `serve_raw` within these limits.
+pub fn serve_raw(self: Server, l: Listener, handler: fn(Raw, mut Reply)) -> IoError {
+    http.accept_forever(l, |c| self.serve_raw_conn(c, handler))
+}
+
+// `serve_until` for a raw handler.
+pub fn serve_raw_until(self: Server, l: Listener, stop: Chan[()], handler: fn(Raw, mut Reply)) -> Result[(), IoError] {
+    http.accept_until(l, stop, self.clock, self.stop_ms, |c, told| raw_conn(c, limits_of(self), Some(told), handler))
 }

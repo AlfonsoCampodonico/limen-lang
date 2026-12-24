@@ -545,6 +545,11 @@ fn finish_call(mut c: ServerCall, st: Status) -> Result[(), IoError] {
         c.started = true
         c.call.send_head(200, [http.Header { name: "content-type", value: "application/grpc" }])?
     }
+    c.call.finish(trailers_of(st))
+}
+
+// The trailers that end a call with `st`.
+fn trailers_of(st: Status) -> List[http.Header] {
     let mut trailers = [http.Header { name: "grpc-status", value: "{st.code.number()}" }]
     if st.message != "" {
         trailers.push(http.Header { name: "grpc-message", value: encode_message(st.message) })
@@ -552,7 +557,7 @@ fn finish_call(mut c: ServerCall, st: Status) -> Result[(), IoError] {
     if !st.details.is_empty() {
         trailers.push(http.Header { name: "grpc-status-details-bin", value: base64.encode(st.details).replace("=", "") })
     }
-    c.call.finish(trailers)
+    trailers
 }
 
 // The function `http2.serve_calls` takes, answering each call with the
@@ -603,6 +608,71 @@ pub fn serve_forever(server: http2.Server, l: Listener, methods: List[Method]) -
 //   grpc.serve_until(http2.server(root.clock), listener, stop, methods)?
 pub fn serve_until(server: http2.Server, l: Listener, stop: Chan[()], methods: List[Method]) -> Result[(), IoError] {
     server.serve_calls_until(l, stop, handler(methods))
+}
+
+// A unary method answered by the task that reads its connection, for
+// `serve_raw`.
+pub struct Raw {
+    path: Str,
+    run: fn(Bytes, http2.Raw) -> Result[Bytes, Status],
+}
+
+// A unary method for `serve_raw`: `run` is given the request's bytes, and
+// the request for its metadata (`r.header(name)`).
+pub fn raw(path: Str, run: fn(Bytes, http2.Raw) -> Result[Bytes, Status]) -> Raw {
+    Raw { path, run }
+}
+
+// The function `http2.serve_raw` takes, answering as `handler` does.
+pub fn raw_handler(methods: List[Raw]) -> fn(http2.Raw, mut http2.Reply) {
+    |r: http2.Raw, mut out: http2.Reply| {
+        let kind = r.header("content-type") ?? ""
+        if r.method() != "POST" || !(kind == "application/grpc" || kind.starts_with("application/grpc+") || kind.starts_with("application/grpc;")) {
+            return out.send(415, "text/plain; charset=utf-8", "not a gRPC request\n")
+        }
+        match raw_answer(methods, r) {
+            Result.Ok(b) => out.send(200, "application/grpc", frame(b).to_str(), [http.Header { name: "grpc-status", value: "0" }]),
+            Err(st) => out.send(200, "application/grpc", "", trailers_of(st)),
+        }
+    }
+}
+
+fn raw_answer(methods: List[Raw], r: http2.Raw) -> Result[Bytes, Status] {
+    let path = r.path()
+    // by index, as every connection has the same list: a method taken out of
+    // it is counted, where all processors would write the count
+    let mut i = 0
+    while i < methods.len() && methods[i].path != path {
+        i = i + 1
+    }
+    if i == methods.len() {
+        return Err(status(Unimplemented, "unknown method {path}"))
+    }
+    match next_message(r.body.to_bytes())? {
+        None if r.body == "" => Err(status(Internal, "the request holds no message")),
+        None => Err(status(Internal, "the request's last message is cut short: {r.body.len()} bytes")),
+        Some((msg, rest)) if rest.is_empty() => (methods[i].run)(msg, r),
+        Some(_) => Err(status(Internal, "the request holds more than one message")),
+    }
+}
+
+// Serve gRPC on `c` as `serve_conn` does, but with every call answered by
+// the task that reads the connection, one after another: for methods that
+// answer without waiting, as one that waits holds up the calls behind it on
+// its connection. The answers to all that one read brought go out in one
+// write.
+pub fn serve_raw_conn(server: http2.Server, c: Conn, methods: List[Raw]) -> Int {
+    server.serve_raw_conn(c, raw_handler(methods))
+}
+
+// `serve_forever` with every call answered so.
+pub fn serve_raw(server: http2.Server, l: Listener, methods: List[Raw]) -> IoError {
+    server.serve_raw(l, raw_handler(methods))
+}
+
+// `serve_until` with every call answered so.
+pub fn serve_raw_until(server: http2.Server, l: Listener, stop: Chan[()], methods: List[Raw]) -> Result[(), IoError] {
+    server.serve_raw_until(l, stop, raw_handler(methods))
 }
 
 // What the compiler's `call` and `call_within` end with: the response's

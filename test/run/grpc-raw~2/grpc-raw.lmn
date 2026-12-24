@@ -1,0 +1,94 @@
+use grpc
+use http
+use http2
+use protobuf
+
+struct Num {
+    n: Int @field(1),
+}
+
+fn num(b: Bytes) -> Result[Num, grpc.Status] {
+    grpc.decode_request(protobuf.decode(b))
+}
+
+fn methods() -> List[grpc.Raw] {
+    [
+        grpc.raw("/t.S/Double", |b, r| {
+            let x = num(b)?
+            if x.n < 0 {
+                return Err(grpc.fail(grpc.InvalidArgument, "negative: {x.n}, 100%"))
+            }
+            Ok(protobuf.encode(Num { n: x.n * 2 + if r.header("x-more") == Some("yes") { 1 } else { 0 } }))
+        }),
+        grpc.raw("/t.S/Echo", |b, _| Ok(b)),
+        grpc.raw("/t.S/Details", |_, _| Err({ grpc.fail(grpc.NotFound, "gone") with details: "why".to_bytes() })),
+        grpc.raw("/t.S/Panic", |_, _| panic("boom")),
+    ]
+}
+
+fn show[T](r: Result[T, grpc.Status], f: fn(T) -> Str) -> Str {
+    match r {
+        Ok(x) => f(x),
+        Err(s) => "{s.code.name()} {s.message} [{s.details.to_str()}]",
+    }
+}
+
+// Calls one after another, many at once, and what is not a call.
+fn exercise(net: Net, addr: Str) -> Result[List[Str], dyn Error] {
+    let c = grpc.connect_plain(net, addr)?
+    let mut out: List[Str] = []
+    for (n, more) in [(21, "no"), (21, "yes"), (-1, "no")] {
+        let r: Result[Num, grpc.Status] = c.call("/t.S/Double", Num { n }, metadata: [http.Header { name: "x-more", value: more }])
+        out.push("double: {show(r, |x| "{x.n}")}")
+    }
+    let big = bytes((0..<150_000).map(|i| i % 251))
+    out.push("big: {show(c.call_bytes("/t.S/Echo", big), |b| "{b == big}")}")
+    out.push("empty: {show(c.call_bytes("/t.S/Echo", bytes([])), |b| "{b.len()}")}")
+    for p in ["/t.S/Details", "/t.S/Panic", "/t.S/Nope"] {
+        out.push("{p}: {show(c.call_bytes(p, bytes([])), |b| "{b.len()}")}")
+    }
+    out.push("junk: {show(c.call_bytes("/t.S/Double", bytes([15, 1])), |b| "{b.len()}")}")
+    let many = group g {
+        for i in 0..<100 {
+            g.go(|| {
+                let r: Result[Num, grpc.Status] = c.call("/t.S/Double", Num { n: i })
+                match r {
+                    Ok(x) => x.n == i * 2,
+                    Err(_) => false,
+                }
+            })
+        }
+    }
+    out.push("many: {many.count(|b| b)}")
+    c.close()
+    // plain HTTP/2 requests that are no gRPC calls
+    let h = http2.connect_plain(net, addr)?
+    for (method, kind) in [("GET", "application/grpc"), ("POST", "text/plain"), ("POST", "application/grpc")] {
+        let r = h.request(method, "/t.S/Echo", [http.Header { name: "content-type", value: kind }], "abc".to_bytes())?
+        out.push("{method} {kind}: {r.status} {r.headers.find(|x| x.name == "grpc-status").map(|x| x.value)} {r.trailers.map(|x| "{x.name}={x.value}")}")
+    }
+    h.close()
+    Ok(out)
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let l = root.listen.on("127.0.0.1:0")?
+    let stop: Chan[()] = channel(0)
+    let addr = "127.0.0.1:{l.port()}"
+    let lines = group g {
+        g.go(|| ["served {grpc.serve_raw_until(http2.server(root.clock), l, stop, methods())}"])
+        g.go(|| {
+            defer stop.close()
+            match exercise(root.net, addr) {
+                Ok(ls) => ls,
+                Err(e) => ["{e.message()}"],
+            }
+        })
+    }
+    for ls in lines.reverse() {
+        for s in ls {
+            root.stdout.print(s)
+        }
+    }
+    Ok(())
+}
