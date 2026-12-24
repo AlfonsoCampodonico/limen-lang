@@ -707,7 +707,7 @@ fn expr_inner(mut self: F, ind: Int, e: ast.Expr) {
             self.add("]")
         },
         ETry(a, ctx) => {
-            self.expr(ind, a, min: 16)
+            self.tried(ind, a)
             self.add("?")
             match ctx {
                 Some(x) => {
@@ -872,13 +872,26 @@ fn expr_inner(mut self: F, ind: Int, e: ast.Expr) {
     }
 }
 
+// What a `?` stands after. One that ends in a `?` itself keeps its
+// parentheses: `(e?)?` without them would read as `e ??`.
+fn tried(mut self: F, ind: Int, e: ast.Expr) {
+    match e.desc {
+        ETry(..) => {
+            self.add("(")
+            self.expr(ind, e)
+            self.add(")")
+        },
+        _ => self.expr(ind, e, min: 16),
+    }
+}
+
 // The receiver of `.name`, then the dot: on the next line if the author
 // broke the chain there. A `base?` whose span starts after its operand is
 // the start of a safe-navigation chain (see ESafe), printed `base?.`.
 fn receiver(mut self: F, ind: Int, r: ast.Expr, nsp: ast.Span) {
     match r.desc {
         ETry(b, None) if r.span.lo >= b.span.hi => {
-            self.expr(ind, b, min: 16)
+            self.tried(ind, b)
             if self.has_newline(b.span.hi, nsp.lo) {
                 self.break_at_comments(ind + 4, b.span.hi, r.span.lo)
             }
