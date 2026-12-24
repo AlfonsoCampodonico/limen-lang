@@ -261,6 +261,10 @@ static NSArray<NSString *> *ui_parts(NSString *s) {
 @property NSWindow *window;
 @property NSView *page;
 @property NSArray<NSString *> *menus, *tools, *places, *marks, *offers;   // and what is offered at the caret, three to a line
+@property NSArray<NSString *> *parts;      // of its editors' text, to take by hand: three texts for each
+@property NSArray<NSString *> *tabs;       // which is seen, then three texts for each
+@property NSView *strip;                   // where they are, while there are any
+@property NSLayoutConstraint *under_strip; // what the window shows is under them
 @property NSArray<NSString *> *kinds;      // the endings of the files that its editors have dropped or pasted in them
 @property NSArray<NSNumber *> *heads;      // the line each item of the toolbar starts at
 @property (readonly) BOOL trails;          // the toolbar says where the window is, in the title's place
@@ -284,6 +288,10 @@ static void ui_offered(LimenUi *u);
 static BOOL ui_offer_key(NSTextView *t, NSString *key);
 static BOOL ui_gives(NSTextView *t, NSPasteboard *b);
 static void ui_give(NSTextView *t, NSPasteboard *b);
+@class LimenEditor;
+static void ui_grip(LimenEditor *t, NSEvent *e);
+static void ui_arrows(LimenEditor *t);
+static BOOL ui_has_parts(NSTextView *t);
 // A place's line, marked softly when the program has colours of its own, with
 // the icon in its accent.
 @interface LimenRow : NSTableRowView
@@ -1042,6 +1050,8 @@ static NSString *ui_key(NSEvent *e) {
 @property CGFloat size, measure;
 @property (copy) NSString *hint;   // what stands there while there is no text
 @property (copy) void (^led)(NSUInteger at);
+@property NSArray<NSValue *> *spans;   // where the parts to take by hand are, once that was asked for
+@property NSTrackingArea *hover;       // where the pointer is told of, for the grips
 @end
 @interface LimenEdit : NSTextField
 @property LimenEditor *editor;
@@ -1497,8 +1507,8 @@ static NSDictionary *ui_writing(LimenEditor *t);
 // Lines are no wider than `measure`, in the middle.
 - (void)margins:(CGFloat)wide {
   if (self.size <= 0) return;
-  CGFloat pad = self.textContainer.lineFragmentPadding;
-  NSSize want = NSMakeSize(floor((self.measure > 0 ? MAX((wide - self.measure) / 2, 20) : 20) - pad), 22);
+  CGFloat pad = self.textContainer.lineFragmentPadding, least = ui_has_parts(self) ? 46 : 20;   // room for the grips
+  NSSize want = NSMakeSize(floor((self.measure > 0 ? MAX((wide - self.measure) / 2, least) : least) - pad), 22);
   if (!NSEqualSizes(self.textContainerInset, want)) self.textContainerInset = want;
 }
 - (void)setFrameSize:(NSSize)z {
@@ -1506,7 +1516,11 @@ static NSDictionary *ui_writing(LimenEditor *t);
   [super setFrameSize:z];
 }
 - (void)drawRect:(NSRect)dirty {
+  // which leaves only the text's own column to draw in
+  [NSGraphicsContext saveGraphicsState];
   [super drawRect:dirty];
+  [NSGraphicsContext restoreGraphicsState];
+  if (self.led) ui_arrows(self);
   if (!self.hint.length || self.textStorage.length) return;
   NSMutableDictionary *a = [ui_writing(self) mutableCopy];
   a[NSForegroundColorAttributeName] = NSColor.placeholderTextColor;
@@ -1514,9 +1528,26 @@ static NSDictionary *ui_writing(LimenEditor *t);
   CGFloat pad = self.textContainer.lineFragmentPadding;
   [self.hint drawInRect:NSMakeRect(o.x + pad, o.y, self.textContainer.size.width - 2 * pad, CGFLOAT_MAX) withAttributes:a];
 }
+// The grip of the part that the pointer is over.
+- (void)updateTrackingAreas {
+  [super updateTrackingAreas];
+  if (!self.led) return;
+  if (self.hover) [self removeTrackingArea:self.hover];
+  self.hover = [[NSTrackingArea alloc] initWithRect:NSZeroRect options:NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect owner:self userInfo:nil];
+  [self addTrackingArea:self.hover];
+}
+- (void)mouseMoved:(NSEvent *)e {
+  [super mouseMoved:e];
+  if (self.led) ui_grip(self, e);
+}
+- (void)mouseExited:(NSEvent *)e {
+  if (e.trackingArea == self.hover) ui_grip(self, nil); else [super mouseExited:e];
+}
 // The hint goes with the first letter, and is back with the last.
 - (void)didChangeText {
   [super didChangeText];
+  self.spans = nil;
+  if (self.led) ui_grip(self, nil);
   if (self.hint.length) self.needsDisplay = YES;
 }
 - (void)mouseDown:(NSEvent *)e {
@@ -2172,6 +2203,234 @@ static BOOL ui_offer_key(NSTextView *t, NSString *key) {
   ui_offers_in(t).needsDisplay = YES;
   return YES;
 }
+// ---------- the parts of a text, by hand ----------
+
+// Beside the part that the pointer is over, in the margin: a grip to take it
+// by, and an arrow for one that folds. One that is folded has its arrow always.
+@interface LimenGrip : NSView
+@property (weak) LimenEditor *of;
+@property NSInteger nth;                   // which part, by its place among them
+@property BOOL held, moved;
+@property NSView *line, *veil;             // where it would go, and over what is taken
+@property NSInteger to;                    // the byte of the part it goes before, or -1
+@end
+static BOOL ui_has_parts(NSTextView *t) {
+  LimenWin *w = t.window ? ui_win_of(t.window) : nil;
+  return w.parts.count >= 3;
+}
+// The letters of part i, or none when the text is another by now. All are found
+// at once, until the text or its parts change.
+static NSRange ui_part(NSTextView *v, NSArray<NSString *> *f, NSInteger i) {
+  LimenEditor *t = (LimenEditor *)v;
+  if (!t.spans) {
+    const char *bytes = t.string.UTF8String ?: "";
+    size_t n = strlen(bytes);
+    NSUInteger *at = malloc(sizeof *at * (n + 1));
+    if (!at) abort();
+    for (size_t b = 0, k = 0; b <= n; b++) {
+      at[b] = k;
+      if (b < n && ((unsigned char)bytes[b] & 0xC0) != 0x80) k += (unsigned char)bytes[b] >= 0xF0 ? 2 : 1;
+    }
+    NSMutableArray<NSValue *> *all = [NSMutableArray array];
+    for (NSUInteger k = 0; k * 3 + 2 < f.count; k++) {
+      long long a = f[k * 3].longLongValue, z = f[k * 3 + 1].longLongValue;
+      BOOL there = a >= 0 && z >= a && a < (long long)n;
+      [all addObject:[NSValue valueWithRange:there ? NSMakeRange(at[a], at[MIN(z, (long long)n)] - at[a]) : NSMakeRange(NSNotFound, 0)]];
+    }
+    free(at);
+    t.spans = all;
+  }
+  return (NSUInteger)i < t.spans.count ? t.spans[(NSUInteger)i].rangeValue : NSMakeRange(NSNotFound, 0);
+}
+// Where part r is in the view: its top, its bottom, and in *middle that of its
+// first line's letters.
+static NSRect ui_part_rect(NSTextView *t, NSRange r, CGFloat *middle) {
+  NSLayoutManager *m = t.layoutManager;
+  NSPoint o = t.textContainerOrigin;
+  NSRange g = [m glyphRangeForCharacterRange:NSMakeRange(r.location, MAX(r.length, 1)) actualCharacterRange:NULL];
+  if (!g.length) return NSZeroRect;
+  NSRect first = [m lineFragmentRectForGlyphAtIndex:g.location effectiveRange:NULL];
+  NSRect last = [m lineFragmentRectForGlyphAtIndex:NSMaxRange(g) - 1 effectiveRange:NULL];
+  CGFloat base = NSMinY(first) + [m locationForGlyphAtIndex:g.location].y + o.y;
+  // the letters that are seen first, past a sign that is not
+  NSUInteger i = r.location;
+  while (i + 1 < NSMaxRange(r) && [t.textStorage attribute:UI_SHOWN atIndex:i effectiveRange:NULL] == NSNull.null) i++;
+  NSFont *font = [t.textStorage attribute:NSFontAttributeName atIndex:i effectiveRange:NULL] ?: t.font;
+  id drawn = [t.textStorage attribute:UI_SHOWN atIndex:i effectiveRange:NULL];
+  CGFloat up = [drawn isKindOfClass:LimenDrawn.class] ? ((LimenDrawn *)drawn)->h - ((LimenDrawn *)drawn)->drop : 0;
+  CGFloat mid = up > 40 ? base - up + 12 : base - font.xHeight / 2;
+  if (middle) *middle = mid;
+  CGFloat top = MAX(NSMinY(first) + o.y, mid - MAX(font.pointSize, 14));
+  return NSMakeRect(o.x + NSMinX(first), top, NSWidth(first), MAX(NSMaxY(last) + o.y - top, 1));
+}
+static CGFloat ui_text_left(NSTextView *t) { return t.textContainerOrigin.x + t.textContainer.lineFragmentPadding; }
+static void ui_chevron(CGFloat x, CGFloat y, BOOL down, NSColor *color) {
+  NSBezierPath *p = [NSBezierPath bezierPath];
+  if (down) { [p moveToPoint:NSMakePoint(x - 3.5, y - 1.8)]; [p lineToPoint:NSMakePoint(x, y + 1.8)]; [p lineToPoint:NSMakePoint(x + 3.5, y - 1.8)]; }
+  else { [p moveToPoint:NSMakePoint(x - 1.8, y - 3.5)]; [p lineToPoint:NSMakePoint(x + 1.8, y)]; [p lineToPoint:NSMakePoint(x - 1.8, y + 3.5)]; }
+  p.lineWidth = 1.5;
+  p.lineCapStyle = NSLineCapStyleRound;
+  p.lineJoinStyle = NSLineJoinStyleRound;
+  [color set];
+  [p stroke];
+}
+// The arrows of what is folded, drawn with the text.
+static void ui_arrows(LimenEditor *t) {
+  LimenWin *w = t.window ? ui_win_of(t.window) : nil;
+  NSArray<NSString *> *f = w.parts;
+  for (NSUInteger i = 0; i * 3 + 2 < f.count; i++) {
+    if (![f[i * 3 + 2] isEqual:@"-"]) continue;
+    NSRange r = ui_part(t, f, (NSInteger)i);
+    if (r.location == NSNotFound) continue;
+    CGFloat mid;
+    NSRect at = ui_part_rect(t, r, &mid);
+    if (NSIntersectsRect(NSInsetRect(at, 0, -20), t.visibleRect)) ui_chevron(ui_text_left(t) - 12, mid, NO, NSColor.secondaryLabelColor);
+  }
+}
+static LimenGrip *ui_grip_in(NSTextView *t) {
+  for (NSView *k in t.subviews) if ([k isKindOfClass:LimenGrip.class]) return (LimenGrip *)k;
+  return nil;
+}
+// Puts the grip beside the part at the pointer, or away with nil.
+static void ui_grip(LimenEditor *t, NSEvent *e) {
+  LimenGrip *g = ui_grip_in(t);
+  if (g.held) return;
+  LimenWin *w = t.window ? ui_win_of(t.window) : nil;
+  NSArray<NSString *> *f = w.parts;
+  if (!e || f.count < 3 || t.hasMarkedText) { g.hidden = YES; return; }
+  NSPoint p = [t convertPoint:e.locationInWindow fromView:nil];
+  NSInteger is = -1;
+  CGFloat mid = 0;
+  for (NSUInteger i = 0; i * 3 + 2 < f.count; i++) {
+    NSRange r = ui_part(t, f, (NSInteger)i);
+    if (r.location == NSNotFound) break;
+    CGFloat m;
+    NSRect at = ui_part_rect(t, r, &m);
+    if (NSMinY(at) > p.y) break;
+    if (p.y < NSMaxY(at)) { is = (NSInteger)i; mid = m; }   // the innermost
+  }
+  if (is < 0 || !NSPointInRect(p, t.visibleRect)) { g.hidden = YES; return; }
+  if (!g) {
+    g = [[LimenGrip alloc] init];
+    g.of = t;
+    [t addSubview:g];
+  }
+  g.nth = is;
+  NSRect to = NSMakeRect(ui_text_left(t) - 42, round(mid - 11), 40, 22);
+  if (!NSEqualRects(g.frame, to)) g.frame = to;
+  g.hidden = NO;
+  g.needsDisplay = YES;
+  [t.window invalidateCursorRectsForView:g];
+}
+@implementation LimenGrip
+- (BOOL)isFlipped { return YES; }
+- (void)resetCursorRects {
+  [self addCursorRect:NSMakeRect(0, 0, 21, 22) cursor:NSCursor.openHandCursor];
+  [self addCursorRect:NSMakeRect(21, 0, 19, 22) cursor:NSCursor.arrowCursor];
+}
+- (NSArray<NSString *> *)parts { return ui_win_of(self.window).parts; }
+- (NSString *)fold { NSArray *f = self.parts; return (NSUInteger)self.nth * 3 + 2 < f.count ? f[(NSUInteger)self.nth * 3 + 2] : @""; }
+- (void)drawRect:(NSRect)dirty {
+  [NSColor.tertiaryLabelColor set];
+  for (int i = 0; i < 6; i++) [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(8 + 5 * (i % 2), 5 + 5 * (i / 2), 2.4, 2.4)] fill];
+  // what is folded has its arrow drawn with the text
+  if ([self.fold isEqual:@"+"]) ui_chevron(30, 11, YES, NSColor.secondaryLabelColor);
+}
+- (int64_t)from { return [self.parts[(NSUInteger)self.nth * 3] longLongValue]; }
+- (void)mouseDown:(NSEvent *)e {
+  if ((NSUInteger)self.nth * 3 + 2 >= self.parts.count) return;
+  NSPoint p = [self convertPoint:e.locationInWindow fromView:nil];
+  if (p.x > 21) {
+    if (self.fold.length) ui_event(-16, ui_win_of(self.window).ident, self.from, "fold");
+    return;
+  }
+  self.held = YES;
+  self.moved = NO;
+}
+- (void)mouseDragged:(NSEvent *)e {
+  if (!self.held) return;
+  LimenEditor *t = self.of;
+  NSArray<NSString *> *f = self.parts;
+  if ((NSUInteger)self.nth * 3 + 2 >= f.count) return [self rest];
+  NSRange own = ui_part(t, f, self.nth);
+  if (own.location == NSNotFound) return [self rest];
+  [t autoscroll:e];
+  CGFloat y = [t convertPoint:e.locationInWindow fromView:nil].y, near = CGFLOAT_MAX, at = 0, x = ui_text_left(t);
+  NSRect mine = ui_part_rect(t, own, NULL);
+  if (!self.moved) {
+    self.moved = YES;
+    NSView *veil = [[NSView alloc] initWithFrame:mine];
+    veil.wantsLayer = YES;
+    veil.layer.backgroundColor = [ui_ink(UI_PAPER, NSColor.textBackgroundColor) colorWithAlphaComponent:0.6].CGColor;
+    NSView *line = [[NSView alloc] init];
+    line.wantsLayer = YES;
+    line.layer.backgroundColor = ui_ink(UI_ACCENT, NSColor.controlAccentColor).CGColor;
+    line.layer.cornerRadius = 1.5;
+    [t addSubview:veil];
+    [t addSubview:line];
+    self.veil = veil;
+    self.line = line;
+    [NSCursor.closedHandCursor push];
+  }
+  // before each part but those in it, and after them all
+  self.to = -1;
+  CGFloat end = 0;
+  for (NSUInteger i = 0; i * 3 + 2 < f.count; i++) {
+    NSRange r = ui_part(t, f, (NSInteger)i);
+    if (r.location == NSNotFound) break;
+    NSRect is = ui_part_rect(t, r, NULL);
+    end = MAX(end, NSMaxY(is));
+    if (r.location > own.location && r.location < NSMaxRange(own)) continue;
+    if (fabs(NSMinY(is) - y) >= near) continue;
+    near = fabs(NSMinY(is) - y);
+    self.to = f[i * 3].integerValue;
+    at = NSMinY(is);
+    NSParagraphStyle *p = [t.textStorage attribute:NSParagraphStyleAttributeName atIndex:r.location effectiveRange:NULL];
+    x = ui_text_left(t) + p.firstLineHeadIndent;
+  }
+  if (fabs(end - y) < near || y > end) { self.to = -1; at = end; x = ui_text_left(t); }
+  CGFloat right = ui_text_left(t) + t.textContainer.size.width - 2 * t.textContainer.lineFragmentPadding;
+  self.line.frame = NSMakeRect(x, at - 1.5, MAX(right - x, 20), 3);
+  self.frame = NSMakeRect(NSMinX(self.frame), round(y - 11), NSWidth(self.frame), NSHeight(self.frame));
+}
+- (void)rest {
+  if (self.moved) [NSCursor pop];
+  self.held = self.moved = NO;
+  [self.line removeFromSuperview];
+  [self.veil removeFromSuperview];
+  self.line = self.veil = nil;
+  self.hidden = YES;
+}
+- (void)mouseUp:(NSEvent *)e {
+  if (!self.held) return;
+  LimenEditor *t = self.of;
+  NSArray<NSString *> *f = self.parts;
+  BOOL moved = self.moved, there = (NSUInteger)self.nth * 3 + 2 < f.count;
+  [self rest];
+  if (!there) return;
+  if (moved) {
+    if (self.to != self.from) ui_event(-16, ui_win_of(self.window).ident, self.from, [NSString stringWithFormat:@"move %ld", (long)self.to].UTF8String);
+    return;
+  }
+  // pressed alone it selects its part
+  NSRange own = ui_part(t, f, self.nth);
+  if (own.location == NSNotFound) return;
+  [self.window makeFirstResponder:t];
+  t.selectedRange = own;
+}
+@end
+static void ui_take_parts(LimenWin *w, NSArray<NSString *> *f) {
+  BOOL had = w.parts.count >= 3;
+  w.parts = f;
+  for (LimenUi *u in ui_all.allValues) {
+    if (u.kind != 'e' || u.inner.window != w.window) continue;
+    LimenEditor *t = (LimenEditor *)u.inner;
+    t.spans = nil;
+    ui_grip(t, nil);
+    if (had != (f.count >= 3)) [t margins:NSWidth(t.frame)];
+    t.needsDisplay = YES;
+  }
+}
 // ---------- files that are dropped or pasted ----------
 
 // The files there, when all of them end as the program says.
@@ -2270,6 +2529,16 @@ static void ui_undo_step(NSTextView *t) {
   [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0 timestamp:0
                                   windowNumber:0 context:nil subtype:0 data1:0 data2:0] atStart:YES];
 }
+// Has the caret in sight, near the top when it was not.
+static void ui_reach(NSTextView *t) {
+  if (!t.window || !t.textStorage.length) return;
+  NSUInteger i = MIN(t.selectedRange.location, t.textStorage.length - 1);
+  NSRange g = [t.layoutManager glyphRangeForCharacterRange:NSMakeRange(i, 1) actualCharacterRange:NULL];
+  if (!g.length) return;
+  NSRect at = NSOffsetRect([t.layoutManager lineFragmentRectForGlyphAtIndex:g.location effectiveRange:NULL], 0, t.textContainerOrigin.y);
+  // in the last of it there would be nothing seen of what is under a heading
+  if (NSMinY(at) < NSMinY(t.visibleRect) || NSMaxY(at) > NSMaxY(t.visibleRect) - NSHeight(t.visibleRect) / 4) [t scrollPoint:NSMakePoint(0, MAX(NSMinY(at) - 24, 0))];
+}
 // The text of an editor, of which only what differs changes, so that the rest
 // stays where it is and the change can be undone, and what is selected: f as
 // for K.
@@ -2283,6 +2552,7 @@ static void ui_write(LimenUi *u, NSArray<NSString *> *f, BOOL late) {
     [t.inputContext discardMarkedText];
     [t.textStorage setAttributedString:[[NSAttributedString alloc] initWithString:new attributes:ui_writing(t)]];
     [t.undoManager removeAllActions];
+    ((LimenEditor *)t).spans = nil;
   } else if (changed) {
     NSRange with, gone = ui_differs(t.string, new, &with);
     NSString *part = [new substringWithRange:with];
@@ -2296,8 +2566,13 @@ static void ui_write(LimenUi *u, NSArray<NSString *> *f, BOOL late) {
   t.typingAttributes = ui_writing(t);
   NSUInteger a = ui_units(new, f[4].integerValue), b = ui_units(new, f[5].integerValue);
   NSRange at = NSMakeRange(MIN(a, b), MAX(a, b) - MIN(a, b));
-  if (!NSEqualRanges(t.selectedRange, at)) t.selectedRange = at;
-  if (!changed) return;
+  BOOL went = !NSEqualRanges(t.selectedRange, at);
+  if (went) t.selectedRange = at;
+  if (!changed) {
+    // the program goes elsewhere in the text, whose looks come after this
+    if (went) dispatch_async(dispatch_get_main_queue(), ^{ ui_reach(t); });
+    return;
+  }
   // at the start, with the room above the text and before it
   if (NSMaxRange(at) == 0) [t scrollPoint:NSZeroPoint];
   else [t scrollRangeToVisible:at];
@@ -3196,6 +3471,8 @@ static void ui_menu(NSMenu *m, NSArray<NSString *> *f, NSUInteger *i, BOOL ours,
         else if ([keys hasPrefix:@"alt+"] && keys.length > 4) { with |= NSEventModifierFlagOption; keys = [keys substringFromIndex:4]; }
         else break;
       }
+      NSDictionary *arrows = @{ @"up": @0xF700, @"down": @0xF701, @"left": @0xF702, @"right": @0xF703 };
+      if (arrows[keys]) keys = [NSString stringWithFormat:@"%C", (unichar)[arrows[keys] unsignedShortValue]];
       if (keys.length && [keys rangeOfComposedCharacterSequenceAtIndex:0].length == keys.length) {
         it.keyEquivalent = keys;
         it.keyEquivalentModifierMask = with;
@@ -3534,6 +3811,135 @@ static void ui_win_end(LimenWin *w) {
   [ui_wins removeObjectForKey:@(w.ident)];
   if (ui_front == w.ident && w.ident) ui_bar(ui_wins[@0]);
 }
+// ---------- tabs ----------
+
+#define UI_STRIP 36
+// One of the tabs over what the window shows: its title, and what closes it
+// while the pointer is there.
+@interface LimenTab : NSView
+@property (weak) LimenWin *win;
+@property NSInteger nth;
+@property BOOL seen, over;
+@property NSString *said;                  // its title as it came
+@property NSTextField *title;
+@property NSButton *shut;
+@end
+@implementation LimenTab
+- (instancetype)init {
+  if (!(self = [super initWithFrame:NSZeroRect])) return nil;
+  self.wantsLayer = YES;
+  self.layer.cornerRadius = 7;
+  NSTextField *l = [NSTextField labelWithString:@""];
+  l.font = [NSFont systemFontOfSize:12];
+  l.lineBreakMode = NSLineBreakByTruncatingTail;
+  l.alignment = NSTextAlignmentCenter;
+  [l setContentCompressionResistancePriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+  NSButton *b = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"xmark" accessibilityDescription:@"Close Tab"] target:self action:@selector(close:)];
+  b.bordered = NO;
+  b.imagePosition = NSImageOnly;
+  b.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:9 weight:NSFontWeightSemibold];
+  b.contentTintColor = NSColor.secondaryLabelColor;
+  b.toolTip = @"Close Tab";
+  b.refusesFirstResponder = YES;
+  b.hidden = YES;
+  for (NSView *k in @[l, b]) {
+    k.translatesAutoresizingMaskIntoConstraints = NO;
+    [self addSubview:k];
+  }
+  [NSLayoutConstraint activateConstraints:@[
+    [l.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+    [l.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:24],
+    [l.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-24],
+    [b.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+    [b.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-4],
+    [b.widthAnchor constraintEqualToConstant:18],
+    [b.heightAnchor constraintEqualToConstant:18]]];
+  self.title = l;
+  self.shut = b;
+  [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect options:NSTrackingMouseEnteredAndExited | NSTrackingActiveInActiveApp | NSTrackingInVisibleRect owner:self userInfo:nil]];
+  return self;
+}
+- (BOOL)mouseDownCanMoveWindow { return NO; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)e { return NO; }
+- (BOOL)wantsUpdateLayer { return YES; }
+- (void)updateLayer {
+  self.layer.backgroundColor = self.seen || self.over ? [NSColor.labelColor colorWithAlphaComponent:self.seen ? 0.08 : 0.04].CGColor : nil;
+  self.title.textColor = self.seen ? NSColor.labelColor : NSColor.secondaryLabelColor;
+}
+- (void)mouseEntered:(NSEvent *)e { self.over = YES; self.shut.hidden = NO; self.needsDisplay = YES; }
+- (void)mouseExited:(NSEvent *)e { self.over = NO; self.shut.hidden = YES; self.needsDisplay = YES; }
+- (void)go { if (!self.seen) ui_event(-17, self.win.ident, self.nth, self.said.UTF8String); }
+- (void)mouseDown:(NSEvent *)e { [self go]; }
+- (void)otherMouseUp:(NSEvent *)e { [self close:nil]; }
+- (void)close:(id)from { ui_event(-17, self.win.ident, -1 - self.nth, self.said.UTF8String); }
+- (BOOL)isAccessibilityElement { return YES; }
+- (NSAccessibilityRole)accessibilityRole { return NSAccessibilityRadioButtonRole; }
+- (NSAccessibilitySubrole)accessibilitySubrole { return NSAccessibilityTabButtonSubrole; }
+- (NSString *)accessibilityLabel { return self.title.stringValue; }
+- (id)accessibilityValue { return @(self.seen); }
+- (BOOL)accessibilityPerformPress { [self go]; return YES; }
+@end
+@interface LimenStrip : NSView
+@property NSMutableArray<LimenTab *> *all;
+@end
+@implementation LimenStrip
+- (BOOL)isFlipped { return YES; }
+- (void)layout {
+  [super layout];
+  CGFloat n = self.all.count, wide = n ? floor(MIN((NSWidth(self.bounds) - 16 - 4 * (n - 1)) / n, 220)) : 0;
+  for (NSUInteger i = 0; i < self.all.count; i++) self.all[i].frame = NSMakeRect(8 + (wide + 4) * i, 4, wide, UI_STRIP - 9);
+}
+- (void)drawRect:(NSRect)dirty {
+  [NSColor.separatorColor set];
+  NSRectFillUsingOperation(NSMakeRect(0, UI_STRIP - 1, NSWidth(self.bounds), 1), NSCompositingOperationSourceOver);
+}
+- (NSAccessibilityRole)accessibilityRole { return NSAccessibilityTabGroupRole; }
+@end
+// The strip as the window's tabs are, over what it shows, which goes under it.
+static void ui_strip(LimenWin *w) {
+  if (!w.under_strip) return;   // it shows nothing yet
+  NSArray<NSString *> *f = w.tabs;
+  LimenStrip *s = (LimenStrip *)w.strip;
+  if (f.count < 4) {
+    if (s) { w.under_strip.constant -= UI_STRIP; [s removeFromSuperview]; w.strip = nil; }
+    return;
+  }
+  if (!s) {
+    s = [[LimenStrip alloc] init];
+    s.all = [NSMutableArray array];
+    s.translatesAutoresizingMaskIntoConstraints = NO;
+    [w.page addSubview:s];
+    NSLayoutGuide *safe = w.page.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+      [s.topAnchor constraintEqualToAnchor:safe.topAnchor],
+      [s.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
+      [s.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
+      [s.heightAnchor constraintEqualToConstant:UI_STRIP]]];
+    w.strip = s;
+    w.under_strip.constant += UI_STRIP;
+  }
+  NSUInteger n = (f.count - 1) / 3;
+  while (s.all.count > n) { [s.all.lastObject removeFromSuperview]; [s.all removeLastObject]; }
+  while (s.all.count < n) {
+    LimenTab *t = [[LimenTab alloc] init];
+    [s addSubview:t];
+    [s.all addObject:t];
+  }
+  for (NSUInteger i = 0; i < n; i++) {
+    LimenTab *t = s.all[i];
+    t.win = w;
+    t.nth = (NSInteger)i;
+    t.said = f[1 + i * 3 + 1];
+    // without what says how it stands in a sidebar
+    NSCharacterSet *signs = [NSCharacterSet characterSetWithRange:NSMakeRange(1, 31)];
+    NSString *title = [t.said stringByTrimmingCharactersInSet:signs];
+    t.title.stringValue = title;
+    t.toolTip = title;
+    t.seen = (NSInteger)i == f[0].integerValue;
+    t.needsDisplay = YES;
+  }
+  s.needsLayout = YES;
+}
 static void ui_show(LimenWin *w, LimenUi *u) {
   if (!u) return;
   ui_settle();
@@ -3568,6 +3974,7 @@ static void ui_show(LimenWin *w, LimenUi *u) {
   }
   ui_empty(w);
   for (NSView *k in [page.subviews copy]) [k removeFromSuperview];
+  w.strip = nil;
   [page addSubview:v];
   // clear of the title and toolbar, which a window with a sidebar has over it
   NSLayoutGuide *safe = page.safeAreaLayoutGuide;
@@ -3579,8 +3986,10 @@ static void ui_show(LimenWin *w, LimenUi *u) {
     if (!NSEqualSizes([w.window contentRectForFrameRect:w.window.frame].size, big)) [w.window setContentSize:big];
     if (!w.ident) [w.window center];
   }
+  w.under_strip = [v.topAnchor constraintEqualToAnchor:safe.topAnchor constant:room];
+  ui_strip(w);
   [NSLayoutConstraint activateConstraints:@[
-    [v.topAnchor constraintEqualToAnchor:safe.topAnchor constant:room],
+    w.under_strip,
     [v.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:room],
     [v.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-room],
     [v.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-room]]];
@@ -3597,7 +4006,7 @@ static void ui_show(LimenWin *w, LimenUi *u) {
 static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
   unichar op = [f[0] characterAtIndex:0];
   if (op == 'N') { ui_new(f[1].intValue, (char)[f[2] characterAtIndex:0]); return; }
-  if (op == 'W' || op == 'X' || op == 'M' || op == 'C' || op == 'B' || op == 'S' || op == 'Q' || op == 'L' || op == 'Z' || op == 'O' || op == 'F' || op == 'g') {   // a window's
+  if (op == 'W' || op == 'X' || op == 'M' || op == 'C' || op == 'B' || op == 'S' || op == 'Q' || op == 'L' || op == 'Z' || op == 'O' || op == 'F' || op == 'g' || op == 'h' || op == 't') {   // a window's
     LimenWin *w = ui_wins[@(f[1].intValue)];
     if (op == 'W') {
       if (!w) { ui_win_new(f[1].intValue, f[2], 480, 360); return; }
@@ -3612,6 +4021,8 @@ static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
     else if (op == 'Z') ui_marks(w, [f subarrayWithRange:NSMakeRange(2, f.count - 2)]);
     else if (op == 'O') ui_offers(w, [f subarrayWithRange:NSMakeRange(2, f.count - 2)]);
     else if (op == 'g') w.kinds = [f subarrayWithRange:NSMakeRange(2, f.count - 2)];
+    else if (op == 'h') ui_take_parts(w, [f subarrayWithRange:NSMakeRange(2, f.count - 2)]);
+    else if (op == 't') { w.tabs = [f subarrayWithRange:NSMakeRange(2, f.count - 2)]; ui_strip(w); }
     else if (op == 'F') ui_place_menu(w, [f subarrayWithRange:NSMakeRange(2, f.count - 2)]);
     else if (op == 'L') ui_christen(w, [f subarrayWithRange:NSMakeRange(2, f.count - 2)]);
     else if (op == 'Q') {

@@ -1,0 +1,68 @@
+// The parts of a text by hand, and tabs, of the std `ui` module, without a
+// window: each line is a part, and one that starts with "+" folds.
+use ui
+
+struct Note {
+    texts: List[Str],
+    at: Int,
+    folded: Bool,
+}
+
+enum Msg {
+    Wrote(Str),
+    Moved(Int, Int),
+    Folded(Int),
+    Tab(Int),
+    Closed(Int),
+}
+
+// Each line of the text, and where it starts.
+fn lines(n: Note) -> List[(Int, Str)] {
+    n.texts[n.at].split("\n").with_index().map(|l| {
+        let before = n.texts[n.at].split("\n").take(l.0).fold(0, |n, s| n + s.len() + 1)
+        (before, l.1)
+    })
+}
+
+fn view(n: Note) -> ui.Node[Msg] {
+    let parts = lines(n).map(|l| ui.part(l.0, l.0 + l.1.len(), if l.1.starts_with("+") { Some(n.folded) } else { None }))
+    let page = ui.Page(ui.draft("{n.at}", n.texts[n.at], 0, 0), "The note", |s, _, _| Wrote(s), |at| Folded(at))
+    let tabs = if n.texts.len() > 1 { n.texts.map(|s| ui.Place(ui.Document, s.slice(0, 1))) } else { [] }
+    ui.Tabs(tabs, n.at, |i| Tab(i), |i| Closed(i), ui.Parts(parts, |from, to| Moved(from, to), |at| Folded(at), page))
+}
+
+fn step(mut n: Note, m: Msg) {
+    match m {
+        Wrote(s) => { n.texts[n.at] = s },
+        Moved(from, to) => {
+            let all = lines(n)
+            let own = all.filter(|l| l.0 == from).map(|l| l.1)
+            let rest = all.filter(|l| l.0 != from)
+            let before = rest.filter(|l| to < 0 || l.0 < to).map(|l| l.1)
+            n.texts[n.at] = (before + own + rest.skip(before.len()).map(|l| l.1)).join("\n")
+        },
+        Folded(_) => { n.folded = !n.folded },
+        Tab(i) => { n.at = i },
+        Closed(i) => {
+            n.texts = n.texts.with_index().filter(|t| t.0 != i).map(|t| t.1)
+            n.at = 0
+        },
+    }
+}
+
+test "parts by hand, and tabs" {
+    let mut t = ui.start(Note { texts: ["+a\nb\nc", "x"], at: 0, folded: false }, view, step)
+    assert(t.drag(5, 0))
+    assert_eq(t.state.texts[0], "c\n+a\nb")
+    assert(t.drag(0, -1))
+    assert_eq(t.state.texts[0], "+a\nb\nc")
+    assert(!t.drag(1, 0))
+    assert(!t.fold(3))
+    assert(t.fold(0))
+    assert(t.state.folded)
+    assert(t.tab("x"))
+    assert(!t.tab("y"))
+    assert_eq(t.state.at, 1)
+    assert(t.close_tab("+"))
+    assert_eq((t.state.texts, t.tab("x")), (["x"], false))
+}
