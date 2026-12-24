@@ -45,6 +45,14 @@ fn platform_elsewhere[T]() -> T \{ panic(\"code for another platform\") }
 "
 }
 
+// The names of the prelude's types and interfaces.
+pub fn type_names() -> List[Str] {
+    text().lines().flat_map(|l| {
+        let word = l.split(" ")
+        if ["enum", "struct", "interface"].contains(word[0]) { [word[1].split("[")[0]] } else { [] }
+    })
+}
+
 // The prelude's file name, and the built-in methods'.
 pub fn file_name() -> Str {
     "<prelude>"

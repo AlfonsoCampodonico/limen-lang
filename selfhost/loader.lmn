@@ -96,10 +96,13 @@ pub fn no_cache() -> Cache {
 // The modules other than the main file, renamed: which they were (their
 // key, file number, name and text, in the order renamed), the id renaming
 // started at, and what it gave. The main file is renamed last, so a load
-// whose other modules are these and start at that id renames them the
+// whose other modules and main names are these and start at that id renames them the
 // same way.
 pub struct Renamed {
     mods: List[(Str, Int, Str, Str)],
+    // the main file's names that are reported in them (rename.outer_items),
+    // and whether each is a type's
+    outer: List[(Str, Bool)],
     start: Int,
     // the warnings of loading, which `after` begins with
     warned: Int,
@@ -617,9 +620,11 @@ fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, g
     let mut items: List[ast.Item] = []
     // the other modules as an earlier load renamed them, when they are the
     // same and renaming starts at the same id
+    let outer = rename.outer_items(main)
+    let names = outer.entries().map(|e| (e.0, rename.is_type(e.1))).sort_by(|e| e.0)
     let which = others.reverse().map(|m| (m.path, m.file, m.name, loading.files[m.file].text))
     let reused = match setup.cache.flat_map(|c| c.renamed) {
-        Some(r) if r.start == loading.next_id && r.mods == which => {
+        Some(r) if r.start == loading.next_id && r.mods == which && r.outer == names => {
             st = { r.after with warnings: loading.warnings + r.after.warnings.skip(r.warned) }
             items = r.items
             inputs = inputs + r.embeds
@@ -638,7 +643,7 @@ fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, g
         let dirs = embed_dirs(m, deps, root, manifest)
         let src = loading.files[m.file].text
         let calls = embeds.calls(fs, place, m.path, dirs, src, m.items)
-        let cx = rename.Context { module: m, mods: view(m, named, loading.resolved), views: seen_by, own: rename.own_items(m.items), gens: [], found: embeds.found(calls), trusted, olds: [] }
+        let cx = rename.Context { module: m, mods: view(m, named, loading.resolved), views: seen_by, own: rename.own_items(m.items), gens: [], found: embeds.found(calls), trusted, olds: [], outer: if m.name == "" { map() } else { outer } }
         renamed_module(st, cx, src, calls.map(|c| Embed(m.path, dirs, c)))
     }
     // on every core each module gets a state of its own, and ids from the
@@ -658,7 +663,7 @@ fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, g
     } else {
         for m in if reused { [main] } else { order } {
             if m.file == 0 && !reused && st.errors.is_empty() {
-                renamed = Some(Renamed { mods: which, start: loading.next_id, warned: loading.warnings.len(), items, after: st, embeds: embeds_seen })
+                renamed = Some(Renamed { mods: which, outer: names, start: loading.next_id, warned: loading.warnings.len(), items, after: st, embeds: embeds_seen })
             }
             let r = one(st, m)
             st = r.state
@@ -745,9 +750,15 @@ pub fn load_part(std: Map[Str, Str], files: List[diag.Source], placed: List[Plac
         seen_by[m.path] = v
     }
     let seen_by = seen_by
+    // (without the main file, a module's use of one of its names is an
+    // unknown name, and the program is loaded in full)
+    let outer = match views.find(|v| v.0.name == "") {
+        Some(v) => rename.outer_items(v.0),
+        None => map(),
+    }
     let apart = par.tasks(views, |x| {
         let (m, v) = x
-        let cx = rename.Context { module: m, mods: v, views: seen_by, own: rename.own_items(m.items), gens: [], found: map(), trusted, olds: [] }
+        let cx = rename.Context { module: m, mods: v, views: seen_by, own: rename.own_items(m.items), gens: [], found: map(), trusted, olds: [], outer: if m.name == "" { map() } else { outer } }
         renamed_module({ st with next_id: m.file * block() + block() / 2 }, cx, files[m.file].text, [])
     })
     let mut items: List[ast.Item] = []

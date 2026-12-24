@@ -1,0 +1,31 @@
+// A module's own names, locals, type parameters and units are its own,
+// whatever the main file declares under the same names.
+use json
+use lib
+
+struct Empty {
+    n: Int,
+}
+
+struct Obj {
+    n: Int,
+}
+
+struct Mine {
+    n: Int,
+}
+
+struct Local {
+    n: Int,
+}
+
+fn helper(n: Int) -> Int { n * 2 }
+
+fn s() -> Int { 1 }
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print("{lib.twice(helper, 4)} {lib.nodes()} {lib.generic(Mine { n: 1 })}")
+    out.print("{lib.secs()} {s()} {Empty { n: 1 }} {Obj { n: 2 }} {Local { n: 3 }} {lib.Local { n: 4 }}")
+    out.print(json.encode([1, 2]))
+}
