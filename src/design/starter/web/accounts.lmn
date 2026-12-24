@@ -12,6 +12,7 @@ use pages
 pub struct Accounts {
     db: sql.Db,
     rand: Rand,
+    clock: Clock,
     sessions: session.Sessions,
 }
 
@@ -19,9 +20,10 @@ pub struct Accounts {
 // the site over HTTPS: the cookie is then never sent without it.
 pub fn open(db: sql.Db, rand: Rand, clock: Clock, https: Bool) -> Result[Accounts, IoError] {
     db.exec(sql"CREATE TABLE IF NOT EXISTS users (name TEXT PRIMARY KEY, password TEXT NOT NULL)")?
+    db.exec(sql"CREATE TABLE IF NOT EXISTS tries (name TEXT PRIMARY KEY, count INTEGER NOT NULL, until INTEGER NOT NULL)")?
     let sessions = session.new(sql.sessions(db), rand, clock, secure: https)
     sessions.setup()?
-    Ok(Accounts { db, rand, sessions })
+    Ok(Accounts { db, rand, clock, sessions })
 }
 
 // The user signed in on the browser that sent `r`. None also for a form that
@@ -70,14 +72,33 @@ fn sent(r: http.Request) -> (Str, secret.Secret[Str]) {
     ((f.get("name") ?? "").trim(), secret.hide(f.get("password") ?? ""))
 }
 
+// Whether `name` may be tried once more: five times a minute, whoever asks.
+// A try counts before its password is checked, so many at once don't slip
+// past, and a name nobody has counts too, so as not to show that. Someone
+// who keeps guessing at a name also keeps its owner from signing in, but
+// ends no session.
+fn may_try(self: Accounts, name: Str) -> Result[Bool, IoError] {
+    let now = self.clock.now_ms() / 1ms
+    self.db.exec(sql"DELETE FROM tries WHERE until <= {now}")?
+    let row = self.db.query_one(sql"INSERT INTO tries (name, count, until) VALUES ({name}, 1, {now + 60_000}) ON CONFLICT (name) DO UPDATE SET count = count + 1 RETURNING count")?
+    Ok((row.flat_map(|r| r.int("count")) ?? 1) <= 5)
+}
+
 pub fn login(self: Accounts, r: http.Request) -> Result[http.Response, IoError] {
     let (name, given) = sent(r)
+    if name.len() > 40 {
+        return Ok(login_form(422, "", "Wrong name or password."))
+    }
+    if !self.may_try(name)? {
+        return Ok(login_form(429, name, "Too many tries for this name. Wait a minute."))
+    }
     let row = self.db.query_one(sql"SELECT password FROM users WHERE name = {name}")?
     let kept = row.flat_map(|r| r.text("password"))
     // `check` takes as long for a name nobody has: which names exist does not show
     if !password.check(kept, given) {
         return Ok(login_form(422, name, "Wrong name or password."))
     }
+    self.db.exec(sql"DELETE FROM tries WHERE name = {name}")?
     self.sessions.start(r, name, http.redirect("/account"))
 }
 

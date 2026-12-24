@@ -138,3 +138,16 @@ test "make an account, sign out, sign in" (rand: Rand, clock: Clock) {
     assert_eq(post(s, "/login", "name=ada+%3Cb%3E&password=wrong").status, 422)
     assert_eq(post(s, "/login", "name=ada+%3Cb%3E&password=correct+horse").header("location"), Some("/account"))
 }
+
+test "a name can be tried five times a minute" (rand: Rand, clock: virtual Clock) {
+    let s = site(rand, clock)
+    let _ = post(s, "/signup", "name=ada&password=correct+horse")
+    for _ in 0..<5 {
+        assert_eq(post(s, "/login", "name=ada&password=wrong").status, 422)
+    }
+    // the right password too, or a guess that is right would show
+    assert_eq(post(s, "/login", "name=ada&password=correct+horse").status, 429)
+    assert_eq(post(s, "/login", "name=bo&password=wrong").status, 422)
+    clock.sleep(1min)
+    assert_eq(post(s, "/login", "name=ada&password=correct+horse").status, 303)
+}
