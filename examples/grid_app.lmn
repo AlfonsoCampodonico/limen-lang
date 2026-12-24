@@ -1,6 +1,8 @@
 // A grid of cells in a window, drawn by the program: it scrolls with the
 // wheel and the keys, drags out a selection, and edits a cell in place. The
-// `ui` module is experimental, and Canvas is at its best on macOS.
+// `ui` module is experimental, and Canvas is at its best on macOS. On iOS a
+// finger scrolls, two taps edit a cell, and what is selected is drawn out from
+// where it is.
 //
 //   limen run examples/grid_app.lmn --grant ui=window
 use ui
@@ -93,9 +95,9 @@ fn picture(a: App) -> ui.Board {
     let (w, h) = a.size
     let (first, last) = in_sight(a)
     let rule = ui.Sheer(ui.Grey, 0.3)
-    let (x, y) = (x_of(a, a.at.col.min(a.end.col)), y_of(a, a.at.row.min(a.end.row)))
+    let (x0, y0) = (x_of(a, a.at.col.min(a.end.col)), y_of(a, a.at.row.min(a.end.row)))
     let (more, down) = ((a.at.col - a.end.col).abs() + 1, (a.at.row - a.end.row).abs() + 1)
-    let mut inner = [ui.Box(x, y, more.to_float() * wide(), down.to_float() * tall(), ui.Sheer(ui.Accent, 0.2))]
+    let mut inner = [ui.Box(x0, y0, more.to_float() * wide(), down.to_float() * tall(), ui.Sheer(ui.Accent, 0.2))]
     let mut heads = [ui.Box(0.0, 0.0, w, tall(), ui.Paper), ui.Box(0.0, 0.0, edge(), h, ui.Paper), ui.Box(0.0, 0.0, w, tall(), ui.Sheer(ui.Grey, 0.15))]
     let mut names: List[ui.Shape] = []
     for col in first.col..<last.col + 1 {
@@ -119,8 +121,8 @@ fn picture(a: App) -> ui.Board {
     let around = [(x, y), (x + wide() - 1.0, y), (x + wide() - 1.0, y + tall() - 1.0), (x, y + tall() - 1.0), (x, y)]
     inner.push(ui.Stroke(around, 2.0, ui.Accent))
     let all = [ui.Box(0.0, 0.0, w, h, ui.Paper), ui.Within(edge(), tall(), w, h, inner)] + heads + [ui.Within(0.0, tall(), edge(), h, names)]
-    let field = a.typing.map(|t| { ui.edit(x + 1.0, y + 1.0, wide() - 3.0, tall() - 3.0, t.text, t.from, t.to) with takes: ["Enter", "Tab", "Escape"] })
-    { ui.board(all) with edit: field }
+    let field = a.typing.map(|t| { ui.edit(x + 1.0, y + 1.0, wide() - 3.0, tall() - 3.0, t.text, t.from, t.to) with takes: ["Enter", "Tab", "Escape"], strip: ["Escape", "Tab", "-", "."] })
+    { ui.board(all) with edit: field, grips: [(x0, y0, more.to_float() * wide(), down.to_float() * tall())] }
 }
 
 fn view(a: App) -> ui.Node[Msg] {

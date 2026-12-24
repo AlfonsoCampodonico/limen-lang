@@ -13,7 +13,9 @@
 //   the windows beside the first are sheets over it,
 //   the field over the sidebar is in the bar at the top.
 //
-// Not here yet: a canvas's keys, its field and its menu.
+// A finger is not a pointer. On a canvas a tap is a click, one held still is
+// the other button, and one drawn along is the wheel, but where the program has
+// something to take hold of (the operation g).
 #import <UIKit/UIKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <pthread.h>
@@ -235,35 +237,509 @@ static void sketch_marks(const UiSketch *k) {
 }
 @end
 
-// A canvas: a finger is its pointer.
-@interface LimenCanvas : UIView {
+// ---------- a canvas ----------
+
+static int ui_held(UIKeyModifierFlags f) {
+  return (f & UIKeyModifierShift ? UI_SHIFT : 0) | (f & UIKeyModifierAlternate ? UI_ALT : 0) | (f & UIKeyModifierCommand ? UI_COMMAND : 0);
+}
+// The keys that type nothing: the name the program knows each by, the number a
+// keyboard gives it, what a UIKeyCommand calls it, and its picture on a strip.
+typedef struct { const char *name; long code; CFStringRef input; const char *icon; } UiKey;
+static const UiKey *ui_keys(int *n) {
+  static UiKey all[27];
+  static dispatch_once_t once;
+#define K(s) (__bridge CFStringRef)(s)
+  dispatch_once(&once, ^{
+    UiKey some[] = {
+      { "Left", UIKeyboardHIDUsageKeyboardLeftArrow, K(UIKeyInputLeftArrow), "arrow.left" },
+      { "Right", UIKeyboardHIDUsageKeyboardRightArrow, K(UIKeyInputRightArrow), "arrow.right" },
+      { "Up", UIKeyboardHIDUsageKeyboardUpArrow, K(UIKeyInputUpArrow), "arrow.up" },
+      { "Down", UIKeyboardHIDUsageKeyboardDownArrow, K(UIKeyInputDownArrow), "arrow.down" },
+      { "Home", UIKeyboardHIDUsageKeyboardHome, K(UIKeyInputHome), "arrow.up.to.line" },
+      { "End", UIKeyboardHIDUsageKeyboardEnd, K(UIKeyInputEnd), "arrow.down.to.line" },
+      { "PageUp", UIKeyboardHIDUsageKeyboardPageUp, K(UIKeyInputPageUp), "chevron.up.2" },
+      { "PageDown", UIKeyboardHIDUsageKeyboardPageDown, K(UIKeyInputPageDown), "chevron.down.2" },
+      { "Delete", UIKeyboardHIDUsageKeyboardDeleteForward, K(UIKeyInputDelete), "delete.right" },
+      { "Backspace", UIKeyboardHIDUsageKeyboardDeleteOrBackspace, CFSTR("\b"), "delete.left" },
+      { "Enter", UIKeyboardHIDUsageKeyboardReturnOrEnter, CFSTR("\r"), "return" },
+      { "Enter", UIKeyboardHIDUsageKeypadEnter, NULL, "return" },
+      { "Tab", UIKeyboardHIDUsageKeyboardTab, CFSTR("\t"), "arrow.right.to.line" },
+      { "Escape", UIKeyboardHIDUsageKeyboardEscape, K(UIKeyInputEscape), "xmark" },
+      { "F1", UIKeyboardHIDUsageKeyboardF1, K(UIKeyInputF1) }, { "F2", UIKeyboardHIDUsageKeyboardF2, K(UIKeyInputF2) },
+      { "F3", UIKeyboardHIDUsageKeyboardF3, K(UIKeyInputF3) }, { "F4", UIKeyboardHIDUsageKeyboardF4, K(UIKeyInputF4) },
+      { "F5", UIKeyboardHIDUsageKeyboardF5, K(UIKeyInputF5) }, { "F6", UIKeyboardHIDUsageKeyboardF6, K(UIKeyInputF6) },
+      { "F7", UIKeyboardHIDUsageKeyboardF7, K(UIKeyInputF7) }, { "F8", UIKeyboardHIDUsageKeyboardF8, K(UIKeyInputF8) },
+      { "F9", UIKeyboardHIDUsageKeyboardF9, K(UIKeyInputF9) }, { "F10", UIKeyboardHIDUsageKeyboardF10, K(UIKeyInputF10) },
+      { "F11", UIKeyboardHIDUsageKeyboardF11, K(UIKeyInputF11) }, { "F12", UIKeyboardHIDUsageKeyboardF12, K(UIKeyInputF12) },
+    };
+    memcpy(all, some, sizeof some);
+  });
+#undef K
+  *n = 26;
+  return all;
+}
+static const UiKey *ui_key_named(NSString *s) {
+  int n;
+  const UiKey *all = ui_keys(&n);
+  for (int i = 0; i < n; i++) if (strcmp(all[i].name, s.UTF8String) == 0) return &all[i];
+  return NULL;
+}
+// A key by the name the program knows it by, or the text it types, or nil.
+static NSString *ui_key(UIKey *k) {
+  int n;
+  const UiKey *all = ui_keys(&n);
+  for (int i = 0; i < n; i++) if (all[i].code == k.keyCode) return @(all[i].name);
+  if (k.modifierFlags & (UIKeyModifierCommand | UIKeyModifierControl)) return nil;
+  NSString *s = k.characters;
+  return s.length && [s characterAtIndex:0] >= 0x20 && ![s hasPrefix:@"UIKeyInput"] ? s : nil;
+}
+
+@class LimenCanvas;
+// The field of a canvas: the program can have a key before the text does.
+@interface LimenEdit : UITextField
+@property (weak) LimenCanvas *canvas;
+@end
+// The ground it stands on, which a finger does not go through.
+@interface LimenPaper : UIView
+@end
+@implementation LimenPaper
+- (void)touchesBegan:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {}
+- (void)touchesMoved:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {}
+- (void)touchesEnded:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {}
+- (void)touchesCancelled:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {}
+@end
+
+#define UI_FAR 1e6   // how much there is to scroll either way
+@interface LimenCanvas : UIView <UIScrollViewDelegate, UIGestureRecognizerDelegate, UITextFieldDelegate, UIEditMenuInteractionDelegate> {
 @public
   UiBoard board;
 }
-@property UiSketch *sketch;
+@property (nonatomic) UiSketch *sketch;
 @property BOOL off;
+@property (weak) LimenUi *of;
+// A finger drawn along is this one's, which nobody sees and which has nothing
+// in it: it knows how far that goes and how it goes on after.
+@property UIScrollView *wheel;
+@property CGPoint looked;                 // where that was
+@property NSTimeInterval rolled;          // and when it last went on
+@property NSArray<NSString *> *grips;     // x, y, width, height of each
+@property (weak) UITouch *finger;         // the one that is down
+@property BOOL pressing, tapping;         // it is the pointer; it is a tap unless it moves
+@property CGPoint last, aside;            // where it was, and the menu goes
+@property NSTimer *still;
+@property NSTimeInterval moved;
+@property UILongPressGestureRecognizer *hold;
+@property UIEditMenuInteraction *popup;
+@property NSArray<NSString *> *lines;     // the menu's
+@property LimenPaper *paper;              // the field and its ground, while there
+@property LimenEdit *edit;
+@property NSArray<NSString *> *takes, *keys;
+@property NSInteger from, to;             // what the program has selected, in bytes
+@property NSString *was;                  // the field's text as last said or given
+@property NSRange at;                     // and what is selected in it
+@property BOOL changed, telling;          // since then; and it will be said
+@property NSTimer *again;                 // while a key is down
+@property NSInteger code;                 // which
+- (void)focus;
+- (void)pressed:(NSString *)key held:(int)held;
+- (void)place:(NSArray<NSString *> *)f late:(BOOL)late;
+- (void)strip:(NSArray<NSString *> *)keys;
+- (void)pop:(NSArray<NSString *> *)f;
+- (void)tap:(CGPoint)p times:(int)times held:(int)held;
+- (void)press:(CGPoint)p times:(int)times held:(int)held;
+- (void)drag:(CGPoint)p;
+- (void)lifts;
+- (void)asked:(CGPoint)p;
+- (BOOL)gripped:(CGPoint)p;
 @end
+
+@implementation LimenEdit
+// Those of a keyboard that is there; the phone's own says Enter in
+// textFieldShouldReturn:.
+- (NSArray<UIKeyCommand *> *)keyCommands {
+  if (self.markedTextRange) return super.keyCommands;   // it may be at a word that is not finished
+  NSMutableArray<UIKeyCommand *> *all = [NSMutableArray array];
+  static const UIKeyModifierFlags with[] = { 0, UIKeyModifierShift, UIKeyModifierAlternate, UIKeyModifierCommand, UIKeyModifierShift | UIKeyModifierCommand };
+  for (NSString *s in self.canvas.takes) {
+    const UiKey *k = ui_key_named(s);
+    for (int i = 0; i < (k ? 5 : 1); i++) {
+      UIKeyCommand *c = [UIKeyCommand commandWithTitle:@"" image:nil action:@selector(key:) input:k ? (__bridge NSString *)k->input : s modifierFlags:with[i] propertyList:s];
+      c.wantsPriorityOverSystemBehavior = YES;
+      [all addObject:c];
+    }
+  }
+  return all;
+}
+- (void)key:(UIKeyCommand *)c { [self.canvas pressed:c.propertyList held:ui_held(c.modifierFlags)]; }
+@end
+
+static NSArray<UIMenuElement *> *ui_menu(NSArray<NSString *> *f, NSUInteger *i, int what, int whom);
+
 @implementation LimenCanvas
-- (void)dealloc { ui_sketch_free(_sketch); }
+- (instancetype)init {
+  if (!(self = [super initWithFrame:CGRectZero])) return nil;
+  self.clipsToBounds = YES;
+  self.grips = self.takes = self.keys = @[];
+  UIScrollView *s = self.wheel = [[UIScrollView alloc] init];
+  s.hidden = YES;
+  s.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+  s.contentSize = CGSizeMake(2 * UI_FAR, 2 * UI_FAR);
+  s.contentOffset = self.looked = CGPointMake(UI_FAR, UI_FAR);
+  s.directionalLockEnabled = YES;
+  s.scrollsToTop = NO;
+  s.delegate = self;
+  s.panGestureRecognizer.allowedTouchTypes = @[@(UITouchTypeDirect), @(UITouchTypePencil)];
+  [self addSubview:s];
+  [self addGestureRecognizer:s.panGestureRecognizer];
+  self.hold = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(holds:)];
+  self.hold.delegate = self;
+  self.hold.allowedTouchTypes = s.panGestureRecognizer.allowedTouchTypes;
+  [self addGestureRecognizer:self.hold];
+  self.popup = [[UIEditMenuInteraction alloc] initWithDelegate:self];
+  [self addInteraction:self.popup];
+  return self;
+}
+- (void)dealloc {
+  [_still invalidate];
+  [_again invalidate];
+  ui_sketch_free(_sketch);
+}
 - (void)layoutSubviews {
   [super layoutSubviews];
+  self.wheel.frame = self.bounds;
   ui_board_size(&board, self.bounds.size.width, self.bounds.size.height);
 }
+- (void)didMoveToWindow {
+  [super didMoveToWindow];
+  if (!self.window) { [self stops]; [self.still invalidate]; self.still = nil; return; }
+  // the way back from the screen's edge goes first
+  for (UIResponder *r = self.nextResponder; r; r = r.nextResponder)
+    if ([r isKindOfClass:UIViewController.class]) {
+      UIGestureRecognizer *back = ((UIViewController *)r).navigationController.interactivePopGestureRecognizer;
+      if (back) [self.wheel.panGestureRecognizer requireGestureRecognizerToFail:back];
+      break;
+    }
+  dispatch_async(dispatch_get_main_queue(), ^{ [self focus]; });
+}
 - (void)drawRect:(CGRect)dirty { if (self.sketch) sketch_marks(self.sketch); }
+
+// ---------- a finger
+
+- (BOOL)gripped:(CGPoint)p {
+  NSArray<NSString *> *g = self.grips;
+  for (NSUInteger i = 0; i + 3 < g.count; i += 4)
+    if (CGRectContainsPoint(CGRectMake(g[i].doubleValue, g[i + 1].doubleValue, g[i + 2].doubleValue, g[i + 3].doubleValue), p)) return YES;
+  return NO;
+}
+- (void)press:(CGPoint)p times:(int)times held:(int)held {
+  [self focus];
+  [self tell];
+  self.last = p;
+  self.pressing = YES;
+  self.moved = NSProcessInfo.processInfo.systemUptime;
+  ui_board_down(&board, p.x, p.y, times, held);
+  // Held still outside, it says where it is again and again; and at the edge,
+  // since a finger cannot go further than the screen.
+  [self.still invalidate];
+  __weak LimenCanvas *me = self;
+  self.still = [NSTimer timerWithTimeInterval:0.04 repeats:YES block:^(NSTimer *t) {
+    LimenCanvas *c = me;
+    if (!c) { [t invalidate]; return; }
+    if (!CGRectContainsPoint(CGRectInset(c.bounds, 24, 24), c.last) && NSProcessInfo.processInfo.systemUptime - c.moved > 0.03) ui_board_move(&c->board, c.last.x, c.last.y);
+  }];
+  [NSRunLoop.mainRunLoop addTimer:self.still forMode:NSRunLoopCommonModes];
+}
+- (void)drag:(CGPoint)p {
+  if (!self.pressing) return;
+  self.last = p;
+  self.moved = NSProcessInfo.processInfo.systemUptime;
+  ui_board_move(&board, p.x, p.y);
+}
+- (void)lifts {
+  if (!self.pressing) return;
+  self.pressing = NO;
+  [self.still invalidate];
+  self.still = nil;
+  ui_board_at(&board, UI_UP, self.last.x, self.last.y);
+}
+- (void)tap:(CGPoint)p times:(int)times held:(int)held {
+  [self press:p times:times held:held];
+  [self lifts];
+}
+- (void)asked:(CGPoint)p {
+  [self focus];
+  [self tell];
+  self.aside = p;
+  ui_board_at(&board, UI_ASIDE, p.x, p.y);
+}
 - (void)touchesBegan:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
-  UITouch *t = ts.anyObject;
+  if (self.off || self.finger) return;
+  UITouch *t = self.finger = ts.anyObject;
   CGPoint p = [t locationInView:self];
-  if (!self.off) ui_board_down(&board, p.x, p.y, (int)t.tapCount, 0);
+  self.tapping = NO;
+  if (t.type == UITouchTypeIndirectPointer) {   // a mouse or a trackpad
+    if (e.buttonMask & UIEventButtonMaskSecondary) [self asked:p];
+    else [self press:p times:(int)t.tapCount held:ui_held(e.modifierFlags)];
+  } else if (self.wheel.decelerating || NSProcessInfo.processInfo.systemUptime - self.rolled < 0.06) [self.wheel setContentOffset:self.wheel.contentOffset animated:NO];   // it stops what goes on, and is no tap
+  else if ([self gripped:p]) [self press:p times:(int)t.tapCount held:0];
+  else {
+    self.tapping = YES;
+    self.last = p;
+  }
 }
 - (void)touchesMoved:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
-  CGPoint p = [ts.anyObject locationInView:self];
-  if (!self.off) ui_board_move(&board, p.x, p.y);
+  if (self.finger && [ts containsObject:self.finger]) [self drag:[self.finger locationInView:self]];
 }
 - (void)touchesEnded:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
-  CGPoint p = [ts.anyObject locationInView:self];
-  if (!self.off) ui_board_at(&board, UI_UP, p.x, p.y);
+  UITouch *t = self.finger;
+  if (!t || ![ts containsObject:t]) return;
+  self.finger = nil;
+  if (self.pressing) { self.last = [t locationInView:self]; [self lifts]; }
+  else if (self.tapping && !self.off) [self tap:self.last times:(int)t.tapCount held:ui_held(e.modifierFlags)];
+  self.tapping = NO;
 }
-- (void)touchesCancelled:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e { [self touchesEnded:ts withEvent:e]; }
+// it is drawn along, or held
+- (void)touchesCancelled:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
+  if (self.finger && ![ts containsObject:self.finger]) return;
+  self.finger = nil;
+  self.tapping = NO;
+  [self lifts];
+}
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g {
+  if (g == self.wheel.panGestureRecognizer) return !self.off && !self.pressing && !(self.paper && CGRectContainsPoint(self.paper.frame, [g locationInView:self]));
+  if (g == self.hold) return !self.off && !self.pressing;
+  return [super gestureRecognizerShouldBegin:g];
+}
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldReceiveTouch:(UITouch *)t { return t.view == self; }
+- (void)scrollViewDidScroll:(UIScrollView *)s {
+  CGPoint p = s.contentOffset, was = self.looked;
+  self.looked = p;
+  self.rolled = NSProcessInfo.processInfo.systemUptime;
+  if (!self.off && (p.x != was.x || p.y != was.y)) ui_board_wheel(&board, p.x - was.x, p.y - was.y);
+}
+// at rest it goes back to the middle, so that there is always more
+- (void)rests {
+  self.looked = CGPointMake(UI_FAR, UI_FAR);
+  NSTimeInterval was = self.rolled;
+  self.wheel.contentOffset = self.looked;
+  self.rolled = was;
+}
+- (void)scrollViewDidEndDecelerating:(UIScrollView *)s { [self rests]; }
+- (void)scrollViewDidEndDragging:(UIScrollView *)s willDecelerate:(BOOL)on { if (!on) [self rests]; }
+
+// ---------- the menu
+
+- (void)holds:(UILongPressGestureRecognizer *)g { if (g.state == UIGestureRecognizerStateBegan) [self asked:[g locationInView:self]]; }
+- (void)pop:(NSArray<NSString *> *)f {
+  self.lines = f;
+  if (self.window) [self.popup presentEditMenuWithConfiguration:[UIEditMenuConfiguration configurationWithIdentifier:nil sourcePoint:self.aside]];
+}
+- (UIMenu *)editMenuInteraction:(UIEditMenuInteraction *)m menuForConfiguration:(UIEditMenuConfiguration *)c suggestedActions:(NSArray<UIMenuElement *> *)had {
+  NSUInteger i = 0;
+  return [UIMenu menuWithChildren:ui_menu(self.lines, &i, -7, board.id)];
+}
+
+// ---------- a keyboard that is there
+
+// While the field is there it has the keyboard, also after a tap beside it.
+- (BOOL)canBecomeFirstResponder { return !self.off && !self.edit; }
+- (void)focus {
+  if (!self.window || self.off) return;
+  if (!self.edit) { if (!self.isFirstResponder) [self becomeFirstResponder]; return; }
+  if (self.edit.isFirstResponder) return;
+  BOOL was = ui_applying;
+  ui_applying = YES;
+  [self.edit becomeFirstResponder];
+  [self select];
+  ui_applying = was;
+}
+- (void)pressed:(NSString *)key held:(int)held {
+  [self tell];
+  ui_board_text(&board, UI_PRESSED, 0, held, 0, key.UTF8String);
+}
+- (void)stops { [self.again invalidate]; self.again = nil; }
+- (void)pressesBegan:(NSSet<UIPress *> *)ps withEvent:(UIPressesEvent *)e {
+  UIKey *k = ps.anyObject.key;
+  NSString *s = k && !self.off && !self.edit ? ui_key(k) : nil;
+  if (!s) { [super pressesBegan:ps withEvent:e]; return; }
+  int held = ui_held(k.modifierFlags);
+  self.code = k.keyCode;
+  [self stops];
+  [self pressed:s held:held];
+  // held down, it comes again and again
+  __weak LimenCanvas *me = self;
+  self.again = [NSTimer timerWithTimeInterval:0.05 repeats:YES block:^(NSTimer *t) {
+    LimenCanvas *c = me;
+    if (!c.isFirstResponder) { [t invalidate]; return; }
+    [c pressed:s held:held];
+  }];
+  self.again.fireDate = [NSDate dateWithTimeIntervalSinceNow:0.4];
+  [NSRunLoop.mainRunLoop addTimer:self.again forMode:NSRunLoopCommonModes];
+}
+- (void)pressesEnded:(NSSet<UIPress *> *)ps withEvent:(UIPressesEvent *)e {
+  for (UIPress *p in ps) if (p.key.keyCode == self.code) [self stops];
+  [super pressesEnded:ps withEvent:e];
+}
+- (void)pressesCancelled:(NSSet<UIPress *> *)ps withEvent:(UIPressesEvent *)e {
+  [self stops];
+  [super pressesCancelled:ps withEvent:e];
+}
+
+// ---------- the field
+
+// What the program says of it: its place, what is selected, its face, its
+// text and the keys the program takes; or nothing, and it goes. `late` when
+// the user has changed it since the program last heard. While it stays from
+// one view to the next, so does the phone's keyboard.
+- (void)place:(NSArray<NSString *> *)f late:(BOOL)late {
+  if (f.count < 8) {
+    if (!self.edit) return;
+    BOOL mine = self.edit.isFirstResponder;
+    LimenPaper *paper = self.paper;
+    self.edit.canvas = nil;
+    self.edit.delegate = nil;
+    self.edit = nil;
+    self.paper = nil;
+    self.changed = NO;
+    self.isAccessibilityElement = YES;
+    if (mine) [self focus];
+    [paper removeFromSuperview];
+    return;
+  }
+  BOOL new = !self.edit;
+  if (new) {
+    LimenEdit *e = [[LimenEdit alloc] init];
+    e.borderStyle = UITextBorderStyleNone;
+    e.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    e.autocorrectionType = UITextAutocorrectionTypeNo;
+    e.spellCheckingType = UITextSpellCheckingTypeNo;
+    e.smartQuotesType = UITextSmartQuotesTypeNo;
+    e.smartDashesType = UITextSmartDashesTypeNo;
+    e.smartInsertDeleteType = UITextSmartInsertDeleteTypeNo;
+    if (@available(iOS 17.0, *)) e.inlinePredictionType = UITextInlinePredictionTypeNo;
+    e.delegate = self;
+    e.canvas = self;
+    self.edit = e;
+    self.paper = [[LimenPaper alloc] init];
+    self.paper.backgroundColor = ui_ink(UI_PAPER, UIColor.systemBackgroundColor);
+    [self.paper addSubview:e];
+    [self addSubview:self.paper];
+    self.isAccessibilityElement = NO;   // or nobody finds the field
+    e.inputAccessoryView = [self buttons];
+  }
+  LimenEdit *e = self.edit;
+  UIFont *font = sketch_font(13, f[6].intValue);
+  if (![e.font isEqual:font]) e.font = font;
+  CGRect r = CGRectStandardize(CGRectMake(f[0].doubleValue, f[1].doubleValue, f[2].doubleValue, f[3].doubleValue));
+  self.paper.frame = r;
+  e.frame = CGRectMake(0, 0, CGRectGetWidth(r), CGRectGetHeight(r));
+  self.takes = [f subarrayWithRange:NSMakeRange(8, f.count - 8)];
+  if (new || !late) {
+    self.from = f[4].integerValue;
+    self.to = f[5].integerValue;
+    if (![e.text isEqual:f[7]]) {
+      e.text = f[7];
+      [e.undoManager removeAllActionsWithTarget:e];
+    }
+    self.was = f[7];
+    self.changed = NO;
+    [self select];
+  }
+  // it takes the keyboard as it comes, and not from another widget after
+  if (new) [self focus];
+}
+- (NSRange)selected {
+  UITextField *e = self.edit;
+  UITextRange *r = e.selectedTextRange;
+  if (!r) return self.at;
+  return NSMakeRange((NSUInteger)[e offsetFromPosition:e.beginningOfDocument toPosition:r.start], (NSUInteger)[e offsetFromPosition:r.start toPosition:r.end]);
+}
+- (void)select {
+  UITextField *e = self.edit;
+  NSUInteger a = ui_units(e.text, MIN(self.from, self.to)), b = ui_units(e.text, MAX(self.from, self.to));
+  self.at = NSMakeRange(a, b - a);
+  if (!e.isFirstResponder || NSEqualRanges([self selected], self.at)) return;
+  UITextPosition *p = [e positionFromPosition:e.beginningOfDocument offset:(NSInteger)a], *q = [e positionFromPosition:e.beginningOfDocument offset:(NSInteger)b];
+  if (p && q) e.selectedTextRange = [e textRangeFromPosition:p toPosition:q];
+}
+// The text or what is selected changed. The two come one after the other, so
+// the program hears of both a moment later, and of what an input method is
+// at once that is done.
+- (void)textFieldDidChangeSelection:(UITextField *)e {
+  if (ui_applying || e != self.edit) return;
+  if (!self.changed && NSEqualRanges([self selected], self.at) && [e.text isEqual:self.was]) return;
+  self.of.seq++;   // what the program says from before this is late
+  self.changed = YES;
+  if (self.telling) return;
+  self.telling = YES;
+  __weak LimenCanvas *me = self;
+  dispatch_async(dispatch_get_main_queue(), ^{ LimenCanvas *c = me; c.telling = NO; [c tell]; });
+}
+- (void)tell {
+  UITextField *e = self.edit;
+  if (!self.changed || !e || e.markedTextRange) return;
+  self.changed = NO;
+  self.was = [e.text copy];
+  self.at = [self selected];
+  ui_board_text(&board, UI_EDITED, self.of.seq, ui_bytes(self.was, self.at.location), ui_bytes(self.was, NSMaxRange(self.at)), self.was.UTF8String);
+}
+- (BOOL)textFieldShouldReturn:(UITextField *)e {
+  if ([self.takes containsObject:@"Enter"]) [self pressed:@"Enter" held:0];
+  return NO;
+}
+
+// ---------- the buttons over the phone's keyboard
+
+- (void)strip:(NSArray<NSString *> *)keys {
+  self.keys = keys;
+  if (!self.edit) return;
+  self.edit.inputAccessoryView = [self buttons];
+  [self.edit reloadInputViews];
+}
+- (void)button:(NSString *)s {
+  if ([self.takes containsObject:s]) [self pressed:s held:0];
+  else [self.edit insertText:s];
+}
+- (UIView *)buttons {
+  if (!self.keys.count) return nil;
+  UIInputView *v = [[UIInputView alloc] initWithFrame:CGRectMake(0, 0, 320, 48) inputViewStyle:UIInputViewStyleKeyboard];
+  v.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+  UIScrollView *s = [[UIScrollView alloc] init];
+  s.showsHorizontalScrollIndicator = NO;
+  UIStackView *all = [[UIStackView alloc] init];
+  all.spacing = 6;
+  __weak LimenCanvas *me = self;
+  for (NSString *key in self.keys) {
+    const UiKey *k = ui_key_named(key);
+    UIButtonConfiguration *c = UIButtonConfiguration.grayButtonConfiguration;
+    c.contentInsets = NSDirectionalEdgeInsetsMake(0, 8, 0, 8);
+    c.baseForegroundColor = UIColor.labelColor;
+    if (k && k->icon) {
+      c.image = [UIImage systemImageNamed:@(k->icon)];
+      c.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:15 weight:UIImageSymbolWeightMedium];
+    } else c.attributedTitle = [[NSAttributedString alloc] initWithString:key attributes:@{ NSFontAttributeName: [UIFont systemFontOfSize:19] }];
+    UIButton *b = [UIButton buttonWithConfiguration:c primaryAction:[UIAction actionWithHandler:^(UIAction *x) {
+      [UIDevice.currentDevice playInputClick];
+      [me button:key];
+    }]];
+    b.accessibilityLabel = key;
+    [b.widthAnchor constraintGreaterThanOrEqualToConstant:40].active = YES;
+    [all addArrangedSubview:b];
+  }
+  s.translatesAutoresizingMaskIntoConstraints = all.translatesAutoresizingMaskIntoConstraints = NO;
+  [v addSubview:s];
+  [s addSubview:all];
+  UILayoutGuide *g = v.safeAreaLayoutGuide;
+  [NSLayoutConstraint activateConstraints:@[
+    [s.topAnchor constraintEqualToAnchor:v.topAnchor], [s.bottomAnchor constraintEqualToAnchor:v.bottomAnchor],
+    [s.leadingAnchor constraintEqualToAnchor:g.leadingAnchor], [s.trailingAnchor constraintEqualToAnchor:g.trailingAnchor],
+    [all.leadingAnchor constraintEqualToAnchor:s.contentLayoutGuide.leadingAnchor constant:8],
+    [all.trailingAnchor constraintEqualToAnchor:s.contentLayoutGuide.trailingAnchor constant:-8],
+    [all.topAnchor constraintEqualToAnchor:s.contentLayoutGuide.topAnchor constant:5],
+    [all.bottomAnchor constraintEqualToAnchor:s.contentLayoutGuide.bottomAnchor constant:-5],
+    [all.heightAnchor constraintEqualToAnchor:s.frameLayoutGuide.heightAnchor constant:-10]]];
+  return v;
+}
 @end
 
 // ---------- widgets ----------
@@ -771,6 +1247,7 @@ static void ui_new(int ident, char kind) {
     case 'v': {
       LimenCanvas *v = [[LimenCanvas alloc] init];
       v->board.id = ident;
+      v.of = u;
       v.opaque = NO;
       v.contentMode = UIViewContentModeRedraw;
       v.isAccessibilityElement = YES;
@@ -1040,7 +1517,7 @@ static void ui_usable(LimenUi *u) {
 
 // The lines from *i on, to the end of the menu they are in. A line between
 // others starts a group, which iOS sets apart as a menu shown in place.
-static NSArray<UIMenuElement *> *ui_menu(NSArray<NSString *> *f, NSUInteger *i, int win) {
+static NSArray<UIMenuElement *> *ui_menu(NSArray<NSString *> *f, NSUInteger *i, int what, int whom) {
   NSMutableArray<UIMenuElement *> *all = [NSMutableArray array], *group = [NSMutableArray array];
   for (; *i * 4 + 3 < f.count; (*i)++) {
     NSString *kind = f[*i * 4], *text = f[*i * 4 + 1], *state = f[*i * 4 + 3];
@@ -1052,11 +1529,11 @@ static NSArray<UIMenuElement *> *ui_menu(NSArray<NSString *> *f, NSUInteger *i, 
     }
     if ([kind isEqual:@"<"]) {
       (*i)++;
-      [group addObject:[UIMenu menuWithTitle:text children:ui_menu(f, i, win)]];
+      [group addObject:[UIMenu menuWithTitle:text children:ui_menu(f, i, what, whom)]];
       continue;
     }
     NSUInteger nth = *i;
-    UIAction *a = [UIAction actionWithTitle:text image:nil identifier:nil handler:^(UIAction *x) { ui_event(-4, win, (int64_t)nth, text.UTF8String); }];
+    UIAction *a = [UIAction actionWithTitle:text image:nil identifier:nil handler:^(UIAction *x) { ui_event(what, whom, (int64_t)nth, text.UTF8String); }];
     if (![state containsString:@"u"]) a.attributes = UIMenuElementAttributesDisabled;
     if ([state containsString:@"t"]) a.state = UIMenuElementStateOn;
     [group addObject:a];
@@ -1088,7 +1565,7 @@ static void ui_top(LimenWin *w) {
   }
   if (w.menus.count) {
     NSUInteger i = 0;
-    UIBarButtonItem *b = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"ellipsis"] menu:[UIMenu menuWithChildren:ui_menu(w.menus, &i, win)]];
+    UIBarButtonItem *b = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"ellipsis"] menu:[UIMenu menuWithChildren:ui_menu(w.menus, &i, -4, win)]];
     b.accessibilityLabel = @"More";
     if (all.count) [all addObject:[UIBarButtonItem fixedSpaceItemOfWidth:0]];
     [all addObject:b];
@@ -1253,6 +1730,12 @@ static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
 // has let go of the screens by then, and the program hears of each, the last
 // first. Those that it keeps come again (ui_stack).
 - (void)navigationController:(UINavigationController *)n didShowViewController:(UIViewController *)v animated:(BOOL)animated {
+  // a finger drawn along a canvas is the canvas's, and does not go back
+  if (@available(iOS 26.0, *)) {
+    BOOL board = NO;
+    for (UIView *p in v.view.subviews) board = board || [p.subviews.firstObject isKindOfClass:LimenCanvas.class];
+    n.interactiveContentPopGestureRecognizer.enabled = !board;
+  }
   if (n != self.screens[ui_at(self)]) return;
   for (LimenWin *s in ui_above(self).reverseObjectEnumerator) {
     if (!s.shown || [n.viewControllers containsObject:s.root]) continue;
@@ -1398,10 +1881,10 @@ static void ui_name(LimenWin *w, NSArray<NSString *> *f) {
 static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
   unichar op = [f[0] characterAtIndex:0];
   if (op == 'N') { ui_new(f[1].intValue, (char)[f[2] characterAtIndex:0]); return; }
-  if (op == 'W' || op == 'X' || op == 'M' || op == 'C' || op == 'B' || op == 'S' || op == 'Q' || op == 'L' || op == 'Z' || op == 'O' || op == 'U') {   // a window's
+  if (op == 'W' || op == 'X' || op == 'M' || op == 'C' || op == 'B' || op == 'S' || op == 'Q' || op == 'L' || op == 'Z' || op == 'O' || op == 'w') {   // a window's
     LimenWin *w = ui_wins[@(f[1].intValue)];
     NSArray<NSString *> *rest = [f subarrayWithRange:NSMakeRange(2, f.count - 2)];
-    if (op == 'U') { if (!w) ui_win_new(f[1].intValue, f[2], f[3].intValue); return; }
+    if (op == 'w') { if (!w) ui_win_new(f[1].intValue, f[2], f[3].intValue); return; }
     if (op == 'W') {
       if (!w) { ui_win_new(f[1].intValue, f[2], -1); return; }
       w.title = f[2];
@@ -1446,7 +1929,15 @@ static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
       break;
     case 'R': ui_rows(u, (NSUInteger)f[2].integerValue, (NSUInteger)f[3].integerValue, [f subarrayWithRange:NSMakeRange(4, f.count - 4)]); break;
     case 'J': ui_tint(u, f[3].UTF8String, f[2].longLongValue < u.typed); break;
-    case 'K': if (u.kind == 'e') ui_write(u, [f subarrayWithRange:NSMakeRange(3, f.count - 3)], f[2].longLongValue < u.seq); break;
+    case 'K': {
+      BOOL late = f[2].longLongValue < u.seq;
+      if (u.kind == 'e') { ui_write(u, [f subarrayWithRange:NSMakeRange(3, f.count - 3)], late); break; }
+      [(LimenCanvas *)u.inner place:[f subarrayWithRange:NSMakeRange(3, f.count - 3)] late:late];
+      break;
+    }
+    case 'U': [(LimenCanvas *)u.inner pop:[f subarrayWithRange:NSMakeRange(2, f.count - 2)]]; break;
+    case 'g': ((LimenCanvas *)u.inner).grips = [f subarrayWithRange:NSMakeRange(2, f.count - 2)]; break;
+    case 'j': [(LimenCanvas *)u.inner strip:[f subarrayWithRange:NSMakeRange(2, f.count - 2)]]; break;
     case 'Y': ui_board_heard(&((LimenCanvas *)u.inner)->board, f[2].longLongValue); break;
     case 'E': u.off = !f[2].boolValue; ui_usable(u); break;
     case 'G': u.grow = f[2].boolValue; if (u.box) ui_arrange(u.box); break;

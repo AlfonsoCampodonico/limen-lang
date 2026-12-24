@@ -339,12 +339,16 @@ pub struct Board {
     pub shapes: List[Shape],
     // a text field over the drawing, which has the keyboard while it is there
     pub edit: Option[Edit],
+    // x, y, width and height of what a finger can take hold of on iOS. A
+    // finger drawn along anywhere else looks further, as Wheel, and is no
+    // pointer; one that starts in here is, from Down to Up
+    pub grips: List[(Float, Float, Float, Float)],
     ..
 }
 
 // One without a field: `{ ui.board(shapes) with edit: Some(e) }` has one.
 pub fn board(shapes: List[Shape]) -> Board {
-    Board { shapes: shapes, edit: None }
+    Board { shapes: shapes, edit: None, grips: [] }
 }
 
 // A text field of a Board: where it is, and what it holds.
@@ -361,12 +365,15 @@ pub struct Edit {
     pub italic: Bool,
     // the keys the program wants before the field does, as Pressed names them
     pub takes: List[Str],
+    // buttons over the phone's keyboard, on iOS: those that `takes` has are
+    // such keys, and any other is a text to type
+    pub strip: List[Str],
     ..
 }
 
 // A plain one that takes no keys: `{ ui.edit(...) with takes: ["Enter"] }`.
 pub fn edit(x: Float, y: Float, width: Float, height: Float, text: Str, from: Int, to: Int) -> Edit {
-    Edit { x: x, y: y, width: width, height: height, text: text, from: from, to: to, bold: false, italic: false, takes: [] }
+    Edit { x: x, y: y, width: width, height: height, text: text, from: from, to: to, bold: false, italic: false, takes: [], strip: [] }
 }
 
 // What a Canvas hears. Places are in points from its top left corner.
@@ -374,7 +381,7 @@ pub enum Input {
     // its size, at first and whenever it changes
     Sized(Float, Float),
     // the button went down here: 1 for a click, 2 for the second of a double
-    // one
+    // one. A finger's tap is this and Up, once it is known to be one
     Down(Float, Float, Int, Held),
     // the pointer moved with the button down, also outside the canvas; there
     // it says so again and again while the pointer is still, so that a
@@ -382,7 +389,8 @@ pub enum Input {
     Moved(Float, Float),
     // the button went up
     Up(Float, Float),
-    // the other button went down, before the menu shows
+    // the other button went down, or a finger was held still, before the
+    // menu shows
     Aside(Float, Float),
     // the wheel or the trackpad: how much further right and down to look
     Wheel(Float, Float),
@@ -715,13 +723,14 @@ struct Face {
     grow: Bool,
     off: Bool,
     edit: Option[Edit],
+    grips: List[Str],
     // an editor's text as the program last had it, and its colours
     wrote: Str,
     inks: Str,
 }
 
 fn plain(kind: Str) -> Face {
-    Face { kind: kind, text: "", hint: "", value: 0, items: [], data: bytes([]), grow: false, off: false, edit: None, wrote: "", inks: "" }
+    Face { kind: kind, text: "", hint: "", value: 0, items: [], data: bytes([]), grow: false, off: false, edit: None, grips: [], wrote: "", inks: "" }
 }
 
 fn kind[M](n: Node[M]) -> Str {
@@ -777,7 +786,7 @@ fn face[M](n: Node[M]) -> Face {
         Drawing(d, s) => { own with text: s, data: traced(d) },
         Clickable(d, s, _) => { own with text: s, data: traced(d), value: 1 },
         // it has no size of its own: it takes the room there is
-        Canvas(b, s, _, _) => { own with text: s, data: traced(sketch(0.0, 0.0, b.shapes)), edit: b.edit, grow: true },
+        Canvas(b, s, _, _) => { own with text: s, data: traced(sketch(0.0, 0.0, b.shapes)), edit: b.edit, grips: b.grips.flat_map(|g| ["{near(g.0)}", "{near(g.1)}", "{near(g.2)}", "{near(g.3)}"]), grow: true },
         Editor(d, s, _) | Page(d, s, _, _) => { own with text: s, hint: d.key, edit: Some(edit(0.0, 0.0, 0.0, 0.0, d.text, d.from, d.to)), wrote: d.text, inks: tinted(d) },
     }
 }
@@ -1024,6 +1033,14 @@ fn dress(mut o: Out, id: Int, a: Face, b: Face) {
     // changed rows can move the selection
     if a.value != b.value || a.items != b.items {
         op(mut o, ["V", "{id}", "{seq}", "{b.value}"])
+    }
+    if a.grips != b.grips {
+        op(mut o, ["g", "{id}"] + b.grips)
+    }
+    // before the field, which comes with it
+    let strip = b.edit.map(|e| e.strip) ?? []
+    if strip != (a.edit.map(|e| e.strip) ?? []) {
+        op(mut o, ["j", "{id}"] + strip)
     }
     if a.edit != b.edit {
         op(mut o, ["K", "{id}", "{seq}"] + (b.edit.map(|e| placed(e)) ?? []))
@@ -1361,7 +1378,7 @@ fn draw[M](panes: List[Pane[M]], title: Str, whole: Node[M], stacks: Bool, mut o
         }
         if was.map(|p| p.title) != Some(w.title) {
             match w.over {
-                Some(under) if was.is_none() => op(mut o, ["U", "{id}", w.title, "{out.find(|p| p.key == under).map(|p| p.id) ?? 0}"]),
+                Some(under) if was.is_none() => op(mut o, ["w", "{id}", w.title, "{out.find(|p| p.key == under).map(|p| p.id) ?? 0}"]),
                 _ => op(mut o, ["W", "{id}", w.title]),
             }
         }

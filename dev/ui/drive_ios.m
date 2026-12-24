@@ -1,5 +1,5 @@
-// limen_ui_ios.m with a hand that works its widgets: drive_gtk.c's steps, of
-// which a canvas has c, g and u here. "l" at the end turns a phone's screen into
+// limen_ui_ios.m with a hand that works its widgets: drive_gtk.c's steps, and
+// for a canvas d, two taps, e, the keyboard's Return, and j, a button over it. "l" at the end turns a phone's screen into
 // an iPad's, or back, "y" goes back from a screen of a Stack, and "n1" puts the
 // program aside until "n0".
 #import <UIKit/UIKit.h>
@@ -54,11 +54,47 @@ static void shape(void) {
 static void on_canvas(LimenCanvas *v, char step, const char *text) {
   double at[4] = { 0 };
   sscanf(text, "%lf %lf %lf %lf", &at[0], &at[1], &at[2], &at[3]);
-  if (step == 'u') { ui_board_wheel(&v->board, at[0], at[1]); return; }
-  if (step != 'c' && step != 'g') { fprintf(stderr, "ui drive: a canvas has no step %c here\n", step); return; }
-  ui_board_down(&v->board, at[0], at[1], 1, 0);
-  if (step == 'g') ui_board_move(&v->board, at[2], at[3]);
-  ui_board_at(&v->board, UI_UP, at[step == 'g' ? 2 : 0], at[step == 'g' ? 3 : 1]);
+  CGPoint p = CGPointMake(at[0], at[1]), q = CGPointMake(at[2], at[3]);
+  switch (step) {
+    case 'c': [v tap:p times:1 held:0]; break;
+    case 'd': [v tap:p times:1 held:0]; [v tap:p times:2 held:0]; break;
+    case 'g':
+      if (![v gripped:p]) { fprintf(stderr, "ui drive: nothing to take hold of at %s\n", text); break; }
+      [v press:p times:1 held:0];
+      [v drag:q];
+      [v lifts];
+      break;
+    case 'u': v.wheel.contentOffset = CGPointMake(v.wheel.contentOffset.x + at[0], v.wheel.contentOffset.y + at[1]); break;
+    case 'r': [v asked:p]; break;
+    case 'i': {
+      NSUInteger n = (NSUInteger)atoi(text);
+      if (n * 4 + 3 < v.lines.count) ui_event(-7, v->board.id, (int64_t)n, v.lines[n * 4 + 1].UTF8String);
+      else fprintf(stderr, "ui drive: no line %s\n", text);
+      [v.popup dismissMenu];
+      break;
+    }
+    case 'n': {   // S-, A- and C- before a key are Shift, Option and Command
+      int held = 0;
+      for (; text[0] && text[1] == '-'; text += 2) held |= text[0] == 'S' ? UI_SHIFT : text[0] == 'A' ? UI_ALT : UI_COMMAND;
+      if (!v.edit) { [v pressed:@(text) held:held]; break; }
+      for (UIKeyCommand *k in v.edit.keyCommands) if ([k.propertyList isEqual:@(text)] && ui_held(k.modifierFlags) == held) { [v.edit key:k]; return; }
+      fprintf(stderr, "ui drive: the field keeps the key %s\n", text);
+      break;
+    }
+    case 't': [v.edit insertText:@(text)]; break;
+    case 'e': [v textFieldShouldReturn:v.edit]; break;
+    case 'j': {   // a button over the keyboard
+      NSMutableArray<UIView *> *all = [NSMutableArray arrayWithObject:v.edit.inputAccessoryView ?: v];
+      for (NSUInteger i = 0; i < all.count; i++) {
+        UIView *x = all[i];
+        if ([x isKindOfClass:UIButton.class] && [x.accessibilityLabel isEqual:@(text)]) { [(UIButton *)x sendActionsForControlEvents:UIControlEventPrimaryActionTriggered]; return; }
+        [all addObjectsFromArray:x.subviews];
+      }
+      fprintf(stderr, "ui drive: no button %s over the keyboard\n", text);
+      break;
+    }
+    default: fprintf(stderr, "ui drive: a canvas has no step %c here\n", step);
+  }
 }
 // what the user's choice of a menu's line does
 static void line(int n) {
