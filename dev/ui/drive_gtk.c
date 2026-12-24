@@ -21,7 +21,7 @@
      f TEXT in the field over the sidebar, or f Down, Up, Enter or Escape there
      s I go to place I of the sidebar
      y NAME and Enter, for the place being named; y alone gives up
-     l print the style, on Linux
+     l print the style on Linux, and on macOS where each widget stands
      e Enter in the first field    p a picture, to UI_SHOT-0.png, UI_SHOT-1.png, ...
      q the close button; pN and qN are for the Nth window, 0 the first
    A file dialog is worked by UI_PICK, "PATH;PATH;...", one for each in turn:
