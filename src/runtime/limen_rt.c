@@ -6657,7 +6657,10 @@ static void w_fd_ring(void *p) {   /* with the lock of the timers it is in */
 static void w_fd_deal(int fd) {
   static uint32_t turn;
   if (fd >= W_MAX_FD) return;
-  w_fd_make(fd)->home = (int16_t)(1 + __atomic_fetch_add(&turn, 1, __ATOMIC_RELAXED) % (uint32_t)W_LD(&w_nworkers));
+  WFdState *st = w_fd_make(fd);
+  w_fd_lock(st);   /* whoever closed the number's last socket wrote to it too */
+  st->home = (int16_t)(1 + __atomic_fetch_add(&turn, 1, __ATOMIC_RELAXED) % (uint32_t)W_LD(&w_nworkers));
+  w_fd_unlock(st);
 }
 
 /* Park until fd may be ready in that direction. Returns -1 if another task
