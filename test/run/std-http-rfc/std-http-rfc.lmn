@@ -1,0 +1,162 @@
+// What RFC 9110 and 9112 ask of a server besides framing: one Host that
+// makes sense, targets in absolute form, 100 Continue, a Date from a server
+// that has a clock, and 414, 431 and 413 for what is too long. `serve_conn`
+// and `serve_raw` must answer alike.
+use http
+
+fn hello(r: http.Request) -> http.Response {
+    if r.path == "/dated" {
+        return http.respond(200, [http.Header { name: "Date", value: "mine" }], "")
+    }
+    http.text(200, "{r.method} {r.path} for {r.header("host") ?? "none"} {r.body}")
+}
+
+fn raw(r: http.Raw, mut out: http.Reply) {
+    if r.path_is("/dated") {
+        out.send_with(200, [http.Header { name: "Date", value: "mine" }], "")
+    } else {
+        out.send(200, "text/plain", "{r.method()} {r.path()} for {r.header("host") ?? "none"} {r.body}")
+    }
+}
+
+fn whole(s: Str) -> Result[Str, IoError] {
+    Ok(s)
+}
+
+// A head of one byte more than a server reads, so that it has read all of
+// it when it refuses.
+fn filled(start: Str) -> List[Str] {
+    let mut all = start.to_bytes()
+    while all.len() < 65537 {
+        all.push(97)
+    }
+    [all.to_str()]
+}
+
+// All that comes back for `pieces`, each sent once the answer to the ones
+// before has begun, or at once for the first.
+fn talk(net: Net, addr: Str, pieces: List[Str]) -> Str {
+    let got = catch(|| {
+        let c = net.connect(addr)?
+        defer c.close()
+        let mut all = ""
+        for (i, p) in pieces.with_index() {
+            if i > 0 {
+                all = all + c.read()?
+            }
+            c.write(p)?
+        }
+        while true {
+            match c.read() {
+                Ok("") | Err(_) => { break },
+                Ok(more) => { all = all + more },
+            }
+        }
+        whole(all)
+    })
+    match got {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => "{e}",
+        Err(m) => m,
+    }
+}
+
+// The status lines, bodies and Date headers of an answer.
+fn told(s: Str) -> Str {
+    let mut out: List[Str] = []
+    for line in s.split("\r\n") {
+        if line.starts_with("HTTP/1.1 ") || line.contains(" for ") {
+            out.push(line.replace("HTTP/1.1 ", ""))
+        } else if line.starts_with("Date: ") {
+            // as in `Date: Sun, 06 Nov 1994 08:49:37 GMT`
+            let shape = line.len() == 35 && line.slice(9, 11) == ", " && line.ends_with(" GMT")
+            out.push(if shape { "date" } else { line })
+        }
+    }
+    out.join(" | ")
+}
+
+fn get(target: Str, headers: Str) -> List[Str] {
+    ["GET {target} HTTP/1.1\r\nConnection: close\r\n{headers}\r\n"]
+}
+
+// How many of 3000 requests one connection takes.
+fn again(net: Net, addr: Str) -> Result[Int, IoError] {
+    let c = net.connect(addr)?
+    defer c.close()
+    let mut n = 0
+    for _ in 0..<3000 {
+        c.write("GET / HTTP/1.1\r\nHost: h\r\n\r\n")?
+        let got = c.read()?
+        if got.contains("Connection: keep-alive") {
+            n = n + 1
+        }
+    }
+    Ok(n)
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let net = root.net
+    let one = root.listen.on("127.0.0.1:0")?
+    let two = root.listen.on("127.0.0.1:0")?
+    let three = root.listen.on("127.0.0.1:0")?
+    let post = "POST / HTTP/1.1\r\nHost: h\r\nConnection: close\r\n"
+    let asks = [
+        ("plain", get("/", "Host: h:80\r\n")),
+        ("no host", get("/", "")),
+        ("no host in 1.0", ["GET / HTTP/1.0\r\n\r\n"]),
+        ("two hosts", get("/", "Host: h\r\nHost: i\r\n")),
+        ("one host twice", get("/", "Host: h\r\nhost: h\r\n")),
+        ("an empty host", get("/", "Host:\r\n")),
+        ("a list", get("/", "Host: h, i\r\n")),
+        ("a user", get("/", "Host: me@h\r\n")),
+        ("a path", get("/", "Host: h/p\r\n")),
+        ("a bad port", get("/", "Host: h:x\r\n")),
+        ("IPv6", get("/", "Host: [::1]:8080\r\n")),
+        ("half an IPv6", get("/", "Host: [::1\r\n")),
+        ("an underscore", get("/", "Host: my_service.default:80\r\n")),
+        ("absolute", get("http://a.b:81/c?d=e", "Host: h\r\nX-Other: 1\r\n")),
+        ("absolute, no path", get("HTTPS://a.b?d", "Host: h\r\n")),
+        ("absolute, no host", get("http:///c", "Host: h\r\n")),
+        ("absolute, then more", ["GET http://a/1 HTTP/1.1\r\nHost: h\r\n\r\nGET /2 HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n"]),
+        ("not ASCII", get("/caf\u{e9}", "Host: h\r\n")),
+        ("a long target", filled("GET /")),
+        ("a long method", filled("")),
+        ("a long header", filled("GET / HTTP/1.1\r\nHost: h\r\nX-Long: ")),
+        ("a large body", [post + "Content-Length: 9000000\r\n\r\n"]),
+        ("a chunk", [post + "Transfer-Encoding: chunked\r\n\r\n3 ;x=y\r\nabc\r\n0\r\nX-T: 1\r\n\r\n"]),
+        ("a space before a chunk", [post + "Transfer-Encoding: chunked\r\n\r\n 3\r\nabc\r\n0\r\n\r\n"]),
+        ("a bare LF in a chunk's line", [post + "Transfer-Encoding: chunked\r\n\r\n5;x\nABCDE\r\n0\r\n\r\n\r\n0\r\n\r\n"]),
+        ("a bare LF in a trailer", [post + "Transfer-Encoding: chunked\r\n\r\n0\r\nA: b\nC: d\r\n\r\n"]),
+        ("continue", [post + "Expect: 100-Continue\r\nContent-Length: 3\r\n\r\n", "abc"]),
+        ("continue, in chunks", [post + "Expect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n", "3\r\nabc\r\n0\r\n\r\n"]),
+        ("continue, body sent", [post + "Expect: 100-continue\r\nContent-Length: 3\r\n\r\nabc"]),
+        ("continue, too large", [post + "Expect: 100-continue\r\nContent-Length: 9000000\r\n\r\n"]),
+        ("a date of its own", get("/dated", "Host: h\r\n")),
+    ]
+    let stop: Chan[()] = channel(0)
+    group g {
+        g.go(|| {
+            let _ = http.server(root.clock).serve_until(one, stop, hello)
+        })
+        g.go(|| {
+            let _ = http.server(root.clock).serve_raw_until(two, stop, raw)
+        })
+        g.go(|| {
+            // no clock, no Date
+            let _ = http.serve(three, 1, hello)
+        })
+        for (name, pieces) in asks {
+            let a = told(talk(net, "127.0.0.1:{one.port()}", pieces))
+            let b = told(talk(net, "127.0.0.1:{two.port()}", pieces))
+            root.stdout.print("{name}: {a}")
+            if a != b {
+                root.stdout.print("  but raw: {b}")
+            }
+        }
+        root.stdout.print("no clock: {told(talk(net, "127.0.0.1:{three.port()}", get("/", "Host: h\r\n")))}")
+        root.stdout.print("{again(net, "127.0.0.1:{two.port()}") ?? -1} on one connection")
+        stop.close()
+    }
+    Ok(())
+}
