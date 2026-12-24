@@ -5060,7 +5060,7 @@ static void w_tm_unlink(WTimers *h, WTimer *t) {
   w_tm_note(h);
 }
 static void w_tm_insert(WTimers *h, WTimer *t) {
-  t->in = h;
+  __atomic_store_n(&t->in, h, __ATOMIC_RELAXED);   /* w_tm_remove reads it before it has the lock */
   t->seq = h->seq++;
   if (h->n == h->cap) {
     h->cap = h->cap ? h->cap * 2 : 64;
@@ -5233,7 +5233,7 @@ W_RT int w_tm_advance(void) {
 /* Take a timer out if it has not fired. Once this returns, a fire function
    is not running and will not run. */
 W_RT void w_tm_remove(WTimer *t) {
-  WTimers *h = t->in;
+  WTimers *h = __atomic_load_n(&t->in, __ATOMIC_RELAXED);   /* a timer that rings may be put back into the same one */
   if (!h) return;
   pthread_mutex_lock(&h->mu);
   w_tm_unlink(h, t);

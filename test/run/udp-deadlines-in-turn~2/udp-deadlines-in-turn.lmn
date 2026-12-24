@@ -1,0 +1,55 @@
+// Reads of one socket, one after another, some with a near deadline and some
+// with a far one. A socket's timer stays set after its read has its answer
+// and is moved when it rings, perhaps just as a read with an earlier
+// deadline takes it out.
+fn echo(l: UdpListener) {
+    let mut more = true
+    while more {
+        match l.recv() {
+            Ok((data, from)) => {
+                let _ = from.send(data)
+            },
+            Err(_) => {
+                more = false
+            },
+        }
+    }
+}
+
+fn ask(net: Net, clock: Clock, to: Str) -> Result[Int, IoError] {
+    let c = net.udp(to)?
+    let mut lost = 0
+    for i in 0..<1500 {
+        c.send(bytes_of(i % 256, 10))?
+        let within = if i % 2 == 0 { 400ms } else { 2ms }
+        if c.recv_within(clock, within).is_err() {
+            lost = lost + 1
+        }
+    }
+    c.close()
+    Ok(lost)
+}
+
+fn both(root: Root) -> Result[Bool, IoError] {
+    let l = root.listen.udp("127.0.0.1:0")?
+    let done = group g {
+        g.go(|| {
+            echo(l)
+            true
+        })
+        g.go(|| {
+            let asked = group h {
+                for _ in 0..<6 {
+                    h.go(|| ask(root.net, root.clock, "127.0.0.1:{l.port()}"))
+                }
+            }
+            l.close()
+            asked.all(|r| r.is_ok())
+        })
+    }
+    Ok(done.all(|ok| ok))
+}
+
+fn main(root: Root) {
+    root.stdout.print("{both(root)}")
+}
