@@ -1,0 +1,27 @@
+# A database `commerce` over two shards. Rows go to a shard by a hash of
+# their customer's id, so that a customer's orders are where the customer is.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: shop
+---
+apiVersion: limen.dev/v1
+kind: VitessCluster
+metadata:
+  name: commerce
+  namespace: shop
+spec:
+  keyspace: commerce
+  shards: 2
+  storage: { size: 10Gi }
+  vschema:
+    sharded: true
+    vindexes:
+      hash: { type: xxhash }
+    tables:
+      customer:
+        column_vindexes:
+          - { column: customer_id, name: hash }
+      orders:
+        column_vindexes:
+          - { column: customer_id, name: hash }
