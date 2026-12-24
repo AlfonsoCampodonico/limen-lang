@@ -1,0 +1,18 @@
+// 40000 tasks wait at once: more than Linux lets a program have stacks with
+// a mapping for each one's guard (vm.max_map_count is 65530)
+fn main(root: Root) {
+    let n = 40000
+    let c: Chan[Int] = channel(0)
+    let up = atomic(0)
+    let xs = group g {
+        for i in 0..<n {
+            g.go(|| {
+                up.add(1)
+                (c.recv() ?? 0) + (c.recv() ?? 0)
+            })
+        }
+        while up.get() < n { root.clock.sleep(1ms) }
+        for i in 0..<2 * n { c.send(1) }
+    }
+    root.stdout.print("{xs.sum()}")
+}
