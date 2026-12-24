@@ -70,10 +70,21 @@ if [ "$(uname -s)" = Darwin ]; then
   given() { osascript -l JavaScript -e "ObjC.import('AppKit'); const b = \$.NSPasteboard.pasteboardWithName('limen-ui-drive'); b.clearContents; b.writeObjects(\$([\$.NSURL.fileURLWithPath('$1')]))" > /dev/null; }
   said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/given.lmn" "1000 te0 ab;1500 he0 1 1;2000 ve0 picture;3500 q") || { echo "ui: the pasted picture failed"; exit 1; }
   [ "$said" = "2 [a#b] picture.png 40x30 " ] || { echo "ui: the pasted picture left $said"; exit 1; }
-  given "$tmp/else/dot.png"
-  # the user is asked about it, and says yes, then no
-  for way in "yes|1 [#ab] dot.png 2x1 " "|0 [ab] "; do
-    said=$(UI_PICK="${way%%|*}" sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/given.lmn" "1000 te0 ab;2000 de0;4500 q") || { echo "ui: the dropped file failed"; exit 1; }
+  # macOS lets the program into what some programs put there, osascript as the
+  # Finder, and then nobody is asked; from others the user says yes, then no
+  cat > "$tmp/put.m" <<'M'
+#import <AppKit/AppKit.h>
+int main(int n, char **a) {
+  NSPasteboard *b = [NSPasteboard pasteboardWithName:@"limen-ui-drive"];
+  [b clearContents];
+  return n == 2 && [b writeObjects:@[[NSURL fileURLWithPath:@(a[1])]]] ? 0 : 1;
+}
+M
+  ${CC:-clang} -fobjc-arc "$tmp/put.m" -framework AppKit -o "$tmp/put"
+  for way in "given yes|1 [#ab] dot.png 2x1 " "$tmp/put yes|1 [#ab] dot.png 2x1 " "$tmp/put |0 [ab] "; do
+    how=${way%%|*}
+    ${how% *} "$tmp/else/dot.png"
+    said=$(UI_PICK="${how##* }" sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/given.lmn" "1000 te0 ab;2000 de0;4500 q") || { echo "ui: the dropped file failed"; exit 1; }
     [ "$said" = "${way#*|}" ] || { echo "ui: the dropped file left $said"; exit 1; }
   done
 fi
