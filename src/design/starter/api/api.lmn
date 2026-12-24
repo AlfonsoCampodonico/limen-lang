@@ -1,0 +1,130 @@
+// The API: requests in, JSON out. An error is `{"error": "why"}`.
+use http
+use json
+use postgres
+use store
+use time
+use url
+
+type Pool = Chan[postgres.Db]
+
+struct Problem {
+    error: Str,
+}
+
+struct Page {
+    items: List[store.Todo],
+    // ask for `?after=` this to get the next page; none at the last
+    next: Option[Int],
+}
+
+fn problem(status: Int, why: Str) -> http.Response {
+    http.json(status, json.encode(Problem { error: why }))
+}
+
+fn not_found() -> http.Response {
+    problem(404, "no such todo")
+}
+
+// A whole number from `lo` to `hi` in the query, or `default`.
+fn number(r: http.Request, name: Str, default: Int, lo: Int, hi: Int) -> Result[Int, Str] {
+    let Some(at) = r.path.index_of("?") else { return Ok(default) }
+    let params = url.parse_query(r.path.slice(at + 1, r.path.len()))?
+    let Some(text) = url.param(params, name) else { return Ok(default) }
+    match text.parse_int() {
+        Some(n) if n >= lo && n <= hi => Ok(n),
+        _ => Err("`{name}` is a whole number from {lo} to {hi}"),
+    }
+}
+
+fn found(status: Int, t: Option[store.Todo]) -> http.Response {
+    match t {
+        Some(t) => http.json(status, json.encode(t)),
+        None => not_found(),
+    }
+}
+
+fn list(db: Pool, r: http.Request) -> Result[http.Response, IoError] {
+    let (after, limit) = match (number(r, "after", 0, 0, 9_000_000_000_000_000_000), number(r, "limit", 50, 1, 200)) {
+        (Ok(a), Ok(l)) => (a, l),
+        (Err(e), _) | (_, Err(e)) => { return Ok(problem(400, e)) },
+    }
+    let items = postgres.using(db, |c| store.list(c, after, limit))?
+    let next = if items.len() == limit { items.last().map(|t| t.id) } else { None }
+    Ok(http.json(200, json.encode(Page { items, next })))
+}
+
+fn add(db: Pool, r: http.Request) -> Result[http.Response, IoError] {
+    let new: store.NewTodo = match json.decode(r.body) {
+        Ok(n) => n,
+        Err(e) => { return Ok(problem(400, e)) },
+    }
+    Ok(found(201, postgres.using(db, |c| store.add(c, new))?))
+}
+
+fn change(db: Pool, id: Int, r: http.Request) -> Result[http.Response, IoError] {
+    let c: store.Change = match json.decode(r.body) {
+        Ok(c) => c,
+        Err(e) => { return Ok(problem(400, e)) },
+    }
+    Ok(found(200, postgres.using(db, |d| store.change(d, id, c))?))
+}
+
+fn remove(db: Pool, id: Int) -> Result[http.Response, IoError] {
+    let gone = postgres.using(db, |c| store.remove(c, id))?
+    Ok(if gone { http.text(204, "") } else { not_found() })
+}
+
+pub fn routes(clock: Clock, db: Pool, report: fn(Str)) -> List[http.Route] {
+    // around every route: a database that fails, or takes over 5 s, is a 503
+    let answer = |r: http.Request, work: fn() -> Result[http.Response, IoError]| match time.within(clock, 5s, work) {
+        Ok(resp) => resp,
+        Err(e) => {
+            report("{r.method} {r.path}: {e.message()}")
+            problem(503, "the database did not answer")
+        },
+    }
+    let of_one = |r: http.Request, p: http.Params, work: fn(Int) -> Result[http.Response, IoError]| match p.int("id") {
+        Some(id) => answer(r, || work(id)),
+        None => not_found(),
+    }
+    [
+        http.on("GET /v1/todos", |r, _| answer(r, || list(db, r))),
+        http.on("POST /v1/todos", |r, _| answer(r, || add(db, r))),
+        http.on("GET /v1/todos/:id", |r, p| of_one(r, p, |id| Ok(found(200, postgres.using(db, |c| store.find(c, id))?)))),
+        http.on("PATCH /v1/todos/:id", |r, p| of_one(r, p, |id| change(db, id, r))),
+        http.on("DELETE /v1/todos/:id", |r, p| of_one(r, p, |id| remove(db, id))),
+    ]
+}
+
+// For Kubernetes: `/healthz` says the program runs, `/readyz` that it can
+// take requests.
+pub fn health(clock: Clock, db: Pool) -> List[http.Route] {
+    [
+        http.on("GET /healthz", |_, _| http.text(200, "ok\n")),
+        http.on("GET /readyz", |_, _| match time.within(clock, 2s, || postgres.using(db, |c| c.query_one(postgres"SELECT 1 AS one"))) {
+            Ok(_) => http.text(200, "ok\n"),
+            Err(_) => http.text(503, "the database did not answer\n"),
+        }),
+    ]
+}
+
+// ---------- tests ----------
+
+// `db` has no connections, so what reaches for the database is a 503.
+fn send(clock: Clock, method: Str, path: Str, body: Str) -> http.Response {
+    let db: Pool = channel(1)
+    http.route(http.new_request(method, path, [], body), routes(clock, db, |_| ()))
+}
+
+test "what is refused, and how" (clock: virtual Clock) for (method, path, body, status) in [
+    ("POST", "/v1/todos", "nope", 400),
+    ("POST", "/v1/todos", `{"title": ""}`, 400),
+    ("PATCH", "/v1/todos/1", `{"done": "yes"}`, 400),
+    ("GET", "/v1/todos?limit=0", "", 400),
+    ("GET", "/v1/todos/x", "", 404),
+    ("PUT", "/v1/todos/1", "", 405),
+    ("GET", "/v1/todos/1", "", 503),
+] {
+    assert_eq(send(clock, method, path, body).status, status)
+}

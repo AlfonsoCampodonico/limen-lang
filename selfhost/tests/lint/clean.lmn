@@ -10,3 +10,7 @@ fn main(root: Root) -> Result[(), Str] {
     }
     Ok(())
 }
+
+test "each row binds its names once" for (n, sum) in [(1, 2), (2, 3)] {
+    assert_eq(n + 1, sum)
+}

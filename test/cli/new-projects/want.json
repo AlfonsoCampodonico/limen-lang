@@ -125,6 +125,167 @@
       ]
     },
     {
+      "name": "new-shop-api",
+      "run": [
+        "limen",
+        "new",
+        "shop-api",
+        "--api"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "created shop-api, an API",
+        "cd shop-api && limen test"
+      ]
+    },
+    {
+      "name": "new-shop-api-test",
+      "run": [
+        "sh",
+        "-c",
+        "cd shop-api && limen test"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "7 tests in 2 files, 0 failed, 2 skipped"
+      ]
+    },
+    {
+      "name": "new-shop-api-check",
+      "run": [
+        "limen",
+        "check",
+        "shop-api/main.lmn"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "new-shop-api-fmt",
+      "run": [
+        "limen",
+        "fmt",
+        "--check",
+        "shop-api/main.lmn",
+        "shop-api/api.lmn",
+        "shop-api/store.lmn"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "new-shop-api-files",
+      "run": [
+        "sh",
+        "-c",
+        "cat shop-api/.gitignore shop-api/k8s.yaml shop-api/Dockerfile"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "/shop-api-amd64",
+        "image: shop-api:dev",
+        "COPY shop-api-$TARGETARCH /api"
+      ],
+      "stdout_lacks": [
+        "__NAME__"
+      ]
+    },
+    {
+      "name": "new-app-operator",
+      "run": [
+        "limen",
+        "new",
+        "--operator",
+        "app-operator"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "created app-operator, a Kubernetes operator"
+      ]
+    },
+    {
+      "name": "new-app-operator-k8s-here",
+      "run": [
+        "sh",
+        "-c",
+        "sed -i.old 's#^k8s = .*#k8s = { path = \"@TEST@/../packages/k8s\" }#' app-operator/limen.toml"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "new-app-operator-types",
+      "run": [
+        "sh",
+        "-c",
+        "cd app-operator && limen gen crd.yaml | cmp - app.lmn"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "new-app-operator-test",
+      "run": [
+        "sh",
+        "-c",
+        "cd app-operator && limen test"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "4 tests in 1 file, 0 failed"
+      ]
+    },
+    {
+      "name": "new-app-operator-fmt",
+      "run": [
+        "limen",
+        "fmt",
+        "--check",
+        "app-operator/main.lmn",
+        "app-operator/app.lmn"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "new-app-operator-files",
+      "run": [
+        "sh",
+        "-c",
+        "cat app-operator/deploy.yaml app-operator/Dockerfile"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "resourceNames: [app-operator]",
+        "COPY app-operator-$TARGETARCH /operator"
+      ],
+      "stdout_lacks": [
+        "__NAME__"
+      ]
+    },
+    {
+      "name": "new-kube-name",
+      "run": [
+        "limen",
+        "new",
+        "My_api",
+        "--api"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "a name that Kubernetes takes is"
+      ]
+    },
+    {
+      "name": "new-two-kinds",
+      "run": [
+        "limen",
+        "new",
+        "x",
+        "--api",
+        "--web"
+      ],
+      "exit": 2,
+      "stderr_has": [
+        "optionally one of --web, --api and --operator"
+      ]
+    },
+    {
       "name": "new-not-empty",
       "run": [
         "limen",

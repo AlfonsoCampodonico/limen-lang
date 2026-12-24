@@ -1,0 +1,15 @@
+[package]
+name = "__NAME__"
+
+# What `limen run` lets the program do. In a container the Dockerfile and
+# k8s.yaml say it.
+[grants]
+listen = "0.0.0.0:8080"
+net = "127.0.0.1:5432"
+env = ["DATABASE_URL", "LOG_LEVEL"]
+
+# The tests of the queries need a Postgres. They are skipped until this says
+# where one is:
+# [test]
+# net = "127.0.0.1:5432"
+# env = "DATABASE_URL"

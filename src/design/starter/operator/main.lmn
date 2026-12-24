@@ -1,0 +1,128 @@
+// __NAME__: runs each App (crd.yaml) as a Deployment and a Service, and says
+// in its status how many of its pods are ready.
+//
+//   limen test
+//
+// README.md has how to run it, here and in a cluster.
+use app
+use k8s
+use kube
+use log
+
+// Who writes what the operator writes, and the name of its lease.
+fn manager() -> Str {
+    "__NAME__"
+}
+
+// ---------- what should exist for an App ----------
+
+struct Plan {
+    deployment: k8s.Deployment,
+    service: k8s.Service,
+}
+
+fn plan(a: app.App) -> Result[Plan, dyn Error] {
+    let meta = a.metadata? "an App without metadata"
+    let name = meta.name? "an App without a name"
+    let mut labels = map()
+    labels["app.kubernetes.io/name"] = name
+    labels["app.kubernetes.io/managed-by"] = manager()
+    let named = Some(k8s.object_meta(name: Some(name), namespace: meta.namespace, labels: Some(labels)))
+    let image: Str = a.spec.image
+    let replicas: Int = a.spec.replicas ?? 1
+    let env = (a.spec.env ?? map()).entries().map(|e| k8s.env_var(e.0, value: Some(e.1)))
+    let container = k8s.container("app", image: Some(image), ports: Some([k8s.container_port(a.spec.port)]), env: Some(env))
+    let deployment = k8s.deployment(
+        metadata: named,
+        spec: Some(k8s.deployment_spec(
+            k8s.label_selector(match_labels: Some(labels)),
+            k8s.pod_template_spec(
+                metadata: Some(k8s.object_meta(labels: Some(labels))),
+                spec: Some(k8s.pod_spec([container])),
+            ),
+            replicas: Some(replicas),
+        )),
+    )
+    let port = k8s.service_port(80, target_port: Some(k8s.port(a.spec.port)))
+    let service = k8s.service(metadata: named, spec: Some(k8s.service_spec(selector: Some(labels), ports: Some([port]))))
+    Ok(Plan { deployment, service })
+}
+
+// The status an App should show, given its Deployment as the cluster has it.
+fn status(a: app.App, d: k8s.Deployment) -> app.AppStatus {
+    let want = a.spec.replicas ?? 1
+    let ready = d.status?.ready_replicas ?? 0
+    app.app_status(
+        ready: Some("{ready}/{want}"),
+        message: Some(if ready >= want { "running" } else { "waiting for pods" }),
+    )
+}
+
+// ---------- making it so ----------
+
+// Bring one App in step. It is called for an App that changed, and for one
+// whose Deployment or Service did. An error is logged and tried again,
+// waiting longer each time.
+fn sync(client: kube.Client, namespace: Str, name: Str) -> Result[kube.Outcome, dyn Error] {
+    let mut k = client
+    // deleted: Kubernetes deletes what it owned
+    let Some(a) = k.read(app.apps(namespace), name)? else { return Ok(kube.Synced) }
+    let me = Some(kube.owner(app.apps(), a))
+    let wanted = plan(a)?
+    // `put` writes nothing when the object is as it should be, and refuses
+    // one of that name that isn't this App's
+    let d = k.put(k8s.deployments(), manager(), wanted.deployment, owner: me)?
+    k.put(k8s.services(), manager(), wanted.service, owner: me)?
+    let s = Some(status(a, d))
+    if a.status != s {
+        k.put_status(app.apps(), manager(), { a with status: s })?
+    }
+    // look again now and then, should a change go unseen
+    Ok(kube.RequeueAfter(5min))
+}
+
+fn main(root: Root) -> Result[(), dyn Error] {
+    let l = log.to_stdout(root.stdout).json().with_clock(root.clock)
+    // in a pod, its service account; elsewhere, the kubeconfig in the
+    // directory granted as `fs`
+    let k = match root.env.get("KUBERNETES_SERVICE_HOST") {
+        Some(_) => kube.in_cluster(root.fs.read_only(), root.env, root.net)?,
+        None => kube.from_config(root.fs.read_only(), "config", "", root.net)?,
+    }
+    // of several replicas, only the one that holds the lease works
+    let lease = root.env.get("POD_NAME").map(|pod| kube.lease(k.namespace(), manager(), pod))
+    let watches = [
+        kube.watch(app.apps()),
+        kube.owned(k8s.deployments(), "App"),
+        kube.owned(k8s.services(), "App"),
+    ]
+    l.info("watching Apps")
+    k.operate(watches, root.clock, root.rand, root.signals.stop_requested(), |line| l.info(line), sync, lease: lease)?
+    l.info("stopped")
+    Ok(())
+}
+
+// ---------- tests ----------
+
+fn example() -> app.App {
+    app.app(app.app_spec("nginx:1.27", 80, replicas: Some(2)), metadata: Some(k8s.object_meta(name: Some("web"), namespace: Some("shop"))))
+}
+
+test "an App becomes a Deployment and a Service" {
+    let p = plan(example()) ?? panic("no plan")
+    assert_eq(p.deployment.path(), "/apis/apps/v1/namespaces/shop/deployments/web")
+    assert_eq(p.deployment.spec?.replicas, Some(2))
+    assert_eq(p.service.path(), "/api/v1/namespaces/shop/services/web")
+    // the Service finds the pods
+    assert_eq(p.service.spec?.selector, p.deployment.spec?.template.metadata?.labels)
+}
+
+test "waiting, then running" for (ready, shown, message) in [
+    (None, "0/2", "waiting for pods"),
+    (Some(1), "1/2", "waiting for pods"),
+    (Some(2), "2/2", "running"),
+] {
+    let d = k8s.deployment(status: Some(k8s.deployment_status(ready_replicas: ready)))
+    let s = status(example(), d)
+    assert_eq((s.ready, s.message), (Some(shown), Some(message)))
+}

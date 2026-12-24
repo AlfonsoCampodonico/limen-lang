@@ -1,0 +1,98 @@
+// The todos in Postgres: every query of the program is here.
+use postgres
+
+// What a client may send. `json.decode` refuses the rest, and says why.
+pub type Title = Str where len 1..=200
+
+pub struct Todo {
+    pub id: Int,
+    pub title: Title,
+    pub done: Bool,
+    pub created_at: Str,
+}
+
+pub struct NewTodo {
+    pub title: Title,
+}
+
+// A field left out stays as it is.
+pub struct Change {
+    pub title: Option[Title],
+    pub done: Option[Bool],
+}
+
+// Run at each start, so it has to be right for a database that has the table.
+pub fn migrate(db: postgres.Db) -> Result[(), IoError] {
+    db.exec(postgres"""
+        CREATE TABLE IF NOT EXISTS todos (
+            id bigserial PRIMARY KEY,
+            title text NOT NULL,
+            done boolean NOT NULL DEFAULT false,
+            created_at timestamptz NOT NULL DEFAULT now()
+        )
+        """)?
+    Ok(())
+}
+
+pub fn add(db: postgres.Db, new: NewTodo) -> Result[Option[Todo], IoError] {
+    let title: Str = new.title
+    db.one(postgres"INSERT INTO todos (title) VALUES ({title}) RETURNING *")
+}
+
+// The `limit` todos after the one with the id `after`.
+pub fn list(db: postgres.Db, after: Int, limit: Int) -> Result[List[Todo], IoError] {
+    db.all(postgres"SELECT * FROM todos WHERE id > {after} ORDER BY id LIMIT {limit}")
+}
+
+pub fn find(db: postgres.Db, id: Int) -> Result[Option[Todo], IoError] {
+    db.one(postgres"SELECT * FROM todos WHERE id = {id}")
+}
+
+pub fn change(db: postgres.Db, id: Int, c: Change) -> Result[Option[Todo], IoError] {
+    let title: Option[Str] = c.title.map(|t| t + "")
+    db.one(postgres"""
+        UPDATE todos SET title = coalesce({title}, title), done = coalesce({c.done}, done)
+        WHERE id = {id}
+        RETURNING *
+        """)
+}
+
+pub fn remove(db: postgres.Db, id: Int) -> Result[Bool, IoError] {
+    Ok(db.exec(postgres"DELETE FROM todos WHERE id = {id}")? == 1)
+}
+
+// ---------- tests, on a Postgres ----------
+// Each has an empty database of its own. They are skipped until limen.toml
+// says where a Postgres is.
+
+fn with_tables(net: Net, env: Env, rand: Rand, body: fn(postgres.Db)) {
+    let server = env.get("DATABASE_URL") ?? "postgres://postgres:dev@127.0.0.1:5432/postgres?sslmode=disable"
+    postgres.scratch(net, rand, server, |address| {
+        let db = postgres.connect(net, rand, address) ?? panic("no connection")
+        migrate(db) ?? panic("no tables")
+        body(db)
+    })
+}
+
+test "added, changed, removed" (net: Net, env: Env, rand: Rand) {
+    with_tables(net, env, rand, |db| {
+        let Ok(Some(t)) = add(db, NewTodo { title: "buy tea" }) else { panic("not added") }
+        assert_eq((t.title, t.done), ("buy tea", false))
+        assert_eq(change(db, t.id, Change { title: None, done: Some(true) }), Ok(Some({ t with done: true })))
+        assert_eq(find(db, t.id), Ok(Some({ t with done: true })))
+        assert_eq(remove(db, t.id), Ok(true))
+        assert_eq(remove(db, t.id), Ok(false))
+        assert_eq(find(db, t.id), Ok(None))
+    })
+}
+
+test "a page at a time" (net: Net, env: Env, rand: Rand) {
+    with_tables(net, env, rand, |db| {
+        for title in ["a", "b", "c"] {
+            let _ = add(db, NewTodo { title: Title.from(title) ?? panic("bad title") })
+        }
+        let first = list(db, 0, 2) ?? []
+        assert_eq(first.map(|t| t.title + ""), ["a", "b"])
+        assert_eq((list(db, first[1].id, 2) ?? []).map(|t| t.title + ""), ["c"])
+    })
+}

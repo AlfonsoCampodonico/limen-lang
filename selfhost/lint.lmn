@@ -138,6 +138,9 @@ fn bind(mut lt: Lint, scope: Scope, name: Str, sp: ast.Span, kind: Kind, from: L
     let span = at ?? sp
     if listed && variable {
         match lookup(scope, name) {
+            // the pattern of a test with rows is there twice, the outer one
+            // for the test's name
+            Some(k) if lt.bindings[k].span == span => {},
             Some(k) if !from.any(|e| mentions(lt, e).contains(name)) => {
                 let old = lt.bindings[k].span
                 let (line, _) = diag.line_col(lt.files, old.file, old.lo)
