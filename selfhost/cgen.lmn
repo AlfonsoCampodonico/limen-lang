@@ -1587,6 +1587,10 @@ fn rhs_into(mut self: Cg, ind: Str, dst: Str, t: types.Ty, r: ir.Rhs) {
                     self.line(ind, "w_current()->hold += (int)({n});")
                     self.set(ind, dst, "0")
                 },
+                ("limen_yield", []) => {
+                    self.line(ind, "w_yield();")
+                    self.set(ind, dst, "0")
+                },
                 ("limen_eprint", [x]) => {
                     self.line(ind, "Cap_eprint({x}, true);")
                     self.set(ind, dst, "0")
