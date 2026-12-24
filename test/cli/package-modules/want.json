@@ -1,0 +1,86 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "runs",
+      "run": [
+        "limen",
+        "run",
+        "app/main.lmn"
+      ],
+      "exit": 0,
+      "stdout": "photos.k 2021\n2023 eu-k\n"
+    },
+    {
+      "name": "beside-its-own",
+      "run": [
+        "limen",
+        "run",
+        "app/both.lmn"
+      ],
+      "exit": 0,
+      "stdout": "1 2\n"
+    },
+    {
+      "name": "private",
+      "run": [
+        "limen",
+        "check",
+        "app/private.lmn"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "cannot find module `cloud/hidden`",
+        "package `cloud` keeps `hidden` to itself: `modules` in [package] of",
+        "lists `s3`, `util/dates`"
+      ]
+    },
+    {
+      "name": "no-package",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "app/none.lmn"
+      ],
+      "codes": [
+        "E0401"
+      ]
+    },
+    {
+      "write": {
+        "app/limen.toml": "[package]\nname = \"app\"\n\n[dependencies]\ncloud = { path = \"../cloud\" }\n"
+      }
+    },
+    {
+      "name": "caps-of-the-module",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "app/main.lmn"
+      ],
+      "codes": [
+        "E0320"
+      ]
+    },
+    {
+      "write": {
+        "app/limen.toml": "[package]\nname = \"app\"\n\n[dependencies]\ncloud = { path = \"../cloud\", caps = [\"stdout\"] }\n",
+        "cloud/limen.toml": "[package]\nname = \"cloud\"\nmodules = [\"s3.lmn\"]\n"
+      }
+    },
+    {
+      "name": "not-a-module",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "app/main.lmn"
+      ],
+      "codes": [
+        "E0321"
+      ]
+    }
+  ]
+}

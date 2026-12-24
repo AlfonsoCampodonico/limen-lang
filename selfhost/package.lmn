@@ -41,6 +41,8 @@ pub struct Manifest {
     pub name: Str,
     // the path it was read from
     pub path: Str,
+    // the modules besides NAME.lmn that whoever depends on it may use
+    pub modules: List[Str],
     pub deps: List[Dep],
     // the program's own grants: (kind, value) as `--grant KIND=VALUE`
     // would give them, an fs directory made relative to the manifest
@@ -93,6 +95,14 @@ pub struct Dep {
     pub listed: Bool,
     pub by: List[Str],
     pub needs: List[Str],
+    // the modules its own limen.toml lets others use, as `use NAME/MODULE`
+    pub modules: List[Str],
+}
+
+// What counts of a package's own limen.toml in a program that uses it.
+pub struct Package {
+    pub deps: List[Dep],
+    pub modules: List[Str],
 }
 
 // A dependency fetched with git: the repository and the revision, written
@@ -395,7 +405,7 @@ pub fn tables(file: Int, src: Str) -> Result[List[Table], diag.Diag] {
 pub fn parse(file: Int, path: Str, src: Str) -> Result[Manifest, diag.Diag] {
     let dir = paths.dirname(path)
     let bad = |span: ast.Span, message: Str| diag.error("E0321", span, message)
-    let mut m = Manifest { name: "", path, deps: [], grants: [], tests: [], trust: [], embed_roots: [], pkg_caps: [], app: no_app() }
+    let mut m = Manifest { name: "", path, modules: [], deps: [], grants: [], tests: [], trust: [], embed_roots: [], pkg_caps: [], app: no_app() }
     let mut has_roots = false
     for t in tables(file, src)? {
         let known = t.name == "" || ["package", "dependencies", "grants", "test", "trust", "caps", "embed", "app"].contains(t.name)
@@ -414,6 +424,10 @@ pub fn parse(file: Int, path: Str, src: Str) -> Result[Manifest, diag.Diag] {
                 ("package", VStr(v)) if k.name == "limen" => {
                     check_limen(v, k.span, "this package")?
                     m
+                },
+                ("package", VArr(ms)) if k.name == "modules" => {
+                    check_modules(ms, k.span)?
+                    { m with modules: ms }
                 },
                 ("package", _) => {
                     return Err(bad(k.span, "unknown or malformed key in [package]"))
@@ -493,11 +507,11 @@ pub fn parse(file: Int, path: Str, src: Str) -> Result[Manifest, diag.Diag] {
     Ok(m)
 }
 
-// The [dependencies] of a package's own limen.toml, `src` at `path`, file
-// number `file`. The rest of it counts for nothing in a program that uses
+// The [dependencies] and the public modules of a package's own limen.toml,
+// `src` at `path`, file number `file`. The rest of it counts for nothing in a program that uses
 // the package, so what this compiler does not know there is skipped; only
 // embed roots are refused, since only the program can declare them.
-pub fn parse_package(name: Str, file: Int, path: Str, src: Str) -> Result[List[Dep], diag.Diag] {
+pub fn parse_package(name: Str, file: Int, path: Str, src: Str) -> Result[Package, diag.Diag] {
     let all = tables(file, src)?
     match all.find(|t| t.name == "embed" && !t.array) {
         Some(t) => {
@@ -505,12 +519,17 @@ pub fn parse_package(name: Str, file: Int, path: Str, src: Str) -> Result[List[D
         },
         None => {},
     }
+    let mut modules: List[Str] = []
     // its edition counts, since its files are checked under it
     for t in all.filter(|t| t.name == "package" && !t.array) {
         for k in t.keys {
             match k.value {
                 VStr(e) if k.name == "edition" => check_edition(e, k.span)?,
                 VStr(v) if k.name == "limen" => check_limen(v, k.span, "dependency `{name}`")?,
+                VArr(ms) if k.name == "modules" => {
+                    check_modules(ms, k.span)?
+                    modules = ms
+                },
                 _ => {},
             }
         }
@@ -525,7 +544,22 @@ pub fn parse_package(name: Str, file: Int, path: Str, src: Str) -> Result[List[D
             deps.push(dep)
         }
     }
-    Ok(deps)
+    Ok(Package { deps, modules })
+}
+
+// `modules = ["NAME", ...]` in [package]: files of the package by their
+// path from its root, without .lmn, each once.
+fn check_modules(ms: List[Str], span: ast.Span) -> Result[(), diag.Diag] {
+    let word = |s: Str| s != "" && s.bytes().all(|c| c == 95 || c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 48 && c <= 57)
+    for (i, m) in ms.with_index() {
+        if !m.split("/").all(word) {
+            return Err(diag.error("E0321", span, "`{m}` is not a module; write its path from the package's root without .lmn, as \"s3\" for s3.lmn"))
+        }
+        if ms.take(i).contains(m) {
+            return Err(diag.error("E0321", span, "module `{m}` is listed twice"))
+        }
+    }
+    Ok(())
 }
 
 // The editions this compiler checks, oldest first (SPEC.md section 20). A
@@ -652,7 +686,7 @@ fn dependency(name: Str, value: Value, span: ast.Span, dir: Str, own: Bool) -> R
             return Err(bad("unknown dependency field `{f.0}`"))
         }
     }
-    Ok(Dep { name, dir, caps, span, git, listed: own, by: [], needs: [] })
+    Ok(Dep { name, dir, caps, span, git, listed: own, by: [], needs: [], modules: [] })
 }
 
 // The string field `f` of a dependency, if it has one.
