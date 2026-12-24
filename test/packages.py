@@ -608,7 +608,7 @@ for name, caps, why in [("http", ["net", "listen", "clock"], "server time limits
                         ("websocket", ["net", "rand"], "a client's masks"),
                         ("crypto", ["rand"], "keys and nonces"),
                         ("redis", ["net"], ""),
-                        ("kube", ["net", "fs", "env", "exec", "clock"], "the service account and the API server's address, a kubeconfig's exec plugin"),
+                        ("kube", ["net", "fs", "env", "exec", "clock", "rand"], "the service account and the API server's address, a kubeconfig's exec plugin, the wait before a watch is tried again"),
                         ("http2", ["net", "listen", "clock"], "the server, deadlines"),
                         ("quic", ["net", "listen", "clock", "rand"], "timers, keys and ids"),
                         ("http3", ["net", "listen", "clock", "rand"], "as quic, which it runs on"),

@@ -147,28 +147,22 @@ fn name_of(v: json.Value) -> Option[Str] {
 }
 
 // Send the key of the Database that each change to the collection at `path`
-// is about. A request that fails is made again after 2 s, from where it was.
+// is about, for good.
 fn watch(o: reconcile.Operator, mut k: kube.Client, path: Str, about: fn(json.Value) -> Option[Str], keys: Chan[Str]) {
     let mut c = kube.cursor(path)
-    while true {
-        let r = k.follow(mut c, |change| {
-            let objects = match change {
-                kube.Listed(items) => items,
-                kube.Added(x) | kube.Modified(x) | kube.Deleted(x) => [x],
-            }
-            for x in objects {
-                let ns = x.get("metadata").flat_map(|m| m.get("namespace")).flat_map(|n| n.as_str())
-                if let (Some(ns), Some(name)) = (ns, about(x)) {
-                    keys.send("{ns}/{name}")
-                }
-            }
-            true
-        })
-        if let Err(e) = r {
-            (o.log)("watch {path}: {e.message()}")
+    k.keep_following(mut c, o.clock, o.rand, o.log, |change| {
+        let objects = match change {
+            kube.Listed(items) => items,
+            kube.Added(x) | kube.Modified(x) | kube.Deleted(x) => [x],
         }
-        o.clock.sleep(2s)
-    }
+        for x in objects {
+            let ns = x.get("metadata").flat_map(|m| m.get("namespace")).flat_map(|n| n.as_str())
+            if let (Some(ns), Some(name)) = (ns, about(x)) {
+                keys.send("{ns}/{name}")
+            }
+        }
+        true
+    })
 }
 
 // Logs what went wrong with a part, and not each start and stop.
