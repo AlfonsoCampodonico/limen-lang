@@ -2210,7 +2210,10 @@ static void ui_side(Win *w, int at, char **f, int n) {
   /* what is written goes with its row, and the program says where it is */
   if (w->namer && gtk_list_box_row_get_index(GTK_LIST_BOX_ROW(gtk_widget_get_ancestor(w->namer, GTK_TYPE_LIST_BOX_ROW))) >= n) ui_unname(w);
   for (GtkListBoxRow *row; (row = gtk_list_box_get_row_at_index(GTK_LIST_BOX(w->side), n));) gtk_list_box_remove(GTK_LIST_BOX(w->side), GTK_WIDGET(row));
-  gtk_list_box_select_row(GTK_LIST_BOX(w->side), at >= 0 ? gtk_list_box_get_row_at_index(GTK_LIST_BOX(w->side), at) : NULL);
+  /* one that cannot be selected would leave a section that was pressed so, and
+     it could not be pressed again */
+  GtkListBoxRow *chosen = at >= 0 ? gtk_list_box_get_row_at_index(GTK_LIST_BOX(w->side), at) : NULL;
+  gtk_list_box_select_row(GTK_LIST_BOX(w->side), chosen && gtk_list_box_row_get_selectable(chosen) ? chosen : NULL);
 }
 
 /* ---------- windows ---------- */
