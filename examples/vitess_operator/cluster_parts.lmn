@@ -1,0 +1,467 @@
+// What a VitessCluster asks for, and the Kubernetes objects it is made of:
+//
+//   NAME-etcd       a StatefulSet, the topology store
+//   NAME-vtctld     a Deployment, Vitess's control server
+//   NAME-vtorc      a Deployment, which promotes a replica when a primary dies
+//   NAME-s0, -s1..  a StatefulSet for each shard: MySQL with a vttablet beside it
+//   NAME            a Deployment and a Service, the vtgates applications connect to
+//   NAME-app        a Secret with where to connect and as whom
+use base64
+use cluster
+use hex
+use json
+use k8s
+use secret
+
+pub struct Asked {
+    pub namespace: Str,
+    pub name: Str,
+    pub uid: Str,
+    pub generation: Int,
+    pub keyspace: Str,
+    // their names, which are their ranges of keyspace ids
+    pub shards: List[Str],
+    pub tablets: Int,
+    pub routers: Int,
+    pub topology_servers: Int,
+    pub image: Str,
+    pub topology_image: Str,
+    pub storage: cluster.VitessClusterSpecStorage,
+    pub mysql_resources: cluster.VitessClusterSpecMysqlResources,
+    pub vschema: Option[json.Value],
+    pub drops: Bool,
+    pub status: Option[cluster.VitessClusterStatus],
+}
+
+pub fn asked(c: cluster.VitessCluster) -> Result[Asked, Str] {
+    let meta = c.metadata ?? { return Err("no metadata") }
+    let s = c.spec
+    Ok(Asked {
+        namespace: meta.namespace ?? { return Err("no namespace") },
+        name: meta.name ?? { return Err("no name") },
+        uid: meta.uid ?? "",
+        generation: meta.generation ?? 0,
+        keyspace: "{s.keyspace}",
+        shards: shard_names(s.shards ?? 2),
+        tablets: match s.tablets {
+            Some(n) => n + 0,
+            None => 3,
+        },
+        routers: match s.routers {
+            Some(n) => n + 0,
+            None => 2,
+        },
+        topology_servers: s.topology_servers ?? 3,
+        image: s.image ?? "vitess/lite:v24.0.6",
+        topology_image: s.topology_image ?? "gcr.io/etcd-development/etcd:v3.5.21",
+        storage: s.storage ?? cluster.vitess_cluster_spec_storage(),
+        mysql_resources: s.mysql_resources ?? cluster.vitess_cluster_spec_mysql_resources(),
+        vschema: s.vschema,
+        drops: s.deletion_policy == Some("Delete"),
+        status: c.status,
+    })
+}
+
+// `n` equal ranges of the first byte of a keyspace id, as Vitess names
+// them: 2 is -80 and 80-, and 1 is `-`, all of it. `n` is a power of two up
+// to 16, as the CustomResourceDefinition says.
+pub fn shard_names(n: Int) -> List[Str] {
+    let width = 256 / n
+    let bound = |i: Int| if i == 0 || i == n { "" } else { hex.encode(bytes([i * width])) }
+    (0..<n).map(|i| "{bound(i)}-{bound(i + 1)}")
+}
+
+pub fn key(a: Asked) -> Str {
+    "{a.namespace}/{a.name}"
+}
+
+pub fn manager() -> Str {
+    "limen-vitess-operator"
+}
+
+// The one cell: a Vitess cell is a place that fails as one, such as a zone.
+pub fn cell() -> Str {
+    "zone1"
+}
+
+pub fn cluster_label() -> Str {
+    "limen.dev/vitess"
+}
+
+pub fn part_label() -> Str {
+    "limen.dev/vitess-part"
+}
+
+pub fn shard_name(a: Asked, i: Int) -> Str {
+    "{a.name}-s{i}"
+}
+
+pub fn etcd_address(a: Asked) -> Str {
+    "{a.name}-etcd.{a.namespace}.svc:2379"
+}
+
+pub fn vtctld_address(a: Asked) -> Str {
+    "{a.name}-vtctld.{a.namespace}.svc:15999"
+}
+
+pub fn address(a: Asked) -> Str {
+    "{a.name}.{a.namespace}.svc:3306"
+}
+
+pub fn secret_name(a: Asked) -> Str {
+    "{a.name}-app"
+}
+
+// ---------- the pieces of an object ----------
+
+fn labels(a: Asked, part: Str) -> Map[Str, Str] {
+    let mut m = map()
+    m["app.kubernetes.io/managed-by"] = manager()
+    m[cluster_label()] = a.name
+    m[part_label()] = part
+    m
+}
+
+fn meta(a: Asked, name: Str, part: Str) -> Option[k8s.ObjectMeta] {
+    Some(k8s.object_meta(
+        name: Some(name),
+        namespace: Some(a.namespace),
+        labels: Some(labels(a, part)),
+        owner_references: Some([k8s.owner_reference("limen.dev/v1", "VitessCluster", a.name, a.uid, controller: Some(true))]),
+    ))
+}
+
+fn selector(a: Asked, part: Str) -> k8s.LabelSelector {
+    let mut m = map()
+    m[cluster_label()] = a.name
+    m[part_label()] = part
+    k8s.label_selector(match_labels: Some(m))
+}
+
+fn amounts(of: List[(Str, Str)]) -> Option[Map[Str, Str]] {
+    let mut m = map()
+    for (k, v) in of {
+        m[k] = v
+    }
+    Some(m)
+}
+
+fn http_probe(path: Str, port: Int, every: Int, failures: Int) -> Option[k8s.Probe] {
+    Some(k8s.probe(http_get: Some(k8s.http_get_action(k8s.port(port), path: Some(path))), period_seconds: Some(every), timeout_seconds: Some(5), failure_threshold: Some(failures)))
+}
+
+fn field_env(name: Str, field: Str) -> k8s.EnvVar {
+    k8s.env_var(name, value_from: Some(k8s.env_var_source(field_ref: Some(k8s.object_field_selector(field)))))
+}
+
+fn unprivileged() -> Option[k8s.SecurityContext] {
+    Some(k8s.security_context(allow_privilege_escalation: Some(false), capabilities: Some(k8s.capabilities(drop: Some(["ALL"])))))
+}
+
+// The pods of a part, kept apart on different nodes where there are enough.
+fn template(a: Asked, part: Str, user: Int, containers: List[k8s.Container], volumes: List[k8s.Volume], grace: Int) -> k8s.PodTemplateSpec {
+    let apart = k8s.weighted_pod_affinity_term(k8s.pod_affinity_term("kubernetes.io/hostname", label_selector: Some(selector(a, part))), 100)
+    k8s.pod_template_spec(
+        metadata: Some(k8s.object_meta(labels: Some(labels(a, part)))),
+        spec: Some(k8s.pod_spec(
+            containers,
+            volumes: if volumes.is_empty() { None } else { Some(volumes) },
+            affinity: Some(k8s.affinity(pod_anti_affinity: Some(k8s.pod_anti_affinity(preferred_during_scheduling_ignored_during_execution: Some([apart]))))),
+            automount_service_account_token: Some(false),
+            enable_service_links: Some(false),
+            security_context: Some(k8s.pod_security_context(
+                run_as_non_root: Some(true),
+                run_as_user: Some(user),
+                run_as_group: Some(user),
+                fs_group: Some(user),
+                seccomp_profile: Some(k8s.seccomp_profile("RuntimeDefault")),
+            )),
+            termination_grace_period_seconds: Some(grace),
+        )),
+    )
+}
+
+fn service(a: Asked, name: Str, part: Str, ports: List[(Str, Int)], headless: Bool) -> k8s.Service {
+    k8s.service(
+        metadata: meta(a, name, part),
+        spec: Some(k8s.service_spec(
+            cluster_ip: if headless { Some("None") } else { None },
+            // Vitess and etcd find each other before they are ready
+            publish_not_ready_addresses: if headless { Some(true) } else { None },
+            selector: selector(a, part).match_labels,
+            ports: Some(ports.map(|p| k8s.service_port(p.1, name: Some(p.0), target_port: Some(k8s.port(p.1))))),
+        )),
+    )
+}
+
+fn disk(size: Str, class_name: Option[Str]) -> k8s.PersistentVolumeClaim {
+    k8s.persistent_volume_claim(
+        metadata: Some(k8s.object_meta(name: Some("data"))),
+        spec: Some(k8s.persistent_volume_claim_spec(
+            access_modes: Some(["ReadWriteOnce"]),
+            storage_class_name: class_name,
+            resources: Some(k8s.volume_resource_requirements(requests: amounts([("storage", size)]))),
+        )),
+    )
+}
+
+fn retention(a: Asked) -> k8s.StatefulSetPersistentVolumeClaimRetentionPolicy {
+    k8s.stateful_set_persistent_volume_claim_retention_policy(when_deleted: Some(if a.drops { "Delete" } else { "Retain" }), when_scaled: Some("Retain"))
+}
+
+fn at_most_one_away(a: Asked, name: Str, part: Str) -> json.Value {
+    json.to_value(k8s.pod_disruption_budget(
+        metadata: meta(a, name, part),
+        spec: Some(k8s.pod_disruption_budget_spec(max_unavailable: Some(k8s.port(1)), selector: Some(selector(a, part)))),
+    ))
+}
+
+// ---------- the topology store ----------
+
+pub fn topology(a: Asked) -> List[json.Value] {
+    let name = "{a.name}-etcd"
+    let peers = "{name}-peers.{a.namespace}.svc"
+    let all = (0..<a.topology_servers).map(|i| "{name}-{i}=http://{name}-{i}.{peers}:2380").join(",")
+    let etcd = k8s.container(
+        "etcd",
+        image: Some(a.topology_image),
+        command: Some([
+            "/usr/local/bin/etcd",
+            "--name=$(POD_NAME)",
+            "--data-dir=/data/etcd",
+            "--listen-client-urls=http://0.0.0.0:2379",
+            "--advertise-client-urls=http://$(POD_NAME).{peers}:2379",
+            "--listen-peer-urls=http://0.0.0.0:2380",
+            "--initial-advertise-peer-urls=http://$(POD_NAME).{peers}:2380",
+            "--listen-metrics-urls=http://0.0.0.0:2381",
+            "--initial-cluster={all}",
+            "--initial-cluster-token={a.uid}",
+            "--initial-cluster-state=new",
+            "--auto-compaction-retention=1",
+        ]),
+        env: Some([field_env("POD_NAME", "metadata.name")]),
+        ports: Some([k8s.container_port(2379, name: Some("client")), k8s.container_port(2380, name: Some("peer"))]),
+        readiness_probe: http_probe("/health", 2381, 5, 3),
+        security_context: unprivileged(),
+        resources: Some(k8s.resource_requirements(requests: amounts([("cpu", "50m"), ("memory", "64Mi")]), limits: amounts([("memory", "512Mi")]))),
+        volume_mounts: Some([k8s.volume_mount("/data", "data")]),
+    )
+    [
+        json.to_value(service(a, "{name}-peers", "etcd", [("client", 2379), ("peer", 2380)], true)),
+        json.to_value(service(a, name, "etcd", [("client", 2379)], false)),
+        at_most_one_away(a, name, "etcd"),
+        json.to_value(k8s.stateful_set(
+            metadata: meta(a, name, "etcd"),
+            spec: Some(k8s.stateful_set_spec(
+                selector(a, "etcd"),
+                template(a, "etcd", 1000, [etcd], [], 30),
+                service_name: Some("{name}-peers"),
+                replicas: Some(a.topology_servers),
+                pod_management_policy: Some("Parallel"),
+                persistent_volume_claim_retention_policy: Some(retention(a)),
+                volume_claim_templates: Some([disk("2Gi", a.storage.class_name)]),
+            )),
+        )),
+    ]
+}
+
+fn topology_flags(a: Asked) -> List[Str] {
+    ["--topo-implementation=etcd2", "--topo-global-server-address={etcd_address(a)}", "--topo-global-root=/vitess/global"]
+}
+
+// ---------- the servers without a disk ----------
+
+fn vitess(a: Asked, program: Str, flags: List[Str], ports: List[(Str, Int)], ready: Str, memory: Str) -> k8s.Container {
+    let web = ports[0].1
+    k8s.container(
+        program,
+        image: Some(a.image),
+        command: Some(["/vt/bin/{program}"] + topology_flags(a) + ["--port={web}", "--log-format=text"] + flags),
+        ports: Some(ports.map(|p| k8s.container_port(p.1, name: Some(p.0)))),
+        readiness_probe: http_probe(ready, web, 3, 3),
+        liveness_probe: http_probe("/debug/liveness", web, 20, 6),
+        security_context: unprivileged(),
+        resources: Some(k8s.resource_requirements(requests: amounts([("cpu", "50m"), ("memory", "128Mi")]), limits: amounts([("memory", memory)]))),
+    )
+}
+
+fn deployment(a: Asked, name: Str, part: Str, replicas: Int, c: k8s.Container, volumes: List[k8s.Volume], grace: Int) -> json.Value {
+    json.to_value(k8s.deployment(metadata: meta(a, name, part), spec: Some(k8s.deployment_spec(selector(a, part), template(a, part, 999, [c], volumes, grace), replicas: Some(replicas)))))
+}
+
+pub fn control(a: Asked) -> List[json.Value] {
+    let name = "{a.name}-vtctld"
+    let c = vitess(a, "vtctld", ["--grpc-port=15999", "--service-map=grpc-vtctld"], [("web", 15000), ("grpc", 15999)], "/debug/health", "512Mi")
+    [
+        json.to_value(service(a, name, "vtctld", [("web", 15000), ("grpc", 15999)], false)),
+        deployment(a, name, "vtctld", 1, c, [], 30),
+    ]
+}
+
+// Two, so that one is there when the other's node goes with a primary: a
+// lock in the topology store keeps them from repairing a shard at once.
+pub fn failover(a: Asked) -> List[json.Value] {
+    let flags = ["--cell={cell()}", "--instance-poll-time=1s", "--topo-information-refresh-duration=5s", "--recovery-poll-duration=1s"]
+    [deployment(a, "{a.name}-vtorc", "vtorc", 2, vitess(a, "vtorc", flags, [("web", 16000)], "/debug/health", "256Mi"), [], 30)]
+}
+
+pub fn router_service(a: Asked) -> json.Value {
+    json.to_value(service(a, a.name, "vtgate", [("mysql", 3306), ("web", 15001), ("grpc", 15991)], false))
+}
+
+pub fn routers(a: Asked) -> List[json.Value] {
+    let flags = [
+        "--cell={cell()}",
+        "--cells-to-watch={cell()}",
+        "--tablet-types-to-wait=PRIMARY",
+        "--service-map=grpc-vtgateservice",
+        "--grpc-port=15991",
+        "--mysql-server-port=3306",
+        "--mysql-auth-server-impl=static",
+        "--mysql-auth-server-static-file=/etc/users/users.json",
+        "--mysql-auth-static-reload-interval=30s",
+        // statements wait while a shard changes its primary, also when it
+        // did so half a minute ago: Vitess's own minute is longer than there
+        // is between two changes when a cluster is updated after a failover
+        "--enable-buffer",
+        "--buffer-window=15s",
+        "--buffer-max-failover-duration=30s",
+        "--buffer-min-time-between-failovers=30s",
+        "--mysql-server-drain-onterm",
+        "--onterm-timeout=20s",
+    ]
+    // applications may change the VSchema when this resource does not hold it
+    let own = if a.vschema.is_none() { ["--vschema-ddl-authorized-users=%"] } else { [] }
+    let base = vitess(a, "vtgate", flags + own, [("web", 15001), ("grpc", 15991), ("mysql", 3306)], "/debug/health", "1Gi")
+    let c = { base with volume_mounts: Some([k8s.volume_mount("/etc/users", "users", read_only: Some(true))]) }
+    let users = k8s.volume("users", secret: Some(k8s.secret_volume_source(secret_name: Some(secret_name(a)), items: Some([k8s.key_to_path("users.json", "users.json")]))))
+    [at_most_one_away(a, a.name, "vtgate"), deployment(a, a.name, "vtgate", a.routers, c, [users], 40)]
+}
+
+// ---------- the shards ----------
+
+fn shard_part(i: Int) -> Str {
+    "shard-{i}"
+}
+
+// The first of the numbers that name a shard's tablets, which are also
+// their MySQL server ids: 100 for the first shard, 200 for the second.
+pub fn first_uid(i: Int) -> Int {
+    (i + 1) * 100
+}
+
+pub fn shard(a: Asked, i: Int) -> List[json.Value] {
+    let name = shard_name(a, i)
+    let part = shard_part(i)
+    let both = [k8s.volume_mount("/vt/vtdataroot", "data"), k8s.volume_mount("/vt/socket", "socket")]
+    let env = [field_env("POD_NAME", "metadata.name"), k8s.env_var("VTDATAROOT", value: Some("/vt/vtdataroot"))]
+    // MySQL takes a lock file for a live server when its process id is in
+    // use again, as it is in a container started again: they go first. Half
+    // of what it may use is for its cache of the tables.
+    let mysql_script = "uid=$(({first_uid(i)} + $\{POD_NAME##*-}))
+rm -f /vt/socket/* /vt/vtdataroot/vt_*/mysql.sock*
+export EXTRA_MY_CNF=/vt/socket/extra.cnf
+: > $EXTRA_MY_CNF
+if [ -n \"$MYSQL_MEMORY\" ]; then echo \"innodb_buffer_pool_size=$((MYSQL_MEMORY / 2))\" > $EXTRA_MY_CNF; fi
+exec /vt/bin/mysqlctld --tablet-uid=$uid --mysql-port=3306 --socket-file=/vt/socket/mysqlctl.sock --init-db-sql-file=/vt/config/init_db.sql --log-format=text
+"
+    let limited = (a.mysql_resources.limits ?? map()).get("memory").is_some()
+    let memory = k8s.env_var("MYSQL_MEMORY", value_from: Some(k8s.env_var_source(resource_field_ref: Some(k8s.resource_field_selector("limits.memory", container_name: Some("mysqld"))))))
+    let mysqld = k8s.container(
+        "mysqld",
+        image: Some(a.image),
+        command: Some(["bash", "-c", mysql_script]),
+        env: Some(if limited { env + [memory] } else { env }),
+        ports: Some([k8s.container_port(3306, name: Some("mysql"))]),
+        security_context: unprivileged(),
+        resources: Some(k8s.resource_requirements(requests: a.mysql_resources.requests, limits: a.mysql_resources.limits)),
+        volume_mounts: Some(both),
+    )
+    let flags = topology_flags(a) + [
+        "--tablet-path={cell()}-$uid",
+        "--tablet-hostname=$POD_NAME.{a.name}-tablets.{a.namespace}.svc",
+        "--init-keyspace={a.keyspace}",
+        "--init-shard={a.shards[i]}",
+        "--init-tablet-type=replica",
+        "--mysqlctl-socket=/vt/socket/mysqlctl.sock",
+        "--port=15002",
+        "--grpc-port=16002",
+        "--service-map=grpc-queryservice,grpc-tabletmanager,grpc-updatestream",
+        "--health-check-interval=5s",
+        "--log-format=text",
+    ]
+    let tablet_script = "uid=$(({first_uid(i)} + $\{POD_NAME##*-}))
+until [ -S /vt/socket/mysqlctl.sock ]; do sleep 0.2; done
+exec /vt/bin/vttablet {flags.join(" ")}
+"
+    let vttablet = k8s.container(
+        "vttablet",
+        image: Some(a.image),
+        command: Some(["bash", "-c", tablet_script]),
+        env: Some(env),
+        ports: Some([k8s.container_port(15002, name: Some("web")), k8s.container_port(16002, name: Some("grpc"))]),
+        readiness_probe: http_probe("/debug/health", 15002, 3, 3),
+        // it waits for MySQL, which takes a while to make its files
+        startup_probe: http_probe("/debug/liveness", 15002, 5, 60),
+        liveness_probe: http_probe("/debug/liveness", 15002, 20, 6),
+        security_context: unprivileged(),
+        resources: Some(k8s.resource_requirements(requests: amounts([("cpu", "50m"), ("memory", "128Mi")]), limits: amounts([("memory", "1Gi")]))),
+        volume_mounts: Some(both),
+    )
+    [
+        at_most_one_away(a, name, part),
+        json.to_value(k8s.stateful_set(
+            metadata: meta(a, name, part),
+            spec: Some(k8s.stateful_set_spec(
+                selector(a, part),
+                template(a, part, 999, [mysqld, vttablet], [k8s.volume("socket", empty_dir: Some(k8s.empty_dir_volume_source()))], 60),
+                service_name: Some("{a.name}-tablets"),
+                replicas: Some(a.tablets),
+                pod_management_policy: Some("Parallel"),
+                // the operator deletes the pods to start again itself, the
+                // primary last
+                update_strategy: Some(k8s.stateful_set_update_strategy(type: Some("OnDelete"))),
+                persistent_volume_claim_retention_policy: Some(retention(a)),
+                volume_claim_templates: Some([disk(a.storage.size ?? "10Gi", a.storage.class_name)]),
+            )),
+        )),
+    ]
+}
+
+// The names of all the shards' pods: POD.NAME-tablets.NAMESPACE.svc.
+pub fn tablet_service(a: Asked) -> json.Value {
+    let s = service(a, "{a.name}-tablets", "tablets", [("mysql", 3306), ("grpc", 16002)], true)
+    // the cluster's pods, whatever their part: only the shards' StatefulSets
+    // say this is their Service
+    let mut any = map()
+    any[cluster_label()] = a.name
+    json.to_value({ s with spec: s.spec.map(|x| { x with selector: Some(any) }) })
+}
+
+// ---------- the Secret ----------
+
+pub fn app_secret(a: Asked, password: secret.Secret[Str]) -> k8s.Secret {
+    let pw = password.reveal()
+    let host = "{a.name}.{a.namespace}.svc"
+    let users = json.stringify(json.Obj([json.field(a.keyspace, json.Arr([json.Obj([
+        json.field("Password", json.Str(pw)),
+        json.field("UserData", json.Str(a.keyspace)),
+    ])]))]))
+    let data = [
+        ("host", host),
+        ("port", "3306"),
+        ("database", a.keyspace),
+        ("username", a.keyspace),
+        ("password", pw),
+        ("url", "mysql://{a.keyspace}:{pw}@{host}:3306/{a.keyspace}"),
+        ("users.json", users),
+    ]
+    k8s.secret(metadata: meta(a, secret_name(a), "app"), type: Some("Opaque"), data: amounts(data.map(|d| (d.0, base64.encode_str(d.1)))))
+}
+
+test "shards are named by their ranges" {
+    assert_eq(shard_names(1), ["-"])
+    assert_eq(shard_names(2), ["-80", "80-"])
+    assert_eq(shard_names(4), ["-40", "40-80", "80-c0", "c0-"])
+    assert_eq(shard_names(16)[15], "f0-")
+}

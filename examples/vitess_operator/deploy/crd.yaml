@@ -1,0 +1,152 @@
+# The custom resource the operator serves. `limen gen deploy/crd.yaml
+# -o cluster.lmn` writes its types: run it again after a change here.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: vitessclusters.limen.dev
+spec:
+  group: limen.dev
+  scope: Namespaced
+  names:
+    kind: VitessCluster
+    plural: vitessclusters
+    singular: vitesscluster
+    shortNames: [vtc]
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - { name: Keyspace, type: string, jsonPath: .spec.keyspace }
+        - { name: Shards, type: string, jsonPath: .status.shardsReady }
+        - { name: Ready, type: string, jsonPath: '.status.conditions[?(@.type=="Ready")].status' }
+        - { name: Reason, type: string, jsonPath: '.status.conditions[?(@.type=="Ready")].reason' }
+        - { name: Age, type: date, jsonPath: .metadata.creationTimestamp }
+      schema:
+        openAPIV3Schema:
+          type: object
+          description: A MySQL database split over shards by Vitess, with its routers, its topology store and failover.
+          required: [spec]
+          x-kubernetes-validations:
+            # its Services and pods are named after it, with up to 24 letters more
+            - rule: self.metadata.name.size() <= 30
+              message: the name is longer than 30 characters
+          properties:
+            spec:
+              type: object
+              required: [keyspace]
+              properties:
+                keyspace:
+                  type: string
+                  description: The name of the database, as applications see it.
+                  pattern: '^[a-z][a-z0-9_]*$'
+                  maxLength: 20
+                  x-kubernetes-validations:
+                    - rule: self == oldSelf
+                      message: keyspace cannot change; make another VitessCluster
+                shards:
+                  type: integer
+                  description: How many shards the database is split over, each with its share of the rows.
+                  enum: [1, 2, 4, 8, 16]
+                  default: 2
+                  x-kubernetes-validations:
+                    - rule: self == oldSelf
+                      message: shards cannot change yet; the operator does not move rows between shards
+                tablets:
+                  type: integer
+                  description: How many MySQL servers a shard has, one of them its primary. A write waits until a second one has it.
+                  minimum: 3
+                  maximum: 9
+                  default: 3
+                  x-kubernetes-validations:
+                    - rule: self >= oldSelf
+                      message: tablets can only grow
+                routers:
+                  type: integer
+                  description: How many vtgates, which applications connect to, there are.
+                  minimum: 1
+                  maximum: 100
+                  default: 2
+                topologyServers:
+                  type: integer
+                  description: How many etcd servers keep the topology. With three, one may be away.
+                  enum: [1, 3, 5]
+                  default: 3
+                  x-kubernetes-validations:
+                    - rule: self == oldSelf
+                      message: topologyServers cannot change
+                image:
+                  type: string
+                  description: The Vitess image, which holds MySQL too. A change restarts one server of a shard at a time, its primary last.
+                  default: vitess/lite:v24.0.6
+                topologyImage:
+                  type: string
+                  description: The etcd image.
+                  default: gcr.io/etcd-development/etcd:v3.5.21
+                storage:
+                  type: object
+                  description: The disk of each MySQL server.
+                  default: {}
+                  properties:
+                    size:
+                      type: string
+                      default: 10Gi
+                      x-kubernetes-validations:
+                        - rule: self == oldSelf
+                          message: size cannot change here; grow the PersistentVolumeClaims
+                    className:
+                      type: string
+                      description: Its StorageClass. The cluster's default when left out.
+                mysqlResources:
+                  type: object
+                  description: What each MySQL server asks for and may use, as in a container's resources.
+                  default: { requests: { cpu: 100m, memory: 512Mi }, limits: { memory: 1Gi } }
+                  properties:
+                    requests: { type: object, additionalProperties: { type: string } }
+                    limits: { type: object, additionalProperties: { type: string } }
+                vschema:
+                  type: object
+                  description: How rows are spread over the shards, as Vitess's VSchema. The operator puts it back when it is changed elsewhere. Left alone when left out.
+                  x-kubernetes-preserve-unknown-fields: true
+                deletionPolicy:
+                  type: string
+                  description: Whether deleting this VitessCluster deletes the disks and their data, or leaves them.
+                  enum: [Retain, Delete]
+                  default: Retain
+            status:
+              type: object
+              properties:
+                observedGeneration: { type: integer }
+                shardsReady:
+                  type: string
+                  description: Shards with a primary and every server up, of all.
+                address: { type: string, description: Where applications connect. }
+                secretName: { type: string, description: 'The Secret with host, port, database, username, password and url.' }
+                shards:
+                  type: array
+                  x-kubernetes-list-type: map
+                  x-kubernetes-list-map-keys: [name]
+                  items:
+                    type: object
+                    required: [name, ready, tablets]
+                    properties:
+                      name: { type: string, description: 'Its range of keyspace ids, as Vitess writes it.' }
+                      primary: { type: string, description: The pod that takes its writes. }
+                      ready: { type: integer, description: How many of its servers are up. }
+                      tablets: { type: integer }
+                conditions:
+                  type: array
+                  x-kubernetes-list-type: map
+                  x-kubernetes-list-map-keys: [type]
+                  items:
+                    type: object
+                    required: [type, status, reason, message, lastTransitionTime]
+                    properties:
+                      type: { type: string }
+                      status: { type: string }
+                      reason: { type: string }
+                      message: { type: string }
+                      lastTransitionTime: { type: string, format: date-time }
+                      observedGeneration: { type: integer }

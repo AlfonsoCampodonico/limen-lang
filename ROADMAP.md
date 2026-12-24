@@ -321,6 +321,18 @@ kubeconfig.
   TCP connection has keep-alive probes. Also new for it: `k.patch`, the
   finalizer functions, `postgres.literal` and `postgres.password_verifier`.
   A client keeps its TLS connections open between requests (`http.Client`).
+- A third, `examples/vitess_operator` (done, first version): it runs MySQL
+  split over shards with Vitess, so it makes many kinds of objects, waits for
+  one before the next, asks another program over gRPC (`grpc` and `protobuf`
+  against vtctld), and starts servers again in an order of its own, each
+  shard's primary last. Tried in a k3s cluster with rows being written while
+  a primary was killed and while every server started again. Open in it:
+  backups, moving rows to more shards, TLS inside the cluster, and more than
+  one cell.
+- Open: a `net` grant names one host or all of them, so an operator that
+  talks to a Service in any namespace has to have `net=*` and narrow it with
+  `net.only`. A grant by port or by the end of a name (`*.svc:15999`) would
+  say what it needs.
 - Open: an `ExecClient` has no `wait_to_lead` and `keep_leading`.
 
 ## 0.9: installing and sharing

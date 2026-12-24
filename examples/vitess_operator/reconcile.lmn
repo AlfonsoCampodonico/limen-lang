@@ -1,0 +1,467 @@
+// One VitessCluster, brought in step: its objects, what Vitess is told
+// through vtctld, restarts after a change, and its status. Each pass does
+// what can be done now and says what it waits for.
+use base64
+use cluster
+use cluster_parts
+use hex
+use json
+use k8s
+use kube
+use secret
+use time
+use vtctld
+
+pub type Log = fn(Str) -> ()
+
+// What a reconciler needs. `net` is for the clusters' vtctlds.
+pub struct Operator {
+    pub log: Log,
+    pub net: Net,
+    pub rand: Rand,
+    pub clock: Clock,
+    // the pod's name, on the events it makes
+    pub identity: Str,
+}
+
+pub fn collection() -> Str {
+    "/apis/limen.dev/v1/vitessclusters"
+}
+
+// A cluster in sync is looked at again this often: a primary may have moved
+// with no change to any object. One that waits, sooner.
+fn resync() -> Int[ms] {
+    15s
+}
+
+fn soon() -> Int[ms] {
+    3s
+}
+
+struct State {
+    ready: Bool,
+    reason: Str,
+    message: Str,
+}
+
+fn waiting(reason: Str, message: Str) -> State {
+    State { ready: false, reason, message }
+}
+
+// Why a pass ended early.
+enum Stop {
+    // nothing to do before it changes: another's object, a VSchema that is wrong
+    Refused(Str),
+    // to be tried again
+    Failed_(Str),
+}
+
+pub fn reconcile(o: Operator, mut k: kube.Client, ns_name: Str) -> kube.Outcome {
+    match pass(o, mut k, ns_name) {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            (o.log)("{ns_name}: {e}")
+            kube.Retry
+        },
+    }
+}
+
+fn pass(o: Operator, mut k: kube.Client, ns_name: Str) -> Result[kube.Outcome, Str] {
+    let parts = ns_name.split("/")
+    let path = "/apis/limen.dev/v1/namespaces/{parts[0]}/vitessclusters/{parts[1]}"
+    let r = k.get(path)
+    if let Ok((404, _)) = r {
+        return Ok(kube.Synced)
+    }
+    let item = call("GET {path}", r)?
+    let c: cluster.VitessCluster = json.from_value(item).map_error(|e| "{path}: {e}")?
+    let a = cluster_parts.asked(c)?
+    // Kubernetes deletes what the cluster owns, and its disks as
+    // spec.deletionPolicy says
+    if kube.deleting(item) {
+        return Ok(kube.Synced)
+    }
+    let mut seen = a.status?.shards ?? []
+    match build(o, mut k, a, mut seen) {
+        Ok(s) => {
+            report(o, mut k, c, a, seen, s)?
+            Ok(kube.RequeueAfter(if s.ready { resync() } else { soon() }))
+        },
+        Err(Refused(why)) => {
+            report(o, mut k, c, a, seen, waiting("Refused", why))?
+            Ok(kube.RequeueAfter(1min))
+        },
+        Err(Failed_(why)) => {
+            report(o, mut k, c, a, seen, waiting("Error", why))?
+            Ok(kube.Retry)
+        },
+    }
+}
+
+// ---------- the objects ----------
+
+fn build(o: Operator, mut k: kube.Client, a: cluster_parts.Asked, mut seen: List[cluster.VitessClusterStatusShard]) -> Result[State, Stop] {
+    let vschema = match a.vschema {
+        Some(v) => Some(vtctld.vschema(v).map_error(|e| Refused(e))?),
+        None => None,
+    }
+    user(o, mut k, a)?
+    // the names first, so that they are known when the pods look for them
+    apply(mut k, a, [cluster_parts.tablet_service(a), cluster_parts.router_service(a)])?
+    apply(mut k, a, cluster_parts.topology(a))?
+    let etcd = replicas(mut k, a, "statefulsets", "{a.name}-etcd")?
+    if etcd * 2 <= a.topology_servers {
+        return Ok(waiting("TopologyStarting", "{etcd} of {a.topology_servers} etcd servers are up"))
+    }
+    apply(mut k, a, cluster_parts.control(a))?
+    if replicas(mut k, a, "deployments", "{a.name}-vtctld")? == 0 {
+        return Ok(waiting("ControlStarting", "vtctld is starting"))
+    }
+    // this cluster's vtctld alone, whatever else the operator can reach
+    let address = cluster_parts.vtctld_address(a)
+    let v = vtctld.connect(o.net.only(address), o.clock, address).map_error(|e| Failed_(e))?
+    defer v.close()
+    tell_vitess(o, v, a, vschema).map_error(|e| Failed_(e))?
+    for i in 0..<a.shards.len() {
+        apply(mut k, a, cluster_parts.shard(a, i))?
+    }
+    apply(mut k, a, cluster_parts.failover(a))?
+    let state = shards(o, mut k, v, a)?
+    seen.truncate(0)
+    for s in state {
+        seen.push(s.status)
+    }
+    let without = state.filter(|s| s.status.primary.is_none())
+    if !without.is_empty() {
+        return Ok(waiting("ShardsStarting", "no primary yet for {without.map(|s| s.status.name).join(", ")}"))
+    }
+    // the shards are changed before the routers: an old vtgate works with new
+    // vttablets, as Vitess's own upgrade order has it
+    let updating = state.filter(|s| !s.stale.is_empty())
+    if !updating.is_empty() {
+        for s in updating {
+            restart_one(o, mut k, v, a, s)?
+        }
+        let left = updating.map(|s| s.stale.len()).sum()
+        return Ok(waiting("Updating", "{left} MySQL servers are still to start again"))
+    }
+    apply(mut k, a, cluster_parts.routers(a))?
+    let down = state.filter(|s| s.status.ready < s.status.tablets)
+    if !down.is_empty() {
+        return Ok(waiting("ShardsDegraded", down.map(|s| "{s.status.name}: {s.status.ready} of {s.status.tablets} servers are up").join("; ")))
+    }
+    let up = replicas(mut k, a, "deployments", a.name)?
+    if up < a.routers {
+        return Ok(waiting("RoutersStarting", "{up} of {a.routers} vtgates are up"))
+    }
+    Ok(State { ready: true, reason: "Ready", message: "connect with the Secret {cluster_parts.secret_name(a)}" })
+}
+
+// Where an object is in the API, by its kind.
+fn place(a: cluster_parts.Asked, kind: Str, name: Str) -> Result[Str, Stop] {
+    let base = match kind {
+        "Service" => "/api/v1/namespaces/{a.namespace}/services",
+        "Secret" => "/api/v1/namespaces/{a.namespace}/secrets",
+        "StatefulSet" => "/apis/apps/v1/namespaces/{a.namespace}/statefulsets",
+        "Deployment" => "/apis/apps/v1/namespaces/{a.namespace}/deployments",
+        "PodDisruptionBudget" => "/apis/policy/v1/namespaces/{a.namespace}/poddisruptionbudgets",
+        _ => { return Err(Failed_("no path for a {kind}")) },
+    }
+    Ok("{base}/{name}")
+}
+
+fn str_at(v: json.Value, path: List[Str]) -> Str {
+    let mut x = v
+    for p in path {
+        x = x.get(p) ?? { return "" }
+    }
+    x.as_str() ?? ""
+}
+
+fn int_at(v: json.Value, path: List[Str]) -> Int {
+    let mut x = v
+    for p in path {
+        x = x.get(p) ?? { return 0 }
+    }
+    x.as_int() ?? 0
+}
+
+fn owned(a: cluster_parts.Asked, v: json.Value) -> Bool {
+    let owners = v.get("metadata").flat_map(|m| m.get("ownerReferences")).flat_map(|l| l.as_list()) ?? []
+    owners.any(|r| str_at(r, ["uid"]) == a.uid)
+}
+
+// Make each object as it should be, unless one of its name is someone
+// else's.
+fn apply(mut k: kube.Client, a: cluster_parts.Asked, objects: List[json.Value]) -> Result[(), Stop] {
+    for x in objects {
+        let kind = str_at(x, ["kind"])
+        let name = str_at(x, ["metadata", "name"])
+        let path = place(a, kind, name)?
+        let (code, there) = k.get(path).map_error(|e| Failed_("GET {path}: {e.message()}"))?
+        if code == 200 && !owned(a, there) {
+            return Err(Refused("the {kind} {name} exists and was not made for this VitessCluster"))
+        }
+        call("{kind} {name}", k.apply(path, cluster_parts.manager(), x)).map_error(|e| Failed_(e))?
+    }
+    Ok(())
+}
+
+// How many of its pods are ready.
+fn replicas(mut k: kube.Client, a: cluster_parts.Asked, kinds: Str, name: Str) -> Result[Int, Stop] {
+    let path = "/apis/apps/v1/namespaces/{a.namespace}/{kinds}/{name}"
+    let v = call("GET {path}", k.get(path)).map_error(|e| Failed_(e))?
+    Ok(int_at(v, ["status", "readyReplicas"]))
+}
+
+// The Secret applications connect with. Its password is made once, and
+// again should someone empty it.
+fn user(o: Operator, mut k: kube.Client, a: cluster_parts.Asked) -> Result[(), Stop] {
+    let path = "/api/v1/namespaces/{a.namespace}/secrets/{cluster_parts.secret_name(a)}"
+    let (code, v) = k.get(path).map_error(|e| Failed_("GET {path}: {e.message()}"))?
+    if code != 200 && code != 404 {
+        return Err(Failed_("GET {path}: {code}"))
+    }
+    let there = match base64.decode(str_at(v, ["data", "password"])) {
+        Ok(b) if code == 200 && b.len() > 0 => secret.hide(b.to_str()),
+        _ => secret.hide(hex.encode(o.rand.bytes(20))),
+    }
+    apply(mut k, a, [json.to_value(cluster_parts.app_secret(a, there))])
+}
+
+// ---------- Vitess ----------
+
+fn tell_vitess(o: Operator, v: vtctld.Vtctld, a: cluster_parts.Asked, vschema: Option[vtctld.VSchema]) -> Result[(), Str] {
+    let say = |made: Bool, what: Str| if made { (o.log)("{cluster_parts.key(a)}: {what}") }
+    say(v.create_cell(cluster_parts.cell(), cluster_parts.etcd_address(a))?, "cell {cluster_parts.cell()} made")
+    say(v.create_keyspace(a.keyspace)?, "keyspace {a.keyspace} made")
+    for s in a.shards {
+        say(v.create_shard(a.keyspace, s)?, "shard {s} made")
+    }
+    if let Some(want) = vschema {
+        say(v.set_vschema(a.keyspace, want)?, "VSchema set")
+    }
+    Ok(())
+}
+
+struct Pod {
+    name: Str,
+    uid: Str,
+    ready: Bool,
+    revision: Str,
+    leaving: Bool,
+}
+
+struct Shard {
+    status: cluster.VitessClusterStatusShard,
+    pods: List[Pod],
+    primary: Option[vtctld.Tablet],
+    // the pods that are not as the StatefulSet says any more
+    stale: List[Pod],
+}
+
+fn pod_of(v: json.Value) -> Pod {
+    let conditions = v.get("status").flat_map(|s| s.get("conditions")).flat_map(|c| c.as_list()) ?? []
+    Pod {
+        name: str_at(v, ["metadata", "name"]),
+        uid: str_at(v, ["metadata", "uid"]),
+        ready: conditions.any(|c| str_at(c, ["type"]) == "Ready" && str_at(c, ["status"]) == "True"),
+        revision: str_at(v, ["metadata", "labels", "controller-revision-hash"]),
+        leaving: kube.deleting(v),
+    }
+}
+
+fn shards(o: Operator, mut k: kube.Client, v: vtctld.Vtctld, a: cluster_parts.Asked) -> Result[List[Shard], Stop] {
+    let tablets = v.tablets(a.keyspace).map_error(|e| Failed_(e))?
+    let mut all = []
+    for (i, name) in a.shards.with_index() {
+        let set_path = "/apis/apps/v1/namespaces/{a.namespace}/statefulsets/{cluster_parts.shard_name(a, i)}"
+        let set = call("GET {set_path}", k.get(set_path)).map_error(|e| Failed_(e))?
+        let list = "/api/v1/namespaces/{a.namespace}/pods?labelSelector={cluster_parts.cluster_label()}%3D{a.name},{cluster_parts.part_label()}%3Dshard-{i}"
+        let got = call("GET {list}", k.list(list)).map_error(|e| Failed_(e))?
+        let pods = (got.get("items").flat_map(|x| x.as_list()) ?? []).map(|p| pod_of(p))
+        // what a change means for the pods is known once the StatefulSet's
+        // controller has seen it
+        let revision = str_at(set, ["status", "updateRevision"])
+        let current = int_at(set, ["status", "observedGeneration"]) == int_at(set, ["metadata", "generation"])
+        let primary = vtctld.primary(tablets, name)
+        all.push(Shard {
+            status: cluster.vitess_cluster_status_shard(name, pods.filter(|p| p.ready).len(), a.tablets, primary: primary.map(|t| t.pod())),
+            pods,
+            primary,
+            stale: if current && revision != "" { pods.filter(|p| p.revision != revision) } else { [] },
+        })
+    }
+    Ok(all)
+}
+
+// ---------- starting servers again after a change ----------
+
+enum Move {
+    // one is away: a second must not be
+    Hold,
+    Restart(Pod),
+    // the primary alone is left: another takes its place first
+    Demote,
+}
+
+// What to do next so that all of the shard's servers are as asked, with no
+// more than one away and the primary never.
+fn next(s: Shard, tablets: Int) -> Move {
+    let away = s.pods.filter(|p| !p.ready || p.leaving)
+    if s.pods.len() < tablets || away.len() > 1 || away.any(|p| p.leaving) {
+        return Hold
+    }
+    // one that does not work and is not as asked is no loss: it may be the
+    // very change that went wrong before
+    if let Some(p) = away.first() {
+        return if s.stale.any(|x| x.name == p.name) && s.status.primary != Some(p.name) { Restart(p) } else { Hold }
+    }
+    match s.stale.find(|p| s.status.primary != Some(p.name)) {
+        Some(p) => Restart(p),
+        None => Demote,
+    }
+}
+
+fn restart_one(o: Operator, mut k: kube.Client, v: vtctld.Vtctld, a: cluster_parts.Asked, s: Shard) -> Result[(), Stop] {
+    match next(s, a.tablets) {
+        Hold => Ok(()),
+        Restart(p) => {
+            (o.log)("{cluster_parts.key(a)}: {s.status.name}: starting {p.name} again")
+            let path = "/api/v1/namespaces/{a.namespace}/pods/{p.name}"
+            call("DELETE {path}", k.delete(path, uid: Some(p.uid))).map_error(|e| Failed_(e))?
+            Ok(())
+        },
+        Demote => {
+            let t = s.primary ?? { return Ok(()) }
+            (o.log)("{cluster_parts.key(a)}: {s.status.name}: moving the primary from {t.pod()}")
+            v.move_primary(a.keyspace, s.status.name, t.alias).map_error(|e| Failed_(e))
+        },
+    }
+}
+
+// ---------- the status ----------
+
+// An answer from the API server; a status of 300 or more is an error too.
+fn call(what: Str, r: Result[(Int, json.Value), IoError]) -> Result[json.Value, Str] {
+    let (code, v) = r.map_error(|e| "{what}: {e.message()}")?
+    if code >= 300 {
+        let why = v.get("message").flat_map(|m| m.as_str()) ?? ""
+        return Err("{what}: {code} {why}")
+    }
+    Ok(v)
+}
+
+fn now(o: Operator) -> Str {
+    time.format(o.clock.now_ms(), "%Y-%m-%dT%H:%M:%SZ")
+}
+
+// The status to write, or None when the object says it already.
+fn status_for(a: cluster_parts.Asked, shards: List[cluster.VitessClusterStatusShard], s: State, now: Str) -> Option[cluster.VitessClusterStatus] {
+    let word = if s.ready { "True" } else { "False" }
+    let before = (a.status?.conditions ?? []).find(|c| c.type_ == "Ready")
+    // when it last became ready or stopped being so
+    let since = match before {
+        Some(c) if c.status == word => c.last_transition_time,
+        _ => now,
+    }
+    let whole = shards.filter(|x| x.primary.is_some() && x.ready == x.tablets).len()
+    let st = cluster.vitess_cluster_status(
+        observed_generation: Some(a.generation),
+        shards_ready: Some("{whole}/{a.shards.len()}"),
+        address: Some(cluster_parts.address(a)),
+        secret_name: Some(cluster_parts.secret_name(a)),
+        shards: Some(shards),
+        conditions: Some([cluster.vitess_cluster_status_condition("Ready", word, s.reason, s.message, since, observed_generation: Some(a.generation))]),
+    )
+    if a.status == Some(st) { None } else { Some(st) }
+}
+
+fn report(o: Operator, mut k: kube.Client, c: cluster.VitessCluster, a: cluster_parts.Asked, shards: List[cluster.VitessClusterStatusShard], s: State) -> Result[(), Str] {
+    let st = status_for(a, shards, s, now(o)) ?? { return Ok(()) }
+    call("status", k.patch_status(c.path(), json.Obj([json.field("status", json.to_value(st))])))?
+    let was = (a.status?.conditions ?? []).find(|x| x.type_ == "Ready")
+    if was?.reason != Some(s.reason) {
+        tell(o, mut k, a, if s.ready { "Normal" } else { "Warning" }, s.reason, s.message)
+        (o.log)("{cluster_parts.key(a)}: {s.reason}: {s.message}")
+    }
+    for x in shards {
+        let old = (a.status?.shards ?? []).find(|y| y.name == x.name)
+        if let (Some(from), Some(to)) = (old?.primary, x.primary) {
+            if from != to {
+                let line = "the primary of {x.name} is {to}, and was {from}"
+                tell(o, mut k, a, "Normal", "PrimaryMoved", line)
+                (o.log)("{cluster_parts.key(a)}: {line}")
+            }
+        }
+    }
+    Ok(())
+}
+
+// Tell whoever looks (`kubectl describe`), as an Event about the cluster.
+// One that cannot be made is no reason to stop.
+fn tell(o: Operator, mut k: kube.Client, a: cluster_parts.Asked, type_: Str, reason: Str, message: Str) {
+    let about = k8s.object_reference(
+        api_version: Some("limen.dev/v1"),
+        kind: Some("VitessCluster"),
+        name: Some(a.name),
+        namespace: Some(a.namespace),
+        uid: Some(a.uid),
+    )
+    let at = now(o)
+    let e = k8s.event(
+        about,
+        k8s.object_meta(generate_name: Some("{a.name}."), namespace: Some(a.namespace)),
+        type: Some(type_),
+        reason: Some(reason),
+        message: Some(message),
+        first_timestamp: Some(at),
+        last_timestamp: Some(at),
+        count: Some(1),
+        source: Some(k8s.event_source(component: Some(cluster_parts.manager()), host: Some(o.identity))),
+    )
+    if let Err(why) = call("event", k.create("/api/v1/namespaces/{a.namespace}/events", cluster_parts.manager(), json.to_value(e))) {
+        (o.log)("{cluster_parts.key(a)}: {why}")
+    }
+}
+
+// ---------- tests ----------
+
+// A shard of three, its primary p0. A pod's letter: `n`ew or `o`ld, in
+// capitals when it is not ready.
+fn shard_of(letters: Str) -> Shard {
+    let pods = letters.split("").filter(|c| c != "").with_index().map(|x| Pod {
+        name: "p{x.0}",
+        uid: "u{x.0}",
+        ready: x.1 == x.1.to_lower(),
+        revision: x.1.to_lower(),
+        leaving: false,
+    })
+    Shard {
+        status: cluster.vitess_cluster_status_shard("-80", pods.filter(|p| p.ready).len(), 3, primary: Some("p0")),
+        pods,
+        primary: None,
+        stale: pods.filter(|p| p.revision == "o"),
+    }
+}
+
+test "one server at a time starts again, the primary last" for (letters, want) in [
+    ("ooo", "p1"),
+    ("ono", "p2"),
+    ("onn", "demote"),
+    // one that was started again is not up yet
+    ("oNo", "hold"),
+    // the one that does not work goes first
+    ("ooO", "p2"),
+    ("oOO", "hold"),
+    ("on", "hold"),
+    // a primary that is away is for vtorc
+    ("Onn", "hold"),
+] {
+    let got = match next(shard_of(letters), 3) {
+        Hold => "hold",
+        Restart(p) => p.name,
+        Demote => "demote",
+    }
+    assert_eq(got, want)
+}

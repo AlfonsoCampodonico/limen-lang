@@ -1,0 +1,331 @@
+// Vitess's control server, vtctld, over gRPC: the few of its methods the
+// operator needs. The messages are those of Vitess 24's proto/vtctldata.proto,
+// topodata.proto and vschema.proto, without the fields not used here.
+use grpc
+use json
+
+// ---------- messages ----------
+
+struct Empty {}
+
+struct Seconds {
+    seconds: Int @field(1),
+}
+
+pub struct Alias {
+    pub cell: Str @field(1),
+    pub uid: Int @field(2),
+}
+
+pub struct Tablet {
+    pub alias: Alias @field(1),
+    pub hostname: Str @field(2),
+    pub shard: Str @field(6),
+    // 1 is PRIMARY, 2 REPLICA
+    pub kind: Int @field(8),
+    // when it last became primary
+    pub primary_since: Seconds @field(14),
+}
+
+struct CellInfo {
+    server_address: Str @field(1),
+    root: Str @field(2),
+}
+
+struct AddCell {
+    name: Str @field(1),
+    info: CellInfo @field(2),
+}
+
+struct CreateKeyspace {
+    name: Str @field(1),
+    durability_policy: Str @field(10),
+}
+
+struct CreateShard {
+    keyspace: Str @field(1),
+    shard: Str @field(2),
+}
+
+struct OfKeyspace {
+    keyspace: Str @field(1),
+}
+
+struct Tablets {
+    tablets: List[Tablet] @field(1),
+}
+
+struct Reparent {
+    keyspace: Str @field(1),
+    shard: Str @field(2),
+    avoid_primary: Alias @field(4),
+    wait: Seconds @field(5),
+}
+
+pub struct VSchema {
+    pub sharded: Bool @field(1),
+    pub vindexes: Map[Str, Vindex] @field(2),
+    pub tables: Map[Str, Table] @field(3),
+    pub require_explicit_routing: Bool @field(4),
+}
+
+pub struct Vindex {
+    pub type_: Str @field(1),
+    pub params: Map[Str, Str] @field(2),
+    pub owner: Str @field(3),
+}
+
+pub struct Table {
+    pub type_: Str @field(1),
+    pub column_vindexes: List[ColumnVindex] @field(2),
+    pub auto_increment: Option[AutoIncrement] @field(3),
+    pub pinned: Str @field(5),
+    pub source: Str @field(7),
+}
+
+pub struct ColumnVindex {
+    pub column: Str @field(1),
+    pub name: Str @field(2),
+    pub columns: List[Str] @field(3),
+}
+
+pub struct AutoIncrement {
+    pub column: Str @field(1),
+    pub sequence: Str @field(2),
+}
+
+struct ApplyVSchema {
+    keyspace: Str @field(1),
+    v_schema: VSchema @field(5),
+    strict: Bool @field(7),
+}
+
+struct GotVSchema {
+    v_schema: VSchema @field(1),
+}
+
+// ---------- calls ----------
+
+pub struct Vtctld {
+    client: grpc.Client,
+    clock: Clock,
+}
+
+pub fn connect(net: Net, clock: Clock, address: Str) -> Result[Vtctld, Str] {
+    match grpc.connect_plain(net, address) {
+        Ok(client) => Ok(Vtctld { client, clock }),
+        Err(e) => Err("vtctld: {e.message()}"),
+    }
+}
+
+pub fn close(self: Vtctld) {
+    self.client.close()
+}
+
+fn path(method: Str) -> Str {
+    "/vtctlservice.Vtctld/{method}"
+}
+
+fn soon() -> Int[ms] {
+    15s
+}
+
+fn failed(what: Str, s: grpc.Status) -> Str {
+    "vtctld: {what}: {s.message}"
+}
+
+// Something made, or there already: whether this made it. Vitess says
+// ALREADY_EXISTS for one, or UNKNOWN with the topology store's own words.
+fn made(what: Str, r: Result[Empty, grpc.Status]) -> Result[Bool, Str] {
+    match r {
+        Ok(_) => Ok(true),
+        Err(s) if s.code == grpc.AlreadyExists || s.message.contains("already exists") => Ok(false),
+        Err(s) => Err(failed(what, s)),
+    }
+}
+
+pub fn create_cell(self: Vtctld, name: Str, address: Str) -> Result[Bool, Str] {
+    let req = AddCell { name, info: CellInfo { server_address: address, root: "/vitess/{name}" } }
+    made("AddCellInfo {name}", self.client.call_within(self.clock, soon(), path("AddCellInfo"), req))
+}
+
+// With semi_sync a write is done once a second server has it, so that the
+// loss of a primary loses no write.
+pub fn create_keyspace(self: Vtctld, name: Str) -> Result[Bool, Str] {
+    let req = CreateKeyspace { name, durability_policy: "semi_sync" }
+    made("CreateKeyspace {name}", self.client.call_within(self.clock, soon(), path("CreateKeyspace"), req))
+}
+
+pub fn create_shard(self: Vtctld, keyspace: Str, shard: Str) -> Result[Bool, Str] {
+    made("CreateShard {keyspace}/{shard}", self.client.call_within(self.clock, soon(), path("CreateShard"), CreateShard { keyspace, shard }))
+}
+
+pub fn tablets(self: Vtctld, keyspace: Str) -> Result[List[Tablet], Str] {
+    let r: Result[Tablets, grpc.Status] = self.client.call_within(self.clock, soon(), path("GetTablets"), OfKeyspace { keyspace })
+    match r {
+        Ok(t) => Ok(t.tablets),
+        Err(s) => Err(failed("GetTablets {keyspace}", s)),
+    }
+}
+
+// Move the primary of a shard from `alias` to the server that is furthest.
+// Nothing happens when another is primary already.
+pub fn move_primary(self: Vtctld, keyspace: Str, shard: Str, alias: Alias) -> Result[(), Str] {
+    let req = Reparent { keyspace, shard, avoid_primary: alias, wait: Seconds { seconds: 30 } }
+    let r: Result[Empty, grpc.Status] = self.client.call_within(self.clock, 90s, path("PlannedReparentShard"), req)
+    match r {
+        Ok(_) => Ok(()),
+        Err(s) => Err(failed("PlannedReparentShard {keyspace}/{shard}", s)),
+    }
+}
+
+// Whether the keyspace's VSchema had to be changed to be `want`.
+pub fn set_vschema(self: Vtctld, keyspace: Str, want: VSchema) -> Result[Bool, Str] {
+    let r: Result[GotVSchema, grpc.Status] = self.client.call_within(self.clock, soon(), path("GetVSchema"), OfKeyspace { keyspace })
+    match r {
+        Ok(got) if got.v_schema == want => { return Ok(false) },
+        Ok(_) => (),
+        Err(s) if s.code == grpc.NotFound || s.message.contains("node doesn't exist") => (),
+        Err(s) => { return Err(failed("GetVSchema {keyspace}", s)) },
+    }
+    let req = ApplyVSchema { keyspace, v_schema: want, strict: true }
+    let done: Result[Empty, grpc.Status] = self.client.call_within(self.clock, soon(), path("ApplyVSchema"), req)
+    match done {
+        Ok(_) => Ok(true),
+        Err(s) => Err(failed("ApplyVSchema {keyspace}", s)),
+    }
+}
+
+// ---------- which server is a shard's primary ----------
+
+pub fn primary(tablets: List[Tablet], shard: Str) -> Option[Tablet] {
+    let mut best = None
+    for t in tablets.filter(|t| t.shard == shard && t.kind == 1) {
+        // a primary that died still says it is one: the later one is right
+        let later = match best {
+            Some(b) => t.primary_since.seconds > since(b),
+            None => true,
+        }
+        if later {
+            best = Some(t)
+        }
+    }
+    best
+}
+
+fn since(t: Tablet) -> Int {
+    t.primary_since.seconds
+}
+
+// The pod a tablet is in: the first name of its host.
+pub fn pod(self: Tablet) -> Str {
+    self.hostname.split(".")[0]
+}
+
+// ---------- a VSchema written in a resource ----------
+
+// `v`, as Vitess writes a VSchema in JSON. What this operator does not know
+// is an error, rather than left out of what Vitess is told.
+pub fn vschema(v: json.Value) -> Result[VSchema, Str] {
+    let at = "spec.vschema"
+    known(v, at, ["sharded", "vindexes", "tables", "require_explicit_routing"])?
+    let mut vindexes = map()
+    for (name, x) in entries(v, "vindexes", at)? {
+        let here = "{at}.vindexes.{name}"
+        known(x, here, ["type", "params", "owner"])?
+        let mut params = map()
+        for (k, p) in entries(x, "params", here)? {
+            params[k] = p.as_str() ?? { return Err("{here}.params.{k} is not a string") }
+        }
+        vindexes[name] = Vindex { type_: text(x, "type", here)?, params, owner: text(x, "owner", here)? }
+    }
+    let mut tables = map()
+    for (name, x) in entries(v, "tables", at)? {
+        let here = "{at}.tables.{name}"
+        known(x, here, ["type", "column_vindexes", "auto_increment", "pinned", "source"])?
+        let mut columns = []
+        for (i, c) in (items(x, "column_vindexes", here)?).with_index() {
+            let there = "{here}.column_vindexes[{i}]"
+            known(c, there, ["column", "name", "columns"])?
+            let mut several = []
+            for s in items(c, "columns", there)? {
+                several.push(s.as_str() ?? { return Err("{there}.columns: not a string") })
+            }
+            columns.push(ColumnVindex { column: text(c, "column", there)?, name: text(c, "name", there)?, columns: several })
+        }
+        let auto = match x.get("auto_increment") {
+            Some(a) => {
+                known(a, "{here}.auto_increment", ["column", "sequence"])?
+                Some(AutoIncrement { column: text(a, "column", here)?, sequence: text(a, "sequence", here)? })
+            },
+            None => None,
+        }
+        tables[name] = Table {
+            type_: text(x, "type", here)?,
+            column_vindexes: columns,
+            auto_increment: auto,
+            pinned: text(x, "pinned", here)?,
+            source: text(x, "source", here)?,
+        }
+    }
+    Ok(VSchema { sharded: flag(v, "sharded", at)?, vindexes, tables, require_explicit_routing: flag(v, "require_explicit_routing", at)? })
+}
+
+fn known(v: json.Value, at: Str, names: List[Str]) -> Result[(), Str] {
+    let json.Obj(fields) = v else {
+        return Err("{at} is not an object")
+    }
+    for f in fields {
+        if !names.contains(f.key) {
+            return Err("{at}.{f.key} is not something this operator can set")
+        }
+    }
+    Ok(())
+}
+
+fn entries(v: json.Value, name: Str, at: Str) -> Result[List[(Str, json.Value)], Str] {
+    match v.get(name) {
+        None => Ok([]),
+        Some(json.Obj(fields)) => Ok(fields.map(|f| (f.key, f.value))),
+        Some(_) => Err("{at}.{name} is not an object"),
+    }
+}
+
+fn items(v: json.Value, name: Str, at: Str) -> Result[List[json.Value], Str] {
+    match v.get(name) {
+        None => Ok([]),
+        Some(json.Arr(all)) => Ok(all),
+        Some(_) => Err("{at}.{name} is not a list"),
+    }
+}
+
+fn text(v: json.Value, name: Str, at: Str) -> Result[Str, Str] {
+    match v.get(name) {
+        None => Ok(""),
+        Some(json.Str(s)) => Ok(s),
+        Some(_) => Err("{at}.{name} is not a string"),
+    }
+}
+
+fn flag(v: json.Value, name: Str, at: Str) -> Result[Bool, Str] {
+    match v.get(name) {
+        None => Ok(false),
+        Some(json.Bool(b)) => Ok(b),
+        Some(_) => Err("{at}.{name} is not true or false"),
+    }
+}
+
+test "a VSchema is read whole or not at all" {
+    let v = json.parse("\{\"sharded\":true,\"vindexes\":\{\"hash\":\{\"type\":\"xxhash\"}},\"tables\":\{\"customer\":\{\"column_vindexes\":[\{\"column\":\"id\",\"name\":\"hash\"}]}}}") ?? panic("json")
+    let s = vschema(v) ?? panic("vschema")
+    assert_eq((s.sharded, s.vindexes["hash"].type_, s.tables["customer"].column_vindexes[0].column), (true, "xxhash", "id"))
+    let odd = json.parse("\{\"tables\":\{\"t\":\{\"columns\":[]}}}") ?? panic("json")
+    assert_eq(vschema(odd).map(|_| ()), Err("spec.vschema.tables.t.columns is not something this operator can set"))
+}
+
+test "the primary is the one of the latest term" {
+    let t = |uid: Int, kind: Int, seconds: Int| Tablet { alias: Alias { cell: "zone1", uid }, hostname: "db-s0-{uid - 100}.db-tablets.shop.svc", shard: "-80", kind, primary_since: Seconds { seconds } }
+    let all = [t(100, 1, 10), t(101, 1, 20), t(102, 2, 0)]
+    assert_eq(primary(all, "-80").map(|p| p.pod()), Some("db-s0-1"))
+    assert_eq(primary(all, "80-").is_none(), true)
+}

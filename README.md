@@ -114,7 +114,9 @@ Three things follow from that:
   model can learn the whole language from it.
 - [`examples/`](examples) has programs to read, from `hello.lmn` to a
   Kubernetes operator with leader election (`site_operator.lmn`), and one
-  that keeps Postgres databases ([`database_operator`](examples/database_operator)).
+  that keeps Postgres databases ([`database_operator`](examples/database_operator)),
+  and one that runs MySQL split over shards with Vitess
+  ([`vitess_operator`](examples/vitess_operator)).
 
 ## What else is in it
 

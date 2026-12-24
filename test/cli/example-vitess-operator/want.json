@@ -1,0 +1,37 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "run": [
+        "limen",
+        "check",
+        "@TEST@/../examples/vitess_operator/main.lmn"
+      ],
+      "exit": 0
+    },
+    {
+      "run": [
+        "limen",
+        "test",
+        "--native",
+        "@TEST@/../examples/vitess_operator/reconcile.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "8 tests, 0 failed"
+      ]
+    },
+    {
+      "run": [
+        "limen",
+        "test",
+        "--native",
+        "@TEST@/../examples/vitess_operator/vtctld.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "2 tests, 0 failed"
+      ]
+    }
+  ]
+}
