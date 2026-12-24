@@ -13,7 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct { void (*help)(const char *name); void (*files)(void); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); } WUiHooks;
+typedef struct { void (*help)(const char *name); void (*files)(const char *(*picked)(const char *token, const char *dir)); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); } WUiHooks;
 extern const WUiHooks *w_ui_hooks;
 #include "limen_ui_files.h"
 #include "limen_ui_clip.h"
@@ -71,22 +71,38 @@ static NSImage *ui_icon(NSString *names, NSString *text) {
 }
 
 // A place's title without what is before it: a tab for each step it is in, and
-// what else it is, 2 for a section, 3 and 4 for one that is open and closed.
-static NSString *ui_steps(NSString *title, NSUInteger *steps, unichar *is) {
+// what else it is, a bit for each sign: 2 for a section, 3 and 4 for one that
+// is open and closed, 5 for one that has a menu.
+enum { UI_SECTION = 1 << 2, UI_OPEN = 1 << 3, UI_CLOSED = 1 << 4, UI_MENUED = 1 << 5, UI_FOLDS = UI_OPEN | UI_CLOSED };
+static NSString *ui_steps(NSString *title, NSUInteger *steps, unsigned *is) {
   NSUInteger n = 0, in = 0;
-  unichar c, sign = 0;
-  for (; n < title.length && ((c = [title characterAtIndex:n]) == '\t' || (c >= 2 && c <= 4)); n++)
+  unichar c;
+  unsigned signs = 0;
+  for (; n < title.length && ((c = [title characterAtIndex:n]) == '\t' || (c >= 2 && c <= 5)); n++)
     if (c == '\t') in++;
-    else sign = c;
+    else signs |= 1u << c;
   if (steps) *steps = in;
-  if (is) *is = sign;
+  if (is) *is = signs;
   return [title substringFromIndex:n];
 }
-static BOOL ui_is_section(NSString *title) { unichar is; ui_steps(title, NULL, &is); return is == 2; }
+static unsigned ui_signs(NSString *title) { unsigned is; ui_steps(title, NULL, &is); return is; }
+static BOOL ui_is_section(NSString *title) { return (ui_signs(title) & UI_SECTION) != 0; }
 static NSColor *ui_own_ink(NSString *icon);
 // A line of a list or of the sidebar: an icon, a title and a note at its end,
 // or, without an icon, the note under the title.
+@class LimenLine;
+@protocol LimenAsked
+- (void)moreOf:(LimenLine *)v;   // the button at the line's end
+@end
 @interface LimenLine : NSTableCellView
+@property (weak) id<LimenAsked> win;   // of a sidebar's line
+@property NSButton *dots;              // which brings its menu up, while the pointer is over it
+@property BOOL over;                   // the pointer is
+@property NSTextField *title;          // the textField too, but where its row marks the chosen one (tint)
+@property BOOL chosen;                 // its row says so
+@property unsigned is;
+@property NSArray<NSLayoutConstraint *> *before, *after;   // where the arrow is: before the icon, after a section's title
+@property NSArray<NSLayoutConstraint *> *clear;            // the title keeps clear of that button
 @property NSTextField *note;
 @property NSImageView *arrow;
 @property NSColor *ink;   // the icon's own
@@ -118,8 +134,8 @@ static NSColor *ui_own_ink(NSString *icon);
   self.startUnder = [text.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:side + 2];
   self.start.active = YES;
   [image.widthAnchor constraintEqualToConstant:20].active = YES;
-  [self.arrow.centerXAnchor constraintEqualToAnchor:image.leadingAnchor constant:-5].active = YES;
-  [self.arrow.centerYAnchor constraintEqualToAnchor:self.centerYAnchor].active = YES;
+  self.before = @[[self.arrow.centerXAnchor constraintEqualToAnchor:image.leadingAnchor constant:-5], [self.arrow.centerYAnchor constraintEqualToAnchor:self.centerYAnchor]];
+  self.after = @[[self.arrow.leadingAnchor constraintEqualToAnchor:text.trailingAnchor constant:3], [self.arrow.centerYAnchor constraintEqualToAnchor:text.centerYAnchor]];
   [image.centerYAnchor constraintEqualToAnchor:self.centerYAnchor].active = YES;
   self.beside = @[
     [text.leadingAnchor constraintEqualToAnchor:image.trailingAnchor constant:6],
@@ -139,32 +155,87 @@ static NSColor *ui_own_ink(NSString *icon);
     [text.trailingAnchor constraintLessThanOrEqualToAnchor:self.trailingAnchor constant:-side - 2],
     [text.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-5]];
   self.imageView = image;
-  self.textField = text;
+  self.textField = self.title = text;
   self.note = note;
   return self;
 }
 - (void)icon:(NSString *)icon text:(NSString *)s note:(NSString *)n {
   BOOL two = !icon.length && n.length;
   NSUInteger steps;
-  unichar is;
+  unsigned is;
   s = ui_steps(s, &steps, &is);
-  BOOL over = is == 2;
+  BOOL over = (is & UI_SECTION) != 0;
+  self.is = is;
+  [NSLayoutConstraint deactivateConstraints:over ? self.before : self.after];
+  [NSLayoutConstraint activateConstraints:over ? self.after : self.before];
   for (NSArray *k in @[self.beside, self.under, self.alone]) [NSLayoutConstraint deactivateConstraints:k];
   [NSLayoutConstraint activateConstraints:over ? self.alone : two ? self.under : self.beside];
   self.ink = ui_own_ink(icon);
   icon = [icon componentsSeparatedByString:@"\x1d"].firstObject;
-  self.arrow.hidden = is < 3;
-  if (is >= 3) self.arrow.image = [NSImage imageWithSystemSymbolName:is == 3 ? @"chevron.down" : @"chevron.right" accessibilityDescription:is == 3 ? @"open" : @"closed"];
+  if (is & UI_FOLDS) self.arrow.image = [NSImage imageWithSystemSymbolName:is & UI_OPEN ? @"chevron.down" : @"chevron.right" accessibilityDescription:is & UI_OPEN ? @"open" : @"closed"];
   self.imageView.contentTintColor = self.ink ?: NSColor.secondaryLabelColor;
   self.imageView.image = icon.length ? ui_icon(icon, nil) : nil;
   self.imageView.hidden = !icon.length;
-  self.textField.font = [NSFont systemFontOfSize:over ? NSFont.smallSystemFontSize : NSFont.systemFontSize weight:two || over ? NSFontWeightSemibold : NSFontWeightRegular];
-  self.textField.textColor = over ? NSColor.secondaryLabelColor : NSColor.labelColor;
-  self.textField.stringValue = s;
+  self.note.stringValue = n;
+  [self weigh];
+  self.title.textColor = over ? NSColor.secondaryLabelColor : NSColor.labelColor;
+  self.title.stringValue = s;
   self.start.constant = self.side + 14 * (CGFloat)steps;
   self.startUnder.constant = self.side + 2 + 14 * (CGFloat)steps;
-  self.note.stringValue = n;
+  [self hovered];
 }
+// The title of a section, a line of two, and the chosen one stand out; where
+// the row marks that one, a section's is as large as the others and only faint.
+- (void)weigh {
+  BOOL over = (self.is & UI_SECTION) != 0, two = self.imageView.hidden && self.note.stringValue.length;
+  BOOL faint = over && !self.textField;
+  self.title.font = [NSFont systemFontOfSize:over && !faint ? NSFont.smallSystemFontSize : NSFont.systemFontSize weight:!faint && (over || two || self.chosen) ? NSFontWeightSemibold : NSFontWeightRegular];
+}
+// Whether the pointer is over it, which a list that came anew, or was scrolled
+// under it, does not say by itself.
+- (void)updateTrackingAreas {
+  [super updateTrackingAreas];
+  if (!self.win) return;
+  for (NSTrackingArea *a in self.trackingAreas.copy) if (a.owner == self) [self removeTrackingArea:a];
+  [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect options:NSTrackingMouseEnteredAndExited | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect owner:self userInfo:nil]];
+  [self hovered];
+}
+- (void)mouseEntered:(NSEvent *)e { [self hovered]; }
+- (void)mouseExited:(NSEvent *)e { [self hovered]; }
+- (void)hovered {
+  NSWindow *x = self.window;
+  [self hover:self.win && x.keyWindow && NSPointInRect([self convertPoint:x.mouseLocationOutsideOfEventStream fromView:nil], self.bounds)];
+}
+// What it shows only then: that button, and the arrow of a section that is open.
+- (void)hover:(BOOL)on {
+  self.over = on;
+  self.arrow.hidden = !(self.is & UI_FOLDS) || (self.is & UI_SECTION && self.is & UI_OPEN && !on);
+  BOOL has = on && self.is & UI_MENUED && !self.title.editable;
+  if (has && !self.dots) {
+    NSButton *b = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"ellipsis" accessibilityDescription:@"More"] target:self action:@selector(asked:)];
+    b.bordered = NO;
+    b.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:13 weight:NSFontWeightMedium];
+    b.contentTintColor = NSColor.secondaryLabelColor;
+    b.toolTip = @"More";
+    b.translatesAutoresizingMaskIntoConstraints = NO;
+    [self addSubview:b];
+    self.dots = b;
+    self.clear = @[[self.title.trailingAnchor constraintLessThanOrEqualToAnchor:b.leadingAnchor constant:-4]];
+    [NSLayoutConstraint activateConstraints:@[
+      [b.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-self.side + 1],   // its dots end where a note does
+      [b.centerYAnchor constraintEqualToAnchor:self.title.centerYAnchor],
+      [b.widthAnchor constraintEqualToConstant:20],
+      [b.heightAnchor constraintEqualToConstant:20]]];   // or it is as low as its dots, which are then drawn smaller
+  }
+  self.dots.hidden = !has;
+  self.note.hidden = has;
+  if (has) [NSLayoutConstraint activateConstraints:self.clear]; else if (self.clear) [NSLayoutConstraint deactivateConstraints:self.clear];
+}
+- (void)asked:(id)from { [self.win moreOf:self]; }
+@end
+// The sidebar's list, whose places can have a menu.
+@interface LimenPlaces : NSTableView
+@property (weak) id win;
 @end
 // The line `s` says: its text alone, or an icon, a title and a note.
 static NSArray<NSString *> *ui_parts(NSString *s) {
@@ -176,7 +247,7 @@ static NSArray<NSString *> *ui_parts(NSString *s) {
 // those of the window in front, or the first window's when it has none. Its
 // toolbar's fields too, four to a button, and its sidebar's, three to a
 // place, which is beside the page in a split view when there is one.
-@interface LimenWin : NSObject <NSToolbarDelegate, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate>
+@interface LimenWin : NSObject <NSToolbarDelegate, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate, LimenAsked>
 @property int ident;
 @property BOOL shown;
 @property NSWindow *window;
@@ -187,6 +258,8 @@ static NSArray<NSString *> *ui_parts(NSString *s) {
 @property NSInteger offer;                 // which of those Enter chooses
 @property NSInteger at;                    // the place it is at, until the window shows
 @property NSTableView *side;
+@property NSPoint asked;                   // where in it a menu was asked for
+@property NSString *menued;                // the place whose menu is up: which, and its title
 @property NSArray<NSString *> *searched;   // the text and hint of the field over the sidebar, or nothing
 @property NSSearchField *search;
 @property int sought;                      // how often the keys were to go there
@@ -210,13 +283,22 @@ static BOOL ui_offer_key(NSTextView *t, NSString *key);
 - (void)setSelectionHighlightStyle:(NSTableViewSelectionHighlightStyle)s { [super setSelectionHighlightStyle:NSTableViewSelectionHighlightStyleNone]; }
 - (void)drawBackgroundInRect:(NSRect)dirty {
   [super drawBackgroundInRect:dirty];
-  if (!self.selected) return;
+  BOOL named = NO;   // its name is being written
+  for (NSView *v in self.subviews) if ([v isKindOfClass:LimenLine.class]) named = ((LimenLine *)v).title.editable;
+  if (!self.selected && !named) return;
   [[NSColor.labelColor colorWithAlphaComponent:0.08] set];
   [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 10, 0) xRadius:7 yRadius:7] fill];
 }
 - (void)tint {
-  for (NSView *v in self.subviews)
-    if ([v isKindOfClass:LimenLine.class]) ((LimenLine *)v).imageView.contentTintColor = ((LimenLine *)v).ink ?: (self.selected ? ui_ink(UI_ACCENT, nil) : NSColor.secondaryLabelColor);
+  for (LimenLine *v in self.subviews) {
+    if (![v isKindOfClass:LimenLine.class]) continue;
+    v.imageView.contentTintColor = v.ink ?: (self.selected ? ui_ink(UI_ACCENT, nil) : NSColor.secondaryLabelColor);
+    // macOS sets a cell's textField in bold when its line is chosen in a sidebar,
+    // and may leave it at that when another is: here it has none to set
+    v.textField = nil;
+    v.chosen = self.selected;
+    [v weigh];
+  }
 }
 - (void)setSelected:(BOOL)on { [super setSelected:on]; [self tint]; self.needsDisplay = YES; }
 - (void)didAddSubview:(NSView *)v { [super didAddSubview:v]; [self tint]; }
@@ -421,12 +503,40 @@ static NSArray<NSString *> *ui_kept(NSArray<NSString *> *f) {
 - (NSView *)tableView:(NSTableView *)t viewForTableColumn:(NSTableColumn *)c row:(NSInteger)i {
   LimenLine *v = [t makeViewWithIdentifier:@"line" owner:nil] ?: [[LimenLine alloc] initWith:2];
   NSUInteger at = (NSUInteger)i * 3;
+  v.win = self;
   [v icon:self.places[at] text:self.places[at + 1] note:self.places[at + 2]];
   return v;
 }
 - (void)tableViewSelectionDidChange:(NSNotification *)n {
   NSInteger i = self.side.selectedRow;
   if (!ui_applying && i >= 0) ui_event(-6, self.ident, i, self.places[(NSUInteger)i * 3 + 1].UTF8String);
+}
+// A section that folds is never the place the window is at, so it is pressed.
+- (void)pressed:(NSTableView *)t { [self press:t.clickedRow]; }
+- (void)press:(NSInteger)i {
+  if (i < 0 || i >= self.side.numberOfRows) return;
+  NSString *title = self.places[(NSUInteger)i * 3 + 1];
+  if (ui_is_section(title) && ui_signs(title) & UI_FOLDS) ui_event(-6, self.ident, i, title.UTF8String);
+}
+// The program is asked for the lines of a place's menu, which then shows `at`.
+- (void)asks:(NSInteger)i at:(NSPoint)at {
+  if (i < 0 || i >= self.side.numberOfRows) return;
+  NSString *title = self.places[(NSUInteger)i * 3 + 1];
+  if (!(ui_signs(title) & UI_MENUED)) return;
+  self.asked = at;
+  ui_event(-13, self.ident, i, title.UTF8String);
+}
+- (void)moreOf:(LimenLine *)v {
+  NSRect r = [self.side convertRect:v.dots.bounds fromView:v.dots];
+  [self asks:[self.side rowForView:v] at:NSMakePoint(NSMinX(r), NSMaxY(r) + 4)];
+}
+- (void)ofPlace:(NSMenuItem *)it { ui_event(-14, self.ident, it.tag, [NSString stringWithFormat:@"%@\x1f%@", self.menued, it.representedObject].UTF8String); }
+@end
+@implementation LimenPlaces
+- (NSMenu *)menuForEvent:(NSEvent *)e {
+  NSPoint at = [self convertPoint:e.locationInWindow fromView:nil];
+  [(LimenWin *)self.win asks:[self rowAtPoint:at] at:at];
+  return nil;
 }
 @end
 static NSMutableDictionary<NSNumber *, LimenWin *> *ui_wins;
@@ -818,9 +928,9 @@ static void sketch_marks(const UiSketch *k) {
     v = [[LimenLine alloc] initWith:2];
     v.identifier = name;
     if ([name isEqual:@"row"]) v.beside = @[
-      [v.textField.leadingAnchor constraintEqualToAnchor:v.leadingAnchor constant:4],
-      [v.textField.trailingAnchor constraintEqualToAnchor:v.trailingAnchor constant:-4],
-      [v.textField.centerYAnchor constraintEqualToAnchor:v.centerYAnchor]];
+      [v.title.leadingAnchor constraintEqualToAnchor:v.leadingAnchor constant:4],
+      [v.title.trailingAnchor constraintEqualToAnchor:v.trailingAnchor constant:-4],
+      [v.title.centerYAnchor constraintEqualToAnchor:v.centerYAnchor]];
   }
   [v icon:p[0] text:p[1] note:p[2]];
   return v;
@@ -2793,6 +2903,22 @@ static void ui_pop(LimenUi *u, NSArray<NSString *> *f) {
   });
   CFRunLoopWakeUp(CFRunLoopGetMain());
 }
+// The menu of a place of the sidebar: which, its title, and the lines.
+static void ui_place_menu(LimenWin *w, NSArray<NSString *> *f) {
+  NSMenu *m = [[NSMenu alloc] initWithTitle:@""];
+  m.autoenablesItems = NO;
+  NSUInteger i = 0;
+  ui_menu(m, [@[@"F"] arrayByAddingObjectsFromArray:[f subarrayWithRange:NSMakeRange(2, f.count - 2)]], &i, YES, @selector(ofPlace:));
+  [w owns:m];
+  w.menued = [NSString stringWithFormat:@"%@\x1f%@", f[0], f[1]];
+  CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopDefaultMode, ^{
+    if (!w.side.window) return;
+    ui_popped = m;
+    [m popUpMenuPositioningItem:nil atLocation:w.asked inView:w.side];
+    for (NSInteger k = 0; k < w.side.numberOfRows; k++) [(LimenLine *)[w.side viewAtColumn:0 row:k makeIfNecessary:NO] hovered];
+  });
+  CFRunLoopWakeUp(CFRunLoopGetMain());
+}
 // The menus for when `w` is in front.
 static void ui_bar(LimenWin *w) {
   if (w.menus.count < 2) w = ui_wins[@0];
@@ -2851,18 +2977,25 @@ static void ui_christen(LimenWin *w, NSArray<NSString *> *f) {
   if (had) {
     if (had.currentEditor) [w.window makeFirstResponder:nil];
     had.editable = had.drawsBackground = NO;
+    had.superview.superview.needsDisplay = YES;
   }
   NSInteger i = f.count > 1 ? f[0].integerValue : -1;
   if (i < 0 || i >= w.side.numberOfRows) return;
   [w.side scrollRowToVisible:i];
-  NSTextField *t = ((NSTableCellView *)[w.side viewAtColumn:0 row:i makeIfNecessary:YES]).textField;
+  NSTextField *t = ((LimenLine *)[w.side viewAtColumn:0 row:i makeIfNecessary:YES]).title;
   if (!t) return;
   t.stringValue = so ?: f[1];
   t.delegate = w;
-  t.editable = t.drawsBackground = YES;
+  t.editable = YES;
+  NSView *row = [w.side rowViewAtRow:i makeIfNecessary:YES];
+  t.drawsBackground = ![row isKindOfClass:LimenRow.class];   // which has a ground of its own for it
+  t.focusRingType = t.drawsBackground ? NSFocusRingTypeDefault : NSFocusRingTypeNone;
   t.backgroundColor = NSColor.textBackgroundColor;
+  row.needsDisplay = YES;
   w.namer = t;
+  if ([t.superview isKindOfClass:LimenLine.class]) [(LimenLine *)t.superview hovered];   // without its button meanwhile
   [w.window makeFirstResponder:t];   // which selects all of it
+  if (!t.drawsBackground) ((NSTextView *)t.currentEditor).drawsBackground = NO;   // it would all the same
   if (so && ![so isEqual:f[1]]) t.currentEditor.selectedRange = NSMakeRange(so.length, 0);
 }
 // It is over: the text gets the keys, unless the user went elsewhere.
@@ -2879,6 +3012,7 @@ static void ui_named(LimenWin *w, NSString *name, BOOL on) {
   w.namer = nil;
   w.naming = nil;
   t.editable = t.drawsBackground = NO;
+  t.superview.superview.needsDisplay = YES;
   if (on) {
     // once AppKit is done with the field
     dispatch_async(dispatch_get_main_queue(), ^{ if (!w.namer) ui_to_text(w); });
@@ -2909,7 +3043,10 @@ static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
     w.search = nil;
     [w.page removeFromSuperview];
     if (f) {
-      NSTableView *t = [[NSTableView alloc] init];
+      LimenPlaces *t = [[LimenPlaces alloc] init];
+      t.win = w;
+      t.target = w;
+      t.action = @selector(pressed:);
       [t addTableColumn:[[NSTableColumn alloc] initWithIdentifier:@"place"]];
       t.headerView = nil;
       t.style = NSTableViewStyleSourceList;
@@ -3103,7 +3240,7 @@ static void ui_show(LimenWin *w, LimenUi *u) {
 static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
   unichar op = [f[0] characterAtIndex:0];
   if (op == 'N') { ui_new(f[1].intValue, (char)[f[2] characterAtIndex:0]); return; }
-  if (op == 'W' || op == 'X' || op == 'M' || op == 'C' || op == 'B' || op == 'S' || op == 'Q' || op == 'L' || op == 'Z' || op == 'O') {   // a window's
+  if (op == 'W' || op == 'X' || op == 'M' || op == 'C' || op == 'B' || op == 'S' || op == 'Q' || op == 'L' || op == 'Z' || op == 'O' || op == 'F') {   // a window's
     LimenWin *w = ui_wins[@(f[1].intValue)];
     if (op == 'W') {
       if (!w) { ui_win_new(f[1].intValue, f[2], 480, 360); return; }
@@ -3117,6 +3254,7 @@ static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
     else if (op == 'S') ui_side(w, f.count > 2 ? f[2].integerValue : -1, f.count > 2 ? [f subarrayWithRange:NSMakeRange(3, f.count - 3)] : nil);
     else if (op == 'Z') ui_marks(w, [f subarrayWithRange:NSMakeRange(2, f.count - 2)]);
     else if (op == 'O') ui_offers(w, [f subarrayWithRange:NSMakeRange(2, f.count - 2)]);
+    else if (op == 'F') ui_place_menu(w, [f subarrayWithRange:NSMakeRange(2, f.count - 2)]);
     else if (op == 'L') ui_christen(w, [f subarrayWithRange:NSMakeRange(2, f.count - 2)]);
     else if (op == 'Q') {
       w.searched = [f subarrayWithRange:NSMakeRange(2, f.count - 2)];
@@ -3409,8 +3547,9 @@ static void ui_files_dialog(const UiAsk *a) {
     p.nameFieldStringValue = ui_string(a->name, strlen(a->name));
   } else {
     NSOpenPanel *o = [NSOpenPanel openPanel];
-    o.canChooseDirectories = NO;
-    o.canChooseFiles = YES;
+    o.canChooseDirectories = a->kind == 'd';
+    o.canChooseFiles = a->kind != 'd' || types.count;
+    if (a->kind == 'd') o.prompt = @"Open";
     p = o;
   }
   p.message = title;

@@ -1,0 +1,68 @@
+// Sections of the sidebar of the std `ui` module that show their places or
+// not, and the menu each place has, without a window, and in one (test/ui.sh).
+use ui
+
+struct App {
+    work: Bool,
+    notes: List[Str],
+    at: Int,
+}
+
+enum Msg {
+    Go(Int),
+    More(Str),
+    Gone(Int),
+}
+
+fn view(a: App) -> ui.Node[Msg] {
+    let mut places = [ui.WithMenu(ui.Fold(a.work, ui.Section("Work")))]
+    if a.work {
+        for n in a.notes { places.push(ui.WithMenu(ui.Place(ui.Document, n))) }
+    }
+    places.push(ui.Section("Home"))
+    places.push(ui.Place(ui.Document, "Garden"))
+    let menu = |i: Int| if i == 0 { [ui.Item("New Note", "", More("new"))] } else {
+        [ui.Item("Copy", "", More("{a.notes[i - 1]} too")), ui.Line, ui.Off(ui.Item("Share", "", More("no"))), ui.Item("Remove", "", Gone(i - 1))]
+    }
+    ui.PlaceMenu(menu, ui.Sidebar(places, a.at, |i| Go(i), ui.Label("at {a.at}")))
+}
+
+fn step(mut a: App, m: Msg) {
+    match m {
+        // the section's words are pressed to show its places or not
+        Go(0) => { a.work = !a.work },
+        Go(i) => { a.at = i },
+        More(s) => a.notes.push(s),
+        Gone(i) => { a.notes = a.notes.take(i) + a.notes.skip(i + 1) },
+    }
+}
+
+fn first() -> App { App { work: true, notes: ["May", "June"], at: 1 } }
+
+fn main(root: Root) -> Result[(), IoError] {
+    let end = ui.run(root.ui, "Places", first(), channel(0), view, step)?
+    root.stdout.print("{end.work} {end.at} {end.notes}")
+    Ok(())
+}
+
+test "sections fold, and places have menus" {
+    let mut t = ui.start(first(), view, step)
+    assert(!t.choose("Home"))
+    assert(t.choose("June"))
+    assert_eq(t.state.at, 2)
+    // a menu is its own place's
+    assert(t.menu_at("June", "Copy"))
+    assert(t.menu_at("May", "Remove"))
+    assert_eq(t.state.notes, ["June", "June too"])
+    assert(t.menu_at("Work", "New Note"))
+    assert_eq(t.state.notes, ["June", "June too", "new"])
+    // one that is off, one of another place, and a place that has none
+    assert(!t.menu_at("June", "Share"))
+    assert(!t.menu_at("June", "New Note"))
+    assert(!t.menu_at("Garden", "Copy"))
+    assert(t.choose("Work"))
+    assert(!t.state.work)
+    assert(!t.choose("June"))
+    assert(t.choose("Work"))
+    assert(t.choose("June"))
+}

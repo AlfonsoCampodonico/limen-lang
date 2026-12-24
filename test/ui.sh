@@ -77,6 +77,25 @@ done
 said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/name.lmn" "1000 b0;1500 y pears;2000 b0;2500 y pears;3000 y figs;3500 b0;4000 y;4500 b3;5000 b4;5500 q") || { echo "ui: the names failed"; exit 1; }
 want=$(printf 'way 1\nfruit\npears\nfigs\nnew')
 [ "$said" = "$want" ] || { echo "ui: the names are $said"; exit 1; }
+# a section pressed to put its places away and back, and the menus of a place
+# and of the section
+# (which only the script for macOS brings up)
+if [ "$(uname -s)" = Darwin ]; then steps="2000 s2;2500 l2;3000 li0;3500 l1;4000 li3;4500 l0;5000 li0" want='true 2 ["June", "June too", "new"]'
+else steps="2000 s2;2500 s0" want='false 2 ["May", "June"]'; fi
+said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/places.lmn" "1000 s0;1500 s0;$steps;5500 q") || { echo "ui: the places failed"; exit 1; }
+[ "$said" = "$want" ] || { echo "ui: the places are $said"; exit 1; }
+# folders the user picks while the sandbox is on: one, one by a note in it, and
+# none. Linux's sandbox takes no more folders once it is on
+mkdir -p "$tmp/pick/one" "$tmp/pick/two"
+touch "$tmp/pick/beside.md" "$tmp/pick/two/a.md"
+said=$(UI_PICK="$tmp/pick/one;$tmp/pick/two/a.md;" sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/folder.lmn" "1000 cb0;2500 cb0;4000 cb0;5000 q") || { echo "ui: the folders failed"; exit 1; }
+if [ "$(uname -s)" = Darwin ]; then
+  want=$(printf -- '- true written false\na.md true written false\nnothing')
+  [ "$said" = "$want" ] || { echo "ui: the folders said $said"; exit 1; }
+  [ "$(cat "$tmp/pick/two/new.md")" = written ] || { echo "ui: nothing in the picked folder"; exit 1; }
+else
+  case "$said" in "refused "*) ;; *) echo "ui: the folders said $said"; exit 1 ;; esac
+fi
 # screen readers and the desktop's style, each over a D-Bus session of its own
 if [ -n "$weston" ]; then
   dbus-run-session -- sh "$root/test/ui_reader.sh" "$limen" 2> "$tmp/bus.log" || { cat "$tmp/bus.log"; exit 1; }

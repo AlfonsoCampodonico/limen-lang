@@ -60,8 +60,10 @@ static void key(NSWindow *x, const char *name) {
   for (; name[0] && name[1] == '-'; name += 2) with |= name[0] == 'S' ? NSEventModifierFlagShift : name[0] == 'A' ? NSEventModifierFlagOption : NSEventModifierFlagCommand;
   NSString *s = @(name);
   for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) if (strcmp(keys[i].name, name) == 0) s = [NSString stringWithCharacters:&keys[i].c length:1];
-  [NSApp sendEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:with timestamp:0 windowNumber:x.windowNumber context:nil
-                                  characters:s charactersIgnoringModifiers:s isARepeat:NO keyCode:0]];
+  NSEvent *e = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:with timestamp:0 windowNumber:x.windowNumber context:nil
+                              characters:s charactersIgnoringModifiers:s isARepeat:NO keyCode:0];
+  // the application gives a key only to a window that has the keys
+  if (getenv("UI_BEHIND")) [x sendEvent:e]; else [NSApp sendEvent:e];
 }
 // To the view itself: a window behind others takes the first press for
 // coming to the front.
@@ -147,6 +149,15 @@ static void act(const char *c) {
     } else [t doCommandBySelector:@selector(cancelOperation:)];
     return;
   }
+  if (c[0] == 'l') {   // the sidebar's place N: "lN" its menu, "loN" the pointer over it, "liN" line N of the menu that is up
+    LimenWin *w = ui_win_of(ui_window);
+    if (c[1] == 'i') { NSMenuItem *it = ui_popped ? line(ui_popped, atoi(c + 2)) : nil; if (!it) { fprintf(stderr, "ui drive: no line %s\n", c + 2); return; } [ui_popped cancelTracking]; [it.menu performActionForItemAtIndex:[it.menu indexOfItem:it]]; return; }
+    LimenLine *v = [w.side viewAtColumn:0 row:atoi(c + (c[1] == 'o' ? 2 : 1)) makeIfNecessary:YES];
+    [v hover:YES];
+    if (c[1] != 'o') [v.dots performClick:nil];
+    return;
+  }
+  if (c[0] == 's' && ui_is_section(ui_win_of(ui_window).places[(NSUInteger)atoi(c + 1) * 3 + 1])) { [ui_win_of(ui_window) press:atoi(c + 1)]; return; }
   if (c[0] == 's') {
     [ui_wins[@0].side selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)atoi(c + 1)] byExtendingSelection:NO];
     return;
@@ -275,10 +286,42 @@ static void behind(void) {
   stead(NSWindow.class, @selector(canBecomeKeyWindow), ^BOOL(NSWindow *w) { return NO; });
   stead(NSWindow.class, @selector(canBecomeMainWindow), ^BOOL(NSWindow *w) { return NO; });
   stead(NSWindow.class, @selector(makeKeyAndOrderFront:), ^(NSWindow *w, id from) { [w orderBack:from]; });
+  // and drawn as it is in front, where macOS does not dim the text
+  stead(NSWindow.class, @selector(isKeyWindow), ^BOOL(NSWindow *w) { return w == ui_window; });
+  stead(NSWindow.class, @selector(isMainWindow), ^BOOL(NSWindow *w) { return w == ui_window; });
+  stead(NSApplication.class, @selector(isActive), ^BOOL(NSApplication *a) { return YES; });
+  // (AppKit's own names for it, where this macOS has them)
+  for (NSString *n in @[@"hasKeyAppearance", @"hasMainAppearance", @"_hasActiveAppearance", @"_hasActiveAppearanceIgnoringKeyFocus", @"_hasActiveControls", @"_hasKeyAppearance", @"_hasMainAppearance"])
+    if (class_getInstanceMethod(NSWindow.class, NSSelectorFromString(n))) stead(NSWindow.class, NSSelectorFromString(n), ^BOOL(NSWindow *w) { return w == ui_window; });
+  stead(NSVisualEffectView.class, @selector(state), ^NSVisualEffectState(NSVisualEffectView *v) { return NSVisualEffectStateActive; });
+  // a menu would come up over the others' windows: it is only held, for the steps
+  // that choose from it, and with UI_TITLES its lines are said
+  stead(NSMenu.class, @selector(popUpMenuPositioningItem:atLocation:inView:), ^BOOL(NSMenu *m, NSMenuItem *it, NSPoint at, NSView *v) {
+    static NSMenu *held;
+    held = m;
+    if (getenv("UI_TITLES")) for (NSMenuItem *l in m.itemArray) fprintf(stderr, "menu: %s%s%s\n", l.separatorItem ? "---" : l.title.UTF8String, l.state == NSControlStateValueOn ? " [ticked]" : "", l.separatorItem || l.enabled ? "" : " [off]");
+    return NO;
+  });
+}
+// The helper's dialogs too: none is shown, and each is answered as if it had been.
+static void unseen(void) {
+  stead(NSApplication.class, @selector(setActivationPolicy:), ^BOOL(NSApplication *a, NSInteger p) { return YES; });
+  stead(NSApplication.class, @selector(activateIgnoringOtherApps:), ^(NSApplication *a, BOOL over) {});
+  for (Class c in @[NSOpenPanel.class, NSSavePanel.class]) {   // before the class it is one of
+    stead(c, @selector(beginWithCompletionHandler:), ^(id p, void (^then)(NSModalResponse)) {
+      char *end = strchr(picks, ';');
+      if (end) *end = 0;
+      picked = *picks ? [NSURL fileURLWithPath:@(picks)] : nil;
+      picks = end ? end + 1 : picks + strlen(picks);
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 200 * (int64_t)NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ then(picked ? NSModalResponseOK : NSModalResponseCancel); });
+    });
+    stead(c, @selector(URL), ^NSURL *(id p) { return picked; });
+  }
 }
 __attribute__((constructor)) static void drive(int argc, char **argv) {
   if (argc > 0 && strcmp(argv[0], UI_FILES_NAME) == 0) {
     picks = strdup(getenv("UI_PICK") ?: "");
+    if (getenv("UI_BEHIND")) { unseen(); return; }
     answers(NSOpenPanel.class);   // before the class it is one of
     answers(NSSavePanel.class);
     dispatch_async(dispatch_get_main_queue(), ^{ pick(); });

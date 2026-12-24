@@ -15,7 +15,13 @@
    to read and write one, 's' to save), the title, the name to suggest and
    the endings to show, one to a line, each ended by a 0. An answer is a
    length, then 'f' and the file's name, with the descriptor, 'n' for none
-   or 'e' and what went wrong. */
+   or 'e' and what went wrong.
+
+   'd' asks for a folder. There a descriptor would not do: the program goes
+   through all that is in it, and the sandbox refuses that whatever it holds
+   open. The answer is 'd' and three texts with a \x1f between: what widens the
+   program's sandbox by that folder (the runtime's `picked`), the name of the
+   file in it that was pointed at, or nothing, and where the folder is. */
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -31,6 +37,9 @@
 #include <unistd.h>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
+#ifndef UI_NO_HELPER
+extern char *sandbox_extension_issue_file(const char *kind, const char *path, uint32_t flags);
+#endif
 #endif
 extern char **environ;
 #define UI_FILES_NAME "limen-ui-files"   /* the helper's argv[0] */
@@ -130,6 +139,40 @@ static void ui_files_open(int to, char kind, const char *path) {
   if (fd >= 0) close(fd);
   ui_files_answer(to, 'e', why, -1);
 }
+static void ui_files_folder(int to, const char *path) {
+  struct stat st;
+  char *dir = realpath(path, NULL), why[1200];
+  const char *file = "", *slash;
+  if (dir && stat(dir, &st) == 0 && !S_ISDIR(st.st_mode)) {   /* the folder this file is in */
+    free(dir);
+    slash = strrchr(path, '/');
+    file = slash ? slash + 1 : path;
+    char *over = strndup(path, slash && slash > path ? (size_t)(slash - path) : 1);
+    dir = over ? realpath(over, NULL) : NULL;
+    free(over);
+  }
+  char *token = NULL;
+  if (!dir) snprintf(why, sizeof why, "%s: %s", path, strerror(errno));
+  else if (strchr(file, '\x1f')) snprintf(why, sizeof why, "%s: not a name to open", file);
+  else {
+#ifdef __APPLE__
+    token = sandbox_extension_issue_file("com.apple.app-sandbox.read-write", dir, 0);
+#else
+    token = strdup("");
+#endif
+    if (!token) snprintf(why, sizeof why, "%s: the system does not give it away", dir);
+  }
+  if (token) {
+    size_t n = strlen(token) + strlen(file) + strlen(dir) + 3;
+    char *all = malloc(n);
+    if (!all) abort();
+    snprintf(all, n, "%s\x1f%s\x1f%s", token, file, dir);
+    ui_files_answer(to, 'd', all, -1);
+    free(all);
+  } else ui_files_answer(to, 'e', why, -1);
+  free(token);
+  free(dir);
+}
 static void *ui_files_serve(void *arg) {
   (void)arg;
   uint32_t n;
@@ -153,6 +196,7 @@ static void *ui_files_serve(void *arg) {
     char *path = uf_path, *why = uf_why;
     pthread_mutex_unlock(&uf_mu);
     if (why) ui_files_answer(3, 'e', why, -1);
+    else if (path && a.kind == 'd') ui_files_folder(3, path);
     else if (path) ui_files_open(3, a.kind, path);
     else ui_files_answer(3, 'n', "", -1);
     free(path);
@@ -185,8 +229,10 @@ static void ui_files_help(void) {
 static int uf_to = -1;            /* the helper */
 static pthread_mutex_t uf_turn = PTHREAD_MUTEX_INITIALIZER;   /* one dialog at a time */
 
+static const char *(*uf_picked)(const char *token, const char *dir);
 /* Start the helper: before the sandbox, and before any thread. */
-static void ui_files_start(void) {
+static void ui_files_start(const char *(*picked)(const char *token, const char *dir)) {
+  uf_picked = picked;
   char self[4096];
 #ifdef __APPLE__
   uint32_t n = sizeof self;
@@ -260,16 +306,28 @@ int64_t limen_ui_pick(const char *kind, const char *title, const char *name, con
   if (!text) return ui_files_keep('e', -1, strdup("the program's helper that shows them is not running"));
   char k = text[0];
   memmove(text, text + 1, n);
+  if (k == 'd') {
+    char *file = strchr(text, '\x1f'), *dir = file ? strchr(file + 1, '\x1f') : NULL;
+    if (!dir) { free(text); return ui_files_keep('e', -1, strdup("the folder did not arrive")); }
+    *file = 0;
+    const char *why = uf_picked(text, dir + 1);
+    memset(text, 0, (size_t)(file - text));   /* it would open the folder once more */
+    char *rest = strdup(why ? why : file + 1);
+    if (!rest) abort();
+    free(text);
+    return ui_files_keep(why ? 'e' : 'd', -1, rest);
+  }
   if (k == 'f' && fd < 0) return ui_files_keep('e', -1, strdup("the file did not arrive"));
   return ui_files_keep(k, fd, text);
 }
 #endif /* !UI_NO_HELPER */
-/* 'f', 'n' or 'e' as above; then the file's name, or what went wrong */
+/* 'f', 'd', 'n' or 'e' as above; then the file's name, what was pointed at in
+   the folder and where that is, or what went wrong */
 const char *limen_ui_file_kind(int64_t id) {
   pthread_mutex_lock(&uf_mu);
   char k = uf_files[id].kind;
   pthread_mutex_unlock(&uf_mu);
-  return k == 'f' ? "f" : k == 'n' ? "n" : "e";
+  return k == 'f' ? "f" : k == 'd' ? "d" : k == 'n' ? "n" : "e";
 }
 /* the text stays where it is for good */
 const char *limen_ui_file_text(int64_t id) {

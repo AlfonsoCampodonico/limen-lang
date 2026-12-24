@@ -85,7 +85,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-typedef struct { void (*help)(const char *name); void (*files)(void); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); } WUiHooks;
+typedef struct { void (*help)(const char *name); void (*files)(const char *(*picked)(const char *token, const char *dir)); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); } WUiHooks;
 extern const WUiHooks *w_ui_hooks;
 #include "limen_ui_files.h"
 #include "limen_ui_clip.h"
@@ -204,21 +204,22 @@ static GtkWidget *place_title(GtkWidget *b) { return gtk_widget_get_next_sibling
 static void place_set(GtkWidget *b, const char *icon, const char *text, const char *said) {
   GtkWidget *arrow = gtk_widget_get_first_child(b), *image = gtk_widget_get_next_sibling(arrow), *title = gtk_widget_get_next_sibling(image), *note = gtk_widget_get_next_sibling(title);
   /* before the title a tab is a step in, 2 says that it is a section, and 3
-     and 4 that others are under it, shown and not; after an icon's names and
-     \x1d is its ink */
+     and 4 that others are under it, shown and not, and 5 that it has a menu;
+     after an icon's names and \x1d is its ink */
   int steps = 0, is = 0;
-  for (; *text && strchr("\t\2\3\4", *text); text++) if (*text == '\t') steps++; else is = *text;
+  gboolean over = FALSE;
+  for (; *text && strchr("\t\2\3\4\5", *text); text++) if (*text == '\t') steps++; else if (*text == 2) over = TRUE; else if (*text < 5) is = *text;
   char *names = g_strdup(icon), *ink = strchr(names, '\x1d');
   if (ink) *ink++ = 0;
   icon = names;
   gtk_widget_set_visible(arrow, is >= 3);
   if (is >= 3) gtk_image_set_from_icon_name(GTK_IMAGE(arrow), is == 3 ? "pan-down-symbolic" : "pan-end-symbolic");
-  if (is == 2) gtk_widget_add_css_class(b, "limen-over"); else gtk_widget_remove_css_class(b, "limen-over");
+  if (over) gtk_widget_add_css_class(b, "limen-over"); else gtk_widget_remove_css_class(b, "limen-over");
   gboolean under = !*icon;
   gtk_widget_set_visible(image, !under);
   gtk_widget_set_visible(note, *said != 0);
-  gtk_orientable_set_orientation(GTK_ORIENTABLE(b), under ? GTK_ORIENTATION_VERTICAL : GTK_ORIENTATION_HORIZONTAL);
-  gtk_box_set_spacing(GTK_BOX(b), under ? 1 : UI_NEAR);
+  gtk_orientable_set_orientation(GTK_ORIENTABLE(b), under && !over ? GTK_ORIENTATION_VERTICAL : GTK_ORIENTATION_HORIZONTAL);
+  gtk_box_set_spacing(GTK_BOX(b), under && !over ? 1 : UI_NEAR);
   gtk_widget_set_valign(b, GTK_ALIGN_CENTER);
   if (under && *said) gtk_widget_add_css_class(b, "limen-two"); else gtk_widget_remove_css_class(b, "limen-two");
   gtk_label_set_ellipsize(GTK_LABEL(note), under ? PANGO_ELLIPSIZE_END : PANGO_ELLIPSIZE_NONE);
@@ -1591,11 +1592,18 @@ static gboolean ui_close(gpointer d) {
 }
 /* ---------- menus ---------- */
 
+static char *ui_of_place;   /* the place whose menu it is: which, and its title */
 static void on_menu(GSimpleAction *a, GVariant *v, gpointer text) {
   (void)v;
   int of = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(a), "limen-of"));
   /* the program says what is ticked */
   int from = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(a), "limen-canvas"));
+  if (from == 3) {
+    char *all = g_strconcat(ui_of_place, "\x1f", text, NULL);
+    ui_event(-14, of, atoi(g_action_get_name(G_ACTION(a)) + 1), all);
+    g_free(all);
+    return;
+  }
   ui_event(from == 2 ? -5 : from ? -7 : -4, of, atoi(g_action_get_name(G_ACTION(a)) + 1), text);
 }
 /* "shift+S" as GTK writes it, or NULL */
@@ -1625,7 +1633,7 @@ static gboolean on_accel(GtkWidget *w, GVariant *v, gpointer p) {
   char **a = p;   /* the action, and its keys */
   return ui_in_text(w, a[1]) || gtk_widget_activate_action(w, a[0], NULL);
 }
-static gboolean ui_of_bar;   /* the menu is one of the toolbar's */
+static int ui_of_bar;   /* 2: the menu is one of the toolbar's, 3: of a place of the sidebar */
 /* The lines from *i to the menu's end, those between two "-" a section. They
    are of window w, or, without one, of canvas `of`, whose keys only show. */
 static GMenu *ui_menu(Win *w, int of, char **f, int n, int *i, GSimpleActionGroup *acts) {
@@ -1653,7 +1661,7 @@ static GMenu *ui_menu(Win *w, int of, char **f, int n, int *i, GSimpleActionGrou
       snprintf(full, sizeof full, "%s.%s", w ? "menu" : "own", name);
       GSimpleAction *a = e[0][0] == 'k' ? g_simple_action_new_stateful(name, NULL, g_variant_new_boolean(strchr(e[3], 't') != NULL)) : g_simple_action_new(name, NULL);
       g_object_set_data(G_OBJECT(a), "limen-of", GINT_TO_POINTER(of));
-      g_object_set_data(G_OBJECT(a), "limen-canvas", GINT_TO_POINTER(w ? 0 : ui_of_bar ? 2 : 1));
+      g_object_set_data(G_OBJECT(a), "limen-canvas", GINT_TO_POINTER(w ? 0 : ui_of_bar ? ui_of_bar : 1));
       g_simple_action_set_enabled(a, strchr(e[3], 'u') != NULL);
       g_signal_connect_data(a, "activate", G_CALLBACK(on_menu), g_strdup(e[1]), (GClosureNotify)(void (*)(void))g_free, 0);
       g_action_map_add_action(G_ACTION_MAP(acts), G_ACTION(a));
@@ -1784,9 +1792,9 @@ static void ui_tools(Win *w, char **f, int n) {
         ui_worded(b, f[i * 4 + 2]);
         GSimpleActionGroup *acts = g_simple_action_group_new();
         int at = i + 1;
-        ui_of_bar = TRUE;
+        ui_of_bar = 2;
         GMenu *m = ui_menu(NULL, w->id, f, n, &at, acts);
-        ui_of_bar = FALSE;
+        ui_of_bar = 0;
         gtk_widget_insert_action_group(b, "own", G_ACTION_GROUP(acts));
         gtk_menu_button_set_menu_model(GTK_MENU_BUTTON(b), G_MENU_MODEL(m));
         g_object_unref(acts);
@@ -2014,6 +2022,41 @@ static void on_place(GtkListBox *l, GtkListBoxRow *row, gpointer d) {
   Win *w = d;
   if (row && !ui_applying) ui_event(-6, w->id, gtk_list_box_row_get_index(row), g_object_get_data(G_OBJECT(row), "limen-title"));
 }
+/* The menu of a place: the program is asked for its lines, and it shows where
+   the other button went down. */
+static double ui_place_x, ui_place_y;
+static void on_place_asked(GtkGestureClick *g, int times, double x, double y, gpointer d) {
+  (void)g; (void)times;
+  Win *w = d;
+  GtkListBoxRow *row = gtk_list_box_get_row_at_y(GTK_LIST_BOX(w->side), (int)y);
+  const char *title = row ? g_object_get_data(G_OBJECT(row), "limen-title") : NULL;
+  if (!title || !strchr(title, 5)) return;
+  ui_place_x = x;
+  ui_place_y = y;
+  ui_event(-13, w->id, gtk_list_box_row_get_index(row), title);
+}
+static gboolean place_menu_gone(gpointer m) { if (gtk_widget_get_parent(m)) gtk_widget_unparent(m); g_object_unref(m); return G_SOURCE_REMOVE; }
+static void on_place_menu_closed(GtkPopover *p, gpointer d) { (void)d; g_idle_add(place_menu_gone, g_object_ref(p)); }   /* the line's action comes after */
+static void ui_place_menu(Win *w, const char *at, const char *title, char **f, int n) {
+  if (!w->side) return;
+  GSimpleActionGroup *acts = g_simple_action_group_new();
+  int i = 0;
+  g_free(ui_of_place);
+  ui_of_place = g_strconcat(at, "\x1f", title, NULL);
+  ui_of_bar = 3;
+  GMenu *m = ui_menu(NULL, w->id, f, n, &i, acts);
+  ui_of_bar = 0;
+  gtk_widget_insert_action_group(w->side, "own", G_ACTION_GROUP(acts));
+  g_object_unref(acts);
+  GtkWidget *p = gtk_popover_menu_new_from_model(G_MENU_MODEL(m));
+  g_object_unref(m);
+  gtk_widget_set_parent(p, w->side);
+  gtk_popover_set_has_arrow(GTK_POPOVER(p), FALSE);
+  gtk_widget_set_halign(p, GTK_ALIGN_START);
+  gtk_popover_set_pointing_to(GTK_POPOVER(p), &(GdkRectangle){ (int)ui_place_x, (int)ui_place_y, 1, 1 });
+  g_signal_connect(p, "closed", G_CALLBACK(on_place_menu_closed), NULL);
+  gtk_popover_popup(GTK_POPOVER(p));
+}
 static void on_search(GtkEditable *e, gpointer w) { if (!ui_applying) ui_event(-8, ((Win *)w)->id, 0, gtk_editable_get_text(e)); }
 /* The text of the window's first editor gets the keys. */
 static void ui_to_text(Win *w) {
@@ -2124,6 +2167,10 @@ static void ui_side(Win *w, int at, char **f, int n) {
     gtk_widget_add_css_class(w->side, "navigation-sidebar");
     gtk_accessible_update_property(GTK_ACCESSIBLE(w->side), GTK_ACCESSIBLE_PROPERTY_LABEL, "Sidebar", -1);
     g_signal_connect(w->side, "row-selected", G_CALLBACK(on_place), w);
+    GtkGesture *other = gtk_gesture_click_new();
+    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(other), GDK_BUTTON_SECONDARY);
+    g_signal_connect(other, "pressed", G_CALLBACK(on_place_asked), w);
+    gtk_widget_add_controller(w->side, GTK_EVENT_CONTROLLER(other));
     GtkWidget *s = gtk_scrolled_window_new();
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(s), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(s), w->side);
@@ -2153,15 +2200,20 @@ static void ui_side(Win *w, int at, char **f, int n) {
       row = gtk_list_box_get_row_at_index(GTK_LIST_BOX(w->side), i);
     }
     place_set(gtk_list_box_row_get_child(row), f[i * 3], f[i * 3 + 1], f[i * 3 + 2]);
-    gtk_accessible_update_property(GTK_ACCESSIBLE(row), GTK_ACCESSIBLE_PROPERTY_LABEL, f[i * 3 + 1] + strspn(f[i * 3 + 1], "\t\2\3\4"), -1);
-    gtk_list_box_row_set_selectable(row, !strchr(f[i * 3 + 1], 2));
-    gtk_list_box_row_set_activatable(row, !strchr(f[i * 3 + 1], 2));
+    gtk_accessible_update_property(GTK_ACCESSIBLE(row), GTK_ACCESSIBLE_PROPERTY_LABEL, f[i * 3 + 1] + strspn(f[i * 3 + 1], "\t\2\3\4\5"), -1);
+    /* a section is only pressed to show what is under it */
+    gboolean goes = !strchr(f[i * 3 + 1], 2) || strpbrk(f[i * 3 + 1], "\3\4");
+    gtk_list_box_row_set_selectable(row, goes);
+    gtk_list_box_row_set_activatable(row, goes);
     g_object_set_data_full(G_OBJECT(row), "limen-title", g_strdup(f[i * 3 + 1]), g_free);
   }
   /* what is written goes with its row, and the program says where it is */
   if (w->namer && gtk_list_box_row_get_index(GTK_LIST_BOX_ROW(gtk_widget_get_ancestor(w->namer, GTK_TYPE_LIST_BOX_ROW))) >= n) ui_unname(w);
   for (GtkListBoxRow *row; (row = gtk_list_box_get_row_at_index(GTK_LIST_BOX(w->side), n));) gtk_list_box_remove(GTK_LIST_BOX(w->side), GTK_WIDGET(row));
-  gtk_list_box_select_row(GTK_LIST_BOX(w->side), at >= 0 ? gtk_list_box_get_row_at_index(GTK_LIST_BOX(w->side), at) : NULL);
+  /* one that cannot be selected would leave a section that was pressed so, and
+     it could not be pressed again */
+  GtkListBoxRow *chosen = at >= 0 ? gtk_list_box_get_row_at_index(GTK_LIST_BOX(w->side), at) : NULL;
+  gtk_list_box_select_row(GTK_LIST_BOX(w->side), chosen && gtk_list_box_row_get_selectable(chosen) ? chosen : NULL);
 }
 
 /* ---------- windows ---------- */
@@ -2241,7 +2293,7 @@ static void ui_defaults(void) {
 /* raw is the third field, as it came */
 static void ui_do(char **f, int n, const char *raw, size_t len) {
   if (f[0][0] == 'N') { ui_new(atoi(f[1]), f[2][0]); return; }
-  if (strchr("WXMCBSQLZO", f[0][0])) {   /* a window's */
+  if (strchr("WXMCBSQLZOF", f[0][0])) {   /* a window's */
     Win *w = ui_win(atoi(f[1]));
     if (f[0][0] == 'W') { if (w) gtk_window_set_title(GTK_WINDOW(w->window), f[2]); else ui_win_new(atoi(f[1]), f[2], 480, 360); }
     else if (!w) return;
@@ -2252,6 +2304,7 @@ static void ui_do(char **f, int n, const char *raw, size_t len) {
     else if (f[0][0] == 'Z') ui_marks(w, f + 2, (n - 2) / 4);
     else if (f[0][0] == 'O') ui_offers(w, f + 2, (n - 2) / 3);
     else if (f[0][0] == 'L') ui_name(w, f + 2, n - 2);
+    else if (f[0][0] == 'F') ui_place_menu(w, f[2], f[3], f + 4, (n - 4) / 4);
     else if (f[0][0] == 'Q') ui_search(w, f + 2, n - 2);
     else ui_show(w, ui_get(f[2]));
     return;
@@ -2609,7 +2662,7 @@ static gboolean ui_files_dialog(gpointer data) {
   }
   char *title = g_utf8_make_valid(a->title, -1), *name = g_utf8_make_valid(a->name, -1);
   gboolean save = a->kind == 's';
-  GtkFileChooserNative *d = gtk_file_chooser_native_new(title, NULL, save ? GTK_FILE_CHOOSER_ACTION_SAVE : GTK_FILE_CHOOSER_ACTION_OPEN, NULL, NULL);
+  GtkFileChooserNative *d = gtk_file_chooser_native_new(title, NULL, save ? GTK_FILE_CHOOSER_ACTION_SAVE : a->kind == 'd' && !*a->kinds ? GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER : GTK_FILE_CHOOSER_ACTION_OPEN, NULL, NULL);
   if (save) gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(d), name);
   if (*a->kinds) {
     char **k = g_strsplit(a->kinds, "\n", -1), *all = g_strjoinv(", .", k), *label = g_strconcat(".", all, NULL);

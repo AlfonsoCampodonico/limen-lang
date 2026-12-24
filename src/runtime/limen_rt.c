@@ -2180,10 +2180,15 @@ bool g_fs_ro;
 /* the `folder=NAME=DIR` grants */
 static WFolder *g_folders;
 static int g_nfolders;
+/* the folders the user picked while the program runs, only ever added to */
+typedef struct WPick { struct WPick *next; char *dir; } WPick;
+static WPick *g_picks;
+static WPick *w_picks(void) { return __atomic_load_n(&g_picks, __ATOMIC_ACQUIRE); }
 /* The granted directory that `root`, a capability's, is in. */
 W_RT const char *w_fs_top(const char *root) {
   if (g_fs_root && w_fs_inside(g_fs_root, root)) return g_fs_root;
   for (int i = 0; i < g_nfolders; i++) if (w_fs_inside(g_folders[i].dir, root)) return g_folders[i].dir;
+  for (WPick *p = w_picks(); p; p = p->next) if (w_fs_inside(p->dir, root)) return p->dir;
   return g_fs_root ? g_fs_root : "/";
 }
 /* `root.folder(name)`: refuses everything when no grant has the name. */
@@ -2200,6 +2205,20 @@ W_RT WCap *Cap_root_folder(WCap *root, WStr *name) {
   }
   return c;
 }
+/* `ui.folder(path)`: a folder the user picked, by where it is; refuses
+   everything for any other. */
+W_RT WCap *Cap_ui_folder(WCap *ui, WStr *path) {
+  (void)ui;
+  WCap *c = cap_new(CAP_FS);
+  c->ro = true;
+  for (WPick *p = w_picks(); p; p = p->next) {
+    if (strlen(p->dir) != (size_t)path->len || memcmp(p->dir, path->data, (size_t)path->len) != 0) continue;
+    c->root = w_strdup(p->dir);
+    c->ro = false;
+    break;
+  }
+  return c;
+}
 char **g_listen;
 int g_nlisten;
 char **g_env;
@@ -2209,6 +2228,28 @@ int g_nexec;
 char **g_foreign;
 int g_nforeign;
 bool g_no_sandbox;
+#ifndef LIMEN_ONE
+/* The user picked `dir`, a real path, in a dialog of the helper's: the program
+   may reach it from now on. */
+static const char *w_folder_picked(const char *token, const char *dir) {
+  static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+  if (g_nexec > 0) return "a folder cannot be picked together with an exec grant";   /* as for the folder grants */
+  const char *why = g_no_sandbox ? NULL : w_sandbox_widen(token);
+  if (why) return why;
+  pthread_mutex_lock(&mu);
+  WPick *p = w_picks();
+  while (p && strcmp(p->dir, dir) != 0) p = p->next;
+  if (!p) {
+    w_fs_top_more(dir);
+    p = (WPick *)w_raw(sizeof *p);
+    p->dir = w_strdup(dir);
+    p->next = g_picks;
+    __atomic_store_n(&g_picks, p, __ATOMIC_RELEASE);
+  }
+  pthread_mutex_unlock(&mu);
+  return NULL;
+}
+#endif
 char **g_args;
 int g_nargs;
 uint64_t g_rand_state;
@@ -2422,7 +2463,7 @@ W_RT void w_init(int argc, char **argv) {
   /* restrict the whole process to the grants (limen_sandbox.h), before any
      thread starts; --no-sandbox turns it off, for debugging */
 #ifndef LIMEN_ONE
-  if (g_ui_files && w_ui_hooks) w_ui_hooks->files();
+  if (g_ui_files && w_ui_hooks) w_ui_hooks->files(w_folder_picked);
   if (g_ui && w_ui_hooks) w_ui_hooks->connect(!g_no_sandbox);   /* the display, which the sandbox puts out of reach */
   if (!g_no_sandbox) {
     int *out = (int *)w_raw(sizeof(int) * (size_t)(g_nhosts + g_nlisten + 1));
@@ -2438,7 +2479,7 @@ W_RT void w_init(int argc, char **argv) {
       buf_putn(&pb, g_exec[i], nl ? (int64_t)(nl - g_exec[i]) : (int64_t)strlen(g_exec[i]));
     }
     buf_putn(&pb, "", 1);
-    WSandboxSpec sb = { g_fs_root, g_fs_root ? (int)g_fs_ro : 0, g_nhosts > 0 || g_nlisten > 0, g_nexec > 0, pb.p, udp_out, udp_in, g_ui && w_ui_hooks, g_folders, g_nfolders };
+    WSandboxSpec sb = { g_fs_root, g_fs_root ? (int)g_fs_ro : 0, g_nhosts > 0 || g_nlisten > 0, g_nexec > 0, pb.p, udp_out, udp_in, g_ui && w_ui_hooks, g_folders, g_nfolders, g_ui_files && w_ui_hooks && g_nexec == 0 };
     char err[512];
     if (w_sandbox_enter(&sb, err, sizeof err) < 0) {
       fprintf(stderr, "limen: %s (run with --no-sandbox to go without it)\n", err);
