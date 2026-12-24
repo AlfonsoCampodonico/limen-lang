@@ -2730,30 +2730,42 @@ fn on_time(mut self: Core, now: Int) {
             self.mtu_bad = 0
             self.mtu_at = now + 60000
         }
-        self.spaces[sp].probes = 2
-        self.spaces[sp].last_at = now
-        // the oldest packets' content is the best thing to ask with
-        let mut again: List[Sent] = []
-        let mut pn = self.spaces[sp].low
-        while pn < self.spaces[sp].next && again.len() < 2 {
-            if let Some(s) = self.spaces[sp].sent.get(pn) {
-                again.push(s)
-                if s.items.any(|i| match i {
-                    Whole(_, _) => true,
-                    _ => false,
-                }) {
-                    // those count once: with the packet that has them next
-                    self.spaces[sp].sent[pn].items = s.items.map(|i| match i {
-                        Whole(_, _) => Ping,
-                        _ => i,
-                    })
-                }
+        self.ask(sp, 2, now)
+        if !self.server && sp < 2 && self.ready {
+            // the server may be done with the handshake, and drop its
+            // packets: if what says so went to an address this client no
+            // longer has, only a 1-RTT packet shows it the new one
+            self.ask(2, 1, now)
+        }
+    }
+}
+
+// Send up to `n` packets that ask for an acknowledgement, whatever the
+// window says.
+fn ask(mut self: Core, sp: Int, n: Int, now: Int) {
+    self.spaces[sp].probes = n
+    self.spaces[sp].last_at = now
+    // the oldest packets' content is the best thing to ask with
+    let mut again: List[Sent] = []
+    let mut pn = self.spaces[sp].low
+    while pn < self.spaces[sp].next && again.len() < n {
+        if let Some(s) = self.spaces[sp].sent.get(pn) {
+            again.push(s)
+            if s.items.any(|i| match i {
+                Whole(_, _) => true,
+                _ => false,
+            }) {
+                // those count once: with the packet that has them next
+                self.spaces[sp].sent[pn].items = s.items.map(|i| match i {
+                    Whole(_, _) => Ping,
+                    _ => i,
+                })
             }
-            pn = pn + 1
         }
-        for s in again {
-            self.resend(s, sp)
-        }
+        pn = pn + 1
+    }
+    for s in again {
+        self.resend(s, sp)
     }
 }
 
