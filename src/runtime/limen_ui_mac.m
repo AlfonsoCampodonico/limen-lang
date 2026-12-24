@@ -53,6 +53,10 @@ static uint64_t ui_acked, ui_nth;   // when, and which window this is
 @property NSMutableArray<LimenUi *> *kids;
 @property (weak) LimenUi *box;
 @property NSMutableArray<NSLayoutConstraint *> *place;
+// in a Scroll that is laid out by hand, and what is known of it then: the width
+// it wants, the least it can do with, and how tall it is so wide
+@property BOOL hand, known;
+@property CGFloat want, least, high, across, tall;
 - (void)did:(int64_t)value text:(const char *)text;
 @end
 static NSString *ui_string(const char *p, size_t len);
@@ -566,6 +570,15 @@ static LimenWindow *ui_target;
 @implementation LimenPage
 - (BOOL)isFlipped { return YES; }
 @end
+// What a Scroll holds.
+@interface LimenHeld : LimenPage
+@property (weak) LimenUi *of;
+@property NSLayoutConstraint *tall, *least;   // when that is laid out by hand
+@end
+static void ui_lay(LimenUi *s);
+@implementation LimenHeld
+- (void)layout { [super layout]; if (self.of.hand) ui_lay(self.of); }
+@end
 
 // The ground of a Group, with a line between each of its nodes and the next,
 // and its title over it.
@@ -590,6 +603,8 @@ static LimenWindow *ui_target;
 @property NSTextField *title;
 @property LimenCard *card;
 @property NSLayoutConstraint *close;   // the card at the top, without a title
+@property NSArray<NSLayoutConstraint *> *all;   // the others
+@property (nonatomic) BOOL hand;       // laid out by hand, without them
 @end
 @implementation LimenGroup
 - (instancetype)init {
@@ -602,28 +617,34 @@ static LimenWindow *ui_target;
   for (NSView *k in @[self.title, self.card]) {
     k.translatesAutoresizingMaskIntoConstraints = NO;
     [self addSubview:k];
-    [k.leadingAnchor constraintEqualToAnchor:self.leadingAnchor].active = YES;
-    [k.trailingAnchor constraintEqualToAnchor:self.trailingAnchor].active = YES;
   }
-  [self.title.topAnchor constraintEqualToAnchor:self.topAnchor].active = YES;
-  [self.card.bottomAnchor constraintEqualToAnchor:self.bottomAnchor].active = YES;
   NSLayoutConstraint *apart = [self.card.topAnchor constraintEqualToAnchor:self.title.bottomAnchor constant:UI_NEAR];
   apart.priority = NSLayoutPriorityRequired - 2;
-  apart.active = YES;
   self.close = [self.card.topAnchor constraintEqualToAnchor:self.topAnchor];
   NSLayoutConstraint *none = [self.card.heightAnchor constraintEqualToConstant:0];
   none.priority = 5;   // with nothing in it
-  none.active = YES;
+  self.all = @[
+    [self.title.leadingAnchor constraintEqualToAnchor:self.leadingAnchor], [self.title.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
+    [self.card.leadingAnchor constraintEqualToAnchor:self.leadingAnchor], [self.card.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
+    [self.title.topAnchor constraintEqualToAnchor:self.topAnchor], [self.card.bottomAnchor constraintEqualToAnchor:self.bottomAnchor], apart, none];
+  [NSLayoutConstraint activateConstraints:self.all];
   [self named:@""];
   return self;
 }
 - (void)named:(NSString *)s {
   self.title.stringValue = s;
   self.title.hidden = !s.length;
-  self.close.active = !s.length;
+  self.close.active = !s.length && !self.hand;
   self.card.accessibilityElement = s.length > 0;
   self.card.accessibilityRole = NSAccessibilityGroupRole;
   self.card.accessibilityLabel = s;
+}
+- (void)setHand:(BOOL)on {
+  _hand = on;
+  if (on) [NSLayoutConstraint deactivateConstraints:self.all];
+  self.close.active = !on && self.title.hidden;
+  self.title.translatesAutoresizingMaskIntoConstraints = self.card.translatesAutoresizingMaskIntoConstraints = on;
+  if (!on) [NSLayoutConstraint activateConstraints:self.all];
 }
 @end
 
@@ -2433,7 +2454,8 @@ static void ui_new(int ident, char kind) {
   switch (kind) {
     case 'c': case 'r': x = [[NSView alloc] init]; break;
     case 's': {
-      LimenPage *page = [[LimenPage alloc] init];
+      LimenHeld *page = [[LimenHeld alloc] init];
+      page.of = u;
       page.translatesAutoresizingMaskIntoConstraints = NO;
       NSScrollView *s = scrolled(page, NO);
       [NSLayoutConstraint activateConstraints:@[
@@ -2688,10 +2710,9 @@ static BOOL ui_writes(LimenUi *u) {
   if (u.kind == 'c' || u.kind == 'r') for (LimenUi *k in u.kids) if (ui_writes(k)) return YES;
   return NO;
 }
-// Where a container's children stand, said again after each change of them:
-// one after the other, by limen_ui_look.h, and those that grow share alike
-// what the rest leave.
-static void ui_arrange(LimenUi *box) {
+// Where a container's children stand: one after the other, by limen_ui_look.h,
+// and those that grow share alike what the rest leave.
+static void ui_constrain(LimenUi *box) {
   [NSLayoutConstraint deactivateConstraints:box.place];
   [box.place removeAllObjects];
   NSView *in = box.inner, *last = nil;
@@ -2771,6 +2792,245 @@ static void ui_arrange(LimenUi *box) {
     [cs addObject:end];
   }
   [NSLayoutConstraint activateConstraints:cs];
+}
+// ---------- by hand ----------
+
+// A Scroll can hold a thousand lines, and Auto Layout takes seconds to solve
+// for where they all stand. So where a Scroll holds only the kinds below, what
+// is in it is put where the constraints above would have it: the page's height
+// and least width are all that is left for them.
+static BOOL ui_plain(LimenUi *u) {
+  if (!strchr("crglhnbkfaop", u.kind)) return NO;
+  for (LimenUi *k in u.kids) if (!ui_plain(k)) return NO;
+  return YES;
+}
+// How tall a text is in a width, both without the insets.
+static CGFloat ui_text_tall(NSView *v, CGFloat width) {
+  NSEdgeInsets i = v.alignmentRectInsets;
+  return ceil([((NSControl *)v).cell cellSizeForBounds:NSMakeRect(0, 0, width + i.left + i.right, CGFLOAT_MAX)].height) - i.top - i.bottom;
+}
+static CGFloat ui_text_wide(NSView *v) {
+  NSEdgeInsets i = v.alignmentRectInsets;
+  CGFloat dots = v.window.backingScaleFactor ?: 2;
+  return ceil([((NSControl *)v).cell cellSizeForBounds:NSMakeRect(0, 0, CGFLOAT_MAX, CGFLOAT_MAX)].width * dots) / dots - i.left - i.right;
+}
+// The widths it wants and can do with. Texts and checks give way, the others
+// do not.
+static void ui_widths(LimenUi *u) {
+  if (u.known) return;
+  CGFloat want = 0, least = 0;
+  if (u.kind == 'r') {
+    CGFloat most = 0, some = 0;
+    NSUInteger grown = 0;
+    for (LimenUi *k in u.kids) {
+      ui_widths(k);
+      if (k.grow) { grown++; most = MAX(most, k.want); some = MAX(some, k.least); }
+      else { want += k.want; least += k.least; }
+    }
+    CGFloat gaps = u.kids.count ? UI_NEAR * (CGFloat)(u.kids.count - 1) : 0;
+    want += (CGFloat)grown * most + gaps;
+    least += (CGFloat)grown * some + gaps;
+  } else if (u.kind == 'c' || u.kind == 'g') {
+    CGFloat side = u.kind == 'g' && u.kids.count ? UI_CARD_SIDE * 2 : 0;
+    for (LimenUi *k in u.kids) {
+      ui_widths(k);
+      want = MAX(want, k.want + side);
+      least = MAX(least, k.least + side);
+    }
+    if (u.kind == 'g' && !((LimenGroup *)u.outer).title.hidden) want = MAX(want, ui_text_wide(((LimenGroup *)u.outer).title));
+  } else if (strchr("lhn", u.kind)) want = ui_text_wide(u.outer);
+  else {
+    NSSize z = u.outer.intrinsicContentSize;   // slow to ask for: the height is kept too
+    want = MAX(z.width, u.kind == 'f' ? 120 : u.kind == 'a' ? 24 : 0);
+    least = u.kind == 'k' ? 0 : want;
+    u.high = MAX(z.height, u.kind == 'a' ? 24 : 0);
+  }
+  u.want = want;
+  u.least = least;
+  u.across = -1;
+  u.known = YES;
+}
+// A Row's children's widths, in one so wide. Where there is too little, those
+// that do not grow give way first, the last before the others.
+static void ui_share(LimenUi *u, CGFloat width, CGFloat *to) {
+  NSUInteger n = u.kids.count, i = 0, grown = 0;
+  CGFloat left = width - UI_NEAR * (CGFloat)(n - 1), most = 0, some = 0;
+  for (LimenUi *k in u.kids) if (k.grow) { grown++; most = MAX(most, k.want); some = MAX(some, k.least); }
+  for (LimenUi *k in u.kids) left -= to[i++] = k.grow ? most : k.want;
+  if (left < 0) for (LimenUi *k in u.kids.reverseObjectEnumerator) {
+    CGFloat gives = k.grow ? 0 : MIN(-left, k.want - k.least);
+    to[--i] -= gives;
+    left += gives;
+  }
+  i = 0;
+  if (grown) for (LimenUi *k in u.kids) { if (k.grow) to[i] = MAX(most + left / (CGFloat)grown, some); i++; }
+}
+static CGFloat ui_inside(LimenUi *k, CGFloat width) { return strchr("abkoid", k.kind) ? MIN(k.want, width) : width; }
+static CGFloat ui_tall(LimenUi *u, CGFloat width) {
+  if (u.known && u.across == width) return u.tall;
+  ui_widths(u);
+  CGFloat tall = 0;
+  NSUInteger n = u.kids.count;
+  if (u.kind == 'r') {
+    CGFloat to[n + 1];
+    NSUInteger i = 0;
+    ui_share(u, width, to);
+    for (LimenUi *k in u.kids) tall = MAX(tall, ui_tall(k, to[i++]));
+  } else if (u.kind == 'c' || u.kind == 'g') {
+    BOOL card = u.kind == 'g';
+    CGFloat most = 0, in = card ? width - UI_CARD_SIDE * 2 : width;
+    NSUInteger grown = 0;
+    for (LimenUi *k in u.kids) {
+      CGFloat t = ui_tall(k, ui_inside(k, in));
+      if (k.grow) { grown++; most = MAX(most, t); }
+      else tall += t;
+    }
+    tall += (CGFloat)grown * most;
+    if (n) tall += (card ? UI_CARD_LINE * 2 : UI_GAP) * (CGFloat)(n - 1) + (card ? UI_CARD_LINE * 2 : 0);
+    if (card && !((LimenGroup *)u.outer).title.hidden) tall += ((LimenGroup *)u.outer).title.intrinsicContentSize.height + UI_NEAR;
+  } else if (strchr("lhn", u.kind)) tall = ui_text_tall(u.outer, width);
+  else tall = u.high;
+  u.across = width;
+  u.tall = tall;
+  return tall;
+}
+// In its parent, from the top, without its insets; on whole pixels.
+static void ui_put(NSView *v, CGFloat x, CGFloat y, CGFloat width, CGFloat height) {
+  NSView *in = v.superview;
+  NSEdgeInsets i = v.alignmentRectInsets;
+  CGFloat dots = v.window.backingScaleFactor ?: 2;
+  if (in.userInterfaceLayoutDirection == NSUserInterfaceLayoutDirectionRightToLeft) x = NSWidth(in.bounds) - x - width;
+  CGFloat x1 = round(x * dots) / dots, x2 = round((x + width) * dots) / dots, y1 = round(y * dots) / dots, y2 = round((y + height) * dots) / dots;
+  NSRect to = NSMakeRect(x1 - i.left, y1 - i.top, x2 - x1 + i.left + i.right, y2 - y1 + i.top + i.bottom);
+  if (!in.flipped) to.origin.y = NSHeight(in.bounds) - NSMaxY(to);
+  if (!NSEqualRects(v.frame, to)) v.frame = to;
+}
+static void ui_stand(LimenUi *u, CGFloat x, CGFloat y, CGFloat width, CGFloat height) {
+  ui_put(u.outer, x, y, width, height);
+  NSUInteger n = u.kids.count, i = 0;
+  if (u.kind == 'r') {
+    CGFloat to[n + 1], at = 0;
+    ui_share(u, width, to);
+    for (LimenUi *k in u.kids) {
+      CGFloat wide = to[i++], t = strchr("cg", k.kind) || k.kind == 'r' ? height : ui_tall(k, wide);
+      ui_stand(k, at, (height - t) / 2, wide, t);
+      at += wide + UI_NEAR;
+    }
+  } else if (u.kind == 'c' || u.kind == 'g') {
+    BOOL card = u.kind == 'g';
+    CGFloat side = 0, at = 0, gap = UI_GAP;
+    if (card) {
+      LimenGroup *g = (LimenGroup *)u.outer;
+      CGFloat top = 0;
+      if (!g.title.hidden) {
+        CGFloat t = g.title.intrinsicContentSize.height;
+        ui_put(g.title, 0, 0, width, t);
+        top = t + UI_NEAR;
+      }
+      ui_put(g.card, 0, top, width, height - top);
+      g.card.needsDisplay = YES;
+      height -= top;
+      side = UI_CARD_SIDE;
+      at = UI_CARD_LINE;
+      gap = UI_CARD_LINE * 2;
+    }
+    CGFloat in = width - side * 2, left = height - at * 2 - gap * (CGFloat)(n - (n > 0));
+    NSUInteger grown = 0;
+    for (LimenUi *k in u.kids) if (k.grow) grown++; else left -= ui_tall(k, ui_inside(k, in));
+    for (LimenUi *k in u.kids) {
+      CGFloat wide = ui_inside(k, in), t = k.grow ? left / (CGFloat)grown : ui_tall(k, wide);
+      ui_stand(k, side, at, wide, t);
+      at += t + gap;
+    }
+  }
+}
+static void ui_lay(LimenUi *s) {
+  LimenHeld *page = (LimenHeld *)s.inner;
+  LimenUi *k = s.kids.firstObject;
+  CGFloat width = NSWidth(page.bounds);
+  if (!k || width <= 0) return;
+  CGFloat tall = ui_tall(k, width);
+  if (page.tall.constant != tall) page.tall.constant = tall;
+  ui_stand(k, 0, 0, width, tall);
+}
+// What it holds is to be laid out again, as something in it has another size.
+static void ui_fit(LimenUi *s) {
+  LimenHeld *page = (LimenHeld *)s.inner;
+  LimenUi *k = s.kids.firstObject;
+  ui_widths(k);
+  if (page.least.constant != k.least) page.least.constant = k.least;
+  CGFloat width = NSWidth(page.bounds);
+  if (width > 0) page.tall.constant = ui_tall(k, width);
+  page.needsLayout = YES;
+}
+static void ui_hand(LimenUi *u, BOOL on) {
+  if (u.hand != on) {
+    u.hand = on;
+    u.known = NO;
+    [NSLayoutConstraint deactivateConstraints:u.place];
+    [u.place removeAllObjects];
+    if (u.kind == 'g') ((LimenGroup *)u.outer).hand = on;
+    if (strchr("crg", u.kind)) u.inner.autoresizesSubviews = u.outer.autoresizesSubviews = !on;
+    u.outer.translatesAutoresizingMaskIntoConstraints = on;
+  }
+  for (LimenUi *k in u.kids) ui_hand(k, on);
+}
+static void ui_constrain_all(LimenUi *u) {
+  ui_constrain(u);
+  for (LimenUi *k in u.kids) if (strchr("crg", k.kind)) ui_constrain_all(k);
+}
+static LimenUi *ui_scroll_of(LimenUi *u) {
+  while (u && u.kind != 's') u = u.box;
+  return u;
+}
+// The containers whose children changed and the Scrolls with something of
+// another size, until the end of the batch: one can get a thousand lines.
+static NSMutableOrderedSet<LimenUi *> *ui_changed, *ui_loose;
+static void ui_resized(LimenUi *u) {
+  for (; u; u = u.box) {
+    u.known = NO;
+    if (u.kind != 's') continue;
+    if (!ui_loose) ui_loose = [NSMutableOrderedSet orderedSet];
+    [ui_loose addObject:u];
+    return;
+  }
+}
+static void ui_arrange(LimenUi *box) {
+  if (!ui_changed) ui_changed = [NSMutableOrderedSet orderedSet];
+  [ui_changed addObject:box];
+  ui_resized(box);
+}
+static void ui_settle(void) {
+  NSMutableOrderedSet<LimenUi *> *fresh = [NSMutableOrderedSet orderedSet], *seen = [NSMutableOrderedSet orderedSet];
+  for (LimenUi *u in ui_changed) {
+    if (ui_all[@(u.ident)] != u) continue;
+    LimenUi *s = ui_scroll_of(u);
+    if (s && ![seen containsObject:s]) {
+      [seen addObject:s];
+      BOOL plain = s.kids.count == 1 && ui_plain(s.kids.firstObject), was = s.hand;
+      LimenHeld *page = (LimenHeld *)s.inner;
+      if (plain) {
+        ui_hand(s.kids.firstObject, YES);
+        if (!was) {
+          [NSLayoutConstraint deactivateConstraints:s.place];
+          page.tall = [page.heightAnchor constraintEqualToConstant:0];
+          page.least = [page.widthAnchor constraintGreaterThanOrEqualToConstant:0];
+          page.least.priority = NSLayoutPriorityDefaultHigh;   // as a button holds on to its size
+          [s.place setArray:@[page.tall, page.least]];
+          [NSLayoutConstraint activateConstraints:s.place];
+        }
+      } else if (was) {
+        for (LimenUi *k in s.kids) { ui_hand(k, NO); if (strchr("crg", k.kind)) ui_constrain_all(k); }
+      }
+      s.hand = plain;
+      if (was && !plain) ui_constrain(s);
+    }
+    if (!s.hand) [fresh addObject:u];
+  }
+  for (LimenUi *u in fresh) ui_constrain(u);
+  for (LimenUi *s in ui_loose) if (s.hand && ui_all[@(s.ident)] == s) ui_fit(s);
+  [ui_changed removeAllObjects];
+  [ui_loose removeAllObjects];
 }
 static void ui_forget(LimenUi *u) {
   for (LimenUi *k in u.kids) ui_forget(k);
@@ -3276,6 +3536,7 @@ static void ui_win_end(LimenWin *w) {
 }
 static void ui_show(LimenWin *w, LimenUi *u) {
   if (!u) return;
+  ui_settle();
   NSView *page = w.page, *v = u.outer;
   BOOL sized = u.kind == 'v' || ui_writes(u);
   if (!w.shown) {
@@ -3366,8 +3627,8 @@ static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
   LimenUi *u = ui_get(f[1]);
   if (!u) return;
   switch (op) {
-    case 'T': if (u.kind != 'f' || f[2].longLongValue >= u.seq) ui_text(u, f[3], NO); break;
-    case 'V': if (f[2].longLongValue >= u.seq) ui_value(u, f[3].integerValue); break;
+    case 'T': if (u.kind != 'f' || f[2].longLongValue >= u.seq) ui_text(u, f[3], NO); ui_resized(u); break;
+    case 'V': if (f[2].longLongValue >= u.seq) ui_value(u, f[3].integerValue); if (u.kind == 'o') ui_resized(u); break;
     case 'A': ui_text(u, f[2], YES); break;
     case 'P':
       if (u.kind == 'v') {
@@ -3379,10 +3640,10 @@ static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
       }
       if (u.kind == 'd') ui_draw(u, raw, len); else ui_picture(u, raw, len); break;
     case 'H':
-      if (u.kind == 'a') { ((NSButton *)u.inner).image = ui_icon(f[2], nil); break; }
+      if (u.kind == 'a') { ((NSButton *)u.inner).image = ui_icon(f[2], nil); ui_resized(u); break; }
       if (u.kind == 'e') { u.fresh = YES; u.typed = 0; u.texts++; break; }
       ((NSTextField *)u.inner).placeholderString = f[2]; break;
-    case 'R': ui_rows(u, (NSUInteger)f[2].integerValue, (NSUInteger)f[3].integerValue, [f subarrayWithRange:NSMakeRange(4, f.count - 4)]); break;
+    case 'R': ui_rows(u, (NSUInteger)f[2].integerValue, (NSUInteger)f[3].integerValue, [f subarrayWithRange:NSMakeRange(4, f.count - 4)]); if (u.kind == 'o') ui_resized(u); break;
     case 'K':
       if (u.kind == 'e') { ui_write(u, [f subarrayWithRange:NSMakeRange(3, f.count - 3)], f[2].longLongValue < u.seq); break; }
       [(LimenCanvas *)u.inner place:[f subarrayWithRange:NSMakeRange(3, f.count - 3)] late:f[2].longLongValue < u.seq]; break;
@@ -3448,6 +3709,7 @@ static void ui_batch(char *ops, size_t len) {
       }
       ui_do(f, raw, raw_len);
     }
+    ui_settle();
     // a canvas has the keyboard as it comes
     for (LimenUi *u in ui_all.allValues) {
       if (u.kind != 'v' || ((LimenCanvas *)u.inner).seen || !u.inner.window) continue;
