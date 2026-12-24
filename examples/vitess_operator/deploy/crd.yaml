@@ -48,12 +48,9 @@ spec:
                       message: keyspace cannot change; make another VitessCluster
                 shards:
                   type: integer
-                  description: How many shards the database is split over, each with its share of the rows.
+                  description: How many shards the database is split over, each with its share of the rows. A change makes the new shards beside the old, copies and compares the rows, has the new ones serve, and removes the old.
                   enum: [1, 2, 4, 8, 16]
                   default: 2
-                  x-kubernetes-validations:
-                    - rule: self == oldSelf
-                      message: shards cannot change yet; the operator does not move rows between shards
                 tablets:
                   type: integer
                   description: How many MySQL servers a shard has, one of them its primary. A write waits until a second one has it.

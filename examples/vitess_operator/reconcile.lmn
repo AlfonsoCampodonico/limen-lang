@@ -4,7 +4,9 @@
 use base64
 use cluster
 use cluster_parts
+use etcd
 use hex
+use http
 use json
 use k8s
 use kube
@@ -85,7 +87,8 @@ fn pass(o: Operator, mut k: kube.Client, ns_name: Str) -> Result[kube.Outcome, S
     match build(o, mut k, a, mut seen) {
         Ok(s) => {
             report(o, mut k, c, a, seen, s)?
-            Ok(kube.RequeueAfter(if s.ready { resync() } else { soon() }))
+            // a new shard has no tables until the operator sees its primary
+            Ok(kube.RequeueAfter(if s.reason == "Resharding" { 1s } else if s.ready { resync() } else { soon() }))
         },
         Err(Refused(why)) => {
             report(o, mut k, c, a, seen, waiting("Refused", why))?
@@ -96,6 +99,40 @@ fn pass(o: Operator, mut k: kube.Client, ns_name: Str) -> Result[kube.Outcome, S
             Ok(kube.Retry)
         },
     }
+}
+
+// ---------- which shards there are to be ----------
+
+// What the shards are now, of those Vitess has and the ones asked for.
+struct Plan {
+    // Vitess has them send rows to and from applications
+    serving: List[Str],
+    // to have servers
+    live: List[Str],
+    // to take the rows over
+    targets: List[Str],
+    // to go: of a change that is done, or that was taken back
+    leftover: List[Str],
+    // rows are being handed over, which has to go on whatever is asked for:
+    // until it is done some have no shard
+    between: Bool,
+}
+
+// `there` says of each of Vitess's shards whether it serves.
+fn plan(want: List[Str], there: Map[Str, Bool]) -> Plan {
+    let all = cluster_parts.in_order(there.keys())
+    let serving = all.filter(|s| there[s])
+    // a database that is new, or has only some of its shards yet
+    if all.all(|s| want.contains(s)) && want.any(|s| !all.contains(s)) {
+        return Plan { serving, live: want, targets: [], leftover: [], between: false }
+    }
+    if !cluster_parts.covers(serving) {
+        return Plan { serving, live: all, targets: [], leftover: [], between: true }
+    }
+    let leftover = all.filter(|s| !serving.contains(s) && !want.contains(s))
+    // one change at a time
+    let targets = if leftover.is_empty() { want.filter(|s| !serving.contains(s)) } else { [] }
+    Plan { serving, live: serving + targets, targets, leftover, between: false }
 }
 
 // ---------- the objects ----------
@@ -122,54 +159,387 @@ fn build(o: Operator, mut k: kube.Client, a: cluster_parts.Asked, mut seen: List
     let v = vtctld.connect(o.net.only(address), o.clock, address).map_error(|e| Failed_(e))?
     defer v.close()
     tell_vitess(o, v, a, vschema).map_error(|e| Failed_(e))?
-    for i in 0..<a.shards.len() {
-        apply(mut k, a, cluster_parts.shard(a, i))?
+    let there = v.shards(a.keyspace).map_error(|e| Failed_(e))?
+    let p = plan(a.shards, there)
+    let new = (p.targets + p.leftover).filter(|s| there.contains(s))
+    // no answer when there is no workflow yet, or a primary cannot say
+    let begun = !new.is_empty() && (v.switching(a.keyspace) ?? false)
+    if p.between || begun {
+        // the database waits for this, so it waits for nothing
+        if old_locks(o, mut k, a)? {
+            return Ok(waiting("Resharding", "the rows are being handed over to the new shards"))
+        }
+        go_on(o, v, a, p).map_error(|e| Failed_(e))?
+        return Ok(waiting("Resharding", "the rows are being handed over to the new shards"))
+    }
+    // the change before is done with first
+    let keep = p.live.filter(|s| there.contains(s))
+    let changing = !p.targets.is_empty() || !p.leftover.is_empty() || (cluster_parts.covers(p.serving) && !(others(mut k, a, "StatefulSet", keep)?).is_empty())
+    if changing {
+        let _ = old_locks(o, mut k, a)?
+    }
+    let before = if changing { v.moving(a.keyspace, p.serving).map_error(|e| Failed_(e))? } else { None }
+    if let Some(m) = before {
+        if let Err(e) = finish(o, v, a, m, there) {
+            return Ok(moving("the old shards cannot be forgotten yet: {e}"))
+        }
+        return Ok(moving("the new shards serve"))
+    }
+    if !p.leftover.is_empty() {
+        // of a change that was taken back: reads may go there already
+        v.rebuild(a.keyspace).map_error(|e| Failed_(e))?
+    }
+    let going = if changing { remove(o, mut k, a, keep)? } else { false }
+    if !p.leftover.is_empty() && !going {
+        v.delete_shards(a.keyspace, p.leftover).map_error(|e| Failed_(e))?
+        (o.log)("{cluster_parts.key(a)}: forgot {p.leftover.join(", ")}")
+    }
+    let fresh = p.targets.filter(|s| !there.contains(s))
+    let blocked = if going || fresh.is_empty() {
+        None
+    } else {
+        match old_disks(mut k, a, fresh)? {
+            Some(why) => Some(why),
+            None => no_rule(v, a, p.serving).map_error(|e| Failed_(e))?,
+        }
+    }
+    // while the servers of a shard that was go, its new ones do not come
+    let targets = if going || blocked.is_some() { [] } else { p.targets }
+    for s in if targets.is_empty() { p.live.filter(|s| !p.targets.contains(s)) } else { p.live } {
+        if !there.contains(s) && v.create_shard(a.keyspace, s).map_error(|e| Failed_(e))? {
+            (o.log)("{cluster_parts.key(a)}: shard {s} made")
+        }
+        apply(mut k, a, cluster_parts.shard(a, s, p.targets.contains(s)))?
     }
     apply(mut k, a, cluster_parts.failover(a))?
-    let state = shards(o, mut k, v, a)?
+    let all = shards(o, mut k, v, a, p.live.filter(|s| !p.targets.contains(s)) + targets)?
     seen.truncate(0)
-    for s in state {
+    for s in all {
         seen.push(s.status)
     }
+    let state = all.filter(|s| !targets.contains(s.status.name))
+    let new = all.filter(|s| targets.contains(s.status.name))
     let without = state.filter(|s| s.status.primary.is_none())
     if !without.is_empty() {
         return Ok(waiting("ShardsStarting", "no primary yet for {without.map(|s| s.status.name).join(", ")}"))
     }
     // the shards are changed before the routers: an old vtgate works with new
     // vttablets, as Vitess's own upgrade order has it
-    let updating = state.filter(|s| !s.stale.is_empty())
+    let updating = all.filter(|s| !s.stale.is_empty())
     if !updating.is_empty() {
         for s in updating {
             restart_one(o, mut k, v, a, s)?
         }
         let left = updating.map(|s| s.stale.len()).sum()
-        return Ok(waiting("Updating", "{left} MySQL servers are still to start again"))
+        return Ok(waiting("Updating", "{left} MySQL servers are still to start again{stuck(o, a, updating)}"))
     }
     apply(mut k, a, cluster_parts.routers(a))?
-    backups(mut k, a)?
+    backups(mut k, a, state.map(|s| s.status.name))?
     let down = state.filter(|s| s.status.ready < s.status.tablets)
     if !down.is_empty() {
-        return Ok(waiting("ShardsDegraded", down.map(|s| "{s.status.name}: {s.status.ready} of {s.status.tablets} servers are up").join("; ")))
+        return Ok(waiting("ShardsDegraded", down.map(|s| "{s.status.name}: {s.status.ready} of {s.status.tablets} servers are up").join("; ") + stuck(o, a, down)))
     }
+    first_backups(o, mut k, a, state)?
     let up = replicas(mut k, a, "deployments", a.name)?
     if up < a.routers {
         return Ok(waiting("RoutersStarting", "{up} of {a.routers} vtgates are up"))
     }
+    if let Some(why) = blocked {
+        return Ok(refused_move(why))
+    }
+    if going || !p.leftover.is_empty() {
+        return Ok(moving("removing the servers of shards that serve nothing"))
+    }
+    if !new.is_empty() {
+        return Ok(match move_rows(o, mut k, v, a, p, state, new) {
+            Ok(s) => s,
+            Err(e) => {
+                (o.log)("{cluster_parts.key(a)}: {e}")
+                moving("the old shards serve; trying again: {e}")
+            },
+        })
+    }
     Ok(State { ready: true, reason: "Ready", message: "connect with the Secret {cluster_parts.secret_name(a)}" })
 }
 
-// Where an object is in the API, by its kind.
-fn place(a: cluster_parts.Asked, kind: Str, name: Str) -> Result[Str, Stop] {
-    let base = match kind {
-        "Service" => "/api/v1/namespaces/{a.namespace}/services",
-        "Secret" => "/api/v1/namespaces/{a.namespace}/secrets",
-        "StatefulSet" => "/apis/apps/v1/namespaces/{a.namespace}/statefulsets",
-        "Deployment" => "/apis/apps/v1/namespaces/{a.namespace}/deployments",
-        "CronJob" => "/apis/batch/v1/namespaces/{a.namespace}/cronjobs",
-        "PodDisruptionBudget" => "/apis/policy/v1/namespaces/{a.namespace}/poddisruptionbudgets",
+// ---------- moving the rows to other shards ----------
+
+// The database serves meanwhile, so it is ready.
+fn moving(message: Str) -> State {
+    State { ready: true, reason: "Resharding", message }
+}
+
+fn refused_move(why: Str) -> State {
+    State { ready: true, reason: "ReshardRefused", message: why }
+}
+
+// One step from the shards that serve to `new`, which copy the rows, follow
+// what is written, are compared, and then serve instead.
+fn move_rows(o: Operator, mut k: kube.Client, v: vtctld.Vtctld, a: cluster_parts.Asked, p: Plan, old: List[Shard], new: List[Shard]) -> Result[State, Str] {
+    let up = new.filter(|s| s.status.primary.is_some() && s.status.ready == s.status.tablets).len()
+    let say = |what: Str| (o.log)("{cluster_parts.key(a)}: {what}")
+    let again = ". The old shards serve. To try again, set shards to {p.serving.len()}, and to {p.targets.len()} after that"
+    let found = match v.moving(a.keyspace, p.targets) {
+        // a primary cannot say it in its first moments
+        Err(_) if up < new.len() => None,
+        r => r?,
+    }
+    if found.is_none() {
+        for s in new {
+            if let (Some(from), Some(to)) = (old[0].primary, s.primary) {
+                if v.give_tables(from.alias, a.keyspace, s.status.name, to.alias)? {
+                    say("{s.status.name} has the tables now")
+                }
+            }
+        }
+    }
+    if new.any(|s| s.status.primary.is_none()) {
+        return Ok(moving("{up} of {new.len()} new shards are up{stuck(o, a, new)}"))
+    }
+    let m = found ?? {
+        if up < new.len() {
+            return Ok(moving("{up} of {new.len()} new shards are up{stuck(o, a, new)}"))
+        }
+        // the new shards got them when they started
+        let odd = different(v, old, new)?
+        if !odd.is_empty() {
+            return Ok(refused_move("made or changed while the new shards started, and not the same there: {odd.join(", ")}{again}"))
+        }
+        v.start_moving(a.keyspace, p.serving, p.targets)?
+        say("copying the rows of {p.serving.join(", ")} to {p.targets.join(", ")}")
+        return Ok(moving("copying the rows"))
+    }
+    match m.at {
+        Stuck(why) => { return Ok(refused_move("the copy has stopped: {why}{again}")) },
+        Copying => {
+            let (done, all) = v.copied(a.keyspace)?
+            // MySQL's estimates are of some moments ago
+            let part = if all == 0 { 0 } else if done < all { done * 100 / all } else { 99 }
+            return Ok(moving("copying the rows: about {part} %"))
+        },
+        // the pass sees that they serve when it asks which do
+        Moved => { return Ok(moving("the new shards serve")) },
+        Following => (),
+    }
+    match v.compared(a.keyspace)? {
+        NotYet => {
+            v.compare(a.keyspace)?
+            say("comparing the rows")
+            Ok(moving("comparing the rows"))
+        },
+        Comparing => Ok(moving("comparing the rows")),
+        Broken(why) => Ok(moving("comparing the rows again after an error: {why}")),
+        Differ(tables) => Ok(refused_move("the new shards have other rows than the old in {tables}{again}")),
+        Same => {
+            if up < new.len() {
+                return Ok(moving("the rows are the same; {up} of {new.len()} new shards are up{stuck(o, a, new)}"))
+            }
+            // a table made since the copy began is not in the new shards
+            let odd = different(v, old, new)?
+            if !odd.is_empty() {
+                return Ok(refused_move("made or changed since the copy began, and not the same in the new shards: {odd.join(", ")}{again}"))
+            }
+            // or the rows would be out of reach until they do
+            if let Some(gate) = unaware(o, mut k, a, p.targets)? {
+                return Ok(moving("the rows are the same; {gate} does not reach all new primaries yet"))
+            }
+            v.switch(a.keyspace)?
+            say("{p.targets.join(", ")} serve now")
+            Ok(moving("the new shards serve"))
+        },
+    }
+}
+
+// The tables that are not in every new shard as they are in the old.
+fn different(v: vtctld.Vtctld, old: List[Shard], new: List[Shard]) -> Result[List[Str], Str] {
+    let mut names = []
+    if let Some(from) = old[0].primary {
+        for s in new {
+            if let Some(to) = s.primary {
+                names = names + v.other_tables(from.alias, to.alias)?
+            }
+        }
+    }
+    Ok(names.distinct())
+}
+
+// A vtgate that does not know the primaries of these shards. Each looks for
+// new servers now and then, and Vitess switches without asking them.
+fn unaware(o: Operator, mut k: kube.Client, a: cluster_parts.Asked, shards: List[Str]) -> Result[Option[Str], Str] {
+    let list = "{collection_of(a, "Pod").map_error(|_| "no Pods")?}?labelSelector={cluster_parts.cluster_label()}%3D{a.name},{cluster_parts.part_label()}%3Dvtgate"
+    let got = call("GET {list}", k.list(list))?
+    let pods = got.get("items").flat_map(|x| x.as_list()) ?? []
+    for pod in pods.filter(|p| !kube.deleting(p)) {
+        let name = str_at(pod, ["metadata", "name"])
+        let ip = str_at(pod, ["status", "podIP"])
+        let address = if ip.contains(":") { "[{ip}]:15001" } else { "{ip}:15001" }
+        let known = match time.within(o.clock, 5s, || http.get(o.net.only(address), "http://{address}/debug/vars")) {
+            Ok(r) => match json.parse(r.body) {
+                Ok(vars) => shards.all(|s| reaches(vars, a.keyspace, s)),
+                Err(_) => false,
+            },
+            _ => false,
+        }
+        if !known {
+            return Ok(Some(name))
+        }
+    }
+    Ok(None)
+}
+
+// Whether a vtgate with these counters has a shard's primary.
+fn reaches(vars: json.Value, keyspace: Str, shard: Str) -> Bool {
+    (vars.get("HealthcheckConnections").flat_map(|c| c.get("{keyspace}.{shard}.primary")).flat_map(|n| n.as_int()) ?? 0) > 0
+}
+
+// After the new shards serve: first Vitess forgets the old.
+fn finish(o: Operator, v: vtctld.Vtctld, a: cluster_parts.Asked, m: vtctld.Move, there: Map[Str, Bool]) -> Result[(), Str] {
+    // the switch was cut off near its end
+    match m.at {
+        Moved => (),
+        _ => v.switch_on(a.keyspace)?,
+    }
+    v.finish(a.keyspace, m.from.any(|s| !there.contains(s)))?
+    (o.log)("{cluster_parts.key(a)}: forgot {m.from.join(", ")}")
+    Ok(())
+}
+
+// Finish a switch that was cut off, as when vtctld dies in it. No other goes
+// on meanwhile: nothing has a lock, and only this operator starts one.
+fn go_on(o: Operator, v: vtctld.Vtctld, a: cluster_parts.Asked, p: Plan) -> Result[(), Str] {
+    let tablets = v.tablets(a.keyspace)?
+    let mut journal = p.between
+    for s in p.serving {
+        if !journal {
+            let primary = vtctld.primary(tablets, s) ?? { return Err("no primary for {s}") }
+            journal = v.journaled(primary.alias)?
+        }
+    }
+    if journal {
+        (o.log)("{cluster_parts.key(a)}: finishing the move to the new shards")
+        return v.switch_on(a.keyspace)
+    }
+    (o.log)("{cluster_parts.key(a)}: the switch was cut off: the old shards take writes again, and it starts over")
+    v.undo_switch(a.keyspace, p.serving)?
+    v.switch(a.keyspace)
+}
+
+// Remove Vitess's locks whose owner has died, which would last a day. Whether
+// there are others.
+fn old_locks(o: Operator, mut k: kube.Client, a: cluster_parts.Asked) -> Result[Bool, Stop] {
+    let address = cluster_parts.etcd_address(a)
+    let e = etcd.connect(o.net.only(address), o.clock, address).map_error(|e| Failed_(e))?
+    defer e.close()
+    let locks = e.locks(a.keyspace).map_error(|e| Failed_(e))?
+    if locks.is_empty() {
+        return Ok(false)
+    }
+    // after the locks: an owner is there before its lock
+    let list = "{collection_of(a, "Pod")?}?labelSelector={cluster_parts.cluster_label()}%3D{a.name}"
+    let got = call("GET {list}", k.list(list)).map_error(|e| Failed_(e))?
+    let pods = got.get("items").flat_map(|x| x.as_list()) ?? []
+    let dead = locks.filter(|l| !pods.any(|p| holds(p, l.host, l.since)))
+    for l in dead {
+        e.unlock(l).map_error(|e| Failed_(e))?
+        (o.log)("{cluster_parts.key(a)}: removed the lock for {l.action} of {l.host}, which died with it")
+    }
+    Ok(dead.len() < locks.len())
+}
+
+// Whether the pod is `host`, and its vttablet or vtctld, which made the lock
+// at `since`, has run from before then until now.
+fn holds(pod: json.Value, host: Str, since: Int[ms]) -> Bool {
+    let all = pod.get("status").flat_map(|s| s.get("containerStatuses")).flat_map(|c| c.as_list()) ?? []
+    str_at(pod, ["metadata", "name"]) == host && all.any(|c| {
+        ["vttablet", "vtctld"].contains(str_at(c, ["name"])) && (match time.parse_iso(str_at(c, ["state", "running", "startedAt"])) {
+            Ok(t) => t <= since,
+            Err(_) => false,
+        })
+    })
+}
+
+// The cluster's objects of a kind that are of a shard, and not one of `keep`.
+fn others(mut k: kube.Client, a: cluster_parts.Asked, kind: Str, keep: List[Str]) -> Result[List[json.Value], Stop] {
+    let parts = keep.map(|s| cluster_parts.shard_part(s))
+    let list = "{collection_of(a, kind)?}?labelSelector={cluster_parts.cluster_label()}%3D{a.name}"
+    let got = call("GET {list}", k.list(list)).map_error(|e| Failed_(e))?
+    Ok((got.get("items").flat_map(|x| x.as_list()) ?? []).filter(|x| {
+        let part = str_at(x, ["metadata", "labels", cluster_parts.part_label()])
+        part.starts_with("shard-") && !parts.contains(part)
+    }))
+}
+
+// Remove the servers of all shards but `keep`: whether some are there still.
+// What becomes of their disks is as the StatefulSet says, which goes last:
+// while it is there, a pass knows that there is something to remove.
+fn remove(o: Operator, mut k: kube.Client, a: cluster_parts.Asked, keep: List[Str]) -> Result[Bool, Stop] {
+    let mut there = false
+    for kind in ["CronJob", "PodDisruptionBudget", "StatefulSet"] {
+        for x in others(mut k, a, kind, keep)? {
+            there = true
+            if owned(a, x) && !kube.deleting(x) {
+                let path = place(a, kind, str_at(x, ["metadata", "name"]))?
+                call("DELETE {path}", k.delete(path, uid: Some(str_at(x, ["metadata", "uid"])))).map_error(|e| Failed_(e))?
+                (o.log)("{cluster_parts.key(a)}: removed the {kind} {str_at(x, ["metadata", "name"])}")
+            }
+        }
+    }
+    Ok(there || !(others(mut k, a, "Pod", keep)?).is_empty())
+}
+
+// Why `shards` cannot be made: disks of the same names, which hold the rows
+// of a time when there were such shards. Those are not for the operator to
+// delete, nor to start from.
+fn old_disks(mut k: kube.Client, a: cluster_parts.Asked, shards: List[Str]) -> Result[Option[Str], Stop] {
+    let mut names = []
+    for s in shards {
+        let list = "/api/v1/namespaces/{a.namespace}/persistentvolumeclaims?labelSelector={cluster_parts.cluster_label()}%3D{a.name},{cluster_parts.part_label()}%3D{cluster_parts.shard_part(s)}"
+        let got = call("GET {list}", k.list(list)).map_error(|e| Failed_(e))?
+        for x in got.get("items").flat_map(|x| x.as_list()) ?? [] {
+            names.push(str_at(x, ["metadata", "name"]))
+        }
+    }
+    Ok(if names.is_empty() {
+        None
+    } else {
+        Some("the disks {names.join(", ")} hold rows from when there were such shards before: delete the PersistentVolumeClaims to go on")
+    })
+}
+
+// Vitess cannot move the rows of a table that has no rule for them, and says
+// so late and badly.
+fn no_rule(v: vtctld.Vtctld, a: cluster_parts.Asked, serving: List[Str]) -> Result[Option[Str], Str] {
+    let tablets = v.tablets(a.keyspace)?
+    let from = match serving.first().flat_map(|s| vtctld.primary(tablets, s)) {
+        Some(t) => t.alias,
+        None => { return Ok(None) },
+    }
+    let names = v.without_rule(a.keyspace, from)?
+    Ok(if names.is_empty() {
+        None
+    } else {
+        Some("the VSchema does not say which shard the rows of {names.join(", ")} go to: say so there, or drop what is not needed")
+    })
+}
+
+// Where the objects of a kind are in the API.
+fn collection_of(a: cluster_parts.Asked, kind: Str) -> Result[Str, Stop] {
+    let (api, plural) = match kind {
+        "Service" => ("/api/v1", "services"),
+        "Secret" => ("/api/v1", "secrets"),
+        "Pod" => ("/api/v1", "pods"),
+        "StatefulSet" => ("/apis/apps/v1", "statefulsets"),
+        "Deployment" => ("/apis/apps/v1", "deployments"),
+        "CronJob" => ("/apis/batch/v1", "cronjobs"),
+        "Job" => ("/apis/batch/v1", "jobs"),
+        "PodDisruptionBudget" => ("/apis/policy/v1", "poddisruptionbudgets"),
         _ => { return Err(Failed_("no path for a {kind}")) },
     }
-    Ok("{base}/{name}")
+    Ok("{api}/namespaces/{a.namespace}/{plural}")
+}
+
+fn place(a: cluster_parts.Asked, kind: Str, name: Str) -> Result[Str, Stop] {
+    Ok("{collection_of(a, kind)?}/{name}")
 }
 
 fn str_at(v: json.Value, path: List[Str]) -> Str {
@@ -211,8 +581,8 @@ fn apply(mut k: kube.Client, a: cluster_parts.Asked, objects: List[json.Value]) 
 
 // The CronJobs that make the backups. They go when none are asked for any
 // more; the backups stay.
-fn backups(mut k: kube.Client, a: cluster_parts.Asked) -> Result[(), Stop] {
-    for i in 0..<a.shards.len() {
+fn backups(mut k: kube.Client, a: cluster_parts.Asked, shards: List[Str]) -> Result[(), Stop] {
+    for i in shards {
         if let Some(b) = a.backup {
             apply(mut k, a, [cluster_parts.backup_job(a, i, b)])?
         } else {
@@ -226,8 +596,31 @@ fn backups(mut k: kube.Client, a: cluster_parts.Asked) -> Result[(), Stop] {
     Ok(())
 }
 
+// A shard that has none gets one now: after a change of their number, the
+// backups there are of other shards.
+fn first_backups(o: Operator, mut k: kube.Client, a: cluster_parts.Asked, state: List[Shard]) -> Result[(), Stop] {
+    if a.backup.is_none() {
+        return Ok(())
+    }
+    for s in state.filter(|s| s.status.last_backup.is_none()) {
+        let path = place(a, "CronJob", cluster_parts.backup_name(a, s.status.name))?
+        let cron = call("GET {path}", k.get(path)).map_error(|e| Failed_(e))?
+        if let Some(job) = cluster_parts.first_backup(cron) {
+            let jobs = collection_of(a, "Job")?
+            let r = k.create(jobs, cluster_parts.manager(), job)
+            if let Ok((409, _)) = r {
+                // it is there: running, or it failed and its CronJob is next
+                continue
+            }
+            call("POST {jobs}", r).map_error(|e| Failed_(e))?
+            (o.log)("{cluster_parts.key(a)}: {s.status.name}: making its first backup")
+        }
+    }
+    Ok(())
+}
+
 // When the shard's last backup was done, as its CronJob has it.
-fn last_backup(mut k: kube.Client, a: cluster_parts.Asked, i: Int) -> Result[Option[Str], Stop] {
+fn last_backup(mut k: kube.Client, a: cluster_parts.Asked, i: Str) -> Result[Option[Str], Stop] {
     if a.backup.is_none() {
         return Ok(None)
     }
@@ -270,9 +663,6 @@ fn tell_vitess(o: Operator, v: vtctld.Vtctld, a: cluster_parts.Asked, vschema: O
     let say = |made: Bool, what: Str| if made { (o.log)("{cluster_parts.key(a)}: {what}") }
     say(v.create_cell(cluster_parts.cell(), cluster_parts.etcd_address(a))?, "cell {cluster_parts.cell()} made")
     say(v.create_keyspace(a.keyspace)?, "keyspace {a.keyspace} made")
-    for s in a.shards {
-        say(v.create_shard(a.keyspace, s)?, "shard {s} made")
-    }
     if let Some(want) = vschema {
         say(v.set_vschema(a.keyspace, want)?, "VSchema set")
     }
@@ -285,6 +675,8 @@ struct Pod {
     ready: Bool,
     revision: Str,
     leaving: Bool,
+    // when it was last up, or was made
+    since: Str,
 }
 
 struct Shard {
@@ -297,22 +689,37 @@ struct Shard {
 
 fn pod_of(v: json.Value) -> Pod {
     let conditions = v.get("status").flat_map(|s| s.get("conditions")).flat_map(|c| c.as_list()) ?? []
+    let ready = conditions.find(|c| str_at(c, ["type"]) == "Ready")
     Pod {
+        since: match ready {
+            Some(c) => str_at(c, ["lastTransitionTime"]),
+            None => str_at(v, ["metadata", "creationTimestamp"]),
+        },
         name: str_at(v, ["metadata", "name"]),
         uid: str_at(v, ["metadata", "uid"]),
-        ready: conditions.any(|c| str_at(c, ["type"]) == "Ready" && str_at(c, ["status"]) == "True"),
+        ready: ready.map(|c| str_at(c, ["status"])) == Some("True"),
         revision: str_at(v, ["metadata", "labels", "controller-revision-hash"]),
         leaving: kube.deleting(v),
     }
 }
 
-fn shards(o: Operator, mut k: kube.Client, v: vtctld.Vtctld, a: cluster_parts.Asked) -> Result[List[Shard], Stop] {
+// What to add to a message about shards that wait for a server: which one has
+// been away too long to come back by itself, and what can be done.
+fn stuck(o: Operator, a: cluster_parts.Asked, all: List[Shard]) -> Str {
+    let long = all.flat_map(|s| s.pods).filter(|p| !p.ready && (match time.parse_iso(p.since) {
+        Ok(t) => o.clock.now_ms() - t > 5min,
+        Err(_) => false,
+    }))
+    long.map(|p| ". {p.name} has not been up since {p.since}. If it is not to come back, this makes it again from its shard's primary: kubectl -n {a.namespace} delete --wait=false pvc/data-{p.name} pod/{p.name}").join("")
+}
+
+fn shards(o: Operator, mut k: kube.Client, v: vtctld.Vtctld, a: cluster_parts.Asked, names: List[Str]) -> Result[List[Shard], Stop] {
     let tablets = v.tablets(a.keyspace).map_error(|e| Failed_(e))?
     let mut all = []
-    for (i, name) in a.shards.with_index() {
-        let set_path = "/apis/apps/v1/namespaces/{a.namespace}/statefulsets/{cluster_parts.shard_name(a, i)}"
+    for name in names {
+        let set_path = "/apis/apps/v1/namespaces/{a.namespace}/statefulsets/{cluster_parts.shard_name(a, name)}"
         let set = call("GET {set_path}", k.get(set_path)).map_error(|e| Failed_(e))?
-        let list = "/api/v1/namespaces/{a.namespace}/pods?labelSelector={cluster_parts.cluster_label()}%3D{a.name},{cluster_parts.part_label()}%3Dshard-{i}"
+        let list = "/api/v1/namespaces/{a.namespace}/pods?labelSelector={cluster_parts.cluster_label()}%3D{a.name},{cluster_parts.part_label()}%3D{cluster_parts.shard_part(name)}"
         let got = call("GET {list}", k.list(list)).map_error(|e| Failed_(e))?
         let pods = (got.get("items").flat_map(|x| x.as_list()) ?? []).map(|p| pod_of(p))
         // what a change means for the pods is known once the StatefulSet's
@@ -321,7 +728,7 @@ fn shards(o: Operator, mut k: kube.Client, v: vtctld.Vtctld, a: cluster_parts.As
         let current = int_at(set, ["status", "observedGeneration"]) == int_at(set, ["metadata", "generation"])
         let primary = vtctld.primary(tablets, name)
         all.push(Shard {
-            status: cluster.vitess_cluster_status_shard(name, pods.filter(|p| p.ready).len(), a.tablets, primary: primary.map(|t| t.pod()), last_backup: last_backup(mut k, a, i)?),
+            status: cluster.vitess_cluster_status_shard(name, pods.filter(|p| p.ready).len(), a.tablets, primary: primary.map(|t| t.pod()), last_backup: last_backup(mut k, a, name)?),
             pods,
             primary,
             stale: if current && revision != "" { pods.filter(|p| p.revision != revision) } else { [] },
@@ -403,7 +810,7 @@ fn status_for(a: cluster_parts.Asked, shards: List[cluster.VitessClusterStatusSh
     let whole = shards.filter(|x| x.primary.is_some() && x.ready == x.tablets).len()
     let st = cluster.vitess_cluster_status(
         observed_generation: Some(a.generation),
-        shards_ready: Some("{whole}/{a.shards.len()}"),
+        shards_ready: Some("{whole}/{if shards.is_empty() { a.shards.len() } else { shards.len() }}"),
         address: Some(cluster_parts.address(a)),
         secret_name: Some(cluster_parts.secret_name(a)),
         shards: Some(shards),
@@ -412,11 +819,15 @@ fn status_for(a: cluster_parts.Asked, shards: List[cluster.VitessClusterStatusSh
     if a.status == Some(st) { None } else { Some(st) }
 }
 
+// The reason the last pass gave.
+fn was(a: cluster_parts.Asked) -> Str {
+    (a.status?.conditions ?? []).find(|x| x.type_ == "Ready")?.reason ?? ""
+}
+
 fn report(o: Operator, mut k: kube.Client, c: cluster.VitessCluster, a: cluster_parts.Asked, shards: List[cluster.VitessClusterStatusShard], s: State) -> Result[(), Str] {
     let st = status_for(a, shards, s, now(o)) ?? { return Ok(()) }
     call("status", k.patch_status(c.path(), json.Obj([json.field("status", json.to_value(st))])))?
-    let was = (a.status?.conditions ?? []).find(|x| x.type_ == "Ready")
-    if was?.reason != Some(s.reason) {
+    if was(a) != s.reason {
         tell(o, mut k, a, if s.ready { "Normal" } else { "Warning" }, s.reason, s.message)
         (o.log)("{cluster_parts.key(a)}: {s.reason}: {s.message}")
     }
@@ -471,6 +882,7 @@ fn shard_of(letters: Str) -> Shard {
         ready: x.1 == x.1.to_lower(),
         revision: x.1.to_lower(),
         leaving: false,
+        since: "",
     })
     Shard {
         status: cluster.vitess_cluster_status_shard("-80", pods.filter(|p| p.ready).len(), 3, primary: Some("p0")),
@@ -499,4 +911,52 @@ test "one server at a time starts again, the primary last" for (letters, want) i
         Demote => "demote",
     }
     assert_eq(got, want)
+}
+
+test "what the shards are to be" for (want, there, wanted) in [
+    // new, and half made
+    (2, "", "live -80 80-"),
+    (2, "-80+", "live -80 80-"),
+    (2, "-80+ 80-+", "live -80 80-"),
+    // split, before and while the rows are copied
+    (2, "-+", "live - -80 80-, targets -80 80-"),
+    (2, "-+ -80 80-", "live - -80 80-, targets -80 80-"),
+    // taken back
+    (1, "-+ -80 80-", "live -, leftover -80 80-"),
+    // another number meanwhile: the first change goes first
+    (4, "-+ -80 80-", "live -, leftover -80 80-"),
+    // the new shards serve
+    (2, "- -80+ 80-+", "live -80 80-, leftover -"),
+    // cut off while they were made to
+    (2, "- -80 80-", "between"),
+    (2, "- -80+ 80-", "between"),
+    (1, "- -80+ 80-", "between"),
+] {
+    let mut m = map()
+    for s in there.split(" ").filter(|s| s != "") {
+        m[s.replace("+", "")] = s.ends_with("+")
+    }
+    let p = plan(cluster_parts.shard_names(want), m)
+    let part = |name: Str, of: List[Str]| if of.is_empty() { "" } else { ", {name} {of.join(" ")}" }
+    let got = if p.between { "between" } else { "live {p.live.join(" ")}{part("targets", p.targets)}{part("leftover", p.leftover)}" }
+    assert_eq(got, wanted)
+}
+
+test "a router has to know the new primaries" for (shard, want) in [("-80", true), ("80-", false), ("-40", false)] {
+    let vars = json.parse(`{"HealthcheckConnections":{"commerce.-80.primary":1,"commerce.-80.replica":2,"commerce.80-.replica":2,"commerce.-40.primary":0}}`) ?? panic("not JSON")
+    assert_eq(reaches(vars, "commerce", shard), want)
+}
+
+test "a lock is its owner's for as long as that runs" for (host, state, want) in [
+    ("db-x-80-0", `"running":{"startedAt":"2026-12-24T15:00:00Z"}`, true),
+    // started again since
+    ("db-x-80-0", `"running":{"startedAt":"2026-12-24T15:04:39Z"}`, false),
+    ("db-x-80-0", `"waiting":{"reason":"CrashLoopBackOff"}`, false),
+    ("db-80-x-0", `"running":{"startedAt":"2026-12-24T15:00:00Z"}`, false),
+] {
+    let text = `{"metadata":{"name":"db-x-80-0"},"status":{"containerStatuses":[
+        {"name":"mysqld","state":{"running":{"startedAt":"2026-12-24T15:00:00Z"}}},
+        {"name":"vttablet","state":{` + state + "}}]}}"
+    let pod = json.parse(text) ?? panic("not JSON")
+    assert_eq(holds(pod, host, time.date(2026, 12, 24) + 15h + 3min), want)
 }

@@ -3,9 +3,9 @@
 //   NAME-etcd       a StatefulSet, the topology store
 //   NAME-vtctld     a Deployment, Vitess's control server
 //   NAME-vtorc      a Deployment, which promotes a replica when a primary dies
-//   NAME-s0, -s1..  a StatefulSet for each shard: MySQL with a vttablet beside it
+//   NAME-x-80 ..    a StatefulSet for each shard: MySQL with a vttablet beside it
 //   NAME            a Deployment and a Service, the vtgates applications connect to
-//   NAME-s0-backup  a CronJob for each shard, when backups are asked for
+//   NAME-x-80-backup  a CronJob for each shard, when backups are asked for
 //   NAME-app        a Secret with where to connect and as whom
 use base64
 use cluster
@@ -74,6 +74,27 @@ pub fn shard_names(n: Int) -> List[Str] {
     (0..<n).map(|i| "{bound(i)}-{bound(i + 1)}")
 }
 
+// Where a shard's range starts, and how wide it is, in the first byte of a
+// keyspace id: (128, 128) for 80-.
+fn span(shard: Str) -> (Int, Int) {
+    let at = |s: Str, open: Int| match hex.decode(s) {
+        Ok(b) if b.len() > 0 => b[0],
+        _ => open,
+    }
+    let ends = shard.split("-")
+    let from = at(ends[0], 0)
+    (from, at(ends[ends.len() - 1], 256) - from)
+}
+
+pub fn in_order(shards: List[Str]) -> List[Str] {
+    shards.sort_by(|s| span(s).0)
+}
+
+// Whether `shards`, which do not overlap, have a place for every row.
+pub fn covers(shards: List[Str]) -> Bool {
+    shards.map(|s| span(s).1).sum() == 256
+}
+
 pub fn key(a: Asked) -> Str {
     "{a.namespace}/{a.name}"
 }
@@ -95,8 +116,14 @@ pub fn part_label() -> Str {
     "limen.dev/vitess-part"
 }
 
-pub fn shard_name(a: Asked, i: Int) -> Str {
-    "{a.name}-s{i}"
+// An object's name cannot have a range that is open at one end: -80 is x-80
+// there, and 80- is 80-x.
+fn tidy(shard: Str) -> Str {
+    shard.split("-").map(|b| if b == "" { "x" } else { b }).join("-")
+}
+
+pub fn shard_name(a: Asked, shard: Str) -> Str {
+    "{a.name}-{tidy(shard)}"
 }
 
 pub fn etcd_address(a: Asked) -> Str {
@@ -304,16 +331,16 @@ fn backup_env(a: Asked) -> List[k8s.EnvVar] {
     [("AWS_ACCESS_KEY_ID", "accessKeyId"), ("AWS_SECRET_ACCESS_KEY", "secretAccessKey")].map(|e| k8s.env_var(e.0, value_from: Some(k8s.env_var_source(secret_key_ref: Some(k8s.secret_key_selector(e.1, name: Some("{b.secret_name}")))))))
 }
 
-pub fn backup_name(a: Asked, i: Int) -> Str {
-    "{shard_name(a, i)}-backup"
+pub fn backup_name(a: Asked, shard: Str) -> Str {
+    "{shard_name(a, shard)}-backup"
 }
 
 // It asks vtctld for a backup of the shard, which has a replica make it, and
 // then removes those over the number to keep. A backup that fails removes
 // none. Its pods are not the cluster's: they come and go.
-pub fn backup_job(a: Asked, i: Int, b: cluster.VitessClusterSpecBackup) -> json.Value {
-    let name = backup_name(a, i)
-    let shard = "{a.keyspace}/{a.shards[i]}"
+pub fn backup_job(a: Asked, range: Str, b: cluster.VitessClusterSpecBackup) -> json.Value {
+    let name = backup_name(a, range)
+    let shard = "{a.keyspace}/{range}"
     let keep = match b.keep {
         Some(n) => n + 0,
         None => 7,
@@ -358,8 +385,27 @@ done
             successful_jobs_history_limit: Some(1),
             failed_jobs_history_limit: Some(2),
         ),
-        metadata: meta(a, name, shard_part(i)),
+        metadata: meta(a, name, shard_part(range)),
     ))
+}
+
+// One made now, of the CronJob `cron`, as `kubectl create job --from` does:
+// for a shard that has none, which is not to wait for the night.
+pub fn first_backup(cron: json.Value) -> Option[json.Value] {
+    let c: k8s.CronJob = json.from_value(cron) ?? { return None }
+    let m = c.metadata?
+    let name = m.name?
+    let mut by_hand = map()
+    by_hand["cronjob.kubernetes.io/instantiate"] = "manual"
+    Some(json.to_value(k8s.job(
+        metadata: Some(k8s.object_meta(
+            name: Some("{name}-first"),
+            namespace: m.namespace,
+            annotations: Some(by_hand),
+            owner_references: Some([k8s.owner_reference("batch/v1", "CronJob", name, m.uid ?? "", controller: Some(true))]),
+        )),
+        spec: c.spec.job_template.spec,
+    )))
 }
 
 // ---------- the servers without a disk ----------
@@ -408,6 +454,8 @@ pub fn routers(a: Asked) -> List[json.Value] {
         "--cell={cell()}",
         "--cells-to-watch={cell()}",
         "--tablet-types-to-wait=PRIMARY",
+        // new shards wait for every vtgate to find their servers
+        "--tablet-refresh-interval=10s",
         "--service-map=grpc-vtgateservice",
         "--grpc-port=15991",
         "--mysql-server-port=3306",
@@ -434,30 +482,42 @@ pub fn routers(a: Asked) -> List[json.Value] {
 
 // ---------- the shards ----------
 
-fn shard_part(i: Int) -> Str {
-    "shard-{i}"
+pub fn shard_part(shard: Str) -> Str {
+    "shard-{tidy(shard)}"
 }
 
-// The first of the numbers that name a shard's tablets, which are also
-// their MySQL server ids: 100 for the first shard, 200 for the second.
-pub fn first_uid(i: Int) -> Int {
-    (i + 1) * 100
+// The first of the numbers that name a shard's tablets, which are also their
+// MySQL server ids. No two shards share one, also those of before and after
+// a change of their number, which are there at once: 200 and 300 are the two
+// halves, 400 to 700 the quarters.
+pub fn first_uid(shard: Str) -> Int {
+    let (from, width) = span(shard)
+    (256 / width + from / width) * 100
 }
 
-pub fn shard(a: Asked, i: Int) -> List[json.Value] {
-    let name = shard_name(a, i)
-    let part = shard_part(i)
+// A shard that serves no rows yet, `fresh`, takes them from the shards of
+// before. Its disks go with it, since those shards have the rows until then.
+pub fn shard(a: Asked, range: Str, fresh: Bool = false) -> List[json.Value] {
+    let name = shard_name(a, range)
+    let part = shard_part(range)
     let both = [k8s.volume_mount("/vt/vtdataroot", "data"), k8s.volume_mount("/vt/socket", "socket")]
     let env = [field_env("POD_NAME", "metadata.name"), k8s.env_var("VTDATAROOT", value: Some("/vt/vtdataroot"))]
     // MySQL takes a lock file for a live server when its process id is in
     // use again, as it is in a container started again: they go first. Half
-    // of what it may use is for its cache of the tables.
-    let mysql_script = "uid=$(({first_uid(i)} + $\{POD_NAME##*-}))
+    // of what it may use is for its cache of the tables. vt_clone is whom
+    // another server of the shard copies this one's files as.
+    let mysql_script = "uid=$(({first_uid(range)} + $\{POD_NAME##*-}))
 rm -f /vt/socket/* /vt/vtdataroot/vt_*/mysql.sock*
 export EXTRA_MY_CNF=/vt/socket/extra.cnf
-: > $EXTRA_MY_CNF
-if [ -n \"$MYSQL_MEMORY\" ]; then echo \"innodb_buffer_pool_size=$((MYSQL_MEMORY / 2))\" > $EXTRA_MY_CNF; fi
-exec /vt/bin/mysqlctld --tablet-uid=$uid --mysql-port=3306 --socket-file=/vt/socket/mysqlctl.sock --init-db-sql-file=/vt/config/init_db.sql --log-format=text
+cp /vt/config/clone.cnf $EXTRA_MY_CNF
+if [ -n \"$MYSQL_MEMORY\" ]; then echo \"innodb_buffer_pool_size=$((MYSQL_MEMORY / 2))\" >> $EXTRA_MY_CNF; fi
+\{
+  cat /vt/config/init_db.sql
+  echo \"SET GLOBAL super_read_only='OFF';\"
+  echo \"CREATE USER 'vt_clone'@'%'; GRANT BACKUP_ADMIN ON *.* TO 'vt_clone'@'%';\"
+  echo \"SET GLOBAL super_read_only='ON';\"
+} > /vt/socket/init_db.sql
+exec /vt/bin/mysqlctld --tablet-uid=$uid --mysql-port=3306 --socket-file=/vt/socket/mysqlctl.sock --init-db-sql-file=/vt/socket/init_db.sql --log-format=text
 "
     let limited = (a.mysql_resources.limits ?? map()).get("memory").is_some()
     let memory = k8s.env_var("MYSQL_MEMORY", value_from: Some(k8s.env_var_source(resource_field_ref: Some(k8s.resource_field_selector("limits.memory", container_name: Some("mysqld"))))))
@@ -475,7 +535,7 @@ exec /vt/bin/mysqlctld --tablet-uid=$uid --mysql-port=3306 --socket-file=/vt/soc
         "--tablet-path={cell()}-$uid",
         "--tablet-hostname=$POD_NAME.{a.name}-tablets.{a.namespace}.svc",
         "--init-keyspace={a.keyspace}",
-        "--init-shard={a.shards[i]}",
+        "--init-shard={range}",
         "--init-tablet-type=replica",
         "--mysqlctl-socket=/vt/socket/mysqlctl.sock",
         "--port=15002",
@@ -483,11 +543,9 @@ exec /vt/bin/mysqlctld --tablet-uid=$uid --mysql-port=3306 --socket-file=/vt/soc
         "--service-map=grpc-queryservice,grpc-tabletmanager,grpc-updatestream",
         "--health-check-interval=5s",
         "--log-format=text",
+        "--mysql-clone-enabled",
     ] + backup_flags(a) + (if a.backup.is_some() {
         [
-            // an empty disk is filled from the last backup, if there is one,
-            // and the server then catches up with its primary
-            "--restore-from-backup",
             // copies MySQL's files while it runs, so the replica stays up
             "--backup-engine-implementation=xtrabackup",
             "--xtrabackup-root-path=/usr/bin",
@@ -497,9 +555,41 @@ exec /vt/bin/mysqlctld --tablet-uid=$uid --mysql-port=3306 --socket-file=/vt/soc
     } else {
         []
     })
-    let tablet_script = "uid=$(({first_uid(i)} + $\{POD_NAME##*-}))
+    // An empty disk is filled from the shard's primary. When none answers for
+    // a minute, all the shard's disks may be lost, and it is filled from the
+    // last backup. Without backups it waits: a server that starts with
+    // nothing could become the primary of a shard that had rows.
+    let tablet_script = "uid=$(({first_uid(range)} + $\{POD_NAME##*-}))
 until [ -S /vt/socket/mysqlctl.sock ]; do sleep 0.2; done
-exec /vt/bin/vttablet {flags.join(" ")}
+backup={if a.backup.is_some() { "--restore-from-backup" } else { "" }}
+fill=$backup
+tries=0
+until ls -d /vt/vtdataroot/vt_*/data/vt_{a.keyspace} >/dev/null 2>&1; do
+  tries=$((tries + 1))
+  if shard=$(/vt/bin/vtctldclient --server {vtctld_address(a)} --action-timeout 10s GetShard {a.keyspace}/{range}); then
+    primary=$(echo \"$shard\" | grep -A 3 '\"primary_alias\": \{' | grep '\"uid\"' | tr -cd 0-9)
+    if [ -z \"$primary\" ]; then
+      # a new shard. One that is to take over rows has no backup to start from.
+      # It gets its database here: a primary without one is away for a moment,
+      # and a router that sees that reads the list of tables again, from it
+      if ! echo \"$shard\" | grep -q '\"is_primary_serving\": true'; then
+        fill=
+        mysql -S /vt/vtdataroot/vt_*/mysql.sock -u vt_dba -e \"SET sql_log_bin=0; SET GLOBAL super_read_only=OFF; CREATE DATABASE vt_{a.keyspace}; SET GLOBAL super_read_only=ON\" || exit 1
+      fi
+      break
+    fi
+    host={name}-$((primary - {first_uid(range)})).{a.name}-tablets.{a.namespace}.svc
+    if [ \"$primary\" != \"$uid\" ] && mysql -h \"$host\" -P 3306 -u vt_clone --connect-timeout=3 -e 'SELECT 1' >/dev/null; then
+      echo \"the disk is empty: filling it from $host\"
+      fill='--restore-with-clone --clone-from-primary'
+      break
+    fi
+    if [ -n \"$backup\" ] && [ $tries -gt 30 ]; then break; fi
+    echo \"the disk is empty, and the primary $primary does not answer\"
+  fi
+  sleep 2
+done
+exec /vt/bin/vttablet {flags.join(" ")} $fill
 "
     let vttablet = k8s.container(
         "vttablet",
@@ -508,7 +598,8 @@ exec /vt/bin/vttablet {flags.join(" ")}
         env: Some(env + backup_env(a)),
         ports: Some([k8s.container_port(15002, name: Some("web")), k8s.container_port(16002, name: Some("grpc"))]),
         readiness_probe: http_probe("/debug/health", 15002, 3, 3),
-        // it waits for MySQL, which takes a while to make its files
+        // it waits for MySQL, which takes a while to make its files, and with
+        // an empty disk for the primary
         startup_probe: http_probe("/debug/liveness", 15002, 5, 60),
         liveness_probe: http_probe("/debug/liveness", 15002, 20, 6),
         security_context: unprivileged(),
@@ -528,7 +619,7 @@ exec /vt/bin/vttablet {flags.join(" ")}
                 // the operator deletes the pods to start again itself, the
                 // primary last
                 update_strategy: Some(k8s.stateful_set_update_strategy(type: Some("OnDelete"))),
-                persistent_volume_claim_retention_policy: Some(retention(a)),
+                persistent_volume_claim_retention_policy: Some(if fresh { retention({ a with drops: true }) } else { retention(a) }),
                 volume_claim_templates: Some([disk(a.storage.size ?? "10Gi", a.storage.class_name)]),
             )),
         )),
@@ -571,6 +662,14 @@ test "shards are named by their ranges" {
     assert_eq(shard_names(2), ["-80", "80-"])
     assert_eq(shard_names(4), ["-40", "40-80", "80-c0", "c0-"])
     assert_eq(shard_names(16)[15], "f0-")
+    assert_eq(["-", "-80", "80-", "40-80"].map(|s| tidy(s)), ["x-x", "x-80", "80-x", "40-80"])
+}
+
+test "no two shards have a tablet of the same number" {
+    let all = [1, 2, 4, 8, 16].flat_map(|n| shard_names(n))
+    assert_eq(all.take(4).map(|s| first_uid(s)), [100, 200, 300, 400])
+    assert_eq(all.map(|s| first_uid(s)).distinct().len(), 31)
+    assert_eq([shard_names(4), ["-80", "80-c0", "c0-"], ["-40", "80-"], []].map(|s| covers(s)), [true, true, false, false])
 }
 
 test "servers are told where the backups are, when they are asked for" {
@@ -590,6 +689,6 @@ test "servers are told where the backups are, when they are asked for" {
         "--s3-backup-storage-root=n/a",
         "--s3-backup-aws-region=us-east-1",
     ])
-    assert(json.stringify(shard(with_, 0)[1]).contains("--restore-from-backup"))
-    assert(!json.stringify(shard(without, 0)[1]).contains("--restore-from-backup"))
+    assert(json.stringify(shard(with_, "-80")[1]).contains("backup=--restore-from-backup"))
+    assert(!json.stringify(shard(without, "-80")[1]).contains("backup=--restore-from-backup"))
 }
