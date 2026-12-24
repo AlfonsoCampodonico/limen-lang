@@ -571,7 +571,7 @@ def grant_flags(want):
 # has no file locks or shared memory, so SQLite has no WAL there, and two
 # connections to a file do not wait for each other.
 WASM = "wasi-wasm32"
-NOT_WASM = ["cancel-checkpoints", "stdin-all", "stdin-cancel", "stdin-lines", "stdin-ready", "crypto-vectors", "time-zones-system", "fs-links", "sql-wal", "sql-busy-cancel"]
+NOT_WASM = ["cancel-checkpoints", "stdin-all", "stdin-cancel", "stdin-lines", "stdin-ready", "crypto-vectors", "password", "time-zones-system", "fs-links", "sql-wal", "sql-busy-cancel"]
 
 
 def for_wasm(path):
@@ -588,7 +588,7 @@ def for_wasm(path):
 # And a microcontroller: it has no files either. A program that asks for
 # what it has not does not build (E0169), so those leave themselves out.
 BOARD = "qemu-m33"
-NOT_BOARD = ["cancel-checkpoints", "crypto-vectors"]
+NOT_BOARD = ["cancel-checkpoints", "crypto-vectors", "password"]
 # These need more memory than its 520 KB, or a deeper stack than its 32.
 NOT_BOARD += """
     bytes-build-linear bytes-mutable cell-in-place chan-many-tasks clock-sleep deep-json
