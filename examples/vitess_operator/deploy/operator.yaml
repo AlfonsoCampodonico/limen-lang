@@ -1,0 +1,174 @@
+# The operator in a cluster, in its own namespace.
+#
+# It asks each VitessCluster's vtctld, NAME-vtctld.NAMESPACE.svc:15999, so
+# its net grant is for any address: a grant names one host, and clusters may
+# be in any namespace. The program narrows that to one vtctld at a time
+# (`net.only` in reconcile.lmn), and the NetworkPolicy below holds it to
+# port 15999, the API server and DNS where the cluster enforces policies.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: limen-vitess
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: vitess-operator
+  namespace: limen-vitess
+---
+# What a VitessCluster is made of, in any namespace. It deletes only pods, to
+# start them again: Kubernetes deletes the rest when their VitessCluster goes.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: limen-vitess-operator
+rules:
+  - apiGroups: [limen.dev]
+    resources: [vitessclusters]
+    verbs: [get, list, watch]
+  # an owner reference that blocks its owner's deletion needs this on
+  # clusters that check it (OpenShift)
+  - apiGroups: [limen.dev]
+    resources: [vitessclusters/finalizers]
+    verbs: [update]
+  - apiGroups: [limen.dev]
+    resources: [vitessclusters/status]
+    verbs: [patch]
+  - apiGroups: [""]
+    resources: [secrets, services]
+    verbs: [get, create, patch]
+  - apiGroups: [apps]
+    resources: [statefulsets, deployments]
+    verbs: [get, create, patch]
+  - apiGroups: [policy]
+    resources: [poddisruptionbudgets]
+    verbs: [get, create, patch]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch, delete]
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: limen-vitess-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: limen-vitess-operator
+subjects:
+  - kind: ServiceAccount
+    name: vitess-operator
+    namespace: limen-vitess
+---
+# Leader election. `create` cannot be limited to a name.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: vitess-operator-lease
+  namespace: limen-vitess
+rules:
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [create]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    resourceNames: [vitess-operator]
+    verbs: [get, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: vitess-operator-lease
+  namespace: limen-vitess
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: vitess-operator-lease
+subjects:
+  - kind: ServiceAccount
+    name: vitess-operator
+    namespace: limen-vitess
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vitess-operator
+  namespace: limen-vitess
+  labels:
+    app.kubernetes.io/name: vitess-operator
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: vitess-operator
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: vitess-operator
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+    spec:
+      serviceAccountName: vitess-operator
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: operator
+          image: limen-vitess-operator:dev
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef: { fieldPath: metadata.name }
+          # everything the program can do: the network, one directory, one port
+          # to listen on, and these variables
+          args:
+            - --grant
+            - net=*
+            - --grant
+            - listen=0.0.0.0:8080
+            - --grant
+            - fs=/var/run/secrets/kubernetes.io/serviceaccount:ro
+            - --grant
+            - env=KUBERNETES_SERVICE_HOST
+            - --grant
+            - env=KUBERNETES_SERVICE_PORT
+            - --grant
+            - env=POD_NAME
+          ports:
+            - { name: metrics, containerPort: 8080 }
+          livenessProbe:
+            httpGet: { path: /healthz, port: metrics }
+            periodSeconds: 20
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests: { cpu: 10m, memory: 16Mi }
+            limits: { memory: 64Mi }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: vitess-operator
+  namespace: limen-vitess
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: vitess-operator
+  policyTypes: [Egress]
+  egress:
+    - ports:
+        - { port: 53, protocol: UDP }
+        - { port: 53, protocol: TCP }
+        - { port: 443, protocol: TCP }
+        - { port: 6443, protocol: TCP }
+        - { port: 15999, protocol: TCP }
