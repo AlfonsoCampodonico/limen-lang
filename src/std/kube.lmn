@@ -900,12 +900,10 @@ pub fn lines(mut self: ExecClient, path: Str, f: fn(Str) -> Bool) -> Result[(Int
 // ended, and lists again only when that version is too old (410 Gone):
 //
 //   let mut c = kube.cursor("/apis/limen.dev/v1/staticsites")
-//   while true {
-//       match k.follow(mut c, |change| { ...; true }) {
-//           Ok(()) => break,                 // f returned false
-//           Err(e) => clock.sleep(2s),      // the next call resumes
-//       }
-//   }
+//   k.follow(mut c, |change| { ...; true })?
+//
+// It returns the error of a request that fails; `keep_following` tries
+// again instead, after a wait.
 
 // `obj` with its member `key` set to `value`, added when it has none.
 fn with_member(obj: json.Value, key: Str, value: json.Value) -> json.Value {
@@ -1145,6 +1143,39 @@ pub fn follow(mut self: Client, mut c: Cursor, f: fn(Change) -> Bool) -> Result[
     Ok(())
 }
 
+// The wait after try number `n` that failed (0 for the first), told to
+// `report`: anywhere from half of the backoff to all of it, so that programs
+// cut off together do not all come back at once.
+fn wait_again(clock: Clock, rand: Rand, report: fn(Str), path: Str, e: IoError, n: Int, base_ms: Int[ms], max_ms: Int[ms]) {
+    let most = backoff_ms(base_ms, max_ms, n).value()
+    let ms = rand.int(most / 2, most + 1)
+    report("watch {path}: {e.message()}; again in {ms} ms")
+    clock.sleep(ms * 1ms)
+}
+
+// Follow the collection at `c` as `follow` does, and when a request fails
+// tell `report` and go on from where it was, after a wait: `base_ms` at
+// most, doubled for each failure in a row up to `max_ms`, and at random
+// between half of that and all of it. A watch that stood for longer than
+// `max_ms` before it failed starts the backoff over. Returns once `f`
+// returns false; cancel its task to stop it sooner.
+pub fn keep_following(mut self: Client, mut c: Cursor, clock: Clock, rand: Rand, report: fn(Str), f: fn(Change) -> Bool, base_ms: Int[ms] = 1s, max_ms: Int[ms] = 30s) {
+    let mut failed = 0
+    while true {
+        let start = clock.now_ms()
+        match self.follow(mut c, f) {
+            Ok(()) => { return },
+            Err(e) => {
+                if clock.now_ms() - start > max_ms {
+                    failed = 0
+                }
+                wait_again(clock, rand, report, c.path, e, failed, base_ms, max_ms)
+                failed = failed + 1
+            },
+        }
+    }
+}
+
 // As for `Client`.
 pub fn list_all(mut self: ExecClient, path: Str, page: Int = 500) -> Result[(Int, json.Value), IoError] {
     self.fresh()?
@@ -1197,6 +1228,24 @@ pub fn follow(mut self: ExecClient, mut c: Cursor, f: fn(Change) -> Bool) -> Res
         }
     }
     Ok(())
+}
+
+// As for `Client`.
+pub fn keep_following(mut self: ExecClient, mut c: Cursor, clock: Clock, rand: Rand, report: fn(Str), f: fn(Change) -> Bool, base_ms: Int[ms] = 1s, max_ms: Int[ms] = 30s) {
+    let mut failed = 0
+    while true {
+        let start = clock.now_ms()
+        match self.follow(mut c, f) {
+            Ok(()) => { return },
+            Err(e) => {
+                if clock.now_ms() - start > max_ms {
+                    failed = 0
+                }
+                wait_again(clock, rand, report, c.path, e, failed, base_ms, max_ms)
+                failed = failed + 1
+            },
+        }
+    }
 }
 
 // ---------- finalizers ----------

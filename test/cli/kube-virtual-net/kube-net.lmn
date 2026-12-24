@@ -51,6 +51,45 @@ test "follow goes on after a broken watch without listing again" (net: virtual N
     assert(asked.get().skip(1).all(|p| p.contains("resourceVersion=7")))
 }
 
+// The waits are 1, 2, 4 and then 5 s at most, and half of that at least.
+test "keep_following waits longer after each failure" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, rand: Rand) {
+    let l = listen.on("api:80") ?? panic("cannot listen")
+    let asked: Shared[List[Int[ms]]] = shared([])
+    let said: Shared[List[Str]] = shared([])
+    let stop: Chan[()] = channel(0)
+    let _ = group g {
+        g.go(|| http.server(clock).serve_until(l, stop, |r| {
+            let n = asked.update(|a| a + [clock.now_ms()]).len()
+            if n == 6 {
+                // stands for longer than the longest wait, then fails
+                clock.sleep(6s)
+            }
+            if n < 8 {
+                http.json(500, `{"message":"etcd is down"}`)
+            } else {
+                http.json(200, `{"metadata":{"resourceVersion":"7"},"items":[]}`)
+            }
+        }))
+        let mut k = kube.proxy(net, "http://api")
+        let mut c = kube.cursor("/api/v1/pods")
+        k.keep_following(mut c, clock, rand, |line| {
+            let _ = said.update(|s| s + [line])
+        }, |_| false, max_ms: 5s)
+        stop.close()
+    }
+    let at = asked.get()
+    assert_eq(at.len(), 8)
+    let waits = at.skip(1).with_index().map(|x| x.1 - at[x.0])
+    for (i, most) in [1000ms, 2000ms, 4000ms, 5000ms, 5000ms].with_index() {
+        assert(waits[i] >= most / 2 && waits[i] <= most + 50ms)
+    }
+    // the backoff started over
+    assert(waits[5] >= 6500ms && waits[5] <= 7050ms)
+    assert(waits[6] >= 1s && waits[6] <= 2050ms)
+    assert_eq(said.get().len(), 7)
+    assert(said.get().all(|s| s.starts_with("watch /api/v1/pods: kube: GET /api/v1/pods: 500 etcd is down; again in ")))
+}
+
 test "a replica takes over once the leader is gone" (net: virtual Net, listen: virtual Listen, clock: virtual Clock) {
     let l = listen.on("api:80") ?? panic("cannot listen")
     let held = shared("")

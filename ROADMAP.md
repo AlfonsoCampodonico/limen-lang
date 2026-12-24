@@ -302,6 +302,8 @@ kubeconfig.
   only at a 410, keeping its place across errors, as client-go's reflector
   does. `examples/site_operator.lmn` follows its four collections with it
   instead of starting each watch again from now.
+  `k.keep_following` goes on after an error, with a backoff and jitter, and
+  is what the three operators among the examples use.
 - A work queue (done): `kube.work` takes the keys of what changed on a
   channel and hands them to worker tasks, a burst as one call, a key to one
   worker at a time, with exponential backoff for `Retry` and a delay for

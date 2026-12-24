@@ -34,7 +34,7 @@ websocket = { path = ".", caps = ["net", "rand"] }
 crypto = { path = ".", caps = ["rand"] }
 unicode = { path = ".", caps = [] }
 yaml = { path = ".", caps = [] }
-kube = { path = ".", caps = ["net", "fs", "env", "exec", "clock"] }
+kube = { path = ".", caps = ["net", "fs", "env", "exec", "clock", "rand"] }
 protobuf = { path = ".", caps = [] }
 hpack = { path = ".", caps = [] }
 http2 = { path = ".", caps = ["net", "listen", "clock"] }
