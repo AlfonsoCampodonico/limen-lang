@@ -1465,6 +1465,8 @@ fn said[M](panes: List[Pane[M]], id: Int, seq: Int, value: Int, text: Str, lates
             let what = input(value, text)?
             match what {
                 Sized(_, _) | Moved(_, _) | Wheel(_, _) => { o.heard[id] = seq },
+                // pressed in a field, which waits for what comes of it
+                Pressed(_, _) if seq > 0 => { o.heard[id] = seq },
                 Aside(_, _) => { o.asked = Some(id) },
                 Edited(s, from, to) => {
                     o.live[id] = Live { text: s, value: 0, from: from, to: to, seq: seq }

@@ -338,12 +338,16 @@ static NSString *ui_key(UIKey *k) {
 @property NSString *was;                  // the field's text as last said or given
 @property NSRange at;                     // and what is selected in it
 @property BOOL changed, telling;          // since then; and it will be said
+@property int64_t asking;                 // the key the program has yet to answer, by its number
+@property NSString *ahead;                // and what is typed until then
 @property NSTimer *again;                 // while a key is down
 @property NSInteger code;                 // which
 - (void)focus;
 - (void)pressed:(NSString *)key held:(int)held;
 - (void)place:(NSArray<NSString *> *)f late:(BOOL)late;
 - (void)strip:(NSArray<NSString *> *)keys;
+- (void)heard:(int64_t)nth;
+- (BOOL)waits:(NSString *)s;
 - (void)pop:(NSArray<NSString *> *)f;
 - (void)tap:(CGPoint)p times:(int)times held:(int)held;
 - (void)press:(CGPoint)p times:(int)times held:(int)held;
@@ -370,7 +374,12 @@ static NSString *ui_key(UIKey *k) {
   }
   return all;
 }
-- (void)key:(UIKeyCommand *)c { [self.canvas pressed:c.propertyList held:ui_held(c.modifierFlags)]; }
+- (void)key:(UIKeyCommand *)c {
+  NSString *k = c.propertyList;
+  int held = ui_held(c.modifierFlags);
+  NSString *s = held ? nil : [k isEqual:@"Enter"] ? @"\n" : [k isEqual:@"Tab"] ? @"\t" : nil;
+  if (!s || ![self.canvas waits:s]) [self.canvas pressed:k held:held];
+}
 @end
 
 static NSArray<UIMenuElement *> *ui_menu(NSArray<NSString *> *f, NSUInteger *i, int what, int whom);
@@ -555,7 +564,8 @@ static NSArray<UIMenuElement *> *ui_menu(NSArray<NSString *> *f, NSUInteger *i, 
 }
 - (void)pressed:(NSString *)key held:(int)held {
   [self tell];
-  ui_board_text(&board, UI_PRESSED, 0, held, 0, key.UTF8String);
+  if (self.edit) self.asking = ++board.sent;
+  ui_board_text(&board, UI_PRESSED, self.edit ? self.asking : 0, held, 0, key.UTF8String);
 }
 - (void)stops { [self.again invalidate]; self.again = nil; }
 - (void)pressesBegan:(NSSet<UIPress *> *)ps withEvent:(UIPressesEvent *)e {
@@ -600,6 +610,8 @@ static NSArray<UIMenuElement *> *ui_menu(NSArray<NSString *> *f, NSUInteger *i, 
     self.edit.delegate = nil;
     self.edit = nil;
     self.paper = nil;
+    self.asking = 0;
+    self.ahead = nil;
     self.changed = NO;
     self.isAccessibilityElement = YES;
     if (mine) [self focus];
@@ -683,9 +695,41 @@ static NSArray<UIMenuElement *> *ui_menu(NSArray<NSString *> *f, NSUInteger *i, 
   self.at = [self selected];
   ui_board_text(&board, UI_EDITED, self.of.seq, ui_bytes(self.was, self.at.location), ui_bytes(self.was, NSMaxRange(self.at)), self.was.UTF8String);
 }
+// A key may put another text in the field, or the field in another place, so
+// what is typed before the program has answered waits: it is for that one.
+- (BOOL)waits:(NSString *)s {
+  if (!self.asking) return NO;
+  self.ahead = [self.ahead ?: @"" stringByAppendingString:s];
+  return YES;
+}
 - (BOOL)textFieldShouldReturn:(UITextField *)e {
-  if ([self.takes containsObject:@"Enter"]) [self pressed:@"Enter" held:0];
+  if (![self waits:@"\n"] && [self.takes containsObject:@"Enter"]) [self pressed:@"Enter" held:0];
   return NO;
+}
+- (BOOL)textField:(UITextField *)e shouldChangeCharactersInRange:(NSRange)r replacementString:(NSString *)s {
+  return ![self waits:s.length ? s : @"\b"];
+}
+- (void)heard:(int64_t)nth {
+  ui_board_heard(&board, nth);
+  if (!self.asking || nth < self.asking) return;
+  __weak LimenCanvas *me = self;
+  dispatch_async(dispatch_get_main_queue(), ^{ [me goOn:nth]; });
+}
+- (void)goOn:(int64_t)nth {
+  if (!self.asking || nth < self.asking) return;
+  NSString *s = self.ahead;
+  self.ahead = nil;
+  self.asking = 0;
+  for (NSUInteger i = 0; i < s.length && self.edit;) {
+    NSRange c = [s rangeOfComposedCharacterSequenceAtIndex:i];
+    NSString *one = [s substringWithRange:c];
+    i = NSMaxRange(c);
+    if ([one isEqual:@"\n"]) [self textFieldShouldReturn:self.edit];
+    else if ([one isEqual:@"\t"] && [self.takes containsObject:@"Tab"]) [self pressed:@"Tab" held:0];
+    else if ([one isEqual:@"\b"]) [self.edit deleteBackward];
+    else [self.edit insertText:one];
+    if (self.asking) { self.ahead = [s substringFromIndex:i]; return; }
+  }
 }
 
 // ---------- the buttons over the phone's keyboard
@@ -698,7 +742,7 @@ static NSArray<UIMenuElement *> *ui_menu(NSArray<NSString *> *f, NSUInteger *i, 
 }
 - (void)button:(NSString *)s {
   if ([self.takes containsObject:s]) [self pressed:s held:0];
-  else [self.edit insertText:s];
+  else if (![self waits:s]) [self.edit insertText:s];
 }
 - (UIView *)buttons {
   if (!self.keys.count) return nil;
@@ -724,6 +768,7 @@ static NSArray<UIMenuElement *> *ui_menu(NSArray<NSString *> *f, NSUInteger *i, 
     }]];
     b.accessibilityLabel = key;
     [b.widthAnchor constraintGreaterThanOrEqualToConstant:40].active = YES;
+    [b setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     [all addArrangedSubview:b];
   }
   s.translatesAutoresizingMaskIntoConstraints = all.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1938,7 +1983,7 @@ static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
     case 'U': [(LimenCanvas *)u.inner pop:[f subarrayWithRange:NSMakeRange(2, f.count - 2)]]; break;
     case 'g': ((LimenCanvas *)u.inner).grips = [f subarrayWithRange:NSMakeRange(2, f.count - 2)]; break;
     case 'j': [(LimenCanvas *)u.inner strip:[f subarrayWithRange:NSMakeRange(2, f.count - 2)]]; break;
-    case 'Y': ui_board_heard(&((LimenCanvas *)u.inner)->board, f[2].longLongValue); break;
+    case 'Y': [(LimenCanvas *)u.inner heard:f[2].longLongValue]; break;
     case 'E': u.off = !f[2].boolValue; ui_usable(u); break;
     case 'G': u.grow = f[2].boolValue; if (u.box) ui_arrange(u.box); break;
     case 'I': {
