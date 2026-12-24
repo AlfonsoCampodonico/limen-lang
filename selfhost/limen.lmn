@@ -529,7 +529,7 @@ fn checked_with(fs: Fs, place: disk.Place, p: loader.Program, tm: Option[phases.
         return Front { loaded: p, checked: Some(c), files, errors: diags.filter(|d| !d.warning), warnings: diags.filter(|d| d.warning), all: diags, consts: map(), reached: [] }
     }
     let (p, c) = match json {
-        _ if c.diags.all(|d| d.warning) => match derive.expand(json, yaml, toml, rows, proto, grpc, shape, p.items, c, conv.convs) {
+        _ if c.diags.all(|d| d.warning) => match derive.expand(json, yaml, toml, rows, proto, grpc, shape, p.items, c, conv.convs, p.packages.map(|x| x.0)) {
             None => {
                 let _ = phases.mark(tm, "derive", t1)
                 (p, c)
