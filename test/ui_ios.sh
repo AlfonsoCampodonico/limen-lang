@@ -31,6 +31,10 @@ case $said in *yo*"open: [2]"*) ;; *) echo "ui_ios: the sheets left $said"; exit
 said=$(drive "$root/test/cli/ui-window-tests/write.lmn" "1000 te0 é one;1500 cb0;2000 te0 two;2500 ze0;3000 cb1;3500 ze0;4000 te0 new;4500 cb1;5000 q") || { echo "ui_ios: the editor failed"; exit 1; }
 want=$(printf 'a.md 7 [é one**]\nb.md 3 [newB]')
 [ "$said" = "$want" ] || { echo "ui_ios: the editor left $said"; exit 1; }
+# screens over each other: one that the program keeps comes back when the user
+# leaves it; and the program is put aside
+said=$(drive "$root/test/cli/ui-window-tests/stack.lmn" "1000 ww0 1;2000 b0;3000 y;4500 tf1 x;5000 y;6000 n1;6500 n0;7000 q") || { echo "ui_ios: the screens failed"; exit 1; }
+[ "$said" = '["two"] [("two+", "x")] 1' ] || { echo "ui_ios: the screens left $said"; exit 1; }
 cat > fails.lmn <<'P'
 use ui
 

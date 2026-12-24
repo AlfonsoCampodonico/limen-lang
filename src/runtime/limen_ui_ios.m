@@ -83,9 +83,11 @@ static NSString *ui_flat(NSString *s) { return [s stringByTrimmingCharactersInSe
 @property int win;
 @end
 // A window: its page, and the fields of its menus, its toolbar and its
-// sidebar as they came. The first is the screen, the others sheets.
-@interface LimenWin : NSObject <UISearchResultsUpdating, UITabBarControllerDelegate, UIAdaptivePresentationControllerDelegate>
-@property int ident;
+// sidebar as they came. The first is the screen, the others sheets, or screens
+// that slide in over one of them.
+@interface LimenWin : NSObject <UISearchResultsUpdating, UITabBarControllerDelegate, UIAdaptivePresentationControllerDelegate, UINavigationControllerDelegate>
+@property int ident, over;                      // over: of a screen, what it is over; else -1
+@property BOOL shown;                           // a screen that has slid in, and that the user has not left
 @property NSString *title;
 @property UIView *page;
 @property UIColor *ground;   // behind the page: another where there are lists and groups
@@ -94,9 +96,14 @@ static NSString *ui_flat(NSString *s) { return [s stringByTrimmingCharactersInSe
 @property UISearchController *search;
 @property NSInteger at;
 @property UIViewController *root;               // the tabs, or the one screen
-@property NSArray<UINavigationController *> *screens;   // one for each tab, or one
+@property NSArray<UINavigationController *> *screens;   // one for each tab, or one; none of a screen's own
 @end
 static NSMutableDictionary<NSNumber *, LimenWin *> *ui_wins;
+static BOOL ui_stacked;           // screens came or went, or are to come back
+// The number of the place it is at.
+static NSUInteger ui_at(LimenWin *w) { return w.at >= 0 && w.at < (NSInteger)w.screens.count ? (NSUInteger)w.at : 0; }
+// Where its page is shown.
+static UIViewController *ui_front(LimenWin *w) { return w.over >= 0 ? w.root : w.screens[ui_at(w)].viewControllers.firstObject; }
 static UIWindow *ui_glass;        // iOS's own window, once there is a scene
 static UIWindowScene *ui_scene;
 
@@ -1060,9 +1067,8 @@ static NSArray<UIMenuElement *> *ui_menu(NSArray<NSString *> *f, NSUInteger *i, 
 }
 // The bar at the top of the screen that has the page.
 static void ui_top(LimenWin *w) {
-  if (!w.screens.count) return;
-  UINavigationController *n = w.screens[w.at >= 0 && w.at < (NSInteger)w.screens.count ? (NSUInteger)w.at : 0];
-  UINavigationItem *top = n.viewControllers.firstObject.navigationItem;
+  if (!w.root) return;
+  UINavigationItem *top = ui_front(w).navigationItem;
   NSMutableArray<UIBarButtonItem *> *all = [NSMutableArray array];
   int win = w.ident;
   for (NSUInteger i = 0; i * 4 + 3 < w.tools.count; i++) {
@@ -1094,7 +1100,7 @@ static void ui_top(LimenWin *w) {
 // The search field moves with the page.
 static void ui_search(LimenWin *w) {
   NSArray<NSString *> *f = w.searched;
-  UINavigationItem *top = f.count > 1 && w.screens.count ? w.screens[w.at >= 0 && w.at < (NSInteger)w.screens.count ? (NSUInteger)w.at : 0].viewControllers.firstObject.navigationItem : nil;
+  UINavigationItem *top = f.count > 1 && w.root ? ui_front(w).navigationItem : nil;
   if (!w.search && top) {
     w.search = [[UISearchController alloc] initWithSearchResultsController:nil];
     w.search.obscuresBackgroundDuringPresentation = NO;
@@ -1145,12 +1151,38 @@ static UINavigationController *ui_screen(LimenWin *w, NSString *title) {
   s.win = w.ident;
   s.navigationItem.title = title;
   if (w.ident) s.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemClose target:s action:@selector(close)];
-  return [[UINavigationController alloc] initWithRootViewController:s];
+  UINavigationController *n = [[UINavigationController alloc] initWithRootViewController:s];
+  n.delegate = w;
+  return n;
+}
+// The screens over window w, from the lowest.
+static NSArray<LimenWin *> *ui_above(LimenWin *w) {
+  NSMutableArray<LimenWin *> *all = [NSMutableArray array];
+  for (LimenWin *under = w, *next; under; under = next) {
+    next = nil;
+    for (LimenWin *s in ui_wins.allValues) if (s.over == under.ident) next = s;
+    if (next) [all addObject:next];
+  }
+  return all;
+}
+// Have the window's screens be those that the program has, in the place that
+// it is at; what comes or goes slides.
+static void ui_stack(LimenWin *w) {
+  NSArray<LimenWin *> *over = ui_above(w);
+  NSUInteger at = ui_at(w);
+  for (NSUInteger i = 0; i < w.screens.count; i++) {
+    UINavigationController *n = w.screens[i];
+    if (i != at && n.viewControllers.count > 1) [n setViewControllers:@[n.viewControllers.firstObject] animated:NO];
+  }
+  UINavigationController *n = w.screens[at];
+  NSMutableArray<UIViewController *> *want = [NSMutableArray arrayWithObject:n.viewControllers.firstObject];
+  for (LimenWin *s in over) { [want addObject:s.root]; s.shown = YES; }
+  if (![n.viewControllers isEqualToArray:want]) [n setViewControllers:want animated:n.view.window != nil];
 }
 // The page is in the screen it is at, clear of the bars and of the keyboard.
 static void ui_move(LimenWin *w) {
-  NSUInteger at = w.at >= 0 && w.at < (NSInteger)w.screens.count ? (NSUInteger)w.at : 0;
-  UIView *in = w.screens[at].viewControllers.firstObject.view, *page = w.page;
+  NSUInteger at = ui_at(w);
+  UIView *in = ui_front(w).view, *page = w.page;
   in.backgroundColor = w.ground ?: UIColor.systemGroupedBackgroundColor;
   if (page.superview != in) {
     [page removeFromSuperview];
@@ -1164,7 +1196,7 @@ static void ui_move(LimenWin *w) {
   }
   if ([w.root isKindOfClass:UITabBarController.class]) {
     UITabBarController *t = (UITabBarController *)w.root;
-    if (t.selectedIndex != at) t.selectedIndex = at;
+    if (t.selectedIndex != at) { t.selectedIndex = at; ui_stacked = YES; }
   }
   ui_top(w);
   ui_search(w);
@@ -1217,6 +1249,17 @@ static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
 }
 
 @implementation LimenWin
+// The user has gone back, by the button or with a finger from the edge: iOS
+// has let go of the screens by then, and the program hears of each, the last
+// first. Those that it keeps come again (ui_stack).
+- (void)navigationController:(UINavigationController *)n didShowViewController:(UIViewController *)v animated:(BOOL)animated {
+  if (n != self.screens[ui_at(self)]) return;
+  for (LimenWin *s in ui_above(self).reverseObjectEnumerator) {
+    if (!s.shown || [n.viewControllers containsObject:s.root]) continue;
+    s.shown = NO;
+    ui_event(0, 0, s.ident, "");
+  }
+}
 // iOS says this too when nothing was typed
 - (void)updateSearchResultsForSearchController:(UISearchController *)c {
   NSString *s = c.searchBar.text ?: @"";
@@ -1242,7 +1285,7 @@ static void ui_sheets(void) {
   if (busy || !ui_glass.rootViewController) return;
   UIViewController *over = ui_glass.rootViewController;
   for (NSNumber *i in [ui_wins.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
-    if (!i.intValue) continue;
+    if (!i.intValue || ui_wins[i].over >= 0) continue;
     UIViewController *want = ui_wins[i].root;
     if (over.presentedViewController == want) { over = want; continue; }
     if (over.presentedViewController) break;   // one that is gone: first that
@@ -1254,13 +1297,21 @@ static void ui_sheets(void) {
   busy = YES;
   [over dismissViewControllerAnimated:YES completion:^{ busy = NO; ui_sheets(); }];
 }
-static void ui_win_new(int ident, NSString *title) {
+static void ui_win_new(int ident, NSString *title, int over) {
   LimenWin *w = [[LimenWin alloc] init];
   w.ident = ident;
+  w.over = over;
   w.title = title;
   w.page = [[UIView alloc] init];
   ui_wins[@(ident)] = w;
-  ui_root(w);
+  if (over >= 0) {
+    LimenScreen *s = [[LimenScreen alloc] init];
+    s.win = ident;
+    s.navigationItem.title = title;
+    s.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
+    w.root = s;
+    ui_stacked = YES;
+  } else ui_root(w);
   ui_move(w);
 }
 static void ui_empty(LimenWin *w) {
@@ -1268,8 +1319,15 @@ static void ui_empty(LimenWin *w) {
   for (UIView *k in [w.page.subviews copy]) [k removeFromSuperview];
 }
 static void ui_win_end(LimenWin *w) {
-  ui_empty(w);
   [ui_wins removeObjectForKey:@(w.ident)];
+  if (w.over >= 0) {
+    // what it shows is still in sight while it slides away
+    for (LimenUi *u in ui_all.allValues) if (!u.box && [u.outer isDescendantOfView:w.page]) ui_forget(u);
+    w.page.userInteractionEnabled = NO;
+    ui_stacked = YES;
+    return;
+  }
+  ui_empty(w);
   ui_sheets();
 }
 static void ui_show(LimenWin *w, LimenUi *u) {
@@ -1279,6 +1337,7 @@ static void ui_show(LimenWin *w, LimenUi *u) {
   BOOL whole = u.kind == 'v' || ui_writes(u);
   // the grounds of lists and groups stand out from the grouped one
   w.ground = whole ? UIColor.systemBackgroundColor : UIColor.systemGroupedBackgroundColor;
+  if (w.over >= 0) w.root.view.backgroundColor = w.ground;
   for (UINavigationController *n in w.screens) n.viewControllers.firstObject.view.backgroundColor = w.ground;
   if (whole) {   // a canvas goes to the edges, and an editor
     [page addSubview:v];
@@ -1339,13 +1398,17 @@ static void ui_name(LimenWin *w, NSArray<NSString *> *f) {
 static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
   unichar op = [f[0] characterAtIndex:0];
   if (op == 'N') { ui_new(f[1].intValue, (char)[f[2] characterAtIndex:0]); return; }
-  if (op == 'W' || op == 'X' || op == 'M' || op == 'C' || op == 'B' || op == 'S' || op == 'Q' || op == 'L' || op == 'Z' || op == 'O') {   // a window's
+  if (op == 'W' || op == 'X' || op == 'M' || op == 'C' || op == 'B' || op == 'S' || op == 'Q' || op == 'L' || op == 'Z' || op == 'O' || op == 'U') {   // a window's
     LimenWin *w = ui_wins[@(f[1].intValue)];
     NSArray<NSString *> *rest = [f subarrayWithRange:NSMakeRange(2, f.count - 2)];
+    if (op == 'U') { if (!w) ui_win_new(f[1].intValue, f[2], f[3].intValue); return; }
     if (op == 'W') {
-      if (!w) { ui_win_new(f[1].intValue, f[2]); return; }
+      if (!w) { ui_win_new(f[1].intValue, f[2], -1); return; }
       w.title = f[2];
-      if (!w.places.count) w.screens[0].viewControllers.firstObject.navigationItem.title = f[2];
+      if (w.over >= 0) {
+        w.root.navigationItem.title = f[2];
+        ui_stacked = YES;   // it may be one that the user has left and the program keeps
+      } else if (!w.places.count) w.screens[0].viewControllers.firstObject.navigationItem.title = f[2];
     } else if (!w) return;
     else if (op == 'X') ui_win_end(w);
     else if (op == 'C') ui_show(w, ui_get(f[2]));
@@ -1439,6 +1502,10 @@ static void ui_batch(char *ops, size_t len) {
       }
       ui_do(f, raw, raw_len);
     }
+    if (ui_stacked) {
+      ui_stacked = NO;
+      for (LimenWin *w in ui_wins.allValues) if (w.over < 0) ui_stack(w);
+    }
     ui_applying = NO;
     ui_ack();
   }
@@ -1448,7 +1515,7 @@ static void ui_begin(NSString *title, UiEvent event) {
   ui_event = event;
   ui_nth++;
   ui_live = YES;
-  ui_win_new(0, title);
+  ui_win_new(0, title, -1);
 }
 static void ui_end(void) {
   ui_applying = YES;   // a widget that goes says nothing
@@ -1461,6 +1528,7 @@ static void ui_end(void) {
 
 // ---------- from Limen's tasks ----------
 
+int64_t limen_ui_stacks(void) { return 1; }
 // 0, or 1 when there is a window already
 void limen_ui_soon(const char *title) { (void)title; }   // UIKit starts with the window
 int limen_ui_open(const char *title, UiEvent event) {
@@ -1605,6 +1673,30 @@ int64_t limen_ui_pick(const char *kind, const char *title, const char *name, con
 - (void)scene:(UIScene *)s willConnectToSession:(UISceneSession *)x options:(UISceneConnectionOptions *)o {
   ui_scene = (UIWindowScene *)s;
   ui_attach();
+}
+// The program has some seconds to save what it has: iOS stops it once this
+// says that it is done, and may end it later without a word.
+static BOOL ui_aside;
+- (void)sceneDidEnterBackground:(UIScene *)s {
+  if (s != ui_scene || !ui_live || ui_aside) return;
+  ui_aside = YES;
+  UIApplication *a = UIApplication.sharedApplication;
+  __block UIBackgroundTaskIdentifier t = UIBackgroundTaskInvalid;
+  dispatch_block_t done = ^{
+    if (t == UIBackgroundTaskInvalid) return;
+    UIBackgroundTaskIdentifier it = t;
+    t = UIBackgroundTaskInvalid;
+    [a endBackgroundTask:it];
+  };
+  t = [a beginBackgroundTaskWithExpirationHandler:done];
+  ui_event(-12, 0, 1, "");
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), done);
+}
+// (iOS says this at the start too)
+- (void)sceneWillEnterForeground:(UIScene *)s {
+  if (!ui_aside) return;
+  ui_aside = NO;
+  if (ui_live) ui_event(-12, 0, 0, "");
 }
 // iOS may let go of the screen of a program it has put aside, and bring
 // another later: the widgets stay, in a window that is made again

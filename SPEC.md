@@ -2844,7 +2844,8 @@ upat       = "_" | IDENT | tuplepat ;
   - **Grants.** Nobody starts an app with `--grant`, so they are in it: the `[grants]` of limen.toml, and those given to the build, `limen build --target ios-simulator todo.lmn --grant ui=window --grant fs=.`. They are readable in the app's `Info.plist` (`LimenGrants`), which its signature covers. `ui=window` has to be among them.
   - **Files.** An app on iOS has a directory of its own and no other. A relative path is in its `Documents`, and so are the directories of the `fs` and `folder` grants, which are made when the app starts: `fs = "."` is all of `Documents`. An absolute directory, or one with `..`, is refused.
   - **The sandbox.** iOS shuts in every app itself and takes no profile from it, so Limen's own (section 9) is not there. The capability checks are.
-  - **What is not there.** An `exec` grant is refused, since an app cannot start programs. TLS needs an OpenSSL built for iOS in `LIMEN_TARGET_LIBS`.
+  - **What is not there.** An `exec` grant is refused, since an app cannot start programs.
+  - **TLS.** `https://` and the rest of TLS work as elsewhere, with the OpenSSL that the first build downloads. Whom to trust the app asks iOS (Security.framework), so what the user or a company's profile adds counts too. `net.trusting(ca)` still trusts its own certificates only.
   - **Tests** (`--tests`) build a program and not an app, for `xcrun simctl spawn booted`.
 - **WebAssembly.** `limen build --target wasi-wasm32 FILE` compiles the program with Zig to a `.wasm` file for WASI (preview 1). A program that waits (it uses `group`, channels, timers, `Shared`, `select`, or in a library `Net` or a function from JavaScript) also needs Binaryen's `wasm-opt` on the PATH (`brew install binaryen`, `npm install -g binaryen`), which makes a function able to stop and go on. `LIMEN_TARGET_CC` names another clang with a WASI C library, `"/opt/wasi-sdk/bin/clang --target=wasm32-wasip1"`.
 
@@ -4866,6 +4867,8 @@ fn main(root: Root) -> Result[(), IoError] {
 | `Marks(tools, node)` | the node, and buttons in a small bar beside what is selected in the window's editors, there while something is: around the whole view only |
 | `Searching(times, node)` | the node, whose `Searched` field gets the keys each time `times` is another number: around the whole view only |
 | `Offers(places, chosen, given_up, node)` | the node, and those places in a small list at the caret of the window's editors, while there are any: around the whole view only |
+| `Stack(node, screens)` | the node, and the screens gone into from it, a `List[ui.Screen[M]]`, each over the one before (Screens, below): around the whole view only |
+| `Away(fn(Bool) -> M, node)` | the node, and the message for the program being put aside, `true`, and coming back, `false` (Screens, below): around the whole view only |
 | `Windows(node, windows)` | the node, and other windows beside this one: around the whole view only |
 
 `Node` may gain variants (`..`, section 18).
@@ -5029,7 +5032,15 @@ fn add_from(desk: Ui, inbox: Chan[Msg]) -> Result[(), IoError] {
 ui.Windows(list_of(a), a.open.map(|id| ui.Window(id, a.items[id].name, Closed(id), details(a.items[id]))))
 ```
 
-**Tests.** `ui.start(first, view, step)` runs the same three without a window, a display or a grant. `t.click(text)`, `t.enter(hint, text)` and `t.choose(text)` do what a user would to the first widget that matches and can be used, and give `false` when there is none; `click` presses the toolbar's buttons too and `choose` goes to the sidebar's places, `enter` works its search field, `t.name(Some(text))` or `t.name(None)` ends the `Naming`, and `t.take(Some(text))` or `t.take(None)` what is offered at the caret; `t.click_at(text, x, y)` clicks in the `Clickable` with those words, and `t.hear(text, input)` gives the `Canvas` with those words an `Input`; `t.write(text, s, from, to)` leaves the `Editor` or `Page` with those words holding `s`, and `t.press(text, at)` presses what leads somewhere at that byte of the `Page`; `t.menu(text)` chooses a line of the menus, of a canvas's own or of a `More`; `t.close_window(title)` presses the close button of a window beside the first; all of them look at every window, the first one first; `t.tell(msg)` is a message from a task, `t.shows(text)` whether some widget shows exactly that, and `t.state` the state.
+**Screens.** A `ui.Screen[M]` is `Screen(key, title, back, content)`, which may gain variants: what the user goes into from a list, as a note or a message, and is there while the view has it, as a window is. `Stack` has them in order, and the last is in sight. On an iPhone or iPad a screen slides in over the one before it, with a button to go back, and a finger drawn from the edge goes back too. On macOS and Linux the last screen stands in the window's place, with its title and a `Back` button first in its toolbar. Going back sends `back`, and the screen goes when the view leaves it out; one that the view keeps comes back in sight. A screen's `content` can have a `Toolbar` of its own; the menus and the sidebar are the window's. A `Window` can have a `Stack` too.
+
+```
+ui.Stack(list_of(a), a.open.map(|id| ui.Screen(id, a.items[id].name, Back, details(a.items[id]))))
+```
+
+iOS puts a program aside when its user goes to another, and may end it later without a word, so what is to be kept is saved then: `Away` around the view says when, and the program has some seconds for it. macOS and Linux never send its message, since a window there runs on behind the others.
+
+**Tests.** `ui.start(first, view, step)` runs the same three without a window, a display or a grant. `t.click(text)`, `t.enter(hint, text)` and `t.choose(text)` do what a user would to the first widget that matches and can be used, and give `false` when there is none; `click` presses the toolbar's buttons too and `choose` goes to the sidebar's places, `enter` works its search field, `t.name(Some(text))` or `t.name(None)` ends the `Naming`, and `t.take(Some(text))` or `t.take(None)` what is offered at the caret; `t.click_at(text, x, y)` clicks in the `Clickable` with those words, and `t.hear(text, input)` gives the `Canvas` with those words an `Input`; `t.write(text, s, from, to)` leaves the `Editor` or `Page` with those words holding `s`, and `t.press(text, at)` presses what leads somewhere at that byte of the `Page`; `t.menu(text)` chooses a line of the menus, of a canvas's own or of a `More`; `t.close_window(title)` presses the close button of a window beside the first; of a `Stack` only the last screen is there, and `t.click("Back")` goes back from it; `t.put_aside(aside)` sends the message of `Away`; all of them look at every window, the first one first; `t.tell(msg)` is a message from a task, `t.shows(text)` whether some widget shows exactly that, and `t.state` the state.
 
 ```
 test "clicking" {

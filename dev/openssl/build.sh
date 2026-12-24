@@ -1,6 +1,7 @@
 #!/bin/sh
 # Build OpenSSL's static libraries for a target of `limen build --target`,
-# with Zig's C compiler, as the archive the compiler downloads.
+# with Zig's C compiler, as the archive the compiler downloads. It runs on
+# Linux: it needs GNU tar, and on a Mac Zig does not take the iOS headers.
 #   sh dev/openssl/build.sh TARGET [DIR]
 # writes DIR/openssl-VERSION-BUILD-TARGET.tar.gz (DIR is _build/openssl unless given) and
 # prints its sha256, the TARGET= line of
@@ -27,6 +28,7 @@ case $target in
   linux-arm64-gnu) triple=aarch64-linux-gnu.2.28 conf=linux-aarch64 ;;
   linux-x86_64-gnu) triple=x86_64-linux-gnu.2.28 conf=linux-x86_64 ;;
   macos-arm64) triple=aarch64-macos conf=darwin64-arm64 ;;
+  ios-simulator) triple=aarch64-ios.17.0-simulator conf=darwin64-arm64 ;;
   *) echo "build.sh: no OpenSSL for $target" >&2; exit 2 ;;
 esac
 version=$(field version)
@@ -46,11 +48,25 @@ tar -xzf "$src" -C "$tmp"
 SOURCE_DATE_EPOCH=1700000000
 LC_ALL=C
 export SOURCE_DATE_EPOCH LC_ALL
+cc="zig cc -target $triple"
+if [ "$target" = ios-simulator ]; then
+  # Zig has the C library's headers of macOS, which are iOS's too. They are
+  # in a command of its own, since OpenSSL writes down how it was compiled,
+  # and where Zig is differs from machine to machine.
+  headers=$(zig env | sed -n 's/.*lib_dir *[=:] *"\(.*\)".*/\1/p')/libc/include/any-darwin-any
+  [ -f "$headers/stdio.h" ] || { echo "build.sh: Zig has no headers at $headers" >&2; exit 1; }
+  mkdir "$tmp/bin"
+  printf '#!/bin/sh\nexec zig cc -target %s -isystem "%s" "$@"\n' "$triple" "$headers" > "$tmp/bin/ios-cc"
+  chmod +x "$tmp/bin/ios-cc"
+  PATH=$tmp/bin:$PATH
+  export PATH
+  cc=ios-cc
+fi
 (
   cd "$tmp/openssl-$version"
   # certificates are looked for in /etc/ssl (limen_tls.h knows the other
   # places); nothing else of OpenSSL's is read from the disk
-  CC="zig cc -target $triple -g0 -fno-sanitize=undefined" AR="zig ar" RANLIB="zig ranlib" \
+  CC="$cc -g0 -fno-sanitize=undefined" AR="zig ar" RANLIB="zig ranlib" \
     perl ./Configure "$conf" no-shared no-tests no-apps no-docs no-legacy no-engine no-module \
     --prefix=/usr --openssldir=/etc/ssl --libdir=lib
   make -j"$(getconf _NPROCESSORS_ONLN)" build_libs

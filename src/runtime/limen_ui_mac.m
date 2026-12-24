@@ -3243,6 +3243,7 @@ static void ui_end(void) {
 
 // 0, or 1 when there is a window already
 // A window comes: the application starts meanwhile.
+int64_t limen_ui_stacks(void) { return 0; }   // one screen for a window: ui.lmn flattens a Stack
 void limen_ui_soon(const char *title) {
   pthread_mutex_lock(&ui_mu);
   if (!ui_wanted) {

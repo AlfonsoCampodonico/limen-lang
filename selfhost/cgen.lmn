@@ -842,7 +842,9 @@ fn sort_lead(mut self: Cg, t: types.Ty) -> (Str, Str) {
             TFixed(false, _) | TBool => { return ("(uint64_t)x{path}", "-1") },
             TFloat => { return ("w_lead_float(x{path})", "-1") },
             TFloat32 => { return ("w_lead_float((double)x{path})", "-1") },
-            TStr | TBytes => { return ("0", if path == "" { "0" } else { "(int64_t)offsetof({self.ctype(t)}, {path.slice(1, path.len())})" }) },
+            TStr | TBytes => {
+                return ("0", if path == "" { "0" } else { "(int64_t)offsetof({self.ctype(t)}, {path.slice(1, path.len())})" })
+            },
             TNamed(_, _) => {
                 if self.is_enum(at) {
                     return ("(uint64_t)x{path}{acc_of(self.is_boxed(at))}tag", "-1")
