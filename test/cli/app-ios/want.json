@@ -212,7 +212,7 @@
       ]
     },
     {
-      "name": "TLS is not there yet",
+      "name": "TLS: OpenSSL for it is downloaded",
       "run": [
         "sh",
         "-c",
@@ -220,15 +220,37 @@
       ],
       "env": {
         "TOOLS_SAID": "@CASE@/said",
-        "LIMEN_CACHE": "@CASE@/cache"
+        "LIMEN_CACHE": "@CASE@/cache",
+        "LIMEN_MIRROR": "file:///nonexistent",
+        "LIMEN_TARGET_LIBS": ""
       },
       "exit": 1,
       "stderr_has": [
-        "does not have on iOS yet"
+        "limen: downloading OpenSSL",
+        "for ios-simulator (file:///nonexistent/openssl-",
+        "limen: cannot download OpenSSL"
       ],
       "stderr_lacks": [
         "bug in limen"
       ]
+    },
+    {
+      "name": "and the app asks iOS whom to trust",
+      "run": [
+        "sh",
+        "-c",
+        "PATH=@CASE@/tools:$PATH; mkdir -p libs/ios-simulator/include/openssl libs/ios-simulator/lib; echo > libs/ios-simulator/include/openssl/ssl.h; limen build --target ios-simulator tls.lmn --grant ui=window --grant net=example.com && grep -q -- \"-lssl -lcrypto -framework Security -framework CoreFoundation\" said"
+      ],
+      "env": {
+        "TOOLS_SAID": "@CASE@/said",
+        "LIMEN_CACHE": "@CASE@/cache",
+        "LIMEN_TARGET_LIBS": "@CASE@/libs"
+      },
+      "exit": 0,
+      "stdout_has": [
+        "tls.app: with a simulator open"
+      ],
+      "stderr": ""
     },
     {
       "name": "a grant for a program that is given its own when it starts",

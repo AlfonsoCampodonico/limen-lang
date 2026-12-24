@@ -2,7 +2,7 @@
 # static libraries for each target, built with Zig (dev/openssl/build.sh).
 # A pull request that changes dev/openssl builds them and checks that they
 # are what dev/openssl/openssl.txt pins; on main they are published, when
-# they are not out yet, as the release openssl-VERSION-BUILD, a prerelease
+# they are not out yet, in the release openssl-VERSION-BUILD, a prerelease
 # that is never the latest. The compiler downloads from there.
 name: openssl
 
@@ -27,7 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [linux-arm64, linux-x86_64, linux-arm64-gnu, linux-x86_64-gnu, macos-arm64]
+        target: [linux-arm64, linux-x86_64, linux-arm64-gnu, linux-x86_64-gnu, macos-arm64, ios-simulator]
     steps:
       - uses: actions/checkout@v7
 
@@ -104,7 +104,11 @@ jobs:
           version=$(sed -n 's/^version=//p' dev/openssl/openssl.txt)
           release=openssl-$version-$(sed -n 's/^build=//p' dev/openssl/openssl.txt)
           if gh release view "$release" > /dev/null 2>&1; then
-            echo "$release is out already"
+            # a target that came later is added; what is out stays as it is
+            gh release view "$release" --json assets --jq '.assets[].name' > out
+            for f in archives/*.tar.gz; do
+              grep -qxF "$(basename "$f")" out || gh release upload "$release" "$f"
+            done
           else
             gh release create "$release" --target "$GITHUB_SHA" \
               --prerelease --latest=false --title "OpenSSL $version for cross builds" \

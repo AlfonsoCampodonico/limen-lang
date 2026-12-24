@@ -63,6 +63,10 @@ said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/offer
 [ "$said" = "5 false [- one]" ] || { echo "ui: the offers left $said"; exit 1; }
 said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/offers.lmn" "1000 te0 /;1500 a Escape;2000 q") || { echo "ui: the offers failed"; exit 1; }
 [ "$said" = "1 true [/]" ] || { echo "ui: the offers given up left $said"; exit 1; }
+# screens over each other, of which the last is in the window, and a button to
+# go back: the program keeps the one that has no note yet
+said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/stack.lmn" "1000 ww0 1;1500 b2;2000 b0;2500 tf0 x;3000 b0;3500 q") || { echo "ui: the screens failed"; exit 1; }
+[ "$said" = '["two"] [("two+", "x")] 0' ] || { echo "ui: the screens left $said"; exit 1; }
 # the field over the sidebar: the second of what it finds, and the first
 for way in "f Down;1900 f Down;2300 f Enter|peach" "f Enter|pear"; do
   said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/seek.lmn" "1000 m1;1300 f pea;1600 ${way%|*};2700 te0 x;3200 q") || { echo "ui: the search failed"; exit 1; }

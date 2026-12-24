@@ -12,7 +12,8 @@
    store (SSL_CERT_FILE / SSL_CERT_DIR when set, as for every OpenSSL
    program, else the store OpenSSL was built with, else the system's own
    bundle when that store isn't there: a statically linked limen on a Mac
-   without Homebrew), or, through a Net made with `trusting`, against the
+   without Homebrew; an app on iOS asks the system, which has no such file),
+   or, through a Net made with `trusting`, against the
    certificates it was given only (a VTlsClient), and its name or IP
    address against the host that was dialled. Through a Net made with
    `presenting`, a client shows a certificate when the server asks for one,
@@ -109,6 +110,107 @@ static int vtls_hashed_dir(const char *dir) {
   return found;
 }
 
+/* On iOS the certificates an app trusts are the system's to know, those the
+   user or a company's profile added too, and are in no file: Security.framework
+   answers for a chain. (LIMEN_TLS_ASKS=1 builds this for macOS, to test it.) */
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#if !defined(LIMEN_TLS_ASKS) && TARGET_OS_IOS && !TARGET_OS_MACCATALYST
+#define LIMEN_TLS_ASKS 1
+#endif
+#endif
+#ifndef LIMEN_TLS_ASKS
+#define LIMEN_TLS_ASKS 0
+#endif
+#if LIMEN_TLS_ASKS
+/* What is used of CoreFoundation and Security, written out: their headers
+   have names a program's own could clash with. */
+typedef const void *VAppleRef;
+typedef struct { long version; const void *(*retain)(VAppleRef, const void *); void (*release)(VAppleRef, const void *); VAppleRef (*describe)(const void *); unsigned char (*equal)(const void *, const void *); } VAppleItems;
+extern const VAppleItems kCFTypeArrayCallBacks;
+extern VAppleRef CFDataCreate(VAppleRef, const unsigned char *, long);
+extern VAppleRef CFStringCreateWithCString(VAppleRef, const char *, uint32_t);
+extern VAppleRef CFArrayCreateMutable(VAppleRef, long, const VAppleItems *);
+extern void CFArrayAppendValue(VAppleRef, const void *);
+extern long CFErrorGetCode(VAppleRef);
+extern void CFRelease(VAppleRef);
+extern VAppleRef SecCertificateCreateWithData(VAppleRef, VAppleRef);
+extern VAppleRef SecPolicyCreateSSL(unsigned char, VAppleRef);
+extern int32_t SecTrustCreateWithCertificates(VAppleRef, VAppleRef, VAppleRef *);
+extern int32_t SecTrustSetNetworkFetchAllowed(VAppleRef, unsigned char);
+#include <stdbool.h>
+extern bool SecTrustEvaluateWithError(VAppleRef, VAppleRef *);
+
+/* In OpenSSL's words, why the system does not trust the chain in x for a
+   server called host (NULL: an address, checked apart); X509_V_OK if it does. */
+static int vtls_asked(X509 *leaf, STACK_OF(X509) *chain, const char *host) {
+  int why = X509_V_ERR_UNSPECIFIED;
+  VAppleRef certs = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks), name = NULL, policy = NULL, trust = NULL, e = NULL;
+  int n = chain ? sk_X509_num(chain) : 0;
+  for (int i = -1; certs && i < n; i++) {
+    X509 *x = i < 0 ? leaf : sk_X509_value(chain, i);
+    if (i >= 0 && X509_cmp(x, leaf) == 0) continue;
+    unsigned char *der = NULL;
+    int len = i2d_X509(x, &der);
+    VAppleRef data = len > 0 ? CFDataCreate(NULL, der, len) : NULL;
+    VAppleRef cert = data ? SecCertificateCreateWithData(NULL, data) : NULL;
+    if (cert) { CFArrayAppendValue(certs, cert); CFRelease(cert); }
+    if (data) CFRelease(data);
+    OPENSSL_free(der);
+    /* what the system can't read of the others it does without */
+    if (!cert && i < 0) { CFRelease(certs); return X509_V_ERR_CERT_REJECTED; }
+  }
+  if (host) name = CFStringCreateWithCString(NULL, host, 0x08000100 /* UTF-8 */);
+  if (!host || name) policy = SecPolicyCreateSSL(1, name);
+  if (certs && policy && SecTrustCreateWithCertificates(certs, policy, &trust) == 0 && trust) {
+    /* (a thread waits here, so not for a server that has a missing
+       certificate: other programs of OpenSSL's do without it too) */
+    (void)SecTrustSetNetworkFetchAllowed(trust, 0);
+    if (SecTrustEvaluateWithError(trust, &e)) why = X509_V_OK;
+    else switch (e ? CFErrorGetCode(e) : 0) {
+      case -67818: why = X509_V_ERR_CERT_HAS_EXPIRED; break;        /* errSecCertificateExpired */
+      case -67819: why = X509_V_ERR_CERT_NOT_YET_VALID; break;      /* errSecCertificateNotValidYet */
+      case -67820: why = X509_V_ERR_CERT_REVOKED; break;            /* errSecCertificateRevoked */
+      case -67602: why = X509_V_ERR_HOSTNAME_MISMATCH; break;       /* errSecHostNameMismatch */
+      case -67843: case -25318:                                     /* errSecNotTrusted, errSecCreateChainFailed */
+        why = X509_check_issued(leaf, leaf) == X509_V_OK ? X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT : X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY; break;
+      default: why = X509_V_ERR_CERT_REJECTED;
+    }
+  }
+  if (e) CFRelease(e);
+  if (trust) CFRelease(trust);
+  if (policy) CFRelease(policy);
+  if (name) CFRelease(name);
+  if (certs) CFRelease(certs);
+  return why;
+}
+
+/* In place of OpenSSL's own check of a server's chain, its name included. */
+static int vtls_ask(X509_STORE_CTX *x, void *arg) {
+  (void)arg;
+  X509 *leaf = X509_STORE_CTX_get0_cert(x);
+  X509_VERIFY_PARAM *p = X509_STORE_CTX_get0_param(x);
+  const char *host = X509_VERIFY_PARAM_get0_host(p, 0);
+  char *ip = host ? NULL : X509_VERIFY_PARAM_get1_ip_asc(p);
+  /* every session here has the one or the other (vtls_client) */
+  int why = !leaf || (!host && !ip) ? X509_V_ERR_UNSPECIFIED
+          : ip && X509_check_ip_asc(leaf, ip, 0) != 1 ? X509_V_ERR_IP_ADDRESS_MISMATCH
+          : host && X509_check_host(leaf, host, 0, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS, NULL) != 1 ? X509_V_ERR_HOSTNAME_MISMATCH
+          : vtls_asked(leaf, X509_STORE_CTX_get0_untrusted(x), host);
+  OPENSSL_free(ip);
+  X509_STORE_CTX_set_error(x, why);
+  return why == X509_V_OK;
+}
+#endif
+/* Have c, whose store is the default one, ask the system. */
+static void vtls_ask_by(SSL_CTX *c) {
+#if LIMEN_TLS_ASKS
+  if (!getenv("SSL_CERT_FILE") && !getenv("SSL_CERT_DIR")) SSL_CTX_set_cert_verify_callback(c, vtls_ask, NULL);
+#else
+  (void)c;
+#endif
+}
+
 static void vtls_client_init(void) {
   SSL_CTX *c = SSL_CTX_new(TLS_client_method());
   if (!c) { vtls_queue_err(vtls_client_err, sizeof vtls_client_err, "cannot set up TLS"); return; }
@@ -122,7 +224,8 @@ static void vtls_client_init(void) {
      release binary linked against Homebrew's OpenSSL, run without
      Homebrew, or a static one from another distribution). Then use the system's bundle, unless the environment names
      a store. */
-  if (!getenv("SSL_CERT_FILE") && !getenv("SSL_CERT_DIR") &&
+  vtls_ask_by(c);
+  if (!LIMEN_TLS_ASKS && !getenv("SSL_CERT_FILE") && !getenv("SSL_CERT_DIR") &&
       access(X509_get_default_cert_file(), R_OK) != 0 &&
       !vtls_hashed_dir(X509_get_default_cert_dir())) {
     static const char *const bundles[] = {
@@ -219,6 +322,8 @@ static VTlsClient *vtls_client_make(X509_STORE *trust, X509 *cert, STACK_OF(X509
   X509_STORE_up_ref(trust); X509_STORE_up_ref(trust);
   SSL_CTX_set_cert_store(c, trust);
   v->trust = trust;
+  /* (a store of `trusting`'s is no one else's to add to) */
+  if (vtls_client_ctx && trust == SSL_CTX_get_cert_store(vtls_client_ctx)) vtls_ask_by(c);
   if (alpn_len) {
     v->alpn = (unsigned char *)malloc(alpn_len);
     /* SSL_CTX_set_alpn_protos returns 0 on success */

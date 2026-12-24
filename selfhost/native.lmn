@@ -175,19 +175,7 @@ fn store(self: Setting, fs: Fs) -> Option[fetched.Store] {
     }
 }
 
-// Whether the target is iOS, for which there is no OpenSSL to download, and
-// LIMEN_TARGET_LIBS has none.
-fn lacks_openssl(self: Setting, fs: Fs) -> Bool {
-    match self.target {
-        Some(t) => t.is_ios() && (t.root == "" || !fs.exists(self.in_fs(t.root + "/include/openssl/ssl.h"))),
-        None => false,
-    }
-}
-
 fn has_openssl(self: Setting, fs: Fs) -> Bool {
-    if self.lacks_openssl(fs) {
-        return false
-    }
     match (self.own_openssl(fs), self.store(fs)) {
         (Some(lib), Some(s)) => s.has(fs, lib),
         (Some(_), None) => false,
@@ -198,9 +186,6 @@ fn has_openssl(self: Setting, fs: Fs) -> Bool {
 // Have what a program that may use TLS links: a target's OpenSSL.
 fn get_openssl(self: Builder) -> Result[(), Str] {
     let (n, fs) = (self.setting, self.fs)
-    if n.lacks_openssl(fs) {
-        return Err("limen: this program may use TLS (https:// and the like), which Limen does not have on iOS yet; an OpenSSL built for it can be in LIMEN_TARGET_LIBS (limen spec, section 17, Building for another platform)\n")
-    }
     match n.own_openssl(fs) {
         Some(lib) => match n.store(fs) {
             Some(s) => s.get(fs, self.exec, lib, self.nonce, self.say),
@@ -228,6 +213,8 @@ fn plain_openssl() -> List[Str] {
 fn openssl(self: Setting, fs: Fs, exec: Exec) -> (List[Str], List[Str]) {
     let plain = plain_openssl()
     if self.target.is_some() {
+        // (an app asks iOS whom to trust: limen_tls.h)
+        let plain = plain + if self.target.map(|t| t.is_ios()) ?? false { ["-framework", "Security", "-framework", "CoreFoundation"] } else { [] }
         return match (self.own_openssl(fs), self.store(fs)) {
             (Some(lib), Some(s)) => (["-I" + s.dir(lib) + "/include"], ["-L" + s.dir(lib) + "/lib"] + plain),
             // with its other libraries, where every command for it looks
@@ -292,7 +279,7 @@ pub fn ui_lib() -> Str {
 
 // The backend of a test: no window, no file and no clipboard.
 fn no_ui() -> Str {
-    "int limen_ui_open(void) \{ return 1; }\nvoid limen_ui_apply(void) \{}\nvoid limen_ui_close(void) \{}\n" + "long long limen_ui_pick(void) \{ return 0; }\nconst char *limen_ui_file_kind(void) \{ return \"n\"; }\nconst char *limen_ui_file_text(void) \{ return \"\"; }\n" + "long long limen_ui_file_size(void) \{ return 0; }\nlong long limen_ui_file_read(void) \{ return 0; }\nlong long limen_ui_file_write(void) \{ return 0; }\n" + "void limen_ui_file_close(void) \{}\nconst char *limen_ui_why(void) \{ return \"\"; }\n" + "long long limen_ui_copy(void) \{ return 0; }\nlong long limen_ui_paste(void) \{ return -1; }\nlong long limen_ui_pasted_size(void) \{ return 0; }\nvoid limen_ui_pasted(void) \{}\nlong long limen_ui_font(void) \{ return 1; }\nvoid limen_ui_ink(void) \{}\nvoid limen_ui_soon(void) \{}\n"
+    "int limen_ui_open(void) \{ return 1; }\nvoid limen_ui_apply(void) \{}\nvoid limen_ui_close(void) \{}\n" + "long long limen_ui_pick(void) \{ return 0; }\nconst char *limen_ui_file_kind(void) \{ return \"n\"; }\nconst char *limen_ui_file_text(void) \{ return \"\"; }\n" + "long long limen_ui_file_size(void) \{ return 0; }\nlong long limen_ui_file_read(void) \{ return 0; }\nlong long limen_ui_file_write(void) \{ return 0; }\n" + "void limen_ui_file_close(void) \{}\nconst char *limen_ui_why(void) \{ return \"\"; }\n" + "long long limen_ui_copy(void) \{ return 0; }\nlong long limen_ui_paste(void) \{ return -1; }\nlong long limen_ui_pasted_size(void) \{ return 0; }\nvoid limen_ui_pasted(void) \{}\nlong long limen_ui_font(void) \{ return 1; }\nvoid limen_ui_ink(void) \{}\nvoid limen_ui_soon(void) \{}\nlong long limen_ui_stacks(void) \{ return 0; }\n"
 }
 
 // What a program with windows is linked with: the platform's backend
