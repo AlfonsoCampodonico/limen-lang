@@ -25,7 +25,8 @@
      e Enter in the first field    p a picture, to UI_SHOT-0.png, UI_SHOT-1.png, ...
      q the close button; pN and qN are for the Nth window, 0 the first
    A file dialog is worked by UI_PICK, "PATH;PATH;...", one for each in turn:
-   the file to pick, or "" to cancel. A picture of it goes to UI_SHOT-pick.png. */
+   the file to pick, or "" to cancel; on macOS also "yes" or "" for a
+   file that was dropped or pasted. A picture of it goes to UI_SHOT-pick.png. */
 #include "../../src/runtime/limen_ui_gtk.c"
 #include <fcntl.h>
 #include <stdio.h>

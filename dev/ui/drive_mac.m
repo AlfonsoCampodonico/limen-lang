@@ -325,6 +325,18 @@ static void behind(void) {
     return NO;
   });
 }
+// What the helper asks about files that were given: the next of UI_PICK says yes
+// with anything, and no with "".
+static void allows(void) {
+  stead(NSAlert.class, @selector(runModal), ^NSModalResponse(NSAlert *q) {
+    if (getenv("UI_TITLES")) fprintf(stderr, "ask: %s: %s\n", q.messageText.UTF8String, q.informativeText.UTF8String);
+    char *end = strchr(picks, ';');
+    if (end) *end = 0;
+    BOOL yes = *picks != 0;
+    picks = end ? end + 1 : picks + strlen(picks);
+    return yes ? NSAlertFirstButtonReturn : NSAlertSecondButtonReturn;
+  });
+}
 // The helper's dialogs too: none is shown, and each is answered as if it had been.
 static void unseen(void) {
   stead(NSApplication.class, @selector(setActivationPolicy:), ^BOOL(NSApplication *a, NSInteger p) { return YES; });
@@ -343,6 +355,7 @@ static void unseen(void) {
 __attribute__((constructor)) static void drive(int argc, char **argv) {
   if (argc > 0 && strcmp(argv[0], UI_FILES_NAME) == 0) {
     picks = strdup(getenv("UI_PICK") ?: "");
+    allows();
     if (getenv("UI_BEHIND")) { unseen(); return; }
     answers(NSOpenPanel.class);   // before the class it is one of
     answers(NSSavePanel.class);

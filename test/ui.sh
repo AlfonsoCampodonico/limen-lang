@@ -71,8 +71,11 @@ if [ "$(uname -s)" = Darwin ]; then
   said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/given.lmn" "1000 te0 ab;1500 he0 1 1;2000 ve0 picture;3500 q") || { echo "ui: the pasted picture failed"; exit 1; }
   [ "$said" = "2 [a#b] picture.png 40x30 " ] || { echo "ui: the pasted picture left $said"; exit 1; }
   given "$tmp/else/dot.png"
-  said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/given.lmn" "1000 te0 ab;2000 de0;3500 q") || { echo "ui: the dropped file failed"; exit 1; }
-  [ "$said" = "1 [#ab] dot.png 2x1 " ] || { echo "ui: the dropped file left $said"; exit 1; }
+  # the user is asked about it, and says yes, then no
+  for way in "yes|1 [#ab] dot.png 2x1 " "|0 [ab] "; do
+    said=$(UI_PICK="${way%%|*}" sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/given.lmn" "1000 te0 ab;2000 de0;4500 q") || { echo "ui: the dropped file failed"; exit 1; }
+    [ "$said" = "${way#*|}" ] || { echo "ui: the dropped file left $said"; exit 1; }
+  done
 fi
 # screens over each other, of which the last is in the window, and a button to
 # go back: the program keeps the one that has no note yet

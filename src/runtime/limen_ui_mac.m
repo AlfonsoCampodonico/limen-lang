@@ -2174,19 +2174,17 @@ static BOOL ui_gives(NSTextView *t, NSPasteboard *b) {
 // Says which they are, after what the text says of its caret.
 static void ui_give(NSTextView *t, NSPasteboard *b) {
   LimenWin *w = ui_win_of(t.window);
-  NSMutableArray<NSString *> *ids = [NSMutableArray array];
+  NSMutableArray<NSString *> *ids = [NSMutableArray array], *out = [NSMutableArray array];
   for (NSURL *u in ui_given_files(w, b)) {
-    // the system lets the program into what the user dropped on it, or pasted
-    BOOL let = [u startAccessingSecurityScopedResource];
     int fd = open(u.fileSystemRepresentation, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
     struct stat st;
     if (fd >= 0 && (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))) { close(fd); fd = -1; }
-    if (let) [u stopAccessingSecurityScopedResource];
-    if (fd < 0) continue;
+    // one outside the sandbox, which the helper asks the user about
+    if (fd < 0) { if (u.path) [out addObject:u.path]; continue; }
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
     [ids addObject:@(ui_files_keep('f', fd, strdup(u.lastPathComponent.UTF8String ?: "file"))).stringValue];
   }
-  if (!ids.count && ui_given_picture(w, b)) {
+  if (!ids.count && !out.count && ui_given_picture(w, b)) {
     NSData *d = [b dataForType:NSPasteboardTypePNG];
     if (!d) d = [[NSBitmapImageRep imageRepWithData:[b dataForType:NSPasteboardTypeTIFF]] representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
     if (d.length) {
@@ -2201,10 +2199,20 @@ static void ui_give(NSTextView *t, NSPasteboard *b) {
       [ids addObject:@(id).stringValue];
     }
   }
-  if (!ids.count) { NSBeep(); return; }
-  NSString *all = [ids componentsJoinedByString:@" "];
   int which = w.ident;
-  dispatch_async(dispatch_get_main_queue(), ^{ ui_event(-15, which, 0, all.UTF8String); });
+  void (^say)(void) = ^{
+    if (ids.count) ui_event(-15, which, 0, [ids componentsJoinedByString:@" "].UTF8String); else NSBeep();
+  };
+  if (!out.count) { dispatch_async(dispatch_get_main_queue(), say); return; }
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    NSString *paths = [out componentsJoinedByString:@"\n"];
+    for (const char *kind = "g";; kind = "h") {
+      int64_t id = limen_ui_pick(kind, "", paths.UTF8String, "");
+      if (*limen_ui_file_kind(id) != 'f') break;
+      [ids addObject:@(id).stringValue];
+    }
+    dispatch_async(dispatch_get_main_queue(), say);
+  });
 }
 static NSScrollView *scrolled(NSView *x, BOOL frame) {
   NSScrollView *s = [[NSScrollView alloc] init];
@@ -3619,7 +3627,30 @@ static void ui_files_loop(void) {
     [NSApp run];
   }
 }
+// Whether the program may have files that the user is said to have given it.
+static BOOL ui_files_let(NSArray<NSString *> *paths) {
+  NSString *who = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleName"] ?: NSBundle.mainBundle.executablePath.lastPathComponent ?: @"the program";
+  NSAlert *q = [NSAlert new];
+  q.messageText = paths.count == 1 ? [NSString stringWithFormat:@"Let %@ read “%@”?", who, paths[0].lastPathComponent]
+                                   : [NSString stringWithFormat:@"Let %@ read these %lu files?", who, (unsigned long)paths.count];
+  NSMutableArray<NSString *> *at = [NSMutableArray array];
+  for (NSString *p in paths) [at addObject:p.stringByAbbreviatingWithTildeInPath];
+  if (at.count > 8) {
+    [at removeObjectsInRange:NSMakeRange(7, at.count - 7)];
+    [at addObject:[NSString stringWithFormat:@"and %lu more", (unsigned long)(paths.count - 7)]];
+  }
+  q.informativeText = [at componentsJoinedByString:@"\n"];
+  [q addButtonWithTitle:@"Allow"];
+  [q addButtonWithTitle:@"Don’t Allow"].keyEquivalent = @"\033";
+  q.window.level = NSModalPanelWindowLevel;
+  [NSApp activateIgnoringOtherApps:YES];
+  return [q runModal] == NSAlertFirstButtonReturn;
+}
 static void ui_files_dialog(const UiAsk *a) {
+  if (a->kind == 'g') {
+    ui_files_picked(ui_files_let([ui_string(a->name, strlen(a->name)) componentsSeparatedByString:@"\n"]) ? "yes" : NULL, NULL);
+    return;
+  }
   NSString *title = ui_string(a->title, strlen(a->title));
   NSMutableArray<UTType *> *types = [NSMutableArray array];
   if (*a->kinds)
