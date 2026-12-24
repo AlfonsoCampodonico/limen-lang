@@ -1,0 +1,10 @@
+use cloud
+use cloud/s3
+use cloud/util/dates as dates
+
+fn main(root: Root) {
+    let c = cloud.client("eu")
+    let b: s3.Bucket = s3.bucket(c, "photos")
+    s3.show(root.stdout, b)
+    root.stdout.print("{dates.year(3)} {b.of.region}")
+}

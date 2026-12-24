@@ -43,6 +43,7 @@ struct Node {
     dir: Str,
     lock: Option[gitdeps.Line],
     asks: List[Ask],
+    modules: List[Str],
     problem: Option[diag.Diag],
 }
 
@@ -187,8 +188,9 @@ fn locate(fs: Fs, cx: Setup, name: Str, a: Ask) -> Result[(Str, Option[gitdeps.L
     }
 }
 
-// What the limen.toml of package `name`, in `dir`, lists.
-fn read_asks(fs: Fs, cx: Setup, mut seen: Seen, name: Str, dir: Str, home: Option[(Str, Str)]) -> Result[List[Ask], diag.Diag] {
+// What the limen.toml of package `name`, in `dir`, lists: its dependencies,
+// and the modules it lets others use.
+fn read_asks(fs: Fs, cx: Setup, mut seen: Seen, name: Str, dir: Str, home: Option[(Str, Str)]) -> Result[(List[Ask], List[Str]), diag.Diag] {
     let place = cx.place
     let toml = paths.concat(dir, "limen.toml")
     let there = fs.exists(place.locate(toml))
@@ -199,18 +201,19 @@ fn read_asks(fs: Fs, cx: Setup, mut seen: Seen, name: Str, dir: Str, home: Optio
     seen.same.push((toml, own))
     if own {
         // a package in the program's own directory has the program's
-        return Ok(cx.manifest.deps.map(|line| Ask { who: "", line, home: None }))
+        return Ok((cx.manifest.deps.map(|line| Ask { who: "", line, home: None }), cx.manifest.modules))
     }
     let src = match fs.read(place.locate(toml)) {
         Ok(src) => src,
         Err(_) => {
             seen.missing.push(toml)
-            return Ok([])
+            return Ok(([], []))
         },
     }
     let file = seen.files.len()
     seen.files.push(diag.Source { path: toml, text: src })
-    let lines = package.parse_package(name, file, toml, src)?
+    let own = package.parse_package(name, file, toml, src)?
+    let lines = own.deps
     for line in lines {
         match (home, line.git) {
             (Some((_, root)), None) => {
@@ -230,7 +233,7 @@ fn read_asks(fs: Fs, cx: Setup, mut seen: Seen, name: Str, dir: Str, home: Optio
             _ => {},
         }
     }
-    Ok(lines.map(|line| Ask { who: name, line, home }))
+    Ok((lines.map(|line| Ask { who: name, line, home }), own.modules))
 }
 
 fn node(fs: Fs, cx: Setup, mut seen: Seen, name: Str, a: Ask) -> Node {
@@ -242,15 +245,15 @@ fn node(fs: Fs, cx: Setup, mut seen: Seen, name: Str, a: Ask) -> Node {
         None => {},
     }
     let n = match locate(fs, cx, name, a) {
-        Err(d) => Node { dir: "", lock: None, asks: [], problem: Some(d) },
+        Err(d) => Node { dir: "", lock: None, asks: [], modules: [], problem: Some(d) },
         Ok((dir, lock)) => {
             let home = match a.line.git {
                 Some(g) => Some((g.url, dir)),
                 None => a.home,
             }
             match read_asks(fs, cx, mut seen, name, dir, home) {
-                Ok(asks) => Node { dir, lock, asks, problem: None },
-                Err(d) => Node { dir, lock, asks: [], problem: Some(d) },
+                Ok((asks, modules)) => Node { dir, lock, asks, modules, problem: None },
+                Err(d) => Node { dir, lock, asks: [], modules: [], problem: Some(d) },
             }
         },
     }
@@ -517,7 +520,7 @@ pub fn resolve(git: Option[gitdeps.Git], fs: Fs, place: disk.Place, m: package.M
             None => m.pkg_caps.find(|c| c.0 == n).map(|c| c.1) ?? [],
         }
         let span = mine.map(|d| d.span) ?? span_of(m, state, n)
-        deps.push(package.Dep { name: n, dir: nd.dir, caps, span, git: a.line.git, listed: mine.is_some(), by: by.sort(), needs: nd.asks.map(|x| x.line.name) })
+        deps.push(package.Dep { name: n, dir: nd.dir, caps, span, git: a.line.git, listed: mine.is_some(), by: by.sort(), needs: nd.asks.map(|x| x.line.name), modules: nd.modules })
         match nd.lock {
             Some(l) => lines.push(l),
             None => {},

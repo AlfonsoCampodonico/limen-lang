@@ -448,7 +448,7 @@ fn why(cx: registry.Ctx, p: Program, m: package.Manifest, name: Str) -> List[Str
     let asks = |x: package.Dep| {
         let toml = paths.concat(x.dir, "limen.toml")
         let src = cx.fs.read(cx.place.locate(toml)) ?? ""
-        (package.parse_package(x.name, 0, toml, src) ?? []).find(|d| d.name == name).map(version) ?? "it"
+        (package.parse_package(x.name, 0, toml, src).ok().map(|p| p.deps) ?? []).find(|d| d.name == name).map(version) ?? "it"
     }
     let mut chains = p.own.deps.map(|d| [d.name])
     while !chains.is_empty() && out.len() < 100 {

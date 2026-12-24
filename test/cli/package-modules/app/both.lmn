@@ -1,0 +1,6 @@
+use cloud/s3 as theirs
+use s3
+
+fn main(root: Root) {
+    root.stdout.print("{s3.mine()} {theirs.here()}")
+}

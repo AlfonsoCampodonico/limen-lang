@@ -207,14 +207,13 @@ struct Loading {
 }
 
 // A module `visit` found and has yet to parse: its key in `mods`, its file,
-// and how the `use` that found it named it.
+// and the dependency that brought it.
 struct Fresh {
     key: Str,
     path: Str,
     rel: Str,
     text: Str,
-    from_dep: Bool,
-    name: Str,
+    dep: Option[package.Dep],
     file: Int,
 }
 
@@ -938,10 +937,9 @@ fn embed_dirs(m: rename.Module, deps: List[package.Dep], root: Str, manifest: Op
 
 enum Lookup {
     // its path, its path from the package's root without .lmn
-    // (`util/strings`), its text, whether it came from a dependency, and
-    // whether that is one the package using it does not list, but the
-    // program does
-    Found(Str, Str, Str, Bool, Bool),
+    // (`util/strings`), its text, the dependency it came from, and whether
+    // that is one the package using it does not list, but the program does
+    Found(Str, Str, Str, Option[package.Dep], Bool),
     // found, but it could not be read
     Unreadable(Str),
     NotFound,
@@ -954,7 +952,7 @@ enum Lookup {
 // program does is still found, so that the loader can refuse it with E0401
 // saying which line is missing.
 // A path with a `/`, `util/strings`, is a file of the package, from its
-// `root`, and nothing else; a bare name is NAME.lmn beside the file (in
+// `root`, or else a module that a dependency `util` lists; a bare name is NAME.lmn beside the file (in
 // `rel` under the root), then at the root, then a package's or the
 // standard library's.
 // What it asks of the disk goes to `inputs`.
@@ -967,13 +965,20 @@ fn find_module(fs: Fs, std: Map[Str, Str], setup: Setup, pkg: Option[Str], from:
         let local = paths.concat(if root == "" { dir } else { root }, name + ".lmn")
         let here = beside(fs, place, local, from)
         inputs.push(Beside(local, from, here))
-        return if here { read_module(fs, setup, local, name, false, false, mut inputs) } else { NotFound }
+        if here {
+            return read_module(fs, setup, local, name, None, false, mut inputs)
+        }
+        let (d, rest) = package_of(name)
+        return match usable(setup, pkg, d) {
+            Some((d, undeclared)) if d.modules.contains(rest) => read_module(fs, setup, paths.concat(d.dir, rest + ".lmn"), rest, Some(d), undeclared, mut inputs),
+            _ => NotFound,
+        }
     }
     let local = paths.concat(dir, name + ".lmn")
     let here = beside(fs, place, local, from)
     inputs.push(Beside(local, from, here))
     if here {
-        return read_module(fs, setup, local, if rel == "" { name } else { rel + "/" + name }, false, false, mut inputs)
+        return read_module(fs, setup, local, if rel == "" { name } else { rel + "/" + name }, None, false, mut inputs)
     }
     // a file in a subdirectory finds the package's root modules too
     if root != "" && root != dir {
@@ -981,35 +986,44 @@ fn find_module(fs: Fs, std: Map[Str, Str], setup: Setup, pkg: Option[Str], from:
         let there = beside(fs, place, at_root, from)
         inputs.push(Beside(at_root, from, there))
         if there {
-            return read_module(fs, setup, at_root, name, false, false, mut inputs)
+            return read_module(fs, setup, at_root, name, None, false, mut inputs)
         }
     }
-    let (p, from_dep, undeclared) = {
-        let listed = setup.deps.find(|d| d.name == name && d.listed)
-        let mine = match pkg {
-            None => listed,
-            Some(p) => if setup.deps.any(|d| d.name == p && d.needs.contains(name)) { setup.deps.find(|d| d.name == name) } else { None },
-        }
-        match (mine, listed) {
-            (Some(d), _) => (paths.concat(d.dir, name + ".lmn"), true, false),
-            (None, Some(d)) if !setup.std_names.contains(name) => (paths.concat(d.dir, name + ".lmn"), true, true),
-            _ => {
-                return std_module(std, setup, name)
-            },
-        }
+    match usable(setup, pkg, name) {
+        Some((d, undeclared)) if !undeclared || !setup.std_names.contains(name) => read_module(fs, setup, paths.concat(d.dir, name + ".lmn"), name, Some(d), undeclared, mut inputs),
+        _ => std_module(std, setup, name),
     }
-    read_module(fs, setup, p, name, from_dep, undeclared, mut inputs)
 }
 
-fn read_module(fs: Fs, setup: Setup, p: Str, rel: Str, from_dep: Bool, undeclared: Bool, mut inputs: List[Input]) -> Lookup {
+// The dependency `name` for a file of package `pkg`, and whether it is one
+// that only the program lists.
+fn usable(setup: Setup, pkg: Option[Str], name: Str) -> Option[(package.Dep, Bool)] {
+    let listed = setup.deps.find(|d| d.name == name && d.listed)
+    let mine = match pkg {
+        None => listed,
+        Some(p) => if setup.deps.any(|d| d.name == p && d.needs.contains(name)) { setup.deps.find(|d| d.name == name) } else { None },
+    }
+    match mine {
+        Some(d) => Some((d, false)),
+        None => listed.map(|d| (d, true)),
+    }
+}
+
+// The package and the module that `aws/s3` names.
+fn package_of(path: Str) -> (Str, Str) {
+    let at = path.index_of("/") ?? path.len()
+    (path.slice(0, at), path.slice((at + 1).min(path.len()), path.len()))
+}
+
+fn read_module(fs: Fs, setup: Setup, p: Str, rel: Str, dep: Option[package.Dep], undeclared: Bool, mut inputs: List[Input]) -> Lookup {
     match setup.overlay.get(p) {
         Some(text) => {
-            return Found(p, rel, text, from_dep, undeclared)
+            return Found(p, rel, text, dep, undeclared)
         },
         None => {},
     }
     match fs.read(setup.place.locate(p)) {
-        Ok(text) => Found(p, rel, text, from_dep, undeclared),
+        Ok(text) => Found(p, rel, text, dep, undeclared),
         Err(_) => {
             inputs.push(Read(p, None))
             Unreadable(p)
@@ -1035,6 +1049,19 @@ fn brought(deps: List[package.Dep], name: Str) -> List[Str] {
     }
 }
 
+// What to say about `path`, `aws/s3`, when a package `aws` is there.
+fn not_public(setup: Setup, pkg: Option[Str], path: Str) -> List[Str] {
+    let (name, rest) = package_of(path)
+    match usable(setup, pkg, name) {
+        None => brought(setup.deps, name),
+        Some((d, _)) => {
+            let toml = paths.concat(d.dir, "limen.toml")
+            let has = if d.modules.is_empty() { "lists no modules" } else { "lists " + d.modules.map(|m| "`" + m + "`").join(", ") }
+            ["package `{name}` keeps `{rest}` to itself: `modules` in [package] of {toml} {has}"]
+        },
+    }
+}
+
 // Whether `local`, NAME.lmn beside the file `from` that uses NAME, is the
 // module: it is there, and a file never uses itself (`use http` in
 // http.lmn means another http).
@@ -1047,7 +1074,7 @@ fn std_module(std: Map[Str, Str], setup: Setup, name: Str) -> Lookup {
         return NotFound
     }
     match std.get(name + ".lmn") {
-        Some(text) => Found("<std>/" + name + ".lmn", name, text, false, false),
+        Some(text) => Found("<std>/" + name + ".lmn", name, text, None, false),
         None => Unreadable("<std>/" + name + ".lmn"),
     }
 }
@@ -1089,7 +1116,8 @@ fn visit(fs: Fs, std: Map[Str, Str], setup: Setup, loading: Loading, m: rename.M
             NotFound => {
                 if path.contains("/") {
                     let looked = paths.concat(m.root, path + ".lmn")
-                    l.errors.push(diag.error("E0401", u.span, "cannot find module `{path}`").note("a path with `/` is a file of the package, from its root: looked for {looked}"))
+                    let d = diag.error("E0401", u.span, "cannot find module `{path}`").note("a path with `/` is a file of the package, from its root: looked for {looked}")
+                    l.errors.push({ d with notes: d.notes + not_public(setup, m.package, path) })
                 } else {
                     let also = if m.root != "" && m.root != dir { ", " + paths.concat(m.root, path + ".lmn") } else { "" }
                     let looked = paths.concat(dir, path + ".lmn") + also
@@ -1098,9 +1126,10 @@ fn visit(fs: Fs, std: Map[Str, Str], setup: Setup, loading: Loading, m: rename.M
                 }
             },
             Unreadable(p) => l.errors.push(diag.error("E0401", u.span, "cannot read module `{path}` at {p}")),
-            Found(p, rel, text, from_dep, undeclared) => {
+            Found(p, rel, text, dep, undeclared) => {
                 match m.package {
-                    Some(pkg) if undeclared && !l.warned.contains((pkg, path)) => {
+                    Some(pkg) if undeclared && !l.warned.contains((pkg, package_of(path).0)) => {
+                        let path = package_of(path).0
                         l.warned.push((pkg, path))
                         let toml = paths.concat(setup.deps.find(|d| d.name == pkg).map(|d| d.dir) ?? "", "limen.toml")
                         l.errors.push(diag.error("E0401", u.span, "package `{pkg}` uses `{path}`, which its own limen.toml does not list").note("a package uses only what its own limen.toml lists, even when the program lists it too: add `{path}` to [dependencies] in {toml}"))
@@ -1124,7 +1153,7 @@ fn visit(fs: Fs, std: Map[Str, Str], setup: Setup, loading: Loading, m: rename.M
                 }
                 let file = l.files.len()
                 l.files.push(diag.Source { path: p, text })
-                fresh.push(Fresh { key, path: p, rel, text, from_dep, name: path, file })
+                fresh.push(Fresh { key, path: p, rel, text, dep, file })
             },
         }
     }
@@ -1167,10 +1196,10 @@ fn visit(fs: Fs, std: Map[Str, Str], setup: Setup, loading: Loading, m: rename.M
             _ => true,
         })
         let std_file = x.path.starts_with("<std>")
-        let package = if x.from_dep { Some(x.name) } else if std_file { None } else { m.package }
-        let root = if std_file { "" } else if x.from_dep { paths.dirname(x.path) } else { m.root }
-        let dir = if std_file || x.from_dep { "" } else { paths.dirname(x.rel) }
-        let module = rename.new_module(x.rel, x.path, x.file, items, with_std(items, f.uses), root, if dir == "." { "" } else { dir }, package, x.from_dep)
+        let package = if std_file { None } else { x.dep.map(|d| Some(d.name)) ?? m.package }
+        let root = if std_file { "" } else { x.dep.map(|d| paths.dirname(paths.concat(d.dir, "x"))) ?? m.root }
+        let dir = if std_file { "" } else { paths.dirname(x.rel) }
+        let module = rename.new_module(x.rel, x.path, x.file, items, with_std(items, f.uses), root, if dir == "." { "" } else { dir }, package, x.dep.map(|d| d.name == x.rel) ?? false)
         l.mods[x.key] = module
         l.next_id = l.next_id.max(next_id)
         modules.push(module)

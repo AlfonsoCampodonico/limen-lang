@@ -1,0 +1,5 @@
+use nowhere/s3
+
+fn main(root: Root) {
+    root.stdout.print("x")
+}
