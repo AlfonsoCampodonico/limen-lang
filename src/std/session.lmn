@@ -53,8 +53,9 @@ pub struct Sessions {
 }
 
 // Sessions kept in `store`, which end `lasts` after signing in. `secure:
-// false` is for a program served over plain HTTP other than on localhost;
-// `trusted` are the other sites that may post to this one, such as
+// false` is for a program served over plain HTTP, also on localhost for
+// Safari (Chrome and Firefox take secure cookies from there); `trusted` are
+// the other sites that may post to this one, such as
 // `["https://admin.example.com"]`.
 pub fn new(store: Store, rand: Rand, clock: Clock, lasts: Int[ms] = 7d, secure: Bool = true, trusted: List[Str] = []) -> Sessions {
     Sessions { store, rand, clock, lasts, secure, trusted }

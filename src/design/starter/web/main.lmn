@@ -1,121 +1,140 @@
-// __NAME__: a small website.
+// __NAME__: a small website with a login.
 //
 //   limen run main.lmn      serves it on http://127.0.0.1:8080
 //   limen test main.lmn     runs the tests at the bottom
+use html
 use http
-use path
+use log
+use sql
+use accounts
+use pages
 
 // Where it serves: limen.toml must grant the same address.
 fn address() -> Str {
     "127.0.0.1:8080"
 }
 
-// The pages and assets, read into the program when it is built.
-struct Site {
-    layout: Str,
-    pages: Map[Str, Bytes],
-    assets: Map[Str, Bytes],
+// Whether visitors reach the site over HTTPS, as they must once it is on the
+// internet: change it to true then, and the login's cookie is sent over
+// nothing else. On your own machine there is no HTTPS.
+fn https() -> Bool {
+    false
 }
 
-fn site() -> Site {
-    Site { layout: embed("pages/layout.html"), pages: embed_dir("pages"), assets: embed_dir("assets") }
-}
-
-// A page from pages/, inside the layout.
-fn page(s: Site, title: Str, file: Str) -> http.Response {
-    match s.pages.get(file) {
-        Some(body) => {
-            let html = s.layout.replace("$title", title).replace("$content", body.to_str())
-            http.respond(200, [http.Header { name: "Content-Type", value: "text/html; charset=utf-8" }], html)
+fn routes(a: accounts.Accounts, l: log.Logger) -> List[http.Route] {
+    // a database that fails is a line in the log and an error page
+    let or_500 = |r: Result[http.Response, IoError]| match r {
+        Ok(answer) => answer,
+        Err(e) => {
+            l.error(e.message())
+            http.error_page(500, "Something failed here.")
         },
-        None => http.error_page(404, "There is no page {file}."),
     }
-}
-
-fn content_type(file: Str) -> Str {
-    match path.ext(file) {
-        ".css" => "text/css; charset=utf-8",
-        ".js" => "text/javascript; charset=utf-8",
-        ".svg" => "image/svg+xml",
-        ".woff2" => "font/woff2",
-        ".png" => "image/png",
-        _ => "application/octet-stream",
-    }
-}
-
-// A file from assets/, which browsers may keep for an hour.
-fn asset(s: Site, r: http.Request, file: Str) -> http.Response {
-    match s.assets.get(file) {
-        Some(data) => http.respond(200, [
-            http.Header { name: "Content-Type", value: content_type(file) },
-            http.Header { name: "Cache-Control", value: "public, max-age=3600" },
-        ], data.to_str()),
-        None => if http.accepts_html(r) { http.error_page(404, "There is no file {file}.") } else { http.text(404, "not found\n") },
-    }
-}
-
-fn routes(s: Site) -> List[http.Route] {
+    let page = |r: http.Request, title: Str, file: Str| or_500(a.user(r).map(|user| pages.page(user, title, file)))
     [
-        http.on("GET /", |r, p| page(s, "Home", "index.html")),
-        http.on("GET /about", |r, p| page(s, "About", "about.html")),
-        http.on("GET /assets/*file", |r, p| asset(s, r, p.get("file") ?? "")),
+        http.on("GET /", |r, p| page(r, "Home", "index.html")),
+        http.on("GET /about", |r, p| page(r, "About", "about.html")),
+        http.on("GET /login", |r, p| accounts.login_page()),
+        http.on("POST /login", |r, p| or_500(a.login(r))),
+        http.on("GET /signup", |r, p| accounts.signup_page()),
+        http.on("POST /signup", |r, p| or_500(a.signup(r))),
+        http.on("POST /logout", |r, p| or_500(a.logout(r))),
+        http.on("GET /account", |r, p| or_500(a.account_page(r))),
+        http.on("GET /assets/*file", |r, p| pages.asset(r, p.get("file") ?? "")),
     ]
 }
 
 // Answer a request. A browser that asks for a page there is none of gets
 // the 404 inside the site's layout; other clients get the router's answer.
-fn answer(s: Site, routes: List[http.Route], r: http.Request) -> http.Response {
+fn answer(a: accounts.Accounts, routes: List[http.Route], r: http.Request) -> http.Response {
     let resp = http.route(r, routes)
     if resp.status != 404 || !http.accepts_html(r) || r.path.starts_with("/assets/") {
         return resp
     }
-    let body = """
+    pages.show(404, a.user(r) ?? None, "Not found", html"""
         <div class="wrap"><section class="error-page">
         <p class="error-status">404</p>
         <h1>Not found</h1>
-        <p>Nothing is served at {r.path.replace("&", "&amp;").replace("<", "&lt;")}.</p>
+        <p>Nothing is served at {r.path}.</p>
         <p><a href="/">Go to the home page</a></p>
         </section></div>
-        """
-    { resp with headers: [http.Header { name: "Content-Type", value: "text/html; charset=utf-8" }], body: s.layout.replace("$title", "Not found").replace("$content", body) }
+        """)
 }
 
 fn main(root: Root) -> Result[(), IoError] {
-    let s = site()
-    let routes = routes(s)
+    let db = sql.open(root.fs, "site.db")?
+    let a = accounts.open(db, root.rand, root.clock, https())?
+    let routes = routes(a, log.to_stderr(root.stderr).with_clock(root.clock))
     let l = root.listen.on(address())?
     root.stdout.print("serving on http://{address()}")
     // told to stop, it answers the requests under way and returns
-    http.server(root.clock).serve_until(l, root.signals.stop_requested(), |r| answer(s, routes, r))
+    http.server(root.clock).serve_until(l, root.signals.stop_requested(), |r| answer(a, routes, r))
 }
 
-fn get(file: Str, accept: Str) -> http.Response {
-    let r = http.new_request("GET", file, [http.Header { name: "Accept", value: accept }])
-    let s = site()
-    answer(s, routes(s), r)
+// ---------- tests ----------
+
+// The site, on a database in memory.
+fn site(rand: Rand, clock: Clock) -> fn(http.Request) -> http.Response {
+    let db = sql.memory() ?? panic("no database")
+    let a = accounts.open(db, rand, clock, true) ?? panic("no tables")
+    let routes = routes(a, log.to(|line| ()))
+    |r| answer(a, routes, r)
 }
 
-test "the home page is HTML inside the layout" {
-    let r = get("/", "text/html")
+fn get(site: fn(http.Request) -> http.Response, file: Str, accept: Str = "text/html", cookie: Str = "") -> http.Response {
+    site(http.new_request("GET", file, [http.Header { name: "Accept", value: accept }, http.Header { name: "Cookie", value: cookie }]))
+}
+
+// A form as a browser posts it, from a page of the site `from`.
+fn post(site: fn(http.Request) -> http.Response, file: Str, form: Str, cookie: Str = "", from: Str = "same-origin") -> http.Response {
+    site(http.new_request("POST", file, [
+        http.Header { name: "Content-Type", value: "application/x-www-form-urlencoded" },
+        http.Header { name: "Cookie", value: cookie },
+        http.Header { name: "Sec-Fetch-Site", value: from },
+    ], form))
+}
+
+test "the home page is HTML inside the layout" (rand: Rand, clock: Clock) {
+    let r = get(site(rand, clock), "/")
     assert_eq(r.status, 200)
     assert_eq(r.header("content-type"), Some("text/html; charset=utf-8"))
     assert(r.body.contains("<title>Home"))
     assert(r.body.contains("<main"))
+    assert(r.body.contains("Sign in"))
     assert(!r.body.contains("$content"))
 }
 
-test "the stylesheet is served as CSS" {
-    let r = get("/assets/style.css", "text/css")
+test "the stylesheet is served as CSS" (rand: Rand, clock: Clock) {
+    let r = get(site(rand, clock), "/assets/style.css", accept: "text/css")
     assert_eq(r.status, 200)
     assert_eq(r.header("content-type"), Some("text/css; charset=utf-8"))
     assert(r.body.contains("--brand:"))
 }
 
-test "a path with no page is a 404, in the layout for browsers" {
-    let page = get("/nowhere", "text/html")
+test "a path with no page is a 404, in the layout for browsers" (rand: Rand, clock: Clock) {
+    let s = site(rand, clock)
+    let page = get(s, "/nowhere")
     assert_eq(page.status, 404)
     assert(page.body.contains("<title>Not found"))
     assert(page.body.contains("Nothing is served at /nowhere."))
-    assert_eq(get("/nowhere", "*/*").body, "not found\n")
-    assert_eq(get("/assets/nothing.css", "text/css").status, 404)
+    assert_eq(get(s, "/nowhere", accept: "*/*").body, "not found\n")
+    assert_eq(get(s, "/assets/nothing.css", accept: "text/css").status, 404)
+}
+
+test "make an account, sign out, sign in" (rand: Rand, clock: Clock) {
+    let s = site(rand, clock)
+    assert_eq(get(s, "/account").header("location"), Some("/login"))
+    assert(post(s, "/signup", "name=ada&password=short").body.contains("at least 8 characters"))
+    let made = post(s, "/signup", "name=ada+%3Cb%3E&password=correct+horse")
+    assert_eq(made.header("location"), Some("/account"))
+    let cookie = (made.header("set-cookie") ?? "").split(";")[0]
+    assert(get(s, "/account", cookie: cookie).body.contains("Hello, ada &lt;b&gt;"))
+    assert(!get(s, "/nowhere", cookie: cookie).body.contains("Sign in"))
+    assert(post(s, "/signup", "name=ada+%3Cb%3E&password=another+one").body.contains("That name is taken."))
+    // another site's page cannot sign the visitor out
+    assert_eq(post(s, "/logout", "", cookie: cookie, from: "cross-site").status, 403)
+    assert_eq(post(s, "/logout", "", cookie: cookie).header("location"), Some("/"))
+    assert_eq(get(s, "/account", cookie: cookie).header("location"), Some("/login"))
+    assert_eq(post(s, "/login", "name=ada+%3Cb%3E&password=wrong").status, 422)
+    assert_eq(post(s, "/login", "name=ada+%3Cb%3E&password=correct+horse").header("location"), Some("/account"))
 }

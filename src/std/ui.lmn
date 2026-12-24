@@ -2096,7 +2096,9 @@ pub fn run[S, M](ui: Ui, title: Str, first: S, inbox: Chan[M], view: fn(S) -> No
                         // the files' numbers; what could not be opened is none
                         let files = text.split(" ").flat_map(|i| i.parse_int().map(|i| [i]) ?? []).filter(|i| limen_ui_file_kind(i) == "f").map(|i| File { id: i, name: limen_ui_file_text(i), held: None })
                         let to = if ui.allows("files") && !files.is_empty() { content(panes, seq, view(state)).flat_map(|n| given(n)) } else { None }
-                        if to.is_none() { for f in files { f.close() } }
+                        if to.is_none() {
+                            for f in files { f.close() }
+                        }
                         to.map(|g| (g.1)(files))
                     } else if id == -6 {
                         // the view has the last word on where it is
