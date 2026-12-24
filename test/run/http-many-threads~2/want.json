@@ -1,0 +1,14 @@
+{
+  "kind": "tsan",
+  "file": "http-many-threads.lmn",
+  "grants": [
+    "net=localhost",
+    "listen=127.0.0.1",
+    "fs=@TEST@/tls:ro"
+  ],
+  "args": [],
+  "env": {"LIMEN_THREADS": "16"},
+  "stdout": "tls false: 400 answered\na second server: false\nstopped: Ok(())\nafter it: 0 answered, the port is free: true\ntls true: 400 answered\na second server: false\nstopped: Ok(())\nafter it: 0 answered, the port is free: true\n100 answered\nended: Failed(\"listener is closed\")\nafter it: 0 answered\n",
+  "stderr": "",
+  "exit": 0
+}

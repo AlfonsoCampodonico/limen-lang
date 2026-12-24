@@ -25,6 +25,7 @@ use url
 foreign "limen" {
     fn limen_eprint(s: Str)
     fn limen_conn_idle(c: Conn) -> Int
+    fn limen_listen_again(l: Listener, n: Int) -> Listener
 }
 
 pub struct Header {
@@ -1946,6 +1947,22 @@ pub fn serve(l: Listener, count: Int, handler: fn(Request) -> Response) -> Int {
 // then returns the error that stopped it. Output from the tasks goes out as
 // they print it, as in `serve`.
 pub fn accept_forever(l: Listener, f: fn(Conn) -> Int) -> IoError {
+    let more = more_of(l)
+    let mut stop = Failed("")
+    let _ = group g interleaved {
+        for m in more {
+            g.go(|| {
+                let _ = accept_all(m, f, || m.close())
+            })
+        }
+        stop = accept_all(l, f, || close_all(more))
+    }
+    stop
+}
+
+// Runs `f` on each connection of `l` until accepting fails, then `ended`,
+// and waits for those that are open.
+fn accept_all(l: Listener, f: fn(Conn) -> Int, ended: fn() -> ()) -> IoError {
     let mut stop = Failed("")
     let _ = group g interleaved {
         let mut open = true
@@ -1962,8 +1979,27 @@ pub fn accept_forever(l: Listener, f: fn(Conn) -> Int) -> IoError {
                 },
             }
         }
+        ended()
     }
     stop
+}
+
+// Further sockets on the address of `l`, for a machine with so many threads
+// that one task accepts too few connections for them all.
+fn more_of(l: Listener) -> List[Listener] {
+    let mut more: List[Listener] = []
+    let mut next = limen_listen_again(l, 1)
+    while next.port() != 0 {
+        more.push(next)
+        next = limen_listen_again(l, more.len() + 1)
+    }
+    more
+}
+
+fn close_all(ls: List[Listener]) {
+    for l in ls {
+        l.close()
+    }
 }
 
 // Serve every connection with `serve_conn` until the listener is closed
@@ -2077,6 +2113,7 @@ pub fn accept_until(l: Listener, stop: Chan[()], clock: Clock, stop_ms: Int[ms],
     let told: Chan[()] = channel(0)
     let cut: Chan[()] = channel(0)
     let done: Chan[()] = channel(0)
+    let more = more_of(l)
     let mut result = Ok(())
     group all interleaved {
         all.go(|| {
@@ -2088,25 +2125,41 @@ pub fn accept_until(l: Listener, stop: Chan[()], clock: Clock, stop_ms: Int[ms],
                 }
             }
         })
-        group conns interleaved until cut.recv() {
-            group accepting until stop.recv() {
-                let mut open = true
-                while open {
-                    match l.accept() {
-                        Ok(c) => conns.go(|| {
-                            let _ = f(c, told)
-                        }),
-                        Err(e) => {
-                            result = Err(e)
-                            open = false
-                        },
-                    }
-                }
+        group doors interleaved {
+            for m in more {
+                // a value sent on `stop` reaches one task: `told` closes for all
+                doors.go(|| {
+                    let _ = accept_some(m, told, cut, |c| f(c, told), || ())
+                })
             }
-            l.close()
-            told.close()
+            result = accept_some(l, stop, cut, |c| f(c, told), || told.close())
         }
         done.close()
+    }
+    result
+}
+
+// Runs `f` on each connection of `l` until `stop` or until accepting fails,
+// then closes `l`, runs `ended` and waits for those that are open, until `cut`.
+fn accept_some(l: Listener, stop: Chan[()], cut: Chan[()], f: fn(Conn) -> Int, ended: fn() -> ()) -> Result[(), IoError] {
+    let mut result = Ok(())
+    group conns interleaved until cut.recv() {
+        group accepting until stop.recv() {
+            let mut open = true
+            while open {
+                match l.accept() {
+                    Ok(c) => conns.go(|| {
+                        let _ = f(c)
+                    }),
+                    Err(e) => {
+                        result = Err(e)
+                        open = false
+                    },
+                }
+            }
+        }
+        l.close()
+        ended()
     }
     result
 }
