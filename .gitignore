@@ -1,5 +1,6 @@
 _build/
 *.install
 dist-release/
+dist-npm/
 .superpowers/
 __pycache__/

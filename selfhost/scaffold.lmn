@@ -1,4 +1,4 @@
-// `limen new DIR [--web|--api|--operator]`: a new project from the templates in
+// `limen new DIR [--web|--api|--app|--operator]`: a new project from the templates in
 // src/design/starter, with `__NAME__` replaced by the directory's name, as
 // src/scaffold.ml writes it. The web starter also gets the shared
 // stylesheet (with the site's fonts, which it serves itself), the mark and
@@ -33,6 +33,7 @@ pub enum Kind {
     Plain,
     Web,
     Api,
+    App,
     Operator,
 }
 
@@ -41,6 +42,7 @@ fn starter(kind: Kind) -> Map[Str, Bytes] {
         Plain => embed_dir("../src/design/starter/plain"),
         Web => embed_dir("../src/design/starter/web"),
         Api => embed_dir("../src/design/starter/api"),
+        App => embed_dir("../src/design/starter/app"),
         Operator => embed_dir("../src/design/starter/operator"),
     }
 }
@@ -56,6 +58,8 @@ fn files(kind: Kind, name: Str) -> List[(Str, Str)] {
         Plain => { return base },
         // what `limen build --target` writes, for the image
         Api | Operator => { return base + [(".gitignore", "/{name}-amd64\n/{name}-arm64\n")] },
+        // page/ has what Vite writes, except the file that keeps it there
+        App => { return base + [(".gitignore", "/data/*.db*\n/page/*\n!/page/robots.txt\n/web/node_modules/\n/{name}-amd64\n/{name}-arm64\n"), (".dockerignore", "/data/*.db*\n/web\n")] },
         Web => {},
     }
     let fonts = embed_dir("../src/design/fonts")
