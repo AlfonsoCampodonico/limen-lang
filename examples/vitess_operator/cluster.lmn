@@ -2,6 +2,7 @@
 // Do not edit; change the schema and run `limen gen` again.
 use json
 use k8s
+use kube
 
 // A MySQL database split over shards by Vitess, with its routers, its topology store and failover.
 pub struct VitessCluster {
@@ -21,6 +22,11 @@ pub fn path(self: VitessCluster) -> Str {
     let ns = self.metadata?.namespace ?? "default"
     let name = self.metadata?.name ?? ""
     "/apis/limen.dev/v1/namespaces/{ns}/vitessclusters/{name}"
+}
+
+// The VitessCluster objects of a namespace, or of all of them, for the calls of `kube`: `k.read(vitessclusters("shop"), "web")`.
+pub fn vitessclusters(namespace: Str = "") -> kube.Collection[VitessCluster] {
+    kube.collection("limen.dev/v1", "VitessCluster", "vitessclusters", true, namespace, |v| json.from_value(v), |x| json.to_value(x))
 }
 
 pub struct VitessClusterSpec {

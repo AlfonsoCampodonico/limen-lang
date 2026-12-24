@@ -309,12 +309,13 @@ kubeconfig.
   `k8s` package has for each kind and `limen gen` writes for a custom
   resource, in place of a path and `json.Value`. `k.put` with an owner leaves
   an object that belongs to someone else alone, and `k.send_keys` watches a
-  collection for `kube.work`. The site and database operators use them; the
-  Vitess operator does not yet.
+  collection for `kube.work`. The three operators among the examples use
+  them.
 - A whole operator in one call (done): `k.operate` waits to lead, follows the
   collections, hands the work to `sync` and stops in the right order. The
-  site operator uses it; the database operator keeps an arrangement of its
-  own, for its metrics.
+  site and Vitess operators use it; the database operator keeps an
+  arrangement of its own, for its metrics. Open in it: saying when it leads,
+  for a gauge, and a choice of the longest backoff, as `kube.work` has.
 - Projects to start from (done): `limen new DIR --operator` writes an operator
   with its resource, permissions and image, and `limen new DIR --api` a JSON
   API over Postgres, also with what runs it in a cluster.

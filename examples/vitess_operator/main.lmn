@@ -7,13 +7,13 @@
 //   vtctld.lmn         what Vitess is told and asked, over gRPC
 //   etcd.lmn           Vitess's locks, whose owner may have died
 //   cluster.lmn        the types of the custom resource, by `limen gen`
+use cluster
 use cluster_parts
 use http
-use json
+use k8s
 use kube
 use metrics
 use reconcile
-use supervisor
 use time
 
 fn main(root: Root) -> Result[(), IoError] {
@@ -43,127 +43,59 @@ fn main(root: Root) -> Result[(), IoError] {
 }
 
 // Serve the metrics, and once this replica leads, operate. Ok when told to
-// stop, an Err when the lease is lost or something keeps failing: Kubernetes
-// then starts the pod again, as a follower.
+// stop, an Err when the lease is lost: Kubernetes then starts the pod again,
+// as a follower.
 fn run(o: reconcile.Operator, k: kube.Client, lease: kube.Lease, listener: Listener, reg: metrics.Registry, stop: Chan[()]) -> Result[(), IoError] {
-    let m = Measures {
-        leading: reg.gauge("vitess_operator_leading", "1 in the replica that leads"),
-        syncs: reg.counter_vec("vitess_operator_syncs_total", "Passes over a VitessCluster, by what came of it", ["result"]),
-        seconds: reg.histogram("vitess_operator_sync_seconds", "How long one took", metrics.default_buckets()),
-    }
+    let leading = reg.gauge("vitess_operator_leading", "1 in the replica that leads")
+    let syncs = reg.counter_vec("vitess_operator_syncs_total", "Passes over a VitessCluster, by the reason its status got", ["result"])
+    let seconds = reg.histogram("vitess_operator_sync_seconds", "How long one took", metrics.default_buckets())
     reg.runtime()
     let routes = [reg.route(), http.on("GET /healthz", |_, _| http.text(200, "ok\n"))]
-    let serving = supervisor.child("metrics", supervisor.Always, |stop| {
-        http.server(o.clock).serve_until(listener, stop, |r| http.route(r, routes))?
-        Ok(())
-    })
+    let sync: fn(kube.Client, Str, Str) -> Result[kube.Outcome, dyn Error] = |client, namespace, name| {
+        let mut mine = client
+        let start = o.clock.now_ms()
+        let r = reconcile.reconcile(o, mut mine, namespace, name)
+        seconds.observe((o.clock.now_ms() - start).value().to_float() / 1000.0)
+        syncs.labels([match r {
+            Ok((_, reason)) => reason,
+            Err(_) => "Failed",
+        }]).inc()
+        let (outcome, _) = r?
+        Ok(outcome)
+    }
     let quit: Chan[()] = channel(0)
     let ended: Shared[Result[(), IoError]] = shared(Ok(()))
     let _ = group g interleaved {
         g.go(|| {
-            // the metrics go when the operator has gone
-            let _ = supervisor.run(o.clock, quit, crashes(o.log), supervisor.OneForOne, [serving])
+            // they go when the operator has gone. Should they fail before,
+            // the liveness probe has the pod started again
+            if let Err(e) = http.server(o.clock).serve_until(listener, quit, |r| http.route(r, routes)) {
+                (o.log)("metrics: {e.message()}")
+            }
         })
-        ended.set(operate(o, k, lease, m, stop))
+        ended.set(operate(o, k, lease, leading, stop, sync))
         quit.close()
     }
     ended.get()
 }
 
-struct Measures {
-    leading: metrics.Gauge,
-    syncs: metrics.CounterVec,
-    seconds: metrics.Histogram,
-}
-
-// Wait to lead, then watch and reconcile while leading.
-fn operate(o: reconcile.Operator, client: kube.Client, first: kube.Lease, m: Measures, stop: Chan[()]) -> Result[(), IoError] {
+// `k.operate` waits to lead too, but does not say when it does: the gauge
+// is why this waits first.
+fn operate(o: reconcile.Operator, client: kube.Client, first: kube.Lease, leading: metrics.Gauge, stop: Chan[()], sync: fn(kube.Client, Str, Str) -> Result[kube.Outcome, dyn Error]) -> Result[(), IoError] {
     let mut k = client
     let mut lease = first
-    (o.log)("waiting to lead, as {lease.identity()}")
     if !k.wait_to_lead(mut lease, o.clock, stop, o.log) {
         return Ok(())
     }
-    (o.log)("leading, as {lease.identity()}")
-    m.leading.set(1.0)
-    defer m.leading.set(0.0)
-    // first, so that the lease is given up last, when nothing here writes
-    // any more. Losing it stops the rest, and this replica with it.
-    let renewal = supervisor.child("lease", supervisor.Always, |stop| {
-        let mut mine = k
-        let mut held = lease
-        mine.keep_leading(mut held, o.clock, stop, o.log)?
-        Ok(())
-    })
-    let work = supervisor.nested("clusters", o.clock, supervisor.OneForOne, parts(o, k, m))
-    match supervisor.run(o.clock, stop, crashes(o.log), supervisor.OneForAll, [renewal, work], max_restarts: 0) {
-        Ok(()) => Ok(()),
-        Err(e) => Err(Failed(match e.last.what {
-            supervisor.Failed(why) => why,
-            _ => e.last.line(),
-        })),
-    }
-}
-
-// The workers, and watchers for the clusters and for their pods, whose coming
-// and going is what most passes wait for.
-fn parts(o: reconcile.Operator, k: kube.Client, m: Measures) -> List[supervisor.Child] {
-    let keys: Chan[Str] = channel(256)
-    let worker = supervisor.child("worker", supervisor.Always, |stop| {
-        kube.work(o.clock, keys, stop, 4, |key, _| {
-            let mut mine = k
-            let start = o.clock.now_ms()
-            let outcome = reconcile.reconcile(o, mut mine, key)
-            m.seconds.observe((o.clock.now_ms() - start).value().to_float() / 1000.0)
-            m.syncs.labels([match outcome {
-                kube.Retry => "retry",
-                _ => "ok",
-            }]).inc()
-            outcome
-        }, max_ms: 1min)
-        Ok(())
-    }, 4s)
-    let label = cluster_parts.cluster_label()
-    let watched = [
-        ("clusters", reconcile.collection(), |v: json.Value| name_of(v)),
-        ("pods", "/api/v1/pods?labelSelector={label}", |v: json.Value| v.get("metadata").flat_map(|x| x.get("labels")).flat_map(|x| x.get(label)).flat_map(|x| x.as_str())),
+    leading.set(1.0)
+    defer leading.set(0.0)
+    // what most passes wait for is servers that come and go, which their
+    // StatefulSet or Deployment counts: the pods are not the cluster's own
+    let mine = cluster_parts.cluster_label()
+    let watches = [
+        kube.watch(cluster.vitessclusters()),
+        kube.owned(k8s.statefulsets().labelled(mine), "VitessCluster"),
+        kube.owned(k8s.deployments().labelled(mine), "VitessCluster"),
     ]
-    [worker] + watched.map(|w| supervisor.child("watch {w.0}", supervisor.Always, |stop| {
-        // a watch waits for the next change, so it is cancelled
-        let _ = group g interleaved until stop.recv() {
-            g.go(|| {
-                let mut mine = k
-                watch(o, mut mine, w.1, w.2, keys)
-            })
-        }
-        Ok(())
-    }))
-}
-
-fn name_of(v: json.Value) -> Option[Str] {
-    v.get("metadata").flat_map(|m| m.get("name")).flat_map(|n| n.as_str())
-}
-
-// Send the key of the VitessCluster that each change to the collection at `path`
-// is about, for good.
-fn watch(o: reconcile.Operator, mut k: kube.Client, path: Str, about: fn(json.Value) -> Option[Str], keys: Chan[Str]) {
-    let mut c = kube.cursor(path)
-    k.keep_following(mut c, o.clock, o.rand, o.log, |change| {
-        let objects = match change {
-            kube.Listed(items) => items,
-            kube.Added(x) | kube.Modified(x) | kube.Deleted(x) => [x],
-        }
-        for x in objects {
-            let ns = x.get("metadata").flat_map(|m| m.get("namespace")).flat_map(|n| n.as_str())
-            if let (Some(ns), Some(name)) = (ns, about(x)) {
-                keys.send("{ns}/{name}")
-            }
-        }
-        true
-    })
-}
-
-// Logs what went wrong with a part, and not each start and stop.
-fn crashes(log: reconcile.Log) -> fn(supervisor.Event) {
-    |e| if e.is_failure() { log(e.line()) }
+    k.operate(watches, o.clock, o.rand, stop, o.log, sync, lease: Some(lease))
 }
