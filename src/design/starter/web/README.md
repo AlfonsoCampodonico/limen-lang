@@ -28,6 +28,23 @@ limen build main.lmn    # build one binary that serves the whole site
 - A path with no route answers 404: browsers get an error page in the same
   design, other clients plain text.
 
+## As an image
+
+The image has the program and nothing else, for amd64 and arm64: SQLite is in
+the program. Building for both needs [Zig](https://ziglang.org)
+(`brew install zig`).
+
+```
+limen build --target linux-amd64 main.lmn -o __NAME__-amd64
+limen build --target linux-arm64 main.lmn -o __NAME__-arm64
+docker build -t __NAME__ .
+docker run --rm -p 8080:8080 -v __NAME__-data:/data __NAME__
+```
+
+The accounts are in the volume, `__NAME__-data`. SQLite is for one copy of the
+site at a time: to run several, keep them in Postgres or MySQL instead
+(`session` can use either).
+
 ## Before it goes on the internet
 
 - Serve it over HTTPS, and change `https` in main.lmn to `true`: the login's
@@ -37,5 +54,5 @@ limen build main.lmn    # build one binary that serves the whole site
 - A name can be tried five times a minute (`may_try` in accounts.lmn). Nothing
   limits how many names one visitor tries, or how many accounts they make: a
   proxy in front of the site can.
-- To serve on another address, change both `address` in main.lmn and `listen`
-  in limen.toml.
+- To serve on another address, set `ADDRESS` and change `listen` in limen.toml,
+  or in Dockerfile for the image.
