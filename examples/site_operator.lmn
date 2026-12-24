@@ -54,7 +54,6 @@
 //
 //   limen test examples/site_operator.lmn
 use json
-use http
 use k8s
 use kube
 use staticsite
@@ -354,160 +353,132 @@ test "status" {
 }
 
 // ---------- tests of the loop ----------
-// An API server on a network in memory, with one site. Time is virtual, so
-// waiting 10 s for a lease takes none.
+// On an API server in memory (`kube.fake`), where the operator may do what
+// examples/k8s/operator.yaml lets it. Time is virtual, so waiting 10 s for a
+// lease takes none.
 
-// Answer until `stop` closes, noting each request that changes something.
-// A watch ends after a minute with no event, as the API server's do.
-fn fake_api(l: Listener, clock: Clock, stop: Chan[()], changes: Shared[List[Str]], lease: Shared[json.Value], taken: Bool = false) {
-    let _ = http.server(clock).serve_until(l, stop, |r| {
-        let path = r.path.split("?")[0]
-        if r.method != "GET" {
-            let _ = changes.update(|all| all + ["{r.method} {path}"])
+fn hello(html: Str) -> staticsite.StaticSite {
+    staticsite.static_site(
+        metadata: Some(k8s.object_meta(name: Some("hello"), namespace: Some("web"))),
+        spec: Some(staticsite.static_site_spec(html)),
+    )
+}
+
+// Run `f` with the operator running and one site made, once that has its
+// status, and give back how the operator ended.
+fn running(net: Net, listen: Listen, clock: Clock, rand: Rand, log: Log, lease: Option[kube.Lease], f: fn(kube.Client, Chan[()]) -> Result[(), dyn Error]) -> Result[(), IoError] {
+    let ended: Shared[Result[(), IoError]] = shared(Ok(()))
+    kube.fake(net, listen, |k, user| {
+        let stop: Chan[()] = channel(0)
+        let _ = group g {
+            g.go(|| ended.set(operate(log, k, lease, stop, clock, rand)))
+            g.go(|| {
+                let mut user = user
+                let _ = user.add(staticsite.staticsites(), "test", hello("<h1>hi</h1>"))
+                while message(mut user) == "" {
+                    clock.sleep(100ms)
+                }
+                if let Err(e) = f(user, stop) {
+                    panic(e.message())
+                }
+            })
         }
-        let sent = json.parse(r.body) ?? json.Null
-        let one = |v: json.Value| http.json(200, json.stringify(v))
-        let none = http.json(404, `{"kind":"Status","code":404}`)
-        if path.contains("/leases") {
-            if r.method != "GET" {
-                lease.set(sent)
-            }
-            return if lease.get() == json.Null { none } else { one(lease.get()) }
-        }
-        if r.method != "GET" {
-            return one(sent)
-        }
-        let hello = `{"metadata":{"name":"hello","namespace":"web","uid":"u-7"},"spec":{"html":"<h1>hi</h1>"}}`
-        if r.path.contains("watch=") {
-            clock.sleep(1min)
-            http.text(200, "")
-        } else if path.ends_with("/staticsites/hello") {
-            http.json(200, hello)
-        } else if path.contains("/namespaces/") {
-            // none of its objects is there, or one that is not its own
-            if taken { http.json(200, `{"metadata":{"name":"hello","uid":"u-8"}}`) } else { none }
-        } else {
-            let items = if path.ends_with("/staticsites") { hello } else { "" }
-            http.json(200, `{"metadata":{"resourceVersion":"1"},"items":[` + items + "]}")
-        }
+        Ok(())
+    }, role: embed("k8s/operator.yaml"))
+    ended.get()
+}
+
+// The message in the site's status.
+fn message(mut k: kube.Client) -> Str {
+    let s = k.read(staticsite.staticsites("web"), "hello") ?? None
+    s?.status?.message ?? ""
+}
+
+test "a site gets its objects, and those deleted or changed by hand come back" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, rand: Rand) {
+    let ended = running(net, listen, clock, rand, |_| (), None, |k, stop| {
+        let mut k = k
+        assert_eq(message(mut k), "0 of 1 ready")
+        let page = k.read(k8s.configmaps("web"), "hello-html")? ?? panic("no ConfigMap")
+        assert_eq(page.data?.get("index.html"), Some("<h1>hi</h1>"))
+        assert((k.read(k8s.services("web"), "hello")?).is_some())
+        let d = k.read(k8s.deployments("web"), "hello")? ?? panic("no Deployment")
+        k.remove(k8s.configmaps(), page)?
+        k.put(k8s.deployments(), "someone", k8s.deployment(metadata: Some(k8s.object_meta(name: Some("hello"), namespace: Some("web"))), spec: d.spec.map(|s| { s with replicas: Some(7) })))?
+        // what its pods would say
+        k.put_status(k8s.deployments(), "test", { d with status: Some(k8s.deployment_status(ready_replicas: Some(1))) })?
+        clock.sleep(1s)
+        assert((k.read(k8s.configmaps("web"), "hello-html")?).is_some())
+        assert_eq((k.read(k8s.deployments("web"), "hello")? ?? d).spec?.replicas, Some(1))
+        assert_eq(message(mut k), "ready")
+        // its objects go with it
+        let site = k.read(staticsite.staticsites("web"), "hello")? ?? panic("no site")
+        k.remove(staticsite.staticsites(), site)?
+        assert_eq((k.all(k8s.services("web"))?).len(), 0)
+        stop.close()
+        Ok(())
     })
+    assert_eq(ended, Ok(()))
 }
 
-// Wait until `changes` has `n` requests or more.
-fn wait_for(clock: Clock, changes: Shared[List[Str]], n: Int) {
-    while changes.get().len() < n {
-        clock.sleep(100ms)
-    }
-}
-
-test "a site gets its objects and its status" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, rand: Rand) {
-    let l = listen.on("api:80") ?? panic("cannot listen")
-    let changes: Shared[List[Str]] = shared([])
-    let stop: Chan[()] = channel(0)
-    let closed: Chan[()] = channel(0)
-    let _ = group g {
-        g.go(|| fake_api(l, clock, closed, changes, shared(json.Null)))
-        g.go(|| {
-            assert(operate(|_| (), kube.proxy(net, "http://api"), None, stop, clock, rand).is_ok())
-            closed.close()
-        })
-        wait_for(clock, changes, 4)
-        stop.close()
-    }
-    assert_eq(changes.get(), [
-        "PATCH /api/v1/namespaces/web/configmaps/hello-html",
-        "PATCH /apis/apps/v1/namespaces/web/deployments/hello",
-        "PATCH /api/v1/namespaces/web/services/hello",
-        "PATCH /apis/limen.dev/v1/namespaces/web/staticsites/hello/status",
-    ])
-}
-
-test "what is not the site's is left alone" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, rand: Rand) {
-    let l = listen.on("api:80") ?? panic("cannot listen")
-    let changes: Shared[List[Str]] = shared([])
+test "what is not the site's is left alone" (net: virtual Net, listen: virtual Listen) {
     let lines: Shared[List[Str]] = shared([])
-    let stop: Chan[()] = channel(0)
-    let _ = group g {
-        g.go(|| fake_api(l, clock, stop, changes, shared(json.Null), taken: true))
-        let done = reconcile(|line| {
+    kube.fake(net, listen, |k, user| {
+        let mut user = user
+        user.add(staticsite.staticsites(), "test", hello("x"))?
+        user.add(k8s.configmaps(), "test", k8s.config_map(metadata: Some(k8s.object_meta(name: Some("hello-html"), namespace: Some("web")))))?
+        assert_eq(reconcile(|line| {
             let _ = lines.update(|all| all + [line])
-        }, kube.proxy(net, "http://api"), "web", "hello")
-        assert_eq(done.map_error(|e| e.message()), Ok(kube.RequeueAfter(1min)))
-        stop.close()
-    }
-    assert_eq(changes.get(), ["PATCH /apis/limen.dev/v1/namespaces/web/staticsites/hello/status"])
+        }, k, "web", "hello")?, kube.RequeueAfter(1min))
+        assert_eq((user.all(k8s.deployments())?).len(), 0)
+        Ok(())
+    }, role: embed("k8s/operator.yaml"))
     assert_eq(lines.get(), ["web/hello: the ConfigMap hello-html exists and does not belong to the StaticSite hello"])
 }
 
 // `log` writes a line for the site once it is synced: here that panics.
 test "a panic in a sync stops neither the operator nor the site" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, rand: Rand) {
-    let l = listen.on("api:80") ?? panic("cannot listen")
-    let changes: Shared[List[Str]] = shared([])
     let panics = atomic(0)
-    let stop: Chan[()] = channel(0)
-    let closed: Chan[()] = channel(0)
-    let _ = group g {
-        g.go(|| fake_api(l, clock, closed, changes, shared(json.Null)))
-        g.go(|| {
-            let log = |line: Str| if line.contains(" ready") && panics.add(1) <= 3 { panic("cannot write") }
-            assert(operate(log, kube.proxy(net, "http://api"), None, stop, clock, rand).is_ok())
-            closed.close()
-        })
-        // three that end in a panic, and a whole one
-        wait_for(clock, changes, 16)
+    let log = |line: Str| if line.contains(" ready") && panics.add(1) <= 1 { panic("cannot write") }
+    let ended = running(net, listen, clock, rand, log, None, |k, stop| {
+        let mut k = k
+        k.put(staticsite.staticsites(), "test", hello("<h1>bye</h1>"))?
+        clock.sleep(2s)
+        let page = k.read(k8s.configmaps("web"), "hello-html")? ?? panic("no ConfigMap")
+        assert_eq(page.data?.get("index.html"), Some("<h1>bye</h1>"))
         stop.close()
-    }
-    assert_eq(changes.get().last(), Some("PATCH /apis/limen.dev/v1/namespaces/web/staticsites/hello/status"))
+        Ok(())
+    })
+    assert_eq(ended, Ok(()))
 }
 
 // refused, and with no answer at all, as when the network is cut
 test "the leader stops before another can lead" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, faults: Faults, rand: Rand) for answers in [true, false] {
-    let l = listen.on("api:80") ?? panic("cannot listen")
-    let changes: Shared[List[Str]] = shared([])
-    let closed: Chan[()] = channel(0)
     let cut: Shared[Int[ms]] = shared(0ms)
-    let k = kube.proxy(net, "http://api")
-    let _ = group g {
-        g.go(|| fake_api(l, clock, closed, changes, shared(json.Null)))
-        g.go(|| {
-            let ended = operate(|_| (), k, Some(kube.lease("web", "site-operator", "a")), channel(0), clock, rand)
-            assert_eq(ended, Err(Failed("could not renew the lease for 10 s")))
-            // the lease lasts 15 s, and was last renewed 2 s before the cut at most
-            assert(clock.now_ms() - cut.get() < 13s)
-            closed.close()
-        })
-        // the lease, and the site's four
-        wait_for(clock, changes, 5)
+    let ended = running(net, listen, clock, rand, |_| (), Some(kube.lease("limen-system", "site-operator", "a")), |_, _| {
         cut.set(clock.now_ms())
         if answers {
-            faults.refuse("api:80")
+            faults.refuse("kubernetes:80")
         } else {
-            faults.silent("api:80")
+            faults.silent("kubernetes:80")
         }
-    }
-}
-
-fn holder(lease: json.Value) -> Str {
-    let l: k8s.Lease = json.from_value(lease) ?? panic("not a Lease")
-    l.spec?.holder_identity ?? ""
+        Ok(())
+    })
+    assert_eq(ended, Err(Failed("could not renew the lease for 10 s")))
+    // the lease lasts 15 s, and was last renewed 2 s before the cut at most
+    assert(clock.now_ms() - cut.get() < 13s)
 }
 
 test "a leader told to stop gives up the lease" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, rand: Rand) {
-    let l = listen.on("api:80") ?? panic("cannot listen")
-    let changes: Shared[List[Str]] = shared([])
-    let lease: Shared[json.Value] = shared(json.Null)
-    let stop: Chan[()] = channel(0)
-    let closed: Chan[()] = channel(0)
-    let _ = group g {
-        g.go(|| fake_api(l, clock, closed, changes, lease))
-        g.go(|| {
-            let done = operate(|_| (), kube.proxy(net, "http://api"), Some(kube.lease("web", "site-operator", "a")), stop, clock, rand)
-            assert_eq(done, Ok(()))
-            closed.close()
-        })
-        wait_for(clock, changes, 5)
-        assert_eq(holder(lease.get()), "a")
+    let ended = running(net, listen, clock, rand, |_| (), Some(kube.lease("limen-system", "site-operator", "a")), |k, stop| {
+        let mut k = k
+        let holder = |l: Option[k8s.Lease]| l?.spec?.holder_identity ?? ""
+        let leases = k8s.leases("limen-system")
+        assert_eq(holder(k.read(leases, "site-operator")?), "a")
         stop.close()
-    }
-    assert_eq(holder(lease.get()), "")
+        while holder(k.read(leases, "site-operator")?) != "" {
+            clock.sleep(100ms)
+        }
+        Ok(())
+    })
+    assert_eq(ended, Ok(()))
 }

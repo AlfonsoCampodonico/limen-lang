@@ -3,8 +3,6 @@
 use base64
 use database
 use hex
-use http
-use json
 use k8s
 use kube
 use secret
@@ -19,8 +17,6 @@ pub struct Operator {
     pub server: server.Server,
     pub rand: Rand,
     pub clock: Clock,
-    // the pod's name, on the events it makes
-    pub identity: Str,
 }
 
 // Who writes what the operator writes (the field manager).
@@ -187,27 +183,8 @@ fn now(o: Operator) -> Str {
 
 // Tell whoever looks (`kubectl describe`), as an Event about the Database.
 // One that cannot be made is no reason to stop.
-fn tell(o: Operator, mut k: kube.Client, a: Asked, s: State) {
-    let about = k8s.object_reference(
-        api_version: Some("limen.dev/v1"),
-        kind: Some("Database"),
-        name: Some(a.name),
-        namespace: Some(a.namespace),
-        uid: Some(a.uid),
-    )
-    let at = now(o)
-    let e = k8s.event(
-        about,
-        k8s.object_meta(generate_name: Some("{a.name}."), namespace: Some(a.namespace)),
-        type: Some(if s.ready { "Normal" } else { "Warning" }),
-        reason: Some(s.reason),
-        message: Some(s.message),
-        first_timestamp: Some(at),
-        last_timestamp: Some(at),
-        count: Some(1),
-        source: Some(k8s.event_source(component: Some(manager()), host: Some(o.identity))),
-    )
-    if let Err(why) = k.add(k8s.events(a.namespace), manager(), e) {
+fn tell(o: Operator, mut k: kube.Client, d: database.Database, a: Asked, s: State) {
+    if let Err(why) = k.event(database.databases(), d, manager(), o.clock, s.reason, s.message, warning: !s.ready) {
         (o.log)("{key(a)}: event: {why.message()}")
     }
 }
@@ -217,7 +194,7 @@ fn report(o: Operator, mut k: kube.Client, d: database.Database, a: Asked, s: St
         k.put_status(database.databases(), manager(), { d with status: Some(st) })?
         let was = (a.status?.conditions ?? []).find(|c| c.type_ == "Ready")
         if was?.reason != Some(s.reason) || was?.message != Some(s.message) {
-            tell(o, mut k, a, s)
+            tell(o, mut k, d, a, s)
             (o.log)("{key(a)}: {s.reason}: {s.message}")
         }
     }
@@ -368,53 +345,59 @@ test "the status is written when it changes" {
     assert_eq(well?.conditions?.first()?.last_transition_time, Some("T3"))
 }
 
-// An API server on a network in memory that has one Database, `item`, and
-// notes each request that changes something.
-fn fake_api(l: Listener, clock: Clock, stop: Chan[()], item: json.Value, changes: Shared[List[Str]]) {
-    let _ = http.server(clock).serve_until(l, stop, |r| {
-        let path = r.path.split("?")[0]
-        if r.method != "GET" {
-            let _ = changes.update(|all| all + ["{r.method} {path}"])
-            return http.json(200, r.body)
-        }
-        if path.contains("/secrets/") { http.json(404, "\{\}") } else { http.json(200, json.stringify(item)) }
+// One sync, with no Postgres to reach, on an API server in memory
+// (`kube.fake`) that lets the operator do what deploy/operator.yaml does.
+// `before` makes what is there first, and `after` looks at what came of it.
+fn without_postgres(net: Net, listen: Listen, clock: Clock, rand: Rand, before: fn(kube.Client) -> Result[(), dyn Error], after: fn(kube.Client) -> Result[(), dyn Error]) {
+    kube.fake(net, listen, |k, user| {
+        before(user)?
+        let s = server.server(net, rand, clock, secret.hide("postgres://admin:pw@127.0.0.1/postgres?sslmode=disable"))
+        let mut k = k
+        assert_eq(reconcile(Operator { log: |_| (), server: s, rand, clock }, mut k, "my-shop/orders"), kube.Retry)
+        after(user)
+    }, role: embed("deploy/operator.yaml"))
+}
+
+fn there(mut k: kube.Client) -> Result[database.Database, dyn Error] {
+    Ok(k.read(database.databases("my-shop"), "orders")? ?? panic("no Database"))
+}
+
+fn reason(d: database.Database) -> Str {
+    d.status?.conditions?.first()?.reason ?? ""
+}
+
+test "what is there when the server is away" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, rand: Rand) {
+    without_postgres(net, listen, clock, rand, |k| {
+        let mut k = k
+        k.add(database.databases(), "test", example("orders", database.database_spec()))?
+        Ok(())
+    }, |k| {
+        let mut k = k
+        let d = there(mut k)?
+        assert_eq(d.metadata?.finalizers, Some([finalizer()]))
+        assert_eq(reason(d), "ServerError")
+        // the password is kept, and the Secret goes with the Database
+        let s = k.read(k8s.secrets("my-shop"), "orders-db")? ?? panic("no Secret")
+        assert(s.data?.get("password") != None)
+        assert_eq(s.metadata?.owner_references?.first()?.uid, d.metadata?.uid)
+        let e = (k.all(k8s.events("my-shop"))?).first() ?? panic("no Event")
+        assert_eq((e.type, e.reason, e.involved_object.name), (Some("Warning"), Some("ServerError"), Some("orders")))
+        Ok(())
     })
 }
 
-// One sync, with no Postgres to reach.
-fn without_postgres(net: Net, listen: Listen, clock: Clock, rand: Rand, item: json.Value) -> (kube.Outcome, List[Str]) {
-    let l = listen.on("api:80") ?? panic("cannot listen")
-    let changes: Shared[List[Str]] = shared([])
-    let came: Shared[kube.Outcome] = shared(kube.Synced)
-    let stop: Chan[()] = channel(0)
-    let _ = group g {
-        g.go(|| fake_api(l, clock, stop, item, changes))
-        let s = server.server(net, rand, clock, secret.hide("postgres://admin:pw@127.0.0.1/postgres?sslmode=disable"))
-        let o = Operator { log: |_| (), server: s, rand, clock, identity: "pod" }
-        let mut k = kube.proxy(net, "http://api")
-        came.set(reconcile(o, mut k, "my-shop/orders"))
-        stop.close()
-    }
-    (came.get(), changes.get())
-}
-
-test "the finalizer comes before anything is made" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, rand: Rand) {
-    let item = json.to_value(example("orders", database.database_spec()))
-    let (outcome, changes) = without_postgres(net, listen, clock, rand, item)
-    assert_eq(outcome, kube.Retry)
-    assert_eq(changes, [
-        "PATCH /apis/limen.dev/v1/namespaces/my-shop/databases/orders",
-        "PATCH /api/v1/namespaces/my-shop/secrets/orders-db",
-        "PATCH /apis/limen.dev/v1/namespaces/my-shop/databases/orders/status",
-        "POST /api/v1/namespaces/my-shop/events",
-    ])
-}
-
 test "a deleted Database stays while the server is away" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, rand: Rand) {
-    let d = example("orders", database.database_spec(deletion_policy: Some("Delete")))
-    let gone = { d with metadata: d.metadata.map(|m| { m with deletion_timestamp: Some("2026-01-01T00:00:00Z"), finalizers: Some([finalizer()]) }) }
-    let (outcome, changes) = without_postgres(net, listen, clock, rand, json.to_value(gone))
-    assert_eq(outcome, kube.Retry)
-    // its finalizer is still on
-    assert_eq(changes, ["PATCH /apis/limen.dev/v1/namespaces/my-shop/databases/orders/status", "POST /api/v1/namespaces/my-shop/events"])
+    without_postgres(net, listen, clock, rand, |k| {
+        let mut k = k
+        let d = k.add(database.databases(), "test", example("orders", database.database_spec(deletion_policy: Some("Delete"))))?
+        let held = k.hold(database.databases(), "test", d, finalizer())?
+        k.remove(database.databases(), held)?
+        Ok(())
+    }, |k| {
+        let mut k = k
+        let d = there(mut k)?
+        assert_eq(d.metadata?.finalizers, Some([finalizer()]))
+        assert_eq(reason(d), "DeleteFailed")
+        Ok(())
+    })
 }

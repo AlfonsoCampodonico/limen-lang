@@ -1418,6 +1418,58 @@ fn with_host(headers: List[Header], host: Str) -> List[Header] {
     [Header { name: "Host", value: host }] + headers.filter(|h| !same_name(h.name, "host"))
 }
 
+// The largest request body to read.
+fn body_limit(limits: Option[Server]) -> Int {
+    match limits {
+        Some(s) => s.max_body.value(),
+        None => max_body(),
+    }
+}
+
+// The error for a request whose body, of `length` bytes if that is known, is
+// over `limit`. Servers also write it to stderr (`refused`).
+fn over(method: Str, path: Str, length: Option[Int], limit: Int) -> IoError {
+    let size = match length {
+        Some(n) => "{n} bytes",
+        None => "chunked",
+    }
+    bad("body too large: {one_line(method)} {one_line(path)}: {size}, and the limit is {limit}")
+}
+
+fn is_over(e: IoError) -> Bool {
+    match e {
+        Failed(m) => m.starts_with("http: body too large"),
+        _ => false,
+    }
+}
+
+// `refusal`, after a line on stderr about a body that was too large: the
+// handler never sees that request, so nothing else would tell.
+fn refused(e: IoError, limits: Option[Server]) -> Response {
+    if is_over(e) && logs(limits) && let Failed(m) = e {
+        limen_eprint(m)
+    }
+    refusal(e)
+}
+
+// After a 413, take what the client is still sending and drop it, for up to
+// 5 s and until nothing has come for half a second. Closing at once would
+// reset the connection, and a client that sends its whole body before it
+// reads, or a proxy in between, would lose the answer.
+fn let_finish(c: Conn, e: IoError, limits: Option[Server]) {
+    let s = limits ?? { return }
+    if !is_over(e) {
+        return
+    }
+    let end = s.clock.now_ms() + 5s
+    while s.clock.now_ms() < end {
+        match c.read_within(s.clock, 500ms) {
+            Ok("") | Err(_) => { return },
+            Ok(_) => (),
+        }
+    }
+}
+
 // What a request that could not be read is answered with.
 fn refusal(e: IoError) -> Response {
     let why = match e {
@@ -1430,7 +1482,7 @@ fn refusal(e: IoError) -> Response {
         text(414, "the address is too long\n")
     } else if why == "http: headers too large" {
         text(431, "the headers are too large\n")
-    } else if why == "http: request body too large" || why == "http: body too large" {
+    } else if is_over(e) {
         text(413, "the body is too large\n")
     } else {
         text(400, "bad request\n")
@@ -1542,11 +1594,12 @@ fn read_message(c: Conn, buf: Str, limits: Option[Server], head_by: By) -> Resul
         None => false,
     }
     let n = length ?? 0
-    if !chunked && n > max_body() {
-        return Err(bad("request body too large"))
+    let method = text.slice(0, sp)
+    let limit = body_limit(limits)
+    if !chunked && n > limit {
+        return Err(over(method, path, Some(n), limit))
     }
     let rest = after_head(text, end)
-    let method = text.slice(0, sp)
     if !chunked && n == 0 {
         return Ok(Some((Request { method, path, version, headers, body: "" }, rest)))
     }
@@ -1558,11 +1611,19 @@ fn read_message(c: Conn, buf: Str, limits: Option[Server], head_by: By) -> Resul
     }
     let body_by = deadline(limits, |s| s.body_ms)
     let (body, after) = if chunked {
-        read_chunked(c, rest, max_body(), "", |a, s| a + s, |_| false, body_by)?
+        read_chunks(c, rest, method, path, limit, body_by)?
     } else {
         read_sized(c, rest, n, "", |a, s| a + s, |_| false, body_by)?
     }
     Ok(Some((Request { method, path, version, headers, body }, after)))
+}
+
+// The whole chunked body of a request.
+fn read_chunks(c: Conn, rest: Str, method: Str, path: Str, limit: Int, by: By) -> Result[(Str, Str), IoError] {
+    match read_chunked(c, rest, limit, "", |a, s| a + s, |_| false, by) {
+        Err(e) if is_over(e) => Err(over(method, path, None, limit)),
+        r => r,
+    }
 }
 
 // Read one request from a connection. Errors if the peer closes first or
@@ -1635,12 +1696,15 @@ pub fn panic_line(method: Str, path: Str, msg: Str) -> Str {
 }
 
 fn report_panic(limits: Option[Server], method: Str, path: Str, msg: Str) {
-    let on = match limits {
+    if logs(limits) {
+        limen_eprint(panic_line(method, path, msg))
+    }
+}
+
+fn logs(limits: Option[Server]) -> Bool {
+    match limits {
         Some(s) => s.log_panics,
         None => true,
-    }
-    if on {
-        limen_eprint(panic_line(method, path, msg))
     }
 }
 
@@ -1722,7 +1786,7 @@ pub fn handle(c: Conn, handler: fn(Request) -> Response) -> Bool {
             Ok(r) => r,
             Err(msg) => failed(req, msg, None),
         }),
-        Err(e) => refusal(e),
+        Err(e) => refused(e, None),
     }
     let ok = write_response(c, r).is_ok()
     c.close()
@@ -1785,7 +1849,8 @@ fn conn_loop(c: Conn, limits: Option[Server], told: Told, handler: fn(Request) -
             },
             Ok(None) => { open = false },
             Err(e) => {
-                let _ = send(c, refusal(e), false, false, deadline(limits, |s| s.write_ms), stamp.line(limits))
+                let _ = send(c, refused(e, limits), false, false, deadline(limits, |s| s.write_ms), stamp.line(limits))
+                let_finish(c, e, limits)
                 open = false
             },
         }
@@ -1849,7 +1914,8 @@ fn stream_loop(c: Conn, limits: Option[Server], told: Told, handler: fn(Request,
             },
             Ok(None) => { open = false },
             Err(e) => {
-                let _ = send(c, refusal(e), false, false, deadline(limits, |s| s.write_ms), stamp.line(limits))
+                let _ = send(c, refused(e, limits), false, false, deadline(limits, |s| s.write_ms), stamp.line(limits))
+                let_finish(c, e, limits)
                 open = false
             },
         }
@@ -1911,10 +1977,12 @@ pub fn serve_forever(l: Listener, handler: fn(Request) -> Response) -> IoError {
 // Time limits for a server's connections, with the Clock that measures
 // them. Without them one slow client holds a task for as long as it likes,
 // sending a byte now and then (slowloris). Make one with `server(clock)`
-// and change the fields you want; `0` turns a limit off.
+// and change the fields you want; `0` turns a time limit off.
 //
 //   let s = http.server(root.clock)
 //   s.serve_forever(listener, handler)
+//
+// For an upload of more than 8 MiB, `{ s with max_body: 100MiB }`.
 pub struct Server {
     clock: Clock,
     pub head_ms: Int[ms],    // a request's line and headers, from when the server starts reading them
@@ -1923,15 +1991,16 @@ pub struct Server {
     pub idle_ms: Int[ms],    // a kept-alive connection waiting for its next request
     pub conn_ms: Int[ms],    // the whole connection, handlers included
     pub stop_ms: Int[ms],    // `serve_until`, from being told to stop to the last connection cut off
-    pub log_panics: Bool,  // write `panic_line` to stderr when a handler panics
+    pub max_body: Int[B],    // the largest request body; one over it gets 413
+    pub log_panics: Bool,    // a line on stderr when a handler panics or a body is over `max_body`
 }
 
 // The default limits: 10 s for the headers, 30 s for the body and for
 // writing the response, 60 s idle between requests, 10 minutes for a
-// connection, 25 s to stop. A request that runs out of time before it is complete gets
+// connection, 25 s to stop, and bodies of up to 8 MiB. A request that runs out of time before it is complete gets
 // 408 and the connection is closed; an idle connection is just closed.
 pub fn server(clock: Clock) -> Server {
-    Server { clock, head_ms: 10s, body_ms: 30s, write_ms: 30s, idle_ms: 1min, conn_ms: 10min, stop_ms: 25s, log_panics: true }
+    Server { clock, head_ms: 10s, body_ms: 30s, write_ms: 30s, idle_ms: 1min, conn_ms: 10min, stop_ms: 25s, max_body: 8MiB, log_panics: true }
 }
 
 // When a phase whose limit `ms` picks must end, starting now; none
@@ -2325,9 +2394,6 @@ fn scan_request(text: Str, at: Int) -> Result[Option[Scan], IoError] {
     if chunked && version == "HTTP/1.0" {
         return Err(bad("Transfer-Encoding in an HTTP/1.0 request"))
     }
-    if length > max_body() {
-        return Err(bad("request body too large"))
-    }
     let keep = !close && (alive || version == "HTTP/1.1")
     let raw = Raw { text, at, sp, target, heads: line + 2, end: p, version, body: "" }
     Ok(Some(Scan { raw, length: length.max(0), chunked, keep, expects }))
@@ -2437,8 +2503,9 @@ fn raw_loop(c: Conn, limits: Option[Server], told: Told, handler: fn(Raw, mut Re
             let scan = match next {
                 Ok(scan) => scan,
                 Err(e) => {
-                    out.push_all(response_text(refusal(e), false, false, stamp.line(limits)).to_bytes())
+                    out.push_all(response_text(refused(e, limits), false, false, stamp.line(limits)).to_bytes())
                     let _ = flush(c, mut out, limits)
+                    let_finish(c, e, limits)
                     return answered.get()
                 },
             }
@@ -2489,6 +2556,10 @@ fn raw_failed(keep: Bool, head_only: Bool, date: Str) -> Reply {
 // the client may be waiting for them.
 fn raw_body(c: Conn, scan: Scan, mut text: Str, mut at: Int, mut out: Bytes, limits: Option[Server]) -> Result[Scan, IoError] {
     let start = scan.raw.end + 2
+    let limit = body_limit(limits)
+    if scan.length > limit {
+        return Err(over(scan.raw.method(), scan.raw.path(), Some(scan.length), limit))
+    }
     if !scan.chunked && start + scan.length <= text.len() {
         at = start + scan.length
         if scan.length == 0 {
@@ -2496,7 +2567,7 @@ fn raw_body(c: Conn, scan: Scan, mut text: Str, mut at: Int, mut out: Bytes, lim
         }
         return Ok(with_body(scan, text.slice(start, at)))
     }
-    if scan.chunked && let Some((body, end)) = chunks_in(text.to_bytes(), start) {
+    if scan.chunked && let Some((body, end)) = chunks_in(text.to_bytes(), start, limit) {
         at = end
         return Ok(with_body(scan, body))
     }
@@ -2509,7 +2580,7 @@ fn raw_body(c: Conn, scan: Scan, mut text: Str, mut at: Int, mut out: Bytes, lim
     let by = deadline(limits, |s| s.body_ms)
     let rest = text.slice(start, text.len())
     let (body, after) = if scan.chunked {
-        read_chunked(c, rest, max_body(), "", |a, s| a + s, |_| false, by)?
+        read_chunks(c, rest, scan.raw.method(), scan.raw.path(), limit, by)?
     } else {
         read_sized(c, rest, scan.length, "", |a, s| a + s, |_| false, by)?
     }
@@ -2521,7 +2592,7 @@ fn raw_body(c: Conn, scan: Scan, mut text: Str, mut at: Int, mut out: Bytes, lim
 // The chunked body that starts at `at`, and where it ends, if all of it is in
 // `bs` and it is as plain as most are: no extensions and no trailers. None
 // leaves it to `read_chunked`, which also says what is wrong with one.
-fn chunks_in(bs: Bytes, at: Int) -> Option[(Str, Int)] {
+fn chunks_in(bs: Bytes, at: Int, limit: Int) -> Option[(Str, Int)] {
     let n = bs.len()
     let mut body = "".to_bytes()
     let mut p = at
@@ -2551,7 +2622,7 @@ fn chunks_in(bs: Bytes, at: Int) -> Option[(Str, Int)] {
         } else {
             body.push_all(bs.slice(p - size, p))
         }
-        if body.len() > max_body() {
+        if body.len() > limit {
             return None
         }
         p = p + 2

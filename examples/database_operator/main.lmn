@@ -33,7 +33,7 @@ fn main(root: Root) -> Result[(), IoError] {
         Some(pem) if pem != "" => root.net.trusting(pem)?,
         _ => root.net,
     }
-    let o = reconcile.Operator { log, server: server.server(net, root.rand, clock, address), rand: root.rand, clock, identity: pod }
+    let o = reconcile.Operator { log, server: server.server(net, root.rand, clock, address), rand: root.rand, clock }
     let reg = metrics.registry()
     let listener = root.listen.on("0.0.0.0:8080")?
     // closes at the first SIGTERM, which is how Kubernetes stops a pod

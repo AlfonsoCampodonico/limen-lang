@@ -1,0 +1,169 @@
+// Calls whose answers a real API server and `kube.fake` give alike, one line
+// for each. `k` may do everything; `namespace` is there.
+use json
+use kube
+
+pub fn some(api: Str, kind: Str, plural: Str, namespace: Str) -> kube.Collection[json.Value] {
+    kube.collection(api, kind, plural, true, namespace, |v| Ok(v), |x| x)
+}
+
+// `more`, with a name.
+pub fn object(name: Str, more: Str) -> json.Value {
+    let json.Obj(fields) = json.parse(more) ?? panic("not JSON: {more}") else { panic("not an object") }
+    let meta = match fields.find(|f| f.key == "metadata") {
+        Some(json.Field { value: json.Obj(m), .. }) => m,
+        _ => [],
+    }
+    json.Obj([json.field("metadata", json.Obj([json.field("name", json.Str(name))] + meta))] + fields.filter(|f| f.key != "metadata"))
+}
+
+fn field(v: json.Value, path: Str) -> Str {
+    let mut x = v
+    for key in path.split(".") {
+        x = x.get(key) ?? { return "none" }
+    }
+    json.stringify(x)
+}
+
+fn told(r: Result[json.Value, kube.Error], paths: List[Str]) -> Str {
+    match r {
+        Ok(v) => "ok " + paths.map(|p| field(v, p)).join(" "),
+        Err(Refused(code, reason, _)) => "{code} {reason}",
+        Err(e) => e.message(),
+    }
+}
+
+// The status code and reason of an untyped answer.
+fn code(r: Result[(Int, json.Value), IoError]) -> Str {
+    match r {
+        Ok((n, v)) => if n < 300 { "{n}" } else { "{n} {(v.get("reason") ?? json.Null).as_str() ?? ""}" },
+        Err(e) => "{e}",
+    }
+}
+
+pub fn all(client: kube.Client, namespace: Str, clock: Clock, say: fn(Str)) -> Result[(), dyn Error] {
+    let mut k = client
+    let maps = some("v1", "ConfigMap", "configmaps", namespace)
+    let deployments = some("apps/v1", "Deployment", "deployments", namespace)
+    let map_path = |name: Str| "{maps.path()}/{name}"
+
+    // making and applying
+    say("nothing there: {(k.read(maps, "a")?).is_none()}")
+    say("add: {told(k.add(maps, "one", object("a", `{"metadata":{"labels":{"app":"x"}},"data":{"p":"1","q":"1"}}`)), ["data", "metadata.name"])}")
+    say("add again: {told(k.add(maps, "one", object("a", `{}`)), [])}")
+    say("add with no name: {told(k.add(maps, "one", json.Obj([])), [])}")
+    let b = k.add(maps, "one", json.parse(`{"metadata":{"generateName":"gen-"}}`) ?? json.Null)?
+    say("a name made: {field(b, "metadata.name").starts_with("\"gen-")}")
+    say("apply another field: {told(k.put(maps, "two", object("a", `{"data":{"r":"2","q":"2"}}`)), ["data"])}")
+    say("apply less: {told(k.put(maps, "two", object("a", `{"data":{"q":"2"}}`)), ["data"])}")
+    say("apply none: {told(k.put(maps, "two", object("a", `{}`)), ["data"])}")
+    let v1 = field(k.read(maps, "a")? ?? json.Null, "metadata.resourceVersion")
+    let v2 = field(k.put(maps, "two", object("a", `{}`))?, "metadata.resourceVersion")
+    say("applying the same again changes nothing: {v1 == v2}")
+    say("apply makes: {told(k.put(maps, "two", object("b", `{"metadata":{"labels":{"app":"y"}},"data":{"z":"1"}}`)), ["data"])}")
+    say("another name in the body: {code(k.apply(map_path("a"), "two", object("b", `{"apiVersion":"v1","kind":"ConfigMap"}`)))}")
+
+    // selectors
+    let names = |v: List[json.Value]| v.map(|x| list_name(x)).filter(|n| !n.starts_with("gen-") && !n.starts_with("kube-")).join(",")
+    for s in ["app=x", "app!=x", "app in (x, y)", "app notin (x)", "app", "!app"] {
+        say("{s}: {names(k.all(maps.labelled(s))?)}")
+    }
+    let (_, one) = k.list("{maps.path()}?fieldSelector=metadata.name%3Db")?
+    say("by name: {names(one.get("items").flat_map(|l| l.as_list()) ?? [])}")
+
+    // versions, patches and PUT
+    let old = k.read(maps, "a")? ?? json.Null
+    say("merge patch: {code(k.patch(map_path("a"), "one", json.parse(`{"data":{"p":null,"s":"3"}}`) ?? json.Null))} {told(some_or(k.read(maps, "a")), ["data"])}")
+    say("an old version: {code(k.replace(map_path("a"), "one", old))}")
+    let now = k.read(maps, "a")? ?? json.Null
+    say("PUT: {code(k.replace(map_path("a"), "one", now))}")
+    say("PUT where nothing is: {code(k.replace(map_path("zz"), "one", object("zz", `{"apiVersion":"v1","kind":"ConfigMap","metadata":{"uid":"x"}}`)))}")
+    say("patch where nothing is: {code(k.patch(map_path("zz"), "one", json.Obj([])))}")
+
+    // the status is written by itself
+    let spec = `"spec":{"replicas":0,"selector":{"matchLabels":{"a":"b"}},"template":{"metadata":{"labels":{"a":"b"}},"spec":{"containers":[{"name":"c","image":"i"}]}}}`
+    let d = k.add(deployments, "one", object("d", "\{{spec},\"status\":\{\"observedGeneration\":7}}"))?
+    say("a status given with the rest: {field(d, "status.observedGeneration")}, generation {field(d, "metadata.generation")}")
+    k.put_status(deployments, "one", object("d", `{"spec":{"replicas":9},"status":{"observedGeneration":5}}`))?
+    let d = k.read(deployments, "d")? ?? json.Null
+    say("the status alone: {field(d, "spec.replicas")}, generation {field(d, "metadata.generation")}")
+    let d = k.put(deployments, "one", object("d", "\{{spec.replace("\"replicas\":0", "\"replicas\":0,\"paused\":true")}}"))?
+    say("a new spec: generation {field(d, "metadata.generation")}")
+    say("a status of nothing: {told(k.put_status(deployments, "one", object("zz", `{"status":{}}`)).map(|_| json.Null), [])}")
+
+    // an Event, once and then twice more; and one for something else
+    let about = k.read(maps, "a")? ?? json.Null
+    for message in ["one", "one", "two \u{e9}", "one"] {
+        k.event(maps, about, "tester", clock, "Said", message, warning: message == "one")?
+    }
+    let shown = |e: json.Value| "{field(e, "type")} {field(e, "reason")} {field(e, "message")} x{field(e, "count")} {field(e, "involvedObject.name")}"
+    let events = k.all(some("v1", "Event", "events", namespace))?
+    say("events: {events.filter(|e| field(e, "source.component") == "\"tester\"").map(shown).sort().join(", ")}")
+
+    // owners and finalizers
+    let a = k.read(maps, "a")? ?? json.Null
+    let mine = kube.owner(maps, a)
+    say("another's: {told(k.put(maps, "one", object("b", `{}`), owner: Some(mine)).map_error(|e| match e {
+        NotOwned(_) => kube.NotOwned("not owned"),
+        e => e,
+    }), [])}")
+    k.put(maps, "one", object("c", `{}`), owner: Some(mine))?
+    let held = k.hold(maps, "one", a, "x.dev/hold")?
+    say("another uid: {code(k.delete(map_path("a"), uid: Some("no")))}")
+    k.remove(maps, held)?
+    let going = k.read(maps, "a")? ?? json.Null
+    say("held: {kube.deleting(going)}")
+    k.release(maps, "one", going, "x.dev/hold")?
+    say("released: {(k.read(maps, "a")?).is_none()}")
+    let mut tries = 0
+    while tries < 100 && (k.read(maps, "c")?).is_some() {
+        clock.sleep(100ms)
+        tries = tries + 1
+    }
+    say("what it owned: {(k.read(maps, "c")?).is_none()}")
+    say("remove what is gone: {k.remove(maps, going)?}")
+
+    // following
+    let seen: Shared[List[Str]] = shared([])
+    let ready: Chan[()] = channel(0)
+    let _ = group g interleaved until clock.after(20s) {
+        g.go(|| {
+            let mut k = client
+            let mut at = kube.cursor(maps.labelled("w=1").path())
+            let _ = k.follow(mut at, |change| {
+                let (word, v) = match change {
+                    Listed(items) => {
+                        ready.close()
+                        ("listed {items.len()}", json.Null)
+                    },
+                    Added(v) => ("added", v),
+                    Modified(v) => ("modified", v),
+                    Deleted(v) => ("deleted", v),
+                }
+                let n = seen.update(|s| s + ["{word} {list_name(v)}".trim()]).len()
+                n < 6
+            })
+        })
+        g.go(|| {
+            let mut k = client
+            let _ = ready.recv()
+            let w = |more: Str| object("w", more)
+            let _ = k.put(maps, "one", w(`{"metadata":{"labels":{"w":"1"}}}`))
+            let _ = k.put(maps, "one", w(`{"metadata":{"labels":{"w":"1"}},"data":{"a":"1"}}`))
+            // out of the selection and in again
+            let _ = k.put(maps, "one", w(`{"metadata":{"labels":{"w":"2"}}}`))
+            let _ = k.put(maps, "one", w(`{"metadata":{"labels":{"w":"1"}}}`))
+            let _ = k.delete("{maps.path()}/w")
+        })
+    }
+    say("followed: {seen.get().join(", ")}")
+    Ok(())
+}
+
+fn some_or(r: Result[Option[json.Value], kube.Error]) -> Result[json.Value, kube.Error] {
+    r.map(|v| v ?? json.Null)
+}
+
+fn list_name(v: json.Value) -> Str {
+    v.get("metadata").flat_map(|m| m.get("name")).flat_map(|n| n.as_str()) ?? ""
+}
