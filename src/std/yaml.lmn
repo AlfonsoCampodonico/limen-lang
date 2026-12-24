@@ -882,6 +882,7 @@ pub fn encode[T](x: T) -> Str {
     panic("yaml.encode: the compiler writes this for each type")
 }
 
+// A value from its YAML text; Err says which field does not fit, and how.
 pub fn decode[T](s: Str) -> Result[T, Str] {
     panic("yaml.decode: the compiler writes this for each type")
 }

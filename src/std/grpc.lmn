@@ -22,8 +22,8 @@
 // is not one message, or one that does not decode, INTERNAL.
 //
 // The compiler writes `call` and `call_within` for each pair of message
-// types they are used with, as it writes `protobuf.encode` and `decode`
-// (src/derive.ml): each encodes the request, calls `call_bytes` or
+// types they are used with, as it writes `protobuf.encode` and
+// `decode`: each encodes the request, calls `call_bytes` or
 // `call_bytes_within`, and decodes the response. It writes a `Stream`'s
 // and a `ServerCall`'s `send_message` and `recv_message` the same way, for
 // each message type, over `send` and `recv`. Their bodies here never run.

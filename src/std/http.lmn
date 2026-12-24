@@ -3,6 +3,15 @@
 // be streamed in chunks both ways. The client speaks TLS for https:// URLs
 // (Net.connect_tls); the server speaks TLS when its listener came from
 // Listen.on_tls, with nothing else to change.
+//
+//   let page = http.get(root.net, "https://example.com/")?
+//   root.stdout.print("{page.status} {page.body}")
+//
+//   let routes = [
+//       http.on("GET /hello/:name", |r, p| http.text(200, "hello {p.get("name") ?? ""}")),
+//   ]
+//   let l = root.listen.on("0.0.0.0:8080")?
+//   http.server(root.clock).serve_until(l, root.signals.stop_requested(), |r| http.route(r, routes))?
 use arena
 use compress
 use format
@@ -77,6 +86,7 @@ pub fn header(self: Request, name: Str) -> Option[Str] {
     find_header(self.headers, name)
 }
 
+// A header of the response, by its name in any case.
 pub fn header(self: Response, name: Str) -> Option[Str] {
     find_header(self.headers, name)
 }
@@ -1231,6 +1241,7 @@ pub fn request(self: Client, method: Str, url: Str, headers: List[Header] = [], 
     }
 }
 
+// A GET, as the function `get`, on a kept connection when there is one.
 pub fn get(self: Client, url: Str) -> Result[Response, IoError] {
     self.request("GET", url)
 }
@@ -1295,6 +1306,8 @@ fn decoded(r: Response) -> Result[Response, IoError] {
     }
 }
 
+// GET a page: `request` with no headers and no body. A status such as 404 is
+// an `Ok`; Err is for what got no answer.
 pub fn get(net: Net, url: Str) -> Result[Response, IoError] {
     request(net, "GET", url, [], "")
 }

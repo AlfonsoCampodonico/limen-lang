@@ -169,6 +169,39 @@
       ]
     },
     {
+      "write": {
+        "intro.lmn": "// Tea.\n//\n//   let t = tea.brew()   // hot\n//\n//   t.drink()\n//\n// - green\n// - black,\n//   with milk\nuse json\n\n// Brew it:\n//   brew()\n// in a pot.\npub fn brew() -> Int {\n    1\n}\n"
+      }
+    },
+    {
+      "name": "doc-intro-markdown",
+      "run": [
+        "limen",
+        "doc",
+        "intro.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "# Module `intro`\n\nTea.\n\n```limen\nlet t = tea.brew()   // hot\n\nt.drink()\n```\n\n- green\n- black,\n  with milk\n",
+        "Brew it:\n\n```limen\nbrew()\n```\n\nin a pot.\n"
+      ]
+    },
+    {
+      "name": "doc-intro-html",
+      "run": [
+        "limen",
+        "doc",
+        "intro.lmn",
+        "--html"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "<p>Tea.</p>\n<pre><code><span class=\"k\">let</span>",
+        "<ul>\n<li>green</li>\n<li>black, with milk</li>\n</ul>",
+        "<p>in a pot.</p>"
+      ]
+    },
+    {
       "name": "doc-std",
       "run": [
         "limen",

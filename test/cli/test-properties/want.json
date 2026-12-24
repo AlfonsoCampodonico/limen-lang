@@ -139,7 +139,7 @@
       ],
       "exit": 0,
       "stdout_has": [
-        "<pre><code>assert_eq(join([&quot;a&quot;, &quot;b&quot;], &quot;-&quot;), &quot;a-b&quot;)</code></pre>"
+        "<pre><code>assert_eq(join([<span class=\"s\">&quot;a&quot;</span>, <span class=\"s\">&quot;b&quot;</span>], <span class=\"s\">&quot;-&quot;</span>), <span class=\"s\">&quot;a-b&quot;</span>)</code></pre>"
       ]
     }
   ]
