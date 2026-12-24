@@ -265,12 +265,25 @@ fn runtime_fns() -> List[(Str, List[CTy], CTy)] {
         ("limen_float_from_bits", [Int], Float),
         ("limen_runtime_stats", [], Bytes),
         // these answer nothing, empty Bytes or -1, where the module has to
-        // do the work itself (limen_hash.h, limen_big.h); so they do in
+        // do the work itself (limen_hash.h, limen_big.h, limen_json.h); so they do in
         // `limen eval`
         ("limen_hash_blocks", [Int, Bytes, Bytes, Int, Int], Bytes),
         ("limen_crc32", [Int, Bytes], Int),
         ("limen_float_digits", [Float], Int),
         ("limen_float_exponent", [Float], Int),
+        ("limen_json_8", [Bytes, Int, Int, Int, Int], Int),
+        ("limen_json_str", [Bytes, Int, Str], Int),
+        ("limen_json_int", [Bytes, Int, Int], Int),
+        ("limen_json_num", [Bytes, Int, Float], Int),
+        ("limen_json_end", [Bytes, Int], Int),
+        ("limen_json_close", [Bytes, Int], Int),
+        ("limen_json_text", [Bytes, Int, Int], Bytes),
+        ("limen_json_string", [Int, Bytes], Str),
+        ("limen_json_key", [Int, Int, Bytes, Int], Int),
+        ("limen_json_hash", [Int, Bytes, Int, Int], Int),
+        ("limen_json_number", [Int, Float, Bytes, Int], Int),
+        ("limen_json_next", [Bytes, Int], Int),
+        ("limen_json_float", [Bytes, Int, Int], Float),
         ("limen_big_mul", [Bytes, Bytes, Int], Bytes),
         ("limen_big_div", [Bytes, Bytes], Bytes),
         ("limen_crypto", [Int, Bytes, Bytes, Bytes, Bytes], Bytes),

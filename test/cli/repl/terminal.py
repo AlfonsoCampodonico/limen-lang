@@ -8,7 +8,8 @@ if pid == 0:
 
 
 def until(text, limit=30):
-    """What is printed up to `text` and the prompt after it."""
+    """What is printed up to `text` and the prompt after it, which comes
+    once the terminal is ready for keys (a program that reads a line has none)."""
     seen, end = b"", time.time() + limit
     while time.time() < end:
         if select.select([fd], [], [], 0.05)[0]:
@@ -16,7 +17,7 @@ def until(text, limit=30):
                 seen += os.read(fd, 65536)
             except OSError:
                 break
-        elif text in seen:
+        elif text in seen and (text == b". " or text.endswith(b"\x1b[K\r\n") or b"> " in seen[seen.index(text) :]):
             return seen.decode()
     sys.exit("no %r in %r" % (text, seen))
 
