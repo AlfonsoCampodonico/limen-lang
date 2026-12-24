@@ -6920,6 +6920,24 @@ W_RT WIo Cap_conn_read_until(WCap *c, int64_t at, int64_t ms) {
   if (cancelled) w_cancel_unwind();
   return r;
 }
+/* Whether an open connection has nothing to say, so that a request may go out
+   on it: false when the other side closed it, or sent what nobody asked for.
+   That may have been read, so then the connection is only good to close. */
+W_RT bool w_conn_idle(WCap *c) {
+#ifdef LIMEN_WASM
+  (void)c;
+  return false;   /* a page's connection is one request */
+#else
+  int fd = w_sock_enter(c);
+  if (fd < 0) return false;
+  char buf[1], err[300];
+  int dir = 0;
+  ssize_t n = w_conn_step(c, fd, 0, buf, 1, &dir, err, sizeof err);
+  bool idle = n == -1 && dir == 0 && !w_sock_closing(c);
+  w_sock_leave(c);
+  return idle;
+#endif
+}
 W_RT WIo Cap_conn_write_until(WCap *c, WStr *s, int64_t at, int64_t ms) {
   int fd = w_sock_enter(c);
   if (fd < 0) return io_err(2, "connection is closed");

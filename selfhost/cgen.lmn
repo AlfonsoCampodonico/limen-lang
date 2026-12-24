@@ -1564,6 +1564,7 @@ fn rhs_into(mut self: Cg, ind: Str, dst: Str, t: types.Ty, r: ir.Rhs) {
                 ("limen_big_div", [a, b]) => self.set(ind, dst, "w_big_div({a}, {b})"),
                 ("limen_runtime_stats", []) => self.set(ind, dst, "w_runtime_stats()"),
                 ("limen_fs_dir", [fs, dir]) => self.set(ind, dst, "w_fs_dir({fs}, {dir})"),
+                ("limen_conn_idle", [c]) => self.set(ind, dst, "w_conn_idle({c})"),
                 ("limen_panic_where", []) => self.set(ind, dst, "w_panic_where()"),
                 ("limen_fuzz", [what, b]) => self.set(ind, dst, "w_fuzz({what}, {b})"),
                 ("limen_fuzz_bytes", [what, i]) => self.set(ind, dst, "w_fuzz_bytes({what}, {i})"),

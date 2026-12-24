@@ -1,0 +1,99 @@
+use http
+
+// a server that counts its connections, and what the client makes of it
+fn count(root: Root, name: Str, ask: fn(http.Client, Str), answer: fn(http.Request) -> http.Response) -> Result[(), IoError] {
+    let l = root.listen.on("127.0.0.1:0")?
+    let conns = atomic(0)
+    let requests = atomic(0)
+    group g {
+        g.go(|| {
+            let _ = http.accept_forever(l, |c| {
+                let _ = conns.add(1)
+                http.serve_conn(c, |r| {
+                    let _ = requests.add(1)
+                    answer(r)
+                })
+            })
+        })
+        ask(http.client(root.net), "http://127.0.0.1:{l.port()}")
+        l.close()
+    }
+    root.stdout.print("{name}: {requests.get()} requests, {conns.get()} connections")
+    Ok(())
+}
+
+// answers the first request on each connection, then hangs up without a word
+fn hangs_up(root: Root, method: Str) -> Result[(), IoError] {
+    let l = root.listen.on("127.0.0.1:0")?
+    let conns = atomic(0)
+    group g {
+        g.go(|| {
+            let _ = http.accept_forever(l, |c| {
+                let n = conns.add(1)
+                let _ = c.read()
+                let _ = c.write("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n{n}")
+                c.close()
+                1
+            })
+        })
+        let c = http.client(root.net)
+        for _ in 0..<3 {
+            let r = c.request(method, "http://127.0.0.1:{l.port()}/")
+            root.stdout.print("{method} {r.map(|x| x.body)}")
+            root.clock.sleep(30ms)
+        }
+        l.close()
+    }
+    Ok(())
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let hello = |r: http.Request| http.text(200, "{r.method} {r.path} {r.body}")
+    count(root, "one after another", |c, at| {
+        for i in 0..<5 {
+            out.print("{c.get("{at}/{i}").map(|r| r.body)}")
+        }
+        out.print("{c.post("{at}/p", "text/plain", "x").map(|r| r.body)}")
+    }, hello)?
+    count(root, "asked to close", |c, at| {
+        for _ in 0..<3 {
+            let _ = c.request("GET", at, [http.Header { name: "Connection", value: "close" }])
+        }
+    }, hello)?
+    count(root, "copies share", |c, at| {
+        for _ in 0..<3 {
+            let copy = c
+            let _ = copy.get(at)
+        }
+    }, hello)?
+    count(root, "errors keep it", |c, at| {
+        for _ in 0..<3 {
+            out.print("{c.get(at).map(|r| r.status)}")
+        }
+    }, |_| http.text(500, "no\n"))?
+    // two at once need two, and later ones need no more
+    let both: Chan[()] = channel(0)
+    count(root, "two at once", |c, at| {
+        group g {
+            for _ in 0..<2 {
+                g.go(|| {
+                    let _ = c.get(at + "/meet")
+                })
+            }
+        }
+        for _ in 0..<4 {
+            let _ = c.get(at)
+        }
+    }, |r| {
+        if r.path == "/meet" {
+            select {
+                both.send(()) => (),
+                _x = both.recv() => (),
+            }
+        }
+        http.text(200, "")
+    })?
+    hangs_up(root, "GET")?
+    hangs_up(root, "POST")
+}
