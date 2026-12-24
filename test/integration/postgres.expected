@@ -11,4 +11,7 @@ Some(Sample { id: 0, note: Some("x'; DROP TABLE samples; --"), ratio: 1.5, blob:
 Some([Int(1), Int(0), Int(0)])
 a digit after a value refused: true
 [5, 7, 9]
+columns Ok(Some(5)) Ok(Some(5)), kept Ok(true)
+one more: Ok(Some(6)) Ok(Some(6))
+discarded: Ok(Some(6)) Ok(Some(6)), kept Ok(false)
 pool 20 of 20

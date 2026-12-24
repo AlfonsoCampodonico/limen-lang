@@ -28,6 +28,11 @@
 // request and its whole answer. For a server, `postgres.pool` opens a few
 // and `postgres.using(pool, |db| ...)` lends one to each request.
 //
+// Each connection keeps the statements it ran parsed on the server, 256 of
+// them, and sends only the values the next time. Where that does harm, as
+// behind a PgBouncer older than 1.24 that shares connections between
+// transactions, `?statement_cache_capacity=0` in the address turns it off.
+//
 // Nothing here knows the time, so a server that stops answering is waited
 // for: `time.within(clock, 5s, || postgres.using(pool, |db| ...))` gives up.
 use base64
@@ -52,6 +57,29 @@ pub struct Db {
     move_to: fn(Int) -> Int,
     // connects again, for a pool
     again: fn() -> Result[Db, IoError],
+    // the statements the server keeps for this connection, in a `Shared`
+    // that every copy of the `Db` shares
+    kept: fn() -> Kept,
+    keep: fn(Kept) -> (),
+}
+
+// The statements the server keeps parsed for a connection, by their text
+// and the oldest first, and how many it may keep: 0 for none.
+struct Kept {
+    statements: Map[Str, Statement],
+    most: Int,
+}
+
+// A statement the server keeps, and the columns it answers with. One whose
+// name is "" is not kept, however often it runs.
+struct Statement {
+    name: Str,
+    shape: Shape,
+}
+
+struct Shape {
+    columns: List[Str],
+    types: List[Int],
 }
 
 // Between statements, outside a transaction and inside one.
@@ -218,6 +246,12 @@ pub fn connect(net: Net, rand: Rand, address: Str, weak_login: Bool = false) -> 
             return Err(Failed(e))
         },
     }
+    let capacity = match statement_cache_capacity(u.query) {
+        Ok(n) => n,
+        Err(e) => {
+            return Err(Failed(e))
+        },
+    }
     let conn = net.connect("{host}:{u.port ?? 5432}")?
     if !plain {
         match start_tls(conn, u.host) {
@@ -229,7 +263,8 @@ pub fn connect(net: Net, rand: Rand, address: Str, weak_login: Bool = false) -> 
         }
     }
     let state = atomic(ready())
-    let db = Db { conn, state: || state.get(), move_to: |s| state.swap(s), again: || connect(net, rand, address, weak_login) }
+    let kept = shared(Kept { statements: map(), most: capacity })
+    let db = Db { conn, state: || state.get(), move_to: |s| state.swap(s), again: || connect(net, rand, address, weak_login), kept: || kept.get(), keep: |k| kept.set(k) }
     match db.log_in(rand, user, password, database, weak_login) {
         Ok(_) => Ok(db),
         Err(e) => {
@@ -256,6 +291,21 @@ fn sslmode(query: Str) -> Result[Bool, Str] {
         }
     }
     Ok(false)
+}
+
+// How many statements a connection keeps, `statement_cache_capacity=N`: the
+// name pgx has for it, so that an address works for both.
+fn statement_cache_capacity(query: Str) -> Result[Int, Str] {
+    for pair in query.split("&") {
+        if pair.starts_with("statement_cache_capacity=") {
+            let n = pair.slice(25, pair.len())
+            return match n.parse_int() {
+                Some(n) if n >= 0 => Ok(n),
+                _ => Err("postgres: statement_cache_capacity is a number, 0 to keep no statements, not `{n}`"),
+            }
+        }
+    }
+    Ok(256)
 }
 
 // Ask for TLS (SSLRequest) and start it when the server agrees.
@@ -447,13 +497,13 @@ fn xor(a: Bytes, b: Bytes) -> Bytes {
 // parameters the text may hold several statements separated by `;` (a
 // schema); with parameters it must be exactly one.
 pub fn exec(self: Db, q: Query) -> Result[Int, IoError] {
-    let (_, changed) = self.run(q.text, q.params)?
+    let (_, changed) = self.run(q.text, q.params, false)?
     Ok(changed)
 }
 
 // Run one statement and return every row.
 pub fn query(self: Db, q: Query) -> Result[List[Row], IoError] {
-    let (rows, _) = self.run(q.text, q.params)?
+    let (rows, _) = self.run(q.text, q.params, true)?
     Ok(rows)
 }
 
@@ -490,37 +540,105 @@ pub fn transaction[T](self: Db, body: fn() -> Result[T, IoError]) -> Result[T, I
 }
 
 // The rows of a statement and how many rows it changed. Without parameters
-// it goes as one simple query; with them, as Parse, Bind, Describe,
-// Execute and Sync, every value in text form.
-fn run(self: Db, text: Str, params: List[Value]) -> Result[(List[Row], Int), IoError] {
+// and not `alone` it goes as a simple query, which may be several
+// statements; else as Parse, Bind, Describe, Execute and Sync, every value
+// in text form. The server then keeps what it parsed, by a name, and the next
+// run is Bind, Execute and Sync.
+fn run(self: Db, text: Str, params: List[Value], alone: Bool) -> Result[(List[Row], Int), IoError] {
     if (self.move_to)(busy()) == busy() {
         return Err(Failed("postgres: the connection is running another statement, was closed, or was cut off in the middle of one"))
     }
-    if params.is_empty() {
+    let no_shape = Shape { columns: [], types: [] }
+    if params.is_empty() && !alone {
         self.send(message(81, cstr(text)))?
-    } else {
-        let mut bind = cstr("") + cstr("") + int16(0) + int16(params.len())
-        for p in params {
-            match param_text(p) {
-                Some(t) => {
-                    let b = t.to_bytes()
-                    bind.push_all(int32(b.len()))
-                    bind.push_all(b)
-                },
-                None => {
-                    bind.push_all(int32(-1))
-                },
-            }
-        }
-        bind.push_all(int16(0))
-        let parse = message(80, cstr("") + cstr(text) + int16(0))
-        let describe = message(68, bytes([80]) + cstr(""))
-        let execute = message(69, cstr("") + int32(0))
-        self.send(parse + message(66, bind) + describe + execute + message(83, bytes([])))?
+        return self.answer(no_shape, None)
     }
+    let mut kept = (self.kept)()
+    let known = kept.statements.get(text)
+    if kept.most == 0 || known.map(|s| s.name) == Some("") {
+        self.send(parse("", text) + bind("", params) + describe() + execute())?
+        return self.answer(no_shape, None)
+    }
+    if let Some(s) = known {
+        self.send(bind(s.name, params) + execute())?
+        let r = self.answer(s.shape, None)
+        // 26000: the server has no such statement, after a `DISCARD ALL` or
+        // behind a pooler that gave this connection another of the server's,
+        // which would happen again, so none is kept from now on.
+        // 0A000: a table it reads has other columns now. A pooler may go on
+        // with the old statement, so this one is not kept again.
+        // Either way it did nothing, and runs again, unless its failure
+        // ended a transaction
+        let code = match r {
+            Ok(_) => "",
+            Err(e) => server_error(e).map(|s| s.code) ?? "",
+        }
+        if code != "26000" && code != "0A000" {
+            return r
+        }
+        if code == "26000" {
+            kept = Kept { statements: map(), most: 0 }
+        } else {
+            kept.statements[text] = Statement { name: "", shape: no_shape }
+        }
+        (self.keep)(kept)
+        return if (self.state)() == ready() { self.run(text, params, alone) } else { r }
+    }
+    let mut out = bytes([])
+    if kept.statements.len() >= kept.most {
+        let (oldest, s) = kept.statements.entries()[0]
+        kept.statements.remove(oldest)
+        (self.keep)(kept)
+        out = forget(s.name)
+    }
+    // the name says which text it is, so behind a pooler it can't be another
+    // program's statement. The server may have it from before the pooler gave
+    // us this connection of its own; forgetting one it has not is no error
+    let name = "limen_" + hash.md5_hex(text.to_bytes())
+    self.send(out + forget(name) + parse(name, text) + bind(name, params) + describe() + execute())?
+    self.answer(no_shape, Some((text, name)))
+}
+
+// Close, for a statement
+fn forget(name: Str) -> Bytes {
+    message(67, bytes([83]) + cstr(name))
+}
+
+fn parse(name: Str, text: Str) -> Bytes {
+    message(80, cstr(name) + cstr(text) + int16(0))
+}
+
+fn describe() -> Bytes {
+    message(68, bytes([80]) + cstr(""))
+}
+
+fn execute() -> Bytes {
+    message(69, cstr("") + int32(0)) + message(83, bytes([]))
+}
+
+fn bind(name: Str, params: List[Value]) -> Bytes {
+    let mut out = cstr("") + cstr(name) + int16(0) + int16(params.len())
+    for p in params {
+        match param_text(p) {
+            Some(t) => {
+                let b = t.to_bytes()
+                out.push_all(int32(b.len()))
+                out.push_all(b)
+            },
+            None => out.push_all(int32(-1)),
+        }
+    }
+    out.push_all(int16(0))
+    message(66, out)
+}
+
+// The server's answer to a statement, whose rows have this `shape` when it
+// doesn't say another. `keep`: the text and the name of one the server is to
+// keep, which it does once it has told the shape, also when running it fails.
+fn answer(self: Db, shape: Shape, keep: Option[(Str, Str)]) -> Result[(List[Row], Int), IoError] {
     let mut r = Reader { conn: self.conn, buf: bytes([]), at: 0 }
-    let mut columns: List[Str] = []
-    let mut types: List[Int] = []
+    let mut shape = shape
+    let mut told = false
     let mut rows: List[Row] = []
     let mut changed = 0
     let mut failed: Option[IoError] = None
@@ -529,13 +647,17 @@ fn run(self: Db, text: Str, params: List[Value]) -> Result[(List[Row], Int), IoE
         match m.kind {
             // 'T': the columns of the rows that follow
             84 => {
-                let (cs, ts) = m.columns()
-                columns = cs
-                types = ts
+                let (columns, types) = m.columns()
+                shape = Shape { columns, types }
+                told = true
+            },
+            // 'n': a statement without rows
+            110 => {
+                told = true
             },
             // 'D': a row
             68 => {
-                rows.push(Row { columns, values: m.row(types) })
+                rows.push(Row { columns: shape.columns, values: m.row(shape.types) })
             },
             // 'C': a statement finished, `INSERT 0 3`, `UPDATE 2`, `SELECT 5`
             67 => {
@@ -550,6 +672,11 @@ fn run(self: Db, text: Str, params: List[Value]) -> Result[(List[Row], Int), IoE
             },
             // 'Z': ready again, with 'I' outside a transaction
             90 => {
+                if told && let Some((text, name)) = keep {
+                    let mut kept = (self.kept)()
+                    kept.statements[text] = Statement { name, shape }
+                    (self.keep)(kept)
+                }
                 let _ = (self.move_to)(if m.data[0] == 73 { ready() } else { in_transaction() })
                 return match failed {
                     Some(e) => Err(e),
