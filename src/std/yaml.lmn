@@ -1,7 +1,8 @@
 // YAML 1.2, core schema: text to nodes (`parse`, `parse_all`), the nodes'
-// accessors, and conversions to and from `json.Value`. A scanner and parser
-// turn the text into the spec's event stream, and a composer turns events
-// into nodes. None of them recurses once per level of nesting.
+// accessors, and conversions to and from `json.Value`. A quick reader takes
+// most text to nodes in one pass. For the rest a scanner and parser turn the
+// text into the spec's event stream, and a composer turns events into nodes;
+// none of them recurses once per level of nesting.
 use hex
 use json
 
@@ -27,13 +28,13 @@ pub struct Pair {
 // The one document in `s`: `Null` for a stream with none, an error for
 // more than one (read those with `parse_all`).
 pub fn parse(s: Str) -> Result[Node, Str] {
-    let docs = compose(s, true)?
+    let docs = read(s, true)?
     Ok(docs.get(0) ?? Null)
 }
 
 // Every document in `s`, in order.
 pub fn parse_all(s: Str) -> Result[List[Node], Str] {
-    compose(s, false)
+    read(s, false)
 }
 
 // `n` as YAML text: block style, two-space indent, `- ` items and
@@ -51,17 +52,85 @@ pub fn parse_all(s: Str) -> Result[List[Node], Str] {
 // tag and a `Str`, and one with another `Tagged` in it with the outer tag
 // alone.
 pub fn stringify(n: Node) -> Str {
-    let mut out: List[Str] = []
+    let mut out = bytes([])
+    wr_node(mut out, n, 0, 0, 0)
+    out.to_str()
+}
+
+// How deep `wr_node` goes by recursion; `wr_deep` writes what is deeper.
+fn wr_levels() -> Int {
+    64
+}
+
+fn wr(mut out: Bytes, s: Str) {
+    out.push_all(s.to_bytes())
+}
+
+// Writes `n`. `kind` is where it goes: 0 after an indicator (`- `, `? `,
+// `: `) or at the start, 1 after `key:`. A collection in it is indented to
+// `col`.
+fn wr_node(mut out: Bytes, n: Node, kind: Int, col: Int, depth: Int) {
+    match n {
+        Str(s) => wr_str(mut out, s, if kind == 1 { " " } else { "" }, col.max(2)),
+        Seq(items) if !items.is_empty() && depth < wr_levels() => {
+            if kind == 1 {
+                out.push(10)
+            }
+            let mut inline = kind == 0
+            for x in items {
+                if !inline {
+                    wr_pad(mut out, col)
+                }
+                inline = false
+                wr(mut out, "- ")
+                wr_node(mut out, x, 0, col + 2, depth + 1)
+            }
+        },
+        Map(pairs) if !pairs.is_empty() && depth < wr_levels() => {
+            if kind == 1 {
+                out.push(10)
+            }
+            let mut inline = kind == 0
+            for p in pairs {
+                if !inline {
+                    wr_pad(mut out, col)
+                }
+                inline = false
+                if wr_key(mut out, p.key) {
+                    out.push(58)
+                    wr_node(mut out, p.value, 1, col + 2, depth + 1)
+                } else {
+                    wr(mut out, "? ")
+                    wr_node(mut out, p.key, 0, col + 2, depth + 1)
+                    wr_pad(mut out, col)
+                    wr(mut out, ": ")
+                    wr_node(mut out, p.value, 0, col + 2, depth + 1)
+                }
+            }
+        },
+        Int(k) => {
+            if kind == 1 {
+                out.push(32)
+            }
+            wr(mut out, k.to_str())
+            out.push(10)
+        },
+        _ => wr_deep(mut out, n, kind, col),
+    }
+}
+
+// `wr_node` for any node, with a list of the open collections in place of
+// recursion.
+fn wr_deep(mut out: Bytes, n: Node, kind0: Int, col0: Int) {
     // the open ones, outermost first; slots from `depth` on are spare
     let mut open: List[Wr] = []
     let mut depth = 0
     let mut next = n
-    // where `next` goes: 0 after an indicator (`- `, `? `, `: `) or at the
-    // start, 1 after `key:`; and the column a collection in it is indented
-    // to, and a block scalar's lines
-    let mut kind = 0
-    let mut ccol = 0
-    let mut bcol = 2
+    // where `next` goes, and the column a collection in it is indented to,
+    // and a block scalar's lines
+    let mut kind = kind0
+    let mut ccol = col0
+    let mut bcol = col0.max(2)
     let mut going = true
     while going {
         let mut tags = ""
@@ -86,19 +155,19 @@ pub fn stringify(n: Node) -> Str {
         let sep = if kind == 1 { " " } else { "" }
         let lead = if tags == "" { sep } else { sep + tags + " " }
         match x {
-            Null => out.push(lead + "null\n"),
-            Bool(b) => out.push(lead + b.to_str() + "\n"),
-            Int(k) => out.push(lead + k.to_str() + "\n"),
-            Float(f) => out.push(lead + wr_float(f) + "\n"),
+            Null => wr(mut out, lead + "null\n"),
+            Bool(b) => wr(mut out, lead + b.to_str() + "\n"),
+            Int(k) => wr(mut out, lead + k.to_str() + "\n"),
+            Float(f) => wr(mut out, lead + wr_float(f) + "\n"),
             Str(s) => wr_str(mut out, s, lead, bcol),
             Seq(items) => {
                 if items.len() == 0 {
-                    out.push(lead + "[]\n")
+                    wr(mut out, lead + "[]\n")
                 } else {
                     if tags != "" {
-                        out.push(sep + tags + "\n")
+                        wr(mut out, sep + tags + "\n")
                     } else if kind == 1 {
-                        out.push("\n")
+                        wr(mut out, "\n")
                     }
                     let w = Wr { is_map: false, seq: items, pairs: [], at: 0, col: ccol, inline: kind == 0 && tags == "", stage: 0 }
                     put(mut open, depth, w)
@@ -107,12 +176,12 @@ pub fn stringify(n: Node) -> Str {
             },
             Map(ps) => {
                 if ps.len() == 0 {
-                    out.push(lead + "\{\}\n")
+                    wr(mut out, lead + "\{\}\n")
                 } else {
                     if tags != "" {
-                        out.push(sep + tags + "\n")
+                        wr(mut out, sep + tags + "\n")
                     } else if kind == 1 {
-                        out.push("\n")
+                        wr(mut out, "\n")
                     }
                     let w = Wr { is_map: true, seq: [], pairs: ps, at: 0, col: ccol, inline: kind == 0 && tags == "", stage: 0 }
                     put(mut open, depth, w)
@@ -127,12 +196,13 @@ pub fn stringify(n: Node) -> Str {
             let d = depth - 1
             let col = open[d].col
             let at = open[d].at
-            let pad = if at == 0 && open[d].inline && open[d].stage == 0 { "" } else { wr_pad(col) }
+            let first = at == 0 && open[d].inline && open[d].stage == 0
             ccol = col + 2
             bcol = col + 2
             if open[d].is_map {
                 if open[d].stage == 1 {
-                    out.push(pad + ": ")
+                    wr_pad(mut out, col)
+                    wr(mut out, ": ")
                     next = open[d].pairs[at].value
                     kind = 0
                     open[d].stage = 0
@@ -140,24 +210,27 @@ pub fn stringify(n: Node) -> Str {
                     going = true
                 } else if at < open[d].pairs.len() {
                     let p = open[d].pairs[at]
-                    match wr_key(p.key) {
-                        Some(k) => {
-                            out.push(pad + k + ":")
-                            next = p.value
-                            kind = 1
-                            open[d].at = at + 1
-                        },
-                        None => {
-                            out.push(pad + "? ")
-                            next = p.key
-                            kind = 0
-                            open[d].stage = 1
-                        },
+                    if !first {
+                        wr_pad(mut out, col)
+                    }
+                    if wr_key(mut out, p.key) {
+                        out.push(58)
+                        next = p.value
+                        kind = 1
+                        open[d].at = at + 1
+                    } else {
+                        wr(mut out, "? ")
+                        next = p.key
+                        kind = 0
+                        open[d].stage = 1
                     }
                     going = true
                 }
             } else if at < open[d].seq.len() {
-                out.push(pad + "- ")
+                if !first {
+                    wr_pad(mut out, col)
+                }
+                wr(mut out, "- ")
                 next = open[d].seq[at]
                 kind = 0
                 open[d].at = at + 1
@@ -170,7 +243,6 @@ pub fn stringify(n: Node) -> Str {
             }
         }
     }
-    out.join("")
 }
 
 // An open collection while `stringify` writes it: its items, the next one,
@@ -187,12 +259,16 @@ struct Wr {
     stage: Int,
 }
 
-fn wr_pad(n: Int) -> Str {
-    let mut xs: List[Str] = []
-    for _ in 0..<n {
-        xs.push(" ")
+fn wr_pad(mut out: Bytes, n: Int) {
+    let mut left = n
+    while left >= 8 {
+        wr(mut out, "        ")
+        left = left - 8
     }
-    xs.join("")
+    while left >= 2 {
+        wr(mut out, "  ")
+        left = left - 2
+    }
 }
 
 // A float that reads back as the same `Float`: `.inf`, `-.inf`, `.nan`, and
@@ -211,51 +287,99 @@ fn wr_float(f: Float) -> Str {
     if t.contains(".") || t.contains("e") || t.contains("E") { t } else { t + ".0" }
 }
 
-// A key as text on one line, `None` when it is to be written with `? `: a
-// collection, a tagged node, and a string too long to be an implicit key.
-fn wr_key(k: Node) -> Option[Str] {
-    match k {
-        Null => Some("null"),
-        Bool(b) => Some(b.to_str()),
-        Int(n) => Some(n.to_str()),
-        Float(f) => Some(wr_float(f)),
-        Str(s) => {
-            let t = wr_inline(s)
-            if t.len() <= 1000 { Some(t) } else { None }
-        },
-        _ => None,
+// Writes a key on one line. Writes nothing and gives false when it is to be
+// written with `? `: a collection, a tagged node, and a string too long to
+// be an implicit key.
+fn wr_key(mut out: Bytes, k: Node) -> Bool {
+    let text = match k {
+        Null => "null",
+        Bool(b) => b.to_str(),
+        Int(n) => n.to_str(),
+        Float(f) => wr_float(f),
+        Str(s) => wr_inline(s),
+        _ => "",
     }
+    if text.is_empty() || text.len() > 1000 {
+        return false
+    }
+    wr(mut out, text)
+    true
 }
 
 // `s` after `lead` and before the end of the line: a block scalar for a
 // string of several lines that can be one, else on one line.
-fn wr_str(mut out: List[Str], s: Str, lead: Str, bcol: Int) {
+fn wr_str(mut out: Bytes, s: Str, lead: Str, bcol: Int) {
+    wr(mut out, lead)
     if !(s.contains("\n") && wr_block_ok(s)) {
-        out.push(lead + wr_inline(s) + "\n")
+        wr(mut out, wr_inline(s))
+        out.push(10)
         return
     }
-    let bs = s.bytes()
+    let bs = s.to_bytes()
     let mut end = bs.len()
     while end > 0 && bs[end - 1] == 10 {
         end = end - 1
     }
     let kept = bs.len() - end
-    let chomp = if kept == 0 { "-" } else if kept == 1 { "" } else { "+" }
-    out.push(lead + "|" + chomp + "\n")
-    let pad = wr_pad(bcol)
-    for line in s.slice(0, end).split("\n") {
-        out.push(if line == "" { "\n" } else { pad + line + "\n" })
+    wr(mut out, if kept == 0 { "|-\n" } else if kept == 1 { "|\n" } else { "|+\n" })
+    let mut start = 0
+    while start <= end {
+        let mut stop = start
+        while stop < end && bs[stop] != 10 {
+            stop = stop + 1
+        }
+        if stop > start {
+            wr_pad(mut out, bcol)
+            out.push_all(bs.slice(start, stop))
+        }
+        out.push(10)
+        start = stop + 1
     }
     // a `+` keeps the blank lines that follow the last
     for _ in 1..<kept {
-        out.push("\n")
+        out.push(10)
     }
 }
 
 // `s` on one line: plain when that reads back as the same string, else
 // double-quoted.
 fn wr_inline(s: Str) -> Str {
-    if wr_plain_ok(s) { s } else { wr_quote(s) }
+    if wr_words(s.to_bytes()) || wr_plain_ok(s) { s } else { wr_quote(s) }
+}
+
+// Whether `bs` is text of the most common kind, all ASCII and with nothing
+// in it that `wr_plain_ok` would have to look at closely; when it is not,
+// that decides.
+fn wr_words(bs: Bytes) -> Bool {
+    let n = bs.len()
+    if n == 0 {
+        return false
+    }
+    let b = bs[0]
+    // no number starts with a letter, `/` or `_`, but `null`, `true`,
+    // `false`, `yes`, `on` and their like do with one of a few letters
+    let low = b | 32
+    if !(b == 47 || b == 95 || (low >= 97 && low <= 122 && (n > 5 || !(low == 110 || low == 116 || low == 102 || low == 121 || low == 111)))) {
+        return false
+    }
+    let mut i = 1
+    while i < n {
+        if i + 8 <= n {
+            let w = bs.i64_le(i)
+            let m = plain_marks(w) | (((w ^ 0x7f7f7f7f7f7f7f7f) -% 0x0101010101010101) & (0x0101010101010101 << 7))
+            if m == 0 {
+                i = i + 8
+                continue
+            }
+            i = i + first_mark(m)
+        }
+        let c = bs[i]
+        if c < 32 || c > 126 || ((c == 58 || c == 32) && (i + 1 == n || bs[i + 1] == 32 || bs[i + 1] == 35)) {
+            return false
+        }
+        i = i + 1
+    }
+    true
 }
 
 // Whether `s` as a literal block scalar reads back as `s`: it holds only
@@ -263,7 +387,7 @@ fn wr_inline(s: Str) -> Str {
 // no line ends in a space, and the first line that is not empty does not
 // start with a space, which would be taken for the indentation.
 fn wr_block_ok(s: Str) -> Bool {
-    let bs = s.bytes()
+    let bs = s.to_bytes()
     if wr_odd(bs, true) || s.contains(" \n") || bs[bs.len() - 1] == 32 {
         return false
     }
@@ -278,7 +402,7 @@ fn wr_block_ok(s: Str) -> Bool {
 // a block scalar: a control character (a newline too, unless `nl`), DEL, a
 // C1 control, a line or paragraph separator, a byte order mark, U+FFFE or
 // U+FFFF.
-fn wr_odd(bs: List[Int], nl: Bool) -> Bool {
+fn wr_odd(bs: Bytes, nl: Bool) -> Bool {
     let n = bs.len()
     let mut i = 0
     while i < n {
@@ -308,7 +432,7 @@ fn wr_odd(bs: List[Int], nl: Bool) -> Bool {
 // `...` first. YAML 1.1 readers take more words for something else (`no`,
 // `0b1`, `1_000`, `2024-01-01`, `<<`), so those are quoted too.
 fn wr_plain_ok(s: Str) -> Bool {
-    let bs = s.bytes()
+    let bs = s.to_bytes()
     let n = bs.len()
     if n == 0 || is_indicator(bs[0]) || bs[0] == 32 || bs[n - 1] == 32 || bs[n - 1] == 58 {
         return false
@@ -336,7 +460,7 @@ fn wr_plain_ok(s: Str) -> Bool {
 // a date: `y`, `no`, `On`, `<<`, and text that starts with a digit (after
 // a sign or a point) and holds nothing but what such numbers and dates are
 // written with.
-fn wr_legacy(s: Str, bs: List[Int]) -> Bool {
+fn wr_legacy(s: Str, bs: Bytes) -> Bool {
     let low = s.to_lower()
     if low == "y" || low == "n" || low == "yes" || low == "no" || low == "on" || low == "off" || s == "<<" {
         return true
@@ -352,7 +476,8 @@ fn wr_legacy(s: Str, bs: List[Int]) -> Bool {
         return false
     }
     let dated = bs.len() > 4 && bs[4] == 45
-    for b in bs {
+    for i in 0..<bs.len() {
+        let b = bs[i]
         let ok = is_digit(b) || b == 46 || b == 95 || b == 44 || b == 58 || b == 43 || b == 45 || b == 101 || b == 69 || b == 120 || b == 88 || b == 111 || b == 79 || b == 98 || b == 66 || b == 84 || b == 90 || (b >= 97 && b <= 102) || (b >= 65 && b <= 70) || (dated && b == 32)
         if !ok {
             return false
@@ -365,8 +490,11 @@ fn wr_legacy(s: Str, bs: List[Int]) -> Bool {
 // `wr_odd` names that it leaves as they are.
 fn wr_quote(s: Str) -> Str {
     let q = json.quote(s)
-    let bs = q.bytes()
+    let bs = q.to_bytes()
     let n = bs.len()
+    if (0..<n).all(|i| bs[i] < 127) {
+        return q
+    }
     // the pieces, joined once at the end
     let mut out: List[Str] = []
     let mut start = 0
@@ -1072,7 +1200,17 @@ fn put_variant(name: Str, payload: List[Part]) -> List[Part] {
 // kind names where it is.
 fn from_text[T](s: Str, f: fn(Node, Str) -> Result[T, Str]) -> Result[T, Str] {
     let n = parse(s)?
-    f(n, "")
+    match f(n, nowhere()) {
+        Ok(x) => Ok(x),
+        // again, for where it went wrong
+        Err(_) => f(n, ""),
+    }
+}
+
+// Where a node is, while nobody needs to know: what is inside it is there
+// too, so reading a document that is right builds no paths.
+fn nowhere() -> Str {
+    "\0"
 }
 
 fn node_kind(n: Node) -> Str {
@@ -1098,7 +1236,7 @@ fn wrong(at: Str, want: Str, n: Node) -> Str {
 }
 
 fn inside(at: Str, key: Str) -> Str {
-    if at.is_empty() { key } else { "{at}.{key}" }
+    if at == nowhere() { at } else if at.is_empty() { key } else { "{at}.{key}" }
 }
 
 fn from_int(n: Node, at: Str) -> Result[Int, Str] {
@@ -1234,7 +1372,7 @@ fn from_list[T](n: Node, at: Str, f: fn(Node, Str) -> Result[T, Str]) -> Result[
         Seq(items) => {
             let mut out: List[T] = []
             for x in items {
-                out.push(f(x, "{at}[{out.len()}]")?)
+                out.push(f(x, item_at(at, out.len()))?)
             }
             Ok(out)
         },
@@ -1273,7 +1411,7 @@ fn from_items(n: Node, at: Str, count: Int) -> Result[List[Node], Str] {
 }
 
 fn item_at(at: Str, i: Int) -> Str {
-    "{at}[{i}]"
+    if at == nowhere() { at } else { "{at}[{i}]" }
 }
 
 fn need_object(n: Node, at: Str) -> Result[(), Str] {
@@ -1398,7 +1536,7 @@ fn items_k[T, R](items: List[Node], i: Int, at: Str, acc: Acc[T], f: fn(Node, St
     if i == items.len() {
         return Go(|| k(Ok(acc_list(acc))))
     }
-    Go(|| f(items[i], "{at}[{i}]", |r| match r {
+    Go(|| f(items[i], item_at(at, i), |r| match r {
         Ok(x) => items_k(items, i + 1, at, More(x, acc), f, k),
         Err(e) => Go(|| k(Err(e))),
     }))
@@ -1456,6 +1594,746 @@ pub fn max_alias_nodes() -> Int {
 // How many aliases may be expanded inside each other.
 pub fn max_alias_depth() -> Int {
     100
+}
+
+// ---------- the quick reader ----------
+
+// Most YAML is written in a small part of the language: block mappings and
+// sequences indented with spaces, plain and quoted scalars, `|` and `>`
+// blocks, flow collections on one line. The quick reader goes over the bytes of such a stream
+// once and makes its nodes as it goes, with no tokens or events. Whatever
+// else it meets, from an anchor to a mistake, sets `odd`, and the text is
+// read from its start by the scanner, parser and composer below, which know
+// all of YAML and have the error messages. So it must never make a node
+// where they find an error, or another one than they do.
+//
+// Between values it is at the first character of a line with content, whose
+// column is `col`; -1 is the end of a document, by `---` (then `mark`) or
+// the end of the stream.
+struct Quick {
+    bs: Bytes,
+    i: Int,
+    col: Int,
+    odd: Bool,
+    mark: Bool,
+    // the length of the text, which `s` and `bs` have line breaks after, so
+    // that a scan stops there
+    n: Int,
+    s: Str,
+    // where the scalar just read ends, and what follows it: a line break, a
+    // comment's `#`, or the `:` of a key
+    stop: Int,
+    // the keys read last, each at its `slot`: the mappings of a sequence
+    // have the same ones again and again, which then share one node
+    keys: List[Str],
+    nodes: List[Node],
+}
+
+// How deep the quick reader goes, by recursion.
+fn quick_levels() -> Int {
+    64
+}
+
+fn key_slots() -> Int {
+    64
+}
+
+fn quick_reader(s: Str) -> Quick {
+    let padded = s + "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n"
+    let mut q = Quick { bs: padded.to_bytes(), i: 0, col: 0, odd: false, mark: false, n: s.len(), s: padded, stop: 0, keys: (0..<key_slots()).map(|_| ""), nodes: (0..<key_slots()).map(|_| Null) }
+    q.line(0)
+    q
+}
+
+// The documents of `s`, None when it takes the whole reader. Line breaks and
+// a byte order mark at the start are as the scanner takes them.
+fn quick(s: Str, one: Bool) -> Option[List[Node]] {
+    let t = if s.starts_with("\u{feff}") { s.slice(3, s.len()) } else { s }
+    let mut q = quick_reader(if t.contains("\r") { t.replace("\r\n", "\n").replace("\r", "\n") } else { t })
+    let mut docs: List[Node] = []
+    while !q.odd && (q.mark || q.col >= 0) {
+        if one && !docs.is_empty() {
+            return None
+        }
+        q.start()
+        docs.push(if q.col < 0 { Null } else { q.block(-1, 0) })
+        if q.col >= 0 {
+            return None
+        }
+    }
+    if q.odd { None } else { Some(docs) }
+}
+
+// Past the `---` of a document, if it is at one.
+fn start(mut self: Quick) {
+    if self.mark {
+        self.i = self.i + 3
+        self.end_line()
+    }
+}
+
+fn give_up(mut self: Quick) {
+    self.odd = true
+    self.mark = false
+    self.col = -1
+}
+
+// To the first line with content from the one that starts at `from`.
+fn line(mut self: Quick, from: Int) {
+    self.mark = false
+    let mut start = from
+    while start < self.n {
+        let mut j = start
+        while self.bs[j] == 32 {
+            j = j + 1
+        }
+        let b = self.bs[j]
+        if b == 10 {
+            start = j + 1
+        } else if b == 35 {
+            start = self.eol(j) + 1
+        } else if b < 32 || b == 239 {
+            // a tab, or what may be a byte order mark
+            self.give_up()
+            return
+        } else {
+            self.i = j
+            self.col = j - start
+            if j == start && (b == 45 || b == 46 || b == 37) {
+                if b == 45 && self.bs[j + 1] == 45 && self.bs[j + 2] == 45 && is_blankz(self.bs[j + 3]) {
+                    self.mark = true
+                    self.col = -1
+                } else if b != 45 {
+                    // `...`, a directive, or a scalar like them
+                    self.give_up()
+                }
+            }
+            return
+        }
+    }
+    self.i = self.n
+    self.col = -1
+}
+
+// The line break that ends the line `j` is on.
+fn eol(self: Quick, j: Int) -> Int {
+    let mut k = j
+    while self.bs[k] != 10 {
+        k = k + 1
+    }
+    k
+}
+
+// After a value on its line at `i`: only blanks or a comment may follow.
+// On to the next line.
+fn end_line(mut self: Quick) {
+    let mut j = self.i
+    while self.bs[j] == 32 {
+        j = j + 1
+    }
+    let b = self.bs[j]
+    if b == 10 {
+        self.line(j + 1)
+    } else if b == 35 && j > self.i {
+        self.line(self.eol(j) + 1)
+    } else {
+        self.give_up()
+    }
+}
+
+// A `- ` here.
+fn dash(self: Quick) -> Bool {
+    self.bs[self.i] == 45 && is_blankz(self.bs[self.i + 1])
+}
+
+// The node after the `-` or `:` just before `i` in a collection at column
+// `p`. In a mapping (`after_key`) a sequence may start in the mapping's own
+// column, and nothing but a scalar or a flow collection on the key's line.
+fn node_after(mut self: Quick, p: Int, after_key: Bool, depth: Int) -> Node {
+    let mut j = self.i
+    while self.bs[j] == 32 {
+        j = j + 1
+    }
+    let b = self.bs[j]
+    if b == 10 || b == 35 {
+        self.end_line()
+        if self.col > p {
+            return self.block(p, depth)
+        }
+        if after_key && self.col == p && self.dash() {
+            return self.seq(p, depth)
+        }
+        return Null
+    }
+    if !after_key {
+        // a collection may start on the line, in the column after the `- `
+        self.col = p + 1 + j - self.i
+        self.i = j
+        return self.block(p, depth)
+    }
+    self.i = j
+    self.inline(p, depth)
+}
+
+// The node here, in column `col`, inside a collection at column `p`.
+fn block(mut self: Quick, p: Int, depth: Int) -> Node {
+    if depth >= quick_levels() {
+        self.give_up()
+        return Null
+    }
+    let col = self.col
+    if self.dash() {
+        return self.seq(col, depth)
+    }
+    let b = self.bs[self.i]
+    if b == 124 || b == 62 || b == 91 || b == 123 {
+        return self.inline(p, depth)
+    }
+    let first = self.scalar(true, p)
+    if self.odd {
+        return Null
+    }
+    if self.bs[self.stop] == 58 {
+        return self.map(col, first, depth)
+    }
+    self.after_scalar(first, p)
+}
+
+// On to the next line after the scalar `x`, in a collection at column `p`.
+// Lines further in than that go on with it.
+fn after_scalar(mut self: Quick, x: Node, p: Int) -> Node {
+    let b = self.bs[self.i]
+    let mut y = x
+    if self.bs[self.stop] == 10 && b != 34 && b != 39 {
+        let next = self.stop + 1
+        let first = next + spaces_in(self.bs, next)
+        if p >= 0 && (self.bs[first] == 10 || first - next > p) {
+            y = self.plain_lines(x, p)
+        }
+    }
+    self.line(self.eol(self.stop) + 1)
+    if self.col > p {
+        self.give_up()
+    }
+    y
+}
+
+// The rest of a plain scalar whose first line is `x`, from the line break at
+// `stop` on; `stop` goes to where it ends.
+fn plain_lines(mut self: Quick, x: Node, p: Int) -> Node {
+    let from = self.i
+    let mut text = bytes([])
+    let mut end = self.plain_end(from)
+    while self.bs[self.stop] == 10 {
+        let mut start = self.stop + 1
+        let mut breaks = 1
+        let mut sp = spaces_in(self.bs, start)
+        while self.bs[start + sp] == 10 && start < self.n {
+            start = start + sp + 1
+            breaks = breaks + 1
+            sp = spaces_in(self.bs, start)
+        }
+        let b = self.bs[start + sp]
+        if start >= self.n || sp <= p || b == 35 {
+            break
+        }
+        if text.is_empty() {
+            text.push_all(self.bs.slice(from, end))
+        }
+        put_breaks(mut text, breaks)
+        end = self.plain_end(start + sp)
+        if self.odd || self.bs[self.stop] == 58 {
+            self.give_up()
+            return Null
+        }
+        text.push_all(self.bs.slice(start + sp, end))
+    }
+    if text.is_empty() { x } else { Str(text.to_str()) }
+}
+
+// What `n` line breaks between two lines of a scalar stand for.
+fn put_breaks(mut text: Bytes, n: Int) {
+    if n == 1 {
+        text.push(32)
+    }
+    for _ in 1..<n {
+        text.push(10)
+    }
+}
+
+// The scalar or flow collection here, up to the end of its line.
+fn inline(mut self: Quick, p: Int, depth: Int) -> Node {
+    let b = self.bs[self.i]
+    if b == 124 || b == 62 {
+        return self.literal(p)
+    }
+    if b == 91 || b == 123 {
+        let x = self.flow(depth)
+        if self.odd {
+            return Null
+        }
+        self.end_line()
+        if self.col > p {
+            self.give_up()
+        }
+        return x
+    }
+    let x = self.scalar(false, p)
+    if self.odd || self.bs[self.stop] == 58 {
+        self.give_up()
+        return Null
+    }
+    self.after_scalar(x, p)
+}
+
+// A block sequence, at its first `-` in column `c`.
+fn seq(mut self: Quick, c: Int, depth: Int) -> Node {
+    let mut items: List[Node] = []
+    while self.col == c && self.dash() {
+        self.i = self.i + 1
+        items.push(self.node_after(c, false, depth + 1))
+    }
+    if self.col > c {
+        self.give_up()
+    }
+    Seq(items)
+}
+
+// A block mapping in column `c`, at the `:` after its first key.
+fn map(mut self: Quick, c: Int, first: Node, depth: Int) -> Node {
+    let mut key = first
+    let mut pairs: List[Pair] = []
+    let mut index: Map[Str, Bool] = map()
+    while true {
+        self.i = self.stop + 1
+        let value = self.node_after(c, true, depth + 1)
+        if self.odd || !new_key(pairs, key, mut index) {
+            self.give_up()
+            return Null
+        }
+        pairs.push(Pair { key, value })
+        if self.col != c {
+            if self.col > c {
+                self.give_up()
+            }
+            return Map(pairs)
+        }
+        key = self.scalar(true, -1)
+        if self.odd || self.bs[self.stop] != 58 {
+            self.give_up()
+            return Null
+        }
+    }
+    Null
+}
+
+// Whether `key` is a string that `pairs` do not have yet. Past a few of
+// them they are looked up in `index`.
+fn new_key(pairs: List[Pair], key: Node, mut index: Map[Str, Bool]) -> Bool {
+    match key {
+        Str(k) => {
+            let n = pairs.len()
+            if n < 16 {
+                for p in pairs {
+                    match p.key {
+                        Str(o) => if o == k {
+                            return false
+                        },
+                        _ => {},
+                    }
+                }
+                return true
+            }
+            if n == 16 {
+                for p in pairs {
+                    index[p.key.as_str() ?? ""] = true
+                }
+            }
+            if index.contains(k) {
+                return false
+            }
+            index[k] = true
+            true
+        },
+        // two numbers may be one key in two spellings
+        _ => false,
+    }
+}
+
+// The scalar here: `stop` is where it ends, or its first line when it is a
+// plain one. `key` is whether it may be a key, whose node is then kept for
+// the next time.
+fn scalar(mut self: Quick, key: Bool, p: Int) -> Node {
+    let i = self.i
+    let b = self.bs[i]
+    if b == 34 || b == 39 {
+        let text = self.quoted(p)
+        if self.odd {
+            return Null
+        }
+        let mut j = self.i
+        self.i = i
+        while self.bs[j] == 32 {
+            j = j + 1
+        }
+        let c = self.bs[j]
+        if c == 58 {
+            // a key is on one line
+            if !is_blankz(self.bs[j + 1]) || self.eol(i) < j {
+                self.give_up()
+            }
+        } else if c != 10 && !(c == 35 && self.bs[j - 1] == 32) {
+            self.give_up()
+        }
+        self.stop = j
+        return Str(text)
+    }
+    if is_indicator(b) && ((b != 45 && b != 63 && b != 58) || is_blankz(self.bs[i + 1])) {
+        self.give_up()
+        return Null
+    }
+    let end = self.plain_end(i)
+    if key && end < i + 1000 && self.bs[self.stop] == 58 {
+        return self.key_node(i, end)
+    }
+    self.plain_node(i, end)
+}
+
+// The end of the plain scalar that starts at `i`, without the spaces after
+// it; `stop` is what ends it.
+fn plain_end(mut self: Quick, i: Int) -> Int {
+    let mut j = i
+    while true {
+        let m = plain_marks(self.bs.i64_le(j))
+        if m == 0 {
+            j = j + 8
+            continue
+        }
+        j = j + first_mark(m)
+        let b = self.bs[j]
+        if b == 32 {
+            let mut k = j + 1
+            while self.bs[k] == 32 {
+                k = k + 1
+            }
+            if self.bs[k] == 10 || self.bs[k] == 35 || (self.bs[k] == 58 && is_blankz(self.bs[k + 1])) {
+                self.stop = k
+                return j
+            }
+            j = k
+        } else if b == 10 || (b == 58 && is_blankz(self.bs[j + 1])) {
+            self.stop = j
+            return j
+        } else if b < 32 || (b == 239 && self.bs[j + 1] == 187 && self.bs[j + 2] == 191) {
+            self.give_up()
+            self.stop = j
+            return j
+        } else {
+            j = j + 1
+        }
+    }
+    j
+}
+
+// The top bit of each of 8 bytes that is a space, a control character, `:`
+// or past ASCII. Only the lowest one marked is sure to be one.
+fn plain_marks(w: Int) -> Int {
+    let ones = 0x0101010101010101
+    let colons = (w ^ 0x3a3a3a3a3a3a3a3a) -% ones
+    let blanks = w -% 0x2121212121212121
+    (colons | blanks | w) & (ones << 7)
+}
+
+// The position, 0 to 7, of the lowest marked byte of `m`, which is not 0.
+fn first_mark(m: Int) -> Int {
+    let below = (m -% 1) & (m ^ -1)
+    (((below & 0x0101010101010101) *% 0x0101010101010101) >> 56) - 1
+}
+
+// The node of the plain text from `i` to `end`.
+fn plain_node(mut self: Quick, i: Int, end: Int) -> Node {
+    let b = self.bs[i]
+    let n = end - i
+    if (b >= 48 && b <= 57) || b == 45 || b == 43 || b == 46 || b == 126 {
+        // a number, most often
+        let from = if b == 45 { i + 1 } else { i }
+        if end - from <= 18 && end > from {
+            let mut x = 0
+            let mut j = from
+            while j < end && is_digit(self.bs[j]) {
+                x = x * 10 + self.bs[j] - 48
+                j = j + 1
+            }
+            if j == end {
+                return Int(if b == 45 { 0 - x } else { x })
+            }
+        }
+    } else if !((n == 4 || n == 5) && (b == 110 || b == 78 || b == 116 || b == 84 || b == 102 || b == 70)) {
+        // no null or bool either
+        return Str(self.s.slice(i, end))
+    }
+    match plain(self.s.slice(i, end), 0, 0) {
+        Ok(x) => x,
+        Err(_) => {
+            self.give_up()
+            Null
+        },
+    }
+}
+
+fn key_node(mut self: Quick, i: Int, end: Int) -> Node {
+    let n = end - i
+    let slot = (self.bs[i] +% n *% 7 +% self.bs[end - 1] *% 3) & (key_slots() - 1)
+    if self.keys[slot].len() == n && same_at(self.keys[slot].to_bytes(), self.bs, i) {
+        return self.nodes[slot]
+    }
+    let x = self.plain_node(i, end)
+    match x {
+        Str(k) => {
+            self.keys[slot] = k
+            self.nodes[slot] = x
+        },
+        _ => {},
+    }
+    x
+}
+
+// Whether `bs` has `k`, which is not empty, at `i`.
+fn same_at(k: Bytes, bs: Bytes, i: Int) -> Bool {
+    let n = k.len()
+    let mut j = 0
+    while j + 8 <= n {
+        if k.i64_le(j) != bs.i64_le(i + j) {
+            return false
+        }
+        j = j + 8
+    }
+    while j < n {
+        if k[j] != bs[i + j] {
+            return false
+        }
+        j = j + 1
+    }
+    n > 0
+}
+
+// The text of the quoted scalar here; `i` goes past it. It may have more
+// lines in a collection at column `p`, but not when that is -1.
+fn quoted(mut self: Quick, p: Int) -> Str {
+    let q = self.bs[self.i]
+    let from = self.i + 1
+    let mut j = from
+    let mut text = ""
+    let mut start = from
+    while true {
+        let b = self.bs[j]
+        if b == q {
+            if q == 39 && self.bs[j + 1] == 39 {
+                text = text + self.s.slice(start, j + 1)
+                j = j + 2
+                start = j
+                continue
+            }
+            self.i = j + 1
+            return if start == from { self.s.slice(from, j) } else { text + self.s.slice(start, j) }
+        }
+        if b == 10 && p >= 0 {
+            let mut end = j
+            while end > start && self.bs[end - 1] == 32 {
+                end = end - 1
+            }
+            let mut breaks = 0
+            let mut sp = 0
+            while self.bs[j] == 10 && j < self.n {
+                breaks = breaks + 1
+                sp = spaces_in(self.bs, j + 1)
+                j = j + 1 + sp
+            }
+            if sp <= p {
+                break
+            }
+            text = text + self.s.slice(start, end) + (if breaks == 1 { " " } else { newlines(breaks - 1) })
+            start = j
+            continue
+        }
+        if b < 32 {
+            break
+        }
+        if b == 92 && q == 34 {
+            let c = self.bs[j + 1]
+            let x = if c == 34 || c == 92 || c == 47 {
+                c
+            } else if c == 110 {
+                10
+            } else if c == 116 {
+                9
+            } else {
+                break
+            }
+            text = text + self.s.slice(start, j) + x.to_char()
+            j = j + 2
+            start = j
+            continue
+        }
+        j = j + 1
+    }
+    self.give_up()
+    ""
+}
+
+// A `|`, `|-`, `>` or `>-` scalar in a collection at column `p`: lines
+// further in than that, the first one with content.
+fn literal(mut self: Quick, p: Int) -> Node {
+    let fold = self.bs[self.i] == 62
+    let strip = self.bs[self.i + 1] == 45
+    let mut j = self.i + (if strip { 2 } else { 1 })
+    while self.bs[j] == 32 {
+        j = j + 1
+    }
+    let mut start = j + 1
+    let ind = spaces_in(self.bs, start)
+    let first = self.bs[start + ind]
+    if self.bs[j] != 10 || p < 0 || ind <= p || first == 10 || first == 9 || start >= self.n {
+        self.give_up()
+        return Null
+    }
+    let mut text = bytes([])
+    // the line breaks that wait for the next line with content
+    let mut breaks = 0
+    while start < self.n {
+        let sp = spaces_in(self.bs, start)
+        let b = self.bs[start + sp]
+        if b == 10 && sp <= ind {
+            breaks = breaks + 1
+            start = start + sp + 1
+            continue
+        }
+        if b == 10 || (b == 9 && sp < ind) {
+            self.give_up()
+            return Null
+        }
+        if sp < ind {
+            break
+        }
+        if fold && (sp > ind || b == 9) {
+            // lines further in keep their line breaks
+            self.give_up()
+            return Null
+        }
+        if fold && breaks > 0 {
+            put_breaks(mut text, breaks)
+        } else {
+            for _ in 0..<breaks {
+                text.push(10)
+            }
+        }
+        let end = self.eol(start + sp)
+        text.push_all(self.bs.slice(start + ind, end))
+        breaks = 1
+        start = end + 1
+    }
+    if !strip {
+        text.push(10)
+    }
+    self.line(start)
+    if self.col > p {
+        self.give_up()
+    }
+    Str(text.to_str())
+}
+
+fn spaces_in(bs: Bytes, i: Int) -> Int {
+    let mut j = i
+    while bs[j] == 32 {
+        j = j + 1
+    }
+    j - i
+}
+
+// The flow collection here, on one line; `i` goes past it.
+fn flow(mut self: Quick, depth: Int) -> Node {
+    if depth >= quick_levels() {
+        self.give_up()
+        return Null
+    }
+    let is_map = self.bs[self.i] == 123
+    let close = if is_map { 125 } else { 93 }
+    let mut items: List[Node] = []
+    let mut pairs: List[Pair] = []
+    let mut index: Map[Str, Bool] = map()
+    self.i = self.i + 1
+    while !self.odd {
+        self.skip_spaces()
+        if self.bs[self.i] == close {
+            self.i = self.i + 1
+            return if is_map { Map(pairs) } else { Seq(items) }
+        }
+        let x = self.flow_item(depth)
+        if is_map {
+            self.skip_spaces()
+            if self.odd || self.bs[self.i] != 58 || self.bs[self.i + 1] != 32 || !new_key(pairs, x, mut index) {
+                break
+            }
+            self.i = self.i + 2
+            self.skip_spaces()
+            pairs.push(Pair { key: x, value: self.flow_item(depth) })
+        } else {
+            items.push(x)
+        }
+        self.skip_spaces()
+        if self.bs[self.i] == 44 {
+            self.i = self.i + 1
+        } else if self.bs[self.i] != close {
+            break
+        }
+    }
+    self.give_up()
+    Null
+}
+
+fn skip_spaces(mut self: Quick) {
+    while self.bs[self.i] == 32 {
+        self.i = self.i + 1
+    }
+}
+
+// An item, key or value of a flow collection; `i` goes past it.
+fn flow_item(mut self: Quick, depth: Int) -> Node {
+    let i = self.i
+    let b = self.bs[i]
+    if b == 91 || b == 123 {
+        return self.flow(depth + 1)
+    }
+    if b == 34 || b == 39 {
+        return Str(self.quoted(-1))
+    }
+    if is_indicator(b) && (b != 45 || is_blankz(self.bs[i + 1]) || is_flow_ind(self.bs[i + 1])) {
+        self.give_up()
+        return Null
+    }
+    let mut j = i
+    // the end without the spaces after it
+    let mut end = i
+    while true {
+        let c = self.bs[j]
+        if is_flow_ind(c) || (c == 58 && (is_blankz(self.bs[j + 1]) || is_flow_ind(self.bs[j + 1]))) {
+            break
+        }
+        if c < 32 || c == 239 || (c == 35 && self.bs[j - 1] == 32) {
+            self.give_up()
+            return Null
+        }
+        j = j + 1
+        if c != 32 {
+            end = j
+        }
+    }
+    if end == i {
+        self.give_up()
+        return Null
+    }
+    self.i = j
+    self.plain_node(i, end)
 }
 
 // ---------- events ----------
@@ -3330,6 +4208,14 @@ struct Named {
     height: Int,
     aliases: Int,
     id: Int,
+}
+
+// The documents of `s`, by the quick reader when it can.
+fn read(s: Str, one: Bool) -> Result[List[Node], Str] {
+    match quick(s, one) {
+        Some(docs) => Ok(docs),
+        None => compose(s, one),
+    }
 }
 
 // The documents of `s`; with `one`, an error at the start of a second.
