@@ -3706,26 +3706,165 @@ W_RT void w_switch(WFiber *from, WFiber *to, int from_exiting) {
 #endif
 }
 
+/* A stack is `guard` unusable bytes, then its own: running past its end
+   faults (w_stack_fault). */
+static size_t w_guard_size(void) {
+  static size_t g;
+  if (!g) { size_t page = (size_t)sysconf(_SC_PAGESIZE); g = (W_GUARD_BYTES + page - 1) / page * page; }
+  return g;
+}
+static void w_stack_none(void) { fputs("panic: cannot allocate a task stack\n", stderr); exit(1); }
+static void w_guard_none(void) {
+  fputs("panic: cannot protect a task stack\n", stderr);
+#ifdef __linux__
+  if (errno == ENOMEM) fputs("  the process has as many memory mappings as vm.max_map_count allows\n", stderr);
+#endif
+  exit(1);
+}
+
+#ifdef __linux__
+/* Linux allows a process 65530 memory mappings (vm.max_map_count), and a
+   stack with a protected guard of its own takes two. So that a program can
+   have more tasks than half of that waiting, their stacks lie side by side
+   in slabs, each one mapping, and the guards take none of their own:
+
+   - Linux 6.13 and later mark pages as guards inside a mapping
+     (MADV_GUARD_INSTALL). The mark stays when the stack is given back.
+   - Before that a guard is an mprotect, which splits the slab in two more
+     mappings. The first w_guards_max stacks keep theirs. The others are
+     `bare`: only a task that runs can overflow its stack, so theirs is
+     protected when a worker switches to the task and open again, joining
+     the mappings, when it switches away. That is two calls to the kernel
+     each time such a task runs. */
+#define W_MADV_GUARD_INSTALL 102
+#define W_STACK_SLAB 128
+struct WStackSlab {
+  WStackSlab *next, *prev;                   /* the slabs with a free stack */
+  char *map; size_t size, each;
+  int n, nfree;
+  uint8_t free[W_STACK_SLAB];             /* which are, the next to use last */
+  uint8_t guard[W_STACK_SLAB];            /* 0 none, W_GUARD_MARK or W_GUARD_PROT; its stack's owner's to change */
+};
+enum { W_GUARD_MARK = 1, W_GUARD_PROT = 2 };
+static pthread_mutex_t w_stkslab_mu = PTHREAD_MUTEX_INITIALIZER;
+static WStackSlab *w_stkslabs;                  /* these three under w_stkslab_mu */
+static int w_stkslab_made;
+static int w_stkslab_empty;                /* a slab none of whose stacks is used is kept, for the next tasks */
+static int w_guard_mark = -1;           /* whether the kernel marks guards; -1: not tried yet */
+static int64_t w_guards, w_guards_max = -1;
+
+static void w_stkslab_link(WStackSlab *s) {
+  s->prev = NULL; s->next = w_stkslabs;
+  if (w_stkslabs) w_stkslabs->prev = s;
+  w_stkslabs = s;
+}
+static void w_stkslab_unlink(WStackSlab *s) {
+  if (s->prev) s->prev->next = s->next; else w_stkslabs = s->next;
+  if (s->next) s->next->prev = s->prev;
+}
+static WStackSlab *w_stkslab_new(size_t each) {
+  int n = 8 << (w_stkslab_made < 4 ? w_stkslab_made : 4);
+  while (n > 1 && (size_t)n * each > (size_t)1 << 31) n /= 2;
+  char *map;
+  while ((map = (char *)mmap(NULL, (size_t)n * each, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0)) == MAP_FAILED) {
+    if (n == 1) w_stack_none();
+    n /= 2;                             /* a limit on address space, or strict overcommit */
+  }
+#ifdef MADV_NOHUGEPAGE
+  /* side by side, the top of each stack could be given a 2 MB page */
+  madvise(map, (size_t)n * each, MADV_NOHUGEPAGE);
+#endif
+  /* with a page touched before the first mprotect splits the slab, the
+     kernel sees its parts as of one origin, and can join them again */
+  *(volatile char *)map = 0;
+  WStackSlab *s = (WStackSlab *)w_raw(sizeof(WStackSlab));
+  memset(s, 0, sizeof *s);
+  s->map = map; s->size = (size_t)n * each; s->each = each; s->n = s->nfree = n;
+  for (int i = 0; i < n; i++) s->free[i] = (uint8_t)i;
+  w_stkslab_made++;
+  return s;
+}
+/* Whether the kernel marks guards, tried on the first. Some emulators take
+   any advice and do nothing, so a call that reads the guard must fail too. */
+static int w_guard_marked(char *at, size_t guard) {
+  int how = __atomic_load_n(&w_guard_mark, __ATOMIC_RELAXED);
+  if (how == 0) return 0;
+  if (madvise(at, guard, W_MADV_GUARD_INSTALL) == 0 && (how == 1 || (access(at, F_OK) != 0 && errno == EFAULT))) {
+    if (how != 1) __atomic_store_n(&w_guard_mark, 1, __ATOMIC_RELAXED);
+    return 1;
+  }
+  __atomic_store_n(&w_guard_mark, 0, __ATOMIC_RELAXED);
+  return 0;
+}
+/* How many guards to protect for good: three quarters of the mappings go to
+   them, and the rest is left to the program and the libraries it uses. */
+static int64_t w_guards_allowed(void) {
+  int64_t most = __atomic_load_n(&w_guards_max, __ATOMIC_RELAXED);
+  if (most >= 0) return most;
+  long long maps = 65530;               /* what it is unless changed; the sandbox may hide it */
+  FILE *f = fopen("/proc/sys/vm/max_map_count", "re");
+  if (f) { if (fscanf(f, "%lld", &maps) != 1 || maps < 0) maps = 65530; fclose(f); }
+  most = maps / 8 * 3;
+  __atomic_store_n(&w_guards_max, most, __ATOMIC_RELAXED);
+  return most;
+}
+static char *w_stkslab_take(WFiber *f, size_t each, size_t guard) {
+  w_mu_lock(&w_stkslab_mu);
+  WStackSlab *s = w_stkslabs;
+  if (!s) { s = w_stkslab_new(each); w_stkslab_link(s); }
+  else if (s->nfree == s->n) w_stkslab_empty = 0;
+  int i = s->free[--s->nfree];
+  if (!s->nfree) w_stkslab_unlink(s);
+  pthread_mutex_unlock(&w_stkslab_mu);
+  char *map = s->map + (size_t)i * each;
+  if (!s->guard[i]) {
+    if (w_guard_marked(map, guard)) s->guard[i] = W_GUARD_MARK;
+    else if (__atomic_add_fetch(&w_guards, 1, __ATOMIC_RELAXED) <= w_guards_allowed() && mprotect(map, guard, PROT_NONE) == 0) s->guard[i] = W_GUARD_PROT;
+    else __atomic_sub_fetch(&w_guards, 1, __ATOMIC_RELAXED);
+  }
+  f->slab = s; f->bare = !s->guard[i];
+  return map;
+}
+static void w_stkslab_give(WStackSlab *s, char *map, size_t guard) {
+  madvise(map + guard, s->each - guard, MADV_DONTNEED);
+  w_mu_lock(&w_stkslab_mu);
+  s->free[s->nfree++] = (uint8_t)((size_t)(map - s->map) / s->each);
+  if (s->nfree == 1) w_stkslab_link(s);
+  int drop = 0;
+  if (s->nfree == s->n) {
+    if (w_stkslab_empty) { drop = 1; w_stkslab_unlink(s); }
+    else w_stkslab_empty = 1;
+  }
+  pthread_mutex_unlock(&w_stkslab_mu);
+  if (!drop) return;
+  munmap(s->map, s->size);
+  int64_t had = 0;
+  for (int i = 0; i < s->n; i++) had += s->guard[i] == W_GUARD_PROT;
+  if (had) __atomic_sub_fetch(&w_guards, had, __ATOMIC_RELAXED);
+  free(s);
+}
+static inline void w_bare_guard(WFiber *f, int on) {
+  if (__builtin_expect(f->bare, 0) && mprotect(f->map, w_guard_size(), on ? PROT_NONE : PROT_READ | PROT_WRITE) != 0) w_guard_none();
+}
+#else
+#define w_bare_guard(f, on) ((void)0)
+#endif
+
 /* A task's stack is mapped when the task first runs, not when it is
    started: a loop starting a million tasks holds a million small structs,
    not a million stacks. A worker keeps up to W_POOL_MAX default-size stacks
    of finished fibers and gives them to the next fibers it runs: an mmap, an
    mprotect and a munmap per task cost more than a short task does. A kept
    stack keeps the pages it touched, so the pool is small. The link to the
-   next kept stack is stored at the bottom of the stack's usable part. */
+   next kept stack is stored (WKeptStack) at the bottom of the stack's usable part. */
 #define W_POOL_MAX 16
+typedef struct { char *next; WStackSlab *slab; int bare; } WKeptStack;
 W_RT WFiber *w_fiber_new(void (*entry)(void *), void *arg, size_t size) {
   WFiber *f = (WFiber *)w_alloc(sizeof(WFiber));
   memset(f, 0, sizeof *f);
   f->entry = entry; f->arg = arg; f->want = size; f->poolable = size == w_stack_size;
   w_count_fiber(1);
   return f;
-}
-
-static size_t w_guard_size(void) {
-  static size_t g;
-  if (!g) { size_t page = (size_t)sysconf(_SC_PAGESIZE); g = (W_GUARD_BYTES + page - 1) / page * page; }
-  return g;
 }
 
 /* Give a fiber that has not run yet its stack, on the worker about to run it. */
@@ -3742,11 +3881,20 @@ W_RT void w_fiber_stack(WFiber *f) {
     /* the frames of the fiber that ran here last may have left redzones */
     ASAN_UNPOISON_MEMORY_REGION(map + guard, size);
 #endif
-    w->pool = *(char **)(map + guard); w->npool--;
+    WKeptStack *k = (WKeptStack *)(map + guard);
+    f->slab = k->slab; f->bare = k->bare;
+    w->pool = k->next; w->npool--;
+#ifdef __linux__
+  } else if (f->poolable) {
+    map = w_stkslab_take(f, total, guard);
+#ifdef W_ASAN
+    ASAN_UNPOISON_MEMORY_REGION(map + guard, size);
+#endif
+#endif
   } else {
     map = (char *)mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (map == MAP_FAILED) { fputs("panic: cannot allocate a task stack\n", stderr); exit(1); }
-    if (mprotect(map, guard, PROT_NONE) != 0) { fputs("panic: cannot protect a task stack\n", stderr); exit(1); }
+    if (map == MAP_FAILED) w_stack_none();
+    if (mprotect(map, guard, PROT_NONE) != 0) w_guard_none();
   }
   f->map = map; f->map_size = total;
   char *top = map + total;
@@ -3770,7 +3918,13 @@ W_RT void w_fiber_free(void *p) {
 #endif
     WWorker *w = w_self();
     if (f->poolable && w && w->npool < W_POOL_MAX) {
-      *(char **)(f->map + w_guard_size()) = w->pool; w->pool = f->map; w->npool++;
+      WKeptStack *k = (WKeptStack *)(f->map + w_guard_size());
+      k->next = w->pool; k->slab = f->slab; k->bare = f->bare;
+      w->pool = f->map; w->npool++;
+#ifdef __linux__
+    } else if (f->slab) {
+      w_stkslab_give(f->slab, f->map, w_guard_size());
+#endif
     } else munmap(f->map, f->map_size);
   }
   w_free(f);
@@ -4107,7 +4261,9 @@ W_RT void w_sched_loop(WWorker *w, int is_main) {
     if (f->start) f = f->start(f);
     if (!f->map) w_fiber_stack(f);
     w->current = f; w_stk_get()->arena = f->arena;
+    w_bare_guard(f, 1);
     w_switch(&w->sched, f, 0);
+    w_bare_guard(f, 0);                  /* before w->after lets another worker have it, or frees it */
     w->current = NULL; w_stk_get()->arena = NULL;   /* what the scheduler frees and makes is not the task's */
     if (w->after) {
       void (*a)(void *) = w->after;
@@ -4358,6 +4514,11 @@ W_RT void w_run(void (*entry)(void *), void *arg) {
 static void w_run_here(void (*entry)(void *), void *arg) {
   const char *e = getenv("LIMEN_STACK_KB");
   if (e && atol(e) > 0) w_stack_size = (size_t)atol(e) * 1024;
+#ifdef __linux__
+  /* for the tests: protect the guards of N stacks, as on a Linux before 6.13 */
+  e = getenv("LIMEN_STACK_GUARDS");
+  if (e) { w_guard_mark = 0; w_guards_max = atol(e); }
+#endif
   w_stack_fault_install();
   w_mu_lock(&w_global_mu);
   WWorker *w = w_worker_new();

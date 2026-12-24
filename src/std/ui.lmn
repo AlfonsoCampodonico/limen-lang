@@ -179,11 +179,13 @@ pub struct Draft {
     // then in the middle; 0.0 is what the platform has, and all there is
     pub size: Float,
     pub measure: Float,
+    // what stands in it, faint, while there is no text
+    pub hint: Str,
     ..
 }
 
 pub fn draft(key: Str, text: Str, from: Int, to: Int) -> Draft {
-    Draft { key: key, text: text, from: from, to: to, inks: [], looks: [], blocks: [], size: 0.0, measure: 0.0 }
+    Draft { key: key, text: text, from: from, to: to, inks: [], looks: [], blocks: [], size: 0.0, measure: 0.0, hint: "" }
 }
 
 // How a part of a page's text looks, from which byte and to which.
@@ -783,13 +785,13 @@ fn face[M](n: Node[M]) -> Face {
 // How an editor's text looks as the backends know it (limen_ui_page.h); ""
 // when it is plain.
 fn tinted(d: Draft) -> Str {
-    if d.inks.is_empty() && d.looks.is_empty() && d.blocks.is_empty() && d.size == 0.0 && d.measure == 0.0 { return "" }
+    if d.inks.is_empty() && d.looks.is_empty() && d.blocks.is_empty() && d.size == 0.0 && d.measure == 0.0 && d.hint == "" { return "" }
     let mut out = "{near(d.size)} {near(d.measure)} {d.inks.len() + d.looks.len()} "
     for (from, to, ink) in d.inks { seen(look(from, to, ink), mut out) }
     for l in d.looks { seen(l, mut out) }
     out = out + "{d.blocks.len()} "
     for b in d.blocks { out = out + "{b.from} {b.to} {near(b.before)} {near(b.after)} {near(b.inset)} {near(b.hang)} {under(b.ground)}{under(b.side)}" }
-    out
+    out + "{d.hint.len()} {d.hint}"
 }
 
 fn seen(l: Look, mut out: Str) {
