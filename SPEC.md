@@ -2269,7 +2269,7 @@ test "adds small numbers" {
 ```
 
 - `test "name" { ... }` is a top-level item. Tests get no `root`, so by default they cannot do I/O; they can use groups and channels, and fakes through interfaces.
-- A test can ask the runner for capabilities, by declaring them like parameters: `fs: Fs` is a fresh, empty, writable temporary directory, removed when the test ends, `clock: Clock` is the real clock, and `rand: Rand` is seeded, so it gives the same numbers every run (others with `limen test --seed N`). `clock: virtual Clock` asks for a clock on virtual time instead, `fs: virtual Fs` for files in memory, and `net: virtual Net` and `listen: virtual Listen` for a network in memory; `faults: Faults` makes those in memory fail (all below). `u: virtual Uart`, with a `device` the program declares, is one whose registers are in memory (section 4, Devices), and a test takes as many of those as it likes. The others at most once each; anything else is E0306.
+- A test can ask the runner for capabilities, by declaring them like parameters: `fs: Fs` is a fresh, empty, writable temporary directory, removed when the test ends, `clock: Clock` is the real clock, and `rand: Rand` is seeded, so it gives the same numbers every run (others with `limen test --seed N`). `clock: virtual Clock` asks for a clock on virtual time instead, `fs: virtual Fs` for files in memory, and `net: virtual Net` and `listen: virtual Listen` for a network in memory; `faults: Faults` makes those in memory fail (all below). `u: virtual Uart`, with a `device` the program declares, is one whose registers are in memory (section 4, Devices), and a test takes as many of those as it likes. `net: Net` and `env: Env` are the real ones, for tests against a server (below, Real servers). The others at most once each; anything else is E0306.
 
 ```
 test "saves the config" (fs: Fs) {
@@ -2380,6 +2380,34 @@ test "a full disk keeps the old settings" (fs: virtual Fs, faults: Faults) {
 | `clear()` | everything works again, and what a silence held back arrives |
 
 With `fs_count` and `fs_at` a test can stop a save at each of its operations in turn and check what is left. A timer is what ends a silence, so code with no timeout fails the test with `all tasks are blocked (deadlock)`.
+
+### Real servers
+
+Some code is only tested by the server it talks to: a query by its database. A test asks for the real network with `net: Net`, and for environment variables with `env: Env`:
+
+```
+test "none is not an order" (net: Net, env: Env, rand: Rand) {
+    let server = env.get("TEST_POSTGRES") ?? "postgres://postgres:postgres@127.0.0.1/postgres?sslmode=disable"
+    postgres.scratch(net, rand, server, |address| {
+        let db = postgres.connect(net, rand, address) ?? panic("no connection")
+        setup(db) ?? panic("no tables")
+        assert(add_order(db, "tea", 0).is_err())
+    })
+}
+```
+
+What they reach is written in limen.toml, or given with `limen test --grant net=HOST` and `--grant env=NAME`, which add to it:
+
+```
+[test]
+net = "127.0.0.1:5432"
+env = "TEST_POSTGRES"
+```
+
+- `[grants]` gives a test nothing, since it may name the servers the program uses in production. `net` and `env` are the only kinds a test can be granted.
+- A test that asks for one that nothing grants is skipped, and says so: `skip  none is not an order (needs net=...: [test] in limen.toml, or --grant)`, then `4 tests, 0 failed, 1 skipped`. In `--json` it has `"skipped": true` and `"needs": "net"`. So a package's tests pass where there is no server. Once it is granted, a server that does not answer fails the test.
+- Such a test runs in real time: `net: Net` beside `clock: virtual Clock` or `listen: virtual Listen` is E0306, and so is either in a `bench`.
+- `postgres.scratch` gives each test a database of its own (section 19).
 
 ### Table tests
 
@@ -2638,7 +2666,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0303 | bad `main` signature |
 | E0304 | no longer reported: functions can be stored in fields (section 4) |
 | E0305 | channel, `Atomic` or `Shared` stored in a field, or in a type argument of a struct or enum |
-| E0306 | a test parameter that is not `fs: Fs`, `fs: virtual Fs`, `clock: Clock`, `clock: virtual Clock`, `rand: Rand`, `net: virtual Net`, `listen: virtual Listen`, `faults: Faults` or a virtual device (section 4, Devices); the real clock beside a virtual network; `faults: Faults` with nothing in memory to break; or a bench that takes something `virtual` |
+| E0306 | a test parameter that is not `fs: Fs`, `fs: virtual Fs`, `clock: Clock`, `clock: virtual Clock`, `rand: Rand`, `net: virtual Net`, `listen: virtual Listen`, `faults: Faults`, `net: Net`, `env: Env` or a virtual device (section 4, Devices); the real `Net` in a test on virtual time; the real clock beside a virtual network; `faults: Faults` with nothing in memory to break; or a bench that takes something `virtual` |
 | E0310 | misuse of a group handle |
 | E0311 | `return` or `?` leaving a group |
 | E0312 | the function given to a `Shared` value's `update` can wait (a channel, `select`, `group`, `sleep`, stdin, a socket, a program, or another `Shared`) |
@@ -3071,6 +3099,9 @@ fs = "data:ro"
 net = ["api.github.com"]
 env = ["HOME", "LANG"]
 
+[test]                                             # what its tests may reach, if they ask
+net = "127.0.0.1:5432"
+
 [dependencies]
 json2 = { path = "vendor/json2" }                  # pure: no capabilities
 fetch = { path = "../fetch", caps = ["net"] }
@@ -3086,6 +3117,7 @@ roots = ["../assets"]
 
 - `[package]` takes `name`, and optionally `version`, `description`, `edition` (the edition the package's files are written in, `"2027"` when it names none) and `limen` (the oldest release it builds with); section 20 has the last two.
 - `[grants]` takes `net`, `fs`, `listen`, `env`, `exec`, `foreign` and `ui`, each a string or a list of strings written exactly like the text after `--grant KIND=` (`exec = ["git status|log", "make"]`; an empty argument prefix or prefixes for `*` are E0321). `limen caps` lists them, narrowing included (`grant exec=git status|log`, `"grants"` in `--json`). `fs` takes one directory, relative to limen.toml, with an optional `:ro`. Stdout, Stderr, Stdin, Clock, Rand and Signals are always granted, so listing them is an error. Flags on the command line add to these grants.
+- `[test]` takes `net` and `env`, written as in `[grants]`: what tests that ask for `net: Net` or `env: Env` reach (section 12, Real servers).
 - `[app]` says what the program is called as an app for iOS: `name`, `id`, `icon` and `version` (section 17, Apps for iOS). Only the program's own counts.
 - Grants belong to the program being run: only the limen.toml found for the main file is read for them. A dependency's own limen.toml never grants anything, so adding or updating a dependency cannot widen what the program may do. A dependency gets capabilities in exactly one way: your code passes them to it, and only of the kinds its `caps` allow. `[grants]` decides what reaches `main`; `caps` decides which of those may cross into each dependency.
 - `[embed] roots` lists directories, relative to limen.toml, whose files the program's own files may `embed` besides those of its package (section 11). Each must exist and be a directory, links followed (E0321 otherwise). Like grants, they belong to the program: a dependency embeds only its own directory's files, and a dependency whose limen.toml has an `[embed]` table is E0321. Embedding reads files at compile time, not at run time, so a root grants the program nothing when it runs; it only decides what can be built into it.
@@ -3761,6 +3793,7 @@ fn main(root: Root) -> Result[(), IoError] {
 - `postgres.Value` has the same variants as `sql.Value`, `Null`, `Int`, `Float`, `Text` and `Blob`, and may gain others. A column reads by its type: `bool` as `Int(1)` or `Int(0)`, `smallint`, `integer`, `bigint` and `oid` as `Int`, `real` and `double precision` as `Float`, `bytea` as `Blob`, and everything else (`numeric`, `text`, dates, `json`) as `Text`, the server's text for it. A struct's `Bool` field goes as the text `true` or `false`.
 - `postgres.decode(row)`, `db.all(q)`, `db.one(q)` and `postgres.values(x)` convert rows and structs as `sql`'s do: the compiler writes the conversion for each struct, and a row that does not fit is an `Err` naming the column and the field.
 - A `Db` is one connection, used by one task at a time: a statement is a request and its whole answer. `postgres.pool(net, rand, address, size, weak_login = false)` opens `size` connections (a `postgres.PoolSize`, `Int where 1..`, since `using` waits for one) and returns them in a `Chan[Db]`; `postgres.using(pool, |db| ...)` takes one, waiting while all are in use, runs the closure, and puts the connection back however the closure ends. A server shares the pool with every request. When a statement is cut short (its task was cancelled, the connection lost), what is left of its answer could be taken for the next one's, so every later statement on that `Db` is an `Err`, and so is one started while another task's is running. A connection that comes back to a pool cut short, or with a transaction still open, is closed, which rolls the transaction back, and `using` connects again when it is next wanted. It connects again too when the server closed the connection while it waited in the pool, as a restart does, which it sees without a round trip. A statement has no time limit of its own, since the module is not given a `Clock`: `time.within(clock, 5s, || postgres.using(pool, |db| ...))` is one for the wait for a connection and the statements together, and the connection it cuts short is replaced.
+- `postgres.scratch(net, rand, address, |address| ..., weak_login = false)` is for tests: it makes an empty database with a new name on the server at `address`, gives the closure that database's address, and drops the database when the closure ends, also by a panic, closing what is still connected to it. The user must be allowed to make databases (`CREATEDB`), on Postgres 13 or later. What fails is a panic, so the test fails with the reason. A database that a killed test left behind (`limen_test_...`) is dropped by a call a day or more later.
 
 ### mysql
 

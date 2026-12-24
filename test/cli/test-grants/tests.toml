@@ -1,0 +1,6 @@
+[package]
+name = "granted"
+
+[test]
+net = "127.0.0.1:1"
+env = "LIMEN_TEST_WORD"

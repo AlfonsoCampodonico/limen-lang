@@ -1,0 +1,21 @@
+// Tests that ask for the real network and environment, which only a [test]
+// table or `limen test --grant` gives.
+use http
+
+test "asks for nothing" {
+    assert(true)
+}
+
+test "the network" (net: Net) {
+    // nobody listens there: refused, not denied
+    let answer = http.get(net, "http://127.0.0.1:1/").map(|_| "answered").map_err(|e| e.message().to_lower())
+    assert_eq(answer, Err("connection refused"))
+    let other = http.get(net, "http://127.0.0.2:1/").map(|_| "answered").map_err(|e| e.message().to_lower())
+    assert_eq(other, Err("denied: net: 127.0.0.2:1 is not granted"))
+}
+
+test "the environment" (env: Env, fs: Fs) {
+    assert_eq(env.get("LIMEN_TEST_WORD"), Some("tea"))
+    assert_eq(env.get("PATH"), None)
+    assert_eq(fs.list("."), Ok([]))
+}
