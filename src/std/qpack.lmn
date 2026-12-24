@@ -14,44 +14,61 @@ use hpack
 // (counting name, value and 32 for each field) is refused, so a small block
 // cannot unfold into a large one, as is a block that uses a dynamic table.
 pub fn decode(block: Bytes, max_list: Int = 262144) -> Result[List[(Str, Str)], Str] {
-    let st = static_table()
     let mut fields: List[(Str, Str)] = []
     let mut total = 0
-    let (inserts, p0) = int_at(block, 0, 8)?
-    if inserts != 0 {
-        return Err("qpack: the block uses a dynamic table")
-    }
-    let (_, p1) = int_at(block, p0, 7)?
-    let mut at = p1
+    let mut at = start(block, 0, block.len())?
     while at < block.len() {
-        let b = block[at]
-        let field = if b & 192 == 192 {
-            // a field of the static table
-            let (i, p) = int_at(block, at, 6)?
-            at = p
-            static_at(st, i)?
-        } else if b & 208 == 80 {
-            // a value for a name of the static table
-            let (i, p) = int_at(block, at, 4)?
-            let (value, p2) = str_at(block, p, 7)?
-            at = p2
-            ((static_at(st, i)?).0, value)
-        } else if b & 224 == 32 {
-            // a name and a value
-            let (name, p) = str_at(block, at, 3)?
-            let (value, p2) = str_at(block, p, 7)?
-            at = p2
-            (name, value)
-        } else {
-            return Err("qpack: the block uses a dynamic table")
-        }
-        total = total + field.0.len() + field.1.len() + 32
+        let (f, next) = field(block, at, block.len())?
+        at = next
+        total = total + f.name.len() + f.value.len() + 32
         if total > max_list {
             return Err("qpack: the header list is larger than {max_list} bytes")
         }
-        fields.push(field)
+        fields.push((f.name, f.value))
     }
     Ok(fields)
+}
+
+// Where the first field is of the block that is `b` from `at` to `to`: after
+// what says which part of a dynamic table it uses, none.
+pub fn start(b: Bytes, at: Int, to: Int) -> Result[Int, Str] {
+    if to - at >= 2 && b[at] == 0 && b[at + 1] == 0 {
+        return Ok(at + 2)
+    }
+    let (inserts, p0) = int_at(b, at, to, 8)?
+    if inserts != 0 {
+        return Err("qpack: the block uses a dynamic table")
+    }
+    let (_, p1) = int_at(b, p0, to, 7)?
+    Ok(p1)
+}
+
+// The field at `at` of a block that ends at `to`, and where the one after it
+// starts: for a reader that needs no list of them.
+pub fn field(b: Bytes, at: Int, to: Int) -> Result[(hpack.Field, Int), Str] {
+    let head = b[at]
+    if head & 192 == 192 {
+        // a field of the static table
+        if head < 255 {
+            return Ok((static_at(head & 63)?, at + 1))
+        }
+        let (i, p) = int_at(b, at, to, 6)?
+        return Ok((static_at(i)?, p))
+    }
+    if head & 208 == 80 {
+        // a value for a name of the static table
+        let (i, p) = int_at(b, at, to, 4)?
+        let named = static_at(i)?
+        let (value, end) = str_at(b, p, to, 7)?
+        return Ok((hpack.with_value(named, value), end))
+    }
+    if head & 224 == 32 {
+        // a name and a value
+        let (name, p) = str_at(b, at, to, 3)?
+        let (value, end) = str_at(b, p, to, 7)?
+        return Ok((hpack.new_field(name, value), end))
+    }
+    Err("qpack: the block uses a dynamic table")
 }
 
 // The block for `fields`. A field the static table holds whole is sent as
@@ -90,17 +107,15 @@ fn find(st: List[(Str, Str)], name: Str, value: Str) -> (Int, Int) {
     (at[0], -1)
 }
 
-fn static_at(st: List[(Str, Str)], i: Int) -> Result[(Str, Str), Str] {
-    match st.get(i) {
-        Some(f) => Ok(f),
-        None => Err("qpack: index {i} is not in the static table"),
-    }
+fn static_at(i: Int) -> Result[hpack.Field, Str] {
+    let fields = static_fields()
+    if i < fields.len() { Ok(fields[i]) } else { Err("qpack: index {i} is not in the static table") }
 }
 
 // An integer whose first byte, at `at`, holds its low `prefix` bits, and
-// where what follows it starts.
-fn int_at(b: Bytes, at: Int, prefix: Int) -> Result[(Int, Int), Str] {
-    if at >= b.len() {
+// where what follows it starts. The block ends at `to`.
+fn int_at(b: Bytes, at: Int, to: Int, prefix: Int) -> Result[(Int, Int), Str] {
+    if at >= to {
         return Err("qpack: the block is cut short")
     }
     let mask = (1 << prefix) - 1
@@ -110,7 +125,7 @@ fn int_at(b: Bytes, at: Int, prefix: Int) -> Result[(Int, Int), Str] {
         return Ok((v, p))
     }
     let mut shift = 0
-    while p < b.len() && shift <= 28 {
+    while p < to && shift <= 28 {
         let x = b[p]
         p = p + 1
         v = v + ((x & 127) << shift)
@@ -119,21 +134,21 @@ fn int_at(b: Bytes, at: Int, prefix: Int) -> Result[(Int, Int), Str] {
             return Ok((v, p))
         }
     }
-    Err(if p < b.len() { "qpack: an integer is too large" } else { "qpack: the block is cut short" })
+    Err(if p < to { "qpack: an integer is too large" } else { "qpack: the block is cut short" })
 }
 
 // A string whose length starts in the low `prefix` bits of the byte at
 // `at`, under the bit that says whether it is Huffman coded.
-fn str_at(b: Bytes, at: Int, prefix: Int) -> Result[(Str, Int), Str] {
-    let (n, p) = int_at(b, at, prefix)?
-    if n > b.len() - p {
+fn str_at(b: Bytes, at: Int, to: Int, prefix: Int) -> Result[(Str, Int), Str] {
+    let mask = (1 << prefix) - 1
+    let (n, p) = if at < to && b[at] & mask < mask { (b[at] & mask, at + 1) } else { int_at(b, at, to, prefix)? }
+    if n > to - p {
         return Err("qpack: a string is cut short")
     }
-    let raw = b.slice(p, p + n)
     if b[at] >> prefix & 1 == 0 {
-        return Ok((raw.to_str(), p + n))
+        return Ok((b.slice(p, p + n).to_str(), p + n))
     }
-    match hpack.unhuffman(raw) {
+    match hpack.unhuffman_at(b, p, p + n) {
         Ok(s) => Ok((s, p + n)),
         Err(_) => Err("qpack: a string's Huffman code is malformed"),
     }
@@ -177,6 +192,12 @@ fn static_names() -> Map[Str, List[Int]] {
         m[st[i].0] = (m.get(st[i].0) ?? []) + [i]
     }
     m
+}
+
+// Its fields, each with its kind.
+@const
+fn static_fields() -> List[hpack.Field] {
+    static_table().map(|f| hpack.new_field(f.0, f.1))
 }
 
 @const

@@ -1,0 +1,13 @@
+{
+  "kind": "out",
+  "file": "http3-raw.lmn",
+  "grants": [
+    "net=127.0.0.1/udp",
+    "listen=127.0.0.1/udp",
+    "fs=@TEST@/tls:ro"
+  ],
+  "args": [],
+  "stdout": "served Ok(())\nget: 200 [content-type=text/plain,content-length=33] GET /hello me - 1 AT []\ncookies: 200 [content-type=text/plain,content-length=39] GET /hello - a=1; b=2 1 AT []\necho: same true\nsmall echo: 200 [content-length=2] hi []\nsizes: 100\ntrailers: 200 [content-type=text/x,x-a=b] data [x-sum=1]\nlong: 503 Some(20000) end\nempty: 204 []  []\nhead: 200 [content-type=text/plain,content-length=5000]  []\npanic: 500 [content-type=text/plain; charset=utf-8,content-length=15] internal error\n []\nbad: 500 [content-type=text/plain; charset=utf-8,content-length=15] internal error\n []\nsilent: 500 [content-type=text/plain; charset=utf-8,content-length=15] internal error\n []\ntwice: 500 [content-type=text/plain; charset=utf-8,content-length=15] internal error\n []\nend: 200 [content-type=application/json]  [x-end=yes]\nmany: 2000\none packet in 7 lost: 1000\na request: answer of HEADERS\nin two pieces: answer of HEADERS\nlarger than a packet: answer of HEADERS\nwith a body: answer of HEADERS\na body in pieces: answer of HEADERS\nan unknown frame first: answer of HEADERS\ntrailers: answer of HEADERS\na good length: answer of HEADERS\na bad length: stream 270\na length and no body: stream 270\na length that is no number: stream 270\nnothing: stream 270\na cut frame: connection 262\nDATA first: connection 261\nSETTINGS on a request: connection 261\na name in upper case: stream 270\na line break: stream 270\na connection header: stream 270\na header before :path: stream 270\nno :path: stream 270\nno :authority: stream 270\nhost for :authority: answer of HEADERS\nanother host: stream 270\na path of no kind: stream 270\na pseudo-header twice: stream 270\na pseudo-header in trailers: stream 270\na dynamic table: connection 512\na static index too large: connection 512\nno SETTINGS: connection 266\nSETTINGS twice: connection 261\ntwo control streams: connection 259\na push stream: connection 259\nQPACK's streams: answer of HEADERS\na stream of an unknown kind: answer of HEADERS\nserved Ok(())\nlarge: 413 [content-type=text/plain; charset=utf-8,content-length=30] the request body is too large\n []\nfew at once: 90\nnever whole: true\nunder way: Ok(200) Ok(Some(\"under way\"))\nafter: true\n",
+  "stderr": "http: GET /panic: handler panicked: no\nhttp: GET /twice: handler panicked: this request already has an answer\n",
+  "exit": 0
+}
