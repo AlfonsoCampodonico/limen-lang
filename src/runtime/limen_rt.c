@@ -5237,6 +5237,7 @@ static WFiber *w_task_start(WFiber *p) {
   if (__atomic_load_n(&t->g->cancelled, __ATOMIC_SEQ_CST)) __atomic_store_n(&f->cancelled, 1, __ATOMIC_RELEASE);
   return f;
 }
+static void w_step_aside(bool stays);   /* each scheduler has its own */
 /* The closure and everything it references become shared before any other
    thread can see them. */
 /* keep: the task's result goes in the group's list (false for a task that returns ()) */
@@ -9979,11 +9980,13 @@ W_RT void w_park_commit(void *p) {
 }
 W_RT void w_park_now(void) { w_park(w_park_commit, w_current()); }
 static void w_yield_after(void *p) { w_ready((WFiber *)p); }
-W_RT void w_yield(void) {
+static void w_step_aside(bool stays) {   /* there is one thread to stay on */
+  (void)stays;
   WFiber *f = w_current();
   if (!f || f->in_cb || f->in_update) return;
   w_park(w_yield_after, f);
 }
+W_RT void w_yield(void) { w_step_aside(false); }
 W_RT void w_wake(WFiber *f) {
   int old = f->park_state;
   f->park_state = W_NOTIFIED;
