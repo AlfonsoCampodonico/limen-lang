@@ -2,12 +2,12 @@
   "kind": "out",
   "file": "std-arena-threads.lmn",
   "grants": [
-    "fs=/proc",
     "net=127.0.0.1",
     "listen=127.0.0.1:0"
   ],
   "args": [],
   "stdout": "steady\n",
   "stderr": "",
-  "exit": 0
+  "exit": 0,
+  "blocks": true
 }

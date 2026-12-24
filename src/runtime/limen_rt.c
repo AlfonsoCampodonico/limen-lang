@@ -16,12 +16,13 @@
    thread ends. The bound is a few MB so that dropping a tree of thousands
    of values and building the next one, as a program reading one JSON
    document after another does, needs no malloc. The sanitizers see every
-   allocation: with them nothing is kept. */
+   allocation: with them nothing is kept, unless W_POOL_ON is given. */
 #define W_POOL_CLASSES 32
 #define W_POOL_KEEP (4 << 20)
 #define W_SPARE_KEEP (8 << 20)
 #define W_SPARE_BATCH 64
-#ifdef LIMEN_BOARD   /* memory is short, and its malloc is quick (limen_board.c) */
+#if defined(W_POOL_ON)   /* as given: test/run.py's "blocks" cases */
+#elif defined(LIMEN_BOARD)   /* memory is short, and its malloc is quick (limen_board.c) */
 #define W_POOL_ON 0
 #elif defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
 #define W_POOL_ON 0
@@ -5256,7 +5257,7 @@ static void *w_monitor(void *arg) {
     if (quiet > W_MONITOR_QUIET) {
       __atomic_store_n(&w_mon_asleep, 1, __ATOMIC_SEQ_CST);
       __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* and the timers and the workers after: whoever changes them looks at it after that */
-      if (w_any_awake()) w_mon_asleep = 0;
+      if (w_any_awake()) __atomic_store_n(&w_mon_asleep, 0, __ATOMIC_SEQ_CST);
       quiet = 0;
       wait = W_NEVER;
       next = __atomic_load_n(&w_tm_main.next, __ATOMIC_SEQ_CST);
