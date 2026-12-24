@@ -584,7 +584,7 @@ fn symbol_hover(d: Doc, occs: List[refs.Occ], off: Int) -> Option[(ast.Span, Str
     }
     let text = text_of(d.a.files, def.span.file)
     match hover.smallest_at(def.span.file, def.span.lo, hover.items(d.a.files, text, def.span.file, st, items)) {
-        Some(sg) => Some((o.span, sg, doc.doc_above(text, text.bytes(), def.span.lo))),
+        Some(sg) => Some((o.span, sg, doc.fenced(doc.doc_above(text, text.bytes(), def.span.lo)))),
         None => None,
     }
 }
@@ -857,7 +857,7 @@ fn module_completions(sv: Server, st: State, d: Doc, name: Str) -> Option[List[m
         },
     }
     let documented = |kind: Int, label: Str, detail: Str, sp: ast.Span| {
-        let dc = doc.doc_above(src, src.bytes(), sp.lo)
+        let dc = doc.fenced(doc.doc_above(src, src.bytes(), sp.lo))
         let base = [("label", jstr(label)), ("kind", jint(kind)), ("detail", jstr(detail))]
         obj(if dc == "" { base } else { base + [("documentation", obj([("kind", jstr("markdown")), ("value", jstr(dc))]))] })
     }
