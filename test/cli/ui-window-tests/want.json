@@ -110,6 +110,27 @@
       ]
     },
     {
+      "name": "ui-places",
+      "run": [
+        "limen",
+        "test",
+        "places.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "1 test, 0 failed"
+      ]
+    },
+    {
+      "name": "ui-folder-check",
+      "run": [
+        "limen",
+        "check",
+        "folder.lmn"
+      ],
+      "exit": 0
+    },
+    {
       "name": "ui-example",
       "run": [
         "limen",

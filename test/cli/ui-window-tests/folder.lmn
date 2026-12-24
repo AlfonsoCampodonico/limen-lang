@@ -1,0 +1,45 @@
+// A folder the user picks in the std `ui` module's dialog, which the program
+// may then read and write, and no other, in a window (test/ui.sh).
+use ui
+
+enum Msg {
+    Pick,
+    Said(Str),
+}
+
+fn picked(on: Ui) -> Str {
+    match ui.open_folder(on, "Open", ["md"]) {
+        Err(e) => "refused {e}",
+        Ok(None) => "nothing",
+        Ok(Some(f)) => {
+            let wrote = f.fs.write("new.md", "written").is_ok()
+            // by its path too, and what is around it still is out of reach
+            let again = on.folder(f.path).read("new.md") ?? "not read"
+            let up = f.path.split("/")
+            let around = on.folder(up.take(up.len() - 1).join("/")).exists("beside.md")
+            "{f.file ?? "-"} {wrote} {again} {around}"
+        },
+    }
+}
+
+fn view(a: List[Str]) -> ui.Node[Msg] { ui.Column([ui.Button("Pick", Pick), ui.Label("{a.len()} said")]) }
+
+fn main(root: Root) -> Result[(), IoError] {
+    let inbox: Chan[Msg] = channel(0)
+    let asks: Chan[()] = channel(1)
+    let closed: Chan[()] = channel(0)
+    let _ = group g until closed.recv() {
+        g.go(|| {
+            while let Some(_) = asks.recv() { inbox.send(Said(picked(root.ui))) }
+        })
+        let _ = ui.run(root.ui, "Folder", [], inbox, view, |mut a: List[Str], m: Msg| match m {
+            Pick => { asks.send(()) },
+            Said(line) => {
+                a.push(line)
+                root.stdout.print(line)
+            },
+        })
+        closed.close()
+    }
+    Ok(())
+}

@@ -284,7 +284,7 @@ fn cap_methods(c: Str, io: types.Ty) -> List[Method] {
         "Foreign" => [m("only", [TStr], TCap("Foreign")), m("allows", [TStr], TBool), m("copy", [TNamed("Handle", []), TInt], TBytes), revocable],
         "Revoker" => [m("revoke", [], TUnit), m("is_revoked", [], TBool)],
         "Signals" => [m("stop_requested", [], TChan(TUnit)), m("on", [TStr], TChan(TUnit))],
-        "Ui" => [m("allows", [TStr], TBool)],
+        "Ui" => [m("allows", [TStr], TBool), m("folder", [TStr], TCap("Fs"))],
         // what a test makes go wrong on its virtual Fs, Net and Listen
         "Faults" => [m("disk_space", [TInt], TUnit), m("fs", [TStr, TStr, TStr], TUnit), m("fs_at", [TInt, TStr], TUnit), m("fs_count", [], TInt), m("refuse", [TStr], TUnit), m("reset", [TStr], TUnit), m("silent", [TStr], TUnit), m("delay", [TStr, millis()], TUnit), m("pieces", [TInt], TUnit), m("clear", [], TUnit)],
         "Root" => [m("args", [], TList(TStr)), m("folder", [TStr], TCap("Fs"))],

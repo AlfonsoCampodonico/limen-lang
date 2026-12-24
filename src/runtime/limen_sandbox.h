@@ -101,6 +101,7 @@ typedef struct {
   int ui;              /* the program shows windows (the ui module) */
   const WFolder *folders; /* more directories; never with exec */
   int nfolders;
+  int picks;           /* the user may add folders while it runs (w_sandbox_widen); never with exec */
 } WSandboxSpec;
 
 /* The programs Exec may start, as files: each granted name resolved as
@@ -554,6 +555,15 @@ static void w_sb_udp(WSbBuf *b, const char *op, const char *end, const WUdpPorts
   }
 }
 
+/* What the user adds while the program runs: the helper that showed the dialog,
+   outside the sandbox, issues a token for the folder (limen_ui_files.h), and
+   taking it in here widens the profile's rules by that folder and no other. */
+#define W_SB_PICKED " (extension \"com.apple.app-sandbox.read-write\")"
+extern int64_t sandbox_extension_consume(const char *token);
+static const char *w_sandbox_widen(const char *token) {
+  return sandbox_extension_consume(token) >= 0 ? NULL : "the system did not let the program into the folder";
+}
+
 static int w_sandbox_enter(const WSandboxSpec *s, char *err, size_t en) {
   char *tmp = s->exec ? w_sb_tmpdir() : NULL;
   /* OpenSSL's trust store may be named by the environment */
@@ -577,7 +587,10 @@ static int w_sandbox_enter(const WSandboxSpec *s, char *err, size_t en) {
   for (int i = 0; i < s->nfolders; i++) if (!s->folders[i].ro) w_sb_subpath(&b, s->folders[i].dir);
   w_sb_subpath(&b, tmp);
   w_sb_subpath(&b, utmp);
+  if (s->picks) w_sb_put(&b, W_SB_PICKED);
   w_sb_put(&b, ")))\n");
+  /* only the helper outside says what more there is, not the program itself */
+  if (s->picks) w_sb_put(&b, "(deny file-issue-extension)\n");
   /* reading contents: system locations, the Fs directory, the temp directory with Exec */
   w_sb_put(&b, "(deny file-read-data (require-not (require-any (literal \"/\")");
   const char *sys[] = { "/usr", "/System", "/Library", "/bin", "/sbin", "/private/etc", "/private/var/db", "/private/var/select",
@@ -588,6 +601,7 @@ static int w_sandbox_enter(const WSandboxSpec *s, char *err, size_t en) {
   for (int i = 0; i < s->nfolders; i++) w_sb_subpath(&b, s->folders[i].dir);
   w_sb_subpath(&b, tmp);
   w_sb_subpath(&b, utmp);
+  if (s->picks) w_sb_put(&b, W_SB_PICKED);
   w_sb_subpath(&b, cert_dir);
   if (cert_file) { w_sb_put(&b, " (literal "); w_sb_str(&b, cert_file); w_sb_put(&b, ")"); }
   if (s->exec) {
@@ -952,8 +966,14 @@ static int w_sandbox_enter(const WSandboxSpec *s, char *err, size_t en) {
   if (b < 0) return -1;
   return (a == 0 && b == 0) ? 0 : 1;
 }
+static const char *w_sandbox_widen(const char *token) {
+  (void)token;
+  return "Linux's sandbox takes no more folders once a program runs (--no-sandbox goes without it)";
+}
 
 #else
+
+static const char *w_sandbox_widen(const char *token) { (void)token; return "there are no more folders here"; }
 
 static int w_sandbox_enter(const WSandboxSpec *s, char *err, size_t en) {
   (void)s; (void)err; (void)en;
@@ -1048,16 +1068,17 @@ static pthread_mutex_t w_fs_top_mu = PTHREAD_MUTEX_INITIALIZER;
 static char *w_fs_top_path;
 static int w_fs_top_cached = -1;
 /* those of the other granted directories, each opened once */
-static struct { char *path; int fd; } *w_fs_tops;
-static int w_fs_ntops;
+typedef struct WFsTop { struct WFsTop *next; char *path; int fd; } WFsTop;
+static WFsTop *w_fs_tops;   /* only ever added to, one at a time */
 static void w_fs_top_more(const char *dir) {
-  w_fs_tops = realloc(w_fs_tops, sizeof *w_fs_tops * (size_t)(w_fs_ntops + 1));
-  if (!w_fs_tops) w_sb_oom();
-  w_fs_tops[w_fs_ntops].path = w_sb_strndup(dir, strlen(dir));
-  w_fs_tops[w_fs_ntops++].fd = open(dir, W_FS_DIRFLAGS);
+  WFsTop *t = (WFsTop *)w_sb_alloc(sizeof *t);
+  t->path = w_sb_strndup(dir, strlen(dir));
+  t->fd = open(dir, W_FS_DIRFLAGS);
+  t->next = w_fs_tops;
+  __atomic_store_n(&w_fs_tops, t, __ATOMIC_RELEASE);
 }
 static int w_fs_top_fd(const char *top) {
-  for (int i = 0; i < w_fs_ntops; i++) if (w_fs_tops[i].fd >= 0 && strcmp(w_fs_tops[i].path, top) == 0) return w_fs_tops[i].fd;
+  for (WFsTop *t = __atomic_load_n(&w_fs_tops, __ATOMIC_ACQUIRE); t; t = t->next) if (t->fd >= 0 && strcmp(t->path, top) == 0) return t->fd;
   pthread_mutex_lock(&w_fs_top_mu);
   if (!w_fs_top_path || strcmp(w_fs_top_path, top) != 0) {
     int fd = open(top, W_FS_DIRFLAGS);
