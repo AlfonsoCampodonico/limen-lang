@@ -22,7 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct { void (*help)(const char *name); void (*files)(void); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); } WUiHooks;
+typedef struct { void (*help)(const char *name); void (*files)(const char *(*picked)(const char *token, const char *dir)); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); } WUiHooks;
 extern const WUiHooks *w_ui_hooks;
 #define UI_NO_HELPER   // iOS shows its dialogs for the program itself
 #include "limen_ui_files.h"
@@ -74,7 +74,7 @@ static UIImage *ui_icon(NSString *names) {
   return [UIImage systemImageNamed:[names componentsSeparatedByString:@" "].firstObject];
 }
 // a place's title without the tabs that say how far in it is
-static NSString *ui_flat(NSString *s) { return [s stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"\t\x02\x03\x04"]]; }
+static NSString *ui_flat(NSString *s) { return [s stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"\t\x02\x03\x04\x05"]]; }
 
 // ---------- windows ----------
 
@@ -1629,6 +1629,7 @@ static void ui_choose(char kind, NSString *name, NSArray<UTType *> *types, void 
 int64_t limen_ui_pick(const char *kind, const char *title, const char *name, const char *kinds) {
   (void)title;   // iOS's dialogs have none
   static pthread_mutex_t turn = PTHREAD_MUTEX_INITIALIZER;   // one dialog at a time
+  if (kind[0] == 'd') return ui_files_keep('e', -1, strdup("a folder cannot be picked on iOS yet"));
   @autoreleasepool {
     char k = kind[0];
     NSMutableArray<UTType *> *types = [NSMutableArray array];
@@ -1750,6 +1751,7 @@ char **limen_app_args(int *argc, char **argv) {
 }
 static void ui_connect(int sandboxed) { (void)sandboxed; }
 static void ui_nothing(void) {}
+static void ui_no_files(const char *(*picked)(const char *token, const char *dir)) { (void)picked; }
 static void ui_help(const char *name) { (void)name; }
 static jmp_buf ui_out;
 static void ui_run(void) {
@@ -1773,5 +1775,5 @@ static void ui_done(void) {
   pthread_cond_signal(&ui_cv);
   pthread_mutex_unlock(&ui_mu);
 }
-static const WUiHooks ui_hooks = { ui_help, ui_nothing, ui_connect, ui_run, ui_done };
+static const WUiHooks ui_hooks = { ui_help, ui_no_files, ui_connect, ui_run, ui_done };
 __attribute__((constructor)) static void ui_register(void) { w_ui_hooks = &ui_hooks; }

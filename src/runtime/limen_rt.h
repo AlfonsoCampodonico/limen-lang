@@ -1591,14 +1591,17 @@ extern WFiber *w_main_fiber;
    Linux `connect` does to reach screen readers (limen_ui_reader.h) and to
    follow the desktop's style (limen_ui_style.h): each
    helper is named W_UI_HELP and what it is for, and there `help` does the
-   work and does not return. Under `ui=window`, `connect` runs before the
+   work and does not return. `picked` is for a folder the user picked while the
+   program runs: it widens the sandbox by it, with what the helper gave for
+   that, and gives NULL or what went wrong. Under `ui=window`, `connect` runs before the
    sandbox is entered, `loop` on the process's first thread, which macOS
    keeps for windows, while Limen's tasks run on others; `loop` returns after
    `done`. */
-typedef struct { void (*help)(const char *name); void (*files)(void); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); } WUiHooks;
+typedef struct { void (*help)(const char *name); void (*files)(const char *(*picked)(const char *token, const char *dir)); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); } WUiHooks;
 extern const WUiHooks *w_ui_hooks;
 #define W_UI_HELP "limen-ui-"
 W_RT bool Cap_ui_allows(WCap *c, WStr *what);
+W_RT WCap *Cap_ui_folder(WCap *c, WStr *path);
 #ifndef LIMEN_ONE
 extern struct sigaction w_old_segv, w_old_bus;
 W_RT void w_stack_fault(int sig, siginfo_t *si, void *uc);

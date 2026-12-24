@@ -147,6 +147,15 @@ static void act(const char *c) {
     } else [t doCommandBySelector:@selector(cancelOperation:)];
     return;
   }
+  if (c[0] == 'l') {   // the sidebar's place N: "lN" its menu, "loN" the pointer over it, "liN" line N of the menu that is up
+    LimenWin *w = ui_win_of(ui_window);
+    if (c[1] == 'i') { NSMenuItem *it = ui_popped ? line(ui_popped, atoi(c + 2)) : nil; if (!it) { fprintf(stderr, "ui drive: no line %s\n", c + 2); return; } [ui_popped cancelTracking]; [it.menu performActionForItemAtIndex:[it.menu indexOfItem:it]]; return; }
+    LimenLine *v = [w.side viewAtColumn:0 row:atoi(c + (c[1] == 'o' ? 2 : 1)) makeIfNecessary:YES];
+    [v hover:YES];
+    if (c[1] != 'o') [v.dots performClick:nil];
+    return;
+  }
+  if (c[0] == 's' && ui_is_section(ui_win_of(ui_window).places[(NSUInteger)atoi(c + 1) * 3 + 1])) { [ui_win_of(ui_window) press:atoi(c + 1)]; return; }
   if (c[0] == 's') {
     [ui_wins[@0].side selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)atoi(c + 1)] byExtendingSelection:NO];
     return;
