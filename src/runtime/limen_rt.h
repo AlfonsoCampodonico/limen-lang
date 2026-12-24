@@ -1241,10 +1241,12 @@ struct WCap {
   char *alpn; int nalpn;         /* Listen: the protocols its TLS listeners agree on (`offering`), in ALPN's wire form, or NULL */
   WRevoke *rv;                   /* the switch that can withdraw it (Revoker: its own), or NULL */
   void *to;                      /* UdpPeer: its WUdpTo */
+  void *train;                   /* UdpConn, UdpListener: its WUdpTrain once QUIC runs over it, or NULL */
   WCap *rnext, *rprev;           /* a socket with a switch: in w_revocable_socks, closed at revoke */
 };
 W_RT WCap *cap_new(int kind);
 W_RT void w_sock_release_fd(int fd);
+W_RT void w_udp_train_free(void *p);
 W_RT void w_tls_release(WCap *c);
 static inline WCap *Cap_dup(WCap *c) { w_rc_inc(&c->rc); return c; }
 static inline void Cap_share(WCap *c) { w_rc_share(&c->rc); }
@@ -2078,6 +2080,10 @@ W_RT char *w_alpn_wire(L_Str *protos, int *n, const char **err);
 W_RT WIo Cap_conn_start_tls(WCap *c, WStr *host);
 W_RT WIo Cap_fs_read_at(WCap *fs, WStr *rel, int64_t off, int64_t n);
 W_RT WStr *w_crypto(int64_t op, WStr *a, WStr *b, WStr *c, WStr *d);
+W_TLS_FN WStr *w_quic_seal(WStr *keys, int64_t pn, int64_t from, int64_t at, int64_t pl, WStr *buf);
+W_TLS_FN WStr *w_quic_open(WStr *keys, WStr *d, int64_t from, int64_t at, int64_t end, int64_t largest, int64_t phase);
+W_RT WStr *w_udp_train(WCap *c, WStr *s, int64_t seg);
+W_RT int64_t w_udp_same(WCap *a, WCap *b);
 W_RT WStr *w_quic(WCap *s, int64_t op, int64_t id, int64_t level, WStr *a, WStr *b, WStr *c);
 /* `--profile`: a sampling CPU profile. Every function counts its calls and
    says it is the thread's current one (W_PROF, at its start, restored as it

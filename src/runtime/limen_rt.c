@@ -2082,7 +2082,7 @@ W_RT void w_dyn_own(WDyn **d, const WElem *e) {
   *d = n;
 }
 W_RT WCap *cap_new(int kind) { WCap *c = (WCap *)w_alloc_k(sizeof(WCap), WK_CAP); memset(c, 0, sizeof *c); c->rc = 1; c->kind = kind; c->fd = -1; return c; }
-W_RT void Cap_release(WCap *c) { if (c->rv) w_rv_release(c); for (int i = 0; i < c->nhosts; i++) free(c->hosts[i]); free(c->hosts); free(c->root); free(c->alpn); if (c->tls) w_tls_release(c); if (c->client) w_tls_client_drop(c->client); if (c->to) w_udp_to_free(c->to); if (c->fd >= 0) w_sock_release_fd(c->fd); w_free(c); }
+W_RT void Cap_release(WCap *c) { if (c->rv) w_rv_release(c); for (int i = 0; i < c->nhosts; i++) free(c->hosts[i]); free(c->hosts); free(c->root); free(c->alpn); if (c->tls) w_tls_release(c); if (c->client) w_tls_client_drop(c->client); if (c->to) w_udp_to_free(c->to); if (c->train) w_udp_train_free(c->train); if (c->fd >= 0) w_sock_release_fd(c->fd); w_free(c); }
 W_RT void Cap_drop(WCap *c) { if (w_rc_dec(&c->rc)) Cap_release(c); }
 W_RT void Cap_show(WBuf *b, WCap *c, bool top) {
   (void)top;
@@ -7025,21 +7025,70 @@ W_RT WIo Cap_listen_udp(WCap *l, WStr *addr) {
   c->port = port;
   return io_ok_ptr(c);
 }
+#if defined(__linux__) && !defined(UDP_GRO)
+#define UDP_GRO 104
+#endif
+/* Datagrams of one sender that Linux gives in one piece, of seg bytes each
+   but for the last: a socket QUIC runs over asks for them (w_udp_whole), and
+   each receive takes the next. */
+typedef struct { pthread_mutex_t mu; int64_t at, len, seg; WUdpTo from; char buf[65536]; } WUdpTrain;
+W_RT void w_udp_train_free(void *p) { pthread_mutex_destroy(&((WUdpTrain *)p)->mu); free(p); }
+/* recvfrom for such a socket: as it, but that *s is the datagram. */
+static ssize_t w_udp_next(WUdpTrain *t, int fd, WUdpTo *from, WStr **s) {
+  pthread_mutex_lock(&t->mu);
+  if (t->at >= t->len) {
+    struct iovec v = { t->buf, sizeof t->buf };
+    union { char b[CMSG_SPACE(sizeof(int))]; struct cmsghdr h; } u;
+    struct msghdr m;
+    memset(&m, 0, sizeof m);
+    m.msg_name = &t->from.to; m.msg_namelen = sizeof t->from.to;
+    m.msg_iov = &v; m.msg_iovlen = 1; m.msg_control = u.b; m.msg_controllen = sizeof u.b;
+    ssize_t n = recvmsg(fd, &m, 0);
+    if (n < 0) { int e = errno; pthread_mutex_unlock(&t->mu); errno = e; return n; }
+    t->from.len = m.msg_namelen;
+    t->at = 0; t->len = t->seg = n;
+#ifdef __linux__
+    for (struct cmsghdr *h = CMSG_FIRSTHDR(&m); h; h = CMSG_NXTHDR(&m, h))
+      if (h->cmsg_level == IPPROTO_UDP && h->cmsg_type == UDP_GRO) {
+        int g;
+        memcpy(&g, CMSG_DATA(h), sizeof g);
+        if (g > 0) t->seg = g;
+      }
+#endif
+  }
+  ssize_t n = (ssize_t)(t->len - t->at < t->seg ? t->len - t->at : t->seg);
+  *s = Str_from(t->buf + t->at, n);
+  if (from) { from->len = t->from.len; from->to = t->from.to; }
+  t->at += n;
+  pthread_mutex_unlock(&t->mu);
+  return n;
+}
 /* The next datagram, whole: the buffer holds the largest there is. With
    `from`, its sender's address. */
 static WIo w_udp_recv(WCap *c, WUdpTo *from, int64_t at, int64_t ms) {
   int fd = w_sock_enter(c);
   if (fd < 0) return io_err(2, "socket is closed");
-  char *buf = (char *)w_raw(65536);
   int held = 0, cancelled = 0;
   WIo r;
   for (;;) {
-    if (from) from->len = sizeof from->to;
-    ssize_t n = from ? recvfrom(fd, buf, 65536, 0, &from->to.a, &from->len) : recv(fd, buf, 65536, 0);
-    int e = errno;
+    WUdpTrain *t = (WUdpTrain *)__atomic_load_n(&c->train, __ATOMIC_ACQUIRE);
+    WStr *s = NULL;
+    ssize_t n;
+    int e;
+    if (t) {
+      n = w_udp_next(t, fd, from, &s);
+      e = errno;
+    } else {
+      /* the thread's own buffer: a waiting task holds none */
+      char *buf = w_read_buf();
+      if (from) from->len = sizeof from->to;
+      n = from ? recvfrom(fd, buf, W_READ_BYTES, 0, &from->to.a, &from->len) : recv(fd, buf, W_READ_BYTES, 0);
+      e = errno;
+      if (n >= 0) s = Str_from(buf, n);
+    }
     /* a closed socket reads as an empty datagram */
-    if (w_sock_closing(c)) { r = io_err(2, "socket is closed"); break; }
-    if (n >= 0) { r = io_ok(Str_from(buf, n)); break; }
+    if (w_sock_closing(c)) { if (s) Str_drop(s); r = io_err(2, "socket is closed"); break; }
+    if (n >= 0) { r = io_ok(s); break; }
     if (e == EINTR) continue;
     if (e != EAGAIN && e != EWOULDBLOCK) { r = io_err(2, strerror(e)); break; }
     if (at && __atomic_exchange_n(&c->poked, 0, __ATOMIC_SEQ_CST)) { r = w_timed_out(ms); break; }
@@ -7048,7 +7097,6 @@ static WIo w_udp_recv(WCap *c, WUdpTo *from, int64_t at, int64_t ms) {
     if (wr == -4) { r = w_timed_out(ms); break; }
     if (wr < 0) { r = io_err(2, "another task is already receiving on this socket"); break; }
   }
-  free(buf);
   w_sock_unclaim(&c->reading, held);
   w_sock_leave(c);
   if (cancelled) w_cancel_unwind();
@@ -7100,8 +7148,84 @@ W_RT WIo Cap_udp_send(WCap *c, WStr *s) {
   if (cancelled) w_cancel_unwind();
   return r;
 }
+#if defined(__linux__) && !defined(UDP_SEGMENT)
+#define UDP_SEGMENT 103
+#endif
+/* Several datagrams for one peer (a UdpPeer, or the one a UdpConn is
+   connected to): s in pieces of seg bytes, the last one with what is left.
+   Linux takes them in one call, up to 64 and what one IP packet holds, and
+   splits them itself, as late as it can; elsewhere, and where the interface
+   does not take that, each goes by itself. Empty, or why one was not sent;
+   the ones after it are tried all the same, but for a refused connection. */
+W_RT WStr *w_udp_train(WCap *c, WStr *s, int64_t seg) {
+  WUdpTo *to = (WUdpTo *)c->to;
+  WCap *sock = to ? to->via : c;
+  int fd = w_sock_enter(sock);
+  if (fd < 0) return Str_from("socket is closed", 16);
+  int cancelled = 0, full = 0, why = 0;
+  static int no_trains;
+  bool train = !__atomic_load_n(&no_trains, __ATOMIC_RELAXED);
+  if (seg <= 0) seg = s->len > 0 ? s->len : 1;
+  for (int64_t at = 0; at < s->len;) {
+    int64_t n = s->len - at < seg ? s->len - at : seg;
+    ssize_t r;
+#ifdef __linux__
+    int64_t most = 65000 / seg < 64 ? 65000 / seg : 64;
+    if (train && most > 1 && s->len - at > seg) {
+      n = s->len - at < most * seg ? s->len - at : most * seg;
+      struct iovec v = { s->data + at, (size_t)n };
+      union { char b[CMSG_SPACE(sizeof(uint16_t))]; struct cmsghdr h; } u;
+      memset(&u, 0, sizeof u);
+      struct msghdr m;
+      memset(&m, 0, sizeof m);
+      if (to) { m.msg_name = &to->to.a; m.msg_namelen = to->len; }
+      m.msg_iov = &v; m.msg_iovlen = 1; m.msg_control = u.b; m.msg_controllen = sizeof u.b;
+      struct cmsghdr *h = CMSG_FIRSTHDR(&m);
+      h->cmsg_level = IPPROTO_UDP; h->cmsg_type = UDP_SEGMENT; h->cmsg_len = CMSG_LEN(sizeof(uint16_t));
+      uint16_t g = (uint16_t)seg;
+      memcpy(CMSG_DATA(h), &g, sizeof g);
+      r = sendmsg(fd, &m, 0);
+    } else
+#endif
+    r = to ? sendto(fd, s->data + at, (size_t)n, 0, &to->to.a, to->len) : send(fd, s->data + at, (size_t)n, 0);
+    int e = errno;
+    if (r >= 0) { at += n; full = 0; continue; }
+    if (w_sock_closing(sock)) { w_sock_leave(sock); return Str_from("socket is closed", 16); }
+    if (e == EINTR) continue;
+    if (e == EAGAIN || e == EWOULDBLOCK || (e == ENOBUFS && ++full <= 1000)) {
+      int wr = e == ENOBUFS ? w_nap(1) : w_wait_fd(fd, 1);
+      if (wr == -1) wr = w_nap(1);   /* another task waits to send: after it */
+      if (wr == -2) { cancelled = 1; break; }
+      if (wr < 0) { why = e; break; }
+      continue;
+    }
+    if (e == ECONNREFUSED) { why = e; break; }
+    if (n > seg) {
+      /* one of them may be too large for the path, or none of them can go
+         like this: from here on each by itself */
+      if (e == EIO || e == ENOPROTOOPT || e == EOPNOTSUPP) __atomic_store_n(&no_trains, 1, __ATOMIC_RELAXED);
+      train = false;
+      continue;
+    }
+    why = e;
+    at += n;
+  }
+  w_sock_leave(sock);
+  if (cancelled) w_cancel_unwind();
+  if (!why) return Str_from("", 0);
+  const char *m = strerror(why);
+  return Str_from(m, (int64_t)strlen(m));
+}
 /* `ip:port` or `[ipv6]:port`; an IPv4 sender that a `[::]` listener heard
    from is shown as IPv4 */
+/* whether two peers of one socket are at the same address and port */
+W_RT int64_t w_udp_same(WCap *a, WCap *b) {
+  WUdpTo *x = (WUdpTo *)a->to, *y = (WUdpTo *)b->to;
+  if (x->to.a.sa_family != y->to.a.sa_family) return 0;
+  if (x->to.a.sa_family == AF_INET6)
+    return x->to.v6.sin6_port == y->to.v6.sin6_port && !memcmp(&x->to.v6.sin6_addr, &y->to.v6.sin6_addr, sizeof x->to.v6.sin6_addr);
+  return x->to.v4.sin_port == y->to.v4.sin_port && x->to.v4.sin_addr.s_addr == y->to.v4.sin_addr.s_addr;
+}
 W_RT WStr *Cap_udp_address(WCap *peer) {
   WUdpTo *to = (WUdpTo *)peer->to;
   char ip[INET6_ADDRSTRLEN] = "", m[INET6_ADDRSTRLEN + 16];
@@ -7273,6 +7397,33 @@ W_RT WStr *w_crypto(int64_t op, WStr *a, WStr *b, WStr *c, WStr *d) {
   free(out);
   return s;
 }
+/* A QUIC packet protected: buf from `from` on is its header, with the last pl
+   bytes the packet number pn, at `at`, its payload, and 16 bytes of room for
+   the tag. It is done in place when nobody else holds buf, which then comes
+   back as it is, and in a copy otherwise. Empty when it cannot be. */
+W_TLS_FN WStr *w_quic_seal(WStr *keys, int64_t pn, int64_t from, int64_t at, int64_t pl, WStr *buf) {
+  if (from < 0 || at < from || at > buf->len) return Str_from("", 0);
+  WStr *b = w_rc_unique(&buf->rc) ? Str_dup(buf) : Str_from(buf->data, buf->len);
+  if (vquic_seal((const unsigned char *)keys->data, (size_t)keys->len, (uint64_t)pn, (unsigned char *)b->data + from, (size_t)(b->len - from), (size_t)(at - from), (int)pl) == 0) return b;
+  Str_drop(b);
+  return Str_from("", 0);
+}
+/* The packet in d from `from` to `end` opened, its number at `at`: a byte
+   that is 0, its first byte, its number in 8 bytes and its payload; or a byte
+   1 when it does not open, or 2 when it is of the other key phase (see
+   vquic_open). */
+W_TLS_FN WStr *w_quic_open(WStr *keys, WStr *d, int64_t from, int64_t at, int64_t end, int64_t largest, int64_t phase) {
+  if (from < 0 || at < from || end < at || end > d->len) return Str_from("\1", 1);
+  WStr *s = Str_new(end - from + 10);
+  unsigned char *o = (unsigned char *)s->data;
+  uint64_t pn = 0; size_t n = 0;
+  int r = vquic_open((const unsigned char *)keys->data, (size_t)keys->len, (const unsigned char *)d->data + from, (size_t)(end - from), (size_t)(at - from), largest, (int)phase, o + 1, &pn, o + 10, &n);
+  o[0] = (unsigned char)r;
+  w_store(s->data + 2, pn, 8, true);
+  s->len = r == 0 ? (int64_t)n + 10 : 1;
+  s->data[s->len] = 0;
+  return s;
+}
 /* The quic module's runtime helper: the TLS handshakes of the connection
    over a UdpConn, or of those over a UdpListener, told apart by id (see
    limen_tls.h). op 1 starts a client's (a: the host to check the server
@@ -7290,9 +7441,18 @@ static WStr *w_status(int bad, const void *p, size_t n) {
   if (n) memcpy(s->data + 1, p, n);
   return s;
 }
-/* datagrams go out whole or not at all (RFC 9000, section 14) */
-static void w_udp_whole(int fd) {
+/* datagrams go out whole or not at all (RFC 9000, section 14), and may come
+   several at a time */
+static void w_udp_whole(WCap *c, int fd) {
   int one = 1;
+#ifdef __linux__
+  if (!c->train && setsockopt(fd, IPPROTO_UDP, UDP_GRO, &one, sizeof one) == 0) {
+    WUdpTrain *t = (WUdpTrain *)w_raw(sizeof *t);
+    pthread_mutex_init(&t->mu, NULL);
+    t->at = t->len = t->seg = 0;
+    __atomic_store_n(&c->train, t, __ATOMIC_RELEASE);
+  }
+#endif
 #if defined(IP_MTU_DISCOVER) && defined(IP_PMTUDISC_PROBE)
   int probe = IP_PMTUDISC_PROBE;
   setsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &probe, sizeof probe);
@@ -7349,7 +7509,7 @@ W_RT WStr *w_quic(WCap *s, int64_t op, int64_t id, int64_t level, WStr *a, WStr 
       memcpy(h, a->data, (size_t)a->len); h[a->len] = 0;
       s->tls = vquic_client((VTlsClient *)s->client, h, (const unsigned char *)b->data, (size_t)b->len, (const unsigned char *)c->data, (size_t)c->len, err, sizeof err);
     }
-    if (!err[0]) w_udp_whole(fd);
+    if (!err[0]) w_udp_whole(s, fd);
   } else if (!s->tls) snprintf(err, sizeof err, "quic: the socket has no handshake");
   else if (op == 3 && server) (void)vquic_accept((VQuicServer *)s->tls, id, (const unsigned char *)c->data, (size_t)c->len, err, sizeof err);
   else if (op == 4 && server) vquic_free(vquic_find((VQuicServer *)s->tls, id, 1));
@@ -7456,6 +7616,12 @@ W_RT WStr *w_crypto(int64_t op, WStr *a, WStr *b, WStr *c, WStr *d) {
   (void)op; (void)a; (void)b; (void)c; (void)d;
   const char *m = "crypto: this program was built without OpenSSL";
   WStr *s = Str_new((int64_t)strlen(m) + 1); s->data[0] = 1; memcpy(s->data + 1, m, strlen(m)); return s;
+}
+W_RT WStr *w_quic_seal(WStr *keys, int64_t pn, int64_t from, int64_t at, int64_t pl, WStr *buf) {
+  (void)keys; (void)pn; (void)from; (void)at; (void)pl; (void)buf; return Str_from("", 0);
+}
+W_RT WStr *w_quic_open(WStr *keys, WStr *d, int64_t from, int64_t at, int64_t end, int64_t largest, int64_t phase) {
+  (void)keys; (void)d; (void)from; (void)at; (void)end; (void)largest; (void)phase; return Str_from("\1", 1);
 }
 W_RT WStr *w_quic(WCap *u, int64_t op, int64_t id, int64_t level, WStr *a, WStr *b, WStr *c) {
   (void)u; (void)op; (void)id; (void)level; (void)a; (void)b; (void)c;
@@ -10286,6 +10452,11 @@ W_REFUSE(WIo, Cap_udp_recv_from_within, (WCap *c, WCap *clock, int64_t ms))
 W_REFUSE(WIo, Cap_udp_send, (WCap *c, WStr *s))
 W_REFUSE(WStr *, Cap_udp_address, (WCap *peer))
 W_REFUSE(void, w_udp_to_free, (void *to))
+W_REFUSE(void, w_udp_train_free, (void *p))
+W_REFUSE(WStr *, w_quic_seal, (WStr *keys, int64_t pn, int64_t from, int64_t at, int64_t pl, WStr *buf))
+W_REFUSE(WStr *, w_quic_open, (WStr *keys, WStr *d, int64_t from, int64_t at, int64_t end, int64_t largest, int64_t phase))
+W_REFUSE(int64_t, w_udp_same, (WCap *a, WCap *b))
+W_REFUSE(WStr *, w_udp_train, (WCap *c, WStr *s, int64_t seg))
 W_REFUSE(WStr *, w_quic, (WCap *u, int64_t op, int64_t id, int64_t level, WStr *a, WStr *b, WStr *c))
 W_REFUSE(void, w_tls_release, (WCap *c))
 /* a C call that blocks blocks the program: there is one thread. One that can
