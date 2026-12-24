@@ -48,6 +48,28 @@ Description: small compiled language where I/O needs a capability
  programs through capabilities it was handed. Release builds go through a C
  compiler.
 CTL
+# The limen just made runs, and builds, a program with tasks. On a Mac the
+# amd64 one goes through Rosetta, which found what no x86-64 machine shows.
+mkdir -p /tmp/try && cd /tmp/try
+cat > hello.lmn <<'LMN'
+fn main(root: Root) {
+    group g {
+        for i in 0..<100 {
+            g.go(|| root.clock.sleep(20ms))
+        }
+    }
+    root.stdout.print("hello, limen")
+}
+LMN
+limen="$root/usr/bin/limen"
+[ "$("$limen" run --no-sandbox hello.lmn)" = "hello, limen" ] || { echo "deb.sh: limen run failed" >&2; exit 1; }
+for how in "" --dev; do
+  # shellcheck disable=SC2086
+  "$limen" build $how hello.lmn -o hello >/dev/null || { echo "deb.sh: limen build $how failed" >&2; exit 1; }
+  [ "$(./hello --no-sandbox)" = "hello, limen" ] || { echo "deb.sh: the program of limen build $how failed" >&2; exit 1; }
+done
+echo "ok: limen run and build work on $arch"
+cd /
 # xz, not Ubuntu's zstd: apt_index.py reads it with any Python 3
 dpkg-deb -Zxz --build --root-owner-group "$root" "/out/limen_${v}_${arch}.deb"
 mkdir -p "/tmp/limen-$v/bin" && cp "$root/usr/bin/limen" "$root/usr/bin/limen-lsp" "/tmp/limen-$v/bin/" && cp /src/LICENSE-MIT /src/LICENSE-APACHE "/tmp/limen-$v/"
