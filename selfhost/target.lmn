@@ -24,7 +24,8 @@
 //
 // Libraries besides the C library come from $LIMEN_TARGET_LIBS/NAME/include
 // and lib, NAME the target's. OpenSSL, when it is not there, is one built
-// for the target that the compiler downloads (`openssl`).
+// for the target that the compiler downloads (`openssl`), and SQLite one it
+// compiles from source (`sqlite`).
 use board
 use fetched
 use hash
@@ -137,19 +138,22 @@ pub fn sqlite_source() -> Str {
     "libsqlite3-sys-0.41.0/sqlite3"
 }
 
-// SQLite for WebAssembly, compiled from its own source by the target's
-// compiler: SQLite 3.55.0's sqlite3.c and sqlite3.h as the Rust package
-// libsqlite3-sys has them. WebAssembly has no threads and no libraries to
-// load while it runs; SQLite leaves out WAL there by itself.
+// SQLite for a target whose C libraries have none, compiled from its own
+// source by the target's compiler: SQLite 3.55.0's sqlite3.c and sqlite3.h
+// as the Rust package libsqlite3-sys has them. WebAssembly has no threads;
+// SQLite leaves out WAL there by itself. Elsewhere it is an archive, so a
+// program that never calls SQLite does not have it.
 pub fn sqlite(self: Target) -> fetched.Library {
-    let flags = ["-Os", "-w", "-DSQLITE_THREADSAFE=0", "-DSQLITE_OMIT_LOAD_EXTENSION", "-DSQLITE_ENABLE_FTS5", "-DSQLITE_ENABLE_MATH_FUNCTIONS", "-DSQLITE_ENABLE_RTREE", "-D_WASI_EMULATED_GETPID"]
+    let (wasm, common) = (self.is_wasm(), ["-w", "-DSQLITE_OMIT_LOAD_EXTENSION", "-DSQLITE_ENABLE_FTS5", "-DSQLITE_ENABLE_MATH_FUNCTIONS", "-DSQLITE_ENABLE_RTREE"])
+    let flags = common + if wasm { ["-Os", "-DSQLITE_THREADSAFE=0", "-D_WASI_EMULATED_GETPID"] } else { ["-O2", "-DSQLITE_THREADSAFE=1", "-DSQLITE_ENABLE_COLUMN_METADATA", "-DHAVE_USLEEP=1"] }
+    let compile = |dir: Str| self.cc + flags + ["-c", "-o", dir + "/sqlite3.o", "{dir}/{sqlite_source()}/sqlite3.c"]
     fetched.Library {
         what: "SQLite 3.55.0",
         name: "sqlite-" + hash.md5_hex((self.cc + flags).join(" ").to_bytes()).slice(0, 8),
         url: "https://static.crates.io/crates/libsqlite3-sys/libsqlite3-sys-0.41.0.crate",
         sha256: "7afda52a0fe64b054cb7027592478e1121f85e3a81cb767e9920eeb4578572aa",
-        make: |dir| [self.cc + flags + ["-c", "-o", dir + "/sqlite3.o", "{dir}/{sqlite_source()}/sqlite3.c"]],
-        file: "sqlite3.o",
+        make: |dir| [compile(dir)] + if wasm { [] } else { [["zig", "ar", "rcs", dir + "/libsqlite3.a", dir + "/sqlite3.o"]] },
+        file: if wasm { "sqlite3.o" } else { "libsqlite3.a" },
     }
 }
 

@@ -16,7 +16,7 @@
 //   readlink      where /var/db/xcode_select_link points (macOS): that link
 //                 is outside any Fs grant
 //   pkg-config    finds OpenSSL, for a program that may use TLS
-//   curl, tar     get a target's OpenSSL (fetched.lmn)
+//   curl, tar     get a target's OpenSSL and SQLite (fetched.lmn)
 //
 // and reads these variables through the Env: CC, PATH, LIMEN_CACHE,
 // XDG_CACHE_HOME, HOME, DEVELOPER_DIR, LIMEN_OPENSSL, and those the key
@@ -254,8 +254,35 @@ pub fn prepare(self: Setting, fs: Fs, exec: Exec, c_text: Str, tls_text: Str) ->
 // but the platform's backend, compiled here (ui_flags), and a static
 // target's programs have an allocator before the C library's.
 fn link_flags(self: Builder, libs: List[Str]) -> Result[List[Str], Str] {
-    let plain = self.allocator()? + libs.filter(|l| l != "c" && l != ui_lib()).map(|l| "-l" + l)
+    let sqlite = if libs.contains("sqlite3") { self.sqlite()? } else { "" }
+    let plain = self.allocator()? + libs.filter(|l| l != "c" && l != ui_lib()).map(|l| if l == "sqlite3" { sqlite } else { "-l" + l })
     if libs.contains(ui_lib()) { self.ui_flags().map(|fs| fs + plain) } else { Ok(plain) }
+}
+
+// The SQLite a build for a target compiles: None when LIMEN_TARGET_LIBS has
+// one, when LIMEN_TARGET_CC names the compiler, which may find its own, and
+// for Apple's compiler, whose SDK has one.
+fn own_sqlite(self: Setting, fs: Fs) -> Option[fetched.Library] {
+    let t = self.target?
+    let there = |file: Str| t.root != "" && fs.exists(self.in_fs(t.root + "/" + file))
+    let given = ["include/sqlite3.h", "lib/libsqlite3.a", "lib/libsqlite3.so"].any(there)
+    if t.cc[0] == "zig" && t.chosen && !given { Some(t.sqlite()) } else { None }
+}
+
+// How a program links SQLite: a target's own archive, gotten and compiled
+// the first time, or the library the C compiler finds.
+fn sqlite(self: Builder) -> Result[Str, Str] {
+    let n = self.setting
+    match n.own_sqlite(self.fs) {
+        Some(lib) => match n.store(self.fs) {
+            Some(s) => {
+                s.get(self.fs, self.exec, lib, self.nonce, self.say)?
+                Ok(paths.concat(s.dir(lib), lib.file))
+            },
+            None => Err("limen: this program uses SQLite, and there is no cache directory to keep {lib.what} in: set LIMEN_CACHE or HOME, or LIMEN_TARGET_LIBS to where the target's SQLite is\n"),
+        },
+        None => Ok("-lsqlite3"),
+    }
 }
 
 // The allocator of a static Linux target (src/runtime/mimalloc.c), compiled
@@ -3150,6 +3177,7 @@ pub fn explained(self: Builder, said: Str, tls: Bool, libs: List[Str]) -> Str {
             None => said,
         }
     }
+    let libs = libs.filter(|l| l != "sqlite3" || self.setting.own_sqlite(self.fs).is_none())
     if libs.is_empty() {
         return said
     }
