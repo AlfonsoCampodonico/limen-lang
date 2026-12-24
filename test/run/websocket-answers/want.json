@@ -1,0 +1,12 @@
+{
+  "kind": "out",
+  "file": "websocket-answers.lmn",
+  "grants": [
+    "net=127.0.0.1",
+    "listen=127.0.0.1:0"
+  ],
+  "args": [],
+  "stdout": "one: text hi; open\nmany in one: text a, text , text one, text two, text b, bytes bytes([0, 1, 255]); open\ncut: text hello, world; open\ncut later: text a, text hello, world, text b; open\nlarge: text(40000), text after; open\nfragments: pong p, text abcdef, text g; open\nping: pong x; open\nclose: text a, close 1000; closed\ntoo big: text a, close 1009; closed\ntoo many parts: text a, close 1009; closed\nreserved bits: text a, close 1002; closed\nunknown kind: text a, close 1002; closed\nunknown control: text a, close 1002; closed\nno mask: text a, close 1002; closed\nlong ping: close 1002; closed\nping in parts: close 1002; closed\nthe rest of nothing: text a, close 1002; closed\none inside another: close 1002; closed\nhalf a code: close 1002; closed\nbad code: close 1002; closed\nbad reason: close 1007; closed\ncut é: close 1007; closed\nsurrogate: close 1007; closed\ntoo long a form: close 1007; closed\npast the last: close 1007; closed\nlate byte: close 1007; closed\ngood text: text né€😀, text é; open\nbytes as they are: bytes bytes([192, 255]); open\nseen Ok(1001100)\nserved Ok(())\n",
+  "stderr": "",
+  "exit": 0
+}

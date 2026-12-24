@@ -2,6 +2,14 @@
 // fields out of it.
 use hex
 
+// The shortest decimal that reads back as `x`, positive and finite: its
+// digits, and the power of ten they are times. -1 where the module has to
+// find it itself (`limen eval`, processors of 32 bits).
+foreign "limen" {
+    fn limen_float_digits(x: Float) -> Int
+    fn limen_float_exponent(x: Float) -> Int
+}
+
 // A number is `Int` when it was written as a whole number that fits an Int
 // (no `.` or exponent), so ids and counts above 2^53 survive a round trip;
 // any other number is `Num`.
@@ -94,9 +102,14 @@ pub fn as_list(self: Value) -> Option[List[Value]] {
 // are written as `null`, as JavaScript does; every other number is written
 // in the fewest digits that read back as the same Float.
 pub fn stringify(v: Value) -> Str {
-    let mut b = bytes_of(0, 240)
+    let mut b = started()
     let at = put(mut b, 0, v, 0)
     finished(mut b, at)
+}
+
+// What text is written into.
+fn started() -> Bytes {
+    bytes_of(0, 240)
 }
 
 // The writers below put text into `b` from position `at` on and give the
@@ -183,6 +196,45 @@ fn put(mut b: Bytes, at: Int, v: Value, depth: Int) -> Int {
             to + 1
         },
     }
+}
+
+// What `json.encode`'s writers for each type (selfhost/derive.lmn) use
+// beside the functions above.
+
+// The low `n` bytes of `w`, at most 8, where `more` bytes of the same text
+// follow.
+fn put_8(mut b: Bytes, at: Int, w: Int, n: Int, more: Int) -> Int {
+    room(mut b, at + more + 18)
+    b.put_i64_le(at, w)
+    at + n
+}
+
+// What follows such a one, which made room for it.
+fn put_8_more(mut b: Bytes, at: Int, w: Int, n: Int) -> Int {
+    b.put_i64_le(at, w)
+    at + n
+}
+
+// A comma or colon, in the bytes that every writer leaves for it.
+fn put_byte(mut b: Bytes, at: Int, c: Int) -> Int {
+    b[at] = c
+    at + 1
+}
+
+// A comma, unless the object has just been opened.
+fn put_comma(mut b: Bytes, at: Int) -> Int {
+    if b[at - 1] == 123 { at } else { put_byte(mut b, at, 44) }
+}
+
+// The bracket `c` that ends an array or object, in the place of the comma
+// after its last value.
+fn put_close(mut b: Bytes, at: Int, c: Int) -> Int {
+    room(mut b, at + 4)
+    put_byte(mut b, if b[at - 1] == 44 { at - 1 } else { at }, c)
+}
+
+fn put_bool_at(mut b: Bytes, at: Int, x: Bool) -> Int {
+    if x { put_8(mut b, at, 0x65757274, 4, 0) } else { put_8(mut b, at, 0x65736c6166, 5, 0) }
 }
 
 // As `put`, for an array or object, with the ones being written tracked in a
@@ -429,6 +481,24 @@ fn put_num(mut b: Bytes, at: Int, x: Float) -> Int {
             unit = unit * 10
         }
     }
+    // the rest of those that are written without an exponent
+    if a >= 0.0001 && a < 1000000000000000.0 {
+        let m = limen_float_digits(a)
+        let places = 0 - limen_float_exponent(a)
+        if m > 0 && places > 0 && places <= 18 {
+            room(mut b, at + 40)
+            let mut to = at
+            if x < 0.0 {
+                b[to] = 45
+                to = to + 1
+            }
+            let unit = pow10(places)
+            let whole = m / unit
+            to = put_digits(mut b, to, whole, 1)
+            b[to] = 46
+            return put_digits(mut b, to + 1, m - whole * unit, places)
+        }
+    }
     put_text_at(mut b, at, num_text(x))
 }
 
@@ -494,6 +564,10 @@ fn scaled(m: Int, e: Int) -> Float {
 // nearest does not. And `s` may have been rounded up to the next power of
 // ten, 9.99... to 10, which puts the digits asked for one short.)
 fn more_digits(x: Float, s: Str) -> Str {
+    let found = limen_float_digits(x)
+    if found > 0 {
+        return digits_text(found, limen_float_exponent(x))
+    }
     let e = decimal_exponent(s)
     // (to_fixed gives 0 to 30 decimals)
     if e >= -13 && e <= 15 {

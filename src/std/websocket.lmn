@@ -151,36 +151,53 @@ pub fn close(self: Socket, code: Int = 1000, reason: Str = "") -> Result[(), IoE
 }
 
 fn frame(self: Socket, opcode: Int, payload: Bytes) -> Result[(), IoError] {
-    let n = payload.len()
-    let masked = self.rand.is_some()
-    let mark = if masked { 128 } else { 0 }
     let mut out = bytes([])
+    put_frame(mut out, self.rand, opcode, payload)
+    self.conn.write(out.to_str())
+}
+
+// Append a frame to `out`, masked when there is a `rand` to mask it with.
+fn put_frame(mut out: Bytes, rand: Option[Rand], opcode: Int, payload: Bytes) {
+    let n = payload.len()
+    let mark = if rand.is_some() { 128 } else { 0 }
     out.reserve(14 + n)
     out.push(128 | opcode)
     if n < 126 {
         out.push(mark | n)
     } else if n < 65536 {
         out.push(mark | 126)
-        out.push_all(bytes_of(0, 2))
-        out.put_u16_be(2, n.to_uint16())
+        out.push(n >> 8)
+        out.push(n & 255)
     } else {
         out.push(mark | 127)
+        let at = out.len()
         out.push_all(bytes_of(0, 8))
-        out.put_i64_be(2, n)
+        out.put_i64_be(at, n)
     }
-    match self.rand {
+    match rand {
         Some(r) => {
-            let key = r.bytes(4)
             let at = out.len()
-            out.push_all(key)
+            out.push_all(r.bytes(4))
             out.push_all(payload)
-            for i in 0..<n {
-                out[at + 4 + i] = out[at + 4 + i] ^ key[i % 4]
-            }
+            let key = out.u32_be(at)
+            mask(mut out, at + 4, n, key)
         },
         None => out.push_all(payload),
     }
-    self.conn.write(out.to_str())
+}
+
+// Mask the `n` bytes at `at` with `key`, or take its mask off.
+fn mask(mut b: Bytes, at: Int, n: Int, key: UInt32) {
+    let mut i = 0
+    while i + 4 <= n {
+        b.put_u32_be(at + i, b.u32_be(at + i) ^ key)
+        i = i + 4
+    }
+    let k = key.to_int()
+    while i < n {
+        b[at + i] = b[at + i] ^ k >> (24 - i % 4 * 8) & 255
+        i = i + 1
+    }
 }
 
 // ---------- receiving ----------
@@ -200,88 +217,168 @@ pub fn fold_messages[T](ws: Socket, init: T, f: fn(T, Message) -> T, max: Int = 
 fn fold_frames[T](ws: Socket, stop: Option[Chan[()]], init: T, f: fn(T, Message) -> T, max: Int) -> Result[T, IoError] {
     let mut watching = stop
     let mut acc = init
-    let mut buf = bytes([])
-    let mut at = 0
-    // a message in fragments: its opcode and the parts so far
-    let mut kind = 0
-    let mut parts: List[Bytes] = []
-    let mut size = 0
+    let mut r = arriving(ws)
     while true {
-        match parse_frame(buf, at, max) {
-            Some(fr) => {
-                at = fr.next
-                if fr.length > max {
-                    let _ = ws.close(1009, "message too big")
-                    ws.conn.close()
-                    return Err(Failed("websocket: a message larger than {max} bytes"))
-                }
-                if fr.opcode == 9 {
-                    ws.frame(10, fr.payload)?
-                } else if fr.opcode == 10 {
-                    // a pong: nothing to do
-                } else if fr.opcode == 8 {
-                    let code = if fr.payload.len() >= 2 { fr.payload[0] << 8 | fr.payload[1] } else { 1005 }
-                    let reason = if fr.payload.len() > 2 { fr.payload.slice(2, fr.payload.len()).to_str() } else { "" }
-                    let _ = ws.frame(8, fr.payload.slice(0, 2.min(fr.payload.len())))
-                    ws.conn.close()
-                    return Ok(f(acc, Close(code, reason)))
-                } else {
-                    if fr.opcode != 0 {
-                        kind = fr.opcode
-                        parts = []
-                        size = 0
-                    }
-                    parts.push(fr.payload)
-                    size = size + fr.payload.len()
-                    if size > max {
-                        let _ = ws.close(1009, "message too big")
-                        ws.conn.close()
-                        return Err(Failed("websocket: a message larger than {max} bytes"))
-                    }
-                    if fr.fin {
-                        let mut whole = bytes([])
-                        whole.reserve(size)
-                        for p in parts {
-                            whole.push_all(p)
-                        }
-                        acc = f(acc, if kind == 1 { Text(whole.to_str()) } else { Binary(whole) })
-                        parts = []
-                        size = 0
-                    }
-                }
+        match r.next(max) {
+            Whole(m) => {
+                acc = f(acc, m)
             },
-            None => {
-                let mut got: Option[Result[Str, IoError]] = None
-                match watching {
-                    Some(stop) => {
-                        let _ = group g until stop.recv() {
-                            got = Some(ws.conn.read())
-                        }
-                    },
-                    None => {
-                        got = Some(ws.conn.read())
-                    },
-                }
-                let more = match got {
-                    Some(r) => r?,
-                    None => {
-                        watching = None
-                        let _ = ws.close(1001, "going away")
-                        continue
-                    },
-                }
-                if more == "" {
+            Ping(p) => ws.frame(10, p)?,
+            Closing(p) => {
+                let _ = ws.frame(8, p.slice(0, 2.min(p.len())))
+                ws.conn.close()
+                return Ok(f(acc, closed_by(p)))
+            },
+            TooBig => { return too_big(ws, max) },
+            Broken(code, why) => { return broken(ws, code, why) },
+            More => {
+                if !read_more(ws, mut watching, mut r)? {
                     return Ok(acc)
                 }
-                if at > 0 {
-                    buf = buf.slice(at, buf.len())
-                }
-                buf.push_all(more.to_bytes())
-                at = 0
             },
         }
     }
     Ok(acc)
+}
+
+fn too_big[T](ws: Socket, max: Int) -> Result[T, IoError] {
+    let _ = ws.close(1009, "message too big")
+    ws.conn.close()
+    Err(Failed("websocket: a message larger than {max} bytes"))
+}
+
+// The other end broke the protocol: it is told how, and the connection ends.
+fn broken[T](ws: Socket, code: Int, why: Str) -> Result[T, IoError] {
+    let _ = ws.close(code, why)
+    ws.conn.close()
+    Err(Failed("websocket: the other end sent {why}"))
+}
+
+fn closed_by(p: Bytes) -> Message {
+    let code = if p.len() >= 2 { p[0] << 8 | p[1] } else { 1005 }
+    Close(code, if p.len() > 2 { p.slice(2, p.len()).to_str() } else { "" })
+}
+
+// Read what comes next into `r`; false at the end. When `watching` closes
+// first, it starts closing.
+fn read_more(ws: Socket, mut watching: Option[Chan[()]], mut r: Arriving) -> Result[Bool, IoError] {
+    let mut got: Option[Result[Str, IoError]] = None
+    match watching {
+        Some(stop) => {
+            let _ = group g until stop.recv() {
+                got = Some(ws.conn.read())
+            }
+        },
+        None => {
+            got = Some(ws.conn.read())
+        },
+    }
+    let more = match got {
+        Some(read) => read?,
+        None => {
+            watching = None
+            let _ = ws.close(1001, "going away")
+            return Ok(true)
+        },
+    }
+    if more == "" {
+        return Ok(false)
+    }
+    if r.at == r.buf.len() {
+        r.buf = more.to_bytes()
+    } else {
+        if r.at > 0 {
+            r.buf = r.buf.slice(r.at, r.buf.len())
+        }
+        r.buf.push_all(more.to_bytes())
+    }
+    r.at = 0
+    Ok(true)
+}
+
+// ---------- answering ----------
+
+// The messages an `answer_messages` function sends, which go out together.
+pub struct Replies {
+    out: Bytes,
+    rand: Option[Rand],
+}
+
+// Send a text message.
+pub fn send(mut self: Replies, text: Str) {
+    put_frame(mut self.out, self.rand, 1, text.to_bytes())
+}
+
+// Send a binary message.
+pub fn send_bytes(mut self: Replies, data: Bytes) {
+    put_frame(mut self.out, self.rand, 2, data)
+}
+
+// `fold_messages` for a function that only answers, without waiting: `f`
+// puts what it sends in the `Replies`, and the answers to all the messages
+// one read brought go out in one write. For a client that sends many before
+// it looks at the answers, that is many times faster than a `ws.send` for
+// each.
+//
+//   websocket.answer_messages(ws, |m, mut out: websocket.Replies| match m {
+//       Text(t) => out.send(t),
+//       _ => {},
+//   })
+pub fn answer_messages(ws: Socket, f: fn(Message, mut Replies), max: Int = 16_777_216) -> Result[(), IoError] {
+    answer_frames(ws, None, f, max)
+}
+
+// `answer_messages` for a server that stops cleanly, as
+// `fold_messages_until` does.
+pub fn answer_messages_until(ws: Socket, stop: Chan[()], f: fn(Message, mut Replies), max: Int = 16_777_216) -> Result[(), IoError] {
+    answer_frames(ws, Some(stop), f, max)
+}
+
+fn answer_frames(ws: Socket, stop: Option[Chan[()]], f: fn(Message, mut Replies), max: Int) -> Result[(), IoError] {
+    let mut watching = stop
+    let mut r = arriving(ws)
+    let mut to = Replies { out: bytes([]), rand: ws.rand }
+    while true {
+        match r.next(max) {
+            Whole(m) => {
+                f(m, mut to)
+                if to.out.len() > 65536 {
+                    to.write(ws)?
+                }
+            },
+            Ping(p) => put_frame(mut to.out, to.rand, 10, p),
+            Closing(p) => {
+                put_frame(mut to.out, to.rand, 8, p.slice(0, 2.min(p.len())))
+                let _ = to.write(ws)
+                ws.conn.close()
+                return Ok(f(closed_by(p), mut to))
+            },
+            TooBig => {
+                let _ = to.write(ws)
+                return too_big(ws, max)
+            },
+            Broken(code, why) => {
+                let _ = to.write(ws)
+                return broken(ws, code, why)
+            },
+            More => {
+                to.write(ws)?
+                if !read_more(ws, mut watching, mut r)? {
+                    return Ok(())
+                }
+            },
+        }
+    }
+    Ok(())
+}
+
+fn write(mut self: Replies, ws: Socket) -> Result[(), IoError] {
+    if self.out.is_empty() {
+        return Ok(())
+    }
+    let text = self.out.to_str()
+    self.out = bytes([])
+    ws.conn.write(text)
 }
 
 // `fold_messages` for a server that stops cleanly: when `stop` closes (or
@@ -301,61 +398,189 @@ pub fn fold_messages_until[T](ws: Socket, stop: Chan[()], init: T, f: fn(T, Mess
     fold_frames(ws, Some(stop), init, f, max)
 }
 
-struct Frame {
-    fin: Bool,
-    opcode: Int,
-    length: Int,
-    payload: Bytes,
-    next: Int,
+// What was read and not handled yet starts at `at`; and a message in
+// fragments: its opcode, the parts so far and their size.
+struct Arriving {
+    buf: Bytes,
+    at: Int,
+    // whether the frames that come are masked: a client's are
+    masked: Bool,
+    kind: Int,   // 0 when no message is under way
+    parts: List[Bytes],
+    size: Int,
 }
 
-// The frame starting at `at`, unmasked; None while it has not all arrived.
-// A frame longer than `max` is reported as soon as its length is known,
-// with no payload, so it is refused without waiting for it.
-fn parse_frame(b: Bytes, at: Int, max: Int) -> Option[Frame] {
+fn arriving(ws: Socket) -> Arriving {
+    Arriving { buf: bytes([]), at: 0, masked: ws.rand.is_none(), kind: 0, parts: [], size: 0 }
+}
+
+enum Next {
+    Whole(Message),
+    Ping(Bytes),
+    Closing(Bytes),
+    // a message larger than allowed
+    TooBig,
+    // what the protocol does not allow: the code to close with, and what it is
+    Broken(Int, Str),
+    // nothing before more is read
+    More,
+}
+
+// The next message, or frame to act on. A frame longer than `max` is
+// reported as soon as its length is known, so it is refused without waiting
+// for it.
+fn next(mut self: Arriving, max: Int) -> Next {
+    while true {
+        let n = self.buf.len()
+        let at = self.at
+        if n - at < 2 {
+            return More
+        }
+        let first = self.buf[at]
+        let opcode = first & 15
+        let masked = self.buf[at + 1] & 128 != 0
+        let mut length = self.buf[at + 1] & 127
+        let fin = first & 128 != 0
+        if first & 112 != 0 {
+            return Broken(1002, "a frame with reserved bits")
+        }
+        if masked != self.masked {
+            return Broken(1002, if masked { "a masked frame" } else { "a frame without a mask" })
+        }
+        if opcode >= 8 {
+            if opcode > 10 {
+                return Broken(1002, "an unknown kind of frame")
+            }
+            if !fin || length > 125 {
+                return Broken(1002, "a control frame that is long or in parts")
+            }
+        } else if opcode > 2 {
+            return Broken(1002, "an unknown kind of frame")
+        } else if (opcode == 0) != (self.kind != 0) {
+            return Broken(1002, if opcode == 0 { "the rest of no message" } else { "a message inside another" })
+        }
+        let mut p = at + 2
+        if length == 126 {
+            if n - p < 2 {
+                return More
+            }
+            length = self.buf.u16_be(p).to_int()
+            p = p + 2
+        } else if length == 127 {
+            if n - p < 8 {
+                return More
+            }
+            length = self.buf.i64_be(p)
+            p = p + 8
+        }
+        if length < 0 || length > max {
+            return TooBig
+        }
+        if masked {
+            p = p + 4
+        }
+        if n - p < length {
+            return More
+        }
+        let mut payload = self.buf.slice(p, p + length)
+        if masked {
+            mask(mut payload, 0, length, self.buf.u32_be(p - 4))
+        }
+        self.at = p + length
+        if opcode == 9 {
+            return Ping(payload)
+        }
+        if opcode == 8 {
+            return closing(payload)
+        }
+        if opcode == 10 {
+            // a pong: nothing to do
+            continue
+        }
+        if opcode != 0 {
+            if fin {
+                return whole(opcode, payload)
+            }
+            self.kind = opcode
+        }
+        self.parts.push(payload)
+        self.size = self.size + length
+        if self.size > max {
+            return TooBig
+        }
+        if fin {
+            let mut all = bytes([])
+            all.reserve(self.size)
+            for one in self.parts {
+                all.push_all(one)
+            }
+            let kind = self.kind
+            self.kind = 0
+            self.parts = []
+            self.size = 0
+            return whole(kind, all)
+        }
+    }
+    More
+}
+
+fn whole(kind: Int, b: Bytes) -> Next {
+    if kind == 2 {
+        return Whole(Binary(b))
+    }
+    if utf8(b, 0) { Whole(Text(b.to_str())) } else { Broken(1007, "text that is not UTF-8") }
+}
+
+// A close frame: nothing, or a code a peer may send and why, as text.
+fn closing(p: Bytes) -> Next {
+    if p.is_empty() {
+        return Closing(p)
+    }
+    let code = if p.len() == 1 { 0 } else { p.u16_be(0).to_int() }
+    let known = (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1014) || (code >= 3000 && code <= 4999)
+    if !known {
+        return Broken(1002, "a close with a bad code")
+    }
+    if utf8(p, 2) { Closing(p) } else { Broken(1007, "a close whose reason is not UTF-8") }
+}
+
+// Whether `b` is UTF-8 from `from` on: no character cut short, longer than
+// it need be, past U+10FFFF or half of a surrogate pair.
+fn utf8(b: Bytes, from: Int) -> Bool {
     let n = b.len()
-    if n - at < 2 {
-        return None
-    }
-    let fin = b[at] & 128 != 0
-    let opcode = b[at] & 15
-    let masked = b[at + 1] & 128 != 0
-    let mut length = b[at + 1] & 127
-    let mut p = at + 2
-    if length == 126 {
-        if n - p < 2 {
-            return None
+    let mut i = from
+    while i < n {
+        // eight bytes of ASCII at a time
+        while i + 8 <= n && b.i64_le(i) & -9187201950435737472 == 0 {
+            i = i + 8
         }
-        length = b.u16_be(p).to_int()
-        p = p + 2
-    } else if length == 127 {
-        if n - p < 8 {
-            return None
+        if i == n {
+            return true
         }
-        length = b.i64_be(p)
-        p = p + 8
-    }
-    if length < 0 || length > max {
-        return Some(Frame { fin, opcode, length: if length < 0 { 0x7fff_ffff_ffff } else { length }, payload: bytes([]), next: p })
-    }
-    let mask = if masked {
-        if n - p < 4 {
-            return None
+        let c = b[i]
+        i = i + 1
+        if c < 128 {
+            continue
         }
-        p = p + 4
-        b.slice(p - 4, p)
-    } else {
-        bytes([])
-    }
-    if n - p < length {
-        return None
-    }
-    let raw = b.slice(p, p + length)
-    let mut payload = raw
-    if masked {
-        for i in 0..<length {
-            payload[i] = payload[i] ^ mask[i % 4]
+        // how many bytes follow, and between what the first of them is
+        let (more, low, high) = if c >= 194 && c <= 223 {
+            (1, 128, 191)
+        } else if c >= 224 && c <= 239 {
+            (2, if c == 224 { 160 } else { 128 }, if c == 237 { 159 } else { 191 })
+        } else if c >= 240 && c <= 244 {
+            (3, if c == 240 { 144 } else { 128 }, if c == 244 { 143 } else { 191 })
+        } else {
+            return false
         }
+        if i + more > n || b[i] < low || b[i] > high {
+            return false
+        }
+        for k in 1..<more {
+            if b[i + k] & 192 != 128 {
+                return false
+            }
+        }
+        i = i + more
     }
-    Some(Frame { fin, opcode, length, payload, next: p + length })
+    true
 }
