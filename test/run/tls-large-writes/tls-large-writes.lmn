@@ -1,0 +1,125 @@
+// Large writes over TLS to a reader that is slower than the writer: every
+// byte arrives, in order, with small writes between them, both ways at once,
+// and a write that has a deadline gives up at it.
+fn main(root: Root) -> Result[(), IoError] {
+    let fs = root.fs
+    let clock = root.clock
+    let l = root.listen.on_tls("127.0.0.1:0", fs.read("server.pem")?, fs.read("server-key.pem")?)?
+    let net = root.net
+    let mut b = bytes([])
+    for i in 0..<400000 {
+        b.push(97 + i * i % 26)
+    }
+    let text = b.to_str()
+    let sizes = [400000, 1, 16384, 16385, 40000, 131072, 131073, 262145, 7, 300000]
+    let want = sizes.sum() + 8
+    let said = channel(16)
+    group g {
+        g.go(|| {
+            // sends all of it, and reads as much from the other side
+            match l.accept() {
+                Ok(c) => {
+                    group h {
+                        h.go(|| {
+                            for n in sizes {
+                                if let Err(e) = c.write(text.slice(0, n)) {
+                                    said.send("server write: {e}")
+                                }
+                            }
+                            let _ = c.write("the end.")
+                        })
+                        h.go(|| said.send("server read {take(c, clock, 0ms, want)}"))
+                    }
+                    c.close()
+                },
+                Err(e) => said.send("accept: {e}"),
+            }
+            // and to one that reads nothing
+            match l.accept() {
+                Ok(c) => {
+                    let mut tries = 0
+                    let mut end = "none"
+                    while tries < 200 {
+                        tries = tries + 1
+                        if let Err(e) = c.write_within(clock, 200ms, text) {
+                            end = "{e}"
+                            break
+                        }
+                    }
+                    said.send("deadline: {end}")
+                    c.close()
+                },
+                Err(e) => said.send("accept: {e}"),
+            }
+        })
+        if let Err(e) = client(net, clock, "localhost:{l.port()}", text, sizes, want, said) {
+            said.send("connect: {e}")
+        }
+        l.close()
+    }
+    let mut lines = []
+    for _ in 0..<3 {
+        lines.push(said.recv() ?? "")
+    }
+    for line in lines.sort() {
+        root.stdout.print(line)
+    }
+    // the sizes and what was sent, as the readers should have seen them
+    let mut sent = bytes([])
+    for n in sizes {
+        sent.push_all(text.slice(0, n).to_bytes())
+    }
+    sent.push_all("the end.".to_bytes())
+    root.stdout.print("sent {sent.len()} {sum(sent.to_str(), 0)}")
+    Ok(())
+}
+
+// A number that depends on every byte and its place.
+fn sum(s: Str, from: Int) -> Int {
+    let b = s.to_bytes()
+    let mut n = from
+    for i in 0..<b.len() {
+        n = (n * 31 + b[i]) % 1000000007
+    }
+    n
+}
+
+fn take(c: Conn, clock: Clock, wait: Int[ms], want: Int) -> Str {
+    let mut got = 0
+    let mut n = 0
+    while got < want {
+        match c.read() {
+            Ok("") => { return "closed after {got}" },
+            Ok(s) => {
+                got = got + s.len()
+                n = sum(s, n)
+                if wait > 0ms {
+                    clock.sleep(wait)
+                }
+            },
+            Err(e) => { return "{e} after {got}" },
+        }
+    }
+    "{got} {n}"
+}
+
+fn client(net: Net, clock: Clock, to: Str, text: Str, sizes: List[Int], want: Int, said: Chan[Str]) -> Result[(), IoError] {
+    let c = net.connect_tls(to)?
+    group h {
+        h.go(|| {
+            for n in sizes {
+                if let Err(e) = c.write(text.slice(0, n)) {
+                    said.send("client write: {e}")
+                }
+            }
+            let _ = c.write("the end.")
+        })
+        h.go(|| said.send("client read {take(c, clock, 1ms, want)}"))
+    }
+    c.close()
+    let quiet = net.connect_tls(to)?
+    let _ = quiet.write("x")
+    clock.sleep(1000ms)
+    quiet.close()
+    Ok(())
+}

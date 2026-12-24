@@ -92,6 +92,7 @@ typedef struct WStacks {
   int64_t live, allocs;                     /* this thread's part of w_live and w_allocs */
   int64_t started, finished;                /* and of the tasks started and finished, for w_runtime_stats */
   int64_t fibers;                           /* and of w_fibers_alive: those it made less those it freed */
+  bool forever;                             /* what is shared now becomes immortal (limen_forever) */
   struct WStacks *prev, *next;              /* in w_stk_all */
 } WStacks;
 static __thread WStacks *w_stk;
@@ -421,6 +422,22 @@ static inline void w_free_block(WStacks *s, WHdr *h) {
   else free(h);
 }
 static inline void w_free_buf(WStacks *s, void *p) { if (p) w_free_block(s, (WHdr *)p - 1); }
+/* The count of an object with r references that is to be shared. One that
+   lives until the program ends is not counted among what it leaves behind. */
+W_TLS_FN int64_t w_share_count(int64_t *rc, int64_t r) {
+  WStacks *s = w_stk_get();
+  if (__builtin_expect(!s->forever, 1)) return -r;
+  WHdr *h = (WHdr *)rc - 1;
+  int64_t n = 1;
+  if (h->kind == WK_LIST) n += ((WListAny *)rc)->data != NULL;
+  else if (h->kind == WK_MAP) {
+    WMapAny *m = (WMapAny *)rc;
+    n += (m->keys != NULL) + (m->vals != NULL) + (m->live != NULL) + (m->idx != NULL);
+  }
+  W_COUNT(s->live, -n);
+  return 0;
+}
+W_TLS_FN void w_forever(int64_t on) { w_stk_get()->forever = on != 0; }
 W_TLS_FN void w_count_task(int start) { WStacks *s = w_stk_get(); if (start) W_COUNT(s->started, 1); else W_COUNT(s->finished, 1); }
 /* released: the exit frees what fibers used once it sees none alive */
 W_TLS_FN void w_count_fiber(int n) { WStacks *s = w_stk_get(); __atomic_store_n(&s->fibers, s->fibers + n, __ATOMIC_RELEASE); }
@@ -1193,6 +1210,23 @@ W_RT void Bytes_push_all(WStr **p, WStr *b, const char *where) {
   Bytes_own(p, (*p)->len + n);
   WStr *s = *p;
   memcpy(s->data + s->len, b->data, (size_t)n);
+  s->len += n;
+  s->data[s->len] = 0;
+  if (self) Str_drop(b);
+}
+/* `b.push_all(x.slice(lo, hi))`, without making the slice. */
+W_RT void Bytes_push_slice(WStr **p, WStr *b, int64_t lo, int64_t hi, const char *where) {
+  (void)where;
+  if (lo < 0) lo = 0;
+  if (hi > b->len) hi = b->len;
+  if (lo >= hi) return;
+  int64_t n = hi - lo;
+  if (n > INT64_MAX - (*p)->len) w_oom();
+  bool self = b == *p;   /* the same bytes under another name */
+  if (self) Str_dup(b);
+  Bytes_own(p, (*p)->len + n);
+  WStr *s = *p;
+  memcpy(s->data + s->len, b->data + lo, (size_t)n);
   s->len += n;
   s->data[s->len] = 0;
   if (self) Str_drop(b);
@@ -2085,7 +2119,7 @@ W_RT void w_dyn_own(WDyn **d, const WElem *e) {
   *d = n;
 }
 W_RT WCap *cap_new(int kind) { WCap *c = (WCap *)w_alloc_k(sizeof(WCap), WK_CAP); memset(c, 0, sizeof *c); c->rc = 1; c->kind = kind; c->fd = -1; return c; }
-W_RT void Cap_release(WCap *c) { if (c->rv) w_rv_release(c); for (int i = 0; i < c->nhosts; i++) free(c->hosts[i]); free(c->hosts); free(c->root); free(c->alpn); if (c->tls) w_tls_release(c); if (c->client) w_tls_client_drop(c->client); if (c->to) w_udp_to_free(c->to); if (c->train) w_udp_train_free(c->train); if (c->fd >= 0) w_sock_release_fd(c->fd); w_free(c); }
+W_RT void Cap_release(WCap *c) { if (c->rv) w_rv_release(c); for (int i = 0; i < c->nhosts; i++) free(c->hosts[i]); free(c->hosts); free(c->root); free(c->alpn); if (c->tls) w_tls_release(c); if (c->client) w_tls_client_drop(c->client); if (c->to) w_udp_to_free(c->to); if (c->train) w_udp_train_free(c->train); if (c->kept) w_kept_drop(c->kept); if (c->fd >= 0) w_sock_release_fd(c->fd); w_free(c); }
 W_RT void Cap_drop(WCap *c) { if (w_rc_dec(&c->rc)) Cap_release(c); }
 W_RT void Cap_show(WBuf *b, WCap *c, bool top) {
   (void)top;
@@ -2842,10 +2876,9 @@ W_RT WStr *read_fd(int fd) {
 }
 /* What is left to read of a file, read into place when its size is known
    (that of a file in /proc is 0, and one may grow or shrink meanwhile). */
-static WStr *read_file(int fd) {
-  struct stat st;
-  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) return read_fd(fd);
-  WStr *s = Str_new_cap(0, (int64_t)st.st_size);
+static WStr *read_file(int fd, const struct stat *st) {
+  if (!S_ISREG(st->st_mode) || st->st_size <= 0) return read_fd(fd);
+  WStr *s = Str_new_cap(0, (int64_t)st->st_size + 1);
   for (;;) {
     if (s->len == s->cap) {
       char t[256];
@@ -2859,6 +2892,8 @@ static WStr *read_file(int fd) {
     ssize_t n = read(fd, s->data + s->len, (size_t)(s->cap - s->len));
     if (n <= 0) break;
     s->len += n;
+    /* one byte more was asked for than the file had: this was its end */
+    if (s->len == st->st_size) break;
   }
   s->data[s->len] = 0;
   return s;
@@ -3219,9 +3254,157 @@ static WIo w_vfs_entry(WCap *fs, WStr *rel, int how, const char *refuse) {
   if (!bad && refuse) { bad = 1; e.kind = 2; snprintf(e.msg, sizeof e.msg, "fs: `%.*s` %s", (int)rel->len, rel->data, refuse); }
   return bad ? w_fs_fail(&e) : io_ok(NULL);
 }
+/* ---------- Fs.cached ----------
+   The texts of files that were read, so that the next read of one asks the
+   system only whether the file is still the same: its device, inode, size,
+   modified and changed times. Every write, rename over it and change of its
+   permissions sets the changed time, which no program can set itself.
+   That time moves in steps (a few ms; whole seconds on some file systems),
+   so a file changed only just now is read again rather than kept: a second
+   change in the same step would not show.
+   The files are spread over parts with a lock each, held only to look. */
+#ifdef __APPLE__
+#define W_KEPT_NS(st, w) ((int64_t)(st)->st_##w##timespec.tv_sec * 1000000000 + (st)->st_##w##timespec.tv_nsec)
+#else
+#define W_KEPT_NS(st, w) ((int64_t)(st)->st_##w##tim.tv_sec * 1000000000 + (st)->st_##w##tim.tv_nsec)
+#endif
+#define W_KEPT_PARTS 64
+#define W_KEPT_PATH 512
+typedef struct WKeptId { uint64_t dev, ino; int64_t size, mtime, ctime; } WKeptId;
+typedef struct WKeptFile {
+  struct WKeptFile *next;
+  uint64_t hash;
+  WKeptId id;
+  WStr *text;
+  int used;                    /* read since w_kept_room last passed */
+  size_t len, nroot, nrel;     /* of the path below, and of the two names it is found by */
+  char names[];                /* path, 0, root, rel */
+} WKeptFile;
+typedef struct WKept {
+  int64_t rc, max, held;       /* bytes: at most, and now */
+  unsigned hand;               /* the part w_kept_room looks at next */
+  struct { pthread_mutex_t mu; WKeptFile *files; } parts[W_KEPT_PARTS];
+} WKept;
+static WKeptId w_kept_id(const struct stat *st) {
+  return (WKeptId){ (uint64_t)st->st_dev, (uint64_t)st->st_ino, (int64_t)st->st_size, W_KEPT_NS(st, m), W_KEPT_NS(st, c) };
+}
+static bool w_kept_same(WKeptId a, WKeptId b) {
+  return a.dev == b.dev && a.ino == b.ino && a.size == b.size && a.mtime == b.mtime && a.ctime == b.ctime;
+}
+static int64_t w_kept_cost(const WKeptFile *f) { return f->text->len + (int64_t)(sizeof *f + sizeof(WStr) + f->len + f->nroot + f->nrel); }
+static void w_kept_forget(WKept *k, WKeptFile **at) {
+  WKeptFile *f = *at;
+  *at = f->next;
+  __atomic_fetch_sub(&k->held, w_kept_cost(f), __ATOMIC_RELAXED);
+  Str_drop(f->text);
+  free(f);
+}
+W_RT void w_kept_drop(WKept *k) {
+  if (!w_rc_dec(&k->rc)) return;
+  for (int i = 0; i < W_KEPT_PARTS; i++) {
+    while (k->parts[i].files) w_kept_forget(k, &k->parts[i].files);
+    pthread_mutex_destroy(&k->parts[i].mu);
+  }
+  free(k);
+}
+static uint64_t w_kept_hash(WCap *fs, WStr *rel) {
+  return w_hash_mix(Str_hash(rel), w_siphash13((const unsigned char *)fs->root, strlen(fs->root)));
+}
+static WKeptFile **w_kept_find(WKept *k, uint64_t h, WCap *fs, WStr *rel) {
+  WKeptFile **at = &k->parts[h % W_KEPT_PARTS].files;
+  size_t rn = strlen(fs->root), n = (size_t)rel->len;
+  for (; *at; at = &(*at)->next) {
+    WKeptFile *f = *at;
+    const char *root = f->names + f->len + 1;
+    if (f->hash == h && f->nroot == rn && f->nrel == n && !memcmp(root, fs->root, rn) && !memcmp(root + rn, rel->data, n)) return at;
+  }
+  return at;
+}
+/* The text of a file that is kept and still the same, or NULL. */
+static WStr *w_kept_get(WCap *fs, WStr *rel, uint64_t h) {
+  WKept *k = fs->kept;
+  char path[W_KEPT_PATH];
+  WKeptId id;
+  pthread_mutex_t *mu = &k->parts[h % W_KEPT_PARTS].mu;
+  pthread_mutex_lock(mu);
+  WKeptFile *f = *w_kept_find(k, h, fs, rel);
+  WStr *s = NULL;
+  if (f) {
+    if (!f->used) f->used = 1;
+    memcpy(path, f->names, f->len + 1);
+    id = f->id;
+    s = Str_dup(f->text);
+  }
+  pthread_mutex_unlock(mu);
+  if (!s) return NULL;
+  struct stat st;
+  int tfd = w_fs_top_fd(w_fs_top(fs->root));
+  if (tfd >= 0 && fstatat(tfd, path, &st, AT_SYMLINK_NOFOLLOW) == 0 && w_kept_same(id, w_kept_id(&st))) return s;
+  Str_drop(s);
+  return NULL;
+}
+/* Makes room for n bytes: a file not read since the last pass goes first. */
+static bool w_kept_room(WKept *k, int64_t n) {
+  if (n > k->max) return false;
+  for (int i = 0; i <= 2 * W_KEPT_PARTS; i++) {
+    if (__atomic_load_n(&k->held, __ATOMIC_RELAXED) + n <= k->max) return true;
+    unsigned p = __atomic_fetch_add(&k->hand, 1, __ATOMIC_RELAXED) % W_KEPT_PARTS;
+    pthread_mutex_lock(&k->parts[p].mu);
+    for (WKeptFile **at = &k->parts[p].files; *at;) {
+      if ((*at)->used) { (*at)->used = 0; at = &(*at)->next; }
+      else w_kept_forget(k, at);
+    }
+    pthread_mutex_unlock(&k->parts[p].mu);
+  }
+  return false;
+}
+/* `now`: from before the file was read, and after st was taken. */
+static void w_kept_put(WCap *fs, WStr *rel, uint64_t h, const char *path, const struct stat *st, int64_t now, WStr *s) {
+  WKept *k = fs->kept;
+  WKeptId id = w_kept_id(st);
+  int64_t step = id.ctime % 1000000000 ? 100000000 : 3000000000;
+  if (!S_ISREG(st->st_mode) || s->len != id.size || now - id.ctime < step) return;
+  size_t len = strlen(path), rn = strlen(fs->root), n = (size_t)rel->len;
+  WKeptFile *f = (WKeptFile *)w_raw(sizeof *f + len + 1 + rn + n);
+  f->hash = h; f->id = id; f->text = s; f->used = 1;
+  f->len = len; f->nroot = rn; f->nrel = n;
+  memcpy(f->names, path, len + 1);
+  memcpy(f->names + len + 1, fs->root, rn);
+  memcpy(f->names + len + 1 + rn, rel->data, n);
+  int64_t cost = w_kept_cost(f);
+  if (!w_kept_room(k, cost)) { free(f); return; }
+  Str_share(s);
+  Str_dup(s);
+  pthread_mutex_t *mu = &k->parts[h % W_KEPT_PARTS].mu;
+  pthread_mutex_lock(mu);
+  WKeptFile **at = w_kept_find(k, h, fs, rel);
+  if (*at) w_kept_forget(k, at);
+  f->next = k->parts[h % W_KEPT_PARTS].files;
+  k->parts[h % W_KEPT_PARTS].files = f;
+  __atomic_fetch_add(&k->held, cost, __ATOMIC_RELAXED);
+  pthread_mutex_unlock(mu);
+}
+static void w_kept_inherit(WCap *c, WCap *fs) {
+  if (fs->kept) { w_rc_inc(&fs->kept->rc); c->kept = fs->kept; }
+}
+W_RT WCap *Cap_fs_cached(WCap *fs, int64_t max) {
+  WCap *c = cap_new(CAP_FS);
+  w_rv_inherit(c, fs);
+  c->root = fs->root ? w_strdup(fs->root) : NULL;
+  c->ro = fs->ro;
+  if (max <= 0 || !fs->root || w_vfs_on) return c;
+  WKept *k = (WKept *)w_raw(sizeof *k);
+  memset(k, 0, sizeof *k);
+  k->rc = -1;                  /* any task may hold it */
+  k->max = max;
+  for (int i = 0; i < W_KEPT_PARTS; i++) pthread_mutex_init(&k->parts[i].mu, NULL);
+  c->kept = k;
+  return c;
+}
 W_RT WCap *Cap_fs_under(WCap *fs, WStr *rel) {
   WCap *c = cap_new(CAP_FS);
   w_rv_inherit(c, fs);
+  w_kept_inherit(c, fs);
   c->ro = fs->ro;
   if (!fs->root) return c;
   if (w_vfs_on) {
@@ -3240,6 +3423,7 @@ W_RT WCap *Cap_fs_under(WCap *fs, WStr *rel) {
 W_RT WCap *Cap_fs_read_only(WCap *fs) {
   WCap *c = cap_new(CAP_FS);
   w_rv_inherit(c, fs);
+  w_kept_inherit(c, fs);
   c->root = fs->root ? w_strdup(fs->root) : NULL;
   c->ro = true;
   return c;
@@ -3251,10 +3435,22 @@ W_RT WIo Cap_fs_read(WCap *fs, WStr *rel) {
   if (w_vfs_on) { WIo r; if (w_vfs_fault(fs, "read", rel, NULL, &r)) return r; }
   if (w_vfs_on) return w_vfs_read(fs, rel, 0, INT64_MAX);
   WFsErr e;
-  int fd = w_fs_open(w_fs_top(fs->root), fs->root, rel->data, (size_t)rel->len, W_FS_READ, &e);
+  struct stat st;
+  char path[W_KEPT_PATH];
+  uint64_t h = 0;
+  if (fs->kept) {
+    h = w_kept_hash(fs, rel);
+    WStr *s = w_kept_get(fs, rel, h);
+    if (s) return io_ok(s);
+  }
+  path[0] = 0;
+  int fd = w_fs_open_read(w_fs_top(fs->root), fs->root, rel->data, (size_t)rel->len, &st, path, fs->kept ? sizeof path : 0, &e);
   if (fd < 0) return w_fs_fail(&e);
-  WStr *s = read_file(fd);
+  struct timespec now;
+  if (path[0]) clock_gettime(CLOCK_REALTIME, &now);
+  WStr *s = read_file(fd, &st);
   close(fd);
+  if (path[0]) w_kept_put(fs, rel, h, path, &st, (int64_t)now.tv_sec * 1000000000 + now.tv_nsec, s);
   return io_ok(s);
 }
 /* Fs.read_at(path, offset, n): up to n bytes from offset, fewer at the end
@@ -3974,12 +4170,51 @@ static inline void w_bare_guard(WFiber *f, int on) {
    are kept while tasks come and go. A kept stack keeps the pages it touched:
    beyond W_POOL_KEEP only those that used little are kept, and only until
    the worker has had nothing to do for a while (w_sleep). The link to the
-   next kept stack is stored (WKeptStack) at the bottom of the stack's usable part. */
+   next kept stack is stored (WKeptStack) at the bottom of the stack's usable part.
+   A worker may finish more fibers than it starts, as with connections that
+   come in on one and end on others: a full pool passes half of itself on to
+   w_stk_spare, where an empty one looks first. */
 #define W_POOL_MAX 256
 #define W_POOL_KEEP 16
 #define W_POOL_USED 32768   /* what counts as little */
 #define W_POOL_NS 200000000
+#define W_POOL_SPARE 4096
 typedef struct { char *next; WStackSlab *slab; int bare; } WKeptStack;
+#ifdef __linux__
+static pthread_mutex_t w_stk_spare_mu = PTHREAD_MUTEX_INITIALIZER;
+static char *w_stk_spare;     /* these two under w_stk_spare_mu */
+static int w_stk_spare_n;
+/* n stacks from the front of one chain to the front of another */
+static void w_stk_move(char **from, char **to, int n, size_t guard) {
+  if (n <= 0) return;
+  char *first = *from, *last = first;
+  while (--n > 0) last = ((WKeptStack *)(last + guard))->next;
+  *from = ((WKeptStack *)(last + guard))->next;
+  ((WKeptStack *)(last + guard))->next = *to;
+  *to = first;
+}
+/* Half of a full pool, if there is room for it. */
+static void w_pool_pass(WWorker *w) {
+  w_mu_lock(&w_stk_spare_mu);
+  int n = w->npool / 2;
+  if (w_stk_spare_n + n <= W_POOL_SPARE) {
+    w_stk_move(&w->pool, &w_stk_spare, n, w_guard_size());
+    __atomic_store_n(&w_stk_spare_n, w_stk_spare_n + n, __ATOMIC_RELAXED);
+    w->npool -= n;
+  }
+  pthread_mutex_unlock(&w_stk_spare_mu);
+}
+/* A few of them for an empty pool. */
+static void w_pool_fill(WWorker *w) {
+  if (!__atomic_load_n(&w_stk_spare_n, __ATOMIC_RELAXED)) return;
+  w_mu_lock(&w_stk_spare_mu);
+  int n = w_stk_spare_n < W_POOL_KEEP ? w_stk_spare_n : W_POOL_KEEP;
+  w_stk_move(&w_stk_spare, &w->pool, n, w_guard_size());
+  __atomic_store_n(&w_stk_spare_n, w_stk_spare_n - n, __ATOMIC_RELAXED);
+  w->npool += n;
+  pthread_mutex_unlock(&w_stk_spare_mu);
+}
+#endif
 W_RT WFiber *w_fiber_new(void (*entry)(void *), void *arg, size_t size) {
   WFiber *f = (WFiber *)w_alloc(sizeof(WFiber));
   memset(f, 0, sizeof *f);
@@ -3996,6 +4231,9 @@ W_RT void w_fiber_stack(WFiber *f) {
   size_t total = size + guard;          /* guard region at the low end */
   WWorker *w = w_self();
   char *map;
+#ifdef __linux__
+  if (f->poolable && w && !w->pool) w_pool_fill(w);
+#endif
   if (f->poolable && w && w->pool) {
     map = w->pool;
 #ifdef W_ASAN
@@ -4034,15 +4272,33 @@ W_RT void w_fiber_stack(WFiber *f) {
 static int w_pool_takes(WWorker *w, WFiber *f) {
   if (w->npool < W_POOL_KEEP) return 1;
 #ifdef __linux__
+  size_t guard = w_guard_size();
+  if (f->map_size <= guard + 2 * W_POOL_USED) return 0;
+  /* A page that nothing was written to reads as zeros and costs no memory,
+     so what is there tells how deep the stack was used, without a system
+     call. One that was passed over (a large array nobody filled) looks
+     unused too: then a little more is kept. */
+#ifndef W_ASAN
   size_t page = (size_t)sysconf(_SC_PAGESIZE);
-  unsigned char in = 1;
-  return w->npool < W_POOL_MAX && f->map_size > w_guard_size() + 2 * W_POOL_USED
-    && mincore((char *)((uintptr_t)(f->map + f->map_size - W_POOL_USED) / page * page), page, &in) == 0 && !(in & 1);
+  const uint64_t *at = (const uint64_t *)((uintptr_t)(f->map + f->map_size - W_POOL_USED) / page * page);
+  uint64_t any = 0;
+  for (size_t i = 0; i < page / sizeof *at; i++) any |= at[i];
+  if (any) return 0;
+#endif
+  if (w->npool >= W_POOL_MAX) w_pool_pass(w);
+  return w->npool < W_POOL_MAX;
 #else
   return 0;
 #endif
 }
-/* Give back what the pool holds beyond W_POOL_KEEP. */
+static int w_pool_spare(void) {
+#ifdef __linux__
+  return __atomic_load_n(&w_stk_spare_n, __ATOMIC_RELAXED) > 0;
+#else
+  return 0;
+#endif
+}
+/* Give back what the pool holds beyond W_POOL_KEEP, and what is spare. */
 static void w_pool_trim(WWorker *w) {
 #ifdef __linux__
   size_t guard = w_guard_size();
@@ -4051,6 +4307,17 @@ static void w_pool_trim(WWorker *w) {
     WStackSlab *slab = ((WKeptStack *)(map + guard))->slab;
     w->pool = ((WKeptStack *)(map + guard))->next; w->npool--;
     w_stkslab_give(slab, map, guard);
+  }
+  if (!__atomic_load_n(&w_stk_spare_n, __ATOMIC_RELAXED)) return;
+  w_mu_lock(&w_stk_spare_mu);
+  char *map = w_stk_spare;
+  w_stk_spare = NULL;
+  __atomic_store_n(&w_stk_spare_n, 0, __ATOMIC_RELAXED);
+  pthread_mutex_unlock(&w_stk_spare_mu);
+  while (map) {
+    WKeptStack k = *(WKeptStack *)(map + guard);
+    w_stkslab_give(k.slab, map, guard);
+    map = k.next;
   }
 #endif
 }
@@ -6650,7 +6917,7 @@ static WFiber *w_sleep(WWorker *w, int is_main, int looked, int *counted) {
         return NULL;
       }
     }
-    int trim = wait < 0 && w->npool > W_POOL_KEEP;
+    int trim = wait < 0 && (w->npool > W_POOL_KEEP || w_pool_spare());
     n = w_poll_wait(w, evs, trim ? W_POOL_NS : wait);
     if (trim && n == 0) w_pool_trim(w);
     if (dead && n == 0 && !w_any_work()
@@ -7275,7 +7542,7 @@ W_RT WIo Cap_conn_write_until(WCap *c, WStr *s, int64_t at, int64_t ms) {
   /* a writer holds the slot from its first byte: a second writer that sent
      part of its data before finding the slot taken would mix the two */
   if (!w_sock_claim(&c->writing, &held)) { w_sock_leave(c); return io_err(2, "another task is already writing this connection"); }
-  while (off < s->len) {
+  while (off < s->len || (c->tls && w_tls_holds(c))) {
     if (w_sock_closing(c)) { r = io_err(2, "connection is closed"); break; }
     int dir = 1;
     ssize_t n = w_conn_step(c, fd, 1, s->data + off, (size_t)(s->len - off), &dir, err, sizeof err);
@@ -7634,6 +7901,7 @@ W_RT WStr *Cap_conn_protocol(WCap *c) {
   return Str_from(p, n);
 }
 W_RT void w_tls_close_notify(WCap *c) { vtls_close_notify((VTls *)c->tls); }
+W_RT bool w_tls_holds(WCap *c) { return vtls_holds((VTls *)c->tls); }
 W_RT int w_tls_step(WCap *c, int wr, char *buf, size_t n, int *dir, char *err, size_t en) {
   int k = vtls_step((VTls *)c->tls, wr ? VTLS_WRITE : VTLS_READ, buf, n > (size_t)INT_MAX ? INT_MAX : (int)n, err, en);
   if (k >= 0) return k;
@@ -7924,6 +8192,7 @@ W_RT WIo Cap_net_offering(WCap *n, L_Str *protos) {
 }
 W_RT WStr *Cap_conn_protocol(WCap *c) { (void)c; return Str_from("", 0); }
 W_RT void w_tls_close_notify(WCap *c) { (void)c; }
+W_RT bool w_tls_holds(WCap *c) { (void)c; return false; }
 W_RT int w_tls_step(WCap *c, int wr, char *buf, size_t n, int *dir, char *err, size_t en) {
   (void)c; (void)wr; (void)buf; (void)n; (void)dir; snprintf(err, en, W_NO_TLS); return -2;
 }
@@ -10696,6 +10965,7 @@ W_RT int w_wait_fd_until(int id, int write, int64_t at) {
   int fired = w_tok_fired(&tok);
   return fired == W_CANCEL ? -2 : fired == 1 ? -4 : 0;
 }
+W_RT bool w_tls_holds(WCap *c) { (void)c; return false; }
 W_RT ssize_t w_conn_step(WCap *c, int id, int wr, char *buf, size_t n, int *dir, char *err, size_t en) {
   (void)c;
   int32_t k = wr ? w_js_write(id, buf, (int32_t)(n > INT32_MAX ? INT32_MAX : n)) : w_js_read(id, buf, (int32_t)n);

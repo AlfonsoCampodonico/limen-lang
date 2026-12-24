@@ -1,0 +1,9 @@
+{
+  "kind": "tsan",
+  "file": "std-arena-forever.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "100 11159 Item { id: 7, name: \"item 7\", tags: [\"tag 7 0\"], sizes: {\"s0\": 0, \"s1\": 7, \"s2\": 14}, more: None }\n[558064, 558065, 558066, 558064]\nItem { id: 0, name: \"item 0\", tags: [], sizes: {}, more: Some(\"more 0\") } Item { id: 3, name: \"item 3\", tags: [], sizes: {\"s0\": 0, \"s1\": 3, \"s2\": 6}, more: None } 100\nw100 102 item 5! true [[\"a101\"], [], [\"b\", \"w100\"]] [] 3\n[\"one\", \"two\"] other [\"one\", \"two\", \"three\"]\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,69 @@
+// A value that lives forever is the value it was: read by many tasks, and
+// copied by whoever changes it.
+use arena
+
+struct Item {
+    id: Int,
+    name: Str,
+    tags: List[Str],
+    sizes: Map[Str, Int],
+    more: Option[Str],
+}
+
+interface Named {
+    fn title(self) -> Str
+}
+
+fn title(self: Item) -> Str { "{self.name}!" }
+
+fn item(i: Int) -> Item {
+    let mut sizes = map()
+    for k in 0..<(i % 4) { sizes["s{k}"] = i * k }
+    Item { id: i, name: "item {i}", tags: (0..<(i % 3)).map(|k| "tag {i} {k}"), sizes, more: if i % 2 == 0 { Some("more {i}") } else { None } }
+}
+
+fn weigh(xs: List[Item]) -> Int {
+    let mut n = 0
+    for x in xs {
+        let y = x
+        n = n + y.id + y.name.len() + y.tags.len() + y.sizes.values().sum() + (y.more ?? "").len()
+    }
+    n
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let items = arena.forever((0..<100).map(item))
+    out.print("{items.len()} {weigh(items)} {items[7]}")
+    let sums = group g {
+        for t in 0..<4 {
+            g.go(|| {
+                let mut n = 0
+                for _ in 0..<50 { n = n + weigh(items) }
+                // a change is this task's own
+                let mut mine = items
+                mine[t].name = "changed by {t}"
+                mine[t].tags.push("new")
+                mine[t].sizes["x"] = t
+                mine.push(item(t))
+                n + mine[t].name.len() + mine[t].tags.len() + mine.len()
+            })
+        }
+    }
+    out.print("{sums}")
+    out.print("{items[0]} {items[3]} {items.len()}")
+    // other kinds of values, one made in an arena, and one twice
+    let word = arena.forever("w{items.len()}")
+    let f = arena.forever(|n: Int| n + items.len())
+    let d: dyn Named = arena.forever(items[5])
+    let nested = arena.run(|| arena.forever([["a{f(1)}"], [], ["b", word]]))
+    let again = arena.forever(nested)
+    let none: List[Str] = arena.forever([])
+    out.print("{word} {f(2)} {d.title()} {nested == again} {again} {none} {arena.forever(3)}")
+    // what other tasks hold already stays counted
+    let held = shared(["one", "two"])
+    let mut both = arena.forever((held.get(), item(2)))
+    both.1.name = "other"
+    held.update(|xs| xs + ["three"])
+    out.print("{both.0} {both.1.name} {held.get()}")
+}

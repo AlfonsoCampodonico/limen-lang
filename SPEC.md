@@ -2244,6 +2244,7 @@ fn main(root: Root) {
 | `Fs` | `info(path)` | `Result[FileInfo, IoError]`, following links: `size` in bytes, `modified_ms` (an `Int[ms]` since the Unix epoch), `is_file`, `is_dir` |
 | `Fs` | `exists(path)`, `is_dir(path)` | `Bool` |
 | `Fs` | `under(dir)`, `read_only()` | `Fs` |
+| `Fs` | `cached(max_bytes)` | `Fs`: the same directory and rights, whose `read` keeps the texts it gives in memory, `max_bytes` of them at most (those not read lately go first; a larger file is not kept). A read still looks at the file on disk and gives its text as it is then: a kept text is only used while the file has the same inode, size and times. A server's files are what it is for. The one change it can miss is one made by a program that has the file mapped into memory. `under` and `read_only` of it share what is kept; calling `cached` again starts an empty one |
 | `Fs` | `full_path(path)` | `Result[Str, IoError]`: the absolute path, checked as for writing (the file need not exist, its directory must), with the directory part resolved to its real path, for handing to C or another program |
 | `Fs` | `is_read_only()` | `Bool`; an ungranted `Fs` is read-only |
 | `Ui` | `allows(what)` | `Bool`: whether `what` is granted, `"window"` or `"files"` |
@@ -4682,6 +4683,7 @@ Memory for one piece of work, such as a reconcile, a batch or a parsed document.
 | Item | Meaning |
 | --- | --- |
 | `run[T](f: fn() -> T) -> T` | calls `f` and returns what it returns. The small values `f` makes are kept together, and their memory is reused as one when `f` has returned and none of them is left |
+| `forever[T](x: T) -> T` | `x`, kept until the program ends |
 
 ```
 let report = arena.run(|| summarize(json.parse(body)))
@@ -4693,6 +4695,7 @@ let report = arena.run(|| summarize(json.parse(body)))
 - A block over about 500 bytes, such as a long string or a large list's items, is allocated as usual, inside or out.
 - `http` and `http2` run each request's handler (`fn(Request) -> Response`) in one. Handlers that hold the connection or the call (`serve_stream`, `serve_calls`) are not, since they may last; they can call `arena.run` for each piece of work.
 - It pays off where much is made and then dropped: on a 4-core x86-64 Linux VM, an http handler that parses and rewrites JSON took 18% less CPU time with 200 records and 29% less with 1,000, and as much as before for a small request.
+- `forever` is for data made once and read by many tasks, such as a table every request looks things up in. A value several tasks hold is counted with atomic operations, one for each part a task takes or lets go of, and processors that do so at the same time wait for one another. What `forever` returns is not counted, nor freed. It is an ordinary value otherwise: a change copies it first. Parts that other tasks already held are counted as before, so call it where the value is made.
 
 ### secret
 

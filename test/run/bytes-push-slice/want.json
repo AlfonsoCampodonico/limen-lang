@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "bytes-push-slice.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "abc...ab.gh...abcdefgh.\nh.abc. 23 27\nabc.abc 30\nbcd 33\n2348934yz 0\n13125 abcbcdcdedefefgfghghhabc\n",
+  "stderr": "",
+  "exit": 0
+}
