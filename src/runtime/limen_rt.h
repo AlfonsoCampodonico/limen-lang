@@ -2289,6 +2289,38 @@ W_RT uint32_t w_mmio_virtual(void);
 W_RT void w_mmio_feed(uint32_t at, uint32_t v, const char *where);
 W_RT WStr *w_mmio_writes(uint32_t at, const char *where);
 W_RT int64_t w_float_bits(double x);
+/* JSON's texts and numbers (limen_json.h). A writer leaves W_JSON_ROOM bytes
+   after what it wrote. */
+#define W_JSON_ROOM 24
+W_RT WStr *w_json_grow(WStr **p, int64_t need);
+W_RT int64_t w_json_str(WStr **p, int64_t at, WStr *str);
+W_RT int64_t w_json_int(WStr **p, int64_t at, int64_t n);
+W_RT int64_t w_json_num(WStr **p, int64_t at, double x);
+W_RT int64_t w_json_end(WStr *b, int64_t i);
+W_RT int64_t w_json_close(WStr *b, int64_t at);
+W_RT WStr *w_json_text(WStr *b, int64_t at, int64_t end);
+W_RT WStr *w_json_string(int64_t *at, WStr *b);
+W_RT int64_t w_json_key(int64_t *head, int64_t *hash, WStr *b, int64_t at);
+W_RT int64_t w_json_hash(int64_t *head, WStr *b, int64_t at, int64_t end);
+W_RT int64_t w_json_number(int64_t *n, double *x, WStr *b, int64_t at);
+W_RT int64_t w_json_skip(WStr *b, int64_t at);
+/* the first byte from `at` on that is no space, and above it where that is;
+   0 at the end (texts end in one) */
+static inline int64_t w_json_next(WStr *b, int64_t at) {
+  if ((uint64_t)at <= (uint64_t)b->len) {
+    unsigned char c = (unsigned char)b->data[at];
+    if (__builtin_expect(c > 32, 1)) return at << 8 | c;
+  }
+  return w_json_skip(b, at);
+}
+W_RT double w_json_float(WStr *b, int64_t at, int64_t end);
+/* the first n bytes of w, its lowest first, where `more` follow them */
+static inline int64_t w_json_8(WStr **p, int64_t at, int64_t w, int64_t n, int64_t more) {
+  WStr *b = *p;
+  if (__builtin_expect(at + more + 8 + W_JSON_ROOM > b->len, 0)) b = w_json_grow(p, at + more + 8 + W_JSON_ROOM);
+  memcpy(b->data + at, &w, 8);
+  return at + n;
+}
 W_RT int64_t w_float_digits(double x);
 W_RT int64_t w_float_exponent(double x);
 W_RT WStr *w_hash_blocks(int64_t op, WStr *state, WStr *data, int64_t from, int64_t count);
