@@ -211,11 +211,6 @@ fn put_8(mut b: Bytes, at: Int, w: Int, n: Int, more: Int) -> Int {
     at + n
 }
 
-// What follows such a one, which made room for it.
-fn put_8_more(mut b: Bytes, at: Int, w: Int, n: Int) -> Int {
-    put_8(mut b, at, w, n, 0)
-}
-
 // A comma or colon, in the bytes that every writer leaves for it.
 fn put_byte(mut b: Bytes, at: Int, c: Int) -> Int {
     put_8(mut b, at, c, 1, 0)

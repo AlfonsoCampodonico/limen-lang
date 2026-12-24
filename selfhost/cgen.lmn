@@ -75,6 +75,8 @@ struct Wrapper {
 
 struct Cg {
     ro: lower.Ro,
+    // functions that calls skip for the runtime's own (straight)
+    direct: Map[Str, Str],
     // a development build made of units (native.unit_objects): the
     // functions other units call, written without `static`
     exported: Map[Str, Bool],
@@ -1450,7 +1452,7 @@ fn rhs_into(mut self: Cg, ind: Str, dst: Str, t: types.Ty, r: ir.Rhs) {
         CallMut(f, args) => {
             self.line(ind, "\{")
             let xs = self.call_args(ind, args)
-            self.line(ind, "  {dst} = {f}({xs.join(", ")});")
+            self.line(ind, "  {dst} = {self.direct.get(f) ?? f}({xs.join(", ")});")
             self.line(ind, "}")
         },
         CallClo(f, args) => {
@@ -3929,6 +3931,25 @@ pub fn stands_alone(r: ir.Rhs) -> Bool {
     }
 }
 
+// The json module's writers that only hand their arguments to a function of
+// the runtime (limen_json.h), which always has an answer in C: what comes
+// after that call is for `limen eval`. Encoding a struct makes many such
+// calls, each for a few bytes, so they go to the runtime at once.
+fn straight(fns: List[ir.Fn]) -> Map[Str, Str] {
+    let mut out: Map[Str, Str] = map()
+    for f in fns {
+        for (name, sym) in [("_json_put_8", "limen_json_8"), ("_json_put_int_at", "limen_json_int"), ("_json_put_str_at", "limen_json_str")] {
+            if f.fname.ends_with(name) && f.body.any(|s| match s {
+                Let(_, CallC(cs, _, [], _)) => cs.trusted && cs.sym == sym,
+                _ => false,
+            }) {
+                out[f.fname] = "w_" + sym.slice("limen_".len(), sym.len())
+            }
+        }
+    }
+    out
+}
+
 // The enums that are pointers to a counted object (layout.is_boxed).
 fn compute_boxed(mut self: Cg) {
     let mut boxed: List[Str] = []
@@ -4777,6 +4798,7 @@ fn program_of(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], p
         cov_at: [],
         files,
         starts,
+        direct: if coverage || ro.profile { map() } else { straight(prog.fns) },
         prof_ids: map(),
         names: map(),
         types: [],

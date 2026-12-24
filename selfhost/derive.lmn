@@ -981,7 +981,8 @@ fn put_known(g: Gen, s: Str) -> List[ast.Stmt] {
         for k in 0..<n {
             w = w | (bs[i + k] << (k * 8))
         }
-        out.push(if i == 0 { then_put(g, jf(g, "put_8"), [num(g, w), num(g, n), num(g, bs.len() - n)]) } else { then_put(g, jf(g, "put_8_more"), [num(g, w), num(g, n)]) })
+        // the first makes room for them all
+        out.push(then_put(g, jf(g, "put_8"), [num(g, w), num(g, n), num(g, if i == 0 { bs.len() - n } else { 0 })]))
         i = i + n
     }
     out
@@ -1044,7 +1045,7 @@ fn writer(g0: Gen, t: types.Ty) -> Result[(Str, Gen), Fail] {
     let x = var(g, "x")
     let y = var(g, "y")
     let mut ss: List[ast.Stmt] = [ast.Stmt { desc: SLet(true, "to", g.sp, None, var(g, "at")), span: g.sp }]
-    let comma = then_put(g, jf(g, "put_byte"), [num(g, 44)])
+    let comma = then_put(g, jf(g, "put_8"), [num(g, 44), num(g, 1), num(g, 0)])
     let close = |c: Int| then_put(g, jf(g, "put_close"), [num(g, c)])
     match t {
         TNamed(n, args) if g.convs.contains(n) => {
@@ -1070,7 +1071,7 @@ fn writer(g0: Gen, t: types.Ty) -> Result[(Str, Gen), Fail] {
             g = g2
             let name = then_put(g, jf(g, "put_str_at"), [ex(g, EField(y, "0", g.sp))])
             let entries = ex(g, EMethod(x, "entries", g.sp, []))
-            ss = ss + put_known(g, "\{") + [ast.Stmt { desc: SFor("y", g.sp, entries, ast.Block { stmts: [name, then_put(g, jf(g, "put_byte"), [num(g, 58)]), s, comma], tail: None, span: g.sp }), span: g.sp }, close(125)]
+            ss = ss + put_known(g, "\{") + [ast.Stmt { desc: SFor("y", g.sp, entries, ast.Block { stmts: [name, then_put(g, jf(g, "put_8"), [num(g, 58), num(g, 1), num(g, 0)]), s, comma], tail: None, span: g.sp }), span: g.sp }, close(125)]
         },
         TNamed(n, args) if ast.is_tuple_name(n) => {
             let (more, g2) = put_all(g, args.with_index().map(|p| (p.1, ex(g, EField(x, "{p.0}", g.sp)))))?

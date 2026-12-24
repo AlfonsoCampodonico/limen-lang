@@ -35,6 +35,10 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <arpa/inet.h>
+#include <sys/socket.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 
 /* One connection. The lock is held only around a single non-blocking
    OpenSSL call, never while a task waits, so a reader and a writer of the
@@ -47,6 +51,8 @@ typedef struct VTls {
   size_t gathered;
   char *held;             /* records the socket had no room for: they go first */
   size_t held_at, held_n; /* the first of them, and how many bytes are left */
+  struct VTlsOwn *own;    /* a server's session, once its secrets are known: the records are done here */
+  int stuck;              /* OpenSSL has a record that the socket took a part of */
 } VTls;
 
 enum { VTLS_READ, VTLS_WRITE, VTLS_HANDSHAKE };
@@ -96,6 +102,9 @@ static void vtls_common(SSL_CTX *c) {
   vquic_hooks(c);
 #endif
 }
+
+static void vtls_secret(const SSL *s, const char *line);
+static void vtls_seen(int write, int version, int type, const void *buf, size_t n, SSL *s, void *arg);
 
 /* What every client context does: verify the server. */
 static void vtls_client_common(SSL_CTX *c) {
@@ -526,6 +535,7 @@ static VTls *vtls_new(SSL_CTX *ctx, int fd, int server, char *err, size_t en) {
   t->out = vtls_out_method ? BIO_new(vtls_out_method) : NULL;
   if (t->out) { BIO_set_data(t->out, t); SSL_set0_wbio(s, t->out); }
   pthread_mutex_init(&t->mu, NULL);
+  if (server && t->out) { SSL_set_app_data(s, t); SSL_set_msg_callback(s, vtls_seen); }
   if (server) SSL_set_accept_state(s); else SSL_set_connect_state(s);
   return t;
 }
@@ -636,6 +646,7 @@ static SSL_CTX *vtls_server_ctx(const char *cert, size_t cl, const char *key, si
      connection is still good to use again is seen by what waits in its
      socket (w_conn_idle). */
   SSL_CTX_set_read_ahead(c, 1);
+  SSL_CTX_set_keylog_callback(c, vtls_secret);
   if (an) {
     pthread_once(&vtls_alpn_once, vtls_alpn_init);
     VTlsAlpn *a = (VTlsAlpn *)malloc(sizeof *a + an);
@@ -676,11 +687,52 @@ static int vtls_is_cut(int e) {
   return e == SSL_ERROR_SYSCALL && errno == 0 && ERR_peek_last_error() == 0;
 }
 
+/* The socket calls, which cost less than read and write (w_conn_step). */
+static ssize_t vtls_recv(int fd, char *p, size_t n) {
+#if defined(__linux__) && !defined(__SANITIZE_THREAD__)
+  return syscall(SYS_recvfrom, fd, p, n, 0, NULL, NULL);
+#else
+  return read(fd, p, n);
+#endif
+}
+static ssize_t vtls_put(int fd, const char *p, size_t n) {
+#if defined(__linux__) && !defined(__SANITIZE_THREAD__)
+  return syscall(SYS_sendto, fd, p, n, MSG_NOSIGNAL, NULL, 0);
+#else
+  return write(fd, p, n);
+#endif
+}
+/* A thread's own room for records, or NULL. */
+static char *vtls_room(void) {
+  static __thread char *room;
+  if (!room) room = (char *)malloc(VTLS_GATHER);
+  return room;
+}
+/* Sends the n bytes at p. What the socket has no room for is held. 0 with
+   errno when they cannot go. */
+static int vtls_send(VTls *t, const char *p, size_t n) {
+  while (n > 0 && t->held_n == 0) {
+    ssize_t k = vtls_put(t->fd, p, n);
+    if (k < 0 && errno == EINTR) continue;
+    if (k < 0 && errno != EAGAIN && errno != EWOULDBLOCK) return 0;
+    if (k < 0) break;
+    p += k; n -= (size_t)k;
+  }
+  if (n == 0) return 1;
+  char *all = (char *)malloc(t->held_n + n);
+  if (!all) { errno = ENOMEM; return 0; }
+  if (t->held_n > 0) memcpy(all, t->held + t->held_at, t->held_n);
+  memcpy(all + t->held_n, p, n);
+  free(t->held);
+  t->held = all; t->held_at = 0;
+  __atomic_store_n(&t->held_n, t->held_n + n, __ATOMIC_RELAXED);
+  return 1;
+}
+
 /* SSL_write, of several records when there are that many bytes. */
 static int vtls_write(VTls *t, const char *p, int n) {
-  static __thread char *room;
-  if (n <= VTLS_RECORD || !SSL_is_init_finished(t->ssl) || SSL_get_wbio(t->ssl) != t->out) return SSL_write(t->ssl, p, n);
-  if (!room && !(room = (char *)malloc(VTLS_GATHER))) return SSL_write(t->ssl, p, n);
+  char *room;
+  if (n <= VTLS_RECORD || !SSL_is_init_finished(t->ssl) || SSL_get_wbio(t->ssl) != t->out || !(room = vtls_room())) return SSL_write(t->ssl, p, n);
   int done = 0, r = 1;
   t->gather = room; t->gathered = 0;
   while (done < n && VTLS_GATHER - t->gathered >= VTLS_RECORD + 1024) {
@@ -689,30 +741,309 @@ static int vtls_write(VTls *t, const char *p, int n) {
     done += r;
   }
   t->gather = NULL;
-  size_t sent = 0;
-  int e = 0;
-  while (sent < t->gathered) {
-    ssize_t k = write(t->fd, room + sent, t->gathered - sent);
-    if (k < 0 && errno == EINTR) continue;
-    if (k < 0) { e = errno; break; }
-    sent += (size_t)k;
-  }
-  if (sent < t->gathered && (e == EAGAIN || e == EWOULDBLOCK)) {
-    size_t left = t->gathered - sent;
-    t->held = (char *)malloc(left);
-    if (t->held) {
-      memcpy(t->held, room + sent, left);
-      t->held_at = 0;
-      __atomic_store_n(&t->held_n, left, __ATOMIC_RELAXED);
-      e = 0;
-    } else e = ENOMEM;
-  }
-  if (e != 0) { errno = e; return VTLS_SENT_NONE; }
+  if (!vtls_send(t, room, t->gathered)) return VTLS_SENT_NONE;
   return done > 0 ? done : r;
+}
+
+/* ---------- a server's records, without OpenSSL's record layer ----------
+   OpenSSL spends more on what is around a small record than on encrypting
+   it. So once it has done a TLS 1.3 handshake, and has nothing of the
+   connection's in its hands, a server's session goes on here: its ciphers
+   are still OpenSSL's, set up with the keys of the traffic secrets that the
+   handshake gave (RFC 8446, 5 and 7.3). Everything else stays with OpenSSL:
+   TLS 1.2, a client that asked for small records, and a session that has
+   changed its keys before this. */
+typedef struct VTlsOwn {
+  int on, not;                    /* the records are done here; they never will be */
+  int have;                       /* which secrets are known: 1 the client's, 2 ours */
+  int sha384;
+  size_t sn;                      /* a secret's length */
+  unsigned char secret[2][48], iv[2][12];   /* the client's, ours */
+  uint64_t seq[2];                /* the next record's number */
+  EVP_CIPHER_CTX *aead[2];
+  char *in;                       /* what was read and not given yet: */
+  size_t text_at, text_n;         /*   opened */
+  size_t rec_at, rec_n;           /*   records, the last one maybe a part */
+  unsigned char part[5];          /* of a key update */
+  size_t part_n;
+  int owed;                       /* the client asked for a change of our keys */
+  int all;                        /* the last read took all that the socket had */
+  int ended, bad;                 /* the client's close message came; nothing more can be read */
+} VTlsOwn;
+#define VTLS_IN (5 + VTLS_RECORD + 256)   /* the longest record */
+
+static int vquic_label(int sha384, const unsigned char *secret, size_t sn, const char *label, unsigned char *out, size_t n);
+
+/* The secret in a line of the key log, if it is the one called `name` (with
+   a space at its end): 1, 0 when it is another, -1 when it makes no sense. */
+static int vtls_logged(const char *line, const char *name, unsigned char secret[EVP_MAX_MD_SIZE], size_t *n) {
+  size_t k = strlen(name);
+  if (strncmp(line, name, k) != 0) return 0;
+  const char *hex = strchr(line + k, ' ');   /* after the client's random */
+  *n = 0;
+  if (!hex) return -1;
+  for (hex++; hex[0] && hex[1] && *n < EVP_MAX_MD_SIZE; hex += 2) {
+    unsigned v;
+    if (sscanf(hex, "%2x", &v) != 1) return -1;
+    secret[(*n)++] = (unsigned char)v;
+  }
+  return *n > 0 ? 1 : -1;
+}
+#ifdef VQUIC_HOOKS
+static void vquic_secret(const SSL *s, const char *line);
+#endif
+/* The key log of a server's contexts. OpenSSL tells a secret as it starts to
+   use it, so the records that vtls_seen counts from here on are those
+   protected with it. */
+static void vtls_secret(const SSL *s, const char *line) {
+#ifdef VQUIC_HOOKS
+  vquic_secret(s, line);
+#endif
+  VTls *t = (VTls *)SSL_get_app_data(s);
+  if (!t) return;
+  static const char *const names[2] = { "CLIENT_TRAFFIC_SECRET_0 ", "SERVER_TRAFFIC_SECRET_0 " };
+  for (int i = 0; i < 2; i++) {
+    unsigned char secret[EVP_MAX_MD_SIZE];
+    size_t n = 0;
+    int is = vtls_logged(line, names[i], secret, &n);
+    if (is == 0) continue;
+    if (!t->own) t->own = (VTlsOwn *)calloc(1, sizeof *t->own);
+    if (t->own) {
+      VTlsOwn *o = t->own;
+      if (is < 0 || n > sizeof o->secret[i] || (o->sn && o->sn != n)) o->not = 1;
+      else { memcpy(o->secret[i], secret, n); o->sn = n; o->have |= 1 << i; o->seq[i] = 0; }
+    }
+    OPENSSL_cleanse(secret, sizeof secret);
+  }
+}
+/* What OpenSSL reads and writes before that: the records are counted, and
+   anything but the program's text leaves the session with it. */
+static void vtls_seen(int write, int version, int type, const void *buf, size_t n, SSL *s, void *arg) {
+  (void)version; (void)arg;
+  VTls *t = (VTls *)SSL_get_app_data(s);
+  VTlsOwn *o = t ? t->own : NULL;
+  const unsigned char *p = (const unsigned char *)buf;
+  if (!o || n == 0) return;
+  if (type == SSL3_RT_HEADER && p[0] == SSL3_RT_APPLICATION_DATA) o->seq[write != 0]++;
+  /* a message of the handshake's kind after it, or a part of one */
+  if ((type == SSL3_RT_HANDSHAKE && p[0] == SSL3_MT_KEY_UPDATE) || (type == SSL3_RT_INNER_CONTENT_TYPE && !write && (o->have & 1) && p[0] != SSL3_RT_APPLICATION_DATA)) o->not = 1;
+}
+static void vtls_own_free(VTlsOwn *o) {
+  if (!o) return;
+  for (int i = 0; i < 2; i++) EVP_CIPHER_CTX_free(o->aead[i]);
+  free(o->in);
+  OPENSSL_cleanse(o, sizeof *o);
+  free(o);
+}
+/* The keys of direction i's secret, set up. */
+static int vtls_own_keys(VTlsOwn *o, int i) {
+  unsigned char key[EVP_MAX_KEY_LENGTH];
+  size_t kn = (size_t)EVP_CIPHER_CTX_key_length(o->aead[i]);
+  int ok = vquic_label(o->sha384, o->secret[i], o->sn, "key", key, kn) && vquic_label(o->sha384, o->secret[i], o->sn, "iv", o->iv[i], 12) &&
+           EVP_CipherInit_ex(o->aead[i], NULL, NULL, key, NULL, i) == 1;
+  OPENSSL_cleanse(key, sizeof key);
+  return ok;
+}
+/* The next secret of direction i, for a key update (RFC 8446, 7.2). */
+static int vtls_own_next(VTlsOwn *o, int i) {
+  unsigned char next[48];
+  int ok = vquic_label(o->sha384, o->secret[i], o->sn, "traffic upd", next, o->sn);
+  if (ok) memcpy(o->secret[i], next, o->sn);
+  OPENSSL_cleanse(next, sizeof next);
+  o->seq[i] = 0;
+  return ok && vtls_own_keys(o, i);
+}
+/* Whether the records of t are done here, from now on if they can be. */
+static int vtls_owns(VTls *t) {
+  VTlsOwn *o = t->own;
+  if (!o || o->not) return 0;
+  if (o->on) return 1;
+  /* between two records, with none read ahead */
+  if (o->have != 3 || t->stuck || !SSL_is_init_finished(t->ssl) || SSL_has_pending(t->ssl) || strcmp(SSL_rstate_string(t->ssl), "RH") != 0) return 0;
+  const SSL_CIPHER *c = SSL_get_current_cipher(t->ssl);
+  unsigned id = c ? SSL_CIPHER_get_protocol_id(c) : 0;
+  const EVP_CIPHER *e = id == 0x1301 ? EVP_aes_128_gcm() : id == 0x1302 ? EVP_aes_256_gcm() : id == 0x1303 ? EVP_chacha20_poly1305() : NULL;
+  SSL_SESSION *ss = SSL_get_session(t->ssl);
+  o->sha384 = id == 0x1302;
+  int ok = e && SSL_version(t->ssl) == TLS1_3_VERSION && o->sn == (o->sha384 ? 48 : 32) && SSL_get_shutdown(t->ssl) == 0 &&
+           SSL_get_wbio(t->ssl) == t->out && ss && SSL_SESSION_get_max_fragment_length(ss) == 0;
+  for (int i = 0; ok && i < 2; i++)
+    ok = (o->aead[i] = EVP_CIPHER_CTX_new()) != NULL && EVP_CipherInit_ex(o->aead[i], e, NULL, NULL, NULL, i) == 1 && vtls_own_keys(o, i);
+  if (!ok) { ERR_clear_error(); o->not = 1; return 0; }
+  SSL_set_msg_callback(t->ssl, NULL);
+  (void)SSL_free_buffers(t->ssl);
+  return o->on = 1;
+}
+/* Starts the cipher for the next record of direction i, whose header is h. */
+static int vtls_own_start(VTlsOwn *o, int i, const unsigned char *h) {
+  unsigned char iv[12];
+  int len = 0;
+  uint64_t seq = o->seq[i]++;
+  memcpy(iv, o->iv[i], 12);
+  for (int k = 0; k < 8; k++) iv[11 - k] ^= (unsigned char)(seq >> (8 * k));
+  return EVP_CipherInit_ex(o->aead[i], NULL, NULL, NULL, iv, -1) == 1 && EVP_CipherUpdate(o->aead[i], NULL, &len, h, 5) == 1;
+}
+/* Writes to `to` the record of the n bytes at p, a message of `type`: its
+   length, 0 when that fails. */
+static size_t vtls_seal(VTlsOwn *o, unsigned char type, const char *p, size_t n, char *to) {
+  unsigned char *h = (unsigned char *)to, *b = h + 5;
+  size_t whole = n + 17;
+  int len = 0;
+  h[0] = SSL3_RT_APPLICATION_DATA; h[1] = 3; h[2] = 3; h[3] = (unsigned char)(whole >> 8); h[4] = (unsigned char)whole;
+  if (!vtls_own_start(o, 1, h) || (n && EVP_CipherUpdate(o->aead[1], b, &len, (const unsigned char *)p, (int)n) != 1) ||
+      EVP_CipherUpdate(o->aead[1], b + n, &len, &type, 1) != 1 || EVP_CipherFinal_ex(o->aead[1], b + n + 1, &len) != 1 ||
+      EVP_CIPHER_CTX_ctrl(o->aead[1], EVP_CTRL_AEAD_GET_TAG, 16, b + n + 1) != 1) return 0;
+  return whole + 5;
+}
+/* A short message of `type`, not a part of what the program writes. */
+static int vtls_own_say(VTls *t, unsigned char type, const unsigned char *p, size_t n) {
+  char rec[64];
+  size_t k = n <= 16 ? vtls_seal(t->own, type, (const char *)p, n, rec) : 0;
+  return k > 0 && vtls_send(t, rec, k);
+}
+/* Changes our keys, if the client has asked for it. */
+static int vtls_own_pay(VTls *t) {
+  static const unsigned char ours[5] = { SSL3_MT_KEY_UPDATE, 0, 0, 1, 0 };
+  if (!t->own->owed) return 1;
+  t->own->owed = 0;
+  return vtls_own_say(t, SSL3_RT_HANDSHAKE, ours, 5) && vtls_own_next(t->own, 1);
+}
+/* n bytes at p, or as many as fit one call: how many were taken, or
+   VTLS_ERROR. */
+static int vtls_own_write(VTls *t, const char *p, int n, char *err, size_t en) {
+  char *room = vtls_room();
+  size_t full = 0;
+  int done = 0;
+  if (!room || t->own->bad) { snprintf(err, en, room ? "tls: the connection has failed" : "tls: out of memory"); return VTLS_ERROR; }
+  if (!vtls_own_pay(t)) { snprintf(err, en, "tls: cannot change keys"); return VTLS_ERROR; }
+  while (done < n && VTLS_GATHER - full >= VTLS_RECORD + 1024) {
+    int k = n - done < VTLS_RECORD ? n - done : VTLS_RECORD;
+    size_t rec = vtls_seal(t->own, SSL3_RT_APPLICATION_DATA, p + done, (size_t)k, room + full);
+    if (rec == 0) { vtls_queue_err(err, en, "cannot encrypt"); return VTLS_ERROR; }
+    full += rec; done += k;
+  }
+  if (!vtls_send(t, room, full)) { snprintf(err, en, "tls: %s", strerror(errno)); return VTLS_ERROR; }
+  return done;
+}
+/* The end of a session whose client sent what it must not: it is told, and
+   so is the program. */
+static int vtls_own_bad(VTls *t, int alert, const char *what, char *err, size_t en) {
+  unsigned char a[2] = { SSL3_AL_FATAL, (unsigned char)alert };
+  if (alert >= 0) (void)vtls_own_say(t, SSL3_RT_ALERT, a, 2);
+  ERR_clear_error();
+  snprintf(err, en, "tls: %s", what);
+  t->own->bad = 1;
+  return VTLS_ERROR;
+}
+/* Opens the record at r in place, n bytes of it after its header: 0 when it
+   is no text of the program's, n of it otherwise, or VTLS_ERROR. */
+static int vtls_own_open(VTls *t, unsigned char *r, size_t n, char *err, size_t en) {
+  VTlsOwn *o = t->own;
+  unsigned char *p = r + 5;
+  int len = 0;
+  size_t k = n - 16;
+  if (!vtls_own_start(o, 0, r) || EVP_CipherUpdate(o->aead[0], p, &len, p, (int)k) != 1 ||
+      EVP_CIPHER_CTX_ctrl(o->aead[0], EVP_CTRL_AEAD_SET_TAG, 16, p + k) != 1 || EVP_CipherFinal_ex(o->aead[0], p + k, &len) != 1)
+    return vtls_own_bad(t, SSL_AD_BAD_RECORD_MAC, "decryption failed or bad record mac", err, en);
+  if (k > VTLS_RECORD + 1) return vtls_own_bad(t, SSL_AD_RECORD_OVERFLOW, "a record too long", err, en);
+  while (k > 0 && p[k - 1] == 0) k--;   /* padding */
+  if (k == 0) return vtls_own_bad(t, SSL_AD_UNEXPECTED_MESSAGE, "a record of no type", err, en);
+  int type = p[--k];
+  if (o->part_n && type != SSL3_RT_HANDSHAKE) return vtls_own_bad(t, SSL_AD_UNEXPECTED_MESSAGE, "an unexpected message", err, en);
+  if (type == SSL3_RT_APPLICATION_DATA) return (int)k;
+  if (type == SSL3_RT_ALERT && k == 2) {
+    if (p[1] == SSL_AD_CLOSE_NOTIFY) { o->ended = 1; return 0; }
+    if (p[1] == SSL_AD_USER_CANCELLED) return 0;
+    char what[120];
+    snprintf(what, sizeof what, "the peer ended the connection: %s", SSL_alert_desc_string_long(p[1]));
+    return vtls_own_bad(t, -1, what, err, en);
+  }
+  if (type != SSL3_RT_HANDSHAKE || k == 0 || k > sizeof o->part - o->part_n) return vtls_own_bad(t, SSL_AD_UNEXPECTED_MESSAGE, "an unexpected message", err, en);
+  /* a key update, which may come in parts and ends its record */
+  memcpy(o->part + o->part_n, p, k);
+  o->part_n += k;
+  const unsigned char *m = o->part;
+  if (m[0] != SSL3_MT_KEY_UPDATE) return vtls_own_bad(t, SSL_AD_UNEXPECTED_MESSAGE, "an unexpected message", err, en);
+  if (o->part_n >= 4 && (m[1] != 0 || m[2] != 0 || m[3] != 1)) return vtls_own_bad(t, SSL_AD_DECODE_ERROR, "a key update of the wrong length", err, en);
+  if (o->part_n < 5) return 0;
+  if (m[4] > 1) return vtls_own_bad(t, SSL_AD_ILLEGAL_PARAMETER, "a key update that makes no sense", err, en);
+  o->part_n = 0;
+  if (!vtls_own_next(o, 0)) return vtls_own_bad(t, SSL_AD_INTERNAL_ERROR, "cannot change keys", err, en);
+  /* one answer, before the next text, does for all that came while the
+     socket takes nothing */
+  if (m[4]) o->owed = 1;
+  if (t->held_n == 0 && !vtls_own_pay(t)) return vtls_own_bad(t, -1, "cannot change keys", err, en);
+  return 0;
+}
+/* As vtls_step, for VTLS_READ. */
+static int vtls_own_read(VTls *t, char *buf, int n, char *err, size_t en) {
+  static __thread char *room;
+  VTlsOwn *o = t->own;
+  if (n <= 0) return 0;
+  if (!o->in && !room && !(room = (char *)malloc(VTLS_IN))) { snprintf(err, en, "tls: out of memory"); return VTLS_ERROR; }
+  char *in = o->in ? o->in : room;   /* a session's own only while it has something to keep */
+  int got = 0, res = 0, none = 0;
+  for (;;) {
+    if (o->text_n > 0) {
+      size_t k = o->text_n < (size_t)(n - got) ? o->text_n : (size_t)(n - got);
+      memcpy(buf + got, in + o->text_at, k);
+      o->text_at += k; o->text_n -= k; got += (int)k;
+    }
+    if (got == n || o->ended) break;
+    if (o->bad) { if (!got) { snprintf(err, en, "tls: the connection has failed"); res = VTLS_ERROR; } break; }
+    const unsigned char *r = (const unsigned char *)in + o->rec_at;
+    if (o->rec_n >= 5) {
+      size_t body = (size_t)r[3] << 8 | r[4];
+      const char *no = r[0] != SSL3_RT_APPLICATION_DATA || r[1] != 3 ? "an unexpected message" : body < 17 ? "a record too short" : body > VTLS_IN - 5 ? "a record too long" : NULL;
+      if (no) { if (!got) res = vtls_own_bad(t, body > VTLS_IN - 5 ? SSL_AD_RECORD_OVERFLOW : SSL_AD_UNEXPECTED_MESSAGE, no, err, en); break; }
+      if (o->rec_n >= body + 5) {
+        int k = vtls_own_open(t, (unsigned char *)in + o->rec_at, body, err, en);
+        if (k > 0) { o->text_at = o->rec_at + 5; o->text_n = (size_t)k; }
+        o->rec_at += body + 5; o->rec_n -= body + 5;
+        if (k == 0 && ++none > 32) k = vtls_own_bad(t, SSL_AD_UNEXPECTED_MESSAGE, "too many empty records", err, en);
+        if (k < 0) { if (!got) res = VTLS_ERROR; break; }
+        continue;
+      }
+    }
+    if (got) break;
+    if (o->rec_n && o->rec_at) memmove(in, in + o->rec_at, o->rec_n);
+    o->rec_at = 0;
+    ssize_t k;
+    do k = vtls_recv(t->fd, in + o->rec_n, VTLS_IN - o->rec_n); while (k < 0 && errno == EINTR);
+    if (k > 0) {
+      o->all = (size_t)k < VTLS_IN - o->rec_n;
+      o->rec_n += (size_t)k;
+    } else {
+      if (k < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) res = VTLS_WANT_READ;
+      else { snprintf(err, en, k < 0 ? "tls: %s" : "%s", k < 0 ? strerror(errno) : VTLS_CUT_MSG); res = VTLS_ERROR; }
+      break;
+    }
+  }
+  if (o->text_n + o->rec_n == 0) {
+    if (o->in) { free(o->in); o->in = NULL; }
+  } else if (!o->in) {
+    size_t from = o->text_n ? o->text_at : o->rec_at, k = o->rec_at + o->rec_n - from;
+    if (!o->rec_n) k = o->text_n;
+    if (!(o->in = (char *)malloc(VTLS_IN))) { snprintf(err, en, "tls: out of memory"); o->bad = 1; o->text_n = o->rec_n = 0; return VTLS_ERROR; }
+    memcpy(o->in, room + from, k);
+    if (o->text_n) o->text_at -= from;
+    o->rec_at -= o->rec_n ? from : o->rec_at;
+  }
+  return got ? got : res;
 }
 /* Whether bytes of a write that vtls_step has taken are still to go: a
    write of none goes on with them. */
 static int vtls_holds(VTls *t) { return __atomic_load_n(&t->held_n, __ATOMIC_RELAXED) > 0; }
+
+/* Whether what a read has just given was all there is, here and in the
+   socket. Only its reader asks. */
+static int vtls_drained(VTls *t) {
+  pthread_mutex_lock(&t->mu);
+  VTlsOwn *o = t->own;
+  int is = o && o->on && o->all && o->text_n + o->rec_n == 0 && !o->ended && !o->bad;
+  pthread_mutex_unlock(&t->mu);
+  return is;
+}
 
 /* One non-blocking step. VTLS_READ returns the bytes read, 0 at the end of
    the stream; VTLS_WRITE the bytes written (at least 1); VTLS_HANDSHAKE 0
@@ -721,7 +1052,8 @@ static int vtls_holds(VTls *t) { return __atomic_load_n(&t->held_n, __ATOMIC_REL
    message in err. */
 static int vtls_step(VTls *t, int op, void *buf, int n, char *err, size_t en) {
   pthread_mutex_lock(&t->mu);
-  ERR_clear_error();
+  int own = op != VTLS_HANDSHAKE && vtls_owns(t);
+  if (!own) ERR_clear_error();
   errno = 0;
   int res, r;
   if (op == VTLS_WRITE && (t->held_n > 0 || n == 0)) {
@@ -732,11 +1064,17 @@ static int vtls_step(VTls *t, int op, void *buf, int n, char *err, size_t en) {
       return r < 0 ? VTLS_ERROR : r == 0 ? VTLS_WANT_WRITE : 0;
     }
   }
+  if (own) {
+    r = op == VTLS_READ ? vtls_own_read(t, (char *)buf, n, err, en) : vtls_own_write(t, (const char *)buf, n, err, en);
+    pthread_mutex_unlock(&t->mu);
+    return r;
+  }
   r = op == VTLS_READ ? SSL_read(t->ssl, buf, n) : op == VTLS_WRITE ? vtls_write(t, (const char *)buf, n) : SSL_do_handshake(t->ssl);
-  if (r > 0) res = op == VTLS_HANDSHAKE ? 0 : r;
+  if (r > 0) { res = op == VTLS_HANDSHAKE ? 0 : r; if (op == VTLS_WRITE) t->stuck = 0; }
   else if (r == VTLS_SENT_NONE) { snprintf(err, en, "tls: %s", strerror(errno)); res = VTLS_ERROR; }
   else {
     int e = SSL_get_error(t->ssl, r);
+    if (op == VTLS_WRITE || e == SSL_ERROR_WANT_WRITE) t->stuck = e == SSL_ERROR_WANT_WRITE;
     if (e == SSL_ERROR_WANT_READ) res = VTLS_WANT_READ;
     else if (e == SSL_ERROR_WANT_WRITE) res = VTLS_WANT_WRITE;
     else if (e == SSL_ERROR_ZERO_RETURN && op == VTLS_READ) res = 0;
@@ -758,7 +1096,11 @@ static int vtls_step(VTls *t, int op, void *buf, int n, char *err, size_t en) {
 /* Tell the peer we are done (close_notify), without waiting for its reply. */
 static void vtls_close_notify(VTls *t) {
   pthread_mutex_lock(&t->mu);
-  if (SSL_is_init_finished(t->ssl)) { ERR_clear_error(); SSL_shutdown(t->ssl); }
+  if (vtls_owns(t)) {
+    static const unsigned char bye[2] = { SSL3_AL_WARNING, SSL_AD_CLOSE_NOTIFY };
+    if (!t->own->bad && vtls_unhold(t) > 0) (void)vtls_own_say(t, SSL3_RT_ALERT, bye, 2);
+    SSL_set_shutdown(t->ssl, SSL_SENT_SHUTDOWN);   /* its session is good to resume */
+  } else if (SSL_is_init_finished(t->ssl)) { ERR_clear_error(); SSL_shutdown(t->ssl); }
   ERR_clear_error();
   pthread_mutex_unlock(&t->mu);
 }
@@ -766,6 +1108,7 @@ static void vtls_close_notify(VTls *t) {
 static void vtls_free(VTls *t) {
   if (!t) return;
   SSL_free(t->ssl);
+  vtls_own_free(t->own);
   pthread_mutex_destroy(&t->mu);
   free(t->held);
   free(t);
@@ -942,6 +1285,20 @@ static int vcrypto(int op, const unsigned char *a, size_t an, const unsigned cha
   }
   snprintf(err, en, "crypto: unknown operation %d", op);
   return -1;
+}
+
+/* HKDF-Expand-Label with no context (RFC 8446, 7.1) */
+static int vquic_label(int sha384, const unsigned char *secret, size_t sn, const char *label, unsigned char *out, size_t n) {
+  unsigned char info[32], *o = NULL, want[2] = { (unsigned char)n, (unsigned char)sha384 };
+  size_t ln = strlen(label), on = 0;
+  char err[200];
+  info[0] = 0; info[1] = (unsigned char)n; info[2] = (unsigned char)(6 + ln);
+  memcpy(info + 3, "tls13 ", 6); memcpy(info + 9, label, ln); info[9 + ln] = 0;
+  if (vcrypto(11, secret, sn, info, 10 + ln, want, 2, NULL, 0, &o, &on, err, sizeof err) != 0) return 0;
+  memcpy(out, o, n);
+  OPENSSL_cleanse(o, on);
+  free(o);
+  return 1;
 }
 
 /* ---------- QUIC packets (RFC 9001, section 5) ----------
@@ -1232,19 +1589,6 @@ static pthread_once_t vquic_once = PTHREAD_ONCE_INIT;
 static void vquic_index_init(void) { vquic_index = SSL_get_ex_new_index(0, NULL, NULL, NULL, NULL); }
 static VQuic *vquic_of(const SSL *s) { return vquic_index < 0 ? NULL : (VQuic *)SSL_get_ex_data(s, vquic_index); }
 
-/* HKDF-Expand-Label with no context (RFC 8446, 7.1) */
-static int vquic_label(int sha384, const unsigned char *secret, size_t sn, const char *label, unsigned char *out, size_t n) {
-  unsigned char info[32], *o = NULL, want[2] = { (unsigned char)n, (unsigned char)sha384 };
-  size_t ln = strlen(label), on = 0;
-  char err[200];
-  info[0] = 0; info[1] = (unsigned char)n; info[2] = (unsigned char)(6 + ln);
-  memcpy(info + 3, "tls13 ", 6); memcpy(info + 9, label, ln); info[9 + ln] = 0;
-  if (vcrypto(11, secret, sn, info, 10 + ln, want, 2, NULL, 0, &o, &on, err, sizeof err) != 0) return 0;
-  memcpy(out, o, n);
-  OPENSSL_cleanse(o, on);
-  free(o);
-  return 1;
-}
 static void vquic_secret(const SSL *s, const char *line) {
   VQuic *q = vquic_of(s);
   if (!q) return;
@@ -1252,20 +1596,14 @@ static void vquic_secret(const SSL *s, const char *line) {
     { "CLIENT_HANDSHAKE_TRAFFIC_SECRET ", 0, 2 }, { "SERVER_HANDSHAKE_TRAFFIC_SECRET ", 1, 2 },
     { "CLIENT_TRAFFIC_SECRET_0 ", 0, 3 }, { "SERVER_TRAFFIC_SECRET_0 ", 1, 3 } };
   for (int i = 0; i < 4; i++) {
-    size_t k = strlen(kinds[i].name);
-    if (strncmp(line, kinds[i].name, k) != 0) continue;
-    const char *hex = strchr(line + k, ' ');   /* after the client's random */
     unsigned char secret[EVP_MAX_MD_SIZE];
     size_t n = 0;
-    int bad = !hex;
-    for (hex = hex ? hex + 1 : ""; !bad && hex[0] && hex[1] && n < sizeof secret; hex += 2) {
-      unsigned v;
-      if (sscanf(hex, "%2x", &v) != 1) bad = 1; else secret[n++] = (unsigned char)v;
-    }
+    int is = vtls_logged(line, kinds[i].name, secret, &n);
+    if (is == 0) continue;
     const SSL_CIPHER *c = SSL_get_pending_cipher(s);
     if (!c) c = SSL_get_current_cipher(s);
     unsigned id = c ? SSL_CIPHER_get_protocol_id(c) : 0;
-    if (bad || id < 0x1301 || id > 0x1303) { q->failed = 1; return; }
+    if (is < 0 || id < 0x1301 || id > 0x1303) { q->failed = 1; return; }
     unsigned char suite = (unsigned char)(id - 0x1300);
     int write = kinds[i].server == q->server;
     if (!write) {
