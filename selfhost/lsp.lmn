@@ -905,8 +905,8 @@ fn module_text(sv: Server, st: State, d: Doc, mpath: Str) -> Option[Str] {
 }
 
 // The members after `recv.` or `recv.pre`; None when the cursor is not
-// after a dot.
-fn member_completions(sv: Server, st: State, d: Doc, off: Int) -> Option[List[mcp.J]] {
+// after a dot. `cut`: see `patches`.
+fn member_completions(sv: Server, st: State, d: Doc, off: Int, cut: Int) -> Option[List[mcp.J]] {
     let text = d.text
     let bs = text.bytes()
     let off = off.min(bs.len())
@@ -935,19 +935,8 @@ fn member_completions(sv: Server, st: State, d: Doc, off: Int) -> Option[List[mc
             None => {},
         }
     }
-    // Two ways to turn the text into a program where the receiver ends at
-    // the dot: cut the rest of the line (`recv.|name(args)`), or drop just
-    // the word being completed (receivers spanning lines).
-    let mut stop = off
-    while stop < bs.len() && is_ident_byte(bs[stop]) {
-        stop = stop + 1
-    }
-    let mut eol = off
-    while eol < bs.len() && bs[eol] != 10 {
-        eol = eol + 1
-    }
     let ov = overlay(st, d.path)
-    for patched in [text.slice(0, recv_end) + text.slice(eol, text.len()), text.slice(0, recv_end) + text.slice(stop, text.len())] {
+    for patched in patches(text, text.slice(0, recv_end), off, cut) {
         let a = analyze(sv, st, d.path, patched, ov, false)
         let (p, c) = match (a.program, a.checked) {
             (Some(p), Some(c)) => (p, c),
@@ -976,6 +965,201 @@ fn member_completions(sv: Server, st: State, d: Doc, off: Int) -> Option[List[mc
         }
     }
     Some([])
+}
+
+// Ways to turn the text into a program where what is before the cursor ends
+// with `head`: cut the rest of the line (`recv.|name(args)`), drop just the
+// word at the cursor (receivers spanning lines), or cut the line and close
+// the brackets left open, as `g(recv.|` leaves one: those of the line, or
+// all of the statement's. A line that opens a block keeps its `{`, and gets
+// `{}` when it is not written yet. `cut` is further on than the cursor for a
+// call whose `(` is at `off`, on the line of the argument being written: its
+// `)` may follow below.
+fn patches(text: Str, head: Str, off: Int, cut: Int) -> List[Str] {
+    let bs = text.bytes()
+    let mut stop = off
+    while stop < bs.len() && is_ident_byte(bs[stop]) {
+        stop = stop + 1
+    }
+    let mut eol = cut
+    while eol < bs.len() && bs[eol] != 10 {
+        eol = eol + 1
+    }
+    let after = text.slice(eol, text.len())
+    let mut line = head.len()
+    while line > 0 && bs[line - 1] != 10 {
+        line = line - 1
+    }
+    let close = |opens: List[Open]| opens.reverse().map(|o| if o.symbol == "(" { ")" } else { "]" }).join("")
+    let open = open_brackets(head)
+    let (here, all) = (close(open.filter(|o| o.lo >= line)), close(open))
+    let block = if text.slice(off, eol).trim().ends_with("\{") { " \{" } else { "" }
+    let ways = [head + after, head + text.slice(stop, text.len()), head + here + block + after, head + all + block + after, head + here + " \{}" + after]
+    (if cut > off { ways + [text.slice(0, off + 1) + after] } else { ways }).distinct()
+}
+
+// A bracket that is open: `(` or `[`, where it is, the name it calls
+// (`f(`, and `m` with `dot` for `x.m(`; "" when it calls none), the
+// argument the text ends in, counted from 0, and that argument's name if
+// it is given one.
+struct Open {
+    symbol: Str,
+    lo: Int,
+    callee: Str,
+    dot: Bool,
+    arg: Int,
+    named: Str,
+}
+
+// The brackets of `head`'s last statement that it leaves open, the
+// innermost last: those after the last `{` that is open.
+fn open_brackets(head: Str) -> List[Open] {
+    let toks = match lexer.lex(head) {
+        Ok(ts) => ts,
+        // the text ends inside a string: what is before it
+        Err(e) => match lexer.lex(head.slice(0, e.lo)) {
+            Ok(ts) => ts,
+            Err(_) => { return [] },
+        },
+    }
+    let mut stack: List[Open] = []
+    // the parameters of `|a, b| ...` have commas of their own
+    let mut in_params = false
+    for (i, t) in toks.with_index() {
+        let word = |k: Int| match toks.get(k).map(|x| x.kind) {
+            Some(Symbol(w) | Keyword(w)) => w,
+            _ => "",
+        }
+        let name = |k: Int| match toks.get(k).map(|x| x.kind) {
+            Some(Ident(w)) => w,
+            _ => "",
+        }
+        let starts = ["(", "[", ","].contains(word(i - 1))
+        match t.kind {
+            Symbol("|") if in_params || starts => { in_params = !in_params },
+            Symbol("(" | "[" | "\{" as s) => {
+                let calls = s == "(" && name(i - 1) != "" && toks[i - 1].hi == t.lo && word(i - 2) != "fn"
+                let dot = word(i - 2) == "." || word(i - 2) == "?."
+                stack.push(Open { symbol: s, lo: t.lo, callee: if calls { name(i - 1) } else { "" }, dot, arg: 0, named: "" })
+            },
+            Symbol(")" | "]" | "\}") => {
+                let _ = stack.pop()
+            },
+            Symbol(",") if !in_params && !stack.is_empty() => {
+                let k = stack.len() - 1
+                stack[k].arg = stack[k].arg + 1
+                stack[k].named = ""
+            },
+            Ident(w) if starts && !in_params && word(i + 1) == ":" && !stack.is_empty() => { stack[stack.len() - 1].named = w },
+            _ => {},
+        }
+    }
+    stack.reverse().take_while(|o| o.symbol != "\{").reverse()
+}
+
+// ---------- signature help ----------
+
+// The signature of the function whose call the cursor is in, and which
+// parameter it is at.
+fn signature_help(sv: Server, st: State, d: Doc, off: Int) -> mcp.J {
+    let text = d.text
+    let o = match open_brackets(text.slice(0, off)).reverse().find(|o| o.callee != "") {
+        Some(o) => o,
+        None => { return JNull },
+    }
+    let found = if o.dot { member_completions(sv, st, d, o.lo, off) ?? [] } else { named_here(sv, st, d, o.lo, off) }
+    for it in found {
+        let detail = str_of(mcp.member("detail", it))
+        if str_of(mcp.member("label", it)) != o.callee {
+            continue
+        }
+        // a variable that holds a function says only its type
+        let label = if detail.starts_with("fn(") { o.callee + detail.slice(2, detail.len()) } else { detail }
+        match parameters(label) {
+            Some(ps) => {
+                let bs = label.bytes()
+                let ps = ps.filter(|p| !o.dot || (p.0 != "self" && !p.0.starts_with("self:")))
+                let active = match ps.with_index().find(|p| o.named != "" && p.1.0.starts_with(o.named + ":")) {
+                    Some((k, _)) => k,
+                    None => if o.arg >= ps.len() && (ps.last().map(|p| p.0 == "...") ?? false) { ps.len() - 1 } else { o.arg },
+                }
+                let shown = [("label", jstr(label)), ("parameters", JList(ps.map(|p| obj([("label", JList([jint(units(bs, 0, p.1)), jint(units(bs, 0, p.2))]))]))))]
+                let doc = match mcp.member("documentation", it) {
+                    JNull => [],
+                    dc => [("documentation", dc)],
+                }
+                return obj([("signatures", JList([obj(shown + doc)])), ("activeSignature", jint(0)), ("activeParameter", jint(active))])
+            },
+            None => {},
+        }
+    }
+    JNull
+}
+
+// What a name without a dot before it may mean where the call at `paren`
+// is, from the text as last checked or, when it did not load since the call
+// is half written, with that call closed.
+fn named_here(sv: Server, st: State, d: Doc, paren: Int, off: Int) -> List[mcp.J] {
+    if items_of(d.a).is_some() {
+        return general_completions(sv, st, d, paren)
+    }
+    let ov = overlay(st, d.path)
+    for patched in patches(d.text, d.text.slice(0, paren) + "()", paren, off) {
+        let a = analyze(sv, st, d.path, patched, ov, false)
+        if items_of(a).is_some() {
+            return general_completions(sv, st, { d with text: patched, a }, paren)
+        }
+    }
+    []
+}
+
+// The parameters in a signature, `fn f[T](a: T, k: Int = 1) -> T`: the text
+// of each and where it is. None when it is not a function's.
+fn parameters(sig: Str) -> Option[List[(Str, Int, Int)]] {
+    let toks = match lexer.lex(sig) {
+        Ok(ts) => ts,
+        Err(_) => { return None },
+    }
+    let mut out: List[(Str, Int, Int)] = []
+    let mut depth = 0
+    let mut inside = false
+    let mut from = 0
+    for t in toks {
+        let s = match t.kind {
+            Symbol(s) => s,
+            _ => "",
+        }
+        if !inside {
+            if s == "(" && depth == 0 {
+                inside = true
+                from = t.hi
+            } else if s == "[" {
+                depth = depth + 1
+            } else if s == "]" {
+                depth = depth - 1
+            }
+            continue
+        }
+        let ends = depth == 0 && s == ")"
+        if ends || (depth == 0 && s == ",") {
+            let part = sig.slice(from, t.lo)
+            let text = part.trim()
+            let lo = from + (part.index_of(text) ?? 0)
+            if text != "" {
+                out.push((text, lo, lo + text.len()))
+            }
+            from = t.hi
+        }
+        if ends {
+            return Some(out)
+        }
+        if ["(", "[", "\{"].contains(s) {
+            depth = depth + 1
+        } else if [")", "]", "}"].contains(s) {
+            depth = depth - 1
+        }
+    }
+    None
 }
 
 fn members(a: Analysis, p: refs.Program, c: typecheck.Checked, e: ast.Expr, safe: Bool) -> List[mcp.J] {
@@ -1545,6 +1729,7 @@ fn capabilities() -> mcp.J {
         ("hoverProvider", JBool(true)),
         ("definitionProvider", JBool(true)),
         ("completionProvider", obj([("triggerCharacters", JList([jstr(".")]))])),
+        ("signatureHelpProvider", obj([("triggerCharacters", JList([jstr("("), jstr(",")])), ("retriggerCharacters", JList([jstr(")")]))])),
         ("codeActionProvider", JBool(true)),
         ("documentSymbolProvider", JBool(true)),
         ("referencesProvider", JBool(true)),
@@ -1663,8 +1848,12 @@ fn handle(sv: Server, mut st: State, msg: mcp.J) -> List[mcp.J] {
             None => reply(JNull),
         },
         "textDocument/completion" => match position(st, params) {
-            Some((d, off)) => reply(JList(member_completions(sv, st, d, off) ?? general_completions(sv, st, d, off))),
+            Some((d, off)) => reply(JList(member_completions(sv, st, d, off, off) ?? general_completions(sv, st, d, off))),
             None => reply(JList([])),
+        },
+        "textDocument/signatureHelp" => match position(st, params) {
+            Some((d, off)) => reply(signature_help(sv, st, d, off)),
+            None => reply(JNull),
         },
         "textDocument/codeAction" => match st.docs.get(doc_uri) {
             Some(d) => {
