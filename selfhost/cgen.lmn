@@ -448,24 +448,25 @@ fn where(self: Cg, sp: ast.Span) -> Str {
     // the debug backend's thunks take the place as a parameter, so their
     // C does not change when the code above them moves (mc.th_span)
     if sp.file < 0 {
-        return "((const char*)(intptr_t)w_{-1 - sp.file})"
+        return "((const char*)(intptr_t)w__{-1 - sp.file})"
     }
     let (l, col) = self.line_col(sp.file, sp.lo)
     c_string("{diag.path_of(self.files, sp.file)}:{l}:{col}")
 }
 
-// A variable's C name: its Limen name and its number (`total_15`), so a
+// A variable's C name: its Limen name and its number (`total__15`), so a
 // debugger and the C itself show which variable is which. Characters C
 // does not allow in a name (the `$` of the compiler's own variables)
 // become `_`; a variable with no name is `v15`. The number keeps every
-// name apart from the others and from C's own.
+// name apart from the others and from C's own, and the two `_` from the
+// macros of system headers: Apple's have `ts_32` and `ns_64`.
 // The compiler's own temporaries have a `$` first, which C does without.
 fn var_name(v: ir.Var) -> Str {
     let all = v.name.bytes()
     let kept = if all.len() > 0 && all[0] == 36 { all.skip(1) } else { all }
     let n = bytes(kept.map(|b| if (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95 { b } else { 95 })).to_str()
     let first = if n.is_empty() { 0 } else { n.bytes()[0] }
-    if n.is_empty() || (first >= 48 && first <= 57) { "v{v.id}" } else { "{n}_{v.id}" }
+    if n.is_empty() || (first >= 48 && first <= 57) { "v{v.id}" } else { "{n}__{v.id}" }
 }
 
 // A `mut` parameter is a pointer to the caller's place: every use goes
