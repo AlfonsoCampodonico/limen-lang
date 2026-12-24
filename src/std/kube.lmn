@@ -56,6 +56,11 @@ foreign "limen" {
 // kept in it for the next request; a task that uses it holds its own copy.
 pub struct Client {
     net: Net,
+    // makes the requests over TLS, whose connections it keeps open: a
+    // handshake costs more than most requests do. Of `net`, and made anew
+    // with it, since a connection has the client certificate it was opened
+    // with.
+    conns: http.Client,
     base: Str,
     ns: Str,
     // the file the token is read from, read again when it changes; None
@@ -154,7 +159,8 @@ pub fn in_cluster(fs: Fs, env: Env, net: Net) -> Result[Client, IoError] {
     let trusting = net.trusting(ca).map_error(|e| failed("the service account's ca.crt", e))?
     let ns = (read_account(fs, "namespace")?).trim()
     let addr = if host.contains(":") { "[{host}]:{port}" } else { "{host}:{port}" }
-    Ok(Client { net: trusting.only(addr), base: "https://{addr}", ns, token_file: Some(file), token, token_ms })
+    let net = trusting.only(addr)
+    Ok(Client { net, conns: http.client(net), base: "https://{addr}", ns, token_file: Some(file), token, token_ms })
 }
 
 // The client through `kubectl proxy` (or any API server that needs no
@@ -162,7 +168,7 @@ pub fn in_cluster(fs: Fs, env: Env, net: Net) -> Result[Client, IoError] {
 // "default".
 pub fn proxy(net: Net, base: Str) -> Client {
     let b = if base.ends_with("/") { base.slice(0, base.len() - 1) } else { base }
-    Client { net, base: b, ns: "default", token_file: None, token: secret.hide(""), token_ms: 0ms }
+    Client { net, conns: http.client(net), base: b, ns: "default", token_file: None, token: secret.hide(""), token_ms: 0ms }
 }
 
 // A kubeconfig, as much of it as the client reads.
@@ -402,7 +408,8 @@ fn load_config(fs: Fs, file: Str, context: Str, net: Net, runner: Option[Runner]
     let c = credentials(fs, dir, user_name, user, trusting, runner)?
     let base = if prefix.ends_with("/") { prefix.slice(0, prefix.len() - 1) } else { prefix }
     let ns = given(ctx.namespace) ?? "default"
-    Ok((Client { net: c.net.only(hostport), base: "https://{hostport}{base}", ns, token_file: c.token_file, token: c.token, token_ms: c.token_ms }, c.plugin))
+    let net = c.net.only(hostport)
+    Ok((Client { net, conns: http.client(net), base: "https://{hostport}{base}", ns, token_file: c.token_file, token: c.token, token_ms: c.token_ms }, c.plugin))
 }
 
 // The user's credentials: `net` presenting its client certificate, if it
@@ -597,11 +604,16 @@ fn after_401(mut self: Client) -> Result[Bool, IoError] {
 // and send it once more. What it read is kept in the client.
 fn request(mut self: Client, method: Str, path: Str, content_type: Str, body: Str) -> Result[http.Response, IoError] {
     let token = self.current_token()?
-    let r = http.request(self.net, method, self.base + path, headers(token, content_type), body)?
+    let r = self.ask(method, path, headers(token, content_type), body)?
     if r.status == 401 && self.after_401()? {
-        return http.request(self.net, method, self.base + path, headers(self.token.reveal(), content_type), body)
+        return self.ask(method, path, headers(self.token.reveal(), content_type), body)
     }
     Ok(r)
+}
+
+fn ask(self: Client, method: Str, path: Str, headers: List[http.Header], body: Str) -> Result[http.Response, IoError] {
+    let url = self.base + path
+    if url.starts_with("https://") { self.conns.request(method, url, headers, body) } else { http.request(self.net, method, url, headers, body) }
 }
 
 fn send(mut self: Client, method: Str, path: Str, content_type: Str, body: Str) -> Result[(Int, json.Value), IoError] {
@@ -785,6 +797,7 @@ fn status_message(s: json.Value) -> Str {
 fn refresh(mut self: ExecClient, p: Plugin) -> Result[(), IoError] {
     let c = run_plugin(p)?
     self.client.net = with_credential(self.net, p, c)?
+    self.client.conns = http.client(self.client.net)
     self.client.token = c.token
     self.expires_ms = c.expires_ms
     Ok(())

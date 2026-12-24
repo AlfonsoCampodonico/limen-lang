@@ -2033,6 +2033,7 @@ W_RT WIo Cap_conn_read(WCap *c);
 W_RT WIo Cap_conn_write(WCap *c, WStr *s);
 W_RT WIo Cap_conn_read_until(WCap *c, int64_t at, int64_t ms);
 W_RT WIo Cap_conn_write_until(WCap *c, WStr *s, int64_t at, int64_t ms);
+W_RT bool w_conn_idle(WCap *c);  /* for std http's Client */
 W_RT WIo Cap_conn_read_within(WCap *c, WCap *clock, int64_t ms);
 W_RT WIo Cap_conn_write_within(WCap *c, WCap *clock, int64_t ms, WStr *s);
 
