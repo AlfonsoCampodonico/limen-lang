@@ -15,12 +15,16 @@
 
 typedef struct { void (*help)(const char *name); void (*files)(const char *(*picked)(const char *token, const char *dir)); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); } WUiHooks;
 extern const WUiHooks *w_ui_hooks;
+#ifndef UI_BOARD   // dev/ui/drive_mac.m has one that is not the user's
+#define UI_BOARD NSPasteboard.generalPasteboard
+#endif
 #include "limen_ui_files.h"
 #include "limen_ui_clip.h"
 #include "limen_ui_font.h"
 #include "limen_ui_look.h"
 #include "limen_ui_draw.h"
 #include "limen_ui_page.h"
+#include "limen_ui_photo.h"
 #include "limen_ui_ink.h"
 typedef void (*UiEvent)(int64_t id, int64_t seq, int64_t value, const char *text);
 
@@ -253,6 +257,7 @@ static NSArray<NSString *> *ui_parts(NSString *s) {
 @property NSWindow *window;
 @property NSView *page;
 @property NSArray<NSString *> *menus, *tools, *places, *marks, *offers;   // and what is offered at the caret, three to a line
+@property NSArray<NSString *> *kinds;      // the endings of the files that its editors have dropped or pasted in them
 @property NSArray<NSNumber *> *heads;      // the line each item of the toolbar starts at
 @property (readonly) BOOL trails;          // the toolbar says where the window is, in the title's place
 @property NSInteger offer;                 // which of those Enter chooses
@@ -273,6 +278,8 @@ static NSString *const UI_SHOWN = @"LimenShown", *const UI_GROUND = @"LimenGroun
 static void ui_selected(LimenUi *u);
 static void ui_offered(LimenUi *u);
 static BOOL ui_offer_key(NSTextView *t, NSString *key);
+static BOOL ui_gives(NSTextView *t, NSPasteboard *b);
+static void ui_give(NSTextView *t, NSPasteboard *b);
 // A place's line, marked softly when the program has colours of its own, with
 // the icon in its accent.
 @interface LimenRow : NSTableRowView
@@ -796,13 +803,17 @@ static void sketch_marks(const UiSketch *k) {
     UiMark *m = &k->marks[i];
     BOOL words = m->kind == 'w' && m->w > 0 && !strpbrk(m->text, "\n\r\t");
     if (!words || !set || set->color != m->color || set->much != m->much) sketch_glyphs(&held);
-    if (m->kind == '(' || m->kind == ')' || m->kind == 'p') set = NULL;
+    if (m->kind == '(' || m->kind == ')' || m->kind == 'p' || m->kind == 'i') set = NULL;
     if (m->kind == 'p') {
       [NSGraphicsContext saveGraphicsState];
       NSRectClip(CGRectStandardize(NSMakeRect(m->x, m->y, m->w, m->h)));
       CGContextTranslateCTM(NSGraphicsContext.currentContext.CGContext, m->x, m->y);
       sketch_marks(ui_sketch_inner(m));
       [NSGraphicsContext restoreGraphicsState];
+      continue;
+    }
+    if (m->kind == 'i') {
+      ui_photo_draw(NSGraphicsContext.currentContext.CGContext, m);
       continue;
     }
     if (m->kind == '(') {
@@ -1058,7 +1069,7 @@ static BOOL sketch_pictures(const UiSketch *k) {
 static NSRect sketch_bounds(const UiMark *m) {
   double x0 = m->x, y0 = m->y, x1 = m->x, y1 = m->y, more = 1;
   switch (m->kind) {
-    case 'b': case 'p': return CGRectStandardize(NSMakeRect(m->x, m->y, m->w, m->h));
+    case 'b': case 'p': case 'i': return CGRectStandardize(NSMakeRect(m->x, m->y, m->w, m->h));
     case 'd': case 'o': more += MAX(m->w, 0) + m->size; break;
     case 's': case 'f':
       for (int i = 0; i < m->n; i++) {
@@ -1499,12 +1510,33 @@ static NSDictionary *ui_writing(LimenEditor *t);
       NSUInteger i = [m characterIndexForGlyphAtIndex:g];
       NSRange whole;
       if (i < self.textStorage.length && [self.textStorage attribute:UI_LEADS atIndex:i longestEffectiveRange:&whole inRange:NSMakeRange(0, self.textStorage.length)]) {
+        [self.window makeFirstResponder:self];
         self.led([[self.string substringToIndex:whole.location] lengthOfBytesUsingEncoding:NSUTF8StringEncoding]);
         return;
       }
     }
   }
   [super mouseDown:e];
+}
+// Files and pictures, pasted or dropped, that the program has a use for.
+- (void)paste:(id)sender {
+  if (ui_gives(self, UI_BOARD)) ui_give(self, UI_BOARD); else [super paste:sender];
+}
+- (NSArray<NSPasteboardType> *)acceptableDragTypes {
+  NSArray *had = [super acceptableDragTypes], *more = @[NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeTIFF];
+  return self.fieldEditor ? had : [had arrayByAddingObjectsFromArray:more];
+}
+- (NSDragOperation)dragOperationForDraggingInfo:(id<NSDraggingInfo>)d type:(NSPasteboardType)type {
+  return ui_gives(self, d.draggingPasteboard) ? NSDragOperationCopy : [super dragOperationForDraggingInfo:d type:type];
+}
+- (BOOL)prepareForDragOperation:(id<NSDraggingInfo>)d { return ui_gives(self, d.draggingPasteboard) || [super prepareForDragOperation:d]; }
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)d {
+  if (!ui_gives(self, d.draggingPasteboard)) return [super performDragOperation:d];
+  NSUInteger at = [self characterIndexForInsertionAtPoint:[self convertPoint:d.draggingLocation fromView:nil]];
+  [self.window makeFirstResponder:self];
+  self.selectedRange = NSMakeRange(at, 0);
+  ui_give(self, d.draggingPasteboard);
+  return YES;
 }
 - (NSUndoManager *)undoManager {
   if (!self.undoing) self.undoing = [[NSUndoManager alloc] init];
@@ -1515,6 +1547,7 @@ static NSDictionary *ui_writing(LimenEditor *t);
 - (BOOL)validateMenuItem:(NSMenuItem *)it {
   if (it.action == @selector(undo:)) return self.undoManager.canUndo;
   if (it.action == @selector(redo:)) return self.undoManager.canRedo;
+  if (it.action == @selector(paste:) && ui_gives(self, UI_BOARD)) return YES;
   return [super validateMenuItem:it];
 }
 // As wide as what shows it, whatever width either began with: a bar that takes
@@ -2117,6 +2150,61 @@ static BOOL ui_offer_key(NSTextView *t, NSString *key) {
   else return NO;
   ui_offers_in(t).needsDisplay = YES;
   return YES;
+}
+// ---------- files that are dropped or pasted ----------
+
+// The files there, when all of them end as the program says.
+static NSArray<NSURL *> *ui_given_files(LimenWin *w, NSPasteboard *b) {
+  NSArray<NSURL *> *all = [b readObjectsForClasses:@[NSURL.class] options:@{ NSPasteboardURLReadingFileURLsOnlyKey: @YES }];
+  for (NSURL *u in all) if (![w.kinds containsObject:u.pathExtension.lowercaseString]) return nil;
+  return all.count ? all : nil;
+}
+// Whether there is a picture and no text that it goes with: a table copied from
+// another program has both, and a browser's picture only its address.
+static BOOL ui_given_picture(LimenWin *w, NSPasteboard *b) {
+  if (![w.kinds containsObject:@"png"] || [b.types containsObject:NSPasteboardTypeFileURL]) return NO;
+  if (![b availableTypeFromArray:@[NSPasteboardTypePNG, NSPasteboardTypeTIFF]]) return NO;
+  NSString *s = [[b stringForType:NSPasteboardTypeString] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+  return !s.length || (([s hasPrefix:@"http://"] || [s hasPrefix:@"https://"]) && [s rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location == NSNotFound);
+}
+static BOOL ui_gives(NSTextView *t, NSPasteboard *b) {
+  LimenWin *w = t.window ? ui_win_of(t.window) : nil;
+  return w.kinds.count && !t.fieldEditor && t.editable && (ui_given_files(w, b) || ui_given_picture(w, b));
+}
+// Says which they are, after what the text says of its caret.
+static void ui_give(NSTextView *t, NSPasteboard *b) {
+  LimenWin *w = ui_win_of(t.window);
+  NSMutableArray<NSString *> *ids = [NSMutableArray array];
+  for (NSURL *u in ui_given_files(w, b)) {
+    // the system lets the program into what the user dropped on it, or pasted
+    BOOL let = [u startAccessingSecurityScopedResource];
+    int fd = open(u.fileSystemRepresentation, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+    struct stat st;
+    if (fd >= 0 && (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))) { close(fd); fd = -1; }
+    if (let) [u stopAccessingSecurityScopedResource];
+    if (fd < 0) continue;
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
+    [ids addObject:@(ui_files_keep('f', fd, strdup(u.lastPathComponent.UTF8String ?: "file"))).stringValue];
+  }
+  if (!ids.count && ui_given_picture(w, b)) {
+    NSData *d = [b dataForType:NSPasteboardTypePNG];
+    if (!d) d = [[NSBitmapImageRep imageRepWithData:[b dataForType:NSPasteboardTypeTIFF]] representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+    if (d.length) {
+      int id = ui_files_keep('f', -1, strdup("picture.png"));
+      char *own = malloc(d.length);
+      if (!own) abort();
+      memcpy(own, d.bytes, d.length);
+      pthread_mutex_lock(&uf_mu);
+      uf_files[id].data = own;
+      uf_files[id].size = (int64_t)d.length;
+      pthread_mutex_unlock(&uf_mu);
+      [ids addObject:@(id).stringValue];
+    }
+  }
+  if (!ids.count) { NSBeep(); return; }
+  NSString *all = [ids componentsJoinedByString:@" "];
+  int which = w.ident;
+  dispatch_async(dispatch_get_main_queue(), ^{ ui_event(-15, which, 0, all.UTF8String); });
 }
 static NSScrollView *scrolled(NSView *x, BOOL frame) {
   NSScrollView *s = [[NSScrollView alloc] init];
@@ -3240,7 +3328,7 @@ static void ui_show(LimenWin *w, LimenUi *u) {
 static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
   unichar op = [f[0] characterAtIndex:0];
   if (op == 'N') { ui_new(f[1].intValue, (char)[f[2] characterAtIndex:0]); return; }
-  if (op == 'W' || op == 'X' || op == 'M' || op == 'C' || op == 'B' || op == 'S' || op == 'Q' || op == 'L' || op == 'Z' || op == 'O' || op == 'F') {   // a window's
+  if (op == 'W' || op == 'X' || op == 'M' || op == 'C' || op == 'B' || op == 'S' || op == 'Q' || op == 'L' || op == 'Z' || op == 'O' || op == 'F' || op == 'g') {   // a window's
     LimenWin *w = ui_wins[@(f[1].intValue)];
     if (op == 'W') {
       if (!w) { ui_win_new(f[1].intValue, f[2], 480, 360); return; }
@@ -3254,6 +3342,7 @@ static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
     else if (op == 'S') ui_side(w, f.count > 2 ? f[2].integerValue : -1, f.count > 2 ? [f subarrayWithRange:NSMakeRange(3, f.count - 3)] : nil);
     else if (op == 'Z') ui_marks(w, [f subarrayWithRange:NSMakeRange(2, f.count - 2)]);
     else if (op == 'O') ui_offers(w, [f subarrayWithRange:NSMakeRange(2, f.count - 2)]);
+    else if (op == 'g') w.kinds = [f subarrayWithRange:NSMakeRange(2, f.count - 2)];
     else if (op == 'F') ui_place_menu(w, [f subarrayWithRange:NSMakeRange(2, f.count - 2)]);
     else if (op == 'L') ui_christen(w, [f subarrayWithRange:NSMakeRange(2, f.count - 2)]);
     else if (op == 'Q') {
@@ -3423,9 +3512,6 @@ void limen_ui_close(void) {
 
 // On the task's own thread: the system may ask the user first whether the
 // program may paste, and the window goes on meanwhile.
-#ifndef UI_BOARD   // dev/ui/drive_mac.m has one that is not the user's
-#define UI_BOARD NSPasteboard.generalPasteboard
-#endif
 static pthread_mutex_t uc_turn = PTHREAD_MUTEX_INITIALIZER;
 static BOOL ui_clip_shut(void) {
   pthread_mutex_lock(&ui_mu);

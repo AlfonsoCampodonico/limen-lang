@@ -1,0 +1,108 @@
+// Pictures that are pasted or dropped, of the std `ui` module, without a
+// window, and in one (test/ui.sh): each shows in the text, in the place of its
+// sign.
+use ui
+
+struct Note {
+    text: Str,
+    at: Int,
+    photos: List[ui.Photo],
+    said: Str,
+}
+
+enum Msg {
+    Wrote(Str, Int),
+    Given(List[ui.File]),
+    Read(Str, ui.Photo),
+    Failed(Str),
+    Pressed(Int),
+}
+
+// "#" stands for a picture, the first for the first and so on.
+fn looks(n: Note) -> List[ui.Look] {
+    let mut out: List[ui.Look] = []
+    for at in 0..<n.text.len() {
+        if n.text.slice(at, at + 1) != "#" { continue }
+        if let Some(p) = n.photos.get(out.len()) {
+            let shown = ui.picture(p.width, p.height, [ui.Shot(0.0, 0.0, p.width, p.height, p)])
+            out.push({ ui.look(at, at + 1, ui.Plain) with shown: ui.Instead(shown, 0.0) })
+        }
+    }
+    out
+}
+
+fn view(n: Note) -> ui.Node[Msg] {
+    let draft = { ui.draft("note", n.text, n.at, n.at) with looks: looks(n) }
+    let page = ui.Page(draft, "The note", |s, _, to| Wrote(s, to), |at| Pressed(at))
+    ui.Given(["png", "jpg"], |files| Given(files), ui.Column([ui.Grow(page), ui.Label(n.said)]))
+}
+
+fn step(jobs: Chan[List[ui.File]], mut n: Note, m: Msg) {
+    match m {
+        Wrote(s, at) => { (n.text, n.at) = (s, at) },
+        Given(files) => {
+            for f in files { n.said = n.said + "{f.name()} " }
+            jobs.send(files)
+        },
+        Read(_, p) => {
+            n.photos.push(p)
+            n.text = n.text.slice(0, n.at) + "#" + n.text.slice(n.at, n.text.len())
+            n.at = n.at + 1
+            n.said = n.said + "{p.width.to_int()}x{p.height.to_int()} "
+        },
+        Failed(e) => { n.said = n.said + "{e} " },
+        Pressed(_) => {},
+    }
+}
+
+fn reads(desk: Ui, jobs: Chan[List[ui.File]], inbox: Chan[Msg]) {
+    while let Some(files) = jobs.recv() {
+        for f in files {
+            let said = match f.read_bytes() {
+                Ok(b) => match ui.photo(desk, b) {
+                    Ok(p) => Read(f.name(), p),
+                    Err(e) => Failed("{e}"),
+                },
+                Err(e) => Failed("{e}"),
+            }
+            f.close()
+            inbox.send(said)
+        }
+    }
+}
+
+fn first() -> Note { Note { text: "", at: 0, photos: [], said: "" } }
+
+fn main(root: Root) -> Result[(), IoError] {
+    let jobs: Chan[List[ui.File]] = channel(8)
+    let inbox: Chan[Msg] = channel(8)
+    let left: Shared[Str] = shared("")
+    let done: Chan[()] = channel(0)
+    let ended: Shared[Result[(), IoError]] = shared(Ok(()))
+    let _ = group g until done.recv() {
+        g.go(|| reads(root.ui, jobs, inbox))
+        match ui.run(root.ui, "Note", first(), inbox, view, |mut n: Note, m| step(jobs, mut n, m)) {
+            Ok(n) => left.set("{n.at} [{n.text}] {n.said}"),
+            Err(e) => ended.set(Err(e)),
+        }
+        done.close()
+    }
+    ended.get()?
+    root.stdout.print(left.get())
+    Ok(())
+}
+
+test "what is given" {
+    let jobs: Chan[List[ui.File]] = channel(8)
+    let mut t = ui.start(first(), view, |mut n: Note, m| step(jobs, mut n, m))
+    assert(!t.give([("notes.txt", "no".to_bytes())]))
+    assert(!t.give([]))
+    assert(t.give([("one.PNG", "1".to_bytes()), ("two.jpg", "22".to_bytes())]))
+    assert_eq(t.state.said, "one.PNG two.jpg ")
+    let files = jobs.recv() ?? []
+    assert_eq(files.map(|f| f.read_bytes()), [Ok("1".to_bytes()), Ok("22".to_bytes())])
+    for f in files { f.close() }
+    t.tell(Read("one.PNG", ui.no_photo(40.0, 30.0)))
+    assert_eq(t.state.text, "#")
+    assert_eq(looks(t.state).len(), 1)
+}

@@ -440,6 +440,26 @@ static void place_ink(GtkWidget *image, const UiMark *m) {
   G_GNUC_END_IGNORE_DEPRECATIONS
 }
 G_GNUC_END_IGNORE_DEPRECATIONS
+/* Photos (limen_ui_draw.h) are surfaces. */
+static void *ui_photo_hold(void *is) { return cairo_surface_reference(is); }
+static void ui_photo_drop(void *is) { cairo_surface_destroy(is); }
+int64_t limen_ui_photo(const char *data, int64_t n) {
+  GBytes *b = g_bytes_new(data, (gsize)n);
+  GdkTexture *t = gdk_texture_new_from_bytes(b, NULL);
+  g_bytes_unref(b);
+  if (!t) return -1;
+  int w = gdk_texture_get_width(t), h = gdk_texture_get_height(t);
+  cairo_surface_t *is = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+  gboolean ok = cairo_surface_status(is) == CAIRO_STATUS_SUCCESS;
+  if (ok) {
+    cairo_surface_flush(is);
+    gdk_texture_download(t, cairo_image_surface_get_data(is), (gsize)cairo_image_surface_get_stride(is));
+    cairo_surface_mark_dirty(is);
+  }
+  g_object_unref(t);
+  if (!ok) { cairo_surface_destroy(is); return -1; }
+  return ui_photo_keep(is, w, h);
+}
 static void sketch_marks(GtkWidget *w, const UiSketch *k, cairo_t *c) {
   gboolean off = !gtk_widget_is_sensitive(w);
   int deep = 0;
@@ -455,6 +475,18 @@ static void sketch_marks(GtkWidget *w, const UiSketch *k, cairo_t *c) {
       cairo_translate(c, m->x, m->y);
       sketch_marks(w, ui_sketch_inner(m), c);
       cairo_restore(c);
+      continue;
+    }
+    if (m->kind == 'i') {
+      cairo_surface_t *is = ui_photo_get(m->n);
+      if (!is) continue;
+      cairo_save(c);
+      cairo_translate(c, m->x, m->y);
+      cairo_scale(c, m->w / cairo_image_surface_get_width(is), m->h / cairo_image_surface_get_height(is));
+      cairo_set_source_surface(c, is, 0, 0);
+      if (off) cairo_paint_with_alpha(c, 0.5); else cairo_paint(c);
+      cairo_restore(c);
+      ui_photo_drop(is);
       continue;
     }
     if (m->kind == '(') { cairo_save(c); cairo_new_path(c); cairo_rectangle(c, m->x, m->y, m->w, m->h); cairo_clip(c); deep++; continue; }
@@ -2293,10 +2325,11 @@ static void ui_defaults(void) {
 /* raw is the third field, as it came */
 static void ui_do(char **f, int n, const char *raw, size_t len) {
   if (f[0][0] == 'N') { ui_new(atoi(f[1]), f[2][0]); return; }
-  if (strchr("WXMCBSQLZOF", f[0][0])) {   /* a window's */
+  if (strchr("WXMCBSQLZOFg", f[0][0])) {   /* a window's */
     Win *w = ui_win(atoi(f[1]));
     if (f[0][0] == 'W') { if (w) gtk_window_set_title(GTK_WINDOW(w->window), f[2]); else ui_win_new(atoi(f[1]), f[2], 480, 360); }
     else if (!w) return;
+    else if (f[0][0] == 'g') return;   /* no files are dropped or pasted here yet */
     else if (f[0][0] == 'X') g_hash_table_remove(ui_wins, GINT_TO_POINTER(w->id));
     else if (f[0][0] == 'M') ui_menus(w, f + 2, (n - 2) / 4);
     else if (f[0][0] == 'B') ui_tools(w, f + 2, (n - 2) / 4);

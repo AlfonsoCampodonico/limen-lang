@@ -263,7 +263,8 @@ static void ui_files_start(const char *(*picked)(const char *token, const char *
 
 /* What was picked, by number. A number is never used again, so a file that
    was closed gives an error and not another file. */
-typedef struct { char kind; int fd; char *text; } Picked;
+/* `data`, when it is no file but bytes, `size` of them: a picture that was pasted */
+typedef struct { char kind; int fd; char *text, *data; int64_t size; } Picked;
 static Picked *uf_files;          /* under uf_mu, with uf_n */
 static int uf_n;
 
@@ -272,7 +273,7 @@ static int ui_files_keep(char kind, int fd, char *text) {
   Picked *more = realloc(uf_files, sizeof *more * (size_t)(uf_n + 1));
   if (!more) abort();
   uf_files = more;
-  uf_files[uf_n] = (Picked){ kind, fd, text };
+  uf_files[uf_n] = (Picked){ kind, fd, text, NULL, 0 };
   int id = uf_n++;
   pthread_mutex_unlock(&uf_mu);
   return id;
@@ -344,8 +345,20 @@ static int ui_files_fd(int64_t id) {
   pthread_mutex_unlock(&uf_mu);
   return own;
 }
+/* The bytes of one that is no file: how many there are, or -1, with up to n of
+   them put at `to`. */
+static int64_t ui_files_held(int64_t id, char *to, int64_t n) {
+  pthread_mutex_lock(&uf_mu);
+  const Picked *p = &uf_files[id];
+  int64_t had = p->data ? p->size : -1;
+  if (had > 0 && to) memcpy(to, p->data, (size_t)(n < had ? n : had));
+  pthread_mutex_unlock(&uf_mu);
+  return had;
+}
 /* These give a count, or an error number below 0. */
 int64_t limen_ui_file_size(int64_t id) {
+  int64_t held = ui_files_held(id, NULL, 0);
+  if (held >= 0) return held;
   int fd = ui_files_fd(id);
   if (fd < 0) return -errno;
   int64_t n = lseek(fd, 0, SEEK_END);
@@ -354,6 +367,8 @@ int64_t limen_ui_file_size(int64_t id) {
   return n;
 }
 int64_t limen_ui_file_read(int64_t id, char *to, int64_t n) {
+  int64_t held = ui_files_held(id, to, n);
+  if (held >= 0) return n < held ? n : held;
   int fd = ui_files_fd(id);
   if (fd < 0) return -errno;
   int64_t at = 0;
@@ -386,6 +401,8 @@ void limen_ui_file_close(int64_t id) {
   pthread_mutex_lock(&uf_mu);
   if (uf_files[id].fd >= 0) close(uf_files[id].fd);
   uf_files[id].fd = -1;
+  free(uf_files[id].data);
+  uf_files[id].data = NULL;
   pthread_mutex_unlock(&uf_mu);
 }
 /* what an error number says */

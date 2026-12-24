@@ -101,6 +101,13 @@ static void on_canvas(LimenCanvas *v, char step, const char *text) {
     }
   }
 }
+// What is dragged over an editor, as far as it asks.
+@interface LimenDropped : NSObject
+@property NSPoint draggingLocation;
+@end
+@implementation LimenDropped
+- (NSPasteboard *)draggingPasteboard { return UI_BOARD; }
+@end
 static void act(const char *c) {
   if (c[0] == 'm') {
     NSMenuItem *it = said(c + 1);
@@ -204,6 +211,21 @@ static void act(const char *c) {
       break;
     }
     case 'z': [(LimenEditor *)u.inner undo:nil]; break;
+    // paste: the file at that path, or "picture", one of 40 by 30, or else what
+    // another program has put there; "d" drops it at the top left
+    case 'v': case 'd': {
+      NSPasteboard *b = UI_BOARD;
+      if (text.length) [b clearContents];
+      if ([text isEqual:@"picture"]) {
+        NSImage *of = [NSImage imageWithSize:NSMakeSize(40, 30) flipped:NO drawingHandler:^BOOL(NSRect r) { [NSColor.systemOrangeColor set]; NSRectFill(r); return YES; }];
+        [b setData:of.TIFFRepresentation forType:NSPasteboardTypeTIFF];
+      } else if (text.length) [b writeObjects:@[[NSURL fileURLWithPath:text]]];
+      if (c[0] == 'v') { [(NSTextView *)u.inner paste:nil]; break; }
+      LimenDropped *d = [LimenDropped new];
+      d.draggingLocation = [u.inner convertPoint:NSMakePoint(1, 1) toView:nil];
+      [u.inner performDragOperation:(id)d];
+      break;
+    }
     case 'p': picture(window(c[1] ? c[1] - '0' : 0)); break;
     case 'q': [window(c[1] ? c[1] - '0' : 0) performClose:nil]; break;
   }

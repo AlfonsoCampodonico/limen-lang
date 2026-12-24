@@ -6,6 +6,8 @@
      cKINDN press    tKINDN TEXT type    xKINDN TEXT type and Enter at once
      teN TEXT type at an editor's caret    zeN undo there
      heN FROM TO select there, in characters
+     veN PATH paste a file there, veN picture one of 40 by 30, veN what is on
+     the driver's own clipboard, deN the same dropped: on macOS
      j I press button I of the bar beside that
      a KEY Down, Up, Enter or Escape, for what is offered at the caret
      kKINDN tick    oKINDN I choose    wKINDN I pick a row
