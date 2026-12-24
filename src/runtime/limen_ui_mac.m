@@ -562,6 +562,18 @@ static NSColor *sketch_color(const UiMark *m) {
   c = [c colorUsingColorSpace:NSColorSpace.sRGBColorSpace] ?: c;
   return [c colorWithAlphaComponent:c.alphaComponent * MAX(m->much, 0)];
 }
+// A ground that stands off the program's own `Paper`: lighter in the dark, darker
+// in the light. The platform's `other` where `Paper` is the platform's.
+static NSColor *ui_raised(CGFloat dark, CGFloat light, NSColor *other) {
+  if (!ui_has_ink(UI_PAPER)) return other;
+  return [NSColor colorWithName:nil dynamicProvider:^NSColor *(NSAppearance *a) {
+    BOOL night = [[a bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]] isEqual:NSAppearanceNameDarkAqua];
+    __block NSColor *c = nil;
+    [a performAsCurrentDrawingAppearance:^{ c = [ui_ink(UI_PAPER, nil) colorUsingColorSpace:NSColorSpace.sRGBColorSpace]; }];
+    NSColor *to = [NSColor colorWithSRGBRed:night green:night blue:night alpha:1];
+    return [c blendedColorWithFraction:night ? dark : light ofColor:to] ?: other;
+  }];
+}
 // The fixed-width font of code: the program's own (limen_ui_font.h), or the
 // system's.
 static NSFont *ui_fixed(double size, int face) {
@@ -886,6 +898,7 @@ static NSString *ui_key(NSEvent *e) {
 // for text that is styled: the size of its letters, how wide its lines are,
 // or 0, and what hears where a press on what leads somewhere was, in bytes
 @property CGFloat size, measure;
+@property (copy) NSString *hint;   // what stands there while there is no text
 @property (copy) void (^led)(NSUInteger at);
 @end
 @interface LimenEdit : NSTextField
@@ -1331,6 +1344,7 @@ static char *sketch_key(const UiMark *m, double x, double y, size_t *len) {
 }
 @end
 
+static NSDictionary *ui_writing(LimenEditor *t);
 @implementation LimenEditor
 // What is typed beside a sign that is not seen is seen.
 - (void)setTypingAttributes:(NSDictionary<NSAttributedStringKey, id> *)had {
@@ -1348,6 +1362,20 @@ static char *sketch_key(const UiMark *m, double x, double y, size_t *len) {
 - (void)setFrameSize:(NSSize)z {
   [self margins:z.width];
   [super setFrameSize:z];
+}
+- (void)drawRect:(NSRect)dirty {
+  [super drawRect:dirty];
+  if (!self.hint.length || self.textStorage.length) return;
+  NSMutableDictionary *a = [ui_writing(self) mutableCopy];
+  a[NSForegroundColorAttributeName] = NSColor.placeholderTextColor;
+  NSPoint o = self.textContainerOrigin;
+  CGFloat pad = self.textContainer.lineFragmentPadding;
+  [self.hint drawInRect:NSMakeRect(o.x + pad, o.y, self.textContainer.size.width - 2 * pad, CGFLOAT_MAX) withAttributes:a];
+}
+// The hint goes with the first letter, and is back with the last.
+- (void)didChangeText {
+  [super didChangeText];
+  if (self.hint.length) self.needsDisplay = YES;
 }
 - (void)mouseDown:(NSEvent *)e {
   NSEventModifierFlags held = NSEventModifierFlagShift | NSEventModifierFlagCommand | NSEventModifierFlagOption | NSEventModifierFlagControl;
@@ -1755,7 +1783,7 @@ static void ui_ground(NSScrollView *s) {
 - (void)resetCursorRects { [self addCursorRect:self.bounds cursor:NSCursor.arrowCursor]; }
 - (void)mouseDown:(NSEvent *)e {}   // not the text's
 - (void)updateLayer {
-  self.layer.backgroundColor = NSColor.windowBackgroundColor.CGColor;
+  self.layer.backgroundColor = ui_raised(0.09, 0.03, NSColor.windowBackgroundColor).CGColor;
   self.layer.borderColor = NSColor.separatorColor.CGColor;
 }
 - (BOOL)wantsUpdateLayer { return YES; }
@@ -1893,7 +1921,7 @@ static void ui_offer(LimenWin *w, NSInteger i);
 - (void)resetCursorRects { [self addCursorRect:self.bounds cursor:NSCursor.arrowCursor]; }
 - (BOOL)wantsUpdateLayer { return YES; }
 - (void)updateLayer {
-  self.layer.backgroundColor = NSColor.windowBackgroundColor.CGColor;
+  self.layer.backgroundColor = ui_raised(0.09, 0.03, NSColor.windowBackgroundColor).CGColor;
   self.layer.borderColor = NSColor.separatorColor.CGColor;
   for (NSUInteger i = 0; i < self.lines.count; i++)
     self.lines[i].layer.backgroundColor = (NSInteger)i == self.win.offer ? [NSColor.labelColor colorWithAlphaComponent:0.08].CGColor : nil;
@@ -2074,6 +2102,12 @@ static void ui_tint(LimenUi *u, const char *s, BOOL late) {
     t.defaultParagraphStyle = lines;
     if (g.size > 0) [t margins:NSWidth(t.frame)];
     else t.textContainerInset = ui_has_ink(UI_PAPER) ? NSMakeSize(20, 22) : NSMakeSize(10, 12);
+  }
+  NSString *hint = [[NSString alloc] initWithBytes:g.hint length:g.len encoding:NSUTF8StringEncoding] ?: @"";
+  if (!(t.hint.length ? [t.hint isEqual:hint] : !hint.length)) {
+    t.hint = hint;
+    t.accessibilityPlaceholderValue = hint;
+    t.needsDisplay = YES;
   }
   NSDictionary *plain = ui_writing(t);
   NSFont *letters = plain[NSFontAttributeName];
@@ -2851,6 +2885,14 @@ static void ui_named(LimenWin *w, NSString *name, BOOL on) {
   }
   ui_event(-9, w.ident, name != nil, name.UTF8String ?: "");
 }
+// The sidebar's ground, off the program's own `Paper`: the platform's shows what
+// is behind the window, which may be as dark as the page.
+@interface LimenSide : NSView
+@end
+@implementation LimenSide
+- (BOOL)wantsUpdateLayer { return YES; }
+- (void)updateLayer { self.layer.backgroundColor = ui_raised(0.045, 0.016, NSColor.clearColor).CGColor; }
+@end
 // f is nil for no sidebar, which is not one with no places in it
 static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
   if (!w.shown) {   // made as the window shows, once it has its size (ui_show)
@@ -2886,7 +2928,8 @@ static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
       s.autohidesScrollers = YES;
       s.documentView = t;
       NSViewController *a = [[NSViewController alloc] init], *b = [[NSViewController alloc] init];
-      NSView *all = [[NSView alloc] init];
+      NSView *all = [[LimenSide alloc] init];
+      all.wantsLayer = YES;
       NSSearchField *q = [[NSSearchField alloc] init];
       q.delegate = w;
       for (NSView *k in @[s, q]) {
@@ -2964,7 +3007,10 @@ static void ui_win_new(int ident, NSString *title, CGFloat width, CGFloat height
   x.title = title;
   x.delegate = ui_target;
   x.toolbarStyle = NSWindowToolbarStyleUnified;
-  if (ui_has_ink(UI_PAPER)) x.backgroundColor = ui_ink(UI_PAPER, nil);
+  if (ui_has_ink(UI_PAPER)) {   // the bar over it too, not what is behind the window
+    x.backgroundColor = ui_ink(UI_PAPER, nil);
+    x.titlebarAppearsTransparent = YES;
+  }
   w.ident = ident;
   w.window = x;
   w.page = [[NSView alloc] init];
