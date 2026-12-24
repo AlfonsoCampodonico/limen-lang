@@ -1,0 +1,14 @@
+{
+  "kind": "out",
+  "file": "postgres-statements.lmn",
+  "server": "python3 server.py",
+  "grants": [
+    "net=127.0.0.1"
+  ],
+  "args": [
+    "@PORT@"
+  ],
+  "stdout": "sent once, then by name:\n  v = CPBDES a $1, 1 kept\n  v = CPBDES b, 2 kept\n  v = BES a $1, 2 kept\n  v = BES b, 2 kept\na table changed:\n  v = PBDES a $1, 2 kept\n  v = PBDES a $1, 2 kept\n  postgres: no (0A000)\n  postgres: no (25P02)\n  v = PBDES b, 2 kept\nthe server has none of them:\n  v = CPBDES c, 3 kept\n  v = PBDES c, 0 kept\n  v = PBDES d, 0 kept\n  v = PBDES d, 0 kept\ntwo at most:\n  v = CPBDES a $1, 1 kept\n  v = CPBDES b, 2 kept\n  v = CCPBDES c, 2 kept\n  v = BES b, 2 kept\n  v = CCPBDES a $1, 2 kept\nnone:\n  v = PBDES a $1, 0 kept\n  v = PBDES a $1, 0 kept\npostgres: statement_cache_capacity is a number, 0 to keep no statements, not `few`\n",
+  "stderr": "",
+  "exit": 0
+}

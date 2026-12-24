@@ -11,16 +11,36 @@ def message(kind, body):
     return kind + struct.pack(">I", len(body) + 4) + body
 
 
+def asked(f, kept):
+    """The text of the next query, simple or in the messages up to Sync, where
+    a statement may be one of those `kept` by name; None at the end."""
+    text = b""
+    while True:
+        kind = f.read(1)
+        if kind in (b"", b"X"):
+            return None
+        body = f.read(struct.unpack(">I", f.read(4))[0] - 4)
+        if kind == b"Q":
+            return body[:-1]
+        if kind == b"P":
+            name, sql = body.split(b"\0")[:2]
+            kept[name] = sql
+        elif kind == b"B":
+            text = kept[body.split(b"\0")[1]]
+        elif kind == b"S":
+            return text
+
+
 def serve(sock):
     f = sock.makefile("rb")
     f.read(struct.unpack(">I", f.read(4))[0] - 4)
     state = b"I"
     sock.sendall(message(b"R", struct.pack(">I", 0)) + message(b"Z", state))
+    kept = {}
     while True:
-        kind = f.read(1)
-        if kind in (b"", b"X"):
+        text = asked(f, kept)
+        if text is None:
             return
-        text = f.read(struct.unpack(">I", f.read(4))[0] - 4)[:-1]
         if text == b"die":
             sock.shutdown(socket.SHUT_RDWR)
             return

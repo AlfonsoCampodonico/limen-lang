@@ -69,6 +69,17 @@ fn main(root: Root) -> Result[(), IoError] {
     let some = db.query(postgres"SELECT id FROM {postgres.ident("samples")} WHERE id > {4} AND {near} AND {flagged} ORDER BY id LIMIT {10}")?
     root.stdout.print("{some.map(|r| r.int("id") ?? 0)}")
 
+    // statements the server keeps: a table changed by another connection, and
+    // all of them dropped
+    let other = postgres.connect(root.net, root.rand, address)?
+    let first = || db.query_one(postgres"SELECT * FROM samples WHERE id = {1}").map(|r| r.map(|r| r.columns.len()))
+    let kept = || db.query_one(postgres"SELECT count(*) AS n FROM pg_prepared_statements WHERE name LIKE 'limen_%'").map(|r| r?.int("n") > Some(1))
+    root.stdout.print("columns {first()} {first()}, kept {kept()}")
+    other.exec(postgres"ALTER TABLE samples ADD COLUMN more INT")?
+    root.stdout.print("one more: {first()} {first()}")
+    db.exec(postgres"DISCARD ALL")?
+    root.stdout.print("discarded: {first()} {first()}, kept {kept()}")
+
     // the pool: 20 tasks share 4 connections
     let pool = postgres.pool(root.net, root.rand, address, 4)?
     let counts = group g {
