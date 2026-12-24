@@ -217,17 +217,14 @@ fn advance(r: Reading) -> Reading {
 fn next(self: Message, s: quic.Stream) -> Result[Piece, IoError] {
     while true {
         match (self.step)(advance).out {
-            More => match s.read().map_error(|e| reset_error(s, e))? {
-                Some(b) => {
-                    let _ = (self.step)(|r| {
-                        let mut n = r
-                        n.buf = if n.buf.is_empty() { b } else { n.buf + b }
-                        n
-                    })
-                },
-                None => {
-                    let _ = (self.step)(|r| { r with over: true })
-                },
+            More => {
+                let (b, last) = s.read_to_end().map_error(|e| reset_error(s, e))?
+                let _ = (self.step)(|r| {
+                    let mut n = r
+                    n.buf = if n.buf.is_empty() { b } else { n.buf + b }
+                    n.over = last
+                    n
+                })
             },
             Wrong(code, why) => {
                 self.conn.close(code, "http3: {why}")
@@ -847,7 +844,7 @@ fn run_conn(self: Server, c: quic.Connection, told: Chan[()], handler: fn(Call) 
             refuse.set(id)
             let _ = ctl.write(frame(7, quic.varint(id)))
             if running.get() == 0 {
-                let _ = ctl.within(1s).flush()
+                c.flush_all(self.last_wait())
                 c.close(no_error())
             }
         })
@@ -872,6 +869,7 @@ fn run_conn(self: Server, c: quic.Connection, told: Chan[()], handler: fn(Call) 
             g.go(|| {
                 self.run_call(c, s, handler)
                 if running.add(-1) == 0 && refuse.get() < 1 << 62 {
+                    c.flush_all(self.last_wait())
                     c.close(no_error())
                 }
             })
@@ -955,10 +953,15 @@ fn run_call(self: Server, c: quic.Connection, s: quic.Stream, handler: fn(Call) 
         s.cancel(internal_error())
         return
     }
-    // the client has its response; the rest of the request is not wanted
-    s.stop(no_error())
-    let _ = self.timed(s).flush()
-    s.release()
+    // the response is finished, and still reaches the client; the rest of the
+    // request is not wanted
+    s.cancel(no_error())
+}
+
+// How long a client may take for the last of its responses, once the server
+// stops.
+fn last_wait(self: Server) -> Int[ms] {
+    if self.wait_ms > 0ms { self.wait_ms } else { 30s }
 }
 
 fn timed(self: Server, s: quic.Stream) -> quic.Stream {
@@ -1048,11 +1051,24 @@ fn send_response(self: Call, r: http2.Response) -> Result[(), IoError] {
     if !bare && http.find_header(headers, "content-length").is_none() {
         headers.push(http.Header { name: "content-length", value: "{r.body.len()}" })
     }
-    self.send_head(r.status, headers)?
-    if !bare && self.request.method != "HEAD" {
-        self.send(r.body)?
+    let body = if bare || self.request.method == "HEAD" { bytes([]) } else { r.body }
+    if body.len() > 16384 {
+        self.send_head(r.status, headers)?
+        self.send(body)?
+        return self.finish(r.trailers)
     }
-    self.finish(r.trailers)
+    // all of it in one go
+    let mut out = frame(1, qpack.encode([(":status", "{r.status}")] + checked(headers)?))
+    if !body.is_empty() {
+        out.push_all(frame(0, body))
+    }
+    if !r.trailers.is_empty() {
+        out.push_all(frame(1, qpack.encode(checked(r.trailers)?)))
+    }
+    if !(self.sent)(0, 2) {
+        return Err(Failed("http3: the response's head was already sent"))
+    }
+    self.server.timed(self.stream).write_last(out).map_error(gone)
 }
 
 // The next piece of the request's body, or None at its end. Reading gives

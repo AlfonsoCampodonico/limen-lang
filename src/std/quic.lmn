@@ -44,6 +44,7 @@ foreign "limen" {
     fn limen_quic_listener(l: UdpListener, op: Int, id: Int, level: Int, a: Bytes, b: Bytes, d: Bytes) -> Bytes
     fn limen_eprint(s: Str)
     fn limen_hold(n: Int)
+    fn limen_yield()
 }
 
 // ---------- bytes ----------
@@ -3372,6 +3373,8 @@ struct Got {
     at: Int,
     // a client gets no answers: see if this machine's address changed
     stuck: Bool,
+    // this task is the one to send
+    mine: Bool,
 }
 
 fn got(n: Int) -> Got {
@@ -3379,7 +3382,7 @@ fn got(n: Int) -> Got {
 }
 
 fn got_data(n: Int, data: Bytes) -> Got {
-    Got { n, data, why: "", out: [], at: 0, stuck: false }
+    Got { n, data, why: "", out: [], at: 0, stuck: false, mine: false }
 }
 
 fn fault(why: Str) -> Got {
@@ -3390,11 +3393,12 @@ fn fault(why: Str) -> Got {
 // channels it needs (a struct cannot hold them, E0305).
 struct Hub {
     // take the connection, change it, put it back and wake whom it concerns.
-    // The datagrams to send go to one task at a time, so that they leave in
-    // their order: until it has said that it is done, with `rest`, the
-    // others get none. It is told apart by a `ticket`, takes the next ones
-    // with it until there are none, and calls `drop` if it stops before.
+    // One task at a time sends, so that the datagrams leave in their order:
+    // the one whose `Got` says `mine`. It takes them with `rest` until there
+    // are none, and calls `drop` if it stops before. It is told apart by a
+    // `ticket`.
     with: fn(fn(mut Core) -> Got, Int) -> Got,
+    rest: fn(Int) -> Got,
     ticket: fn() -> Int,
     drop: fn(Int),
     // give up a stream with a code, or put it back among those that arrived
@@ -3430,9 +3434,10 @@ pub struct Connection {
 // One step on a connection: `f`, and what follows from it. A task may be
 // cancelled at any call or loop round, which would leave the connection
 // half changed for the others, so `limen_hold` puts that off. `busy`
-// is the ticket of the task that sends, 0 for none, and `me` this one's;
+// is the ticket of the task that sends, 0 for none, and `me` this one's,
+// which takes what there is to send if it `sends`;
 // `left` are the streams that tasks gave up.
-fn step(mut c: Core, mut g: Got, f: fn(mut Core) -> Got, fine: Int, busy: Atomic, me: Int, left: Shared[List[(Int, Int)]]) {
+fn step(mut c: Core, mut g: Got, f: fn(mut Core) -> Got, fine: Int, busy: Atomic, me: Int, sends: Bool, left: Shared[List[(Int, Int)]]) {
     limen_hold(1)
     defer limen_hold(-1)
     c.fine = fine
@@ -3452,13 +3457,20 @@ fn step(mut c: Core, mut g: Got, f: fn(mut Core) -> Got, fine: Int, busy: Atomic
     }
     g = f(mut c)
     // the last words leave at once: the socket may be closed after them
-    if busy.get() == me || busy.compare_and_set(0, me) || c.closing.is_some() {
+    let mine = busy.get() == me || busy.compare_and_set(0, me)
+    if (mine && sends) || c.closing.is_some() {
         g.out = c.transmit(now)
-        if g.out.is_empty() {
-            let _ = busy.compare_and_set(me, 0)
-        }
+    }
+    if mine && sends && g.out.is_empty() {
+        let _ = busy.compare_and_set(me, 0)
+    } else {
+        g.mine = mine
     }
     g.at = c.next_time()
+    if !g.mine && busy.get() != 0 {
+        // what is to go now goes with the one that sends
+        g.at = g.at.max(now + 1)
+    }
     g.stuck = c.stuck
     c.stuck = false
     if c.alarm < 0 {
@@ -3493,30 +3505,33 @@ fn hub_of(core: Core, clock: Clock, send: fn(Int, Bytes) -> Result[(), IoError],
         }
     }
     let busy = atomic(0)
-    let tickets = atomic(0)
+    // 0 is no task's
+    let tickets = atomic(1)
     let left: Shared[List[(Int, Int)]] = shared([])
+    let take = |f: fn(mut Core) -> Got, me: Int, sends: Bool| {
+        // nothing may stand between taking the connection and the `defer`
+        // that gives it back: the task may be cancelled at any call
+        let mut g = got(0)
+        let Some(taken) = cell.recv() else {
+            return fault("quic: the connection is closed")
+        }
+        let mut c = taken
+        defer {
+            limen_hold(1)
+            defer limen_hold(-1)
+            let wakes = c.wakes
+            c.wakes = []
+            cell.send(c)
+            for k in wakes {
+                wake(k)
+            }
+        }
+        step(mut c, mut g, f, clock.now_ns().value() / 1000, busy, me, sends, left)
+        g
+    }
     Hub {
-        with: |f, me| {
-            // nothing may stand between taking the connection and the `defer`
-            // that gives it back: the task may be cancelled at any call
-            let mut g = got(0)
-            let Some(taken) = cell.recv() else {
-                return fault("quic: the connection is closed")
-            }
-            let mut c = taken
-            defer {
-                limen_hold(1)
-                defer limen_hold(-1)
-                let wakes = c.wakes
-                c.wakes = []
-                cell.send(c)
-                for k in wakes {
-                    wake(k)
-                }
-            }
-            step(mut c, mut g, f, clock.now_ns().value() / 1000, busy, me, left)
-            g
-        },
+        with: |f, me| take(f, me, false),
+        rest: |me| take(|mut c: Core| got(0), me, true),
         ticket: || tickets.add(1),
         drop: |me| {
             if busy.compare_and_set(me, 0) {
@@ -3575,12 +3590,19 @@ fn hub_of(core: Core, clock: Clock, send: fn(Int, Bytes) -> Result[(), IoError],
     }
 }
 
-// Do `f` on the connection, then send what is to be sent.
+// Do `f` on the connection, then send what is to be sent, unless another
+// task is at it, which then sends this too.
 fn act(self: Connection, f: fn(mut Core) -> Got) -> Got {
     let me = (self.hub.ticket)()
     defer (self.hub.drop)(me)
-    let mut g = (self.hub.with)(f, me)
-    let first = g
+    let first = (self.hub.with)(f, me)
+    let mut g = first
+    if g.mine && g.out.is_empty() {
+        // the tasks that can run now have their say first, so that what they
+        // all send goes in as few datagrams as it can
+        limen_yield()
+        g = (self.hub.rest)(me)
+    }
     while !g.out.is_empty() {
         for (path, d) in g.out {
             // a datagram that cannot be sent is a lost one, unless nobody
@@ -3594,7 +3616,7 @@ fn act(self: Connection, f: fn(mut Core) -> Got) -> Got {
                 return { first with at: 0 }
             }
         }
-        g = (self.hub.with)(|mut c: Core| got(0), me)
+        g = (self.hub.rest)(me)
     }
     { first with at: g.at }
 }
@@ -3815,6 +3837,13 @@ fn closed_stream(c: Core) -> Got {
 // The next bytes, as soon as there are any, or None at the end. Err when
 // the peer gave the stream up or the connection ended.
 pub fn read(self: Stream) -> Result[Option[Bytes], IoError] {
+    let (data, _) = self.read_to_end()?
+    Ok(if data.is_empty() { None } else { Some(data) })
+}
+
+// `read`, and whether the end is known to come right after these bytes: a
+// reader that is told so need not come back for it. No bytes are the end.
+pub fn read_to_end(self: Stream) -> Result[(Bytes, Bool), IoError] {
     let id = self.id
     let g = self.conn.until(id * 2, self.by, |mut c: Core| {
         if !c.streams.contains(id) || !c.streams[id].receives {
@@ -3830,7 +3859,7 @@ pub fn read(self: Stream) -> Result[Option[Bytes], IoError] {
         let n = c.streams[id].inp.held
         if n == 0 {
             let done = c.streams[id].size == c.streams[id].inp.got
-            return if done { got(0) } else { dead(c) ?? got(-2) }
+            return if done { got(1) } else { dead(c) ?? got(-2) }
         }
         let data = c.streams[id].inp.take()
         c.read_more(n)
@@ -3843,14 +3872,23 @@ pub fn read(self: Stream) -> Result[Option[Bytes], IoError] {
             c.streams[id].in_max = f.inp.got + c.streams[id].in_window
             c.owe(MaxStream(id))
         }
-        got_data(1, data)
+        got_data(if f.size == f.inp.got { 1 } else { 0 }, data)
     })?
-    Ok(if g.n == 0 { None } else { Some(g.data) })
+    Ok((g.data, g.n == 1))
 }
 
 // Send bytes. Returns once they are taken, not once the peer has them; it
 // waits while more is under way than the peer or the network can take.
 pub fn write(self: Stream, data: Bytes) -> Result[(), IoError] {
+    self.send(data, false)
+}
+
+// `write`, then `finish`, in one go.
+pub fn write_last(self: Stream, data: Bytes) -> Result[(), IoError] {
+    if data.is_empty() { self.finish() } else { self.send(data, true) }
+}
+
+fn send(self: Stream, data: Bytes, last: Bool) -> Result[(), IoError] {
     let id = self.id
     let mut at = 0
     while at < data.len() {
@@ -3868,6 +3906,9 @@ pub fn write(self: Stream, data: Bytes) -> Result[(), IoError] {
             }
             let n = n.min(room)
             c.streams[id].out.buf.push_all(if n == data.len() { data } else { data.slice(from, from + n) })
+            if last && from + n == data.len() {
+                c.streams[id].fin = true
+            }
             c.want(id)
             got(n)
         })?
@@ -3919,6 +3960,31 @@ pub fn flush(self: Stream) -> Result[(), IoError] {
         if done { got(0) } else { dead(c) ?? got(-2) }
     })?
     Ok(())
+}
+
+// Wait at most `ms` until the peer has everything that was written on every
+// stream that was finished: before `close`, which gives up what it has not.
+pub fn flush_all(self: Connection, ms: Int[ms]) {
+    let by = Some(self.clock.now_ms().value() + ms.value())
+    while true {
+        let g = self.act(|mut c: Core| {
+            if c.error == "" {
+                for (id, s) in c.streams.entries() {
+                    if s.fin && !s.sent_all() && s.stopped < 0 {
+                        return got(id)
+                    }
+                }
+            }
+            got(-1)
+        })
+        if g.n < 0 {
+            return
+        }
+        let s = Stream { conn: self, id: g.n, by }
+        if s.flush().is_err() {
+            return
+        }
+    }
 }
 
 // Give up writing: the peer's reads fail with `code`.
@@ -3978,6 +4044,11 @@ pub fn cancel(self: Stream, code: Int) {
 // See to what `leave` left, now if this task may still wait, and if not have
 // the one that waits for packets do it.
 fn settle(self: Connection) {
+    if self.server {
+        // the task that serves the connection does it, for all at once
+        (self.hub.wake)(-2)
+        return
+    }
     let mut done = false
     defer if !done {
         // the task is being cancelled
