@@ -1,0 +1,61 @@
+// A request's arena is closed by the thread its task ends on, which may be
+// another than the one it began on, since it waited for the network. The
+// arenas must get back to the threads that open them: each of these
+// requests once cost a new one, 4 KB of memory or more.
+use arena
+
+// The pages of memory this program has: Linux only, and 0 elsewhere.
+fn pages(fs: Fs) -> Int {
+    let text = fs.read("self/statm") ?? ""
+    text.split(" ").get(1)?.parse_int() ?? 0
+}
+
+fn echo(c: Conn) {
+    defer c.close()
+    while true {
+        let Ok(got) = c.read() else { break }
+        if got == "" { break }
+        let Ok(_) = c.write(got) else { break }
+    }
+}
+
+fn main(root: Root) {
+    let listen = root.listen
+    let net = root.net
+    let run = |rounds: Int| {
+        let _ = group g {
+            for _ in 0..<4 {
+                let far = listen.on("127.0.0.1:0") ?? panic("far")
+                let near = listen.on("127.0.0.1:0") ?? panic("near")
+                g.go(|| echo(far.accept() ?? panic("accept")))
+                g.go(|| {
+                    let c = near.accept() ?? panic("accept")
+                    let back = net.connect("127.0.0.1:{far.port()}") ?? panic("connect")
+                    defer c.close()
+                    defer back.close()
+                    while true {
+                        let got = c.read() ?? ""
+                        if got == "" { break }
+                        let _ = arena.run(|| {
+                            let _ = back.write("{got}!")
+                            c.write(back.read() ?? "")
+                        })
+                    }
+                })
+                g.go(|| {
+                    let c = net.connect("127.0.0.1:{near.port()}") ?? panic("connect")
+                    defer c.close()
+                    for i in 0..<rounds {
+                        let _ = c.write("ask {i}")
+                        let _ = c.read()
+                    }
+                })
+            }
+        }
+    }
+    run(500)
+    let from = pages(root.fs)
+    run(10_000)
+    let more = pages(root.fs) - from
+    root.stdout.print(if more < 2000 { "steady" } else { "grew by {more} pages" })
+}
