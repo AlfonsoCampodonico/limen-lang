@@ -16,6 +16,7 @@ use arena
 use compress
 use format
 use hex
+use time
 use url
 
 // The runtime's line to stderr, for what the server reports but cannot
@@ -377,8 +378,10 @@ pub fn reason(status: Int) -> Str {
         408 => "Request Timeout",
         409 => "Conflict",
         413 => "Payload Too Large",
+        414 => "URI Too Long",
         422 => "Unprocessable Content",
         429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
@@ -396,9 +399,17 @@ fn max_body() -> Int {
     8388608
 }
 
-// Requests answered on one connection before the server closes it.
-fn max_requests() -> Int {
-    1000
+// Why a head of more than `max_head` bytes, from `at` on, is refused.
+fn too_large(bs: Bytes, at: Int) -> IoError {
+    let end = at + max_head()
+    if token_end(bs, at, end) - at > 256 {
+        return bad("malformed request line")
+    }
+    bad(if field_end(bs, at, end) == end { too_long() } else { "headers too large" })
+}
+
+fn too_long() -> Str {
+    "the request's target is too long"
 }
 
 // ---------- message parsing, shared by client and server ----------
@@ -574,15 +585,77 @@ fn request_line(bs: Bytes, at: Int, line: Int) -> Result[(Int, Int, Str), IoErro
     }
     let mut i = sp + 1
     while i < last {
-        if bs[i] == 32 {
+        if bs[i] == 32 || bs[i] > 127 {
             return Err(bad("malformed request line"))
         }
         i = i + 1
+    }
+    if bs[sp + 1] != 47 && let Some((from, to)) = authority(bs, sp + 1, last) && (from == to || !host_ok(bs, from, to)) {
+        return Err(bad("malformed host in the request line"))
     }
     match bs.i64_le(last + 1) {
         3543824036068086856 => Ok((sp, last, "HTTP/1.1")),
         3471766442030158920 => Ok((sp, last, "HTTP/1.0")),
         _ => Err(bad("malformed request line")),
+    }
+}
+
+// Where the host and port are in a target in absolute form
+// (`http://host:80/path`), `at` to `end`; None for the other forms.
+fn authority(bs: Bytes, at: Int, end: Int) -> Option[(Int, Int)] {
+    let from = if end - at >= 7 && same_at(bs, at, "http://".to_bytes()) {
+        at + 7
+    } else if end - at >= 8 && same_at(bs, at, "https://".to_bytes()) {
+        at + 8
+    } else {
+        return None
+    }
+    let mut to = from
+    while to < end && bs[to] != 47 && bs[to] != 63 {
+        to = to + 1
+    }
+    Some((from, to))
+}
+
+// Whether `at` to `end` is what a Host header may say (RFC 9110 7.2): a
+// name, an IPv4 address or an IPv6 one in brackets, and maybe a port.
+// Nothing at all is for an address that has no host.
+fn host_ok(bs: Bytes, at: Int, end: Int) -> Bool {
+    let mut i = at
+    if i < end && bs[i] == 91 {
+        i = i + 1
+        while i < end && (bs[i] == 58 || bs[i] == 46 || hex.digit(bs[i]) >= 0) {
+            i = i + 1
+        }
+        if i == at + 1 || i == end || bs[i] != 93 {
+            return false
+        }
+        i = i + 1
+    } else {
+        while i < end && host_byte(bs[i]) {
+            i = i + 1
+        }
+    }
+    if i == end {
+        return true
+    }
+    if bs[i] != 58 {
+        return false
+    }
+    i = i + 1
+    while i < end && bs[i] >= 48 && bs[i] <= 57 {
+        i = i + 1
+    }
+    i == end
+}
+
+// A byte of a host's name, as `token_byte` says it: what a URI allows (RFC
+// 3986 3.2.2), but not a comma, which would be two hosts in one header.
+fn host_byte(b: Int) -> Bool {
+    if b < 64 {
+        (0x2bff6ff200000000 >> b) & 1 == 1
+    } else {
+        b < 128 && (0x47fffffe87fffffe >> (b - 64)) & 1 == 1
     }
 }
 
@@ -657,11 +730,15 @@ fn read_by(c: Conn, by: By) -> Result[Str, IoError] {
 
 // Read from `c` until `buf` holds a whole head: all that was read, and where
 // the head's last line ends. None if the peer closed before sending anything.
-fn read_head(c: Conn, buf: Str, by: By) -> Result[Option[(Str, Int)], IoError] {
+// `asked` when it is a request's.
+fn read_head(c: Conn, buf: Str, by: By, asked: Bool) -> Result[Option[(Str, Int)], IoError] {
     let mut data = buf
     while true {
         match data.index_of("\r\n\r\n") {
-            Some(i) => { return Ok(Some((data, i))) },
+            Some(i) if i <= max_head() => { return Ok(Some((data, i))) },
+            Some(_) => {
+                return Err(if asked { too_large(data.to_bytes(), 0) } else { bad("headers too large") })
+            },
             None => (),
         }
         // a head ended by bare LFs would never match; refuse it at once
@@ -669,7 +746,7 @@ fn read_head(c: Conn, buf: Str, by: By) -> Result[Option[(Str, Int)], IoError] {
             return Err(bad("bare LF in the headers"))
         }
         if data.len() > max_head() {
-            return Err(bad("headers too large"))
+            return Err(if asked { too_large(data.to_bytes(), 0) } else { bad("headers too large") })
         }
         let chunk = read_by(c, by)?
         if chunk == "" {
@@ -838,6 +915,9 @@ fn read_chunked[T](c: Conn, buf: Str, limit: Int, init: T, f: fn(T, Str) -> T, s
         }
         // a chunk size may carry `;extensions`
         let line = data.slice(0, eol)
+        if !is_field_text(line) || line.starts_with(" ") || line.starts_with("\t") {
+            return Err(bad("bad chunk size"))
+        }
         let size_text = match line.index_of(";") {
             Some(k) => line.slice(0, k),
             None => line,
@@ -852,6 +932,9 @@ fn read_chunked[T](c: Conn, buf: Str, limit: Int, init: T, f: fn(T, Str) -> T, s
                     return Ok((acc, data.slice(2, data.len())))
                 }
                 if e > 0 {
+                    if !is_field_text(data.slice(0, e)) {
+                        return Err(bad("control character in a trailer"))
+                    }
                     data = data.slice(e + 2, data.len())
                 } else if data.len() > max_head() {
                     return Err(bad("trailers too large"))
@@ -976,7 +1059,7 @@ fn target(text: Str) -> Result[Target, IoError] {
 
 // A response's status line and headers, and the bytes read after them.
 fn read_status(c: Conn) -> Result[(Response, Str), IoError] {
-    let (text, end) = read_head(c, "", None)? ?? { return Err(bad("connection closed before the response")) }
+    let (text, end) = read_head(c, "", None, false)? ?? { return Err(bad("connection closed before the response")) }
     status_of(text, end)
 }
 
@@ -1267,7 +1350,7 @@ fn exchange(self: Client, c: Conn, server: Str, method: Str, text: Str, used: Bo
         Ok("") => { return Err(bad("connection closed before the response")) },
         _ => start?,
     }
-    let (data, end) = read_head(c, first, None)? ?? { return Ok(None) }
+    let (data, end) = read_head(c, first, None, false)? ?? { return Ok(None) }
     let (resp, rest) = status_of(data, end)?
     let (whole, left) = read_body_rest(c, method, resp, rest, "", |a, s| a + s, |_| false)?
     if left == Some("") && data.starts_with("HTTP/1.1") && !has_token(resp.headers, "Connection", "close") {
@@ -1318,14 +1401,127 @@ pub fn post(net: Net, url: Str, content_type: Str, body: Str) -> Result[Response
 
 // ---------- server ----------
 
+// Tells a client that sent `Expect: 100-continue` to send the body.
+fn go_on() -> Str {
+    "HTTP/1.1 100 Continue\r\n\r\n"
+}
+
+// The path of a target in absolute form, whose host ends at `at`.
+fn origin(text: Str, at: Int, end: Int) -> Str {
+    let path = text.slice(at, end)
+    if path.starts_with("/") { path } else { "/" + path }
+}
+
+// `headers` with the target's host: it, and not the Host header, is what
+// the request is for (RFC 9112 3.2.2).
+fn with_host(headers: List[Header], host: Str) -> List[Header] {
+    [Header { name: "Host", value: host }] + headers.filter(|h| !same_name(h.name, "host"))
+}
+
+// What a request that could not be read is answered with.
+fn refusal(e: IoError) -> Response {
+    let why = match e {
+        Failed(m) => m,
+        _ => "",
+    }
+    if is_timeout(e) {
+        text(408, "request timeout\n")
+    } else if why == "http: " + too_long() {
+        text(414, "the address is too long\n")
+    } else if why == "http: headers too large" {
+        text(431, "the headers are too large\n")
+    } else if why == "http: request body too large" || why == "http: body too large" {
+        text(413, "the body is too large\n")
+    } else {
+        text(400, "bad request\n")
+    }
+}
+
+// The Date header of a server that has a Clock (RFC 9110 6.6.1), kept for
+// as long as its second lasts.
+struct Stamp {
+    second: Int,
+    line: Str,
+}
+
+fn no_stamp() -> Stamp {
+    Stamp { second: -1, line: "" }
+}
+
+// `Date: Sun, 06 Nov 1994 08:49:37 GMT`, without `time.format`'s pieces, as
+// every connection writes one.
+fn date_line(now: Int[ms]) -> Str {
+    let p = time.parts(now)
+    let mut out = "".to_bytes()
+    out.reserve(40)
+    out.push_all("Date: ".to_bytes())
+    put_name(mut out, time.weekday_name(p.weekday))
+    out.push_all(", ".to_bytes())
+    put_two(mut out, p.day)
+    out.push(32)
+    put_name(mut out, time.month_name(p.month))
+    out.push(32)
+    put_two(mut out, p.year / 100)
+    put_two(mut out, p.year % 100)
+    out.push(32)
+    put_two(mut out, p.hour)
+    out.push(58)
+    put_two(mut out, p.minute)
+    out.push(58)
+    put_two(mut out, p.second)
+    out.push_all(" GMT\r\n".to_bytes())
+    out.to_str()
+}
+
+fn put_two(mut out: Bytes, n: Int) {
+    out.push(48 + n / 10 % 10)
+    out.push(48 + n % 10)
+}
+
+// The first three letters of a day's or month's name.
+fn put_name(mut out: Bytes, name: Str) {
+    let bs = name.to_bytes()
+    for i in 0..<3 {
+        out.push(bs[i])
+    }
+}
+
+fn line(mut self: Stamp, limits: Option[Server]) -> Str {
+    let s = limits ?? { return "" }
+    let now = s.clock.now_ms()
+    if self.second != now / 1s {
+        self.second = now / 1s
+        self.line = date_line(now)
+    }
+    self.line
+}
+
 // Read one request, the first bytes already in `buf`: the request and the
 // bytes after it (the start of the next one). None if the peer closed
 // before sending anything.
 fn read_message(c: Conn, buf: Str, limits: Option[Server], head_by: By) -> Result[Option[(Request, Str)], IoError] {
-    let (text, end) = read_head(c, buf, head_by)? ?? { return Ok(None) }
+    let (text, end) = read_head(c, buf, head_by, true)? ?? { return Ok(None) }
     let h = parse_head(text, end)?
     let (sp, last, version) = request_line(text.to_bytes(), 0, h.line)?
-    let path = text.slice(sp + 1, last)
+    let mut expects = false   // the client waits to be told to send the body
+    let mut hosts = 0
+    for x in h.headers {
+        if same_name(x.name, "host") {
+            hosts = hosts + 1
+            if !host_ok(x.value.to_bytes(), 0, x.value.len()) {
+                return Err(bad("malformed Host"))
+            }
+        } else if same_name(x.name, "expect") {
+            expects = version == "HTTP/1.1" && lists(x.value.to_bytes(), 0, x.value.len(), "100-continue")
+        }
+    }
+    if hosts > 1 || (hosts == 0 && version == "HTTP/1.1") {
+        return Err(bad("a request needs one Host"))
+    }
+    let (path, headers) = match authority(text.to_bytes(), sp + 1, last) {
+        Some((from, to)) => (origin(text, to, last), with_host(h.headers, text.slice(from, to))),
+        None => (text.slice(sp + 1, last), h.headers),
+    }
     // RFC 9112 6.1 and 6.3, the strict way: a Transfer-Encoding must be
     // exactly `chunked`, never beside a Content-Length and never in an
     // HTTP/1.0 request; anything else is refused, not guessed at.
@@ -1352,7 +1548,13 @@ fn read_message(c: Conn, buf: Str, limits: Option[Server], head_by: By) -> Resul
     let rest = after_head(text, end)
     let method = text.slice(0, sp)
     if !chunked && n == 0 {
-        return Ok(Some((Request { method, path, version, headers: h.headers, body: "" }, rest)))
+        return Ok(Some((Request { method, path, version, headers, body: "" }, rest)))
+    }
+    if expects && (chunked || rest.len() < n) {
+        let mut go = go_on().to_bytes()
+        if !flush(c, mut go, limits) {
+            return Err(bad("the connection failed"))
+        }
     }
     let body_by = deadline(limits, |s| s.body_ms)
     let (body, after) = if chunked {
@@ -1360,7 +1562,7 @@ fn read_message(c: Conn, buf: Str, limits: Option[Server], head_by: By) -> Resul
     } else {
         read_sized(c, rest, n, "", |a, s| a + s, |_| false, body_by)?
     }
-    Ok(Some((Request { method, path, version, headers: h.headers, body }, after)))
+    Ok(Some((Request { method, path, version, headers, body }, after)))
 }
 
 // Read one request from a connection. Errors if the peer closes first or
@@ -1384,20 +1586,20 @@ fn keeps_alive(r: Request) -> Bool {
     true
 }
 
-fn send(c: Conn, r: Response, keep: Bool, head_only: Bool, by: By) -> Result[(), IoError] {
+fn send(c: Conn, r: Response, keep: Bool, head_only: Bool, by: By, date: Str) -> Result[(), IoError] {
     if r.status < 100 || r.status > 999 {
         return Err(bad("the status {r.status} is not three digits"))
     }
     check_whole(r.headers)?
-    send_checked(c, r, keep, head_only, by)
+    send_checked(c, r, keep, head_only, by, date)
 }
 
 // `send`, for a response known to be `sendable`.
-fn send_checked(c: Conn, r: Response, keep: Bool, head_only: Bool, by: By) -> Result[(), IoError] {
-    write_by(c, response_text(r, keep, head_only), by)
+fn send_checked(c: Conn, r: Response, keep: Bool, head_only: Bool, by: By, date: Str) -> Result[(), IoError] {
+    write_by(c, response_text(r, keep, head_only, date), by)
 }
 
-fn response_text(r: Response, keep: Bool, head_only: Bool) -> Str {
+fn response_text(r: Response, keep: Bool, head_only: Bool, date: Str) -> Str {
     let first = if r.status == 200 { "HTTP/1.1 200 OK" } else { "HTTP/1.1 {r.status} {reason(r.status)}" }
     let last = if find_header(r.headers, "Connection").is_some() {
         ""
@@ -1406,6 +1608,7 @@ fn response_text(r: Response, keep: Bool, head_only: Bool) -> Str {
     } else {
         "Connection: close\r\n"
     }
+    let last = if date == "" || find_header(r.headers, "Date").is_some() { last } else { last + date }
     message(first, r.headers, last, r.body, head_only)
 }
 
@@ -1473,7 +1676,7 @@ fn sendable(r: Response) -> Response {
 // with CR, LF, NUL or another control byte, a Transfer-Encoding header, a
 // Content-Length that is not digits, or a status outside 100 to 999.
 pub fn write_response(c: Conn, r: Response) -> Result[(), IoError] {
-    send(c, r, false, false, None)
+    send(c, r, false, false, None, "")
 }
 
 // Start a response whose body follows in pieces: the status line and
@@ -1519,7 +1722,7 @@ pub fn handle(c: Conn, handler: fn(Request) -> Response) -> Bool {
             Ok(r) => r,
             Err(msg) => failed(req, msg, None),
         }),
-        Err(_) => text(400, "bad request\n"),
+        Err(e) => refusal(e),
     }
     let ok = write_response(c, r).is_ok()
     c.close()
@@ -1541,6 +1744,7 @@ pub fn serve_conn(c: Conn, handler: fn(Request) -> Response) -> Int {
 fn conn_loop(c: Conn, limits: Option[Server], told: Told, handler: fn(Request) -> Response, answered: Atomic) -> Int {
     let mut buf = ""
     let mut open = true
+    let mut stamp = no_stamp()
     while open {
         // wait for a request's first bytes: idle time between requests,
         // part of the head's time for the first one. A client that sends
@@ -1568,8 +1772,8 @@ fn conn_loop(c: Conn, limits: Option[Server], told: Told, handler: fn(Request) -
                     Ok(r) => r,
                     Err(msg) => failed(req, msg, limits),
                 })
-                let keep = keeps_alive(req) && answered.get() + 1 < max_requests() && !has_token(r.headers, "Connection", "close") && !is_told(told)
-                if send_checked(c, r, keep, req.method == "HEAD", deadline(limits, |s| s.write_ms)).is_ok() {
+                let keep = keeps_alive(req) && !has_token(r.headers, "Connection", "close") && !is_told(told)
+                if send_checked(c, r, keep, req.method == "HEAD", deadline(limits, |s| s.write_ms), stamp.line(limits)).is_ok() {
                     let _ = answered.add(1)
                 } else {
                     open = false
@@ -1581,8 +1785,7 @@ fn conn_loop(c: Conn, limits: Option[Server], told: Told, handler: fn(Request) -
             },
             Ok(None) => { open = false },
             Err(e) => {
-                let r = if is_timeout(e) { text(408, "request timeout\n") } else { text(400, "bad request\n") }
-                let _ = send(c, r, false, false, deadline(limits, |s| s.write_ms))
+                let _ = send(c, refusal(e), false, false, deadline(limits, |s| s.write_ms), stamp.line(limits))
                 open = false
             },
         }
@@ -1604,6 +1807,7 @@ pub fn serve_stream(c: Conn, handler: fn(Request, Conn) -> Result[(), IoError]) 
 fn stream_loop(c: Conn, limits: Option[Server], told: Told, handler: fn(Request, Conn) -> Result[(), IoError], handled: Atomic) -> Int {
     let mut buf = ""
     let mut open = true
+    let mut stamp = no_stamp()
     while open {
         // wait for a request's first bytes: idle time between requests,
         // part of the head's time for the first one. A client that sends
@@ -1638,15 +1842,14 @@ fn stream_loop(c: Conn, limits: Option[Server], told: Told, handler: fn(Request,
                 if ok {
                     let _ = handled.add(1)
                 }
-                if !ok || !keeps_alive(req) || handled.get() >= max_requests() || is_told(told) {
+                if !ok || !keeps_alive(req) || is_told(told) {
                     open = false
                 }
                 buf = rest
             },
             Ok(None) => { open = false },
             Err(e) => {
-                let r = if is_timeout(e) { text(408, "request timeout\n") } else { text(400, "bad request\n") }
-                let _ = send(c, r, false, false, deadline(limits, |s| s.write_ms))
+                let _ = send(c, refusal(e), false, false, deadline(limits, |s| s.write_ms), stamp.line(limits))
                 open = false
             },
         }
@@ -1961,6 +2164,7 @@ pub struct Reply {
     keep: Bool,
     head_only: Bool,
     sent: Bool,
+    date: Str,   // the Date line, if the server has a clock
 }
 
 // Whether the connection closes after this answer.
@@ -1974,7 +2178,7 @@ pub fn send(mut self: Reply, status: Int, content_type: Str, body: Str) {
     if status < 100 || status > 999 || !is_field_text(content_type) {
         return
     }
-    self.out.reserve(content_type.len() + body.len() + 160)
+    self.out.reserve(content_type.len() + body.len() + 200)
     if status == 200 {
         self.out.push_all("HTTP/1.1 200 OK\r\nContent-Type: ".to_bytes())
     } else {
@@ -1983,7 +2187,9 @@ pub fn send(mut self: Reply, status: Int, content_type: Str, body: Str) {
     self.out.push_all(content_type.to_bytes())
     self.out.push_all("\r\nContent-Length: ".to_bytes())
     put_int(mut self.out, body.len())
-    self.out.push_all(if self.keep { "\r\nConnection: keep-alive\r\n\r\n" } else { "\r\nConnection: close\r\n\r\n" }.to_bytes())
+    self.out.push_all(if self.keep { "\r\nConnection: keep-alive\r\n" } else { "\r\nConnection: close\r\n" }.to_bytes())
+    self.out.push_all(self.date.to_bytes())
+    self.out.push_all("\r\n".to_bytes())
     if !self.head_only {
         self.out.push_all(body.to_bytes())
     }
@@ -2001,7 +2207,7 @@ pub fn send_with(mut self: Reply, status: Int, headers: List[Header], body: Str)
     if has_token(headers, "Connection", "close") {
         self.keep = false
     }
-    self.out.push_all(response_text(r, self.keep, self.head_only).to_bytes())
+    self.out.push_all(response_text(r, self.keep, self.head_only, self.date).to_bytes())
     self.sent = true
 }
 
@@ -2038,6 +2244,7 @@ struct Scan {
     length: Int,     // of the body; 0 without a Content-Length
     chunked: Bool,
     keep: Bool,      // the client wants the connection kept open
+    expects: Bool,   // it waits to be told to send the body
 }
 
 // The request whose head starts at `at` in `text`; None if the rest of it has
@@ -2054,6 +2261,8 @@ fn scan_request(text: Str, at: Int) -> Result[Option[Scan], IoError] {
     let mut chunked = false
     let mut close = false
     let mut alive = false
+    let mut hosts = 0
+    let mut expects = false
     let mut p = line + 2
     while p < len && bs[p] != 13 {
         let mut colon = token_end(bs, p, len)
@@ -2087,6 +2296,14 @@ fn scan_request(text: Str, at: Int) -> Result[Option[Scan], IoError] {
         } else if n == 10 && same_at(bs, p, "connection".to_bytes()) {
             close = close || lists(bs, colon + 1, stop, "close")
             alive = alive || lists(bs, colon + 1, stop, "keep-alive")
+        } else if n == 4 && same_at(bs, p, "host".to_bytes()) {
+            let (from, to) = trimmed(bs, colon + 1, stop)
+            if !host_ok(bs, from, to) {
+                return Err(bad("malformed Host"))
+            }
+            hosts = hosts + 1
+        } else if n == 6 && same_at(bs, p, "expect".to_bytes()) {
+            expects = version == "HTTP/1.1" && lists(bs, colon + 1, stop, "100-continue")
         }
         p = stop + 2
     }
@@ -2095,6 +2312,12 @@ fn scan_request(text: Str, at: Int) -> Result[Option[Scan], IoError] {
     }
     if bs[p + 1] != 10 {
         return Err(bad("bare CR in the headers"))
+    }
+    if p - at > max_head() {
+        return Err(too_large(bs, at))
+    }
+    if hosts > 1 || (hosts == 0 && version == "HTTP/1.1") {
+        return Err(bad("a request needs one Host"))
     }
     if chunked && length >= 0 {
         return Err(bad("both Transfer-Encoding and Content-Length"))
@@ -2107,7 +2330,15 @@ fn scan_request(text: Str, at: Int) -> Result[Option[Scan], IoError] {
     }
     let keep = !close && (alive || version == "HTTP/1.1")
     let raw = Raw { text, at, sp, target, heads: line + 2, end: p, version, body: "" }
-    Ok(Some(Scan { raw, length: length.max(0), chunked, keep }))
+    Ok(Some(Scan { raw, length: length.max(0), chunked, keep, expects }))
+}
+
+// The head of `r`, whose target is in absolute form, with the host in it as
+// the Host header.
+fn in_origin_form(r: Raw) -> Option[Str] {
+    let (from, to) = authority(r.text.to_bytes(), r.sp + 1, r.target)?
+    let lines = with_host(r.headers(), r.text.slice(from, to)).map(|h| "{h.name}: {h.value}\r\n").join("")
+    Some("{r.method()} {origin(r.text, to, r.target)} {r.version}\r\n{lines}\r\n")
 }
 
 // The digits from `at` to `end` as a number, -1 if they are not 1 to 18
@@ -2148,6 +2379,7 @@ fn raw_loop(c: Conn, limits: Option[Server], told: Told, handler: fn(Raw, mut Re
     // one that every processor writes would be the limit of a big machine.
     let mine = |r: Raw, mut out: Reply| handler(r, mut out)
     let mut out = "".to_bytes()   // answers not sent yet
+    let mut stamp = no_stamp()
     while true {
         // the first bytes of a request, as in `conn_loop`
         let first = answered.get() == 0
@@ -2174,8 +2406,14 @@ fn raw_loop(c: Conn, limits: Option[Server], told: Told, handler: fn(Raw, mut Re
         let mut at = 0
         while at < text.len() {
             let next = match scan_request(text, at) {
+                Ok(Some(scan)) if text.to_bytes()[scan.raw.sp + 1] != 47 && in_origin_form(scan.raw).is_some() => {
+                    let head = in_origin_form(scan.raw) ?? ""
+                    text = head + text.slice(scan.raw.end + 2, text.len())
+                    at = 0
+                    continue
+                },
                 Ok(Some(scan)) => raw_body(c, scan, mut text, mut at, mut out, limits),
-                Ok(None) if text.len() - at > max_head() => Err(bad("headers too large")),
+                Ok(None) if text.len() - at > max_head() => Err(too_large(text.to_bytes(), at)),
                 Ok(None) => {
                     if !flush(c, mut out, limits) {
                         return answered.get()
@@ -2199,26 +2437,26 @@ fn raw_loop(c: Conn, limits: Option[Server], told: Told, handler: fn(Raw, mut Re
             let scan = match next {
                 Ok(scan) => scan,
                 Err(e) => {
-                    let r = if is_timeout(e) { text_408() } else { text_400() }
-                    out.push_all(response_text(r, false, false).to_bytes())
+                    out.push_all(response_text(refusal(e), false, false, stamp.line(limits)).to_bytes())
                     let _ = flush(c, mut out, limits)
                     return answered.get()
                 },
             }
             timed = false
             let raw = scan.raw
-            let keep = scan.keep && answered.get() + 1 < max_requests() && !is_told(told)
+            let keep = scan.keep && !is_told(told)
             let head_only = raw.method_is("HEAD")
+            let date = stamp.line(limits)
             let reply = match catch(|| {
-                let mut reply = Reply { out: "".to_bytes(), keep, head_only, sent: false }
+                let mut reply = Reply { out: "".to_bytes(), keep, head_only, sent: false, date }
                 mine(raw, mut reply)
                 reply
             }) {
                 Ok(r) if r.sent => r,
-                Ok(_) => raw_failed(keep, head_only),
+                Ok(_) => raw_failed(keep, head_only, date),
                 Err(msg) => {
                     report_panic(limits, raw.method(), raw.path(), msg)
-                    raw_failed(keep, head_only)
+                    raw_failed(keep, head_only, date)
                 },
             }
             if out.len() == 0 {
@@ -2242,16 +2480,8 @@ fn raw_loop(c: Conn, limits: Option[Server], told: Told, handler: fn(Raw, mut Re
     answered.get()
 }
 
-fn text_408() -> Response {
-    text(408, "request timeout\n")
-}
-
-fn text_400() -> Response {
-    text(400, "bad request\n")
-}
-
-fn raw_failed(keep: Bool, head_only: Bool) -> Reply {
-    Reply { out: response_text(text(500, "internal error"), keep, head_only).to_bytes(), keep, head_only, sent: true }
+fn raw_failed(keep: Bool, head_only: Bool, date: Str) -> Reply {
+    Reply { out: response_text(text(500, "internal error"), keep, head_only, date).to_bytes(), keep, head_only, sent: true, date }
 }
 
 // `scan` with its body, and `at` moved to the request after it. What has to
@@ -2269,6 +2499,9 @@ fn raw_body(c: Conn, scan: Scan, mut text: Str, mut at: Int, mut out: Bytes, lim
     if scan.chunked && let Some((body, end)) = chunks_in(text.to_bytes(), start) {
         at = end
         return Ok(with_body(scan, body))
+    }
+    if scan.expects {
+        out.push_all(go_on().to_bytes())
     }
     if !flush(c, mut out, limits) {
         return Err(bad("the connection failed"))

@@ -50,6 +50,13 @@ fn talk(net: Net, clock: Clock, port: Int, pieces: List[Str]) -> Str {
     got.replace("\r\n", "|")
 }
 
+// `s` without its Date header.
+fn undated(s: Str) -> Str {
+    let at = s.index_of("Date: ") ?? { return s }
+    let end = at + (s.slice(at, s.len()).index_of("|") ?? 0) + 1
+    s.slice(0, at) + s.slice(end, s.len())
+}
+
 fn main(root: Root) -> Result[(), IoError] {
     let l = root.listen.on("127.0.0.1:0")?
     let limited = root.listen.on("127.0.0.1:0")?
@@ -67,16 +74,16 @@ fn main(root: Root) -> Result[(), IoError] {
         })
         let t = |pieces: List[Str]| out.print(talk(root.net, clock, l.port(), pieces))
         // together, and cut in the middle of a name, a CRLF and a body
-        t(["GET /a HTTP/1.1\r\nHost: x\r\nUser-Agent: \t me \r\n\r\nPOST /b HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\nGET /c HTTP/1.1\r\nConnection: close\r\n\r\n"])
-        t(["POST /d HTTP/1.1\r\nCont", "ent-Length: 5\r", "\n\r\nhe", "lloGET /e HTTP/1.0\r\n\r\n"])
-        t(["GET /with HTTP/1.1\r\n\r\nHEAD /with HTTP/1.1\r\n\r\nHEAD /h HTTP/1.1\r\n\r\nGET /whole HTTP/1.1\r\n\r\nGET /last HTTP/1.1\r\n\r\nGET /never HTTP/1.1\r\n\r\n"])
-        t(["GET /boom HTTP/1.1\r\n\r\nGET /silent HTTP/1.1\r\n\r\nGET /twice HTTP/1.1\r\n\r\nGET /bad-type HTTP/1.1\r\n\r\nGET /bad-header HTTP/1.1\r\nConnection: close\r\n\r\n"])
+        t(["GET /a HTTP/1.1\r\nHost: x\r\nUser-Agent: \t me \r\n\r\nPOST /b HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\nGET /c HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"])
+        t(["POST /d HTTP/1.1\r\nHost: x\r\nCont", "ent-Length: 5\r", "\n\r\nhe", "lloGET /e HTTP/1.0\r\n\r\n"])
+        t(["GET /with HTTP/1.1\r\nHost: x\r\n\r\nHEAD /with HTTP/1.1\r\nHost: x\r\n\r\nHEAD /h HTTP/1.1\r\nHost: x\r\n\r\nGET /whole HTTP/1.1\r\nHost: x\r\n\r\nGET /last HTTP/1.1\r\nHost: x\r\n\r\nGET /never HTTP/1.1\r\nHost: x\r\n\r\n"])
+        t(["GET /boom HTTP/1.1\r\nHost: x\r\n\r\nGET /silent HTTP/1.1\r\nHost: x\r\n\r\nGET /twice HTTP/1.1\r\nHost: x\r\n\r\nGET /bad-type HTTP/1.1\r\nHost: x\r\n\r\nGET /bad-header HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"])
         // refused, after the answer to the request before
-        t(["GET /ok HTTP/1.1\r\n\r\nGET /f HTTP/1.1\r\nContent-Length : 5\r\n\r\n"])
-        t(["POST /g HTTP/1.1\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n"])
-        t(["GET /h HTTP/1.1\r\nA: b\nC: d\r\n\r\n"])
-        t(["GET /headers HTTP/1.1\r\nHost: x\r\nEmpty:\r\nA:b\r\nA: \t c \r\n\r\nGET /headers HTTP/1.1\r\nConnection: close\r\n\r\n"])
-        out.print(talk(root.net, clock, limited.port(), ["GET /slow HTTP/1.1\r\n"]))
+        t(["GET /ok HTTP/1.1\r\nHost: x\r\n\r\nGET /f HTTP/1.1\r\nHost: x\r\nContent-Length : 5\r\n\r\n"])
+        t(["POST /g HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n"])
+        t(["GET /h HTTP/1.1\r\nHost: x\r\nA: b\nC: d\r\n\r\n"])
+        t(["GET /headers HTTP/1.1\r\nHost: x\r\nEmpty:\r\nA:b\r\nA: \t c \r\n\r\nGET /headers HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"])
+        out.print(undated(talk(root.net, clock, limited.port(), ["GET /slow HTTP/1.1\r\n"])))
         out.print(talk(root.net, clock, limited.port(), []))
         stop.close()
         l.close()

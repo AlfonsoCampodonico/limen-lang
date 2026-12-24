@@ -1325,6 +1325,7 @@ struct Serving {
     block_size: Int,
     block_end: Bool,
     last_id: Int,
+    past: Past,
     // streams the client reset, less the requests answered
     resets: Int,
     // handlers running
@@ -1730,6 +1731,49 @@ fn put_window(mut out: Bytes, id: Int, n: Int) {
     put_u32(mut out, n)
 }
 
+// What a server remembers of streams that are over, to say what is wrong
+// with a HEADERS frame on one: the newest few only.
+struct Past {
+    // the numbers the client left out, each pair without its ends
+    skipped: List[(Int, Int)],
+    // the streams the server reset, whose client may not know yet
+    resets: List[Int],
+}
+
+fn no_past() -> Past {
+    Past { skipped: [], resets: [] }
+}
+
+// The client starts `id`, and `last` was the one before.
+fn start(mut self: Past, last: Int, id: Int) {
+    if id > last + 2 {
+        if self.skipped.len() >= 64 {
+            self.skipped = self.skipped.skip(1)
+        }
+        self.skipped.push((last, id))
+    }
+}
+
+fn cut(mut self: Past, id: Int) {
+    if self.resets.len() >= 64 {
+        self.resets = self.resets.skip(1)
+    }
+    self.resets.push(id)
+}
+
+// The connection error that HEADERS on `id` are, when it is no longer open:
+// PROTOCOL_ERROR for one that never was (RFC 9113 5.1.1), STREAM_CLOSED for
+// one the client had ended (5.1), and 0, none, for one the server reset.
+fn late(self: Past, id: Int) -> Int {
+    if self.resets.contains(id) {
+        0
+    } else if self.skipped.any(|s| s.0 < id && id < s.1) {
+        1
+    } else {
+        5
+    }
+}
+
 // RST_STREAM.
 fn put_reset(mut out: Bytes, id: Int, code: Int) {
     put_frame(mut out, 3, 0, id, 4)
@@ -1851,6 +1895,7 @@ fn serving(limits: Limits) -> Serving {
         block_size: 0,
         block_end: false,
         last_id: 0,
+        past: no_past(),
         resets: 0,
         running: 0,
         active: now_of(limits),
@@ -2118,12 +2163,12 @@ fn end_call(call: Call, ok: Bool) -> Bool {
         match s.streams.get(id) {
             Some(x) if x.failed == "" && s.error == "" => {
                 if !x.finished {
-                    put_reset(mut s.out, id, 2)  // INTERNAL_ERROR
+                    serve_cut(mut s, id, 2)  // INTERNAL_ERROR
                 } else {
                     if !x.ended {
                         // NO_ERROR: the response is whole, the rest of the
                         // request unwanted
-                        put_reset(mut s.out, id, 0)
+                        serve_cut(mut s, id, 0)
                     }
                     s.resets = (s.resets - 1).max(0)
                     note = 1
@@ -2231,7 +2276,13 @@ fn serve_frame(mut s: Serving, kind: Int, flags: Int, id: Int, p: Bytes) {
                 }
                 s.wakes.push(reads(id))
             },
-            _ => {},
+            _ => {
+                // STREAM_CLOSED, once; what comes after a reset of ours was
+                // on its way
+                if s.past.late(id) != 0 {
+                    serve_cut(mut s, id, 5)
+                }
+            },
         }
     } else if kind == 1 {
         // HEADERS
@@ -2242,6 +2293,9 @@ fn serve_frame(mut s: Serving, kind: Int, flags: Int, id: Int, p: Bytes) {
         let piece = if flags & 32 != 0 {
             if body.len() < 5 {
                 return serve_fail(mut s, 6, "a HEADERS frame too short for its priority")
+            }
+            if read_u32(body, 0) & 2147483647 == id {
+                return serve_fail(mut s, 1, "stream {id} depends on itself")
             }
             body.slice(5, body.len())
         } else {
@@ -2279,7 +2333,11 @@ fn serve_frame(mut s: Serving, kind: Int, flags: Int, id: Int, p: Bytes) {
         s.block_size = 0
         serve_block(mut s, id, whole, end)
     } else if kind == 2 {
-        if p.len() != 5 { serve_fail(mut s, 6, "a PRIORITY frame of {p.len()} bytes") } else { () }
+        if p.len() != 5 {
+            serve_fail(mut s, 6, "a PRIORITY frame of {p.len()} bytes")
+        } else if read_u32(p, 0) & 2147483647 == id {
+            serve_fail(mut s, 1, "stream {id} depends on itself")
+        }
     } else if kind == 3 {
         // RST_STREAM. A client that keeps starting requests and taking them
         // back makes work at no cost to itself, so there is a limit.
@@ -2402,7 +2460,7 @@ fn serve_block(mut s: Serving, id: Int, block: Bytes, end: Bool) {
         match s.streams.get(id) {
             Some(x) if x.failed == "" => {
                 if x.ended {
-                    return serve_reset(mut s, id, 5, "headers after the request's end")
+                    return serve_fail(mut s, 5, "headers on stream {id}, whose request has ended")
                 }
                 if !end || fields.any(|f| f.0.starts_with(":")) || plain.any(|h| !field_name(h.name)) {
                     return serve_reset(mut s, id, 1, "the request's trailers are malformed")
@@ -2414,22 +2472,28 @@ fn serve_block(mut s: Serving, id: Int, block: Bytes, end: Bool) {
                 s.streams[id].ended = true
                 s.wakes.push(reads(id))
             },
-            _ => {},
+            _ => {
+                let code = s.past.late(id)
+                if code != 0 {
+                    serve_fail(mut s, code, "headers on stream {id}, which is not open")
+                }
+            },
         }
         return
     }
+    s.past.start(s.last_id, id)
     s.last_id = id
     let (req, length) = match request_of(fields, end) {
         Ok(x) => x,
         Err(_) => {
-            put_reset(mut s.out, id, 1)
+            serve_cut(mut s, id, 1)
             return
         },
     }
     if s.running >= s.max_streams || s.stopping {
         // REFUSED_STREAM: safe to send again (after a GOAWAY, on another
         // connection)
-        put_reset(mut s.out, id, 7)
+        serve_cut(mut s, id, 7)
         return
     }
     s.running = s.running + 1
@@ -2520,6 +2584,11 @@ fn serve_reset(mut s: Serving, id: Int, code: Int, why: Str) {
         s.streams[id].data = []
         wake_stream(mut s, id)
     }
+    serve_cut(mut s, id, code)
+}
+
+fn serve_cut(mut s: Serving, id: Int, code: Int) {
+    s.past.cut(id)
     put_reset(mut s.out, id, code)
 }
 
@@ -2708,6 +2777,7 @@ struct Quick {
     block: Bytes,
     block_end: Bool,
     last_id: Int,
+    past: Past,
     resets: Int,
     // bytes of bodies taken since the connection's window was last opened
     taken: Int,
@@ -2775,6 +2845,7 @@ fn quick(limits: Limits) -> Quick {
         block: bytes([]),
         block_end: false,
         last_id: 0,
+        past: no_past(),
         resets: 0,
         taken: 0,
         now_id: 0,
@@ -2863,6 +2934,11 @@ fn quick_fail(mut q: Quick, code: Int, why: Str) {
     }
 }
 
+fn quick_cut(mut q: Quick, id: Int, code: Int) {
+    q.past.cut(id)
+    put_reset(mut q.out, id, code)
+}
+
 // Handle the frames in `buf`, but no more once there is much to write. True
 // if it stopped for that.
 fn quick_frames(mut q: Quick, handler: fn(Raw, mut Reply)) -> Bool {
@@ -2938,6 +3014,9 @@ fn quick_frame(mut q: Quick, kind: Int, flags: Int, id: Int, from: Int, to: Int,
                 from = from + 5
                 if from > to {
                     return quick_fail(mut q, 6, "a HEADERS frame too short for its priority")
+                }
+                if q.buf.u32_be(from - 5).to_int() & 2147483647 == id {
+                    return quick_fail(mut q, 1, "stream {id} depends on itself")
                 }
             }
             if id % 2 == 0 {
@@ -3055,13 +3134,14 @@ fn quick_head(mut q: Quick, id: Int, from: Int, to: Int, end: Bool, handler: fn(
         Ok(h) => h,
         Err(m) => { return quick_fail(mut q, 9, m) },
     }
+    q.past.start(q.last_id, id)
     q.last_id = id
     if head.why != "" || (end && head.length > 0) {
-        return put_reset(mut q.out, id, 1)
+        return quick_cut(mut q, id, 1)
     }
     if q.stopping || (!end && q.others.len() >= q.limits.max_streams) || q.unsent.len() >= q.limits.max_streams {
         // REFUSED_STREAM: safe to send again
-        return put_reset(mut q.out, id, 7)
+        return quick_cut(mut q, id, 7)
     }
     if end {
         return quick_answer(mut q, id, Raw { head, body: "" }, q.initial_window, handler)
@@ -3097,22 +3177,22 @@ fn quick_data(mut q: Quick, id: Int, from: Int, to: Int, end: Bool, handler: fn(
     }
     let Some(arrived) = take_arriving(mut q, id) else {
         // STREAM_CLOSED: its request has ended, or was refused
-        return put_reset(mut q.out, id, 5)
+        return quick_cut(mut q, id, 5)
     }
     let mut a = arrived
     if a.room < 0 {
-        return put_reset(mut q.out, id, 3)
+        return quick_cut(mut q, id, 3)
     }
     let length = a.head.length
     let size = a.body.len() + n
     if length >= 0 && (size > length || (end && size != length)) {
-        return put_reset(mut q.out, id, 1)
+        return quick_cut(mut q, id, 1)
     }
     if size > q.limits.max_body.value() {
         let mut out = no_reply()
         out.send(413, "text/plain; charset=utf-8", "the request body is too large\n")
         put_reply(mut q, id, out, false, a.window)
-        return if end { () } else { put_reset(mut q.out, id, 0) }
+        return if end { () } else { quick_cut(mut q, id, 0) }
     }
     if n > 0 {
         let piece = q.buf.slice(from, to)
@@ -3159,11 +3239,12 @@ fn quick_trailers(mut q: Quick, id: Int, from: Int, to: Int, end: Bool, handler:
         Err(m) => { return quick_fail(mut q, 9, m) },
     }
     let Some(a) = take_arriving(mut q, id) else {
-        return put_reset(mut q.out, id, 5)
+        let code = q.past.late(id)
+        return if code != 0 { quick_fail(mut q, code, "headers on stream {id}, which is not open") } else { () }
     }
     let length = a.head.length
     if !end || !good || (length >= 0 && a.body.len() != length) {
-        return put_reset(mut q.out, id, 1)
+        return quick_cut(mut q, id, 1)
     }
     quick_answer(mut q, id, Raw { head: a.head, body: a.body.to_str() }, a.window, handler)
 }
@@ -3200,7 +3281,7 @@ fn quick_window(mut q: Quick, id: Int, from: Int, to: Int) {
     }
     if n == 0 || window > 2147483647 {
         forget_stream(mut q, id)
-        put_reset(mut q.out, id, if n == 0 { 1 } else { 3 })
+        quick_cut(mut q, id, if n == 0 { 1 } else { 3 })
     }
 }
 
@@ -3214,6 +3295,7 @@ fn forget_stream(mut q: Quick, id: Int) {
 fn quick_other(mut q: Quick, kind: Int, flags: Int, id: Int, p: Bytes, handler: fn(Raw, mut Reply)) {
     match kind {
         2 if p.len() != 5 => quick_fail(mut q, 6, "a PRIORITY frame of {p.len()} bytes"),
+        2 if read_u32(p, 0) & 2147483647 == id => quick_fail(mut q, 1, "stream {id} depends on itself"),
         3 => {
             // a client that keeps starting requests and taking them back
             // makes work at no cost to itself, so there is a limit
