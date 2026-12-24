@@ -1034,7 +1034,6 @@ frames can hang or crash the program, and the debug backend does better.
   makes an app for Xcode's simulator, with its name, icon and grants from
   limen.toml. Left:
   - The target for a phone, and the app's signature for it.
-  - A canvas's keys, its field and its menu.
   - Capabilities for what a phone grants with a permission prompt (camera,
     location, notifications, the photo library, the keychain, push).
   - Android the same way, with its own widgets, through JNI.

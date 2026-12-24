@@ -4950,7 +4950,7 @@ A `ui.Picture` is shapes made ready once. A program that shows the same ones aga
 | `Down(x, y, times, held)` | the button goes down: `times` is 1, or 2 for the second click of a double one |
 | `Moved(x, y)` | the pointer moves with the button down, outside the canvas too. While it is held still outside, this comes again about every 40 milliseconds, so that a program can scroll |
 | `Up(x, y)` | the button goes up |
-| `Aside(x, y)` | the other button goes down, or on macOS the button with Control. The menu shows after the program has taken this in, with the entries of the view that comes of it |
+| `Aside(x, y)` | the other button goes down, or on macOS the button with Control, or on iOS a finger is held still. The menu shows after the program has taken this in, with the entries of the view that comes of it |
 | `Wheel(dx, dy)` | the wheel or the trackpad turns: how many points further right and down to look, in the direction the user has set |
 | `Pressed(key, held)` | a key is pressed: its name, one of `"Left"`, `"Right"`, `"Up"`, `"Down"`, `"Enter"`, `"Tab"`, `"Escape"`, `"Backspace"`, `"Delete"`, `"Home"`, `"End"`, `"PageUp"`, `"PageDown"` and `"F1"` to `"F12"`, or the text it types. Shift and Tab are `"Tab"` with `shift` |
 | `Edited(text, from, to)` | the user changed the field's text, or what is selected in it |
@@ -4966,6 +4966,14 @@ A board's `edit` is an `Option[ui.Edit]`: a text field of the platform's over th
 The canvas has the keyboard when its window opens, when it is pressed, and when its field goes, unless the user has gone to another widget meanwhile; while the field is there the keyboard is the field's, also after a press beside it. The view has the last word on what the field holds, as for a `Field`, so `step` keeps all three of what `Edited` brings: one that keeps the text alone puts the caret back each time. A key typed after the one that brought the field, before it is on screen, still comes as `Pressed`: add it to the text.
 
 Cut, copy, paste, undo, redo and select all (`"X"`, `"C"`, `"V"`, `"Z"`, `"shift+Z"`, `"A"`) are the text's own while the user is in a `Field` or a canvas's field, though the program's menus have lines with those keys, and the program's lines at any other time. On macOS the line of the Edit menu whose key the program takes gives way to the program's, which then does the text's work while the user is in one. In a canvas's own menu the keys only show.
+
+On iOS a finger is not a pointer. A tap is `Down` and `Up`, both once it is known to be one, and a finger drawn along is the `Wheel`, which goes on for a while after a flick. Where the program has something to take hold of, as the corner of what is selected, it says so with the board's `grips`, a list of `(x, y, width, height)`: a finger that starts in one is the pointer, from `Down` at once to `Up`, and scrolls nothing. Since it cannot go further than the screen, a `Moved` within 24 points of the canvas's edge comes again too while the finger is still. A mouse or a trackpad on an iPad is a pointer as elsewhere, and a keyboard's keys are heard as elsewhere.
+
+The phone's keyboard is out while the board has an `edit`, and stays when the next view has one elsewhere; the canvas is then as much smaller, which `Sized` says. Its Return is `"Enter"`. For the keys it does not have, `strip` in an `Edit` puts buttons over it: one that `takes` has too comes as `Pressed`, with an arrow or a sign for the keys named above and else by its name, and any other is a text that it types. macOS and Linux do nothing with `grips` and `strip`.
+
+```
+{ ui.edit(40.0, 22.0, 96.0, 21.0, a.text, a.from, a.to) with takes: ["Enter", "Tab", "Done"], strip: ["Done", "Tab", "=", "("] }
+```
 
 `examples/grid_app.lmn` is a grid that scrolls, selects and edits. Canvas is made for macOS first. On Linux it does all of the above but for this: scrolling with a trackpad stops with the fingers; an input method's unfinished text is not seen, and its choices are not placed, until the field is there; and the field is no smaller than GTK's least size for one. On macOS what is selected is always given with `from` before `to`, whichever way it was made.
 
