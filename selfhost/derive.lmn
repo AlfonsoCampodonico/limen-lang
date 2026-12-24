@@ -754,7 +754,12 @@ fn bodies(g: Gen, t: types.Ty) -> Result[((ast.Block, ast.Block, Option[ast.Bloc
             let g = need(g, [a])?
             let (e, d) = names_of(g, a)
             let step = if self_ { Some(only(g, call(g, jf(g, "list_k"), [v, at, var(g, step_of(g, a)), k]))) } else { None }
-            Ok(((only(g, if pl { call(g, jf(g, "of_list"), [ex(g, EMethod(x, "map", g.sp, [var(g, e)]))]) } else { call(g, jf(g, "put_list"), [x, var(g, e)]) }), only(g, call(g, jf(g, "from_list"), [v, at, var(g, d)])), step), g))
+            // toml's of structs are made as they are written
+            let tables = match bare(a) {
+                TNamed(n, _) => g.fallible && !ast.is_tuple_name(n) && g.structs.contains(n) && !g.convs.contains(n),
+                _ => false,
+            }
+            Ok(((only(g, if pl && tables { call(g, jf(g, "of_tables"), [x, var(g, e)]) } else if pl { call(g, jf(g, "of_list"), [ex(g, EMethod(x, "map", g.sp, [var(g, e)]))]) } else { call(g, jf(g, "put_list"), [x, var(g, e)]) }), only(g, call(g, jf(g, "from_list"), [v, at, var(g, d)])), step), g))
         },
         TMap(kt, a) => match kt {
             TStr => {
