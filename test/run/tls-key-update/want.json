@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "tls-key-update.lmn",
+  "server": "python3 @TEST@/tls/key_client.py @TEST@/tls/ca.pem",
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:0", "fs=@TEST@/tls:ro"],
+  "args": ["@PORT@"],
+  "stdout": "one two three four, closed\none two three, closed\none two three, closed\none 1501 bytes, closed\none two, closed\none two, tls: the connection was closed without a TLS close message, so the data may be cut short\ndone\n",
+  "stderr": "",
+  "exit": 0
+}

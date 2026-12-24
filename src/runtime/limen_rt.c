@@ -33,6 +33,21 @@
 #ifndef W_POOL_ON
 #define W_POOL_ON 1
 #endif
+/* Larger blocks, up to 64 KB, are kept too, a few of each size: a server
+   that builds an answer of some KB for each request, or a list grown item by
+   item, gets back what it just let go of, where malloc would search, split
+   and join. Their class is W_MID and more than how many steps of 16 bytes
+   they are, so that a block is used for what
+   fits it: at least half of it. */
+#if W_POOL_ON && !defined(LIMEN_ONE)
+#define W_MID_ON 1
+#else
+#define W_MID_ON 0
+#endif
+#define W_MID (1 << 16)
+#define W_MID_BYTES 65536
+#define W_MID_LISTS 8   /* by the size's power of two, from 512 on */
+#define W_MID_KEEP 4    /* of each, by a thread */
 /* Arenas (`arena.run`, and each request of an http server). While a task has
    one open, its small blocks (those with a class, above) are cut in turn
    from 64 KB chunks instead of coming from malloc, so what one request makes
@@ -85,6 +100,7 @@ typedef struct WStacks {
   char *buf_spare; int64_t buf_spare_cap;   /* a WBuf's block, kept for the next buf_init */
   WHdr *pool[W_POOL_CLASSES + 1]; int64_t pool_n;   /* freed blocks, see w_alloc_k, and how many steps of 16 bytes they are */
   WHdr *over[W_POOL_CLASSES + 1]; int32_t over_n[W_POOL_CLASSES + 1];   /* freed blocks beyond W_POOL_KEEP, on their way to w_spare */
+  WHdr *mid[W_MID_LISTS]; int32_t mid_n[W_MID_LISTS];   /* freed blocks of W_MID, and how many */
   WHdr *rel_queue; int rel_busy;            /* w_release's */
   WWorker *self;                            /* w_self_tls, for w_alloc_k: one thread-local read, not two */
   struct WArena *arena;                     /* the one the running task has open: set on every switch */
@@ -153,6 +169,7 @@ static void w_stacks_free(void *p) {
   for (int c = 1; c <= W_POOL_CLASSES; c++)
     for (int k = 0; k < 2; k++)
       for (WHdr *h = k ? s->over[c] : s->pool[c], *n; h; h = n) { n = h->next; free(h); }
+  for (int c = 0; c < W_MID_LISTS; c++) for (WHdr *h = s->mid[c], *n; h; h = n) { n = h->next; free(h); }
   free(s);
 }
 static void w_stacks_key_new(void) { pthread_key_create(&w_stacks_key, w_stacks_free); }
@@ -358,22 +375,46 @@ __attribute__((noinline)) static WHdr *w_spare_take(WStacks *s, size_t c) {
   s->pool[c] = h->next; s->pool_n += (n - 1) * (int64_t)c;
   return h;
 }
+/* A block of `size` bytes that is too large for the pool, or NULL. */
+static inline int w_mid_list(size_t size) { return 54 - __builtin_clzll((unsigned long long)size); }   /* 512 is in the first */
+static WHdr *w_mid_take(WStacks *s, size_t size, int32_t *class) {
+#if W_MID_ON
+  if (size <= W_MID_BYTES) {
+    /* one that fits, of the same power of two or the next */
+    size = (size + 15) & ~(size_t)15;
+    int i = w_mid_list(size);
+    int32_t want = W_MID + (int32_t)(size / 16);
+    for (int k = i; k < W_MID_LISTS && k <= i + 1; k++)
+      for (WHdr **at = &s->mid[k], *h; (h = *at); at = &h->next)
+        if (h->size_class >= want && h->size_class - W_MID <= (want - W_MID) * 2) { *at = h->next; s->mid_n[k]--; *class = h->size_class; return h; }
+    *class = want;
+  }
+#endif
+  (void)s; (void)class;
+  return (WHdr *)malloc(size);
+}
+static inline void w_mid_put(WStacks *s, WHdr *h) {
+  int k = w_mid_list((size_t)(h->size_class - W_MID) * 16);
+  if (s->mid_n[k] >= W_MID_KEEP) { free(h); return; }
+  h->next = s->mid[k]; s->mid[k] = h; s->mid_n[k]++;
+}
 /* Never inlined, like everything that reads the thread's variables. */
 W_TLS_FN void *w_alloc_k(size_t n, int kind) {
   if (n > SIZE_MAX - sizeof(WHdr)) w_oom();
   size_t size = sizeof(WHdr) + (n ? n : 1), c = w_pool_class(size);
   WStacks *s = w_stk_get();
   WHdr *h;
+  int32_t class = (int32_t)c;
 #if W_ARENA_ON
-  if (c && s->arena) { h = w_arena_block(s->arena, c); c = -c; }
+  if (c && s->arena) { h = w_arena_block(s->arena, c); class = -class; }
   else
 #endif
   if (c && (h = s->pool[c])) { s->pool[c] = h->next; s->pool_n -= (int64_t)c; }
   else {
-    h = c ? w_spare_take(s, c) : (WHdr *)malloc(size);
+    h = c ? w_spare_take(s, c) : w_mid_take(s, size, &class);
     if (!h) w_oom();
   }
-  h->prev = h->next = NULL; h->kind = kind; h->size_class = (int32_t)c; h->kids = NULL;
+  h->prev = h->next = NULL; h->kind = kind; h->size_class = class; h->kids = NULL;
   W_COUNT(s->live, 1);
   W_COUNT(s->allocs, 1);
   if (kind != WK_BUF) {
@@ -416,6 +457,9 @@ static inline void w_free_block(WStacks *s, WHdr *h) {
   if (__builtin_expect(c >= W_SLAB, 0)) { w_slab_less((WSlab *)(void *)((char *)h - (size_t)(c - W_SLAB) * 8), 1); return; }
 #if W_ARENA_ON
   if (c < 0) { w_arena_free(s, h); return; }
+#endif
+#if W_MID_ON
+  if (c >= W_MID) { w_mid_put(s, h); return; }
 #endif
   if (c && (s->pool_n < W_POOL_KEEP / 16 || !s->pool[c])) { h->next = s->pool[c]; s->pool[c] = h; s->pool_n += c; }
   else if (c) w_spare_put(s, h, c);
@@ -680,9 +724,12 @@ W_RT void w_catch_end(WCatch *c) {
 W_RT void *w_brealloc(void *p, size_t n) {
   WHdr *h = (WHdr *)p - 1;
   if (n > SIZE_MAX - sizeof(WHdr)) w_oom();
-  size_t size = sizeof(WHdr) + (n ? n : 1), had = (size_t)(h->size_class < 0 ? -h->size_class : h->size_class) * 16;
+  size_t size = sizeof(WHdr) + (n ? n : 1), had;
+  int32_t c = h->size_class;
+  had = (size_t)(c < 0 ? -c : c >= W_MID ? c - W_MID : c) * 16;
   if (size <= had) return p;
-  if (had && (h->size_class < 0 || w_pool_class(size))) {
+  /* a block grown into a kept one is a copy, one beyond those malloc's work */
+  if (had && (c < 0 || w_pool_class(size) || (W_MID_ON && size <= W_MID_BYTES))) {
     void *q = w_alloc(n);
     memcpy(q, p, had - sizeof(WHdr));
     w_free(p);
@@ -7481,7 +7528,7 @@ static int w_conn_drained(WCap *c, int fd) {
   (void)c; (void)fd;
   return 0;
 #else
-  if (!__atomic_load_n(&c->drained, __ATOMIC_RELAXED) || c->tls) return 0;
+  if (!__atomic_load_n(&c->drained, __ATOMIC_RELAXED)) return 0;
   WFdState *st = w_fd_known(fd);
   return st && !__atomic_load_n(&st->ended, __ATOMIC_ACQUIRE);
 #endif
@@ -7498,7 +7545,7 @@ W_RT WIo Cap_conn_read_until(WCap *c, int64_t at, int64_t ms) {
     char *buf = w_read_buf();
     ssize_t n = w_conn_drained(c, fd) ? -1 : w_conn_step(c, fd, 0, buf, W_READ_BYTES, &dir, err, sizeof err);
     if (n >= 0 && !w_sock_closing(c)) {
-      __atomic_store_n(&c->drained, n > 0 && n < W_READ_BYTES && !c->tls, __ATOMIC_RELAXED);
+      __atomic_store_n(&c->drained, n > 0 && n < W_READ_BYTES && (!c->tls || w_tls_drained(c)), __ATOMIC_RELAXED);
       r = io_ok(Str_from(buf, n));
       break;
     }
@@ -7908,6 +7955,7 @@ W_RT WStr *Cap_conn_protocol(WCap *c) {
 }
 W_RT void w_tls_close_notify(WCap *c) { vtls_close_notify((VTls *)c->tls); }
 W_RT bool w_tls_holds(WCap *c) { return vtls_holds((VTls *)c->tls); }
+W_RT bool w_tls_drained(WCap *c) { return vtls_drained((VTls *)c->tls); }
 W_RT int w_tls_step(WCap *c, int wr, char *buf, size_t n, int *dir, char *err, size_t en) {
   int k = vtls_step((VTls *)c->tls, wr ? VTLS_WRITE : VTLS_READ, buf, n > (size_t)INT_MAX ? INT_MAX : (int)n, err, en);
   if (k >= 0) return k;
@@ -8216,6 +8264,7 @@ W_RT WIo Cap_net_offering(WCap *n, L_Str *protos) {
 W_RT WStr *Cap_conn_protocol(WCap *c) { (void)c; return Str_from("", 0); }
 W_RT void w_tls_close_notify(WCap *c) { (void)c; }
 W_RT bool w_tls_holds(WCap *c) { (void)c; return false; }
+W_RT bool w_tls_drained(WCap *c) { (void)c; return false; }
 W_RT int w_tls_step(WCap *c, int wr, char *buf, size_t n, int *dir, char *err, size_t en) {
   (void)c; (void)wr; (void)buf; (void)n; (void)dir; snprintf(err, en, W_NO_TLS); return -2;
 }
@@ -11039,6 +11088,7 @@ W_RT int w_wait_fd_until(int id, int write, int64_t at) {
   return fired == W_CANCEL ? -2 : fired == 1 ? -4 : 0;
 }
 W_RT bool w_tls_holds(WCap *c) { (void)c; return false; }
+W_RT bool w_tls_drained(WCap *c) { (void)c; return false; }
 W_RT ssize_t w_conn_step(WCap *c, int id, int wr, char *buf, size_t n, int *dir, char *err, size_t en) {
   (void)c;
   int32_t k = wr ? w_js_write(id, buf, (int32_t)(n > INT32_MAX ? INT32_MAX : n)) : w_js_read(id, buf, (int32_t)n);
