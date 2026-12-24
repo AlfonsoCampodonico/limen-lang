@@ -146,6 +146,7 @@ fn build(o: Operator, mut k: kube.Client, a: cluster_parts.Asked, mut seen: List
         return Ok(waiting("Updating", "{left} MySQL servers are still to start again"))
     }
     apply(mut k, a, cluster_parts.routers(a))?
+    backups(mut k, a)?
     let down = state.filter(|s| s.status.ready < s.status.tablets)
     if !down.is_empty() {
         return Ok(waiting("ShardsDegraded", down.map(|s| "{s.status.name}: {s.status.ready} of {s.status.tablets} servers are up").join("; ")))
@@ -164,6 +165,7 @@ fn place(a: cluster_parts.Asked, kind: Str, name: Str) -> Result[Str, Stop] {
         "Secret" => "/api/v1/namespaces/{a.namespace}/secrets",
         "StatefulSet" => "/apis/apps/v1/namespaces/{a.namespace}/statefulsets",
         "Deployment" => "/apis/apps/v1/namespaces/{a.namespace}/deployments",
+        "CronJob" => "/apis/batch/v1/namespaces/{a.namespace}/cronjobs",
         "PodDisruptionBudget" => "/apis/policy/v1/namespaces/{a.namespace}/poddisruptionbudgets",
         _ => { return Err(Failed_("no path for a {kind}")) },
     }
@@ -205,6 +207,39 @@ fn apply(mut k: kube.Client, a: cluster_parts.Asked, objects: List[json.Value]) 
         call("{kind} {name}", k.apply(path, cluster_parts.manager(), x)).map_error(|e| Failed_(e))?
     }
     Ok(())
+}
+
+// The CronJobs that make the backups. They go when none are asked for any
+// more; the backups stay.
+fn backups(mut k: kube.Client, a: cluster_parts.Asked) -> Result[(), Stop] {
+    for i in 0..<a.shards.len() {
+        if let Some(b) = a.backup {
+            apply(mut k, a, [cluster_parts.backup_job(a, i, b)])?
+        } else {
+            let path = place(a, "CronJob", cluster_parts.backup_name(a, i))?
+            let (code, there) = k.get(path).map_error(|e| Failed_("GET {path}: {e.message()}"))?
+            if code == 200 && owned(a, there) {
+                let _ = call("DELETE {path}", k.delete(path, uid: Some(str_at(there, ["metadata", "uid"])))).map_error(|e| Failed_(e))?
+            }
+        }
+    }
+    Ok(())
+}
+
+// When the shard's last backup was done, as its CronJob has it.
+fn last_backup(mut k: kube.Client, a: cluster_parts.Asked, i: Int) -> Result[Option[Str], Stop] {
+    if a.backup.is_none() {
+        return Ok(None)
+    }
+    let path = place(a, "CronJob", cluster_parts.backup_name(a, i))?
+    let (code, v) = k.get(path).map_error(|e| Failed_("GET {path}: {e.message()}"))?
+    if code != 200 && code != 404 {
+        return Err(Failed_("GET {path}: {code}"))
+    }
+    Ok(match str_at(v, ["status", "lastSuccessfulTime"]) {
+        "" => None,
+        at => Some(at),
+    })
 }
 
 // How many of its pods are ready.
@@ -286,7 +321,7 @@ fn shards(o: Operator, mut k: kube.Client, v: vtctld.Vtctld, a: cluster_parts.As
         let current = int_at(set, ["status", "observedGeneration"]) == int_at(set, ["metadata", "generation"])
         let primary = vtctld.primary(tablets, name)
         all.push(Shard {
-            status: cluster.vitess_cluster_status_shard(name, pods.filter(|p| p.ready).len(), a.tablets, primary: primary.map(|t| t.pod())),
+            status: cluster.vitess_cluster_status_shard(name, pods.filter(|p| p.ready).len(), a.tablets, primary: primary.map(|t| t.pod()), last_backup: last_backup(mut k, a, i)?),
             pods,
             primary,
             stale: if current && revision != "" { pods.filter(|p| p.revision != revision) } else { [] },

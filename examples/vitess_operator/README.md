@@ -39,9 +39,17 @@ looks after:
   server of a shard again at a time, and wait until it is back. The primary
   comes last, after another server has taken its place. The vtgates follow
   once the shards are done.
-- **Statements while a primary moves** wait in the vtgate, up to 15 s, and
-  then go on. One in a transaction that is open fails, as does one a server
-  was at when it died: an application has to try those again.
+- **Statements while a primary moves** for a change wait in the vtgate, up
+  to 15 s, and then go on. When a primary dies, those sent before the vtgates
+  notice, about a second, fail at once, and later ones wait. One in a
+  transaction that is open fails either way. An application has to try
+  those again.
+- **Backups.** With `backup` in the resource, each shard is copied to an S3
+  bucket on a schedule, from a replica that stays up meanwhile. A server
+  whose disk is empty fills it from the last backup and catches up with its
+  primary. Without backups it does so from the primary's binary logs alone,
+  which Vitess keeps for 3 days: later than that it stays not ready, and the
+  `VitessCluster` says `ShardsDegraded`.
 - **Whose is it.** The operator changes nothing it did not make: if a name it
   needs is taken, the `VitessCluster` says `Refused` and why.
 - **Deleting.** The disks stay, unless `deletionPolicy` is `Delete`. A
@@ -51,11 +59,9 @@ looks after:
 
 ## What it does not do
 
-- **No backups.** Take them another way. A server whose disk is lost fills
-  itself again from its primary's binary logs while those go back to the
-  start, and Vitess keeps them for 3 days. After that it stays not
-  ready, and the `VitessCluster` says `ShardsDegraded`: it needs a copy made
-  by hand.
+- **No moment in between.** A database made from a backup has the rows of
+  that backup; it cannot be brought to a chosen time after it. Each shard's
+  is of its own moment, so a transaction over two shards may be in one only.
 - **No resharding.** `shards` cannot change, and rows are not moved.
 - **One zone.** All servers are in one Vitess cell, on different nodes where
   there are enough.
@@ -67,8 +73,39 @@ looks after:
   shards. Without `vschema` in the resource, `ALTER VSCHEMA` works there too.
 
 [PlanetScale's operator](https://github.com/planetscale/vitess-operator) has
-backups, several cells and years of use behind it, and is the one for data
+several cells and years of use behind it, and is the one for data
 that matters.
+
+## Backups
+
+```yaml
+spec:
+  backup:
+    bucket: my-backups
+    region: eu-west-1
+    secretName: my-backups      # with accessKeyId and secretAccessKey
+    schedule: 0 3 * * *         # as a CronJob's, in UTC
+    keep: 7                     # of each shard
+    # for a server that is not Amazon's
+    # endpoint: http://minio.storage.svc:9000
+    # forcePathStyle: true
+```
+
+Each shard has a CronJob, `commerce-s0-backup`, and its `lastBackup` is in
+the status. To make one now:
+
+```sh
+kubectl -n shop create job --from=cronjob/commerce-s0-backup before-the-upgrade
+```
+
+They are in the bucket under `NAMESPACE/NAME`, or `prefix`. A `VitessCluster`
+that starts with no disks and finds backups there starts with their rows: so
+a lost database is made again by applying its resource again, and a copy
+elsewhere by one with the same `keyspace`, `shards` and `prefix`. Take
+`backup` out of the copy once it is up, or it writes to the same place.
+
+Turning backups on starts every MySQL server again, one of a shard at a time,
+so do it while they are all up. A server that is gone for good holds that up.
 
 ## Run it
 
