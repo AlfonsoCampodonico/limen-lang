@@ -1,0 +1,111 @@
+// __NAME__: an API, and its page in TypeScript (web/).
+//
+//   limen run main.lmn             serves both on http://127.0.0.1:8080
+//   limen run main.lmn -- client   writes the page's client of the API
+//   limen test                     runs the tests
+//
+// README.md has how to work on the page.
+use api
+use http
+use log
+use path
+use sql
+use todos
+
+fn content_type(file: Str) -> Str {
+    match path.ext(file) {
+        ".html" => "text/html; charset=utf-8",
+        ".css" => "text/css; charset=utf-8",
+        ".js" => "text/javascript; charset=utf-8",
+        ".json" => "application/json",
+        ".svg" => "image/svg+xml",
+        ".png" => "image/png",
+        ".jpg" => "image/jpeg",
+        ".ico" => "image/x-icon",
+        ".woff2" => "font/woff2",
+        ".wasm" => "application/wasm",
+        ".txt" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+// A file of the page, as `npm run build` in web/ left them in page/. They are
+// read into the program when it is built.
+fn page(file: Str) -> http.Response {
+    let files = embed_dir("page")
+    // the name of a file in assets/ changes with what is in it
+    let keep = if file.starts_with("assets/") { "public, max-age=31536000, immutable" } else { "no-cache" }
+    let send = |name: Str, data: Bytes| http.respond(200, [
+        http.Header { name: "Content-Type", value: content_type(name) },
+        http.Header { name: "Cache-Control", value: keep },
+    ], data.to_str())
+    match (files.get(file), files.get("index.html")) {
+        (Some(data), _) => send(file, data),
+        // an address that the page itself makes sense of
+        (None, Some(data)) if path.ext(file) == "" => send("index.html", data),
+        (_, None) => http.text(404, "There is no page yet: run `npm run dev` or `npm run build` in web/ (README.md).\n"),
+        _ => http.text(404, "not found\n"),
+    }
+}
+
+fn site(db: sql.Db, report: fn(Str)) -> fn(http.Request) -> http.Response {
+    let routes = api.routes(todos.routes(db), report) + [
+        http.on("/api/*rest", |_, _| http.json(404, `{"error":"not found"}`)),
+        http.on("GET /", |_, _| page("index.html")),
+        http.on("GET /*file", |_, p| page(p.get("file") ?? "")),
+    ]
+    http.gzipped(|r| http.route(r, routes))
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    if root.args().contains("client") {
+        root.stdout.write(api.typescript(todos.routes(sql.memory()?)))
+        return Ok(())
+    }
+    let db = sql.open(root.fs, "app.db")?
+    todos.migrate(db)?
+    let l = log.to_stderr(root.stderr).with_clock(root.clock)
+    // limen.toml must grant the same address, and Dockerfile another one
+    let address = root.env.get("ADDRESS") ?? "127.0.0.1:8080"
+    let listener = root.listen.on(address)?
+    root.stdout.print("serving on http://{address}")
+    // told to stop, it answers the requests under way and returns
+    http.server(root.clock).serve_until(listener, root.signals.stop_requested(), site(db, |why| l.error(why)))
+}
+
+// ---------- tests ----------
+
+fn send(app: fn(http.Request) -> http.Response, method: Str, to: Str, body: Str = "") -> (Int, Str) {
+    let r = app(http.new_request(method, to, [http.Header { name: "Content-Type", value: "application/json" }], body))
+    (r.status, r.body)
+}
+
+fn empty() -> fn(http.Request) -> http.Response {
+    let db = sql.memory() ?? panic("no database")
+    todos.migrate(db) ?? panic("no tables")
+    site(db, |why| panic(why))
+}
+
+test "the page's client is up to date (npm run client)" {
+    let db = sql.memory() ?? panic("no database")
+    assert_eq(embed("web/src/api.ts"), api.typescript(todos.routes(db)))
+}
+
+test "added, changed, removed" {
+    let app = empty()
+    assert_eq(send(app, "GET", "/api/todos"), (200, "[]"))
+    assert_eq(send(app, "POST", "/api/todos", `{"title":"tea"}`), (201, `{"id":1,"title":"tea","done":false}`))
+    assert_eq(send(app, "PATCH", "/api/todos/1", `{"done":true}`), (200, `{"id":1,"title":"tea","done":true}`))
+    assert_eq(send(app, "DELETE", "/api/todos/1"), (204, ""))
+    assert_eq(send(app, "GET", "/api/todos"), (200, "[]"))
+}
+
+test "what is refused" for (method, to, body, status) in [
+    ("POST", "/api/todos", "nope", 400),
+    ("POST", "/api/todos", `{"title":""}`, 400),
+    ("PATCH", "/api/todos/1", `{"done":true}`, 404),
+    ("PATCH", "/api/todos/x", `{"done":true}`, 404),
+    ("GET", "/api/nothing", "", 404),
+] {
+    assert_eq(send(empty(), method, to, body).0, status)
+}

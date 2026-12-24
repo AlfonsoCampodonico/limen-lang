@@ -189,6 +189,70 @@
       ]
     },
     {
+      "name": "new-notes-app",
+      "run": [
+        "limen",
+        "new",
+        "notes",
+        "--app"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "created notes, an API with a TypeScript page",
+        "cd notes && limen test"
+      ]
+    },
+    {
+      "name": "new-notes-test",
+      "run": [
+        "sh",
+        "-c",
+        "cd notes && limen test"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "7 tests in 1 file, 0 failed"
+      ]
+    },
+    {
+      "name": "new-notes-client",
+      "run": [
+        "sh",
+        "-c",
+        "cd notes && limen run main.lmn -- client | cmp - web/src/api.ts"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "new-notes-fmt",
+      "run": [
+        "limen",
+        "fmt",
+        "--check",
+        "notes/main.lmn",
+        "notes/todos.lmn"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "new-notes-files",
+      "run": [
+        "sh",
+        "-c",
+        "cat notes/.gitignore notes/Dockerfile notes/web/package.json notes/web/index.html && test -f notes/page/robots.txt"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "/web/node_modules/",
+        "COPY notes-$TARGETARCH /app",
+        "\"notes-web\"",
+        "<title>notes</title>"
+      ],
+      "stdout_lacks": [
+        "__NAME__"
+      ]
+    },
+    {
       "name": "new-app-operator",
       "run": [
         "limen",
@@ -282,7 +346,7 @@
       ],
       "exit": 2,
       "stderr_has": [
-        "optionally one of --web, --api and --operator"
+        "optionally one of --web, --api, --app and --operator"
       ]
     },
     {

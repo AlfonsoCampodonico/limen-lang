@@ -5196,13 +5196,13 @@ fn run_binary(cx: Ctx, root: Root, exe: Str, args: List[Str], takes_fs: Bool, o:
     (p.code, kept.join("\n"))
 }
 
-// `new DIR [--web|--api|--operator]`
+// `new DIR [--web|--api|--app|--operator]`
 fn new_cmd(cx: Ctx, args: List[Str]) -> Int {
-    let kinds = [("--web", scaffold.Web, "a website"), ("--api", scaffold.Api, "an API"), ("--operator", scaffold.Operator, "a Kubernetes operator")]
+    let kinds = [("--web", scaffold.Web, "a website"), ("--api", scaffold.Api, "an API"), ("--app", scaffold.App, "an API with a TypeScript page"), ("--operator", scaffold.Operator, "a Kubernetes operator")]
     let chosen = kinds.filter(|k| args.contains(k.0))
     let rest = args.filter(|a| !kinds.any(|k| k.0 == a))
     if chosen.len() > 1 || rest.len() != 1 || (rest[0] != "" && rest[0].starts_with("-")) {
-        return die_usage(cx.err, "new takes a DIR, and optionally one of --web, --api and --operator")
+        return die_usage(cx.err, "new takes a DIR, and optionally one of --web, --api, --app and --operator")
     }
     let dir = rest[0]
     let (kind, what) = match chosen.first() {
@@ -5214,6 +5214,7 @@ fn new_cmd(cx: Ctx, args: List[Str]) -> Int {
             let main = paths.concat(dir, "main.lmn")
             cx.out.write(match kind {
                 scaffold.Api | scaffold.Operator => "created {dir}{what}\n\n  cd {dir} && limen test\n\nREADME.md says how to run it, here and in a cluster.\n",
+                scaffold.App => "created {dir}{what}\n\n  cd {dir} && limen test\n\nREADME.md says how to run it, and how to work on the page.\n",
                 _ => "created {dir}{what}\n\n  limen run {main}\n  limen test {main}\n",
             })
             0
