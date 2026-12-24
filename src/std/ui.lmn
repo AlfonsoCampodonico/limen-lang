@@ -1936,7 +1936,9 @@ fn by_hand[M](n: Node[M], from: Int, what: Str) -> Option[M] {
     match n {
         Parts(ps, f, g, _) => {
             let p = ps.find(|p| p.from == from)?
-            if what == "fold" { return if p.folded.is_some() { Some(g(from)) } else { None } }
+            if what == "fold" {
+                return if p.folded.is_some() { Some(g(from)) } else { None }
+            }
             if !what.starts_with("move ") { return None }
             let to = what.slice(5, what.len()).parse_int()?
             if to == -1 || ps.any(|p| p.from == to) { Some(f(from, to)) } else { None }
@@ -1963,7 +1965,9 @@ fn tabbed[M](n: Node[M]) -> List[Str] {
 // The message for tab `i`, if it still says `title`: to see it, or to close it.
 fn turned[M](n: Node[M], i: Int, title: Str, shut: Bool) -> Option[M] {
     match n {
-        Tabs(ps, _, f, g, _) => if ps.get(i).map(|p| line(p).1) == Some(title) { Some(if shut { g(i) } else { f(i) }) } else { None },
+        Tabs(ps, _, f, g, _) => if ps.get(i).map(|p| line(p).1) == Some(title) {
+            Some(if shut { g(i) } else { f(i) })
+        } else { None },
         Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Stack(x, _) | Away(_, x) => turned(x, i, title, shut),
         _ => None,
     }
