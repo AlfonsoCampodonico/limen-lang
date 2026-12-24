@@ -1,0 +1,132 @@
+// A `Server` that answers some requests on the connection itself and the
+// others with its handler, on one connection until then.
+use http
+use websocket
+
+fn read_all(c: Conn) -> Str {
+    let mut got = ""
+    while true {
+        let chunk = c.read() ?? ""
+        if chunk == "" {
+            return got
+        }
+        got = got + chunk
+    }
+    got
+}
+
+fn read_one(c: Conn, body: Str) -> Str {
+    let mut got = ""
+    while !got.ends_with(body) {
+        let chunk = c.read() ?? ""
+        if chunk == "" {
+            return "cut: {got}"
+        }
+        got = got + chunk
+    }
+    got
+}
+
+fn said(reply: Str) -> Str {
+    let end = if reply.contains("Connection: close") { "close" } else { "open" }
+    "{reply.slice(9, 12)} {end} {reply.split("\r\n\r\n").skip(1).join("|").replace("\r\n", " ")}"
+}
+
+fn ask(c: Conn, path: Str) -> Result[(), IoError] {
+    c.write("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n")
+}
+
+fn streams(r: http.Request) -> Option[fn(Conn) -> Result[(), IoError]] {
+    if websocket.is_upgrade(r) && r.path != "/chat" {
+        // a server that is told to stop at once
+        let stop: Chan[()] = channel(0)
+        stop.close()
+        return Some(|c| {
+            let ws = websocket.accept(r, c)?
+            if r.path == "/fold" {
+                websocket.fold_messages_until(ws, stop, (), |_, _| ())
+            } else {
+                websocket.answer_messages_until(ws, stop, |_, mut _out: websocket.Replies| ())
+            }
+        })
+    }
+    if websocket.is_upgrade(r) {
+        return Some(|c| {
+            let ws = websocket.accept(r, c)?
+            websocket.fold_messages(ws, (), |_, m| match m {
+                Text(t) => {
+                    let _ = ws.send("you said {t}")
+                },
+                _ => (),
+            })?
+            Ok(())
+        })
+    }
+    match r.path {
+        "/ticks" => Some(|c| {
+            http.write_head(c, 200, [])?
+            for i in 1..<4 {
+                http.write_chunk(c, "{i}")?
+            }
+            http.end_body(c)
+        }),
+        "/no" => panic("cannot say"),
+        "/half" => Some(|c: Conn| {
+            c.write("half")?
+            if r.path != "" {
+                panic("in the middle")
+            }
+            Ok(())
+        }),
+        _ => None,
+    }
+}
+
+fn asks(root: Root, at: Str) -> Result[(), IoError] {
+    let c = root.net.connect(at)?
+    ask(c, "/a")?
+    root.stdout.print(said(read_one(c, "hi /a")))
+    // then the connection is the stream's, and closes after it
+    ask(c, "/ticks")?
+    root.stdout.print(said(read_all(c)))
+    for path in ["/no", "/half"] {
+        let c = root.net.connect(at)?
+        ask(c, path)?
+        root.stdout.print("{path}: {read_all(c).split("\r\n")[0]}")
+    }
+    let ws = websocket.connect(root.net, root.rand, "ws://{at}/chat")?
+    ws.send("hello")?
+    websocket.fold_messages(ws, (), |_, m| {
+        root.stdout.print("{m}")
+        if let Text(_) = m {
+            let _ = ws.close()
+        }
+    })?
+    // the answer to a server's close gets no other close
+    for path in ["/fold", "/answer"] {
+        let c = root.net.connect(at)?
+        c.write("GET {path} HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")?
+        let asked = read_one(c, "going away").to_bytes()
+        // a close with 1001, masked with zeros
+        c.write(bytes([136, 130, 0, 0, 0, 0, 3, 233]).to_str())?
+        root.stdout.print("{path}: {asked.slice(asked.len() - 14, asked.len())} then {read_all(c).to_bytes()}")
+    }
+    Ok(())
+}
+
+fn main(root: Root) -> Result[(), dyn Error] {
+    let l = root.listen.on("127.0.0.1:0")?
+    let at = "127.0.0.1:{l.port()}"
+    let s = { http.server(root.clock) with streams: streams }
+    let answered = group g {
+        g.go(|| s.serve(l, 6, |r| http.text(200, "hi {r.path}")))
+        g.go(|| {
+            if let Err(e) = asks(root, at) {
+                root.stdout.print("failed: {e.message()}")
+            }
+            0
+        })
+    }
+    root.stdout.print("answered {answered[0]}")
+    Ok(())
+}

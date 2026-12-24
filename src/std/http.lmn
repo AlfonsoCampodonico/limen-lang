@@ -2067,6 +2067,25 @@ fn conn_loop(c: Conn, limits: Option[Server], told: Told, handler: fn(Request) -
         }
         match read_message(c, buf, limits, head_by) {
             Ok(Some((req, rest))) => {
+                if let Some(s) = limits {
+                    match catch(|| (s.streams)(req)) {
+                        Ok(None) => (),
+                        Ok(Some(run)) => {
+                            match catch(|| run(c)) {
+                                Ok(Ok(_)) => {
+                                    let _ = answered.add(1)
+                                },
+                                Ok(Err(_)) => (),
+                                Err(msg) => report_panic(limits, req.method, req.path, msg),
+                            }
+                            return answered.get()
+                        },
+                        Err(msg) => {
+                            let _ = send(c, failed(req, msg, limits), false, req.method == "HEAD", deadline(limits, |s| s.write_ms), stamp.line(limits))
+                            return answered.get()
+                        },
+                    }
+                }
                 let r = sendable(match catch(|| arena.run(|| handler(req))) {
                     Ok(r) => r,
                     Err(msg) => failed(req, msg, limits),
@@ -2263,6 +2282,13 @@ pub struct Server {
     pub stop_ms: Int[ms],    // `serve_until`, from being told to stop to the last connection cut off
     pub max_body: Int[B],    // the largest request body; one over it gets 413
     pub log_panics: Bool,    // a line on stderr when a handler panics or a body is over `max_body`
+    // The requests answered on the connection itself, by the function this
+    // gives, in place of the handler that returns a `Response`: a WebSocket,
+    // or a body with no end. The connection is closed afterwards, and
+    // `conn_ms` still ends it. `serve_stream` does not ask this.
+    //
+    //   { http.server(clock) with streams: |r| if websocket.is_upgrade(r) { Some(|c| chat(r, c)) } else { None } }
+    pub streams: fn(Request) -> Option[fn(Conn) -> Result[(), IoError]],
 }
 
 // The default limits: 10 s for the headers, 30 s for the body and for
@@ -2270,7 +2296,7 @@ pub struct Server {
 // connection, 25 s to stop, and bodies of up to 8 MiB. A request that runs out of time before it is complete gets
 // 408 and the connection is closed; an idle connection is just closed.
 pub fn server(clock: Clock) -> Server {
-    Server { clock, head_ms: 10s, body_ms: 30s, write_ms: 30s, idle_ms: 1min, conn_ms: 10min, stop_ms: 25s, max_body: 8MiB, log_panics: true }
+    Server { clock, head_ms: 10s, body_ms: 30s, write_ms: 30s, idle_ms: 1min, conn_ms: 10min, stop_ms: 25s, max_body: 8MiB, log_panics: true, streams: |_| None }
 }
 
 // When a phase whose limit `ms` picks must end, starting now; none
