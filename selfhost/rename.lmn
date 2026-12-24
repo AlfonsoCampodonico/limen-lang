@@ -91,8 +91,11 @@ pub fn std_name(m: Module) -> Str {
 pub struct Context {
     // the module being renamed
     pub module: Module,
-    // every module by name
+    // the modules this one uses, by the names it uses them by
     pub mods: Map[Str, Module],
+    // the same for every module, by its path: an alias of another module
+    // is read as that module reads it
+    pub views: Map[Str, Map[Str, Module]],
     // the module's items by name, methods left out
     pub own: Map[Str, ast.Item],
     // the type parameters in scope
@@ -287,7 +290,8 @@ fn with_gens(cx: Context, gens: List[Str]) -> Context {
 }
 
 fn within(cx: Context, m: Module, own: Map[Str, ast.Item], gens: List[Str]) -> Context {
-    Context { module: m, mods: cx.mods, own, gens, found: cx.found, trusted: cx.trusted, olds: cx.olds }
+    let mods = if m.path == cx.module.path { cx.mods } else { cx.views.get(m.path) ?? map() }
+    Context { module: m, mods, views: cx.views, own, gens, found: cx.found, trusted: cx.trusted, olds: cx.olds }
 }
 
 // The module `name` names here, if the file uses it.
