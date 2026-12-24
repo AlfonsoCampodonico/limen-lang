@@ -275,7 +275,8 @@ static void tick(void) {
   left = end ? end + 1 : op + strlen(op);
   if (end) *end = 0;
   before = ms;
-  waits = op[1] != 'p' && strcmp(op + 1, "q") != 0;
+  // a grip says nothing to the program until it is let go
+  waits = op[1] != 'p' && strcmp(op + 1, "q") != 0 && strncmp(op + 1, "ge", 2) != 0;
   acted = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
   act(op + 1);
   // AppKit ends a step to undo when it has handled an event, and a timer is
