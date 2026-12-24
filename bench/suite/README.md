@@ -28,6 +28,7 @@ the number on it.
 
 The compute benchmarks (fib, sieve, nbody and others) are in `bench/`, run
 by `bench/compare.py`.
+The same work with PHP and Ruby too is in `bench/languages`.
 
 ## The scripts
 
