@@ -2159,6 +2159,28 @@ fn concrete(t: types.Ty) -> Bool {
     }
 }
 
+// The functions of the modules `deps` that are reached by their names alone:
+// no method, and none the compiler itself calls.
+fn plain_fns(items: List[ast.Item], deps: List[Str]) -> Map[Str, Bool] {
+    let mut of: Map[Str, Bool] = map()
+    for d in deps {
+        of[d] = true
+    }
+    let mut out: Map[Str, Bool] = map()
+    if deps.is_empty() {
+        return out
+    }
+    for i in items {
+        match i {
+            IFn(d) if of.contains(module_of(d.name)) && d.test.is_none() && d.convert.is_none() && d.export.is_none() && d.konst.is_none() && !d.params.any(|p| p.name == "self") => {
+                out[d.name] = false
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
 // What expanding a checked program gives: its items with every use pointed
 // at its conversion and the conversions added, the problems, and the id the
 // next expression can have.
@@ -2180,7 +2202,12 @@ pub struct Expanded {
 // result is checking a new program; the uses keep their ids, which `c`
 // knows. A method used as a value is the one exception: its use is in the
 // closure the checker wrote for it, which the result keeps.
-pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: List[Str], proto: Option[Str], grpc: Option[Str], shape: Option[Str], items: List[ast.Item], c: typecheck.Checked, convs: Map[Str, Conv]) -> Option[Expanded] {
+//
+// `deps`: the modules of the program's dependencies. A function of theirs
+// that nothing names keeps its uses as they are, since a unit of a
+// dependency has only what is called (lower.lower_unit): a package may then
+// hold the conversions of hundreds of types, and a program pays for its own.
+pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: List[Str], proto: Option[Str], grpc: Option[Str], shape: Option[Str], items: List[ast.Item], c: typecheck.Checked, convs: Map[Str, Conv], deps: List[Str] = []) -> Option[Expanded] {
     let mut structs: Map[Str, ast.StructDecl] = map()
     let mut enums: Map[Str, ast.EnumDecl] = map()
     // the prelude's types too: Result is an enum like any other
@@ -2249,12 +2276,22 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
     let fn_names = json_fns + yaml_fns + toml_fns + proto_fns + row_fns.flat_map(|ns| ns) + (shape_of.map(|n| [n]) ?? []) + ["default"]
     let mut raw: List[(Int, ast.Expr)] = []
     let mut at = 0
+    // the dependencies' functions, whether something names each, and where
+    // the expressions of each with a use are in `raw`
+    let mut named_fn = plain_fns(items, deps)
+    let mut spans: List[(Str, Int, Int)] = []
     for i in items {
+        let start = raw.len()
         let mut stack = walk.roots(i)
         while !stack.is_empty() {
             let e = walk.next(mut stack)
             let keep = match e.desc {
-                EVar(n) => fn_names.contains(n),
+                EVar(n) => {
+                    if named_fn.contains(n) {
+                        named_fn[n] = true
+                    }
+                    fn_names.contains(n)
+                },
                 EMethod(_, "call" | "call_within" | "send_message" | "recv_message" | "all" | "one", _, _) | EField(..) => true,
                 _ => false,
             }
@@ -2263,6 +2300,24 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
             }
             at = at + 1
         }
+        match i {
+            IFn(d) if raw.len() > start && named_fn.contains(d.name) => spans.push((d.name, start, raw.len())),
+            _ => {},
+        }
+    }
+    let unused = spans.filter(|x| !named_fn[x.0])
+    if !unused.is_empty() {
+        let mut kept: List[(Int, ast.Expr)] = []
+        let mut k = 0
+        for (i, x) in raw.with_index() {
+            while k < unused.len() && i >= unused[k].2 {
+                k = k + 1
+            }
+            if k == unused.len() || i < unused[k].1 {
+                kept.push(x)
+            }
+        }
+        raw = kept
     }
     let mut uses: List[ast.Expr] = []
     // the calls inside method values, each with the place of the value's
