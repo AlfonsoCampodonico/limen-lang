@@ -7,11 +7,14 @@
 //   Service     NAME        port 80 in front of them
 //
 // and writes status.readyReplicas, status.url and status.message back to
-// the site. It watches the sites and the objects it made, so a change to
+// the site. Its types and `staticsites()` are in staticsite.lmn, which
+// `limen gen` wrote from the resource's definition. It watches the sites and the objects it made, so a change to
 // either is acted on as it happens: the change names a site, which goes
 // on a work queue (`kube.work`), and a worker syncs that site alone. It
-// applies what should exist with server-side apply, so an object that is
-// already right is not touched and one changed by hand is put back. A
+// applies what should exist with server-side apply (`k.put`), so an object
+// that is already right is not touched and one changed by hand is put back;
+// one of the same name that is not the site's is left alone, and named in
+// the site's status. A
 // burst of changes to one site is one sync, a site is synced by one worker
 // at a time, one that fails is tried again after a backoff, and one in
 // sync is looked at again every minute anyway. Deleting a site deletes its
@@ -58,63 +61,33 @@ use json
 use http
 use k8s
 use kube
+use staticsite
 use supervisor
 use time
+
+// Who writes what the operator writes (the field manager).
+fn manager() -> Str {
+    "limen-site-operator"
+}
 
 // ---------- the resource ----------
 
 struct Site {
     namespace: Str,
     name: Str,
-    uid: Str,
     html: Str,
     replicas: Int,
-    status: Status,
+    status: Option[staticsite.StaticSiteStatus],
 }
 
-struct Status {
-    ready: Int,
-    url: Str,
-    message: Str,
-}
-
-// the value at a path of keys, like .metadata.name
-fn dig(v: json.Value, keys: List[Str]) -> Option[json.Value] {
-    let mut cur = v
-    for k in keys {
-        cur = cur.get(k) ?? { return None }
+fn site_of(s: staticsite.StaticSite) -> Site {
+    Site {
+        namespace: s.metadata?.namespace ?? "default",
+        name: s.metadata?.name ?? "",
+        html: s.spec?.html ?? "",
+        replicas: s.spec?.replicas ?? 1,
+        status: s.status,
     }
-    Some(cur)
-}
-
-fn str_at(v: json.Value, keys: List[Str]) -> Option[Str] {
-    match dig(v, keys) {
-        Some(x) => x.as_str(),
-        None => None,
-    }
-}
-
-fn int_at(v: json.Value, keys: List[Str]) -> Option[Int] {
-    match dig(v, keys) {
-        Some(x) => x.as_int(),
-        None => None,
-    }
-}
-
-fn parse_site(item: json.Value) -> Result[Site, Str] {
-    let name = str_at(item, ["metadata", "name"]) ?? { return Err("a StaticSite without a name") }
-    Ok(Site {
-        namespace: str_at(item, ["metadata", "namespace"]) ?? "default",
-        name,
-        uid: str_at(item, ["metadata", "uid"]) ?? "",
-        html: str_at(item, ["spec", "html"]) ?? "",
-        replicas: int_at(item, ["spec", "replicas"]) ?? 1,
-        status: Status {
-            ready: int_at(item, ["status", "readyReplicas"]) ?? 0,
-            url: str_at(item, ["status", "url"]) ?? "",
-            message: str_at(item, ["status", "message"]) ?? "",
-        },
-    })
 }
 
 // What is wrong with a site, if anything. A wrong site gets no objects,
@@ -132,28 +105,6 @@ fn problem(s: Site) -> Option[Str] {
 }
 
 // ---------- what should exist ----------
-
-fn obj(pairs: List[(Str, json.Value)]) -> json.Value {
-    json.Obj(pairs.map(|p| json.field(p.0, p.1)))
-}
-
-fn str(s: Str) -> json.Value {
-    json.Str(s)
-}
-
-fn num(n: Int) -> json.Value {
-    json.Int(n)
-}
-
-// An object the operator keeps, and where it lives in the API: built as a
-// typed k8s object, and sent as the JSON it encodes to.
-struct Object {
-    kind: Str,
-    name: Str,
-    path: Str,
-    body: json.Value,
-}
-
 fn labels(s: Site) -> Map[Str, Str] {
     let mut m = map()
     m["app.kubernetes.io/name"] = "static-site"
@@ -162,13 +113,7 @@ fn labels(s: Site) -> Map[Str, Str] {
 }
 
 fn metadata(s: Site, name: Str) -> k8s.ObjectMeta {
-    k8s.object_meta(
-        name: Some(name),
-        namespace: Some(s.namespace),
-        labels: Some(labels(s)),
-        // the site owns it: deleting the site deletes it
-        owner_references: Some([k8s.owner_reference("limen.dev/v1", "StaticSite", s.name, s.uid, controller: Some(true))]),
-    )
+    k8s.object_meta(name: Some(name), namespace: Some(s.namespace), labels: Some(labels(s)))
 }
 
 // A short fingerprint of the page. It goes on the pods, so a new page
@@ -218,207 +163,84 @@ fn service(s: Site) -> k8s.Service {
     )
 }
 
-fn desired(s: Site) -> List[Object] {
-    let c = config_map(s)
-    let d = deployment(s)
-    let v = service(s)
-    [
-        Object { kind: "ConfigMap", name: page_name(s), path: c.path(), body: json.to_value(c) },
-        Object { kind: "Deployment", name: s.name, path: d.path(), body: json.to_value(d) },
-        Object { kind: "Service", name: s.name, path: v.path(), body: json.to_value(v) },
-    ]
-}
-
 // The status a site should show, given its Deployment as the API returned it.
-fn status_for(s: Site, deployment: k8s.Deployment) -> Status {
+fn status_for(s: Site, deployment: k8s.Deployment) -> staticsite.StaticSiteStatus {
     let ready = deployment.status?.ready_replicas ?? 0
-    Status {
-        ready,
-        url: "http://{s.name}.{s.namespace}.svc.cluster.local",
-        message: if ready == s.replicas { "ready" } else { "{ready} of {s.replicas} ready" },
-    }
-}
-
-// What applying an object did, for the log, given the HTTP status and its
-// version before and after. `None`: nothing changed, so nothing to say.
-fn outcome(code: Int, before: Option[Str], after: Str) -> Option[Str] {
-    if code == 201 {
-        return Some("created")
-    }
-    match before {
-        None => Some("in sync"),
-        Some(v) if v != after => Some("updated"),
-        Some(_) => None,
-    }
-}
-
-// An object's version: its generation, which changes only when its spec
-// does, or its resourceVersion when it has no generation (a ConfigMap).
-fn version(m: k8s.ObjectMeta) -> Str {
-    match m.generation {
-        Some(g) => g.to_str(),
-        None => m.resource_version ?? "",
-    }
-}
-
-// The metadata of an object the API returned.
-fn meta_of(what: Str, v: json.Value) -> Result[k8s.ObjectMeta, Str] {
-    json.from_value(v.get("metadata") ?? json.Null).map_error(|e| "{what}: {e}")
-}
-
-// ---------- talking to the API server ----------
-
-// An answer from the API server as the operator takes it: a status of 300
-// or more is an error too, explained by the server's Status object.
-fn call(method: Str, path: Str, r: Result[(Int, json.Value), IoError]) -> Result[(Int, json.Value), Str] {
-    let (code, v) = match r {
-        Ok(a) => a,
-        Err(e) => { return Err("{method} {path}: {e.message()}") },
-    }
-    if code >= 300 {
-        let why = str_at(v, ["message"]) ?? json.stringify(v)
-        return Err("{method} {path}: {code} {why}")
-    }
-    Ok((code, v))
-}
-
-// Server-side apply: send the whole object as we want it. Fields we set are
-// ours, so a change made to them by hand is reverted; fields we never set
-// are left alone.
-fn apply(mut k: kube.Client, o: Object) -> Result[(Int, json.Value), Str] {
-    call("PATCH", o.path, k.apply(o.path, "limen-site-operator", o.body))
-}
-
-fn set_status(mut k: kube.Client, s: Site, st: Status) -> Result[(), Str] {
-    let path = "/apis/limen.dev/v1/namespaces/{s.namespace}/staticsites/{s.name}"
-    let patch = obj([("status", obj([
-        ("readyReplicas", num(st.ready)),
-        ("url", str(st.url)),
-        ("message", str(st.message)),
-    ]))])
-    call("PATCH", path + "/status", k.patch_status(path, patch))?
-    Ok(())
+    staticsite.static_site_status(
+        ready_replicas: Some(ready),
+        url: Some("http://{s.name}.{s.namespace}.svc.cluster.local"),
+        message: Some(if ready == s.replicas { "ready" } else { "{ready} of {s.replicas} ready" }),
+    )
 }
 
 // ---------- the loop ----------
 
-// Each pass gets the versions seen by the last one, keyed by "Kind ns/name",
-// and returns the versions it saw.
-type Seen = Map[Str, Str]
 type Log = fn(Str) -> ()
 
-fn sync(log: Log, mut k: kube.Client, s: Site, seen: Seen) -> Result[Seen, Str] {
-    let mut now = map()
-    let site = "{s.namespace}/{s.name}"
-    let wanted = match problem(s) {
-        Some(why) => Status { ready: 0, url: "", message: "invalid: {why}" },
-        None => {
-            let mut dep = k8s.deployment()
-            for o in desired(s) {
-                let (code, got) = apply(mut k, o)?
-                let key = "{o.kind} {s.namespace}/{o.name}"
-                let v = version(meta_of("{o.kind} {o.name}", got)?)
-                match outcome(code, seen.get(key), v) {
-                    Some(what) => log("{site}: {o.kind} {o.name} {what}"),
-                    None => (),
-                }
-                now[key] = v
-                if o.kind == "Deployment" {
-                    dep = json.from_value(got).map_error(|e| "Deployment {o.name}: {e}")?
-                }
-            }
-            status_for(s, dep)
-        },
-    }
-    if wanted != s.status {
-        set_status(mut k, s, wanted)?
-        log("{site}: {wanted.message}")
-    }
-    now["StaticSite {site}"] = ""
-    Ok(now)
+// Make the site's objects as they should be, and give back its Deployment.
+// Each belongs to the site.
+fn put_objects(mut k: kube.Client, item: staticsite.StaticSite, s: Site) -> Result[k8s.Deployment, kube.Error] {
+    let mine = Some(kube.owner(staticsite.staticsites(), item))
+    k.put(k8s.configmaps(), manager(), config_map(s), owner: mine)?
+    let d = k.put(k8s.deployments(), manager(), deployment(s), owner: mine)?
+    k.put(k8s.services(), manager(), service(s), owner: mine)?
+    Ok(d)
 }
 
-fn pass(log: Log, mut k: kube.Client, seen: Seen) -> Result[Seen, Str] {
-    let path = "/apis/limen.dev/v1/staticsites"
-    let (_, list) = call("GET", path, k.list(path))?
-    let items = dig(list, ["items"]) ?? json.Arr([])
-    let mut next = map()
-    for item in items.as_list() ?? [] {
-        match parse_site(item) {
-            Err(e) => log("skipped: {e}"),
-            Ok(s) => match sync(log, mut k, s, seen) {
-                Ok(now) => {
-                    for (key, v) in now.entries() {
-                        next[key] = v
-                    }
-                },
-                // one broken site does not stop the others; it is tried again next pass
-                Err(e) => {
-                    log("{s.namespace}/{s.name}: {e}")
-                    next["StaticSite {s.namespace}/{s.name}"] = ""
-                },
-            },
+fn sync(log: Log, mut k: kube.Client, item: staticsite.StaticSite) -> Result[(), kube.Error] {
+    let s = site_of(item)
+    let wanted = match problem(s) {
+        Some(why) => staticsite.static_site_status(ready_replicas: Some(0), message: Some("invalid: {why}")),
+        None => match put_objects(mut k, item, s) {
+            Ok(d) => status_for(s, d),
+            Err(kube.NotOwned(why)) => staticsite.static_site_status(ready_replicas: Some(0), message: Some(why)),
+            Err(e) => { return Err(e) },
+        },
+    }
+    if s.status != Some(wanted) {
+        k.put_status(staticsite.staticsites(), manager(), { item with status: Some(wanted) })?
+        log("{s.namespace}/{s.name}: {wanted.message ?? ""}")
+    }
+    Ok(())
+}
+
+// One look at every site.
+fn pass(log: Log, mut k: kube.Client) -> Result[(), kube.Error] {
+    for item in k.all(staticsite.staticsites())? {
+        // one broken site does not stop the others
+        if let Err(e) = sync(log, mut k, item) {
+            log("{item.path()}: {e.message()}")
         }
     }
-    for key in seen.keys() {
-        if key.starts_with("StaticSite ") && !next.contains(key) {
-            log("{key.slice(11, key.len())}: deleted; Kubernetes removes its objects")
-        }
-    }
-    Ok(next)
+    Ok(())
 }
 
 // ---------- watching ----------
 
-// The sites a change to the collection `what` is about, as "namespace/name":
-// for a StaticSite its own, for an object made for one the site its label
-// names. (The items of a list carry no kind, so the collection says which.)
-fn keys_of(what: Str, change: kube.Change) -> List[Str] {
-    let sites = collection_name(what) == "staticsites"
-    let objects = match change {
-        kube.Listed(items) => items,
-        kube.Added(o) | kube.Modified(o) | kube.Deleted(o) => [o],
-    }
-    let mut keys = []
-    for o in objects {
-        let name = if sites { str_at(o, ["metadata", "name"]) } else { str_at(o, ["metadata", "labels", "limen.dev/site"]) }
-        match (str_at(o, ["metadata", "namespace"]), name) {
-            (Some(ns), Some(n)) => keys.push("{ns}/{n}"),
-            _ => (),
-        }
-    }
-    keys
-}
-
-// The last segment of a collection's path, without its query: "staticsites".
-fn collection_name(path: Str) -> Str {
-    let bare = path.split("?")[0]
-    bare.split("/").last() ?? bare
-}
-
-// What to follow: the sites, and the objects made for them, by their label.
-fn watched() -> List[Str] {
-    let mine = "labelSelector=app.kubernetes.io%2Fname%3Dstatic-site"
+// Send the key, "namespace/name", of each site that changes, and of the site
+// each object made for one belongs to: a list first, then the watch, for
+// good. A failed request is tried again after a wait, from where it was.
+// Each has its own copy of the client.
+fn watches(log: Log, k: kube.Client, keys: Chan[Str], clock: Clock, rand: Rand) -> List[(Str, fn())] {
+    let mine = "app.kubernetes.io/name=static-site"
     [
-        "/apis/limen.dev/v1/staticsites",
-        "/apis/apps/v1/deployments?{mine}",
-        "/api/v1/configmaps?{mine}",
-        "/api/v1/services?{mine}",
+        ("staticsites", || {
+            let mut k = k
+            k.send_keys(staticsite.staticsites(), keys, clock, rand, log)
+        }),
+        ("deployments", || {
+            let mut k = k
+            k.send_keys(k8s.deployments().labelled(mine), keys, clock, rand, log, owned_by: "StaticSite")
+        }),
+        ("configmaps", || {
+            let mut k = k
+            k.send_keys(k8s.configmaps().labelled(mine), keys, clock, rand, log, owned_by: "StaticSite")
+        }),
+        ("services", || {
+            let mut k = k
+            k.send_keys(k8s.services().labelled(mine), keys, clock, rand, log, owned_by: "StaticSite")
+        }),
     ]
-}
-
-// Follow `what` for good (`kube.keep_following`), sending the key of each
-// site a change is about to `keys` as it arrives: a list first, then the
-// watch, resumed where it ended. A failed request is tried again after a
-// wait, from where it was; only a version too old lists again.
-fn watch(log: Log, mut k: kube.Client, what: Str, keys: Chan[Str], clock: Clock, rand: Rand) {
-    let mut c = kube.cursor(what)
-    k.keep_following(mut c, clock, rand, log, |change| {
-        for key in keys_of(what, change) {
-            keys.send(key)
-        }
-        true
-    })
 }
 
 // How often a site in sync is looked at again, should a change go unseen.
@@ -426,49 +248,21 @@ fn resync_ms() -> Int[ms] {
     1min
 }
 
-// The site `key` names, synced: None if it is gone.
-fn sync_key(log: Log, mut k: kube.Client, key: Str, seen: Seen) -> Result[Option[Seen], Str] {
-    let parts = key.split("/")
-    let path = "/apis/limen.dev/v1/namespaces/{parts[0]}/staticsites/{parts[1]}"
-    let r = k.get(path)
-    match r {
-        Ok((404, _)) => { return Ok(None) },
-        _ => (),
-    }
-    let (_, item) = call("GET", path, r)?
-    let s = parse_site(item)?
-    Ok(Some(sync(log, mut k, s, seen)?))
-}
-
 // Reconcile one site, as `kube.work` asks: in sync, it is looked at again
 // in a minute; failing, again after a backoff (1 s, doubling to 5 min);
-// gone, it is forgotten (Kubernetes removes its objects, which it owns).
-fn reconcile(log: Log, mut k: kube.Client, key: Str, retries: Int, seen: Shared[Seen]) -> kube.Outcome {
-    let site = "StaticSite {key}"
-    match sync_key(log, mut k, key, seen.get()) {
-        Ok(None) => {
-            if seen.get().contains(site) {
-                log("{key}: deleted; Kubernetes removes its objects")
-            }
-            let _ = seen.update(|m| {
-                let mut left = m
-                left.remove(site)
-                left
-            })
-            kube.Synced
-        },
-        Ok(Some(now)) => {
-            let _ = seen.update(|m| {
-                let mut all = m
-                for (key, v) in now.entries() {
-                    all[key] = v
-                }
-                all
-            })
-            kube.RequeueAfter(resync_ms())
-        },
+// gone, there is nothing to do (Kubernetes removes its objects, which it
+// owns).
+fn reconcile(log: Log, mut k: kube.Client, key: Str, retries: Int) -> kube.Outcome {
+    let [namespace, name] = key.split("/") else { return kube.Synced }
+    let done = match k.read(staticsite.staticsites(namespace), name) {
+        Ok(None) => { return kube.Synced },
+        Ok(Some(item)) => sync(log, mut k, item),
+        Err(e) => Err(e),
+    }
+    match done {
+        Ok(()) => kube.RequeueAfter(resync_ms()),
         Err(e) => {
-            log("{key}: failed, retry {retries + 1}: {e}")
+            log("{key}: failed, retry {retries + 1}: {e.message()}")
             kube.Retry
         },
     }
@@ -491,7 +285,7 @@ fn main(root: Root) -> Result[(), IoError] {
     // a kube client keeps the credentials it fetches again, so it is `mut`
     let mut k = client
     if root.args().contains("once") {
-        pass(log, mut k, map()).map_error(|e| Failed(e))?
+        pass(log, mut k).map_error(|e| Failed(e.message()))?
         return Ok(())
     }
     log("watching StaticSites through {through}")
@@ -528,30 +322,26 @@ fn operate(log: Log, k: kube.Client, quit: Chan[()], clock: Clock, rand: Rand) -
 }
 
 // What `operate` keeps running: a watcher for each collection, and the
-// worker they send to. A request that fails is tried again by `watch` and
+// worker they send to. A request that fails is tried again by `send_keys` and
 // `kube.work`, which wait before they do and go on where they were; what
 // the supervisor starts again is one that panicked.
 fn parts(log: Log, k: kube.Client, clock: Clock, rand: Rand) -> List[supervisor.Child] {
     let keys: Chan[Str] = channel(256)
-    let seen: Shared[Seen] = shared(map())
     // first, so it is stopped last. It is given less time to end than the
     // lease has left when `keep_leading` gives it up.
     let worker = supervisor.child("worker", supervisor.Always, |stop| {
         kube.work(clock, keys, stop, 2, |key, retries| {
             // each task has its own copy of the client
             let mut mine = k
-            reconcile(log, mut mine, key, retries, seen)
+            reconcile(log, mut mine, key, retries)
         })
         Ok(())
     }, 4s)
-    [worker] + watched().map(|what| supervisor.child("watch {collection_name(what)}", supervisor.Always, |stop| {
+    [worker] + watches(log, k, keys, clock, rand).map(|w| supervisor.child("watch {w.0}", supervisor.Always, |stop| {
         // a watch waits for the next change, so it is cancelled. Its logs
         // go out as they happen.
         let _ = group g interleaved until stop.recv() {
-            g.go(|| {
-                let mut mine = k
-                watch(log, mut mine, what, keys, clock, rand)
-            })
+            g.go(w.1)
         }
         Ok(())
     }))
@@ -603,55 +393,29 @@ fn follow(log: Log, client: kube.Client, first: kube.Lease, stop: Chan[()], cloc
 // The manifests, the decisions and the loop, with no cluster.
 
 fn site(name: Str, html: Str, replicas: Int) -> Site {
-    Site {
-        namespace: "default",
-        name,
-        uid: "uid-1",
-        html,
-        replicas,
-        status: Status { ready: 0, url: "", message: "" },
-    }
+    Site { namespace: "default", name, html, replicas, status: None }
 }
 
 test "a site from the API" {
-    let item = obj([
-        ("metadata", obj([("name", str("hello")), ("namespace", str("web")), ("uid", str("u-7"))])),
-        ("spec", obj([("html", str("<h1>hi</h1>")), ("replicas", num(2))])),
-        ("status", obj([("readyReplicas", num(1))])),
-    ])
-    let want = Site {
-        namespace: "web",
-        name: "hello",
-        uid: "u-7",
-        html: "<h1>hi</h1>",
-        replicas: 2,
-        status: Status { ready: 1, url: "", message: "" },
+    let read = |text: Str| {
+        let item: staticsite.StaticSite = json.decode(text) ?? panic("not a StaticSite")
+        site_of(item)
     }
-    assert_eq(parse_site(item), Ok(want))
-    assert_eq(parse_site(obj([("spec", obj([]))])), Err("a StaticSite without a name"))
+    let s = read(`{"metadata":{"name":"hello","namespace":"web"},"spec":{"html":"<h1>hi</h1>","replicas":2},"status":{"readyReplicas":1}}`)
+    assert_eq((s.namespace, s.name, s.html, s.replicas, s.status?.ready_replicas), ("web", "hello", "<h1>hi</h1>", 2, Some(1)))
+    assert_eq(read(`{"metadata":{"name":"hello"},"spec":{"html":"x"}}`).replicas, 1)
 }
 
-test "three objects, all owned by the site" {
+test "three objects, found by the site's label" {
     let s = site("hello", "<h1>hi</h1>", 2)
-    let objects = desired(s)
-    assert_eq(objects.map(|o| "{o.kind} {o.name}"), ["ConfigMap hello-html", "Deployment hello", "Service hello"])
-    assert_eq(objects.map(|o| o.path), [
+    assert_eq([config_map(s).path(), deployment(s).path(), service(s).path()], [
         "/api/v1/namespaces/default/configmaps/hello-html",
         "/apis/apps/v1/namespaces/default/deployments/hello",
         "/api/v1/namespaces/default/services/hello",
     ])
     for m in [config_map(s).metadata, deployment(s).metadata, service(s).metadata] {
-        assert_eq(m?.namespace, Some("default"))
-        assert_eq(m?.owner_references?.first()?.uid, Some("uid-1"))
+        assert_eq(m?.labels?.get("limen.dev/site"), Some("hello"))
     }
-}
-
-test "the bodies are the typed objects as JSON" {
-    let objects = desired(site("hello", "<h1>hi</h1>", 2))
-    assert_eq(objects.map(|o| str_at(o.body, ["apiVersion"]) ?? ""), ["v1", "apps/v1", "v1"])
-    // fields never set are not sent, so server-side apply does not claim them
-    assert_eq(dig(objects[1].body, ["status"]), None)
-    assert_eq(json.stringify(objects[0].body), `{"apiVersion":"v1","data":{"index.html":"<h1>hi</h1>"},"kind":"ConfigMap","metadata":{"labels":{"app.kubernetes.io/name":"static-site","limen.dev/site":"hello"},"name":"hello-html","namespace":"default","ownerReferences":[{"apiVersion":"limen.dev/v1","controller":true,"kind":"StaticSite","name":"hello","uid":"uid-1"}]}}`)
 }
 
 test "the deployment serves the page" {
@@ -696,49 +460,13 @@ test "valid sites have no problem" {
     assert_eq(problem(site(text_of(58), "x", 10)), None)
 }
 
-test "outcome" for (code, before, after, said) in [
-    (201, None, "1", Some("created")),
-    (200, None, "1", Some("in sync")),
-    (200, Some("1"), "1", None),
-    (200, Some("1"), "2", Some("updated")),
-] {
-    assert_eq(outcome(code, before, after), said)
-}
-
 test "status" {
     let s = site("hello", "x", 2)
     let ready = |n| k8s.deployment(status: Some(k8s.deployment_status(ready_replicas: Some(n))))
-    assert_eq(status_for(s, ready(1)), Status { ready: 1, url: "http://hello.default.svc.cluster.local", message: "1 of 2 ready" })
-    assert_eq(status_for(s, ready(2)).message, "ready")
-    assert_eq(status_for(s, k8s.deployment()).ready, 0)
-}
-
-test "version prefers the generation" {
-    assert_eq(version(k8s.object_meta(generation: Some(4), resource_version: Some("812"))), "4")
-    assert_eq(version(k8s.object_meta(resource_version: Some("812"))), "812")
-    let got = obj([("metadata", obj([("generation", num(4))]))])
-    assert_eq(meta_of("Deployment hello", got).map(version), Ok("4"))
-    assert_eq(meta_of("Deployment hello", obj([("metadata", num(1))])), Err("Deployment hello: expected an object, found a number"))
-}
-
-test "keys of changes" for (what, change, keys) in [
-    ("/apis/limen.dev/v1/staticsites", kube.Added(obj([("metadata", obj([("name", str("hello")), ("namespace", str("web"))]))])), ["web/hello"]),
-    ("/apis/apps/v1/deployments?labelSelector=x", kube.Modified(obj([("metadata", obj([("name", str("hello")), ("namespace", str("default")), ("labels", obj([("limen.dev/site", str("hello"))]))]))])), ["default/hello"]),
-    ("/api/v1/services?labelSelector=x", kube.Deleted(obj([("metadata", obj([("name", str("x")), ("namespace", str("default"))]))])), []),
-    ("/apis/limen.dev/v1/staticsites", kube.Listed([obj([("metadata", obj([("name", str("a")), ("namespace", str("d"))]))]), obj([("metadata", obj([("name", str("b")), ("namespace", str("d"))]))])]), ["d/a", "d/b"]),
-] {
-    assert_eq(keys_of(what, change), keys)
-}
-
-// the answers `call` gets from the client, faked
-test "an error status is an error" for (r, said) in [
-    (Ok((200, obj([("kind", str("ConfigMap"))]))), Ok(200)),
-    (Ok((201, json.Null)), Ok(201)),
-    (Ok((404, obj([("kind", str("Status")), ("message", str(`configmaps "x" not found`))]))), Err(`GET /x: 404 configmaps "x" not found`)),
-    (Ok((409, json.Null)), Err("GET /x: 409 null")),
-    (Err(Failed("connection refused")), Err("GET /x: connection refused")),
-] {
-    assert_eq(call("GET", "/x", r).map(|a| a.0), said)
+    let st = status_for(s, ready(1))
+    assert_eq((st.ready_replicas, st.url, st.message), (Some(1), Some("http://hello.default.svc.cluster.local"), Some("1 of 2 ready")))
+    assert_eq(status_for(s, ready(2)).message, Some("ready"))
+    assert_eq(status_for(s, k8s.deployment()).ready_replicas, Some(0))
 }
 
 // ---------- tests of the loop ----------
@@ -747,7 +475,7 @@ test "an error status is an error" for (r, said) in [
 
 // Answer until `stop` closes, noting each request that changes something.
 // A watch ends after a minute with no event, as the API server's do.
-fn fake_api(l: Listener, clock: Clock, stop: Chan[()], changes: Shared[List[Str]], lease: Shared[json.Value]) {
+fn fake_api(l: Listener, clock: Clock, stop: Chan[()], changes: Shared[List[Str]], lease: Shared[json.Value], taken: Bool = false) {
     let _ = http.server(clock).serve_until(l, stop, |r| {
         let path = r.path.split("?")[0]
         if r.method != "GET" {
@@ -755,27 +483,28 @@ fn fake_api(l: Listener, clock: Clock, stop: Chan[()], changes: Shared[List[Str]
         }
         let sent = json.parse(r.body) ?? json.Null
         let one = |v: json.Value| http.json(200, json.stringify(v))
+        let none = http.json(404, `{"kind":"Status","code":404}`)
         if path.contains("/leases") {
             if r.method != "GET" {
                 lease.set(sent)
             }
-            return if lease.get() == json.Null { http.json(404, `{"kind":"Status","code":404}`) } else { one(lease.get()) }
+            return if lease.get() == json.Null { none } else { one(lease.get()) }
         }
         if r.method != "GET" {
             return one(sent)
         }
-        let hello = obj([
-            ("metadata", obj([("name", str("hello")), ("namespace", str("web")), ("uid", str("u-7"))])),
-            ("spec", obj([("html", str("<h1>hi</h1>"))])),
-        ])
+        let hello = `{"metadata":{"name":"hello","namespace":"web","uid":"u-7"},"spec":{"html":"<h1>hi</h1>"}}`
         if r.path.contains("watch=") {
             clock.sleep(1min)
             http.text(200, "")
-        } else if path.ends_with("/hello") {
-            one(hello)
+        } else if path.ends_with("/staticsites/hello") {
+            http.json(200, hello)
+        } else if path.contains("/namespaces/") {
+            // none of its objects is there, or one that is not its own
+            if taken { http.json(200, `{"metadata":{"name":"hello","uid":"u-8"}}`) } else { none }
         } else {
-            let items = if path.ends_with("/staticsites") { [hello] } else { [] }
-            one(obj([("metadata", obj([("resourceVersion", str("1"))])), ("items", json.Arr(items))]))
+            let items = if path.ends_with("/staticsites") { hello } else { "" }
+            http.json(200, `{"metadata":{"resourceVersion":"1"},"items":[` + items + "]}")
         }
     })
 }
@@ -809,7 +538,24 @@ test "a site gets its objects and its status" (net: virtual Net, listen: virtual
     ])
 }
 
-// `log` writes a line for the site while it is synced: here that panics.
+test "what is not the site's is left alone" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, rand: Rand) {
+    let l = listen.on("api:80") ?? panic("cannot listen")
+    let changes: Shared[List[Str]] = shared([])
+    let lines: Shared[List[Str]] = shared([])
+    let stop: Chan[()] = channel(0)
+    let _ = group g {
+        g.go(|| fake_api(l, clock, stop, changes, shared(json.Null), taken: true))
+        let mut k = kube.proxy(net, "http://api")
+        assert_eq(reconcile(|line| {
+            let _ = lines.update(|all| all + [line])
+        }, mut k, "web/hello", 0), kube.RequeueAfter(1min))
+        stop.close()
+    }
+    assert_eq(changes.get(), ["PATCH /apis/limen.dev/v1/namespaces/web/staticsites/hello/status"])
+    assert_eq(lines.get(), ["web/hello: the ConfigMap hello-html exists and does not belong to the StaticSite hello"])
+}
+
+// `log` writes a line for the site once it is synced: here that panics.
 test "a panic in a sync stops neither the operator nor the site" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, rand: Rand) {
     let l = listen.on("api:80") ?? panic("cannot listen")
     let changes: Shared[List[Str]] = shared([])
@@ -819,12 +565,12 @@ test "a panic in a sync stops neither the operator nor the site" (net: virtual N
     let _ = group g {
         g.go(|| fake_api(l, clock, closed, changes, shared(json.Null)))
         g.go(|| {
-            let log = |line: Str| if line.contains("ConfigMap") && panics.add(1) <= 3 { panic("cannot write") }
+            let log = |line: Str| if line.contains(" ready") && panics.add(1) <= 3 { panic("cannot write") }
             assert(operate(log, kube.proxy(net, "http://api"), stop, clock, rand).is_ok())
             closed.close()
         })
-        // three that stop after the ConfigMap, and a whole one
-        wait_for(clock, changes, 7)
+        // three that end in a panic, and a whole one
+        wait_for(clock, changes, 16)
         stop.close()
     }
     assert_eq(changes.get().last(), Some("PATCH /apis/limen.dev/v1/namespaces/web/staticsites/hello/status"))
@@ -857,6 +603,11 @@ test "the leader stops before another can lead" (net: virtual Net, listen: virtu
     }
 }
 
+fn holder(lease: json.Value) -> Str {
+    let l: k8s.Lease = json.from_value(lease) ?? panic("not a Lease")
+    l.spec?.holder_identity ?? ""
+}
+
 test "a leader told to stop gives up the lease" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, rand: Rand) {
     let l = listen.on("api:80") ?? panic("cannot listen")
     let changes: Shared[List[Str]] = shared([])
@@ -871,8 +622,8 @@ test "a leader told to stop gives up the lease" (net: virtual Net, listen: virtu
             closed.close()
         })
         wait_for(clock, changes, 5)
-        assert_eq(str_at(lease.get(), ["spec", "holderIdentity"]), Some("a"))
+        assert_eq(holder(lease.get()), "a")
         stop.close()
     }
-    assert_eq(str_at(lease.get(), ["spec", "holderIdentity"]) ?? "", "")
+    assert_eq(holder(lease.get()), "")
 }

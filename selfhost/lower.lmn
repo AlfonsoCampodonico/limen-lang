@@ -4085,7 +4085,8 @@ pub fn lower_unit(ds: Decls, tests: Bool, unit: Option[Str], roots: Option[List[
         TyName("Fs", _) => if d.virtual.contains("Fs") { "virtual fs" } else { "fs" },
         TyName("Rand", _) => "rand",
         TyName("Faults", _) => "faults",
-        TyName("Net", _) => "virtual net",
+        TyName("Net", _) => if d.virtual.contains("Net") { "virtual net" } else { "net" },
+        TyName("Env", _) => "env",
         TyName("Listen", _) => "virtual listen",
         _ => "clock",
     }

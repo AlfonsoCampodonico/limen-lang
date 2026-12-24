@@ -2,6 +2,7 @@
 // Do not edit; change the schema and run `limen gen` again.
 use json
 use k8s
+use kube
 
 // A CronTab runs a command on a schedule.
 pub struct CronTab {
@@ -21,6 +22,11 @@ pub fn path(self: CronTab) -> Str {
     let ns = self.metadata?.namespace ?? "default"
     let name = self.metadata?.name ?? ""
     "/apis/stable.example.com/v1/namespaces/{ns}/crontabs/{name}"
+}
+
+// The CronTab objects of a namespace, or of all of them, for the calls of `kube`: `k.read(crontabs("shop"), "web")`.
+pub fn crontabs(namespace: Str = "") -> kube.Collection[CronTab] {
+    kube.collection("stable.example.com/v1", "CronTab", "crontabs", true, namespace, |v| json.from_value(v), |x| json.to_value(x))
 }
 
 pub struct CronTabSpec {

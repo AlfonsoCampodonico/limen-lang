@@ -3,9 +3,11 @@ use quic
 // QUIC over a path of the test's own: a relay that carries no datagram above
 // a size, and after a while calls on the server from another port, as a NAT
 // does that forgot the connection: at datagram `move_at`, or later, once the
-// server has noted (`seen`) the port it knew first. With `swap` it sends every
-// second datagram ahead of the one before it, and with `lose` it loses one
-// datagram in so many, each way.
+// server has noted (`seen`) the port it knew first; below 0, as the server's
+// answer number `-move_at` comes. That one is lost then, and what the client
+// sends too, until it asks with a packet of the handshake. With `swap` it
+// sends every second datagram ahead of the one before it, and with `lose` it
+// loses one datagram in so many, each way.
 fn relay(l: UdpListener, before: UdpConn, after: UdpConn, most: Int, move_at: Int, seen: Shared[List[Str]], swap: Bool, lose: Int, stop: Chan[()]) {
     let client: Chan[UdpPeer] = channel(1)
     let now = atomic(0)
@@ -21,6 +23,9 @@ fn relay(l: UdpListener, before: UdpConn, after: UdpConn, most: Int, move_at: In
                         let mut count = 0
                         while let Ok(d) = u.recv() {
                             count = count + 1
+                            if i == 0 && count == -move_at {
+                                now.set(1)
+                            }
                             if d.len() <= most && now.get() == i && !(lose > 0 && count % lose == 0) {
                                 let _ = p.send(d)
                             }
@@ -32,6 +37,7 @@ fn relay(l: UdpListener, before: UdpConn, after: UdpConn, most: Int, move_at: In
         })
         let mut count = 0
         let mut held: List[Bytes] = []
+        let mut asked = move_at >= 0
         while let Ok((d, p)) = l.recv() {
             count = count + 1
             if count == 1 {
@@ -39,6 +45,12 @@ fn relay(l: UdpListener, before: UdpConn, after: UdpConn, most: Int, move_at: In
             }
             if move_at > 0 && count >= move_at && !seen.get().is_empty() {
                 now.set(1)
+            }
+            if now.get() == 1 && !asked {
+                asked = d[0] & 128 != 0
+                if !asked {
+                    continue
+                }
             }
             if lose > 0 && count % lose == 0 {
                 continue
@@ -196,6 +208,9 @@ fn main(root: Root) -> Result[(), IoError] {
     root.stdout.print("the least: {through(root, 1200, 0)?}")
     root.stdout.print("moved: {through(root, 65535, 200)?}")
     root.stdout.print("moved early: {through(root, 1400, 12)?}")
+    // the third says that the handshake is over: the client does not hear it
+    let first = through(root, 1400, -3)?
+    root.stdout.print("moved at first: {first.split(", from")[0]}")
     root.stdout.print("lossy: {through(root, 65535, 0, lose: 20)?}")
     root.stdout.print("overtaken: {overtaken(root)?}")
     Ok(())

@@ -1,0 +1,13 @@
+// Calls into C that cancelled tasks left running when the program ends: what
+// they were lent is freed when they return, so it is no leak.
+use password
+use secret
+
+fn main(root: Root) {
+    let cut = group g until root.clock.after(20ms) {
+        for _ in 0..<6 {
+            g.go(|| password.check(None, secret.hide("x")))
+        }
+    }
+    root.stdout.print("{cut.len()}")
+}

@@ -29,9 +29,13 @@
 //   let c = k8s.config_map(metadata: Some(k8s.object_meta(name: Some("web"))), data: Some(pages))
 //
 // json.encode leaves out fields that are None. A kind's path() is where
-// its object is in the API: k.apply(c.path(), "me", json.to_value(c)).
-// json.from_value reads what the server returns back into the type.
+// its object is in the API, and a function named by its plural is what
+// the typed calls of `kube` take:
+//
+//   let before = k.read(k8s.configmaps("shop"), "web")?
+//   k.put(k8s.configmaps("shop"), "me", c)?
 use json
+use kube
 
 // An int-or-string field (a Service's targetPort, a rollout's maxSurge):
 // a port number, or a name or percentage. In JSON and YAML it is the
@@ -330,6 +334,11 @@ pub fn path(self: CSIDriver) -> Str {
     "/apis/storage.k8s.io/v1/csidrivers/{name}"
 }
 
+// The CSIDriver objects, for `kube`'s typed calls.
+pub fn csidrivers() -> kube.Collection[CSIDriver] {
+    kube.collection("storage.k8s.io/v1", "CSIDriver", "csidrivers", false, "", |v| json.from_value(v), |x| json.to_value(x))
+}
+
 // CSIDriverList is a collection of CSIDriver objects.
 pub struct CSIDriverList {
     // APIVersion defines the versioned schema of this representation of an object.
@@ -396,6 +405,11 @@ pub fn csi_node(spec: CSINodeSpec, metadata: Option[ObjectMeta] = None) -> CSINo
 pub fn path(self: CSINode) -> Str {
     let name = self.metadata?.name ?? ""
     "/apis/storage.k8s.io/v1/csinodes/{name}"
+}
+
+// The CSINode objects, for `kube`'s typed calls.
+pub fn csinodes() -> kube.Collection[CSINode] {
+    kube.collection("storage.k8s.io/v1", "CSINode", "csinodes", false, "", |v| json.from_value(v), |x| json.to_value(x))
 }
 
 // CSINodeDriver holds information about the specification of one CSI driver installed on a node
@@ -495,6 +509,11 @@ pub fn path(self: CSIStorageCapacity) -> Str {
     let ns = self.metadata?.namespace ?? "default"
     let name = self.metadata?.name ?? ""
     "/apis/storage.k8s.io/v1/namespaces/{ns}/csistoragecapacities/{name}"
+}
+
+// The CSIStorageCapacity objects of a namespace, or of all of them, for `kube`'s typed calls.
+pub fn csistoragecapacities(namespace: Str = "") -> kube.Collection[CSIStorageCapacity] {
+    kube.collection("storage.k8s.io/v1", "CSIStorageCapacity", "csistoragecapacities", true, namespace, |v| json.from_value(v), |x| json.to_value(x))
 }
 
 // CSIStorageCapacityList is a collection of CSIStorageCapacity objects.
@@ -604,6 +623,11 @@ pub fn certificate_signing_request(spec: CertificateSigningRequestSpec, metadata
 pub fn path(self: CertificateSigningRequest) -> Str {
     let name = self.metadata?.name ?? ""
     "/apis/certificates.k8s.io/v1/certificatesigningrequests/{name}"
+}
+
+// The CertificateSigningRequest objects, for `kube`'s typed calls.
+pub fn certificatesigningrequests() -> kube.Collection[CertificateSigningRequest] {
+    kube.collection("certificates.k8s.io/v1", "CertificateSigningRequest", "certificatesigningrequests", false, "", |v| json.from_value(v), |x| json.to_value(x))
 }
 
 // CertificateSigningRequestCondition describes a condition of a CertificateSigningRequest object
@@ -743,6 +767,11 @@ pub fn path(self: ClusterRole) -> Str {
     "/apis/rbac.authorization.k8s.io/v1/clusterroles/{name}"
 }
 
+// The ClusterRole objects, for `kube`'s typed calls.
+pub fn clusterroles() -> kube.Collection[ClusterRole] {
+    kube.collection("rbac.authorization.k8s.io/v1", "ClusterRole", "clusterroles", false, "", |v| json.from_value(v), |x| json.to_value(x))
+}
+
 // ClusterRoleBinding references a ClusterRole, but not contain it.
 pub struct ClusterRoleBinding {
     // APIVersion defines the versioned schema of this representation of an object.
@@ -765,6 +794,11 @@ pub fn cluster_role_binding(role_ref: RoleRef, metadata: Option[ObjectMeta] = No
 pub fn path(self: ClusterRoleBinding) -> Str {
     let name = self.metadata?.name ?? ""
     "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/{name}"
+}
+
+// The ClusterRoleBinding objects, for `kube`'s typed calls.
+pub fn clusterrolebindings() -> kube.Collection[ClusterRoleBinding] {
+    kube.collection("rbac.authorization.k8s.io/v1", "ClusterRoleBinding", "clusterrolebindings", false, "", |v| json.from_value(v), |x| json.to_value(x))
 }
 
 // ClusterRoleBindingList is a collection of ClusterRoleBindings
@@ -855,6 +889,11 @@ pub fn path(self: ComponentStatus) -> Str {
     "/api/v1/componentstatuses/{name}"
 }
 
+// The ComponentStatus objects, for `kube`'s typed calls.
+pub fn componentstatuses() -> kube.Collection[ComponentStatus] {
+    kube.collection("v1", "ComponentStatus", "componentstatuses", false, "", |v| json.from_value(v), |x| json.to_value(x))
+}
+
 // Status of all the conditions for the component as a list of ComponentStatus objects.
 pub struct ComponentStatusList {
     // APIVersion defines the versioned schema of this representation of an object.
@@ -916,6 +955,11 @@ pub fn path(self: ConfigMap) -> Str {
     let ns = self.metadata?.namespace ?? "default"
     let name = self.metadata?.name ?? ""
     "/api/v1/namespaces/{ns}/configmaps/{name}"
+}
+
+// The ConfigMap objects of a namespace, or of all of them, for `kube`'s typed calls.
+pub fn configmaps(namespace: Str = "") -> kube.Collection[ConfigMap] {
+    kube.collection("v1", "ConfigMap", "configmaps", true, namespace, |v| json.from_value(v), |x| json.to_value(x))
 }
 
 // ConfigMapEnvSource selects a ConfigMap to populate the environment variables with.
@@ -1305,6 +1349,11 @@ pub fn path(self: ControllerRevision) -> Str {
     "/apis/apps/v1/namespaces/{ns}/controllerrevisions/{name}"
 }
 
+// The ControllerRevision objects of a namespace, or of all of them, for `kube`'s typed calls.
+pub fn controllerrevisions(namespace: Str = "") -> kube.Collection[ControllerRevision] {
+    kube.collection("apps/v1", "ControllerRevision", "controllerrevisions", true, namespace, |v| json.from_value(v), |x| json.to_value(x))
+}
+
 // ControllerRevisionList is a resource containing a list of ControllerRevision objects.
 pub struct ControllerRevisionList {
     // APIVersion defines the versioned schema of this representation of an object.
@@ -1344,6 +1393,11 @@ pub fn path(self: CronJob) -> Str {
     let ns = self.metadata?.namespace ?? "default"
     let name = self.metadata?.name ?? ""
     "/apis/batch/v1/namespaces/{ns}/cronjobs/{name}"
+}
+
+// The CronJob objects of a namespace, or of all of them, for `kube`'s typed calls.
+pub fn cronjobs(namespace: Str = "") -> kube.Collection[CronJob] {
+    kube.collection("batch/v1", "CronJob", "cronjobs", true, namespace, |v| json.from_value(v), |x| json.to_value(x))
 }
 
 // CronJobList is a collection of cron jobs.
@@ -1468,6 +1522,11 @@ pub fn custom_resource_definition(spec: CustomResourceDefinitionSpec, metadata: 
 pub fn path(self: CustomResourceDefinition) -> Str {
     let name = self.metadata?.name ?? ""
     "/apis/apiextensions.k8s.io/v1/customresourcedefinitions/{name}"
+}
+
+// The CustomResourceDefinition objects, for `kube`'s typed calls.
+pub fn customresourcedefinitions() -> kube.Collection[CustomResourceDefinition] {
+    kube.collection("apiextensions.k8s.io/v1", "CustomResourceDefinition", "customresourcedefinitions", false, "", |v| json.from_value(v), |x| json.to_value(x))
 }
 
 // CustomResourceDefinitionCondition contains details for the current condition of this pod.
@@ -1659,6 +1718,11 @@ pub fn path(self: DaemonSet) -> Str {
     "/apis/apps/v1/namespaces/{ns}/daemonsets/{name}"
 }
 
+// The DaemonSet objects of a namespace, or of all of them, for `kube`'s typed calls.
+pub fn daemonsets(namespace: Str = "") -> kube.Collection[DaemonSet] {
+    kube.collection("apps/v1", "DaemonSet", "daemonsets", true, namespace, |v| json.from_value(v), |x| json.to_value(x))
+}
+
 // DaemonSetCondition describes the state of a DaemonSet at a certain point.
 pub struct DaemonSetCondition {
     // Last time the condition transitioned from one status to another.
@@ -1798,6 +1862,11 @@ pub fn path(self: Deployment) -> Str {
     let ns = self.metadata?.namespace ?? "default"
     let name = self.metadata?.name ?? ""
     "/apis/apps/v1/namespaces/{ns}/deployments/{name}"
+}
+
+// The Deployment objects of a namespace, or of all of them, for `kube`'s typed calls.
+pub fn deployments(namespace: Str = "") -> kube.Collection[Deployment] {
+    kube.collection("apps/v1", "Deployment", "deployments", true, namespace, |v| json.from_value(v), |x| json.to_value(x))
 }
 
 // DeploymentCondition describes the state of a deployment at a certain point.
@@ -2073,6 +2142,11 @@ pub fn path(self: EndpointSlice) -> Str {
     "/apis/discovery.k8s.io/v1/namespaces/{ns}/endpointslices/{name}"
 }
 
+// The EndpointSlice objects of a namespace, or of all of them, for `kube`'s typed calls.
+pub fn endpointslices(namespace: Str = "") -> kube.Collection[EndpointSlice] {
+    kube.collection("discovery.k8s.io/v1", "EndpointSlice", "endpointslices", true, namespace, |v| json.from_value(v), |x| json.to_value(x))
+}
+
 // EndpointSliceList represents a list of endpoint slices
 pub struct EndpointSliceList {
     // APIVersion defines the versioned schema of this representation of an object.
@@ -2124,6 +2198,11 @@ pub fn path(self: Endpoints) -> Str {
     let ns = self.metadata?.namespace ?? "default"
     let name = self.metadata?.name ?? ""
     "/api/v1/namespaces/{ns}/endpoints/{name}"
+}
+
+// The Endpoints objects of a namespace, or of all of them, for `kube`'s typed calls.
+pub fn endpoints_(namespace: Str = "") -> kube.Collection[Endpoints] {
+    kube.collection("v1", "Endpoints", "endpoints", true, namespace, |v| json.from_value(v), |x| json.to_value(x))
 }
 
 // EndpointsList is a list of endpoints.
@@ -2305,6 +2384,11 @@ pub fn path(self: Event) -> Str {
     let ns = self.metadata.namespace ?? "default"
     let name = self.metadata.name ?? ""
     "/api/v1/namespaces/{ns}/events/{name}"
+}
+
+// The Event objects of a namespace, or of all of them, for `kube`'s typed calls.
+pub fn events(namespace: Str = "") -> kube.Collection[Event] {
+    kube.collection("v1", "Event", "events", true, namespace, |v| json.from_value(v), |x| json.to_value(x))
 }
 
 // EventList is a list of events.
@@ -2702,6 +2786,11 @@ pub fn path(self: HorizontalPodAutoscaler) -> Str {
     "/apis/autoscaling/v2/namespaces/{ns}/horizontalpodautoscalers/{name}"
 }
 
+// The HorizontalPodAutoscaler objects of a namespace, or of all of them, for `kube`'s typed calls.
+pub fn horizontalpodautoscalers(namespace: Str = "") -> kube.Collection[HorizontalPodAutoscaler] {
+    kube.collection("autoscaling/v2", "HorizontalPodAutoscaler", "horizontalpodautoscalers", true, namespace, |v| json.from_value(v), |x| json.to_value(x))
+}
+
 // HorizontalPodAutoscalerBehavior configures the scaling behavior of the target in both Up and Down directions (scaleUp and scaleDown fields respectively).
 pub struct HorizontalPodAutoscalerBehavior {
     // scaleDown is scaling policy for scaling Down.
@@ -2840,6 +2929,11 @@ pub fn ip_address(spec: IPAddressSpec, metadata: Option[ObjectMeta] = None) -> I
 pub fn path(self: IPAddress) -> Str {
     let name = self.metadata?.name ?? ""
     "/apis/networking.k8s.io/v1/ipaddresses/{name}"
+}
+
+// The IPAddress objects, for `kube`'s typed calls.
+pub fn ipaddresses() -> kube.Collection[IPAddress] {
+    kube.collection("networking.k8s.io/v1", "IPAddress", "ipaddresses", false, "", |v| json.from_value(v), |x| json.to_value(x))
 }
 
 // IPAddressList contains a list of IPAddress.
@@ -2987,6 +3081,11 @@ pub fn path(self: Ingress) -> Str {
     "/apis/networking.k8s.io/v1/namespaces/{ns}/ingresses/{name}"
 }
 
+// The Ingress objects of a namespace, or of all of them, for `kube`'s typed calls.
+pub fn ingresses(namespace: Str = "") -> kube.Collection[Ingress] {
+    kube.collection("networking.k8s.io/v1", "Ingress", "ingresses", true, namespace, |v| json.from_value(v), |x| json.to_value(x))
+}
+
 // IngressBackend describes all endpoints for a given service and port.
 pub struct IngressBackend {
     // resource is an ObjectRef to another Kubernetes resource in the namespace of the Ingress object.
@@ -3019,6 +3118,11 @@ pub fn ingress_class(metadata: Option[ObjectMeta] = None, spec: Option[IngressCl
 pub fn path(self: IngressClass) -> Str {
     let name = self.metadata?.name ?? ""
     "/apis/networking.k8s.io/v1/ingressclasses/{name}"
+}
+
+// The IngressClass objects, for `kube`'s typed calls.
+pub fn ingressclasses() -> kube.Collection[IngressClass] {
+    kube.collection("networking.k8s.io/v1", "IngressClass", "ingressclasses", false, "", |v| json.from_value(v), |x| json.to_value(x))
 }
 
 // IngressClassList is a collection of IngressClasses.
@@ -3278,6 +3382,11 @@ pub fn path(self: Job) -> Str {
     "/apis/batch/v1/namespaces/{ns}/jobs/{name}"
 }
 
+// The Job objects of a namespace, or of all of them, for `kube`'s typed calls.
+pub fn jobs(namespace: Str = "") -> kube.Collection[Job] {
+    kube.collection("batch/v1", "Job", "jobs", true, namespace, |v| json.from_value(v), |x| json.to_value(x))
+}
+
 // JobCondition describes current state of a job.
 pub struct JobCondition {
     // Last time the condition was checked.
@@ -3459,6 +3568,11 @@ pub fn path(self: Lease) -> Str {
     "/apis/coordination.k8s.io/v1/namespaces/{ns}/leases/{name}"
 }
 
+// The Lease objects of a namespace, or of all of them, for `kube`'s typed calls.
+pub fn leases(namespace: Str = "") -> kube.Collection[Lease] {
+    kube.collection("coordination.k8s.io/v1", "Lease", "leases", true, namespace, |v| json.from_value(v), |x| json.to_value(x))
+}
+
 // LeaseList is a list of Lease objects.
 pub struct LeaseList {
     // APIVersion defines the versioned schema of this representation of an object.
@@ -3548,6 +3662,11 @@ pub fn path(self: LimitRange) -> Str {
     let ns = self.metadata?.namespace ?? "default"
     let name = self.metadata?.name ?? ""
     "/api/v1/namespaces/{ns}/limitranges/{name}"
+}
+
+// The LimitRange objects of a namespace, or of all of them, for `kube`'s typed calls.
+pub fn limitranges(namespace: Str = "") -> kube.Collection[LimitRange] {
+    kube.collection("v1", "LimitRange", "limitranges", true, namespace, |v| json.from_value(v), |x| json.to_value(x))
 }
 
 // LimitRangeItem defines a min/max usage limit for any resource that matches on kind.
@@ -3844,6 +3963,11 @@ pub fn path(self: MutatingAdmissionPolicy) -> Str {
     "/apis/admissionregistration.k8s.io/v1/mutatingadmissionpolicies/{name}"
 }
 
+// The MutatingAdmissionPolicy objects, for `kube`'s typed calls.
+pub fn mutatingadmissionpolicies() -> kube.Collection[MutatingAdmissionPolicy] {
+    kube.collection("admissionregistration.k8s.io/v1", "MutatingAdmissionPolicy", "mutatingadmissionpolicies", false, "", |v| json.from_value(v), |x| json.to_value(x))
+}
+
 // MutatingAdmissionPolicyBinding binds the MutatingAdmissionPolicy with parametrized resources.
 pub struct MutatingAdmissionPolicyBinding {
     // APIVersion defines the versioned schema of this representation of an object.
@@ -3864,6 +3988,11 @@ pub fn mutating_admission_policy_binding(metadata: Option[ObjectMeta] = None, sp
 pub fn path(self: MutatingAdmissionPolicyBinding) -> Str {
     let name = self.metadata?.name ?? ""
     "/apis/admissionregistration.k8s.io/v1/mutatingadmissionpolicybindings/{name}"
+}
+
+// The MutatingAdmissionPolicyBinding objects, for `kube`'s typed calls.
+pub fn mutatingadmissionpolicybindings() -> kube.Collection[MutatingAdmissionPolicyBinding] {
+    kube.collection("admissionregistration.k8s.io/v1", "MutatingAdmissionPolicyBinding", "mutatingadmissionpolicybindings", false, "", |v| json.from_value(v), |x| json.to_value(x))
 }
 
 // MutatingAdmissionPolicyBindingList is a list of MutatingAdmissionPolicyBinding.
@@ -3988,6 +4117,11 @@ pub fn path(self: MutatingWebhookConfiguration) -> Str {
     "/apis/admissionregistration.k8s.io/v1/mutatingwebhookconfigurations/{name}"
 }
 
+// The MutatingWebhookConfiguration objects, for `kube`'s typed calls.
+pub fn mutatingwebhookconfigurations() -> kube.Collection[MutatingWebhookConfiguration] {
+    kube.collection("admissionregistration.k8s.io/v1", "MutatingWebhookConfiguration", "mutatingwebhookconfigurations", false, "", |v| json.from_value(v), |x| json.to_value(x))
+}
+
 // MutatingWebhookConfigurationList is a list of MutatingWebhookConfiguration.
 pub struct MutatingWebhookConfigurationList {
     // APIVersion defines the versioned schema of this representation of an object.
@@ -4076,6 +4210,11 @@ pub fn path(self: Namespace) -> Str {
     "/api/v1/namespaces/{name}"
 }
 
+// The Namespace objects, for `kube`'s typed calls.
+pub fn namespaces() -> kube.Collection[Namespace] {
+    kube.collection("v1", "Namespace", "namespaces", false, "", |v| json.from_value(v), |x| json.to_value(x))
+}
+
 // NamespaceCondition contains details about state of namespace.
 pub struct NamespaceCondition {
     // Last time the condition transitioned from one status to another.
@@ -4153,6 +4292,11 @@ pub fn path(self: NetworkPolicy) -> Str {
     let ns = self.metadata?.namespace ?? "default"
     let name = self.metadata?.name ?? ""
     "/apis/networking.k8s.io/v1/namespaces/{ns}/networkpolicies/{name}"
+}
+
+// The NetworkPolicy objects of a namespace, or of all of them, for `kube`'s typed calls.
+pub fn networkpolicies(namespace: Str = "") -> kube.Collection[NetworkPolicy] {
+    kube.collection("networking.k8s.io/v1", "NetworkPolicy", "networkpolicies", true, namespace, |v| json.from_value(v), |x| json.to_value(x))
 }
 
 // NetworkPolicyEgressRule describes a particular set of traffic that is allowed out of pods matched by a NetworkPolicySpec's podSelector.
@@ -4261,6 +4405,11 @@ pub fn node(metadata: Option[ObjectMeta] = None, spec: Option[NodeSpec] = None, 
 pub fn path(self: Node) -> Str {
     let name = self.metadata?.name ?? ""
     "/api/v1/nodes/{name}"
+}
+
+// The Node objects, for `kube`'s typed calls.
+pub fn nodes() -> kube.Collection[Node] {
+    kube.collection("v1", "Node", "nodes", false, "", |v| json.from_value(v), |x| json.to_value(x))
 }
 
 // NodeAddress contains information for the node's address.
@@ -4739,6 +4888,11 @@ pub fn path(self: PersistentVolume) -> Str {
     "/api/v1/persistentvolumes/{name}"
 }
 
+// The PersistentVolume objects, for `kube`'s typed calls.
+pub fn persistentvolumes() -> kube.Collection[PersistentVolume] {
+    kube.collection("v1", "PersistentVolume", "persistentvolumes", false, "", |v| json.from_value(v), |x| json.to_value(x))
+}
+
 // PersistentVolumeClaim is a user's request for and claim to a persistent volume
 pub struct PersistentVolumeClaim {
     // APIVersion defines the versioned schema of this representation of an object.
@@ -4762,6 +4916,11 @@ pub fn path(self: PersistentVolumeClaim) -> Str {
     let ns = self.metadata?.namespace ?? "default"
     let name = self.metadata?.name ?? ""
     "/api/v1/namespaces/{ns}/persistentvolumeclaims/{name}"
+}
+
+// The PersistentVolumeClaim objects of a namespace, or of all of them, for `kube`'s typed calls.
+pub fn persistentvolumeclaims(namespace: Str = "") -> kube.Collection[PersistentVolumeClaim] {
+    kube.collection("v1", "PersistentVolumeClaim", "persistentvolumeclaims", true, namespace, |v| json.from_value(v), |x| json.to_value(x))
 }
 
 // PersistentVolumeClaimCondition contains details about state of pvc
@@ -5013,6 +5172,11 @@ pub fn path(self: Pod) -> Str {
     "/api/v1/namespaces/{ns}/pods/{name}"
 }
 
+// The Pod objects of a namespace, or of all of them, for `kube`'s typed calls.
+pub fn pods(namespace: Str = "") -> kube.Collection[Pod] {
+    kube.collection("v1", "Pod", "pods", true, namespace, |v| json.from_value(v), |x| json.to_value(x))
+}
+
 // Pod affinity is a group of inter pod affinity scheduling rules.
 pub struct PodAffinity {
     // The scheduler will prefer to schedule pods to nodes that satisfy the affinity expressions specified by this field, but it may choose a node that violates one or more of the expressions.
@@ -5150,6 +5314,11 @@ pub fn path(self: PodDisruptionBudget) -> Str {
     let ns = self.metadata?.namespace ?? "default"
     let name = self.metadata?.name ?? ""
     "/apis/policy/v1/namespaces/{ns}/poddisruptionbudgets/{name}"
+}
+
+// The PodDisruptionBudget objects of a namespace, or of all of them, for `kube`'s typed calls.
+pub fn poddisruptionbudgets(namespace: Str = "") -> kube.Collection[PodDisruptionBudget] {
+    kube.collection("policy/v1", "PodDisruptionBudget", "poddisruptionbudgets", true, namespace, |v| json.from_value(v), |x| json.to_value(x))
 }
 
 // PodDisruptionBudgetList is a collection of PodDisruptionBudgets.
@@ -5559,6 +5728,11 @@ pub fn path(self: PodTemplate) -> Str {
     "/api/v1/namespaces/{ns}/podtemplates/{name}"
 }
 
+// The PodTemplate objects of a namespace, or of all of them, for `kube`'s typed calls.
+pub fn podtemplates(namespace: Str = "") -> kube.Collection[PodTemplate] {
+    kube.collection("v1", "PodTemplate", "podtemplates", true, namespace, |v| json.from_value(v), |x| json.to_value(x))
+}
+
 // PodTemplateList is a list of PodTemplates.
 pub struct PodTemplateList {
     // APIVersion defines the versioned schema of this representation of an object.
@@ -5707,6 +5881,11 @@ pub fn priority_class(description: Option[Str] = None, global_default: Option[Bo
 pub fn path(self: PriorityClass) -> Str {
     let name = self.metadata?.name ?? ""
     "/apis/scheduling.k8s.io/v1/priorityclasses/{name}"
+}
+
+// The PriorityClass objects, for `kube`'s typed calls.
+pub fn priorityclasses() -> kube.Collection[PriorityClass] {
+    kube.collection("scheduling.k8s.io/v1", "PriorityClass", "priorityclasses", false, "", |v| json.from_value(v), |x| json.to_value(x))
 }
 
 // PriorityClassList is a collection of priority classes.
@@ -5858,6 +6037,11 @@ pub fn path(self: ReplicaSet) -> Str {
     "/apis/apps/v1/namespaces/{ns}/replicasets/{name}"
 }
 
+// The ReplicaSet objects of a namespace, or of all of them, for `kube`'s typed calls.
+pub fn replicasets(namespace: Str = "") -> kube.Collection[ReplicaSet] {
+    kube.collection("apps/v1", "ReplicaSet", "replicasets", true, namespace, |v| json.from_value(v), |x| json.to_value(x))
+}
+
 // ReplicaSetCondition describes the state of a replica set at a certain point.
 pub struct ReplicaSetCondition {
     // The last time the condition transitioned from one status to another.
@@ -5953,6 +6137,11 @@ pub fn path(self: ReplicationController) -> Str {
     let ns = self.metadata?.namespace ?? "default"
     let name = self.metadata?.name ?? ""
     "/api/v1/namespaces/{ns}/replicationcontrollers/{name}"
+}
+
+// The ReplicationController objects of a namespace, or of all of them, for `kube`'s typed calls.
+pub fn replicationcontrollers(namespace: Str = "") -> kube.Collection[ReplicationController] {
+    kube.collection("v1", "ReplicationController", "replicationcontrollers", true, namespace, |v| json.from_value(v), |x| json.to_value(x))
 }
 
 // ReplicationControllerCondition describes the state of a replication controller at a certain point.
@@ -6114,6 +6303,11 @@ pub fn path(self: ResourceQuota) -> Str {
     "/api/v1/namespaces/{ns}/resourcequotas/{name}"
 }
 
+// The ResourceQuota objects of a namespace, or of all of them, for `kube`'s typed calls.
+pub fn resourcequotas(namespace: Str = "") -> kube.Collection[ResourceQuota] {
+    kube.collection("v1", "ResourceQuota", "resourcequotas", true, namespace, |v| json.from_value(v), |x| json.to_value(x))
+}
+
 // ResourceQuotaList is a list of ResourceQuota items.
 pub struct ResourceQuotaList {
     // APIVersion defines the versioned schema of this representation of an object.
@@ -6205,6 +6399,11 @@ pub fn path(self: Role) -> Str {
     "/apis/rbac.authorization.k8s.io/v1/namespaces/{ns}/roles/{name}"
 }
 
+// The Role objects of a namespace, or of all of them, for `kube`'s typed calls.
+pub fn roles(namespace: Str = "") -> kube.Collection[Role] {
+    kube.collection("rbac.authorization.k8s.io/v1", "Role", "roles", true, namespace, |v| json.from_value(v), |x| json.to_value(x))
+}
+
 // RoleBinding references a role, but does not contain it.
 pub struct RoleBinding {
     // APIVersion defines the versioned schema of this representation of an object.
@@ -6228,6 +6427,11 @@ pub fn path(self: RoleBinding) -> Str {
     let ns = self.metadata?.namespace ?? "default"
     let name = self.metadata?.name ?? ""
     "/apis/rbac.authorization.k8s.io/v1/namespaces/{ns}/rolebindings/{name}"
+}
+
+// The RoleBinding objects of a namespace, or of all of them, for `kube`'s typed calls.
+pub fn rolebindings(namespace: Str = "") -> kube.Collection[RoleBinding] {
+    kube.collection("rbac.authorization.k8s.io/v1", "RoleBinding", "rolebindings", true, namespace, |v| json.from_value(v), |x| json.to_value(x))
 }
 
 // RoleBindingList is a collection of RoleBindings
@@ -6354,6 +6558,11 @@ pub fn runtime_class(handler: Str, metadata: Option[ObjectMeta] = None, overhead
 pub fn path(self: RuntimeClass) -> Str {
     let name = self.metadata?.name ?? ""
     "/apis/node.k8s.io/v1/runtimeclasses/{name}"
+}
+
+// The RuntimeClass objects, for `kube`'s typed calls.
+pub fn runtimeclasses() -> kube.Collection[RuntimeClass] {
+    kube.collection("node.k8s.io/v1", "RuntimeClass", "runtimeclasses", false, "", |v| json.from_value(v), |x| json.to_value(x))
 }
 
 // RuntimeClassList is a list of RuntimeClass objects.
@@ -6561,6 +6770,11 @@ pub fn path(self: Secret) -> Str {
     "/api/v1/namespaces/{ns}/secrets/{name}"
 }
 
+// The Secret objects of a namespace, or of all of them, for `kube`'s typed calls.
+pub fn secrets(namespace: Str = "") -> kube.Collection[Secret] {
+    kube.collection("v1", "Secret", "secrets", true, namespace, |v| json.from_value(v), |x| json.to_value(x))
+}
+
 // SecretEnvSource selects a Secret to populate the environment variables with.
 pub struct SecretEnvSource {
     // Name of the referent.
@@ -6712,6 +6926,11 @@ pub fn path(self: Service) -> Str {
     "/api/v1/namespaces/{ns}/services/{name}"
 }
 
+// The Service objects of a namespace, or of all of them, for `kube`'s typed calls.
+pub fn services(namespace: Str = "") -> kube.Collection[Service] {
+    kube.collection("v1", "Service", "services", true, namespace, |v| json.from_value(v), |x| json.to_value(x))
+}
+
 // ServiceAccount binds together: * a name, understood by users, and perhaps by peripheral systems, for an identity * a principal that can be authenticated and authorized * a set of secrets
 pub struct ServiceAccount {
     // APIVersion defines the versioned schema of this representation of an object.
@@ -6737,6 +6956,11 @@ pub fn path(self: ServiceAccount) -> Str {
     let ns = self.metadata?.namespace ?? "default"
     let name = self.metadata?.name ?? ""
     "/api/v1/namespaces/{ns}/serviceaccounts/{name}"
+}
+
+// The ServiceAccount objects of a namespace, or of all of them, for `kube`'s typed calls.
+pub fn serviceaccounts(namespace: Str = "") -> kube.Collection[ServiceAccount] {
+    kube.collection("v1", "ServiceAccount", "serviceaccounts", true, namespace, |v| json.from_value(v), |x| json.to_value(x))
 }
 
 // ServiceAccountList is a list of ServiceAccount objects
@@ -6803,6 +7027,11 @@ pub fn service_cidr(metadata: Option[ObjectMeta] = None, spec: Option[ServiceCID
 pub fn path(self: ServiceCIDR) -> Str {
     let name = self.metadata?.name ?? ""
     "/apis/networking.k8s.io/v1/servicecidrs/{name}"
+}
+
+// The ServiceCIDR objects, for `kube`'s typed calls.
+pub fn servicecidrs() -> kube.Collection[ServiceCIDR] {
+    kube.collection("networking.k8s.io/v1", "ServiceCIDR", "servicecidrs", false, "", |v| json.from_value(v), |x| json.to_value(x))
 }
 
 // ServiceCIDRList contains a list of ServiceCIDR objects.
@@ -7006,6 +7235,11 @@ pub fn path(self: StatefulSet) -> Str {
     let ns = self.metadata?.namespace ?? "default"
     let name = self.metadata?.name ?? ""
     "/apis/apps/v1/namespaces/{ns}/statefulsets/{name}"
+}
+
+// The StatefulSet objects of a namespace, or of all of them, for `kube`'s typed calls.
+pub fn statefulsets(namespace: Str = "") -> kube.Collection[StatefulSet] {
+    kube.collection("apps/v1", "StatefulSet", "statefulsets", true, namespace, |v| json.from_value(v), |x| json.to_value(x))
 }
 
 // StatefulSetCondition describes the state of a statefulset at a certain point.
@@ -7224,6 +7458,11 @@ pub fn storage_class(provisioner: Str, allow_volume_expansion: Option[Bool] = No
 pub fn path(self: StorageClass) -> Str {
     let name = self.metadata?.name ?? ""
     "/apis/storage.k8s.io/v1/storageclasses/{name}"
+}
+
+// The StorageClass objects, for `kube`'s typed calls.
+pub fn storageclasses() -> kube.Collection[StorageClass] {
+    kube.collection("storage.k8s.io/v1", "StorageClass", "storageclasses", false, "", |v| json.from_value(v), |x| json.to_value(x))
 }
 
 // StorageClassList is a collection of storage classes.
@@ -7552,6 +7791,11 @@ pub fn path(self: ValidatingAdmissionPolicy) -> Str {
     "/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicies/{name}"
 }
 
+// The ValidatingAdmissionPolicy objects, for `kube`'s typed calls.
+pub fn validatingadmissionpolicies() -> kube.Collection[ValidatingAdmissionPolicy] {
+    kube.collection("admissionregistration.k8s.io/v1", "ValidatingAdmissionPolicy", "validatingadmissionpolicies", false, "", |v| json.from_value(v), |x| json.to_value(x))
+}
+
 // ValidatingAdmissionPolicyBinding binds the ValidatingAdmissionPolicy with paramerized resources.
 pub struct ValidatingAdmissionPolicyBinding {
     // APIVersion defines the versioned schema of this representation of an object.
@@ -7572,6 +7816,11 @@ pub fn validating_admission_policy_binding(spec: ValidatingAdmissionPolicyBindin
 pub fn path(self: ValidatingAdmissionPolicyBinding) -> Str {
     let name = self.metadata?.name ?? ""
     "/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicybindings/{name}"
+}
+
+// The ValidatingAdmissionPolicyBinding objects, for `kube`'s typed calls.
+pub fn validatingadmissionpolicybindings() -> kube.Collection[ValidatingAdmissionPolicyBinding] {
+    kube.collection("admissionregistration.k8s.io/v1", "ValidatingAdmissionPolicyBinding", "validatingadmissionpolicybindings", false, "", |v| json.from_value(v), |x| json.to_value(x))
 }
 
 // ValidatingAdmissionPolicyBindingList is a list of ValidatingAdmissionPolicyBinding.
@@ -7708,6 +7957,11 @@ pub fn validating_webhook_configuration(metadata: Option[ObjectMeta] = None, web
 pub fn path(self: ValidatingWebhookConfiguration) -> Str {
     let name = self.metadata?.name ?? ""
     "/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations/{name}"
+}
+
+// The ValidatingWebhookConfiguration objects, for `kube`'s typed calls.
+pub fn validatingwebhookconfigurations() -> kube.Collection[ValidatingWebhookConfiguration] {
+    kube.collection("admissionregistration.k8s.io/v1", "ValidatingWebhookConfiguration", "validatingwebhookconfigurations", false, "", |v| json.from_value(v), |x| json.to_value(x))
 }
 
 // ValidatingWebhookConfigurationList is a list of ValidatingWebhookConfiguration.
@@ -7868,6 +8122,11 @@ pub fn path(self: VolumeAttachment) -> Str {
     "/apis/storage.k8s.io/v1/volumeattachments/{name}"
 }
 
+// The VolumeAttachment objects, for `kube`'s typed calls.
+pub fn volumeattachments() -> kube.Collection[VolumeAttachment] {
+    kube.collection("storage.k8s.io/v1", "VolumeAttachment", "volumeattachments", false, "", |v| json.from_value(v), |x| json.to_value(x))
+}
+
 // VolumeAttachmentList is a collection of VolumeAttachment objects.
 pub struct VolumeAttachmentList {
     // APIVersion defines the versioned schema of this representation of an object.
@@ -7948,6 +8207,11 @@ pub fn volume_attributes_class(driver_name: Str, metadata: Option[ObjectMeta] = 
 pub fn path(self: VolumeAttributesClass) -> Str {
     let name = self.metadata?.name ?? ""
     "/apis/storage.k8s.io/v1/volumeattributesclasses/{name}"
+}
+
+// The VolumeAttributesClass objects, for `kube`'s typed calls.
+pub fn volumeattributesclasses() -> kube.Collection[VolumeAttributesClass] {
+    kube.collection("storage.k8s.io/v1", "VolumeAttributesClass", "volumeattributesclasses", false, "", |v| json.from_value(v), |x| json.to_value(x))
 }
 
 // VolumeAttributesClassList is a collection of VolumeAttributesClass objects.

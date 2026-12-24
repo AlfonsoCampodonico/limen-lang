@@ -4,7 +4,7 @@
     {"name": "certificates", "run": ["sh", "-c", "cp @TEST@/tls/server.pem @TEST@/tls/server-key.pem @TEST@/tls/ca.pem ."], "exit": 0},
     {"name": "virtual-net", "run": ["limen", "test", "net.lmn"], "exit": 0, "stdout_lacks": ["FAIL"], "stdout_has": ["ok    tls checks the certificate", "10 tests, 0 failed"]},
     {"name": "virtual-net-deadlock", "run": ["limen", "test", "stuck.lmn"], "exit": 1, "stdout_has": ["all tasks are blocked (deadlock)"]},
-    {"name": "virtual-net-wrong", "run": ["limen", "check", "--json", "wrong.lmn"], "exit": 1, "codes": ["E0306", "E0306", "E0306", "E0306"], "diags_say": ["write `net: virtual Net` for a network in memory", "cannot take the real clock"]},
+    {"name": "virtual-net-wrong", "run": ["limen", "check", "--json", "wrong.lmn"], "exit": 1, "codes": ["E0306", "E0306", "E0306", "E0306"], "diags_say": ["write `listen: virtual Listen` for a network in memory", "cannot take the real clock"]},
     {"name": "virtual-net-fmt", "run": ["limen", "fmt", "--check", "net.lmn", "stuck.lmn"], "exit": 0}
   ]
 }

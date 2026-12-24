@@ -281,6 +281,16 @@ release("table", "v1.1.0", [("table.lmn", says("table1.1.0", ["color"])), ("lime
 release("table", "v1.2.0", [("table.lmn", says("table1.2.0")), ("limen.toml", '[package]\nname = "table"\n')])
 release("table", "v2.0.0", [("table.lmn", says("table2.0.0", ["color"])), ("limen.toml", toml([dep("color", "v2.0.0")]))])
 release("report", "v1.0.0", [("report.lmn", says("report1.0.0", ["table"])), ("limen.toml", toml([dep("table", "v1.0.0")]) + '\n[future]\nx = "y"\n')])
+# a package's conversions are written for what the program uses of it: called,
+# through another function of the package, and as a value (derive.expand)
+put(pat("kinds/kinds.lmn"), "use json\n\n" + "".join("pub struct %s {\n    pub %s: Int,\n}\n\npub fn %s(x: %s) -> Str {\n    json.encode(x)\n}\n\n" % (t, t.lower(), t.lower() + "_text", t) for t in ["One", "Two", "Three", "Four"]) + "pub fn two() -> Str {\n    two_text(Two { two: 2 })\n}\n")
+app([], ['kinds = { path = "../kinds" }\n'], name="uses")
+for want, use in [("{\"one\":1}", "kinds.one_text(kinds.One { one: 1 })"), ("{\"two\":2}", "kinds.two()"), ("{\"three\":3}", "[kinds.Three { three: 3 }].map(kinds.three_text).join(\"\")")]:
+    put(pat("uses/main.lmn"), "use kinds\n\nfn main(root: Root) {\n    root.stdout.print(%s)\n}\n" % use)
+    for how in [[], ["--quick"], ["--dev"]]:
+        r = pcli(["build"] + how + ["main.lmn", "-o", "p"], dir="uses")
+        g = subprocess.run([at(pat("uses/p"))], capture_output=True, text=True).stdout if r[0] == 0 else show(r)
+        ok("pkgs-conversions", g == want + "\n", "%s: %s" % (use, g))
 # three levels, none but the first in limen.toml
 app(["report"], [dep("report", "v1.0.0")])
 check("check-writes-no-lock", ["ok"], code=0)

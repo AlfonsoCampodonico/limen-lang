@@ -1964,6 +1964,7 @@ W_RT void w_ch_wake(WChWait *w);
 W_RT WChan *w_stop_requested(size_t esz);
 W_RT WChan *w_signal_on(WStr *name, size_t esz, const char *where);
 W_RT void w_stop_release(void);
+W_RT void w_bl_settle(void);
 
 /* ---------- releasing what a panic abandoned ---------- */
 
@@ -2318,6 +2319,8 @@ W_RT int64_t w_json_key(int64_t *head, int64_t *hash, WStr *b, int64_t at);
 W_RT int64_t w_json_hash(int64_t *head, WStr *b, int64_t at, int64_t end);
 W_RT int64_t w_json_number(int64_t *n, double *x, WStr *b, int64_t at);
 W_RT int64_t w_json_skip(WStr *b, int64_t at);
+W_RT int64_t w_json_field(int64_t *at, int64_t *want, WStr *b, WStr *keys);
+W_RT int64_t w_json_pass(WStr *b, int64_t next);
 /* the first byte from `at` on that is no space, and above it where that is;
    0 at the end (texts end in one) */
 static inline int64_t w_json_next(WStr *b, int64_t at) {

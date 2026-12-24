@@ -529,7 +529,7 @@ fn checked_with(fs: Fs, place: disk.Place, p: loader.Program, tm: Option[phases.
         return Front { loaded: p, checked: Some(c), files, errors: diags.filter(|d| !d.warning), warnings: diags.filter(|d| d.warning), all: diags, consts: map(), reached: [] }
     }
     let (p, c) = match json {
-        _ if c.diags.all(|d| d.warning) => match derive.expand(json, yaml, toml, rows, proto, grpc, shape, p.items, c, conv.convs) {
+        _ if c.diags.all(|d| d.warning) => match derive.expand(json, yaml, toml, rows, proto, grpc, shape, p.items, c, conv.convs, p.packages.map(|x| x.0)) {
             None => {
                 let _ = phases.mark(tm, "derive", t1)
                 (p, c)
@@ -1073,7 +1073,7 @@ fn wasm(self: Mode) -> Bool {
 //               --bench; prints the tests it runs (with --bench the
 //               benchmarks too), those whose names contain the text of
 //               `--select` if given, one JSON array a line:
-//               ["test", N, takes_fs, "name"], N as the binary numbers
+//               ["test", N, takes_fs, "needs", "name"], N as the binary numbers
 //               them. When none is selected it builds nothing. With
 //               --json, errors go to stdout as `check --json` writes them.
 struct Mode {
@@ -1106,6 +1106,9 @@ struct Listed {
     fuzz: Bool,
     index: Int,
     takes_fs: Bool,
+    // the real things it asks for, which [test] or a flag has to grant:
+    // "", "net", "env" or "net env"
+    needs: Str,
     name: Str,
 }
 
@@ -1132,11 +1135,12 @@ fn all_tests(items: List[ast.Item]) -> List[Listed] {
             match i {
                 IFn(d) => match d.test {
                     Some(name) if d.bench == bench => {
-                        let fs = d.params.any(|p| match p.ty.desc {
-                            TyName(t, _) => t == "Fs" && !d.virtual.contains("Fs"),
+                        let real = |t: Str| d.params.any(|p| match p.ty.desc {
+                            TyName(n, _) => n == t && !d.virtual.contains(t),
                             _ => false,
                         })
-                        found.push(Listed { bench, fuzz: d.fuzz.is_some(), index: k, takes_fs: fs, name })
+                        let needs = [("Net", "net"), ("Env", "env")].filter(|c| real(c.0)).map(|c| c.1).join(" ")
+                        found.push(Listed { bench, fuzz: d.fuzz.is_some(), index: k, takes_fs: real("Fs"), needs, name })
                         k = k + 1
                     },
                     _ => {},
@@ -1150,7 +1154,7 @@ fn all_tests(items: List[ast.Item]) -> List[Listed] {
 }
 
 fn listed_json(t: Listed) -> Str {
-    "[\"{if t.bench { "bench" } else { "test" }}\",{t.index},{t.takes_fs},{diag.jstr(t.name)}]"
+    "[\"{if t.bench { "bench" } else { "test" }}\",{t.index},{t.takes_fs},{diag.jstr(t.needs)},{diag.jstr(t.name)}]"
 }
 
 fn build(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode) -> Int {
@@ -1788,20 +1792,20 @@ fn stamp_flags(m: Mode) -> List[Str] {
 
 // A listed test as the stamp keeps it, and back.
 fn listed_words(t: Listed) -> List[Str] {
-    ["{t.bench}", "{t.index}", "{t.takes_fs}", t.name, "{t.fuzz}"]
+    ["{t.bench}", "{t.index}", "{t.takes_fs}", t.name, "{t.fuzz}", t.needs]
 }
 
 fn listed_of(words: List[Str]) -> Option[List[Listed]] {
     let mut out: List[Listed] = []
     let mut i = 0
-    while i + 4 < words.len() {
+    while i + 5 < words.len() {
         match words[i + 1].parse_int() {
-            Some(index) => out.push(Listed { bench: words[i] == "true", fuzz: words[i + 4] == "true", index, takes_fs: words[i + 2] == "true", name: words[i + 3] }),
+            Some(index) => out.push(Listed { bench: words[i] == "true", fuzz: words[i + 4] == "true", index, takes_fs: words[i + 2] == "true", needs: words[i + 5], name: words[i + 3] }),
             None => {
                 return None
             },
         }
-        i = i + 5
+        i = i + 6
     }
     if i == words.len() { Some(out) } else { None }
 }
@@ -3214,7 +3218,7 @@ fn whole(cx: Ctx, m: Mode, c: typecheck.Checked, f: Front, us: Units, slot: stam
 }
 
 fn test_words(t: Listed) -> List[Str] {
-    ["{t.bench}", "{t.index}", "{t.takes_fs}", "{t.fuzz}", t.name]
+    ["{t.bench}", "{t.index}", "{t.takes_fs}", "{t.fuzz}", t.needs, t.name]
 }
 
 // A record as `rebuilt` reads it.
@@ -3299,7 +3303,7 @@ fn whole_of(text: Str) -> Option[Whole] {
                 w.linked = e
             },
             ("J ", [l]) => w.libs.push(l),
-            ("T ", [bench, index, takes_fs, fuzz, name]) => w.tests.push(Listed { bench: bench == "true", fuzz: fuzz == "true", index: index.parse_int()?, takes_fs: takes_fs == "true", name }),
+            ("T ", [bench, index, takes_fs, fuzz, needs, name]) => w.tests.push(Listed { bench: bench == "true", fuzz: fuzz == "true", index: index.parse_int()?, takes_fs: takes_fs == "true", needs, name }),
             _ => {},
         }
     }
@@ -4434,6 +4438,9 @@ struct TestOpts {
     seed: Int,
     // `--seed` was given; without it fuzzing takes a new one each time
     seeded: Bool,
+    // what `--grant` gave the tests that ask for a real Net or Env, as
+    // `net=HOST`; `run_listed` puts what [test] in limen.toml gives before it
+    grants: List[Str],
 }
 
 // `--bench-time` and `--fuzz-time` (`flag`): `1s`, `500ms`, `2m`, or
@@ -4464,7 +4471,7 @@ fn parse_time(flag: Str, s: Str) -> Result[(Int, Int), Str] {
 fn test_args(cx: Ctx, root: Root, args: List[Str]) -> Int {
     let err = cx.err
     let mut file: Option[Str] = None
-    let mut o = TestOpts { bench: None, fuzz: None, pattern: None, json: false, coverage: false, seed: 0, seeded: false }
+    let mut o = TestOpts { bench: None, fuzz: None, pattern: None, json: false, coverage: false, seed: 0, seeded: false, grants: [] }
     let mut i = 0
     while i < args.len() {
         let a = args[i]
@@ -4508,8 +4515,20 @@ fn test_args(cx: Ctx, root: Root, args: List[Str]) -> Int {
                 },
             }
             i = i + 1
-        } else if a == "--bench-time" || a == "--fuzz-time" || a == "--run" || a == "--seed" {
-            return die_usage(err, "--bench-time, --fuzz-time, --run and --seed need a value")
+        } else if a == "--grant" && more {
+            let g = args[i + 1]
+            if !package.test_kinds().any(|k| g.starts_with(k + "=")) {
+                return die_usage(err, "test takes --grant net=HOST and --grant env=NAME, for the tests that ask for `net: Net` or `env: Env`")
+            }
+            match check_grants(cx.fs, cx.place, [g]) {
+                Ok(_) => o.grants.push(g),
+                Err(m) => {
+                    return die_usage(err, m)
+                },
+            }
+            i = i + 1
+        } else if a == "--bench-time" || a == "--fuzz-time" || a == "--run" || a == "--seed" || a == "--grant" {
+            return die_usage(err, "--bench-time, --fuzz-time, --run, --seed and --grant need a value")
         } else if a.len() > 1 && a.starts_with("-") {
             return die_usage(err, "unknown test option " + a)
         } else if file.is_none() {
@@ -4751,7 +4770,7 @@ fn test_json(file: Str, t: (Str, Result[(), (Str, Str)], Int)) -> Str {
     let secs = |ms: Int| "{ms.to_float() / 1000.0}"
     match skipped_test(t.0) {
         Some((n, plat)) => {
-            return "\{" + file_field(file) + "\"name\":{diag.jstr(n)},\"ok\":true,\"skipped\":true,\"platforms\":{diag.jstr(plat)},\"seconds\":0}"
+            return "\{" + file_field(file) + "\"name\":{diag.jstr(n)},\"ok\":true,\"skipped\":true,{if plat.starts_with(no_grant()) { "\"needs\":" + diag.jstr(plat.slice(no_grant().len(), plat.len())) } else { "\"platforms\":" + diag.jstr(plat) }},\"seconds\":0}"
         },
         None => {},
     }
@@ -4784,7 +4803,13 @@ fn skipped_test(name: Str) -> Option[(Str, Str)] {
     name.index_of("\t").map(|i| (name.slice(0, i), name.slice(i + 1, name.len())))
 }
 
-// ", 1 skipped" after the count of tests, when some were for other platforms.
+// In place of the platforms, for a test that asks for a real Net or Env
+// that nothing grants: this, then which ("net", "env" or "net env").
+fn no_grant() -> Str {
+    "no grant: "
+}
+
+// ", 1 skipped" after the count of tests, when some were.
 fn skipped_note(names: List[Str]) -> Str {
     let n = names.count(|t| skipped_test(t).is_some())
     if n == 0 { "" } else { ", {n} skipped" }
@@ -4795,7 +4820,8 @@ fn say_test(out: Stdout, file: Str, t: (Str, Result[(), (Str, Str)], Int)) {
     let name = if file == "" { name } else { file + ": " + name }
     match skipped_test(name) {
         Some((n, plat)) => {
-            out.write("skip  {n} (for {plat})\n")
+            let why = if plat.starts_with(no_grant()) { "needs {plat.slice(no_grant().len(), plat.len()).split(" ").map(|k| k + "=...").join(" and ")}: [test] in limen.toml, or --grant" } else { "for " + plat }
+            out.write("skip  {n} ({why})\n")
             return
         },
         None => {},
@@ -5075,8 +5101,19 @@ fn fuzz_field(o: TestOpts, fuzzed: List[(Str, Fuzzed)]) -> Str {
 // passed as a test.
 fn run_listed(cx: Ctx, root: Root, o: TestOpts, file: Str, b: Built, mut ran: Map[Str, Bool]) -> (List[(Str, Result[(), (Str, Str)], Int)], List[(Str, Result[BenchResult, (Str, Str)])], List[Fuzzed]) {
     let clock = root.clock
+    let given = match program_toml(cx, file) {
+        Ok(m) => m.map(|m| m.tests.map(|g| g.0 + "=" + g.1)) ?? [],
+        Err(_) => [],
+    }
+    let o = { o with grants: given + o.grants }
+    // what a test asks for and nothing grants
+    let lacks = |t: Listed| t.needs.split(" ").filter(|k| k != "" && !o.grants.any(|g| g.starts_with(k + "=")))
     let mut tests: List[(Str, Result[(), (Str, Str)], Int)] = []
-    for t in b.listed.filter(|t| !t.bench) {
+    for t in b.listed.filter(|t| !t.bench || !lacks(t).is_empty()) {
+        if !lacks(t).is_empty() {
+            tests.push((t.name + "\t" + no_grant() + lacks(t).join(" "), Ok(()), 0))
+            continue
+        }
         let t0 = clocks.now_ms(clock)
         let r = if t.fuzz {
             run_fuzz_test(cx, root, o, file, b.path, t, mut ran)
@@ -5100,7 +5137,7 @@ fn run_listed(cx: Ctx, root: Root, o: TestOpts, file: Str, b: Built, mut ran: Ma
     let mut benches: List[(Str, Result[BenchResult, (Str, Str)])] = []
     let (budget, fixed) = o.bench ?? (0, 0)
     if o.bench.is_some() {
-        for t in b.listed.filter(|t| t.bench) {
+        for t in b.listed.filter(|t| t.bench && lacks(t).is_empty()) {
             let (code, text) = run_binary(cx, root, b.path, ["bench", "{t.index}", "{budget}", "{fixed}"], t.takes_fs, o, mut ran)
             let p = "limen-bench: "
             let r = text.split("\n").find(|l| l.starts_with(p)).map(|l| l.slice(p.len(), l.len()))
@@ -5125,7 +5162,7 @@ fn run_binary(cx: Ctx, root: Root, exe: Str, args: List[Str], takes_fs: Bool, o:
     let grant = ["--seed", "{o.seed}"] + match dir {
         Some(d) => ["--grant", "fs=" + d],
         None => [],
-    }
+    } + o.grants.flat_map(|g| ["--grant", g])
     let r = root.exec.run(exe, args + grant)
     match dir {
         Some(d) => remove_tree(cx.fs, cx.place.locate(d)),

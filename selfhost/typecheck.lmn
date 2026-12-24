@@ -2368,6 +2368,14 @@ fn test_params(mut st: env.State, sigs: List[Fn]) {
                         }
                     },
                     TCap("Fs") | TCap("Clock") | TCap("Rand") if !seen.contains(t) => seen.push(t),
+                    // real ones reach what [test] of limen.toml grants
+                    TCap("Env") if !d.bench && !seen.contains(t) => seen.push(t),
+                    TCap("Net") if !virtual && !d.bench && !seen.contains(t) => {
+                        seen.push(t)
+                        if ast.on_virtual_time(d) {
+                            st.report(diag.error("E0306", p.span, "a test on virtual time cannot take the real `Net`").note("a real server answers in real time; take `clock: Clock`, or `{p.name}: virtual Net` for a network in memory"))
+                        }
+                    },
                     TCap("Net") | TCap("Listen") if !seen.contains(t) => {
                         seen.push(t)
                         if !virtual {
@@ -2377,7 +2385,7 @@ fn test_params(mut st: env.State, sigs: List[Fn]) {
                     TErr => {},
                     _ => {
                         let message = if seen.contains(t) { "a test can take `{st.show(t)}` only once" } else { "a test cannot take `{st.show(t)}`" }
-                        st.report(diag.error("E0306", p.span, message).note("a test can take `fs: Fs` (a fresh temporary directory) or `fs: virtual Fs` (files in memory), `clock: Clock`, `rand: Rand` (seeded, so a run repeats), and `net: virtual Net` and `listen: virtual Listen` (a network in memory), and `faults: Faults` (to make those in memory fail), and a device as `u: virtual Uart` (registers in memory); pass anything else through an interface"))
+                        st.report(diag.error("E0306", p.span, message).note("a test can take `fs: Fs` (a fresh temporary directory) or `fs: virtual Fs` (files in memory), `clock: Clock`, `rand: Rand` (seeded, so a run repeats), and `net: virtual Net` and `listen: virtual Listen` (a network in memory), and `faults: Faults` (to make those in memory fail), and `net: Net` and `env: Env` (what `[test]` in limen.toml grants), and a device as `u: virtual Uart` (registers in memory); pass anything else through an interface"))
                     },
                 }
             }

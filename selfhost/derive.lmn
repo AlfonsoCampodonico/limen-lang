@@ -27,6 +27,11 @@
 // which puts the text of `x` into `b` from `at` on, what `stringify` would
 // make of `json.to$N(x)`.
 //
+// `json.decode` first reads the text without one: `getter` below writes
+// `json.read$N(mut r: Reader) -> T`, which takes what is written as expected
+// and gives up on anything else; then `from_text` reads it by way of a
+// `json.Value`, and says what is wrong with it, if anything is.
+//
 // The sql module's work the same way, for structs whose fields are Int,
 // Float, Str, Bool, Bytes or an Option of one: `sql.row$N(row: Row) ->
 // Result[T, IoError]` and `sql.values$N(x: T) -> List[Value]`, and a call
@@ -1159,6 +1164,269 @@ fn json_of(g: Gen, t: types.Ty) -> Result[(ast.Block, Gen), Fail] {
     Ok((ast.Block { stmts: [b, to, s], tail: Some(call(g, jf(g, "finished"), [ex(g, EMut(var(g, "b"))), var(g, "to")])), span: g.sp }, g))
 }
 
+// ---------- JSON text, read ----------
+
+// What reads a `t` from a `json.Reader`: a helper of json.lmn or a function
+// written for it, the first time it is asked for, and whether that gives an
+// Option: a struct, a tuple, an enum and a type with `@decode` have no value
+// that can stand for one that was not read. Fails for a type that is left to
+// its other decoder.
+fn getter(g0: Gen, t: types.Ty) -> Result[(Str, Bool, Gen), Fail] {
+    let mut g = g0
+    let t = bare(t)
+    match t {
+        TInt => { return Ok((jf(g, "get_int"), false, g)) },
+        TFloat => { return Ok((jf(g, "get_float"), false, g)) },
+        TFloat32 => { return Ok((jf(g, "get_float32"), false, g)) },
+        TStr => { return Ok((jf(g, "get_str"), false, g)) },
+        TBool => { return Ok((jf(g, "get_bool"), false, g)) },
+        TFixed(sg, n) => { return Ok((jf(g, "get_" + types.fixed_name(sg, n).to_lower()), false, g)) },
+        TNamed(n, []) if n == jf(g, g.vt) => { return Ok((jf(g, "get_value"), false, g)) },
+        _ => {},
+    }
+    let part = match t {
+        TNamed("Option", _) | TList(_) | TMap(..) => false,
+        TNamed(..) => true,
+        _ => { return Err(unsupported(g, quoted(g, t))) },
+    }
+    let key = "read " + show(g, t)
+    match g.names.get(key) {
+        Some(k) => { return Ok((jf(g, "read${k}"), part, g)) },
+        None => {},
+    }
+    let k = tag(key)
+    g.names[key] = k
+    g = classify(g, t)
+    let tt = match written(g, t) {
+        Ok(w) => w,
+        Err(w) => { return Err(unsupported(g, w)) },
+    }
+    let (body, g) = read_body(g, t, tt)?
+    let mut g = g
+    let f = jf(g, "read${k}")
+    let params = [{ param(g, "r", te(g, TyName(jf(g, "Reader"), []))) with mutable: true }]
+    g.out = g.out + [fn_item(g, f, params, if part { te(g, TyName("Option", [tt])) } else { tt }, body)]
+    Ok((f, part, g))
+}
+
+fn reader_arg(g: Gen) -> ast.Expr {
+    ex(g, EMut(var(g, "r")))
+}
+
+fn do_(g: Gen, e: ast.Expr) -> ast.Stmt {
+    ast.Stmt { desc: SExpr(e), span: g.sp }
+}
+
+fn var_(g: Gen, n: Str, t: Option[ast.TyExpr], e: ast.Expr) -> ast.Stmt {
+    ast.Stmt { desc: SLet(true, n, g.sp, t, e), span: g.sp }
+}
+
+fn braces(g: Gen, stmts: List[ast.Stmt], tail: Option[ast.Expr]) -> ast.Expr {
+    ex(g, EBlock(ast.Block { stmts, tail, span: g.sp }))
+}
+
+// `match e { Some(y) => some, None => none }`
+fn if_some(g: Gen, e: ast.Expr, some: ast.Expr, none: ast.Expr) -> ast.Expr {
+    ex(g, EMatch(e, [
+        ast.Arm { pat: pat(g, PVariant(None, "Some", [pat(g, PBind("y"))])), guard: None, body: some },
+        ast.Arm { pat: pat(g, PWild), guard: None, body: none },
+    ]))
+}
+
+// The names `keys` as `limen_json_field` takes them, unless one is too long
+// or is not written as it is in JSON.
+fn key_table(keys: List[Str]) -> Option[Str] {
+    let mut out: List[Str] = []
+    for k in keys {
+        let bs = k.to_bytes()
+        if bs.len() > 120 || (0..<bs.len()).any(|i| bs[i] < 32 || bs[i] == 34 || bs[i] == 92) {
+            return None
+        }
+        out.push(bytes([bs.len() + 1]).to_str() + k + "\"")
+    }
+    Some(out.join("") + "        ")
+}
+
+fn read_body(g0: Gen, t: types.Ty, tt: ast.TyExpr) -> Result[(ast.Block, Gen), Fail] {
+    let mut g = g0
+    let r = reader_arg(g)
+    let block = |stmts: List[ast.Stmt], tail: ast.Expr| ast.Block { stmts, tail: Some(tail), span: g0.sp }
+    let y = var(g, "y")
+    let none = var(g, "None")
+    let unit = ex(g, EBlock(ast.Block { stmts: [], tail: None, span: g.sp }))
+    // a type that holds itself keeps count of how deep it is
+    let round = cyclic(g, t)
+    let down = if round { [do_(g, call(g, jf(g, "deeper"), [r]))] } else { [] }
+    let up = if round { [do_(g, call(g, jf(g, "back"), [r]))] } else { [] }
+    match t {
+        TNamed(n, args) if g.convs.contains(n) => {
+            let c = g.convs[n]
+            let f = match c.dec {
+                Some(f) if !round => f,
+                _ => { return Err(unsupported(g, quoted(g, t))) },
+            }
+            let (get, part, g) = getter(g, rep_at(c, args))?
+            let lost = braces(g, [do_(g, call(g, jf(g, "lost"), [r]))], Some(none))
+            let ok_ = ast.Arm { pat: pat(g, PVariant(None, "Ok", [pat(g, PBind("x"))])), guard: None, body: call(g, "Some", [var(g, "x")]) }
+            let err = ast.Arm { pat: pat(g, PWild), guard: None, body: lost }
+            let through = |e: ast.Expr| ex(g, EMatch(call(g, f, [e]), [ok_, err]))
+            if part {
+                return Ok((block([], if_some(g, call(g, get, [r]), through(y), none)), g))
+            }
+            // not for a value that only stands for one
+            let lost_ = call(g, jf(g, "is_lost"), [var(g, "r")])
+            Ok((block([let_(g, "y", call(g, get, [r]))], ex(g, EIf(lost_, only(g, none), Some(through(y))))), g))
+        },
+        TNamed("Option", [a]) => {
+            let (get, part, g) = getter(g, a)?
+            let got = call(g, get, [r])
+            Ok((block([], ex(g, EIf(call(g, jf(g, "get_null"), [r]), only(g, none), Some(if part { got } else { call(g, "Some", [got]) })))), g))
+        },
+        TList(a) => {
+            let (get, part, g) = getter(g, a)?
+            let push = |e: ast.Expr| ex(g, EMethod(var(g, "out"), "push", g.sp, [e]))
+            let got = call(g, get, [r])
+            let item = do_(g, if part { if_some(g, got, braces(g, [do_(g, push(y))], None), unit) } else { push(got) })
+            let next = assign(g, "going", call(g, jf(g, "more"), [r, num(g, 93)]))
+            let loop = ast.Stmt { desc: SWhile(var(g, "going"), ast.Block { stmts: [item, next], tail: None, span: g.sp }), span: g.sp }
+            let start = var_(g, "going", None, call(g, jf(g, "enter"), [r, num(g, 91), num(g, 93)]))
+            Ok((block([var_(g, "out", Some(tt), ex(g, EList([]))), start, loop], var(g, "out")), g))
+        },
+        TMap(TStr, a) => {
+            let (get, part, g) = getter(g, a)?
+            let put = |e: ast.Expr| ast.Stmt { desc: SAssign(ex(g, EIndex(var(g, "out"), var(g, "key"))), e), span: g.sp }
+            let got = call(g, get, [r])
+            let item = if part { do_(g, if_some(g, got, braces(g, [put(y)], None), unit)) } else { put(got) }
+            let count = assign(g, "n", ex(g, EBin(Add, var(g, "n"), num(g, 1))))
+            let next = assign(g, "going", call(g, jf(g, "more"), [r, num(g, 125)]))
+            let loop = ast.Stmt { desc: SWhile(var(g, "going"), ast.Block { stmts: [let_(g, "key", call(g, jf(g, "get_key"), [r])), item, count, next], tail: None, span: g.sp }), span: g.sp }
+            let start = var_(g, "going", None, call(g, jf(g, "enter"), [r, num(g, 123), num(g, 125)]))
+            // a key that is there twice
+            let check = do_(g, call(g, jf(g, "all_there"), [r, ex(g, EMethod(var(g, "out"), "len", g.sp, [])), var(g, "n")]))
+            Ok((block([var_(g, "out", Some(tt), call(g, "map", [])), var_(g, "n", None, num(g, 0)), start, loop, check], var(g, "out")), g))
+        },
+        TNamed(n, args) if ast.is_tuple_name(n) => {
+            let (ss, es, g) = read_items(g, args)?
+            Ok((block(down + ss + up, call(g, "Some", [ex(g, EStruct(n, g.sp, es.with_index().map(|p| ast.FieldInit { name: "{p.0}", span: g.sp, value: p.1 })))])), g))
+        },
+        TNamed(n, args) if g.structs.contains(n) => {
+            let sd = g.structs[n]
+            let fts = fields_of(g, sd.generics.zip(args), sd.fields.map(|f| f.ty))?
+            // `got` has a bit for each field
+            let table = match key_table(sd.fields.map(|f| ast.field_key(f))) {
+                Some(x) if fts.len() <= 62 => x,
+                _ => { return Err(unsupported(g, quoted(g, t))) },
+            }
+            let mut lets: List[ast.Stmt] = []
+            let mut arms: List[ast.Arm] = []
+            let mut inits: List[ast.FieldInit] = []
+            // the fields that have to be there: a missing one is read as null
+            let mut need = 0
+            for (i, ft) in fts.with_index() {
+                let (get, part, g2) = getter(g, ft)?
+                g = g2
+                let w = match written(g, ft) {
+                    Ok(w) => w,
+                    Err(w) => { return Err(unsupported(g, w)) },
+                }
+                let (first, null_) = match bare(ft) {
+                    TNamed("Option", _) => (none, true),
+                    TNamed(v, []) if v == jf(g, g.vt) => (call(g, jf(g, "nothing"), []), true),
+                    TList(_) => (ex(g, EList([])), false),
+                    TMap(..) => (call(g, "map", []), false),
+                    TStr => (text(g, ""), false),
+                    TBool => (ex(g, EBool(false)), false),
+                    TFloat | TFloat32 => (ex(g, EFloat(0.0)), false),
+                    TInt | TFixed(..) => (num(g, 0), false),
+                    _ => (none, false),
+                }
+                if !null_ {
+                    need = need | (1 << i)
+                }
+                lets.push(var_(g, "f{i}", Some(if part { te(g, TyName("Option", [w])) } else { w }), first))
+                let bit = num(g, 1 << i)
+                let twice = assign(g, "twice", ex(g, EBin(BitOr, var(g, "twice"), ex(g, EBin(BitAnd, var(g, "got"), bit)))))
+                let got = assign(g, "got", ex(g, EBin(BitOr, var(g, "got"), bit)))
+                arms.push(ast.Arm { pat: pat(g, PInt(i)), guard: None, body: braces(g, [twice, got, assign(g, "f{i}", call(g, get, [r]))], None) })
+                let value = var(g, "f{i}")
+                inits.push(ast.FieldInit { name: sd.fields[i].name, span: g.sp, value: if part { try_(g, value) } else { value } })
+            }
+            let other = braces(g, [do_(g, call(g, jf(g, "not_field"), [r, ex(g, EMut(var(g, "others"))), var(g, "k")]))], None)
+            arms.push(ast.Arm { pat: pat(g, PWild), guard: None, body: other })
+            let next = call(g, jf(g, "field_at"), [r, ex(g, EMut(var(g, "want"))), text(g, table)])
+            let ints = te(g, TyName("List", [te(g, TyName("Int", []))]))
+            let lets2 = [
+                var_(g, "others", Some(ints), ex(g, EList([]))),
+                var_(g, "got", None, num(g, 0)),
+                var_(g, "twice", None, num(g, 0)),
+                var_(g, "want", None, num(g, -1)),
+                var_(g, "k", None, next),
+            ]
+            let loop = ast.Stmt { desc: SWhile(ex(g, EBin(Lt, var(g, "k"), num(g, 1000))), ast.Block { stmts: [do_(g, ex(g, EMatch(var(g, "k"), arms))), assign(g, "k", next)], tail: None, span: g.sp }), span: g.sp }
+            let check = do_(g, call(g, jf(g, "all_there"), [r, ex(g, EBin(BitAnd, var(g, "got"), num(g, need))), num(g, need)]))
+            let once = do_(g, call(g, jf(g, "all_there"), [r, var(g, "twice"), num(g, 0)]))
+            Ok((block(down + lets + lets2 + [loop, check, once] + up, call(g, "Some", [ex(g, EStruct(n, g.sp, inits))])), g))
+        },
+        TNamed(n, args) if g.enums.contains(n) => {
+            let ed = g.enums[n]
+            let env = ed.generics.zip(args)
+            let table = match key_table(ed.variants.map(|v| v.name)) {
+                Some(x) if ed.variants.len() < 1000 => x,
+                _ => { return Err(unsupported(g, quoted(g, t))) },
+            }
+            let mut arms: List[ast.Arm] = []
+            let closed = do_(g, call(g, jf(g, "closed"), [r]))
+            for (i, vr) in ed.variants.with_index() {
+                let ts = fields_of(g, env, vr.payload)?
+                let body = if ts.is_empty() {
+                    call(g, "Some", [ex(g, EField(var(g, n), vr.name, g.sp))])
+                } else if ts.len() == 1 {
+                    let (get, part, g2) = getter(g, ts[0])?
+                    g = g2
+                    let made = call(g, "Some", [ex(g, EMethod(var(g, n), vr.name, g.sp, [if part { try_(g, var(g, "p")) } else { var(g, "p") }]))])
+                    braces(g, [let_(g, "p", call(g, get, [r])), closed], Some(made))
+                } else {
+                    let (ss, es, g2) = read_items(g, ts)?
+                    g = g2
+                    braces(g, ss + [closed], Some(call(g, "Some", [ex(g, EMethod(var(g, n), vr.name, g.sp, es))])))
+                }
+                arms.push(ast.Arm { pat: pat(g, PInt(if ts.is_empty() { i } else { i + 1000 })), guard: None, body })
+            }
+            arms.push(ast.Arm { pat: pat(g, PWild), guard: None, body: braces(g, [do_(g, call(g, jf(g, "lost"), [r]))], Some(none)) })
+            let made = ex(g, EMatch(call(g, jf(g, "variant_at"), [r, text(g, table)]), arms))
+            Ok((if round { block(down + [let_(g, "made", made)] + up, var(g, "made")) } else { block([], made) }, g))
+        },
+        _ => Err(unsupported(g, quoted(g, t))),
+    }
+}
+
+// An array of exactly these, into `p0`, `p1`, ..., and what they are then.
+fn read_items(g0: Gen, ts: List[types.Ty]) -> Result[(List[ast.Stmt], List[ast.Expr], Gen), Fail] {
+    let mut g = g0
+    let mut ss: List[ast.Stmt] = []
+    let mut es: List[ast.Expr] = []
+    for (i, a) in ts.with_index() {
+        let (get, part, g2) = getter(g, a)?
+        g = g2
+        ss.push(do_(g, call(g, jf(g, "item_next"), [reader_arg(g), ex(g, EBool(i == 0))])))
+        ss.push(let_(g, "p{i}", call(g, get, [reader_arg(g)])))
+        es.push(if part { try_(g, var(g, "p{i}")) } else { var(g, "p{i}") })
+    }
+    ss.push(do_(g, call(g, jf(g, "items_end"), [reader_arg(g)])))
+    Ok((ss, es, g))
+}
+
+// The body of `json.decode$N`, of `s`: `other` is what it does when the
+// text is not read the short way.
+fn json_read(g: Gen, t: types.Ty, other: ast.Expr) -> Result[(ast.Block, Gen), Fail] {
+    let (get, part, g) = getter(g, t)?
+    let start = var_(g, "r", None, call(g, jf(g, "started_at"), [var(g, "s")]))
+    let x = let_(g, "x", call(g, get, [reader_arg(g)]))
+    let read = call(g, jf(g, "all_read"), [var(g, "r")])
+    let good = ex(g, EIf(read, only(g, if part { if_some(g, var(g, "x"), ok(g, var(g, "y")), other) } else { ok(g, var(g, "x")) }), Some(other)))
+    Ok((ast.Block { stmts: [start, x], tail: Some(good), span: g.sp }, g))
+}
+
 // ---------- SQL rows ----------
 
 // The helper suffix for a column type, if `t` is one.
@@ -2159,6 +2427,28 @@ fn concrete(t: types.Ty) -> Bool {
     }
 }
 
+// The functions of the modules `deps` that are reached by their names alone:
+// no method, and none the compiler itself calls.
+fn plain_fns(items: List[ast.Item], deps: List[Str]) -> Map[Str, Bool] {
+    let mut of: Map[Str, Bool] = map()
+    for d in deps {
+        of[d] = true
+    }
+    let mut out: Map[Str, Bool] = map()
+    if deps.is_empty() {
+        return out
+    }
+    for i in items {
+        match i {
+            IFn(d) if of.contains(module_of(d.name)) && d.test.is_none() && d.convert.is_none() && d.export.is_none() && d.konst.is_none() && !d.params.any(|p| p.name == "self") => {
+                out[d.name] = false
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
 // What expanding a checked program gives: its items with every use pointed
 // at its conversion and the conversions added, the problems, and the id the
 // next expression can have.
@@ -2180,7 +2470,12 @@ pub struct Expanded {
 // result is checking a new program; the uses keep their ids, which `c`
 // knows. A method used as a value is the one exception: its use is in the
 // closure the checker wrote for it, which the result keeps.
-pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: List[Str], proto: Option[Str], grpc: Option[Str], shape: Option[Str], items: List[ast.Item], c: typecheck.Checked, convs: Map[Str, Conv]) -> Option[Expanded] {
+//
+// `deps`: the modules of the program's dependencies. A function of theirs
+// that nothing names keeps its uses as they are, since a unit of a
+// dependency has only what is called (lower.lower_unit): a package may then
+// hold the conversions of hundreds of types, and a program pays for its own.
+pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: List[Str], proto: Option[Str], grpc: Option[Str], shape: Option[Str], items: List[ast.Item], c: typecheck.Checked, convs: Map[Str, Conv], deps: List[Str] = []) -> Option[Expanded] {
     let mut structs: Map[Str, ast.StructDecl] = map()
     let mut enums: Map[Str, ast.EnumDecl] = map()
     // the prelude's types too: Result is an enum like any other
@@ -2249,12 +2544,22 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
     let fn_names = json_fns + yaml_fns + toml_fns + proto_fns + row_fns.flat_map(|ns| ns) + (shape_of.map(|n| [n]) ?? []) + ["default"]
     let mut raw: List[(Int, ast.Expr)] = []
     let mut at = 0
+    // the dependencies' functions, whether something names each, and where
+    // the expressions of each with a use are in `raw`
+    let mut named_fn = plain_fns(items, deps)
+    let mut spans: List[(Str, Int, Int)] = []
     for i in items {
+        let start = raw.len()
         let mut stack = walk.roots(i)
         while !stack.is_empty() {
             let e = walk.next(mut stack)
             let keep = match e.desc {
-                EVar(n) => fn_names.contains(n),
+                EVar(n) => {
+                    if named_fn.contains(n) {
+                        named_fn[n] = true
+                    }
+                    fn_names.contains(n)
+                },
                 EMethod(_, "call" | "call_within" | "send_message" | "recv_message" | "all" | "one", _, _) | EField(..) => true,
                 _ => false,
             }
@@ -2263,6 +2568,24 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
             }
             at = at + 1
         }
+        match i {
+            IFn(d) if raw.len() > start && named_fn.contains(d.name) => spans.push((d.name, start, raw.len())),
+            _ => {},
+        }
+    }
+    let unused = spans.filter(|x| !named_fn[x.0])
+    if !unused.is_empty() {
+        let mut kept: List[(Int, ast.Expr)] = []
+        let mut k = 0
+        for (i, x) in raw.with_index() {
+            while k < unused.len() && i >= unused[k].2 {
+                k = k + 1
+            }
+            if k == unused.len() || i < unused[k].1 {
+                kept.push(x)
+            }
+        }
+        raw = kept
     }
     let mut uses: List[ast.Expr] = []
     // the calls inside method values, each with the place of the value's
@@ -2680,6 +3003,13 @@ fn convert(g0: Gen, m: Str, holds: Str, n: Str, e: ast.Expr, c: typecheck.Checke
                 Some((_, g2)) => { g = g2 },
                 None => {},
             }
+            // and straight from it
+            let from_text = call(g, jf(g, "from_text"), [var(g, "s"), var(g, from)])
+            let read = if !encode && text_ && g.vt == "Value" { json_read(g, t, from_text).ok() } else { None }
+            match read {
+                Some((_, g2)) => { g = g2 },
+                None => {},
+            }
             let item = if let Some((body, _)) = direct {
                 fn_item(g, w, [param(g, "x", written_t)], str_t, body)
             } else if encode && text_ {
@@ -2687,8 +3017,10 @@ fn convert(g0: Gen, m: Str, holds: Str, n: Str, e: ast.Expr, c: typecheck.Checke
                 let text_fn = if !plain(g, t) { "write" } else if g.fallible { "node_text" } else { "stringify" }
                 let ret = if g.fallible { written(g, TNamed("Result", [TStr, TStr])) ?? te(g, TyUnit) } else { str_t }
                 fn_item(g, w, [param(g, "x", written_t)], ret, only(g, call(g, jf(g, text_fn), [call(g, to, [var(g, "x")])])))
+            } else if let Some((body, _)) = read {
+                fn_item(g, w, [param(g, "s", str_t)], rt, body)
             } else if text_ {
-                fn_item(g, w, [param(g, "s", str_t)], rt, only(g, call(g, jf(g, "from_text"), [var(g, "s"), var(g, from)])))
+                fn_item(g, w, [param(g, "s", str_t)], rt, only(g, from_text))
             } else if encode {
                 let body = if plain(g, t) { call(g, to, [var(g, "x")]) } else { call(g, jf(g, "value_of_parts"), [call(g, to, [var(g, "x")])]) }
                 fn_item(g, w, [param(g, "x", written_t)], value_t, only(g, body))

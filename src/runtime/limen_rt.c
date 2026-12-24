@@ -713,10 +713,12 @@ W_RT char *w_strdup(const char *c) { char *p = strdup(c); if (!p) w_oom(); retur
 W_RT char *w_strndup(const char *c, size_t n) { char *p = strndup(c, n); if (!p) w_oom(); return p; }
 W_RT void w_leakcheck(void) {
   w_kept_release();
+  int check = getenv("LIMEN_LEAKCHECK") != NULL;
 #ifndef LIMEN_ONE
   w_stop_release();
+  if (check) w_bl_settle();
 #endif
-  if (getenv("LIMEN_LEAKCHECK")) fprintf(stderr, "limen-leakcheck: %lld live\n", (long long)w_live());
+  if (check) fprintf(stderr, "limen-leakcheck: %lld live\n", (long long)w_live());
 }
 /* `limen test --coverage`: the test binary marks where each statement it
    runs starts (cgen.ml), as hit[i] for the place at[2i] (a file in files)
@@ -8499,6 +8501,8 @@ W_RT void w_block_free(WBlock *b) {
   if (b->res) Str_drop(b->res);
   free(b);
 }
+/* Calls that a cancelled task left to the pool and that have not returned. */
+static int w_bl_left;
 /* The job's variable goes out of scope, normally or unwinding (generated
    code declares it with this cleanup): freed, unless a cancelled task leaves
    it while C still runs it, in which case the pool frees it when C returns.
@@ -8511,7 +8515,7 @@ W_RT void w_block_end(void *p) {
   if (b->pooled) {
     pthread_mutex_lock(&w_bl_mu);
     int running = b->state == 0;
-    if (running) b->state = 2;
+    if (running) { b->state = 2; w_bl_left++; }
     pthread_mutex_unlock(&w_bl_mu);
     if (running) return;
   }
@@ -8528,6 +8532,20 @@ W_RT WStr *w_block_str(WBlock *b) {
   return s;
 }
 #ifndef LIMEN_ONE /* the blocking-call pool: the WebAssembly build has its own (end of this file) */
+/* For the leak check at the end of the program: what a call was lent lives
+   until C returns, and that is no leak, so give the calls left behind time
+   to end. Not for ever: one may never return. */
+W_RT void w_bl_settle(void) {
+  int64_t until = w_real_ns() + (int64_t)30 * 1000000000;
+  for (;;) {
+    pthread_mutex_lock(&w_bl_mu);
+    int left = w_bl_left;
+    pthread_mutex_unlock(&w_bl_mu);
+    if (!left || w_real_ns() > until) return;
+    struct timespec t = { 0, 1000000 };
+    nanosleep(&t, NULL);
+  }
+}
 static void w_bl_next_heavy(void);
 W_RT void *w_bl_thread(void *arg) {
   (void)arg;
@@ -8554,7 +8572,7 @@ W_RT void *w_bl_thread(void *arg) {
     if (wanted) b->run(b);   /* a task may have been cancelled before its turn came */
     pthread_mutex_lock(&w_bl_mu);
     if (heavy) w_bl_next_heavy();
-    if (b->state == 2) { pthread_mutex_unlock(&w_bl_mu); w_block_free(b); pthread_mutex_lock(&w_bl_mu); continue; }
+    if (b->state == 2) { pthread_mutex_unlock(&w_bl_mu); w_block_free(b); pthread_mutex_lock(&w_bl_mu); w_bl_left--; continue; }
     b->state = 1;
     WFiber *f = b->f;
     int claimed = w_tok_claim(&b->tok, 0);

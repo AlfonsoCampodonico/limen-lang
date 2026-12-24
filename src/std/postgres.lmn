@@ -950,6 +950,51 @@ pub fn using[T](pool: Chan[Db], body: fn(Db) -> Result[T, IoError]) -> Result[T,
     body(db)
 }
 
+// For tests: a new, empty database on the server at `address`, whose own
+// address `body` gets. It is dropped when `body` ends, also by a panic, with
+// what is still connected to it. The user of `address` must be allowed to
+// make databases. A database that a killed test left behind is dropped by a
+// later call, a day after. What goes wrong here is a panic, so that the test
+// fails.
+pub fn scratch(net: Net, rand: Rand, address: Str, body: fn(Str), weak_login: Bool = false) {
+    let why = |what: Str, e: IoError| "postgres.scratch: {what}: {e.message()}"
+    let db = match connect(net, rand, address, weak_login) {
+        Ok(db) => db,
+        Err(e) => panic(why("connecting to the server for tests", e)),
+    }
+    defer db.close()
+    // the server's clock and random numbers: a test's `rand` gives the same
+    // ones on every run
+    let made = raw("SELECT 'limen_test_' || extract(epoch FROM now())::bigint || '_' || replace(gen_random_uuid()::text, '-', '') AS name")
+    let name = match db.query_one(made) {
+        Ok(row) => row.flat_map(|r| r.text("name")) ?? "",
+        Err(e) => panic(why("naming a database", e)),
+    }
+    match db.exec(raw("CREATE DATABASE {ident(name).text}")) {
+        Ok(_) => {},
+        Err(e) => panic(why("making a database", e)),
+    }
+    defer {
+        let _ = db.exec(raw("DROP DATABASE {ident(name).text} WITH (FORCE)"))
+    }
+    let old = "SELECT datname AS name FROM pg_database WHERE datname ~ '^limen_test_[0-9]+_[0-9a-f]+$' AND split_part(datname, '_', 3)::bigint < extract(epoch FROM now()) - 86400"
+    for r in db.query(raw(old)) ?? [] {
+        let _ = db.exec(raw("DROP DATABASE IF EXISTS {ident(r.text("name") ?? "").text} WITH (FORCE)"))
+    }
+    body(with_database(address, name))
+}
+
+// `address` with another database in it.
+fn with_database(address: Str, name: Str) -> Str {
+    let (place, options) = match address.index_of("?") {
+        Some(i) => (address.slice(0, i), address.slice(i, address.len())),
+        None => (address, ""),
+    }
+    let host = (place.index_of("://") ?? -3) + 3
+    let end = place.slice(host, place.len()).index_of("/").map(|i| host + i) ?? place.len()
+    "{place.slice(0, end)}/{name}{options}"
+}
+
 fn give_back(pool: Chan[Db], db: Db) {
     let whole = (db.state)() == ready()
     if !whole {
