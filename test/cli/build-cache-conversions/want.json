@@ -1,0 +1,54 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "run": [
+        "limen",
+        "build",
+        "main.lmn",
+        "-o",
+        "one"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "exit": 0
+    },
+    {
+      "name": "the conversions of a type are in one object, not one for each module that uses them",
+      "run": [
+        "sh",
+        "-c",
+        "for f in own-cache/*.o; do if nm $f | grep -qE ' [tT] _?wm4_json_to_value_[0-9a-f]{12}$'; then echo $f; fi; done | wc -l | tr -d ' '"
+      ],
+      "stdout": "1\n"
+    },
+    {
+      "write": {
+        "main.lmn": "use json\nuse shapes\n\nfn main(root: Root) {\n    let p = shapes.Point { x: 2, name: \"n\" }\n    root.stdout.print(shapes.show(p))\n    root.stdout.print(json.stringify(json.to_value([p])))\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "build",
+        "main.lmn",
+        "-o",
+        "two"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "exit": 0
+    },
+    {
+      "name": "an edit to a module that uses them compiles none again",
+      "run": [
+        "sh",
+        "-c",
+        "for f in own-cache/*.o; do if nm $f | grep -qE ' [tT] _?wm4_json_to_value_[0-9a-f]{12}$'; then echo $f; fi; done | wc -l | tr -d ' '; ./two"
+      ],
+      "stdout": "1\n{\"x\":2,\"name\":\"n\"}\n[{\"x\":2,\"name\":\"n\"}]\n"
+    }
+  ]
+}
