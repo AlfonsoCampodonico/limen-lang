@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "blocking-left-at-exit.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "6\n",
+  "stderr": "",
+  "exit": 0
+}
