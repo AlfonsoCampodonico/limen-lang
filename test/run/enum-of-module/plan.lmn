@@ -1,0 +1,10 @@
+// Two enums with variants of the same names.
+pub enum Arith {
+    Add,
+    Num(Int),
+}
+
+pub enum Fn {
+    Add,
+    Num(Str),
+}

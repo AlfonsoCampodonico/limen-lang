@@ -713,6 +713,20 @@ fn pat(mut st: State, cx: Context, locals: List[Str], p: ast.Pat) -> ast.Pat {
     match p.desc {
         PVariant(Some(q), v, ps) => {
             let ps = pats(mut st, cx, locals, ps)
+            // `geo.Shape.Rect(w, h)`
+            if let Some((a, en)) = split_qualified(q) {
+                if !is_module(cx, locals, a) {
+                    unknown_module(mut st, a, p.span)
+                    return p
+                }
+                if let Some(m) = cx.mods.get(a) {
+                    let found = member(mut st, m, en, p.span)
+                    if found.is_none() {
+                        no_member(mut st, m, en, p.span)
+                    }
+                    return { p with desc: PVariant(Some(qual(m, en)), v, ps) }
+                }
+            }
             let q = if is_module(cx, locals, q) {
                 match cx.mods.get(q) {
                     Some(m) => match variant_enum(m, v) {
@@ -1065,6 +1079,15 @@ fn own_enum(cx: Context, locals: List[Str], name: Str) -> Bool {
     }
 }
 
+// The module and the enum `a.en` names, for `a.en.Variant`.
+fn module_enum(cx: Context, a: Str, en: Str) -> Option[(Module, ast.EnumDecl)] {
+    let m = cx.mods.get(a)?
+    match m.members.get(en) {
+        Some(IEnum(d)) => Some((m, d)),
+        _ => None,
+    }
+}
+
 fn own_refined(cx: Context, n: Str) -> Bool {
     match cx.own.get(n) {
         Some(IType(a)) => a.refine.is_some(),
@@ -1244,6 +1267,15 @@ fn method(mut st: State, cx: Context, locals: List[Str], e: ast.Expr, r: ast.Exp
                 },
             }
         },
+        // `geo.Shape.Rect(1, 2)`, which says the enum too
+        EField(ast.Expr { desc: EVar(a), .. }, en, esp) if is_module(cx, locals, a) && module_enum(cx, a, en).is_some() => match module_enum(cx, a, en) {
+            Some((m, d)) => {
+                let _ = member(mut st, m, d.name, esp)
+                let args = exprs(mut st, cx, locals, args)
+                set(e, EMethod({ r with desc: EVar(qual(m, d.name)) }, name, nsp, args))
+            },
+            None => e,
+        },
         EVar(en) if own_enum(cx, locals, en) => {
             let args = exprs(mut st, cx, locals, args)
             set(e, EMethod({ r with desc: EVar(qual(cx.module, en)) }, name, nsp, args))
@@ -1347,6 +1379,14 @@ fn field(mut st: State, cx: Context, locals: List[Str], e: ast.Expr, r: ast.Expr
         EVar("platform") if (name == "os" || name == "arch") && !locals.contains("platform") => {
             let f = st.node(EVar("$platform_" + name), r.span)
             set(e, ECall(f, []))
+        },
+        // `geo.Shape.Dot`, which says the enum too
+        EField(ast.Expr { desc: EVar(a), .. }, en, esp) if is_module(cx, locals, a) && module_enum(cx, a, en).is_some() => match module_enum(cx, a, en) {
+            Some((m, d)) => {
+                let _ = member(mut st, m, d.name, esp)
+                set(e, EField({ r with desc: EVar(qual(m, d.name)) }, name, nsp))
+            },
+            None => e,
         },
         EVar(en) if own_enum(cx, locals, en) => set(e, EField({ r with desc: EVar(qual(cx.module, en)) }, name, nsp)),
         _ => {

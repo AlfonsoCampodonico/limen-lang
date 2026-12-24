@@ -1,0 +1,17 @@
+use geo
+
+fn f(s: geo.Shape) -> Int {
+    match s {
+        geo.Shape.Circle => 1,
+        geo.Nope.Dot => 2,
+        geo.Point.Dot => 3,
+        other.Shape.Dot => 4,
+        _ => 5,
+    }
+}
+
+fn main(root: Root) {
+    let _ = geo.Hidden.Dot
+    let _ = geo.Shape.Circle
+    let _ = geo.Nope.Dot
+}
