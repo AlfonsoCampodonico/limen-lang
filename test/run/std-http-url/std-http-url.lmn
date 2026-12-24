@@ -12,7 +12,7 @@ fn main(root: Root) -> Result[(), IoError] {
             for _ in urls {
                 match l.accept() {
                     Ok(c) => {
-                        let _ = http.serve_stream(c, |r, c| http.write_response(c, http.text(200, "{r.path} {http.find_header(r.headers, "host") ?? "-"}")))
+                        let _ = http.serve_stream(c, |r, c| http.write_response(c, http.text(200, "{r.path} {(r.header("host") ?? "-").replace(":{port}", ":PORT")}")))
                     },
                     Err(_) => (),
                 }
