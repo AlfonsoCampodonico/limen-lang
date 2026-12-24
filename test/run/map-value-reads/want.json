@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "map-value-reads.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Item { name: \"item 1\", tags: [\"t1\", \"u1\"], n: 1 } item 100\nItem { name: \"item 2\", tags: [\"t2\", \"u2\"], n: 2 } false\nItem { name: \"item 3\", tags: [\"t3\", \"u3\"], n: 3 } Item { name: \"item 3\", tags: [\"t3\", \"u3\", \"more\"], n: 7 }\n[\"t4\", \"u4\"] true\nitem 55 [\"t66\", \"u66\"]\nitem 3u3 t1 5\nItem { name: \"item 2\", tags: [\"t2\", \"u2\"], n: 2 }\nErr(\"key \\\"k9\\\" is not in the map\")\nitem 7 0\n",
+  "stderr": "",
+  "exit": 0
+}

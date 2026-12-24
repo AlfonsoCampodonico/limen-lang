@@ -743,6 +743,14 @@ fn part_of(mut self: Cg, r: ir.Rhs) -> (Str, types.Ty) {
             (e, self.variants_of(ety)[k].1[i])
         },
         Use(x) => (self.atom(x), ir.atom_ty(x)),
+        Prim("map_at", t, [m, k], sp) => {
+            let n = self.cname(t)
+            let v = match t {
+                TMap(_, v) => v,
+                _ => panic("part_of"),
+            }
+            ("(*{n}_slot({self.atom(m)}, {self.atom(k)}, {self.where(sp)}))", v)
+        },
         _ => panic("part_of"),
     }
 }
@@ -1609,6 +1617,16 @@ fn rhs_into(mut self: Cg, ind: Str, dst: Str, t: types.Ty, r: ir.Rhs) {
                     self.tls = true
                     self.set(ind, dst, "w_quic({sock}, {op}, {id}, {level}, {x1}, {x2}, {x3})")
                 },
+                ("limen_quic_seal", [keys, pn, from, at, n, buf]) => {
+                    self.tls = true
+                    self.set(ind, dst, "w_quic_seal({keys}, {pn}, {from}, {at}, {n}, {buf})")
+                },
+                ("limen_quic_open", [keys, d, from, at, end, largest, phase]) => {
+                    self.tls = true
+                    self.set(ind, dst, "w_quic_open({keys}, {d}, {from}, {at}, {end}, {largest}, {phase})")
+                },
+                ("limen_udp_conn_train" | "limen_udp_peer_train", [sock, b, n]) => self.set(ind, dst, "w_udp_train({sock}, {b}, {n})"),
+                ("limen_udp_same", [a, b]) => self.set(ind, dst, "w_udp_same({a}, {b})"),
                 ("limen_handle_acquire" | "limen_handle_release" | "limen_handle_close", [id]) => self.set(ind, dst, "({hd})\{ w_{cs.sym.slice("limen_".len(), cs.sym.len())}({id}) }"),
                 _ => panic("cgen: runtime helper " + cs.sym),
             }
@@ -3854,7 +3872,7 @@ fn contents(self: Cg, t: types.Ty) -> List[types.Ty] {
 // `call_c` set `tls`).
 pub fn uses_openssl(r: ir.Rhs) -> Bool {
     match r {
-        CallC(cs, _, _, _) => cs.lib == "limen" && ["limen_crypto", "limen_quic_conn", "limen_quic_listener"].contains(cs.sym),
+        CallC(cs, _, _, _) => cs.lib == "limen" && ["limen_crypto", "limen_quic_conn", "limen_quic_listener", "limen_quic_seal", "limen_quic_open"].contains(cs.sym),
         Prim("cap_get" | "cap_start_tls" | "cap_connect_tls" | "cap_trusting" | "cap_presenting" | "cap_on_tls", _, _, _) => true,
         Prim("cap_offering", TCap("Net"), _, _) => true,
         _ => false,

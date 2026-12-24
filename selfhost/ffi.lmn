@@ -274,6 +274,12 @@ fn runtime_fns() -> List[(Str, List[CTy], CTy)] {
         ("limen_crypto", [Int, Bytes, Bytes, Bytes, Bytes], Bytes),
         ("limen_quic_conn", [Cap("UdpConn"), Int, Int, Int, Bytes, Bytes, Bytes], Bytes),
         ("limen_quic_listener", [Cap("UdpListener"), Int, Int, Int, Bytes, Bytes, Bytes], Bytes),
+        // packets and trains of them (src/std/quic.lmn)
+        ("limen_quic_seal", [Bytes, Int, Int, Int, Int, Bytes], Bytes),
+        ("limen_quic_open", [Bytes, Bytes, Int, Int, Int, Int, Int], Bytes),
+        ("limen_udp_conn_train", [Cap("UdpConn"), Bytes, Int], Bytes),
+        ("limen_udp_peer_train", [Cap("UdpPeer"), Bytes, Int], Bytes),
+        ("limen_udp_same", [Cap("UdpPeer"), Cap("UdpPeer")], Int),
         ("limen_fs_dir", [Cap("Fs"), Str], Str),
         ("limen_conn_idle", [Cap("Conn")], Int),
         ("limen_eprint", [Str], Unit),
@@ -325,7 +331,7 @@ pub fn of_decl(d: ast.FnDecl, structs: Map[Str, ast.StructDecl]) -> Result[CSig,
         TyName("Str", []) => (Some(Str), errs),
         TyName("Bytes", []) => (Some(Bytes), errs),
         TyName("Handle", []) => (Some(Handle), errs),
-        TyName("UdpConn" | "UdpListener" | "Fs" | "Conn", []) if f.lib == "limen" && f.trusted => match te.desc {
+        TyName("UdpConn" | "UdpListener" | "UdpPeer" | "Fs" | "Conn", []) if f.lib == "limen" && f.trusted => match te.desc {
             TyName(n, _) => (Some(Cap(n)), errs),
             _ => (None, errs),
         },
