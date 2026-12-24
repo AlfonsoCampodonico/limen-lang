@@ -28,6 +28,7 @@
 // `qpack`). What it does not: server push (deprecated in practice, and never
 // asked for), priorities (ignored), CONNECT, and datagrams.
 use arena
+use hpack
 use http
 use http2
 use qpack
@@ -1154,4 +1155,511 @@ pub fn finish(self: Call, trailers: List[http.Header] = []) -> Result[(), IoErro
         self.server.timed(self.stream).write(frame(1, qpack.encode(fields))).map_error(gone)?
     }
     self.stream.finish()
+}
+
+// ---------- raw handlers ----------
+
+// `serve_raw` is `http2.serve_raw` over HTTP/3, for the same handlers: they
+// count every allocation, and answer without waiting. A connection's requests
+// are answered by the task that reads them, one after another, where
+// `serve_forever` starts a task for each: a handler that waits holds up the
+// requests behind it on the same connection. The answers to all that came
+// together go out together.
+//
+//   fn app(r: http2.Raw, mut out: http2.Reply) {
+//       out.send(200, "text/plain", "hello, {r.path()}")
+//   }
+//
+//   let e = http3.server().serve_raw(l, |r, mut out: http2.Reply| app(r, mut out))
+//
+// Requests are read as strictly as `serve_forever` reads them, and their
+// bodies whole.
+pub fn serve_raw(self: Server, l: Endpoint, handler: fn(http2.Raw, mut http2.Reply)) -> IoError {
+    let never: Chan[()] = channel(0)
+    match self.serve_raw_until(l, never, handler) {
+        Ok(_) => Failed("http3: the listener is closed"),
+        Err(e) => e,
+    }
+}
+
+// `serve_until` for a raw handler.
+pub fn serve_raw_until(self: Server, l: Endpoint, stop: Chan[()], handler: fn(http2.Raw, mut http2.Reply)) -> Result[(), IoError] {
+    let point = { l.point with max_conns: self.max_conns, max_streams: self.max_streams, end_code: no_error() }
+    point.serve_direct_until(stop, self.stop_ms, |mut d: quic.Direct| raw_conn(self, mut d, handler))
+}
+
+// A connection served by one task.
+struct Quick {
+    server: Server,
+    // the requests that did not come whole in one packet, by stream
+    coming: Map[Int, Coming],
+    // the client's one-way streams, and the kinds it opened
+    lines: Map[Int, Line],
+    kinds: List[Int],
+    // the first stream refused after a GOAWAY
+    refuse: Int,
+    // where an answer is put together
+    out: Bytes,
+}
+
+struct Coming {
+    msg: Reading,
+    request: http2.Request,
+    // what its content-length says, -1 without one
+    length: Int,
+    body: Bytes,
+}
+
+struct Line {
+    kind: Int,
+    buf: Bytes,
+    ctl: Control,
+}
+
+fn no_reading() -> Reading {
+    Reading { buf: bytes([]), left: 0, begun: false, done: false, over: false, head: [], trailers: [], size: 0, out: More }
+}
+
+fn raw_conn(server: Server, mut d: quic.Direct, shared: fn(http2.Raw, mut http2.Reply)) {
+    let Some(ctl) = d.open_uni() else {
+        return
+    }
+    d.write(ctl, hello())
+    d.give_up_after(server.wait_ms)
+    // the connection's own, as `http.serve_raw` has it
+    let handler = |r: http2.Raw, mut out: http2.Reply| shared(r, mut out)
+    let mut q = Quick { server, coming: map(), lines: map(), kinds: [], refuse: 1 << 62, out: bytes([]) }
+    let mut more = true
+    while more {
+        for (id, b) in d.asked() {
+            quick_whole(mut q, mut d, id, b, handler)
+        }
+        for id in d.readable() {
+            if id & 1 == 1 {
+                continue
+            }
+            if id & 2 == 2 {
+                quick_line(mut q, mut d, id)
+            } else {
+                quick_more(mut q, mut d, id, handler)
+            }
+        }
+        if d.stopping() {
+            if q.refuse == 1 << 62 {
+                q.refuse = d.next_id()
+                d.write(ctl, frame(7, quic.varint(q.refuse)))
+            }
+            if d.settled() {
+                return
+            }
+        }
+        more = d.turn()
+    }
+}
+
+// A request that came whole: most have no body, so are one HEADERS frame, and
+// read in one pass.
+fn quick_whole(mut q: Quick, mut d: quic.Direct, id: Int, b: Bytes, handler: fn(http2.Raw, mut http2.Reply)) {
+    let n = b.len()
+    let mut from = 0
+    if n > 2 && b[0] == 1 {
+        if b[1] == n - 2 && n < 66 {
+            from = 2
+        } else if b[1] >> 6 == 1 && (b[1] & 63) << 8 + b[2] == n - 3 {
+            from = 3
+        }
+    }
+    if from == 0 || id >= q.refuse {
+        q.coming[id] = Coming { msg: { no_reading() with buf: b, over: true }, request: http2.new_request("", "", [], bytes([])), length: -1, body: bytes([]) }
+        return quick_pieces(mut q, mut d, id, handler)
+    }
+    match quick_request(b, from, n) {
+        Ok((r, length)) if length <= 0 => quick_answer(mut q, mut d, id, r, handler),
+        Ok(_) => d.refuse(id, message_error()),
+        Err(why) => if why == malformed_head() { d.refuse(id, message_error()) } else { d.close(decompression_failed(), "http3: {why}") },
+    }
+}
+
+fn malformed_head() -> Str {
+    "not the head of a request"
+}
+
+// The head of the request whose block is `b` from `from` to `to`, and its
+// content-length (-1 without one): `request_of`, with no list between.
+fn quick_request(b: Bytes, from: Int, to: Int) -> Result[(http2.Request, Int), Str] {
+    let mut method = ""
+    let mut path = ""
+    let mut scheme = ""
+    let mut authority = ""
+    let mut host = ""
+    let mut headers: List[http.Header] = []
+    let mut cookies: List[Str] = []
+    let mut length = -1
+    let mut wrong = false
+    let mut plain = false
+    let mut total = 0
+    let mut at = qpack.start(b, from, to)?
+    while at < to {
+        let (f, next) = qpack.field(b, at, to)?
+        at = next
+        total = total + f.name.len() + f.value.len() + 32
+        if total > 262144 {
+            return Err("qpack: the header list is larger than 262144 bytes")
+        }
+        match f.kind {
+            Method => {
+                wrong = wrong || plain || method != ""
+                method = f.value
+            },
+            Path => {
+                wrong = wrong || plain || path != ""
+                path = f.value
+            },
+            Scheme => {
+                wrong = wrong || plain || scheme != ""
+                scheme = f.value
+            },
+            Authority => {
+                wrong = wrong || plain || authority != ""
+                authority = f.value
+            },
+            Cookie => {
+                // a client may send each cookie in a field of its own
+                plain = true
+                add_cookie(mut cookies, f.value)
+            },
+            Length => {
+                plain = true
+                let n = length_of([(f.name, f.value)])
+                wrong = wrong || n < 0 || (length >= 0 && n != length)
+                length = n
+                headers.push(http.Header { name: f.name, value: f.value })
+            },
+            Plain => {
+                plain = true
+                if f.name == "host" {
+                    wrong = wrong || (host != "" && host != f.value)
+                    host = f.value
+                }
+                headers.push(http.Header { name: f.name, value: f.value })
+            },
+            Wrong => { wrong = true },
+            Nothing => {},
+        }
+    }
+    if authority == "" {
+        authority = host
+    }
+    if wrong || method == "" || scheme == "" || (!path.starts_with("/") && path != "*") || authority == "" || (host != "" && host != authority) {
+        return Err(malformed_head())
+    }
+    if !cookies.is_empty() {
+        headers.push(http.Header { name: "cookie", value: cookies.join("; ") })
+    }
+    Ok(({ http2.new_request(method, path, headers, bytes([])) with scheme, authority }, length))
+}
+
+// Apart, so that a head with no cookies makes no list of them.
+fn add_cookie(mut cookies: List[Str], value: Str) {
+    cookies.push(value)
+}
+
+// What came on the stream of a request that did not come whole.
+fn quick_more(mut q: Quick, mut d: quic.Direct, id: Int, handler: fn(http2.Raw, mut http2.Reply)) {
+    let (b, last) = match d.read(id) {
+        Ok(x) => x,
+        Err(_) => {
+            // the client gave it up
+            q.coming.remove(id)
+            return d.refuse(id, request_cancelled())
+        },
+    }
+    if !q.coming.contains(id) {
+        q.coming[id] = Coming { msg: no_reading(), request: http2.new_request("", "", [], bytes([])), length: -1, body: bytes([]) }
+    }
+    let had = q.coming[id].msg.buf
+    q.coming[id].msg.buf = if had.is_empty() { b } else { had + b }
+    q.coming[id].msg.over = last
+    quick_pieces(mut q, mut d, id, handler)
+}
+
+fn quick_pieces(mut q: Quick, mut d: quic.Direct, id: Int, handler: fn(http2.Raw, mut http2.Reply)) {
+    if id >= q.refuse {
+        // safe to send again on another connection
+        q.coming.remove(id)
+        return d.refuse(id, request_rejected())
+    }
+    let Some(taken) = q.coming.get(id) else {
+        return
+    }
+    q.coming.remove(id)
+    let mut c = taken
+    let most = q.server.max_body.value()
+    while true {
+        c.msg = advance(c.msg)
+        match c.msg.out {
+            More => {
+                q.coming[id] = c
+                return
+            },
+            Wrong(code, why) => { return d.close(code, "http3: {why}") },
+            Fields(fs) if !c.msg.begun => {
+                let Ok((r, length)) = request_of(fs) else {
+                    return d.refuse(id, message_error())
+                }
+                c.msg.begun = true
+                c.request = r
+                c.length = length
+            },
+            Fields(fs) => {
+                if fs.any(|f| f.0.starts_with(":") || !field_name(f.0) || !field_value(f.1)) {
+                    return d.refuse(id, message_error())
+                }
+                c.msg.done = true
+            },
+            Data(b) => {
+                if c.length >= 0 && c.msg.size > c.length {
+                    return d.refuse(id, message_error())
+                }
+                if c.msg.size <= most && c.length <= most {
+                    c.body.push_all(b)
+                } else {
+                    let r = c.request
+                    return quick_answer(mut q, mut d, id, r, |_r, mut out: http2.Reply| out.send(413, "text/plain; charset=utf-8", "the request body is too large\n"))
+                }
+            },
+            End => {
+                if !c.msg.begun || (c.length >= 0 && c.msg.size != c.length) {
+                    return d.refuse(id, message_error())
+                }
+                let r = { c.request with body: c.body }
+                return quick_answer(mut q, mut d, id, r, handler)
+            },
+        }
+    }
+}
+
+// What came on a one-way stream of the client's.
+fn quick_line(mut q: Quick, mut d: quic.Direct, id: Int) {
+    let mut one = q.lines.get(id) ?? Line { kind: -1, buf: bytes([]), ctl: control() }
+    let (b, last) = match d.read(id) {
+        Ok(x) => x,
+        Err(_) => {
+            // giving up one that is needed is as bad as ending it
+            return if one.kind >= 0 { d.close(closed_critical(), "http3: the client closed a stream it needs") } else { d.refuse(id, no_error()) }
+        },
+    }
+    let mut rest = b
+    if one.kind < 0 {
+        one.buf.push_all(b)
+        match quic.varint_at(one.buf, 0) {
+            Some((k, at)) => {
+                if k == 1 || (k <= 3 && q.kinds.contains(k)) {
+                    return d.close(creation_error(), "http3: the client opened a stream it may not")
+                }
+                if k > 3 {
+                    // of a kind nobody knows
+                    q.lines.remove(id)
+                    return d.refuse(id, creation_error())
+                }
+                q.kinds.push(k)
+                one.kind = k
+                rest = one.buf.slice(at, one.buf.len())
+                one.buf = bytes([])
+            },
+            None => { rest = bytes([]) },
+        }
+    }
+    // with no dynamic table, QPACK's streams have nothing to say
+    if one.kind == 0 && !rest.is_empty() {
+        one.ctl = control_frames(one.ctl, rest, true)
+        if one.ctl.code != 0 {
+            return d.close(one.ctl.code, "http3: {one.ctl.why}")
+        }
+    }
+    if last {
+        q.lines.remove(id)
+        return if one.kind >= 0 { d.close(closed_critical(), "http3: the client closed a stream it needs") } else { d.refuse(id, no_error()) }
+    }
+    q.lines[id] = one
+}
+
+fn quick_answer(mut q: Quick, mut d: quic.Direct, id: Int, r: http2.Request, handler: fn(http2.Raw, mut http2.Reply)) {
+    let raw = http2.raw(r)
+    let reply = match catch(|| http2.ask(raw, handler)) {
+        Ok(a) => a,
+        Err(msg) => {
+            if q.server.log_panics {
+                limen_eprint(http.panic_line(r.method, r.path, msg))
+            }
+            http2.ask(raw, |_r, mut out: http2.Reply| out.send(500, "text/plain; charset=utf-8", "internal error\n"))
+        },
+    }
+    let (status, content_type, headers, body, trailers) = reply.parts()
+    let none = status == 204 || status == 304
+    let n = if none || r.method == "HEAD" { 0 } else { body.len() }
+    q.out.truncate(0)
+    q.out.push(1)
+    q.out.push(64)
+    q.out.push(0)
+    q.out.push(0)
+    q.out.push(0)
+    put_status(mut q.out, status)
+    if content_type != "" {
+        put_type(mut q.out, content_type)
+    }
+    put_fields(mut q.out, headers)
+    if !none && trailers.is_empty() && (content_type != "" || http.find_header(headers, "content-length").is_none()) {
+        // content-length, the static table's field 4
+        q.out.push(84)
+        put_digits(mut q.out, body.len())
+    }
+    put_size(mut q.out, 0)
+    if n > 0 {
+        q.out.push(0)
+        put_varint(mut q.out, n)
+    }
+    if n > 1024 && trailers.is_empty() {
+        // as it is, in no copy
+        d.reply(id, q.out, body.to_bytes())
+        q.out = bytes([])
+        return
+    }
+    if n > 0 {
+        q.out.push_all(body.to_bytes())
+    }
+    if !trailers.is_empty() {
+        let at = q.out.len()
+        q.out.push(1)
+        q.out.push(64)
+        q.out.push(0)
+        q.out.push(0)
+        q.out.push(0)
+        put_fields(mut q.out, trailers)
+        put_size(mut q.out, at)
+    }
+    d.reply(id, q.out, bytes([]))
+}
+
+// The HEADERS frame at `at` ends where `out` does: write its size in the two
+// bytes kept for that, or in four.
+fn put_size(mut out: Bytes, at: Int) {
+    let n = out.len() - at - 3
+    if n < 16384 {
+        out[at + 1] = 64 | n >> 8
+        out[at + 2] = n & 255
+        return
+    }
+    let block = out.slice(at + 3, out.len())
+    out.truncate(at + 1)
+    put_varint(mut out, n)
+    out.push_all(block)
+}
+
+fn put_varint(mut out: Bytes, n: Int) {
+    if n < 64 {
+        out.push(n)
+    } else if n < 16384 {
+        out.push(64 | n >> 8)
+        out.push(n & 255)
+    } else {
+        out.push_all(quic.varint(n))
+    }
+}
+
+// `:status` in a header block.
+fn put_status(mut out: Bytes, status: Int) {
+    match status {
+        200 => out.push(217),
+        304 => out.push(218),
+        404 => out.push(219),
+        503 => out.push(220),
+        204 => {
+            out.push(255)
+            out.push(1)
+        },
+        _ => {
+            // the name of the static table's field 24
+            out.push(95)
+            out.push(9)
+            put_digits(mut out, status)
+        },
+    }
+}
+
+// `content-type`: whole when the static table has it, else after its name,
+// that of the table's field 44.
+fn put_type(mut out: Bytes, v: Str) {
+    let i = match v {
+        "text/plain" => 53,
+        "application/json" => 46,
+        "text/html; charset=utf-8" => 52,
+        "application/javascript" => 45,
+        "text/css" => 51,
+        "image/png" => 50,
+        _ => 0,
+    }
+    if i > 0 {
+        out.push(192 | i)
+        return
+    }
+    out.push(95)
+    out.push(29)
+    put_text(mut out, v)
+}
+
+// Header fields as literals that name nothing in a table.
+fn put_fields(mut out: Bytes, hs: List[http.Header]) {
+    for h in hs {
+        if h.name == "content-type" {
+            put_type(mut out, h.value)
+            continue
+        }
+        let n = h.name.len()
+        if n < 7 {
+            out.push(32 | n)
+        } else {
+            out.push(39)
+            put_rest(mut out, n - 7)
+        }
+        out.push_all(h.name.to_bytes())
+        put_text(mut out, h.value)
+    }
+}
+
+// A string of a header block, as it is.
+fn put_text(mut out: Bytes, s: Str) {
+    let n = s.len()
+    if n < 127 {
+        out.push(n)
+    } else {
+        out.push(127)
+        put_rest(mut out, n - 127)
+    }
+    out.push_all(s.to_bytes())
+}
+
+// What of a string's length its first byte has no room for.
+fn put_rest(mut out: Bytes, n: Int) {
+    let mut rest = n
+    while rest >= 128 {
+        out.push(rest & 127 | 128)
+        rest = rest >> 7
+    }
+    out.push(rest)
+}
+
+// A string that is `n` in decimal.
+fn put_digits(mut out: Bytes, n: Int) {
+    let mut unit = 1
+    let mut size = 1
+    while n / unit >= 10 {
+        unit = unit * 10
+        size = size + 1
+    }
+    out.push(size)
+    while unit > 0 {
+        out.push(48 + n / unit % 10)
+        unit = unit / 10
+    }
 }

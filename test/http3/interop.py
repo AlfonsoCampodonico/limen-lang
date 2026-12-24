@@ -108,15 +108,16 @@ async def main(limen):
         subprocess.run([limen, "build", os.path.join(HERE, "peer.lmn"), "-o", exe], check=True, stdout=subprocess.DEVNULL)
         env = dict(os.environ, SSL_CERT_FILE=CA)
         grants = ["--grant", "net=127.0.0.1/udp", "--grant", "listen=127.0.0.1/udp", "--grant", "fs=%s:ro" % os.path.realpath(TLS)]
-        server = subprocess.Popen([exe] + grants + ["--", "serve"], env=env, stdout=subprocess.PIPE, text=True)
-        try:
-            port = int(server.stdout.readline())
-            for cipher in (CipherSuite.AES_128_GCM_SHA256, CipherSuite.AES_256_GCM_SHA384, CipherSuite.CHACHA20_POLY1305_SHA256):
-                await as_client(port, cipher)
-            server.terminate()
-            ok("the server stops when told", server.wait(30) == 0, server.returncode)
-        finally:
-            server.kill()
+        for how in ("serve", "serve-raw"):
+            server = subprocess.Popen([exe] + grants + ["--", how], env=env, stdout=subprocess.PIPE, text=True)
+            try:
+                port = int(server.stdout.readline())
+                for cipher in (CipherSuite.AES_128_GCM_SHA256, CipherSuite.AES_256_GCM_SHA384, CipherSuite.CHACHA20_POLY1305_SHA256):
+                    await as_client(port, cipher)
+                server.terminate()
+                ok(how + " stops when told", server.wait(30) == 0, server.returncode)
+            finally:
+                server.kill()
         await as_server(exe, env, grants)
 
 
