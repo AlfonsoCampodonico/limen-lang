@@ -333,6 +333,7 @@ static NSString *ui_key(UIKey *k) {
 @property NSArray<NSString *> *lines;     // the menu's
 @property LimenPaper *paper;              // the field and its ground, while there
 @property LimenEdit *edit;
+@property UIView *none;                   // in place of the phone's keyboard
 @property NSArray<NSString *> *takes, *keys;
 @property NSInteger from, to;             // what the program has selected, in bytes
 @property NSString *was;                  // the field's text as last said or given
@@ -552,6 +553,12 @@ static NSArray<UIMenuElement *> *ui_menu(NSArray<NSString *> *f, NSUInteger *i, 
 
 // While the field is there it has the keyboard, also after a tap beside it.
 - (BOOL)canBecomeFirstResponder { return !self.off && !self.edit; }
+// It hears a keyboard that is there. The phone's own is for the field: a menu
+// that opens would bring it up here too.
+- (UIView *)inputView {
+  if (!self.none) self.none = [[UIView alloc] init];
+  return self.none;
+}
 - (void)focus {
   if (!self.window || self.off) return;
   if (!self.edit) { if (!self.isFirstResponder) [self becomeFirstResponder]; return; }
@@ -757,6 +764,7 @@ static NSArray<UIMenuElement *> *ui_menu(NSArray<NSString *> *f, NSUInteger *i, 
     const UiKey *k = ui_key_named(key);
     UIButtonConfiguration *c = UIButtonConfiguration.grayButtonConfiguration;
     c.contentInsets = NSDirectionalEdgeInsetsMake(0, 8, 0, 8);
+    c.titleLineBreakMode = NSLineBreakByClipping;   // on one line
     c.baseForegroundColor = UIColor.labelColor;
     if (k && k->icon) {
       c.image = [UIImage systemImageNamed:@(k->icon)];
