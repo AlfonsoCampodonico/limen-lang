@@ -13,6 +13,10 @@ fn main(root: Root) -> Result[(), IoError] {
     for word in ["next 0", "next 1", "die", "after it died"] {
         out.print("{redis.using(pool, |c| c.run(["ECHO", word]))}")
     }
+    // a connection the server closes while it waits in the pool
+    out.print("{redis.using(pool, |c| c.run(["ECHO", "last"]))}")
+    root.clock.sleep(100ms)
+    out.print("{redis.using(pool, |c| c.run(["ECHO", "after a restart"]))}")
     // the same on a connection of one's own
     let c = redis.connect(root.net, address)?
     let _ = group g until root.clock.after(100ms) {

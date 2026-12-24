@@ -20,6 +20,12 @@
 // `redis.using(pool, |c| ...)` lends one to each request.
 use secret
 
+// The runtime's look at a connection nobody is reading: 1 while it is open
+// and the server has sent nothing.
+foreign "limen" {
+    fn limen_conn_idle(c: Conn) -> Int
+}
+
 // One connection.
 pub struct Client {
     conn: Conn,
@@ -304,7 +310,8 @@ pub fn using[T](pool: Chan[Client], body: fn(Client) -> Result[T, IoError]) -> R
         },
     }
     defer give_back(pool, c)
-    if c.is_cut() {
+    if c.is_cut() || limen_conn_idle(c.conn) != 1 {
+        c.conn.close()
         c = (c.again)()?
     }
     body(c)
