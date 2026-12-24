@@ -276,6 +276,7 @@ fn runtime_fns() -> List[(Str, List[CTy], CTy)] {
         ("limen_quic_listener", [Cap("UdpListener"), Int, Int, Int, Bytes, Bytes, Bytes], Bytes),
         ("limen_eprint", [Str], Unit),
         ("limen_hold", [Int], Unit),
+        ("limen_yield", [], Unit),
         ("limen_arena_open", [], Unit),
         ("limen_arena_close", [], Unit),
         ("limen_panic_where", [], Str),

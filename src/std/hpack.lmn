@@ -14,11 +14,12 @@
 // in step because every block is decoded in the order it was encoded. The
 // functions return the table as it is after the block; the caller keeps it
 // for the next one. Header fields are (name, value) pairs of byte strings.
+use collections
 
 // The dynamic table of one direction, and its limits.
 pub struct Table {
     // the entries, newest first
-    entries: List[(Str, Str)],
+    entries: collections.Deque[(Str, Str)],
     // the sum of their sizes: name and value bytes, plus 32 for each
     size: Int,
     // the most `size` may be
@@ -33,12 +34,12 @@ pub struct Table {
 // An empty table whose maximum size, and the most a size update may set,
 // is `max` bytes (HTTP/2's default is 4096).
 pub fn table(max: Int = 4096) -> Table {
-    Table { entries: [], size: 0, max, limit: max, announce: [] }
+    Table { entries: collections.deque(), size: 0, max, limit: max, announce: [] }
 }
 
 // The table's entries, newest first.
 pub fn entries(self: Table) -> List[(Str, Str)] {
-    self.entries
+    self.entries.to_list()
 }
 
 // The sum of the entries' sizes: name and value bytes, plus 32 for each.
@@ -68,25 +69,23 @@ fn entry_size(name: Str, value: Str) -> Int {
 
 // `t` with the oldest entries evicted until `room` more bytes fit.
 fn fit(t: Table, room: Int) -> Table {
-    let mut entries = t.entries
-    let mut size = t.size
-    while !entries.is_empty() && size + room > t.max {
-        let last = entries[entries.len() - 1]
-        size = size - entry_size(last.0, last.1)
-        entries = entries.take(entries.len() - 1)
+    let mut r = t
+    while r.size + room > r.max && let Some((name, value)) = r.entries.pop_back() {
+        r.size = r.size - entry_size(name, value)
     }
-    Table { entries, size, max: t.max, limit: t.limit, announce: t.announce }
+    r
 }
 
 // `t` with a field added as its newest entry, after evicting what it
 // needs; a field larger than the whole table empties it and is not added.
 fn add(t: Table, name: Str, value: Str) -> Table {
     let n = entry_size(name, value)
-    let r = fit(t, n)
-    if n > r.max {
-        return r
+    let mut r = fit(t, n)
+    if n <= r.max {
+        r.entries.push_front((name, value))
+        r.size = r.size + n
     }
-    Table { entries: [(name, value)] + r.entries, size: r.size + n, max: r.max, limit: r.limit, announce: r.announce }
+    r
 }
 
 // The field at `index` (1 to 61: the static table, then the dynamic one).
@@ -113,7 +112,6 @@ pub fn decode(t: Table, block: Bytes, max_list: Int = 262144) -> Result[(List[(S
     let mut total = 0
     let mut at = 0
     let n = block.len()
-    let huff = huff_decoder()
     while at < n {
         let b = block[at]
         let mut got: Option[(Str, Str)] = None
@@ -142,13 +140,13 @@ pub fn decode(t: Table, block: Bytes, max_list: Int = 262144) -> Result[(List[(S
             let (i, p) = int_at(block, at, if indexing { 6 } else { 4 })?
             let mut q = p
             let name = if i == 0 {
-                let (s, p2) = str_at(block, q, huff)?
+                let (s, p2) = str_at(block, q)?
                 q = p2
                 s
             } else {
                 (field_at(tab, i)?).0
             }
-            let (value, p3) = str_at(block, q, huff)?
+            let (value, p3) = str_at(block, q)?
             if indexing {
                 tab = add(tab, name, value)
             }
@@ -199,7 +197,7 @@ fn int_at(b: Bytes, at: Int, prefix: Int) -> Result[(Int, Int), Str] {
 
 // A string literal starting at `at`, decoded from Huffman if it is in it,
 // and where what follows it starts.
-fn str_at(b: Bytes, at: Int, huff: HuffDecoder) -> Result[(Str, Int), Str] {
+fn str_at(b: Bytes, at: Int) -> Result[(Str, Int), Str] {
     if at >= b.len() {
         return Err("hpack: a string is missing")
     }
@@ -209,7 +207,7 @@ fn str_at(b: Bytes, at: Int, huff: HuffDecoder) -> Result[(Str, Int), Str] {
         return Err("hpack: a string is cut short")
     }
     let raw = b.slice(p, p + n)
-    let s = if huffman { huff_decode(raw, huff)? } else { raw.to_str() }
+    let s = if huffman { huff_decode(raw)? } else { raw.to_str() }
     Ok((s, p + n))
 }
 
@@ -223,58 +221,65 @@ fn str_at(b: Bytes, at: Int, huff: HuffDecoder) -> Result[(Str, Int), Str] {
 // With `huffman`, each string is Huffman coded unless that is longer.
 // Names go as they are given: HTTP/2 wants them in lower case.
 pub fn encode(t: Table, fields: List[(Str, Str)], huffman: Bool = true, index: Bool = true) -> (Bytes, Table) {
-    let mut out: List[Int] = []
+    let mut out = bytes([])
     let mut tab = t
     for m in tab.announce {
         put_int(mut out, 32, 5, m)
     }
     tab.announce = []
-    let codes = if huffman { huff_codes() } else { [] }
-    let lens = if huffman { huff_lens() } else { [] }
-    let st = static_table()
-    for f in fields {
-        let (name, value) = f
-        let whole = find(st, tab.entries, |e| e.0 == name && e.1 == value)
+    for (name, value) in fields {
+        let (named, whole) = find(tab, name, value)
         if whole > 0 {
             put_int(mut out, 128, 7, whole)
         } else {
-            let named = find(st, tab.entries, |e| e.0 == name)
             if index {
                 put_int(mut out, 64, 6, named)
             } else {
                 put_int(mut out, 0, 4, named)
             }
             if named == 0 {
-                put_str(mut out, name, codes, lens)
+                put_str(mut out, name, huffman)
             }
-            put_str(mut out, value, codes, lens)
+            put_str(mut out, value, huffman)
             if index {
                 tab = add(tab, name, value)
             }
         }
     }
-    (bytes(out), tab)
+    (out, tab)
 }
 
-// The index of the first field `p` holds for, in the static table and then
-// the dynamic one; 0 for none.
-fn find(st: List[(Str, Str)], dynamic: List[(Str, Str)], p: fn((Str, Str)) -> Bool) -> Int {
-    for i in 0..<st.len() {
-        if p(st[i]) {
-            return i + 1
+// The index of the first field called `name`, and that of the first which
+// has this value too, in the static table and then the dynamic one; 0 for
+// none.
+fn find(t: Table, name: Str, value: Str) -> (Int, Int) {
+    let st = static_table()
+    let mut named = static_names().get(name) ?? 0
+    // the fields of one name are together in the static table
+    let mut i = named
+    while i > 0 && i <= st.len() && st[i - 1].0 == name {
+        if st[i - 1].1 == value {
+            return (named, i)
+        }
+        i = i + 1
+    }
+    for i in 0..<t.entries.len() {
+        if let Some(e) = t.entries.get(i) && e.0 == name {
+            let at = st.len() + i + 1
+            if named == 0 {
+                named = at
+            }
+            if e.1 == value {
+                return (named, at)
+            }
         }
     }
-    for i in 0..<dynamic.len() {
-        if p(dynamic[i]) {
-            return st.len() + i + 1
-        }
-    }
-    0
+    (named, 0)
 }
 
 // Append `n` as an integer with a `prefix`-bit prefix, in a first byte
 // whose other bits are `flags`.
-fn put_int(mut out: List[Int], flags: Int, prefix: Int, n: Int) {
+fn put_int(mut out: Bytes, flags: Int, prefix: Int, n: Int) {
     let mask = (1 << prefix) - 1
     if n < mask {
         out.push(flags | n)
@@ -289,23 +294,25 @@ fn put_int(mut out: List[Int], flags: Int, prefix: Int, n: Int) {
     out.push(rest)
 }
 
-// Append a string literal: Huffman coded when `codes` is given and that is
-// no longer (as RFC 7541's examples do), else as it is.
-fn put_str(mut out: List[Int], s: Str, codes: List[Int], lens: List[Int]) {
-    let raw = s.bytes()
-    if !codes.is_empty() && !raw.is_empty() {
-        let bits = raw.fold(0, |a, c| a + lens[c])
+// Append a string literal: with `huffman`, Huffman coded when that is no
+// longer (as RFC 7541's examples do), else as it is.
+fn put_str(mut out: Bytes, s: Str, huffman: Bool) {
+    let raw = s.to_bytes()
+    if huffman && !raw.is_empty() {
+        let lens = huff_lens()
+        let mut bits = 0
+        for i in 0..<raw.len() {
+            bits = bits + lens[raw[i]]
+        }
         let n = (bits + 7) / 8
         if n <= raw.len() {
             put_int(mut out, 128, 7, n)
-            huff_encode(mut out, raw, codes, lens)
+            huff_encode(mut out, raw)
             return
         }
     }
     put_int(mut out, 0, 7, raw.len())
-    for c in raw {
-        out.push(c)
-    }
+    out.push_all(raw)
 }
 
 // ---------- Huffman coding ----------
@@ -313,22 +320,25 @@ fn put_str(mut out: List[Int], s: Str, codes: List[Int], lens: List[Int]) {
 // The Huffman code of a string (RFC 7541, section 5.2), padded to whole
 // bytes: what QPACK, HTTP/3's header compression, shares with HPACK.
 pub fn huffman(s: Str) -> Bytes {
-    let mut out: List[Int] = []
-    huff_encode(mut out, s.bytes(), huff_codes(), huff_lens())
-    bytes(out)
+    let mut out = bytes([])
+    huff_encode(mut out, s.to_bytes())
+    out
 }
 
 // The string whose Huffman code `raw` is.
 pub fn unhuffman(raw: Bytes) -> Result[Str, Str] {
-    huff_decode(raw, huff_decoder())
+    huff_decode(raw)
 }
 
 // Append the Huffman code of `raw`, padded to a whole byte with the high
 // bits of end-of-string (ones).
-fn huff_encode(mut out: List[Int], raw: List[Int], codes: List[Int], lens: List[Int]) {
+fn huff_encode(mut out: Bytes, raw: Bytes) {
+    let codes = huff_codes()
+    let lens = huff_lens()
     let mut acc = 0
     let mut bits = 0
-    for c in raw {
+    for i in 0..<raw.len() {
+        let c = raw[i]
         acc = acc << lens[c] | codes[c]
         bits = bits + lens[c]
         while bits >= 8 {
@@ -342,52 +352,84 @@ fn huff_encode(mut out: List[Int], raw: List[Int], codes: List[Int], lens: List[
     }
 }
 
-// What decoding needs, from the tables below.
-struct HuffDecoder {
-    symbols: List[Int],
-    firsts: List[Int],
-    counts: List[Int],
-    offsets: List[Int],
-}
-
-fn huff_decoder() -> HuffDecoder {
-    HuffDecoder { symbols: huff_symbols(), firsts: huff_firsts(), counts: huff_counts(), offsets: huff_offsets() }
+// For each 8 bits, the symbol whose code they start with and the length of
+// that code, as `symbol << 4 | length`; 0 where the code is longer. The
+// symbols of text have codes of 5 to 8 bits.
+@const
+fn huff_starts() -> List[Int] {
+    let codes = huff_codes()
+    let lens = huff_lens()
+    let mut out: List[Int] = (0..<256).map(|_| 0)
+    for sym in 0..<256 {
+        let more = 8 - lens[sym]
+        if more >= 0 {
+            for i in 0..<(1 << more) {
+                out[(codes[sym] << more) + i] = sym << 4 | lens[sym]
+            }
+        }
+    }
+    out
 }
 
 // The text of a Huffman-coded string. The code is canonical, so a symbol
 // ends where the bits read so far fall among the codes of their length.
 // Padding must be at most 7 bits, all ones; end-of-string inside the
 // string is an error, as RFC 7541 requires.
-fn huff_decode(raw: Bytes, h: HuffDecoder) -> Result[Str, Str] {
-    let mut out: List[Int] = []
-    let mut code = 0
-    let mut len = 0
-    for byte in raw.to_list() {
-        for k in 0..<8 {
-            code = code << 1 | (byte >> (7 - k) & 1)
-            len = len + 1
-            if len >= 5 {
-                let i = code - h.firsts[len]
-                if i >= 0 && i < h.counts[len] {
-                    let sym = h.symbols[h.offsets[len] + i]
-                    if sym == 256 {
-                        return Err("hpack: end-of-string inside a Huffman string")
-                    }
-                    out.push(sym)
-                    code = 0
-                    len = 0
-                }
-            }
+fn huff_decode(raw: Bytes) -> Result[Str, Str] {
+    let starts = huff_starts()
+    let mut out = bytes([])
+    out.reserve(raw.len() + raw.len() / 2)
+    // `bits` bits not decoded yet, the low ones of `acc`
+    let mut acc = 0
+    let mut bits = 0
+    let mut at = 0
+    while true {
+        while bits < 32 && at < raw.len() {
+            acc = acc << 8 | raw[at]
+            bits = bits + 8
+            at = at + 1
         }
+        // the next 8, with ones after the last
+        let next = if bits >= 8 { acc >> (bits - 8) & 255 } else { (acc << (8 - bits) | (255 >> bits)) & 255 }
+        let found = starts[next]
+        let mut len = found & 15
+        let mut sym = found >> 4
+        if len == 0 {
+            (sym, len) = huff_long(acc, bits)
+        }
+        if len == 0 || len > bits {
+            break
+        }
+        if sym == 256 {
+            return Err("hpack: end-of-string inside a Huffman string")
+        }
+        out.push(sym)
+        bits = bits - len
+        acc = acc & ((1 << bits) - 1)
     }
-    if len > 7 || code != (1 << len) - 1 {
+    if bits > 7 || acc != (1 << bits) - 1 {
         return Err("hpack: bad padding at the end of a Huffman string")
     }
-    Ok(bytes(out).to_str())
+    Ok(out.to_str())
+}
+
+// The symbol of a code of 9 to 30 bits that `bits` bits start with, and its
+// length; (0, 0) when they don't hold a whole one.
+fn huff_long(acc: Int, bits: Int) -> (Int, Int) {
+    let firsts = huff_firsts()
+    let counts = huff_counts()
+    for len in 9..<bits.min(30) + 1 {
+        let i = (acc >> (bits - len)) - firsts[len]
+        if i >= 0 && i < counts[len] {
+            return (huff_symbols()[huff_offsets()[len] + i], len)
+        }
+    }
+    (0, 0)
 }
 
 // The code of each symbol (0 to 255, then 256 for end-of-string), RFC 7541
 // Appendix B.
+@const
 fn huff_codes() -> List[Int] {
     [
         0x1ff8,
@@ -651,6 +693,7 @@ fn huff_codes() -> List[Int] {
 }
 
 // The length in bits of each symbol's code.
+@const
 fn huff_lens() -> List[Int] {
     [
         13,
@@ -916,6 +959,7 @@ fn huff_lens() -> List[Int] {
 // The symbols ordered by code: the code is canonical, so the codes of one
 // length are consecutive, from `huff_firsts()[len]`, and the symbols with
 // them start at `huff_offsets()[len]` in this list.
+@const
 fn huff_symbols() -> List[Int] {
     [
         48,
@@ -1178,6 +1222,7 @@ fn huff_symbols() -> List[Int] {
     ]
 }
 
+@const
 fn huff_firsts() -> List[Int] {
     [
         0x0,
@@ -1214,6 +1259,7 @@ fn huff_firsts() -> List[Int] {
     ]
 }
 
+@const
 fn huff_counts() -> List[Int] {
     [
         0,
@@ -1250,6 +1296,7 @@ fn huff_counts() -> List[Int] {
     ]
 }
 
+@const
 fn huff_offsets() -> List[Int] {
     [
         0,
@@ -1288,6 +1335,20 @@ fn huff_offsets() -> List[Int] {
 
 // ---------- the static table (RFC 7541 Appendix A) ----------
 
+// The index of the first field of each name.
+@const
+fn static_names() -> Map[Str, Int] {
+    let mut m: Map[Str, Int] = map()
+    let st = static_table()
+    for i in 0..<st.len() {
+        if !m.contains(st[i].0) {
+            m[st[i].0] = i + 1
+        }
+    }
+    m
+}
+
+@const
 fn static_table() -> List[(Str, Str)] {
     [
         (":authority", ""),

@@ -381,6 +381,17 @@ W_TLS_FN void *w_alloc_k(size_t n, int kind) {
   }
   return h + 1;
 }
+/* rc is -1 and the reference is the caller's: owned from here on, and on the
+   list of what the innermost boundary frees, as a copy would be. Acquire:
+   after what the others did with it before they let go. */
+W_TLS_FN bool w_rc_mine(int64_t *rc) {
+  if (__atomic_load_n(rc, __ATOMIC_ACQUIRE) != -1) return false;
+  __atomic_store_n(rc, 1, __ATOMIC_RELAXED);
+  WHdr *h = (WHdr *)rc - 1;
+  WWorker *w = w_stk_get()->self;
+  if (!h->prev && w && w->current && w->current->catch_top) w_hdr_link(&w->current->catch_top->objs, h);
+  return true;
+}
 /* a buffer owned by an object (list data, map tables): never on a list */
 W_RT void *w_alloc(size_t n) { return w_alloc_k(n, WK_BUF); }
 /* The texts of one long list (Str_split and the like), cut one after another
@@ -3986,6 +3997,18 @@ static void w_rq_put(WWorker *w, WFiber *f) {
   }
 }
 static inline uint32_t w_rq_len(WWorker *w) { return W_LD(&w->rq_tail) - W_LD(&w->rq_head); }
+/* The global queue's next, for a worker whose ring does not empty. Its share
+   of the rest goes behind what the ring holds: one at a time, tasks that a
+   full ring passed on would wait there for seconds while newer ones ran. */
+static WFiber *w_global_some(WWorker *w) {
+  WFiber *f = w_global_pop();
+  if (!f || w_virtual) return f;
+  int64_t n = __atomic_load_n(&w_global_n, __ATOMIC_RELAXED) / W_LD(&w_nworkers), room = W_RQ / 2 - (int64_t)w_rq_len(w);
+  if (n > room) n = room;
+  WFiber *g;
+  while (n-- > 0 && (g = w_global_pop())) w_rq_put(w, g);
+  return f;
+}
 /* Whether tasks wait on something outside the program. Those that wait on a
    descriptor are counted by the worker they start or end the wait on, in
    its own fd_waits, since a counter all of them write would cost every
@@ -4123,23 +4146,41 @@ W_RT WFiber *w_steal(WWorker *me, WWorker *v, int steal_next) {
   return batch[0];
 }
 
+/* The fiber of `w` that stepped aside first (see w_yield): for w, or for a
+   `thief`, which leaves one that has to stay. */
+static WFiber *w_yielded_pop(WWorker *w, bool thief) {
+  if (!W_LD(&w->yielded)) return NULL;
+  while (__atomic_exchange_n(&w->yielded_lock, 1, __ATOMIC_ACQUIRE)) w_cpu_relax();
+  WFiber *f = w->yielded;
+  if (f && thief && f->stays) f = NULL;
+  if (f) { W_ST(&w->yielded, f->next); f->next = NULL; }
+  __atomic_store_n(&w->yielded_lock, 0, __ATOMIC_RELEASE);
+  return f;
+}
 W_RT WFiber *w_find_work(WWorker *w, int steal_next) {
   WFiber *f;
-  /* now and then the global queue first, so it is not starved by a ring
-     that never empties */
+  /* now and then what comes after the ring goes first, each in turn, so
+     that none of it is starved by a ring that never empties */
   if (++w->tick % W_GLOBAL_EVERY == 0) {
-    if ((f = w_global_pop())) return f;
-    if (w_poll_open() && (f = w_poll_net(w, 0))) return f;
+    uint32_t turn = w->tick / W_GLOBAL_EVERY;
+    for (uint32_t i = 0; i < 3; i++) {
+      switch ((turn + i) % 3) {
+      case 0: f = w_global_some(w); break;
+      case 1: f = w_poll_open() ? w_poll_net(w, 0) : NULL; break;
+      default: f = w_yielded_pop(w, false);
+      }
+      if (f) return f;
+    }
   }
   if ((f = w_take(w))) return f;
   if ((f = w_global_pop())) return f;
   /* a worker waiting in the poller has the events, if there are any */
   if (!__atomic_load_n(&w_polling, __ATOMIC_ACQUIRE) && w_poll_open() && (f = w_poll_net(w, 0))) return f;
-  if ((f = w->yielded)) { W_ST(&w->yielded, f->next); f->next = NULL; return f; }
+  if ((f = w_yielded_pop(w, false))) return f;
   int n = W_LD(&w_nworkers);
   for (int k = 1; k < n; k++) {
     WWorker *v = W_LD(&w_workers[(w->id + k) % n]);
-    if (v && (f = w_steal(w, v, steal_next))) return f;
+    if (v && ((f = w_steal(w, v, steal_next)) || (steal_next && (f = w_yielded_pop(v, true))))) return f;
   }
   return NULL;
 }
@@ -4451,22 +4492,29 @@ W_RT void w_park_commit(void *p) {
   }
 }
 W_RT void w_park_now(void) { WFiber *f = w_current(); w_park(w_park_commit, f); }
-/* Step aside: this worker runs what it has queued, then the fiber again.
-   Other workers never take it: generated code may keep the address of a
+/* Step aside: this worker runs what it has queued, then the fiber again. A
+   worker with nothing to do may take it before that, as it may any other,
+   unless the fiber `stays`: generated code may keep the address of a
    thread-local variable (the busy flags of w_share and the like) across a
-   call, so a fiber must not move to another thread where it does not
-   wait. */
+   call, so a fiber must not move to another thread where it does not wait. */
 static void w_yield_after(void *p) {
   WFiber *f = (WFiber *)p;
   WWorker *w = w_self();
-  f->next = w->yielded;
-  W_ST(&w->yielded, f);
+  f->next = NULL;
+  while (__atomic_exchange_n(&w->yielded_lock, 1, __ATOMIC_ACQUIRE)) w_cpu_relax();
+  if (w->yielded) w->yielded_last->next = f; else W_ST(&w->yielded, f);
+  w->yielded_last = f;
+  __atomic_store_n(&w->yielded_lock, 0, __ATOMIC_RELEASE);
+  /* what this worker runs first may take long, and others have nothing to do */
+  if (!w_virtual && (W_LD(&w->runnext) || w_rq_len(w))) w_wake_one();
 }
-W_RT void w_yield(void) {
+static void w_step_aside(bool stays) {
   WWorker *w = w_self();
   if (!w || !w->current || w->current->in_cb || w->current->in_update) return;
+  w->current->stays = stays;
   w_park(w_yield_after, w->current);
 }
+W_RT void w_yield(void) { w_step_aside(false); }
 /* Whether f, just told to wake, was parked, so that the caller now has to
    make it runnable; if not, it will do that itself as it parks. */
 static int w_wake_claim(WFiber *f) {
@@ -5215,7 +5263,7 @@ static void w_spawn_task(WGroup *g, WClo *fn, void (*run)(WTask *), size_t slot,
      time, where the order tasks run in stays exactly start order. */
   if (!w_virtual) {
     WWorker *w = w_self();
-    if (w && w_rq_len(w) >= W_SPAWN_YIELD) w_yield();
+    if (w && w_rq_len(w) >= W_SPAWN_YIELD) w_step_aside(true);
   }
 }
 W_RT void w_spawn(WGroup *g, WClo *fn, void (*run)(WTask *), size_t slot, bool keep) { w_spawn_task(g, fn, run, slot, keep, NULL, NULL); }
@@ -6728,18 +6776,22 @@ W_RT ssize_t w_conn_step(WCap *c, int fd, int wr, char *buf, size_t n, int *dir,
 }
 #endif /* !LIMEN_ONE */
 #if W_HAS_CONNS   /* and in a WebAssembly library, whose connections are JavaScript's */
-/* Park a connection's reader (or writer) until the socket is ready in
-   direction dir: 0 when it is, -1 if another task holds that side, -2 if
-   cancelled. When TLS has to wait on the other side, which that side's
-   task may already be waiting on, it naps briefly instead. */
-W_RT int w_conn_wait(int fd, int own, int dir) { return w_conn_wait_until(fd, own, dir, 0); }
-/* The same with a deadline (0 for none): -4 once it has passed. */
-W_RT int w_conn_wait_until(int fd, int own, int dir, int64_t at) {
-  int wr = w_wait_fd_until(fd, dir, at);
-  if (wr == -1 && dir != own) {
+/* Park a connection's reader (own 0) or writer (own 1) until the socket is
+   ready in direction dir: 0 when it may be, -1 if another task holds that
+   side, -2 if cancelled, -4 once the deadline `at` (0 for none) has passed.
+   In a TLS handshake a writer may have to read, and now and then a reader to
+   write. That side belongs to another task, whose wait must not lose its
+   event to this one, and which may finish the handshake for both, after
+   which no event would come. So this one looks again after a nap, longer
+   each time (*naps counts them) for a peer that takes its time. */
+W_RT int w_conn_wait_until(int fd, int own, int dir, int64_t at, int *naps) {
+  if (dir != own) {
     if (at && w_mono_ns() >= at) return -4;
-    return w_nap(1);
+    int ms = *naps < 6 ? 1 << *naps : 64;
+    ++*naps;
+    return w_nap(ms);
   }
+  int wr = w_wait_fd_until(fd, dir, at);
   return wr == -2 ? -2 : wr == -4 ? -4 : wr < 0 ? -1 : 0;
 }
 W_RT WIo Cap_conn_read(WCap *c) { return Cap_conn_read_until(c, 0, 0); }
@@ -6782,7 +6834,7 @@ static int w_conn_drained(WCap *c, int fd) {
 W_RT WIo Cap_conn_read_until(WCap *c, int64_t at, int64_t ms) {
   int fd = w_sock_enter(c);
   if (fd < 0) return io_err(2, "connection is closed");
-  int held = 0, cancelled = 0;
+  int held = 0, cancelled = 0, naps = 0;
   WIo r;
   char err[300];
   for (;;) {
@@ -6797,7 +6849,7 @@ W_RT WIo Cap_conn_read_until(WCap *c, int64_t at, int64_t ms) {
     }
     if (n == -1 && !w_sock_closing(c)) {
       if (!w_sock_claim(&c->reading, &held)) { r = io_err(2, "another task is already reading this connection"); break; }
-      int wr = w_conn_wait_until(fd, 0, dir, at);
+      int wr = w_conn_wait_until(fd, 0, dir, at, &naps);
       if (wr == -2) { cancelled = 1; break; }
       if (wr == -4) { r = w_timed_out(ms); break; }
       if (wr < 0) { r = io_err(2, "another task is already reading this connection"); break; }
@@ -6816,7 +6868,7 @@ W_RT WIo Cap_conn_write_until(WCap *c, WStr *s, int64_t at, int64_t ms) {
   int fd = w_sock_enter(c);
   if (fd < 0) return io_err(2, "connection is closed");
   int64_t off = 0;
-  int held = 0, cancelled = 0;
+  int held = 0, cancelled = 0, naps = 0;
   WIo r = io_ok(NULL);
   char err[300];
   /* a writer holds the slot from its first byte: a second writer that sent
@@ -6829,7 +6881,7 @@ W_RT WIo Cap_conn_write_until(WCap *c, WStr *s, int64_t at, int64_t ms) {
     if (n >= 0) { off += n; continue; }
     if (n == -1) {
       if (!w_sock_claim(&c->writing, &held)) { r = io_err(2, "another task is already writing this connection"); break; }
-      int wr = w_conn_wait_until(fd, 1, dir, at);
+      int wr = w_conn_wait_until(fd, 1, dir, at, &naps);
       if (wr == -2) { cancelled = 1; break; }
       if (wr == -4) { r = w_timed_out(ms); break; }
       if (wr < 0) { r = io_err(2, "another task is already writing this connection"); break; }
