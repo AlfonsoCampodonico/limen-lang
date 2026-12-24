@@ -1964,6 +1964,7 @@ W_RT void w_ch_wake(WChWait *w);
 W_RT WChan *w_stop_requested(size_t esz);
 W_RT WChan *w_signal_on(WStr *name, size_t esz, const char *where);
 W_RT void w_stop_release(void);
+W_RT void w_bl_settle(void);
 
 /* ---------- releasing what a panic abandoned ---------- */
 
