@@ -154,7 +154,8 @@ struct Scan {
 fn by_hand(cs: ffi.CSig) -> Option[eval_value.Value] {
     match cs.sym {
         "limen_hash_blocks" | "limen_big_mul" | "limen_big_div" if cs.trusted => Some(VBytes(bytes([]))),
-        "limen_crc32" if cs.trusted => Some(VInt(-1)),
+        "limen_crc32" | "limen_float_digits" | "limen_float_exponent" if cs.trusted => Some(VInt(-1)),
+        "limen_fs_dir" if cs.trusted => Some(VText("")),
         _ => None,
     }
 }

@@ -14,6 +14,7 @@ use url
 // no authority a program lacks.
 foreign "limen" {
     fn limen_eprint(s: Str)
+    fn limen_conn_idle(c: Conn) -> Int
 }
 
 pub struct Header {
@@ -794,6 +795,11 @@ fn target(text: Str) -> Result[Target, IoError] {
 // A response's status line and headers, and the bytes read after them.
 fn read_status(c: Conn) -> Result[(Response, Str), IoError] {
     let (text, end) = read_head(c, "", None)? ?? { return Err(bad("connection closed before the response")) }
+    status_of(text, end)
+}
+
+// The same, of a head that was read, which ends at `end` in `text`.
+fn status_of(text: Str, end: Int) -> Result[(Response, Str), IoError] {
     let h = parse_head(text, end)?
     let parts = text.slice(0, h.line).split(" ")
     if parts.len() < 2 || !parts[0].starts_with("HTTP/") {
@@ -809,9 +815,16 @@ fn read_status(c: Conn) -> Result[(Response, Str), IoError] {
 // The body of `resp`, the first bytes already in `rest`, passed to `f`
 // piece by piece as it arrives; it stops early once `stop` is true.
 fn read_body[T](c: Conn, method: Str, resp: Response, rest: Str, init: T, f: fn(T, Str) -> T, stop: fn(T) -> Bool) -> Result[T, IoError] {
+    let (acc, _) = read_body_rest(c, method, resp, rest, init, f, stop)?
+    Ok(acc)
+}
+
+// `read_body`, and what came after the body: None when it was not read to an
+// end that the response itself marks.
+fn read_body_rest[T](c: Conn, method: Str, resp: Response, rest: Str, init: T, f: fn(T, Str) -> T, stop: fn(T) -> Bool) -> Result[(T, Option[Str]), IoError] {
     let status = resp.status
     if method == "HEAD" || status == 204 || status == 304 || (status >= 100 && status < 200) {
-        return Ok(init)
+        return Ok((init, if status < 200 { None } else { Some(rest) }))
     }
     let length = content_length(resp.headers)?
     match transfer_codings(resp.headers) {
@@ -823,38 +836,27 @@ fn read_body[T](c: Conn, method: Str, resp: Response, rest: Str, init: T, f: fn(
             // RFC 9112 6.3: chunked last means chunked; anything else runs
             // until the server closes
             if codings.len() > 0 && codings[codings.len() - 1] == "chunked" {
-                let (acc, _) = read_chunked(c, rest, -1, init, f, stop, None)?
-                return Ok(acc)
+                let (acc, left) = read_chunked(c, rest, -1, init, f, stop, None)?
+                let done = !stop(acc)
+                return Ok((acc, if done { Some(left) } else { None }))
             }
-            read_to_end(c, rest, init, f, stop)
+            Ok((read_to_end(c, rest, init, f, stop)?, None))
         },
         None => match length {
             Some(n) => {
-                let (acc, _) = read_sized(c, rest, n, init, f, stop, None)?
-                Ok(acc)
+                let (acc, left) = read_sized(c, rest, n, init, f, stop, None)?
+                let done = !stop(acc)
+                Ok((acc, if done { Some(left) } else { None }))
             },
-            None => read_to_end(c, rest, init, f, stop),
+            None => Ok((read_to_end(c, rest, init, f, stop)?, None)),
         },
     }
 }
 
 // Connect for `url` and send the request; the connection, ready for the response.
 fn send_request(net: Net, method: Str, url: Str, headers: List[Header], body: Str) -> Result[Conn, IoError] {
-    let u = target(url)?
-    if !is_token(method) {
-        return Err(bad("the method is not a token"))
-    }
-    if !u.path.bytes().all(|b| b > 32 && b != 127) {
-        return Err(bad("the URL path holds a space or control character"))
-    }
-    let mut all = [Header { name: "Host", value: u.host }, Header { name: "Connection", value: "close" }]
-    for h in headers {
-        all.push(h)
-    }
-    check_whole(all)?
-    let sent = message("{method} {u.path} HTTP/1.1", all, "", body, false)
-    // It speaks HTTP/1.1, so it offers no protocol by ALPN whatever net offers.
-    let c = if u.tls { (net.offering([])?).connect_tls(u.addr)? } else { net.connect(u.addr)? }
+    let (u, sent) = written(method, url, headers, body, false)?
+    let c = dial(net, u)?
     match c.write(sent) {
         Ok(_) => Ok(c),
         Err(e) => {
@@ -862,6 +864,32 @@ fn send_request(net: Net, method: Str, url: Str, headers: List[Header], body: St
             Err(e)
         },
     }
+}
+
+// Where a request goes, and its text. Unless `keep`, it asks the server to
+// close the connection after the response.
+fn written(method: Str, url: Str, headers: List[Header], body: Str, keep: Bool) -> Result[(Target, Str), IoError] {
+    let u = target(url)?
+    if !is_token(method) {
+        return Err(bad("the method is not a token"))
+    }
+    if !u.path.bytes().all(|b| b > 32 && b != 127) {
+        return Err(bad("the URL path holds a space or control character"))
+    }
+    let mut all = [Header { name: "Host", value: u.host }]
+    if !keep {
+        all.push(Header { name: "Connection", value: "close" })
+    }
+    for h in headers {
+        all.push(h)
+    }
+    check_whole(all)?
+    Ok((u, message("{method} {u.path} HTTP/1.1", all, "", body, false)))
+}
+
+// It speaks HTTP/1.1, so it offers no protocol by ALPN whatever net offers.
+fn dial(net: Net, u: Target) -> Result[Conn, IoError] {
+    if u.tls { (net.offering([])?).connect_tls(u.addr) } else { net.connect(u.addr) }
 }
 
 // Send a request and pass the response body to `f` piece by piece as it
@@ -949,12 +977,121 @@ pub fn request_lines(net: Net, method: Str, url: Str, headers: List[Header], bod
 // decompressed, up to 64 MB, with that header and Content-Length left out
 // of the response, since they describe the bytes sent and not the body.
 pub fn request(net: Net, method: Str, url: Str, headers: List[Header] = [], body: Str = "") -> Result[Response, IoError] {
-    let mut all = headers
-    if find_header(headers, "Accept-Encoding").is_none() {
-        all.push(Header { name: "Accept-Encoding", value: "gzip" })
-    }
-    let (r, text) = request_fold(net, method, url, all, body, "", |a, s| a + s)?
+    let (r, text) = request_fold(net, method, url, encodings(headers), body, "", |a, s| a + s)?
     decoded(Response { status: r.status, headers: r.headers, body: text })
+}
+
+// `headers`, asking for a gzip body unless they say what to ask for.
+fn encodings(headers: List[Header]) -> List[Header] {
+    if find_header(headers, "Accept-Encoding").is_some() { headers } else { headers + [Header { name: "Accept-Encoding", value: "gzip" }] }
+}
+
+// ---------- connections kept open ----------
+
+// Makes requests and keeps their connections open for the next ones to the
+// same servers, which then wait for no TCP or TLS handshake. Make one with
+// `client(net)`. Copies of it share the connections, and tasks may use it at
+// once: a connection carries one request at a time.
+pub struct Client {
+    net: Net,
+    // an idle connection to a server, and one put back
+    take: fn(Str) -> Option[Conn],
+    give: fn(Str, Conn),
+}
+
+// How many idle connections a client keeps.
+fn max_idle() -> Int {
+    16
+}
+
+// A client for the servers that `net` allows.
+pub fn client(net: Net) -> Client {
+    let idle: Chan[(Str, Conn)] = channel(max_idle())
+    let give = |server: Str, c: Conn| select {
+        idle.send((server, c)) => (),
+        // enough of them
+        _ => c.close(),
+    }
+    Client {
+        net,
+        take: |server| {
+            for _ in 0..<max_idle() {
+                let next = select {
+                    x = idle.recv() => x,
+                    _ => None,
+                }
+                let Some((s, c)) = next else {
+                    return None
+                }
+                if s != server {
+                    give(s, c)
+                } else if limen_conn_idle(c) == 1 {
+                    return Some(c)
+                } else {
+                    // the server closed it in the meantime
+                    c.close()
+                }
+            }
+            None
+        },
+        give,
+    }
+}
+
+// As the function `request`, on a connection that an earlier request to that
+// server left open when there is one. A server may close such a connection
+// just as the request leaves: then a request that may be sent twice (any but
+// a POST and a PATCH) goes out again on a new one.
+pub fn request(self: Client, method: Str, url: Str, headers: List[Header] = [], body: Str = "") -> Result[Response, IoError] {
+    let (u, text) = written(method, url, encodings(headers), body, true)?
+    let server = if u.tls { "https://" + u.addr } else { u.addr }
+    if let Some(c) = (self.take)(server) {
+        match self.exchange(c, server, method, text, true)? {
+            Some(r) => { return decoded(r) },
+            None => if ["POST", "PATCH"].contains(method) {
+                return Err(bad("connection closed before the response"))
+            },
+        }
+    }
+    match self.exchange(dial(self.net, u)?, server, method, text, false)? {
+        Some(r) => decoded(r),
+        None => Err(bad("connection closed before the response")),
+    }
+}
+
+pub fn get(self: Client, url: Str) -> Result[Response, IoError] {
+    self.request("GET", url)
+}
+
+pub fn post(self: Client, url: Str, content_type: Str, body: Str) -> Result[Response, IoError] {
+    self.request("POST", url, [Header { name: "Content-Type", value: content_type }], body)
+}
+
+// Send the request `text` on `c` and read the response, then keep `c` for the
+// next one if it can be. None when the connection was `used` before and ended
+// with no answer.
+fn exchange(self: Client, c: Conn, server: Str, method: Str, text: Str, used: Bool) -> Result[Option[Response], IoError] {
+    let mut kept = false
+    defer if !kept {
+        c.close()
+    }
+    let start = match c.write(text) {
+        Ok(_) => c.read(),
+        Err(e) => Err(e),
+    }
+    let first = match start {
+        Err(_) | Ok("") if used => { return Ok(None) },
+        Ok("") => { return Err(bad("connection closed before the response")) },
+        _ => start?,
+    }
+    let (data, end) = read_head(c, first, None)? ?? { return Ok(None) }
+    let (resp, rest) = status_of(data, end)?
+    let (whole, left) = read_body_rest(c, method, resp, rest, "", |a, s| a + s, |_| false)?
+    if left == Some("") && data.starts_with("HTTP/1.1") && !has_token(resp.headers, "Connection", "close") {
+        kept = true
+        (self.give)(server, c)
+    }
+    Ok(Some({ resp with body: whole }))
 }
 
 fn max_decoded() -> Int {
@@ -1616,6 +1753,21 @@ pub fn header(self: Raw, name: Str) -> Option[Str] {
     None
 }
 
+// All the headers, in their order.
+pub fn headers(self: Raw) -> List[Header] {
+    let bs = self.text.to_bytes()
+    let mut out: List[Header] = []
+    let mut at = self.heads
+    while at < self.end {
+        let colon = token_end(bs, at, self.end)
+        let stop = field_end(bs, colon, self.end)
+        let (from, to) = trimmed(bs, colon + 1, stop)
+        out.push(Header { name: self.text.slice(at, colon), value: self.text.slice(from, to) })
+        at = stop + 2
+    }
+    out
+}
+
 // Where a raw handler's answer goes: one `send`, `send_with` or
 // `send_message`. A handler that sends nothing, or something that cannot go
 // out (a bad header or status), has 500 sent for it; sending twice panics.
@@ -1797,19 +1949,37 @@ fn flush(c: Conn, mut out: Bytes, limits: Option[Server]) -> Bool {
     if out.len() == 0 {
         return true
     }
-    let sent = write_by(c, out.to_str(), deadline(limits, |s| s.write_ms)).is_ok()
+    let sent = match limits {
+        Some(s) if s.write_ms > 0ms => c.write_within(s.clock, s.write_ms, out.to_str()),
+        _ => c.write(out.to_str()),
+    }.is_ok()
     out = "".to_bytes()
     sent
 }
 
 fn raw_loop(c: Conn, limits: Option[Server], told: Told, handler: fn(Raw, mut Reply), answered: Atomic) -> Int {
+    // All connections share `handler`, and a count of who holds it. This one
+    // is the connection's own, so that each request changes only its count:
+    // one that every processor writes would be the limit of a big machine.
+    let mine = |r: Raw, mut out: Reply| handler(r, mut out)
     let mut out = "".to_bytes()   // answers not sent yet
     while true {
         // the first bytes of a request, as in `conn_loop`
         let first = answered.get() == 0
-        let mut by = if first { deadline(limits, |s| s.head_ms) } else { deadline(limits, |s| s.idle_ms) }
+        let mut by: By = None
         let mut timed = first   // `by` is when this request's head must be in
-        let mut text = match first_bytes(c, by, limits, told, first) {
+        let came = if first {
+            by = deadline(limits, |s| s.head_ms)
+            first_bytes(c, by, limits, told, true)
+        } else if told.is_some() {
+            first_bytes(c, deadline(limits, |s| s.idle_ms), limits, told, false)
+        } else {
+            match limits {
+                Some(s) if s.idle_ms > 0ms => c.read_within(s.clock, s.idle_ms),
+                _ => c.read(),
+            }
+        }
+        let mut text = match came {
             Ok(more) => more,
             Err(_) => "",
         }
@@ -1856,7 +2026,7 @@ fn raw_loop(c: Conn, limits: Option[Server], told: Told, handler: fn(Raw, mut Re
             let head_only = raw.method_is("HEAD")
             let reply = match catch(|| {
                 let mut reply = Reply { out: "".to_bytes(), keep, head_only, sent: false }
-                handler(raw, mut reply)
+                mine(raw, mut reply)
                 reply
             }) {
                 Ok(r) if r.sent => r,
@@ -1911,6 +2081,10 @@ fn raw_body(c: Conn, scan: Scan, mut text: Str, mut at: Int, mut out: Bytes, lim
         }
         return Ok(with_body(scan, text.slice(start, at)))
     }
+    if scan.chunked && let Some((body, end)) = chunks_in(text.to_bytes(), start) {
+        at = end
+        return Ok(with_body(scan, body))
+    }
     if !flush(c, mut out, limits) {
         return Err(bad("the connection failed"))
     }
@@ -1924,6 +2098,47 @@ fn raw_body(c: Conn, scan: Scan, mut text: Str, mut at: Int, mut out: Bytes, lim
     text = after
     at = 0
     Ok(with_body(scan, body))
+}
+
+// The chunked body that starts at `at`, and where it ends, if all of it is in
+// `bs` and it is as plain as most are: no extensions and no trailers. None
+// leaves it to `read_chunked`, which also says what is wrong with one.
+fn chunks_in(bs: Bytes, at: Int) -> Option[(Str, Int)] {
+    let n = bs.len()
+    let mut body = "".to_bytes()
+    let mut p = at
+    while true {
+        let from = p
+        let mut size = 0
+        while p < n && p - from < 9 && bs[p] != 13 {
+            let d = hex.digit(bs[p])
+            if d < 0 {
+                return None
+            }
+            size = size * 16 + d
+            p = p + 1
+        }
+        if p == from || p + size + 4 > n || bs[p] != 13 || bs[p + 1] != 10 {
+            return None
+        }
+        p = p + 2 + size
+        if bs[p] != 13 || bs[p + 1] != 10 {
+            return None
+        }
+        if size == 0 {
+            return Some((body.to_str(), p + 2))
+        }
+        if body.is_empty() {
+            body = bs.slice(p - size, p)
+        } else {
+            body.push_all(bs.slice(p - size, p))
+        }
+        if body.len() > max_body() {
+            return None
+        }
+        p = p + 2
+    }
+    None
 }
 
 fn with_body(scan: Scan, body: Str) -> Scan {

@@ -46,9 +46,13 @@ use arena
 use hpack
 use http
 
-// The runtime's line to stderr, for a handler that panicked (as in http).
+// The runtime's line to stderr, for a handler that panicked (as in http);
+// what puts off a cancellation while a connection's state is half changed;
+// and what lets the tasks that are ready go first.
 foreign "limen" {
     fn limen_eprint(s: Str)
+    fn limen_hold(n: Int)
+    fn limen_yield()
 }
 
 // A response: its status, its headers (names in lower case, as HTTP/2 sends
@@ -80,19 +84,31 @@ pub struct Client {
 }
 
 // The state the tasks using a client share, reached through functions
-// that capture it (see the top of the file).
+// that capture it (see the top of the file). One task at a time holds it and
+// changes it in place.
 struct Hub {
-    // apply a change to the state, as one step; the state after it
-    update: fn(fn(St) -> St) -> St,
-    // take and give back the right to write to the connection
-    lock: fn(),
-    unlock: fn(),
-    // a stream's wake-up channel: make it, signal it, wait for it (false
-    // when the deadline passed first), drop it
-    open: fn(Int),
-    wake: fn(Int),
+    // wait for the turn, take a step, and wake the streams it names
+    with: fn(fn(mut St) -> Got) -> Got,
+    // write the frames that wait in `out`
+    flush: fn() -> Result[(), IoError],
+    // a stream's wake-up channel: make it, wait for it (false when the
+    // deadline passed first), drop it
+    open: fn(Int) -> Bool,
     wait: fn(Int, By) -> Bool,
     forget: fn(Int),
+}
+
+// What a step gives the task that took it: a number it decided, the stream
+// it asked about, and the connection's error.
+struct Got {
+    note: Int,
+    stream: Option[Stream],
+    error: Str,
+    data: List[Bytes],
+}
+
+fn got(s: St, id: Int, note: Int) -> Got {
+    Got { note, stream: s.streams.get(id), error: s.error, data: [] }
 }
 
 // A point in time to finish by, on the Clock that measures it, or none.
@@ -119,9 +135,9 @@ struct Stream {
 struct St {
     next_id: Int,
     streams: Map[Int, Stream],
-    // reading the connection: whether a task is, the tasks waiting to,
-    // and the one it was passed to (0 for none)
-    reading: Bool,
+    // reading the connection: the stream of the task that is (0 for none),
+    // those of the tasks waiting to, and the one it was passed to
+    reader: Int,
     waiting: List[Int],
     handoff: Int,
     // what was read and is not yet a whole frame
@@ -143,13 +159,9 @@ struct St {
     goaway: Str,
     // the connection's failure, "" while it works
     error: Str,
-    // what the last step asks its caller to do: frames to send, streams
-    // to wake, and a number it decided
-    out: List[Bytes],
+    // frames to send, and what the step under way asks for: streams to wake
+    out: Bytes,
     wakes: List[Int],
-    note: Int,
-    // what an exchange's read took off its stream, for that reader
-    taken: List[Bytes],
 }
 
 // ---------- connecting ----------
@@ -188,10 +200,10 @@ fn start(conn: Conn, scheme: Str, authority: Str) -> Result[Client, IoError] {
             return Err(e)
         },
     }
-    let st: Shared[St] = shared(St {
+    let first = St {
         next_id: 1,
         streams: map(),
-        reading: false,
+        reader: 0,
         waiting: [],
         handoff: 0,
         buf: bytes([]),
@@ -206,36 +218,56 @@ fn start(conn: Conn, scheme: Str, authority: Str) -> Result[Client, IoError] {
         last_id: -1,
         goaway: "",
         error: "",
-        out: [],
+        out: bytes([]),
         wakes: [],
-        note: 0,
-        taken: [],
-    })
+    }
+    let cell: Chan[St] = channel(1)
+    cell.send(first)
     let writer: Chan[Int] = channel(1)
     writer.send(1)
-    let chans: Shared[Map[Int, Chan[Int]]] = shared(map())
+    let chans: Chan[Map[Int, Chan[()]]] = channel(1)
+    chans.send(map())
+    let with = |f: fn(mut St) -> Got| {
+        // nothing may stand between taking the state and the `defer` that
+        // gives it back: the task may be cancelled at any call
+        let Some(taken) = cell.recv() else {
+            return Got { note: 0, stream: None, error: "the connection is closed", data: [] }
+        }
+        let mut s = taken
+        defer {
+            limen_hold(1)
+            defer limen_hold(-1)
+            let wakes = s.wakes
+            s.wakes = []
+            cell.send(s)
+            if !wakes.is_empty() {
+                wake(chans, wakes)
+            }
+        }
+        on_state(mut s, f)
+    }
     let hub = Hub {
-        update: |f| st.update(f),
-        lock: || {
+        with,
+        flush: || {
             let _ = writer.recv()
-        },
-        unlock: || writer.send(1),
-        open: |id| {
-            let ch: Chan[Int] = channel(1)
-            let _ = chans.update(|m| {
-                let mut m2 = m
-                m2[id] = ch
-                m2
+            defer writer.send(1)
+            // what others put there meanwhile goes too, and they find nothing
+            let st = with(|mut s: St| {
+                let out = s.out
+                s.out = bytes([])
+                { got(s, 0, 0) with data: [out] }
             })
+            match st.data.first() {
+                Some(b) if !b.is_empty() => conn.write(b.to_str()),
+                _ => Ok(()),
+            }
         },
-        wake: |id| match chans.get().get(id) {
-            Some(ch) => select {
-                ch.send(1) => (),
-                _ => (),
-            },
-            None => (),
+        open: |id| {
+            let ch: Chan[()] = channel(1)
+            on_table(chans, |mut m: Map[Int, Chan[()]]| { m[id] = ch })
+            true
         },
-        wait: |id, by| match chans.get().get(id) {
+        wait: |id, by| match wake_of(chans, id) {
             Some(ch) => match by {
                 Some((clock, at)) => select {
                     _w = ch.recv() => true,
@@ -248,13 +280,7 @@ fn start(conn: Conn, scheme: Str, authority: Str) -> Result[Client, IoError] {
             },
             None => true,
         },
-        forget: |id| {
-            let _ = chans.update(|m| {
-                let mut m2 = m
-                m2.remove(id)
-                m2
-            })
-        },
+        forget: |id| on_table(chans, |mut m: Map[Int, Chan[()]]| m.remove(id)),
     }
     Ok(Client { conn, scheme, authority, hub })
 }
@@ -262,10 +288,56 @@ fn start(conn: Conn, scheme: Str, authority: Str) -> Result[Client, IoError] {
 // End the connection: tell the server (GOAWAY), then close it. Requests
 // still waiting end with an error.
 pub fn close(self: Client) {
-    let st = (self.hub.update)(|s| fail(s, 0, "the connection is closed"))
-    let _ = self.send(st.out)
-    self.wake_all(st)
+    let _ = (self.hub.with)(|mut s: St| {
+        fail(mut s, 0, "the connection is closed")
+        got(s, 0, 0)
+    })
+    let _ = (self.hub.flush)()
     self.conn.close()
+}
+
+// One step on a connection's state, which a cancellation must not leave
+// half changed for the others.
+fn on_state(mut s: St, f: fn(mut St) -> Got) -> Got {
+    limen_hold(1)
+    defer limen_hold(-1)
+    f(mut s)
+}
+
+// Change the table of wake-up channels, in place.
+// Wake the tasks of these streams that wait. A wake-up nobody takes yet is
+// kept, once.
+fn wake(chans: Chan[Map[Int, Chan[()]]], ids: List[Int]) {
+    on_table(chans, |mut m: Map[Int, Chan[()]]| {
+        for id in ids {
+            if let Some(ch) = m.get(id) {
+                select {
+                    ch.send(()) => (),
+                    _ => (),
+                }
+            }
+        }
+    })
+}
+
+fn wake_of(chans: Chan[Map[Int, Chan[()]]], id: Int) -> Option[Chan[()]] {
+    let mut found: Option[Chan[()]] = None
+    if let Some(m) = chans.recv() {
+        found = m.get(id)
+        chans.send(m)
+    }
+    found
+}
+
+fn on_table(chans: Chan[Map[Int, Chan[()]]], f: fn(mut Map[Int, Chan[()]])) {
+    limen_hold(1)
+    defer limen_hold(-1)
+    let Some(taken) = chans.recv() else {
+        return
+    }
+    let mut m = taken
+    f(mut m)
+    chans.send(m)
 }
 
 // ---------- requests ----------
@@ -319,17 +391,16 @@ fn exchange(self: Client, method: Str, path: Str, headers: List[http.Header], bo
     let id = self.open_stream(block, body.is_empty())?
     defer self.end_stream(id)
     self.send_body(id, body, by, true)?
-    self.await(id, by, |s, i| match s.streams.get(i) {
+    let st = self.await(id, by, |s, i| match s.streams.get(i) {
         Some(x) => x.ended || x.failed != "",
         None => true,
     })?
-    let st = (self.hub.update)(|s| s)
-    match st.streams.get(id) {
+    match st.stream {
         Some(x) if x.failed != "" => Err(Failed("http2: {x.failed}")),
         Some(x) if x.has_head && x.ended => Ok(Response {
             status: x.status,
             headers: x.headers,
-            body: x.data.map(|d| d.to_str()).join("").to_bytes(),
+            body: joined(x.data),
             trailers: x.trailers,
         }),
         Some(_) if st.error != "" => Err(Failed("http2: {st.error}")),
@@ -383,7 +454,7 @@ pub fn open_within(self: Client, clock: Clock, ms: Int[ms], method: Str, path: S
 }
 
 // The error of a wait that ran out of time, with the limit it was given.
-fn timed(self: Exchange, r: Result[(), IoError]) -> Result[(), IoError] {
+fn timed[T](self: Exchange, r: Result[T, IoError]) -> Result[T, IoError] {
     match r {
         Err(Failed(m)) if m == "timed out" => Err(Failed("http2: timed out after {self.ms} ms")),
         other => other,
@@ -392,8 +463,9 @@ fn timed(self: Exchange, r: Result[(), IoError]) -> Result[(), IoError] {
 
 // Why the stream cannot go on, if it cannot.
 fn trouble(self: Exchange) -> Option[Str] {
-    let st = (self.client.hub.update)(|s| s)
-    match st.streams.get(self.id) {
+    let id = self.id
+    let st = (self.client.hub.with)(|mut s: St| got(s, id, 0))
+    match st.stream {
         Some(x) if x.failed != "" => Some("http2: {x.failed}"),
         Some(_) if st.error != "" => Some("http2: {st.error}"),
         Some(_) => None,
@@ -418,17 +490,21 @@ pub fn close_send(self: Exchange) -> Result[(), IoError] {
         Some(m) => { return Err(Failed(m)) },
         None => {},
     }
-    self.client.send([frame(0, 1, self.id, bytes([]))])
+    let id = self.id
+    let _ = (self.client.hub.with)(|mut s: St| {
+        put_frame(mut s.out, 0, 1, id, 0)
+        got(s, 0, 0)
+    })
+    (self.client.hub.flush)()
 }
 
 // Wait for the response's head: its status and headers.
 pub fn head(self: Exchange) -> Result[(Int, List[http.Header]), IoError] {
-    self.timed(self.client.await(self.id, self.by, |s, i| match s.streams.get(i) {
+    let st = self.timed(self.client.await(self.id, self.by, |s, i| match s.streams.get(i) {
         Some(x) => x.has_head || x.ended || x.failed != "",
         None => true,
     }))?
-    let st = (self.client.hub.update)(|s| s)
-    match st.streams.get(self.id) {
+    match st.stream {
         Some(x) if x.has_head => Ok((x.status, x.headers)),
         Some(x) if x.failed != "" => Err(Failed("http2: {x.failed}")),
         Some(_) if st.error != "" => Err(Failed("http2: {st.error}")),
@@ -443,32 +519,28 @@ pub fn read(self: Exchange) -> Result[Option[Bytes], IoError] {
     let _ = self.head()?
     let id = self.id
     while true {
-        let st = (self.client.hub.update)(|s| {
-            let mut r = s
-            r.note = 0
-            r.taken = []
-            match r.streams.get(id) {
+        let st = (self.client.hub.with)(|mut s: St| {
+            let g = got(s, id, 0)
+            match g.stream {
                 Some(x) if !x.data.is_empty() => {
-                    r.taken = x.data
-                    r.streams[id].data = []
-                    r.streams[id].size = 0
-                    r.note = 1
+                    s.streams[id].data = []
+                    s.streams[id].size = 0
+                    { g with note: 1, data: x.data }
                 },
-                _ => {},
+                _ => g,
             }
-            r
         })
         if st.note == 1 {
-            return Ok(Some(joined(st.taken)))
+            return Ok(Some(joined(st.data)))
         }
-        match st.streams.get(id) {
+        match st.stream {
             Some(x) if x.failed != "" => { return Err(Failed("http2: {x.failed}")) },
             Some(x) if x.ended => { return Ok(None) },
             Some(_) if st.error != "" => { return Err(Failed("http2: {st.error}")) },
             None => { return Err(Failed("http2: {if st.error != "" { st.error } else { "the stream was lost" }}")) },
             Some(_) => {},
         }
-        self.timed(self.client.await(id, self.by, |s, i| match s.streams.get(i) {
+        let _ = self.timed(self.client.await(id, self.by, |s, i| match s.streams.get(i) {
             Some(x) => !x.data.is_empty() || x.ended || x.failed != "",
             None => true,
         }))?
@@ -479,8 +551,8 @@ pub fn read(self: Exchange) -> Result[Option[Bytes], IoError] {
 // The header fields that came after the response's body, once `read` gave
 // None; none before.
 pub fn trailers(self: Exchange) -> List[http.Header] {
-    let st = (self.client.hub.update)(|s| s)
-    st.streams.get(self.id).map(|x| x.trailers) ?? []
+    let id = self.id
+    (self.client.hub.with)(|mut s: St| got(s, id, 0)).stream.map(|x| x.trailers) ?? []
 }
 
 // Done with the exchange: forget its stream, and reset it (CANCEL) if the
@@ -490,42 +562,30 @@ pub fn end(self: Exchange) {
 }
 
 // Start a stream: pick its number and send its header block, in HEADERS
-// and as many CONTINUATIONs as the server's frame size needs, all while
-// holding the writer, so stream numbers reach the server in order.
+// and as many CONTINUATIONs as the server's frame size needs, in one step,
+// so stream numbers reach the server in order.
 fn open_stream(self: Client, block: Bytes, last: Bool) -> Result[Int, IoError] {
-    (self.hub.lock)()
-    defer (self.hub.unlock)()
-    let st = (self.hub.update)(|s| {
-        let mut r = s
-        r.note = 0
-        if r.error == "" && r.goaway == "" && r.next_id < 2147483647 {
-            r.note = r.next_id
-            r.streams[r.next_id] = Stream { window: r.initial_window, has_head: false, status: 0, headers: [], data: [], size: 0, trailers: [], ended: false, failed: "" }
-            r.next_id = r.next_id + 2
+    let st = (self.hub.with)(|mut s: St| {
+        let id = s.next_id
+        if s.error != "" || s.goaway != "" || id >= 2147483647 {
+            let why = if s.error != "" { s.error } else if s.goaway != "" { "the server is going away ({s.goaway}): no new requests" } else { "no stream numbers left on this connection" }
+            return { got(s, 0, 0) with error: why }
         }
-        r
+        s.streams[id] = Stream { window: s.initial_window, has_head: false, status: 0, headers: [], data: [], size: 0, trailers: [], ended: false, failed: "" }
+        s.next_id = id + 2
+        put_head(mut s.out, id, block, last, s.max_frame)
+        got(s, 0, id)
     })
     if st.note == 0 {
-        let why = if st.error != "" { st.error } else if st.goaway != "" { "the server is going away ({st.goaway}): no new requests" } else { "no stream numbers left on this connection" }
-        return Err(Failed("http2: {why}"))
+        return Err(Failed("http2: {st.error}"))
     }
-    let id = st.note
-    (self.hub.open)(id)
-    let size = st.max_frame
-    let mut frames: List[Bytes] = []
-    let mut at = 0
-    while at == 0 || at < block.len() {
-        let piece = block.slice(at, at + size)
-        let end_headers = if at + size >= block.len() { 4 } else { 0 }
-        frames.push(if at == 0 {
-            frame(1, end_headers | (if last { 1 } else { 0 }), id, piece)
-        } else {
-            frame(9, end_headers, id, piece)
-        })
-        at = at + size
+    if st.note > 1 {
+        // the tasks that are ready go first, so that one write has all
+        // their requests
+        limen_yield()
     }
-    match self.conn.write(join(frames)) {
-        Ok(_) => Ok(id),
+    match (self.hub.flush)() {
+        Ok(_) => Ok(st.note),
         Err(e) => {
             self.broken("{e}")
             Err(e)
@@ -539,37 +599,35 @@ fn open_stream(self: Client, block: Bytes, last: Bool) -> Result[Int, IoError] {
 fn send_body(self: Client, id: Int, body: Bytes, by: By, last: Bool) -> Result[(), IoError] {
     let mut at = 0
     while at < body.len() {
-        // reserve what may go now, from both windows
-        let left = body.len() - at
-        let st = (self.hub.update)(|s| {
-            let mut r = s
-            r.note = 0
-            match r.streams.get(id) {
-                Some(x) if x.failed == "" && !x.ended && r.error == "" => {
-                    let n = left.min(r.max_frame).min(r.window).min(x.window).max(0)
-                    r.window = r.window - n
-                    r.streams[id].window = x.window - n
-                    r.note = n
+        // what may go now, from both windows
+        let from = at
+        let st = (self.hub.with)(|mut s: St| {
+            let g = got(s, id, 0)
+            match g.stream {
+                Some(x) if x.failed == "" && !x.ended && s.error == "" => {
+                    let n = (body.len() - from).min(s.max_frame).min(s.window).min(x.window).max(0)
+                    if n > 0 {
+                        s.window = s.window - n
+                        s.streams[id].window = x.window - n
+                        put_frame(mut s.out, 0, if last && from + n == body.len() { 1 } else { 0 }, id, n)
+                        s.out.push_all(body.slice(from, from + n))
+                    }
+                    { g with note: n }
                 },
-                _ => {
-                    r.note = -1
-                },
+                _ => { g with note: -1 },
             }
-            r
         })
         if st.note < 0 {
             // the stream or the connection ended: the response says why
             return Ok(())
         }
         if st.note == 0 {
-            self.await(id, by, |s, i| match s.streams.get(i) {
+            let _ = self.await(id, by, |s, i| match s.streams.get(i) {
                 Some(x) => x.failed != "" || x.ended || (x.window > 0 && s.window > 0),
                 None => true,
             })?
         } else {
-            let n = st.note
-            let end = if last && at + n == body.len() { 1 } else { 0 }
-            match self.send([frame(0, end, id, body.slice(at, at + n))]) {
+            match (self.hub.flush)() {
                 Ok(_) => {},
                 Err(e) => {
                     self.no_more("{e}")
@@ -578,7 +636,7 @@ fn send_body(self: Client, id: Int, body: Bytes, by: By, last: Bool) -> Result[(
                     return if last { Ok(()) } else { Err(e) }
                 },
             }
-            at = at + n
+            at = at + st.note
         }
     }
     Ok(())
@@ -588,141 +646,138 @@ fn send_body(self: Client, id: Int, body: Bytes, by: By, last: Bool) -> Result[(
 // reading on if it was handed to this task, and reset the stream if the
 // server is still sending on it (a deadline passed).
 fn end_stream(self: Client, id: Int) {
-    let st = (self.hub.update)(|s| {
-        let mut r = s
-        r.note = 0
-        match r.streams.get(id) {
-            Some(x) if !x.ended && x.failed == "" && r.error == "" => {
-                r.note = 1
+    let st = (self.hub.with)(|mut s: St| {
+        let g = got(s, id, 0)
+        s.streams.remove(id)
+        if s.waiting.contains(id) {
+            s.waiting = s.waiting.filter(|w| w != id)
+        }
+        if s.reader == id {
+            pass_on(mut s)
+        }
+        match g.stream {
+            Some(x) if !x.ended && x.failed == "" && s.error == "" => {
+                // CANCEL
+                put_reset(mut s.out, id, 8)
+                { g with note: 1 }
             },
-            _ => {},
+            _ => g,
         }
-        r.streams.remove(id)
-        r.waiting = r.waiting.filter(|w| w != id)
-        r.wakes = []
-        if r.handoff == id {
-            r = pass_on(r)
-        }
-        r
     })
     (self.hub.forget)(id)
-    for w in st.wakes {
-        (self.hub.wake)(w)
-    }
     if st.note == 1 {
-        // CANCEL
-        let _ = self.send([frame(3, 0, id, u32(8))])
+        let _ = (self.hub.flush)()
     }
 }
 
 // ---------- waiting and reading ----------
 
 // Wait until `done` holds for stream `id` (or the connection fails),
-// reading the connection for every stream while no other task is.
-fn await(self: Client, id: Int, by: By, done: fn(St, Int) -> Bool) -> Result[(), IoError] {
+// reading the connection for every stream while no other task is. The
+// stream and the connection as they are then.
+fn await(self: Client, id: Int, by: By, done: fn(St, Int) -> Bool) -> Result[Got, IoError] {
+    let mut opened = false
     while true {
-        let st = (self.hub.update)(|s| {
-            let mut r = s
-            r.waiting = r.waiting.filter(|w| w != id)
-            r.wakes = []
-            if r.error != "" || done(r, id) {
-                if r.handoff == id {
-                    r = pass_on(r)
-                }
-                r.note = 0
-            } else if r.handoff == id {
-                r.handoff = 0
-                r.note = 1
-            } else if !r.reading {
-                r.reading = true
-                r.note = 1
-            } else {
-                r.waiting.push(id)
-                r.note = 2
+        let ready = opened
+        let st = (self.hub.with)(|mut s: St| {
+            if s.waiting.contains(id) {
+                s.waiting = s.waiting.filter(|w| w != id)
             }
-            r
+            if s.error != "" || done(s, id) {
+                if s.handoff == id {
+                    pass_on(mut s)
+                }
+                return got(s, id, 0)
+            }
+            if s.handoff == id || s.reader == 0 {
+                s.handoff = 0
+                s.reader = id
+                return got(s, 0, 1)
+            }
+            // a channel first: what wakes this task needs it
+            if ready {
+                s.waiting.push(id)
+            }
+            got(s, 0, 2)
         })
-        for w in st.wakes {
-            (self.hub.wake)(w)
-        }
         if st.note == 0 {
-            return Ok(())
+            return Ok(st)
         }
         if st.note == 1 {
-            self.read_some(by)?
+            self.read_some(id, by, done)?
+        } else if !opened {
+            opened = (self.hub.open)(id)
         } else if !(self.hub.wait)(id, by) {
             return Err(Failed("timed out"))
         }
     }
-    Ok(())
+    Err(Failed("timed out"))
 }
 
-// The state with the reading passed to the first waiting task, or to no
-// one; that task is in `wakes`.
-fn pass_on(s: St) -> St {
-    let mut r = s
-    if r.waiting.is_empty() {
-        r.reading = false
-        r.handoff = 0
-    } else {
-        r.handoff = r.waiting[0]
-        r.waiting = r.waiting.skip(1)
-        r.wakes.push(r.handoff)
+// Pass the reading to the first waiting task, or to no one.
+fn pass_on(mut s: St) {
+    s.handoff = 0
+    s.reader = 0
+    if let Some(next) = s.waiting.first() {
+        s.handoff = next
+        s.reader = next
+        s.waiting = s.waiting.skip(1)
+        s.wakes.push(next)
     }
-    r
 }
 
-// As the reading task: read once, handle every whole frame, send what they
-// ask for (acknowledgements, window updates), wake the streams they
-// concern, and pass the reading on.
-fn read_some(self: Client, by: By) -> Result[(), IoError] {
-    let got = match by {
-        Some((clock, at)) => self.conn.read_within(clock, (at - clock.now_ms()).max(0ms)),
-        None => self.conn.read(),
+// As the reading task: read, handle every whole frame, send what they ask
+// for (acknowledgements, window updates) and wake the streams they concern,
+// until `done` holds for this task's stream; then pass the reading on.
+fn read_some(self: Client, id: Int, by: By, done: fn(St, Int) -> Bool) -> Result[(), IoError] {
+    let mut reading = true
+    // the task may be cancelled while it reads
+    defer if reading {
+        let _ = (self.hub.with)(|mut s: St| {
+            if s.reader == id {
+                pass_on(mut s)
+            }
+            got(s, 0, 0)
+        })
     }
-    let mut timed_out = false
-    let st = match got {
-        Ok(more) if more == "" => (self.hub.update)(|s| fail(s, -1, "the server closed the connection")),
-        Ok(more) => (self.hub.update)(|s| take(s, more.to_bytes())),
-        Err(Failed(m)) if m.starts_with("timed out") => {
-            timed_out = true
-            (self.hub.update)(|s| {
-                let mut r = s
-                r.out = []
-                r.wakes = []
-                r
-            })
-        },
-        // a server that closes with something unread resets the connection
-        Err(Failed("Connection reset by peer")) => (self.hub.update)(|s| fail(s, -1, "the server closed the connection")),
-        Err(Failed(m)) => (self.hub.update)(|s| fail(s, -1, m)),
-        Err(e) => (self.hub.update)(|s| fail(s, -1, "{e}")),
-    }
-    let sent = self.send(st.out)
-    if st.error != "" {
-        self.conn.close()
-        self.wake_all(st)
-    } else {
-        for w in st.wakes {
-            (self.hub.wake)(w)
+    while reading {
+        let more = match by {
+            Some((clock, at)) => self.conn.read_within(clock, (at - clock.now_ms()).max(0ms)),
+            None => self.conn.read(),
         }
-    }
-    let after = (self.hub.update)(|s| {
-        let mut r = s
-        r.wakes = []
-        pass_on(r)
-    })
-    for w in after.wakes {
-        (self.hub.wake)(w)
-    }
-    if timed_out {
-        return Err(Failed("timed out"))
-    }
-    match sent {
-        // the server may have answered and closed: what it sent before that is
-        // still there to read, and its end says when there is no more
-        Err(e) if st.error == "" => self.no_more("{e}"),
-        _ => (),
+        let timed_out = match more {
+            Err(Failed(m)) => m.starts_with("timed out"),
+            _ => false,
+        }
+        let st = (self.hub.with)(|mut s: St| {
+            match more {
+                Ok(b) if b == "" => fail(mut s, -1, "the server closed the connection"),
+                Ok(b) => take(mut s, b.to_bytes()),
+                Err(_) if timed_out => (),
+                // a server that closes with something unread resets the connection
+                Err(Failed("Connection reset by peer")) => fail(mut s, -1, "the server closed the connection"),
+                Err(Failed(m)) => fail(mut s, -1, m),
+                Err(e) => fail(mut s, -1, "{e}"),
+            }
+            let last = timed_out || s.error != "" || done(s, id)
+            if last {
+                pass_on(mut s)
+            }
+            got(s, 0, (if last { 0 } else { 2 }) + (if s.out.is_empty() { 0 } else { 1 }))
+        })
+        reading = st.note >= 2
+        let sent = if st.note % 2 == 1 { (self.hub.flush)() } else { Ok(()) }
+        if st.error != "" {
+            self.conn.close()
+        } else if let Err(e) = sent {
+            // the server may have answered and closed: what it sent before
+            // that is still there to read, and its end says when there is no
+            // more
+            self.no_more("{e}")
+        }
+        if timed_out {
+            return Err(Failed("timed out"))
+        }
     }
     Ok(())
 }
@@ -730,55 +785,34 @@ fn read_some(self: Client, by: By) -> Result[(), IoError] {
 // Nothing can be sent any more: no new requests, but the ones under way
 // read on.
 fn no_more(self: Client, why: Str) {
-    let _ = (self.hub.update)(|s| {
-        let mut r = s
-        if r.goaway == "" {
-            r.goaway = why
+    let _ = (self.hub.with)(|mut s: St| {
+        if s.goaway == "" {
+            s.goaway = why
         }
-        r
+        got(s, 0, 0)
     })
-}
-
-// Send frames, as one write, holding the writer.
-fn send(self: Client, frames: List[Bytes]) -> Result[(), IoError] {
-    if frames.is_empty() {
-        return Ok(())
-    }
-    (self.hub.lock)()
-    defer (self.hub.unlock)()
-    self.conn.write(join(frames))
 }
 
 // The connection failed under this task: every stream learns it.
 fn broken(self: Client, why: Str) {
-    let st = (self.hub.update)(|s| if s.error == "" { fail(s, -1, why) } else { s })
+    let _ = (self.hub.with)(|mut s: St| {
+        fail(mut s, -1, why)
+        got(s, 0, 0)
+    })
     self.conn.close()
-    self.wake_all(st)
-}
-
-fn wake_all(self: Client, st: St) {
-    for id in st.streams.keys() {
-        (self.hub.wake)(id)
-    }
-    for id in st.waiting {
-        (self.hub.wake)(id)
-    }
 }
 
 // ---------- frames ----------
 
-// The state after `more` bytes arrived: every whole frame in what has come
-// so far handled, in order, and the rest kept for the next read.
-fn take(s: St, more: Bytes) -> St {
-    let mut r = s
-    r.out = []
-    r.wakes = []
-    let buf = if r.buf.is_empty() { more } else { r.buf + more }
+// `more` bytes arrived: every whole frame in what has come so far is
+// handled, in order, and the rest kept for the next read.
+fn take(mut s: St, more: Bytes) {
+    let buf = if s.buf.is_empty() { more } else { s.buf + more }
     let mut at = 0
-    while r.error == "" && buf.len() - at >= 9 {
+    while s.error == "" && buf.len() - at >= 9 {
         let len = buf[at] << 16 | buf[at + 1] << 8 | buf[at + 2]
         if len > 16384 {
-            return fail(r, 6, "the server sent a frame of {len} bytes, more than the 16384 allowed")
+            return fail(mut s, 6, "the server sent a frame of {len} bytes, more than the 16384 allowed")
         }
         if buf.len() - at < 9 + len {
             break
@@ -786,40 +820,38 @@ fn take(s: St, more: Bytes) -> St {
         let kind = buf[at + 3]
         let flags = buf[at + 4]
         let id = (buf[at + 5] & 127) << 24 | buf[at + 6] << 16 | buf[at + 7] << 8 | buf[at + 8]
-        r = on_frame(r, kind, flags, id, buf.slice(at + 9, at + 9 + len))
+        on_frame(mut s, kind, flags, id, buf.slice(at + 9, at + 9 + len))
         at = at + 9 + len
     }
-    r.buf = buf.slice(at, buf.len())
-    r
+    s.buf = buf.slice(at, buf.len())
 }
 
 // Handle one frame.
-fn on_frame(s: St, kind: Int, flags: Int, id: Int, p: Bytes) -> St {
-    let mut r = s
-    if r.block_id != 0 && (kind != 9 || id != r.block_id) {
-        return fail(r, 1, "a header block was interrupted by another frame")
+fn on_frame(mut s: St, kind: Int, flags: Int, id: Int, p: Bytes) {
+    if s.block_id != 0 && (kind != 9 || id != s.block_id) {
+        return fail(mut s, 1, "a header block was interrupted by another frame")
     }
     if kind == 0 {
         // DATA
         if id == 0 {
-            return fail(r, 1, "DATA on stream 0")
+            return fail(mut s, 1, "DATA on stream 0")
         }
         let data = match unpad(p, flags) {
             Ok(d) => d,
             Err(m) => {
-                return fail(r, 1, m)
+                return fail(mut s, 1, m)
             },
         }
         if p.len() > 0 {
-            r.out.push(frame(8, 0, 0, u32(p.len())))
+            put_window(mut s.out, 0, p.len())
         }
-        match r.streams.get(id) {
+        match s.streams.get(id) {
             Some(x) if !x.ended && x.failed == "" => {
                 if !x.has_head {
-                    return reset(r, id, 1, "the server sent data before the response's headers")
+                    return reset(mut s, id, 1, "the server sent data before the response's headers")
                 }
                 if x.size + data.len() > 67108864 {
-                    return reset(r, id, 8, "the response body is larger than 64 MB")
+                    return reset(mut s, id, 8, "the response body is larger than 64 MB")
                 }
                 let mut y = x
                 y.data.push(data)
@@ -827,211 +859,200 @@ fn on_frame(s: St, kind: Int, flags: Int, id: Int, p: Bytes) -> St {
                 if flags & 1 != 0 {
                     y.ended = true
                 } else if p.len() > 0 {
-                    r.out.push(frame(8, 0, id, u32(p.len())))
+                    put_window(mut s.out, id, p.len())
                 }
-                r.streams[id] = y
-                r.wakes.push(id)
+                s.streams[id] = y
+                s.wakes.push(id)
             },
             _ => {},
         }
-        r
     } else if kind == 1 {
         // HEADERS
         if id == 0 {
-            return fail(r, 1, "HEADERS on stream 0")
+            return fail(mut s, 1, "HEADERS on stream 0")
         }
         let body = match unpad(p, flags) {
             Ok(d) => d,
             Err(m) => {
-                return fail(r, 1, m)
+                return fail(mut s, 1, m)
             },
         }
         let piece = if flags & 32 != 0 {
             if body.len() < 5 {
-                return fail(r, 1, "a HEADERS frame too short for its priority")
+                return fail(mut s, 1, "a HEADERS frame too short for its priority")
             }
             body.slice(5, body.len())
         } else {
             body
         }
         if flags & 4 != 0 {
-            on_block(r, id, piece, flags & 1 != 0)
+            on_block(mut s, id, piece, flags & 1 != 0)
         } else {
-            r.block_id = id
-            r.block = [piece]
-            r.block_size = piece.len()
-            r.block_end = flags & 1 != 0
-            r
+            s.block_id = id
+            s.block = [piece]
+            s.block_size = piece.len()
+            s.block_end = flags & 1 != 0
         }
     } else if kind == 9 {
         // CONTINUATION
-        if r.block_id == 0 || id != r.block_id {
-            return fail(r, 1, "a CONTINUATION frame with no header block before it")
+        if s.block_id == 0 || id != s.block_id {
+            return fail(mut s, 1, "a CONTINUATION frame with no header block before it")
         }
-        r.block.push(p)
-        r.block_size = r.block_size + p.len()
-        if r.block_size > 1048576 {
-            return fail(r, 11, "a header block larger than 1 MB")
+        s.block.push(p)
+        s.block_size = s.block_size + p.len()
+        if s.block_size > 1048576 {
+            return fail(mut s, 11, "a header block larger than 1 MB")
         }
         if flags & 4 != 0 {
-            let whole = r.block.map(|b| b.to_str()).join("").to_bytes()
-            let end = r.block_end
-            r.block_id = 0
-            r.block = []
-            r.block_size = 0
-            on_block(r, id, whole, end)
-        } else {
-            r
+            let whole = s.block.map(|b| b.to_str()).join("").to_bytes()
+            let end = s.block_end
+            s.block_id = 0
+            s.block = []
+            s.block_size = 0
+            on_block(mut s, id, whole, end)
         }
     } else if kind == 3 {
         // RST_STREAM
         if id == 0 {
-            return fail(r, 1, "RST_STREAM on stream 0")
+            return fail(mut s, 1, "RST_STREAM on stream 0")
         }
         if p.len() != 4 {
-            return fail(r, 6, "an RST_STREAM frame of {p.len()} bytes")
+            return fail(mut s, 6, "an RST_STREAM frame of {p.len()} bytes")
         }
         let code = read_u32(p, 0)
-        match r.streams.get(id) {
+        match s.streams.get(id) {
             Some(x) if !x.ended && x.failed == "" => {
-                r.streams[id].failed = "the server reset the stream ({error_name(code)})"
-                r.wakes.push(id)
+                s.streams[id].failed = "the server reset the stream ({error_name(code)})"
+                s.wakes.push(id)
             },
             _ => {},
         }
-        r
     } else if kind == 4 {
         // SETTINGS
         if id != 0 {
-            return fail(r, 1, "SETTINGS on stream {id}")
+            return fail(mut s, 1, "SETTINGS on stream {id}")
         }
         if flags & 1 != 0 {
             if p.len() != 0 {
-                return fail(r, 6, "a SETTINGS acknowledgement with a payload")
+                return fail(mut s, 6, "a SETTINGS acknowledgement with a payload")
             }
-            return r
+            return
         }
         if p.len() % 6 != 0 {
-            return fail(r, 6, "a SETTINGS frame of {p.len()} bytes")
+            return fail(mut s, 6, "a SETTINGS frame of {p.len()} bytes")
         }
         let mut i = 0
         while i < p.len() {
             let key = p[i] << 8 | p[i + 1]
             let v = read_u32(p, i + 2)
             if key == 2 && v > 1 {
-                return fail(r, 1, "SETTINGS_ENABLE_PUSH of {v}")
+                return fail(mut s, 1, "SETTINGS_ENABLE_PUSH of {v}")
             }
             if key == 4 {
                 if v > 2147483647 {
-                    return fail(r, 3, "SETTINGS_INITIAL_WINDOW_SIZE of {v}")
+                    return fail(mut s, 3, "SETTINGS_INITIAL_WINDOW_SIZE of {v}")
                 }
                 // the change applies to every open stream's window
-                let delta = v - r.initial_window
-                for sid in r.streams.keys() {
-                    r.streams[sid].window = r.streams[sid].window + delta
+                let delta = v - s.initial_window
+                for sid in s.streams.keys() {
+                    s.streams[sid].window = s.streams[sid].window + delta
                 }
-                r.initial_window = v
+                s.initial_window = v
             }
             if key == 5 {
                 if v < 16384 || v > 16777215 {
-                    return fail(r, 1, "SETTINGS_MAX_FRAME_SIZE of {v}")
+                    return fail(mut s, 1, "SETTINGS_MAX_FRAME_SIZE of {v}")
                 }
-                r.max_frame = v
+                s.max_frame = v
             }
             i = i + 6
         }
-        r.out.push(frame(4, 1, 0, bytes([])))
-        r.wakes = r.wakes + r.streams.keys()
-        r
+        put_frame(mut s.out, 4, 1, 0, 0)
+        s.wakes = s.streams.keys()
     } else if kind == 5 {
-        fail(r, 1, "PUSH_PROMISE, though push is turned off")
+        fail(mut s, 1, "PUSH_PROMISE, though push is turned off")
     } else if kind == 6 {
         // PING
         if id != 0 {
-            return fail(r, 1, "PING on stream {id}")
+            return fail(mut s, 1, "PING on stream {id}")
         }
         if p.len() != 8 {
-            return fail(r, 6, "a PING frame of {p.len()} bytes")
+            return fail(mut s, 6, "a PING frame of {p.len()} bytes")
         }
         if flags & 1 == 0 {
-            r.out.push(frame(6, 1, 0, p))
+            s.out.push_all(frame(6, 1, 0, p))
         }
-        r
     } else if kind == 7 {
         // GOAWAY: streams after the last one it names were not processed
         if id != 0 {
-            return fail(r, 1, "GOAWAY on stream {id}")
+            return fail(mut s, 1, "GOAWAY on stream {id}")
         }
         if p.len() < 8 {
-            return fail(r, 6, "a GOAWAY frame of {p.len()} bytes")
+            return fail(mut s, 6, "a GOAWAY frame of {p.len()} bytes")
         }
         let last = read_u32(p, 0) & 2147483647
         let code = read_u32(p, 4)
         let detail = p.slice(8, p.len()).to_str()
-        r.last_id = last
-        r.goaway = error_name(code) + (if detail == "" { "" } else { ": {detail}" })
-        for sid in r.streams.keys() {
-            if sid > last && !r.streams[sid].ended && r.streams[sid].failed == "" {
-                r.streams[sid].failed = "the server is going away ({r.goaway}) and did not process the request"
+        s.last_id = last
+        s.goaway = error_name(code) + (if detail == "" { "" } else { ": {detail}" })
+        for sid in s.streams.keys() {
+            if sid > last && !s.streams[sid].ended && s.streams[sid].failed == "" {
+                s.streams[sid].failed = "the server is going away ({s.goaway}) and did not process the request"
             }
         }
-        r.wakes = r.wakes + r.streams.keys()
-        r
+        s.wakes = s.streams.keys()
     } else if kind == 8 {
         // WINDOW_UPDATE
         if p.len() != 4 {
-            return fail(r, 6, "a WINDOW_UPDATE frame of {p.len()} bytes")
+            return fail(mut s, 6, "a WINDOW_UPDATE frame of {p.len()} bytes")
         }
         let n = read_u32(p, 0) & 2147483647
         if id == 0 {
             if n == 0 {
-                return fail(r, 1, "a WINDOW_UPDATE of 0 for the connection")
+                return fail(mut s, 1, "a WINDOW_UPDATE of 0 for the connection")
             }
-            r.window = r.window + n
-            if r.window > 2147483647 {
-                return fail(r, 3, "the connection's window grew past 2^31 - 1")
+            s.window = s.window + n
+            if s.window > 2147483647 {
+                return fail(mut s, 3, "the connection's window grew past 2^31 - 1")
             }
-            r.wakes = r.wakes + r.streams.keys()
-            return r
+            s.wakes = s.streams.keys()
+            return
         }
-        match r.streams.get(id) {
+        match s.streams.get(id) {
             Some(x) if x.failed == "" => {
                 if n == 0 {
-                    return reset(r, id, 1, "the server sent a WINDOW_UPDATE of 0")
+                    return reset(mut s, id, 1, "the server sent a WINDOW_UPDATE of 0")
                 }
                 if x.window + n > 2147483647 {
-                    return reset(r, id, 3, "the server grew the stream's window past 2^31 - 1")
+                    return reset(mut s, id, 3, "the server grew the stream's window past 2^31 - 1")
                 }
-                r.streams[id].window = x.window + n
-                r.wakes.push(id)
+                s.streams[id].window = x.window + n
+                s.wakes.push(id)
             },
             _ => {},
         }
-        r
     } else {
         // PRIORITY, and frame types this end does not know: ignored
-        r
     }
 }
 
 // A whole header block for stream `id`: decoded (always, so the table
 // stays in step with the server's), then the response's head or its
 // trailers.
-fn on_block(s: St, id: Int, block: Bytes, end: Bool) -> St {
-    let mut r = s
-    let fields = match hpack.decode(r.dec, block) {
+fn on_block(mut s: St, id: Int, block: Bytes, end: Bool) {
+    let fields = match hpack.decode(s.dec, block) {
         Ok((fs, t)) => {
-            r.dec = t
+            s.dec = t
             fs
         },
         Err(m) => {
-            return fail(r, 9, m)
+            return fail(mut s, 9, m)
         },
     }
-    let x = match r.streams.get(id) {
+    let x = match s.streams.get(id) {
         Some(x) if !x.ended && x.failed == "" => x,
         _ => {
-            return r
+            return
         },
     }
     let mut y = x
@@ -1039,33 +1060,32 @@ fn on_block(s: St, id: Int, block: Bytes, end: Bool) -> St {
     if !x.has_head {
         let status = fields.find(|f| f.0 == ":status").map(|f| f.1.parse_int() ?? 0) ?? 0
         if status < 100 || status > 999 || fields.any(|f| f.0.starts_with(":") && f.0 != ":status") {
-            return reset(r, id, 1, "the response's head has no valid :status")
+            return reset(mut s, id, 1, "the response's head has no valid :status")
         }
         if status < 200 {
             // an informational response: the real one follows
             if end {
-                return reset(r, id, 1, "an informational response ended the stream")
+                return reset(mut s, id, 1, "an informational response ended the stream")
             }
-            return r
+            return
         }
         y.has_head = true
         y.status = status
         y.headers = plain
     } else {
         if !end {
-            return reset(r, id, 1, "a second header block that does not end the stream")
+            return reset(mut s, id, 1, "a second header block that does not end the stream")
         }
         if fields.any(|f| f.0.starts_with(":")) {
-            return reset(r, id, 1, "a pseudo-header in the trailers")
+            return reset(mut s, id, 1, "a pseudo-header in the trailers")
         }
         y.trailers = plain
     }
     if end {
         y.ended = true
     }
-    r.streams[id] = y
-    r.wakes.push(id)
-    r
+    s.streams[id] = y
+    s.wakes.push(id)
 }
 
 // The payload of a frame without its padding, if the PADDED flag says it
@@ -1082,34 +1102,30 @@ fn unpad(p: Bytes, flags: Int) -> Result[Bytes, Str] {
 
 // A stream error: the stream fails with `why`, and the server is told
 // (RST_STREAM with `code`).
-fn reset(s: St, id: Int, code: Int, why: Str) -> St {
-    let mut r = s
-    match r.streams.get(id) {
+fn reset(mut s: St, id: Int, code: Int, why: Str) {
+    match s.streams.get(id) {
         Some(_) => {
-            r.streams[id].failed = why
-            r.wakes.push(id)
+            s.streams[id].failed = why
+            s.wakes.push(id)
         },
         None => {},
     }
-    r.out.push(frame(3, 0, id, u32(code)))
-    r
+    put_reset(mut s.out, id, code)
 }
 
 // A connection error: everything fails with `why`. With a `code` of 0 or
 // more, the server is told (GOAWAY); -1 when the connection is already
 // gone.
-fn fail(s: St, code: Int, why: Str) -> St {
-    let mut r = s
-    if r.error != "" {
-        return r
+fn fail(mut s: St, code: Int, why: Str) {
+    if s.error != "" {
+        return
     }
-    r.error = why
+    s.error = why
     if code >= 0 {
         let detail = if code == 0 { "" } else { why }
-        r.out.push(frame(7, 0, 0, u32(0) + u32(code) + detail.to_bytes()))
+        s.out.push_all(frame(7, 0, 0, u32(0) + u32(code) + detail.to_bytes()))
     }
-    r.wakes = r.wakes + r.streams.keys() + r.waiting
-    r
+    s.wakes = s.streams.keys() + s.waiting
 }
 
 // The names of HTTP/2's error codes (RFC 9113 section 7).
@@ -1138,11 +1154,6 @@ fn u32(n: Int) -> Bytes {
 
 fn read_u32(p: Bytes, at: Int) -> Int {
     p[at] << 24 | p[at + 1] << 16 | p[at + 2] << 8 | p[at + 3]
-}
-
-// Frames as the text one write sends.
-fn join(frames: List[Bytes]) -> Str {
-    frames.map(|f| f.to_str()).join("")
 }
 
 // ---------- serving ----------
@@ -1231,22 +1242,52 @@ fn limits_of(s: Server) -> Limits {
 pub struct Call {
     pub request: Request,
     id: Int,
-    conn: Conn,
+    // the request had no body: its head ended it
+    bare: Bool,
     hub: ServeHub,
     limits: Limits,
 }
 
 // The state the tasks of one connection share, reached through functions
-// that capture it, as the client's `Hub`. A stream has two wake-up
-// channels, one for the task that reads and one for the one that sends.
+// that capture it, as the client's `Hub`. It is held by one task at a time,
+// which changes it in place: `with` waits for its turn, takes the step and
+// wakes those the step names.
+//
+// A task that has to wait makes itself a wake-up channel first, with `open`,
+// and then looks again: most requests need none. A stream has two, one for
+// the task that reads and one for the one that sends (`reads`, `sends`).
 struct ServeHub {
-    update: fn(fn(Serving) -> Serving) -> Serving,
-    lock: fn(),
-    unlock: fn(),
-    open: fn(Int),
-    wake: fn(Int),
-    wait: fn(Int, Bool, By) -> Bool,
+    with: fn(fn(mut Serving) -> Step) -> Step,
+    open: fn(Int) -> Bool,
+    wait: fn(Int, By) -> Bool,
     forget: fn(Int),
+}
+
+fn reads(id: Int) -> Int {
+    id * 2
+}
+
+fn sends(id: Int) -> Int {
+    id * 2 + 1
+}
+
+// What a step gives the task that took it: a number it decided, what it took
+// from the state, or why it was not taken.
+struct Step {
+    note: Int,
+    data: List[Bytes],
+    trailers: List[http.Header],
+    why: Option[IoError],
+    // for the task that reads: the handlers to start, how many run, since
+    // when none does, and whether the connection is over
+    starts: List[(Int, Request, Bool)],
+    running: Int,
+    active: Int[ms],
+    over: Bool,
+}
+
+fn step(note: Int) -> Step {
+    Step { note, data: [], trailers: [], why: None, starts: [], running: 0, active: 0ms, over: false }
 }
 
 // A stream of a connection being served.
@@ -1290,15 +1331,28 @@ struct Serving {
     running: Int,
     // when the last one ended (or the connection began), by the clock
     active: Int[ms],
-    // a write failed or ran out of time: the rest would not be whole frames
-    broken: Bool,
     error: Str,
     // told to stop: GOAWAY sent, new streams refused, done once none run
     stopping: Bool,
-    out: List[Bytes],
+    // the frames to send, whether the task that writes them knows, and
+    // whether these are the last, after which it closes the connection
+    out: Bytes,
+    writing: Bool,
+    last: Bool,
+    // the client is gone: nothing more is written
+    gone: Bool,
+    // the task that reads waits until `out` is taken
+    full: Bool,
+    // streams waiting for a window to open or for `out` to be taken
+    blocked: List[Int],
+    // what the step under way asks for: tasks to wake, handlers to start
     wakes: List[Int],
-    starts: List[(Int, Request)],
-    note: Int,
+    starts: List[(Int, Request, Bool)],
+}
+
+// The most that waits in `out` before a response's body has to.
+fn most_out() -> Int {
+    262144
 }
 
 // Serve HTTP/2 on `c` until the client closes it, each request in its own
@@ -1363,8 +1417,8 @@ pub fn serve_calls_until(self: Server, l: Listener, stop: Chan[()], handler: fn(
 
 // Read the whole request, then send the handler's response.
 fn answer(call: Call, handler: fn(Request) -> Response) -> Result[(), IoError] {
-    let req = match call.body() {
-        Ok(b) => { call.request with body: b, trailers: call.trailers() },
+    let req = match call.rest() {
+        Ok((body, trailers)) => { call.request with body, trailers },
         Err(Failed(m)) if m == too_large() => {
             return call.send_response(text(413, "the request body is too large\n"))
         },
@@ -1402,13 +1456,27 @@ fn send_response(self: Call, r: Response) -> Result[(), IoError] {
         headers.push(http.Header { name: "content-length", value: "{r.body.len()}" })
     }
     let body = if bare || self.request.method == "HEAD" { bytes([]) } else { r.body }
-    let only_head = body.is_empty() && r.trailers.is_empty()
-    self.head(r.status, headers, only_head)?
-    if only_head {
-        return Ok(())
+    let end = r.trailers.is_empty()
+    let block = head_block(r.status, headers)?
+    let id = self.id
+    // the head, and as much of the body as may go with it
+    let st = (self.hub.with)(|mut s: Serving| {
+        if !ready(s, id, false) {
+            return refused(s, id)
+        }
+        let only_head = end && body.is_empty()
+        put_head(mut s.out, id, block, only_head, s.max_frame)
+        s.streams[id].head_sent = true
+        s.streams[id].finished = only_head
+        if only_head { step(0) } else { put_data(mut s, id, body, 0, end) }
+    })
+    if let Some(e) = st.why {
+        return Err(e)
     }
-    self.put(body, r.trailers.is_empty())?
-    if r.trailers.is_empty() { Ok(()) } else { self.finish(r.trailers) }
+    if st.note < body.len() {
+        self.put(body, st.note, end)?
+    }
+    if end { Ok(()) } else { self.finish(r.trailers) }
 }
 
 // ---------- a call ----------
@@ -1416,182 +1484,203 @@ fn send_response(self: Call, r: Response) -> Result[(), IoError] {
 // The next piece of the request's body, or None at its end. Reading gives
 // the client room to send more.
 pub fn read(self: Call) -> Result[Option[Bytes], IoError] {
+    if self.bare {
+        return Ok(None)
+    }
+    let st = self.next()?
+    Ok(if st.data.is_empty() { None } else { Some(joined(st.data)) })
+}
+
+// What has come of the request's body and was not read, waiting for some:
+// nothing once it has ended. The step's note is 1 when this is the end, and
+// then it has the trailers.
+fn next(self: Call) -> Result[Step, IoError] {
     let id = self.id
+    let mut opened = false
     while true {
-        let st = (self.hub.update)(|s| {
-            let mut r = s
-            r.note = 0
-            match r.streams.get(id) {
-                Some(x) if !x.data.is_empty() => {
-                    r.streams[id].data = []
-                    r.streams[id].held = 0
-                    r.note = if x.ended { 2 } else { 1 }
-                },
-                _ => {},
-            }
-            // what was taken, for this caller
-            r.out = match s.streams.get(id) {
-                Some(x) => x.data,
-                None => [],
-            }
-            r
+        let st = (self.hub.with)(|mut s: Serving| match s.streams.get(id) {
+            Some(x) if !x.data.is_empty() || (x.ended && x.failed == "") => {
+                s.streams[id].data = []
+                s.streams[id].held = 0
+                if !x.ended {
+                    put_window(mut s.out, id, x.held)
+                }
+                { step(if x.ended { 1 } else { 0 }) with data: x.data, trailers: x.trailers }
+            },
+            Some(x) if x.failed != "" => { step(0) with why: Some(Failed("http2: {x.failed}")) },
+            Some(_) if s.error != "" => { step(0) with why: Some(Failed("http2: {s.error}")) },
+            Some(_) => step(-1),
+            None => { step(0) with why: Some(Failed("http2: the stream is closed")) },
         })
-        if st.note > 0 {
-            let data = joined(st.out)
-            if st.note == 1 {
-                // a client that is gone is seen by the next read
-                let _ = self.send_frames([frame(8, 0, id, u32(data.len()))])
-            }
-            return Ok(Some(data))
+        if let Some(e) = st.why {
+            return Err(e)
         }
-        match st.streams.get(id) {
-            Some(x) if x.failed != "" => { return Err(Failed("http2: {x.failed}")) },
-            Some(x) if x.ended => { return Ok(None) },
-            Some(_) if st.error != "" => { return Err(Failed("http2: {st.error}")) },
-            None => { return Err(Failed("http2: the stream is closed")) },
-            Some(_) => {},
+        if st.note >= 0 {
+            return Ok(st)
         }
-        if !(self.hub.wait)(id, true, self.by()) {
+        if !opened {
+            opened = (self.hub.open)(reads(id))
+        } else if !(self.hub.wait)(reads(id), self.by()) {
             return Err(Failed("http2: timed out waiting for the request's body"))
         }
     }
-    Ok(None)
+    Ok(step(1))
 }
 
 // The rest of the request's body, whole: an `Err` when it is larger than
 // the server's `max_body`.
 pub fn body(self: Call) -> Result[Bytes, IoError] {
+    Ok((self.rest()?).0)
+}
+
+// The same, and the trailers.
+fn rest(self: Call) -> Result[(Bytes, List[http.Header]), IoError] {
+    if self.bare {
+        return Ok((bytes([]), []))
+    }
     let mut parts: List[Bytes] = []
     let mut size = 0
     while true {
-        match self.read()? {
-            Some(b) => {
-                size = size + b.len()
-                if size > self.limits.max_body.value() {
-                    return Err(Failed(too_large()))
-                }
-                parts.push(b)
-            },
-            None => { break },
+        let st = self.next()?
+        for b in st.data {
+            size = size + b.len()
+            parts.push(b)
+        }
+        if size > self.limits.max_body.value() {
+            return Err(Failed(too_large()))
+        }
+        if st.note == 1 {
+            return Ok((joined(parts), st.trailers))
         }
     }
-    Ok(joined(parts))
+    Ok((joined(parts), []))
 }
 
 // The header fields that came after the request's body, once it is read.
 pub fn trailers(self: Call) -> List[http.Header] {
-    let st = (self.hub.update)(|s| s)
-    st.streams.get(self.id).map(|x| x.trailers) ?? []
+    if self.bare {
+        return []
+    }
+    let id = self.id
+    (self.hub.with)(|mut s: Serving| { step(0) with trailers: s.streams.get(id).map(|x| x.trailers) ?? [] }).trailers
 }
 
 // Send the response's head. Once, before `send` and `finish`.
 pub fn send_head(self: Call, status: Int, headers: List[http.Header] = []) -> Result[(), IoError] {
-    self.head(status, headers, false)
+    self.head(head_block(status, headers)?, false, false)
 }
 
 // Send a piece of the response's body, as the client takes it.
 pub fn send(self: Call, data: Bytes) -> Result[(), IoError] {
-    if data.is_empty() { Ok(()) } else { self.put(data, false) }
+    if data.is_empty() { Ok(()) } else { self.put(data, 0, false) }
 }
 
 // End the response, with trailers or without.
 pub fn finish(self: Call, trailers: List[http.Header] = []) -> Result[(), IoError] {
     if trailers.is_empty() {
-        return self.put(bytes([]), true)
+        return self.put(bytes([]), 0, true)
     }
-    let fields = check_trailers(trailers)?
-    let id = self.id
-    let st = (self.hub.update)(|s| {
-        let mut r = s
-        r.note = ready(r, id, true)
-        if r.note == 1 {
-            r.streams[id].finished = true
-        }
-        r
-    })
-    if st.note != 1 {
-        return Err(not_ready(st, id))
-    }
-    let (block, _) = hpack.encode(hpack.table(), fields, huffman: true, index: false)
-    self.send_frames(head_frames(id, block, true, st.max_frame))
+    let (block, _) = hpack.encode(hpack.table(), check_trailers(trailers)?, huffman: true, index: false)
+    self.head(block, true, true)
 }
 
-// The response's head, ending the response with it when `last`.
-fn head(self: Call, status: Int, headers: List[http.Header], last: Bool) -> Result[(), IoError] {
-    let fields = head_fields(status, headers)?
+// Send a header block: the response's head, or its trailers (`after`), and
+// the response's end when `last`.
+fn head(self: Call, block: Bytes, after: Bool, last: Bool) -> Result[(), IoError] {
     let id = self.id
-    let st = (self.hub.update)(|s| {
-        let mut r = s
-        r.note = ready(r, id, false)
-        if r.note == 1 {
-            r.streams[id].head_sent = true
-            r.streams[id].finished = last
+    let st = (self.hub.with)(|mut s: Serving| {
+        if !ready(s, id, after) {
+            return refused(s, id)
         }
-        r
+        s.streams[id].head_sent = true
+        s.streams[id].finished = last
+        put_head(mut s.out, id, block, last, s.max_frame)
+        step(0)
     })
-    if st.note != 1 {
-        return Err(not_ready(st, id))
+    match st.why {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
-    let (block, _) = hpack.encode(hpack.table(), fields, huffman: true, index: false)
-    self.send_frames(head_frames(id, block, last, st.max_frame))
+}
+
+// The block of a response's head, or what HTTP/2 has no place for.
+fn head_block(status: Int, headers: List[http.Header]) -> Result[Bytes, IoError] {
+    let (block, _) = hpack.encode(hpack.table(), head_fields(status, headers)?, huffman: true, index: false)
+    Ok(block)
 }
 
 // May stream `id` send its head (`after` false), or what follows it?
-fn ready(s: Serving, id: Int, after: Bool) -> Int {
+fn ready(s: Serving, id: Int, after: Bool) -> Bool {
     match s.streams.get(id) {
-        Some(x) if x.failed == "" && s.error == "" && !x.finished && x.head_sent == after => 1,
-        _ => 0,
+        Some(x) => x.failed == "" && s.error == "" && !x.finished && x.head_sent == after,
+        None => false,
     }
 }
 
-fn not_ready(s: Serving, id: Int) -> IoError {
-    match s.streams.get(id) {
-        Some(x) if x.failed != "" => Failed("http2: {x.failed}"),
-        Some(_) if s.error != "" => Failed("http2: {s.error}"),
-        Some(x) if x.finished => Failed("http2: the response is already finished"),
-        Some(x) if x.head_sent => Failed("http2: the response's head was already sent"),
-        Some(_) => Failed("http2: the response's head comes before its body"),
-        None => Failed("http2: the stream is closed"),
+// Why it may not.
+fn refused(s: Serving, id: Int) -> Step {
+    let why = match s.streams.get(id) {
+        Some(x) if x.failed != "" => "http2: {x.failed}",
+        Some(_) if s.error != "" => "http2: {s.error}",
+        Some(x) if x.finished => "http2: the response is already finished",
+        Some(x) if x.head_sent => "http2: the response's head was already sent",
+        Some(_) => "http2: the response's head comes before its body",
+        None => "http2: the stream is closed",
     }
+    { step(0) with why: Some(Failed(why)) }
 }
 
-// Send `data` in DATA frames as both windows allow; the last one ends the
-// response when `last`.
-fn put(self: Call, data: Bytes, last: Bool) -> Result[(), IoError] {
+// Put DATA frames with what follows `from` in `data` into `out`, as much as
+// both windows and `out` have room for; the last ends the response when
+// `last`. The step's note is where the rest starts. A stream that did not
+// get all of it out is among the blocked.
+fn put_data(mut s: Serving, id: Int, data: Bytes, from: Int, last: Bool) -> Step {
+    let room = s.window.min(s.streams[id].window).max(0)
+    let mut left = room
+    let mut at = from
+    while at < data.len() && left > 0 && s.out.len() < most_out() {
+        let n = (data.len() - at).min(s.max_frame).min(left)
+        let end = last && at + n == data.len()
+        put_frame(mut s.out, 0, if end { 1 } else { 0 }, id, n)
+        s.out.push_all(if n == data.len() { data } else { data.slice(at, at + n) })
+        at = at + n
+        left = left - n
+    }
+    s.window = s.window - (room - left)
+    s.streams[id].window = s.streams[id].window - (room - left)
+    if at < data.len() {
+        if !s.blocked.contains(id) {
+            s.blocked.push(id)
+        }
+    } else if last {
+        if from == data.len() {
+            put_frame(mut s.out, 0, 1, id, 0)
+        }
+        s.streams[id].finished = true
+    }
+    step(at)
+}
+
+// Send what follows `from` in `data`, waiting as often as `put_data` says.
+fn put(self: Call, data: Bytes, from: Int, last: Bool) -> Result[(), IoError] {
     let id = self.id
-    let mut at = 0
-    let mut more = true
-    while more {
-        let left = data.len() - at
-        let st = (self.hub.update)(|s| {
-            let mut r = s
-            r.note = -1
-            if ready(r, id, true) == 1 {
-                let x = r.streams[id]
-                let n = left.min(r.max_frame).min(r.window).min(x.window).max(0)
-                r.window = r.window - n
-                r.streams[id].window = x.window - n
-                r.note = n
-                if last && n == left {
-                    r.streams[id].finished = true
-                }
-            }
-            r
-        })
-        if st.note < 0 {
-            return Err(not_ready(st, id))
+    let mut at = from
+    let mut opened = false
+    while true {
+        let start = at
+        let st = (self.hub.with)(|mut s: Serving| if ready(s, id, true) { put_data(mut s, id, data, start, last) } else { refused(s, id) })
+        if let Some(e) = st.why {
+            return Err(e)
         }
-        if st.note == 0 && left > 0 {
-            if !(self.hub.wait)(id, false, self.by()) {
-                return Err(Failed("http2: timed out waiting for the client to take the response"))
-            }
-        } else {
-            let n = st.note
-            let end = last && n == left
-            self.send_frames([frame(0, if end { 1 } else { 0 }, id, data.slice(at, at + n))])?
-            at = at + n
-            more = at < data.len()
+        if st.note == data.len() {
+            return Ok(())
         }
+        if !opened {
+            opened = (self.hub.open)(sends(id))
+        } else if st.note == start && !(self.hub.wait)(sends(id), self.by()) {
+            return Err(Failed("http2: timed out waiting for the client to take the response"))
+        }
+        at = st.note
     }
     Ok(())
 }
@@ -1601,39 +1690,6 @@ fn by(self: Call) -> By {
         Some(c) if self.limits.wait_ms > 0ms => Some((c, c.now_ms() + self.limits.wait_ms)),
         _ => None,
     }
-}
-
-fn send_frames(self: Call, frames: List[Bytes]) -> Result[(), IoError] {
-    write_frames(self.conn, self.hub, self.limits, frames)
-}
-
-// Write whole frames. A write that fails ends the connection: what comes
-// after it could start in the middle of a frame.
-fn write_frames(c: Conn, hub: ServeHub, limits: Limits, frames: List[Bytes]) -> Result[(), IoError] {
-    if frames.is_empty() {
-        return Ok(())
-    }
-    (hub.lock)()
-    defer (hub.unlock)()
-    if (hub.update)(|s| s).broken {
-        return Err(Failed("http2: {gone()}"))
-    }
-    let sent = match limits.clock {
-        Some(k) if limits.wait_ms > 0ms => c.write_within(k, limits.wait_ms, join(frames)),
-        _ => c.write(join(frames)),
-    }
-    if sent.is_err() {
-        let s = (hub.update)(|s| {
-            let mut r = serve_fail(quiet(s), -1, gone())
-            r.broken = true
-            r
-        })
-        for w in s.wakes {
-            (hub.wake)(w)
-        }
-        c.close()
-    }
-    sent
 }
 
 fn gone() -> Str {
@@ -1648,19 +1704,48 @@ fn joined(parts: List[Bytes]) -> Bytes {
     if parts.len() == 1 { parts[0] } else { parts.map(|p| p.to_str()).join("").to_bytes() }
 }
 
+// Put a frame's 9-byte header at the end of `out`: `n` bytes follow it.
+fn put_frame(mut out: Bytes, kind: Int, flags: Int, id: Int, n: Int) {
+    let at = out.len()
+    out.push_all(nine())
+    out.put_u32_be(at, (n << 8 | kind).to_uint32())
+    out.put_u8(at + 4, flags.to_uint8())
+    out.put_u32_be(at + 5, id.to_uint32())
+}
+
+@const
+fn nine() -> Bytes {
+    bytes_of(0, 9)
+}
+
+fn put_u32(mut out: Bytes, n: Int) {
+    let at = out.len()
+    out.push_all(bytes_of(0, 4))
+    out.put_u32_be(at, n.to_uint32())
+}
+
+// WINDOW_UPDATE: `n` bytes more on stream `id`, or on the connection (0).
+fn put_window(mut out: Bytes, id: Int, n: Int) {
+    put_frame(mut out, 8, 0, id, 4)
+    put_u32(mut out, n)
+}
+
+// RST_STREAM.
+fn put_reset(mut out: Bytes, id: Int, code: Int) {
+    put_frame(mut out, 3, 0, id, 4)
+    put_u32(mut out, code)
+}
+
 // A header block in HEADERS and as many CONTINUATIONs as it needs.
-fn head_frames(id: Int, block: Bytes, last: Bool, size: Int) -> List[Bytes] {
-    let mut frames: List[Bytes] = []
+fn put_head(mut out: Bytes, id: Int, block: Bytes, last: Bool, size: Int) {
     let mut at = 0
     while at == 0 || at < block.len() {
         let end = if at + size >= block.len() { 4 } else { 0 }
         let piece = block.slice(at, at + size)
-        frames.push(if at == 0 {
-            frame(1, end | (if last { 1 } else { 0 }), id, piece)
-        } else { frame(9, end, id, piece) })
+        put_frame(mut out, if at == 0 { 1 } else { 9 }, if at == 0 && last { end | 1 } else { end }, id, piece.len())
+        out.push_all(piece)
         at = at + size
     }
-    frames
 }
 
 // The fields of a response's head, or what HTTP/2 has no place for.
@@ -1690,17 +1775,26 @@ fn check_trailers(headers: List[http.Header]) -> Result[List[(Str, Str)], IoErro
 }
 
 fn connection_header(name: Str) -> Bool {
-    ["connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade"].contains(name)
+    match name {
+        "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade" => true,
+        _ => false,
+    }
+}
+
+// The bytes a token has, in lower case.
+@const
+fn name_bytes() -> List[Bool] {
+    let marks = "!#$%&'*+-.^_`|~".to_bytes().to_list()
+    (0..<256).map(|c| c >= 97 && c <= 122 || c >= 48 && c <= 57 || marks.contains(c))
 }
 
 // A field name in lower case, of the bytes a token has.
 fn field_name(name: Str) -> Bool {
+    let ok = name_bytes()
     let b = name.to_bytes()
     let mut i = 0
     while i < b.len() {
-        let c = b[i]
-        let ok = c >= 97 && c <= 122 || c >= 48 && c <= 57 || [33, 35, 36, 37, 38, 39, 42, 43, 45, 46, 94, 95, 96, 124, 126].contains(c)
-        if !ok {
+        if !ok[b[i]] {
             return false
         }
         i = i + 1
@@ -1708,32 +1802,41 @@ fn field_name(name: Str) -> Bool {
     b.len() > 0
 }
 
+// No line break or NUL. Eight bytes at a time: only where one of them is
+// below 14 is it looked at.
 fn field_value(v: Str) -> Bool {
-    !v.contains("\r") && !v.contains("\n") && !v.contains("\0")
+    let b = v.to_bytes()
+    let n = b.len()
+    let mut i = 0
+    while i + 8 <= n {
+        let w = b.i64_le(i)
+        if (w -% 0x0e0e0e0e0e0e0e0e) & (w ^ -1) & -9187201950435737472 != 0 && !plain_bytes(b, i, i + 8) {
+            return false
+        }
+        i = i + 8
+    }
+    plain_bytes(b, i, n)
+}
+
+fn plain_bytes(b: Bytes, from: Int, to: Int) -> Bool {
+    let mut i = from
+    while i < to {
+        let c = b[i]
+        if c == 13 || c == 10 || c == 0 {
+            return false
+        }
+        i = i + 1
+    }
+    true
 }
 
 // ---------- a connection being served ----------
 
-// The next bytes from `c`, within `left` when the limits have a clock and
-// an idle limit; None once `told` closes, if it does first.
-fn read_until(c: Conn, limits: Limits, left: Int[ms], told: Option[Chan[()]]) -> Result[Option[Str], IoError] {
-    let read = || match limits.clock {
-        Some(k) if limits.idle_ms > 0ms => c.read_within(k, left),
-        _ => c.read(),
-    }
-    let stop = told ?? { return read().map(|m| Some(m)) }
-    let mut got: Option[Result[Str, IoError]] = None
-    group g until stop.recv() {
-        got = Some(read())
-    }
-    match got {
-        Some(r) => r.map(|m| Some(m)),
-        None => Ok(None),
-    }
-}
-
-fn run_conn(c: Conn, limits: Limits, told: Option[Chan[()]], handler: fn(Call) -> Result[(), IoError]) -> Int {
-    let st: Shared[Serving] = shared(Serving {
+// The state of a connection just made, with this end's first SETTINGS to
+// send: how many requests at once, and how large a head.
+fn serving(limits: Limits) -> Serving {
+    let hello = setting(3, limits.max_streams) + setting(6, 65536)
+    Serving {
         streams: map(),
         max_streams: limits.max_streams,
         greeted: false,
@@ -1751,46 +1854,76 @@ fn run_conn(c: Conn, limits: Limits, told: Option[Chan[()]], handler: fn(Call) -
         resets: 0,
         running: 0,
         active: now_of(limits),
-        broken: false,
         error: "",
         stopping: false,
-        out: [],
+        out: frame(4, 0, 0, hello),
+        writing: true,
+        last: false,
+        gone: false,
+        full: false,
+        blocked: [],
         wakes: [],
         starts: [],
-        note: 0,
-    })
-    let writer: Chan[Int] = channel(1)
-    writer.send(1)
-    let chans: Shared[Map[Int, Chan[Int]]] = shared(map())
+    }
+}
+
+// A connection's tasks: one reads it and starts a task for each request, and
+// one writes the frames they all put in `out`, whatever has gathered there at
+// once.
+fn run_conn(c: Conn, limits: Limits, told: Option[Chan[()]], handler: fn(Call) -> Result[(), IoError]) -> Int {
+    let cell: Chan[Serving] = channel(1)
+    cell.send(serving(limits))
+    // there is something to write
+    let poke: Chan[()] = channel(1)
+    let chans: Shared[Map[Int, Chan[()]]] = shared(map())
     let hub = ServeHub {
-        update: |f| st.update(f),
-        lock: || {
-            let _ = writer.recv()
-        },
-        unlock: || writer.send(1),
-        open: |id| {
-            let reads: Chan[Int] = channel(1)
-            let sends: Chan[Int] = channel(1)
-            let _ = chans.update(|m| {
-                let mut m2 = m
-                m2[id * 2] = reads
-                m2[id * 2 + 1] = sends
-                m2
-            })
-        },
-        wake: |id| {
-            let m = chans.get()
-            for k in [id * 2, id * 2 + 1] {
-                match m.get(k) {
-                    Some(ch) => select {
-                        ch.send(1) => (),
+        with: |f| {
+            // nothing may stand between taking the state and the `defer` that
+            // gives it back: the task may be cancelled at any call
+            let Some(taken) = cell.recv() else {
+                return { step(0) with why: Some(Failed("http2: the stream is closed")) }
+            }
+            let mut s = taken
+            defer {
+                limen_hold(1)
+                defer limen_hold(-1)
+                let wakes = s.wakes
+                s.wakes = []
+                let write = !s.writing && (!s.out.is_empty() || s.last)
+                if write {
+                    s.writing = true
+                }
+                cell.send(s)
+                if write {
+                    select {
+                        poke.send(()) => (),
                         _ => (),
-                    },
-                    None => (),
+                    }
+                }
+                if !wakes.is_empty() {
+                    let m = chans.get()
+                    for k in wakes {
+                        if let Some(ch) = m.get(k) {
+                            select {
+                                ch.send(()) => (),
+                                _ => (),
+                            }
+                        }
+                    }
                 }
             }
+            changed(mut s, f)
         },
-        wait: |id, reading, by| match chans.get().get(if reading { id * 2 } else { id * 2 + 1 }) {
+        open: |k| {
+            let ch: Chan[()] = channel(1)
+            let _ = chans.update(|m| {
+                let mut m2 = m
+                m2[k] = ch
+                m2
+            })
+            true
+        },
+        wait: |k, by| match chans.get().get(k) {
             Some(ch) => match by {
                 Some((clock, at)) => select {
                     _w = ch.recv() => true,
@@ -1803,52 +1936,57 @@ fn run_conn(c: Conn, limits: Limits, told: Option[Chan[()]], handler: fn(Call) -
             },
             None => true,
         },
-        forget: |id| {
-            let _ = chans.update(|m| {
-                let mut m2 = m
-                m2.remove(id * 2)
-                m2.remove(id * 2 + 1)
-                m2
-            })
+        forget: |k| {
+            if chans.get().contains(k) {
+                let _ = chans.update(|m| {
+                    let mut m2 = m
+                    m2.remove(k)
+                    m2
+                })
+            }
         },
     }
     let answered = atomic(0)
-    // the first SETTINGS: how many requests at once, and how large a head
-    let hello = setting(3, limits.max_streams) + setting(6, 65536)
-    if write_frames(c, hub, limits, [frame(4, 0, 0, hello)]).is_err() {
-        c.close()
-        return 0
-    }
     let _ = group g interleaved {
-        let mut open = true
-        while open {
-            let before = (hub.update)(|s| s)
-            let left = if before.running > 0 { limits.idle_ms } else { (before.active + limits.idle_ms - now_of(limits)).max(0ms) }
-            let got = if before.stopping {
-                // look again shortly whether the last stream has ended
-                match limits.clock {
-                    Some(k) => c.read_within(k, stop_poll_ms()),
-                    None => c.read(),
-                }.map(|m| Some(m))
-            } else {
-                read_until(c, limits, left, told)
+        g.go(|| {
+            // handlers still sending or reading see the connection's error
+            defer c.close()
+            write_out(c, hub, limits, poke, told)
+        })
+        let mut going = true
+        let mut running = 0
+        let mut active = now_of(limits)
+        while going {
+            let got = match limits.clock {
+                Some(k) if limits.idle_ms > 0ms => c.read_within(k, if running > 0 { limits.idle_ms } else { (active + limits.idle_ms - k.now_ms()).max(0ms) }),
+                _ => c.read(),
             }
             let now = now_of(limits)
-            let s = match got {
-                Ok(None) => (hub.update)(|s| serve_stop(quiet(s))),
-                Ok(Some(more)) if more == "" => (hub.update)(|s| serve_fail(quiet(s), -1, gone())),
-                Err(Failed(m)) if m.starts_with("timed out") && before.stopping => (hub.update)(|s| quiet(s)),
-                Ok(Some(more)) => (hub.update)(|s| serve_take(s, more.to_bytes())),
-                Err(Failed(m)) if m.starts_with("timed out") => (hub.update)(|s| if s.running > 0 || now - s.active < limits.idle_ms {
-                    quiet(s)
-                } else {
-                    serve_fail(quiet(s), 0, "the connection was idle")
-                }),
-                Err(e) => (hub.update)(|s| serve_fail(quiet(s), -1, "{e}")),
+            let st = (hub.with)(|mut s: Serving| {
+                match got {
+                    Ok(more) if more == "" => serve_fail(mut s, -1, gone()),
+                    Ok(more) => serve_take(mut s, more.to_bytes()),
+                    Err(Failed(m)) if m.starts_with("timed out") => {
+                        if s.running == 0 && now - s.active >= limits.idle_ms {
+                            serve_fail(mut s, 0, "the connection was idle")
+                        }
+                    },
+                    Err(e) => serve_fail(mut s, -1, "{e}"),
+                }
+                let starts = s.starts
+                s.starts = []
+                s.full = s.out.len() > most_out() && s.error == ""
+                { step(if s.gone { 2 } else if s.full { 1 } else { 0 }) with starts, running: s.running, active: s.active, over: s.error != "" }
+            })
+            running = st.running
+            active = st.active
+            going = !st.over
+            if st.note == 2 {
+                // a write under way ends too
+                c.close()
             }
-            for (id, req) in s.starts {
-                (hub.open)(id)
-                let call = Call { request: req, id, conn: c, hub, limits }
+            for (id, req, bare) in st.starts {
+                let call = Call { request: req, id, bare, hub, limits }
                 g.go(|| {
                     let ok = match catch(|| handler(call)) {
                         Ok(Ok(_)) => true,
@@ -1863,21 +2001,109 @@ fn run_conn(c: Conn, limits: Limits, told: Option[Chan[()]], handler: fn(Call) -
                     }
                 })
             }
-            let sent = write_frames(c, hub, limits, s.out)
-            for w in s.wakes {
-                (hub.wake)(w)
+            // a client that takes nothing gets nothing more to answer
+            let mut full = st.note == 1
+            if full {
+                let _ = (hub.open)(reads(0))
             }
-            if s.error != "" || sent.is_err() {
-                open = false
-            }
-            if s.stopping && (hub.update)(|s| s).running == 0 {
-                open = false
+            while full {
+                full = (hub.with)(|mut s: Serving| step(if s.full { 1 } else { 0 })).note == 1
+                if full {
+                    let _ = (hub.wait)(reads(0), None)
+                }
             }
         }
-        // handlers still sending or reading see the connection's error
-        c.close()
     }
     answered.get()
+}
+
+// One step on a connection's state, which a cancellation must not leave
+// half changed for the others.
+fn changed(mut s: Serving, f: fn(mut Serving) -> Step) -> Step {
+    limen_hold(1)
+    defer limen_hold(-1)
+    f(mut s)
+}
+
+// Write what gathers in `out` until there is nothing more to come. Once
+// `told` closes, the connection starts to stop.
+fn write_out(c: Conn, hub: ServeHub, limits: Limits, poke: Chan[()], told: Option[Chan[()]]) {
+    let mut told = told
+    let mut idle = false
+    while true {
+        let stop = match told {
+            None => {
+                if idle {
+                    let _ = poke.recv()
+                }
+                false
+            },
+            Some(t) if idle => select {
+                _t = t.recv() => true,
+                _p = poke.recv() => false,
+            },
+            Some(t) => select {
+                _t = t.recv() => true,
+                _ => false,
+            },
+        }
+        if stop {
+            told = None
+            let _ = (hub.with)(|mut s: Serving| {
+                serve_stop(mut s)
+                step(0)
+            })
+        }
+        // the handlers that are ready go first, so that one write has all
+        // their responses
+        limen_yield()
+        let st = (hub.with)(|mut s: Serving| {
+            let out = s.out
+            s.out = bytes([])
+            s.writing = !out.is_empty()
+            unblock(mut s)
+            if s.full {
+                s.full = false
+                s.wakes.push(reads(0))
+            }
+            { step(if s.last { 1 } else { 0 }) with data: [out] }
+        })
+        idle = st.data[0].is_empty()
+        if idle {
+            if st.note == 1 {
+                return
+            }
+        } else {
+            let text = st.data[0].to_str()
+            let sent = match limits.clock {
+                Some(k) if limits.wait_ms > 0ms => c.write_within(k, limits.wait_ms, text),
+                _ => c.write(text),
+            }
+            if sent.is_err() {
+                // what came after it could start in the middle of a frame
+                let _ = (hub.with)(|mut s: Serving| {
+                    serve_fail(mut s, -1, gone())
+                    step(0)
+                })
+                return
+            }
+        }
+    }
+}
+
+// Wake the streams that wait to send and now may.
+fn unblock(mut s: Serving) {
+    if s.blocked.is_empty() || s.window <= 0 && s.error == "" {
+        return
+    }
+    let mut still: List[Int] = []
+    for id in s.blocked {
+        match s.streams.get(id) {
+            Some(x) if x.window <= 0 && x.failed == "" && s.error == "" => still.push(id),
+            _ => s.wakes.push(sends(id)),
+        }
+    }
+    s.blocked = still
 }
 
 // The handler of `call` is done: a response it did not finish is reset, as
@@ -1885,66 +2111,59 @@ fn run_conn(c: Conn, limits: Limits, told: Option[Chan[()]], handler: fn(Call) -
 fn end_call(call: Call, ok: Bool) -> Bool {
     let id = call.id
     let now = now_of(call.limits)
-    let st = (call.hub.update)(|s| {
-        let mut r = s
-        r.running = r.running - 1
-        r.active = now
-        r.note = 0
-        match r.streams.get(id) {
-            Some(x) if x.failed == "" && r.error == "" => {
-                let done = x.finished
-                r.note = if !done { 2 } else if !x.ended { 3 } else { 1 }
-                if done {
-                    r.resets = (r.resets - 1).max(0)
+    let st = (call.hub.with)(|mut s: Serving| {
+        s.running = s.running - 1
+        s.active = now
+        let mut note = 0
+        match s.streams.get(id) {
+            Some(x) if x.failed == "" && s.error == "" => {
+                if !x.finished {
+                    put_reset(mut s.out, id, 2)  // INTERNAL_ERROR
+                } else {
+                    if !x.ended {
+                        // NO_ERROR: the response is whole, the rest of the
+                        // request unwanted
+                        put_reset(mut s.out, id, 0)
+                    }
+                    s.resets = (s.resets - 1).max(0)
+                    note = 1
                 }
             },
             _ => {},
         }
-        r.streams.remove(id)
-        r
+        s.streams.remove(id)
+        if s.blocked.contains(id) {
+            s.blocked = s.blocked.filter(|b| b != id)
+        }
+        s.last = s.last || s.stopping && s.running == 0
+        step(note)
     })
-    (call.hub.forget)(id)
-    if st.note == 2 {
-        // INTERNAL_ERROR
-        let _ = call.send_frames([frame(3, 0, id, u32(2))])
-    }
-    if st.note == 3 {
-        // NO_ERROR: the response is whole, the rest of the request unwanted
-        let _ = call.send_frames([frame(3, 0, id, u32(0))])
-    }
-    ok && (st.note == 1 || st.note == 3)
+    (call.hub.forget)(reads(id))
+    (call.hub.forget)(sends(id))
+    ok && st.note == 1
 }
 
-fn quiet(s: Serving) -> Serving {
-    let mut r = s
-    r.out = []
-    r.wakes = []
-    r.starts = []
-    r
-}
-
-// The state after `more` bytes arrived (see `take`).
-fn serve_take(s: Serving, more: Bytes) -> Serving {
-    let mut r = quiet(s)
-    let buf = if r.buf.is_empty() { more } else { r.buf + more }
+// `more` bytes arrived (see `take`).
+fn serve_take(mut s: Serving, more: Bytes) {
+    let buf = if s.buf.is_empty() { more } else { s.buf + more }
     let mut at = 0
-    if !r.greeted {
+    if !s.greeted {
         let preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_bytes()
         let n = buf.len().min(24)
         if buf.slice(0, n) != preface.slice(0, n) {
-            return serve_fail(r, 1, "the client does not speak HTTP/2")
+            return serve_fail(mut s, 1, "the client does not speak HTTP/2")
         }
         if n < 24 {
-            r.buf = buf
-            return r
+            s.buf = buf
+            return
         }
-        r.greeted = true
+        s.greeted = true
         at = 24
     }
-    while r.error == "" && buf.len() - at >= 9 {
+    while s.error == "" && buf.len() - at >= 9 {
         let len = buf[at] << 16 | buf[at + 1] << 8 | buf[at + 2]
         if len > 16384 {
-            return serve_fail(r, 6, "the client sent a frame of {len} bytes, more than the 16384 allowed")
+            return serve_fail(mut s, 6, "the client sent a frame of {len} bytes, more than the 16384 allowed")
         }
         if buf.len() - at < 9 + len {
             break
@@ -1952,282 +2171,270 @@ fn serve_take(s: Serving, more: Bytes) -> Serving {
         let kind = buf[at + 3]
         let flags = buf[at + 4]
         let id = (buf[at + 5] & 127) << 24 | buf[at + 6] << 16 | buf[at + 7] << 8 | buf[at + 8]
-        if !r.settled && (kind != 4 || flags & 1 != 0) {
-            return serve_fail(r, 1, "the first frame is not SETTINGS")
+        if !s.settled && (kind != 4 || flags & 1 != 0) {
+            return serve_fail(mut s, 1, "the first frame is not SETTINGS")
         }
-        r = serve_frame(r, kind, flags, id, buf.slice(at + 9, at + 9 + len))
+        serve_frame(mut s, kind, flags, id, buf.slice(at + 9, at + 9 + len))
         at = at + 9 + len
     }
-    r.buf = buf.slice(at, buf.len())
-    r
+    s.buf = buf.slice(at, buf.len())
 }
 
 // Handle one frame.
-fn serve_frame(s: Serving, kind: Int, flags: Int, id: Int, p: Bytes) -> Serving {
-    let mut r = s
-    if r.block_id != 0 && (kind != 9 || id != r.block_id) {
-        return serve_fail(r, 1, "a header block was interrupted by another frame")
+fn serve_frame(mut s: Serving, kind: Int, flags: Int, id: Int, p: Bytes) {
+    if s.block_id != 0 && (kind != 9 || id != s.block_id) {
+        return serve_fail(mut s, 1, "a header block was interrupted by another frame")
     }
     if (kind == 0 || kind == 1 || kind == 2 || kind == 3) && id == 0 {
-        return serve_fail(r, 1, "a frame of type {kind} on stream 0")
+        return serve_fail(mut s, 1, "a frame of type {kind} on stream 0")
     }
     if (kind == 4 || kind == 6 || kind == 7) && id != 0 {
-        return serve_fail(r, 1, "a frame of type {kind} on stream {id}")
+        return serve_fail(mut s, 1, "a frame of type {kind} on stream {id}")
     }
-    if (kind == 0 || kind == 3 || kind == 8) && id > r.last_id {
-        return serve_fail(r, 1, "a frame of type {kind} on idle stream {id}")
+    if (kind == 0 || kind == 3 || kind == 8) && id > s.last_id {
+        return serve_fail(mut s, 1, "a frame of type {kind} on idle stream {id}")
     }
     if kind == 0 {
         // DATA: the connection's room is given back at once, the stream's
         // as its handler reads
         let data = match unpad(p, flags) {
             Ok(d) => d,
-            Err(m) => { return serve_fail(r, 1, m) },
+            Err(m) => { return serve_fail(mut s, 1, m) },
         }
         if p.len() > 0 {
-            r.out.push(frame(8, 0, 0, u32(p.len())))
+            put_window(mut s.out, 0, p.len())
         }
-        match r.streams.get(id) {
+        match s.streams.get(id) {
             Some(x) if x.failed == "" => {
                 if x.ended {
-                    return serve_reset(r, id, 5, "data after the request's end")
+                    return serve_reset(mut s, id, 5, "data after the request's end")
                 }
                 // padding is not kept, so its room is given back here
                 let padding = p.len() - data.len()
                 if x.held + p.len() > 65535 {
-                    return serve_reset(r, id, 3, "more data than the stream's window allows")
+                    return serve_reset(mut s, id, 3, "more data than the stream's window allows")
                 }
                 let end = flags & 1 != 0
                 let size = x.size + data.len()
                 if x.length >= 0 && (size > x.length || (end && size != x.length)) {
-                    return serve_reset(r, id, 1, "the body is not as long as content-length says")
+                    return serve_reset(mut s, id, 1, "the body is not as long as content-length says")
                 }
                 if data.len() > 0 {
-                    r.streams[id].data.push(data)
+                    s.streams[id].data.push(data)
                 }
-                r.streams[id].held = x.held + data.len()
-                r.streams[id].size = size
+                s.streams[id].held = x.held + data.len()
+                s.streams[id].size = size
                 if end {
-                    r.streams[id].ended = true
+                    s.streams[id].ended = true
                 } else if padding > 0 {
-                    r.out.push(frame(8, 0, id, u32(padding)))
+                    put_window(mut s.out, id, padding)
                 }
-                r.wakes.push(id)
+                s.wakes.push(reads(id))
             },
             _ => {},
         }
-        r
     } else if kind == 1 {
         // HEADERS
         let body = match unpad(p, flags) {
             Ok(d) => d,
-            Err(m) => { return serve_fail(r, 1, m) },
+            Err(m) => { return serve_fail(mut s, 1, m) },
         }
         let piece = if flags & 32 != 0 {
             if body.len() < 5 {
-                return serve_fail(r, 6, "a HEADERS frame too short for its priority")
+                return serve_fail(mut s, 6, "a HEADERS frame too short for its priority")
             }
             body.slice(5, body.len())
         } else {
             body
         }
         if id % 2 == 0 {
-            return serve_fail(r, 1, "the client used stream {id}, an even number")
+            return serve_fail(mut s, 1, "the client used stream {id}, an even number")
         }
         let end = flags & 1 != 0
         if flags & 4 != 0 {
-            serve_block(r, id, piece, end)
+            serve_block(mut s, id, piece, end)
         } else {
-            r.block_id = id
-            r.block = [piece]
-            r.block_size = piece.len()
-            r.block_end = end
-            r
+            s.block_id = id
+            s.block = [piece]
+            s.block_size = piece.len()
+            s.block_end = end
         }
     } else if kind == 9 {
         // CONTINUATION
-        if r.block_id == 0 {
-            return serve_fail(r, 1, "a CONTINUATION frame with no header block before it")
+        if s.block_id == 0 {
+            return serve_fail(mut s, 1, "a CONTINUATION frame with no header block before it")
         }
-        r.block.push(p)
-        r.block_size = r.block_size + p.len()
-        if r.block_size > 65536 || r.block.len() > 64 {
-            return serve_fail(r, 11, "a header block larger than 64 KB")
+        s.block.push(p)
+        s.block_size = s.block_size + p.len()
+        if s.block_size > 65536 || s.block.len() > 64 {
+            return serve_fail(mut s, 11, "a header block larger than 64 KB")
         }
         if flags & 4 == 0 {
-            return r
+            return
         }
-        let whole = joined(r.block)
-        let end = r.block_end
-        r.block_id = 0
-        r.block = []
-        r.block_size = 0
-        serve_block(r, id, whole, end)
+        let whole = joined(s.block)
+        let end = s.block_end
+        s.block_id = 0
+        s.block = []
+        s.block_size = 0
+        serve_block(mut s, id, whole, end)
     } else if kind == 2 {
-        if p.len() != 5 { serve_fail(r, 6, "a PRIORITY frame of {p.len()} bytes") } else { r }
+        if p.len() != 5 { serve_fail(mut s, 6, "a PRIORITY frame of {p.len()} bytes") } else { () }
     } else if kind == 3 {
         // RST_STREAM. A client that keeps starting requests and taking them
         // back makes work at no cost to itself, so there is a limit.
         if p.len() != 4 {
-            return serve_fail(r, 6, "an RST_STREAM frame of {p.len()} bytes")
+            return serve_fail(mut s, 6, "an RST_STREAM frame of {p.len()} bytes")
         }
-        match r.streams.get(id) {
+        match s.streams.get(id) {
             Some(x) if x.failed == "" => {
-                r.streams[id].failed = "the client reset the stream ({error_name(read_u32(p, 0))})"
-                r.streams[id].data = []
-                r.wakes.push(id)
+                s.streams[id].failed = "the client reset the stream ({error_name(read_u32(p, 0))})"
+                s.streams[id].data = []
+                wake_stream(mut s, id)
             },
             _ => {},
         }
-        r.resets = r.resets + 1
-        if r.resets > 1000 {
-            return serve_fail(r, 11, "too many requests taken back")
+        s.resets = s.resets + 1
+        if s.resets > 1000 {
+            return serve_fail(mut s, 11, "too many requests taken back")
         }
-        r
     } else if kind == 4 {
-        serve_settings(r, flags, p)
+        serve_settings(mut s, flags, p)
     } else if kind == 5 {
-        serve_fail(r, 1, "PUSH_PROMISE from a client")
+        serve_fail(mut s, 1, "PUSH_PROMISE from a client")
     } else if kind == 6 {
         // PING
         if p.len() != 8 {
-            return serve_fail(r, 6, "a PING frame of {p.len()} bytes")
+            return serve_fail(mut s, 6, "a PING frame of {p.len()} bytes")
         }
         if flags & 1 == 0 {
-            r.out.push(frame(6, 1, 0, p))
+            s.out.push_all(frame(6, 1, 0, p))
         }
-        r
     } else if kind == 7 {
         // GOAWAY: the client starts nothing more; what it started goes on
-        if p.len() < 8 { serve_fail(r, 6, "a GOAWAY frame of {p.len()} bytes") } else { r }
+        if p.len() < 8 { serve_fail(mut s, 6, "a GOAWAY frame of {p.len()} bytes") } else { () }
     } else if kind == 8 {
         // WINDOW_UPDATE
         if p.len() != 4 {
-            return serve_fail(r, 6, "a WINDOW_UPDATE frame of {p.len()} bytes")
+            return serve_fail(mut s, 6, "a WINDOW_UPDATE frame of {p.len()} bytes")
         }
         let n = read_u32(p, 0) & 2147483647
         if id == 0 {
             if n == 0 {
-                return serve_fail(r, 1, "a WINDOW_UPDATE of 0 for the connection")
+                return serve_fail(mut s, 1, "a WINDOW_UPDATE of 0 for the connection")
             }
-            r.window = r.window + n
-            if r.window > 2147483647 {
-                return serve_fail(r, 3, "the connection's window grew past 2^31 - 1")
+            s.window = s.window + n
+            if s.window > 2147483647 {
+                return serve_fail(mut s, 3, "the connection's window grew past 2^31 - 1")
             }
-            r.wakes = r.wakes + r.streams.keys()
-            return r
+            unblock(mut s)
+            return
         }
-        match r.streams.get(id) {
+        match s.streams.get(id) {
             Some(x) if x.failed == "" => {
                 if n == 0 {
-                    return serve_reset(r, id, 1, "the client sent a WINDOW_UPDATE of 0")
+                    return serve_reset(mut s, id, 1, "the client sent a WINDOW_UPDATE of 0")
                 }
                 if x.window + n > 2147483647 {
-                    return serve_reset(r, id, 3, "the client grew the stream's window past 2^31 - 1")
+                    return serve_reset(mut s, id, 3, "the client grew the stream's window past 2^31 - 1")
                 }
-                r.streams[id].window = x.window + n
-                r.wakes.push(id)
+                s.streams[id].window = x.window + n
+                s.wakes.push(sends(id))
             },
             _ => {},
         }
-        r
     } else {
-        r
     }
 }
 
-fn serve_settings(s: Serving, flags: Int, p: Bytes) -> Serving {
-    let mut r = s
+fn serve_settings(mut s: Serving, flags: Int, p: Bytes) {
     if flags & 1 != 0 {
-        return if p.len() != 0 { serve_fail(r, 6, "a SETTINGS acknowledgement with a payload") } else { r }
+        return if p.len() != 0 { serve_fail(mut s, 6, "a SETTINGS acknowledgement with a payload") } else { () }
     }
     if p.len() % 6 != 0 {
-        return serve_fail(r, 6, "a SETTINGS frame of {p.len()} bytes")
+        return serve_fail(mut s, 6, "a SETTINGS frame of {p.len()} bytes")
     }
-    r.settled = true
+    s.settled = true
     let mut i = 0
     while i < p.len() {
         let key = p[i] << 8 | p[i + 1]
         let v = read_u32(p, i + 2)
         if key == 2 && v > 1 {
-            return serve_fail(r, 1, "SETTINGS_ENABLE_PUSH of {v}")
+            return serve_fail(mut s, 1, "SETTINGS_ENABLE_PUSH of {v}")
         }
         if key == 4 {
             if v > 2147483647 {
-                return serve_fail(r, 3, "SETTINGS_INITIAL_WINDOW_SIZE of {v}")
+                return serve_fail(mut s, 3, "SETTINGS_INITIAL_WINDOW_SIZE of {v}")
             }
-            let delta = v - r.initial_window
-            for sid in r.streams.keys() {
-                r.streams[sid].window = r.streams[sid].window + delta
-                if r.streams[sid].window > 2147483647 {
-                    return serve_fail(r, 3, "a stream's window grew past 2^31 - 1")
+            let delta = v - s.initial_window
+            for sid in s.streams.keys() {
+                s.streams[sid].window = s.streams[sid].window + delta
+                if s.streams[sid].window > 2147483647 {
+                    return serve_fail(mut s, 3, "a stream's window grew past 2^31 - 1")
                 }
             }
-            r.initial_window = v
+            s.initial_window = v
         }
         if key == 5 {
             if v < 16384 || v > 16777215 {
-                return serve_fail(r, 1, "SETTINGS_MAX_FRAME_SIZE of {v}")
+                return serve_fail(mut s, 1, "SETTINGS_MAX_FRAME_SIZE of {v}")
             }
-            r.max_frame = v
+            s.max_frame = v
         }
         i = i + 6
     }
-    r.out.push(frame(4, 1, 0, bytes([])))
-    r.wakes = r.wakes + r.streams.keys()
-    r
+    put_frame(mut s.out, 4, 1, 0, 0)
+    unblock(mut s)
 }
 
 // A whole header block: a new request's head, or a request's trailers. It
 // is always decoded, so the table stays in step with the client's.
-fn serve_block(s: Serving, id: Int, block: Bytes, end: Bool) -> Serving {
-    let mut r = s
-    let fields = match hpack.decode(r.dec, block) {
+fn serve_block(mut s: Serving, id: Int, block: Bytes, end: Bool) {
+    let fields = match hpack.decode(s.dec, block) {
         Ok((fs, t)) => {
-            r.dec = t
+            s.dec = t
             fs
         },
-        Err(m) => { return serve_fail(r, 9, m) },
+        Err(m) => { return serve_fail(mut s, 9, m) },
     }
     let plain = fields.filter(|f| !f.0.starts_with(":")).map(|f| http.Header { name: f.0, value: f.1 })
-    if id <= r.last_id {
-        match r.streams.get(id) {
+    if id <= s.last_id {
+        match s.streams.get(id) {
             Some(x) if x.failed == "" => {
                 if x.ended {
-                    return serve_reset(r, id, 5, "headers after the request's end")
+                    return serve_reset(mut s, id, 5, "headers after the request's end")
                 }
                 if !end || fields.any(|f| f.0.starts_with(":")) || plain.any(|h| !field_name(h.name)) {
-                    return serve_reset(r, id, 1, "the request's trailers are malformed")
+                    return serve_reset(mut s, id, 1, "the request's trailers are malformed")
                 }
                 if x.length >= 0 && x.size != x.length {
-                    return serve_reset(r, id, 1, "the body is not as long as content-length says")
+                    return serve_reset(mut s, id, 1, "the body is not as long as content-length says")
                 }
-                r.streams[id].trailers = plain
-                r.streams[id].ended = true
-                r.wakes.push(id)
+                s.streams[id].trailers = plain
+                s.streams[id].ended = true
+                s.wakes.push(reads(id))
             },
             _ => {},
         }
-        return r
+        return
     }
-    r.last_id = id
+    s.last_id = id
     let (req, length) = match request_of(fields, end) {
         Ok(x) => x,
         Err(_) => {
-            r.out.push(frame(3, 0, id, u32(1)))
-            return r
+            put_reset(mut s.out, id, 1)
+            return
         },
     }
-    if r.running >= r.max_streams || r.stopping {
+    if s.running >= s.max_streams || s.stopping {
         // REFUSED_STREAM: safe to send again (after a GOAWAY, on another
         // connection)
-        r.out.push(frame(3, 0, id, u32(7)))
-        return r
+        put_reset(mut s.out, id, 7)
+        return
     }
-    r.running = r.running + 1
-    r.streams[id] = Incoming { window: r.initial_window, data: [], held: 0, size: 0, length, trailers: [], ended: end, head_sent: false, finished: false, failed: "" }
-    r.starts.push((id, req))
-    r
+    s.running = s.running + 1
+    s.streams[id] = Incoming { window: s.initial_window, data: [], held: 0, size: 0, length, trailers: [], ended: end, head_sent: false, finished: false, failed: "" }
+    s.starts.push((id, req, end))
 }
 
 // The request a head's fields are, and its content-length (-1 without one),
@@ -2307,46 +2514,963 @@ fn digits(s: Str) -> Bool {
 }
 
 // A stream error: the stream fails with `why`, and the client is told.
-fn serve_reset(s: Serving, id: Int, code: Int, why: Str) -> Serving {
-    let mut r = s
-    if r.streams.contains(id) {
-        r.streams[id].failed = why
-        r.streams[id].data = []
-        r.wakes.push(id)
+fn serve_reset(mut s: Serving, id: Int, code: Int, why: Str) {
+    if s.streams.contains(id) {
+        s.streams[id].failed = why
+        s.streams[id].data = []
+        wake_stream(mut s, id)
     }
-    r.out.push(frame(3, 0, id, u32(code)))
-    r
+    put_reset(mut s.out, id, code)
 }
 
 // Told to stop: GOAWAY with NO_ERROR, naming the last stream taken, so the
 // client sends no more on this connection; streams under way go on.
-fn serve_stop(s: Serving) -> Serving {
-    let mut r = s
-    if !r.stopping && r.error == "" {
-        r.stopping = true
-        r.out.push(frame(7, 0, 0, u32(r.last_id) + u32(0)))
+fn serve_stop(mut s: Serving) {
+    if !s.stopping && s.error == "" {
+        s.stopping = true
+        s.out.push_all(frame(7, 0, 0, u32(s.last_id) + u32(0)))
+        s.last = s.running == 0
     }
-    r
-}
-
-// How often a stopping connection looks whether its last stream has ended.
-fn stop_poll_ms() -> Int[ms] {
-    50ms
 }
 
 // A connection error (see `fail`).
-fn serve_fail(s: Serving, code: Int, why: Str) -> Serving {
-    let mut r = s
-    if code >= 0 && r.error == "" {
+fn serve_fail(mut s: Serving, code: Int, why: Str) {
+    if code >= 0 && s.error == "" {
         let detail = if code == 0 { "" } else { why }
-        r.out.push(frame(7, 0, 0, u32(r.last_id) + u32(code) + detail.to_bytes()))
+        s.out.push_all(frame(7, 0, 0, u32(s.last_id) + u32(code) + detail.to_bytes()))
     }
     if code < 0 {
-        r.out = []
+        s.out = bytes([])
+        s.gone = true
     }
-    if r.error == "" {
-        r.error = why
+    if s.error == "" {
+        s.error = why
     }
-    r.wakes = r.streams.keys()
-    r
+    s.last = true
+    s.full = false
+    s.wakes.push(reads(0))
+    for id in s.streams.keys() {
+        wake_stream(mut s, id)
+    }
+}
+
+// Wake the tasks of a stream.
+fn wake_stream(mut s: Serving, id: Int) {
+    s.wakes.push(reads(id))
+    s.wakes.push(sends(id))
+}
+
+// ---------- raw handlers ----------
+
+// `serve_raw` is the server for handlers that count every allocation, and
+// answer without waiting. A connection's requests are answered by the task
+// that reads them, one after another, where `serve_forever` starts a task for
+// each: a handler that waits holds up the requests behind it on the same
+// connection. The answers to all that one read brought go out in one write.
+//
+//   fn app(r: http2.Raw, mut out: http2.Reply) {
+//       if r.path() == "/" {
+//           out.send(200, "text/plain", "hello")
+//       } else {
+//           out.send(404, "text/plain", "not found")
+//       }
+//   }
+//
+// Requests are read as strictly as `serve_conn` reads them, and their bodies
+// whole.
+
+// A request as `serve_raw` gives it to its handler.
+pub struct Raw {
+    head: RawHead,
+    pub body: Str,
+}
+
+struct RawHead {
+    req: Request,
+    length: Int,   // its content-length, -1 without one
+    why: Str,      // what is wrong with it, "" if nothing
+}
+
+pub fn method(self: Raw) -> Str {
+    self.head.req.method
+}
+
+pub fn path(self: Raw) -> Str {
+    self.head.req.path
+}
+
+pub fn authority(self: Raw) -> Str {
+    self.head.req.authority
+}
+
+pub fn headers(self: Raw) -> List[http.Header] {
+    self.head.req.headers
+}
+
+// The value of a header; names are in lower case.
+pub fn header(self: Raw, name: Str) -> Option[Str] {
+    http.find_header(self.head.req.headers, name)
+}
+
+// Where a raw handler's answer goes: one `send` or `send_with`. A handler
+// that sends nothing, or something that cannot go out (a bad header or
+// status), has 500 sent for it; sending twice panics.
+pub struct Reply {
+    status: Int,   // 0 until there is an answer
+    content_type: Str,
+    headers: List[http.Header],
+    body: Str,
+    trailers: List[http.Header],
+    sent: Bool,
+}
+
+// Answer with a body of the given type, and trailers after it if there are
+// any.
+pub fn send(mut self: Reply, status: Int, content_type: Str, body: Str, trailers: List[http.Header] = []) {
+    self.once()
+    if status >= 200 && status <= 999 && field_value(content_type) && (trailers.is_empty() || check_trailers(trailers).is_ok()) {
+        self.status = status
+        self.content_type = content_type
+        self.body = body
+        self.trailers = trailers
+    }
+}
+
+// Answer with headers of your own, their names in lower case, and trailers;
+// the server adds content-length when there are none of those.
+pub fn send_with(mut self: Reply, status: Int, headers: List[http.Header], body: Str, trailers: List[http.Header] = []) {
+    self.once()
+    if head_fields(status, headers).is_ok() && check_trailers(trailers).is_ok() {
+        self.status = status
+        self.headers = headers
+        self.body = body
+        self.trailers = trailers
+    }
+}
+
+fn once(mut self: Reply) {
+    if self.sent {
+        panic("this request already has an answer")
+    }
+    self.sent = true
+}
+
+fn no_reply() -> Reply {
+    Reply { status: 0, content_type: "", headers: [], body: "", trailers: [], sent: false }
+}
+
+// A connection served by one task.
+struct Quick {
+    limits: Limits,
+    greeted: Bool,
+    settled: Bool,
+    // what was read, and where the first frame not handled yet starts
+    buf: Bytes,
+    at: Int,
+    out: Bytes,
+    max_frame: Int,
+    initial_window: Int,
+    window: Int,
+    dec: hpack.Table,
+    // a header block in pieces: its stream, or 0
+    block_id: Int,
+    block: Bytes,
+    block_end: Bool,
+    last_id: Int,
+    resets: Int,
+    // bytes of bodies taken since the connection's window was last opened
+    taken: Int,
+    // the requests whose bodies are still coming: the last one that started
+    // (0: none), as its body most often comes next, and the others
+    now_id: Int,
+    now: Arriving,
+    others: Map[Int, Arriving],
+    // answers that wait for a window to open
+    unsent: List[Unsent],
+    answered: Int,
+    stopping: Bool,
+    over: Bool,
+}
+
+struct Arriving {
+    head: RawHead,
+    body: Bytes,
+    room: Int,      // what the client may still send on the stream
+    window: Int,    // and this end
+}
+
+struct Unsent {
+    id: Int,
+    body: Bytes,
+    at: Int,
+    window: Int,
+    trailers: List[http.Header],
+}
+
+fn none_arriving() -> Arriving {
+    Arriving { head: no_head(""), body: bytes([]), room: 0, window: 0 }
+}
+
+fn no_head(why: Str) -> RawHead {
+    RawHead { req: new_request("", "", [], bytes([])), length: -1, why }
+}
+
+// What a client may send ahead: on one stream, and on the connection.
+@const
+fn stream_room() -> Int {
+    65535
+}
+
+@const
+fn conn_room() -> Int {
+    1048576
+}
+
+fn quick(limits: Limits) -> Quick {
+    let mut out = frame(4, 0, 0, setting(3, limits.max_streams) + setting(6, 65536))
+    put_window(mut out, 0, conn_room() - 65535)
+    Quick {
+        limits,
+        greeted: false,
+        settled: false,
+        buf: bytes([]),
+        at: 0,
+        out,
+        max_frame: 16384,
+        initial_window: 65535,
+        window: 65535,
+        dec: hpack.table(),
+        block_id: 0,
+        block: bytes([]),
+        block_end: false,
+        last_id: 0,
+        resets: 0,
+        taken: 0,
+        now_id: 0,
+        now: none_arriving(),
+        others: map(),
+        unsent: [],
+        answered: 0,
+        stopping: false,
+        over: false,
+    }
+}
+
+fn quick_loop(c: Conn, limits: Limits, told: Option[Chan[()]], shared: fn(Raw, mut Reply)) -> Int {
+    let mut q = quick(limits)
+    let mut told = told
+    // the connection's own, as `http.serve_raw` has it
+    let handler = |r: Raw, mut out: Reply| shared(r, mut out)
+    while true {
+        let more = quick_frames(mut q, handler)
+        if !q.unsent.is_empty() {
+            send_waiting(mut q)
+        }
+        if !q.out.is_empty() {
+            let text = q.out.to_str()
+            q.out = bytes([])
+            let sent = match limits.clock {
+                Some(k) if limits.wait_ms > 0ms => c.write_within(k, limits.wait_ms, text),
+                _ => c.write(text),
+            }
+            if sent.is_err() {
+                return q.answered
+            }
+            // there is room again for what waits for more than a window
+            if more || (!q.unsent.is_empty() && q.window > 0 && q.unsent.any(|u| u.window > 0)) {
+                continue
+            }
+        }
+        let idle = q.now_id == 0 && q.others.is_empty() && q.unsent.is_empty()
+        if q.over || (q.stopping && idle) {
+            return q.answered
+        }
+        let ms = if idle { limits.idle_ms } else { limits.wait_ms }
+        let got = quick_next(c, limits.clock, ms, told)
+        match got {
+            Some(Ok(text)) if text != "" => {
+                let bs = text.to_bytes()
+                q.buf = if q.at == q.buf.len() { bs } else { q.buf.slice(q.at, q.buf.len()) + bs }
+                q.at = 0
+            },
+            Some(Err(Failed(m))) if m.starts_with("timed out") => quick_fail(mut q, 0, ""),
+            Some(_) => { return q.answered },
+            None => {
+                told = None
+                q.stopping = true
+                q.out.push_all(frame(7, 0, 0, u32(q.last_id) + u32(0)))
+            },
+        }
+    }
+    q.answered
+}
+
+// What comes next, or None once `told` closes.
+fn quick_next(c: Conn, clock: Option[Clock], ms: Int[ms], told: Option[Chan[()]]) -> Option[Result[Str, IoError]] {
+    let stop = told ?? { return Some(quick_read(c, clock, ms)) }
+    let mut got: Option[Result[Str, IoError]] = None
+    group g until stop.recv() {
+        got = Some(quick_read(c, clock, ms))
+    }
+    got
+}
+
+fn quick_read(c: Conn, clock: Option[Clock], ms: Int[ms]) -> Result[Str, IoError] {
+    match clock {
+        Some(k) if ms > 0ms => c.read_within(k, ms),
+        _ => c.read(),
+    }
+}
+
+// A connection error, or with code 0 no error: GOAWAY, and nothing after it.
+fn quick_fail(mut q: Quick, code: Int, why: Str) {
+    if !q.over {
+        q.out.push_all(frame(7, 0, 0, u32(q.last_id) + u32(code) + why.to_bytes()))
+        q.over = true
+    }
+}
+
+// Handle the frames in `buf`, but no more once there is much to write. True
+// if it stopped for that.
+fn quick_frames(mut q: Quick, handler: fn(Raw, mut Reply)) -> Bool {
+    if !q.greeted {
+        let preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_bytes()
+        let n = q.buf.len().min(24)
+        if q.buf.slice(0, n) != preface.slice(0, n) {
+            quick_fail(mut q, 1, "the client does not speak HTTP/2")
+            return false
+        }
+        if n < 24 {
+            return false
+        }
+        q.greeted = true
+        q.at = 24
+    }
+    while !q.over && q.buf.len() - q.at >= 9 {
+        if q.out.len() > most_out() {
+            return true
+        }
+        let word = q.buf.u32_be(q.at).to_int()
+        let len = word >> 8
+        if len > 16384 {
+            quick_fail(mut q, 6, "the client sent a frame of {len} bytes, more than the 16384 allowed")
+            return false
+        }
+        let from = q.at + 9
+        if q.buf.len() < from + len {
+            return false
+        }
+        let kind = word & 255
+        let flags = q.buf[q.at + 4]
+        let id = q.buf.u32_be(q.at + 5).to_int() & 2147483647
+        q.at = from + len
+        quick_frame(mut q, kind, flags, id, from, from + len, handler)
+    }
+    false
+}
+
+// Handle one frame, whose payload is in `buf` at `from` to `to`.
+fn quick_frame(mut q: Quick, kind: Int, flags: Int, id: Int, from: Int, to: Int, handler: fn(Raw, mut Reply)) {
+    if !q.settled && (kind != 4 || flags & 1 != 0) {
+        return quick_fail(mut q, 1, "the first frame is not SETTINGS")
+    }
+    if q.block_id != 0 && (kind != 9 || id != q.block_id) {
+        return quick_fail(mut q, 1, "a header block was interrupted by another frame")
+    }
+    if kind <= 3 && id == 0 {
+        return quick_fail(mut q, 1, "a frame of type {kind} on stream 0")
+    }
+    if (kind == 4 || kind == 6 || kind == 7) && id != 0 {
+        return quick_fail(mut q, 1, "a frame of type {kind} on stream {id}")
+    }
+    if (kind == 0 || kind == 3 || kind == 8) && id > q.last_id {
+        return quick_fail(mut q, 1, "a frame of type {kind} on idle stream {id}")
+    }
+    let mut from = from
+    let mut to = to
+    if kind <= 1 && flags & 8 != 0 {
+        // padded: its length first, and that much at the end
+        if from == to || q.buf[from] >= to - from {
+            return quick_fail(mut q, 1, "a frame with more padding than its length")
+        }
+        if kind == 0 {
+            quick_room(mut q, id, q.buf[from] + 1)
+        }
+        to = to - q.buf[from]
+        from = from + 1
+    }
+    match kind {
+        1 => {
+            if flags & 32 != 0 {
+                from = from + 5
+                if from > to {
+                    return quick_fail(mut q, 6, "a HEADERS frame too short for its priority")
+                }
+            }
+            if id % 2 == 0 {
+                return quick_fail(mut q, 1, "the client used stream {id}, an even number")
+            }
+            if flags & 4 != 0 {
+                quick_head(mut q, id, from, to, flags & 1 != 0, handler)
+            } else {
+                q.block_id = id
+                q.block = q.buf.slice(from, to)
+                q.block_end = flags & 1 != 0
+            }
+        },
+        0 => quick_data(mut q, id, from, to, flags & 1 != 0, handler),
+        8 => quick_window(mut q, id, from, to),
+        _ => quick_other(mut q, kind, flags, id, q.buf.slice(from, to), handler),
+    }
+}
+
+// Take `n` bytes of the client's room, and give the connection's back now
+// and then.
+fn quick_room(mut q: Quick, id: Int, n: Int) {
+    q.taken = q.taken + n
+    if q.taken >= conn_room() / 2 {
+        put_window(mut q.out, 0, q.taken)
+        q.taken = 0
+    }
+    if q.now_id == id {
+        q.now.room = q.now.room - n
+    } else if q.others.contains(id) {
+        q.others[id].room = q.others[id].room - n
+    }
+}
+
+// The head of the request whose block is in `buf` at `from` to `to`, read in
+// one pass. What is wrong with a head is `why`, for its stream; an error is
+// the connection's.
+fn quick_request(mut q: Quick, from: Int, to: Int) -> Result[RawHead, Str] {
+    let mut method = ""
+    let mut path = ""
+    let mut scheme = ""
+    let mut authority: Option[Str] = None
+    let mut headers: List[http.Header] = []
+    let mut cookies: List[Str] = []
+    let mut length = -1
+    let mut wrong = false
+    let mut plain = false
+    let mut total = 0
+    let mut at = from
+    while at < to {
+        let (f, next) = hpack.field(mut q.dec, q.buf, at, to, at == from)?
+        at = next
+        total = total + f.name.len() + f.value.len() + 32
+        if total > 262144 {
+            return Err("hpack: the header list is larger than 262144 bytes")
+        }
+        match f.kind {
+            Method => {
+                wrong = wrong || plain || method != ""
+                method = f.value
+            },
+            Path => {
+                wrong = wrong || plain || path != ""
+                path = f.value
+            },
+            Scheme => {
+                wrong = wrong || plain || scheme != ""
+                scheme = f.value
+            },
+            Authority => {
+                wrong = wrong || plain || authority.is_some()
+                authority = Some(f.value)
+            },
+            Cookie => {
+                // a client may send each cookie in a field of its own
+                plain = true
+                cookies.push(f.value)
+            },
+            Length => {
+                plain = true
+                let n = if digits(f.value) { f.value.parse_int() ?? -1 } else { -1 }
+                wrong = wrong || n < 0 || (length >= 0 && n != length)
+                length = n
+                headers.push(http.Header { name: f.name, value: f.value })
+            },
+            Plain => {
+                plain = true
+                headers.push(http.Header { name: f.name, value: f.value })
+            },
+            Wrong => { wrong = true },
+            Nothing => {},
+        }
+    }
+    if wrong || method == "" || path == "" || scheme == "" || (!path.starts_with("/") && path != "*") {
+        return Ok(no_head("not the head of a request"))
+    }
+    if !cookies.is_empty() {
+        headers.push(http.Header { name: "cookie", value: cookies.join("; ") })
+    }
+    let host = authority ?? (http.find_header(headers, "host") ?? "")
+    Ok(RawHead { req: Request { method, path, scheme, authority: host, headers, body: bytes([]), trailers: [] }, length, why: "" })
+}
+
+// A whole header block: a new request's head, or a request's trailers.
+fn quick_head(mut q: Quick, id: Int, from: Int, to: Int, end: Bool, handler: fn(Raw, mut Reply)) {
+    if id <= q.last_id {
+        return quick_trailers(mut q, id, from, to, end, handler)
+    }
+    let head = match quick_request(mut q, from, to) {
+        Ok(h) => h,
+        Err(m) => { return quick_fail(mut q, 9, m) },
+    }
+    q.last_id = id
+    if head.why != "" || (end && head.length > 0) {
+        return put_reset(mut q.out, id, 1)
+    }
+    if q.stopping || (!end && q.others.len() >= q.limits.max_streams) || q.unsent.len() >= q.limits.max_streams {
+        // REFUSED_STREAM: safe to send again
+        return put_reset(mut q.out, id, 7)
+    }
+    if end {
+        return quick_answer(mut q, id, Raw { head, body: "" }, q.initial_window, handler)
+    }
+    if q.now_id != 0 {
+        q.others[q.now_id] = q.now
+    }
+    q.now_id = id
+    q.now = Arriving { head, body: bytes([]), room: stream_room(), window: q.initial_window }
+}
+
+// The request `id` whose body is coming, taken out of those; None if there
+// is none.
+fn take_arriving(mut q: Quick, id: Int) -> Option[Arriving] {
+    if q.now_id == id {
+        let a = q.now
+        q.now = none_arriving()
+        q.now_id = 0
+        return Some(a)
+    }
+    if q.others.is_empty() {
+        return None
+    }
+    let a = q.others.get(id)?
+    q.others.remove(id)
+    Some(a)
+}
+
+fn quick_data(mut q: Quick, id: Int, from: Int, to: Int, end: Bool, handler: fn(Raw, mut Reply)) {
+    let n = to - from
+    if n > 0 {
+        quick_room(mut q, id, n)
+    }
+    let Some(arrived) = take_arriving(mut q, id) else {
+        // STREAM_CLOSED: its request has ended, or was refused
+        return put_reset(mut q.out, id, 5)
+    }
+    let mut a = arrived
+    if a.room < 0 {
+        return put_reset(mut q.out, id, 3)
+    }
+    let length = a.head.length
+    let size = a.body.len() + n
+    if length >= 0 && (size > length || (end && size != length)) {
+        return put_reset(mut q.out, id, 1)
+    }
+    if size > q.limits.max_body.value() {
+        let mut out = no_reply()
+        out.send(413, "text/plain; charset=utf-8", "the request body is too large\n")
+        put_reply(mut q, id, out, false, a.window)
+        return if end { () } else { put_reset(mut q.out, id, 0) }
+    }
+    if n > 0 {
+        let piece = q.buf.slice(from, to)
+        if a.body.is_empty() {
+            a.body = piece
+        } else {
+            a.body.push_all(piece)
+        }
+    }
+    if end {
+        return quick_answer(mut q, id, Raw { head: a.head, body: a.body.to_str() }, a.window, handler)
+    }
+    if a.room < stream_room() / 2 {
+        put_window(mut q.out, id, stream_room() - a.room)
+        a.room = stream_room()
+    }
+    if q.now_id == 0 {
+        q.now_id = id
+        q.now = a
+    } else {
+        q.others[id] = a
+    }
+}
+
+// Reads the block of a request's trailers: whether they may be that.
+fn quick_trailing(mut q: Quick, from: Int, to: Int) -> Result[Bool, Str] {
+    let mut good = true
+    let mut at = from
+    while at < to {
+        let (f, next) = hpack.field(mut q.dec, q.buf, at, to, at == from)?
+        at = next
+        good = good && match f.kind {
+            Plain | Cookie | Length | Nothing => true,
+            _ => false,
+        }
+    }
+    Ok(good)
+}
+
+fn quick_trailers(mut q: Quick, id: Int, from: Int, to: Int, end: Bool, handler: fn(Raw, mut Reply)) {
+    // always decoded, so the table stays in step with the client's
+    let good = match quick_trailing(mut q, from, to) {
+        Ok(g) => g,
+        Err(m) => { return quick_fail(mut q, 9, m) },
+    }
+    let Some(a) = take_arriving(mut q, id) else {
+        return put_reset(mut q.out, id, 5)
+    }
+    let length = a.head.length
+    if !end || !good || (length >= 0 && a.body.len() != length) {
+        return put_reset(mut q.out, id, 1)
+    }
+    quick_answer(mut q, id, Raw { head: a.head, body: a.body.to_str() }, a.window, handler)
+}
+
+fn quick_window(mut q: Quick, id: Int, from: Int, to: Int) {
+    if to - from != 4 {
+        return quick_fail(mut q, 6, "a WINDOW_UPDATE frame of {to - from} bytes")
+    }
+    let n = q.buf.u32_be(from).to_int() & 2147483647
+    if id == 0 {
+        if n == 0 {
+            return quick_fail(mut q, 1, "a WINDOW_UPDATE of 0 for the connection")
+        }
+        q.window = q.window + n
+        return if q.window > 2147483647 { quick_fail(mut q, 3, "the connection's window grew past 2^31 - 1") } else { () }
+    }
+    let mut window = 0
+    if q.now_id == id {
+        q.now.window = q.now.window + n
+        window = q.now.window
+    } else if q.others.contains(id) {
+        q.others[id].window = q.others[id].window + n
+        window = q.others[id].window
+    } else {
+        let mut i = 0
+        while i < q.unsent.len() && q.unsent[i].id != id {
+            i = i + 1
+        }
+        if i == q.unsent.len() {
+            return
+        }
+        q.unsent[i].window = q.unsent[i].window + n
+        window = q.unsent[i].window
+    }
+    if n == 0 || window > 2147483647 {
+        forget_stream(mut q, id)
+        put_reset(mut q.out, id, if n == 0 { 1 } else { 3 })
+    }
+}
+
+fn forget_stream(mut q: Quick, id: Int) {
+    let _ = take_arriving(mut q, id)
+    if !q.unsent.is_empty() {
+        q.unsent = q.unsent.filter(|u| u.id != id)
+    }
+}
+
+fn quick_other(mut q: Quick, kind: Int, flags: Int, id: Int, p: Bytes, handler: fn(Raw, mut Reply)) {
+    match kind {
+        2 if p.len() != 5 => quick_fail(mut q, 6, "a PRIORITY frame of {p.len()} bytes"),
+        3 => {
+            // a client that keeps starting requests and taking them back
+            // makes work at no cost to itself, so there is a limit
+            if p.len() != 4 {
+                return quick_fail(mut q, 6, "an RST_STREAM frame of {p.len()} bytes")
+            }
+            forget_stream(mut q, id)
+            q.resets = q.resets + 1
+            if q.resets > 1000 {
+                quick_fail(mut q, 11, "too many requests taken back")
+            }
+        },
+        4 => quick_settings(mut q, flags, p),
+        5 => quick_fail(mut q, 1, "PUSH_PROMISE from a client"),
+        6 => {
+            if p.len() != 8 {
+                return quick_fail(mut q, 6, "a PING frame of {p.len()} bytes")
+            }
+            if flags & 1 == 0 {
+                q.out.push_all(frame(6, 1, 0, p))
+            }
+        },
+        7 if p.len() < 8 => quick_fail(mut q, 6, "a GOAWAY frame of {p.len()} bytes"),
+        9 => {
+            if q.block_id == 0 {
+                return quick_fail(mut q, 1, "a CONTINUATION frame with no header block before it")
+            }
+            // an empty one that is not the last only costs time
+            if q.block.len() + p.len() > 65536 || (p.is_empty() && flags & 4 == 0) {
+                return quick_fail(mut q, 11, "a header block larger than 64 KB")
+            }
+            q.block.push_all(p)
+            if flags & 4 != 0 {
+                // the block, where a frame's payload would be
+                let rest = q.buf.slice(q.at, q.buf.len())
+                let n = q.block.len()
+                q.buf = q.block + rest
+                q.at = n
+                q.block = bytes([])
+                q.block_id = 0
+                quick_head(mut q, id, 0, n, q.block_end, handler)
+            }
+        },
+        _ => {},
+    }
+}
+
+fn quick_settings(mut q: Quick, flags: Int, p: Bytes) {
+    if flags & 1 != 0 {
+        return if p.len() != 0 { quick_fail(mut q, 6, "a SETTINGS acknowledgement with a payload") } else { () }
+    }
+    if p.len() % 6 != 0 {
+        return quick_fail(mut q, 6, "a SETTINGS frame of {p.len()} bytes")
+    }
+    q.settled = true
+    let mut i = 0
+    while i < p.len() {
+        let key = p[i] << 8 | p[i + 1]
+        let v = read_u32(p, i + 2)
+        if key == 2 && v > 1 {
+            return quick_fail(mut q, 1, "SETTINGS_ENABLE_PUSH of {v}")
+        }
+        if key == 4 {
+            if v > 2147483647 {
+                return quick_fail(mut q, 3, "SETTINGS_INITIAL_WINDOW_SIZE of {v}")
+            }
+            let delta = v - q.initial_window
+            q.now.window = q.now.window + delta
+            for sid in q.others.keys() {
+                q.others[sid].window = q.others[sid].window + delta
+            }
+            for k in 0..<q.unsent.len() {
+                q.unsent[k].window = q.unsent[k].window + delta
+            }
+            let past = |w: Int| w > 2147483647
+            if past(q.now.window) || q.others.values().any(|a| past(a.window)) || q.unsent.any(|u| past(u.window)) {
+                return quick_fail(mut q, 3, "a stream's window grew past 2^31 - 1")
+            }
+            q.initial_window = v
+        }
+        if key == 5 {
+            if v < 16384 || v > 16777215 {
+                return quick_fail(mut q, 1, "SETTINGS_MAX_FRAME_SIZE of {v}")
+            }
+            q.max_frame = v
+        }
+        i = i + 6
+    }
+    put_frame(mut q.out, 4, 1, 0, 0)
+}
+
+fn quick_answer(mut q: Quick, id: Int, r: Raw, window: Int, handler: fn(Raw, mut Reply)) {
+    let reply = match catch(|| {
+        let mut out = no_reply()
+        handler(r, mut out)
+        out
+    }) {
+        Ok(out) if out.status != 0 => out,
+        Ok(_) => failed_reply(),
+        Err(msg) => {
+            if q.limits.log_panics {
+                limen_eprint(http.panic_line(r.method(), r.path(), msg))
+            }
+            failed_reply()
+        },
+    }
+    put_reply(mut q, id, reply, r.method() == "HEAD", window)
+    q.answered = q.answered + 1
+    if q.resets > 0 {
+        q.resets = q.resets - 1
+    }
+}
+
+fn failed_reply() -> Reply {
+    let mut out = no_reply()
+    out.send(500, "text/plain; charset=utf-8", "internal error\n")
+    out
+}
+
+fn put_reply(mut q: Quick, id: Int, r: Reply, head_only: Bool, window: Int) {
+    let none = r.status == 204 || r.status == 304
+    let n = if none || head_only { 0 } else { r.body.len() }
+    let last = n == 0 && r.trailers.is_empty()
+    let start = q.out.len()
+    if r.headers.is_empty() {
+        // the few fields every answer has
+        q.out.reserve(n + r.content_type.len() + 64)
+        put_frame(mut q.out, 1, if last { 5 } else { 4 }, id, 0)
+        put_status(mut q.out, r.status)
+        if r.content_type != "" {
+            // content-type, the 31st of the static table, and its value
+            q.out.push(15)
+            q.out.push(16)
+            put_text(mut q.out, r.content_type)
+        }
+        if !none && r.trailers.is_empty() {
+            // content-length, the 28th
+            q.out.push(15)
+            q.out.push(13)
+            put_digits(mut q.out, r.body.len())
+        }
+    } else {
+        put_frame(mut q.out, 1, if last { 5 } else { 4 }, id, 0)
+        put_status(mut q.out, r.status)
+        put_fields(mut q.out, r.headers)
+        if !none && r.trailers.is_empty() && http.find_header(r.headers, "content-length").is_none() {
+            q.out.push(15)
+            q.out.push(13)
+            put_digits(mut q.out, r.body.len())
+        }
+    }
+    put_sizes(mut q.out, id, start, last, q.max_frame)
+    if last {
+        return
+    }
+    let mut u = Unsent { id, body: r.body.to_bytes(), at: if n == 0 { r.body.len() } else { 0 }, window, trailers: r.trailers }
+    if !put_unsent(mut q, mut u) {
+        q.unsent.push(u)
+    }
+}
+
+// Header fields as literals that name nothing in a table.
+fn put_fields(mut out: Bytes, hs: List[http.Header]) {
+    for h in hs {
+        out.push(0)
+        put_text(mut out, h.name)
+        put_text(mut out, h.value)
+    }
+}
+
+// The header block written after the empty HEADERS frame at `start` is
+// that frame's, and CONTINUATIONs' when it is longer than a frame may be.
+fn put_sizes(mut out: Bytes, id: Int, start: Int, last: Bool, max: Int) {
+    let n = out.len() - start - 9
+    if n <= max {
+        return out.put_u32_be(start, (n << 8 | 1).to_uint32())
+    }
+    let block = out.slice(start + 9, out.len())
+    out.truncate(start)
+    put_head(mut out, id, block, last, max)
+}
+
+// Put as much of an answer's body in `out` as may go now. True once all of
+// it is there.
+fn put_unsent(mut q: Quick, mut u: Unsent) -> Bool {
+    let n = u.body.len()
+    let bare = u.trailers.is_empty()
+    while u.at < n {
+        let size = (n - u.at).min(q.max_frame).min(q.window).min(u.window)
+        if size <= 0 || q.out.len() > most_out() {
+            return false
+        }
+        let end = bare && u.at + size == n
+        put_frame(mut q.out, 0, if end { 1 } else { 0 }, u.id, size)
+        q.out.push_all(if size == n { u.body } else { u.body.slice(u.at, u.at + size) })
+        u.at = u.at + size
+        u.window = u.window - size
+        q.window = q.window - size
+    }
+    if !bare {
+        let start = q.out.len()
+        put_frame(mut q.out, 1, 5, u.id, 0)
+        put_fields(mut q.out, u.trailers)
+        put_sizes(mut q.out, u.id, start, true, q.max_frame)
+    }
+    true
+}
+
+fn send_waiting(mut q: Quick) {
+    let mut still: List[Unsent] = []
+    for one in q.unsent {
+        let mut u = one
+        if !put_unsent(mut q, mut u) {
+            still.push(u)
+        }
+    }
+    q.unsent = still
+}
+
+// `:status` in a header block.
+fn put_status(mut out: Bytes, status: Int) {
+    match status {
+        200 => out.push(136),
+        204 => out.push(137),
+        206 => out.push(138),
+        304 => out.push(139),
+        400 => out.push(140),
+        404 => out.push(141),
+        500 => out.push(142),
+        _ => {
+            out.push(8)
+            put_digits(mut out, status)
+        },
+    }
+}
+
+// A string of a header block, as it is.
+fn put_text(mut out: Bytes, s: Str) {
+    let n = s.len()
+    if n < 127 {
+        out.push(n)
+    } else {
+        out.push(127)
+        let mut rest = n - 127
+        while rest >= 128 {
+            out.push(rest & 127 | 128)
+            rest = rest >> 7
+        }
+        out.push(rest)
+    }
+    out.push_all(s.to_bytes())
+}
+
+// And one that is `n` in decimal.
+fn put_digits(mut out: Bytes, n: Int) {
+    let mut unit = 1
+    let mut size = 1
+    while n / unit >= 10 {
+        unit = unit * 10
+        size = size + 1
+    }
+    out.push(size)
+    while unit > 0 {
+        out.push(48 + n / unit % 10)
+        unit = unit / 10
+    }
+}
+
+fn raw_conn(c: Conn, limits: Limits, told: Option[Chan[()]], handler: fn(Raw, mut Reply)) -> Int {
+    let n = quick_loop(c, limits, told, handler)
+    c.close()
+    n
+}
+
+// `serve_conn` for a raw handler.
+pub fn serve_raw_conn(c: Conn, handler: fn(Raw, mut Reply)) -> Int {
+    raw_conn(c, no_limits(), None, handler)
+}
+
+// `serve_forever` for a raw handler.
+pub fn serve_raw(l: Listener, handler: fn(Raw, mut Reply)) -> IoError {
+    http.accept_forever(l, |c| serve_raw_conn(c, handler))
+}
+
+// `serve_raw_conn` within these limits.
+pub fn serve_raw_conn(self: Server, c: Conn, handler: fn(Raw, mut Reply)) -> Int {
+    raw_conn(c, limits_of(self), None, handler)
+}
+
+// `serve_raw` within these limits.
+pub fn serve_raw(self: Server, l: Listener, handler: fn(Raw, mut Reply)) -> IoError {
+    http.accept_forever(l, |c| self.serve_raw_conn(c, handler))
+}
+
+// `serve_until` for a raw handler.
+pub fn serve_raw_until(self: Server, l: Listener, stop: Chan[()], handler: fn(Raw, mut Reply)) -> Result[(), IoError] {
+    http.accept_until(l, stop, self.clock, self.stop_ms, |c, told| raw_conn(c, limits_of(self), Some(told), handler))
 }

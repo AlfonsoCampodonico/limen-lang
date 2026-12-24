@@ -80,7 +80,9 @@ fn echo(c: quic.Connection, seen: Shared[List[Str]]) {
     }
 }
 
-fn whole(c: quic.Connection, n: Int) -> Result[Bool, IoError] {
+// `n` bytes there and back, written in pieces of the sizes `by`, over and
+// over: the connection keeps large pieces as they are and joins small ones.
+fn whole(c: quic.Connection, n: Int, by: List[Int]) -> Result[Bool, IoError] {
     let s = c.open()?
     defer s.release()
     let mut data = bytes_of(0, n)
@@ -90,7 +92,14 @@ fn whole(c: quic.Connection, n: Int) -> Result[Bool, IoError] {
     let mut back = bytes([])
     let _ = group g {
         g.go(|| {
-            let _ = s.write(data)
+            let mut at = 0
+            let mut i = 0
+            while at < n {
+                let end = (at + by[i % by.len()]).min(n)
+                let _ = s.write(data.slice(at, end))
+                at = end
+                i = i + 1
+            }
             let _ = s.finish()
             0
         })
@@ -117,8 +126,7 @@ fn through(root: Root, most: Int, move_at: Int, lose: Int = 0) -> Result[Str, Io
         g.go(|| relay(l, before, after, most, move_at, seen, false, lose, stop))
         out = match quic.connect(root.net, clock, root.rand, "127.0.0.1:{l.port()}", ["echo"]) {
             Ok(c) => {
-                let sizes = [1000000, 10, 300000]
-                let got = sizes.map(|n| whole(c, n))
+                let got = [whole(c, 1000000, [1000000]), whole(c, 10, [10]), whole(c, 300000, [1, 5000, 37, 4096, 900, 4095, 20000])]
                 c.close()
                 "{got}"
             },

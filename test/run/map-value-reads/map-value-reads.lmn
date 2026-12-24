@@ -1,0 +1,66 @@
+// A map's value is read where it is while the map stays as it was, and kept
+// when the map changes or goes away first.
+struct Item {
+    name: Str,
+    tags: List[Str],
+    n: Int,
+}
+
+fn item(i: Int) -> Item {
+    Item { name: "item {i}", tags: ["t{i}", "u{i}"], n: i }
+}
+
+fn first(m: Map[Str, Item], k: Str) -> Str {
+    let x = m[k]
+    x.name + x.tags[1]
+}
+
+fn made(k: Int) -> Map[Int, Item] {
+    let mut m: Map[Int, Item] = map()
+    for i in 0..<20 {
+        m[i] = item(i + k)
+    }
+    m
+}
+
+fn main(root: Root) {
+    let say = |s: Str| root.stdout.print(s)
+    let mut m = made(0)
+    // read, then replaced, removed or changed in place
+    let a = m[1]
+    m[1] = item(100)
+    say("{a} {m[1].name}")
+    let b = m[2]
+    m.remove(2)
+    say("{b} {m.contains(2)}")
+    let c = m[3]
+    m[3].tags.push("more")
+    m[3].n = 7
+    say("{c} {m[3]}")
+    let d = m[4].tags
+    for i in 20..<200 {
+        m[i] = item(i)
+    }
+    say("{d} {m[4].tags == d}")
+    // the map is gone before the value
+    let e = made(50)[5]
+    say("{e.name} {made(60)[6].tags}")
+    // text keys made for the read, maps in maps
+    let mut by: Map[Str, Item] = map()
+    let mut deep: Map[Str, Map[Str, Item]] = map()
+    for i in 0..<5 {
+        by["k{i}"] = item(i)
+        deep["d{i}"] = by
+    }
+    say("{first(by, "k{3}")} {deep["d{2}"]["k{1}"].tags[0]} {deep["d4"].len()}")
+    let f = deep["d3"]["k2"]
+    deep.remove("d3")
+    say("{f}")
+    let missing = catch { by["k{9}"].name }
+    say("{missing}")
+    // read from another task's snapshot
+    let s = shared(made(0))
+    let g = s.get()[7]
+    s.set(map())
+    say("{g.name} {s.get().len()}")
+}

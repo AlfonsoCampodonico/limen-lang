@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "http-client-kept.lmn",
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:0"],
+  "args": [],
+  "stdout": "Ok(\"GET /0 \")\nOk(\"GET /1 \")\nOk(\"GET /2 \")\nOk(\"GET /3 \")\nOk(\"GET /4 \")\nOk(\"POST /p x\")\none after another: 6 requests, 1 connections\nasked to close: 3 requests, 3 connections\ncopies share: 3 requests, 1 connections\nOk(500)\nOk(500)\nOk(500)\nerrors keep it: 3 requests, 1 connections\ntwo at once: 6 requests, 2 connections\nGET Ok(\"1\")\nGET Ok(\"2\")\nGET Ok(\"3\")\nPOST Ok(\"1\")\nPOST Ok(\"2\")\nPOST Ok(\"3\")\n",
+  "stderr": "",
+  "exit": 0
+}

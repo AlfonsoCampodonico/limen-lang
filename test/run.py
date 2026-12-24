@@ -591,15 +591,15 @@ BOARD = "qemu-m33"
 NOT_BOARD = ["cancel-checkpoints", "crypto-vectors"]
 # These need more memory than its 520 KB, or a deeper stack than its 32.
 NOT_BOARD += """
-    bytes-build-linear bytes-mutable chan-many-tasks clock-sleep deep-json
+    bytes-build-linear bytes-mutable cell-in-place chan-many-tasks clock-sleep deep-json
     deep-values deep-walks drop-long-chain every-native-closure-in-place
-    fill-cancel group-nested group-shared-captures group-until-stress
+    fill-cancel group-nested group-shared-captures group-until-stress kube-work-many
     map-places mut-native-in-place mut-native-in-place-path
     output-order-limit proto-recursive refined-value sort-cancel
     sort-cancel-keeps sort-leads split-long
     std-arena-escapes std-arena-stops std-compress std-compress-level-from
     std-hash std-otlp std-regex-depth std-supervisor std-trace-otlp
-    tasks-many-ways text-append-many text-find toml-parse-errors xc-long
+    tasks-many-ways text-append-many text-find toml-keys-again toml-parse-errors xc-long
     yaml-large yaml-nested-collection-keys yaml-stringify-edge
     yaml-stringify-odd-tags
 """.split()

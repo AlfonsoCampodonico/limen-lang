@@ -1,0 +1,59 @@
+// A server whose first read and first write are two tasks': both take part in
+// the TLS handshake, and each may have to wait where the other does.
+fn main(root: Root) -> Result[(), IoError] {
+    let fs = root.fs
+    let l = root.listen.on_tls("127.0.0.1:0", fs.read("server.pem")?, fs.read("server-key.pem")?)?
+    let net = root.net
+    let failed: Shared[List[Str]] = shared([])
+    let note = |what: Str, e: IoError| {
+        let _ = failed.update(|l| l + ["{what}: {e}"])
+    }
+    let rounds = 200
+    group g {
+        for _ in 0..<4 {
+            g.go(|| {
+                while let Ok(c) = l.accept() {
+                    group h {
+                        h.go(|| {
+                            match c.read() {
+                                Ok(s) => if s != "ping" {
+                                    note("server got", Failed(s))
+                                },
+                                Err(e) => note("server read", e),
+                            }
+                        })
+                        h.go(|| {
+                            if let Err(e) = c.write("hello") {
+                                note("server write", e)
+                            }
+                        })
+                    }
+                    c.close()
+                }
+            })
+        }
+        group h {
+            for _ in 0..<4 {
+                h.go(|| {
+                    for _ in 0..<rounds / 4 {
+                        match net.connect_tls("localhost:{l.port()}") {
+                            Ok(c) => {
+                                if let Err(e) = c.write("ping") {
+                                    note("client write", e)
+                                }
+                                if c.read() != Ok("hello") {
+                                    note("client read", Failed("no hello"))
+                                }
+                                c.close()
+                            },
+                            Err(e) => note("connect", e),
+                        }
+                    }
+                })
+            }
+        }
+        l.close()
+    }
+    root.stdout.print("{failed.get()}")
+    Ok(())
+}

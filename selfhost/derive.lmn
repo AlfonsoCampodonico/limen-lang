@@ -22,6 +22,11 @@
 // in a type json converts is E0212, since the json module cannot call
 // yaml's.
 //
+// `json.encode` of a type that does not hold itself makes no `json.Value`:
+// `writer` below writes `json.text$N(mut b: Bytes, at: Int, x: T) -> Int`,
+// which puts the text of `x` into `b` from `at` on, what `stringify` would
+// make of `json.to$N(x)`.
+//
 // The sql module's work the same way, for structs whose fields are Int,
 // Float, Str, Bool, Bytes or an Option of one: `sql.row$N(row: Row) ->
 // Result[T, IoError]` and `sql.values$N(x: T) -> List[Value]`, and a call
@@ -41,6 +46,7 @@ use diag
 use env
 use hash
 use ids
+use json
 use typecheck
 use types
 use walk
@@ -754,7 +760,12 @@ fn bodies(g: Gen, t: types.Ty) -> Result[((ast.Block, ast.Block, Option[ast.Bloc
             let g = need(g, [a])?
             let (e, d) = names_of(g, a)
             let step = if self_ { Some(only(g, call(g, jf(g, "list_k"), [v, at, var(g, step_of(g, a)), k]))) } else { None }
-            Ok(((only(g, if pl { call(g, jf(g, "of_list"), [ex(g, EMethod(x, "map", g.sp, [var(g, e)]))]) } else { call(g, jf(g, "put_list"), [x, var(g, e)]) }), only(g, call(g, jf(g, "from_list"), [v, at, var(g, d)])), step), g))
+            // toml's of structs are made as they are written
+            let tables = match bare(a) {
+                TNamed(n, _) => g.fallible && !ast.is_tuple_name(n) && g.structs.contains(n) && !g.convs.contains(n),
+                _ => false,
+            }
+            Ok(((only(g, if pl && tables { call(g, jf(g, "of_tables"), [x, var(g, e)]) } else if pl { call(g, jf(g, "of_list"), [ex(g, EMethod(x, "map", g.sp, [var(g, e)]))]) } else { call(g, jf(g, "put_list"), [x, var(g, e)]) }), only(g, call(g, jf(g, "from_list"), [v, at, var(g, d)])), step), g))
         },
         TMap(kt, a) => match kt {
             TStr => {
@@ -937,6 +948,215 @@ fn bodies(g: Gen, t: types.Ty) -> Result[((ast.Block, ast.Block, Option[ast.Bloc
 
 fn names_for(n: Int) -> List[Str] {
     (0..<n).map(|i| "p{i}")
+}
+
+// ---------- JSON text ----------
+
+fn assign(g: Gen, n: Str, e: ast.Expr) -> ast.Stmt {
+    ast.Stmt { desc: SAssign(var(g, n), e), span: g.sp }
+}
+
+// `to = f(mut b, to, ...args)`
+fn then_put(g: Gen, f: Str, args: List[ast.Expr]) -> ast.Stmt {
+    assign(g, "to", call(g, f, [ex(g, EMut(var(g, "b"))), var(g, "to")] + args))
+}
+
+// The text `s`, known now, as numbers of 8 bytes each, which `put_8`
+// writes.
+fn put_known(g: Gen, s: Str) -> List[ast.Stmt] {
+    let bs = s.to_bytes()
+    if (0..<bs.len()).any(|i| bs[i] >= 128) {
+        return [then_put(g, jf(g, "put_text_at"), [text(g, s)])]
+    }
+    let mut out: List[ast.Stmt] = []
+    let mut i = 0
+    while i < bs.len() {
+        let n = (bs.len() - i).min(8)
+        let mut w = 0
+        for k in 0..<n {
+            w = w | (bs[i + k] << (k * 8))
+        }
+        out.push(if i == 0 { then_put(g, jf(g, "put_8"), [num(g, w), num(g, n), num(g, bs.len() - n)]) } else { then_put(g, jf(g, "put_8_more"), [num(g, w), num(g, n)]) })
+        i = i + n
+    }
+    out
+}
+
+fn json_text(s: Str) -> Str {
+    json.stringify(json.Str(s))
+}
+
+// `to = ...` for the value `e` of type `t`, whose coders are written.
+fn put_text(g: Gen, t: types.Ty, e: ast.Expr) -> Result[(ast.Stmt, Gen), Fail] {
+    let simple = match bare(t) {
+        TInt => "put_int_at",
+        TFloat => "put_num",
+        TStr => "put_str_at",
+        TBool => "put_bool_at",
+        _ => "",
+    }
+    if simple != "" {
+        return Ok((then_put(g, jf(g, simple), [e]), g))
+    }
+    let made = match bare(t) {
+        TFixed(..) | TFloat32 => true,
+        TNamed(n, []) => n == jf(g, g.vt) || (g.other != "" && n == g.other),
+        _ => false,
+    }
+    if made {
+        return Ok((then_put(g, jf(g, "put"), [enc_of(g, t, e), num(g, 0)]), g))
+    }
+    let (f, g) = writer(g, bare(t))?
+    Ok((then_put(g, f, [e]), g))
+}
+
+// The values of `ts`, in brackets.
+fn put_all(g0: Gen, ts: List[(types.Ty, ast.Expr)]) -> Result[(List[ast.Stmt], Gen), Fail] {
+    let mut g = g0
+    let mut out = put_known(g, "[")
+    for (i, p) in ts.with_index() {
+        if i > 0 {
+            out = out + put_known(g, ",")
+        }
+        let (s, g2) = put_text(g, p.0, p.1)?
+        g = g2
+        out.push(s)
+    }
+    Ok((out + put_known(g, "]"), g))
+}
+
+// The function that puts a `t` into a buffer as text, written the first
+// time it is asked for.
+fn writer(g0: Gen, t: types.Ty) -> Result[(Str, Gen), Fail] {
+    let mut g = g0
+    let key = "text " + show(g, t)
+    match g.names.get(key) {
+        Some(k) => { return Ok((jf(g, "text${k}"), g)) },
+        None => {},
+    }
+    let k = tag(key)
+    g.names[key] = k
+    let x = var(g, "x")
+    let y = var(g, "y")
+    let mut ss: List[ast.Stmt] = [ast.Stmt { desc: SLet(true, "to", g.sp, None, var(g, "at")), span: g.sp }]
+    let comma = then_put(g, jf(g, "put_byte"), [num(g, 44)])
+    let close = |c: Int| then_put(g, jf(g, "put_close"), [num(g, c)])
+    match t {
+        TNamed(n, args) if g.convs.contains(n) => {
+            let c = g.convs[n]
+            let (s, g2) = put_text(g, rep_at(c, args), call(g, c.enc ?? "", [x]))?
+            g = g2
+            ss.push(s)
+        },
+        TNamed("Option", [a]) => {
+            let (s, g2) = put_text(g, a, y)?
+            g = g2
+            let some = ast.Arm { pat: pat(g, PVariant(None, "Some", [pat(g, PBind("y"))])), guard: None, body: ex(g, EBlock(ast.Block { stmts: [s], tail: None, span: g.sp })) }
+            let none = ast.Arm { pat: pat(g, PWild), guard: None, body: ex(g, EBlock(ast.Block { stmts: put_known(g, "null"), tail: None, span: g.sp })) }
+            ss.push(ast.Stmt { desc: SExpr(ex(g, EMatch(x, [some, none]))), span: g.sp })
+        },
+        TList(a) => {
+            let (s, g2) = put_text(g, a, y)?
+            g = g2
+            ss = ss + put_known(g, "[") + [ast.Stmt { desc: SFor("y", g.sp, x, ast.Block { stmts: [s, comma], tail: None, span: g.sp }), span: g.sp }, close(93)]
+        },
+        TMap(_, a) => {
+            let (s, g2) = put_text(g, a, ex(g, EField(y, "1", g.sp)))?
+            g = g2
+            let name = then_put(g, jf(g, "put_str_at"), [ex(g, EField(y, "0", g.sp))])
+            let entries = ex(g, EMethod(x, "entries", g.sp, []))
+            ss = ss + put_known(g, "\{") + [ast.Stmt { desc: SFor("y", g.sp, entries, ast.Block { stmts: [name, then_put(g, jf(g, "put_byte"), [num(g, 58)]), s, comma], tail: None, span: g.sp }), span: g.sp }, close(125)]
+        },
+        TNamed(n, args) if ast.is_tuple_name(n) => {
+            let (more, g2) = put_all(g, args.with_index().map(|p| (p.1, ex(g, EField(x, "{p.0}", g.sp)))))?
+            g = g2
+            ss = ss + more
+        },
+        TSimd(l, TLen(count)) => {
+            let (more, g2) = put_all(g, (0..<count).map(|i| (l, ex(g, EIndex(x, num(g, i))))))?
+            g = g2
+            ss = ss + more
+        },
+        TNamed(n, args) if g.structs.contains(n) => {
+            let sd = g.structs[n]
+            let fts = fields_of(g, sd.generics.zip(args), sd.fields.map(|f| f.ty))?
+            // text that is written next, whatever the values are
+            let mut known = "\{"
+            // has a field been written, whatever the values are?
+            let mut sure = false
+            for (i, f) in sd.fields.with_index() {
+                let name = json_text(ast.field_key(f)) + ":"
+                match fts[i] {
+                    // left out when it is None
+                    TNamed("Option", [a]) => {
+                        ss = ss + put_known(g, known)
+                        known = ""
+                        let (s, g2) = put_text(g, a, y)?
+                        g = g2
+                        let before = if sure { put_known(g, "," + name) } else { [then_put(g, jf(g, "put_comma"), [])] + put_known(g, name) }
+                        let some = ast.Arm { pat: pat(g, PVariant(None, "Some", [pat(g, PBind("y"))])), guard: None, body: ex(g, EBlock(ast.Block { stmts: before + [s], tail: None, span: g.sp })) }
+                        let none = ast.Arm { pat: pat(g, PWild), guard: None, body: ex(g, EBlock(ast.Block { stmts: [], tail: None, span: g.sp })) }
+                        ss.push(ast.Stmt { desc: SExpr(ex(g, EMatch(ex(g, EField(x, f.name, g.sp)), [some, none]))), span: g.sp })
+                    },
+                    ft => {
+                        if !sure && i > 0 {
+                            ss = ss + put_known(g, known) + [then_put(g, jf(g, "put_comma"), [])]
+                            known = ""
+                        }
+                        ss = ss + put_known(g, known + (if sure { "," } else { "" }) + name)
+                        known = ""
+                        sure = true
+                        let (s, g2) = put_text(g, ft, ex(g, EField(x, f.name, g.sp)))?
+                        g = g2
+                        ss.push(s)
+                    },
+                }
+            }
+            ss = ss + put_known(g, known + "}")
+        },
+        TNamed(n, args) if g.enums.contains(n) => {
+            let ed = g.enums[n]
+            let env = ed.generics.zip(args)
+            let mut arms: List[ast.Arm] = []
+            for vr in ed.variants {
+                let ts = fields_of(g, env, vr.payload)?
+                let names = names_for(ts.len())
+                let body = if ts.is_empty() {
+                    put_known(g, json_text(vr.name))
+                } else {
+                    let vs = ts.with_index().map(|p| (p.1, var(g, names[p.0])))
+                    let (more, g2) = if ts.len() == 1 {
+                        let (s, g3) = put_text(g, ts[0], var(g, names[0]))?
+                        ([s], g3)
+                    } else {
+                        put_all(g, vs)?
+                    }
+                    g = g2
+                    put_known(g, "\{" + json_text(vr.name) + ":") + more + put_known(g, "}")
+                }
+                arms.push(ast.Arm { pat: pat(g, PVariant(Some(n), vr.name, names.map(|p| pat(g, PBind(p))))), guard: None, body: ex(g, EBlock(ast.Block { stmts: body, tail: None, span: g.sp })) })
+            }
+            ss.push(ast.Stmt { desc: SExpr(ex(g, EMatch(x, arms))), span: g.sp })
+        },
+        _ => { return Err(unsupported(g, quoted(g, t))) },
+    }
+    let tt = match written(g, t) {
+        Ok(w) => w,
+        Err(w) => { return Err(unsupported(g, w)) },
+    }
+    let int = te(g, TyName("Int", []))
+    let f = jf(g, "text${k}")
+    let params = [{ param(g, "b", te(g, TyName("Bytes", []))) with mutable: true }, param(g, "at", int), param(g, "x", tt)]
+    g.out = g.out + [fn_item(g, f, params, int, ast.Block { stmts: ss, tail: Some(var(g, "to")), span: g.sp })]
+    Ok((f, g))
+}
+
+// The body of `json.encode$N`, of `x`.
+fn json_of(g: Gen, t: types.Ty) -> Result[(ast.Block, Gen), Fail] {
+    let b = ast.Stmt { desc: SLet(true, "b", g.sp, None, call(g, jf(g, "started"), [])), span: g.sp }
+    let to = ast.Stmt { desc: SLet(true, "to", g.sp, None, num(g, 0)), span: g.sp }
+    let (s, g) = put_text(g, t, var(g, "x"))?
+    Ok((ast.Block { stmts: [b, to, s], tail: Some(call(g, jf(g, "finished"), [ex(g, EMut(var(g, "b"))), var(g, "to")])), span: g.sp }, g))
 }
 
 // ---------- SQL rows ----------
@@ -2454,7 +2674,15 @@ fn convert(g0: Gen, m: Str, holds: Str, n: Str, e: ast.Expr, c: typecheck.Checke
             let str_t = te(g, TyName("Str", []))
             let rt = written(g, TNamed("Result", [t, TStr])) ?? te(g, TyUnit)
             let value_t = te(g, TyName(jf(g, g.vt), []))
-            let item = if encode && text_ {
+            // straight to text, where the format is JSON
+            let direct = if encode && text_ && g.vt == "Value" && plain(g, t) { json_of(g, t).ok() } else { None }
+            match direct {
+                Some((_, g2)) => { g = g2 },
+                None => {},
+            }
+            let item = if let Some((body, _)) = direct {
+                fn_item(g, w, [param(g, "x", written_t)], str_t, body)
+            } else if encode && text_ {
                 // toml's `node_text`, which can fail, in place of `stringify`
                 let text_fn = if !plain(g, t) { "write" } else if g.fallible { "node_text" } else { "stringify" }
                 let ret = if g.fallible { written(g, TNamed("Result", [TStr, TStr])) ?? te(g, TyUnit) } else { str_t }

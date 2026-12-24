@@ -1,0 +1,49 @@
+// A `defer` that assigns to a variable from outside it, when the block ends
+// and when a panic leaves it: the old value is released, and a `defer` further
+// out sees the new one.
+fn f(say: fn(Str), fail: Bool) -> Int {
+    let mut c = ["a{1}"]
+    defer say("outer {c}")
+    defer c = ["b{2}"]
+    c.push("x{3}")
+    if fail {
+        panic("stop")
+    }
+    c.len()
+}
+
+fn g(fail: Bool) -> Int {
+    let mut c = ["a{1}"]
+    let d = c
+    defer c = ["b{2}"]
+    if fail {
+        panic("stop")
+    }
+    d.len()
+}
+
+// what a task held while others may too: only its count frees it
+fn take(ch: Chan[List[Int]], fail: Bool) -> Int {
+    let mut c = ch.recv() ?? []
+    defer {
+        let back = c
+        c = []
+        ch.send(back)
+    }
+    c.push(1)
+    if fail {
+        panic("stop")
+    }
+    c.len()
+}
+
+fn main(root: Root) {
+    let say = |s: Str| root.stdout.print(s)
+    say("{f(say, false)} {g(false)}")
+    say("{catch { f(say, true) }} {catch { g(true) }}")
+    let ch: Chan[List[Int]] = channel(1)
+    ch.send([1, 2])
+    let n = take(ch, false)
+    let r = catch { take(ch, true) }
+    say("{n} {r} {ch.recv()}")
+}

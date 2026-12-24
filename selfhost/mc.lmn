@@ -4225,6 +4225,7 @@ pub fn planned(mut self: Mc, r: ir.Rhs, t: types.Ty) -> Option[Plan] {
             plan(f, [look(a), look(b), PutNum(n), PutWhere(sp)], false)
         },
         Prim("keep", _, [x], _) => plan("w_keep", [PutAt(raw(x), ir.atom_ty(x))], false),
+        CallC(cs, [], [], _) if cs.trusted && cs.sym == "limen_yield" => plan("w_yield", [], false),
         CallC(cs, [ByValue(n)], [], _) if cs.trusted && cs.sym == "limen_hold" => plan("w_hold", [look(n)], false),
         CallC(cs, xs, cbs, sp) if cs.lib != "limen" && cs.lib != "asm" && !(cs.trusted && cs.lib == "sqlite3") && !self.lay.is_boxed(t) => self.foreign_call(cs, xs, cbs, sp, t),
         GroupNew(None, il) => plan("w_group_new", [flag(!il)], false),
@@ -4987,7 +4988,9 @@ fn prim(mut self: Mc, name: Str, pt: types.Ty, xs: List[ir.Atom], sp: ast.Span, 
             asm.load(mut self.o, r11(), rbp(), r)
             let n = self.size_of(v)
             self.copy(base, off, r11(), 0, n)
-            self.dup_at(v, base, off)
+            if !self.lending {
+                self.dup_at(v, base, off)
+            }
         },
         ("map_new", TMap(k, v)) if key_kind(k).is_some() => {
             let d = self.pair(k, v)

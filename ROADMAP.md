@@ -320,9 +320,8 @@ kubeconfig.
   loops, with deadlines, in place of the ones each operator wrote, and every
   TCP connection has keep-alive probes. Also new for it: `k.patch`, the
   finalizer functions, `postgres.literal` and `postgres.password_verifier`.
-- Open: a `kube.Client` opens a connection, with its TLS handshake, for each
-  request; one kept open would save the API server and the operator both.
-  An `ExecClient` has no `wait_to_lead` and `keep_leading`.
+  A client keeps its TLS connections open between requests (`http.Client`).
+- Open: an `ExecClient` has no `wait_to_lead` and `keep_leading`.
 
 ## 0.9: installing and sharing
 
@@ -1035,7 +1034,6 @@ frames can hang or crash the program, and the debug backend does better.
   makes an app for Xcode's simulator, with its name, icon and grants from
   limen.toml. Left:
   - The target for a phone, and the app's signature for it.
-  - A canvas's keys, its field and its menu.
   - Capabilities for what a phone grants with a permission prompt (camera,
     location, notifications, the photo library, the keychain, push).
   - Android the same way, with its own widgets, through JNI.

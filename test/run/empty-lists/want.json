@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "empty-lists.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[1] [2, 3] [] []\n[[], [7], [], [7]]\n[\"tea\"] [3] [] []\n[] 0 None [] [] None None false 0 true\n[0, 1, 2, 3, 4] []\n[9] [] true []\nA bc 0 0 true\n32000 []\n",
+  "stderr": "",
+  "exit": 0
+}

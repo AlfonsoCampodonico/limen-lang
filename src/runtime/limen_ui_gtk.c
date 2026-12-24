@@ -40,6 +40,10 @@
                              the user has changed since `change` stays. For an
                              editor (e) its text and what is selected; what it
                              says has how many texts it has had as its value
+     g id (x y width height)...
+                             what a finger takes hold of on a canvas, and
+     j id text...            the buttons over the phone's keyboard while it has
+                             a field: both for iOS alone, passed over elsewhere
      J id seq (from to colour much)...
                              an editor's colours, in one text; late when the
                              user has typed since seq
