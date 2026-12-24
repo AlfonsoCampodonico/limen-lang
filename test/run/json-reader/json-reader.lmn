@@ -1,0 +1,126 @@
+use json
+
+// What the quick reader and the writer of `json` do where one way of working
+// ends and another starts: lengths around 8 and 16 bytes, objects of few and
+// of many keys, nesting past what is read by recursion, numbers of any length.
+
+fn read(t: Str) -> Str {
+    match json.parse(t) {
+        Ok(v) => json.stringify(v),
+        Err(e) => "! {e}",
+    }
+}
+
+fn object(n: Int, last: Str) -> Str {
+    let fields = (0..<n).map(|i| "\"key {i}\": {i}")
+    "\{{fields.join(", ")}{last}}"
+}
+
+fn times(t: Str, n: Int) -> Str {
+    (0..<n).map(|_| t).join("")
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    // strings, plain and with an escape or a wrong byte at every place
+    let plain = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJ"
+    let mut right = 0
+    for n in 0..<45 {
+        let t = plain.slice(0, n)
+        if json.parse("\"{t}\"") == Ok(json.Str(t)) && json.stringify(json.Str(t)) == "\"{t}\"" {
+            right = right + 1
+        }
+        for (c, e) in [("\"", "\\\""), ("\\", "\\\\"), ("\n", "\\n"), ("\u{1}", "\\u0001"), ("é", "é")] {
+            let s = t + c + plain.slice(0, 20)
+            let j = "\"{t}{e}{plain.slice(0, 20)}\""
+            if json.stringify(json.Str(s)) == j && json.parse(j) == Ok(json.Str(s)) && json.parse("\{{j}:[{j}]}") == Ok(json.Obj([json.Field { key: s, value: json.Arr([json.Str(s)]) }])) {
+                right = right + 1
+            }
+        }
+        if json.parse("\"{t}\u{2}\"").is_err() && json.parse("\"{t}").is_err() && json.parse("\"{t}\\").is_err() {
+            right = right + 1
+        }
+    }
+    out.print("strings: {right} of {45 * 7}")
+    // keys: one by one, in one Int of marks, in many, in a map
+    for n in [1, 2, 15, 16, 17, 100, 511, 512, 513, 900] {
+        let fine = json.parse(object(n, "")) ?? json.Null
+        let again = [0, n / 2, n - 1].map(|k| read(object(n, ", \"key {k}\": 0")).starts_with("! duplicate key `key {k}` at byte "))
+        // the same key, but for an escape
+        let escaped = read(object(n, ", \"\\u006bey {n - 1}\": 0")).starts_with("! duplicate key `key {n - 1}`")
+        let last = fine.get("key {n - 1}") == Some(json.Int(n - 1))
+        let same = json.parse(json.stringify(fine)) == Ok(fine)
+        out.print("{n} keys: {last} {same} {again} {escaped}")
+    }
+    // the same key in an object inside is another key
+    out.print(read("\{\"a\":\{\"a\":\{\"a\":1}},\"b\":[\{\"a\":2},\{\"a\":3}]}"))
+    out.print(read("\{\"a\":\{\"a\":1},\"a\":2}"))
+    // nesting
+    for n in [1, 31, 32, 33, 34, 511, 512, 513] {
+        let list = times("[", n) + times("]", n)
+        let object = times("\{\"a\":", n) + "1" + times("}", n)
+        out.print("{n} deep: {read(list) == list} {read(object) == object}")
+    }
+    // numbers
+    for t in [
+        "0",
+        "-0",
+        "-1",
+        "12345678",
+        "123456789012345",
+        "1234567890123456",
+        "-123456789012345678",
+        "999999999999999999",
+        "9223372036854775807",
+        "-9223372036854775808",
+        "9223372036854775808",
+        "100000000000000000000",
+        "0.1",
+        "-0.0",
+        "123456.789",
+        "0.30000000000000004",
+        "1.7976931348623157e308",
+        "1e309",
+        "-1e309",
+        "5e-324",
+        "1e-400",
+        "1E2",
+        "1e+2",
+        "1e-2",
+        "123456789012345678901234567890.5",
+        "0.000001",
+        "1e21",
+        "9007199254740993",
+        "9007199254740993.0",
+        "01",
+        "-",
+        "1.",
+        ".5",
+        "+1",
+        "1e",
+        "1e+",
+        "--1",
+        "0x1",
+        "1 2",
+        "",
+    ] {
+        out.print("{t}: {read(t)} {read(" [{t} ] ")}")
+    }
+    // words, blanks, and texts cut anywhere
+    for t in ["true", "tru", "truer", "false", "fals", "null", "nul", "nulls", " \t\r\n[ \t\r\n1 \t\r\n, \t\r\n2 \t\r\n] \t\r\n", "\u{b}1", "[1,]", "[,1]", "[1 2]", "\{\"a\" 1}", "\{\"a\":}", "\{\"a\":1,}", "\{a:1}", "[1]]", "\{\"a\":1]"] {
+        out.print(read(t))
+    }
+    let whole = "\{\"name\": \"a longer text, é \\n \\u20ac\", \"list\": [1, -2.5e3, true, false, null, \{\"k\": \"\"}], \"n\": 1234567890}"
+    let bytes = whole.to_bytes()
+    let cut = (0..<bytes.len()).filter(|n| json.parse(bytes.slice(0, n).to_str()).is_ok())
+    out.print("{cut} {read(whole)}")
+    // what is written in place after an array that grew
+    let many = json.Arr((0..<3000).map(|i| match i % 5 {
+        0 => json.Int(i * 1234567),
+        1 => json.Num(i.to_float() + 0.375),
+        2 => json.Str(plain.slice(0, i % 46)),
+        3 => json.Bool(i % 2 == 0),
+        _ => json.Obj([json.Field { key: plain.slice(0, i % 46), value: json.Arr([]) }]),
+    }))
+    out.print("{json.parse(json.stringify(many)) == Ok(many)} {json.stringify(many).len()}")
+}

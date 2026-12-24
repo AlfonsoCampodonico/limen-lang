@@ -8,6 +8,21 @@ use hex
 foreign "limen" {
     fn limen_float_digits(x: Float) -> Int
     fn limen_float_exponent(x: Float) -> Int
+    // The writers and readers below that have the same names, in C: -1, or
+    // empty Bytes, where the module has to do the work itself.
+    fn limen_json_8(mut b: Bytes, at: Int, w: Int, n: Int, more: Int) -> Int
+    fn limen_json_str(mut b: Bytes, at: Int, s: Str) -> Int
+    fn limen_json_int(mut b: Bytes, at: Int, n: Int) -> Int
+    fn limen_json_num(mut b: Bytes, at: Int, x: Float) -> Int
+    fn limen_json_end(b: Bytes, at: Int) -> Int
+    fn limen_json_close(b: Bytes, at: Int) -> Int
+    fn limen_json_text(b: Bytes, at: Int, end: Int) -> Bytes
+    fn limen_json_float(b: Bytes, at: Int, end: Int) -> Float
+    fn limen_json_next(b: Bytes, at: Int) -> Int
+    fn limen_json_string(mut at: Int, b: Bytes) -> Str
+    fn limen_json_key(mut head: Int, mut hash: Int, b: Bytes, at: Int) -> Int
+    fn limen_json_hash(mut head: Int, b: Bytes, at: Int, end: Int) -> Int
+    fn limen_json_number(mut n: Int, mut x: Float, b: Bytes, at: Int) -> Int
 }
 
 // A number is `Int` when it was written as a whole number that fits an Int
@@ -148,52 +163,33 @@ fn put(mut b: Bytes, at: Int, v: Value, depth: Int) -> Int {
         Int(n) => put_int_at(mut b, at, n),
         Num(x) => put_num(mut b, at, x),
         Null => {
-            room(mut b, at + 10)
-            b.put_i32_le(at, 0x6c6c756e.to_int32())
-            at + 4
+            put_8(mut b, at, 0x6c6c756e, 4, 0)
         },
-        Bool(t) => {
-            room(mut b, at + 10)
-            b.put_i32_le(at, if t { 0x65757274 } else { 0x736c6166 }.to_int32())
-            b[at + 4] = 101
-            if t { at + 4 } else { at + 5 }
-        },
+        Bool(t) => put_bool_at(mut b, at, t),
         Arr(items) => {
             if depth == put_levels() {
                 return put_deep(mut b, at, v)
             }
-            room(mut b, at + 4)
-            b[at] = 91
-            let mut to = at + 1
+            let mut to = put_byte(mut b, at, 91)
             for x in items {
                 to = put(mut b, to, x, depth + 1)
-                b[to] = 44
-                to = to + 1
+                to = put_byte(mut b, to, 44)
             }
-            // the last comma's place, or the one after `[`
-            to = if items.is_empty() { to } else { to - 1 }
-            b[to] = 93
-            room(mut b, to + 3)
-            to + 1
+            // in the last comma's place, or after `[`
+            put_byte(mut b, if items.is_empty() { to } else { to - 1 }, 93)
         },
         Obj(fields) => {
             if depth == put_levels() {
                 return put_deep(mut b, at, v)
             }
-            room(mut b, at + 4)
-            b[at] = 123
-            let mut to = at + 1
+            let mut to = put_byte(mut b, at, 123)
             for f in fields {
                 to = put_str_at(mut b, to, f.key)
-                b[to] = 58
-                to = put(mut b, to + 1, f.value, depth + 1)
-                b[to] = 44
-                to = to + 1
+                to = put_byte(mut b, to, 58)
+                to = put(mut b, to, f.value, depth + 1)
+                to = put_byte(mut b, to, 44)
             }
-            to = if fields.is_empty() { to } else { to - 1 }
-            b[to] = 125
-            room(mut b, to + 3)
-            to + 1
+            put_byte(mut b, if fields.is_empty() { to } else { to - 1 }, 125)
         },
     }
 }
@@ -204,6 +200,10 @@ fn put(mut b: Bytes, at: Int, v: Value, depth: Int) -> Int {
 // The low `n` bytes of `w`, at most 8, where `more` bytes of the same text
 // follow.
 fn put_8(mut b: Bytes, at: Int, w: Int, n: Int, more: Int) -> Int {
+    let to = limen_json_8(mut b, at, w, n, more)
+    if to >= 0 {
+        return to
+    }
     room(mut b, at + more + 18)
     b.put_i64_le(at, w)
     at + n
@@ -211,14 +211,12 @@ fn put_8(mut b: Bytes, at: Int, w: Int, n: Int, more: Int) -> Int {
 
 // What follows such a one, which made room for it.
 fn put_8_more(mut b: Bytes, at: Int, w: Int, n: Int) -> Int {
-    b.put_i64_le(at, w)
-    at + n
+    put_8(mut b, at, w, n, 0)
 }
 
 // A comma or colon, in the bytes that every writer leaves for it.
 fn put_byte(mut b: Bytes, at: Int, c: Int) -> Int {
-    b[at] = c
-    at + 1
+    put_8(mut b, at, c, 1, 0)
 }
 
 // A comma, unless the object has just been opened.
@@ -298,6 +296,10 @@ fn begin(mut b: Bytes, at: Int, v: Value, mut open: List[Writing]) -> Int {
 // `s` as a string literal. Its bytes are copied 8 at a time and looked at on
 // the way; from the first one that needs an escape, `put_escaped` goes on.
 fn put_str_at(mut b: Bytes, at: Int, s: Str) -> Int {
+    let end = limen_json_str(mut b, at, s)
+    if end >= 0 {
+        return end
+    }
     let bs = s.to_bytes()
     let n = bs.len()
     room(mut b, at + n + 12)
@@ -395,6 +397,10 @@ fn put_text_at(mut b: Bytes, at: Int, text: Str) -> Int {
 
 // `n` in decimal.
 fn put_int_at(mut b: Bytes, at: Int, n: Int) -> Int {
+    let end = limen_json_int(mut b, at, n)
+    if end >= 0 {
+        return end
+    }
     room(mut b, at + 24)
     if n >= 0 {
         return put_digits(mut b, at, n, 1)
@@ -453,6 +459,10 @@ fn tens(k: Int) -> Float {
 }
 
 fn put_num(mut b: Bytes, at: Int, x: Float) -> Int {
+    let end = limen_json_num(mut b, at, x)
+    if end >= 0 {
+        return end
+    }
     let a = x.abs()
     // Most decimals people write are `m / 10^k` with few digits. When that
     // division gives back `a`, and `m` has at most 15 digits, no other
@@ -686,6 +696,10 @@ fn first_mark(m: Int) -> Int {
 // The first byte from `i` on that is `"`, `\` or a control character, or
 // the length when there is none.
 fn plain_end(bs: Bytes, i: Int) -> Int {
+    let end = limen_json_end(bs, i)
+    if end >= 0 {
+        return end
+    }
     let last = bs.len() - 8
     let mut j = i
     while j <= last {
@@ -721,8 +735,252 @@ struct Text {
 // arrays and objects inside each other; and a number longer than 400
 // characters.
 pub fn parse(s: Str) -> Result[Value, Str] {
+    let bs = s.to_bytes()
+    // not in `limen eval`, which has none of the readers in C
+    if limen_json_next(bs, 0) >= 0 {
+        let mut r = Reader { s, bs, at: 0, objects: 0, keys: Keys { head: [], text: [] }, seen: [] }
+        let v = read_value(mut r, limen_json_next(bs, 0), 0)
+        if r.at >= 0 && limen_json_next(bs, r.at) == bs.len() << 8 {
+            return Ok(v)
+        }
+    }
     parse_within(s, 512)
 }
+
+// ---------- what most texts take ----------
+
+// `read_value` and the functions after it read by recursion, which is the
+// faster way: what may come next is known from where the reader is. They
+// say only that a text is wrong, or nests deeper than `read_levels`, by
+// making `at` -1; then `parse_within` reads it again, and says what is
+// wrong with it.
+struct Reader {
+    s: Str,
+    bs: Bytes,
+    // where the last value read ended
+    at: Int,
+    // how many objects have been opened
+    objects: Int,
+    keys: Keys,
+    // see `repeated`
+    seen: List[Map[(Int, Str), Bool]],
+}
+
+fn read_levels() -> Int {
+    32
+}
+
+fn not_read(mut r: Reader) -> Value {
+    r.at = -1
+    Null
+}
+
+// The value that starts where `next` says, as `limen_json_next` gives it:
+// its first byte, and above that where it is.
+fn read_value(mut r: Reader, next: Int, depth: Int) -> Value {
+    let i = next >> 8
+    let b = next & 255
+    if b == 34 {
+        let mut at = i + 1
+        let text = limen_json_string(mut at, r.bs)
+        r.at = at
+        Str(text)
+    } else if b == 123 {
+        read_object(mut r, i, depth)
+    } else if b == 91 {
+        read_array(mut r, i, depth)
+    } else {
+        read_scalar(mut r, i, b)
+    }
+}
+
+// A number, `true`, `false` or `null`, whose first byte is `b`.
+fn read_scalar(mut r: Reader, i: Int, b: Int) -> Value {
+    if b == 116 && word_at(r.bs, i, 0x65757274) {
+        r.at = i + 4
+        return Bool(true)
+    }
+    if b == 102 && word_at(r.bs, i + 1, 0x65736c61) {
+        r.at = i + 5
+        return Bool(false)
+    }
+    if b == 110 && word_at(r.bs, i, 0x6c6c756e) {
+        r.at = i + 4
+        return Null
+    }
+    let mut n = 0
+    let mut x = 0.0
+    // twice where it ends, and one more for a Float
+    let end = limen_json_number(mut n, mut x, r.bs, i)
+    if end > 0 {
+        r.at = end >> 1
+        return if (end & 1) == 0 { Int(n) } else { Num(x) }
+    }
+    let mut k = i
+    match long_number(r.s, r.bs, mut k) {
+        Ok(v) => {
+            r.at = k
+            v
+        },
+        Err(_) => not_read(mut r),
+    }
+}
+
+// The array whose `[` is at `i`.
+fn read_array(mut r: Reader, i: Int, depth: Int) -> Value {
+    let mut items: List[Value] = []
+    let mut next = limen_json_next(r.bs, i + 1)
+    if (next & 255) == 93 {
+        r.at = (next >> 8) + 1
+        return Arr(items)
+    }
+    if depth == read_levels() {
+        return not_read(mut r)
+    }
+    while true {
+        let v = read_value(mut r, next, depth + 1)
+        if r.at < 0 {
+            return Null
+        }
+        items.push(v)
+        next = limen_json_next(r.bs, r.at)
+        if (next & 255) == 44 {
+            next = limen_json_next(r.bs, (next >> 8) + 1)
+        } else if (next & 255) == 93 {
+            break
+        } else {
+            return not_read(mut r)
+        }
+    }
+    r.at = (next >> 8) + 1
+    Arr(items)
+}
+
+// The object whose `{` is at `i`.
+fn read_object(mut r: Reader, i: Int, depth: Int) -> Value {
+    let mut fields: List[Field] = []
+    let mut next = limen_json_next(r.bs, i + 1)
+    if (next & 255) == 125 {
+        r.at = (next >> 8) + 1
+        return Obj(fields)
+    }
+    if depth == read_levels() {
+        return not_read(mut r)
+    }
+    r.objects = r.objects + 1
+    let id = r.objects
+    if id == 4 {
+        r.keys = no_keys()
+    }
+    // the marks of its keys so far, in one Int, and once there are more in many
+    let mut marks = 0
+    let mut many: List[Int] = []
+    while true {
+        if (next & 255) != 34 {
+            return not_read(mut r)
+        }
+        let at = (next >> 8) + 1
+        let mut head = 0
+        let mut hash = 0
+        let end = limen_json_key(mut head, mut hash, r.bs, at)
+        let key = if end < 0 {
+            // with an escape in it, or wrong
+            let mut k = at
+            let text = limen_json_string(mut k, r.bs)
+            if k < 0 {
+                return not_read(mut r)
+            }
+            next = k
+            hash = limen_json_hash(mut head, text.to_bytes(), 0, text.len())
+            text
+        } else {
+            next = end + 1
+            known_key(r.s, r.bs, at, end, head, hash, mut r.keys)
+        }
+        let n = fields.len()
+        let maybe = if n < few_keys() {
+            let mark = (1 << ((hash >> 52) & 63)) | (1 << ((hash >> 46) & 63))
+            let old = marks
+            marks = marks | mark
+            (old & mark) == mark
+        } else {
+            if n == few_keys() {
+                many = many_marks(fields)
+            }
+            marked(mut many, hash)
+        }
+        if (maybe || n >= many_keys()) && repeated(fields, key, id, mut r.seen, many_keys()) {
+            return not_read(mut r)
+        }
+        next = limen_json_next(r.bs, next)
+        if (next & 255) != 58 {
+            return not_read(mut r)
+        }
+        let v = read_value(mut r, limen_json_next(r.bs, (next >> 8) + 1), depth + 1)
+        if r.at < 0 {
+            return Null
+        }
+        fields.push(Field { key, value: v })
+        next = limen_json_next(r.bs, r.at)
+        if (next & 255) == 44 {
+            next = limen_json_next(r.bs, (next >> 8) + 1)
+        } else if (next & 255) == 125 {
+            break
+        } else {
+            return not_read(mut r)
+        }
+    }
+    r.at = (next >> 8) + 1
+    Obj(fields)
+}
+
+// How many members an object has before its keys go into `seen`, where
+// `marked` alone would no longer tell most new ones.
+fn many_keys() -> Int {
+    512
+}
+
+// 4,096 bits, two of them set for each key of `fields`.
+fn many_marks(fields: List[Field]) -> List[Int] {
+    let mut many = (0..<64).map(|_| 0)
+    for f in fields {
+        let mut head = 0
+        marked(mut many, limen_json_hash(mut head, f.key.to_bytes(), 0, f.key.len()))
+    }
+    many
+}
+
+// Sets those of a key by its hash. Whether both were: if not, it is new.
+fn marked(mut many: List[Int], hash: Int) -> Bool {
+    let a = (hash >> 52) & 4095
+    let b = (hash >> 40) & 4095
+    let old = many[a / 64] & (1 << (a % 64)) != 0 && many[b / 64] & (1 << (b % 64)) != 0
+    many[a / 64] = many[a / 64] | (1 << (a % 64))
+    many[b / 64] = many[b / 64] | (1 << (b % 64))
+    old
+}
+
+// The key from `at` to `end` in the text, whose first bytes and hash
+// `limen_json_key` found: the one in `keys`, if it is there.
+fn known_key(s: Str, bs: Bytes, at: Int, end: Int, head: Int, hash: Int, mut keys: Keys) -> Str {
+    if keys.head.is_empty() {
+        return s.slice(at, end)
+    }
+    let slot = hash.shift_right_unsigned(58)
+    let len = end - at
+    if keys.head[slot] == head {
+        let text = keys.text[slot]
+        if text.len() == len && (len <= 8 || same(text.to_bytes(), bs, at)) {
+            return text
+        }
+    }
+    let name = s.slice(at, end)
+    keys.head[slot] = head
+    keys.text[slot] = name
+    name
+}
+
+// ---------- every text ----------
 
 fn fail(what: Str, at: Int) -> Str {
     "expected {what} at byte {at}"
@@ -777,7 +1035,7 @@ fn no_keys() -> Keys {
 }
 
 // The key from `at` to `end` in the text, which has no escapes, and its
-// mark: one bit, by its hash. A key too near the end of the text to hash is
+// mark: two bits, by its hash. A key too near the end of the text to hash is
 // given every bit.
 fn key_text(s: Str, bs: Bytes, at: Int, end: Int, mut keys: Keys, mut mark: Int) -> Str {
     let len = end - at
@@ -788,8 +1046,9 @@ fn key_text(s: Str, bs: Bytes, at: Int, end: Int, mut keys: Keys, mut mark: Int)
     let w = bs.i64_le(at)
     let head = if len >= 8 { w } else { w & ((1 << (len * 8)) - 1) }
     let tail = if len > 8 { bs.i64_le(end - 8) } else { 0 }
-    let slot = ((head +% tail *% 31 +% len) *% 0x1e3779b97f4a7c15).shift_right_unsigned(58)
-    mark = 1 << slot
+    let hash = (head +% tail *% 31 +% len) *% 0x1e3779b97f4a7c15
+    let slot = hash.shift_right_unsigned(58)
+    mark = (1 << slot) | (1 << ((hash >> 52) & 63))
     if keys.text.is_empty() {
         return s.slice(at, end)
     }
@@ -849,8 +1108,8 @@ fn parse_within(s: Str, limit: Int) -> Result[Value, Str] {
                     return Err(fail("`:`", j))
                 }
             }
-            if (marks & mark) != 0 || objs[objs.len() - 1].len() >= few_keys() {
-                if repeated(objs[objs.len() - 1], key, id, mut seen) {
+            if (marks & mark) == mark || mark == -1 || objs[objs.len() - 1].len() >= few_keys() {
+                if repeated(objs[objs.len() - 1], key, id, mut seen, few_keys()) {
                     return Err("duplicate key `{key}` at byte {at}")
                 }
             }
@@ -980,16 +1239,16 @@ fn parse_within(s: Str, limit: Int) -> Result[Value, Str] {
 }
 
 // Whether object `id`, whose members so far are `fields`, has `key` among
-// them. A few keys are compared one by one, more through the map `seen`.
-fn repeated(fields: List[Field], key: Str, id: Int, mut seen: List[Map[(Int, Str), Bool]]) -> Bool {
+// them. Up to `few` keys are compared one by one, more through the map `seen`.
+fn repeated(fields: List[Field], key: Str, id: Int, mut seen: List[Map[(Int, Str), Bool]], few: Int) -> Bool {
     let n = fields.len()
-    if n < few_keys() {
+    if n < few {
         return has_key(fields, key)
     }
     if seen.is_empty() {
         seen.push(map())
     }
-    if n == few_keys() {
+    if n == few {
         for f in fields {
             seen[0][(id, f.key)] = true
         }
@@ -1047,9 +1306,10 @@ fn digits(bs: Bytes, j: Int) -> Int {
     k
 }
 
-// Where the number at `j` ends, when it has at most 15 digits and no
-// exponent: it is `m / 10^places`. Both of those are whole numbers a Float
-// holds exactly, so dividing them rounds once, as reading the text does.
+// Where the number at `j` ends, when it has no exponent and at most 15
+// digits, or 18 when it is whole: it is `m / 10^places`. With 15 digits
+// both of those are whole numbers a Float holds exactly, so dividing them
+// rounds once, as reading the text does.
 // 0 for any other number and for what is not one, which `long_number` reads.
 fn short_number(bs: Bytes, j: Int, mut m: Int, mut places: Int) -> Int {
     let n = bs.len()
@@ -1069,7 +1329,7 @@ fn short_number(bs: Bytes, j: Int, mut m: Int, mut places: Int) -> Int {
         k = k + 1
     }
     let whole = k - start
-    if whole == 0 || (whole > 1 && bs[start] == 48) || whole > 15 {
+    if whole == 0 || (whole > 1 && bs[start] == 48) || whole > 18 {
         return 0
     }
     if after == 46 {
@@ -1135,6 +1395,11 @@ fn long_number(s: Str, bs: Bytes, mut at: Int) -> Result[Value, Str] {
         return Err("number longer than 400 characters at byte {i}")
     }
     at = j
+    let quick = if whole == j { 0.0 } else { limen_json_float(bs, i, j) }
+    // 0 too where C does not do it, and NaN never
+    if quick != 0.0 && quick - quick == 0.0 {
+        return Ok(Num(quick))
+    }
     let text = s.slice(i, j)
     // a whole number that fits an Int stays exact; `-0` keeps its sign as a Float
     if whole == j && text != "-0" {
@@ -1171,6 +1436,16 @@ fn hex_at(bs: Bytes, i: Int) -> Int {
 // The string whose text starts at `at`, after its opening quote; `at` ends
 // up after the closing one.
 fn string(s: Str, bs: Bytes, mut at: Int) -> Result[Str, Str] {
+    let end = limen_json_close(bs, at)
+    if end > 0 {
+        let text = limen_json_text(bs, at, end)
+        // (one with an escape in it is not empty)
+        if text.len() > 0 {
+            at = end + 1
+            return Ok(text.to_str())
+        }
+    }
+    // to say what is wrong with it, or where C does not do it
     let n = bs.len()
     let mut out = bytes([])
     let mut j = at
