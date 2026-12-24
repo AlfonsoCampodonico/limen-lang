@@ -118,6 +118,29 @@ fn live_seq(refs: List[Int], pin: List[Int], stmts: List[ir.Stmt], live: List[In
     ABlock { stmts: anns.reverse(), lin: live }
 }
 
+// The variables from outside `stmts` that they assign.
+fn assigned(stmts: List[ir.Stmt]) -> List[Int] {
+    let mut own: List[Int] = []
+    let mut sets: List[Int] = []
+    assigns(stmts, mut own, mut sets)
+    sets.filter(|v| !own.contains(v))
+}
+
+fn assigns(stmts: List[ir.Stmt], mut own: List[Int], mut sets: List[Int]) {
+    for s in stmts {
+        match s {
+            Let(v, _) | Decl(v) | Init(v, _) => own.push(v.id),
+            Set(v, _, _) => sets.push(v.id),
+            If(_, a, b) | Guard(_, a, b) => {
+                assigns(a, mut own, mut sets)
+                assigns(b, mut own, mut sets)
+            },
+            Loop(b) | Scope(_, b) => assigns(b, mut own, mut sets),
+            _ => {},
+        }
+    }
+}
+
 fn live_stmt(refs: List[Int], pin: List[Int], s: ir.Stmt, out: List[Int], ex: Exits) -> (Ann, List[Int]) {
     let out = intset.union(out, pin)
     let plain = |l: List[Int]| (Ann { s, out, sub: NoSub }, intset.union(l, pin))
@@ -153,8 +176,10 @@ fn live_stmt(refs: List[Int], pin: List[Int], s: ir.Stmt, out: List[Int], ex: Ex
             // A panic can leave the body anywhere, and the handler then reads
             // what it uses: those variables stay live, so retained and never
             // moved or dropped, all through the body.
-            let hb = live_block(refs, refs, h, intset.empty(), no_exits())
-            let pinned = intset.union(pin, hb.lin)
+            // So do those it assigns, whose value it then releases. Handlers
+            // further out run after it and read what they use, too.
+            let hb = live_block(refs, pin, h, pin, no_exits())
+            let pinned = intset.union(intset.union(pin, hb.lin), intset.of_list(assigned(h)))
             let bb = live_block(refs, pinned, b, out, ex)
             (Ann { s, out, sub: GuardSub(hb, bb) }, intset.union(pinned, bb.lin))
         },
@@ -429,11 +454,11 @@ fn fwd_stmt(self: Fwd, a: Ann, mut owned: List[Int], ex: Exits) -> List[ir.Stmt]
             let sb = self.fwd_block(bb, mut owned, ex)
             [Scope(g, sb)]
         },
-        (Guard(n, _, _), GuardSub(hb, bb)) => {
-            // the handler owns nothing from outside but the `mut` parameters:
-            // its uses retain, and the frame's cleanups drop the variables as
-            // the panic goes on
-            let mut held = self.refs
+        (Guard(n, h, _), GuardSub(hb, bb)) => {
+            // the handler owns nothing from outside but the `mut` parameters
+            // and what it assigns: its uses retain, and the frame's cleanups
+            // drop the variables as the panic goes on
+            let mut held = intset.union(self.refs, intset.of_list(assigned(h)))
             let sh = self.fwd_block(hb, mut held, no_exits())
             let sb = self.fwd_block(bb, mut owned, ex)
             // what the handler kept alive and nothing after needs
@@ -508,8 +533,8 @@ fn placed(f: ir.Fn, lend: Bool) -> ir.Fn {
 // ---------- views ----------
 
 // `let d = s.field`, an enum's payload (`Some(d) =>`), a list's item
-// (`for d in s`) or another name (`let d = s`) retains what it reads, and releases it after `d`'s last
-// use. When `s` holds it all that time, unchanged, `d` can be read where it
+// (`for d in s`), a map's value (`s[k]`) or another name (`let d = s`)
+// retains what it reads, and releases it after `d`'s last use. When `s` holds it all that time, unchanged, `d` can be read where it
 // is instead: a view. A struct of twenty fields matched on to read one of
 // them then costs no reference counting. A consuming use of a view retains
 // it, as for a borrowed parameter.
@@ -559,7 +584,7 @@ fn views(b: ABlock, kept: List[Int]) -> List[Int] {
 fn candidates(b: ABlock, bad: Map[Int, Bool], mut held_by: Map[Int, Int], mut from: Map[Int, Int]) {
     for a in b.stmts {
         match a.s {
-            Let(v, Get(x, _, _)) | Let(v, Payload(x, _, _, _)) | Let(v, Use(x)) if can_borrow(v) && !bad.contains(v.id) => match ir.atom_var(x) {
+            Let(v, Get(x, _, _)) | Let(v, Payload(x, _, _, _)) | Let(v, Use(x)) | Let(v, Prim("map_at", _, [x, _], _)) if can_borrow(v) && !bad.contains(v.id) => match ir.atom_var(x) {
                 Some(s) => {
                     held_by[v.id] = held_by.get(s.id) ?? s.id
                     from[v.id] = s.id

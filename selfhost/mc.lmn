@@ -4988,7 +4988,9 @@ fn prim(mut self: Mc, name: Str, pt: types.Ty, xs: List[ir.Atom], sp: ast.Span, 
             asm.load(mut self.o, r11(), rbp(), r)
             let n = self.size_of(v)
             self.copy(base, off, r11(), 0, n)
-            self.dup_at(v, base, off)
+            if !self.lending {
+                self.dup_at(v, base, off)
+            }
         },
         ("map_new", TMap(k, v)) if key_kind(k).is_some() => {
             let d = self.pair(k, v)

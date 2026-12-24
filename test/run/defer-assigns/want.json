@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "defer-assigns.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "outer [\"b2\"]\n2 1\nouter [\"b2\"]\nErr(\"stop\") Err(\"stop\")\n3 Err(\"stop\") Some([1, 2, 1, 1])\n",
+  "stderr": "",
+  "exit": 0
+}
