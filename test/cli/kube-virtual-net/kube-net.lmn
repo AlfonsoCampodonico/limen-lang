@@ -228,3 +228,122 @@ test "finalizers" {
     assert_eq(patch(kube.with_finalizer(gone, "d.dev/x")), `{"metadata":{"uid":"u","resourceVersion":"9","finalizers":["other","d.dev/x"]}}`)
     assert_eq(patch(kube.without_finalizer(gone, "d.dev/x")), `{"metadata":{"uid":"u","resourceVersion":"9","finalizers":["other"]}}`)
 }
+
+// An API server with the App `d/x`, a Service that belongs to the App `d/y`
+// and a Node, and one Lease. A watch ends after a minute.
+fn cluster(l: Listener, clock: Clock, stop: Chan[()], held: Shared[Str]) {
+    let _ = http.server(clock).serve_until(l, stop, |r| {
+        let list = |item: Str| http.json(200, `{"metadata":{"resourceVersion":"1"},"items":[` + item + "]}")
+        if r.path.contains("/leases") {
+            if r.method != "GET" {
+                held.set(r.body)
+            }
+            return if held.get() == "" { http.json(404, `{"code":404}`) } else { http.json(200, held.get()) }
+        }
+        if r.path.contains("watch=") {
+            clock.sleep(1min)
+            return http.text(200, "")
+        }
+        if r.path.contains("/apps") {
+            list(`{"metadata":{"name":"x","namespace":"d"}}`)
+        } else if r.path.contains("/services") {
+            list(`{"metadata":{"name":"s","namespace":"d","ownerReferences":[{"kind":"App","name":"y"},{"kind":"Other","name":"z"}]}}`)
+        } else {
+            list(`{"metadata":{"name":"n"}}`)
+        }
+    })
+}
+
+fn some(api: Str, kind: Str, plural: Str, namespaced: Bool) -> kube.Collection[json.Value] {
+    kube.collection(api, kind, plural, namespaced, "", |v| Ok(v), |x| x)
+}
+
+fn followed() -> List[kube.Watched] {
+    [
+        kube.watch(some("x.dev/v1", "App", "apps", true)),
+        kube.owned(some("v1", "Service", "services", true), "App"),
+        kube.watch(some("v1", "Node", "nodes", false)),
+    ]
+}
+
+test "an operator syncs what changed and what owns it, and tries an error again" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, rand: Rand) {
+    let l = listen.on("api:80") ?? panic("cannot listen")
+    let stop: Chan[()] = channel(0)
+    let quit: Chan[()] = channel(0)
+    let synced: Shared[List[Str]] = shared([])
+    let said: Shared[List[Str]] = shared([])
+    let sync = |_: kube.Client, namespace: Str, name: Str| {
+        let n = synced.update(|s| s + ["{namespace}/{name}"]).filter(|k| k == "d/x").len()
+        let r: Result[kube.Outcome, dyn Error] = if name == "x" && n < 3 { Err(Failed("not yet")) } else { Ok(kube.Synced) }
+        r
+    }
+    let _ = group g {
+        g.go(|| cluster(l, clock, stop, shared("")))
+        g.go(|| {
+            clock.sleep(10s)
+            quit.close()
+        })
+        let k = kube.proxy(net, "http://api")
+        assert_eq(k.operate(followed(), clock, rand, quit, |line| {
+            let _ = said.update(|s| s + [line])
+        }, sync), Ok(()))
+        assert_eq(clock.now_ms() % 1s, 0ms)
+        stop.close()
+    }
+    assert_eq(synced.get().sort(), ["/n", "d/x", "d/x", "d/x", "d/y"])
+    assert_eq(said.get(), ["d/x: failed, will retry: not yet", "d/x: failed, will retry: not yet"])
+}
+
+test "an operator told to stop ends its work, then gives up the lease" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, rand: Rand) {
+    let l = listen.on("api:80") ?? panic("cannot listen")
+    let stop: Chan[()] = channel(0)
+    let quit: Chan[()] = channel(0)
+    let said: Shared[List[Str]] = shared([])
+    let say = |line: Str| {
+        let _ = said.update(|s| s + [line])
+    }
+    let _ = group g {
+        g.go(|| cluster(l, clock, stop, shared("")))
+        g.go(|| {
+            clock.sleep(1s)
+            quit.close()
+        })
+        let k = kube.proxy(net, "http://api")
+        let sync = |_: kube.Client, _: Str, name: Str| {
+            clock.sleep(5s)
+            if name == "x" { say("x is done") }
+            let r: Result[kube.Outcome, dyn Error] = Ok(kube.Synced)
+            r
+        }
+        assert_eq(k.operate(followed(), clock, rand, quit, say, sync, lease: Some(kube.lease("d", "op", "a"))), Ok(()))
+        stop.close()
+    }
+    assert_eq(said.get(), ["waiting to lead, as a", "leading, as a", "x is done", "gave up the lease"])
+}
+
+// The lease is renewed for the last time 2 s before the API server goes, or
+// less, and lasts 15 s: a sync that would go on is cut short before that.
+test "an operator that loses the lease stops before another leads" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, faults: Faults, rand: Rand) {
+    let l = listen.on("api:80") ?? panic("cannot listen")
+    let stop: Chan[()] = channel(0)
+    let done = atomic(0)
+    let _ = group g {
+        g.go(|| cluster(l, clock, stop, shared("")))
+        g.go(|| {
+            clock.sleep(5s)
+            faults.refuse("api:80")
+        })
+        let k = kube.proxy(net, "http://api")
+        let sync = |_: kube.Client, _: Str, _: Str| {
+            clock.sleep(1h)
+            done.add(1)
+            let r: Result[kube.Outcome, dyn Error] = Ok(kube.Synced)
+            r
+        }
+        let start = clock.now_ms()
+        assert_eq(k.operate(followed(), clock, rand, channel(0), |_| (), sync, lease: Some(kube.lease("d", "op", "a"))), Err(Failed("could not renew the lease for 10 s")))
+        assert(clock.now_ms() - start <= 18s)
+        stop.close()
+    }
+    assert_eq(done.get(), 0)
+}

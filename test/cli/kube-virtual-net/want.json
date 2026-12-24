@@ -1,7 +1,7 @@
 {
   "kind": "steps",
   "steps": [
-    {"name": "kube-virtual-net", "run": ["limen", "test", "kube-net.lmn"], "exit": 0, "stdout_lacks": ["FAIL"], "stdout_has": ["9 tests, 0 failed"]},
+    {"name": "kube-virtual-net", "run": ["limen", "test", "kube-net.lmn"], "exit": 0, "stdout_lacks": ["FAIL"], "stdout_has": ["12 tests, 0 failed"]},
     {"name": "kube-work-panic", "run": ["limen", "run", "panics.lmn"], "exit": 0, "stdout": "web/hello: in sync after 1 retry\n", "stderr": "kube: web/hello: panicked: two\\nlines (panics.lmn:10:13)\n"},
     {"name": "kube-virtual-net-fmt", "run": ["limen", "fmt", "--check", "kube-net.lmn", "panics.lmn"], "exit": 0}
   ]

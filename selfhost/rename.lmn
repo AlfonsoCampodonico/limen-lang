@@ -364,6 +364,9 @@ pub fn ty(mut st: State, cx: Context, seen: List[Str], t: ast.TyExpr) -> ast.TyE
         },
         // the capability a register holds, which only its module names
         TyName("Mmio", []) if in_mmio(cx) => named(t, [], "#mmio"),
+        // `dyn Error` in a module with a struct or an enum of its own called
+        // `Error`: only an interface follows `dyn`, so it is the built-in one
+        TyName("dyn", [x]) if own_error(cx, x) => t,
         TyName(n, args) => {
             let args = tys(mut st, cx, seen, args)
             match split_qualified(n) {
@@ -405,6 +408,16 @@ pub fn ty(mut st: State, cx: Context, seen: List[Str], t: ast.TyExpr) -> ast.TyE
         },
         TyMut(x) => { t with desc: TyMut(ty(mut st, cx, seen, x)) },
         TyUnit | TyInt(_) => t,
+    }
+}
+
+fn own_error(cx: Context, t: ast.TyExpr) -> Bool {
+    match t.desc {
+        TyName("Error", []) => match cx.own.get("Error") {
+            Some(IStruct(_) | IEnum(_)) => !cx.gens.contains("Error"),
+            _ => false,
+        },
+        _ => false,
     }
 }
 

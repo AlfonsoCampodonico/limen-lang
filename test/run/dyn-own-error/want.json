@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "dyn-own-error.lmn",
+  "grants": [],
+  "args": [],
+  "modules": ["store"],
+  "stdout": "2\nno b\nrefused 1\n",
+  "stderr": "",
+  "exit": 0
+}
