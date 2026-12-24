@@ -88,7 +88,7 @@ said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/place
 # none. Linux's sandbox takes no more folders once it is on
 mkdir -p "$tmp/pick/one" "$tmp/pick/two"
 touch "$tmp/pick/beside.md" "$tmp/pick/two/a.md"
-said=$(UI_PICK="$tmp/pick/one;$tmp/pick/two/a.md;" sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/folder.lmn" "1000 b0;2500 b0;4000 b0;5000 q") || { echo "ui: the folders failed"; exit 1; }
+said=$(UI_PICK="$tmp/pick/one;$tmp/pick/two/a.md;" sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/folder.lmn" "1000 cb0;2500 cb0;4000 cb0;5000 q") || { echo "ui: the folders failed"; exit 1; }
 if [ "$(uname -s)" = Darwin ]; then
   want=$(printf -- '- true written false\na.md true written false\nnothing')
   [ "$said" = "$want" ] || { echo "ui: the folders said $said"; exit 1; }

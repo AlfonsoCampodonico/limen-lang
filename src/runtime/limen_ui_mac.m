@@ -92,12 +92,13 @@ static NSColor *ui_own_ink(NSString *icon);
 // or, without an icon, the note under the title.
 @class LimenLine;
 @protocol LimenAsked
-- (void)more:(LimenLine *)v;   // the button at the line's end
+- (void)moreOf:(LimenLine *)v;   // the button at the line's end
 @end
 @interface LimenLine : NSTableCellView
 @property (weak) id<LimenAsked> win;   // of a sidebar's line
 @property NSButton *dots;              // which brings its menu up, while the pointer is over it
 @property BOOL over;                   // the pointer is
+@property NSFont *font;                // of its title
 @property unsigned is;
 @property NSArray<NSLayoutConstraint *> *before, *after;   // where the arrow is: before the icon, after a section's title
 @property NSArray<NSLayoutConstraint *> *clear;            // the title keeps clear of that button
@@ -174,13 +175,19 @@ static NSColor *ui_own_ink(NSString *icon);
   self.imageView.contentTintColor = self.ink ?: NSColor.secondaryLabelColor;
   self.imageView.image = icon.length ? ui_icon(icon, nil) : nil;
   self.imageView.hidden = !icon.length;
-  self.textField.font = [NSFont systemFontOfSize:over ? NSFont.smallSystemFontSize : NSFont.systemFontSize weight:two || over ? NSFontWeightSemibold : NSFontWeightRegular];
+  self.font = self.textField.font = [NSFont systemFontOfSize:over ? NSFont.smallSystemFontSize : NSFont.systemFontSize weight:two || over ? NSFontWeightSemibold : NSFontWeightRegular];
   self.textField.textColor = over ? NSColor.secondaryLabelColor : NSColor.labelColor;
   self.textField.stringValue = s;
   self.start.constant = self.side + 14 * (CGFloat)steps;
   self.startUnder.constant = self.side + 2 + 14 * (CGFloat)steps;
   self.note.stringValue = n;
   [self hovered];
+}
+// macOS sets the chosen line of a sidebar in bold, but not always when another
+// is chosen: the icon's colour and the ground say which it is.
+- (void)viewWillDraw {
+  if (self.font && ![self.textField.font isEqual:self.font]) self.textField.font = self.font;
+  [super viewWillDraw];
 }
 // Whether the pointer is over it, which a list that came anew, or was scrolled
 // under it, does not say by itself.
@@ -205,6 +212,7 @@ static NSColor *ui_own_ink(NSString *icon);
   if (has && !self.dots) {
     NSButton *b = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"ellipsis" accessibilityDescription:@"More"] target:self action:@selector(asked:)];
     b.bordered = NO;
+    b.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:13 weight:NSFontWeightMedium];
     b.contentTintColor = NSColor.secondaryLabelColor;
     b.toolTip = @"More";
     b.translatesAutoresizingMaskIntoConstraints = NO;
@@ -212,7 +220,7 @@ static NSColor *ui_own_ink(NSString *icon);
     self.dots = b;
     self.clear = @[[self.textField.trailingAnchor constraintLessThanOrEqualToAnchor:b.leadingAnchor constant:-4]];
     [NSLayoutConstraint activateConstraints:@[
-      [b.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-self.side - 2],
+      [b.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-self.side + 1],   // its dots end where a note does
       [b.centerYAnchor constraintEqualToAnchor:self.textField.centerYAnchor],
       [b.widthAnchor constraintEqualToConstant:20]]];
   }
@@ -220,7 +228,7 @@ static NSColor *ui_own_ink(NSString *icon);
   self.note.hidden = has;
   if (has) [NSLayoutConstraint activateConstraints:self.clear]; else if (self.clear) [NSLayoutConstraint deactivateConstraints:self.clear];
 }
-- (void)asked:(id)from { [self.win more:self]; }
+- (void)asked:(id)from { [self.win moreOf:self]; }
 @end
 // The sidebar's list, whose places can have a menu.
 @interface LimenPlaces : NSTableView
@@ -272,7 +280,9 @@ static BOOL ui_offer_key(NSTextView *t, NSString *key);
 - (void)setSelectionHighlightStyle:(NSTableViewSelectionHighlightStyle)s { [super setSelectionHighlightStyle:NSTableViewSelectionHighlightStyleNone]; }
 - (void)drawBackgroundInRect:(NSRect)dirty {
   [super drawBackgroundInRect:dirty];
-  if (!self.selected) return;
+  BOOL named = NO;   // its name is being written
+  for (NSView *v in self.subviews) if ([v isKindOfClass:LimenLine.class]) named = ((LimenLine *)v).textField.editable;
+  if (!self.selected && !named) return;
   [[NSColor.labelColor colorWithAlphaComponent:0.08] set];
   [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 10, 0) xRadius:7 yRadius:7] fill];
 }
@@ -506,7 +516,7 @@ static NSArray<NSString *> *ui_kept(NSArray<NSString *> *f) {
   self.asked = at;
   ui_event(-13, self.ident, i, title.UTF8String);
 }
-- (void)more:(LimenLine *)v {
+- (void)moreOf:(LimenLine *)v {
   NSRect r = [self.side convertRect:v.dots.bounds fromView:v.dots];
   [self asks:[self.side rowForView:v] at:NSMakePoint(NSMinX(r), NSMaxY(r) + 4)];
 }
@@ -2957,6 +2967,7 @@ static void ui_christen(LimenWin *w, NSArray<NSString *> *f) {
   if (had) {
     if (had.currentEditor) [w.window makeFirstResponder:nil];
     had.editable = had.drawsBackground = NO;
+    had.superview.superview.needsDisplay = YES;
   }
   NSInteger i = f.count > 1 ? f[0].integerValue : -1;
   if (i < 0 || i >= w.side.numberOfRows) return;
@@ -2965,8 +2976,11 @@ static void ui_christen(LimenWin *w, NSArray<NSString *> *f) {
   if (!t) return;
   t.stringValue = so ?: f[1];
   t.delegate = w;
-  t.editable = t.drawsBackground = YES;
+  t.editable = YES;
+  NSView *row = [w.side rowViewAtRow:i makeIfNecessary:YES];
+  t.drawsBackground = ![row isKindOfClass:LimenRow.class];   // which has a ground of its own for it
   t.backgroundColor = NSColor.textBackgroundColor;
+  row.needsDisplay = YES;
   w.namer = t;
   if ([t.superview isKindOfClass:LimenLine.class]) [(LimenLine *)t.superview hovered];   // without its button meanwhile
   [w.window makeFirstResponder:t];   // which selects all of it
@@ -2986,6 +3000,7 @@ static void ui_named(LimenWin *w, NSString *name, BOOL on) {
   w.namer = nil;
   w.naming = nil;
   t.editable = t.drawsBackground = NO;
+  t.superview.superview.needsDisplay = YES;
   if (on) {
     // once AppKit is done with the field
     dispatch_async(dispatch_get_main_queue(), ^{ if (!w.namer) ui_to_text(w); });
