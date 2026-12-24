@@ -632,7 +632,7 @@ static NSArray<UIMenuElement *> *ui_menu(NSArray<NSString *> *f, NSUInteger *i, 
   if (![e.font isEqual:font]) e.font = font;
   CGRect r = CGRectStandardize(CGRectMake(f[0].doubleValue, f[1].doubleValue, f[2].doubleValue, f[3].doubleValue));
   self.paper.frame = r;
-  e.frame = CGRectMake(0, 0, CGRectGetWidth(r), CGRectGetHeight(r));
+  e.frame = CGRectMake(2, 0, MAX(CGRectGetWidth(r) - 4, 0), CGRectGetHeight(r));
   self.takes = [f subarrayWithRange:NSMakeRange(8, f.count - 8)];
   if (new || !late) {
     self.from = f[4].integerValue;
