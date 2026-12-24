@@ -26,7 +26,7 @@ pub fn path(self: VitessCluster) -> Str {
 pub struct VitessClusterSpec {
     // The name of the database, as applications see it.
     pub keyspace: VitessClusterSpecKeyspace,
-    // How many shards the database is split over, each with its share of the rows.
+    // How many shards the database is split over, each with its share of the rows. A change makes the new shards beside the old, copies and compares the rows, has the new ones serve, and removes the old.
     // One of 1, 2, 4, 8, 16. Default: 2.
     pub shards: Option[Int],
     // How many MySQL servers a shard has, one of them its primary. A write waits until a second one has it.

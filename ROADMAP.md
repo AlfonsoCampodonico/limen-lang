@@ -344,9 +344,9 @@ kubeconfig.
   shard's primary last. Tried in a k3s cluster with rows being written while
   a primary was killed and while every server started again. It backs the
   shards up to an S3 bucket on a schedule, and fills an empty disk, or a
-  whole new database, from there. Open in it: a chosen moment between two
-  backups, moving rows to more shards, TLS inside the cluster, and more than
-  one cell.
+  whole new database, from there. It moves the rows to more or fewer shards
+  while they are written. Open in it: a chosen moment between two backups,
+  TLS inside the cluster, and more than one cell.
 - Open: a `net` grant names one host or all of them, so an operator that
   talks to a Service in any namespace has to have `net=*` and narrow it with
   `net.only`. A grant by port or by the end of a name (`*.svc:15999`) would
