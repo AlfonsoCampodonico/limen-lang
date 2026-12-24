@@ -50,6 +50,7 @@ foreign "limen" {
     fn limen_udp_conn_train(c: UdpConn, d: Bytes, each: Int) -> Bytes
     fn limen_udp_peer_train(p: UdpPeer, d: Bytes, each: Int) -> Bytes
     fn limen_udp_same(a: UdpPeer, b: UdpPeer) -> Int
+    fn limen_udp_again(l: UdpListener, n: Int) -> UdpListener
 }
 
 // ---------- bytes ----------
@@ -4419,7 +4420,9 @@ pub fn connect(net: Net, clock: Clock, rand: Rand, addr: Str, alpn: List[Str], m
 
 // A UDP socket that answers QUIC connections.
 pub struct Endpoint {
-    socket: UdpListener,
+    // sockets on one address, each with a task that reads it: on Linux one
+    // for each thread, so that no one task's speed is the server's limit
+    sockets: List[UdpListener],
     clock: Clock,
     rand: Rand,
     // makes the tokens of stateless resets
@@ -4437,28 +4440,37 @@ pub struct Endpoint {
 pub fn listen(listen: Listen, clock: Clock, rand: Rand, addr: Str, cert: Str, key: Str, alpn: List[Str]) -> Result[Endpoint, IoError] {
     let offer = protocols(alpn)?
     let l = listen.udp(addr)?
-    let r = limen_quic_listener(l, 2, 0, 0, cert.to_bytes(), key.to_bytes(), offer)
-    if r[0] != 0 {
-        l.close()
-        return Err(Failed(r.slice(1, r.len()).to_str()))
+    let mut sockets: List[UdpListener] = []
+    let mut next = l
+    while next.port() != 0 {
+        sockets.push(next)
+        let r = limen_quic_listener(next, 2, 0, 0, cert.to_bytes(), key.to_bytes(), offer)
+        if r[0] != 0 {
+            for s in sockets {
+                s.close()
+            }
+            return Err(Failed(r.slice(1, r.len()).to_str()))
+        }
+        next = limen_udp_again(l, sockets.len())
     }
-    Ok(Endpoint { socket: l, clock, rand, secret: secret.hide(rand.bytes(32)), max_conns: 10000, max_streams: 100, end_code: 0 })
+    Ok(Endpoint { sockets, clock, rand, secret: secret.hide(rand.bytes(32)), max_conns: 10000, max_streams: 100, end_code: 0 })
 }
 
 pub fn port(self: Endpoint) -> Int {
-    self.socket.port()
+    self.sockets[0].port()
 }
 
 // Stop answering: `serve` returns, and connections still open fail.
 pub fn close(self: Endpoint) {
-    self.socket.close()
+    for l in self.sockets {
+        l.close()
+    }
 }
 
 // Answer connections until the endpoint is closed, `f` on each in a task of
 // its own. A connection is closed when `f` returns.
 pub fn serve(self: Endpoint, f: fn(Connection)) -> IoError {
-    let never: Chan[()] = channel(0)
-    match self.answer(None, never, 0ms, None, |c, _| f(c)) {
+    match self.answer(None, 0ms, None, |c, _| f(c)) {
         Ok(_) => Failed("quic: the socket is closed"),
         Err(e) => e,
     }
@@ -4469,28 +4481,106 @@ pub fn serve(self: Endpoint, f: fn(Connection)) -> IoError {
 // it is at. What is left after `stop_ms` (0: never) is cancelled. Returns
 // once every connection has ended.
 pub fn serve_until(self: Endpoint, stop: Chan[()], stop_ms: Int[ms], f: fn(Connection, Chan[()])) -> Result[(), IoError] {
-    let cut: Chan[()] = channel(0)
-    self.answer(Some(stop), cut, stop_ms, None, f)
+    self.answer(Some(stop), stop_ms, None, f)
 }
 
 // `serve_until` for an `f` that answers without waiting: it has the
 // connection to itself, so no lock is taken and no task started for a
 // stream. See `Direct`.
 pub fn serve_direct_until(self: Endpoint, stop: Chan[()], stop_ms: Int[ms], f: fn(mut Direct)) -> Result[(), IoError] {
-    let cut: Chan[()] = channel(0)
-    self.answer(Some(stop), cut, stop_ms, Some(f), |_c, _t| ())
+    self.answer(Some(stop), stop_ms, Some(f), |_c, _t| ())
 }
 
-// Each connection is `f`'s, or with `alone` its own task's.
-fn answer(self: Endpoint, stop: Option[Chan[()]], cut: Chan[()], stop_ms: Int[ms], alone: Option[fn(mut Direct)], f: fn(Connection, Chan[()])) -> Result[(), IoError] {
-    let l = self.socket
+// What the tasks that read an endpoint's sockets share: how to give each
+// connection a datagram, under its IDs, for a client whose new address brings its packets to
+// another socket than before.
+struct Homes {
+    find: fn(Bytes) -> Option[fn(Come)],
+    add: fn(List[Bytes], fn(Come)),
+    remove: fn(List[Bytes]),
+}
+
+fn homes_of(sockets: Int) -> Homes {
+    if sockets == 1 {
+        return Homes { find: |_| None, add: |_, _| (), remove: |_| () }
+    }
+    // by an ID's first byte, as a change copies the map
+    let maps: List[Shared[Map[Bytes, fn(Come)]]] = (0..<256).map(|_| shared(map()))
+    Homes {
+        find: |id| if id.is_empty() { None } else { maps[id[0]].get().get(id) },
+        add: |ids, give| {
+            for id in ids {
+                let _ = maps[id[0]].update(|m| {
+                    let mut m = m
+                    m[id] = give
+                    m
+                })
+            }
+        },
+        remove: |ids| {
+            for id in ids {
+                let _ = maps[id[0]].update(|m| {
+                    let mut m = m
+                    m.remove(id)
+                    m
+                })
+            }
+        },
+    }
+}
+
+// Each connection is `f`'s, or with `alone` its own task's. `live` counts
+// connections, and `stopping` is 1 once no new ones are to be taken.
+fn answer(self: Endpoint, stop: Option[Chan[()]], stop_ms: Int[ms], alone: Option[fn(mut Direct)], f: fn(Connection, Chan[()])) -> Result[(), IoError] {
+    let n = self.sockets.len()
+    let homes = homes_of(n)
+    let live = atomic(0)
+    let stopping = atomic(0)
+    if n == 1 {
+        return self.answer_on(self.sockets[0], homes, live, stopping, stop, stop_ms, alone, f)
+    }
+    // `stop` may give a value, which only one task gets, so each socket's
+    // hears of it on a channel of its own
+    let stops: List[Chan[()]] = (0..<n).map(|_| channel(0))
+    let done: Chan[()] = channel(0)
+    let ends: Chan[Result[(), IoError]] = channel(n)
+    let mut result: Result[(), IoError] = Ok(())
+    group g {
+        if let Some(s) = stop {
+            g.go(|| select {
+                _s = s.recv() => {
+                    for x in stops {
+                        x.close()
+                    }
+                },
+                _d = done.recv() => (),
+            })
+        }
+        for i in 0..<n {
+            let l = self.sockets[i]
+            let mine = if stop.is_some() { Some(stops[i]) } else { None }
+            // a handler of its own, so that its count is not every thread's
+            g.go(|| ends.send(self.answer_on(l, homes, live, stopping, mine, stop_ms, alone.map(|a| |mut d: Direct| a(mut d)), |c, t| f(c, t))))
+        }
+        for _ in 0..<n {
+            if let Some(Err(e)) = ends.recv() && result.is_ok() {
+                // one socket broke: the endpoint has ended
+                result = Err(e)
+                self.close()
+            }
+        }
+        done.close()
+    }
+    result
+}
+
+fn answer_on(self: Endpoint, l: UdpListener, homes: Homes, live: Atomic, stopping: Atomic, stop: Option[Chan[()]], stop_ms: Int[ms], alone: Option[fn(mut Direct)], f: fn(Connection, Chan[()])) -> Result[(), IoError] {
+    let cut: Chan[()] = channel(0)
     let told: Chan[()] = channel(0)
     let ending: Chan[()] = channel(0)
     let shut: Chan[()] = channel(0)
     let done: Chan[()] = channel(0)
     let gone: Chan[List[Bytes]] = channel(1024)
-    let live = atomic(0)
-    let stopping = atomic(0)
     let mut failed: Option[IoError] = None
     group all interleaved {
         all.go(|| {
@@ -4504,7 +4594,7 @@ fn answer(self: Endpoint, stop: Option[Chan[()]], cut: Chan[()], stop_ms: Int[ms
             stopping.set(1)
             told.close()
             if live.get() == 0 {
-                l.close()
+                self.close()
             }
             if stop_ms > 0ms {
                 select {
@@ -4556,6 +4646,10 @@ fn answer(self: Endpoint, stop: Option[Chan[()]], cut: Chan[()], stop_ms: Int[ms
                         inbox.send((Some(from), d)) => (),
                         _ => (),
                     }
+                    continue
+                }
+                if h.kind != Initial && let Some(give) = (homes.find)(h.dcid) {
+                    give((Some(from), d))
                     continue
                 }
                 if h.kind == OneRtt {
@@ -4622,17 +4716,24 @@ fn answer(self: Endpoint, stop: Option[Chan[()]], cut: Chan[()], stop_ms: Int[ms
                 for id in names {
                     table[id] = inbox
                 }
+                (homes.add)(names.skip(1), |come| select {
+                    inbox.send(come) => (),
+                    _ => (),
+                })
                 inbox.send((Some(from), d))
                 let _ = live.add(1)
                 conns.go(|| {
                     defer {
                         let _ = limen_quic_listener(l, 4, id, 0, empty(), empty(), empty())
+                        (homes.remove)(names.skip(1))
                         select {
                             gone.send(names) => (),
                             _ => (),
                         }
                         if live.add(-1) == 0 && stopping.get() == 1 {
-                            l.close()
+                            // all at once: Linux shares the senders out
+                            // anew when one goes
+                            self.close()
                         }
                     }
                     match alone {
