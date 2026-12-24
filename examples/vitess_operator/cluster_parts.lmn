@@ -12,12 +12,15 @@ use cluster
 use hex
 use json
 use k8s
+use kube
 use secret
 
 pub struct Asked {
     pub namespace: Str,
     pub name: Str,
     pub uid: Str,
+    // of all that is made for it
+    pub owner: kube.Owner,
     pub generation: Int,
     pub keyspace: Str,
     // their names, which are their ranges of keyspace ids
@@ -42,6 +45,7 @@ pub fn asked(c: cluster.VitessCluster) -> Result[Asked, Str] {
         namespace: meta.namespace ?? { return Err("no namespace") },
         name: meta.name ?? { return Err("no name") },
         uid: meta.uid ?? "",
+        owner: kube.owner(cluster.vitessclusters(), c),
         generation: meta.generation ?? 0,
         keyspace: "{s.keyspace}",
         shards: shard_names(s.shards ?? 2),
@@ -142,7 +146,28 @@ pub fn secret_name(a: Asked) -> Str {
     "{a.name}-app"
 }
 
+// Which objects are the cluster's, as a label selector; and those of one part.
+pub fn all_of(a: Asked) -> Str {
+    "{cluster_label()}={a.name}"
+}
+
+pub fn only(a: Asked, part: Str) -> Str {
+    "{all_of(a)},{part_label()}={part}"
+}
+
 // ---------- the pieces of an object ----------
+
+// What is made together, in this order.
+pub struct Objects {
+    pub services: List[k8s.Service],
+    pub budgets: List[k8s.PodDisruptionBudget],
+    pub sets: List[k8s.StatefulSet],
+    pub deployments: List[k8s.Deployment],
+}
+
+fn objects(services: List[k8s.Service] = [], budgets: List[k8s.PodDisruptionBudget] = [], sets: List[k8s.StatefulSet] = [], deployments: List[k8s.Deployment] = []) -> Objects {
+    Objects { services, budgets, sets, deployments }
+}
 
 fn labels(a: Asked, part: Str) -> Map[Str, Str] {
     let mut m = map()
@@ -157,7 +182,6 @@ fn meta(a: Asked, name: Str, part: Str) -> Option[k8s.ObjectMeta] {
         name: Some(name),
         namespace: Some(a.namespace),
         labels: Some(labels(a, part)),
-        owner_references: Some([k8s.owner_reference("limen.dev/v1", "VitessCluster", a.name, a.uid, controller: Some(true))]),
     ))
 }
 
@@ -239,16 +263,16 @@ fn retention(a: Asked) -> k8s.StatefulSetPersistentVolumeClaimRetentionPolicy {
     k8s.stateful_set_persistent_volume_claim_retention_policy(when_deleted: Some(if a.drops { "Delete" } else { "Retain" }), when_scaled: Some("Retain"))
 }
 
-fn at_most_one_away(a: Asked, name: Str, part: Str) -> json.Value {
-    json.to_value(k8s.pod_disruption_budget(
+fn at_most_one_away(a: Asked, name: Str, part: Str) -> k8s.PodDisruptionBudget {
+    k8s.pod_disruption_budget(
         metadata: meta(a, name, part),
         spec: Some(k8s.pod_disruption_budget_spec(max_unavailable: Some(k8s.port(1)), selector: Some(selector(a, part)))),
-    ))
+    )
 }
 
 // ---------- the topology store ----------
 
-pub fn topology(a: Asked) -> List[json.Value] {
+pub fn topology(a: Asked) -> Objects {
     let name = "{a.name}-etcd"
     let peers = "{name}-peers.{a.namespace}.svc"
     let all = (0..<a.topology_servers).map(|i| "{name}-{i}=http://{name}-{i}.{peers}:2380").join(",")
@@ -276,11 +300,13 @@ pub fn topology(a: Asked) -> List[json.Value] {
         resources: Some(k8s.resource_requirements(requests: amounts([("cpu", "50m"), ("memory", "64Mi")]), limits: amounts([("memory", "512Mi")]))),
         volume_mounts: Some([k8s.volume_mount("/data", "data")]),
     )
-    [
-        json.to_value(service(a, "{name}-peers", "etcd", [("client", 2379), ("peer", 2380)], true)),
-        json.to_value(service(a, name, "etcd", [("client", 2379)], false)),
-        at_most_one_away(a, name, "etcd"),
-        json.to_value(k8s.stateful_set(
+    objects(
+        services: [
+            service(a, "{name}-peers", "etcd", [("client", 2379), ("peer", 2380)], true),
+            service(a, name, "etcd", [("client", 2379)], false),
+        ],
+        budgets: [at_most_one_away(a, name, "etcd")],
+        sets: [k8s.stateful_set(
             metadata: meta(a, name, "etcd"),
             spec: Some(k8s.stateful_set_spec(
                 selector(a, "etcd"),
@@ -291,8 +317,8 @@ pub fn topology(a: Asked) -> List[json.Value] {
                 persistent_volume_claim_retention_policy: Some(retention(a)),
                 volume_claim_templates: Some([disk("2Gi", a.storage.class_name)]),
             )),
-        )),
-    ]
+        )],
+    )
 }
 
 fn topology_flags(a: Asked) -> List[Str] {
@@ -338,7 +364,7 @@ pub fn backup_name(a: Asked, shard: Str) -> Str {
 // It asks vtctld for a backup of the shard, which has a replica make it, and
 // then removes those over the number to keep. A backup that fails removes
 // none. Its pods are not the cluster's: they come and go.
-pub fn backup_job(a: Asked, range: Str, b: cluster.VitessClusterSpecBackup) -> json.Value {
+pub fn backup_job(a: Asked, range: Str, b: cluster.VitessClusterSpecBackup) -> k8s.CronJob {
     let name = backup_name(a, range)
     let shard = "{a.keyspace}/{range}"
     let keep = match b.keep {
@@ -374,7 +400,7 @@ done
             security_context: Some(k8s.pod_security_context(run_as_non_root: Some(true), run_as_user: Some(999), run_as_group: Some(999), seccomp_profile: Some(k8s.seccomp_profile("RuntimeDefault")))),
         )),
     )
-    json.to_value(k8s.cron_job(
+    k8s.cron_job(
         k8s.cron_job_spec(
             k8s.job_template_spec(spec: Some(k8s.job_spec(pod, backoff_limit: Some(2)))),
             b.schedule ?? "0 3 * * *",
@@ -386,26 +412,25 @@ done
             failed_jobs_history_limit: Some(2),
         ),
         metadata: meta(a, name, shard_part(range)),
-    ))
+    )
 }
 
 // One made now, of the CronJob `cron`, as `kubectl create job --from` does:
 // for a shard that has none, which is not to wait for the night.
-pub fn first_backup(cron: json.Value) -> Option[json.Value] {
-    let c: k8s.CronJob = json.from_value(cron) ?? { return None }
-    let m = c.metadata?
+pub fn first_backup(cron: k8s.CronJob) -> Option[k8s.Job] {
+    let m = cron.metadata?
     let name = m.name?
     let mut by_hand = map()
     by_hand["cronjob.kubernetes.io/instantiate"] = "manual"
-    Some(json.to_value(k8s.job(
+    Some(k8s.job(
         metadata: Some(k8s.object_meta(
             name: Some("{name}-first"),
             namespace: m.namespace,
             annotations: Some(by_hand),
             owner_references: Some([k8s.owner_reference("batch/v1", "CronJob", name, m.uid ?? "", controller: Some(true))]),
         )),
-        spec: c.spec.job_template.spec,
-    )))
+        spec: cron.spec.job_template.spec,
+    ))
 }
 
 // ---------- the servers without a disk ----------
@@ -424,32 +449,34 @@ fn vitess(a: Asked, program: Str, flags: List[Str], ports: List[(Str, Int)], rea
     )
 }
 
-fn deployment(a: Asked, name: Str, part: Str, replicas: Int, c: k8s.Container, volumes: List[k8s.Volume], grace: Int) -> json.Value {
-    json.to_value(k8s.deployment(metadata: meta(a, name, part), spec: Some(k8s.deployment_spec(selector(a, part), template(a, part, 999, [c], volumes, grace), replicas: Some(replicas)))))
+fn deployment(a: Asked, name: Str, part: Str, replicas: Int, c: k8s.Container, volumes: List[k8s.Volume], grace: Int) -> k8s.Deployment {
+    k8s.deployment(metadata: meta(a, name, part), spec: Some(k8s.deployment_spec(selector(a, part), template(a, part, 999, [c], volumes, grace), replicas: Some(replicas))))
 }
 
-pub fn control(a: Asked) -> List[json.Value] {
+pub fn control(a: Asked) -> Objects {
     let name = "{a.name}-vtctld"
     let base = vitess(a, "vtctld", ["--grpc-port=15999", "--service-map=grpc-vtctld"] + backup_flags(a), [("web", 15000), ("grpc", 15999)], "/debug/health", "512Mi")
     let c = if a.backup.is_some() { { base with env: Some(backup_env(a)) } } else { base }
-    [
-        json.to_value(service(a, name, "vtctld", [("web", 15000), ("grpc", 15999)], false)),
-        deployment(a, name, "vtctld", 1, c, [], 30),
-    ]
+    objects(
+        services: [service(a, name, "vtctld", [("web", 15000), ("grpc", 15999)], false)],
+        deployments: [deployment(a, name, "vtctld", 1, c, [], 30)],
+    )
 }
 
 // Two, so that one is there when the other's node goes with a primary: a
 // lock in the topology store keeps them from repairing a shard at once.
-pub fn failover(a: Asked) -> List[json.Value] {
+pub fn failover(a: Asked) -> Objects {
     let flags = ["--cell={cell()}", "--instance-poll-time=1s", "--topo-information-refresh-duration=5s", "--recovery-poll-duration=1s"]
-    [deployment(a, "{a.name}-vtorc", "vtorc", 2, vitess(a, "vtorc", flags, [("web", 16000)], "/debug/health", "256Mi"), [], 30)]
+    objects(deployments: [deployment(a, "{a.name}-vtorc", "vtorc", 2, vitess(a, "vtorc", flags, [("web", 16000)], "/debug/health", "256Mi"), [], 30)])
 }
 
-pub fn router_service(a: Asked) -> json.Value {
-    json.to_value(service(a, a.name, "vtgate", [("mysql", 3306), ("web", 15001), ("grpc", 15991)], false))
+// The names by which the pods look for each other, and applications for the
+// vtgates.
+pub fn names(a: Asked) -> Objects {
+    objects(services: [tablet_service(a), service(a, a.name, "vtgate", [("mysql", 3306), ("web", 15001), ("grpc", 15991)], false)])
 }
 
-pub fn routers(a: Asked) -> List[json.Value] {
+pub fn routers(a: Asked) -> Objects {
     let flags = [
         "--cell={cell()}",
         "--cells-to-watch={cell()}",
@@ -477,7 +504,7 @@ pub fn routers(a: Asked) -> List[json.Value] {
     let base = vitess(a, "vtgate", flags + own, [("web", 15001), ("grpc", 15991), ("mysql", 3306)], "/debug/health", "1Gi")
     let c = { base with volume_mounts: Some([k8s.volume_mount("/etc/users", "users", read_only: Some(true))]) }
     let users = k8s.volume("users", secret: Some(k8s.secret_volume_source(secret_name: Some(secret_name(a)), items: Some([k8s.key_to_path("users.json", "users.json")]))))
-    [at_most_one_away(a, a.name, "vtgate"), deployment(a, a.name, "vtgate", a.routers, c, [users], 40)]
+    objects(budgets: [at_most_one_away(a, a.name, "vtgate")], deployments: [deployment(a, a.name, "vtgate", a.routers, c, [users], 40)])
 }
 
 // ---------- the shards ----------
@@ -497,7 +524,7 @@ pub fn first_uid(shard: Str) -> Int {
 
 // A shard that serves no rows yet, `fresh`, takes them from the shards of
 // before. Its disks go with it, since those shards have the rows until then.
-pub fn shard(a: Asked, range: Str, fresh: Bool = false) -> List[json.Value] {
+pub fn shard(a: Asked, range: Str, fresh: Bool = false) -> Objects {
     let name = shard_name(a, range)
     let part = shard_part(range)
     let both = [k8s.volume_mount("/vt/vtdataroot", "data"), k8s.volume_mount("/vt/socket", "socket")]
@@ -606,9 +633,9 @@ exec /vt/bin/vttablet {flags.join(" ")} $fill
         resources: Some(k8s.resource_requirements(requests: amounts([("cpu", "50m"), ("memory", "128Mi")]), limits: amounts([("memory", "1Gi")]))),
         volume_mounts: Some(both),
     )
-    [
-        at_most_one_away(a, name, part),
-        json.to_value(k8s.stateful_set(
+    objects(
+        budgets: [at_most_one_away(a, name, part)],
+        sets: [k8s.stateful_set(
             metadata: meta(a, name, part),
             spec: Some(k8s.stateful_set_spec(
                 selector(a, part),
@@ -622,18 +649,18 @@ exec /vt/bin/vttablet {flags.join(" ")} $fill
                 persistent_volume_claim_retention_policy: Some(if fresh { retention({ a with drops: true }) } else { retention(a) }),
                 volume_claim_templates: Some([disk(a.storage.size ?? "10Gi", a.storage.class_name)]),
             )),
-        )),
-    ]
+        )],
+    )
 }
 
 // The names of all the shards' pods: POD.NAME-tablets.NAMESPACE.svc.
-pub fn tablet_service(a: Asked) -> json.Value {
+fn tablet_service(a: Asked) -> k8s.Service {
     let s = service(a, "{a.name}-tablets", "tablets", [("mysql", 3306), ("grpc", 16002)], true)
     // the cluster's pods, whatever their part: only the shards' StatefulSets
     // say this is their Service
     let mut any = map()
     any[cluster_label()] = a.name
-    json.to_value({ s with spec: s.spec.map(|x| { x with selector: Some(any) }) })
+    { s with spec: s.spec.map(|x| { x with selector: Some(any) }) }
 }
 
 // ---------- the Secret ----------
@@ -689,6 +716,7 @@ test "servers are told where the backups are, when they are asked for" {
         "--s3-backup-storage-root=n/a",
         "--s3-backup-aws-region=us-east-1",
     ])
-    assert(json.stringify(shard(with_, "-80")[1]).contains("backup=--restore-from-backup"))
-    assert(!json.stringify(shard(without, "-80")[1]).contains("backup=--restore-from-backup"))
+    let script = |a: Asked| (shard(a, "-80").sets[0].spec?.template.spec?.containers[1].command ?? []).join(" ")
+    assert(script(with_).contains("backup=--restore-from-backup"))
+    assert(!script(without).contains("backup=--restore-from-backup"))
 }

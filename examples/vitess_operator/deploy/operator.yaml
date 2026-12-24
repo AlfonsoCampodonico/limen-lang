@@ -42,7 +42,7 @@ rules:
     verbs: [get, create, patch]
   - apiGroups: [apps]
     resources: [statefulsets, deployments]
-    verbs: [get, list, create, patch]
+    verbs: [get, list, watch, create, patch]
   # of the shards before a change of their number
   - apiGroups: [apps]
     resources: [statefulsets]
@@ -61,7 +61,7 @@ rules:
     verbs: [list]
   - apiGroups: [""]
     resources: [pods]
-    verbs: [get, list, watch, delete]
+    verbs: [list, delete]
   - apiGroups: [""]
     resources: [events]
     verbs: [create]
