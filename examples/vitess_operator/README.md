@@ -51,8 +51,11 @@ looks after:
 
 ## What it does not do
 
-- **No backups.** Take them another way. A server whose disk is lost cannot
-  be filled again by the operator either.
+- **No backups.** Take them another way. A server whose disk is lost fills
+  itself again from its primary's binary logs while those go back to the
+  start, and Vitess keeps them for 3 days. After that it stays not
+  ready, and the `VitessCluster` says `ShardsDegraded`: it needs a copy made
+  by hand.
 - **No resharding.** `shards` cannot change, and rows are not moved.
 - **One zone.** All servers are in one Vitess cell, on different nodes where
   there are enough.
