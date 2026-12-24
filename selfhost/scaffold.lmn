@@ -36,7 +36,7 @@ fn files(web: Bool, name: Str) -> List[(Str, Str)] {
         return base
     }
     let fonts = embed_dir("../src/design/fonts")
-    base + [("assets/style.css", font_faces() + embed("../src/design/limen.css")), ("assets/logo.svg", embed("../src/design/logo.svg"))] + fonts.keys().map(|p| ("assets/fonts/" + p, (fonts.get(p) ?? bytes([])).to_str()))
+    base + [(".gitignore", "/data/*.db*\n"), ("assets/style.css", font_faces() + embed("../src/design/limen.css")), ("assets/logo.svg", embed("../src/design/logo.svg"))] + fonts.keys().map(|p| ("assets/fonts/" + p, (fonts.get(p) ?? bytes([])).to_str()))
 }
 
 // OCaml's Filename.basename, after one trailing `/` is cut.

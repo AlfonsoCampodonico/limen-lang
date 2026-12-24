@@ -64,7 +64,7 @@
       ],
       "exit": 0,
       "stdout_has": [
-        "3 tests, 0 failed"
+        "4 tests, 0 failed"
       ]
     },
     {
@@ -77,7 +77,7 @@
       ],
       "exit": 0,
       "stdout_has": [
-        "3 tests, 0 failed"
+        "4 tests, 0 failed"
       ]
     },
     {
@@ -86,7 +86,9 @@
         "limen",
         "fmt",
         "--check",
-        "demo-site/main.lmn"
+        "demo-site/main.lmn",
+        "demo-site/accounts.lmn",
+        "demo-site/pages.lmn"
       ],
       "exit": 0
     },
@@ -95,10 +97,11 @@
       "run": [
         "sh",
         "-c",
-        "cat demo-site/limen.toml demo-site/pages/layout.html demo-site/assets/style.css && test -f demo-site/assets/fonts/JetBrainsMono-Regular.woff2 && echo FONT"
+        "cat demo-site/.gitignore demo-site/limen.toml demo-site/pages/layout.html demo-site/assets/style.css && test -f demo-site/assets/fonts/JetBrainsMono-Regular.woff2 && echo FONT"
       ],
       "exit": 0,
       "stdout_has": [
+        "/data/*.db*",
         "name = \"demo-site\"",
         "<title>$title \u00b7 demo-site</title>",
         "url(\"/assets/fonts/Inter.woff2\")",

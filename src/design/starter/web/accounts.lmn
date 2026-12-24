@@ -1,0 +1,113 @@
+// Who may sign in: the users, and the pages to make an account, sign in and
+// sign out. The users are in the site's database, with their passwords
+// hashed; `session` remembers who is signed in on which browser.
+use html
+use http
+use password
+use secret
+use session
+use sql
+use pages
+
+pub struct Accounts {
+    db: sql.Db,
+    rand: Rand,
+    sessions: session.Sessions,
+}
+
+// Makes the tables that are not there yet. `https` is whether visitors reach
+// the site over HTTPS: the cookie is then never sent without it.
+pub fn open(db: sql.Db, rand: Rand, clock: Clock, https: Bool) -> Result[Accounts, IoError] {
+    db.exec(sql"CREATE TABLE IF NOT EXISTS users (name TEXT PRIMARY KEY, password TEXT NOT NULL)")?
+    let sessions = session.new(sql.sessions(db), rand, clock, secure: https)
+    sessions.setup()?
+    Ok(Accounts { db, rand, sessions })
+}
+
+// The user signed in on the browser that sent `r`. None also for a form that
+// another site's page sent, so the forms here need no hidden token.
+pub fn user(self: Accounts, r: http.Request) -> Result[Option[Str], IoError] {
+    self.sessions.user(r)
+}
+
+// A form for a name and a password, which posts to its own address.
+fn form(status: Int, title: Str, name: Str, problem: Str, other: html.Html) -> http.Response {
+    let note = if problem == "" { html"" } else { html"<p class='problem' role='alert'>{problem}</p>" }
+    let known = if title == "Sign in" { "current-password" } else { "new-password" }
+    pages.show(status, None, title, html"""
+        <section class="section"><div class="wrap form-wrap">
+        <h1>{title}</h1>
+        {note}
+        <form method="post">
+          <label>Name <input name="name" value="{name}" autocomplete="username" required autofocus></label>
+          <label>Password <input name="password" type="password" autocomplete="{known}" required></label>
+          <button class="button button-primary">{title}</button>
+        </form>
+        <p>{other}</p>
+        </div></section>
+        """)
+}
+
+fn login_form(status: Int, name: Str, problem: Str) -> http.Response {
+    form(status, "Sign in", name, problem, html"No account yet? <a href='/signup'>Make one</a>.")
+}
+
+fn signup_form(status: Int, name: Str, problem: Str) -> http.Response {
+    form(status, "Make an account", name, problem, html"Have an account? <a href='/login'>Sign in</a>.")
+}
+
+pub fn login_page() -> http.Response {
+    login_form(200, "", "")
+}
+
+pub fn signup_page() -> http.Response {
+    signup_form(200, "", "")
+}
+
+// What the form sent: the name, and the password, which cannot be printed.
+fn sent(r: http.Request) -> (Str, secret.Secret[Str]) {
+    let f = r.form()
+    ((f.get("name") ?? "").trim(), secret.hide(f.get("password") ?? ""))
+}
+
+pub fn login(self: Accounts, r: http.Request) -> Result[http.Response, IoError] {
+    let (name, given) = sent(r)
+    let row = self.db.query_one(sql"SELECT password FROM users WHERE name = {name}")?
+    let kept = row.flat_map(|r| r.text("password"))
+    // `check` takes as long for a name nobody has: which names exist does not show
+    if !password.check(kept, given) {
+        return Ok(login_form(422, name, "Wrong name or password."))
+    }
+    self.sessions.start(r, name, http.redirect("/account"))
+}
+
+pub fn signup(self: Accounts, r: http.Request) -> Result[http.Response, IoError] {
+    let (name, given) = sent(r)
+    if name == "" || name.len() > 40 {
+        return Ok(signup_form(422, name, "A name has 1 to 40 characters."))
+    }
+    if given.reveal().len() < 8 {
+        return Ok(signup_form(422, name, "A password has at least 8 characters."))
+    }
+    let hash = password.hash_of(self.rand, given)
+    if self.db.exec(sql"INSERT INTO users (name, password) VALUES ({name}, {hash}) ON CONFLICT DO NOTHING")? == 0 {
+        return Ok(signup_form(422, name, "That name is taken."))
+    }
+    self.sessions.start(r, name, http.redirect("/account"))
+}
+
+pub fn logout(self: Accounts, r: http.Request) -> Result[http.Response, IoError] {
+    self.sessions.end(r, http.redirect("/"))
+}
+
+// A page only for who is signed in; others are sent to sign in.
+pub fn account_page(self: Accounts, r: http.Request) -> Result[http.Response, IoError] {
+    let Some(name) = self.user(r)? else { return Ok(http.redirect("/login")) }
+    Ok(pages.show(200, Some(name), "Your account", html"""
+        <section class="section"><div class="wrap form-wrap">
+        <h1>Hello, {name}</h1>
+        <p>Only you see this page. It is account_page in accounts.lmn.</p>
+        <form method="post" action="/logout"><button class="button button-secondary">Sign out</button></form>
+        </div></section>
+        """))
+}
