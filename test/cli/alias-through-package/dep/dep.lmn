@@ -1,0 +1,13 @@
+use web
+
+pub type Ctx = web.Ctx
+pub type Pair[T] = web.Pair[T]
+pub type Handler = fn(web.Ctx) -> Pair[Ctx]
+
+pub fn ctx(n: Int) -> Ctx {
+    web.ctx(n)
+}
+
+pub fn pair[T](a: T, b: T) -> Pair[T] {
+    web.both(a, b)
+}

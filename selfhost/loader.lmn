@@ -630,11 +630,16 @@ fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, g
     }
     let mut renamed: Option[Renamed] = None
     let mut embeds_seen: List[Input] = []
+    let mut seen_by: Map[Str, Map[Str, rename.Module]] = map()
+    for m in order {
+        seen_by[m.path] = view(m, named, loading.resolved)
+    }
+    let seen_by = seen_by
     let one = |st: rename.State, m: rename.Module| {
         let dirs = embed_dirs(m, deps, root, manifest)
         let src = loading.files[m.file].text
         let calls = embeds.calls(fs, place, m.path, dirs, src, m.items)
-        let cx = rename.Context { module: m, mods: view(m, named, loading.resolved), own: rename.own_items(m.items), gens: [], found: embeds.found(calls), trusted, olds: [] }
+        let cx = rename.Context { module: m, mods: view(m, named, loading.resolved), views: seen_by, own: rename.own_items(m.items), gens: [], found: embeds.found(calls), trusted, olds: [] }
         renamed_module(st, cx, src, calls.map(|c| Embed(m.path, dirs, c)))
     }
     // on every core each module gets a state of its own, and ids from the
@@ -727,6 +732,7 @@ pub fn load_part(std: Map[Str, Str], files: List[diag.Source], placed: List[Plac
     let t0 = phases.noted(tm, "parse", t0, "{wanted.len()} files")
     let mut st = rename.State { errors: [], temps: 0, next_id: 0, cyclic: [], embedded: [], warnings: [], alias_uses: [], loops: [] }
     let mut views: List[(rename.Module, Map[Str, rename.Module])] = []
+    let mut seen_by: Map[Str, Map[Str, rename.Module]] = map()
     for p in wanted {
         let m = at.get(p.file)?
         let mut v: Map[Str, rename.Module] = map()
@@ -737,10 +743,12 @@ pub fn load_part(std: Map[Str, Str], files: List[diag.Source], placed: List[Plac
             return None
         }
         views.push((m, v))
+        seen_by[m.path] = v
     }
+    let seen_by = seen_by
     let apart = par.tasks(views, |x| {
         let (m, v) = x
-        let cx = rename.Context { module: m, mods: v, own: rename.own_items(m.items), gens: [], found: map(), trusted, olds: [] }
+        let cx = rename.Context { module: m, mods: v, views: seen_by, own: rename.own_items(m.items), gens: [], found: map(), trusted, olds: [] }
         renamed_module({ st with next_id: m.file * block() + block() / 2 }, cx, files[m.file].text, [])
     })
     let mut items: List[ast.Item] = []

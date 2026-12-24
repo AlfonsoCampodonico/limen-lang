@@ -1,0 +1,30 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "runs",
+      "run": [
+        "limen",
+        "run",
+        "app/main.lmn"
+      ],
+      "exit": 0,
+      "stdout": "4 mine\n"
+    },
+    {
+      "write": {
+        "dep/web.lmn": "pub struct Ctx {\n    pub n: Int,\n}\n\npub struct Pair[T] {\n    pub a: T,\n    pub b: T,\n}\n\npub fn ctx(n: Int) -> Ctx {\n    Ctx { n: n * 10 }\n}\n\npub fn both[T](a: T, b: T) -> Pair[T] {\n    Pair { a, b }\n}\n"
+      }
+    },
+    {
+      "name": "dependency-changed",
+      "run": [
+        "limen",
+        "run",
+        "app/main.lmn"
+      ],
+      "exit": 0,
+      "stdout": "220 mine\n"
+    }
+  ]
+}

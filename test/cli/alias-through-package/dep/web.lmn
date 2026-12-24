@@ -1,0 +1,16 @@
+pub struct Ctx {
+    pub n: Int,
+}
+
+pub struct Pair[T] {
+    pub a: T,
+    pub b: T,
+}
+
+pub fn ctx(n: Int) -> Ctx {
+    Ctx { n }
+}
+
+pub fn both[T](a: T, b: T) -> Pair[T] {
+    Pair { a, b }
+}

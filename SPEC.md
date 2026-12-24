@@ -356,7 +356,7 @@ fn swap[T](p: Pair[T]) -> Pair[T] {
 }
 ```
 
-- An alias can take type parameters, and must be given exactly that many (E0109). `pub type` exports it; other modules write `shapes.Path`.
+- An alias can take type parameters, and must be given exactly that many (E0109). `pub type` exports it; other modules write `shapes.Path`. Its body is read as its own file reads it, so a package can export another of its files' types under its own name: `pub type Ctx = web.Ctx`.
 - It cannot contain itself, directly or through other aliases (E0116): `type Tree = List[Tree]` would never end; declare an enum for that.
 - It cannot reuse the name of another type or item in its module, or of a built-in type (E0106).
 - A method declared on an alias is a method on the type it stands for: `fn total(self: Counts)` is a method on `Map[Str, Int]`, private to its file like any method on a built-in type. An error set, `type LoadError = IoError | ParseError`, cannot have methods (below).
