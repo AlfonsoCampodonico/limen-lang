@@ -32,7 +32,10 @@ limen build main.lmn    # build one binary that serves the whole site
 
 - Serve it over HTTPS, and change `https` in main.lmn to `true`: the login's
   cookie is then never sent without it.
-- Anyone can make an account, and nothing limits wrong passwords. Take the
-  `/signup` routes out if the accounts are only yours.
+- Anyone can make an account. Take the `/signup` routes out if the accounts
+  are only yours.
+- A name can be tried five times a minute (`may_try` in accounts.lmn). Nothing
+  limits how many names one visitor tries, or how many accounts they make: a
+  proxy in front of the site can.
 - To serve on another address, change both `address` in main.lmn and `listen`
   in limen.toml.
