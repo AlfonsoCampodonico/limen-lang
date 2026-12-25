@@ -1,0 +1,37 @@
+use mmio
+
+// Interrupts that no device of the chip has, so only a program makes them come.
+chip Rp2350 {
+    first: Interrupt at 46,
+    second: Interrupt at 51,
+}
+
+fn main(root: Root) {
+    let c = root.chip
+    let n = atomic(0)
+    let came: Chan[Int] = channel(4)
+    c.first.handle(|| {
+        let _ = n.add(1)
+        c.second.raise()
+    })
+    c.second.handle(|| {
+        select {
+            came.send(n.get() * 10) => {},
+            _ => {},
+        }
+    })
+    for _ in 0..<3 {
+        c.first.raise()
+        root.stdout.print("{came.recv() ?? 0}")
+    }
+    c.first.off()
+    c.first.raise()
+    root.stdout.print("off {n.get()}")
+    let waited = group g {
+        g.go(|| {
+            c.first.wait()
+            1
+        })
+    }
+    root.stdout.print("waited {waited}")
+}

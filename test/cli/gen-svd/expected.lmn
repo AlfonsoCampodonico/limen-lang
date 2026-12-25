@@ -72,9 +72,17 @@ pub device Dma {
     ch_dbg: Array[DmaChDbg, 4] at 0x800 step 0x10,
 }
 
+pub device Timer {
+    now: read UInt32 at 0x00,
+}
+
 pub chip Demo1 {
     // Serial port & its buffers, 8 bytes < 16
     uart0: Uart at 0x4001_0000,
     uart1: Uart at 0x4001_4000,
     dma: Dma at 0x5000_0000,
+    timer: Timer at 0x6001_0000,
+    // The first alarm
+    timer_irq_0: Interrupt at 0,
+    uart1_irq: Interrupt at 8,
 }

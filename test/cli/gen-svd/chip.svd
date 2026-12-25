@@ -75,6 +75,7 @@
     <peripheral derivedFrom="UART0">
       <name>UART1</name>
       <baseAddress>0x40014000</baseAddress>
+      <interrupt><name>UART1</name><value>8</value></interrupt>
     </peripheral>
     <peripheral>
       <name>DMA</name>
@@ -113,6 +114,14 @@
         <register><name>CH1_DBG_B</name><addressOffset>0x814</addressOffset></register>
         <register><name>CH2_DBG_B</name><addressOffset>0x824</addressOffset></register>
         <register><name>CH3_DBG_B</name><addressOffset>0x834</addressOffset></register>
+      </registers>
+    </peripheral>
+    <peripheral>
+      <name>TIMER</name>
+      <baseAddress>0x60010000</baseAddress>
+      <interrupt><name>TIMER_IRQ_0</name><description>The first alarm</description><value>0</value></interrupt>
+      <registers>
+        <register><name>NOW</name><addressOffset>0x0</addressOffset><access>read-only</access></register>
       </registers>
     </peripheral>
     <peripheral>

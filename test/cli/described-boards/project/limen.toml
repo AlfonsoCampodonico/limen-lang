@@ -1,0 +1,58 @@
+[package]
+name = "app"
+
+# QEMU's netduinoplus2: an STM32F405
+[board.netduino]
+cpu = "cortex-m4"
+clock = 168_000_000
+interrupts = 82
+flash = { at = 0x0800_0000, size = "1 MB" }
+ram = { at = 0x2000_0000, size = "128 KB" }
+console = { send = 0x4001_1004, receive = 0x4001_1004, status = 0x4001_1000, ready = 0x80, received = 0x20 }
+setup = [
+    { set = 0x4002_3844, bits = 0x10 },     # the clock of USART1
+    { write = 0x4001_100c, value = 0x200c },  # USART1: on, sends and receives
+]
+qemu = "netduinoplus2"
+
+[board.m3]
+cpu = "cortex-m3"
+clock = 25_000_000
+interrupts = 32
+flash = { at = 0, size = "4 MB" }
+ram = { at = 0x2000_0000, size = "4 MB" }
+qemu = "mps2-an385"
+console = { send = 0x4000_4000, receive = 0x4000_4000, status = 0x4000_4004, busy = 0x1, received = 0x2 }
+setup = [{ write = 0x4000_4010, value = 16 }, { write = 0x4000_4008, value = 3 }]
+
+[board.m0]
+cpu = "cortex-m0+"
+clock = 25_000_000
+interrupts = 32
+flash = { at = 0, size = "4 MB" }
+ram = { at = 0x2000_0000, size = "4 MB" }
+qemu = "mps2-an385"
+
+[board.m4soft]
+cpu = "cortex-m4"
+fpu = "none"
+clock = 25_000_000
+interrupts = 32
+flash = { at = 0, size = "4 MB" }
+ram = { at = 0x2000_0000, size = "4 MB" }
+qemu = "mps2-an386"
+
+[board.m7]
+cpu = "cortex-m7"
+clock = 25_000_000
+interrupts = 32
+flash = { at = 0, size = "4 MB" }
+ram = { at = 0x2000_0000, size = "4 MB" }
+qemu = "mps2-an500"
+
+[board.plain]
+cpu = "cortex-m4"
+clock = 168_000_000
+interrupts = 82
+flash = { at = 0x0800_0000, size = "1 MB" }
+ram = { at = 0x2000_0000, size = "128 KB" }

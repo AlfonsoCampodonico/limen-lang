@@ -1799,7 +1799,7 @@ fn attr_usage(name: Str) -> Str {
     } else if name == "os" {
         "`@os` takes one or more systems, of `\"linux\"`, `\"macos\"`, `\"wasi\"`, `\"bare\"` and `\"ios\"`: `@os(\"linux\")`"
     } else if name == "arch" {
-        "`@arch` takes one or more processors, of `\"x86_64\"`, `\"arm64\"`, `\"wasm32\"` and `\"arm32\"`: `@arch(\"arm64\")`"
+        "`@arch` takes one or more processors, of `\"x86_64\"`, `\"arm64\"`, `\"wasm32\"`, `\"arm32\"` and `\"riscv32\"`: `@arch(\"arm64\")`"
     } else {
         "`@deprecated` takes one string: `@deprecated(\"message\")`"
     }

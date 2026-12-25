@@ -1,0 +1,15 @@
+use mmio
+
+test "nothing raises it" (irq: virtual mmio.Interrupt) {
+    irq.wait()
+}
+
+test "two tasks wait for one" (irq: virtual mmio.Interrupt) {
+    irq.raise()
+    let _ = group g {
+        g.go(|| irq.wait())
+        g.go(|| irq.wait())
+    }
+}
+
+fn main(root: Root) {}

@@ -12,6 +12,7 @@ use loader
 use package
 use paths
 use registry
+use tables
 use versions
 
 // A program's limen.toml: where it is, its text and what that says, with
@@ -96,7 +97,7 @@ fn set_tag(text: Str, lo: Int, hi: Int, old: package.Revision, tag: Str) -> Opti
 
 // `text` without `name` in [trust] foreign.
 fn untrust(text: Str, name: Str) -> Option[Str] {
-    let key = package.tables(0, text).ok()?.filter(|t| t.name == "trust").flat_map(|t| t.keys).find(|k| k.name == "foreign")?
+    let key = tables.read(0, text).ok()?.filter(|t| t.name == "trust").flat_map(|t| t.keys).find(|k| k.name == "foreign")?
     let alone = match key.value {
         VStr(_) => true,
         VArr([_]) => true,

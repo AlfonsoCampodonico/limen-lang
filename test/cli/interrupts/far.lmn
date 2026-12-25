@@ -1,0 +1,10 @@
+use mmio
+
+chip Pico {
+    last: Interrupt at 51,
+    far: Interrupt at 52,
+}
+
+fn main(root: Root) {
+    root.chip.last.wait()
+}

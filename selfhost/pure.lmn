@@ -117,7 +117,7 @@ fn stmt_atoms(s: ir.Stmt) -> List[ir.Atom] {
 
 // The closures a function makes and never reassigns: variable to the
 // lifted function.
-fn closures_of(f: ir.Fn) -> Map[Int, Str] {
+pub fn closures_of(f: ir.Fn) -> Map[Int, Str] {
     let mut made: Map[Int, Str] = map()
     let mut set: List[Int] = []
     for s in all_stmts(f.body) {

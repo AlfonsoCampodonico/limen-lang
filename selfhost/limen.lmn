@@ -20,6 +20,7 @@
 // and reads the variables native.lmn names through the Env. Diagnostics and
 // the usage go to stderr.
 use ast
+use bare
 use board
 use builtin
 use bundle
@@ -40,10 +41,12 @@ use eval_host
 use eval_value
 use explain
 use exports
+use flash
 use fmt
 use gitdeps
 use facts
 use ffi
+use handlers
 use hash
 use helpers
 use identity
@@ -271,6 +274,7 @@ fn main(root: Root) -> Int {
             }
         },
         ["test", ..rest] => test_args(cx, root, rest),
+        ["flash", ..rest] => flash_cmd(cx, root, rest),
         ["new", ..rest] => new_cmd(cx, rest),
         // the language server (selfhost/lsp.lmn)
         ["lsp"] => lsp.serve(lsp.Server { out: root.stdout, err, stdin: root.stdin, fs: root.fs, place, exec: root.exec, env: root.env, rand: root.rand, tm }),
@@ -312,8 +316,9 @@ fn main(root: Root) -> Int {
         ["eval", file, "--", ..xs] => eval_cmd(cx, root, file, xs),
         ["build", ..rest] => {
             let mut file: Option[Str] = None
-            let mut m = Mode { target: None, on: None, dev: false, quick: false, emit_c: false, tests: false, profile: false, coverage: false, for_run: false, for_test: false, bench: false, fuzz: false, pattern: None, json: false, granted: false }
+            let mut m = Mode { target: None, on: None, dev: false, quick: false, emit_c: false, tests: false, profile: false, coverage: false, for_run: false, for_test: false, to_board: false, bench: false, fuzz: false, pattern: None, json: false, granted: false }
             let mut grants: List[Str] = []
+            let mut on: Option[Str] = None
             let mut i = 0
             while i < rest.len() {
                 let a = rest[i]
@@ -328,14 +333,7 @@ fn main(root: Root) -> Int {
                     continue
                 }
                 if a == "--target" && i + 1 < rest.len() {
-                    match target.named(rest[i + 1], root.exec, root.env) {
-                        Ok(t) => {
-                            m.on = Some(t)
-                        },
-                        Err(e) => {
-                            return die_usage(err, e)
-                        },
-                    }
+                    on = Some(rest[i + 1])
                     i = i + 2
                     continue
                 }
@@ -372,6 +370,22 @@ fn main(root: Root) -> Int {
                     return die_usage(err, "bad build arguments")
                 }
                 i = i + 1
+            }
+            if let Some(name) = on {
+                let boards = match described_boards(cx, name, file) {
+                    Ok(b) => b,
+                    Err(code) => {
+                        return code
+                    },
+                }
+                match target.named(name, boards, root.exec, root.env) {
+                    Ok(t) => {
+                        m.on = Some(t)
+                    },
+                    Err(e) => {
+                        return die_usage(err, e)
+                    },
+                }
             }
             // `limen run` builds for development; `limen test` its test
             // binary, for development but with --bench
@@ -561,6 +575,10 @@ fn checked_with(cx: Ctx, p: loader.Program, how: typecheck.How) -> Front {
     // something of platforms is run as it is for one of them, once
     // `on_platform` has made it so.
     let decls = consts.of(c.items, how.skip)
+    if how.skip.is_empty() && !diags.any(|d| !d.warning) && !platforms.mentioned(p.items) {
+        let wrong = handlers.problems(c, files)
+        if !wrong.is_empty() { return Front { loaded: p, checked: Some(c), files, errors: wrong, warnings: diags, all: wrong + diags, consts: map(), reached: [] } }
+    }
     if decls.is_empty() || diags.any(|d| !d.warning) || platforms.mentioned(p.items) {
         return Front { loaded: p, checked: Some(c), files, errors: diags.filter(|d| !d.warning), warnings: diags.filter(|d| d.warning), all: diags, consts: map(), reached: [] }
     }
@@ -572,11 +590,12 @@ fn checked_with(cx: Ctx, p: loader.Program, how: typecheck.How) -> Front {
     Front { loaded: p, checked: Some(c), files, errors: made.diags, warnings: diags, all: made.diags + diags, consts: made.digests, reached: made.files }
 }
 
-// `f` for a command that only reports: a program with `@const` functions
-// that says something of platforms was checked for all of them, and what
-// those functions give on this machine is said too.
+// `f` for a command that only reports: a program with `@const` functions or
+// handlers of interrupts that says something of platforms was checked for
+// all of them, and what is wrong with those on this machine is said too.
 fn with_consts(cx: Ctx, file: Str, f: Front) -> Front {
-    if !f.errors.is_empty() || consts.of(f.loaded.items, map()).is_empty() || !says_platform(f.loaded) {
+    let none = consts.of(f.loaded.items, map()).is_empty() && f.checked.map(|c| handlers.givers(f.loaded.items, c).is_empty()) ?? true
+    if !f.errors.is_empty() || none || !says_platform(f.loaded) {
         return f
     }
     let g = on_platform(cx, None, file, f)
@@ -1078,10 +1097,7 @@ fn output(file: Str, m: Mode) -> Str {
 
 // The microcontroller `m` builds for, if it is one.
 fn board(self: Mode) -> Option[board.Board] {
-    match self.on {
-        Some(t) => t.board(),
-        None => None,
-    }
+    self.on.flat_map(|t| t.board)
 }
 
 // Whether the C compiler gets the program as one file, runtime and all.
@@ -1140,6 +1156,8 @@ struct Mode {
     coverage: Bool,
     for_run: Bool,
     for_test: Bool,
+    // `limen flash`
+    to_board: Bool,
     bench: Bool,
     // `limen test --fuzz`
     fuzz: Bool,
@@ -1561,7 +1579,8 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, or
     }
     match m.board() {
         Some(b) => {
-            let wrong = b.refused(f.loaded.items, c)
+            // (no test is given a Root)
+            let wrong = if m.tests { [] } else { bare.refused(b, f.loaded.items, c) }
             if !wrong.is_empty() {
                 let g = { f with errors: wrong, all: wrong + f.warnings }
                 if m.json { out.print(diag.list_to_json(wrong, f.files)) } else { report(err, g) }
@@ -1569,7 +1588,7 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, or
             }
         },
         None => {
-            let wrong = if m.tests { [] } else { board.chipless(f.loaded.items, c) }
+            let wrong = if m.tests { [] } else { bare.chipless(f.loaded.items, c) }
             if !wrong.is_empty() {
                 let g = { f with errors: wrong, all: wrong + f.warnings }
                 if m.json { out.print(diag.list_to_json(wrong, f.files)) } else { report(err, g) }
@@ -1677,12 +1696,19 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, or
         return Ok(Built { path: exe, listed, items: f.loaded.items, files: f.files })
     }
     if let Some(b) = m.board() {
-        let grants = (f.loaded.manifest.map(|m| m.grants) ?? []).filter(|g| g.0 == "foreign").flat_map(|g| ["--grant", g.0 + "=" + g.1])
-        let made = builder.build_board(c_text, sources.board(), ffi.libs(c.items), b, grants, exe)
+        let grants = if m.tests { [] } else { (f.loaded.manifest.map(|m| m.grants) ?? []).filter(|g| g.0 == "foreign").flat_map(|g| ["--grant", g.0 + "=" + g.1]) }
+        let made = builder.build_board(c_text, sources.board(), ffi.libs(c.items), b, grants, m.tests, m.for_run || m.for_test, exe)
         let _ = phases.mark(cx.tm, "cc", t0)
         return match made {
             Ok(said) => {
-                out.write(said)
+                // (what is run at once has no use for its size, and what
+                // `flash` builds is gone when it is done)
+                if m.to_board {
+                    let first = said.split("\n")[0]
+                    out.print(file + first.slice(exe.len(), first.len()))
+                } else if !m.for_run && !m.for_test {
+                    out.write(said)
+                }
                 Ok(Built { path: exe, listed, items: f.loaded.items, files: f.files })
             },
             Err(msg) => Err(failed(msg)),
@@ -2838,7 +2864,7 @@ fn visit(mut self: Reached, k: Int) {
 // written alone depends on enums a module cannot reach too.
 fn shared_variants(items: List[ast.Item]) -> Str {
     let mut enums: Map[Str, List[Str]] = map()
-    for v in ["Some", "None", "Ok", "Err", "Denied", "Failed", "Linux", "MacOS", "Wasi", "Bare", "Ios", "X86_64", "Arm64", "Wasm32", "Arm32"] {
+    for v in ["Some", "None", "Ok", "Err", "Denied", "Failed", "Linux", "MacOS", "Wasi", "Bare", "Ios", "X86_64", "Arm64", "Wasm32", "Arm32", "Riscv32"] {
         enums[v] = [""]
     }
     for i in items {
@@ -4747,7 +4773,7 @@ fn program_toml(cx: Ctx, file: Str) -> Result[Option[package.Manifest], Int] {
 // How `run` builds: for development, kept in the cache (at `target` when
 // there is none).
 fn run_mode(target: Option[Str], profile: Bool) -> Mode {
-    Mode { target, on: None, dev: true, quick: false, emit_c: false, tests: false, profile, coverage: false, for_run: true, for_test: false, bench: false, fuzz: false, pattern: None, json: false, granted: false }
+    Mode { target, on: None, dev: true, quick: false, emit_c: false, tests: false, profile, coverage: false, for_run: true, for_test: false, to_board: false, bench: false, fuzz: false, pattern: None, json: false, granted: false }
 }
 
 // `run --watch`: `args` are all of run's (selfhost/watch.lmn).
@@ -4791,7 +4817,25 @@ fn run_cmd(cx: Ctx, root: Root, args: List[Str]) -> Int {
     if rest.contains("--interp") {
         return interp_gone(err)
     }
+    let at = rest.take_while(|a| a != "--target").len()
+    if at == rest.len() - 1 {
+        return die_usage(err, "--target needs a value")
+    }
+    let on = if at == rest.len() {
+        None
+    } else {
+        match emulated_board(cx, root, "run", rest[at + 1], (rest.take(at) + rest.skip(at + 2)).find(|a| !a.starts_with("-"))) {
+            Ok(t) => Some(t),
+            Err(code) => {
+                return code
+            },
+        }
+    }
+    let rest = rest.take(at) + rest.skip(at + 2)
     let profile = rest.contains("--profile")
+    if on.is_some() && (profile || rest.contains("--watch")) {
+        return die_usage(err, "run --target goes with neither --profile nor --watch")
+    }
     // --native is the default now, and still accepted
     let files = rest.filter(|a| a != "--native" && a != "--profile" && a != "--watch")
     if files.len() != 1 || files[0] == "" || files[0].starts_with("-") {
@@ -4829,6 +4873,9 @@ fn run_cmd(cx: Ctx, root: Root, args: List[Str]) -> Int {
     let fs_grants = gs.filter(|g| g.starts_with("fs="))
     let gs = gs.filter(|g| !g.starts_with("fs=")) + fs_grants.take(1).map(|_| fs_grants[fs_grants.len() - 1])
     let dir = scratch(cx, root.env, root.rand, "limen-native-")
+    if let Some(t) = on {
+        return run_emulated(cx, root, file, t, dir, gs.filter(|g| !toml.contains(g)), prog_args)
+    }
     let m = run_mode(Some(dir + "/program"), profile)
     let b = match built(cx, root.exec, root.env, root.rand, file, m, true) {
         Ok(b) => b,
@@ -4850,6 +4897,96 @@ fn run_cmd(cx: Ctx, root: Root, args: List[Str]) -> Int {
             2
         },
     }
+}
+
+// `run --target BOARD`: build the program in `dir` and become the emulator
+// that plays the board. What limen.toml grants is in the program already;
+// `gs` are the command line's grants.
+fn run_emulated(cx: Ctx, root: Root, file: Str, t: target.Target, dir: Str, gs: List[Str], args: List[Str]) -> Int {
+    if let Some(m) = no_emulator(root, t) {
+        cx.err.print(m)
+        return 2
+    }
+    let m = { run_mode(Some(dir + "/program"), false) with on: Some(t) }
+    let b = match built(cx, root.exec, root.env, root.rand, file, m, false) {
+        Ok(b) => b,
+        Err(code) => {
+            remove_tree(cx.fs, cx.place.locate(dir))
+            return code
+        },
+    }
+    let flags = gs.flat_map(|g| if g.starts_with("seed=") { ["--seed", g.slice(5, g.len())] } else { ["--grant", g] })
+    let argv = t.board.flat_map(|c| c.emulated(b.path, flags + ["--"] + args)) ?? []
+    // (the program's file goes when it ends, however it ends)
+    match root.exec.replace("sh", ["-c", sources.emulate(), "sh", dir] + argv) {
+        Ok(_) => 0,
+        Err(e) => {
+            cx.err.print("limen: cannot run {argv[0]}: {e}")
+            2
+        },
+    }
+}
+
+// `flash --target BOARD [--drive DIR] FILE`: put a release build of the
+// program on a board that is plugged in (selfhost/flash.lmn).
+fn flash_cmd(cx: Ctx, root: Root, args: List[Str]) -> Int {
+    let mut options: Map[Str, Str] = map()
+    let mut files: List[Str] = []
+    let mut i = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--target" || a == "--drive" {
+            options[a] = args.get(i + 1) ?? { return die_usage(cx.err, a + " needs a value") }
+            i = i + 1
+        } else if a.starts_with("-") {
+            return die_usage(cx.err, "unknown flash option " + a)
+        } else {
+            files.push(a)
+        }
+        i = i + 1
+    }
+    let name = options.get("--target") ?? { return die_usage(cx.err, "flash needs --target BOARD: rp2350 for a Pico 2, rp2040 for a Pico, or the name of a [board.NAME] in limen.toml") }
+    if files.len() != 1 {
+        return die_usage(cx.err, "flash needs exactly one FILE")
+    }
+    let boards = match described_boards(cx, name, Some(files[0])) {
+        Ok(b) => b,
+        Err(code) => {
+            return code
+        },
+    }
+    let t = match target.named(name, boards, root.exec, root.env) {
+        Ok(t) => t,
+        Err(m) => {
+            return die_usage(cx.err, m)
+        },
+    }
+    let b = t.board ?? { return die_usage(cx.err, "{name} is no board: flash puts a program on a microcontroller") }
+    let no = |m: Str| {
+        cx.err.print("limen: " + m)
+        1
+    }
+    let f = flash.Flash { exec: root.exec, fs: cx.fs, place: cx.place, board: b, drive: options.get("--drive"), user: root.env.get("USER") ?? "" }
+    let way = match f.way() {
+        Ok(w) => w,
+        Err(m) => {
+            return no(m)
+        },
+    }
+    let dir = scratch(cx, root.env, root.rand, "limen-flash-")
+    let m = { run_mode(Some(dir + "/program"), false) with on: Some(t), dev: false, for_run: false, to_board: true }
+    let status = match built(cx, root.exec, root.env, root.rand, files[0], m, false) {
+        Ok(made) => match f.put(way, made.path) {
+            Ok(by) => {
+                cx.out.print("{files[0]} is on the board ({by})")
+                0
+            },
+            Err(why) => no(why),
+        },
+        Err(code) => code,
+    }
+    remove_tree(cx.fs, cx.place.locate(dir))
+    status
 }
 
 // A new directory under TMPDIR, as an absolute path. A build that runs from
@@ -4883,6 +5020,8 @@ fn remove_tree(fs: Fs, dir: Str) {
 }
 
 struct TestOpts {
+    // the board `--target` names, which an emulator plays
+    on: Option[target.Target],
     // (budget in nanoseconds, fixed count or 0)
     bench: Option[(Int, Int)],
     // the same for each fuzz test, with --fuzz
@@ -4928,7 +5067,8 @@ fn parse_time(flag: Str, s: Str) -> Result[(Int, Int), Str] {
 fn test_args(cx: Ctx, root: Root, args: List[Str]) -> Int {
     let err = cx.err
     let mut file: Option[Str] = None
-    let mut o = TestOpts { bench: None, fuzz: None, pattern: None, json: false, coverage: false, seed: 0, seeded: false, grants: [] }
+    let mut on: Option[Str] = None
+    let mut o = TestOpts { on: None, bench: None, fuzz: None, pattern: None, json: false, coverage: false, seed: 0, seeded: false, grants: [] }
     let mut i = 0
     while i < args.len() {
         let a = args[i]
@@ -4961,6 +5101,9 @@ fn test_args(cx: Ctx, root: Root, args: List[Str]) -> Int {
             i = i + 1
         } else if a == "--json" {
             o.json = true
+        } else if a == "--target" && more {
+            on = Some(args[i + 1])
+            i = i + 1
         } else if a == "--coverage" {
             o.coverage = true
         } else if a == "--seed" && more {
@@ -4984,8 +5127,8 @@ fn test_args(cx: Ctx, root: Root, args: List[Str]) -> Int {
                 },
             }
             i = i + 1
-        } else if a == "--bench-time" || a == "--fuzz-time" || a == "--run" || a == "--seed" || a == "--grant" {
-            return die_usage(err, "--bench-time, --fuzz-time, --run, --seed and --grant need a value")
+        } else if a == "--bench-time" || a == "--fuzz-time" || a == "--run" || a == "--seed" || a == "--grant" || a == "--target" {
+            return die_usage(err, "--bench-time, --fuzz-time, --run, --seed, --grant and --target need a value")
         } else if a.len() > 1 && a.starts_with("-") {
             return die_usage(err, "unknown test option " + a)
         } else if file.is_none() {
@@ -4998,9 +5141,60 @@ fn test_args(cx: Ctx, root: Root, args: List[Str]) -> Int {
     if o.fuzz.is_some() && (o.bench.is_some() || o.coverage) {
         return die_usage(err, "--fuzz builds the program to say which of its code runs: leave out {if o.coverage { "--coverage" } else { "--bench" }}")
     }
+    if let Some(name) = on {
+        o.on = match emulated_board(cx, root, "test", name, file) {
+            Ok(t) => Some(t),
+            Err(code) => {
+                return code
+            },
+        }
+    }
+    if let Some(t) = o.on {
+        if o.bench.is_some() || o.fuzz.is_some() {
+            return die_usage(err, "--target runs tests only: how long something takes in an emulator says nothing of the board, and fuzzing needs files")
+        }
+        if let Some(m) = no_emulator(root, t) {
+            err.print(m)
+            return 2
+        }
+    }
     match file {
         Some(f) => test_cmd(cx, root, f, o),
         None => test_project(cx, root, o),
+    }
+}
+
+// The boards the limen.toml around `file` (or here) describes, for a
+// `--target name` that is no target of Limen's own.
+fn described_boards(cx: Ctx, name: Str, file: Option[Str]) -> Result[List[board.Board], Int] {
+    if target.names([]).contains(name) {
+        return Ok([])
+    }
+    program_toml(cx, file ?? "main.lmn").map(|m| m.map(|m| m.boards) ?? [])
+}
+
+// The board `--target NAME` names for `run` or `test` of `file`, which run
+// it in an emulator. Err is the exit status, once said why.
+fn emulated_board(cx: Ctx, root: Root, cmd: Str, name: Str, file: Option[Str]) -> Result[target.Target, Int] {
+    let boards = described_boards(cx, name, file)?
+    let no = |m: Str| Err(die_usage(cx.err, m))
+    match target.named(name, boards, root.exec, root.env) {
+        Err(m) => no(m),
+        Ok(t) => match t.board {
+            Some(b) if b.qemu != "" => Ok(t),
+            Some(_) if boards.any(|b| b.name == name) => no("nothing says what plays {name}: `qemu = \"MACHINE\"` in [board.{name}] is the one of `qemu-system-arm -M help` with its processor and memory"),
+            Some(_) => no("no emulator plays {t.name}: {cmd} --target takes {board.emulated_ones(boards)}"),
+            None => no("{cmd} --target takes a board that QEMU can play: {board.emulated_ones(boards)}"),
+        },
+    }
+}
+
+// What to say when the emulator that plays `t` is not on the PATH.
+fn no_emulator(root: Root, t: target.Target) -> Option[Str] {
+    let (e, package) = t.board.map(|b| b.emulator()) ?? ("qemu", "qemu")
+    match root.exec.run(e, ["--version"]) {
+        Ok(_) => None,
+        Err(_) => Some("limen: running a program for {t.name} needs QEMU, and `{e}` is not on the PATH: install it (brew install qemu, or apt install {package})"),
     }
 }
 
@@ -5033,7 +5227,7 @@ fn test_project(cx: Ctx, root: Root, o: TestOpts) -> Int {
             err.print("limen: {file}: No such file or directory")
             return 2
         }
-        let f = front(cx, file)
+        let f = on_platform(cx, o.on, file, front(cx, file))
         for d in f.warnings {
             let r = d.render(f.files)
             if !seen.contains(same_key(r)) {
@@ -5056,7 +5250,7 @@ fn test_project(cx: Ctx, root: Root, o: TestOpts) -> Int {
             continue
         }
         let dir = scratch(cx, root.env, root.rand, "limen-native-")
-        let m = Mode { target: Some(dir + "/program"), on: None, dev: o.bench.is_none() && o.fuzz.is_none(), quick: false, emit_c: false, tests: true, profile: false, coverage: false, for_run: false, for_test: true, bench: o.bench.is_some(), fuzz: o.fuzz.is_some(), pattern: o.pattern, json: o.json, granted: false }
+        let m = Mode { target: Some(dir + "/program"), on: o.on, dev: o.bench.is_none() && o.fuzz.is_none(), quick: false, emit_c: false, tests: true, profile: false, coverage: false, for_run: false, for_test: true, to_board: false, bench: o.bench.is_some(), fuzz: o.fuzz.is_some(), pattern: o.pattern, json: o.json, granted: false }
         if listed_tests(f.loaded.items, m).is_empty() {
             remove_tree(cx.fs, cx.place.locate(dir))
             continue
@@ -5160,7 +5354,7 @@ fn test_cmd(cx: Ctx, root: Root, file: Str, o: TestOpts) -> Int {
     }
     let start = clocks.now_ms(root.clock)
     let dir = scratch(cx, root.env, root.rand, "limen-native-")
-    let m = Mode { target: Some(dir + "/program"), on: None, dev: o.bench.is_none() && o.fuzz.is_none(), quick: false, emit_c: false, tests: true, profile: false, coverage: o.coverage, for_run: false, for_test: true, bench: o.bench.is_some(), fuzz: o.fuzz.is_some(), pattern: o.pattern, json: o.json, granted: false }
+    let m = Mode { target: Some(dir + "/program"), on: o.on, dev: o.bench.is_none() && o.fuzz.is_none(), quick: false, emit_c: false, tests: true, profile: false, coverage: o.coverage, for_run: false, for_test: true, to_board: false, bench: o.bench.is_some(), fuzz: o.fuzz.is_some(), pattern: o.pattern, json: o.json, granted: false }
     let b = built(cx, root.exec, root.env, root.rand, file, m, false)
     let code = match b {
         Ok(b) => run_tests(cx, root, o, file, b, start),
@@ -5221,7 +5415,7 @@ fn count_of(n: Int, what: Str) -> Str {
 fn test_json(file: Str, t: (Str, Result[(), (Str, Str)], Int)) -> Str {
     let secs = |ms: Int| "{ms.to_float() / 1000.0}"
     if let Some((n, plat)) = skipped_test(t.0) {
-        return "\{" + file_field(file) + "\"name\":{diag.jstr(n)},\"ok\":true,\"skipped\":true,{if plat.starts_with(no_grant()) { "\"needs\":" + diag.jstr(plat.slice(no_grant().len(), plat.len())) } else { "\"platforms\":" + diag.jstr(plat) }},\"seconds\":0}"
+        return "\{" + file_field(file) + "\"name\":{diag.jstr(n)},\"ok\":true,\"skipped\":true,{if plat.starts_with(no_grant()) { "\"needs\":" + diag.jstr(plat.slice(no_grant().len(), plat.len())) } else if plat.starts_with(no_such()) { "\"reason\":" + diag.jstr(plat.slice(no_such().len(), plat.len())) } else { "\"platforms\":" + diag.jstr(plat) }},\"seconds\":0}"
     }
     "\{" + file_field(file) + "\"name\":{diag.jstr(t.0)}" + match t.1 {
         Ok(_) => ",\"ok\":true",
@@ -5258,6 +5452,12 @@ fn no_grant() -> Str {
     "no grant: "
 }
 
+// In place of the platforms, for a test that asks for what the board it
+// would run on has not: this, then what that is.
+fn no_such() -> Str {
+    "no such: "
+}
+
 // ", 1 skipped" after the count of tests, when some were.
 fn skipped_note(names: List[Str]) -> Str {
     let n = names.count(|t| skipped_test(t).is_some())
@@ -5268,7 +5468,7 @@ fn say_test(out: Stdout, file: Str, t: (Str, Result[(), (Str, Str)], Int)) {
     let (name, r, ms) = t
     let name = if file == "" { name } else { file + ": " + name }
     if let Some((n, plat)) = skipped_test(name) {
-        let why = if plat.starts_with(no_grant()) { "needs {plat.slice(no_grant().len(), plat.len()).split(" ").map(|k| k + "=...").join(" and ")}: [test] in limen.toml, or --grant" } else { "for " + plat }
+        let why = if plat.starts_with(no_grant()) { "needs {plat.slice(no_grant().len(), plat.len()).split(" ").map(|k| k + "=...").join(" and ")}: [test] in limen.toml, or --grant" } else if plat.starts_with(no_such()) { plat.slice(no_such().len(), plat.len()) } else { "for " + plat }
         out.write("skip  {n} ({why})\n")
         return
     }
@@ -5556,6 +5756,11 @@ fn run_listed(cx: Ctx, root: Root, o: TestOpts, file: Str, b: Built, mut ran: Ma
     let lacks = |t: Listed| t.needs.split(" ").filter(|k| k != "" && !o.grants.any(|g| g.starts_with(k + "=")))
     let mut tests: List[(Str, Result[(), (Str, Str)], Int)] = []
     for t in b.listed.filter(|t| !t.bench || !lacks(t).is_empty()) {
+        if let Some(on) = o.on && (t.takes_fs || t.needs != "") {
+            let what = (if t.takes_fs { ["fs"] } else { [] }) + t.needs.split(" ").filter(|k| k != "")
+            tests.push((t.name + "\t" + no_such() + "{on.name} has no " + what.map(bare.lacks).join(" and no "), Ok(()), 0))
+            continue
+        }
         if !lacks(t).is_empty() {
             tests.push((t.name + "\t" + no_grant() + lacks(t).join(" "), Ok(()), 0))
             continue
@@ -5606,7 +5811,11 @@ fn run_binary(cx: Ctx, root: Root, exe: Str, args: List[Str], takes_fs: Bool, o:
         Some(d) => ["--grant", "fs=" + d],
         None => [],
     } + o.grants.flat_map(|g| ["--grant", g])
-    let r = root.exec.run(exe, args + grant)
+    let argv = match o.on.flat_map(|t| t.board).flat_map(|b| b.emulated(exe, args + ["--seed", "{o.seed}"])) {
+        Some(a) => a,
+        None => [exe] + args + grant,
+    }
+    let r = root.exec.run(argv[0], argv.skip(1))
     if let Some(d) = dir { remove_tree(cx.fs, cx.place.locate(d)) }
     let p = match r {
         Ok(p) => p,

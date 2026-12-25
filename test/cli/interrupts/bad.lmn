@@ -1,0 +1,72 @@
+use mmio
+
+device Uart {
+    data: UInt32 at 0x00,
+    state: UInt32 at 0x04,
+}
+
+chip C {
+    uart: Uart at 0x4000_0000,
+    irq: Interrupt at 5,
+    irq2: Interrupt at 6,
+}
+
+struct P {
+    a: Int,
+    b: Option[Float],
+}
+
+fn label(n: Int) -> Str { "n {n}" }
+
+fn deep(n: Int) -> Int { label(n).len() }
+
+fn fine(n: Int) -> P { P { a: n * 2, b: Some(1.5) } }
+
+fn setup(u: Uart, irq: mmio.Interrupt, out: Stdout) {
+    let ch: Chan[Int] = channel(2)
+    let n = atomic(0)
+    irq.handle(|| { out.print("hi") })
+    irq.handle(|| {
+        let _ = deep(3)
+    })
+    irq.handle(|| { ch.send(3) })
+    irq.handle(|| {
+        let xs = [1, 2]
+        n.set(xs.len())
+    })
+    irq.handle(|| {
+        let _ = ch.recv()
+    })
+    irq.handle(|| { irq.wait() })
+    irq.handle(|| { u.data.update(|x| x + 1) })
+    irq.handle(|| {
+        let p = fine(3)
+        if p.a > 5 { panic("too many: {p.a}") }
+        n.set(p.a)
+        match p.b {
+            Some(x) => {
+                if x > 1.0 { u.data.write(3) }
+            },
+            None => {},
+        }
+        for k in 0..<3 { u.state.write(k.to_uint32()) }
+    })
+}
+
+fn take(irq: mmio.Interrupt, f: fn()) { irq.handle(f) }
+
+fn take2(irq: mmio.Interrupt, f: fn()) {
+    irq.handle(|| { f() })
+}
+
+fn gen[T](irq: mmio.Interrupt, f: T) {
+    irq.handle(|| {})
+}
+
+fn tick() {
+    let _ = [3]
+}
+
+fn named(irq: mmio.Interrupt) { irq.handle(tick) }
+
+fn main(root: Root) { setup(root.chip.uart, root.chip.irq, root.stdout) }

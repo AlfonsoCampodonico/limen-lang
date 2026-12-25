@@ -59,7 +59,7 @@
       "exit": 0,
       "stdout_has": [
         "limen gen chip.svd --only uart1",
-        "    uart1: Uart at 0x4001_4000,\n}"
+        "    uart1: Uart at 0x4001_4000,\n    uart1_irq: Interrupt at 8,\n}"
       ],
       "stdout_lacks": [
         "uart0:",
@@ -76,7 +76,7 @@
         "UART"
       ],
       "exit": 1,
-      "stderr": "limen: chip.svd has no peripheral UART; it has UART0, UART1, DMA, EMPTY\n"
+      "stderr": "limen: chip.svd has no peripheral UART; it has UART0, UART1, DMA, TIMER, EMPTY\n"
     },
     {
       "name": "no address there",

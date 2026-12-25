@@ -24,7 +24,7 @@ fn show(out: Stdout, foreign: Foreign) {
     out.print("{n:x} {invert(foreign, true)} {halves(foreign, 0x5_0000_0007)}")
 }
 
-@arch("wasm32", "arm32")
+@arch("wasm32", "arm32", "riscv32")
 fn show(out: Stdout, _: Foreign) {
     out.print("44332211 false (5, 7)")
 }

@@ -821,14 +821,14 @@ pub fn plat_oses() -> List[(Str, Str)] {
 }
 
 pub fn plat_arches() -> List[(Str, Str)] {
-    [("x86_64", "X86_64"), ("arm64", "Arm64"), ("wasm32", "Wasm32"), ("arm32", "Arm32")]
+    [("x86_64", "X86_64"), ("arm64", "Arm64"), ("wasm32", "Wasm32"), ("arm32", "Arm32"), ("riscv32", "Riscv32")]
 }
 
 // Whether there is such a platform: WebAssembly is a processor and a
 // system of its own, `wasi` on `wasm32`, and so is a microcontroller,
-// `bare` (no system) on `arm32`. iOS is on arm64 alone.
+// `bare` (no system) on `arm32` or `riscv32`. iOS is on arm64 alone.
 fn plat_exists(os: Str, arch: Str) -> Bool {
-    (os == "wasi") == (arch == "wasm32") && (os == "bare") == (arch == "arm32") && (os != "ios" || arch == "arm64")
+    (os == "wasi") == (arch == "wasm32") && (os == "bare") == (arch == "arm32" || arch == "riscv32") && (os != "ios" || arch == "arm64")
 }
 
 // Every platform: what an item without `@os` or `@arch` is for.

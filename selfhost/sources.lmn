@@ -38,6 +38,16 @@ pub fn board() -> Str {
     embed("../src/runtime/limen_board.c")
 }
 
+// What makes Zig's C library one for an Arm Cortex-M0+ (native.lmn, armv6m).
+pub fn armv6m() -> Str {
+    embed("../src/runtime/armv6m.sh")
+}
+
+// How `limen run --target` starts the emulator of a board.
+pub fn emulate() -> Str {
+    embed("../src/runtime/emulate.sh")
+}
+
 // The TLS core, pasted in ahead of the runtime when a program may use TLS.
 pub fn tls() -> Str {
     embed("../src/runtime/limen_tls.h")

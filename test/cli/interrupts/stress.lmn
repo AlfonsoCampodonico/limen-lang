@@ -1,0 +1,91 @@
+use mmio
+
+bits Control: UInt32 {
+    enable: Bool at 0,
+    interrupt: Bool at 3,
+}
+
+device Timer {
+    control: Control at 0x00,
+    value: UInt32 at 0x04,
+    reload: UInt32 at 0x08,
+    clear: UInt32 at 0x0c,
+}
+
+chip Mps2 {
+    timer0: Timer at 0x5000_0000,
+    timer1: Timer at 0x5000_1000,
+    timer0_irq: Interrupt at 3,
+    timer1_irq: Interrupt at 4,
+    soft: Interrupt at 100,
+}
+
+fn start(t: Timer, n: Int) {
+    t.reload.write(n.to_uint32())
+    t.value.write(n.to_uint32())
+    t.control.write({ Control.from_bits(0) with enable: true, interrupt: true })
+}
+
+fn work(k: Int) -> Int {
+    let mut m: Map[Str, List[Int]] = map()
+    for i in 0..<40 { m["{i % 7}"] = (m.get("{i % 7}") ?? []) + [i * k] }
+    m.values().map(|x| x.len()).sum()
+}
+
+fn deep(n: Int) -> Int {
+    if n == 0 { 0 } else { (deep(n - 1) * 3 + 1) % 1000 }
+}
+
+fn main(root: Root) {
+    let c = root.chip
+    let depth = root.args().len() * 100000 + 10
+    let t = c.timer1
+    let sent = atomic(0)
+    let lost = atomic(0)
+    let ticks: Chan[Int] = channel(8)
+    c.timer1_irq.handle(|| {
+        t.clear.write(1)
+        t.reload.update(|n| if n < 1500 { n + 1 } else { 700 })
+        select {
+            ticks.send(sent.get() + 1) => {
+                let _ = sent.add(1)
+            },
+            _ => {
+                let _ = lost.add(1)
+            },
+        }
+    })
+    start(t, 700)
+    let done = atomic(0)
+    let results = group g {
+        for w in 0..<4 {
+            g.go(|| {
+                let mut n = 0
+                let mut last = 0
+                while done.get() < 1000 {
+                    select {
+                        x = ticks.recv() => {
+                            let _ = done.add(1)
+                            if (x ?? 0) <= last { panic("order") }
+                            last = x ?? 0
+                            n = n + 1
+                            if work(w + 2) != 40 { panic("work") }
+                        },
+                        root.clock.after(50ms) => {},
+                    }
+                }
+                n
+            })
+        }
+    }
+    c.timer1_irq.off()
+    root.stdout.print("sent = taken: {sent.get() - results.sum() <= 8} all took some: {results.all(|n| n > 0)}")
+    let hit = group g until root.clock.after(20ms) {
+        g.go(|| c.timer0_irq.wait())
+    }
+    root.stdout.print("timed out {hit.len()}")
+    c.soft.handle(|| {
+        if sent.get() > 0 && deep(depth) > 5 { panic("no") }
+    })
+    c.soft.raise()
+}

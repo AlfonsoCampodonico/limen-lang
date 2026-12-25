@@ -1,0 +1,10 @@
+use mmio
+
+chip Pico {
+    a: Interrupt at 5,
+    b: Interrupt at 5,
+    c: Interrupt at 1024,
+    d: Array[Interrupt, 2] at 7 step 1,
+}
+
+fn main(root: Root) {}

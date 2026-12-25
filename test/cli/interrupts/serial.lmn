@@ -1,0 +1,82 @@
+use mmio
+
+bits State: UInt32 {
+    empty: Bool at 4,
+}
+
+device Uart {
+    data: UInt32 at 0x00,
+    state: read State at 0x18,
+}
+
+chip Rp2350 {
+    uart0: Uart at 0x4007_0000,
+    uart0_irq: Interrupt at 33,
+}
+
+fn empty(on: Bool) -> State { { State.from_bits(0) with empty: on } }
+
+// a task that waits for the interrupt
+fn receive(u: Uart, irq: mmio.Interrupt) -> UInt32 {
+    while u.state.read().empty { irq.wait() }
+    u.data.read()
+}
+
+// a handler that empties the device, and tasks that take the bytes
+fn listen(u: Uart, irq: mmio.Interrupt, lost: Atomic) -> Chan[UInt32] {
+    let bytes: Chan[UInt32] = channel(2)
+    irq.handle(|| {
+        while !u.state.read().empty {
+            select {
+                bytes.send(u.data.read()) => {},
+                _ => {
+                    let _ = lost.add(1)
+                },
+            }
+        }
+    })
+    bytes
+}
+
+test "a task waits" (u: virtual Uart, irq: virtual mmio.Interrupt) {
+    u.state.feed([empty(true), empty(false)])
+    u.data.feed([65])
+    let got = group g {
+        g.go(|| receive(u, irq))
+        g.go(|| {
+            irq.raise()
+            irq.raise()
+            0.to_uint32()
+        })
+    }
+    assert_eq(got[0], 65)
+}
+
+test "a handler runs at once" (u: virtual Uart, irq: virtual mmio.Interrupt) {
+    let lost = atomic(0)
+    let bytes = listen(u, irq, lost)
+    u.state.feed([empty(false), empty(false), empty(false), empty(true)])
+    u.data.feed([1, 2, 3])
+    irq.raise()
+    assert_eq(bytes.recv(), Some(1.to_uint32()))
+    assert_eq(bytes.recv(), Some(2.to_uint32()))
+    assert_eq(lost.get(), 1)
+    irq.off()
+    u.state.feed([empty(false), empty(true)])
+    irq.raise()
+    irq.handle(|| { lost.set(50) })
+    assert_eq(lost.get(), 50)
+}
+
+test "a wait can be cancelled" (irq: virtual mmio.Interrupt, clock: virtual Clock) {
+    let _ = group g until clock.after(5ms) {
+        g.go(|| irq.wait())
+    }
+    irq.raise()
+    irq.wait()
+}
+
+fn main(root: Root) {
+    let bytes = listen(root.chip.uart0, root.chip.uart0_irq, atomic(0))
+    while let Some(b) = bytes.recv() { root.stdout.print("{b}") }
+}

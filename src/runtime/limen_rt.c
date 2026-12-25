@@ -454,7 +454,7 @@ W_TLS_FN void *w_alloc_k(size_t n, int kind) {
   h->prev = h->next = NULL; h->kind = kind; h->size_class = class; h->kids = NULL;
   W_COUNT(s->live, 1);
   W_COUNT(s->allocs, 1);
-  if (kind != WK_BUF) {
+  if (kind != WK_BUF && !w_in_handler()) {
     WWorker *w = s->self;
     if (w && w->current && w->current->catch_top) w_hdr_link(&w->current->catch_top->objs, h);
   }
@@ -825,6 +825,9 @@ W_RT void w_cov_start(const char *const *files, const int32_t *at, unsigned char
 /* Errors no boundary can handle: report and exit, after the output tasks
    still hold. */
 __attribute__((noreturn)) W_RT void w_fatal_c(const char *msg, const char *where) {
+#ifdef LIMEN_BOARD
+  if (w_in_handler()) w_handler_panic(msg, where);
+#endif
   w_out_release_all();
   fflush(stdout);
   fprintf(stderr, "panic: %s\n  --> %s\n", msg, where);
@@ -857,6 +860,9 @@ __attribute__((noreturn)) W_RT void w_unwind_to(WCatch **slot, WCatch *c) {
   _longjmp(c->jb, 1);
 }
 __attribute__((noreturn)) W_RT void w_panic_c(const char *msg, const char *where) {
+#ifdef LIMEN_BOARD
+  if (w_in_handler()) w_handler_panic(msg, where);
+#endif
   WCatch **slot = w_catch_slot();
   if (slot && *slot) {
     WCatch *c = *slot;
@@ -5527,6 +5533,7 @@ _Alignas(64) int64_t w_stopping_line[8] = { 0 };
 int64_t w_stopping;
 #endif
 __attribute__((noinline, cold)) W_RT void w_checkpoint(void) {
+  if (w_in_handler()) return;
   WWorker *w = w_self();
   if (!w || !w->current || w->current->in_cb || w->current->unwinding || w->current->hold > 0) return;
   if (w_is_cancelled()) w_cancel_unwind();
@@ -5956,7 +5963,7 @@ W_RT WGroup *w_group_new_until_recv(WChan *c, int ordered) {
   memset(&op, 0, sizeof op);
   op.c = c; op.on = 1; op.val = w_raw(c->esz);
   WChWait *wake = NULL;
-  w_mu_lock(&c->mu);
+  w_ch_lock(c);
   int ready = w_sel_try(&op, &wake);
   if (!ready) {
     Chan_share(c);
@@ -5964,7 +5971,7 @@ W_RT WGroup *w_group_new_until_recv(WChan *c, int ordered) {
     g->uw.val = op.val; g->uw.sel = &g->utok; g->uw.g = g;
     w_chq_push(&c->rq, &c->rq_t, &g->uw);
   }
-  pthread_mutex_unlock(&c->mu);
+  w_ch_unlock(c);
   if (wake) w_ch_wake(wake);
   if (ready) {
     if (op.ok && c->edrop) c->edrop(op.val);
@@ -5979,10 +5986,10 @@ static void w_group_unwatch(WGroup *g) {
   WChan *c = g->until;
   if (!c) return;
   int zero = 0;
-  w_mu_lock(&c->mu);
+  w_ch_lock(c);
   int ours = __atomic_compare_exchange_n(&g->utok.done, &zero, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
   if (ours) w_chq_remove(&c->rq, &c->rq_t, &g->uw);
-  pthread_mutex_unlock(&c->mu);
+  w_ch_unlock(c);
   if (!ours) while (!__atomic_load_n(&g->stopped, __ATOMIC_ACQUIRE)) sched_yield();
   g->until = NULL;   /* only now: whoever claimed it read it */
   free(g->uw.val);
@@ -6424,12 +6431,20 @@ W_RT void w_chq_remove(WChWait **h, WChWait **t, WChWait *w) {
   if (w->next) w->next->prev = w->prev; else *t = w->prev;
 }
 
+#ifdef LIMEN_BOARD
+uint32_t w_ch_depth, w_ch_mask;
+static WChWait *w_irq_cancels;   /* those an interrupt's handler took off a channel, for groups to cancel */
+#endif
 /* Wake the task of a waiter taken off a channel, or cancel the group it
    stands for, dropping the value it was given. Called with no lock held;
    once g->stopped is set the group may be gone. */
 W_RT void w_ch_wake(WChWait *w) {
   WGroup *g = w->g;
   if (!g) { w_wake(w->f); return; }
+#ifdef LIMEN_BOARD
+  /* cancelling is the scheduler's: it stops other tasks */
+  if (w_in_handler()) { uint32_t m = w_mask(); w->next = w_irq_cancels; w_irq_cancels = w; w_unmask(m); return; }
+#endif
   if (w->ok && g->until->edrop) g->until->edrop(w->val);
   w_group_cancel(g);
   __atomic_store_n(&g->stopped, 1, __ATOMIC_RELEASE);
@@ -6437,32 +6452,32 @@ W_RT void w_ch_wake(WChWait *w) {
 
 W_RT void w_chan_send(WChan *c, void *v, const char *where) {
   if (c->eshare) c->eshare(v);
-  w_mu_lock(&c->mu);
-  if (c->closed) { pthread_mutex_unlock(&c->mu); if (c->edrop) c->edrop(v); w_panic_c("send on a closed channel", where); }
+  w_ch_lock(c);
+  if (c->closed) { w_ch_unlock(c); if (c->edrop) c->edrop(v); w_panic_c("send on a closed channel", where); }
   WChWait *r = w_chq_pop_live(&c->rq, &c->rq_t);
   if (r) {                                       /* a receiver is waiting: hand the value over */
     memcpy(r->val, v, c->esz); r->ok = 1;
-    pthread_mutex_unlock(&c->mu);
+    w_ch_unlock(c);
     w_ch_wake(r);
     return;
   }
   if (c->len < c->cap) {
     memcpy(c->buf + ((c->head + c->len) % c->cap) * c->esz, v, c->esz);
     c->len++;
-    pthread_mutex_unlock(&c->mu);
+    w_ch_unlock(c);
     return;
   }
   WSel tok;
   WChWait me = { w_current(), v, 0, NULL, &tok, 0 };
-  if (!w_wait_begin(&tok)) { pthread_mutex_unlock(&c->mu); if (c->edrop) c->edrop(v); w_cancel_unwind(); }
+  if (!w_wait_begin(&tok)) { w_ch_unlock(c); if (c->edrop) c->edrop(v); w_cancel_unwind(); }
   w_chq_push(&c->sq, &c->sq_t, &me);
-  pthread_mutex_unlock(&c->mu);
+  w_ch_unlock(c);
   w_park_now();
   w_wait_end();
   if (w_tok_fired(&tok) == W_CANCEL) {
-    w_mu_lock(&c->mu);
+    w_ch_lock(c);
     w_chq_remove(&c->sq, &c->sq_t, &me);
-    pthread_mutex_unlock(&c->mu);
+    w_ch_unlock(c);
     if (c->edrop) c->edrop(v);
     w_cancel_unwind();
   }
@@ -6470,7 +6485,7 @@ W_RT void w_chan_send(WChan *c, void *v, const char *where) {
 }
 
 W_RT bool w_chan_recv(WChan *c, void *out) {
-  w_mu_lock(&c->mu);
+  w_ch_lock(c);
   if (c->len > 0) {
     memcpy(out, c->buf + c->head * c->esz, c->esz);
     c->head = (c->head + 1) % c->cap; c->len--;
@@ -6478,32 +6493,32 @@ W_RT bool w_chan_recv(WChan *c, void *out) {
     if (s) {                                     /* a sender was waiting for room */
       memcpy(c->buf + ((c->head + c->len) % c->cap) * c->esz, s->val, c->esz);
       c->len++; s->ok = 1;
-      pthread_mutex_unlock(&c->mu);
+      w_ch_unlock(c);
       w_wake(s->f);
       return true;
     }
-    pthread_mutex_unlock(&c->mu);
+    w_ch_unlock(c);
     return true;
   }
   WChWait *s = w_chq_pop_live(&c->sq, &c->sq_t);
   if (s) {                                       /* unbuffered: take it from a waiting sender */
     memcpy(out, s->val, c->esz); s->ok = 1;
-    pthread_mutex_unlock(&c->mu);
+    w_ch_unlock(c);
     w_wake(s->f);
     return true;
   }
-  if (c->closed) { pthread_mutex_unlock(&c->mu); return false; }
+  if (c->closed) { w_ch_unlock(c); return false; }
   WSel tok;
   WChWait me = { w_current(), out, 0, NULL, &tok, 0 };
-  if (!w_wait_begin(&tok)) { pthread_mutex_unlock(&c->mu); w_cancel_unwind(); }
+  if (!w_wait_begin(&tok)) { w_ch_unlock(c); w_cancel_unwind(); }
   w_chq_push(&c->rq, &c->rq_t, &me);
-  pthread_mutex_unlock(&c->mu);
+  w_ch_unlock(c);
   w_park_now();
   w_wait_end();
   if (w_tok_fired(&tok) == W_CANCEL) {
-    w_mu_lock(&c->mu);
+    w_ch_lock(c);
     w_chq_remove(&c->rq, &c->rq_t, &me);
-    pthread_mutex_unlock(&c->mu);
+    w_ch_unlock(c);
     w_cancel_unwind();
   }
   return me.ok;
@@ -6518,8 +6533,8 @@ W_RT void w_chan_close(WChan *c, const char *where) {
 }
 /* Close c from any thread. Returns 0 if it was closed already. */
 W_RT int w_chan_shut(WChan *c) {
-  w_mu_lock(&c->mu);
-  if (c->closed) { pthread_mutex_unlock(&c->mu); return 0; }
+  w_ch_lock(c);
+  if (c->closed) { w_ch_unlock(c); return 0; }
   c->closed = 1;
   /* claim every waiter now, under the lock; wake them after it */
   WChWait *wake = NULL, *w;
@@ -6527,7 +6542,7 @@ W_RT int w_chan_shut(WChan *c) {
   while ((w = w_chq_pop_live(&c->sq, &c->sq_t))) { w->ok = 0; w->next = wake; wake = w; }
   int outside = c->outside;
   c->outside = 0;
-  pthread_mutex_unlock(&c->mu);
+  w_ch_unlock(c);
   while (wake) { WChWait *n = wake->next; w_ch_wake(wake); wake = n; }
   /* after the wakes: until then its receivers are still waiting */
   if (outside) __atomic_fetch_sub(&w_io_waiters, 1, __ATOMIC_SEQ_CST);
@@ -6699,22 +6714,22 @@ static void w_on_handler(int sig) {
 /* Put v in c if a receiver waits or there is room; from any thread.
    Returns 0 when it is full or closed. */
 static int w_chan_offer(WChan *c, void *v) {
-  w_mu_lock(&c->mu);
-  if (c->closed) { pthread_mutex_unlock(&c->mu); return 0; }
+  w_ch_lock(c);
+  if (c->closed) { w_ch_unlock(c); return 0; }
   WChWait *r = w_chq_pop_live(&c->rq, &c->rq_t);
   if (r) {
     memcpy(r->val, v, c->esz); r->ok = 1;
-    pthread_mutex_unlock(&c->mu);
+    w_ch_unlock(c);
     w_ch_wake(r);
     return 1;
   }
   if (c->len < c->cap) {
     memcpy(c->buf + ((c->head + c->len) % c->cap) * c->esz, v, c->esz);
     c->len++;
-    pthread_mutex_unlock(&c->mu);
+    w_ch_unlock(c);
     return 1;
   }
-  pthread_mutex_unlock(&c->mu);
+  w_ch_unlock(c);
   return 0;
 }
 static void *w_on_thread(void *arg) {
@@ -6830,10 +6845,10 @@ W_RT int w_sel_lock(WSelOp *ops, int n, WChan **cs) {
   qsort(cs, (size_t)m, sizeof(WChan *), w_chan_cmp);
   int k = 0;
   for (int i = 0; i < m; i++) if (k == 0 || cs[k - 1] != cs[i]) cs[k++] = cs[i];
-  for (int i = 0; i < k; i++) pthread_mutex_lock(&cs[i]->mu);
+  for (int i = 0; i < k; i++) w_ch_lock(cs[i]);
   return k;
 }
-W_RT void w_sel_unlock(WChan **cs, int k) { for (int i = k - 1; i >= 0; i--) pthread_mutex_unlock(&cs[i]->mu); }
+W_RT void w_sel_unlock(WChan **cs, int k) { for (int i = k - 1; i >= 0; i--) w_ch_unlock(cs[i]); }
 
 /* A select that is cancelled sends nothing: its values are released. */
 W_RT void w_sel_drop_sends(WSelOp *ops, int n) {
@@ -6852,9 +6867,9 @@ W_RT int w_select(WSelOp *ops, int n, int has_default, const char *where) {
   for (int i = 0; i < n; i++) {
     if (!ops[i].on) continue;
     WChWait *wake = NULL;
-    if (ops[i].c) pthread_mutex_lock(&ops[i].c->mu);
+    if (ops[i].c) w_ch_lock(ops[i].c);
     int r = w_sel_try(&ops[i], &wake);
-    if (ops[i].c) pthread_mutex_unlock(&ops[i].c->mu);
+    if (ops[i].c) w_ch_unlock(ops[i].c);
     if (r < 0) { w_sel_drop_sends(ops, n); w_panic_c("send on a closed channel", where); }
     if (r) { if (wake) w_ch_wake(wake); return i; }
   }
@@ -9359,8 +9374,8 @@ W_RT double w_float_from_bits(int64_t n) { double v; memcpy(&v, &n, 8); return v
    A test's `u: virtual Uart` is a region of addresses that no other device
    has. Each register in use there keeps the value it holds, what a test fed
    it for the next reads, and every value written to it. A microcontroller
-   has real ones instead (limen_rt.h), and no tests. */
-#ifndef LIMEN_BOARD
+   has real ones (limen_rt.h), and these only in a test. */
+#ifdef W_VIRTUAL_DEVICES
 typedef struct WReg {
   uint32_t at, value;
   uint32_t *fed, *wrote;
@@ -9368,7 +9383,7 @@ typedef struct WReg {
   struct WReg *next;
 } WReg;
 static WReg *w_regs[1024];
-static uint32_t w_mmio_next = 0x40000000u;
+static uint32_t w_mmio_next = W_VIRTUAL_AT;
 static pthread_mutex_t w_mmio_mu = PTHREAD_MUTEX_INITIALIZER;
 #define W_REGION 0x100000u   /* each virtual device has 1 MB */
 
@@ -9395,6 +9410,7 @@ W_RT uint32_t w_mmio_virtual(void) {
   pthread_mutex_unlock(&w_mmio_mu);
   return at;
 }
+#ifndef LIMEN_BOARD
 /* An address for a buffer, which nothing here can reach: a test sees it
    written to a register. */
 W_RT uint32_t w_mmio_buffer(char *p) {
@@ -9406,8 +9422,8 @@ W_RT uint32_t w_mmio_buffer(char *p) {
   pthread_mutex_unlock(&w_mmio_mu);
   return at;
 }
-W_RT uint32_t w_mmio_load(uint32_t at, int64_t width) {
-  (void)width;
+#endif
+W_RT uint32_t w_virtual_load(uint32_t at) {
   pthread_mutex_lock(&w_mmio_mu);
   WReg *r = w_reg(at);
   if (r->fed_at < r->fed_n) r->value = r->fed[r->fed_at++];
@@ -9415,8 +9431,7 @@ W_RT uint32_t w_mmio_load(uint32_t at, int64_t width) {
   pthread_mutex_unlock(&w_mmio_mu);
   return v;
 }
-W_RT void w_mmio_store(uint32_t at, int64_t width, uint32_t v) {
-  (void)width;
+W_RT void w_virtual_store(uint32_t at, uint32_t v) {
   pthread_mutex_lock(&w_mmio_mu);
   WReg *r = w_reg(at);
   r->value = v;
@@ -9455,6 +9470,142 @@ W_RT WStr *w_mmio_writes(uint32_t at, const char *where) {
   w_panic_c("only a test's virtual device keeps what is written to it", where);
 }
 #endif
+
+/* ---------- interrupts ----------
+   A task that waits for one (`irq.wait()`) turns it on; when it comes it is
+   turned off again, since the device goes on asking until the task has
+   dealt with it, and the task runs. A handler (`irq.handle(|| ...)`) runs in
+   the interrupt itself, between two instructions of whatever it stopped:
+   the compiler has checked that it takes no memory and waits for nothing
+   (selfhost/handlers.lmn). On a computer both are a test's, whose
+   interrupts come when it says so (`irq.raise()`). One that comes while
+   nothing listens is kept, as the processor keeps it. */
+typedef struct WIrq {
+  WClo *run;                 /* its handler */
+  WFiber *f; WSel *tok;      /* or the task that waits for it */
+  uint32_t at;               /* a virtual one's */
+  bool came;
+  struct WIrq *next;
+} WIrq;
+#ifdef LIMEN_BOARD
+int w_irq_on;                /* the chip's own with a handler or a task: they can still wake one */
+static WIrq w_irqs[LIMEN_BOARD_IRQS];
+#define W_IRQ_REAL(at) (!W_IS_VIRTUAL(at))
+#ifdef __riscv
+#define W_NVIC_ON 0
+#define W_NVIC_OFF 1
+#define W_NVIC_RAISE 2
+static void w_nvic(uint32_t r, uint32_t n) { uint32_t m = w_mask(); w_board_irq(r, n); w_unmask(m); }
+#else
+#define W_NVIC(r, n) (((volatile uint32_t *)(uintptr_t)(0xE000E100u + (r)))[(n) / 32])
+#define W_NVIC_ON 0x000
+#define W_NVIC_OFF 0x080
+#define W_NVIC_RAISE 0x100
+static void w_nvic(uint32_t r, uint32_t n) {
+  W_NVIC(r, n) = 1u << n % 32;
+  __asm__ volatile("dsb\n\tisb" : : : "memory");
+}
+#endif
+static uint32_t w_irq_lock(void) { return w_mask(); }
+static void w_irq_unlock(uint32_t m) { w_unmask(m); }
+/* What limen_board.c calls for interrupt n, in it. */
+void w_irq_came(uint32_t n) {
+  WIrq *q = &w_irqs[n];
+  if (q->run) { ((W_Unit (*)(WClo *))q->run->fn)(q->run); return; }
+  w_nvic(W_NVIC_OFF, n);
+  if (q->f && w_tok_claim(q->tok, 0)) { WFiber *f = q->f; q->f = NULL; w_wake(f); }
+  else w_nvic(W_NVIC_RAISE, n);   /* its task was just cancelled: for the next that waits */
+}
+#else
+static int w_irq_on;
+#define W_IRQ_REAL(at) 0
+static void w_nvic(uint32_t r, uint32_t n) { (void)r; (void)n; }
+#define W_NVIC_ON 0
+#define W_NVIC_OFF 0
+#define W_NVIC_RAISE 0
+static pthread_mutex_t w_irq_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t w_irq_lock(void) { pthread_mutex_lock(&w_irq_mu); return 0; }
+static void w_irq_unlock(uint32_t m) { (void)m; pthread_mutex_unlock(&w_irq_mu); }
+#endif
+static WIrq *w_irq_of(uint32_t at, const char *where) {
+#ifdef LIMEN_BOARD
+  if (W_IRQ_REAL(at)) {
+    if (at < LIMEN_BOARD_IRQS) return &w_irqs[at];
+    char m[96];
+    snprintf(m, sizeof m, "this chip has no interrupt %u: it has %d", (unsigned)at, LIMEN_BOARD_IRQS);
+    w_panic_c(m, where);
+  }
+#endif
+  (void)where;
+  static WIrq *virtuals;
+  uint32_t m = w_irq_lock();
+  WIrq *q = virtuals;
+  while (q && q->at != at) q = q->next;
+  if (!q) {
+    q = calloc(1, sizeof *q);
+    if (!q) w_oom();
+    q->at = at; q->next = virtuals; virtuals = q;
+  }
+  w_irq_unlock(m);
+  return q;
+}
+static void w_irq_drop(void *run) { Clo_drop(*(WClo **)run); }
+static void w_irq_run(WClo *run) { ((W_Unit (*)(WClo *))run->fn)(run); }
+W_RT void w_irq_raise(uint32_t at, const char *where) {
+  WIrq *q = w_irq_of(at, where);
+  if (W_IRQ_REAL(at)) { w_nvic(W_NVIC_RAISE, at); return; }
+  uint32_t m = w_irq_lock();
+  WClo *run = q->run ? Clo_dup(q->run) : NULL;
+  WFiber *f = NULL;
+  if (!run && q->f && w_tok_claim(q->tok, 0)) { f = q->f; q->f = NULL; }
+  if (!run && !f) q->came = true;
+  w_irq_unlock(m);
+  if (run) { uint8_t run_o = 1; W_CL(run, w_irq_drop); w_irq_run(run); }
+  if (f) w_wake(f);
+}
+W_RT void w_irq_wait(uint32_t at, const char *where) {
+  WIrq *q = w_irq_of(at, where);
+  uint32_t m = w_irq_lock();
+  const char *wrong = q->run ? "this interrupt has a handler, so no task can wait for it" : q->f ? "another task waits for this interrupt already" : NULL;
+  if (wrong) { w_irq_unlock(m); w_panic_c(wrong, where); }
+  if (q->came) { q->came = false; w_irq_unlock(m); return; }
+  WSel tok;
+  if (!w_wait_begin(&tok)) { w_irq_unlock(m); w_cancel_unwind(); }
+  q->f = w_current(); q->tok = &tok;
+  int real = W_IRQ_REAL(at);
+  w_irq_on += real;
+  if (real) w_nvic(W_NVIC_ON, at);
+  w_irq_unlock(m);
+  w_park_now();
+  w_wait_end();
+  bool stop = w_tok_fired(&tok) == W_CANCEL;
+  m = w_irq_lock();
+  if (stop) { if (real) w_nvic(W_NVIC_OFF, at); q->f = NULL; }
+  w_irq_on -= real;
+  w_irq_unlock(m);
+  if (stop) w_cancel_unwind();
+}
+/* `run` is the interrupt's handler from now on, in place of the one before;
+   NULL: it has none, and is off. */
+static void w_irq_set(uint32_t at, WClo *run, const char *where) {
+  WIrq *q = w_irq_of(at, where);
+  if (run) Clo_share(run);   /* it lives on after a panic here, and any task may raise it */
+  uint32_t m = w_irq_lock();
+  if (run && q->f) { w_irq_unlock(m); w_panic_c("a task waits for this interrupt, so it can have no handler", where); }
+  WClo *old = q->run;
+  q->run = run ? Clo_dup(run) : NULL;
+  bool came = run && q->came;
+  if (came) q->came = false;
+  if (W_IRQ_REAL(at)) {
+    w_irq_on += (run != NULL) - (old != NULL);
+    if (run || old) w_nvic(run ? W_NVIC_ON : W_NVIC_OFF, at);
+  }
+  w_irq_unlock(m);
+  if (came) w_irq_run(run);
+  if (old) Clo_drop(old);
+}
+W_RT void w_irq_handle(uint32_t at, WClo *run, const char *where) { w_irq_set(at, run, where); }
+W_RT void w_irq_off(uint32_t at, const char *where) { w_irq_set(at, NULL, where); }
 
 /* ---------- the runtime's own numbers ----------
    `limen_runtime_stats()`, for the metrics module's `runtime`: ten int64s
@@ -11258,29 +11409,77 @@ __attribute__((noreturn, noinline, cold)) W_RT void w_wasm_stack_over(void) {
 /* w_board_switch(save, to, limit): what the ABI has a call keep goes on this
    stack, whose pointer goes to *save, and the stack at `to` is the one we
    are on, down to `limit`: the processor stops a push below that
-   (limen_board.c, the fault handler). The limit is 0 while the pointer
-   changes, since either stack may be the lower one. */
+   (limen_board.c, the fault handler). psplim is 0 while the pointer
+   changes, since either stack may be the lower one; a processor without it
+   gets the 256 bytes from there as the first region of its memory
+   protection unit, which has no access to them (MPU_RBAR). */
 void w_board_switch(void **save, void *to, char *limit);
 void w_board_tramp(void);
+#ifdef __riscv
+/* (the guard is region 0 of the physical memory protection: pmpaddr0) */
+__asm__(
+  ".text\n.p2align 2\n"
+  ".globl w_board_switch\n.type w_board_switch, %function\nw_board_switch:\n"
+  "  addi sp, sp, -64\n"
+  "  sw ra, 0(sp)\n  sw s0, 4(sp)\n  sw s1, 8(sp)\n  sw s2, 12(sp)\n"
+  "  sw s3, 16(sp)\n  sw s4, 20(sp)\n  sw s5, 24(sp)\n  sw s6, 28(sp)\n"
+  "  sw s7, 32(sp)\n  sw s8, 36(sp)\n  sw s9, 40(sp)\n  sw s10, 44(sp)\n"
+  "  sw s11, 48(sp)\n"
+  "  sw sp, 0(a0)\n"
+  "  addi a2, a2, 255\n  srli a2, a2, 8\n  slli a2, a2, 6\n  ori a2, a2, 31\n"
+  "  csrw pmpaddr0, a2\n"
+  "  mv sp, a1\n"
+  "  lw ra, 0(sp)\n  lw s0, 4(sp)\n  lw s1, 8(sp)\n  lw s2, 12(sp)\n"
+  "  lw s3, 16(sp)\n  lw s4, 20(sp)\n  lw s5, 24(sp)\n  lw s6, 28(sp)\n"
+  "  lw s7, 32(sp)\n  lw s8, 36(sp)\n  lw s9, 40(sp)\n  lw s10, 44(sp)\n"
+  "  lw s11, 48(sp)\n"
+  "  addi sp, sp, 64\n"
+  "  ret\n"
+  ".size w_board_switch, . - w_board_switch\n"
+  ".globl w_board_tramp\n.type w_board_tramp, %function\nw_board_tramp:\n"
+  "  mv a0, s0\n  mv ra, zero\n  tail w_one_main\n"
+  ".size w_board_tramp, . - w_board_tramp\n");
+#else
 __asm__(
   ".syntax unified\n.text\n.thumb\n.p2align 2\n"
   ".globl w_board_switch\n.type w_board_switch, %function\n.thumb_func\nw_board_switch:\n"
+#if __ARM_ARCH < 7
+  "  push {r4-r7, lr}\n"
+  "  mov r4, r8\n  mov r5, r9\n  mov r6, r10\n  mov r7, r11\n  push {r4-r7}\n"
+  "  mov r3, sp\n  str r3, [r0]\n"
+#else
   "  push {r4-r11, lr}\n"
+#endif
 #ifdef __ARM_FP
   "  vpush {d8-d15}\n"
 #endif
+#if __ARM_ARCH >= 7
   "  str sp, [r0]\n"
+#endif
+#if __ARM_ARCH >= 8
   "  movs r3, #0\n  msr psplim, r3\n"
   "  mov sp, r1\n"
   "  msr psplim, r2\n"
+#else
+  "  ldr r3, =0xE000ED9C\n"
+  "  adds r2, #255\n  lsrs r2, r2, #8\n  lsls r2, r2, #8\n  adds r2, #16\n"
+  "  str r2, [r3]\n  dsb\n  isb\n"
+  "  mov sp, r1\n"
+#endif
 #ifdef __ARM_FP
   "  vpop {d8-d15}\n"
 #endif
+#if __ARM_ARCH < 7
+  "  pop {r4-r7}\n  mov r8, r4\n  mov r9, r5\n  mov r10, r6\n  mov r11, r7\n"
+  "  pop {r4-r7, pc}\n"
+#else
   "  pop {r4-r11, pc}\n"
+#endif
   ".size w_board_switch, . - w_board_switch\n"
   ".globl w_board_tramp\n.type w_board_tramp, %function\n.thumb_func\nw_board_tramp:\n"
-  "  mov r0, r4\n  mov lr, r5\n  b w_one_main\n"
+  "  mov r0, r4\n  mov lr, r5\n  ldr r3, =w_one_main\n  bx r3\n"
   ".size w_board_tramp, . - w_board_tramp\n");
+#endif
 static int w_one_over;   /* the fiber that ran last ended */
 __attribute__((noreturn, used)) void w_one_main(WFiber *f) {
   f->entry(f->arg);
@@ -11288,18 +11487,33 @@ __attribute__((noreturn, used)) void w_one_main(WFiber *f) {
   w_board_switch(&f->sp, w_one_worker.sched.sp, w_one_worker.sched.map);
   __builtin_unreachable();
 }
-#ifdef __ARM_FP
-#define W_FRAME_WORDS (16 + 9)
+/* how many words it has, and which are the two that matter: what the tramp
+   passes on, and where to go */
+#ifdef __riscv
+#define W_FRAME_WORDS 16
+#define W_FRAME_ARG 1
+#define W_FRAME_TO 0
 #else
-#define W_FRAME_WORDS 9
+#ifdef __ARM_FP
+#define W_FRAME_FP 16
+#else
+#define W_FRAME_FP 0
+#endif
+#define W_FRAME_WORDS (W_FRAME_FP + 9)
+#if __ARM_ARCH < 7
+#define W_FRAME_ARG 4   /* r4, after r8 to r11 */
+#else
+#define W_FRAME_ARG W_FRAME_FP
+#endif
+#define W_FRAME_TO (W_FRAME_WORDS - 1)
 #endif
 /* the frame w_board_switch finds on a stack nothing has run on: f->sp is its
    top, aligned to 16, and w_one_main starts with it aligned to 8 */
 static void w_one_frame(WFiber *f) {
   void **at = (void **)f->sp - W_FRAME_WORDS;
   memset(at, 0, sizeof(void *) * W_FRAME_WORDS);
-  at[W_FRAME_WORDS - 9] = f;                      /* r4 */
-  at[W_FRAME_WORDS - 1] = (void *)w_board_tramp;    /* pc */
+  at[W_FRAME_ARG] = f;
+  at[W_FRAME_TO] = (void *)w_board_tramp;
   f->sp = at;
 }
 #endif
@@ -11396,10 +11610,12 @@ static int w_one_resume(WFiber *f) { f->entry(f->arg); return 1; }
 /* fibers run in the order they became runnable */
 int64_t w_one_queued;
 W_RT void w_ready(WFiber *f) {
+  uint32_t m = w_mask();
   f->next = NULL;
   if (w_global_tail) w_global_tail->next = f; else w_global_head = f;
   w_global_tail = f;
   w_one_queued++;
+  w_unmask(m);
 }
 W_RT void w_park(void (*after)(void *), void *arg) {
   WWorker *w = &w_one_worker;
@@ -11415,8 +11631,10 @@ W_RT void w_park(void (*after)(void *), void *arg) {
 W_RT void w_prepare_park(void) { w_current()->park_state = W_PARKING; }
 W_RT void w_park_commit(void *p) {
   WFiber *f = (WFiber *)p;
+  uint32_t m = w_mask();
   if (f->park_state == W_PARKING) f->park_state = W_PARKED;
   else { f->park_state = W_RUNNING; w_ready(f); }   /* woken before it finished parking */
+  w_unmask(m);
 }
 W_RT void w_park_now(void) { w_park(w_park_commit, w_current()); }
 static void w_yield_after(void *p) { w_ready((WFiber *)p); }
@@ -11428,9 +11646,11 @@ static void w_step_aside(bool stays) {   /* there is one thread to stay on */
 }
 W_RT void w_yield(void) { w_step_aside(false); }
 W_RT void w_wake(WFiber *f) {
+  uint32_t m = w_mask();
   int old = f->park_state;
   f->park_state = W_NOTIFIED;
   if (old == W_PARKED) { f->park_state = W_RUNNING; w_ready(f); }
+  w_unmask(m);
 }
 /* Ring the timers that are due. Returns how long until the next, in ns, 0
    when one rang, or -1 when there is none. */
@@ -11452,6 +11672,7 @@ static int32_t w_one_every = 1024;   /* checks between looks at the clock: about
 static int64_t w_one_looked;
 W_RT void w_one_tick(void) {
   w_one_ticks = w_one_every;
+  if (w_in_handler()) return;
   if (w_tm_main.n == 0 || w_virtual) return;
   int64_t now = w_mono_ns(), d = now - w_one_looked;
   w_one_looked = now;
@@ -11469,6 +11690,15 @@ static int64_t w_one_run(const int32_t *done, int64_t until) {
     /* now and then the timers first, so tasks that never stop waking each
        other do not hold up a deadline */
     if (w_tm_main.n > 0 && !w_virtual && ++w->tick % W_GLOBAL_EVERY == 0) (void)w_one_timers();
+#ifdef LIMEN_BOARD
+    while (w_irq_cancels) {
+      uint32_t m = w_mask();
+      WChWait *c = w_irq_cancels;
+      w_irq_cancels = c->next;
+      w_unmask(m);
+      w_ch_wake(c);
+    }
+#endif
     WFiber *f = w_global_head;
     if (!f) {
       fflush(stdout);
@@ -11477,10 +11707,12 @@ static int64_t w_one_run(const int32_t *done, int64_t until) {
       if (d == 0) continue;
       return d;
     }
+    uint32_t m = w_mask();
     w_global_head = f->next;
     if (!f->next) w_global_tail = NULL;
     f->next = NULL;
     w_one_queued--;
+    w_unmask(m);
 #ifndef LIMEN_NO_TASKS
     if (f->start) f = f->start(f);
     if (!f->map && f != w_main_fiber) w_one_stack(f);
@@ -11512,6 +11744,26 @@ static void w_one_start(void) {
 #endif
   w_self_tls = &w_one_worker; w_stk_get()->self = &w_one_worker;
 }
+#ifdef LIMEN_BOARD
+/* Until an interrupt lets a task run, for d ns at the most when d is not
+   negative. One that comes after the look at the queue still ends the wfi:
+   masked, it waits its turn, and only then runs. */
+static void w_board_idle(int64_t d) {
+  int64_t end = d < 0 ? 0 : w_mono_ns() + d;
+  for (;;) {
+    if (d >= 0 && w_mono_ns() >= end) return;
+    uint32_t m = w_mask();
+    bool runs = w_global_head || w_irq_cancels;
+#ifdef __riscv
+    if (!runs) w_board_wfi();
+#else
+    if (!runs) __asm__ volatile("dsb\n\twfi" : : : "memory");
+#endif
+    w_unmask(m);
+    if (runs) return;
+  }
+}
+#endif
 W_RT void w_run(void (*entry)(void *), void *arg) {
   w_one_start();
   w_main_fiber = &w_one_main_;
@@ -11521,10 +11773,15 @@ W_RT void w_run(void (*entry)(void *), void *arg) {
   w_one_main_.sp = w_wasm_sp() - 1024;
 #elif !defined(LIMEN_NO_TASKS)
   {
-    uint32_t sp, limit;
-    __asm__ volatile("mrs %0, psp\nmrs %1, psplim" : "=r"(sp), "=r"(limit));
+    extern char __stack_limit[];   /* the linker script's */
+    uint32_t sp;
+#ifdef __riscv
+    __asm__ volatile("mv %0, sp" : "=r"(sp));
+#else
+    __asm__ volatile("mrs %0, psp" : "=r"(sp));
+#endif
     w_one_worker.sched.map = (char *)(uintptr_t)(sp - LIMEN_BOARD_SCHED_STACK);
-    w_one_main_.map = (char *)(uintptr_t)limit;
+    w_one_main_.map = __stack_limit;
     w_one_main_.sp = (void *)(uintptr_t)((sp - LIMEN_BOARD_SCHED_STACK) & ~15u);
     w_one_frame(&w_one_main_);
   }
@@ -11533,6 +11790,9 @@ W_RT void w_run(void (*entry)(void *), void *arg) {
   for (;;) {
     int64_t d = w_one_run(NULL, 0);
     if (d == 0) break;
+#ifdef LIMEN_BOARD
+    if (d > 0 || w_irq_on > 0) { w_board_idle(d); continue; }
+#endif
     if (d < 0) w_fatal_c("all tasks are blocked (deadlock)", "every task is waiting");
     struct timespec ts = { (time_t)(d / 1000000000), (long)(d % 1000000000) };
     nanosleep(&ts, NULL);

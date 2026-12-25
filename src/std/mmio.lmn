@@ -39,6 +39,9 @@ foreign "limen" {
     fn limen_mmio_done(b: Bytes)
     fn limen_mmio_feed(at: UInt32, v: UInt32)
     fn limen_mmio_writes(at: UInt32) -> Bytes
+    fn limen_irq_wait(at: UInt32)
+    fn limen_irq_off(at: UInt32)
+    fn limen_irq_raise(at: UInt32)
 }
 
 // A register that is read and written. `T` is a `UInt8`, `UInt16` or
@@ -134,6 +137,79 @@ pub fn writes[T](self: WriteReg[T]) -> List[T] {
         out.push(v)
     }
     out
+}
+
+// ---------- interrupts ----------
+
+// What a device asks for attention with, declared in the chip by its number:
+//
+//     chip Rp2350 {
+//         uart0: Uart at 0x4007_0000,
+//         uart0_irq: Interrupt at 33,
+//     }
+//
+// A task waits for it with `wait`, or it has a handler (`handle`). A test
+// takes one of its own, `irq: virtual mmio.Interrupt`, and says when it
+// comes (`raise`).
+pub struct Interrupt {
+    at: Mmio,
+}
+
+// Waits until the interrupt comes. Other tasks run meanwhile, and the
+// processor sleeps when none has anything to do.
+//
+//     fn receive(u: Uart, irq: mmio.Interrupt) -> UInt8 {
+//         while u.state.read().empty { irq.wait() }
+//         u.data.read().to_uint8()
+//     }
+//
+// The interrupt is off once it has come, and on again in the next `wait`,
+// so there is time to do what the device asks for. A device that still asks
+// then ends that wait at once, so look at the device itself in a loop, as
+// above. One task at a time can wait for an interrupt.
+pub fn wait(self: Interrupt) {
+    let at: UInt32 = mmio_at(self)
+    limen_irq_wait(at)
+}
+
+// Runs `run` each time the interrupt comes, from now on. It runs in the
+// interrupt itself, a moment after the device asks and whatever a task is
+// doing, so it is for what cannot wait for the tasks: taking a byte before
+// the next one arrives.
+//
+//     let bytes: Chan[UInt8] = channel(64)
+//     irq.handle(|| {
+//         while !u.state.read().empty {
+//             select {
+//                 bytes.send(u.data.read().to_uint8()) => {},
+//                 _ => {},    // nobody took the last 64: this one is lost
+//             }
+//         }
+//     })
+//     while let Some(b) = bytes.recv() { ... }
+//
+// The compiler checks that `run`, with all it calls, takes no memory and
+// waits for nothing (E0171). It works with numbers, structs and enums of
+// them, registers, an `Atomic`, and channels in a `select` that has a `_`.
+// It has to leave the device with nothing to ask for, or it runs again at
+// once. A panic in it ends the program.
+pub fn handle(self: Interrupt, run: fn()) {
+    let at: UInt32 = mmio_at(self)
+    let done: () = mmio_handle(at, run)
+    done
+}
+
+// Turns the interrupt off, and forgets its handler.
+pub fn off(self: Interrupt) {
+    let at: UInt32 = mmio_at(self)
+    limen_irq_off(at)
+}
+
+// Makes the interrupt come now, as its device would: in a test, or for one
+// of the numbers a chip keeps for its programs.
+pub fn raise(self: Interrupt) {
+    let at: UInt32 = mmio_at(self)
+    limen_irq_raise(at)
 }
 
 // ---------- addresses, and hardware that reaches memory ----------

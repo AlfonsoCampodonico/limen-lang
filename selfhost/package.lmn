@@ -27,15 +27,20 @@
 //     id = "com.example.todo"
 //     icon = "icon.png"
 //
-// Only the subset of TOML a manifest needs is read: tables, strings,
-// string arrays and inline tables. Every problem is E0321, at the place in
-// the file, except an edition newer than this compiler knows, or a `limen`
+//     [board.nucleo]
+//     cpu = "cortex-m4"
+//     ...
+//
+// Every problem is E0321, at the place in the file (tables.lmn reads the
+// TOML), except an edition newer than this compiler knows, or a `limen`
 // release later than this one (E0327).
 use ast
+use board
 use diag
 use hex
 use paths
 use release
+use tables
 use text
 
 pub struct Manifest {
@@ -61,6 +66,8 @@ pub struct Manifest {
     pub pkg_caps: List[(Str, List[Str], ast.Span)],
     // the [app] table
     pub app: App,
+    // the [board.NAME] tables
+    pub boards: List[board.Board],
 }
 
 // What [app] says of the program as an app of a phone (selfhost/bundle.lmn):
@@ -153,266 +160,27 @@ pub fn cap_grants() -> List[Str] {
     ["net", "fs", "listen", "stdout", "stderr", "clock", "rand", "stdin", "env", "exec", "signals", "ui", "mmio"]
 }
 
-// ---------- the TOML subset ----------
-
-pub enum Value {
-    VStr(Str),
-    VArr(List[Str]),
-    VTable(List[(Str, Value)]),
-}
-
-// A table of the file: its name ("" for the keys before the first header),
-// whether it was written [[name]], its header's span, and its keys.
-pub struct Table {
-    pub name: Str,
-    pub array: Bool,
-    pub span: ast.Span,
-    pub keys: List[Key],
-}
-
-pub struct Key {
-    pub name: Str,
-    pub value: Value,
-    // from the key to the end of its value
-    pub span: ast.Span,
-}
-
-// The reader's place in the text.
-struct Reader {
-    src: Str,
-    bytes: List[Int],
-    pos: Int,
-    file: Int,
-}
-
-type Read[T] = Result[(T, Reader), diag.Diag]
-
-fn peek(self: Reader) -> Int {
-    self.bytes.get(self.pos) ?? 0
-}
-
-fn at(self: Reader, c: Str) -> Bool {
-    self.peek() == c.bytes()[0]
-}
-
-fn more(self: Reader) -> Bool {
-    self.pos < self.bytes.len()
-}
-
-fn step(self: Reader) -> Reader {
-    { self with pos: self.pos + 1 }
-}
-
-fn span(self: Reader, lo: Int, hi: Int) -> ast.Span {
-    ast.Span { file: self.file, lo, hi }
-}
-
-// An error at byte `lo`, one byte wide (none at the end of the file).
-fn fail(self: Reader, lo: Int, message: Str) -> diag.Diag {
-    diag.error("E0321", self.span(lo, self.bytes.len().min(lo + 1)), message)
-}
-
-fn is_space(c: Int) -> Bool {
-    c == 32 || c == 9 || c == 13
-}
-
-fn is_key_char(c: Int) -> Bool {
-    (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 45
-}
-
-// Past spaces and tabs on this line.
-fn skip_spaces(self: Reader) -> Reader {
-    let mut r = self
-    while is_space(r.peek()) {
-        r = r.step()
-    }
-    r
-}
-
-fn skip_comment(self: Reader) -> Reader {
-    let mut r = self
-    while r.more() && !r.at("\n") {
-        r = r.step()
-    }
-    r
-}
-
-// Past blank space, newlines and comments.
-fn skip_blank(self: Reader) -> Reader {
-    let mut r = self
-    while true {
-        if is_space(r.peek()) || r.at("\n") {
-            r = r.step()
-        } else if r.at("#") {
-            r = r.skip_comment()
-        } else {
-            break
-        }
-    }
-    r
-}
-
-// Nothing but a comment may follow on the line.
-fn end_line(self: Reader) -> Result[Reader, diag.Diag] {
-    let mut r = self.skip_spaces()
-    if r.at("#") {
-        r = r.skip_comment()
-    }
-    if r.more() && !r.at("\n") {
-        return Err(r.fail(r.pos, "expected the end of the line"))
-    }
-    Ok(r)
-}
-
-fn key(self: Reader) -> Read[Str] {
-    let lo = self.pos
-    let mut r = self
-    while r.more() && is_key_char(r.peek()) {
-        r = r.step()
-    }
-    if r.pos == lo {
-        return Err(r.fail(lo, "expected a key"))
-    }
-    Ok((r.src.slice(lo, r.pos), r))
-}
-
-fn string(self: Reader) -> Read[Str] {
-    if !self.at("\"") {
-        return Err(self.fail(self.pos, "expected a string in double quotes"))
-    }
-    let mut r = self.step()
-    let mut out: List[Str] = []
-    while !r.at("\"") {
-        if !r.more() || r.at("\n") {
-            return Err(r.fail(r.pos, "unterminated string"))
-        }
-        if r.at("\\") {
-            r = r.step()
-            let c = if r.at("\"") {
-                "\""
-            } else if r.at("\\") {
-                "\\"
-            } else if r.at("n") {
-                "\n"
-            } else {
-                return Err(r.fail(r.pos, "unknown escape"))
-            }
-            out.push(c)
-        } else {
-            out.push(r.src.slice(r.pos, r.pos + 1))
-        }
-        r = r.step()
-    }
-    Ok((out.join(""), r.step()))
-}
-
-fn value(self: Reader) -> Read[Value] {
-    let r = self.skip_spaces()
-    if r.at("\"") {
-        let (s, r) = r.string()?
-        Ok((VStr(s), r))
-    } else if r.at("[") {
-        let mut r = r.step().skip_blank()
-        let mut items: List[Str] = []
-        while !r.at("]") {
-            let (s, next) = r.string()?
-            items.push(s)
-            r = next.skip_blank()
-            if r.at(",") {
-                r = r.step().skip_blank()
-            } else if !r.at("]") {
-                return Err(r.fail(r.pos, "expected `,` or `]`"))
-            }
-        }
-        Ok((VArr(items), r.step()))
-    } else if r.at("\{") {
-        let mut r = r.step().skip_spaces()
-        let mut fields: List[(Str, Value)] = []
-        while !r.at("\}") {
-            let (k, next) = r.key()?
-            r = next.skip_spaces()
-            if !r.at("=") {
-                return Err(r.fail(r.pos, "expected `=`"))
-            }
-            let (v, next) = r.step().value()?
-            fields.push((k, v))
-            r = next.skip_spaces()
-            if r.at(",") {
-                r = r.step().skip_spaces()
-            } else if !r.at("\}") {
-                return Err(r.fail(r.pos, "expected `,` or `\}`"))
-            }
-        }
-        Ok((VTable(fields), r.step()))
-    } else {
-        Err(r.fail(r.pos, "expected a string, an array or an inline table"))
-    }
-}
-
-pub fn tables(file: Int, src: Str) -> Result[List[Table], diag.Diag] {
-    let mut r = Reader { src, bytes: src.bytes(), pos: 0, file }
-    let mut done: List[Table] = []
-    let mut cur = Table { name: "", array: false, span: r.span(0, 0), keys: [] }
-    r = r.skip_blank()
-    while r.more() {
-        if r.at("[") {
-            let lo = r.pos
-            r = r.step()
-            let array = r.at("[")
-            if array {
-                r = r.step()
-            }
-            let (name, next) = r.key()?
-            r = next
-            if !r.at("]") {
-                return Err(r.fail(r.pos, "expected `]`"))
-            }
-            r = r.step()
-            if array {
-                if !r.at("]") {
-                    return Err(r.fail(r.pos, "expected `]]`"))
-                }
-                r = r.step()
-            }
-            // the keys before the first header make a table only if any
-            if cur.name != "" || !cur.keys.is_empty() {
-                done.push(cur)
-            }
-            cur = Table { name, array, span: r.span(lo, r.pos), keys: [] }
-            r = r.end_line()?
-        } else {
-            let lo = r.pos
-            let (name, next) = r.key()?
-            r = next.skip_spaces()
-            if !r.at("=") {
-                return Err(r.fail(r.pos, "expected `=`"))
-            }
-            let (value, next) = r.step().value()?
-            let span = next.span(lo, next.pos)
-            r = next.end_line()?
-            cur.keys.push(Key { name, value, span })
-        }
-        r = r.skip_blank()
-    }
-    if cur.name != "" || !cur.keys.is_empty() {
-        done.push(cur)
-    }
-    Ok(done)
-}
-
 // ---------- the manifest ----------
 
 // The manifest in `src`, read from `path`, file number `file`.
 pub fn parse(file: Int, path: Str, src: Str) -> Result[Manifest, diag.Diag] {
     let dir = paths.dirname(path)
     let bad = |span: ast.Span, message: Str| diag.error("E0321", span, message)
-    let mut m = Manifest { name: "", path, modules: [], deps: [], grants: [], tests: [], trust: [], embed_roots: [], pkg_caps: [], app: no_app() }
+    let mut m = Manifest { name: "", path, modules: [], deps: [], grants: [], tests: [], trust: [], embed_roots: [], pkg_caps: [], app: no_app(), boards: [] }
     let mut has_roots = false
-    for t in tables(file, src)? {
+    for t in tables.read(file, src)? {
+        if t.name.starts_with("board.") && !t.array {
+            let b = board.described(t)?
+            if m.boards.any(|o| o.name == b.name) {
+                return Err(bad(t.span, "[{t.name}] is there twice"))
+            }
+            m = { m with boards: m.boards + [b] }
+            continue
+        }
         let known = t.name == "" || ["package", "dependencies", "grants", "test", "trust", "caps", "embed", "app"].contains(t.name)
         if t.array || !known {
             let header = if t.array { "[[{t.name}]]" } else { "[{t.name}]" }
-            return Err(bad(t.span, "unknown table {header}; limen.toml has [package], [grants], [test], [dependencies], [caps], [trust], [embed] and [app]"))
+            return Err(bad(t.span, "unknown table {header}; limen.toml has [package], [grants], [test], [dependencies], [caps], [trust], [embed], [app] and [board.NAME]"))
         }
         for k in t.keys {
             m = match (t.name, k.value) {
@@ -513,7 +281,7 @@ pub fn parse(file: Int, path: Str, src: Str) -> Result[Manifest, diag.Diag] {
 // the package, so what this compiler does not know there is skipped; only
 // embed roots are refused, since only the program can declare them.
 pub fn parse_package(name: Str, file: Int, path: Str, src: Str) -> Result[Package, diag.Diag] {
-    let all = tables(file, src)?
+    let all = tables.read(file, src)?
     if let Some(t) = all.find(|t| t.name == "embed" && !t.array) {
         return Err(diag.error("E0321", t.span, "dependency `{name}` declares embed roots in its limen.toml; only the program's own limen.toml can").note("a dependency embeds only files of its own directory; remove its [embed] table"))
     }
@@ -619,7 +387,7 @@ fn check_caps(name: Str, caps: List[Str], span: ast.Span) -> Result[(), diag.Dia
 // `name = { path = "DIR", caps = [...] }` or `name = { git = "URL", tag = "v1" }`
 // in a limen.toml in `dir`. Of a package's own limen.toml (not `own`) only
 // where the dependency comes from counts.
-fn dependency(name: Str, value: Value, span: ast.Span, dir: Str, own: Bool) -> Result[Dep, diag.Diag] {
+fn dependency(name: Str, value: tables.Value, span: ast.Span, dir: Str, own: Bool) -> Result[Dep, diag.Diag] {
     let bad = |message: Str| diag.error("E0321", span, message)
     if name == "std" {
         return Err(bad("`std` names the standard library; a dependency needs another name"))
@@ -685,7 +453,7 @@ fn dependency(name: Str, value: Value, span: ast.Span, dir: Str, own: Bool) -> R
 }
 
 // The string field `f` of a dependency, if it has one.
-fn text_field(fields: List[(Str, Value)], f: Str, span: ast.Span) -> Result[Option[Str], diag.Diag] {
+fn text_field(fields: List[(Str, tables.Value)], f: Str, span: ast.Span) -> Result[Option[Str], diag.Diag] {
     match fields.find(|x| x.0 == f) {
         Some((_, VStr(v))) => Ok(Some(v)),
         Some(_) => Err(diag.error("E0321", span, "`{f}` is a string")),
@@ -741,7 +509,7 @@ fn app_id_ok(id: Str) -> Bool {
 }
 
 // A line of [grants]: its (kind, value) pairs.
-fn grant(kind: Str, v: Value, span: ast.Span, dir: Str, before: List[(Str, Str)]) -> Result[List[(Str, Str)], diag.Diag] {
+fn grant(kind: Str, v: tables.Value, span: ast.Span, dir: Str, before: List[(Str, Str)]) -> Result[List[(Str, Str)], diag.Diag] {
     let bad = |message: Str| diag.error("E0321", span, message)
     if !grant_kinds().contains(kind) {
         let kinds = grant_kinds().join(", ")
@@ -753,7 +521,7 @@ fn grant(kind: Str, v: Value, span: ast.Span, dir: Str, before: List[(Str, Str)]
     let values = match v {
         VStr(s) => [s],
         VArr(items) => items,
-        VTable(_) => {
+        _ => {
             return Err(bad("a grant is a string or a list of strings"))
         },
     }

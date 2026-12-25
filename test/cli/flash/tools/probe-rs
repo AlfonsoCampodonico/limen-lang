@@ -1,0 +1,5 @@
+#!/bin/sh
+# Stands in for probe-rs, the same way, with NO_PROBE.
+[ "$1" = --version ] && exit 0
+echo "probe-rs $1 $2 $3${4:+ $(basename "$4")}" >> said
+[ -z "$NO_PROBE" ] || { echo "Error: No connected probes were found." >&2; exit 1; }

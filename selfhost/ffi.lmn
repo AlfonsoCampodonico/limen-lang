@@ -320,6 +320,9 @@ fn runtime_fns() -> List[(Str, List[CTy], CTy)] {
         ("limen_mmio_done", [Bytes], Unit),
         ("limen_mmio_feed", [Fixed(false, 32), Fixed(false, 32)], Unit),
         ("limen_mmio_writes", [Fixed(false, 32)], Bytes),
+        ("limen_irq_wait", [Fixed(false, 32)], Unit),
+        ("limen_irq_off", [Fixed(false, 32)], Unit),
+        ("limen_irq_raise", [Fixed(false, 32)], Unit),
         ("limen_fuzz", [Int, Bytes], Int),
         ("limen_fuzz_bytes", [Int, Int], Bytes),
     ]

@@ -263,7 +263,7 @@ pub struct ObjectMeta {
 | `@encode`, `@decode` | a function with a body that is not a method, at most one of the two | the function converts a type to (`@encode`) or from (`@decode`) its representation in json, yaml, sql and protobuf (section 19, json); no arguments |
 | `@const` | a function with a body, no parameters and no type parameters, that is not `main` | the compiler runs it, and a call gives the value it had (section 14); no arguments |
 | `@export` | a function with a body that is not a method | a WebAssembly build makes the function callable from JavaScript (section 17, WebAssembly); no arguments. Elsewhere it changes nothing |
-| `@os("linux", ...)`, `@arch("arm64", ...)` | a function or method, struct, enum, interface, test, bench or fuzz test, or a `foreign` block | the platforms the item is for: systems of `linux`, `macos`, `wasi` and `bare`, processors of `x86_64`, `arm64`, `wasm32` and `arm32`, each named at most once; another word is E0128 (Platforms, below) |
+| `@os("linux", ...)`, `@arch("arm64", ...)` | a function or method, struct, enum, interface, test, bench or fuzz test, or a `foreign` block | the platforms the item is for: systems of `linux`, `macos`, `wasi` and `bare`, processors of `x86_64`, `arm64`, `wasm32`, `arm32` and `riscv32`, each named at most once; another word is E0128 (Platforms, below) |
 | `@derive(name, ...)` | a struct or an enum, not a C struct | what the compiler checks or writes for the type (Derive, below): `eq`, `ord`, `hash`, `show`, `default`, `shape`, at least one, each at most once (E0128); another name is E0131 |
 
 A use of a deprecated item from another file than the one that declares it is warning W0003, "`load` is deprecated: use load_all", at the name as written: a call or a function used as a value, a type in a signature, a struct literal or pattern, a field read or set, a method call, a variant built or matched, an interface as a bound or `dyn`, an alias. Each written use is reported once. Uses inside the declaring file are not reported, so a module can keep using what it retires; `limen check --json` carries the warning like any other, and the program builds and runs the same.
@@ -297,9 +297,9 @@ fn backend() -> Str {
 }
 ```
 
-- `@os` names systems, `linux`, `macos`, `wasi`, `bare` and `ios`; `@arch` names processors, `x86_64`, `arm64`, `wasm32` and `arm32`. WebAssembly is the system `wasi` on the processor `wasm32`, a microcontroller is `bare`, no system at all, on `arm32`, and none of these goes with another: `@os("wasi")` alone says it, and `@arch("arm64")` is for Linux, macOS and iOS, which has no other processor. An app in the simulator is on `ios` too. An item with both is for those systems on those processors. An item with neither is for every platform. On a `foreign` block they apply to each declaration in it, which may narrow them with its own.
+- `@os` names systems, `linux`, `macos`, `wasi`, `bare` and `ios`; `@arch` names processors, `x86_64`, `arm64`, `wasm32`, `arm32` and `riscv32`. WebAssembly is the system `wasi` on the processor `wasm32`, a microcontroller is `bare`, no system at all, on `arm32` or `riscv32`, and none of these goes with another: `@os("wasi")` alone says it, and `@arch("arm64")` is for Linux, macOS and iOS, which has no other processor. An app in the simulator is on `ios` too. An item with both is for those systems on those processors. An item with neither is for every platform. On a `foreign` block they apply to each declaration in it, which may narrow them with its own.
 - A method without its own is for the platforms of its receiver's type.
-- `platform.os` and `platform.arch` are the platform the program is built for, values of the prelude's `enum Os { Linux, MacOS, Wasi, Bare, Ios }` and `enum Arch { X86_64, Arm64, Wasm32, Arm32 }`. A local variable or module named `platform` hides them.
+- `platform.os` and `platform.arch` are the platform the program is built for, values of the prelude's `enum Os { Linux, MacOS, Wasi, Bare, Ios }` and `enum Arch { X86_64, Arm64, Wasm32, Arm32, Riscv32 }`. A local variable or module named `platform` hides them.
 - **Checking.** Every platform's code is checked, whatever machine the compiler runs on. An item is used (called, named as a type, built, matched, a method called) only in code that runs on no other platforms than it is for: an item marked the same or narrower, or a branch that only runs there. The branches that narrow are the `then` of an `if` whose condition is `platform.os == V` or `!=`, or `platform.arch` compared the same way, or such comparisons joined with `&&` (any other part of the `&&` changes nothing), with `!` before it swapping the two; the `else` of such an `if` when the whole condition is one comparison; and each arm of a `match platform.os` or `match platform.arch`, for the variants its pattern names (`_` and a name: those the arms before it left). Another use is E0160, at the use.
 - **One declaration per platform.** A function may be declared more than once when the declarations' platforms do not overlap. They have the same signature (E0161), so a call made where several of them can run is checked against any one; a call is fine where the platforms it runs on are all covered by one of them or another. Any other name declared twice is E0106 as before.
 - **Building.** A build keeps the items for the platform it is made for, the machine `limen` runs on or the one `limen build --target` names (section 17), and leaves the rest out, as if they were not written; in a narrowed branch or arm that cannot run there, the code is left out too (it would panic, and never runs). So a program uses a foreign function that only one system's C library has without failing to link on the other. `limen run`, `test` and `eval` build the same way. `limen check`, the editor and `limen caps` see every platform's items; `limen caps` says which platforms a function is for. A test or bench for other platforms is not run, and `limen test` says it was skipped.
@@ -484,6 +484,53 @@ test "waits, then writes" (u: virtual Uart) {
 
 - `limen gen CHIP.svd` writes these declarations from the file a chip's maker describes it in (section 17, Tools).
 - **The addresses are trusted.** A wrong one reaches another device, or none, which stops the program. So the declarations of a dependency count as C does: it needs a line in `[trust] foreign` to declare a device or a chip (E0320, section 18).
+
+### Interrupts
+
+A device calls for the processor's attention with an interrupt. A `chip` names the ones the program uses, each `at` its number in the chip's datasheet, and `root.chip` gives them as it gives devices: capabilities, of the type `mmio.Interrupt`.
+
+```
+chip Rp2350 {
+    uart0: Uart at 0x4007_0000,
+    uart0_irq: Interrupt at 33,
+}
+
+fn receive(u: Uart, irq: mmio.Interrupt) -> UInt32 {
+    while u.state.read().empty { irq.wait() }
+    u.data.read()
+}
+```
+
+- **`irq.wait()`** lets the other tasks run until the interrupt comes, and the processor sleeps when none has anything to do. It is off again before `wait` returns, so that the device can be served without hurry, and on at the next `wait`. An interrupt that came before the call counts, once however often it came, so `wait` may return with nothing new to see: ask the device, in a loop, as above. One task at a time can wait for an interrupt.
+- **`irq.handle(|| { ... })`** is for a device that cannot wait for a task to have its turn. The function runs each time the interrupt comes, at once, in the middle of whatever a task is doing. `irq.off()` ends it.
+
+```
+irq.handle(|| {
+    while !u.state.read().empty {
+        select {
+            bytes.send(u.data.read()) => {},
+            _ => { let _ = lost.add(1) },
+        }
+    }
+})
+while let Some(b) = bytes.recv() { ... }
+```
+
+- **What a handler can do.** Since a task may be taking memory just then, a handler takes none, and since every task stands still, it waits for nothing. It uses registers, numbers, enums and structs of these, `Atomic`s, and channels, in a `select` with a `_`; what it cannot use is E0171: a `Str`, a list, `root.stdout`, a task, `irq.wait()`. The compiler looks through all the functions a handler calls, so what it calls must be known: the function is written in the call, or is one the program names, and one it was given as a value is refused. This is checked in every program, for a computer too.
+- A panic in a handler ends the program, also under a `catch` in the task it interrupts, and so does a stack deeper than 4 KB. One handler does not interrupt another.
+- **`irq.raise()`** has the interrupt come, as the device would. A test takes an interrupt of its own, on a computer too, and raises it:
+
+```
+test "takes what comes" (u: virtual Uart, irq: virtual mmio.Interrupt) {
+    let bytes = listen(u, irq)
+    u.state.feed([State.from_bits(0), State.from_bits(16)])
+    u.data.feed([65])
+    irq.raise()
+    assert_eq(bytes.recv(), Some(65.to_uint32()))
+}
+```
+
+- Two fields of a chip cannot have one number, and a number the board has not is an error when the program is built for it (E0170).
 
 ### Units of measure
 
@@ -2657,7 +2704,8 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0167 | a number written for a field of a `bits` type that has more bits than the field |
 | E0168 | an error set, `A \| B`, with a member that is not an error known by name, two types of one name, or more than 16 members (section 4) |
 | E0169 | something a microcontroller has not, in a program for one (section 17, Microcontrollers), or `root.chip` in a program for a computer |
-| E0170 | a `device` or `chip` that is not one: a register that overlaps another, is not at a multiple of its size or is of a type a register cannot hold; or a device used as a struct (section 4, Devices) |
+| E0170 | a `device` or `chip` that is not one: a register that overlaps another, is not at a multiple of its size or is of a type a register cannot hold; or a device used as a struct; or an interrupt whose number is taken or that the board has not (section 4, Devices, Interrupts) |
+| E0171 | a function that runs in an interrupt and takes memory, waits, or calls what is not known where it is given (section 4, Interrupts) |
 | E0201 | type mismatch |
 | E0202 | misuse of `?` |
 | E0203 | `if` without `else` produces a value |
@@ -2844,7 +2892,11 @@ upat       = "_" | IDENT | tuplepat ;
   | `ios-simulator` | an app for the iPhone and iPad simulators, on a Mac with Xcode (Apps for iOS, below) |
   | `wasi-wasm32` | a WebAssembly module: a library for JavaScript when the program has `@export` functions, or else a command (WebAssembly, below) |
   | `rp2350` | a program for the RP2350, the chip of the Raspberry Pi Pico 2, with no operating system (Microcontrollers, below) |
+  | `rp2350-riscv` | the same for the RISC-V processors that chip has besides its Arm ones |
+  | `rp2040` | the same for the RP2040, the chip of the first Raspberry Pi Pico |
   | `qemu-m33` | the same for the board QEMU has with that processor, a Cortex-M33, to try and test programs on |
+  | `qemu-rv32` | the same for a RISC-V board of QEMU's, with the RP2350's memory |
+  | the name of a `[board.NAME]` | a program for that board, described in limen.toml (Microcontrollers, below) |
 
   A container platform's names mean the same targets: `linux/arm64`, `linux/amd64`, `linux-amd64`. The C is compiled with [Zig](https://ziglang.org)'s C compiler, `zig cc`, which has every target's C library in it, so `zig` on the PATH (`brew install zig`) is all it needs; on a Mac, `macos-arm64` uses the Mac's own `cc`. `LIMEN_TARGET_CC` names another compiler and its flags instead (`LIMEN_TARGET_CC=aarch64-linux-gnu-gcc`). `CC` and `LIMEN_OPENSSL` are for this machine and are not used. The static targets allocate with [mimalloc](https://github.com/microsoft/mimalloc) (MIT license), which the compiler has in it and links in place of the C library's allocator, for the C libraries a program links too; it adds about 120 KB to a program, and its `MIMALLOC_` environment variables work. With `LIMEN_TARGET_CC` a program has the allocator of that compiler's C library. `--dev`, `--profile` and `--emit-c` work with a target; `LIMEN_BACKEND=native` does too.
 
@@ -2869,16 +2921,59 @@ upat       = "_" | IDENT | tuplepat ;
   ```
 
   A client that checks servers against the public certificate authorities needs their certificates in the image too, which `scratch` has not: `gcr.io/distroless/static` and `alpine` do. The first build for a target also builds its C library, and takes 20 to 30 seconds.
-- **Microcontrollers.** `limen build --target rp2350 blink.lmn` makes a program that is all the chip runs, with nothing but Zig installed: `blink.uf2`, which a Pico 2 takes as a file (hold BOOTSEL while plugging it in, and copy the file to the drive that appears), and `blink.elf`, for a debugger. It says how much flash and RAM the program takes: hello world is about 45 KB of the 4 MB, and 10 KB of the 520.
+- **Microcontrollers.** `limen build --target rp2350 blink.lmn` makes a program that is all the chip runs, with nothing but Zig installed: `blink.uf2`, which a Pico 2 takes as a file (hold BOOTSEL while plugging it in, and copy the file to the drive that appears), and `blink.elf`, for a debugger. It says how much flash and RAM the program takes: hello world is about 45 KB of the 4 MB, and 10 KB of the 520. With `--target rp2040` the program is for the first Pico, whose chip has 264 KB of RAM. The RP2350 has two Arm processors and two RISC-V ones, and starts whichever pair the program is for: `--target rp2350-riscv` makes it for the second, which calculate `Float`s in code, not with instructions.
 
   The language is the same, with reference counting, panics that `catch` stops, and tasks: `group`, channels, `select`, timers and `Shared` run on one thread, one task at a time, and a task goes on until it waits. A program that starts none does not carry their code. What differs:
 
   - **Root.** `root.stdout`, `stderr`, `stdin`, `clock`, `rand` and `foreign` are there. A use of `root.net`, `fs`, `listen`, `exec`, `env`, `signals` or `ui` is E0169, at the use, since there is nothing on a board for it. No one starts the program with `--grant`, so the `foreign` line of `[grants]` in limen.toml is built in. SQLite and TLS are not there.
   - **Devices.** `root.chip` has the devices of the `chip` the program declares, each a capability (section 4, Devices).
-  - **The console.** On the Pico 2 it is the serial port on GPIO 0 (send, pin 1) and GPIO 1 (receive, pin 2), at 115200 baud, for stdout, stderr and stdin alike.
-  - **The clock.** `sleep` and timers are exact to about a millisecond. A Pico 2 has no calendar: `now_ms()` counts from when it started, as if that had been 1970.
-  - **Memory.** The heap is the RAM the program's variables leave, less 32 KB for the main stack and 2 KB for interrupts; each other task has a stack of 8 KB, taken from the heap when it first runs. Running out of heap ends the program with `panic: out of memory`, and a stack that is too deep ends it with `panic: stack overflow`: the processor checks every push.
+  - **The console.** On a Pico, the first or the second, it is the serial port on GPIO 0 (send, pin 1) and GPIO 1 (receive, pin 2), at 115200 baud, for stdout, stderr and stdin alike.
+  - **The clock.** `sleep` and timers are exact to about a millisecond. A Pico has no calendar: `now_ms()` counts from when it started, as if that had been 1970.
+  - **The first Pico's processor**, a Cortex-M0+, has no instructions for `Float`s, for a division, or for 64 bits at once: the program has code that does it, and is slower at them. The C library in Zig is not written for it, so the first build puts one that is in the build cache, from Zig's own and a few files of Limen's. The chip has no random number generator either: `root.rand` is made of a bit that follows its ring oscillator, which will do for a game or a delay and not for a key.
+  - **Memory.** The heap is the RAM the program's variables leave, less 32 KB for the main stack and 4 KB for interrupts; each other task has a stack of 8 KB, or of 16 on RISC-V, where a panic takes more of it, taken from the heap when it first runs. Running out of heap ends the program with `panic: out of memory`, and a stack that is too deep ends it with `panic: stack overflow`: the RP2350's Arm processors check every push, and the others stop a program that writes to the last few hundred bytes of a stack.
   - **The end.** A panic no one catches prints what it prints everywhere. After it, or when `main` returns, the chip waits to be reset.
+
+  - **Running it here.** `limen run --target qemu-m33 app.lmn -- ARGS` builds a program and runs it in [QEMU](https://www.qemu.org) (`brew install qemu`, `apt install qemu-system-arm`), on a board with the RP2350's processor and memory, or on one with a RISC-V processor with `--target qemu-rv32` (`apt install qemu-system-riscv`, or `qemu-system-misc` where there is no such package): its console is the terminal, and its exit status the command's. `limen test --target qemu-m33`, with a FILE or for the whole project, runs each test that way, so `@os("bare")` code is tested with no board. Tests that take a real `Fs`, `Net` or `Env` are skipped, and said to be; `--bench` and `--fuzz` are refused. The chip's own devices are not there: a test takes them as `virtual` ones (section 4, Devices).
+
+  - **Putting it on the board.** `limen flash --target rp2350 app.lmn` builds a program and puts it on the board that is plugged in, where it starts. A chip with a UF2 bootloader is found by the drive it appears as (a Pico with BOOTSEL held while it is plugged in); `--drive DIR` says where the drive is when it is not under `/Volumes`, `/media` or `/run/media`, or when there are several, and a drive that says it is another chip's is refused. With no drive, a Pico's program goes with [picotool](https://github.com/raspberrypi/picotool), and one for a board with a debug probe with [probe-rs](https://probe.rs), when they are installed.
+
+  - **A board of your own.** For another chip with a Cortex-M0+, M3, M4, M7 or M33, `[board.NAME]` in the program's limen.toml says what it is, and `--target NAME` builds for it:
+
+  ```
+  [board.netduino]                 # an STM32F405
+  cpu = "cortex-m4"
+  clock = 16_000_000
+  interrupts = 82
+  flash = { at = 0x0800_0000, size = "1 MB" }
+  ram = { at = 0x2000_0000, size = "128 KB" }
+  console = { send = 0x4001_1004, receive = 0x4001_1004, status = 0x4001_1000, ready = 0x80, received = 0x20 }
+  setup = [
+      { set = 0x4002_3830, bits = 0x1 },          # GPIOA is on
+      { set = 0x4002_3844, bits = 0x10 },         # and USART1
+      { set = 0x4002_0000, bits = 0x28_0000 },    # pins A9 and A10 are USART1's
+      { set = 0x4002_0024, bits = 0x770 },
+      { write = 0x4001_1008, value = 139 },       # 115200 baud
+      { write = 0x4001_100c, value = 0x200c },    # on, sends and receives
+  ]
+  qemu = "netduinoplus2"
+  ```
+
+  | Line | Meaning |
+  | --- | --- |
+  | `cpu` | `"cortex-m0+"`, `"cortex-m3"`, `"cortex-m4"`, `"cortex-m7"` or `"cortex-m33"` |
+  | `fpu` | what it calculates `Float`s with, by hand (`"none"`) or for some of the way (`"single"`, `"double"`): `"single"` unless said, `"none"` on a Cortex-M0+ or M3 |
+  | `clock` | how often the processor's clock ticks in a second, once `setup` is done |
+  | `interrupts` | how many interrupts the chip has, not counting the processor's own 16 |
+  | `flash`, `ram` | where they are, and their size in `KB` or `MB` |
+  | `stack`, `task-stack`, `handler-stack` | the stacks of `main`, of each other task and of interrupts; unless said, an eighth of the RAM up to `"32 KB"`, a 32nd up to `"8 KB"` and a 64th up to `"4 KB"` |
+  | `setup` | what to do to registers before the program starts, in order: `write` a `value`, `set` or `clear` `bits`, or `wait` until `bits` are set, or are `value` |
+  | `console` | the serial port that stdout, stderr and stdin are: `send` and `receive` are its registers, and `status` the one whose bits say that a byte can be sent (`ready`, or `busy` for bits that say it cannot) and that one has come (`received`, or `empty`). Or `"debugger"`, for semihosting. Without the line nothing is printed, and stdin is empty |
+  | `random` | where random numbers come from, as `{ receive = ..., status = ..., received = ... }`; without it `root.rand` is E0169 |
+  | `uf2` | the family ID of the chip's UF2 files, to have one made |
+  | `probe` | what [probe-rs](https://probe.rs) calls the chip (`probe-rs chip list`), for `limen flash` with a debug probe |
+  | `qemu` | the machine that `qemu-system-arm -M` plays the board as, for `limen run` and `limen test` |
+
+  `cpu`, `clock`, `interrupts`, `flash` and `ram` are needed. An address that is not a multiple of 4 is that of a register of one byte. In QEMU the console is the terminal, and `setup` is left out, since the chip there is ready as it is. A stack that is too deep stops the program on these chips as well, by their memory protection unit, which takes up to 512 bytes of each stack; the few made without one do not notice. A mistake in the table is E0321, and only the program's own limen.toml counts.
 
   `limen build --target qemu-m33 app.lmn` gives `app.elf` for `qemu-system-arm -M mps2-an505 -nographic -monitor none -serial none -semihosting-config enable=on,target=native -kernel app.elf`: its console is the terminal, its exit status QEMU's, and its memory as large as a Pico 2's. Arguments follow the program's name in `arg=`: `...,target=native,arg="app one two"`.
 - **Apps for iOS.** `limen build --target ios-simulator todo.lmn` makes `todo.app`, an app for the iPhone and iPad simulators, on a Mac with Xcode, whose compiler and SDK it takes. It runs on iOS 17 and later. This is experimental, as `ui` is, and a phone itself is not a target yet.
@@ -3164,6 +3259,7 @@ roots = ["../assets"]
 - `[package]` takes `name`, and optionally `version`, `description`, `edition` (the edition the package's files are written in, `"2027"` when it names none) `limen` (the oldest release it builds with; section 20 has these two) and `modules` (the files besides `NAME.lmn` that whoever depends on the package may use).
 - `[grants]` takes `net`, `fs`, `listen`, `env`, `exec`, `foreign` and `ui`, each a string or a list of strings written exactly like the text after `--grant KIND=` (`exec = ["git status|log", "make"]`; an empty argument prefix or prefixes for `*` are E0321). `limen caps` lists them, narrowing included (`grant exec=git status|log`, `"grants"` in `--json`). `fs` takes one directory, relative to limen.toml, or `args` for the files the command line names (section 9), with an optional `:ro`. Stdout, Stderr, Stdin, Clock, Rand and Signals are always granted, so listing them is an error. Flags on the command line add to these grants.
 - `[test]` takes `net` and `env`, written as in `[grants]`: what tests that ask for `net: Net` or `env: Env` reach (section 12, Real servers).
+- `[board.NAME]` describes a microcontroller that `--target NAME` builds for (section 17, Microcontrollers). Only the program's own counts.
 - `[app]` says what the program is called as an app for iOS: `name`, `id`, `icon` and `version` (section 17, Apps for iOS). Only the program's own counts.
 - Grants belong to the program being run: only the limen.toml found for the main file is read for them. A dependency's own limen.toml never grants anything, so adding or updating a dependency cannot widen what the program may do. A dependency gets capabilities in exactly one way: your code passes them to it, and only of the kinds its `caps` allow. `[grants]` decides what reaches `main`; `caps` decides which of those may cross into each dependency.
 - `[embed] roots` lists directories, relative to limen.toml, whose files the program's own files may `embed` besides those of its package (section 11). Each must exist and be a directory, links followed (E0321 otherwise). Like grants, they belong to the program: a dependency embeds only its own directory's files, and a dependency whose limen.toml has an `[embed]` table is E0321. Embedding reads files at compile time, not at run time, so a root grants the program nothing when it runs; it only decides what can be built into it.
@@ -3191,7 +3287,7 @@ color = { git = "https://example.com/color.git", tag = "v1.2.0" }     # v1.2.0, 
 yaml2 = { git = "https://example.com/yaml2.git", commit = "3f9c2e1" } # exactly this commit
 mine = { path = "parts/mine" }                                        # this directory
 ```
-- **`gen` for a microcontroller.** `limen gen CHIP.svd` writes the devices of a chip (section 4, Devices) from the CMSIS-SVD file its maker publishes: a `device` for each kind of peripheral, a `bits` type for each register with fields, an enum for a field whose values have names, and a `chip` with each peripheral at its address. `limen gen RP2350.svd --only UART0,DMA -o rp2350.lmn` writes two of them; without `--only`, all.
+- **`gen` for a microcontroller.** `limen gen CHIP.svd` writes the devices of a chip (section 4, Devices) from the CMSIS-SVD file its maker publishes: a `device` for each kind of peripheral, a `bits` type for each register with fields, an enum for a field whose values have names, and a `chip` with each peripheral at its address and each interrupt at its number. `limen gen RP2350.svd --only UART0,DMA -o rp2350.lmn` writes two of them; without `--only`, all.
   - Names are the file's, in small letters for registers and fields (`UARTDR` is `uart0.uartdr`) and in capitals for types. Peripherals derived from one another are one device: `UART0` and `UART1` are both a `Uart`. Registers numbered from 0 that are alike are an array, `CH0_CTRL` to `CH15_CTRL` `dma.ch[i].ctrl`.
   - A register that is only read or only written says so. A field of one bit is a `Bool`, and its named values are in its comment. What reading or writing changes besides (`readAction`, `modifiedWriteValues`) is in the comment too.
   - The file does not say which registers hold an address that the hardware reads or writes, and those have to be `Addr` for a program to be safe. `gen` takes the whole-word registers whose names say it (`READ_ADDR`, `M0AR`, `TXD_PTR`), lists them at the top of what it writes, and takes others with `--addr PERIPHERAL.REGISTER,...`. Compare that list with the chip's manual.
@@ -5205,7 +5301,7 @@ login(config.user, config.password.reveal())
 
 ### mmio
 
-The registers of a microcontroller's devices (section 4, Devices). The fields of a `device` have these types: `Reg[T]` for `T`, `ReadReg[T]` for `read T`, `WriteReg[T]` for `write T` and `AddrReg` for `Addr`.
+The registers of a microcontroller's devices (section 4, Devices). The fields of a `device` have these types: `Reg[T]` for `T`, `ReadReg[T]` for `read T`, `WriteReg[T]` for `write T` and `AddrReg` for `Addr`. An `Interrupt` of a `chip` is a `mmio.Interrupt`.
 
 | Item | Meaning |
 | --- | --- |
@@ -5218,6 +5314,10 @@ The registers of a microcontroller's devices (section 4, Devices). The fields of
 | `a.read() -> UInt32` | on an `AddrReg`: the address it holds, as a number |
 | `fill(buf: Bytes, run: fn(Addr, Int)) -> Bytes` | has the hardware write into `buf` while `run` runs, and gives `buf` back |
 | `drain(buf: Bytes, run: fn(Addr, Int))` | has the hardware read `buf` while `run` runs |
+| `i.wait()` | on an `Interrupt` (section 4, Interrupts): waits until it comes |
+| `i.handle(run: fn())` | runs `run` in the interrupt each time it comes, until `i.off()` or another `handle` |
+| `i.off()` | does not listen to it any more |
+| `i.raise()` | has it come |
 | `r.feed(values: List[T])` | on a virtual device: what the next reads give, one each; the last one stays |
 | `r.writes() -> List[T]` | on a virtual device: every value written, the first one first |
 

@@ -1652,11 +1652,16 @@ fn check_devices(cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
 
 fn check_device(cx: env.Cx, mut st: env.State, s: ast.StructDecl, d: ast.Device) {
     let mut placed: List[Placed] = []
+    let mut interrupts: Map[Int, Str] = map()
     for (f, r) in s.fields.zip(d.regs) {
         let (el, count) = match cx.sfields[s.name].find(|x| x.0 == f.name).map(|x| st.subst.repr(x.1)) {
             Some(TArray(el, TLen(n))) => (st.subst.repr(el), Some(n)),
             Some(t) => (t, None),
             None => (TErr, None),
+        }
+        if d.chip && interrupt(cx, el) {
+            check_interrupt(mut st, f, r, count.is_some(), mut interrupts)
+            continue
         }
         let (size, align) = match check_register(cx, mut st, d, f, r, el) {
             Some(x) => x,
@@ -1713,6 +1718,31 @@ fn hex(n: Int) -> Str {
     "0x{n:02x}"
 }
 
+fn interrupt(cx: env.Cx, t: types.Ty) -> Bool {
+    match t {
+        TNamed(n, _) => env.is_interrupt(cx, n),
+        _ => false,
+    }
+}
+
+// A chip's `uart0_irq: Interrupt at 33`, whose `at` is its number. Arm's
+// processors have 480 at the most, RISC-V's interrupt controllers 1023.
+fn check_interrupt(mut st: env.State, f: ast.Field, r: ast.Register, many: Bool, mut seen: Map[Int, Str]) {
+    if many || r.step.is_some() {
+        st.report(diag.error("E0170", f.ty.span, "`{f.name}` is more than one interrupt").note("give each a field of its own, as in `{f.name}0: Interrupt at {r.at}`"))
+        return
+    }
+    if r.at > 1023 {
+        st.report(diag.error("E0170", r.at_span, "`{f.name}` is interrupt {r.at}, and no chip has so many").note("`at` is an interrupt's number, as the chip's datasheet lists them, not an address"))
+        return
+    }
+    if let Some(o) = seen.get(r.at) {
+        st.report(diag.error("E0170", f.span, "`{o}` and `{f.name}` are both interrupt {r.at}"))
+        return
+    }
+    seen[r.at] = f.name
+}
+
 fn inner_device(cx: env.Cx, t: types.Ty) -> Option[(Str, ast.Device)] {
     match t {
         TNamed(n, _) => env.device_of(cx, n).map(|d| (n, d)),
@@ -1741,7 +1771,7 @@ fn check_register(cx: env.Cx, mut st: env.State, d: ast.Device, f: ast.Field, r:
         return if size > 0 { Some((size, 4)) } else { None }
     }
     if d.chip {
-        st.report(diag.error("E0170", f.ty.span, "`{f.name}` is not a device").note("a chip says where its devices are; put a register in a `device`"))
+        st.report(diag.error("E0170", f.ty.span, "`{f.name}` is not a device").note("a chip says where its devices are and which interrupts it has; put a register in a `device`"))
         return None
     }
     let held = match t {
