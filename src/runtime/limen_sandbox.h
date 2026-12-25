@@ -1103,7 +1103,7 @@ static void w_fs_top_more(const char *dir) {
   t->next = w_fs_tops;
   __atomic_store_n(&w_fs_tops, t, __ATOMIC_RELEASE);
 }
-static int w_fs_top_fd(const char *top) {
+static int w_fs_top_shared(const char *top) {
   for (WFsTop *t = __atomic_load_n(&w_fs_tops, __ATOMIC_ACQUIRE); t; t = t->next) if (t->fd >= 0 && strcmp(t->path, top) == 0) return t->fd;
   pthread_mutex_lock(&w_fs_top_mu);
   if (!w_fs_top_path || strcmp(w_fs_top_path, top) != 0) {
@@ -1118,6 +1118,30 @@ static int w_fs_top_fd(const char *top) {
   pthread_mutex_unlock(&w_fs_top_mu);
   return fd;
 }
+#ifdef LIMEN_ONE
+static int w_fs_top_fd(const char *top) { return w_fs_top_shared(top); }
+#else
+/* Each worker opens the directories it uses for itself: with many threads
+   reading files, the lock above and the kernel's count of who uses the one
+   descriptor are what all of them wait for. Opened through the shared one,
+   so it is the same directory whatever has its name by now, and never
+   closed: past W_FS_OWN of them (tests that each have their own) the
+   shared one does. */
+#define W_FS_OWN 8
+static int w_is_worker(void);
+static __thread struct { char *path; int fd; } w_fs_own[W_FS_OWN];
+__attribute__((noinline)) static int w_fs_top_fd(const char *top) {
+  int i = 0;
+  for (; i < W_FS_OWN && w_fs_own[i].path; i++) if (strcmp(w_fs_own[i].path, top) == 0) return w_fs_own[i].fd;
+  int fd = w_fs_top_shared(top);
+  if (fd < 0 || i == W_FS_OWN || !w_is_worker()) return fd;   /* a thread that is no worker may end */
+  int own = openat(fd, ".", W_FS_DIRFLAGS);
+  if (own < 0) return fd;
+  w_fs_own[i].path = w_sb_strndup(top, strlen(top));
+  w_fs_own[i].fd = own;
+  return own;
+}
+#endif
 
 /* One step for a path of several names with no symbolic link anywhere in
    it (or -1, and the caller walks it name by name): O_NOFOLLOW_ANY on
