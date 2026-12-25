@@ -207,7 +207,8 @@ W_TLS_FN void w_caught_at(char *where);
    can be the thread's. */
 typedef struct { int64_t rc, len, cap; void *data; } WListAny;
 extern WListAny w_no_list;  /* the list `[]` of every type: immortal, so its first change copies it */
-typedef struct { int64_t rc, len, n, cap, icap; void *keys, *vals, *live, *idx; } WMapAny;
+typedef struct { uint64_t a, b; } WTxt;   /* a text key: see W_TXT_FROM */
+typedef struct { int64_t rc, len, n, cap, icap; void *keys, *vals, *live, *idx; int64_t hot; WTxt *txt; } WMapAny;
 W_TLS_FN void w_release(void *o);
 W_RT void w_catch_init(WCatch *c);
 W_RT void w_catch_end(WCatch *c);
@@ -732,8 +733,10 @@ static inline int64_t w_idx(int64_t i, int64_t n, const char *where) {
    are in order: a cancellation at one of the checkpoints on the way frees the
    two buffers of items and leaves the list as it was. LEAD is the lead of
    element x, and CMP then L##_by, or NULL if a lead is all there is to an
-   element. Or TEXT is how far into an element the text it starts with is, -1
-   if there is none. Instantiated for Int and Str after W_CHECK, below. */
+   element. TEXT is how far into an element the text is that comes next: the
+   one it starts with (LEAD is 0 then), or the one after what the lead tells
+   all of, as in (count, word); -1 if there is none. Instantiated for Int and
+   Str after W_CHECK, below. */
 typedef struct { uint64_t k; int64_t i; } WSortItem;
 typedef int (*WSortCmp)(const void *data, int64_t i, int64_t j);
 W_RT void w_sort_ints(int64_t *a, int64_t *b, int64_t n);
@@ -782,8 +785,49 @@ static inline void w_raw_drop(void *p) { free(*(void **)p); }
    (live = 0) until the next rehash compacts them. idx is an open-addressing
    table, at most half full, of entry positions, each under the high bits of
    its key's hash: a place with other bits there is passed by without a look
-   at its key. An entry's place is W_IDX_GONE once it is removed. */
+   at its key. An entry's place is W_IDX_GONE once it is removed.
+   hot is one more than the entry the last `get` found, or 0. It is a guess,
+   checked against the key itself, for the `m[k] = v` that often follows
+   (`m[w] = (m.get(w) ?? 0) + 1`): that one then neither hashes nor looks for
+   the key again. A shared map, which others may be reading, has none. */
 #define W_IDX_BITS 40
+/* From W_TXT_FROM entries on, a map whose keys are text keeps of each key, in
+   txt, what tells it apart without going to where the text is, which is
+   somewhere else in memory for every key: a text of up to 15 bytes itself
+   (SipHash's last two words of it: b has the length in its high byte), or of
+   a longer one its hash and length, with 255 up there. Two short texts are
+   the same when their WTxts are; two long ones, when their bytes are too. */
+#define W_TXT_FROM 64
+#ifdef LIMEN_FUZZ
+#define W_IS_TEXT(K) 0      /* the fuzzer is to see the texts compared */
+#else
+#define W_IS_TEXT(K) _Generic((K *)0, WStr **: 1, default: 0)
+#endif
+#define W_TXT_LONG(x) ((x).b >> 56 == 255)
+/* the hash of a text, Str_hash's, and its WTxt; the hash again */
+W_RT uint64_t w_txt_hash(WTxt *x, const WStr *s);
+/* a text of up to 15 bytes, itself */
+static inline WTxt w_txt_short(const WStr *s) {
+  const unsigned char *in = (const unsigned char *)s->data;
+  uint64_t n = (uint64_t)s->len;
+  WTxt x = { 0, 0 };
+  if (n >= 8) {
+    memcpy(&x.a, in, 8);
+    if (n > 8) { memcpy(&x.b, in + n - 8, 8); x.b >>= 8 * (16 - n); }
+  } else if (n >= 4) {
+    uint32_t lo, hi;
+    memcpy(&lo, in, 4); memcpy(&hi, in + n - 4, 4);
+    x.b = (uint64_t)lo | (uint64_t)hi << (8 * (n - 4));
+  } else if (n) x.b = (uint64_t)in[0] | (uint64_t)in[n / 2] << (8 * (n / 2)) | (uint64_t)in[n - 1] << (8 * (n - 1));
+  x.b |= n << 56;
+  return x;
+}
+static inline bool w_txt_is(const WTxt *y, const WStr *s) {
+  if (s->len > 15) return false;
+  WTxt x = w_txt_short(s);
+  return x.a == y->a && x.b == y->b;
+}
+W_RT uint64_t w_txt_again(WTxt x);
 #define W_IDX_GONE (-2)   /* -1: free */
 #define W_IDX_TAG(h) ((int64_t)((h) >> (W_IDX_BITS + 1) << W_IDX_BITS))
 #define W_IDX_AT(e) ((e) & (((int64_t)1 << W_IDX_BITS) - 1))
@@ -842,7 +886,7 @@ static inline uint64_t Str_hash(WStr *s) { return w_siphash13((const unsigned ch
 __attribute__((noreturn)) W_RT void w_panic_key(WBuf *key, const char *where);
 
 #define LIMEN_MAP_STRUCT(M, K, V) \
-  struct M { int64_t rc; int64_t len, n, cap, icap; K *keys; V *vals; uint8_t *live; int64_t *idx; };
+  struct M { int64_t rc; int64_t len, n, cap, icap; K *keys; V *vals; uint8_t *live; int64_t *idx; int64_t hot; WTxt *txt; };
 
 #define LIMEN_MAP_FUNCS(M, K, KN, V, VN)                                                       \
   static inline void M##_kids(void *o) {                                                      \
@@ -852,7 +896,7 @@ __attribute__((noreturn)) W_RT void w_panic_key(WBuf *key, const char *where);
   static inline M *M##_new(void) {                                                            \
     M *m = (M *)w_alloc_k(sizeof(M), WK_MAP);                                                 \
     w_set_kids(m, M##_kids);                                                                  \
-    m->rc = 1; m->len = 0; m->n = 0; m->cap = 8; m->icap = 16;                                \
+    m->rc = 1; m->len = 0; m->n = 0; m->cap = 8; m->icap = 16; m->hot = 0; m->txt = NULL;     \
     m->keys = (K *)w_alloc(w_bytes(m->cap, sizeof(K)));                                       \
     m->vals = (V *)w_alloc(w_bytes(m->cap, sizeof(V)));                                       \
     m->live = (uint8_t *)w_alloc((size_t)m->cap);                                             \
@@ -867,13 +911,27 @@ __attribute__((noreturn)) W_RT void w_panic_key(WBuf *key, const char *where);
     for (int64_t i = 0; i < m->n; i++) if (m->live[i]) { KN##_share(m->keys[i]); VN##_share(m->vals[i]); } \
   }                                                                                           \
   static inline void M##_share(M *m) { if (w_rc_share(&m->rc)) w_share(m, M##_share_kids); } \
-  /* the place in idx of k, whose hash is h: where it would go if it is not there */         \
-  static inline uint64_t M##_place(M *m, K k, uint64_t h) {                                   \
+  /* k's hash, and what txt would have of it */                                               \
+  static inline uint64_t M##_hash_of(M *m, K *k, WTxt *x) {                                   \
+    if (W_IS_TEXT(K) && m->txt) return w_txt_hash(x, *(WStr **)(void *)k);                    \
+    return KN##_hash(*k);                                                                     \
+  }                                                                                           \
+  static inline bool M##_same(M *m, int64_t j, K k, WTxt x) {                                 \
+    if (W_IS_TEXT(K) && m->txt)                                                               \
+      return m->txt[j].a == x.a && m->txt[j].b == x.b && (!W_TXT_LONG(x) || KN##_eq(m->keys[j], k));\
+    return KN##_eq(m->keys[j], k);                                                            \
+  }                                                                                           \
+  /* the same, of a k not hashed yet */                                                       \
+  static inline bool M##_is(M *m, int64_t j, K k) {                                           \
+    return (W_IS_TEXT(K) && m->txt && w_txt_is(&m->txt[j], *(WStr **)(void *)&k)) || KN##_eq(m->keys[j], k);\
+  }                                                                                           \
+  /* the place in idx of k, whose hash is h: where it would go if it is not there */          \
+  static inline uint64_t M##_place(M *m, K k, uint64_t h, WTxt x) {                           \
     uint64_t mask = (uint64_t)m->icap - 1;                                                    \
     int64_t tag = W_IDX_TAG(h);                                                               \
     for (h &= mask;; h = (h + 1) & mask) {                                                    \
       int64_t e = m->idx[h];                                                                  \
-      if (e == -1 || ((uint64_t)(e ^ tag) >> W_IDX_BITS == 0 && KN##_eq(m->keys[W_IDX_AT(e)], k))) return h; \
+      if (e == -1 || ((uint64_t)(e ^ tag) >> W_IDX_BITS == 0 && M##_same(m, W_IDX_AT(e), k, x))) return h;\
     }                                                                                         \
   }                                                                                           \
   /* fill the table: of a map that is the program's data (`@const`) too */                    \
@@ -881,7 +939,7 @@ __attribute__((noreturn)) W_RT void w_panic_key(WBuf *key, const char *where);
     uint64_t mask = (uint64_t)m->icap - 1;                                                    \
     memset(m->idx, 0xff, (size_t)m->icap * sizeof(int64_t));                                  \
     for (int64_t j = 0; j < m->n; j++) {                                                      \
-      uint64_t h = KN##_hash(m->keys[j]);                                                     \
+      uint64_t h = W_IS_TEXT(K) && m->txt ? w_txt_again(m->txt[j]) : KN##_hash(m->keys[j]);   \
       int64_t tag = W_IDX_TAG(h);                                                             \
       for (h &= mask; m->idx[h] != -1;) h = (h + 1) & mask;                                   \
       m->idx[h] = tag | j;                                                                    \
@@ -891,12 +949,20 @@ __attribute__((noreturn)) W_RT void w_panic_key(WBuf *key, const char *where);
   static inline void M##_rehash(M *m, int64_t cap) {                                          \
     int64_t w = 0;                                                                            \
     for (int64_t i = 0; i < m->n; i++)                                                        \
-      if (m->live[i]) { m->keys[w] = m->keys[i]; m->vals[w] = m->vals[i]; m->live[w] = 1; w++; } \
+      if (m->live[i]) {                                                                       \
+        if (W_IS_TEXT(K) && m->txt) m->txt[w] = m->txt[i];                                    \
+        m->keys[w] = m->keys[i]; m->vals[w] = m->vals[i]; m->live[w] = 1; w++;                \
+      }                                                                                       \
     m->n = w;                                                                                 \
     if (cap != m->cap) {                                                                      \
       m->keys = (K *)w_brealloc(m->keys, w_bytes(cap, sizeof(K)));                            \
       m->vals = (V *)w_brealloc(m->vals, w_bytes(cap, sizeof(V)));                            \
       m->live = (uint8_t *)w_brealloc(m->live, (size_t)cap);                                  \
+      if (W_IS_TEXT(K) && cap >= W_TXT_FROM) {                                                \
+        bool had = m->txt != NULL;                                                            \
+        m->txt = (WTxt *)(had ? w_brealloc(m->txt, w_bytes(cap, sizeof(WTxt))) : w_alloc(w_bytes(cap, sizeof(WTxt))));\
+        if (!had) for (int64_t i = 0; i < w; i++) (void)w_txt_hash(&m->txt[i], *(WStr **)(void *)&m->keys[i]);\
+      }                                                                                       \
       m->cap = cap;                                                                           \
     }                                                                                         \
     int64_t icap = 16;                                                                        \
@@ -912,11 +978,15 @@ __attribute__((noreturn)) W_RT void w_panic_key(WBuf *key, const char *where);
     if (m->cap > (int64_t)1 << (W_IDX_BITS - 2)) w_oom();                                     \
     M##_rehash(m, m->len * 2 < m->cap ? m->cap : m->cap * 2);                                 \
   }                                                                                           \
-  /* a new entry, whose key has the hash h and would go to place at, or anywhere (-1) */      \
-  static inline void M##_insert_new(M *m, K k, V v, uint64_t h, int64_t at) {                 \
-    if (__builtin_expect(m->n == m->cap, 0)) { M##_grow(m); at = -1; }                        \
+  /* a new entry, whose key has the hash h (and x) and would go to place at, or anywhere (-1) */\
+  static inline void M##_insert_new(M *m, K k, V v, uint64_t h, int64_t at, WTxt x) {         \
+    if (__builtin_expect(m->n == m->cap, 0)) {                                                \
+      M##_grow(m); at = -1;                                                                   \
+      if (W_IS_TEXT(K) && m->txt) (void)w_txt_hash(&x, *(WStr **)(void *)&k);   /* it may be new */\
+    }                                                                                         \
     int64_t j = m->n++;                                                                       \
     m->keys[j] = k; m->vals[j] = v; m->live[j] = 1; m->len++;                                 \
+    if (W_IS_TEXT(K) && m->txt) m->txt[j] = x;                                                \
     if (at < 0) {                                                                             \
       uint64_t mask = (uint64_t)m->icap - 1, i = h & mask;                                    \
       while (m->idx[i] != -1) i = (i + 1) & mask;                                             \
@@ -931,7 +1001,11 @@ __attribute__((noreturn)) W_RT void w_panic_key(WBuf *key, const char *where);
     while (cap < m->len) cap *= 2;                                                            \
     if (cap != c->cap) M##_rehash(c, cap);                                                    \
     for (int64_t i = 0; i < m->n; i++)                                                        \
-      if (m->live[i]) M##_insert_new(c, KN##_dup(m->keys[i]), VN##_dup(m->vals[i]), KN##_hash(m->keys[i]), -1); \
+      if (m->live[i]) {                                                                       \
+        WTxt x = { 0, 0 };                                                                    \
+        uint64_t h = M##_hash_of(c, &m->keys[i], &x);                                         \
+        M##_insert_new(c, KN##_dup(m->keys[i]), VN##_dup(m->vals[i]), h, -1, x);              \
+      }                                                                                       \
     *p = c;                                                                                   \
     M##_drop(m);                                                                              \
   }                                                                                           \
@@ -940,16 +1014,23 @@ __attribute__((noreturn)) W_RT void w_panic_key(WBuf *key, const char *where);
   static inline void M##_put(M **p, K k, V v) {                                               \
     M##_unique(p);                                                                            \
     M *m = *p;                                                                                \
-    uint64_t h = KN##_hash(k), at = M##_place(m, k, h);                                       \
-    int64_t e = m->idx[at];                                                                   \
-    if (e != -1) { V *w = &m->vals[W_IDX_AT(e)]; KN##_drop(k); VN##_drop(*w); *w = v; return; } \
-    M##_insert_new(m, k, v, h, (int64_t)at);                                                  \
+    WTxt x = { 0, 0 };                                                                        \
+    int64_t t = m->hot - 1;                                                                   \
+    m->hot = 0;                                                                               \
+    if (t < 0 || t >= m->n || !m->live[t] || !M##_is(m, t, k)) {                              \
+      uint64_t h = M##_hash_of(m, &k, &x), at = M##_place(m, k, h, x);                        \
+      int64_t e = m->idx[at];                                                                 \
+      if (e == -1) { M##_insert_new(m, k, v, h, (int64_t)at, x); return; }                    \
+      t = W_IDX_AT(e);                                                                        \
+    }                                                                                         \
+    V *w = &m->vals[t]; KN##_drop(k); VN##_drop(*w); *w = v;                                  \
   }                                                                                           \
   /* consumes k */                                                                            \
   static inline void M##_remove(M **p, K k) {                                                 \
     M##_unique(p);                                                                            \
     M *m = *p;                                                                                \
-    uint64_t at = M##_place(m, k, KN##_hash(k));                                              \
+    WTxt x = { 0, 0 };                                                                        \
+    uint64_t h = M##_hash_of(m, &k, &x), at = M##_place(m, k, h, x);                          \
     int64_t e = m->idx[at];                                                                   \
     if (e != -1) {                                                                            \
       int64_t j = W_IDX_AT(e);                                                                \
@@ -959,8 +1040,13 @@ __attribute__((noreturn)) W_RT void w_panic_key(WBuf *key, const char *where);
     KN##_drop(k);                                                                             \
   }                                                                                           \
   static inline V *M##_get(M *m, K k) {                                                       \
-    int64_t e = m->idx[M##_place(m, k, KN##_hash(k))];                                        \
-    return e == -1 ? NULL : &m->vals[W_IDX_AT(e)];                                            \
+    WTxt x = { 0, 0 };                                                                        \
+    uint64_t h = M##_hash_of(m, &k, &x);                                                      \
+    int64_t e = m->idx[M##_place(m, k, h, x)];                                                \
+    if (e == -1) return NULL;                                                                 \
+    e = W_IDX_AT(e);                                                                          \
+    if (__atomic_load_n(&m->rc, __ATOMIC_RELAXED) == 1) m->hot = e + 1;                       \
+    return &m->vals[e];                                                                       \
   }                                                                                           \
   static inline bool M##_eq_k(void *pa, void *pb, int64_t from) {                             \
     M *a = (M *)pa, *b = (M *)pb;                                                             \
@@ -1088,6 +1174,14 @@ W_RT WStr *L_Str_join(L_Str *l, WStr *sep);
 W_RT int64_t Str_find(WStr *s, WStr *sub, int64_t from);
 W_RT int64_t Str_rfind(WStr *s, WStr *sub);
 W_RT L_Str *Str_split(WStr *s, WStr *sep);
+/* `for x in s.split(sep)` and `for x in s.lines()`, which make no list
+   (selfhost/pieces.lmn): where the piece from byte `from` on ends, or -1 when
+   there are no more. The next starts at its end + sep's length. */
+W_RT int64_t Str_split_end(WStr *s, WStr *sep, int64_t from);
+/* where the \n (or the end) of the line from `from` on is, or -1 */
+W_RT int64_t Str_line_end(WStr *s, int64_t from);
+/* the line from..end, without a trailing \r */
+W_RT WStr *Str_line(WStr *s, int64_t from, int64_t end);
 W_RT L_Str *Str_lines(WStr *s);
 W_RT WStr *Str_trim(WStr *s);
 W_RT WStr *Str_map_case(WStr *s, bool upper);

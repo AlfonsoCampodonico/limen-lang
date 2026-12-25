@@ -1,0 +1,210 @@
+// Pieces of text used one after another. In
+//
+//   for w in text.split(" ") { ... }
+//
+//   let ls = text.lines()
+//   for l in ls { ... }
+//
+// lowering makes the whole list and then walks it. Two million words are
+// two million texts alive at once, and memory read twice. When the loop is
+// all that uses the list, no list is made: each round of the loop finds the
+// next piece and cuts it from the text, so that the last round's memory
+// serves the next. A program cannot tell: text never changes, and neither
+// `split` nor `lines` can fail.
+//
+// This runs before the ownership pass, for every backend but `limen eval`.
+use ast
+use ir
+
+// A list of pieces no loop has walked yet: where in the block it is made
+// (its text and separator are kept in variables there instead), and how.
+struct Cut {
+    at: Int,
+    made: ir.Var,
+    text: ir.Atom,
+    // None: `lines()`
+    sep: Option[Str],
+    sp: ast.Span,
+    // the statements that only give the list another name
+    names: List[Int],
+}
+
+fn inside(s: ir.Stmt) -> List[List[ir.Stmt]] {
+    match s {
+        If(_, a, b) | Guard(_, a, b) => [a, b],
+        Loop(b) | Scope(_, b) => [b],
+        _ => [],
+    }
+}
+
+fn cut(i: Int, s: ir.Stmt) -> Option[Cut] {
+    match s {
+        Let(v, Prim("str_split", _, [t, AStr(sep)], sp)) => Some(Cut { at: i, made: v, text: t, sep: Some(sep), sp, names: [] }),
+        Let(v, Prim("str_lines", _, [t], sp)) => Some(Cut { at: i, made: v, text: t, sep: None, sp, names: [] }),
+        _ => None,
+    }
+}
+
+// Whether a function cuts text at all: most do not. (A chain of `else if`s,
+// however long, is walked with a list of what is left, not by recursion.)
+fn cuts(ss: List[ir.Stmt]) -> Bool {
+    let mut left = [ss]
+    while true {
+        match left.pop() {
+            Some(b) => {
+                for s in b {
+                    if cut(0, s).is_some() {
+                        return true
+                    }
+                    for x in inside(s) {
+                        left.push(x)
+                    }
+                }
+            },
+            None => {
+                break
+            },
+        }
+    }
+    false
+}
+
+// How many times each variable is read or changed, a change counting for
+// more than any list walked by one loop is read.
+fn count(ss: List[ir.Stmt]) -> Map[Int, Int] {
+    let mut uses: Map[Int, Int] = map()
+    let mut left = [ss]
+    while true {
+        match left.pop() {
+            Some(b) => {
+                for s in b {
+                    let (xs, changed) = match s {
+                        Let(_, r) => (ir.consumed(r) + ir.borrowed(r), ir.place_roots(r)),
+                        Init(v, r) | Set(v, r, _) => (ir.consumed(r) + ir.borrowed(r), [v] + ir.place_roots(r)),
+                        Mutate(v, steps, m) => (ir.step_atoms(steps) + ir.mut_atoms(m), [v]),
+                        If(a, _, _) | Scope(a, _) | Return(a) => ([a], []),
+                        _ => ([], []),
+                    }
+                    for x in xs {
+                        if let Some(v) = ir.atom_var(x) {
+                            uses[v.id] = (uses.get(v.id) ?? 0) + 1
+                        }
+                    }
+                    for v in changed {
+                        uses[v.id] = (uses.get(v.id) ?? 0) + 9
+                    }
+                    for x in inside(s) {
+                        left.push(x)
+                    }
+                }
+            },
+            None => {
+                break
+            },
+        }
+    }
+    uses
+}
+
+// The loop over the list `it`, as lower.for_start writes it, finding the
+// pieces of `text` instead.
+fn walk(b: List[ir.Stmt], it: Int, c: Cut, text: ir.Var) -> Option[List[ir.Stmt]] {
+    match b {
+        [Let(n, Prim("list_len", _, [V(l)], _)), Let(over, Bin(Ge, TInt, V(i), V(n2), sp)), If(V(over2), brk, []), Let(x, Get(V(l2), _, [PIndexU(V(i2))])), Set(i3, Bin(WrapAdd, TInt, V(i4), AInt(1), _), _), ..rest] if l.id == it && l2.id == it && n.id == n2.id && over.id == over2.id && i.id == i2.id && i.id == i3.id && i.id == i4.id => {
+            let (end, piece, step) = match c.sep {
+                Some(s) => (Prim("str_split_end", TStr, [V(text), AStr(s), V(i)], c.sp), "str_slice", s.len()),
+                None => (Prim("str_line_end", TStr, [V(text), V(i)], c.sp), "str_line", 1),
+            }
+            let head = [
+                Let(n, end),
+                Let(over, Bin(Lt, TInt, V(n), AInt(0), sp)),
+                If(V(over), brk, []),
+                Let(x, Prim(piece, TStr, [V(text), V(i), V(n)], c.sp)),
+                Set(i, Bin(WrapAdd, TInt, V(n), AInt(step), sp), false),
+            ]
+            Some(head + rest)
+        },
+        _ => None,
+    }
+}
+
+fn block(ss: List[ir.Stmt], uses: Map[Int, Int]) -> List[ir.Stmt] {
+    let mut links: List[(List[ir.Stmt], ir.Atom, List[ir.Stmt])] = []
+    let mut ss = ss
+    while true {
+        match ss.last() {
+            Some(If(c, a, b)) if !b.is_empty() => {
+                links.push((straight(ss.take(ss.len() - 1), uses), c, block(a, uses)))
+                ss = b
+            },
+            _ => {
+                break
+            },
+        }
+    }
+    let mut out = straight(ss, uses)
+    for l in links.reverse() {
+        out = l.0 + [If(l.1, l.2, out)]
+    }
+    out
+}
+
+fn straight(ss: List[ir.Stmt], uses: Map[Int, Int]) -> List[ir.Stmt] {
+    // by the variable that holds the list
+    let mut open: Map[Int, Cut] = map()
+    let mut out: List[ir.Stmt] = []
+    let mut gone: List[Int] = []
+    for (i, s) in ss.with_index() {
+        // (`out` has a statement for each of `ss` so far)
+        out.push(match s {
+            If(c, a, b) => If(c, block(a, uses), block(b, uses)),
+            Guard(n, a, b) => Guard(n, block(a, uses), block(b, uses)),
+            Loop(b) => Loop(block(b, uses)),
+            Scope(g, b) => Scope(g, block(b, uses)),
+            _ => s,
+        })
+        match s {
+            Let(v, Use(V(w))) => {
+                if let Some(c) = open.get(w.id) {
+                    if uses.get(w.id) == Some(1) {
+                        open[v.id] = { c with names: c.names + [i] }
+                    }
+                }
+            },
+            Let(v, _) => {
+                if let Some(c) = cut(i, s) {
+                    open[v.id] = c
+                }
+            },
+            Loop(_) => {
+                if let Loop([Let(_, Prim("list_len", _, [V(l)], _)), ..]) = s {
+                    if let Some(c) = open.get(l.id) {
+                        // its length and an item, each round, and nothing else
+                        if uses.get(l.id) == Some(2) {
+                            let text = { c.made with ty: TStr }
+                            if let Loop(b) = out[i] {
+                                if let Some(b) = walk(b, l.id, c, text) {
+                                    out[c.at] = Let(text, Use(c.text))
+                                    out[i] = Loop(b)
+                                    gone = gone + c.names
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    if gone.is_empty() {
+        return out
+    }
+    out.with_index().filter(|x| !gone.contains(x.0)).map(|x| x.1)
+}
+
+pub fn body(ss: List[ir.Stmt]) -> List[ir.Stmt] {
+    if !cuts(ss) {
+        return ss
+    }
+    block(ss, count(ss))
+}

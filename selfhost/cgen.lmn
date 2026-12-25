@@ -827,36 +827,62 @@ fn pat_cond(mut self: Cg, e: Str, t: types.Ty, p: ast.Pat) -> Str {
 }
 
 // What LIMEN_LIST_SORT sorts elements `x` of type `t` by first: the C of
-// their lead, and of how far in the text they start with is.
+// their lead, and of how far in the text is that comes next (the one they
+// start with, or the one after a number: `(count, word)`).
 fn sort_lead(mut self: Cg, t: types.Ty) -> (Str, Str) {
-    let mut path = ""
+    let (path, at, next) = self.sort_first("", t)
+    let lead = match at {
+        TInt => "w_lead_int(x{path})",
+        TFixed(true, _) => "w_lead_int((int64_t)x{path})",
+        TFixed(false, _) | TBool => "(uint64_t)x{path}",
+        TFloat => "w_lead_float(x{path})",
+        TFloat32 => "w_lead_float((double)x{path})",
+        TStr | TBytes => { return ("0", self.text_at(t, path)) },
+        TNamed(_, _) if self.is_enum(at) => { return ("(uint64_t)x{path}{acc_of(self.is_boxed(at))}tag", "-1") },
+        _ => { return ("0", "-1") },
+    }
+    if let Some((from, u)) = next {
+        let (path, at, _) = self.sort_first(from, u)
+        if at == TStr || at == TBytes {
+            return (lead, self.text_at(t, path))
+        }
+    }
+    (lead, "-1")
+}
+
+fn text_at(mut self: Cg, t: types.Ty, path: Str) -> Str {
+    if path == "" { "0" } else { "(int64_t)offsetof({self.ctype(t)}, {path.slice(1, path.len())})" }
+}
+
+// What a value of type `t` at `path` starts with: where that is, its type,
+// and the innermost part that comes after it, if any does.
+fn sort_first(mut self: Cg, path: Str, t: types.Ty) -> (Str, types.Ty, Option[(Str, types.Ty)]) {
+    let mut path = path
     let mut at = t
+    let mut next: Option[(Str, types.Ty)] = None
     while true {
         match at {
-            TInt => { return ("w_lead_int(x{path})", "-1") },
-            TFixed(true, _) => { return ("w_lead_int((int64_t)x{path})", "-1") },
-            TFixed(false, _) | TBool => { return ("(uint64_t)x{path}", "-1") },
-            TFloat => { return ("w_lead_float(x{path})", "-1") },
-            TFloat32 => { return ("w_lead_float((double)x{path})", "-1") },
-            TStr | TBytes => {
-                return ("0", if path == "" { "0" } else { "(int64_t)offsetof({self.ctype(t)}, {path.slice(1, path.len())})" })
-            },
-            TNamed(_, _) => {
-                if self.is_enum(at) {
-                    return ("(uint64_t)x{path}{acc_of(self.is_boxed(at))}tag", "-1")
-                }
-                match self.fields_of(at).first() {
+            TNamed(_, _) if !self.is_enum(at) => {
+                let fs = self.fields_of(at)
+                match fs.first() {
                     Some(f) => {
+                        if let Some(g) = fs.get(1) {
+                            next = Some((path + ".f1", g.1))
+                        }
                         path = path + ".f0"
                         at = f.1
                     },
-                    None => { return ("0", "-1") },
+                    None => {
+                        break
+                    },
                 }
             },
-            _ => { return ("0", "-1") },
+            _ => {
+                break
+            },
         }
     }
-    ("0", "-1")
+    (path, at, next)
 }
 
 // The prefix of the order function for `t` (used as <prefix>_cmp);
@@ -2471,6 +2497,9 @@ fn prim(mut self: Cg, ind: Str, dst: Str, t: types.Ty, name: Str, rt: types.Ty, 
         ("str_lines", _) => self.set(ind, dst, "Str_lines({arg(0)})"),
         ("str_split", _) => self.set(ind, dst, "Str_split({arg(0)}, {arg(1)})"),
         ("str_trim", _) => self.set(ind, dst, "Str_trim({arg(0)})"),
+        ("str_split_end", _) => self.set(ind, dst, "Str_split_end({arg(0)}, {arg(1)}, {arg(2)})"),
+        ("str_line_end", _) => self.set(ind, dst, "Str_line_end({arg(0)}, {arg(1)})"),
+        ("str_line", _) => self.set(ind, dst, "Str_line({arg(0)}, {arg(1)}, {arg(2)})"),
         ("str_contains", _) => self.set(ind, dst, "(Str_find({arg(0)}, {arg(1)}, 0) >= 0)"),
         ("str_starts_with", _) => self.set(ind, dst, "Str_starts({arg(0)}, {arg(1)})"),
         ("str_ends_with", _) => self.set(ind, dst, "Str_ends({arg(0)}, {arg(1)})"),

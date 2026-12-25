@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "sort-pairs.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "2 true 122579360\n17 true 784045147\n63 true 513909857\n64 true 743700551\n65 true 871733862\n300 true 887209477\n5000 true 676502727\n[(-5, \"\"), (-5, \"fig\"), (-2, \"a\"), (-2, \"apple\"), (-2, \"pear\")]\n",
+  "stderr": "",
+  "exit": 0
+}

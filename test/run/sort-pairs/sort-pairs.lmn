@@ -1,0 +1,92 @@
+// Sorts of tuples and structs that start with a number and go on with a
+// text: many have the same number, so the text decides. Each result is
+// checked against a sort by a function.
+enum Kind {
+    Low,
+    High,
+}
+
+struct Row {
+    n: Int,
+    name: Str,
+    id: Int,
+}
+
+struct Gen {
+    x: Int,
+}
+
+fn upto(mut self: Gen, n: Int) -> Int {
+    self.x = (self.x * 1103515245 + 12345) % 2147483648
+    self.x / 8 % n
+}
+
+fn text(mut self: Gen) -> Str {
+    let mut s = ["", "a", "12345678", "a long start that is shared "][self.upto(4)]
+    for _ in 0..<self.upto(10) {
+        s = s + ["a", "b", "\0", "z", "é"][self.upto(5)]
+    }
+    s
+}
+
+fn ordered[T: Ordered](xs: List[T]) -> Bool {
+    for i in 1..<xs.len() {
+        if xs[i] < xs[i - 1] {
+            return false
+        }
+    }
+    true
+}
+
+fn sum(s: Str, h: Int) -> Int {
+    let mut h = h
+    for b in s.bytes() {
+        h = (h * 31 + b) % 1000000007
+    }
+    h
+}
+
+fn main(root: Root) {
+    let o = root.stdout
+    let mut g = Gen { x: 11 }
+    for size in [2, 17, 63, 64, 65, 300, 5000] {
+        let mut ints: List[(Int, Str)] = []
+        let mut floats: List[(Float, Str)] = []
+        let mut bools: List[(Bool, Str)] = []
+        let mut kinds: List[(Kind, Str)] = []
+        let mut rows: List[Row] = []
+        let mut deep: List[((Int, Str), Int)] = []
+        let mut wide: List[(Int, Int, Str)] = []
+        for i in 0..<size {
+            let t = g.text()
+            let n = g.upto(4)
+            ints.push((n - 2, t))
+            floats.push((n.to_float() / 2.0 - 0.5, t))
+            bools.push((n == 1, t))
+            kinds.push((if n == 1 { High } else { Low }, t))
+            rows.push(Row { n: -n, name: t, id: i })
+            deep.push(((n, t), i % 5))
+            wide.push((n, g.upto(3), t))
+        }
+        let a = ints.sort()
+        let b = floats.sort()
+        let c = bools.sort()
+        let d = kinds.sort()
+        let e = rows.sort()
+        let f = deep.sort()
+        let w = wide.sort()
+        let right = ordered(a) && ordered(b) && ordered(c) && ordered(d) && ordered(e) && ordered(f) && ordered(w)
+        let mut h = 0
+        for i in 0..<size {
+            h = sum("{a[i]}{b[i]}{c[i]}{d[i].1}{e[i].n} {e[i].name} {e[i].id}{f[i]}{w[i]}", h)
+        }
+        // most first, then by name, as a count of words is shown
+        let by = rows.sort_by(|r| (-r.n, r.name))
+        for i in 0..<size {
+            h = sum("{by[i].id},", h)
+        }
+        o.print("{size} {right} {h}")
+    }
+    let words = [("pear", 2), ("fig", 5), ("apple", 2), ("a", 2), ("", 5)]
+    o.print("{words.map(|w| (-w.1, w.0)).sort()}")
+}
