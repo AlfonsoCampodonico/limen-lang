@@ -1,4 +1,4 @@
-// What the macOS and the headless half share: the shapes as drawn.lmn writes
+// What the macOS and the Linux half share: the shapes as drawn.lmn writes
 // them, the sheet of letters, and a renderer without a GPU for tests.
 #include <math.h>
 #include <pthread.h>

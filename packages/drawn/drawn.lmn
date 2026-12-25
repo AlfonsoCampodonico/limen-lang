@@ -1,7 +1,7 @@
 // Windows whose every pixel the program draws, on the GPU: its own layout,
 // springs and text, after Rune (https://github.com/anomalyco/rune, MIT; see
 // NOTICE). For an app that wants its own look; the std `ui` module gives the
-// platform's widgets instead. A prototype: macOS only, and it will change.
+// platform's widgets instead. A prototype, and it will change.
 //
 //   fn view(on: Bool) -> drawn.El[Msg] {
 //       drawn.col().full().center().gap(16.0).fill(drawn.rgb(0x101114)).kids([
