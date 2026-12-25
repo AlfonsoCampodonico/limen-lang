@@ -146,6 +146,7 @@ pub fn run[S, M](f: Foreign, title: Str, first: S, inbox: Chan[M], view: fn(S) -
                     24 => s.hear(drawn.Click(x.to_int())),
                     25 => s.hear(drawn.Show(x.to_int())),
                     26 => s.hear(drawn.Say(x.to_int(), said)),
+                    27 => s.hear(drawn.Break),
                     _ => {},
                 },
                 None => {
@@ -179,6 +180,9 @@ fn way(x: Float) -> edit.Way {
     match x.to_int() {
         0 => edit.Letter,
         1 => edit.Word,
+        3 => edit.Row,
+        4 => edit.Page,
+        5 => edit.Whole,
         _ => edit.Line,
     }
 }
@@ -199,6 +203,7 @@ fn packed(parts: List[drawn.Part]) -> Bytes {
             Entry => 4,
             Password => 5,
             Picture => 6,
+            Area => 7,
         }.to_uint32())
         b.put_u32_le(at + 8, if p.focused { 1 } else { 0 }.to_uint32())
         let place: Array[Float32, 4] = [p.x.to_float32(), p.y.to_float32(), p.wide.to_float32(), p.tall.to_float32()]
