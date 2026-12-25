@@ -34,23 +34,44 @@ pub struct Board {
     pub handler_stack: Int,
     // the number UF2 files for it carry, when it takes them
     pub uf2: Option[Int],
+    // the program that plays it on a computer and how that is told which
+    // board it is, when there is one
+    pub emulator: Option[List[Str]],
 }
 
 // QEMU's mps2-an505 is there to test with, so it gets the RP2350's memory.
 pub fn all() -> List[Board] {
-    let m33 = Board { name: "qemu-m33", macro: "QEMU", triple: "thumb-linux-musleabihf", cpu: "cortex_m33", hz: 20000000, irqs: 124, flash: 0x10000000, flash_size: 4 << 20, ram: 0x38000000, ram_size: 520 << 10, stack: 32 << 10, task_stack: 8 << 10, handler_stack: 2 << 10, uf2: None }
-    [m33, { m33 with name: "rp2350", macro: "RP2350", hz: 150000000, irqs: 52, ram: 0x20000000, uf2: Some(0xe48bff59) }]
+    let m33 = Board { name: "qemu-m33", macro: "QEMU", triple: "thumb-linux-musleabihf", cpu: "cortex_m33", hz: 20000000, irqs: 124, flash: 0x10000000, flash_size: 4 << 20, ram: 0x38000000, ram_size: 520 << 10, stack: 32 << 10, task_stack: 8 << 10, handler_stack: 2 << 10, uf2: None, emulator: Some(["qemu-system-arm", "-M", "mps2-an505"]) }
+    [m33, { m33 with name: "rp2350", macro: "RP2350", hz: 150000000, irqs: 52, ram: 0x20000000, uf2: Some(0xe48bff59), emulator: None }]
 }
 
 pub fn named(name: Str) -> Option[Board] {
     all().find(|b| b.name == name)
 }
 
+// `words` as limen_board.c reads them: one string, with spaces between, and
+// any character that could be read another way (by a C compiler, or by
+// QEMU, whose options have commas) as %20.
+fn encoded(words: List[Str]) -> Str {
+    words.map(|w| w.bytes().map(|b| if b > 32 && b < 127 && ![34, 37, 44, 92].contains(b) { bytes([b]).to_str() } else { "%{hex(b / 16)}{hex(b % 16)}" }).join("")).join(" ")
+}
+
+// The command that runs `elf` on this computer as the board would, started
+// with `args`: its console is the command's, and its exit status too.
+pub fn emulated(self: Board, elf: Str, args: List[Str]) -> Option[List[Str]] {
+    let e = self.emulator?
+    Some(e + ["-nographic", "-monitor", "none", "-serial", "none", "-semihosting-config", "enable=on,target=native,arg=" + encoded(["limen"] + args), "-kernel", elf])
+}
+
+// The boards this computer can play, for a message.
+pub fn emulators() -> Str {
+    all().filter(|b| b.emulator.is_some()).map(|b| b.name).join(", ")
+}
+
 // The C compiler's flags for it, whoever's compiler it is. `words`: what the
 // program finds after its name, as if it had been started with them.
 pub fn flags(self: Board, words: List[Str]) -> List[Str] {
-    let encoded = words.map(|w| w.bytes().map(|b| if b > 32 && b < 127 && b != 37 && b != 34 && b != 92 { bytes([b]).to_str() } else { "%{hex(b / 16)}{hex(b % 16)}" }).join("")).join(" ")
-    ["-DLIMEN_BOARD", "-DLIMEN_BOARD_{self.macro}", "-DLIMEN_BOARD_HZ={self.hz}", "-DLIMEN_BOARD_IRQS={self.irqs}", "-DLIMEN_BOARD_TASK_STACK={self.task_stack}", "-DLIMEN_BOARD_SCHED_STACK=2048", "-DLIMEN_BOARD_WORDS=\"{encoded}\"", "-ffunction-sections", "-fdata-sections", "-nostartfiles"]
+    ["-DLIMEN_BOARD", "-DLIMEN_BOARD_{self.macro}", "-DLIMEN_BOARD_HZ={self.hz}", "-DLIMEN_BOARD_IRQS={self.irqs}", "-DLIMEN_BOARD_TASK_STACK={self.task_stack}", "-DLIMEN_BOARD_SCHED_STACK=2048", "-DLIMEN_BOARD_WORDS=\"{encoded(words)}\"", "-ffunction-sections", "-fdata-sections", "-nostartfiles"]
 }
 
 fn hex(n: Int) -> Str {
@@ -191,6 +212,12 @@ pub fn uf2(self: Board, elf: Bytes) -> Option[Bytes] {
 }
 
 // ---------- what a program cannot use ----------
+
+// What a board has nothing of that a test can ask for, as `Listed` in
+// limen.lmn says it.
+pub fn lacks(what: Str) -> Str {
+    if what == "net" { "network" } else if what == "env" { "environment" } else { "files" }
+}
 
 // The fields of `Root` a board has nothing for, and why.
 fn absent() -> List[(Str, Str)] {

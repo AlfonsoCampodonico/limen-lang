@@ -1,0 +1,8 @@
+test "tasks" (rand: Rand) {
+    let c: Chan[Int] = channel(1)
+    let n = rand.int(0, 10)
+    group g {
+        g.go(|| c.send(n))
+        assert_eq(c.recv(), Some(n))
+    }
+}

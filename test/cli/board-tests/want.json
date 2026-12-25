@@ -1,0 +1,59 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "a project's tests, on the board QEMU plays",
+      "when": "command -v zig && command -v qemu-system-arm",
+      "run": ["sh", "-c", "cd project && limen test --target qemu-m33 | sed 's/ ([0-9.]*m*s)$//'"],
+      "exit": 0,
+      "stdout": "ok    app.lmn: twice\nok    app.lmn: on this processor\nFAIL  app.lmn: only on a board\n      assertion failed: 6 != 7\n      --> app.lmn:19:5\nskip  app.lmn: files (qemu-m33 has no files)\nok    app.lmn: files in memory\nok    tasks.lmn: tasks\n5 tests in 2 files, 1 failed, 1 skipped\n"
+    },
+    {
+      "name": "one file's, with --run and --json",
+      "when": "command -v zig && command -v qemu-system-arm",
+      "run": ["sh", "-c", "cd project && limen test --target qemu-m33 app.lmn --run files --json | sed 's/\"seconds\":[0-9.]*/\"seconds\":0/g'"],
+      "exit": 0,
+      "stdout": "{\"tests\":[{\"name\":\"files\",\"ok\":true,\"skipped\":true,\"reason\":\"qemu-m33 has no files\",\"seconds\":0},{\"name\":\"files in memory\",\"ok\":true,\"seconds\":0}],\"benches\":[],\"passed\":2,\"failed\":0,\"seconds\":0}\n"
+    },
+    {
+      "name": "run gives a program its arguments and its status",
+      "when": "command -v zig && command -v qemu-system-arm",
+      "run": ["sh", "-c", "cd project && limen run --target qemu-m33 app.lmn -- a 'b c' d,e%"],
+      "exit": 0,
+      "stdout": "[\"a\", \"b c\", \"d,e%\"] Arm32 true\n"
+    },
+    {
+      "name": "a panic is its status 1",
+      "when": "command -v zig && command -v qemu-system-arm",
+      "run": ["limen", "run", "--target", "qemu-m33", "stops.lmn"],
+      "exit": 1,
+      "stdout": "",
+      "stderr": "panic: no\n  --> stops.lmn:2:5\n"
+    },
+    {
+      "name": "no QEMU: how to get it",
+      "run": ["limen", "test", "--target", "qemu-m33", "project/app.lmn"],
+      "env": {"PATH": "/nonexistent"},
+      "exit": 2,
+      "stderr_has": ["limen: running a program for qemu-m33 needs QEMU, and `qemu-system-arm` is not on the PATH"]
+    },
+    {
+      "name": "a board nothing plays",
+      "run": ["limen", "test", "--target", "rp2350", "project/app.lmn"],
+      "exit": 2,
+      "stderr_has": ["limen: no emulator plays rp2350: test --target takes qemu-m33"]
+    },
+    {
+      "name": "not a board",
+      "run": ["limen", "run", "--target", "linux-arm64", "stops.lmn"],
+      "exit": 2,
+      "stderr_has": ["limen: run --target takes a board that QEMU can play: qemu-m33"]
+    },
+    {
+      "name": "benchmarks",
+      "run": ["limen", "test", "--target", "qemu-m33", "--bench", "project/app.lmn"],
+      "exit": 2,
+      "stderr_has": ["limen: --target runs tests only"]
+    }
+  ]
+}
