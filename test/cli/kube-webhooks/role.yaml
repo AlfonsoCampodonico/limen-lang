@@ -1,0 +1,9 @@
+kind: Role
+metadata: { namespace: default }
+rules:
+  - { apiGroups: [""], resources: [secrets], verbs: [create] }
+  - { apiGroups: [""], resources: [secrets], resourceNames: [app-certificate], verbs: [get, update] }
+---
+kind: ClusterRole
+rules:
+  - { apiGroups: [admissionregistration.k8s.io], resources: [validatingwebhookconfigurations], resourceNames: [app], verbs: [get, patch] }

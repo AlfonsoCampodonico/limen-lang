@@ -1,0 +1,17 @@
+kind: ClusterRole
+rules:
+  - { apiGroups: [""], resources: [configmaps], verbs: [get, create, patch] }
+---
+kind: ValidatingWebhookConfiguration
+webhooks:
+  - name: check.example.com
+    clientConfig: { service: { name: app, namespace: default, path: /check/v1/configmaps } }
+    rules:
+      - { apiGroups: [""], apiVersions: [v1], resources: [configmaps], operations: [CREATE, UPDATE, DELETE] }
+---
+kind: MutatingWebhookConfiguration
+webhooks:
+  - name: change.example.com
+    clientConfig: { service: { name: app, namespace: default, path: /change/v1/configmaps } }
+    rules:
+      - { apiGroups: [""], apiVersions: [v1], resources: [configmaps], operations: [CREATE] }

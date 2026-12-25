@@ -1,0 +1,80 @@
+// Listener.replace_certificate: connections that are open keep what they
+// have, and new ones get the new certificate.
+fn answer(l: Listener) {
+    let _ = group g {
+        while let Ok(c) = l.accept() {
+            g.go(|| {
+                while let Ok(s) = c.read() && s != "" {
+                    let _ = c.write("{c.protocol()} {s}")
+                }
+                c.close()
+            })
+        }
+    }
+}
+
+fn ask(c: Conn, line: Str) -> Result[Str, IoError] {
+    c.write(line)?
+    c.read()
+}
+
+fn once(net: Net, addr: Str) -> Result[Str, IoError] {
+    let c = net.connect_tls(addr)?
+    let r = ask(c, "once")
+    c.close()
+    r
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let fs = root.fs
+    let first = (fs.read("server.pem")?, fs.read("server-key.pem")?)
+    let second = (fs.read("kube/server.pem")?, fs.read("kube/server-key.pem")?)
+    let net = root.net.offering(["h2"])?
+    let knows_first = net.trusting(fs.read("ca.pem")?)?
+    let knows_second = net.trusting(fs.read("kube/ca.pem")?)?
+    let both = net.trusting(fs.read("ca.pem")? + fs.read("kube/ca.pem")?)?
+    let l = (root.listen.offering(["h2"])?).on_tls("127.0.0.1:0", first.0, first.1)?
+    let addr = "127.0.0.1:{l.port()}"
+    group g {
+        g.go(|| answer(l))
+        g.go(|| {
+            let c = knows_first.connect_tls(addr) ?? panic("no connection")
+            root.stdout.print("open: {ask(c, "one")}")
+            root.stdout.print("replaced: {l.replace_certificate(second.0, second.1)}")
+            root.stdout.print("open: {ask(c, "two")}")
+            c.close()
+            root.stdout.print("the first authority: {once(knows_first, addr).is_err()}")
+            root.stdout.print("the second: {once(knows_second, addr)}")
+            // what cannot be used changes nothing
+            root.stdout.print("{l.replace_certificate(first.0, second.1)}")
+            root.stdout.print("{l.replace_certificate("", "")}")
+            root.stdout.print("the second: {once(knows_second, addr)}")
+            // replaced while others connect
+            let bad = atomic(0)
+            group h {
+                for _ in 0..<4 {
+                    h.go(|| {
+                        for _ in 0..<20 {
+                            if once(both, addr).is_err() {
+                                let _ = bad.add(1)
+                            }
+                        }
+                    })
+                }
+                h.go(|| {
+                    for i in 0..<100 {
+                        let (cert, key) = if i % 2 == 0 { first } else { second }
+                        if l.replace_certificate(cert, key).is_err() {
+                            let _ = bad.add(1000)
+                        }
+                    }
+                })
+            }
+            root.stdout.print("failed: {bad.get()}")
+            l.close()
+        })
+    }
+    let plain = root.listen.on("127.0.0.1:0")?
+    root.stdout.print("{plain.replace_certificate(first.0, first.1)}")
+    Ok(())
+}

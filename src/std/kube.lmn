@@ -45,10 +45,12 @@ use url
 use yaml
 
 // The runtime's line to stderr, for a sync that panicked (as in http), and
-// where the panic the last `catch` stopped happened (as in supervisor).
+// where the panic the last `catch` stopped happened (as in supervisor), and
+// what makes a webhook's certificate (as in crypto).
 foreign "limen" {
     fn limen_eprint(s: Str)
     fn limen_panic_where() -> Str
+    fn limen_crypto(op: Int, a: Bytes, b: Bytes, c: Bytes, d: Bytes) -> Bytes
 }
 
 // A connection to one API server. The fields are the module's own. Its
@@ -3076,8 +3078,11 @@ pub fn live(self: Client) -> Client {
 //   k.operate(watches, clock, rand, root.signals.stop_requested(), report, sync, lease: Some(lease))?
 //
 //   fn sync(k: kube.Client, namespace: Str, name: Str) -> Result[kube.Outcome, dyn Error]
-pub fn operate(self: Client, watches: List[Watched], clock: Clock, rand: Rand, stop: Chan[()], report: fn(Str), sync: fn(Client, Str, Str) -> Result[Outcome, dyn Error], lease: Option[Lease] = None, workers: Workers = 4, max_ms: Int[ms] = 5min, leading: Option[fn(Bool)] = None) -> Result[(), IoError] {
-    let client = self
+pub fn operate(self: Client, watches: List[Watched], clock: Clock, rand: Rand, stop: Chan[()], report: fn(Str), sync: fn(Client, Str, Str) -> Result[Outcome, dyn Error], lease: Option[Lease] = None, workers: Workers = 4, max_ms: Int[ms] = 5min, leading: Option[fn(Bool)] = None, webhooks: Option[Webhooks] = None) -> Result[(), IoError] {
+    with_webhooks(self, webhooks, clock, rand, stop, report, |quit| operate_until(self, watches, clock, rand, quit, report, sync, lease, workers, max_ms, leading))
+}
+
+fn operate_until(client: Client, watches: List[Watched], clock: Clock, rand: Rand, stop: Chan[()], report: fn(Str), sync: fn(Client, Str, Str) -> Result[Outcome, dyn Error], lease: Option[Lease], workers: Workers, max_ms: Int[ms], leading: Option[fn(Bool)]) -> Result[(), IoError] {
     let mut held = lease
     if let Some(first) = lease {
         let mut k = client
@@ -3149,8 +3154,8 @@ pub fn operate(self: Client, watches: List[Watched], clock: Clock, rand: Rand, s
 }
 
 // As for `Client`. `sync` gets a `Client`, lent by this one (`lend`).
-pub fn operate(self: ExecClient, watches: List[Watched], clock: Clock, rand: Rand, stop: Chan[()], report: fn(Str), sync: fn(Client, Str, Str) -> Result[Outcome, dyn Error], lease: Option[Lease] = None, workers: Workers = 4, max_ms: Int[ms] = 5min, leading: Option[fn(Bool)] = None) -> Result[(), IoError] {
-    self.lend(report, |k| k.operate(watches, clock, rand, stop, report, sync, lease, workers, max_ms, leading))
+pub fn operate(self: ExecClient, watches: List[Watched], clock: Clock, rand: Rand, stop: Chan[()], report: fn(Str), sync: fn(Client, Str, Str) -> Result[Outcome, dyn Error], lease: Option[Lease] = None, workers: Workers = 4, max_ms: Int[ms] = 5min, leading: Option[fn(Bool)] = None, webhooks: Option[Webhooks] = None) -> Result[(), IoError] {
+    self.lend(report, |k| k.operate(watches, clock, rand, stop, report, sync, lease, workers, max_ms, leading, webhooks))
 }
 
 fn follow_all(client: Client, watches: List[Watched], kept: List[Option[Store]], filled: Chan[()], keys: Chan[Str], clock: Clock, rand: Rand, halt: Chan[()], report: fn(Str)) {
@@ -3200,6 +3205,601 @@ fn sync_key(client: Client, key: Str, report: fn(Str), sync: fn(Client, Str, Str
     }
 }
 
+// ---------- webhooks ----------
+//
+// The API server asks a program about an object before it keeps it: whether
+// it may be so (`check`), or how it should be (`change`). It asks over HTTPS,
+// so there is a certificate too, which is made here unless there are files of
+// one.
+
+// What the API server asks about.
+pub struct Ask[T] {
+    // "CREATE", "UPDATE" or "DELETE"
+    pub operation: Str,
+    // the object as it would be; for a DELETE, as it is
+    pub object: T,
+    // as it was before an UPDATE; None when that does not decode as a `T`,
+    // such as one from before a field was required
+    pub old: Option[T],
+    // who asks for it
+    pub user: Str,
+    pub groups: List[Str],
+    // whether nothing is to be kept, as for `kubectl apply --dry-run=server`
+    pub dry_run: Bool,
+    ..
+}
+
+// A function the API server asks, from `check` or `change`, and the path it
+// asks at.
+pub struct Hook {
+    path: Str,
+    changes: Bool,
+    api: Str,
+    plural: Str,
+    // from the `request` of an AdmissionReview to a JSON Patch, [] for none,
+    // or why not
+    answer: fn(json.Value) -> Result[List[json.Value], Str],
+}
+
+// Say whether an object of `c` may be as `ask` has it. The text of an `Err` is
+// what `kubectl` prints to whoever asked for it. The API server asks at
+// `/check/` and the kind's apiVersion and plural, `/check/apps/v1/deployments`.
+pub fn check[T](c: Collection[T], f: fn(Ask[T]) -> Result[(), Str]) -> Hook {
+    Hook { path: "/check/{c.api}/{c.plural}", changes: false, api: c.api, plural: c.plural, answer: |q| {
+        if let Some(ask) = ask_of(c, q)? {
+            f(ask)?
+        }
+        Ok([])
+    } }
+}
+
+// Say how an object of `c` should be: `f` gives it back as it is, or changed.
+// Only what `f` changed is sent, so a field that `T` does not have stays. The
+// API server asks at `/change/apps/v1/deployments`.
+pub fn change[T](c: Collection[T], f: fn(Ask[T]) -> Result[T, Str]) -> Hook {
+    Hook { path: "/change/{c.api}/{c.plural}", changes: true, api: c.api, plural: c.plural, answer: |q| {
+        let Some(ask) = ask_of(c, q)? else { return Ok([]) }
+        let new = f(ask)?
+        let there = q.get("object") ?? json.Null
+        // a deleted object cannot be changed
+        Ok(if there == json.Null { [] } else { differences(there, (c.encode)(ask.object), (c.encode)(new), "") })
+    } }
+}
+
+// None for a deleted object that does not decode: it may go.
+fn ask_of[T](c: Collection[T], q: json.Value) -> Result[Option[Ask[T]], Str] {
+    let some = |key: Str| q.get(key).flat_map(|v| if v == json.Null { None } else { Some(v) })
+    let old = some("oldObject").flat_map(|v| (c.decode)(v).ok())
+    let who = q.get("userInfo") ?? json.Null
+    let object = match some("object") {
+        Some(v) => (c.decode)(v).map_error(|e| "it is not a {c.kind}: {e}")?,
+        None => old ?? { return Ok(None) },
+    }
+    Ok(Some(Ask {
+        operation: str_in(q, "operation"),
+        object,
+        old: if some("object").is_some() { old } else { None },
+        user: str_in(who, "username"),
+        groups: (who.get("groups").flat_map(|l| l.as_list()) ?? []).map(|g| g.as_str() ?? ""),
+        dry_run: q.get("dryRun") == Some(json.Bool(true)),
+    }))
+}
+
+// The JSON Patch (RFC 6902) that makes of `there` what `new` has other than
+// `old`, which is `there` as far as the type knows it.
+fn differences(there: json.Value, old: json.Value, new: json.Value, at: Str) -> List[json.Value] {
+    if same(old, new) {
+        return []
+    }
+    let mut out: List[json.Value] = []
+    match (there, old, new) {
+        (json.Obj(_), json.Obj(before), json.Obj(after)) => {
+            for f in before {
+                if new.get(f.key).is_none() && there.get(f.key).is_some() {
+                    out.push(patch_step("remove", member(at, f.key), None))
+                }
+            }
+            for f in after {
+                match (there.get(f.key), old.get(f.key)) {
+                    (Some(t), Some(o)) => { out = out + differences(t, o, f.value, member(at, f.key)) },
+                    (_, o) => if !same(o ?? json.Null, f.value) {
+                        out.push(patch_step("add", member(at, f.key), Some(f.value)))
+                    },
+                }
+            }
+        },
+        (json.Arr(items), json.Arr(before), json.Arr(after)) if items.len() == before.len() => {
+            // what is the same at both ends stays
+            let most = before.len().min(after.len())
+            let mut head = 0
+            while head < most && same(before[head], after[head]) {
+                head = head + 1
+            }
+            let mut tail = 0
+            while tail < most - head && same(before[before.len() - 1 - tail], after[after.len() - 1 - tail]) {
+                tail = tail + 1
+            }
+            let (left, right) = (before.len() - tail, after.len() - tail)
+            if left == right {
+                for i in head..<left {
+                    out = out + differences(items[i], before[i], after[i], "{at}/{i}")
+                }
+            } else {
+                for _ in head..<left {
+                    out.push(patch_step("remove", "{at}/{head}", None))
+                }
+                for i in head..<right {
+                    out.push(patch_step("add", "{at}/{i}", Some(after[i])))
+                }
+            }
+        },
+        _ => out.push(patch_step("replace", at, Some(new))),
+    }
+    out
+}
+
+fn member(at: Str, key: Str) -> Str {
+    "{at}/{key.replace("~", "~0").replace("/", "~1")}"
+}
+
+fn patch_step(op: Str, path: Str, value: Option[json.Value]) -> json.Value {
+    let mut fields = [json.field("op", json.Str(op)), json.field("path", json.Str(path))]
+    if let Some(v) = value {
+        fields.push(json.field("value", v))
+    }
+    json.Obj(fields)
+}
+
+// The hooks of a program, where it answers them, and its certificate.
+pub struct Webhooks {
+    listen: Listen,
+    addr: Str,
+    service: Str,
+    configuration: Str,
+    hooks: List[Hook],
+    certificate: Option[Certificate],
+}
+
+// Answer `hooks` on `addr`, "0.0.0.0:9443", behind the Service `service` in
+// the program's namespace: for `operate`, or for `answer` when there is no
+// more to the program.
+//
+// The API server asks what a ValidatingWebhookConfiguration (for `check`) and
+// a MutatingWebhookConfiguration (for `change`) say, each called
+// `configuration`, or as the Service is when that is "". Those are in the
+// program's manifest, all but the `caBundle`.
+//
+// The certificate is made here, for 90 days, and kept in the Secret
+// `SERVICE-certificate`, which all replicas share; its authority is written as
+// the `caBundle`. After 60 days there is a new one, which is used once the API
+// server knows both. It takes `get`, `create` and `update` of that Secret, and
+// `get` and `patch` of the configurations. With a `certificate`, from
+// `certificate_files`, none of that is done, and none of it is needed.
+//
+// `GET /ready` on the same address says 200, for the pod's readinessProbe.
+pub fn webhooks(listen: Listen, addr: Str, service: Str, hooks: List[Hook], configuration: Str = "", certificate: Option[Certificate] = None) -> Webhooks {
+    Webhooks { listen, addr, service, configuration: if configuration == "" { service } else { configuration }, hooks, certificate }
+}
+
+// Files of a certificate that something else renews.
+pub struct Certificate {
+    fs: Fs,
+    dir: Str,
+}
+
+// The certificate in the files `tls.crt` and `tls.key` of `dir`, as a mounted
+// Secret of cert-manager's has them. They are looked at every minute, and a
+// new certificate is used with no restart. cert-manager writes the `caBundle`
+// too, for a configuration annotated `cert-manager.io/inject-ca-from`.
+pub fn certificate_files(fs: Fs, dir: Str = "") -> Certificate {
+    Certificate { fs, dir }
+}
+
+// Answer webhooks until `stop` closes, for a program that does nothing else.
+// The result is an `Err` only when it cannot listen: what is wrong with the
+// certificate or the configurations goes to `report`, and is tried again.
+pub fn answer(self: Client, webhooks: Webhooks, clock: Clock, rand: Rand, stop: Chan[()], report: fn(Str)) -> Result[(), IoError] {
+    with_webhooks(self, Some(webhooks), clock, rand, stop, report, |quit| {
+        quit.recv()
+        Ok(())
+    })
+}
+
+// `run` until `stop`, and the hooks answered as long. A program told to stop
+// answers for 3 s more, until the API server has heard that its pod is no
+// longer behind the Service.
+fn with_webhooks(k: Client, webhooks: Option[Webhooks], clock: Clock, rand: Rand, stop: Chan[()], report: fn(Str), run: fn(Chan[()]) -> Result[(), IoError]) -> Result[(), IoError] {
+    let Some(w) = webhooks else { return run(stop) }
+    let quit: Chan[()] = channel(0)
+    let failed: Chan[()] = channel(0)
+    let ran: Chan[()] = channel(0)
+    let done: Chan[()] = channel(0)
+    let result: Shared[Result[(), IoError]] = shared(Ok(()))
+    let _ = group g interleaved {
+        g.go(|| {
+            select {
+                stop.recv() => (),
+                failed.recv() => (),
+                ran.recv() => (),
+            }
+            quit.close()
+        })
+        g.go(|| {
+            let r = run(quit)
+            ran.close()
+            if r.is_err() {
+                result.set(r)
+            } else {
+                select {
+                    failed.recv() => (),
+                    clock.after(3s) => (),
+                }
+            }
+            done.close()
+        })
+        g.go(|| {
+            if let Err(e) = answer_all(k, w, clock, rand, done, report) {
+                result.set(Err(e))
+                failed.close()
+            }
+        })
+    }
+    result.get()
+}
+
+fn answer_all(k: Client, w: Webhooks, clock: Clock, rand: Rand, stop: Chan[()], report: fn(Str)) -> Result[(), IoError] {
+    let mut k = k.live()
+    let mut said = ""
+    let mut failed = 0
+    let mut pair = ("", "")
+    while pair.0 == "" {
+        match certificate_of(mut k, w, clock, rand) {
+            Ok(p) => { pair = p },
+            Err(e) => {
+                if e != said {
+                    report("webhooks: {e}; trying again")
+                    said = e
+                }
+                failed = failed + 1
+                select {
+                    stop.recv() => { return Ok(()) },
+                    clock.after((1000ms * failed).min(30s)) => (),
+                }
+            },
+        }
+    }
+    let l = w.listen.on_tls(w.addr, pair.0, pair.1)?
+    report("webhooks: answering on {w.addr}")
+    let result: Shared[Result[(), IoError]] = shared(Ok(()))
+    let ended: Chan[()] = channel(0)
+    let _ = group g interleaved until ended.recv() {
+        g.go(|| {
+            result.set(http.server(clock).serve_until(l, stop, |r| answer_hook(w.hooks, r)))
+            ended.close()
+        })
+        let first = pair
+        g.go(|| {
+            let mut k = k
+            let mut used = first
+            let mut said = ""
+            while true {
+                let trouble = match tend(mut k, w, l, used, clock, rand) {
+                    Ok(p) => {
+                        used = p
+                        ""
+                    },
+                    Err(e) => e,
+                }
+                if trouble != said && trouble != "" {
+                    report("webhooks: {trouble}; trying again")
+                }
+                said = trouble
+                clock.sleep(if trouble == "" { 1min } else { 10s })
+            }
+        })
+    }
+    result.get()
+}
+
+// The answer to one request of the API server.
+fn answer_hook(hooks: List[Hook], r: http.Request) -> http.Response {
+    let (path, _) = cut_at(r.path, "?") ?? (r.path, "")
+    if path == "/ready" {
+        return http.text(200, "ok\n")
+    }
+    let Some(h) = hooks.find(|h| h.path == path) else { return http.text(404, "nothing answers {path}\n") }
+    let Some(q) = json.parse(r.body).ok().flat_map(|v| v.get("request")) else { return http.text(400, "not an AdmissionReview\n") }
+    let mut fields = [json.field("uid", q.get("uid") ?? json.Null)]
+    match (h.answer)(q) {
+        Ok(patch) => {
+            fields.push(json.field("allowed", json.Bool(true)))
+            if !patch.is_empty() {
+                fields.push(json.field("patchType", json.Str("JSONPatch")))
+                fields.push(json.field("patch", json.Str(base64.encode(json.stringify(json.Arr(patch)).to_bytes()))))
+            }
+        },
+        Err(why) => {
+            fields.push(json.field("allowed", json.Bool(false)))
+            fields.push(json.field("status", json.Obj([
+                json.field("code", json.Int(403)),
+                json.field("reason", json.Str("Forbidden")),
+                json.field("message", json.Str(why)),
+            ])))
+        },
+    }
+    http.json(200, json.stringify(json.Obj([
+        json.field("apiVersion", json.Str("admission.k8s.io/v1")),
+        json.field("kind", json.Str("AdmissionReview")),
+        json.field("response", json.Obj(fields)),
+    ])))
+}
+
+// ---------- their certificate ----------
+
+// The certificate and key to answer with, in PEM.
+fn certificate_of(mut k: Client, w: Webhooks, clock: Clock, rand: Rand) -> Result[(Str, Str), Str] {
+    if let Some(c) = w.certificate {
+        let read = |name: Str| c.fs.read(if c.dir == "" { name } else { path.join(c.dir, name) }).map_error(|e| e.message())
+        return Ok((read("tls.crt")?, read("tls.key")?))
+    }
+    let s = held_secret(mut k, w, clock, rand)?
+    Ok((s.cert, s.key))
+}
+
+// Look after the certificate, once: what is due is done, and the listener
+// uses the one that `certificate_of` gives.
+fn tend(mut k: Client, w: Webhooks, l: Listener, used: (Str, Str), clock: Clock, rand: Rand) -> Result[(Str, Str), Str] {
+    let now = certificate_of(mut k, w, clock, rand)?
+    if now != used {
+        l.replace_certificate(now.0, now.1).map_error(|e| e.message())?
+    }
+    if w.certificate.is_none() {
+        let s = held_secret(mut k, w, clock, rand)?
+        let bundle = [s.cert, s.next, s.old].filter(|c| c != "").join("")
+        for changes in [false, true] {
+            let paths = w.hooks.filter(|h| h.changes == changes).map(|h| h.path)
+            if !paths.is_empty() {
+                let plural = if changes { "mutatingwebhookconfigurations" } else { "validatingwebhookconfigurations" }
+                let _ = trust(mut k, w, "/apis/admissionregistration.k8s.io/v1/{plural}/{w.configuration}", paths, bundle)?
+            }
+        }
+        // the API server knows the next one by now, so it can be used
+        if s.next != "" && let Some((from, _)) = dates(s.next) && clock.now_ms() > from + slack() + 1h {
+            let _ = write_secret(mut k, w, { s with cert: s.next, key: s.next_key, next: "", next_key: "", old: s.cert })?
+        }
+    }
+    Ok(now)
+}
+
+// Write `bundle` as the caBundle of the webhooks that lead to the program.
+fn trust(mut k: Client, w: Webhooks, path: Str, paths: List[Str], bundle: Str) -> Result[(), Str] {
+    let (code, v) = k.get(path).map_error(|e| e.message())?
+    if code >= 300 {
+        return Err(failure("GET", path, code, v))
+    }
+    let encoded = json.Str(base64.encode(bundle.to_bytes()))
+    let mut asked: List[Str] = []
+    let mut hooks: List[json.Value] = []
+    let mut stale = false
+    for h in v.get("webhooks").flat_map(|l| l.as_list()) ?? [] {
+        let to = h.get("clientConfig") ?? json.Obj([])
+        let service = to.get("service") ?? json.Null
+        if str_in(service, "name") == w.service && str_in(service, "namespace") == k.ns {
+            asked.push(str_in(service, "path"))
+            stale = stale || to.get("caBundle") != Some(encoded)
+            hooks.push(with_member(h, "clientConfig", with_member(to, "caBundle", encoded)))
+        } else {
+            hooks.push(h)
+        }
+    }
+    if stale {
+        // the whole list, so only if nobody changed it meanwhile
+        let (code, v) = k.patch(path, "webhooks", json.Obj([
+            json.field("metadata", json.Obj([json.field("resourceVersion", json.Str(list_meta(v, "resourceVersion")))])),
+            json.field("webhooks", json.Arr(hooks)),
+        ])).map_error(|e| e.message())?
+        if code >= 300 && code != 409 {
+            return Err(failure("PATCH", path, code, v))
+        }
+    }
+    match paths.find(|p| !asked.contains(p)) {
+        Some(p) => Err("{path}: no webhook in it asks {p} of the Service {w.service} in {k.ns}"),
+        None => Ok(()),
+    }
+}
+
+fn failure(method: Str, path: Str, code: Int, v: json.Value) -> Str {
+    let message = status_message(v)
+    if message == "" { "{method} {path}: {code}" } else { "{method} {path}: {code} {message}" }
+}
+
+// The Secret: the certificate in use, the one to use next, "" when it is not
+// time yet, and the one used before, which other replicas may still use.
+struct Held {
+    // "" when there is no Secret yet
+    version: Str,
+    cert: Str,
+    key: Str,
+    next: Str,
+    next_key: Str,
+    old: Str,
+}
+
+fn secret_name(w: Webhooks) -> Str {
+    "{w.service}-certificate"
+}
+
+// Read it, after what is due: the first certificate, a next one after 60 days,
+// and one in place of one that has expired. Of several replicas that write it
+// at once, one does, and the others read what it wrote.
+fn held_secret(mut k: Client, w: Webhooks, clock: Clock, rand: Rand) -> Result[Held, Str] {
+    let path = "/api/v1/namespaces/{k.ns}/secrets/{secret_name(w)}"
+    for _ in 0..<5 {
+        let (code, v) = k.get(path).map_error(|e| e.message())?
+        if code >= 300 && code != 404 {
+            return Err(failure("GET", path, code, v))
+        }
+        let of = |key: Str| v.get("data").flat_map(|d| base64.decode_str(str_in(d, key)).ok()) ?? ""
+        let s = if code == 404 {
+            Held { version: "", cert: "", key: "", next: "", next_key: "", old: "" }
+        } else {
+            Held { version: list_meta(v, "resourceVersion"), cert: of("tls.crt"), key: of("tls.key"), next: of("next.crt"), next_key: of("next.key"), old: of("old.crt") }
+        }
+        let now = clock.now_ms()
+        let good = |cert: Str| match dates(cert) {
+            Some((_, to)) => to > now,
+            None => false,
+        }
+        let due = if !good(s.cert) || s.key == "" {
+            let (cert, key) = if good(s.next) { (s.next, s.next_key) } else { new_certificate(rand, now, "{w.service}.{k.ns}.svc")? }
+            { s with cert: cert, key: key, next: "", next_key: "", old: "" }
+        } else if s.next == "" && let Some((from, _)) = dates(s.cert) && now > from + slack() + time.days(60) {
+            let (cert, key) = new_certificate(rand, now, "{w.service}.{k.ns}.svc")?
+            { s with next: cert, next_key: key }
+        } else {
+            return Ok(s)
+        }
+        let _ = write_secret(mut k, w, due)?
+    }
+    Err("{path}: it changes all the time")
+}
+
+// `false` when another wrote it first.
+fn write_secret(mut k: Client, w: Webhooks, s: Held) -> Result[Bool, Str] {
+    let mut data: List[json.Field] = []
+    for (key, text) in [("tls.crt", s.cert), ("tls.key", s.key), ("next.crt", s.next), ("next.key", s.next_key), ("old.crt", s.old)] {
+        if text != "" {
+            data.push(json.field(key, json.Str(base64.encode(text.to_bytes()))))
+        }
+    }
+    let mut meta = [json.field("name", json.Str(secret_name(w))), json.field("namespace", json.Str(k.ns))]
+    if s.version != "" {
+        meta.push(json.field("resourceVersion", json.Str(s.version)))
+    }
+    let body = json.Obj([
+        json.field("apiVersion", json.Str("v1")),
+        json.field("kind", json.Str("Secret")),
+        json.field("metadata", json.Obj(meta)),
+        json.field("type", json.Str("kubernetes.io/tls")),
+        json.field("data", json.Obj(data)),
+    ])
+    let all = "/api/v1/namespaces/{k.ns}/secrets"
+    let (method, path) = if s.version == "" { ("POST", all) } else { ("PUT", "{all}/{secret_name(w)}") }
+    let r = if s.version == "" { k.create(path, "webhooks", body) } else { k.replace(path, "webhooks", body) }
+    let (code, v) = r.map_error(|e| e.message())?
+    if code >= 300 && code != 409 {
+        return Err(failure(method, path, code, v))
+    }
+    Ok(code < 300)
+}
+
+// How long before it is made a certificate is valid from, for clocks that are
+// behind.
+fn slack() -> Int[ms] {
+    1h
+}
+
+// A certificate for 90 days, and its key, for the server `name`: ECDSA on
+// P-256, signed by itself, so it is its own authority. In PEM.
+fn new_certificate(rand: Rand, now: Int[ms], name: Str) -> Result[(Str, Str), Str] {
+    let scalar = rand.bytes(32)
+    let curve = [6, 8, 42, 134, 72, 206, 61, 3, 1, 7]
+    let signed = der(48, bytes([6, 8, 42, 134, 72, 206, 61, 4, 3, 2]))
+    let public = der(48, der(48, bytes([6, 7, 42, 134, 72, 206, 61, 2, 1] + curve)) + der(3, bytes([0]) + p256(13, scalar, bytes([]))?))
+    let who = der(48, der(49, der(48, bytes([6, 3, 85, 4, 3]) + der(12, "webhooks".to_bytes()))))
+    // for this name, and to be a server
+    let names = der(48, bytes([6, 3, 85, 29, 17]) + der(4, der(48, der(130, name.to_bytes()))))
+    let usage = der(48, bytes([6, 3, 85, 29, 37]) + der(4, der(48, bytes([6, 8, 43, 6, 1, 5, 5, 7, 3, 1]))))
+    let head = bytes([160, 3, 2, 1, 2]) + der(2, bytes([1]) + rand.bytes(15)) + signed + who
+    let valid = der(48, der_time(now - slack()) + der_time(now + time.days(90)))
+    let body = der(48, head + valid + who + public + der(163, der(48, names + usage)))
+    let cert = der(48, body + signed + der(3, bytes([0]) + p256(14, scalar, body)?))
+    let key = der(48, bytes([2, 1, 1]) + der(4, scalar) + der(160, bytes(curve)))
+    Ok((pem("CERTIFICATE", cert), pem("EC PRIVATE KEY", key)))
+}
+
+// The runtime's P-256: 13 is the public point of a private key, 14 a
+// signature of `message`.
+fn p256(op: Int, private: Bytes, message: Bytes) -> Result[Bytes, Str] {
+    let r = limen_crypto(op, private, bytes([]), bytes([]), message)
+    let rest = r.slice(1, r.len())
+    if r[0] == 0 { Ok(rest) } else { Err(rest.to_str()) }
+}
+
+fn der(tag: Int, body: Bytes) -> Bytes {
+    let n = body.len()
+    let size = if n < 128 { [n] } else if n < 256 { [129, n] } else { [130, n / 256, n % 256] }
+    bytes([tag] + size) + body
+}
+
+fn der_time(at: Int[ms]) -> Bytes {
+    if time.parts(at).year < 2050 { der(23, time.format(at, "%y%m%d%H%M%SZ").to_bytes()) } else { der(24, time.format(at, "%Y%m%d%H%M%SZ").to_bytes()) }
+}
+
+fn pem(kind: Str, body: Bytes) -> Str {
+    let text = base64.encode(body)
+    let mut out = "-----BEGIN {kind}-----\n"
+    let mut i = 0
+    while i < text.len() {
+        out = out + text.slice(i, (i + 64).min(text.len())) + "\n"
+        i = i + 64
+    }
+    out + "-----END {kind}-----\n"
+}
+
+// From when and to when the first certificate in `text` is valid.
+fn dates(text: Str) -> Option[(Int[ms], Int[ms])] {
+    let (_, after) = cut_at(text, "-----BEGIN CERTIFICATE-----")?
+    let (body, _) = cut_at(after, "-----END CERTIFICATE-----")?
+    let all = base64.decode(body.replace("\n", "").replace("\r", "").trim()).ok()?
+    let (_, cert, _) = der_read(all)?
+    let (_, rest, _) = der_read(cert)?
+    let mut rest = rest
+    // past the version, the serial number, the algorithm and the issuer
+    for _ in 0..<4 {
+        let (_, _, next) = der_read(rest)?
+        rest = next
+    }
+    let (_, valid, _) = der_read(rest)?
+    let (tag, from, next) = der_read(valid)?
+    let (tag2, to, _) = der_read(next)?
+    Some((time_in(tag, from)?, time_in(tag2, to)?))
+}
+
+// The value at the start of `b`: its tag, its body, and what follows it.
+fn der_read(b: Bytes) -> Option[(Int, Bytes, Bytes)] {
+    if b.len() < 2 {
+        return None
+    }
+    let mut n = b[1]
+    let mut at = 2
+    if n > 127 {
+        let more = n - 128
+        if more > 3 || b.len() < 2 + more {
+            return None
+        }
+        n = 0
+        for i in 0..<more {
+            n = n * 256 + b[2 + i]
+        }
+        at = 2 + more
+    }
+    if b.len() < at + n {
+        return None
+    }
+    Some((b[0], b.slice(at, at + n), b.slice(at + n, b.len())))
+}
+
+fn time_in(tag: Int, b: Bytes) -> Option[Int[ms]] {
+    let s = b.to_str()
+    let t = if tag == 24 { s } else if s.starts_with("5") || s.starts_with("6") || s.starts_with("7") || s.starts_with("8") || s.starts_with("9") { "19" + s } else { "20" + s }
+    if t.len() != 15 {
+        return None
+    }
+    let part = |a: Int, b: Int| t.slice(a, b)
+    time.parse_iso("{part(0, 4)}-{part(4, 6)}-{part(6, 8)}T{part(8, 10)}:{part(10, 12)}:{part(12, 14)}Z").ok()
+}
+
 // ---------- a cluster for tests ----------
 
 // For tests: an API server in memory, on the test's own network, that is
@@ -3217,6 +3817,11 @@ fn sync_key(client: Client, key: Str, report: fn(Str), sync: fn(Client, Str, Str
 //       }, role: embed("deploy.yaml"))
 //   }
 //
+// `webhooks` are asked about each object before it is kept, those of
+// `kube.change` first, as a cluster does. When `role` has
+// webhook configurations in it, they say which operations a hook is asked
+// about, and one that none of them names is a panic.
+//
 // `body` gets two clients of it: the first is the operator's, the second is
 // for what others do, such as making the App. With a `role`, a manifest with
 // ClusterRoles and Roles in it, the first may do only what those allow, as if
@@ -3231,23 +3836,24 @@ fn sync_key(client: Client, key: Str, report: fn(Str), sync: fn(Client, Str, Str
 // wants to see. An applied list replaces the one there, but for the owners
 // and finalizers of an object, where a cluster merges some others too. Its
 // address is `kubernetes:80`, for a test's `Faults`.
-pub fn fake(net: Net, listen: Listen, body: fn(Client, Client) -> Result[(), dyn Error], role: Str = "") {
+pub fn fake(net: Net, listen: Listen, body: fn(Client, Client) -> Result[(), dyn Error], role: Str = "", webhooks: List[Hook] = []) {
     let l = match listen.on("kubernetes:80") {
         Ok(l) => l,
         Err(e) => panic("kube.fake: {e.message()}: it needs a test's `listen: virtual Listen`"),
     }
     let rules = if role == "" { None } else { Some(rules_in(role)) }
+    let hooks = asked_in(role, webhooks)
     let user = proxy(net, "http://kubernetes")
     let operator = { user with token: secret.hide("operator") }
     // whoever holds the cluster gives it back; with it goes a channel that is
     // closed at the next change
     let state: Chan[(Cluster, Chan[()])] = channel(1)
-    state.send((Cluster { objects: [], version: 1, made: 0, log: [] }, channel(0)))
+    state.send((Cluster { objects: [], version: 1, made: 0, log: [], admit: |_, _, _, v| Ok(v) }, channel(0)))
     let done: Chan[()] = channel(0)
     let result: Shared[Option[Result[(), dyn Error]]] = shared(None)
     let _ = group g interleaved until done.recv() {
         g.go(|| {
-            let _ = http.accept_forever(l, |c| http.serve_stream(c, |r, c| answer_fake(state, rules, r, c)))
+            let _ = http.accept_forever(l, |c| http.serve_stream(c, |r, c| answer_fake(state, rules, hooks, r, c)))
         })
         g.go(|| {
             result.set(Some(body(operator, user)))
@@ -3290,6 +3896,9 @@ struct Cluster {
     version: Int,
     made: Int,
     log: List[Changed],
+    // what the webhooks make of an object before it is kept: the operation,
+    // where it is, as it was and as it would be
+    admit: fn(Str, Place, Option[json.Value], json.Value) -> Result[json.Value, Str],
 }
 
 struct Rule {
@@ -3306,10 +3915,6 @@ fn rules_in(role: Str) -> List[Rule] {
         Ok(d) => d,
         Err(e) => panic("kube.fake: the role: {e}"),
     }
-    let words = |n: yaml.Node, key: Str| (n.get(key).flat_map(|l| l.as_seq()) ?? []).flat_map(|w| match w.as_str() {
-        Some(s) => [s],
-        None => [],
-    })
     let mut out: List[Rule] = []
     let mut any = false
     for d in docs {
@@ -3333,6 +3938,95 @@ fn rules_in(role: Str) -> List[Rule] {
         panic("kube.fake: the role has no ClusterRole and no Role in it")
     }
     out
+}
+
+// The hooks, each with the operations it is asked about, as the webhook
+// configurations in a manifest say.
+fn asked_in(manifest: Str, hooks: List[Hook]) -> List[(Hook, List[Str])] {
+    let both = ["CREATE", "UPDATE"]
+    let docs = if hooks.is_empty() || manifest == "" { [] } else { yaml.parse_all(manifest) ?? [] }
+    let text = |n: Option[yaml.Node], key: Str| n.flat_map(|n| n.get(key)).flat_map(|x| x.as_str()) ?? ""
+    let kinds = ["ValidatingWebhookConfiguration", "MutatingWebhookConfiguration"]
+    let configurations = docs.filter(|d| kinds.contains(text(Some(d), "kind")))
+    if configurations.is_empty() {
+        return hooks.map(|h| (h, both))
+    }
+    let mut out: List[(Hook, List[Str])] = []
+    for h in hooks.filter(|h| h.changes) + hooks.filter(|h| !h.changes) {
+        let kind = kinds[if h.changes { 1 } else { 0 }]
+        let mut found = false
+        let mut operations: List[Str] = []
+        for d in configurations {
+            for w in if text(Some(d), "kind") == kind { d.get("webhooks").flat_map(|l| l.as_seq()) ?? [] } else { [] } {
+                if text(w.get("clientConfig").flat_map(|c| c.get("service")), "path") == h.path {
+                    found = true
+                    for r in w.get("rules").flat_map(|l| l.as_seq()) ?? [] {
+                        if words(r, "resources").any(|x| x == h.plural || x == "*") {
+                            operations = operations + words(r, "operations")
+                        }
+                    }
+                }
+            }
+        }
+        if !found {
+            panic("kube.fake: no {kind} in the manifest asks {h.path}")
+        }
+        out.push((h, operations))
+    }
+    out
+}
+
+fn admission(hooks: List[(Hook, List[Str])], user: Str, operation: Str, p: Place, old: Option[json.Value], new: json.Value) -> Result[json.Value, Str] {
+    let api = if p.api_group == "" { p.version } else { "{p.api_group}/{p.version}" }
+    let mut object = new
+    for (h, operations) in hooks {
+        if h.api != api || h.plural != p.plural || !operations.any(|o| o == operation || o == "*") {
+            continue
+        }
+        let gone = operation == "DELETE"
+        let asked = json.Obj([
+            json.field("uid", json.Str("1")),
+            json.field("operation", json.Str(operation)),
+            json.field("userInfo", json.Obj([json.field("username", json.Str(user)), json.field("groups", json.Arr([json.Str("system:authenticated")]))])),
+            json.field("object", if gone { json.Null } else { object }),
+            json.field("oldObject", if gone { object } else { old ?? json.Null }),
+        ])
+        match (h.answer)(asked) {
+            Ok(steps) => { object = patched(object, steps) },
+            Err(why) => { return Err("admission webhook {json.quote(h.path)} denied the request: {why}") },
+        }
+    }
+    Ok(object)
+}
+
+// `v` after the steps of a patch that `differences` made.
+fn patched(v: json.Value, steps: List[json.Value]) -> json.Value {
+    let mut out = v
+    for step in steps {
+        let at = str_in(step, "path").split("/").skip(1).map(|k| k.replace("~1", "/").replace("~0", "~"))
+        out = step_at(out, at, str_in(step, "op"), step.get("value") ?? json.Null)
+    }
+    out
+}
+
+fn step_at(v: json.Value, at: List[Str], op: Str, value: json.Value) -> json.Value {
+    let last = at.len() == 1
+    let key = at[0]
+    match v {
+        json.Arr(items) => {
+            let i = key.parse_int() ?? 0
+            json.Arr(items.take(i) + if !last { [step_at(items[i], at.skip(1), op, value)] } else if op == "remove" { [] } else { [value] } + items.skip(if op == "add" && last { i } else { i + 1 }))
+        },
+        _ if last && op == "remove" => without_member(v, key),
+        _ => with_member(v, key, if last { value } else { step_at(v.get(key) ?? json.Null, at.skip(1), op, value) }),
+    }
+}
+
+fn words(n: yaml.Node, key: Str) -> List[Str] {
+    (n.get(key).flat_map(|l| l.as_seq()) ?? []).flat_map(|w| match w.as_str() {
+        Some(s) => [s],
+        None => [],
+    })
 }
 
 fn allows(rules: List[Rule], verb: Str, p: Place) -> Bool {
@@ -3389,7 +4083,7 @@ fn missing(p: Place) -> (Int, json.Value) {
     refuse(404, "NotFound", "{kind} {json.quote(p.name)} not found")
 }
 
-fn answer_fake(state: Chan[(Cluster, Chan[()])], rules: Option[List[Rule]], r: http.Request, c: Conn) -> Result[(), IoError] {
+fn answer_fake(state: Chan[(Cluster, Chan[()])], rules: Option[List[Rule]], hooks: List[(Hook, List[Str])], r: http.Request, c: Conn) -> Result[(), IoError] {
     let (path, _) = cut_at(r.path, "?") ?? (r.path, "")
     let query = r.query()
     let asked = |key: Str| query.get(key) ?? ""
@@ -3421,29 +4115,46 @@ fn answer_fake(state: Chan[(Cluster, Chan[()])], rules: Option[List[Rule]], r: h
             Err(e) => { return reply(refuse(400, "BadRequest", "the body is not JSON: {e}")) },
         }
     }
-    let (before, changed) = state.recv() ?? { return Ok(()) }
-    let mut now = before
+    let user = if r.header("Authorization").is_some() { "operator" } else { "user" }
     let may_make = match limits {
         Some(rs) => allows(rs, "create", p),
         None => true,
     }
-    let a = match verb {
-        "list" => now.list(p, matches),
-        "get" => match now.find(p) {
-            Some(i) => (200, now.objects[i].value),
-            None => missing(p),
-        },
-        "create" => now.make(p, asked("fieldManager"), body),
-        "delete" => now.drop(p, body),
-        _ => now.write(p, r.method, r.header("Content-Type") ?? "", asked("fieldManager"), asked("force") == "true", body, may_make),
+    while true {
+        let (before, changed) = state.recv() ?? { return Ok(()) }
+        // a hook may ask the cluster itself, so nobody holds it meanwhile
+        let free = !hooks.is_empty() && verb != "get" && verb != "list"
+        if free {
+            state.send((before, changed))
+        }
+        let mut now = { before with admit: |operation, p, old, new| admission(hooks, user, operation, p, old, new) }
+        let a = match verb {
+            "list" => now.list(p, matches),
+            "get" => match now.find(p) {
+                Some(i) => (200, now.objects[i].value),
+                None => missing(p),
+            },
+            "create" => now.make(p, asked("fieldManager"), body),
+            "delete" => now.drop(p, body),
+            _ => now.write(p, r.method, r.header("Content-Type") ?? "", asked("fieldManager"), asked("force") == "true", body, may_make),
+        }
+        let (latest, changed) = if free {
+            state.recv() ?? { return Ok(()) }
+        } else { (before, changed) }
+        if latest.version != before.version {
+            // somebody changed it: once more, on what is there now
+            state.send((latest, changed))
+            continue
+        }
+        if now.version == before.version {
+            state.send((now, changed))
+        } else {
+            state.send((now, channel(0)))
+            changed.close()
+        }
+        return reply(a)
     }
-    if now.version == before.version {
-        state.send((now, changed))
-    } else {
-        state.send((now, channel(0)))
-        changed.close()
-    }
-    reply(a)
+    Ok(())
 }
 
 // ---------- its selectors ----------
@@ -3638,7 +4349,10 @@ fn store_new(mut self: Cluster, p: Place, writer: Str, body: json.Value) -> (Int
     meta = with_member(meta, "generation", json.Int(1))
     meta = with_member(meta, "creationTimestamp", json.Str("2026-01-01T00:00:00Z"))
     // the status is written by itself
-    let value = without_member(with_member(body, "metadata", meta), "status")
+    let value = match (self.admit)("CREATE", p, None, without_member(with_member(body, "metadata", meta), "status")) {
+        Ok(v) => v,
+        Err(why) => { return refuse(403, "Forbidden", why) },
+    }
     let mut fields: Map[Str, List[List[Str]]] = map()
     fields[writer] = leaves(without_member(body, "status"), [])
     self.objects.push(Kept { place: p, value, fields })
@@ -3724,6 +4438,12 @@ fn write(mut self: Cluster, p: Place, method: Str, content_type: Str, manager: S
         }
     }
     value = with_member(value, "metadata", if status { old.get("metadata") ?? meta } else { meta })
+    if !status {
+        value = match (self.admit)("UPDATE", kept.place, Some(old), value) {
+            Ok(v) => v,
+            Err(why) => { return refuse(403, "Forbidden", why) },
+        }
+    }
     if same(value, old) {
         self.objects[i] = { kept with fields: fields }
         return (200, old)
@@ -3763,6 +4483,9 @@ fn drop(mut self: Cluster, p: Place, options: json.Value) -> (Int, json.Value) {
     let want = options.get("preconditions").flat_map(|x| x.get("uid")).flat_map(|u| u.as_str()) ?? ""
     if want != "" && want != list_meta(value, "uid") {
         return refuse(409, "Conflict", "the UID in the precondition ({want}) does not match the UID in record ({list_meta(value, "uid")})")
+    }
+    if let Err(why) = (self.admit)("DELETE", p, None, value) {
+        return refuse(403, "Forbidden", why)
     }
     self.end(i)
     (200, match self.find(p) {

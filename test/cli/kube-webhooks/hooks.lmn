@@ -1,0 +1,278 @@
+// The webhooks of `kube`: what they are asked, what they answer, and their
+// certificate, against `kube.fake`.
+use base64
+use http
+use json
+use kube
+use time
+
+fn maps(ns: Str = "d") -> kube.Collection[json.Value] {
+    kube.collection("v1", "ConfigMap", "configmaps", true, ns, |v| Ok(v), |x| x)
+}
+
+fn at(v: json.Value, path: Str) -> Str {
+    let mut x = v
+    for p in path.split(".") {
+        x = x.get(p) ?? json.Null
+    }
+    x.as_str() ?? ""
+}
+
+fn parsed(text: Str) -> json.Value {
+    json.parse(text) ?? panic("not JSON: {text}")
+}
+
+fn object(name: Str, data: json.Value) -> json.Value {
+    json.Obj([
+        json.field("apiVersion", json.Str("v1")),
+        json.field("kind", json.Str("ConfigMap")),
+        json.field("metadata", json.Obj([json.field("name", json.Str(name)), json.field("namespace", json.Str("d"))])),
+        json.field("data", data),
+    ])
+}
+
+fn manifest() -> Str {
+    embed("manifest.yaml")
+}
+
+fn with_size(v: json.Value, size: Str) -> json.Value {
+    match v {
+        json.Obj(fields) => json.Obj(fields.map(|f| if f.key == "data" { json.field("data", json.Obj([json.field("size", json.Str(size))])) } else { f })),
+        _ => v,
+    }
+}
+
+test "objects are changed, then checked, before they are kept" (net: virtual Net, listen: virtual Listen) {
+    let asked: Shared[List[Str]] = shared([])
+    let hooks = |k: kube.Client| [
+        kube.check(maps(), |ask| {
+            let mut k = k
+            let old = ask.old.map(|o| at(o, "data.size")) ?? "-"
+            let _ = asked.update(|a| a + ["{ask.operation} {at(ask.object, "data.size")} was {old} by {ask.user}"])
+            // a hook may ask the cluster
+            let locked = (k.read(maps(), "lock").ok() ?? None).is_some()
+            if locked {
+                Err("the namespace is locked")
+            } else if at(ask.object, "data.size") == "huge" {
+                Err("size: huge is more than there is")
+            } else {
+                Ok(())
+            }
+        }),
+        kube.change(maps(), |ask| Ok(if at(ask.object, "data.size") == "" { with_size(ask.object, "small") } else { ask.object })),
+    ]
+    let mut own = kube.proxy(net, "http://kubernetes")
+    kube.fake(net, listen, |k, user| {
+        let mut k = k
+        let mut user = user
+        let a = k.put(maps(), "op", object("a", json.Obj([])))?
+        assert_eq(at(a, "data.size"), "small")
+        let refused = match user.add(maps(), "me", object("b", parsed(`{"size":"huge"}`))) {
+            Err(e) => e.message(),
+            Ok(_) => "",
+        }
+        assert_eq(refused, `403 Forbidden: admission webhook "/check/v1/configmaps" denied the request: size: huge is more than there is`)
+        // the change is only for a CREATE
+        let b = user.put(maps(), "op2", object("a", parsed(`{"other":"x"}`)))?
+        assert_eq(at(b, "data.other"), "x")
+        user.remove(maps(), b)?
+        user.add(maps(), "me", object("lock", parsed(`{"size":"1"}`)))?
+        assert(user.add(maps(), "me", object("c", parsed(`{"size":"1"}`))).is_err())
+        Ok(())
+    }, role: manifest(), webhooks: hooks(own))
+    assert_eq(asked.get(), [
+        "CREATE small was - by operator",
+        "CREATE huge was - by user",
+        "UPDATE small was small by user",
+        "DELETE small was - by user",
+        "CREATE 1 was - by user",
+        "CREATE 1 was - by user",
+    ])
+}
+
+test "a hook that the manifest does not name fails the test" (net: virtual Net, listen: virtual Listen) {
+    let r = catch(|| kube.fake(net, listen, |_, _| Ok(()), role: manifest().replace("path: /check/", "path: /chek/"), webhooks: [kube.check(maps(), |_| Ok(()))]))
+    match r {
+        Ok(_) => panic("it passed"),
+        Err(e) => assert_eq(e.message(), "kube.fake: no ValidatingWebhookConfiguration in the manifest asks /check/v1/configmaps"),
+    }
+}
+
+// ---------- what a change sends ----------
+
+fn some_value(rand: Rand, deep: Int) -> json.Value {
+    match if deep == 0 { rand.int(0, 2) } else { rand.int(0, 6) } {
+        0 => json.Int(rand.int(0, 3)),
+        1 => json.Str("s{rand.int(0, 3)}"),
+        2 | 3 => {
+            let mut items: List[json.Value] = []
+            for _ in 0..<rand.int(0, 5) {
+                items.push(some_value(rand, deep - 1))
+            }
+            json.Arr(items)
+        },
+        _ => some_object(rand, deep),
+    }
+}
+
+fn some_object(rand: Rand, deep: Int) -> json.Value {
+    let mut fields: List[json.Field] = []
+    for key in ["a", "b/c", "d~1", "e"] {
+        if rand.int(0, 3) > 0 {
+            fields.push(json.field(key, some_value(rand, deep - 1)))
+        }
+    }
+    json.Obj(fields)
+}
+
+// `v` with a field in each object that a type knows nothing of, and without.
+fn marked(v: json.Value) -> json.Value {
+    match v {
+        json.Obj(fields) => json.Obj(fields.map(|f| json.field(f.key, marked(f.value))) + [json.field("unknown", json.Int(1))]),
+        json.Arr(items) => json.Arr(items.map(|x| marked(x))),
+        _ => v,
+    }
+}
+
+fn known(v: json.Value) -> json.Value {
+    match v {
+        json.Obj(fields) => json.Obj(fields.filter(|f| f.key != "unknown").map(|f| json.field(f.key, known(f.value)))),
+        json.Arr(items) => json.Arr(items.map(|x| known(x))),
+        _ => v,
+    }
+}
+
+// Its fields in order, to compare.
+fn sorted(v: json.Value) -> Str {
+    match v {
+        json.Obj(fields) => "\{" + fields.map(|f| json.quote(f.key) + ":" + sorted(f.value)).sort().join(",") + "}",
+        json.Arr(items) => "[" + items.map(|x| sorted(x)).join(",") + "]",
+        _ => json.stringify(v),
+    }
+}
+
+test "a change is kept whole, and what the type does not know stays" (net: virtual Net, listen: virtual Listen, rand: Rand) {
+    let wanted: Shared[json.Value] = shared(json.Null)
+    let typed: kube.Collection[json.Value] = kube.collection("v1", "ConfigMap", "configmaps", true, "d", |v| Ok(known(v)), |x| x)
+    let hook = kube.change(typed, |ask| {
+        let new = match ask.object {
+            json.Obj(fields) => json.Obj(fields.map(|f| if f.key == "data" { json.field("data", wanted.get()) } else { f })),
+            v => v,
+        }
+        Ok(new)
+    })
+    kube.fake(net, listen, |_, user| {
+        let mut user = user
+        for i in 0..<300 {
+            let before = some_object(rand, 3)
+            // sometimes a small change of what is there
+            wanted.set(if rand.int(0, 3) == 0 { some_object(rand, 3) } else {
+                match before {
+                    json.Obj(fields) => json.Obj(fields.map(|f| match f.value {
+                        json.Arr(items) if rand.int(0, 2) == 0 => json.field(f.key, json.Arr(items.skip(1) + [json.Int(9)])),
+                        json.Arr(items) => json.field(f.key, json.Arr([json.Str("new")] + items)),
+                        _ => f,
+                    })),
+                    v => v,
+                }
+            })
+            let made = user.add(maps(), "me", object("m{i}", marked(before)))?
+            let data = made.get("data") ?? json.Null
+            assert_eq(sorted(known(data)), sorted(wanted.get()))
+            assert_eq(data.get("unknown"), Some(json.Int(1)))
+        }
+        // one more item leaves the others as they are
+        wanted.set(parsed(`{"a":[{"e":1},{"e":2},{"e":3}]}`))
+        let made = user.add(maps(), "me", object("last", parsed(`{"a":[{"e":1,"unknown":7},{"e":3,"unknown":8}]}`)))?
+        assert_eq(json.stringify(made.get("data") ?? json.Null), `{"a":[{"e":1,"unknown":7},{"e":2},{"e":3,"unknown":8}]}`)
+        Ok(())
+    }, webhooks: [hook])
+}
+
+// ---------- the certificate ----------
+
+fn configuration(kind: Str) -> json.Value {
+    parsed(`{"apiVersion":"admissionregistration.k8s.io/v1","kind":"KIND","metadata":{"name":"app"},"webhooks":[{"name":"other.example.com","clientConfig":{"caBundle":"b3RoZXI=","service":{"name":"other","namespace":"default","path":"/x"}}},{"name":"app.example.com","clientConfig":{"service":{"name":"app","namespace":"default","path":"/check/v1/configmaps"}}}]}`.replace("KIND", kind))
+}
+
+fn hooks_path() -> Str {
+    "/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations"
+}
+
+fn get(mut k: kube.Client, path: Str) -> json.Value {
+    match k.get(path) {
+        Ok((200, v)) => v,
+        _ => json.Null,
+    }
+}
+
+// The caBundle of the operator's webhook, in PEM.
+fn bundle(mut k: kube.Client) -> Str {
+    let hooks = get(mut k, hooks_path() + "/app").get("webhooks").flat_map(|l| l.as_list()) ?? []
+    if hooks.len() != 2 || at(hooks[0], "clientConfig.caBundle") != "b3RoZXI=" {
+        return "the other webhook changed"
+    }
+    base64.decode_str(at(hooks[1], "clientConfig.caBundle")) ?? ""
+}
+
+fn secret(mut k: kube.Client, key: Str) -> Str {
+    let data = get(mut k, "/api/v1/namespaces/default/secrets/app-certificate").get("data") ?? json.Null
+    base64.decode_str(data.get(key).flat_map(|v| v.as_str()) ?? "") ?? ""
+}
+
+fn role() -> Str {
+    embed("role.yaml")
+}
+
+test "replicas share a certificate, and renew it in two steps" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, rand: Rand) {
+    let said: Shared[List[Str]] = shared([])
+    kube.fake(net, listen, |k, user| {
+        let mut user = user
+        // two replicas, for `ms`
+        let run = |ms: Int[ms]| {
+            let quit: Chan[()] = channel(0)
+            group g {
+                for i in 0..<2 {
+                    let hooks = kube.webhooks(listen, "replica{i}:9443", "app", [kube.check(maps(), |_| Ok(()))])
+                    g.go(|| {
+                        k.answer(hooks, clock, rand, quit, |line| {
+                            let _ = said.update(|s| if s.contains(line) { s } else { s + [line] })
+                        }) ?? panic("it does not answer")
+                    })
+                }
+                g.go(|| {
+                    clock.sleep(ms)
+                    quit.close()
+                })
+            }
+        }
+        // no configuration yet
+        run(30s)
+        assert_eq(said.get().filter(|s| s.contains("GET {hooks_path()}/app: 404")).len(), 1)
+        user.create(hooks_path(), "me", configuration("ValidatingWebhookConfiguration"))?
+        run(2min)
+        let first = secret(mut user, "tls.crt")
+        assert(first.starts_with("-----BEGIN CERTIFICATE-----"))
+        assert_eq(bundle(mut user), first)
+        clock.sleep(time.days(59))
+        run(5min)
+        assert_eq((secret(mut user, "tls.crt"), secret(mut user, "next.crt")), (first, ""))
+        clock.sleep(time.days(1))
+        // a new one, which the API server hears of first
+        run(5min)
+        let second = secret(mut user, "next.crt")
+        assert(second != "" && second != first)
+        assert_eq(secret(mut user, "tls.crt"), first)
+        assert_eq(bundle(mut user), first + second)
+        run(1h)
+        assert_eq((secret(mut user, "tls.crt"), secret(mut user, "next.crt")), (second, ""))
+        assert_eq(bundle(mut user), second + first)
+        // nobody ran while it expired
+        clock.sleep(time.days(100))
+        run(5min)
+        let third = secret(mut user, "tls.crt")
+        assert(third != second)
+        assert_eq(bundle(mut user), third)
+        Ok(())
+    }, role: role())
+}

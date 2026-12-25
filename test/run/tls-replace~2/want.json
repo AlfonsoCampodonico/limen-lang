@@ -1,0 +1,9 @@
+{
+  "kind": "tsan",
+  "file": "tls-replace.lmn",
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:0", "fs=@TEST@/tls:ro"],
+  "args": [],
+  "stdout": "open: Ok(\"h2 one\")\nreplaced: Ok(())\nopen: Ok(\"h2 two\")\nthe first authority: true\nthe second: Ok(\"h2 once\")\nErr(Failed(\"tls: the private key does not match the certificate\"))\nErr(Failed(\"tls: no PEM certificate in the certificate text\"))\nthe second: Ok(\"h2 once\")\nfailed: 0\nErr(Failed(\"tls: the listener does not speak TLS\"))\n",
+  "stderr": "",
+  "exit": 0
+}
