@@ -1659,6 +1659,10 @@ fn rhs_into(mut self: Cg, ind: Str, dst: Str, t: types.Ty, r: ir.Rhs) {
                 ("limen_udp_same", [a, b]) => self.set(ind, dst, "w_udp_same({a}, {b})"),
                 ("limen_udp_again", [l, n]) => self.set(ind, dst, "w_udp_again({l}, {n})"),
                 ("limen_listen_again", [l, n]) => self.set(ind, dst, "w_listen_again({l}, {n})"),
+                ("limen_listen_last", [l]) => {
+                    self.line(ind, "w_listen_last({l});")
+                    self.set(ind, dst, "0")
+                },
                 ("limen_handle_acquire" | "limen_handle_release" | "limen_handle_close", [id]) => self.set(ind, dst, "({hd})\{ w_{cs.sym.slice("limen_".len(), cs.sym.len())}({id}) }"),
                 _ => panic("cgen: runtime helper " + cs.sym),
             }

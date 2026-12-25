@@ -1240,7 +1240,7 @@ struct WCap {
   int fd; int port;           /* Listener, Conn, UdpConn, UdpListener: the socket */
   int64_t inflight; int closing; /* operations in progress; close requested */
   int poked;  /* a UDP read's wait is to end early (w_quic, op 6) */
-  int drained;                   /* a Conn: the last read emptied the socket (w_conn_drained) */
+  int drained;                   /* a Conn: the last read emptied the socket (w_conn_drained); a Listener: accept no longer waits (w_listen_last) */
   int reading, writing;          /* a task is in a read (or accept) / a write that has had to wait */
   void *tls;                     /* Listener: its SSL_CTX; Conn: its VTls (NULL for plain TCP); UdpConn, UdpListener: its VQuic, VQuicServer once QUIC runs over it */
   void *client;                  /* Net, and a Conn or UdpConn opened through it: the VTlsClient its TLS clients use (`trusting`, `presenting`, `offering`), NULL for the default */
@@ -2132,6 +2132,7 @@ W_RT WStr *w_udp_train(WCap *c, WStr *s, int64_t seg);
 W_RT int64_t w_udp_same(WCap *a, WCap *b);
 W_RT WCap *w_udp_again(WCap *l, int64_t n);
 W_RT WCap *w_listen_again(WCap *l, int64_t n);
+W_RT void w_listen_last(WCap *l);
 W_RT WStr *w_quic(WCap *s, int64_t op, int64_t id, int64_t level, WStr *a, WStr *b, WStr *c);
 /* `--profile`: a sampling CPU profile. Every function counts its calls and
    says it is the thread's current one (W_PROF, at its start, restored as it

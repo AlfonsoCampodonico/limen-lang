@@ -7484,6 +7484,7 @@ W_RT WIo Cap_accept(WCap *l) {
     }
     if (errno == EINTR || errno == ECONNABORTED || w_more_fds()) continue;
     if ((errno == EAGAIN || errno == EWOULDBLOCK) && !w_sock_closing(l)) {
+      if (__atomic_load_n(&l->drained, __ATOMIC_RELAXED)) { r = io_err(2, "listener is closed"); break; }
       if (!w_sock_claim(&l->reading, &held)) { r = io_err(2, "another task is already accepting on this listener"); break; }
       int wr = w_wait_fd(fd, 0);
       if (wr == -2) { cancelled = 1; break; }
@@ -7499,6 +7500,10 @@ W_RT WIo Cap_accept(WCap *l) {
   if (cancelled) w_cancel_unwind();
   return r;
 }
+/* From here on accept takes the connections that are waiting and fails once
+   there are none: for a server that is about to close l, which would reset
+   them. */
+W_RT void w_listen_last(WCap *l) { __atomic_store_n(&l->drained, 1, __ATOMIC_RELAXED); }
 /* One connection attempt: the connected fd, -1 with err set, or it unwinds
    if the task is cancelled. */
 W_RT int w_connect_one(struct addrinfo *a, char *err, size_t en) {
@@ -11303,6 +11308,7 @@ W_RT WCap *w_listen_again(WCap *l, int64_t n) { (void)l; (void)n; WCap *c = cap_
 W_REFUSE(WStr *, w_udp_train, (WCap *c, WStr *s, int64_t seg))
 W_REFUSE(WStr *, w_quic, (WCap *u, int64_t op, int64_t id, int64_t level, WStr *a, WStr *b, WStr *c))
 W_REFUSE(void, w_tls_release, (WCap *c))
+W_REFUSE(void, w_listen_last, (WCap *l))
 /* a C call that blocks blocks the program: there is one thread. One that can
    be told to stop (an SQL statement) asks now and then whether to: the
    timers that are due ring first, a deadline's among them. */
