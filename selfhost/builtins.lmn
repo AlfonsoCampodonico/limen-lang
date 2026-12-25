@@ -246,7 +246,7 @@ fn cap_methods(c: Str, io: types.Ty) -> List[Method] {
     match c {
         "Net" => [m("get", [TStr], res(TNamed("HttpResponse", []))), m("only", [TStr], TCap("Net")), m("connect", [TStr], res(TCap("Conn"))), m("connect_tls", [TStr], res(TCap("Conn"))), m("trusting", [TStr], res(TCap("Net"))), m("presenting", [TStr, TStr], res(TCap("Net"))), m("offering", [TList(TStr)], res(TCap("Net"))), m("udp", [TStr], res(TCap("UdpConn"))), revocable],
         "Listen" => [m("on", [TStr], res(TCap("Listener"))), m("on_tls", [TStr, TStr, TStr], res(TCap("Listener"))), m("offering", [TList(TStr)], res(TCap("Listen"))), m("udp", [TStr], res(TCap("UdpListener"))), revocable],
-        "Listener" => [m("accept", [], res(TCap("Conn"))), m("port", [], TInt), m("close", [], TUnit)],
+        "Listener" => [m("accept", [], res(TCap("Conn"))), m("replace_certificate", [TStr, TStr], res(TUnit)), m("port", [], TInt), m("close", [], TUnit)],
         "Conn" => [m("read", [], res(TStr)), m("write", [TStr], res(TUnit)), m("read_within", [TCap("Clock"), millis()], res(TStr)), m("write_within", [TCap("Clock"), millis(), TStr], res(TUnit)), m("start_tls", [TStr], res(TUnit)), m("protocol", [], TStr), m("close", [], TUnit)],
         "UdpConn" => [m("send", [TBytes], res(TUnit)), m("recv", [], res(TBytes)), m("recv_within", [TCap("Clock"), millis()], res(TBytes)), m("close", [], TUnit)],
         // a datagram and its sender, whom it can be answered through

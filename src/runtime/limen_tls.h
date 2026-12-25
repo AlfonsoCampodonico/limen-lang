@@ -658,6 +658,51 @@ static SSL_CTX *vtls_server_ctx(const char *cert, size_t cl, const char *key, si
   return c;
 }
 
+/* A listener's certificate can be replaced while it listens. The context it
+   began with, which a server's further sockets share, then leads to the one
+   that new connections use; a connection keeps the one it was made with. */
+typedef struct { pthread_mutex_t mu; SSL_CTX *now; } VTlsNow;
+static int vtls_now_index = -1;
+static pthread_once_t vtls_now_once = PTHREAD_ONCE_INIT;
+static void vtls_now_free(void *parent, void *ptr, CRYPTO_EX_DATA *ad, int idx, long argl, void *argp) {
+  (void)parent; (void)ad; (void)idx; (void)argl; (void)argp;
+  VTlsNow *w = (VTlsNow *)ptr;
+  if (!w) return;
+  if (w->now) SSL_CTX_free(w->now);
+  pthread_mutex_destroy(&w->mu);
+  free(w);
+}
+static void vtls_now_init(void) { vtls_now_index = SSL_CTX_get_ex_new_index(0, NULL, NULL, NULL, vtls_now_free); }
+/* Make the context c of a listener one whose certificate can be replaced */
+static int vtls_now_add(SSL_CTX *c) {
+  pthread_once(&vtls_now_once, vtls_now_init);
+  VTlsNow *w = (VTlsNow *)calloc(1, sizeof *w);
+  if (!w) return 0;
+  pthread_mutex_init(&w->mu, NULL);
+  if (vtls_now_index >= 0 && SSL_CTX_set_ex_data(c, vtls_now_index, w) == 1) return 1;
+  pthread_mutex_destroy(&w->mu);
+  free(w);
+  return 0;
+}
+/* From now on connections on c's listener use `next`, which is c's to free */
+static void vtls_now_set(SSL_CTX *c, SSL_CTX *next) {
+  VTlsNow *w = (VTlsNow *)SSL_CTX_get_ex_data(c, vtls_now_index);
+  pthread_mutex_lock(&w->mu);
+  SSL_CTX *old = w->now;
+  w->now = next;
+  pthread_mutex_unlock(&w->mu);
+  if (old) SSL_CTX_free(old);
+}
+/* The context for a new connection, for the caller to free */
+static SSL_CTX *vtls_now(SSL_CTX *c) {
+  VTlsNow *w = (VTlsNow *)SSL_CTX_get_ex_data(c, vtls_now_index);
+  pthread_mutex_lock(&w->mu);
+  SSL_CTX *n = w->now ? w->now : c;
+  SSL_CTX_up_ref(n);
+  pthread_mutex_unlock(&w->mu);
+  return n;
+}
+
 static void vtls_fail(VTls *t, int e, char *err, size_t en) {
   if (e == SSL_ERROR_SSL && !t->server) {
     long v = SSL_get_verify_result(t->ssl);
@@ -1132,7 +1177,9 @@ static void vtls_free(VTls *t) {
    the info, c: the length wanted, then 0 for SHA-256 or 1 for SHA-384). 12
    is scrypt (RFC 7914; a: the password, b: the salt, c: one byte each for
    the log2 of N, r, p and the length wanted), slow on purpose, which w_crypto runs
-   on the blocking-call pool. 0 and *out (malloc'd) on success, -1 and err
+   on the blocking-call pool. For P-256, 13 gives the public point (65 bytes)
+   of a private key (a: 32 bytes) and 14 an ECDSA signature in DER, with
+   SHA-256 (a: the private key, d: the message). 0 and *out (malloc'd) on success, -1 and err
    on failure. */
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
@@ -1281,6 +1328,38 @@ static int vcrypto(int op, const unsigned char *a, size_t an, const unsigned cha
     int ok = o && EVP_PBE_scrypt((const char *)a, an, b, bn, n, r, p, 128 * r * (n + p + 2) + 4096, o, c[3]) == 1;
     if (!ok) { free(o); ERR_clear_error(); snprintf(err, en, "crypto: scrypt failed: it needs %llu MB of memory", (unsigned long long)(128 * r * n >> 20)); return -1; }
     *out = o; *outn = c[3];
+    return 0;
+  }
+  if (op == 13 || op == 14) {
+    /* RFC 5915's ECPrivateKey with the curve and no public key, which OpenSSL
+       then works out */
+    unsigned char der[51] = { 0x30, 49, 2, 1, 1, 4, 32 };
+    static const unsigned char curve[12] = { 0xa0, 10, 6, 8, 0x2a, 0x86, 0x48, 0xce, 0x3d, 3, 1, 7 };
+    if (an != 32) { snprintf(err, en, "crypto: a private key is 32 bytes, not %zu", an); return -1; }
+    memcpy(der + 7, a, 32);
+    memcpy(der + 39, curve, sizeof curve);
+    const unsigned char *at = der;
+    EVP_PKEY *k = d2i_PrivateKey(EVP_PKEY_EC, NULL, &at, sizeof der);
+    OPENSSL_cleanse(der, sizeof der);
+    unsigned char *o = NULL, *spki = NULL;
+    size_t n = 0;
+    int ok = 0;
+    if (k && op == 13) {
+      int m = i2d_PUBKEY(k, &spki);   /* it ends with the point: 4, x, y */
+      o = (unsigned char *)malloc(65);
+      ok = o && m > 65 && spki[m - 65] == 4;
+      if (ok) memcpy(o, spki + m - 65, n = 65);
+      OPENSSL_free(spki);
+    } else if (k) {
+      EVP_MD_CTX *m = EVP_MD_CTX_new();
+      ok = m && EVP_DigestSignInit(m, NULL, EVP_sha256(), NULL, k) == 1 && EVP_DigestSign(m, NULL, &n, d, dn) == 1;
+      o = ok ? (unsigned char *)malloc(n) : NULL;
+      ok = o && EVP_DigestSign(m, o, &n, d, dn) == 1;
+      if (m) EVP_MD_CTX_free(m);
+    }
+    if (k) EVP_PKEY_free(k);
+    if (!ok) { free(o); ERR_clear_error(); snprintf(err, en, "crypto: P-256 cannot use that private key"); return -1; }
+    *out = o; *outn = n;
     return 0;
   }
   snprintf(err, en, "crypto: unknown operation %d", op);
