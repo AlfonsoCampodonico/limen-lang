@@ -1,0 +1,45 @@
+// Rows read into structs as they arrive: the columns in any order, NULLs,
+// and rows that can't be read, after which the connection goes on with the
+// next statement. Each query runs twice, the second time by the name of the
+// statement that the server kept.
+use postgres
+
+struct Code {
+    text: Str,
+}
+
+@decode
+fn code(s: Str) -> Result[Code, Str] {
+    match s {
+        "bad" => Err("no such code"),
+        "boom" => panic("the program's own"),
+        _ => Ok(Code { text: s }),
+    }
+}
+
+struct Rec {
+    id: Int,
+    score: Float,
+    lit: Bool @key("on"),
+    code: Code,
+    raw: Option[Bytes],
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let db = postgres.connect(root.net, root.rand, "postgres://app@127.0.0.1:{root.args()[0]}/app?sslmode=disable")?
+    for name in ["good", "none", "missing", "null", "refused", "panics", "fails"] {
+        for _ in 0..<2 {
+            let all = catch(|| {
+                let r: Result[List[Rec], IoError] = db.all(postgres.raw(name))
+                r
+            })
+            let one = catch(|| {
+                let r: Result[Option[Rec], IoError] = db.one(postgres.raw(name))
+                r
+            })
+            out.print("{name}: {all}\n  {one}")
+        }
+    }
+    Ok(())
+}

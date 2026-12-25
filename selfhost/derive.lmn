@@ -1446,11 +1446,14 @@ fn key_of(sd: ast.StructDecl, f: Str) -> Str {
 
 // The reader and writer of the struct `t` as rows, `sql.row$N` and
 // `sql.values$N`, written the first time `t` is asked for. `g.q` is the
-// sql module's name here.
-fn row_coders(g: Gen, t: types.Ty) -> Result[((Str, Str), Gen), Fail] {
-    let key = "row " + show(g, t)
+// sql module's name here. When `near`, instead, the reader of a row where it
+// lies in what the server sent, `postgres.cells$N`, and the names of the
+// columns it reads, `postgres.columns$N`.
+fn row_coders(g: Gen, t: types.Ty, near: Bool) -> Result[((Str, Str), Gen), Fail] {
+    let (reading, writing) = if near { ("cells", "columns") } else { ("row", "values") }
+    let key = "{reading} {show(g, t)}"
     if let Some(k) = g.names.get(key) {
-        return Ok(((jf(g, "row${k}"), jf(g, "values${k}")), g))
+        return Ok(((jf(g, "{reading}${k}"), jf(g, "{writing}${k}")), g))
     }
     let (n, args) = match t {
         TNamed(n, args) if g.structs.contains(n) && !ast.is_tuple_name(n) => (n, args),
@@ -1483,7 +1486,13 @@ fn row_coders(g: Gen, t: types.Ty) -> Result[((Str, Str), Gen), Fail] {
         // the column of the field's key, `as "key"` or its name
         let col = key_of(sd, f)
         let path = owner + "." + f
-        let at = |k: Str| try_(g, call(g, jf(g, k + "_at"), [row, text(g, col), text(g, path)]))
+        let i = reads.len()
+        let at = |k: Str| if near {
+            let v = try_(g, call(g, jf(g, "value_in"), [var(g, "b"), var(g, "c"), num(g, i), text(g, col), text(g, path)]))
+            try_(g, call(g, jf(g, k + "_from"), [v, text(g, col), text(g, path)]))
+        } else {
+            try_(g, call(g, jf(g, k + "_at"), [row, text(g, col), text(g, path)]))
+        }
         let value = ex(g, EField(x, f, g.sp))
         // a type with `@encode`/`@decode` is a column of its representation;
         // a direction without its function is never used (E0212), and is
@@ -1550,9 +1559,24 @@ fn row_coders(g: Gen, t: types.Ty) -> Result[((Str, Str), Gen), Fail] {
     let mut g = g
     let k = tag(key)
     g.names[key] = k
-    let reader = jf(g, "row${k}")
-    let writer = jf(g, "values${k}")
+    let reader = jf(g, "{reading}${k}")
+    let writer = jf(g, "{writing}${k}")
     let fail = |what: Str| Fail { what, g }
+    if near {
+        let cells = match written(g, TNamed(jf(g, "Cells"), [])) {
+            Ok(w) => w,
+            Err(w) => { return Err(fail(w)) },
+        }
+        let rt = match written(g, TNamed("Result", [t, TNamed("IoError", [])])) {
+            Ok(w) => w,
+            Err(w) => { return Err(fail(w)) },
+        }
+        let bt = te(g, TyName("Bytes", []))
+        let names = ex(g, EList(fs.map(|f| text(g, key_of(sd, f.0)))))
+        let made = ex(g, EStruct(n, g.sp, reads))
+        g.out = g.out + [fn_item(g, reader, [param(g, "b", bt), param(g, "c", cells)], rt, only(g, ok(g, made))), fn_item(g, writer, [], te(g, TyName("List", [te(g, TyName("Str", []))])), only(g, names))]
+        return Ok(((reader, writer), g))
+    }
     let tt = match written(g, t) {
         Ok(w) => w,
         Err(w) => { return Err(fail(w)) },
@@ -2662,7 +2686,7 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
                             rdiags[j] = rdiags[j] + [missing(sg, e, what, t, cv, !decode)]
                         }
                     },
-                    Ok(t) => match row_coders(sg, t) {
+                    Ok(t) => match row_coders(sg, t, false) {
                         Ok(((reader, writer), g2)) => {
                             sg = g2
                             rewrites[e.id] = EVar(if decode { reader } else { writer })
@@ -2732,11 +2756,11 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
                                 }
                                 None
                             },
-                            None => match row_coders(sg, t) {
-                                Ok(((reader, _), g2)) => {
+                            None => match row_coders(sg, t, sg.structs.contains(jf(sg, "Cells"))) {
+                                Ok(((reader, columns), g2)) => {
                                     sg = g2
                                     let w = jf(sg, "{m}${tag(key)}")
-                                    sg.out = sg.out + [all_or_one(sg, w, m, t, reader)]
+                                    sg.out = sg.out + [all_or_one(sg, w, m, t, reader, columns)]
                                     wrappers[key] = w
                                     Some(w)
                                 },
@@ -3154,16 +3178,32 @@ fn db_module(c: typecheck.Checked, recv: ast.Expr, gens: List[Gen]) -> Option[In
     }
 }
 
+// Whether a field of the struct `t` is converted by a function of the
+// program's own, `@decode`.
+fn converts(g: Gen, t: types.Ty) -> Bool {
+    let TNamed(n, args) = t else { return false }
+    let Some(sd) = g.structs.get(n) else { return false }
+    let env = sd.generics.zip(args)
+    sd.fields.any(|f| match field_ty(env, f.ty) {
+        Ok(TNamed("Option", [TNamed(n, _)])) => g.convs.contains(n),
+        Ok(TNamed(n, _)) => g.convs.contains(n),
+        _ => false,
+    })
+}
+
 // `sql.all$N(self: Db, q: Query)`, or `one$N`: the query's rows, read by
-// `reader`; those of postgres and mysql are the same.
-fn all_or_one(g: Gen, w: Str, m: Str, t: types.Ty, reader: Str) -> ast.Item {
+// `reader`. Those of postgres and mysql, which have `Cells`, are read as the
+// server's answer arrives, the columns that `columns` names.
+fn all_or_one(g: Gen, w: Str, m: Str, t: types.Ty, reader: Str, columns: Str) -> ast.Item {
     let db = written(g, TNamed(jf(g, "Db"), [])) ?? te(g, TyUnit)
     let q = written(g, TNamed(jf(g, "Query"), [])) ?? te(g, TyUnit)
-    let query = if m == "all" { "query" } else { "query_one" }
-    let rows = try_(g, ex(g, EMethod(var(g, "self"), query, g.sp, [var(g, "q")])))
-    let helper = if m == "all" { "rows_as" } else { "row_as" }
-    let body = only(g, call(g, jf(g, helper), [rows, var(g, reader)]))
+    let body = if g.structs.contains(jf(g, "Cells")) {
+        call(g, jf(g, m + "_as"), [var(g, "self"), var(g, "q"), call(g, columns, []), var(g, reader), ex(g, EBool(converts(g, t)))])
+    } else {
+        let rows = try_(g, ex(g, EMethod(var(g, "self"), if m == "all" { "query" } else { "query_one" }, g.sp, [var(g, "q")])))
+        call(g, jf(g, if m == "all" { "rows_as" } else { "row_as" }), [rows, var(g, reader)])
+    }
     let held = if m == "all" { TList(t) } else { TNamed("Option", [t]) }
     let ret = written(g, TNamed("Result", [held, TNamed("IoError", [])])) ?? te(g, TyUnit)
-    fn_item(g, w, [param(g, "self", db), param(g, "q", q)], ret, body)
+    fn_item(g, w, [param(g, "self", db), param(g, "q", q)], ret, only(g, body))
 }

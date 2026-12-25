@@ -37,6 +37,11 @@ use url
 foreign "limen" {
     fn limen_float_bits(x: Float) -> Int
     fn limen_float_from_bits(n: Int) -> Float
+    // the number in b's bytes from `at` to `end`, or 0 when they are none
+    fn limen_json_float(b: Bytes, at: Int, end: Int) -> Float
+    // 1 while a connection nobody is reading is open and the server has sent
+    // nothing
+    fn limen_conn_idle(c: Conn) -> Int
 }
 
 // One connection.
@@ -943,20 +948,19 @@ fn turn(x: Int, n: Int) -> Int { x.shift_right_unsigned(n) | x << (64 - n) }
 // schema), and the number is the last one's; with parameters it must be
 // exactly one.
 pub fn exec(self: Db, q: Query) -> Result[Int, IoError] {
-    let (_, changed) = self.run(q.text, q.params)?
-    Ok(changed)
+    let mut a = self.ask(q.text, q.params)?
+    while a.step()? {}
+    Ok(a.changed)
 }
 
 // Run one statement and return every row.
 pub fn query(self: Db, q: Query) -> Result[List[Row], IoError] {
-    let (rows, _) = self.run(q.text, q.params)?
-    Ok(rows)
+    all_as(self, q, [], row_of)
 }
 
 // The first row, if any.
 pub fn query_one(self: Db, q: Query) -> Result[Option[Row], IoError] {
-    let rows = self.query(q)?
-    if rows.is_empty() { Ok(None) } else { Ok(Some(rows[0])) }
+    one_as(self, q, [], row_of)
 }
 
 // The AUTO_INCREMENT value of the last row inserted through the connection,
@@ -996,33 +1000,33 @@ pub fn transaction[T](self: Db, body: fn() -> Result[T, IoError]) -> Result[T, I
     }
 }
 
-// The rows of a statement and how many rows it changed. Without parameters
+// Send a statement; its answer is then read a row at a time. Without parameters
 // it goes as text (COM_QUERY); with them it is prepared and run, the values
 // in binary, and stays prepared for the next time the connection runs it.
-fn run(self: Db, text: Str, params: List[Value]) -> Result[(List[Row], Int), IoError] {
+fn ask(self: Db, text: Str, params: List[Value], fields: List[Str] = []) -> Result[Answer, IoError] {
     let mut was = self.start()?
     // a kept statement means what it meant when it was prepared, so one
     // that may change that (`USE`, `SET sql_mode`) makes the server forget
     let plain = is_plain(text)
     let mut closing = if plain { bytes([]) } else { self.forget() }
     let mut r = reader(self.conn)
-    let mut stale = false
     if params.is_empty() {
         let query = bytes([3]) + text.to_bytes()
         self.conn.write((closing + packets(query, 0)).to_str())?
         r.next = after(query, 0)
-        return self.answer(mut r, false, was, mut stale)
+        return Ok(answer(self, r, false, was, fields))
     }
     let call = execute(params)
     let name = kinds(params) + text
     if let Some(k) = (self.kept)().get(name) {
         r.send(bytes([23]) + k + call)?
-        let found = self.answer(mut r, true, was, mut stale)
-        if !stale {
-            return found
+        let mut found = answer(self, r, true, was, fields)
+        if !found.is_stale()? {
+            return Ok(found)
         }
         // the server lost it, or a table it uses changed too much: it did
         // not run, and is prepared again
+        r = found.r
         was = self.start()?
         let mut kept = (self.kept)()
         kept.remove(name)
@@ -1088,7 +1092,7 @@ fn run(self: Db, text: Str, params: List[Value]) -> Result[(List[Row], Int), IoE
     let full = bytes([23]) + id + call
     self.conn.write((packets(full, 0) + leaving).to_str())?
     r.next = after(full, 0)
-    self.answer(mut r, true, was, mut stale)
+    Ok(answer(self, r, true, was, fields))
 }
 
 // How many statements a connection keeps prepared. The server allows 16382
@@ -1230,74 +1234,170 @@ fn status_transaction() -> Int { 1 }
 
 fn status_more() -> Int { 8 }
 
-// Read a statement's whole answer: for each result (a text can hold several
-// statements, and a procedure can give several) the rows, or how many rows
-// changed. `stale` says that the statement was not run, having to be
-// prepared again.
-fn answer(self: Db, mut r: Reader, binary: Bool, was: Int, mut stale: Bool) -> Result[(List[Row], Int), IoError] {
-    let mut rows: List[Row] = []
-    let mut state = was
+// The server's answer to a statement, as far as it was read: for each result
+// (a text can hold several statements, and a procedure can give several) the
+// rows, or how many rows changed.
+struct Answer {
+    db: Db,
+    r: Reader,
+    // whether the values are in binary, and not as text
+    binary: Bool,
+    // what the connection does next: `ready` or `in_transaction`
+    state: Int,
+    changed: Int,
+    // whether `step` is among the rows of a result
+    inside: Bool,
+    // the row at hand, whose values are in `r.buf`
+    cells: Cells,
+    // the columns that the struct each row is read into has fields for
+    fields: List[Str],
+}
+
+// Where a row's values are among the bytes that hold it.
+struct Cells {
+    // for each column, where its value starts and where it ends, which is
+    // before its start when it is NULL
+    ends: List[Int],
+    columns: List[Column],
+    names: List[Str],
+    // for each field of the struct the row is read into, its column; -1
+    // when there is none
+    places: List[Int],
+    binary: Bool,
+}
+
+fn answer(db: Db, r: Reader, binary: Bool, was: Int, fields: List[Str]) -> Answer {
+    Answer { db, r, binary, state: was, changed: 0, inside: false, cells: Cells { ends: [], columns: [], names: [], places: [], binary }, fields }
+}
+
+// Whether the statement was not run, having to be prepared again. Asked
+// before the first `step`.
+fn is_stale(mut self: Answer) -> Result[Bool, IoError] {
+    let next = self.r.next
+    let stale = is_stale(number_of(self.r.packet()?))
+    if stale {
+        self.db.done(self.state)
+    } else {
+        // `step` reads it again, from its head
+        self.r.at = self.r.from - 4
+        self.r.next = next
+    }
+    Ok(stale)
+}
+
+// Read on to the next row: true when there is one, false when the answer is
+// all read.
+fn step(mut self: Answer) -> Result[Bool, IoError] {
     while true {
-        let p = r.packet()?
-        if p.is_empty() {
+        self.r.advance()?
+        let (at, end) = (self.r.from, self.r.at)
+        if at == end {
             return Err(strange())
         }
-        let mut c = Cursor { data: p, at: 0 }
-        let mut changed = 0
-        let status = if p[0] == 0 {
-            c.skip(1)
-            changed = c.length()
+        let first = self.r.buf[at]
+        let mut status = 0
+        if first == 255 {
+            self.db.done(self.state)
+            return Err(refused(self.r.message()))
+        } else if self.inside {
+            if !(first == 254 && end - at < 9) {
+                if self.binary {
+                    find_binary(self.r.buf, at, end, self.cells.columns, mut self.cells.ends)
+                } else {
+                    find_text(self.r.buf, at, end, mut self.cells.ends)
+                }
+                return Ok(true)
+            }
+            self.inside = false
+            status = Cursor { data: self.r.message(), at: 3 }.int_at(2)
+        } else if first == 0 {
+            let mut c = Cursor { data: self.r.message(), at: 1 }
+            self.changed = c.length()
             let id = c.length()
             if id != 0 {
-                (self.set_last)(id)
+                (self.db.set_last)(id)
             }
-            c.int(2)
-        } else if p[0] == 255 {
-            stale = is_stale(number_of(p))
-            self.done(state)
-            return Err(refused(p))
-        } else if p[0] == 251 {
+            status = c.int(2)
+        } else if first == 251 {
             // LOAD DATA LOCAL: the server asks for a file of this machine,
             // which this client never said it would send
             return Err(Failed("mysql: the server asks for a file from this machine, which is never sent"))
         } else {
+            let mut c = Cursor { data: self.r.message(), at: 0 }
             let n = c.length()
             let mut columns: List[Column] = []
             for _ in 0..<n {
-                columns.push(column(r.packet()?))
+                columns.push(column(self.r.packet()?))
             }
-            let _ = r.packet()?
+            let _ = self.r.packet()?
             let names = columns.map(|c| c.name)
-            let mut ended = 0
-            while true {
-                let p = r.packet()?
-                if p.is_empty() {
-                    return Err(strange())
-                }
-                if p[0] == 254 && p.len() < 9 {
-                    ended = Cursor { data: p, at: 3 }.int_at(2)
-                    break
-                }
-                if p[0] == 255 {
-                    self.done(state)
-                    return Err(refused(p))
-                }
-                rows.push(Row { columns: names, values: if binary { binary_row(p, columns) } else { text_row(p, columns) } })
-            }
-            ended
+            let ends = columns.flat_map(|_| [0, 0])
+            self.cells = Cells { ends, columns, names, places: places(self.fields, names), binary: self.binary }
+            // a result without rows changed none
+            self.changed = 0
+            self.inside = true
+            continue
         }
-        state = if status & status_transaction() != 0 { in_transaction() } else { ready() }
+        self.state = if status & status_transaction() != 0 { in_transaction() } else { ready() }
         if status & status_more() == 0 {
-            self.done(state)
-            return Ok((rows, changed))
+            self.db.done(self.state)
+            return Ok(false)
         }
     }
-    Err(strange())
+    Ok(false)
 }
 
-// ---------- values ----------
+// The column of each of `fields`, by its name; -1 for one that is missing.
+fn places(fields: List[Str], columns: List[Str]) -> List[Int] {
+    fields.map(|f| columns.with_index().find(|c| c.1 == f).map(|c| c.0) ?? -1)
+}
 
-// Column types, as the protocol numbers them.
+// Every row of a statement's answer, each through `read`, which gets the
+// bytes that hold the row and where in them its values are.
+fn all_as[T](db: Db, q: Query, fields: List[Str], read: fn(Bytes, Cells) -> Result[T, IoError], guard: Bool = false) -> Result[List[T], IoError] {
+    rows_as(db, q, fields, read, guard, false)
+}
+
+// The first row, through `read`.
+fn one_as[T](db: Db, q: Query, fields: List[Str], read: fn(Bytes, Cells) -> Result[T, IoError], guard: Bool = false) -> Result[Option[T], IoError] {
+    Ok((rows_as(db, q, fields, read, guard, true)?).first())
+}
+
+// The answer is always read to its end, so that the connection can take the
+// next statement: also after a row that can't be read as a `T`, and when
+// `read` panics, which it may when `guard` is set: it runs functions of the
+// program's own.
+fn rows_as[T](db: Db, q: Query, fields: List[Str], read: fn(Bytes, Cells) -> Result[T, IoError], guard: Bool, one: Bool) -> Result[List[T], IoError] {
+    let mut out: List[T] = []
+    let mut wrong: Option[IoError] = None
+    let mut a = db.ask(q.text, q.params, fields)?
+    while a.step()? {
+        if wrong.is_none() && !(one && out.len() == 1) {
+            let x = if guard {
+                match catch(|| read(a.r.buf, a.cells)) {
+                    Ok(x) => x,
+                    Err(why) => {
+                        while a.step() == Ok(true) {}
+                        panic(why)
+                    },
+                }
+            } else {
+                read(a.r.buf, a.cells)
+            }
+            match x {
+                Ok(x) => out.push(x),
+                Err(e) => {
+                    wrong = Some(e)
+                },
+            }
+        }
+    }
+    match wrong {
+        Some(e) => Err(e),
+        None => Ok(out),
+    }
+}
+
 fn type_float() -> Int { 4 }
 
 fn type_double() -> Int { 5 }
@@ -1359,25 +1459,122 @@ fn is_moment(kind: Int) -> Bool {
     kind == 7 || kind >= type_date() && kind <= 12
 }
 
-fn text_row(p: Bytes, columns: List[Column]) -> List[Value] {
-    let mut c = Cursor { data: p, at: 0 }
-    let mut out: List[Value] = []
-    for col in columns {
-        if c.data[c.at] == 251 {
-            c.skip(1)
-            out.push(Null)
+// Find the values of a row in text, which is from `from` to `end`.
+fn find_text(b: Bytes, from: Int, end: Int, mut ends: List[Int]) {
+    let mut i = from
+    for k in 0..<ends.len() / 2 {
+        if i < end && b[i] == 251 {
+            i = i + 1
+            ends[k * 2] = i
+            ends[k * 2 + 1] = i - 1
+        } else {
+            i = find_counted(b, i, end, k, mut ends)
+        }
+    }
+}
+
+// Find the value of column `k`, which comes after its length, at `at`; where
+// the next one starts.
+fn find_counted(b: Bytes, at: Int, end: Int, k: Int, mut ends: List[Int]) -> Int {
+    let mut i = at + 1
+    // nothing goes past the message: a broken server may say anything
+    let mut size = if at < end { b[at] } else { 0 }
+    if size > 251 {
+        let mut c = Cursor { data: b.slice(at, (at + 9).min(end)) + bytes_of(0, 9), at: 0 }
+        size = c.length()
+        i = at + c.at
+    }
+    i = i.min(end)
+    let to = if size < 0 || size > end - i { end } else { i + size }
+    ends[k * 2] = i
+    ends[k * 2 + 1] = to
+    to
+}
+
+// Find the values of a row in binary, which is from `from` to `end`.
+fn find_binary(b: Bytes, from: Int, end: Int, columns: List[Column], mut ends: List[Int]) {
+    let nulls = from + 1
+    let mut i = nulls + (columns.len() + 9) / 8
+    for (k, col) in columns.with_index() {
+        // the first two bits are not a column's
+        let bit = k + 2
+        if b[nulls + bit / 8] >> (bit % 8) & 1 == 1 {
+            ends[k * 2] = i
+            ends[k * 2 + 1] = i - 1
             continue
         }
-        let b = c.counted()
-        out.push(if is_integer(col.kind) {
-            whole(b.to_str())
-        } else if col.kind == type_float() || col.kind == type_double() {
-            real(b.to_str())
+        let size = match col.kind {
+            1 => 1,
+            2 | 13 => 2,
+            3 | 4 | 9 => 4,
+            5 | 8 => 8,
+            _ => 0,
+        }
+        if size == 0 {
+            i = find_counted(b, i, end, k, mut ends)
         } else {
-            plain_value(b, col)
-        })
+            ends[k * 2] = i
+            i = i + size
+            ends[k * 2 + 1] = i
+        }
     }
-    out
+}
+
+// The row `c` finds in `b`, by its columns' types.
+fn row_of(b: Bytes, c: Cells) -> Result[Row, IoError] {
+    let mut values: List[Value] = []
+    for k in 0..<c.columns.len() {
+        values.push(value_at(b, c, k))
+    }
+    Ok(Row { columns: c.names, values })
+}
+
+// The value for the field `i`, called `field`, from its column.
+fn value_in(b: Bytes, c: Cells, i: Int, column: Str, field: Str) -> Result[Value, IoError] {
+    let k = c.places[i]
+    if k >= 0 { Ok(value_at(b, c, k)) } else { Err(missing(c.names, column, field)) }
+}
+
+// The value of column `k`.
+fn value_at(b: Bytes, c: Cells, k: Int) -> Value {
+    let (from, to) = (c.ends[k * 2], c.ends[k * 2 + 1])
+    if to < from {
+        return Null
+    }
+    let col = c.columns[k]
+    if c.binary {
+        return binary_value(b, from, to, col)
+    }
+    if is_integer(col.kind) {
+        match short_int(b, from, to) {
+            Some(n) => Int(n),
+            None => whole(b.slice(from, to).to_str()),
+        }
+    } else if col.kind == type_float() || col.kind == type_double() {
+        let x = limen_json_float(b, from, to)
+        if x != 0.0 { Float(x) } else { real(b.slice(from, to).to_str()) }
+    } else {
+        plain_value(b.slice(from, to), col)
+    }
+}
+
+// The integer from `from` to `to`, when it has at most 18 digits, which
+// can't be too large for an Int.
+fn short_int(b: Bytes, from: Int, to: Int) -> Option[Int] {
+    let minus = from < to && b[from] == 45
+    let start = if minus { from + 1 } else { from }
+    if start >= to || to - start > 18 {
+        return None
+    }
+    let mut n = 0
+    for i in start..<to {
+        let d = b[i] - 48
+        if d < 0 || d > 9 {
+            return None
+        }
+        n = n *% 10 +% d
+    }
+    Some(if minus { -n } else { n })
 }
 
 // What is the same in text and in binary.
@@ -1422,41 +1619,25 @@ fn natural(n: Int) -> Value {
     if n < 0 { Unsigned(n.to_uint64()) } else { Int(n) }
 }
 
-fn binary_row(p: Bytes, columns: List[Column]) -> List[Value] {
-    let nulls = 1
-    let mut c = Cursor { data: p, at: 1 + (columns.len() + 9) / 8 }
-    let mut out: List[Value] = []
-    for (i, col) in columns.with_index() {
-        // the first two bits are not a column's
-        let bit = i + 2
-        if p[nulls + bit / 8] >> (bit % 8) & 1 == 1 {
-            out.push(Null)
-        } else if is_integer(col.kind) {
-            let size = match col.kind {
-                1 => 1,
-                2 | 13 => 2,
-                8 => 8,
-                _ => 4,
-            }
-            let n = c.int(size)
-            out.push(if col.unsigned || col.kind == type_year() {
-                natural(n)
-            } else {
-                // the sign is the highest bit of the bytes that came
-                let up = 64 - size * 8
-                Int(n << up >> up)
-            })
-        } else if col.kind == type_double() {
-            out.push(Float(limen_float_from_bits(c.int(8))))
-        } else if col.kind == type_float() {
-            out.push(Float(single(float_of_bits(c.int(4)))))
-        } else if is_moment(col.kind) {
-            out.push(Text(moment(c.counted(), col)))
+fn binary_value(b: Bytes, from: Int, to: Int, col: Column) -> Value {
+    if is_integer(col.kind) {
+        let n = int_le_at(b, from, to - from)
+        if col.unsigned || col.kind == type_year() {
+            natural(n)
         } else {
-            out.push(plain_value(c.counted(), col))
+            // the sign is the highest bit of the bytes that came
+            let up = 64 - (to - from) * 8
+            Int(n << up >> up)
         }
+    } else if col.kind == type_double() {
+        Float(limen_float_from_bits(int_le_at(b, from, 8)))
+    } else if col.kind == type_float() {
+        Float(single(float_of_bits(int_le_at(b, from, 4))))
+    } else if is_moment(col.kind) {
+        Text(moment(b.slice(from, to), col))
+    } else {
+        plain_value(b.slice(from, to), col)
     }
-    out
 }
 
 // The number whose 32 bits, as a `Float32` has them, are `n`.
@@ -1565,16 +1746,17 @@ fn packet_max() -> Int { 0xffffff }
 
 // What has been read from the connection and not yet taken apart, and the
 // number of the next packet, which both sides count from the start of a
-// command.
+// command. The last message is from `from` to `at`.
 struct Reader {
     conn: Conn,
     buf: Bytes,
+    from: Int,
     at: Int,
     next: Int,
 }
 
 fn reader(conn: Conn) -> Reader {
-    Reader { conn, buf: bytes([]), at: 0, next: 0 }
+    Reader { conn, buf: bytes([]), from: 0, at: 0, next: 0 }
 }
 
 fn is_empty(self: Reader) -> Bool { self.at >= self.buf.len() }
@@ -1614,16 +1796,27 @@ fn packets(body: Bytes, first: Int) -> Bytes {
     out
 }
 
-// The next message, its packets put together, reading more when it has not
-// all arrived.
+// The next message.
 fn packet(mut self: Reader) -> Result[Bytes, IoError] {
+    self.advance()?
+    Ok(self.message())
+}
+
+// The message at hand.
+fn message(self: Reader) -> Bytes { self.buf.slice(self.from, self.at) }
+
+// Go on to the next message, reading more when it has not all arrived.
+fn advance(mut self: Reader) -> Result[(), IoError] {
     self.fill(4)?
     let size = self.take_head()?
-    let first = self.take(size)?
+    self.fill(size)?
+    self.from = self.at
+    self.at = self.at + size
     if size < packet_max() {
-        return Ok(first)
+        return Ok(())
     }
-    let mut whole = first
+    // a long message comes in many packets, which are put together
+    let mut whole = self.message()
     while true {
         self.fill(4)?
         let size = self.take_head()?
@@ -1632,7 +1825,12 @@ fn packet(mut self: Reader) -> Result[Bytes, IoError] {
             break
         }
     }
-    Ok(whole)
+    let end = whole.len()
+    whole.push_all(self.buf.slice(self.at, self.buf.len()))
+    self.buf = whole
+    self.from = 0
+    self.at = end
+    Ok(())
 }
 
 // A packet's length, from the 4 bytes that start it.
@@ -1659,6 +1857,11 @@ fn fill(mut self: Reader, n: Int) -> Result[(), IoError] {
         let more = self.conn.read()?
         if more == "" {
             return Err(Failed("mysql: the server closed the connection"))
+        }
+        if self.is_empty() {
+            self.buf = more.to_bytes()
+            self.at = 0
+            continue
         }
         if self.at > 0 {
             self.buf = self.buf.slice(self.at, self.buf.len())
@@ -1692,10 +1895,12 @@ fn int(mut self: Cursor, n: Int) -> Int {
     x
 }
 
-fn int_at(self: Cursor, n: Int) -> Int {
+fn int_at(self: Cursor, n: Int) -> Int { int_le_at(self.data, self.at, n) }
+
+fn int_le_at(b: Bytes, at: Int, n: Int) -> Int {
     let mut x = 0
     for i in 0..<n {
-        x = x | self.data[self.at + i] << (i * 8)
+        x = x | b[at + i] << (i * 8)
     }
     x
 }
@@ -1772,12 +1977,11 @@ pub fn pool(net: Net, rand: Rand, address: Str, size: PoolSize, weak_login: Bool
 }
 
 // Run `body` with a connection from `pool`, waiting for one when all are
-// in use; it goes back when `body` returns or panics. A server closes a
-// connection that is idle for long (8 hours, unless `wait_timeout` says
-// otherwise), so each is tried before it is lent (one round trip) and
-// replaced when it is gone. One that comes back in the middle of a statement
-// (its task was cancelled) or of a transaction is closed, which rolls the
-// transaction back, and replaced when it is next wanted.
+// in use; it goes back when `body` returns or panics. One that comes back in
+// the middle of a statement (its task was cancelled) or of a transaction is
+// closed, which rolls the transaction back, and replaced when it is next
+// wanted. So is one the server closed while it waited in the pool: when it
+// restarted, or after `wait_timeout` (8 hours unless it says otherwise).
 pub fn using[T](pool: Chan[Db], body: fn(Db) -> Result[T, IoError]) -> Result[T, IoError] {
     let mut db = match pool.recv() {
         Some(d) => d,
@@ -1786,7 +1990,8 @@ pub fn using[T](pool: Chan[Db], body: fn(Db) -> Result[T, IoError]) -> Result[T,
         },
     }
     defer give_back(pool, db)
-    if !db.answers() {
+    if (db.state)() == busy() || limen_conn_idle(db.conn) != 1 {
+        db.conn.close()
         db = (db.again)()?
     }
     body(db)
@@ -1801,18 +2006,6 @@ fn give_back(pool: Chan[Db], db: Db) {
     if !whole {
         db.conn.close()
     }
-}
-
-// Whether the server still answers (COM_PING).
-fn answers(self: Db) -> Bool {
-    let ping = || {
-        let was = self.start()?
-        let mut r = reader(self.conn)
-        r.send(bytes([14]))?
-        let mut stale = false
-        self.answer(mut r, false, was, mut stale)
-    }
-    ping().is_ok()
 }
 
 // ---------- rows ----------
@@ -1910,7 +2103,11 @@ fn column_of(row: Row, column: Str, field: Str) -> Result[Value, IoError] {
             return Ok(row.values[i])
         }
     }
-    Err(Failed("mysql: no column `{column}` for `{field}`; the row has {row.columns.join(", ")}"))
+    Err(missing(row.columns, column, field))
+}
+
+fn missing(columns: List[Str], column: Str, field: Str) -> IoError {
+    Failed("mysql: no column `{column}` for `{field}`; the row has {columns.join(", ")}")
 }
 
 fn holds(v: Value) -> Str {
@@ -1951,19 +2148,22 @@ fn through_option[R, T](r: Option[R], f: fn(R) -> Result[T, Str], column: Str, f
     }
 }
 
-fn int_at(row: Row, column: Str, field: Str) -> Result[Option[Int], IoError] {
-    match column_of(row, column, field)? {
+// What a column's value is as a field: None for NULL, and an error when it
+// holds something else.
+
+fn int_from(v: Value, column: Str, field: Str) -> Result[Option[Int], IoError] {
+    match v {
         Int(n) => Ok(Some(n)),
         Null => Ok(None),
-        v => Err(mismatch(v, column, field, "an `Int`")),
+        _ => Err(mismatch(v, column, field, "an `Int`")),
     }
 }
 
 // A fixed-size integer is an integer column in its range, and a value out
 // of it is refused.
 
-fn range_at(row: Row, column: Str, field: Str, want: Str, lo: Int, hi: Int) -> Result[Option[Int], IoError] {
-    match column_of(row, column, field)? {
+fn range_from(v: Value, column: Str, field: Str, want: Str, lo: Int, hi: Int) -> Result[Option[Int], IoError] {
+    match v {
         Int(n) => {
             if n >= lo && n <= hi {
                 Ok(Some(n))
@@ -1972,73 +2172,123 @@ fn range_at(row: Row, column: Str, field: Str, want: Str, lo: Int, hi: Int) -> R
             }
         },
         Null => Ok(None),
-        v => Err(mismatch(v, column, field, want)),
+        _ => Err(mismatch(v, column, field, want)),
     }
 }
 
-fn int8_at(row: Row, column: Str, field: Str) -> Result[Option[Int8], IoError] {
-    Ok((range_at(row, column, field, "an `Int8`", -128, 127)?).map(|n| n.to_int8()))
+fn int8_from(v: Value, column: Str, field: Str) -> Result[Option[Int8], IoError] {
+    Ok((range_from(v, column, field, "an `Int8`", -128, 127)?).map(|n| n.to_int8()))
 }
 
-fn int16_at(row: Row, column: Str, field: Str) -> Result[Option[Int16], IoError] {
-    Ok((range_at(row, column, field, "an `Int16`", -32768, 32767)?).map(|n| n.to_int16()))
+fn int16_from(v: Value, column: Str, field: Str) -> Result[Option[Int16], IoError] {
+    Ok((range_from(v, column, field, "an `Int16`", -32768, 32767)?).map(|n| n.to_int16()))
 }
 
-fn int32_at(row: Row, column: Str, field: Str) -> Result[Option[Int32], IoError] {
-    Ok((range_at(row, column, field, "an `Int32`", -2147483648, 2147483647)?).map(|n| n.to_int32()))
+fn int32_from(v: Value, column: Str, field: Str) -> Result[Option[Int32], IoError] {
+    Ok((range_from(v, column, field, "an `Int32`", -2147483648, 2147483647)?).map(|n| n.to_int32()))
 }
 
-fn uint8_at(row: Row, column: Str, field: Str) -> Result[Option[UInt8], IoError] {
-    Ok((range_at(row, column, field, "a `UInt8`", 0, 255)?).map(|n| n.to_uint8()))
+fn uint8_from(v: Value, column: Str, field: Str) -> Result[Option[UInt8], IoError] {
+    Ok((range_from(v, column, field, "a `UInt8`", 0, 255)?).map(|n| n.to_uint8()))
 }
 
-fn uint16_at(row: Row, column: Str, field: Str) -> Result[Option[UInt16], IoError] {
-    Ok((range_at(row, column, field, "a `UInt16`", 0, 65535)?).map(|n| n.to_uint16()))
+fn uint16_from(v: Value, column: Str, field: Str) -> Result[Option[UInt16], IoError] {
+    Ok((range_from(v, column, field, "a `UInt16`", 0, 65535)?).map(|n| n.to_uint16()))
 }
 
-fn uint32_at(row: Row, column: Str, field: Str) -> Result[Option[UInt32], IoError] {
-    Ok((range_at(row, column, field, "a `UInt32`", 0, 4294967295)?).map(|n| n.to_uint32()))
+fn uint32_from(v: Value, column: Str, field: Str) -> Result[Option[UInt32], IoError] {
+    Ok((range_from(v, column, field, "a `UInt32`", 0, 4294967295)?).map(|n| n.to_uint32()))
 }
 
-fn uint64_at(row: Row, column: Str, field: Str) -> Result[Option[UInt64], IoError] {
-    match column_of(row, column, field)? {
+fn uint64_from(v: Value, column: Str, field: Str) -> Result[Option[UInt64], IoError] {
+    match v {
         Unsigned(n) => Ok(Some(n)),
-        _ => Ok((range_at(row, column, field, "a `UInt64`", 0, 9223372036854775807)?).map(|n| n.to_uint64())),
+        _ => Ok((range_from(v, column, field, "a `UInt64`", 0, 9223372036854775807)?).map(|n| n.to_uint64())),
     }
 }
 
-fn float_at(row: Row, column: Str, field: Str) -> Result[Option[Float], IoError] {
-    match column_of(row, column, field)? {
+fn float_from(v: Value, column: Str, field: Str) -> Result[Option[Float], IoError] {
+    match v {
         Float(x) => Ok(Some(x)),
         Int(n) => Ok(Some(n.to_float())),
         Unsigned(n) => Ok(Some(n.to_float())),
         Null => Ok(None),
-        v => Err(mismatch(v, column, field, "a `Float`")),
+        _ => Err(mismatch(v, column, field, "a `Float`")),
     }
+}
+
+fn str_from(v: Value, column: Str, field: Str) -> Result[Option[Str], IoError] {
+    match v {
+        Text(s) => Ok(Some(s)),
+        Null => Ok(None),
+        _ => Err(mismatch(v, column, field, "a `Str`")),
+    }
+}
+
+fn bool_from(v: Value, column: Str, field: Str) -> Result[Option[Bool], IoError] {
+    match v {
+        Int(n) => Ok(Some(n != 0)),
+        Null => Ok(None),
+        _ => Err(mismatch(v, column, field, "a `Bool`")),
+    }
+}
+
+fn bytes_from(v: Value, column: Str, field: Str) -> Result[Option[Bytes], IoError] {
+    match v {
+        Blob(b) => Ok(Some(b)),
+        Null => Ok(None),
+        _ => Err(mismatch(v, column, field, "`Bytes`")),
+    }
+}
+
+// The same, of a row's column `column`.
+
+fn int_at(row: Row, column: Str, field: Str) -> Result[Option[Int], IoError] {
+    int_from(column_of(row, column, field)?, column, field)
+}
+
+fn int8_at(row: Row, column: Str, field: Str) -> Result[Option[Int8], IoError] {
+    int8_from(column_of(row, column, field)?, column, field)
+}
+
+fn int16_at(row: Row, column: Str, field: Str) -> Result[Option[Int16], IoError] {
+    int16_from(column_of(row, column, field)?, column, field)
+}
+
+fn int32_at(row: Row, column: Str, field: Str) -> Result[Option[Int32], IoError] {
+    int32_from(column_of(row, column, field)?, column, field)
+}
+
+fn uint8_at(row: Row, column: Str, field: Str) -> Result[Option[UInt8], IoError] {
+    uint8_from(column_of(row, column, field)?, column, field)
+}
+
+fn uint16_at(row: Row, column: Str, field: Str) -> Result[Option[UInt16], IoError] {
+    uint16_from(column_of(row, column, field)?, column, field)
+}
+
+fn uint32_at(row: Row, column: Str, field: Str) -> Result[Option[UInt32], IoError] {
+    uint32_from(column_of(row, column, field)?, column, field)
+}
+
+fn uint64_at(row: Row, column: Str, field: Str) -> Result[Option[UInt64], IoError] {
+    uint64_from(column_of(row, column, field)?, column, field)
+}
+
+fn float_at(row: Row, column: Str, field: Str) -> Result[Option[Float], IoError] {
+    float_from(column_of(row, column, field)?, column, field)
 }
 
 fn str_at(row: Row, column: Str, field: Str) -> Result[Option[Str], IoError] {
-    match column_of(row, column, field)? {
-        Text(s) => Ok(Some(s)),
-        Null => Ok(None),
-        v => Err(mismatch(v, column, field, "a `Str`")),
-    }
+    str_from(column_of(row, column, field)?, column, field)
 }
 
 fn bool_at(row: Row, column: Str, field: Str) -> Result[Option[Bool], IoError] {
-    match column_of(row, column, field)? {
-        Int(n) => Ok(Some(n != 0)),
-        Null => Ok(None),
-        v => Err(mismatch(v, column, field, "a `Bool`")),
-    }
+    bool_from(column_of(row, column, field)?, column, field)
 }
 
 fn bytes_at(row: Row, column: Str, field: Str) -> Result[Option[Bytes], IoError] {
-    match column_of(row, column, field)? {
-        Blob(b) => Ok(Some(b)),
-        Null => Ok(None),
-        v => Err(mismatch(v, column, field, "`Bytes`")),
-    }
+    bytes_from(column_of(row, column, field)?, column, field)
 }
 
 fn of_int(x: Int) -> Value {
@@ -2094,21 +2344,6 @@ fn of_option[T](x: Option[T], f: fn(T) -> Value) -> Value {
     match x {
         Some(v) => f(v),
         None => Null,
-    }
-}
-
-fn rows_as[T](rows: List[Row], read: fn(Row) -> Result[T, IoError]) -> Result[List[T], IoError] {
-    let mut out: List[T] = []
-    for r in rows {
-        out.push(read(r)?)
-    }
-    Ok(out)
-}
-
-fn row_as[T](row: Option[Row], read: fn(Row) -> Result[T, IoError]) -> Result[Option[T], IoError] {
-    match row {
-        Some(r) => Ok(Some(read(r)?)),
-        None => Ok(None),
     }
 }
 
