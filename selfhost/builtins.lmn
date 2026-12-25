@@ -1,8 +1,7 @@
 // What the language has built in, for the checker: the methods of the
 // built-in types and of the capabilities, Root's fields, the names of the
-// built-in types, and the names other languages use for ambient I/O. The
-// same tables as src/check.ml, in the same order, which shows in
-// suggestions and in the lists a message gives.
+// built-in types, and the names other languages use for ambient I/O. Their
+// order shows in suggestions and in the lists a message gives.
 use ast
 use types
 

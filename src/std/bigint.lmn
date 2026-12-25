@@ -110,11 +110,11 @@ pub fn pow10(n: Int) -> BigInt {
         panic("bigint: pow10 of a negative power ({n})")
     }
     let mut m: List[Int] = []
-    for i in 0..<n / 9 {
+    for _ in 0..<n / 9 {
         m.push(0)
     }
     let mut top = 1
-    for i in 0..<n % 9 {
+    for _ in 0..<n % 9 {
         top = top * 10
     }
     m.push(top)
@@ -408,7 +408,7 @@ fn make(neg: Bool, m: List[Int]) -> BigInt {
 
 fn zeros(n: Int) -> List[Int] {
     let mut out: List[Int] = []
-    for i in 0..<n {
+    for _ in 0..<n {
         out.push(0)
     }
     out

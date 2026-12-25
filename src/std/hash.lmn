@@ -208,7 +208,7 @@ pub fn finish_hex(self: Hasher) -> Str {
 // ---------- BLAKE2b ----------
 
 // The BLAKE2b digest of `data` with a 32-byte output and no key (RFC 7693):
-// what OCaml's `Digest.BLAKE256` and `b2sum -l 256` give.
+// what `b2sum -l 256` gives.
 pub fn blake2b256(data: Bytes) -> Bytes {
     let iv = blake2b_iv()
     let mut h = iv

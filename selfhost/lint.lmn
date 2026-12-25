@@ -21,6 +21,7 @@ use checker
 use diag
 use env
 use loader
+use naming
 use typecheck
 use walk
 use wrapping
@@ -81,23 +82,22 @@ struct Lint {
 // The names in scope, newest first, each with its binding's index.
 type Scope = List[(Str, Int)]
 
-fn is_ident_byte(c: Int) -> Bool {
-    (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95
-}
-
 // Where `name` is written in `sp`: `sp` itself, its start (`a` of
 // `mut a: T`), or the first whole word in it. None when the source does
 // not say `name` there, as for a node the loader made up.
 fn name_span(files: List[diag.Source], sp: ast.Span, name: Str) -> Option[ast.Span] {
     let text = files.get(sp.file).map(|s| s.text) ?? ""
-    let bs = text.bytes()
     let len = name.len()
-    if len == 0 || sp.lo < 0 || sp.hi > bs.len() {
+    if len == 0 || sp.lo < 0 || sp.hi > text.len() {
         return None
     }
+    // the bytes of the span, and the one on each side
+    let from = (sp.lo - 1).max(0)
+    let bs = text.slice(from, (sp.hi + 1).min(text.len())).bytes()
+    let in_name = |i: Int| i >= from && i < from + bs.len() && naming.in_name(bs[i - from])
     let mut i = sp.lo
     while i + len <= sp.hi {
-        if text.slice(i, i + len) == name && (i == 0 || !is_ident_byte(bs[i - 1])) && (i + len >= bs.len() || !is_ident_byte(bs[i + len])) {
+        if text.slice(i, i + len) == name && !in_name(i - 1) && !in_name(i + len) {
             return Some({ sp with lo: i, hi: i + len })
         }
         i = i + 1
@@ -113,14 +113,11 @@ fn lookup(scope: Scope, name: Str) -> Option[Int] {
 fn mentions(lt: Lint, e: ast.Expr) -> List[Str] {
     let mut out: List[Str] = []
     for x in walk.expr(e) {
-        match x.desc {
-            EVar(n) => {
-                out.push(n)
-                if n.contains("$") {
-                    out = out + (lt.temps.get(n) ?? [])
-                }
-            },
-            _ => {},
+        if let EVar(n) = x.desc {
+            out.push(n)
+            if n.contains("$") {
+                out = out + (lt.temps.get(n) ?? [])
+            }
         }
     }
     out
@@ -215,10 +212,7 @@ fn pat(mut lt: Lint, scope: Scope, p: ast.Pat, kind: Kind, from: List[ast.Expr])
 }
 
 fn opt_expr(mut lt: Lint, scope: Scope, e: Option[ast.Expr]) {
-    match e {
-        Some(x) => expr(mut lt, scope, x),
-        None => {},
-    }
+    if let Some(x) = e { expr(mut lt, scope, x) }
 }
 
 fn exprs(mut lt: Lint, scope: Scope, es: List[ast.Expr]) {
@@ -234,10 +228,7 @@ fn expr(mut lt: Lint, scope: Scope, e: ast.Expr) {
         EMeasure(a, _) => expr(mut lt, scope, a),
         EStr(parts) => {
             for part in parts {
-                match part {
-                    SPExpr(x) => expr(mut lt, scope, x),
-                    SPLit(_) => {},
-                }
+                if let SPExpr(x) = part { expr(mut lt, scope, x) }
             }
         },
         EList(items) => exprs(mut lt, scope, items),
@@ -375,12 +366,9 @@ fn pattern_name(mut lt: Lint) {
     if !b.listed {
         return
     }
-    match lt.bindings.take(k).find(|o| o.span == b.span && o.name == b.name) {
-        Some(o) => {
-            lt.bindings[k].fixable = o.fixable
-            lt.bindings[k].short = o.short
-        },
-        None => {},
+    if let Some(o) = lt.bindings.take(k).find(|o| o.span == b.span && o.name == b.name) {
+        lt.bindings[k].fixable = o.fixable
+        lt.bindings[k].short = o.short
     }
 }
 
@@ -436,7 +424,7 @@ fn broken_contract(mut lt: Lint, name: Str, args: List[ast.Expr], sp: ast.Span) 
     for c in conds {
         if truth(env, c) == Some(false) {
             let text = source(lt, c.span)
-            lt.diags.push(diag.warning("L0007", sp, "this call breaks `{bare(name)}`'s `requires {text}`").note("it panics with `requires failed` whenever it runs"))
+            lt.diags.push(diag.warning("L0007", sp, "this call breaks `{naming.last(name)}`'s `requires {text}`").note("it panics with `requires failed` whenever it runs"))
             return
         }
     }
@@ -518,12 +506,9 @@ fn unused_result(mut lt: Lint, e: ast.Expr) {
     if e.span.hi <= e.span.lo {
         return
     }
-    match lt.state.repr(lt.state.type_of(e)) {
-        TNamed("Result", _) => {
-            let d = diag.warning("L0002", e.span, "this `Result` is never used, so an error in it goes unseen")
-            lt.diags.push(d.note("handle it with `?` or a `match`").fix("write `let _ = ...` to ignore it on purpose", { e.span with hi: e.span.lo }, "let _ = "))
-        },
-        _ => {},
+    if let TNamed("Result", _) = lt.state.repr(lt.state.type_of(e)) {
+        let d = diag.warning("L0002", e.span, "this `Result` is never used, so an error in it goes unseen")
+        lt.diags.push(d.note("handle it with `?` or a `match`").fix("write `let _ = ...` to ignore it on purpose", { e.span with hi: e.span.lo }, "let _ = "))
     }
 }
 
@@ -595,7 +580,7 @@ fn takes_question(text: Str) -> Bool {
             depth = depth + 1
         } else if c == 41 || c == 93 {
             depth = depth - 1
-        } else if depth == 0 && !is_ident_byte(c) && c != 46 && c != 63 {
+        } else if depth == 0 && !naming.in_name(c) && c != 46 && c != 63 {
             return false
         } else if c == 34 || c == 123 || c == 125 || c == 10 {
             return false
@@ -752,20 +737,26 @@ fn names_field(p: ast.Pat, at: ast.Span) -> Bool {
     }
 }
 
+// Where `p` binds `name`: once, or once in each of its alternatives.
+fn places_of(p: ast.Pat, name: Str) -> List[ast.Span] {
+    match p.desc {
+        PBind(n) if n == name => [p.span],
+        PVariant(_, _, ps) | PTuple(ps) | PList(ps) | POr(ps) => ps.flat_map(|q| places_of(q, name)),
+        PStruct(_, _, fields, _) => fields.flat_map(|f| places_of(f.pat, name)),
+        PAs(q, n, span) => places_of(q, name) + (if n == name { [span] } else { [] }),
+        PRest(Some(n)) if n == name => [{ p.span with lo: p.span.hi - n.len() }],
+        _ => [],
+    }
+}
+
 // L0006: `let x = match e \{ P(x) => x, _ => \{ return } }`. `Some(x)` and
 // `Ok(x)` alone are left as they are: `?` and `??` are often better there.
 fn let_else(mut lt: Lint, s: ast.Stmt, name: Str, e: ast.Expr) {
-    let (value, arm, rest) = match (s.desc, e.desc) {
-        (SLet(false, _, _, None, _), EMatch(v, [a, b])) => (v, a, b),
-        _ => {
-            return
-        },
+    let (SLet(false, _, _, None, _), EMatch(value, [arm, rest])) = (s.desc, e.desc) else {
+        return
     }
-    let (inner, at) = match ast.pat_names(arm.pat) {
-        [one] => one,
-        _ => {
-            return
-        },
+    let [(inner, _)] = ast.pat_names(arm.pat) else {
+        return
     }
     let gives = match arm.body.desc {
         EVar(n) => n == inner,
@@ -780,27 +771,22 @@ fn let_else(mut lt: Lint, s: ast.Stmt, name: Str, e: ast.Expr) {
     }
     let d = diag.warning("L0006", { e.span with hi: e.span.lo + 5 }, "this `match` is what `let ... else` says")
     let text = source(lt, arm.pat.span)
-    let written = source(lt, at) == inner
-    let put = if names_field(arm.pat, at) { inner + ": " + name } else { name }
-    let shown = if name == inner { text } else { text.slice(0, at.lo - arm.pat.span.lo) + put + text.slice(at.hi - arm.pat.span.lo, text.len()) }
+    let places = places_of(arm.pat, inner)
+    let written = places.all(|at| source(lt, at) == inner)
+    let mut shown = ""
+    let mut from = 0
+    for at in places {
+        let put = if name == inner || !names_field(arm.pat, at) { name } else { inner + ": " + name }
+        shown = shown + text.slice(from, at.lo - arm.pat.span.lo) + put
+        from = at.hi - arm.pat.span.lo
+    }
+    shown = shown + text.slice(from, text.len())
     if !written || loses_comment(lt, s.span, [value.span, arm.pat.span, rest.body.span]) {
         lt.diags.push(d.note("write `let PATTERN = ... else \{ ... \}`"))
         return
     }
     let head = "let {shown} = {source(lt, value.span)} else"
     lt.diags.push(d.fix(if head.contains("\n") { "write `let ... else`" } else { "write `{head} \{ ... \}`" }, s.span, head + " " + as_block(lt, rest.body)))
-}
-
-// The last part of a qualified name: `area` of `geo.Point::area`.
-fn bare(n: Str) -> Str {
-    let n = match n.last_index_of("::") {
-        Some(i) => n.slice(i + 2, n.len()),
-        None => n,
-    }
-    match n.last_index_of(".") {
-        Some(i) => n.slice(i + 1, n.len()),
-        None => n,
-    }
 }
 
 // A function of the program's own: its body read, then what it bound and
@@ -818,16 +804,13 @@ fn function(mut lt: Lint, d: ast.FnDecl, iface_methods: List[Str]) {
         }
         lt.bindings[lt.bindings.len() - 1].cap = cap
     }
-    match d.table {
-        Some(t) => {
-            expr(mut lt, scope, t.cases)
-            scope = pat(mut lt, scope, t.pat, Other, [])
-        },
-        None => {},
+    if let Some(t) = d.table {
+        expr(mut lt, scope, t.cases)
+        scope = pat(mut lt, scope, t.pat, Other, [])
     }
     block(mut lt, scope, d.body)
     // a method an interface may ask for has the parameters the interface says
-    let free = d.foreign.is_none() && d.test.is_none() && !(d.name.contains("::") && iface_methods.contains(bare(d.name)))
+    let free = d.foreign.is_none() && d.test.is_none() && !(d.name.contains("::") && iface_methods.contains(naming.last(d.name)))
     for b in lt.bindings {
         if b.uses > 0 || !b.listed {
             continue
@@ -841,19 +824,11 @@ fn function(mut lt: Lint, d: ast.FnDecl, iface_methods: List[Str]) {
                 } else { w.note("name it with a `_` in front, or remove it") })
             },
             Parameter => if free && b.cap != "" {
-                let w = diag.warning("L0003", b.span, "`{bare(d.name)}` takes the capability `{b.name}: {b.cap}` and never uses it")
+                let w = diag.warning("L0003", b.span, "`{naming.last(d.name)}` takes the capability `{b.name}: {b.cap}` and never uses it")
                 lt.caps.push((d.name, w.note("remove the parameter and the argument its callers pass, or name it `_{b.name}` to keep it")))
             },
             Other => {},
         }
-    }
-}
-
-// The module of an item's name, as selfhost/limen.lmn's `listed` reads it.
-fn module_of(name: Str) -> Str {
-    match name.index_of(".") {
-        Some(k) => name.slice(0, k),
-        None => "",
     }
 }
 
@@ -862,7 +837,7 @@ fn module_of(name: Str) -> Str {
 fn own_files(p: loader.Program) -> List[Bool] {
     let mut own = p.files.map(|f| !f.path.starts_with("<std>"))
     let foreign = |name: Str| {
-        let m = module_of(name)
+        let m = naming.module_of(name)
         p.std_modules.any(|x| x.0 == m) || p.packages.any(|x| x.0 == m)
     }
     for it in p.items {
@@ -913,11 +888,10 @@ pub fn program(p: loader.Program, c: typecheck.Checked, files: List[diag.Source]
     })
     let mut lt = Lint { files, state: c.state, bindings: [], diags: [], temps: map(), names: map(), values: map(), caps: [], requires, own_panic }
     for it in p.items {
-        match it {
-            IFn(d) => if (own.get(d.span.file) ?? false) && !ast.by_compiler(d) && !p.forwarders.contains(d.name) {
+        if let IFn(d) = it {
+            if (own.get(d.span.file) ?? false) && !ast.by_compiler(d) && !p.forwarders.contains(d.name) {
                 function(mut lt, d, iface_methods)
-            },
-            _ => {},
+            }
         }
     }
     let caps = lt.caps.filter(|x| !lt.values.contains(x.0)).map(|x| x.1)

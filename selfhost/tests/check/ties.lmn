@@ -1,5 +1,5 @@
-// Suggestions between names equally close: the OCaml checker keeps the
-// first its hash tables list.
+// Suggestions between names equally close: the first in
+// alphabetical order is kept.
 struct Bat {
     a: Int,
 }

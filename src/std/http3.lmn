@@ -957,10 +957,7 @@ fn run_call(self: Server, c: quic.Connection, s: quic.Stream, handler: fn(Call) 
     }
     let sent = atomic(0)
     let call = Call { request, msg, stream: s, length, server: self, sent: |from, to| sent.compare_and_set(from, to) }
-    match catch(|| handler(call)) {
-        Ok(_) => {},
-        Err(m) => call.report_panic(m),
-    }
+    if let Err(m) = catch(|| handler(call)) { call.report_panic(m) }
     if sent.get() < 2 {
         s.cancel(internal_error())
         return

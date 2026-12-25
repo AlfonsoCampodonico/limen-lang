@@ -193,12 +193,9 @@ pub fn connect_plain(net: Net, address: Str) -> Result[Client, IoError] {
 // functions.
 fn start(conn: Conn, scheme: Str, authority: Str) -> Result[Client, IoError] {
     let preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_bytes()
-    match conn.write((preface + frame(4, 0, 0, setting(2, 0))).to_str()) {
-        Ok(_) => {},
-        Err(e) => {
-            conn.close()
-            return Err(e)
-        },
+    if let Err(e) = conn.write((preface + frame(4, 0, 0, setting(2, 0))).to_str()) {
+        conn.close()
+        return Err(e)
     }
     let first = St {
         next_id: 1,
@@ -477,19 +474,13 @@ fn trouble(self: Exchange) -> Option[Str] {
 // already ended its side takes no more: the piece is dropped, and its
 // response says why.
 pub fn send(self: Exchange, data: Bytes) -> Result[(), IoError] {
-    match self.trouble() {
-        Some(m) => { return Err(Failed(m)) },
-        None => {},
-    }
+    if let Some(m) = self.trouble() { return Err(Failed(m)) }
     self.timed(self.client.send_body(self.id, data, self.by, false))
 }
 
 // End the body: the server sees the end of the request.
 pub fn close_send(self: Exchange) -> Result[(), IoError] {
-    match self.trouble() {
-        Some(m) => { return Err(Failed(m)) },
-        None => {},
-    }
+    if let Some(m) = self.trouble() { return Err(Failed(m)) }
     let id = self.id
     let _ = (self.client.hub.with)(|mut s: St| {
         put_frame(mut s.out, 0, 1, id, 0)
@@ -627,14 +618,11 @@ fn send_body(self: Client, id: Int, body: Bytes, by: By, last: Bool) -> Result[(
                 None => true,
             })?
         } else {
-            match (self.hub.flush)() {
-                Ok(_) => {},
-                Err(e) => {
-                    self.no_more("{e}")
-                    // a whole request goes on to its response, which may be
-                    // there (see `read_some`)
-                    return if last { Ok(()) } else { Err(e) }
-                },
+            if let Err(e) = (self.hub.flush)() {
+                self.no_more("{e}")
+                // a whole request goes on to its response, which may be
+                // there (see `read_some`)
+                return if last { Ok(()) } else { Err(e) }
             }
             at = at + st.note
         }
@@ -845,26 +833,23 @@ fn on_frame(mut s: St, kind: Int, flags: Int, id: Int, p: Bytes) {
         if p.len() > 0 {
             put_window(mut s.out, 0, p.len())
         }
-        match s.streams.get(id) {
-            Some(x) if !x.ended && x.failed == "" => {
-                if !x.has_head {
-                    return reset(mut s, id, 1, "the server sent data before the response's headers")
-                }
-                if x.size + data.len() > 67108864 {
-                    return reset(mut s, id, 8, "the response body is larger than 64 MB")
-                }
-                let mut y = x
-                y.data.push(data)
-                y.size = y.size + data.len()
-                if flags & 1 != 0 {
-                    y.ended = true
-                } else if p.len() > 0 {
-                    put_window(mut s.out, id, p.len())
-                }
-                s.streams[id] = y
-                s.wakes.push(id)
-            },
-            _ => {},
+        if let Some(x) = s.streams.get(id) && !x.ended && x.failed == "" {
+            if !x.has_head {
+                return reset(mut s, id, 1, "the server sent data before the response's headers")
+            }
+            if x.size + data.len() > 67108864 {
+                return reset(mut s, id, 8, "the response body is larger than 64 MB")
+            }
+            let mut y = x
+            y.data.push(data)
+            y.size = y.size + data.len()
+            if flags & 1 != 0 {
+                y.ended = true
+            } else if p.len() > 0 {
+                put_window(mut s.out, id, p.len())
+            }
+            s.streams[id] = y
+            s.wakes.push(id)
         }
     } else if kind == 1 {
         // HEADERS
@@ -920,12 +905,9 @@ fn on_frame(mut s: St, kind: Int, flags: Int, id: Int, p: Bytes) {
             return fail(mut s, 6, "an RST_STREAM frame of {p.len()} bytes")
         }
         let code = read_u32(p, 0)
-        match s.streams.get(id) {
-            Some(x) if !x.ended && x.failed == "" => {
-                s.streams[id].failed = "the server reset the stream ({error_name(code)})"
-                s.wakes.push(id)
-            },
-            _ => {},
+        if let Some(x) = s.streams.get(id) && !x.ended && x.failed == "" {
+            s.streams[id].failed = "the server reset the stream ({error_name(code)})"
+            s.wakes.push(id)
         }
     } else if kind == 4 {
         // SETTINGS
@@ -1018,18 +1000,15 @@ fn on_frame(mut s: St, kind: Int, flags: Int, id: Int, p: Bytes) {
             s.wakes = s.streams.keys()
             return
         }
-        match s.streams.get(id) {
-            Some(x) if x.failed == "" => {
-                if n == 0 {
-                    return reset(mut s, id, 1, "the server sent a WINDOW_UPDATE of 0")
-                }
-                if x.window + n > 2147483647 {
-                    return reset(mut s, id, 3, "the server grew the stream's window past 2^31 - 1")
-                }
-                s.streams[id].window = x.window + n
-                s.wakes.push(id)
-            },
-            _ => {},
+        if let Some(x) = s.streams.get(id) && x.failed == "" {
+            if n == 0 {
+                return reset(mut s, id, 1, "the server sent a WINDOW_UPDATE of 0")
+            }
+            if x.window + n > 2147483647 {
+                return reset(mut s, id, 3, "the server grew the stream's window past 2^31 - 1")
+            }
+            s.streams[id].window = x.window + n
+            s.wakes.push(id)
         }
     } else {
         // PRIORITY, and frame types this end does not know: ignored
@@ -1103,12 +1082,9 @@ fn unpad(p: Bytes, flags: Int) -> Result[Bytes, Str] {
 // A stream error: the stream fails with `why`, and the server is told
 // (RST_STREAM with `code`).
 fn reset(mut s: St, id: Int, code: Int, why: Str) {
-    match s.streams.get(id) {
-        Some(_) => {
-            s.streams[id].failed = why
-            s.wakes.push(id)
-        },
-        None => {},
+    if let Some(_) = s.streams.get(id) {
+        s.streams[id].failed = why
+        s.wakes.push(id)
     }
     put_reset(mut s.out, id, code)
 }
@@ -2170,21 +2146,18 @@ fn end_call(call: Call, ok: Bool) -> Bool {
         s.running = s.running - 1
         s.active = now
         let mut note = 0
-        match s.streams.get(id) {
-            Some(x) if x.failed == "" && s.error == "" => {
-                if !x.finished {
-                    serve_cut(mut s, id, 2)  // INTERNAL_ERROR
-                } else {
-                    if !x.ended {
-                        // NO_ERROR: the response is whole, the rest of the
-                        // request unwanted
-                        serve_cut(mut s, id, 0)
-                    }
-                    s.resets = (s.resets - 1).max(0)
-                    note = 1
+        if let Some(x) = s.streams.get(id) && x.failed == "" && s.error == "" {
+            if !x.finished {
+                serve_cut(mut s, id, 2)  // INTERNAL_ERROR
+            } else {
+                if !x.ended {
+                    // NO_ERROR: the response is whole, the rest of the
+                    // request unwanted
+                    serve_cut(mut s, id, 0)
                 }
-            },
-            _ => {},
+                s.resets = (s.resets - 1).max(0)
+                note = 1
+            }
         }
         s.streams.remove(id)
         if s.blocked.contains(id) {
@@ -2354,13 +2327,10 @@ fn serve_frame(mut s: Serving, kind: Int, flags: Int, id: Int, p: Bytes) {
         if p.len() != 4 {
             return serve_fail(mut s, 6, "an RST_STREAM frame of {p.len()} bytes")
         }
-        match s.streams.get(id) {
-            Some(x) if x.failed == "" => {
-                s.streams[id].failed = "the client reset the stream ({error_name(read_u32(p, 0))})"
-                s.streams[id].data = []
-                wake_stream(mut s, id)
-            },
-            _ => {},
+        if let Some(x) = s.streams.get(id) && x.failed == "" {
+            s.streams[id].failed = "the client reset the stream ({error_name(read_u32(p, 0))})"
+            s.streams[id].data = []
+            wake_stream(mut s, id)
         }
         s.resets = s.resets + 1
         if s.resets > 1000 {
@@ -2398,18 +2368,15 @@ fn serve_frame(mut s: Serving, kind: Int, flags: Int, id: Int, p: Bytes) {
             unblock(mut s)
             return
         }
-        match s.streams.get(id) {
-            Some(x) if x.failed == "" => {
-                if n == 0 {
-                    return serve_reset(mut s, id, 1, "the client sent a WINDOW_UPDATE of 0")
-                }
-                if x.window + n > 2147483647 {
-                    return serve_reset(mut s, id, 3, "the client grew the stream's window past 2^31 - 1")
-                }
-                s.streams[id].window = x.window + n
-                s.wakes.push(sends(id))
-            },
-            _ => {},
+        if let Some(x) = s.streams.get(id) && x.failed == "" {
+            if n == 0 {
+                return serve_reset(mut s, id, 1, "the client sent a WINDOW_UPDATE of 0")
+            }
+            if x.window + n > 2147483647 {
+                return serve_reset(mut s, id, 3, "the client grew the stream's window past 2^31 - 1")
+            }
+            s.streams[id].window = x.window + n
+            s.wakes.push(sends(id))
         }
     } else {
     }

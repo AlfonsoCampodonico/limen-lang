@@ -21,7 +21,7 @@ import argparse, json, os, platform, shutil, socket, subprocess, sys, tempfile, 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 OUT = os.path.join(ROOT, "_build", "bench")
-LIMEN = os.environ.get("LIMEN") or os.path.join(ROOT, "_build", "default", "bin", "main.exe")
+LIMEN = os.environ.get("LIMEN") or os.path.join(ROOT, "_build", "limen")
 LANGS = ["limen", "go", "rust"]
 HTTP = ["limen", "limen raw", "go", "rust"]   # limen raw: the same server with http.serve_raw
 SERVER_CPUS, CLIENT_CPUS, THREADS = "0,1", "2,3", "2"

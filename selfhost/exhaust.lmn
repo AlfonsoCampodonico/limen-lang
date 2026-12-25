@@ -1,20 +1,13 @@
 // Whether the arms of a `match` cover every value, which values they miss
-// (E0204), and whether an arm can ever match (W0002), as src/check.ml
-// decides them: the classic matrix check, splitting on the first column's
-// constructors (enum variants, `true` and `false`, a tuple's one shape, a
-// list's lengths). Int and Str literals never cover their type.
+// (E0204), and whether an arm can ever match (W0002): the classic matrix
+// check, splitting on the first column's constructors (enum variants, `true`
+// and `false`, a tuple's one shape, a list's lengths). Int and Str literals
+// never cover their type.
 use ast
 use env
 use types
 
 // ---------- patterns ----------
-
-pub fn is_rest(p: ast.Pat) -> Bool {
-    match p.desc {
-        PRest(_) => true,
-        _ => false,
-    }
-}
 
 fn is_wild(p: ast.Pat) -> Bool {
     match p.desc {
@@ -34,22 +27,19 @@ fn wilds(n: Int) -> List[ast.Pat] {
 // The items of a tuple or variant pattern for a value with `n` parts: a
 // `..` among them stands for as many `_` as make up the count.
 pub fn fill_rest(ps: List[ast.Pat], n: Int) -> List[ast.Pat] {
-    if !ps.any(is_rest) {
+    if !ps.any(ast.is_rest) {
         return ps
     }
     let k = ps.len() - 1
-    ps.flat_map(|p| if is_rest(p) { (0..<0.max(n - k)).map(|_| wild_at(p.span)) } else { [p] })
+    ps.flat_map(|p| if ast.is_rest(p) { (0..<0.max(n - k)).map(|_| wild_at(p.span)) } else { [p] })
 }
 
 // A list pattern's items before the `..`, the `..` itself (None when there
 // is none, Some(name) when it binds the rest), and the items after it.
 pub fn list_parts(ps: List[ast.Pat]) -> (List[ast.Pat], Option[Option[Str]], List[ast.Pat]) {
     for (i, p) in ps.with_index() {
-        match p.desc {
-            PRest(r) => {
-                return (ps.take(i), Some(r), ps.skip(i + 1))
-            },
-            _ => {},
+        if let PRest(r) = p.desc {
+            return (ps.take(i), Some(r), ps.skip(i + 1))
         }
     }
     (ps, None, [])
@@ -60,7 +50,7 @@ pub fn irrefutable(p: ast.Pat) -> Bool {
     match p.desc {
         PWild | PBind(_) | PRest(_) => true,
         PTuple(ps) => ps.all(irrefutable),
-        PList([only]) => is_rest(only),
+        PList([only]) => ast.is_rest(only),
         POr(ps) => ps.any(irrefutable),
         PStruct(_, _, fields, _) => fields.all(|f| irrefutable(f.pat)),
         PAs(q, _, _) => irrefutable(q),
@@ -119,11 +109,8 @@ pub fn gains_inside(cx: env.Cx, s: types.Subst, file: Int, t: types.Ty, mut seen
         _ => [],
     }
     for u in held {
-        match gains_inside(cx, s, file, u, mut seen) {
-            Some(n) => {
-                return Some(n)
-            },
-            None => {},
+        if let Some(n) = gains_inside(cx, s, file, u, mut seen) {
+            return Some(n)
         }
     }
     None
@@ -209,7 +196,7 @@ fn member_name(cx: env.Cx, s: types.Subst, inst: List[(Str, types.Ty)], payload:
 fn list_longest(rows: List[List[ast.Pat]]) -> Int {
     expand_heads(rows).fold(0, |m, row| match row {
         [first, ..] => match first.desc {
-            PList(ps) => m.max(ps.count(|p| !is_rest(p))),
+            PList(ps) => m.max(ps.count(|p| !ast.is_rest(p))),
             _ => m,
         },
         _ => m,

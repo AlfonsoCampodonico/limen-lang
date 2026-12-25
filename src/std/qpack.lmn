@@ -81,9 +81,9 @@ pub fn encode(fields: List[(Str, Str)], huffman: Bool = true) -> Bytes {
     for (name, value) in fields {
         let (named, whole) = find(st, name, value)
         if whole >= 0 {
-            put_int(mut out, 192, 6, whole)
+            hpack.put_int(mut out, 192, 6, whole)
         } else if named >= 0 {
-            put_int(mut out, 80, 4, named)
+            hpack.put_int(mut out, 80, 4, named)
             put_str(mut out, 0, 7, value, huffman)
         } else {
             put_str(mut out, 32, 3, name, huffman)
@@ -154,29 +154,14 @@ fn str_at(b: Bytes, at: Int, to: Int, prefix: Int) -> Result[(Str, Int), Str] {
     }
 }
 
-fn put_int(mut out: Bytes, flags: Int, prefix: Int, n: Int) {
-    let mask = (1 << prefix) - 1
-    if n < mask {
-        out.push(flags | n)
-        return
-    }
-    out.push(flags | mask)
-    let mut rest = n - mask
-    while rest >= 128 {
-        out.push(rest & 127 | 128)
-        rest = rest >> 7
-    }
-    out.push(rest)
-}
-
 fn put_str(mut out: Bytes, flags: Int, prefix: Int, s: Str, huffman: Bool) {
     let raw = s.to_bytes()
     let coded = if huffman { hpack.huffman(s) } else { raw }
     if huffman && coded.len() < raw.len() {
-        put_int(mut out, flags | 1 << prefix, prefix, coded.len())
+        hpack.put_int(mut out, flags | 1 << prefix, prefix, coded.len())
         out.push_all(coded)
     } else {
-        put_int(mut out, flags, prefix, raw.len())
+        hpack.put_int(mut out, flags, prefix, raw.len())
         out.push_all(raw)
     }
 }

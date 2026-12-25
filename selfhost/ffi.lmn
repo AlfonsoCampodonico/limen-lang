@@ -1,7 +1,7 @@
-// Foreign functions, as the checker sees them: what crosses the boundary
-// to C, from src/ffi.ml. A `foreign "lib" { fn name(p: T, ...) -> R }`
-// declaration names a C function in library `lib`; each parameter and the
-// result has one of these boundary types:
+// Foreign functions, as the checker sees them: what crosses the boundary to
+// C. A `foreign "lib" { fn name(p: T, ...) -> R }` declaration names a C
+// function in library `lib`; each parameter and the result has one of these
+// boundary types:
 //
 //   Int (Int64), Int8 to Int32, UInt8 to UInt64, Float, Bool, Str, Bytes,
 //   Handle, a C struct declared in the
@@ -14,6 +14,7 @@
 // that are not Out; its value is the C result (unless it returns nothing)
 // followed by the Out values, as a tuple when there is more than one.
 use ast
+use naming
 use types
 
 pub enum CTy {
@@ -330,17 +331,8 @@ pub fn sql_syms() -> List[Str] {
     ["sqlite3_prepare_v2", "sqlite3_step", "sqlite3_finalize", "sqlite3_bind_parameter_count", "sqlite3_bind_null", "sqlite3_bind_int64", "sqlite3_bind_double", "sqlite3_bind_text", "sqlite3_bind_blob", "sqlite3_column_count", "sqlite3_column_name", "sqlite3_column_type", "sqlite3_column_int64", "sqlite3_column_double", "sqlite3_column_text", "sqlite3_column_blob", "sqlite3_column_bytes", "sqlite3_errmsg", "sqlite3_changes64", "sqlite3_progress_handler", "sqlite3_busy_handler", "sqlite3_open_v2", "sqlite3_vfs_find", "sqlite3_vfs_register"]
 }
 
-// The last part of a qualified name: `Point` of `geo.Point`.
-fn last_part(n: Str) -> Str {
-    match n.last_index_of(".") {
-        Some(i) => n.slice(i + 1, n.len()),
-        None => n,
-    }
-}
-
-// The C signature of foreign declaration `d`, or the problems in it, in
-// the order src/ffi.ml finds them. `structs` are the program's structs by
-// (qualified) name.
+// The C signature of foreign declaration `d`, or the problems in it.
+// `structs` are the program's structs by (qualified) name.
 pub fn of_decl(d: ast.FnDecl, structs: Map[Str, ast.StructDecl]) -> Result[CSig, List[(ast.Span, Str)]] {
     let f = d.foreign ?? ast.Foreign { lib: "", sym: "", variadic: None, trusted: false, blocking: false, block: [] }
     let mut errs: List[(ast.Span, Str)] = []
@@ -361,7 +353,7 @@ pub fn of_decl(d: ast.FnDecl, structs: Map[Str, ast.StructDecl]) -> Result[CSig,
             // a bad field is reported at the struct
             Some(s) if s.foreign.is_some() => (Some(Struct(n, struct_fields(s) ?? [("0", Int)])), errs),
             Some(_) => {
-                let short = last_part(n)
+                let short = naming.without_module(n)
                 (Some(Int), errs + [(te.span, "`{short}` is not a C struct: a struct passed to C is declared in the foreign block, as in `struct {short} \{ x: Int }`")])
             },
             None => (None, errs),
@@ -496,9 +488,8 @@ pub fn of_decl(d: ast.FnDecl, structs: Map[Str, ast.StructDecl]) -> Result[CSig,
                 errs.push((d.span, "a variadic function takes at most {max_fixed()} parameters before `...`"))
             }
             for (i, p) in params.take(k).with_index() {
-                match p.cty {
-                    Float | Float32 | Struct(..) if !p.out => errs.push((spans[i], "a parameter before `...` is integer-like: not a Float or a struct")),
-                    _ => {},
+                if let Float | Float32 | Struct(..) = p.cty && !p.out {
+                    errs.push((spans[i], "a parameter before `...` is integer-like: not a Float or a struct"))
                 }
             }
             let rest = params.skip(k)
@@ -515,11 +506,8 @@ pub fn of_decl(d: ast.FnDecl, structs: Map[Str, ast.StructDecl]) -> Result[CSig,
             }
         },
     }
-    match helper {
-        Some((_, ps, r)) if runtime_lib && (params.map(|p| if p.out { Unit } else { p.cty }) != ps || ret != r) => {
-            errs.push((d.span, "`{f.sym}` is declared with the wrong types for the runtime's helper"))
-        },
-        _ => {},
+    if let Some((_, ps, r)) = helper && runtime_lib && (params.map(|p| if p.out { Unit } else { p.cty }) != ps || ret != r) {
+        errs.push((d.span, "`{f.sym}` is declared with the wrong types for the runtime's helper"))
     }
     // a blocking call runs on another thread, where C cannot call back into the task
     if f.blocking && runtime_lib {
@@ -563,11 +551,11 @@ fn asm_errors(d: ast.FnDecl, f: ast.Foreign, params: List[CParam], ret: CTy) -> 
     let known = params.map(|p| p.name) + if ret == Unit { [] } else { ["result"] }
     for name in asm_operands(f.sym) {
         if !known.contains(name) {
-            errs.push((d.span, "`%[{name}]` is no parameter of `{last_part(d.name)}`{if name == "result" { ", which returns nothing" } else { "" }}"))
+            errs.push((d.span, "`%[{name}]` is no parameter of `{naming.without_module(d.name)}`{if name == "result" { ", which returns nothing" } else { "" }}"))
         }
     }
     if ret != Unit && !asm_operands(f.sym).contains("result") {
-        errs.push((d.span, "`{last_part(d.name)}` returns a value, and its assembly puts none in `%[result]`"))
+        errs.push((d.span, "`{naming.without_module(d.name)}` returns a value, and its assembly puts none in `%[result]`"))
     }
     errs
 }
@@ -607,13 +595,10 @@ fn callback(errs0: List[(ast.Span, Str)], te: ast.TyExpr, cps: List[ast.TyExpr],
     let mut errs = errs0
     let mut ps: List[CTy] = []
     for cp in cps {
-        match cp.desc {
-            TyMut(_) => {
-                errs.push((cp.span, "a callback to C cannot take a `mut` parameter: C would have to pass a pointer into memory it owns"))
-                ps.push(Int)
-                continue
-            },
-            _ => {},
+        if let TyMut(_) = cp.desc {
+            errs.push((cp.span, "a callback to C cannot take a `mut` parameter: C would have to pass a pointer into memory it owns"))
+            ps.push(Int)
+            continue
         }
         let (got, next) = base(errs, cp)
         errs = next
@@ -668,12 +653,8 @@ fn is_fn_type(te: ast.TyExpr) -> Bool {
 pub fn libs(items: List[ast.Item]) -> List[Str] {
     let mut acc: List[Str] = []
     for i in items {
-        match i {
-            IFn(d) => match d.foreign {
-                Some(f) if f.lib != "limen" && f.lib != "asm" && !acc.contains(f.lib) => acc.push(f.lib),
-                _ => {},
-            },
-            _ => {},
+        if let IFn(d) = i {
+            if let Some(f) = d.foreign && f.lib != "limen" && f.lib != "asm" && !acc.contains(f.lib) { acc.push(f.lib) }
         }
     }
     acc

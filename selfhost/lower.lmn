@@ -1,22 +1,17 @@
-// The checked program, lowered to the IR of selfhost/ir.lmn, as
-// src/lower.ml does it. Generic functions are instantiated per concrete
-// type arguments (monomorphization); closures are lifted to top-level
-// functions that receive their captured values; list map, filter and fold
-// and the Option and Result helpers become plain loops and branches.
+// The checked program, lowered to the IR of selfhost/ir.lmn. Generic
+// functions are instantiated per concrete type arguments (monomorphization);
+// closures are lifted to top-level functions that receive their captured
+// values; list map, filter and fold and the Option and Result helpers become
+// plain loops and branches.
 //
-// The OCaml lowering keeps a mutable context per function, with a pointer
-// to the enclosing one for closures. Here the whole context is one value,
-// `Lx`, passed to every step as `mut self`: the function being lowered
-// is `cur`, the ones around it (for a closure) are `parents`, innermost
-// first.
-// Lowering a nested block, which OCaml does by running a callback between
-// saving and restoring the statement buffer, is `open` and `close` here.
+// The whole context is one value, `Lx`, passed to every step as `mut self`:
+// the function being lowered is `cur`, the ones around it (for a closure) are
+// `parents`, innermost first. A nested block is lowered between `open` and
+// `close`, which keep the statements around it aside.
 //
-// Variables, lifted functions and instances are numbered in the order
-// OCaml makes them, which is also the order it evaluates its expressions
-// in, so the IR comes out the same, numbers included. That holds even in
-// code lowered after a panic, which emits nothing but still numbers what
-// it makes.
+// Variables, lifted functions and instances are numbered in the order they
+// are made, and the numbers are in the C. Code lowered after a panic emits
+// nothing but still numbers what it makes.
 use ast
 use builtins
 use env
@@ -27,6 +22,7 @@ use free
 use gen
 use hash
 use ir
+use naming
 use prelude
 use types
 use walk
@@ -115,8 +111,7 @@ struct Frame {
 // What the lowering knows holds where it is: a comparison of two terms,
 // kept as `pos - neg <= k`, a missing side being 0. A term is a variable,
 // a field of one, or the length of a built-in value: reading it again
-// gives the same value until something changes its variable. As
-// src/lower.ml's.
+// gives the same value until something changes its variable.
 enum Term {
     TmVar(Str),
     TmField(Term, Str),
@@ -182,20 +177,12 @@ pub struct Lx {
     pub copies: Bool,
 }
 
-// The unit a function belongs to: its module, "" for the main file's.
-pub fn unit_name(name: Str) -> Str {
-    match name.index_of(".") {
-        Some(k) => name.slice(0, k),
-        None => "",
-    }
-}
-
 // Whether this lowering makes function `name`: always, unless it is one
 // unit of a development build and `name` another unit's.
 fn mine(self: Lx, name: Str) -> Bool {
     match self.unit {
         Some(_) if self.shared_part => self.prelude_fns.contains(name),
-        Some(u) => self.prelude_fns.contains(name) || unit_name(name) == u || self.copies && ast.copied(self.ro.fns[name]),
+        Some(u) => self.prelude_fns.contains(name) || naming.module_of(name) == u || self.copies && ast.copied(self.ro.fns[name]),
         None => true,
     }
 }
@@ -222,10 +209,6 @@ enum Terminal {
 
 fn new_frame(genv: List[(Str, types.Ty)], ret: types.Ty, body: Option[ast.Expr] = None) -> Frame {
     Frame { genv, scopes: [map()], buf: [], dead: false, ret, body, caps: [], defers: [], loop_depth: 0, facts: [] }
-}
-
-fn no_subst() -> types.Subst {
-    types.empty()
 }
 
 // A type as types.Subst.show writes it, for a type with no variables
@@ -326,14 +309,8 @@ fn term_root(t: Term) -> Str {
 
 fn fact_vars(x: Fact) -> List[Str] {
     let mut out: List[Str] = []
-    match x.pos {
-        Some(t) => out.push(term_root(t)),
-        None => {},
-    }
-    match x.neg {
-        Some(t) => out.push(term_root(t)),
-        None => {},
-    }
+    if let Some(t) = x.pos { out.push(term_root(t)) }
+    if let Some(t) = x.neg { out.push(term_root(t)) }
     out
 }
 
@@ -556,11 +533,8 @@ fn frame(self: Lx, depth: Int) -> Frame {
 // own for it, made the first time it is used, in every closure between.
 fn lookup_at(mut self: Lx, depth: Int, n: Str) -> Option[ir.Var] {
     for s in self.frame(depth).scopes {
-        match s.get(n) {
-            Some(v) => {
-                return Some(v)
-            },
-            None => {},
+        if let Some(v) = s.get(n) {
+            return Some(v)
         }
     }
     if depth >= self.parents.len() {
@@ -592,11 +566,8 @@ fn lookup(mut self: Lx, n: Str) -> Option[ir.Var] {
 fn peek(self: Lx, n: Str) -> Option[ir.Var] {
     for depth in 0..<self.parents.len() + 1 {
         for s in self.frame(depth).scopes {
-            match s.get(n) {
-                Some(v) => {
-                    return Some(v)
-                },
-                None => {},
+            if let Some(v) = s.get(n) {
+                return Some(v)
             }
         }
     }
@@ -679,15 +650,11 @@ pub fn resolve(env: List[(Str, types.Ty)], te: ast.TyExpr) -> types.Ty {
                 ("Iter", [x]) => TDyn("Iter", [x]),
                 ("Map", [k, v]) => TMap(k, v),
                 ("#mmio", _) => TFixed(false, 32),
-                _ if is_cap(n) => TCap(n),
+                _ if builtins.cap_names().contains(n) => TCap(n),
                 _ => assoc(n) ?? TNamed(n, a),
             }
         },
     }
-}
-
-fn is_cap(n: Str) -> Bool {
-    ["Root", "Net", "Fs", "Stdout", "Stderr", "Clock", "Listen", "Listener", "Conn", "Rand", "Stdin", "Env", "Exec", "Foreign", "Revoker", "Signals", "UdpConn", "UdpListener", "UdpPeer", "Ui", "Faults"].contains(n)
 }
 
 // An array's size: a number, or a type parameter that stands for one.
@@ -720,11 +687,8 @@ pub fn field_types(ro: Ro, t: types.Ty) -> List[(Str, types.Ty)] {
     match t {
         TNamed(n, args) => {
             let s = ro.structs[n]
-            match s.bits {
-                Some(b) => {
-                    return [("bits", TFixed(false, b.width))]
-                },
-                None => {},
+            if let Some(b) = s.bits {
+                return [("bits", TFixed(false, b.width))]
             }
             // a device is its address
             if s.device.is_some() {
@@ -1053,13 +1017,6 @@ fn is_map(t: types.Ty) -> Bool {
     }
 }
 
-fn is_list(t: types.Ty) -> Bool {
-    match t {
-        TList(_) => true,
-        _ => false,
-    }
-}
-
 pub fn lower(mut self: Lx, e: ast.Expr) -> ir.Atom {
     if self.cur.dead {
         return AUnit
@@ -1080,10 +1037,7 @@ pub fn lower(mut self: Lx, e: ast.Expr) -> ir.Atom {
         EStr(parts) => {
             let mut exprs: List[ast.Expr] = []
             for p in parts {
-                match p {
-                    SPExpr(x) => exprs.push(x),
-                    SPLit(_) => {},
-                }
+                if let SPExpr(x) = p { exprs.push(x) }
             }
             let mut ps: List[ir.IPart] = []
             let mut j = 0
@@ -1376,19 +1330,19 @@ fn lower_method_expr(mut self: Lx, e: ast.Expr, recv: ast.Expr, name: Str, args:
         self.emit(Mutate(v, steps, MRemove(ka)))
         return AUnit
     }
-    if name == "push" && one && is_list(rt) {
+    if name == "push" && one && types.is_list(rt) {
         let (v, steps) = self.lower_place(recv, [args[0]])
         let x = self.lower(args[0])
         self.emit(Mutate(v, steps, MPush(x)))
         return AUnit
     }
-    if name == "truncate" && one && is_list(rt) {
+    if name == "truncate" && one && types.is_list(rt) {
         let (v, steps) = self.lower_place(recv, [args[0]])
         let x = self.lower(args[0])
         self.emit(Mutate(v, steps, MTruncate(x, e.span)))
         return AUnit
     }
-    if name == "put_simd" && args.len() == 2 && is_list(rt) {
+    if name == "put_simd" && args.len() == 2 && types.is_list(rt) {
         let (v, steps) = self.lower_place(recv, args)
         let at = self.lower(args[0])
         let x = self.lower(args[1])
@@ -1675,11 +1629,8 @@ fn mut_arg(mut self: Lx, p: ast.Expr) -> ir.Arg {
             _ => snapped.push(st),
         }
     }
-    match self.last_index(p) {
-        Some((t, n)) => {
-            let _ = self.tmp(t, Get(V(v), v.ty, snapped.take(n)))
-        },
-        None => {},
+    if let Some((t, n)) = self.last_index(p) {
+        let _ = self.tmp(t, Get(V(v), v.ty, snapped.take(n)))
     }
     ByPlace(v, snapped)
 }
@@ -1823,42 +1774,30 @@ fn lower_foreign(mut self: Lx, d: ast.FnDecl, args: List[ast.Expr], ty: types.Ty
     let given = if cs.trusted { given } else { given.skip(1) }
     let mut kept: List[(ast.Param, ast.Expr, ir.Arg)] = []
     for (p, g) in passed.zip(given) {
-        match g.1 {
-            Some(x) => kept.push((p, g.0, x)),
-            None => {},
-        }
+        if let Some(x) = g.1 { kept.push((p, g.0, x)) }
     }
-    match rd {
-        Some(rd) => {
-            let env = kept.map(|k| (k.0.name, match k.1.desc {
-                EMut(x) => x,
-                _ => k.1,
-            }))
-            let facts = self.cur.facts
-            if self.ro.lines || !requires_conds(rd).all(|c| self.holds(facts, env, c)) {
-                self.contract_check(d.name + "$requires", kept, [], sp)
-            }
-        },
-        None => {},
+    if let Some(rd) = rd {
+        let env = kept.map(|k| (k.0.name, match k.1.desc {
+            EMut(x) => x,
+            _ => k.1,
+        }))
+        let facts = self.cur.facts
+        if self.ro.lines || !requires_conds(rd).all(|c| self.holds(facts, env, c)) {
+            self.contract_check(d.name + "$requires", kept, [], sp)
+        }
     }
     // `old(e)`'s values: the `mut` places, before the call
     let mut olds: List[ir.Atom] = []
-    match ed {
-        Some(ed) => {
-            for q in ed.params {
-                if q.name.starts_with("old$") {
-                    let name = q.name.slice(4, q.name.len())
-                    match kept.find(|k| k.0.name == name) {
-                        Some(k) => {
-                            let x = self.read_arg(k.1, k.2)
-                            olds.push(x)
-                        },
-                        None => {},
-                    }
+    if let Some(ed) = ed {
+        for q in ed.params {
+            if q.name.starts_with("old$") {
+                let name = q.name.slice(4, q.name.len())
+                if let Some(k) = kept.find(|k| k.0.name == name) {
+                    let x = self.read_arg(k.1, k.2)
+                    olds.push(x)
                 }
             }
-        },
-        None => {},
+        }
     }
     let r = self.tmp(ty, CallC(cs, xs, cbs, sp))
     if ed.is_some() {
@@ -1957,8 +1896,7 @@ fn access(mut self: Lx, e: ast.Expr, later: List[ast.Expr]) -> (ir.Atom, types.T
     }
 }
 
-// Is `0 <= i && i < r.len()` shown by what is known here? As src/lower.ml
-// asks it of that condition.
+// Is `0 <= i && i < r.len()` shown by what is known here?
 fn index_known(self: Lx, r: ast.Expr, i: ast.Expr) -> Bool {
     let facts = self.cur.facts
     let low = match self.side([], i) {
@@ -2127,10 +2065,7 @@ fn method_fn(mut self: Lx, t: types.Ty, m: Str, ps: List[types.Ty]) -> Str {
 fn lower_try(mut self: Lx, x: ast.Expr, context: Option[ast.Expr]) -> ir.Atom {
     let a = self.lower(x)
     let xt = self.tyof(x)
-    let ok_ty = match xt {
-        TNamed("Result", [t, _]) | TNamed("Option", [t]) => t,
-        _ => panic("try"),
-    }
+    let TNamed("Result", [ok_ty, _]) | TNamed("Option", [ok_ty]) = xt else { panic("try") }
     let ok = self.tmp(TBool, IsTag(a, xt, 0))
     let saved = self.open()
     let r = self.try_fail(a, xt, context)
@@ -2418,18 +2353,12 @@ fn select_chain(mut self: Lx, e: ast.Expr, id: Int, k: ir.Atom, r: ir.Var, arms:
 }
 
 fn select_body(mut self: Lx, id: Int, i: Int, r: ir.Var, a: ast.SelArm) {
-    match a.op {
-        SelRecv(b, ch) => {
-            // always take the value out, so an unnamed one is released
-            let ot = types.opt(chan_elem(self.tyof(ch)))
-            let v = self.fresh_var(b.map(|n| n.text) ?? "$got", ot)
-            self.emit(Let(v, SelGot(id, i, ot)))
-            match b {
-                Some(n) => self.bind(n.text, v),
-                None => {},
-            }
-        },
-        _ => {},
+    if let SelRecv(b, ch) = a.op {
+        // always take the value out, so an unnamed one is released
+        let ot = types.opt(chan_elem(self.tyof(ch)))
+        let v = self.fresh_var(b.map(|n| n.text) ?? "$got", ot)
+        self.emit(Let(v, SelGot(id, i, ot)))
+        if let Some(n) = b { self.bind(n.text, v) }
     }
     let x = self.lower(a.body)
     self.emit(Init(r, Use(x)))
@@ -2501,10 +2430,7 @@ fn bind_pat(mut self: Lx, a: ir.Atom, t: types.Ty, p: ast.Pat) {
 }
 
 fn bind_list(mut self: Lx, a: ir.Atom, t: types.Ty, p: ast.Pat, ps: List[ast.Pat]) {
-    let el = match t {
-        TList(el) => el,
-        _ => panic("bind_pat: list"),
-    }
+    let TList(el) = t else { panic("bind_pat: list") }
     let (before, rest, after) = exhaust.list_parts(ps)
     for (i, sub) in before.with_index() {
         self.bind_item(a, t, el, AInt(i), sub)
@@ -2520,14 +2446,11 @@ fn bind_list(mut self: Lx, a: ir.Atom, t: types.Ty, p: ast.Pat, ps: List[ast.Pat
             self.bind_item(a, t, el, at, sub)
         }
     }
-    match rest {
-        Some(Some(name)) => {
-            let hi = self.tmp(TInt, Bin(WrapSub, TInt, n, AInt(j), p.span))
-            let v = self.fresh_var(name, t)
-            self.emit(Let(v, Prim("list_slice", t, [a, AInt(before.len()), hi], p.span)))
-            self.bind(name, v)
-        },
-        _ => {},
+    if let Some(Some(name)) = rest {
+        let hi = self.tmp(TInt, Bin(WrapSub, TInt, n, AInt(j), p.span))
+        let v = self.fresh_var(name, t)
+        self.emit(Let(v, Prim("list_slice", t, [a, AInt(before.len()), hi], p.span)))
+        self.bind(name, v)
     }
 }
 
@@ -2645,10 +2568,7 @@ fn register(mut self: Lx, r: ast.Expr, name: Str, at: Option[(ast.Expr, ast.Expr
     match (at, t) {
         (Some((whole, i)), _) => {
             let ia = self.lower_arg(i, later)
-            let len = match field_types_of(self.ro, dt, name) {
-                TArray(_, TLen(n)) => n,
-                _ => panic("register: array"),
-            }
+            let TArray(_, TLen(len)) = field_types_of(self.ro, dt, name) else { panic("register: array") }
             let by = step(t)
             let place = match ia {
                 AInt(k) if k >= 0 && k < len => AInt(k * by),
@@ -2793,10 +2713,7 @@ fn base_of(ro: Ro, t: types.Ty) -> types.Ty {
 
 // `x.f`, for `x` of `bits` type `t`.
 fn get_bits(mut self: Lx, x: ir.Atom, t: types.Ty, f: Str) -> ir.Atom {
-    let n = match t {
-        TNamed(n, _) => n,
-        _ => panic("get_bits"),
-    }
+    let TNamed(n, _) = t else { panic("get_bits") }
     let c = self.instance(n + "$get$" + f, [])
     self.tmp(bit_field(self.ro, t, f).ty, Call(c, [x]))
 }
@@ -2804,10 +2721,7 @@ fn get_bits(mut self: Lx, x: ir.Atom, t: types.Ty, f: Str) -> ir.Atom {
 // `{ x with f: v }`. A value the field cannot hold panics at `sp`, unless
 // `e`, what it is written as, is a literal, which the checker saw fits.
 fn set_bits(mut self: Lx, x: ir.Atom, t: types.Ty, f: Str, v: ir.Atom, e: ast.Expr) -> ir.Atom {
-    let n = match t {
-        TNamed(n, _) => n,
-        _ => panic("set_bits"),
-    }
+    let TNamed(n, _) = t else { panic("set_bits") }
     self.check_bits(bit_field(self.ro, t, f), v, e)
     let c = self.instance(n + "$set$" + f, [])
     self.tmp(t, Call(c, [x, v]))
@@ -3117,31 +3031,25 @@ fn match_all(xs: List[types.Ty], ys: List[types.Ty], found: List[(Str, types.Ty)
 
 fn lower_method(mut self: Lx, e: ast.Expr, recv: ast.Expr, name: Str, args: List[ast.Expr], ty: types.Ty) -> ir.Atom {
     let rt = self.tyof(recv)
-    match self.ro.vias.get(e.id) {
-        Some((i, bargs)) => {
-            // through an interface whose method has contracts: a call of
-            // its `I$m$via` (loader.vias), which checks them around the
-            // method, the `requires` here at the call. A `mut self`
-            // receiver is already the `mut` place the checker made it.
-            let gen = self.ro.iface_gen.get(i) ?? []
-            let bargs = bargs.map(|b| self.ro.subst.zonk(self.cur.genv, b))
-            let targs = [("Self", rt)] + (if gen.len() == bargs.len() { gen.zip(bargs) } else { [] })
-            return self.checked_call(i + "$" + name + "$via", targs, [recv] + args, e.span, ty)
-        },
-        None => {},
+    if let Some((i, bargs)) = self.ro.vias.get(e.id) {
+        // through an interface whose method has contracts: a call of
+        // its `I$m$via` (loader.vias), which checks them around the
+        // method, the `requires` here at the call. A `mut self`
+        // receiver is already the `mut` place the checker made it.
+        let gen = self.ro.iface_gen.get(i) ?? []
+        let bargs = bargs.map(|b| self.ro.subst.zonk(self.cur.genv, b))
+        let targs = [("Self", rt)] + (if gen.len() == bargs.len() { gen.zip(bargs) } else { [] })
+        return self.checked_call(i + "$" + name + "$via", targs, [recv] + args, e.span, ty)
     }
-    match rt {
-        TDyn(i, targs) => {
-            // through the vtable
-            let ms = iface_methods(self.ro, i, targs)
-            let k = index_of(name, ms.map(|m| m.name))
-            let m = ms[k]
-            // a `mut self` method's receiver is a place, as a `mut`
-            // argument is
-            let xs = self.call_args([recv] + args)
-            return self.tmp(ty, CallDyn(k, m.params, m.ret, xs[0], xs.skip(1)))
-        },
-        _ => {},
+    if let TDyn(i, targs) = rt {
+        // through the vtable
+        let ms = iface_methods(self.ro, i, targs)
+        let k = index_of(name, ms.map(|m| m.name))
+        let m = ms[k]
+        // a `mut self` method's receiver is a place, as a `mut`
+        // argument is
+        let xs = self.call_args([recv] + args)
+        return self.tmp(ty, CallDyn(k, m.params, m.ret, xs[0], xs.skip(1)))
     }
     match rt {
         // through an `Error` bound: the message or cause of the error in a set
@@ -3171,27 +3079,21 @@ fn lower_method(mut self: Lx, e: ast.Expr, recv: ast.Expr, name: Str, args: List
         let x = self.lower(recv)
         return self.tmp(ty, Call(c, [x]))
     }
-    match self.ro.defaults.get(e.id) {
-        Some((i, bargs)) if !self.own_method(rt, name) => {
-            // through a bound whose interface has a default, on a type
-            // without its own
-            let c = self.default_fn(rt, i, bargs.map(|b| self.ro.subst.zonk(self.cur.genv, b)), name)
-            return self.call(c, [recv] + args, ty)
-        },
-        _ => {},
+    if let Some((i, bargs)) = self.ro.defaults.get(e.id) && !self.own_method(rt, name) {
+        // through a bound whose interface has a default, on a type
+        // without its own
+        let c = self.default_fn(rt, i, bargs.map(|b| self.ro.subst.zonk(self.cur.genv, b)), name)
+        return self.call(c, [recv] + args, ty)
     }
-    match rt {
-        TNamed(n, _) if self.ro.fns.contains(n + "::" + name) => {
-            // a method on a user type: a call with the receiver first
-            let key = n + "::" + name
-            let d = self.ro.fns[key]
-            let env = self.inst_of(e)
-            // reached through an interface bound, the checker only knew a
-            // type parameter: read the instantiation off the actual types
-            let targs = if d.generics.all(|g| env.any(|p| p.0 == g)) { env } else { derive_targs(d, ([recv] + args).map(|x| self.tyof(x)), self.ro.refined) }
-            return self.checked_call(key, targs, [recv] + args, e.span, ty)
-        },
-        _ => {},
+    if let TNamed(n, _) = rt && self.ro.fns.contains(n + "::" + name) {
+        // a method on a user type: a call with the receiver first
+        let key = n + "::" + name
+        let d = self.ro.fns[key]
+        let env = self.inst_of(e)
+        // reached through an interface bound, the checker only knew a
+        // type parameter: read the instantiation off the actual types
+        let targs = if d.generics.all(|g| env.any(|p| p.0 == g)) { env } else { derive_targs(d, ([recv] + args).map(|x| self.tyof(x)), self.ro.refined) }
+        return self.checked_call(key, targs, [recv] + args, e.span, ty)
     }
     let sp = e.span
     match (rt, name, args) {
@@ -3354,7 +3256,7 @@ fn run_stages(mut self: Lx, v: ir.Atom, vty: types.Ty, stages: List[(Str, Prep, 
 // Split `src.filter(a).map(b)` into the source and its fusable stages.
 fn stages_of(mut self: Lx, e: ast.Expr) -> (ast.Expr, List[(Str, ast.Expr, types.Ty)]) {
     match e.desc {
-        EMethod(r, k, _, [f]) if (k == "map" || k == "filter") && is_list(self.tyof(r)) => {
+        EMethod(r, k, _, [f]) if (k == "map" || k == "filter") && types.is_list(self.tyof(r)) => {
             let pure = self.pure_closure(f)
             if !pure {
                 return (e, [])
@@ -3511,11 +3413,8 @@ fn lower_if(mut self: Lx, r: ir.Var, ca: ir.Atom, b: ast.Block, other: Option[as
     let known = self.cur.facts
     let saved = self.open()
     // the condition holds in the `then` branch, unless it changed what it read
-    match cond {
-        Some(c) => {
-            self.cur.facts = self.unchanged_by(c, self.facts_of([], c)) + self.cur.facts
-        },
-        None => {},
+    if let Some(c) = cond {
+        self.cur.facts = self.unchanged_by(c, self.facts_of([], c)) + self.cur.facts
     }
     let a = self.lower_block_inner(b)
     self.emit(Init(r, Use(a)))
@@ -3710,11 +3609,8 @@ fn lower_stmt(mut self: Lx, s: ast.Stmt) {
             }
             let a = self.lower(e)
             let v = self.fresh_var(n, self.tyof(e))
-            match v.ty {
-                TFn(..) if pure => {
-                    self.pure_fns.push(v.id)
-                },
-                _ => {},
+            if let TFn(..) = v.ty && pure {
+                self.pure_fns.push(v.id)
             }
             self.emit(Let(v, Use(a)))
             self.bind(n, v)
@@ -3900,12 +3796,9 @@ fn lower_fn(mut self: Lx, job: Job) -> ir.Fn {
         None => TUnit,
     }
     // a `@const` function the compiler has run: its value
-    match self.ro.consts.get(d.name) {
-        Some(v) if d.konst.is_some() => {
-            let x = ir.Var { id: 1, name: "", ty: ret, by_ref: false }
-            return ir.Fn { fname: job.cname, params: [], captures: [], is_closure: false, borrowed: [], views: [], ret, body: [Let(x, Static(ret, v)), Return(V(x))] }
-        },
-        _ => {},
+    if let Some(v) = self.ro.consts.get(d.name) && d.konst.is_some() {
+        let x = ir.Var { id: 1, name: "", ty: ret, by_ref: false }
+        return ir.Fn { fname: job.cname, params: [], captures: [], is_closure: false, borrowed: [], views: [], ret, body: [Let(x, Static(ret, v)), Return(V(x))] }
     }
     self.cur = new_frame(env, ret, Some(ast.Expr { desc: EBlock(d.body), span: d.body.span, id: -1 }))
     self.parents = []
@@ -3927,14 +3820,10 @@ fn lower_fn(mut self: Lx, job: Job) -> ir.Fn {
     }
     // and its parameters' refined types
     self.cur.facts = d.params.flat_map(|p| param_facts(self.ro.refines, p))
-    match owner {
-        Some(b) => match self.ro.fns.get(b + "$requires") {
-            Some(rd) => {
-                self.cur.facts = self.cur.facts + requires_conds(rd).flat_map(|c| self.facts_of([], c))
-            },
-            None => {},
-        },
-        None => {},
+    if let Some(b) = owner {
+        if let Some(rd) = self.ro.fns.get(b + "$requires") {
+            self.cur.facts = self.cur.facts + requires_conds(rd).flat_map(|c| self.facts_of([], c))
+        }
     }
     let a = self.lower_block_inner(d.body)
     self.emit(Return(a))
@@ -4001,12 +3890,9 @@ pub fn declare(checked_prelude: List[ast.Item], user_items: List[ast.Item], cx: 
                     first_owner[v.name] = e.name
                 }
             },
-            IType(a) => match a.refine {
-                Some(_) => {
-                    refined.push((a.name, resolve([], a.body)))
-                    refines[a.name] = a.refine ?? panic("refine")
-                },
-                None => {},
+            IType(a) => if let Some(_) = a.refine {
+                refined.push((a.name, resolve([], a.body)))
+                refines[a.name] = a.refine ?? panic("refine")
             },
             IIface(_) | IUnit(_) => {},
         }
@@ -4020,27 +3906,23 @@ pub fn declare(checked_prelude: List[ast.Item], user_items: List[ast.Item], cx: 
     let ro = Ro { lines, profile, fns, structs, enums, ctors, types: st.types, insts: st.insts, defaults: st.defaults, vias: st.vias, nested: st.nested, subst: st.subst, ifaces: cx.ifaces, iface_gen: cx.iface_gen, refined, refines, consts: st.consts }
     let mut prelude_fns: Map[Str, Bool] = map()
     for i in checked_prelude {
-        match i {
-            IFn(d) => {
-                prelude_fns[d.name] = true
-            },
-            _ => {},
+        if let IFn(d) = i {
+            prelude_fns[d.name] = true
         }
     }
     let mut plain: Map[Str, List[Str]] = map()
     let mut tests: List[ast.FnDecl] = []
     for i in user_items {
-        match i {
-            IFn(d) => if d.test.is_some() {
+        if let IFn(d) = i {
+            if d.test.is_some() {
                 tests.push(d)
             } else if d.generics.is_empty() && d.foreign.is_none() {
-                let u = unit_name(d.name)
+                let u = naming.module_of(d.name)
                 if !plain.contains(u) {
                     plain[u] = []
                 }
                 plain[u].push(d.name)
-            },
-            _ => {},
+            }
         }
     }
     Decls { ro, prelude_fns, plain, tests }
@@ -4125,15 +4007,12 @@ pub fn lower_unit(ds: Decls, tests: Bool, unit: Option[Str], roots: Option[List[
             let _ = lx.instance(r, [])
         }
     }
-    match unit {
-        Some(u) if part.is_none() => {
-            for n in ds.unit_fns(u, roots) {
-                if n != "main" && (roots.is_some() || !lx.prelude_fns.contains(n)) {
-                    let _ = lx.instance(n, [])
-                }
+    if let Some(u) = unit && part.is_none() {
+        for n in ds.unit_fns(u, roots) {
+            if n != "main" && (roots.is_some() || !lx.prelude_fns.contains(n)) {
+                let _ = lx.instance(n, [])
             }
-        },
-        _ => {},
+        }
     }
     while lx.next_job < lx.queue.len() {
         let job = lx.queue[lx.next_job]
@@ -4148,10 +4027,7 @@ pub fn lower_unit(ds: Decls, tests: Bool, unit: Option[Str], roots: Option[List[
         // lowering may add lifted closures to `out` first
         let f = lx.lower_fn(job)
         if gen.is_generator(f) {
-            let elt = match f.ret {
-                TDyn("Iter", [t]) => t,
-                _ => panic("generator result"),
-            }
+            let TDyn("Iter", [elt]) = f.ret else { panic("generator result") }
             let frame_name = frame_prefix() + job.cname
             let made = gen.transform(mut lx.vars, frame_name, show(f.ret), f, elt)
             lx.ro.structs[frame_name] = prelude.numbered(frame_name, made.fields.len())
@@ -4172,7 +4048,7 @@ pub fn lower_unit(ds: Decls, tests: Bool, unit: Option[Str], roots: Option[List[
         Some(d) => !d.params.is_empty(),
         None => false,
     }
-    (ir.Program { fns: lx.out, main, main_takes_root: takes_root, main_ret, tests: test_names, benches: bench_names, exports: exported, types: lx.ro.subst }, lx.ro, Uses { externs: lx.externs, calls: lx.extern_names, requests: lx.requests, made: lx.queue.map(|j| j.decl.name), copied: if copies { lx.queue.map(|j| j.decl.name).filter(|n| Some(unit_name(n)) != unit && !lx.prelude_fns.contains(n)).distinct() } else { [] } })
+    (ir.Program { fns: lx.out, main, main_takes_root: takes_root, main_ret, tests: test_names, benches: bench_names, exports: exported, types: lx.ro.subst }, lx.ro, Uses { externs: lx.externs, calls: lx.extern_names, requests: lx.requests, made: lx.queue.map(|j| j.decl.name), copied: if copies { lx.queue.map(|j| j.decl.name).filter(|n| Some(naming.module_of(n)) != unit && !lx.prelude_fns.contains(n)).distinct() } else { [] } })
 }
 
 // A type as text that decode_ty reads back: the cache entry of a unit of

@@ -449,7 +449,7 @@ fn away(mode: Rounding, neg: Bool, half: Int, odd: Bool) -> Bool {
 // 10 to the power `n`, at most 18; 1 when `n` is below 0.
 fn tens(n: Int) -> Int {
     let mut p = 1
-    for i in 0..<n {
+    for _ in 0..<n {
         p = p * 10
     }
     p

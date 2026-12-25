@@ -1,8 +1,8 @@
 // Every place a name is defined or used, for the MCP server's
-// `limen_references` and `limen_rename`, as src/refs.ml finds them: over
-// the checked program (all modules merged), so a use in one module finds
-// its definition in another. Each occurrence covers just the name as
-// written: `parse` in `json.parse(s)`, `area` in `s.area()`.
+// `limen_references` and `limen_rename`: over the checked program (all
+// modules merged), so a use in one module finds its definition in another.
+// Each occurrence covers just the name as written: `parse` in
+// `json.parse(s)`, `area` in `s.area()`.
 //
 // Symbols are keyed by kind and qualified name:
 //   f:NAME       function or method (`json.parse`, `Point::area`)
@@ -14,6 +14,7 @@
 use ast
 use diag
 use env
+use naming
 use types
 
 // A shorthand `S { name }` is a field and a local in one name.
@@ -44,33 +45,12 @@ pub struct Program {
     pub alias_uses: List[(Str, ast.Span)],
 }
 
-fn is_ident_byte(c: Int) -> Bool {
-    (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95
-}
-
-// The last part of a qualified name: `area` of `geo.Point::area`.
-pub fn bare(n: Str) -> Str {
-    let n = match n.last_index_of("::") {
-        Some(i) => n.slice(i + 2, n.len()),
-        None => n,
-    }
-    match n.last_index_of(".") {
-        Some(i) => n.slice(i + 1, n.len()),
-        None => n,
-    }
-}
-
 // The span of `name` where `sp` starts: `sp` itself when it is just the
 // name, otherwise the last segment of the dotted identifier at its start
 // that reads `name` (`json.Value[Int]` -> `Value`). None when the source
 // does not say `name` there, as for nodes the checker made up.
 pub fn name_span(texts: List[(Str, List[Int])], sp: ast.Span, name: Str) -> Option[ast.Span] {
-    let (t, bs) = match texts.get(sp.file) {
-        Some(x) => x,
-        None => {
-            return None
-        },
-    }
+    let (t, bs) = texts.get(sp.file)?
     let n = bs.len()
     let len = name.len()
     if sp.lo < 0 || sp.lo + len > n {
@@ -83,13 +63,13 @@ pub fn name_span(texts: List[(Str, List[Int])], sp: ast.Span, name: Str) -> Opti
     let mut i = sp.lo
     while true {
         let mut e = i
-        while e < n && is_ident_byte(bs[e]) {
+        while e < n && naming.in_name(bs[e]) {
             e = e + 1
         }
         if e - i == len && t.slice(i, e) == name {
             found = Some({ sp with lo: i, hi: e })
         }
-        if e < n - 1 && bs[e] == 46 && is_ident_byte(bs[e + 1]) {
+        if e < n - 1 && bs[e] == 46 && naming.in_name(bs[e + 1]) {
             i = e + 1
         } else {
             break
@@ -100,17 +80,12 @@ pub fn name_span(texts: List[(Str, List[Int])], sp: ast.Span, name: Str) -> Opti
 
 // The first whole-word `w` in `sp`.
 fn find_word(texts: List[(Str, List[Int])], sp: ast.Span, w: Str) -> Option[ast.Span] {
-    let (t, bs) = match texts.get(sp.file) {
-        Some(x) => x,
-        None => {
-            return None
-        },
-    }
+    let (t, bs) = texts.get(sp.file)?
     let len = w.len()
     let stop = sp.hi.min(bs.len())
     let mut i = sp.lo.max(0)
     while i + len <= stop {
-        if t.slice(i, i + len) == w && (i == 0 || !is_ident_byte(bs[i - 1])) && (i + len >= bs.len() || !is_ident_byte(bs[i + len])) {
+        if t.slice(i, i + len) == w && (i == 0 || !naming.in_name(bs[i - 1])) && (i + len >= bs.len() || !naming.in_name(bs[i + len])) {
             return Some({ sp with lo: i, hi: i + len })
         }
         i = i + 1
@@ -122,7 +97,7 @@ fn find_word(texts: List[(Str, List[Int])], sp: ast.Span, w: Str) -> Option[ast.
 struct Decls {
     fns: Map[Str, Bool],
     types: Map[Str, Bool],
-    // newest first, as src/refs.ml keeps them
+    // newest first
     enums: List[ast.EnumDecl],
     structs: Map[Str, ast.StructDecl],
     units: Map[Str, Bool],
@@ -137,9 +112,8 @@ struct Ix {
 
 fn add(ix: Ix, mut acc: List[Occ], def: Bool, short: Short, key: Str, name: Str, sp: ast.Span) {
     if name != "" && !name.contains("$") {
-        match name_span(ix.texts, sp, name) {
-            Some(s) => acc.push(Occ { key, name, span: s, def, short }),
-            None => {},
+        if let Some(s) = name_span(ix.texts, sp, name) {
+            acc.push(Occ { key, name, span: s, def, short })
         }
     }
 }
@@ -171,9 +145,9 @@ fn enum_with_variant(ix: Ix, file: Int, v: Str) -> Option[Str] {
 fn type_at(ix: Ix, sp: ast.Span) -> Option[Str] {
     let text = ix.texts[sp.file].0.slice(sp.lo, sp.hi)
     let word = text.split("(")[0].trim()
-    let v = bare(word)
+    let v = naming.last(word)
     let own = word == v
-    let fits = |n: Str, at: ast.Span| bare(n) == v && (at.file == sp.file) == own
+    let fits = |n: Str, at: ast.Span| naming.last(n) == v && (at.file == sp.file) == own
     match ix.decls.enums.find(|e| fits(e.name, e.span)) {
         Some(e) => Some(e.name),
         None => ix.decls.structs.entries().find(|s| fits(s.0, s.1.span)).map(|s| s.0),
@@ -197,7 +171,7 @@ fn struct_of(ix: Ix, t: types.Ty) -> Option[Str] {
 
 fn type_ref(ix: Ix, mut acc: List[Occ], n: Str, sp: ast.Span) {
     if ix.decls.types.contains(n) {
-        use_of(ix, mut acc, "t:" + n, bare(n), sp)
+        use_of(ix, mut acc, "t:" + n, naming.last(n), sp)
     }
 }
 
@@ -222,7 +196,7 @@ fn ty(ix: Ix, mut acc: List[Occ], te: ast.TyExpr) {
         TyName("#unit", _) => unit(ix, mut acc, te),
         TyName(n, args) => {
             if ix.decls.types.contains(n) {
-                use_of(ix, mut acc, "t:" + n, bare(n), te.span)
+                use_of(ix, mut acc, "t:" + n, naming.last(n), te.span)
             }
             for a in args {
                 ty(ix, mut acc, a)
@@ -242,24 +216,17 @@ fn ty(ix: Ix, mut acc: List[Occ], te: ast.TyExpr) {
 // The units a program declares that `te` names; the ones built in have no
 // place to go to.
 fn unit(ix: Ix, mut acc: List[Occ], te: ast.TyExpr) {
-    match te.desc {
-        TyName(_, factors) => {
-            for f in factors {
-                match f.desc {
-                    TyName(n, _) if ix.decls.units.contains(n) => use_of(ix, mut acc, "u:" + n, bare(n), f.span),
-                    _ => {},
-                }
+    if let TyName(_, factors) = te.desc {
+        for f in factors {
+            if let TyName(n, _) = f.desc && ix.decls.units.contains(n) {
+                use_of(ix, mut acc, "u:" + n, naming.last(n), f.span)
             }
-        },
-        _ => {},
+        }
     }
 }
 
 fn opt_ty(ix: Ix, mut acc: List[Occ], te: Option[ast.TyExpr]) {
-    match te {
-        Some(t) => ty(ix, mut acc, t),
-        None => {},
-    }
+    if let Some(t) = te { ty(ix, mut acc, t) }
 }
 
 fn lookup(env: List[(Str, Str)], n: Str) -> Option[Str] {
@@ -276,10 +243,7 @@ fn pat(ix: Ix, mut acc: List[Occ], env: List[(Str, Str)], p: ast.Pat) -> List[(S
         // name, unless the pattern is for a value of that type
         PVariant(Some(q), _, args) if ast.is_errors_name(q) => {
             if !args.any(|a| a.span == p.span) {
-                match type_at(ix, p.span) {
-                    Some(n) => type_ref(ix, mut acc, n, p.span),
-                    None => {},
-                }
+                if let Some(n) = type_at(ix, p.span) { type_ref(ix, mut acc, n, p.span) }
             }
             let mut env = env
             for a in args {
@@ -292,14 +256,8 @@ fn pat(ix: Ix, mut acc: List[Occ], env: List[(Str, Str)], p: ast.Pat) -> List[(S
                 Some(q) if ix.decls.types.contains(q) => Some(q),
                 _ => enum_with_variant(ix, p.span.file, v),
             }
-            match en {
-                Some(en) => use_of(ix, mut acc, "v:" + en + "#" + v, v, p.span),
-                None => {},
-            }
-            match q {
-                Some(q) => type_ref(ix, mut acc, q, p.span),
-                None => {},
-            }
+            if let Some(en) = en { use_of(ix, mut acc, "v:" + en + "#" + v, v, p.span) }
+            if let Some(q) = q { type_ref(ix, mut acc, q, p.span) }
             let mut env = env
             for a in args {
                 env = pat(ix, mut acc, env, a)
@@ -359,24 +317,18 @@ fn pat(ix: Ix, mut acc: List[Occ], env: List[(Str, Str)], p: ast.Pat) -> List[(S
 fn bits_ref(ix: Ix, mut acc: List[Occ], n: Str, sp: ast.Span) {
     let k = n.index_of("$") ?? 0
     let t = n.slice(0, k)
-    match ix.decls.structs.get(t) {
-        Some(s) if s.bits.is_some() => {
-            type_ref(ix, mut acc, t, sp)
-            let flag = t + "$flag$"
-            if n.starts_with(flag) {
-                let f = n.slice(flag.len(), n.len())
-                use_of(ix, mut acc, "d:" + t + "#" + f, f, sp)
-            }
-        },
-        _ => {},
+    if let Some(s) = ix.decls.structs.get(t) && s.bits.is_some() {
+        type_ref(ix, mut acc, t, sp)
+        let flag = t + "$flag$"
+        if n.starts_with(flag) {
+            let f = n.slice(flag.len(), n.len())
+            use_of(ix, mut acc, "d:" + t + "#" + f, f, sp)
+        }
     }
 }
 
 fn opt_expr(ix: Ix, mut acc: List[Occ], env: List[(Str, Str)], e: Option[ast.Expr]) {
-    match e {
-        Some(x) => expr(ix, mut acc, env, x),
-        None => {},
-    }
+    if let Some(x) = e { expr(ix, mut acc, env, x) }
 }
 
 // The field inits of a struct literal (`struct_name`, its name) or of a
@@ -395,10 +347,7 @@ fn inits(ix: Ix, mut acc: List[Occ], env: List[(Str, Str)], struct_name: Option[
                 // `S { f }` is `S { f: f }`: one name, a field and a local
                 match struct_name {
                     Some(name) => add(ix, mut acc, false, FieldSide, "d:" + name + "#" + f, f, fsp),
-                    None => match of {
-                        Some(s) => add(ix, mut acc, false, FieldSide, "d:" + s + "#" + f, f, fsp),
-                        None => {},
-                    },
+                    None => if let Some(s) = of { add(ix, mut acc, false, FieldSide, "d:" + s + "#" + f, f, fsp) },
                 }
                 match lookup(env, n) {
                     Some(k) => add(ix, mut acc, false, VarSide(f), k, n, fsp),
@@ -414,10 +363,7 @@ fn inits(ix: Ix, mut acc: List[Occ], env: List[(Str, Str)], struct_name: Option[
                     } else {
                         use_of(ix, mut acc, "d:" + name + "#" + f, f, fsp)
                     },
-                    None => match of {
-                        Some(s) => use_of(ix, mut acc, "d:" + s + "#" + f, f, fsp),
-                        None => {},
-                    },
+                    None => if let Some(s) = of { use_of(ix, mut acc, "d:" + s + "#" + f, f, fsp) },
                 }
                 expr(ix, mut acc, env, v)
             },
@@ -440,13 +386,12 @@ fn expr(ix: Ix, mut acc: List[Occ], env: List[(Str, Str)], e: ast.Expr) {
             match lookup(env, n) {
                 Some(k) => use_of(ix, mut acc, k, n, e.span),
                 None => if ix.decls.fns.contains(n) {
-                    use_of(ix, mut acc, "f:" + n, bare(n), e.span)
+                    use_of(ix, mut acc, "f:" + n, naming.last(n), e.span)
                 } else if ix.decls.types.contains(n) {
                     type_ref(ix, mut acc, n, e.span)
                 } else {
-                    match enum_of_ty(ix, ix.state.type_of(e)) {
-                        Some(en) => use_of(ix, mut acc, "v:" + en + "#" + n, n, e.span),
-                        None => {},
+                    if let Some(en) = enum_of_ty(ix, ix.state.type_of(e)) {
+                        use_of(ix, mut acc, "v:" + en + "#" + n, n, e.span)
                     }
                 },
             }
@@ -454,10 +399,7 @@ fn expr(ix: Ix, mut acc: List[Occ], env: List[(Str, Str)], e: ast.Expr) {
         EInt(_) | EFloat(_) | EBool(_) | EUnit => {},
         EStr(ps) => {
             for p in ps {
-                match p {
-                    SPExpr(y) => expr(ix, mut acc, env, y),
-                    SPLit(_) => {},
-                }
+                if let SPExpr(y) = p { expr(ix, mut acc, env, y) }
             }
         },
         EList(es) => {
@@ -481,9 +423,8 @@ fn expr(ix: Ix, mut acc: List[Occ], env: List[(Str, Str)], e: ast.Expr) {
             },
             None => {
                 expr(ix, mut acc, env, r)
-                match struct_of(ix, ix.state.type_of(r)) {
-                    Some(s) => field_ref(ix, mut acc, s, name, nsp),
-                    None => {},
+                if let Some(s) = struct_of(ix, ix.state.type_of(r)) {
+                    field_ref(ix, mut acc, s, name, nsp)
                 }
             },
         },
@@ -661,10 +602,7 @@ fn block(ix: Ix, mut acc: List[Occ], env: List[(Str, Str)], b: ast.Block) {
             },
             SLetElse(p, e, other) => {
                 expr(ix, mut acc, env, e)
-                match other {
-                    Some(b) => block(ix, mut acc, env, b),
-                    None => {},
-                }
+                if let Some(b) = other { block(ix, mut acc, env, b) }
                 env = pat(ix, mut acc, env, p)
             },
             SDefer(_, body) => block(ix, mut acc, env, body),
@@ -683,8 +621,7 @@ fn bounds(ix: Ix, mut acc: List[Occ], bs: List[ast.Bound]) {
     }
 }
 
-// Every occurrence of a name in `p`, each place once, in the order
-// src/refs.ml's index finds them.
+// Every occurrence of a name in `p`, each place once.
 pub fn index(p: Program) -> List[Occ] {
     let mut fns: Map[Str, Bool] = map()
     let mut tys: Map[Str, Bool] = map()
@@ -721,7 +658,7 @@ pub fn index(p: Program) -> List[Occ] {
         match it {
             IFn(d) => {
                 if d.test.is_none() {
-                    def_of(ix, mut acc, "f:" + d.name, bare(d.name), d.span)
+                    def_of(ix, mut acc, "f:" + d.name, naming.last(d.name), d.span)
                 }
                 bounds(ix, mut acc, d.bounds)
                 let mut env: List[(Str, Str)] = []
@@ -734,7 +671,7 @@ pub fn index(p: Program) -> List[Occ] {
                 block(ix, mut acc, env, d.body)
             },
             IStruct(s) => {
-                def_of(ix, mut acc, "t:" + s.name, bare(s.name), s.span)
+                def_of(ix, mut acc, "t:" + s.name, naming.last(s.name), s.span)
                 bounds(ix, mut acc, s.bounds)
                 // an embedded field is named by its type, so its name is a use of the type
                 for f in s.fields {
@@ -747,7 +684,7 @@ pub fn index(p: Program) -> List[Occ] {
                 }
             },
             IEnum(e) => {
-                def_of(ix, mut acc, "t:" + e.name, bare(e.name), e.span)
+                def_of(ix, mut acc, "t:" + e.name, naming.last(e.name), e.span)
                 bounds(ix, mut acc, e.bounds)
                 for v in e.variants {
                     def_of(ix, mut acc, "v:" + e.name + "#" + v.name, v.name, v.span)
@@ -757,7 +694,7 @@ pub fn index(p: Program) -> List[Occ] {
                 }
             },
             IIface(i) => {
-                def_of(ix, mut acc, "t:" + i.name, bare(i.name), i.span)
+                def_of(ix, mut acc, "t:" + i.name, naming.last(i.name), i.span)
                 for m in i.methods {
                     def_of(ix, mut acc, "m:" + i.name + "#" + m.name, m.name, m.span)
                     for prm in m.params {
@@ -767,14 +704,13 @@ pub fn index(p: Program) -> List[Occ] {
                 }
             },
             IType(a) => {
-                def_of(ix, mut acc, "t:" + a.name, bare(a.name), a.span)
+                def_of(ix, mut acc, "t:" + a.name, naming.last(a.name), a.span)
                 ty(ix, mut acc, a.body)
             },
             IUnit(u) => {
-                def_of(ix, mut acc, "u:" + u.name, bare(u.name), u.span)
-                match u.of {
-                    Some(o) if units.contains(o.name) => use_of(ix, mut acc, "u:" + o.name, bare(o.name), o.span),
-                    _ => {},
+                def_of(ix, mut acc, "u:" + u.name, naming.last(u.name), u.span)
+                if let Some(o) = u.of && units.contains(o.name) {
+                    use_of(ix, mut acc, "u:" + o.name, naming.last(o.name), o.span)
                 }
             },
         }
@@ -782,7 +718,7 @@ pub fn index(p: Program) -> List[Occ] {
     // an alias is gone from the program once expanded: its uses come from loading
     for (k, sp) in p.alias_uses {
         if tys.contains(k) {
-            use_of(ix, mut acc, "t:" + k, bare(k), sp)
+            use_of(ix, mut acc, "t:" + k, naming.last(k), sp)
         }
     }
     // one occurrence per place (method values and shorthand can repeat a node)
@@ -834,7 +770,7 @@ fn valid_ident(s: Str) -> Bool {
         return false
     }
     let bs = s.bytes()
-    !(bs[0] >= 48 && bs[0] <= 57) && bs.all(is_ident_byte) && !keywords().contains(s)
+    !(bs[0] >= 48 && bs[0] <= 57) && bs.all(naming.in_name) && !keywords().contains(s)
 }
 
 pub struct Edit {
@@ -929,31 +865,22 @@ pub fn rename(p: Program, prelude: List[ast.Item], before: List[diag.Diag], load
         return Err("`main` is the program's entry point")
     }
     if kind == "f" && o.key.contains("::") {
-        match iface_methods.find(|m| m.0 == o.name) {
-            Some((_, i)) => {
-                return Err("method `{o.name}` may satisfy interface `{i}`; renaming it could break that")
-            },
-            None => {},
+        if let Some((_, i)) = iface_methods.find(|m| m.0 == o.name) {
+            return Err("method `{o.name}` may satisfy interface `{i}`; renaming it could break that")
         }
     }
     let refs = references(occs, o.key)
     let edits = refs.map(|r| edit_for(nw, r))
     let files = edits.map(|e| e.at.file).distinct().sort()
-    match files.find(|f| path(p.files, f).starts_with("<std>")) {
-        Some(f) => {
-            return Err("the rename would change " + path(p.files, f))
-        },
-        None => {},
+    if let Some(f) = files.find(|f| path(p.files, f).starts_with("<std>")) {
+        return Err("the rename would change " + path(p.files, f))
     }
     let changed = files.map(|f| (f, apply_edits(p.files.get(f).map(|s| s.text) ?? "", edits.filter(|e| e.at.file == f))))
     let after = load(changed)
     let key = |dg: diag.Diag| dg.code + " " + dg.message
     let before_keys = before.map(key)
-    match after.diags.find(|dg| !before_keys.contains(key(dg))) {
-        Some(dg) => {
-            return Err("renaming `{o.name}` to `{nw}` would cause {dg.code}: {dg.message}")
-        },
-        None => {},
+    if let Some(dg) = after.diags.find(|dg| !before_keys.contains(key(dg))) {
+        return Err("renaming `{o.name}` to `{nw}` would cause {dg.code}: {dg.message}")
     }
     let np = match after.program {
         Some(np) if !np.items.is_empty() => np,

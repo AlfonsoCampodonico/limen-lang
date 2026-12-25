@@ -1,13 +1,13 @@
-// The syntax tree the parser (selfhost/parser.lmn) builds: the same shape
-// as src/ast.ml, without the slots the OCaml checker fills in later (an
-// expression's type, its type arguments, the interpreter's cache, `dyn`
-// boxing). Tuples of the OCaml tree are small named structs here.
+// The syntax tree the parser (selfhost/parser.lmn) builds: only what the
+// program says, and nothing the checker finds out about it (an expression's
+// type, its type arguments, where a value is boxed as a `dyn`).
 //
-// Those slots cannot live in the tree: a Limen value cannot be changed
-// from elsewhere, so a checker that wrote an expression's type into the
-// tree would have to rebuild the whole tree around it. Instead every
-// expression has an `id`, unique in the program, and the checker keeps
-// what it learns in maps keyed by it (selfhost/ids.lmn numbers them).
+// What the checker finds out cannot live in the tree: a Limen value cannot be
+// changed from elsewhere, so a checker that wrote an expression's type into
+// the tree would have to rebuild the whole tree around it. Instead every
+// expression has an `id`, unique in the program, and the checker keeps what
+// it learns in maps keyed by it (selfhost/ids.lmn numbers them).
+use naming
 
 // A byte range in a source file: `lo` up to `hi`. `file` says which file,
 // as a number the module loader gives each file it reads (0 for a file
@@ -19,10 +19,9 @@ pub struct Span {
     pub hi: Int,
 }
 
-// The span from the start of `a` to the end of whichever ends later, as
-// Span.merge does in the OCaml compiler.
-// Where the parts are that the loader makes up (selfhost/rename.lmn's
-// if_let): in no file.
+// The span from the start of `a` to the end of whichever ends later. Where
+// the parts are that the loader makes up (selfhost/rename.lmn's if_let): in
+// no file.
 pub fn made() -> Span {
     Span { file: -1, lo: 0, hi: 0 }
 }
@@ -1080,15 +1079,10 @@ pub fn pipes_into(rhs: Expr) -> Bool {
     match rhs.desc {
         ECall(..) | EMethod(..) | EVar(_) | EClosure(..) => true,
         // `r.m` is a method, but `t.0` is a tuple field
-        EField(_, name, _) => !starts_with_digit(name),
+        EField(_, name, _) => !naming.starts_with_digit(name),
         ETry(inner, _) => pipes_into(inner),
         _ => false,
     }
-}
-
-fn starts_with_digit(s: Str) -> Bool {
-    let c = s.slice(0, 1)
-    c >= "0" && c <= "9"
 }
 
 // The names `p` binds, each with where it first does, in order.
@@ -1157,4 +1151,19 @@ pub fn on_virtual_time(d: FnDecl) -> Bool {
 // The word a test is written with.
 pub fn test_word(d: FnDecl) -> Str {
     if d.bench { "bench" } else if d.fuzz.is_some() { "fuzz" } else { "test" }
+}
+
+pub fn is_comparison(op: BinOp) -> Bool {
+    match op {
+        Eq | Ne | Lt | Le | Gt | Ge => true,
+        _ => false,
+    }
+}
+
+// `..` or `..name`, the rest of a list or of a struct's fields.
+pub fn is_rest(p: Pat) -> Bool {
+    match p.desc {
+        PRest(_) => true,
+        _ => false,
+    }
 }

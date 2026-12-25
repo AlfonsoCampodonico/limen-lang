@@ -1,6 +1,6 @@
 // `embed("page.html")`, `embed_bytes("logo.png")` and `embed_dir("public")`
-// are read by the compiler and become literals, as src/modules.ml does it,
-// so a program that serves its own files needs no Fs.
+// are read by the compiler and become literals, so a program that serves its
+// own files needs no Fs.
 //
 // The path is relative to the file that names it and must stay inside
 // that file's package: the directory of its limen.toml (of the main file
@@ -79,15 +79,10 @@ pub fn calls(fs: Fs, place: disk.Place, file: Str, roots: Option[List[Str]], tex
         _ => false,
     })
     for e in some.flat_map(walk.item) {
-        match e.desc {
-            ECall(callee, args) => match callee.desc {
-                EVar(name) if is_embed(name) => match literal_path(args) {
-                    Some(path) => out.push(Call { key: key(e.span), name, path, found: read(fs, place, file, roots, name, path) }),
-                    None => {},
-                },
-                _ => {},
-            },
-            _ => {},
+        if let ECall(callee, args) = e.desc {
+            if let EVar(name) = callee.desc && is_embed(name) {
+                if let Some(path) = literal_path(args) { out.push(Call { key: key(e.span), name, path, found: read(fs, place, file, roots, name, path) }) }
+            }
         }
     }
     out
@@ -146,12 +141,9 @@ pub fn read(fs: Fs, place: disk.Place, file: Str, roots: Option[List[Str]], name
     // the first directory that holds the file
     let mut chosen: Option[(Str, Str, Str)] = None
     for (r, real_r) in [(roots[0], real_main)] + extra {
-        match inside(real_r, real) {
-            Some(p) => {
-                chosen = Some((r, real_r, p))
-                break
-            },
-            None => {},
+        if let Some(p) = inside(real_r, real) {
+            chosen = Some((r, real_r, p))
+            break
         }
     }
     let (root, real_root, inner) = match chosen {
@@ -194,9 +186,9 @@ pub fn read(fs: Fs, place: disk.Place, file: Str, roots: Option[List[Str]], name
 }
 
 // The real path of directory `dir` (a path in the Fs), every link on the
-// way followed, the last one too, as OCaml's Unix.realpath does:
-// `fs.full_path` resolves only the directory part of a path, so it is
-// asked for a name inside `dir` (which need not exist).
+// way followed, the last one too: `fs.full_path` resolves only the directory
+// part of a path, so it is asked for a name inside `dir` (which need not
+// exist).
 fn real_dir(fs: Fs, dir: Str) -> Result[Str, IoError] {
     Ok(paths.dirname(fs.full_path(paths.concat(dir, "x"))?))
 }

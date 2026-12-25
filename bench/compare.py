@@ -7,7 +7,7 @@ import json, os, platform, resource, subprocess, sys, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BENCH = os.path.join(ROOT, "bench")
-LIMEN = os.path.join(ROOT, "_build", "default", "bin", "main.exe")
+LIMEN = os.path.join(ROOT, "_build", "limen")
 OUT = os.path.join(ROOT, "_build", "bench")
 RUNS = int(sys.argv[1]) if len(sys.argv) > 1 else 7
 NAMES = ["fib", "sieve", "nbody", "pipeline", "mandel", "collatz", "lines"]
@@ -16,7 +16,7 @@ C_SOURCE = {"mandel": "mandel_pthreads", "collatz": "collatz_pthreads"}  # the t
 LIMEN_SOURCE = {"nbody": "nbody_array"}
 
 os.makedirs(OUT, exist_ok=True)
-subprocess.run(["dune", "build"], cwd=ROOT, check=True)
+subprocess.run(["sh", "bootstrap/build.sh"], cwd=ROOT, check=True)
 
 
 def build(lang, name):

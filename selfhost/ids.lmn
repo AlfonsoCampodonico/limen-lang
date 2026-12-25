@@ -1,8 +1,8 @@
 // Expression ids. The checker learns things about expressions (a type,
 // the type arguments of a generic function's use, which function a call
 // reaches) and keeps them in maps keyed by an expression's id, since it
-// cannot write them into the tree the way the OCaml checker does. So every
-// expression of a loaded program needs an id no other expression has.
+// cannot write them into the tree. So every expression of a loaded program
+// needs an id no other expression has.
 //
 // The parser numbers each file as it finishes it, from a first id the
 // module loader gives it, so the files of a program get ranges that do not

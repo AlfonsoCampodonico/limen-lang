@@ -1,10 +1,8 @@
 // `limen mcp`: a Model Context Protocol server on stdin/stdout (one
-// JSON-RPC message per line), as src/mcp.ml has it, with the same
-// answers. It gives a coding agent the compiler's tools and the spec.
-// Programs it runs (`limen_run`, `limen_test`) get no grants: they run
-// under `limen run` and `limen test` (the `limen` that LIMEN_BIN names,
-// which bin/main.ml sets when it hands `mcp` over), so code an agent just
-// wrote cannot touch files or the network.
+// JSON-RPC message per line). It gives a coding agent the compiler's tools
+// and the spec. Programs it runs (`limen_run`, `limen_test`) get no grants:
+// they run under `limen run` and `limen test` (the `limen` that LIMEN_BIN
+// names), so code an agent just wrote cannot touch files or the network.
 use ast
 use caps
 use consts
@@ -25,8 +23,7 @@ use typecheck
 
 // ---------- JSON ----------
 
-// JSON as src/json.ml has it: integers and other numbers apart, an
-// object's fields in order.
+// JSON: integers and other numbers apart, an object's fields in order.
 pub enum J {
     JNull,
     JBool(Bool),
@@ -251,7 +248,7 @@ pub fn member(k: Str, j: J) -> J {
     }
 }
 
-fn to_int(j: J) -> Int {
+pub fn to_int(j: J) -> Int {
     match j {
         JInt(k) => k,
         JFloat(f) => f.to_int(),
@@ -259,7 +256,7 @@ fn to_int(j: J) -> Int {
     }
 }
 
-fn to_str(j: J) -> Str {
+pub fn to_str(j: J) -> Str {
     match j {
         JStr(s) => s,
         _ => "",
@@ -273,7 +270,7 @@ fn is_true(j: J) -> Bool {
     }
 }
 
-fn is_null(j: J) -> Bool {
+pub fn is_null(j: J) -> Bool {
     match j {
         JNull => true,
         _ => false,
@@ -372,9 +369,9 @@ fn file() -> Str {
     "input.lmn"
 }
 
-// A program loaded and checked, as src/mcp.ml's analyze does it (no
-// capability checks, nothing fetched): its items and what the checker
-// learned, or None when it did not load, and every diagnostic.
+// A program loaded and checked (no capability checks, nothing fetched): its
+// items and what the checker learned, or None when it did not load, and every
+// diagnostic.
 struct Analysis {
     // the program as loaded, for `limen_lint`
     loaded: Option[loader.Program],
@@ -390,11 +387,11 @@ fn analyze(sv: Server, src: Str) -> Analysis {
     let var = |name: Str| sv.env.get(name) ?? ""
     // the packages come from limen.lock and the cache
     let git = gitdeps.Git { exec: sv.exec, rand: sv.rand, limen_cache: var("LIMEN_CACHE"), xdg_cache_home: var("XDG_CACHE_HOME"), home: var("HOME"), write_lock: false, offline: true }
-    let p = loader.load_text(sv.fs, std, sv.place, file(), src, Some(git))
+    let p = loader.load(sv.fs, std, sv.place, file(), { loader.plain() with git: Some(git), text: Some(src) })
     if !p.diags.is_empty() {
         return Analysis { loaded: None, checked: None, program: None, diags: p.diags, files: p.files }
     }
-    let c = typecheck.check_program(p.items, p.files, p.next_id, methods, p.forwarders, p.packages.map(|x| x.0))
+    let c = typecheck.check(p, methods, typecheck.everything())
     let files = p.files + [diag.Source { path: prelude.file_name(), text: prelude.text() }, diag.Source { path: prelude.methods_name(), text: methods }, diag.Source { path: "<std>/limen.toml", text: std.get("limen.toml") ?? "" }]
     // the methods struct embedding added are not the program's names
     let own = c.items.filter(|it| match it {
@@ -506,7 +503,7 @@ fn call(sv: Server, name: Str, args: J) -> J {
             Err(d) => error_text(d),
         },
         // what the checker says, and when that is no error, what
-        // selfhost/lint.lmn finds; the OCaml server has the tool and no linter
+        // selfhost/lint.lmn finds
         "limen_lint" => {
             let a = analyze(sv, src)
             let found = match (a.loaded, a.checked) {
@@ -641,10 +638,7 @@ pub fn serve(sv: Server) -> Int {
             continue
         }
         match parse(line) {
-            Ok(msg) => match handle(sv, msg) {
-                Some(r) => sv.out.write(to_string(r) + "\n"),
-                None => {},
-            },
+            Ok(msg) => if let Some(r) = handle(sv, msg) { sv.out.write(to_string(r) + "\n") },
             Err(m) => sv.err.print("limen mcp: bad JSON: " + m),
         }
     }

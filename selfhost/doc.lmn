@@ -1,5 +1,4 @@
-// `limen doc`: documentation from doc comments and signatures, as
-// src/doc.ml writes it, byte for byte.
+// `limen doc`: documentation from doc comments and signatures.
 //
 // A doc comment is the block of `//` lines directly above an item, a struct
 // field, an enum variant or an interface method, with no blank line in
@@ -7,13 +6,15 @@
 // or a `use`, documents the module. Lines indented by two or more spaces
 // under a blank line are code. Only `pub` items are documented unless `all` is set;
 // methods are listed under their type. Output is Markdown or one static
-// HTML page in the design shared with limen-lang.org (src/design, embedded
-// as the OCaml compiler's Design module has it). Files are only parsed, not
-// checked, so a module with type errors still gets its documentation.
+// HTML page in the design shared with limen-lang.org (src/design, embedded).
+// Files are only parsed, not checked, so a module with type errors still gets
+// its documentation.
 use ast
+use builtins
 use diag
 use disk
 use fmt
+use naming
 use parser
 use sources
 
@@ -185,23 +186,20 @@ pub fn fn_sig(text: Str, d: ast.FnDecl) -> Str {
     let mut ps = d.params.map(|p| param_sig(text, p))
     match d.foreign {
         // a variadic foreign function's `...`
-        Some(f) => match f.variadic {
-            Some(k) => {
-                let mut out: List[Str] = []
-                for (i, p) in ps.with_index() {
-                    if i < k {
-                        out.push(p)
-                    }
+        Some(f) => if let Some(k) = f.variadic {
+            let mut out: List[Str] = []
+            for (i, p) in ps.with_index() {
+                if i < k {
+                    out.push(p)
                 }
-                out.push("...")
-                for (i, p) in ps.with_index() {
-                    if i >= k {
-                        out.push(p)
-                    }
+            }
+            out.push("...")
+            for (i, p) in ps.with_index() {
+                if i >= k {
+                    out.push(p)
                 }
-                ps = out
-            },
-            None => {},
+            }
+            ps = out
         },
         None => {},
     }
@@ -257,22 +255,10 @@ fn plat_line(p: Option[(ast.Plat, List[ast.Span])]) -> Str {
 // line, in the order they are written.
 fn fn_attrs(text: Str, d: ast.FnDecl) -> Str {
     let mut spans: List[ast.Span] = []
-    match d.deprecated {
-        Some((_, sp)) => spans.push(sp),
-        None => {},
-    }
-    match d.convert {
-        Some((_, sp)) => spans.push(sp),
-        None => {},
-    }
-    match d.export {
-        Some(sp) => spans.push(sp),
-        None => {},
-    }
-    match d.konst {
-        Some(sp) => spans.push(sp),
-        None => {},
-    }
+    if let Some((_, sp)) = d.deprecated { spans.push(sp) }
+    if let Some((_, sp)) = d.convert { spans.push(sp) }
+    if let Some(sp) = d.export { spans.push(sp) }
+    if let Some(sp) = d.konst { spans.push(sp) }
     spans.sort_by(|sp| sp.lo).map(|sp| slice(text, sp) + "\n").join("")
 }
 
@@ -429,8 +415,7 @@ pub fn of_file(all: Bool, name: Str, text: Str, f: ast.File) -> ModuleDoc {
         }
     }
     // each method goes under its type when this module declares it; the
-    // others are grouped by type, as src/doc.ml orders them: a type seen
-    // again moves to the front
+    // others are grouped by type: a type seen again moves to the front
     let mut extra: List[(Str, List[Member])] = []
     for (t, m) in methods {
         match types.with_index().find(|x| x.1.name == t) {
@@ -565,10 +550,7 @@ fn prose(s: Str) -> Str {
             },
         }
     }
-    match code {
-        Some(ls) => out.push(shown(ls)),
-        None => {},
-    }
+    if let Some(ls) = code { out.push(shown(ls)) }
     out.join("")
 }
 
@@ -576,19 +558,8 @@ fn anchor(parts: List[Str]) -> Str {
     parts.map(|p| p.replace(":", "-").replace(" ", "-")).join("-")
 }
 
-// Signatures in the book's highlighting classes: keywords, types, function
-// names, strings, numbers and comments, and capabilities in ochre, the one
-// colour the design keeps for them.
-fn cap_types() -> List[Str] {
-    ["Root", "Net", "Fs", "Stdout", "Stderr", "Clock", "Listen", "Listener", "Conn", "Rand", "Stdin", "Env", "Exec", "Foreign", "Revoker", "Signals", "UdpConn", "UdpListener", "UdpPeer", "Ui", "Faults"]
-}
-
 fn keywords() -> List[Str] {
     ["pub", "fn", "struct", "enum", "interface", "let", "mut", "self", "use", "dyn", "if", "else", "match", "for", "in", "return", "true", "false"]
-}
-
-fn is_word(c: Int) -> Bool {
-    c == 95 || (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || is_digit(c)
 }
 
 fn is_digit(c: Int) -> Bool {
@@ -613,7 +584,7 @@ fn index_from(bs: List[Int], from: Int, c: Int) -> Option[Int] {
 pub fn highlight(s: Str) -> Str {
     let bs = s.bytes()
     let n = bs.len()
-    let caps = cap_types()
+    let caps = builtins.cap_names()
     let kws = keywords()
     let mut b: List[Str] = []
     let mut last_word = ""
@@ -641,14 +612,14 @@ pub fn highlight(s: Str) -> Str {
             i = j
         } else if is_digit(c) {
             let mut j = i
-            while j < n && (is_word(bs[j]) || bs[j] == 46) {
+            while j < n && (naming.in_name(bs[j]) || bs[j] == 46) {
                 j = j + 1
             }
             b.push(span_of("n", s.slice(i, j)))
             i = j
-        } else if is_word(c) {
+        } else if naming.in_name(c) {
             let mut j = i
-            while j < n && is_word(bs[j]) {
+            while j < n && naming.in_name(bs[j]) {
                 j = j + 1
             }
             let w = s.slice(i, j)
@@ -669,7 +640,7 @@ pub fn highlight(s: Str) -> Str {
             // a run of other bytes, whole characters: none of them starts
             // a token above
             let mut j = i + 1
-            while j < n && !is_word(bs[j]) && bs[j] != 47 && bs[j] != 96 && bs[j] != 34 {
+            while j < n && !naming.in_name(bs[j]) && bs[j] != 47 && bs[j] != 96 && bs[j] != 34 {
                 j = j + 1
             }
             b.push(escape(s.slice(i, j)))
@@ -760,9 +731,7 @@ pub fn html(mods: List[ModuleDoc]) -> Str {
 
 // ---------- inputs ----------
 
-// The standard library's modules in the order of the OCaml compiler's
-// Modules.std_modules (std_text.ml, which src/dune writes), the order
-// `--std` documents them in.
+// The standard library's modules in the order `--std` documents them in.
 pub fn std_names() -> List[Str] {
     ["json", "list", "text", "http", "format", "time", "regex", "sql", "errors", "hex", "base64", "hash", "csv", "url", "flags", "log", "path", "uuid", "compress", "postgres", "mysql", "redis", "stream", "websocket", "crypto", "unicode", "yaml", "kube", "protobuf", "hpack", "http2", "qpack", "quic", "http3", "grpc", "collections", "toml", "bigint", "decimal", "shape", "metrics", "trace", "prop", "html", "otlp", "arena", "ui", "supervisor", "secret", "mmio", "password", "session", "api"]
 }
@@ -774,9 +743,8 @@ pub enum Failure {
     Unparsable(Str),
 }
 
-// `path` without its directory and its extension, as OCaml's
-// Filename.remove_extension (Filename.basename ...) has it: a name made of
-// dots and an extension keeps it.
+// `path` without its directory and its extension: a name made of dots and an
+// extension keeps it.
 fn module_name(path: Str) -> Str {
     let base = match path.last_index_of("/") {
         Some(k) => path.slice(k + 1, path.len()),
@@ -798,7 +766,7 @@ fn module_name(path: Str) -> Str {
 fn of_source(all: Bool, name: Str, path: Str, text: Str) -> Result[ModuleDoc, Failure] {
     match parser.parse(text) {
         Ok(f) => Ok(of_file(all, name, text, f)),
-        Err(e) => Err(Unparsable(fmt.to_diag(e).render([diag.Source { path, text }]))),
+        Err(e) => Err(Unparsable(parser.to_diag(e).render([diag.Source { path, text }]))),
     }
 }
 
@@ -813,11 +781,8 @@ pub fn load(fs: Fs, place: disk.Place, all: Bool, arg: Str) -> Result[ModuleDoc,
         }
     }
     if std_names().contains(arg) {
-        match sources.std().get(arg + ".lmn") {
-            Some(text) => {
-                return of_source(all, arg, "<std>/" + arg + ".lmn", text)
-            },
-            None => {},
+        if let Some(text) = sources.std().get(arg + ".lmn") {
+            return of_source(all, arg, "<std>/" + arg + ".lmn", text)
         }
     }
     Err(Unreadable(arg + ": no such file or standard library module"))

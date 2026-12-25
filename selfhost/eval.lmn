@@ -195,18 +195,15 @@ fn scan_stmts(mut sc: Scan, ss: List[ir.Stmt]) {
             Line(sp) => {
                 sc.at = Some(sp)
             },
-            Let(_, r) | Init(_, r) | Set(_, r, _) => match what_rhs(r) {
-                Some(w) => {
-                    let place = match sc.at {
-                        Some(sp) => {
-                            let (l, c) = diag.line_col(sc.files, sp.file, sp.lo)
-                            "{diag.path_of(sc.files, sp.file)}:{l}:{c}"
-                        },
-                        None => "?",
-                    }
-                    sc.found = Some("limen eval: {place}: not available in the playground: {w}")
-                },
-                None => {},
+            Let(_, r) | Init(_, r) | Set(_, r, _) => if let Some(w) = what_rhs(r) {
+                let place = match sc.at {
+                    Some(sp) => {
+                        let (l, c) = diag.line_col(sc.files, sp.file, sp.lo)
+                        "{diag.path_of(sc.files, sp.file)}:{l}:{c}"
+                    },
+                    None => "?",
+                }
+                sc.found = Some("limen eval: {place}: not available in the playground: {w}")
             },
             If(_, a, b) => {
                 scan_stmts(mut sc, a)
@@ -625,20 +622,17 @@ fn exec(mut self: Ev, mut env: Map[Int, eval_value.Value], ss: List[ir.Stmt]) ->
                 None
             },
         }
-        match next {
-            Some((body, kind)) => {
-                if d == lists.len() {
-                    lists.push(body)
-                    pos.push(0)
-                    kinds.push(kind)
-                } else {
-                    lists[d] = body
-                    pos[d] = 0
-                    kinds[d] = kind
-                }
-                d = d + 1
-            },
-            None => {},
+        if let Some((body, kind)) = next {
+            if d == lists.len() {
+                lists.push(body)
+                pos.push(0)
+                kinds.push(kind)
+            } else {
+                lists[d] = body
+                pos[d] = 0
+                kinds[d] = kind
+            }
+            d = d + 1
         }
     }
     flow
@@ -706,11 +700,8 @@ fn stmt(mut self: Ev, mut env: Map[Int, eval_value.Value], s: ir.Stmt) -> Flow {
                                 Ok(cur) => eval_prims.bytes_fault(eval_value.bytes_of(cur), n, bytes_args(env, n, xs)),
                                 Err(_) => None,
                             }
-                            match fault {
-                                Some(msg) => {
-                                    return self.panic_at(msg, sp)
-                                },
-                                None => {},
+                            if let Some(msg) = fault {
+                                return self.panic_at(msg, sp)
                             }
                         },
                         _ => {},
@@ -924,24 +915,14 @@ fn rhs(mut self: Ev, mut env: Map[Int, eval_value.Value], t: types.Ty, r: ir.Rhs
         Negate(_, x) => Ok(VFloat(-eval_value.float_of(atom(env, x)))),
         Flip(x) => Ok(VBool(!eval_value.bool_of(atom(env, x)))),
         CallMut(f, args) => {
-            let (vals, places) = match self.call_args(env, args) {
-                Ok(r) => r,
-                Err(fl) => {
-                    return Err(fl)
-                },
-            }
+            let (vals, places) = self.call_args(env, args)?
             let (res, outs) = self.call(f, vals, [])
             write_back(mut env, places, outs)
             res
         },
         CallClo(f, args) => match atom(env, f) {
             VClo(name, caps) => {
-                let (vals, places) = match self.call_args(env, args) {
-                    Ok(r) => r,
-                    Err(fl) => {
-                        return Err(fl)
-                    },
-                }
+                let (vals, places) = self.call_args(env, args)?
                 let (res, outs) = self.call(name, vals, caps)
                 write_back(mut env, places, outs)
                 res
@@ -989,12 +970,7 @@ fn rhs(mut self: Ev, mut env: Map[Int, eval_value.Value], t: types.Ty, r: ir.Rhs
         Panic(m, sp) => Err(self.panic_at(eval_value.str_of(atom(env, m)), sp)),
         MkDyn(ty, _, x, ms) => Ok(VDyn(ty, ms.map(|m| self.held(m.fname)), atom(env, x))),
         CallDyn(k, _, _, recv, args) => {
-            let (vals, places) = match self.call_args(env, [recv] + args) {
-                Ok(r) => r,
-                Err(fl) => {
-                    return Err(fl)
-                },
-            }
+            let (vals, places) = self.call_args(env, [recv] + args)?
             match vals[0] {
                 VDyn(ty, ms, x) => {
                     let (res, outs) = self.call(ms[k], [x] + vals.skip(1), [])
@@ -1041,23 +1017,10 @@ fn call_args(self: Ev, env: Map[Int, eval_value.Value], args: List[ir.Arg]) -> R
     }
     let mut places: List[(ir.Var, List[Hop])] = []
     for (k, a) in args.with_index() {
-        match a {
-            ByValue(_) => {},
-            ByPlace(v, steps) => {
-                let hops = match self.place(env, v, steps) {
-                    Ok(h) => h,
-                    Err(f) => {
-                        return Err(f)
-                    },
-                }
-                vals[k] = match self.get(env, env[v.id], steps) {
-                    Ok(x) => x,
-                    Err(f) => {
-                        return Err(f)
-                    },
-                }
-                places.push((v, hops))
-            },
+        if let ByPlace(v, steps) = a {
+            let hops = self.place(env, v, steps)?
+            vals[k] = self.get(env, env[v.id], steps)?
+            places.push((v, hops))
         }
     }
     Ok((vals, places))
@@ -1301,10 +1264,7 @@ fn matches(self: Ev, v: eval_value.Value, t: types.Ty, p: ast.Pat) -> Bool {
             self.all_match(v, fts.map(|f| f.1), exhaust.struct_items(fields, fts.map(|f| f.0), p.span))
         },
         PList(ps) => {
-            let el = match t {
-                TList(e) | TArray(e, _) => e,
-                _ => panic("eval: a list pattern on a value that is not a list"),
-            }
+            let TList(el) | TArray(el, _) = t else { panic("eval: a list pattern on a value that is not a list") }
             let xs = eval_value.list_of(v)
             let (before, rest, after) = exhaust.list_parts(ps)
             let (k, j) = (before.len(), after.len())
@@ -1337,10 +1297,7 @@ fn matches(self: Ev, v: eval_value.Value, t: types.Ty, p: ast.Pat) -> Bool {
 }
 
 fn all_match(self: Ev, v: eval_value.Value, tys: List[types.Ty], ps: List[ast.Pat]) -> Bool {
-    let fs = match v {
-        VRec(fs) => fs,
-        _ => panic("eval: a struct pattern on a value that is not a struct"),
-    }
+    let VRec(fs) = v else { panic("eval: a struct pattern on a value that is not a struct") }
     let mut i = 0
     while i < ps.len() && i < tys.len() {
         if !self.matches(fs[i], tys[i], ps[i]) {
@@ -1564,11 +1521,8 @@ fn prim(mut self: Ev, name: Str, rt: types.Ty, t: types.Ty, args: List[eval_valu
             let xs = eval_value.list_of(args[0])
             let mut m = xs[0]
             for x in xs.skip(1) {
-                match self.bin(op, l, x, m, sp) {
-                    Ok(VBool(true)) => {
-                        m = x
-                    },
-                    _ => {},
+                if let Ok(VBool(true)) = self.bin(op, l, x, m, sp) {
+                    m = x
                 }
             }
             return Ok(m)
@@ -1597,7 +1551,7 @@ fn prim(mut self: Ev, name: Str, rt: types.Ty, t: types.Ty, args: List[eval_valu
         ("simd_load_bytes", TSimd(l, TLen(n))) => {
             let b = eval_value.bytes_of(args[0])
             let at = eval_value.int_of(args[1])
-            let size = n * eval_prims.lane_size(l)
+            let size = n * types.lane_size(l)
             if at < 0 || at > b.len() - size {
                 return Err(self.panic_at("{size} bytes at offset {at} are out of range for bytes of length {b.len()}", sp))
             }
@@ -1841,11 +1795,8 @@ pub fn settle(mut self: Session, live: List[eval_value.Value]) {
                 fns = fs
                 todo.push(x)
             },
-            VCap(c) => match self.ev.hosts.get(c) {
-                Some(h) => {
-                    hosts[c] = h
-                },
-                None => {},
+            VCap(c) => if let Some(h) = self.ev.hosts.get(c) {
+                hosts[c] = h
             },
             VRef(n) if !cells.contains(n) => {
                 cells[n] = true
@@ -1855,11 +1806,8 @@ pub fn settle(mut self: Session, live: List[eval_value.Value]) {
         }
         for f in fns {
             let tag = f.slice(0, (f.index_of(":") ?? 0) + 1)
-            match self.ev.worlds.get(tag) {
-                Some(w) => {
-                    worlds[tag] = w
-                },
-                None => {},
+            if let Some(w) = self.ev.worlds.get(tag) {
+                worlds[tag] = w
             }
         }
     }

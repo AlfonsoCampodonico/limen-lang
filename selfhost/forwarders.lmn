@@ -1,4 +1,4 @@
-// Forwarders for struct embedding, as src/embed.ml makes them.
+// Forwarders for struct embedding.
 //
 // In `struct Admin { User, level: Int }` the embedded User is an ordinary
 // field named `User`, and the checker turns `admin.greet()` into
@@ -266,15 +266,11 @@ pub fn forwarders(items: List[ast.Item], next: Int) -> (List[ast.Item], Int) {
         let below = reach(structs, [], s.name).filter(|t| t != s.name)
         let names = methods.keys().filter(|k| below.any(|t| k.starts_with(t + "::"))).map(method_name).distinct().sort()
         for m in names {
-            match lookup(structs, |t| methods.contains(t + "::" + m), s.name, s.span.file) {
-                Path(path, t) => match forwarder(structs, s, path, methods[t + "::" + m], id) {
-                    Some((f, after)) => {
-                        out.push(IFn(f))
-                        id = after
-                    },
-                    None => {},
-                },
-                _ => {},
+            if let Path(path, t) = lookup(structs, |t| methods.contains(t + "::" + m), s.name, s.span.file) {
+                if let Some((f, after)) = forwarder(structs, s, path, methods[t + "::" + m], id) {
+                    out.push(IFn(f))
+                    id = after
+                }
             }
         }
     }
@@ -296,11 +292,10 @@ fn reach(structs: Map[Str, ast.StructDecl], seen: List[Str], t: Str) -> List[Str
     }
 }
 
-// For the language server's completion (src/embed.ml's promoted_fields):
-// the fields `s` gets from the structs it embeds that the code of `file`
-// may reach and name, with their types and the struct that declares each.
-// `has_method(t, m)`: whether struct `t` declares method `m`, which hides
-// a field of that name further down.
+// For the language server's completion: the fields `s` gets from the structs
+// it embeds that the code of `file` may reach and name, with their types and
+// the struct that declares each. `has_method(t, m)`: whether struct `t`
+// declares method `m`, which hides a field of that name further down.
 pub fn promoted_fields(structs: Map[Str, ast.StructDecl], s: ast.StructDecl, file: Int, has_method: fn(Str, Str) -> Bool) -> List[(Str, ast.TyExpr, Str)] {
     let has_field = |t: Str, f: Str| match structs.get(t) {
         Some(st) => st.fields.any(|x| x.name == f && ast.shows(st, file, f)),

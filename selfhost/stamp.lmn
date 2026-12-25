@@ -53,14 +53,10 @@
 // Stamps are the default: there is one unless LIMEN_STAMP is `off`, as
 // long as there is a cache the Fs reaches (LIMEN_CACHE=off turns the whole
 // cache off). Which build the compiler is, it knows from what it
-// was built from (selfhost/identity.lmn). selfhost/check.sh,
-// bootstrap/build.sh and the OCaml tests set LIMEN_STAMP=off, since
-// they are there to run the compiler, not to hear what it said the last
-// time; a compiler started with grants sees the variable only when the
-// Env grants it.
-//
-// The OCaml compiler has none of this: it no longer runs `check` or
-// `build` for anyone.
+// was built from (selfhost/identity.lmn). selfhost/check.sh and
+// bootstrap/build.sh set LIMEN_STAMP=off, since they are there to run the
+// compiler, not to hear what it said the last time; a compiler started with
+// grants sees the variable only when the Env grants it.
 use diag
 use disk
 use embeds
@@ -197,12 +193,7 @@ fn entry_of(w: List[Str]) -> Option[Entry] {
     if w.len() != 4 && w.len() != 9 {
         return None
     }
-    let extra = match unpack(w[3]) {
-        Some(x) => x,
-        None => {
-            return None
-        },
-    }
+    let extra = unpack(w[3])?
     let ended = if w[2] == "" {
         None
     } else {
@@ -389,9 +380,8 @@ pub fn same(self: Slot, question: Str) -> Bool {
 // Keep `e` as what the command said of the loaded program `p`. Nothing
 // is kept of a load that stopped before its inputs were all known.
 pub fn write(self: Slot, p: loader.Program, e: Entry) {
-    match p.inputs {
-        Some(inputs) if self.path.is_some() => self.write_asked(p.files, self.asked(inputs), e),
-        _ => {},
+    if let Some(inputs) = p.inputs && self.path.is_some() {
+        self.write_asked(p.files, self.asked(inputs), e)
     }
 }
 
@@ -439,8 +429,7 @@ pub fn write_asked(self: Slot, files: List[diag.Source], asked: List[Str], e: En
 // build was asked for. An entry of the cache's `programs` directory keeps
 // the binary that build made (native.Kept), and native.take hands it over
 // when it is still there and still what a build would make here: then the
-// program is neither lowered nor generated. src/native.ml keeps its own
-// entries the same way.
+// program is neither lowered nor generated.
 
 // Where the entry is for a build like `flags` of the loaded program `p`;
 // None without a cache the Fs reaches.

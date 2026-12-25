@@ -10,17 +10,14 @@ enum Tree {
 
 // The values of a tree, smallest first, one at a time.
 fn walk(t: Tree) -> Iter[Int] {
-    match t {
-        Leaf => {},
-        Node(l, v, r) => {
-            for x in walk(l) {
-                yield x
-            }
-            yield v
-            for x in walk(r) {
-                yield x
-            }
-        },
+    if let Node(l, v, r) = t {
+        for x in walk(l) {
+            yield x
+        }
+        yield v
+        for x in walk(r) {
+            yield x
+        }
     }
 }
 

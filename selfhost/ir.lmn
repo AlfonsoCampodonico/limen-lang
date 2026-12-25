@@ -1,12 +1,10 @@
-// The compiler's intermediate form, as src/ir.ml has it: a small
-// structured IR in A-normal form. Every type is concrete (no generics, no
-// unknowns). Every variable owns its value; the ownership pass
-// (selfhost/own.lmn) decides where to retain (VDup) and where to release
-// (Drop).
+// The compiler's intermediate form: a small structured IR in A-normal form.
+// Every type is concrete (no generics, no unknowns). Every variable owns its
+// value; the ownership pass (selfhost/own.lmn) decides where to retain (VDup)
+// and where to release (Drop).
 //
-// The constructors keep OCaml's names, except where another module of the
-// compiler already has the name (`Not`, `Neg`, `Interp`): an unqualified
-// variant must name one enum.
+// An unqualified variant must name one enum, so `Negate`, `Flip` and `Format`
+// stay clear of the syntax tree's `Neg`, `Not` and `Interp`.
 use ast
 use eval_value
 use ffi
@@ -76,13 +74,11 @@ pub struct Callback {
 }
 
 pub enum Rhs {
-    // consumed (OCaml's `Atom`)
+    // consumed
     Use(Atom),
     // the operand type; borrowed
     Bin(ast.BinOp, types.Ty, Atom, Atom, ast.Span),
-    // OCaml's `Neg`
     Negate(types.Ty, Atom),
-    // OCaml's `Not`
     Flip(Atom),
     // consumed
     Call(Str, List[Atom]),
@@ -103,7 +99,6 @@ pub enum Rhs {
     Payload(Atom, types.Ty, Int, Int),
     IsTag(Atom, types.Ty, Int),
     PatTest(Atom, types.Ty, ast.Pat),
-    // OCaml's `Interp`
     Format(List[IPart]),
     RootField(Atom, Str),
     Panic(Atom, ast.Span),

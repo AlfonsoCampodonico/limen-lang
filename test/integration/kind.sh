@@ -9,7 +9,7 @@
 # Then, from the host, examples/kube_list.lmn lists the sites and the
 # operator makes one pass with the cluster's kubeconfig (kube.from_config),
 # each granted that file's directory and the API server's address alone.
-# Needs Docker, kind, kubectl and dune (it builds bin/main.exe). The cluster is deleted at the end.
+# Needs Docker, kind and kubectl. The cluster is deleted at the end.
 #   sh test/integration/kind.sh
 set -e
 cd "$(dirname "$0")/../.."

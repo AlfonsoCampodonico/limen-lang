@@ -70,9 +70,8 @@ fn main(root: Root) {
     if root.args().contains("--snap") {
         let mut s = drawn.stage(first, view, step, window.letters(f, 2.0), 720.0, 260.0)
         s.frame(0.0)
-        match root.fs.write("demo.ppm", window.picture(f, s, 720, 260, 2.0, 0x101114, root.args().contains("--gpu")).to_str()) {
-            Ok(_) => {},
-            Err(e) => root.stderr.print("{e}"),
+        if let Err(e) = root.fs.write("demo.ppm", window.picture(f, s, 720, 260, 2.0, 0x101114, root.args().contains("--gpu")).to_str()) {
+            root.stderr.print("{e}")
         }
         return
     }

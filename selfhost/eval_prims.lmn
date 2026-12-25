@@ -8,8 +8,8 @@
 //
 // The ones not here are eval.lmn's (the map lookups that panic with the
 // key printed, Atomic, Shared and `keep`) or reach a capability or task
-// construct eval refuses before running (eval.refusal): `handled` lists
-// both, so selfhost/check.sh finds a Prim that cgen has and eval lacks.
+// construct eval refuses before running (eval.refusal). `in_eval` and
+// `refused` name them, so selfhost/check.sh finds a Prim that cgen has and eval lacks.
 use builtins
 use clocks
 use eval_value
@@ -29,11 +29,6 @@ pub fn refused() -> List[Str] {
 // The prims `call` runs.
 pub fn here() -> List[Str] {
     ["list_len", "array_len", "array_get", "array_contains", "array_to_list", "map_new", "map_from", "map_get", "map_contains", "map_len", "map_is_empty", "map_keys", "map_values", "map_entries", "str_len", "list_is_empty", "str_is_empty", "list_get", "list_first", "list_last", "list_contains", "list_reverse", "list_sort", "list_slice", "list_take", "list_skip", "list_join", "list_sum", "str_lines", "str_split", "str_trim", "str_contains", "str_starts_with", "str_ends_with", "str_to_upper", "str_to_lower", "str_replace", "str_parse_int", "str_parse_float", "str_slice", "str_index_of", "str_last_index_of", "str_bytes", "str_chars", "str_to_bytes", "bytes_to_str", "bytes_new", "bytes_at", "bytes_len", "bytes_is_empty", "bytes_get", "bytes_slice", "bytes_to_list", "bytes_of", "int_range", "int_to_char", "int_min", "int_max", "int_to_str", "float_to_str", "bool_to_str", "int_to_float", "int_abs", "int_shift_right_unsigned", "int_to_int8", "fixed_to_int8", "int_to_int16", "fixed_to_int16", "int_to_int32", "fixed_to_int32", "int_to_uint8", "fixed_to_uint8", "int_to_uint16", "fixed_to_uint16", "int_to_uint32", "fixed_to_uint32", "int_to_uint64", "fixed_to_uint64", "fixed_to_int", "fixed_to_str", "fixed_to_float", "fixed_min", "fixed_max", "fixed_abs", "fixed_rotate_left", "fixed_rotate_right", "float_to_int", "float_abs", "float_sqrt", "float_to_fixed", "int_to_float32", "fixed_to_float32", "float_to_float32", "float32_to_str", "float32_to_int", "float32_to_float", "float32_abs", "float32_sqrt", "cap_print", "cap_write", "cap_now_ms", "cap_now_ns", "cap_sleep", "cap_int", "cap_float", "cap_bytes", "cap_args", "cap_read_line", "cap_read_all", "cap_read", "cap_ready"]
-}
-
-// Every prim name eval knows, run or refused.
-pub fn handled() -> List[Str] {
-    here() + in_eval() + refused()
 }
 
 // UInt8 to UInt64 shown as the native UInt_show does: unsigned decimal.
@@ -393,16 +388,6 @@ fn cap_call(name: Str, rt: types.Ty, args: List[eval_value.Value], io: eval_valu
 
 // ---------- Simd lanes in Bytes ----------
 
-// The bytes a `Simd` lane of type `l` takes in memory.
-pub fn lane_size(l: types.Ty) -> Int {
-    match l {
-        TInt | TFloat => 8,
-        TFloat32 => 4,
-        TFixed(_, b) => b / 8,
-        _ => 1,
-    }
-}
-
 // The IEEE 754 bits of `x` with `mbits` bits of fraction and an exponent
 // biased by `bias`: 52 and 1023 for a Float, 23 and 127 for a Float32 (`x`
 // one exactly). Limen has no access to a Float's bits, so this takes it
@@ -489,7 +474,7 @@ fn lane_bits(l: types.Ty, v: eval_value.Value) -> Int {
 
 // The lanes `xs` of type `l` as memory holds them: little-endian.
 pub fn simd_bytes(l: types.Ty, xs: List[eval_value.Value]) -> Bytes {
-    let size = lane_size(l)
+    let size = types.lane_size(l)
     let mut b = bytes_of(0, xs.len() * size)
     for (i, x) in xs.with_index() {
         let bits = lane_bits(l, x)
@@ -503,7 +488,7 @@ pub fn simd_bytes(l: types.Ty, xs: List[eval_value.Value]) -> Bytes {
 // `n` lanes of type `l` from `b` at `at` (in range): a Bool lane is a byte
 // that is not 0.
 pub fn simd_of_bytes(l: types.Ty, n: Int, b: Bytes, at: Int) -> eval_value.Value {
-    let size = lane_size(l)
+    let size = types.lane_size(l)
     let mut xs: List[eval_value.Value] = []
     for i in 0..<n {
         let mut bits = 0
