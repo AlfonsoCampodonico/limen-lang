@@ -1732,7 +1732,15 @@ W_RT void w_cancel_fiber(WFiber *f);
    cancellation is unwinding the fiber, checkpoints let the deferred code it
    runs finish (a wait in it still stops it); a group body's own deadline,
    once landed, makes them look again (w_scope_land). */
+#ifdef W_ASM_SYM
+/* Alone on its cache line: every loop reads it, and a neighbour that is
+   written now and then would have all threads fetch the line again. The
+   backends of Limen's own read it by its name. */
+extern int64_t w_stopping_line[8] __asm__(W_ASM_SYM(w_stopping));
+#define w_stopping (w_stopping_line[0])
+#else
 extern int64_t w_stopping;
+#endif
 __attribute__((noinline, cold)) W_RT void w_checkpoint(void);
 #ifndef LIMEN_ONE
 #define W_CHECK() do { if (__builtin_expect(__atomic_load_n(&w_stopping, __ATOMIC_RELAXED) != 0, 0)) w_checkpoint(); } while (0)
