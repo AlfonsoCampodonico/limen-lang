@@ -1,0 +1,56 @@
+// What a program cannot use where there is no operating system, on a
+// microcontroller (board.lmn), and what it can use only there.
+use ast
+use board
+use builtins
+use diag
+use env
+use typecheck
+use walk
+
+// What a board has nothing of that a test can ask for, as `Listed` in
+// limen.lmn says it.
+pub fn lacks(what: Str) -> Str {
+    if what == "net" { "network" } else if what == "env" { "environment" } else { "files" }
+}
+
+// The fields of `Root` a board has nothing for, and why.
+fn absent() -> List[(Str, Str)] {
+    [("net", "no network"), ("listen", "no network"), ("fs", "no files"), ("exec", "no other programs"), ("env", "no environment"), ("signals", "no signals"), ("ui", "no windows")]
+}
+
+// Each use of such a field in the program's items, as an error, and each
+// interrupt of its chip that the board's has not.
+pub fn refused(b: board.Board, items: List[ast.Item], c: typecheck.Checked) -> List[diag.Diag] {
+    let mut out: List[diag.Diag] = []
+    let has = builtins.root_fields().map(|f| f.0).filter(|f| !absent().any(|a| a.0 == f))
+    let gone = absent() + if b.random_unknown() { [("rand", "no source of random numbers")] } else { [] }
+    let has = has.filter(|f| !gone.any(|a| a.0 == f))
+    for i in items {
+        if let IStruct(s) = i && let Some(d) = s.device && d.chip {
+            for (f, r) in s.fields.zip(d.regs) {
+                if let TyName(n, []) = f.ty.desc && env.is_interrupt(c.cx, n) && r.at >= b.irqs { out.push(diag.error("E0170", r.at_span, "`{f.name}` is interrupt {r.at}, and the last one of {b.name} is {b.irqs - 1}")) }
+            }
+        }
+        for e in walk.item(i) {
+            if let EField(r, name, at) = e.desc {
+                if let (Some((_, why)), Some(t)) = (gone.find(|a| a.0 == name), c.state.types.get(r.id)) && c.state.subst.repr(t) == TCap("Root") { out.push(diag.error("E0169", at, "a program for {b.name} has no `root.{name}`: a board has {why}").note("it has " + has.map(|f| "`root.{f}`").join(", "))) }
+            }
+        }
+    }
+    out
+}
+
+// Each use of `root.chip` in a program that is built for a computer, as an
+// error: the devices are at addresses only the chip has.
+pub fn chipless(items: List[ast.Item], c: typecheck.Checked) -> List[diag.Diag] {
+    let mut out: List[diag.Diag] = []
+    for i in items {
+        for e in walk.item(i) {
+            if let EField(r, "chip", at) = e.desc {
+                if let Some(t) = c.state.types.get(r.id) && c.state.subst.repr(t) == TCap("Root") { out.push(diag.error("E0169", at, "a program has `root.chip` only on its chip").note("build it for one, as in `limen build --target rp2350`; a test can take a `virtual` device")) }
+            }
+        }
+    }
+    out
+}

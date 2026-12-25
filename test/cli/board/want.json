@@ -131,6 +131,110 @@
       ],
       "exit": 0,
       "stdout": "ok\n"
+    },
+    {
+      "name": "a program for the Pico",
+      "when": "command -v zig",
+      "run": [
+        "limen",
+        "build",
+        "--target",
+        "rp2040",
+        "app.lmn",
+        "-o",
+        "old"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "old.elf: ",
+        "old.uf2: hold BOOTSEL"
+      ]
+    },
+    {
+      "name": "an interrupt the Pico has not",
+      "run": [
+        "sh",
+        "-c",
+        "printf 'use mmio\\n\\nchip Rp2040 {\\n    far: Interrupt at 26,\\n}\\n\\nfn main(root: Root) {\\n    root.chip.far.wait()\\n}\\n' > far.lmn && limen build --target rp2040 far.lmn"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr_has": [
+        "error[E0170]: `far` is interrupt 26, and the last one of rp2040 is 25"
+      ]
+    },
+    {
+      "name": "starts, sets its clock and talks: a Pico",
+      "when": "command -v zig && python3 -c 'import unicorn'",
+      "run": [
+        "sh",
+        "-c",
+        "limen build --target rp2040 serial.lmn -o rp2040.elf > said && python3 pico.py rp2040.uf2 rp2040.elf rp2040 typed"
+      ],
+      "exit": 0,
+      "stdout": "[1, 2, 3] 4.875 1099511627776\n15 true\nread typed\n125 MHz, 115.2 thousand baud\n"
+    },
+    {
+      "name": "starts, sets its clock and talks: a Pico 2",
+      "when": "command -v zig && python3 -c 'import unicorn'",
+      "run": [
+        "sh",
+        "-c",
+        "limen build --target rp2350 serial.lmn -o rp2350.elf > said && python3 pico.py rp2350.uf2 rp2350.elf rp2350 typed"
+      ],
+      "exit": 0,
+      "stdout": "[1, 2, 3] 4.875 1099511627776\n15 true\nread typed\n150 MHz, 115.2 thousand baud\n"
+    },
+    {
+      "name": "and on its RISC-V processors",
+      "when": "command -v zig && python3 -c 'import unicorn'",
+      "run": [
+        "sh",
+        "-c",
+        "limen build --target rp2350-riscv serial.lmn -o riscv.elf > said && python3 pico.py riscv.uf2 riscv.elf rp2350-riscv typed"
+      ],
+      "exit": 0,
+      "stdout": "[1, 2, 3] 4.875 1099511627776\n15 true\nread typed\n150 MHz, 115.2 thousand baud\n"
+    },
+    {
+      "name": "which take interrupts their own way",
+      "when": "command -v zig && python3 -c 'import unicorn'",
+      "run": [
+        "sh",
+        "-c",
+        "limen build --target rp2350-riscv forced.lmn -o riscv.elf > said && python3 pico.py riscv.uf2 riscv.elf rp2350-riscv"
+      ],
+      "exit": 0,
+      "stdout": "10\n20\n30\noff 3\nwaited [1]\n150 MHz, 115.2 thousand baud\n"
+    },
+    {
+      "name": "the same on QEMU's RISC-V board",
+      "when": "command -v zig && command -v qemu-system-riscv32",
+      "run": [
+        "limen",
+        "run",
+        "--target",
+        "qemu-rv32",
+        "forced.lmn"
+      ],
+      "exit": 0,
+      "stdout": "10\n20\n30\noff 3\nwaited [1]\n"
+    },
+    {
+      "name": "a stack that ran out there",
+      "when": "command -v zig && command -v qemu-system-riscv32",
+      "run": [
+        "limen",
+        "run",
+        "--target",
+        "qemu-rv32",
+        "app.lmn",
+        "--",
+        "deep"
+      ],
+      "exit": 1,
+      "stdout": "on a board\nSome(1)\nSome(4)\nSome(9)\ntrue\nErr(\"index 4 is out of range for a list of length 3\")\n",
+      "stderr": "to stderr\npanic: stack overflow\n"
     }
   ]
 }

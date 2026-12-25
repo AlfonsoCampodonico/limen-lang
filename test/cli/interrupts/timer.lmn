@@ -1,0 +1,63 @@
+use mmio
+
+bits Control: UInt32 {
+    enable: Bool at 0,
+    interrupt: Bool at 3,
+}
+
+device Timer {
+    control: Control at 0x00,
+    value: UInt32 at 0x04,
+    reload: UInt32 at 0x08,
+    clear: UInt32 at 0x0c,
+}
+
+chip Mps2 {
+    timer0: Timer at 0x5000_0000,
+    timer1: Timer at 0x5000_1000,
+    timer0_irq: Interrupt at 3,
+    timer1_irq: Interrupt at 4,
+    soft: Interrupt at 100,
+}
+
+fn start(t: Timer, n: Int) {
+    t.value.write(n.to_uint32())
+    t.reload.write(n.to_uint32())
+    t.control.write({ Control.from_bits(0) with enable: true, interrupt: true })
+}
+
+fn main(root: Root) {
+    let c = root.chip
+    // a task that waits
+    start(c.timer0, 20000)
+    for k in 0..<5 {
+        while c.timer0.clear.read() == 0 { c.timer0_irq.wait() }
+        c.timer0.clear.write(1)
+        root.stdout.print("tick {k}")
+    }
+    c.timer0.control.update(|x| { x with enable: false })
+    // a handler that sends to a task, and counts
+    let t = c.timer1
+    let count = atomic(0)
+    let ticks: Chan[Int] = channel(4)
+    c.timer1_irq.handle(|| {
+        t.clear.write(1)
+        count.add(1)
+        select {
+            ticks.send(count.get()) => {},
+            _ => {},
+        }
+    })
+    start(t, 2000)
+    let mut sum = 0
+    for _ in 0..<1000 { sum = sum + (ticks.recv() ?? 0) }
+    c.timer1_irq.off()
+    root.stdout.print("got {count.get() >= 1000} {sum > 0}")
+    let n = atomic(0)
+    c.soft.handle(|| {
+        let _ = n.add(1)
+    })
+    c.soft.raise()
+    c.soft.raise()
+    root.stdout.print("raised {n.get()}")
+}

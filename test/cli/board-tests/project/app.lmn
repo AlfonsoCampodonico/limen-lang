@@ -1,0 +1,29 @@
+fn twice(n: Int) -> Int {
+    n * 2
+}
+
+fn main(root: Root) {
+    root.stdout.print("{root.args()} {platform.arch} {root.foreign.allows("asm")}")
+}
+
+test "twice" {
+    assert_eq(twice(2), 4)
+}
+
+test "on this processor" {
+    assert_eq("{platform.arch}", "Arm32")
+}
+
+@arch("arm32")
+test "only on a board" {
+    assert_eq(twice(3), 7)
+}
+
+test "files" (fs: Fs) {
+    assert(fs.exists("."))
+}
+
+test "files in memory" (fs: virtual Fs) {
+    let _ = fs.write("a", "b")
+    assert_eq(fs.read("a"), Ok("b"))
+}

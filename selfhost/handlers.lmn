@@ -1,0 +1,259 @@
+// What a handler of an interrupt does (`irq.handle(|| { ... })`,
+// src/std/mmio.lmn), checked before the program is built: E0171.
+//
+// A handler runs in the interrupt, between any two instructions of the task
+// it stopped. That task may be halfway through taking memory, and whatever
+// waits there would wait for the very code it holds up. So a handler, with
+// every function it calls, takes no memory and waits for nothing. What it
+// makes are numbers, structs, enums and arrays of them, and closures it
+// passes on, for which it has a little memory of its own (limen_board.c).
+//
+// The check is made on the IR, as each function is there with its types
+// known and what it does spelled out (as in selfhost/pure.lmn). References
+// it takes and gives back do no harm: a handler runs to its end, so the
+// counts are what they were.
+use ast
+use diag
+use env
+use ir
+use lower
+use pure
+use typecheck
+use types
+use walk
+
+struct Check {
+    ro: lower.Ro,
+    files: List[diag.Source],
+    // the functions of the program, by their C names, and the names those
+    // had in it
+    fns: Map[Str, ir.Fn],
+    names: Map[Str, Str],
+    // what is wrong with those looked at: "" for nothing, and while one is
+    // looked at
+    why: Map[Str, Str],
+    at: Map[Str, ast.Span],
+}
+
+// The functions of `items` that give an interrupt a handler.
+pub fn givers(items: List[ast.Item], c: typecheck.Checked) -> List[ast.FnDecl] {
+    if !c.cx.structs.keys().any(|n| env.is_interrupt(c.cx, n)) {
+        return []
+    }
+    let gives = |e: ast.Expr| match env.form(c.state.rewrites, e) {
+        EMethod(r, "handle", _, _) => match c.state.types.get(r.id).map(|t| c.state.subst.repr(t)) {
+            Some(TNamed(n, _)) => env.is_interrupt(c.cx, n),
+            _ => false,
+        },
+        _ => false,
+    }
+    let mut out: List[ast.FnDecl] = []
+    for i in items {
+        if let IFn(d) = i && d.foreign.is_none() && walk.item(i).any(gives) { out.push(d) }
+    }
+    out
+}
+
+// What is wrong with the handlers of the program `c`, which has no errors.
+pub fn problems(c: typecheck.Checked, files: List[diag.Source]) -> List[diag.Diag] {
+    let decls = givers(c.items, c)
+    if decls.is_empty() {
+        return []
+    }
+    let mut out: List[diag.Diag] = []
+    for d in decls {
+        if !d.generics.is_empty() { out.push(wrong(d.span, "`{d.name}` has type parameters, and gives an interrupt a handler").note("what a handler does must be known: give it in a function without them")) }
+    }
+    let decls = decls.filter(|d| d.generics.is_empty())
+    let (prog, ro, _) = lower.lower_unit(lower.declare(c.prelude, c.items, c.cx, c.state, true, false), false, None, Some(decls.map(|d| d.name)))
+    let mut names: Map[Str, Str] = map()
+    for i in c.prelude + c.items {
+        if let IFn(d) = i {
+            names[lower.c_name(d.name)] = d.name
+        }
+    }
+    let mut fns: Map[Str, ir.Fn] = map()
+    for f in prog.fns {
+        fns[f.fname] = f
+    }
+    let mut k = Check { ro, files, fns, names, why: map(), at: map() }
+    // mmio's own `handle`
+    let handle = prog.fns.filter(|f| pure.all_stmts(f.body).any(|s| match s {
+        Let(_, CallC(cs, _, _, _)) => cs.sym == "limen_irq_handle",
+        _ => false,
+    })).map(|f| f.fname)
+    for f in prog.fns {
+        if handle.contains(f.fname) {
+            continue
+        }
+        let made = pure.closures_of(f)
+        let mut line = ast.made()
+        for s in pure.all_stmts(f.body) {
+            match s {
+                Line(sp) => {
+                    line = sp
+                },
+                Let(_, Call(g, [_, h])) if handle.contains(g) => match ir.atom_var(h).flat_map(|v| made.get(v.id)) {
+                    Some(h) => if let Some(d) = k.handler(h, line) { out.push(d) },
+                    None => out.push(wrong(line, "what this handler does is not known here").note("write it in the call, as in `irq.handle(|| \{ ... })`, or name a function")),
+                },
+                _ => {},
+            }
+        }
+    }
+    out.sort_by(|d| (d.span.file, d.span.lo))
+}
+
+fn wrong(at: ast.Span, what: Str) -> diag.Diag {
+    diag.error("E0171", at, what)
+}
+
+// What is wrong with the closure `h`, given as a handler in the statement
+// `line`.
+fn handler(mut self: Check, h: Str, line: ast.Span) -> Option[diag.Diag] {
+    let f = self.fns.get(h)?
+    if let Some(v) = f.captures.find(|v| self.ro.subst.has_fn(v.ty)) { return Some(wrong(line, "this handler uses the function `{v.name}`, and what that does is not known here").note("call a function the program names, or write what it does in the handler")) }
+    self.look(h)
+    let why = self.why[h]
+    if why == "" {
+        return None
+    }
+    let at = match self.at.get(h) {
+        Some(s) if s != ast.made() => s,
+        _ => line,
+    }
+    Some(wrong(at, "a handler {why}").note("it runs in the interrupt, whatever a task is doing, so it can take no memory and wait for nothing").note("have it send numbers to a task: `select \{ ch.send(n) => \{}, _ => \{} }`"))
+}
+
+// Finds what is wrong with function `name`, if anything is.
+fn look(mut self: Check, name: Str) {
+    if self.why.contains(name) {
+        return
+    }
+    self.why[name] = ""
+    let Some(f) = self.fns.get(name) else { return }
+    let all = pure.all_stmts(f.body)
+    // the text of a panic: the program ends with it
+    let mut last: Map[Int, Bool] = map()
+    for s in all {
+        if let Let(_, Panic(a, _)) | Init(_, Panic(a, _)) | Set(_, Panic(a, _), _) = s {
+            if let Some(v) = ir.atom_var(a) { last[v.id] = true }
+        }
+    }
+    let mut line = ast.made()
+    for s in all {
+        let why = match s {
+            Line(sp) => {
+                line = sp
+                None
+            },
+            Let(v, _) | Init(v, _) | Decl(v) if last.contains(v.id) => None,
+            Let(v, r) | Init(v, r) | Set(v, r, _) => match self.does(r) {
+                Some(w) => Some(w),
+                None => if self.plain(v.ty, []) { None } else { Some(makes(v.ty)) },
+            },
+            Mutate(_, steps, MSet(_)) if !steps.any(is_key) => None,
+            Mutate(v, _, _) => Some("changes a `{lower.show(v.ty)}`, which can take memory"),
+            Guard(..) => Some("has a `defer`"),
+            Scope(..) => Some("waits: it has a group with a deadline"),
+            _ => None,
+        }
+        if let Some(w) = why {
+            self.why[name] = w
+            self.at[name] = line
+            return
+        }
+    }
+}
+
+fn is_key(s: ir.Step) -> Bool {
+    match s {
+        PKey(..) => true,
+        _ => false,
+    }
+}
+
+fn makes(t: types.Ty) -> Str {
+    match t {
+        TCap(c) => "uses a `{c}`",
+        _ => "makes a `{lower.show(t)}`, which takes memory",
+    }
+}
+
+// Whether a `t` is all in the variable that has it, or is something a
+// handler can only hold, as the channel it sends on.
+fn plain(self: Check, t: types.Ty, seen: List[types.Ty]) -> Bool {
+    match t {
+        TArray(e, _) => self.plain(e, seen),
+        TAtomic | TChan(_) | TFn(..) => true,
+        TNamed(n, _) if seen.contains(t) => false,
+        TNamed(n, _) if self.ro.enums.contains(n) => lower.variants(self.ro, t).all(|v| v.1.all(|p| self.plain(p, seen + [t]))),
+        TNamed(..) => lower.field_types(self.ro, t).all(|f| self.plain(f.1, seen + [t])),
+        _ => types.is_scalar(t),
+    }
+}
+
+// What `r` does that a handler cannot, if it does.
+fn does(mut self: Check, r: ir.Rhs) -> Option[Str] {
+    match r {
+        Call(g, _) | CallMut(g, _) => {
+            if !self.fns.contains(g) {
+                return if g == ir.append() { Some("makes a `Str`, which takes memory") } else { None }
+            }
+            self.look(g)
+            let why = self.why[g]
+            if why == "" { None } else { Some("calls `{self.name(g)}`, which {why}{self.place(g)}") }
+        },
+        // a closure is run here, or by what it is passed to
+        MkClosure(h, _, _) => {
+            self.look(h)
+            let why = self.why[h]
+            if why == "" { None } else { Some(why) }
+        },
+        CallC(cs, _, _, _) if cs.lib == "asm" || ["limen_mmio_load", "limen_mmio_store", "limen_irq_raise"].contains(cs.sym) => None,
+        CallC(cs, _, _, _) if cs.sym == "limen_irq_wait" => Some("waits for an interrupt"),
+        CallC(cs, _, _, _) if cs.sym == "limen_irq_off" || cs.sym == "limen_irq_handle" => Some("changes an interrupt's handler"),
+        CallC(cs, _, _, _) => Some("calls the C function `{cs.sym}`"),
+        CallDyn(..) => Some("calls a method of a `dyn` value, and which one is not known here"),
+        Prim(_, TCap(c), _, _) => Some("uses a `{c}`"),
+        Prim(n, TChan(_), _, _) if n == "chan_close" => Some("closes a channel"),
+        Prim(_, TChan(_), _, _) => Some("waits for a channel, outside a `select` with a `_`"),
+        Prim(_, TShared(_), _, _) => Some("uses a `Shared`, which a task may be changing"),
+        RootField(_, f) => Some("uses `root.{f}`"),
+        ChanSend(..) => Some("waits for room in a channel: send in a `select` with a `_`"),
+        Select(_, ops, has_default, _) => {
+            if ops.any(is_after) || !has_default { Some("waits in a `select` that has no `_`") } else { None }
+        },
+        ChanNew(..) => Some("makes a channel, which takes memory"),
+        GroupNew(..) | Spawn(..) | GroupJoin(..) => Some("starts tasks"),
+        Catch(..) => Some("has a `catch`"),
+        MkDyn(..) => Some("makes a `dyn` value, which takes memory"),
+        Format(_) => Some("makes a `Str`, which takes memory"),
+        _ => None,
+    }
+}
+
+fn is_after(op: ir.Sel) -> Bool {
+    match op {
+        SAfter(..) => true,
+        _ => false,
+    }
+}
+
+// What the program calls `g`, a function's C name.
+fn name(self: Check, g: Str) -> Str {
+    // an instance's has a digest at its end
+    let base = g.slice(0, g.last_index_of("_") ?? g.len())
+    let n = env.short(self.names.get(g) ?? (self.names.get(base) ?? g))
+    n.slice((n.last_index_of(":") ?? -1) + 1, n.len())
+}
+
+// Where in the program what is wrong with `g` is, unless that is said.
+fn place(self: Check, g: Str) -> Str {
+    let Some(at) = self.at.get(g) else { return "" }
+    if at == ast.made() || self.why[g].starts_with("calls `") || at.file >= self.files.len() {
+        return ""
+    }
+    let (line, _) = diag.line_col(self.files, at.file, at.lo)
+    " ({self.files[at.file].path}:{line})"
+}

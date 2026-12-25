@@ -874,15 +874,21 @@ of it breaks code, so it can land in a 1.x.
   `N`, and `Float32` and `Simd` in `@derive(shape)` and in the json,
   yaml and toml codecs (a `Simd` as an array of its lanes).
 - Microcontrollers. Programs build for the Raspberry Pi Pico 2 with
-  `limen build --target rp2350`, and for QEMU's Cortex-M33, with the whole
-  language, tasks included (SPEC 17). A chip's devices are capabilities,
-  `root.chip.uart0`, with typed registers (`bits`) and no addresses or
-  pointers; a register that takes an address needs `Foreign`; and a DMA
-  transfer takes the `Bytes` it fills and gives it back (SPEC 4, Devices).
-  Functions written in assembly go in a `foreign "asm"` block (SPEC 9).
-  `limen gen` writes a chip's devices from its SVD file (SPEC 17). Next,
-  boards described in limen.toml, code that runs in an interrupt, and the
-  RP2040 and RISC-V chips.
+  `limen build --target rp2350`, for the Pico 2's RISC-V processors with
+  `rp2350-riscv`, for the first Pico with `rp2040`, and for QEMU's
+  boards of both kinds, with the whole language, tasks included (SPEC
+  17). A chip's devices are capabilities, `root.chip.uart0`, with
+  typed registers (`bits`) and no addresses or pointers; a register
+  that takes an address needs `Foreign`; and a DMA transfer takes the
+  `Bytes` it fills and gives it back (SPEC 4, Devices). Functions
+  written in assembly go in a `foreign "asm"` block (SPEC 9). `limen
+  gen` writes a chip's devices from its SVD file (SPEC 17). A task
+  waits for an interrupt, or a handler runs in it, checked to take no
+  memory (SPEC 4, Interrupts), and `limen run` and `limen test` play a
+  board with `--target qemu-m33` or `qemu-rv32`; `limen flash` puts
+  a program on a real one. Any other Cortex-M0+, M3, M4, M7 or
+  M33 is a `[board.NAME]` table in limen.toml (SPEC 17). Next, a
+  `[board.NAME]` for other RISC-V chips.
 - Maybe: a data-oriented compiler, as Zig's is: the program held in
   flat arrays indexed by integers instead of a tree of nodes, so a pass
   reads memory in order and allocates little. The compiler written in

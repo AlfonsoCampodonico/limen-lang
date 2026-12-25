@@ -1413,8 +1413,12 @@ fn lower_call(mut self: Lx, e: ast.Expr, callee: ast.Expr, args: List[ast.Expr],
         // a refined value is its base
         EVar("#refine") => self.lower(args[0]),
         EVar("#device") => {
-            let at = self.mmio("limen_mmio_virtual", [], [], u32())
+            let at = self.mmio("limen_mmio_virtual", [], [], u32(), sp)
             self.tmp(ty, MkStruct(ty, [at]))
+        },
+        EVar("#mmio_handle") => {
+            let xs = [self.lower(args[0]), self.lower(args[1])]
+            self.mmio("limen_irq_handle", [Fixed(false, 32), Fn([], Unit)], xs, ty, sp)
         },
         EVar(n) if n.starts_with("#mmio_") => self.mmio_primitive(n, args[0], ty, sp),
         EVar(n) if ["#bits", "#raw", "#flag", "#get", "#set"].contains(n) => self.bits_primitive(n, args, ty, sp),
@@ -2615,10 +2619,10 @@ fn field_types_of(ro: Ro, t: types.Ty, name: Str) -> types.Ty {
 }
 
 // A call of one of the runtime's functions on registers.
-fn mmio(mut self: Lx, sym: Str, tys: List[ffi.CTy], xs: List[ir.Atom], ret: types.Ty) -> ir.Atom {
+fn mmio(mut self: Lx, sym: Str, tys: List[ffi.CTy], xs: List[ir.Atom], ret: types.Ty, sp: ast.Span) -> ir.Atom {
     let params = tys.map(|t| ffi.CParam { name: "x", cty: t, out: false, inout: false })
     let cs = ffi.CSig { lib: "limen", sym, params, ret: Fixed(false, 32), trusted: true, fixed: None, blocking: false }
-    self.tmp(ret, CallC(cs, xs.map(|x| ByValue(x)), [], ast.made()))
+    self.tmp(ret, CallC(cs, xs.map(|x| ByValue(x)), [], sp))
 }
 
 // What the mmio module makes its functions of, where the type `T` a

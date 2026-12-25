@@ -71,6 +71,30 @@
 #define __thread
 #endif
 
+/* Interrupts of a microcontroller. The code of one runs between any two
+   instructions of a task and to its end, so what both use (the channels, the
+   tasks that can run) is changed with interrupts masked: w_mask gives what
+   w_unmask puts back. w_in_handler: whether this is an interrupt's code. */
+#ifdef LIMEN_BOARD
+#ifdef __riscv
+static inline uint32_t w_mask(void) { uint32_t m; __asm__ volatile("csrrci %0, mstatus, 8" : "=r"(m) : : "memory"); return m & 8; }
+static inline void w_unmask(uint32_t m) { __asm__ volatile("csrs mstatus, %0" : : "r"(m) : "memory"); }
+extern int w_handler_now;   /* limen_board.c, as are the two after */
+static inline bool w_in_handler(void) { return w_handler_now != 0; }
+void w_board_wfi(void);
+void w_board_irq(uint32_t what, uint32_t n);
+#else
+static inline uint32_t w_mask(void) { uint32_t m; __asm__ volatile("mrs %0, primask\n\tcpsid i" : "=r"(m) : : "memory"); return m; }
+static inline void w_unmask(uint32_t m) { __asm__ volatile("msr primask, %0" : : "r"(m) : "memory"); }
+static inline bool w_in_handler(void) { uint32_t n; __asm__ volatile("mrs %0, ipsr" : "=r"(n)); return n >= 16; }
+#endif
+__attribute__((noreturn)) void w_handler_panic(const char *msg, const char *where);   /* limen_board.c */
+#else
+static inline uint32_t w_mask(void) { return 0; }
+static inline void w_unmask(uint32_t m) { (void)m; }
+static inline bool w_in_handler(void) { return false; }
+#endif
+
 extern char **environ;
 typedef uint8_t W_Unit;
 
@@ -2270,6 +2294,16 @@ static inline void w_mu_lock(pthread_mutex_t *m) {
   }
   pthread_mutex_lock(m);
 }
+/* A channel's lock: with one thread it is against interrupts, whose handlers
+   send on channels too. */
+#ifdef LIMEN_BOARD
+extern uint32_t w_ch_depth, w_ch_mask;
+static inline void w_ch_lock(WChan *c) { (void)c; uint32_t m = w_mask(); if (w_ch_depth++ == 0) w_ch_mask = m; }
+static inline void w_ch_unlock(WChan *c) { (void)c; if (--w_ch_depth == 0) w_unmask(w_ch_mask); }
+#else
+static inline void w_ch_lock(WChan *c) { w_mu_lock(&c->mu); }
+static inline void w_ch_unlock(WChan *c) { pthread_mutex_unlock(&c->mu); }
+#endif
 W_RT int64_t w_real_ns(void);
 W_RT void *w_block_new(size_t n, void (*run)(WBlock *));
 W_RT const void *w_block_keep(WBlock *b, WStr *s);
@@ -2286,9 +2320,21 @@ W_RT WStr *w_sql_open(const void *const *api, WStr *root, WStr *name, int64_t fl
 W_RT int64_t w_bytes_int(WStr *b, int64_t at, const char *where);
 W_RT double w_bytes_float(WStr *b, int64_t at, const char *where);
 /* Registers of a device (src/std/mmio.lmn): the chip's own on a
-   microcontroller; anywhere else a test's virtual device, in memory. */
+   microcontroller; anywhere else, and in tests that run on one
+   (LIMEN_BOARD_TEST), a test's virtual device, in memory. */
+#if !defined(LIMEN_BOARD) || defined(LIMEN_BOARD_TEST)
+#define W_VIRTUAL_DEVICES
+W_RT uint32_t w_virtual_load(uint32_t at);
+W_RT void w_virtual_store(uint32_t at, uint32_t v);
+#endif
 #ifdef LIMEN_BOARD
+/* where a test's are: addresses Arm leaves to devices outside the chip */
+#define W_VIRTUAL_AT 0xA0000000u
+#define W_IS_VIRTUAL(at) ((at) - W_VIRTUAL_AT < 0x20000000u)
 static inline uint32_t w_mmio_load(uint32_t at, int64_t width) {
+#ifdef W_VIRTUAL_DEVICES
+  if (W_IS_VIRTUAL(at)) return w_virtual_load(at);
+#endif
   switch (width) {
     case 1: return *(volatile uint8_t *)(uintptr_t)at;
     case 2: return *(volatile uint16_t *)(uintptr_t)at;
@@ -2296,6 +2342,9 @@ static inline uint32_t w_mmio_load(uint32_t at, int64_t width) {
   }
 }
 static inline void w_mmio_store(uint32_t at, int64_t width, uint32_t v) {
+#ifdef W_VIRTUAL_DEVICES
+  if (W_IS_VIRTUAL(at)) { w_virtual_store(at, v); return; }
+#endif
   switch (width) {
     case 1: *(volatile uint8_t *)(uintptr_t)at = (uint8_t)v; break;
     case 2: *(volatile uint16_t *)(uintptr_t)at = (uint16_t)v; break;
@@ -2311,14 +2360,21 @@ static inline uint32_t w_mmio_buffer(char *p) {
 }
 static inline void w_mmio_done(WStr *s) { __asm__ volatile("dmb" : : "r"(s->data) : "memory"); }
 #else
+#define W_VIRTUAL_AT 0x40000000u
 W_RT uint32_t w_mmio_buffer(char *p);
 static inline void w_mmio_done(WStr *s) { (void)s; }
-W_RT uint32_t w_mmio_load(uint32_t at, int64_t width);
-W_RT void w_mmio_store(uint32_t at, int64_t width, uint32_t v);
+static inline uint32_t w_mmio_load(uint32_t at, int64_t width) { (void)width; return w_virtual_load(at); }
+static inline void w_mmio_store(uint32_t at, int64_t width, uint32_t v) { (void)width; w_virtual_store(at, v); }
 #endif
 W_RT uint32_t w_mmio_virtual(void);
 W_RT void w_mmio_feed(uint32_t at, uint32_t v, const char *where);
 W_RT WStr *w_mmio_writes(uint32_t at, const char *where);
+/* Interrupts (src/std/mmio.lmn): the chip's own by number, a test's virtual
+   ones by the address of a region of their own. */
+W_RT void w_irq_wait(uint32_t at, const char *where);
+W_RT void w_irq_handle(uint32_t at, WClo *run, const char *where);
+W_RT void w_irq_off(uint32_t at, const char *where);
+W_RT void w_irq_raise(uint32_t at, const char *where);
 W_RT int64_t w_float_bits(double x);
 /* JSON's texts and numbers (limen_json.h). A writer leaves W_JSON_ROOM bytes
    after what it wrote. */

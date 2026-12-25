@@ -563,13 +563,13 @@ pub fn expect(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: type
         // and the device a test takes as `virtual`
         (ECall(ast.Expr { desc: EVar("#device"), .. }, []), _) => {
             match st.subst.repr(want) {
-                TNamed(n, _) if env.device_of(cx, n).is_some() => {},
+                TNamed(n, _) if env.device_of(cx, n).is_some() || env.is_interrupt(cx, n) => {},
                 TErr => {},
-                t => st.report(diag.error("E0306", e.span, "a test cannot take a virtual `{st.show(t)}`").note("it can take a `virtual Clock`, `virtual Fs`, `virtual Net`, `virtual Listen`, and a virtual device")),
+                t => st.report(diag.error("E0306", e.span, "a test cannot take a virtual `{st.show(t)}`").note("it can take a `virtual Clock`, `virtual Fs`, `virtual Net`, `virtual Listen`, a virtual device, and a `virtual mmio.Interrupt`")),
             }
             st.set_type(e, want)
         },
-        (ECall(ast.Expr { desc: EVar("#mmio_at" | "#mmio_width" | "#mmio_word" | "#mmio_value"), .. }, args), _) => {
+        (ECall(ast.Expr { desc: EVar("#mmio_at" | "#mmio_width" | "#mmio_word" | "#mmio_value" | "#mmio_handle"), .. }, args), _) => {
             for x in args {
                 let _ = check_expr(mut st, cx, fx, x)
             }

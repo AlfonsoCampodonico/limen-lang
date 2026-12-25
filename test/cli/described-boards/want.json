@@ -1,0 +1,416 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "write": {
+        "bad/limen.toml": "[board.rp2350]\ncpu = \"cortex-m4\"\nclock = 168_000_000\ninterrupts = 82\nflash = { at = 0x0800_0000, size = \"1 MB\" }\nram = { at = 0x2000_0000, size = \"128 KB\" }\n",
+        "bad/main.lmn": "fn main(root: Root) {}\n"
+      }
+    },
+    {
+      "name": "one of Limen's own names",
+      "run": [
+        "sh",
+        "-c",
+        "cd bad && limen check main.lmn"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr": "error[E0321]: a board's name is one Limen has not itself, of letters, digits and `-`: [board.nucleo]\n  --> ./limen.toml:1:1\n   |\n 1 | [board.rp2350]\n   | ^^^^^^^^^^^^^^\n\n1 error\n"
+    },
+    {
+      "write": {
+        "bad/limen.toml": "[board.a]\ncpu = \"cortex-m5\"\n",
+        "bad/main.lmn": "fn main(root: Root) {}\n"
+      }
+    },
+    {
+      "name": "a processor it does not know",
+      "run": [
+        "sh",
+        "-c",
+        "cd bad && limen check main.lmn"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr": "error[E0321]: [board.a] cpu is one of \"cortex-m0+\", \"cortex-m3\", \"cortex-m4\", \"cortex-m7\", \"cortex-m33\"\n  --> ./limen.toml:2:1\n   |\n 2 | cpu = \"cortex-m5\"\n   | ^^^^^^^^^^^^^^^^^\n\n1 error\n"
+    },
+    {
+      "write": {
+        "bad/limen.toml": "[board.a]\ncpu = \"cortex-m4\"\n",
+        "bad/main.lmn": "fn main(root: Root) {}\n"
+      }
+    },
+    {
+      "name": "a line it needs",
+      "run": [
+        "sh",
+        "-c",
+        "cd bad && limen check main.lmn"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr": "error[E0321]: [board.a] needs a line `clock = 168_000_000`\n  --> ./limen.toml:1:1\n   |\n 1 | [board.a]\n   | ^^^^^^^^^\n\n1 error\n"
+    },
+    {
+      "write": {
+        "bad/limen.toml": "[board.a]\ncpu = \"cortex-m4\"\nclock = 168_000_000\ninterrupts = 82\nflash = { at = 0x0800_0000, size = \"1 MB\" }\nram = { at = 0x2000_0000, size = \"128 KB\" }\ncolor = \"red\"\n",
+        "bad/main.lmn": "fn main(root: Root) {}\n"
+      }
+    },
+    {
+      "name": "a key it does not know",
+      "run": [
+        "sh",
+        "-c",
+        "cd bad && limen check main.lmn"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr": "error[E0321]: unknown key `color` in [board.a]; a board has cpu, fpu, clock, interrupts, flash, ram, stack, task-stack, handler-stack, console, random, setup, uf2, qemu, probe\n  --> ./limen.toml:7:1\n   |\n 7 | color = \"red\"\n   | ^^^^^^^^^^^^^\n\n1 error\n"
+    },
+    {
+      "write": {
+        "bad/limen.toml": "[board.a]\ncpu = \"cortex-m4\"\nclock = 168_000_000\ninterrupts = 82\nflash = { at = 0x0800_0100, size = \"1 MB\" }\nram = { at = 0x2000_0000, size = \"128 KB\" }\n",
+        "bad/main.lmn": "fn main(root: Root) {}\n"
+      }
+    },
+    {
+      "name": "a table that is not where it can be",
+      "run": [
+        "sh",
+        "-c",
+        "cd bad && limen check main.lmn"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr": "error[E0321]: the program begins with the table of its 82 interrupts, which the processor wants at a multiple of 512\n  --> ./limen.toml:5:1\n   |\n 5 | flash = { at = 0x0800_0100, size = \"1 MB\" }\n   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\n1 error\n"
+    },
+    {
+      "write": {
+        "bad/limen.toml": "[board.a]\ncpu = \"cortex-m4\"\nclock = 168_000_000\ninterrupts = 82\nflash = { at = 0x0800_0000, size = \"1 MB\" }\nram = { at = 0x2000_0000, size = \"128 KB\" }\nconsole = { send = 1, receive = 2, status = 3, ready = 4 }\n",
+        "bad/main.lmn": "fn main(root: Root) {}\n"
+      }
+    },
+    {
+      "name": "half a console",
+      "run": [
+        "sh",
+        "-c",
+        "cd bad && limen check main.lmn"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr": "error[E0321]: a board's console is \"debugger\", or a serial port, as in `{ send = 0x4001_1004, receive = 0x4001_1004, status = 0x4001_1000, ready = 0x80, received = 0x20 }`: `ready` has the bits of `status` that say a byte can be sent, or `busy` those that say it can't, and `received` those that say one has come, or `empty` that none has\n  --> ./limen.toml:7:1\n   |\n 7 | console = { send = 1, receive = 2, status = 3, ready = 4 }\n   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\n1 error\n"
+    },
+    {
+      "write": {
+        "bad/limen.toml": "[board.a]\ncpu = \"cortex-m4\"\nclock = 168_000_000\ninterrupts = 82\nflash = { at = 0x0800_0000, size = \"1 MB\" }\nram = { at = 0x2000_0000, size = \"128 KB\" }\nsetup = [{ write = 1, value = 2 }, { poke = 1, value = 3 }]\n",
+        "bad/main.lmn": "fn main(root: Root) {}\n"
+      }
+    },
+    {
+      "name": "a step that is none",
+      "run": [
+        "sh",
+        "-c",
+        "cd bad && limen check main.lmn"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr": "error[E0321]: a step of [board.a] setup is one of `{ write = ADDRESS, value = N }`, `{ set = ADDRESS, bits = N }`, `{ clear = ADDRESS, bits = N }` and `{ wait = ADDRESS, bits = N }`, which waits until the bits are set, or are `value = N`\n  --> ./limen.toml:7:1\n   |\n 7 | setup = [{ write = 1, value = 2 }, { poke = 1, value = 3 }]\n   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  = note: the wrong one is number 2\n\n1 error\n"
+    },
+    {
+      "write": {
+        "bad/limen.toml": "[board.a]\ncpu = \"cortex-m4\"\nclock = 168_000_000\ninterrupts = 82\nflash = { at = 0x0800_0000, size = \"1 MB\" }\nram = { at = 0x2000_0000, size = \"128 KB\" }\nqemu = \"-serial\"\n",
+        "bad/main.lmn": "fn main(root: Root) {}\n"
+      }
+    },
+    {
+      "name": "a machine that is an option",
+      "run": [
+        "sh",
+        "-c",
+        "cd bad && limen check main.lmn"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr": "error[E0321]: [board.a] qemu is the machine that `qemu-system-arm -M` plays the board as: \"netduinoplus2\"\n  --> ./limen.toml:7:1\n   |\n 7 | qemu = \"-serial\"\n   | ^^^^^^^^^^^^^^^^\n\n1 error\n"
+    },
+    {
+      "write": {
+        "bad/limen.toml": "[board.a]\nclock = 12x\n",
+        "bad/main.lmn": "fn main(root: Root) {}\n"
+      }
+    },
+    {
+      "name": "a number that is none",
+      "run": [
+        "sh",
+        "-c",
+        "cd bad && limen check main.lmn"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr": "error[E0321]: expected a whole number\n  --> ./limen.toml:2:9\n   |\n 2 | clock = 12x\n   |         ^\n\n1 error\n"
+    },
+    {
+      "name": "no random numbers",
+      "run": [
+        "sh",
+        "-c",
+        "cd project && limen build --target m7 dice.lmn"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr_has": [
+        "error[E0169]: a program for m7 has no `root.rand`: a board has no source of random numbers"
+      ]
+    },
+    {
+      "name": "an interrupt it has not",
+      "run": [
+        "sh",
+        "-c",
+        "cd project && limen build --target netduino far.lmn"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr_has": [
+        "error[E0170]: `far` is interrupt 82, and the last one of netduino is 81"
+      ]
+    },
+    {
+      "name": "a target that is none",
+      "run": [
+        "sh",
+        "-c",
+        "cd project && limen build --target nope app.lmn"
+      ],
+      "exit": 2,
+      "stderr_has": [
+        "limen: unknown target nope: the targets are linux-arm64,",
+        "rp2350, rp2040, qemu-rv32, rp2350-riscv, netduino, m3, m0, m4soft, m7, plain"
+      ]
+    },
+    {
+      "name": "nothing plays it",
+      "run": [
+        "sh",
+        "-c",
+        "cd project && limen run --target plain app.lmn"
+      ],
+      "exit": 2,
+      "stderr_has": [
+        "limen: nothing says what plays plain: `qemu = \"MACHINE\"` in [board.plain] is the one of `qemu-system-arm -M help`"
+      ]
+    },
+    {
+      "name": "tasks, floats, a panic and stdin on netduino",
+      "when": "command -v zig && command -v qemu-system-arm",
+      "run": [
+        "sh",
+        "-c",
+        "cd project && echo typed | limen run --target netduino app.lmn"
+      ],
+      "exit": 0,
+      "stdout": "hello [] 4.875\n[0, 10, 7]\ncaught\nread typed\n"
+    },
+    {
+      "name": "a task's stack on netduino",
+      "when": "command -v zig && command -v qemu-system-arm",
+      "run": [
+        "sh",
+        "-c",
+        "cd project && limen run --target netduino app.lmn -- a b"
+      ],
+      "exit": 1,
+      "stdout": "hello [\"a\", \"b\"] 4.875\n[0, 10, 7]\ncaught\n",
+      "stderr": "panic: stack overflow\n"
+    },
+    {
+      "name": "tasks, floats, a panic and stdin on m3",
+      "when": "command -v zig && command -v qemu-system-arm",
+      "run": [
+        "sh",
+        "-c",
+        "cd project && echo typed | limen run --target m3 app.lmn"
+      ],
+      "exit": 0,
+      "stdout": "hello [] 4.875\n[0, 10, 7]\ncaught\nread typed\n"
+    },
+    {
+      "name": "tasks, floats, a panic and stdin on m0",
+      "when": "command -v zig && command -v qemu-system-arm",
+      "run": [
+        "sh",
+        "-c",
+        "cd project && echo typed | limen run --target m0 app.lmn"
+      ],
+      "exit": 0,
+      "stdout": "hello [] 4.875\n[0, 10, 7]\ncaught\nread typed\n"
+    },
+    {
+      "name": "a task's stack on m3",
+      "when": "command -v zig && command -v qemu-system-arm",
+      "run": [
+        "sh",
+        "-c",
+        "cd project && limen run --target m3 app.lmn -- a b"
+      ],
+      "exit": 1,
+      "stdout": "hello [\"a\", \"b\"] 4.875\n[0, 10, 7]\ncaught\n",
+      "stderr": "panic: stack overflow\n"
+    },
+    {
+      "name": "a task's stack on m0",
+      "when": "command -v zig && command -v qemu-system-arm",
+      "run": [
+        "sh",
+        "-c",
+        "cd project && limen run --target m0 app.lmn -- a b"
+      ],
+      "exit": 1,
+      "stdout": "hello [\"a\", \"b\"] 4.875\n[0, 10, 7]\ncaught\n",
+      "stderr": "panic: stack overflow\n"
+    },
+    {
+      "name": "tasks, floats, a panic and stdin on m4soft",
+      "when": "command -v zig && command -v qemu-system-arm",
+      "run": [
+        "sh",
+        "-c",
+        "cd project && echo typed | limen run --target m4soft app.lmn"
+      ],
+      "exit": 0,
+      "stdout": "hello [] 4.875\n[0, 10, 7]\ncaught\nread typed\n"
+    },
+    {
+      "name": "a task's stack on m4soft",
+      "when": "command -v zig && command -v qemu-system-arm",
+      "run": [
+        "sh",
+        "-c",
+        "cd project && limen run --target m4soft app.lmn -- a b"
+      ],
+      "exit": 1,
+      "stdout": "hello [\"a\", \"b\"] 4.875\n[0, 10, 7]\ncaught\n",
+      "stderr": "panic: stack overflow\n"
+    },
+    {
+      "name": "tasks, floats, a panic and stdin on m7",
+      "when": "command -v zig && command -v qemu-system-arm",
+      "run": [
+        "sh",
+        "-c",
+        "cd project && echo typed | limen run --target m7 app.lmn"
+      ],
+      "exit": 0,
+      "stdout": "hello [] 4.875\n[0, 10, 7]\ncaught\nread typed\n"
+    },
+    {
+      "name": "a task's stack on m7",
+      "when": "command -v zig && command -v qemu-system-arm",
+      "run": [
+        "sh",
+        "-c",
+        "cd project && limen run --target m7 app.lmn -- a b"
+      ],
+      "exit": 1,
+      "stdout": "hello [\"a\", \"b\"] 4.875\n[0, 10, 7]\ncaught\n",
+      "stderr": "panic: stack overflow\n"
+    },
+    {
+      "name": "a timer's interrupts, and a handler's stack, on m3",
+      "when": "command -v zig && command -v qemu-system-arm",
+      "run": [
+        "sh",
+        "-c",
+        "cd project && limen run --target m3 timer.lmn -- deep"
+      ],
+      "exit": 1,
+      "stdout": "true\n",
+      "stderr": "panic: stack overflow, in an interrupt's handler\n"
+    },
+    {
+      "name": "a timer's interrupts, and a handler's stack, on m0",
+      "when": "command -v zig && command -v qemu-system-arm",
+      "run": [
+        "sh",
+        "-c",
+        "cd project && limen run --target m0 timer.lmn -- deep"
+      ],
+      "exit": 1,
+      "stdout": "true\n",
+      "stderr": "panic: stack overflow, in an interrupt's handler\n"
+    },
+    {
+      "name": "a timer's interrupts, and a handler's stack, on m4soft",
+      "when": "command -v zig && command -v qemu-system-arm",
+      "run": [
+        "sh",
+        "-c",
+        "cd project && limen run --target m4soft timer.lmn -- deep"
+      ],
+      "exit": 1,
+      "stdout": "true\n",
+      "stderr": "panic: stack overflow, in an interrupt's handler\n"
+    },
+    {
+      "name": "a timer's interrupts, and a handler's stack, on m7",
+      "when": "command -v zig && command -v qemu-system-arm",
+      "run": [
+        "sh",
+        "-c",
+        "cd project && limen run --target m7 timer.lmn -- deep"
+      ],
+      "exit": 1,
+      "stdout": "true\n",
+      "stderr": "panic: stack overflow, in an interrupt's handler\n"
+    },
+    {
+      "name": "a test",
+      "when": "command -v zig && command -v qemu-system-arm",
+      "run": [
+        "sh",
+        "-c",
+        "cd project && limen test --target m7 app.lmn | sed 's/ (.*)$//'"
+      ],
+      "exit": 0,
+      "stdout": "ok    deep\n1 test, 0 failed\n"
+    },
+    {
+      "name": "into a file that others write to as well",
+      "when": "command -v zig && command -v qemu-system-arm",
+      "run": [
+        "sh",
+        "-c",
+        "cd project && { echo before; limen run --target m0 app.lmn -- a b; echo after; } > said 2>&1; cat said"
+      ],
+      "exit": 0,
+      "stdout": "before\nhello [\"a\", \"b\"] 4.875\n[0, 10, 7]\ncaught\npanic: stack overflow\nafter\n"
+    },
+    {
+      "name": "the serial port of netduino, set up",
+      "when": "command -v zig && command -v qemu-system-arm && command -v timeout",
+      "run": [
+        "sh",
+        "-c",
+        "cd project && limen build --target netduino app.lmn -o p.elf > said && (sleep 2; echo typed) | timeout 6 qemu-system-arm -M netduinoplus2 -display none -monitor none -serial stdio -kernel p.elf 2> /dev/null | tr -d '\\r'"
+      ],
+      "exit": 0,
+      "stdout": "hello [] 4.875\n[0, 10, 7]\ncaught\nread typed\n"
+    },
+    {
+      "name": "the serial port of m3, set up",
+      "when": "command -v zig && command -v qemu-system-arm && command -v timeout",
+      "run": [
+        "sh",
+        "-c",
+        "cd project && limen build --target m3 app.lmn -o p.elf > said && (sleep 2; echo typed) | timeout 6 qemu-system-arm -M mps2-an385 -display none -monitor none -serial stdio -kernel p.elf 2> /dev/null | tr -d '\\r'"
+      ],
+      "exit": 0,
+      "stdout": "hello [] 4.875\n[0, 10, 7]\ncaught\nread typed\n"
+    }
+  ]
+}

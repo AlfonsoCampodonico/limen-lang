@@ -482,7 +482,7 @@ fn in_mmio(cx: Context) -> Bool {
 
 fn mmio_word(callee: ast.Expr) -> Option[Str] {
     match callee.desc {
-        EVar("mmio_at" | "mmio_width" | "mmio_word" | "mmio_value") => match callee.desc {
+        EVar("mmio_at" | "mmio_width" | "mmio_word" | "mmio_value" | "mmio_handle") => match callee.desc {
             EVar(n) => Some("#" + n),
             _ => None,
         },
@@ -521,11 +521,12 @@ fn is_device(cx: Context, m: Module, t: ast.TyExpr, depth: Int = 0) -> Bool {
 
 // The type of a field of a device written `t`: a device in it is itself,
 // and anything else is a register that holds a `t`, one of the mmio
-// module's types.
-fn register_ty(mut st: State, cx: Context, t: ast.TyExpr, access: ast.Access) -> ast.TyExpr {
+// module's types. A `chip` holds devices and interrupts, no registers.
+fn register_ty(mut st: State, cx: Context, t: ast.TyExpr, access: ast.Access, chip: Bool = false) -> ast.TyExpr {
     if is_device(cx, cx.module, t) {
         return ty(mut st, cx, [], t)
     }
+    if let (true, TyName("Interrupt", []), Some(m)) = (chip && !cx.own.contains("Interrupt"), t.desc, cx.mods.get(mmio_use())) { return named(t, [], qual(m, "Interrupt")) }
     if let TyName("Array", [x, n]) = t.desc {
         let x = register_ty(mut st, cx, x, access)
         return named(t, [x, n], "Array")
@@ -2126,7 +2127,7 @@ pub fn item(mut st: State, cx: Context, i: ast.Item) -> ast.Item {
             let mut fields: List[ast.Field] = []
             for f in s.fields {
                 let t = match ast.register_of(s, f) {
-                    Some(r) => register_ty(mut st, cx, f.ty, r.access),
+                    Some(r) => register_ty(mut st, cx, f.ty, r.access, s.device.map(|d| d.chip) ?? false),
                     None => ty(mut st, cx, [], f.ty),
                 }
                 fields.push({ f with ty: t })

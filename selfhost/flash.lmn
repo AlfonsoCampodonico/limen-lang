@@ -1,0 +1,138 @@
+// `limen flash --target BOARD FILE`: put a program on the board that is
+// plugged in. There are three ways, taken in this order:
+//
+//   the drive   a chip with a UF2 bootloader (a Pico, with BOOTSEL held
+//               while it is plugged in) appears as a drive with a file
+//               INFO_UF2.TXT, and starts the UF2 file that is copied there
+//   picotool    Raspberry Pi's program for its chips, over USB as well,
+//               for where nothing mounts the drive
+//   probe-rs    for a debug probe on the board's two debug pins, by the
+//               name probe-rs has for the chip (`probe` in limen.toml)
+use board
+use disk
+use paths
+
+pub struct Flash {
+    pub exec: Exec,
+    pub fs: Fs,
+    pub place: disk.Place,
+    pub board: board.Board,
+    // --drive: where the drive is, instead of where systems mount it
+    pub drive: Option[Str],
+    // who is signed in, "" if unknown: a part of where Linux mounts drives
+    pub user: Str,
+}
+
+pub enum Way {
+    // a drive, and what is on it as INFO_UF2.TXT calls the board
+    Drive(Str),
+    // programs, each tried if the one before it finds no board
+    Tools(List[Str]),
+}
+
+fn picos(self: Flash) -> Bool {
+    match self.board.console {
+        Chip(_) => true,
+        _ => false,
+    }
+}
+
+fn installed(self: Flash, tool: Str, ask: Str) -> Bool {
+    self.exec.run(tool, [ask]).is_ok()
+}
+
+// The drives of UF2 bootloaders, where macOS and Linux put them.
+fn drives(self: Flash) -> List[Str] {
+    let own = if self.user == "" { [] } else { ["/media/" + self.user, "/run/media/" + self.user] }
+    let roots = ["/Volumes"] + own + ["/media"]
+    let mut found: List[Str] = []
+    for r in roots {
+        for d in (self.fs.list(self.place.locate(r)) ?? []).sort() {
+            let at = paths.concat(r, d)
+            if self.fs.exists(self.place.locate(paths.concat(at, "INFO_UF2.TXT"))) && !found.contains(at) {
+                found.push(at)
+            }
+        }
+    }
+    found
+}
+
+// The way to take, asked before the program is built; Err says what is
+// missing.
+pub fn way(self: Flash) -> Result[Way, Str] {
+    let b = self.board
+    if b.uf2.is_none() && b.probe == "" {
+        return Err(if board.all().any(|o| o.name == b.name) { "{b.name} is a board of QEMU's, so there is none to put a program on: `limen run --target {b.name}` runs it" } else { "[board.{b.name}] says nothing of how a program gets there: `probe = \"CHIP\"` is the name probe-rs has for its chip (`probe-rs chip list`), and `uf2 = N` the family ID of its UF2 files" })
+    }
+    if b.uf2.is_none() && self.drive.is_some() {
+        return Err("--drive is for a board that takes UF2 files, and [board.{b.name}] has no `uf2` line")
+    }
+    let at = match self.drive {
+        Some(d) => [d],
+        None => if b.uf2.is_some() { self.drives() } else { [] },
+    }
+    match at {
+        [] => {},
+        [d] => {
+            let info = self.fs.read(self.place.locate(paths.concat(d, "INFO_UF2.TXT"))).map_error(|_| "{d} is not the drive of a board that takes UF2 files: it has no INFO_UF2.TXT")?
+            let id = info.split("\n").find(|l| l.starts_with("Board-ID:")).map(|l| l.slice(9, l.len()).trim()) ?? ""
+            let own = match b.console {
+                Chip("RP2040") => "RPI-RP2",
+                Chip(c) => c,
+                _ => id,
+            }
+            return if id == own { Ok(Drive(d)) } else { Err("the board at {d} calls itself {id}, and a program for {b.name} does not run there") }
+        },
+        _ => {
+            return Err("more than one board is plugged in: say which with --drive, {at.join(" or ")}")
+        },
+    }
+    let tools = (if self.picos() && self.installed("picotool", "version") { ["picotool"] } else { [] }) + if b.probe != "" && self.installed("probe-rs", "--version") { ["probe-rs"] } else { [] }
+    if !tools.is_empty() {
+        return Ok(Tools(tools))
+    }
+    let probe = "a debug probe needs probe-rs (https://probe.rs), which is not on the PATH"
+    Err(if b.uf2.is_none() { probe } else { "no board is plugged in as a drive: {if self.picos() { "hold BOOTSEL while you plug it in" } else { "start its UF2 bootloader" }}, or say where the drive is with --drive{if b.probe == "" { "" } else { "; " + probe }}" })
+}
+
+// Put the program there: `elf` is what was built, with its UF2 file beside
+// it. Ok says where it went.
+pub fn put(self: Flash, way: Way, elf: Str) -> Result[Str, Str] {
+    let uf2 = elf.slice(0, elf.len() - 4) + ".uf2"
+    match way {
+        Drive(d) => {
+            let to = self.place.locate(paths.concat(d, "program.uf2"))
+            let whole = self.fs.info(self.place.locate(uf2)).flat_map(|i| self.fs.read_at(self.place.locate(uf2), 0, i.size)).map_error(|e| "cannot read {uf2}: {e}")?
+            self.fs.write(to, whole.to_str()).map_error(|e| "cannot copy the program to {d}: {e}")?
+            // (the board starts, and its drive goes, once it has all of it)
+            let _ = self.exec.run("sync", [])
+            Ok(d)
+        },
+        Tools(tools) => {
+            let mut said = ""
+            for t in tools {
+                let steps = if t == "picotool" { [["load", "-v", "-x", uf2, "-f"]] } else { [["download", "--chip", self.board.probe, elf], ["reset", "--chip", self.board.probe]] }
+                let mut done = true
+                for s in steps {
+                    if done {
+                        match self.exec.run(t, s) {
+                            Ok(r) if r.code == 0 => {},
+                            Ok(r) => {
+                                done = false
+                                said = said + "{t} {s[0]}: {(r.stdout + r.stderr).trim()}\n"
+                            },
+                            Err(e) => {
+                                done = false
+                                said = said + "{t}: {e}\n"
+                            },
+                        }
+                    }
+                }
+                if done {
+                    return Ok(t)
+                }
+            }
+            Err("the program did not get to the board\n" + said.trim())
+        },
+    }
+}
