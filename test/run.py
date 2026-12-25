@@ -615,11 +615,14 @@ NOT_BOARD += """
     yaml-large yaml-nested-collection-keys yaml-stringify-edge
     yaml-stringify-odd-tags
 """.split()
+# On a RISC-V one a task's stack is twice as large, so fewer tasks fit.
+NOT_RISCV = ["output-order-many"]
 
 
-def for_board(path):
-    """Whether the case in this directory runs on a microcontroller."""
-    return for_wasm(path) and os.path.basename(path) not in NOT_BOARD
+def for_board(path, target):
+    """Whether the case in this directory runs on this microcontroller."""
+    left_out = NOT_BOARD + (NOT_RISCV if target == "qemu-rv32" else [])
+    return for_wasm(path) and os.path.basename(path) not in left_out
 
 
 def first_diff(a, b):
@@ -659,7 +662,7 @@ def main():
     if opts.target == WASM:
         names = [n for n in names if for_wasm(where[n])]
     if opts.target in BOARDS:
-        names = [n for n in names if for_board(where[n])]
+        names = [n for n in names if for_board(where[n], opts.target)]
     if opts.shard:
         k, n_ = (int(x) for x in opts.shard.split("/"))
         names = names[k - 1 :: n_]

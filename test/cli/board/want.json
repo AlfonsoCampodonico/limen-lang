@@ -151,6 +151,17 @@
       ]
     },
     {
+      "name": "whose C library is a copy: Zig's own stays as it was",
+      "when": "command -v zig",
+      "run": [
+        "sh",
+        "-c",
+        "touch mark && LIMEN_CACHE=$PWD/fresh limen build --target rp2040 app.lmn -o old > said && ls fresh | grep -c armv6m && find \"$(zig env | sed -n 's/^ *[.]lib_dir = \"\\(.*\\)\",$/\\1/p')\" -newer mark"
+      ],
+      "exit": 0,
+      "stdout": "1\n"
+    },
+    {
       "name": "an interrupt the Pico has not",
       "run": [
         "sh",

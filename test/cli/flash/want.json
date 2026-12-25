@@ -23,7 +23,7 @@
       "run": [
         "sh",
         "-c",
-        "limen build --target rp2350 hello.lmn > said && cmp hello.uf2 RP2350/program.uf2 && rm said && echo same"
+        "limen build --target rp2350 hello.lmn > /dev/null && cmp hello.uf2 RP2350/program.uf2 && echo same"
       ],
       "exit": 0,
       "stdout": "same\n"
