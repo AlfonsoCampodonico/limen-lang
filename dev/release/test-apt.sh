@@ -27,10 +27,10 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 ok() { n=$((n + 1)); echo "ok $n - $*"; }
 
 # A .deb: an ar archive of debian-binary, control.tar.xz and data.tar.xz.
-mkdeb() { # version arch out
-  python3 - "$1" "$2" "$3" <<'PY'
+mkdeb() { # version arch out [package]
+  python3 - "$1" "$2" "$3" "${4:-limen}" <<'PY'
 import io, sys, tarfile
-v, arch, out = sys.argv[1:]
+v, arch, out, name = sys.argv[1:]
 def tar(files):
     b = io.BytesIO()
     with tarfile.open(fileobj=b, mode="w:xz") as t:
@@ -38,12 +38,12 @@ def tar(files):
             i = tarfile.TarInfo(name); i.size = len(data); i.mode = mode; i.mtime = 0
             t.addfile(i, io.BytesIO(data))
     return b.getvalue()
-control = (f"Package: limen\nVersion: {v}\nArchitecture: {arch}\n"
+control = (f"Package: {name}\nVersion: {v}\nArchitecture: {arch}\n"
            "Maintainer: Limen <hello@limen-lang.org>\nSection: devel\nPriority: optional\n"
            "Description: test package\n made by test-apt.sh\n").encode()
 members = [("debian-binary", b"2.0\n"),
            ("control.tar.xz", tar([("./control", control, 0o644)])),
-           ("data.tar.xz", tar([("./usr/bin/limen", f"#!/bin/sh\necho {v}\n".encode(), 0o755)]))]
+           ("data.tar.xz", tar([(f"./usr/bin/{name}", f"#!/bin/sh\necho {v}\n".encode(), 0o755)]))]
 with open(out, "wb") as f:
     f.write(b"!<arch>\n")
     for name, data in members:
@@ -150,6 +150,19 @@ grep -q "already published, and differs" "$d/out" || fail "it said: $(cat "$d/ou
 cp "$d/keep.deb" "$d/dist/limen_0.0.3_amd64.deb"
 ok "a different file under a published version is refused"
 
+# another package: Limen's versions, all above its, don't push it out
+v=0.0.0
+for a in amd64 arm64; do mkdeb "$v" "$a" "$d/dist/tool_${v}_$a.deb" tool; done
+apt --package tool "$v" || { cat "$d/out"; fail "publishing tool $v"; }
+apt 0.0.3 || { cat "$d/out"; fail "publishing limen after another package"; }
+reshow
+[ "$(cd "$d/show/pool/main" && printf '%s ' */*/*_amd64.deb)" = "l/limen/limen_0.0.2_amd64.deb l/limen/limen_0.0.3_amd64.deb t/tool/tool_0.0.0_amd64.deb " ] \
+  || fail "the pool has: $(cd "$d/show/pool/main" && ls -R)"
+grep -q "Limen 0.0.3 for Debian" "$d/show/index.html" && grep -q "by name: tool\." "$d/show/index.html" || fail "index.html does not name both"
+ok "another package lives beside Limen's, with its own versions"
+if apt --package ../x 0.0.0; then fail "a package named ../x was taken"; fi
+ok "a name that is not a package's is refused"
+
 # another key
 other=$(newkey "Other key <other@example.invalid>")
 if LIMEN_APT_KEY=$other apt 0.0.3; then fail "signed with a key users don't have"; fi
@@ -195,6 +208,8 @@ ok "apt's candidate is the newest release"
 (cd "$a/get" && aptget download limen >/dev/null 2>&1) || fail "apt-get download"
 cmp -s "$a/get/limen_0.0.3_$arch.deb" "$d/dist/limen_0.0.3_$arch.deb" || fail "apt downloaded another file"
 ok "apt downloads the published package"
+aptcache policy tool | grep -q "Candidate: 0.0.0" || { aptcache policy tool; fail "apt does not see the other package"; }
+ok "apt sees the other package"
 
 # a tampered index: apt refuses it
 cp -R "$d/show" "$d/bad-repo"
