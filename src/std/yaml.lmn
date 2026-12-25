@@ -572,11 +572,8 @@ pub fn get(self: Node, key: Str) -> Option[Node] {
     match self {
         Map(pairs) => {
             for p in pairs {
-                match p.key {
-                    Str(k) if k == key => {
-                        return Some(p.value)
-                    },
-                    _ => {},
+                if let Str(k) = p.key && k == key {
+                    return Some(p.value)
                 }
             }
             None
@@ -997,10 +994,7 @@ fn some[T](x: T) -> Option[T] {
 fn of_some_fields(fields: List[Option[Pair]]) -> Node {
     let mut out: List[Pair] = []
     for f in fields {
-        match f {
-            Some(x) => out.push(x),
-            None => (),
-        }
+        if let Some(x) = f { out.push(x) }
     }
     Map(out)
 }
@@ -1089,14 +1083,13 @@ fn assemble(parts: List[Part]) -> Node {
                     depth = depth + 1
                 },
             }
-            match done {
-                Some(n) => if cols == 0 {
+            if let Some(n) = done {
+                if cols == 0 {
                     result = n
                 } else {
                     put(mut items, top, n)
                     top = top + 1
-                },
-                None => {},
+                }
             }
         }
     }
@@ -1177,12 +1170,9 @@ fn put_some_fields(keys: List[Str], values: List[Option[List[Part]]]) -> List[Pa
     let mut ks: List[Str] = []
     let mut vs: List[List[Part]] = []
     for (i, k) in keys.with_index() {
-        match values[i] {
-            Some(v) => {
-                ks.push(k)
-                vs.push(v)
-            },
-            None => (),
+        if let Some(v) = values[i] {
+            ks.push(k)
+            vs.push(v)
         }
     }
     put_fields(ks, vs)
@@ -1936,11 +1926,10 @@ fn new_key(pairs: List[Pair], key: Node, mut index: Map[Str, Bool]) -> Bool {
             let n = pairs.len()
             if n < 16 {
                 for p in pairs {
-                    match p.key {
-                        Str(o) => if o == k {
+                    if let Str(o) = p.key {
+                        if o == k {
                             return false
-                        },
-                        _ => {},
+                        }
                     }
                 }
                 return true
@@ -2089,12 +2078,9 @@ fn key_node(mut self: Quick, i: Int, end: Int) -> Node {
         return self.nodes[slot]
     }
     let x = self.plain_node(i, end)
-    match x {
-        Str(k) => {
-            self.keys[slot] = k
-            self.nodes[slot] = x
-        },
-        _ => {},
+    if let Str(k) = x {
+        self.keys[slot] = k
+        self.nodes[slot] = x
     }
     x
 }
@@ -2678,11 +2664,6 @@ fn bom(self: Sc) -> Bool {
 // The spaces that start the current line.
 fn line_spaces(self: Sc) -> Int {
     spaces_at(self.bs, self.ls)
-}
-
-// Whether the rest of the line is spaces and tabs.
-fn blank_rest(self: Sc) -> Bool {
-    blank_rest_at(self.bs, self.i)
 }
 
 // Whether the text before byte `p` on its line is only spaces, tabs and
@@ -4300,12 +4281,12 @@ fn compose(s: Str, one: Bool) -> Result[List[Node], Str] {
                 named = map()
                 opening = map()
             },
-            SeqStart(a, t, _) => {
+            SeqStart(_, t, _) => {
                 check_collection_tag(t, false, line, col)?
                 opens = true
                 start = e
             },
-            MapStart(a, t, _) => {
+            MapStart(_, t, _) => {
                 check_collection_tag(t, true, line, col)?
                 opens = true
                 start = e
@@ -4335,11 +4316,8 @@ fn compose(s: Str, one: Bool) -> Result[List[Node], Str] {
                         canon.push(",{kid_ids[j]}")
                     }
                     id = intern(mut interned, canon.join(""))
-                    match node {
-                        Tagged(t, _) => {
-                            id = intern(mut interned, "t{t.len()}:{t}#{id}")
-                        },
-                        _ => {},
+                    if let Tagged(t, _) = node {
+                        id = intern(mut interned, "t{t.len()}:{t}#{id}")
                     }
                 }
                 for j in st..<top {
@@ -4521,17 +4499,11 @@ fn plain(x: Str, line: Int, col: Int) -> Result[Node, Str] {
     if is_null(x) {
         return Ok(Null)
     }
-    match bool_of(x) {
-        Some(b) => {
-            return Ok(Bool(b))
-        },
-        None => {},
+    if let Some(b) = bool_of(x) {
+        return Ok(Bool(b))
     }
-    match int_of(x, line, col)? {
-        Some(k) => {
-            return Ok(Int(k))
-        },
-        None => {},
+    if let Some(k) = int_of(x, line, col)? {
+        return Ok(Int(k))
     }
     Ok(match float_of(x) {
         Some(f) => Float(f),

@@ -1,22 +1,14 @@
-// What C generation does with loops, as src/hoist.ml finds it: lists a
-// loop writes to that it can make unique once, before the loop, instead
-// of checking on every write (copy-on-write hoisting); counted loops that
-// only push a constant (filled in one go); and loops whose indexes stay in
-// range of the lists they index (versioned: checked once, then run
-// without bounds checks).
+// What C generation does with loops: lists a loop writes to that it can make
+// unique once, before the loop, instead of checking on every write
+// (copy-on-write hoisting); counted loops that only push a constant (filled
+// in one go); and loops whose indexes stay in range of the lists they index
+// (versioned: checked once, then run without bounds checks).
 use ir
 use pure
 use types
 
 fn same(a: ir.Var, b: ir.Var) -> Bool {
     a.id == b.id
-}
-
-fn is_list(t: types.Ty) -> Bool {
-    match t {
-        TList(_) => true,
-        _ => false,
-    }
 }
 
 // List variables that a loop body writes through: `v[i] = ...`,
@@ -34,7 +26,7 @@ fn mutated(ss: List[ir.Stmt], acc: List[ir.Var]) -> List[ir.Var] {
                     [] | [PIndex(..), ..] => true,
                     _ => false,
                 }
-                if through && !acc.any(|w| same(w, v)) && is_list(v.ty) {
+                if through && !acc.any(|w| same(w, v)) && types.is_list(v.ty) {
                     acc = [v] + acc
                 }
             },
@@ -80,13 +72,6 @@ pub fn escapes(v: ir.Var, body: List[ir.Stmt]) -> Bool {
     })
 }
 
-fn is_small_scalar(t: types.Ty) -> Bool {
-    match t {
-        TInt | TFloat | TBool | TUnit => true,
-        _ => false,
-    }
-}
-
 fn only_drops(l: List[ir.Stmt]) -> Bool {
     l.all(|s| match s {
         Drop(_) => true,
@@ -109,7 +94,7 @@ pub struct Fill {
 // ignored.
 pub fn fill_loop(body: List[ir.Stmt]) -> Option[Fill] {
     let body = body.filter(|s| match s {
-        Drop(w) => !is_small_scalar(w.ty),
+        Drop(w) => !types.is_plain_number(w.ty),
         _ => true,
     })
     let assigned = body.flat_map(|s| match s {
@@ -128,7 +113,7 @@ pub fn fill_loop(body: List[ir.Stmt]) -> Option[Fill] {
                 _ => false,
             }
             let fills = match v.ty {
-                TList(e) => is_small_scalar(e),
+                TList(e) => types.is_plain_number(e),
                 _ => false,
             }
             if (cmp == Lt || cmp == Le) && same(c, c2) && same(i, i2) && same(i, i3) && same(t, t2) && only_drops(yes) && breaks && invariant(n) && invariant(x) && !same(v, i) && fills {
@@ -191,14 +176,11 @@ pub fn versionable(body: List[ir.Stmt]) -> Option[Versioned] {
     for s in ss {
         let found = match s {
             Let(_, Get(V(v), TList(_), [PIndex(V(i), _), ..])) if same(i, m) => Some(v),
-            Mutate(v, [PIndex(V(i), _), ..], _) if same(i, m) && is_list(v.ty) => Some(v),
+            Mutate(v, [PIndex(V(i), _), ..], _) if same(i, m) && types.is_list(v.ty) => Some(v),
             _ => None,
         }
-        match found {
-            Some(v) if !indexed.any(|w| same(w, v)) => {
-                indexed = [v] + indexed
-            },
-            _ => {},
+        if let Some(v) = found && !indexed.any(|w| same(w, v)) {
+            indexed = [v] + indexed
         }
     }
     let keeps_len = |v: ir.Var| assigns_of(v).is_empty() && !ss.any(|s| match s {

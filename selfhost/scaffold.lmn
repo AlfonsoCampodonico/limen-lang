@@ -1,8 +1,7 @@
 // `limen new DIR [--web|--api|--app|--operator]`: a new project from the templates in
-// src/design/starter, with `__NAME__` replaced by the directory's name, as
-// src/scaffold.ml writes it. The web starter also gets the shared
-// stylesheet (with the site's fonts, which it serves itself), the mark and
-// the fonts.
+// src/design/starter, with `__NAME__` replaced by the directory's name. The
+// web starter also gets the shared stylesheet (with the site's fonts, which
+// it serves itself), the mark and the fonts.
 use disk
 use paths
 
@@ -66,7 +65,7 @@ fn files(kind: Kind, name: Str) -> List[(Str, Str)] {
     base + [(".gitignore", "/data/*.db*\n/{name}-amd64\n/{name}-arm64\n"), (".dockerignore", "/data/*.db*\n"), ("assets/style.css", font_faces() + embed("../src/design/limen.css")), ("assets/logo.svg", embed("../src/design/logo.svg"))] + fonts.keys().map(|p| ("assets/fonts/" + p, (fonts.get(p) ?? bytes([])).to_str()))
 }
 
-// OCaml's Filename.basename, after one trailing `/` is cut.
+// The last name of `dir`, after one trailing `/` is cut.
 fn base_name(dir: Str) -> Str {
     let d = if dir.ends_with("/") { dir.slice(0, dir.len() - 1) } else { dir }
     let mut end = d.len()
@@ -108,17 +107,11 @@ pub fn create(fs: Fs, place: disk.Place, kind: Kind, dir: Str) -> Result[List[St
     let fs_list = files(kind, name)
     for (p, s) in fs_list {
         let path = paths.concat(at, p)
-        match make_dirs(fs, paths.dirname(path)) {
-            Ok(_) => {},
-            Err(e) => {
-                return Err("{dir}: {e}")
-            },
+        if let Err(e) = make_dirs(fs, paths.dirname(path)) {
+            return Err("{dir}: {e}")
         }
-        match fs.write(path, s) {
-            Ok(_) => {},
-            Err(e) => {
-                return Err("{path}: {e}")
-            },
+        if let Err(e) = fs.write(path, s) {
+            return Err("{path}: {e}")
         }
     }
     Ok(fs_list.map(|f| f.0))

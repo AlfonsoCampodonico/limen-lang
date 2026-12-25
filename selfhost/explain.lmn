@@ -1,7 +1,6 @@
-// The explanations `limen explain CODE` gives, as src/diag.ml has them.
-// selfhost/check.sh holds the two tables to the same text.
+// The explanations `limen explain CODE` gives.
 
-// Each code with its explanation, in src/diag.ml's order.
+// Each code with its explanation.
 pub fn explanations() -> List[(Str, Str)] {
     [
         ("E0001", "The lexer found a character that is not part of Limen's syntax."),

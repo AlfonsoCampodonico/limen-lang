@@ -131,5 +131,12 @@ warning[L0001]: `e` is never used
      |                     ^
   = help: name it `_e`, or remove it
 
-19 warnings
+warning[L0006]: this `match` is what `let ... else` says
+  --> if-let.lmn:165:16
+     |
+ 165 |     let size = match s {
+     |                ^^^^^
+  = help: write `let Disc(size, _) | Brick(size) = s else { ... }`
+
+20 warnings
 exit 1

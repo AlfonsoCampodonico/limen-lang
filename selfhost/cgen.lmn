@@ -1,18 +1,16 @@
-// The IR as C, as src/cgen.ml writes it: `limen build --emit-c` gives
-// the same text byte for byte. Value types (Int, Float, Bool, (), structs,
-// enums that do not contain themselves, arrays) are C values; Str, List,
-// Map, closures, capabilities and enums that contain themselves are
-// reference-counted pointers. Every composite type gets generated
-// dup/drop/eq/show functions named <CName>_dup and so on.
+// The IR as C, which `limen build --emit-c` prints. Value types (Int, Float,
+// Bool, (), structs, enums that do not contain themselves, arrays) are C
+// values; Str, List, Map, closures, capabilities and enums that contain
+// themselves are reference-counted pointers. Every composite type gets
+// generated dup/drop/eq/show functions named <CName>_dup and so on.
 //
-// The OCaml generator keeps a mutable context: naming a type for the first
-// time gives it the next number (T0, T1, ...) and queues its definition, a
-// string literal gets the next `litN`, and so on. Here the context is one
-// value, `Cg`, and every function that can name something takes it as
-// `mut self` and adds what it named. The numbers
-// depend on the order things are first named in, so this follows OCaml's
-// order of evaluation where it matters: OCaml evaluates the arguments of
-// a call, and so of a `sprintf`, from right to left.
+// Naming a type for the first time gives it the next number (T0, T1, ...) and
+// queues its definition, a string literal gets the next `litN`, and so on.
+// All of that is one value, `Cg`, which every function that can name
+// something takes as `mut self`. The numbers depend on the order things are
+// first named in, and that order is often right to left: a call's last
+// argument is written before its first. A change of order changes the C of
+// every program, so cached objects are built anew, but not what it does.
 use ast
 use builtins
 use diag
@@ -192,13 +190,6 @@ fn show(t: types.Ty) -> Str {
     lower.show(t)
 }
 
-fn is_scalar(t: types.Ty) -> Bool {
-    match t {
-        TInt | TFloat | TFloat32 | TBool | TUnit | TFixed(_, _) | TSimd(_, _) => true,
-        _ => false,
-    }
-}
-
 // A Simd type's C name, `S_f32x8`, and its lanes' C type (Bool lanes are
 // bytes holding 0 or 1).
 fn simd_name(l: types.Ty, n: Int) -> Str {
@@ -211,15 +202,6 @@ fn simd_name(l: types.Ty, n: Int) -> Str {
         _ => "x",
     }
     "S_{lane}x{n}"
-}
-
-fn simd_lane_size(l: types.Ty) -> Int {
-    match l {
-        TInt | TFloat => 8,
-        TFloat32 => 4,
-        TFixed(_, b) => b / 8,
-        _ => 1,
-    }
 }
 
 // A number lane `x` of type `l` as type `u`: what the scalar conversion
@@ -325,11 +307,8 @@ fn cname(mut self: Cg, t: types.Ty) -> Str {
         TList(TStr) => "L_Str",
         TList(_) | TNamed(..) | TArray(..) | TMap(..) => {
             let k = show(t)
-            match self.names.get(k) {
-                Some(n) => {
-                    return n
-                },
-                None => {},
+            if let Some(n) = self.names.get(k) {
+                return n
             }
             // named by its text, as Cgen.type_name: a new type elsewhere
             // in the program leaves this one's name as it was
@@ -465,11 +444,18 @@ fn where(self: Cg, sp: ast.Span) -> Str {
 // macros of system headers: Apple's have `ts_32` and `ns_64`.
 // The compiler's own temporaries have a `$` first, which C does without.
 fn var_name(v: ir.Var) -> Str {
-    let all = v.name.bytes()
-    let kept = if all.len() > 0 && all[0] == 36 { all.skip(1) } else { all }
-    let n = bytes(kept.map(|b| if (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95 { b } else { 95 })).to_str()
-    let first = if n.is_empty() { 0 } else { n.bytes()[0] }
-    if n.is_empty() || (first >= 48 && first <= 57) { "v{v.id}" } else { "{n}__{v.id}" }
+    let digit = |b: Int| b >= 48 && b <= 57
+    let in_name = |b: Int| (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || digit(b) || b == 95
+    let n = if v.name.starts_with("$") { v.name.slice(1, v.name.len()) } else { v.name }
+    let all = n.bytes()
+    if all.is_empty() || digit(all[0]) {
+        return "v{v.id}"
+    }
+    // nearly every name is one in C as it is
+    let n = if all.all(in_name) { n } else {
+        bytes(all.map(|b| if in_name(b) { b } else { 95 })).to_str()
+    }
+    "{n}__{v.id}"
 }
 
 // A `mut` parameter is a pointer to the caller's place: every use goes
@@ -653,7 +639,7 @@ fn mk_enum(mut self: Cg, t: types.Ty, k: Int, args: List[Str]) -> Str {
 
 // A new reference to `e`, of type `t`.
 fn dup_of(mut self: Cg, t: types.Ty, e: Str) -> Str {
-    if is_scalar(t) {
+    if types.is_scalar(t) {
         return e
     }
     let n = self.cname(t)
@@ -751,10 +737,7 @@ fn part_of(mut self: Cg, r: ir.Rhs) -> (Str, types.Ty) {
         Use(x) => (self.atom(x), ir.atom_ty(x)),
         Prim("map_at", t, [m, k], sp) => {
             let n = self.cname(t)
-            let v = match t {
-                TMap(_, v) => v,
-                _ => panic("part_of"),
-            }
+            let TMap(_, v) = t else { panic("part_of") }
             ("(*{n}_slot({self.atom(m)}, {self.atom(k)}, {self.where(sp)}))", v)
         },
         _ => panic("part_of"),
@@ -796,16 +779,13 @@ fn pat_cond(mut self: Cg, e: Str, t: types.Ty, p: ast.Pat) -> Str {
             if real.is_empty() { "true" } else { real.join(" && ") }
         },
         PList(ps) => {
-            let el = match t {
-                TList(el) => el,
-                _ => panic("pat_cond: list"),
-            }
+            let TList(el) = t else { panic("pat_cond: list") }
             let (before, rest, after) = exhaust.list_parts(ps)
             let k = before.len()
             let j = after.len()
             let len = "({e})->len"
             let size = if rest.is_none() { "({len} == {k})" } else { "({len} >= {k + j})" }
-            // `before @ after`: OCaml makes the right operand first
+            // what comes after is named first
             let mut tail: List[Str] = []
             for (i, q) in after.with_index() {
                 let s = self.pat_cond("({e})->data[{len} - {j - i}]", el, q)
@@ -1395,13 +1375,10 @@ fn is_place(x: ir.Arg) -> Bool {
 // place is made unique, then a pointer to each place.
 fn call_args(mut self: Cg, ind: Str, args: List[ir.Arg]) -> List[Str] {
     for (k, x) in args.with_index() {
-        match x {
-            ByValue(a) => {
-                let ct = self.ctype(ir.atom_ty(a))
-                let ax = self.atom(a)
-                self.line(ind, "  {ct} a{k}_ = {ax};")
-            },
-            ByPlace(..) => {},
+        if let ByValue(a) = x {
+            let ct = self.ctype(ir.atom_ty(a))
+            let ax = self.atom(a)
+            self.line(ind, "  {ct} a{k}_ = {ax};")
         }
     }
     let mut xs: List[Str] = []
@@ -1525,12 +1502,9 @@ fn rhs_into(mut self: Cg, ind: Str, dst: Str, t: types.Ty, r: ir.Rhs) {
             self.set(ind, dst, "w_select(sel{id}_ops, {n}, {if has_default { 1 } else { 0 }}, {self.where(sp)})")
             // a value that was not sent is still ours
             for (i, op) in ops.with_index() {
-                match op {
-                    SSend(_, _, el, _) if !is_scalar(el) => {
-                        let en = self.cname(el)
-                        self.line(ind, "if ({dst} != {i}) {en}_drop(sel{id}_s{i});")
-                    },
-                    _ => {},
+                if let SSend(_, _, el, _) = op && !types.is_scalar(el) {
+                    let en = self.cname(el)
+                    self.line(ind, "if ({dst} != {i}) {en}_drop(sel{id}_s{i});")
                 }
             }
         },
@@ -1856,7 +1830,7 @@ fn rhs_into(mut self: Cg, ind: Str, dst: Str, t: types.Ty, r: ir.Rhs) {
             let wh = self.where(sp)
             let mut share = "NULL"
             let mut drop = "NULL"
-            if !is_scalar(el) {
+            if !types.is_scalar(el) {
                 let en = self.cname(el)
                 let en2 = self.cname(el)
                 share = "chshare_" + en
@@ -2079,10 +2053,7 @@ fn call_c(mut self: Cg, ind: Str, dst: Str, t: types.Ty, cs: ffi.CSig, args: Lis
     }
     // the Foreign value for callbacks that take one, kept on the task's fiber
     if pass_foreign {
-        let cap = match xs {
-            [CVal(cap), ..] => cap,
-            _ => panic("cgen: foreign call"),
-        }
+        let [CVal(cap), ..] = xs else { panic("cgen: foreign call") }
         self.line(ind, "  WFiber *cf_ = w_current();")
         self.line(ind, "  WCap *cfp_ = cf_->cb_foreign;")
         self.line(ind, "  cf_->cb_foreign = {cap};")
@@ -2097,8 +2068,7 @@ fn call_c(mut self: Cg, ind: Str, dst: Str, t: types.Ty, cs: ffi.CSig, args: Lis
         self.line(ind, "  cf_->cb_foreign = cfp_;")
     }
     self.write_backs(ind, backs)
-    // the out-parameters' values first: OCaml makes the right operand of
-    // `@` first
+    // the out-parameters' values are named first
     let mut outv: List[Str] = []
     for o in outs {
         let v = self.ffi_result(o.1, o.0)
@@ -2158,8 +2128,7 @@ fn blocking_call(mut self: Cg, ind: Str, dst: Str, t: types.Ty, cs: ffi.CSig, fi
     }
     self.line(ind, "  w_block_wait(&j_->h);")
     self.write_backs(ind, backs)
-    // the out-parameters' values first: OCaml makes the right operand of
-    // `@` first
+    // the out-parameters' values are named first
     let mut outv: List[Str] = []
     for o in outs {
         let v = self.ffi_result(o.1, o.0)
@@ -2256,7 +2225,7 @@ fn prim(mut self: Cg, ind: Str, dst: Str, t: types.Ty, name: Str, rt: types.Ty, 
             self.set(ind, dst, "(\{ const unsigned char *q_ = w_simd_rd({arg(0)}, {arg(1)}, {n}, {wh}); {cn} r_; for (int i_ = 0; i_ < {n}; i_++) r_[i_] = q_[i_] != 0; r_; })")
         },
         ("simd_load_bytes", TSimd(l, TLen(n))) => {
-            let size = n * simd_lane_size(l)
+            let size = n * types.lane_size(l)
             let cn = self.cname(rt)
             let wh = self.where(sp)
             self.set(ind, dst, "(\{ {cn} r_; memcpy(&r_, w_simd_rd({arg(0)}, {arg(1)}, {size}, {wh}), {size}); r_; })")
@@ -2336,12 +2305,12 @@ fn prim(mut self: Cg, ind: Str, dst: Str, t: types.Ty, name: Str, rt: types.Ty, 
             let _ = self.cname(rt)
             let cn = self.cname(el)
             let ct = self.ctype(el)
-            let fns = if is_scalar(el) { "NULL, NULL" } else { "chdrop_{cn}, chshare_{cn}" }
+            let fns = if types.is_scalar(el) { "NULL, NULL" } else { "chdrop_{cn}, chshare_{cn}" }
             let dv = self.dup_of(el, arg(0))
             self.line(ind, "\{")
             self.line(ind, "  WShared *s_ = w_shared_new(sizeof({ct}), {fns});")
             self.line(ind, "  {ct} v_ = {dv};")
-            if !is_scalar(el) {
+            if !types.is_scalar(el) {
                 self.line(ind, "  {cn}_share(v_);")
             }
             self.line(ind, "  memcpy(s_->v, &v_, sizeof v_);")
@@ -2365,13 +2334,13 @@ fn prim(mut self: Cg, ind: Str, dst: Str, t: types.Ty, name: Str, rt: types.Ty, 
             let cn = self.cname(el)
             self.line(ind, "\{")
             self.line(ind, "  {ct} n_ = {dn};")
-            if !is_scalar(el) {
+            if !types.is_scalar(el) {
                 self.line(ind, "  {cn}_share(n_);")
             }
             self.line(ind, "  w_shared_lock({arg(0)}, {self.where(sp)});")
             self.line(ind, "  {ct} o_; memcpy(&o_, ({arg(0)})->v, sizeof o_); memcpy(({arg(0)})->v, &n_, sizeof n_);")
             self.line(ind, "  w_shared_unlock({arg(0)});")
-            if !is_scalar(el) {
+            if !types.is_scalar(el) {
                 self.line(ind, "  {cn}_drop(o_);")
             }
             self.line(ind, "}")
@@ -2390,14 +2359,14 @@ fn prim(mut self: Cg, ind: Str, dst: Str, t: types.Ty, name: Str, rt: types.Ty, 
             self.line(ind, "  WShared *u_ __attribute__((cleanup(w_update_end))) = w_update_begin({arg(0)}, {self.where(sp)});")
             self.line(ind, "  {ct} a_; memcpy(&a_, u_->v, sizeof a_);")
             self.line(ind, "  {ct} r_ = (({ct} (*)(WClo*, {ct}))({arg(1)})->fn)({arg(1)}, {da});")
-            if !is_scalar(el) {
+            if !types.is_scalar(el) {
                 self.line(ind, "  {cn}_share(r_);")
             }
             self.line(ind, "  {ct} o_; memcpy(&o_, u_->v, sizeof o_); memcpy(u_->v, &r_, sizeof r_);")
             self.line(ind, "  {dst} = {dr};")
             self.line(ind, "  w_update_end(&u_);")
             self.line(ind, "  u_ = NULL;")
-            if !is_scalar(el) {
+            if !types.is_scalar(el) {
                 self.line(ind, "  {cn}_drop(o_);")
             }
             self.line(ind, "}")
@@ -2747,7 +2716,7 @@ fn found(mut self: Cg, ind: Str, dst: Str, t: types.Ty, decl: Str, cond: Str, va
 fn owns_memory(t: types.Ty) -> Bool {
     match t {
         TGroup(_) => false,
-        _ => !is_scalar(t),
+        _ => !types.is_scalar(t),
     }
 }
 
@@ -2797,11 +2766,8 @@ fn set_owned(mut self: Cg, ind: Str, v: ir.Var, on: Bool) {
 // Clear the flags of the variables an rhs moves out of, before it runs.
 fn release_moved(mut self: Cg, ind: Str, xs: List[ir.Atom]) {
     for x in xs {
-        match x {
-            V(v) => {
-                self.set_owned(ind, v, false)
-            },
-            _ => {},
+        if let V(v) = x {
+            self.set_owned(ind, v, false)
         }
     }
 }
@@ -2821,13 +2787,10 @@ fn kept_or(mut self: Cg, ind: Str, v: ir.Var, r: ir.Rhs) {
     let k = "k{sl.sid}_"
     self.line(ind, "if (__builtin_expect({k}_o, 1)) \{")
     for x in ir.consumed(r) {
-        match x {
-            V(w) if !is_scalar(w.ty) => {
-                self.set_owned(ind + "  ", w, false)
-                let n = self.cname(w.ty)
-                self.line(ind, "  {n}_drop({var(w)});")
-            },
-            _ => {},
+        if let V(w) = x && !types.is_scalar(w.ty) {
+            self.set_owned(ind + "  ", w, false)
+            let n = self.cname(w.ty)
+            self.line(ind, "  {n}_drop({var(w)});")
         }
     }
     let d = self.dup_of(v.ty, k)
@@ -2886,11 +2849,8 @@ fn read_at(self: Cg, ss: List[ir.Stmt], i: Int, r: ir.Rhs) -> ir.Rhs {
         },
     }
     for j in 0..<i {
-        match ss[i - 1 - j] {
-            Let(v, x) if v.id == d.id => {
-                return x
-            },
-            _ => {},
+        if let Let(v, x) = ss[i - 1 - j] && v.id == d.id {
+            return x
         }
     }
     r
@@ -2920,50 +2880,47 @@ fn taken(mut self: Cg, ss: List[ir.Stmt]) -> (Map[Int, ir.Rhs], Map[Int, Apart])
     let mut moved: Map[Int, ir.Rhs] = map()
     let mut emptied: Map[Int, Apart] = map()
     for (at, s) in ss.with_index() {
-        match s {
-            Drop(x) if self.comes_apart(x) => {
-                let mut i = at - 1
-                // the releases just before this one
-                while i >= 0 && is_drop(ss[i]) {
-                    i = i - 1
+        if let Drop(x) = s && self.comes_apart(x) {
+            let mut i = at - 1
+            // the releases just before this one
+            while i >= 0 && is_drop(ss[i]) {
+                i = i - 1
+            }
+            let mut apart = Apart { tag: -1, fields: [] }
+            while i >= 0 {
+                let (v, r) = match ss[i] {
+                    Let(v, r) | Init(v, r) => (v, r),
+                    Line(_) => {
+                        i = i - 1
+                        continue
+                    },
+                    _ => {
+                        break
+                    },
                 }
-                let mut apart = Apart { tag: -1, fields: [] }
-                while i >= 0 {
-                    let (v, r) = match ss[i] {
-                        Let(v, r) | Init(v, r) => (v, r),
-                        Line(_) => {
-                            i = i - 1
-                            continue
-                        },
+                let read = self.read_at(ss, i, r)
+                match part_read(read) {
+                    Some((y, _, k, f)) => {
+                        // the last read of a field moves it; one before
+                        // that retains it
+                        if y.id == x.id && owns_memory(v.ty) && !v.by_ref && !intset.mem(self.views, v.id) && !apart.fields.contains(f) {
+                            moved[i] = read
+                            apart.tag = k
+                            apart.fields.push(f)
+                        }
+                    },
+                    None => match r {
+                        Use(a) if !atom_ids([a]).contains(x.id) => {},
                         _ => {
                             break
                         },
-                    }
-                    let read = self.read_at(ss, i, r)
-                    match part_read(read) {
-                        Some((y, _, k, f)) => {
-                            // the last read of a field moves it; one before
-                            // that retains it
-                            if y.id == x.id && owns_memory(v.ty) && !v.by_ref && !intset.mem(self.views, v.id) && !apart.fields.contains(f) {
-                                moved[i] = read
-                                apart.tag = k
-                                apart.fields.push(f)
-                            }
-                        },
-                        None => match r {
-                            Use(a) if !atom_ids([a]).contains(x.id) => {},
-                            _ => {
-                                break
-                            },
-                        },
-                    }
-                    i = i - 1
+                    },
                 }
-                if !apart.fields.is_empty() {
-                    emptied[at] = apart
-                }
-            },
-            _ => {},
+                i = i - 1
+            }
+            if !apart.fields.is_empty() {
+                emptied[at] = apart
+            }
         }
     }
     (moved, emptied)
@@ -2975,30 +2932,24 @@ fn taken(mut self: Cg, ss: List[ir.Stmt]) -> (Map[Int, ir.Rhs], Map[Int, Apart])
 fn replaced(self: Cg, ss: List[ir.Stmt]) -> Map[Int, ir.Rhs] {
     let mut out: Map[Int, ir.Rhs] = map()
     for (at, s) in ss.with_index() {
-        match s {
-            Mutate(p, steps, MSet(x)) if owns_memory(ir.atom_ty(x)) && is_field(steps) && !intset.mem(self.vols, p.id) => {
-                let mut i = at - 1
-                while i >= 0 && is_line(ss[i]) {
-                    i = i - 1
-                }
-                if i < 0 {
+        if let Mutate(p, steps, MSet(x)) = s && owns_memory(ir.atom_ty(x)) && is_field(steps) && !intset.mem(self.vols, p.id) {
+            let mut i = at - 1
+            while i >= 0 && is_line(ss[i]) {
+                i = i - 1
+            }
+            if i < 0 {
+                continue
+            }
+            let (_v, r) = match ss[i] {
+                Let(v, r) if !intset.mem(self.views, v.id) && !atom_ids([x]).contains(v.id) => (v, self.read_at(ss, i, r)),
+                _ => {
                     continue
-                }
-                let (v, r) = match ss[i] {
-                    Let(v, r) if !intset.mem(self.views, v.id) && !atom_ids([x]).contains(v.id) => (v, self.read_at(ss, i, r)),
-                    _ => {
-                        continue
-                    },
-                }
-                match r {
-                    Get(V(q), _, from) if q.id == p.id && from == steps => {
-                        out[i] = r
-                        out[at] = r
-                    },
-                    _ => {},
-                }
-            },
-            _ => {},
+                },
+            }
+            if let Get(V(q), _, from) = r && q.id == p.id && from == steps {
+                out[i] = r
+                out[at] = r
+            }
         }
     }
     out
@@ -3048,13 +2999,10 @@ fn comes_apart(mut self: Cg, x: ir.Var) -> Bool {
 }
 
 fn take(mut self: Cg, ind: Str, s: ir.Stmt, v: ir.Var, r: ir.Rhs) {
-    match s {
-        Let(..) => {
-            let ct = self.ctype(v.ty)
-            self.line(ind, "{ct}{self.vol(v)} {var(v)};")
-            self.cell_decl(ind, v, false)
-        },
-        _ => {},
+    if let Let(..) = s {
+        let ct = self.ctype(v.ty)
+        self.line(ind, "{ct}{self.vol(v)} {var(v)};")
+        self.cell_decl(ind, v, false)
     }
     let (e, _) = self.part_of(r)
     self.set(ind, var(v), e)
@@ -3065,7 +3013,7 @@ fn drop_rest(mut self: Cg, ind: Str, x: ir.Var, apart: Apart) {
     self.set_owned(ind, x, false)
     let tys = if apart.tag < 0 { self.fields_of(x.ty).map(|f| f.1) } else { self.variants_of(x.ty)[apart.tag].1 }
     for (i, t) in tys.with_index() {
-        if !is_scalar(t) && !apart.fields.contains(i) {
+        if !types.is_scalar(t) && !apart.fields.contains(i) {
             let e = if apart.tag < 0 { "({var(x)}).f{i}" } else { self.payload_expr(x.ty, var(x), apart.tag, i) }
             let n = self.cname(t)
             self.line(ind, "{n}_drop({e});")
@@ -3127,12 +3075,7 @@ fn int_chain(ss: List[ir.Stmt], i: Int) -> Option[IntChain] {
     if i + 1 >= ss.len() {
         return None
     }
-    let (t0, x, k0) = match int_test(ss[i]) {
-        Some(found) => found,
-        None => {
-            return None
-        },
-    }
+    let (t0, x, k0) = int_test(ss[i])?
     let (a0, b0) = match ss[i + 1] {
         If(V(c), a, b) if c.id == t0.id => (a, b),
         _ => {
@@ -3191,7 +3134,7 @@ fn int_chain(ss: List[ir.Stmt], i: Int) -> Option[IntChain] {
 fn is_quiet(s: ir.Stmt) -> Bool {
     match s {
         Line(_) => true,
-        Drop(v) => is_scalar(v.ty),
+        Drop(v) => types.is_scalar(v.ty),
         _ => false,
     }
 }
@@ -3262,7 +3205,7 @@ fn push_uses(mut acc: List[Int], ss: List[ir.Stmt]) {
                 }
             },
             Drop(v) => {
-                if !is_scalar(v.ty) {
+                if !types.is_scalar(v.ty) {
                     acc.push(v.id)
                 }
             },
@@ -3295,7 +3238,7 @@ fn else_link(ss: List[ir.Stmt]) -> Option[ElseLink] {
     let mut n = ss.len()
     while n > 0 {
         let quiet = match ss[n - 1] {
-            Drop(v) => is_scalar(v.ty),
+            Drop(v) => types.is_scalar(v.ty),
             _ => false,
         }
         if !quiet {
@@ -3347,11 +3290,8 @@ fn else_chain(b: List[ir.Stmt]) -> (List[ElseLink], List[ir.Stmt]) {
     let mut decl: Map[Int, Int] = map()
     for (k, link) in links.with_index() {
         for s in link.pre {
-            match s {
-                Let(v, _) | Decl(v) => {
-                    decl[v.id] = k
-                },
-                _ => {},
+            if let Let(v, _) | Decl(v) = s {
+                decl[v.id] = k
             }
         }
     }
@@ -3362,30 +3302,21 @@ fn else_chain(b: List[ir.Stmt]) -> (List[ElseLink], List[ir.Stmt]) {
         let mut in_body: List[Int] = []
         push_uses(mut in_body, link.body)
         for id in in_pre {
-            match decl.get(id) {
-                Some(j) if j < k && j < cut => {
-                    cut = j
-                },
-                _ => {},
+            if let Some(j) = decl.get(id) && j < k && j < cut {
+                cut = j
             }
         }
         for id in in_body {
-            match decl.get(id) {
-                Some(j) if j <= k && j < cut => {
-                    cut = j
-                },
-                _ => {},
+            if let Some(j) = decl.get(id) && j <= k && j < cut {
+                cut = j
             }
         }
     }
     let mut in_last: List[Int] = []
     push_uses(mut in_last, last)
     for id in in_last {
-        match decl.get(id) {
-            Some(j) if j < cut => {
-                cut = j
-            },
-            _ => {},
+        if let Some(j) = decl.get(id) && j < cut {
+            cut = j
         }
     }
     if cut == links.len() {
@@ -3488,7 +3419,7 @@ fn stmt(mut self: Cg, ind: Str, s: ir.Stmt) {
             let ct = self.ctype(v.ty)
             self.line(ind, "  {ct} n_;")
             self.rhs_into(ind + "  ", "n_", v.ty, r)
-            if release && !is_scalar(v.ty) {
+            if release && !types.is_scalar(v.ty) {
                 let n = self.cname(v.ty)
                 self.line(ind, "  {n}_drop({var(v)});")
             }
@@ -3555,7 +3486,7 @@ fn stmt(mut self: Cg, ind: Str, s: ir.Stmt) {
             self.line(ind, if self.in_block { "\{ ret_ = {a}; return 1; }" } else { "return {a};" })
         },
         Drop(v) => {
-            if is_scalar(v.ty) {
+            if types.is_scalar(v.ty) {
                 return
             }
             self.set_owned(ind, v, false)
@@ -3781,7 +3712,7 @@ fn mutate(mut self: Cg, ind: Str, v: ir.Var, steps: List[ir.Step], m: ir.Mutatio
     let (p, t) = self.place_ptr(ind, "p", v, steps)
     match m {
         MSet(x) => {
-            if !is_scalar(t) {
+            if !types.is_scalar(t) {
                 let n = self.cname(t)
                 self.line(ind, "  {n}_drop(*{p});")
             }
@@ -3811,10 +3742,7 @@ fn mutate(mut self: Cg, ind: Str, v: ir.Var, steps: List[ir.Step], m: ir.Mutatio
             self.line(ind, "  {n}_truncate({p}, {ka}, {self.where(sp)});")
         },
         MSimd(k, x, sp) => {
-            let n = match ir.atom_ty(x) {
-                TSimd(_, TLen(n)) => n,
-                _ => panic("put_simd: lanes"),
-            }
+            let TSimd(_, TLen(n)) = ir.atom_ty(x) else { panic("put_simd: lanes") }
             let xa = self.atom(x)
             let ka = self.atom(k)
             let c = self.cname(t)
@@ -3834,12 +3762,9 @@ fn mutate(mut self: Cg, ind: Str, v: ir.Var, steps: List[ir.Step], m: ir.Mutatio
             args.push(self.where(sp))
             self.line(ind, "  Bytes_{name}({args.join(", ")});")
             for x in xs {
-                match x {
-                    V(w) if !is_scalar(w.ty) => {
-                        let n = self.cname(w.ty)
-                        self.line(ind, "  {n}_drop({var(w)});")
-                    },
-                    _ => {},
+                if let V(w) = x && !types.is_scalar(w.ty) {
+                    let n = self.cname(w.ty)
+                    self.line(ind, "  {n}_drop({var(w)});")
                 }
             }
         },
@@ -4086,11 +4011,8 @@ fn fn_body(mut self: Cg, f: ir.Fn) {
             self.cell_decl("  ", v, own)
         }
     }
-    match self.prof_ids.get(f.fname) {
-        Some(k) => {
-            self.put("  W_PROF({k});\n")
-        },
-        None => {},
+    if let Some(k) = self.prof_ids.get(f.fname) {
+        self.put("  W_PROF({k});\n")
     }
     // a checkpoint on entry: deep recursion stops too (not in the debug
     // backend's thunks, which stand for one step of the function calling
@@ -4107,19 +4029,10 @@ fn fn_body(mut self: Cg, f: ir.Fn) {
 
 // ---------- type definitions ----------
 
-// The named types and arrays a type holds by value (lists, strings and
-// closures are pointers).
-fn by_value(t: types.Ty) -> List[types.Ty] {
-    match t {
-        TNamed(..) | TArray(..) => [t],
-        _ => [],
-    }
-}
-
 fn contents(self: Cg, t: types.Ty) -> List[types.Ty] {
     match t {
-        TNamed(..) => self.parts(t).flat_map(by_value),
-        TArray(e, _) => by_value(e),
+        TNamed(..) => self.parts(t).flat_map(types.by_value),
+        TArray(e, _) => types.by_value(e),
         _ => [],
     }
 }
@@ -4179,12 +4092,9 @@ fn compute_boxed(mut self: Cg) {
     let mut boxed: List[Str] = []
     let mut lay = layout.new(self.ro)
     for t in self.types {
-        match t {
-            TNamed(..) if lay.is_boxed(t) => {
-                let n = self.cname(t)
-                boxed.push(n)
-            },
-            _ => {},
+        if let TNamed(..) = t && lay.is_boxed(t) {
+            let n = self.cname(t)
+            boxed.push(n)
         }
     }
     self.boxed = boxed
@@ -4203,11 +4113,8 @@ fn topo(self: Cg) -> List[types.Ty] {
     let mut done: List[types.Ty] = []
     let mut order: List[types.Ty] = []
     for t in self.types {
-        match t {
-            TNamed(..) | TArray(..) => {
-                self.visit(t, [], mut done, mut order)
-            },
-            _ => {},
+        if let TNamed(..) | TArray(..) = t {
+            self.visit(t, [], mut done, mut order)
         }
     }
     order
@@ -4257,27 +4164,24 @@ fn type_defs(mut self: Cg) -> List[Str] {
     // Simd types: C vector types, aligned only as their lanes are, so one
     // can sit anywhere a lane can (in a struct, a list's items)
     for t in self.simds {
-        match t {
-            TSimd(l, TLen(k)) => {
-                let n = self.cname(t)
-                let lc = simd_lane_ctype(l)
-                let size = k * match l {
-                    TInt | TFloat => 8,
-                    TFloat32 => 4,
-                    TFixed(_, b) => b / 8,
-                    _ => 1,
-                }
-                out.push("typedef {lc} {n} __attribute__((vector_size({size}), aligned({size / k})));")
-                out.push("#define {n}_dup(x) (x)\n#define {n}_drop(x) ((void)0)\n#define {n}_share(x) ((void)0)")
-                out.push("static inline bool {n}_eq({n} a, {n} b) \{ for (int i_ = 0; i_ < {k}; i_++) if (!(a[i_] == b[i_])) return false; return true; }")
-                let ln = self.cname(l)
-                let shown = match l {
-                    TBool => "Bool_show(b, x[i_] != 0, false)",
-                    _ => "{ln}_show(b, x[i_], false)",
-                }
-                out.push("static void {n}_show(WBuf *b, {n} x, bool top) \{ (void)top; buf_puts(b, \"simd([\"); for (int i_ = 0; i_ < {k}; i_++) \{ if (i_) buf_puts(b, \", \"); {shown}; } buf_puts(b, \"])\"); }")
-            },
-            _ => {},
+        if let TSimd(l, TLen(k)) = t {
+            let n = self.cname(t)
+            let lc = simd_lane_ctype(l)
+            let size = k * match l {
+                TInt | TFloat => 8,
+                TFloat32 => 4,
+                TFixed(_, b) => b / 8,
+                _ => 1,
+            }
+            out.push("typedef {lc} {n} __attribute__((vector_size({size}), aligned({size / k})));")
+            out.push("#define {n}_dup(x) (x)\n#define {n}_drop(x) ((void)0)\n#define {n}_share(x) ((void)0)")
+            out.push("static inline bool {n}_eq({n} a, {n} b) \{ for (int i_ = 0; i_ < {k}; i_++) if (!(a[i_] == b[i_])) return false; return true; }")
+            let ln = self.cname(l)
+            let shown = match l {
+                TBool => "Bool_show(b, x[i_] != 0, false)",
+                _ => "{ln}_show(b, x[i_], false)",
+            }
+            out.push("static void {n}_show(WBuf *b, {n} x, bool top) \{ (void)top; buf_puts(b, \"simd([\"); for (int i_ = 0; i_ < {k}; i_++) \{ if (i_) buf_puts(b, \", \"); {shown}; } buf_puts(b, \"])\"); }")
         }
     }
     // forward typedefs
@@ -4293,24 +4197,18 @@ fn type_defs(mut self: Cg) -> List[Str] {
         out.push("typedef struct {n} {n};")
     }
     for t in lists {
-        match t {
-            TList(e) => {
-                let et = self.ctype(e)
-                let n = self.cname(t)
-                out.push("LIMEN_LIST_STRUCT({n}, {et})")
-            },
-            _ => {},
+        if let TList(e) = t {
+            let et = self.ctype(e)
+            let n = self.cname(t)
+            out.push("LIMEN_LIST_STRUCT({n}, {et})")
         }
     }
     for t in maps {
-        match t {
-            TMap(k, v) => {
-                let vt = self.ctype(v)
-                let kt = self.ctype(k)
-                let n = self.cname(t)
-                out.push("LIMEN_MAP_STRUCT({n}, {kt}, {vt})")
-            },
-            _ => {},
+        if let TMap(k, v) = t {
+            let vt = self.ctype(v)
+            let kt = self.ctype(k)
+            let n = self.cname(t)
+            out.push("LIMEN_MAP_STRUCT({n}, {kt}, {vt})")
         }
     }
     // map prototypes: lists and structs of maps refer to them
@@ -4398,28 +4296,22 @@ fn type_defs(mut self: Cg) -> List[Str] {
     }
     // list functions, inner lists first
     for t in lists.sort_by(list_depth) {
-        match t {
-            TList(e) => {
-                let en = self.cname(e)
-                let et = self.ctype(e)
-                let n = self.cname(t)
-                out.push("LIMEN_LIST_FUNCS({n}, {et}, {en})")
-                if e == TFloat {
-                    out.push("LIMEN_LIST_SORT({n}, double, Float, w_lead_float(x), NULL, -1)")
-                }
-                if e == TFloat32 {
-                    out.push("LIMEN_LIST_SORT({n}, float, Float32, w_lead_float((double)x), NULL, -1)")
-                }
-            },
-            _ => {},
+        if let TList(e) = t {
+            let en = self.cname(e)
+            let et = self.ctype(e)
+            let n = self.cname(t)
+            out.push("LIMEN_LIST_FUNCS({n}, {et}, {en})")
+            if e == TFloat {
+                out.push("LIMEN_LIST_SORT({n}, double, Float, w_lead_float(x), NULL, -1)")
+            }
+            if e == TFloat32 {
+                out.push("LIMEN_LIST_SORT({n}, float, Float32, w_lead_float((double)x), NULL, -1)")
+            }
         }
     }
     for t in maps {
-        match t {
-            TMap(k, _) => {
-                let _ = self.hash_prefix(k)
-            },
-            _ => {},
+        if let TMap(k, _) = t {
+            let _ = self.hash_prefix(k)
         }
     }
     for t in self.hash_tys {
@@ -4428,16 +4320,13 @@ fn type_defs(mut self: Cg) -> List[Str] {
         out.push("static uint64_t {n}_hash({ct} v);")
     }
     for t in maps {
-        match t {
-            TMap(k, v) => {
-                let vn = self.cname(v)
-                let vt = self.ctype(v)
-                let kn = self.cname(k)
-                let kt = self.ctype(k)
-                let n = self.cname(t)
-                out.push("LIMEN_MAP_FUNCS({n}, {kt}, {kn}, {vt}, {vn})")
-            },
-            _ => {},
+        if let TMap(k, v) = t {
+            let vn = self.cname(v)
+            let vt = self.ctype(v)
+            let kn = self.cname(k)
+            let kt = self.ctype(k)
+            let n = self.cname(t)
+            out.push("LIMEN_MAP_FUNCS({n}, {kt}, {kn}, {vt}, {vn})")
         }
     }
     // dup/drop/eq/show definitions
@@ -4461,7 +4350,7 @@ fn value_fns(mut self: Cg, t: types.Ty) -> List[Str] {
     match t {
         TArray(e, TLen(k)) => {
             let en = self.cname(e)
-            let each = |f: Str| if is_scalar(e) { [] } else { ["  for (int64_t i = 0; i < {k}; i++) {f};"] }
+            let each = |f: Str| if types.is_scalar(e) { [] } else { ["  for (int64_t i = 0; i < {k}; i++) {f};"] }
             out = out + ["static {ct} {n}_dup({ct} v) \{"] + each("v.a[i] = {en}_dup(v.a[i])") + ["  return v;\n}"]
             out = out + ["static void {n}_drop({ct} v) \{", "  (void)v;"] + each("{en}_drop(v.a[i])") + ["}"]
             out = out + ["static void {n}_share({ct} v) \{", "  (void)v;"] + each("{en}_share(v.a[i])") + ["}"]
@@ -4483,7 +4372,7 @@ fn value_fns(mut self: Cg, t: types.Ty) -> List[Str] {
                 for (k, v) in vs.with_index() {
                     out.push("    case {k}: \{")
                     for (i, pt) in v.1.with_index() {
-                        if !is_scalar(pt) {
+                        if !types.is_scalar(pt) {
                             let pn = self.cname(pt)
                             out.push("      v.u.v{k}.f{i} = {pn}_dup(v.u.v{k}.f{i});")
                         }
@@ -4498,7 +4387,7 @@ fn value_fns(mut self: Cg, t: types.Ty) -> List[Str] {
                 for (k, v) in vs.with_index() {
                     out.push("    case {k}: \{")
                     for (i, pt) in v.1.with_index() {
-                        if !is_scalar(pt) {
+                        if !types.is_scalar(pt) {
                             let pn = self.cname(pt)
                             out.push("      {pn}_drop(v->u.v{k}.f{i});")
                         }
@@ -4517,7 +4406,7 @@ fn value_fns(mut self: Cg, t: types.Ty) -> List[Str] {
                 for (k, v) in vs.with_index() {
                     out.push("    case {k}: \{")
                     for (i, pt) in v.1.with_index() {
-                        if !is_scalar(pt) {
+                        if !types.is_scalar(pt) {
                             let pn = self.cname(pt)
                             out.push("      {pn}_drop(v{acc}u.v{k}.f{i});")
                         }
@@ -4538,7 +4427,7 @@ fn value_fns(mut self: Cg, t: types.Ty) -> List[Str] {
             for (k, v) in vs.with_index() {
                 out.push("    case {k}: \{")
                 for (i, pt) in v.1.with_index() {
-                    if !is_scalar(pt) {
+                    if !types.is_scalar(pt) {
                         let pn = self.cname(pt)
                         out.push("      {pn}_share(v{acc}u.v{k}.f{i});")
                     }
@@ -4596,10 +4485,7 @@ fn value_fns(mut self: Cg, t: types.Ty) -> List[Str] {
             if boxed {
                 out = out + ["static void {n}_show(WBuf* b, {ct} v, bool top) \{", "  (void)top;"]
                 // a text in an error set prints without quotes, as alone
-                match vs.with_index().find(|x| ast.is_errors_name(head_name(t)) && x.1.1 == [TStr]) {
-                    Some((k, _)) => out.push("  if (top && v{acc}tag == {k}) \{ Str_show(b, v{acc}u.v{k}.f0, true); return; }"),
-                    None => {},
-                }
+                if let Some((k, _)) = vs.with_index().find(|x| ast.is_errors_name(head_name(t)) && x.1.1 == [TStr]) { out.push("  if (top && v{acc}tag == {k}) \{ Str_show(b, v{acc}u.v{k}.f0, true); return; }") }
                 out = out + ["  w_show(b, {n}_show_kids, v, 0);", "}"]
             }
         } else {
@@ -4607,7 +4493,7 @@ fn value_fns(mut self: Cg, t: types.Ty) -> List[Str] {
             let hides = lower.hides(self.ro, t)
             out.push("static {ct} {n}_dup({ct} v) \{")
             for (i, f) in fs.with_index() {
-                if !is_scalar(f.1) {
+                if !types.is_scalar(f.1) {
                     let fn_ = self.cname(f.1)
                     out.push("  v.f{i} = {fn_}_dup(v.f{i});")
                 }
@@ -4615,7 +4501,7 @@ fn value_fns(mut self: Cg, t: types.Ty) -> List[Str] {
             out.push("  return v;\n}")
             out = out + ["static void {n}_drop({ct} v) \{", "  (void)v;"]
             for (i, f) in fs.with_index() {
-                if !is_scalar(f.1) {
+                if !types.is_scalar(f.1) {
                     let fn_ = self.cname(f.1)
                     out.push("  {fn_}_drop(v.f{i});")
                 }
@@ -4623,7 +4509,7 @@ fn value_fns(mut self: Cg, t: types.Ty) -> List[Str] {
             out.push("}")
             out = out + ["static void {n}_share({ct} v) \{", "  (void)v;"]
             for (i, f) in fs.with_index() {
-                if !is_scalar(f.1) {
+                if !types.is_scalar(f.1) {
                     let fn_ = self.cname(f.1)
                     out.push("  {fn_}_share(v.f{i});")
                 }
@@ -4765,10 +4651,7 @@ fn flat_in(self: Cg, t: types.Ty, seen: List[Str], mut memo: Map[Str, Bool]) -> 
         TList(e) | TArray(e, _) => self.flat_in(e, seen, mut memo),
         TNamed(..) => {
             let n = show(t)
-            match memo.get(n) {
-                Some(b) => { return b },
-                None => {},
-            }
+            if let Some(b) = memo.get(n) { return b }
             if seen.contains(n) {
                 return false
             }
@@ -4970,19 +4853,16 @@ fn cmp_defs(mut self: Cg) -> List[Str] {
         out.push("}")
     }
     for t in self.sort_tys {
-        match t {
-            TList(e) => {
-                let cp = self.cmp_prefix(e)
-                let et = self.ctype(e)
-                let n = self.cname(t)
-                let (lead, text) = self.sort_lead(e)
-                let by = match e {
-                    TFixed(_, _) => "NULL",
-                    _ => "{n}_by",
-                }
-                out.push("LIMEN_LIST_SORT({n}, {et}, {cp}, {lead}, {by}, {text})")
-            },
-            _ => {},
+        if let TList(e) = t {
+            let cp = self.cmp_prefix(e)
+            let et = self.ctype(e)
+            let n = self.cname(t)
+            let (lead, text) = self.sort_lead(e)
+            let by = match e {
+                TFixed(_, _) => "NULL",
+                _ => "{n}_by",
+            }
+            out.push("LIMEN_LIST_SORT({n}, {et}, {cp}, {lead}, {by}, {text})")
         }
     }
     out
@@ -4990,7 +4870,7 @@ fn cmp_defs(mut self: Cg) -> List[Str] {
 
 // ---------- the program ----------
 
-// OCaml's `%S` of a root field's name: a plain identifier, quoted.
+// The name of a field of Root, a plain identifier, as a C string.
 fn quoted(s: Str) -> Str {
     "\"" + s + "\""
 }
@@ -5106,7 +4986,7 @@ fn program_of(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], p
         for what in ["drop", "share"] {
             envs.push("static void Env_{f.fname}_{what}(WClo* k) \{\n  struct Env_{f.fname}* e = (struct Env_{f.fname}*)k;\n  (void)e;\n")
             for (i, v) in f.captures.with_index() {
-                if !is_scalar(v.ty) {
+                if !types.is_scalar(v.ty) {
                     let n = c.cname(v.ty)
                     envs.push("  {n}_{what}(e->c{i});\n")
                 }
@@ -5133,8 +5013,8 @@ fn program_of(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], p
         let key = d.key
         let p = "((struct Dyn_{key}*)d)->val"
         dynbuf.push("struct Dyn_{key} \{ WDyn base; {ct} val; };\n")
-        dynbuf.push("static void Dyn_{key}_drop(WDyn* d) \{ {if is_scalar(d.ty) { "(void)d;" } else { "{cn}_drop({p});" }} }\n")
-        dynbuf.push("static void Dyn_{key}_share(WDyn* d) \{ {if is_scalar(d.ty) { "(void)d;" } else { "{cn}_share({p});" }} }\n")
+        dynbuf.push("static void Dyn_{key}_drop(WDyn* d) \{ {if types.is_scalar(d.ty) { "(void)d;" } else { "{cn}_drop({p});" }} }\n")
+        dynbuf.push("static void Dyn_{key}_share(WDyn* d) \{ {if types.is_scalar(d.ty) { "(void)d;" } else { "{cn}_share({p});" }} }\n")
         dynbuf.push("static void Dyn_{key}_show(WBuf* b, WDyn* d, bool top) \{ {cn}_show(b, {p}, top); }\n")
         for (k, m) in d.methods.with_index() {
             let mut params: List[Str] = []
@@ -5152,14 +5032,14 @@ fn program_of(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], p
                 dynbuf.push("static {rc} Dyn_{key}_m{k}({(["WDyn** d"] + params).join(", ")}) \{\n")
                 dynbuf.push("  if (!w_rc_unique(&(*d)->rc)) \{\n")
                 dynbuf.push("    struct Dyn_{key}* n_ = (struct Dyn_{key}*)w_alloc_k(sizeof(struct Dyn_{key}), WK_PLAIN);\n")
-                dynbuf.push("    n_->base.rc = 1; n_->base.vt = (*d)->vt; n_->val = {if is_scalar(d.ty) { q } else { "{cn}_dup({q})" }};\n")
+                dynbuf.push("    n_->base.rc = 1; n_->base.vt = (*d)->vt; n_->val = {if types.is_scalar(d.ty) { q } else { "{cn}_dup({q})" }};\n")
                 dynbuf.push("    w_set_kids(n_, w_dyn_kids);\n")
                 dynbuf.push("    Dyn_drop(*d);\n")
                 dynbuf.push("    *d = (WDyn*)n_;\n")
                 dynbuf.push("  }\n")
                 dynbuf.push("  return {m.fname}({(["&" + q] + args).join(", ")});\n}\n")
             } else {
-                let self_arg = if is_scalar(d.ty) { p } else { "{cn}_dup({p})" }
+                let self_arg = if types.is_scalar(d.ty) { p } else { "{cn}_dup({p})" }
                 let rc = c.ctype(m.ret)
                 dynbuf.push("static {rc} Dyn_{key}_m{k}({(["WDyn* d"] + params).join(", ")}) \{ return {m.fname}({([self_arg] + args).join(", ")}); }\n")
             }
@@ -5169,7 +5049,7 @@ fn program_of(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], p
     }
     let mut tasks: List[Str] = []
     for t in c.chan_tys {
-        if !is_scalar(t) {
+        if !types.is_scalar(t) {
             let ct = c.ctype(t)
             let n = c.cname(t)
             tasks.push("static void chdrop_{n}(void* p) \{ {n}_drop(*({ct}*)p); }\nstatic void chshare_{n}(void* p) \{ {n}_share(*({ct}*)p); }\n")
@@ -5177,7 +5057,7 @@ fn program_of(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], p
     }
     for t in c.task_tys {
         let mut share = ""
-        if !is_scalar(t) {
+        if !types.is_scalar(t) {
             let n0 = c.cname(t)
             share = "{n0}_share(r);"
         }
@@ -5264,7 +5144,7 @@ fn exports_c(mut self: Cg, prog: ir.Program) -> Str {
         for s in self.enc(mut x, f.ret, "r") {
             run.push("      " + s)
         }
-        if !is_scalar(f.ret) {
+        if !types.is_scalar(f.ret) {
             run.push("      {self.cname(f.ret)}_drop(r);")
         }
         run.push("      break; }")
@@ -5287,11 +5167,8 @@ fn dec(mut self: Cg, mut x: Crossing, t: types.Ty) -> Str {
         },
         _ => {},
     }
-    match t {
-        TFn(ps, r) => {
-            return self.dec_fn(mut x, ps, r)
-        },
-        _ => {},
+    if let TFn(ps, r) = t {
+        return self.dec_fn(mut x, ps, r)
     }
     let n = self.cname(t)
     let ct = self.ctype(t)
@@ -5379,7 +5256,7 @@ fn dec_fn(mut self: Cg, mut x: Crossing, ps: List[types.Ty], r: types.Ty) -> Str
     let mut b = ["WBuf b; buf_init(&b);", "WBuf* out = &b; (void)out;"]
     for (i, p) in ps.with_index() {
         b = b + self.enc(mut x, p, "a{i}")
-        b.push(if is_scalar(p) { "(void)a{i};" } else { "{self.cname(p)}_drop(a{i});" })
+        b.push(if types.is_scalar(p) { "(void)a{i};" } else { "{self.cname(p)}_drop(a{i});" })
     }
     b.push("WIn got; WIn* in = &got;")
     b.push("char* held = w_js_ask(f, &b, in);")
@@ -5399,7 +5276,7 @@ fn enc(mut self: Cg, mut x: Crossing, t: types.Ty, e: Str) -> List[Str] {
         TUnit => {
             return []
         },
-        _ if is_scalar(t) && !self.is_enum(t) && match t {
+        _ if types.is_scalar(t) && !self.is_enum(t) && match t {
             TNamed(..) | TArray(..) => false,
             _ => true,
         } => {
@@ -5591,29 +5468,26 @@ fn main_fn(mut self: Cg, prog: ir.Program) -> Str {
             m.push("  w_prof_start(w_prof_names_, w_prof_calls_, w_prof_samples_, {prog.fns.len() + 1});")
         }
         m = m + ["  w_run(wmain_entry_, NULL);", "  {ct} r_ = wmain_result_;"]
-        match rt {
-            TNamed("Result", [_, et]) => {
-                let te = self.tag_expr(rt, "r_")
-                m.push("  if ({te} == 1) \{")
-                m.push("    WBuf b_; buf_init(&b_); buf_puts(&b_, \"error: \");")
-                match et {
-                    TDyn("Error", []) => {
-                        // a `dyn Error` is reported by its message: method
-                        // 0 of its vtable
-                        let d = self.payload_expr(rt, "r_", 1, 0)
-                        m.push("    WStr* m_ = ((WStr* (*)(WDyn*))({d})->vt->m[0])({d});")
-                        m.push("    Str_show(&b_, m_, true); Str_drop(m_);")
-                    },
-                    _ => {
-                        let pe = self.payload_expr(rt, "r_", 1, 0)
-                        let en = self.cname(et)
-                        m.push("    {en}_show(&b_, {pe}, true);")
-                    },
-                }
-                m.push("    buf_puts(&b_, \"\\n\"); fflush(stdout); fwrite(b_.p, 1, (size_t)b_.len, stderr); return 1;")
-                m.push("  }")
-            },
-            _ => {},
+        if let TNamed("Result", [_, et]) = rt {
+            let te = self.tag_expr(rt, "r_")
+            m.push("  if ({te} == 1) \{")
+            m.push("    WBuf b_; buf_init(&b_); buf_puts(&b_, \"error: \");")
+            match et {
+                TDyn("Error", []) => {
+                    // a `dyn Error` is reported by its message: method
+                    // 0 of its vtable
+                    let d = self.payload_expr(rt, "r_", 1, 0)
+                    m.push("    WStr* m_ = ((WStr* (*)(WDyn*))({d})->vt->m[0])({d});")
+                    m.push("    Str_show(&b_, m_, true); Str_drop(m_);")
+                },
+                _ => {
+                    let pe = self.payload_expr(rt, "r_", 1, 0)
+                    let en = self.cname(et)
+                    m.push("    {en}_show(&b_, {pe}, true);")
+                },
+            }
+            m.push("    buf_puts(&b_, \"\\n\"); fflush(stdout); fwrite(b_.p, 1, (size_t)b_.len, stderr); return 1;")
+            m.push("  }")
         }
         // `main` returning Int (or Ok(Int)) chooses the exit status; the
         // OS keeps its low 8 bits
@@ -5626,7 +5500,7 @@ fn main_fn(mut self: Cg, prog: ir.Program) -> Str {
             _ => "0",
         }
         m.push("  int code_ = {code};")
-        if is_scalar(rt) {
+        if types.is_scalar(rt) {
             m.push("  (void)r_;")
         } else {
             let n = self.cname(rt)

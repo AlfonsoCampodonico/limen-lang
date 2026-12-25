@@ -1,7 +1,6 @@
-// Git dependencies, as src/package.ml has them (selfhost/choose.lmn says
-// which): each is cloned
-// with the `git` command into the cache, one directory per commit, without
-// its .git directory,
+// Git dependencies(selfhost/choose.lmn says which): each is cloned with the
+// `git` command into the cache, one directory per commit, without its .git
+// directory,
 //
 //     $LIMEN_CACHE (or $XDG_CACHE_HOME/limen, or ~/.cache/limen)
 //       git/<url-key>/<commit>/
@@ -14,10 +13,9 @@
 // The first load fetches a dependency; later ones use the locked commit and
 // check the cached files against the hash every time. Only a build writes
 // limen.lock (`write_lock`); check and caps read it. Errors are E0322
-// (fetch) and E0323 (lock), with the OCaml messages. Files are reached
-// through the Fs, git through the Exec: the cache must be inside what the
-// Fs grants, and git gets only the environment the Env grants (the routed
-// `limen` grants it all, so git sees what it would under the OCaml one).
+// (fetch) and E0323 (lock). Files are reached through the Fs, git through the
+// Exec: the cache must be inside what the Fs grants, and git gets only the
+// environment the Env grants (`limen` grants it all).
 use ast
 use diag
 use disk
@@ -52,7 +50,7 @@ pub fn header() -> Str {
     "# limen.lock: the exact version of each git dependency, and the C libraries of each trusted one, written by limen. Commit it.\n"
 }
 
-// The cache, as src/package.ml's cache_dir finds it.
+// The directory of the cache.
 pub fn cache_dir(self: Git) -> Str {
     if self.limen_cache != "" {
         return self.limen_cache
@@ -132,15 +130,12 @@ fn walk(fs: Fs, dir: Str, rel: Str, acc: Bytes) -> Result[Bytes, Str] {
     for n in names.sort() {
         let r = if rel == "" { n } else { rel + "/" + n }
         let p = paths.concat(dir, r)
-        match fs.read_link(p) {
-            Ok(target) => {
-                b.push_all(("L " + r).to_bytes())
-                b.push(0)
-                b.push_all(target.to_bytes())
-                b.push(0)
-                continue
-            },
-            Err(_) => {},
+        if let Ok(target) = fs.read_link(p) {
+            b.push_all(("L " + r).to_bytes())
+            b.push(0)
+            b.push_all(target.to_bytes())
+            b.push(0)
+            continue
         }
         if fs.is_dir(p) {
             if n != ".git" {

@@ -1,9 +1,9 @@
 // Built-in methods of List and Map written in Limen. Every file sees them,
-// like the methods in SPEC.md section 11 that are written in OCaml and C.
-// They never panic, so a panic location never points in here.
-// Plain Limen: no destructuring (it is expanded when modules load, and this
-// file is not a module), and every method is generic, so a program only
-// compiles the ones it calls.
+// like the methods in SPEC.md section 11 that are written in C. They never
+// panic, so a panic location never points in here. Plain Limen: no
+// destructuring (it is expanded when modules load, and this file is not a
+// module), and every method is generic, so a program only compiles the ones
+// it calls.
 
 // ---------- List: tests and searches ----------
 
@@ -488,7 +488,7 @@ fn to_list[T](self: Iter[T]) -> List[T] {
 }
 
 // ---------- Format specs ----------
-// What `"{x:spec}"` calls (src/fmtspec.ml). These are not methods: the
+// What `"{x:spec}"` calls (selfhost/fmtspec.lmn). These are not methods: the
 // compiler names them `$fmt_pad` and so on, which no program can write.
 
 // `n` in base 2, 8 or 16, for `kind` "b", "o", "x" or "X". `unsigned`

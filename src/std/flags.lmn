@@ -442,11 +442,8 @@ fn flag_left(f: Flag) -> Str {
 
 fn flag_right(f: Flag) -> Str {
     let mut s = f.help
-    match f.default {
-        Some(d) => {
-            s = s + " (default: {d})"
-        },
-        None => (),
+    if let Some(d) = f.default {
+        s = s + " (default: {d})"
     }
     if f.required {
         s = s + " (required)"

@@ -1,9 +1,8 @@
-// Two ways the OCaml compiler writes a Float, which the Limen one must
-// write the same: `%h` (hexadecimal, exact), used by the tree dumps that
-// compare the parsers, and `%g` (six significant digits), used in error
-// messages. Limen has no format strings and no access to a Float's bits,
-// so both take the number apart with arithmetic that is exact: scaling by
-// two, and integer digits.
+// Two ways the compiler writes a Float: C's `%h` (hexadecimal, exact), used
+// in the C it generates, and `%g` (six significant digits), used in error
+// messages. Limen has no format strings and no access to a Float's bits, so
+// both take the number apart with arithmetic that is exact: scaling by two,
+// and integer digits.
 
 fn is_infinite(x: Float) -> Bool {
     x != 0.0 && x == x * 2.0
@@ -61,8 +60,8 @@ fn hex_digit(d: Int) -> Str {
     "0123456789abcdef".slice(d, d + 1)
 }
 
-// `x` as OCaml's `%h` writes it: `0x1.8p+0` for 1.5, with the fraction's
-// trailing zeros left out; `0x0.<fraction>p-1022` for a subnormal number.
+// `x` in hexadecimal: `0x1.8p+0` for 1.5, with the fraction's trailing zeros
+// left out; `0x0.<fraction>p-1022` for a subnormal number.
 pub fn hex(x: Float) -> Str {
     if x != x {
         return "nan"
@@ -224,9 +223,9 @@ fn trim_fraction(s: Str) -> Str {
     s.slice(0, end)
 }
 
-// `x` as C's `%g` writes it (OCaml's Printf passes it to C): six significant
-// digits, trailing zeros dropped, and an exponent when the number is below
-// 1e-4 or has more than six digits before the point.
+// `x` as C's `%g` writes it: six significant digits, trailing zeros dropped,
+// and an exponent when the number is below 1e-4 or has more than six digits
+// before the point.
 pub fn general(x: Float) -> Str {
     if x != x {
         return "nan"

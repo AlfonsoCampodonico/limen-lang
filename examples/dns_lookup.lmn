@@ -16,14 +16,10 @@ fn lookup(dns: UdpConn, clock: Clock, rand: Rand, name: Str) -> Result[List[Str]
     for _ in 0..<3 {
         let id = rand.int(0, 65535)
         dns.send(query(id, name))?
-        match dns.recv_within(clock, 2s) {
-            Ok(reply) => match addresses(reply, id) {
-                Some(found) => {
-                    return Ok(found)
-                },
-                None => {},
-            },
-            Err(_) => {},
+        if let Ok(reply) = dns.recv_within(clock, 2s) {
+            if let Some(found) = addresses(reply, id) {
+                return Ok(found)
+            }
         }
     }
     Err(Failed("no answer for {name}"))

@@ -78,28 +78,7 @@ warning[L0001]: `left_over` is never used
    |         ^^^^^^^^^
   = help: name it `_left_over`, or remove it
 
-warning[L0006]: this `match` is what `if let` says
-  --> <std>/json.lmn:594:9
-     |
- 594 |         match t.s.slice(i, j).parse_int() {
-     |         ^^^^^
-  = help: write `if let Some(n) = t.s.slice(i, j).parse_int() { ... }`
-
-warning[L0006]: this `match` is what `if let` says
-  --> <std>/json.lmn:815:9
-     |
- 815 |         match f {
-     |         ^^^^^
-  = help: write `if let Some(x) = f { ... }`
-
-warning[L0006]: this `match` is what `if let` says
-  --> <std>/json.lmn:944:9
-     |
- 944 |         match values[i] {
-     |         ^^^^^
-  = help: write `if let Some(v) = values[i] { ... }`
-
-5 warnings
+2 warnings
 $ limen lint --fix result.lmn
 warning[L0002]: this `Result` is never used, so an error in it goes unseen
   --> result.lmn:11:5

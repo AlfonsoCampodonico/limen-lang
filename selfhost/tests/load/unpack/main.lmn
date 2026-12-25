@@ -1,5 +1,5 @@
 // tuple patterns become plain lets through temporaries, numbered in the
-// order the OCaml loader meets them (an if's else before its then)
+// order the loader meets them (an if's else before its then)
 fn pairs() -> List[(Int, (Str, Bool))] {
     [(1, ("a", true))]
 }

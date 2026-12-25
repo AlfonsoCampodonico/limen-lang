@@ -134,10 +134,7 @@ fn join(mut self: Live, next: List[Int], w: Int, i: Int) {
 fn call_reads(c: lir.CallInfo) -> List[Int] {
     let mut out: List[Int] = []
     for a in c.args {
-        match a.src {
-            SReg(v) => out.push(v),
-            _ => {},
-        }
+        if let SReg(v) = a.src { out.push(v) }
     }
     if c.target >= 0 {
         out.push(c.target)
@@ -159,24 +156,18 @@ fn taken(n: lir.Ins, arm: Bool) -> List[Int] {
 
 // The registers an instruction reads.
 fn reads(f: lir.Fun, s: lir.Ins, mut out: List[Int]) {
-    match s.op {
-        OCall | OCold | ORet => {
-            for a in f.calls[s.e].args {
-                match a.src {
-                    SReg(v) => out.push(v),
-                    _ => {},
-                }
+    if let OCall | OCold | ORet = s.op {
+        for a in f.calls[s.e].args {
+            if let SReg(v) = a.src { out.push(v) }
+        }
+        if f.calls[s.e].target >= 0 {
+            out.push(f.calls[s.e].target)
+        }
+        for k in f.calls[s.e].kept {
+            for v in k.words {
+                out.push(v)
             }
-            if f.calls[s.e].target >= 0 {
-                out.push(f.calls[s.e].target)
-            }
-            for k in f.calls[s.e].kept {
-                for v in k.words {
-                    out.push(v)
-                }
-            }
-        },
-        _ => {},
+        }
     }
     if s.a >= 0 {
         out.push(s.a)
@@ -231,11 +222,8 @@ fn tops(f: lir.Fun, words: Int, writes: List[Int]) -> Map[Int, List[Int]] {
                     now = empty
                 }
                 for p in f.calls[s.e].rets {
-                    match p.src {
-                        SReg(v) => {
-                            now[v >> 6] = now[v >> 6] & (-1 - (1 << (v & 63)))
-                        },
-                        _ => {},
+                    if let SReg(v) = p.src {
+                        now[v >> 6] = now[v >> 6] & (-1 - (1 << (v & 63)))
                     }
                 }
             },
@@ -350,26 +338,20 @@ pub fn allocate(mut f: lir.Fun, m: Machine) -> Places {
             OCall | OEntry | ORet | OCold => {
                 let c = f.calls[i.e]
                 for p in c.args {
-                    match p.src {
-                        SReg(v) => {
-                            if i.op != OCold {
-                                weight[v] = weight[v] + unit
-                                near[v].push(-1 - p.reg)
-                            }
-                        },
-                        _ => {},
+                    if let SReg(v) = p.src {
+                        if i.op != OCold {
+                            weight[v] = weight[v] + unit
+                            near[v].push(-1 - p.reg)
+                        }
                     }
                 }
                 for p in c.rets {
-                    match p.src {
-                        SReg(v) => {
-                            writes[v] = writes[v] + 1
-                            if i.op != OCold {
-                                weight[v] = weight[v] + unit
-                                near[v].push(-1 - p.reg)
-                            }
-                        },
-                        _ => {},
+                    if let SReg(v) = p.src {
+                        writes[v] = writes[v] + 1
+                        if i.op != OCold {
+                            weight[v] = weight[v] + unit
+                            near[v].push(-1 - p.reg)
+                        }
                     }
                 }
             },
@@ -436,13 +418,10 @@ pub fn allocate(mut f: lir.Fun, m: Machine) -> Places {
                     Some(x) => Some(x),
                     None => top_live.get(s.e),
                 }
-                match there {
-                    Some(next) => {
-                        for w in 0..<words {
-                            l.join(next, w, i)
-                        }
-                    },
-                    None => {},
+                if let Some(next) = there {
+                    for w in 0..<words {
+                        l.join(next, w, i)
+                    }
                 }
             },
             ORet => l.become(empty, i),
@@ -452,10 +431,7 @@ pub fn allocate(mut f: lir.Fun, m: Machine) -> Places {
         match s.op {
             OCall | OEntry => {
                 for p in f.calls[s.e].rets {
-                    match p.src {
-                        SReg(v) => l.write(v, 4 * i + 2),
-                        _ => {},
-                    }
+                    if let SReg(v) = p.src { l.write(v, 4 * i + 2) }
                 }
             },
             // what it writes it may also leave
@@ -466,15 +442,12 @@ pub fn allocate(mut f: lir.Fun, m: Machine) -> Places {
                 l.write(s.d, 4 * i + 2)
             },
         }
-        match s.op {
-            OCall | OCold => {
-                for k in f.calls[s.e].kept {
-                    for v in k.words {
-                        l.read(v, 4 * i + 2)
-                    }
+        if let OCall | OCold = s.op {
+            for k in f.calls[s.e].kept {
+                for v in k.words {
+                    l.read(v, 4 * i + 2)
                 }
-            },
-            _ => {},
+            }
         }
         match s.op {
             OCall => {
@@ -488,13 +461,10 @@ pub fn allocate(mut f: lir.Fun, m: Machine) -> Places {
                 }
             },
         }
-        match s.op {
-            OCall | OCold | ORet => {
-                for v in call_reads(f.calls[s.e]) {
-                    l.read(v, 4 * i + 1)
-                }
-            },
-            _ => {},
+        if let OCall | OCold | ORet = s.op {
+            for v in call_reads(f.calls[s.e]) {
+                l.read(v, 4 * i + 1)
+            }
         }
         if s.a >= 0 {
             l.read(s.a, 4 * i + 1)
@@ -518,17 +488,14 @@ pub fn allocate(mut f: lir.Fun, m: Machine) -> Places {
         if d == a || l.ranges[d].is_empty() || l.ranges[a].is_empty() {
             continue
         }
-        match joined(l.ranges[d], l.ranges[a]) {
-            Some(rs) => {
-                one[d] = a
-                l.ranges[a] = rs
-                l.ranges[d] = []
-                weight[a] = weight[a] + weight[d]
-                for h in near[d] {
-                    near[a].push(h)
-                }
-            },
-            None => {},
+        if let Some(rs) = joined(l.ranges[d], l.ranges[a]) {
+            one[d] = a
+            l.ranges[a] = rs
+            l.ranges[d] = []
+            weight[a] = weight[a] + weight[d]
+            for h in near[d] {
+                near[a].push(h)
+            }
         }
     }
     // the most used for its length first

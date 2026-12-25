@@ -1,7 +1,6 @@
-// Type-checking a loaded program, as src/check.ml's check_program does it:
-// the declarations first (types, then fields and variants, then function
-// signatures), then every function body (selfhost/checker.lmn), then the
-// problems in order of position.
+// Type-checking a loaded program: the declarations first (types, then fields
+// and variants, then function signatures), then every function body
+// (selfhost/checker.lmn), then the problems in order of position.
 //
 // The result is the program's items as the checker rewrote them, each
 // expression's type and type arguments (in the State, by id), the
@@ -13,8 +12,8 @@ use deriving
 use diag
 use env
 use exports
-use exhaust
 use ffi
+use loader
 use par
 use phases
 use platforms
@@ -32,6 +31,8 @@ pub struct Checked {
     pub diags: List[diag.Diag],
     // what was learned of every expression
     pub state: env.State,
+    // the part of it found in the bodies of each file
+    pub parts: Map[Int, env.State],
     // what each of the program's functions can do
     pub infos: List[FnInfo],
     // the declarations, for the backend: interfaces' methods, fields,
@@ -98,11 +99,8 @@ struct Decls {
 fn makers(mut cx: env.Cx, items: List[ast.Item]) {
     let mut declared: Map[Str, Int] = map()
     for i in items {
-        match i {
-            IStruct(s) => {
-                declared[s.name] = s.span.file
-            },
-            _ => {},
+        if let IStruct(s) = i {
+            declared[s.name] = s.span.file
         }
     }
     for i in items {
@@ -118,12 +116,9 @@ fn makers(mut cx: env.Cx, items: List[ast.Item]) {
                 continue
             },
         }
-        match ret {
-            TyName(n, _) if declared.get(n) == Some(d.span.file) => {
-                let call = d.name + if d.params.is_empty() { "()" } else { "(...)" }
-                cx.makers[n] = (cx.makers.get(n) ?? []) + [call]
-            },
-            _ => {},
+        if let TyName(n, _) = ret && declared.get(n) == Some(d.span.file) {
+            let call = d.name + if d.params.is_empty() { "()" } else { "(...)" }
+            cx.makers[n] = (cx.makers.get(n) ?? []) + [call]
         }
     }
 }
@@ -133,79 +128,66 @@ fn makers(mut cx: env.Cx, items: List[ast.Item]) {
 // that is goes in `cx.refined`.
 fn refined_types(mut cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
     for i in items {
-        match i {
-            IType(a) => match a.refine {
-                Some(r) => {
-                    let before = st.diags.len()
-                    let base = match a.body.desc {
-                        TyName(n, []) => match n {
-                            "Int" | "Int64" => Some(TInt),
-                            "Str" => Some(TStr),
-                            _ => types.fixed_of_name(n),
-                        },
-                        _ => None,
-                    }
-                    let bad = |m: Str| diag.error("E0141", r.span, m)
-                    match base {
-                        None => {
-                            let m = match a.body.desc {
-                                TyName(n, []) => "a refined type is an integer type or `Str` with a range, not `{env.short(n)}`",
-                                _ => "a refined type is an integer type or `Str` with a range",
+        if let IType(a) = i {
+            if let Some(r) = a.refine {
+                let before = st.diags.len()
+                let base = match a.body.desc {
+                    TyName(n, []) => match n {
+                        "Int" | "Int64" => Some(TInt),
+                        "Str" => Some(TStr),
+                        _ => types.fixed_of_name(n),
+                    },
+                    _ => None,
+                }
+                let bad = |m: Str| diag.error("E0141", r.span, m)
+                match base {
+                    None => {
+                        let m = match a.body.desc {
+                            TyName(n, []) => "a refined type is an integer type or `Str` with a range, not `{env.short(n)}`",
+                            _ => "a refined type is an integer type or `Str` with a range",
+                        }
+                        st.report(diag.error("E0141", a.body.span, m).note("write `type Port = Int where 1..=65535`, or `type Label = Str where len 1..=63`"))
+                    },
+                    Some(b) => {
+                        if !a.generics.is_empty() {
+                            st.report(diag.error("E0141", a.span, "a refined type has no type parameters, but `{env.short(a.name)}` has some"))
+                        }
+                        match (b, r.pattern) {
+                            (TInt, Some(_)) | (TFixed(_, _), Some(_)) => {
+                                let shown = st.show(b)
+                                st.report(bad("`matches` refines a `Str`; an integer type is refined by its value: `{shown} where 1..=65535`"))
+                            },
+                            (TStr, Some((p, _))) => if let Err(m) = regex.compile(p) { st.report(bad("`{p}` is not a pattern: {m}").note("the pattern is a regular expression of the standard library's `regex` module")) },
+                            _ => {},
+                        }
+                        match (b, r.len) {
+                            (TStr, false) if r.pattern.is_some() && r.lo.is_none() && r.hi.is_none() => {},
+                            (TStr, false) => st.report(bad("a `Str` is refined by its length or a pattern: `Str where len 1..=63`, `Str where matches \"[a-z]+\"`")),
+                            (TInt, true) | (TFixed(_, _), true) if r.pattern.is_none() => {
+                                let shown = st.show(b)
+                                st.report(bad("`len` refines a `Str`; an integer type is refined by its value: `{shown} where 1..=65535`"))
+                            },
+                            _ => {},
+                        }
+                        if let (Some(l), Some(h)) = (r.lo, r.hi) && l > h {
+                            st.report(bad("the range `{ast.range_text(r)}` holds no values").note("write the smaller end first"))
+                        }
+                        if let TFixed(sg, bits) = b {
+                            for v in [r.lo, r.hi] {
+                                if let Some(v) = v && !checker.fixed_fits(sg, bits, v) {
+                                    st.report(bad(checker.does_not_fit("{v}", sg, bits)))
+                                }
                             }
-                            st.report(diag.error("E0141", a.body.span, m).note("write `type Port = Int where 1..=65535`, or `type Label = Str where len 1..=63`"))
-                        },
-                        Some(b) => {
-                            if !a.generics.is_empty() {
-                                st.report(diag.error("E0141", a.span, "a refined type has no type parameters, but `{env.short(a.name)}` has some"))
-                            }
-                            match (b, r.pattern) {
-                                (TInt, Some(_)) | (TFixed(_, _), Some(_)) => {
-                                    let shown = st.show(b)
-                                    st.report(bad("`matches` refines a `Str`; an integer type is refined by its value: `{shown} where 1..=65535`"))
-                                },
-                                (TStr, Some((p, _))) => match regex.compile(p) {
-                                    Ok(_) => {},
-                                    Err(m) => st.report(bad("`{p}` is not a pattern: {m}").note("the pattern is a regular expression of the standard library's `regex` module")),
-                                },
-                                _ => {},
-                            }
-                            match (b, r.len) {
-                                (TStr, false) if r.pattern.is_some() && r.lo.is_none() && r.hi.is_none() => {},
-                                (TStr, false) => st.report(bad("a `Str` is refined by its length or a pattern: `Str where len 1..=63`, `Str where matches \"[a-z]+\"`")),
-                                (TInt, true) | (TFixed(_, _), true) if r.pattern.is_none() => {
-                                    let shown = st.show(b)
-                                    st.report(bad("`len` refines a `Str`; an integer type is refined by its value: `{shown} where 1..=65535`"))
-                                },
-                                _ => {},
-                            }
-                            match (r.lo, r.hi) {
-                                (Some(l), Some(h)) if l > h => st.report(bad("the range `{ast.range_text(r)}` holds no values").note("write the smaller end first")),
-                                _ => {},
-                            }
-                            match b {
-                                TFixed(sg, bits) => {
-                                    for v in [r.lo, r.hi] {
-                                        match v {
-                                            Some(v) if !checker.fixed_fits(sg, bits, v) => st.report(bad(checker.does_not_fit("{v}", sg, bits))),
-                                            _ => {},
-                                        }
-                                    }
-                                },
-                                _ => {},
-                            }
-                            match r.lo {
-                                Some(l) if r.len && l < 0 => st.report(bad("a length is never negative")),
-                                _ => {},
-                            }
-                            if st.diags.len() == before {
-                                cx.refined[a.name] = (b, r)
-                            }
-                        },
-                    }
-                },
-                None => {},
-            },
-            _ => {},
+                        }
+                        if let Some(l) = r.lo && r.len && l < 0 {
+                            st.report(bad("a length is never negative"))
+                        }
+                        if st.diags.len() == before {
+                            cx.refined[a.name] = (b, r)
+                        }
+                    },
+                }
+            }
         }
     }
 }
@@ -236,64 +218,60 @@ fn keeps_refined_fn(cx: env.Cx, items: List[ast.Item], i: ast.Item) -> Bool {
     }
 }
 
-// `items` are the loaded program's items, `files` its files, `next_id` the
-// first id free for new expressions, `methods` the text of
-// src/std/methods.lmn, `forwarders` the methods struct embedding added,
-// `outside` the modules of the program's dependencies.
-pub fn check_program(items: List[ast.Item], files: List[diag.Source], next_id: Int, methods: Str, forwarders: List[Str], outside: List[Str]) -> Checked {
-    check_program_timed(None, "check", items, files, next_id, methods, forwarders, outside)
+// How much of a program to check, and how. `everything()` is the whole of
+// it; the other callers change what they need.
+pub struct How {
+    // says how long the phases take, as `name`: `check`, or `recheck` for
+    // the second check of a program
+    pub tm: Option[phases.Timer],
+    // the bodies are checked on every core. What is found is the same.
+    pub tasks: Bool,
+    // for the language server while the user types: every declaration, and
+    // the bodies of this file alone, which is all its diagnostics, hovers
+    // and tokens need. `Checked.infos` is empty.
+    pub only: Option[Int],
+    // the files whose functions without type parameters keep their bodies
+    // unchecked: an earlier build checked them as they are, against the same
+    // declarations, and its objects stand for them
+    pub skip: Map[Int, Bool],
+    // the built-in methods those bodies called, checked as if called
+    pub used: List[Str],
+    // the program was right already and has derive.lmn's conversions now,
+    // which do not see units
+    pub written: Bool,
+    // what `written`'s first check found in the files that are as they were
+    pub kept: Map[Int, env.State],
+    // for some modules of a whole program (loader.load_part): the enums of
+    // the whole program that have each variant (env.Cx.owners). Only the
+    // bodies that are not in `skip` are checked: not those with type
+    // parameters elsewhere, nor the built-in methods they call.
+    // `Checked.infos` is empty.
+    pub owners: Option[List[(Str, List[Str])]],
+    // with `owners`, checks those too, and the short bodies: a release build
+    // has copies of them in each module that calls them
+    pub copies: Bool,
 }
 
-// `check_program`, saying how long its phases took when there is a Timer
-// (selfhost/phases.lmn): `name` is `check`, or `recheck` for the second
-// check of a program.
-pub fn check_program_timed(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: List[diag.Source], next_id: Int, methods: Str, forwarders: List[Str], outside: List[Str]) -> Checked {
-    checking(tm, name, items, files, next_id, methods, forwarders, outside, None, map(), [])
+pub fn everything() -> How {
+    How { tm: None, tasks: false, only: None, skip: map(), used: [], written: false, kept: map(), owners: None, copies: false }
 }
 
-// `check_program_timed` for a development build that keeps what earlier
-// builds checked: the bodies of the functions without type parameters in
-// the files `skip` are not checked (an earlier build checked them as they
-// are, against the same declarations, and its objects stand for them), and
-// the built-in methods those bodies called, `used`, are checked as if
-// called. `tasks`: whether the bodies are checked on every core. `written`:
-// whether the program was right already and has derive.lmn's conversions
-// now, which do not see units.
-pub fn check_program_skipping(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: List[diag.Source], next_id: Int, methods: Str, forwarders: List[Str], outside: List[Str], skip: Map[Int, Bool], used: List[Str], tasks: Bool = false, written: Bool = false) -> Checked {
-    checking(tm, name, items, files, next_id, methods, forwarders, outside, None, skip, used, tasks, written)
-}
-
-// The program `items`, some modules of a whole one (loader.load_part),
-// checked as `check_program_skipping` does, but with only the bodies that
-// are not in the files `skip`: not those with type parameters elsewhere, nor
-// the built-in methods they call. `Checked.infos` is empty. `owners`: the
-// enums of the whole program that have each variant (env.Cx.owners). With
-// `copies` those are checked too, and the short bodies: a release build has
-// copies of them in each module that calls them. `written`: as for
-// `check_program_skipping`.
-pub fn check_part(tm: Option[phases.Timer], items: List[ast.Item], files: List[diag.Source], next_id: Int, methods: Str, forwarders: List[Str], outside: List[Str], skip: Map[Int, Bool], owners: List[(Str, List[Str])], copies: Bool, written: Bool) -> Checked {
-    checking(tm, if written { "recheck" } else { "check" }, items, files, next_id, methods, forwarders, outside, None, skip, [], true, written, Some(owners), copies)
-}
-
-// `check_program` for the language server while the user types: every
-// declaration, and the bodies of file `only` alone, which is all its
-// diagnostics, hovers and tokens need. What a body's checking adds to the
-// whole program (the other files' problems, `Checked.infos`) is left out.
-pub fn check_file(tm: Option[phases.Timer], items: List[ast.Item], files: List[diag.Source], next_id: Int, methods: Str, forwarders: List[Str], outside: List[Str], only: Int) -> Checked {
-    checking(tm, "check", items, files, next_id, methods, forwarders, outside, Some(only), map(), [])
-}
-
-fn checking(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: List[diag.Source], next_id: Int, methods: Str, forwarders: List[Str], outside: List[Str], only: Option[Int], skip: Map[Int, Bool], used: List[Str], tasks: Bool = false, written: Bool = false, owners: Option[List[(Str, List[Str])]] = None, copies: Bool = false) -> Checked {
+// Checks the loaded program `p`. `methods` is the text of
+// src/std/methods.lmn.
+pub fn check(p: loader.Program, methods: Str, how: How) -> Checked {
+    let (items, files, tm) = (p.items, p.files, how.tm)
+    let (skip, owners) = (how.skip, how.owners)
+    let name = if how.written { "recheck" } else { "check" }
     let t0 = phases.now(tm)
-    let brief = only.is_some() || owners.is_some()
+    let brief = how.only.is_some() || owners.is_some()
     let prelude_file = files.len()
     let methods_file = prelude_file + 1
     let files = files + [diag.Source { path: prelude.file_name(), text: prelude.text() }, diag.Source { path: prelude.methods_name(), text: methods }]
-    let (pre, next_id) = prelude.items(prelude_file, methods, methods_file, next_id)
+    let (pre, next_id) = prelude.items(prelude_file, methods, methods_file, p.next_id)
     let pre = if items.any(is_named_builtin) { rewrite_with(builtin_calls(pre), pre) } else { pre }
     // a method is for its type's platforms, unless it says (SPEC 4, Platforms)
     let items = platforms.inherit(items)
-    let mut cx = env.empty_cx(files, prelude_file, methods_file, forwarders, outside)
+    let mut cx = env.empty_cx(files, prelude_file, methods_file, p.forwarders, p.packages.map(|x| x.0))
     let builtin_items = pre.filter(|i| item_file(i) == methods_file)
     for tn in ["Int", "Float", "Bool", "Str", "Bytes", "List", "Map", "Option", "Result", "IoError", "Iter"] {
         cx.builtin_names[tn] = prelude.method_names(builtin_items, tn)
@@ -327,7 +305,7 @@ fn checking(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: L
     }
     makers(mut cx, items)
     let mut st = env.start(next_id)
-    st.subst.loose = written
+    st.subst.loose = how.written
     // refined types, `type Port = Int where 1..=65535`; the functions
     // written for one that is not one are not checked: its declaration's
     // error says what is wrong
@@ -380,18 +358,26 @@ fn checking(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: L
     // the bodies; the built-in methods written in Limen only when called,
     // with those they call
     let builtin = |f: Fn| f.decl.span.file == methods_file
-    let wanted = |f: Fn| match only {
+    let wanted = |f: Fn| match how.only {
         Some(k) => f.decl.span.file == k,
-        None if owners.is_some() && !copies => !skip.contains(f.decl.span.file),
+        None if owners.is_some() && !how.copies => !skip.contains(f.decl.span.file),
         None => !skip.contains(f.decl.span.file) || !f.decl.generics.is_empty() || ast.short(f.decl.body.span),
     }
     let bodies = sigs.filter(|f| f.decl.foreign.is_none() && !builtin(f) && wanted(f))
-    let files_of = if tasks { by_file(bodies) } else { [] }
-    if files_of.len() > 1 {
+    let mut parts: Map[Int, env.State] = map()
+    if how.only.is_some() {
+        for f in bodies {
+            check_one(cx, mut st, mut ds, f)
+        }
+    } else {
         // each file's on its own (a function's body tells nothing about
         // another's), then what they found put together, in order
+        let files_of = by_file(bodies)
         let start = st
-        let parts = par.tasks(files_of.with_index(), |x| {
+        let found = par.tasks(files_of, |x| {
+            if let Some(before) = how.kept.get(x.0) {
+                return before
+            }
             let mut st = start.apart(x.0 + 1)
             let mut ds = ds
             for f in x.1 {
@@ -399,20 +385,20 @@ fn checking(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: L
             }
             st.settle()
             st
-        })
-        for p in parts {
-            st.join(p)
-        }
-    } else {
-        for f in bodies {
-            check_one(cx, mut st, mut ds, f)
+        }, how.tasks)
+        for (x, part) in files_of.zip(found) {
+            st.join(part)
+            // the prelude's expressions have other ids in the next check
+            if x.0 != prelude_file {
+                parts[x.0] = part
+            }
         }
     }
-    for u in used {
+    for u in how.used {
         st.used[u] = true
     }
     let mut checked: List[Str] = []
-    while owners.is_none() || copies {
+    while owners.is_none() || how.copies {
         let todo = sigs.filter(|f| builtin(f) && st.used.contains(f.decl.name) && !checked.contains(f.decl.name))
         if todo.is_empty() {
             break
@@ -443,14 +429,11 @@ fn checking(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: L
             TFn(..) => true,
             _ => !st.subst.has_fn(t),
         })
-        match st.cb_uses.get(f.decl.name) {
-            Some((false, passes)) if !fns.is_empty() && st.authority_of(f.sig.params).is_empty() && f.decl.bounds.is_empty() && plain && !f.sig.params.any(|t| st.subst.has_chan(t)) && !f.decl.params.zip(f.sig.params).any(|x| x.0.mutable && match st.subst.repr(x.1) {
-                TFn(..) => true,
-                _ => false,
-            }) => {
-                cond[f.decl.name] = (fns, passes)
-            },
-            _ => {},
+        if let Some((false, passes)) = st.cb_uses.get(f.decl.name) && !fns.is_empty() && st.authority_of(f.sig.params).is_empty() && f.decl.bounds.is_empty() && plain && !f.sig.params.any(|t| st.subst.has_chan(t)) && !f.decl.params.zip(f.sig.params).any(|x| x.0.mutable && match st.subst.repr(x.1) {
+            TFn(..) => true,
+            _ => false,
+        }) {
+            cond[f.decl.name] = (fns, passes)
         }
     }
     let mut changed = true
@@ -498,28 +481,28 @@ fn checking(tm: Option[phases.Timer], name: Str, items: List[ast.Item], files: L
     let infos = if brief { [] } else { reported.map(|f| fn_info(cx, st, f, cond.get(f.decl.name).map(|c| c.0) ?? [], libs.get(f.decl.name) ?? [])) }
     let rw = st.rewrites
     // a check of one file rewrote only its bodies
-    let rewrite = |i: ast.Item| match only {
+    let rewrite = |i: ast.Item| match how.only {
         Some(k) if item_file(i) != k => i,
         // a body left unchecked is left as it is
         None if !skip.is_empty() && skip.contains(item_file(i)) && !always_checked(i) => i,
         _ => rewritten_item(rw, i),
     }
-    let done = Checked { items: par.map(loaded, rewrite, tasks), diags: in_order(cx, st.diags), state: st, infos, cx, prelude: pre.map(|i| rewritten_item(rw, i)) }
+    let done = Checked { items: par.map(loaded, rewrite, how.tasks), diags: in_order(cx, st.diags), state: st, parts, infos, cx, prelude: pre.map(|i| rewritten_item(rw, i)) }
     let _ = phases.mark(tm, name + ": summary", t0)
     done
 }
 
 // `fs` by file, the files in the order they first come.
-fn by_file(fs: List[Fn]) -> List[List[Fn]] {
+fn by_file(fs: List[Fn]) -> List[(Int, List[Fn])] {
     let mut at: Map[Int, Int] = map()
-    let mut out: List[List[Fn]] = []
+    let mut out: List[(Int, List[Fn])] = []
     for f in fs {
         let k = f.decl.span.file
         match at.get(k) {
-            Some(i) => out[i].push(f),
+            Some(i) => out[i].1.push(f),
             None => {
                 at[k] = out.len()
-                out.push([f])
+                out.push((k, [f]))
             },
         }
     }
@@ -582,13 +565,10 @@ fn check_growing_calls(cx: env.Cx, mut st: env.State) {
                 for k in env.keys_in_order(cx.fns).filter(|k| k.ends_with("::" + m)) {
                     let s = cx.fns[k]
                     if !s.gen.is_empty() && !s.params.is_empty() {
-                        match receiver_links(st, s.params[0], r) {
-                            Some(l) => {
-                                for (h, p, w) in l {
-                                    edges.push(((caller, p), (k, h), w, sp, r))
-                                }
-                            },
-                            None => {},
+                        if let Some(l) = receiver_links(st, s.params[0], r) {
+                            for (h, p, w) in l {
+                                edges.push(((caller, p), (k, h), w, sp, r))
+                            }
                         }
                     }
                 }
@@ -769,11 +749,8 @@ fn refuse_compared_params(cx: env.Cx, mut st: env.State) {
         for (caller, _, g, inst) in uses {
             let mut more: List[Str] = []
             for p in st.compares.get(g) ?? [] {
-                match inst.find(|x| x.0 == p) {
-                    Some((_, t)) => {
-                        more = params_in(st, more, t)
-                    },
-                    None => {},
+                if let Some((_, t)) = inst.find(|x| x.0 == p) {
+                    more = params_in(st, more, t)
                 }
             }
             let have = st.compares.get(caller) ?? []
@@ -787,32 +764,26 @@ fn refuse_compared_params(cx: env.Cx, mut st: env.State) {
     for (_, sp, g, inst) in uses {
         for p in st.compares.get(g) ?? [] {
             let bounded = (cx.fn_bounds.get(g) ?? []).any(|b| b.param == p && b.bounds.any(|x| x.iface == "Ordered" || x.iface == "Key"))
-            match inst.find(|x| x.0 == p) {
-                Some((_, t)) if !bounded => {
-                    let shown = match g.index_of("::") {
-                        Some(i) => g.slice(i + 2, g.len()),
-                        None => g,
-                    }
-                    let what = "`{shown}` compares values of `{p}`"
-                    let t = st.subst.repr(t)
-                    match st.subst.refused(env.equality(), t) {
-                        Some(found) => match st.uncomparable(t, found) {
-                            Some(why) => {
-                                st.report(diag.error("E0201", sp, "{what}, and {why}"))
-                            },
-                            None => {
-                                st.report(diag.error("E0201", sp, "{what}, and values of type `{st.show(t)}` cannot be compared"))
-                            },
+            if let Some((_, t)) = inst.find(|x| x.0 == p) && !bounded {
+                let shown = match g.index_of("::") {
+                    Some(i) => g.slice(i + 2, g.len()),
+                    None => g,
+                }
+                let what = "`{shown}` compares values of `{p}`"
+                let t = st.subst.repr(t)
+                match st.subst.refused(env.equality(), t) {
+                    Some(found) => match st.uncomparable(t, found) {
+                        Some(why) => {
+                            st.report(diag.error("E0201", sp, "{what}, and {why}"))
                         },
-                        None => match st.held(t) {
-                            Some(h) => {
-                                st.report(diag.error("E0201", sp, "{what}, and {h}").note("capabilities have no equality, so neither has a value holding one; compare something it holds that is not a capability, as in `xs.any(|x| x.name == name)`"))
-                            },
-                            None => {},
+                        None => {
+                            st.report(diag.error("E0201", sp, "{what}, and values of type `{st.show(t)}` cannot be compared"))
                         },
-                    }
-                },
-                _ => {},
+                    },
+                    None => if let Some(h) = st.held(t) {
+                        st.report(diag.error("E0201", sp, "{what}, and {h}").note("capabilities have no equality, so neither has a value holding one; compare something it holds that is not a capability, as in `xs.any(|x| x.name == name)`"))
+                    },
+                }
             }
         }
     }
@@ -935,17 +906,14 @@ fn derives(cx: env.Cx, mut st: env.State, items: List[ast.Item], own: List[ast.I
                     if d.0 == "shape" && s.bits.is_some() {
                         st.report(diag.error("E0132", d.1, "`@derive(shape)` on `{s.name}`: it is a `bits` type").note("a shape has no words for the bits of an integer yet"))
                     } else if d.0 == "default" {
-                        match deriving.lacking_fields(tables, s, [], d.1).find(|l| l.2 != deriving.Broken) {
-                            Some((f, te, lack)) => {
-                                let note = match lack {
-                                    deriving.Param(g) => "`{g}` is a type parameter, and nothing says what its default is",
-                                    deriving.Underived(t) => "`{t}` has no `@derive(default)`",
-                                    deriving.Hopeless(t) => "`{deriving.show_ty(t)}` has no default",
-                                    _ => "`{deriving.show_ty(te)}` has no default",
-                                }
-                                st.report(diag.error("E0132", d.1, "`@derive(default)` on `{s.name}`: field `{f}` has no default").note(note))
-                            },
-                            None => {},
+                        if let Some((f, te, lack)) = deriving.lacking_fields(tables, s, [], d.1).find(|l| l.2 != deriving.Broken) {
+                            let note = match lack {
+                                deriving.Param(g) => "`{g}` is a type parameter, and nothing says what its default is",
+                                deriving.Underived(t) => "`{t}` has no `@derive(default)`",
+                                deriving.Hopeless(t) => "`{deriving.show_ty(t)}` has no default",
+                                _ => "`{deriving.show_ty(te)}` has no default",
+                            }
+                            st.report(diag.error("E0132", d.1, "`@derive(default)` on `{s.name}`: field `{f}` has no default").note(note))
                         }
                     } else if d.0 == "shape" {
                         shape_refused(mut st, grows, s.name, d.1, "field", deriving.shapeless_fields(tables, s, [s.name], d.1))
@@ -958,9 +926,8 @@ fn derives(cx: env.Cx, mut st: env.State, items: List[ast.Item], own: List[ast.I
                 let parts = (cx.variants.get(e.name) ?? []).flat_map(|v| v.1.map(|t| ("variant `{v.0}`", t)))
                 for d in ast.derived(e.derive) {
                     if d.0 == "default" {
-                        match deriving.first_variant(e) {
-                            Err(deriving.Holds(v)) => st.report(diag.error("E0132", d.1, "`@derive(default)` on `{e.name}`: its first variant, `{v}`, holds a value").note("an enum's default is its first variant, which must hold nothing: put such a variant first")),
-                            _ => {},
+                        if let Err(deriving.Holds(v)) = deriving.first_variant(e) {
+                            st.report(diag.error("E0132", d.1, "`@derive(default)` on `{e.name}`: its first variant, `{v}`, holds a value").note("an enum's default is its first variant, which must hold nothing: put such a variant first"))
                         }
                     } else if d.0 == "shape" {
                         if e.variants.is_empty() {
@@ -983,8 +950,8 @@ fn derives(cx: env.Cx, mut st: env.State, items: List[ast.Item], own: List[ast.I
 // another type's, reported there, or the type holds itself with type
 // arguments that grow (`grows`, E0117).
 fn shape_refused(mut st: env.State, grows: List[Str], n: Str, sp: ast.Span, what: Str, lacks: List[(Str, ast.TyExpr, deriving.Lack)]) {
-    match deriving.shape_problem(n, lacks) {
-        Some((part, te, lack)) => match lack {
+    if let Some((part, te, lack)) = deriving.shape_problem(n, lacks) {
+        match lack {
             deriving.Again(_) if grows.contains(n) => {},
             deriving.Again(_) => st.report(diag.error("E0132", sp, "`@derive(shape)` on `{n}`: {what} `{part}` holds a `{n}` with other type arguments").note("a type that holds itself has a shape when it holds itself with its own type parameters, as `Tree[T]` holds `List[Tree[T]]`; with others, each level would be a type of its own")),
             _ => {
@@ -996,8 +963,7 @@ fn shape_refused(mut st: env.State, grows: List[Str], n: Str, sp: ast.Span, what
                 }
                 st.report(diag.error("E0132", sp, "`@derive(shape)` on `{n}`: {what} `{part}` has no shape").note(note))
             },
-        },
-        None => {},
+        }
     }
 }
 
@@ -1029,9 +995,8 @@ fn derive_promise(cx: env.Cx, mut st: env.State, items: List[ast.Item], n: Str, 
             found = checker.unkeyable(st, cx, t).map(|u| (part, "cannot be a map key", param(u, "Key", "cannot be a map key")))
         }
     }
-    match found {
-        Some((part, what, note)) => st.report(diag.error("E0132", sp, "`@derive({k})` on `{n}`: {part} {what}").note(note)),
-        None => {},
+    if let Some((part, what, note)) = found {
+        st.report(diag.error("E0132", sp, "`@derive({k})` on `{n}`: {part} {what}").note(note))
     }
     if k == "show" && items.any(|i| match i {
         IFn(f) => f.name == n + "::to_str" && f.span != sp,
@@ -1074,7 +1039,7 @@ fn item_plat(i: ast.Item) -> ast.Plat {
     })
 }
 
-fn item_file(i: ast.Item) -> Int {
+pub fn item_file(i: ast.Item) -> Int {
     match i {
         IFn(d) => d.span.file,
         IStruct(s) => s.span.file,
@@ -1085,9 +1050,9 @@ fn item_file(i: ast.Item) -> Int {
     }
 }
 
-// The problems sorted by file and position (a stable sort of OCaml's
-// list, which has the latest first), and a table test's problem found in
-// several of its cases said once, without naming a case.
+// The problems sorted by file and position (a stable sort of the list with
+// the latest first), and a table test's problem found in several of its cases
+// said once, without naming a case.
 fn in_order(cx: env.Cx, diags: List[diag.Diag]) -> List[diag.Diag] {
     let sorted = diags.reverse().sort_by(|d| (cx.path_of(d.span.file), d.span.lo))
     let mut out: List[diag.Diag] = []
@@ -1172,34 +1137,27 @@ fn check_field_numbers(cx: env.Cx, mut st: env.State, variant: Bool, names: List
             Some((_, n, sp)) => Some((n, sp)),
             None => if index { Some((i, xsp)) } else { None },
         }
-        match numbered {
-            Some((n, sp)) => match seen.get(n) {
+        if let Some((n, sp)) = numbered {
+            match seen.get(n) {
                 Some(y) => st.report(diag.error("E0124", sp, "{what} `{y}` and `{x}` both have the number {n}").note(note)),
                 None => {
                     seen[n] = x
                 },
-            },
-            None => {},
+            }
         }
     }
 }
 
 // `key` is deprecated with `d`'s message, declared in `d`'s file.
 fn platformed(mut cx: env.Cx, key: Str, p: Option[(ast.Plat, List[ast.Span])]) {
-    match p {
-        Some((plat, _)) => {
-            cx.plats[key] = [plat]
-        },
-        None => {},
+    if let Some((plat, _)) = p {
+        cx.plats[key] = [plat]
     }
 }
 
 fn deprecate(mut cx: env.Cx, key: Str, d: Option[(Str, ast.Span)]) {
-    match d {
-        Some((msg, at)) => {
-            cx.deprecated[key] = (msg, at.file)
-        },
-        None => {},
+    if let Some((msg, at)) = d {
+        cx.deprecated[key] = (msg, at.file)
     }
 }
 
@@ -1218,12 +1176,9 @@ fn register_types(mut cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
             IIface(f) if !builtins.bounds().contains(f.name) => builtin_clash(cx, prelude_types, f.span, f.name, "interface"),
             _ => None,
         }
-        match clash {
-            Some(d) => {
-                st.report(d)
-                continue
-            },
-            None => {},
+        if let Some(d) = clash {
+            st.report(d)
+            continue
         }
         match i {
             IStruct(s) => {
@@ -1286,19 +1241,15 @@ fn check_bits(cx: env.Cx, mut st: env.State, s: ast.StructDecl, b: ast.Bits, fs:
             ok = false
             st.report(diag.error("E0166", at.span, "`{f.name}` is at bit {at.hi}, but a `UInt{b.width}` has bits 0 to {b.width - 1}"))
         } else {
-            match taken.find(|o| o.1.lo <= at.hi && at.lo <= o.1.hi) {
-                Some(o) => {
-                    let bit = at.lo.max(o.1.lo)
-                    st.report(diag.error("E0166", at.span, "`{o.0}` and `{f.name}` both have bit {bit}").note("`{o.0}` is {ast.at_text(o.1)}; each bit is part of one field"))
-                },
-                None => {},
+            if let Some(o) = taken.find(|o| o.1.lo <= at.hi && at.lo <= o.1.hi) {
+                let bit = at.lo.max(o.1.lo)
+                st.report(diag.error("E0166", at.span, "`{o.0}` and `{f.name}` both have bit {bit}").note("`{o.0}` is {ast.at_text(o.1)}; each bit is part of one field"))
             }
             taken.push((f.name, at))
         }
         if ok {
-            match fs.find(|x| x.0 == f.name) {
-                Some((_, t)) => check_bit_field(cx, mut st, f, at, st.subst.repr(t)),
-                None => {},
+            if let Some((_, t)) = fs.find(|x| x.0 == f.name) {
+                check_bit_field(cx, mut st, f, at, st.subst.repr(t))
             }
         }
     }
@@ -1351,12 +1302,9 @@ fn check_bit_enum(cx: env.Cx, mut st: env.State, f: ast.Field, n: Int, e: ast.En
                     st.report(bad("`{name}.{v.name}` is {k}, which does not fit in `{f.name}`, which has {n} bit{env.plural(n)}").note("its numbers are 0 to {top}; `@value(n)` after a variant gives it another number"))
                     return
                 }
-                match taken.get(k) {
-                    Some(o) => {
-                        st.report(bad("`{name}.{o}` and `{name}.{v.name}` are both {k}").note("a variant's number is its `@value(n)`, or its place in the enum counted from 0"))
-                        return
-                    },
-                    None => {},
+                if let Some(o) = taken.get(k) {
+                    st.report(bad("`{name}.{o}` and `{name}.{v.name}` are both {k}").note("a variant's number is its `@value(n)`, or its place in the enum counted from 0"))
+                    return
                 }
                 taken[k] = v.name
             },
@@ -1385,17 +1333,14 @@ fn check_bit_enum(cx: env.Cx, mut st: env.State, f: ast.Field, n: Int, e: ast.En
 fn declare_units(mut cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
     let mut decls: Map[Str, ast.UnitDecl] = map()
     for i in items {
-        match i {
-            IUnit(u) => {
-                if units.is_builtin(env.short(u.name)) {
-                    st.report(diag.error("E0165", u.span, "unit `{env.short(u.name)}` is built in").note("built in are {units.names().join(", ")}"))
-                } else if decls.contains(u.name) {
-                    st.report(diag.error("E0106", u.span, "unit `{env.short(u.name)}` is defined more than once"))
-                } else {
-                    decls[u.name] = u
-                }
-            },
-            _ => {},
+        if let IUnit(u) = i {
+            if units.is_builtin(env.short(u.name)) {
+                st.report(diag.error("E0165", u.span, "unit `{env.short(u.name)}` is built in").note("built in are {units.names().join(", ")}"))
+            } else if decls.contains(u.name) {
+                st.report(diag.error("E0106", u.span, "unit `{env.short(u.name)}` is defined more than once"))
+            } else {
+                decls[u.name] = u
+            }
         }
     }
     for u in decls.values() {
@@ -1419,9 +1364,8 @@ fn declare_unit(mut cx: env.Cx, mut st: env.State, decls: Map[Str, ast.UnitDecl]
                 cx.units[u.name] = own
                 return
             }
-            match decls.get(o.name) {
-                Some(next) => declare_unit(mut cx, mut st, decls, next, [u.name] + under),
-                None => {},
+            if let Some(next) = decls.get(o.name) {
+                declare_unit(mut cx, mut st, decls, next, [u.name] + under)
             }
             cx.units[u.name] = match (cx.units.get(o.name), o.count) {
                 // not a unit, which was reported when modules loaded
@@ -1464,10 +1408,7 @@ fn resolve_bounds(cx: env.Cx, mut st: env.State, gen: List[Str], bounds: List[as
         let mut bs: List[env.Bound] = []
         for te in b.ifaces {
             let got = st.resolve_bound(cx, generic_env(gen), te)
-            match got {
-                Some(x) => bs.push(x),
-                None => {},
-            }
+            if let Some(x) = got { bs.push(x) }
         }
         if !bs.is_empty() {
             out.push(env.Bounds { param: b.name, bounds: bs })
@@ -1507,11 +1448,8 @@ fn type_bounds(mut cx: env.Cx, mut st: env.State, mut ds: Decls, items: List[ast
 fn iface_methods(mut cx: env.Cx, mut st: env.State, mut ds: Decls, items: List[ast.Item]) {
     for i in items {
         st.plat = item_plat(i)
-        let f = match i {
-            IIface(f) => f,
-            _ => {
-                continue
-            },
+        let IIface(f) = i else {
+            continue
         }
         let mut seen: List[Str] = []
         let mut ms: List[env.IfaceMethod] = []
@@ -1526,7 +1464,7 @@ fn iface_methods(mut cx: env.Cx, mut st: env.State, mut ds: Decls, items: List[a
             if f.mut_self.contains(m.name) {
                 cx.iface_mut_self[f.name + "::" + m.name] = true
             }
-            // OCaml makes the pair (params, result) result first
+            // the result is resolved before the parameters
             let ret = match m.ret {
                 Some(te) => st.resolve(cx, genv, te),
                 None => TUnit,
@@ -1576,13 +1514,10 @@ fn fields_and_variants(mut cx: env.Cx, mut st: env.State, mut ds: Decls, items: 
                 st.kinds = map()
                 st.lanes = map()
                 if s.foreign.is_some() {
-                    match ffi.struct_fields(s) {
-                        Err(es) => {
-                            for (sp, m) in es {
-                                st.report(diag.error("E0330", sp, m))
-                            }
-                        },
-                        Ok(_) => {},
+                    if let Err(es) = ffi.struct_fields(s) {
+                        for (sp, m) in es {
+                            st.report(diag.error("E0330", sp, m))
+                        }
                     }
                 }
                 let genv = generic_env(s.generics)
@@ -1630,10 +1565,7 @@ fn fields_and_variants(mut cx: env.Cx, mut st: env.State, mut ds: Decls, items: 
                     }
                 }
                 check_field_numbers(cx, mut st, false, s.fields.map(|f| (f.name, f.span)), s.fields.filter(|f| f.num.is_some()).map(|f| (f.name, f.num.map(|n| n.0) ?? 0, f.num.map(|n| n.1) ?? f.span)), false, false)
-                match s.bits {
-                    Some(b) => check_bits(cx, mut st, s, b, fs),
-                    None => {},
-                }
+                if let Some(b) = s.bits { check_bits(cx, mut st, s, b, fs) }
                 cx.sfields[s.name] = fs
                 take_pending(mut st, mut ds, own_bounds(cx, s.name))
             },
@@ -1681,19 +1613,16 @@ fn own_bounds(cx: env.Cx, n: Str) -> List[env.Bounds] {
 // through them: `next: Option[Node]`
 fn no_self_containing(cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
     for i in items {
-        match i {
-            IStruct(s) if registered_struct(cx, s) => {
-                let start = TNamed(s.name, s.generics.map(|g| TParam(g)))
-                match reaches(cx, st, s.name, [], start, []).0 {
-                    Some(path) if s.device.is_some() => st.report(diag.error("E0114", s.span, "device `{env.short(s.name)}` contains itself through `{path.join(".")}`")),
-                    Some(path) => {
-                        let d = diag.error("E0114", s.span, "struct `{s.name}` contains itself through `{path.join(".")}`, so it would be infinitely large").note("hold the inner value in an `Option`, an enum or a `List`, as in `next: Option[{s.name}]`; those store it indirectly")
-                        st.report(d)
-                    },
-                    None => {},
-                }
-            },
-            _ => {},
+        if let IStruct(s) = i && registered_struct(cx, s) {
+            let start = TNamed(s.name, s.generics.map(|g| TParam(g)))
+            match reaches(cx, st, s.name, [], start, []).0 {
+                Some(path) if s.device.is_some() => st.report(diag.error("E0114", s.span, "device `{env.short(s.name)}` contains itself through `{path.join(".")}`")),
+                Some(path) => {
+                    let d = diag.error("E0114", s.span, "struct `{s.name}` contains itself through `{path.join(".")}`, so it would be infinitely large").note("hold the inner value in an `Option`, an enum or a `List`, as in `next: Option[{s.name}]`; those store it indirectly")
+                    st.report(d)
+                },
+                None => {},
+            }
         }
     }
 }
@@ -1715,12 +1644,8 @@ struct Placed {
 // chip's fields are devices.
 fn check_devices(cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
     for i in items {
-        match i {
-            IStruct(s) if s.device.is_some() && registered_struct(cx, s) => match s.device {
-                Some(d) => check_device(cx, mut st, s, d),
-                None => {},
-            },
-            _ => {},
+        if let IStruct(s) = i && s.device.is_some() && registered_struct(cx, s) {
+            if let Some(d) = s.device { check_device(cx, mut st, s, d) }
         }
     }
 }
@@ -1802,21 +1727,18 @@ fn check_register(cx: env.Cx, mut st: env.State, d: ast.Device, f: ast.Field, r:
     if t == TErr {
         return None
     }
-    match inner_device(cx, t) {
-        Some((n, inner)) => {
-            if inner.chip {
-                st.report(diag.error("E0170", f.ty.span, "`{env.short(n)}` is a chip, which is not part of anything"))
-                return None
-            }
-            if r.access != ReadWrite {
-                st.report(diag.error("E0170", f.span, "`{f.name}` is a device, whose registers say themselves whether they are read or written"))
-                return None
-            }
-            let size = device_bytes(cx, st, n, 0)
-            // one that holds itself is E0114
-            return if size > 0 { Some((size, 4)) } else { None }
-        },
-        None => {},
+    if let Some((n, inner)) = inner_device(cx, t) {
+        if inner.chip {
+            st.report(diag.error("E0170", f.ty.span, "`{env.short(n)}` is a chip, which is not part of anything"))
+            return None
+        }
+        if r.access != ReadWrite {
+            st.report(diag.error("E0170", f.span, "`{f.name}` is a device, whose registers say themselves whether they are read or written"))
+            return None
+        }
+        let size = device_bytes(cx, st, n, 0)
+        // one that holds itself is E0114
+        return if size > 0 { Some((size, 4)) } else { None }
     }
     if d.chip {
         st.report(diag.error("E0170", f.ty.span, "`{f.name}` is not a device").note("a chip says where its devices are; put a register in a `device`"))
@@ -1887,9 +1809,8 @@ fn check_growing(cx: env.Cx, mut st: env.State, items: List[ast.Item]) -> List[S
                 let fs = cx.sfields.get(s.name) ?? []
                 let mut parts: List[(Str, Str, ast.Span, types.Ty)] = []
                 for f in s.fields {
-                    match fs.find(|x| x.0 == f.name) {
-                        Some(x) => parts.push(("field", f.name, f.span, x.1)),
-                        None => {},
+                    if let Some(x) = fs.find(|x| x.0 == f.name) {
+                        parts.push(("field", f.name, f.span, x.1))
                     }
                 }
                 decls.push((s.name, s.generics, parts))
@@ -1912,41 +1833,34 @@ fn check_growing(cx: env.Cx, mut st: env.State, items: List[ast.Item]) -> List[S
     for (d, gs, parts) in decls {
         for (kind, part, sp, t) in parts {
             for u in sub.fold(t, [], |acc: List[types.Ty], x| acc + [x]) {
-                match sub.repr(u) {
-                    TNamed(f, args) => match decls.find(|x| x.0 == f) {
-                        Some(fd) if fd.1.len() == args.len() => {
-                            for (h, arg) in fd.1.zip(args) {
-                                for g in gs {
-                                    let mentions = sub.find_map(arg, |x| match sub.repr(x) {
-                                        TParam(p) if p == g => Some(()),
-                                        _ => None,
-                                    })
-                                    if mentions.is_some() {
-                                        let grows = match sub.repr(arg) {
-                                            TParam(p) => p != g,
-                                            _ => true,
-                                        }
-                                        links.push(Growth { from: (d, g), to: (f, h), grows, kind, part, span: sp, held: u })
+                if let TNamed(f, args) = sub.repr(u) {
+                    if let Some(fd) = decls.find(|x| x.0 == f) && fd.1.len() == args.len() {
+                        for (h, arg) in fd.1.zip(args) {
+                            for g in gs {
+                                let mentions = sub.find_map(arg, |x| match sub.repr(x) {
+                                    TParam(p) if p == g => Some(()),
+                                    _ => None,
+                                })
+                                if mentions.is_some() {
+                                    let grows = match sub.repr(arg) {
+                                        TParam(p) => p != g,
+                                        _ => true,
                                     }
+                                    links.push(Growth { from: (d, g), to: (f, h), grows, kind, part, span: sp, held: u })
                                 }
                             }
-                        },
-                        _ => {},
-                    },
-                    _ => {},
+                        }
+                    }
                 }
             }
         }
     }
     let mut reported: List[Str] = []
     for (d, _, _) in decls {
-        match links.find(|l| l.from.0 == d && l.grows && growth_reaches(links, l.to, l.from)) {
-            Some(l) => {
-                let again = if l.to.0 == d { "" } else { ", which holds `{d}` again" }
-                st.report(diag.error("E0117", l.span, "`{d}` holds itself with type arguments that grow: {l.kind} `{l.part}` holds `{st.show(l.held)}`{again}").note("each level would be a new type, without end; hold it with its own type parameters, as `Tree[T]` holds `List[Tree[T]]`, or with fixed ones"))
-                reported.push(d)
-            },
-            None => {},
+        if let Some(l) = links.find(|l| l.from.0 == d && l.grows && growth_reaches(links, l.to, l.from)) {
+            let again = if l.to.0 == d { "" } else { ", which holds `{d}` again" }
+            st.report(diag.error("E0117", l.span, "`{d}` holds itself with type arguments that grow: {l.kind} `{l.part}` holds `{st.show(l.held)}`{again}").note("each level would be a new type, without end; hold it with its own type parameters, as `Tree[T]` holds `List[Tree[T]]`, or with fixed ones"))
+            reported.push(d)
         }
     }
     reported
@@ -2027,26 +1941,20 @@ fn implied_bounds(cx: env.Cx, st: env.State, gen: List[Str], ts: List[types.Ty])
         todo = todo.skip(1)
         let inside = match st.subst.repr(t) {
             TNamed(n, args) => {
-                match cx.type_bounds.get(n) {
-                    Some((tg, bs)) if tg.len() == args.len() => {
-                        let inst = tg.zip(args)
-                        for pb in bs {
-                            let arg = inst.find(|x| x.0 == pb.param).map(|x| x.1) ?? TErr
-                            match st.subst.repr(arg) {
-                                TParam(g) if gen.contains(g) => {
-                                    for b in pb.bounds {
-                                        let b = st.subst_bound(inst, b)
-                                        let prev = acc.find(|x| x.param == g).map(|x| x.bounds) ?? []
-                                        if !prev.contains(b) {
-                                            acc = [env.Bounds { param: g, bounds: prev + [b] }] + acc.filter(|x| x.param != g)
-                                        }
-                                    }
-                                },
-                                _ => {},
+                if let Some((tg, bs)) = cx.type_bounds.get(n) && tg.len() == args.len() {
+                    let inst = tg.zip(args)
+                    for pb in bs {
+                        let arg = inst.find(|x| x.0 == pb.param).map(|x| x.1) ?? TErr
+                        if let TParam(g) = st.subst.repr(arg) && gen.contains(g) {
+                            for b in pb.bounds {
+                                let b = st.subst_bound(inst, b)
+                                let prev = acc.find(|x| x.param == g).map(|x| x.bounds) ?? []
+                                if !prev.contains(b) {
+                                    acc = [env.Bounds { param: g, bounds: prev + [b] }] + acc.filter(|x| x.param != g)
+                                }
                             }
                         }
-                    },
-                    _ => {},
+                    }
                 }
                 args
             },
@@ -2056,7 +1964,7 @@ fn implied_bounds(cx: env.Cx, st: env.State, gen: List[Str], ts: List[types.Ty])
             TDyn(_, xs) => xs,
             _ => [],
         }
-        // depth first, as OCaml's walk goes
+        // depth first
         todo = inside + todo
     }
     acc.reverse()
@@ -2112,11 +2020,8 @@ fn signatures(mut cx: env.Cx, mut st: env.State, mut ds: Decls, items: List[ast.
     let mut sigs: List[Fn] = []
     for i in items {
         st.plat = item_plat(i)
-        let d = match i {
-            IFn(d) => d,
-            _ => {
-                continue
-            },
+        let IFn(d) = i else {
+            continue
         }
         st.kinds = map()
         st.lanes = map()
@@ -2129,22 +2034,16 @@ fn signatures(mut cx: env.Cx, mut st: env.State, mut ds: Decls, items: List[ast.
                     let t = st.resolve(cx, genv, p.ty)
                     ps.push(t)
                 }
-                match d.ret {
-                    Some(te) => {
-                        ret = st.resolve(cx, genv, te)
-                    },
-                    None => {},
+                if let Some(te) = d.ret {
+                    ret = st.resolve(cx, genv, te)
                 }
             },
             Some(_) => {
                 // the Limen type of a C function: Foreign first, Out
                 // parameters moved to the result
                 cx.foreign_fns[d.name] = true
-                match d.foreign {
-                    Some(fo) => {
-                        cx.foreign_libs[d.name] = fo.lib
-                    },
-                    None => {},
+                if let Some(fo) = d.foreign {
+                    cx.foreign_libs[d.name] = fo.lib
                 }
                 if d.name == "main" {
                     st.report(diag.error("E0330", d.span, "`main` cannot be a foreign function"))
@@ -2172,10 +2071,7 @@ fn signatures(mut cx: env.Cx, mut st: env.State, mut ds: Decls, items: List[ast.
                 }
             },
         }
-        match d.konst {
-            Some(sp) => check_const(mut st, d, sp, ret),
-            None => {},
-        }
+        if let Some(sp) = d.konst { check_const(mut st, d, sp, ret) }
         let s = env.Sig { gen: d.generics, params: ps, ret }
         if d.foreign.is_none() && !cx.fns.contains(d.name) {
             cx.param_names[d.name] = d.params.map(|p| p.name)
@@ -2235,17 +2131,14 @@ fn signatures(mut cx: env.Cx, mut st: env.State, mut ds: Decls, items: List[ast.
     }
     st.plat = ast.plat_any()
     for k in cx.fns.keys() {
-        match k.index_of("::") {
-            Some(i) => {
-                let ty = k.slice(0, i)
-                let base = match ty.last_index_of(".") {
-                    Some(dot) => ty.slice(dot + 1, ty.len()),
-                    None => ty,
-                }
-                let key = base + k.slice(i, k.len())
-                cx.by_suffix[key] = (cx.by_suffix.get(key) ?? []) + [k]
-            },
-            None => {},
+        if let Some(i) = k.index_of("::") {
+            let ty = k.slice(0, i)
+            let base = match ty.last_index_of(".") {
+                Some(dot) => ty.slice(dot + 1, ty.len()),
+                None => ty,
+            }
+            let key = base + k.slice(i, k.len())
+            cx.by_suffix[key] = (cx.by_suffix.get(key) ?? []) + [k]
         }
     }
     sigs
@@ -2304,13 +2197,10 @@ fn check_self(cx: env.Cx, mut st: env.State, d: ast.FnDecl, ps: List[types.Ty]) 
             // every file is in the first edition, the only one there is
             let edition = (release.editions().get(0) ?? ("2027", "1.0")).0
             let newer = if clash { release.newer_method(release.added_methods(), tn, name, edition) } else { None }
-            match newer {
-                Some(r) => {
-                    // a release after the file's edition added the method:
-                    // the file's own is the one called here
-                    st.report(diag.warning("W0006", d.span, "`{tn}` now has a method `{name}`; this file's own `{name}` hides it").note("Limen {r} added `{tn}.{name}`; under a later edition the name is the built-in method's (E0106), so rename this one and its calls"))
-                },
-                None => {},
+            if let Some(r) = newer {
+                // a release after the file's edition added the method:
+                // the file's own is the one called here
+                st.report(diag.warning("W0006", d.span, "`{tn}` now has a method `{name}`; this file's own `{name}` hides it").note("Limen {r} added `{tn}.{name}`; under a later edition the name is the built-in method's (E0106), so rename this one and its calls"))
             }
             if clash && newer.is_none() {
                 st.report(diag.error("E0106", d.span, "`{st.show(t)}` already has a built-in method `{name}`"))
@@ -2328,16 +2218,13 @@ fn check_self(cx: env.Cx, mut st: env.State, d: ast.FnDecl, ps: List[types.Ty]) 
 fn unique_tests(mut st: env.State, sigs: List[Fn]) {
     let mut seen: List[(Str, Str)] = []
     for f in sigs {
-        match f.decl.test {
-            Some(n) => {
-                let kind = if f.decl.bench { "bench" } else { "test" }  // a fuzz test runs as a test, and shares their names
-                if seen.contains((kind, n)) {
-                    st.report(diag.error("E0106", f.decl.span, "{kind} \"{n}\" is defined more than once"))
-                } else {
-                    seen.push((kind, n))
-                }
-            },
-            None => {},
+        if let Some(n) = f.decl.test {
+            let kind = if f.decl.bench { "bench" } else { "test" }  // a fuzz test runs as a test, and shares their names
+            if seen.contains((kind, n)) {
+                st.report(diag.error("E0106", f.decl.span, "{kind} \"{n}\" is defined more than once"))
+            } else {
+                seen.push((kind, n))
+            }
         }
     }
 }
@@ -2440,7 +2327,7 @@ fn check_one(cx: env.Cx, mut st: env.State, mut ds: Decls, f: Fn) {
 }
 
 // The text at `span` on one line: runs of spaces and newlines become one
-// space, as OCaml's Source.one_line writes it.
+// space.
 fn one_line(src: Str, span: ast.Span) -> Str {
     if span.lo < 0 || span.hi > src.len() || span.lo >= span.hi {
         return "?"
@@ -2489,26 +2376,17 @@ fn gen_yields_block(deferred: Bool, b: ast.Block, mut acc: List[(ast.Span, Bool)
                 gen_yields_expr(d, a, mut acc)
                 gen_yields_expr(d, x, mut acc)
             },
-            SReturn(x) => match x {
-                Some(x) => gen_yields_expr(d, x, mut acc),
-                None => {},
-            },
+            SReturn(x) => if let Some(x) = x { gen_yields_expr(d, x, mut acc) },
             SLetElse(_, x, other) => {
                 gen_yields_expr(d, x, mut acc)
-                match other {
-                    Some(body) => gen_yields_block(d, body, mut acc),
-                    None => {},
-                }
+                if let Some(body) = other { gen_yields_block(d, body, mut acc) }
             },
             SWhileLet(_, body) => gen_yields_block(d, body, mut acc),
             SBreak | SContinue => {},
             SLabelled(..) | SBreakTo(..) | SContinueTo(..) => panic("labels are expanded when modules load"),
         }
     }
-    match b.tail {
-        Some(x) => gen_yields_expr(d, x, mut acc),
-        None => {},
-    }
+    if let Some(x) = b.tail { gen_yields_expr(d, x, mut acc) }
 }
 
 fn gen_yields_expr(d: Bool, e: ast.Expr, mut acc: List[(ast.Span, Bool)]) {
@@ -2518,10 +2396,7 @@ fn gen_yields_expr(d: Bool, e: ast.Expr, mut acc: List[(ast.Span, Bool)]) {
         EIf(c, b, other) => {
             gen_yields_expr(d, c, mut acc)
             gen_yields_block(d, b, mut acc)
-            match other {
-                Some(x) => gen_yields_expr(d, x, mut acc),
-                None => {},
-            }
+            if let Some(x) = other { gen_yields_expr(d, x, mut acc) }
         },
         EGroup(_, _, until, b) => {
             for x in ast.until_exprs(until) {
@@ -2540,8 +2415,7 @@ fn gen_yields_expr(d: Bool, e: ast.Expr, mut acc: List[(ast.Span, Bool)]) {
 
 // A function's contracts only compute (SPEC 4): the conditions of
 // `f$requires` and `f$ensures` (loader.contracts) may not read a parameter
-// that holds a capability, a function or a channel. As src/check.ml's
-// contract_purity.
+// that holds a capability, a function or a channel.
 fn contract_purity(mut st: env.State, d: ast.FnDecl, s: env.Sig) {
     if !d.name.ends_with("$requires") && !d.name.ends_with("$ensures") {
         return
@@ -2561,12 +2435,9 @@ fn contract_purity(mut st: env.State, d: ast.FnDecl, s: env.Sig) {
             EVar(n) => n == p.name,
             _ => false,
         })
-        match used {
-            Some(x) => {
-                let name = if p.name.starts_with("old$") { "old(...)" } else { p.name }
-                st.report(diag.error("E0142", x.span, "a contract cannot read `{name}`: its type `{st.show(t)}` {what}, and a condition only computes").note("check what the value is, not what it does: test a plain field of it, or move the check into the body"))
-            },
-            None => {},
+        if let Some(x) = used {
+            let name = if p.name.starts_with("old$") { "old(...)" } else { p.name }
+            st.report(diag.error("E0142", x.span, "a contract cannot read `{name}`: its type `{st.show(t)}` {what}, and a condition only computes").note("check what the value is, not what it does: test a plain field of it, or move the check into the body"))
         }
     }
 }
@@ -2641,19 +2512,16 @@ fn check_fn(cx: env.Cx, mut st: env.State, mut ds: Decls, d: ast.FnDecl, s: env.
     // a default is checked here, once, against a type that is the same at
     // every call: one without the function's type parameters
     for (p, t) in d.params.zip(s.params) {
-        match p.default {
-            Some(dv) => {
-                let generic = st.subst.exists(t, |u| match u {
-                    TParam(_) => true,
-                    _ => false,
-                })
-                if generic {
-                    st.report(diag.error("E0123", dv.span, "`{p.name}` cannot have a default: its type `{st.show(t)}` uses a type parameter").note("a default is checked once, so its type must be the same at every call"))
-                } else {
-                    checker.expect(mut st, cx, { fx with scopes: [] }, dv, t)
-                }
-            },
-            None => {},
+        if let Some(dv) = p.default {
+            let generic = st.subst.exists(t, |u| match u {
+                TParam(_) => true,
+                _ => false,
+            })
+            if generic {
+                st.report(diag.error("E0123", dv.span, "`{p.name}` cannot have a default: its type `{st.show(t)}` uses a type parameter").note("a default is checked once, so its type must be the same at every call"))
+            } else {
+                checker.expect(mut st, cx, { fx with scopes: [] }, dv, t)
+            }
         }
     }
     if gen.is_some() {
@@ -2741,23 +2609,17 @@ fn out_of_fn(mut st: env.State) {
 // it used.
 fn check_pending(cx: env.Cx, mut st: env.State, mut ds: Decls) {
     for (sp, k) in st.map_keys {
-        match checker.unkeyable(st, cx, k) {
-            Some(t) => {
-                let shown = st.show(st.subst.repr(k))
-                let inner = match st.subst.fn_via(k) {
-                    Some(p) => " (it holds a function through `{p}`)",
-                    None => if st.show(t) == shown { "" } else { " (it holds `{st.show(t)}`)" },
-                }
-                let mut d = diag.error("E0113", sp, "`{shown}` cannot be a map key{inner}").note("keys are Int, Str, Bool, and tuples, structs and enums made of them; Float, List and Map cannot be keys")
-                match t {
-                    TParam(g) => {
-                        d = d.note("a type parameter can be a key with the bound `[{g}: Key]`")
-                    },
-                    _ => {},
-                }
-                st.report(d)
-            },
-            None => {},
+        if let Some(t) = checker.unkeyable(st, cx, k) {
+            let shown = st.show(st.subst.repr(k))
+            let inner = match st.subst.fn_via(k) {
+                Some(p) => " (it holds a function through `{p}`)",
+                None => if st.show(t) == shown { "" } else { " (it holds `{st.show(t)}`)" },
+            }
+            let mut d = diag.error("E0113", sp, "`{shown}` cannot be a map key{inner}").note("keys are Int, Str, Bool, and tuples, structs and enums made of them; Float, List and Map cannot be keys")
+            if let TParam(g) = t {
+                d = d.note("a type parameter can be a key with the bound `[{g}: Key]`")
+            }
+            st.report(d)
         }
     }
     st.map_keys = []
@@ -2790,20 +2652,14 @@ fn check_pending(cx: env.Cx, mut st: env.State, mut ds: Decls) {
         // `wrap(atomic(1))` where `fn wrap[T](x: T) -> Box[T]` makes a
         // `Box[Atomic]`
         for (sp, g, inst) in st.uses_here.reverse() {
-            match cx.fns.get(g) {
-                Some(s) => {
-                    let made = st.subst.find_map(s.ret, |u| match st.subst.repr(u) {
-                        TNamed(n, _) if env.own_type(cx, n) && !params_in(st, [], u).is_empty() && st.subst.refused(env.storing(), st.subst.subst(inst, u)).is_some() => Some(st.subst.subst(inst, u)),
-                        _ => None,
-                    })
-                    match made {
-                        Some(t) => {
-                            st.stored = [(sp, t)] + st.stored
-                        },
-                        None => {},
-                    }
-                },
-                None => {},
+            if let Some(s) = cx.fns.get(g) {
+                let made = st.subst.find_map(s.ret, |u| match st.subst.repr(u) {
+                    TNamed(n, _) if env.own_type(cx, n) && !params_in(st, [], u).is_empty() && st.subst.refused(env.storing(), st.subst.subst(inst, u)).is_some() => Some(st.subst.subst(inst, u)),
+                    _ => None,
+                })
+                if let Some(t) = made {
+                    st.stored = [(sp, t)] + st.stored
+                }
             }
         }
         st.check_stored(cx)
@@ -2852,40 +2708,31 @@ fn check_pending(cx: env.Cx, mut st: env.State, mut ds: Decls) {
                             None
                         },
                     }
-                    match what {
-                        Some(h) => {
-                            ds = { ds with reported: ds.reported + [key] }
-                            st.report(diag.error("E0142", p.span, "`{st.show(t)}` cannot be used for `{st.show_bound(p.bound)}`, required of `{p.param}`: {h}, and the interface's contracts call its methods").note("a contract only computes, so the value it reads holds no capability, function or channel"))
-                        },
-                        None => {},
+                    if let Some(h) = what {
+                        ds = { ds with reported: ds.reported + [key] }
+                        st.report(diag.error("E0142", p.span, "`{st.show(t)}` cannot be used for `{st.show_bound(p.bound)}`, required of `{p.param}`: {h}, and the interface's contracts call its methods").note("a contract only computes, so the value it reads holds no capability, function or channel"))
                     }
                     None
                 },
                 why => why,
             },
         }
-        match why {
-            Some(why) => {
-                ds = { ds with reported: ds.reported + [key] }
-                let shown = st.show(st.subst.repr(p.ty))
-                let message = if builtins.bounds().contains(i) {
-                    "`{shown}` does not satisfy `{i}`, required of `{p.param}`"
-                } else {
-                    "`{shown}` does not satisfy interface `{st.show_bound(p.bound)}`, required of `{p.param}`"
-                }
-                let mut d = match p.param {
-                    "#errors" => diag.error("E0168", p.span, "`{shown}` cannot be in an error set").note(why),
-                    _ => diag.error("E0111", p.span, message).note(why),
-                }
-                match st.subst.repr(p.ty) {
-                    TParam(g) if builtins.bounds().contains(i) => {
-                        d = d.note("add the bound: `[{g}: {i}]`")
-                    },
-                    _ => {},
-                }
-                st.report(d)
-            },
-            None => {},
+        if let Some(why) = why {
+            ds = { ds with reported: ds.reported + [key] }
+            let shown = st.show(st.subst.repr(p.ty))
+            let message = if builtins.bounds().contains(i) {
+                "`{shown}` does not satisfy `{i}`, required of `{p.param}`"
+            } else {
+                "`{shown}` does not satisfy interface `{st.show_bound(p.bound)}`, required of `{p.param}`"
+            }
+            let mut d = match p.param {
+                "#errors" => diag.error("E0168", p.span, "`{shown}` cannot be in an error set").note(why),
+                _ => diag.error("E0111", p.span, message).note(why),
+            }
+            if let TParam(g) = st.subst.repr(p.ty) && builtins.bounds().contains(i) {
+                d = d.note("add the bound: `[{g}: {i}]`")
+            }
+            st.report(d)
         }
     }
 }
@@ -2900,8 +2747,6 @@ fn enclosing_fn(ds: Decls, sp: ast.Span) -> Int {
 
 // ---------- the rewritten tree ----------
 
-// The tree with each expression in its last form, as OCaml's writes into
-// the tree leave it.
 // `items` with the expressions `st` rewrote in their new form.
 pub fn rewrite_items(st: env.State, items: List[ast.Item]) -> List[ast.Item] {
     // only the rewrites are passed down: a copy of the whole State for
@@ -2935,14 +2780,10 @@ fn builtin_calls(items: List[ast.Item]) -> Map[Int, ast.ExprDesc] {
             _ => [],
         }
         for e in walk.item(i) {
-            match e.desc {
-                ECall(callee, _) => match callee.desc {
-                    EVar(n) if builtins.functions().contains(n) && !params.contains(n) => {
-                        rw[callee.id] = EVar(builtins.marked(n))
-                    },
-                    _ => {},
-                },
-                _ => {},
+            if let ECall(callee, _) = e.desc {
+                if let EVar(n) = callee.desc && builtins.functions().contains(n) && !params.contains(n) {
+                    rw[callee.id] = EVar(builtins.marked(n))
+                }
             }
         }
     }

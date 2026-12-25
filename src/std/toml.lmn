@@ -134,27 +134,21 @@ pub fn pairs(self: Value) -> Option[List[Pair]] {
 // is `Z`, and a fraction keeps the digits it needs.
 pub fn datetime_text(d: Datetime) -> Str {
     let mut out = ""
-    match d.date {
-        Some(x) => {
-            out = "{pad(x.year, 4)}-{pad(x.month, 2)}-{pad(x.day, 2)}"
-        },
-        None => {},
+    if let Some(x) = d.date {
+        out = "{pad(x.year, 4)}-{pad(x.month, 2)}-{pad(x.day, 2)}"
     }
-    match d.time {
-        Some(t) => {
-            if d.date.is_some() {
-                out = out + "T"
+    if let Some(t) = d.time {
+        if d.date.is_some() {
+            out = out + "T"
+        }
+        out = out + "{pad(t.hour, 2)}:{pad(t.minute, 2)}:{pad(t.second, 2)}"
+        if t.nanos > 0 {
+            let mut f = pad(t.nanos, 9)
+            while f.ends_with("0") {
+                f = f.slice(0, f.len() - 1)
             }
-            out = out + "{pad(t.hour, 2)}:{pad(t.minute, 2)}:{pad(t.second, 2)}"
-            if t.nanos > 0 {
-                let mut f = pad(t.nanos, 9)
-                while f.ends_with("0") {
-                    f = f.slice(0, f.len() - 1)
-                }
-                out = out + "." + f
-            }
-        },
-        None => {},
+            out = out + "." + f
+        }
     }
     match d.offset {
         Some(m) if m == 0min => {
@@ -838,10 +832,7 @@ fn fill(mut self: Rd, t: Int) {
     if from >= 0 {
         self.lazy = false
         self.tabs[t].from = -1
-        match self.body(t, from) {
-            Ok(_) => {},
-            Err(e) => panic("toml: {e}"),
-        }
+        if let Err(e) = self.body(t, from) { panic("toml: {e}") }
     }
 }
 
@@ -919,10 +910,7 @@ fn value(mut self: Rd, i0: Int) -> Result[(Value, Int), Str] {
         return self.scalar(i0)
     }
     if i0 < self.n && self.bs[i0] == 91 {
-        match self.flat(i0)? {
-            Some(done) => { return Ok(done) },
-            None => {},
-        }
+        if let Some(done) = self.flat(i0)? { return Ok(done) }
     }
     let mut open: List[Frame] = []
     let mut i = i0
@@ -1006,11 +994,8 @@ fn value(mut self: Rd, i0: Int) -> Result[(Value, Int), Str] {
                     return Err(self.fail(j, "expected `,` or `]` in an array"))
                 }
                 if close >= 0 {
-                    match open.pop() {
-                        Some(f) => {
-                            done = Array(f.items)
-                        },
-                        None => {},
+                    if let Some(f) = open.pop() {
+                        done = Array(f.items)
                     }
                     i = close + 1
                 }
@@ -1571,8 +1556,8 @@ fn build(mut self: Rd, t: Int) -> Value {
     let end = self.tabs.len() - 1
     let mut vals: List[Value] = []
     while self.tabs.len() > t {
-        match self.tabs.pop() {
-            Some(tab) => if tab.aot {
+        if let Some(tab) = self.tabs.pop() {
+            if tab.aot {
                 vals.push(Array(tab.subs.map(|c| vals[end - c])))
             } else {
                 let mut pairs = tab.pairs
@@ -1582,8 +1567,7 @@ fn build(mut self: Rd, t: Int) -> Value {
                     }
                 }
                 vals.push(Table(pairs))
-            },
-            None => {},
+            }
         }
     }
     vals[end - t]
@@ -1603,11 +1587,8 @@ fn build(mut self: Rd, t: Int) -> Value {
 // before its tables. The tables being written are kept in a list, not by
 // recursion.
 pub fn stringify(v: Value) -> Result[Str, Str] {
-    let root = match v {
-        Table(ps) => ps,
-        _ => {
-            return Err("a TOML document is a table, not {value_kind(v)}")
-        },
+    let Table(root) = v else {
+        return Err("a TOML document is a table, not {value_kind(v)}")
     }
     let mut out = bytes([])
     put_table(mut out, "", root, false)
@@ -2009,10 +1990,7 @@ fn some[T](x: T) -> Option[T] {
 fn of_some_fields(fields: List[Option[Field]]) -> Node {
     let mut out: List[Field] = []
     for f in fields {
-        match f {
-            Some(x) => out.push(x),
-            None => (),
-        }
+        if let Some(x) = f { out.push(x) }
     }
     Map(out)
 }
@@ -2059,13 +2037,12 @@ fn settle(n: Node) -> Result[Value, Str] {
             if d < 0 {
                 return Ok(done ?? Bool(false))
             }
-            match done {
-                Some(v) => if open[d].table {
+            if let Some(v) = done {
+                if open[d].table {
                     open[d].pairs.push(Pair { key: open[d].fields[open[d].at - 1].key, value: v })
                 } else {
                     open[d].vals.push(v)
-                },
-                None => {},
+                }
             }
             done = None
             let at = open[d].at
@@ -2366,15 +2343,14 @@ fn assemble(parts: List[Part]) -> Node {
                     depth = depth + 1
                 },
             }
-            match done {
-                Some(n) => if cols == 0 {
+            if let Some(n) = done {
+                if cols == 0 {
                     result = n
                 } else {
                     put_at(mut items, top, n)
                     put_at(mut keys, top, "")
                     top = top + 1
-                },
-                None => {},
+                }
             }
         }
     }
@@ -2459,12 +2435,9 @@ fn put_some_fields(keys: List[Str], values: List[Option[List[Part]]]) -> List[Pa
     let mut ks: List[Str] = []
     let mut vs: List[List[Part]] = []
     for (i, k) in keys.with_index() {
-        match values[i] {
-            Some(v) => {
-                ks.push(k)
-                vs.push(v)
-            },
-            None => (),
+        if let Some(v) = values[i] {
+            ks.push(k)
+            vs.push(v)
         }
     }
     put_fields(ks, vs)

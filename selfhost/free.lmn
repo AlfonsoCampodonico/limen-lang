@@ -1,11 +1,9 @@
 // The free variables of an expression, and whether a closure body can
-// return early (`return` or `?`) from itself, as src/free.ml has them.
-// Lowering uses them to decide which closure literals to inline and which
-// pipelines to fuse into one loop.
+// return early (`return` or `?`) from itself. Lowering uses them to decide
+// which closure literals to inline and which pipelines to fuse into one loop.
 //
-// The lists come out in OCaml's order (each new name in front), because
-// lowering looks the names up in that order and a lookup can create a
-// capture, which numbers a variable.
+// The lists have each new name in front, and lowering looks the names up in
+// that order: a lookup can create a capture, which numbers a variable.
 use ast
 
 // The names `p` binds, in front of `acc`.

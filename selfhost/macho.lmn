@@ -4,34 +4,8 @@
 // return address the same way and saves nothing else, which is the one
 // shape a compact entry says by itself.
 use dwarf
+use little
 use obj
-
-fn u8(mut b: Bytes, x: Int) {
-    b.push(x & 255)
-}
-
-fn u16(mut b: Bytes, x: Int) {
-    u8(mut b, x)
-    u8(mut b, x >> 8)
-}
-
-fn u32(mut b: Bytes, x: Int) {
-    u16(mut b, x & 65535)
-    u16(mut b, (x >> 16) & 65535)
-}
-
-fn u64(mut b: Bytes, x: Int) {
-    u32(mut b, x & 4294967295)
-    u32(mut b, (x >> 32) & 4294967295)
-}
-
-// A name in 16 bytes, padded with zeros.
-fn name16(mut b: Bytes, s: Str) {
-    b.push_all(s.to_bytes())
-    for _ in s.len()..<16 {
-        b.push(0)
-    }
-}
 
 struct Section {
     name: Str,
@@ -47,8 +21,8 @@ struct Section {
 // `ext` false, the section's number), whether it is relative to its place,
 // the size as a power of two, and the type.
 fn rel(mut b: Bytes, at: Int, sym: Int, pcrel: Bool, log: Int, ext: Bool, typ: Int) {
-    u32(mut b, at)
-    u32(mut b, sym | ((if pcrel { 1 } else { 0 }) << 24) | (log << 25) | ((if ext { 1 } else { 0 }) << 27) | (typ << 28))
+    little.u32(mut b, at)
+    little.u32(mut b, sym | ((if pcrel { 1 } else { 0 }) << 24) | (log << 25) | ((if ext { 1 } else { 0 }) << 27) | (typ << 28))
 }
 
 // Each symbol with its place in the file's symbol table: the local ones,
@@ -83,17 +57,17 @@ fn symbols(o: obj.Obj, starts: List[Int]) -> Symbols {
             index[i] = next
             next = next + 1
             counts[pass] = counts[pass] + 1
-            u32(mut table, names.len())
+            little.u32(mut table, names.len())
             // C's names have a `_` before them; `l` starts a name that is
             // the object's own
             let first = if pass == 0 { "l" } else { "_" }
             names.push_all((first + s.name).to_bytes())
             names.push(0)
             // N_SECT, N_EXT; undefined is N_UNDF | N_EXT
-            u8(mut table, [14, 15, 1][pass])
-            u8(mut table, s.sect)
-            u16(mut table, 0)
-            u64(mut table, if pass == 2 { 0 } else { starts[s.sect] + s.value })
+            little.u8(mut table, [14, 15, 1][pass])
+            little.u8(mut table, s.sect)
+            little.u16(mut table, 0)
+            little.u64(mut table, if pass == 2 { 0 } else { starts[s.sect] + s.value })
         }
         if pass > 0 {
             continue
@@ -105,13 +79,13 @@ fn symbols(o: obj.Obj, starts: List[Int]) -> Symbols {
             data_of[i] = next
             next = next + 1
             counts[0] = counts[0] + 1
-            u32(mut table, names.len())
+            little.u32(mut table, names.len())
             names.push_all("GCC_except_table{i}".to_bytes())
             names.push(0)
-            u8(mut table, 14)
-            u8(mut table, 4)
-            u16(mut table, 0)
-            u64(mut table, starts[4] + c.lsda)
+            little.u8(mut table, 14)
+            little.u8(mut table, 4)
+            little.u16(mut table, 0)
+            little.u64(mut table, starts[4] + c.lsda)
         }
     }
     Symbols { index, data_of, table, names, locals: counts[0], globals: counts[1], undefined: counts[2] }
@@ -159,23 +133,23 @@ fn unwind(o: obj.Obj, data_of: List[Int], personality: Int) -> (Bytes, Bytes) {
     let mut rs = bytes([])
     for (i, c) in o.codes.with_index() {
         rel(mut rs, b.len(), 1, false, 3, false, 0)
-        u64(mut b, c.start)
-        u32(mut b, c.len)
+        little.u64(mut b, c.start)
+        little.u32(mut b, c.len)
         // UNWIND_HAS_LSDA
         let mut pairs = 0
         for r in c.saved {
             // each pair of x19 to x28, and of d8 to d15 (72 on), has a bit
             pairs = pairs | (1 << (if r < 64 { (r - 19) / 2 } else { 8 + (r - 72) / 2 }))
         }
-        u32(mut b, 0x04000000 | pairs | (if c.lsda >= 0 { 0x40000000 } else { 0 }))
+        little.u32(mut b, 0x04000000 | pairs | (if c.lsda >= 0 { 0x40000000 } else { 0 }))
         if c.lsda >= 0 {
             rel(mut rs, b.len(), personality, false, 3, true, 0)
-            u64(mut b, 0)
+            little.u64(mut b, 0)
             rel(mut rs, b.len(), data_of[i], false, 3, true, 0)
-            u64(mut b, 0)
+            little.u64(mut b, 0)
         } else {
-            u64(mut b, 0)
-            u64(mut b, 0)
+            little.u64(mut b, 0)
+            little.u64(mut b, 0)
         }
     }
     (b, rs)
@@ -236,68 +210,68 @@ pub fn write(o: obj.Obj) -> Bytes {
     let mut at = round(content + size, 8)
     let mut out = bytes([])
     // MH_MAGIC_64, CPU_TYPE_ARM64, MH_OBJECT
-    u32(mut out, 0xFEEDFACF)
-    u32(mut out, 0x0100000C)
-    u32(mut out, 0)
-    u32(mut out, 1)
-    u32(mut out, 4)
-    u32(mut out, commands)
-    u32(mut out, 0)
-    u32(mut out, 0)
+    little.u32(mut out, 0xFEEDFACF)
+    little.u32(mut out, 0x0100000C)
+    little.u32(mut out, 0)
+    little.u32(mut out, 1)
+    little.u32(mut out, 4)
+    little.u32(mut out, commands)
+    little.u32(mut out, 0)
+    little.u32(mut out, 0)
     // LC_SEGMENT_64: one unnamed segment holds every section of an object
-    u32(mut out, 25)
-    u32(mut out, segment_size)
-    name16(mut out, "")
-    u64(mut out, 0)
-    u64(mut out, size)
-    u64(mut out, content)
-    u64(mut out, size)
-    u32(mut out, 7)
-    u32(mut out, 7)
-    u32(mut out, sections.len())
-    u32(mut out, 0)
+    little.u32(mut out, 25)
+    little.u32(mut out, segment_size)
+    little.name16(mut out, "")
+    little.u64(mut out, 0)
+    little.u64(mut out, size)
+    little.u64(mut out, content)
+    little.u64(mut out, size)
+    little.u32(mut out, 7)
+    little.u32(mut out, 7)
+    little.u32(mut out, sections.len())
+    little.u32(mut out, 0)
     for (i, s) in sections.with_index() {
-        name16(mut out, s.name)
-        name16(mut out, s.segment)
-        u64(mut out, addrs[i])
-        u64(mut out, s.data.len())
-        u32(mut out, content + addrs[i])
-        u32(mut out, s.align)
+        little.name16(mut out, s.name)
+        little.name16(mut out, s.segment)
+        little.u64(mut out, addrs[i])
+        little.u64(mut out, s.data.len())
+        little.u32(mut out, content + addrs[i])
+        little.u32(mut out, s.align)
         let n = s.relocs.len() / 8
-        u32(mut out, if n == 0 { 0 } else { at })
-        u32(mut out, n)
-        u32(mut out, s.flags)
-        u32(mut out, 0)
-        u32(mut out, 0)
-        u32(mut out, 0)
+        little.u32(mut out, if n == 0 { 0 } else { at })
+        little.u32(mut out, n)
+        little.u32(mut out, s.flags)
+        little.u32(mut out, 0)
+        little.u32(mut out, 0)
+        little.u32(mut out, 0)
         at = at + s.relocs.len()
     }
     // LC_BUILD_VERSION: macOS 11, the first on arm64
-    u32(mut out, 50)
-    u32(mut out, 24)
-    u32(mut out, 1)
-    u32(mut out, 11 << 16)
-    u32(mut out, 11 << 16)
-    u32(mut out, 0)
+    little.u32(mut out, 50)
+    little.u32(mut out, 24)
+    little.u32(mut out, 1)
+    little.u32(mut out, 11 << 16)
+    little.u32(mut out, 11 << 16)
+    little.u32(mut out, 0)
     // LC_SYMTAB
     let count = syms.locals + syms.globals + syms.undefined
-    u32(mut out, 2)
-    u32(mut out, 24)
-    u32(mut out, at)
-    u32(mut out, count)
-    u32(mut out, at + syms.table.len())
-    u32(mut out, syms.names.len())
+    little.u32(mut out, 2)
+    little.u32(mut out, 24)
+    little.u32(mut out, at)
+    little.u32(mut out, count)
+    little.u32(mut out, at + syms.table.len())
+    little.u32(mut out, syms.names.len())
     // LC_DYSYMTAB: which symbols are local, defined here and undefined
-    u32(mut out, 11)
-    u32(mut out, 80)
-    u32(mut out, 0)
-    u32(mut out, syms.locals)
-    u32(mut out, syms.locals)
-    u32(mut out, syms.globals)
-    u32(mut out, syms.locals + syms.globals)
-    u32(mut out, syms.undefined)
+    little.u32(mut out, 11)
+    little.u32(mut out, 80)
+    little.u32(mut out, 0)
+    little.u32(mut out, syms.locals)
+    little.u32(mut out, syms.locals)
+    little.u32(mut out, syms.globals)
+    little.u32(mut out, syms.locals + syms.globals)
+    little.u32(mut out, syms.undefined)
     for _ in 0..<12 {
-        u32(mut out, 0)
+        little.u32(mut out, 0)
     }
     for (i, s) in sections.with_index() {
         while out.len() < content + addrs[i] {

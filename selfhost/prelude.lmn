@@ -1,8 +1,8 @@
-// The items every program has without declaring them, as src/prelude.ml
-// makes them: the prelude's types and the functions behind the `Error`
-// interface, the tuple structs `#tuple2` to `#tuple8`, and the built-in
-// methods of List and Map written in Limen (src/std/methods.lmn). The
-// checker puts them before the program's own items.
+// The items every program has without declaring them: the prelude's types and
+// the functions behind the `Error` interface, the tuple structs `#tuple2` to
+// `#tuple8`, and the built-in methods of List and Map written in Limen
+// (src/std/methods.lmn). The checker puts them before the program's own
+// items.
 use ast
 use parser
 

@@ -40,21 +40,14 @@ pub fn is_enum(self: Layout, t: types.Ty) -> Bool {
     }
 }
 
-fn by_value(t: types.Ty) -> List[types.Ty] {
-    match t {
-        TNamed(..) | TArray(..) => [t],
-        _ => [],
-    }
-}
-
 fn contents(self: Layout, t: types.Ty) -> List[types.Ty] {
     match t {
         TNamed(..) => if self.is_enum(t) {
-            lower.variants(self.ro, t).flat_map(|v| v.1).flat_map(by_value)
+            lower.variants(self.ro, t).flat_map(|v| v.1).flat_map(types.by_value)
         } else {
-            lower.field_types(self.ro, t).map(|f| f.1).flat_map(by_value)
+            lower.field_types(self.ro, t).map(|f| f.1).flat_map(types.by_value)
         },
-        TArray(e, _) => by_value(e),
+        TArray(e, _) => types.by_value(e),
         _ => [],
     }
 }
@@ -73,11 +66,8 @@ pub fn is_boxed(mut self: Layout, t: types.Ty) -> Bool {
         return false
     }
     let k = lower.show(t)
-    match self.boxed.get(k) {
-        Some(b) => {
-            return b
-        },
-        None => {},
+    if let Some(b) = self.boxed.get(k) {
+        return b
     }
     let mut seen: List[types.Ty] = []
     let mut todo = [t]
@@ -108,15 +98,6 @@ pub fn is_boxed(mut self: Layout, t: types.Ty) -> Bool {
     found
 }
 
-fn lane_size(l: types.Ty) -> Int {
-    match l {
-        TInt | TFloat => 8,
-        TFloat32 => 4,
-        TFixed(_, b) => b / 8,
-        _ => 1,
-    }
-}
-
 // The size and alignment of a value of type `t`.
 pub fn shape(mut self: Layout, t: types.Ty) -> Shape {
     match t {
@@ -124,14 +105,11 @@ pub fn shape(mut self: Layout, t: types.Ty) -> Shape {
         TFloat32 => Shape { size: 4, align: 4 },
         TBool | TUnit => Shape { size: 1, align: 1 },
         TFixed(_, b) => Shape { size: b / 8, align: b / 8 },
-        TSimd(l, TLen(n)) => Shape { size: n * lane_size(l), align: lane_size(l) },
+        TSimd(l, TLen(n)) => Shape { size: n * types.lane_size(l), align: types.lane_size(l) },
         TNamed(..) | TArray(..) => {
             let k = lower.show(t)
-            match self.shapes.get(k) {
-                Some(s) => {
-                    return s
-                },
-                None => {},
+            if let Some(s) = self.shapes.get(k) {
+                return s
             }
             let s = self.composite(t)
             self.shapes[k] = s
@@ -237,14 +215,6 @@ pub fn box_size(mut self: Layout, t: types.Ty) -> Int {
     self.enum_body(t).1.size
 }
 
-// An array's element offset: `i` times the element's size.
-pub fn elem_size(mut self: Layout, t: types.Ty) -> Int {
-    match t {
-        TArray(e, _) | TList(e) => self.shape(e).size,
-        _ => panic("layout.elem_size"),
-    }
-}
-
 // ---------- the C calling convention: System V, x86-64 ----------
 
 // How a value is passed or returned: in integer registers, in SSE
@@ -261,7 +231,7 @@ fn scalars(mut self: Layout, t: types.Ty, base: Int, mut out: List[(Int, Bool)])
     match t {
         TFloat | TFloat32 => out.push((base, true)),
         TSimd(l, TLen(n)) => {
-            let ls = lane_size(l)
+            let ls = types.lane_size(l)
             let f = l == TFloat || l == TFloat32
             for i in 0..<n {
                 out.push((base + i * ls, f))

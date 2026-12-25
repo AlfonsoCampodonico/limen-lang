@@ -1,8 +1,8 @@
 // `limen test --coverage`: which lines of the program's own code its tests
-// ran, as src/coverage.ml reports them. A line counts when a statement or a
-// block's value starts on it; the test binary, built with coverage, says
-// which of those places ran (`limen-coverage: OFFSET FILE` lines on stderr).
-// Test functions, foreign ones and the standard library are left out.
+// ran. A line counts when a statement or a block's value starts on it; the
+// test binary, built with coverage, says which of those places ran
+// (`limen-coverage: OFFSET FILE` lines on stderr). Test functions, foreign
+// ones and the standard library are left out.
 use ast
 use diag
 
@@ -40,10 +40,7 @@ fn block(mut out: List[(Int, Int)], b: ast.Block) {
                 expr(mut out, a)
                 expr(mut out, v)
             },
-            SReturn(e) => match e {
-                Some(x) => expr(mut out, x),
-                None => {},
-            },
+            SReturn(e) => if let Some(x) = e { expr(mut out, x) },
             SWhile(c, body) => {
                 expr(mut out, c)
                 block(mut out, body)
@@ -58,10 +55,7 @@ fn block(mut out: List[(Int, Int)], b: ast.Block) {
             },
             SLetElse(_, e, other) => {
                 expr(mut out, e)
-                match other {
-                    Some(b) => block(mut out, b),
-                    None => {},
-                }
+                if let Some(b) = other { block(mut out, b) }
             },
             SBreak | SContinue => {},
             // expanded when modules load
@@ -69,12 +63,9 @@ fn block(mut out: List[(Int, Int)], b: ast.Block) {
             SDefer(_, body) => block(mut out, body),
         }
     }
-    match b.tail {
-        Some(e) => {
-            add(mut out, e.span)
-            expr(mut out, e)
-        },
-        None => {},
+    if let Some(e) = b.tail {
+        add(mut out, e.span)
+        expr(mut out, e)
     }
 }
 
@@ -87,10 +78,7 @@ fn conds(mut out: List[(Int, Int)], cs: List[ast.Cond]) {
 }
 
 fn opt(mut out: List[(Int, Int)], e: Option[ast.Expr]) {
-    match e {
-        Some(x) => expr(mut out, x),
-        None => {},
-    }
+    if let Some(x) = e { expr(mut out, x) }
 }
 
 fn expr(mut out: List[(Int, Int)], e: ast.Expr) {
@@ -98,10 +86,7 @@ fn expr(mut out: List[(Int, Int)], e: ast.Expr) {
         EInt(_) | EFloat(_) | EMeasure(..) | EBool(_) | EUnit | EVar(_) => {},
         EStr(parts) => {
             for p in parts {
-                match p {
-                    SPExpr(x) => expr(mut out, x),
-                    SPLit(_) => {},
-                }
+                if let SPExpr(x) = p { expr(mut out, x) }
             }
         },
         EList(es) => {

@@ -1,6 +1,6 @@
 // `json.encode(x)` and `json.decode(s)`, and `sql.decode(row)`,
 // `db.all(text, params)`, `db.one(text, params)` and `sql.values(x)`: the
-// compiler writes the conversion, as src/derive.ml does.
+// compiler writes the conversion.
 //
 // The standard json module declares both as generic functions whose
 // bodies never run, so the checker types every use like any call. Once a
@@ -46,6 +46,7 @@
 // the error where it happened). A direction without its function is E0212
 // where it is used.
 use ast
+use builtins
 use deriving
 use diag
 use env
@@ -139,7 +140,7 @@ struct Gen {
 }
 
 // A type without its JSON form: what holds it, and the state when it was
-// found (src/derive.ml raises Unsupported, keeping what it wrote).
+// found (what was written up to there is kept).
 struct Fail {
     what: Str,
     g: Gen,
@@ -286,7 +287,7 @@ fn field_ty(env: List[(Str, types.Ty)], t: ast.TyExpr) -> Result[types.Ty, Str] 
         TyName("List", [a]) => Ok(TList(field_ty(env, a)?)),
         TyName("Map", [k, v]) => Ok(TMap(field_ty(env, k)?, field_ty(env, v)?)),
         TyName("Simd", [l, n]) if lanes_of(env, n).is_some() => Ok(TSimd(field_ty(env, l)?, lanes_of(env, n) ?? TErr)),
-        TyName(n, _) if is_cap(n) => Err("`{n}`"),
+        TyName(n, _) if builtins.cap_names().contains(n) => Err("`{n}`"),
         TyName("#errors", _) => Err("an error set"),
         TyName(n, _) if ["Array", "dyn", "Chan", "Atomic", "Shared", "Group"].contains(n) => Err("`{n}`"),
         TyName(n, args) => {
@@ -309,10 +310,6 @@ fn lanes_of(env: List[(Str, types.Ty)], n: ast.TyExpr) -> Option[types.Ty] {
         TyName(p, []) => env.find(|e| e.0 == p).map(|e| e.1),
         _ => None,
     }
-}
-
-fn is_cap(n: Str) -> Bool {
-    ["Root", "Net", "Fs", "Stdout", "Stderr", "Clock", "Listen", "Listener", "Conn", "Rand", "Stdin", "Env", "Exec", "Foreign", "Revoker", "Signals", "UdpConn", "UdpListener", "UdpPeer", "Ui", "Faults"].contains(n)
 }
 
 fn fn_item(g: Gen, name: Str, params: List[ast.Param], ret: ast.TyExpr, body: ast.Block) -> ast.Item {
@@ -499,10 +496,7 @@ fn classify(g: Gen, t: types.Ty) -> Gen {
 // step at a time, `step$N`.
 fn coders(g: Gen, t: types.Ty) -> Result[((Str, Str), Gen), Fail] {
     let t = bare(t)
-    match g.names.get(show(g, t)) {
-        Some(_) => { return Ok((names_of(g, t), g)) },
-        None => {},
-    }
+    if let Some(_) = g.names.get(show(g, t)) { return Ok((names_of(g, t), g)) }
     match t {
         TInt | TFloat | TFloat32 | TStr | TBool | TFixed(..) => { return Ok((names_of(g, t), g)) },
         TNamed(n, []) if n == jf(g, g.vt) => { return Ok((names_of(g, t), g)) },
@@ -797,10 +791,7 @@ fn bodies(g: Gen, t: types.Ty) -> Result[((ast.Block, ast.Block, Option[ast.Bloc
         // an array of its lanes, exactly as many as it has: lanes are
         // numbers or Bools, so it never holds itself
         TSimd(l, n) => {
-            let count = match n {
-                TLen(c) => c,
-                _ => { return Err(unsupported(g, "a `Simd` whose number of lanes is a type parameter")) },
-            }
+            let TLen(count) = n else { return Err(unsupported(g, "a `Simd` whose number of lanes is a type parameter")) }
             let g = need(g, [l])?
             let mut lanes: List[types.Ty] = []
             for _ in 0..<count {
@@ -1036,10 +1027,7 @@ fn put_all(g0: Gen, ts: List[(types.Ty, ast.Expr)]) -> Result[(List[ast.Stmt], G
 fn writer(g0: Gen, t: types.Ty) -> Result[(Str, Gen), Fail] {
     let mut g = g0
     let key = "text " + show(g, t)
-    match g.names.get(key) {
-        Some(k) => { return Ok((jf(g, "text${k}"), g)) },
-        None => {},
-    }
+    if let Some(k) = g.names.get(key) { return Ok((jf(g, "text${k}"), g)) }
     let k = tag(key)
     g.names[key] = k
     let x = var(g, "x")
@@ -1191,10 +1179,7 @@ fn getter(g0: Gen, t: types.Ty) -> Result[(Str, Bool, Gen), Fail] {
         _ => { return Err(unsupported(g, quoted(g, t))) },
     }
     let key = "read " + show(g, t)
-    match g.names.get(key) {
-        Some(k) => { return Ok((jf(g, "read${k}"), part, g)) },
-        None => {},
-    }
+    if let Some(k) = g.names.get(key) { return Ok((jf(g, "read${k}"), part, g)) }
     let k = tag(key)
     g.names[key] = k
     g = classify(g, t)
@@ -1464,11 +1449,8 @@ fn key_of(sd: ast.StructDecl, f: Str) -> Str {
 // sql module's name here.
 fn row_coders(g: Gen, t: types.Ty) -> Result[((Str, Str), Gen), Fail] {
     let key = "row " + show(g, t)
-    match g.names.get(key) {
-        Some(k) => {
-            return Ok(((jf(g, "row${k}"), jf(g, "values${k}")), g))
-        },
-        None => {},
+    if let Some(k) = g.names.get(key) {
+        return Ok(((jf(g, "row${k}"), jf(g, "values${k}")), g))
     }
     let (n, args) = match t {
         TNamed(n, args) if g.structs.contains(n) && !ast.is_tuple_name(n) => (n, args),
@@ -1704,10 +1686,7 @@ struct Choice {
 // variants.
 fn proto_oneof(g: Gen, ft: types.Ty) -> Option[(Str, List[Choice])] {
     let (n, args) = match ft {
-        TNamed("Option", [a]) => match proto_enum(g, a) {
-            Some(x) => x,
-            None => { return None },
-        },
+        TNamed("Option", [a]) => proto_enum(g, a)?,
         _ => { return None },
     }
     let ed = g.enums[n]
@@ -1738,15 +1717,12 @@ fn proto_variants(g: Gen, n: Str) -> List[(Str, Int)] {
 // a message or an enum without payloads (an element), or an Option or List
 // of one, or a Map from `Str` or an integer to one.
 fn proto_check(g: Gen, top: types.Ty) -> Result[(), Str] {
-    match proto_conv(g, top) {
-        Some((_, r)) => {
-            if proto_struct(g, proto_rep(g, top)).is_none() {
-                return Err("it is represented as {quoted(g, r)}, and only a struct whose fields have `@field` numbers is a message")
-            }
-            let mut seen: Map[Str, Bool] = map()
-            return proto_elem(g, top, top, mut seen)
-        },
-        None => {},
+    if let Some((_, r)) = proto_conv(g, top) {
+        if proto_struct(g, proto_rep(g, top)).is_none() {
+            return Err("it is represented as {quoted(g, r)}, and only a struct whose fields have `@field` numbers is a message")
+        }
+        let mut seen: Map[Str, Bool] = map()
+        return proto_elem(g, top, top, mut seen)
     }
     match proto_struct(g, top) {
         Some((n, args)) => {
@@ -1775,10 +1751,7 @@ fn proto_message(g: Gen, top: types.Ty, t: types.Ty, n: Str, args: List[types.Ty
             (None, Ok(x)) => proto_oneof(g, x),
             _ => None,
         }
-        match f.num {
-            Some((k, _)) => proto_take(g, t, mut taken, k, "field `{f.name}`")?,
-            None => {},
-        }
+        if let Some((k, _)) = f.num { proto_take(g, t, mut taken, k, "field `{f.name}`")? }
         if f.num.is_none() && oneof.is_none() {
             return Err("field `{f.name}` of {quoted(g, t)} has no `@field` number")
         }
@@ -1786,29 +1759,23 @@ fn proto_message(g: Gen, top: types.Ty, t: types.Ty, n: Str, args: List[types.Ty
             Ok(x) => x,
             Err(w) => { return Err("field `{f.name}` of {quoted(g, t)} holds {w}, which has no protobuf form") },
         }
-        match f.kind {
-            Some(k) => {
-                let a = match ft {
-                    TNamed("Option", [a]) => a,
-                    TList(a) => a,
-                    TMap(_, v) => v,
-                    _ => ft,
-                }
-                if proto_kind(a, k).is_none() {
-                    return Err("field `{f.name}` of {quoted(g, t)} is {quoted(g, ft)}, which protobuf does not write as `{k}`")
-                }
-            },
-            None => {},
+        if let Some(k) = f.kind {
+            let a = match ft {
+                TNamed("Option", [a]) => a,
+                TList(a) => a,
+                TMap(_, v) => v,
+                _ => ft,
+            }
+            if proto_kind(a, k).is_none() {
+                return Err("field `{f.name}` of {quoted(g, t)} is {quoted(g, ft)}, which protobuf does not write as `{k}`")
+            }
         }
         match oneof {
             Some((e, vs)) => {
                 for v in vs {
                     proto_take(g, t, mut taken, v.num, "variant `{v.name}` of `{e}`")?
-                    match v.kind {
-                        Some(w) if proto_kind(v.ty, w).is_none() => {
-                            return Err("variant `{v.name}` of `{e}` is {quoted(g, v.ty)}, which protobuf does not write as `{w}`")
-                        },
-                        _ => {},
+                    if let Some(w) = v.kind && proto_kind(v.ty, w).is_none() {
+                        return Err("variant `{v.name}` of `{e}` is {quoted(g, v.ty)}, which protobuf does not write as `{w}`")
                     }
                     proto_elem(g, top, v.ty, mut seen)?
                 }
@@ -1850,13 +1817,10 @@ fn proto_needs(g: Gen, k: Str, t: types.Ty, mut met: Map[Str, Bool]) -> Bool {
             let sd = g.structs[n]
             let env = sd.generics.zip(args)
             for f in sd.fields {
-                match field_ty(env, f.ty) {
-                    Ok(ft) => {
-                        if proto_needs(g, k, ft, mut met) {
-                            return true
-                        }
-                    },
-                    Err(_) => {},
+                if let Ok(ft) = field_ty(env, f.ty) {
+                    if proto_needs(g, k, ft, mut met) {
+                        return true
+                    }
                 }
             }
             false
@@ -1888,14 +1852,11 @@ fn proto_field(g: Gen, top: types.Ty, ft: types.Ty, mut seen: Map[Str, Bool]) ->
 }
 
 fn proto_elem(g: Gen, top: types.Ty, a: types.Ty, mut seen: Map[Str, Bool]) -> Result[(), Str] {
-    match proto_conv(g, a) {
-        Some((_, r)) => {
-            if proto_scalar(r).is_none() && proto_struct(g, r).is_none() && proto_enum(g, r).is_none() && proto_conv(g, r).is_none() {
-                return Err("it holds {quoted(g, a)}, represented as {quoted(g, r)}, which has no protobuf form")
-            }
-            return proto_elem(g, top, r, mut seen)
-        },
-        None => {},
+    if let Some((_, r)) = proto_conv(g, a) {
+        if proto_scalar(r).is_none() && proto_struct(g, r).is_none() && proto_enum(g, r).is_none() && proto_conv(g, r).is_none() {
+            return Err("it holds {quoted(g, a)}, represented as {quoted(g, r)}, which has no protobuf form")
+        }
+        return proto_elem(g, top, r, mut seen)
     }
     if proto_scalar(a).is_some() {
         return Ok(())
@@ -1919,16 +1880,10 @@ fn proto_elem(g: Gen, top: types.Ty, a: types.Ty, mut seen: Map[Str, Bool]) -> R
 // or an enum the first time it is asked for, after the coders of its
 // fields' types, in order.
 fn proto_coders(g: Gen, t: types.Ty) -> ((Str, Str, Int), Gen) {
-    match proto_scalar(t) {
-        Some((s, w)) => { return ((jf(g, "of_" + s), jf(g, "from_" + s), w), g) },
-        None => {},
-    }
+    if let Some((s, w)) = proto_scalar(t) { return ((jf(g, "of_" + s), jf(g, "from_" + s), w), g) }
     let wire = proto_wire(g, t)
     let key = show(g, t)
-    match g.names.get(key) {
-        Some(k) => { return ((jf(g, "to${k}"), jf(g, "from${k}"), wire), g) },
-        None => {},
-    }
+    if let Some(k) = g.names.get(key) { return ((jf(g, "to${k}"), jf(g, "from${k}"), wire), g) }
     let mut g = g
     let k = tag(key)
     g.names[key] = k
@@ -1976,14 +1931,11 @@ fn proto_bodies(g0: Gen, t: types.Ty) -> ((ast.Block, ast.Block), Gen) {
             let fs = proto_fields(g, n, args)
             // the parts' coders first, in order
             for (_, _, ft, _) in fs {
-                match proto_oneof(g, ft) {
-                    Some((_, vs)) => {
-                        for v in vs {
-                            g = proto_coders(g, v.ty).1
-                        }
-                        continue
-                    },
-                    None => {},
+                if let Some((_, vs)) = proto_oneof(g, ft) {
+                    for v in vs {
+                        g = proto_coders(g, v.ty).1
+                    }
+                    continue
                 }
                 match ft {
                     TNamed("Option", [a]) => {
@@ -2102,21 +2054,15 @@ fn lacking_in(g: Gen, t: types.Ty, encode: Bool, mut seen: Map[Str, Bool]) -> Op
         return None
     }
     seen[k] = true
-    match t {
-        TNamed(n, _) if g.convs.contains(n) => {
-            let c = g.convs[n]
-            let has = if encode { c.enc.is_some() } else { c.dec.is_some() }
-            if !has {
-                return Some((c, k))
-            }
-        },
-        _ => {},
+    if let TNamed(n, _) = t && g.convs.contains(n) {
+        let c = g.convs[n]
+        let has = if encode { c.enc.is_some() } else { c.dec.is_some() }
+        if !has {
+            return Some((c, k))
+        }
     }
     for u in kids(g, t) {
-        match lacking_in(g, u, encode, mut seen) {
-            Some(c) => { return Some(c) },
-            None => {},
-        }
+        if let Some(c) = lacking_in(g, u, encode, mut seen) { return Some(c) }
     }
     None
 }
@@ -2144,10 +2090,7 @@ fn closed(g: Gen, file: Int, t: types.Ty, mut seen: Map[Str, Bool]) -> Option[(S
         _ => kids(g, t),
     }
     for u in parts {
-        match closed(g, file, u, mut seen) {
-            Some(c) => { return Some(c) },
-            None => {},
-        }
+        if let Some(c) = closed(g, file, u, mut seen) { return Some(c) }
     }
     None
 }
@@ -2195,15 +2138,14 @@ pub struct Conversions {
     pub diags: List[diag.Diag],
 }
 
-// The `@encode` and `@decode` functions of `items` (which checked as `c`),
-// as src/derive.ml's `conversions` finds them (E0129, E0402): each takes
-// one value and gives another, a struct or enum declared in the same module
-// to and from its representation, at most one of each per type, both through
-// the same representation, and the representation never holds the type
-// again. A type with type parameters is converted for all of its arguments:
-// the function's type parameters are the type's, in any order and by any
-// names, without bounds. In a module they are `pub`:
-// the conversions are written in the json, yaml and sql modules.
+// The `@encode` and `@decode` functions of `items` (which checked as
+// `c`)(E0129, E0402): each takes one value and gives another, a struct or
+// enum declared in the same module to and from its representation, at most
+// one of each per type, both through the same representation, and the
+// representation never holds the type again. A type with type parameters is
+// converted for all of its arguments: the function's type parameters are the
+// type's, in any order and by any names, without bounds. In a module they are
+// `pub`: the conversions are written in the json, yaml and sql modules.
 pub fn conversions(items: List[ast.Item], c: typecheck.Checked) -> Conversions {
     let mut structs: Map[Str, ast.StructDecl] = map()
     let mut enums: Map[Str, ast.EnumDecl] = map()
@@ -2250,26 +2192,20 @@ pub fn conversions(items: List[ast.Item], c: typecheck.Checked) -> Conversions {
             Some(h) => if encode { h.enc } else { h.dec },
             None => None,
         }
-        match same {
-            Some(prev) => {
-                let pname = where_.get(prev).map(|w| w.1) ?? prev
-                diags.push(diag.error("E0129", d.span, "`{n}` has two `@{kind}` functions, `{pname}` and `{name}`"))
-                continue
-            },
-            None => {},
+        if let Some(prev) = same {
+            let pname = where_.get(prev).map(|w| w.1) ?? prev
+            diags.push(diag.error("E0129", d.span, "`{n}` has two `@{kind}` functions, `{pname}` and `{name}`"))
+            continue
         }
-        match have {
-            Some(h) if show(g, rep_at(h, fresh_of(h))) != show(g, rep_at(found, fresh_of(h))) => {
-                let own = params_of(h)
-                let r = rep_at(found, own)
-                let hr = rep_at(h, own)
-                let other = (if encode { h.dec } else { h.enc }) ?? ""
-                let oname = where_.get(other).map(|w| w.1) ?? other
-                let (en, er, dn, dr) = if encode { (name, r, oname, hr) } else { (oname, hr, name, r) }
-                diags.push(diag.error("E0129", d.span, "`{en}` gives {quoted(g, er)}, but `{dn}` takes {quoted(g, dr)}").note("a type has one representation: `@encode` gives it and `@decode` takes it"))
-                continue
-            },
-            _ => {},
+        if let Some(h) = have && show(g, rep_at(h, fresh_of(h))) != show(g, rep_at(found, fresh_of(h))) {
+            let own = params_of(h)
+            let r = rep_at(found, own)
+            let hr = rep_at(h, own)
+            let other = (if encode { h.dec } else { h.enc }) ?? ""
+            let oname = where_.get(other).map(|w| w.1) ?? other
+            let (en, er, dn, dr) = if encode { (name, r, oname, hr) } else { (oname, hr, name, r) }
+            diags.push(diag.error("E0129", d.span, "`{en}` gives {quoted(g, er)}, but `{dn}` takes {quoted(g, dr)}").note("a type has one representation: `@encode` gives it and `@decode` takes it"))
+            continue
         }
         if module_of(d.name) != "" && !d.public {
             diags.push(diag.error("E0402", asp, "`{name}` is `@{kind}`, so it must be `pub`: the conversions are written in the json, yaml and sql modules").note("mark it `pub fn`"))
@@ -2299,10 +2235,7 @@ pub fn conversions(items: List[ast.Item], c: typecheck.Checked) -> Conversions {
 }
 
 fn holds_type(g: Gen, t: types.Ty, n: Str, mut seen: Map[Str, Bool]) -> Bool {
-    match t {
-        TNamed(m, _) if m == n => { return true },
-        _ => {},
-    }
+    if let TNamed(m, _) = t && m == n { return true }
     let k = show(g, t)
     if seen.contains(k) {
         return false
@@ -2380,10 +2313,7 @@ fn check_conv(g: Gen, d: ast.FnDecl, kind: Str) -> Result[Conv, Str] {
 fn param_names(args: List[ast.TyExpr]) -> List[Str] {
     let mut out: List[Str] = []
     for a in args {
-        match a.desc {
-            TyName(p, []) => out.push(p),
-            _ => {},
-        }
+        if let TyName(p, []) = a.desc { out.push(p) }
     }
     out
 }
@@ -2440,11 +2370,8 @@ fn plain_fns(items: List[ast.Item], deps: List[Str]) -> Map[Str, Bool] {
         return out
     }
     for i in items {
-        match i {
-            IFn(d) if of.contains(module_of(d.name)) && d.test.is_none() && d.convert.is_none() && d.export.is_none() && d.konst.is_none() && !d.params.any(|p| p.name == "self") => {
-                out[d.name] = false
-            },
-            _ => {},
+        if let IFn(d) = i && of.contains(module_of(d.name)) && d.test.is_none() && d.convert.is_none() && d.export.is_none() && d.konst.is_none() && !d.params.any(|p| p.name == "self") {
+            out[d.name] = false
         }
     }
     out
@@ -2455,8 +2382,23 @@ fn plain_fns(items: List[ast.Item], deps: List[Str]) -> Map[Str, Bool] {
 // next expression can have.
 pub struct Expanded {
     pub items: List[ast.Item],
+    // the files, by number, whose functions are not as they were
+    pub changed: Map[Int, Bool],
     pub diags: List[diag.Diag],
     pub next_id: Int,
+}
+
+// Keeps what `x` says of the use `e`, and gives the conversions written so
+// far.
+fn put(x: Converted, e: ast.Expr, mut wrappers: Map[Str, Str], mut rewrites: Map[Int, ast.ExprDesc], mut diags: List[diag.Diag]) -> Gen {
+    wrappers = x.wrappers
+    if let Some(r) = x.rewrite {
+        rewrites[e.id] = r
+    }
+    if let Some(d) = x.diag {
+        diags.push(d)
+    }
+    x.g
 }
 
 // The loaded program's `items`, which checked as `c`, with every
@@ -2530,18 +2472,15 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
     // the functions `@derive(default)` wrote (deriving.lmn)
     let mut fns: Map[Str, Bool] = map()
     for i in items {
-        match i {
-            IFn(d) => {
-                fns[d.name] = true
-            },
-            _ => {},
+        if let IFn(d) = i {
+            fns[d.name] = true
         }
     }
     // a table test's case, then the body; a method used as a value is the
     // checker's closure that calls it (`method_value`), whose call is a use
-    // too, after the value's receiver, as in OCaml's rewritten tree
-    // in the tree. Only the expressions looked at below are kept, each with
-    // its place in the walk, since most are neither a use nor a value
+    // too, which comes after the value's receiver. Only the expressions
+    // looked at below are kept, each with its place in the walk, since most
+    // are neither a use nor a value
     let fn_names = json_fns + yaml_fns + toml_fns + proto_fns + row_fns.flat_map(|ns| ns) + (shape_of.map(|n| [n]) ?? []) + ["default", "#default"]
     let mut raw: List[(Int, ast.Expr)] = []
     let mut at = 0
@@ -2549,6 +2488,7 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
     // the expressions of each with a use are in `raw`
     let mut named_fn = plain_fns(items, deps)
     let mut spans: List[(Str, Int, Int)] = []
+    let mut file_of: Map[Int, Int] = map()
     for i in items {
         let start = raw.len()
         let mut stack = walk.roots(i)
@@ -2566,12 +2506,12 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
             }
             if keep {
                 raw.push((at, e))
+                file_of[e.id] = typecheck.item_file(i)
             }
             at = at + 1
         }
-        match i {
-            IFn(d) if raw.len() > start && named_fn.contains(d.name) => spans.push((d.name, start, raw.len())),
-            _ => {},
+        if let IFn(d) = i && raw.len() > start && named_fn.contains(d.name) {
+            spans.push((d.name, start, raw.len()))
         }
     }
     let unused = spans.filter(|x| !named_fn[x.0])
@@ -2601,13 +2541,10 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
             after = after.filter(|x| x.0 >= i)
         }
         uses.push(e)
-        match value_call(c, e) {
-            Some((form, call)) => {
-                // of two that end at one place, the later first
-                after = [(i + walk.expr(e).len() - 1, call)] + after
-                values.push((e.id, form, call.id))
-            },
-            None => {},
+        if let Some((form, call)) = value_call(c, e) {
+            // of two that end at one place, the later first
+            after = [(i + walk.expr(e).len() - 1, call)] + after
+            values.push((e.id, form, call.id))
         }
     }
     for x in after.sort_by(|x| x.0) {
@@ -2667,9 +2604,8 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
                         },
                     },
                 }
-                match problem {
-                    Some((m, note)) => diags.push(diag.error("E0133", e.span, m).note(note)),
-                    None => {},
+                if let Some((m, note)) = problem {
+                    diags.push(diag.error("E0133", e.span, m).note(note))
                 }
             },
             // `default()`: pointed at the function of the type expected there
@@ -2687,74 +2623,25 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
                     TNamed(n, _) if (structs.contains(n) || enums.contains(n)) && !ast.is_tuple_name(n) && !prelude_type(c, n) => Some(("`default()` has no value for `{show(g, t)}`: `{n}` has no `@derive(default)`", "add it where `{n}` is declared: `@derive(default)`")),
                     _ => Some(("`default()` has no value for `{show(g, t)}`", "`default()` makes a struct or an enum that has `@derive(default)`; write any other value as it is")),
                 }
-                match problem {
-                    Some((m, note)) => diags.push(diag.error("E0133", e.span, m).note(note)),
-                    None => {},
+                if let Some((m, note)) = problem {
+                    diags.push(diag.error("E0133", e.span, m).note(note))
                 }
             },
             EVar(n) if proto_fns.contains(n) => {
                 found = true
-                let x = convert_proto(pg, n, e, c, wrappers)
-                pg = x.g
-                wrappers = x.wrappers
-                match x.rewrite {
-                    Some(r) => {
-                        rewrites[e.id] = r
-                    },
-                    None => {},
-                }
-                match x.diag {
-                    Some(d) => diags.push(d),
-                    None => {},
-                }
+                pg = put(convert_proto(pg, n, e, c, wrappers), e, mut wrappers, mut rewrites, mut diags)
             },
             EVar(n) if json_fns.contains(n) => {
                 found = true
-                let x = convert(g, "json", "JSON", n, e, c, wrappers)
-                g = x.g
-                wrappers = x.wrappers
-                match x.rewrite {
-                    Some(r) => {
-                        rewrites[e.id] = r
-                    },
-                    None => {},
-                }
-                match x.diag {
-                    Some(d) => diags.push(d),
-                    None => {},
-                }
+                g = put(convert(g, "json", "JSON", n, e, c, wrappers), e, mut wrappers, mut rewrites, mut diags)
             },
             EVar(n) if yaml_fns.contains(n) => {
                 found = true
-                let x = convert(y, "yaml", "YAML", n, e, c, wrappers)
-                y = x.g
-                wrappers = x.wrappers
-                match x.rewrite {
-                    Some(r) => {
-                        rewrites[e.id] = r
-                    },
-                    None => {},
-                }
-                match x.diag {
-                    Some(d) => diags.push(d),
-                    None => {},
-                }
+                y = put(convert(y, "yaml", "YAML", n, e, c, wrappers), e, mut wrappers, mut rewrites, mut diags)
             },
             EVar(n) if toml_fns.contains(n) => {
                 found = true
-                let x = convert(tg, "toml", "TOML", n, e, c, wrappers)
-                tg = x.g
-                wrappers = x.wrappers
-                match x.rewrite {
-                    Some(r) => {
-                        rewrites[e.id] = r
-                    },
-                    None => {},
-                }
-                match x.diag {
-                    Some(d) => diags.push(d),
-                    None => {},
-                }
+                tg = put(convert(tg, "toml", "TOML", n, e, c, wrappers), e, mut wrappers, mut rewrites, mut diags)
             },
             EVar(n) if has_rows && row_module(n).is_some() => {
                 found = true
@@ -2771,11 +2658,8 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
                         rdiags[j] = rdiags[j] + [d]
                     },
                     Ok(t) if lacking(sg, t, !decode).is_some() => {
-                        match lacking(sg, t, !decode) {
-                            Some(cv) => {
-                                rdiags[j] = rdiags[j] + [missing(sg, e, what, t, cv, !decode)]
-                            },
-                            None => {},
+                        if let Some(cv) = lacking(sg, t, !decode) {
+                            rdiags[j] = rdiags[j] + [missing(sg, e, what, t, cv, !decode)]
                         }
                     },
                     Ok(t) => match row_coders(sg, t) {
@@ -2796,18 +2680,12 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
                 let x = convert_call(pg, grpc ?? "", m, e, items, c, wrappers)
                 pg = x.g
                 wrappers = x.wrappers
-                match x.rewrite {
-                    Some(EVar(w)) => {
-                        let callee = ast.Expr { desc: EVar(w), span: e.span, id: next }
-                        next = next + 1
-                        rewrites[e.id] = ECall(callee, [recv] + args)
-                    },
-                    _ => {},
+                if let Some(EVar(w)) = x.rewrite {
+                    let callee = ast.Expr { desc: EVar(w), span: e.span, id: next }
+                    next = next + 1
+                    rewrites[e.id] = ECall(callee, [recv] + args)
                 }
-                match x.diag {
-                    Some(d) => diags.push(d),
-                    None => {},
-                }
+                if let Some(d) = x.diag { diags.push(d) }
             },
             EMethod(recv, m, _, args) if (m == "send_message" || m == "recv_message") && proto.is_some() && (grpc_on(c, recv, grpc, "Stream") || grpc_on(c, recv, grpc, "ServerCall")) => {
                 found = true
@@ -2815,28 +2693,22 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
                 let x = convert_stream(pg, grpc ?? "", kind, m, e, items, c, wrappers)
                 pg = x.g
                 wrappers = x.wrappers
-                match x.rewrite {
-                    Some(EVar(w)) => {
-                        let callee = ast.Expr { desc: EVar(w), span: e.span, id: next }
-                        next = next + 1
-                        // a `mut self` takes the receiver as a `mut` argument
-                        let r = match recv.desc {
-                            EMut(_) => recv,
-                            _ if stream_mut(items, grpc ?? "", kind, m) => {
-                                let r = ast.Expr { desc: EMut(recv), span: recv.span, id: next }
-                                next = next + 1
-                                r
-                            },
-                            _ => recv,
-                        }
-                        rewrites[e.id] = ECall(callee, [r] + args)
-                    },
-                    _ => {},
+                if let Some(EVar(w)) = x.rewrite {
+                    let callee = ast.Expr { desc: EVar(w), span: e.span, id: next }
+                    next = next + 1
+                    // a `mut self` takes the receiver as a `mut` argument
+                    let r = match recv.desc {
+                        EMut(_) => recv,
+                        _ if stream_mut(items, grpc ?? "", kind, m) => {
+                            let r = ast.Expr { desc: EMut(recv), span: recv.span, id: next }
+                            next = next + 1
+                            r
+                        },
+                        _ => recv,
+                    }
+                    rewrites[e.id] = ECall(callee, [r] + args)
                 }
-                match x.diag {
-                    Some(d) => diags.push(d),
-                    None => {},
-                }
+                if let Some(d) = x.diag { diags.push(d) }
             },
             EMethod(recv, m, _, args) if (m == "all" || m == "one") && db_module(c, recv, rgs).is_some() => {
                 found = true
@@ -2855,11 +2727,8 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
                         let w = match wrappers.get(key) {
                             Some(w) => Some(w),
                             None if lacking(sg, t, false).is_some() => {
-                                match lacking(sg, t, false) {
-                                    Some(cv) => {
-                                        rdiags[j] = rdiags[j] + [missing(sg, e, what, t, cv, false)]
-                                    },
-                                    None => {},
+                                if let Some(cv) = lacking(sg, t, false) {
+                                    rdiags[j] = rdiags[j] + [missing(sg, e, what, t, cv, false)]
                                 }
                                 None
                             },
@@ -2878,13 +2747,10 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
                                 },
                             },
                         }
-                        match w {
-                            Some(w) => {
-                                let callee = ast.Expr { desc: EVar(w), span: e.span, id: next }
-                                next = next + 1
-                                rewrites[e.id] = ECall(callee, [recv] + args)
-                            },
-                            None => {},
+                        if let Some(w) = w {
+                            let callee = ast.Expr { desc: EVar(w), span: e.span, id: next }
+                            next = next + 1
+                            rewrites[e.id] = ECall(callee, [recv] + args)
                         }
                     },
                 }
@@ -2903,13 +2769,20 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
             rewrites[v.0] = v.1
         }
     }
+    let mut changed: Map[Int, Bool] = map()
+    for (e, call) in uses.map(|e| (e.id, e.id)) + values.map(|v| (v.0, v.2)) {
+        if rewrites.contains(call) && let Some(f) = file_of.get(e) {
+            changed[f] = true
+        }
+    }
     let items = typecheck.rewrite_items({ c.state with rewrites }, items)
     let mut more: List[ast.Item] = []
     for i in g.out + y.out + tg.out + rgs.flat_map(|x| x.out) + pg.out + shape_out {
         let i2 = ids.item(i, mut next)
         more.push(i2)
+        changed[typecheck.item_file(i)] = true
     }
-    Some(Expanded { items: items + more, diags: diags + rdiags.flat_map(|d| d), next_id: next })
+    Some(Expanded { items: items + more, changed, diags: diags + rdiags.flat_map(|d| d), next_id: next })
 }
 
 // When the checker made `e` a method value, `{ let $recv = x; |a|
@@ -2981,13 +2854,11 @@ fn convert(g0: Gen, m: Str, holds: Str, n: Str, e: ast.Expr, c: typecheck.Checke
         Ok(t) => t,
     }
     let key = what + " " + show(g, t)
-    match wrappers.get(key) {
-        Some(w) => { return Converted { g, wrappers, rewrite: Some(EVar(w)), diag: None } },
-        None => {},
+    if let Some(w) = wrappers.get(key) {
+        return Converted { g, wrappers, rewrite: Some(EVar(w)), diag: None }
     }
-    match lacking(g, t, encode) {
-        Some(cv) => { return Converted { g, wrappers, rewrite: None, diag: Some(missing(g, e, what, t, cv, encode)) } },
-        None => {},
+    if let Some(cv) = lacking(g, t, encode) {
+        return Converted { g, wrappers, rewrite: None, diag: Some(missing(g, e, what, t, cv, encode)) }
     }
     match coders(g, t) {
         Ok(((to, from), g2)) => {
@@ -3000,17 +2871,11 @@ fn convert(g0: Gen, m: Str, holds: Str, n: Str, e: ast.Expr, c: typecheck.Checke
             let value_t = te(g, TyName(jf(g, g.vt), []))
             // straight to text, where the format is JSON
             let direct = if encode && text_ && g.vt == "Value" && plain(g, t) { json_of(g, t).ok() } else { None }
-            match direct {
-                Some((_, g2)) => { g = g2 },
-                None => {},
-            }
+            if let Some((_, g2)) = direct { g = g2 }
             // and straight from it
             let from_text = call(g, jf(g, "from_text"), [var(g, "s"), var(g, from)])
             let read = if !encode && text_ && g.vt == "Value" { json_read(g, t, from_text).ok() } else { None }
-            match read {
-                Some((_, g2)) => { g = g2 },
-                None => {},
-            }
+            if let Some((_, g2)) = read { g = g2 }
             let item = if let Some((body, _)) = direct {
                 fn_item(g, w, [param(g, "x", written_t)], str_t, body)
             } else if encode && text_ {
@@ -3062,24 +2927,19 @@ fn proto_wrapper(g0: Gen, encode: Bool, what: Str, e: ast.Expr, t: types.Ty, wra
     let mut wrappers = wrappers0
     g.sp = e.span
     let key = (if encode { "protobuf.encode" } else { "protobuf.decode" }) + " " + show(g, t)
-    match wrappers.get(key) {
-        Some(w) => { return Converted { g, wrappers, rewrite: Some(EVar(w)), diag: None } },
-        None => {},
+    if let Some(w) = wrappers.get(key) {
+        return Converted { g, wrappers, rewrite: Some(EVar(w)), diag: None }
     }
-    match lacking(g, t, encode) {
-        Some(cv) => { return Converted { g, wrappers, rewrite: None, diag: Some(missing(g, e, what, t, cv, encode)) } },
-        None => {},
+    if let Some(cv) = lacking(g, t, encode) {
+        return Converted { g, wrappers, rewrite: None, diag: Some(missing(g, e, what, t, cv, encode)) }
     }
-    match proto_check(g, t) {
-        Err(clause) => {
-            let why = if clause.ends_with("has no `@field` number") {
-                "give every field a number: `id: Int @field(1)`"
-            } else {
-                "protobuf holds Int, the fixed-size integers, Bool, Float, Str, Bytes, structs whose fields have `@field` numbers, enums without payloads, and Option, List and Map of those"
-            }
-            return Converted { g, wrappers, rewrite: None, diag: Some(diag.error("E0212", e.span, "`{what}` cannot convert {quoted(g, t)}: {clause}").note(why)) }
-        },
-        Ok(_) => {},
+    if let Err(clause) = proto_check(g, t) {
+        let why = if clause.ends_with("has no `@field` number") {
+            "give every field a number: `id: Int @field(1)`"
+        } else {
+            "protobuf holds Int, the fixed-size integers, Bool, Float, Str, Bytes, structs whose fields have `@field` numbers, enums without payloads, and Option, List and Map of those"
+        }
+        return Converted { g, wrappers, rewrite: None, diag: Some(diag.error("E0212", e.span, "`{what}` cannot convert {quoted(g, t)}: {clause}").note(why)) }
     }
     let ((to, from, _), g2) = proto_coders(g, t)
     g = g2
@@ -3154,15 +3014,11 @@ fn convert_stream(g0: Gen, q: Str, kind: Str, m: Str, e: ast.Expr, items: List[a
         None => { return Converted { g, wrappers, rewrite: None, diag: None } },
     }
     let key = q + " " + what + " " + show(g, t)
-    match wrappers.get(key) {
-        Some(w) => { return Converted { g, wrappers, rewrite: Some(EVar(w)), diag: None } },
-        None => {},
+    if let Some(w) = wrappers.get(key) {
+        return Converted { g, wrappers, rewrite: Some(EVar(w)), diag: None }
     }
     let x = proto_wrapper(g, send, what, e, t, wrappers)
-    let conv = match x.rewrite {
-        Some(EVar(w)) => w,
-        _ => { return x },
-    }
+    let Some(EVar(conv)) = x.rewrite else { return x }
     g = x.g
     wrappers = x.wrappers
     let params = d.params.map(|p| {
@@ -3204,20 +3060,13 @@ fn convert_call(g0: Gen, q: Str, m: Str, e: ast.Expr, items: List[ast.Item], c: 
         Ok(t) => t,
     }
     let key = q + " " + what + " " + show(g, req) + " " + show(g, resp)
-    match wrappers.get(key) {
-        Some(w) => { return Converted { g, wrappers, rewrite: Some(EVar(w)), diag: None } },
-        None => {},
+    if let Some(w) = wrappers.get(key) {
+        return Converted { g, wrappers, rewrite: Some(EVar(w)), diag: None }
     }
     let x = proto_wrapper(g, true, what, e, req, wrappers)
-    let enc = match x.rewrite {
-        Some(EVar(w)) => w,
-        _ => { return x },
-    }
+    let Some(EVar(enc)) = x.rewrite else { return x }
     let y = proto_wrapper(x.g, false, what, e, resp, x.wrappers)
-    let dec = match y.rewrite {
-        Some(EVar(w)) => w,
-        _ => { return y },
-    }
+    let Some(EVar(dec)) = y.rewrite else { return y }
     g = y.g
     wrappers = y.wrappers
     // the method it stands for, its parameters as they are written with the

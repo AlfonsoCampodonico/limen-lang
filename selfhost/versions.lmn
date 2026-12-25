@@ -1,6 +1,6 @@
-// The versions git tags name, and which repository a URL is, as
-// src/versions.ml has them: what choosing packages (selfhost/choose.lmn)
-// and the index (selfhost/registry.lmn) compare.
+// The versions git tags name, and which repository a URL is: what choosing
+// packages (selfhost/choose.lmn) and the index (selfhost/registry.lmn)
+// compare.
 //
 // A version is `v1.2.3`: the `v` is optional, and so are the last two
 // numbers (0), with an optional pre-release after a `-`, which comes before

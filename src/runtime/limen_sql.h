@@ -67,7 +67,7 @@ enum {
   W_SQL_COLUMN_DOUBLE, W_SQL_COLUMN_TEXT, W_SQL_COLUMN_BLOB, W_SQL_COLUMN_BYTES, W_SQL_ERRMSG, W_SQL_CHANGES64,
   W_SQL_PROGRESS_HANDLER, W_SQL_BUSY_HANDLER, W_SQL_OPEN_V2, W_SQL_VFS_FIND, W_SQL_VFS_REGISTER, W_SQL_NAPI
 };
-/* the symbols, in the order of the enum (cgen.ml and interp.ml fill the table from Ffi.sql_syms) */
+/* the symbols, in the order of the enum (selfhost/cgen.lmn fills the table from ffi.sql_syms) */
 
 /* what: */
 enum { W_SQL_OK, W_SQL_EPREPARE, W_SQL_ENONE, W_SQL_EALONE, W_SQL_ECOUNT, W_SQL_EBIND, W_SQL_ESTEP, W_SQL_ESTOPPED };

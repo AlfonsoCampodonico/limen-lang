@@ -6,13 +6,7 @@
 // x16 and x17, which the calling convention leaves to the linker between
 // functions, are this encoder's own: an offset or a constant too big for an
 // instruction goes through them.
-
-fn word(mut b: Bytes, x: Int) {
-    b.push(x & 255)
-    b.push((x >> 8) & 255)
-    b.push((x >> 16) & 255)
-    b.push((x >> 24) & 255)
-}
+use little
 
 pub fn patch(mut b: Bytes, at: Int, x: Int) {
     b.put_u32_le(at, (x & 4294967295).to_uint32())
@@ -38,9 +32,9 @@ pub fn mov(mut b: Bytes, d: Int, m: Int) {
     }
     if d == 31 || m == 31 {
         // to or from sp: add d, m, #0
-        word(mut b, 0x91000000 | nd(m, d))
+        little.u32(mut b, 0x91000000 | nd(m, d))
     } else {
-        word(mut b, 0xAA0003E0 | (m << 16) | d)
+        little.u32(mut b, 0xAA0003E0 | (m << 16) | d)
     }
 }
 
@@ -54,16 +48,16 @@ pub fn mov_imm(mut b: Bytes, d: Int, x: Int) {
         if part != skip {
             if first {
                 let (op, v) = if x < 0 { (0x92800000, part ^ 65535) } else { (0xD2800000, part) }
-                word(mut b, op | (k << 21) | (v << 5) | d)
+                little.u32(mut b, op | (k << 21) | (v << 5) | d)
                 first = false
             } else {
-                word(mut b, 0xF2800000 | (k << 21) | (part << 5) | d)
+                little.u32(mut b, 0xF2800000 | (k << 21) | (part << 5) | d)
             }
         }
     }
     if first {
         // 0 or -1
-        word(mut b, (if x < 0 { 0x92800000 } else { 0xD2800000 }) | d)
+        little.u32(mut b, (if x < 0 { 0x92800000 } else { 0xD2800000 }) | d)
     }
 }
 
@@ -71,26 +65,26 @@ pub fn mov_imm(mut b: Bytes, d: Int, x: Int) {
 pub fn add_imm(mut b: Bytes, d: Int, n: Int, x: Int) {
     let (op, v) = if x < 0 { (0xD1000000, -x) } else { (0x91000000, x) }
     if v >= 0 && v < 4096 {
-        word(mut b, op | (v << 10) | nd(n, d))
+        little.u32(mut b, op | (v << 10) | nd(n, d))
     } else if v >= 0 && v < 16777216 {
-        word(mut b, op | (1 << 22) | ((v >> 12) << 10) | nd(n, d))
+        little.u32(mut b, op | (1 << 22) | ((v >> 12) << 10) | nd(n, d))
         if v & 4095 != 0 {
-            word(mut b, op | ((v & 4095) << 10) | nd(d, d))
+            little.u32(mut b, op | ((v & 4095) << 10) | nd(d, d))
         }
     } else {
         mov_imm(mut b, ip1(), x)
         // add d, n, x17, uxtx
-        word(mut b, 0x8B206000 | (ip1() << 16) | nd(n, d))
+        little.u32(mut b, 0x8B206000 | (ip1() << 16) | nd(n, d))
     }
 }
 
 // compare n with a constant
 pub fn cmp_imm(mut b: Bytes, n: Int, x: Int) {
     if x >= 0 && x < 4096 {
-        word(mut b, 0xF1000000 | (x << 10) | nd(n, zr()))
+        little.u32(mut b, 0xF1000000 | (x << 10) | nd(n, zr()))
     } else if x < 0 && x > -4096 {
         // cmn
-        word(mut b, 0xB1000000 | (-x << 10) | nd(n, zr()))
+        little.u32(mut b, 0xB1000000 | (-x << 10) | nd(n, zr()))
     } else {
         mov_imm(mut b, ip1(), x)
         alu(mut b, 0xEB000000, zr(), n, ip1())
@@ -105,12 +99,12 @@ pub fn cmp_imm(mut b: Bytes, n: Int, x: Int) {
 fn access(mut b: Bytes, scaled: Int, near: Int, log: Int, t: Int, base: Int, disp: Int) {
     let size = 1 << log
     if disp >= 0 && disp % size == 0 && disp / size < 4096 {
-        word(mut b, scaled | ((disp / size) << 10) | nd(base, t))
+        little.u32(mut b, scaled | ((disp / size) << 10) | nd(base, t))
     } else if disp >= -256 && disp < 256 {
-        word(mut b, near | ((disp & 511) << 12) | nd(base, t))
+        little.u32(mut b, near | ((disp & 511) << 12) | nd(base, t))
     } else {
         add_imm(mut b, ip0(), base, disp)
-        word(mut b, scaled | nd(ip0(), t))
+        little.u32(mut b, scaled | nd(ip0(), t))
     }
 }
 
@@ -148,7 +142,7 @@ pub fn store_v(mut b: Bytes, base: Int, disp: Int, v: Int) {
 
 // d = n op m on 16 bytes, `op` the instruction without its registers
 pub fn vop(mut b: Bytes, op: Int, d: Int, n: Int, m: Int) {
-    word(mut b, op | (m << 16) | nd(n, d))
+    little.u32(mut b, op | (m << 16) | nd(n, d))
 }
 
 // The same for the float register v, of 8 or 4 bytes.
@@ -166,10 +160,10 @@ pub fn store_f(mut b: Bytes, base: Int, disp: Int, v: Int, size: Int) {
 pub fn fetch_add(mut b: Bytes, base: Int, src: Int) {
     let top = b.len()
     // ldaxr x17, [base]; add x16, x17, src; stlxr w8, x16, [base]; cbnz w8
-    word(mut b, 0xC85FFC00 | nd(base, ip1()))
+    little.u32(mut b, 0xC85FFC00 | nd(base, ip1()))
     alu(mut b, 0x8B000000, ip0(), ip1(), src)
-    word(mut b, 0xC800FC00 | (8 << 16) | nd(base, ip0()))
-    word(mut b, 0x35000000 | ((((top - b.len()) / 4) & 524287) << 5) | 8)
+    little.u32(mut b, 0xC800FC00 | (8 << 16) | nd(base, ip0()))
+    little.u32(mut b, 0x35000000 | ((((top - b.len()) / 4) & 524287) << 5) | 8)
     mov(mut b, src, ip1())
 }
 
@@ -192,7 +186,7 @@ pub fn op_xor() -> Int { 0xCA000000 }
 
 // d = n op m
 pub fn alu(mut b: Bytes, op: Int, d: Int, n: Int, m: Int) {
-    word(mut b, op | (m << 16) | nd(n, d))
+    little.u32(mut b, op | (m << 16) | nd(n, d))
 }
 
 pub fn cmp(mut b: Bytes, n: Int, m: Int) {
@@ -235,7 +229,7 @@ pub fn lsr(mut b: Bytes, d: Int, n: Int) {
 
 // d = 1 if the condition holds, else 0
 pub fn cset(mut b: Bytes, cond: Int, d: Int) {
-    word(mut b, 0x9A9F07E0 | ((cond ^ 1) << 12) | d)
+    little.u32(mut b, 0x9A9F07E0 | ((cond ^ 1) << 12) | d)
 }
 
 // ---------- control ----------
@@ -243,14 +237,14 @@ pub fn cset(mut b: Bytes, cond: Int, d: Int) {
 // b target, 0 until bound: returns its place
 pub fn jump(mut b: Bytes) -> Int {
     let at = b.len()
-    word(mut b, 0x14000000)
+    little.u32(mut b, 0x14000000)
     at
 }
 
 // A jump when the condition holds, which reaches as far as `b`: the
 // opposite condition skips it.
 pub fn jump_if(mut b: Bytes, cond: Int) -> Int {
-    word(mut b, 0x54000040 | (cond ^ 1))
+    little.u32(mut b, 0x54000040 | (cond ^ 1))
     jump(mut b)
 }
 
@@ -261,7 +255,7 @@ pub fn bind(mut b: Bytes, at: Int, target: Int) {
 // bl: the linker fills it in
 pub fn call(mut b: Bytes) -> Int {
     let at = b.len()
-    word(mut b, 0x94000000)
+    little.u32(mut b, 0x94000000)
     at
 }
 
@@ -272,43 +266,43 @@ pub fn copy_words(mut b: Bytes, d: Int, doff: Int, s: Int, soff: Int, n: Int, t:
     add_imm(mut b, t, d, doff)
     mov_imm(mut b, c, n)
     // ldr x16, [f], #8; str x16, [t], #8; subs c, c, #1; b.ne back
-    word(mut b, 0xF8408400 | (f << 5) | 16)
-    word(mut b, 0xF8008400 | (t << 5) | 16)
-    word(mut b, 0xF1000400 | (c << 5) | c)
-    word(mut b, 0x54000001 | ((-3 & 0x7FFFF) << 5))
+    little.u32(mut b, 0xF8408400 | (f << 5) | 16)
+    little.u32(mut b, 0xF8008400 | (t << 5) | 16)
+    little.u32(mut b, 0xF1000400 | (c << 5) | c)
+    little.u32(mut b, 0x54000001 | ((-3 & 0x7FFFF) << 5))
 }
 
 // blr r
 pub fn call_reg(mut b: Bytes, r: Int) {
-    word(mut b, 0xD63F0000 | (r << 5))
+    little.u32(mut b, 0xD63F0000 | (r << 5))
 }
 
 // adrp d; then `add d, d, #0` or `ldr d, [d]`: the page and the offset in
 // it for the linker, 4 bytes apart
 pub fn page(mut b: Bytes, d: Int, load: Bool) -> Int {
     let at = b.len()
-    word(mut b, 0x90000000 | d)
-    word(mut b, (if load { 0xF9400000 } else { 0x91000000 }) | nd(d, d))
+    little.u32(mut b, 0x90000000 | d)
+    little.u32(mut b, (if load { 0xF9400000 } else { 0x91000000 }) | nd(d, d))
     at
 }
 
 // brk: a place that is never reached
 pub fn trap(mut b: Bytes) {
-    word(mut b, 0xD4207D00)
+    little.u32(mut b, 0xD4207D00)
 }
 
 // stp x29, x30, [sp, -16]!; mov x29, sp: what elf.eh_frame describes
 pub fn prologue(mut b: Bytes) {
-    word(mut b, 0xA9BF7BFD)
-    word(mut b, 0x910003FD)
+    little.u32(mut b, 0xA9BF7BFD)
+    little.u32(mut b, 0x910003FD)
 }
 
 // sub sp, sp, frame, in two instructions so any frame fits in the place
 // kept for it
 pub fn frame(mut b: Bytes) -> Int {
     let at = b.len()
-    word(mut b, 0)
-    word(mut b, 0)
+    little.u32(mut b, 0)
+    little.u32(mut b, 0)
     at
 }
 
@@ -322,9 +316,9 @@ pub fn patch_frame(mut b: Bytes, at: Int, size: Int) {
 
 // mov sp, x29; ldp x29, x30, [sp], 16; ret
 pub fn epilogue(mut b: Bytes) {
-    word(mut b, 0x910003BF)
-    word(mut b, 0xA8C17BFD)
-    word(mut b, 0xD65F03C0)
+    little.u32(mut b, 0x910003BF)
+    little.u32(mut b, 0xA8C17BFD)
+    little.u32(mut b, 0xD65F03C0)
 }
 
 // ---------- for optimised code ----------
@@ -333,15 +327,15 @@ pub fn epilogue(mut b: Bytes) {
 pub fn shift_imm(mut b: Bytes, kind: Int, d: Int, n: Int, x: Int) {
     if kind == 4 {
         // ubfm d, n, #(-x mod 64), #(63 - x)
-        word(mut b, 0xD3400000 | (((64 - x) & 63) << 16) | ((63 - x) << 10) | nd(n, d))
+        little.u32(mut b, 0xD3400000 | (((64 - x) & 63) << 16) | ((63 - x) << 10) | nd(n, d))
     } else {
-        word(mut b, (if kind == 5 { 0xD340FC00 } else { 0x9340FC00 }) | (x << 16) | nd(n, d))
+        little.u32(mut b, (if kind == 5 { 0xD340FC00 } else { 0x9340FC00 }) | (x << 16) | nd(n, d))
     }
 }
 
 // d = the low `size` bytes of n, sign- or zero-extended
 pub fn extend(mut b: Bytes, d: Int, n: Int, size: Int, signed: Bool) {
-    word(mut b, (if signed { 0x93400000 } else { 0xD3400000 }) | ((8 * size - 1) << 10) | nd(n, d))
+    little.u32(mut b, (if signed { 0x93400000 } else { 0xD3400000 }) | ((8 * size - 1) << 10) | nd(n, d))
 }
 
 // d = the high 64 bits of n * m, signed
@@ -366,35 +360,35 @@ pub fn count_up(mut b: Bytes, base: Int) -> Int {
 
 // d = n op m on floats of `size` bytes: op 2 add, 3 sub, 0 mul, 1 div
 pub fn fop(mut b: Bytes, op: Int, d: Int, n: Int, m: Int, size: Int) {
-    word(mut b, 0x1E200800 | (if size == 8 { 0x400000 } else { 0 }) | (m << 16) | (op << 12) | nd(n, d))
+    little.u32(mut b, 0x1E200800 | (if size == 8 { 0x400000 } else { 0 }) | (m << 16) | (op << 12) | nd(n, d))
 }
 
 // d = n; |n|; -n; the square root of n: kinds 0 to 3
 pub fn fone(mut b: Bytes, kind: Int, d: Int, n: Int, size: Int) {
-    word(mut b, 0x1E204000 | (if size == 8 { 0x400000 } else { 0 }) | (kind << 15) | nd(n, d))
+    little.u32(mut b, 0x1E204000 | (if size == 8 { 0x400000 } else { 0 }) | (kind << 15) | nd(n, d))
 }
 
 pub fn fcmp(mut b: Bytes, n: Int, m: Int, size: Int) {
-    word(mut b, 0x1E202000 | (if size == 8 { 0x400000 } else { 0 }) | (m << 16) | (n << 5))
+    little.u32(mut b, 0x1E202000 | (if size == 8 { 0x400000 } else { 0 }) | (m << 16) | (n << 5))
 }
 
 // v = the bits of r (`size` bytes), and r = the bits of v
 pub fn to_float(mut b: Bytes, v: Int, r: Int, size: Int) {
-    word(mut b, (if size == 8 { 0x9E670000 } else { 0x1E270000 }) | nd(r, v))
+    little.u32(mut b, (if size == 8 { 0x9E670000 } else { 0x1E270000 }) | nd(r, v))
 }
 
 pub fn from_float(mut b: Bytes, r: Int, v: Int, size: Int) {
-    word(mut b, (if size == 8 { 0x9E660000 } else { 0x1E260000 }) | nd(v, r))
+    little.u32(mut b, (if size == 8 { 0x9E660000 } else { 0x1E260000 }) | nd(v, r))
 }
 
 // v = the signed number in r as a float
 pub fn int_to_f(mut b: Bytes, v: Int, r: Int, size: Int) {
-    word(mut b, (if size == 8 { 0x9E620000 } else { 0x9E220000 }) | nd(r, v))
+    little.u32(mut b, (if size == 8 { 0x9E620000 } else { 0x9E220000 }) | nd(r, v))
 }
 
 // v = n, of `size` bytes, made a float of the other size
 pub fn f_to_f(mut b: Bytes, v: Int, n: Int, size: Int) {
-    word(mut b, (if size == 8 { 0x1E624000 } else { 0x1E22C000 }) | nd(n, v))
+    little.u32(mut b, (if size == 8 { 0x1E624000 } else { 0x1E22C000 }) | nd(n, v))
 }
 
 // t = the count at [base] less 1, written back when that is above 0; else a
@@ -402,7 +396,7 @@ pub fn f_to_f(mut b: Bytes, v: Int, n: Int, size: Int) {
 pub fn count_down(mut b: Bytes, base: Int, t: Int) -> Int {
     load_n(mut b, t, base, 0, 8, false)
     // subs t, t, #1
-    word(mut b, 0xF1000400 | nd(t, t))
+    little.u32(mut b, 0xF1000400 | nd(t, t))
     let at = jump_if(mut b, 13)
     store_n(mut b, base, 0, t, 8)
     at

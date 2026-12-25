@@ -1,7 +1,6 @@
-// The package index, as src/registry.ml has it: `limen search`, `limen add
-// NAME[@VERSION]` and `limen index entry [DIR]`, with the same output, the
-// same edits to limen.toml and limen.lock, and the same one-sentence errors
-// (`limen: ...` on stderr, status 1).
+// The package index: `limen search`, `limen add NAME[@VERSION]` and `limen
+// index entry [DIR]`. An error is one sentence (`limen: ...` on stderr,
+// status 1).
 //
 //     [[package]]
 //     name = "color"
@@ -207,11 +206,8 @@ fn load(cx: Ctx) -> Result[List[Entry], Str] {
 }
 
 fn fetch_index(cx: Ctx, loc: Str, default: Bool, tmp: Str) -> Result[List[Entry], Str] {
-    match cx.git.git(["clone", "--quiet", "--depth", "1", "--", loc, tmp]) {
-        Ok(_) => {},
-        Err(m) => {
-            return Err("cannot reach the package index at {loc}: {m}{if default { "; to use another index, " + help() } else { "" }}")
-        },
+    if let Err(m) = cx.git.git(["clone", "--quiet", "--depth", "1", "--", loc, tmp]) {
+        return Err("cannot reach the package index at {loc}: {m}{if default { "; to use another index, " + help() } else { "" }}")
     }
     let names = toml_files(cx, tmp)
     if names.is_empty() {
@@ -330,11 +326,8 @@ fn in_package(mine: List[(Str, Str)], i: typecheck.FnInfo) -> Bool {
 // plus "foreign" when it calls C.
 pub fn caps_used(mine: List[(Str, Str)], infos: List[typecheck.FnInfo]) -> Result[List[Str], Str] {
     let infos = infos.filter(|i| in_package(mine, i))
-    match infos.find(|i| i.caps.contains("Root")) {
-        Some(i) => {
-            return Err("`{i.name}` takes Root, which no dependency can be given")
-        },
-        None => {},
+    if let Some(i) = infos.find(|i| i.caps.contains("Root")) {
+        return Err("`{i.name}` takes Root, which no dependency can be given")
     }
     let cs = infos.flat_map(|i| i.caps)
     let first = cs.flat_map(|c| if c == "Conn" { [] } else { caps.grant_of(c).take(1) })
@@ -619,11 +612,8 @@ fn add_to(cx: Ctx, spec: Str) -> Result[Bool, Str] {
     }
     // pin the commits that were checked, so the first build does not fetch them again
     packages_with(cx, name, toml, text, known, true)?
-    match fs.write(cx.place.locate(toml), text) {
-        Ok(_) => {},
-        Err(err) => {
-            return Err("cannot write {toml}: {err}")
-        },
+    if let Err(err) = fs.write(cx.place.locate(toml), text) {
+        return Err("cannot write {toml}: {err}")
     }
     let out = cx.out
     out.print("added {name} {e.tag} ({e.git}) to {toml}")

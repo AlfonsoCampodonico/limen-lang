@@ -420,7 +420,7 @@ fn find(t: Table, name: Str, value: Str) -> (Int, Int) {
 
 // Append `n` as an integer with a `prefix`-bit prefix, in a first byte
 // whose other bits are `flags`.
-fn put_int(mut out: Bytes, flags: Int, prefix: Int, n: Int) {
+pub fn put_int(mut out: Bytes, flags: Int, prefix: Int, n: Int) {
     let mask = (1 << prefix) - 1
     if n < mask {
         out.push(flags | n)

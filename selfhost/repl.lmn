@@ -404,38 +404,35 @@ fn program(texts: List[Str], decls: List[Decl], vars: List[Var], entry: Int, bod
     }
     let mut keeps: List[(Str, Bool, Bool)] = []
     let mut value = false
-    match body {
-        None => {},
-        Some(b) => {
-            let src = texts[entry]
-            let mut names: List[(Str, Bool)] = []
-            for x in b.stmts {
-                names = names + bound(x)
+    if let Some(b) = body {
+        let src = texts[entry]
+        let mut names: List[(Str, Bool)] = []
+        for x in b.stmts {
+            names = names + bound(x)
+        }
+        match filter_value(b.tail) {
+            None => put(mut out, mut at, mut regions, texts, entry, 0, src.len()),
+            Some(e) => {
+                put(mut out, mut at, mut regions, texts, entry, 0, e.span.lo)
+                // the `let` is at the expression
+                regions.push(Region { lo: at, hi: at, entry, at: e.span.lo })
+                say(mut out, mut at, "let it =\n")
+                put(mut out, mut at, mut regions, texts, entry, e.span.lo, src.len())
+                names.push(("it", false))
+                value = true
+            },
+        }
+        for v in vars {
+            if v.mutable && !names.any(|n| n.0 == v.name) {
+                keeps.push((v.name, true, false))
             }
-            match filter_value(b.tail) {
-                None => put(mut out, mut at, mut regions, texts, entry, 0, src.len()),
-                Some(e) => {
-                    put(mut out, mut at, mut regions, texts, entry, 0, e.span.lo)
-                    // the `let` is at the expression
-                    regions.push(Region { lo: at, hi: at, entry, at: e.span.lo })
-                    say(mut out, mut at, "let it =\n")
-                    put(mut out, mut at, mut regions, texts, entry, e.span.lo, src.len())
-                    names.push(("it", false))
-                    value = true
-                },
+        }
+        for (i, n) in names.with_index() {
+            // the last of two by one name
+            if !names.skip(i + 1).any(|m| m.0 == n.0) {
+                keeps.push((n.0, n.1, true))
             }
-            for v in vars {
-                if v.mutable && !names.any(|n| n.0 == v.name) {
-                    keeps.push((v.name, true, false))
-                }
-            }
-            for (i, n) in names.with_index() {
-                // the last of two by one name
-                if !names.skip(i + 1).any(|m| m.0 == n.0) {
-                    keeps.push((n.0, n.1, true))
-                }
-            }
-        },
+        }
     }
     for k in keeps {
         say(mut out, mut at, "keep({k.0})\n")
@@ -541,17 +538,14 @@ fn own_types(cx: env.Cx, t: types.Ty) -> List[Str] {
     let mut todo = [t]
     while !todo.is_empty() {
         let t = todo.pop() ?? TUnit
-        match t {
-            TNamed(n, _) | TRefined(n, _) | TDyn(n, _) if !seen.contains(n) => {
-                seen[n] = true
-                for f in cx.sfields.get(n) ?? [] {
-                    todo.push(f.1)
-                }
-                for v in cx.variants.get(n) ?? [] {
-                    todo = todo + v.1
-                }
-            },
-            _ => {},
+        if let TNamed(n, _) | TRefined(n, _) | TDyn(n, _) = t && !seen.contains(n) {
+            seen[n] = true
+            for f in cx.sfields.get(n) ?? [] {
+                todo.push(f.1)
+            }
+            for v in cx.variants.get(n) ?? [] {
+                todo = todo + v.1
+            }
         }
         todo = todo + types.empty().children(t)
     }
@@ -611,15 +605,12 @@ fn compiled(mut st: State, s: Setup, texts: List[Str], made: Made, vars: List[Va
 // The types of what the entry's function gives `keep`, in order.
 fn kept_types(f: Checked, c: typecheck.Checked, n: Int) -> List[types.Ty] {
     for i in f.loaded.items {
-        match i {
-            IFn(d) if d.name == entry_name() => {
-                let stmts = d.body.stmts
-                return stmts.skip(stmts.len() - 1 - n).take(n).map(|x| match x.desc {
-                    SExpr(ast.Expr { desc: ECall(_, [a]), .. }) => c.state.subst.settled(c.state.type_of(a)),
-                    _ => TErr,
-                })
-            },
-            _ => {},
+        if let IFn(d) = i && d.name == entry_name() {
+            let stmts = d.body.stmts
+            return stmts.skip(stmts.len() - 1 - n).take(n).map(|x| match x.desc {
+                SExpr(ast.Expr { desc: ECall(_, [a]), .. }) => c.state.subst.settled(c.state.type_of(a)),
+                _ => TErr,
+            })
         }
     }
     []
@@ -686,13 +677,10 @@ fn declare(mut st: State, s: Setup, k: Int, ps: List[parser.Piece]) -> Bool {
 }
 
 fn settle(mut st: State) {
-    match st.session {
-        Some(se) => {
-            let mut se = se
-            se.settle(st.vars.map(|v| v.value))
-            st.session = Some(se)
-        },
-        None => {},
+    if let Some(se) = st.session {
+        let mut se = se
+        se.settle(st.vars.map(|v| v.value))
+        st.session = Some(se)
     }
 }
 
@@ -780,11 +768,8 @@ fn type_of(mut st: State, s: Setup, text: Str) {
     let texts = st.texts + [text]
     let vars = st.vars
     let made = program(texts, st.decls, vars, texts.len() - 1, Some(b))
-    match compiled(mut st, s, texts, made, vars) {
-        Some((f, c)) => {
-            let tys = kept_types(f, c, made.keeps.len())
-            s.out.print(c.state.show(tys[tys.len() - 1]))
-        },
-        None => {},
+    if let Some((f, c)) = compiled(mut st, s, texts, made, vars) {
+        let tys = kept_types(f, c, made.keeps.len())
+        s.out.print(c.state.show(tys[tys.len() - 1]))
     }
 }

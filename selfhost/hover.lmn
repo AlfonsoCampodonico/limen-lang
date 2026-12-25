@@ -1,8 +1,7 @@
 // What a position in a program is, for the MCP server's `limen_type_at`:
-// src/lsp.ml's hover_items over the checked program, every span with its
-// text (an expression's type, a declaration's signature), and the
-// smallest span around a position. Positions are bytes, as src/lsp.ml
-// counts them: a line and the byte in it.
+// every span of the checked program with its text (an expression's type, a
+// declaration's signature), and the smallest span around a position.
+// Positions are bytes: a line and the byte in it.
 use ast
 use builtins
 use diag
@@ -99,14 +98,10 @@ pub fn fn_signature(files: List[diag.Source], text: Str, d: ast.FnDecl) -> Str {
     let gens = generics(text, d.generics, d.bounds)
     let mut ps = d.params.map(|p| param_text(files, text, p))
     // a variadic foreign function's `...`
-    match d.foreign {
-        Some(f) => match f.variadic {
-            Some(k) => {
-                ps = ps.take(k) + ["..."] + ps.skip(k)
-            },
-            None => {},
-        },
-        None => {},
+    if let Some(f) = d.foreign {
+        if let Some(k) = f.variadic {
+            ps = ps.take(k) + ["..."] + ps.skip(k)
+        }
     }
     let ret = match d.ret {
         Some(t) => " -> " + lsp_slice(files, text, t.span),
@@ -143,22 +138,10 @@ pub fn show_te(t: ast.TyExpr) -> Str {
 // order they are written.
 fn fn_attrs(text: Str, d: ast.FnDecl) -> Str {
     let mut spans: List[ast.Span] = []
-    match d.deprecated {
-        Some((_, sp)) => spans.push(sp),
-        None => {},
-    }
-    match d.convert {
-        Some((_, sp)) => spans.push(sp),
-        None => {},
-    }
-    match d.export {
-        Some(sp) => spans.push(sp),
-        None => {},
-    }
-    match d.konst {
-        Some(sp) => spans.push(sp),
-        None => {},
-    }
+    if let Some((_, sp)) = d.deprecated { spans.push(sp) }
+    if let Some((_, sp)) = d.convert { spans.push(sp) }
+    if let Some(sp) = d.export { spans.push(sp) }
+    if let Some(sp) = d.konst { spans.push(sp) }
     spans.sort_by(|sp| sp.lo).map(|sp| doc_slice(text, sp) + "\n").join("")
 }
 
@@ -202,10 +185,7 @@ fn block_exprs(b: ast.Block, mut acc: List[ast.Expr]) {
                 expr_exprs(a, mut acc)
                 expr_exprs(v, mut acc)
             },
-            SReturn(eo) => match eo {
-                Some(e) => expr_exprs(e, mut acc),
-                None => {},
-            },
+            SReturn(eo) => if let Some(e) = eo { expr_exprs(e, mut acc) },
             SWhile(c, body) => {
                 expr_exprs(c, mut acc)
                 block_exprs(body, mut acc)
@@ -225,27 +205,18 @@ fn block_exprs(b: ast.Block, mut acc: List[ast.Expr]) {
             },
             SLetElse(_, e, other) => {
                 expr_exprs(e, mut acc)
-                match other {
-                    Some(b) => block_exprs(b, mut acc),
-                    None => {},
-                }
+                if let Some(b) = other { block_exprs(b, mut acc) }
             },
             SDefer(_, body) => block_exprs(body, mut acc),
             SLabelled(_, _, loop) => block_exprs(ast.Block { stmts: [loop], tail: None, span: loop.span }, mut acc),
             SBreak | SContinue | SBreakTo(..) | SContinueTo(..) => {},
         }
     }
-    match b.tail {
-        Some(e) => expr_exprs(e, mut acc),
-        None => {},
-    }
+    if let Some(e) = b.tail { expr_exprs(e, mut acc) }
 }
 
 fn opt_exprs(e: Option[ast.Expr], mut acc: List[ast.Expr]) {
-    match e {
-        Some(x) => expr_exprs(x, mut acc),
-        None => {},
-    }
+    if let Some(x) = e { expr_exprs(x, mut acc) }
 }
 
 fn expr_exprs(e: ast.Expr, mut acc: List[ast.Expr]) {
@@ -254,10 +225,7 @@ fn expr_exprs(e: ast.Expr, mut acc: List[ast.Expr]) {
         EInt(_) | EFloat(_) | EMeasure(..) | EBool(_) | EUnit | EVar(_) => {},
         EStr(ps) => {
             for p in ps {
-                match p {
-                    SPExpr(x) => expr_exprs(x, mut acc),
-                    SPLit(_) => {},
-                }
+                if let SPExpr(x) = p { expr_exprs(x, mut acc) }
             }
         },
         EList(es) => {
@@ -376,23 +344,17 @@ pub fn items(files: List[diag.Source], text: Str, file: Int, st: env.State, item
                         Some(t) => acc.push((e.span, st.show(t))),
                     }
                     match e.desc {
-                        EMethod(r, name, nsp, _) => match builtins.find(st.repr(st.type_of(r)), TVar(-1), name) {
-                            Some(m) => acc.push((nsp, "{name}({m.params.map(|p| st.show(p)).join(", ")}) -> {st.show(m.result)}")),
-                            None => {},
-                        },
-                        EClosure(ps, _) => match st.repr(st.type_of(e)) {
-                            TFn(pts, _) if pts.len() == ps.len() => {
-                                for (p, t) in ps.zip(pts) {
-                                    // `$` names come from method values (`p.area`), which the checker rewrites
-                                    if !p.name.starts_with("$") {
-                                        acc.push((p.span, match t {
-                                            TMut(inner) => "mut " + p.name + ": " + st.show(inner),
-                                            _ => p.name + ": " + st.show(t),
-                                        }))
-                                    }
+                        EMethod(r, name, nsp, _) => if let Some(m) = builtins.find(st.repr(st.type_of(r)), TVar(-1), name) { acc.push((nsp, "{name}({m.params.map(|p| st.show(p)).join(", ")}) -> {st.show(m.result)}")) },
+                        EClosure(ps, _) => if let TFn(pts, _) = st.repr(st.type_of(e)) && pts.len() == ps.len() {
+                            for (p, t) in ps.zip(pts) {
+                                // `$` names come from method values (`p.area`), which the checker rewrites
+                                if !p.name.starts_with("$") {
+                                    acc.push((p.span, match t {
+                                        TMut(inner) => "mut " + p.name + ": " + st.show(inner),
+                                        _ => p.name + ": " + st.show(t),
+                                    }))
                                 }
-                            },
-                            _ => {},
+                            }
                         },
                         _ => {},
                     }
@@ -402,10 +364,7 @@ pub fn items(files: List[diag.Source], text: Str, file: Int, st: env.State, item
                 for e in es {
                     match e.desc {
                         EBlock(b) | EGroup(_, _, _, b) | EIf(_, b, _) => stmts(st, b, mut acc),
-                        EClosure(_, body) => match body.desc {
-                            EBlock(b) => stmts(st, b, mut acc),
-                            _ => {},
-                        },
+                        EClosure(_, body) => if let EBlock(b) = body.desc { stmts(st, b, mut acc) },
                         _ => {},
                     }
                 }
@@ -446,9 +405,8 @@ fn stmts(st: env.State, b: ast.Block, mut acc: List[(ast.Span, Str)]) {
         match s.desc {
             SLet(m, n, nsp, _, e) if !n.contains("$") => acc.push((nsp, "let {if m { "mut " } else { "" }}{n}: {st.show(st.type_of(e))}")),
             SFor(n, nsp, e, body) => {
-                match st.repr(st.type_of(e)) {
-                    TList(t) | TArray(t, _) => acc.push((nsp, n + ": " + st.show(t))),
-                    _ => {},
+                if let TList(t) | TArray(t, _) = st.repr(st.type_of(e)) {
+                    acc.push((nsp, n + ": " + st.show(t)))
                 }
                 stmts(st, body, mut acc)
             },

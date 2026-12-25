@@ -8,6 +8,7 @@
 use ast
 use asm
 use ir
+use little
 use obj
 use types
 use x64
@@ -48,25 +49,22 @@ pub fn runner(prog: ir.Program) -> Option[ir.Fn] {
     let r = var(1, "result", rt)
     let params = if prog.main_takes_root { [root] } else { [] }
     let mut body: List[ir.Stmt] = [Let(r, Call(prog.main, params.map(|v| V(v))))]
-    match rt {
-        TNamed("Result", [_, et]) => {
-            let failed = var(2, "failed", TBool)
-            let e = var(3, "error", et)
-            let text = var(4, "text", TStr)
-            let said = var(5, "said", TUnit)
-            let mut arm: List[ir.Stmt] = [Let(e, Payload(V(r), rt, 1, 0))]
-            match et {
-                // reported by its message
-                TDyn("Error", []) => {
-                    let m = var(6, "message", TStr)
-                    arm = arm + [Let(m, CallDyn(0, [], TStr, ByValue(V(e)), [])), Let(text, Format([IVal(V(m), TStr)]))]
-                },
-                _ => arm.push(Let(text, Format([IVal(V(e), et)]))),
-            }
-            arm = arm + [Let(said, Call("w_main_error", [V(text)])), Return(AInt(1))]
-            body = body + [Let(failed, IsTag(V(r), rt, 1)), If(V(failed), arm, [])]
-        },
-        _ => {},
+    if let TNamed("Result", [_, et]) = rt {
+        let failed = var(2, "failed", TBool)
+        let e = var(3, "error", et)
+        let text = var(4, "text", TStr)
+        let said = var(5, "said", TUnit)
+        let mut arm: List[ir.Stmt] = [Let(e, Payload(V(r), rt, 1, 0))]
+        match et {
+            // reported by its message
+            TDyn("Error", []) => {
+                let m = var(6, "message", TStr)
+                arm = arm + [Let(m, CallDyn(0, [], TStr, ByValue(V(e)), [])), Let(text, Format([IVal(V(m), TStr)]))]
+            },
+            _ => arm.push(Let(text, Format([IVal(V(e), et)]))),
+        }
+        arm = arm + [Let(said, Call("w_main_error", [V(text)])), Return(AInt(1))]
+        body = body + [Let(failed, IsTag(V(r), rt, 1)), If(V(failed), arm, [])]
     }
     let code = var(7, "code", TInt)
     match rt {
@@ -89,13 +87,13 @@ pub fn object(prog: ir.Program, machine: Str) -> obj.Obj {
     let table = obj.sym(mut o, ".Lprogram")
     let run = if fns.is_empty() { run_name() } else { "" }
     pointer(mut o, run)
-    x64.u64(mut o.data, prog.tests.len())
-    x64.u64(mut o.data, prog.benches.len())
-    x64.u64(mut o.data, if prog.main_takes_root { 1 } else { 0 })
+    little.u64(mut o.data, prog.tests.len())
+    little.u64(mut o.data, prog.benches.len())
+    little.u64(mut o.data, if prog.main_takes_root { 1 } else { 0 })
     let mut names: Map[Str, Int] = map()
     for t in fns {
         pointer(mut o, t.cname)
-        x64.u64(mut o.data, if t.virtual { 1 } else { 0 })
+        little.u64(mut o.data, if t.virtual { 1 } else { 0 })
         for k in 0..<max_fields() {
             match t.fields.get(k) {
                 Some(f) => {
@@ -112,7 +110,7 @@ pub fn object(prog: ir.Program, machine: Str) -> obj.Obj {
                     }
                     word(mut o, i)
                 },
-                None => x64.u64(mut o.data, 0),
+                None => little.u64(mut o.data, 0),
             }
         }
     }
@@ -132,7 +130,7 @@ pub fn object(prog: ir.Program, machine: Str) -> obj.Obj {
 // The address of the function `name` in the table, or 0 for none.
 fn pointer(mut o: obj.Obj, name: Str) {
     if name == "" {
-        x64.u64(mut o.data, 0)
+        little.u64(mut o.data, 0)
     } else {
         let i = obj.sym(mut o, name)
         word(mut o, i)
@@ -141,6 +139,6 @@ fn pointer(mut o: obj.Obj, name: Str) {
 
 fn word(mut o: obj.Obj, sym: Int) {
     let at = o.data.len()
-    x64.u64(mut o.data, 0)
+    little.u64(mut o.data, 0)
     obj.reloc(mut o, obj.data(), at, sym, obj.abs64(), 0)
 }

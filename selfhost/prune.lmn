@@ -53,14 +53,11 @@ pub fn for_platform(items: List[ast.Item], os: Str, arch: Str, next_id: Int) -> 
             // a test for other platforms stays, doing nothing, so that
             // `limen test` can say it was skipped: its name gets a tab and
             // the platforms it is for
-            match i {
-                IFn(d) if d.test.is_some() && !d.bench => {
-                    let name = d.test ?? ""
-                    tests.push(name)
-                    let plat = ast.plat_text(ast.plat_of(d.plat))
-                    kept.push(IFn({ d with test: Some(name + "\t" + plat), fuzz: None, body: ast.Block { stmts: [], tail: None, span: d.body.span }, table: None, forall: [], params: [], virtual: [], plat: None }))
-                },
-                _ => {},
+            if let IFn(d) = i && d.test.is_some() && !d.bench {
+                let name = d.test ?? ""
+                tests.push(name)
+                let plat = ast.plat_text(ast.plat_of(d.plat))
+                kept.push(IFn({ d with test: Some(name + "\t" + plat), fuzz: None, body: ast.Block { stmts: [], tail: None, span: d.body.span }, table: None, forall: [], params: [], virtual: [], plat: None }))
             }
         }
     }
@@ -70,14 +67,11 @@ pub fn for_platform(items: List[ast.Item], os: Str, arch: Str, next_id: Int) -> 
         while !stack.is_empty() {
             let e = walk.next(mut stack)
             match e.desc {
-                ECall(f, []) => match platforms.which(e) {
-                    Some(d) => {
-                        let w = if d == "os" { os } else { arch }
-                        let callee = ast.Expr { desc: EVar("$platform_" + d + "_" + w), span: f.span, id: next }
-                        next = next + 1
-                        rw[e.id] = ECall(callee, [])
-                    },
-                    None => {},
+                ECall(f, []) => if let Some(d) = platforms.which(e) {
+                    let w = if d == "os" { os } else { arch }
+                    let callee = ast.Expr { desc: EVar("$platform_" + d + "_" + w), span: f.span, id: next }
+                    next = next + 1
+                    rw[e.id] = ECall(callee, [])
                 },
                 EIf(c, b, other) => {
                     let n = platforms.narrow(c)
@@ -85,23 +79,17 @@ pub fn for_platform(items: List[ast.Item], os: Str, arch: Str, next_id: Int) -> 
                         let dead = elsewhere(mut next, b.span)
                         rw[e.id] = EIf(c, ast.Block { stmts: [], tail: Some(dead), span: b.span }, other)
                     } else {
-                        match (n.other, other) {
-                            (Some(o), Some(x)) if !ast.plat_has(o, os, arch) => {
-                                rw[e.id] = EIf(c, b, Some(elsewhere(mut next, x.span)))
-                            },
-                            _ => {},
+                        if let (Some(o), Some(x)) = (n.other, other) && !ast.plat_has(o, os, arch) {
+                            rw[e.id] = EIf(c, b, Some(elsewhere(mut next, x.span)))
                         }
                     }
                 },
-                EMatch(s, arms) => match platforms.arms(s, arms) {
-                    Some(ps) => {
-                        let mut out: List[ast.Arm] = []
-                        for (a, p) in arms.zip(ps) {
-                            out.push(if ast.plat_has(p, os, arch) { a } else { { a with body: elsewhere(mut next, a.body.span) } })
-                        }
-                        rw[e.id] = EMatch(s, out)
-                    },
-                    None => {},
+                EMatch(s, arms) => if let Some(ps) = platforms.arms(s, arms) {
+                    let mut out: List[ast.Arm] = []
+                    for (a, p) in arms.zip(ps) {
+                        out.push(if ast.plat_has(p, os, arch) { a } else { { a with body: elsewhere(mut next, a.body.span) } })
+                    }
+                    rw[e.id] = EMatch(s, out)
                 },
                 _ => {},
             }

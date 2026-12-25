@@ -1,15 +1,16 @@
-// The module loader, as src/modules.ml does it: `use NAME` loads NAME.lmn
-// (next to the file that uses it, then at the package's root, then a
-// limen.toml dependency, then the standard library), `use util/strings`
-// loads util/strings.lmn from the root alone, `use PATH as NAME` gives it
-// the file's own name, and everything becomes one flat program whose items
-// have qualified names (selfhost/rename.lmn), ready for the checker.
+// The module loader: `use NAME` loads NAME.lmn (next to the file that uses
+// it, then at the package's root, then a limen.toml dependency, then the
+// standard library), `use util/strings` loads util/strings.lmn from the root
+// alone, `use PATH as NAME` gives it the file's own name, and everything
+// becomes one flat program whose items have qualified names
+// (selfhost/rename.lmn), ready for the checker.
 //
 // The loader reads files only through the Fs it is handed, for the
 // program and its dependencies; the standard library's sources come with
 // it, by name (selfhost/sources.lmn builds them into the compiler). A file
 // it cannot see through the Fs does not exist for it.
 use ast
+use builtins
 use choose
 use deriving
 use diag
@@ -61,9 +62,9 @@ pub struct Program {
     // the one platform whose code this is ("macos/arm64"), once the other
     // platforms' is left out; "" for the whole program
     pub only: Str,
-    // with `load_overlay`, what the next load may take again
+    // with a `cache`, what the next load may take again
     pub cache: Cache,
-    // with `load_lazy`, where each module is, for `load_part`
+    // with `lazy`, where each module is, for `load_part`
     pub placed: List[Placed],
 }
 
@@ -81,7 +82,7 @@ pub struct Placed {
     pub uses: List[(Str, Int)],
 }
 
-// What the language server keeps between loads (`load_overlay`): the
+// What the language server keeps between loads (`How.cache`): the
 // modules parsed, by path and file number, and the modules other than the
 // main file renamed.
 pub struct Cache {
@@ -170,23 +171,11 @@ struct Setup {
     std_names: List[Str],
     // the main package's directory
     root: Str,
-    // says how long loading takes, when asked (selfhost/phases.lmn)
-    tm: Option[phases.Timer],
-    // the text of files open in an editor, by path, read in place of what
-    // is saved (the language server's other open documents)
-    overlay: Map[Str, Str],
-    // the parses of an earlier load (`load_overlay`), which also gives each
-    // module its own block of ids; None for every other load
-    cache: Option[Cache],
-    // the modules (by path) whose bodies of functions without type
-    // parameters are skipped, not parsed (`load_lazy`)
-    lazy: Map[Str, Bool],
+    how: How,
     // whether each module gets its own block of ids rather than the ids
-    // after those of the module before, and whether the modules a file uses
-    // are parsed on every core, which that makes possible (a development
-    // build)
+    // after those of the module before, which parsing them on every core
+    // and keeping their parses take
     blocks: Bool,
-    tasks: Bool,
 }
 
 // The modules found so far, the files read, the problems. Modules are
@@ -220,53 +209,53 @@ struct Fresh {
     file: Int,
 }
 
+// What a load goes by besides the file. `plain()` is a load by itself; the
+// callers change what they need.
+pub struct How {
+    // the means to fetch git dependencies and keep limen.lock
+    // (selfhost/gitdeps.lmn); without it a git dependency is refused
+    pub git: Option[gitdeps.Git],
+    // says how long the phases take
+    pub tm: Option[phases.Timer],
+    // the modules a file uses are parsed, and the modules renamed, on every
+    // core
+    pub tasks: Bool,
+    // the main file's text, given rather than read: the MCP server's
+    // program is nowhere on disk. Its modules and limen.toml are found from
+    // its path all the same.
+    pub text: Option[Str],
+    // modules read from here (by path) rather than from the disk: the
+    // language server's open documents
+    pub overlay: Map[Str, Str],
+    // what an earlier load of the program left: a module whose parse it
+    // holds is not parsed again
+    pub cache: Option[Cache],
+    // whether to look for a limen.toml: the language server leaves it out
+    // when the packages cannot be had, to say so where a module of theirs is
+    // used
+    pub packages: Bool,
+    // the modules (by path, as the program's files give it) parsed without
+    // the bodies of their functions that have no type parameters
+    // (parser.parse_file_lazy): an earlier development build checked them
+    // (selfhost/limen.lmn, `dev_load`)
+    pub lazy: Map[Str, Bool],
+}
+
+pub fn plain() -> How {
+    How { git: None, tm: None, tasks: false, text: None, overlay: map(), cache: None, packages: true, lazy: map() }
+}
+
 // Load the program whose main file is `path`, a path relative to
 // `place.cwd` inside what `fs` grants, or absolute. `std` holds the
-// standard library's sources (each file of src/std by name); `git`, the
-// means to fetch git dependencies and keep limen.lock (selfhost/gitdeps.lmn).
-pub fn load(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, git: Option[gitdeps.Git]) -> Program {
-    load_timed(fs, std, place, path, git, None)
-}
-
-// `load`, saying how long its phases took when there is a Timer.
-pub fn load_timed(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, git: Option[gitdeps.Git], tm: Option[phases.Timer]) -> Program {
+// standard library's sources (each file of src/std by name).
+pub fn load(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, how: How) -> Program {
+    if let Some(text) = how.text {
+        return loaded(fs, std, place, path, text, how)
+    }
     match fs.read(place.locate(path)) {
-        Ok(text) => loaded(fs, std, place, path, text, git, tm, map(), None, true, map()),
+        Ok(text) => loaded(fs, std, place, path, text, how),
         Err(e) => failed([], [diag.error("E0401", diag.nowhere(), "cannot read {path}: {e}")]),
     }
-}
-
-// `load_timed`, but the modules `lazy` names (by path, as the program's
-// files give it) are parsed without the bodies of their functions that
-// have no type parameters (parser.parse_file_lazy): a development build
-// whose earlier build checked them (selfhost/limen.lmn, `dev_load`). The
-// modules a file uses are parsed on every core.
-pub fn load_lazy(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, git: Option[gitdeps.Git], tm: Option[phases.Timer], lazy: Map[Str, Bool]) -> Program {
-    match fs.read(place.locate(path)) {
-        Ok(text) => loaded(fs, std, place, path, text, git, tm, map(), None, true, lazy, true),
-        Err(e) => failed([], [diag.error("E0401", diag.nowhere(), "cannot read {path}: {e}")]),
-    }
-}
-
-// `load`, with the main file's text given rather than read: the MCP
-// server's program, which is nowhere on disk. Its modules and limen.toml
-// are found from `path` all the same.
-pub fn load_text(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, git: Option[gitdeps.Git]) -> Program {
-    loaded(fs, std, place, path, text, git, None, map(), None, true, map())
-}
-
-// `load_text`, with the modules in `overlay` (by path) read from there
-// rather than from the disk: the language server's open documents. The
-// modules whose parse `cache` holds (an earlier load's `parses`) are not
-// parsed again.
-pub fn load_overlay(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, git: Option[gitdeps.Git], overlay: Map[Str, Str], cache: Cache, tm: Option[phases.Timer]) -> Program {
-    loaded(fs, std, place, path, text, git, tm, overlay, Some(cache), true, map())
-}
-
-// The program as if it had no limen.toml: the language server's, when its
-// packages cannot be had, to say so where a module of theirs is used.
-pub fn load_unpackaged(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, overlay: Map[Str, Str]) -> Program {
-    loaded(fs, std, place, path, text, None, None, overlay, None, false, map())
 }
 
 // Examples in comments, run by `limen test` as tests: a block of `//`
@@ -275,8 +264,8 @@ pub fn load_unpackaged(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str,
 // an item is named for it, "example: join" ("example: join 2" for its
 // second), others "example". Each becomes a test whose body is the block,
 // parsed where it is written, so a mistake in one points into the comment.
-// Only the main file's examples are loaded, as only its tests run. As
-// src/modules.ml's `examples` does; numbered from `next`.
+// Only the main file's examples are loaded, as only its tests run. They are
+// numbered from `next`.
 fn examples(src: Str, items: List[ast.Item], mut next: Int) -> Result[List[ast.Item], diag.Diag] {
     let bs = src.bytes()
     let mut lines: List[(Int, Int)] = []
@@ -327,7 +316,7 @@ fn examples(src: Str, items: List[ast.Item], mut next: Int) -> Result[List[ast.I
             let body = match parser.parse_example(src, base, text.join("\n"), 0) {
                 Ok(b) => b,
                 Err(e) => {
-                    return Err(from_parse(e))
+                    return Err(parser.to_diag(e))
                 },
             }
             let name = match example_item(bs, lines, j + 1, items) {
@@ -452,23 +441,17 @@ fn example_item(bs: List[Int], lines: List[(Int, Int)], k: Int, items: List[ast.
 fn property_uses(f: ast.File) -> List[ast.Use] {
     let mut span: Option[ast.Span] = None
     for i in f.items {
-        match i {
-            IFn(d) if span.is_none() && !d.forall.is_empty() => {
-                span = Some(d.forall[0].span)
-            },
-            _ => {},
+        if let IFn(d) = i && span.is_none() && !d.forall.is_empty() {
+            span = Some(d.forall[0].span)
         }
     }
     let mut uses = f.uses
-    match span {
-        Some(sp) => {
-            for m in ["prop", "shape"] {
-                if !f.uses.any(|u| u.name() == m) {
-                    uses.push(ast.Use { path: m, alias: None, span: sp })
-                }
+    if let Some(sp) = span {
+        for m in ["prop", "shape"] {
+            if !f.uses.any(|u| u.name() == m) {
+                uses.push(ast.Use { path: m, alias: None, span: sp })
             }
-        },
-        None => {},
+        }
     }
     uses
 }
@@ -495,14 +478,10 @@ fn with_std(items: List[ast.Item], uses: List[ast.Use]) -> List[ast.Use] {
     }
     let mut span: Option[ast.Span] = None
     for i in items {
-        match i {
-            IType(a) if span.is_none() => match a.refine {
-                Some(r) if r.pattern.is_some() => {
-                    span = Some(r.span)
-                },
-                _ => {},
-            },
-            _ => {},
+        if let IType(a) = i && span.is_none() {
+            if let Some(r) = a.refine && r.pattern.is_some() {
+                span = Some(r.span)
+            }
         }
     }
     match span {
@@ -511,66 +490,64 @@ fn with_std(items: List[ast.Item], uses: List[ast.Use]) -> List[ast.Use] {
     }
 }
 
-fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, git: Option[gitdeps.Git], tm: Option[phases.Timer], overlay: Map[Str, Str], cache: Option[Cache], packages: Bool, lazy: Map[Str, Bool], tasks: Bool = false) -> Program {
+fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, how: How) -> Program {
+    let (tm, tasks) = (how.tm, how.tasks)
     let t0 = phases.now(tm)
     let mut files = [diag.Source { path, text }]
     // the package around the file, as a build loads it
     let mut manifest: Option[package.Manifest] = None
     let mut root = paths.dirname(path)
-    let found_toml = if packages { find_manifest(fs, place, path) } else { None }
+    let found_toml = if how.packages { find_manifest(fs, place, path) } else { None }
     let mut inputs = [Toml(found_toml)]
-    match found_toml {
-        Some(toml) => {
-            let src = match fs.read(place.locate(toml)) {
-                Ok(src) => src,
-                Err(e) => {
-                    return failed(files, [diag.error("E0321", diag.nowhere(), "{e}")])
-                },
+    if let Some(toml) = found_toml {
+        let src = match fs.read(place.locate(toml)) {
+            Ok(src) => src,
+            Err(e) => {
+                return failed(files, [diag.error("E0321", diag.nowhere(), "{e}")])
+            },
+        }
+        files.push(diag.Source { path: toml, text: src })
+        let m = match package.parse(files.len() - 1, toml, src) {
+            Ok(m) => m,
+            Err(d) => {
+                return failed(files, [d])
+            },
+        }
+        // the embed roots must be directories, through any links
+        for (r, full, span) in m.embed_roots {
+            if !fs.is_dir(place.locate(full)) {
+                return failed(files, [diag.error("E0321", span, "embed root `{r}` is not a directory (looked for {full})")])
             }
-            files.push(diag.Source { path: toml, text: src })
-            let m = match package.parse(files.len() - 1, toml, src) {
-                Ok(m) => m,
-                Err(d) => {
-                    return failed(files, [d])
-                },
+            inputs.push(IsDir(full))
+        }
+        // every package of the program, its dependencies' own included:
+        // git ones fetched or found in the cache and checked against
+        // limen.lock, given the means to (the compiler); refused
+        // otherwise (the dump programs, which only read)
+        let chosen = match choose.resolve(how.git, fs, place, m, files, []) {
+            Ok(c) => c,
+            Err((read, d)) => {
+                return failed(read, [d])
+            },
+        }
+        let m = chosen.manifest
+        files = chosen.files
+        // limen.lock is read with it (the capability checks read it
+        // too), and each git dependency is checked against it
+        inputs.push(Lock(toml))
+        for d in m.deps {
+            if d.git.is_some() {
+                inputs.push(Tree(d.dir))
             }
-            // the embed roots must be directories, through any links
-            for (r, full, span) in m.embed_roots {
-                if !fs.is_dir(place.locate(full)) {
-                    return failed(files, [diag.error("E0321", span, "embed root `{r}` is not a directory (looked for {full})")])
-                }
-                inputs.push(IsDir(full))
-            }
-            // every package of the program, its dependencies' own included:
-            // git ones fetched or found in the cache and checked against
-            // limen.lock, given the means to (the compiler); refused
-            // otherwise (the dump programs, which only read)
-            let chosen = match choose.resolve(git, fs, place, m, files, []) {
-                Ok(c) => c,
-                Err((read, d)) => {
-                    return failed(read, [d])
-                },
-            }
-            let m = chosen.manifest
-            files = chosen.files
-            // limen.lock is read with it (the capability checks read it
-            // too), and each git dependency is checked against it
-            inputs.push(Lock(toml))
-            for d in m.deps {
-                if d.git.is_some() {
-                    inputs.push(Tree(d.dir))
-                }
-            }
-            for p in chosen.missing {
-                inputs.push(Read(p, None))
-            }
-            for (p, own) in chosen.same {
-                inputs.push(Same(p, toml, own))
-            }
-            manifest = Some(m)
-            root = paths.dirname(toml)
-        },
-        None => {},
+        }
+        for p in chosen.missing {
+            inputs.push(Read(p, None))
+        }
+        for (p, own) in chosen.same {
+            inputs.push(Same(p, toml, own))
+        }
+        manifest = Some(m)
+        root = paths.dirname(toml)
     }
     let t0 = phases.mark(tm, "manifest", t0)
     let std_names = std.keys().sort().filter(|n| n.ends_with(".lmn")).map(|n| n.slice(0, n.len() - 4))
@@ -581,11 +558,11 @@ fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, g
         None => None,
     }
     let trusted = std_manifest.map(|m| m.trust) ?? []
-    let setup = Setup { place, deps, std_names, root, tm, overlay, cache, lazy, blocks: tasks || cache.is_some(), tasks }
+    let setup = Setup { place, deps, std_names, root, how, blocks: tasks || how.cache.is_some() }
     let (f, next_id) = match parser.parse_file(text, 0, 1) {
         Ok(parsed) => parsed,
         Err(e) => {
-            return { failed(files, [from_parse(e)]) with inputs: Some(inputs) }
+            return { failed(files, [parser.to_diag(e)]) with inputs: Some(inputs) }
         },
     }
     // the main file's examples in comments are tests of it
@@ -623,7 +600,7 @@ fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, g
     let outer = rename.outer_items(main)
     let names = outer.entries().map(|e| (e.0, rename.is_type(e.1))).sort_by(|e| e.0)
     let which = others.reverse().map(|m| (m.path, m.file, m.name, loading.files[m.file].text))
-    let reused = match setup.cache.flat_map(|c| c.renamed) {
+    let reused = match setup.how.cache.flat_map(|c| c.renamed) {
         Some(r) if r.start == loading.next_id && r.mods == which && r.outer == names => {
             st = { r.after with warnings: loading.warnings + r.after.warnings.skip(r.warned) }
             items = r.items
@@ -693,7 +670,7 @@ fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, g
         })
     } else { [] }
     let _ = phases.mark(tm, "rename", t0)
-    Program { items: items + promoted, diags: [], warnings: st.warnings, files: loading.files, packages, std_modules, embedded: st.embedded, manifest, std_manifest, next_id, forwarders: names, alias_uses: st.alias_uses, inputs: Some(inputs), only: "", cache: Cache { parses: loading.parses, renamed: if reused { setup.cache.flat_map(|c| c.renamed) } else { renamed } }, placed }
+    Program { items: items + promoted, diags: [], warnings: st.warnings, files: loading.files, packages, std_modules, embedded: st.embedded, manifest, std_manifest, next_id, forwarders: names, alias_uses: st.alias_uses, inputs: Some(inputs), only: "", cache: Cache { parses: loading.parses, renamed: if reused { setup.how.cache.flat_map(|c| c.renamed) } else { renamed } }, placed }
 }
 
 // Some modules of a program that an earlier build loaded whole
@@ -846,32 +823,20 @@ fn use_key(file: Str, name: Str) -> Str {
 fn view(m: rename.Module, named: Map[Str, rename.Module], resolved: Map[Str, Str]) -> Map[Str, rename.Module] {
     let mut v: Map[Str, rename.Module] = map()
     for u in m.uses {
-        match resolved.get(use_key(m.path, u.name())).flat_map(|k| named.get(k)) {
-            Some(x) => {
-                v[u.name()] = x
-            },
-            None => {},
+        if let Some(x) = resolved.get(use_key(m.path, u.name())).flat_map(|k| named.get(k)) {
+            v[u.name()] = x
         }
     }
     v
 }
 
-fn from_parse(e: parser.ParseError) -> diag.Diag {
-    let d = { diag.error(e.code, e.span, e.message) with notes: e.notes }
-    match e.fix {
-        Some((message, at, replacement)) => d.fix(message, at, replacement),
-        None => d,
-    }
-}
-
 // limen.toml next to the main file, or in the nearest directory above
 // it, as an absolute path.
-// The root and directory the main file `path` is loaded from, as the
-// OCaml loader's main_place: a file with no `main` cannot be a program,
-// only a module, so in a subdirectory of a package (a limen.toml above it,
-// not beside it) it is loaded as the package loads it, from the root, the
-// directory of that limen.toml, with `util` its directory. Otherwise the
-// main file is its own root.
+// The root and directory the main file `path` is loaded from: a file with no
+// `main` cannot be a program, only a module, so in a subdirectory of a
+// package (a limen.toml above it, not beside it) it is loaded as the package
+// loads it, from the root, the directory of that limen.toml, with `util` its
+// directory. Otherwise the main file is its own root.
 fn main_place(fs: Fs, place: disk.Place, path: Str, items: List[ast.Item]) -> (Str, Str) {
     let d = paths.dirname(path)
     let plain = (d, "")
@@ -1027,11 +992,8 @@ fn package_of(path: Str) -> (Str, Str) {
 }
 
 fn read_module(fs: Fs, setup: Setup, p: Str, rel: Str, dep: Option[package.Dep], undeclared: Bool, mut inputs: List[Input]) -> Lookup {
-    match setup.overlay.get(p) {
-        Some(text) => {
-            return Found(p, rel, text, dep, undeclared)
-        },
-        None => {},
+    if let Some(text) = setup.how.overlay.get(p) {
+        return Found(p, rel, text, dep, undeclared)
     }
     match fs.read(setup.place.locate(p)) {
         Ok(text) => Found(p, rel, text, dep, undeclared),
@@ -1138,14 +1100,11 @@ fn visit(fs: Fs, std: Map[Str, Str], setup: Setup, loading: Loading, m: rename.M
             },
             Unreadable(p) => l.errors.push(diag.error("E0401", u.span, "cannot read module `{path}` at {p}")),
             Found(p, rel, text, dep, undeclared) => {
-                match m.package {
-                    Some(pkg) if undeclared && !l.warned.contains((pkg, package_of(path).0)) => {
-                        let path = package_of(path).0
-                        l.warned.push((pkg, path))
-                        let toml = paths.concat(setup.deps.find(|d| d.name == pkg).map(|d| d.dir) ?? "", "limen.toml")
-                        l.errors.push(diag.error("E0401", u.span, "package `{pkg}` uses `{path}`, which its own limen.toml does not list").note("a package uses only what its own limen.toml lists, even when the program lists it too: add `{path}` to [dependencies] in {toml}"))
-                    },
-                    _ => {},
+                if let Some(pkg) = m.package && undeclared && !l.warned.contains((pkg, package_of(path).0)) {
+                    let path = package_of(path).0
+                    l.warned.push((pkg, path))
+                    let toml = paths.concat(setup.deps.find(|d| d.name == pkg).map(|d| d.dir) ?? "", "limen.toml")
+                    l.errors.push(diag.error("E0401", u.span, "package `{pkg}` uses `{path}`, which its own limen.toml does not list").note("a package uses only what its own limen.toml lists, even when the program lists it too: add `{path}` to [dependencies] in {toml}"))
                 }
                 let std_file = p.starts_with("<std>")
                 let key = if std_file {
@@ -1173,18 +1132,18 @@ fn visit(fs: Fs, std: Map[Str, Str], setup: Setup, loading: Loading, m: rename.M
     let parsed = par.tasks(fresh, |x| {
         let ck = x.path + "\0{x.file}"
         let first = x.file * block()
-        match setup.cache.flat_map(|c| c.parses.get(ck)) {
+        match setup.how.cache.flat_map(|c| c.parses.get(ck)) {
             Some(y) if y.text == x.text && y.first == first => Ok((y.parsed, y.next, false)),
-            _ if setup.blocks => parser.parse_file_lazy(x.text, x.file, first, setup.lazy.contains(x.path)).map(|r| (r.0, r.1, true)),
-            _ => parser.parse_unnumbered(x.text, x.file, setup.lazy.contains(x.path)).map(|f| (f, 0, true)),
+            _ if setup.blocks => parser.parse_file_lazy(x.text, x.file, first, setup.how.lazy.contains(x.path)).map(|r| (r.0, r.1, true)),
+            _ => parser.parse_unnumbered(x.text, x.file, setup.how.lazy.contains(x.path)).map(|f| (f, 0, true)),
         }
-    }, setup.tasks)
+    }, setup.how.tasks)
     let mut modules: List[rename.Module] = []
     for (x, r) in fresh.zip(parsed) {
         let (f, next_id, now) = match r {
             Ok(r) => r,
             Err(e) => {
-                return Err((l.files, from_parse(e)))
+                return Err((l.files, parser.to_diag(e)))
             },
         }
         if now {
@@ -1198,7 +1157,7 @@ fn visit(fs: Fs, std: Map[Str, Str], setup: Setup, loading: Loading, m: rename.M
             next_id = l.next_id
             ids.file(f, mut next_id)
         }
-        if setup.cache.is_some() {
+        if setup.how.cache.is_some() {
             l.parses[x.path + "\0{x.file}"] = Parsed { text: x.text, parsed: f, first: x.file * block(), next: next_id }
         }
         // tests and main belong to the program being run, not its modules
@@ -1223,8 +1182,11 @@ fn visit(fs: Fs, std: Map[Str, Str], setup: Setup, loading: Loading, m: rename.M
 
 // ---------- items ----------
 
+// The names a type alias can't take: every type a program can write without
+// declaring it.
 fn builtin_type_names() -> List[Str] {
-    ["Int", "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64", "Float", "Float32", "Bool", "Str", "Bytes", "List", "Map", "Array", "Simd", "Option", "Result", "IoError", "Chan", "Atomic", "Shared", "Root", "Net", "Fs", "Listen", "Listener", "Conn", "Env", "Exec", "Foreign", "Revoker", "Signals", "UdpConn", "UdpListener", "UdpPeer", "Ui", "Faults", "Stdout", "Stderr", "Stdin", "Clock", "Rand", "Handle", "Out", "Kept"]
+    let more = ["Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64", "Option", "Result", "IoError", "Handle", "Out", "Kept"]
+    builtins.type_names() + more
 }
 
 // An alias may not take the name of another item of its module or of a
@@ -1232,18 +1194,15 @@ fn builtin_type_names() -> List[Str] {
 fn check_aliases(st: rename.State, m: rename.Module) -> rename.State {
     let mut st = st
     for (k, i) in m.items.with_index() {
-        match i {
-            IType(a) => {
-                let message = if builtin_type_names().contains(a.name) {
-                    "`{a.name}` is a built-in type; name the alias something else"
-                } else if m.items.with_index().any(|x| x.0 != k && !rename.is_method(x.1) && rename.item_name(x.1) == a.name) {
-                    "type `{a.name}` is defined more than once"
-                } else {
-                    continue
-                }
-                st = { st with errors: st.errors + [diag.error("E0106", a.span, message)] }
-            },
-            _ => {},
+        if let IType(a) = i {
+            let message = if builtin_type_names().contains(a.name) {
+                "`{a.name}` is a built-in type; name the alias something else"
+            } else if m.items.with_index().any(|x| x.0 != k && !rename.is_method(x.1) && rename.item_name(x.1) == a.name) {
+                "type `{a.name}` is defined more than once"
+            } else {
+                continue
+            }
+            st = { st with errors: st.errors + [diag.error("E0106", a.span, message)] }
         }
     }
     st
@@ -1263,14 +1222,11 @@ fn check_aliases(st: rename.State, m: rename.Module) -> rename.State {
 fn defaults(f: ast.IfaceDecl) -> List[ast.Item] {
     let mut out: List[ast.Item] = []
     for m in f.methods {
-        match ast.default_body(f, m.name) {
-            Some(body) => {
-                let named = |n: Str| ast.TyExpr { desc: TyName(n, []), span: m.span }
-                let this = ast.Param { name: "self", span: m.span, ty: named("Self"), default: None, mutable: f.mut_self.contains(m.name) }
-                let bound = ast.Bound { name: "Self", ifaces: [ast.TyExpr { desc: TyName(f.name, f.generics.map(named)), span: m.span }] }
-                out.push(IFn(ast.FnDecl { name: f.name + "$" + m.name, span: m.span, generics: ["Self"] + f.generics, params: [this] + m.params, ret: m.ret, body, test: None, bench: false, fuzz: None, virtual: [], table: None, forall: [], contracts: [], public: f.public, bounds: [bound], foreign: None, deprecated: None, plat: f.plat, convert: None, export: None, konst: None }))
-            },
-            None => {},
+        if let Some(body) = ast.default_body(f, m.name) {
+            let named = |n: Str| ast.TyExpr { desc: TyName(n, []), span: m.span }
+            let this = ast.Param { name: "self", span: m.span, ty: named("Self"), default: None, mutable: f.mut_self.contains(m.name) }
+            let bound = ast.Bound { name: "Self", ifaces: [ast.TyExpr { desc: TyName(f.name, f.generics.map(named)), span: m.span }] }
+            out.push(IFn(ast.FnDecl { name: f.name + "$" + m.name, span: m.span, generics: ["Self"] + f.generics, params: [this] + m.params, ret: m.ret, body, test: None, bench: false, fuzz: None, virtual: [], table: None, forall: [], contracts: [], public: f.public, bounds: [bound], foreign: None, deprecated: None, plat: f.plat, convert: None, export: None, konst: None }))
         }
     }
     out
@@ -1285,17 +1241,14 @@ fn defaults(f: ast.IfaceDecl) -> List[ast.Item] {
 fn vias(f: ast.IfaceDecl) -> List[ast.FnDecl] {
     let mut out: List[ast.FnDecl] = []
     for m in f.methods {
-        match f.contracts.find(|c| c.0 == m.name) {
-            Some(cs) => {
-                let named = |n: Str| ast.TyExpr { desc: TyName(n, []), span: m.span }
-                let e = |d: ast.ExprDesc| made(d, m.span)
-                let this = ast.Param { name: "self", span: m.span, ty: named("Self"), default: None, mutable: f.mut_self.contains(m.name) }
-                let bound = ast.Bound { name: "Self", ifaces: [ast.TyExpr { desc: TyName(f.name, f.generics.map(named)), span: m.span }] }
-                let args = m.params.map(|p| if p.mutable { e(EMut(e(EVar(p.name)))) } else { e(EVar(p.name)) })
-                let body = ast.Block { stmts: [], tail: Some(e(EMethod(e(EVar("self")), m.name, m.span, args))), span: m.span }
-                out.push(ast.FnDecl { name: f.name + "$" + m.name + "$via", span: m.span, generics: ["Self"] + f.generics, params: [this] + m.params, ret: m.ret, body, test: None, bench: false, fuzz: None, virtual: [], table: None, forall: [], contracts: cs.1, public: f.public, bounds: [bound], foreign: None, deprecated: None, plat: f.plat, convert: None, export: None, konst: None })
-            },
-            None => {},
+        if let Some(cs) = f.contracts.find(|c| c.0 == m.name) {
+            let named = |n: Str| ast.TyExpr { desc: TyName(n, []), span: m.span }
+            let e = |d: ast.ExprDesc| made(d, m.span)
+            let this = ast.Param { name: "self", span: m.span, ty: named("Self"), default: None, mutable: f.mut_self.contains(m.name) }
+            let bound = ast.Bound { name: "Self", ifaces: [ast.TyExpr { desc: TyName(f.name, f.generics.map(named)), span: m.span }] }
+            let args = m.params.map(|p| if p.mutable { e(EMut(e(EVar(p.name)))) } else { e(EVar(p.name)) })
+            let body = ast.Block { stmts: [], tail: Some(e(EMethod(e(EVar("self")), m.name, m.span, args))), span: m.span }
+            out.push(ast.FnDecl { name: f.name + "$" + m.name + "$via", span: m.span, generics: ["Self"] + f.generics, params: [this] + m.params, ret: m.ret, body, test: None, bench: false, fuzz: None, virtual: [], table: None, forall: [], contracts: cs.1, public: f.public, bounds: [bound], foreign: None, deprecated: None, plat: f.plat, convert: None, export: None, konst: None })
         }
     }
     out
@@ -1314,14 +1267,8 @@ fn refined_fns(a: ast.AliasDecl, r: ast.Refine) -> List[ast.Item] {
     let v = e(EVar("v"))
     let measured = if r.len { e(EMethod(v, "len", sp, [])) } else { v }
     let mut conds: List[ast.Expr] = []
-    match r.lo {
-        Some(l) => conds.push(e(EBin(Ge, measured, e(EInt(l))))),
-        None => {},
-    }
-    match r.hi {
-        Some(h) => conds.push(e(EBin(Le, measured, e(EInt(h))))),
-        None => {},
-    }
+    if let Some(l) = r.lo { conds.push(e(EBin(Ge, measured, e(EInt(l))))) }
+    if let Some(h) = r.hi { conds.push(e(EBin(Le, measured, e(EInt(h))))) }
     let cond = match conds {
         [c] => c,
         [c1, c2] => e(EBin(And, c1, c2)),
@@ -1469,8 +1416,8 @@ fn bits_fns(s: ast.StructDecl, b: ast.Bits) -> List[ast.Item] {
 // several) and the body as a function of them. When `check` says something
 // failed, the test panics with what it said, at the test's name. A fuzz
 // test calls `prop.fuzz` the same way. `loaded`
-// makes a file with a property test use `prop` and `shape`. As
-// src/modules.ml's `property` does; the caller numbers the new expressions.
+// makes a file with a property test use `prop` and `shape`. The caller
+// numbers the new expressions.
 fn property(d: ast.FnDecl) -> ast.FnDecl {
     let sp = d.span
     let inputs = d.forall
@@ -1495,10 +1442,7 @@ fn property(d: ast.FnDecl) -> ast.FnDecl {
     }
     let b = d.body
     let mut stmts = [ast.Stmt { desc: unpack, span: sp }] + b.stmts
-    match b.tail {
-        Some(x) => stmts.push(ast.Stmt { desc: SExpr(x), span: x.span }),
-        None => {},
-    }
+    if let Some(x) = b.tail { stmts.push(ast.Stmt { desc: SExpr(x), span: x.span }) }
     let body = ast.Block { stmts, tail: None, span: b.span }
     let last = inputs[inputs.len() - 1]
     let shape_sp = { inputs[0].span with hi: last.ty.span.hi }
@@ -1576,8 +1520,7 @@ fn made(desc: ast.ExprDesc, span: ast.Span) -> ast.Expr {
 // checked by `f$ensures`) and `f` (with a `requires`, `f$post` checked by
 // `f$requires`; else `f$post` itself). Lower checks a direct call's
 // `requires` where it is made and calls `f$post`. Renaming reads `old(e)`
-// as `{ let m = old$m; e }`. As src/modules.ml's `contracts` does; the
-// caller numbers the new expressions.
+// as `{ let m = old$m; e }`. The caller numbers the new expressions.
 fn contracts(mut st: rename.State, src: Str, d: ast.FnDecl, plain_calls: Bool) -> List[ast.Item] {
     let sp = d.span
     let reqs = d.contracts.filter(|c| !c.0).map(|c| c.1)
@@ -1606,28 +1549,25 @@ fn contracts(mut st: rename.State, src: Str, d: ast.FnDecl, plain_calls: Bool) -
     let mut olds: List[Str] = []
     for c in enss {
         for x in walk.expr(c) {
-            match x.desc {
-                ECall(f, args) if is_old_var(f) => {
-                    if args.len() != 1 {
-                        st.errors.push(diag.error("E0143", x.span, "`old` takes one expression: `old(xs.len())`"))
-                        continue
+            if let ECall(f, args) = x.desc && is_old_var(f) {
+                if args.len() != 1 {
+                    st.errors.push(diag.error("E0143", x.span, "`old` takes one expression: `old(xs.len())`"))
+                    continue
+                }
+                let inner = args[0]
+                let names = rename.old_reads(muts, inner)
+                match walk.expr(inner).find(is_old) {
+                    Some(y) => st.errors.push(diag.error("E0143", y.span, "`old` inside `old` means nothing more: write `old(...)` once")),
+                    None => if names.is_empty() {
+                        let note = if muts.is_empty() { "this function has no `mut` parameter, so write the expression without `old`" } else { "write the expression without `old`, or read a `mut` parameter in it" }
+                        st.errors.push(diag.error("E0143", x.span, "`old(...)` only means something for a `mut` parameter: every other parameter is the same on entry and on return").note(note))
+                    },
+                }
+                for n in names {
+                    if !olds.contains(n) {
+                        olds.push(n)
                     }
-                    let inner = args[0]
-                    let names = rename.old_reads(muts, inner)
-                    match walk.expr(inner).find(is_old) {
-                        Some(y) => st.errors.push(diag.error("E0143", y.span, "`old` inside `old` means nothing more: write `old(...)` once")),
-                        None => if names.is_empty() {
-                            let note = if muts.is_empty() { "this function has no `mut` parameter, so write the expression without `old`" } else { "write the expression without `old`, or read a `mut` parameter in it" }
-                            st.errors.push(diag.error("E0143", x.span, "`old(...)` only means something for a `mut` parameter: every other parameter is the same on entry and on return").note(note))
-                        },
-                    }
-                    for n in names {
-                        if !olds.contains(n) {
-                            olds.push(n)
-                        }
-                    }
-                },
-                _ => {},
+                }
             }
         }
     }
@@ -1686,24 +1626,18 @@ fn contracts(mut st: rename.State, src: Str, d: ast.FnDecl, plain_calls: Bool) -
         // (it is in `result`), and not a callback, which is a function.
         for c in d.contracts {
             for x in walk.expr(c.1) {
-                match x.desc {
-                    EVar(n) => match d.params.find(|p| p.name == n) {
-                        Some(p) => match skipped_param(p) {
-                            Some(why) => st.errors.push(diag.error("E0142", x.span, "a contract cannot read `{n}`: {why}")),
-                            None => {},
-                        },
-                        None => {},
-                    },
-                    _ => {},
+                if let EVar(n) = x.desc {
+                    if let Some(p) = d.params.find(|p| p.name == n) {
+                        if let Some(why) = skipped_param(p) { st.errors.push(diag.error("E0142", x.span, "a contract cannot read `{n}`: {why}")) }
+                    }
                 }
             }
         }
         let ps = d.params.filter(|p| skipped_param(p).is_none())
         let mut outs: List[ast.TyExpr] = []
         for p in d.params {
-            match p.ty.desc {
-                TyName(n, args) if n == "Out" && args.len() == 1 => outs.push(args[0]),
-                _ => {},
+            if let TyName(n, args) = p.ty.desc && n == "Out" && args.len() == 1 {
+                outs.push(args[0])
             }
         }
         // what a call gives: the result, then each `Out` (SPEC 9)
@@ -1907,26 +1841,20 @@ fn expand_table(st: rename.State, src: Str, i: ast.Item) -> (List[ast.Item], ren
         IType(a) => {
             let mut st = st
             let mut out = [i]
-            match a.refine {
-                Some(r) => {
-                    for f in refined_fns(a, r) {
-                        out.push(ids.item(f, mut st.next_id))
-                    }
-                },
-                None => {},
+            if let Some(r) = a.refine {
+                for f in refined_fns(a, r) {
+                    out.push(ids.item(f, mut st.next_id))
+                }
             }
             return (out, st)
         },
         IStruct(s) if s.bits.is_some() => {
             let mut st = st
             let mut out = [i]
-            match s.bits {
-                Some(b) => {
-                    for f in bits_fns(s, b) {
-                        out.push(ids.item(f, mut st.next_id))
-                    }
-                },
-                None => {},
+            if let Some(b) = s.bits {
+                for f in bits_fns(s, b) {
+                    out.push(ids.item(f, mut st.next_id))
+                }
             }
             return (out, st)
         },

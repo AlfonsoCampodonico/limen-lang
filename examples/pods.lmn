@@ -453,15 +453,12 @@ type Lines = fn(Str, fn(Str) -> Bool) -> Result[(Int, Str), IoError]
 fn keep(clock: Clock, follow: Follow, path: Str, inbox: Chan[Msg], change: fn(kube.Change) -> Msg, trouble: fn(Str) -> Msg) {
     let mut c = kube.cursor(path)
     while true {
-        match follow(mut c, |x| {
+        if let Err(e) = follow(mut c, |x| {
             inbox.send(change(x))
             true
         }) {
-            Ok(_) => {},
-            Err(e) => {
-                inbox.send(trouble(why(e)))
-                clock.sleep(3s)
-            },
+            inbox.send(trouble(why(e)))
+            clock.sleep(3s)
         }
     }
 }
