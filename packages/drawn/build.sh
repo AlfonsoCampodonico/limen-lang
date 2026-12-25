@@ -14,7 +14,10 @@ Darwin)
   # opens sooner. Without it, the program compiles it each time it starts.
   compiled=0
   cp lib/drawn.metal build/shader
-  if xcrun metal -O2 -o build/shader.metallib lib/drawn.metal 2> /dev/null; then
+  # (xcrun looks only in the tools xcode-select chose, often the Command Line
+  # Tools, which have no Metal compiler)
+  metal() { xcrun metal -O2 -o build/shader.metallib lib/drawn.metal 2> /dev/null; }
+  if metal || DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer metal; then
     compiled=1
     cp build/shader.metallib build/shader
   fi
