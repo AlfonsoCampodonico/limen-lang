@@ -23,7 +23,7 @@ enum Msg {
 fn line(label: Str, f: drawn.El[Msg]) -> drawn.El[Msg] {
     drawn.col().gap(6.0).kids([
         drawn.text(label).font(12.0, 500).ink(drawn.rgb(0x9a9fab)),
-        f.key("field").font(14.0, 400).height(34.0).pads(10.0, 0.0).radius(8.0).fill(drawn.rgb(0x1b1d22)).border(1.0, drawn.rgb(0x34373f)),
+        f.label(label).key("field").font(14.0, 400).height(34.0).pads(10.0, 0.0).radius(8.0).fill(drawn.rgb(0x1b1d22)).border(1.0, drawn.rgb(0x34373f)),
     ])
 }
 

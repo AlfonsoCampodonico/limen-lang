@@ -24,7 +24,7 @@ fn names() -> List[(Str, Str)] {
 }
 
 fn switch(on: Bool, i: Int) -> drawn.El[Msg] {
-    drawn.box().key("switch").size(38.0, 22.0).radius(11.0).fill(drawn.rgb(if on { 0x3478f6 } else { 0x3a3d45 })).spring_on(drawn.snappy()).press(Flip(i)).kids([
+    drawn.box().key("switch").size(38.0, 22.0).radius(11.0).fill(drawn.rgb(if on { 0x3478f6 } else { 0x3a3d45 })).spring_on(drawn.snappy()).press(Flip(i)).switched(on).label(names()[i].0).kids([
         drawn.box().key("knob").size(18.0, 18.0).radius(9.0).fill(drawn.rgb(0xffffff)).at(if on { 18.0 } else { 2.0 }, 2.0).spring_on(drawn.snappy()),
     ])
 }
