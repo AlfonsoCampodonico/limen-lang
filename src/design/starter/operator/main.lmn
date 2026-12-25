@@ -91,10 +91,11 @@ fn main(root: Root) -> Result[(), dyn Error] {
     }
     // of several replicas, only the one that holds the lease works
     let lease = root.env.get("POD_NAME").map(|pod| kube.lease(k.namespace(), manager(), pod))
+    // `cached`: `sync` reads them from memory, not from the API server
     let watches = [
-        kube.watch(app.apps()),
-        kube.owned(k8s.deployments(), "App"),
-        kube.owned(k8s.services(), "App"),
+        kube.watch(app.apps()).cached(),
+        kube.owned(k8s.deployments(), "App").cached(),
+        kube.owned(k8s.services(), "App").cached(),
     ]
     l.info("watching Apps")
     k.operate(watches, root.clock, root.rand, root.signals.stop_requested(), |line| l.info(line), |k, namespace, name| sync(k, root.clock, namespace, name), lease: lease)?

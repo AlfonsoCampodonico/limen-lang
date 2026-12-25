@@ -1,0 +1,277 @@
+// What `operate` keeps in memory. The operator here may `list` and `watch`
+// but not `get`, so what it reads can only come from there.
+use http
+use json
+use kube
+
+fn some(api: Str, kind: Str, plural: Str, namespace: Str) -> kube.Collection[json.Value] {
+    kube.collection(api, kind, plural, true, namespace, |v| Ok(v), |x| x)
+}
+
+fn apps(namespace: Str) -> kube.Collection[json.Value] {
+    some("x.dev/v1", "App", "apps", namespace)
+}
+
+fn maps(namespace: Str) -> kube.Collection[json.Value] {
+    some("v1", "ConfigMap", "configmaps", namespace)
+}
+
+fn nodes() -> kube.Collection[json.Value] {
+    kube.collection("v1", "Node", "nodes", false, "", |v| Ok(v), |x| x)
+}
+
+fn object(name: Str, tier: Str, data: Str) -> json.Value {
+    let labels = json.Obj([json.field("tier", json.Str(tier))])
+    json.Obj([
+        json.field("metadata", json.Obj([json.field("name", json.Str(name)), json.field("labels", labels)])),
+        json.field("data", json.Obj([json.field("x", json.Str(data))])),
+    ])
+}
+
+fn at(v: json.Value, path: Str) -> Str {
+    let mut x = v
+    for key in path.split(".") {
+        x = x.get(key) ?? { return "" }
+    }
+    x.as_str() ?? json.stringify(x)
+}
+
+fn owned(v: json.Value, by: json.Value) -> json.Value {
+    let json.Obj(fields) = v else { return v }
+    let owner = json.Obj([
+        json.field("apiVersion", json.Str("x.dev/v1")),
+        json.field("kind", json.Str("App")),
+        json.field("name", json.Str(at(by, "metadata.name"))),
+        json.field("uid", json.Str(at(by, "metadata.uid"))),
+    ])
+    json.Obj(fields.map(|f| match f {
+        json.Field { key: "metadata", value: json.Obj(m) } => json.field("metadata", json.Obj(m + [json.field("ownerReferences", json.Arr([owner]))])),
+        f => f,
+    }))
+}
+
+fn names(xs: List[json.Value]) -> Str {
+    xs.map(|x| at(x, "metadata.namespace") + "/" + at(x, "metadata.name")).join(" ")
+}
+
+fn data(x: Option[json.Value]) -> Str {
+    match x {
+        Some(v) => at(v, "data.x"),
+        None => "none",
+    }
+}
+
+fn role() -> Str {
+    `
+kind: ClusterRole
+rules:
+  - { apiGroups: ["", x.dev], resources: ["*"], verbs: [list, watch, create, patch, delete] }
+`
+}
+
+// Run `sync` on a cluster where `before` made some objects, for as long as
+// `during` runs.
+fn run(net: Net, listen: Listen, clock: Clock, rand: Rand, watches: List[kube.Watched], before: fn(kube.Client) -> Result[(), dyn Error], sync: fn(kube.Client, Str, Str) -> Result[kube.Outcome, dyn Error], during: fn(kube.Client) -> Result[(), dyn Error]) -> List[Str] {
+    let said: Shared[List[Str]] = shared([])
+    kube.fake(net, listen, |k, user| {
+        before(user)?
+        let quit: Chan[()] = channel(0)
+        let ended: Shared[Result[(), Str]] = shared(Ok(()))
+        group g {
+            g.go(|| {
+                let report = |line: Str| {
+                    let _ = said.update(|s| s + [line])
+                }
+                let _ = k.operate(watches, clock, rand, quit, report, sync)
+            })
+            g.go(|| {
+                ended.set(during(user).map_error(|e| e.message()))
+                quit.close()
+            })
+        }
+        ended.get()?
+        Ok(())
+    }, role: role())
+    said.get()
+}
+
+test "sync reads from memory, and what it wrote" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, rand: Rand) {
+    let saw: Shared[List[Str]] = shared([])
+    let say = |line: Str| {
+        let _ = saw.update(|s| s + [line])
+    }
+    let watches = [kube.watch(apps("")).cached(), kube.owned(maps(""), "App").cached(), kube.cached(nodes())]
+    let said = run(net, listen, clock, rand, watches, |user| {
+        let mut user = user
+        user.add(nodes(), "me", object("n1", "a", "node"))?
+        user.add(maps("d"), "me", object("other", "a", "not ours"))?
+        user.add(apps("d"), "me", object("a", "a", "1"))?
+        Ok(())
+    }, |k, ns, name| {
+        let mut k = k
+        let Some(a) = k.read(apps(ns), name)? else {
+            say("{ns}/{name} is gone")
+            return Ok(kube.Synced)
+        }
+        let me = kube.owner(apps(ns), a)
+        say("{ns}/{name}: node {data(k.read(nodes(), "n1")?)}, map {data(k.read(maps(ns), name)?)}")
+        // made with its owner by hand: `put` with an `owner` asks for an object
+        // the cache does not have, in case it is new, and the role has no `get`
+        if k.read(maps(ns), name)? == None {
+            k.put(maps(ns), "op", owned(object(name, "b", data(Some(a))), a))?
+            say("made: {data(k.read(maps(ns), name)?)}")
+        }
+        // one it knows as its own it does not ask for
+        k.put(maps(ns), "op", object(name, "b", data(Some(a)) + "!"), owner: Some(me))?
+        say("wrote: {data(k.read(maps(ns), name)?)}")
+        say("its own: {names(k.all(maps(""), owner: Some(me))?)}")
+        say("tier a: {names(k.all(maps("").labelled("tier=a"))?)}; tier b in d: {names(k.all(maps("d").labelled("tier in (b)"))?)}")
+        let extra = k.add(maps(ns), "op", object("extra", "c", "x"))?
+        say("added: {names(k.all(maps(ns).labelled("tier=c"))?)}")
+        k.remove(maps(ns), extra)?
+        say("removed: {names(k.all(maps(ns).labelled("tier=c"))?)}")
+        let mut server = k.live()
+        match server.read(apps(ns), name) {
+            Err(Refused(code, _, _)) => say("live: {code}"),
+            _ => say("live: read"),
+        }
+        Ok(kube.Synced)
+    }, |user| {
+        let mut user = user
+        clock.sleep(1s)
+        // no sync of its own
+        user.add(nodes(), "me", object("n2", "a", ""))?
+        clock.sleep(1s)
+        let mine = user.read(apps("d"), "a")? ?? json.Null
+        user.remove(apps("d"), mine)?
+        clock.sleep(1s)
+        Ok(())
+    })
+    assert_eq(said, [])
+    // how often it runs depends on how the changes come in
+    assert_eq(saw.get().distinct().join("\n"), [
+        "d/a: node node, map none",
+        "made: 1",
+        "wrote: 1!",
+        "its own: d/a",
+        "tier a: d/other; tier b in d: d/a",
+        "added: d/extra",
+        "removed: ",
+        "live: 403",
+        "d/a: node node, map 1!",
+        "d/a is gone",
+    ].join("\n"))
+}
+
+// Some change to one of a few ConfigMaps, by `who`.
+fn change(client: kube.Client, who: Str, rand: Rand) -> Option[json.Value] {
+    let mut k = client
+    let name = "m{rand.int(0, 6)}"
+    let tier = if rand.int(0, 2) == 0 { "a" } else { "b" }
+    match rand.int(0, 5) {
+        0 => {
+            if let Ok(Some(v)) = k.read(maps("d"), name) {
+                let _ = k.remove(maps("d"), v)
+            }
+            None
+        },
+        1 => k.add(maps("d"), who, object(name, tier, "{rand.int(0, 1000)}")).ok(),
+        _ => k.put(maps("d"), who, object(name, tier, "{rand.int(0, 1000)}")).ok(),
+    }
+}
+
+fn versions(xs: List[json.Value]) -> Str {
+    xs.map(|x| "{at(x, "metadata.name")}@{at(x, "metadata.resourceVersion")}={at(x, "data.x")}").join(" ")
+}
+
+test "whoever writes, the cache ends as the server is, and is never behind its own writes" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, rand: Rand) {
+    for labels in ["", "tier=a"] {
+        let kept = if labels == "" { maps("") } else { maps("").labelled(labels) }
+        let ends: Shared[List[(Str, Str)]] = shared([])
+        let behind: Shared[List[Str]] = shared([])
+        let watches = [kube.watch(apps("")), kube.cached(kept)]
+        let said = run(net, listen, clock, rand, watches, |user| {
+            let mut user = user
+            for i in 0..<8 {
+                user.add(apps("d"), "me", object("a{i}", "a", ""))?
+            }
+            Ok(())
+        }, |k, _, _| {
+            let mut k = k
+            for _ in 0..<12 {
+                if let Some(v) = change(k, "op", rand) {
+                    let wrote = at(v, "metadata.resourceVersion").parse_int() ?? 0
+                    let name = at(v, "metadata.name")
+                    let found = (k.all(kept)?).find(|x| at(x, "metadata.name") == name)
+                    if let Some(x) = found && (at(x, "metadata.resourceVersion").parse_int() ?? 0) < wrote {
+                        let _ = behind.update(|b| b + [name])
+                    }
+                }
+            }
+            // once it is quiet
+            clock.sleep(5s)
+            let mut server = k.live()
+            ends.set(ends.get() + [(versions(k.all(kept)?), versions((server.all(kept)?).sort_by(|x| at(x, "metadata.name"))))])
+            Ok(kube.Synced)
+        }, |user| {
+            for _ in 0..<100 {
+                let _ = change(user, "me", rand)
+            }
+            clock.sleep(1min)
+            Ok(())
+        })
+        assert_eq(said, [])
+        assert_eq(behind.get(), [])
+        let (ours, theirs) = ends.get().last() ?? panic("no sync ended")
+        assert(theirs != "")
+        assert_eq(ours, theirs)
+    }
+}
+
+// An API server that ends the first watch as too old, by when `b` is gone and
+// `c` is there.
+fn forgets(l: Listener, stop: Chan[()]) {
+    let lists = atomic(0)
+    let item = |name: Str, v: Int| "\{\"metadata\":\{\"name\":\"{name}\",\"namespace\":\"d\",\"uid\":\"{name}\",\"resourceVersion\":\"{v}\"}}"
+    let _ = group g until stop.recv() {
+        g.go(|| {
+            let _ = http.accept_forever(l, |c| http.serve_stream(c, |r, c| {
+                if !r.path.contains("watch=1") {
+                    let first = lists.add(1) == 1
+                    let (v, items) = if first { (10, [item("a", 5), item("b", 7)]) } else { (20, [item("a", 5), item("c", 15)]) }
+                    http.write_response(c, http.json(200, "\{\"metadata\":\{\"resourceVersion\":\"{v}\"},\"items\":[{items.join(",")}]}"))
+                } else if r.path.contains("resourceVersion=10") {
+                    http.write_response(c, http.json(410, `{"kind":"Status","code":410,"message":"too old"}`))
+                } else {
+                    http.write_head(c, 200, [])?
+                    stop.recv()
+                    Ok(())
+                }
+            }))
+        })
+    }
+}
+
+test "a list read again takes out what has gone, and says so" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, rand: Rand) {
+    let l = listen.on("api:80") ?? panic("cannot listen")
+    let quit: Chan[()] = channel(0)
+    let saw: Shared[List[Str]] = shared([])
+    group g {
+        g.go(|| forgets(l, quit))
+        g.go(|| {
+            let k = kube.proxy(net, "http://api")
+            let _ = k.operate([kube.watch(maps("")).cached()], clock, rand, quit, |_| (), |k, ns, name| {
+                let mut k = k
+                clock.sleep(1s)
+                let there = (k.read(maps(ns), name)?).is_some()
+                let _ = saw.update(|s| s + ["{name} {there}"])
+                Ok(kube.Synced)
+            })
+        })
+        g.go(|| {
+            clock.sleep(1min)
+            quit.close()
+        })
+    }
+    assert_eq(saw.get().distinct().sort(), ["a true", "b false", "c true"])
+}
