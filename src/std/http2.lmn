@@ -1818,6 +1818,16 @@ fn check_trailers(headers: List[http.Header]) -> Result[List[(Str, Str)], IoErro
     Ok(fields)
 }
 
+// Whether `check_trailers` finds nothing wrong, with no new list for names
+// that are in lower case already.
+fn good_trailers(headers: List[http.Header]) -> Bool {
+    let mut i = 0
+    while i < headers.len() && field_name(headers[i].name) && !connection_header(headers[i].name) && field_value(headers[i].value) {
+        i = i + 1
+    }
+    i == headers.len() || check_trailers(headers).is_ok()
+}
+
 fn connection_header(name: Str) -> Bool {
     match name {
         "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade" => true,
@@ -2697,7 +2707,7 @@ pub struct Reply {
 // any.
 pub fn send(mut self: Reply, status: Int, content_type: Str, body: Str, trailers: List[http.Header] = []) {
     self.once()
-    if status >= 200 && status <= 999 && field_value(content_type) && (trailers.is_empty() || check_trailers(trailers).is_ok()) {
+    if status >= 200 && status <= 999 && field_value(content_type) && good_trailers(trailers) {
         self.status = status
         self.content_type = content_type
         self.body = body
@@ -2709,7 +2719,7 @@ pub fn send(mut self: Reply, status: Int, content_type: Str, body: Str, trailers
 // the server adds content-length when there are none of those.
 pub fn send_with(mut self: Reply, status: Int, headers: List[http.Header], body: Str, trailers: List[http.Header] = []) {
     self.once()
-    if head_fields(status, headers).is_ok() && check_trailers(trailers).is_ok() {
+    if head_fields(status, headers).is_ok() && good_trailers(trailers) {
         self.status = status
         self.headers = headers
         self.body = body
@@ -3067,8 +3077,19 @@ fn quick_request(mut q: Quick, from: Int, to: Int) -> Result[RawHead, Str] {
     let mut total = 0
     let mut at = from
     while at < to {
-        let (f, next) = hpack.field(mut q.dec, q.buf, at, to, at == from)?
-        at = next
+        // most fields are one byte: an index into the table
+        let first = q.buf[at]
+        let f = match if first == 255 { None } else { hpack.known(q.dec, first - 128) } {
+            Some(f) => {
+                at = at + 1
+                f
+            },
+            None => {
+                let (f, next) = hpack.field(mut q.dec, q.buf, at, to, at == from)?
+                at = next
+                f
+            },
+        }
         total = total + f.name.len() + f.value.len() + 32
         if total > 262144 {
             return Err("hpack: the header list is larger than 262144 bytes")

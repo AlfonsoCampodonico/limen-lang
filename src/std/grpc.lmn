@@ -631,10 +631,16 @@ pub fn raw_handler(methods: List[Raw]) -> fn(http2.Raw, mut http2.Reply) {
             return out.send(415, "text/plain; charset=utf-8", "not a gRPC request\n")
         }
         match raw_answer(methods, r) {
-            Result.Ok(b) => out.send(200, "application/grpc", frame(b).to_str(), [http.Header { name: "grpc-status", value: "0" }]),
+            Result.Ok(b) => out.send(200, "application/grpc", frame(b).to_str(), ok_trailers()),
             Err(st) => out.send(200, "application/grpc", "", trailers_of(st)),
         }
     }
+}
+
+// The trailers of a call that went well.
+@const
+fn ok_trailers() -> List[http.Header] {
+    [http.Header { name: "grpc-status", value: "0" }]
 }
 
 fn raw_answer(methods: List[Raw], r: http2.Raw) -> Result[Bytes, Status] {
@@ -648,7 +654,12 @@ fn raw_answer(methods: List[Raw], r: http2.Raw) -> Result[Bytes, Status] {
     if i == methods.len() {
         return Err(status(Unimplemented, "unknown method {path}"))
     }
-    match next_message(r.body.to_bytes())? {
+    let body = r.body.to_bytes()
+    if body.len() >= 5 && body[0] == 0 && body.u32_be(1).to_int() == body.len() - 5 && body.len() - 5 <= max_message() {
+        // one message, and all of it
+        return (methods[i].run)(body.slice(5, body.len()), r)
+    }
+    match next_message(body)? {
         None if r.body == "" => Err(status(Internal, "the request holds no message")),
         None => Err(status(Internal, "the request's last message is cut short: {r.body.len()} bytes")),
         Some((msg, rest)) if rest.is_empty() => (methods[i].run)(msg, r),
@@ -804,7 +815,15 @@ fn of_http(n: Int) -> Code {
 // length in four bytes, big-endian, and the message.
 pub fn frame(msg: Bytes) -> Bytes {
     let n = msg.len()
-    bytes([0, n >> 24 & 255, n >> 16 & 255, n >> 8 & 255, n & 255]) + msg
+    let mut out = bytes([])
+    out.reserve(5 + n)
+    out.push(0)
+    out.push(n >> 24 & 255)
+    out.push(n >> 16 & 255)
+    out.push(n >> 8 & 255)
+    out.push(n & 255)
+    out.push_all(msg)
+    out
 }
 
 // The one message in a unary response's body, or why the body is not

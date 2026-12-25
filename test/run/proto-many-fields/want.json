@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "proto-many-fields.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[] true\n",
+  "stderr": "",
+  "exit": 0
+}

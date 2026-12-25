@@ -181,7 +181,11 @@ pub fn back[T](self: Deque[T]) -> Option[T] {
 
 // The item `i` places from the front, or `None` past either end.
 pub fn get[T](self: Deque[T], i: Int) -> Option[T] {
-    if i < 0 || i >= self.n { None } else { Some(self.items[(self.head + i) % self.items.len()]) }
+    if i < 0 || i >= self.n {
+        return None
+    }
+    let at = self.head + i
+    Some(self.items[if at < self.items.len() { at } else { at - self.items.len() }])
 }
 
 pub fn push_back[T](mut self: Deque[T], x: T) {
