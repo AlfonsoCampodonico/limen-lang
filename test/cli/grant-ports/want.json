@@ -1787,6 +1787,535 @@
       "stderr_has": [
         "grant `h:x/udp`: a port is a decimal number from 0 to 65535"
       ]
+    },
+    {
+      "name": "grant-star-cli 'net=*svc'",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "net=*svc"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "net grant `*svc`: `*` stands alone, or for the start of a name, as in *.example.com"
+      ]
+    },
+    {
+      "name": "grant-star-binary 'net=*svc'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=*svc"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "net grant `*svc`: `*` stands alone, or for the start of a name, as in *.example.com"
+      ]
+    },
+    {
+      "write": {
+        "toml/limen.toml": "[grants]\nnet = \"*svc\"\n"
+      }
+    },
+    {
+      "name": "grant-star-toml 'net=*svc'",
+      "run": [
+        "limen",
+        "run",
+        "toml/main.lmn"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "E0321",
+        "net grant `*svc`: `*` stands alone, or for the start of a name, as in *.example.com"
+      ]
+    },
+    {
+      "name": "grant-star-cli 'net=a.*.svc:1'",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "net=a.*.svc:1"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "net grant `a.*.svc:1`: `*` stands alone, or for the start of a name, as in *.example.com"
+      ]
+    },
+    {
+      "name": "grant-star-binary 'net=a.*.svc:1'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=a.*.svc:1"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "net grant `a.*.svc:1`: `*` stands alone, or for the start of a name, as in *.example.com"
+      ]
+    },
+    {
+      "write": {
+        "toml/limen.toml": "[grants]\nnet = \"a.*.svc:1\"\n"
+      }
+    },
+    {
+      "name": "grant-star-toml 'net=a.*.svc:1'",
+      "run": [
+        "limen",
+        "run",
+        "toml/main.lmn"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "E0321",
+        "net grant `a.*.svc:1`: `*` stands alone, or for the start of a name, as in *.example.com"
+      ]
+    },
+    {
+      "name": "grant-star-cli 'net=*.'",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "net=*."
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "net grant `*.`: `*` stands alone, or for the start of a name, as in *.example.com"
+      ]
+    },
+    {
+      "name": "grant-star-binary 'net=*.'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=*."
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "net grant `*.`: `*` stands alone, or for the start of a name, as in *.example.com"
+      ]
+    },
+    {
+      "write": {
+        "toml/limen.toml": "[grants]\nnet = \"*.\"\n"
+      }
+    },
+    {
+      "name": "grant-star-toml 'net=*.'",
+      "run": [
+        "limen",
+        "run",
+        "toml/main.lmn"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "E0321",
+        "net grant `*.`: `*` stands alone, or for the start of a name, as in *.example.com"
+      ]
+    },
+    {
+      "name": "grant-star-cli 'net=*..svc'",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "net=*..svc"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "net grant `*..svc`: `*` stands alone, or for the start of a name, as in *.example.com"
+      ]
+    },
+    {
+      "name": "grant-star-binary 'net=*..svc'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=*..svc"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "net grant `*..svc`: `*` stands alone, or for the start of a name, as in *.example.com"
+      ]
+    },
+    {
+      "write": {
+        "toml/limen.toml": "[grants]\nnet = \"*..svc\"\n"
+      }
+    },
+    {
+      "name": "grant-star-toml 'net=*..svc'",
+      "run": [
+        "limen",
+        "run",
+        "toml/main.lmn"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "E0321",
+        "net grant `*..svc`: `*` stands alone, or for the start of a name, as in *.example.com"
+      ]
+    },
+    {
+      "name": "grant-star-cli 'net=*.1'",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "net=*.1"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "net grant `*.1`: `*` stands alone, or for the start of a name, as in *.example.com"
+      ]
+    },
+    {
+      "name": "grant-star-binary 'net=*.1'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=*.1"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "net grant `*.1`: `*` stands alone, or for the start of a name, as in *.example.com"
+      ]
+    },
+    {
+      "write": {
+        "toml/limen.toml": "[grants]\nnet = \"*.1\"\n"
+      }
+    },
+    {
+      "name": "grant-star-toml 'net=*.1'",
+      "run": [
+        "limen",
+        "run",
+        "toml/main.lmn"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "E0321",
+        "net grant `*.1`: `*` stands alone, or for the start of a name, as in *.example.com"
+      ]
+    },
+    {
+      "name": "grant-star-cli 'net=*.0x7f'",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "net=*.0x7f"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "net grant `*.0x7f`: `*` stands alone, or for the start of a name, as in *.example.com"
+      ]
+    },
+    {
+      "name": "grant-star-binary 'net=*.0x7f'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=*.0x7f"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "net grant `*.0x7f`: `*` stands alone, or for the start of a name, as in *.example.com"
+      ]
+    },
+    {
+      "write": {
+        "toml/limen.toml": "[grants]\nnet = \"*.0x7f\"\n"
+      }
+    },
+    {
+      "name": "grant-star-toml 'net=*.0x7f'",
+      "run": [
+        "limen",
+        "run",
+        "toml/main.lmn"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "E0321",
+        "net grant `*.0x7f`: `*` stands alone, or for the start of a name, as in *.example.com"
+      ]
+    },
+    {
+      "name": "grant-star-cli 'net=**'",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "net=**"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "net grant `**`: `*` stands alone, or for the start of a name, as in *.example.com"
+      ]
+    },
+    {
+      "name": "grant-star-binary 'net=**'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=**"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "net grant `**`: `*` stands alone, or for the start of a name, as in *.example.com"
+      ]
+    },
+    {
+      "write": {
+        "toml/limen.toml": "[grants]\nnet = \"**\"\n"
+      }
+    },
+    {
+      "name": "grant-star-toml 'net=**'",
+      "run": [
+        "limen",
+        "run",
+        "toml/main.lmn"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "E0321",
+        "net grant `**`: `*` stands alone, or for the start of a name, as in *.example.com"
+      ]
+    },
+    {
+      "name": "grant-star-cli 'net=*.*'",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "net=*.*"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "net grant `*.*`: `*` stands alone, or for the start of a name, as in *.example.com"
+      ]
+    },
+    {
+      "name": "grant-star-binary 'net=*.*'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=*.*"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "net grant `*.*`: `*` stands alone, or for the start of a name, as in *.example.com"
+      ]
+    },
+    {
+      "write": {
+        "toml/limen.toml": "[grants]\nnet = \"*.*\"\n"
+      }
+    },
+    {
+      "name": "grant-star-toml 'net=*.*'",
+      "run": [
+        "limen",
+        "run",
+        "toml/main.lmn"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "E0321",
+        "net grant `*.*`: `*` stands alone, or for the start of a name, as in *.example.com"
+      ]
+    },
+    {
+      "name": "grant-star-cli 'net=*.a b'",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "net=*.a b"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "net grant `*.a b`: `*` stands alone, or for the start of a name, as in *.example.com"
+      ]
+    },
+    {
+      "name": "grant-star-binary 'net=*.a b'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=*.a b"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "net grant `*.a b`: `*` stands alone, or for the start of a name, as in *.example.com"
+      ]
+    },
+    {
+      "write": {
+        "toml/limen.toml": "[grants]\nnet = \"*.a b\"\n"
+      }
+    },
+    {
+      "name": "grant-star-toml 'net=*.a b'",
+      "run": [
+        "limen",
+        "run",
+        "toml/main.lmn"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "E0321",
+        "net grant `*.a b`: `*` stands alone, or for the start of a name, as in *.example.com"
+      ]
+    },
+    {
+      "name": "grant-star-cli 'listen=*svc:1'",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "listen=*svc:1"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "listen grant `*svc:1`: `*` stands alone, or for the start of a name, as in *.example.com"
+      ]
+    },
+    {
+      "name": "grant-star-binary 'listen=*svc:1'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "listen=*svc:1"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "listen grant `*svc:1`: `*` stands alone, or for the start of a name, as in *.example.com"
+      ]
+    },
+    {
+      "write": {
+        "toml/limen.toml": "[grants]\nlisten = \"*svc:1\"\n"
+      }
+    },
+    {
+      "name": "grant-star-toml 'listen=*svc:1'",
+      "run": [
+        "limen",
+        "run",
+        "toml/main.lmn"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "E0321",
+        "listen grant `*svc:1`: `*` stands alone, or for the start of a name, as in *.example.com"
+      ]
+    },
+    {
+      "name": "grant-star-cli listen",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "listen=*.svc:1"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "listen grant `*.svc:1`: a program listens on an address, or on any with *, not on the end of a name"
+      ]
+    },
+    {
+      "name": "grant-star-binary listen",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "listen=*.svc:1"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "listen grant `*.svc:1`: a program listens on an address, or on any with *, not on the end of a name"
+      ]
+    },
+    {
+      "write": {
+        "toml/limen.toml": "[grants]\nnet = [\"*.svc:15999\", \"*:15001\", \"*.example.com\", \"*:53/udp\"]\nlisten = \"*:8080\"\n"
+      }
+    },
+    {
+      "name": "grant-star-ok",
+      "run": [
+        "limen",
+        "run",
+        "toml/main.lmn"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-star-caps",
+      "run": [
+        "limen",
+        "caps",
+        "toml/main.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "grant net=*.svc:15999",
+        "grant net=*:15001",
+        "grant net=*:53/udp",
+        "grant listen=*:8080"
+      ]
     }
   ]
 }

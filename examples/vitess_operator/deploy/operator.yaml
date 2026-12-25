@@ -1,11 +1,12 @@
 # The operator in a cluster, in its own namespace.
 #
-# It asks each VitessCluster's vtctld, NAME-vtctld.NAMESPACE.svc:15999, so
-# its net grant is for any address: a grant names one host, and clusters may
-# be in any namespace. The program narrows that to one vtctld at a time
-# (`net.only` in reconcile.lmn), and the NetworkPolicy below holds it to the
-# ports of vtctld, etcd and the vtgates' pages, the API server and DNS where
-# the cluster enforces policies.
+# It asks each VitessCluster's vtctld, NAME-vtctld.NAMESPACE.svc:15999, and
+# clusters may be in any namespace, so its net grants are for the names that
+# end in .svc, on the ports of vtctld and etcd, and for the port of the
+# vtgates' pages on any host, since it reads those at each pod's address. The
+# program narrows them to one server at a time (`net.only` in reconcile.lmn),
+# and the NetworkPolicy below holds it to the same ports, the API server's and
+# DNS where the cluster enforces policies.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -142,11 +143,18 @@ spec:
             - name: POD_NAME
               valueFrom:
                 fieldRef: { fieldPath: metadata.name }
-          # everything the program can do: the network, one directory, one port
+          # everything the program can do: the API server, the clusters'
+          # vtctlds, etcds and vtgates' pages, one directory, one port
           # to listen on, and these variables
           args:
             - --grant
-            - net=*
+            - net=$(KUBERNETES_SERVICE_HOST):$(KUBERNETES_SERVICE_PORT)
+            - --grant
+            - net=*.svc:15999
+            - --grant
+            - net=*.svc:2379
+            - --grant
+            - net=*:15001
             - --grant
             - listen=0.0.0.0:8080
             - --grant

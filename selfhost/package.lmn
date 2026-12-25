@@ -783,7 +783,7 @@ fn grant(kind: Str, v: Value, span: ast.Span, dir: Str, before: List[(Str, Str)]
     }
     if kind == "net" || kind == "listen" {
         for v in values {
-            if let Some(why) = host_grant_error(v) {
+            if let Some(why) = host_grant_error(kind, v) {
                 return Err(bad("{kind} grant {why}"))
             }
         }
@@ -797,17 +797,41 @@ fn grant_port_ok(p: Str) -> Bool {
 }
 
 // Why a net or listen grant is refused, if it is. An entry is for TCP, or
-// with `/udp` after it for UDP; any other `/` is refused (Caps.entry_error).
-pub fn host_grant_error(g: Str) -> Option[Str] {
+// with `/udp` after it for UDP; any other `/` is refused (w_entry_error in
+// limen_rt.c, which a built program asks).
+pub fn host_grant_error(kind: Str, g: Str) -> Option[Str] {
     let host = if g.ends_with("/udp") { g.slice(0, g.len() - 4) } else { g }
     if host.contains("/") || (host == "" && g != "") {
         return Some("`{g}`: write HOST, HOST:PORT or *, with /udp after it for UDP")
     }
-    if host_grant_ok(host) {
-        None
-    } else {
-        Some("`{g}`: a port is a decimal number from 0 to 65535")
+    if !host_grant_ok(host) {
+        return Some("`{g}`: a port is a decimal number from 0 to 65535")
     }
+    let name = match host.last_index_of(":") {
+        Some(k) if grant_port_ok(host.slice(k + 1, host.len())) => host.slice(0, k),
+        _ => host,
+    }
+    if name.contains("*") && !star_ok(name) {
+        return Some("`{g}`: `*` stands alone, or for the start of a name, as in *.example.com")
+    }
+    if kind == "listen" && name.starts_with("*.") {
+        return Some("`{g}`: a program listens on an address, or on any with *, not on the end of a name")
+    }
+    None
+}
+
+// A host with a `*` in it: `*` alone, or `*.` before the end of a name, whose
+// last label starts with a letter, as an IPv4 address's cannot (w_star_ok).
+fn star_ok(h: Str) -> Bool {
+    if h == "*" {
+        return true
+    }
+    if !h.starts_with("*.") {
+        return false
+    }
+    let labels = h.slice(2, h.len()).to_lower().split(".")
+    let last = labels[labels.len() - 1]
+    labels.all(|l| l != "" && l.bytes().all(|c| (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45)) && last.bytes()[0] >= 97
 }
 
 // `*`, a host, or host:port with a decimal port; a bracketed IPv6 address

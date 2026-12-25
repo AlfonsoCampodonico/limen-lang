@@ -1,0 +1,30 @@
+// `*.svc:1` is every name that ends in `.svc`, on port 1, and no address.
+fn may(r: Result[Conn, IoError]) -> Str {
+    match r {
+        Err(Denied(_)) => "no",
+        _ => "yes",
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let net = root.net
+    for a in ["db.shop.svc:1", "db.svc:1", "DB.SVC:1", "127.0.0.1.svc:1"] {
+        out.print("{a} {may(net.connect(a))}")
+    }
+    for a in ["db.shop.svc:2", "svc:1", ".svc:1", "xsvc:1", "db.svc.:1", "db.svc.evil.test:1", "127.0.0.1:1", "[::1]:1"] {
+        out.print("{a} {may(net.connect(a))}")
+    }
+    // a name with a `*` is not one to connect to
+    out.print("{net.connect("*.svc:1").is_err()} {net.get("http://*.svc:1/").is_err()}")
+    out.print("{net.get("http://db.svc:2/").map(|_| ())}")
+    // only narrows, and never widens
+    let db = "db.shop.svc:1"
+    for o in ["*.svc:1", "*.shop.svc:1", db] {
+        out.print("only {o} {may(net.only(o).connect(db))}")
+    }
+    for o in ["*.svc", "*:1", "*", "*.test:1", "*svc:1", "*.shop.svc:2", "*.svc:1/udp"] {
+        out.print("only {o} {may(net.only(o).connect(db))}")
+    }
+    out.print("{may(net.only("*.shop.svc:1").connect("db.svc:1"))} {may(net.only("*.shop.svc:1").only("*.svc:1").connect(db))}")
+}

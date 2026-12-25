@@ -357,10 +357,11 @@ kubeconfig.
   whole new database, from there. It moves the rows to more or fewer shards
   while they are written. Open in it: a chosen moment between two backups,
   TLS inside the cluster, and more than one cell.
-- Open: a `net` grant names one host or all of them, so an operator that
-  talks to a Service in any namespace has to have `net=*` and narrow it with
-  `net.only`. A grant by port or by the end of a name (`*.svc:15999`) would
-  say what it needs.
+- A `net` grant for a Service in any namespace. Done: `net=*.svc:15999` is
+  every name that ends in `.svc`, and `net=*:15001` one port of any host, for
+  pods, which are reached by address. The Vitess operator has these in place of
+  `net=*`. The OS sandbox holds TCP to the ports the grants name, as it did
+  UDP. Open: a grant for a range of addresses (`10.42.0.0/16`).
 - Done: an `ExecClient` has `wait_to_lead`, `keep_leading` and `operate` too,
   for a program outside the cluster that signs in as EKS's and GKE's
   kubeconfigs do. Its copies share what the exec plugin gave, so an
