@@ -352,7 +352,14 @@ kubeconfig.
   talks to a Service in any namespace has to have `net=*` and narrow it with
   `net.only`. A grant by port or by the end of a name (`*.svc:15999`) would
   say what it needs.
-- Open: an `ExecClient` has no `wait_to_lead`, `keep_leading` and `operate`.
+- Done: an `ExecClient` has `wait_to_lead`, `keep_leading` and `operate` too,
+  for a program outside the cluster that signs in as EKS's and GKE's
+  kubeconfigs do. Its copies share what the exec plugin gave, so an
+  operator's workers don't each run it, and a leader runs it ahead of time,
+  so a slow plugin doesn't cost it the lease. Open: an operator that runs
+  both in a pod (`Client`) and from such a kubeconfig (`ExecClient`) has to
+  write its `sync` for each, and so the one of `limen new --operator` runs
+  from a kubeconfig without a plugin only.
 
 ## 0.9: installing and sharing
 
