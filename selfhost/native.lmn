@@ -36,6 +36,7 @@ use maclink
 use naming
 use par
 use paths
+use sources
 use target
 
 // What a build reads of its surroundings: the variables above, read once,
@@ -3238,7 +3239,13 @@ pub fn build_board(self: Builder, c_text: Str, start: Str, libs: List[Str], b: b
     }
     // (std's sql links SQLite also where the program never calls it)
     let linked = libs.filter(|l| l != "c" && l != "m" && (l != "sqlite3" || t.root != "")).map(|l| "-l" + l)
-    n.run_cc(self.exec, n.compiler() + flags + ["-static", "-o", exe, c_file, start_file, "-Wl,--gc-sections", "-Wl,-z,norelro", "-Wl,-T," + script] + linked + n.link_end(self.dev))?
+    let zig_lib = if b.cpu == "cortex-m0+" && t.chosen { self.armv6m(exe)? } else { "" }
+    let cc = if zig_lib == "" { [] } else { ["env", "ZIG_LIB_DIR=" + zig_lib] }
+    let made = n.run_cc(self.exec, cc + n.compiler() + flags + ["-static", "-o", exe, c_file, start_file, "-Wl,--gc-sections", "-Wl,-z,norelro", "-Wl,-T," + script] + linked + n.link_end(self.dev))
+    if zig_lib.starts_with(exe + ".") {
+        let _ = n.run_cc(self.exec, ["rm", "-rf", zig_lib])
+    }
+    made?
     for path in [c_file, start_file, script] {
         let _ = fs.remove(n.in_fs(path))
     }
@@ -3249,9 +3256,40 @@ pub fn build_board(self: Builder, c_text: Str, start: Str, libs: List[Str], b: b
     if let Some(u) = b.uf2(elf) {
         let to = exe.slice(0, exe.len() - 4) + ".uf2"
         fs.write(n.in_fs(to), u.to_str()).map_error(|e| wrong(to, e))?
-        said = said + "{to}: {if b.console == Chip("RP2350") { "hold BOOTSEL while you plug the board in, and " } else { "with the board's UF2 bootloader running, " }}copy this file to the drive that appears\n"
+        said = said + "{to}: {if b.console != Host && b.console != Quiet && b.setup.is_empty() { "hold BOOTSEL while you plug the board in, and " } else { "with the board's UF2 bootloader running, " }}copy this file to the drive that appears\n"
     }
     Ok(said)
+}
+
+// Zig's library directory with the C library changed for a Cortex-M0+: links
+// to Zig's own, and the few files src/runtime/armv6m.sh has. It stays in the
+// cache, or, with none, next to `exe`.
+fn armv6m(self: Builder, exe: Str) -> Result[Str, Str] {
+    let (n, fs, script) = (self.setting, self.fs, sources.armv6m())
+    let asked = match self.exec.run("zig", ["env"]) {
+        Ok(r) if r.code == 0 => r.stdout,
+        Ok(r) => {
+            return Err(r.stdout + r.stderr)
+        },
+        Err(e) => {
+            return Err("limen: cannot run `zig`: {e}\n")
+        },
+    }
+    // .lib_dir = "/usr/lib/zig",
+    let said = |name: Str| match asked.split("\n").find(|l| l.trim().starts_with(".{name} = \"")) {
+        Some(l) => Ok(l.split("\"")[1]),
+        None => Err("limen: `zig env` does not say its {name}\n"),
+    }
+    let (lib, version) = (said("lib_dir")?, said("version")?)
+    let name = "zig-{version}-armv6m-" + hash.md5_hex((lib + "\0" + script).to_bytes())
+    let dir = match self.usable_cache() {
+        Some(d) => paths.concat(d, name),
+        None => exe + "." + name,
+    }
+    if !fs.is_dir(n.in_fs(dir)) {
+        n.run_cc(self.exec, ["sh", "-c", script, "sh", lib, dir])?
+    }
+    Ok(dir)
 }
 
 fn kb(n: Int) -> Str {

@@ -33,7 +33,7 @@
       ],
       "exit": 1,
       "stdout": "",
-      "stderr": "error[E0321]: [board.a] cpu is one of \"cortex-m3\", \"cortex-m4\", \"cortex-m7\", \"cortex-m33\"\n  --> ./limen.toml:2:1\n   |\n 2 | cpu = \"cortex-m5\"\n   | ^^^^^^^^^^^^^^^^^\n\n1 error\n"
+      "stderr": "error[E0321]: [board.a] cpu is one of \"cortex-m0+\", \"cortex-m3\", \"cortex-m4\", \"cortex-m7\", \"cortex-m33\"\n  --> ./limen.toml:2:1\n   |\n 2 | cpu = \"cortex-m5\"\n   | ^^^^^^^^^^^^^^^^^\n\n1 error\n"
     },
     {
       "write": {
@@ -190,7 +190,7 @@
       "exit": 2,
       "stderr_has": [
         "limen: unknown target nope: the targets are linux-arm64,",
-        "rp2350, netduino, m3, m4soft, m7, plain"
+        "rp2350, rp2040, netduino, m3, m0, m4soft, m7, plain"
       ]
     },
     {
@@ -240,12 +240,35 @@
       "stdout": "hello [] 4.875\n[0, 10, 7]\ncaught\nread typed\n"
     },
     {
+      "name": "tasks, floats, a panic and stdin on m0",
+      "when": "command -v zig && command -v qemu-system-arm",
+      "run": [
+        "sh",
+        "-c",
+        "cd project && echo typed | limen run --target m0 app.lmn"
+      ],
+      "exit": 0,
+      "stdout": "hello [] 4.875\n[0, 10, 7]\ncaught\nread typed\n"
+    },
+    {
       "name": "a task's stack on m3",
       "when": "command -v zig && command -v qemu-system-arm",
       "run": [
         "sh",
         "-c",
         "cd project && limen run --target m3 app.lmn -- a b"
+      ],
+      "exit": 1,
+      "stdout": "hello [\"a\", \"b\"] 4.875\n[0, 10, 7]\ncaught\n",
+      "stderr": "panic: stack overflow\n"
+    },
+    {
+      "name": "a task's stack on m0",
+      "when": "command -v zig && command -v qemu-system-arm",
+      "run": [
+        "sh",
+        "-c",
+        "cd project && limen run --target m0 app.lmn -- a b"
       ],
       "exit": 1,
       "stdout": "hello [\"a\", \"b\"] 4.875\n[0, 10, 7]\ncaught\n",
@@ -310,6 +333,18 @@
       "stderr": "panic: stack overflow, in an interrupt's handler\n"
     },
     {
+      "name": "a timer's interrupts, and a handler's stack, on m0",
+      "when": "command -v zig && command -v qemu-system-arm",
+      "run": [
+        "sh",
+        "-c",
+        "cd project && limen run --target m0 timer.lmn -- deep"
+      ],
+      "exit": 1,
+      "stdout": "true\n",
+      "stderr": "panic: stack overflow, in an interrupt's handler\n"
+    },
+    {
       "name": "a timer's interrupts, and a handler's stack, on m4soft",
       "when": "command -v zig && command -v qemu-system-arm",
       "run": [
@@ -343,6 +378,17 @@
       ],
       "exit": 0,
       "stdout": "ok    deep\n1 test, 0 failed\n"
+    },
+    {
+      "name": "into a file that others write to as well",
+      "when": "command -v zig && command -v qemu-system-arm",
+      "run": [
+        "sh",
+        "-c",
+        "cd project && { echo before; limen run --target m0 app.lmn -- a b; echo after; } > said 2>&1; cat said"
+      ],
+      "exit": 0,
+      "stdout": "before\nhello [\"a\", \"b\"] 4.875\n[0, 10, 7]\ncaught\npanic: stack overflow\nafter\n"
     },
     {
       "name": "the serial port of netduino, set up",

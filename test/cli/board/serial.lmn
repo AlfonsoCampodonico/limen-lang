@@ -1,0 +1,19 @@
+// What a Pico does with its serial port, which test/cli/board/pico.py plays.
+fn later(root: Root) -> Int {
+    root.clock.sleep(20ms)
+    7
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print("{[3, 1, 2].sort()} {1.5 * 3.25} {1 << 40}")
+    let done: Chan[Int] = channel(1)
+    let mut sum = 0
+    group g {
+        g.go(|| done.send(later(root)))
+        g.go(|| done.send(8))
+        sum = (done.recv() ?? 0) + (done.recv() ?? 0)
+    }
+    root.stderr.print("{sum} {root.rand.int(0, 1 << 30) != root.rand.int(0, 1 << 30)}")
+    out.print("read {root.stdin.read_line() ?? "nothing"}")
+}

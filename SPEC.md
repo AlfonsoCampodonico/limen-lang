@@ -2891,6 +2891,7 @@ upat       = "_" | IDENT | tuplepat ;
   | `ios-simulator` | an app for the iPhone and iPad simulators, on a Mac with Xcode (Apps for iOS, below) |
   | `wasi-wasm32` | a WebAssembly module: a library for JavaScript when the program has `@export` functions, or else a command (WebAssembly, below) |
   | `rp2350` | a program for the RP2350, the chip of the Raspberry Pi Pico 2, with no operating system (Microcontrollers, below) |
+  | `rp2040` | the same for the RP2040, the chip of the first Raspberry Pi Pico |
   | `qemu-m33` | the same for the board QEMU has with that processor, a Cortex-M33, to try and test programs on |
   | the name of a `[board.NAME]` | a program for that board, described in limen.toml (Microcontrollers, below) |
 
@@ -2917,20 +2918,21 @@ upat       = "_" | IDENT | tuplepat ;
   ```
 
   A client that checks servers against the public certificate authorities needs their certificates in the image too, which `scratch` has not: `gcr.io/distroless/static` and `alpine` do. The first build for a target also builds its C library, and takes 20 to 30 seconds.
-- **Microcontrollers.** `limen build --target rp2350 blink.lmn` makes a program that is all the chip runs, with nothing but Zig installed: `blink.uf2`, which a Pico 2 takes as a file (hold BOOTSEL while plugging it in, and copy the file to the drive that appears), and `blink.elf`, for a debugger. It says how much flash and RAM the program takes: hello world is about 45 KB of the 4 MB, and 10 KB of the 520.
+- **Microcontrollers.** `limen build --target rp2350 blink.lmn` makes a program that is all the chip runs, with nothing but Zig installed: `blink.uf2`, which a Pico 2 takes as a file (hold BOOTSEL while plugging it in, and copy the file to the drive that appears), and `blink.elf`, for a debugger. It says how much flash and RAM the program takes: hello world is about 45 KB of the 4 MB, and 10 KB of the 520. With `--target rp2040` the program is for the first Pico, whose chip has 264 KB of RAM.
 
   The language is the same, with reference counting, panics that `catch` stops, and tasks: `group`, channels, `select`, timers and `Shared` run on one thread, one task at a time, and a task goes on until it waits. A program that starts none does not carry their code. What differs:
 
   - **Root.** `root.stdout`, `stderr`, `stdin`, `clock`, `rand` and `foreign` are there. A use of `root.net`, `fs`, `listen`, `exec`, `env`, `signals` or `ui` is E0169, at the use, since there is nothing on a board for it. No one starts the program with `--grant`, so the `foreign` line of `[grants]` in limen.toml is built in. SQLite and TLS are not there.
   - **Devices.** `root.chip` has the devices of the `chip` the program declares, each a capability (section 4, Devices).
-  - **The console.** On the Pico 2 it is the serial port on GPIO 0 (send, pin 1) and GPIO 1 (receive, pin 2), at 115200 baud, for stdout, stderr and stdin alike.
-  - **The clock.** `sleep` and timers are exact to about a millisecond. A Pico 2 has no calendar: `now_ms()` counts from when it started, as if that had been 1970.
+  - **The console.** On a Pico, the first or the second, it is the serial port on GPIO 0 (send, pin 1) and GPIO 1 (receive, pin 2), at 115200 baud, for stdout, stderr and stdin alike.
+  - **The clock.** `sleep` and timers are exact to about a millisecond. A Pico has no calendar: `now_ms()` counts from when it started, as if that had been 1970.
+  - **The first Pico's processor**, a Cortex-M0+, has no instructions for `Float`s, for a division, or for 64 bits at once: the program has code that does it, and is slower at them. The C library in Zig is not written for it, so the first build puts one that is in the build cache, from Zig's own and a few files of Limen's. The chip has no random number generator either: `root.rand` is made of a bit that follows its ring oscillator, which will do for a game or a delay and not for a key.
   - **Memory.** The heap is the RAM the program's variables leave, less 32 KB for the main stack and 4 KB for interrupts; each other task has a stack of 8 KB, taken from the heap when it first runs. Running out of heap ends the program with `panic: out of memory`, and a stack that is too deep ends it with `panic: stack overflow`: the processor checks every push.
   - **The end.** A panic no one catches prints what it prints everywhere. After it, or when `main` returns, the chip waits to be reset.
 
   - **Running it here.** `limen run --target qemu-m33 app.lmn -- ARGS` builds a program and runs it in [QEMU](https://www.qemu.org) (`brew install qemu`, `apt install qemu-system-arm`), on a board with the RP2350's processor and memory: its console is the terminal, and its exit status the command's. `limen test --target qemu-m33`, with a FILE or for the whole project, runs each test that way, so `@os("bare")` code is tested with no board. Tests that take a real `Fs`, `Net` or `Env` are skipped, and said to be; `--bench` and `--fuzz` are refused. The chip's own devices are not there: a test takes them as `virtual` ones (section 4, Devices).
 
-  - **A board of your own.** For another chip with a Cortex-M3, M4, M7 or M33, `[board.NAME]` in the program's limen.toml says what it is, and `--target NAME` builds for it:
+  - **A board of your own.** For another chip with a Cortex-M0+, M3, M4, M7 or M33, `[board.NAME]` in the program's limen.toml says what it is, and `--target NAME` builds for it:
 
   ```
   [board.netduino]                 # an STM32F405
@@ -2953,8 +2955,8 @@ upat       = "_" | IDENT | tuplepat ;
 
   | Line | Meaning |
   | --- | --- |
-  | `cpu` | `"cortex-m3"`, `"cortex-m4"`, `"cortex-m7"` or `"cortex-m33"` |
-  | `fpu` | what it calculates `Float`s with, by hand (`"none"`) or for some of the way (`"single"`, `"double"`): `"single"` unless said, `"none"` on a Cortex-M3 |
+  | `cpu` | `"cortex-m0+"`, `"cortex-m3"`, `"cortex-m4"`, `"cortex-m7"` or `"cortex-m33"` |
+  | `fpu` | what it calculates `Float`s with, by hand (`"none"`) or for some of the way (`"single"`, `"double"`): `"single"` unless said, `"none"` on a Cortex-M0+ or M3 |
   | `clock` | how often the processor's clock ticks in a second, once `setup` is done |
   | `interrupts` | how many interrupts the chip has, not counting the processor's own 16 |
   | `flash`, `ram` | where they are, and their size in `KB` or `MB` |

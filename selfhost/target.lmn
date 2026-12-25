@@ -17,8 +17,8 @@
 // build_wasm). LIMEN_TARGET_CC can name a clang with a WASI sysroot, such
 // as wasi-sdk's: "/opt/wasi-sdk/bin/clang --target=wasm32-wasip1".
 //
-// `qemu-m33` and `rp2350` are microcontrollers, with no system, and so are
-// the boards limen.toml describes (board.lmn).
+// `qemu-m33`, `rp2350` and `rp2040` are microcontrollers, with no system, and
+// so are the boards limen.toml describes (board.lmn).
 //
 // `ios-simulator` is an app for the iPhone and iPad simulators of Apple's
 // Xcode, whose compiler and SDK it takes (bundle.lmn).

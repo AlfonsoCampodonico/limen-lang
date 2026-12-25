@@ -1,7 +1,7 @@
 /* What stands in for an operating system on a microcontroller (an Arm
-   Cortex-M3, M4, M7 or M33): `limen build --target rp2350`, or another board,
-   compiles this file next to the program (selfhost/board.lmn, which also
-   writes the linker script).
+   Cortex-M0+, M3, M4, M7 or M33): `limen build --target rp2350`, or another
+   board, compiles this file next to the program (selfhost/board.lmn, which
+   also writes the linker script).
 
    The program is the same C as everywhere else, with the runtime's one-thread
    mode (LIMEN_BOARD, limen_rt.c), and it is linked with the same C library as
@@ -26,14 +26,14 @@
    in use: the M33 has a register for it, psplim, and the others a memory
    protection unit, which keeps the last 256 bytes of a stack from being
    touched (w_board_guard). A chip that was built without one has no such
-   check. Priorities: `svc` has the lowest,
-   so everything can interrupt the calls, the clock's tick above all.
+   check. Priorities: `svc` has the lowest, so everything can interrupt the
+   calls, the clock's tick above all.
 
    What is different from board to board, at the end of this file: board_init,
    the console, the random numbers and board_exit. LIMEN_BOARD_HOST: a program
-   on a computer has them, an emulator or a debugger. LIMEN_BOARD_RP2350: that
-   chip's own. Neither: a board that limen.toml describes, by the numbers in
-   LIMEN_BOARD_SETUP, _SEND, _RECEIVE and _RANDOM. */
+   on a computer has them, an emulator or a debugger. LIMEN_BOARD_RP2350 and
+   _RP2040: those chips' own. Neither: a board that limen.toml describes, by
+   the numbers in LIMEN_BOARD_SETUP, _SEND, _RECEIVE and _RANDOM. */
 #include <errno.h>
 #include <elf.h>
 #include <fcntl.h>
@@ -59,6 +59,7 @@ static long board_read(char *p, size_t n);        /* waits for the first byte; 0
 static long board_random(unsigned char *p, size_t n);
 static int64_t board_time(void);                  /* seconds since 1970, or since the start where the chip can't know */
 __attribute__((noreturn)) static void board_exit(int code);
+extern void (*const vectors[])(void);
 
 static void say(const char *s) { board_write(2, s, strlen(s)); }
 static void say_hex(uint32_t v) {
@@ -68,30 +69,39 @@ static void say_hex(uint32_t v) {
 }
 
 /* What is one operation for a task is one for an interrupt too: these
-   processors have no instruction for 64 bits at once, and the C library's own
-   way is a lock, which a handler would wait for forever. */
+   processors have no instruction for 64 bits at once, the M0+ has none for any
+   number of them, and the compiler's own way is a lock, which a handler would
+   wait for forever. */
 static inline uint32_t mask(void) { uint32_t m; __asm__ volatile("mrs %0, primask\n\tcpsid i" : "=r"(m) : : "memory"); return m; }
 static inline void unmask(uint32_t m) { __asm__ volatile("msr primask, %0" : : "r"(m) : "memory"); }
-#define ATOMIC(name, params, body) __attribute__((used)) uint64_t name##_8 params __asm__("__atomic_" #name "_8"); uint64_t name##_8 params { uint32_t m = mask(); uint64_t old = *p; body; unmask(m); return old; }
-ATOMIC(load, (volatile uint64_t *p, int o), (void)o)
-ATOMIC(exchange, (volatile uint64_t *p, uint64_t v, int o), (void)o; *p = v)
-ATOMIC(fetch_add, (volatile uint64_t *p, uint64_t v, int o), (void)o; *p = old + v)
-ATOMIC(fetch_sub, (volatile uint64_t *p, uint64_t v, int o), (void)o; *p = old - v)
-ATOMIC(fetch_and, (volatile uint64_t *p, uint64_t v, int o), (void)o; *p = old & v)
-ATOMIC(fetch_or, (volatile uint64_t *p, uint64_t v, int o), (void)o; *p = old | v)
-__attribute__((used)) void store_8(volatile uint64_t *p, uint64_t v, int o) __asm__("__atomic_store_8");
-void store_8(volatile uint64_t *p, uint64_t v, int o) { (void)o; uint32_t m = mask(); *p = v; unmask(m); }
-__attribute__((used)) _Bool compare_8(volatile uint64_t *p, uint64_t *was, uint64_t v, int o, int o2) __asm__("__atomic_compare_exchange_8");
-_Bool compare_8(volatile uint64_t *p, uint64_t *was, uint64_t v, int o, int o2) {
-  (void)o; (void)o2;
-  uint32_t m = mask();
-  uint64_t old = *p;
-  _Bool same = old == *was;
-  if (same) *p = v;
-  unmask(m);
-  if (!same) *was = old;
-  return same;
-}
+#define ATOMIC(T, n, name, params, body) __attribute__((used)) T name##_##n params __asm__("__atomic_" #name "_" #n); T name##_##n params { uint32_t m = mask(); T old = *p; body; unmask(m); return old; }
+#define ATOMICS(T, n) \
+  ATOMIC(T, n, load, (volatile T *p, int o), (void)o) \
+  ATOMIC(T, n, exchange, (volatile T *p, T v, int o), (void)o; *p = v) \
+  ATOMIC(T, n, fetch_add, (volatile T *p, T v, int o), (void)o; *p = old + v) \
+  ATOMIC(T, n, fetch_sub, (volatile T *p, T v, int o), (void)o; *p = old - v) \
+  ATOMIC(T, n, fetch_and, (volatile T *p, T v, int o), (void)o; *p = old & v) \
+  ATOMIC(T, n, fetch_or, (volatile T *p, T v, int o), (void)o; *p = old | v) \
+  ATOMIC(T, n, fetch_xor, (volatile T *p, T v, int o), (void)o; *p = old ^ v) \
+  __attribute__((used)) void store_##n(volatile T *p, T v, int o) __asm__("__atomic_store_" #n); \
+  void store_##n(volatile T *p, T v, int o) { (void)o; uint32_t m = mask(); *p = v; unmask(m); } \
+  __attribute__((used)) _Bool compare_##n(volatile T *p, T *was, T v, int o, int o2) __asm__("__atomic_compare_exchange_" #n); \
+  _Bool compare_##n(volatile T *p, T *was, T v, int o, int o2) { \
+    (void)o; (void)o2; \
+    uint32_t m = mask(); \
+    T old = *p; \
+    _Bool same = old == *was; \
+    if (same) *p = v; \
+    unmask(m); \
+    if (!same) *was = old; \
+    return same; \
+  }
+ATOMICS(uint64_t, 8)
+#if __ARM_ARCH < 7
+ATOMICS(uint32_t, 4)
+ATOMICS(uint16_t, 2)
+ATOMICS(uint8_t, 1)
+#endif
 
 /* ---- the end of a stack ---- */
 
@@ -132,7 +142,13 @@ static int64_t mono_ns(void) {
 
 /* ---- the calls ---- */
 
-static uint32_t thread_pointer;
+__attribute__((used)) static uint32_t thread_pointer;
+#if __ARM_ARCH < 7
+/* how musl asks for it, as src/runtime/armv6m has it; r1 to r3 are as before */
+__attribute__((naked)) uint32_t __aeabi_read_tp(void) {
+  __asm__ volatile("ldr r0, =thread_pointer\n\tldr r0, [r0]\n\tbx lr\n");
+}
+#endif
 static long now(int clock, int64_t *s, int64_t *ns) {
   int64_t t = mono_ns();
   *s = t / 1000000000 + (clock == CLOCK_REALTIME ? start_time : 0);
@@ -209,13 +225,43 @@ __attribute__((naked)) void SVC_Handler(void) {
     "mov r2, r4\n"
     "push {r0, lr}\n"
     "bl w_svc_call\n"
-    "pop {r1, lr}\n"
+    "pop {r1, r2}\n"
+    "mov lr, r2\n"
     "str r0, [r1]\n"
     "bx lr\n");
 }
 
 /* ---- faults ---- */
 
+#if __ARM_ARCH < 7
+/* There is one fault for everything, and nothing says why. When it was a push
+   in the guard, the stack ends in it or within what an exception pushes. */
+__attribute__((used)) static void w_fault(uint32_t *f, uint32_t ret) {
+  int main = ret & 8;
+  uintptr_t limit = (uintptr_t)(main ? __stack_limit : __handler_limit);
+  if (main && REG(MPU) >> 8 & 255) { REG(MPU + 0x8) = 0; limit = REG(MPU + 0xC) & ~255u; }
+  if ((uintptr_t)f < (limit + 255 & ~255u) + 256) say("panic: stack overflow");
+  else {
+    say("panic: the processor stopped the program (at ");
+    say_hex(f[6]);
+    say(")");
+  }
+  say(main ? "\n" : ", in an interrupt's handler\n");
+  board_exit(1);
+}
+__attribute__((naked)) void Fault_Handler(void) {
+  __asm__ volatile(
+    "mov r1, lr\n"
+    "movs r0, #4\n"
+    "tst r0, r1\n"
+    "beq 1f\n"
+    "mrs r0, psp\n"
+    "b 2f\n"
+    "1: mrs r0, msp\n"
+    "2: ldr r2, =w_fault\n"
+    "bx r2\n");
+}
+#else
 #define CFSR 0xE000ED28
 #if __ARM_ARCH >= 8
 #define STACK_OVER(why) ((why) & 1u << 20)   /* a push below psplim */
@@ -283,6 +329,7 @@ __attribute__((naked)) void Fault_Handler(void) {
     SPLIM("msplim")
     "bx lr\n");
 }
+#endif
 void Unexpected_Handler(void) { say("panic: an exception nothing handles\n"); board_exit(1); }
 
 /* ---- interrupts ---- */
@@ -521,9 +568,11 @@ static void setup(void) {
 __attribute__((noreturn, used)) static void reset(void) {
   memcpy(__data_start, __data_load, (size_t)(__data_end - __data_start));
   memset(__bss_start, 0, (size_t)(__bss_end - __bss_start));
-  REG(0xE000ED08) = (uintptr_t)__flash_start;        /* VTOR */
+  REG(0xE000ED08) = (uintptr_t)vectors;              /* VTOR */
+#if __ARM_ARCH >= 7
   REG(0xE000ED24) |= 7u << 16;                       /* memory, bus and usage faults have handlers of their own */
   REG(0xE000ED14) |= 1u << 4;                        /* dividing by zero is a fault, not 0 */
+#endif
   REG(0xE000ED1C) = 0xFFu << 24;                     /* svc: the lowest priority */
 #if __ARM_ARCH < 8
   guards();
@@ -541,8 +590,8 @@ __attribute__((noreturn, used)) static void reset(void) {
     "movs r0, #2\n"
     "msr control, r0\n"     /* thread code uses psp from here on */
     "isb\n"
-    "b %2\n"
-    : : "r"(__stack_top), "r"(__stack_limit), "i"(start) : "r0");
+    "bl %2\n"
+    : : "r"(__stack_top), "r"(__stack_limit), "i"(start) : "r0", "lr");
   __builtin_unreachable();
 }
 /* No stack frame: msplim comes first, and the FPU before anything that may
@@ -563,16 +612,15 @@ __attribute__((naked, noreturn)) void Reset_Handler(void) {
     "dsb\n"
     "isb\n"
     "cpsie i\n"
-    "b %0\n"
+    "bl %0\n"
     : : "i"(reset));
 }
 
-#define VECTORS (16 + LIMEN_BOARD_IRQS)
-__attribute__((section(".vectors"), used)) void (*const vectors[VECTORS])(void) = {
+__attribute__((section(".vectors"), used)) void (*const vectors[16 + LIMEN_BOARD_IRQS])(void) = {
   (void (*)(void))__handler_top, Reset_Handler,
   Fault_Handler, Fault_Handler, Fault_Handler, Fault_Handler, Fault_Handler, Fault_Handler,
   0, 0, 0, SVC_Handler, Unexpected_Handler, 0, Unexpected_Handler, SysTick_Handler,
-  [16 ... VECTORS - 1] = Irq_Handler,
+  [16 ... 15 + LIMEN_BOARD_IRQS] = Irq_Handler,
 };
 
 /* ================ the boards ================ */
@@ -601,8 +649,11 @@ static void board_init(void) {
   }
   randoms = semi_open("/dev/urandom", 1);
 }
+/* (QEMU opens a file to append to it and writes at its start all the same) */
 static void board_write(int fd, const char *p, size_t n) {
-  uint32_t b[3] = { (uint32_t)console[fd], (uintptr_t)p, n };
+  uint32_t b[3] = { (uint32_t)console[fd] }, end = (uint32_t)semi(0x0C, b);
+  if ((int32_t)end > 0) { b[1] = end; semi(0x0A, b); }
+  b[1] = (uintptr_t)p; b[2] = n;
   semi(0x05, b);
 }
 static long board_read(char *p, size_t n) {
@@ -624,18 +675,24 @@ __attribute__((noreturn)) static void board_exit(int code) {
   for (;;) semi(0x20, b);
 }
 
-#elif defined(LIMEN_BOARD_RP2350)
-/* ---- the RP2350, on a Raspberry Pi Pico 2 ----
+#elif defined(LIMEN_BOARD_RP2350) || defined(LIMEN_BOARD_RP2040)
+/* ---- the RP2350, on a Raspberry Pi Pico 2, and the RP2040, on a Pico ----
    The console is UART0 at 115200 baud: GPIO 0 (pin 1) sends and GPIO 1
-   (pin 2) receives. The addresses and bits are those of the chip's SVD. */
+   (pin 2) receives. The addresses and bits are those of the chips' SVDs. */
 #define SET(at, bits) (REG((at) + 0x2000) = (bits))     /* each register again, to set bits in it... */
 #define CLEAR(at, bits) (REG((at) + 0x3000) = (bits))   /* ...and to clear them */
+#ifdef LIMEN_BOARD_RP2350
 #define RESETS 0x40020000
 #define CLOCKS 0x40010000
 #define XOSC 0x40048000
 #define PLL 0x40050000
 #define UART 0x40070000
+#define PINS 0x40028000
+#define PADS 0x40038000
 #define TRNG 0x400F0000
+#define RESET_PLL (1u << 14)
+#define RESET_USED (1u << 6 | 1u << 9 | 1u << 26 | 1u << 25)   /* IO_BANK0, PADS_BANK0, UART0, TRNG */
+#define PLL_DIV (5u << 16 | 2u << 12)               /* 12 MHz x 125 / 5 / 2 = 150 MHz */
 
 /* What the chip's own start-up code looks for in the first 4 KB of flash to
    know that this is a program, for this chip's Arm cores: an "image
@@ -643,6 +700,55 @@ __attribute__((noreturn)) static void board_exit(int code) {
 __attribute__((section(".image_def"), used)) const uint32_t image_def[5] = {
   0xFFFFDED3, 0x10210142, 0x000001FF, 0x00000000, 0xAB123579,
 };
+#else
+#define RESETS 0x4000C000
+#define CLOCKS 0x40008000
+#define XOSC 0x40024000
+#define PLL 0x40028000
+#define UART 0x40034000
+#define PINS 0x40014000
+#define PADS 0x4001C000
+#define ROSC 0x40060000
+#define RESET_PLL (1u << 12)
+#define RESET_USED (1u << 5 | 1u << 8 | 1u << 22)   /* IO_BANK0, PADS_BANK0, UART0 */
+#define PLL_DIV (6u << 16 | 2u << 12)               /* 12 MHz x 125 / 6 / 2 = 125 MHz */
+
+/* The chip's own start-up code copies the first 256 bytes of flash to RAM and
+   runs them, if the last 4 are the CRC-32 of the others (RP2040 datasheet,
+   2.8.1.3.1). They set up how the flash is read as memory: with the command
+   every flash chip has (03h, a serial read), at a quarter of the clock. Then
+   they start the program, from its vectors:
+
+     push {lr}                    // 0, but when called to do only this
+     ldr r3, =0x18000000          // XIP_SSI
+     movs r0, #0
+     str r0, [r3, #0x08]          // SSIENR: off, to change it
+     movs r1, #4
+     str r1, [r3, #0x14]          // BAUDR
+     ldr r1, =0x001F0300          // 32 bits at a time, each read a command
+     str r1, [r3, #0x00]          // CTRLR0
+     str r0, [r3, #0x04]          // CTRLR1: one of them
+     ldr r1, =0x03000218          // command 03h of 8 bits, address of 24
+     movs r2, #0xF4
+     str r1, [r3, r2]             // SPI_CTRLR0
+     movs r1, #1
+     str r1, [r3, #0x08]
+     pop {r0}
+     cmp r0, #0
+     beq 1f
+     bx r0
+     1: ldr r0, =0x10000100
+     ldr r1, =0xE000ED08          // VTOR
+     str r0, [r1]
+     ldmia r0, {r0, r1}
+     msr msp, r0
+     bx r1 */
+__attribute__((section(".boot2"), used)) const uint32_t boot2[64] = {
+  0x4B0CB500, 0x60982000, 0x61592104, 0x6019490A, 0x490A6058, 0x509922F4, 0x60992101, 0x2800BC01, 0x4700D000,
+  0x49074806, 0xC8036008, 0x8808F380, 0x00004708, 0x18000000, 0x001F0300, 0x03000218, 0x10000100, 0xE000ED08,
+  [63] = 0x13CE94D9,
+};
+#endif
 
 static void out_of_reset(uint32_t bits) {
   CLEAR(RESETS, bits);
@@ -658,28 +764,26 @@ static void board_init(void) {
   while (!(REG(CLOCKS + 0x38) & 1u << 2)) {}
   CLEAR(CLOCKS + 0x3C, 1);                          /* clk_sys: clk_ref, while the PLL changes */
   while (!(REG(CLOCKS + 0x44) & 1)) {}
-  /* 12 MHz x 125 / 5 / 2 = 150 MHz */
-  SET(RESETS, 1u << 14);
-  out_of_reset(1u << 14);
+  SET(RESETS, RESET_PLL);
+  out_of_reset(RESET_PLL);
   REG(PLL) = 1;
   REG(PLL + 0x8) = 125;
   CLEAR(PLL + 0x4, 1u << 0 | 1u << 5);
   while (!(REG(PLL) & 1u << 31)) {}
-  REG(PLL + 0xC) = 5u << 16 | 2u << 12;
+  REG(PLL + 0xC) = PLL_DIV;
   CLEAR(PLL + 0x4, 1u << 3);
   REG(CLOCKS + 0x3C) = 0;                           /* clk_sys: the PLL */
   SET(CLOCKS + 0x3C, 1);
   while (!(REG(CLOCKS + 0x44) & 2)) {}
   REG(CLOCKS + 0x48) = 1u << 11;                    /* clk_peri: clk_sys */
-  /* IO_BANK0, PADS_BANK0, UART0, TRNG */
-  out_of_reset(1u << 6 | 1u << 9 | 1u << 26 | 1u << 25);
+  out_of_reset(RESET_USED);
   REG(UART + 0x24) = LIMEN_BOARD_HZ / (16 * 115200);
   REG(UART + 0x28) = (LIMEN_BOARD_HZ % (16 * 115200) * 64 + 8 * 115200) / (16 * 115200);
   REG(UART + 0x2C) = 3u << 5 | 1u << 4;             /* 8 bits, with the FIFOs */
   REG(UART + 0x30) = 1u << 9 | 1u << 8 | 1u;
   for (int pin = 0; pin < 2; pin++) {
-    REG(0x40028004 + 8 * pin) = 2;                  /* the pin's function: UART0 */
-    REG(0x40038004 + 4 * pin) = 1u << 6 | 1u << 4 | (pin ? 1u << 3 : 0) | 1u << 1;   /* connected, input on, and a pull-up for what is received */
+    REG(PINS + 4 + 8 * pin) = 2;                  /* the pin's function: UART0 */
+    REG(PADS + 4 + 4 * pin) = 1u << 6 | 1u << 4 | (pin ? 1u << 3 : 0) | 1u << 1;   /* connected, input on, and a pull-up for what is received */
   }
 }
 static void uart_put(char c) {
@@ -701,6 +805,7 @@ static long board_read(char *p, size_t n) {
   }
   return (long)k;
 }
+#ifdef LIMEN_BOARD_RP2350
 /* the chip's random number generator: 192 bits at a time */
 static long board_random(unsigned char *p, size_t n) {
   size_t k = 0;
@@ -719,6 +824,25 @@ static long board_random(unsigned char *p, size_t n) {
   REG(TRNG + 0x12C) = 0;
   return (long)n;
 }
+#else
+/* The chip has no generator, but a bit that follows the ring oscillator, which
+   no other clock is in step with. Two in a row that differ give one, the
+   first, so that it is as often 0 as 1; and each byte is made of 32. */
+static long board_random(unsigned char *p, size_t n) {
+  for (size_t k = 0; k < n; k++) {
+    uint32_t v = 0;
+    for (int got = 0; got < 32;) {
+      uint32_t a = REG(ROSC + 0x1C) & 1;
+      for (volatile int i = 0; i < 5; i++) {}
+      uint32_t b = REG(ROSC + 0x1C) & 1;
+      for (volatile int i = 0; i < 5; i++) {}
+      if (a != b) { v = (v << 1 | v >> 31) ^ a; got++; }
+    }
+    p[k] = (unsigned char)(v ^ v >> 8 ^ v >> 16 ^ v >> 24);
+  }
+  return (long)n;
+}
+#endif
 static int64_t board_time(void) { return 0; }
 static char *start_text(void) { return NULL; }
 /* Nothing is left to run: wait for the reset button, after the last byte. */

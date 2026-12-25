@@ -74,7 +74,7 @@ pub enum Step {
 // RP2350's memory.
 pub fn all() -> List[Board] {
     let m33 = Board { name: "qemu-m33", cpu: "cortex-m33", fpu: "single", hz: 20000000, irqs: 124, flash: 0x10000000, flash_size: 4 << 20, ram: 0x38000000, ram_size: 520 << 10, stack: 32 << 10, task_stack: 8 << 10, handler_stack: 4 << 10, uf2: None, qemu: "mps2-an505", console: Host, random: None, setup: [] }
-    [m33, { m33 with name: "rp2350", hz: 150000000, irqs: 52, ram: 0x20000000, uf2: Some(0xe48bff59), qemu: "", console: Chip("RP2350") }]
+    [m33, { m33 with name: "rp2350", hz: 150000000, irqs: 52, ram: 0x20000000, uf2: Some(0xe48bff59), qemu: "", console: Chip("RP2350") }, { m33 with name: "rp2040", cpu: "cortex-m0+", fpu: "none", hz: 125000000, irqs: 26, flash_size: 2 << 20, ram: 0x20000000, ram_size: 264 << 10, uf2: Some(0xe48bff56), qemu: "", console: Chip("RP2040") }]
 }
 
 pub fn named(name: Str, more: List[Board]) -> Option[Board] {
@@ -85,6 +85,7 @@ pub fn named(name: Str, more: List[Board]) -> Option[Board] {
 // interrupts, and the kinds of `fpu` it comes with, the usual one first.
 fn processors() -> List[(Str, Str, Int, List[Str])] {
     [
+        ("cortex-m0+", "cortex_m0plus", 32, ["none"]),
         ("cortex-m3", "cortex_m3", 240, ["none"]),
         ("cortex-m4", "cortex_m4", 240, ["single", "none"]),
         ("cortex-m7", "cortex_m7", 240, ["single", "double", "none"]),
@@ -384,6 +385,8 @@ ENTRY(Reset_Handler)
 SECTIONS \{
   .text : \{
     __flash_start = .;
+    KEEP(*(.boot2))
+    . = ALIGN(256);
     KEEP(*(.vectors))
     KEEP(*(.image_def))
     *(.text .text.*)

@@ -131,6 +131,59 @@
       ],
       "exit": 0,
       "stdout": "ok\n"
+    },
+    {
+      "name": "a program for the Pico",
+      "when": "command -v zig",
+      "run": [
+        "limen",
+        "build",
+        "--target",
+        "rp2040",
+        "app.lmn",
+        "-o",
+        "old"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "old.elf: ",
+        "old.uf2: hold BOOTSEL"
+      ]
+    },
+    {
+      "name": "an interrupt the Pico has not",
+      "run": [
+        "sh",
+        "-c",
+        "printf 'use mmio\\n\\nchip Rp2040 {\\n    far: Interrupt at 26,\\n}\\n\\nfn main(root: Root) {\\n    root.chip.far.wait()\\n}\\n' > far.lmn && limen build --target rp2040 far.lmn"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr_has": [
+        "error[E0170]: `far` is interrupt 26, and the last one of rp2040 is 25"
+      ]
+    },
+    {
+      "name": "starts, sets its clock and talks: a Pico",
+      "when": "command -v zig && python3 -c 'import unicorn'",
+      "run": [
+        "sh",
+        "-c",
+        "limen build --target rp2040 serial.lmn -o rp2040.elf > said && python3 pico.py rp2040.uf2 rp2040.elf rp2040 typed"
+      ],
+      "exit": 0,
+      "stdout": "[1, 2, 3] 4.875 1099511627776\n15 true\nread typed\n125 MHz, 115.2 thousand baud\n"
+    },
+    {
+      "name": "starts, sets its clock and talks: a Pico 2",
+      "when": "command -v zig && python3 -c 'import unicorn'",
+      "run": [
+        "sh",
+        "-c",
+        "limen build --target rp2350 serial.lmn -o rp2350.elf > said && python3 pico.py rp2350.uf2 rp2350.elf rp2350 typed"
+      ],
+      "exit": 0,
+      "stdout": "[1, 2, 3] 4.875 1099511627776\n15 true\nread typed\n150 MHz, 115.2 thousand baud\n"
     }
   ]
 }

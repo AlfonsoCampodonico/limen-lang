@@ -4910,7 +4910,7 @@ fn run_emulated(cx: Ctx, root: Root, file: Str, t: target.Target, dir: Str, gs: 
     let flags = gs.flat_map(|g| if g.starts_with("seed=") { ["--seed", g.slice(5, g.len())] } else { ["--grant", g] })
     let argv = t.board.flat_map(|c| c.emulated(b.path, flags + ["--"] + args)) ?? []
     // (the program's file goes when it ends, however it ends)
-    match root.exec.replace("sh", ["-c", "trap : INT TERM; dir=$1; shift; \"$@\"; code=$?; rm -rf \"$dir\"; exit $code", "sh", dir] + argv) {
+    match root.exec.replace("sh", ["-c", sources.emulate(), "sh", dir] + argv) {
         Ok(_) => 0,
         Err(e) => {
             cx.err.print("limen: cannot run {argv[0]}: {e}")

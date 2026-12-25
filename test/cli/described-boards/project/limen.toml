@@ -25,6 +25,14 @@ qemu = "mps2-an385"
 console = { send = 0x4000_4000, receive = 0x4000_4000, status = 0x4000_4004, busy = 0x1, received = 0x2 }
 setup = [{ write = 0x4000_4010, value = 16 }, { write = 0x4000_4008, value = 3 }]
 
+[board.m0]
+cpu = "cortex-m0+"
+clock = 25_000_000
+interrupts = 32
+flash = { at = 0, size = "4 MB" }
+ram = { at = 0x2000_0000, size = "4 MB" }
+qemu = "mps2-an385"
+
 [board.m4soft]
 cpu = "cortex-m4"
 fpu = "none"

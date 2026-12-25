@@ -11329,11 +11329,19 @@ void w_board_tramp(void);
 __asm__(
   ".syntax unified\n.text\n.thumb\n.p2align 2\n"
   ".globl w_board_switch\n.type w_board_switch, %function\n.thumb_func\nw_board_switch:\n"
+#if __ARM_ARCH < 7
+  "  push {r4-r7, lr}\n"
+  "  mov r4, r8\n  mov r5, r9\n  mov r6, r10\n  mov r7, r11\n  push {r4-r7}\n"
+  "  mov r3, sp\n  str r3, [r0]\n"
+#else
   "  push {r4-r11, lr}\n"
+#endif
 #ifdef __ARM_FP
   "  vpush {d8-d15}\n"
 #endif
+#if __ARM_ARCH >= 7
   "  str sp, [r0]\n"
+#endif
 #if __ARM_ARCH >= 8
   "  movs r3, #0\n  msr psplim, r3\n"
   "  mov sp, r1\n"
@@ -11347,10 +11355,15 @@ __asm__(
 #ifdef __ARM_FP
   "  vpop {d8-d15}\n"
 #endif
+#if __ARM_ARCH < 7
+  "  pop {r4-r7}\n  mov r8, r4\n  mov r9, r5\n  mov r10, r6\n  mov r11, r7\n"
+  "  pop {r4-r7, pc}\n"
+#else
   "  pop {r4-r11, pc}\n"
+#endif
   ".size w_board_switch, . - w_board_switch\n"
   ".globl w_board_tramp\n.type w_board_tramp, %function\n.thumb_func\nw_board_tramp:\n"
-  "  mov r0, r4\n  mov lr, r5\n  b w_one_main\n"
+  "  mov r0, r4\n  mov lr, r5\n  ldr r3, =w_one_main\n  bx r3\n"
   ".size w_board_tramp, . - w_board_tramp\n");
 static int w_one_over;   /* the fiber that ran last ended */
 __attribute__((noreturn, used)) void w_one_main(WFiber *f) {
@@ -11364,12 +11377,17 @@ __attribute__((noreturn, used)) void w_one_main(WFiber *f) {
 #else
 #define W_FRAME_WORDS 9
 #endif
+#if __ARM_ARCH < 7
+#define W_FRAME_R4 4   /* after r8 to r11 */
+#else
+#define W_FRAME_R4 0
+#endif
 /* the frame w_board_switch finds on a stack nothing has run on: f->sp is its
    top, aligned to 16, and w_one_main starts with it aligned to 8 */
 static void w_one_frame(WFiber *f) {
   void **at = (void **)f->sp - W_FRAME_WORDS;
   memset(at, 0, sizeof(void *) * W_FRAME_WORDS);
-  at[W_FRAME_WORDS - 9] = f;                      /* r4 */
+  at[W_FRAME_WORDS - 9 + W_FRAME_R4] = f;
   at[W_FRAME_WORDS - 1] = (void *)w_board_tramp;    /* pc */
   f->sp = at;
 }

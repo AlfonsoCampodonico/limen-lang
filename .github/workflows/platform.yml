@@ -135,16 +135,18 @@ jobs:
           python3 test/run.py --limen _build/limen target
           python3 test/run.py --limen _build/limen --dir test/run --target linux-${{ runner.arch == 'ARM64' && 'arm64' || 'x86_64' }} --no-eval --shard 1/6
 
-      # limen build --target for a microcontroller: a file for the Pico 2, and
+      # limen build --target for a microcontroller: files for the Pico and the
+      # Pico 2, whose start-up runs on a model of the chips, other boards, and
       # a sixth of the program tests run on QEMU's Cortex-M33
       - name: Microcontrollers
         if: runner.os == 'Linux' && runner.arch == 'X64'
         timeout-minutes: 15
         run: |
           sudo apt-get install -y -q qemu-system-arm
-          PATH=$(dirname "$(find "$RUNNER_TEMP/zig" -path '*/ziglang/zig' -type f)"):$PATH
+          "$RUNNER_TEMP/zig/bin/pip" install -q unicorn==2.1.4
+          PATH=$(dirname "$(find "$RUNNER_TEMP/zig" -path '*/ziglang/zig' -type f)"):$RUNNER_TEMP/zig/bin:$PATH
           export PATH
-          python3 test/run.py --limen _build/limen board
+          python3 test/run.py --limen _build/limen board described-boards interrupts devices example-blink
           python3 test/run.py --limen _build/limen --dir test/run --target qemu-m33 --shard 1/6
 
       # limen build --target wasi-wasm32: a library called from Node, a
