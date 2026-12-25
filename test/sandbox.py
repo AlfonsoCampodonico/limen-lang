@@ -7,7 +7,7 @@ cache and the developer directory.
 
   python3 test/sandbox.py LIMEN_EXE
 """
-import os, platform, shutil, socket, subprocess, sys, tempfile
+import os, platform, random, shutil, socket, subprocess, sys, tempfile
 
 limen = os.path.abspath(sys.argv[1]) if os.sep in sys.argv[1] else sys.argv[1]
 here = os.path.dirname(os.path.abspath(__file__))
@@ -201,15 +201,17 @@ if linux:
 if not checks_tcp:
     skipped("sandbox-tcp", "the kernel does not check TCP (Linux does from 6.7 on)")
 else:
-    # two servers, each with the port after its own free to bind
+    # two servers, each with the port after its own free to bind, and stay so:
+    # below the ports that systems hand out
     servers, ports = [], []
     while len(servers) < 2:
         a, b = socket.socket(), socket.socket()
-        a.bind(("127.0.0.1", 0))
-        p = a.getsockname()[1]
+        p = random.randrange(20000, 30000, 10)
         try:
+            a.bind(("127.0.0.1", p))
             b.bind(("127.0.0.1", p + 1))
-        except (OSError, OverflowError):
+        except OSError:
+            a.close()
             continue
         finally:
             b.close()
