@@ -26,6 +26,7 @@ foreign "limen" {
     fn limen_eprint(s: Str)
     fn limen_conn_idle(c: Conn) -> Int
     fn limen_listen_again(l: Listener, n: Int) -> Listener
+    fn limen_listen_last(l: Listener)
 }
 
 pub struct Header {
@@ -2534,6 +2535,8 @@ pub fn accept_until(l: Listener, stop: Chan[()], clock: Clock, stop_ms: Int[ms],
     let cut: Chan[()] = channel(0)
     let done: Chan[()] = channel(0)
     let more = more_of(l)
+    let shut: Chan[()] = channel(0)
+    let closed: Chan[()] = channel(more.len())
     let mut result = Ok(())
     group all interleaved {
         all.go(|| {
@@ -2547,12 +2550,19 @@ pub fn accept_until(l: Listener, stop: Chan[()], clock: Clock, stop_ms: Int[ms],
         })
         group doors interleaved {
             for m in more {
-                // a value sent on `stop` reaches one task: `told` closes for all
+                // a value sent on `stop` reaches one task: `shut` closes for all
                 doors.go(|| {
-                    let _ = accept_some(m, told, cut, |c| f(c, told), || ())
+                    let _ = accept_some(m, shut, cut, |c| f(c, told), || closed.send(()))
                 })
             }
-            result = accept_some(l, stop, cut, |c| f(c, told), || told.close())
+            // the connections are told once no new one can come in
+            result = accept_some(l, stop, cut, |c| f(c, told), || {
+                shut.close()
+                for _ in more {
+                    closed.recv()
+                }
+                told.close()
+            })
         }
         done.close()
     }
@@ -2560,6 +2570,7 @@ pub fn accept_until(l: Listener, stop: Chan[()], clock: Clock, stop_ms: Int[ms],
 }
 
 // Runs `f` on each connection of `l` until `stop` or until accepting fails,
+// and on those that are waiting by then, whose clients count as connected,
 // then closes `l`, runs `ended` and waits for those that are open, until `cut`.
 fn accept_some(l: Listener, stop: Chan[()], cut: Chan[()], f: fn(Conn) -> Int, ended: fn() -> ()) -> Result[(), IoError] {
     let mut result = Ok(())
@@ -2577,6 +2588,14 @@ fn accept_some(l: Listener, stop: Chan[()], cut: Chan[()], f: fn(Conn) -> Int, e
                     },
                 }
             }
+        }
+        limen_listen_last(l)
+        // no more than can wait at once, as others may keep coming
+        for _ in 0..<4096 {
+            let c = l.accept() ?? { break }
+            conns.go(|| {
+                let _ = f(c)
+            })
         }
         l.close()
         ended()
