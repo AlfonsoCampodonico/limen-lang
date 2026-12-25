@@ -3,6 +3,7 @@
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
 #import <CoreText/CoreText.h>
+#import <ImageIO/ImageIO.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #include <dlfcn.h>
@@ -106,14 +107,19 @@ vertex V v(uint i [[vertex_id]], uint n [[instance_id]], constant Shape *all [[b
   o.at = float4(p.x / win.x * 2 - 1, 1 - p.y / win.y * 2, 0, 1);\n\
   o.p = (p - at - size / 2) * win.z; o.half_ = size / 2 * win.z;\n\
   o.uv = mix(float2(s.uv0 & 65535, s.uv0 >> 16), float2(s.uv1 & 65535, s.uv1 >> 16), c);\n\
+  if (s.kind == 3) o.uv = float2(s.edge, s.blur);\n\
   o.clip = float4(s.clip) * win.z; o.how = float4(s.radius * win.z, s.edge * win.z, s.blur * win.z, s.kind);\n\
   o.fill = unpack_unorm4x8_to_float(s.fill); o.border = unpack_unorm4x8_to_float(s.border);\n\
   return o;\n\
 }\n\
 static float far(float2 p, float2 h, float r) { r = min(r, min(h.x, h.y)); float2 q = abs(p) - h + r; return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r; }\n\
-fragment float4 f(V i [[stage_in]], texture2d<float> sheet [[texture(0)]]) {\n\
+fragment float4 f(V i [[stage_in]], texture2d<float> sheet [[texture(0)]], texture2d<float> pic [[texture(1)]]) {\n\
   if (i.at.x < i.clip.x || i.at.y < i.clip.y || i.at.x >= i.clip.z || i.at.y >= i.clip.w) discard_fragment();\n\
   constexpr sampler s(coord::pixel, filter::linear);\n\
+  if (i.how.w == 3) {\n\
+    constexpr sampler t(coord::normalized, filter::linear, mip_filter::linear, address::clamp_to_edge);\n\
+    return pic.sample(t, i.uv + (i.p / i.half_ / 2 + 0.5) * (1 - 2 * i.uv)) * saturate(0.5 - far(i.p, i.half_, i.how.x)) * i.fill.a;\n\
+  }\n\
   float a, b = 0;\n\
   if (i.how.w == 1) a = sheet.sample(s, i.uv).r;\n\
   else {\n\
@@ -455,6 +461,69 @@ int32_t drawn_open(const char *title, double w, double h, Event event) {
 
 double drawn_scale(void) { return scale_; }
 
+int64_t drawn_image(const uint8_t *data, int64_t len, int64_t *w, int64_t *h) {
+  @autoreleasepool {
+    *w = *h = 0;
+    NSData *d = [NSData dataWithBytes:data length:(NSUInteger)len];
+    CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)d, NULL);
+    if (!src) return 0;
+    // the way up its camera was held
+    NSDictionary *how = @{ (id)kCGImageSourceCreateThumbnailFromImageAlways : @YES, (id)kCGImageSourceCreateThumbnailWithTransform : @YES, (id)kCGImageSourceThumbnailMaxPixelSize : @8192 };
+    CGImageRef im = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)how);
+    CFRelease(src);
+    if (!im) return 0;
+    size_t iw = CGImageGetWidth(im), ih = CGImageGetHeight(im);
+    uint8_t *px = calloc(iw * ih, 4);
+    CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef c = px ? CGBitmapContextCreate(px, iw, ih, 8, iw * 4, rgb, (CGBitmapInfo)kCGImageAlphaPremultipliedLast | (CGBitmapInfo)kCGBitmapByteOrder32Big) : NULL;
+    if (c) { CGContextDrawImage(c, CGRectMake(0, 0, iw, ih), im); CGContextRelease(c); }
+    CGColorSpaceRelease(rgb);
+    CGImageRelease(im);
+    if (!c) { free(px); return 0; }
+    *w = (int64_t)iw; *h = (int64_t)ih;
+    return pic_add(px, *w, *h);
+  }
+}
+
+void drawn_image_gone(int64_t id) {
+  pthread_mutex_lock(&pics_mu);
+  if (id > 0 && id <= pics_n) {
+    Pic *p = &pics[id - 1];
+    free(p->px);
+    if (p->gpu) CFRelease(p->gpu);
+    *p = (Pic){ 0 };
+  }
+  pthread_mutex_unlock(&pics_mu);
+}
+
+// The GPU's copy of a picture, made when it is first drawn, with smaller ones
+// for when it is drawn small.
+static id<MTLTexture> picture(uint32_t name) {
+  id<MTLTexture> t = nil;
+  pthread_mutex_lock(&pics_mu);
+  if (name && name <= pics_n && pics[name - 1].px) {
+    Pic *p = &pics[name - 1];
+    t = (__bridge id<MTLTexture>)p->gpu;
+    if (!t) {
+      MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:(NSUInteger)p->w height:(NSUInteger)p->h mipmapped:YES];
+      t = [gpu newTextureWithDescriptor:d];
+      if (t) {
+        [t replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)p->w, (NSUInteger)p->h) mipmapLevel:0 withBytes:p->px bytesPerRow:(NSUInteger)p->w * 4];
+        if (t.mipmapLevelCount > 1) {
+          id<MTLCommandBuffer> cb = [queue commandBuffer];
+          id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+          [b generateMipmapsForTexture:t];
+          [b endEncoding];
+          [cb commit];
+        }
+        p->gpu = CFBridgingRetain(t);
+      }
+    }
+  }
+  pthread_mutex_unlock(&pics_mu);
+  return t;
+}
+
 // Draws a frame, and asks for a tick at the next one when there is more.
 static void draw(id<MTLTexture> to, id<CAMetalDrawable> show, const uint8_t *shapes, int64_t n, int64_t ground, double w, double h, double scale) {
   dispatch_semaphore_wait(free_bufs, DISPATCH_TIME_FOREVER);
@@ -480,7 +549,20 @@ static void draw(id<MTLTexture> to, id<CAMetalDrawable> show, const uint8_t *sha
   [e setVertexBuffer:bufs[k] offset:0 atIndex:0];
   [e setVertexBytes:win length:sizeof win atIndex:1];
   [e setFragmentTexture:page atIndex:0];
-  if (n) [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:(NSUInteger)n];
+  [e setFragmentTexture:page atIndex:1];
+  // all at once, but for the pictures: each has a texture of its own
+  int64_t from = 0;
+  for (int64_t i = 0; i <= n; i++) {
+    Shape s = { .kind = 0 };
+    if (i < n) memcpy(&s, shapes + i * 64, 64);
+    if (i < n && s.kind != 3) continue;
+    if (i > from) [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:(NSUInteger)(i - from) baseInstance:(NSUInteger)from];
+    from = i + 1;
+    id<MTLTexture> t = i < n ? picture(s.uv0) : nil;
+    if (!t) continue;
+    [e setFragmentTexture:t atIndex:1];
+    [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:1 baseInstance:(NSUInteger)i];
+  }
   [e endEncoding];
   [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { (void)c; dispatch_semaphore_signal(free_bufs); }];
   if (show) [cb presentDrawable:show];
