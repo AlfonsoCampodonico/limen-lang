@@ -40,8 +40,16 @@ kubectl get apps
 kubectl delete service hello     # it comes back
 ```
 
-A kubeconfig that signs in by running a program, as EKS's and GKE's do, can't
-be used this way. Run the operator in the cluster there.
+A kubeconfig that signs in by running a program, as EKS's and GKE's do, needs
+that program granted, and what it reads. For EKS (`.kube` comes last, since the
+operator reads the last directory):
+
+```
+limen run main.lmn --grant fs=$HOME/.aws:ro --grant fs=$HOME/.kube:ro --grant net=HOST:443 \
+  --grant 'exec=aws eks get-token' --grant env=HOME --grant env=AWS_PROFILE --grant env=KUBERNETES_SERVICE_HOST
+```
+
+Only signing in runs a program: `sync` gets a `kube.Client`, which can't.
 
 ## Run it in the cluster
 
