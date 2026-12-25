@@ -1,7 +1,7 @@
 Build and run
 new	Create a project: a program, a website, an API, an API with a TypeScript page or a Kubernetes operator.	DIR [--web | --api | --app | --operator]
 run	Build and run a program.	FILE [OPTIONS] [-- ARGS...]
-build	Compile a program to an executable or C.	FILE [-o OUT] [--dev | --quick] [--target PLATFORM] [--emit-c]
+build	Compile a program to an executable or C.	FILE [-o OUT] [--dev | --quick] [--target PLATFORM] [--emit-c]\       [--grant KIND=VALUE]...
 eval	Run a program in the interpreter.	FILE [-- ARGS...]
 repl	Run code as you type it, keeping its variables.	[--grant KIND=VALUE]... [-- ARGS...]
 Check and test
@@ -9,7 +9,7 @@ check	Check a file or the current project.	[FILE] [--strict] [--json]
 test	Run tests, benchmarks or fuzz tests.	[FILE] [--run TEXT] [--bench] [--bench-time 1s|100x]\       [--fuzz] [--fuzz-time 10s|1000x] [--coverage] [--seed N]\       [--grant net=HOST] [--grant env=NAME] [--json]
 fmt	Format source files.	FILE... [--write | --check]
 lint	Find or fix lint issues.	FILE... [--fix] [--all] [--json]
-caps	Inspect the capabilities a program uses.	FILE [--all] [--json]
+caps	Inspect the capabilities a program uses, or the grants built into one.	FILE|PROGRAM [--all] [--json]
 Manage packages
 search	Search the package index (LIMEN_INDEX).	[WORDS...]
 add	Add a dependency to limen.toml.	NAME[@VERSION]

@@ -56,7 +56,7 @@ would copy a large struct on every call.
 | `lower.lmn`, `free.lmn`, `gen.lmn`, `consts.lmn`, `prune.lmn` | the program into the IR: generics instantiated, closures lifted, pipelines fused, generators, `@const`, other platforms' code left out |
 | `pure.lmn`, `own.lmn`, `grow.lmn`, `hoist.lmn` | passes on the IR: repeated pure calls, retains and releases, text built in place, loops (`intset.lmn`, `irmap.lmn` and `par.lmn` help them) |
 | `cgen.lmn`, `floats.lmn` | the IR as C |
-| `native.lmn`, `facts.lmn`, `phases.lmn`, `target.lmn`, `fetched.lmn`, `board.lmn`, `bundle.lmn` | the C compiler, the build cache, units compiled apart, and what a build is for |
+| `native.lmn`, `facts.lmn`, `phases.lmn`, `target.lmn`, `fetched.lmn`, `board.lmn`, `bundle.lmn`, `builtin.lmn` | the C compiler, the build cache, units compiled apart, what a build is for, and the grants built into a program |
 | `layout.lmn`, `mc.lmn`, `asm.lmn` | `--dev`: machine code straight from the IR |
 | `inline.lmn`, `quick.lmn`, `lir.lmn`, `tidy.lmn`, `regs.lmn`, `emit.lmn` | `--quick`: machine code through a low-level form with registers |
 | `x64.lmn`, `a64.lmn`, `obj.lmn`, `elf.lmn`, `macho.lmn`, `dwarf.lmn`, `little.lmn` | encoding instructions, and writing objects with their debug information |

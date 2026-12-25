@@ -81,6 +81,9 @@ pub fn grants(dir: Str, toml: List[(Str, Str)], flags: List[Str]) -> Result[List
     }
     for g in fs + folders {
         let at = g.split("=").skip(if g.starts_with("fs=") { 1 } else { 2 }).join("=")
+        if g == "fs=args" || g == "fs=args:ro" {
+            return Err("an app on iOS has no command line, so it has no files that `{g}` would give it: grant it `fs = \".\"`")
+        }
         if !paths.is_relative(at) || at.split("/").contains("..") {
             return Err("an app on iOS has the files of its own directory alone: grant it `fs = \".\"` or a directory in it, not `{at}`")
         }

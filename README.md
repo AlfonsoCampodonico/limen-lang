@@ -106,6 +106,12 @@ Three things follow from that:
   sandbox built from the same grants, so C code called through the foreign
   function interface stays inside them too.
 
+A command-line tool can have its grants built in, so that it starts like any
+other: `limen build tool.lmn --grant fs=args:ro` makes one that can read the
+files named on its command line and nothing else, and `limen caps tool` shows
+that. The promise is about code you build: a program somebody else built has
+the grants they gave it.
+
 ## Learn it
 
 - [The Limen Book](https://book.limen-lang.org) teaches the language a chapter

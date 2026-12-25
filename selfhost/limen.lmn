@@ -21,6 +21,7 @@
 // the usage go to stderr.
 use ast
 use board
+use builtin
 use bundle
 use caps
 use cbind
@@ -233,7 +234,10 @@ fn main(root: Root) -> Int {
             if files.len() != 1 || flags.len() != (if all { 1 } else { 0 }) + (if json { 1 } else { 0 }) {
                 return die_usage(err, "caps takes one FILE, and optionally --all and --json")
             }
-            if json { caps_json(cx, files[0]) } else { caps_of(cx, files[0], all) }
+            match caps_built(cx, files[0]) {
+                Some(got) => caps_program(cx, files[0], got, json),
+                None => if json { caps_json(cx, files[0]) } else { caps_of(cx, files[0], all) },
+            }
         },
         ["check", file, "--json"] | ["check", "--json", file] => check_json(cx, file),
         ["search", ..words] => registry.search(index_cx(cx, root.env), words),
@@ -307,7 +311,7 @@ fn main(root: Root) -> Int {
         ["eval", file, "--", ..xs] => eval_cmd(cx, root, file, xs),
         ["build", ..rest] => {
             let mut file: Option[Str] = None
-            let mut m = Mode { target: None, on: None, dev: false, quick: false, emit_c: false, tests: false, profile: false, coverage: false, for_run: false, for_test: false, bench: false, fuzz: false, pattern: None, json: false }
+            let mut m = Mode { target: None, on: None, dev: false, quick: false, emit_c: false, tests: false, profile: false, coverage: false, for_run: false, for_test: false, bench: false, fuzz: false, pattern: None, json: false, granted: false }
             let mut grants: List[Str] = []
             let mut i = 0
             while i < rest.len() {
@@ -380,11 +384,15 @@ fn main(root: Root) -> Int {
             if m.quick && (m.dev || m.tests || m.emit_c || m.profile || m.on.is_some()) {
                 return die_usage(err, "--quick is a release build of a program for this machine: it goes with none of --dev, --tests, --emit-c, --profile, --coverage and --target")
             }
-            if !grants.is_empty() && !m.app() {
-                return die_usage(err, "--grant is for `limen run`, and for building an app for iOS, which has its grants in it: a program is given its own when it starts")
+            // what a program for this machine or another gets in it; an app
+            // for iOS has them in its Info.plist
+            let built_in = !grants.is_empty() && !m.app()
+            if built_in && (m.tests || m.emit_c || m.for_run || m.one_file()) {
+                return die_usage(err, "build takes --grant for a program, which then has the grants in it: not with --tests, --coverage, --emit-c or a --target for WebAssembly or a board")
             }
             match file {
                 Some(f) if m.app() => build_app(cx, root.exec, root.env, root.rand, f, m, grants),
+                Some(f) if built_in => build_granted(cx, root.exec, root.env, root.rand, f, m, grants),
                 Some(f) => build(cx, root.exec, root.env, root.rand, f, m),
                 None => die_usage(err, "build needs a FILE"),
             }
@@ -941,6 +949,55 @@ fn caps_json(cx: Ctx, file: Str) -> Int {
     0
 }
 
+// The grants in the program at `file`, which `limen build` made: None when
+// it is Limen source, or what is wrong with it.
+fn caps_built(cx: Ctx, file: Str) -> Option[Result[Option[List[Str]], Str]] {
+    if file.ends_with(".lmn") {
+        return None
+    }
+    let head = match cx.fs.read_at(cx.place.locate(file), 0, 4) {
+        Ok(b) => b.to_list(),
+        Err(_) => {
+            return None
+        },
+    }
+    // ELF, 64-bit Mach-O, or several of those in one (macOS's universal)
+    if head != [127, 69, 76, 70] && head != [207, 250, 237, 254] && head != [202, 254, 186, 190] {
+        return None
+    }
+    let data = cx.fs.read(cx.place.locate(file)).map_error(|e| "{e.message()}")
+    Some(match data {
+        Ok(d) => builtin.read(d),
+        Err(e) => Err(e),
+    })
+}
+
+// `limen caps PROGRAM`: what a built program was given.
+fn caps_program(cx: Ctx, file: Str, got: Result[Option[List[Str]], Str], json: Bool) -> Int {
+    match got {
+        Ok(Some(gs)) => {
+            if json {
+                cx.out.print("\{\"built_in\":[" + gs.filter(|g| g != "none").map(diag.jstr).join(",") + "],\"takes_grants\":{gs.is_empty()}\}")
+            } else if gs.is_empty() {
+                cx.out.print("no grants built in: it is given its own when it starts, {file} --grant KIND=VALUE -- ARGS")
+            } else {
+                for g in gs {
+                    cx.out.print("built in " + g)
+                }
+            }
+            0
+        },
+        Ok(None) => {
+            cx.err.print("limen: {file} is not a program `limen build` made, or one from before grants could be built in")
+            1
+        },
+        Err(why) => {
+            cx.err.print("limen: {file} {why}")
+            1
+        },
+    }
+}
+
 fn caps_of(cx: Ctx, file: Str, all: Bool) -> Int {
     let out = cx.out
     let f = match load(cx, file) {
@@ -1040,6 +1097,12 @@ fn app(self: Mode) -> Bool {
     }
 }
 
+// Whether the linked program is all the command has to make, so that it can
+// end there (`leave`).
+fn ends_it(self: Mode) -> Bool {
+    !self.for_run && !self.app() && !self.granted
+}
+
 fn wasm(self: Mode) -> Bool {
     match self.on {
         Some(t) => t.is_wasm(),
@@ -1081,6 +1144,8 @@ struct Mode {
     fuzz: Bool,
     pattern: Option[Str],
     json: Bool,
+    // `limen build --grant`: grants go in the program once it is linked
+    granted: Bool,
 }
 
 // A test or benchmark `--for-test` lists: which, its number as the test
@@ -1152,6 +1217,99 @@ fn build(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode) -> Int {
         },
         Err(code) => code,
     }
+}
+
+// Build `file` as a program with `grants` in it (selfhost/builtin.lmn), whose
+// command line is then all its own. Only the command line's count: what
+// limen.toml grants is for `limen run`.
+fn build_granted(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, grants: List[Str]) -> Int {
+    let (err, fs) = (cx.err, cx.fs)
+    match built_in_error(cx, grants) {
+        Some(why) => {
+            return die_usage(err, why)
+        },
+        None => {},
+    }
+    let libs = grants.filter(|g| g.starts_with("foreign=")).map(|g| g.slice(8, g.len()))
+    if !libs.is_empty() {
+        err.print("limen: warning: --grant foreign={libs.join(",")} is full access: C code can do anything this process can, past every other grant")
+    }
+    let to = output(file, m)
+    // linked under another name, so that a program without its grants is
+    // never at this one, nor taken for the one a build without them made
+    let program = "{to}.program-{rand.int(0, 1 << 30)}"
+    let (here, there) = (cx.place.locate(program), cx.place.locate(to))
+    match built(cx, exec, env, rand, file, { m with target: Some(program), granted: true }, false) {
+        Ok(_) => {},
+        Err(code) => {
+            return code
+        },
+    }
+    let made = match fs.read(here) {
+        Ok(data) => match builtin.put(data, grants) {
+            Ok(b) => {
+                // a new file, not the one the build wrote over: macOS remembers
+                // the signature of a file it has seen
+                let own = here + ".granted"
+                let put = fs.write(own, b.to_str()).is_ok() && fs.set_executable(own, true).is_ok() && fs.rename(own, there).is_ok()
+                if put {
+                    Ok(())
+                } else {
+                    let _ = fs.remove(own)
+                    Err("cannot write " + to)
+                }
+            },
+            Err(why) => Err("{to}: {why}"),
+        },
+        Err(e) => Err("cannot read {program}: {e}"),
+    }
+    let _ = fs.remove(here)
+    // a development build's debug information, which a debugger finds there
+    if fs.exists(here + ".dSYM") {
+        gitdeps.remove_all(fs, there + ".dSYM")
+        let _ = fs.rename(here + ".dSYM", there + ".dSYM")
+    }
+    match made {
+        Ok(_) => {
+            cx.out.print("built in: " + grants.join(", "))
+            0
+        },
+        Err(why) => {
+            err.print("limen: " + why)
+            2
+        },
+    }
+}
+
+// What is wrong with grants to put in a program. Its directories are those
+// of the machine it runs on, so they are not looked for here.
+fn built_in_error(cx: Ctx, grants: List[Str]) -> Option[Str] {
+    if grants == ["none"] {
+        return None
+    }
+    for g in grants {
+        if g == "no-sandbox" || g.starts_with("seed=") || g == "none" {
+            return Some("a program cannot have `{g}` built in" + (if g == "none" { " beside other grants" } else { "" }))
+        }
+    }
+    if grants.count(|g| g.starts_with("fs=")) > 1 {
+        return Some("fs grant: a program has one directory, or fs=args")
+    }
+    if grants.contains("fs=") || grants.contains("fs=:ro") {
+        return Some("fs grant: write fs=DIR, or fs=args for the files the command line names")
+    }
+    let folders = grants.filter(|g| g.starts_with("folder="))
+    let names = folders.map(|g| g.split("=").get(1) ?? "")
+    if folders.any(|g| g.split("=").len() < 3) || names.contains("") {
+        return Some("folder grant: write folder=NAME=DIR, or folder=NAME=DIR:ro")
+    }
+    if names.any(|n| names.count(|m| m == n) > 1) {
+        return Some("folder grant: two have the same name")
+    }
+    if !folders.is_empty() && grants.any(|g| g.starts_with("exec=")) {
+        return Some("folder grant: not together with an exec grant")
+    }
+    check_grants(cx.fs, cx.place, grants.filter(|g| !g.starts_with("fs=") && !g.starts_with("folder="))).err()
 }
 
 // Build `file` as an app for iOS: NAME.app, or `-o`. `flags` are the
@@ -1480,7 +1638,7 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, or
                         if kept.is_some() {
                             slot.write(f.loaded, stamp.Entry { out: "", err: warned(f), ended: None, kept, extra: listed.flat_map(listed_words) })
                         }
-                        if !m.for_run && !m.app() && n.var("LIMEN_LEAKCHECK") == "" {
+                        if m.ends_it() && n.var("LIMEN_LEAKCHECK") == "" {
                             leave(exec, (f, c))
                         }
                         Ok(Built { path, listed, items: f.loaded.items, files: f.files })
@@ -1631,7 +1789,7 @@ fn built_units(cx: Ctx, exec: Exec, env: Env, rand: Rand, m: Mode, slot: stamp.S
                 if let Some(p) = plan && !m.for_run {
                     keep_linked(cx, n, p, linked(cx, builder.linked_with(), exe, hash.md5_hex((objs + tls_libs).join("\0").to_bytes())))
                 }
-                if !m.for_run && !m.tests && !m.app() && n.var("LIMEN_LEAKCHECK") == "" {
+                if m.ends_it() && !m.tests && n.var("LIMEN_LEAKCHECK") == "" {
                     leave(exec, (f, c, ds, us, starts))
                 }
                 if let (Some(e), Some(k)) = (entry, kept) { cx.stamps.program_write(fs, e, k) }
@@ -2371,6 +2529,9 @@ fn repl_cmd(cx: Ctx, root: Root, args: List[Str]) -> Int {
         let kind = g.slice(0, g.index_of("=") ?? g.len())
         if !["fs", "env", "net", "exec"].contains(kind) {
             return die_usage(cx.err, "the REPL does not take {kind}: it can be granted fs, env, net and exec")
+        }
+        if g == "fs=args" || g == "fs=args:ro" {
+            return die_usage(cx.err, "the REPL does not take {g}: grant it a directory, fs=DIR")
         }
     }
     // the entries are a file of the working directory that is nowhere on
@@ -3398,7 +3559,7 @@ fn rebuilt(cx: Ctx, exec: Exec, env: Env, builder: native.Builder, file: Str, m:
             slot.write_asked(files, w.asked, stamp.Entry { out: "", err: "", ended: None, kept, extra: [] })
         }
         let _ = phases.mark(tm, "record", t0)
-        if !m.for_run && !m.app() && n.var("LIMEN_LEAKCHECK") == "" {
+        if m.ends_it() && n.var("LIMEN_LEAKCHECK") == "" {
             leave(exec, (part, decls, w, files))
         }
         return Some(Built { path, listed, items: [], files: [] })
@@ -3422,7 +3583,7 @@ fn rebuilt(cx: Ctx, exec: Exec, env: Env, builder: native.Builder, file: Str, m:
         slot.write_asked(files, w.asked, stamp.Entry { out: "", err: "", ended: None, kept, extra: listed.flat_map(listed_words) })
     }
     let _ = phases.mark(tm, "record", t0)
-    if !m.for_run && !m.tests && n.var("LIMEN_LEAKCHECK") == "" {
+    if m.ends_it() && !m.tests && n.var("LIMEN_LEAKCHECK") == "" {
         leave(exec, (part, decls, w, files))
     }
     Some(Built { path, listed, items: [], files: [] })
@@ -4092,6 +4253,10 @@ fn check_grants(fs: Fs, place: disk.Place, gs: List[Str]) -> Result[List[Str], S
             }
         } else if kind == "fs" {
             let dir = if v.ends_with(":ro") { v.slice(0, v.len() - 3) } else { v }
+            if dir == "args" {
+                // the files the program's command line names
+                continue
+            }
             let at = place.locate(dir)
             if !fs.exists(at) {
                 return Err("fs grant: no such directory " + dir)
@@ -4170,7 +4335,7 @@ fn program_toml(cx: Ctx, file: Str) -> Result[Option[package.Manifest], Int] {
 // How `run` builds: for development, kept in the cache (at `target` when
 // there is none).
 fn run_mode(target: Option[Str], profile: Bool) -> Mode {
-    Mode { target, on: None, dev: true, quick: false, emit_c: false, tests: false, profile, coverage: false, for_run: true, for_test: false, bench: false, fuzz: false, pattern: None, json: false }
+    Mode { target, on: None, dev: true, quick: false, emit_c: false, tests: false, profile, coverage: false, for_run: true, for_test: false, bench: false, fuzz: false, pattern: None, json: false, granted: false }
 }
 
 // `run --watch`: `args` are all of run's (selfhost/watch.lmn).
@@ -4479,7 +4644,7 @@ fn test_project(cx: Ctx, root: Root, o: TestOpts) -> Int {
             continue
         }
         let dir = scratch(cx, root.env, root.rand, "limen-native-")
-        let m = Mode { target: Some(dir + "/program"), on: None, dev: o.bench.is_none() && o.fuzz.is_none(), quick: false, emit_c: false, tests: true, profile: false, coverage: false, for_run: false, for_test: true, bench: o.bench.is_some(), fuzz: o.fuzz.is_some(), pattern: o.pattern, json: o.json }
+        let m = Mode { target: Some(dir + "/program"), on: None, dev: o.bench.is_none() && o.fuzz.is_none(), quick: false, emit_c: false, tests: true, profile: false, coverage: false, for_run: false, for_test: true, bench: o.bench.is_some(), fuzz: o.fuzz.is_some(), pattern: o.pattern, json: o.json, granted: false }
         if listed_tests(f.loaded.items, m).is_empty() {
             remove_tree(cx.fs, cx.place.locate(dir))
             continue
@@ -4583,7 +4748,7 @@ fn test_cmd(cx: Ctx, root: Root, file: Str, o: TestOpts) -> Int {
     }
     let start = clocks.now_ms(root.clock)
     let dir = scratch(cx, root.env, root.rand, "limen-native-")
-    let m = Mode { target: Some(dir + "/program"), on: None, dev: o.bench.is_none() && o.fuzz.is_none(), quick: false, emit_c: false, tests: true, profile: false, coverage: o.coverage, for_run: false, for_test: true, bench: o.bench.is_some(), fuzz: o.fuzz.is_some(), pattern: o.pattern, json: o.json }
+    let m = Mode { target: Some(dir + "/program"), on: None, dev: o.bench.is_none() && o.fuzz.is_none(), quick: false, emit_c: false, tests: true, profile: false, coverage: o.coverage, for_run: false, for_test: true, bench: o.bench.is_some(), fuzz: o.fuzz.is_some(), pattern: o.pattern, json: o.json, granted: false }
     let b = built(cx, root.exec, root.env, root.rand, file, m, false)
     let code = match b {
         Ok(b) => run_tests(cx, root, o, file, b, start),
