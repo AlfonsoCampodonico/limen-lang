@@ -9,6 +9,7 @@ foreign "drawn" {
     fn drawn_shape(text: Str, len: Int, size: Float, weight: Int, scale: Float, mut out: Bytes, cap: Int, width: Out[Float], up: Out[Float], down: Out[Float]) -> Int
     fn drawn_present(shapes: Bytes, n: Int, ground: Int, more: Int)
     fn drawn_editing(on: Int, text: Str, from: Int, to: Int, x: Float, y: Float, tall: Float)
+    fn drawn_outline(parts: Bytes, len: Int)
     fn drawn_copy(text: Str)
     fn drawn_pointer(bar: Int)
     fn drawn_image(data: Bytes, len: Int, w: Out[Int], h: Out[Int]) -> Int
@@ -85,6 +86,9 @@ pub fn run[S, M](f: Foreign, title: Str, first: S, inbox: Chan[M], view: fn(S) -
     let mut waiting = false
     let mut told: Option[drawn.Editing] = None
     let mut bar = false
+    let mut read = bytes([])
+    let mut reading = false
+    let mut unread = 0
     show(f, mut s, 0.0, ground)
     drawn_present(f, bytes([]), -1, 0, 1)
     waiting = true
@@ -98,6 +102,16 @@ pub fn run[S, M](f: Foreign, title: Str, first: S, inbox: Chan[M], view: fn(S) -
                         waiting = false
                         show(f, mut s, dt, ground)
                         told = tell_field(f, s, told)
+                        // while things move, now and then does
+                        unread = unread + 1
+                        if reading && (!s.busy() || unread >= 15) {
+                            unread = 0
+                            let now = packed(s.outline())
+                            if now != read {
+                                read = now
+                                drawn_outline(f, read, read.len())
+                            }
+                        }
                         last = if s.busy() { x } else { 0.0 }
                     },
                     1 => s.hear(drawn.Pointer(x, y)),
@@ -125,6 +139,13 @@ pub fn run[S, M](f: Foreign, title: Str, first: S, inbox: Chan[M], view: fn(S) -
                     20 => s.hear(drawn.Blink),
                     21 => s.hear(drawn.Escape),
                     22 => s.hear(drawn.Part(x.to_int(), y.to_int())),
+                    23 => {
+                        reading = true
+                        s.hear(drawn.Reading)
+                    },
+                    24 => s.hear(drawn.Click(x.to_int())),
+                    25 => s.hear(drawn.Show(x.to_int())),
+                    26 => s.hear(drawn.Say(x.to_int(), said)),
                     _ => {},
                 },
                 None => {
@@ -160,6 +181,34 @@ fn way(x: Float) -> edit.Way {
         1 => edit.Word,
         _ => edit.Line,
     }
+}
+
+// An outline as the window reads it, each part after the one before: its id,
+// what it is, 1 when it has the keyboard, its place as four Float32, how many
+// bytes its name and its value are, and those.
+fn packed(parts: List[drawn.Part]) -> Bytes {
+    let mut b = bytes([])
+    for p in parts {
+        let at = b.len()
+        b.push_all(bytes_of(0, 36))
+        b.put_u32_le(at, p.id.to_uint32())
+        b.put_u32_le(at + 4, match p.role {
+            Label => 0,
+            Button => 1,
+            Switch(on) => if on { 3 } else { 2 },
+            Entry => 4,
+            Password => 5,
+            Picture => 6,
+        }.to_uint32())
+        b.put_u32_le(at + 8, if p.focused { 1 } else { 0 }.to_uint32())
+        let place: Array[Float32, 4] = [p.x.to_float32(), p.y.to_float32(), p.wide.to_float32(), p.tall.to_float32()]
+        b.put_simd(at + 12, simd(place))
+        b.put_u32_le(at + 28, p.name.len().to_uint32())
+        b.put_u32_le(at + 32, p.value.len().to_uint32())
+        b.push_all(p.name.to_bytes())
+        b.push_all(p.value.to_bytes())
+    }
+    b
 }
 
 // Tells the window what an input method asks about, when it is new.

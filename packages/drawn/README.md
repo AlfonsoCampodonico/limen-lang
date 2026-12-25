@@ -22,4 +22,4 @@ can't on macOS.
 - `demo.lmn`: three switches on cards, and a button that throws them all.
 - `grid.lmn`: Rune's benchmark of 13,000 cells.
 
-Not there yet: Linux and Windows, texts of several lines to type in, right-to-left text, and screen readers.
+Not there yet: Linux and Windows, texts of several lines to type in, and right-to-left text.
