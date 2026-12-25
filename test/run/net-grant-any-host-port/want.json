@@ -1,0 +1,13 @@
+{
+  "kind": "out",
+  "file": "net-grant-any-host-port.lmn",
+  "grants": [
+    "net=*:1",
+    "net=*:53/udp",
+    "listen=*:0"
+  ],
+  "args": [],
+  "stdout": "127.0.0.1:1 yes no\n[::1]:1 yes no\ndb.svc:1 yes no\n127.0.0.1:2 no no\nyes no\nyes no no\nonly *:1 yes\nonly 127.0.0.1:1 yes\nonly *.svc:1 no\nonly * no\nonly 127.0.0.1 no\nonly *:2 no\nyes\n",
+  "stderr": "",
+  "exit": 0
+}

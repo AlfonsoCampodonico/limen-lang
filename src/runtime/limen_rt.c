@@ -2510,10 +2510,10 @@ W_RT void w_init(int argc, char **argv) {
     if (strcmp(argv[i], "--grant") != 0 || i + 1 >= argc) w_usage("unknown argument");
     const char *g = argv[++i];
     if (strncmp(g, "net=", 4) == 0 || strncmp(g, "listen=", 7) == 0) {
-      /* refused as the CLI refuses it (Caps.entry_error) */
+      /* refused as the CLI refuses it (package.host_grant_error) */
       const char *v = strchr(g, '=') + 1;
       char why[600];
-      if (w_entry_error(v, why, sizeof why)) {
+      if (w_entry_error(v, g[0] == 'l', why, sizeof why)) {
         char m[700];
         snprintf(m, sizeof m, "limen: %.*s grant %s", (int)(v - g - 1), g, why);
         w_usage(m);
@@ -2771,30 +2771,49 @@ static size_t w_entry_len(const char *e, bool *udp) {
   *udp = n >= 4 && strcmp(e + n - 4, "/udp") == 0;
   return *udp ? n - 4 : n;
 }
-/* Parse "host", "host:port" or "*" into host and port (-1 = any), and
+/* Whether a host with a `*` in it is one an entry may have: `*` alone, or
+   `*.` before the end of a name (`*.svc`, `*.example.com`). The end is made
+   of labels of letters, digits and `-`; its last one starts with a letter,
+   as an IPv4 address's cannot, so no address ends in it. */
+static bool w_star_ok(const char *h) {
+  if (strcmp(h, "*") == 0) return true;
+  if (h[0] != '*' || h[1] != '.') return false;
+  const char *label = h + 2;
+  for (const char *c = label;; c++) {
+    if (*c == '.' || *c == 0) {
+      if (c == label) return false;
+      if (*c == 0) return *label >= 'a';
+      label = c + 1;
+    } else if (!((*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') || *c == '-')) return false;
+  }
+}
+/* What is wrong with an entry (w_parse_entry). */
+enum { W_ENTRY_OK, W_ENTRY_FORM, W_ENTRY_PORT, W_ENTRY_STAR };
+/* Parse "host", "*.end", or "*", with ":port" after it or not, into host
+   and port (-1 = any), and
    whether the entry is for UDP ("/udp" after it) or TCP. The port
    is what follows the last `:`; a host with a `:` in it is an IPv6 address
    and is kept in brackets, as the requests' hosts are, so `fd00::1:443` and
    `[fd00::1]:443` are the same entry, and `[fd00::1]` and `fd00::abcd` have
-   no port. A port is a decimal number from 0 to 65535, digits alone; false
-   for an entry with anything else there (`-1`, `0x1bb`, ` 443`, nothing) or
-   another `/`, which grants nothing. Mirrors Caps.parse_entry. */
-W_RT bool parse_entry(const char *entry, char *host, size_t hn, int *port, bool *udp) {
+   no port. A port is a decimal number from 0 to 65535, digits alone; an
+   entry with anything else there (`-1`, `0x1bb`, ` 443`, nothing), another
+   `/`, or a `*` elsewhere grants nothing, and what is wrong is returned. */
+static int w_parse_entry(const char *entry, char *host, size_t hn, int *port, bool *udp) {
   size_t n = w_entry_len(entry, udp);
   size_t hl = n;
   *port = -1;
   host[0] = 0;
-  if (n >= hn || memchr(entry, '/', n) || (n == 0 && *udp)) return false;
+  if (n >= hn || memchr(entry, '/', n) || (n == 0 && *udp)) return W_ENTRY_FORM;
   char e[512];
   snprintf(e, sizeof e, "%.*s", (int)n, entry);
   if (n > 0 && e[0] == '[') {
     const char *rb = strchr(e, ']');
-    if (!rb) return false;
+    if (!rb) return W_ENTRY_PORT;
     size_t k = (size_t)(rb - e);
     if (k + 1 < n) {
-      if (e[k + 1] != ':') return false;
+      if (e[k + 1] != ':') return W_ENTRY_PORT;
       int p = grant_port(e + k + 2, n - k - 2);
-      if (p < 0) return false;
+      if (p < 0) return W_ENTRY_PORT;
       *port = p;
       hl = k + 1;
     }
@@ -2813,33 +2832,48 @@ W_RT bool parse_entry(const char *entry, char *host, size_t hn, int *port, bool 
           if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F'))) hex = false;
           if (ch < '0' || ch > '9') digits = false;
         }
-        if (!(hex && !digits && memchr(e, ':', (size_t)(c - e)))) return false;
+        if (!(hex && !digits && memchr(e, ':', (size_t)(c - e)))) return W_ENTRY_PORT;
       }
     }
   }
   if (hl > 0 && e[0] != '[' && memchr(e, ':', hl)) snprintf(host, hn, "[%.*s]", (int)hl, e);
   else snprintf(host, hn, "%.*s", (int)hl, e);
   lower_ascii(host);
-  return true;
+  return strchr(host, '*') && !w_star_ok(host) ? W_ENTRY_STAR : W_ENTRY_OK;
 }
-/* Why e is refused as a net or listen grant, in m; false if it is not. The
-   compilers say the same (Caps.entry_error, host_grant_error). */
-W_RT bool w_entry_error(const char *e, char *m, size_t mn) {
+W_RT bool parse_entry(const char *entry, char *host, size_t hn, int *port, bool *udp) {
+  return w_parse_entry(entry, host, hn, port, udp) == W_ENTRY_OK;
+}
+/* Why e is refused as a net grant, or as a listen one, in m; false if it is
+   not. The compiler says the same (package.host_grant_error). */
+W_RT bool w_entry_error(const char *e, bool listen, char *m, size_t mn) {
   char h[512]; int p; bool udp;
-  if (parse_entry(e, h, sizeof h, &p, &udp)) return false;
-  size_t n = w_entry_len(e, &udp);
-  if (n == 0 || memchr(e, '/', n)) snprintf(m, mn, "`%s`: write HOST, HOST:PORT or *, with /udp after it for UDP", e);
-  else snprintf(m, mn, "`%s`: a port is a decimal number from 0 to 65535", e);
-  return true;
+  switch (w_parse_entry(e, h, sizeof h, &p, &udp)) {
+    case W_ENTRY_OK:
+      if (!listen || strncmp(h, "*.", 2) != 0) return false;
+      snprintf(m, mn, "`%s`: a program listens on an address, or on any with *, not on the end of a name", e);
+      return true;
+    case W_ENTRY_FORM: snprintf(m, mn, "`%s`: write HOST, HOST:PORT or *, with /udp after it for UDP", e); return true;
+    case W_ENTRY_STAR: snprintf(m, mn, "`%s`: `*` stands alone, or for the start of a name, as in *.example.com", e); return true;
+    default: snprintf(m, mn, "`%s`: a port is a decimal number from 0 to 65535", e); return true;
+  }
+}
+/* Whether an entry's host g covers host, which may be an entry's too
+   (Cap_net_only): `*` is every host, and `*.svc` every name with something
+   before `.svc`, `*.shop.svc` included. */
+static bool w_host_covers(const char *g, const char *host) {
+  if (strcmp(g, "*") == 0 || strcmp(g, host) == 0) return true;
+  if (g[0] != '*') return false;
+  size_t n = strlen(g + 1), hn = strlen(host);
+  return hn > n && host[0] != '.' && strcmp(host + hn - n, g + 1) == 0;
 }
 /* Whether an entry covers host:port (or, with port -1, every port of host),
-   over UDP or over TCP. `*` is every host and port of its protocol. */
+   over UDP or over TCP. */
 static bool w_permits(WCap *n, const char *host, int port, bool udp) {
   for (int i = 0; i < n->nhosts; i++) {
     char h[512]; int p; bool u;
     if (!parse_entry(n->hosts[i], h, sizeof h, &p, &u) || u != udp) continue;
-    if (p < 0 && strcmp(h, "*") == 0) return true;
-    if (strcmp(h, host) == 0 && (p < 0 || p == port)) return true;
+    if ((p < 0 || p == port) && w_host_covers(h, host)) return true;
   }
   return false;
 }

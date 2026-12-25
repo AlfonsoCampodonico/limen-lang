@@ -1,0 +1,11 @@
+{
+  "kind": "out",
+  "file": "net-grant-name-end.lmn",
+  "grants": [
+    "net=*.svc:1"
+  ],
+  "args": [],
+  "stdout": "db.shop.svc:1 yes\ndb.svc:1 yes\nDB.SVC:1 yes\n127.0.0.1.svc:1 yes\ndb.shop.svc:2 no\nsvc:1 no\n.svc:1 no\nxsvc:1 no\ndb.svc.:1 no\ndb.svc.evil.test:1 no\n127.0.0.1:1 no\n[::1]:1 no\ntrue true\nErr(Denied(\"net: db.svc:2 is not granted\"))\nonly *.svc:1 yes\nonly *.shop.svc:1 yes\nonly db.shop.svc:1 yes\nonly *.svc no\nonly *:1 no\nonly * no\nonly *.test:1 no\nonly *svc:1 no\nonly *.shop.svc:2 no\nonly *.svc:1/udp no\nno no\n",
+  "stderr": "",
+  "exit": 0
+}

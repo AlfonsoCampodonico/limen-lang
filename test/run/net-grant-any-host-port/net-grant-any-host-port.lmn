@@ -1,0 +1,21 @@
+// `*:PORT` is any host on one port, for `net` and `listen`, TCP or UDP.
+fn may[T](r: Result[T, IoError]) -> Str {
+    match r {
+        Err(Denied(_)) => "no",
+        _ => "yes",
+    }
+}
+
+fn main(root: Root) {
+    let (out, net, listen) = (root.stdout, root.net, root.listen)
+    for a in ["127.0.0.1:1", "[::1]:1", "db.svc:1", "127.0.0.1:2"] {
+        out.print("{a} {may(net.connect(a))} {may(net.udp(a))}")
+    }
+    out.print("{may(net.udp("127.0.0.1:53"))} {may(net.connect("127.0.0.1:53"))}")
+    out.print("{may(listen.on("127.0.0.1:0"))} {may(listen.on("127.0.0.1:1"))} {may(listen.udp("127.0.0.1:0"))}")
+    let at = "127.0.0.1:1"
+    for o in ["*:1", "127.0.0.1:1", "*.svc:1", "*", "127.0.0.1", "*:2"] {
+        out.print("only {o} {may(net.only(o).connect(at))}")
+    }
+    out.print("{may(net.only("*.svc:1").connect("db.svc:1"))}")
+}
