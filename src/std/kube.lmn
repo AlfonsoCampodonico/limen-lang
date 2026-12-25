@@ -71,6 +71,9 @@ pub struct Client {
     token: secret.Secret[Str],
     // the token file's modified time when `token` was read
     token_ms: Int[ms],
+    // what `operate` keeps in memory, and whether to read past it
+    stores: List[Store],
+    live: Bool,
 }
 
 // The client of a kubeconfig whose user gets its credentials from an exec
@@ -180,7 +183,7 @@ pub fn in_cluster(fs: Fs, env: Env, net: Net) -> Result[Client, IoError] {
     let ns = (read_account(fs, "namespace")?).trim()
     let addr = if host.contains(":") { "[{host}]:{port}" } else { "{host}:{port}" }
     let net = trusting.only(addr)
-    Ok(Client { net, conns: http.client(net), base: "https://{addr}", ns, token_file: Some(file), token, token_ms })
+    Ok(Client { net, conns: http.client(net), base: "https://{addr}", ns, token_file: Some(file), token, token_ms, stores: [], live: false })
 }
 
 // The client through `kubectl proxy` (or any API server that needs no
@@ -188,7 +191,7 @@ pub fn in_cluster(fs: Fs, env: Env, net: Net) -> Result[Client, IoError] {
 // "default".
 pub fn proxy(net: Net, base: Str) -> Client {
     let b = if base.ends_with("/") { base.slice(0, base.len() - 1) } else { base }
-    Client { net, conns: http.client(net), base: b, ns: "default", token_file: None, token: secret.hide(""), token_ms: 0ms }
+    Client { net, conns: http.client(net), base: b, ns: "default", token_file: None, token: secret.hide(""), token_ms: 0ms, stores: [], live: false }
 }
 
 // A kubeconfig, as much of it as the client reads.
@@ -447,7 +450,7 @@ fn load_config(fs: Fs, file: Str, context: Str, net: Net, runner: Option[Runner]
     let base = if prefix.ends_with("/") { prefix.slice(0, prefix.len() - 1) } else { prefix }
     let ns = given(ctx.namespace) ?? "default"
     let net = c.net.only(hostport)
-    Ok((Client { net, conns: http.client(net), base: "https://{hostport}{base}", ns, token_file: c.token_file, token: c.token, token_ms: c.token_ms }, c.plugin))
+    Ok((Client { net, conns: http.client(net), base: "https://{hostport}{base}", ns, token_file: c.token_file, token: c.token, token_ms: c.token_ms, stores: [], live: false }, c.plugin))
 }
 
 // The user's credentials: `net` presenting its client certificate, if it
@@ -646,7 +649,9 @@ fn ask(self: Client, method: Str, path: Str, headers: List[http.Header], body: S
 }
 
 fn send(mut self: Client, method: Str, path: Str, content_type: Str, body: Str) -> Result[(Int, json.Value), IoError] {
-    answer(method, path, self.request(method, path, content_type, body)?)
+    let a = answer(method, path, self.request(method, path, content_type, body)?)?
+    tell_stores(self, method, path, a.0, a.1)
+    Ok(a)
 }
 
 fn answer(method: Str, path: Str, r: http.Response) -> Result[(Int, json.Value), IoError] {
@@ -897,7 +902,9 @@ fn send(mut self: ExecClient, method: Str, path: Str, content_type: Str, body: S
     if r.status == 401 && self.again()? {
         r = self.client.request(method, path, content_type, body)?
     }
-    answer(method, path, r)
+    let a = answer(method, path, r)?
+    tell_stores(self.client, method, path, a.0, a.1)
+    Ok(a)
 }
 
 // As for `Client`.
@@ -1096,12 +1103,14 @@ pub struct Cursor {
     path: Str,
     page: Int,
     version: Str,
+    // whether `follow` returns when it is time to list, for `fill` to do it
+    fills: Bool,
 }
 
 // A cursor for the collection at `path`, before its first list. `page` is
 // how many objects each page of a list asks for.
 pub fn cursor(path: Str, page: Int = 500) -> Cursor {
-    Cursor { path, page, version: "" }
+    Cursor { path, page, version: "", fills: false }
 }
 
 // The resourceVersion seen up to, "" before the first list or when the
@@ -1170,6 +1179,9 @@ fn watched_again(c: Cursor, w: Watch) -> Result[Bool, IoError] {
 pub fn follow(mut self: Client, mut c: Cursor, f: fn(Change) -> Bool) -> Result[(), IoError] {
     let going = shared(true)
     while true {
+        if c.version == "" && c.fills {
+            return Ok(())
+        }
         if c.version == "" {
             let (code, v) = self.list_all(c.path, c.page)?
             let (change, version) = listed(c, code, v)?
@@ -1254,6 +1266,9 @@ pub fn list_all(mut self: ExecClient, path: Str, page: Int = 500) -> Result[(Int
 pub fn follow(mut self: ExecClient, mut c: Cursor, f: fn(Change) -> Bool) -> Result[(), IoError] {
     let going = shared(true)
     while true {
+        if c.version == "" && c.fills {
+            return Ok(())
+        }
         if c.version == "" {
             let (code, v) = self.list_all(c.path, c.page)?
             let (change, version) = listed(c, code, v)?
@@ -1441,15 +1456,36 @@ pub fn message(self: Error) -> Str {
 // which both have.
 interface Api {
     fn get(mut self, path: Str) -> Result[(Int, json.Value), IoError]
+    fn list(mut self, path: Str) -> Result[(Int, json.Value), IoError]
     fn list_all(mut self, path: Str, page: Int) -> Result[(Int, json.Value), IoError]
     fn create(mut self, path: Str, manager: Str, body: json.Value) -> Result[(Int, json.Value), IoError]
     fn apply(mut self, path: Str, manager: Str, body: json.Value) -> Result[(Int, json.Value), IoError]
     fn patch(mut self, path: Str, manager: Str, body: json.Value) -> Result[(Int, json.Value), IoError]
     fn delete(mut self, path: Str, uid: Option[Str]) -> Result[(Int, json.Value), IoError]
     fn replace(mut self, path: Str, manager: Str, body: json.Value) -> Result[(Int, json.Value), IoError]
+    fn follow(mut self, mut c: Cursor, f: fn(Change) -> Bool) -> Result[(), IoError]
     fn keep_following(mut self, mut c: Cursor, clock: Clock, rand: Rand, report: fn(Str), f: fn(Change) -> Bool, base_ms: Int[ms], max_ms: Int[ms])
     fn wait_to_lead(mut self, mut lease: Lease, clock: Clock, stop: Chan[()], report: fn(Str)) -> Bool
     fn keep_leading(mut self, mut lease: Lease, clock: Clock, stop: Chan[()], report: fn(Str)) -> Result[(), IoError]
+    // the `Client` it is or holds, for its cache
+    fn base(self) -> Client
+    fn keep(mut self, stores: List[Store])
+}
+
+fn base(self: Client) -> Client {
+    self
+}
+
+fn base(self: ExecClient) -> Client {
+    self.client
+}
+
+fn keep(mut self: Client, stores: List[Store]) {
+    self.stores = stores
+}
+
+fn keep(mut self: ExecClient, stores: List[Store]) {
+    self.client.stores = stores
 }
 
 fn said(r: Result[(Int, json.Value), IoError]) -> Result[json.Value, Error] {
@@ -1492,19 +1528,37 @@ fn path_of[T](c: Collection[T], v: json.Value) -> Result[Str, Error] {
 }
 
 fn read_from[A: Api, T](mut api: A, c: Collection[T], name: Str) -> Result[Option[T], Error] {
-    match found(api.get(object_path(c, "", name)?))? {
+    let path = object_path(c, "", name)?
+    let there = match kept_one(api.base(), c, name) {
+        Some(kept) => kept,
+        None => found(api.get(path))?,
+    }
+    match there {
         Some(v) => Ok(Some(typed(c, v)?)),
         None => Ok(None),
     }
 }
 
-fn all_from[A: Api, T](mut api: A, c: Collection[T]) -> Result[List[T], Error] {
-    let v = said(api.list_all(c.path(), 500))?
+fn all_from[A: Api, T](mut api: A, c: Collection[T], owner: Option[Owner]) -> Result[List[T], Error] {
+    let items = match kept_all(api.base(), c, owner) {
+        Some(kept) => kept,
+        None => (said(api.list_all(c.path(), 500))?).get("items").flat_map(|l| l.as_list()) ?? [],
+    }
     let mut out: List[T] = []
-    for x in v.get("items").flat_map(|l| l.as_list()) ?? [] {
-        out.push(typed(c, x)?)
+    for x in items {
+        if belongs(x, owner) {
+            out.push(typed(c, x)?)
+        }
     }
     Ok(out)
+}
+
+// Whether `owner` is one of the owners of `v`, or none is asked for.
+fn belongs(v: json.Value, owner: Option[Owner]) -> Bool {
+    match owner {
+        Some(o) => owners(v).any(|r| str_in(r, "uid") == o.uid),
+        None => true,
+    }
 }
 
 // The object others belong to (`owner`): Kubernetes deletes them with it.
@@ -1549,7 +1603,13 @@ fn put_to[A: Api, T](mut api: A, c: Collection[T], manager: Str, x: T, owner: Op
             if o.uid == "" {
                 return Err(Mismatch("kube: the owner {o.kind} {o.name} has no uid: read it first"))
             }
-            if let Some(there) = found(api.get(path))? && !owners(there).any(|r| str_in(r, "uid") == o.uid) {
+            // the cache is enough when it says the object is this owner's; if
+            // not, the object may be new, so the API server is asked
+            let known = match kept_at(api.base(), c, v) {
+                Some(there) => belongs(there, owner),
+                None => false,
+            }
+            if !known && let Some(there) = found(api.get(path))? && !belongs(there, owner) {
                 return Err(NotOwned("the {c.kind} {list_meta(v, "name")} exists and does not belong to the {o.kind} {o.name}"))
             }
             let mine = json.Obj([
@@ -1703,9 +1763,10 @@ pub fn read[T](mut self: Client, c: Collection[T], name: Str) -> Result[Option[T
     read_from(mut self, c, name)
 }
 
-// Every object of `c`, read page by page (`list_all`).
-pub fn all[T](mut self: Client, c: Collection[T]) -> Result[List[T], Error] {
-    all_from(mut self, c)
+// Every object of `c`, read page by page (`list_all`); with an `owner`, those
+// that belong to it.
+pub fn all[T](mut self: Client, c: Collection[T], owner: Option[Owner] = None) -> Result[List[T], Error] {
+    all_from(mut self, c, owner)
 }
 
 // Make `x` as given, by server-side apply (`apply`): it is made when it is
@@ -1772,8 +1833,8 @@ pub fn read[T](mut self: ExecClient, c: Collection[T], name: Str) -> Result[Opti
     read_from(mut self, c, name)
 }
 
-pub fn all[T](mut self: ExecClient, c: Collection[T]) -> Result[List[T], Error] {
-    all_from(mut self, c)
+pub fn all[T](mut self: ExecClient, c: Collection[T], owner: Option[Owner] = None) -> Result[List[T], Error] {
+    all_from(mut self, c, owner)
 }
 
 pub fn put[T](mut self: ExecClient, c: Collection[T], manager: Str, x: T, owner: Option[Owner] = None) -> Result[T, Error] {
@@ -2473,6 +2534,420 @@ fn finish(mut ks: Keys, key: Str, o: Outcome, now: Int[ms], base_ms: Int[ms], ma
     }
 }
 
+// ---------- the cache ----------
+//
+// `operate` keeps the objects of a watch that is `cached` in memory, and the
+// typed reads of the client it gives `sync` look there first. An object is
+// kept as JSON text, a tenth of what it takes as a struct, and decoded each
+// time it is read.
+//
+// Two things write to it: the watch, and the client's own requests, whose
+// answers hold the object as it is then, so that `sync` reads what it wrote
+// before the watch tells of it. What came last is told by the
+// resourceVersion, a number that grows with every change to a kind.
+
+// One object as kept, and what it is looked for by.
+struct Entry {
+    uid: Str,
+    version: Int,
+    labels: List[(Str, Str)],
+    // the uids of its owners
+    owners: List[Str],
+    text: Str,
+}
+
+// What is kept of one collection. The maps are split in parts, since a
+// change copies the part it is in.
+struct Seen {
+    // the version it is in step with; -1 before the first list
+    version: Int,
+    // by "namespace/name", or "name"
+    parts: List[Map[Str, Entry]],
+    // by an owner's uid, the keys of what it owns
+    owned: List[Map[Str, List[Str]]],
+    // the uids of what this program deleted and the watch has not yet told of
+    gone: List[Str],
+}
+
+fn seen_parts() -> Int {
+    256
+}
+
+fn nothing_seen(version: Int) -> Seen {
+    let mut parts: List[Map[Str, Entry]] = []
+    let mut owned: List[Map[Str, List[Str]]] = []
+    for _ in 0..<seen_parts() {
+        parts.push(map())
+        owned.push(map())
+    }
+    Seen { version, parts, owned, gone: [] }
+}
+
+fn part_of(key: Str) -> Int {
+    let mut h = 0
+    let bs = key.to_bytes()
+    for i in 0..<bs.len() {
+        h = (h * 31 + bs[i]) % 65521
+    }
+    h % seen_parts()
+}
+
+fn entry(self: Seen, key: Str) -> Option[Entry] {
+    self.parts[part_of(key)].get(key)
+}
+
+fn owned_keys(self: Seen, uid: Str) -> List[Str] {
+    self.owned[part_of(uid)].get(uid) ?? []
+}
+
+fn take_out(mut self: Seen, key: Str) {
+    let e = self.entry(key) ?? { return }
+    self.parts[part_of(key)].remove(key)
+    for uid in e.owners {
+        let left = self.owned_keys(uid).filter(|k| k != key)
+        if left.is_empty() {
+            self.owned[part_of(uid)].remove(uid)
+        } else {
+            self.owned[part_of(uid)][uid] = left
+        }
+    }
+}
+
+fn put_in(mut self: Seen, key: Str, e: Entry) {
+    let before = self.entry(key).map(|x| x.owners) ?? []
+    if before != e.owners {
+        self.take_out(key)
+        for uid in e.owners {
+            self.owned[part_of(uid)][uid] = self.owned_keys(uid) + [key]
+        }
+    }
+    self.parts[part_of(key)][key] = e
+}
+
+// The key of an object, and the object as kept: without its managedFields,
+// which only the server uses. None for one without a version that is a
+// number.
+fn entry_of(v: json.Value) -> Option[(Str, Entry)] {
+    let version = list_meta(v, "resourceVersion").parse_int()?
+    let meta = v.get("metadata") ?? json.Obj([])
+    let text = json.stringify(match meta {
+        json.Obj(fields) => with_member(v, "metadata", json.Obj(fields.filter(|f| f.key != "managedFields"))),
+        _ => v,
+    })
+    Some((key_of(list_meta(v, "namespace"), list_meta(v, "name")), Entry { uid: list_meta(v, "uid"), version, labels: labels_of(v), owners: owners(v).map(|r| str_in(r, "uid")), text }))
+}
+
+fn key_of(namespace: Str, name: Str) -> Str {
+    if namespace == "" { name } else { "{namespace}/{name}" }
+}
+
+// The object of an ADDED or a MODIFIED event.
+fn told_of(s: Seen, key: Str, e: Entry) -> Seen {
+    let mut s = s
+    s.version = s.version.max(e.version)
+    let newer = match s.entry(key) {
+        Some(there) => there.version < e.version,
+        None => true,
+    }
+    if newer && !s.gone.contains(e.uid) {
+        s.put_in(key, e)
+    }
+    s
+}
+
+// The object of a DELETED event, at the version it went.
+fn told_gone(s: Seen, key: Str, e: Entry) -> Seen {
+    let mut s = s
+    s.version = s.version.max(e.version)
+    s.gone = s.gone.filter(|uid| uid != e.uid)
+    if let Some(there) = s.entry(key) && there.version <= e.version {
+        s.take_out(key)
+    }
+    s
+}
+
+// The object in the answer to a write. The watch has told of everything up to
+// `s.version`, so an answer from before that, late, says nothing new: the
+// object may be gone since. `ours` is whether it is one of the collection.
+fn wrote(s: Seen, key: Str, e: Entry, ours: Bool) -> Seen {
+    if s.version < 0 || e.version <= s.version || s.gone.contains(e.uid) {
+        return s
+    }
+    let newer = match s.entry(key) {
+        Some(there) => there.version < e.version,
+        None => true,
+    }
+    let mut s = s
+    if newer && ours {
+        s.put_in(key, e)
+    } else if newer {
+        s.take_out(key)
+    }
+    s
+}
+
+// This program deleted the object with this uid: events from before may still
+// come, and the last will be DELETED. With "" it is the one that is there.
+fn removed(s: Seen, key: Str, uid: Str) -> Seen {
+    let there = s.entry(key) ?? { return s }
+    if uid != "" && there.uid != uid {
+        return s
+    }
+    let mut s = s
+    s.gone.push(there.uid)
+    s.take_out(key)
+    s
+}
+
+// What a new list came to, `fresh`, in place of `s`, but for what this program
+// has written since the list was read.
+fn listed_again(s: Seen, fresh: Seen) -> Seen {
+    let mut out = fresh
+    for part in s.parts {
+        for (key, e) in part.entries() {
+            if e.version > fresh.version {
+                out = told_of(out, key, e)
+            }
+        }
+    }
+    out.version = fresh.version
+    // deleted since the list was read: its DELETED is still to come
+    if !s.gone.is_empty() {
+        for part in fresh.parts {
+            for (key, e) in part.entries() {
+                if s.gone.contains(e.uid) {
+                    out.gone.push(e.uid)
+                    out.take_out(key)
+                }
+            }
+        }
+    }
+    out
+}
+
+// A collection in the cache. Copies of it share what is kept.
+struct Store {
+    api: Str,
+    plural: Str,
+    // "" for all of them
+    namespace: Str,
+    labels: Str,
+    seen: fn() -> Seen,
+    change: fn(fn(Seen) -> Seen) -> Seen,
+}
+
+fn new_store(w: Watched) -> Store {
+    let kept = shared(nothing_seen(-1))
+    Store { api: w.api, plural: w.plural, namespace: w.namespace, labels: w.labels, seen: || kept.get(), change: |f| kept.update(|s| f(s)) }
+}
+
+// Whether the labels fit a selector.
+fn fits(selector: Str, labels: List[(Str, Str)]) -> Result[Bool, Str] {
+    for part in requirements(selector) {
+        if !label_rule(part)?(labels) {
+            return Ok(false)
+        }
+    }
+    Ok(true)
+}
+
+// The store that has all of `c` in `namespace`, once it has been filled.
+fn store_of[T](k: Client, c: Collection[T], namespace: Str) -> Option[(Store, Seen)] {
+    if k.live {
+        return None
+    }
+    for s in k.stores {
+        let there = s.api == c.api && s.plural == c.plural && (s.namespace == "" || s.namespace == namespace)
+        if there && (s.labels == "" || s.labels == c.labels || c.labels.starts_with(s.labels + ",")) {
+            let now = (s.seen)()
+            if now.version >= 0 {
+                return Some((s, now))
+            }
+        }
+    }
+    None
+}
+
+// The object `name` of `c` from the cache: None when the cache does not have
+// the collection, Some(None) when there is no such object.
+fn kept_one[T](k: Client, c: Collection[T], name: Str) -> Option[Option[json.Value]] {
+    let (_, now) = store_of(k, { c with labels: "" }, c.namespace)?
+    match now.entry(key_of(c.namespace, name)) {
+        Some(e) => Some(Some(json.parse(e.text).ok()?)),
+        None => Some(None),
+    }
+}
+
+// The object `v` of `c`, as the cache has it.
+fn kept_at[T](k: Client, c: Collection[T], v: json.Value) -> Option[json.Value] {
+    let namespace = if c.namespace == "" { list_meta(v, "namespace") } else { c.namespace }
+    kept_one(k, { c with namespace: namespace }, list_meta(v, "name"))?
+}
+
+// The objects of `c` from the cache, of one owner if it is given, by
+// namespace and name as the API server gives them.
+fn kept_all[T](k: Client, c: Collection[T], owner: Option[Owner]) -> Option[List[json.Value]] {
+    let (_, now) = store_of(k, c, c.namespace)?
+    let start = if c.namespace == "" { "" } else { c.namespace + "/" }
+    let mut found: List[(Str, Str)] = []
+    let mut look: List[(Str, Entry)] = []
+    match owner {
+        Some(o) => {
+            for key in now.owned_keys(o.uid) {
+                if let Some(e) = now.entry(key) {
+                    look.push((key, e))
+                }
+            }
+        },
+        None => {
+            for part in now.parts {
+                for e in part.entries() {
+                    look.push(e)
+                }
+            }
+        },
+    }
+    for (key, e) in look {
+        if key.starts_with(start) && fits(c.labels, e.labels).ok()? {
+            found.push((key, e.text))
+        }
+    }
+    let mut out: List[json.Value] = []
+    for (_, text) in found.sort_by(|x| x.0) {
+        out.push(json.parse(text).ok()?)
+    }
+    Some(out)
+}
+
+// Tell the cache what the answer to a write says: the object as it is now, or
+// that it is gone.
+fn tell_stores(k: Client, method: Str, path: Str, code: Int, v: json.Value) {
+    if k.stores.is_empty() || method == "GET" || code >= 300 {
+        return
+    }
+    let (path, _) = cut_at(path, "?") ?? (path, "")
+    let p = place_in(path) ?? { return }
+    if p.sub != "" && p.sub != "status" {
+        return
+    }
+    let api = if p.api_group == "" { p.version } else { "{p.api_group}/{p.version}" }
+    let went = method == "DELETE" && !deleting(v)
+    let uid = if list_meta(v, "uid") != "" { list_meta(v, "uid") } else { v.get("details").map(|d| str_in(d, "uid")) ?? "" }
+    let made = entry_of(v)
+    for s in k.stores {
+        if s.api != api || s.plural != p.plural || (s.namespace != "" && s.namespace != p.namespace) {
+            continue
+        }
+        if went {
+            let _ = (s.change)(|now| removed(now, key_of(p.namespace, p.name), uid))
+        } else if let Some((key, e)) = made {
+            let ours = fits(s.labels, e.labels) ?? true
+            let _ = (s.change)(|now| wrote(now, key, e, ours))
+        }
+    }
+}
+
+// Fill the store with the collection at `path` and keep it in step, handing on
+// each change once the store has it, for good. A list is read a page at a
+// time and kept as text, so a big collection is never in memory whole as
+// JSON values. What an old list had and a new one has not is handed on as
+// deleted. `ready` is called after the first list.
+fn keep_filled[A: Api](mut api: A, path: Str, store: Store, clock: Clock, rand: Rand, report: fn(Str), send: fn(Change), ready: fn()) {
+    let mut at = { cursor(path) with fills: true }
+    let mut filled = false
+    let mut failed = 0
+    while true {
+        let start = clock.now_ms()
+        let r = if at.version == "" {
+            fill(mut api, path, store, send).map(|v| Some(v))
+        } else {
+            api.follow(mut at, |change| {
+                keep_change(store, change)
+                send(change)
+                true
+            }).map(|_| None)
+        }
+        match r {
+            Ok(Some(v)) => {
+                at.version = v
+                if !filled {
+                    filled = true
+                    ready()
+                }
+            },
+            Ok(None) => (),
+            Err(e) => {
+                if clock.now_ms() - start > 30s {
+                    failed = 0
+                }
+                wait_again(clock, rand, report, path, e, failed, 1s, 30s)
+                failed = failed + 1
+            },
+        }
+    }
+}
+
+fn keep_change(store: Store, change: Change) {
+    match change {
+        Listed(_) => (),
+        Added(v) | Modified(v) => if let Some((key, e)) = entry_of(v) {
+            let _ = (store.change)(|s| told_of(s, key, e))
+        },
+        Deleted(v) => if let Some((key, e)) = entry_of(v) {
+            let _ = (store.change)(|s| told_gone(s, key, e))
+        },
+    }
+}
+
+// Read the collection at `path` into the store: the version it was read at.
+fn fill[A: Api](mut api: A, path: Str, store: Store, send: fn(Change)) -> Result[Str, IoError] {
+    let mut fresh = nothing_seen(-1)
+    let mut token = ""
+    let mut tries = 0
+    while true {
+        let (code, v) = api.list(page_path(path, 500, token))?
+        if code == 410 && token != "" && tries < 2 {
+            // the list changed too much since its first page
+            tries = tries + 1
+            token = ""
+            fresh = nothing_seen(-1)
+            continue
+        }
+        if code >= 300 {
+            let message = status_message(v)
+            return Err(Failed(if message == "" { "kube: GET {path}: {code}" } else { "kube: GET {path}: {code} {message}" }))
+        }
+        for x in v.get("items").flat_map(|i| i.as_list()) ?? [] {
+            let (key, e) = entry_of(x) ?? { return Err(Failed("kube: GET {path}: an object whose resourceVersion is not a number cannot be cached")) }
+            fresh.put_in(key, e)
+        }
+        token = next_token(v)
+        if token == "" {
+            let version = list_meta(v, "resourceVersion")
+            fresh.version = version.parse_int() ?? { return Err(Failed("kube: GET {path}: the list's resourceVersion is not a number")) }
+            let before = (store.seen)()
+            let list = fresh
+            let now = (store.change)(|s| listed_again(s, list))
+            for part in before.parts {
+                for (key, e) in part.entries() {
+                    if now.entry(key).is_none() && let Ok(x) = json.parse(e.text) {
+                        send(Deleted(x))
+                    }
+                }
+            }
+            for part in now.parts {
+                for (_, e) in part.entries() {
+                    if let Ok(x) = json.parse(e.text) {
+                        send(Added(x))
+                    }
+                }
+            }
+            return Ok(version)
+        }
+    }
+    Err(Failed("kube: GET {path}"))
+}
+
 // ---------- a whole operator ----------
 
 // A collection that `operate` follows.
@@ -2480,17 +2955,54 @@ pub struct Watched {
     path: Str,
     // the kind whose objects its own belong to, "" for a collection of them
     owner: Str,
+    // whether a change is about any object to sync
+    syncs: Bool,
+    // whether the objects are kept in memory
+    keeps: Bool,
+    api: Str,
+    plural: Str,
+    namespace: Str,
+    labels: Str,
+}
+
+fn watched[T](c: Collection[T], owner: Str) -> Watched {
+    let namespace = if c.namespaced { c.namespace } else { "" }
+    Watched { path: c.path(), owner, syncs: true, keeps: false, api: c.api, plural: c.plural, namespace, labels: c.labels }
 }
 
 // The operator's own kind: a change is about the object that changed.
 pub fn watch[T](c: Collection[T]) -> Watched {
-    Watched { path: c.path(), owner: "" }
+    watched(c, "")
 }
 
 // A kind the operator makes: a change is about the object of the kind
 // `owner` that the changed one belongs to.
 pub fn owned[T](c: Collection[T], owner: Str) -> Watched {
-    Watched { path: c.path(), owner }
+    watched(c, owner)
+}
+
+// Keep the objects of this watch in memory. In `sync`, `k.read` and `k.all` of
+// them then ask the API server nothing. They give an object as this program
+// wrote it, or as the watch last told of it: a change by somebody else is
+// there a moment after it is made, and starts a `sync` then.
+// `k.live().read(...)` asks the API server.
+pub fn cached(self: Watched) -> Watched {
+    { self with keeps: true }
+}
+
+// Objects to keep in memory for `sync` to read, whose changes start none.
+pub fn cached[T](c: Collection[T]) -> Watched {
+    { watched(c, "") with syncs: false, keeps: true }
+}
+
+// The same client, whose reads all go to the API server and not to what
+// `operate` keeps in memory.
+pub fn live(self: Client) -> Client {
+    { self with live: true }
+}
+
+pub fn live(self: ExecClient) -> ExecClient {
+    { self with client: self.client.live() }
 }
 
 // Run an operator until `stop` closes: follow `watches` and have `sync` bring
@@ -2545,6 +3057,14 @@ fn operate_by[A: Api](client: A, watches: List[Watched], clock: Clock, rand: Ran
     let cut: Chan[()] = channel(0)     // the work did not end in time
     let ended: Shared[Result[(), IoError]] = shared(Ok(()))
     let ours = held
+    let kept = watches.map(|w| if w.keeps { Some(new_store(w)) } else { None })
+    let mut reader = client
+    reader.keep(kept.flat_map(|s| match s {
+        Some(s) => [s],
+        None => [],
+    }))
+    let reader = reader
+    let filled: Chan[()] = channel(0)  // every cache has its first list
     let _ = group g interleaved {
         g.go(|| {
             select {
@@ -2572,8 +3092,14 @@ fn operate_by[A: Api](client: A, watches: List[Watched], clock: Clock, rand: Ran
         g.go(|| {
             let keys: Chan[Str] = channel(256)
             let _ = group w interleaved until cut.recv() {
-                w.go(|| follow_all(client, watches, keys, clock, rand, halt, report))
-                w.go(|| work(clock, keys, halt, workers, |key, _| sync_key(client, key, report, sync), max_ms: max_ms))
+                w.go(|| follow_all(client, watches, kept, filled, keys, clock, rand, halt, report))
+                w.go(|| work(clock, keys, halt, workers, |key, _| {
+                    let go = select {
+                        filled.recv() => true,
+                        halt.recv() => false,
+                    }
+                    if go { sync_key(reader, key, report, sync) } else { Retry }
+                }, max_ms: max_ms))
             }
             worked.close()
         })
@@ -2581,18 +3107,34 @@ fn operate_by[A: Api](client: A, watches: List[Watched], clock: Clock, rand: Ran
     ended.get()
 }
 
-fn follow_all[A: Api](client: A, watches: List[Watched], keys: Chan[Str], clock: Clock, rand: Rand, halt: Chan[()], report: fn(Str)) {
+fn follow_all[A: Api](client: A, watches: List[Watched], kept: List[Option[Store]], filled: Chan[()], keys: Chan[Str], clock: Clock, rand: Rand, halt: Chan[()], report: fn(Str)) {
+    let left = atomic(kept.filter(|s| s.is_some()).len())
+    if left.get() == 0 {
+        filled.close()
+    }
     let _ = group g interleaved until halt.recv() {
-        for w in watches {
+        for (w, store) in watches.zip(kept) {
+            let send = |change: Change| if w.syncs {
+                for key in keys_of(change, w.owner) {
+                    keys.send(key)
+                }
+            }
             g.go(|| {
                 let mut k = client
-                let mut at = cursor(w.path)
-                k.keep_following(mut at, clock, rand, report, |change| {
-                    for key in keys_of(change, w.owner) {
-                        keys.send(key)
-                    }
-                    true
-                }, 1s, 30s)
+                match store {
+                    Some(s) => keep_filled(mut k, w.path, s, clock, rand, report, send, || {
+                        if left.add(-1) == 0 {
+                            filled.close()
+                        }
+                    }),
+                    None => {
+                        let mut at = cursor(w.path)
+                        k.keep_following(mut at, clock, rand, report, |change| {
+                            send(change)
+                            true
+                        }, 1s, 30s)
+                    },
+                }
             })
         }
     }
@@ -2863,7 +3405,8 @@ fn answer_fake(state: Chan[(Cluster, Chan[()])], rules: Option[List[Rule]], r: h
 fn selector(labels: Str, fields: Str) -> Result[fn(json.Value) -> Bool, Str] {
     let mut all: List[fn(json.Value) -> Bool] = []
     for part in requirements(labels) {
-        all.push(label_rule(part)?)
+        let rule = label_rule(part)?
+        all.push(|v| rule(labels_of(v)))
     }
     for part in requirements(fields) {
         let (key, want) = cut_at(part, "=") ?? { return Err("kube.fake: the fieldSelector {part}") }
@@ -2898,8 +3441,15 @@ fn requirements(s: Str) -> List[Str] {
     out
 }
 
-fn label_rule(part: Str) -> Result[fn(json.Value) -> Bool, Str] {
-    let label = |v: json.Value, key: Str| v.get("metadata").flat_map(|m| m.get("labels")).flat_map(|l| l.get(key)).flat_map(|x| x.as_str())
+fn labels_of(v: json.Value) -> List[(Str, Str)] {
+    match v.get("metadata").flat_map(|m| m.get("labels")) {
+        Some(json.Obj(fields)) => fields.map(|f| (f.key, f.value.as_str() ?? "")),
+        _ => [],
+    }
+}
+
+fn label_rule(part: Str) -> Result[fn(List[(Str, Str)]) -> Bool, Str] {
+    let label = |ls: List[(Str, Str)], key: Str| ls.find(|l| l.0 == key).map(|l| l.1)
     if let Some((key, list)) = cut_at(part, "(") {
         let wanted = list.replace(")", "").split(",").map(|w| w.trim())
         return match key.trim().split(" ").filter(|w| w != "") {
@@ -2911,7 +3461,7 @@ fn label_rule(part: Str) -> Result[fn(json.Value) -> Bool, Str] {
                 Some(x) => !wanted.contains(x),
                 None => true,
             }),
-            _ => Err("kube.fake: the labelSelector {part}"),
+            _ => Err("kube: the labelSelector {part}"),
         }
     }
     if let Some((k, x)) = cut_at(part, "!=") {

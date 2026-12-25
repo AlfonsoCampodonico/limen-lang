@@ -16,7 +16,8 @@ do what `deploy.yaml` does, so a rule you forget there fails the test.
 - `main.lmn` is the operator. `plan` says what should exist for an `App`, and
   `sync` brings one in step. `k.operate` calls it for each `App` that changed
   and for each whose Deployment or Service did, tries again what failed, and
-  lets one replica work at a time.
+  lets one replica work at a time. The watches are `cached`, so what `sync`
+  reads of those kinds comes from memory; `k.live()` asks the API server.
 - `deploy.yaml` runs it in a cluster with the permissions it needs. A new kind
   goes in three places: `plan` and `sync`, `watches` in `main`, and the rules
   in `deploy.yaml`.

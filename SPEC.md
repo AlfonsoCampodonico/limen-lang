@@ -4020,7 +4020,7 @@ k.watch("/apis/limen.dev/v1/staticsites", version, |line| ...)?
   | Call | Meaning |
   | --- | --- |
   | `k.read(c, name) -> Option[T]` | the object, or `None` when it is not there |
-  | `k.all(c) -> List[T]` | every one, read page by page as `list_all` does |
+  | `k.all(c, owner: Option[kube.Owner] = None) -> List[T]` | every one, read page by page as `list_all` does; with an `owner`, those with an owner reference to it |
   | `k.put(c, manager, x, owner: Option[kube.Owner] = None) -> T` | make it as `x` says, by server-side apply, and give it as it is then. With `owner: Some(kube.owner(parents, parent))`, where `parent` is an object as read, it gets an owner reference to it, so Kubernetes deletes it with its owner; and when an object of that name is there and does not belong to `parent`, it is left alone and the call fails with `NotOwned`, at the cost of one `get` more |
   | `k.add(c, manager, x) -> T` | create it: `Refused(409, ...)` when the name is taken. With `metadata.generateName` the server makes the name |
   | `k.put_status(c, manager, x) -> ()` | write the status of `x` and nothing else, by server-side apply to `/status`: a field written so before and not in `x` now is removed |
@@ -4041,6 +4041,22 @@ k.watch("/apis/limen.dev/v1/staticsites", version, |line| ...)?
   - With a `lease` it waits to lead before it does anything, and says so to `report`. When `stop` closes, the calls of `sync` under way end first, then the lease is given up, so another replica leads at once, and the result is `Ok`. When the lease is lost, the result is the `Err` of `keep_leading`: nothing new is begun, and a call that takes longer than a fifth of the lease's duration (3 s of 15 s) is cancelled, before another replica can lead. A program ends then, for Kubernetes to start it again. Without a `lease` it works at once, alone.
   - `leading`, a `fn(Bool)`, is given `true` when the work begins, once this replica leads if there is a `lease`, and `false` when `operate` is done, for a gauge: `leading: Some(|now| gauge.set(if now { 1.0 } else { 0.0 }))`. It is not called when `stop` closes before that.
   - `kube.work`, `k.send_keys`, `k.wait_to_lead` and `k.keep_leading` are what it is made of, for an operator that needs another arrangement. `operate` of an `ExecClient` is the same, but for `sync`, which gets a copy of it: `sync: fn(kube.ExecClient, Str, Str) -> Result[kube.Outcome, dyn Error]`.
+- **Objects in memory.** `.cached()` on a watch of `operate` keeps its objects in memory, and `kube.cached(c)` among the watches keeps those of `c` and starts no `sync` when they change:
+
+  ```
+  let watches = [
+      kube.watch(site.sites()).cached(),
+      kube.owned(k8s.deployments(), "Site").cached(),
+      kube.cached(k8s.nodes()),
+  ]
+  ```
+
+  - In `sync`, `k.read`, `k.all` and the look of `k.put` at the owner are then answered from memory, with no request, for the kinds that are kept, whatever namespace, labels or owner is asked for. Any other kind is asked of the API server, and so is a collection wider than the one kept: with `kube.cached(k8s.pods("shop"))`, a read of `k8s.pods("shop")` is from memory and one of `k8s.pods()` is not.
+  - `sync` reads what it wrote: the answer to a write of its client is in memory before the call returns. What others change arrives with the watch, a moment later, and starts another `sync` when the collection is one whose changes do. A write that must not go by an old object is refused by the API server with a 409, as always (`k.hold`, `k.replace`, `k.remove`).
+  - `k.live()` is the same client with every read asked of the API server: `let mut server = k.live()`, then `server.read(...)`.
+  - No `sync` starts before the first list of every kept collection is there. An operator with a `lease` reads them when it leads.
+  - Only `list` and `watch` are needed on a kind that is only read, not `get`.
+  - An object is kept as its JSON text without `managedFields`, and decoded at each read. 10,000 pods of 3 KB take about 35 MB, and a read of one about 50 µs.
 - `kube.fake(net, listen, body, role = "")`, for tests, runs an API server in memory on the test's virtual network (section 12) while `body: fn(kube.Client, kube.Client) -> Result[(), dyn Error]` runs. The first client is the operator's, the second is for what others do, such as making the resource. An `Err` of `body` is a panic, so the test fails with its message.
 
   ```
