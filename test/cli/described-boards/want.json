@@ -190,7 +190,7 @@
       "exit": 2,
       "stderr_has": [
         "limen: unknown target nope: the targets are linux-arm64,",
-        "rp2350, rp2040, netduino, m3, m0, m4soft, m7, plain"
+        "rp2350, rp2040, qemu-rv32, rp2350-riscv, netduino, m3, m0, m4soft, m7, plain"
       ]
     },
     {

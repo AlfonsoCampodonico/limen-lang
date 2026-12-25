@@ -130,6 +130,35 @@
       ],
       "exit": 1,
       "stderr": "panic: stack overflow, in an interrupt's handler\n"
+    },
+    {
+      "name": "the same two on a RISC-V board",
+      "when": "command -v zig && command -v qemu-system-riscv32",
+      "run": [
+        "limen",
+        "run",
+        "--target",
+        "qemu-rv32",
+        "riscv.lmn"
+      ],
+      "exit": 1,
+      "stdout": "sent = taken: true all took some: true\ntimed out 0\n",
+      "stderr": "panic: no, in an interrupt's handler\n  --> riscv.lmn:85:48\n"
+    },
+    {
+      "name": "too deep there",
+      "when": "command -v zig && command -v qemu-system-riscv32",
+      "run": [
+        "limen",
+        "run",
+        "--target",
+        "qemu-rv32",
+        "riscv.lmn",
+        "--",
+        "deep"
+      ],
+      "exit": 1,
+      "stderr": "panic: stack overflow, in an interrupt's handler\n"
     }
   ]
 }

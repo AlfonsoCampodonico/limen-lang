@@ -5113,7 +5113,7 @@ fn emulated_board(cx: Ctx, root: Root, cmd: Str, name: Str, file: Option[Str]) -
         Ok(t) => match t.board {
             Some(b) if b.qemu != "" => Ok(t),
             Some(_) if boards.any(|b| b.name == name) => no("nothing says what plays {name}: `qemu = \"MACHINE\"` in [board.{name}] is the one of `qemu-system-arm -M help` with its processor and memory"),
-            Some(_) => no("no emulator plays {t.name}: {cmd} --target takes {board.emulated_ones(boards)}, which has the same processor"),
+            Some(_) => no("no emulator plays {t.name}: {cmd} --target takes {board.emulated_ones(boards)}"),
             None => no("{cmd} --target takes a board that QEMU can play: {board.emulated_ones(boards)}"),
         },
     }

@@ -184,6 +184,57 @@
       ],
       "exit": 0,
       "stdout": "[1, 2, 3] 4.875 1099511627776\n15 true\nread typed\n150 MHz, 115.2 thousand baud\n"
+    },
+    {
+      "name": "and on its RISC-V processors",
+      "when": "command -v zig && python3 -c 'import unicorn'",
+      "run": [
+        "sh",
+        "-c",
+        "limen build --target rp2350-riscv serial.lmn -o riscv.elf > said && python3 pico.py riscv.uf2 riscv.elf rp2350-riscv typed"
+      ],
+      "exit": 0,
+      "stdout": "[1, 2, 3] 4.875 1099511627776\n15 true\nread typed\n150 MHz, 115.2 thousand baud\n"
+    },
+    {
+      "name": "which take interrupts their own way",
+      "when": "command -v zig && python3 -c 'import unicorn'",
+      "run": [
+        "sh",
+        "-c",
+        "limen build --target rp2350-riscv forced.lmn -o riscv.elf > said && python3 pico.py riscv.uf2 riscv.elf rp2350-riscv"
+      ],
+      "exit": 0,
+      "stdout": "10\n20\n30\noff 3\nwaited [1]\n150 MHz, 115.2 thousand baud\n"
+    },
+    {
+      "name": "the same on QEMU's RISC-V board",
+      "when": "command -v zig && command -v qemu-system-riscv32",
+      "run": [
+        "limen",
+        "run",
+        "--target",
+        "qemu-rv32",
+        "forced.lmn"
+      ],
+      "exit": 0,
+      "stdout": "10\n20\n30\noff 3\nwaited [1]\n"
+    },
+    {
+      "name": "a stack that ran out there",
+      "when": "command -v zig && command -v qemu-system-riscv32",
+      "run": [
+        "limen",
+        "run",
+        "--target",
+        "qemu-rv32",
+        "app.lmn",
+        "--",
+        "deep"
+      ],
+      "exit": 1,
+      "stdout": "on a board\nSome(1)\nSome(4)\nSome(9)\ntrue\nErr(\"index 4 is out of range for a list of length 3\")\n",
+      "stderr": "to stderr\npanic: stack overflow\n"
     }
   ]
 }

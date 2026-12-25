@@ -12,7 +12,7 @@ then harden it, then promise not to break it.
 This file is the plan. The design doc keeps the reasons and the history of
 what was done; its older lists of what was missing point here.
 
-Updated 2026-12-25, after 0.9.20.
+Updated 2026-12-25, after 0.9.21.
 
 ## 0.4: a server you can leave running (done, 0.4.0)
 
@@ -362,7 +362,8 @@ kubeconfig.
   every name that ends in `.svc`, and `net=*:15001` one port of any host, for
   pods, which are reached by address. The Vitess operator has these in place of
   `net=*`. The OS sandbox holds TCP to the ports the grants name, as it did
-  UDP. Open: a grant for a range of addresses (`10.42.0.0/16`).
+  UDP. `net=10.42.0.0/16:15001` is one port of a range of addresses, IPv4 or
+  IPv6.
 - Done: an `ExecClient` has `wait_to_lead`, `keep_leading` and `operate` too,
   for a program outside the cluster that signs in as EKS's and GKE's
   kubeconfigs do. Its copies share what the exec plugin gave, so an
@@ -873,8 +874,9 @@ of it breaks code, so it can land in a 1.x.
   `N`, and `Float32` and `Simd` in `@derive(shape)` and in the json,
   yaml and toml codecs (a `Simd` as an array of its lanes).
 - Microcontrollers. Programs build for the Raspberry Pi Pico 2 with
-  `limen build --target rp2350`, for the first Pico with `rp2040`, and
-  for QEMU's Cortex-M33, with the whole language, tasks included (SPEC
+  `limen build --target rp2350`, for the Pico 2's RISC-V processors with
+  `rp2350-riscv`, for the first Pico with `rp2040`, and for QEMU's
+  boards of both kinds, with the whole language, tasks included (SPEC
   17). A chip's devices are capabilities, `root.chip.uart0`, with
   typed registers (`bits`) and no addresses or pointers; a register
   that takes an address needs `Foreign`; and a DMA transfer takes the
@@ -883,9 +885,9 @@ of it breaks code, so it can land in a 1.x.
   gen` writes a chip's devices from its SVD file (SPEC 17). A task
   waits for an interrupt, or a handler runs in it, checked to take no
   memory (SPEC 4, Interrupts), and `limen run` and `limen test` play a
-  board with `--target qemu-m33`. Any other Cortex-M0+, M3, M4, M7 or
-  M33 is a `[board.NAME]` table in limen.toml (SPEC 17). Next, RISC-V
-  chips.
+  board with `--target qemu-m33` or `qemu-rv32`. Any other Cortex-M0+, M3, M4, M7 or
+  M33 is a `[board.NAME]` table in limen.toml (SPEC 17). Next, a
+  `[board.NAME]` for other RISC-V chips.
 - Maybe: a data-oriented compiler, as Zig's is: the program held in
   flat arrays indexed by integers instead of a tree of nodes, so a pass
   reads memory in order and allocates little. The compiler written in
