@@ -172,6 +172,8 @@ static BOOL bar_;
 // While a password is typed, no other program is told of the keys. It holds
 // for the whole Mac, so only while this program is in front.
 static BOOL secret, hushed;
+// Nor is an input method used: it would show the password, and may keep it.
+static BOOL romans;
 static void hush(void) {
   BOOL now = typing && secret && NSApp.active;
   if (now == hushed) return;
@@ -600,7 +602,11 @@ void drawn_editing(int64_t on, const char *text, int64_t from, int64_t to, doubl
       NSUInteger a = units_of(s, from);
       field_part = NSMakeRange(a, units_of(s, to) - a);
       field_caret = NSMakeRect(x, y, 1, tall);
-      if (!typing && composed) { composed = nil; [NSTextInputContext.currentInputContext discardMarkedText]; }
+      if ((!typing || (secret && !romans)) && composed) { composed = nil; [NSTextInputContext.currentInputContext discardMarkedText]; }
+      if (typing && romans != secret) {
+        romans = secret;
+        app.view.inputContext.allowedInputSourceLocales = romans ? @[ NSAllRomanInputSourcesLocaleIdentifier ] : nil;
+      }
       // the caret shows for a while after each change
       [blinks invalidate];
       blinks = typing ? [NSTimer scheduledTimerWithTimeInterval:0.53 target:app.view selector:@selector(blink:) userInfo:nil repeats:YES] : nil;
