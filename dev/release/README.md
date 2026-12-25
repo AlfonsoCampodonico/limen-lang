@@ -21,7 +21,9 @@ signing key in your GnuPG keyring with its fingerprint in `LIMEN_APT_KEY`.
 The key is made once, with `apt-key.sh`, which prints how to
 back it up and when to extend it. The apt repository is
 [limen-apt](https://github.com/AlfonsoCampodonico/limen-apt), served by
-GitHub Pages; each release replaces its one commit. `linux.sh`, `macos.sh` and
+GitHub Pages; each release replaces its one commit. Tools written in Limen
+are published there too: `apt.sh --package limq 0.1.0`, with
+`LIMEN_APT_DIST` naming the directory of their `.deb`s. `linux.sh`, `macos.sh` and
 `wasm.sh` still build one platform each. The book's release page and
 playground are updated by hand.
 
