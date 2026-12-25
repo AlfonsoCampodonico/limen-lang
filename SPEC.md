@@ -3636,7 +3636,7 @@ Requests are read by the same strict rules and limits as for the other handlers,
 
 ### api
 
-Routes that say what they take and give, in Limen's types, and the TypeScript client that calls them. The types derive `shape` (section 4, Derive).
+Routes that say what they take and give, in Limen's types, the TypeScript client that calls them, and their OpenAPI description. The types derive `shape` (section 4, Derive).
 
 ```
 use api
@@ -3674,9 +3674,10 @@ http.server(root.clock).serve_forever(listener, |r| http.route(r, routes))
 | `routes(rs, report: fn(Str)) -> List[http.Route]` | the routes for `http.route`, beside others if there are any. `report` gets a line for each `IoError` |
 | `typescript(rs) -> Str` | the client (below) |
 | `types(ts: List[shape.Type]) -> Str` | the TypeScript types alone, for values that go another way in the same JSON |
+| `openapi(rs, title, version, servers: List[Str] = []) -> Str` | the OpenAPI description (below) |
 
 - **Values** are the JSON `json.encode` writes (section 19, json): a field that is `None` is left out, and an enum's variant that holds something is `{"Moved": [1, 2]}`. A type with no JSON form (`Bytes`, a map whose keys are not `Str`) panics where the route is made.
-- **A field's tags.** `@tag("hidden")` keeps a field here, a password's hash say: it is not sent, never read from a request (it must then be an `Option`), and not in the client. `@tag("api.string")` on an integer sends it as a string, for ids past 2^53, which a JavaScript number does not hold exactly.
+- **A field's tags.** `@tag("hidden")` keeps a field here, a password's hash say: it is not sent, never read from a request (it must then be an `Option`), and in neither the client nor the OpenAPI description. `@tag("api.string")` on an integer sends it as a string, for ids past 2^53, which a JavaScript number does not hold exactly.
 - **What is refused** is answered `{"error": "why"}`: a body or query that does not fit with 400 and the place (`` `items[2].title`: expected a string, found a number ``), a body whose Content-Type is not JSON with 415, a `Fault` with its status. A value outside a refined type is a 400 that says the range and not the field. The check of the Content-Type also keeps other sites' forms out, as a browser sends JSON to another origin only when it may (`http.cors`). An `IoError` is a 500 that says "internal error", and `report` is told why.
 
 **The client.** `api.typescript(todos(db))` is a file for the frontend: an `interface` or `type` for each struct and enum, `ApiError`, and `client`.
@@ -3697,6 +3698,19 @@ test "the client is up to date" {
     assert_eq(embed("web/src/api.ts"), api.typescript(todos(db)))
 }
 ```
+
+**The description.** `api.openapi(todos(db), "Todos", "1.0.0")` is an OpenAPI 3.1 document, as JSON, for API browsers, gateways and the client generators of other languages (`limen gen --client` makes a Limen one). `version` is the API's own, and `servers` the addresses it is at. Make it once and serve it, or keep it in a file with a test as above:
+
+```
+let about = api.openapi(todos(db), "Todos", "1.0.0", ["https://api.example.com"])
+let docs = http.on("GET /openapi.json", |_, _| http.json(200, about))
+http.server(root.clock).serve_forever(listener, |r| http.route(r, routes + [docs]))
+```
+
+- A route's name is its `operationId`. Structs and enums are `components.schemas`, under the names they have in the client. The answer of a route that went well has its status, and every other one is `default`, with the schema `Error`.
+- A field that is an `Option` is not `required`; an `Option` in a list, a map or a tuple may be `null`. An integer has a `format` of its size (`int64`, `uint8`), and one tagged `api.string` is a string of digits. An enum is an `enum` of strings, or a `oneOf` when a variant holds something.
+- A path's parameters are strings, since a route does not say what `c.int` reads. OpenAPI has no `*rest`: it is a parameter like the others, and a `/` in it may be sent as `%2F`. Two routes whose paths differ only in the names of their parameters are one path there, with the names of the first; with one method as well, `openapi` panics.
+- A refined type is described as its base, without its range, and the description says nothing of logins.
 
 ### html
 
