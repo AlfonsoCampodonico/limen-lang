@@ -52,7 +52,9 @@
                     and the connection it gave (to close, even on an error)
    then a message as int64 length + bytes: for W_SQL_OPEN_DENIED and
    W_SQL_OPEN_FAILED the whole error; for W_SQL_OPEN_OK and W_SQL_OPEN_SQLITE
-   the database's absolute path, as w_fs_full_path gives it, for messages. */
+   the database's absolute path, as w_fs_full_path gives it, for messages.
+   W_SQL_OPEN_OWN is W_SQL_OPEN_OK where every file there is belongs to the
+   program (a WebAssembly library), so SQLite's temporary ones may be files. */
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -72,7 +74,7 @@ enum {
 /* what: */
 enum { W_SQL_OK, W_SQL_EPREPARE, W_SQL_ENONE, W_SQL_EALONE, W_SQL_ECOUNT, W_SQL_EBIND, W_SQL_ESTEP, W_SQL_ESTOPPED };
 /* what, for opening: */
-enum { W_SQL_OPEN_OK, W_SQL_OPEN_DENIED, W_SQL_OPEN_FAILED, W_SQL_OPEN_SQLITE };
+enum { W_SQL_OPEN_OK, W_SQL_OPEN_DENIED, W_SQL_OPEN_FAILED, W_SQL_OPEN_SQLITE, W_SQL_OPEN_OWN };
 /* mode: */
 enum { W_SQL_ALL, W_SQL_ONCE, W_SQL_ROWS };   /* every statement of the text, rows ignored; one statement, one step; one statement, every row */
 
@@ -315,6 +317,11 @@ static void w_sql_open_core(const void *const *api, const char *top, const char 
   w_fs_at_free(&at);
   void *db = NULL;
   int rc = ((int (*)(const char *, void **, int, const char *))api[W_SQL_OPEN_V2])(shown, &db, flags, NULL);
-  w_sql_open_result(out, rc == 0 ? W_SQL_OPEN_OK : W_SQL_OPEN_SQLITE, rc, db, shown);
+#ifdef LIMEN_WASM_LIB
+  const int opened = W_SQL_OPEN_OWN;
+#else
+  const int opened = W_SQL_OPEN_OK;
+#endif
+  w_sql_open_result(out, rc == 0 ? opened : W_SQL_OPEN_SQLITE, rc, db, shown);
   free(shown);
 }

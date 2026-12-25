@@ -4300,6 +4300,7 @@ W_RT void w_frame_init(void **frame, WFiber *f) {
 WWorker *w_workers[W_MAX_WORKERS];
 int w_nworkers;
 __thread WWorker *w_self_tls;
+static int w_is_worker(void) { return w_self_tls != NULL; }
 pthread_mutex_t w_global_mu = PTHREAD_MUTEX_INITIALIZER;
 WFiber *w_global_head, *w_global_tail;
 int64_t w_global_n;

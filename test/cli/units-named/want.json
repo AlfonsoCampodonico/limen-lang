@@ -1,0 +1,338 @@
+{
+ "kind": "steps",
+ "steps": [
+  {
+   "name": "the whole program",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 0,
+   "stderr_has": [
+    "(0 units kept)"
+   ]
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "one 2 3 5 6 alone\n"
+  },
+  {
+   "write": {
+    "lib.lmn": "use html\n\npub struct P {\n    pub a: Int,\n}\n\npub fn tag(t: Template[html.Arg]) -> Str {\n    helper(3)\n}\n\npub fn value(n: Int) -> Int {\n    n + 1\n}\n\npub fn small(n: Int) -> Int\n    requires n < 10\n{\n    n\n}\n\npub fn pair[A](x: A) -> (A, Int) {\n    (x, inner())\n}\n\nfn inner() -> Int {\n    5\n}\n\nfn helper(n: Int) -> Str {\n    \"two{n}\"\n}\n"
+   }
+  },
+  {
+   "name": "a new function",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 0,
+   "stderr_has": [
+    "(0 units name what changed)",
+    "(1 made)"
+   ],
+   "stderr_lacks": [
+    "units kept)"
+   ]
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "two3 2 3 5 6 alone\n"
+  },
+  {
+   "write": {
+    "lib.lmn": "use html\n\npub struct P {\n    pub a: Int,\n}\n\npub fn tag(t: Template[html.Arg]) -> Str {\n    helper(3)\n}\n\npub fn value(n: Int) -> Int {\n    n + 1\n}\n\npub fn small(n: Int) -> Int\n    requires n < 10\n{\n    n\n}\n\npub fn pair[A](x: A) -> (A, Int) {\n    (x, inner())\n}\n\nfn inner() -> Int {\n    5\n}\n\npub fn helper(n: Int, m: Int = 2) -> Str {\n    \"two{m}\"\n}\n"
+   }
+  },
+  {
+   "name": "other parameters, and public",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 0,
+   "stderr_has": [
+    "(0 units name what changed)",
+    "(1 made)"
+   ],
+   "stderr_lacks": [
+    "units kept)"
+   ]
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "two2 2 3 5 6 alone\n"
+  },
+  {
+   "write": {
+    "lib.lmn": "use html\n\npub struct P {\n    pub a: Int,\n}\n\npub fn tag(t: Template[html.Arg]) -> Int {\n    helper(3).len()\n}\n\npub fn value(n: Int) -> Int {\n    n + 1\n}\n\npub fn small(n: Int) -> Int\n    requires n < 10\n{\n    n\n}\n\npub fn pair[A](x: A) -> (A, Int) {\n    (x, inner())\n}\n\nfn inner() -> Int {\n    5\n}\n\npub fn helper(n: Int, m: Int = 2) -> Str {\n    \"two{m}\"\n}\n"
+   }
+  },
+  {
+   "name": "what a tagged string calls",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 0,
+   "stderr_has": [
+    "(1 units name what changed)",
+    "(2 made)"
+   ]
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "4 2 3 5 6 alone\n"
+  },
+  {
+   "write": {
+    "main.lmn": "use alone\nuse lib\nuse other\n\n// ```\n// assert_eq(\"{lib.value(1)}\", \"2\")\n// ```\nfn main(root: Root) {\n    root.stdout.print(\"{lib\"a\"} {lib.value(1)} {lib.small(3)} {lib.pair(2).1} {lib.P { a: 2 }.twice()} {alone.name()}\")\n}\n"
+   }
+  },
+  {
+   "name": "the main file",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 0,
+   "stderr_has": [
+    "(0 units name what changed)"
+   ]
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "4 2 3 5 6 alone\n"
+  },
+  {
+   "write": {
+    "lib.lmn": "use html\n\npub struct P {\n    pub a: Int,\n}\n\npub fn tag(t: Template[html.Arg]) -> Int {\n    helper(3).len()\n}\n\npub fn value(n: Int, by: Int = 4) -> Int {\n    n + by\n}\n\npub fn small(n: Int) -> Int\n    requires n < 10\n{\n    n\n}\n\npub fn pair[A](x: A) -> (A, Int) {\n    (x, inner())\n}\n\nfn inner() -> Int {\n    5\n}\n\npub fn helper(n: Int, m: Int = 2) -> Str {\n    \"two{m}\"\n}\n"
+   }
+  },
+  {
+   "name": "one its callers call the same way",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 0,
+   "stderr_has": [
+    "units name what changed",
+    "(2 made)"
+   ]
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "4 5 3 5 12 alone\n"
+  },
+  {
+   "write": {
+    "lib.lmn": "use html\n\npub struct P {\n    pub a: Int,\n}\n\npub fn tag(t: Template[html.Arg]) -> Int {\n    helper(3).len()\n}\n\npub fn value(n: Int) -> Float {\n    1.5\n}\n\npub fn small(n: Int) -> Int\n    requires n < 10\n{\n    n\n}\n\npub fn pair[A](x: A) -> (A, Int) {\n    (x, inner())\n}\n\nfn inner() -> Int {\n    5\n}\n\npub fn helper(n: Int, m: Int = 2) -> Str {\n    \"two{m}\"\n}\n"
+   }
+  },
+  {
+   "name": "one a caller no longer fits",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 1,
+   "stderr_has": [
+    "error[E0201]",
+    "other.lmn:4"
+   ]
+  },
+  {
+   "write": {
+    "lib.lmn": "use html\n\npub struct P {\n    pub a: Int,\n}\n\npub fn tag(t: Template[html.Arg]) -> Int {\n    helper(3).len()\n}\n\npub fn value(n: Int) -> Int {\n    n + 1\n}\n\npub fn small(n: Int) -> Int\n    requires n < 10\n{\n    n\n}\n\npub fn pair[A](x: A) -> (A, Int) {\n    (x, inner())\n}\n\nfn inner() -> Int {\n    5\n}\n\npub fn helper(n: Int, m: Int = 2) -> Str {\n    \"two{m}\"\n}\n"
+   }
+  },
+  {
+   "name": "and does again",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 0,
+   "stderr_has": []
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "4 2 3 5 6 alone\n"
+  },
+  {
+   "write": {
+    "lib.lmn": "use html\n\npub struct P {\n    pub a: Int,\n}\n\npub fn tag(t: Template[html.Arg]) -> Int {\n    helper(3).len()\n}\n\npub fn value(n: Int) -> Int {\n    n + 1\n}\n\npub fn small(n: Int) -> Int\n    requires n < 10\n{\n    n\n}\n\npub fn pair[A](x: A) -> (A, Int) {\n    (x, inner())\n}\n\nfn inner(k: Int = 9) -> Int {\n    k\n}\n\npub fn helper(n: Int, m: Int = 2) -> Str {\n    \"two{m}\"\n}\n"
+   }
+  },
+  {
+   "name": "one a generic function calls",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 0,
+   "stderr_has": [
+    "units kept)"
+   ]
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "4 2 3 9 6 alone\n"
+  },
+  {
+   "write": {
+    "lib.lmn": "use html\n\npub struct P {\n    pub a: Int,\n}\n\npub fn tag(t: Template[html.Arg]) -> Int {\n    helper(3).len()\n}\n\npub fn value(n: Int) -> Int {\n    n + 1\n}\n\npub fn small(n: Int) -> Int\n    requires n < 9\n{\n    n\n}\n\npub fn pair[A](x: A) -> (A, Int) {\n    (x, inner())\n}\n\nfn inner(k: Int = 9) -> Int {\n    k\n}\n\npub fn helper(n: Int, m: Int = 2) -> Str {\n    \"two{m}\"\n}\n"
+   }
+  },
+  {
+   "name": "a contract",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 0,
+   "stderr_has": [
+    "units kept)"
+   ]
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "4 2 3 9 6 alone\n"
+  },
+  {
+   "name": "tests",
+   "run": [
+    "limen",
+    "test",
+    "main.lmn"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 0
+  },
+  {
+   "write": {
+    "lib.lmn": "use html\n\npub struct P {\n    pub a: Int,\n}\n\npub fn tag(t: Template[html.Arg]) -> Int {\n    helper(3).len()\n}\n\npub fn value(n: Int) -> Str {\n    \"x{n}\"\n}\n\npub fn small(n: Int) -> Int\n    requires n < 9\n{\n    n\n}\n\npub fn pair[A](x: A) -> (A, Int) {\n    (x, inner())\n}\n\nfn inner(k: Int = 9) -> Int {\n    k\n}\n\npub fn helper(n: Int, m: Int = 2) -> Str {\n    \"two{m}\"\n}\n",
+    "other.lmn": "use lib\n\npub fn twice(self: lib.P) -> Int {\n    self.a * 2\n}\n"
+   }
+  },
+  {
+   "name": "one that an example calls",
+   "run": [
+    "limen",
+    "test",
+    "main.lmn"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 1,
+   "stdout_has": [
+    "x1"
+   ]
+  }
+ ]
+}

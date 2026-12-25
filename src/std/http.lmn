@@ -68,8 +68,19 @@ fn same_name(a: Str, b: Str) -> Bool {
 // Whether `bs`, which goes on for at least that long, holds `word` at `at`,
 // without regard to case.
 fn same_at(bs: Bytes, at: Int, word: Bytes) -> Bool {
+    let n = word.len()
     let mut i = 0
-    while i < word.len() {
+    if n >= 8 {
+        while i + 8 <= n {
+            if !same_eight(bs.i64_le(at + i), word.i64_le(i)) {
+                return false
+            }
+            i = i + 8
+        }
+        // what is left, with some of the bytes before it
+        return i == n || same_eight(bs.i64_le(at + n - 8), word.i64_le(n - 8))
+    }
+    while i < n {
         let x = bs[at + i]
         let y = word[i]
         if x != y && lower_byte(x) != lower_byte(y) {
@@ -78,6 +89,21 @@ fn same_at(bs: Bytes, at: Int, word: Bytes) -> Bool {
         i = i + 1
     }
     true
+}
+
+fn same_eight(x: Int, y: Int) -> Bool {
+    x == y || lower_eight(x) == lower_eight(y)
+}
+
+// `lower_byte` of each of the 8 bytes of `w`.
+fn lower_eight(w: Int) -> Int {
+    let ones = 0x0101010101010101
+    let top = ones << 7
+    let low = w & (top ^ -1)
+    // no byte carries into the next: the top bits say which are at least
+    // `A`, which are past `Z`, and which were above 127
+    let upper = (low +% ones * 63) & ((low +% ones * 37) ^ -1) & (w ^ -1) & top
+    w | ((upper >> 2) & (ones << 5))
 }
 
 fn lower_byte(b: Int) -> Int {
@@ -972,7 +998,13 @@ fn host_ok(bs: Bytes, at: Int, end: Int) -> Bool {
         }
         i = i + 1
     } else {
-        while i < end && host_byte(bs[i]) {
+        while i < end {
+            if i + 8 <= end {
+                i = i + name_bytes(bs.i64_le(i))
+            }
+            if i == end || !host_byte(bs[i]) {
+                break
+            }
             i = i + 1
         }
     }

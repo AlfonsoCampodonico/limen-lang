@@ -8,6 +8,7 @@
 use ast
 use eval_value
 use ffi
+use intset
 use types
 
 // A variable: unique by `id` in a program; `name` is for reading.
@@ -431,5 +432,53 @@ pub fn atom_ty(a: Atom) -> types.Ty {
         ABool(_) => TBool,
         AUnit => TUnit,
         AStr(_) => TStr,
+    }
+}
+
+pub fn atom_ids(xs: List[Atom]) -> List[Int] {
+    xs.flat_map(|a| match atom_var(a) {
+        Some(v) => [v.id],
+        None => [],
+    })
+}
+
+// The variables declared in statements, and those they use.
+pub struct Uses {
+    pub declared: List[Int],
+    pub used: List[Int],
+}
+
+fn no_uses() -> Uses {
+    Uses { declared: [], used: [] }
+}
+
+fn join_uses(a: Uses, b: Uses) -> Uses {
+    Uses { declared: intset.union(a.declared, b.declared), used: intset.union(a.used, b.used) }
+}
+
+pub fn scan(ss: List[Stmt]) -> Uses {
+    ss.fold(no_uses(), |acc, s| join_uses(acc, scan1(s)))
+}
+
+pub fn rhs_ids(r: Rhs) -> List[Int] {
+    atom_ids(consumed(r) + borrowed(r))
+}
+
+fn scan1(s: Stmt) -> Uses {
+    match s {
+        Let(v, r) => Uses { declared: [v.id], used: intset.of_list(rhs_ids(r)) },
+        Decl(v) => Uses { declared: [v.id], used: [] },
+        Init(v, r) | Set(v, r, _) => Uses { declared: [], used: intset.add(intset.of_list(rhs_ids(r)), v.id) },
+        Mutate(v, steps, m) => Uses { declared: [], used: intset.add(intset.of_list(atom_ids(step_atoms(steps) + mut_atoms(m))), v.id) },
+        If(cnd, a, b) => {
+            let u = join_uses(scan(a), scan(b))
+            Uses { declared: u.declared, used: intset.union(intset.of_list(atom_ids([cnd])), u.used) }
+        },
+        Loop(b) => scan(b),
+        Return(a) => Uses { declared: [], used: intset.of_list(atom_ids([a])) },
+        Drop(v) => Uses { declared: [], used: [v.id] },
+        Guard(_, h, b) => join_uses(scan(h), scan(b)),
+        Scope(_, b) => scan(b),
+        Break | Continue | GuardEnd(_) | Line(_) => no_uses(),
     }
 }

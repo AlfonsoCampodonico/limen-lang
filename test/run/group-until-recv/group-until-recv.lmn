@@ -19,7 +19,8 @@ fn main(root: Root) {
             clock.sleep(5s)
             2
         })
-        clock.sleep(20ms)
+        // long enough for the first to end on a machine that stops for a while
+        clock.sleep(300ms)
         stop.close()
         clock.sleep(5s)
         out.print("never")

@@ -999,11 +999,20 @@ Done:
   only the modules that can reach it by their `use`s, and keeps the rest. A
   function added to a module of the program above that only the main file
   uses takes 0.55 s (1.5 s before).
+- A function is of no matter to a module that does not name it. One that is
+  new, gone or declared another way has a development build check and make
+  again its own module and those that name it, as an edit inside a function
+  does: a function added to a module of the program above takes 0.15 s
+  (0.58 s before), and other parameters for one the main file calls 0.29 s
+  (0.62 s). After an edit to a type the program is loaded once, not twice:
+  0.47 s (0.59 s).
 
 Next:
 
-- The rest of a build after an edit to a declaration: it still loads every
-  module (their declarations) and checks every declaration.
+- The rest of a build after an edit to a type, a method or a generic
+  function: it still loads every module (their declarations), checks every
+  declaration and makes the program's generic instances again. So does any
+  edit to a module that converts json and the like.
 
 clang in place of gcc, and smaller C, for development builds were measured
 and left: such builds write their machine code themselves, and the C
@@ -1021,8 +1030,8 @@ frames can hang or crash the program, and the debug backend does better.
 - WebAssembly: programs build with `--target wasi-wasm32`, with TypeScript
   bindings for `@export` functions, functions passed from JavaScript, HTTP
   through `fetch`, WebSockets, SQLite, and files the browser keeps between
-  visits (SPEC 17). Left: databases too large to hold in memory (the
-  origin's private file system, from a worker).
+  visits, in memory while the page is open or, from a worker, left on the
+  disk for databases larger than memory (SPEC 17).
 - Desktop windows: the std `ui` module (AppKit on macOS, GTK 4 on Linux
   under Wayland) is in, experimental, with menus, toolbars, sidebars,
   images, drawings, canvases that hear the keys and the pointer, several windows, file dialogs that grant the file
