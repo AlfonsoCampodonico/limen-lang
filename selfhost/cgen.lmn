@@ -100,8 +100,11 @@ struct Cg {
     lit_order: List[(Str, Str)],
     lit_names: Map[Str, Bool],
     type_names: Map[Str, Bool],
-    // C names of enums that contain themselves, boxed behind a pointer
+    // C names of enums that contain themselves, boxed behind a pointer;
+    // known once every type is (type_defs)
     boxed: List[Str],
+    // which enums those are, for one type while bodies are written
+    lay: layout.Layout,
     // lists known unique inside the current loop
     uniq: List[Int],
     // result types of spawned tasks
@@ -2836,6 +2839,8 @@ fn kept_or(mut self: Cg, ind: Str, v: ir.Var, r: ir.Rhs) {
 // ---------- statements ----------
 
 fn stmts(mut self: Cg, ind: Str, ss: List[ir.Stmt]) {
+    let (moved, emptied) = self.taken(ss)
+    let replaced = self.replaced(ss)
     let mut i = 0
     while i < ss.len() {
         match int_chain(ss, i) {
@@ -2845,9 +2850,221 @@ fn stmts(mut self: Cg, ind: Str, ss: List[ir.Stmt]) {
                 i = i + 2
             },
             None => {
-                self.stmt(ind, ss[i])
+                match ss[i] {
+                    Let(v, _) | Init(v, _) if moved.contains(i) => self.take(ind, ss[i], v, moved[i]),
+                    Let(v, _) if replaced.contains(i) => self.take(ind, ss[i], v, replaced[i]),
+                    Mutate(v, steps, MSet(x)) if replaced.contains(i) => self.put_in(ind, v, steps, x),
+                    Drop(v) if emptied.contains(i) => self.drop_rest(ind, v, emptied[i]),
+                    _ => self.stmt(ind, ss[i]),
+                }
                 i = i + 1
             },
+        }
+    }
+}
+
+// ---------- taking a value apart ----------
+
+// What a value was taken apart into: the variant (-1 for a struct or a
+// tuple) and the fields moved out of it.
+struct Apart {
+    tag: Int,
+    fields: List[Int],
+}
+
+// What statement `i` of `ss`, whose value is `r`, reads: `r`, or for a view
+// kept (`let s = d`, where `d` is read where it is) what the view reads.
+fn read_at(self: Cg, ss: List[ir.Stmt], i: Int, r: ir.Rhs) -> ir.Rhs {
+    let d = match r {
+        Use(VDup(d)) if intset.mem(self.views, d.id) => d,
+        _ => {
+            return r
+        },
+    }
+    for j in 0..<i {
+        match ss[i - 1 - j] {
+            Let(v, x) if v.id == d.id => {
+                return x
+            },
+            _ => {},
+        }
+    }
+    r
+}
+
+// The part of a variable that `r` reads: the variable, its type, the
+// variant (-1 for a struct or a tuple) and the field.
+fn part_read(r: ir.Rhs) -> Option[(ir.Var, types.Ty, Int, Int)] {
+    match r {
+        Payload(V(x), t, k, i) => Some((x, t, k, i)),
+        Get(V(x), t, [PField(i)]) => Some((x, t, -1, i)),
+        _ => None,
+    }
+}
+
+// `match r { Ok(x) => ... }`, `r?` and `let (a, b) = p` read the parts of a
+// value and, when nothing reads it afterwards, release it: each part is
+// retained, and released again with the whole. Here the parts move out, and
+// only what was not read is released.
+//
+// Which statements of `ss` move a part, and what they read, and which
+// releases find their value taken apart. Between a part's move and the
+// release there are only other reads, which cannot panic, so no cleanup sees
+// a value half empty. They release nothing either, so what a view reads
+// (own.views) is still there: the part's new owner has it.
+fn taken(mut self: Cg, ss: List[ir.Stmt]) -> (Map[Int, ir.Rhs], Map[Int, Apart]) {
+    let mut moved: Map[Int, ir.Rhs] = map()
+    let mut emptied: Map[Int, Apart] = map()
+    for (at, s) in ss.with_index() {
+        match s {
+            Drop(x) if self.comes_apart(x) => {
+                let mut i = at - 1
+                // the releases just before this one
+                while i >= 0 && is_drop(ss[i]) {
+                    i = i - 1
+                }
+                let mut apart = Apart { tag: -1, fields: [] }
+                while i >= 0 {
+                    let (v, r) = match ss[i] {
+                        Let(v, r) | Init(v, r) => (v, r),
+                        Line(_) => {
+                            i = i - 1
+                            continue
+                        },
+                        _ => {
+                            break
+                        },
+                    }
+                    let read = self.read_at(ss, i, r)
+                    match part_read(read) {
+                        Some((y, _, k, f)) => {
+                            // the last read of a field moves it; one before
+                            // that retains it
+                            if y.id == x.id && owns_memory(v.ty) && !v.by_ref && !intset.mem(self.views, v.id) && !apart.fields.contains(f) {
+                                moved[i] = read
+                                apart.tag = k
+                                apart.fields.push(f)
+                            }
+                        },
+                        None => match r {
+                            Use(a) if !atom_ids([a]).contains(x.id) => {},
+                            _ => {
+                                break
+                            },
+                        },
+                    }
+                    i = i - 1
+                }
+                if !apart.fields.is_empty() {
+                    emptied[at] = apart
+                }
+            },
+            _ => {},
+        }
+    }
+    (moved, emptied)
+}
+
+// `let a = p.x` and then `p.x = b`: the value moves from the place to `a`,
+// where it would be retained for `a` and released by the place. Both
+// statements, for each such pair of `ss`, and what the first reads.
+fn replaced(self: Cg, ss: List[ir.Stmt]) -> Map[Int, ir.Rhs] {
+    let mut out: Map[Int, ir.Rhs] = map()
+    for (at, s) in ss.with_index() {
+        match s {
+            Mutate(p, steps, MSet(x)) if owns_memory(ir.atom_ty(x)) && is_field(steps) && !intset.mem(self.vols, p.id) => {
+                let mut i = at - 1
+                while i >= 0 && is_line(ss[i]) {
+                    i = i - 1
+                }
+                if i < 0 {
+                    continue
+                }
+                let (v, r) = match ss[i] {
+                    Let(v, r) if !intset.mem(self.views, v.id) && !atom_ids([x]).contains(v.id) => (v, self.read_at(ss, i, r)),
+                    _ => {
+                        continue
+                    },
+                }
+                match r {
+                    Get(V(q), _, from) if q.id == p.id && from == steps => {
+                        out[i] = r
+                        out[at] = r
+                    },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+// A field of a struct, or of one in it: no list or map on the way, which
+// others could share.
+fn is_field(steps: List[ir.Step]) -> Bool {
+    !steps.is_empty() && steps.all(|s| match s {
+        PField(_) => true,
+        _ => false,
+    })
+}
+
+fn is_line(s: ir.Stmt) -> Bool {
+    match s {
+        Line(_) => true,
+        _ => false,
+    }
+}
+
+// Set a place whose value has moved out.
+fn put_in(mut self: Cg, ind: Str, v: ir.Var, steps: List[ir.Step], x: ir.Atom) {
+    self.release_moved(ind, [x])
+    self.line(ind, "\{")
+    let (p, _) = self.place_ptr(ind, "p", v, steps)
+    let a = self.atom(x)
+    self.line(ind, "  *{p} = {a};")
+    self.line(ind, "}")
+}
+
+fn is_drop(s: ir.Stmt) -> Bool {
+    match s {
+        Drop(_) => true,
+        _ => false,
+    }
+}
+
+// Whether `x` holds its parts itself, for no one else: not a boxed enum,
+// whose box others may share, nor a caller's place, a view, or a local a
+// panic boundary reads.
+fn comes_apart(mut self: Cg, x: ir.Var) -> Bool {
+    match x.ty {
+        TNamed(..) => owns_memory(x.ty) && !x.by_ref && !intset.mem(self.views, x.id) && !intset.mem(self.vols, x.id) && !self.lay.is_boxed(x.ty),
+        _ => false,
+    }
+}
+
+fn take(mut self: Cg, ind: Str, s: ir.Stmt, v: ir.Var, r: ir.Rhs) {
+    match s {
+        Let(..) => {
+            let ct = self.ctype(v.ty)
+            self.line(ind, "{ct}{self.vol(v)} {var(v)};")
+            self.cell_decl(ind, v, false)
+        },
+        _ => {},
+    }
+    let (e, _) = self.part_of(r)
+    self.set(ind, var(v), e)
+    self.set_owned(ind, v, true)
+}
+
+fn drop_rest(mut self: Cg, ind: Str, x: ir.Var, apart: Apart) {
+    self.set_owned(ind, x, false)
+    let tys = if apart.tag < 0 { self.fields_of(x.ty).map(|f| f.1) } else { self.variants_of(x.ty)[apart.tag].1 }
+    for (i, t) in tys.with_index() {
+        if !is_scalar(t) && !apart.fields.contains(i) {
+            let e = if apart.tag < 0 { "({var(x)}).f{i}" } else { self.payload_expr(x.ty, var(x), apart.tag, i) }
+            let n = self.cname(t)
+            self.line(ind, "{n}_drop({e});")
         }
     }
 }
@@ -4810,6 +5027,7 @@ fn program_of(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], p
         lit_names: map(),
         type_names: map(),
         boxed: [],
+        lay: layout.new(ro),
         uniq: [],
         task_tys: [],
         inrange: [],

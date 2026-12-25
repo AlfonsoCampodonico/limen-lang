@@ -3167,19 +3167,23 @@ fn quick_head(mut q: Quick, id: Int, from: Int, to: Int, end: Bool, handler: fn(
     if end {
         return quick_answer(mut q, id, Raw { head, body: "" }, q.initial_window, handler)
     }
+    let next = Arriving { head, body: bytes([]), room: stream_room(), window: q.initial_window }
+    let before = q.now
+    q.now = next
     if q.now_id != 0 {
-        q.others[q.now_id] = q.now
+        q.others[q.now_id] = before
     }
     q.now_id = id
-    q.now = Arriving { head, body: bytes([]), room: stream_room(), window: q.initial_window }
 }
 
 // The request `id` whose body is coming, taken out of those; None if there
 // is none.
 fn take_arriving(mut q: Quick, id: Int) -> Option[Arriving] {
     if q.now_id == id {
+        // next to each other, so that the request moves out
+        let none = none_arriving()
         let a = q.now
-        q.now = none_arriving()
+        q.now = none
         q.now_id = 0
         return Some(a)
     }
@@ -3409,6 +3413,9 @@ fn quick_settings(mut q: Quick, flags: Int, p: Bytes) {
 }
 
 fn quick_answer(mut q: Quick, id: Int, r: Raw, window: Int, handler: fn(Raw, mut Reply)) {
+    // kept apart, so that the handler has the request to itself
+    let method = r.method()
+    let path = r.path()
     let reply = match catch(|| {
         let mut out = no_reply()
         handler(r, mut out)
@@ -3418,12 +3425,12 @@ fn quick_answer(mut q: Quick, id: Int, r: Raw, window: Int, handler: fn(Raw, mut
         Ok(_) => failed_reply(),
         Err(msg) => {
             if q.limits.log_panics {
-                limen_eprint(http.panic_line(r.method(), r.path(), msg))
+                limen_eprint(http.panic_line(method, path, msg))
             }
             failed_reply()
         },
     }
-    put_reply(mut q, id, reply, r.method() == "HEAD", window)
+    put_reply(mut q, id, reply, method == "HEAD", window)
     q.answered = q.answered + 1
     if q.resets > 0 {
         q.resets = q.resets - 1

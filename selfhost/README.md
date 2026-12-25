@@ -109,6 +109,10 @@ What each file does, in pipeline order:
   OCaml's order of evaluation, which takes a call's arguments from right
   to left. The loops that keep pure calls in slots are found by their
   number in the function, as `pure.plan` numbers them.
+  A value released right after its parts are read (`match`, `?`, `let (a,
+  b) =`) is taken apart: the parts move out and only what was not read is
+  released (`taken`). `let a = p.x` just before `p.x = b` moves the same
+  way (`replaced`).
 - `native.lmn` is the rest of `src/native.ml`: the TLS core pasted in
   when the program may use TLS, the C compiler's command line, and the
   build cache, keyed as the OCaml compiler keys it (MD5, from the standard
