@@ -258,6 +258,7 @@ static uint8_t *jpeg(const uint8_t *data, size_t len, int64_t *w, int64_t *h, in
   jpeg_mem_src(&c, data, (unsigned long)len);
   jpeg_save_markers(&c, JPEG_APP0 + 1, 65535);
   jpeg_read_header(&c, TRUE);
+  if ((uint64_t)c.image_width * c.image_height > 1u << 28) longjmp(e.out, 1);
   for (jpeg_saved_marker_ptr m = c.marker_list; m; m = m->next) if (m->marker == JPEG_APP0 + 1 && *way == 1) *way = turned(m->data, m->data_length);
   int cmyk = c.jpeg_color_space == JCS_CMYK || c.jpeg_color_space == JCS_YCCK;
   c.out_color_space = cmyk ? JCS_CMYK : JCS_EXT_RGBX;
