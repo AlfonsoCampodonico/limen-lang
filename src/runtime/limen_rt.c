@@ -2464,16 +2464,16 @@ static void w_tool_init(int argc, char **argv) {
 #endif
 
 #ifndef LIMEN_ONE
-/* The ports the `/udp` entries among grants name, into ports: for the
-   sandbox, which cannot tell one host from another */
-static WUdpPorts w_udp_ports(char **grants, int n, int *ports) {
-  WUdpPorts u = { 0, 0, ports };
+/* The ports the entries among grants name, those for UDP or those for TCP,
+   into ports: for the sandbox, which cannot tell one host from another */
+static WPorts w_grant_ports(char **grants, int n, bool udp, int *ports) {
+  WPorts out = { 0, 0, ports };
   for (int i = 0; i < n; i++) {
-    char h[512]; int p; bool udp;
-    if (!parse_entry(grants[i], h, sizeof h, &p, &udp) || !udp) continue;
-    if (p < 0) u.any = 1; else ports[u.n++] = p;
+    char h[512]; int p; bool u;
+    if (!parse_entry(grants[i], h, sizeof h, &p, &u) || u != udp) continue;
+    if (p < 0) out.any = 1; else ports[out.n++] = p;
   }
-  return u;
+  return out;
 }
 #endif
 #if LIMEN_IOS
@@ -2586,9 +2586,12 @@ W_RT void w_init(int argc, char **argv) {
   if (g_ui_files && w_ui_hooks) w_ui_hooks->files(w_folder_picked);
   if (g_ui && w_ui_hooks) w_ui_hooks->connect(!g_no_sandbox);   /* the display, which the sandbox puts out of reach */
   if (!g_no_sandbox) {
-    int *out = (int *)w_raw(sizeof(int) * (size_t)(g_nhosts + g_nlisten + 1));
-    int *in = out + g_nhosts;
-    WUdpPorts udp_out = w_udp_ports(g_hosts, g_nhosts, out), udp_in = w_udp_ports(g_listen, g_nlisten, in);
+    int *ports = (int *)w_raw(sizeof(int) * (size_t)(2 * (g_nhosts + g_nlisten) + 1));
+    WPorts tcp_out = w_grant_ports(g_hosts, g_nhosts, false, ports), udp_out = w_grant_ports(g_hosts, g_nhosts, true, ports + g_nhosts);
+    WPorts tcp_in = w_grant_ports(g_listen, g_nlisten, false, ports + 2 * g_nhosts), udp_in = w_grant_ports(g_listen, g_nlisten, true, ports + 2 * g_nhosts + g_nlisten);
+    /* a program that Exec starts is in the same sandbox, and reaches hosts
+       of its own (`aws eks get-token`) */
+    if (g_nexec > 0) tcp_out.any = tcp_in.any = 1;
     /* a listener answers whoever it heard from */
     if (udp_in.any || udp_in.n > 0) udp_out.any = 1;
     /* the programs Exec may start, for the sandbox: each entry's name */
@@ -2599,14 +2602,14 @@ W_RT void w_init(int argc, char **argv) {
       buf_putn(&pb, g_exec[i], nl ? (int64_t)(nl - g_exec[i]) : (int64_t)strlen(g_exec[i]));
     }
     buf_putn(&pb, "", 1);
-    WSandboxSpec sb = { g_fs_root, g_fs_root ? (int)g_fs_ro : 0, g_nhosts > 0 || g_nlisten > 0, g_nexec > 0, pb.p, udp_out, udp_in, g_ui && w_ui_hooks, g_folders, g_nfolders, g_ui_files && w_ui_hooks && g_nexec == 0 };
+    WSandboxSpec sb = { g_fs_root, g_fs_root ? (int)g_fs_ro : 0, g_nhosts > 0 || g_nlisten > 0, g_nexec > 0, pb.p, tcp_out, tcp_in, udp_out, udp_in, g_ui && w_ui_hooks, g_folders, g_nfolders, g_ui_files && w_ui_hooks && g_nexec == 0 };
     char err[512];
     if (w_sandbox_enter(&sb, err, sizeof err) < 0) {
       fprintf(stderr, "limen: %s (run with --no-sandbox to go without it)\n", err);
       exit(1);
     }
     free(pb.p);
-    free(out);
+    free(ports);
   }
 #endif
 }

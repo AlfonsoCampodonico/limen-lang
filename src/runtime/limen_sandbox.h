@@ -13,10 +13,13 @@
      /usr/share/zoneinfo, which on macOS is /private/var/db/timezone);
    - network: none at all unless Net or Listen is granted, and that includes
      Unix sockets, which reach other programs (Linux allows socketpair);
-     UDP only to the ports the `/udp` entries of Net name and from those of
-     Listen (which answers any port), by port and not by host. Linux checks
-     UDP from 7.2 on, and then any program with Net or Listen may also send
-     to port 53, since the C library looks names up itself;
+     TCP and UDP only by the ports the entries name, those of Net to reach
+     and those of Listen to bind, and not by host: an entry without a port
+     opens them all, as a `/udp` one of Listen does for sending (it answers
+     any port), and as Exec does for TCP, since a program it starts reaches
+     hosts of its own. Linux checks TCP from 6.7 on and UDP from 7.2 on, and
+     then any program with Net or Listen may also reach port 53, since the C
+     library looks names up itself;
    - signals: only to this process, and with Exec to the programs it starts;
    - /proc (Linux): only this process's own entries, unless Exec is granted;
    - programs: starting another program only if Exec is granted, and then
@@ -34,7 +37,7 @@
    cannot have another application act for it. It still reaches the system's
    Mach services, as every process does; seccomp on Linux refuses x32 system
    calls and io_uring without Net/Listen.
-   What stays in Limen, not the kernel: which hosts and TCP ports Net and
+   What stays in Limen, not the kernel: which hosts Net and
    Listen allow, which of the programs in system locations Exec allows and with
    which arguments, which environment variables Env shows,
    Fs's refusal of `..` and absolute paths (the kernel only sees the result).
@@ -88,16 +91,18 @@ static char *w_sb_strndup(const char *s, size_t n) { char *p = strndup(s, n); if
 
 /* A directory granted by a name of its own: `dir` is its real path. */
 typedef struct { char *name, *dir; int ro; } WFolder;
-/* UDP ports the grants name: all of them when `any`. */
-typedef struct { int any; int n; const int *ports; } WUdpPorts;
+/* TCP or UDP ports the grants name: all of them when `any`. */
+typedef struct { int any; int n; const int *ports; } WPorts;
 typedef struct {
   const char *fs_root; /* realpath of the Fs grant, or NULL */
   int fs_ro;
   int net;             /* Net or Listen granted */
   int exec;            /* Exec granted */
   const char *exec_progs; /* the programs it names, one per line (`*` for any), or NULL */
-  WUdpPorts udp_out;   /* with net: the ports UDP may be sent to */
-  WUdpPorts udp_in;    /* with net: the ports UDP may be bound to */
+  WPorts tcp_out;      /* with net: the ports TCP may connect to */
+  WPorts tcp_in;       /* with net: the ports TCP may be bound to */
+  WPorts udp_out;      /* with net: the ports UDP may be sent to */
+  WPorts udp_in;       /* with net: the ports UDP may be bound to */
   int ui;              /* the program shows windows (the ui module) */
   const WFolder *folders; /* more directories; never with exec */
   int nfolders;
@@ -540,17 +545,17 @@ static void w_sb_str(WSbBuf *b, const char *s) {
 }
 static void w_sb_subpath(WSbBuf *b, const char *p) { if (p) { w_sb_put(b, " (subpath "); w_sb_str(b, p); w_sb_put(b, ")"); } }
 
-/* rules that allow op on the given UDP ports, at the end (local or remote)
-   the filter names. The profile language has no port 0 (any free port), so
+/* rules that allow op on the given ports of proto (tcp or udp), at the end
+   (local or remote) the filter names. The profile language has no port 0 (any free port), so
    binding to that takes every port. */
-static void w_sb_udp(WSbBuf *b, const char *op, const char *end, const WUdpPorts *p) {
+static void w_sb_ports(WSbBuf *b, const char *op, const char *end, const char *proto, const WPorts *p) {
   int any = p->any;
   for (int i = 0; i < p->n; i++) if (p->ports[i] == 0) any = 1;
   char m[96];
   for (int i = 0; i < (any ? 1 : p->n); i++) {
     char port[16] = "";
     if (!any) snprintf(port, sizeof port, " \"*:%d\"", p->ports[i]);
-    snprintf(m, sizeof m, "(allow %s (%s udp%s))\n", op, end, port);
+    snprintf(m, sizeof m, "(allow %s (%s %s%s))\n", op, end, proto, port);
     w_sb_put(b, m);
   }
 }
@@ -632,11 +637,15 @@ static int w_sandbox_enter(const WSandboxSpec *s, char *err, size_t en) {
   if (s->exec) w_sb_put(&b, "(allow signal (target children))\n");
   if (!s->net) w_sb_put(&b, "(deny network*)\n");
   else {
-    /* UDP by the granted ports; name lookups go through a system service */
+    /* by the granted ports; name lookups go through a system service */
     w_sb_put(&b, "(deny network* (local udp) (remote udp))\n");
-    w_sb_udp(&b, "network-outbound", "remote", &s->udp_out);
-    w_sb_udp(&b, "network-bind", "local", &s->udp_in);
-    w_sb_udp(&b, "network-inbound", "local", &s->udp_in);
+    w_sb_ports(&b, "network-outbound", "remote", "udp", &s->udp_out);
+    w_sb_ports(&b, "network-bind", "local", "udp", &s->udp_in);
+    w_sb_ports(&b, "network-inbound", "local", "udp", &s->udp_in);
+    w_sb_put(&b, "(deny network-outbound (remote tcp))\n(deny network-bind network-inbound (local tcp))\n");
+    w_sb_ports(&b, "network-outbound", "remote", "tcp", &s->tcp_out);
+    w_sb_ports(&b, "network-bind", "local", "tcp", &s->tcp_in);
+    w_sb_ports(&b, "network-inbound", "local", "tcp", &s->tcp_in);
   }
   if (!s->exec) w_sb_put(&b, "(deny process-exec*)\n(deny process-fork)\n");
   else {
@@ -780,13 +789,15 @@ static int w_landlock(const WSandboxSpec *s, char *err, size_t en) {
   long abi = syscall(__NR_landlock_create_ruleset, NULL, 0, 1 /* LANDLOCK_CREATE_RULESET_VERSION */);
   if (abi < 1) return 1; /* no Landlock in this kernel */
   uint64_t handled = W_LL_ABI1_ALL | (abi >= 2 ? W_LL_REFER : 0) | (abi >= 3 ? W_LL_TRUNCATE : 0);
-  /* ABI 4 and later also handle TCP: with no rules, no bind and no connect.
+  /* ABI 4 and later also handle TCP: with Net or Listen, by port, unless an
+     entry covers them all, and without them no bind and no connect.
      ABI 6 and later scope abstract Unix sockets and signals: only processes
      in this sandbox (this one, and with Exec what it starts) can be reached.
      Pathname Unix sockets are refused by seccomp below, without Net/Listen.
-     ABI 10 and later handle UDP too: with Net or Listen, by port, unless an
-     entry covers them all. */
-  uint64_t net = (abi >= 4 && !s->net) ? (W_LL_NET_BIND_TCP | W_LL_NET_CONNECT_TCP) : 0;
+     ABI 10 and later handle UDP too, the same way. */
+  uint64_t net = 0;
+  if (abi >= 4 && !(s->net && s->tcp_in.any)) net |= W_LL_NET_BIND_TCP;
+  if (abi >= 4 && !(s->net && s->tcp_out.any)) net |= W_LL_NET_CONNECT_TCP;
   if (abi >= 10 && !(s->net && s->udp_in.any)) net |= W_LL_NET_BIND_UDP;
   if (abi >= 10 && !(s->net && s->udp_out.any)) net |= W_LL_NET_SEND_UDP;
   struct w_ll_ruleset_attr attr = {
@@ -803,8 +814,11 @@ static int w_landlock(const WSandboxSpec *s, char *err, size_t en) {
        it finds the route to each address. Sending from a socket that is not
        bound takes a free port, which is a bind to port 0 */
     bad |= w_ll_port(rs, 53, W_LL_NET_SEND_UDP, net);
+    bad |= w_ll_port(rs, 53, W_LL_NET_CONNECT_TCP, net);   /* a long answer */
     bad |= w_ll_port(rs, 0, W_LL_NET_SEND_UDP, net);
     bad |= w_ll_port(rs, 0, W_LL_NET_BIND_UDP, net);
+    for (int i = 0; i < s->tcp_out.n; i++) bad |= w_ll_port(rs, s->tcp_out.ports[i], W_LL_NET_CONNECT_TCP, net);
+    for (int i = 0; i < s->tcp_in.n; i++) bad |= w_ll_port(rs, s->tcp_in.ports[i], W_LL_NET_BIND_TCP, net);
     for (int i = 0; i < s->udp_out.n; i++) bad |= w_ll_port(rs, s->udp_out.ports[i], W_LL_NET_SEND_UDP, net);
     for (int i = 0; i < s->udp_in.n; i++) bad |= w_ll_port(rs, s->udp_in.ports[i], W_LL_NET_BIND_UDP, net);
   }
@@ -942,6 +956,18 @@ static int w_seccomp(const WSandboxSpec *s, char *err, size_t en) {
     W_SB(BPF_JMP | BPF_JEQ | BPF_K, AF_UNIX, 1, 0);
     W_SB(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EACCES, 0, 0);
     W_SB(BPF_RET | BPF_K, SECCOMP_RET_ALLOW, 0, 0);
+  } else if (!s->tcp_out.any || !s->tcp_in.any) {
+    /* Landlock's rules for TCP do not hold for Multipath TCP, which speaks
+       it to any server: no such sockets, nor io_uring, which opens them
+       without the socket system call */
+#ifdef __NR_io_uring_setup
+    W_SB(BPF_JMP | BPF_JEQ | BPF_K, __NR_io_uring_setup, 0, 1);
+    W_SB(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM, 0, 0);
+#endif
+    W_SB(BPF_JMP | BPF_JEQ | BPF_K, __NR_socket, 0, 3);
+    W_SB(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[2]), 0, 0);
+    W_SB(BPF_JMP | BPF_JEQ | BPF_K, 262 /* IPPROTO_MPTCP */, 0, 1);
+    W_SB(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPROTONOSUPPORT, 0, 0);
   }
   W_SB(BPF_RET | BPF_K, SECCOMP_RET_ALLOW, 0, 0);
 #undef W_SB
