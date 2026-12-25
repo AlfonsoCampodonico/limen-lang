@@ -219,7 +219,8 @@
    },
    "exit": 0,
    "stderr_has": [
-    "units kept)"
+    "(1 units name what changed)",
+    "(2 made)"
    ]
   },
   {
@@ -303,7 +304,8 @@
    },
    "exit": 0,
    "stderr_has": [
-    "units kept)"
+    "(0 units name what changed)",
+    "(1 made)"
    ]
   },
   {
