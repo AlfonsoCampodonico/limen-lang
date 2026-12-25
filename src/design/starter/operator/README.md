@@ -22,6 +22,39 @@ do what `deploy.yaml` does, so a rule you forget there fails the test.
   goes in three places: `plan` and `sync`, `watches` in `main`, and the rules
   in `deploy.yaml`.
 
+## Say no, or fill in
+
+The schema in `crd.yaml` refuses what is wrong in itself, a `port` of 0, and a
+validation rule there (`x-kubernetes-validations`) compares fields. For a rule
+that needs code, or the cluster, the API server can ask the operator before it
+keeps an object:
+
+```
+fn hooks() -> List[kube.Hook] {
+    [kube.check(app.apps(), |ask| if ask.object.spec.image.ends_with(":latest") { Err("spec.image: name a version") } else { Ok(()) })]
+}
+```
+
+In `main`, take the port with
+`kube.webhooks(root.listen, "0.0.0.0:9443", "__NAME__", hooks())` and give it to
+`k.operate` as `webhooks: Some(...)`. The operator makes its certificate and
+renews it. `deploy.yaml` then needs:
+
+- a Service `__NAME__` with port 9443, and `--grant`, `listen=0.0.0.0:9443`
+  among the container's `args`;
+- a `readinessProbe` of `httpGet: { path: /ready, port: 9443, scheme: HTTPS }`;
+- in the Role, `create` of secrets, and `get` and `update` of the secret
+  `__NAME__-certificate`;
+- in the ClusterRole, `get` and `patch` of the
+  `validatingwebhookconfigurations` (group `admissionregistration.k8s.io`)
+  named `__NAME__`;
+- a ValidatingWebhookConfiguration `__NAME__`, whose webhook asks the Service
+  at `/check/example.com/v1/apps`.
+
+`kube.change` fills in or corrects an object the same way, through a
+MutatingWebhookConfiguration. In a test, `kube.fake(..., webhooks: hooks())`
+refuses what the cluster would.
+
 ## Run it from here
 
 With a cluster in your kubeconfig, such as one from `kind create cluster`:

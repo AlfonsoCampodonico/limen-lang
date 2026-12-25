@@ -8125,7 +8125,9 @@ static VTls *w_mem_tls(VTls *t, int fd) {
 }
 W_RT int w_tls_accept(WCap *l, WCap *conn, WIo *r) {
   char err[300];
-  conn->tls = w_mem_tls(vtls_new((SSL_CTX *)l->tls, conn->fd, 1, err, sizeof err), conn->fd);
+  SSL_CTX *ctx = vtls_now((SSL_CTX *)l->tls);
+  conn->tls = w_mem_tls(vtls_new(ctx, conn->fd, 1, err, sizeof err), conn->fd);
+  SSL_CTX_free(ctx);   /* the session holds it */
   if (conn->tls) return 1;
   Cap_sock_close(conn); Cap_drop(conn);
   *r = io_err(2, err);
@@ -8359,9 +8361,22 @@ W_RT WIo Cap_listen_on_tls(WCap *l, WStr *addr, WStr *cert, WStr *key) {
   char err[300];
   SSL_CTX *ctx = vtls_server_ctx(cert->data, (size_t)cert->len, key->data, (size_t)key->len, (const unsigned char *)l->alpn, (size_t)l->nalpn, err, sizeof err);
   WCap *c = (WCap *)r.ptr;
+  if (ctx && !vtls_now_add(ctx)) { SSL_CTX_free(ctx); ctx = NULL; snprintf(err, sizeof err, "tls: out of memory"); }
   if (!ctx) { Cap_sock_close(c); Cap_drop(c); return io_err(2, err); }
   c->tls = ctx;
   return r;
+}
+/* Listener.replace_certificate(cert, key): connections accepted from now on
+   get this certificate, on every socket of the listener. */
+W_RT WIo Cap_listener_replace(WCap *l, WStr *cert, WStr *key) {
+  char err[300];
+  if (!l->tls) return io_err(2, "tls: the listener does not speak TLS");
+  /* the protocols it offers stay as they were */
+  VTlsAlpn *a = vtls_alpn_index < 0 ? NULL : (VTlsAlpn *)SSL_CTX_get_ex_data((SSL_CTX *)l->tls, vtls_alpn_index);
+  SSL_CTX *ctx = vtls_server_ctx(cert->data, (size_t)cert->len, key->data, (size_t)key->len, a ? a->data : NULL, a ? a->len : 0, err, sizeof err);
+  if (!ctx) return io_err(2, err);
+  vtls_now_set((SSL_CTX *)l->tls, ctx);
+  return io_ok(NULL);
 }
 #else
 #define W_NO_TLS "tls: this program was built without TLS (OpenSSL was not found when it was compiled)"
@@ -8419,6 +8434,7 @@ W_RT WStr *w_quic(WCap *u, int64_t op, int64_t id, int64_t level, WStr *a, WStr 
   const char *m = "quic: this program was built without OpenSSL";
   WStr *s = Str_new((int64_t)strlen(m) + 1); s->data[0] = 1; memcpy(s->data + 1, m, strlen(m)); return s;
 }
+W_RT WIo Cap_listener_replace(WCap *l, WStr *cert, WStr *key) { (void)l; (void)cert; (void)key; return io_err(2, W_NO_TLS); }
 W_RT WIo Cap_listen_on_tls(WCap *l, WStr *addr, WStr *cert, WStr *key) {
   (void)cert; (void)key;
   if (w_revoked(l)) return io_err(1, "listen: revoked");
@@ -11270,6 +11286,7 @@ W_REFUSE(void, w_sock_release_fd, (int fd))
 #endif
 W_RT WIo Cap_listen_on(WCap *l, WStr *addr) { return w_one_addr(l, addr, false, "listen"); }
 W_RT WIo Cap_listen_on_tls(WCap *l, WStr *addr, WStr *cert, WStr *key) { (void)cert; (void)key; return w_one_addr(l, addr, false, "listen"); }
+W_REFUSE(WIo, Cap_listener_replace, (WCap *l, WStr *cert, WStr *key))
 W_RT WIo Cap_listen_udp(WCap *l, WStr *addr) { return w_one_addr(l, addr, true, "listen"); }
 W_RT WIo Cap_net_udp(WCap *n, WStr *addr) { return w_one_addr(n, addr, true, "net"); }
 W_RT WIo Cap_net_trusting(WCap *n, WStr *pem) { (void)pem; return w_one_no_tls(n); }
