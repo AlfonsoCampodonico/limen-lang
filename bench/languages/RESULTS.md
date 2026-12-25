@@ -33,6 +33,9 @@ wrk had its two CPUs full with `limen-raw` and `blood`, so the difference betwee
 them says little. Another program ran for a few seconds during the last round;
 the medians are the same to within 1.5% without it.
 
+`python3 bench/languages/run.py web 9 4 limen-raw,blood`, with wrk 4.2.0, gives
+the same: 359,838 for `limen-raw` and 363,562 for `blood` on `GET /json`.
+
 ## Programs
 
 `python3 bench/languages/run.py programs 7`: seconds, the median of 7 runs, or 3
