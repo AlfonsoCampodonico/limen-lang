@@ -1,0 +1,14 @@
+{
+  "kind": "out",
+  "file": "postgres-struct-rows.lmn",
+  "server": "python3 server.py",
+  "grants": [
+    "net=127.0.0.1"
+  ],
+  "args": [
+    "@PORT@"
+  ],
+  "stdout": "good: Ok(Ok([Rec { id: 7, score: -2.5, lit: true, code: Code { text: \"a\" }, raw: Some(bytes([0, 255])) }, Rec { id: -9223372036854775808, score: 0.0, lit: false, code: Code { text: \"b\" }, raw: None }]))\n  Ok(Ok(Some(Rec { id: 7, score: -2.5, lit: true, code: Code { text: \"a\" }, raw: Some(bytes([0, 255])) })))\ngood: Ok(Ok([Rec { id: 7, score: -2.5, lit: true, code: Code { text: \"a\" }, raw: Some(bytes([0, 255])) }, Rec { id: -9223372036854775808, score: 0.0, lit: false, code: Code { text: \"b\" }, raw: None }]))\n  Ok(Ok(Some(Rec { id: 7, score: -2.5, lit: true, code: Code { text: \"a\" }, raw: Some(bytes([0, 255])) })))\nnone: Ok(Ok([]))\n  Ok(Ok(None))\nnone: Ok(Ok([]))\n  Ok(Ok(None))\nmissing: Ok(Err(Failed(\"postgres: no column `id` for `Rec.id`; the row has extra, score\")))\n  Ok(Err(Failed(\"postgres: no column `id` for `Rec.id`; the row has extra, score\")))\nmissing: Ok(Err(Failed(\"postgres: no column `id` for `Rec.id`; the row has extra, score\")))\n  Ok(Err(Failed(\"postgres: no column `id` for `Rec.id`; the row has extra, score\")))\nnull: Ok(Err(Failed(\"postgres: column `id` is NULL, but `Rec.id` is not an Option\")))\n  Ok(Ok(Some(Rec { id: 7, score: -2.5, lit: true, code: Code { text: \"a\" }, raw: Some(bytes([0, 255])) })))\nnull: Ok(Err(Failed(\"postgres: column `id` is NULL, but `Rec.id` is not an Option\")))\n  Ok(Ok(Some(Rec { id: 7, score: -2.5, lit: true, code: Code { text: \"a\" }, raw: Some(bytes([0, 255])) })))\nrefused: Ok(Err(Failed(\"postgres: column `code` for `Rec.code`: no such code\")))\n  Ok(Ok(Some(Rec { id: 7, score: -2.5, lit: true, code: Code { text: \"a\" }, raw: Some(bytes([0, 255])) })))\nrefused: Ok(Err(Failed(\"postgres: column `code` for `Rec.code`: no such code\")))\n  Ok(Ok(Some(Rec { id: 7, score: -2.5, lit: true, code: Code { text: \"a\" }, raw: Some(bytes([0, 255])) })))\npanics: Err(\"the program's own\")\n  Ok(Ok(Some(Rec { id: 7, score: -2.5, lit: true, code: Code { text: \"a\" }, raw: Some(bytes([0, 255])) })))\npanics: Err(\"the program's own\")\n  Ok(Ok(Some(Rec { id: 7, score: -2.5, lit: true, code: Code { text: \"a\" }, raw: Some(bytes([0, 255])) })))\nfails: Ok(Err(Failed(\"postgres: division by zero (22012)\")))\n  Ok(Err(Failed(\"postgres: division by zero (22012)\")))\nfails: Ok(Err(Failed(\"postgres: division by zero (22012)\")))\n  Ok(Err(Failed(\"postgres: division by zero (22012)\")))\n",
+  "stderr": "",
+  "exit": 0
+}
