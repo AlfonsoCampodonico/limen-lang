@@ -320,6 +320,11 @@ kubeconfig.
   written itself. `k.live()` asks the API server. Kept as JSON text, 10,000
   pods of 3 KB take 35 MB; as structs they took ten times that. Not there:
   indexes on fields of one's own choice, and caching the metadata alone.
+- Admission webhooks (done): `kube.check` and `kube.change`, answered by every
+  replica of an operator, with a certificate it makes, shares and renews
+  itself, or cert-manager's files. `kube.fake` asks them in tests. For it,
+  `Listener.replace_certificate`. Not there: webhooks that convert between the
+  versions of a kind.
 - Projects to start from (done): `limen new DIR --operator` writes an operator
   with its resource, permissions and image, and `limen new DIR --api` a JSON
   API over Postgres, also with what runs it in a cluster.

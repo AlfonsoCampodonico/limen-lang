@@ -253,22 +253,6 @@
       "stderr": ""
     },
     {
-      "name": "a grant for a program that is given its own when it starts",
-      "run": [
-        "sh",
-        "-c",
-        "PATH=@CASE@/tools:$PATH; limen build plain.lmn --grant fs=."
-      ],
-      "env": {
-        "TOOLS_SAID": "@CASE@/said",
-        "LIMEN_CACHE": "@CASE@/cache"
-      },
-      "exit": 2,
-      "stderr_has": [
-        "--grant is for `limen run`"
-      ]
-    },
-    {
       "name": "an identifier that is none",
       "run": [
         "sh",

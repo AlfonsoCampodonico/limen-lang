@@ -1,0 +1,151 @@
+// The grants `limen build --grant` puts in a program. The runtime leaves a
+// place for them in every program (`w_built_in` in src/runtime/limen_rt.c),
+// found by its first bytes; they are written into the linked program, so
+// that what the build cache keeps of it is the same for any grants. An
+// Apple program is signed: the digests of the pages changed are made again.
+use hash
+
+// How many bytes of grants the place holds, a NUL after them.
+fn room() -> Int {
+    2031
+}
+
+// The first bytes of the place. Made here, so that no program holding this
+// one's text has them twice.
+fn mark() -> Str {
+    let del = "\u{7f}"
+    del + ["LIMEN", "GRANTS"].join(del) + del + "\n" + "\0"
+}
+
+// Where the grants go in the program `data`: every place there is one.
+fn places(data: Str) -> List[Int] {
+    let m = mark()
+    let mut found: List[Int] = []
+    let mut at = 0
+    while true {
+        match data.slice(at, data.len()).index_of(m) {
+            Some(i) => {
+                found.push(at + i + m.len())
+                at = at + i + m.len()
+            },
+            None => {
+                break
+            },
+        }
+    }
+    found
+}
+
+// The grants in the program `data`: None when it is not a program with a
+// place for them, and [] when it has none of its own.
+pub fn read(data: Str) -> Result[Option[List[Str]], Str] {
+    match places(data) {
+        [] => Ok(None),
+        [at] => {
+            let text = data.slice(at, (at + room() + 1).min(data.len()))
+            let end = text.index_of("\0") ?? text.len()
+            Ok(Some(text.slice(0, end).split("\n").filter(|g| g != "")))
+        },
+        _ => Err("holds another Limen program in it, so its grants cannot be told apart"),
+    }
+}
+
+// The program `data` with `grants` in it.
+pub fn put(data: Str, grants: List[Str]) -> Result[Bytes, Str] {
+    let text = grants.join("\n")
+    if text.contains("\0") || grants.any(|g| g.contains("\n")) {
+        return Err("a grant is one line")
+    }
+    if text.len() > room() {
+        return Err("the grants are {text.len()} bytes, and a program has room for {room()}")
+    }
+    let at = match places(data) {
+        [at] => at,
+        [] => {
+            return Err("the program has no place for grants")
+        },
+        _ => {
+            return Err("the program holds another Limen program in it, so there is no telling where its grants go")
+        },
+    }
+    let mut out = data.to_bytes()
+    for (i, b) in text.to_bytes().to_list().with_index() {
+        out[at + i] = b
+    }
+    sign(mut out, at, at + text.len())?
+    Ok(out)
+}
+
+fn le32(b: Bytes, at: Int) -> Int {
+    b[at] | b[at + 1] << 8 | b[at + 2] << 16 | b[at + 3] << 24
+}
+
+fn be32(b: Bytes, at: Int) -> Int {
+    b[at] << 24 | b[at + 1] << 16 | b[at + 2] << 8 | b[at + 3]
+}
+
+// Make the signature of an Apple program `b` (64-bit Mach-O) hold again
+// after its bytes from `lo` to `hi` changed. Anything else has none.
+fn sign(mut b: Bytes, lo: Int, hi: Int) -> Result[(), Str] {
+    if b.len() < 32 || le32(b, 0) != 0xfeedfacf {
+        return Ok(())
+    }
+    let mut at = 32
+    for _ in 0..<le32(b, 16) {
+        // LC_CODE_SIGNATURE: where the signature is
+        if le32(b, at) == 29 {
+            return sign_at(mut b, le32(b, at + 8), lo, hi)
+        }
+        at = at + le32(b, at + 4)
+    }
+    Ok(())
+}
+
+// The signature at `top`: a directory of parts, of which those that begin
+// with 0xfade0c02 have a digest of each page of the file.
+fn sign_at(mut b: Bytes, top: Int, lo: Int, hi: Int) -> Result[(), Str] {
+    for i in 0..<be32(b, top + 8) {
+        let d = top + be32(b, top + 12 + i * 8 + 4)
+        if be32(b, d) != 0xfade0c02 {
+            continue
+        }
+        // digests of 32 bytes, SHA-256's
+        if b[d + 36] != 32 || b[d + 37] != 2 {
+            return Err("the program's signature is not one `limen build` can make again")
+        }
+        let (digests, limit, page) = (d + be32(b, d + 16), be32(b, d + 32), 1 << b[d + 39])
+        for p in lo / page..<(hi - 1).max(lo) / page + 1 {
+            let sum = hash.sha256(b.slice(p * page, ((p + 1) * page).min(limit)))
+            for k in 0..<32 {
+                b[digests + p * 32 + k] = sum[k]
+            }
+        }
+    }
+    Ok(())
+}
+
+fn many(s: Str, n: Int) -> Str {
+    (0..<n).map(|_| s).join("")
+}
+
+// Some bytes that look like a program with a place for grants.
+fn sample() -> Str {
+    "ELF" + many("x", 5000) + mark() + many("\0", room() + 1) + "tail"
+}
+
+test "grants go in and come out" {
+    let gs = ["fs=args:ro", "net=example.com"]
+    let got = put(sample(), gs) ?? bytes([])
+    assert_eq(got.len(), sample().len())
+    assert_eq(read(got.to_str()) ?? None, Some(gs))
+    assert_eq(read(sample()) ?? None, Some([]))
+    assert_eq(read("no program") ?? None, None)
+}
+
+test "what does not fit is refused" {
+    assert(put(sample(), ["fs=" + many("x", room())]).is_err())
+    assert(put(sample() + sample(), ["fs=args"]).is_err())
+    assert(put("no program", ["fs=args"]).is_err())
+    assert(put(sample(), ["fs=a\nnet=*"]).is_err())
+    assert(read(sample() + sample()).is_err())
+}

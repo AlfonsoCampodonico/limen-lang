@@ -1237,6 +1237,7 @@ struct WCap {
   int64_t rc; int kind;
   char **hosts; int nhosts;   /* Net: allowlist entries */
   char *root; bool ro;        /* Fs: realpath of root, NULL = not granted */
+  bool named;                 /* Fs: `fs=args`, the files the command line names (w_named), with no root */
   int fd; int port;           /* Listener, Conn, UdpConn, UdpListener: the socket */
   int64_t inflight; int closing; /* operations in progress; close requested */
   int poked;  /* a UDP read's wait is to end early (w_quic, op 6) */
@@ -2145,6 +2146,7 @@ W_TLS_FN void w_prof_leave(int32_t *prev);
 W_RT void w_prof_start(const char *const *names, int64_t *calls, int64_t *samples, int32_t n);
 #define W_PROF(id) int32_t w_prof_prev_ __attribute__((cleanup(w_prof_leave))) = w_prof_enter(id)
 W_RT WIo Cap_listen_on_tls(WCap *l, WStr *addr, WStr *cert, WStr *key);
+W_RT WIo Cap_listener_replace(WCap *l, WStr *cert, WStr *key);
 
 /* ---------- stdin ----------
    Read through the poller like a socket: a task waiting for input parks,

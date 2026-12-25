@@ -761,13 +761,14 @@ fn grant(kind: Str, v: Value, span: ast.Span, dir: Str, before: List[(Str, Str)]
     if kind == "fs" && values.len() > 1 {
         return Err(bad("fs takes one directory"))
     }
-    // an fs directory is relative to the manifest, its `:ro` kept
+    // an fs directory is relative to the manifest, its `:ro` kept; `args` is
+    // the files the command line names
     let values = if kind != "fs" {
         values
     } else {
         values.map(|v| {
             let (d, ro) = if v.ends_with(":ro") { (v.slice(0, v.len() - 3), ":ro") } else { (v, "") }
-            (if paths.is_relative(d) { paths.concat(dir, d) } else { d }) + ro
+            (if paths.is_relative(d) && d != "args" { paths.concat(dir, d) } else { d }) + ro
         })
     }
     if values.any(|v| v == "") {

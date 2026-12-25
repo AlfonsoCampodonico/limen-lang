@@ -2645,6 +2645,10 @@ fn prim(mut self: Cg, ind: Str, dst: Str, t: types.Ty, name: Str, rt: types.Ty, 
             self.tls = true
             self.io_result(ind, dst, t, "Cap_listen_on_tls({arg(0)}, {arg(1)}, {arg(2)}, {arg(3)})", "(WCap*)r_.ptr")
         },
+        ("cap_replace_certificate", _) => {
+            self.tls = true
+            self.io_result(ind, dst, t, "Cap_listener_replace({arg(0)}, {arg(1)}, {arg(2)})", "0")
+        },
         ("cap_udp", TCap("Net")) => self.io_result(ind, dst, t, "Cap_net_udp({arg(0)}, {arg(1)})", "(WCap*)r_.ptr"),
         ("cap_udp", _) => self.io_result(ind, dst, t, "Cap_listen_udp({arg(0)}, {arg(1)})", "(WCap*)r_.ptr"),
         ("cap_send", _) => self.io_result(ind, dst, t, "Cap_udp_send({arg(0)}, {arg(1)})", "0"),
@@ -4042,7 +4046,7 @@ fn contents(self: Cg, t: types.Ty) -> List[types.Ty] {
 pub fn uses_openssl(r: ir.Rhs) -> Bool {
     match r {
         CallC(cs, _, _, _) => cs.lib == "limen" && ["limen_crypto", "limen_quic_conn", "limen_quic_listener", "limen_quic_seal", "limen_quic_open"].contains(cs.sym),
-        Prim("cap_get" | "cap_start_tls" | "cap_connect_tls" | "cap_trusting" | "cap_presenting" | "cap_on_tls", _, _, _) => true,
+        Prim("cap_get" | "cap_start_tls" | "cap_connect_tls" | "cap_trusting" | "cap_presenting" | "cap_on_tls" | "cap_replace_certificate", _, _, _) => true,
         Prim("cap_offering", TCap("Net"), _, _) => true,
         _ => false,
     }
