@@ -842,6 +842,8 @@ struct Flow {
     stop: Int,
     // this end reads no more of it, or is done with it altogether
     ignored: Bool,
+    // all of it was read before it had a `Flow` (see `known`)
+    whole: Bool,
     released: Bool,
 }
 
@@ -2787,7 +2789,7 @@ fn new_stream(self: Core, id: Int) -> Flow {
         1 => p.uni,
         _ => p.own_bidi,
     }
-    Flow { sends: k != 3, receives: k != 1, out: outflow(), out_max, need: 0, fin: false, fin_sent: false, fin_acked: false, reset: -1, reset_acked: false, queued: false, inp: inflow(), in_max: stream_window(), in_window: stream_window(), in_at: self.now, high: 0, size: -1, peer_reset: -1, stopped: -1, stop: 0, ignored: false, released: false }
+    Flow { sends: k != 3, receives: k != 1, out: outflow(), out_max, need: 0, fin: false, fin_sent: false, fin_acked: false, reset: -1, reset_acked: false, queued: false, inp: inflow(), in_max: stream_window(), in_window: stream_window(), in_at: self.now, high: 0, size: -1, peer_reset: -1, stopped: -1, stop: 0, ignored: false, whole: false, released: false }
 }
 
 // Is `id` a stream this end may send on? If not, the peer is wrong to speak
@@ -2838,7 +2840,8 @@ fn on_data(mut self: Core, id: Int, off: Int, data: Bytes, fin: Bool) {
         self.asked.push((id, data))
         return
     }
-    if !self.receivable(id) {
+    if !self.receivable(id) || self.streams[id].whole {
+        // or it came again, as the client did not hear that it came
         return
     }
     let end = off + data.len()
@@ -2888,7 +2891,7 @@ fn extend(mut self: Core, id: Int, end: Int, fin: Bool) -> Bool {
 }
 
 fn on_reset(mut self: Core, id: Int, code: Int, size: Int) {
-    if !self.receivable(id) || !self.extend(id, size, true) || self.streams[id].peer_reset >= 0 {
+    if !self.receivable(id) || self.streams[id].whole || !self.extend(id, size, true) || self.streams[id].peer_reset >= 0 {
         return
     }
     self.streams[id].peer_reset = code
@@ -5111,7 +5114,7 @@ fn known(mut self: Core, id: Int) {
     if self.error != "" || self.streams.contains(id) || id & 3 != 0 || id >> 2 >= self.opened[2] {
         return
     }
-    self.streams[id] = { self.new_stream(id) with size: 0, ignored: true }
+    self.streams[id] = { self.new_stream(id) with size: 0, ignored: true, whole: true }
     self.talks = self.talks + 1
 }
 
