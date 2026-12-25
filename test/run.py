@@ -606,7 +606,7 @@ NOT_BOARD += """
     output-order-limit proto-recursive refined-value sort-cancel
     sort-cancel-keeps sort-leads split-long
     std-arena-escapes std-arena-stops std-compress std-compress-level-from
-    std-hash std-http-uploads std-otlp std-regex-depth std-supervisor std-trace-otlp
+    std-hash std-http-cors std-http-uploads std-otlp std-regex-depth std-supervisor std-trace-otlp
     tasks-many-ways text-append-many text-find toml-keys-again toml-parse-errors xc-long
     yaml-large yaml-nested-collection-keys yaml-stringify-edge
     yaml-stringify-odd-tags

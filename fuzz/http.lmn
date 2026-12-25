@@ -1,7 +1,7 @@
 // Fuzz the HTTP server: send mutated requests to a real server and check
 // that it never panics, never hangs past its time limits, and answers
-// every connection with nothing or with well-formed responses (200, 400 or
-// 408).
+// every connection with nothing or with well-formed responses (200, 400, 408,
+// or 413 for a chunk whose size is over the limit).
 //
 //   limen build fuzz/http.lmn -o /tmp/fh
 //   /tmp/fh --grant listen=127.0.0.1:0 --grant net=127.0.0.1 --seed 1 -- 20000
@@ -63,7 +63,7 @@ fn well_formed(reply: Str) -> Bool {
             return false
         }
         let status = rest.slice(9, 12)
-        if status != "200" && status != "400" && status != "408" {
+        if !["200", "400", "408", "413"].contains(status) {
             return false
         }
         let end = rest.index_of("\r\n\r\n") ?? { return false }
