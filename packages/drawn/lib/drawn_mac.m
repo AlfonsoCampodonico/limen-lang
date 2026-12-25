@@ -121,7 +121,7 @@ static CADisplayLink *link_;
 static pthread_mutex_t link_mu = PTHREAD_MUTEX_INITIALIZER;
 static int asked, running, quiet;   // a tick is asked for; the link is not paused; ticks since one was
 
-enum { E_TICK = 0, E_POINTER, E_DOWN, E_UP, E_WHEEL, E_SIZE, E_LEFT, E_NEXT, E_BEFORE, E_CLOSE, E_TYPED, E_COMPOSED, E_GO, E_ERASE, E_ALL, E_COPY, E_CUT, E_UNDO, E_REDO, E_ENTER, E_BLINK, E_ESCAPE, E_PART, E_READING, E_CLICK, E_SHOW, E_SAY };
+enum { E_TICK = 0, E_POINTER, E_DOWN, E_UP, E_WHEEL, E_SIZE, E_LEFT, E_NEXT, E_BEFORE, E_CLOSE, E_TYPED, E_COMPOSED, E_GO, E_ERASE, E_ALL, E_COPY, E_CUT, E_UNDO, E_REDO, E_ENTER, E_BLINK, E_ESCAPE, E_PART, E_READING, E_CLICK, E_SHOW, E_SAY, E_BREAK };
 
 // The field that has the keyboard, as the program last told: for AppKit's
 // thread only, as is all that follows.
@@ -167,7 +167,8 @@ static double bytes_of(NSString *s, NSUInteger units) {
 @property(copy) NSString *title, *text;
 @property(weak) DrawnView *view;
 @end
-enum { P_LABEL, P_BUTTON, P_OFF, P_ON, P_ENTRY, P_PASSWORD, P_PICTURE };
+enum { P_LABEL, P_BUTTON, P_OFF, P_ON, P_ENTRY, P_PASSWORD, P_PICTURE, P_AREA };
+static BOOL typed_in(int what) { return what == P_ENTRY || what == P_PASSWORD || what == P_AREA; }
 static NSArray<DrawnPart *> *parts;
 static BOOL asked_parts;
 
@@ -183,6 +184,7 @@ static BOOL asked_parts;
     case P_BUTTON: return NSAccessibilityButtonRole;
     case P_OFF: case P_ON: return NSAccessibilityCheckBoxRole;
     case P_ENTRY: case P_PASSWORD: return NSAccessibilityTextFieldRole;
+    case P_AREA: return NSAccessibilityTextAreaRole;
     case P_PICTURE: return NSAccessibilityImageRole;
     default: return NSAccessibilityStaticTextRole;
   }
@@ -194,13 +196,13 @@ static BOOL asked_parts;
     case P_LABEL: return self.title;
     case P_OFF: return @0;
     case P_ON: return @1;
-    case P_ENTRY: case P_PASSWORD: return self.text;
+    case P_ENTRY: case P_PASSWORD: case P_AREA: return self.text;
     default: return nil;
   }
 }
-- (void)setAccessibilityValue:(id)v { if ((self.what == P_ENTRY || self.what == P_PASSWORD) && [v isKindOfClass:NSString.class]) say(E_SAY, self.name_, v); }
+- (void)setAccessibilityValue:(id)v { if (typed_in(self.what) && [v isKindOfClass:NSString.class]) say(E_SAY, self.name_, v); }
 - (BOOL)isAccessibilityFocused { return self.focused; }
-- (void)setAccessibilityFocused:(BOOL)on { if (on && (self.what == P_ENTRY || self.what == P_PASSWORD)) tell(E_CLICK, self.name_, 0, 0); }
+- (void)setAccessibilityFocused:(BOOL)on { if (on && typed_in(self.what)) tell(E_CLICK, self.name_, 0, 0); }
 - (BOOL)accessibilityPerformPress {
   if (self.what == P_LABEL || self.what == P_PICTURE) return NO;
   tell(E_CLICK, self.name_, 0, 0);
@@ -214,7 +216,7 @@ static BOOL asked_parts;
 - (NSRange)accessibilityVisibleCharacterRange { return NSMakeRange(0, self.text.length); }
 - (NSString *)accessibilityStringForRange:(NSRange)r { return r.location <= self.text.length && r.length <= self.text.length - r.location ? [self.text substringWithRange:r] : nil; }
 - (BOOL)isAccessibilitySelectorAllowed:(SEL)s {
-  BOOL entry = self.what == P_ENTRY || self.what == P_PASSWORD;
+  BOOL entry = typed_in(self.what);
   if (s == @selector(accessibilityPerformPress)) return self.what != P_LABEL && self.what != P_PICTURE;
   if (s == @selector(setAccessibilityValue:) || s == @selector(setAccessibilityFocused:)) return entry;
   if (s == @selector(accessibilitySelectedTextRange) || s == @selector(setAccessibilitySelectedTextRange:) || s == @selector(accessibilitySelectedText) || s == @selector(accessibilityNumberOfCharacters) || s == @selector(accessibilityVisibleCharacterRange) || s == @selector(accessibilityStringForRange:)) return entry;
@@ -287,15 +289,16 @@ static BOOL asked_parts;
   else [super keyDown:e];
 }
 - (void)doCommandBySelector:(SEL)what {
-  // which key it is, how far it goes (letter, word, line), and which way
+  // which key it is, how far it goes (letter, word, line's end, a line up or
+  // down, a page, the text's end), and which way
   static NSDictionary<NSString *, NSArray<NSNumber *> *> *all;
   if (!all) {
     NSMutableDictionary *d = [NSMutableDictionary dictionary];
     NSArray *moves = @[
       @[@"moveLeft", @0, @1], @[@"moveBackward", @0, @1], @[@"moveRight", @0, @0], @[@"moveForward", @0, @0],
       @[@"moveWordLeft", @1, @1], @[@"moveWordBackward", @1, @1], @[@"moveWordRight", @1, @0], @[@"moveWordForward", @1, @0],
-      @[@"moveToBeginningOfLine", @2, @1], @[@"moveToLeftEndOfLine", @2, @1], @[@"moveToBeginningOfParagraph", @2, @1], @[@"moveToBeginningOfDocument", @2, @1], @[@"moveUp", @2, @1],
-      @[@"moveToEndOfLine", @2, @0], @[@"moveToRightEndOfLine", @2, @0], @[@"moveToEndOfParagraph", @2, @0], @[@"moveToEndOfDocument", @2, @0], @[@"moveDown", @2, @0],
+      @[@"moveToBeginningOfLine", @2, @1], @[@"moveToLeftEndOfLine", @2, @1], @[@"moveToBeginningOfParagraph", @2, @1], @[@"moveToBeginningOfDocument", @5, @1], @[@"moveUp", @3, @1], @[@"pageUp", @4, @1], @[@"scrollPageUp", @4, @1],
+      @[@"moveToEndOfLine", @2, @0], @[@"moveToRightEndOfLine", @2, @0], @[@"moveToEndOfParagraph", @2, @0], @[@"moveToEndOfDocument", @5, @0], @[@"moveDown", @3, @0], @[@"pageDown", @4, @0], @[@"scrollPageDown", @4, @0],
     ];
     for (NSArray *m in moves) {
       d[[m[0] stringByAppendingString:@":"]] = @[@(E_GO), m[1], m[2], @0];
@@ -308,11 +311,13 @@ static BOOL asked_parts;
     d[@"deleteToBeginningOfLine:"] = d[@"deleteToBeginningOfParagraph:"] = @[@(E_ERASE), @2, @1, @0];
     d[@"deleteToEndOfLine:"] = d[@"deleteToEndOfParagraph:"] = @[@(E_ERASE), @2, @0, @0];
     d[@"insertNewline:"] = @[@(E_ENTER), @0, @0, @0];
+    d[@"insertLineBreak:"] = d[@"insertNewlineIgnoringFieldEditor:"] = @[@(E_BREAK), @0, @0, @0];
     d[@"insertTab:"] = @[@(E_NEXT), @0, @0, @0];
     d[@"insertBacktab:"] = @[@(E_BEFORE), @0, @0, @0];
     d[@"cancelOperation:"] = @[@(E_ESCAPE), @0, @0, @0];
     all = d;
   }
+  if (what == @selector(insertNewline:) && NSApp.currentEvent.modifierFlags & NSEventModifierFlagShift) what = @selector(insertLineBreak:);
   NSArray<NSNumber *> *a = all[NSStringFromSelector(what)];
   if (a) tell(a[0].intValue, a[1].doubleValue, a[2].doubleValue, a[3].doubleValue);
 }
