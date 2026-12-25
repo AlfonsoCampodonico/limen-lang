@@ -6,6 +6,9 @@ fn app(r: http.Raw, mut out: http.Reply) {
         out.send(200, "text/plain", "{xs[1]}")
     } else if r.path_is("/headers") {
         out.send(200, "text/plain", "{r.headers().map(|h| "{h.name}={h.value};")}")
+    } else if r.path_is("/near") {
+        // `^` and `~`, `@` and a backquote are as far apart as `A` and `a`
+        out.send(200, "text/plain", "{r.header("x^LONG-name")} {r.header("X~long-NAME-of-more")} {r.header("X~long-NAME-of-mor^")}")
     } else if r.path_is("/silent") {
         ()
     } else if r.path_is("/twice") {
@@ -75,6 +78,10 @@ fn main(root: Root) -> Result[(), IoError] {
         let t = |pieces: List[Str]| out.print(talk(root.net, clock, l.port(), pieces))
         // together, and cut in the middle of a name, a CRLF and a body
         t(["GET /a HTTP/1.1\r\nHost: x\r\nUser-Agent: \t me \r\n\r\nPOST /b HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\nGET /c HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"])
+        t(["GET /near HTTP/1.1\r\nHOST: some-name.with-more.example:8080\r\nX~Long-Name: no\r\nX~Long-Name-Of-More: yes\r\nCONNECTION: Close\r\n\r\n"])
+        for host in ["some-name.with-more,example", "some-name.with-more.example:80a", "a,some-name.with", "\u{e9}some-name.with"] {
+            t(["GET /a HTTP/1.1\r\nHost: {host}\r\n\r\n"])
+        }
         t(["POST /d HTTP/1.1\r\nHost: x\r\nCont", "ent-Length: 5\r", "\n\r\nhe", "lloGET /e HTTP/1.0\r\n\r\n"])
         t(["GET /with HTTP/1.1\r\nHost: x\r\n\r\nHEAD /with HTTP/1.1\r\nHost: x\r\n\r\nHEAD /h HTTP/1.1\r\nHost: x\r\n\r\nGET /whole HTTP/1.1\r\nHost: x\r\n\r\nGET /last HTTP/1.1\r\nHost: x\r\n\r\nGET /never HTTP/1.1\r\nHost: x\r\n\r\n"])
         t(["GET /boom HTTP/1.1\r\nHost: x\r\n\r\nGET /silent HTTP/1.1\r\nHost: x\r\n\r\nGET /twice HTTP/1.1\r\nHost: x\r\n\r\nGET /bad-type HTTP/1.1\r\nHost: x\r\n\r\nGET /bad-header HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"])
