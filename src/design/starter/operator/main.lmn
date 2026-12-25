@@ -83,22 +83,25 @@ fn sync(client: kube.Client, clock: Clock, namespace: Str, name: Str) -> Result[
 
 fn main(root: Root) -> Result[(), dyn Error] {
     let l = log.to_stdout(root.stdout).json().with_clock(root.clock)
-    // in a pod, its service account; elsewhere, the kubeconfig in the
-    // directory granted as `fs`
-    let k = match root.env.get("KUBERNETES_SERVICE_HOST") {
-        Some(_) => kube.in_cluster(root.fs.read_only(), root.env, root.net)?,
-        None => kube.from_config(root.fs.read_only(), "config", "", root.net)?,
-    }
-    // of several replicas, only the one that holds the lease works
-    let lease = root.env.get("POD_NAME").map(|pod| kube.lease(k.namespace(), manager(), pod))
+    let say = |line: Str| l.info(line)
     // `cached`: `sync` reads them from memory, not from the API server
     let watches = [
         kube.watch(app.apps()).cached(),
         kube.owned(k8s.deployments(), "App").cached(),
         kube.owned(k8s.services(), "App").cached(),
     ]
-    l.info("watching Apps")
-    k.operate(watches, root.clock, root.rand, root.signals.stop_requested(), |line| l.info(line), |k, namespace, name| sync(k, root.clock, namespace, name), lease: lease)?
+    let run = |k: kube.Client| {
+        // of several replicas, only the one that holds the lease works
+        let lease = root.env.get("POD_NAME").map(|pod| kube.lease(k.namespace(), manager(), pod))
+        l.info("watching Apps")
+        k.operate(watches, root.clock, root.rand, root.signals.stop_requested(), say, |k, namespace, name| sync(k, root.clock, namespace, name), lease: lease)
+    }
+    // in a pod, its service account; elsewhere, the kubeconfig in the
+    // directory granted as `fs`, which may sign in by running a program
+    match root.env.get("KUBERNETES_SERVICE_HOST") {
+        Some(_) => run(kube.in_cluster(root.fs.read_only(), root.env, root.net)?)?,
+        None => (kube.from_config_exec(root.fs.read_only(), "config", "", root.net, root.exec, root.clock)?).lend(say, run)?,
+    }
     l.info("stopped")
     Ok(())
 }

@@ -4,7 +4,7 @@
   "grants": ["net=127.0.0.1", "listen=127.0.0.1:23098", "env=KUBERNETES_SERVICE_HOST", "env=KUBERNETES_SERVICE_PORT", "exec=sh", "fs=@FIXTURE@"],
   "args": ["@FIXTURE@"],
   "env": {"KUBERNETES_SERVICE_HOST": "127.0.0.1", "KUBERNETES_SERVICE_PORT": "23098"},
-  "stdout": "wait_to_lead: true, one leads, runs 2\ngave up the lease, keep_leading: true, two leads: false\nnobody leads, runs 2\nslow plugin: gave up the lease, led Ok(true), kept true, runs 2, used t1 and t2\noperate: true, ops/a 200, ops/b 200, ops/c 200\nwaiting to lead, as op, leading, as op, leading true, gave up the lease, leading false\nruns 2, refused 0\neight at once: [200, 200, 200, 200, 200, 200, 200, 200], runs 2\n",
+  "stdout": "wait_to_lead: true, one leads, runs 2\ngave up the lease, keep_leading: true, two leads: false\nnobody leads, runs 2\nslow plugin: gave up the lease, led Ok(true), kept true, runs 2, used t1 and t2\noperate: true, ops/a 200, ops/b 200, ops/c 200\nwaiting to lead, as op, leading, as op, leading true, gave up the lease, leading false\nruns 2, refused 0\nlent: 200 200, runs 3, told 1\ntoo late: Failed(\"kube: this client was lent (`lend`) for a call that has ended, so nothing renews its credential\")\neight at once: [200, 200, 200, 200, 200, 200, 200, 200], runs 2\n",
   "stderr": "",
   "exit": 0
 }

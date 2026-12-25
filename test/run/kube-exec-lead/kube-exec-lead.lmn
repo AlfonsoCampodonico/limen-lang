@@ -116,6 +116,13 @@ fn exec_user(root: Root, api: Str) -> List[Str] {
     ["exec:", "  apiVersion: client.authentication.k8s.io/{api}", "  command: sh", "  args:", "  - {a[a.len() - 1]}/plugin.sh"]
 }
 
+fn status(r: Result[(Int, json.Value), IoError]) -> Str {
+    match r {
+        Ok((code, _)) => "{code}",
+        Err(e) => "{e}",
+    }
+}
+
 fn exec_client(root: Root, name: Str) -> Result[kube.ExecClient, IoError] {
     kube.from_config_exec(root.fs, name, "", root.net, root.exec, root.clock)
 }
@@ -164,7 +171,7 @@ fn holder(state: Shared[Cluster]) -> Str {
     whole(state.get()).get("spec").flat_map(|s| s.get("holderIdentity")).flat_map(|h| h.as_str()) ?? "none"
 }
 
-fn sync(client: kube.ExecClient, synced: Shared[List[Str]], enough: Chan[()], namespace: Str, name: Str) -> Result[kube.Outcome, dyn Error] {
+fn sync(client: kube.Client, synced: Shared[List[Str]], enough: Chan[()], namespace: Str, name: Str) -> Result[kube.Outcome, dyn Error] {
     let mut k = client
     let (code, _) = k.get("/apis/x.dev/v1/namespaces/{namespace}/box/{name}")?
     let all = synced.update(|l| l + ["{namespace}/{name} {code}"])
@@ -249,10 +256,36 @@ fn cases(root: Root, state: Shared[Cluster]) -> Result[List[Str], IoError] {
     out.push(said.get().join(", "))
     out.push("runs {runs(fs)}, refused {state.get().refused}")
 
-    // without a lease too: one 401 for each request under way at most, and
+    // lent as a plain `Client`: a plugin that fails is told and the token goes
+    // on being used, and after a 401 the plugin runs again
+    said.set([])
+    let recovered: Shared[Option[kube.Client]] = shared(None)
+    plugin(fs, "0", [time.iso(clock.now_ms() + 90s)])?
+    fs.write("out3", cred("v1", "t3", far))?
+    if fs.exists("out2") { fs.remove("out2")? }
+    state.update(|s| { s with good: ["t1"], refused: 0 })
+    let lender = exec_client(root, "config")?
+    let codes = lender.lend(report, |k| {
+        let mut k = k
+        while said.get().is_empty() {
+            clock.sleep(10ms)
+        }
+        let first = status(k.get("/api"))
+        state.update(|s| { s with good: ["t3"] })
+        let second = status(k.get("/api"))
+        recovered.set(Some(k))
+        "{first} {second}"
+    })
+    out.push("lent: {codes}, runs {runs(fs)}, told {said.get().len()}")
+    // used too late, it says so instead of waiting
+    state.update(|s| { s with good: ["t4"] })
+    let mut late = recovered.get() ?? panic("no client")
+    out.push("too late: {status(late.get("/api"))}")
+
+    // eight tasks at once: one 401 for each request under way at most, and
     // one run for all of them
     plugin(fs, "1", [far, far, far, far, far])?
-    state.update(|s| { s with refused: 0 })
+    state.update(|s| { s with good: ["t2"], refused: 0 })
     let many = exec_client(root, "config")?
     let codes = group g {
         for _ in 0..<8 {

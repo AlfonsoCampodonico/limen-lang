@@ -74,6 +74,17 @@ pub struct Client {
     // what `operate` keeps in memory, and whether to read past it
     stores: List[Store],
     live: Bool,
+    // the `ExecClient` this one is lent by (`lend`), and which run of its
+    // plugin gave the token
+    lender: Option[Lender],
+    run: Int,
+}
+
+// How a lent `Client` gets credentials: it asks, and holds no `Exec`.
+struct Lender {
+    newest: fn() -> Option[Login],
+    // have the plugin run again, unless it has since the run given
+    renew: fn(Int) -> Result[(), IoError],
 }
 
 // The client of a kubeconfig whose user gets its credentials from an exec
@@ -183,7 +194,7 @@ pub fn in_cluster(fs: Fs, env: Env, net: Net) -> Result[Client, IoError] {
     let ns = (read_account(fs, "namespace")?).trim()
     let addr = if host.contains(":") { "[{host}]:{port}" } else { "{host}:{port}" }
     let net = trusting.only(addr)
-    Ok(Client { net, conns: http.client(net), base: "https://{addr}", ns, token_file: Some(file), token, token_ms, stores: [], live: false })
+    Ok(Client { net, conns: http.client(net), base: "https://{addr}", ns, token_file: Some(file), token, token_ms, stores: [], live: false, lender: None, run: 0 })
 }
 
 // The client through `kubectl proxy` (or any API server that needs no
@@ -191,7 +202,7 @@ pub fn in_cluster(fs: Fs, env: Env, net: Net) -> Result[Client, IoError] {
 // "default".
 pub fn proxy(net: Net, base: Str) -> Client {
     let b = if base.ends_with("/") { base.slice(0, base.len() - 1) } else { base }
-    Client { net, conns: http.client(net), base: b, ns: "default", token_file: None, token: secret.hide(""), token_ms: 0ms, stores: [], live: false }
+    Client { net, conns: http.client(net), base: b, ns: "default", token_file: None, token: secret.hide(""), token_ms: 0ms, stores: [], live: false, lender: None, run: 0 }
 }
 
 // A kubeconfig, as much of it as the client reads.
@@ -450,7 +461,7 @@ fn load_config(fs: Fs, file: Str, context: Str, net: Net, runner: Option[Runner]
     let base = if prefix.ends_with("/") { prefix.slice(0, prefix.len() - 1) } else { prefix }
     let ns = given(ctx.namespace) ?? "default"
     let net = c.net.only(hostport)
-    Ok((Client { net, conns: http.client(net), base: "https://{hostport}{base}", ns, token_file: c.token_file, token: c.token, token_ms: c.token_ms, stores: [], live: false }, c.plugin))
+    Ok((Client { net, conns: http.client(net), base: "https://{hostport}{base}", ns, token_file: c.token_file, token: c.token, token_ms: c.token_ms, stores: [], live: false, lender: None, run: 0 }, c.plugin))
 }
 
 // The user's credentials: `net` presenting its client certificate, if it
@@ -597,6 +608,7 @@ pub fn namespace(self: Client) -> Str {
 // since (the kubelet rewrites it as it rotates, about hourly); then it is
 // read again and kept.
 fn current_token(mut self: Client) -> Result[Str, IoError] {
+    self.borrow_login()
     if let Some(f) = self.token_file {
         if modified(f)? > self.token_ms {
             let (token, read_ms) = read_token(f)?
@@ -618,9 +630,24 @@ fn headers(token: Str, content_type: Str, accept: Str = "application/json") -> L
     h
 }
 
+// Take the newest credential of the client that lends this one.
+fn borrow_login(mut self: Client) {
+    if let Some(b) = self.lender && let Some(l) = (b.newest)() && l.run != self.run {
+        self.net = l.net
+        self.conns = l.conns
+        self.token = l.token
+        self.run = l.run
+    }
+}
+
 // After a 401, read the token file again and keep it. False when the token
 // cannot change.
 fn after_401(mut self: Client) -> Result[Bool, IoError] {
+    if let Some(b) = self.lender {
+        (b.renew)(self.run)?
+        self.borrow_login()
+        return Ok(true)
+    }
     match self.token_file {
         Some(f) => {
             let (token, ms) = read_token(f)?
@@ -876,22 +903,73 @@ fn again(mut self: ExecClient) -> Result[Bool, IoError] {
     }
 }
 
-// Run the plugin again 2 min before each credential expires, until the task
-// is cancelled. A renewal of a lease has seconds, and a plugin may take longer
-// (it asks a cloud); so no renewal has to wait for it.
-fn stay_fresh(self: ExecClient, report: fn(Str)) {
-    let Some(p) = self.plugin else { return }
+// Run `body` with a plain `Client` that signs in as this one does, and give
+// what it gives. The `Client` holds no `Exec`: a task beside `body` runs the
+// plugin, 2 min before each credential expires and after a 401, and tells
+// `report` when that fails. So one operator runs in a pod and from any
+// kubeconfig:
+//
+//   let run = |k: kube.Client| k.operate(watches, clock, rand, stop, log, sync, lease: lease)
+//   match env.get("KUBERNETES_SERVICE_HOST") {
+//       Some(_) => run(kube.in_cluster(fs, env, net)?)?,
+//       None => (kube.from_config_exec(fs, "config", "", net, exec, clock)?).lend(log, run)?,
+//   }
+//
+// The `Client` is for `body`: used later, it goes on with the last
+// credential, and a 401 is an `Err`.
+pub fn lend[T](self: ExecClient, report: fn(Str), body: fn(Client) -> T) -> T {
+    let Some(p) = self.plugin else { return body(self.client) }
     let mut k = self
-    k.catch_up()
-    // a credential may be for less than that, and the plugin may fail: then
+    if let Err(e) = k.fresh() { report(e.message()) }
+    let lender = k
+    // a lent client's 401: the run that gave its credential, and where to
+    // say that there is a newer one
+    let asks: Chan[(Int, Chan[Result[(), IoError]])] = channel(0)
+    // closed once `body` has ended, however it does
+    let over: Chan[()] = channel(0)
+    let renew = |run: Int| {
+        let answer: Chan[Result[(), IoError]] = channel(1)
+        let ended: Result[(), IoError] = Err(Failed("kube: this client was lent (`lend`) for a call that has ended, so nothing renews its credential"))
+        select {
+            over.recv() => ended,
+            asks.send((run, answer)) => select {
+                r = answer.recv() => r ?? ended,
+                over.recv() => ended,
+            },
+        }
+    }
+    let lent = { lender.client with lender: Some(Lender { newest: lender.newest, renew }), run: lender.run }
+    let out: Shared[Option[T]] = shared(None)
+    defer over.close()
+    let done: Chan[()] = channel(0)
+    let _ = group g interleaved until done.recv() {
+        g.go(|| lender.keep_login(p, asks, report))
+        g.go(|| {
+            out.set(Some(body(lent)))
+            done.close()
+        })
+    }
+    out.get() ?? panic("kube: lend gave nothing")
+}
+
+// For `lend`, until its task is cancelled: run the plugin ahead of time, and
+// when a lent client asks.
+fn keep_login(self: ExecClient, p: Plugin, asks: Chan[(Int, Chan[Result[(), IoError]])], report: fn(Str)) {
+    let mut k = self
+    // a credential may be for less than 2 min, and the plugin may fail: then
     // it is run every 10 s
     let mut least = 0ms
-    while k.expires_ms > 0ms {
-        p.clock.sleep((k.expires_ms - 2min - p.clock.now_ms()).max(least))
-        least = 10s
+    while true {
         k.catch_up()
-        if p.clock.now_ms() >= k.expires_ms - 2min {
-            if let Err(e) = k.refresh(p) { report(e.message()) }
+        let wait = if k.expires_ms > 0ms { (k.expires_ms - 2min - p.clock.now_ms()).max(least) } else { 1h }
+        select {
+            a = asks.recv() => if let Some((run, answer)) = a {
+                answer.send(if run == k.run { k.refresh(p) } else { Ok(()) })
+            },
+            p.clock.after(wait) => if k.expires_ms > 0ms {
+                least = 10s
+                if let Err(e) = k.refresh(p) { report(e.message()) }
+            },
         }
     }
 }
@@ -902,9 +980,7 @@ fn send(mut self: ExecClient, method: Str, path: Str, content_type: Str, body: S
     if r.status == 401 && self.again()? {
         r = self.client.request(method, path, content_type, body)?
     }
-    let a = answer(method, path, r)?
-    tell_stores(self.client, method, path, a.0, a.1)
-    Ok(a)
+    answer(method, path, r)
 }
 
 // As for `Client`.
@@ -1452,8 +1528,8 @@ pub fn message(self: Error) -> Str {
     }
 }
 
-// What the typed calls, leader election and `operate` need of a client,
-// which both have.
+// What the typed calls and leader election need of a client, which both
+// have.
 interface Api {
     fn get(mut self, path: Str) -> Result[(Int, json.Value), IoError]
     fn list(mut self, path: Str) -> Result[(Int, json.Value), IoError]
@@ -1463,13 +1539,8 @@ interface Api {
     fn patch(mut self, path: Str, manager: Str, body: json.Value) -> Result[(Int, json.Value), IoError]
     fn delete(mut self, path: Str, uid: Option[Str]) -> Result[(Int, json.Value), IoError]
     fn replace(mut self, path: Str, manager: Str, body: json.Value) -> Result[(Int, json.Value), IoError]
-    fn follow(mut self, mut c: Cursor, f: fn(Change) -> Bool) -> Result[(), IoError]
-    fn keep_following(mut self, mut c: Cursor, clock: Clock, rand: Rand, report: fn(Str), f: fn(Change) -> Bool, base_ms: Int[ms], max_ms: Int[ms])
-    fn wait_to_lead(mut self, mut lease: Lease, clock: Clock, stop: Chan[()], report: fn(Str)) -> Bool
-    fn keep_leading(mut self, mut lease: Lease, clock: Clock, stop: Chan[()], report: fn(Str)) -> Result[(), IoError]
     // the `Client` it is or holds, for its cache
     fn base(self) -> Client
-    fn keep(mut self, stores: List[Store])
 }
 
 fn base(self: Client) -> Client {
@@ -1478,14 +1549,6 @@ fn base(self: Client) -> Client {
 
 fn base(self: ExecClient) -> Client {
     self.client
-}
-
-fn keep(mut self: Client, stores: List[Store]) {
-    self.stores = stores
-}
-
-fn keep(mut self: ExecClient, stores: List[Store]) {
-    self.client.stores = stores
 }
 
 fn said(r: Result[(Int, json.Value), IoError]) -> Result[json.Value, Error] {
@@ -2138,78 +2201,18 @@ fn give_up_ms(self: Lease) -> Int[ms] {
 
 // `lead`, given up after `ms`: an API server that is gone without a word
 // (its machine lost, the network cut) never answers.
-fn lead_within[A: Api](mut api: A, mut lease: Lease, clock: Clock, ms: Int[ms]) -> Result[Bool, IoError] {
-    let k = api
+fn lead_within(mut self: Client, mut lease: Lease, clock: Clock, ms: Int[ms]) -> Result[Bool, IoError] {
+    let k = self
     let held = lease
     let (after, now_held, r) = time.within(clock, ms, || {
         let mut mine = k
         let mut l = held
-        let r = lead_by(mut mine, mut l, clock.now_ms())
+        let r = mine.lead(mut l, clock.now_ms())
         Ok((mine, l, r))
     })?
-    api = after
+    self = after
     lease = now_held
     r
-}
-
-fn wait_by[A: Api](mut api: A, mut lease: Lease, clock: Clock, stop: Chan[()], report: fn(Str)) -> Bool {
-    let mut holder = ""
-    while true {
-        match lead_within(mut api, mut lease, clock, lease.give_up_ms()) {
-            Ok(true) => { return true },
-            Ok(false) => {
-                if lease.holder != holder {
-                    holder = lease.holder
-                    report("{holder} leads")
-                }
-            },
-            Err(e) => report("lead: {e.message()}"),
-        }
-        select {
-            stop.recv() => { return false },
-            clock.after(lease.renew_ms()) => (),
-        }
-    }
-    false
-}
-
-fn keep_by[A: Api](mut api: A, mut lease: Lease, clock: Clock, stop: Chan[()], report: fn(Str)) -> Result[(), IoError] {
-    let limit = lease.give_up_ms()
-    let mut renewed = clock.now_ms()
-    while true {
-        select {
-            stop.recv() => { break },
-            clock.after(lease.renew_ms()) => (),
-        }
-        let now = clock.now_ms()
-        // no longer than is left, and at most half of it all, so that one
-        // answer lost is not the lease lost
-        let left = (renewed + limit - now).max(0ms).min(limit / 2)
-        match lead_within(mut api, mut lease, clock, left) {
-            Ok(true) => { renewed = now },
-            Ok(false) => { return Err(Failed("lost the lease to {lease.holder}")) },
-            Err(e) => {
-                report("renewing the lease: {e.message()}")
-                let gone = clock.now_ms() - renewed
-                if gone >= limit {
-                    return Err(Failed("could not renew the lease for {gone.to(s)} s"))
-                }
-            },
-        }
-    }
-    let k = api
-    let held = lease
-    let given = time.within(clock, lease.renew_ms(), || {
-        let mut mine = k
-        let mut l = held
-        step_down_by(mut mine, mut l, clock.now_ms())
-    })
-    match given {
-        Ok(()) => report("gave up the lease"),
-        // it runs out by itself
-        Err(e) => report("could not give up the lease: {e.message()}"),
-    }
-    Ok(())
 }
 
 // Lead: make the Lease when it is not there, renew it when this replica
@@ -2237,7 +2240,24 @@ pub fn step_down(mut self: Client, mut lease: Lease, now_ms: Int[ms]) -> Result[
 // `report` is told who leads, each time that changes, and what went wrong
 // with a try, which is made again.
 pub fn wait_to_lead(mut self: Client, mut lease: Lease, clock: Clock, stop: Chan[()], report: fn(Str)) -> Bool {
-    wait_by(mut self, mut lease, clock, stop, report)
+    let mut holder = ""
+    while true {
+        match self.lead_within(mut lease, clock, lease.give_up_ms()) {
+            Ok(true) => { return true },
+            Ok(false) => {
+                if lease.holder != holder {
+                    holder = lease.holder
+                    report("{holder} leads")
+                }
+            },
+            Err(e) => report("lead: {e.message()}"),
+        }
+        select {
+            stop.recv() => { return false },
+            clock.after(lease.renew_ms()) => (),
+        }
+    }
+    false
 }
 
 // Keep leading, after `wait_to_lead`: renew the lease every 2/15 of its
@@ -2261,7 +2281,42 @@ pub fn wait_to_lead(mut self: Client, mut lease: Lease, clock: Clock, stop: Chan
 //       supervisor.child("work", supervisor.Always, |stop| ...),
 //   ], max_restarts: 0)
 pub fn keep_leading(mut self: Client, mut lease: Lease, clock: Clock, stop: Chan[()], report: fn(Str)) -> Result[(), IoError] {
-    keep_by(mut self, mut lease, clock, stop, report)
+    let limit = lease.give_up_ms()
+    let mut renewed = clock.now_ms()
+    while true {
+        select {
+            stop.recv() => { break },
+            clock.after(lease.renew_ms()) => (),
+        }
+        let now = clock.now_ms()
+        // no longer than is left, and at most half of it all, so that one
+        // answer lost is not the lease lost
+        let left = (renewed + limit - now).max(0ms).min(limit / 2)
+        match self.lead_within(mut lease, clock, left) {
+            Ok(true) => { renewed = now },
+            Ok(false) => { return Err(Failed("lost the lease to {lease.holder}")) },
+            Err(e) => {
+                report("renewing the lease: {e.message()}")
+                let gone = clock.now_ms() - renewed
+                if gone >= limit {
+                    return Err(Failed("could not renew the lease for {gone.to(s)} s"))
+                }
+            },
+        }
+    }
+    let k = self
+    let held = lease
+    let given = time.within(clock, lease.renew_ms(), || {
+        let mut mine = k
+        let mut l = held
+        mine.step_down(mut l, clock.now_ms())
+    })
+    match given {
+        Ok(()) => report("gave up the lease"),
+        // it runs out by itself
+        Err(e) => report("could not give up the lease: {e.message()}"),
+    }
+    Ok(())
 }
 
 // As for `Client`.
@@ -2273,31 +2328,29 @@ pub fn step_down(mut self: ExecClient, mut lease: Lease, now_ms: Int[ms]) -> Res
     step_down_by(mut self, mut lease, now_ms)
 }
 
-// As for `Client`. While it waits, the plugin is run ahead of time
-// (`stay_fresh`).
+// As for `Client`, with the plugin run ahead of time (`lend`).
 pub fn wait_to_lead(mut self: ExecClient, mut lease: Lease, clock: Clock, stop: Chan[()], report: fn(Str)) -> Bool {
-    let k = self
-    let mut led = false
-    let done: Chan[()] = channel(0)
-    let _ = group g interleaved until done.recv() {
-        g.go(|| k.stay_fresh(report))
-        led = wait_by(mut self, mut lease, clock, stop, report)
-        done.close()
-    }
+    let l = lease
+    let (after, led) = self.lend(report, |k| {
+        let mut k = k
+        let mut l = l
+        let led = k.wait_to_lead(mut l, clock, stop, report)
+        (l, led)
+    })
+    lease = after
     led
 }
 
-// As for `Client`, with the plugin run ahead of time as well.
 pub fn keep_leading(mut self: ExecClient, mut lease: Lease, clock: Clock, stop: Chan[()], report: fn(Str)) -> Result[(), IoError] {
-    let k = self
-    let mut kept: Result[(), IoError] = Ok(())
-    let done: Chan[()] = channel(0)
-    let _ = group g interleaved until done.recv() {
-        g.go(|| k.stay_fresh(report))
-        kept = keep_by(mut self, mut lease, clock, stop, report)
-        done.close()
-    }
-    kept
+    let l = lease
+    let (after, r) = self.lend(report, |k| {
+        let mut k = k
+        let mut l = l
+        let r = k.keep_leading(mut l, clock, stop, report)
+        (l, r)
+    })
+    lease = after
+    r
 }
 
 // ---------- work queue ----------
@@ -2852,7 +2905,7 @@ fn tell_stores(k: Client, method: Str, path: Str, code: Int, v: json.Value) {
 // time and kept as text, so a big collection is never in memory whole as
 // JSON values. What an old list had and a new one has not is handed on as
 // deleted. `ready` is called after the first list.
-fn keep_filled[A: Api](mut api: A, path: Str, store: Store, clock: Clock, rand: Rand, report: fn(Str), send: fn(Change), ready: fn()) {
+fn keep_filled(mut api: Client, path: Str, store: Store, clock: Clock, rand: Rand, report: fn(Str), send: fn(Change), ready: fn()) {
     let mut at = { cursor(path) with fills: true }
     let mut filled = false
     let mut failed = 0
@@ -2900,7 +2953,7 @@ fn keep_change(store: Store, change: Change) {
 }
 
 // Read the collection at `path` into the store: the version it was read at.
-fn fill[A: Api](mut api: A, path: Str, store: Store, send: fn(Change)) -> Result[Str, IoError] {
+fn fill(mut api: Client, path: Str, store: Store, send: fn(Change)) -> Result[Str, IoError] {
     let mut fresh = nothing_seen(-1)
     let mut token = ""
     let mut tries = 0
@@ -3001,10 +3054,6 @@ pub fn live(self: Client) -> Client {
     { self with live: true }
 }
 
-pub fn live(self: ExecClient) -> ExecClient {
-    { self with client: self.client.live() }
-}
-
 // Run an operator until `stop` closes: follow `watches` and have `sync` bring
 // in step each object that a change is about, given a copy of the client, its
 // namespace ("" for a kind that is in none) and its name. `workers` objects at
@@ -3028,15 +3077,7 @@ pub fn live(self: ExecClient) -> ExecClient {
 //
 //   fn sync(k: kube.Client, namespace: Str, name: Str) -> Result[kube.Outcome, dyn Error]
 pub fn operate(self: Client, watches: List[Watched], clock: Clock, rand: Rand, stop: Chan[()], report: fn(Str), sync: fn(Client, Str, Str) -> Result[Outcome, dyn Error], lease: Option[Lease] = None, workers: Workers = 4, max_ms: Int[ms] = 5min, leading: Option[fn(Bool)] = None) -> Result[(), IoError] {
-    operate_by(self, watches, clock, rand, stop, report, sync, lease, workers, max_ms, leading)
-}
-
-// As for `Client`, whose place an `ExecClient` takes in `sync` too.
-pub fn operate(self: ExecClient, watches: List[Watched], clock: Clock, rand: Rand, stop: Chan[()], report: fn(Str), sync: fn(ExecClient, Str, Str) -> Result[Outcome, dyn Error], lease: Option[Lease] = None, workers: Workers = 4, max_ms: Int[ms] = 5min, leading: Option[fn(Bool)] = None) -> Result[(), IoError] {
-    operate_by(self, watches, clock, rand, stop, report, sync, lease, workers, max_ms, leading)
-}
-
-fn operate_by[A: Api](client: A, watches: List[Watched], clock: Clock, rand: Rand, stop: Chan[()], report: fn(Str), sync: fn(A, Str, Str) -> Result[Outcome, dyn Error], lease: Option[Lease], workers: Workers, max_ms: Int[ms], leading: Option[fn(Bool)]) -> Result[(), IoError] {
+    let client = self
     let mut held = lease
     if let Some(first) = lease {
         let mut k = client
@@ -3059,10 +3100,10 @@ fn operate_by[A: Api](client: A, watches: List[Watched], clock: Clock, rand: Ran
     let ours = held
     let kept = watches.map(|w| if w.keeps { Some(new_store(w)) } else { None })
     let mut reader = client
-    reader.keep(kept.flat_map(|s| match s {
+    reader.stores = kept.flat_map(|s| match s {
         Some(s) => [s],
         None => [],
-    }))
+    })
     let reader = reader
     let filled: Chan[()] = channel(0)  // every cache has its first list
     let _ = group g interleaved {
@@ -3107,7 +3148,12 @@ fn operate_by[A: Api](client: A, watches: List[Watched], clock: Clock, rand: Ran
     ended.get()
 }
 
-fn follow_all[A: Api](client: A, watches: List[Watched], kept: List[Option[Store]], filled: Chan[()], keys: Chan[Str], clock: Clock, rand: Rand, halt: Chan[()], report: fn(Str)) {
+// As for `Client`. `sync` gets a `Client`, lent by this one (`lend`).
+pub fn operate(self: ExecClient, watches: List[Watched], clock: Clock, rand: Rand, stop: Chan[()], report: fn(Str), sync: fn(Client, Str, Str) -> Result[Outcome, dyn Error], lease: Option[Lease] = None, workers: Workers = 4, max_ms: Int[ms] = 5min, leading: Option[fn(Bool)] = None) -> Result[(), IoError] {
+    self.lend(report, |k| k.operate(watches, clock, rand, stop, report, sync, lease, workers, max_ms, leading))
+}
+
+fn follow_all(client: Client, watches: List[Watched], kept: List[Option[Store]], filled: Chan[()], keys: Chan[Str], clock: Clock, rand: Rand, halt: Chan[()], report: fn(Str)) {
     let left = atomic(kept.filter(|s| s.is_some()).len())
     if left.get() == 0 {
         filled.close()
@@ -3132,7 +3178,7 @@ fn follow_all[A: Api](client: A, watches: List[Watched], kept: List[Option[Store
                         k.keep_following(mut at, clock, rand, report, |change| {
                             send(change)
                             true
-                        }, 1s, 30s)
+                        })
                     },
                 }
             })
@@ -3140,7 +3186,7 @@ fn follow_all[A: Api](client: A, watches: List[Watched], kept: List[Option[Store
     }
 }
 
-fn sync_key[A: Api](client: A, key: Str, report: fn(Str), sync: fn(A, Str, Str) -> Result[Outcome, dyn Error]) -> Outcome {
+fn sync_key(client: Client, key: Str, report: fn(Str), sync: fn(Client, Str, Str) -> Result[Outcome, dyn Error]) -> Outcome {
     let (namespace, name) = match key.split("/") {
         [ns, n] => (ns, n),
         _ => ("", key),
