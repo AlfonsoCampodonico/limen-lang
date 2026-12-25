@@ -1237,6 +1237,7 @@ struct WCap {
   int64_t rc; int kind;
   char **hosts; int nhosts;   /* Net: allowlist entries */
   char *root; bool ro;        /* Fs: realpath of root, NULL = not granted */
+  bool named;                 /* Fs: `fs=args`, the files the command line names (w_named), with no root */
   int fd; int port;           /* Listener, Conn, UdpConn, UdpListener: the socket */
   int64_t inflight; int closing; /* operations in progress; close requested */
   int poked;  /* a UDP read's wait is to end early (w_quic, op 6) */
