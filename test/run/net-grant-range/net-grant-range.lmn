@@ -1,0 +1,42 @@
+// `127.0.0.0/30:1` is the addresses in that range, on port 1: those written
+// as addresses, and no name, whatever it resolves to.
+fn may[T](r: Result[T, IoError]) -> Str {
+    match r {
+        Err(Denied(_)) => "no",
+        _ => "yes",
+    }
+}
+
+fn main(root: Root) {
+    let (out, net, listen) = (root.stdout, root.net, root.listen)
+    for a in ["127.0.0.1:1", "127.0.0.1:2", "127.0.0.4:1", "localhost:1", "127.1:1", "[::1]:1", "[::ffff:127.0.0.1]:1"] {
+        out.print("{a} {may(net.connect(a))}")
+    }
+    out.print("{may(net.get("http://127.0.0.1:1/"))} {may(net.get("http://127.0.0.1:2/"))}")
+    // UDP, whose sockets wait for nobody
+    for a in ["10.42.0.0:53", "10.42.255.255:53", "10.43.0.0:53", "10.41.255.255:53", "10.42.7.7:54", "10.42.7:53", "010.42.7.7:53", "10.42.7.7.svc:53"] {
+        out.print("{a} {may(net.udp(a))}")
+    }
+    // 20 bits end inside a byte
+    for a in ["172.16.16.1:9", "172.16.31.255:9", "172.16.32.0:9", "172.16.15.255:9"] {
+        out.print("{a} {may(net.udp(a))}")
+    }
+    for a in ["[fd00:1::7]:53", "[FD00:1:0:ffff::]:53", "[fd00:1:1::]:53", "[fd00:2::7]:53", "[::]:53"] {
+        out.print("{a} {may(net.udp(a))}")
+    }
+    // a range is not something to reach
+    out.print("{net.connect("127.0.0.0/30:1").is_err()} {net.get("http://127.0.0.0/30:1/").is_err()}")
+    // only narrows, and never widens
+    let at = "127.0.0.1:1"
+    for o in ["127.0.0.0/30:1", "127.0.0.0/31:1", "127.0.0.1/32:1", at] {
+        out.print("only {o} {may(net.only(o).connect(at))}")
+    }
+    for o in ["127.0.0.0/29:1", "127.0.0.0/30", "127.0.0.0/30:2", "127.0.0.1/30:1", "0.0.0.0/0:1", "*:1", "*", "[::/0]:1", "127.0.0.0/30:1/udp"] {
+        out.print("only {o} {may(net.only(o).connect(at))}")
+    }
+    let dns = net.only("10.42.8.0/24:53/udp")
+    out.print("{may(dns.udp("10.42.8.9:53"))} {may(dns.udp("10.42.9.9:53"))} {may(dns.only("10.42.0.0/16:53/udp").udp("10.42.8.9:53"))}")
+    let six = net.only("[fd00:1::/64]:53/udp")
+    out.print("{may(six.udp("[fd00:1::9]:53"))} {may(six.udp("[fd00:1:0:1::9]:53"))}")
+    out.print("{may(listen.on("127.0.0.1:0"))} {may(listen.on("0.0.0.0:0"))} {may(listen.on("127.0.0.1:1"))}")
+}
