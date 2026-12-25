@@ -15,7 +15,7 @@ fn place() -> Str {
 }
 
 fn deep(n: Int) -> Int {
-    if n == 0 { 0 } else { 1 + deep(n - 1) }
+    if n == 0 { 0 } else { 1 + deep(n - 1) % 1000003 }
 }
 
 fn main(root: Root) {

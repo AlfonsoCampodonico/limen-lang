@@ -372,6 +372,7 @@ with open(os.path.join(sdir, "sb.h"), "w") as f:
         with open(os.path.join(rt, h)) as g:
             f.write(g.read())
 put("sealed/drv.c", r"""#include "sb.h"
+static int w_is_worker(void) { return 0; }  /* limen_rt.c has the real one */
 int main(int argc, char **argv) {
   for (int i = 1; i + 2 < argc; i += 3) {
     char *rw[2] = { argv[i + 2][0] ? argv[i + 2] : NULL, NULL };
