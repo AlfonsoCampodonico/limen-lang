@@ -1,0 +1,102 @@
+// Three switches on cards, and a button that throws them all: what the port of
+// Rune has so far, in one window.
+//
+//   sh build.sh
+//   LIBRARY_PATH=build limen build demo.lmn -o build/demo
+//   build/demo --grant ui=window --grant foreign=drawn
+//
+// `--snap` writes demo.ppm without a window (`--gpu`: drawn by the GPU); `--drive N` throws the
+// switches by itself N times, twice a second, and ends, for timing.
+use drawn
+use window
+
+struct Home {
+    on: List[Bool],
+}
+
+enum Msg {
+    Flip(Int),
+    All,
+}
+
+fn names() -> List[(Str, Str)] {
+    [("Lights", "Every lamp in the house, the one in the hall too."), ("Heating", "Warm by seven, and off again when nobody is home."), ("Music", "Plays in the kitchen.")]
+}
+
+fn switch(on: Bool, i: Int) -> drawn.El[Msg] {
+    drawn.box().key("switch").size(38.0, 22.0).radius(11.0).fill(drawn.rgb(if on { 0x3478f6 } else { 0x3a3d45 })).spring_on(drawn.snappy()).press(Flip(i)).kids([
+        drawn.box().key("knob").size(18.0, 18.0).radius(9.0).fill(drawn.rgb(0xffffff)).at(if on { 18.0 } else { 2.0 }, 2.0).spring_on(drawn.snappy()),
+    ])
+}
+
+fn card(i: Int, name: Str, what: Str, on: Bool) -> drawn.El[Msg] {
+    let ground = drawn.rgb(if on { 0x1d2a44 } else { 0x1b1d22 })
+    drawn.col().key(name).grow(if on { 1.6 } else { 1.0 }).pad(16.0).gap(10.0).radius(12.0).fill(ground).border(1.0, drawn.rgb(if on { 0x3478f6 } else { 0x2c2f36 })).spring_on(drawn.bouncy()).kids([
+        drawn.row().middle().apart().kids([drawn.text(name).font(15.0, 600).ink(drawn.rgb(0xf2f3f5)), switch(on, i)]),
+        drawn.text(what).font(13.0, 400).ink(drawn.rgb(0x9a9fab)).wrap(),
+    ])
+}
+
+fn view(h: Home) -> drawn.El[Msg] {
+    let some = h.on.contains(true)
+    let count = h.on.count(|x| x)
+    drawn.col().full().pad(24.0).gap(20.0).fill(drawn.rgb(0x101114)).kids([
+        drawn.row().middle().apart().kids([
+            drawn.col().gap(4.0).kids([
+                drawn.text("Home").font(24.0, 700),
+                drawn.text("{count} of {h.on.len()} on").font(13.0, 400).ink(drawn.rgb(0x9a9fab)),
+            ]),
+            drawn.row().key("all").pads(16.0, 8.0).radius(8.0).fill(drawn.rgb(0x3478f6)).hover(drawn.rgb(0x5a93ff)).shadow(6.0).spring_on(drawn.smooth()).press(All).kids([
+                drawn.text(if some { "All off" } else { "All on" }).font(13.0, 600),
+            ]),
+        ]),
+        drawn.row().gap(16.0).height(130.0).kids(names().with_index().map(|x| card(x.0, x.1.0, x.1.1, h.on[x.0]))),
+    ])
+}
+
+fn step(mut h: Home, m: Msg) {
+    match m {
+        Flip(i) => { h.on[i] = !h.on[i] },
+        All => {
+            let to = !h.on.contains(true)
+            h.on = h.on.map(|_| to)
+        },
+    }
+}
+
+fn main(root: Root) {
+    let f = root.foreign
+    let first = Home { on: [true, false, false] }
+    if root.args().contains("--snap") {
+        let mut s = drawn.stage(first, view, step, window.letters(f, 2.0), 720.0, 260.0)
+        s.frame(0.0)
+        match root.fs.write("demo.ppm", window.picture(f, s, 720, 260, 2.0, 0x101114, root.args().contains("--gpu")).to_str()) {
+            Ok(_) => {},
+            Err(e) => root.stderr.print("{e}"),
+        }
+        return
+    }
+    let inbox: Chan[Msg] = channel(4)
+    let times = (root.args().last() ?? "").parse_int() ?? 0
+    if times > 0 {
+        let _ = group g {
+            g.go(|| {
+                for _ in 0..<times {
+                    root.clock.sleep(500ms)
+                    inbox.send(All)
+                }
+                inbox.close()
+            })
+            show(root, first, inbox)
+        }
+    } else {
+        show(root, first, inbox)
+    }
+}
+
+fn show(root: Root, first: Home, inbox: Chan[Msg]) {
+    match window.run(root.foreign, "Home", first, inbox, view, step, 720.0, 260.0, 0x101114) {
+        Ok(h) => root.stdout.print("{h.on}"),
+        Err(e) => root.stderr.print(e),
+    }
+}

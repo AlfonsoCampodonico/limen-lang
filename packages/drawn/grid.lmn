@@ -1,0 +1,57 @@
+// Rune's own benchmark `grid_13k_eager` (examples/perf-bench): 260 rows of 50
+// cells in a scrolling column, all built, laid out and drawn again for each
+// frame, with another cell lit.
+use drawn
+use window
+
+struct Grid {
+    keys: List[Str],
+    labels: List[Str],
+    rows: List[Str],
+    tick: Int,
+}
+
+enum Msg {
+    Tick,
+}
+
+fn cell(label: Str, lit: Bool) -> drawn.El[Msg] {
+    drawn.row().size(64.0, 28.0).pads(4.0, 0.0).middle().radius(3.0).fill(drawn.rgb(if lit { 0x243d6b } else { 0x0d0f13 })).kids([
+        drawn.text(label).font(11.0, 400).cut(),
+    ])
+}
+
+fn view(g: Grid) -> drawn.El[Msg] {
+    let lit = g.tick % 13000
+    drawn.col().full().fill(drawn.rgb(0x040406)).kids([
+        drawn.col().key("scroll").wide().grow(1.0).scroll().kids([
+            drawn.col().key("grid").gap(2.0).kids((0..<260).map(|r| {
+                drawn.row().key(g.rows[r]).gap(2.0).kids((0..<50).map(|c| cell(g.labels[r * 50 + c], r * 50 + c == lit).key(g.keys[r * 50 + c])))
+            })),
+        ]),
+    ])
+}
+
+fn main(root: Root) {
+    let g = Grid {
+        keys: (0..<13000).map(|i| "g-{i}"),
+        labels: (0..<13000).map(|i| "R{i / 50}C{i % 50}"),
+        rows: (0..<260).map(|i| "gr-{i}"),
+        tick: 0,
+    }
+    let f = root.foreign
+    let clock = root.clock
+    let mut s = drawn.stage(g, view, |mut g: Grid, _: Msg| { g.tick = g.tick + 1 }, window.letters(f, 2.0), 1280.0, 800.0)
+    let t0 = clock.now_ns().value()
+    s.frame(0.0)
+    root.stdout.print("first frame: {(clock.now_ns().value() - t0).to_float() / 1000000.0:.2} ms, {s.shape_count()} shapes")
+    let mut took: List[Int] = []
+    for _ in 0..<200 {
+        s.tell(Tick)
+        let t = clock.now_ns().value()
+        s.frame(1.0 / 120.0)
+        took.push(clock.now_ns().value() - t)
+    }
+    let sorted = took.sort()
+    root.stdout.print("a frame: median {sorted[100].to_float() / 1000000.0:.2} ms, least {sorted[0].to_float() / 1000000.0:.2} ms, p95 {sorted[190].to_float() / 1000000.0:.2} ms")
+}
