@@ -14,9 +14,9 @@ compiled with SDK 10.0.116 against 11.0.1's reference assemblies and run on
 
 ## Web servers
 
-The run that the post uses, with all nine servers in it. p99 is in ms and memory
-in MB. It is separate from everything else on this page, and its machine isn't
-written down here.
+The run that the post uses: the median of 9 rounds of 4 s, with Limen 0.9.21, on
+a 4-core Intel Xeon VM at 2.1 GHz. p99 is in ms and memory in MB. It was run
+separately from everything else on this page.
 
 | | GET /json, req/s | lowest to highest | p99 | GET /, req/s | p99 | memory |
 |---|---|---|---|---|---|---|
@@ -33,7 +33,7 @@ written down here.
 `blood` and `limen-raw` are 2% apart, which is less than either moves from one
 round to the next.
 
-### Another run, on the machine above
+### Another run, with fewer rounds
 
 `python3 bench/languages/run.py web 5 4`: the median of 5 rounds of 4 s, on two
 cores, with 64 connections. p99 is in ms and memory in MB.
