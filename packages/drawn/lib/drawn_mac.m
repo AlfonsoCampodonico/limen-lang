@@ -1,0 +1,363 @@
+// The Mac's half of drawn.lmn: a window with a Metal layer, what the user does
+// in it, and Core Text's letters. Everything else is in Limen.
+#import <AppKit/AppKit.h>
+#import <CoreText/CoreText.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
+#include <dlfcn.h>
+#include "drawn.h"
+
+// ---- letters ----
+
+static CTFontRef font_of(double size, int64_t weight) {
+  static NSMutableDictionary *all;
+  if (!all) all = [NSMutableDictionary dictionary];
+  NSString *k = [NSString stringWithFormat:@"%g/%lld", size, (long long)weight];
+  NSFont *f = all[k];
+  if (!f) {
+    CGFloat w = weight >= 700 ? NSFontWeightBold : weight >= 600 ? NSFontWeightSemibold : weight >= 500 ? NSFontWeightMedium : NSFontWeightRegular;
+    all[k] = f = [NSFont systemFontOfSize:size weight:w];
+  }
+  return (__bridge CTFontRef)f;
+}
+
+// A number for a font Core Text chose, the same for the same one.
+static uint64_t font_id(CTFontRef f, double size, double scale) {
+  static NSMutableArray *names;
+  if (!names) names = [NSMutableArray array];
+  NSUInteger i = [names indexOfObject:(__bridge id)f];
+  if (i == NSNotFound) { i = names.count; [names addObject:(__bridge id)f]; }
+  return (uint64_t)i << 32 | (uint64_t)(size * scale * 64);
+}
+
+int64_t drawn_shape(const char *text, int64_t len, double size, int64_t weight, double scale, uint8_t *out, int64_t cap, double *width, double *up, double *down) {
+  @autoreleasepool {
+    pthread_mutex_lock(&sheet_mu);
+    CTFontRef base = font_of(size, weight);
+    *up = CTFontGetAscent(base); *down = CTFontGetDescent(base); *width = 0;
+    NSString *str = [[NSString alloc] initWithBytes:text length:(NSUInteger)len encoding:NSUTF8StringEncoding] ?: @"";
+    NSAttributedString *as = [[NSAttributedString alloc] initWithString:str attributes:@{ (id)kCTFontAttributeName : (__bridge id)base }];
+    CTLineRef line = CTLineCreateWithAttributedString((CFAttributedStringRef)as);
+    *width = CTLineGetTypographicBounds(line, NULL, NULL, NULL);
+    // where each UTF-16 unit is in the UTF-8 text
+    NSUInteger units = str.length;
+    uint32_t *at = malloc((units + 1) * sizeof *at);
+    if (!at) abort();
+    uint32_t b = 0;
+    for (NSUInteger i = 0; i < units; i++) {
+      unichar c = [str characterAtIndex:i];
+      at[i] = b;
+      b += c < 0x80 ? 1 : c < 0x800 ? 2 : CFStringIsSurrogateHighCharacter(c) ? 4 : CFStringIsSurrogateLowCharacter(c) ? 0 : 3;
+    }
+    int64_t n = 0;
+    for (id r in (__bridge NSArray *)CTLineGetGlyphRuns(line)) {
+      CTRunRef run = (__bridge CTRunRef)r;
+      CTFontRef f = (CTFontRef)CFDictionaryGetValue(CTRunGetAttributes(run), kCTFontAttributeName);
+      uint64_t id_ = font_id(f, size, scale);
+      CFIndex count = CTRunGetGlyphCount(run);
+      for (CFIndex i = 0; i < count; i++) {
+        CGGlyph g; CGPoint p; CFIndex u;
+        CTRunGetGlyphs(run, CFRangeMake(i, 1), &g);
+        CTRunGetPositions(run, CFRangeMake(i, 1), &p);
+        CTRunGetStringIndices(run, CFRangeMake(i, 1), &u);
+        uint32_t sub = sub_of(p.x, scale);
+        Slot *s = slot_of(id_, g, sub);
+        if (!s->used) {
+          CGRect box = CTFontGetBoundingRectsForGlyphs(f, kCTFontOrientationHorizontal, &g, NULL, 1);
+          int x0 = (int)floor(box.origin.x * scale) - 1, y0 = (int)floor(box.origin.y * scale) - 1;
+          int w = (int)ceil((box.origin.x + box.size.width) * scale) + 2 - x0, h = (int)ceil((box.origin.y + box.size.height) * scale) + 1 - y0, x, y;
+          if (box.size.width > 0 && sheet_take(w, h, &x, &y)) {
+            CGContextRef c = CGBitmapContextCreate(sheet + (size_t)y * SHEET + x, (size_t)w, (size_t)h, 8, SHEET, NULL, (CGBitmapInfo)kCGImageAlphaOnly);
+            CGContextTranslateCTM(c, sub / 4.0 - x0, -y0);
+            CGContextScaleCTM(c, scale, scale);
+            CGPoint zero = CGPointZero;
+            CTFontDrawGlyphs(f, &g, &zero, 1, c);
+            CGContextRelease(c);
+            s->x = (uint16_t)x; s->y = (uint16_t)y; s->w = (uint16_t)w; s->h = (uint16_t)h;
+            s->left = (float)x0; s->top = (float)-(y0 + h);
+          }
+          s->used = 1; slots_n++;
+        }
+        if (n < cap) { Glyph o; glyph_put(&o, s, p.x, u < (CFIndex)units ? at[u] : b, scale); memcpy(out + n * 32, &o, 32); }
+        n++;
+      }
+    }
+    free(at);
+    CFRelease(line);
+    pthread_mutex_unlock(&sheet_mu);
+    return n;
+  }
+}
+
+// ---- drawing ----
+
+static NSString *const shader = @"\
+#include <metal_stdlib>\n\
+using namespace metal;\n\
+struct Shape { packed_float4 rect, clip; float radius, edge, blur, kind; uint fill, border, uv0, uv1; };\n\
+struct V { float4 at [[position]]; float2 p, uv; float2 half_ [[flat]]; float4 clip [[flat]]; float4 how [[flat]]; float4 fill [[flat]], border [[flat]]; };\n\
+vertex V v(uint i [[vertex_id]], uint n [[instance_id]], constant Shape *all [[buffer(0)]], constant float4 &win [[buffer(1)]]) {\n\
+  constant Shape &s = all[n];\n\
+  float2 c = float2(i & 1, i >> 1), at = float2(s.rect[0], s.rect[1]), size = float2(s.rect[2], s.rect[3]);\n\
+  float out = s.kind == 1 ? 0 : s.kind == 2 ? s.blur * 1.5 : 1;\n\
+  float2 p = at - out + c * (size + 2 * out);\n\
+  V o;\n\
+  o.at = float4(p.x / win.x * 2 - 1, 1 - p.y / win.y * 2, 0, 1);\n\
+  o.p = (p - at - size / 2) * win.z; o.half_ = size / 2 * win.z;\n\
+  o.uv = mix(float2(s.uv0 & 65535, s.uv0 >> 16), float2(s.uv1 & 65535, s.uv1 >> 16), c);\n\
+  o.clip = float4(s.clip) * win.z; o.how = float4(s.radius * win.z, s.edge * win.z, s.blur * win.z, s.kind);\n\
+  o.fill = unpack_unorm4x8_to_float(s.fill); o.border = unpack_unorm4x8_to_float(s.border);\n\
+  return o;\n\
+}\n\
+static float far(float2 p, float2 h, float r) { r = min(r, min(h.x, h.y)); float2 q = abs(p) - h + r; return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r; }\n\
+fragment float4 f(V i [[stage_in]], texture2d<float> sheet [[texture(0)]]) {\n\
+  if (i.at.x < i.clip.x || i.at.y < i.clip.y || i.at.x >= i.clip.z || i.at.y >= i.clip.w) discard_fragment();\n\
+  constexpr sampler s(coord::pixel, filter::linear);\n\
+  float a, b = 0;\n\
+  if (i.how.w == 1) a = sheet.sample(s, i.uv).r;\n\
+  else {\n\
+    float d = far(i.p, i.half_, i.how.x);\n\
+    if (i.how.w == 2) { float x = d / (i.how.z * 0.7); float t = 1 / (1 + 0.47047 * abs(x)); float e = 1 - t * (0.3480242 + t * (-0.0958798 + t * 0.7478556)) * exp(-x * x); a = 0.5 * (1 - sign(x) * e); }\n\
+    else { float all = saturate(0.5 - d); a = i.how.y > 0 ? saturate(0.5 - d - i.how.y) : all; b = all - a; }\n\
+  }\n\
+  float fa = a * i.fill.a, ba = b * i.border.a;\n\
+  return float4(i.fill.rgb * fa + i.border.rgb * ba, fa + ba);\n\
+}\n";
+
+typedef void (*Event)(int64_t, double, double, double);
+static Event tell;
+static NSString *name_;
+static double want_w, want_h;
+static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+static int wanted, opened, over;
+static double scale_ = 2;
+
+static CAMetalLayer *layer;
+static id<MTLDevice> gpu;
+static id<MTLCommandQueue> queue;
+static id<MTLRenderPipelineState> pipe_;
+static id<MTLTexture> page;
+static id<MTLBuffer> bufs[3];
+static dispatch_semaphore_t free_bufs;
+static int buf_at;
+static CADisplayLink *link_;
+
+enum { E_TICK = 0, E_POINTER, E_DOWN, E_UP, E_WHEEL, E_SIZE, E_LEFT, E_NEXT, E_PRESS, E_CLOSE };
+
+@interface DrawnView : NSView
+@end
+@implementation DrawnView
+- (CALayer *)makeBackingLayer { return layer; }
+- (BOOL)isFlipped { return YES; }
+- (BOOL)acceptsFirstResponder { return YES; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)e { (void)e; return YES; }
+- (void)sized {
+  scale_ = self.window.backingScaleFactor ?: 2;
+  NSSize s = self.bounds.size;
+  layer.contentsScale = scale_;
+  layer.drawableSize = CGSizeMake(s.width * scale_, s.height * scale_);
+  if (tell) tell(E_SIZE, s.width, s.height, scale_);
+}
+- (void)setFrameSize:(NSSize)s { [super setFrameSize:s]; [self sized]; }
+- (void)viewDidChangeBackingProperties { [super viewDidChangeBackingProperties]; [self sized]; }
+- (void)updateTrackingAreas {
+  [super updateTrackingAreas];
+  for (NSTrackingArea *t in self.trackingAreas) [self removeTrackingArea:t];
+  [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect options:NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect owner:self userInfo:nil]];
+}
+- (void)say:(int)what with:(NSEvent *)e {
+  NSPoint p = [self convertPoint:e.locationInWindow fromView:nil];
+  tell(what, p.x, p.y, what == E_WHEEL ? -e.scrollingDeltaY * (e.hasPreciseScrollingDeltas ? 1 : 16) : 0);
+}
+- (void)mouseMoved:(NSEvent *)e { [self say:E_POINTER with:e]; }
+- (void)mouseDragged:(NSEvent *)e { [self say:E_POINTER with:e]; }
+- (void)mouseExited:(NSEvent *)e { (void)e; tell(E_LEFT, 0, 0, 0); }
+- (void)mouseDown:(NSEvent *)e { [self say:E_DOWN with:e]; }
+- (void)mouseUp:(NSEvent *)e { [self say:E_UP with:e]; }
+- (void)scrollWheel:(NSEvent *)e { [self say:E_WHEEL with:e]; }
+- (void)keyDown:(NSEvent *)e {
+  if (e.keyCode == 48) tell(E_NEXT, 0, 0, 0);
+  else if (e.keyCode == 49 || e.keyCode == 36) tell(E_PRESS, 0, 0, 0);
+  else [super keyDown:e];
+}
+- (void)tick:(CADisplayLink *)l { l.paused = YES; tell(E_TICK, l.targetTimestamp, 0, 0); }
+@end
+
+@interface DrawnApp : NSObject <NSApplicationDelegate, NSWindowDelegate>
+@property NSWindow *win;
+@end
+@implementation DrawnApp
+- (void)applicationDidFinishLaunching:(NSNotification *)n {
+  (void)n;
+  self.win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, want_w, want_h) styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable backing:NSBackingStoreBuffered defer:NO];
+  self.win.title = name_;
+  self.win.delegate = self;
+  self.win.releasedWhenClosed = NO;
+  // Here, on AppKit's thread: a layer set up on a Limen task's is never put on the screen.
+  layer = [CAMetalLayer layer];
+  layer.device = gpu;
+  layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+  layer.framebufferOnly = YES;
+  layer.opaque = YES;
+  CGColorSpaceRef s = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+  layer.colorspace = s;
+  CGColorSpaceRelease(s);
+  DrawnView *v = [[DrawnView alloc] initWithFrame:NSMakeRect(0, 0, want_w, want_h)];
+  v.wantsLayer = YES;
+  self.win.contentView = v;
+  [v sized];
+  link_ = [v displayLinkWithTarget:v selector:@selector(tick:)];
+  link_.paused = YES;
+  [link_ addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+  [self.win center];
+  [self.win makeKeyAndOrderFront:nil];
+  [self.win makeFirstResponder:v];
+  [NSApp activateIgnoringOtherApps:YES];
+  pthread_mutex_lock(&mu); opened = 1; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);
+}
+- (void)windowWillClose:(NSNotification *)n { (void)n; tell(E_CLOSE, 0, 0, 0); }
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)a { (void)a; tell(E_CLOSE, 0, 0, 0); return NSTerminateCancel; }
+@end
+
+// Limen's tasks run on other threads once these are in place: the first one is
+// AppKit's (limen_rt.h, WUiHooks).
+static void h_help(const char *n) { (void)n; exit(1); }
+static void h_files(const char *(*p)(const char *, const char *)) { (void)p; }
+static void h_connect(int sandboxed) { (void)sandboxed; }
+static void h_loop(void) {
+  pthread_mutex_lock(&mu);
+  while (!wanted && !over) pthread_cond_wait(&cv, &mu);
+  int go = wanted;
+  pthread_mutex_unlock(&mu);
+  if (!go) return;
+  @autoreleasepool {
+    [NSApplication sharedApplication];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+    static DrawnApp *app;
+    app = [[DrawnApp alloc] init];
+    NSApp.delegate = app;
+    NSMenu *bar = [[NSMenu alloc] init], *m = [[NSMenu alloc] init];
+    NSMenuItem *it = [bar addItemWithTitle:@"" action:nil keyEquivalent:@""];
+    [m addItemWithTitle:@"Quit" action:@selector(terminate:) keyEquivalent:@"q"];
+    it.submenu = m;
+    NSApp.mainMenu = bar;
+    [NSApp run];
+  }
+}
+static void h_done(void) {
+  pthread_mutex_lock(&mu); over = 1; int w = wanted; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);
+  if (w) dispatch_async(dispatch_get_main_queue(), ^{
+    [NSApp stop:nil];
+    [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0 context:nil subtype:0 data1:0 data2:0] atStart:YES];
+  });
+}
+typedef struct { void (*help)(const char *); void (*files)(const char *(*)(const char *, const char *)); void (*connect)(int); void (*loop)(void); void (*done)(void); } Hooks;
+static const Hooks hooks = { h_help, h_files, h_connect, h_loop, h_done };
+static int hooked;
+__attribute__((constructor)) static void drawn_hook(void) {
+  const Hooks **at = (const Hooks **)dlsym(RTLD_DEFAULT, "w_ui_hooks");
+  if (at) { *at = &hooks; hooked = 1; }
+}
+
+static int gpu_start(void) {
+  if (gpu) return 1;
+  gpu = MTLCreateSystemDefaultDevice();
+  if (!gpu) return 0;
+  NSError *e = nil;
+  id<MTLLibrary> lib = [gpu newLibraryWithSource:shader options:nil error:&e];
+  if (!lib) { fprintf(stderr, "drawn: %s\n", e.localizedDescription.UTF8String); gpu = nil; return 0; }
+  MTLRenderPipelineDescriptor *d = [[MTLRenderPipelineDescriptor alloc] init];
+  d.vertexFunction = [lib newFunctionWithName:@"v"];
+  d.fragmentFunction = [lib newFunctionWithName:@"f"];
+  MTLRenderPipelineColorAttachmentDescriptor *c = d.colorAttachments[0];
+  c.pixelFormat = MTLPixelFormatBGRA8Unorm;
+  c.blendingEnabled = YES;
+  c.sourceRGBBlendFactor = c.sourceAlphaBlendFactor = MTLBlendFactorOne;
+  c.destinationRGBBlendFactor = c.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+  pipe_ = [gpu newRenderPipelineStateWithDescriptor:d error:&e];
+  if (!pipe_) { fprintf(stderr, "drawn: %s\n", e.localizedDescription.UTF8String); gpu = nil; return 0; }
+  MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:SHEET height:SHEET mipmapped:NO];
+  page = [gpu newTextureWithDescriptor:t];
+  queue = [gpu newCommandQueue];
+  free_bufs = dispatch_semaphore_create(3);
+  return 1;
+}
+
+// 0 when the window is open, 1 without the hooks (no --grant ui=window), 2 without a GPU.
+int32_t drawn_open(const char *title, double w, double h, Event event) {
+  if (!hooked) return 1;
+  @autoreleasepool {
+    if (!gpu_start()) return 2;
+    name_ = @(title);
+  }
+  want_w = w; want_h = h; tell = event;
+  pthread_mutex_lock(&mu);
+  wanted = 1;
+  pthread_cond_broadcast(&cv);
+  while (!opened) pthread_cond_wait(&cv, &mu);
+  pthread_mutex_unlock(&mu);
+  return 0;
+}
+
+double drawn_scale(void) { return scale_; }
+
+// Draws a frame, and asks for a tick at the next one when there is more.
+static void draw(id<MTLTexture> to, id<CAMetalDrawable> show, const uint8_t *shapes, int64_t n, int64_t ground, double w, double h, double scale) {
+  dispatch_semaphore_wait(free_bufs, DISPATCH_TIME_FOREVER);
+  int k = buf_at; buf_at = (buf_at + 1) % 3;
+  NSUInteger bytes = (NSUInteger)(n ? n : 1) * 64;
+  if (bufs[k].length < bytes) bufs[k] = [gpu newBufferWithLength:bytes * 2 options:MTLResourceStorageModeShared];
+  memcpy(bufs[k].contents, shapes, (size_t)n * 64);
+  pthread_mutex_lock(&sheet_mu);
+  if (sheet_lo < sheet_hi) {
+    [page replaceRegion:MTLRegionMake2D(0, (NSUInteger)sheet_lo, SHEET, (NSUInteger)(sheet_hi - sheet_lo)) mipmapLevel:0 withBytes:sheet + (size_t)sheet_lo * SHEET bytesPerRow:SHEET];
+    sheet_lo = SHEET; sheet_hi = 0;
+  }
+  pthread_mutex_unlock(&sheet_mu);
+  id<MTLCommandBuffer> cb = [queue commandBuffer];
+  MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
+  p.colorAttachments[0].texture = to;
+  p.colorAttachments[0].loadAction = MTLLoadActionClear;
+  p.colorAttachments[0].storeAction = MTLStoreActionStore;
+  p.colorAttachments[0].clearColor = MTLClearColorMake((double)(ground >> 16 & 255) / 255, (double)(ground >> 8 & 255) / 255, (double)(ground & 255) / 255, 1);
+  id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:p];
+  float win[4] = { (float)w, (float)h, (float)scale, 0 };
+  [e setRenderPipelineState:pipe_];
+  [e setVertexBuffer:bufs[k] offset:0 atIndex:0];
+  [e setVertexBytes:win length:sizeof win atIndex:1];
+  [e setFragmentTexture:page atIndex:0];
+  if (n) [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:(NSUInteger)n];
+  [e endEncoding];
+  [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { (void)c; dispatch_semaphore_signal(free_bufs); }];
+  if (show) [cb presentDrawable:show];
+  [cb commit];
+  if (!show) [cb waitUntilCompleted];
+}
+
+void drawn_present(const uint8_t *shapes, int64_t n, int64_t ground, int64_t more) {
+  @autoreleasepool {
+    if (n >= 0) {
+      id<CAMetalDrawable> d = [layer nextDrawable];
+      if (d) draw(d.texture, d, shapes, n, ground, (double)d.texture.width / scale_, (double)d.texture.height / scale_, scale_);
+    }
+    if (more) dispatch_async(dispatch_get_main_queue(), ^{ link_.paused = NO; });
+  }
+}
+
+// The same frame drawn by the GPU into memory, RGBA: what the tests compare.
+int32_t drawn_gpu_snap(const uint8_t *shapes, int64_t n, int64_t w, int64_t h, double scale, int64_t ground, uint8_t *out) {
+  @autoreleasepool {
+    if (!gpu_start()) return 2;
+    MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:(NSUInteger)w height:(NSUInteger)h mipmapped:NO];
+    t.usage = MTLTextureUsageRenderTarget;
+    t.storageMode = MTLStorageModeShared;
+    id<MTLTexture> to = [gpu newTextureWithDescriptor:t];
+    draw(to, nil, shapes, n, ground, (double)w / scale, (double)h / scale, scale);
+    [to getBytes:out bytesPerRow:(NSUInteger)w * 4 fromRegion:MTLRegionMake2D(0, 0, (NSUInteger)w, (NSUInteger)h) mipmapLevel:0];
+    for (int64_t i = 0; i < w * h; i++) { uint8_t b = out[i * 4]; out[i * 4] = out[i * 4 + 2]; out[i * 4 + 2] = b; }
+    return 0;
+  }
+}
+
+void drawn_close(void) {}
