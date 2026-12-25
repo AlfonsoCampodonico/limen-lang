@@ -271,7 +271,7 @@ fn using[T](self: Db, body: fn(Handle) -> Result[T, IoError]) -> Result[T, IoErr
         let last = limen_handle_release(self.id)
         if last.addr != 0 {
             // the last use after a close: the connection goes now
-            let rc = sqlite3_close_v2(last)
+            let _ = sqlite3_close_v2(last)
         }
     }
     match catch(|| body(h)) {
@@ -540,7 +540,7 @@ pub fn is_null(self: Row, name: Str) -> Bool {
 //   db.exec(sql.raw("INSERT INTO todos (id, title, done) VALUES (?, ?, ?)", sql.values(t)))?
 //
 // The compiler writes the conversion for each struct they are used with
-// (src/derive.ml): each field reads the column of the same name, and
+// (selfhost/derive.lmn): each field reads the column of the same name, and
 // writes in the order the struct declares its fields. A field is Int, a
 // fixed-size integer (in its range; a UInt64 as the Int of the same bits),
 // Float, Str, Bool (stored as 0 or 1), Bytes, or an Option of one of those

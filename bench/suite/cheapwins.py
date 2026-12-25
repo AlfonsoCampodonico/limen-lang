@@ -27,7 +27,7 @@ import argparse, json, os, shutil, statistics, subprocess, sys, tempfile, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 OUT = os.path.join(ROOT, "_build", "bench")
-LIMEN = os.environ.get("LIMEN") or os.path.join(ROOT, "_build", "default", "bin", "main.exe")
+LIMEN = os.environ.get("LIMEN") or os.path.join(ROOT, "_build", "limen")
 TCC_CC = os.path.join(HERE, "tcc", "tcc-cc")
 C_FLAGS = ["-fwrapv", "-ffp-contract=off", "-fstack-clash-protection", "-fexceptions", "-w"]
 ENTRIES = {"json": os.path.join(HERE, "json/json.lmn"), "http": os.path.join(HERE, "http/http.lmn"), "gen200": "limen/main.lmn",

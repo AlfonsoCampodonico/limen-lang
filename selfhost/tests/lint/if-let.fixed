@@ -121,10 +121,24 @@ fn names(o: Option[(Int, Int)], p: Place, x: Int) -> Int {
     0
 }
 
+enum Figure {
+    Disc(Int, Int),
+    Brick(Int),
+    Blank,
+}
+
+// a name each alternative binds is renamed in all of them
+fn either(s: Figure) -> Int {
+    let Disc(size, _) | Brick(size) = s else {
+        return 0
+    }
+    size + 1
+}
+
 fn main(root: Root) {
     let mut to: List[Str] = []
     arms(mut to, Some(2), Err("e"), Circle(2.0), true)
     let n = kept(mut to, None, 0, true, Point { x: 1, y: 2 })
     let f = takes(Rect(1.0, 2.0), Nowhere, None, mut to)
-    root.stdout.print("{to} {n} {f} {names(None, Nowhere, 1)}")
+    root.stdout.print("{to} {n} {f} {names(None, Nowhere, 1)} {either(Brick(2))}")
 }

@@ -78,17 +78,11 @@ pub fn named(name: Str, exec: Exec, env: Env) -> Result[Target, Str] {
     let libs = env.get("LIMEN_TARGET_LIBS") ?? ""
     let root = if libs == "" { "" } else { libs + "/" + known }
     let t = Target { name: known, os, arch, cc: [], libs: [], root, chosen: true }
-    match env.get("LIMEN_TARGET_CC") {
-        Some(c) if c.trim() != "" => {
-            return Ok({ t with cc: c.split(" ").filter(|w| w != ""), chosen: false })
-        },
-        _ => {},
+    if let Some(c) = env.get("LIMEN_TARGET_CC") && c.trim() != "" {
+        return Ok({ t with cc: c.split(" ").filter(|w| w != ""), chosen: false })
     }
-    match chip {
-        Some(b) => {
-            return Ok({ t with cc: ["zig", "cc", "-target", b.triple, "-mcpu=" + b.cpu, "-fno-sanitize=undefined"], libs: ["-lunwind"] })
-        },
-        None => {},
+    if let Some(b) = chip {
+        return Ok({ t with cc: ["zig", "cc", "-target", b.triple, "-mcpu=" + b.cpu, "-fno-sanitize=undefined"], libs: ["-lunwind"] })
     }
     if os == "wasi" {
         return Ok({ t with cc: ["zig", "cc", "-target", "wasm32-wasi", "-fno-sanitize=undefined"] })
@@ -194,11 +188,8 @@ pub fn uname(exec: Exec) -> List[Str] {
     // (a PATH without the system's programs, as one without a C compiler
     // may be, does not change what the machine is)
     for name in ["uname", "/usr/bin/uname", "/bin/uname"] {
-        match exec.run(name, ["-sm"]) {
-            Ok(o) if o.code == 0 => {
-                return o.stdout.trim().split(" ")
-            },
-            _ => {},
+        if let Ok(o) = exec.run(name, ["-sm"]) && o.code == 0 {
+            return o.stdout.trim().split(" ")
         }
     }
     [""]
@@ -208,20 +199,13 @@ pub fn uname(exec: Exec) -> List[Str] {
 // machine's. LIMEN_PLATFORM ("macos/arm64") stands in for the machine, for
 // tests of another platform's code; it changes nothing else.
 pub fn platform(on: Option[Target], exec: Exec, env: Env) -> (Str, Str) {
-    match on {
-        Some(t) => {
-            return (t.os, t.arch)
-        },
-        None => {},
+    if let Some(t) = on {
+        return (t.os, t.arch)
     }
-    match env.get("LIMEN_PLATFORM") {
-        Some(p) => match p.index_of("/") {
-            Some(i) => {
-                return (p.slice(0, i), p.slice(i + 1, p.len()))
-            },
-            None => {},
-        },
-        None => {},
+    if let Some(p) = env.get("LIMEN_PLATFORM") {
+        if let Some(i) = p.index_of("/") {
+            return (p.slice(0, i), p.slice(i + 1, p.len()))
+        }
     }
     machine(exec)
 }

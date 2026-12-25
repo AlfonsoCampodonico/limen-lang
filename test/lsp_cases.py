@@ -2,8 +2,6 @@
 """What `limen lsp` answers, question by question: hover, definitions,
 completion, quick fixes, symbols, semantic tokens, private fields of
 another module, publishes to the files that use a changed module, and lints.
-(These were the OCaml suite's Lsp.handle asserts; here they ask the server
-over stdio, so they hold for the server written in Limen.)
 Usage: python3 test/lsp_cases.py LIMEN_EXE"""
 import os, sys, tempfile
 

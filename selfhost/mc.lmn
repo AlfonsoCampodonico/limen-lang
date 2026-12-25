@@ -26,6 +26,7 @@ use ffi
 use hash
 use ir
 use layout
+use little
 use lower
 use obj
 use types
@@ -366,12 +367,12 @@ pub fn lit(mut self: Mc, s: Str) -> Int {
             let text = self.cstr(s)
             obj.align(mut self.o.data, 8)
             let at = self.o.data.len()
-            x64.u64(mut self.o.data, 0)
-            x64.u64(mut self.o.data, s.len())
+            little.u64(mut self.o.data, 0)
+            little.u64(mut self.o.data, s.len())
             let p = self.o.data.len()
-            x64.u64(mut self.o.data, 0)
+            little.u64(mut self.o.data, 0)
             obj.reloc(mut self.o, obj.data(), p, text, obj.abs64(), 0)
-            x64.u64(mut self.o.data, 0)
+            little.u64(mut self.o.data, 0)
             let i = obj.define(mut self.o, ".Ls{self.lits.len()}", obj.data(), at, 32, false, false)
             self.lits[s] = i
             i
@@ -400,7 +401,7 @@ fn atom_to(mut self: Mc, a: ir.Atom, t: types.Ty, base: Int, off: Int) {
             let (sb, so) = self.place_of(v, r11())
             self.copy(base, off, sb, so, size)
         },
-        VDup(v) => if layout_scalar(v.ty) {
+        VDup(v) => if types.is_scalar(v.ty) {
             let (sb, so) = self.place_of(v, r11())
             self.copy(base, off, sb, so, size)
         } else {
@@ -431,13 +432,6 @@ fn atom_to(mut self: Mc, a: ir.Atom, t: types.Ty, base: Int, off: Int) {
             self.address(rax(), i)
             asm.store(mut self.o, base, off, rax())
         },
-    }
-}
-
-pub fn layout_scalar(t: types.Ty) -> Bool {
-    match t {
-        TInt | TFloat | TFloat32 | TBool | TUnit | TFixed(_, _) | TSimd(_, _) => true,
-        _ => false,
     }
 }
 
@@ -598,7 +592,7 @@ fn call_x64(mut self: Mc, name: Str, placed: List[(Int, types.Ty)], rt: types.Ty
     let mut ri = if sret { 1 } else { 0 }
     let mut rf = 0
     for (s, t, cls) in in_regs {
-        if cls.len() == 1 && layout_scalar(t) {
+        if cls.len() == 1 && types.is_scalar(t) {
             // a scalar: extended to the whole register, as C expects
             if t == TFloat32 {
                 asm.load_f32(mut self.o, rf, rbp(), s)
@@ -735,7 +729,7 @@ fn call_arm(mut self: Mc, name: Str, placed: List[(Int, types.Ty)], rt: types.Ty
 // where a scalar takes its own size.
 fn stack_place(mut self: Mc, t: types.Ty, by_address: Bool, area: Int) -> (Int, Int) {
     let n = if by_address { 8 } else { self.size_of(t) }
-    if self.o.apple && !by_address && layout_scalar(t) {
+    if self.o.apple && !by_address && types.is_scalar(t) {
         let at = round(area, n)
         return (at, at + n)
     }
@@ -747,7 +741,7 @@ fn stack_place(mut self: Mc, t: types.Ty, by_address: Bool, area: Int) -> (Int, 
 // from number `k`.
 fn to_regs(mut self: Mc, s: Int, t: types.Ty, c: layout.ArmClass, k: Int) {
     match c {
-        Ints(n) => if n == 1 && layout_scalar(t) {
+        Ints(n) => if n == 1 && types.is_scalar(t) {
             // extended to the whole register, as Apple's C expects
             let (size, signed) = int_kind(t)
             asm.load_n(mut self.o, asm.arg(k), rbp(), s, size, signed)
@@ -772,7 +766,7 @@ fn to_regs(mut self: Mc, s: Int, t: types.Ty, c: layout.ArmClass, k: Int) {
 // And from them to base + off, which only the value's own bytes change.
 fn from_regs(mut self: Mc, t: types.Ty, c: layout.ArmClass, k: Int, base: Int, off: Int) {
     match c {
-        Ints(n) => if n == 1 && layout_scalar(t) {
+        Ints(n) => if n == 1 && types.is_scalar(t) {
             asm.store_n(mut self.o, base, off, asm.arg(k), int_kind(t).0)
         } else {
             let size = self.size_of(t)
@@ -811,39 +805,36 @@ pub fn int_kind(t: types.Ty) -> (Int, Bool) {
 // registers are free again once this returns, so base must not be one of
 // them (it is rbp, or r10 loaded after the call).
 fn store_result(mut self: Mc, rt: types.Ty, c: layout.Class, base: Int, off: Int) {
-    match c {
-        Regs(cls) => {
-            if cls.len() == 1 && layout_scalar(rt) {
-                if rt == TFloat32 {
-                    asm.store_f32(mut self.o, base, off, 0)
-                } else if cls[0] {
-                    asm.store_f64(mut self.o, base, off, 0)
-                } else {
-                    asm.store_n(mut self.o, base, off, rax(), int_kind(rt).0)
-                }
-                return
+    if let Regs(cls) = c {
+        if cls.len() == 1 && types.is_scalar(rt) {
+            if rt == TFloat32 {
+                asm.store_f32(mut self.o, base, off, 0)
+            } else if cls[0] {
+                asm.store_f64(mut self.o, base, off, 0)
+            } else {
+                asm.store_n(mut self.o, base, off, rax(), int_kind(rt).0)
             }
-            let mut ri = 0
-            let mut rf = 0
-            let size = self.size_of(rt)
-            for (k, sse) in cls.with_index() {
-                // the last eightbyte may be a part one: only its bytes
-                let n = (size - 8 * k).min(8)
-                if sse {
-                    if n == 8 {
-                        asm.store_f64(mut self.o, base, off + 8 * k, rf)
-                    } else {
-                        asm.store_f32(mut self.o, base, off + 8 * k, rf)
-                    }
-                    rf = rf + 1
+            return
+        }
+        let mut ri = 0
+        let mut rf = 0
+        let size = self.size_of(rt)
+        for (k, sse) in cls.with_index() {
+            // the last eightbyte may be a part one: only its bytes
+            let n = (size - 8 * k).min(8)
+            if sse {
+                if n == 8 {
+                    asm.store_f64(mut self.o, base, off + 8 * k, rf)
                 } else {
-                    let r = if ri == 0 { rax() } else { rdx() }
-                    self.store_part(base, off + 8 * k, r, n)
-                    ri = ri + 1
+                    asm.store_f32(mut self.o, base, off + 8 * k, rf)
                 }
+                rf = rf + 1
+            } else {
+                let r = if ri == 0 { rax() } else { rdx() }
+                self.store_part(base, off + 8 * k, r, n)
+                ri = ri + 1
             }
-        },
-        Memory => {},
+        }
     }
 }
 
@@ -935,7 +926,7 @@ fn th_span(mut th: Th, sp: ast.Span) -> ast.Span {
 fn th_atom(mut th: Th, a: ir.Atom, owned: Bool) -> ir.Atom {
     match a {
         // (nothing to count, and so one thunk for all three)
-        V(v) | VDup(v) | VB(v) if layout_scalar(v.ty) => V(th_val(mut th, v, false)),
+        V(v) | VDup(v) | VB(v) if types.is_scalar(v.ty) => V(th_val(mut th, v, false)),
         VB(v) if !owned => V(th_val(mut th, v, false)),
         V(v) => V(th_val(mut th, v, owned)),
         // a constant is a parameter too: one thunk for them all
@@ -1140,13 +1131,6 @@ fn rhs_thunk(mut self: Mc, r: ir.Rhs, t: types.Ty, base: Int, off: Int) {
 
 // ---------- right-hand sides ----------
 
-fn int_like(t: types.Ty) -> Bool {
-    match t {
-        TInt | TBool => true,
-        _ => false,
-    }
-}
-
 // rax = the value of an atom of an integer type, Bool or Int.
 fn load_atom(mut self: Mc, a: ir.Atom, r: Int) {
     match a {
@@ -1179,7 +1163,7 @@ fn rhs_to(mut self: Mc, r: ir.Rhs, t: types.Ty, base: Int, off: Int) {
             let n_ = self.size_of(t)
             asm.store_n(mut self.o, base, off, rax(), n_)
         },
-        Bin(op, TBool, a, b, _) if native_cmp(op) => {
+        Bin(op, TBool, a, b, _) if ast.is_comparison(op) => {
             self.load_atom(a, rax())
             self.load_atom(b, rcx())
             self.bin_int(op)
@@ -1243,14 +1227,7 @@ fn rhs_to(mut self: Mc, r: ir.Rhs, t: types.Ty, base: Int, off: Int) {
 fn native_bin(op: ast.BinOp) -> Bool {
     match op {
         Add | Sub | Mul | WrapAdd | WrapSub | WrapMul | BitAnd | BitOr | BitXor => true,
-        _ => native_cmp(op),
-    }
-}
-
-fn native_cmp(op: ast.BinOp) -> Bool {
-    match op {
-        Eq | Ne | Lt | Le | Gt | Ge => true,
-        _ => false,
+        _ => ast.is_comparison(op),
     }
 }
 
@@ -1337,7 +1314,7 @@ fn assign(mut self: Mc, v: ir.Var, r: ir.Rhs) {
 }
 
 fn drop_var(mut self: Mc, v: ir.Var) {
-    if layout_scalar(v.ty) {
+    if types.is_scalar(v.ty) {
         return
     }
     let (b, o) = self.place_of(v, r11())
@@ -1555,7 +1532,7 @@ fn ret(mut self: Mc, a: ir.Atom) {
             asm.load(mut self.o, rax(), rbp(), self.sret)
         },
         Regs(cls) => {
-            if cls.len() == 1 && layout_scalar(t) {
+            if cls.len() == 1 && types.is_scalar(t) {
                 if t == TFloat32 {
                     asm.load_f32(mut self.o, 0, rbp(), tmp)
                 } else if cls[0] {
@@ -1591,13 +1568,10 @@ fn params_x64(mut self: Mc, f: ir.Fn) {
     let rclass = self.lay.class(f.ret)
     let mut ni = 0
     let mut nf = 0
-    match rclass {
-        Memory => {
-            self.sret = self.slot(TInt)
-            asm.store(mut self.o, rbp(), self.sret, rdi())
-            ni = 1
-        },
-        _ => {},
+    if let Memory = rclass {
+        self.sret = self.slot(TInt)
+        asm.store(mut self.o, rbp(), self.sret, rdi())
+        ni = 1
     }
     let mut stack_at = 16
     for v in f.params {
@@ -1611,7 +1585,7 @@ fn params_x64(mut self: Mc, f: ir.Fn) {
             Regs(cls) if fits => {
                 let off = self.slot(t)
                 self.slots[v.id] = Loc { off, by_ref: v.by_ref }
-                if cls.len() == 1 && layout_scalar(t) {
+                if cls.len() == 1 && types.is_scalar(t) {
                     if t == TFloat32 {
                         asm.store_f32(mut self.o, rbp(), off, nf)
                         nf = nf + 1
@@ -1643,12 +1617,9 @@ fn params_x64(mut self: Mc, f: ir.Fn) {
 }
 
 fn params_arm(mut self: Mc, f: ir.Fn) {
-    match self.lay.arm_class(f.ret) {
-        ByAddress => {
-            self.sret = self.slot(TInt)
-            asm.store(mut self.o, rbp(), self.sret, asm.result_place())
-        },
-        _ => {},
+    if let ByAddress = self.lay.arm_class(f.ret) {
+        self.sret = self.slot(TInt)
+        asm.store(mut self.o, rbp(), self.sret, asm.result_place())
     }
     let mut ni = 0
     let mut nf = 0
@@ -1833,10 +1804,7 @@ fn describe(mut self: Mc, f: ir.Fn, start: Int, after: Int) {
     let mut seen: Map[Str, Int] = map()
     let mut named: List[(ir.Var, Loc)] = []
     for p in f.params {
-        match self.slots.get(p.id) {
-            Some(l) if self.ro.lines => named.push((p, l)),
-            _ => {},
-        }
+        if let Some(l) = self.slots.get(p.id) && self.ro.lines { named.push((p, l)) }
     }
     named = named + self.named
     for (v, l) in named {
@@ -1869,11 +1837,8 @@ fn new_dtype(mut self: Mc, d: obj.DType) -> Int {
 // A type's number, described the first time it is asked for.
 fn dtype(mut self: Mc, t: types.Ty) -> Int {
     let k = lower.show(t)
-    match self.type_at.get(k) {
-        Some(i) => {
-            return i
-        },
-        None => {},
+    if let Some(i) = self.type_at.get(k) {
+        return i
     }
     // DW_ATE_signed 5, unsigned 7, float 4, boolean 2, signed_char 6
     let scalar = match t {
@@ -2056,10 +2021,7 @@ fn set_owned(mut self: Mc, v: ir.Var, on: Bool) {
 // what it is passed is the callee's to drop.
 fn release_moved(mut self: Mc, xs: List[ir.Atom]) {
     for x in xs {
-        match x {
-            V(v) => self.set_owned(v, false),
-            _ => {},
-        }
+        if let V(v) = x { self.set_owned(v, false) }
     }
 }
 
@@ -2113,30 +2075,21 @@ fn lsda(mut self: Mc, from: Int, len: Int, pad: Int) -> Int {
         self.o.pers = self.o.data.len()
         let s = obj.sym(mut self.o, "__gcc_personality_v0")
         obj.reloc(mut self.o, obj.data(), self.o.pers, s, obj.abs64(), 0)
-        x64.u64(mut self.o.data, 0)
+        little.u64(mut self.o.data, 0)
     }
     obj.align(mut self.o.except, 4)
     let at = self.o.except.len()
     let mut site = bytes([])
-    uleb(mut site, from)
-    uleb(mut site, len)
-    uleb(mut site, pad)
-    uleb(mut site, 0)
+    little.uleb(mut site, from)
+    little.uleb(mut site, len)
+    little.uleb(mut site, pad)
+    little.uleb(mut site, 0)
     self.o.except.push(255)
     self.o.except.push(255)
     self.o.except.push(1)
-    uleb(mut self.o.except, site.len())
+    little.uleb(mut self.o.except, site.len())
     self.o.except.push_all(site)
     at
-}
-
-fn uleb(mut b: Bytes, x: Int) {
-    let mut v = x
-    while v >= 128 {
-        b.push((v & 127) | 128)
-        v = v >> 7
-    }
-    b.push(v)
 }
 
 // ---------- drop and dup glue ----------
@@ -2300,7 +2253,7 @@ pub fn write_glue(mut self: Mc) {
 fn vtable(mut self: Mc, name: Str, t: types.Ty, ms: List[ir.DynEntry]) {
     for (kind, k) in [(1, "d"), (5, "s")] {
         let start = self.begin_fn(16)
-        if !layout_scalar(t) {
+        if !types.is_scalar(t) {
             asm.add_imm(mut self.o, rdi(), 16)
             self.glue_call(t, kind)
         }
@@ -2367,7 +2320,7 @@ fn method_of(mut self: Mc, t: types.Ty, m: ir.DynEntry, f: ir.Fn) {
 // to.
 fn glue_parts(mut self: Mc, fs: List[layout.Field], kind: Int) {
     for f in fs {
-        if !layout_scalar(f.ty) {
+        if !types.is_scalar(f.ty) {
             asm.load(mut self.o, rax(), rbp(), -8)
             asm.lea(mut self.o, rdi(), rax(), f.offset)
             self.glue_call(f.ty, kind)
@@ -2380,7 +2333,7 @@ fn glue_payload(mut self: Mc, t: types.Ty, kind: Int) {
     let toff = self.lay.tag_offset(t)
     let mut ends: List[Int] = []
     for (k, _) in lower.variants(self.ro, t).with_index() {
-        let fs = self.lay.payload(t, k).filter(|f| !layout_scalar(f.ty))
+        let fs = self.lay.payload(t, k).filter(|f| !types.is_scalar(f.ty))
         if fs.is_empty() {
             continue
         }
@@ -2435,7 +2388,7 @@ fn glue_fn(mut self: Mc, name: Str, t: types.Ty, kind: Int) {
             self.glue_payload(t, kind)
         } else {
             match t {
-                TArray(e, TLen(n)) => if !layout_scalar(e) {
+                TArray(e, TLen(n)) => if !types.is_scalar(e) {
                     let es = self.size_of(e)
                     asm.mov_imm(mut self.o, x64.rsi(), n)
                     asm.mov_imm(mut self.o, rdx(), es)
@@ -2497,7 +2450,7 @@ fn described_fn(mut self: Mc, name: Str, t: types.Ty, f: Str) {
 
 fn list_kids_fn(mut self: Mc, name: Str, e: types.Ty) {
     let start = self.begin_fn(16)
-    if !layout_scalar(e) {
+    if !types.is_scalar(e) {
         asm.store(mut self.o, rbp(), -8, rdi())
         asm.mov_imm(mut self.o, rax(), 0)
         asm.store(mut self.o, rbp(), -16, rax())
@@ -2532,18 +2485,18 @@ fn word_of(mut self: Mc, name: Str) {
         let i = obj.sym(mut self.o, name)
         obj.reloc(mut self.o, obj.data(), self.o.data.len(), i, obj.abs64(), 0)
     }
-    x64.u64(mut self.o.data, 0)
+    little.u64(mut self.o.data, 0)
 }
 
 // The words of a WElem (limen_rt.h) for elements of type `t`.
 fn elem_words(mut self: Mc, t: types.Ty) {
     let mut names = ["", "", "", ""]
-    if !layout_scalar(t) {
+    if !types.is_scalar(t) {
         names = [self.glue_name(t, 0), self.glue_name(t, 1), self.glue_name(t, 5), ""]
     }
     names[3] = self.glue_name(TList(t), 2)
     let n = self.size_of(t)
-    x64.u64(mut self.o.data, n)
+    little.u64(mut self.o.data, n)
     for x in names {
         self.word_of(x)
     }
@@ -2568,7 +2521,7 @@ pub fn elem(mut self: Mc, t: types.Ty) -> Int {
 fn word_text(mut self: Mc, s: Str) {
     let i = self.cstr(s)
     obj.reloc(mut self.o, obj.data(), self.o.data.len(), i, obj.abs64(), 0)
-    x64.u64(mut self.o.data, 0)
+    little.u64(mut self.o.data, 0)
 }
 
 // The runtime's function that shows a value that is a pointer to something
@@ -2602,7 +2555,7 @@ pub fn type_of(mut self: Mc, t: types.Ty) -> Int {
 // A part of a value, a WPart: where it is, its type (None: a number's
 // name), and the text before it.
 fn part_words(mut self: Mc, at: Int, t: Option[types.Ty], text: Str) {
-    x64.u64(mut self.o.data, at)
+    little.u64(mut self.o.data, at)
     let name = match t {
         Some(u) => self.glue_name(u, 7),
         None => "",
@@ -2632,7 +2585,7 @@ fn parts_table(mut self: Mc, fs: List[layout.Field], names: List[Str]) -> Str {
 // The words of a WCase.
 fn case_words(mut self: Mc, open: Str, count: Int, parts: Str, end: Str) {
     self.word_text(open)
-    x64.u64(mut self.o.data, count)
+    little.u64(mut self.o.data, count)
     self.word_of(parts)
     self.word_text(end)
 }
@@ -2666,7 +2619,7 @@ fn bits_table(mut self: Mc, fs: List[lower.BitField]) -> Str {
     }
     let n = self.table()
     for (i, f) in fs.with_index() {
-        x64.u64(mut self.o.data, f.at.lo | (ast.bit_len(f.at) << 8))
+        little.u64(mut self.o.data, f.at.lo | (ast.bit_len(f.at) << 8))
         self.word_of(kinds[i])
         self.word_text((if i > 0 { ", " } else { "" }) + f.name + ": ")
     }
@@ -2676,7 +2629,7 @@ fn bits_table(mut self: Mc, fs: List[lower.BitField]) -> Str {
 // The words of a WType.
 fn type_words(mut self: Mc, kind: Int, size: Int, n: Int, tag: Int, what: Str, a: Str, b: Str, walks: List[Str]) {
     for x in [kind, size, n, tag] {
-        x64.u64(mut self.o.data, x)
+        little.u64(mut self.o.data, x)
     }
     for x in [what, a, b] + walks {
         self.word_of(x)
@@ -2831,7 +2784,7 @@ pub fn pair(mut self: Mc, kt: types.Ty, vt: types.Ty) -> Int {
             self.elem_words(kt)
             self.elem_words(vt)
             let kind = key_kind(kt) ?? 0
-            x64.u64(mut self.o.data, kind)
+            little.u64(mut self.o.data, kind)
             let kids = self.glue_name(t, 2)
             self.word_of(kids)
             let key = if kind == 2 { self.glue_name(kt, 7) } else { "" }
@@ -2846,10 +2799,7 @@ pub fn pair(mut self: Mc, kt: types.Ty, vt: types.Ty) -> Int {
 // A list literal, as L_new and its pushes make it: the list object
 // (w_alloc_k, with its kids function), then its items (w_alloc).
 fn mk_list(mut self: Mc, t: types.Ty, xs: List[ir.Atom], base: Int, off: Int) {
-    let e = match t {
-        TList(e) => e,
-        _ => panic("mc.mk_list"),
-    }
+    let TList(e) = t else { panic("mc.mk_list") }
     let es = self.size_of(e)
     let cap = xs.len().max(4)
     let at = self.slot(TInt)
@@ -3048,7 +2998,7 @@ fn copy_fn(mut self: Mc, name: Str, t: types.Ty) {
     asm.load(mut self.o, r10(), r10(), 24)
     asm.alu(mut self.o, x64.op_add(), r10(), rcx())
     self.copy(r10(), 0, r11(), 0, es)
-    if !layout_scalar(e) {
+    if !types.is_scalar(e) {
         asm.mov(mut self.o, rdi(), r10())
         self.glue_call(e, 0)
     }
@@ -3113,7 +3063,7 @@ fn mutate(mut self: Mc, v: ir.Var, steps: List[ir.Step], m: ir.Mutation) -> Bool
         (MSet(a), _) => {
             let tmp = self.atom_slot(a, t)
             let p = self.place(v, steps)
-            if !layout_scalar(t) {
+            if !types.is_scalar(t) {
                 asm.load(mut self.o, rdi(), rbp(), p)
                 self.glue_call(t, 1)
             }
@@ -3153,10 +3103,7 @@ fn mutate(mut self: Mc, v: ir.Var, steps: List[ir.Step], m: ir.Mutation) -> Bool
             self.run(f + name, [Path(v, steps)] + xs.map(|x| Val(raw(x), ir.atom_ty(x))) + [Where(sp)])
             // the arguments are only read: a moved one is dropped after
             for x in xs {
-                match x {
-                    V(w) => self.drop_var(w),
-                    _ => {},
-                }
+                if let V(w) = x { self.drop_var(w) }
             }
         },
         (MBytes("put_simd", [k, x], sp), TBytes) => {
@@ -3202,11 +3149,10 @@ pub fn show_fn(t: types.Ty) -> Str {
 // functions, buf_take), when each value is a scalar or a Str.
 fn format(mut self: Mc, ps: List[ir.IPart], base: Int, off: Int) -> Bool {
     for p in ps {
-        match p {
-            IVal(_, t) | IValQ(_, t) => if !describable(t) {
+        if let IVal(_, t) | IValQ(_, t) = p {
+            if !describable(t) {
                 return false
-            },
-            _ => {},
+            }
         }
     }
     // a WBuf: three eightbytes, the last slot the lowest
@@ -3278,7 +3224,7 @@ pub fn atom_var(a: ir.Atom) -> Option[ir.Var] {
 
 // After a field's bytes were copied to base + off: its own reference.
 fn dup_at(mut self: Mc, t: types.Ty, base: Int, off: Int) {
-    if !layout_scalar(t) {
+    if !types.is_scalar(t) {
         asm.lea(mut self.o, rdi(), base, off)
         self.glue_call(t, 0)
     }
@@ -3334,12 +3280,9 @@ fn walk(mut self: Mc, t: types.Ty, steps: List[ir.Step], own: Bool) -> types.Ty 
                 }
                 asm.load(mut self.o, r11(), r11(), 0)
                 self.load_index(a)
-                match s {
-                    PIndex(_, sp) => {
-                        asm.load(mut self.o, rcx(), r11(), 8)
-                        self.in_range(sp)
-                    },
-                    _ => {},
+                if let PIndex(_, sp) = s {
+                    asm.load(mut self.o, rcx(), r11(), 8)
+                    self.in_range(sp)
                 }
                 asm.load(mut self.o, r11(), r11(), 24)
                 self.nth(e)
@@ -3347,12 +3290,9 @@ fn walk(mut self: Mc, t: types.Ty, steps: List[ir.Step], own: Bool) -> types.Ty 
             },
             (PIndexU(a) | PIndex(a, _), TArray(e, TLen(n)) | TSimd(e, TLen(n))) => {
                 self.load_index(a)
-                match s {
-                    PIndex(_, sp) => {
-                        asm.mov_imm(mut self.o, rcx(), n)
-                        self.in_range(sp)
-                    },
-                    _ => {},
+                if let PIndex(_, sp) = s {
+                    asm.mov_imm(mut self.o, rcx(), n)
+                    self.in_range(sp)
                 }
                 self.nth(e)
                 u = e
@@ -3483,11 +3423,8 @@ pub fn pat_ok(mut self: Mc, t: types.Ty, p: ast.Pat) -> Bool {
             ok
         },
         PList(ps) => {
-            let el = match t {
-                TList(el) => el,
-                _ => {
-                    return false
-                },
+            let TList(el) = t else {
+                return false
             }
             let (before, _, after) = exhaust.list_parts(ps)
             let mut ok = true
@@ -3570,10 +3507,7 @@ fn pat(mut self: Mc, v: ir.Var, path: List[Hop], t: types.Ty, p: ast.Pat, mut fa
             }
         },
         PList(ps) => {
-            let el = match t {
-                TList(el) => el,
-                _ => panic("mc.pat: list"),
-            }
+            let TList(el) = t else { panic("mc.pat: list") }
             let (before, rest, after) = exhaust.list_parts(ps)
             let k = before.len() + after.len()
             self.follow(v, path + [Deref])
@@ -3743,11 +3677,8 @@ fn shape_rhs(mut self: Mc, r: ir.Rhs, t: types.Ty, base: Int, off: Int) -> Bool 
                     return false
                 },
             }
-            let ps = match v.ty {
-                TFn(ps, _) => ps,
-                _ => {
-                    return false
-                },
+            let TFn(ps, _) = v.ty else {
+                return false
             }
             match self.args_of(xs, ps) {
                 Some(args) => {
@@ -3984,16 +3915,13 @@ fn select_of(mut self: Mc, id: Int, ops: List[ir.Sel], has_default: Bool, sp: as
     asm.store(mut self.o, rbp(), got, rax())
     // a value that was not sent is still ours
     for (i, op) in ops.with_index() {
-        match op {
-            SSend(_, _, el, _) if !layout_scalar(el) => {
-                asm.load(mut self.o, rax(), rbp(), got)
-                asm.cmp_imm(mut self.o, rax(), i)
-                let sent = asm.jcc(mut self.o, x64.cc_e())
-                asm.lea(mut self.o, rdi(), rbp(), vals[i])
-                self.glue_call(el, 1)
-                asm.bind(mut self.o, sent, self.o.text.len())
-            },
-            _ => {},
+        if let SSend(_, _, el, _) = op && !types.is_scalar(el) {
+            asm.load(mut self.o, rax(), rbp(), got)
+            asm.cmp_imm(mut self.o, rax(), i)
+            let sent = asm.jcc(mut self.o, x64.cc_e())
+            asm.lea(mut self.o, rdi(), rbp(), vals[i])
+            self.glue_call(el, 1)
+            asm.bind(mut self.o, sent, self.o.text.len())
         }
     }
     asm.load(mut self.o, rax(), rbp(), got)
@@ -4252,7 +4180,7 @@ pub fn planned(mut self: Mc, r: ir.Rhs, t: types.Ty) -> Option[Plan] {
             TChan(el) => plan("w_chan_send", [look(ch), PutAt(v, el), PutWhere(sp)], false),
             _ => None,
         },
-        Prim("chan_recv", TChan(el), [ch], _) if !self.lay.is_boxed(t) => plan("w_chan_next", [look(ch), PutNum(self.lay.payload(t, 0)[0].offset), PutNum(self.lay.tag_offset(t))], true),
+        Prim("chan_recv", TChan(_el), [ch], _) if !self.lay.is_boxed(t) => plan("w_chan_next", [look(ch), PutNum(self.lay.payload(t, 0)[0].offset), PutNum(self.lay.tag_offset(t))], true),
         Prim("chan_close", _, [ch], sp) => plan("w_chan_close", [look(ch), PutWhere(sp)], false),
         Prim("shared_new", TShared(el), [x], _) => {
             let e = self.elem(el)
@@ -4369,8 +4297,8 @@ fn struct_table(mut self: Mc, c: ffi.CTy) -> (Int, Str) {
             let places = self.lay.fields(TNamed(name, []))
             let n = self.table()
             for (f, at) in fs.zip(places) {
-                x64.u64(mut self.o.data, boundary(f.1))
-                x64.u64(mut self.o.data, at.offset)
+                little.u64(mut self.o.data, boundary(f.1))
+                little.u64(mut self.o.data, at.offset)
             }
             (fs.len(), n)
         },
@@ -4381,7 +4309,7 @@ fn struct_table(mut self: Mc, c: ffi.CTy) -> (Int, Str) {
 // A WFfiArg's words.
 fn ffi_arg(mut self: Mc, c: ffi.CTy, how: Int, off: Int, table: (Int, Str)) {
     for x in [boundary(c), how, off, table.0] {
-        x64.u64(mut self.o.data, x)
+        little.u64(mut self.o.data, x)
     }
     self.word_of(table.1)
 }
@@ -4457,7 +4385,7 @@ fn foreign_call(mut self: Mc, cs: ffi.CSig, xs: List[ir.Arg], cbs: List[ir.Callb
     obj.reloc(mut self.o, obj.data(), self.o.data.len(), lib, obj.abs64(), 0)
     let flag = |b: Bool| if b { 1 } else { 0 }
     for x in [0, flag(cs.blocking), flag(cbs.any(|cb| cb.takes_foreign)), cs.fixed ?? -1, cs.params.len()] {
-        x64.u64(mut self.o.data, x)
+        little.u64(mut self.o.data, x)
     }
     self.ffi_arg(cs.ret, 0, places[0], ret)
     for (c, how, off, fields) in parts {
@@ -4508,21 +4436,18 @@ fn kept_table(mut self: Mc, ps: List[ffi.CTy]) -> Str {
 // in its frame and leaves the rest to the runtime (w_ffi_called). The answer
 // goes back both as an integer and as a float. This is the WFfiBack.
 fn back(mut self: Mc, key: Str, f: Str, wh: Int, slot: Int, foreign: Bool, r: ffi.CTy, ps: List[(ffi.CTy, Int)]) -> Str {
-    match self.backs.get(key) {
-        Some(n) => {
-            return n
-        },
-        None => {},
+    if let Some(n) = self.backs.get(key) {
+        return n
     }
     let d = self.table()
     self.word_of(f)
     obj.reloc(mut self.o, obj.data(), self.o.data.len(), wh, obj.abs64(), 0)
     for x in [0, slot, if foreign { 1 } else { 0 }, boundary(r), ps.len()] {
-        x64.u64(mut self.o.data, x)
+        little.u64(mut self.o.data, x)
     }
     for (p, off) in ps {
-        x64.u64(mut self.o.data, boundary(p))
-        x64.u64(mut self.o.data, off)
+        little.u64(mut self.o.data, boundary(p))
+        little.u64(mut self.o.data, off)
     }
     let n = ".Lb{self.backs.len()}"
     self.backs[key] = n

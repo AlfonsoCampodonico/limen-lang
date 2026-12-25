@@ -48,34 +48,25 @@ pub fn parse(s: Str) -> Result[Url, Str] {
     let mut rest = s
     let mut at = 0
     // the fragment and the query come off the end first
-    match rest.index_of("#") {
-        Some(k) => {
-            u.fragment = rest.slice(k + 1, rest.len())
-            rest = rest.slice(0, k)
-        },
-        None => (),
+    if let Some(k) = rest.index_of("#") {
+        u.fragment = rest.slice(k + 1, rest.len())
+        rest = rest.slice(0, k)
     }
-    match rest.index_of("?") {
-        Some(k) => {
-            u.query = rest.slice(k + 1, rest.len())
-            rest = rest.slice(0, k)
-        },
-        None => (),
+    if let Some(k) = rest.index_of("?") {
+        u.query = rest.slice(k + 1, rest.len())
+        rest = rest.slice(0, k)
     }
     // a scheme: a letter, then letters, digits, `+`, `-` or `.`, up to a `:`
     // that comes before any `/`
-    match rest.index_of(":") {
-        Some(k) if k > 0 && !rest.slice(0, k).contains("/") => {
-            let name = rest.slice(0, k)
-            if is_scheme(name) {
-                u.scheme = name.to_lower()
-                rest = rest.slice(k + 1, rest.len())
-                at = k + 1
-            } else if text.is_alpha(bs[0]) {
-                return Err("url: `{name}` is not a valid scheme")
-            }
-        },
-        _ => (),
+    if let Some(k) = rest.index_of(":") && k > 0 && !rest.slice(0, k).contains("/") {
+        let name = rest.slice(0, k)
+        if is_scheme(name) {
+            u.scheme = name.to_lower()
+            rest = rest.slice(k + 1, rest.len())
+            at = k + 1
+        } else if text.is_alpha(bs[0]) {
+            return Err("url: `{name}` is not a valid scheme")
+        }
     }
     if rest.starts_with("//") {
         let body = rest.slice(2, rest.len())
@@ -98,30 +89,24 @@ fn read_authority(u: Url, authority: Str, at: Int) -> Result[Url, Str] {
     let mut out = u
     let mut hostport = authority
     let mut start = at
-    match authority.last_index_of("@") {
-        Some(k) => {
-            let info = authority.slice(0, k)
-            let (user, password) = match info.index_of(":") {
-                Some(c) => (info.slice(0, c), info.slice(c + 1, info.len())),
-                None => (info, ""),
-            }
-            out.user = decode(user).map_error(|e| "{e} in the user")?
-            out.password = secret.hide(decode(password).map_error(|e| "{e} in the password")?)
-            hostport = authority.slice(k + 1, authority.len())
-            start = at + k + 1
-        },
-        None => (),
+    if let Some(k) = authority.last_index_of("@") {
+        let info = authority.slice(0, k)
+        let (user, password) = match info.index_of(":") {
+            Some(c) => (info.slice(0, c), info.slice(c + 1, info.len())),
+            None => (info, ""),
+        }
+        out.user = decode(user).map_error(|e| "{e} in the user")?
+        out.password = secret.hide(decode(password).map_error(|e| "{e} in the password")?)
+        hostport = authority.slice(k + 1, authority.len())
+        start = at + k + 1
     }
     let mut port_text = ""
     if hostport.starts_with("[") {
         match hostport.index_of("]") {
             Some(k) => {
                 out.host = hostport.slice(1, k)
-                match out.host.index_of(" ") {
-                    Some(j) => {
-                        return Err("url: a space in the host at byte {start + 1 + j}")
-                    },
-                    None => (),
+                if let Some(j) = out.host.index_of(" ") {
+                    return Err("url: a space in the host at byte {start + 1 + j}")
                 }
                 let after = hostport.slice(k + 1, hostport.len())
                 if after.starts_with(":") {
@@ -144,22 +129,16 @@ fn read_authority(u: Url, authority: Str, at: Int) -> Result[Url, Str] {
                 out.host = hostport
             },
         }
-        match out.host.index_of(" ") {
-            Some(k) => {
-                return Err("url: a space in the host at byte {start + k}")
-            },
-            None => (),
+        if let Some(k) = out.host.index_of(" ") {
+            return Err("url: a space in the host at byte {start + k}")
         }
         // brackets go only around a whole IPv6 address
         let bracket = match out.host.index_of("[") {
             Some(k) => Some(k),
             None => out.host.index_of("]"),
         }
-        match bracket {
-            Some(k) => {
-                return Err("url: `{out.host.slice(k, k + 1)}` inside the host at byte {start + k}")
-            },
-            None => (),
+        if let Some(k) = bracket {
+            return Err("url: `{out.host.slice(k, k + 1)}` inside the host at byte {start + k}")
         }
     }
     if port_text != "" {
@@ -197,11 +176,8 @@ pub fn to_str(self: Url) -> Str {
         // in brackets as it was read: an IPv6 address, or anything else
         // with a `[` that only brackets let through
         out = out + if self.host.contains(":") || self.host.contains("[") { "[" + self.host + "]" } else { self.host }
-        match self.port {
-            Some(p) => {
-                out = out + ":{p}"
-            },
-            None => (),
+        if let Some(p) = self.port {
+            out = out + ":{p}"
         }
         if self.path != "" && !self.path.starts_with("/") {
             out = out + "/"

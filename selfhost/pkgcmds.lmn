@@ -8,7 +8,6 @@
 // new version that takes more is named, with the line that would allow it.
 use choose
 use diag
-use gitdeps
 use loader
 use package
 use paths
@@ -56,10 +55,6 @@ fn ungranted(cx: registry.Ctx, p: Program) -> Result[List[package.Dep], Str] {
 
 fn named(d: package.Dep) -> Str {
     (d.name + " " + package.version_text(d)).trim()
-}
-
-fn ticked(names: List[Str]) -> Str {
-    names.map(|n| "`" + n + "`").join(" and ")
 }
 
 // ---------- editing limen.toml ----------
@@ -426,10 +421,7 @@ fn tree(cx: registry.Ctx, m: package.Manifest, d: package.Dep, indent: Str, mut 
     }
     shown.push(d.name)
     for n in d.needs {
-        match m.deps.find(|x| x.name == n) {
-            Some(x) => tree(cx, m, x, indent + "  ", mut shown),
-            None => {},
-        }
+        if let Some(x) = m.deps.find(|x| x.name == n) { tree(cx, m, x, indent + "  ", mut shown) }
     }
 }
 
@@ -441,9 +433,8 @@ fn why(cx: registry.Ctx, p: Program, m: package.Manifest, name: Str) -> List[Str
         v => v,
     }
     let mut out: List[Str] = []
-    match p.own.deps.find(|d| d.name == name) {
-        Some(d) => out.push("limen.toml asks for " + version(d)),
-        None => {},
+    if let Some(d) = p.own.deps.find(|d| d.name == name) {
+        out.push("limen.toml asks for " + version(d))
     }
     let asks = |x: package.Dep| {
         let toml = paths.concat(x.dir, "limen.toml")

@@ -403,11 +403,8 @@ fn build_line(format: Format, time: Option[Int[ms]], level: Level, msg: Str, fie
     let mut line = ""
     match format {
         Text => {
-            match time {
-                Some(ms) => {
-                    line = line + stamp(ms) + " "
-                },
-                None => (),
+            if let Some(ms) = time {
+                line = line + stamp(ms) + " "
             }
             line = line + label(level) + escape(msg)
             for (k, v) in fields {
@@ -416,11 +413,8 @@ fn build_line(format: Format, time: Option[Int[ms]], level: Level, msg: Str, fie
         },
         Json => {
             line = "\{"
-            match time {
-                Some(ms) => {
-                    line = line + "\"time\":\"" + stamp(ms) + "\","
-                },
-                None => (),
+            if let Some(ms) = time {
+                line = line + "\"time\":\"" + stamp(ms) + "\","
             }
             line = line + "\"level\":\"" + level_name(level) + "\",\"msg\":\"" + escape_quoted(msg) + "\""
             let mut next = 0

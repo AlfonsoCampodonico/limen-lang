@@ -197,12 +197,9 @@ pub fn connect(net: Net, rand: Rand, address: Str, weak_login: Bool = false) -> 
     }
     let conn = net.connect("{host}:{u.port ?? 3306}")?
     let l = Login { rand, user, password: secret.hide(password), database, host: u.host, plain, weak: weak_login }
-    match l.run(conn) {
-        Ok(_) => {},
-        Err(e) => {
-            let _ = conn.close()
-            return Err(e)
-        },
+    if let Err(e) = l.run(conn) {
+        let _ = conn.close()
+        return Err(e)
     }
     let state = atomic(ready())
     let last = atomic(0)
@@ -1318,8 +1315,6 @@ fn type_year() -> Int { 13 }
 fn type_varchar() -> Int { 15 }
 
 fn type_bit() -> Int { 16 }
-
-fn type_json() -> Int { 245 }
 
 fn type_newdecimal() -> Int { 246 }
 

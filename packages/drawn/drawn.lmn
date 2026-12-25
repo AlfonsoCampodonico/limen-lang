@@ -243,6 +243,8 @@ struct Field[M] {
     enter: Option[M],
     // shown as dots, and never copied
     secret: Bool,
+    // as many lines as it takes
+    lines: Bool,
 }
 
 fn plain(down: Bool) -> Look {
@@ -300,7 +302,16 @@ pub fn text[M](s: Str) -> El[M] {
 pub fn field[M](value: Str, hint: Str, change: fn(Str) -> M) -> El[M] {
     let words = Words { text: value, size: 13.0, weight: 400, ink: rgb(0xffffff), fit: 0 }
     let look = { plain(false) with shrink: true }
-    El { key: "", look: look, words: Some(words), extra: [Typing(Field { value: value, hint: hint, change: change, enter: None, secret: false })], press: None, kids: [] }
+    El { key: "", look: look, words: Some(words), extra: [Typing(Field { value: value, hint: hint, change: change, enter: None, secret: false, lines: false })], press: None, kids: [] }
+}
+
+// A field for a text of several lines, which go on where there is no more room
+// and are broken with Enter. It is as high as its text, or scrolls it where
+// its height is less. With a message for `enter`, Enter sends that, and
+// Shift+Enter breaks the line.
+pub fn area[M](value: Str, hint: Str, change: fn(Str) -> M) -> El[M] {
+    let e = field(value, hint, change).in_field(|f| { f with lines: true }).wrap()
+    { e with look: { e.look with scrolls: true } }
 }
 
 fn in_field[M](self: El[M], change: fn(Field[M]) -> Field[M]) -> El[M] {
@@ -317,7 +328,7 @@ pub fn enter[M](self: El[M], m: M) -> El[M] {
 
 // A field for a password: dots for letters, and nothing to copy.
 pub fn secret[M](self: El[M]) -> El[M] {
-    self.in_field(|f| { f with secret: true })
+    self.in_field(|f| { f with secret: true, lines: false })
 }
 
 // A picture the window has: its name there, and its size in pixels. See
@@ -533,6 +544,8 @@ struct Shaped {
     size: Float32,
     weight: Int16,
     line: Line,
+    // how wide it is where nothing but its own breaks part it
+    wide: Float,
     // the width it was last broken for, and what came of it: the first letter
     // of each line, the one after its last, and where the pen is at its first
     broken: Float,
@@ -544,11 +557,55 @@ fn pen(b: Bytes, i: Int) -> Float {
     v[0].to_float()
 }
 
+// A text with line breaks, measured: its lines one after the other in one,
+// which `broken` parts again, with a letter that is nothing for each break.
+// Its width, and the widest line's.
+fn measured(measure: Measure, text: Str, size: Float, weight: Int) -> (Line, Float) {
+    if !text.contains("\n") {
+        let l = measure(text, size, weight)
+        return (l, l.width)
+    }
+    let mut b = bytes([])
+    let mut width = 0.0
+    let mut widest = 0.0
+    let mut up = 0.0
+    let mut down = 0.0
+    // the byte this line starts at
+    let mut from = 0
+    for part in text.split("\n") {
+        let l = measure(if part.ends_with("\r") { part.slice(0, part.len() - 1) } else { part }, size, weight)
+        let n = b.len()
+        b.push_all(l.letters)
+        let mut g = n
+        while g < b.len() {
+            let start: Array[Float32, 2] = [(width + pen(l.letters, (g - n) / glyph_size())).to_float32(), 0.0]
+            b.put_simd(g, simd(start))
+            b.put_u32_le(g + 4, l.letters.u32_le(g - n + 4) + from.to_uint32())
+            g = g + glyph_size()
+        }
+        width = width + l.width
+        widest = widest.max(l.width)
+        up = up.max(l.up)
+        down = down.max(l.down)
+        from = from + part.len()
+        if from < text.len() {
+            g = b.len()
+            b.push_all(bytes_of(0, glyph_size()))
+            let start: Array[Float32, 2] = [width.to_float32(), 0.0]
+            b.put_simd(g, simd(start))
+            b.put_u32_le(g + 4, from.to_uint32())
+        }
+        from = from + 1
+    }
+    (Line { width: width, up: up, down: down, letters: b }, widest)
+}
+
 // The lines `s` makes in `room`: as many words in each as fit.
 fn broken(s: Shaped, room: Float) -> List[(Int, Int, Float)] {
     let b = s.line.letters
     let n = b.len() / glyph_size()
-    if s.line.width <= room || n == 0 {
+    let breaks = s.text.contains("\n")
+    if (s.line.width <= room && !breaks) || n == 0 {
         return [(0, n, 0.0)]
     }
     let mut rows: List[(Int, Int, Float)] = []
@@ -559,8 +616,13 @@ fn broken(s: Shaped, room: Float) -> List[(Int, Int, Float)] {
     let mut i = 0
     while i < n {
         let end = if i + 1 < n { pen(b, i + 1) } else { s.line.width }
-        let space = s.text.to_bytes().get(b.u32_le(i * glyph_size() + 4).to_int()) == Some(32)
-        if space {
+        let byte = s.text.to_bytes().get(b.u32_le(i * glyph_size() + 4).to_int())
+        if byte == Some(10) {
+            rows.push((first, i + 1, from))
+            first = i + 1
+            word = first
+            from = end
+        } else if byte == Some(32) {
             word = i + 1
         } else if end - from > room && i > first {
             // the word goes on the next line, or is cut when it fills this one
@@ -626,11 +688,8 @@ fn extras_at[M](t: Tree[M], i: Int) -> Int {
 fn field_of[M](t: Tree[M], i: Int) -> Option[Field[M]] {
     let mut at = extras_at(t, i)
     while at < t.extra.len() && t.extra[at].0 == i {
-        match t.extra[at].1 {
-            Typing(f) => {
-                return Some(f)
-            },
-            _ => {},
+        if let Typing(f) = t.extra[at].1 {
+            return Some(f)
         }
         at = at + 1
     }
@@ -688,6 +747,11 @@ fn share(want: Float, l: Look, left: Float, grows: Float, shrinks: Float) -> Flo
     }
 }
 
+// How wide the lines of a text can be.
+fn room_in[M](t: Tree[M], i: Int) -> Float {
+    t.w[i] - t.look[i].left.to_float() - t.look[i].right.to_float() + 0.01
+}
+
 // Four walks over the list, whatever is in it: the widths things want, from
 // the inside out; the widths they get, from the outside in; then the same
 // for heights, which depend on widths where texts have lines.
@@ -705,7 +769,7 @@ fn lay_out[M](mut t: Tree[M], mut shapes: List[Shaped], w: Float, h: Float) {
         let mut want = l.wide.to_float()
         if want < 0.0 {
             let shape = t.shape[i]
-            let inner = if shape >= 0 { shapes[shape].line.width } else if l.down { t.across[i] } else { (t.along[i] - l.gap.to_float()).max(0.0) }
+            let inner = if shape >= 0 { shapes[shape].wide } else if l.down { t.across[i] } else { (t.along[i] - l.gap.to_float()).max(0.0) }
             want = inner + l.left.to_float() + l.right.to_float()
         }
         t.w[i] = want
@@ -783,13 +847,11 @@ fn lay_out[M](mut t: Tree[M], mut shapes: List[Shaped], w: Float, h: Float) {
         let mut shape_of = 0.0
         while extras > 0 && t.extra[extras - 1].0 == i {
             extras = extras - 1
-            match t.extra[extras].1 {
-                Shows(p, _) => { shape_of = p.height.to_float() / p.width.to_float() },
-                _ => {},
-            }
+            if let Shows(p, _) = t.extra[extras].1 { shape_of = p.height.to_float() / p.width.to_float() }
         }
-        if want < 0.0 {
-            let shape = t.shape[i]
+        let shape = t.shape[i]
+        // where it scrolls, its lines count also when its height is set
+        if want < 0.0 || (shape >= 0 && l.scrolls) {
             let mut inner = if l.down { (t.along[i] - l.gap.to_float()).max(0.0) } else { t.across[i] }
             if shape_of > 0.0 {
                 inner = (t.w[i] - l.left.to_float() - l.right.to_float()).max(0.0) * shape_of
@@ -798,7 +860,7 @@ fn lay_out[M](mut t: Tree[M], mut shapes: List[Shaped], w: Float, h: Float) {
                 let line = shapes[shape].line.up + shapes[shape].line.down
                 let mut rows = 1
                 if (t.words[i].map(|w| w.fit) ?? 0) == 1 {
-                    let room = t.w[i] - l.left.to_float() - l.right.to_float() + 0.01
+                    let room = room_in(t, i)
                     if shapes[shape].broken != room {
                         shapes[shape].rows = broken(shapes[shape], room)
                         shapes[shape].broken = room
@@ -806,8 +868,11 @@ fn lay_out[M](mut t: Tree[M], mut shapes: List[Shaped], w: Float, h: Float) {
                     rows = shapes[shape].rows.len()
                 }
                 inner = line * rows.to_float()
+                t.along[i] = inner
             }
-            want = inner + l.top.to_float() + l.bottom.to_float()
+            if want < 0.0 {
+                want = inner + l.top.to_float() + l.bottom.to_float()
+            }
         }
         t.h[i] = want
         let p = t.parent[i]
@@ -988,6 +1053,8 @@ pub enum Input {
     Typed(Str),
     Composed(Str, Int),
     Go(edit.Way, Bool, Bool),
+    // Shift+Enter: a new line where there are several, else Enter
+    Break,
     // from this byte to that one
     Part(Int, Int),
     Erase(edit.Way, Bool),
@@ -1013,6 +1080,8 @@ pub enum Role {
     // on or off
     Switch(Bool),
     Entry,
+    // of several lines
+    Area,
     Password,
     Picture,
 }
@@ -1079,6 +1148,10 @@ pub struct Stage[S, M] {
     told: Str,
     // how far its text is out of sight on the left, and where its caret is
     slide: Float,
+    // where Up and Down go along the lines, until something else moves it
+    wish: Option[Float],
+    // the caret has moved, and has to be in sight
+    follow: Bool,
     caret: (Float, Float, Float),
     lit: Bool,
     // for the clipboard
@@ -1119,6 +1192,8 @@ pub fn stage[S, M](first: S, view: fn(S) -> El[M], step: fn(mut S, M), measure: 
         text: edit.start(""),
         told: "",
         slide: 0.0,
+        wish: None,
+        follow: false,
         caret: (0.0, 0.0, 0.0),
         lit: true,
         copied: None,
@@ -1144,6 +1219,10 @@ pub fn frame[S, M](mut self: Stage[S, M], dt: Float) -> Bool {
     if self.stale {
         self.stale = false
         self.commit()
+    }
+    if self.follow {
+        self.follow = false
+        self.show_caret()
     }
     self.settle()
     self.dirty = false
@@ -1204,12 +1283,9 @@ fn commit[S, M](mut self: Stage[S, M]) {
             scrolled[i] = self.scrolled[o].min(depth(t, i)).max(0.0)
         }
         if l.moves {
-            match retrack(self.tree, self.tracks, self.moving[o], o, o == self.over, pose(t, i, o == self.over), l.spring, self.now, i) {
-                Some(k) => {
-                    moving[i] = tracks.len()
-                    tracks.push(k)
-                },
-                None => {},
+            if let Some(k) = retrack(self.tree, self.tracks, self.moving[o], o, o == self.over, pose(t, i, o == self.over), l.spring, self.now, i) {
+                moving[i] = tracks.len()
+                tracks.push(k)
             }
         }
     }
@@ -1263,7 +1339,7 @@ pub fn outline[S, M](self: Stage[S, M]) -> List[Part] {
                 Switched(on) => { role = Some(Switch(on)) },
                 Typing(f) => {
                     let text = if self.editing && i == self.focus { self.text.text } else { f.value }
-                    role = Some(if f.secret { Password } else { Entry })
+                    role = Some(if f.secret { Password } else if f.lines { Area } else { Entry })
                     value = seen(text, f.secret)
                     if called == "" { called = f.hint }
                 },
@@ -1274,32 +1350,30 @@ pub fn outline[S, M](self: Stage[S, M]) -> List[Part] {
             at = at + 1
         }
         let mut next = i + 1
-        match role {
-            Some(what) => {
-                if called == "" {
-                    called = match what {
-                        Entry => "",
-                        Password => "",
-                        // what it says inside
-                        _ => (i..<t.end[i]).flat_map(|k| match t.words[k] {
-                            Some(w) => [w.text],
-                            None => [],
-                        }).join(" "),
-                    }
+        if let Some(what) = role {
+            if called == "" {
+                called = match what {
+                    Entry => "",
+                    Area => "",
+                    Password => "",
+                    // what it says inside
+                    _ => (i..<t.end[i]).flat_map(|k| match t.words[k] {
+                        Some(w) => [w.text],
+                        None => [],
+                    }).join(" "),
                 }
-                let nameless = match what {
-                    Label => called.trim() == "",
-                    Picture => called == "",
-                    _ => false,
-                }
-                if !nameless {
-                    let (x, y, w, h) = self.on_screen(i)
-                    parts.push(Part { id: self.names[i], role: what, name: called, value: value, x: x, y: y, wide: w, tall: h, focused: i == self.focus })
-                    // what is in it has been said
-                    next = t.end[i]
-                }
-            },
-            None => {},
+            }
+            let nameless = match what {
+                Label => called.trim() == "",
+                Picture => called == "",
+                _ => false,
+            }
+            if !nameless {
+                let (x, y, w, h) = self.on_screen(i)
+                parts.push(Part { id: self.names[i], role: what, name: called, value: value, x: x, y: y, wide: w, tall: h, focused: i == self.focus })
+                // what is in it has been said
+                next = t.end[i]
+            }
         }
         i = next
     }
@@ -1308,12 +1382,27 @@ pub fn outline[S, M](self: Stage[S, M]) -> List[Part] {
 
 // Scrolls whatever `i` is in as little as shows it.
 fn reveal[S, M](mut self: Stage[S, M], i: Int) {
+    self.bring(self.tree.parent[i], self.tree.y[i], self.tree.h[i])
+}
+
+// The same for the caret, where there are several lines.
+fn show_caret[S, M](mut self: Stage[S, M]) {
+    if self.editing && self.several() {
+        let i = self.focus
+        let l = self.tree.look[i]
+        let (row, tall) = (self.row_of(self.text.caret).to_float(), self.tall())
+        self.bring(i, row * tall, tall + l.top.to_float() + l.bottom.to_float())
+    }
+}
+
+// Scrolls `i` and what it is in to show what is at `top` in it, `tall` high.
+fn bring[S, M](mut self: Stage[S, M], i: Int, top: Float, tall: Float) {
     let t = self.tree
-    let mut up = t.parent[i]
-    let mut top = t.y[i]
+    let mut up = i
+    let mut top = top
     while up >= 0 {
         if t.look[up].scrolls {
-            let to = self.scrolled[up].min(top).max(top + t.h[i] - t.h[up]).min(depth(t, up)).max(0.0)
+            let to = self.scrolled[up].min(top).max(top + tall - t.h[up]).min(depth(t, up)).max(0.0)
             if to != self.scrolled[up] {
                 self.scrolled[up] = to
                 self.dirty = true
@@ -1334,30 +1423,27 @@ fn seen(text: Str, secret: Bool) -> Str {
 // hint. One without any still is a line high.
 fn fill_fields[S, M](mut self: Stage[S, M], mut t: Tree[M], was: List[Int]) {
     for (i, x) in t.extra {
-        match (x, t.words[i]) {
-            (Typing(f), Some(w)) => {
-                let mut value = f.value
-                if self.editing && was[i] >= 0 && was[i] == self.focus {
-                    if f.value != self.told {
-                        self.told = f.value
-                        self.text.adopt(f.value)
-                    }
-                    value = self.text.text
+        if let (Typing(f), Some(w)) = (x, t.words[i]) {
+            let mut value = f.value
+            if self.editing && was[i] >= 0 && was[i] == self.focus {
+                if f.value != self.told {
+                    self.told = f.value
+                    self.text.adopt(f.value)
                 }
-                t.words[i] = Some(if value != "" {
-                    { w with text: seen(value, f.secret) }
-                } else {
-                    { w with text: if f.hint == "" { " " } else { f.hint }, ink: w.ink.alpha(0.4) }
-                })
-            },
-            _ => {},
+                value = self.text.text
+            }
+            t.words[i] = Some(if value != "" {
+                { w with text: seen(value, f.secret) }
+            } else {
+                { w with text: if f.hint == "" { " " } else { f.hint }, ink: w.ink.alpha(0.4) }
+            })
         }
     }
 }
 
 // How much of a scrolling element is out of sight.
 fn depth[M](t: Tree[M], i: Int) -> Float {
-    let mut end = 0.0
+    let mut end = if t.shape[i] >= 0 { t.look[i].top.to_float() + t.along[i] } else { 0.0 }
     let mut c = i + 1
     while c < t.end[i] {
         end = end.max(t.y[c] + t.h[c])
@@ -1437,35 +1523,33 @@ fn shape_all[S, M](mut self: Stage[S, M], mut t: Tree[M], was: List[Int]) {
     let mut listed = false
     let mut live = 0
     for i in 0..<n {
-        match t.words[i] {
-            Some(w) => {
-                live = live + 1
-                let o = was[i]
-                if o >= 0 && self.tree.shape[o] >= 0 {
-                    let s = self.tree.shape[o]
-                    if self.shapes[s].size == w.size && self.shapes[s].weight == w.weight && self.shapes[s].text == w.text {
-                        t.shape[i] = s
-                        continue
-                    }
+        if let Some(w) = t.words[i] {
+            live = live + 1
+            let o = was[i]
+            if o >= 0 && self.tree.shape[o] >= 0 {
+                let s = self.tree.shape[o]
+                if self.shapes[s].size == w.size && self.shapes[s].weight == w.weight && self.shapes[s].text == w.text {
+                    t.shape[i] = s
+                    continue
                 }
-                if !listed {
-                    listed = true
-                    for (s, at) in self.shapes.with_index() {
-                        known[(at.text, (at.size * 64.0).to_int(), at.weight.to_int())] = s
-                    }
+            }
+            if !listed {
+                listed = true
+                for (s, at) in self.shapes.with_index() {
+                    known[(at.text, (at.size * 64.0).to_int(), at.weight.to_int())] = s
                 }
-                let name = (w.text, (w.size * 64.0).to_int(), w.weight.to_int())
-                t.shape[i] = match known.get(name) {
-                    Some(s) => s,
-                    None => {
-                        let measure = self.measure
-                        self.shapes.push(Shaped { text: w.text, size: w.size, weight: w.weight, line: measure(w.text, w.size.to_float(), w.weight.to_int()), broken: -1.0, rows: [] })
-                        known[name] = self.shapes.len() - 1
-                        self.shapes.len() - 1
-                    },
-                }
-            },
-            None => {},
+            }
+            let name = (w.text, (w.size * 64.0).to_int(), w.weight.to_int())
+            t.shape[i] = match known.get(name) {
+                Some(s) => s,
+                None => {
+                    let measure = self.measure
+                    let (line, wide) = measured(measure, w.text, w.size.to_float(), w.weight.to_int())
+                    self.shapes.push(Shaped { text: w.text, size: w.size, weight: w.weight, line: line, wide: wide, broken: -1.0, rows: [] })
+                    known[name] = self.shapes.len() - 1
+                    self.shapes.len() - 1
+                },
+            }
         }
     }
     if self.shapes.len() > 2 * live + 1000 {
@@ -1521,11 +1605,12 @@ fn settle[S, M](mut self: Stage[S, M]) {
 
 // ---- input ----
 
+// (a field whose text fits leaves the wheel to what it is in)
 fn spot_at[S, M](self: Stage[S, M], x: Float, y: Float, scrolls: Bool) -> Int {
     let mut i = self.spots.len() - 1
     while i >= 0 {
         let s = self.spots[i]
-        if holds(s, x, y) && (if scrolls { self.tree.look[s.node].scrolls } else { self.tree.press[s.node].is_some() || field_of(self.tree, s.node).is_some() }) {
+        if holds(s, x, y) && (if scrolls { self.tree.look[s.node].scrolls && (self.tree.shape[s.node] < 0 || depth(self.tree, s.node) > 0.0) } else { self.tree.press[s.node].is_some() || field_of(self.tree, s.node).is_some() }) {
             return s.node
         }
         i = i - 1
@@ -1547,29 +1632,23 @@ fn hovered[S, M](mut self: Stage[S, M], now: Int) {
         let l = self.tree.look[i]
         if l.moves {
             let at = self.moving[i]
-            match retrack(self.tree, self.tracks, at, i, i == before, pose(self.tree, i, i == now), l.spring, self.now, i) {
-                Some(k) => {
-                    if at >= 0 {
-                        self.tracks[at] = k
-                    } else {
-                        self.moving[i] = self.tracks.len()
-                        self.tracks.push(k)
-                    }
-                },
-                None => {},
+            if let Some(k) = retrack(self.tree, self.tracks, at, i, i == before, pose(self.tree, i, i == now), l.spring, self.now, i) {
+                if at >= 0 {
+                    self.tracks[at] = k
+                } else {
+                    self.moving[i] = self.tracks.len()
+                    self.tracks.push(k)
+                }
             }
         }
     }
 }
 
 fn sent[S, M](mut self: Stage[S, M], node: Int) {
-    match self.tree.press[node] {
-        Some(m) => {
-            let step = self.step
-            step(mut self.state, m)
-            self.stale = true
-        },
-        None => {},
+    if let Some(m) = self.tree.press[node] {
+        let step = self.step
+        step(mut self.state, m)
+        self.stale = true
     }
 }
 
@@ -1585,7 +1664,7 @@ pub fn hear[S, M](mut self: Stage[S, M], e: Input) {
         Pointer(x, y) => {
             self.hovered(self.spot_at(x, y, false))
             if self.editing && self.held == self.focus {
-                self.placed(x, true)
+                self.placed(x, y, true)
             }
         },
         Left => self.hovered(-1),
@@ -1595,7 +1674,7 @@ pub fn hear[S, M](mut self: Stage[S, M], e: Input) {
             self.dirty = true
             if i >= 0 && field_of(self.tree, i).is_some() {
                 self.focused(i)
-                self.placed(x, false)
+                self.placed(x, y, false)
             } else {
                 self.focused(-1)
             }
@@ -1605,8 +1684,11 @@ pub fn hear[S, M](mut self: Stage[S, M], e: Input) {
             if self.editing {
                 // no dragging: it would undo what is selected
                 self.held = -1
+                let at = self.byte_at(x, y)
                 if clicks == 2 && !self.hidden() {
-                    self.text.word(self.byte_at(x))
+                    self.text.word(at)
+                } else if clicks == 3 && self.several() {
+                    self.text.paragraph(at)
                 } else {
                     self.text.all()
                 }
@@ -1615,7 +1697,7 @@ pub fn hear[S, M](mut self: Stage[S, M], e: Input) {
         Reach(x, y) => {
             if self.editing && self.spot_at(x, y, false) == self.focus {
                 self.held = self.focus
-                self.placed(x, true)
+                self.placed(x, y, true)
             } else {
                 self.hear(Down(x, y))
             }
@@ -1654,12 +1736,23 @@ pub fn hear[S, M](mut self: Stage[S, M], e: Input) {
                 self.hear(Press)
                 return
             }
-            match field_of(self.tree, self.focus) {
-                Some(f) => match f.enter {
+            if let Some(f) = field_of(self.tree, self.focus) {
+                match f.enter {
                     Some(m) => self.tell(m),
-                    None => {},
-                },
-                None => {},
+                    None => {
+                        if f.lines {
+                            self.hear(Break)
+                        }
+                    },
+                }
+            }
+        },
+        Break => {
+            if self.several() {
+                self.text.put("\n")
+                self.typed()
+            } else {
+                self.hear(Enter)
             }
         },
         Escape => {
@@ -1681,29 +1774,20 @@ pub fn hear[S, M](mut self: Stage[S, M], e: Input) {
                 self.stale = true
             }
         },
-        Click(name) => match self.named(name) {
-            Some(i) => {
-                if field_of(self.tree, i).is_some() {
-                    self.focused(i)
-                } else {
-                    self.sent(i)
-                }
-                self.dirty = true
-            },
-            None => {},
-        },
-        Show(name) => match self.named(name) {
-            Some(i) => self.reveal(i),
-            None => {},
-        },
-        Say(name, s) => match self.named(name) {
-            Some(i) if field_of(self.tree, i).is_some() => {
+        Click(name) => if let Some(i) = self.named(name) {
+            if field_of(self.tree, i).is_some() {
                 self.focused(i)
-                self.text.all()
-                self.text.put(s)
-                self.typed()
-            },
-            _ => {},
+            } else {
+                self.sent(i)
+            }
+            self.dirty = true
+        },
+        Show(name) => if let Some(i) = self.named(name) { self.reveal(i) },
+        Say(name, s) => if let Some(i) = self.named(name) && field_of(self.tree, i).is_some() {
+            self.focused(i)
+            self.text.all()
+            self.text.put(s)
+            self.typed()
         },
         Blink => {
             if self.editing {
@@ -1725,7 +1809,20 @@ fn named[S, M](self: Stage[S, M], name: Int) -> Option[Int] {
 
 // What the field that has the keyboard hears.
 fn edited[S, M](mut self: Stage[S, M], e: Input) {
+    let wish = self.wish
+    self.wish = None
     match e {
+        Go(way, back, reach) if self.several() && by_lines(way) => {
+            let (a, b) = self.text.range()
+            let from = if reach || a == b { self.text.caret } else if back { a } else { b }
+            let to = self.line_to(from, way, back, wish)
+            self.text.place(to, reach)
+        },
+        Erase(Line, back) if self.several() => {
+            let to = self.line_to(self.text.caret, Line, back, None)
+            // from a line's end, what breaks it
+            if to == self.text.caret { self.text.erase(Letter, back) } else { self.text.erase_to(to, false) }
+        },
         Composed(s, caret) => self.text.mark(s, caret),
         // words are not to be told from a password's dots
         Go(way, back, reach) => self.text.go(if self.hidden() { whole_words(way) } else { way }, back, reach),
@@ -1746,10 +1843,115 @@ fn edited[S, M](mut self: Stage[S, M], e: Input) {
     self.typed()
 }
 
+fn by_lines(way: edit.Way) -> Bool {
+    match way {
+        Line => true,
+        Row => true,
+        Page => true,
+        _ => false,
+    }
+}
+
+// True when the field that has the keyboard is for several lines.
+fn several[S, M](self: Stage[S, M]) -> Bool {
+    self.editing && (field_of(self.tree, self.focus).map(|f| f.lines) ?? false)
+}
+
+// How high one of its lines is.
+fn tall[S, M](self: Stage[S, M]) -> Float {
+    let line = self.shapes[self.tree.shape[self.focus]].line
+    line.up + line.down
+}
+
+// The lines a wrapped text is drawn in.
+fn rows[S, M](self: Stage[S, M], i: Int) -> List[(Int, Int, Float)] {
+    let s = self.shapes[self.tree.shape[i]]
+    let room = room_in(self.tree, i)
+    // (another element with this text may have another width)
+    if s.broken == room { s.rows } else { broken(s, room) }
+}
+
+// The byte the letter `at` of a text is for, or its end.
+fn byte_of(s: Shaped, at: Int) -> Int {
+    if at * glyph_size() < s.line.letters.len() { s.line.letters.u32_le(at * glyph_size() + 4).to_int() } else { s.text.len() }
+}
+
+// Which line of the field that has the keyboard byte `at` is in. The end of
+// one that goes on is the start of the next.
+fn row_of[S, M](self: Stage[S, M], at: Int) -> Int {
+    if self.text.text == "" {
+        return 0
+    }
+    let s = self.shapes[self.tree.shape[self.focus]]
+    (self.rows(self.focus).partition_point(|r| byte_of(s, r.0) <= at) - 1).max(0)
+}
+
+// Where the caret goes to from byte `at` by lines, `wish` along them.
+fn line_to[S, M](mut self: Stage[S, M], at: Int, way: edit.Way, back: Bool, wish: Option[Float]) -> Int {
+    self.fresh()
+    if self.text.text == "" {
+        return 0
+    }
+    let i = self.focus
+    let s = self.shapes[self.tree.shape[i]]
+    let rows = self.rows(i)
+    let k = self.row_of(at)
+    let by = match way {
+        Page => ((self.tree.h[i] - self.tree.look[i].top.to_float() - self.tree.look[i].bottom.to_float()) / self.tall()).to_int().max(2) - 1,
+        Row => 1,
+        _ => {
+            return if back { byte_of(s, rows[k].0) } else { last_byte(s, rows, k) }
+        },
+    }
+    let x = wish ?? (along(s.line, at) - rows[k].2)
+    self.wish = Some(x)
+    let to = if back { k - by } else { k + by }
+    if to < 0 && k == 0 {
+        return 0
+    }
+    if to >= rows.len() && k == rows.len() - 1 {
+        return self.text.text.len()
+    }
+    self.typed_byte(nearest(s, rows, to.max(0).min(rows.len() - 1), x))
+}
+
+// Where the caret is at the end of line `k`: before what breaks it.
+fn last_byte(s: Shaped, rows: List[(Int, Int, Float)], k: Int) -> Int {
+    if k == rows.len() - 1 {
+        return s.text.len()
+    }
+    let at = byte_of(s, rows[k].1 - 1)
+    if at > 0 && s.text.to_bytes()[at] == 10 && s.text.to_bytes()[at - 1] == 13 { at - 1 } else { at }
+}
+
+// The byte of line `k` nearest to `x` along it.
+fn nearest(s: Shaped, rows: List[(Int, Int, Float)], k: Int, x: Float) -> Int {
+    let (a, b, from) = rows[k]
+    let letters = s.line.letters
+    let end = last_byte(s, rows, k)
+    for i in a..<b {
+        let next = if (i + 1) * glyph_size() < letters.len() { pen(letters, i + 1) } else { s.line.width }
+        if x + from < (pen(letters, i) + next) / 2.0 {
+            return byte_of(s, i).min(end)
+        }
+    }
+    end
+}
+
+// Runs the view for what was typed since the last frame, whose lines the
+// next move goes by.
+fn fresh[S, M](mut self: Stage[S, M]) {
+    if self.stale {
+        self.stale = false
+        self.dirty = true
+        self.commit()
+    }
+}
+
 fn whole_words(way: edit.Way) -> edit.Way {
     match way {
-        Letter => Letter,
-        _ => Line,
+        Word => Line,
+        _ => way,
     }
 }
 
@@ -1776,17 +1978,15 @@ fn hidden[S, M](self: Stage[S, M]) -> Bool {
 // hears of a text that is done, not of one still being composed.
 fn typed[S, M](mut self: Stage[S, M]) {
     self.lit = true
+    self.follow = true
     self.stale = true
     if self.text.marked.is_some() || self.text.text == self.told {
         return
     }
     self.told = self.text.text
-    match field_of(self.tree, self.focus) {
-        Some(f) => {
-            let change = f.change
-            self.tell(change(self.told))
-        },
-        None => {},
+    if let Some(f) = field_of(self.tree, self.focus) {
+        let change = f.change
+        self.tell(change(self.told))
     }
 }
 
@@ -1803,15 +2003,13 @@ fn focused[S, M](mut self: Stage[S, M], i: Int) {
     self.focus = i
     self.editing = false
     if i >= 0 {
-        match field_of(self.tree, i) {
-            Some(f) => {
-                self.editing = true
-                self.text = edit.start(f.value)
-                self.told = f.value
-                self.slide = 0.0
-                self.lit = true
-            },
-            None => {},
+        if let Some(f) = field_of(self.tree, i) {
+            self.editing = true
+            self.text = edit.start(f.value, f.lines)
+            self.told = f.value
+            self.slide = 0.0
+            self.wish = None
+            self.lit = true
         }
     }
     self.stale = true
@@ -1835,24 +2033,23 @@ fn moved[S, M](mut self: Stage[S, M], by: Int) {
     }
 }
 
-// The byte of the text being edited that is nearest to `x` on screen.
-fn byte_at[S, M](self: Stage[S, M], x: Float) -> Int {
-    let s = self.tree.shape[self.focus]
-    if s < 0 || self.text.text == "" {
+// The byte of the text being edited that is nearest to a place on screen.
+fn byte_at[S, M](mut self: Stage[S, M], x: Float, y: Float) -> Int {
+    self.fresh()
+    let i = self.focus
+    if self.text.text == "" || self.tree.shape[i] < 0 {
         return 0
     }
-    let line = self.shapes[s].line
-    let n = line.letters.len() / glyph_size()
-    let to = x - self.on_screen(self.focus).0 - self.tree.look[self.focus].left.to_float() + self.slide
-    let mut byte = self.shapes[s].text.len()
-    for i in 0..<n {
-        let end = if i + 1 < n { pen(line.letters, i + 1) } else { line.width }
-        if to < (pen(line.letters, i) + end) / 2.0 {
-            byte = line.letters.u32_le(i * glyph_size() + 4).to_int()
-            break
-        }
+    let s = self.shapes[self.tree.shape[i]]
+    let l = self.tree.look[i]
+    let (left, top, _, _) = self.on_screen(i)
+    let to = x - left - l.left.to_float()
+    if !self.several() {
+        return self.typed_byte(nearest(s, [(0, s.line.letters.len() / glyph_size(), 0.0)], 0, to + self.slide))
     }
-    self.typed_byte(byte)
+    let rows = self.rows(i)
+    let down = (y - top - l.top.to_float() + self.scrolled[i]) / self.tall()
+    self.typed_byte(nearest(s, rows, down.max(0.0).to_int().min(rows.len() - 1), to))
 }
 
 // A byte of what is shown, as one of the text.
@@ -1860,24 +2057,28 @@ fn typed_byte[S, M](self: Stage[S, M], byte: Int) -> Int {
     if self.hidden() { edit.after(self.text.text, byte / 3) } else { edit.snap(self.text.text, byte) }
 }
 
-fn placed[S, M](mut self: Stage[S, M], x: Float, reach: Bool) {
+fn placed[S, M](mut self: Stage[S, M], x: Float, y: Float, reach: Bool) {
     if self.text.marked.is_some() {
         self.text.marked = None
         self.typed()
     }
-    self.text.place(self.byte_at(x), reach)
+    let at = self.byte_at(x, y)
+    self.text.place(at, reach)
+    self.wish = None
+    self.follow = true
     self.lit = true
     self.dirty = true
 }
 
 // How far along its line the letter at `byte` starts.
 fn along(line: Line, byte: Int) -> Float {
-    for i in 0..<line.letters.len() / glyph_size() {
-        if line.letters.u32_le(i * glyph_size() + 4).to_int() >= byte {
-            return pen(line.letters, i)
-        }
+    let mut a = 0
+    let mut b = line.letters.len() / glyph_size()
+    while a < b {
+        let k = (a + b) / 2
+        if line.letters.u32_le(k * glyph_size() + 4).to_int() < byte { a = k + 1 } else { b = k }
     }
-    line.width
+    if a * glyph_size() < line.letters.len() { pen(line.letters, a) } else { line.width }
 }
 
 pub fn editing[S, M](self: Stage[S, M]) -> Option[Editing] {
@@ -2095,9 +2296,13 @@ fn paint[S, M](mut self: Stage[S, M]) {
             extras = extras + 1
         }
         let mut field = false
+        let mut lines = false
         while extras < t.extra.len() && t.extra[extras].0 == i {
             match t.extra[extras].1 {
-                Typing(_) => { field = true },
+                Typing(f) => {
+                    field = true
+                    lines = f.lines
+                },
                 Shows(p, cover) => {
                     let (iw, ih) = (w - l.left.to_float() - l.right.to_float(), h - l.top.to_float() - l.bottom.to_float())
                     if iw > 0.0 && ih > 0.0 {
@@ -2120,61 +2325,57 @@ fn paint[S, M](mut self: Stage[S, M]) {
         }
         let s = t.shape[i]
         if s >= 0 {
-            match t.words[i] {
-                Some(words) => {
-                    let ink = packed(words.ink, solid)
-                    let line = self.shapes[s].line
-                    let all = line.letters.len() / glyph_size()
-                    let left = whole_pixel(x + l.left.to_float())
-                    let first = whole_pixel(y + l.top.to_float() + line.up)
-                    let inner = w - l.left.to_float() - l.right.to_float()
-                    if field {
-                        let top = whole_pixel(y + (h - line.up - line.down) / 2.0)
-                        let cut = four((x + l.left.to_float() - 1.0).max(u.x0), y.max(u.y0), (x + w - l.right.to_float() + 2.0).min(u.x1), (y + h).min(u.y1))
-                        let mut slide = 0.0
-                        if self.editing && i == self.focus {
-                            let (a, b) = self.text.range()
-                            let empty = self.text.text == ""
-                            let place = |byte: Int| if empty { 0.0 } else { along(line, self.shown_byte(byte)) }
-                            let caret = place(self.text.caret)
-                            // as little further as shows the caret, and no room left empty
-                            slide = self.slide.min(caret).max(caret - inner).min((line.width - inner).max(0.0)).max(0.0)
-                            self.slide = slide
-                            let tall = line.up + line.down
-                            let at = whole_pixel(left + caret - slide)
-                            self.caret = (at, top, tall)
-                            if a != b {
-                                put(mut out, mut count, four(left + place(a) - slide, top, place(b) - place(a), tall), cut, four(2.0, 0.0, 0.0, 0.0), packed(accent().alpha(0.35), solid), 0.to_uint32())
-                            }
-                            match self.text.marked {
-                                Some((c, d)) => put(mut out, mut count, four(left + place(c) - slide, top + tall - 1.0, place(d) - place(c), 1.0), cut, four(0.0, 0.0, 0.0, 0.0), ink, 0.to_uint32()),
-                                None => {},
-                            }
-                            if self.lit && a == b {
-                                put(mut out, mut count, four(at, top, 1.5, tall), cut, four(0.0, 0.0, 0.0, 0.0), packed(accent(), solid), 0.to_uint32())
-                            }
+            if let Some(words) = t.words[i] {
+                let ink = packed(words.ink, solid)
+                let line = self.shapes[s].line
+                let all = line.letters.len() / glyph_size()
+                let left = whole_pixel(x + l.left.to_float())
+                let first = whole_pixel(y + l.top.to_float() + line.up)
+                let inner = w - l.left.to_float() - l.right.to_float()
+                if lines {
+                    self.paint_lines(mut out, mut count, i, four(x, y, x + w, y + h), clip, ink, solid)
+                } else if field {
+                    let top = whole_pixel(y + (h - line.up - line.down) / 2.0)
+                    let cut = four((x + l.left.to_float() - 1.0).max(u.x0), y.max(u.y0), (x + w - l.right.to_float() + 2.0).min(u.x1), (y + h).min(u.y1))
+                    let mut slide = 0.0
+                    if self.editing && i == self.focus {
+                        let (a, b) = self.text.range()
+                        let empty = self.text.text == ""
+                        let place = |byte: Int| if empty { 0.0 } else { along(line, self.shown_byte(byte)) }
+                        let caret = place(self.text.caret)
+                        // as little further as shows the caret, and no room left empty
+                        slide = self.slide.min(caret).max(caret - inner).min((line.width - inner).max(0.0)).max(0.0)
+                        self.slide = slide
+                        let tall = line.up + line.down
+                        let at = whole_pixel(left + caret - slide)
+                        self.caret = (at, top, tall)
+                        if a != b {
+                            put(mut out, mut count, four(left + place(a) - slide, top, place(b) - place(a), tall), cut, four(2.0, 0.0, 0.0, 0.0), packed(accent().alpha(0.35), solid), 0.to_uint32())
                         }
-                        letters(mut out, mut count, line.letters, 0, all, whole_pixel(left - slide), whole_pixel(top + line.up), cut, ink)
-                    } else if words.fit == 1 {
-                        let mut k = 0
-                        for (a, b, from) in self.shapes[s].rows {
-                            letters(mut out, mut count, line.letters, a, b, whole_pixel(left - from), whole_pixel(first + k.to_float() * (line.up + line.down)), clip, ink)
-                            k = k + 1
+                        if let Some((c, d)) = self.text.marked { put(mut out, mut count, four(left + place(c) - slide, top + tall - 1.0, place(d) - place(c), 1.0), cut, four(0.0, 0.0, 0.0, 0.0), ink, 0.to_uint32()) }
+                        if self.lit && a == b {
+                            put(mut out, mut count, four(at, top, 1.5, tall), cut, four(0.0, 0.0, 0.0, 0.0), packed(accent(), solid), 0.to_uint32())
                         }
-                    } else if words.fit == 2 && line.width > inner + 0.01 {
-                        let measure = self.measure
-                        let dots = measure("…", words.size.to_float(), words.weight.to_int())
-                        let mut k = all
-                        while k > 0 && (if k < all { pen(line.letters, k) } else { line.width }) + dots.width > inner {
-                            k = k - 1
-                        }
-                        letters(mut out, mut count, line.letters, 0, k, left, first, clip, ink)
-                        letters(mut out, mut count, dots.letters, 0, dots.letters.len() / glyph_size(), left + (if k < all { pen(line.letters, k) } else { line.width }), first, clip, ink)
-                    } else {
-                        letters(mut out, mut count, line.letters, 0, all, left, first, clip, ink)
                     }
-                },
-                None => {},
+                    letters(mut out, mut count, line.letters, 0, all, whole_pixel(left - slide), whole_pixel(top + line.up), cut, ink)
+                } else if words.fit == 1 {
+                    let mut k = 0
+                    for (a, b, from) in self.rows(i) {
+                        letters(mut out, mut count, line.letters, a, b, whole_pixel(left - from), whole_pixel(first + k.to_float() * (line.up + line.down)), clip, ink)
+                        k = k + 1
+                    }
+                } else if words.fit == 2 && line.width > inner + 0.01 {
+                    let measure = self.measure
+                    let dots = measure("…", words.size.to_float(), words.weight.to_int())
+                    let mut k = all
+                    while k > 0 && (if k < all { pen(line.letters, k) } else { line.width }) + dots.width > inner {
+                        k = k - 1
+                    }
+                    letters(mut out, mut count, line.letters, 0, k, left, first, clip, ink)
+                    letters(mut out, mut count, dots.letters, 0, dots.letters.len() / glyph_size(), left + (if k < all { pen(line.letters, k) } else { line.width }), first, clip, ink)
+                } else {
+                    letters(mut out, mut count, line.letters, 0, all, left, first, clip, ink)
+                }
             }
         }
         if t.end[i] > i + 1 {
@@ -2190,6 +2391,59 @@ fn paint[S, M](mut self: Stage[S, M]) {
     self.out = out
     self.count = count
     self.spots = spots
+}
+
+// A field of several lines: what is selected, the text and the caret. `at` is
+// its box and `clip` what it is cut to, both left, top, right and bottom.
+fn paint_lines[S, M](mut self: Stage[S, M], mut out: Bytes, mut count: Int, i: Int, at: Four, clip: Four, ink: UInt32, solid: Float) {
+    let l = self.tree.look[i]
+    let s = self.shapes[self.tree.shape[i]]
+    let rows = self.rows(i)
+    let tall = s.line.up + s.line.down
+    let left = whole_pixel(at[0].to_float() + l.left.to_float())
+    let top = whole_pixel(at[1].to_float() + l.top.to_float() - self.scrolled[i])
+    let cut = four(at[0].to_float().max(clip[0].to_float()), at[1].to_float().max(clip[1].to_float()), at[2].to_float().min(clip[2].to_float()), at[3].to_float().min(clip[3].to_float()))
+    let mine = self.editing && i == self.focus
+    let empty = mine && self.text.text == ""
+    let (a, b) = if mine { self.text.range() } else { (0, 0) }
+    let caret = if mine { self.row_of(self.text.caret) } else { -1 }
+    // only the lines in sight, and the caret's
+    let first = ((cut[1].to_float() - top) / tall).to_int().max(0)
+    let end = ((cut[3].to_float() - top) / tall).to_int() + 1
+    for (k, (from, to, start)) in rows.with_index() {
+        let y = top + k.to_float() * tall
+        let seen = k >= first && k < end
+        if !seen && k != caret {
+            continue
+        }
+        let place = |byte: Int| if empty { 0.0 } else { along(s.line, byte) - start }
+        if seen {
+            if a != b {
+                let (c, d) = (byte_of(s, from), last_byte(s, rows, k))
+                let next = byte_of(s, to)
+                if a <= d && b > c {
+                    // a break that is selected shows as a little more
+                    let more = if b > d && d < next { 4.0 } else { 0.0 }
+                    put(mut out, mut count, four(left + place(a.max(c)), y, place(b.min(d)) - place(a.max(c)) + more, tall), cut, four(2.0, 0.0, 0.0, 0.0), packed(accent().alpha(0.35), solid), 0.to_uint32())
+                }
+            }
+            if let Some((c, d)) = self.text.marked && mine {
+                let (c, d) = (c.max(byte_of(s, from)), d.min(last_byte(s, rows, k)))
+                if c < d {
+                    put(mut out, mut count, four(left + place(c), y + tall - 1.0, place(d) - place(c), 1.0), cut, four(0.0, 0.0, 0.0, 0.0), ink, 0.to_uint32())
+                }
+            }
+            letters(mut out, mut count, s.line.letters, from, to, whole_pixel(left - start), whole_pixel(y + s.line.up), cut, ink)
+        }
+        if k == caret {
+            // (spaces at a line's end go on past its room)
+            let x = whole_pixel((left + place(self.text.caret)).min(at[2].to_float() - l.right.to_float()))
+            self.caret = (x, y, tall)
+            if self.lit && a == b {
+                put(mut out, mut count, four(x, y, 1.5, tall), cut, four(0.0, 0.0, 0.0, 0.0), packed(accent(), solid), 0.to_uint32())
+            }
+        }
+    }
 }
 
 // ---- tests ----
@@ -2514,4 +2768,110 @@ test "a password shows as dots and is not copied" {
     s.hear(Next)
     s.hear(Typed(" "))
     assert_eq(s.state.sent, 1)
+}
+
+// Letters are 5 wide and 12.5 high; there is room for ten in a line, and for
+// `tall` high in all.
+fn note(tall: Float, enter: Bool) -> Stage[Str, Option[Str]] {
+    let view = |s: Str| {
+        let e = area(s, "Note", |s| Some(s)).key("note").font(10.0, 400).width(60.0).pads(5.0, 4.0)
+        let e = if tall > 0.0 { e.height(tall) } else { e }
+        col().full().kids([if enter { e.enter(None) } else { e }])
+    }
+    let step = |mut s: Str, m: Option[Str]| match m {
+        Some(new) => { s = new },
+        None => { s = "sent" },
+    }
+    let mut s = stage("", view, step, blocks(), 100.0, 200.0)
+    s.frame(0.0)
+    s.hear(Next)
+    s
+}
+
+fn at[S, M](mut s: Stage[S, M]) -> (Int, Float, Float) {
+    s.frame(0.0)
+    s.editing().map(|e| (e.to, e.x, e.y)) ?? (-1, 0.0, 0.0)
+}
+
+test "a field of several lines grows with its text" {
+    let mut s = note(0.0, false)
+    assert_eq((s.find("note") ?? (0.0, 0.0, 0.0, 0.0)).3, 20.5)
+    s.hear(Typed("one two three"))
+    s.hear(Enter)
+    assert_eq(at(mut s), (14, 5.0, 29.0))
+    s.hear(Typed("four"))
+    assert_eq(s.state, "one two three\nfour")
+    // "one two ", "three" and "four"
+    assert_eq(at(mut s), (18, 25.0, 29.0))
+    assert_eq((s.find("note") ?? (0.0, 0.0, 0.0, 0.0)).3, 45.5)
+}
+
+test "the caret goes up and down lines, and keeps its place along them" {
+    let mut s = note(0.0, false)
+    s.hear(Typed("abcdefgh\nij\nklmnopqr\n"))
+    assert_eq(at(mut s), (21, 5.0, 41.5))
+    s.hear(Go(edit.Row, true, false))
+    s.hear(Go(edit.Line, false, false))
+    assert_eq(at(mut s), (20, 45.0, 29.0))
+    s.hear(Go(edit.Row, true, false))
+    assert_eq(at(mut s), (11, 15.0, 16.5))
+    s.hear(Go(edit.Row, true, false))
+    assert_eq(at(mut s), (8, 45.0, 4.0))
+    s.hear(Go(edit.Row, true, false))
+    assert_eq(at(mut s).0, 0)
+    s.hear(Go(edit.Whole, false, false))
+    assert_eq(at(mut s).0, 21)
+    // typed and moved between two frames
+    s.hear(Typed("xy"))
+    s.hear(Go(edit.Row, true, true))
+    s.hear(Copy)
+    assert_eq(s.taken(), Some("mnopqr\nxy"))
+    s.hear(Down(18.0, 20.0))
+    s.hear(Up(18.0, 20.0))
+    assert_eq(at(mut s), (11, 15.0, 16.5))
+    s.hear(Erase(edit.Line, true))
+    s.hear(Erase(edit.Line, true))
+    assert_eq(s.state, "abcdefgh\nklmnopqr\nxy")
+    s.hear(Again(18.0, 20.0, 3))
+    s.hear(Cut)
+    assert_eq((s.taken(), s.state), (Some("klmnopqr"), "abcdefgh\n\nxy"))
+}
+
+test "a field of several lines scrolls to its caret" {
+    let mut s = note(33.0, false)
+    s.hear(Typed("a\nb\nc\nd"))
+    // two lines are in sight
+    assert_eq(at(mut s), (7, 10.0, 16.5))
+    s.hear(Wheel(10.0, 10.0, -100.0))
+    assert_eq(at(mut s), (7, 10.0, 41.5))
+    s.hear(Down(6.0, 5.0))
+    s.hear(Up(6.0, 5.0))
+    assert_eq(at(mut s), (0, 5.0, 4.0))
+    s.hear(Go(edit.Whole, false, false))
+    assert_eq(at(mut s), (7, 10.0, 16.5))
+}
+
+test "the wheel is for what is around a field whose text fits" {
+    let view = |s: Str| col().full().scroll().kids([area(s, "", |s| s).font(10.0, 400), box().size(10.0, 150.0).key("under")])
+    let mut s = stage("a", view, |mut s: Str, m: Str| { s = m }, blocks(), 100.0, 100.0)
+    s.frame(0.0)
+    s.hear(Wheel(5.0, 5.0, 10.0))
+    s.frame(0.0)
+    assert_eq((s.find("under") ?? (0.0, 0.0, 0.0, 0.0)).1, 2.5)
+}
+
+test "Enter sends where there is a message for it" {
+    let mut s = note(0.0, true)
+    s.hear(Typed("a"))
+    s.hear(Break)
+    assert_eq(s.state, "a\n")
+    s.hear(Enter)
+    assert_eq(s.state, "sent")
+}
+
+test "a text's own line breaks show" {
+    let view = |_: Int| col().full().kids([row().kids([text("abc\nde\n").wrap().font(10.0, 400).key("t")])])
+    let mut s = stage(0, view, |mut n: Int, _: Int| { n = 0 }, blocks(), 100.0, 100.0)
+    s.frame(0.0)
+    assert_eq(s.find("t"), Some((0.0, 0.0, 15.0, 37.5)))
 }

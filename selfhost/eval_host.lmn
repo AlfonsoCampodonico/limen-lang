@@ -229,12 +229,9 @@ fn answer(all: Str) -> Option[eval_value.Value] {
     let status = lines[0].split(" ").get(1)?.parse_int()?
     let mut headers: Map[Str, (eval_value.Value, eval_value.Value)] = map()
     for l in lines.skip(1) {
-        match l.index_of(":") {
-            Some(i) => {
-                let k: eval_value.Value = VText(l.slice(0, i).trim().to_lower())
-                headers[eval_value.key(k)] = (k, VText(l.slice(i + 1, l.len()).trim()))
-            },
-            None => {},
+        if let Some(i) = l.index_of(":") {
+            let k: eval_value.Value = VText(l.slice(0, i).trim().to_lower())
+            headers[eval_value.key(k)] = (k, VText(l.slice(i + 1, l.len()).trim()))
         }
     }
     Some(VRec([VInt(status), VMap(headers), VText(all.slice(end + 4, all.len()))]))

@@ -4,7 +4,7 @@ report the best of N wall-clock runs.  Usage: python3 bench/run.py [runs]"""
 import os, subprocess, sys, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-LIMEN = os.path.join(ROOT, "_build", "default", "bin", "main.exe")
+LIMEN = os.path.join(ROOT, "_build", "limen")
 OUT = os.path.join(ROOT, "_build", "bench")
 RUNS = int(sys.argv[1]) if len(sys.argv) > 1 else 3
 SEQUENTIAL = ["fib", "sieve", "nbody", "nbody_array", "pipeline"]
@@ -13,7 +13,7 @@ PARALLEL = ["mandel", "collatz"]
 CFLAGS = ["-O2", "-fwrapv", "-ffp-contract=off"]
 
 os.makedirs(OUT, exist_ok=True)
-subprocess.run(["dune", "build"], cwd=ROOT, check=True)
+subprocess.run(["sh", "bootstrap/build.sh"], cwd=ROOT, check=True)
 
 
 def best(cmd, env=None):

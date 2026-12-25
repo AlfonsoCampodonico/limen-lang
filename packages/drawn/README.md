@@ -19,10 +19,11 @@ XWayland's.
 can't.
 
 - `signin.lmn`: fields to type in.
+- `note.lmn`: a field of several lines.
 - `edit.lmn`: the text of a field while it is edited.
 - `drawn.lmn`: elements, layout, springs, and what a frame draws. It needs no window, which is how its tests run.
 - `window.lmn` and `lib/`: the window, the GPU and text, through `foreign`.
 - `demo.lmn`: three switches on cards, and a button that throws them all.
 - `grid.lmn`: Rune's benchmark of 13,000 cells.
 
-Not there yet: Windows, screen readers on Linux, texts of several lines to type in, and right-to-left text.
+Not there yet: Windows, screen readers on Linux, and right-to-left text.

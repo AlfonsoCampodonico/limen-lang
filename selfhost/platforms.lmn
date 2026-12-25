@@ -58,11 +58,8 @@ pub fn mentioned(items: List[ast.Item]) -> Bool {
         }
         let mut stack = walk.roots(i)
         while !stack.is_empty() {
-            match walk.next(mut stack).desc {
-                EVar(n) if is_platform_fn(n) => {
-                    return true
-                },
-                _ => {},
+            if let EVar(n) = walk.next(mut stack).desc && is_platform_fn(n) {
+                return true
             }
         }
     }

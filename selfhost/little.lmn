@@ -1,0 +1,70 @@
+// Numbers as the files the compiler writes hold them (objects, executables,
+// debug information): little-endian, on every machine it writes for.
+
+// ---------- at the end ----------
+
+pub fn u8(mut b: Bytes, x: Int) {
+    b.push(x & 255)
+}
+
+pub fn u16(mut b: Bytes, x: Int) {
+    b.push(x & 255)
+    b.push((x >> 8) & 255)
+}
+
+pub fn u32(mut b: Bytes, x: Int) {
+    b.push(x & 255)
+    b.push((x >> 8) & 255)
+    b.push((x >> 16) & 255)
+    b.push((x >> 24) & 255)
+}
+
+pub fn u64(mut b: Bytes, x: Int) {
+    u32(mut b, x & 4294967295)
+    u32(mut b, (x >> 32) & 4294967295)
+}
+
+// An unsigned LEB128 number.
+pub fn uleb(mut b: Bytes, x: Int) {
+    let mut v = x
+    while v >= 128 {
+        b.push((v & 127) | 128)
+        v = v >> 7
+    }
+    b.push(v)
+}
+
+// A name in 16 bytes, padded with zeros.
+pub fn name16(mut b: Bytes, s: Str) {
+    b.push_all(s.to_bytes())
+    for _ in s.len()..<16 {
+        b.push(0)
+    }
+}
+
+// ---------- in place ----------
+
+pub fn r16(b: Bytes, at: Int) -> Int {
+    b.u16_le(at).to_int()
+}
+
+pub fn r32(b: Bytes, at: Int) -> Int {
+    b.u32_le(at).to_int()
+}
+
+pub fn r64(b: Bytes, at: Int) -> Int {
+    b.i64_le(at)
+}
+
+pub fn w32(mut b: Bytes, at: Int, x: Int) {
+    b.put_u32_le(at, (x & 4294967295).to_uint32())
+}
+
+pub fn w64(mut b: Bytes, at: Int, x: Int) {
+    b.put_i64_le(at, x)
+}
+
+// `x` rounded up to a multiple of `to`.
+pub fn up(x: Int, to: Int) -> Int {
+    if to <= 1 { x } else { (x + to - 1) / to * to }
+}

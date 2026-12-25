@@ -16,6 +16,7 @@
 // share them.
 use asm
 use lir
+use little
 use obj
 use regs
 use x64
@@ -150,9 +151,8 @@ fn passed(self: Emit, mut o: obj.Obj, args: List[lir.Pass]) {
     let mut ints: List[(Int, Int)] = []
     let mut floats: List[(Int, Int)] = []
     for a in args {
-        match a.src {
-            SReg(v) if self.p.at[v] >= 0 => if a.float { floats.push((a.reg, self.p.at[v])) } else { ints.push((a.reg, self.p.at[v])) },
-            _ => {},
+        if let SReg(v) = a.src && self.p.at[v] >= 0 {
+            if a.float { floats.push((a.reg, self.p.at[v])) } else { ints.push((a.reg, self.p.at[v])) }
         }
     }
     shuffle(mut o, ints, false)
@@ -174,15 +174,14 @@ fn received(self: Emit, mut o: obj.Obj, rets: List[lir.Pass]) {
     let mut ints: List[(Int, Int)] = []
     let mut floats: List[(Int, Int)] = []
     for a in rets {
-        match a.src {
-            SReg(v) => if self.p.at[v] < 0 {
+        if let SReg(v) = a.src {
+            if self.p.at[v] < 0 {
                 self.made(mut o, v, a.reg)
             } else if a.float {
                 floats.push((self.p.at[v], a.reg))
             } else {
                 ints.push((self.p.at[v], a.reg))
-            },
-            _ => {},
+            }
         }
     }
     shuffle(mut o, ints, false)
@@ -363,12 +362,9 @@ fn one(mut self: Emit, mut o: obj.Obj, n: Int, i: lir.Ins, mut cold: Int) {
         },
         OLoopEnd => {},
         OJump => {
-            match self.tests.get(i.e) {
-                Some((test, after)) if after >= 0 => {
-                    self.again(mut o, n, test, after)
-                    return
-                },
-                _ => {},
+            if let Some((test, after)) = self.tests.get(i.e) && after >= 0 {
+                self.again(mut o, n, test, after)
+                return
             }
             // not to what comes next
             let mut k = n + 1
@@ -810,15 +806,6 @@ fn drop(self: Emit, mut o: obj.Obj, k: lir.Kept, tmp: Int) {
     asm.call_c(mut o, k.drop)
 }
 
-fn uleb(mut b: Bytes, x: Int) {
-    let mut v = x
-    while v >= 128 {
-        b.push((v & 127) | 128)
-        v = v >> 7
-    }
-    b.push(v)
-}
-
 // The language-specific data for __gcc_personality_v0: one call site for
 // each call that has something to drop, by offsets from the function's
 // start. A call in none lets the panic pass.
@@ -828,21 +815,21 @@ fn lsda(self: Emit, mut o: obj.Obj, start: Int, lands: List[Int]) -> Int {
         o.pers = o.data.len()
         let s = obj.sym(mut o, "__gcc_personality_v0")
         obj.reloc(mut o, obj.data(), o.pers, s, obj.abs64(), 0)
-        x64.u64(mut o.data, 0)
+        little.u64(mut o.data, 0)
     }
     obj.align(mut o.except, 4)
     let at = o.except.len()
     let mut b = bytes([])
     for (s, land) in self.sites.zip(lands) {
-        uleb(mut b, s.at - start)
-        uleb(mut b, s.end - s.at)
-        uleb(mut b, land - start)
-        uleb(mut b, 0)
+        little.uleb(mut b, s.at - start)
+        little.uleb(mut b, s.end - s.at)
+        little.uleb(mut b, land - start)
+        little.uleb(mut b, 0)
     }
     o.except.push(255)
     o.except.push(255)
     o.except.push(1)
-    uleb(mut o.except, b.len())
+    little.uleb(mut o.except, b.len())
     o.except.push_all(b)
     at
 }

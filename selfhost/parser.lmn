@@ -1,8 +1,6 @@
-// The Limen parser, written in Limen: recursive descent, with
-// precedence climbing for binary operators. It turns the tokens of
-// selfhost/lexer.lmn into the tree of selfhost/ast.lmn, with the same
-// shape, positions and errors as src/parser.ml, and selfhost/check.sh
-// compares the two on every .lmn file in the repository.
+// The parser: recursive descent, with precedence climbing for binary
+// operators. It turns the tokens of selfhost/lexer.lmn into the tree of
+// selfhost/ast.lmn.
 //
 // Values in Limen are never shared, so the parser's state cannot be
 // changed in place: each parsing function takes a Parser and returns what
@@ -11,6 +9,7 @@
 // Newline rule: a newline ends an expression unless the next line starts
 // with `.`, `?.` or `|>`, so `f\n(x)` is two statements, not a call.
 use ast
+use diag
 use floats
 use fmtspec
 use ids
@@ -40,20 +39,20 @@ pub struct Parser {
     pub bars: Bool,
 }
 
-// How deep expressions, types and patterns may nest, as in src/parser.ml:
-// `depth` counts the operands, types and patterns being parsed inside one
-// another (brackets, blocks, unary operators, interpolations). Past it the
-// program is refused (E0010) rather than overflow the stack or take
-// quadratic time here and in the passes after. A chain (`a + b + c`,
-// `x.f().g()`, `else if`) is not nesting.
+// How deep expressions, types and patterns may nest: `depth` counts the
+// operands, types and patterns being parsed inside one another (brackets,
+// blocks, unary operators, interpolations). Past it the program is refused
+// (E0010) rather than overflow the stack or take quadratic time here and in
+// the passes after. A chain (`a + b + c`, `x.f().g()`, `else if`) is not
+// nesting.
 fn max_depth() -> Int {
     256
 }
 
-// How long a chain may be, as in src/parser.ml: the links of one chain of
-// operators, of calls, fields and indexes, or of `else if`s. The passes
-// after the parser still recurse once per link of some chains (a pipeline
-// becomes calls inside calls), so past it the program is refused (E0011).
+// How long a chain may be: the links of one chain of operators, of calls,
+// fields and indexes, or of `else if`s. The passes after the parser still
+// recurse once per link of some chains (a pipeline becomes calls inside
+// calls), so past it the program is refused (E0011).
 fn max_chain() -> Int {
     50000
 }
@@ -66,6 +65,15 @@ pub struct ParseError {
     pub span: ast.Span,
     // a fix: what it does, the span it replaces and what it writes there
     pub fix: Option[(Str, ast.Span, Str)],
+}
+
+// The problem as a diagnostic.
+pub fn to_diag(e: ParseError) -> diag.Diag {
+    let d = { diag.error(e.code, e.span, e.message) with notes: e.notes }
+    match e.fix {
+        Some((message, at, replacement)) => d.fix(message, at, replacement),
+        None => d,
+    }
 }
 
 // What a parsing function returns: the thing parsed and the parser after
@@ -347,8 +355,7 @@ fn parse_type1(p: Parser) -> Parsed[ast.TyExpr] {
             let (ret, p) = parse_type(p.skip())?
             Ok((ast.TyExpr { desc: TyFn(params, ret), span: merge(start, ret.span) }, p))
         },
-        // OCaml's ints have 63 bits, and the OCaml tree keeps a size within
-        // them, so this one does too
+        // 2^62 - 1 is the largest size a type can have
         IntLit(n) => Ok((ast.TyExpr { desc: TyInt(n.min(4611686018427387903)), span: start }, p.skip())),
         Ident(first) => {
             let p = p.skip()
@@ -883,13 +890,10 @@ fn interpolation(p: Parser, src: Str, at: Int) -> Parsed[ast.Expr] {
             let mut args = [mk(EStr([SPLit(text)]), ssp)]
             let mut p = p
             for code in [spec.width_code, spec.prec_code] {
-                match code {
-                    Some(c) => {
-                        let (x, next) = interpolated(p, c.text, ssp.lo + c.at, "`\}` to close the format spec's code")?
-                        args.push(x)
-                        p = next
-                    },
-                    None => {},
+                if let Some(c) = code {
+                    let (x, next) = interpolated(p, c.text, ssp.lo + c.at, "`\}` to close the format spec's code")?
+                    args.push(x)
+                    p = next
                 }
             }
             Ok((mk(EMethod(e, "fmt$", ssp, args), merge(e.span, ssp)), p))
@@ -1311,13 +1315,6 @@ fn rest_item(p: Parser, list: Bool) -> Parsed[ast.Pat] {
     }
 }
 
-fn is_rest(p: ast.Pat) -> Bool {
-    match p.desc {
-        PRest(_) => true,
-        _ => false,
-    }
-}
-
 fn parse_pat1(p: Parser) -> Parsed[ast.Pat] {
     let t = p.tok()
     let start = p.span_of(t)
@@ -1374,7 +1371,7 @@ fn parse_pat1(p: Parser) -> Parsed[ast.Pat] {
             let span = merge(start, p.last_span())
             // `(p)` is p, but `(..)` is a tuple
             match items {
-                [one] if !is_rest(one) => Ok(({ one with span }, p)),
+                [one] if !ast.is_rest(one) => Ok(({ one with span }, p)),
                 _ => Ok((pat(PTuple(items), span), p)),
             }
         },
@@ -2999,18 +2996,12 @@ fn parse_variant(p: Parser) -> Parsed[ast.Variant] {
     let (attrs, p) = parse_attrs(p, Some(attrs))?
     let a = apply_attrs(p, AtVariant, attrs)?
     let kind = kind_of(p, attrs)?
-    match kind {
-        Some((_, ksp)) if payload.is_empty() => {
-            return Err(error("E0128", ksp, "this variant's `@field` takes one integer").note("a variant without a payload is written as its number"))
-        },
-        _ => {},
+    if let Some((_, ksp)) = kind && payload.is_empty() {
+        return Err(error("E0128", ksp, "this variant's `@field` takes one integer").note("a variant without a payload is written as its number"))
     }
     let num = num_of(p, attrs)?
-    match num {
-        Some((_, asp)) if payload.len() > 1 => {
-            return Err(error("E0126", asp, "`@field` goes on a variant with at most one value").note("a variant with `@field` is a number in a protobuf enum, or one field of a oneof"))
-        },
-        _ => {},
+    if let Some((_, asp)) = num && payload.len() > 1 {
+        return Err(error("E0126", asp, "`@field` goes on a variant with at most one value").note("a variant with `@field` is a number in a protobuf enum, or one field of a oneof"))
     }
     let value = match attrs.find(|x| x.name == "value") {
         Some(x) if !payload.is_empty() => {
@@ -3030,10 +3021,7 @@ fn parse_interface(p: Parser) -> Parsed[ast.Item] {
     let mut bodies: List[(Str, ast.Block)] = []
     let mut contracts: List[(Str, List[(Bool, ast.Expr)])] = []
     for m in methods {
-        match m.2 {
-            Some(b) => bodies.push((m.0.name, b)),
-            None => {},
-        }
+        if let Some(b) = m.2 { bodies.push((m.0.name, b)) }
         if !m.3.is_empty() {
             contracts.push((m.0.name, m.3))
         }
@@ -3088,11 +3076,8 @@ fn method_param(p: Parser) -> Parsed[ast.Param] {
 // value.
 fn parse_foreign(p: Parser) -> Parsed[List[ast.Item]] {
     let s = p.skip().tok()
-    let lib = match s.kind {
-        StrLit([Lit(l)]) => l,
-        _ => {
-            return Err(error("E0003", p.span_of(s), "a foreign library name must be a plain string, as in `foreign \"sqlite3\" \{ ... \}`"))
-        },
+    let StrLit([Lit(lib)]) = s.kind else {
+        return Err(error("E0003", p.span_of(s), "a foreign library name must be a plain string, as in `foreign \"sqlite3\" \{ ... \}`"))
     }
     let mut p = p.skip().skip().need("\{")?
     let mut items: List[ast.Item] = []
@@ -3409,11 +3394,8 @@ fn parse_top(p: Parser, mut uses: List[ast.Use], mut items: List[ast.Item], mut 
             return Err(error("E0126", a.span, "an attribute goes before a declaration, not a `use`"))
         }
         if starts_foreign(p) {
-            match attrs.find(|b| b.name != "os" && b.name != "arch") {
-                Some(b) => {
-                    return Err(error("E0126", b.span, "an attribute goes before a declaration inside the foreign block, not the block").note("only `@os` and `@arch` go on the block, for every declaration in it"))
-                },
-                None => {},
+            if let Some(b) = attrs.find(|b| b.name != "os" && b.name != "arch") {
+                return Err(error("E0126", b.span, "an attribute goes before a declaration inside the foreign block, not the block").note("only `@os` and `@arch` go on the block, for every declaration in it"))
             }
         } else if p.is_word("foreign") {
             return Err(error("E0126", a.span, "an attribute goes before a declaration inside the foreign block, not the block"))

@@ -78,10 +78,7 @@ pub fn to_list[T](self: Heap[T]) -> List[T] {
     let mut h = self
     let mut out: List[T] = []
     while h.n > 0 {
-        match h.pop() {
-            Some(x) => out.push(x),
-            None => {},
-        }
+        if let Some(x) = h.pop() { out.push(x) }
     }
     out
 }

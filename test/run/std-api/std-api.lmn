@@ -1,4 +1,5 @@
-// Typed routes: what they answer, what they refuse, and their TypeScript.
+// Typed routes: what they answer, what they refuse, and their
+// TypeScript and OpenAPI.
 use api
 use http
 use shape
@@ -92,10 +93,46 @@ fn todos() -> List[api.Route] {
     ]
 }
 
+// Types and paths that OpenAPI has its own ways to say.
+@derive(shape)
+pub enum Why {
+    Late(Option[Status]),
+    Many(List[Option[Why]]),
+}
+
+@derive(shape)
+pub struct Sizes {
+    pub small: UInt8,
+    pub low: Int32,
+    pub big: UInt64,
+    pub lanes: Simd[Float32, 4],
+    pub pair: (Option[Int], Bool),
+    pub why: Option[Why],
+}
+
+@derive(shape)
+pub struct By {
+    pub after: Int @tag("api.string"),
+    pub status: Status,
+}
+
+fn sizes() -> List[api.Route] {
+    [
+        api.query("find", "/sizes/:name", shape.of(), shape.of(), |_, _: By| {
+            let none: Option[Sizes] = None
+            Ok([none])
+        }),
+        { api.put("save", "/sizes/:id", shape.of(), shape.of(), |_, s: Sizes| Ok(s)) with status: 202 },
+        api.get("root", "/", shape.of(), |_| Ok("x")),
+    ]
+}
+
 fn main(root: Root) {
     let say = |s: Str| root.stdout.print(s)
     say(api.typescript(todos()))
     say(api.types([shape.List([shape.Option([shape.StrType])]), shape.Struct("Show", [shape.field("a-b", "a-b", shape.Option([shape.IntType]))])]))
+    say(api.openapi(todos(), "Todos", "1.2.0", ["https://api.example.com"]))
+    say(api.openapi(sizes(), "Sizes \"4\"", "1"))
     let rs = api.routes(todos(), |why| say("reported: {why}"))
     let ask = |method: Str, path: Str, body: Str, kind: Str| {
         let r = http.route(http.new_request(method, path, [http.Header { name: "Content-Type", value: kind }], body), rs)
@@ -115,4 +152,5 @@ fn main(root: Root) {
     let one = |name: Str, path: Str| api.delete(name, path, |_| Ok(()))
     say("{catch(|| one("a-b", "/")).is_err()} {catch(|| one("a", "x")).is_err()} {catch(|| api.typescript([one("a", "/"), one("a", "/b")])).is_err()}")
     say("{catch(|| api.get("a", "/", shape.of(), |_| Ok("x".to_bytes()))).is_err()} {catch(|| api.query("a", "/", shape.of(), shape.of(), |_, t: Todo| Ok(t.id))).is_err()}")
+    say("{catch(|| api.openapi([one("a", "/x/:id"), one("b", "/x/*rest")], "", "")).is_err()}")
 }

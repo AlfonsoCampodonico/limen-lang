@@ -69,12 +69,9 @@ pub fn connect(net: Net, address: Str, password: Option[secret.Secret[Str]] = No
     let c = Client { conn, waits: |n| waiting.swap(n), again: || connect(net, address, password, user) }
     if let Some(p) = password && p.reveal() != "" {
         let words = if user == "" { ["AUTH", p.reveal()] } else { ["AUTH", user, p.reveal()] }
-        match c.run(words) {
-            Ok(_) => {},
-            Err(e) => {
-                let _ = c.conn.close()
-                return Err(e)
-            },
+        if let Err(e) = c.run(words) {
+            let _ = c.conn.close()
+            return Err(e)
         }
     }
     Ok(c)

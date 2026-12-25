@@ -203,12 +203,8 @@ pub fn refused(self: Board, items: List[ast.Item], c: typecheck.Checked) -> List
     let has = builtins.root_fields().map(|f| f.0).filter(|f| !absent().any(|a| a.0 == f))
     for i in items {
         for e in walk.item(i) {
-            match e.desc {
-                EField(r, name, at) => match (absent().find(|a| a.0 == name), c.state.types.get(r.id)) {
-                    (Some((_, why)), Some(t)) if c.state.subst.repr(t) == TCap("Root") => out.push(diag.error("E0169", at, "a program for {self.name} has no `root.{name}`: a board has {why}").note("it has " + has.map(|f| "`root.{f}`").join(", "))),
-                    _ => {},
-                },
-                _ => {},
+            if let EField(r, name, at) = e.desc {
+                if let (Some((_, why)), Some(t)) = (absent().find(|a| a.0 == name), c.state.types.get(r.id)) && c.state.subst.repr(t) == TCap("Root") { out.push(diag.error("E0169", at, "a program for {self.name} has no `root.{name}`: a board has {why}").note("it has " + has.map(|f| "`root.{f}`").join(", "))) }
             }
         }
     }
@@ -221,12 +217,8 @@ pub fn chipless(items: List[ast.Item], c: typecheck.Checked) -> List[diag.Diag] 
     let mut out: List[diag.Diag] = []
     for i in items {
         for e in walk.item(i) {
-            match e.desc {
-                EField(r, "chip", at) => match c.state.types.get(r.id) {
-                    Some(t) if c.state.subst.repr(t) == TCap("Root") => out.push(diag.error("E0169", at, "a program has `root.chip` only on its chip").note("build it for one, as in `limen build --target rp2350`; a test can take a `virtual` device")),
-                    _ => {},
-                },
-                _ => {},
+            if let EField(r, "chip", at) = e.desc {
+                if let Some(t) = c.state.types.get(r.id) && c.state.subst.repr(t) == TCap("Root") { out.push(diag.error("E0169", at, "a program has `root.chip` only on its chip").note("build it for one, as in `limen build --target rp2350`; a test can take a `virtual` device")) }
             }
         }
     }

@@ -1,13 +1,12 @@
-// Choosing the packages of a program, as src/package.ml's `resolve` does:
-// those its limen.toml lists and those that they bring, each package at one
-// version, the latest anyone asks for (selfhost/versions.lmn says which
-// versions do for whom). That starts from the program's lines and reads the
-// limen.toml of each package at the version chosen so far, again until
-// nothing changes. The versions in limen.lock are tried first: if they are
-// what this gives, nothing else is fetched.
+// Choosing the packages of a program: those its limen.toml lists and those
+// that they bring, each package at one version, the latest anyone asks for
+// (selfhost/versions.lmn says which versions do for whom). That starts from
+// the program's lines and reads the limen.toml of each package at the version
+// chosen so far, again until nothing changes. The versions in limen.lock are
+// tried first: if they are what this gives, nothing else is fetched.
 //
 // Errors are E0321 (a limen.toml), E0322 (fetch), E0323 (lock), E0325
-// (versions that do not fit) and E0326 (a circle), with the OCaml messages.
+// (versions that do not fit) and E0326 (a circle).
 use ast
 use diag
 use disk
@@ -116,11 +115,8 @@ fn pick(fs: Fs, cx: Setup, asks: List[Ask]) -> (Ask, Bool) {
         Some(g) => !g.rev.starts_with("tag:"),
         None => true,
     }
-    match asks.find(decides) {
-        Some(a) => {
-            return (a, true)
-        },
-        None => {},
+    if let Some(a) = asks.find(decides) {
+        return (a, true)
     }
     let mut best = asks[0]
     for a in asks.skip(1) {
@@ -175,11 +171,8 @@ fn locate(fs: Fs, cx: Setup, name: Str, a: Ask) -> Result[(Str, Option[gitdeps.L
         },
         None => {
             let commit = git.fetch_for(fs, place, name, g.url, g.rev).map_error(|m| fetch_err(m))?
-            match g.source() {
-                Commit(c) if !commit.starts_with(c) => {
-                    return Err(fetch_err("`{c}` resolved to {commit}"))
-                },
-                _ => {},
+            if let Commit(c) = g.source() && !commit.starts_with(c) {
+                return Err(fetch_err("`{c}` resolved to {commit}"))
             }
             let dir = git.commit_dir(g.url, commit)
             let hash = gitdeps.content_hash(fs, place.locate(dir)).map_error(|m| fetch_err(m))?
@@ -238,11 +231,8 @@ fn read_asks(fs: Fs, cx: Setup, mut seen: Seen, name: Str, dir: Str, home: Optio
 
 fn node(fs: Fs, cx: Setup, mut seen: Seen, name: Str, a: Ask) -> Node {
     let key = name + "\0" + a.line.dir + "\0" + (a.line.git.map(|g| g.url + " " + g.rev) ?? "")
-    match seen.nodes.get(key) {
-        Some(n) => {
-            return n
-        },
-        None => {},
+    if let Some(n) = seen.nodes.get(key) {
+        return n
     }
     let n = match locate(fs, cx, name, a) {
         Err(d) => Node { dir: "", lock: None, asks: [], modules: [], problem: Some(d) },
@@ -412,11 +402,8 @@ fn circle(needs: Map[Str, List[Str]], path: List[Str], n: Str, mut finished: Lis
         return Some(path.skip_while(|p| p != n))
     }
     for m in needs.get(n) ?? [] {
-        match circle(needs, path + [n], m, mut finished) {
-            Some(c) => {
-                return Some(c)
-            },
-            None => {},
+        if let Some(c) = circle(needs, path + [n], m, mut finished) {
+            return Some(c)
         }
     }
     finished.push(n)
@@ -478,22 +465,16 @@ pub fn resolve(git: Option[gitdeps.Git], fs: Fs, place: disk.Place, m: package.M
     let mut needs: Map[Str, List[Str]] = map()
     for (n, asks) in state {
         let nd = node(fs, cx, mut seen, n, pick(fs, cx, asks).0)
-        match nd.problem {
-            Some(d) => {
-                return Err((seen.files, d))
-            },
-            None => {},
+        if let Some(d) = nd.problem {
+            return Err((seen.files, d))
         }
         needs[n] = nd.asks.filter(|a| a.who != "").map(|a| a.line.name)
     }
     let mut finished: List[Str] = []
     for (n, _) in state {
-        match circle(needs, [], n, mut finished) {
-            Some(c) => {
-                let d = diag.error("E0326", span_of(m, state, c[0]), "packages depend on each other in a circle: {quoted(c + [c[0]]).join(" needs ")}").note("a package can only use packages that do not need it: move what they share into a package of its own")
-                return Err((seen.files, d))
-            },
-            None => {},
+        if let Some(c) = circle(needs, [], n, mut finished) {
+            let d = diag.error("E0326", span_of(m, state, c[0]), "packages depend on each other in a circle: {quoted(c + [c[0]]).join(" needs ")}").note("a package can only use packages that do not need it: move what they share into a package of its own")
+            return Err((seen.files, d))
         }
     }
     if !settled {
@@ -521,10 +502,7 @@ pub fn resolve(git: Option[gitdeps.Git], fs: Fs, place: disk.Place, m: package.M
         }
         let span = mine.map(|d| d.span) ?? span_of(m, state, n)
         deps.push(package.Dep { name: n, dir: nd.dir, caps, span, git: a.line.git, listed: mine.is_some(), by: by.sort(), needs: nd.asks.map(|x| x.line.name), modules: nd.modules })
-        match nd.lock {
-            Some(l) => lines.push(l),
-            None => {},
-        }
+        if let Some(l) = nd.lock { lines.push(l) }
     }
     // a permission nobody holds would go to the next package of that name
     for (n, _, span) in m.pkg_caps {
@@ -540,24 +518,18 @@ pub fn resolve(git: Option[gitdeps.Git], fs: Fs, place: disk.Place, m: package.M
     }
     // a package the program does not list keeps the repository it had
     for d in deps {
-        match in_file.find(|l| l.name == d.name) {
-            Some(l) if !d.listed => {
-                let now = d.git.map(|g| g.url) ?? d.dir
-                if d.git.is_none() || versions.repository(now) != versions.repository(l.url) {
-                    let problem = diag.error("E0323", d.span, "package `{d.name}`, which {package.brought_by(d)}, now comes from {now}; limen.lock has it from {l.url}").note("what limen.toml lets `{d.name}` do would go to other code: look at it first").note("then delete the line `{d.name} ...` from limen.lock")
-                    return Err((seen.files, problem))
-                }
-            },
-            _ => {},
+        if let Some(l) = in_file.find(|l| l.name == d.name) && !d.listed {
+            let now = d.git.map(|g| g.url) ?? d.dir
+            if d.git.is_none() || versions.repository(now) != versions.repository(l.url) {
+                let problem = diag.error("E0323", d.span, "package `{d.name}`, which {package.brought_by(d)}, now comes from {now}; limen.lock has it from {l.url}").note("what limen.toml lets `{d.name}` do would go to other code: look at it first").note("then delete the line `{d.name} ...` from limen.lock")
+                return Err((seen.files, problem))
+            }
         }
     }
     let written = |ls: List[gitdeps.Line]| ls.map(gitdeps.line_text).sort()
     if (git.map(|g| g.write_lock) ?? false) && written(lines) != written(in_file) {
-        match gitdeps.save_lock(fs, in_fs, text, exists, lines) {
-            Ok(_) => {},
-            Err(e) => {
-                return Err((seen.files, diag.error("E0323", diag.nowhere(), "cannot write limen.lock: {e}")))
-            },
+        if let Err(e) = gitdeps.save_lock(fs, in_fs, text, exists, lines) {
+            return Err((seen.files, diag.error("E0323", diag.nowhere(), "cannot write limen.lock: {e}")))
         }
     }
     Ok(Chosen { manifest: { m with deps }, files: seen.files, missing: seen.missing, same: seen.same })

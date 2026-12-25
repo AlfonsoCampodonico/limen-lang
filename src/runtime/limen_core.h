@@ -1,7 +1,7 @@
-/* Limen C runtime: the built-ins written once. The native runtime
-   (limen_rt.c) and the interpreter (src/core_stubs.c, declared to OCaml in
-   src/core.ml) both call these functions, so the two backends cannot give
-   different answers.
+/* Limen C runtime: the built-ins written once. The runtime for
+   threads and the one for a single task (both in limen_rt.c), and with them
+   compiled programs and `limen eval`, call these functions, so no two ways
+   to run a program can give different answers.
 
    What belongs here: a built-in whose answer depends on bytes, Unicode,
    parsing, float formatting, integer edge cases, scalar order, random
@@ -10,8 +10,8 @@
 
    The plain-data rule: these functions take plain data only, a
    (const char *, size_t) pair, int64_t, uint64_t, double or a buffer the
-   caller supplies. They know nothing of the runtime's WStr or of OCaml
-   values, hold no state, and nothing they allocate outlives the call. They
+   caller supplies. They know nothing of the runtime's WStr, hold no
+   state, and nothing they allocate outlives the call. They
    use lengths, never strlen, so a NUL byte is a byte like any other. Each is
    LC_FN (static inline, so one a program does not use never warns) and
    named lc_.

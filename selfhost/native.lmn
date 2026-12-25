@@ -1,7 +1,5 @@
-// From C text to a native binary, as src/native.ml does it after C
-// generation: paste in the TLS core when the program may use TLS, run the
-// C compiler with the OCaml compiler's flags, and keep binaries in the
-// build cache, keyed the same way, so the two compilers share it.
+// From C text to a native binary: paste in the TLS core when the program may
+// use TLS, run the C compiler, and keep binaries in the build cache.
 //
 // Everything goes through the capabilities it is handed. The Fs reads and
 // writes files: the C file, and the cache directory, which is used only
@@ -22,7 +20,7 @@
 // XDG_CACHE_HOME, HOME, DEVELOPER_DIR, LIMEN_OPENSSL, and those the key
 // includes (LIBRARY_PATH, CPATH, C_INCLUDE_PATH, SDKROOT,
 // MACOSX_DEPLOYMENT_TARGET), and LIMEN_BIN, which names `limen` itself. The C compiler sees only the variables the
-// Env grants, where the OCaml compiler passes its whole environment.
+// Env grants.
 use board
 use clocks
 use disk
@@ -35,6 +33,7 @@ use identity
 use ir
 use link
 use maclink
+use naming
 use par
 use paths
 use target
@@ -196,12 +195,10 @@ fn plain_openssl() -> List[Str] {
     ["-lssl", "-lcrypto"]
 }
 
-// How to compile and link against OpenSSL: (cflags, libs). The OCaml
-// compiler found them when it was built (src/openssl_config.sh); this one
-// looks when a program needs them, in the same order: an install prefix in
-// $LIMEN_OPENSSL, then pkg-config with the usual Homebrew prefixes
-// searched first, then the system's. The script also checks each choice
-// by compiling a small program; this takes the first one available.
+// How to compile and link against OpenSSL: (cflags, libs). They are looked
+// for when a program needs them, in this order: an install prefix in
+// $LIMEN_OPENSSL, then pkg-config with the usual Homebrew prefixes searched
+// first, then the system's. The first one available is taken.
 fn openssl(self: Setting, fs: Fs, exec: Exec) -> (List[Str], List[Str]) {
     let plain = plain_openssl()
     if self.target.is_some() {
@@ -412,11 +409,8 @@ fn cache_dir_named(self: Setting, fs: Fs, named: Str) -> Option[Str] {
 fn stat(self: Setting, fs: Fs, files: List[Str]) -> Map[Str, FileInfo] {
     let mut found: Map[Str, FileInfo] = map()
     for f in files {
-        match fs.info(self.in_fs(f)) {
-            Ok(i) => {
-                found[f] = i
-            },
-            Err(_) => {},
+        if let Ok(i) = fs.info(self.in_fs(f)) {
+            found[f] = i
         }
     }
     found
@@ -443,7 +437,7 @@ fn compiler_id(self: Builder) -> Str {
         Some(i) => "{p}:{i.size}:{clocks.modified_ms(i)}",
         None => p + ":?",
     }
-    // a name with a slash is taken as it is, as OCaml's `which` does
+    // a name with a slash is taken as it is
     let first = if name.contains("/") {
         shown(name)
     } else {
@@ -519,12 +513,7 @@ pub struct Kept {
 // or `exe` with the binary copied there. None means build it.
 pub fn take(self: Builder, k: Kept, exe: Str) -> Option[Str] {
     let (n, fs) = (self.setting, self.fs)
-    let dir = match self.usable_cache() {
-        Some(d) => d,
-        None => {
-            return None
-        },
-    }
+    let dir = self.usable_cache()?
     if k.run {
         if self.context(["-O0", "-g", "--"] + k.libs) != k.context {
             return None
@@ -587,9 +576,9 @@ pub fn prune(self: Setting, fs: Fs, dir: Str) {
     self.prune_by(fs, dir, |n| !n.contains("."), keep())
 }
 
-// Keep the newest precompiled headers and the headers they were made from,
-// as src/native.ml does: the runtime's declarations, and each version of a
-// program's own header that was built.
+// Keep the newest precompiled headers and the headers they were made from:
+// the runtime's declarations, and each version of a program's own header that
+// was built.
 //
 // A header goes with its precompiled form, not by its own age: using a
 // .pch touches it, but its .h must keep the time the .pch recorded, so
@@ -622,7 +611,7 @@ fn prune_headers(self: Setting, fs: Fs, dir: Str) {
     }
 }
 
-// Keep the newest objects (pieces and the runtime), as src/native.ml does.
+// Keep the newest objects (pieces and the runtime).
 fn prune_objects(self: Setting, fs: Fs, dir: Str) {
     self.prune_by(fs, dir, |n| n.ends_with(".o") && n.index_of(".") == Some(n.len() - 2), 1000)
 }
@@ -729,12 +718,11 @@ fn fuzz_flags(self: Builder) -> List[Str] {
 
 // ---------- split builds ----------
 //
-// As src/native.ml has it: the runtime is compiled once, as an object kept
-// in the build cache, and its declarations once, as a precompiled header
-// where the C compiler is clang; the program is cut into pieces that
-// compile at the same time against a shared header, each piece's object
-// kept in the cache by its text. A small program is one piece, compiled
-// and linked in one step.
+// The runtime is compiled once, as an object kept in the build cache, and its
+// declarations once, as a precompiled header where the C compiler is clang;
+// the program is cut into pieces that compile at the same time against a
+// shared header, each piece's object kept in the cache by its text. A small
+// program is one piece, compiled and linked in one step.
 
 fn piece_lines() -> Int {
     3000
@@ -744,10 +732,10 @@ fn piece_lines_max() -> Int {
     8192
 }
 
-// A development build's pieces stay smaller, as dev_piece_lines in
-// src/native.ml has it: each has only the header it uses, so an edit
-// recompiles a smaller piece, much sooner; a release build keeps larger
-// pieces, whose functions the C compiler can inline into each other.
+// A development build's pieces stay smaller: each has only the header it
+// uses, so an edit recompiles a smaller piece, much sooner; a release build
+// keeps larger pieces, whose functions the C compiler can inline into each
+// other.
 fn dev_piece_lines() -> Int {
     4096
 }
@@ -819,14 +807,10 @@ fn name_of(s: Str) -> Str {
     let p = s.index_of("(") ?? 0
     let b = s.bytes()
     let mut i = p
-    while i > 0 && word_byte(b[i - 1]) {
+    while i > 0 && naming.in_name(b[i - 1]) {
         i = i - 1
     }
     s.slice(i, p)
-}
-
-fn word_byte(c: Int) -> Bool {
-    (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95
 }
 
 fn digit(c: Int) -> Bool {
@@ -895,13 +879,13 @@ fn name_hash(name: Str) -> Int {
     h
 }
 
-// How a program's functions are cut into pieces, as in src/native.ml: a
-// piece holds functions of the modules in name order, each module's in the
-// order the C has them, and ends after a function whose name's hash is a
-// multiple of the second number once it has the first number of lines, or
-// at three times that. So a change to one function changes its piece, and
-// the pieces around it stay the same text, whose objects the build cache
-// keeps. The first number grows with the program in powers of two.
+// How a program's functions are cut into pieces: a piece holds functions of
+// the modules in name order, each module's in the order the C has them, and
+// ends after a function whose name's hash is a multiple of the second number
+// once it has the first number of lines, or at three times that. So a change
+// to one function changes its piece, and the pieces around it stay the same
+// text, whose objects the build cache keeps. The first number grows with the
+// program in powers of two.
 fn chunking(total: Int, most: Int) -> (Int, Int) {
     let mut p = 1
     while p * 2 <= total / 16 {
@@ -924,14 +908,13 @@ enum HeaderItem {
 }
 
 // The program's C (what follows the runtime) as the header its pieces
-// share and the pieces, as split_program in src/native.ml cuts it; None
-// for a shape it does not expect, and the program compiles as one file.
-// A function no other piece names, and the header and the variables don't
-// either, stays `static` and takes its prototypes to its own piece. A
-// string literal goes, `static`, to each piece that names it, and to the
-// header only when the header names it.
-// Lines a to b of `lines`, joined. (skip and take would copy the rest of
-// the program's lines for each definition.)
+// share and the pieces; None for a shape it does not expect, and the program
+// compiles as one file. A function no other piece names, and the header and
+// the variables don't either, stays `static` and takes its prototypes to its
+// own piece. A string literal goes, `static`, to each piece that names it,
+// and to the header only when the header names it. Lines a to b of `lines`,
+// joined. (skip and take would copy the rest of the program's lines for each
+// definition.)
 fn join_lines(lines: List[Str], a: Int, b: Int) -> Str {
     if a == b {
         return lines[a]
@@ -986,16 +969,13 @@ pub fn split_program(text: Str, most: Int, keep: List[Str] = []) -> Option[(Str,
             continue
         }
         if first.starts_with("static WStr lit_") && last == start {
-            match first.index_of(" = ") {
-                Some(k) => {
-                    // a string literal
-                    let name = first.slice(12, k)
-                    lit_defs[name] = first
-                    lit_users[name] = []
-                    shared.push(HeaderLit(name, "extern " + unstatic(first.slice(0, k)) + ";"))
-                    continue
-                },
-                None => {},
+            if let Some(k) = first.index_of(" = ") {
+                // a string literal
+                let name = first.slice(12, k)
+                lit_defs[name] = first
+                lit_users[name] = []
+                shared.push(HeaderLit(name, "extern " + unstatic(first.slice(0, k)) + ";"))
+                continue
             }
         }
         let item = join_lines(lines, start, last)
@@ -1109,11 +1089,8 @@ pub fn split_program(text: Str, most: Int, keep: List[Str] = []) -> Option[(Str,
     // the piece each function that stays static is in
     let mut local: Map[Str, Int] = map()
     for (q, name, _) in placed {
-        match name {
-            Some(f) if moved[f] == -1 || moved[f] == q => {
-                local[f] = q
-            },
-            _ => {},
+        if let Some(f) = name && (moved[f] == -1 || moved[f] == q) {
+            local[f] = q
         }
     }
     let in_header = |l: Str| (lit_users.get(l) ?? []).contains(-1)
@@ -1147,17 +1124,14 @@ pub fn split_program(text: Str, most: Int, keep: List[Str] = []) -> Option[(Str,
     // each literal: once, in piece 0, when the header names it; else static
     // in each piece that does
     for e in shared {
-        match e {
-            HeaderLit(l, _) => {
-                if in_header(l) {
-                    pieces[0].push(unstatic(lit_defs[l]) + "\n")
-                } else {
-                    for q in lit_users[l].reverse() {
-                        pieces[q].push(lit_defs[l] + "\n")
-                    }
+        if let HeaderLit(l, _) = e {
+            if in_header(l) {
+                pieces[0].push(unstatic(lit_defs[l]) + "\n")
+            } else {
+                for q in lit_users[l].reverse() {
+                    pieces[q].push(lit_defs[l] + "\n")
                 }
-            },
-            _ => {},
+            }
         }
     }
     for (q, name, t) in placed {
@@ -1177,13 +1151,12 @@ pub fn split_program(text: Str, most: Int, keep: List[Str] = []) -> Option[(Str,
 }
 
 // ---------- each piece's own header ----------
-// As piece_headers in src/native.ml: a piece gets only the items of the
-// program's header that it names, and those they name, in the header's
-// order, so a new type or function elsewhere leaves its text (and its
-// object in the build cache) as it was. An item says what it defines by
-// its shape; one whose shape says nothing goes to every piece. A name
-// with a definition's name and `_` in front (`T1_dup`, pasted from `T1`)
-// names that definition too, and the other way round.
+// A piece gets only the items of the program's header that it names, and
+// those they name, in the header's order, so a new type or function elsewhere
+// leaves its text (and its object in the build cache) as it was. An item says
+// what it defines by its shape; one whose shape says nothing goes to every
+// piece. A name with a definition's name and `_` in front (`T1_dup`, pasted
+// from `T1`) names that definition too, and the other way round.
 
 // The identifiers of `t`, once each, outside numbers.
 fn idents(t: Str) -> List[Str] {
@@ -1193,12 +1166,12 @@ fn idents(t: Str) -> List[Str] {
     let mut out: List[Str] = []
     let mut j = 0
     while j < m {
-        if !word_byte(b[j]) {
+        if !naming.in_name(b[j]) {
             j = j + 1
             continue
         }
         let s = j
-        while j < m && word_byte(b[j]) {
+        while j < m && naming.in_name(b[j]) {
             j = j + 1
         }
         if digit(b[s]) {
@@ -1222,7 +1195,7 @@ fn ident_before(s: Str, i: Int) -> Option[Str] {
         e = e - 1
     }
     let mut k = e
-    while k > 0 && word_byte(b[k - 1]) {
+    while k > 0 && naming.in_name(b[k - 1]) {
         k = k - 1
     }
     if k < e && !digit(b[k]) { Some(s.slice(k, e)) } else { None }
@@ -1232,7 +1205,7 @@ fn ident_before(s: Str, i: Int) -> Option[Str] {
 fn leading_ident(s: Str) -> Str {
     let b = s.bytes()
     let mut k = 0
-    while k < b.len() && word_byte(b[k]) {
+    while k < b.len() && naming.in_name(b[k]) {
         k = k + 1
     }
     s.slice(0, k)
@@ -1286,11 +1259,8 @@ fn item_defines(t: Str) -> Option[Str] {
         let rest = first.slice(from, first.len())
         let mut stop = first.len()
         for c in ["[", "=", ";", "("] {
-            match rest.index_of(c) {
-                Some(k) if from + k < stop => {
-                    stop = from + k
-                },
-                _ => {},
+            if let Some(k) = rest.index_of(c) && from + k < stop {
+                stop = from + k
             }
         }
         return ident_before(first, stop)
@@ -1398,12 +1368,12 @@ fn mark_names(mut moved: Map[Str, Int], mut lit_users: Map[Str, List[Int]], mut 
     let m = b.len()
     let mut j = 0
     while j < m {
-        if !word_byte(b[j]) {
+        if !naming.in_name(b[j]) {
             j = j + 1
             continue
         }
         let s = j
-        while j < m && word_byte(b[j]) {
+        while j < m && naming.in_name(b[j]) {
             j = j + 1
         }
         // a number
@@ -1412,45 +1382,36 @@ fn mark_names(mut moved: Map[Str, Int], mut lit_users: Map[Str, List[Int]], mut 
         }
         if j - s > 4 && b[s] == 108 && b[s + 1] == 105 && b[s + 2] == 116 && b[s + 3] == 95 {
             let w = t.slice(s, j)
-            match lit_users.get(w) {
-                Some(us) => {
-                    if us.is_empty() || us[0] != p {
-                        lit_users[w] = [p] + us
-                    }
-                },
-                None => {},
+            if let Some(us) = lit_users.get(w) {
+                if us.is_empty() || us[0] != p {
+                    lit_users[w] = [p] + us
+                }
             }
             continue
         }
         let w = t.slice(s, j)
-        match moved.get(w) {
-            Some(r) => {
-                let q = if p == -1 { -2 } else { p }
-                if r == -1 {
-                    moved[w] = q
-                } else if r != q {
-                    moved[w] = -2
-                }
-            },
-            None => {},
+        if let Some(r) = moved.get(w) {
+            let q = if p == -1 { -2 } else { p }
+            if r == -1 {
+                moved[w] = q
+            } else if r != q {
+                moved[w] = -2
+            }
         }
         if p == -1 {
-            match pasted.get(w) {
-                Some(fs) => {
-                    for f in fs {
-                        moved[f] = -2
-                    }
-                    // once is enough
-                    pasted.remove(w)
-                },
-                None => {},
+            if let Some(fs) = pasted.get(w) {
+                for f in fs {
+                    moved[f] = -2
+                }
+                // once is enough
+                pasted.remove(w)
             }
         }
     }
 }
 
-// How many compiles run at once: LIMEN_JOBS, or 8. (The OCaml limen sets
-// LIMEN_JOBS to one for each core when it starts this compiler.)
+// How many compiles run at once: LIMEN_JOBS, or 8. (`limen` sets LIMEN_JOBS
+// to one for each core when it starts.)
 fn jobs(self: Setting) -> Int {
     match self.var("LIMEN_JOBS").parse_int() {
         Some(k) if k > 0 => k,
@@ -1472,10 +1433,7 @@ fn run_all(self: Setting, exec: Exec, cmds: List[List[Str]]) -> Result[(), Str] 
                     if k >= cmds.len() || !failed.is_empty() {
                         break
                     }
-                    match self.run_cc(exec, cmds[k]) {
-                        Ok(_) => {},
-                        Err(e) => failed.push(e),
-                    }
+                    if let Err(e) = self.run_cc(exec, cmds[k]) { failed.push(e) }
                 }
                 failed
             })
@@ -1580,11 +1538,10 @@ fn program_header(self: Builder, dir: Str, text: Str, cflags: List[Str], tmp: St
 }
 
 // Build `exe` from the program's shared header and pieces, with the
-// runtime as an object, as build_split in src/native.ml does. `prefix`
-// goes ahead of the runtime (the TLS defines and core, or nothing),
-// `defines` ahead of the declarations in each piece. Objects and the
-// precompiled header live in the cache when the Fs reaches one; the rest
-// goes in `tmp`.
+// runtime as an object. `prefix` goes ahead of the runtime (the TLS defines
+// and core, or nothing), `defines` ahead of the declarations in each piece.
+// Objects and the precompiled header live in the cache when the Fs reaches
+// one; the rest goes in `tmp`.
 fn build_split(self: Builder, cflags: List[Str], libs: List[Str], prefix: Str, defines: Str, tmp: Str, shared: Str, pieces: List[Str], exe: Str) -> Result[(), Str] {
     let (n, exec, fs) = (self.setting, self.exec, self.fs)
     let dir = self.usable_cache()
@@ -1660,13 +1617,10 @@ fn build_split(self: Builder, cflags: List[Str], libs: List[Str], prefix: Str, d
     for (i, text) in pieces.with_index() {
         let source = head + text
         let key = keys[i]
-        match dir {
-            Some(d) if fs.exists(n.in_fs(paths.concat(d, key))) => {
-                let _ = fs.touch(n.in_fs(paths.concat(d, key)))
-                objs.push(paths.concat(d, key))
-                continue
-            },
-            _ => {},
+        if let Some(d) = dir && fs.exists(n.in_fs(paths.concat(d, key))) {
+            let _ = fs.touch(n.in_fs(paths.concat(d, key)))
+            objs.push(paths.concat(d, key))
+            continue
         }
         let f = paths.concat(tmp, "piece{i}.c")
         let o = paths.concat(tmp, "piece{i}.o")
@@ -1678,18 +1632,15 @@ fn build_split(self: Builder, cflags: List[Str], libs: List[Str], prefix: Str, d
         made.push((o, key))
     }
     n.run_all(exec, jobs)?
-    match dir {
-        Some(d) => {
-            if rt_cached.is_none() {
-                let _ = self.copy(rt_obj, paths.concat(d, rt_key))
-            }
-            for (o, key) in made {
-                let _ = self.copy(o, paths.concat(d, key))
-            }
-            n.prune_objects(fs, d)
-            n.prune_headers(fs, d)
-        },
-        None => {},
+    if let Some(d) = dir {
+        if rt_cached.is_none() {
+            let _ = self.copy(rt_obj, paths.concat(d, rt_key))
+        }
+        for (o, key) in made {
+            let _ = self.copy(o, paths.concat(d, key))
+        }
+        n.prune_objects(fs, d)
+        n.prune_headers(fs, d)
     }
     n.run_cc(exec, n.compiler() + self.opt() + ["-o", exe, rt_obj] + objs + libs + n.link_end(self.dev))?
     // on macOS the debug information stays in the object files, which go
@@ -1703,12 +1654,12 @@ fn build_split(self: Builder, cflags: List[Str], libs: List[Str], prefix: Str, d
 
 // ---------- development builds made of units ----------
 //
-// As unit_objects in src/native.ml: each module of the program is a unit,
-// its C written on its own (lower.lower_unit, cgen.unit_program) and
-// compiled to an object the cache keeps, found again by `key`: what the
-// unit is made from (its own files, the program's interface, the
-// compiler's flags). An edit to one module's function bodies compiles that
-// module's unit alone; the others' objects come from the cache.
+// Each module of the program is a unit, its C written on its own
+// (lower.lower_unit, cgen.unit_program) and compiled to an object the cache
+// keeps, found again by `key`: what the unit is made from (its own files, the
+// program's interface, the compiler's flags). An edit to one module's
+// function bodies compiles that module's unit alone; the others' objects come
+// from the cache.
 pub struct Unit {
     pub name: Str,
     // (a digest)
@@ -1719,8 +1670,7 @@ pub struct Unit {
 }
 
 // A unit's C, the functions of other units it calls, and the instances of
-// the shared part it requests (lower.encode_request), as unit_c in
-// src/native.ml gives them.
+// the shared part it requests (lower.encode_request).
 pub struct UnitC {
     // one C file, several or none; the shared part's is one, or none
     pub c: List[Str],
@@ -1765,15 +1715,6 @@ fn unit_line(t: Bool, keys: List[Str], calls: List[Str], requests: List[Str], th
 // line `tls KEY` or `- KEY`. `ctx`: the C compiler that makes it, and how.
 fn thunk_entry(udir: Str, ctx: Str, name: Str) -> Str {
     paths.concat(udir, "thunk-" + name + "-" + hash.md5_hex(ctx.to_bytes()).slice(0, 8))
-}
-
-// The unit a function of the program belongs to: its module, "" for the
-// main file's (lower.unit_name).
-fn unit_of_fn(name: Str) -> Str {
-    match name.index_of(".") {
-        Some(k) => name.slice(0, k),
-        None => "",
-    }
 }
 
 // A unit (or the shared part) as its entry left it, while the cache has
@@ -1904,9 +1845,9 @@ fn keep_blobs(self: Builder, g: Got, dir: Str, tmp: Str) -> Bool {
 // instances and the prelude's functions are the shared part's, whose C
 // `part` gives from the units' requests, split into pieces; `thunks` gives
 // the C of some of the debug backend's thunks. None when the
-// program builds as one instead. As unit_objects in src/native.ml.
+// program builds as one instead.
 pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str, Option[List[Str]]) -> Option[UnitC], part: fn(List[Str]) -> Option[UnitC], thunks: fn(List[ir.Fn]) -> Str, tmp: Str, last: Option[Last] = None) -> Option[Objects] {
-    let (n, exec, fs) = (self.setting, self.exec, self.fs)
+    let (n, fs) = (self.setting, self.fs)
     let dir = self.usable_cache()?
     let udir = paths.concat(dir, "units")
     if !n.make_dirs(fs, n.in_fs(udir)) || !n.make_dirs(fs, n.in_fs(tmp)) {
@@ -1965,7 +1906,7 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
             }
             for name in round.map(|r| r.0) {
                 for call in done[name].calls {
-                    let v = unit_of_fn(call)
+                    let v = naming.module_of(call)
                     if (by_name.get(v)?).lib {
                         let mut t = wanted.get(v) ?? map()
                         t[call] = true
@@ -1976,32 +1917,29 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
         }
         // the libraries' units as the last build left them, when the
         // program's own ask what they asked then
-        match last {
-            Some(l) if round == users => {
-                let was = users.map(|r| match l.keys.get(r.0) {
-                    Some(key) => self.unit_entry(dir, unit_at(udir, Unit { name: r.0, key, lib: false }, None, ctx), ctx, ours),
-                    None => done.get(r.0),
-                })
-                let mut then: Map[Str, Bool] = map()
-                let mut now: Map[Str, Bool] = map()
-                for (k, r) in users.with_index() {
-                    for x in library_asks(was[k]?, by_name) {
-                        then[x] = true
-                    }
-                    for x in library_asks(done[r.0], by_name) {
-                        now[x] = true
+        if let Some(l) = last && round == users {
+            let was = users.map(|r| match l.keys.get(r.0) {
+                Some(key) => self.unit_entry(dir, unit_at(udir, Unit { name: r.0, key, lib: false }, None, ctx), ctx, ours),
+                None => done.get(r.0),
+            })
+            let mut then: Map[Str, Bool] = map()
+            let mut now: Map[Str, Bool] = map()
+            for (k, r) in users.with_index() {
+                for x in library_asks(was[k]?, by_name) {
+                    then[x] = true
+                }
+                for x in library_asks(done[r.0], by_name) {
+                    now[x] = true
+                }
+            }
+            if then.len() == now.len() && then.keys().all(|x| now.contains(x)) {
+                for (v, roots) in l.roots {
+                    wanted[v] = map()
+                    for x in roots {
+                        wanted[v][x] = true
                     }
                 }
-                if then.len() == now.len() && then.keys().all(|x| now.contains(x)) {
-                    for (v, roots) in l.roots {
-                        wanted[v] = map()
-                        for x in roots {
-                            wanted[v][x] = true
-                        }
-                    }
-                }
-            },
-            _ => {},
+            }
         }
         // the libraries' units whose roots grew
         let mut next: List[(Str, Option[List[Str]])] = []
@@ -2046,7 +1984,7 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
         }
         part_keys = keys
         for call in g.calls {
-            let v = unit_of_fn(call)
+            let v = naming.module_of(call)
             if (by_name.get(v)?).lib {
                 let mut t = wanted.get(v) ?? map()
                 t[call] = true
@@ -2056,10 +1994,7 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
         the_part = Some(g)
     }
     let mut plan: List[Got] = done.keys().sort().map(|k| done[k])
-    match the_part {
-        Some(g) => plan.push(g),
-        None => {},
-    }
+    if let Some(g) = the_part { plan.push(g) }
     let (thunk_got, indexed) = self.thunk_objects(plan, thunks, dir, ctx, ours)?
     plan.push(thunk_got)
     let (objs, tls_libs, _) = self.compiled(dir, plan, indexed, tmp)?
@@ -2086,7 +2021,7 @@ pub struct Last {
 
 // What a unit asks of the libraries' units and of the shared part.
 fn library_asks(g: Got, by_name: Map[Str, Unit]) -> List[Str] {
-    g.calls.filter(|c| by_name.get(unit_of_fn(c)).map(|u| u.lib) ?? false) + g.requests
+    g.calls.filter(|c| by_name.get(naming.module_of(c)).map(|u| u.lib) ?? false) + g.requests
 }
 
 // Where unit `u` has its entry.
@@ -2113,15 +2048,12 @@ fn thunk_objects(self: Builder, plan: List[Got], thunks: fn(List[ir.Fn]) -> Str,
             if covered.contains(t) {
                 continue
             }
-            match ours.get(t) {
-                Some(o) => {
-                    covered[t] = o
-                    if o == "" {
-                        thunk_got.tls = true
-                    }
-                    continue
-                },
-                None => {},
+            if let Some(o) = ours.get(t) {
+                covered[t] = o
+                if o == "" {
+                    thunk_got.tls = true
+                }
+                continue
             }
             let at = thunk_entry(udir, ctx, t)
             let line = match fs.read(n.in_fs(at)) {
@@ -2616,7 +2548,7 @@ pub fn release_objects(self: Builder, units: List[Unit], make: fn(Str, Option[Li
         }
         for (name, _) in round {
             for call in done[name].calls {
-                let v = unit_of_fn(call)
+                let v = naming.module_of(call)
                 if (by_name.get(v)?).lib {
                     if !wanted.contains(v) {
                         wanted[v] = map()
@@ -2627,27 +2559,24 @@ pub fn release_objects(self: Builder, units: List[Unit], make: fn(Str, Option[Li
         }
         // the libraries' units as the last build left them, when the
         // program's own ask what they asked then
-        match last {
-            Some(l) if first => {
-                let changed = users.map(|u| u.0).filter(|u| l.keys.contains(u))
-                let asks = |s: Said| s.calls.filter(|c| by_name.get(unit_of_fn(c)).map(|v| v.lib) ?? false).sort()
-                let same = changed.all(|u| {
-                    let entry = says_at(udir, Unit { name: u, key: l.keys.get(u) ?? "", lib: false }, None)
-                    match read_said(fs.read(n.in_fs(entry)) ?? "", entry) {
-                        Some(was) => asks(was) == asks(done[u]),
-                        None => false,
-                    }
-                })
-                if same {
-                    for (v, roots) in l.roots {
-                        wanted[v] = map()
-                        for x in roots {
-                            wanted[v][x] = true
-                        }
+        if let Some(l) = last && first {
+            let changed = users.map(|u| u.0).filter(|u| l.keys.contains(u))
+            let asks = |s: Said| s.calls.filter(|c| by_name.get(naming.module_of(c)).map(|v| v.lib) ?? false).sort()
+            let same = changed.all(|u| {
+                let entry = says_at(udir, Unit { name: u, key: l.keys.get(u) ?? "", lib: false }, None)
+                match read_said(fs.read(n.in_fs(entry)) ?? "", entry) {
+                    Some(was) => asks(was) == asks(done[u]),
+                    None => false,
+                }
+            })
+            if same {
+                for (v, roots) in l.roots {
+                    wanted[v] = map()
+                    for x in roots {
+                        wanted[v][x] = true
                     }
                 }
-            },
-            _ => {},
+            }
         }
         first = false
         round = []
@@ -2665,11 +2594,8 @@ pub fn release_objects(self: Builder, units: List[Unit], make: fn(Str, Option[Li
         let s = done[name]
         let known = facts.about(all, s.lines)
         let entry = paths.concat(udir, "release-" + hash.md5_hex(([s.entry] + s.copied + [facts.text(known), ctx]).join("\0").to_bytes()))
-        match self.unit_entry(dir, entry, ctx, ours) {
-            Some(g) => {
-                return Some((name, Some(g)))
-            },
-            None => {},
+        if let Some(g) = self.unit_entry(dir, entry, ctx, ours) {
+            return Some((name, Some(g)))
         }
         let lib = by_name.get(name).map(|u| u.lib) ?? false
         let l = match s.lowered {
@@ -2940,11 +2866,8 @@ fn link_itself(self: Builder, objs: List[Str], exe: Str, more: List[Str]) -> Res
     // the file is whole before it has its name, so that a program that runs
     // is not written over; what is there and is no file (/dev/null) stays
     let to = n.in_fs(exe)
-    match fs.info(to) {
-        Ok(i) if !i.is_file => {
-            return Err("{exe} is not a file")
-        },
-        _ => {},
+    if let Ok(i) = fs.info(to) && !i.is_file {
+        return Err("{exe} is not a file")
     }
     let own = "{to}.tmp{self.nonce}"
     let put = fs.write(own, made.to_str()).is_ok() && fs.set_executable(own, true).is_ok() && fs.rename(own, to).is_ok()
@@ -3026,12 +2949,9 @@ pub fn run_units(self: Builder, objs: List[Str], tls_libs: List[Str], libs: List
     if !n.make_dirs(fs, n.in_fs(tmp)) {
         return fresh()
     }
-    match self.link_units(objs, tls_libs, libs, paths.concat(tmp, "program"), false) {
-        Err(m) => {
-            gitdeps.remove_all(fs, n.in_fs(tmp))
-            return Err(m)
-        },
-        Ok(_) => {},
+    if let Err(m) = self.link_units(objs, tls_libs, libs, paths.concat(tmp, "program"), false) {
+        gitdeps.remove_all(fs, n.in_fs(tmp))
+        return Err(m)
     }
     // another run may have put the same build in place first
     if fs.rename(n.in_fs(tmp), n.in_fs(d)).is_err() {
@@ -3077,24 +2997,18 @@ fn compile(self: Builder, c_text: Str, text: Str, cflags: List[Str], all_libs: L
             let tmp = exe + ".pieces"
             let _ = fs.make_dir(n.in_fs(tmp))
             let r = self.build_split(cflags, all_libs, if tls { tls_defines() + self.tls_text } else { "" }, if tls { tls_defines() } else { "" }, tmp, shared, pieces, exe)
-            match fs.list(n.in_fs(tmp)) {
-                Ok(names) => {
-                    for name in names {
-                        let _ = fs.remove(n.in_fs(paths.concat(tmp, name)))
-                    }
-                },
-                Err(_) => {},
+            if let Ok(names) = fs.list(n.in_fs(tmp)) {
+                for name in names {
+                    let _ = fs.remove(n.in_fs(paths.concat(tmp, name)))
+                }
             }
             let _ = fs.remove(n.in_fs(tmp))
             r
         },
         None => {
             let c_file = exe + ".c"
-            match fs.write(n.in_fs(c_file), text) {
-                Ok(_) => {},
-                Err(e) => {
-                    return Err("limen: cannot write {c_file}: {e}\n")
-                },
+            if let Err(e) = fs.write(n.in_fs(c_file), text) {
+                return Err("limen: cannot write {c_file}: {e}\n")
             }
             n.run_cc(self.exec, n.command(self.dev, cflags, all_libs, c_file, exe))
         },
@@ -3264,22 +3178,16 @@ pub fn build_wasm(self: Builder, c_text: Str, exe: Str, lib: Bool) -> Result[(),
     } else { None }
     let key = digest(c_text + "\0" + self.context(argv("prog.c", "prog") + (if waits { opt + [binaryen ?? ""] } else { [] })))
     let kept = self.usable_cache().map(|d| (d, paths.concat(d, key)))
-    match kept {
-        Some((_, at)) if fs.exists(n.in_fs(at)) && self.copy(at, exe) => {
-            let _ = fs.touch(n.in_fs(at))
-            return Ok(())
-        },
-        _ => {},
+    if let Some((_, at)) = kept && fs.exists(n.in_fs(at)) && self.copy(at, exe) {
+        let _ = fs.touch(n.in_fs(at))
+        return Ok(())
     }
     if waits && binaryen.is_none() {
         return Err("limen: this program waits (it uses tasks, channels, timers or locks), and a WebAssembly build of one needs `wasm-opt`, which is not on the PATH: install Binaryen (brew install binaryen, npm install -g binaryen, or github.com/WebAssembly/binaryen)\n")
     }
     let c_file = exe + ".c"
-    match fs.write(n.in_fs(c_file), c_text) {
-        Ok(_) => {},
-        Err(e) => {
-            return Err(wrong(e.message()))
-        },
+    if let Err(e) = fs.write(n.in_fs(c_file), c_text) {
+        return Err(wrong(e.message()))
     }
     n.run_cc(self.exec, argv(c_file, exe))?
     if waits {
@@ -3294,9 +3202,8 @@ pub fn build_wasm(self: Builder, c_text: Str, exe: Str, lib: Bool) -> Result[(),
         }
     }
     n.remove_c(fs, exe)
-    match kept {
-        Some((d, at)) if n.make_dirs(fs, n.in_fs(d)) && self.copy(exe, at) => n.prune(fs, d),
-        _ => {},
+    if let Some((d, at)) = kept && n.make_dirs(fs, n.in_fs(d)) && self.copy(exe, at) {
+        n.prune(fs, d)
     }
     Ok(())
 }
@@ -3337,13 +3244,10 @@ pub fn build_board(self: Builder, c_text: Str, start: Str, libs: List[Str], b: b
     let elf = fs.read_at(n.in_fs(exe), 0, size).map_error(|e| wrong(exe, e))?
     let (flash, ram) = b.sizes(elf) ?? { return Err("limen: {exe} is not a program for {b.name}\n") }
     let mut said = "{exe}: {kb(flash)} of flash, {kb(ram)} of RAM for its variables, {kb(b.ram_size - ram - b.stack - b.handler_stack)} left for the heap\n"
-    match b.uf2(elf) {
-        Some(u) => {
-            let to = exe.slice(0, exe.len() - 4) + ".uf2"
-            fs.write(n.in_fs(to), u.to_str()).map_error(|e| wrong(to, e))?
-            said = said + "{to}: hold BOOTSEL while you plug the board in, and copy this file to the drive that appears\n"
-        },
-        None => {},
+    if let Some(u) = b.uf2(elf) {
+        let to = exe.slice(0, exe.len() - 4) + ".uf2"
+        fs.write(n.in_fs(to), u.to_str()).map_error(|e| wrong(to, e))?
+        said = said + "{to}: hold BOOTSEL while you plug the board in, and copy this file to the drive that appears\n"
     }
     Ok(said)
 }
@@ -3358,29 +3262,24 @@ pub fn remove_c(self: Setting, fs: Fs, exe: Str) {
 }
 
 // ---------- development builds for `limen run` ----------
-//
-// As run_build in src/native.ml: a development build kept to be run where
-// it is. Each is a directory in the cache, named by the digest of the C,
-// the flags, the compiler, the environment and the libraries, with `.run`
-// after it, holding `program` and, on macOS, the program.dSYM that keeps
-// its debug information. Running it in place matters as much as not
-// compiling: macOS checks a newly written executable the first time it
-// starts, which costs a new copy ~0.1 s at every run. A miss builds in a
-// directory of its own (named with `nonce`) and renames it into place, so
-// a run never sees half a build; the newest run_keep() are kept, by when
-// each was last run (its `used` file, or the directory). With no cache
-// the Fs reaches, it builds at `fallback`. The program's path, or the
-// compiler's output.
+
+// How many of them stay.
 fn run_keep() -> Int {
     50
 }
 
-pub fn run_build(self: Builder, c_text: Str, libs: List[Str], fallback: Str, nonce: Str) -> Result[Str, Str] {
-    self.run_kept(c_text, libs, fallback, nonce).map(|r| r.0)
-}
-
-// `run_build`, giving with the program's path what the cache keeps the
-// build as, None when it was built at `fallback`.
+// A development build kept to be run where it is. Each is a directory in the
+// cache, named by the digest of the C, the flags, the compiler, the
+// environment and the libraries, with `.run` after it, holding `program` and,
+// on macOS, the program.dSYM that keeps its debug information. Running it in
+// place matters as much as not compiling: macOS checks a newly written
+// executable the first time it starts, which costs a new copy ~0.1 s at every
+// run. A miss builds in a directory of its own (named with `nonce`) and
+// renames it into place, so a run never sees half a build; the newest
+// run_keep() are kept, by when each was last run (its `used` file, or the
+// directory). With no cache the Fs reaches, it builds at `fallback`.
+// Gives the program's path with what the cache keeps the build as (None when
+// it was built at `fallback`), or the compiler's output.
 pub fn run_kept(self: Builder, c_text: Str, libs: List[Str], fallback: Str, nonce: Str) -> Result[(Str, Option[Kept]), Str] {
     let (n, fs) = (self.setting, self.fs)
     let fresh = || self.build(c_text, libs, fallback).map(|_| (fallback, None))

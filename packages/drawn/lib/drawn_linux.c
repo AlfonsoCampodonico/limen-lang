@@ -329,7 +329,7 @@ typedef void (*Event)(int64_t, double, double, double, const char *);
 static Event tell_;
 static void tell(int what, double x, double y, double z) { tell_(what, x, y, z, ""); }
 static void say(int what, double x, const char *s) { tell_(what, x, 0, 0, s); }
-enum { E_TICK = 0, E_POINTER, E_DOWN, E_UP, E_WHEEL, E_SIZE, E_LEFT, E_NEXT, E_BEFORE, E_CLOSE, E_TYPED, E_COMPOSED, E_GO, E_ERASE, E_ALL, E_COPY, E_CUT, E_UNDO, E_REDO, E_ENTER, E_BLINK, E_ESCAPE, E_PART };
+enum { E_TICK = 0, E_POINTER, E_DOWN, E_UP, E_WHEEL, E_SIZE, E_LEFT, E_NEXT, E_BEFORE, E_CLOSE, E_TYPED, E_COMPOSED, E_GO, E_ERASE, E_ALL, E_COPY, E_CUT, E_UNDO, E_REDO, E_ENTER, E_BLINK, E_ESCAPE, E_PART, E_BREAK = 27 };
 
 typedef struct { const uint8_t *shapes; int64_t n, w, h, ground; double scale; uint8_t *out; int done; } Shot;
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -675,6 +675,8 @@ static void key(XKeyEvent *e) {
     case XK_KP_Right: k = XK_Right; break;
     case XK_KP_Up: k = XK_Up; break;
     case XK_KP_Down: k = XK_Down; break;
+    case XK_KP_Prior: k = XK_Prior; break;
+    case XK_KP_Next: k = XK_Next; break;
     case XK_KP_Home: k = XK_Home; break;
     case XK_KP_End: k = XK_End; break;
     case XK_KP_Delete: k = XK_Delete; break;
@@ -683,10 +685,13 @@ static void key(XKeyEvent *e) {
   switch (k) {
     case XK_ISO_Left_Tab: tell(E_BEFORE, 0, 0, 0); break;
     case XK_Tab: case XK_KP_Tab: if (!ctrl && !alt) tell(shift ? E_BEFORE : E_NEXT, 0, 0, 0); break;
-    case XK_Return: case XK_KP_Enter: tell(E_ENTER, 0, 0, 0); break;
+    case XK_Return: case XK_KP_Enter: tell(shift ? E_BREAK : E_ENTER, 0, 0, 0); break;
     case XK_Escape: tell(E_ESCAPE, 0, 0, 0); break;
     case XK_Left: case XK_Right: if (typing && !alt) tell(E_GO, ctrl, k == XK_Left, shift); break;
-    case XK_Home: case XK_End: case XK_Up: case XK_Down: if (typing) tell(E_GO, 2, k == XK_Home || k == XK_Up, shift); break;
+    // 2 is a line's start or end, 5 the text's, 3 a line up or down, and 4 a page
+    case XK_Home: case XK_End: if (typing) tell(E_GO, ctrl ? 5 : 2, k == XK_Home, shift); break;
+    case XK_Up: case XK_Down: if (typing) tell(E_GO, 3, k == XK_Up, shift); break;
+    case XK_Prior: case XK_Next: if (typing) tell(E_GO, 4, k == XK_Prior, shift); break;
     case XK_BackSpace: if (typing) tell(E_ERASE, ctrl, 1, 0); break;
     case XK_Delete: if (typing) tell(shift ? E_CUT : E_ERASE, ctrl, 0, 0); break;
     case XK_Insert: if (typing && shift) ask_paste(e->time); else if (typing && ctrl) tell(E_COPY, 0, 0, 0); break;

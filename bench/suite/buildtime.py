@@ -25,7 +25,7 @@ import argparse, json, os, platform, re, shutil, statistics, subprocess, sys, te
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 OUT = os.path.join(ROOT, "_build", "bench")
-LIMEN = os.environ.get("LIMEN") or os.path.join(ROOT, "_build", "default", "bin", "main.exe")
+LIMEN = os.environ.get("LIMEN") or os.path.join(ROOT, "_build", "limen")
 
 # where each language's sources are inside a project, its entry, and the
 # file whose `// edit-here` line an incremental build changes

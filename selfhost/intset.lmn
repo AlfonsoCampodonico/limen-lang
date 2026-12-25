@@ -1,8 +1,7 @@
 // Sets of variable ids, as sorted lists without repeats: what the
-// ownership pass and the IR optimizations keep their liveness in, where the
-// OCaml compiler uses Set.Make(Int). Listing a set gives its ids in
-// increasing order, as OCaml's S.elements does, which decides the order
-// of the drops the ownership pass writes.
+// ownership pass and the IR optimizations keep their liveness in. Listing a
+// set gives its ids in increasing order, which decides the order of the drops
+// the ownership pass writes.
 
 pub fn empty() -> List[Int] {
     []

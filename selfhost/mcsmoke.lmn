@@ -3,12 +3,13 @@
 //
 //   limen run selfhost/mcsmoke.lmn --grant fs=DIR -- OUT.o
 use elf
+use little
 use obj
 use x64
 
 fn main(root: Root) -> Int {
     let args = root.args()
-    let mut o = obj.new()
+    let mut o = obj.new("Linux x86_64")
     let rbp = x64.rbp()
     let rax = x64.rax()
     let rcx = x64.rcx()
@@ -82,11 +83,11 @@ fn main(root: Root) -> Int {
     // a pointer in data: mc_msg_ptr = &.Lmsg
     obj.align(mut o.data, 8)
     let p = o.data.len()
-    x64.u64(mut o.data, 0)
+    little.u64(mut o.data, 0)
     obj.reloc(mut o, obj.data(), p, lbl, obj.abs64(), 0)
     let _ = obj.define(mut o, "mc_msg_ptr", obj.data(), p, 8, true, false)
 
-    let out = elf.write(elf.x86_64(), o)
+    let out = elf.write(o)
     match root.fs.write(args[0], out.to_str()) {
         Ok(_) => 0,
         Err(e) => {

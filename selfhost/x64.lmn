@@ -7,6 +7,7 @@
 // The encoder knows nothing of symbols: an instruction that refers to one
 // (`call_rel`, `lea_rip`) returns where its 32-bit field is, and the
 // object writer records the relocation.
+use little
 
 pub fn rax() -> Int { 0 }
 
@@ -38,8 +39,6 @@ pub fn int_args() -> List[Int] {
 }
 
 // Condition codes, as the low nibble of `jcc` and `setcc`.
-pub fn cc_o() -> Int { 0 }
-
 pub fn cc_no() -> Int { 1 }
 
 pub fn cc_b() -> Int { 2 }
@@ -56,8 +55,6 @@ pub fn cc_a() -> Int { 7 }
 
 pub fn cc_p() -> Int { 10 }
 
-pub fn cc_np() -> Int { 11 }
-
 pub fn cc_l() -> Int { 12 }
 
 pub fn cc_ge() -> Int { 13 }
@@ -67,27 +64,6 @@ pub fn cc_le() -> Int { 14 }
 pub fn cc_g() -> Int { 15 }
 
 // ---------- bytes ----------
-
-pub fn u8(mut b: Bytes, x: Int) {
-    b.push(x & 255)
-}
-
-pub fn u16(mut b: Bytes, x: Int) {
-    b.push(x & 255)
-    b.push((x >> 8) & 255)
-}
-
-pub fn u32(mut b: Bytes, x: Int) {
-    b.push(x & 255)
-    b.push((x >> 8) & 255)
-    b.push((x >> 16) & 255)
-    b.push((x >> 24) & 255)
-}
-
-pub fn u64(mut b: Bytes, x: Int) {
-    u32(mut b, x & 4294967295)
-    u32(mut b, (x >> 32) & 4294967295)
-}
 
 // Overwrite the 32 bits at `at` (a jump's displacement, once its target
 // is known).
@@ -116,12 +92,12 @@ fn rex(mut b: Bytes, w: Bool, reg: Int, rm: Int, byte_regs: Bool) {
         r = r | 1
     }
     if r != 0 || (byte_regs && (reg >= 4 || rm >= 4)) {
-        u8(mut b, 64 | r)
+        little.u8(mut b, 64 | r)
     }
 }
 
 fn modrm(mut b: Bytes, md: Int, reg: Int, rm: Int) {
-    u8(mut b, (md << 6) | ((reg & 7) << 3) | (rm & 7))
+    little.u8(mut b, (md << 6) | ((reg & 7) << 3) | (rm & 7))
 }
 
 fn fits8(x: Int) -> Bool {
@@ -134,14 +110,14 @@ fn mem(mut b: Bytes, reg: Int, base: Int, disp: Int) {
     let near = fits8(disp)
     modrm(mut b, if near { 1 } else { 2 }, reg, base)
     if (base & 7) == 4 {
-        u8(mut b, 36)
+        little.u8(mut b, 36)
     }
-    if near { u8(mut b, disp) } else { u32(mut b, disp) }
+    if near { little.u8(mut b, disp) } else { little.u32(mut b, disp) }
 }
 
 fn ops(mut b: Bytes, xs: List[Int]) {
     for x in xs {
-        u8(mut b, x)
+        little.u8(mut b, x)
     }
 }
 
@@ -166,13 +142,13 @@ fn rm_index(mut b: Bytes, prefix: List[Int], w: Bool, op: List[Int], reg: Int, b
     ops(mut b, prefix)
     let r = (if w { 8 } else { 0 }) | (if reg >= 8 { 4 } else { 0 }) | (if index >= 8 { 2 } else { 0 }) | (if base >= 8 { 1 } else { 0 })
     if r != 0 || byte_regs && reg >= 4 {
-        u8(mut b, 64 | r)
+        little.u8(mut b, 64 | r)
     }
     ops(mut b, op)
     let near = fits8(disp)
     modrm(mut b, if near { 1 } else { 2 }, reg, 4)
-    u8(mut b, (log << 6) | ((index & 7) << 3) | (base & 7))
-    if near { u8(mut b, disp) } else { u32(mut b, disp) }
+    little.u8(mut b, (log << 6) | ((index & 7) << 3) | (base & 7))
+    if near { little.u8(mut b, disp) } else { little.u32(mut b, disp) }
 }
 
 // ---------- moves ----------
@@ -230,17 +206,17 @@ pub fn mov_imm(mut b: Bytes, dst: Int, x: Int) {
     if x >= 0 && x <= 4294967295 {
         // mov r32, imm32 zero-extends
         rex(mut b, false, 0, dst, false)
-        u8(mut b, 184 + (dst & 7))
-        u32(mut b, x)
+        little.u8(mut b, 184 + (dst & 7))
+        little.u32(mut b, x)
     } else if fits32(x) {
         rex(mut b, true, 0, dst, false)
-        u8(mut b, 199)
+        little.u8(mut b, 199)
         modrm(mut b, 3, 0, dst)
-        u32(mut b, x)
+        little.u32(mut b, x)
     } else {
         rex(mut b, true, 0, dst, false)
-        u8(mut b, 184 + (dst & 7))
-        u64(mut b, x)
+        little.u8(mut b, 184 + (dst & 7))
+        little.u64(mut b, x)
     }
 }
 
@@ -253,10 +229,10 @@ pub fn lea(mut b: Bytes, dst: Int, base: Int, disp: Int) {
 // the displacement is, for an R_X86_64_PC32 relocation with addend -4.
 pub fn lea_rip(mut b: Bytes, dst: Int) -> Int {
     rex(mut b, true, dst, 0, false)
-    u8(mut b, 141)
+    little.u8(mut b, 141)
     modrm(mut b, 0, dst, 5)
     let at = b.len()
-    u32(mut b, 0)
+    little.u32(mut b, 0)
     at
 }
 
@@ -279,33 +255,28 @@ pub fn alu(mut b: Bytes, op: Int, dst: Int, src: Int) {
     rm_reg(mut b, [], true, [op], src, dst, false)
 }
 
-// The same on the low 32 bits (for UInt32 and smaller), zeroing the rest.
-pub fn alu32(mut b: Bytes, op: Int, dst: Int, src: Int) {
-    rm_reg(mut b, [], false, [op], src, dst, false)
-}
-
 // dst = dst + x, for a constant
 pub fn add_imm(mut b: Bytes, dst: Int, x: Int) {
     rex(mut b, true, 0, dst, false)
-    u8(mut b, 129)
+    little.u8(mut b, 129)
     modrm(mut b, 3, 0, dst)
-    u32(mut b, x)
+    little.u32(mut b, x)
 }
 
 // dst = dst - x, for a constant
 pub fn sub_imm(mut b: Bytes, dst: Int, x: Int) {
     rex(mut b, true, 0, dst, false)
-    u8(mut b, 129)
+    little.u8(mut b, 129)
     modrm(mut b, 3, 5, dst)
-    u32(mut b, x)
+    little.u32(mut b, x)
 }
 
 // compare dst with a constant
 pub fn cmp_imm(mut b: Bytes, dst: Int, x: Int) {
     rex(mut b, true, 0, dst, false)
-    u8(mut b, 129)
+    little.u8(mut b, 129)
     modrm(mut b, 3, 7, dst)
-    u32(mut b, x)
+    little.u32(mut b, x)
 }
 
 // dst = dst * src (signed; OF set on overflow)
@@ -330,10 +301,6 @@ pub fn udiv(mut b: Bytes, src: Int) {
 
 pub fn neg(mut b: Bytes, dst: Int) {
     rm_reg(mut b, [], true, [247], 3, dst, false)
-}
-
-pub fn bit_not(mut b: Bytes, dst: Int) {
-    rm_reg(mut b, [], true, [247], 2, dst, false)
 }
 
 // Shifts of dst by cl: 4 shl, 5 shr, 7 sar.
@@ -365,13 +332,13 @@ pub fn alu_imm(mut b: Bytes, op: Int, dst: Int, x: Int) {
     let ext = op >> 3
     rex(mut b, true, 0, dst, false)
     if fits8(x) {
-        u8(mut b, 131)
+        little.u8(mut b, 131)
         modrm(mut b, 3, ext, dst)
-        u8(mut b, x)
+        little.u8(mut b, x)
     } else {
-        u8(mut b, 129)
+        little.u8(mut b, 129)
         modrm(mut b, 3, ext, dst)
-        u32(mut b, x)
+        little.u32(mut b, x)
     }
 }
 
@@ -383,33 +350,33 @@ pub fn alu_mem(mut b: Bytes, op: Int, dst: Int, base: Int, disp: Int) {
 // Compare the `size` bytes at [base + disp] with a constant.
 pub fn cmp_mem_imm(mut b: Bytes, base: Int, disp: Int, size: Int, x: Int) {
     if size == 2 {
-        u8(mut b, 102)
+        little.u8(mut b, 102)
     }
     rex(mut b, size == 8, 0, base, false)
     let near = fits8(x)
-    u8(mut b, if size == 1 { 128 } else if near { 131 } else { 129 })
+    little.u8(mut b, if size == 1 { 128 } else if near { 131 } else { 129 })
     mem(mut b, 7, base, disp)
     if size == 1 || near {
-        u8(mut b, x)
+        little.u8(mut b, x)
     } else if size == 2 {
-        u16(mut b, x)
+        little.u16(mut b, x)
     } else {
-        u32(mut b, x)
+        little.u32(mut b, x)
     }
 }
 
 // add qword [base + disp], x (of 8 bits)
 pub fn add_mem_imm8(mut b: Bytes, base: Int, disp: Int, x: Int) {
     rex(mut b, true, 0, base, false)
-    u8(mut b, 131)
+    little.u8(mut b, 131)
     mem(mut b, 0, base, disp)
-    u8(mut b, x)
+    little.u8(mut b, x)
 }
 
 // dst = src * x, for a constant of 32 bits
 pub fn imul_imm(mut b: Bytes, dst: Int, src: Int, x: Int) {
     rm_reg(mut b, [], true, [if fits8(x) { 107 } else { 105 }], dst, src, false)
-    if fits8(x) { u8(mut b, x) } else { u32(mut b, x) }
+    if fits8(x) { little.u8(mut b, x) } else { little.u32(mut b, x) }
 }
 
 // rdx:rax = rax * src, signed
@@ -420,7 +387,7 @@ pub fn imul_wide(mut b: Bytes, src: Int) {
 // A shift of dst by a constant: 4 shl, 5 shr, 7 sar.
 pub fn shift_imm(mut b: Bytes, kind: Int, dst: Int, n: Int) {
     rm_reg(mut b, [], true, [193], kind, dst, false)
-    u8(mut b, n)
+    little.u8(mut b, n)
 }
 
 // dst = the low `size` bytes of src, sign- or zero-extended
@@ -441,11 +408,11 @@ pub fn extend(mut b: Bytes, dst: Int, src: Int, size: Int, signed: Bool) {
 // dst = base + (index << log); the index is not rsp
 pub fn lea_index(mut b: Bytes, dst: Int, base: Int, index: Int, log: Int) {
     let r = 72 | (if dst >= 8 { 4 } else { 0 }) | (if index >= 8 { 2 } else { 0 }) | (if base >= 8 { 1 } else { 0 })
-    u8(mut b, r)
-    u8(mut b, 141)
+    little.u8(mut b, r)
+    little.u8(mut b, 141)
     modrm(mut b, 1, dst, 4)
-    u8(mut b, (log << 6) | ((index & 7) << 3) | (base & 7))
-    u8(mut b, 0)
+    little.u8(mut b, (log << 6) | ((index & 7) << 3) | (base & 7))
+    little.u8(mut b, 0)
 }
 
 // ---------- floats ----------
@@ -453,11 +420,6 @@ pub fn lea_index(mut b: Bytes, dst: Int, base: Int, index: Int, log: Int) {
 // The same for either size: 8 bytes (sd) or 4 (ss).
 pub fn fop_n(mut b: Bytes, op: Int, x: Int, y: Int, size: Int) {
     rm_reg(mut b, [if size == 8 { 242 } else { 243 }], false, [15, op], x, y, false)
-}
-
-// x op= the float at [base + disp]
-pub fn fop_mem(mut b: Bytes, op: Int, x: Int, base: Int, disp: Int, size: Int) {
-    rm_mem(mut b, [if size == 8 { 242 } else { 243 }], false, [15, op], x, base, disp, false)
 }
 
 pub fn op_fsqrt() -> Int { 81 }
@@ -552,32 +514,22 @@ pub fn movq_from_x(mut b: Bytes, r: Int, x: Int) {
     rm_reg(mut b, [102], true, [15, 126], x, r, false)
 }
 
-// xmm = (double) r
-pub fn cvtsi2sd(mut b: Bytes, x: Int, r: Int) {
-    rm_reg(mut b, [242], true, [15, 42], x, r, false)
-}
-
-// r = (int64) xmm, truncated
-pub fn cvttsd2si(mut b: Bytes, r: Int, x: Int) {
-    rm_reg(mut b, [242], true, [15, 44], r, x, false)
-}
-
 // ---------- control ----------
 
 // A jump or call with a 32-bit displacement: returns where the
 // displacement is. Relative to the end of the instruction, which is that
 // place plus 4.
 pub fn jmp(mut b: Bytes) -> Int {
-    u8(mut b, 233)
+    little.u8(mut b, 233)
     let at = b.len()
-    u32(mut b, 0)
+    little.u32(mut b, 0)
     at
 }
 
 pub fn jcc(mut b: Bytes, cc: Int) -> Int {
     ops(mut b, [15, 128 + cc])
     let at = b.len()
-    u32(mut b, 0)
+    little.u32(mut b, 0)
     at
 }
 
@@ -588,9 +540,9 @@ pub fn bind(mut b: Bytes, at: Int, target: Int) {
 
 // call rel32: R_X86_64_PLT32 with addend -4 at the returned place.
 pub fn call_rel(mut b: Bytes) -> Int {
-    u8(mut b, 232)
+    little.u8(mut b, 232)
     let at = b.len()
-    u32(mut b, 0)
+    little.u32(mut b, 0)
     at
 }
 
@@ -601,13 +553,13 @@ pub fn call_reg(mut b: Bytes, r: Int) {
 
 // Copy rcx words from [rsi] to [rdi].
 pub fn rep_movsq(mut b: Bytes) {
-    u8(mut b, 243)
-    u8(mut b, 72)
-    u8(mut b, 165)
+    little.u8(mut b, 243)
+    little.u8(mut b, 72)
+    little.u8(mut b, 165)
 }
 
 pub fn ret(mut b: Bytes) {
-    u8(mut b, 195)
+    little.u8(mut b, 195)
 }
 
 pub fn ud2(mut b: Bytes) {
@@ -618,38 +570,38 @@ pub fn ud2(mut b: Bytes) {
 // rsp, frame. 1 + 3 + 7 bytes, which the unwind table's instructions
 // count on (elf.eh_frame).
 pub fn prologue(mut b: Bytes, frame: Int) {
-    u8(mut b, 85)
+    little.u8(mut b, 85)
     ops(mut b, [72, 137, 229])
     rex(mut b, true, 0, 4, false)
-    u8(mut b, 129)
+    little.u8(mut b, 129)
     modrm(mut b, 3, 5, 4)
-    u32(mut b, frame)
+    little.u32(mut b, frame)
 }
 
 // sub rsp, imm32 (0 until patched): returns the imm32's place
 pub fn sub_rsp32(mut b: Bytes) -> Int {
     rex(mut b, true, 0, 4, false)
-    u8(mut b, 129)
+    little.u8(mut b, 129)
     modrm(mut b, 3, 5, 4)
     let at = b.len()
-    u32(mut b, 0)
+    little.u32(mut b, 0)
     at
 }
 
 // leave; ret
 pub fn epilogue(mut b: Bytes) {
-    u8(mut b, 201)
-    u8(mut b, 195)
+    little.u8(mut b, 201)
+    little.u8(mut b, 195)
 }
 
 // dst = the 64 bits at a symbol's place: `mov dst, [rip + disp32]`, for a
 // GOT entry (R_X86_64_REX_GOTPCRELX, addend -4, at the returned place).
 pub fn load_rip(mut b: Bytes, dst: Int) -> Int {
     rex(mut b, true, dst, 0, false)
-    u8(mut b, 139)
+    little.u8(mut b, 139)
     modrm(mut b, 0, dst, 5)
     let at = b.len()
-    u32(mut b, 0)
+    little.u32(mut b, 0)
     at
 }
 
@@ -679,17 +631,17 @@ pub fn store_f_index(mut b: Bytes, base: Int, index: Int, log: Int, disp: Int, x
 // the `size` bytes at [base + disp] = a constant (of 32 bits)
 pub fn store_imm(mut b: Bytes, base: Int, disp: Int, x: Int, size: Int) {
     if size == 2 {
-        u8(mut b, 102)
+        little.u8(mut b, 102)
     }
     rex(mut b, size == 8, 0, base, false)
-    u8(mut b, if size == 1 { 198 } else { 199 })
+    little.u8(mut b, if size == 1 { 198 } else { 199 })
     mem(mut b, 0, base, disp)
     if size == 1 {
-        u8(mut b, x)
+        little.u8(mut b, x)
     } else if size == 2 {
-        u16(mut b, x)
+        little.u16(mut b, x)
     } else {
-        u32(mut b, x)
+        little.u32(mut b, x)
     }
 }
 
@@ -697,5 +649,5 @@ pub fn store_imm(mut b: Bytes, base: Int, disp: Int, x: Int, size: Int) {
 // on the bits in rax)
 pub fn sign_bit(mut b: Bytes, kind: Int, r: Int, bit: Int) {
     rm_reg(mut b, [], true, [15, 186], kind, r, false)
-    u8(mut b, bit)
+    little.u8(mut b, bit)
 }

@@ -39,7 +39,7 @@ python3 bench/suite/runtime.py     # json and http run time (needs wrk, taskset,
 python3 bench/compare.py           # compute benchmarks, with C too
 ```
 
-They need `dune build` first, plus Go, Rust with Cargo, and a C compiler.
+They need `sh bootstrap/build.sh` first, plus Go, Rust with Cargo, and a C compiler.
 `LIMEN=path` runs them with another `limen`. Results go to
 `_build/bench/*.json`.
 

@@ -146,10 +146,7 @@ fn written(f: lir.Fun, i: lir.Ins, mut out: List[Int]) {
     match i.op {
         OCall | OEntry => {
             for p in f.calls[i.e].rets {
-                match p.src {
-                    SReg(v) => out.push(v),
-                    _ => {},
-                }
+                if let SReg(v) = p.src { out.push(v) }
             }
         },
         _ => if i.d >= 0 {
@@ -370,11 +367,8 @@ fn constant(self: Tidy, v: Int) -> Option[Int] {
 fn folded(self: Tidy, i: lir.Ins) -> lir.Ins {
     match i.op {
         OAlu | OMul if i.b >= 0 => {
-            match self.constant(i.b) {
-                Some(c) if x64.fits32(c) => {
-                    return { i with b: -1, x: c }
-                },
-                _ => {},
+            if let Some(c) = self.constant(i.b) && x64.fits32(c) {
+                return { i with b: -1, x: c }
             }
             match self.constant(i.a) {
                 Some(c) if x64.fits32(c) && (i.op == OMul || i.k != x64.op_sub()) => { i with a: i.b, b: -1, x: c },
@@ -406,11 +400,8 @@ fn folded(self: Tidy, i: lir.Ins) -> lir.Ins {
                 return i
             }
             if i.z == 0 {
-                match self.constant(i.b) {
-                    Some(c) if x64.fits32(c) => {
-                        return { i with b: -1, x: c, z: 1 }
-                    },
-                    _ => {},
+                if let Some(c) = self.constant(i.b) && x64.fits32(c) {
+                    return { i with b: -1, x: c, z: 1 }
                 }
             }
             i
@@ -425,8 +416,8 @@ fn decided(self: Tidy, i: lir.Ins) -> Option[Bool] {
         return None
     }
     if i.z == 1 {
-        match self.constant(i.a) {
-            Some(c) => match i.k {
+        if let Some(c) = self.constant(i.a) {
+            match i.k {
                 4 => {
                     return Some(c == i.x)
                 },
@@ -446,8 +437,7 @@ fn decided(self: Tidy, i: lir.Ins) -> Option[Bool] {
                     return Some(c > i.x)
                 },
                 _ => {},
-            },
-            None => {},
+            }
         }
     }
     let (a, b) = (self.of(i.a), if i.z == 3 { i.c } else { self.of(i.b) })
@@ -570,10 +560,7 @@ fn vecs(mut f: lir.Fun) {
     }
     for c in f.calls {
         for a in c.args + c.rets {
-            match a.src {
-                SAt(s, _) => count(mut uses, -2 - s),
-                _ => {},
-            }
+            if let SAt(s, _) = a.src { count(mut uses, -2 - s) }
         }
         for k in c.kept {
             count(mut uses, -2 - k.at)
@@ -759,13 +746,10 @@ fn step(mut self: Tidy, mut f: lir.Fun, i: lir.Ins, to: List[Int], copy_of: List
             self.out.push(i)
             let c = f.calls[i.e]
             for p in c.rets {
-                match p.src {
-                    SReg(v) => {
-                        let number = self.next
-                        self.next = self.next + 1
-                        self.wrote(v, number)
-                    },
-                    _ => {},
+                if let SReg(v) = p.src {
+                    let number = self.next
+                    self.next = self.next + 1
+                    self.wrote(v, number)
                 }
             }
             if i.op == ORet || c.ends {
@@ -835,17 +819,14 @@ fn step(mut self: Tidy, mut f: lir.Fun, i: lir.Ins, to: List[Int], copy_of: List
 // An instruction that makes d from its operands, and from memory.
 fn make(mut self: Tidy, i: lir.Ins) {
     if i.op == OSetIf {
-        match self.decided(i) {
-            Some(b) => {
-                let c = { lir.ins(OConst) with d: i.d, x: if b { 1 } else { 0 } }
-                self.out.push(c)
-                let number = self.next
-                self.next = self.next + 1
-                self.wrote(i.d, number)
-                self.constants[number] = c.x
-                return
-            },
-            None => {},
+        if let Some(b) = self.decided(i) {
+            let c = { lir.ins(OConst) with d: i.d, x: if b { 1 } else { 0 } }
+            self.out.push(c)
+            let number = self.next
+            self.next = self.next + 1
+            self.wrote(i.d, number)
+            self.constants[number] = c.x
+            return
         }
     }
     let o = code(i.op) + if i.op == OSetIf { 1000 * (i.k + 1) } else { 0 }

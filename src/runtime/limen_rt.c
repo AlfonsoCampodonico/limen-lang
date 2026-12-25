@@ -805,7 +805,7 @@ W_RT void w_leakcheck(void) {
   if (check) fprintf(stderr, "limen-leakcheck: %lld live\n", (long long)w_live());
 }
 /* `limen test --coverage`: the test binary marks where each statement it
-   runs starts (cgen.ml), as hit[i] for the place at[2i] (a file in files)
+   runs starts (selfhost/cgen.lmn), as hit[i] for the place at[2i] (a file in files)
    and at[2i+1] (an offset in it), and says which ran on stderr at exit,
    one `limen-coverage: OFFSET FILE` line each. A panic exits too. */
 static const char *const *w_cov_files;
@@ -868,7 +868,7 @@ __attribute__((noreturn)) W_RT void w_panic_c(const char *msg, const char *where
 }
 /* A cancelled task stops at a wait: unwind like a panic. A `catch` on the
    way frees what it owns and passes the cancellation on (see Catch in
-   cgen.ml), so only the task's own boundary ends it. Tasks always have a
+   selfhost/cgen.lmn), so only the task's own boundary ends it. Tasks always have a
    boundary, and only tasks are cancelled. */
 __attribute__((noreturn)) W_RT void w_cancel_unwind(void) {
   WCatch **slot = w_catch_slot();
@@ -2416,13 +2416,10 @@ W_RT void w_usage(const char *m) {
 /* Built with -DLIMEN_TOOL (dev/compiler-c.sh bin), the program is `limen`
    itself, the compiler written in Limen: it reads every argument as its
    own (root.args()), holds every file, variable, program and host (fs=/,
-   env=*, exec=*, net=*: `limen repl` hands on what it is granted) without the operating-system sandbox, as the compiler that
-   ships with Limen did when the OCaml `limen` started it, and finds the
+   env=*, exec=*, net=*: `limen repl` hands on what it is granted) without the operating-system sandbox, and finds the
    working directory in PWD, set here from getcwd. git never stops to ask
-   for a password, and LIMEN_BIN names this executable, for `limen lsp`
-   with LIMEN_LSP=ocaml (limen-lsp beside it) and the programs the MCP
-   server runs. That server
-   sets LIMEN_NEW_SESSION for them: a session of its own puts everything this
+   for a password, and LIMEN_BIN names this executable, for the programs
+   the MCP server runs. That server sets LIMEN_NEW_SESSION for them: a session of its own puts everything this
    process starts in one process group, which the time limit stops whole. */
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
@@ -2937,8 +2934,7 @@ W_RT WCap *Cap_net_only(WCap *n, WStr *req_s) {
 
 /* Strict URL check, so the host we allow is the host we connect to:
    http or https only; no userinfo (`@`); host made of [A-Za-z0-9.-];
-   port plain digits in 1..65535; no spaces or control characters anywhere.
-   Mirrors Caps.parse_url in the interpreter. */
+   port plain digits in 1..65535; no spaces or control characters anywhere. */
 W_RT int parse_url(const char *u, char *host, size_t hn, int *port, int *is_https, const char **path, char *err, size_t en) {
   for (const unsigned char *k = (const unsigned char *)u; *k; k++)
     if (*k <= 0x20 || *k >= 0x7f) { snprintf(err, en, "URL contains spaces or non-ASCII characters"); return 0; }
@@ -4037,6 +4033,14 @@ int w_main_done;
    8 MB, as a thread gets, holds a compiler pass over a match of thousands
    of arms (an `else if` chain as deep as it is long) */
 size_t w_stack_size = (size_t)8 * 1024 * 1024;
+/* What a task of `limen` itself gets: its passes recurse once per link of a
+   chain (`x.f().g()`), which may have 50,000, so a task gets as much as main
+   does. Such a stack is mapped for its task alone, not kept for the next */
+#ifdef LIMEN_TOOL
+static size_t w_task_stack = (size_t)1 << 30;
+#else
+#define w_task_stack w_stack_size
+#endif
 
 /* A fiber may resume on another thread, so the worker is never cached
    across a switch: always read it through this function. */
@@ -5068,6 +5072,9 @@ W_RT void w_run(void (*entry)(void *), void *arg) {
 static void w_run_here(void (*entry)(void *), void *arg) {
   const char *e = getenv("LIMEN_STACK_KB");
   if (e && atol(e) > 0) w_stack_size = (size_t)atol(e) * 1024;
+#ifdef LIMEN_TOOL
+  if (e && atol(e) > 0) w_task_stack = w_stack_size;
+#endif
 #ifdef __linux__
   /* for the tests: protect the guards of N stacks, as on a Linux before 6.13 */
   e = getenv("LIMEN_STACK_GUARDS");
@@ -5781,7 +5788,7 @@ W_RT void w_task_entry(void *p) {
 /* The fiber of a task a worker has taken off a queue. */
 static WFiber *w_task_start(WFiber *p) {
   WTask *t = (WTask *)p;
-  WFiber *f = w_fiber_new(w_task_entry, t, w_stack_size);
+  WFiber *f = w_fiber_new(w_task_entry, t, w_task_stack);
   f->out = t->linked ? &t->out : t->g->parent;
   __atomic_store_n(&t->f, f, __ATOMIC_SEQ_CST);
   if (__atomic_load_n(&t->g->cancelled, __ATOMIC_SEQ_CST)) __atomic_store_n(&f->cancelled, 1, __ATOMIC_RELEASE);
@@ -9553,7 +9560,7 @@ W_RT void w_shared_change(void *out, WShared *s, WClo *fn, const WElem *e, void 
   u = NULL;
   if (e->drop) e->drop(old);
 }
-/* Callbacks from C (see ffi_callback_def in cgen.ml). C may call one only
+/* Callbacks from C (see ffi_callback_def in selfhost/cgen.lmn). C may call one only
    during its foreign call, on the same thread: that is the calling task's
    fiber, which the callback runs on. A thread Limen did not start has none. */
 W_RT WFiber *w_cb_fiber(const char *where) {

@@ -1,15 +1,14 @@
 // `limen lsp`: the language server, on stdin and stdout with LSP's
-// framing (a `Content-Length` header, a blank line, the JSON), as
-// src/lsp.ml has it: diagnostics, lints, hover (types and doc comments),
-// go to definition, find references, rename, completion, quick fixes from
-// the checker's fixes, document symbols and semantic tokens. Definitions,
-// references and rename work across the modules the open file uses
-// (selfhost/refs.lmn). Other open documents are read from the editor, not
-// from the disk. Positions: LSP lines and characters are mapped to byte
-// offsets, which is exact for ASCII source.
-// Lints are selfhost/lint.lmn's, run here when the editor's text is the
-// saved file's: on opening and saving. An edit withdraws them, since
-// their places would be wrong, until the next save.
+// framing (a `Content-Length` header, a blank line, the JSON): diagnostics,
+// lints, hover (types and doc comments), go to definition, find references,
+// rename, completion, quick fixes from the checker's fixes, document symbols
+// and semantic tokens. Definitions, references and rename work across the
+// modules the open file uses (selfhost/refs.lmn). Other open documents are
+// read from the editor, not from the disk. Positions: LSP lines and
+// characters are mapped to byte offsets, which is exact for ASCII source.
+// Lints are selfhost/lint.lmn's, run here when the editor's text is the saved
+// file's: on opening and saving. An edit withdraws them, since their places
+// would be wrong, until the next save.
 use ast
 use builtins
 use consts
@@ -25,6 +24,7 @@ use lexer
 use lint
 use loader
 use mcp
+use naming
 use parser
 use phases
 use paths
@@ -60,7 +60,7 @@ struct Analysis {
 }
 
 // A document as last checked. `a` checks the bodies of the document's
-// own file only (typecheck.check_file), which is what its diagnostics,
+// own file only (typecheck.How.only), which is what its diagnostics,
 // hovers and tokens need, and is done on every change; `whole` checks the
 // whole program, for what reaches into the other files (references,
 // rename, lints), and is done when one asks. `diags` are those in the
@@ -117,28 +117,6 @@ fn at_path(j: mcp.J, keys: List[Str]) -> mcp.J {
         v = mcp.member(k, v)
     }
     v
-}
-
-fn str_of(j: mcp.J) -> Str {
-    match j {
-        JStr(s) => s,
-        _ => "",
-    }
-}
-
-fn int_of(j: mcp.J) -> Int {
-    match j {
-        JInt(k) => k,
-        JFloat(f) => f.to_int(),
-        _ => 0,
-    }
-}
-
-fn is_null(j: mcp.J) -> Bool {
-    match j {
-        JNull => true,
-        _ => false,
-    }
 }
 
 // ---------- positions ----------
@@ -264,12 +242,12 @@ fn analyze(sv: Server, st: State, path: Str, text: Str, overlay: Map[Str, Str], 
     let var = |name: Str| sv.env.get(name) ?? ""
     // the packages come from limen.lock and the cache: nothing is fetched
     let git = gitdeps.Git { exec: sv.exec, rand: sv.rand, limen_cache: var("LIMEN_CACHE"), xdg_cache_home: var("XDG_CACHE_HOME"), home: var("HOME"), write_lock: false, offline: true }
-    let p = loader.load_overlay(sv.fs, std, sv.place, path, text, Some(git), overlay, loader.Cache { parses: st.parses, renamed: st.renamed.get(path) }, sv.tm)
+    let p = loader.load(sv.fs, std, sv.place, path, { loader.plain() with git: Some(git), tm: sv.tm, text: Some(text), overlay, cache: Some(loader.Cache { parses: st.parses, renamed: st.renamed.get(path) }) })
     if !p.diags.is_empty() {
         // packages that cannot be had (limen.toml, a fetch, limen.lock):
         // said where a module that is then not found is used
         let here = if p.diags.all(|d| d.span.file != 0) {
-            let bare = loader.load_unpackaged(sv.fs, std, sv.place, path, text, overlay).diags.filter(|d| d.span.file == 0)
+            let bare = loader.load(sv.fs, std, sv.place, path, { loader.plain() with text: Some(text), overlay, packages: false }).diags.filter(|d| d.span.file == 0)
             if bare.any(|d| d.code == "E0401") {
                 bare.map(|d| if d.code == "E0401" { { p.diags[0] with span: d.span } } else { d })
             } else { [] }
@@ -278,8 +256,7 @@ fn analyze(sv: Server, st: State, path: Str, text: Str, overlay: Map[Str, Str], 
         }
         return Analysis { loaded: None, checked: None, program: None, all: p.diags + here, files: p.files, cache: p.cache }
     }
-    let outside = p.packages.map(|x| x.0)
-    let c = if whole { typecheck.check_program(p.items, p.files, p.next_id, methods, p.forwarders, outside) } else { typecheck.check_file(sv.tm, p.items, p.files, p.next_id, methods, p.forwarders, outside, 0) }
+    let c = typecheck.check(p, methods, { typecheck.everything() with tm: sv.tm, tasks: true, only: if whole { None } else { Some(0) } })
     let files = p.files + [diag.Source { path: prelude.file_name(), text: prelude.text() }, diag.Source { path: prelude.methods_name(), text: methods }, diag.Source { path: "<std>/limen.toml", text: std.get("limen.toml") ?? "" }]
     // the methods struct embedding added are not the program's names
     let own = c.items.filter(|it| match it {
@@ -293,11 +270,8 @@ fn analyze(sv: Server, st: State, path: Str, text: Str, overlay: Map[Str, Str], 
 // What an analysis of the document at `path` leaves for the next.
 fn keep(mut st: State, path: Str, c: loader.Cache) {
     st.parses = st.parses.merge(c.parses)
-    match c.renamed {
-        Some(r) => {
-            st.renamed[path] = r
-        },
-        None => {},
+    if let Some(r) = c.renamed {
+        st.renamed[path] = r
     }
 }
 
@@ -570,12 +544,7 @@ fn symbol_hover(d: Doc, occs: List[refs.Occ], off: Int) -> Option[(ast.Span, Str
             return None
         },
     }
-    let def = match refs.definition(occs, o.key) {
-        Some(def) => def,
-        None => {
-            return None
-        },
-    }
+    let def = refs.definition(occs, o.key)?
     let (items, st) = match d.a.program {
         Some(p) => (p.items, p.state),
         None => {
@@ -772,10 +741,7 @@ fn general_completions(sv: Server, st: State, d: Doc, off: Int) -> List[mcp.J] {
             }
             let mut blocks = [f.body]
             for e in hover.exprs(f.body) {
-                match e.desc {
-                    EBlock(b) | EIf(_, b, _) | EGroup(_, _, _, b) => blocks.push(b),
-                    _ => {},
-                }
+                if let EBlock(b) | EIf(_, b, _) | EGroup(_, _, _, b) = e.desc { blocks.push(b) }
             }
             for b in blocks {
                 for (n, t) in lets(b, off, show) {
@@ -802,10 +768,6 @@ fn general_completions(sv: Server, st: State, d: Doc, off: Int) -> List[mcp.J] {
     ]
 }
 
-fn is_ident_byte(c: Int) -> Bool {
-    (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95
-}
-
 // The modules the file names with `use`: the name it uses each by, and
 // its path (`use util/strings as s` is ("s", "util/strings")).
 fn use_paths(text: Str) -> List[(Str, Str)] {
@@ -818,7 +780,7 @@ fn use_paths(text: Str) -> List[(Str, Str)] {
         let r = l.slice(4, l.len()).trim()
         let bs = r.bytes()
         let mut n = 0
-        while n < bs.len() && (is_ident_byte(bs[n]) || bs[n] == 47) {
+        while n < bs.len() && (naming.in_name(bs[n]) || bs[n] == 47) {
             n = n + 1
         }
         if n == 0 {
@@ -827,7 +789,7 @@ fn use_paths(text: Str) -> List[(Str, Str)] {
         let p = r.slice(0, n)
         let words = r.slice(n, r.len()).trim().split(" ").filter(|w| w != "")
         let alias = match words {
-            ["as", a, ..] if a.bytes().all(is_ident_byte) => Some(a),
+            ["as", a, ..] if a.bytes().all(naming.in_name) => Some(a),
             _ => None,
         }
         out.push((ast.Use { path: p, alias, span: ast.Span { file: 0, lo: 0, hi: 0 } }.name(), p))
@@ -850,11 +812,8 @@ fn module_completions(sv: Server, st: State, d: Doc, name: Str) -> Option[List[m
             return Some([])
         },
     }
-    let f = match parser.parse_file(src, 0, 1) {
-        Ok((f, _)) => f,
-        Err(_) => {
-            return Some([])
-        },
+    let Ok((f, _)) = parser.parse_file(src, 0, 1) else {
+        return Some([])
     }
     let documented = |kind: Int, label: Str, detail: Str, sp: ast.Span| {
         let dc = doc.fenced(doc.doc_above(src, src.bytes(), sp.lo))
@@ -885,18 +844,12 @@ fn module_completions(sv: Server, st: State, d: Doc, name: Str) -> Option[List[m
 // standard library's.
 fn module_text(sv: Server, st: State, d: Doc, mpath: Str) -> Option[Str] {
     let named = |f: diag.Source| f.path.ends_with("/" + mpath + ".lmn") || f.path == mpath + ".lmn"
-    match (d.a.files + d.known).find(named) {
-        Some(f) => {
-            return Some(f.text)
-        },
-        None => {},
+    if let Some(f) = (d.a.files + d.known).find(named) {
+        return Some(f.text)
     }
     let beside = paths.concat(paths.dirname(d.path), mpath + ".lmn")
-    match st.docs.values().find(|o| o.path == beside) {
-        Some(o) => {
-            return Some(o.text)
-        },
-        None => {},
+    if let Some(o) = st.docs.values().find(|o| o.path == beside) {
+        return Some(o.text)
     }
     match sv.fs.read(sv.place.locate(beside)) {
         Ok(t) => Some(t),
@@ -911,7 +864,7 @@ fn member_completions(sv: Server, st: State, d: Doc, off: Int, cut: Int) -> Opti
     let bs = text.bytes()
     let off = off.min(bs.len())
     let mut start = off
-    while start > 0 && is_ident_byte(bs[start - 1]) {
+    while start > 0 && naming.in_name(bs[start - 1]) {
         start = start - 1
     }
     if start == 0 || bs[start - 1] != 46 {
@@ -923,16 +876,13 @@ fn member_completions(sv: Server, st: State, d: Doc, off: Int, cut: Int) -> Opti
     let safe = dot > 0 && bs[dot - 1] == 63
     let recv_end = if safe { dot - 1 } else { dot }
     let mut w = dot
-    while w > 0 && is_ident_byte(bs[w - 1]) {
+    while w > 0 && naming.in_name(bs[w - 1]) {
         w = w - 1
     }
     let before = text.slice(w, dot)
     if before != "" && (w == 0 || bs[w - 1] != 46) {
-        match module_completions(sv, st, d, before) {
-            Some(l) => {
-                return Some(l)
-            },
-            None => {},
+        if let Some(l) = module_completions(sv, st, d, before) {
+            return Some(l)
         }
     }
     let ov = overlay(st, d.path)
@@ -957,11 +907,8 @@ fn member_completions(sv: Server, st: State, d: Doc, off: Int, cut: Int) -> Opti
                 }
             }
         }
-        match best {
-            Some(e) => {
-                return Some(members(a, p, c, e, safe))
-            },
-            None => {},
+        if let Some(e) = best {
+            return Some(members(a, p, c, e, safe))
         }
     }
     Some([])
@@ -978,7 +925,7 @@ fn member_completions(sv: Server, st: State, d: Doc, off: Int, cut: Int) -> Opti
 fn patches(text: Str, head: Str, off: Int, cut: Int) -> List[Str] {
     let bs = text.bytes()
     let mut stop = off
-    while stop < bs.len() && is_ident_byte(bs[stop]) {
+    while stop < bs.len() && naming.in_name(bs[stop]) {
         stop = stop + 1
     }
     let mut eol = cut
@@ -1069,28 +1016,25 @@ fn signature_help(sv: Server, st: State, d: Doc, off: Int) -> mcp.J {
     }
     let found = if o.dot { member_completions(sv, st, d, o.lo, off) ?? [] } else { named_here(sv, st, d, o.lo, off) }
     for it in found {
-        let detail = str_of(mcp.member("detail", it))
-        if str_of(mcp.member("label", it)) != o.callee {
+        let detail = mcp.to_str(mcp.member("detail", it))
+        if mcp.to_str(mcp.member("label", it)) != o.callee {
             continue
         }
         // a variable that holds a function says only its type
         let label = if detail.starts_with("fn(") { o.callee + detail.slice(2, detail.len()) } else { detail }
-        match parameters(label) {
-            Some(ps) => {
-                let bs = label.bytes()
-                let ps = ps.filter(|p| !o.dot || (p.0 != "self" && !p.0.starts_with("self:")))
-                let active = match ps.with_index().find(|p| o.named != "" && p.1.0.starts_with(o.named + ":")) {
-                    Some((k, _)) => k,
-                    None => if o.arg >= ps.len() && (ps.last().map(|p| p.0 == "...") ?? false) { ps.len() - 1 } else { o.arg },
-                }
-                let shown = [("label", jstr(label)), ("parameters", JList(ps.map(|p| obj([("label", JList([jint(units(bs, 0, p.1)), jint(units(bs, 0, p.2))]))]))))]
-                let doc = match mcp.member("documentation", it) {
-                    JNull => [],
-                    dc => [("documentation", dc)],
-                }
-                return obj([("signatures", JList([obj(shown + doc)])), ("activeSignature", jint(0)), ("activeParameter", jint(active))])
-            },
-            None => {},
+        if let Some(ps) = parameters(label) {
+            let bs = label.bytes()
+            let ps = ps.filter(|p| !o.dot || (p.0 != "self" && !p.0.starts_with("self:")))
+            let active = match ps.with_index().find(|p| o.named != "" && p.1.0.starts_with(o.named + ":")) {
+                Some((k, _)) => k,
+                None => if o.arg >= ps.len() && (ps.last().map(|p| p.0 == "...") ?? false) { ps.len() - 1 } else { o.arg },
+            }
+            let shown = [("label", jstr(label)), ("parameters", JList(ps.map(|p| obj([("label", JList([jint(units(bs, 0, p.1)), jint(units(bs, 0, p.2))]))]))))]
+            let doc = match mcp.member("documentation", it) {
+                JNull => [],
+                dc => [("documentation", dc)],
+            }
+            return obj([("signatures", JList([obj(shown + doc)])), ("activeSignature", jint(0)), ("activeParameter", jint(active))])
         }
     }
     JNull
@@ -1257,7 +1201,7 @@ fn label_completions(sv: Server, st: State, d: Doc, off: Int) -> List[mcp.J] {
         },
     }
     let mut s = p
-    while s > 0 && is_ident_byte(bs[s - 1]) {
+    while s > 0 && naming.in_name(bs[s - 1]) {
         s = s - 1
     }
     let name = text.slice(s, p)
@@ -1343,18 +1287,14 @@ fn blocks_in(b: ast.Block) -> List[ast.Block] {
     let mut out: List[ast.Block] = []
     let mut todo = [b]
     for e in hover.exprs(b) {
-        match e.desc {
-            EBlock(x) | EIf(_, x, _) | EGroup(_, _, _, x) => todo.push(x),
-            _ => {},
-        }
+        if let EBlock(x) | EIf(_, x, _) | EGroup(_, _, _, x) = e.desc { todo.push(x) }
     }
     while !todo.is_empty() {
         let x = todo.pop() ?? b
         out.push(x)
         for s in x.stmts {
-            match s.desc {
-                SWhile(_, y) | SFor(_, _, _, y) | SForPat(_, _, y) | SDefer(_, y) => todo.push(y),
-                _ => {},
+            if let SWhile(_, y) | SFor(_, _, _, y) | SForPat(_, _, y) | SDefer(_, y) = s.desc {
+                todo.push(y)
             }
         }
     }
@@ -1419,10 +1359,7 @@ fn semantic_tokens(d: Doc, p: refs.Program, occs: List[refs.Occ]) -> List[Sem] {
                     }
                     tes.push(x.ty)
                 }
-                match f.ret {
-                    Some(t) => tes.push(t),
-                    None => {},
-                }
+                if let Some(t) = f.ret { tes.push(t) }
                 for s in each_stmt(f.body) {
                     match s.desc {
                         SLet(m, _, nsp, t, e) => {
@@ -1430,16 +1367,10 @@ fn semantic_tokens(d: Doc, p: refs.Program, occs: List[refs.Occ]) -> List[Sem] {
                             if m {
                                 mutables[local(nsp)] = true
                             }
-                            match t {
-                                Some(t) => tes.push(t),
-                                None => {},
-                            }
+                            if let Some(t) = t { tes.push(t) }
                         },
-                        SFor(_, nsp, e, _) => match st.repr(st.type_of(e)) {
-                            TList(t) | TArray(t, _) => {
-                                ty_at[nsp.lo] = t
-                            },
-                            _ => {},
+                        SFor(_, nsp, e, _) => if let TList(t) | TArray(t, _) = st.repr(st.type_of(e)) {
+                            ty_at[nsp.lo] = t
                         },
                         _ => {},
                     }
@@ -1454,9 +1385,8 @@ fn semantic_tokens(d: Doc, p: refs.Program, occs: List[refs.Occ]) -> List[Sem] {
                                 if c >= 65 && c <= 90 {
                                     found.push((e.span, n, "enumMember", ["defaultLibrary"]))
                                 } else {
-                                    match st.repr(st.type_of(e)) {
-                                        TFn(..) => found.push((e.span, n, "function", ["defaultLibrary"])),
-                                        _ => {},
+                                    if let TFn(..) = st.repr(st.type_of(e)) {
+                                        found.push((e.span, n, "function", ["defaultLibrary"]))
                                     }
                                 }
                             }
@@ -1470,17 +1400,11 @@ fn semantic_tokens(d: Doc, p: refs.Program, occs: List[refs.Occ]) -> List[Sem] {
                             }
                             for (i, x) in ps.with_index() {
                                 params[local(x.span)] = true
-                                match x.ty {
-                                    Some(t) => {
-                                        match t.desc {
-                                            TyMut(_) => {
-                                                mutables[local(x.span)] = true
-                                            },
-                                            _ => {},
-                                        }
-                                        tes.push(t)
-                                    },
-                                    None => {},
+                                if let Some(t) = x.ty {
+                                    if let TyMut(_) = t.desc {
+                                        mutables[local(x.span)] = true
+                                    }
+                                    tes.push(t)
                                 }
                                 match pts.get(i) {
                                     Some(TMut(pt)) => {
@@ -1515,10 +1439,7 @@ fn semantic_tokens(d: Doc, p: refs.Program, occs: List[refs.Occ]) -> List[Sem] {
                         found.push((x.span, x.name, "parameter", ["declaration", if x.mutable { "mutable" } else { "readonly" }]))
                         tes.push(x.ty)
                     }
-                    match m.ret {
-                        Some(t) => tes.push(t),
-                        None => {},
-                    }
+                    if let Some(t) = m.ret { tes.push(t) }
                 }
             },
             IType(a) => tes.push(a.body),
@@ -1543,20 +1464,16 @@ fn semantic_tokens(d: Doc, p: refs.Program, occs: List[refs.Occ]) -> List[Sem] {
         }
     }
     for (sp, name, kind, mods) in found {
-        match refs.name_span(texts, sp, name) {
-            Some(x) if x.file == 0 => extra.push(Sem { at: x.lo, len: x.hi - x.lo, kind, mods }),
-            _ => {},
+        if let Some(x) = refs.name_span(texts, sp, name) && x.file == 0 {
+            extra.push(Sem { at: x.lo, len: x.hi - x.lo, kind, mods })
         }
     }
     let occs = occs.filter(|o| o.span.file == 0 && o.name != "_")
     // a local holds authority when a use or its definition has such a type
     for o in occs {
         if o.key.starts_with("l") {
-            match ty_at.get(o.span.lo) {
-                Some(t) if holds(t) => {
-                    capl[o.key] = true
-                },
-                _ => {},
+            if let Some(t) = ty_at.get(o.span.lo) && holds(t) {
+                capl[o.key] = true
             }
         }
     }
@@ -1626,11 +1543,8 @@ fn module_tokens(src: Str, base: Int, uses: List[Str]) -> List[Sem] {
             },
             StrLit(parts) => {
                 for part in parts {
-                    match part {
-                        Interp(code, off) => {
-                            out = out + module_tokens(code, off, uses)
-                        },
-                        Lit(_) => {},
+                    if let Interp(code, off) = part {
+                        out = out + module_tokens(code, off, uses)
                     }
                 }
             },
@@ -1670,11 +1584,8 @@ fn encode_tokens(text: Str, lo: Int, hi: Int, toks: List[Sem]) -> mcp.J {
         let dc = if dl == 0 { col - prev_col } else { col }
         let mut bits = 0
         for m in s.mods {
-            match position_in(tm, m) {
-                Some(i) => {
-                    bits = bits | (1 << i)
-                },
-                None => {},
+            if let Some(i) = position_in(tm, m) {
+                bits = bits | (1 << i)
             }
         }
         out.push(jint(dl))
@@ -1753,24 +1664,24 @@ fn error(id: mcp.J, code: Int, message: Str) -> mcp.J {
 
 // The document at params.textDocument, and the offset of params.position.
 fn position(st: State, params: mcp.J) -> Option[(Doc, Int)] {
-    let uri = str_of(at_path(params, ["textDocument", "uri"]))
+    let uri = mcp.to_str(at_path(params, ["textDocument", "uri"]))
     match st.docs.get(uri) {
-        Some(d) => Some((d, offset_at(d.text, int_of(at_path(params, ["position", "line"])), int_of(at_path(params, ["position", "character"]))))),
+        Some(d) => Some((d, offset_at(d.text, mcp.to_int(at_path(params, ["position", "line"])), mcp.to_int(at_path(params, ["position", "character"]))))),
         None => None,
     }
 }
 
 fn offset(text: Str, p: mcp.J) -> Int {
-    offset_at(text, int_of(mcp.member("line", p)), int_of(mcp.member("character", p)))
+    offset_at(text, mcp.to_int(mcp.member("line", p)), mcp.to_int(mcp.member("character", p)))
 }
 
 // What to send for one message.
 fn handle(sv: Server, mut st: State, msg: mcp.J) -> List[mcp.J] {
     let id = mcp.member("id", msg)
     let params = mcp.member("params", msg)
-    let reply = |r: mcp.J| if is_null(id) { [] } else { [response(id, r)] }
-    let doc_uri = str_of(at_path(params, ["textDocument", "uri"]))
-    match str_of(mcp.member("method", msg)) {
+    let reply = |r: mcp.J| if mcp.is_null(id) { [] } else { [response(id, r)] }
+    let doc_uri = mcp.to_str(at_path(params, ["textDocument", "uri"]))
+    match mcp.to_str(mcp.member("method", msg)) {
         "initialize" => reply(obj([("capabilities", capabilities()), ("serverInfo", obj([("name", jstr("limen")), ("version", jstr("0.3"))]))])),
         "initialized" => [],
         "shutdown" => {
@@ -1781,9 +1692,9 @@ fn handle(sv: Server, mut st: State, msg: mcp.J) -> List[mcp.J] {
             st.exit = true
             []
         },
-        "textDocument/didOpen" => open_doc(sv, mut st, doc_uri, str_of(at_path(params, ["textDocument", "text"])), true, true),
+        "textDocument/didOpen" => open_doc(sv, mut st, doc_uri, mcp.to_str(at_path(params, ["textDocument", "text"])), true, true),
         "textDocument/didChange" => match mcp.member("contentChanges", params) {
-            JList(changes) if !changes.is_empty() => open_doc(sv, mut st, doc_uri, str_of(mcp.member("text", changes[changes.len() - 1])), true, false),
+            JList(changes) if !changes.is_empty() => open_doc(sv, mut st, doc_uri, mcp.to_str(mcp.member("text", changes[changes.len() - 1])), true, false),
             _ => [],
         },
         "textDocument/didSave" => {
@@ -1842,7 +1753,7 @@ fn handle(sv: Server, mut st: State, msg: mcp.J) -> List[mcp.J] {
             None => reply(JNull),
         },
         "textDocument/rename" => match position(st, params) {
-            Some((d, off)) => match rename(sv, mut st, d.uri, off, str_of(mcp.member("newName", params))) {
+            Some((d, off)) => match rename(sv, mut st, d.uri, off, mcp.to_str(mcp.member("newName", params))) {
                 Ok(r) => reply(r),
                 Err(m) => [error(id, -32803, m)],
             },
@@ -1878,7 +1789,7 @@ fn handle(sv: Server, mut st: State, msg: mcp.J) -> List[mcp.J] {
             },
             None => reply(JNull),
         },
-        m => if is_null(id) { [] } else { [error(id, -32601, "method not supported: " + m)] },
+        m => if mcp.is_null(id) { [] } else { [error(id, -32601, "method not supported: " + m)] },
     }
 }
 
@@ -1900,11 +1811,8 @@ fn read_message(stdin: Stdin) -> Option[Str] {
             }
             continue
         }
-        match line.index_of(":") {
-            Some(i) if line.slice(0, i).trim().to_lower() == "content-length" => {
-                len = line.slice(i + 1, line.len()).parse_int()
-            },
-            _ => {},
+        if let Some(i) = line.index_of(":") && line.slice(0, i).trim().to_lower() == "content-length" {
+            len = line.slice(i + 1, line.len()).parse_int()
         }
     }
     let n = len ?? 0
@@ -1964,13 +1872,10 @@ pub fn serve(sv: Server) -> Int {
                 Some(u) => changes.skip(i + 1).filter(|c| c == Some(u)).len() > 0,
                 None => false,
             }
-            match m {
-                Some(msg) if !later && !st.exit => {
-                    for r in handle(sv, mut st, msg) {
-                        write_message(sv.out, r)
-                    }
-                },
-                _ => {},
+            if let Some(msg) = m && !later && !st.exit {
+                for r in handle(sv, mut st, msg) {
+                    write_message(sv.out, r)
+                }
             }
         }
         // Lints come after the answers, one file at a time, and only while
@@ -1987,7 +1892,7 @@ pub fn serve(sv: Server) -> Int {
 // The document a change is to, for a didChange.
 fn change_uri(m: Option[mcp.J]) -> Option[Str] {
     match m {
-        Some(msg) if str_of(mcp.member("method", msg)) == "textDocument/didChange" => Some(str_of(at_path(mcp.member("params", msg), ["textDocument", "uri"]))),
+        Some(msg) if mcp.to_str(mcp.member("method", msg)) == "textDocument/didChange" => Some(mcp.to_str(at_path(mcp.member("params", msg), ["textDocument", "uri"]))),
         _ => None,
     }
 }

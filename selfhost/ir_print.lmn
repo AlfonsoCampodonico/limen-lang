@@ -1,6 +1,5 @@
-// The IR as text, with what C generation will decide about it, so the
-// Limen and OCaml backends can be compared: selfhost/irdump prints the
-// OCaml compiler's in the same format.
+// The IR as text, with what C generation will decide about it, for a look at
+// what lowering made of a program (selfhost/lowered.lmn).
 //
 // The program's entry points, its libraries and its pure functions come
 // first, then each function: a header, then one statement per line,
@@ -10,7 +9,6 @@
 // unique before it (`unique`), and whether it is a fill loop or versioned;
 // a statement whose call is kept says which slot (`kept`).
 use ast
-use ast_print
 use diag
 use ffi
 use floats
@@ -55,7 +53,7 @@ fn atom(a: ir.Atom) -> Str {
         AFloat(x) => floats.hex(x),
         ABool(b) => "{b}",
         AUnit => "()",
-        AStr(s) => "\"" + ast_print.escaped(s) + "\"",
+        AStr(s) => "\"" + escaped(s) + "\"",
     }
 }
 
@@ -109,7 +107,7 @@ fn csig(s: ffi.CSig) -> Str {
 
 fn ipart(p: ir.IPart) -> Str {
     match p {
-        IStr(s) => "\"" + ast_print.escaped(s) + "\"",
+        IStr(s) => "\"" + escaped(s) + "\"",
         IVal(a, t) => "val {atom(a)}: {show(t)}",
         IValQ(a, t) => "valq {atom(a)}: {show(t)}",
     }
@@ -137,7 +135,7 @@ fn args(self: Printer, xs: List[ir.Arg]) -> Str {
 fn rhs(self: Printer, r: ir.Rhs) -> Str {
     match r {
         Use(a) => atom(a),
-        Bin(op, t, a, b, sp) => "bin {ast_print.op(op)} {show(t)} {atom(a)}, {atom(b)} {self.span(sp)}",
+        Bin(op, t, a, b, sp) => "bin {op_text(op)} {show(t)} {atom(a)}, {atom(b)} {self.span(sp)}",
         Negate(t, a) => "neg {show(t)} {atom(a)}",
         Flip(a) => "not {atom(a)}",
         Call(f, args) => "call {f}({atoms(args)})",
@@ -151,7 +149,7 @@ fn rhs(self: Printer, r: ir.Rhs) -> Str {
         Get(a, t, ss) => "get {atom(a)}: {show(t)} {self.steps(ss)}",
         Payload(a, t, tag, k) => "payload {atom(a)}: {show(t)} #{tag}.{k}",
         IsTag(a, t, tag) => "istag {atom(a)}: {show(t)} #{tag}",
-        PatTest(a, t, p) => "pattest {atom(a)}: {show(t)} {ast_print.pat(p)}",
+        PatTest(a, t, p) => "pattest {atom(a)}: {show(t)} {ast_pat(p)}",
         Format(ps) => "interp[" + ps.map(ipart).join(", ") + "]",
         RootField(a, n) => "rootfield {atom(a)}.{n}",
         Panic(a, sp) => "panic {atom(a)} {self.span(sp)}",
@@ -231,11 +229,8 @@ fn stmt(self: Printer, out: List[Str], ind: Str, s: ir.Stmt) -> (List[Str], Prin
         },
         Loop(body) => {
             let mut line = ind + "loop"
-            match pr.plan.at_loop.get(pr.loops) {
-                Some(slots) => {
-                    line = line + " slots[" + slots.map(|sl| "k{sl.sid}: {show(sl.ty)}").join(", ") + "]"
-                },
-                None => {},
+            if let Some(slots) = pr.plan.at_loop.get(pr.loops) {
+                line = line + " slots[" + slots.map(|sl| "k{sl.sid}: {show(sl.ty)}").join(", ") + "]"
             }
             pr.loops = pr.loops + 1
             // as C generation does: lists unique already are not hoisted again
@@ -249,11 +244,8 @@ fn stmt(self: Printer, out: List[Str], ind: Str, s: ir.Stmt) -> (List[Str], Prin
                 Some(f) => {
                     line = line + " fill({var(f.i)} {if f.inclusive { "<=" } else { "<" }} {atom(f.n)} push {var(f.v)} {atom(f.x)})"
                 },
-                None => match hoist.versionable(body) {
-                    Some(vs) => {
-                        line = line + " versioned({var(vs.m)} {if vs.inclusive { "<=" } else { "<" }} {atom(vs.n)} step {atom(vs.step)} lists {vs.lists.map(var).join(", ")})"
-                    },
-                    None => {},
+                None => if let Some(vs) = hoist.versionable(body) {
+                    line = line + " versioned({var(vs.m)} {if vs.inclusive { "<=" } else { "<" }} {atom(vs.n)} step {atom(vs.step)} lists {vs.lists.map(var).join(", ")})"
                 },
             }
             out.push(line)
@@ -315,4 +307,94 @@ pub fn program(files: List[diag.Source], p: ir.Program, libs: List[Str]) -> List
         out = lines
     }
     out
+}
+
+// ---------- parts of the syntax tree ----------
+
+// `s` with `\"`, `\\`, `\n`, `\t`, `\r` and `\b` escaped by name, printable
+// ASCII as it is, and any other byte as three decimal digits, `\001`.
+fn escaped(s: Str) -> Str {
+    let mut out: List[Str] = []
+    let mut start = 0
+    let bs = s.bytes()
+    let mut i = 0
+    while i < bs.len() {
+        let b = bs[i]
+        let esc = if b == 34 {
+            "\\\""
+        } else if b == 92 {
+            "\\\\"
+        } else if b == 10 {
+            "\\n"
+        } else if b == 9 {
+            "\\t"
+        } else if b == 13 {
+            "\\r"
+        } else if b == 8 {
+            "\\b"
+        } else if b < 32 || b > 126 {
+            "\\" + "{b / 100}{b / 10 % 10}{b % 10}"
+        } else {
+            ""
+        }
+        if esc != "" {
+            out.push(s.slice(start, i))
+            out.push(esc)
+            start = i + 1
+        }
+        i = i + 1
+    }
+    out.push(s.slice(start, bs.len()))
+    out.join("")
+}
+
+fn commas[T](xs: List[T], f: fn(T) -> Str) -> Str {
+    xs.map(f).join(",")
+}
+
+fn ast_pat(p: ast.Pat) -> Str {
+    match p.desc {
+        PWild => "_",
+        PBind(n) => "b:" + n,
+        PInt(n) => n.to_str(),
+        PStr(s) => escaped(s),
+        PBool(b) => b.to_str(),
+        PVariant(q, v, args) => (q ?? "") + "." + v + "(" + commas(args, ast_pat) + ")",
+        PTuple(items) => "(" + commas(items, ast_pat) + ")",
+        PList(items) => "[" + commas(items, ast_pat) + "]",
+        PRest(None) => "..",
+        PRest(Some(n)) => "..b:" + n,
+        POr(alts) => "or(" + alts.map(ast_pat).join("|") + ")",
+        PStruct(n, _, fields, rest) => n + "\{" + (fields.map(|f| f.name + ":" + ast_pat(f.pat)) + (if rest { [".."] } else { [] })).join(",") + "\}",
+        PMask(tests) => "mask({tests})",
+        PAs(q, n, _) => "as(" + ast_pat(q) + "," + n + ")",
+    }
+}
+
+fn op_text(o: ast.BinOp) -> Str {
+    match o {
+        Add => "+",
+        Sub => "-",
+        Mul => "*",
+        Div => "/",
+        Mod => "%",
+        Eq => "==",
+        Ne => "!=",
+        Lt => "<",
+        Le => "<=",
+        Gt => ">",
+        Ge => ">=",
+        And => "&&",
+        Or => "||",
+        Else => "??",
+        Range => "..<",
+        BitAnd => "&",
+        BitOr => "|",
+        BitXor => "^",
+        Shl => "<<",
+        Shr => ">>",
+        WrapAdd => "+%",
+        WrapSub => "-%",
+        WrapMul => "*%",
+    }
 }

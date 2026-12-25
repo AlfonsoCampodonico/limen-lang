@@ -1,5 +1,5 @@
-// An HTTP API whose routes say what they take and give, and the TypeScript
-// client that calls it.
+// An HTTP API whose routes say what they take and give, the TypeScript
+// client that calls it, and its OpenAPI description.
 //
 //     @derive(shape)
 //     pub struct Todo { pub id: Int, pub title: Str, pub note: Option[Str] }
@@ -16,11 +16,13 @@
 //
 // `routes` makes `http` routes of them, and `typescript` the client, in
 // which `await api.todo(7)` is a `Todo`. Values are the JSON that
-// `json.encode` writes: a field that is `None` is left out.
+// `json.encode` writes: a field that is `None` is left out. `openapi` says
+// the same to every other tool.
 //
 // Two tags on a field change it. `@tag("hidden")` keeps it here: it is not
-// sent, not read and not in the client. `@tag("api.string")`, on an integer,
-// sends it as a string, since JavaScript's numbers are exact only up to 2^53.
+// sent, not read, and in neither the client nor the description.
+// `@tag("api.string")`, on an integer, sends it as a string, since
+// JavaScript's numbers are exact only up to 2^53.
 use http
 use json
 use shape
@@ -770,13 +772,40 @@ struct Made {
     around: Around,
 }
 
-struct Writer {
+// The structs and enums that have a name in what is being written.
+struct Names {
     made: List[Made],
+}
+
+// The name of struct or enum `t`, called `n` in Limen, and whether it is new.
+// Another type of the same name (of another module, or a generic one of other
+// types) gets a number.
+fn declare(mut self: Names, n: Str, t: shape.Type, around: Around) -> (Str, Bool) {
+    for m in self.made {
+        if same(m.ty, m.around, t, around, []) {
+            return (m.name, false)
+        }
+    }
+    // what the client's own code calls by name; a description has the same
+    // names, and its own `Error`
+    let taken = ["ApiError", "Array", "Error", "Headers", "JSON", "Object", "Promise", "Record", "RequestInit", "String", "URLSearchParams"]
+    let mut name = n
+    let mut i = 2
+    while taken.contains(name) || self.made.any(|m| m.name == name) {
+        name = "{n}{i}"
+        i = i + 1
+    }
+    self.made.push(Made { name, ty: t, around })
+    (name, true)
+}
+
+struct Writer {
+    names: Names,
     out: List[Str],
 }
 
 fn writer() -> Writer {
-    Writer { made: [], out: [] }
+    Writer { names: Names { made: [] }, out: [] }
 }
 
 fn typed(mut self: Writer, t: shape.Type, around: Around) -> Str {
@@ -808,24 +837,13 @@ fn tuple(mut self: Writer, ts: List[shape.Type], around: Around) -> Str {
     "[{xs.join(", ")}]"
 }
 
-// The name of struct or enum `t`, declared once. Another type of the same
-// name (of another module, or a generic one of other types) gets a number.
+// The name of struct or enum `t`, declared once.
 fn declared(mut self: Writer, n: Str, t: shape.Type, around: Around) -> Str {
     let around = inside(t, around)
-    for m in self.made {
-        if same(m.ty, m.around, t, around, []) {
-            return m.name
-        }
+    let (name, new) = self.names.declare(n, t, around)
+    if !new {
+        return name
     }
-    // what the client's own code calls by name
-    let taken = ["ApiError", "Array", "Error", "Headers", "JSON", "Object", "Promise", "Record", "RequestInit", "String", "URLSearchParams"]
-    let mut name = n
-    let mut i = 2
-    while taken.contains(name) || self.made.any(|m| m.name == name) {
-        name = "{n}{i}"
-        i = i + 1
-    }
-    self.made.push(Made { name, ty: t, around })
     let place = self.out.len()
     self.out.push("")
     let text = match t {
@@ -963,4 +981,266 @@ fn search_ts() -> Str {
     \}
 
     """
+}
+
+// ---------- OpenAPI ----------
+
+// The OpenAPI 3.1 description of `rs`, as JSON to serve or to keep in a file:
+//
+//     let about = api.openapi(todos(db), "Todos", "1.0.0", ["https://api.example.com"])
+//     http.on("GET /openapi.json", |_, _| http.json(200, about))
+//
+// `version` is the API's own, and `servers` are the addresses it is at. A
+// route's name is its `operationId`, and a struct or an enum has the name
+// that it has in the client.
+pub fn openapi(rs: List[Route], title: Str, version: Str, servers: List[Str] = []) -> Str {
+    check_names(rs)
+    let mut w = Schemas { names: Names { made: [] }, out: [] }
+    let mut places: List[Place] = []
+    for r in rs {
+        let segs = r.path.split("/").filter(|s| !s.is_empty())
+        // OpenAPI tells paths apart by all but the names of their parameters
+        let key = segs.map(|s| if is_param(s) { "\{}" } else { s }).join("/")
+        let i = match places.with_index().find(|p| p.1.key == key) {
+            Some((i, _)) => i,
+            None => {
+                places.push(Place { key, segs, all: [] })
+                places.len() - 1
+            },
+        }
+        let p = places[i]
+        let method = r.method.to_lower()
+        if p.all.any(|o| o.key == method) {
+            panic("api: `{r.name}` is a second {r.method} {path_of(p.segs)}, which OpenAPI has no way to say")
+        }
+        places[i] = { p with all: p.all + [json.field(method, w.operation(r, p.segs))] }
+    }
+    w.out.push(json.field("Error", object([json.field("error", typed_as("string"))], ["error"])))
+    let mut all = [
+        json.field("openapi", json.Str("3.1.0")),
+        json.field("info", json.Obj([json.field("title", json.Str(title)), json.field("version", json.Str(version))])),
+    ]
+    if !servers.is_empty() {
+        all.push(json.field("servers", json.Arr(servers.map(|s| json.Obj([json.field("url", json.Str(s))])))))
+    }
+    all.push(json.field("paths", json.Obj(places.map(|p| json.field(path_of(p.segs), json.Obj(p.all))))))
+    all.push(json.field("components", json.Obj([json.field("schemas", json.Obj(w.out))])))
+    pretty(json.Obj(all), "\n") + "\n"
+}
+
+// A path, and its operations by method. The first route to it names its
+// parameters.
+struct Place {
+    key: Str,
+    segs: List[Str],
+    all: List[json.Field],
+}
+
+fn is_param(seg: Str) -> Bool {
+    seg.starts_with(":") || seg.starts_with("*")
+}
+
+fn path_of(segs: List[Str]) -> Str {
+    "/" + segs.map(|s| if is_param(s) { "\{{s.slice(1, s.len())}}" } else { s }).join("/")
+}
+
+struct Schemas {
+    names: Names,
+    out: List[json.Field],
+}
+
+fn operation(mut self: Schemas, r: Route, segs: List[Str]) -> json.Value {
+    let mut params: List[json.Value] = []
+    for s in segs.filter(is_param) {
+        let mut p = [json.field("name", json.Str(s.slice(1, s.len()))), json.field("in", json.Str("path"))]
+        if s.starts_with("*") {
+            p.push(json.field("description", json.Str("The rest of the path, `/` included.")))
+        }
+        params.push(json.Obj(p + [json.field("required", json.Bool(true)), json.field("schema", typed_as("string"))]))
+    }
+    let mut body: List[json.Field] = []
+    match r.input {
+        Query(shape.Struct(_, fs)) => {
+            for f in shown(fs) {
+                // a list with nothing in it is not in the address at all
+                let (ty, needed) = match f.ty {
+                    shape.Option([a]) => (a, false),
+                    shape.List(_) => (f.ty, false),
+                    a => (a, true),
+                }
+                params.push(json.Obj([
+                    json.field("name", json.Str(f.key)),
+                    json.field("in", json.Str("query")),
+                    json.field("required", json.Bool(needed)),
+                    json.field("schema", if as_string(f) { digits(ty) } else { self.schema(ty, map()) }),
+                ]))
+            }
+        },
+        Body(t) => {
+            body = [json.field("requestBody", json.Obj([json.field("required", json.Bool(true)), content(self.schema(t, map()))]))]
+        },
+        _ => {},
+    }
+    let said = json.field("description", json.Str(http.reason(r.status)))
+    let good = match r.output {
+        Some(t) => [said, content(self.schema(t, map()))],
+        None => [said],
+    }
+    let refused = [json.field("description", json.Str("Refused, or failed: `error` says why.")), content(ref("Error"))]
+    let mut all = [json.field("operationId", json.Str(r.name))]
+    if !params.is_empty() {
+        all.push(json.field("parameters", json.Arr(params)))
+    }
+    json.Obj(all + body + [json.field("responses", json.Obj([json.field("{r.status}", json.Obj(good)), json.field("default", json.Obj(refused))]))])
+}
+
+fn content(schema: json.Value) -> json.Field {
+    json.field("content", json.Obj([json.field("application/json", json.Obj([json.field("schema", schema)]))]))
+}
+
+// The JSON Schema of `t`: what `writes` writes and `reads` takes.
+fn schema(mut self: Schemas, t: shape.Type, around: Around) -> json.Value {
+    let t = named(t, around)
+    match t {
+        shape.BoolType => typed_as("boolean"),
+        shape.StrType => typed_as("string"),
+        shape.IntType | shape.Fixed(_) => integer(t),
+        shape.FloatType => of_format("number", "double"),
+        shape.Float32Type => of_format("number", "float"),
+        shape.List([a]) => json.Obj([json.field("type", json.Str("array")), json.field("items", self.schema(a, around))]),
+        shape.Simd([a], n) => json.Obj([json.field("type", json.Str("array")), json.field("items", self.schema(a, around))] + exactly(n)),
+        shape.Option([a]) => or_null(self.schema(a, around)),
+        shape.Map([_, a]) => json.Obj([json.field("type", json.Str("object")), json.field("additionalProperties", self.schema(a, around))]),
+        shape.Tuple(ts) => self.items(ts, around),
+        shape.Struct(n, _) | shape.Enum(n, _) => ref(self.component(n, t, around)),
+        _ => json.Obj([]),
+    }
+}
+
+fn items(mut self: Schemas, ts: List[shape.Type], around: Around) -> json.Value {
+    let mut xs: List[json.Value] = []
+    for t in ts {
+        xs.push(self.schema(t, around))
+    }
+    json.Obj([json.field("type", json.Str("array")), json.field("prefixItems", json.Arr(xs)), json.field("items", json.Bool(false))] + exactly(ts.len()))
+}
+
+// The name of struct or enum `t` in the description's schemas.
+fn component(mut self: Schemas, n: Str, t: shape.Type, around: Around) -> Str {
+    let around = inside(t, around)
+    let (name, new) = self.names.declare(n, t, around)
+    if !new {
+        return name
+    }
+    let place = self.out.len()
+    self.out.push(json.field(name, json.Null))
+    let made = match t {
+        shape.Struct(_, fs) => {
+            let mut props: List[json.Field] = []
+            let mut required: List[Str] = []
+            for f in shown(fs) {
+                let ty = match f.ty {
+                    shape.Option([a]) => a,
+                    a => {
+                        required.push(f.key)
+                        a
+                    },
+                }
+                props.push(json.field(f.key, if as_string(f) { digits(ty) } else { self.schema(ty, around) }))
+            }
+            object(props, required)
+        },
+        shape.Enum(_, cs) => {
+            let bare = cs.filter(|c| c.payload.is_empty()).map(|c| json.Str(c.name))
+            let mut any: List[json.Value] = []
+            if !bare.is_empty() {
+                any.push(json.Obj([json.field("type", json.Str("string")), json.field("enum", json.Arr(bare))]))
+            }
+            for c in cs.filter(|c| !c.payload.is_empty()) {
+                let held = match c.payload {
+                    [a] => self.schema(a, around),
+                    ts => self.items(ts, around),
+                }
+                let json.Obj(one) = object([json.field(c.name, held)], [c.name]) else { continue }
+                any.push(json.Obj(one + [json.field("additionalProperties", json.Bool(false))]))
+            }
+            if any.len() == 1 { any[0] } else { json.Obj([json.field("oneOf", json.Arr(any))]) }
+        },
+        _ => json.Null,
+    }
+    self.out[place] = json.field(name, made)
+    name
+}
+
+fn ref(name: Str) -> json.Value {
+    json.Obj([json.field("$ref", json.Str("#/components/schemas/{name}"))])
+}
+
+fn typed_as(ty: Str) -> json.Value {
+    json.Obj([json.field("type", json.Str(ty))])
+}
+
+fn of_format(ty: Str, format: Str) -> json.Value {
+    json.Obj([json.field("type", json.Str(ty)), json.field("format", json.Str(format))])
+}
+
+fn object(props: List[json.Field], required: List[Str]) -> json.Value {
+    let mut all = [json.field("type", json.Str("object")), json.field("properties", json.Obj(props))]
+    if !required.is_empty() {
+        all.push(json.field("required", json.Arr(required.map(|k| json.Str(k)))))
+    }
+    json.Obj(all)
+}
+
+// That an array has `n` items.
+fn exactly(n: Int) -> List[json.Field] {
+    [json.field("minItems", json.Int(n)), json.field("maxItems", json.Int(n))]
+}
+
+// An integer, whose format says its size; the range is said too, but for the
+// ends that a reader's numbers may not hold.
+fn integer(t: shape.Type) -> json.Value {
+    let range = |low: Int, high: Int| [json.field("minimum", json.Int(low)), json.field("maximum", json.Int(high))]
+    let (format, more) = match t {
+        shape.Fixed("Int8") => ("int8", range(-128, 127)),
+        shape.Fixed("Int16") => ("int16", range(-32768, 32767)),
+        shape.Fixed("Int32") => ("int32", range(-2147483648, 2147483647)),
+        shape.Fixed("UInt8") => ("uint8", range(0, 255)),
+        shape.Fixed("UInt16") => ("uint16", range(0, 65535)),
+        shape.Fixed("UInt32") => ("uint32", range(0, 4294967295)),
+        shape.Fixed("UInt64") => ("uint64", [json.field("minimum", json.Int(0))]),
+        _ => ("int64", []),
+    }
+    json.Obj([json.field("type", json.Str("integer")), json.field("format", json.Str(format))] + more)
+}
+
+// An integer that is sent as a string (`api.string`).
+fn digits(t: shape.Type) -> json.Value {
+    json.Obj([json.field("type", json.Str("string")), json.field("pattern", json.Str(if unsigned(t) { "^[0-9]+$" } else { "^-?[0-9]+$" }))])
+}
+
+// `s`, or null.
+fn or_null(s: json.Value) -> json.Value {
+    match (s, s.get("type")) {
+        (json.Obj(fs), Some(json.Str(ty))) => json.Obj(fs.map(|f| if f.key == "type" { json.field("type", json.Arr([json.Str(ty), json.Str("null")])) } else { f })),
+        // it may be null already
+        (_, Some(_)) => s,
+        _ if s.get("anyOf").is_some() => s,
+        _ => json.Obj([json.field("anyOf", json.Arr([s, typed_as("null")]))]),
+    }
+}
+
+// JSON to be read and compared: a line for each thing, but for a list of
+// plain ones. `line` starts one, as far in as `v` is.
+fn pretty(v: json.Value, line: Str) -> Str {
+    let more = line + "  "
+    match v {
+        json.Obj(fs) if !fs.is_empty() => "\{" + fs.map(|f| more + json.quote(f.key) + ": " + pretty(f.value, more)).join(",") + line + "}",
+        json.Arr(xs) if xs.any(|x| match x {
+            json.Obj(_) | json.Arr(_) => true,
+            _ => false,
+        }) => "[" + xs.map(|x| more + pretty(x, more)).join(",") + line + "]",
+        json.Arr(xs) => "[" + xs.map(|x| json.stringify(x)).join(", ") + "]",
+        _ => json.stringify(v),
+    }
 }

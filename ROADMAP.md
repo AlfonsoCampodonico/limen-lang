@@ -141,8 +141,7 @@ happens here.
 - The same for the walks still left recursive: ordering (`<`, `sort`) and
   hashing a deep map key, natively and in the interpreter, and a check of
   `json.encode` on a deep value (done: natively ordering and hashing keep the
-  rest on a work stack as `==` does, with the same answers and hashes; the
-  interpreter's walks already fit OCaml's growing stack; `json.stringify`
+  rest on a work stack as `==` does, with the same answers and hashes; `json.stringify`
   writes a couple of dozen levels by recursion and the rest with a list, and
   no longer takes quadratic time on a deep value; the conversions `json.encode` and `json.decode`
   write for a type that holds itself encode in pieces left for later and
@@ -353,7 +352,14 @@ kubeconfig.
   pods, which are reached by address. The Vitess operator has these in place of
   `net=*`. The OS sandbox holds TCP to the ports the grants name, as it did
   UDP. Open: a grant for a range of addresses (`10.42.0.0/16`).
-- Open: an `ExecClient` has no `wait_to_lead`, `keep_leading` and `operate`.
+- Done: an `ExecClient` has `wait_to_lead`, `keep_leading` and `operate` too,
+  for a program outside the cluster that signs in as EKS's and GKE's
+  kubeconfigs do. Its copies share what the exec plugin gave, so an
+  operator's workers don't each run it, and a leader runs it ahead of time,
+  so a slow plugin doesn't cost it the lease. Open: an operator that runs
+  both in a pod (`Client`) and from such a kubeconfig (`ExecClient`) has to
+  write its `sync` for each, and so the one of `limen new --operator` runs
+  from a kubeconfig without a plugin only.
 
 ## 0.9: installing and sharing
 
@@ -393,67 +399,12 @@ kubeconfig.
   `limen remove` takes a package out, `limen deps` shows them as a tree.
   A package that uses one it does not list is E0401 (done; it was
   warning W0005 before 1.0).
-- The self-hosted compiler as the default for `check`, `caps` and `build`,
-  shipped as one generated C file, so building Limen needs only a C
-  compiler. Done: `dev/compiler-c.sh` writes the compiler as one C file
-  and builds it with only a C compiler (CI does so on Linux and macOS
-  with no OCaml); a release ships it as `limen-VERSION.c.gz` and as
-  `bin/limen-compiler` beside `bin/limen`, and `limen` hands `check`,
-  `caps` and `build` to it (`LIMEN_COMPILER=ocaml` keeps them in
-  `limen`). The self-hosted compiler fetches git dependencies and keeps
-  limen.lock as the OCaml one does. The package index commands moved
-  too: `limen` hands `search`, `add` and `index entry` to it, with the
-  same output and the same edits to limen.toml and limen.lock
-  (`selfhost/registry.lmn`). Decided, for the rest of the OCaml
-  code: `fmt` moves to Limen first (text in, text out over the parser
-  the self-hosted compiler already has; done: `limen fmt` runs in
-  `limen-compiler`, `selfhost/fmt.lmn`, and `check.sh` compares it with
-  the OCaml formatter on every file), then `doc` (done: `selfhost/doc.lmn`
-  writes the same Markdown and HTML as `src/doc.ml`, compared on every
-  file, `--std` and the book), then the MCP server
-  (done: `limen mcp` runs in `limen-compiler`, `selfhost/mcp.lmn`, with
-  type-at, references and rename ported over the self-hosted checker,
-  and `check.sh` sends both servers the same requests) and the package
-  index commands; `run` becomes a native development
-  build and run, and the OCaml interpreter is retired rather than
-  ported (`eval` already interprets the IR where there is no C
-  compiler), in three steps: a repeated `run --native` starts at once
-  (done: the development build kept and run where it is, so macOS doesn't
-  check a new copy of it each time); `run` and `test` native by default,
-  with `--interp` for one release (done: `--interp` prints a deprecation
-  note, and with no C compiler
-  `run` hands the program to the self-hosted compiler's `eval`); and
-  native `run` and `test` build through the self-hosted compiler (done:
-  `limen` asks `limen-compiler` for the program, `build --for-run`, kept
-  in the cache where the OCaml compiler kept it, or for the test binary
-  and the tests selected, `build --for-test`, and runs them itself with
-  the grants, the seed and the sandbox; `test --coverage` still builds in
-  OCaml, whose report reads the program it loaded; `check.sh` holds both
-  to the same C, output and exit status); then
-  `interp.ml` goes (done: `test --coverage` runs native, the test binary
-  marking each statement that starts and listing them at exit;
-  `interp.ml` and `--interp` are gone, `--interp` now an error that says
-  what to use, and the tests compare `eval` with native builds); the language server was to stay in OCaml past 1.0,
-  since it is long-running and latency-bound and the self-hosted checker
-  is about 4 times slower (0.44 s against 0.10 s on the compiler itself),
-  but it moved too (below). When
-  those have moved, the Limen binary becomes `limen` and the OCaml one
-  only the language server (done: `run`, `test`, `new`, `spec` and
-  `explain` moved, `run` becoming the program with `Exec.replace`; a
-  release builds `bin/limen` from the C, which holds every grant itself
-  and since the language server moved to Limen, `selfhost/lsp.lmn`,
-  hands `lsp` to the OCaml compiler beside it, `bin/limen-lsp`, only with
-  `LIMEN_LSP=ocaml`, for one release). Then the OCaml compiler retired:
-  `limen` builds from a C seed (`bootstrap/`), the tests run against it
-  alone, and `src/` keeps only the standard library, the runtime and the
-  design; `bin/limen-lsp` is a script that runs `limen lsp`, for one
-  release. The program tests the export left out run again without
-  OCaml: the seven that needed something set up around them (links out
-  of the fixture, a file's time, a TLS server that asks for a client
-  certificate or cuts its connections) through want.json's `setup` and
-  `server`, and the checks the old suite made itself (the YAML and TOML
-  test suites, a 1 MB YAML document, gzip and zlib output read back by
-  the system's tools) as cases of test/run and test/cli.
+- The self-hosted compiler as the only one, so building Limen needs only a
+  C compiler. Done: `limen` builds from a C seed (`bootstrap/`), a release
+  ships the compiler as one C file (`limen-VERSION.c.gz`), every command and
+  the language server are in `selfhost/`, and the compiler written in OCaml
+  that Limen began with is gone. `run` and `test` build natively, and
+  `limen eval` interprets the IR where there is no C compiler.
 - A playground and short videos beside the book. The playground is done
   (shipped early, in 0.8.1, at book.limen-lang.org/play): the self-hosted compiler builds to WebAssembly
   (`dev/wasm/build.sh`, about 1.6 MB gzipped) and runs in node and in a

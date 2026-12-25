@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The program tests, run against a `limen` alone (no OCaml).
+"""The program tests, run against a `limen`.
 
 Each case is a directory of test/run/: the program NAME.lmn, the modules it
 uses beside it, and want.json, what it must give:
@@ -69,8 +69,7 @@ microcontroller's program can do, under qemu-system-arm.
 
   python3 test/run.py [--limen PATH] [--asan] [--tsan] [--dev | --quick] [--target NAME [--runner CMD]] [--shard K/N] [-j N] [PREFIX...]
 
-test/run was exported from the OCaml compiler's suite, which is gone: a
-new case is a new directory, written by hand like test/cli's.
+A new case is a new directory, written by hand.
 """
 
 import argparse
