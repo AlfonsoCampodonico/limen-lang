@@ -1,0 +1,40 @@
+fn deep(n: Int) -> Int {
+    if n == 0 { 0 } else { deep(n - 1) + 1 }
+}
+
+test "deep" { assert_eq(deep(10), 10) }
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print("hello {root.args()} {1.5 * 3.25}")
+    let ch: Chan[Int] = channel(2)
+    let xs = group g {
+        g.go(|| {
+            for i in 0..<5 { ch.send(i) }
+            ch.close()
+            0
+        })
+        g.go(|| {
+            let mut n = 0
+            while let Some(k) = ch.recv() { n = n + k }
+            n
+        })
+        g.go(|| {
+            root.clock.sleep(20ms)
+            7
+        })
+    }
+    out.print("{xs}")
+    match catch(|| if xs.len() == 3 { panic("caught") }) {
+        Ok(_) => {},
+        Err(e) => out.print("{e}"),
+    }
+    if root.args().len() > 1 {
+        let r = group g { g.go(|| deep(1000000)) }
+        out.print("{r}")
+    }
+    match root.stdin.read_line() {
+        Some(l) => out.print("read {l}"),
+        None => out.print("end"),
+    }
+}

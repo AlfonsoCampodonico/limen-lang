@@ -1,0 +1,48 @@
+use mmio
+
+bits Control: UInt32 {
+    enable: Bool at 0,
+    interrupt: Bool at 3,
+}
+
+device Timer {
+    control: Control at 0x00,
+    value: UInt32 at 0x04,
+    reload: UInt32 at 0x08,
+    clear: UInt32 at 0x0c,
+}
+
+chip Mps2 {
+    timer1: Timer at 0x4000_1000,
+    timer1_irq: Interrupt at 9,
+    soft: Interrupt at 20,
+}
+
+fn deep(n: Int) -> Int {
+    if n == 0 { 0 } else { deep(n - 1) + 1 }
+}
+
+fn main(root: Root) {
+    let c = root.chip
+    let t = c.timer1
+    let ticks: Chan[Int] = channel(4)
+    let n = atomic(0)
+    c.timer1_irq.handle(|| {
+        t.clear.write(1)
+        select {
+            ticks.send(n.add(1)) => {},
+            _ => {},
+        }
+    })
+    t.reload.write(2500.to_uint32())
+    t.control.write({ Control.from_bits(0) with enable: true, interrupt: true })
+    let mut sum = 0
+    for _ in 0..<1000 { sum = sum + (ticks.recv() ?? 0) }
+    c.timer1_irq.off()
+    root.stdout.print("{sum > 1000}")
+    let big = root.args().len() * 100000
+    c.soft.handle(|| {
+        if deep(big) > 5 { panic("no") }
+    })
+    c.soft.raise()
+}

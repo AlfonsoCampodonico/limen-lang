@@ -3217,8 +3217,9 @@ pub fn build_wasm(self: Builder, c_text: Str, exe: Str, lib: Bool) -> Result[(),
 // Compile `c_text` for `b` to `exe`, a .elf file, and next to it the .uf2
 // file where the board takes one. Ok holds what to say of it. `grants`: what
 // limen.toml grants, since nothing starts the program with arguments.
-// `tests`: whether they are in it, which may take virtual devices.
-pub fn build_board(self: Builder, c_text: Str, start: Str, libs: List[Str], b: board.Board, grants: List[Str], tests: Bool, exe: Str) -> Result[Str, Str] {
+// `tests`: whether they are in it, which may take virtual devices. `here`:
+// whether the emulator runs it.
+pub fn build_board(self: Builder, c_text: Str, start: Str, libs: List[Str], b: board.Board, grants: List[Str], tests: Bool, here: Bool, exe: Str) -> Result[Str, Str] {
     let (n, fs) = (self.setting, self.fs)
     let wrong = |to: Str, e: IoError| "limen: cannot write {to}: {e.message()}\n"
     let t = n.target ?? { return Err("limen: no target\n") }
@@ -3230,7 +3231,7 @@ pub fn build_board(self: Builder, c_text: Str, start: Str, libs: List[Str], b: b
     }
     let waits = waiting(false).any(|f| after_runtime(c_text).contains(f))
     // the linker drops what nothing calls; its script says where the rest goes
-    let flags = [if self.dev { "-O1" } else { "-Os" }, "-g", "-fwrapv", "-ffp-contract=off", "-fexceptions", "-w"] + (if t.chosen { ["-mthread-model", "single"] } else { [] }) + b.flags(grants) + (if tests { ["-DLIMEN_BOARD_TEST"] } else { [] }) + (if waits { [] } else { ["-DLIMEN_NO_TASKS"] })
+    let flags = [if self.dev { "-O1" } else { "-Os" }, "-g", "-fwrapv", "-ffp-contract=off", "-fexceptions", "-w"] + (if t.chosen { ["-mthread-model", "single"] } else { [] }) + b.flags(grants, here) + (if tests { ["-DLIMEN_BOARD_TEST"] } else { [] }) + (if waits { [] } else { ["-DLIMEN_NO_TASKS"] })
     let (c_file, start_file, script) = (exe + ".c", exe + ".start.c", exe + ".ld")
     for (path, text) in [(c_file, c_text), (start_file, start), (script, b.linker_script())] {
         fs.write(n.in_fs(path), text).map_error(|e| wrong(path, e))?
@@ -3248,7 +3249,7 @@ pub fn build_board(self: Builder, c_text: Str, start: Str, libs: List[Str], b: b
     if let Some(u) = b.uf2(elf) {
         let to = exe.slice(0, exe.len() - 4) + ".uf2"
         fs.write(n.in_fs(to), u.to_str()).map_error(|e| wrong(to, e))?
-        said = said + "{to}: hold BOOTSEL while you plug the board in, and copy this file to the drive that appears\n"
+        said = said + "{to}: {if b.console == Chip("RP2350") { "hold BOOTSEL while you plug the board in, and " } else { "with the board's UF2 bootloader running, " }}copy this file to the drive that appears\n"
     }
     Ok(said)
 }

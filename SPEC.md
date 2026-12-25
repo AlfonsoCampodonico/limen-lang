@@ -2892,6 +2892,7 @@ upat       = "_" | IDENT | tuplepat ;
   | `wasi-wasm32` | a WebAssembly module: a library for JavaScript when the program has `@export` functions, or else a command (WebAssembly, below) |
   | `rp2350` | a program for the RP2350, the chip of the Raspberry Pi Pico 2, with no operating system (Microcontrollers, below) |
   | `qemu-m33` | the same for the board QEMU has with that processor, a Cortex-M33, to try and test programs on |
+  | the name of a `[board.NAME]` | a program for that board, described in limen.toml (Microcontrollers, below) |
 
   A container platform's names mean the same targets: `linux/arm64`, `linux/amd64`, `linux-amd64`. The C is compiled with [Zig](https://ziglang.org)'s C compiler, `zig cc`, which has every target's C library in it, so `zig` on the PATH (`brew install zig`) is all it needs; on a Mac, `macos-arm64` uses the Mac's own `cc`. `LIMEN_TARGET_CC` names another compiler and its flags instead (`LIMEN_TARGET_CC=aarch64-linux-gnu-gcc`). `CC` and `LIMEN_OPENSSL` are for this machine and are not used. The static targets allocate with [mimalloc](https://github.com/microsoft/mimalloc) (MIT license), which the compiler has in it and links in place of the C library's allocator, for the C libraries a program links too; it adds about 120 KB to a program, and its `MIMALLOC_` environment variables work. With `LIMEN_TARGET_CC` a program has the allocator of that compiler's C library. `--dev`, `--profile` and `--emit-c` work with a target; `LIMEN_BACKEND=native` does too.
 
@@ -2928,6 +2929,43 @@ upat       = "_" | IDENT | tuplepat ;
   - **The end.** A panic no one catches prints what it prints everywhere. After it, or when `main` returns, the chip waits to be reset.
 
   - **Running it here.** `limen run --target qemu-m33 app.lmn -- ARGS` builds a program and runs it in [QEMU](https://www.qemu.org) (`brew install qemu`, `apt install qemu-system-arm`), on a board with the RP2350's processor and memory: its console is the terminal, and its exit status the command's. `limen test --target qemu-m33`, with a FILE or for the whole project, runs each test that way, so `@os("bare")` code is tested with no board. Tests that take a real `Fs`, `Net` or `Env` are skipped, and said to be; `--bench` and `--fuzz` are refused. The chip's own devices are not there: a test takes them as `virtual` ones (section 4, Devices).
+
+  - **A board of your own.** For another chip with a Cortex-M3, M4, M7 or M33, `[board.NAME]` in the program's limen.toml says what it is, and `--target NAME` builds for it:
+
+  ```
+  [board.netduino]                 # an STM32F405
+  cpu = "cortex-m4"
+  clock = 16_000_000
+  interrupts = 82
+  flash = { at = 0x0800_0000, size = "1 MB" }
+  ram = { at = 0x2000_0000, size = "128 KB" }
+  console = { send = 0x4001_1004, receive = 0x4001_1004, status = 0x4001_1000, ready = 0x80, received = 0x20 }
+  setup = [
+      { set = 0x4002_3830, bits = 0x1 },          # GPIOA is on
+      { set = 0x4002_3844, bits = 0x10 },         # and USART1
+      { set = 0x4002_0000, bits = 0x28_0000 },    # pins A9 and A10 are USART1's
+      { set = 0x4002_0024, bits = 0x770 },
+      { write = 0x4001_1008, value = 139 },       # 115200 baud
+      { write = 0x4001_100c, value = 0x200c },    # on, sends and receives
+  ]
+  qemu = "netduinoplus2"
+  ```
+
+  | Line | Meaning |
+  | --- | --- |
+  | `cpu` | `"cortex-m3"`, `"cortex-m4"`, `"cortex-m7"` or `"cortex-m33"` |
+  | `fpu` | what it calculates `Float`s with, by hand (`"none"`) or for some of the way (`"single"`, `"double"`): `"single"` unless said, `"none"` on a Cortex-M3 |
+  | `clock` | how often the processor's clock ticks in a second, once `setup` is done |
+  | `interrupts` | how many interrupts the chip has, not counting the processor's own 16 |
+  | `flash`, `ram` | where they are, and their size in `KB` or `MB` |
+  | `stack`, `task-stack`, `handler-stack` | the stacks of `main`, of each other task and of interrupts; unless said, an eighth of the RAM up to `"32 KB"`, a 32nd up to `"8 KB"` and a 64th up to `"4 KB"` |
+  | `setup` | what to do to registers before the program starts, in order: `write` a `value`, `set` or `clear` `bits`, or `wait` until `bits` are set, or are `value` |
+  | `console` | the serial port that stdout, stderr and stdin are: `send` and `receive` are its registers, and `status` the one whose bits say that a byte can be sent (`ready`, or `busy` for bits that say it cannot) and that one has come (`received`, or `empty`). Or `"debugger"`, for semihosting. Without the line nothing is printed, and stdin is empty |
+  | `random` | where random numbers come from, as `{ receive = ..., status = ..., received = ... }`; without it `root.rand` is E0169 |
+  | `uf2` | the family ID of the chip's UF2 files, to have one made |
+  | `qemu` | the machine that `qemu-system-arm -M` plays the board as, for `limen run` and `limen test` |
+
+  `cpu`, `clock`, `interrupts`, `flash` and `ram` are needed. An address that is not a multiple of 4 is that of a register of one byte. In QEMU the console is the terminal, and `setup` is left out, since the chip there is ready as it is. A stack that is too deep stops the program on these chips as well, by their memory protection unit, which takes up to 512 bytes of each stack; the few made without one do not notice. A mistake in the table is E0321, and only the program's own limen.toml counts.
 
   `limen build --target qemu-m33 app.lmn` gives `app.elf` for `qemu-system-arm -M mps2-an505 -nographic -monitor none -serial none -semihosting-config enable=on,target=native -kernel app.elf`: its console is the terminal, its exit status QEMU's, and its memory as large as a Pico 2's. Arguments follow the program's name in `arg=`: `...,target=native,arg="app one two"`.
 - **Apps for iOS.** `limen build --target ios-simulator todo.lmn` makes `todo.app`, an app for the iPhone and iPad simulators, on a Mac with Xcode, whose compiler and SDK it takes. It runs on iOS 17 and later. This is experimental, as `ui` is, and a phone itself is not a target yet.
@@ -3190,6 +3228,7 @@ roots = ["../assets"]
 - `[package]` takes `name`, and optionally `version`, `description`, `edition` (the edition the package's files are written in, `"2027"` when it names none) `limen` (the oldest release it builds with; section 20 has these two) and `modules` (the files besides `NAME.lmn` that whoever depends on the package may use).
 - `[grants]` takes `net`, `fs`, `listen`, `env`, `exec`, `foreign` and `ui`, each a string or a list of strings written exactly like the text after `--grant KIND=` (`exec = ["git status|log", "make"]`; an empty argument prefix or prefixes for `*` are E0321). `limen caps` lists them, narrowing included (`grant exec=git status|log`, `"grants"` in `--json`). `fs` takes one directory, relative to limen.toml, or `args` for the files the command line names (section 9), with an optional `:ro`. Stdout, Stderr, Stdin, Clock, Rand and Signals are always granted, so listing them is an error. Flags on the command line add to these grants.
 - `[test]` takes `net` and `env`, written as in `[grants]`: what tests that ask for `net: Net` or `env: Env` reach (section 12, Real servers).
+- `[board.NAME]` describes a microcontroller that `--target NAME` builds for (section 17, Microcontrollers). Only the program's own counts.
 - `[app]` says what the program is called as an app for iOS: `name`, `id`, `icon` and `version` (section 17, Apps for iOS). Only the program's own counts.
 - Grants belong to the program being run: only the limen.toml found for the main file is read for them. A dependency's own limen.toml never grants anything, so adding or updating a dependency cannot widen what the program may do. A dependency gets capabilities in exactly one way: your code passes them to it, and only of the kinds its `caps` allow. `[grants]` decides what reaches `main`; `caps` decides which of those may cross into each dependency.
 - `[embed] roots` lists directories, relative to limen.toml, whose files the program's own files may `embed` besides those of its package (section 11). Each must exist and be a directory, links followed (E0321 otherwise). Like grants, they belong to the program: a dependency embeds only its own directory's files, and a dependency whose limen.toml has an `[embed]` table is E0321. Embedding reads files at compile time, not at run time, so a root grants the program nothing when it runs; it only decides what can be built into it.

@@ -20,6 +20,7 @@
 // and reads the variables native.lmn names through the Env. Diagnostics and
 // the usage go to stderr.
 use ast
+use bare
 use board
 use builtin
 use bundle
@@ -314,6 +315,7 @@ fn main(root: Root) -> Int {
             let mut file: Option[Str] = None
             let mut m = Mode { target: None, on: None, dev: false, quick: false, emit_c: false, tests: false, profile: false, coverage: false, for_run: false, for_test: false, bench: false, fuzz: false, pattern: None, json: false, granted: false }
             let mut grants: List[Str] = []
+            let mut on: Option[Str] = None
             let mut i = 0
             while i < rest.len() {
                 let a = rest[i]
@@ -328,14 +330,7 @@ fn main(root: Root) -> Int {
                     continue
                 }
                 if a == "--target" && i + 1 < rest.len() {
-                    match target.named(rest[i + 1], root.exec, root.env) {
-                        Ok(t) => {
-                            m.on = Some(t)
-                        },
-                        Err(e) => {
-                            return die_usage(err, e)
-                        },
-                    }
+                    on = Some(rest[i + 1])
                     i = i + 2
                     continue
                 }
@@ -372,6 +367,22 @@ fn main(root: Root) -> Int {
                     return die_usage(err, "bad build arguments")
                 }
                 i = i + 1
+            }
+            if let Some(name) = on {
+                let boards = match described_boards(cx, name, file) {
+                    Ok(b) => b,
+                    Err(code) => {
+                        return code
+                    },
+                }
+                match target.named(name, boards, root.exec, root.env) {
+                    Ok(t) => {
+                        m.on = Some(t)
+                    },
+                    Err(e) => {
+                        return die_usage(err, e)
+                    },
+                }
             }
             // `limen run` builds for development; `limen test` its test
             // binary, for development but with --bench
@@ -1083,10 +1094,7 @@ fn output(file: Str, m: Mode) -> Str {
 
 // The microcontroller `m` builds for, if it is one.
 fn board(self: Mode) -> Option[board.Board] {
-    match self.on {
-        Some(t) => t.board(),
-        None => None,
-    }
+    self.on.flat_map(|t| t.board)
 }
 
 // Whether the C compiler gets the program as one file, runtime and all.
@@ -1567,7 +1575,7 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, or
     match m.board() {
         Some(b) => {
             // (no test is given a Root)
-            let wrong = if m.tests { [] } else { b.refused(f.loaded.items, c) }
+            let wrong = if m.tests { [] } else { bare.refused(b, f.loaded.items, c) }
             if !wrong.is_empty() {
                 let g = { f with errors: wrong, all: wrong + f.warnings }
                 if m.json { out.print(diag.list_to_json(wrong, f.files)) } else { report(err, g) }
@@ -1575,7 +1583,7 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, or
             }
         },
         None => {
-            let wrong = if m.tests { [] } else { board.chipless(f.loaded.items, c) }
+            let wrong = if m.tests { [] } else { bare.chipless(f.loaded.items, c) }
             if !wrong.is_empty() {
                 let g = { f with errors: wrong, all: wrong + f.warnings }
                 if m.json { out.print(diag.list_to_json(wrong, f.files)) } else { report(err, g) }
@@ -1684,7 +1692,7 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, or
     }
     if let Some(b) = m.board() {
         let grants = if m.tests { [] } else { (f.loaded.manifest.map(|m| m.grants) ?? []).filter(|g| g.0 == "foreign").flat_map(|g| ["--grant", g.0 + "=" + g.1]) }
-        let made = builder.build_board(c_text, sources.board(), ffi.libs(c.items), b, grants, m.tests, exe)
+        let made = builder.build_board(c_text, sources.board(), ffi.libs(c.items), b, grants, m.tests, m.for_run || m.for_test, exe)
         let _ = phases.mark(cx.tm, "cc", t0)
         return match made {
             Ok(said) => {
@@ -4396,10 +4404,10 @@ fn run_cmd(cx: Ctx, root: Root, args: List[Str]) -> Int {
     let on = if at == rest.len() {
         None
     } else {
-        match emulated_board(root, "run", rest[at + 1]) {
+        match emulated_board(cx, root, "run", rest[at + 1], (rest.take(at) + rest.skip(at + 2)).find(|a| !a.starts_with("-"))) {
             Ok(t) => Some(t),
-            Err(m) => {
-                return die_usage(err, m)
+            Err(code) => {
+                return code
             },
         }
     }
@@ -4488,7 +4496,7 @@ fn run_emulated(cx: Ctx, root: Root, file: Str, t: target.Target, dir: Str, gs: 
         },
     }
     let flags = gs.flat_map(|g| if g.starts_with("seed=") { ["--seed", g.slice(5, g.len())] } else { ["--grant", g] })
-    let argv = t.board().flat_map(|c| c.emulated(b.path, flags + ["--"] + args)) ?? []
+    let argv = t.board.flat_map(|c| c.emulated(b.path, flags + ["--"] + args)) ?? []
     // (the program's file goes when it ends, however it ends)
     match root.exec.replace("sh", ["-c", "trap : INT TERM; dir=$1; shift; \"$@\"; code=$?; rm -rf \"$dir\"; exit $code", "sh", dir] + argv) {
         Ok(_) => 0,
@@ -4577,6 +4585,7 @@ fn parse_time(flag: Str, s: Str) -> Result[(Int, Int), Str] {
 fn test_args(cx: Ctx, root: Root, args: List[Str]) -> Int {
     let err = cx.err
     let mut file: Option[Str] = None
+    let mut on: Option[Str] = None
     let mut o = TestOpts { on: None, bench: None, fuzz: None, pattern: None, json: false, coverage: false, seed: 0, seeded: false, grants: [] }
     let mut i = 0
     while i < args.len() {
@@ -4611,12 +4620,7 @@ fn test_args(cx: Ctx, root: Root, args: List[Str]) -> Int {
         } else if a == "--json" {
             o.json = true
         } else if a == "--target" && more {
-            o.on = match emulated_board(root, "test", args[i + 1]) {
-                Ok(t) => Some(t),
-                Err(m) => {
-                    return die_usage(err, m)
-                },
-            }
+            on = Some(args[i + 1])
             i = i + 1
         } else if a == "--coverage" {
             o.coverage = true
@@ -4655,6 +4659,14 @@ fn test_args(cx: Ctx, root: Root, args: List[Str]) -> Int {
     if o.fuzz.is_some() && (o.bench.is_some() || o.coverage) {
         return die_usage(err, "--fuzz builds the program to say which of its code runs: leave out {if o.coverage { "--coverage" } else { "--bench" }}")
     }
+    if let Some(name) = on {
+        o.on = match emulated_board(cx, root, "test", name, file) {
+            Ok(t) => Some(t),
+            Err(code) => {
+                return code
+            },
+        }
+    }
     if let Some(t) = o.on {
         if o.bench.is_some() || o.fuzz.is_some() {
             return die_usage(err, "--target runs tests only: how long something takes in an emulator says nothing of the board, and fuzzing needs files")
@@ -4670,23 +4682,37 @@ fn test_args(cx: Ctx, root: Root, args: List[Str]) -> Int {
     }
 }
 
-// The board `--target NAME` names for `run` or `test`, which run it in an
-// emulator.
-fn emulated_board(root: Root, cmd: Str, name: Str) -> Result[target.Target, Str] {
-    let t = target.named(name, root.exec, root.env)?
-    match t.board() {
-        Some(b) if b.emulator.is_some() => Ok(t),
-        Some(_) => Err("no emulator plays {t.name}: {cmd} --target takes {board.emulators()}, which has the same processor"),
-        None => Err("{cmd} --target takes a board that QEMU can play: {board.emulators()}"),
+// The boards the limen.toml around `file` (or here) describes, for a
+// `--target name` that is no target of Limen's own.
+fn described_boards(cx: Ctx, name: Str, file: Option[Str]) -> Result[List[board.Board], Int] {
+    if target.names([]).contains(name) {
+        return Ok([])
+    }
+    program_toml(cx, file ?? "main.lmn").map(|m| m.map(|m| m.boards) ?? [])
+}
+
+// The board `--target NAME` names for `run` or `test` of `file`, which run
+// it in an emulator. Err is the exit status, once said why.
+fn emulated_board(cx: Ctx, root: Root, cmd: Str, name: Str, file: Option[Str]) -> Result[target.Target, Int] {
+    let boards = described_boards(cx, name, file)?
+    let no = |m: Str| Err(die_usage(cx.err, m))
+    match target.named(name, boards, root.exec, root.env) {
+        Err(m) => no(m),
+        Ok(t) => match t.board {
+            Some(b) if b.qemu != "" => Ok(t),
+            Some(_) if boards.any(|b| b.name == name) => no("nothing says what plays {name}: `qemu = \"MACHINE\"` in [board.{name}] is the one of `qemu-system-arm -M help` with its processor and memory"),
+            Some(_) => no("no emulator plays {t.name}: {cmd} --target takes {board.emulated_ones(boards)}, which has the same processor"),
+            None => no("{cmd} --target takes a board that QEMU can play: {board.emulated_ones(boards)}"),
+        },
     }
 }
 
 // What to say when the emulator that plays `t` is not on the PATH.
 fn no_emulator(root: Root, t: target.Target) -> Option[Str] {
-    let e = t.board()?.emulator?
-    match root.exec.run(e[0], ["--version"]) {
+    let e = board.emulator()
+    match root.exec.run(e, ["--version"]) {
         Ok(_) => None,
-        Err(_) => Some("limen: running a program for {t.name} needs QEMU, and `{e[0]}` is not on the PATH: install it (brew install qemu, or apt install {e[0]})"),
+        Err(_) => Some("limen: running a program for {t.name} needs QEMU, and `{e}` is not on the PATH: install it (brew install qemu, or apt install {e})"),
     }
 }
 
@@ -5250,7 +5276,7 @@ fn run_listed(cx: Ctx, root: Root, o: TestOpts, file: Str, b: Built, mut ran: Ma
     for t in b.listed.filter(|t| !t.bench || !lacks(t).is_empty()) {
         if let Some(on) = o.on && (t.takes_fs || t.needs != "") {
             let what = (if t.takes_fs { ["fs"] } else { [] }) + t.needs.split(" ").filter(|k| k != "")
-            tests.push((t.name + "\t" + no_such() + "{on.name} has no " + what.map(board.lacks).join(" and no "), Ok(()), 0))
+            tests.push((t.name + "\t" + no_such() + "{on.name} has no " + what.map(bare.lacks).join(" and no "), Ok(()), 0))
             continue
         }
         if !lacks(t).is_empty() {
@@ -5303,7 +5329,7 @@ fn run_binary(cx: Ctx, root: Root, exe: Str, args: List[Str], takes_fs: Bool, o:
         Some(d) => ["--grant", "fs=" + d],
         None => [],
     } + o.grants.flat_map(|g| ["--grant", g])
-    let argv = match o.on.flat_map(|t| t.board()).flat_map(|b| b.emulated(exe, args + ["--seed", "{o.seed}"])) {
+    let argv = match o.on.flat_map(|t| t.board).flat_map(|b| b.emulated(exe, args + ["--seed", "{o.seed}"])) {
         Some(a) => a,
         None => [exe] + args + grant,
     }

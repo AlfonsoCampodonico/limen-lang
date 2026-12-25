@@ -6,21 +6,20 @@
 // program and does what the C library asks a kernel for, and the runtime runs
 // with one thread (LIMEN_BOARD in limen_rt.h). Everything else is as for a
 // static Linux program: the C compiler and the C library are Zig's.
+//
+// A board's description is data, whether it is one of Limen's own (`all`) or
+// a [board.NAME] table of the program's limen.toml (`described`).
 use ast
-use builtins
 use diag
-use env
-use typecheck
-use walk
+use tables
 
 // Sizes and addresses are in bytes.
 pub struct Board {
     pub name: Str,
-    // what limen_board.c knows it by: LIMEN_BOARD_<this>
-    pub macro: Str,
-    // Zig's names for its processor's code and calls
-    pub triple: Str,
+    // its processor, as Limen names it: "cortex-m33"
     pub cpu: Str,
+    // "none", "single" or "double"
+    pub fpu: Str,
     // how often the processor's clock ticks in a second, once started
     pub hz: Int,
     // interrupts, besides the processor's own 16
@@ -35,20 +34,278 @@ pub struct Board {
     pub handler_stack: Int,
     // the number UF2 files for it carry, when it takes them
     pub uf2: Option[Int],
-    // the program that plays it on a computer and how that is told which
-    // board it is, when there is one
-    pub emulator: Option[List[Str]],
+    // the machine `qemu-system-arm -M` plays it as, "" for none
+    pub qemu: Str,
+    pub console: Console,
+    // where its random numbers come from, for a described board
+    pub random: Option[Port],
+    // what is written to registers before anything else
+    pub setup: List[Step],
 }
 
-// QEMU's mps2-an505 is there to test with, so it gets the RP2350's memory.
+pub enum Console {
+    // the program that runs it, or its debugger, has it: Arm's semihosting
+    Host,
+    // what limen_board.c knows this chip by: LIMEN_BOARD_<this>
+    Chip(Str),
+    // a serial port: where bytes go, and where they come from
+    Serial(Port, Port),
+    Quiet,
+}
+
+// A register to write to or read from once another one's bits say so: once
+// `status` and `mask` is `mask`, or 0 when not `set`.
+pub struct Port {
+    pub at: Int,
+    pub status: Int,
+    pub mask: Int,
+    pub set: Bool,
+}
+
+pub enum Step {
+    OnWrite(Int, Int),
+    OnSet(Int, Int),
+    OnClear(Int, Int),
+    // until the register and the bits are the value
+    OnWait(Int, Int, Int),
+}
+
+// Limen's own. QEMU's mps2-an505 is there to test with, so it gets the
+// RP2350's memory.
 pub fn all() -> List[Board] {
-    let m33 = Board { name: "qemu-m33", macro: "QEMU", triple: "thumb-linux-musleabihf", cpu: "cortex_m33", hz: 20000000, irqs: 124, flash: 0x10000000, flash_size: 4 << 20, ram: 0x38000000, ram_size: 520 << 10, stack: 32 << 10, task_stack: 8 << 10, handler_stack: 4 << 10, uf2: None, emulator: Some(["qemu-system-arm", "-M", "mps2-an505"]) }
-    [m33, { m33 with name: "rp2350", macro: "RP2350", hz: 150000000, irqs: 52, ram: 0x20000000, uf2: Some(0xe48bff59), emulator: None }]
+    let m33 = Board { name: "qemu-m33", cpu: "cortex-m33", fpu: "single", hz: 20000000, irqs: 124, flash: 0x10000000, flash_size: 4 << 20, ram: 0x38000000, ram_size: 520 << 10, stack: 32 << 10, task_stack: 8 << 10, handler_stack: 4 << 10, uf2: None, qemu: "mps2-an505", console: Host, random: None, setup: [] }
+    [m33, { m33 with name: "rp2350", hz: 150000000, irqs: 52, ram: 0x20000000, uf2: Some(0xe48bff59), qemu: "", console: Chip("RP2350") }]
 }
 
-pub fn named(name: Str) -> Option[Board] {
-    all().find(|b| b.name == name)
+pub fn named(name: Str, more: List[Board]) -> Option[Board] {
+    (all() + more).find(|b| b.name == name)
 }
+
+// The processors a board can have: the name, Zig's name for it, the most
+// interrupts, and the kinds of `fpu` it comes with, the usual one first.
+fn processors() -> List[(Str, Str, Int, List[Str])] {
+    [
+        ("cortex-m3", "cortex_m3", 240, ["none"]),
+        ("cortex-m4", "cortex_m4", 240, ["single", "none"]),
+        ("cortex-m7", "cortex_m7", 240, ["single", "double", "none"]),
+        ("cortex-m33", "cortex_m33", 480, ["single", "none"]),
+    ]
+}
+
+// How `zig cc` is told to compile for it.
+pub fn compiler(self: Board) -> List[Str] {
+    let cpu = processors().find(|p| p.0 == self.cpu).map(|p| p.1) ?? self.cpu
+    let less = match (self.cpu, self.fpu) {
+        ("cortex-m4", "none") => "-vfp4d16sp",
+        ("cortex-m7", "none") => "-fp_armv8d16sp-fp_armv8d16",
+        ("cortex-m7", "single") => "-fp64",
+        ("cortex-m33", "none") => "-fp_armv8d16sp",
+        _ => "",
+    }
+    ["-target", if self.fpu == "none" { "thumb-linux-musleabi" } else { "thumb-linux-musleabihf" }, "-mcpu=" + cpu + less]
+}
+
+// ---------- [board.NAME] in limen.toml ----------
+
+// The board a table of limen.toml describes. Every problem is E0321, at the
+// line it is on.
+pub fn described(t: tables.Table) -> Result[Board, diag.Diag] {
+    let name = t.name.slice(6, t.name.len())
+    let bad = |span: ast.Span, m: Str| diag.error("E0321", span, m)
+    if name == "" || all().any(|b| b.name == name) || name.contains("_") || ["linux-", "macos-", "ios-", "wasi-"].any(|p| name.starts_with(p)) {
+        return Err(bad(t.span, "a board's name is one Limen has not itself, of letters, digits and `-`: [board.nucleo]"))
+    }
+    let known = ["cpu", "fpu", "clock", "interrupts", "flash", "ram", "stack", "task-stack", "handler-stack", "console", "random", "setup", "uf2", "qemu"]
+    for (i, k) in t.keys.with_index() {
+        if !known.contains(k.name) {
+            return Err(bad(k.span, "unknown key `{k.name}` in [{t.name}]; a board has {known.join(", ")}"))
+        }
+        if t.keys.take(i).any(|o| o.name == k.name) {
+            return Err(bad(k.span, "[{t.name}] {k.name} is listed twice"))
+        }
+    }
+    let get = |k: Str| t.keys.find(|x| x.name == k)
+    let need = |k: Str, how: Str| match get(k) {
+        Some(x) => Ok(x),
+        None => Err(bad(t.span, "[{t.name}] needs a line `{k} = {how}`")),
+    }
+    let word = |k: Str, usual: Str, of: List[Str]| match get(k) {
+        None => Ok(usual),
+        Some(x) => match x.value {
+            VStr(s) if of.contains(s) => Ok(s),
+            _ => Err(bad(x.span, "[{t.name}] {k} is one of {of.map(|o| "\"{o}\"").join(", ")}")),
+        },
+    }
+    let whole = |k: tables.Key, what: Str, lo: Int, hi: Int| match k.value {
+        VNum(n) if n >= lo && n <= hi => Ok(n),
+        _ => Err(bad(k.span, "[{t.name}] {k.name} is {what}")),
+    }
+    let names = processors().map(|p| p.0)
+    let cpu_key = need("cpu", "\"cortex-m4\"")?
+    let cpu = word("cpu", "", names)?
+    let (_, _, most, fpus) = processors().find(|p| p.0 == cpu) ?? { return Err(bad(cpu_key.span, "unknown cpu")) }
+    let fpu = word("fpu", fpus[0], fpus)?
+    let hz = whole(need("clock", "168_000_000")?, "how often the processor's clock ticks in a second: 168_000_000", 100000, 4000000000)?
+    let irqs = whole(need("interrupts", "82")?, "how many interrupts the chip has, up to {most} for a {cpu}, as its datasheet lists them", 1, most)?
+    let memory = |k: Str, how: Str| {
+        let x = need(k, how)?
+        match x.value {
+            VTable([("at", VNum(at)), ("size", VStr(s))]) if at < 1 << 32 => match bytes_in(s) {
+                Some(n) if n >= 1024 && at + n <= 1 << 32 => Ok((x, at, n)),
+                _ => Err(bad(x.span, "`{s}` is not a size: write \"512 KB\" or \"1 MB\"")),
+            },
+            _ => Err(bad(x.span, "[{t.name}] {k} says where it is and how large: `{how}`")),
+        }
+    }
+    let (flash_key, flash, flash_size) = memory("flash", "\{ at = 0x0800_0000, size = \"1 MB\" \}")?
+    let (ram_key, ram, ram_size) = memory("ram", "\{ at = 0x2000_0000, size = \"128 KB\" \}")?
+    let table = vectors(irqs)
+    if flash % table != 0 {
+        return Err(bad(flash_key.span, "the program begins with the table of its {irqs} interrupts, which the processor wants at a multiple of {table}"))
+    }
+    if ram % 8 != 0 || ram < flash + flash_size && flash < ram + ram_size {
+        return Err(bad(ram_key.span, "the RAM is where the flash is, or not at a multiple of 8"))
+    }
+    // a part of the RAM unless said, in whole KB
+    let size = |k: Str, usual: Int| match get(k) {
+        None => Ok(usual / 1024 * 1024),
+        Some(x) => match x.value {
+            VStr(s) => match bytes_in(s) {
+                Some(n) if n >= 1024 && n < ram_size => Ok(n),
+                _ => Err(bad(x.span, "[{t.name}] {k} is a size of at least 1 KB that fits the RAM: \"8 KB\"")),
+            },
+            _ => Err(bad(x.span, "[{t.name}] {k} is a size of at least 1 KB that fits the RAM: \"8 KB\"")),
+        },
+    }
+    let stack = size("stack", (ram_size / 8).max(4096).min(32 << 10))?
+    let task_stack = size("task-stack", (ram_size / 32).max(2048).min(8 << 10))?
+    let handler_stack = size("handler-stack", (ram_size / 64).max(1024).min(4 << 10))?
+    if stack + handler_stack + 4096 > ram_size {
+        return Err(bad(ram_key.span, "the stacks leave nothing of this RAM: `stack` and `handler-stack` say how large they are"))
+    }
+    let console = match get("console") {
+        None => Quiet,
+        Some(x) => serial(x, |m| bad(x.span, m))?,
+    }
+    let random = match get("random") {
+        None => None,
+        Some(x) => {
+            let how = "[{t.name}] random says which register has random numbers, and which bits of another say that it has one: `\{ receive = 0x5006_0808, status = 0x5006_0804, received = 0x1 \}`"
+            match x.value {
+                VTable(fs) if fs.all(|f| ["receive", "status", "received", "empty"].contains(f.0)) => Some(port(fs, "receive", "received", "empty") ?? { return Err(bad(x.span, how)) }),
+                _ => {
+                    return Err(bad(x.span, how))
+                },
+            }
+        },
+    }
+    let setup = match get("setup") {
+        None => [],
+        Some(x) => {
+            let how = "a step of [{t.name}] setup is one of `\{ write = ADDRESS, value = N \}`, `\{ set = ADDRESS, bits = N \}`, `\{ clear = ADDRESS, bits = N \}` and `\{ wait = ADDRESS, bits = N \}`, which waits until the bits are set, or are `value = N`"
+            match x.value {
+                VTables(ts) => {
+                    let mut out: List[Step] = []
+                    for (i, s) in ts.with_index() {
+                        out.push(step(s) ?? { return Err(bad(x.span, how).note("the wrong one is number {i + 1}")) })
+                    }
+                    out
+                },
+                _ => {
+                    return Err(bad(x.span, how))
+                },
+            }
+        },
+    }
+    let uf2 = match get("uf2") {
+        None => None,
+        Some(k) => Some(whole(k, "the number UF2 files for this chip carry (its family ID): 0x57755a57", 0, (1 << 32) - 1)?),
+    }
+    let qemu = match get("qemu") {
+        None => "",
+        Some(x) => match x.value {
+            VStr(m) if m != "" && !m.starts_with("-") && m.bytes().all(|c| c == 45 || c == 46 || c == 95 || c >= 48 && c <= 57 || c >= 97 && c <= 122) => m,
+            _ => {
+                return Err(bad(x.span, "[{t.name}] qemu is the machine that `qemu-system-arm -M` plays the board as: \"netduinoplus2\""))
+            },
+        },
+    }
+    Ok(Board { name, cpu, fpu, hz, irqs, flash, flash_size, ram, ram_size, stack, task_stack, handler_stack, uf2, qemu, console, random, setup })
+}
+
+// "512 KB" and "1 MB", in bytes.
+fn bytes_in(s: Str) -> Option[Int] {
+    let (n, unit) = match s.split(" ") {
+        [n, "KB"] => (n, 1024),
+        [n, "MB"] => (n, 1024 * 1024),
+        _ => {
+            return None
+        },
+    }
+    let n = n.parse_int()?
+    if n > 0 && n < 1 << 20 { Some(n * unit) } else { None }
+}
+
+// How the table of interrupts is aligned: the power of two that holds it.
+fn vectors(irqs: Int) -> Int {
+    let mut n = 128
+    while n < (16 + irqs) * 4 {
+        n = n * 2
+    }
+    n
+}
+
+fn number(fs: List[(Str, tables.Value)], k: Str) -> Option[Int] {
+    let (_, v) = fs.find(|f| f.0 == k)?
+    match v {
+        VNum(n) if n < 1 << 32 => Some(n),
+        _ => None,
+    }
+}
+
+// The register `at` names, ready when the bits `yes` of `status` are set, or
+// those of `no` are not.
+fn port(fs: List[(Str, tables.Value)], at: Str, yes: Str, no: Str) -> Option[Port] {
+    let status = number(fs, "status")?
+    match (number(fs, yes), number(fs, no)) {
+        (Some(mask), None) => Some(Port { at: number(fs, at)?, status, mask, set: true }),
+        (None, Some(mask)) => Some(Port { at: number(fs, at)?, status, mask, set: false }),
+        _ => None,
+    }
+}
+
+fn serial(k: tables.Key, bad: fn(Str) -> diag.Diag) -> Result[Console, diag.Diag] {
+    let how = "a board's console is \"debugger\", or a serial port, as in `\{ send = 0x4001_1004, receive = 0x4001_1004, status = 0x4001_1000, ready = 0x80, received = 0x20 \}`: `ready` has the bits of `status` that say a byte can be sent, or `busy` those that say it can't, and `received` those that say one has come, or `empty` that none has"
+    match k.value {
+        VStr("debugger") => Ok(Host),
+        VTable(fs) if fs.all(|f| ["send", "receive", "status", "ready", "busy", "received", "empty"].contains(f.0)) => match (port(fs, "send", "ready", "busy"), port(fs, "receive", "received", "empty")) {
+            (Some(s), Some(r)) => Ok(Serial(s, r)),
+            _ => Err(bad(how)),
+        },
+        _ => Err(bad(how)),
+    }
+}
+
+fn step(fs: List[(Str, tables.Value)]) -> Option[Step] {
+    match fs {
+        [("write", VNum(at)), ("value", VNum(v))] => Some(OnWrite(at, v)),
+        [("set", VNum(at)), ("bits", VNum(v))] => Some(OnSet(at, v)),
+        [("clear", VNum(at)), ("bits", VNum(v))] => Some(OnClear(at, v)),
+        [("wait", VNum(at)), ("bits", VNum(v))] => Some(OnWait(at, v, v)),
+        [("wait", VNum(at)), ("bits", VNum(v)), ("value", VNum(is))] => Some(OnWait(at, v, is)),
+        _ => None,
+    }
+}
+
+// Whether `random` alone says where random numbers come from.
+pub fn random_unknown(self: Board) -> Bool {
+    match self.console {
+        Host | Chip(_) => false,
+        _ => self.random.is_none(),
+    }
+}
+
+// ---------- building and running ----------
 
 // `words` as limen_board.c reads them: one string, with spaces between, and
 // any character that could be read another way (by a C compiler, or by
@@ -60,19 +317,55 @@ fn encoded(words: List[Str]) -> Str {
 // The command that runs `elf` on this computer as the board would, started
 // with `args`: its console is the command's, and its exit status too.
 pub fn emulated(self: Board, elf: Str, args: List[Str]) -> Option[List[Str]] {
-    let e = self.emulator?
-    Some(e + ["-nographic", "-monitor", "none", "-serial", "none", "-semihosting-config", "enable=on,target=native,arg=" + encoded(["limen"] + args), "-kernel", elf])
+    if self.qemu == "" {
+        return None
+    }
+    Some([emulator(), "-M", self.qemu, "-nographic", "-monitor", "none", "-serial", "none", "-semihosting-config", "enable=on,target=native,arg=" + encoded(["limen"] + args), "-kernel", elf])
 }
 
-// The boards this computer can play, for a message.
-pub fn emulators() -> Str {
-    all().filter(|b| b.emulator.is_some()).map(|b| b.name).join(", ")
+// The program that plays boards on a computer.
+pub fn emulator() -> Str {
+    "qemu-system-arm"
+}
+
+// The boards it can play, of Limen's own and `more`, for a message.
+pub fn emulated_ones(more: List[Board]) -> Str {
+    (all() + more).filter(|b| b.qemu != "").map(|b| b.name).join(", ")
 }
 
 // The C compiler's flags for it, whoever's compiler it is. `words`: what the
 // program finds after its name, as if it had been started with them.
-pub fn flags(self: Board, words: List[Str]) -> List[Str] {
-    ["-DLIMEN_BOARD", "-DLIMEN_BOARD_{self.macro}", "-DLIMEN_BOARD_HZ={self.hz}", "-DLIMEN_BOARD_IRQS={self.irqs}", "-DLIMEN_BOARD_TASK_STACK={self.task_stack}", "-DLIMEN_BOARD_SCHED_STACK=2048", "-DLIMEN_BOARD_WORDS=\"{encoded(words)}\"", "-ffunction-sections", "-fdata-sections", "-nostartfiles"]
+// `here`: the program is for the emulator, which has the console, and whose
+// chip needs no setting up.
+pub fn flags(self: Board, words: List[Str], here: Bool) -> List[Str] {
+    let def = |k: Str, v: Str| "-DLIMEN_BOARD_{k}={v}"
+    let ports = |k: Str, p: Port| [def(k, "{p.at}u"), def(k + "_STATUS", "{p.status}u"), def(k + "_MASK", "{p.mask}u"), def(k + "_IS", "{if p.set { p.mask } else { 0 }}u")]
+    let console = match self.console {
+        Chip(c) => ["-DLIMEN_BOARD_" + c],
+        _ if here => ["-DLIMEN_BOARD_HOST"],
+        Host => ["-DLIMEN_BOARD_HOST"],
+        Serial(s, r) => ports("SEND", s) + ports("RECEIVE", r),
+        Quiet => [],
+    }
+    let random = match self.random {
+        Some(p) if !here => ports("RANDOM", p),
+        _ => [],
+    }
+    let steps = if here { [] } else {
+        self.setup.map(|s| match s {
+            OnWrite(at, v) => "\{0,{at}u,{v}u,0\}",
+            OnSet(at, v) => "\{1,{at}u,{v}u,0\}",
+            OnClear(at, v) => "\{2,{at}u,{v}u,0\}",
+            OnWait(at, v, is) => "\{3,{at}u,{v}u,{is}u\}",
+        })
+    }
+    ["-DLIMEN_BOARD"] + console + random + (if steps.is_empty() { [] } else { [def("SETUP", steps.join(","))] }) + [def("HZ", "{self.hz}"), def("IRQS", "{self.irqs}"), def("TASK_STACK", "{self.task_stack}"), def("SCHED_STACK", "{if self.cpu == "cortex-m33" { 2048 } else { 2560 }}"), def("WORDS", "\"{encoded(words)}\""), "-ffunction-sections", "-fdata-sections", "-nostartfiles"]
+}
+
+// Everything that makes one board's programs differ from another's of the
+// same name, for the keys of what the caches keep.
+pub fn key(self: Board) -> Str {
+    (self.compiler() + self.flags([], false) + [self.linker_script(), "{self.uf2 ?? 0}", self.qemu]).join(" ")
 }
 
 fn hex(n: Int) -> Str {
@@ -210,51 +503,4 @@ pub fn uf2(self: Board, elf: Bytes) -> Option[Bytes] {
         out.push_all(block.slice(288, 512))
     }
     Some(out)
-}
-
-// ---------- what a program cannot use ----------
-
-// What a board has nothing of that a test can ask for, as `Listed` in
-// limen.lmn says it.
-pub fn lacks(what: Str) -> Str {
-    if what == "net" { "network" } else if what == "env" { "environment" } else { "files" }
-}
-
-// The fields of `Root` a board has nothing for, and why.
-fn absent() -> List[(Str, Str)] {
-    [("net", "no network"), ("listen", "no network"), ("fs", "no files"), ("exec", "no other programs"), ("env", "no environment"), ("signals", "no signals"), ("ui", "no windows")]
-}
-
-// Each use of such a field in the program's items, as an error, and each
-// interrupt of its chip that the board's has not.
-pub fn refused(self: Board, items: List[ast.Item], c: typecheck.Checked) -> List[diag.Diag] {
-    let mut out: List[diag.Diag] = []
-    let has = builtins.root_fields().map(|f| f.0).filter(|f| !absent().any(|a| a.0 == f))
-    for i in items {
-        if let IStruct(s) = i && let Some(d) = s.device && d.chip {
-            for (f, r) in s.fields.zip(d.regs) {
-                if let TyName(n, []) = f.ty.desc && env.is_interrupt(c.cx, n) && r.at >= self.irqs { out.push(diag.error("E0170", r.at_span, "`{f.name}` is interrupt {r.at}, and the last one of {self.name} is {self.irqs - 1}")) }
-            }
-        }
-        for e in walk.item(i) {
-            if let EField(r, name, at) = e.desc {
-                if let (Some((_, why)), Some(t)) = (absent().find(|a| a.0 == name), c.state.types.get(r.id)) && c.state.subst.repr(t) == TCap("Root") { out.push(diag.error("E0169", at, "a program for {self.name} has no `root.{name}`: a board has {why}").note("it has " + has.map(|f| "`root.{f}`").join(", "))) }
-            }
-        }
-    }
-    out
-}
-
-// Each use of `root.chip` in a program that is built for a computer, as an
-// error: the devices are at addresses only the chip has.
-pub fn chipless(items: List[ast.Item], c: typecheck.Checked) -> List[diag.Diag] {
-    let mut out: List[diag.Diag] = []
-    for i in items {
-        for e in walk.item(i) {
-            if let EField(r, "chip", at) = e.desc {
-                if let Some(t) = c.state.types.get(r.id) && c.state.subst.repr(t) == TCap("Root") { out.push(diag.error("E0169", at, "a program has `root.chip` only on its chip").note("build it for one, as in `limen build --target rp2350`; a test can take a `virtual` device")) }
-            }
-        }
-    }
-    out
 }

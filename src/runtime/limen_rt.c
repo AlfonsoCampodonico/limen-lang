@@ -11319,8 +11319,10 @@ __attribute__((noreturn, noinline, cold)) W_RT void w_wasm_stack_over(void) {
 /* w_board_switch(save, to, limit): what the ABI has a call keep goes on this
    stack, whose pointer goes to *save, and the stack at `to` is the one we
    are on, down to `limit`: the processor stops a push below that
-   (limen_board.c, the fault handler). The limit is 0 while the pointer
-   changes, since either stack may be the lower one. */
+   (limen_board.c, the fault handler). psplim is 0 while the pointer
+   changes, since either stack may be the lower one; a processor without it
+   gets the 256 bytes from there as the first region of its memory
+   protection unit, which has no access to them (MPU_RBAR). */
 void w_board_switch(void **save, void *to, char *limit);
 void w_board_tramp(void);
 __asm__(
@@ -11331,9 +11333,16 @@ __asm__(
   "  vpush {d8-d15}\n"
 #endif
   "  str sp, [r0]\n"
+#if __ARM_ARCH >= 8
   "  movs r3, #0\n  msr psplim, r3\n"
   "  mov sp, r1\n"
   "  msr psplim, r2\n"
+#else
+  "  ldr r3, =0xE000ED9C\n"
+  "  adds r2, #255\n  lsrs r2, r2, #8\n  lsls r2, r2, #8\n  adds r2, #16\n"
+  "  str r2, [r3]\n  dsb\n  isb\n"
+  "  mov sp, r1\n"
+#endif
 #ifdef __ARM_FP
   "  vpop {d8-d15}\n"
 #endif
@@ -11616,10 +11625,11 @@ W_RT void w_run(void (*entry)(void *), void *arg) {
   w_one_main_.sp = w_wasm_sp() - 1024;
 #elif !defined(LIMEN_NO_TASKS)
   {
-    uint32_t sp, limit;
-    __asm__ volatile("mrs %0, psp\nmrs %1, psplim" : "=r"(sp), "=r"(limit));
+    extern char __stack_limit[];   /* the linker script's */
+    uint32_t sp;
+    __asm__ volatile("mrs %0, psp" : "=r"(sp));
     w_one_worker.sched.map = (char *)(uintptr_t)(sp - LIMEN_BOARD_SCHED_STACK);
-    w_one_main_.map = (char *)(uintptr_t)limit;
+    w_one_main_.map = __stack_limit;
     w_one_main_.sp = (void *)(uintptr_t)((sp - LIMEN_BOARD_SCHED_STACK) & ~15u);
     w_one_frame(&w_one_main_);
   }

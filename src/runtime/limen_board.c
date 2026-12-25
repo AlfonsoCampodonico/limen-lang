@@ -1,7 +1,7 @@
 /* What stands in for an operating system on a microcontroller (an Arm
-   Cortex-M of the v8-M mainline kind, such as the Cortex-M33): `limen build
-   --target qemu-m33` and `--target rp2350` compile this file next to the
-   program (selfhost/board.lmn, which also writes the linker script).
+   Cortex-M3, M4, M7 or M33): `limen build --target rp2350`, or another board,
+   compiles this file next to the program (selfhost/board.lmn, which also
+   writes the linker script).
 
    The program is the same C as everywhere else, with the runtime's one-thread
    mode (LIMEN_BOARD, limen_rt.c), and it is linked with the same C library as
@@ -22,13 +22,18 @@
      stopped: a few bytes of memory of its own, and a way to end the program;
 
    Stacks. Exceptions have a small stack of their own (msp); the program and
-   its tasks run on psp, with psplim at the end of the stack in use, below
-   which the processor itself refuses to go. Priorities: `svc` has the lowest,
+   its tasks run on psp. The processor refuses to go below the end of the one
+   in use: the M33 has a register for it, psplim, and the others a memory
+   protection unit, which keeps the last 256 bytes of a stack from being
+   touched (w_board_guard). A chip that was built without one has no such
+   check. Priorities: `svc` has the lowest,
    so everything can interrupt the calls, the clock's tick above all.
 
-   Three things a chip has are different from board to board, chosen by
-   LIMEN_BOARD_QEMU or LIMEN_BOARD_RP2350: board_init, the console and
-   board_exit. */
+   What is different from board to board, at the end of this file: board_init,
+   the console, the random numbers and board_exit. LIMEN_BOARD_HOST: a program
+   on a computer has them, an emulator or a debugger. LIMEN_BOARD_RP2350: that
+   chip's own. Neither: a board that limen.toml describes, by the numbers in
+   LIMEN_BOARD_SETUP, _SEND, _RECEIVE and _RANDOM. */
 #include <errno.h>
 #include <elf.h>
 #include <fcntl.h>
@@ -87,6 +92,28 @@ _Bool compare_8(volatile uint64_t *p, uint64_t *was, uint64_t v, int o, int o2) 
   if (!same) *was = old;
   return same;
 }
+
+/* ---- the end of a stack ---- */
+
+#if __ARM_ARCH >= 8
+#define SPLIM(name) "msr " name ", r0\n"
+#else
+#define SPLIM(name) ""
+#define MPU 0xE000ED90
+/* region n: the first 256 bytes from `at` that begin at a multiple of 256 */
+static void guard(uint32_t n, uintptr_t at) {
+  REG(MPU + 0xC) = ((uint32_t)at + 255 & ~255u) | 1u << 4 | n;
+}
+static void guards(void) {
+  if (!(REG(MPU) >> 8 & 255)) return;
+  for (uint32_t n = 0; n < 2; n++) {
+    guard(n, (uintptr_t)(n ? __handler_limit : __stack_limit));
+    REG(MPU + 0x10) = 1u << 28 | 7u << 1 | 1;   /* no access, no code, 2^(7+1) bytes, on */
+  }
+  REG(MPU + 0x4) = 1u << 2 | 1;                 /* on, but not in a hard fault; the rest of memory as without it */
+  __asm__ volatile("dsb\n\tisb" : : : "memory");
+}
+#endif
 
 /* ---- the clock: SysTick, a thousand times a second ---- */
 
@@ -190,7 +217,20 @@ __attribute__((naked)) void SVC_Handler(void) {
 /* ---- faults ---- */
 
 #define CFSR 0xE000ED28
-#define STKOF (1u << 20)   /* a push below psplim */
+#if __ARM_ARCH >= 8
+#define STACK_OVER(why) ((why) & 1u << 20)   /* a push below psplim */
+#else
+/* a push in the guard while an exception began, which says no address, or a
+   load or a store there */
+static int in_guard(uint32_t at) {
+  for (uint32_t n = 0; n < 2; n++) {
+    REG(MPU + 0x8) = n;
+    if (REG(MPU) >> 8 & 255 && at - (REG(MPU + 0xC) & ~255u) < 256) return 1;
+  }
+  return 0;
+}
+#define STACK_OVER(why) ((why) & (1u << 4 | 1u << 5) || ((why) & 1u << 7 && in_guard(REG(0xE000ED34))))
+#endif
 #define NOCP (1u << 19)
 /* musl reads its thread pointer from a register the larger Arm processors
    have and these do not: do that instruction for it. It is rare: the
@@ -211,13 +251,14 @@ void w_fault(uint32_t *f, uint32_t *high, uint32_t ret) {
   uint32_t why = REG(CFSR);
   REG(CFSR) = why;
   if ((why & NOCP) && thread_pointer_read(f, high)) return;
-  if (why & STKOF) {
+  if (STACK_OVER(why)) {
     say(ret & 8 ? "panic: stack overflow\n" : "panic: stack overflow, in an interrupt's handler\n");
     board_exit(1);
   }
   say("panic: the processor stopped the program (fault status ");
   say_hex(why);
-  if (why & 0x8200) { say(", address "); say_hex(REG(0xE000ED38)); }
+  if (why & 0x8000) { say(", address "); say_hex(REG(0xE000ED38)); }
+  else if (why & 0x80) { say(", address "); say_hex(REG(0xE000ED34)); }
   if (ret & 4) { say(", at "); say_hex(f[6]); }
   say(ret & 8 ? ")\n" : "), in an interrupt's handler\n");
   board_exit(1);
@@ -225,7 +266,7 @@ void w_fault(uint32_t *f, uint32_t *high, uint32_t ret) {
 __attribute__((naked)) void Fault_Handler(void) {
   __asm__ volatile(
     "movs r0, #0\n"          /* a handler that ran out of stack: there is a little below it, for the message */
-    "msr msplim, r0\n"
+    SPLIM("msplim")
     "tst lr, #4\n"
     "ite eq\n"
     "mrseq r0, msp\n"
@@ -239,7 +280,7 @@ __attribute__((naked)) void Fault_Handler(void) {
     "mov lr, r2\n"
     "pop {r4-r11}\n"
     "ldr r0, =__handler_limit\n"
-    "msr msplim, r0\n"
+    SPLIM("msplim")
     "bx lr\n");
 }
 void Unexpected_Handler(void) { say("panic: an exception nothing handles\n"); board_exit(1); }
@@ -462,6 +503,21 @@ __attribute__((noreturn, used)) static void start(void) {
   board_exit(0);
 }
 
+/* What [board.NAME] in limen.toml has as `setup`: in order, a register gets
+   a value (0), or has bits set (1) or cleared (2), or is waited for (3). */
+static void setup(void) {
+#ifdef LIMEN_BOARD_SETUP
+  static const struct { uint32_t what, at, bits, is; } steps[] = { LIMEN_BOARD_SETUP };
+  for (size_t i = 0; i < sizeof steps / sizeof *steps; i++) {
+    uint32_t at = steps[i].at, bits = steps[i].bits;
+    if (steps[i].what == 0) REG(at) = bits;
+    else if (steps[i].what == 1) REG(at) |= bits;
+    else if (steps[i].what == 2) REG(at) &= ~bits;
+    else while ((REG(at) & bits) != steps[i].is) {}
+  }
+#endif
+}
+
 __attribute__((noreturn, used)) static void reset(void) {
   memcpy(__data_start, __data_load, (size_t)(__data_end - __data_start));
   memset(__bss_start, 0, (size_t)(__bss_end - __bss_start));
@@ -469,6 +525,10 @@ __attribute__((noreturn, used)) static void reset(void) {
   REG(0xE000ED24) |= 7u << 16;                       /* memory, bus and usage faults have handlers of their own */
   REG(0xE000ED14) |= 1u << 4;                        /* dividing by zero is a fault, not 0 */
   REG(0xE000ED1C) = 0xFFu << 24;                     /* svc: the lowest priority */
+#if __ARM_ARCH < 8
+  guards();
+#endif
+  setup();
   board_init();
   REG(0xE000E014) = LIMEN_BOARD_HZ / 1000 - 1;       /* SysTick: reload, value, on with its interrupt and the processor's clock */
   REG(0xE000E018) = 0;
@@ -476,7 +536,8 @@ __attribute__((noreturn, used)) static void reset(void) {
   start_time = board_time();
   __asm__ volatile(
     "msr psp, %0\n"
-    "msr psplim, %1\n"
+    "mov r0, %1\n"
+    SPLIM("psplim")
     "movs r0, #2\n"
     "msr control, r0\n"     /* thread code uses psp from here on */
     "isb\n"
@@ -490,13 +551,15 @@ __attribute__((naked, noreturn)) void Reset_Handler(void) {
   __asm__ volatile(
     "cpsid i\n"
     "ldr r0, =__handler_limit\n"
-    "msr msplim, r0\n"
+    SPLIM("msplim")
     "ldr r0, =__handler_top\n"
     "mov sp, r0\n"
+#ifdef __ARM_FP
     "ldr r0, =0xE000ED88\n"       /* CPACR: the FPU, for everyone */
     "ldr r1, [r0]\n"
     "orr r1, r1, #0xF00000\n"
     "str r1, [r0]\n"
+#endif
     "dsb\n"
     "isb\n"
     "cpsie i\n"
@@ -514,8 +577,8 @@ __attribute__((section(".vectors"), used)) void (*const vectors[VECTORS])(void) 
 
 /* ================ the boards ================ */
 
-#if defined(LIMEN_BOARD_QEMU)
-/* ---- QEMU's mps2-an505 ----
+#if defined(LIMEN_BOARD_HOST)
+/* ---- played by QEMU, or run by a debugger ----
    The console, the arguments and the exit status go through semihosting:
    `bkpt 0xab` asks the program that runs this one. */
 static int semi(int op, const void *block) {
@@ -666,5 +729,56 @@ __attribute__((noreturn)) static void board_exit(int code) {
   for (;;) __asm__ volatile("wfi");
 }
 #else
-#error "limen_board.c: which board?"
+/* ---- a board that limen.toml describes ---- */
+/* a register at a multiple of 4 is a word, and any other a byte */
+static inline uint32_t in(uint32_t at) { return at % 4 ? *(volatile uint8_t *)(uintptr_t)at : REG(at); }
+static inline void out(uint32_t at, uint8_t v) { if (at % 4) *(volatile uint8_t *)(uintptr_t)at = v; else REG(at) = v; }
+#define READY(port) ((in(port##_STATUS) & port##_MASK) == port##_IS)
+static void board_init(void) {}
+#ifdef LIMEN_BOARD_SEND
+static void send(char c) {
+  while (!READY(LIMEN_BOARD_SEND)) {}
+  out(LIMEN_BOARD_SEND, (uint8_t)c);
+}
+static void board_write(int fd, const char *p, size_t n) {
+  (void)fd;
+  for (size_t i = 0; i < n; i++) { if (p[i] == '\n') send('\r'); send(p[i]); }
+}
+static long board_read(char *p, size_t n) {
+  size_t k = 0;
+  while (k < n) {
+    if (!READY(LIMEN_BOARD_RECEIVE)) { if (k) break; continue; }
+    char c = (char)in(LIMEN_BOARD_RECEIVE);
+    if (c == '\r') c = '\n';   /* what a terminal's Enter key sends */
+    p[k++] = c;
+    if (c == '\n') break;
+  }
+  return (long)k;
+}
+#else
+static void board_write(int fd, const char *p, size_t n) { (void)fd; (void)p; (void)n; }
+static long board_read(char *p, size_t n) { (void)p; (void)n; return 0; }
+#endif
+#ifdef LIMEN_BOARD_RANDOM
+static long board_random(unsigned char *p, size_t n) {
+  for (size_t k = 0; k < n;) {
+    while (!READY(LIMEN_BOARD_RANDOM)) {}
+    uint32_t v = in(LIMEN_BOARD_RANDOM);
+    for (int j = 0; j < (LIMEN_BOARD_RANDOM % 4 ? 1 : 4) && k < n; j++, v >>= 8) p[k++] = (unsigned char)v;
+  }
+  return (long)n;
+}
+#else
+static long board_random(unsigned char *p, size_t n) { (void)p; (void)n; return -ENOSYS; }   /* what needs some makes do with the clock (w_seed_hash) */
+#endif
+static int64_t board_time(void) { return 0; }
+static char *start_text(void) { return NULL; }
+/* Nothing is left to run. What was written last is on its way out: a tenth
+   of a second is enough at any speed a console has. */
+__attribute__((noreturn)) static void board_exit(int code) {
+  (void)code;
+  for (volatile uint32_t i = 0; i < LIMEN_BOARD_HZ / 80; i++) {}
+  IRQ_OFF();
+  for (;;) __asm__ volatile("wfi");
+}
 #endif

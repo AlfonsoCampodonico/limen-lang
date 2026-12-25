@@ -1,0 +1,311 @@
+// The subset of TOML that limen.toml is written in: tables, strings, whole
+// numbers, arrays of strings or of inline tables, and inline tables. Every
+// problem is E0321, at the place in the file.
+use ast
+use diag
+
+pub enum Value {
+    VStr(Str),
+    VNum(Int),
+    VArr(List[Str]),
+    VTable(List[(Str, Value)]),
+    // an array of inline tables
+    VTables(List[List[(Str, Value)]]),
+}
+
+// A table of the file: its name ("" for the keys before the first header),
+// whether it was written [[name]], its header's span, and its keys.
+pub struct Table {
+    pub name: Str,
+    pub array: Bool,
+    pub span: ast.Span,
+    pub keys: List[Key],
+}
+
+pub struct Key {
+    pub name: Str,
+    pub value: Value,
+    // from the key to the end of its value
+    pub span: ast.Span,
+}
+
+// The reader's place in the text.
+struct Reader {
+    src: Str,
+    bytes: List[Int],
+    pos: Int,
+    file: Int,
+}
+
+type Read[T] = Result[(T, Reader), diag.Diag]
+
+fn peek(self: Reader) -> Int {
+    self.bytes.get(self.pos) ?? 0
+}
+
+fn at(self: Reader, c: Str) -> Bool {
+    self.peek() == c.bytes()[0]
+}
+
+fn more(self: Reader) -> Bool {
+    self.pos < self.bytes.len()
+}
+
+fn step(self: Reader) -> Reader {
+    { self with pos: self.pos + 1 }
+}
+
+fn span(self: Reader, lo: Int, hi: Int) -> ast.Span {
+    ast.Span { file: self.file, lo, hi }
+}
+
+// An error at byte `lo`, one byte wide (none at the end of the file).
+fn fail(self: Reader, lo: Int, message: Str) -> diag.Diag {
+    diag.error("E0321", self.span(lo, self.bytes.len().min(lo + 1)), message)
+}
+
+fn is_space(c: Int) -> Bool {
+    c == 32 || c == 9 || c == 13
+}
+
+fn is_key_char(c: Int) -> Bool {
+    (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 45
+}
+
+// Past spaces and tabs on this line.
+fn skip_spaces(self: Reader) -> Reader {
+    let mut r = self
+    while is_space(r.peek()) {
+        r = r.step()
+    }
+    r
+}
+
+fn skip_comment(self: Reader) -> Reader {
+    let mut r = self
+    while r.more() && !r.at("\n") {
+        r = r.step()
+    }
+    r
+}
+
+// Past blank space, newlines and comments.
+fn skip_blank(self: Reader) -> Reader {
+    let mut r = self
+    while true {
+        if is_space(r.peek()) || r.at("\n") {
+            r = r.step()
+        } else if r.at("#") {
+            r = r.skip_comment()
+        } else {
+            break
+        }
+    }
+    r
+}
+
+// Nothing but a comment may follow on the line.
+fn end_line(self: Reader) -> Result[Reader, diag.Diag] {
+    let mut r = self.skip_spaces()
+    if r.at("#") {
+        r = r.skip_comment()
+    }
+    if r.more() && !r.at("\n") {
+        return Err(r.fail(r.pos, "expected the end of the line"))
+    }
+    Ok(r)
+}
+
+fn key(self: Reader) -> Read[Str] {
+    let lo = self.pos
+    let mut r = self
+    while r.more() && is_key_char(r.peek()) {
+        r = r.step()
+    }
+    if r.pos == lo {
+        return Err(r.fail(lo, "expected a key"))
+    }
+    Ok((r.src.slice(lo, r.pos), r))
+}
+
+// A table's name: a key, or two with a dot between, as in [board.nucleo].
+fn header(self: Reader) -> Read[Str] {
+    let (name, r) = self.key()?
+    if !r.at(".") {
+        return Ok((name, r))
+    }
+    let (more, r) = r.step().key()?
+    Ok((name + "." + more, r))
+}
+
+fn string(self: Reader) -> Read[Str] {
+    if !self.at("\"") {
+        return Err(self.fail(self.pos, "expected a string in double quotes"))
+    }
+    let mut r = self.step()
+    let mut out: List[Str] = []
+    while !r.at("\"") {
+        if !r.more() || r.at("\n") {
+            return Err(r.fail(r.pos, "unterminated string"))
+        }
+        if r.at("\\") {
+            r = r.step()
+            let c = if r.at("\"") {
+                "\""
+            } else if r.at("\\") {
+                "\\"
+            } else if r.at("n") {
+                "\n"
+            } else {
+                return Err(r.fail(r.pos, "unknown escape"))
+            }
+            out.push(c)
+        } else {
+            out.push(r.src.slice(r.pos, r.pos + 1))
+        }
+        r = r.step()
+    }
+    Ok((out.join(""), r.step()))
+}
+
+// `{ key = value, ... }`
+fn inline(self: Reader) -> Read[List[(Str, Value)]] {
+    if !self.at("\{") {
+        return Err(self.fail(self.pos, "expected an inline table, as the ones before it"))
+    }
+    let mut r = self.step().skip_spaces()
+    let mut fields: List[(Str, Value)] = []
+    while !r.at("\}") {
+        let (k, next) = r.key()?
+        r = next.skip_spaces()
+        if !r.at("=") {
+            return Err(r.fail(r.pos, "expected `=`"))
+        }
+        let (v, next) = r.step().value()?
+        fields.push((k, v))
+        r = next.skip_spaces()
+        if r.at(",") {
+            r = r.step().skip_spaces()
+        } else if !r.at("\}") {
+            return Err(r.fail(r.pos, "expected `,` or `\}`"))
+        }
+    }
+    Ok((fields, r.step()))
+}
+
+// A whole number: 84_000_000, 0x4002_3800 or 0b1010.
+fn number(self: Reader) -> Read[Value] {
+    let mut r = self
+    while is_key_char(r.peek()) {
+        r = r.step()
+    }
+    let digits = self.src.slice(self.pos, r.pos).replace("_", "")
+    let (base, digits) = if digits.starts_with("0x") { (16, digits.slice(2, digits.len())) } else if digits.starts_with("0b") { (2, digits.slice(2, digits.len())) } else { (10, digits) }
+    let mut n = 0
+    for c in digits.to_lower().bytes() {
+        let d = if c >= 97 { c - 87 } else { c - 48 }
+        if d < 0 || d >= base || n > 1 << 52 {
+            return Err(self.fail(self.pos, "expected a whole number"))
+        }
+        n = n * base + d
+    }
+    if digits == "" {
+        return Err(self.fail(self.pos, "expected a whole number"))
+    }
+    Ok((VNum(n), r))
+}
+
+fn value(self: Reader) -> Read[Value] {
+    let r = self.skip_spaces()
+    if r.at("\"") {
+        let (s, r) = r.string()?
+        Ok((VStr(s), r))
+    } else if r.at("[") {
+        let mut r = r.step().skip_blank()
+        if r.at("\{") {
+            let mut all: List[List[(Str, Value)]] = []
+            while !r.at("]") {
+                let (fields, next) = r.inline()?
+                all.push(fields)
+                r = next.skip_blank()
+                if r.at(",") {
+                    r = r.step().skip_blank()
+                } else if !r.at("]") {
+                    return Err(r.fail(r.pos, "expected `,` or `]`"))
+                }
+            }
+            return Ok((VTables(all), r.step()))
+        }
+        let mut items: List[Str] = []
+        while !r.at("]") {
+            let (s, next) = r.string()?
+            items.push(s)
+            r = next.skip_blank()
+            if r.at(",") {
+                r = r.step().skip_blank()
+            } else if !r.at("]") {
+                return Err(r.fail(r.pos, "expected `,` or `]`"))
+            }
+        }
+        Ok((VArr(items), r.step()))
+    } else if r.at("\{") {
+        let (fields, r) = r.inline()?
+        Ok((VTable(fields), r))
+    } else if r.peek() >= 48 && r.peek() <= 57 {
+        r.number()
+    } else {
+        Err(r.fail(r.pos, "expected a string, a number, an array or an inline table"))
+    }
+}
+
+// The tables of a file `src`, number `file`, in order.
+pub fn read(file: Int, src: Str) -> Result[List[Table], diag.Diag] {
+    let mut r = Reader { src, bytes: src.bytes(), pos: 0, file }
+    let mut done: List[Table] = []
+    let mut cur = Table { name: "", array: false, span: r.span(0, 0), keys: [] }
+    r = r.skip_blank()
+    while r.more() {
+        if r.at("[") {
+            let lo = r.pos
+            r = r.step()
+            let array = r.at("[")
+            if array {
+                r = r.step()
+            }
+            let (name, next) = r.header()?
+            r = next
+            if !r.at("]") {
+                return Err(r.fail(r.pos, "expected `]`"))
+            }
+            r = r.step()
+            if array {
+                if !r.at("]") {
+                    return Err(r.fail(r.pos, "expected `]]`"))
+                }
+                r = r.step()
+            }
+            // the keys before the first header make a table only if any
+            if cur.name != "" || !cur.keys.is_empty() {
+                done.push(cur)
+            }
+            cur = Table { name, array, span: r.span(lo, r.pos), keys: [] }
+            r = r.end_line()?
+        } else {
+            let lo = r.pos
+            let (name, next) = r.key()?
+            r = next.skip_spaces()
+            if !r.at("=") {
+                return Err(r.fail(r.pos, "expected `=`"))
+            }
+            let (value, next) = r.step().value()?
+            let span = next.span(lo, next.pos)
+            r = next.end_line()?
+            cur.keys.push(Key { name, value, span })
+        }
+        r = r.skip_blank()
+    }
+    if cur.name != "" || !cur.keys.is_empty() {
+        done.push(cur)
+    }
+    Ok(done)
+}

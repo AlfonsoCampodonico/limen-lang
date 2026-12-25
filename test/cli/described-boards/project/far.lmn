@@ -1,0 +1,7 @@
+use mmio
+
+chip F4 {
+    far: Interrupt at 82,
+}
+
+fn main(root: Root) {}

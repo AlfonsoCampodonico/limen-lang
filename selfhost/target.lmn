@@ -17,7 +17,8 @@
 // build_wasm). LIMEN_TARGET_CC can name a clang with a WASI sysroot, such
 // as wasi-sdk's: "/opt/wasi-sdk/bin/clang --target=wasm32-wasip1".
 //
-// `qemu-m33` and `rp2350` are microcontrollers, with no system (board.lmn).
+// `qemu-m33` and `rp2350` are microcontrollers, with no system, and so are
+// the boards limen.toml describes (board.lmn).
 //
 // `ios-simulator` is an app for the iPhone and iPad simulators of Apple's
 // Xcode, whose compiler and SDK it takes (bundle.lmn).
@@ -43,10 +44,13 @@ pub struct Target {
     pub root: Str,
     // whether `cc` is Limen's choice, not LIMEN_TARGET_CC's
     pub chosen: Bool,
+    // the microcontroller it is, if it is one
+    pub board: Option[board.Board],
 }
 
-pub fn names() -> List[Str] {
-    ["linux-arm64", "linux-x86_64", "linux-arm64-gnu", "linux-x86_64-gnu", "macos-arm64", "ios-simulator", "wasi-wasm32"] + board.all().map(|b| b.name)
+// (`boards`: the ones limen.toml describes)
+pub fn names(boards: List[board.Board]) -> List[Str] {
+    ["linux-arm64", "linux-x86_64", "linux-arm64-gnu", "linux-x86_64-gnu", "macos-arm64", "ios-simulator", "wasi-wasm32"] + (board.all() + boards).map(|b| b.name)
 }
 
 // The variables a target reads; a build's stamp includes them.
@@ -67,22 +71,22 @@ fn canonical(name: Str) -> Str {
 }
 
 // The target `--target` names; Err says which there are.
-pub fn named(name: Str, exec: Exec, env: Env) -> Result[Target, Str] {
-    let known = canonical(name)
-    if !names().contains(known) {
-        return Err("unknown target {name}: the targets are {names().join(", ")}")
+pub fn named(name: Str, boards: List[board.Board], exec: Exec, env: Env) -> Result[Target, Str] {
+    let chip = board.named(name, boards)
+    let known = if chip.is_some() { name } else { canonical(name) }
+    if !names(boards).contains(known) {
+        return Err("unknown target {name}: the targets are {names(boards).join(", ")}")
     }
     let parts = known.split("-")
-    let chip = board.named(known)
     let (os, arch) = if chip.is_some() { ("bare", "arm32") } else if parts[0] == "ios" { ("ios", "arm64") } else { (parts[0], parts[1]) }
     let libs = env.get("LIMEN_TARGET_LIBS") ?? ""
     let root = if libs == "" { "" } else { libs + "/" + known }
-    let t = Target { name: known, os, arch, cc: [], libs: [], root, chosen: true }
+    let t = Target { name: known, os, arch, cc: [], libs: [], root, chosen: true, board: chip }
     if let Some(c) = env.get("LIMEN_TARGET_CC") && c.trim() != "" {
         return Ok({ t with cc: c.split(" ").filter(|w| w != ""), chosen: false })
     }
     if let Some(b) = chip {
-        return Ok({ t with cc: ["zig", "cc", "-target", b.triple, "-mcpu=" + b.cpu, "-fno-sanitize=undefined"], libs: ["-lunwind"] })
+        return Ok({ t with cc: ["zig", "cc"] + b.compiler() + ["-fno-sanitize=undefined"], libs: ["-lunwind"] })
     }
     if os == "wasi" {
         return Ok({ t with cc: ["zig", "cc", "-target", "wasm32-wasi", "-fno-sanitize=undefined"] })
@@ -172,11 +176,6 @@ pub fn ios_oldest() -> Str {
     "17.0"
 }
 
-// The microcontroller the target is, if it is one.
-pub fn board(self: Target) -> Option[board.Board] {
-    if self.os == "bare" { board.named(self.name) } else { None }
-}
-
 // Whether its programs are linked statically, with Zig's musl.
 pub fn is_static(self: Target) -> Bool {
     self.chosen && self.os == "linux" && !self.name.ends_with("-gnu")
@@ -220,7 +219,7 @@ pub fn machine(exec: Exec) -> (Str, Str) {
 // What a build for `on` adds to the key of what a cache keeps of it.
 pub fn key(on: Option[Target], env: Env) -> List[Str] {
     match on {
-        Some(t) => ["target", t.name] + vars().map(|v| v + "=" + (env.get(v) ?? "")),
+        Some(t) => ["target", t.name] + (t.board.map(|b| [b.key()]) ?? []) + vars().map(|v| v + "=" + (env.get(v) ?? "")),
         None => match env.get("LIMEN_PLATFORM") {
             Some(p) => ["platform", p],
             None => [],

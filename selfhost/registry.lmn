@@ -25,6 +25,7 @@ use gitdeps
 use loader
 use package
 use paths
+use tables
 use typecheck
 use versions
 
@@ -101,9 +102,9 @@ pub fn where(shown: Str, src: Str, lo: Int) -> Str {
 // new ones.
 fn parse_index(shown: Str, src: Str) -> Result[List[Entry], Str] {
     let bad = |span: ast.Span, m: Str| where(shown, src, span.lo) + ": " + m
-    let tables = package.tables(0, src).map_error(|d| bad(d.span, d.message))?
+    let all = tables.read(0, src).map_error(|d| bad(d.span, d.message))?
     let mut entries: List[(Entry, ast.Span)] = []
-    for t in tables {
+    for t in all {
         if !(t.array && t.name == "package") {
             return Err(bad(t.span, "an index holds only [[package]] tables, one for each version of a package"))
         }
@@ -408,13 +409,13 @@ fn entry_of(cx: Ctx, given: Str) -> Result[Bool, Str] {
         return Err("run this at the top of the repository ({top}): a git dependency is the whole repository")
     }
     let toml = paths.concat(dir, "limen.toml")
-    let tables = if fs.exists(cx.place.locate(toml)) {
+    let all = if fs.exists(cx.place.locate(toml)) {
         let src = fs.read(cx.place.locate(toml)) ?? ""
-        package.tables(0, src).map_error(|d| where(toml, src, d.span.lo) + ": " + d.message)?
+        tables.read(0, src).map_error(|d| where(toml, src, d.span.lo) + ": " + d.message)?
     } else {
         []
     }
-    let package_key = |k: Str| tables.filter(|t| t.name == "package").flat_map(|t| t.keys.flat_map(|x| match x.value {
+    let package_key = |k: Str| all.filter(|t| t.name == "package").flat_map(|t| t.keys.flat_map(|x| match x.value {
         VStr(s) if x.name == k => [s],
         _ => [],
     })).get(0)
@@ -587,7 +588,7 @@ fn add_to(cx: Ctx, spec: Str) -> Result[Bool, Str] {
     let mine = x.modules_of(name)
     // the package at that tag may use no more than the index lists: the same
     // check as for any dependency, with exactly those caps
-    let as_listed = package.Manifest { name: "", path: toml, modules: [], deps: [{ got with caps: cs }], grants: [], tests: [], trust: if calls_c { [name] } else { [] }, embed_roots: [], pkg_caps: [], app: package.no_app() }
+    let as_listed = package.Manifest { name: "", path: toml, modules: [], deps: [{ got with caps: cs }], grants: [], tests: [], trust: if calls_c { [name] } else { [] }, embed_roots: [], pkg_caps: [], app: package.no_app(), boards: [] }
     match caps.enforce([], false, as_listed, mine, x.infos) {
         [] => {},
         [d, ..] => {

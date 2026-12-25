@@ -592,9 +592,10 @@ def for_wasm(path):
 
 
 # And a microcontroller: it has no files either. A program that asks for
-# what it has not does not build (E0169), so those leave themselves out.
+# what it has not does not build (E0169), so those leave themselves out. The
+# first ones here use OpenSSL, which it has not either.
 BOARD = "qemu-m33"
-NOT_BOARD = ["cancel-checkpoints", "crypto-vectors", "password"]
+NOT_BOARD = ["blocking-left-at-exit", "cancel-checkpoints", "crypto-vectors", "password"]
 # These need more memory than its 520 KB, or a deeper stack than its 32.
 NOT_BOARD += """
     bytes-build-linear bytes-mutable cell-in-place chan-many-tasks clock-sleep deep-json
