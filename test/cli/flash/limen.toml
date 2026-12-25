@@ -4,7 +4,7 @@ clock = 16_000_000
 interrupts = 82
 flash = { at = 0x0800_0000, size = "1 MB" }
 ram = { at = 0x2000_0000, size = "128 KB" }
-probe = "STM32F405RG"
+probe = "STM32F405RGTx"
 
 [board.other]
 cpu = "cortex-m4"

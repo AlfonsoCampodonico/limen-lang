@@ -253,7 +253,7 @@ pub fn described(t: tables.Table) -> Result[Board, diag.Diag] {
         Some(x) => match x.value {
             VStr(c) if c != "" && !c.starts_with("-") => c,
             _ => {
-                return Err(bad(x.span, "[{t.name}] probe is the chip's name in `probe-rs chip list`: \"STM32F405RG\""))
+                return Err(bad(x.span, "[{t.name}] probe is the chip's name in `probe-rs chip list`: \"STM32F405RGTx\""))
             },
         },
     }

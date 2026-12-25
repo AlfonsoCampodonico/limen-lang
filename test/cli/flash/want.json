@@ -70,7 +70,7 @@
         "PATH=@CASE@/tools:$PATH; limen flash --target nucleo hello.lmn | sed 's/: .* KB of flash.*/: built/' && cat said && rm said"
       ],
       "exit": 0,
-      "stdout": "hello.lmn: built\nhello.lmn is on the board (probe-rs)\nprobe-rs download --chip STM32F405RG program.elf\nprobe-rs reset --chip STM32F405RG\n"
+      "stdout": "hello.lmn: built\nhello.lmn is on the board (probe-rs)\nprobe-rs download --chip STM32F405RGTx program.elf\nprobe-rs reset --chip STM32F405RGTx\n"
     },
     {
       "name": "one that says no way",
