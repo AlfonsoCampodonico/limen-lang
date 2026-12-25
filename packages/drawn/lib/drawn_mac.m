@@ -1,6 +1,7 @@
 // The Mac's half of drawn.lmn: a window with a Metal layer, what the user does
 // in it, and Core Text's letters. Everything else is in Limen.
 #import <AppKit/AppKit.h>
+#import <Carbon/Carbon.h>
 #import <CoreText/CoreText.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
@@ -145,6 +146,8 @@ static id<MTLBuffer> bufs[3];
 static dispatch_semaphore_t free_bufs;
 static int buf_at;
 static CADisplayLink *link_;
+static pthread_mutex_t link_mu = PTHREAD_MUTEX_INITIALIZER;
+static int asked, running, quiet;   // a tick is asked for; the link is not paused; ticks since one was
 
 enum { E_TICK = 0, E_POINTER, E_DOWN, E_UP, E_WHEEL, E_SIZE, E_LEFT, E_NEXT, E_BEFORE, E_CLOSE, E_TYPED, E_COMPOSED, E_GO, E_ERASE, E_ALL, E_COPY, E_CUT, E_UNDO, E_REDO, E_ENTER, E_BLINK, E_ESCAPE, E_PART };
 
@@ -159,6 +162,16 @@ static NSString *composed;
 static NSRange composed_part;
 static NSTimer *blinks;
 static BOOL bar_;
+
+// While a password is typed, no other program is told of the keys. It holds
+// for the whole Mac, so only while this program is in front.
+static BOOL secret, hushed;
+static void hush(void) {
+  BOOL now = typing && secret && NSApp.active;
+  if (now == hushed) return;
+  hushed = now;
+  if (now) EnableSecureEventInput(); else DisableSecureEventInput();
+}
 
 // Bytes of UTF-8 as UTF-16 units, and back.
 static NSUInteger units_of(NSString *s, int64_t bytes) {
@@ -297,7 +310,17 @@ static NSString *plain(id s) { return [s isKindOfClass:NSAttributedString.class]
   return [self.window convertRectToScreen:[self convertRect:field_caret toView:nil]];
 }
 - (void)blink:(NSTimer *)t { (void)t; tell(E_BLINK, 0, 0, 0); }
-- (void)tick:(CADisplayLink *)l { l.paused = YES; tell(E_TICK, l.targetTimestamp, 0, 0); }
+- (void)tick:(CADisplayLink *)l {
+  pthread_mutex_lock(&link_mu);
+  int go = asked;
+  asked = 0;
+  quiet = go ? 0 : quiet + 1;
+  int rest = quiet >= 3;
+  if (rest) running = quiet = 0;
+  pthread_mutex_unlock(&link_mu);
+  if (rest) l.paused = YES;
+  if (go) tell(E_TICK, l.targetTimestamp, 0, 0);
+}
 @end
 
 @interface DrawnApp : NSObject <NSApplicationDelegate, NSWindowDelegate>
@@ -334,7 +357,9 @@ static NSString *plain(id s) { return [s isKindOfClass:NSAttributedString.class]
   [NSApp activateIgnoringOtherApps:YES];
   pthread_mutex_lock(&mu); opened = 1; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);
 }
-- (void)windowWillClose:(NSNotification *)n { (void)n; tell(E_CLOSE, 0, 0, 0); }
+- (void)applicationDidBecomeActive:(NSNotification *)n { (void)n; hush(); }
+- (void)applicationDidResignActive:(NSNotification *)n { (void)n; hush(); }
+- (void)windowWillClose:(NSNotification *)n { (void)n; typing = NO; hush(); tell(E_CLOSE, 0, 0, 0); }
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)a { (void)a; tell(E_CLOSE, 0, 0, 0); return NSTerminateCancel; }
 @end
 
@@ -469,17 +494,26 @@ void drawn_present(const uint8_t *shapes, int64_t n, int64_t ground, int64_t mor
       id<CAMetalDrawable> d = [layer nextDrawable];
       if (d) draw(d.texture, d, shapes, n, ground, (double)d.texture.width / scale_, (double)d.texture.height / scale_, scale_);
     }
-    if (more) dispatch_async(dispatch_get_main_queue(), ^{ link_.paused = NO; });
+    if (more) {
+      pthread_mutex_lock(&link_mu);
+      asked = 1;
+      int wake = !running;
+      running = 1;
+      pthread_mutex_unlock(&link_mu);
+      if (wake) dispatch_async(dispatch_get_main_queue(), ^{ link_.paused = NO; });
+    }
   }
 }
 
 // Which field has the keyboard, if any: its text, the bytes of it that are
-// selected, and where its caret is.
+// selected, and where its caret is. `on` is 2 for a password's.
 void drawn_editing(int64_t on, const char *text, int64_t from, int64_t to, double x, double y, double tall) {
   @autoreleasepool {
     NSString *s = @(text) ?: @"";
     dispatch_async(dispatch_get_main_queue(), ^{
       typing = on != 0;
+      secret = on == 2;
+      hush();
       field_text = s;
       NSUInteger a = units_of(s, from);
       field_part = NSMakeRange(a, units_of(s, to) - a);

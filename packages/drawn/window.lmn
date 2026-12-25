@@ -153,7 +153,7 @@ fn tell_field[S, M](f: Foreign, s: drawn.Stage[S, M], told: Option[drawn.Editing
     let now = s.editing()
     if now != told {
         match now {
-            Some(e) => drawn_editing(f, 1, e.text, e.from, e.to, e.x, e.y, e.tall),
+            Some(e) => drawn_editing(f, if e.secret { 2 } else { 1 }, e.text, e.from, e.to, e.x, e.y, e.tall),
             None => drawn_editing(f, 0, "", 0, 0, 0.0, 0.0, 0.0),
         }
     }

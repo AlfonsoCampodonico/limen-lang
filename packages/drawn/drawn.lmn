@@ -918,6 +918,7 @@ pub struct Editing {
     pub text: Str,
     pub from: Int,
     pub to: Int,
+    pub secret: Bool,
     pub x: Float,
     pub y: Float,
     pub tall: Float,
@@ -1620,7 +1621,7 @@ pub fn editing[S, M](self: Stage[S, M]) -> Option[Editing] {
     let (a, b) = self.text.range()
     let (x, y, tall) = self.caret
     let (from, to) = (self.shown_byte(a), self.shown_byte(b))
-    Some(Editing { text: seen(self.text.text, self.hidden()), from: from, to: to, x: x, y: y, tall: tall })
+    Some(Editing { text: seen(self.text.text, self.hidden()), from: from, to: to, secret: self.hidden(), x: x, y: y, tall: tall })
 }
 
 fn shown_byte[S, M](self: Stage[S, M], byte: Int) -> Int {
