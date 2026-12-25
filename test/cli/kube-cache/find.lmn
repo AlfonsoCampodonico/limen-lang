@@ -1,0 +1,235 @@
+// Indexes, and collections that are only metadata, in memory and without.
+use json
+use kube
+
+struct Pod {
+    metadata: Meta,
+    spec: Option[Spec],
+}
+
+struct Meta {
+    name: Str,
+    namespace: Option[Str],
+    labels: Option[Map[Str, Str]],
+}
+
+struct Spec {
+    node: Option[Str],
+    ports: List[Int],
+}
+
+fn pods(namespace: Str = "") -> kube.Collection[Pod] {
+    kube.collection("v1", "Pod", "pods", true, namespace, |v| json.from_value(v), |x| json.to_value(x))
+}
+
+fn raw() -> kube.Collection[json.Value] {
+    kube.collection("v1", "Pod", "pods", true, "", |v| Ok(v), |x| x)
+}
+
+fn pod(name: Str, node: Option[Str], ports: List[Int] = []) -> Pod {
+    let mut labels = map()
+    labels["app"] = name.slice(0, 1)
+    Pod { metadata: Meta { name, namespace: Some("d"), labels: Some(labels) }, spec: Some(Spec { node, ports }) }
+}
+
+fn by_node(namespace: Str = "") -> kube.Index[Pod] {
+    kube.index(pods(namespace), "node", |p| match p.spec.flat_map(|s| s.node) {
+        Some(n) => [n],
+        None => [],
+    })
+}
+
+// several values, and one of them twice
+fn by_port() -> kube.Index[Pod] {
+    kube.index(pods(), "port", |p| match p.spec {
+        Some(s) => s.ports.map(|n| "{n}"),
+        None => [],
+    })
+}
+
+fn by_app() -> kube.Index[kube.Meta] {
+    kube.index(kube.metadata(pods()), "app", |m| [m.labels.get("app") ?? ""])
+}
+
+fn names(xs: List[Pod]) -> Str {
+    xs.map(|p| p.metadata.name).join(" ")
+}
+
+// It may only watch pods and write them, so a read that is not from memory
+// is a 403.
+fn role() -> Str {
+    `
+kind: ClusterRole
+rules:
+  - { apiGroups: [""], resources: [pods], verbs: [list, watch, create, patch, delete] }
+`
+}
+
+// Run `f` once in a `sync`, on what `before` made, and fail as it does.
+fn once(net: Net, listen: Listen, clock: Clock, rand: Rand, watches: List[kube.Watched], before: fn(kube.Client) -> Result[(), dyn Error], f: fn(kube.Client, kube.Client) -> Result[(), dyn Error]) {
+    kube.fake(net, listen, |k, user| {
+        before(user)?
+        let quit: Chan[()] = channel(0)
+        let ended: Shared[Option[Result[(), Str]]] = shared(None)
+        k.operate(watches, clock, rand, quit, |_| (), |k, _, _| {
+            if ended.get().is_none() {
+                // a panic would only be tried again
+                let r = catch(|| f(k, user).map_error(|e| e.message()))
+                ended.set(Some(r.map_error(|e| e.message()).flat_map(|r| r)))
+                quit.close()
+            }
+            Ok(kube.Synced)
+        }, workers: 1)?
+        (ended.get() ?? Err("no sync"))?
+        Ok(())
+    }, role: role())
+}
+
+fn some_pods(user: kube.Client) -> Result[(), dyn Error] {
+    let mut user = user
+    user.add(pods(), "me", pod("b1", Some("n1"), ports: [80, 80, 443]))?
+    user.add(pods(), "me", pod("a1", Some("n1"), ports: [80]))?
+    user.add(pods(), "me", pod("a2", Some("n2")))?
+    user.add(pods(), "me", pod("c1", None))?
+    Ok(())
+}
+
+test "an index follows what changes" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, rand: Rand) {
+    let watches = [kube.watch(pods()).indexed(by_node()).indexed(by_port())]
+    once(net, listen, clock, rand, watches, some_pods, |k, user| {
+        let mut k = k
+        assert_eq(names(k.all_by(by_node(), "n1")?), "a1 b1")
+        assert_eq(names(k.all_by(by_node("d"), "n2")?), "a2")
+        assert_eq(names(k.all_by(by_node("e"), "n2")?), "")
+        assert_eq(names(k.all_by(by_node(), "")?), "")
+        assert_eq(names(k.all_by(by_port(), "80")?), "a1 b1")
+        // what it writes itself
+        k.put(pods(), "op", pod("c1", Some("n2")))?
+        k.put(pods(), "op", pod("b1", Some("n2"), ports: [80]))?
+        assert_eq(names(k.all_by(by_node(), "n2")?), "a2 b1 c1")
+        assert_eq(names(k.all_by(by_node(), "n1")?), "a1")
+        assert_eq(names(k.all_by(by_port(), "443")?), "")
+        k.remove(pods(), pod("a2", None))?
+        assert_eq(names(k.all_by(by_node(), "n2")?), "b1 c1")
+        // what others do, once the watch tells of it
+        let mut user = user
+        user.put(pods(), "me", pod("a1", Some("n3")))?
+        clock.sleep(1s)
+        assert_eq(names(k.all_by(by_node(), "n1")?), "")
+        assert_eq(names(k.all_by(by_node(), "n3")?), "a1")
+        Ok(())
+    })
+}
+
+test "without the index it reads all and picks" (net: virtual Net, listen: virtual Listen) {
+    kube.fake(net, listen, |k, user| {
+        let mut k = k
+        some_pods(user)?
+        assert_eq(names(k.all_by(by_node(), "n1")?), "a1 b1")
+        Ok(())
+    }, role: role())
+}
+
+test "nor does a cache without the index miss any" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, rand: Rand) {
+    once(net, listen, clock, rand, [kube.watch(pods()).cached()], some_pods, |k, _| {
+        let mut k = k
+        assert_eq(names(k.all_by(by_node(), "n1")?), "a1 b1")
+        let mut server = k.live()
+        assert_eq(names(server.all_by(by_node(), "n1")?), "a1 b1")
+        Ok(())
+    })
+}
+
+test "an object the index cannot read is an error, not missing" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, rand: Rand) {
+    let bad = json.parse(`{"metadata":{"name":"bad","namespace":"d"},"spec":{"node":7,"ports":[]}}`) ?? panic("")
+    once(net, listen, clock, rand, [kube.watch(raw()).indexed(by_node())], |user| {
+        let mut user = user
+        user.add(raw(), "me", bad)?
+        Ok(())
+    }, |k, _| {
+        let mut k = k
+        match k.all_by(by_node(), "n1") {
+            Ok(_) => panic("it gave a list"),
+            Err(e) => assert(e.message().starts_with("kube: the Pod bad: ")),
+        }
+        Ok(())
+    })
+}
+
+fn refused(watch: kube.Watched, i: kube.Index[Pod]) -> Str {
+    match catch(|| watch.indexed(i)) {
+        Ok(_) => "it took it",
+        Err(e) => e.message(),
+    }
+}
+
+test "an index that does not fit its watch is a panic" {
+    let maps: kube.Collection[json.Value] = kube.collection("v1", "ConfigMap", "configmaps", true, "", |v| Ok(v), |x| x)
+    assert_eq(refused(kube.cached(maps), by_node()), `kube.indexed: the index "node" is of v1 pods, and the watch of v1 configmaps`)
+    assert_eq(refused(kube.cached(pods()).indexed(by_node()), by_node()), `kube.indexed: two indexes of pods are called "node"`)
+    assert(refused(kube.cached(kube.metadata(pods())), by_node()).starts_with(`kube.indexed: the watch has only the metadata of pods, and the index "node" needs all of them`))
+}
+
+test "only the metadata, from the API server" (net: virtual Net, listen: virtual Listen) {
+    kube.fake(net, listen, |_, user| {
+        let mut user = user
+        some_pods(user)?
+        let slim = kube.metadata(pods("d"))
+        let a = user.read(slim, "a1")? ?? panic("no a1")
+        assert_eq((a.name, a.namespace, a.labels.get("app"), a.created, a.deleting), ("a1", "d", Some("a"), "2026-01-01T00:00:00Z", false))
+        assert_eq((user.all(slim)?).map(|m| m.name).sort().join(" "), "a1 a2 b1 c1")
+        // the next read is of whole objects again
+        assert_eq((user.read(pods("d"), "a1")?).flat_map(|p| p.spec).flat_map(|s| s.node), Some("n1"))
+        // held, released and deleted as whole ones are
+        let held = user.hold(slim, "me", a, "x.dev/wait")?
+        assert_eq(held.finalizers, ["x.dev/wait"])
+        assert(user.remove(slim, held)?)
+        let marked = user.read(slim, "a1")? ?? panic("gone already")
+        assert(marked.deleting)
+        user.release(slim, "me", marked, "x.dev/wait")?
+        assert_eq((user.read(slim, "a1")?).is_none(), true)
+        // but not written: the rest would be taken away
+        match user.put(slim, "me", held) {
+            Ok(_) => panic("it wrote it"),
+            Err(e) => assert_eq(e.message(), "kube: Pod: a collection from `kube.metadata` has no whole objects to write"),
+        }
+        Ok(())
+    })
+}
+
+test "only the metadata, in memory" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, rand: Rand) {
+    let watches = [kube.watch(kube.metadata(pods())).indexed(by_app())]
+    once(net, listen, clock, rand, watches, some_pods, |k, user| {
+        let mut k = k
+        let slim = kube.metadata(pods("d"))
+        assert_eq((k.all_by(by_app(), "a")?).map(|m| m.name), ["a1", "a2"])
+        // a whole object is not to be had from memory, and `get` is not allowed
+        assert(k.read(pods("d"), "a1").is_err())
+        assert_eq((k.read(slim, "a1")?).is_some(), true)
+        // what it writes whole is there as metadata
+        k.put(pods(), "op", pod("a3", None))?
+        assert_eq((k.all_by(by_app(), "a")?).map(|m| m.name), ["a1", "a2", "a3"])
+        let mut user = user
+        user.remove(pods(), pod("a1", None))?
+        clock.sleep(1s)
+        assert_eq((k.all(slim.labelled("app=a"))?).map(|m| m.name), ["a2", "a3"])
+        Ok(())
+    })
+}
+
+test "a webhook on the metadata of any kind changes only that" (net: virtual Net, listen: virtual Listen) {
+    let hook = kube.change(kube.metadata(pods()), |ask| {
+        let mut m = ask.object
+        m.labels["team"] = "web"
+        m.annotations["by"] = ask.user
+        Ok(m)
+    })
+    kube.fake(net, listen, |_, user| {
+        let mut user = user
+        let made = user.add(raw(), "me", json.to_value(pod("a1", Some("n1"))))?
+        assert_eq(json.stringify(made.get("spec") ?? json.Null), `{"node":"n1","ports":[]}`)
+        let m = user.read(kube.metadata(pods("d")), "a1")? ?? panic("no a1")
+        assert_eq((m.labels.get("app"), m.labels.get("team"), m.annotations.get("by")), (Some("a"), Some("web"), Some("user")))
+        Ok(())
+    }, webhooks: [hook])
+}
