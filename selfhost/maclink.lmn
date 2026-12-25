@@ -859,6 +859,24 @@ fn binds(fixes: List[Fix], imports: List[Import], starts: List[Int]) -> Bytes {
 
 // ---------- the symbols ----------
 
+// What a library the program loads may look up in it by name (dlsym): the
+// hook of one that brings windows. A tree of names, here one branch.
+fn exported(name: Str, at: Int) -> Bytes {
+    let mut place = bytes([])
+    uleb(mut place, at)
+    // the root ends no name and has one branch, to where the root ends
+    let mut b = bytes([0, 1])
+    b.push_all(name.to_bytes())
+    b.push(0)
+    b.push(b.len() + 1)
+    // its flags, and that it has no branches
+    b.push(place.len() + 1)
+    b.push(0)
+    b.push_all(place)
+    b.push(0)
+    b
+}
+
 struct Table {
     b: Bytes,
     names: Bytes,
@@ -1230,6 +1248,17 @@ pub fn link(input: Input) -> Result[Bytes, Str] {
     let bind_at = file.len()
     file.push_all(bind)
     link.zeros(mut file, link.up(file.len(), 8))
+    let export_at = file.len()
+    let hook = "_w_ui_hooks"
+    let export = match defined.get(hook) {
+        Some(d) => {
+            let s = objects[d.0].syms[d.1]
+            if s.kind & 14 == 14 && place[d.0][s.sect - 1] >= 0 { exported(hook, moved(l, d.0, s.sect, s.value) - base) } else { bytes([]) }
+        },
+        None => bytes([]),
+    }
+    file.push_all(export)
+    link.zeros(mut file, link.up(file.len(), 8))
 
     // the symbols: the local ones, with what a debugger reads, the external
     // ones, then the imports
@@ -1363,7 +1392,7 @@ pub fn link(input: Input) -> Result[Bytes, Str] {
     }
     segment_command(mut h, "__LINKEDIT", 0, edit_addr, link.up(edit_size, page()), edit, edit_size, 1, 0)
     // LC_DYLD_INFO_ONLY
-    command(mut h, [0x80000022, 48, if rebase.is_empty() { 0 } else { edit }, rebase.len(), if bind.is_empty() { 0 } else { bind_at }, bind.len(), 0, 0, 0, 0, 0, 0])
+    command(mut h, [0x80000022, 48, if rebase.is_empty() { 0 } else { edit }, rebase.len(), if bind.is_empty() { 0 } else { bind_at }, bind.len(), 0, 0, 0, 0, if export.is_empty() { 0 } else { export_at }, export.len()])
     command(mut h, [2, 24, syms_at, t.count, names_at, t.names.len()])
     command(mut h, [11, 80, 0, locals, locals, externals, first_import, imports.len(), 0, 0, 0, 0, 0, 0, indirect_at, calls.len() + slots.len(), 0, 0, 0, 0])
     h.push_all(named(14, [], "/usr/lib/dyld"))
