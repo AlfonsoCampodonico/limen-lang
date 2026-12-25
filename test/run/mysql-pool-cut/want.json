@@ -1,0 +1,14 @@
+{
+  "kind": "out",
+  "file": "mysql-pool-cut.lmn",
+  "server": "python3 server.py",
+  "grants": [
+    "net=127.0.0.1"
+  ],
+  "args": [
+    "@PORT@"
+  ],
+  "stdout": "1: one\n1: one,two\n1: one,two,die\n2: after it said why\n2: after it said why,gone\n3: after it closed\n4: after a query cut short\n4: after a query cut short,last\n",
+  "stderr": "",
+  "exit": 0
+}
