@@ -1,0 +1,394 @@
+// The text in a field while it is edited: where the caret is, what is
+// selected, what an input method is still composing, and what to go back to.
+// Places are bytes of the text, always between two letters as people see them.
+
+// How far a key goes.
+pub enum Way {
+    Letter,
+    Word,
+    Line,
+}
+
+struct Was {
+    text: Str,
+    caret: Int,
+    anchor: Int,
+}
+
+pub struct Edit {
+    pub text: Str,
+    pub caret: Int,
+    // the other end of what is selected; the caret's place when nothing is
+    pub anchor: Int,
+    // what an input method may still change
+    pub marked: Option[(Int, Int)],
+    past: List[Was],
+    future: List[Was],
+    // what the last change was, so that a run of the same is undone at once
+    last: Change,
+}
+
+enum Change {
+    Other,
+    Typing,
+    Erasing,
+}
+
+pub fn start(text: Str) -> Edit {
+    Edit { text: text, caret: text.len(), anchor: text.len(), marked: None, past: [], future: [], last: Other }
+}
+
+// The character at byte `i`, and how many bytes it is.
+fn point(s: Str, i: Int) -> (Int, Int) {
+    let at = |k: Int| (s.to_bytes().get(k) ?? 0) & 63
+    let b = s.to_bytes().get(i) ?? 0
+    if b < 0x80 {
+        (b, 1)
+    } else if b < 0xe0 {
+        ((b & 31) << 6 | at(i + 1), 2)
+    } else if b < 0xf0 {
+        ((b & 15) << 12 | at(i + 1) << 6 | at(i + 2), 3)
+    } else {
+        ((b & 7) << 18 | at(i + 1) << 12 | at(i + 2) << 6 | at(i + 3), 4)
+    }
+}
+
+// Accents, the marks that pick an emoji's look, and skin tones: they are part
+// of the letter before them.
+fn joins(c: Int) -> Bool {
+    (c >= 0x300 && c <= 0x36f) || (c >= 0x483 && c <= 0x489) || (c >= 0x591 && c <= 0x5bd) || (c >= 0x64b && c <= 0x65f) || (c >= 0x93c && c <= 0x94d && c != 0x93d) || (c >= 0x1ab0 && c <= 0x1aff) || (c >= 0x1dc0 && c <= 0x1dff) || c == 0x200d || (c >= 0x20d0 && c <= 0x20ff) || (c >= 0x3099 && c <= 0x309a) || (c >= 0xfe00 && c <= 0xfe0f) || (c >= 0xfe20 && c <= 0xfe2f) || (c >= 0x1f3fb && c <= 0x1f3ff) || (c >= 0xe0020 && c <= 0xe007f)
+}
+
+fn flag(c: Int) -> Bool {
+    c >= 0x1f1e6 && c <= 0x1f1ff
+}
+
+// Where the letter that starts at `i` ends.
+pub fn letter_end(s: Str, i: Int) -> Int {
+    if i >= s.len() {
+        return s.len()
+    }
+    let (first, n) = point(s, i)
+    let mut at = i + n
+    let mut before = first
+    if flag(first) && at < s.len() {
+        let (c, k) = point(s, at)
+        // a flag is two of them
+        if flag(c) {
+            at = at + k
+            before = c
+        }
+    }
+    while at < s.len() {
+        let (c, k) = point(s, at)
+        if !joins(c) && before != 0x200d {
+            break
+        }
+        before = c
+        at = at + k
+    }
+    at
+}
+
+// The last place between two letters that is at `i` or before it.
+pub fn snap(s: Str, i: Int) -> Int {
+    let mut at = 0
+    while at < s.len() {
+        let next = letter_end(s, at)
+        if next > i {
+            break
+        }
+        at = next
+    }
+    at
+}
+
+// How many letters there are before byte `i`.
+pub fn count(s: Str, i: Int) -> Int {
+    let mut at = 0
+    let mut n = 0
+    while at < i && at < s.len() {
+        at = letter_end(s, at)
+        n = n + 1
+    }
+    n
+}
+
+// The byte after the first `n` letters.
+pub fn after(s: Str, n: Int) -> Int {
+    let mut at = 0
+    for _ in 0..<n {
+        at = letter_end(s, at)
+    }
+    at
+}
+
+// Of a word: letters, digits, and whatever is not ASCII.
+fn wordy(s: Str, i: Int) -> Bool {
+    let b = s.to_bytes().get(i) ?? 32
+    b >= 0x80 || (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+fn to(s: Str, from: Int, way: Way, back: Bool) -> Int {
+    match way {
+        Letter => if back { snap(s, from - 1) } else { letter_end(s, from) },
+        Line => if back { 0 } else { s.len() },
+        Word => {
+            let mut i = from
+            if back {
+                while i > 0 && !wordy(s, i - 1) { i = i - 1 }
+                while i > 0 && wordy(s, i - 1) { i = i - 1 }
+            } else {
+                while i < s.len() && !wordy(s, i) { i = i + 1 }
+                while i < s.len() && wordy(s, i) { i = i + 1 }
+            }
+            i
+        },
+    }
+}
+
+// What is selected, from its first byte to the one after its last.
+pub fn range(self: Edit) -> (Int, Int) {
+    (self.caret.min(self.anchor), self.caret.max(self.anchor))
+}
+
+pub fn selected(self: Edit) -> Str {
+    let (a, b) = self.range()
+    self.text.slice(a, b)
+}
+
+fn keep(mut self: Edit, now: Change) {
+    let same = match (self.last, now) {
+        (Typing, Typing) => true,
+        (Erasing, Erasing) => true,
+        _ => false,
+    }
+    if !same {
+        self.past.push(Was { text: self.text, caret: self.caret, anchor: self.anchor })
+        if self.past.len() > 200 {
+            self.past = self.past.skip(100)
+        }
+    }
+    self.future = []
+    self.last = now
+}
+
+fn swap(mut self: Edit, a: Int, b: Int, s: Str) {
+    self.text = self.text.slice(0, a) + s + self.text.slice(b, self.text.len())
+    self.caret = a + s.len()
+    self.anchor = self.caret
+}
+
+// A field is one line: what comes in with several becomes one.
+fn flat(s: Str) -> Str {
+    s.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+}
+
+// Puts `s` in place of what is selected, or of what was being composed.
+pub fn put(mut self: Edit, s: Str) {
+    let s = flat(s)
+    let (a, b) = self.marked ?? self.range()
+    if self.marked.is_none() {
+        if s == "" && a == b {
+            return
+        }
+        let one = a == b && letter_end(s, 0) == s.len()
+        self.keep(if one { Typing } else { Other })
+    }
+    self.marked = None
+    self.swap(a, b, s)
+}
+
+// What an input method composes, with the caret `caret` bytes into it. It
+// takes the place of what it composed before; "" gives it up.
+pub fn mark(mut self: Edit, s: Str, caret: Int) {
+    let s = flat(s)
+    let (a, b) = self.marked ?? self.range()
+    if self.marked.is_none() {
+        self.keep(Other)
+    }
+    self.swap(a, b, s)
+    self.marked = if s == "" { None } else { Some((a, a + s.len())) }
+    self.caret = a + caret.max(0).min(s.len())
+    self.anchor = self.caret
+}
+
+pub fn go(mut self: Edit, way: Way, back: Bool, reach: Bool) {
+    let (a, b) = self.range()
+    self.last = Other
+    self.caret = match way {
+        // an arrow leaves a selection at its end
+        Letter if a != b && !reach => if back { a } else { b },
+        _ => to(self.text, self.caret, way, back),
+    }
+    if !reach {
+        self.anchor = self.caret
+    }
+}
+
+pub fn erase(mut self: Edit, way: Way, back: Bool) {
+    let (from, end) = self.range()
+    let mut a = from
+    let mut b = end
+    let whole = a != b
+    if !whole {
+        let far = to(self.text, self.caret, way, back)
+        a = a.min(far)
+        b = b.max(far)
+    }
+    if a == b {
+        return
+    }
+    self.keep(match way {
+        Letter if !whole => Erasing,
+        _ => Other,
+    })
+    self.marked = None
+    self.swap(a, b, "")
+}
+
+// The caret where a click is, or what is selected up to there.
+pub fn place(mut self: Edit, at: Int, reach: Bool) {
+    self.last = Other
+    self.caret = snap(self.text, at)
+    if !reach {
+        self.anchor = self.caret
+    }
+}
+
+// Selects from byte `a` to byte `b`.
+pub fn select_part(mut self: Edit, a: Int, b: Int) {
+    self.last = Other
+    self.anchor = snap(self.text, a)
+    self.caret = snap(self.text, b)
+}
+
+pub fn all(mut self: Edit) {
+    self.last = Other
+    self.anchor = 0
+    self.caret = self.text.len()
+}
+
+// Selects the word at `at`, or what is between two words.
+pub fn word(mut self: Edit, at: Int) {
+    let n = self.text.len()
+    if n == 0 {
+        return
+    }
+    let i = at.min(n - 1)
+    let kind = wordy(self.text, i)
+    let mut a = i
+    let mut b = i
+    while a > 0 && wordy(self.text, a - 1) == kind { a = a - 1 }
+    while b < n && wordy(self.text, b) == kind { b = b + 1 }
+    self.last = Other
+    self.anchor = a
+    self.caret = b
+}
+
+pub fn undo(mut self: Edit) {
+    let n = self.past.len()
+    if n == 0 {
+        return
+    }
+    let w = self.past[n - 1]
+    self.past.truncate(n - 1)
+    self.future.push(Was { text: self.text, caret: self.caret, anchor: self.anchor })
+    self.back_to(w)
+}
+
+pub fn redo(mut self: Edit) {
+    let n = self.future.len()
+    if n == 0 {
+        return
+    }
+    let w = self.future[n - 1]
+    self.future.truncate(n - 1)
+    self.past.push(Was { text: self.text, caret: self.caret, anchor: self.anchor })
+    self.back_to(w)
+}
+
+fn back_to(mut self: Edit, w: Was) {
+    self.text = w.text
+    self.caret = w.caret
+    self.anchor = w.anchor
+    self.marked = None
+    self.last = Other
+}
+
+// The program has another text for the field than the one typed in it.
+pub fn adopt(mut self: Edit, text: Str) {
+    if text == self.text {
+        return
+    }
+    self.keep(Other)
+    self.marked = None
+    let at_end = self.caret == self.text.len()
+    self.text = text
+    self.caret = if at_end { text.len() } else { snap(text, self.caret) }
+    self.anchor = self.caret
+}
+
+// ---- tests ----
+
+test "typing, erasing and going back" {
+    let mut e = start("")
+    for c in ["h", "e", "y"] { e.put(c) }
+    e.put(" you all")
+    e.go(Word, true, false)
+    assert_eq(e.caret, 8)
+    e.erase(Word, true)
+    assert_eq(e.text, "hey all")
+    e.undo()
+    assert_eq(e.text, "hey you all")
+    e.undo()
+    assert_eq(e.text, "hey")
+    // three letters in a row are one step
+    e.undo()
+    assert_eq(e.text, "")
+    e.redo()
+    e.redo()
+    assert_eq(e.text, "hey you all")
+    e.go(Line, true, false)
+    e.go(Word, false, true)
+    assert_eq(e.selected(), "hey")
+    e.put("a\nb")
+    assert_eq(e.text, "a b you all")
+}
+
+test "a letter is what people see as one" {
+    // e and an accent, a family of three, a flag, a thumb with its skin
+    for one in ["e\u{301}", "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}", "\u{1f1e8}\u{1f1f1}", "\u{1f44d}\u{1f3fd}", "\u{e9}", "\u{65e5}"] {
+        let s = "a" + one + "b"
+        assert_eq(letter_end(s, 1), 1 + one.len())
+        assert_eq(count(s, s.len()), 3)
+        let mut e = start(s)
+        e.go(Letter, true, false)
+        e.erase(Letter, true)
+        assert_eq(e.text, "ab")
+    }
+}
+
+test "what an input method composes replaces itself" {
+    let mut e = start("ab")
+    e.go(Letter, true, false)
+    e.mark("n", 1)
+    e.mark("\u{306b}", 3)
+    assert_eq(e.text, "a\u{306b}b")
+    assert_eq(e.marked, Some((1, 4)))
+    e.put("\u{65e5}")
+    assert_eq((e.text, e.caret, e.marked), ("a\u{65e5}b", 4, None))
+    e.undo()
+    assert_eq(e.text, "ab")
+}
+
+test "an arrow leaves a selection at its end" {
+    let mut e = start("one two")
+    e.word(5)
+    assert_eq(e.selected(), "two")
+    e.go(Letter, true, false)
+    assert_eq((e.caret, e.anchor), (4, 4))
+    e.all()
+    e.go(Letter, false, false)
+    assert_eq((e.caret, e.anchor), (7, 7))
+}
