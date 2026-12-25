@@ -361,7 +361,8 @@ kubeconfig.
   every name that ends in `.svc`, and `net=*:15001` one port of any host, for
   pods, which are reached by address. The Vitess operator has these in place of
   `net=*`. The OS sandbox holds TCP to the ports the grants name, as it did
-  UDP. Open: a grant for a range of addresses (`10.42.0.0/16`).
+  UDP. `net=10.42.0.0/16:15001` is one port of a range of addresses, IPv4 or
+  IPv6.
 - Done: an `ExecClient` has `wait_to_lead`, `keep_leading` and `operate` too,
   for a program outside the cluster that signs in as EKS's and GKE's
   kubeconfigs do. Its copies share what the exec plugin gave, so an

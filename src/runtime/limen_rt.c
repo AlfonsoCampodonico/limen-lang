@@ -2926,11 +2926,81 @@ static bool w_star_ok(const char *h) {
     } else if (!((*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') || *c == '-')) return false;
   }
 }
+/* The bytes of an IP address written in full, 4 or 16 of them, into out, and
+   how many; 0 for anything else. `10.42.1`, `010.42.0.1` and `0x0a.42.0.1`
+   are names here, whatever a resolver makes of them, and so is an IPv4
+   address inside an IPv6 one (`::ffff:10.42.0.1`): a range of either family
+   says nothing of it. */
+static int w_ip_bytes(const char *h, unsigned char *out) {
+  if (strchr(h, ':')) {
+    char t[64];
+    size_t n = strlen(h);
+    if (h[0] == '[' && h[n - 1] == ']') { h++; n -= 2; }
+    if (n >= sizeof t) return 0;
+    memcpy(t, h, n);
+    t[n] = 0;
+    if (inet_pton(AF_INET6, t, out) != 1) return 0;
+    static const unsigned char mapped[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
+    return memcmp(out, mapped, 12) == 0 ? 0 : 16;
+  }
+  for (int i = 0; i < 4; i++) {
+    const char *d = h;
+    int v = 0;
+    while (*h >= '0' && *h <= '9' && h - d < 3) v = v * 10 + (*h++ - '0');
+    if (h == d || v > 255 || (*d == '0' && h - d > 1) || *h != (i < 3 ? '.' : 0)) return 0;
+    out[i] = (unsigned char)v;
+    h++;
+  }
+  return 4;
+}
+/* Whether two addresses of n bytes agree in their first bits. */
+static bool w_same_bits(const unsigned char *a, const unsigned char *b, int bits) {
+  int k = bits / 8, left = bits % 8;
+  return memcmp(a, b, (size_t)k) == 0 && (left == 0 || ((a[k] ^ b[k]) >> (8 - left)) == 0);
+}
+/* A range of addresses, `10.42.0.0/16` or `[fd00::/48]`: the bytes of its
+   first one into out, how many bits all of them share into *bits, and how
+   many bytes; 0 for a host that is not one. */
+static int w_range_bytes(const char *h, unsigned char *out, int *bits) {
+  const char *slash = strchr(h, '/');
+  char t[64];
+  if (!slash || (size_t)(slash - h) >= sizeof t) return 0;
+  if (h[0] == '[') h++;
+  memcpy(t, h, (size_t)(slash - h));
+  t[slash - h] = 0;
+  *bits = atoi(slash + 1);
+  return w_ip_bytes(t, out);
+}
 /* What is wrong with an entry (w_parse_entry). */
-enum { W_ENTRY_OK, W_ENTRY_FORM, W_ENTRY_PORT, W_ENTRY_STAR };
-/* Parse "host", "*.end", or "*", with ":port" after it or not, into host
-   and port (-1 = any), and
-   whether the entry is for UDP ("/udp" after it) or TCP. The port
+enum { W_ENTRY_OK, W_ENTRY_FORM, W_ENTRY_PORT, W_ENTRY_STAR, W_ENTRY_RANGE, W_ENTRY_BITS };
+/* An entry with a `/` and a digit after it, e, for a range of addresses:
+   ADDRESS/BITS, in brackets or not for IPv6, and maybe a port. */
+static int w_parse_range(const char *e, char *host, size_t hn, int *port) {
+  const char *slash = strchr(e, '/'), *c = slash + 1;
+  bool open = e[0] == '[';
+  char t[64];
+  size_t n = (size_t)(slash - e) - open;
+  if (n >= sizeof t) return W_ENTRY_RANGE;
+  memcpy(t, e + open, n);
+  t[n] = 0;
+  bool v6 = strchr(t, ':') != NULL;
+  unsigned char a[16];
+  int bits = 0, bytes = (open && !v6) || (v6 && strpbrk(t, ".[")) ? 0 : w_ip_bytes(t, a);
+  const char *d = c;
+  while (*c >= '0' && *c <= '9' && c - d < 3) bits = bits * 10 + (*c++ - '0');
+  if (!bytes || (*d == '0' && c - d > 1) || bits > bytes * 8) return W_ENTRY_RANGE;
+  if (open && *c++ != ']') return W_ENTRY_RANGE;
+  if (*c && *c != ':') return W_ENTRY_RANGE;
+  if (*c && (*port = grant_port(c + 1, strlen(c + 1))) < 0) return W_ENTRY_PORT;
+  /* the bits after the first ones are the address's own: none here */
+  for (int i = bits; i < bytes * 8; i++) if (a[i / 8] >> (7 - i % 8) & 1) return W_ENTRY_BITS;
+  snprintf(host, hn, v6 ? "[%s/%d]" : "%s/%d", t, bits);
+  lower_ascii(host);
+  return W_ENTRY_OK;
+}
+/* Parse "host", "*.end", "*" or "address/bits", with ":port" after it or
+   not, into host and port (-1 = any), and whether the entry is for UDP
+   ("/udp" after it) or TCP. The port
    is what follows the last `:`; a host with a `:` in it is an IPv6 address
    and is kept in brackets, as the requests' hosts are, so `fd00::1:443` and
    `[fd00::1]:443` are the same entry, and `[fd00::1]` and `fd00::abcd` have
@@ -2942,9 +3012,11 @@ static int w_parse_entry(const char *entry, char *host, size_t hn, int *port, bo
   size_t hl = n;
   *port = -1;
   host[0] = 0;
-  if (n >= hn || memchr(entry, '/', n) || (n == 0 && *udp)) return W_ENTRY_FORM;
+  if (n >= hn || n >= 512 || (n == 0 && *udp)) return W_ENTRY_FORM;
   char e[512];
   snprintf(e, sizeof e, "%.*s", (int)n, entry);
+  const char *slash = strchr(e, '/');
+  if (slash) return slash[1] >= '0' && slash[1] <= '9' ? w_parse_range(e, host, hn, port) : W_ENTRY_FORM;
   if (n > 0 && e[0] == '[') {
     const char *rb = strchr(e, ']');
     if (!rb) return W_ENTRY_PORT;
@@ -2994,15 +3066,25 @@ W_RT bool w_entry_error(const char *e, bool listen, char *m, size_t mn) {
       return true;
     case W_ENTRY_FORM: snprintf(m, mn, "`%s`: write HOST, HOST:PORT or *, with /udp after it for UDP", e); return true;
     case W_ENTRY_STAR: snprintf(m, mn, "`%s`: `*` stands alone, or for the start of a name, as in *.example.com", e); return true;
+    case W_ENTRY_RANGE: snprintf(m, mn, "`%s`: a range of addresses is written 10.42.0.0/16 or [fd00::/48], with :PORT after it for one port", e); return true;
+    case W_ENTRY_BITS: snprintf(m, mn, "`%s`: a range starts at its first address, with only zeros after the bits that the number counts", e); return true;
     default: snprintf(m, mn, "`%s`: a port is a decimal number from 0 to 65535", e); return true;
   }
 }
 /* Whether an entry's host g covers host, which may be an entry's too
-   (Cap_net_only): `*` is every host, and `*.svc` every name with something
-   before `.svc`, `*.shop.svc` included. */
+   (Cap_net_only): `*` is every host, `*.svc` every name with something
+   before `.svc`, `*.shop.svc` included, and `10.42.0.0/16` every address in
+   it, written as one, and every range in it. */
 static bool w_host_covers(const char *g, const char *host) {
   if (strcmp(g, "*") == 0 || strcmp(g, host) == 0) return true;
-  if (g[0] != '*') return false;
+  if (g[0] != '*') {
+    unsigned char a[16], b[16];
+    int bits, inner;
+    int n = w_range_bytes(g, a, &bits);
+    if (!n) return false;
+    if (strchr(host, '/')) return w_range_bytes(host, b, &inner) == n && inner >= bits && w_same_bits(a, b, bits);
+    return w_ip_bytes(host, b) == n && w_same_bits(a, b, bits);
+  }
   size_t n = strlen(g + 1), hn = strlen(host);
   return hn > n && host[0] != '.' && strcmp(host + hn - n, g + 1) == 0;
 }

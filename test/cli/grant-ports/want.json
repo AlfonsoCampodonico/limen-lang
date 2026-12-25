@@ -2316,6 +2316,505 @@
         "grant net=*:53/udp",
         "grant listen=*:8080"
       ]
+    },
+    {
+      "name": "grant-range-cli 'net=10.42.3.1/16'",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "net=10.42.3.1/16"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "net grant `10.42.3.1/16`: a range starts at its first address, with only zeros after the bits that the number counts"
+      ]
+    },
+    {
+      "name": "grant-range-binary 'net=10.42.3.1/16'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=10.42.3.1/16"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "net grant `10.42.3.1/16`: a range starts at its first address, with only zeros after the bits that the number counts"
+      ]
+    },
+    {
+      "write": {
+        "toml/limen.toml": "[grants]\nnet = \"10.42.3.1/16\"\n"
+      }
+    },
+    {
+      "name": "grant-range-toml 'net=10.42.3.1/16'",
+      "run": [
+        "limen",
+        "run",
+        "toml/main.lmn"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "E0321",
+        "net grant `10.42.3.1/16`: a range starts at its first address, with only zeros after the bits that the number counts"
+      ]
+    },
+    {
+      "name": "grant-range-cli 'net=172.16.16.0/19:1'",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "net=172.16.16.0/19:1"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "net grant `172.16.16.0/19:1`: a range starts at its first address, with only zeros after the bits that the number counts"
+      ]
+    },
+    {
+      "name": "grant-range-binary 'net=172.16.16.0/19:1'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=172.16.16.0/19:1"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "net grant `172.16.16.0/19:1`: a range starts at its first address, with only zeros after the bits that the number counts"
+      ]
+    },
+    {
+      "write": {
+        "toml/limen.toml": "[grants]\nnet = \"172.16.16.0/19:1\"\n"
+      }
+    },
+    {
+      "name": "grant-range-toml 'net=172.16.16.0/19:1'",
+      "run": [
+        "limen",
+        "run",
+        "toml/main.lmn"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "E0321",
+        "net grant `172.16.16.0/19:1`: a range starts at its first address, with only zeros after the bits that the number counts"
+      ]
+    },
+    {
+      "name": "grant-range-cli 'net=[fd00:1::/16]:443'",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "net=[fd00:1::/16]:443"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "net grant `[fd00:1::/16]:443`: a range starts at its first address, with only zeros after the bits that the number counts"
+      ]
+    },
+    {
+      "name": "grant-range-binary 'net=[fd00:1::/16]:443'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=[fd00:1::/16]:443"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "net grant `[fd00:1::/16]:443`: a range starts at its first address, with only zeros after the bits that the number counts"
+      ]
+    },
+    {
+      "write": {
+        "toml/limen.toml": "[grants]\nnet = \"[fd00:1::/16]:443\"\n"
+      }
+    },
+    {
+      "name": "grant-range-toml 'net=[fd00:1::/16]:443'",
+      "run": [
+        "limen",
+        "run",
+        "toml/main.lmn"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "E0321",
+        "net grant `[fd00:1::/16]:443`: a range starts at its first address, with only zeros after the bits that the number counts"
+      ]
+    },
+    {
+      "name": "grant-range-cli 'listen=10.42.0.0/33'",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "listen=10.42.0.0/33"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "listen grant `10.42.0.0/33`: a range of addresses is written 10.42.0.0/16 or [fd00::/48], with :PORT after it for one port"
+      ]
+    },
+    {
+      "name": "grant-range-binary 'listen=10.42.0.0/33'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "listen=10.42.0.0/33"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "listen grant `10.42.0.0/33`: a range of addresses is written 10.42.0.0/16 or [fd00::/48], with :PORT after it for one port"
+      ]
+    },
+    {
+      "write": {
+        "toml/limen.toml": "[grants]\nlisten = \"10.42.0.0/33\"\n"
+      }
+    },
+    {
+      "name": "grant-range-toml 'listen=10.42.0.0/33'",
+      "run": [
+        "limen",
+        "run",
+        "toml/main.lmn"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "E0321",
+        "listen grant `10.42.0.0/33`: a range of addresses is written 10.42.0.0/16 or [fd00::/48], with :PORT after it for one port"
+      ]
+    },
+    {
+      "name": "grant-range-cli 'net=[fd00::]/48'",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "net=[fd00::]/48"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "net grant `[fd00::]/48`: a range of addresses is written 10.42.0.0/16 or [fd00::/48], with :PORT after it for one port"
+      ]
+    },
+    {
+      "name": "grant-range-binary 'net=[fd00::]/48'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=[fd00::]/48"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "net grant `[fd00::]/48`: a range of addresses is written 10.42.0.0/16 or [fd00::/48], with :PORT after it for one port"
+      ]
+    },
+    {
+      "write": {
+        "toml/limen.toml": "[grants]\nnet = \"[fd00::]/48\"\n"
+      }
+    },
+    {
+      "name": "grant-range-toml 'net=[fd00::]/48'",
+      "run": [
+        "limen",
+        "run",
+        "toml/main.lmn"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "E0321",
+        "net grant `[fd00::]/48`: a range of addresses is written 10.42.0.0/16 or [fd00::/48], with :PORT after it for one port"
+      ]
+    },
+    {
+      "name": "grant-range-cli 'net=10.42/16'",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "net=10.42/16"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "net grant `10.42/16`: a range of addresses is written 10.42.0.0/16 or [fd00::/48], with :PORT after it for one port"
+      ]
+    },
+    {
+      "name": "grant-range-binary 'net=10.42/16'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=10.42/16"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "net grant `10.42/16`: a range of addresses is written 10.42.0.0/16 or [fd00::/48], with :PORT after it for one port"
+      ]
+    },
+    {
+      "write": {
+        "toml/limen.toml": "[grants]\nnet = \"10.42/16\"\n"
+      }
+    },
+    {
+      "name": "grant-range-toml 'net=10.42/16'",
+      "run": [
+        "limen",
+        "run",
+        "toml/main.lmn"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "E0321",
+        "net grant `10.42/16`: a range of addresses is written 10.42.0.0/16 or [fd00::/48], with :PORT after it for one port"
+      ]
+    },
+    {
+      "name": "grant-range-cli 'net=example.com/24:443'",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "net=example.com/24:443"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "net grant `example.com/24:443`: a range of addresses is written 10.42.0.0/16 or [fd00::/48], with :PORT after it for one port"
+      ]
+    },
+    {
+      "name": "grant-range-binary 'net=example.com/24:443'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=example.com/24:443"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "net grant `example.com/24:443`: a range of addresses is written 10.42.0.0/16 or [fd00::/48], with :PORT after it for one port"
+      ]
+    },
+    {
+      "write": {
+        "toml/limen.toml": "[grants]\nnet = \"example.com/24:443\"\n"
+      }
+    },
+    {
+      "name": "grant-range-toml 'net=example.com/24:443'",
+      "run": [
+        "limen",
+        "run",
+        "toml/main.lmn"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "E0321",
+        "net grant `example.com/24:443`: a range of addresses is written 10.42.0.0/16 or [fd00::/48], with :PORT after it for one port"
+      ]
+    },
+    {
+      "name": "grant-range-cli 'net=[::ffff:10.0.0.0/104]'",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "net=[::ffff:10.0.0.0/104]"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "net grant `[::ffff:10.0.0.0/104]`: a range of addresses is written 10.42.0.0/16 or [fd00::/48], with :PORT after it for one port"
+      ]
+    },
+    {
+      "name": "grant-range-binary 'net=[::ffff:10.0.0.0/104]'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=[::ffff:10.0.0.0/104]"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "net grant `[::ffff:10.0.0.0/104]`: a range of addresses is written 10.42.0.0/16 or [fd00::/48], with :PORT after it for one port"
+      ]
+    },
+    {
+      "write": {
+        "toml/limen.toml": "[grants]\nnet = \"[::ffff:10.0.0.0/104]\"\n"
+      }
+    },
+    {
+      "name": "grant-range-toml 'net=[::ffff:10.0.0.0/104]'",
+      "run": [
+        "limen",
+        "run",
+        "toml/main.lmn"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "E0321",
+        "net grant `[::ffff:10.0.0.0/104]`: a range of addresses is written 10.42.0.0/16 or [fd00::/48], with :PORT after it for one port"
+      ]
+    },
+    {
+      "name": "grant-range-cli 'net=10.0.0.0/08'",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "net=10.0.0.0/08"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "net grant `10.0.0.0/08`: a range of addresses is written 10.42.0.0/16 or [fd00::/48], with :PORT after it for one port"
+      ]
+    },
+    {
+      "name": "grant-range-binary 'net=10.0.0.0/08'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=10.0.0.0/08"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "net grant `10.0.0.0/08`: a range of addresses is written 10.42.0.0/16 or [fd00::/48], with :PORT after it for one port"
+      ]
+    },
+    {
+      "write": {
+        "toml/limen.toml": "[grants]\nnet = \"10.0.0.0/08\"\n"
+      }
+    },
+    {
+      "name": "grant-range-toml 'net=10.0.0.0/08'",
+      "run": [
+        "limen",
+        "run",
+        "toml/main.lmn"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "E0321",
+        "net grant `10.0.0.0/08`: a range of addresses is written 10.42.0.0/16 or [fd00::/48], with :PORT after it for one port"
+      ]
+    },
+    {
+      "name": "grant-range-cli 'net=10.42.0.0/16:70000'",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn",
+        "--grant",
+        "net=10.42.0.0/16:70000"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "net grant `10.42.0.0/16:70000`: a port is a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "name": "grant-range-binary 'net=10.42.0.0/16:70000'",
+      "run": [
+        "./main",
+        "--no-sandbox",
+        "--grant",
+        "net=10.42.0.0/16:70000"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "net grant `10.42.0.0/16:70000`: a port is a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "write": {
+        "toml/limen.toml": "[grants]\nnet = \"10.42.0.0/16:70000\"\n"
+      }
+    },
+    {
+      "name": "grant-range-toml 'net=10.42.0.0/16:70000'",
+      "run": [
+        "limen",
+        "run",
+        "toml/main.lmn"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "E0321",
+        "net grant `10.42.0.0/16:70000`: a port is a decimal number from 0 to 65535"
+      ]
+    },
+    {
+      "write": {
+        "toml/limen.toml": "[grants]\nnet = [\"10.42.0.0/16:15001\", \"[fd00::/48]:443\", \"fd01::/48\", \"0.0.0.0/0:53/udp\"]\nlisten = \"10.0.0.0/8:8080\"\n"
+      }
+    },
+    {
+      "name": "grant-range-ok",
+      "run": [
+        "limen",
+        "run",
+        "toml/main.lmn"
+      ],
+      "exit": 0,
+      "stdout": "ran\n"
+    },
+    {
+      "name": "grant-range-caps",
+      "run": [
+        "limen",
+        "caps",
+        "toml/main.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "grant net=10.42.0.0/16:15001",
+        "grant net=[fd00::/48]:443",
+        "grant listen=10.0.0.0/8:8080"
+      ]
     }
   ]
 }

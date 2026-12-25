@@ -154,6 +154,8 @@ spec:
             - --grant
             - net=*.svc:2379
             - --grant
+            # the vtgates' pods, by address; where the cluster's pod range is
+            # known, net=10.42.0.0/16:15001 allows no address outside it
             - net=*:15001
             - --grant
             - listen=0.0.0.0:8080
