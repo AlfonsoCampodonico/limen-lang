@@ -612,6 +612,11 @@ export interface Options \{
   webSocket?: (url: string, protocols: string[]) => WebSocket;
   /** The name under which the browser keeps the program's files between visits; the .wasm file's without it. */
   files?: string;
+  /**
+   * Keeps the files in the browser's private file system and leaves them there while the program works,
+   * so they may be larger than memory. Only a dedicated worker can: `load` elsewhere is an error.
+   */
+  disk?: boolean;
 }
 
 /** A panic in the program: `where` is the place in its source. */

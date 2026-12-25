@@ -1,50 +1,6 @@
-// Pages that keep files, on an IndexedDB as small as one can be: requests
-// answered in order, and a transaction that does all it was asked or none.
-const databases = new Map();
-const later = (f) => setImmediate(f);
-let full = false;
-class Transaction {
-  constructor(data) {
-    this.data = data; this.changes = []; this.left = 0; this.over = false; this.error = null;
-    later(() => this.end());
-  }
-  objectStore() {
-    const ask = (f) => {
-      if (this.over) throw new Error("TransactionInactiveError");
-      const r = {};
-      this.left++;
-      later(() => { if (this.over) return; r.result = f(); r.onsuccess?.(); this.left--; later(() => this.end()); });
-      return r;
-    };
-    const key = JSON.stringify;
-    return {
-      get: (k) => ask(() => structuredClone(this.data.get(key(k)))),
-      put: (v, k) => { v = structuredClone(v); return ask(() => { if (full) return this.abort(new Error("QuotaExceededError")); this.changes.push(() => this.data.set(key(k), v)); }); },
-      delete: ([[id, from], [, to]]) => ask(() => { this.changes.push(() => { for (const k of [...this.data.keys()]) { const [i, n] = JSON.parse(k); if (i === id && n >= (from ?? 0) && n <= to) this.data.delete(k); } }); }),
-    };
-  }
-  end() {
-    if (this.over || this.left > 0) return;
-    this.over = true;
-    for (const f of this.changes) f();
-    this.oncomplete?.();
-  }
-  abort(error = null) { this.over = true; this.error = error; later(() => this.onabort?.()); }
-}
-globalThis.IDBKeyRange = { bound: (a, b) => [a, b] };
-globalThis.indexedDB = {
-  open(name) {
-    const r = {};
-    later(() => {
-      const fresh = !databases.has(name);
-      if (fresh) databases.set(name, new Map());
-      r.result = { createObjectStore() {}, transaction: () => new Transaction(databases.get(name)), close() {} };
-      if (fresh) r.onupgradeneeded?.();
-      r.onsuccess();
-    });
-    return r;
-  },
-};
+// Pages that keep files in IndexedDB.
+import { databases, room } from "./idb.mjs";
+
 // Web Locks, or none
 const held = new Map();
 const locks = { request: (name, f) => { const r = (held.get(name) ?? Promise.resolve()).then(f); held.set(name, r.catch(() => {})); return r; } };
@@ -98,9 +54,9 @@ await d.app.slowly(d.fs, d.clock, 1, "no", async () => { meanwhile = await d.app
 say("in another's transaction", meanwhile);
 
 // what does not fit is not kept, and is once it does
-full = true;
+room.full = true;
 await fails("full", () => d.app.put(d.fs, "big", 100000));
-full = false;
+room.full = false;
 say("then not", await d.app.sizes(d.fs, ["big"]));
 say("larger and smaller", [await d.app.put(d.fs, "big", 300000), await d.app.put(d.fs, "big", 40000)]);
 say("blocks", [...databases.get(name).keys()].length);
