@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "match-moves-parts.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Err(\"bad 0\") | panic: bad 0\nOk(\"s1\") | s1y1\nOk(\"a2 [\\\"t2\\\", \\\"more\\\"]\") | panic: index 2 is out of range for a list of length 1\nOk(\"empty\") | empty\nErr(\"bad 4\") | panic: bad 4\nOk(\"s5\") | panic: index 5 is out of range for a list of length 2\nOk(\"a6 [\\\"t6\\\", \\\"more\\\"]\") | panic: index 6 is out of range for a list of length 1\nOk(\"empty\") | empty\np! [\"p\", \"p\", \"mine\"] [\"p\", \"p\"]\n[\"p\", \"p\"] [\"o1\", \"o1\", \"o1\"]\na1bd a1bd\np! q! r! 2 p! s!\n[\"p\", \"p\"] p!\n",
+  "stderr": "",
+  "exit": 0
+}
