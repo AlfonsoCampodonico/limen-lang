@@ -47,8 +47,12 @@
 //   limen run examples/site_operator.lmn --grant fs=$HOME/.kube:ro --grant net=127.0.0.1:PORT
 //   kubectl apply -f examples/k8s/hello-site.yaml       (in another terminal)
 //
-// A kubeconfig whose user gets its token from an exec plugin (EKS, GKE) is
-// refused with what to do; kube.from_config_exec reads those.
+// A kubeconfig that signs in by running a program (EKS, GKE) needs that
+// granted too, with what it reads. For EKS, `.kube` last, since root.fs is the
+// last directory:
+//
+//   --grant fs=$HOME/.aws:ro --grant fs=$HOME/.kube:ro --grant net=HOST:443
+//   --grant 'exec=aws eks get-token' --grant env=HOME --grant env=AWS_PROFILE
 //
 // `-- once` makes one pass and exits. The tests need no cluster:
 //
@@ -238,20 +242,9 @@ fn operate(log: Log, k: kube.Client, lease: Option[kube.Lease], stop: Chan[()], 
     k.operate(watches(), clock, rand, stop, log, |k, namespace, name| reconcile(log, k, namespace, name), lease: lease, workers: 2)
 }
 
-fn main(root: Root) -> Result[(), IoError] {
-    let out = root.stdout
+// The operator, with the client `main` made.
+fn run(root: Root, log: fn(Str), client: kube.Client, through: Str) -> Result[(), IoError] {
     let clock = root.clock
-    let log = |line: Str| out.print("{time.format(clock.now_ms(), "%H:%M:%S")} {line}")
-    // in a pod, the service account and the API server's address; outside
-    // one, the kubeconfig. root.fs is the one directory granted, since an Fs
-    // takes no absolute paths: in the pod the service account directory
-    // (--grant fs=/var/run/secrets/kubernetes.io/serviceaccount:ro, in
-    // examples/k8s/operator.yaml), outside it the kubeconfig's
-    // (--grant fs=$HOME/.kube:ro)
-    let (client, through) = match root.env.get("KUBERNETES_SERVICE_HOST") {
-        Some(host) => (kube.in_cluster(root.fs.read_only(), root.env, root.net)?, "the API server at {host}"),
-        None => (kube.from_config(root.fs.read_only(), "config", "", root.net)?, "the kubeconfig's current context"),
-    }
     // a kube client keeps the credentials it fetches again, so it is `mut`
     let mut k = client
     if root.args().contains("once") {
@@ -270,6 +263,20 @@ fn main(root: Root) -> Result[(), IoError] {
     }
     log("stopped")
     Ok(())
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let log = |line: Str| root.stdout.print("{time.format(root.clock.now_ms(), "%H:%M:%S")} {line}")
+    // in a pod, the service account and the API server's address; outside
+    // one, the kubeconfig. root.fs is the one directory granted, since an Fs
+    // takes no absolute paths: in the pod the service account directory
+    // (--grant fs=/var/run/secrets/kubernetes.io/serviceaccount:ro, in
+    // examples/k8s/operator.yaml), outside it the kubeconfig's
+    // (--grant fs=$HOME/.kube:ro)
+    match root.env.get("KUBERNETES_SERVICE_HOST") {
+        Some(host) => run(root, log, kube.in_cluster(root.fs.read_only(), root.env, root.net)?, "the API server at {host}"),
+        None => (kube.from_config_exec(root.fs.read_only(), "config", "", root.net, root.exec, root.clock)?).lend(log, |k| run(root, log, k, "the kubeconfig's current context")),
+    }
 }
 
 // ---------- tests ----------
