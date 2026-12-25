@@ -1,0 +1,5 @@
+use lib
+
+pub fn twice(self: lib.P) -> Int {
+    self.a * lib.value(2)
+}
