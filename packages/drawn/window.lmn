@@ -74,10 +74,10 @@ pub fn run[S, M](f: Foreign, title: Str, first: S, inbox: Chan[M], view: fn(S) -
     match drawn_open(f, title, width, height, events).to_int() {
         0 => {},
         1 => {
-            return Err("drawn: no window here (--grant ui=window, on macOS)")
+            return Err("drawn: no window here: it takes --grant ui=window, and on Linux a display")
         },
         _ => {
-            return Err("drawn: no GPU")
+            return Err("drawn: no GPU to draw with (Metal, or OpenGL 3.3)")
         },
     }
     let mut s = drawn.stage(first, view, step, letters(f, drawn_scale(f)), width, height)
