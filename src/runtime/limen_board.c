@@ -16,7 +16,10 @@
    - malloc, over the memory the program leaves free;
    - the faults: a stack that ran out ends the program as an unhandled panic
      does, and any other fault says where it was;
-   - the board: how to write a byte, read one, and end.
+   - the board: how to write a byte, read one, and end;
+   - the chip's interrupts, which go to the runtime (w_irq_came, limen_rt.c),
+     and what a handler that runs in one must not share with the program it
+     stopped: a few bytes of memory of its own, and a way to end the program;
 
    Stacks. Exceptions have a small stack of their own (msp); the program and
    its tasks run on psp, with psplim at the end of the stack in use, below
@@ -57,6 +60,32 @@ static void say_hex(uint32_t v) {
   char t[11] = "0x00000000";
   for (int i = 9; i > 1; i--, v >>= 4) t[i] = "0123456789abcdef"[v & 15];
   say(t);
+}
+
+/* What is one operation for a task is one for an interrupt too: these
+   processors have no instruction for 64 bits at once, and the C library's own
+   way is a lock, which a handler would wait for forever. */
+static inline uint32_t mask(void) { uint32_t m; __asm__ volatile("mrs %0, primask\n\tcpsid i" : "=r"(m) : : "memory"); return m; }
+static inline void unmask(uint32_t m) { __asm__ volatile("msr primask, %0" : : "r"(m) : "memory"); }
+#define ATOMIC(name, params, body) __attribute__((used)) uint64_t name##_8 params __asm__("__atomic_" #name "_8"); uint64_t name##_8 params { uint32_t m = mask(); uint64_t old = *p; body; unmask(m); return old; }
+ATOMIC(load, (volatile uint64_t *p, int o), (void)o)
+ATOMIC(exchange, (volatile uint64_t *p, uint64_t v, int o), (void)o; *p = v)
+ATOMIC(fetch_add, (volatile uint64_t *p, uint64_t v, int o), (void)o; *p = old + v)
+ATOMIC(fetch_sub, (volatile uint64_t *p, uint64_t v, int o), (void)o; *p = old - v)
+ATOMIC(fetch_and, (volatile uint64_t *p, uint64_t v, int o), (void)o; *p = old & v)
+ATOMIC(fetch_or, (volatile uint64_t *p, uint64_t v, int o), (void)o; *p = old | v)
+__attribute__((used)) void store_8(volatile uint64_t *p, uint64_t v, int o) __asm__("__atomic_store_8");
+void store_8(volatile uint64_t *p, uint64_t v, int o) { (void)o; uint32_t m = mask(); *p = v; unmask(m); }
+__attribute__((used)) _Bool compare_8(volatile uint64_t *p, uint64_t *was, uint64_t v, int o, int o2) __asm__("__atomic_compare_exchange_8");
+_Bool compare_8(volatile uint64_t *p, uint64_t *was, uint64_t v, int o, int o2) {
+  (void)o; (void)o2;
+  uint32_t m = mask();
+  uint64_t old = *p;
+  _Bool same = old == *was;
+  if (same) *p = v;
+  unmask(m);
+  if (!same) *was = old;
+  return same;
 }
 
 /* ---- the clock: SysTick, a thousand times a second ---- */
@@ -183,18 +212,20 @@ void w_fault(uint32_t *f, uint32_t *high, uint32_t ret) {
   REG(CFSR) = why;
   if ((why & NOCP) && thread_pointer_read(f, high)) return;
   if (why & STKOF) {
-    say("panic: stack overflow\n");
+    say(ret & 8 ? "panic: stack overflow\n" : "panic: stack overflow, in an interrupt's handler\n");
     board_exit(1);
   }
   say("panic: the processor stopped the program (fault status ");
   say_hex(why);
   if (why & 0x8200) { say(", address "); say_hex(REG(0xE000ED38)); }
   if (ret & 4) { say(", at "); say_hex(f[6]); }
-  say(")\n");
+  say(ret & 8 ? ")\n" : "), in an interrupt's handler\n");
   board_exit(1);
 }
 __attribute__((naked)) void Fault_Handler(void) {
   __asm__ volatile(
+    "movs r0, #0\n"          /* a handler that ran out of stack: there is a little below it, for the message */
+    "msr msplim, r0\n"
     "tst lr, #4\n"
     "ite eq\n"
     "mrseq r0, msp\n"
@@ -207,9 +238,44 @@ __attribute__((naked)) void Fault_Handler(void) {
     "pop {r2, r3}\n"
     "mov lr, r2\n"
     "pop {r4-r11}\n"
+    "ldr r0, =__handler_limit\n"
+    "msr msplim, r0\n"
     "bx lr\n");
 }
-void Unexpected_Handler(void) { say("panic: an interrupt nothing handles\n"); board_exit(1); }
+void Unexpected_Handler(void) { say("panic: an exception nothing handles\n"); board_exit(1); }
+
+/* ---- interrupts ---- */
+
+void w_irq_came(uint32_t n);
+static uint32_t exception(void) { uint32_t n; __asm__ volatile("mrs %0, ipsr" : "=r"(n)); return n; }
+/* A panic in one ends the program: there is no task it belongs to. */
+__attribute__((noreturn)) void w_handler_panic(const char *msg, const char *where) {
+  say("panic: "); say(msg); say(", in an interrupt's handler\n  --> "); say(where); say("\n");
+  board_exit(1);
+}
+/* What a handler takes and gives back while it runs, a closure it passes on
+   above all: the heap may be half changed. The last taken goes first. */
+static uint64_t spare[64];
+static uint32_t spare_used, spare_live;   /* in words of 8 bytes, each block with one before it that has its size; and blocks */
+static void *spare_take(size_t n) {
+  uint32_t k = (uint32_t)((n + 7) / 8) + 1;
+  if (n > sizeof spare || k > 64 - spare_used) w_handler_panic("out of memory", "a handler has 512 bytes");
+  spare[spare_used] = k;
+  void *p = &spare[spare_used + 1];
+  spare_used += k;
+  spare_live++;
+  return p;
+}
+static int is_spare(void *p) { return (uint64_t *)p >= spare && (uint64_t *)p < spare + 64; }
+static void spare_give(void *p) {
+  uint64_t *b = (uint64_t *)p - 1;
+  if (--spare_live == 0) spare_used = 0;
+  else if (b + *b == spare + spare_used) spare_used -= (uint32_t)*b;
+}
+void Irq_Handler(void) {
+  spare_used = spare_live = 0;   /* none runs inside another: they have one priority */
+  w_irq_came(exception() - 16);
+}
 
 /* ---- memory ----
    Blocks are multiples of 8 bytes, each with one word before it: its size,
@@ -268,6 +334,7 @@ static uint32_t rounded(size_t n) { return n <= LEAST - 4 ? LEAST : ((uint32_t)n
 #define TOO_LARGE(n) ((n) > 0x7FFFFFF0u)
 
 void *malloc(size_t n) {
+  if (exception()) return spare_take(n);
   if (TOO_LARGE(n)) { errno = ENOMEM; return NULL; }
   uint32_t want = rounded(n), look = want;
   /* from the next list on, every block is large enough */
@@ -288,6 +355,7 @@ void *malloc(size_t n) {
 }
 void free(void *p) {
   if (!p) return;
+  if (is_spare(p)) { spare_give(p); return; }
   Block *b = (Block *)((char *)p - 4), *a = AFTER(b);
   uint32_t n = SIZE(b);
   if (!(a->head & USED)) { take(a); n += SIZE(a); }
@@ -307,6 +375,12 @@ void *calloc(size_t n, size_t m) {
 size_t malloc_usable_size(void *p) { return p ? SIZE((Block *)((char *)p - 4)) - 4 : 0; }
 void *realloc(void *p, size_t n) {
   if (!p) return malloc(n);
+  if (is_spare(p)) {
+    size_t had = (size_t)((uint64_t *)p)[-1] * 8 - 8;
+    void *q = malloc(n);
+    memcpy(q, p, had < n ? had : n);
+    return q;
+  }
   if (TOO_LARGE(n)) { errno = ENOMEM; return NULL; }
   Block *b = (Block *)((char *)p - 4), *a = AFTER(b);
   uint32_t have = SIZE(b), want = rounded(n);
@@ -435,7 +509,7 @@ __attribute__((section(".vectors"), used)) void (*const vectors[VECTORS])(void) 
   (void (*)(void))__handler_top, Reset_Handler,
   Fault_Handler, Fault_Handler, Fault_Handler, Fault_Handler, Fault_Handler, Fault_Handler,
   0, 0, 0, SVC_Handler, Unexpected_Handler, 0, Unexpected_Handler, SysTick_Handler,
-  [16 ... VECTORS - 1] = Unexpected_Handler,
+  [16 ... VECTORS - 1] = Irq_Handler,
 };
 
 /* ================ the boards ================ */

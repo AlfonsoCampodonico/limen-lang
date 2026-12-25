@@ -9,6 +9,7 @@
 use ast
 use builtins
 use diag
+use env
 use typecheck
 use walk
 
@@ -41,7 +42,7 @@ pub struct Board {
 
 // QEMU's mps2-an505 is there to test with, so it gets the RP2350's memory.
 pub fn all() -> List[Board] {
-    let m33 = Board { name: "qemu-m33", macro: "QEMU", triple: "thumb-linux-musleabihf", cpu: "cortex_m33", hz: 20000000, irqs: 124, flash: 0x10000000, flash_size: 4 << 20, ram: 0x38000000, ram_size: 520 << 10, stack: 32 << 10, task_stack: 8 << 10, handler_stack: 2 << 10, uf2: None, emulator: Some(["qemu-system-arm", "-M", "mps2-an505"]) }
+    let m33 = Board { name: "qemu-m33", macro: "QEMU", triple: "thumb-linux-musleabihf", cpu: "cortex_m33", hz: 20000000, irqs: 124, flash: 0x10000000, flash_size: 4 << 20, ram: 0x38000000, ram_size: 520 << 10, stack: 32 << 10, task_stack: 8 << 10, handler_stack: 4 << 10, uf2: None, emulator: Some(["qemu-system-arm", "-M", "mps2-an505"]) }
     [m33, { m33 with name: "rp2350", macro: "RP2350", hz: 150000000, irqs: 52, ram: 0x20000000, uf2: Some(0xe48bff59), emulator: None }]
 }
 
@@ -224,11 +225,17 @@ fn absent() -> List[(Str, Str)] {
     [("net", "no network"), ("listen", "no network"), ("fs", "no files"), ("exec", "no other programs"), ("env", "no environment"), ("signals", "no signals"), ("ui", "no windows")]
 }
 
-// Each use of such a field in the program's items, as an error.
+// Each use of such a field in the program's items, as an error, and each
+// interrupt of its chip that the board's has not.
 pub fn refused(self: Board, items: List[ast.Item], c: typecheck.Checked) -> List[diag.Diag] {
     let mut out: List[diag.Diag] = []
     let has = builtins.root_fields().map(|f| f.0).filter(|f| !absent().any(|a| a.0 == f))
     for i in items {
+        if let IStruct(s) = i && let Some(d) = s.device && d.chip {
+            for (f, r) in s.fields.zip(d.regs) {
+                if let TyName(n, []) = f.ty.desc && env.is_interrupt(c.cx, n) && r.at >= self.irqs { out.push(diag.error("E0170", r.at_span, "`{f.name}` is interrupt {r.at}, and the last one of {self.name} is {self.irqs - 1}")) }
+            }
+        }
         for e in walk.item(i) {
             if let EField(r, name, at) = e.desc {
                 if let (Some((_, why)), Some(t)) = (absent().find(|a| a.0 == name), c.state.types.get(r.id)) && c.state.subst.repr(t) == TCap("Root") { out.push(diag.error("E0169", at, "a program for {self.name} has no `root.{name}`: a board has {why}").note("it has " + has.map(|f| "`root.{f}`").join(", "))) }

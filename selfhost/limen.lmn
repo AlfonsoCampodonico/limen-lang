@@ -44,6 +44,7 @@ use fmt
 use gitdeps
 use facts
 use ffi
+use handlers
 use hash
 use helpers
 use identity
@@ -560,6 +561,10 @@ fn checked_with(cx: Ctx, p: loader.Program, how: typecheck.How) -> Front {
     // something of platforms is run as it is for one of them, once
     // `on_platform` has made it so.
     let decls = consts.of(c.items, how.skip)
+    if how.skip.is_empty() && !diags.any(|d| !d.warning) && !platforms.mentioned(p.items) {
+        let wrong = handlers.problems(c, files)
+        if !wrong.is_empty() { return Front { loaded: p, checked: Some(c), files, errors: wrong, warnings: diags, all: wrong + diags, consts: map(), reached: [] } }
+    }
     if decls.is_empty() || diags.any(|d| !d.warning) || platforms.mentioned(p.items) {
         return Front { loaded: p, checked: Some(c), files, errors: diags.filter(|d| !d.warning), warnings: diags.filter(|d| d.warning), all: diags, consts: map(), reached: [] }
     }
@@ -571,11 +576,12 @@ fn checked_with(cx: Ctx, p: loader.Program, how: typecheck.How) -> Front {
     Front { loaded: p, checked: Some(c), files, errors: made.diags, warnings: diags, all: made.diags + diags, consts: made.digests, reached: made.files }
 }
 
-// `f` for a command that only reports: a program with `@const` functions
-// that says something of platforms was checked for all of them, and what
-// those functions give on this machine is said too.
+// `f` for a command that only reports: a program with `@const` functions or
+// handlers of interrupts that says something of platforms was checked for
+// all of them, and what is wrong with those on this machine is said too.
 fn with_consts(cx: Ctx, file: Str, f: Front) -> Front {
-    if !f.errors.is_empty() || consts.of(f.loaded.items, map()).is_empty() || !says_platform(f.loaded) {
+    let none = consts.of(f.loaded.items, map()).is_empty() && f.checked.map(|c| handlers.givers(f.loaded.items, c).is_empty()) ?? true
+    if !f.errors.is_empty() || none || !says_platform(f.loaded) {
         return f
     }
     let g = on_platform(cx, None, file, f)
@@ -1678,7 +1684,7 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, or
     }
     if let Some(b) = m.board() {
         let grants = if m.tests { [] } else { (f.loaded.manifest.map(|m| m.grants) ?? []).filter(|g| g.0 == "foreign").flat_map(|g| ["--grant", g.0 + "=" + g.1]) }
-        let made = builder.build_board(c_text, sources.board(), ffi.libs(c.items), b, grants, exe)
+        let made = builder.build_board(c_text, sources.board(), ffi.libs(c.items), b, grants, m.tests, exe)
         let _ = phases.mark(cx.tm, "cc", t0)
         return match made {
             Ok(said) => {

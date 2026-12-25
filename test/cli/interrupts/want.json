@@ -1,0 +1,135 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "numbers that are not",
+      "run": [
+        "limen",
+        "check",
+        "fields.lmn"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr": "error[E0170]: `a` and `b` are both interrupt 5\n  --> fields.lmn:5:5\n   |\n 5 |     b: Interrupt at 5,\n   |     ^\n\nerror[E0170]: `c` is interrupt 1024, and no chip has so many\n  --> fields.lmn:6:21\n   |\n 6 |     c: Interrupt at 1024,\n   |                     ^^^^\n  = note: `at` is an interrupt's number, as the chip's datasheet lists them, not an address\n\nerror[E0170]: `d` is not a device\n  --> fields.lmn:7:8\n   |\n 7 |     d: Array[Interrupt, 2] at 7 step 1,\n   |        ^^^^^^^^^^^^^^^^^^^\n  = note: a chip says where its devices are and which interrupts it has; put a register in a `device`\n\nerror[E0102]: unknown type `Interrupt`\n  --> fields.lmn:7:14\n   |\n 7 |     d: Array[Interrupt, 2] at 7 step 1,\n   |              ^^^^^^^^^\n\n4 errors\n"
+    },
+    {
+      "name": "one the board has not",
+      "run": [
+        "limen",
+        "build",
+        "--target",
+        "rp2350",
+        "far.lmn"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr": "error[E0170]: `far` is interrupt 52, and the last one of rp2350 is 51\n  --> far.lmn:5:23\n   |\n 5 |     far: Interrupt at 52,\n   |                       ^^\n\n1 error\n"
+    },
+    {
+      "name": "what a handler must not do",
+      "run": [
+        "limen",
+        "check",
+        "bad.lmn"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr_has": [
+        "error[E0171]: a handler uses a `Stdout`",
+        "--> bad.lmn:28:21",
+        "error[E0171]: a handler calls `deep`, which calls `label`, which makes a `Str`, which takes memory (bad.lmn:19)",
+        "--> bad.lmn:30:9",
+        "error[E0171]: a handler waits for room in a channel: send in a `select` with a `_`",
+        "--> bad.lmn:32:21",
+        "error[E0171]: a handler makes a `List[Int]`, which takes memory",
+        "--> bad.lmn:34:9",
+        "error[E0171]: a handler waits for a channel, outside a `select` with a `_`",
+        "--> bad.lmn:38:9",
+        "error[E0171]: a handler calls `wait`, which waits for an interrupt",
+        "--> bad.lmn:40:21",
+        "error[E0171]: what this handler does is not known here",
+        "--> bad.lmn:56:41",
+        "error[E0171]: this handler uses the function `f`, and what that does is not known here",
+        "--> bad.lmn:59:5",
+        "error[E0171]: `gen` has type parameters, and gives an interrupt a handler",
+        "--> bad.lmn:62:4",
+        "error[E0171]: a handler calls `tick`, which makes a `List[Int]`, which takes memory (bad.lmn:67)",
+        "--> bad.lmn:70:33",
+        "10 errors"
+      ]
+    },
+    {
+      "name": "virtual ones, on this computer",
+      "run": [
+        "sh",
+        "-c",
+        "limen test serial.lmn | sed 's/ ([0-9.]*m*s)$//'"
+      ],
+      "exit": 0,
+      "stdout": "ok    a task waits\nok    a handler runs at once\nok    a wait can be cancelled\n3 tests, 0 failed\n"
+    },
+    {
+      "name": "waiting for what never comes",
+      "run": [
+        "sh",
+        "-c",
+        "limen test stuck.lmn | sed 's/ ([0-9.]*m*s)$//'"
+      ],
+      "exit": 0,
+      "stdout": "FAIL  nothing raises it\n      all tasks are blocked (deadlock)\n      --> every task is waiting\nFAIL  two tasks wait for one\n      all tasks are blocked (deadlock)\n      --> every task is waiting\n2 tests, 2 failed\n"
+    },
+    {
+      "name": "virtual ones, on a board",
+      "when": "command -v zig && command -v qemu-system-arm",
+      "run": [
+        "sh",
+        "-c",
+        "limen test --target qemu-m33 serial.lmn | sed 's/ ([0-9.]*m*s)$//'"
+      ],
+      "exit": 0,
+      "stdout": "ok    a task waits\nok    a handler runs at once\nok    a wait can be cancelled\n3 tests, 0 failed\n"
+    },
+    {
+      "name": "two timers",
+      "when": "command -v zig && command -v qemu-system-arm",
+      "run": [
+        "limen",
+        "run",
+        "--target",
+        "qemu-m33",
+        "timer.lmn"
+      ],
+      "exit": 0,
+      "stdout": "tick 0\ntick 1\ntick 2\ntick 3\ntick 4\ngot true true\nraised 2\n"
+    },
+    {
+      "name": "a handler and four busy tasks, and a panic in a handler",
+      "when": "command -v zig && command -v qemu-system-arm",
+      "run": [
+        "limen",
+        "run",
+        "--target",
+        "qemu-m33",
+        "stress.lmn"
+      ],
+      "exit": 1,
+      "stdout": "sent = taken: true all took some: true\ntimed out 0\n",
+      "stderr": "panic: no, in an interrupt's handler\n  --> stress.lmn:88:48\n"
+    },
+    {
+      "name": "a handler that goes too deep",
+      "when": "command -v zig && command -v qemu-system-arm",
+      "run": [
+        "limen",
+        "run",
+        "--target",
+        "qemu-m33",
+        "stress.lmn",
+        "--",
+        "deep"
+      ],
+      "exit": 1,
+      "stderr": "panic: stack overflow, in an interrupt's handler\n"
+    }
+  ]
+}

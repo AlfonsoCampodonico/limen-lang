@@ -18,6 +18,7 @@ use doc
 use env
 use forwarders
 use gitdeps
+use handlers
 use hover
 use fmt
 use lexer
@@ -365,7 +366,7 @@ fn lints_of(sv: Server, mut st: State, uri: Str) -> List[diag.Diag] {
         (Some(p), Some(c)) if w.all.all(|g| g.warning) => {
             // what the compiler finds when it runs the `@const` functions
             // comes with the lints, as it takes longer than a check too
-            let found = consts.problems(p, c, w.files) + lint.program(p, c, w.files, false).filter(|g| g.code.starts_with("L"))
+            let found = consts.problems(p, c, w.files) + handlers.problems(c, w.files) + lint.program(p, c, w.files, false).filter(|g| g.code.starts_with("L"))
             found.filter(|g| g.span.file == 0)
         },
         _ => [],

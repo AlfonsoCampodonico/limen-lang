@@ -61,6 +61,7 @@ fn own() -> List[(Str, Bytes)] {
         ("gen.lmn", embed_bytes("gen.lmn")),
         ("gitdeps.lmn", embed_bytes("gitdeps.lmn")),
         ("grow.lmn", embed_bytes("grow.lmn")),
+        ("handlers.lmn", embed_bytes("handlers.lmn")),
         ("helpers.lmn", embed_bytes("helpers.lmn")),
         ("hoist.lmn", embed_bytes("hoist.lmn")),
         ("hover.lmn", embed_bytes("hover.lmn")),

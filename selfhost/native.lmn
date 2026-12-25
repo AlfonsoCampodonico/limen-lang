@@ -3106,7 +3106,7 @@ pub fn explained(self: Builder, said: Str, tls: Bool, libs: List[Str]) -> Str {
 
 // The runtime's functions a program calls to make tasks or to wait.
 fn waiting(lib: Bool) -> List[Str] {
-    ["w_group_new", "w_chan_", "w_select", "w_shared_", "w_update_begin", "w_stop_requested", "w_signal_on", "w_spawn"] + (if lib { ["Cap_sleep(", "Cap_net_", "Cap_conn_", "w_js_ask("] } else { [] })
+    ["w_group_new", "w_chan_", "w_select", "w_shared_", "w_update_begin", "w_stop_requested", "w_signal_on", "w_spawn", "w_irq_wait"] + (if lib { ["Cap_sleep(", "Cap_net_", "Cap_conn_", "w_js_ask("] } else { [] })
 }
 
 // The C functions `c_text` calls through `foreign`, or std's sql.
@@ -3217,7 +3217,8 @@ pub fn build_wasm(self: Builder, c_text: Str, exe: Str, lib: Bool) -> Result[(),
 // Compile `c_text` for `b` to `exe`, a .elf file, and next to it the .uf2
 // file where the board takes one. Ok holds what to say of it. `grants`: what
 // limen.toml grants, since nothing starts the program with arguments.
-pub fn build_board(self: Builder, c_text: Str, start: Str, libs: List[Str], b: board.Board, grants: List[Str], exe: Str) -> Result[Str, Str] {
+// `tests`: whether they are in it, which may take virtual devices.
+pub fn build_board(self: Builder, c_text: Str, start: Str, libs: List[Str], b: board.Board, grants: List[Str], tests: Bool, exe: Str) -> Result[Str, Str] {
     let (n, fs) = (self.setting, self.fs)
     let wrong = |to: Str, e: IoError| "limen: cannot write {to}: {e.message()}\n"
     let t = n.target ?? { return Err("limen: no target\n") }
@@ -3229,7 +3230,7 @@ pub fn build_board(self: Builder, c_text: Str, start: Str, libs: List[Str], b: b
     }
     let waits = waiting(false).any(|f| after_runtime(c_text).contains(f))
     // the linker drops what nothing calls; its script says where the rest goes
-    let flags = [if self.dev { "-O1" } else { "-Os" }, "-g", "-fwrapv", "-ffp-contract=off", "-fexceptions", "-w"] + (if t.chosen { ["-mthread-model", "single"] } else { [] }) + b.flags(grants) + (if waits { [] } else { ["-DLIMEN_NO_TASKS"] })
+    let flags = [if self.dev { "-O1" } else { "-Os" }, "-g", "-fwrapv", "-ffp-contract=off", "-fexceptions", "-w"] + (if t.chosen { ["-mthread-model", "single"] } else { [] }) + b.flags(grants) + (if tests { ["-DLIMEN_BOARD_TEST"] } else { [] }) + (if waits { [] } else { ["-DLIMEN_NO_TASKS"] })
     let (c_file, start_file, script) = (exe + ".c", exe + ".start.c", exe + ".ld")
     for (path, text) in [(c_file, c_text), (start_file, start), (script, b.linker_script())] {
         fs.write(n.in_fs(path), text).map_error(|e| wrong(path, e))?

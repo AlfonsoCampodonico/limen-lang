@@ -902,7 +902,22 @@ pub fn generate(text: Str, o: Opts) -> Result[Str, Str] {
         out = out + "//\n" + license.split("\n").map(|l| ("// " + sentence(l)).trim() + "\n").join("")
     }
     out = out + "\n" + g.types.join("\n")
-    let rows = places.sort_by(|p| p.2).map(|p| comment("    ", p.4) + "    {p.0}: {p.1} at {hex(p.2, 8)},\n").join("")
+    // several peripherals may name one interrupt
+    let mut irqs: Map[Int, Str] = map()
+    let mut taken = places.map(|p| p.0)
+    for p in wanted {
+        for x in p.all("interrupt") {
+            if let Some(n) = x.num("value") && !irqs.contains(n) && n < 1024 {
+                let own = low(x.get("name"))
+                let name = if own.contains("irq") { own } else { own + "_irq" }
+                if !taken.contains(name) {
+                    taken.push(name)
+                    irqs[n] = comment("    ", sentence(x.get("description"))) + "    {name}: Interrupt at {n},\n"
+                }
+            }
+        }
+    }
+    let rows = places.sort_by(|p| p.2).map(|p| comment("    ", p.4) + "    {p.0}: {p.1} at {hex(p.2, 8)},\n").join("") + irqs.keys().sort().map(|n| irqs[n]).join("")
     Ok("{out}\npub chip {chip} \{\n{rows}}\n")
 }
 

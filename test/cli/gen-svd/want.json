@@ -59,7 +59,7 @@
       "exit": 0,
       "stdout_has": [
         "limen gen chip.svd --only uart1",
-        "    uart1: Uart at 0x4001_4000,\n}"
+        "    uart1: Uart at 0x4001_4000,\n    uart1_irq: Interrupt at 8,\n}"
       ],
       "stdout_lacks": [
         "uart0:",
