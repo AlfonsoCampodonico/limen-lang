@@ -485,6 +485,53 @@ test "waits, then writes" (u: virtual Uart) {
 - `limen gen CHIP.svd` writes these declarations from the file a chip's maker describes it in (section 17, Tools).
 - **The addresses are trusted.** A wrong one reaches another device, or none, which stops the program. So the declarations of a dependency count as C does: it needs a line in `[trust] foreign` to declare a device or a chip (E0320, section 18).
 
+### Interrupts
+
+A device calls for the processor's attention with an interrupt. A `chip` names the ones the program uses, each `at` its number in the chip's datasheet, and `root.chip` gives them as it gives devices: capabilities, of the type `mmio.Interrupt`.
+
+```
+chip Rp2350 {
+    uart0: Uart at 0x4007_0000,
+    uart0_irq: Interrupt at 33,
+}
+
+fn receive(u: Uart, irq: mmio.Interrupt) -> UInt32 {
+    while u.state.read().empty { irq.wait() }
+    u.data.read()
+}
+```
+
+- **`irq.wait()`** lets the other tasks run until the interrupt comes, and the processor sleeps when none has anything to do. It is off again before `wait` returns, so that the device can be served without hurry, and on at the next `wait`. An interrupt that came before the call counts, once however often it came, so `wait` may return with nothing new to see: ask the device, in a loop, as above. One task at a time can wait for an interrupt.
+- **`irq.handle(|| { ... })`** is for a device that cannot wait for a task to have its turn. The function runs each time the interrupt comes, at once, in the middle of whatever a task is doing. `irq.off()` ends it.
+
+```
+irq.handle(|| {
+    while !u.state.read().empty {
+        select {
+            bytes.send(u.data.read()) => {},
+            _ => { let _ = lost.add(1) },
+        }
+    }
+})
+while let Some(b) = bytes.recv() { ... }
+```
+
+- **What a handler can do.** Since a task may be taking memory just then, a handler takes none, and since every task stands still, it waits for nothing. It uses registers, numbers, enums and structs of these, `Atomic`s, and channels, in a `select` with a `_`; what it cannot use is E0171: a `Str`, a list, `root.stdout`, a task, `irq.wait()`. The compiler looks through all the functions a handler calls, so what it calls must be known: the function is written in the call, or is one the program names, and one it was given as a value is refused. This is checked in every program, for a computer too.
+- A panic in a handler ends the program, also under a `catch` in the task it interrupts, and so does a stack deeper than 4 KB. One handler does not interrupt another.
+- **`irq.raise()`** has the interrupt come, as the device would. A test takes an interrupt of its own, on a computer too, and raises it:
+
+```
+test "takes what comes" (u: virtual Uart, irq: virtual mmio.Interrupt) {
+    let bytes = listen(u, irq)
+    u.state.feed([State.from_bits(0), State.from_bits(16)])
+    u.data.feed([65])
+    irq.raise()
+    assert_eq(bytes.recv(), Some(65.to_uint32()))
+}
+```
+
+- Two fields of a chip cannot have one number, and a number the board has not is an error when the program is built for it (E0170).
+
 ### Units of measure
 
 A number type can say what it counts: `Int[ms]` is a count of milliseconds and `Float[MB/s]` a rate. Mixing two units is a compile error. A unit is only in the type: the value is the plain number, so units cost nothing when the program runs.
@@ -2656,7 +2703,8 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0167 | a number written for a field of a `bits` type that has more bits than the field |
 | E0168 | an error set, `A \| B`, with a member that is not an error known by name, two types of one name, or more than 16 members (section 4) |
 | E0169 | something a microcontroller has not, in a program for one (section 17, Microcontrollers), or `root.chip` in a program for a computer |
-| E0170 | a `device` or `chip` that is not one: a register that overlaps another, is not at a multiple of its size or is of a type a register cannot hold; or a device used as a struct (section 4, Devices) |
+| E0170 | a `device` or `chip` that is not one: a register that overlaps another, is not at a multiple of its size or is of a type a register cannot hold; or a device used as a struct; or an interrupt whose number is taken or that the board has not (section 4, Devices, Interrupts) |
+| E0171 | a function that runs in an interrupt and takes memory, waits, or calls what is not known where it is given (section 4, Interrupts) |
 | E0201 | type mismatch |
 | E0202 | misuse of `?` |
 | E0203 | `if` without `else` produces a value |
@@ -2876,7 +2924,7 @@ upat       = "_" | IDENT | tuplepat ;
   - **Devices.** `root.chip` has the devices of the `chip` the program declares, each a capability (section 4, Devices).
   - **The console.** On the Pico 2 it is the serial port on GPIO 0 (send, pin 1) and GPIO 1 (receive, pin 2), at 115200 baud, for stdout, stderr and stdin alike.
   - **The clock.** `sleep` and timers are exact to about a millisecond. A Pico 2 has no calendar: `now_ms()` counts from when it started, as if that had been 1970.
-  - **Memory.** The heap is the RAM the program's variables leave, less 32 KB for the main stack and 2 KB for interrupts; each other task has a stack of 8 KB, taken from the heap when it first runs. Running out of heap ends the program with `panic: out of memory`, and a stack that is too deep ends it with `panic: stack overflow`: the processor checks every push.
+  - **Memory.** The heap is the RAM the program's variables leave, less 32 KB for the main stack and 4 KB for interrupts; each other task has a stack of 8 KB, taken from the heap when it first runs. Running out of heap ends the program with `panic: out of memory`, and a stack that is too deep ends it with `panic: stack overflow`: the processor checks every push.
   - **The end.** A panic no one catches prints what it prints everywhere. After it, or when `main` returns, the chip waits to be reset.
 
   - **Running it here.** `limen run --target qemu-m33 app.lmn -- ARGS` builds a program and runs it in [QEMU](https://www.qemu.org) (`brew install qemu`, `apt install qemu-system-arm`), on a board with the RP2350's processor and memory: its console is the terminal, and its exit status the command's. `limen test --target qemu-m33`, with a FILE or for the whole project, runs each test that way, so `@os("bare")` code is tested with no board. Tests that take a real `Fs`, `Net` or `Env` are skipped, and said to be; `--bench` and `--fuzz` are refused. The chip's own devices are not there: a test takes them as `virtual` ones (section 4, Devices).
@@ -3169,7 +3217,7 @@ color = { git = "https://example.com/color.git", tag = "v1.2.0" }     # v1.2.0, 
 yaml2 = { git = "https://example.com/yaml2.git", commit = "3f9c2e1" } # exactly this commit
 mine = { path = "parts/mine" }                                        # this directory
 ```
-- **`gen` for a microcontroller.** `limen gen CHIP.svd` writes the devices of a chip (section 4, Devices) from the CMSIS-SVD file its maker publishes: a `device` for each kind of peripheral, a `bits` type for each register with fields, an enum for a field whose values have names, and a `chip` with each peripheral at its address. `limen gen RP2350.svd --only UART0,DMA -o rp2350.lmn` writes two of them; without `--only`, all.
+- **`gen` for a microcontroller.** `limen gen CHIP.svd` writes the devices of a chip (section 4, Devices) from the CMSIS-SVD file its maker publishes: a `device` for each kind of peripheral, a `bits` type for each register with fields, an enum for a field whose values have names, and a `chip` with each peripheral at its address and each interrupt at its number. `limen gen RP2350.svd --only UART0,DMA -o rp2350.lmn` writes two of them; without `--only`, all.
   - Names are the file's, in small letters for registers and fields (`UARTDR` is `uart0.uartdr`) and in capitals for types. Peripherals derived from one another are one device: `UART0` and `UART1` are both a `Uart`. Registers numbered from 0 that are alike are an array, `CH0_CTRL` to `CH15_CTRL` `dma.ch[i].ctrl`.
   - A register that is only read or only written says so. A field of one bit is a `Bool`, and its named values are in its comment. What reading or writing changes besides (`readAction`, `modifiedWriteValues`) is in the comment too.
   - The file does not say which registers hold an address that the hardware reads or writes, and those have to be `Addr` for a program to be safe. `gen` takes the whole-word registers whose names say it (`READ_ADDR`, `M0AR`, `TXD_PTR`), lists them at the top of what it writes, and takes others with `--addr PERIPHERAL.REGISTER,...`. Compare that list with the chip's manual.
@@ -5133,7 +5181,7 @@ login(config.user, config.password.reveal())
 
 ### mmio
 
-The registers of a microcontroller's devices (section 4, Devices). The fields of a `device` have these types: `Reg[T]` for `T`, `ReadReg[T]` for `read T`, `WriteReg[T]` for `write T` and `AddrReg` for `Addr`.
+The registers of a microcontroller's devices (section 4, Devices). The fields of a `device` have these types: `Reg[T]` for `T`, `ReadReg[T]` for `read T`, `WriteReg[T]` for `write T` and `AddrReg` for `Addr`. An `Interrupt` of a `chip` is a `mmio.Interrupt`.
 
 | Item | Meaning |
 | --- | --- |
@@ -5146,6 +5194,10 @@ The registers of a microcontroller's devices (section 4, Devices). The fields of
 | `a.read() -> UInt32` | on an `AddrReg`: the address it holds, as a number |
 | `fill(buf: Bytes, run: fn(Addr, Int)) -> Bytes` | has the hardware write into `buf` while `run` runs, and gives `buf` back |
 | `drain(buf: Bytes, run: fn(Addr, Int))` | has the hardware read `buf` while `run` runs |
+| `i.wait()` | on an `Interrupt` (section 4, Interrupts): waits until it comes |
+| `i.handle(run: fn())` | runs `run` in the interrupt each time it comes, until `i.off()` or another `handle` |
+| `i.off()` | does not listen to it any more |
+| `i.raise()` | has it come |
 | `r.feed(values: List[T])` | on a virtual device: what the next reads give, one each; the last one stays |
 | `r.writes() -> List[T]` | on a virtual device: every value written, the first one first |
 

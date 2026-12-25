@@ -76,7 +76,7 @@
         "UART"
       ],
       "exit": 1,
-      "stderr": "limen: chip.svd has no peripheral UART; it has UART0, UART1, DMA, EMPTY\n"
+      "stderr": "limen: chip.svd has no peripheral UART; it has UART0, UART1, DMA, TIMER, EMPTY\n"
     },
     {
       "name": "no address there",
