@@ -9,7 +9,8 @@ fn hello(r: http.Request) -> http.Response {
     http.text(200, r.path)
 }
 
-// How many of `n` connections at once, each new, are answered.
+// How many of `n` connections at once, each new, are answered. macOS queues
+// 128 for a listener, and refuses more.
 fn asks(n: Int, open: fn() -> Result[Conn, IoError]) -> Int {
     let good = atomic(0)
     group g {
@@ -45,7 +46,7 @@ fn main(root: Root) -> Result[(), IoError] {
                 let r = server.serve_until(l, stop, hello)
                 root.stdout.print("stopped: {r}")
             })
-            root.stdout.print("tls {tls}: {asks(400, open)} answered")
+            root.stdout.print("tls {tls}: {asks(100, open)} answered")
             root.stdout.print("a second server: {root.listen.on("127.0.0.1:{l.port()}").is_ok()}")
             stop.close()
         }

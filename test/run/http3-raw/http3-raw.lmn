@@ -137,6 +137,72 @@ fn relay(l: UdpListener, to: UdpConn, lose: Int, stop: Chan[()]) {
     }
 }
 
+// A large answer whose first packets do not come through: the client asks
+// again, on a stream whose request the server has read.
+fn again(root: Root, to: Str) -> Result[Str, IoError] {
+    let clock = root.clock
+    let l = root.listen.udp("127.0.0.1:0")?
+    let u = root.net.udp(to)?
+    let stop: Chan[()] = channel(0)
+    let client: Chan[UdpPeer] = channel(1)
+    let deaf = atomic(0)
+    let asked = atomic(0)
+    let mut out = ""
+    let _ = group g {
+        g.go(|| {
+            let _ = group h until stop.recv() {
+                h.go(|| {
+                    let mut n = 0
+                    while let Ok((d, p)) = l.recv() {
+                        n = n + 1
+                        if n == 1 {
+                            client.send(p)
+                        }
+                        let _ = asked.add(deaf.get())
+                        let _ = u.send(d)
+                    }
+                })
+                h.go(|| {
+                    let Some(p) = client.recv() else {
+                        return
+                    }
+                    while let Ok(d) = u.recv() {
+                        // until the client sent a few packets more
+                        if deaf.get() == 0 || asked.get() > 6 {
+                            let _ = p.send(d)
+                        }
+                    }
+                })
+            }
+        })
+        out = match asks_large(quic.connect(root.net, clock, root.rand, "127.0.0.1:{l.port()}", ["h3"]), deaf) {
+            Ok(n) => "{n > 5000}",
+            Err(e) => "{e}",
+        }
+        stop.close()
+    }
+    Ok(out)
+}
+
+// How many bytes answer a request that comes in one frame, once `deaf` is set.
+// A small one goes first, so that nothing older is there to be sent again.
+fn asks_large(c: Result[quic.Connection, IoError], deaf: Atomic) -> Result[Int, IoError] {
+    let c = c?
+    defer c.close()
+    (c.open_uni()?).write(bytes([0]) + frame(4, bytes([])))?
+    let mut n = 0
+    for path in ["/hello", "/big5000"] {
+        let s = c.open_within(5s)?
+        deaf.set(if path == "/hello" { 0 } else { 1 })
+        s.write_last(head([], path))?
+        n = 0
+        while let Some(b) = s.read()? {
+            n = n + b.len()
+        }
+    }
+    Ok(n)
+}
+
 fn frame(kind: Int, body: Bytes) -> Bytes {
     quic.varint(kind) + quic.varint(body.len()) + body
 }
@@ -279,6 +345,7 @@ fn main(root: Root) -> Result[(), IoError] {
                     })
                 }
             }
+            say("asked again: {again(root, at) ?? "no path"}")
             strict(root, at, at2, say)
             stop.close()
         })
