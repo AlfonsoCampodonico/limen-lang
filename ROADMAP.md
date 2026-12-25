@@ -361,10 +361,10 @@ kubeconfig.
   for a program outside the cluster that signs in as EKS's and GKE's
   kubeconfigs do. Its copies share what the exec plugin gave, so an
   operator's workers don't each run it, and a leader runs it ahead of time,
-  so a slow plugin doesn't cost it the lease. Open: an operator that runs
-  both in a pod (`Client`) and from such a kubeconfig (`ExecClient`) has to
-  write its `sync` for each, and so the one of `limen new --operator` runs
-  from a kubeconfig without a plugin only.
+  so a slow plugin doesn't cost it the lease. `k.lend` hands out a plain
+  `Client` whose login it keeps fresh, so one operator runs in a pod and from
+  any kubeconfig, and its `sync` can start no program. Open: a try on a real
+  EKS and GKE cluster, whose plugins may want to write a cache.
 
 ## 0.9: installing and sharing
 
