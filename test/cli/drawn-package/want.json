@@ -10,8 +10,29 @@
       ],
       "exit": 0,
       "stdout_has": [
-        "9 tests, 0 failed"
+        "13 tests, 0 failed"
       ]
+    },
+    {
+      "name": "drawn-package-edit-tests",
+      "run": [
+        "limen",
+        "test",
+        "@TEST@/../packages/drawn/edit.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "4 tests, 0 failed"
+      ]
+    },
+    {
+      "name": "drawn-package-signin-checks",
+      "run": [
+        "limen",
+        "check",
+        "@TEST@/../packages/drawn/signin.lmn"
+      ],
+      "exit": 0
     },
     {
       "name": "drawn-package-demo-checks",

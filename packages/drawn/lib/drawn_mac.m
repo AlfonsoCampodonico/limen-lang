@@ -1,6 +1,7 @@
 // The Mac's half of drawn.lmn: a window with a Metal layer, what the user does
 // in it, and Core Text's letters. Everything else is in Limen.
 #import <AppKit/AppKit.h>
+#import <Carbon/Carbon.h>
 #import <CoreText/CoreText.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
@@ -124,8 +125,11 @@ fragment float4 f(V i [[stage_in]], texture2d<float> sheet [[texture(0)]]) {\n\
   return float4(i.fill.rgb * fa + i.border.rgb * ba, fa + ba);\n\
 }\n";
 
-typedef void (*Event)(int64_t, double, double, double);
-static Event tell;
+typedef void (*Event)(int64_t, double, double, double, const char *);
+static Event tell_;
+// what is said is copied before this is back
+static void tell(int what, double x, double y, double z) { tell_(what, x, y, z, ""); }
+static void say(int what, double x, NSString *s) { tell_(what, x, 0, 0, s.UTF8String ?: ""); }
 static NSString *name_;
 static double want_w, want_h;
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -142,10 +146,45 @@ static id<MTLBuffer> bufs[3];
 static dispatch_semaphore_t free_bufs;
 static int buf_at;
 static CADisplayLink *link_;
+static pthread_mutex_t link_mu = PTHREAD_MUTEX_INITIALIZER;
+static int asked, running, quiet;   // a tick is asked for; the link is not paused; ticks since one was
 
-enum { E_TICK = 0, E_POINTER, E_DOWN, E_UP, E_WHEEL, E_SIZE, E_LEFT, E_NEXT, E_PRESS, E_CLOSE };
+enum { E_TICK = 0, E_POINTER, E_DOWN, E_UP, E_WHEEL, E_SIZE, E_LEFT, E_NEXT, E_BEFORE, E_CLOSE, E_TYPED, E_COMPOSED, E_GO, E_ERASE, E_ALL, E_COPY, E_CUT, E_UNDO, E_REDO, E_ENTER, E_BLINK, E_ESCAPE, E_PART };
 
-@interface DrawnView : NSView
+// The field that has the keyboard, as the program last told: for AppKit's
+// thread only, as is all that follows.
+static BOOL typing;
+static NSString *field_text = @"";
+static NSRange field_part;
+static NSRect field_caret;
+// what an input method is composing, and what is selected in it
+static NSString *composed;
+static NSRange composed_part;
+static NSTimer *blinks;
+static BOOL bar_;
+
+// While a password is typed, no other program is told of the keys. It holds
+// for the whole Mac, so only while this program is in front.
+static BOOL secret, hushed;
+static void hush(void) {
+  BOOL now = typing && secret && NSApp.active;
+  if (now == hushed) return;
+  hushed = now;
+  if (now) EnableSecureEventInput(); else DisableSecureEventInput();
+}
+
+// Bytes of UTF-8 as UTF-16 units, and back.
+static NSUInteger units_of(NSString *s, int64_t bytes) {
+  NSData *d = [s dataUsingEncoding:NSUTF8StringEncoding];
+  if (bytes < 0) bytes = 0;
+  if ((NSUInteger)bytes > d.length) bytes = (int64_t)d.length;
+  return [[NSString alloc] initWithBytes:d.bytes length:(NSUInteger)bytes encoding:NSUTF8StringEncoding].length;
+}
+static double bytes_of(NSString *s, NSUInteger units) {
+  return (double)[[s substringToIndex:MIN(units, s.length)] lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+}
+
+@interface DrawnView : NSView <NSTextInputClient, NSMenuItemValidation>
 @end
 @implementation DrawnView
 - (CALayer *)makeBackingLayer { return layer; }
@@ -157,14 +196,14 @@ enum { E_TICK = 0, E_POINTER, E_DOWN, E_UP, E_WHEEL, E_SIZE, E_LEFT, E_NEXT, E_P
   NSSize s = self.bounds.size;
   layer.contentsScale = scale_;
   layer.drawableSize = CGSizeMake(s.width * scale_, s.height * scale_);
-  if (tell) tell(E_SIZE, s.width, s.height, scale_);
+  if (tell_) tell(E_SIZE, s.width, s.height, scale_);
 }
 - (void)setFrameSize:(NSSize)s { [super setFrameSize:s]; [self sized]; }
 - (void)viewDidChangeBackingProperties { [super viewDidChangeBackingProperties]; [self sized]; }
 - (void)updateTrackingAreas {
   [super updateTrackingAreas];
   for (NSTrackingArea *t in self.trackingAreas) [self removeTrackingArea:t];
-  [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect options:NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect owner:self userInfo:nil]];
+  [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect options:NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited | NSTrackingCursorUpdate | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect owner:self userInfo:nil]];
 }
 - (void)say:(int)what with:(NSEvent *)e {
   NSPoint p = [self convertPoint:e.locationInWindow fromView:nil];
@@ -173,19 +212,120 @@ enum { E_TICK = 0, E_POINTER, E_DOWN, E_UP, E_WHEEL, E_SIZE, E_LEFT, E_NEXT, E_P
 - (void)mouseMoved:(NSEvent *)e { [self say:E_POINTER with:e]; }
 - (void)mouseDragged:(NSEvent *)e { [self say:E_POINTER with:e]; }
 - (void)mouseExited:(NSEvent *)e { (void)e; tell(E_LEFT, 0, 0, 0); }
-- (void)mouseDown:(NSEvent *)e { [self say:E_DOWN with:e]; }
+- (void)cursorUpdate:(NSEvent *)e { (void)e; [bar_ ? NSCursor.IBeamCursor : NSCursor.arrowCursor set]; }
+- (void)mouseDown:(NSEvent *)e {
+  if (composed) { composed = nil; [self.inputContext discardMarkedText]; }
+  NSPoint p = [self convertPoint:e.locationInWindow fromView:nil];
+  tell(E_DOWN, p.x, p.y, e.modifierFlags & NSEventModifierFlagShift ? 16 : MIN(e.clickCount, 3));
+}
 - (void)mouseUp:(NSEvent *)e { [self say:E_UP with:e]; }
 - (void)scrollWheel:(NSEvent *)e { [self say:E_WHEEL with:e]; }
 - (void)keyDown:(NSEvent *)e {
-  if (e.keyCode == 48) tell(E_NEXT, 0, 0, 0);
-  else if (e.keyCode == 49 || e.keyCode == 36) tell(E_PRESS, 0, 0, 0);
+  if (typing) { [self interpretKeyEvents:@[e]]; return; }
+  NSString *c = e.characters;
+  if (e.keyCode == 48) tell(e.modifierFlags & NSEventModifierFlagShift ? E_BEFORE : E_NEXT, 0, 0, 0);
+  else if (e.keyCode == 36 || e.keyCode == 76) tell(E_ENTER, 0, 0, 0);
+  else if (e.keyCode == 53) tell(E_ESCAPE, 0, 0, 0);
+  else if (c.length && !(e.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) && [c characterAtIndex:0] >= 32 && [c characterAtIndex:0] < 0xf700) say(E_TYPED, 0, c);
   else [super keyDown:e];
 }
-- (void)tick:(CADisplayLink *)l { l.paused = YES; tell(E_TICK, l.targetTimestamp, 0, 0); }
+- (void)doCommandBySelector:(SEL)what {
+  // which key it is, how far it goes (letter, word, line), and which way
+  static NSDictionary<NSString *, NSArray<NSNumber *> *> *all;
+  if (!all) {
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+    NSArray *moves = @[
+      @[@"moveLeft", @0, @1], @[@"moveBackward", @0, @1], @[@"moveRight", @0, @0], @[@"moveForward", @0, @0],
+      @[@"moveWordLeft", @1, @1], @[@"moveWordBackward", @1, @1], @[@"moveWordRight", @1, @0], @[@"moveWordForward", @1, @0],
+      @[@"moveToBeginningOfLine", @2, @1], @[@"moveToLeftEndOfLine", @2, @1], @[@"moveToBeginningOfParagraph", @2, @1], @[@"moveToBeginningOfDocument", @2, @1], @[@"moveUp", @2, @1],
+      @[@"moveToEndOfLine", @2, @0], @[@"moveToRightEndOfLine", @2, @0], @[@"moveToEndOfParagraph", @2, @0], @[@"moveToEndOfDocument", @2, @0], @[@"moveDown", @2, @0],
+    ];
+    for (NSArray *m in moves) {
+      d[[m[0] stringByAppendingString:@":"]] = @[@(E_GO), m[1], m[2], @0];
+      d[[m[0] stringByAppendingString:@"AndModifySelection:"]] = @[@(E_GO), m[1], m[2], @1];
+    }
+    d[@"deleteBackward:"] = d[@"deleteBackwardByDecomposingPreviousCharacter:"] = @[@(E_ERASE), @0, @1, @0];
+    d[@"deleteForward:"] = @[@(E_ERASE), @0, @0, @0];
+    d[@"deleteWordBackward:"] = @[@(E_ERASE), @1, @1, @0];
+    d[@"deleteWordForward:"] = @[@(E_ERASE), @1, @0, @0];
+    d[@"deleteToBeginningOfLine:"] = d[@"deleteToBeginningOfParagraph:"] = @[@(E_ERASE), @2, @1, @0];
+    d[@"deleteToEndOfLine:"] = d[@"deleteToEndOfParagraph:"] = @[@(E_ERASE), @2, @0, @0];
+    d[@"insertNewline:"] = @[@(E_ENTER), @0, @0, @0];
+    d[@"insertTab:"] = @[@(E_NEXT), @0, @0, @0];
+    d[@"insertBacktab:"] = @[@(E_BEFORE), @0, @0, @0];
+    d[@"cancelOperation:"] = @[@(E_ESCAPE), @0, @0, @0];
+    all = d;
+  }
+  NSArray<NSNumber *> *a = all[NSStringFromSelector(what)];
+  if (a) tell(a[0].intValue, a[1].doubleValue, a[2].doubleValue, a[3].doubleValue);
+}
+
+// the Edit menu
+- (void)cut:(id)from { (void)from; tell(E_CUT, 0, 0, 0); }
+- (void)copy:(id)from { (void)from; tell(E_COPY, 0, 0, 0); }
+- (void)paste:(id)from { (void)from; NSString *s = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString]; if (s) say(E_TYPED, 0, s); }
+- (void)selectAll:(id)from { (void)from; tell(E_ALL, 0, 0, 0); }
+- (void)undo:(id)from { (void)from; tell(E_UNDO, 0, 0, 0); }
+- (void)redo:(id)from { (void)from; tell(E_REDO, 0, 0, 0); }
+- (BOOL)validateMenuItem:(NSMenuItem *)i { (void)i; return typing; }
+
+// what input methods, dictation and the emoji picker talk to
+- (NSTextInputContext *)inputContext { return typing ? [super inputContext] : nil; }
+static NSString *plain(id s) { return [s isKindOfClass:NSAttributedString.class] ? [s string] : s; }
+- (void)take:(NSRange)r {
+  // a part of the text to replace, as the menu of accents has it
+  if (!composed && r.location != NSNotFound) tell(E_PART, bytes_of(field_text, r.location), bytes_of(field_text, NSMaxRange(r)), 0);
+}
+- (void)insertText:(id)s replacementRange:(NSRange)r {
+  [self take:r];
+  composed = nil;
+  say(E_TYPED, 0, plain(s));
+}
+- (void)setMarkedText:(id)s selectedRange:(NSRange)part replacementRange:(NSRange)r {
+  [self take:r];
+  NSString *t = plain(s);
+  composed = t.length ? [t copy] : nil;
+  composed_part = part;
+  say(E_COMPOSED, bytes_of(t, NSMaxRange(part)), t);
+}
+- (void)unmarkText { NSString *s = composed; composed = nil; if (s) say(E_TYPED, 0, s); }
+- (BOOL)hasMarkedText { return composed != nil; }
+- (NSRange)markedRange {
+  // the caret is in what is composed
+  if (!composed) return NSMakeRange(NSNotFound, 0);
+  NSUInteger in = NSMaxRange(composed_part), at = field_part.location;
+  return NSMakeRange(at > in ? at - in : 0, composed.length);
+}
+- (NSRange)selectedRange { return field_part; }
+- (NSArray<NSAttributedStringKey> *)validAttributesForMarkedText { return @[]; }
+- (NSAttributedString *)attributedSubstringForProposedRange:(NSRange)r actualRange:(NSRangePointer)got {
+  if (r.location > field_text.length) return nil;
+  r.length = MIN(r.length, field_text.length - r.location);
+  if (got) *got = r;
+  return [[NSAttributedString alloc] initWithString:[field_text substringWithRange:r]];
+}
+- (NSUInteger)characterIndexForPoint:(NSPoint)p { (void)p; return NSNotFound; }
+- (NSRect)firstRectForCharacterRange:(NSRange)r actualRange:(NSRangePointer)got {
+  if (got) *got = r;
+  return [self.window convertRectToScreen:[self convertRect:field_caret toView:nil]];
+}
+- (void)blink:(NSTimer *)t { (void)t; tell(E_BLINK, 0, 0, 0); }
+- (void)tick:(CADisplayLink *)l {
+  pthread_mutex_lock(&link_mu);
+  int go = asked;
+  asked = 0;
+  quiet = go ? 0 : quiet + 1;
+  int rest = quiet >= 3;
+  if (rest) running = quiet = 0;
+  pthread_mutex_unlock(&link_mu);
+  if (rest) l.paused = YES;
+  if (go) tell(E_TICK, l.targetTimestamp, 0, 0);
+}
 @end
 
 @interface DrawnApp : NSObject <NSApplicationDelegate, NSWindowDelegate>
 @property NSWindow *win;
+@property DrawnView *view;
 @end
 @implementation DrawnApp
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
@@ -205,6 +345,7 @@ enum { E_TICK = 0, E_POINTER, E_DOWN, E_UP, E_WHEEL, E_SIZE, E_LEFT, E_NEXT, E_P
   CGColorSpaceRelease(s);
   DrawnView *v = [[DrawnView alloc] initWithFrame:NSMakeRect(0, 0, want_w, want_h)];
   v.wantsLayer = YES;
+  self.view = v;
   self.win.contentView = v;
   [v sized];
   link_ = [v displayLinkWithTarget:v selector:@selector(tick:)];
@@ -216,9 +357,13 @@ enum { E_TICK = 0, E_POINTER, E_DOWN, E_UP, E_WHEEL, E_SIZE, E_LEFT, E_NEXT, E_P
   [NSApp activateIgnoringOtherApps:YES];
   pthread_mutex_lock(&mu); opened = 1; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu);
 }
-- (void)windowWillClose:(NSNotification *)n { (void)n; tell(E_CLOSE, 0, 0, 0); }
+- (void)applicationDidBecomeActive:(NSNotification *)n { (void)n; hush(); }
+- (void)applicationDidResignActive:(NSNotification *)n { (void)n; hush(); }
+- (void)windowWillClose:(NSNotification *)n { (void)n; typing = NO; hush(); tell(E_CLOSE, 0, 0, 0); }
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)a { (void)a; tell(E_CLOSE, 0, 0, 0); return NSTerminateCancel; }
 @end
+
+static DrawnApp *app;
 
 // Limen's tasks run on other threads once these are in place: the first one is
 // AppKit's (limen_rt.h, WUiHooks).
@@ -234,13 +379,21 @@ static void h_loop(void) {
   @autoreleasepool {
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
-    static DrawnApp *app;
     app = [[DrawnApp alloc] init];
     NSApp.delegate = app;
     NSMenu *bar = [[NSMenu alloc] init], *m = [[NSMenu alloc] init];
     NSMenuItem *it = [bar addItemWithTitle:@"" action:nil keyEquivalent:@""];
     [m addItemWithTitle:@"Quit" action:@selector(terminate:) keyEquivalent:@"q"];
     it.submenu = m;
+    NSMenu *edit = [[NSMenu alloc] initWithTitle:@"Edit"];
+    [edit addItemWithTitle:@"Undo" action:@selector(undo:) keyEquivalent:@"z"];
+    [edit addItemWithTitle:@"Redo" action:@selector(redo:) keyEquivalent:@"Z"];
+    [edit addItem:NSMenuItem.separatorItem];
+    [edit addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
+    [edit addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
+    [edit addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
+    [edit addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
+    [bar addItemWithTitle:@"" action:nil keyEquivalent:@""].submenu = edit;
     NSApp.mainMenu = bar;
     [NSApp run];
   }
@@ -291,7 +444,7 @@ int32_t drawn_open(const char *title, double w, double h, Event event) {
     if (!gpu_start()) return 2;
     name_ = @(title);
   }
-  want_w = w; want_h = h; tell = event;
+  want_w = w; want_h = h; tell_ = event;
   pthread_mutex_lock(&mu);
   wanted = 1;
   pthread_cond_broadcast(&cv);
@@ -341,8 +494,49 @@ void drawn_present(const uint8_t *shapes, int64_t n, int64_t ground, int64_t mor
       id<CAMetalDrawable> d = [layer nextDrawable];
       if (d) draw(d.texture, d, shapes, n, ground, (double)d.texture.width / scale_, (double)d.texture.height / scale_, scale_);
     }
-    if (more) dispatch_async(dispatch_get_main_queue(), ^{ link_.paused = NO; });
+    if (more) {
+      pthread_mutex_lock(&link_mu);
+      asked = 1;
+      int wake = !running;
+      running = 1;
+      pthread_mutex_unlock(&link_mu);
+      if (wake) dispatch_async(dispatch_get_main_queue(), ^{ link_.paused = NO; });
+    }
   }
+}
+
+// Which field has the keyboard, if any: its text, the bytes of it that are
+// selected, and where its caret is. `on` is 2 for a password's.
+void drawn_editing(int64_t on, const char *text, int64_t from, int64_t to, double x, double y, double tall) {
+  @autoreleasepool {
+    NSString *s = @(text) ?: @"";
+    dispatch_async(dispatch_get_main_queue(), ^{
+      typing = on != 0;
+      secret = on == 2;
+      hush();
+      field_text = s;
+      NSUInteger a = units_of(s, from);
+      field_part = NSMakeRange(a, units_of(s, to) - a);
+      field_caret = NSMakeRect(x, y, 1, tall);
+      if (!typing && composed) { composed = nil; [NSTextInputContext.currentInputContext discardMarkedText]; }
+      // the caret shows for a while after each change
+      [blinks invalidate];
+      blinks = typing ? [NSTimer scheduledTimerWithTimeInterval:0.53 target:app.view selector:@selector(blink:) userInfo:nil repeats:YES] : nil;
+      [app.view.inputContext invalidateCharacterCoordinates];
+    });
+  }
+}
+
+void drawn_copy(const char *text) {
+  @autoreleasepool {
+    [NSPasteboard.generalPasteboard clearContents];
+    [NSPasteboard.generalPasteboard setString:@(text) ?: @"" forType:NSPasteboardTypeString];
+  }
+}
+
+// The pointer is over text to edit, where it is a bar.
+void drawn_pointer(int64_t bar) {
+  dispatch_async(dispatch_get_main_queue(), ^{ bar_ = bar != 0; [bar_ ? NSCursor.IBeamCursor : NSCursor.arrowCursor set]; });
 }
 
 // The same frame drawn by the GPU into memory, RGBA: what the tests compare.

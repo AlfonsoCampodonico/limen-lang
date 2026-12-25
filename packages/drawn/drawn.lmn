@@ -17,6 +17,7 @@
 // element is on its way to, what the pointer is over, how far a list is
 // scrolled. It needs no window: `frame` moves time on and gives the shapes to
 // draw, which is how the tests here run.
+use edit
 
 fn max(self: Float, o: Float) -> Float {
     if o > self { o } else { self }
@@ -217,8 +218,20 @@ pub struct El[M] {
     key: Str,
     look: Look,
     words: Option[Words],
+    field: Option[Field[M]],
     press: Option[M],
     kids: List[El[M]],
+}
+
+// A text the user can change.
+struct Field[M] {
+    value: Str,
+    // shown while it is empty
+    hint: Str,
+    change: fn(Str) -> M,
+    enter: Option[M],
+    // shown as dots, and never copied
+    secret: Bool,
 }
 
 fn plain(down: Bool) -> Look {
@@ -253,12 +266,12 @@ fn plain(down: Bool) -> Look {
 
 // Its children side by side.
 pub fn row[M]() -> El[M] {
-    El { key: "", look: plain(false), words: None, press: None, kids: [] }
+    El { key: "", look: plain(false), words: None, field: None, press: None, kids: [] }
 }
 
 // Its children one above the other.
 pub fn col[M]() -> El[M] {
-    El { key: "", look: plain(true), words: None, press: None, kids: [] }
+    El { key: "", look: plain(true), words: None, field: None, press: None, kids: [] }
 }
 
 pub fn box[M]() -> El[M] {
@@ -267,7 +280,26 @@ pub fn box[M]() -> El[M] {
 
 pub fn text[M](s: Str) -> El[M] {
     let words = Words { text: s, size: 13.0, weight: 400, ink: rgb(0xffffff), fit: 0 }
-    El { key: "", look: plain(false), words: Some(words), press: None, kids: [] }
+    El { key: "", look: plain(false), words: Some(words), field: None, press: None, kids: [] }
+}
+
+// A field to type one line of text in. The program keeps the text: each change
+// sends the message `change` makes of the new one, and the field shows
+// `value`. It has no looks of its own but its text's.
+pub fn field[M](value: Str, hint: Str, change: fn(Str) -> M) -> El[M] {
+    let words = Words { text: value, size: 13.0, weight: 400, ink: rgb(0xffffff), fit: 0 }
+    let look = { plain(false) with shrink: true }
+    El { key: "", look: look, words: Some(words), field: Some(Field { value: value, hint: hint, change: change, enter: None, secret: false }), press: None, kids: [] }
+}
+
+// The message Enter sends in a field.
+pub fn enter[M](self: El[M], m: M) -> El[M] {
+    { self with field: self.field.map(|f| { f with enter: Some(m) }) }
+}
+
+// A field for a password: dots for letters, and nothing to copy.
+pub fn secret[M](self: El[M]) -> El[M] {
+    { self with field: self.field.map(|f| { f with secret: true }) }
 }
 
 // Names it among its parent's children, so that it is the same one after they
@@ -502,6 +534,7 @@ struct Tree[M] {
     key: List[Str],
     press: List[Option[M]],
     words: List[Option[Words]],
+    field: List[Option[Field[M]]],
     parent: List[Int],
     end: List[Int],
     // which of the stage's shaped texts, or -1
@@ -517,7 +550,7 @@ struct Tree[M] {
 }
 
 fn empty[M]() -> Tree[M] {
-    Tree { look: [], key: [], press: [], words: [], parent: [], end: [], shape: [], x: [], y: [], w: [], h: [], along: [], across: [] }
+    Tree { look: [], key: [], press: [], words: [], field: [], parent: [], end: [], shape: [], x: [], y: [], w: [], h: [], along: [], across: [] }
 }
 
 // Emptied, with its room kept for the next view.
@@ -526,6 +559,7 @@ fn cleared[M](mut t: Tree[M]) {
     t.key.truncate(0)
     t.press.truncate(0)
     t.words.truncate(0)
+    t.field.truncate(0)
     t.parent.truncate(0)
     t.end.truncate(0)
 }
@@ -536,6 +570,7 @@ fn flatten[M](mut t: Tree[M], e: El[M], parent: Int) {
     t.key.push(e.key)
     t.press.push(e.press)
     t.words.push(e.words)
+    t.field.push(e.field)
     t.parent.push(parent)
     t.end.push(0)
     for k in e.kids {
@@ -848,9 +883,45 @@ pub enum Input {
     Resized(Float, Float),
     // the pointer left the window
     Left,
-    // Tab, and Space or Enter
+    // the second or third click in one place, and one with Shift
+    Again(Float, Float, Int),
+    Reach(Float, Float),
+    // Tab, and with Shift
     Next,
+    Before,
+    // Space or Enter on what has the keyboard, and Enter in a field
     Press,
+    Enter,
+    // the keyboard is for nothing any more
+    Escape,
+    // for the field that has the keyboard: text, also a paste; what an input
+    // method composes, with its caret; a move, back or not, that may select;
+    // and what a key erases
+    Typed(Str),
+    Composed(Str, Int),
+    Go(edit.Way, Bool, Bool),
+    // from this byte to that one
+    Part(Int, Int),
+    Erase(edit.Way, Bool),
+    All,
+    Copy,
+    Cut,
+    Undo,
+    Redo,
+    // half a second passed: the caret shows, or does not
+    Blink,
+}
+
+// The field that has the keyboard, for the window: its text as shown, what of
+// it is selected, and where its caret is on screen.
+pub struct Editing {
+    pub text: Str,
+    pub from: Int,
+    pub to: Int,
+    pub secret: Bool,
+    pub x: Float,
+    pub y: Float,
+    pub tall: Float,
 }
 
 pub struct Stage[S, M] {
@@ -880,6 +951,17 @@ pub struct Stage[S, M] {
     over: Int,
     held: Int,
     focus: Int,
+    // `focus` is a field, with this text in it
+    editing: Bool,
+    text: edit.Edit,
+    // the value the program last had from the field, or gave it
+    told: Str,
+    // how far its text is out of sight on the left, and where its caret is
+    slide: Float,
+    caret: (Float, Float, Float),
+    lit: Bool,
+    // for the clipboard
+    copied: Option[Str],
     // the shapes to draw, `shape_size` bytes each, and how many there are
     out: Bytes,
     count: Int,
@@ -908,6 +990,13 @@ pub fn stage[S, M](first: S, view: fn(S) -> El[M], step: fn(mut S, M), measure: 
         over: -1,
         held: -1,
         focus: -1,
+        editing: false,
+        text: edit.start(""),
+        told: "",
+        slide: 0.0,
+        caret: (0.0, 0.0, 0.0),
+        lit: true,
+        copied: None,
         out: bytes_of(0, 256 * shape_size()),
         count: 0,
     }
@@ -958,6 +1047,7 @@ fn commit[S, M](mut self: Stage[S, M]) {
     flatten(mut t, view(self.state), -1)
     let n = t.look.len()
     let was = matched(self.tree, t)
+    self.fill_fields(mut t, was)
     self.shape_all(mut t, was)
     lay_out(mut t, mut self.shapes, self.width, self.height)
     let mut tracks: List[Track] = []
@@ -1002,6 +1092,37 @@ fn commit[S, M](mut self: Stage[S, M]) {
     self.over = over
     self.held = held
     self.focus = focus
+    self.editing = self.editing && focus >= 0 && t.field[focus].is_some()
+}
+
+// A field's text as it is shown.
+fn seen(text: Str, secret: Bool) -> Str {
+    if secret { (0..<edit.count(text, text.len())).map(|_| "\u{2022}").join("") } else { text }
+}
+
+// Gives each field the text to show: what is typed in it, its value or its
+// hint. One without any still is a line high.
+fn fill_fields[S, M](mut self: Stage[S, M], mut t: Tree[M], was: List[Int]) {
+    for i in 0..<t.field.len() {
+        match (t.field[i], t.words[i]) {
+            (Some(f), Some(w)) => {
+                let mut value = f.value
+                if self.editing && was[i] >= 0 && was[i] == self.focus {
+                    if f.value != self.told {
+                        self.told = f.value
+                        self.text.adopt(f.value)
+                    }
+                    value = self.text.text
+                }
+                t.words[i] = Some(if value != "" {
+                    { w with text: seen(value, f.secret) }
+                } else {
+                    { w with text: if f.hint == "" { " " } else { f.hint }, ink: w.ink.alpha(0.4) }
+                })
+            },
+            _ => {},
+        }
+    }
 }
 
 // How much of a scrolling element is out of sight.
@@ -1174,7 +1295,7 @@ fn spot_at[S, M](self: Stage[S, M], x: Float, y: Float, scrolls: Bool) -> Int {
     let mut i = self.spots.len() - 1
     while i >= 0 {
         let s = self.spots[i]
-        if holds(s, x, y) && (if scrolls { self.tree.look[s.node].scrolls } else { self.tree.press[s.node].is_some() }) {
+        if holds(s, x, y) && (if scrolls { self.tree.look[s.node].scrolls } else { self.tree.press[s.node].is_some() || self.tree.field[s.node].is_some() }) {
             return s.node
         }
         i = i - 1
@@ -1231,17 +1352,48 @@ pub fn tell[S, M](mut self: Stage[S, M], m: M) {
 
 pub fn hear[S, M](mut self: Stage[S, M], e: Input) {
     match e {
-        Pointer(x, y) => self.hovered(self.spot_at(x, y, false)),
+        Pointer(x, y) => {
+            self.hovered(self.spot_at(x, y, false))
+            if self.editing && self.held == self.focus {
+                self.placed(x, true)
+            }
+        },
         Left => self.hovered(-1),
         Down(x, y) => {
-            self.held = self.spot_at(x, y, false)
-            self.focus = -1
+            let i = self.spot_at(x, y, false)
+            self.held = i
             self.dirty = true
+            if i >= 0 && self.tree.field[i].is_some() {
+                self.focused(i)
+                self.placed(x, false)
+            } else {
+                self.focused(-1)
+            }
+        },
+        Again(x, y, clicks) => {
+            self.hear(Down(x, y))
+            if self.editing {
+                // no dragging: it would undo what is selected
+                self.held = -1
+                if clicks == 2 && !self.hidden() {
+                    self.text.word(self.byte_at(x))
+                } else {
+                    self.text.all()
+                }
+            }
+        },
+        Reach(x, y) => {
+            if self.editing && self.spot_at(x, y, false) == self.focus {
+                self.held = self.focus
+                self.placed(x, true)
+            } else {
+                self.hear(Down(x, y))
+            }
         },
         Up(x, y) => {
             let held = self.held
             self.held = -1
-            if held >= 0 && self.spot_at(x, y, false) == held {
+            if held >= 0 && self.tree.field[held].is_none() && self.spot_at(x, y, false) == held {
                 self.sent(held)
             }
         },
@@ -1260,29 +1412,235 @@ pub fn hear[S, M](mut self: Stage[S, M], e: Input) {
             self.height = h
             self.stale = true
         },
-        Next => {
-            let n = self.tree.look.len()
-            for k in 1..<n + 1 {
-                let i = (self.focus + k) % n
-                if self.tree.press[i].is_some() {
-                    self.focus = i
-                    self.dirty = true
-                    break
-                }
-            }
-        },
+        Next => self.moved(1),
+        Before => self.moved(-1),
         Press => {
             if self.focus >= 0 {
                 self.sent(self.focus)
             }
         },
+        Enter => {
+            if !self.editing {
+                self.hear(Press)
+                return
+            }
+            match self.tree.field[self.focus] {
+                Some(f) => match f.enter {
+                    Some(m) => self.tell(m),
+                    None => {},
+                },
+                None => {},
+            }
+        },
+        Escape => {
+            self.focused(-1)
+            self.dirty = true
+        },
+        Typed(s) => {
+            if self.editing {
+                self.text.put(s)
+                self.typed()
+            } else if s == " " {
+                self.hear(Press)
+            }
+        },
+        Blink => {
+            if self.editing {
+                self.lit = !self.lit
+                self.dirty = true
+            }
+        },
+        _ => {
+            if self.editing {
+                self.edited(e)
+            }
+        },
     }
+}
+
+// What the field that has the keyboard hears.
+fn edited[S, M](mut self: Stage[S, M], e: Input) {
+    match e {
+        Composed(s, caret) => self.text.mark(s, caret),
+        // words are not to be told from a password's dots
+        Go(way, back, reach) => self.text.go(if self.hidden() { whole_words(way) } else { way }, back, reach),
+        Erase(way, back) => self.text.erase(if self.hidden() { whole_words(way) } else { way }, back),
+        Part(a, b) => self.text.select_part(self.typed_byte(a), self.typed_byte(b)),
+        All => self.text.all(),
+        Copy => self.copy(),
+        Cut => {
+            self.copy()
+            if !self.hidden() {
+                self.text.put("")
+            }
+        },
+        Undo => self.text.undo(),
+        Redo => self.text.redo(),
+        _ => {},
+    }
+    self.typed()
+}
+
+fn whole_words(way: edit.Way) -> edit.Way {
+    match way {
+        Letter => Letter,
+        _ => Line,
+    }
+}
+
+fn copy[S, M](mut self: Stage[S, M]) {
+    let s = self.text.selected()
+    if s != "" && !self.hidden() {
+        self.copied = Some(s)
+    }
+}
+
+// What Copy or Cut took since this was last asked, for the clipboard.
+pub fn taken[S, M](mut self: Stage[S, M]) -> Option[Str] {
+    let s = self.copied
+    self.copied = None
+    s
+}
+
+// True when the field that has the keyboard shows dots.
+fn hidden[S, M](self: Stage[S, M]) -> Bool {
+    self.editing && (self.tree.field[self.focus].map(|f| f.secret) ?? false)
+}
+
+// After the text, or what is selected in it, may have changed: the program
+// hears of a text that is done, not of one still being composed.
+fn typed[S, M](mut self: Stage[S, M]) {
+    self.lit = true
+    self.stale = true
+    if self.text.marked.is_some() || self.text.text == self.told {
+        return
+    }
+    self.told = self.text.text
+    match self.tree.field[self.focus] {
+        Some(f) => {
+            let change = f.change
+            self.tell(change(self.told))
+        },
+        None => {},
+    }
+}
+
+// Gives the keyboard to element `i`, or to none.
+fn focused[S, M](mut self: Stage[S, M], i: Int) {
+    if i == self.focus {
+        return
+    }
+    if self.editing && self.text.marked.is_some() {
+        // what was being composed stays as it is
+        self.text.marked = None
+        self.typed()
+    }
+    self.focus = i
+    self.editing = false
+    if i >= 0 {
+        match self.tree.field[i] {
+            Some(f) => {
+                self.editing = true
+                self.text = edit.start(f.value)
+                self.told = f.value
+                self.slide = 0.0
+                self.lit = true
+            },
+            None => {},
+        }
+    }
+    self.stale = true
+}
+
+// To the next element the keyboard can be for, or the one before.
+fn moved[S, M](mut self: Stage[S, M], by: Int) {
+    let n = self.tree.look.len()
+    let from = if self.focus < 0 && by < 0 { 0 } else { self.focus }
+    for k in 1..<n + 1 {
+        let i = (from + by * k + 2 * n) % n
+        if self.tree.press[i].is_some() || self.tree.field[i].is_some() {
+            self.focused(i)
+            if self.editing {
+                self.text.all()
+            }
+            self.dirty = true
+            return
+        }
+    }
+}
+
+// The byte of the text being edited that is nearest to `x` on screen.
+fn byte_at[S, M](self: Stage[S, M], x: Float) -> Int {
+    let s = self.tree.shape[self.focus]
+    if s < 0 || self.text.text == "" {
+        return 0
+    }
+    let line = self.shapes[s].line
+    let n = line.letters.len() / glyph_size()
+    let to = x - self.on_screen(self.focus).0 - self.tree.look[self.focus].left.to_float() + self.slide
+    let mut byte = self.shapes[s].text.len()
+    for i in 0..<n {
+        let end = if i + 1 < n { pen(line.letters, i + 1) } else { line.width }
+        if to < (pen(line.letters, i) + end) / 2.0 {
+            byte = line.letters.u32_le(i * glyph_size() + 4).to_int()
+            break
+        }
+    }
+    self.typed_byte(byte)
+}
+
+// A byte of what is shown, as one of the text.
+fn typed_byte[S, M](self: Stage[S, M], byte: Int) -> Int {
+    if self.hidden() { edit.after(self.text.text, byte / 3) } else { edit.snap(self.text.text, byte) }
+}
+
+fn placed[S, M](mut self: Stage[S, M], x: Float, reach: Bool) {
+    if self.text.marked.is_some() {
+        self.text.marked = None
+        self.typed()
+    }
+    self.text.place(self.byte_at(x), reach)
+    self.lit = true
+    self.dirty = true
+}
+
+// How far along its line the letter at `byte` starts.
+fn along(line: Line, byte: Int) -> Float {
+    for i in 0..<line.letters.len() / glyph_size() {
+        if line.letters.u32_le(i * glyph_size() + 4).to_int() >= byte {
+            return pen(line.letters, i)
+        }
+    }
+    line.width
+}
+
+pub fn editing[S, M](self: Stage[S, M]) -> Option[Editing] {
+    if !self.editing {
+        return None
+    }
+    let (a, b) = self.text.range()
+    let (x, y, tall) = self.caret
+    let (from, to) = (self.shown_byte(a), self.shown_byte(b))
+    Some(Editing { text: seen(self.text.text, self.hidden()), from: from, to: to, secret: self.hidden(), x: x, y: y, tall: tall })
+}
+
+fn shown_byte[S, M](self: Stage[S, M], byte: Int) -> Int {
+    if self.hidden() { 3 * edit.count(self.text.text, byte) } else { byte }
+}
+
+// True when the pointer is over a field, where it is a bar.
+pub fn over_text[S, M](self: Stage[S, M]) -> Bool {
+    self.over >= 0 && self.tree.field[self.over].is_some()
 }
 
 // Where the element with this key is on screen now, on its way included: its
 // left, top, width and height.
 pub fn find[S, M](self: Stage[S, M], key: Str) -> Option[(Float, Float, Float, Float)] {
     let i = (0..<self.tree.key.len()).find(|i| self.tree.key[i] == key)?
+    Some(self.on_screen(i))
+}
+
+fn on_screen[S, M](self: Stage[S, M], i: Int) -> (Float, Float, Float, Float) {
     let p = self.shown(i)
     let mut x = p[0].to_float()
     let mut y = p[1].to_float()
@@ -1293,7 +1651,7 @@ pub fn find[S, M](self: Stage[S, M], key: Str) -> Option[(Float, Float, Float, F
         y = y + q[1].to_float() - self.scrolled[up]
         up = self.tree.parent[up]
     }
-    Some((x, y, p[2].to_float(), p[3].to_float()))
+    (x, y, p[2].to_float(), p[3].to_float())
 }
 
 fn shown[S, M](self: Stage[S, M], i: Int) -> Pose {
@@ -1383,6 +1741,11 @@ fn letters(mut out: Bytes, mut count: Int, b: Bytes, from: Int, to: Int, x: Floa
     }
 }
 
+// What has the keyboard, the caret and what is selected.
+fn accent() -> Color {
+    rgb(0x5b9dff)
+}
+
 fn whole_pixel(x: Float) -> Float {
     // half points are pixels on the screens there are
     let d = x * 2.0 + 0.5
@@ -1459,9 +1822,9 @@ fn paint[S, M](mut self: Stage[S, M]) {
             put(mut out, mut count, four(x, y, w, h), clip, four(radius, edge, 0.0, 0.0), packed(fill, solid), packed(border, solid))
         }
         if i == self.focus {
-            put(mut out, mut count, four(x - 3.0, y - 3.0, w + 6.0, h + 6.0), clip, four(radius + 3.0, 2.0, 0.0, 0.0), 0.to_uint32(), packed(rgb(0x5b9dff), solid))
+            put(mut out, mut count, four(x - 3.0, y - 3.0, w + 6.0, h + 6.0), clip, four(radius + 3.0, 2.0, 0.0, 0.0), 0.to_uint32(), packed(accent(), solid))
         }
-        if l.scrolls || t.press[i].is_some() {
+        if l.scrolls || t.press[i].is_some() || t.field[i].is_some() {
             spots.push(Spot { node: i, x0: x.max(u.x0), y0: y.max(u.y0), x1: (x + w).min(u.x1), y1: (y + h).min(u.y1) })
         }
         let s = t.shape[i]
@@ -1474,7 +1837,34 @@ fn paint[S, M](mut self: Stage[S, M]) {
                     let left = whole_pixel(x + l.left.to_float())
                     let first = whole_pixel(y + l.top.to_float() + line.up)
                     let inner = w - l.left.to_float() - l.right.to_float()
-                    if words.fit == 1 {
+                    if t.field[i].is_some() {
+                        let top = whole_pixel(y + (h - line.up - line.down) / 2.0)
+                        let cut = four((x + l.left.to_float() - 1.0).max(u.x0), y.max(u.y0), (x + w - l.right.to_float() + 2.0).min(u.x1), (y + h).min(u.y1))
+                        let mut slide = 0.0
+                        if self.editing && i == self.focus {
+                            let (a, b) = self.text.range()
+                            let empty = self.text.text == ""
+                            let place = |byte: Int| if empty { 0.0 } else { along(line, self.shown_byte(byte)) }
+                            let caret = place(self.text.caret)
+                            // as little further as shows the caret, and no room left empty
+                            slide = self.slide.min(caret).max(caret - inner).min((line.width - inner).max(0.0)).max(0.0)
+                            self.slide = slide
+                            let tall = line.up + line.down
+                            let at = whole_pixel(left + caret - slide)
+                            self.caret = (at, top, tall)
+                            if a != b {
+                                put(mut out, mut count, four(left + place(a) - slide, top, place(b) - place(a), tall), cut, four(2.0, 0.0, 0.0, 0.0), packed(accent().alpha(0.35), solid), 0.to_uint32())
+                            }
+                            match self.text.marked {
+                                Some((c, d)) => put(mut out, mut count, four(left + place(c) - slide, top + tall - 1.0, place(d) - place(c), 1.0), cut, four(0.0, 0.0, 0.0, 0.0), ink, 0.to_uint32()),
+                                None => {},
+                            }
+                            if self.lit && a == b {
+                                put(mut out, mut count, four(at, top, 1.5, tall), cut, four(0.0, 0.0, 0.0, 0.0), packed(accent(), solid), 0.to_uint32())
+                            }
+                        }
+                        letters(mut out, mut count, line.letters, 0, all, whole_pixel(left - slide), whole_pixel(top + line.up), cut, ink)
+                    } else if words.fit == 1 {
                         let mut k = 0
                         for (a, b, from) in self.shapes[s].rows {
                             letters(mut out, mut count, line.letters, a, b, whole_pixel(left - from), whole_pixel(first + k.to_float() * (line.up + line.down)), clip, ink)
@@ -1675,4 +2065,108 @@ test "keys follow their elements when they change places" {
     assert_eq((s.find("c") ?? (0.0, 0.0, 0.0, 0.0)).1, 20.0)
     for _ in 0..<200 { s.frame(1.0 / 60.0) }
     assert_eq((s.find("c") ?? (9.0, 9.0, 9.0, 9.0)).1, 0.0)
+}
+
+struct Form {
+    name: Str,
+    word: Str,
+    sent: Int,
+}
+
+enum Fill {
+    Name(Str),
+    Word(Str),
+    Send,
+}
+
+// Letters are 5 wide, and a field has room for ten.
+fn form() -> Stage[Form, Fill] {
+    let view = |f: Form| col().full().gap(10.0).kids([
+        field(f.name, "Name", Name).key("name").font(10.0, 400).width(60.0).pads(5.0, 4.0).enter(Send),
+        field(f.word, "", Word).key("word").font(10.0, 400).width(60.0).secret(),
+        text("Send").press(Send),
+    ])
+    let step = |mut f: Form, m: Fill| match m {
+        // a program may have its say
+        Name(s) => { f.name = s.replace("!", "") },
+        Word(s) => { f.word = s },
+        Send => { f.sent = f.sent + 1 },
+    }
+    let mut s = stage(Form { name: "", word: "", sent: 0 }, view, step, blocks(), 100.0, 100.0)
+    s.frame(0.0)
+    s
+}
+
+test "a field is typed in, and the program has the last word" {
+    let mut s = form()
+    s.hear(Down(10.0, 8.0))
+    s.hear(Up(10.0, 8.0))
+    // several between two frames
+    for c in ["a", "d", "!", "a"] { s.hear(Typed(c)) }
+    assert_eq(s.state.name, "ada")
+    s.frame(0.0)
+    assert_eq(s.editing().map(|e| (e.text, e.from, e.x)), Some(("ada", 3, 20.0)))
+    s.hear(Enter)
+    assert_eq(s.state.sent, 1)
+    // composed text is the program's only once it is done
+    s.hear(Composed("ni", 2))
+    s.frame(0.0)
+    assert_eq((s.state.name, s.editing().map(|e| e.text)), ("ada", Some("adani")))
+    s.hear(Typed("\u{65e5}"))
+    assert_eq(s.state.name, "ada\u{65e5}")
+    s.hear(Undo)
+    assert_eq(s.state.name, "ada")
+    s.hear(Escape)
+    s.hear(Typed("x"))
+    assert_eq(s.state.name, "ada")
+}
+
+test "clicks and drags select, and Copy takes it" {
+    let mut s = form()
+    s.hear(Next)
+    s.hear(Typed("one two"))
+    s.frame(0.0)
+    // between the n and the e
+    s.hear(Down(16.0, 8.0))
+    s.hear(Pointer(31.0, 8.0))
+    s.hear(Up(31.0, 8.0))
+    s.hear(Copy)
+    assert_eq(s.taken(), Some("e t"))
+    assert_eq(s.taken(), None)
+    s.hear(Again(31.0, 8.0, 2))
+    s.hear(Cut)
+    assert_eq((s.taken(), s.state.name), (Some("two"), "one "))
+    s.hear(Down(6.0, 8.0))
+    s.hear(Up(6.0, 8.0))
+    s.hear(Reach(16.0, 8.0))
+    s.hear(Typed("O"))
+    assert_eq(s.state.name, "Oe ")
+}
+
+test "a long text slides along with its caret" {
+    let mut s = form()
+    s.hear(Next)
+    s.hear(Typed("abcdefghijklmnopqrst"))
+    s.frame(0.0)
+    assert_eq(s.editing().map(|e| e.x), Some(55.0))
+    s.hear(Go(edit.Line, true, false))
+    s.frame(0.0)
+    assert_eq(s.editing().map(|e| e.x), Some(5.0))
+}
+
+test "a password shows as dots and is not copied" {
+    let mut s = form()
+    s.hear(Next)
+    s.hear(Next)
+    s.hear(Typed("p\u{e9}t"))
+    s.frame(0.0)
+    assert_eq(s.state.word, "p\u{e9}t")
+    assert_eq(s.editing().map(|e| e.text), Some("\u{2022}\u{2022}\u{2022}"))
+    s.hear(All)
+    s.hear(Copy)
+    s.hear(Cut)
+    assert_eq((s.taken(), s.state.word), (None, "p\u{e9}t"))
+    s.hear(Next)
+    s.hear(Typed(" "))
+    assert_eq(s.state.sent, 1)
 }

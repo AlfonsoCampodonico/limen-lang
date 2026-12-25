@@ -1,12 +1,16 @@
 // A stage in a window of its own: the C and Objective-C half in lib/, behind
 // `foreign`. It draws, tells what the user does, and measures text.
 use drawn
+use edit
 
 foreign "drawn" {
-    fn drawn_open(title: Str, w: Float, h: Float, event: Kept[fn(Int, Float, Float, Float)]) -> Int32
+    fn drawn_open(title: Str, w: Float, h: Float, event: Kept[fn(Int, Float, Float, Float, Str)]) -> Int32
     fn drawn_scale() -> Float
     fn drawn_shape(text: Str, len: Int, size: Float, weight: Int, scale: Float, mut out: Bytes, cap: Int, width: Out[Float], up: Out[Float], down: Out[Float]) -> Int
     fn drawn_present(shapes: Bytes, n: Int, ground: Int, more: Int)
+    fn drawn_editing(on: Int, text: Str, from: Int, to: Int, x: Float, y: Float, tall: Float)
+    fn drawn_copy(text: Str)
+    fn drawn_pointer(bar: Int)
     fn drawn_snap(shapes: Bytes, n: Int, w: Int, h: Int, scale: Float, ground: Int, mut out: Bytes)
     fn drawn_gpu_snap(shapes: Bytes, n: Int, w: Int, h: Int, scale: Float, ground: Int, mut out: Bytes) -> Int32
 }
@@ -51,7 +55,7 @@ pub fn picture[S, M](f: Foreign, s: drawn.Stage[S, M], width: Int, height: Int, 
 // with. `inbox` is for messages from other tasks. Frames are drawn only while
 // there is something new to see.
 pub fn run[S, M](f: Foreign, title: Str, first: S, inbox: Chan[M], view: fn(S) -> drawn.El[M], step: fn(mut S, M), width: Float, height: Float, ground: Int) -> Result[S, Str] {
-    let events: Chan[(Int, Float, Float, Float)] = channel(64)
+    let events: Chan[(Int, Float, Float, Float, Str)] = channel(64)
     match drawn_open(f, title, width, height, events).to_int() {
         0 => {},
         1 => {
@@ -65,31 +69,49 @@ pub fn run[S, M](f: Foreign, title: Str, first: S, inbox: Chan[M], view: fn(S) -
     let mut last = 0.0
     // a tick is on its way: until it is here, changes gather
     let mut waiting = false
+    let mut told: Option[drawn.Editing] = None
+    let mut bar = false
     show(f, mut s, 0.0, ground)
     drawn_present(f, bytes([]), -1, 0, 1)
     waiting = true
     while true {
         select {
             e = events.recv() => match e {
-                Some((what, x, y, z)) => match what {
+                Some((what, x, y, z, said)) => match what {
                     0 => {
                         // after a rest, time goes on from here
                         let dt = if last > 0.0 && x - last < 0.1 { x - last } else { 1.0 / 120.0 }
                         waiting = false
                         show(f, mut s, dt, ground)
+                        told = tell_field(f, s, told)
                         last = if s.busy() { x } else { 0.0 }
                     },
                     1 => s.hear(drawn.Pointer(x, y)),
-                    2 => s.hear(drawn.Down(x, y)),
+                    // z is how many clicks, and 16 more with Shift
+                    2 => s.hear(if z >= 16.0 { drawn.Reach(x, y) } else if z >= 2.0 { drawn.Again(x, y, z.to_int()) } else { drawn.Down(x, y) }),
                     3 => s.hear(drawn.Up(x, y)),
                     4 => s.hear(drawn.Wheel(x, y, z)),
                     5 => s.hear(drawn.Resized(x, y)),
                     6 => s.hear(drawn.Left),
                     7 => s.hear(drawn.Next),
-                    8 => s.hear(drawn.Press),
-                    _ => {
+                    8 => s.hear(drawn.Before),
+                    9 => {
                         return Ok(s.state)
                     },
+                    10 => s.hear(drawn.Typed(said)),
+                    11 => s.hear(drawn.Composed(said, x.to_int())),
+                    12 => s.hear(drawn.Go(way(x), y > 0.0, z > 0.0)),
+                    13 => s.hear(drawn.Erase(way(x), y > 0.0)),
+                    14 => s.hear(drawn.All),
+                    15 => s.hear(drawn.Copy),
+                    16 => s.hear(drawn.Cut),
+                    17 => s.hear(drawn.Undo),
+                    18 => s.hear(drawn.Redo),
+                    19 => s.hear(drawn.Enter),
+                    20 => s.hear(drawn.Blink),
+                    21 => s.hear(drawn.Escape),
+                    22 => s.hear(drawn.Part(x.to_int(), y.to_int())),
+                    _ => {},
                 },
                 None => {
                     return Ok(s.state)
@@ -102,12 +124,40 @@ pub fn run[S, M](f: Foreign, title: Str, first: S, inbox: Chan[M], view: fn(S) -
                 },
             },
         }
+        match s.taken() {
+            Some(text) => drawn_copy(f, text),
+            None => {},
+        }
+        if s.over_text() != bar {
+            bar = !bar
+            drawn_pointer(f, if bar { 1 } else { 0 })
+        }
         if !waiting && s.busy() {
             waiting = true
             drawn_present(f, bytes([]), -1, 0, 1)
         }
     }
     Ok(s.state)
+}
+
+fn way(x: Float) -> edit.Way {
+    match x.to_int() {
+        0 => edit.Letter,
+        1 => edit.Word,
+        _ => edit.Line,
+    }
+}
+
+// Tells the window what an input method asks about, when it is new.
+fn tell_field[S, M](f: Foreign, s: drawn.Stage[S, M], told: Option[drawn.Editing]) -> Option[drawn.Editing] {
+    let now = s.editing()
+    if now != told {
+        match now {
+            Some(e) => drawn_editing(f, if e.secret { 2 } else { 1 }, e.text, e.from, e.to, e.x, e.y, e.tall),
+            None => drawn_editing(f, 0, "", 0, 0, 0.0, 0.0, 0.0),
+        }
+    }
+    now
 }
 
 fn show[S, M](f: Foreign, mut s: drawn.Stage[S, M], dt: Float, ground: Int) {

@@ -1,0 +1,72 @@
+// Fields to type in: a name and a password, and a button for them.
+//
+//   sh build.sh
+//   LIBRARY_PATH=build limen build signin.lmn -o build/signin
+//   build/signin --grant ui=window --grant foreign=drawn
+//
+// `--snap` writes signin.ppm without a window, with something typed.
+use drawn
+use window
+
+struct Door {
+    name: Str,
+    word: Str,
+    said: Str,
+}
+
+enum Msg {
+    Name(Str),
+    Word(Str),
+    Knock,
+}
+
+fn line(label: Str, f: drawn.El[Msg]) -> drawn.El[Msg] {
+    drawn.col().gap(6.0).kids([
+        drawn.text(label).font(12.0, 500).ink(drawn.rgb(0x9a9fab)),
+        f.key("field").font(14.0, 400).height(34.0).pads(10.0, 0.0).radius(8.0).fill(drawn.rgb(0x1b1d22)).border(1.0, drawn.rgb(0x34373f)),
+    ])
+}
+
+fn view(d: Door) -> drawn.El[Msg] {
+    drawn.col().full().center().fill(drawn.rgb(0x101114)).kids([
+        drawn.col().width(320.0).pad(24.0).gap(16.0).radius(14.0).fill(drawn.rgb(0x16181c)).border(1.0, drawn.rgb(0x2c2f36)).kids([
+            drawn.text("Sign in").font(20.0, 700),
+            line("Name", drawn.field(d.name, "Ada Lovelace", Name).enter(Knock)),
+            line("Password", drawn.field(d.word, "", Word).secret().enter(Knock)),
+            drawn.row().key("go").center().height(34.0).radius(8.0).fill(drawn.rgb(0x3478f6)).hover(drawn.rgb(0x5a93ff)).spring_on(drawn.smooth()).press(Knock).kids([drawn.text("Sign in").font(13.0, 600)]),
+            drawn.text(d.said).font(12.0, 400).ink(drawn.rgb(0x9a9fab)).cut(),
+        ]),
+    ])
+}
+
+fn step(mut d: Door, m: Msg) {
+    match m {
+        Name(s) => { d.name = s },
+        Word(s) => { d.word = s },
+        Knock => {
+            d.said = if d.name == "" { "Who is it?" } else { "Hello, {d.name}." }
+        },
+    }
+}
+
+fn main(root: Root) {
+    let f = root.foreign
+    let first = Door { name: "", word: "", said: "" }
+    if root.args().contains("--snap") {
+        let mut s = drawn.stage(first, view, step, window.letters(f, 2.0), 480.0, 340.0)
+        s.frame(0.0)
+        for e in [drawn.Next, drawn.Next, drawn.Typed("secret"), drawn.Before, drawn.Typed("Grace Hopper"), drawn.Again(120.0, 128.0, 2)] {
+            s.hear(e)
+            s.frame(0.0)
+        }
+        match root.fs.write("signin.ppm", window.picture(f, s, 480, 340, 2.0, 0x101114, root.args().contains("--gpu")).to_str()) {
+            Ok(_) => {},
+            Err(e) => root.stderr.print("{e}"),
+        }
+        return
+    }
+    match window.run(f, "Sign in", first, channel(1), view, step, 480.0, 340.0, 0x101114) {
+        Ok(_) => {},
+        Err(e) => root.stderr.print(e),
+    }
+}
