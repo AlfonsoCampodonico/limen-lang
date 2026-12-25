@@ -999,10 +999,10 @@ Done:
 - A function is of no matter to a module that does not name it. One that is
   new, gone or declared another way has a development build check and make
   again its own module and those that name it, as an edit inside a function
-  does: a function added to a module of the program above takes 0.14 s
-  (0.62 s before), and other parameters for one the main file calls 0.30 s
-  (0.61 s). After an edit to a type the program is loaded once, not twice:
-  0.50 s (0.61 s).
+  does: a function added to a module of the program above takes 0.15 s
+  (0.58 s before), and other parameters for one the main file calls 0.29 s
+  (0.62 s). After an edit to a type the program is loaded once, not twice:
+  0.47 s (0.59 s).
 
 Next:
 
