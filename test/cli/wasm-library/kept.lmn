@@ -97,3 +97,23 @@ fn sizes(fs: Fs, names: List[Str]) -> List[Option[Int]] {
         Err(_) => None,
     })
 }
+
+fn each(n: Int, work: fn(Str) -> Result[(), IoError]) -> Result[(), Str] {
+    for i in 0..<n {
+        if let Err(e) = work("n{i}") {
+            return Err(e.message())
+        }
+    }
+    Ok(())
+}
+
+// many files, without waiting in between
+@export
+fn puts(fs: Fs, n: Int) -> Result[(), Str] {
+    each(n, |name| fs.write(name, "AAAAAAAAAA"))
+}
+
+@export
+fn removes(fs: Fs, n: Int) -> Result[(), Str] {
+    each(n, |name| fs.remove(name))
+}
