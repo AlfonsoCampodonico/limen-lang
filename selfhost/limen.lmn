@@ -41,6 +41,7 @@ use eval_host
 use eval_value
 use explain
 use exports
+use flash
 use fmt
 use gitdeps
 use facts
@@ -273,6 +274,7 @@ fn main(root: Root) -> Int {
             }
         },
         ["test", ..rest] => test_args(cx, root, rest),
+        ["flash", ..rest] => flash_cmd(cx, root, rest),
         ["new", ..rest] => new_cmd(cx, rest),
         // the language server (selfhost/lsp.lmn)
         ["lsp"] => lsp.serve(lsp.Server { out: root.stdout, err, stdin: root.stdin, fs: root.fs, place, exec: root.exec, env: root.env, rand: root.rand, tm }),
@@ -314,7 +316,7 @@ fn main(root: Root) -> Int {
         ["eval", file, "--", ..xs] => eval_cmd(cx, root, file, xs),
         ["build", ..rest] => {
             let mut file: Option[Str] = None
-            let mut m = Mode { target: None, on: None, dev: false, quick: false, emit_c: false, tests: false, profile: false, coverage: false, for_run: false, for_test: false, bench: false, fuzz: false, pattern: None, json: false, granted: false }
+            let mut m = Mode { target: None, on: None, dev: false, quick: false, emit_c: false, tests: false, profile: false, coverage: false, for_run: false, for_test: false, to_board: false, bench: false, fuzz: false, pattern: None, json: false, granted: false }
             let mut grants: List[Str] = []
             let mut on: Option[Str] = None
             let mut i = 0
@@ -1154,6 +1156,8 @@ struct Mode {
     coverage: Bool,
     for_run: Bool,
     for_test: Bool,
+    // `limen flash`
+    to_board: Bool,
     bench: Bool,
     // `limen test --fuzz`
     fuzz: Bool,
@@ -1697,8 +1701,12 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, or
         let _ = phases.mark(cx.tm, "cc", t0)
         return match made {
             Ok(said) => {
-                // (what is run at once has no use for its size)
-                if !m.for_run && !m.for_test {
+                // (what is run at once has no use for its size, and what
+                // `flash` builds is gone when it is done)
+                if m.to_board {
+                    let first = said.split("\n")[0]
+                    out.print(file + first.slice(exe.len(), first.len()))
+                } else if !m.for_run && !m.for_test {
                     out.write(said)
                 }
                 Ok(Built { path: exe, listed, items: f.loaded.items, files: f.files })
@@ -4765,7 +4773,7 @@ fn program_toml(cx: Ctx, file: Str) -> Result[Option[package.Manifest], Int] {
 // How `run` builds: for development, kept in the cache (at `target` when
 // there is none).
 fn run_mode(target: Option[Str], profile: Bool) -> Mode {
-    Mode { target, on: None, dev: true, quick: false, emit_c: false, tests: false, profile, coverage: false, for_run: true, for_test: false, bench: false, fuzz: false, pattern: None, json: false, granted: false }
+    Mode { target, on: None, dev: true, quick: false, emit_c: false, tests: false, profile, coverage: false, for_run: true, for_test: false, to_board: false, bench: false, fuzz: false, pattern: None, json: false, granted: false }
 }
 
 // `run --watch`: `args` are all of run's (selfhost/watch.lmn).
@@ -4917,6 +4925,68 @@ fn run_emulated(cx: Ctx, root: Root, file: Str, t: target.Target, dir: Str, gs: 
             2
         },
     }
+}
+
+// `flash --target BOARD [--drive DIR] FILE`: put a release build of the
+// program on a board that is plugged in (selfhost/flash.lmn).
+fn flash_cmd(cx: Ctx, root: Root, args: List[Str]) -> Int {
+    let mut options: Map[Str, Str] = map()
+    let mut files: List[Str] = []
+    let mut i = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--target" || a == "--drive" {
+            options[a] = args.get(i + 1) ?? { return die_usage(cx.err, a + " needs a value") }
+            i = i + 1
+        } else if a.starts_with("-") {
+            return die_usage(cx.err, "unknown flash option " + a)
+        } else {
+            files.push(a)
+        }
+        i = i + 1
+    }
+    let name = options.get("--target") ?? { return die_usage(cx.err, "flash needs --target BOARD: rp2350 for a Pico 2, rp2040 for a Pico, or the name of a [board.NAME] in limen.toml") }
+    if files.len() != 1 {
+        return die_usage(cx.err, "flash needs exactly one FILE")
+    }
+    let boards = match described_boards(cx, name, Some(files[0])) {
+        Ok(b) => b,
+        Err(code) => {
+            return code
+        },
+    }
+    let t = match target.named(name, boards, root.exec, root.env) {
+        Ok(t) => t,
+        Err(m) => {
+            return die_usage(cx.err, m)
+        },
+    }
+    let b = t.board ?? { return die_usage(cx.err, "{name} is no board: flash puts a program on a microcontroller") }
+    let no = |m: Str| {
+        cx.err.print("limen: " + m)
+        1
+    }
+    let f = flash.Flash { exec: root.exec, fs: cx.fs, place: cx.place, board: b, drive: options.get("--drive"), user: root.env.get("USER") ?? "" }
+    let way = match f.way() {
+        Ok(w) => w,
+        Err(m) => {
+            return no(m)
+        },
+    }
+    let dir = scratch(cx, root.env, root.rand, "limen-flash-")
+    let m = { run_mode(Some(dir + "/program"), false) with on: Some(t), dev: false, for_run: false, to_board: true }
+    let status = match built(cx, root.exec, root.env, root.rand, files[0], m, false) {
+        Ok(made) => match f.put(way, made.path) {
+            Ok(by) => {
+                cx.out.print("{files[0]} is on the board ({by})")
+                0
+            },
+            Err(why) => no(why),
+        },
+        Err(code) => code,
+    }
+    remove_tree(cx.fs, cx.place.locate(dir))
+    status
 }
 
 // A new directory under TMPDIR, as an absolute path. A build that runs from
@@ -5180,7 +5250,7 @@ fn test_project(cx: Ctx, root: Root, o: TestOpts) -> Int {
             continue
         }
         let dir = scratch(cx, root.env, root.rand, "limen-native-")
-        let m = Mode { target: Some(dir + "/program"), on: o.on, dev: o.bench.is_none() && o.fuzz.is_none(), quick: false, emit_c: false, tests: true, profile: false, coverage: false, for_run: false, for_test: true, bench: o.bench.is_some(), fuzz: o.fuzz.is_some(), pattern: o.pattern, json: o.json, granted: false }
+        let m = Mode { target: Some(dir + "/program"), on: o.on, dev: o.bench.is_none() && o.fuzz.is_none(), quick: false, emit_c: false, tests: true, profile: false, coverage: false, for_run: false, for_test: true, to_board: false, bench: o.bench.is_some(), fuzz: o.fuzz.is_some(), pattern: o.pattern, json: o.json, granted: false }
         if listed_tests(f.loaded.items, m).is_empty() {
             remove_tree(cx.fs, cx.place.locate(dir))
             continue
@@ -5284,7 +5354,7 @@ fn test_cmd(cx: Ctx, root: Root, file: Str, o: TestOpts) -> Int {
     }
     let start = clocks.now_ms(root.clock)
     let dir = scratch(cx, root.env, root.rand, "limen-native-")
-    let m = Mode { target: Some(dir + "/program"), on: o.on, dev: o.bench.is_none() && o.fuzz.is_none(), quick: false, emit_c: false, tests: true, profile: false, coverage: o.coverage, for_run: false, for_test: true, bench: o.bench.is_some(), fuzz: o.fuzz.is_some(), pattern: o.pattern, json: o.json, granted: false }
+    let m = Mode { target: Some(dir + "/program"), on: o.on, dev: o.bench.is_none() && o.fuzz.is_none(), quick: false, emit_c: false, tests: true, profile: false, coverage: o.coverage, for_run: false, for_test: true, to_board: false, bench: o.bench.is_some(), fuzz: o.fuzz.is_some(), pattern: o.pattern, json: o.json, granted: false }
     let b = built(cx, root.exec, root.env, root.rand, file, m, false)
     let code = match b {
         Ok(b) => run_tests(cx, root, o, file, b, start),

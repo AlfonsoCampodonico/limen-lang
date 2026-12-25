@@ -885,7 +885,8 @@ of it breaks code, so it can land in a 1.x.
   gen` writes a chip's devices from its SVD file (SPEC 17). A task
   waits for an interrupt, or a handler runs in it, checked to take no
   memory (SPEC 4, Interrupts), and `limen run` and `limen test` play a
-  board with `--target qemu-m33` or `qemu-rv32`. Any other Cortex-M0+, M3, M4, M7 or
+  board with `--target qemu-m33` or `qemu-rv32`; `limen flash` puts
+  a program on a real one. Any other Cortex-M0+, M3, M4, M7 or
   M33 is a `[board.NAME]` table in limen.toml (SPEC 17). Next, a
   `[board.NAME]` for other RISC-V chips.
 - Maybe: a data-oriented compiler, as Zig's is: the program held in

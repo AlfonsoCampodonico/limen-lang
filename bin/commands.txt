@@ -2,6 +2,7 @@ Build and run
 new	Create a project: a program, a website, an API, an API with a TypeScript page or a Kubernetes operator.	DIR [--web | --api | --app | --operator]
 run	Build and run a program.	FILE [OPTIONS] [-- ARGS...]
 build	Compile a program to an executable or C.	FILE [-o OUT] [--dev | --quick] [--target PLATFORM] [--emit-c]\       [--grant KIND=VALUE]...
+flash	Put a program on a microcontroller that is plugged in.	FILE --target BOARD [--drive DIR]
 eval	Run a program in the interpreter.	FILE [-- ARGS...]
 repl	Run code as you type it, keeping its variables.	[--grant KIND=VALUE]... [-- ARGS...]
 Check and test

@@ -1,0 +1,158 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "write": {
+        "RP2350/INFO_UF2.TXT": "UF2 Bootloader v1.0\r\nModel: Raspberry Pi RP2350\r\nBoard-ID: RP2350\r\n"
+      }
+    },
+    {
+      "name": "a Pico 2's drive",
+      "when": "command -v zig",
+      "run": [
+        "sh",
+        "-c",
+        "limen flash --target rp2350 --drive RP2350 hello.lmn | sed 's/: .* KB of flash.*/: built/'"
+      ],
+      "exit": 0,
+      "stdout": "hello.lmn: built\nhello.lmn is on the board (RP2350)\n"
+    },
+    {
+      "name": "has the file `build` makes",
+      "when": "command -v zig",
+      "run": [
+        "sh",
+        "-c",
+        "limen build --target rp2350 hello.lmn > said && cmp hello.uf2 RP2350/program.uf2 && rm said && echo same"
+      ],
+      "exit": 0,
+      "stdout": "same\n"
+    },
+    {
+      "name": "no drive: with picotool",
+      "when": "command -v zig",
+      "run": [
+        "sh",
+        "-c",
+        "PATH=@CASE@/tools:$PATH; limen flash --target rp2350 hello.lmn | sed 's/: .* KB of flash.*/: built/' && cat said && rm said"
+      ],
+      "exit": 0,
+      "stdout": "hello.lmn: built\nhello.lmn is on the board (picotool)\npicotool load -v -x program.uf2 -f\n"
+    },
+    {
+      "name": "which finds none: with a probe",
+      "when": "command -v zig",
+      "run": [
+        "sh",
+        "-c",
+        "PATH=@CASE@/tools:$PATH; export NO_PICO=1; limen flash --target rp2350 hello.lmn | sed 's/: .* KB of flash.*/: built/' && cat said && rm said"
+      ],
+      "exit": 0,
+      "stdout": "hello.lmn: built\nhello.lmn is on the board (probe-rs)\npicotool load -v -x program.uf2 -f\nprobe-rs download --chip RP235x program.elf\nprobe-rs reset --chip RP235x\n"
+    },
+    {
+      "name": "no way worked",
+      "when": "command -v zig",
+      "run": [
+        "sh",
+        "-c",
+        "PATH=@CASE@/tools:$PATH; export NO_PICO=1 NO_PROBE=1; limen flash --target rp2350 hello.lmn > out; e=$?; rm said out; exit $e"
+      ],
+      "exit": 1,
+      "stderr": "limen: the program did not get to the board\npicotool load: No accessible RP-series devices in BOOTSEL mode were found.\nprobe-rs download: Error: No connected probes were found.\n"
+    },
+    {
+      "name": "a described board",
+      "when": "command -v zig",
+      "run": [
+        "sh",
+        "-c",
+        "PATH=@CASE@/tools:$PATH; limen flash --target nucleo hello.lmn | sed 's/: .* KB of flash.*/: built/' && cat said && rm said"
+      ],
+      "exit": 0,
+      "stdout": "hello.lmn: built\nhello.lmn is on the board (probe-rs)\nprobe-rs download --chip STM32F405RG program.elf\nprobe-rs reset --chip STM32F405RG\n"
+    },
+    {
+      "name": "one that says no way",
+      "run": [
+        "limen",
+        "flash",
+        "--target",
+        "other",
+        "hello.lmn"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr": "limen: [board.other] says nothing of how a program gets there: `probe = \"CHIP\"` is the name probe-rs has for its chip (`probe-rs chip list`), and `uf2 = N` the family ID of its UF2 files\n"
+    },
+    {
+      "name": "another chip's drive",
+      "run": [
+        "limen",
+        "flash",
+        "--target",
+        "rp2040",
+        "--drive",
+        "RP2350",
+        "hello.lmn"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr": "limen: the board at RP2350 calls itself RP2350, and a program for rp2040 does not run there\n"
+    },
+    {
+      "name": "no board's drive",
+      "run": [
+        "limen",
+        "flash",
+        "--target",
+        "rp2040",
+        "--drive",
+        "tools",
+        "hello.lmn"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr": "limen: tools is not the drive of a board that takes UF2 files: it has no INFO_UF2.TXT\n"
+    },
+    {
+      "name": "QEMU's",
+      "run": [
+        "limen",
+        "flash",
+        "--target",
+        "qemu-m33",
+        "hello.lmn"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr": "limen: qemu-m33 is a board of QEMU's, so there is none to put a program on: `limen run --target qemu-m33` runs it\n"
+    },
+    {
+      "name": "a computer",
+      "run": [
+        "limen",
+        "flash",
+        "--target",
+        "linux-arm64",
+        "hello.lmn"
+      ],
+      "exit": 2,
+      "stderr_has": [
+        "limen: linux-arm64 is no board: flash puts a program on a microcontroller"
+      ]
+    },
+    {
+      "name": "no --target",
+      "run": [
+        "limen",
+        "flash",
+        "hello.lmn"
+      ],
+      "exit": 2,
+      "stderr_has": [
+        "limen: flash needs --target BOARD: rp2350 for a Pico 2, rp2040 for a Pico, or the name of a [board.NAME] in limen.toml"
+      ]
+    }
+  ]
+}

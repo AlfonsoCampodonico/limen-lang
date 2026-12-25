@@ -1,0 +1,6 @@
+#!/bin/sh
+# Stands in for Raspberry Pi's picotool: says what it was asked, and with
+# NO_PICO finds no board.
+[ "$1" = version ] && exit 0
+echo "picotool $1 $2 $3 $(basename "$4") $5" >> said
+[ -z "$NO_PICO" ] || { echo "No accessible RP-series devices in BOOTSEL mode were found."; exit 249; }

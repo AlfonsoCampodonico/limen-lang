@@ -67,7 +67,7 @@
       ],
       "exit": 1,
       "stdout": "",
-      "stderr": "error[E0321]: unknown key `color` in [board.a]; a board has cpu, fpu, clock, interrupts, flash, ram, stack, task-stack, handler-stack, console, random, setup, uf2, qemu\n  --> ./limen.toml:7:1\n   |\n 7 | color = \"red\"\n   | ^^^^^^^^^^^^^\n\n1 error\n"
+      "stderr": "error[E0321]: unknown key `color` in [board.a]; a board has cpu, fpu, clock, interrupts, flash, ram, stack, task-stack, handler-stack, console, random, setup, uf2, qemu, probe\n  --> ./limen.toml:7:1\n   |\n 7 | color = \"red\"\n   | ^^^^^^^^^^^^^\n\n1 error\n"
     },
     {
       "write": {

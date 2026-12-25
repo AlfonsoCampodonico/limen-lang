@@ -147,7 +147,7 @@ jobs:
           "$RUNNER_TEMP/zig/bin/pip" install -q unicorn==2.1.4
           PATH=$(dirname "$(find "$RUNNER_TEMP/zig" -path '*/ziglang/zig' -type f)"):$RUNNER_TEMP/zig/bin:$PATH
           export PATH
-          python3 test/run.py --limen _build/limen board described-boards interrupts devices example-blink
+          python3 test/run.py --limen _build/limen board described-boards flash interrupts devices example-blink
           python3 test/run.py --limen _build/limen --dir test/run --target qemu-m33 --shard 1/6
           python3 test/run.py --limen _build/limen --dir test/run --target qemu-rv32 --shard 2/6
 

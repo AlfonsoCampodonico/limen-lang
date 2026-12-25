@@ -2935,6 +2935,8 @@ upat       = "_" | IDENT | tuplepat ;
 
   - **Running it here.** `limen run --target qemu-m33 app.lmn -- ARGS` builds a program and runs it in [QEMU](https://www.qemu.org) (`brew install qemu`, `apt install qemu-system-arm`), on a board with the RP2350's processor and memory, or on one with a RISC-V processor with `--target qemu-rv32` (`apt install qemu-system-riscv`, or `qemu-system-misc` where there is no such package): its console is the terminal, and its exit status the command's. `limen test --target qemu-m33`, with a FILE or for the whole project, runs each test that way, so `@os("bare")` code is tested with no board. Tests that take a real `Fs`, `Net` or `Env` are skipped, and said to be; `--bench` and `--fuzz` are refused. The chip's own devices are not there: a test takes them as `virtual` ones (section 4, Devices).
 
+  - **Putting it on the board.** `limen flash --target rp2350 app.lmn` builds a program and puts it on the board that is plugged in, where it starts. A chip with a UF2 bootloader is found by the drive it appears as (a Pico with BOOTSEL held while it is plugged in); `--drive DIR` says where the drive is when it is not under `/Volumes`, `/media` or `/run/media`, or when there are several, and a drive that says it is another chip's is refused. With no drive, a Pico's program goes with [picotool](https://github.com/raspberrypi/picotool), and one for a board with a debug probe with [probe-rs](https://probe.rs), when they are installed.
+
   - **A board of your own.** For another chip with a Cortex-M0+, M3, M4, M7 or M33, `[board.NAME]` in the program's limen.toml says what it is, and `--target NAME` builds for it:
 
   ```
@@ -2968,6 +2970,7 @@ upat       = "_" | IDENT | tuplepat ;
   | `console` | the serial port that stdout, stderr and stdin are: `send` and `receive` are its registers, and `status` the one whose bits say that a byte can be sent (`ready`, or `busy` for bits that say it cannot) and that one has come (`received`, or `empty`). Or `"debugger"`, for semihosting. Without the line nothing is printed, and stdin is empty |
   | `random` | where random numbers come from, as `{ receive = ..., status = ..., received = ... }`; without it `root.rand` is E0169 |
   | `uf2` | the family ID of the chip's UF2 files, to have one made |
+  | `probe` | what [probe-rs](https://probe.rs) calls the chip (`probe-rs chip list`), for `limen flash` with a debug probe |
   | `qemu` | the machine that `qemu-system-arm -M` plays the board as, for `limen run` and `limen test` |
 
   `cpu`, `clock`, `interrupts`, `flash` and `ram` are needed. An address that is not a multiple of 4 is that of a register of one byte. In QEMU the console is the terminal, and `setup` is left out, since the chip there is ready as it is. A stack that is too deep stops the program on these chips as well, by their memory protection unit, which takes up to 512 bytes of each stack; the few made without one do not notice. A mistake in the table is E0321, and only the program's own limen.toml counts.
