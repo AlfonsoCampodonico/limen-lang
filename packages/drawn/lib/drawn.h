@@ -67,6 +67,39 @@ static void glyph_put(Glyph *g, const Slot *s, double pen, uint32_t at, double s
 }
 static uint32_t sub_of(double pen, double scale) { double q = floor(pen * scale * 4 + 0.5); return (uint32_t)(q - floor(q / 4) * 4); }
 
+// ---- pictures ----
+
+// By name, which is its place here and one more: RGBA with its colours times
+// its alpha, and what the GPU has of it.
+typedef struct { int64_t w, h; uint8_t *px; const void *gpu; } Pic;
+static Pic *pics;
+static int64_t pics_n;
+static pthread_mutex_t pics_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static int64_t pic_add(uint8_t *px, int64_t w, int64_t h) {
+  pthread_mutex_lock(&pics_mu);
+  int64_t i = 0;
+  while (i < pics_n && pics[i].px) i++;
+  if (i == pics_n) {
+    pics = realloc(pics, (size_t)++pics_n * sizeof *pics);
+    if (!pics) abort();
+  }
+  pics[i] = (Pic){ w, h, px, NULL };
+  pthread_mutex_unlock(&pics_mu);
+  return i + 1;
+}
+
+// The mean of the pixels of `p` in a box, in pixels of it.
+static void pic_mean(const Pic *p, float x0, float y0, float x1, float y1, float out[4]) {
+  float all = 0, sum[4] = { 0 };
+  for (int64_t y = (int64_t)fmaxf(0, floorf(y0)); y < p->h && (float)y < y1; y++) for (int64_t x = (int64_t)fmaxf(0, floorf(x0)); x < p->w && (float)x < x1; x++) {
+    float in = (fminf(x1, (float)x + 1) - fmaxf(x0, (float)x)) * (fminf(y1, (float)y + 1) - fmaxf(y0, (float)y));
+    for (int c = 0; c < 4; c++) sum[c] += in * p->px[(y * p->w + x) * 4 + c];
+    all += in;
+  }
+  for (int c = 0; c < 4; c++) out[c] = all > 0 ? sum[c] / all / 255 : 0;
+}
+
 // ---- without a GPU: the same shapes into RGBA, as the shader draws them ----
 
 static float box_far(float px, float py, float hw, float hh, float r) {
@@ -83,6 +116,7 @@ void drawn_snap(const uint8_t *shapes, int64_t n, int64_t w, int64_t h, double s
   if (!px) abort();
   for (int64_t i = 0; i < w * h; i++) for (int c = 0; c < 3; c++) px[i * 3 + c] = (float)((ground >> (16 - 8 * c)) & 255) / 255;
   pthread_mutex_lock(&sheet_mu);
+  pthread_mutex_lock(&pics_mu);
   for (int64_t i = 0; i < n; i++) {
     Shape s; memcpy(&s, shapes + i * 64, 64);
     float sc = (float)scale, spread = s.kind == 2 ? s.blur * 1.5f : 0;
@@ -92,6 +126,19 @@ void drawn_snap(const uint8_t *shapes, int64_t n, int64_t w, int64_t h, double s
     for (int64_t y = (int64_t)fmaxf(0, floorf(cy0)); y < h && y < cy1; y++) for (int64_t x = (int64_t)fmaxf(0, floorf(cx0)); x < w && x < cx1; x++) {
       float fx = (float)x + 0.5f, fy = (float)y + 0.5f, a = 0, b = 0;
       if (fx < cx0 || fy < cy0 || fx >= cx1 || fy >= cy1) continue;
+      if (s.kind == 3) {
+        if (!s.uv0 || s.uv0 > pics_n || !pics[s.uv0 - 1].px) continue;
+        const Pic *q = &pics[s.uv0 - 1];
+        float wide = (float)q->w * (1 - 2 * s.edge) / (x1 - x0), tall = (float)q->h * (1 - 2 * s.blur) / (y1 - y0), c4[4];
+        float u = (float)q->w * s.edge + ((float)x - x0) * wide, v = (float)q->h * s.blur + ((float)y - y0) * tall;
+        // larger than it is, it is blended between pixels, as the GPU does
+        float more = fmaxf(0, 1 - wide) / 2, higher = fmaxf(0, 1 - tall) / 2;
+        pic_mean(q, u - more, v - higher, u + wide + more, v + tall + higher, c4);
+        float m = unit(0.5f - box_far(fx - (x0 + x1) / 2, fy - (y0 + y1) / 2, (x1 - x0) / 2, (y1 - y0) / 2, s.radius * sc)) * (float)(s.fill >> 24) / 255;
+        float *p = px + (y * w + x) * 3;
+        for (int c = 0; c < 3; c++) p[c] = p[c] * (1 - m * c4[3]) + m * c4[c];
+        continue;
+      }
       if (s.kind == 1) {
         int u = (int)((s.uv0 & 65535) + (fx - x0)), v = (int)((s.uv0 >> 16) + (fy - y0));
         if (u >= 0 && v >= 0 && u < SHEET && v < SHEET) a = sheet[v * SHEET + u] / 255.0f;
@@ -109,6 +156,7 @@ void drawn_snap(const uint8_t *shapes, int64_t n, int64_t w, int64_t h, double s
         p[c] = p[c] * (1 - fa - ba) + fa * (float)((s.fill >> (8 * c)) & 255) / 255 + ba * (float)((s.border >> (8 * c)) & 255) / 255;
     }
   }
+  pthread_mutex_unlock(&pics_mu);
   pthread_mutex_unlock(&sheet_mu);
   for (int64_t i = 0; i < w * h; i++) { for (int c = 0; c < 3; c++) out[i * 4 + c] = (uint8_t)(unit(px[i * 3 + c]) * 255 + 0.5f); out[i * 4 + 3] = 255; }
   free(px);

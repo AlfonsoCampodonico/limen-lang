@@ -218,9 +218,16 @@ pub struct El[M] {
     key: Str,
     look: Look,
     words: Option[Words],
-    field: Option[Field[M]],
+    // what few elements have: at most one
+    extra: List[Extra[M]],
     press: Option[M],
     kids: List[El[M]],
+}
+
+enum Extra[M] {
+    Typing(Field[M]),
+    // and whether it fills its element, cut where it is too long
+    Shows(Image, Bool),
 }
 
 // A text the user can change.
@@ -266,12 +273,12 @@ fn plain(down: Bool) -> Look {
 
 // Its children side by side.
 pub fn row[M]() -> El[M] {
-    El { key: "", look: plain(false), words: None, field: None, press: None, kids: [] }
+    El { key: "", look: plain(false), words: None, extra: [], press: None, kids: [] }
 }
 
 // Its children one above the other.
 pub fn col[M]() -> El[M] {
-    El { key: "", look: plain(true), words: None, field: None, press: None, kids: [] }
+    El { key: "", look: plain(true), words: None, extra: [], press: None, kids: [] }
 }
 
 pub fn box[M]() -> El[M] {
@@ -280,7 +287,7 @@ pub fn box[M]() -> El[M] {
 
 pub fn text[M](s: Str) -> El[M] {
     let words = Words { text: s, size: 13.0, weight: 400, ink: rgb(0xffffff), fit: 0 }
-    El { key: "", look: plain(false), words: Some(words), field: None, press: None, kids: [] }
+    El { key: "", look: plain(false), words: Some(words), extra: [], press: None, kids: [] }
 }
 
 // A field to type one line of text in. The program keeps the text: each change
@@ -289,17 +296,47 @@ pub fn text[M](s: Str) -> El[M] {
 pub fn field[M](value: Str, hint: Str, change: fn(Str) -> M) -> El[M] {
     let words = Words { text: value, size: 13.0, weight: 400, ink: rgb(0xffffff), fit: 0 }
     let look = { plain(false) with shrink: true }
-    El { key: "", look: look, words: Some(words), field: Some(Field { value: value, hint: hint, change: change, enter: None, secret: false }), press: None, kids: [] }
+    El { key: "", look: look, words: Some(words), extra: [Typing(Field { value: value, hint: hint, change: change, enter: None, secret: false })], press: None, kids: [] }
+}
+
+fn in_field[M](self: El[M], change: fn(Field[M]) -> Field[M]) -> El[M] {
+    { self with extra: self.extra.map(|e| match e {
+        Typing(f) => Typing(change(f)),
+        _ => e,
+    }) }
 }
 
 // The message Enter sends in a field.
 pub fn enter[M](self: El[M], m: M) -> El[M] {
-    { self with field: self.field.map(|f| { f with enter: Some(m) }) }
+    self.in_field(|f| { f with enter: Some(m) })
 }
 
 // A field for a password: dots for letters, and nothing to copy.
 pub fn secret[M](self: El[M]) -> El[M] {
-    { self with field: self.field.map(|f| { f with secret: true }) }
+    self.in_field(|f| { f with secret: true })
+}
+
+// A picture the window has: its name there, and its size in pixels. See
+// `window.image`.
+pub struct Image {
+    pub id: Int,
+    pub width: Int,
+    pub height: Int,
+}
+
+// A picture, a point for each of its pixels. With another width it is as high
+// as keeps its shape; in a size of another shape it is as large as fits.
+pub fn picture[M](p: Image) -> El[M] {
+    assert(p.width > 0 && p.height > 0)
+    { row() with look: { plain(false) with wide: p.width.to_float32(), shrink: true }, extra: [Shows(p, false)] }
+}
+
+// A picture as large as covers its element, with the rest cut off.
+pub fn cover[M](self: El[M]) -> El[M] {
+    { self with extra: self.extra.map(|e| match e {
+        Shows(p, _) => Shows(p, true),
+        _ => e,
+    }) }
 }
 
 // Names it among its parent's children, so that it is the same one after they
@@ -534,7 +571,8 @@ struct Tree[M] {
     key: List[Str],
     press: List[Option[M]],
     words: List[Option[Words]],
-    field: List[Option[Field[M]]],
+    // by element, in their order
+    extra: List[(Int, Extra[M])],
     parent: List[Int],
     end: List[Int],
     // which of the stage's shaped texts, or -1
@@ -550,7 +588,7 @@ struct Tree[M] {
 }
 
 fn empty[M]() -> Tree[M] {
-    Tree { look: [], key: [], press: [], words: [], field: [], parent: [], end: [], shape: [], x: [], y: [], w: [], h: [], along: [], across: [] }
+    Tree { look: [], key: [], press: [], words: [], extra: [], parent: [], end: [], shape: [], x: [], y: [], w: [], h: [], along: [], across: [] }
 }
 
 // Emptied, with its room kept for the next view.
@@ -559,9 +597,22 @@ fn cleared[M](mut t: Tree[M]) {
     t.key.truncate(0)
     t.press.truncate(0)
     t.words.truncate(0)
-    t.field.truncate(0)
+    t.extra.truncate(0)
     t.parent.truncate(0)
     t.end.truncate(0)
+}
+
+fn extra_of[M](t: Tree[M], i: Int) -> Option[Extra[M]] {
+    let at = t.extra.partition_point(|x| x.0 < i)
+    let x = t.extra.get(at)?
+    if x.0 == i { Some(x.1) } else { None }
+}
+
+fn field_of[M](t: Tree[M], i: Int) -> Option[Field[M]] {
+    match extra_of(t, i)? {
+        Typing(f) => Some(f),
+        _ => None,
+    }
 }
 
 fn flatten[M](mut t: Tree[M], e: El[M], parent: Int) {
@@ -570,7 +621,9 @@ fn flatten[M](mut t: Tree[M], e: El[M], parent: Int) {
     t.key.push(e.key)
     t.press.push(e.press)
     t.words.push(e.words)
-    t.field.push(e.field)
+    for x in e.extra {
+        t.extra.push((i, x))
+    }
     t.parent.push(parent)
     t.end.push(0)
     for k in e.kids {
@@ -700,12 +753,25 @@ fn lay_out[M](mut t: Tree[M], mut shapes: List[Shaped], w: Float, h: Float) {
     zeroed(mut t.along, n)
     zeroed(mut t.across, n)
     i = n - 1
+    // the extras not come by yet, from the last
+    let mut extras = t.extra.len()
     while i >= 0 {
         let l = t.look[i]
         let mut want = l.tall.to_float()
+        let mut shape_of = 0.0
+        if extras > 0 && t.extra[extras - 1].0 == i {
+            extras = extras - 1
+            match t.extra[extras].1 {
+                Shows(p, _) => { shape_of = p.height.to_float() / p.width.to_float() },
+                _ => {},
+            }
+        }
         if want < 0.0 {
             let shape = t.shape[i]
             let mut inner = if l.down { (t.along[i] - l.gap.to_float()).max(0.0) } else { t.across[i] }
+            if shape_of > 0.0 {
+                inner = (t.w[i] - l.left.to_float() - l.right.to_float()).max(0.0) * shape_of
+            }
             if shape >= 0 {
                 let line = shapes[shape].line.up + shapes[shape].line.down
                 let mut rows = 1
@@ -1092,7 +1158,7 @@ fn commit[S, M](mut self: Stage[S, M]) {
     self.over = over
     self.held = held
     self.focus = focus
-    self.editing = self.editing && focus >= 0 && t.field[focus].is_some()
+    self.editing = self.editing && focus >= 0 && field_of(t, focus).is_some()
 }
 
 // A field's text as it is shown.
@@ -1103,9 +1169,9 @@ fn seen(text: Str, secret: Bool) -> Str {
 // Gives each field the text to show: what is typed in it, its value or its
 // hint. One without any still is a line high.
 fn fill_fields[S, M](mut self: Stage[S, M], mut t: Tree[M], was: List[Int]) {
-    for i in 0..<t.field.len() {
-        match (t.field[i], t.words[i]) {
-            (Some(f), Some(w)) => {
+    for (i, x) in t.extra {
+        match (x, t.words[i]) {
+            (Typing(f), Some(w)) => {
                 let mut value = f.value
                 if self.editing && was[i] >= 0 && was[i] == self.focus {
                     if f.value != self.told {
@@ -1295,7 +1361,7 @@ fn spot_at[S, M](self: Stage[S, M], x: Float, y: Float, scrolls: Bool) -> Int {
     let mut i = self.spots.len() - 1
     while i >= 0 {
         let s = self.spots[i]
-        if holds(s, x, y) && (if scrolls { self.tree.look[s.node].scrolls } else { self.tree.press[s.node].is_some() || self.tree.field[s.node].is_some() }) {
+        if holds(s, x, y) && (if scrolls { self.tree.look[s.node].scrolls } else { self.tree.press[s.node].is_some() || field_of(self.tree, s.node).is_some() }) {
             return s.node
         }
         i = i - 1
@@ -1363,7 +1429,7 @@ pub fn hear[S, M](mut self: Stage[S, M], e: Input) {
             let i = self.spot_at(x, y, false)
             self.held = i
             self.dirty = true
-            if i >= 0 && self.tree.field[i].is_some() {
+            if i >= 0 && field_of(self.tree, i).is_some() {
                 self.focused(i)
                 self.placed(x, false)
             } else {
@@ -1393,7 +1459,7 @@ pub fn hear[S, M](mut self: Stage[S, M], e: Input) {
         Up(x, y) => {
             let held = self.held
             self.held = -1
-            if held >= 0 && self.tree.field[held].is_none() && self.spot_at(x, y, false) == held {
+            if held >= 0 && field_of(self.tree, held).is_none() && self.spot_at(x, y, false) == held {
                 self.sent(held)
             }
         },
@@ -1424,7 +1490,7 @@ pub fn hear[S, M](mut self: Stage[S, M], e: Input) {
                 self.hear(Press)
                 return
             }
-            match self.tree.field[self.focus] {
+            match field_of(self.tree, self.focus) {
                 Some(f) => match f.enter {
                     Some(m) => self.tell(m),
                     None => {},
@@ -1504,7 +1570,7 @@ pub fn taken[S, M](mut self: Stage[S, M]) -> Option[Str] {
 
 // True when the field that has the keyboard shows dots.
 fn hidden[S, M](self: Stage[S, M]) -> Bool {
-    self.editing && (self.tree.field[self.focus].map(|f| f.secret) ?? false)
+    self.editing && (field_of(self.tree, self.focus).map(|f| f.secret) ?? false)
 }
 
 // After the text, or what is selected in it, may have changed: the program
@@ -1516,7 +1582,7 @@ fn typed[S, M](mut self: Stage[S, M]) {
         return
     }
     self.told = self.text.text
-    match self.tree.field[self.focus] {
+    match field_of(self.tree, self.focus) {
         Some(f) => {
             let change = f.change
             self.tell(change(self.told))
@@ -1538,7 +1604,7 @@ fn focused[S, M](mut self: Stage[S, M], i: Int) {
     self.focus = i
     self.editing = false
     if i >= 0 {
-        match self.tree.field[i] {
+        match field_of(self.tree, i) {
             Some(f) => {
                 self.editing = true
                 self.text = edit.start(f.value)
@@ -1558,7 +1624,7 @@ fn moved[S, M](mut self: Stage[S, M], by: Int) {
     let from = if self.focus < 0 && by < 0 { 0 } else { self.focus }
     for k in 1..<n + 1 {
         let i = (from + by * k + 2 * n) % n
-        if self.tree.press[i].is_some() || self.tree.field[i].is_some() {
+        if self.tree.press[i].is_some() || field_of(self.tree, i).is_some() {
             self.focused(i)
             if self.editing {
                 self.text.all()
@@ -1630,7 +1696,7 @@ fn shown_byte[S, M](self: Stage[S, M], byte: Int) -> Int {
 
 // True when the pointer is over a field, where it is a bar.
 pub fn over_text[S, M](self: Stage[S, M]) -> Bool {
-    self.over >= 0 && self.tree.field[self.over].is_some()
+    self.over >= 0 && field_of(self.tree, self.over).is_some()
 }
 
 // Where the element with this key is on screen now, on its way included: its
@@ -1668,10 +1734,10 @@ fn shown[S, M](self: Stage[S, M], i: Int) -> Pose {
 //
 //   0   4 Float32  its left, top, width and height, in points
 //   16  4 Float32  what it is cut to: left, top, right and bottom
-//   32  4 Float32  its corners' radius, its border's width, its shadow's blur, and its kind: 0 box, 1 letter, 2 shadow
+//   32  4 Float32  its corners' radius, its border's width, its shadow's blur, and its kind: 0 box, 1 letter, 2 shadow, 3 picture, whose second and third are how much of it is cut off left and right, and above and below
 //   48  UInt32     its fill, red in the lowest byte
 //   52  UInt32     its border's colour
-//   56  2 UInt32   a letter's corners in the sheet of letters
+//   56  2 UInt32   a letter's corners in the sheet of letters, or a picture's name
 pub fn shape_size() -> Int {
     64
 }
@@ -1776,6 +1842,7 @@ fn paint[S, M](mut self: Stage[S, M]) {
     let mut around = [Under { x: 0.0, y: 0.0, x0: 0.0, y0: 0.0, x1: self.width, y1: self.height, solid: 1.0 }]
     let mut ends = [n]
     let mut i = 0
+    let mut extras = 0
     while i < n {
         while ends[ends.len() - 1] <= i {
             ends.truncate(ends.len() - 1)
@@ -1824,7 +1891,29 @@ fn paint[S, M](mut self: Stage[S, M]) {
         if i == self.focus {
             put(mut out, mut count, four(x - 3.0, y - 3.0, w + 6.0, h + 6.0), clip, four(radius + 3.0, 2.0, 0.0, 0.0), 0.to_uint32(), packed(accent(), solid))
         }
-        if l.scrolls || t.press[i].is_some() || t.field[i].is_some() {
+        while extras < t.extra.len() && t.extra[extras].0 < i {
+            extras = extras + 1
+        }
+        let mut field = false
+        if extras < t.extra.len() && t.extra[extras].0 == i {
+            match t.extra[extras].1 {
+                Typing(_) => { field = true },
+                Shows(p, cover) => {
+                    let (iw, ih) = (w - l.left.to_float() - l.right.to_float(), h - l.top.to_float() - l.bottom.to_float())
+                    if iw > 0.0 && ih > 0.0 {
+                        let (pw, ph) = (p.width.to_float(), p.height.to_float())
+                        let by = if cover { (iw / pw).max(ih / ph) } else { (iw / pw).min(ih / ph) }
+                        let (dw, dh) = ((pw * by).min(iw), (ph * by).min(ih))
+                        // what is cut off at each side, of the whole
+                        let (cx, cy) = ((1.0 - dw / (pw * by)) / 2.0, (1.0 - dh / (ph * by)) / 2.0)
+                        let at = four(x + l.left.to_float() + (iw - dw) / 2.0, y + l.top.to_float() + (ih - dh) / 2.0, dw, dh)
+                        put(mut out, mut count, at, clip, four(radius, cx, cy, 3.0), packed(rgb(0xffffff), solid), 0.to_uint32())
+                        out.put_u32_le((count - 1) * shape_size() + 56, p.id.to_uint32())
+                    }
+                },
+            }
+        }
+        if l.scrolls || t.press[i].is_some() || field {
             spots.push(Spot { node: i, x0: x.max(u.x0), y0: y.max(u.y0), x1: (x + w).min(u.x1), y1: (y + h).min(u.y1) })
         }
         let s = t.shape[i]
@@ -1837,7 +1926,7 @@ fn paint[S, M](mut self: Stage[S, M]) {
                     let left = whole_pixel(x + l.left.to_float())
                     let first = whole_pixel(y + l.top.to_float() + line.up)
                     let inner = w - l.left.to_float() - l.right.to_float()
-                    if t.field[i].is_some() {
+                    if field {
                         let top = whole_pixel(y + (h - line.up - line.down) / 2.0)
                         let cut = four((x + l.left.to_float() - 1.0).max(u.x0), y.max(u.y0), (x + w - l.right.to_float() + 2.0).min(u.x1), (y + h).min(u.y1))
                         let mut slide = 0.0
@@ -2054,6 +2143,23 @@ test "a list scrolls to its end and no further, and draws what is in sight" {
     s.hear(Wheel(50.0, 50.0, 100000.0))
     s.frame(0.0)
     assert_eq(s.find("r999"), Some((0.0, 80.0, 100.0, 20.0)))
+}
+
+test "a picture keeps its shape, or covers and is cut" {
+    let p = Image { id: 7, width: 200, height: 100 }
+    let at = |e: El[Msg]| {
+        let s = still(col().full().kids([e.key("p"), box().key("under").height(1.0)]), 300.0, 300.0)
+        let four_at = |b: Int| {
+            let v: Four = simd(s.shapes(), b)
+            (v[0].to_float(), v[1].to_float(), v[2].to_float(), v[3].to_float())
+        }
+        (four_at(0), four_at(32), s.shapes().u32_le(56).to_int(), (s.find("under") ?? (0.0, 0.0, 0.0, 0.0)).1)
+    }
+    assert_eq(at(picture(p)), ((0.0, 0.0, 200.0, 100.0), (0.0, 0.0, 0.0, 3.0), 7, 100.0))
+    assert_eq(at(picture(p).wide()), ((0.0, 0.0, 300.0, 150.0), (0.0, 0.0, 0.0, 3.0), 7, 150.0))
+    assert_eq(at(picture(p).size(50.0, 50.0)), ((0.0, 12.5, 50.0, 25.0), (0.0, 0.0, 0.0, 3.0), 7, 50.0))
+    // half of it is seen, the middle
+    assert_eq(at(picture(p).size(50.0, 50.0).radius(4.0).cover()), ((0.0, 0.0, 50.0, 50.0), (4.0, 0.25, 0.0, 3.0), 7, 50.0))
 }
 
 test "keys follow their elements when they change places" {
