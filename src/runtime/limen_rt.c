@@ -4689,12 +4689,16 @@ W_RT WFiber *w_find_work(WWorker *w, int look) {
 }
 
 /* Nothing to run: look for work for a short while before sleeping, as long
-   as no more than half the workers are already looking. Sleeping on the
-   condition variable and being woken costs microseconds on each side; a
-   task handing a value to another and waiting for the answer would pay it
-   on every message. Another worker's runnext, or the last few of its ring,
+   as no more than half the workers are already looking, nor W_SPIN_MOST.
+   (An HTTP server on 64 threads used 50 of them for a load that others
+   answer with 20 to 28, when half could look: they also slow down the
+   threads they share a core with, and take tasks whose memory is in another
+   core's cache.) Sleeping in the poller and being woken costs microseconds
+   on each side; a task handing a value to another and waiting for the
+   answer would pay it on every message. Another worker's runnext, or the last few of its ring,
    are taken only after W_SPIN_NEXT_NS, so the worker that readied them
    usually runs them itself. */
+#define W_SPIN_MOST 4
 #define W_SPIN_NS 50000
 #define W_SPIN_NEXT_NS 5000
 #define W_SPIN_TOLD_NS 8000   /* longer than that, so a task left in runnext is still taken */
@@ -4707,7 +4711,8 @@ W_RT WFiber *w_spin(WWorker *w, int is_main, int counted, int *looked) {
   if (!most && !(g_ui && w_ui_hooks) && w->slept % 64 == 0) most = W_SPIN_TOLD_NS;
   if (!counted) {
     if (n < 2 || w_virtual || !most) return NULL;
-    if (2 * __atomic_load_n(&w_nspinning, __ATOMIC_SEQ_CST) >= n) return NULL;
+    int64_t looking = __atomic_load_n(&w_nspinning, __ATOMIC_SEQ_CST);
+    if (2 * looking >= n || looking >= W_SPIN_MOST) return NULL;
     __atomic_fetch_add(&w_nspinning, 1, __ATOMIC_SEQ_CST);
   }
   *looked = 1;
@@ -5102,7 +5107,11 @@ W_RT void w_interrupt_fiber(WFiber *f, int task) {
   if (wake) w_wake(f);
 }
 W_RT void w_cancel_fiber(WFiber *f) { w_interrupt_fiber(f, 1); }
+#ifdef W_ASM_SYM
+_Alignas(64) int64_t w_stopping_line[8] = { 0 };
+#else
 int64_t w_stopping;
+#endif
 __attribute__((noinline, cold)) W_RT void w_checkpoint(void) {
   WWorker *w = w_self();
   if (!w || !w->current || w->current->in_cb || w->current->unwinding || w->current->hold > 0) return;
