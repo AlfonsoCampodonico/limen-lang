@@ -1,0 +1,6 @@
+{
+  "kind": "steps",
+  "steps": [
+    {"name": "kube-fake-panic", "run": ["limen", "test", "fails.lmn"], "exit": 1, "stdout_has": ["assertion failed: 404 != 200 (fails.lmn:8:9)"]}
+  ]
+}

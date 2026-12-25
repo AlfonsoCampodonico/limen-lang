@@ -1,0 +1,11 @@
+// An assertion that fails in the body of `kube.fake` says what and where.
+use kube
+
+test "an assertion" (net: virtual Net, listen: virtual Listen) {
+    kube.fake(net, listen, |k, _| {
+        let mut k = k
+        let (code, _) = k.get("/api/v1/namespaces/d/pods/x")?
+        assert_eq(code, 200)
+        Ok(())
+    })
+}
