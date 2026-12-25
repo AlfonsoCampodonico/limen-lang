@@ -1,0 +1,9 @@
+{
+  "kind": "panics",
+  "file": "overflow-recursive-sum-place.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "",
+  "stderr_prefix": "panic: integer overflow\n  --> overflow-recursive-sum-place.lmn:4:",
+  "exit": 1
+}

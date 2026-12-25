@@ -1,0 +1,72 @@
+// Counting in a `for` needs no check where the count can't get that far
+// (selfhost/counts.lmn), and keeps it everywhere else.
+fn small(xs: List[Bool]) -> Int {
+    let mut n = 0
+    for x in xs {
+        if x { n = n + 1 } else { n = n + 2 }
+    }
+    for x in xs {
+        if x { n = n + 3 }
+    }
+    n
+}
+
+fn odd(end: Int) -> Int {
+    let mut n = 0
+    for i in 0..<end {
+        if i % 2 == 1 { n = n + 1 }
+    }
+    n
+}
+
+// starts at the end of what an Int holds
+fn high(xs: List[Bool]) -> Int {
+    let mut n = 9223372036854775806
+    for _ in xs {
+        n = n + 1
+    }
+    n
+}
+
+// set to something else on the way
+fn reset(xs: List[Bool], to: Int) -> Int {
+    let mut n = 0
+    for x in xs {
+        if x { n = to }
+        n = n + 1
+    }
+    n
+}
+
+// a loop in the loop
+fn nested(xs: List[Bool]) -> Int {
+    let mut n = 0
+    for _ in xs {
+        for x in xs {
+            if x { n = n + 1 }
+        }
+    }
+    n
+}
+
+fn change(mut n: Int) {
+    n = 9223372036854775807
+}
+
+fn passed(xs: List[Bool]) -> Int {
+    let mut n = 0
+    for _ in xs {
+        n = n + 1
+        change(mut n)
+    }
+    n
+}
+
+fn main(root: Root) {
+    let xs = [true, false, true]
+    let out = root.stdout
+    out.print("{small(xs)} {odd(101)} {high([true])} {reset(xs, 5)} {nested(xs)} {passed([true])}")
+    out.print("{catch(|| high(xs))}")
+    out.print("{catch(|| reset(xs, 9223372036854775807))}")
+    out.print("{catch(|| passed(xs))}")
+}

@@ -1,0 +1,9 @@
+// the panic names the addition, as it does without the loop
+fn total(n: Int) -> Int {
+    if n == 0 { return 1 }
+    4611686018427387904 + total(n - 1)
+}
+
+fn main() {
+    let _ = total(2)
+}

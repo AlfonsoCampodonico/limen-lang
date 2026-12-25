@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "overflow-recursive-sum.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "6000 sums, some too large: true\n6765 28 4\n",
+  "exit": 0,
+  "stderr": ""
+}
