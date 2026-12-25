@@ -2,6 +2,8 @@
   "kind": "steps",
   "steps": [
     {"name": "kube-cache", "run": ["limen", "test", "cache.lmn"], "exit": 0, "stdout_lacks": ["FAIL"], "stdout_has": ["3 tests, 0 failed"]},
-    {"name": "kube-cache-fmt", "run": ["limen", "fmt", "--check", "cache.lmn"], "exit": 0}
+    {"name": "kube-cache-fmt", "run": ["limen", "fmt", "--check", "cache.lmn"], "exit": 0},
+    {"name": "kube-cache-find", "run": ["limen", "test", "find.lmn"], "exit": 0, "stdout_lacks": ["FAIL"], "stdout_has": ["8 tests, 0 failed"]},
+    {"name": "kube-cache-find-fmt", "run": ["limen", "fmt", "--check", "find.lmn"], "exit": 0}
   ]
 }
