@@ -315,6 +315,11 @@ kubeconfig.
   site and Vitess operators use it; the database operator keeps an
   arrangement of its own, for its metrics. `operate` says when it leads, for
   a gauge, and takes a longest backoff.
+- A shared cache (done): a watch that is `cached` keeps its objects in memory,
+  and in `sync` the typed reads are answered from there, with what `sync` has
+  written itself. `k.live()` asks the API server. Kept as JSON text, 10,000
+  pods of 3 KB take 35 MB; as structs they took ten times that. Not there:
+  indexes on fields of one's own choice, and caching the metadata alone.
 - Projects to start from (done): `limen new DIR --operator` writes an operator
   with its resource, permissions and image, and `limen new DIR --api` a JSON
   API over Postgres, also with what runs it in a cluster.
