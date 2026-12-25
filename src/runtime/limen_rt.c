@@ -9409,6 +9409,12 @@ typedef struct WIrq {
 int w_irq_on;                /* the chip's own with a handler or a task: they can still wake one */
 static WIrq w_irqs[LIMEN_BOARD_IRQS];
 #define W_IRQ_REAL(at) (!W_IS_VIRTUAL(at))
+#ifdef __riscv
+#define W_NVIC_ON 0
+#define W_NVIC_OFF 1
+#define W_NVIC_RAISE 2
+static void w_nvic(uint32_t r, uint32_t n) { uint32_t m = w_mask(); w_board_irq(r, n); w_unmask(m); }
+#else
 #define W_NVIC(r, n) (((volatile uint32_t *)(uintptr_t)(0xE000E100u + (r)))[(n) / 32])
 #define W_NVIC_ON 0x000
 #define W_NVIC_OFF 0x080
@@ -9417,6 +9423,7 @@ static void w_nvic(uint32_t r, uint32_t n) {
   W_NVIC(r, n) = 1u << n % 32;
   __asm__ volatile("dsb\n\tisb" : : : "memory");
 }
+#endif
 static uint32_t w_irq_lock(void) { return w_mask(); }
 static void w_irq_unlock(uint32_t m) { w_unmask(m); }
 /* What limen_board.c calls for interrupt n, in it. */
@@ -11326,6 +11333,31 @@ __attribute__((noreturn, noinline, cold)) W_RT void w_wasm_stack_over(void) {
    protection unit, which has no access to them (MPU_RBAR). */
 void w_board_switch(void **save, void *to, char *limit);
 void w_board_tramp(void);
+#ifdef __riscv
+/* (the guard is region 0 of the physical memory protection: pmpaddr0) */
+__asm__(
+  ".text\n.p2align 2\n"
+  ".globl w_board_switch\n.type w_board_switch, %function\nw_board_switch:\n"
+  "  addi sp, sp, -64\n"
+  "  sw ra, 0(sp)\n  sw s0, 4(sp)\n  sw s1, 8(sp)\n  sw s2, 12(sp)\n"
+  "  sw s3, 16(sp)\n  sw s4, 20(sp)\n  sw s5, 24(sp)\n  sw s6, 28(sp)\n"
+  "  sw s7, 32(sp)\n  sw s8, 36(sp)\n  sw s9, 40(sp)\n  sw s10, 44(sp)\n"
+  "  sw s11, 48(sp)\n"
+  "  sw sp, 0(a0)\n"
+  "  addi a2, a2, 255\n  srli a2, a2, 8\n  slli a2, a2, 6\n  ori a2, a2, 31\n"
+  "  csrw pmpaddr0, a2\n"
+  "  mv sp, a1\n"
+  "  lw ra, 0(sp)\n  lw s0, 4(sp)\n  lw s1, 8(sp)\n  lw s2, 12(sp)\n"
+  "  lw s3, 16(sp)\n  lw s4, 20(sp)\n  lw s5, 24(sp)\n  lw s6, 28(sp)\n"
+  "  lw s7, 32(sp)\n  lw s8, 36(sp)\n  lw s9, 40(sp)\n  lw s10, 44(sp)\n"
+  "  lw s11, 48(sp)\n"
+  "  addi sp, sp, 64\n"
+  "  ret\n"
+  ".size w_board_switch, . - w_board_switch\n"
+  ".globl w_board_tramp\n.type w_board_tramp, %function\nw_board_tramp:\n"
+  "  mv a0, s0\n  mv ra, zero\n  tail w_one_main\n"
+  ".size w_board_tramp, . - w_board_tramp\n");
+#else
 __asm__(
   ".syntax unified\n.text\n.thumb\n.p2align 2\n"
   ".globl w_board_switch\n.type w_board_switch, %function\n.thumb_func\nw_board_switch:\n"
@@ -11365,6 +11397,7 @@ __asm__(
   ".globl w_board_tramp\n.type w_board_tramp, %function\n.thumb_func\nw_board_tramp:\n"
   "  mov r0, r4\n  mov lr, r5\n  ldr r3, =w_one_main\n  bx r3\n"
   ".size w_board_tramp, . - w_board_tramp\n");
+#endif
 static int w_one_over;   /* the fiber that ran last ended */
 __attribute__((noreturn, used)) void w_one_main(WFiber *f) {
   f->entry(f->arg);
@@ -11372,23 +11405,33 @@ __attribute__((noreturn, used)) void w_one_main(WFiber *f) {
   w_board_switch(&f->sp, w_one_worker.sched.sp, w_one_worker.sched.map);
   __builtin_unreachable();
 }
+/* how many words it has, and which are the two that matter: what the tramp
+   passes on, and where to go */
+#ifdef __riscv
+#define W_FRAME_WORDS 16
+#define W_FRAME_ARG 1
+#define W_FRAME_TO 0
+#else
 #ifdef __ARM_FP
-#define W_FRAME_WORDS (16 + 9)
+#define W_FRAME_FP 16
 #else
-#define W_FRAME_WORDS 9
+#define W_FRAME_FP 0
 #endif
+#define W_FRAME_WORDS (W_FRAME_FP + 9)
 #if __ARM_ARCH < 7
-#define W_FRAME_R4 4   /* after r8 to r11 */
+#define W_FRAME_ARG 4   /* r4, after r8 to r11 */
 #else
-#define W_FRAME_R4 0
+#define W_FRAME_ARG W_FRAME_FP
+#endif
+#define W_FRAME_TO (W_FRAME_WORDS - 1)
 #endif
 /* the frame w_board_switch finds on a stack nothing has run on: f->sp is its
    top, aligned to 16, and w_one_main starts with it aligned to 8 */
 static void w_one_frame(WFiber *f) {
   void **at = (void **)f->sp - W_FRAME_WORDS;
   memset(at, 0, sizeof(void *) * W_FRAME_WORDS);
-  at[W_FRAME_WORDS - 9 + W_FRAME_R4] = f;
-  at[W_FRAME_WORDS - 1] = (void *)w_board_tramp;    /* pc */
+  at[W_FRAME_ARG] = f;
+  at[W_FRAME_TO] = (void *)w_board_tramp;
   f->sp = at;
 }
 #endif
@@ -11629,7 +11672,11 @@ static void w_board_idle(int64_t d) {
     if (d >= 0 && w_mono_ns() >= end) return;
     uint32_t m = w_mask();
     bool runs = w_global_head || w_irq_cancels;
+#ifdef __riscv
+    if (!runs) w_board_wfi();
+#else
     if (!runs) __asm__ volatile("dsb\n\twfi" : : : "memory");
+#endif
     w_unmask(m);
     if (runs) return;
   }
@@ -11646,7 +11693,11 @@ W_RT void w_run(void (*entry)(void *), void *arg) {
   {
     extern char __stack_limit[];   /* the linker script's */
     uint32_t sp;
+#ifdef __riscv
+    __asm__ volatile("mv %0, sp" : "=r"(sp));
+#else
     __asm__ volatile("mrs %0, psp" : "=r"(sp));
+#endif
     w_one_worker.sched.map = (char *)(uintptr_t)(sp - LIMEN_BOARD_SCHED_STACK);
     w_one_main_.map = __stack_limit;
     w_one_main_.sp = (void *)(uintptr_t)((sp - LIMEN_BOARD_SCHED_STACK) & ~15u);

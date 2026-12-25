@@ -17,7 +17,7 @@ uses beside it, and want.json, what it must give:
   setup   a shell command run in the case directory first (links that
           point outside fixture/, a file's time), which must succeed
   native_only  true: not run through `limen eval` (too slow interpreted)
-  board_stdout  what it prints on a microcontroller (--target qemu-m33), where
+  board_stdout  what it prints on a microcontroller (--target qemu-m33 or qemu-rv32), where
           that is not `stdout`: a program with `@os("bare")` parts
   blocks  true: a case about the memory the runtime keeps to use again, of
           which it keeps none under a sanitizer. So with --asan it is built
@@ -65,7 +65,8 @@ another platform (`limen build --target NAME`), and --runner CMD runs them
 foreign library are left out, and those that may use TLS when OpenSSL can't
 be downloaded for the target. --target wasi-wasm32 runs what a WebAssembly program can do, under
 wasmtime ($WASMTIME); it needs wasm-opt too. --target qemu-m33 runs what a
-microcontroller's program can do, under qemu-system-arm.
+microcontroller's program can do, under qemu-system-arm, and qemu-rv32 the
+same on a RISC-V one, under qemu-system-riscv32.
 
   python3 test/run.py [--limen PATH] [--asan] [--tsan] [--dev | --quick] [--target NAME [--runner CMD]] [--shard K/N] [-j N] [PREFIX...]
 
@@ -211,7 +212,7 @@ class Runner:
     def run_board(self, case, want):
         """The case on the microcontroller QEMU has, as run_native gives it."""
         exe = os.path.join(self.tmp, os.path.basename(case) + ".elf")
-        code, out, err = self.sh([self.limen, "build"] + (["--dev"] if self.opts.dev else []) + ["--target", BOARD, want["file"], "-o", exe], case, self.env, timeout=3 * TIMEOUT)
+        code, out, err = self.sh([self.limen, "build"] + (["--dev"] if self.opts.dev else []) + ["--target", self.opts.target, want["file"], "-o", exe], case, self.env, timeout=3 * TIMEOUT)
         if code != 0:
             return None, "build failed (exit %d): %s%s" % (code, out[:400], err[:800])
         # its words, one string with spaces between them: the environment,
@@ -219,7 +220,7 @@ class Runner:
         words = ["%s=%s" % kv for kv in dict(want.get("env") or {}, LIMEN_LEAKCHECK="1").items()] + ["limen"] + grant_flags(want) + ["--"] + want.get("args", [])
         # (QEMU's options have commas of their own)
         said = " ".join("".join(chr(b) if 32 < b < 127 and chr(b) not in "%," else "%%%02x" % b for b in w.encode("utf-8", "surrogateescape")) for w in words)
-        argv = ["qemu-system-arm", "-M", "mps2-an505", "-nographic", "-monitor", "none", "-serial", "none", "-semihosting-config", "enable=on,target=native,arg=" + said, "-kernel", exe]
+        argv = BOARDS[self.opts.target] + ["-nographic", "-monitor", "none", "-serial", "none", "-semihosting-config", "enable=on,target=native,arg=" + said, "-kernel", exe]
         r = self.sh(argv, case, self.env, want.get("stdin_cmd"))
         os.remove(exe)
         return r, None
@@ -348,7 +349,7 @@ class Runner:
         # built and run natively, and (but for refusals) through eval
         if self.opts.target == WASM:
             r, problem = self.run_wasm(case, want)
-        elif self.opts.target == BOARD:
+        elif self.opts.target in BOARDS:
             r, problem = self.run_board(case, want)
             want = dict(want, stdout=want.get("board_stdout", want.get("stdout")))
         else:
@@ -359,7 +360,7 @@ class Runner:
         if problem:
             return [problem]
         ncode, nout, nerr = r
-        ev = self.run_eval(case, want) if not (self.opts.no_eval or self.opts.target in (WASM, BOARD)) else None
+        ev = self.run_eval(case, want) if not (self.opts.no_eval or self.opts.target in [WASM, *BOARDS]) else None
         if kind == "same":
             if ev is not None:
                 ecode, eout, eerr = ev
@@ -594,7 +595,10 @@ def for_wasm(path):
 # And a microcontroller: it has no files either. A program that asks for
 # what it has not does not build (E0169), so those leave themselves out. The
 # first ones here use OpenSSL, which it has not either.
-BOARD = "qemu-m33"
+BOARDS = {
+    "qemu-m33": ["qemu-system-arm", "-M", "mps2-an505"],
+    "qemu-rv32": ["qemu-system-riscv32", "-M", "virt", "-bios", "none", "-cpu", "rv32,smepmp=true"],
+}
 NOT_BOARD = ["blocking-left-at-exit", "cancel-checkpoints", "crypto-vectors", "password"]
 # These need more memory than its 520 KB, or a deeper stack than its 32.
 NOT_BOARD += """
@@ -654,7 +658,7 @@ def main():
         names = [n for n in names if any(n.startswith(p) for p in opts.prefixes)]
     if opts.target == WASM:
         names = [n for n in names if for_wasm(where[n])]
-    if opts.target == BOARD:
+    if opts.target in BOARDS:
         names = [n for n in names if for_board(where[n])]
     if opts.shard:
         k, n_ = (int(x) for x in opts.shard.split("/"))

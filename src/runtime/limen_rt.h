@@ -76,9 +76,18 @@
    tasks that can run) is changed with interrupts masked: w_mask gives what
    w_unmask puts back. w_in_handler: whether this is an interrupt's code. */
 #ifdef LIMEN_BOARD
+#ifdef __riscv
+static inline uint32_t w_mask(void) { uint32_t m; __asm__ volatile("csrrci %0, mstatus, 8" : "=r"(m) : : "memory"); return m & 8; }
+static inline void w_unmask(uint32_t m) { __asm__ volatile("csrs mstatus, %0" : : "r"(m) : "memory"); }
+extern int w_handler_now;   /* limen_board.c, as are the two after */
+static inline bool w_in_handler(void) { return w_handler_now != 0; }
+void w_board_wfi(void);
+void w_board_irq(uint32_t what, uint32_t n);
+#else
 static inline uint32_t w_mask(void) { uint32_t m; __asm__ volatile("mrs %0, primask\n\tcpsid i" : "=r"(m) : : "memory"); return m; }
 static inline void w_unmask(uint32_t m) { __asm__ volatile("msr primask, %0" : : "r"(m) : "memory"); }
 static inline bool w_in_handler(void) { uint32_t n; __asm__ volatile("mrs %0, ipsr" : "=r"(n)); return n >= 16; }
+#endif
 __attribute__((noreturn)) void w_handler_panic(const char *msg, const char *where);   /* limen_board.c */
 #else
 static inline uint32_t w_mask(void) { return 0; }

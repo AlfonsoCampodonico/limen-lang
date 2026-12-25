@@ -1,17 +1,17 @@
 /* What stands in for an operating system on a microcontroller (an Arm
-   Cortex-M0+, M3, M4, M7 or M33): `limen build --target rp2350`, or another
+   Cortex-M0+, M3, M4, M7 or M33, or a RISC-V one): `limen build --target rp2350`, or another
    board, compiles this file next to the program (selfhost/board.lmn, which
    also writes the linker script).
 
    The program is the same C as everywhere else, with the runtime's one-thread
    mode (LIMEN_BOARD, limen_rt.c), and it is linked with the same C library as
    Limen's static Linux programs, musl. That library asks the kernel for
-   everything it cannot do itself with one instruction, `svc 0`, and here that
-   instruction comes to w_svc below. So this file has:
+   everything it cannot do itself with one instruction, `svc 0` (`ecall` on
+   RISC-V), and here that instruction comes to w_svc_call below. So this file has:
 
    - the vector table, and the start: what the chip needs before C can run,
      then the C library's own start with the arguments a kernel would pass;
-   - w_svc, with the few calls a program without files can make: write, read,
+   - w_svc_call, with the few calls a program without files can make: write, read,
      exit, the clocks, sleep, random bytes;
    - malloc, over the memory the program leaves free;
    - the faults: a stack that ran out ends the program as an unhandled panic
@@ -29,8 +29,16 @@
    check. Priorities: `svc` has the lowest, so everything can interrupt the
    calls, the clock's tick above all.
 
+   RISC-V is simpler: every trap comes to one place (w_trap_entry), which
+   goes to the handlers' stack, and mscratch says where that is: 0 while it
+   is in use. A call goes on as a function of the task that made it, so
+   interrupts come during one. The clock counts by itself, and its interrupt
+   only ends a `wfi`. The guards are the first two regions of the physical
+   memory protection.
+
    What is different from board to board, at the end of this file: board_init,
-   the console, the random numbers and board_exit. LIMEN_BOARD_HOST: a program
+   the console, the random numbers and board_exit; on RISC-V also where the
+   clock is and who passes interrupts on. LIMEN_BOARD_HOST: a program
    on a computer has them, an emulator or a debugger. LIMEN_BOARD_RP2350 and
    _RP2040: those chips' own. Neither: a board that limen.toml describes, by
    the numbers in LIMEN_BOARD_SETUP, _SEND, _RECEIVE and _RANDOM. */
@@ -46,11 +54,19 @@
 #include <time.h>
 
 #define REG(at) (*(volatile uint32_t *)(uintptr_t)(at))
+#ifdef __riscv
+#define CSR(name) ({ uint32_t v_; __asm__ volatile("csrr %0, " name : "=r"(v_) : : "memory"); v_; })
+#define CSRW(name, v) __asm__ volatile("csrw " name ", %0" : : "r"(v) : "memory")
+#define CSRS(name, v) __asm__ volatile("csrs " name ", %0" : : "r"(v) : "memory")
+#define CSRC(name, v) __asm__ volatile("csrc " name ", %0" : : "r"(v) : "memory")
+#define IRQ_OFF() CSRC("mstatus", 8)
+#else
 #define IRQ_OFF() __asm__ volatile("cpsid i" : : : "memory")
+#endif
 
 /* the linker script's */
 extern char __data_load[], __data_start[], __data_end[], __bss_start[], __bss_end[];
-extern char __flash_start[], __flash_end[], __exidx_start[], __exidx_end[];
+extern char __flash_start[], __flash_end[], __unwind_start[], __unwind_end[];
 extern char __heap_start[], __heap_end[], __stack_limit[], __stack_top[], __handler_limit[], __handler_top[];
 
 static void board_init(void);
@@ -59,7 +75,6 @@ static long board_read(char *p, size_t n);        /* waits for the first byte; 0
 static long board_random(unsigned char *p, size_t n);
 static int64_t board_time(void);                  /* seconds since 1970, or since the start where the chip can't know */
 __attribute__((noreturn)) static void board_exit(int code);
-extern void (*const vectors[])(void);
 
 static void say(const char *s) { board_write(2, s, strlen(s)); }
 static void say_hex(uint32_t v) {
@@ -72,8 +87,13 @@ static void say_hex(uint32_t v) {
    processors have no instruction for 64 bits at once, the M0+ has none for any
    number of them, and the compiler's own way is a lock, which a handler would
    wait for forever. */
+#ifdef __riscv
+static inline uint32_t mask(void) { uint32_t m; __asm__ volatile("csrrci %0, mstatus, 8" : "=r"(m) : : "memory"); return m & 8; }
+static inline void unmask(uint32_t m) { CSRS("mstatus", m); }
+#else
 static inline uint32_t mask(void) { uint32_t m; __asm__ volatile("mrs %0, primask\n\tcpsid i" : "=r"(m) : : "memory"); return m; }
 static inline void unmask(uint32_t m) { __asm__ volatile("msr primask, %0" : : "r"(m) : "memory"); }
+#endif
 #define ATOMIC(T, n, name, params, body) __attribute__((used)) T name##_##n params __asm__("__atomic_" #name "_" #n); T name##_##n params { uint32_t m = mask(); T old = *p; body; unmask(m); return old; }
 #define ATOMICS(T, n) \
   ATOMIC(T, n, load, (volatile T *p, int o), (void)o) \
@@ -97,7 +117,7 @@ static inline void unmask(uint32_t m) { __asm__ volatile("msr primask, %0" : : "
     return same; \
   }
 ATOMICS(uint64_t, 8)
-#if __ARM_ARCH < 7
+#if !defined(__riscv) && __ARM_ARCH < 7
 ATOMICS(uint32_t, 4)
 ATOMICS(uint16_t, 2)
 ATOMICS(uint8_t, 1)
@@ -105,7 +125,31 @@ ATOMICS(uint8_t, 1)
 
 /* ---- the end of a stack ---- */
 
-#if __ARM_ARCH >= 8
+#ifdef __riscv
+/* region 0 or 1: the first 256 bytes from `at` that begin at a multiple of 256 */
+#define GUARD(at) (((uint32_t)(uintptr_t)(at) + 255 & ~255u) >> 2 | 31)
+static int in_guard(uint32_t at) {
+  return at - ((CSR("pmpaddr0") & ~31u) << 2) < 256 || at - ((CSR("pmpaddr1") & ~31u) << 2) < 256;
+}
+static void guards(void) {
+  CSRW("pmpaddr0", GUARD(__stack_limit));
+  CSRW("pmpaddr1", GUARD(__handler_limit));
+#ifdef LIMEN_BOARD_RP2350
+  /* no access: also for the program, which has all the rights there are */
+  CSRW("pmpcfg0", 0x1818);
+  CSRW("0xBD0", 3);        /* PMPCFGM0, this processor's own */
+#else
+  /* The same as the standard has it (Smepmp): locked, and mseccfg.RLB opens
+     locks. QEMU 8 takes RLB to turn off what the locks are for too, unless
+     MML is there, which wants to know from where a program may run: region 2,
+     the 4 MB of flash. */
+  CSRW("0x747", 4);
+  CSRW("pmpaddr2", (uint32_t)(uintptr_t)__flash_start >> 2 | ((4u << 20) / 8 - 1));
+  CSRW("pmpcfg0", 0x9D9898);
+  CSRW("0x747", 5);
+#endif
+}
+#elif __ARM_ARCH >= 8
 #define SPLIM(name) "msr " name ", r0\n"
 #else
 #define SPLIM(name) ""
@@ -125,8 +169,41 @@ static void guards(void) {
 }
 #endif
 
-/* ---- the clock: SysTick, a thousand times a second ---- */
+/* ---- the clock ---- */
 
+#ifdef __riscv
+/* a register of 64 bits that counts LIMEN_BOARD_HZ times a second, and one
+   whose interrupt is there once the first has reached it */
+#ifdef LIMEN_BOARD_RP2350
+#define MTIME 0xD00001B0
+#define MTIMECMP 0xD00001B8
+#else
+#define MTIME 0x0200BFF8
+#define MTIMECMP 0x02004000
+#endif
+static uint64_t ticks(void) {
+  uint32_t lo, hi;
+  do { hi = REG(MTIME + 4); lo = REG(MTIME); } while (hi != REG(MTIME + 4));
+  return (uint64_t)hi << 32 | lo;
+}
+static int64_t start_time;
+static int64_t mono_ns(void) {
+  uint64_t t = ticks();
+  return (int64_t)(t / LIMEN_BOARD_HZ * 1000000000 + t % LIMEN_BOARD_HZ * 1000000000 / LIMEN_BOARD_HZ);
+}
+/* Until an interrupt, or for a millisecond. With interrupts masked: one that
+   is there ends the wfi all the same. */
+void w_board_wfi(void) {
+  uint64_t t = ticks() + LIMEN_BOARD_HZ / 1000;
+  REG(MTIMECMP + 4) = ~0u;
+  REG(MTIMECMP) = (uint32_t)t;
+  REG(MTIMECMP + 4) = (uint32_t)(t >> 32);
+  CSRS("mie", 1u << 7);
+  __asm__ volatile("fence\n\twfi" : : : "memory");
+  CSRC("mie", 1u << 7);
+}
+#else
+/* SysTick, a thousand times a second */
 static volatile uint32_t ticks_lo, ticks_hi;
 void SysTick_Handler(void) { if (++ticks_lo == 0) ticks_hi++; }
 static int64_t start_time;
@@ -139,11 +216,14 @@ static int64_t mono_ns(void) {
   uint32_t done = LIMEN_BOARD_HZ / 1000 - 1 - left;
   return (int64_t)((uint64_t)hi << 32 | lo) * 1000000 + (int64_t)((uint64_t)done * 1000000 / (LIMEN_BOARD_HZ / 1000));
 }
+#endif
 
 /* ---- the calls ---- */
 
+#ifndef __riscv   /* which has a register for it */
 __attribute__((used)) static uint32_t thread_pointer;
-#if __ARM_ARCH < 7
+#endif
+#if !defined(__riscv) && __ARM_ARCH < 7
 /* how musl asks for it, as src/runtime/armv6m has it; r1 to r3 are as before */
 __attribute__((naked)) uint32_t __aeabi_read_tp(void) {
   __asm__ volatile("ldr r0, =thread_pointer\n\tldr r0, [r0]\n\tbx lr\n");
@@ -160,14 +240,24 @@ static long nap(int clock, int until, int64_t s, int64_t ns) {
   int64_t t = s > INT64_MAX / 1000000000 - 1 ? INT64_MAX : s * 1000000000 + ns;
   if (!until) t = t > INT64_MAX - mono_ns() ? INT64_MAX : t + mono_ns();
   else if (clock == CLOCK_REALTIME) t -= start_time * 1000000000;
+#ifdef __riscv
+  while (mono_ns() < t) { uint32_t m = mask(); w_board_wfi(); unmask(m); }
+#else
   while (mono_ns() < t) __asm__ volatile("wfi");   /* the next tick, at the latest */
+#endif
   return 0;
 }
 /* The only file there is: the random bytes. */
 #define FD_RANDOM 3
 static long open_file(const char *path) { return strcmp(path, "/dev/urandom") == 0 ? FD_RANDOM : -ENOENT; }
 
-long w_svc_call(uint32_t *f, uint32_t nr, uint32_t r4) {
+#ifdef SYS_futex
+#define W_FUTEX SYS_futex
+#else
+#define W_FUTEX SYS_futex_time64
+#endif
+/* call number nr, whose first arguments are at f */
+long w_svc_call(uint32_t *f, uint32_t nr) {
   uint32_t a = f[0], b = f[1], c = f[2], d = f[3];
   switch (nr) {
   case SYS_write:
@@ -188,18 +278,20 @@ long w_svc_call(uint32_t *f, uint32_t nr, uint32_t r4) {
     for (uint32_t i = 0; i < c; i++) if (v[i].iov_len) return a == 0 ? board_read(v[i].iov_base, v[i].iov_len) : board_random(v[i].iov_base, v[i].iov_len);
     return 0;
   }
+#ifndef __riscv   /* a newer kernel's, which has only the calls with 64-bit times */
   case SYS_open: return open_file((const char *)a);
+#endif
   case SYS_openat: return open_file((const char *)b);
   case SYS_close: return 0;
   case SYS_ioctl: return a <= 2 ? 0 : -ENOTTY;   /* the console is a terminal, so stdout goes out a line at a time */
   case SYS_getrandom: return board_random((unsigned char *)a, b);
   case SYS_exit: case SYS_exit_group: board_exit((int)a);
+#ifndef __riscv
   case SYS_clock_gettime32: {
     int64_t s, ns; now((int)a, &s, &ns);
     ((int32_t *)b)[0] = (int32_t)s; ((int32_t *)b)[1] = (int32_t)ns;
     return 0;
   }
-  case SYS_clock_gettime64: return now((int)a, (int64_t *)b, (int64_t *)b + 1);
   case SYS_gettimeofday_time32: {
     int64_t s, ns; now(CLOCK_REALTIME, &s, &ns);
     if (a) { ((int32_t *)a)[0] = (int32_t)s; ((int32_t *)a)[1] = (int32_t)(ns / 1000); }
@@ -207,22 +299,56 @@ long w_svc_call(uint32_t *f, uint32_t nr, uint32_t r4) {
   }
   case SYS_nanosleep: return nap(CLOCK_MONOTONIC, 0, ((const int32_t *)a)[0], ((const int32_t *)a)[1]);
   case SYS_clock_nanosleep_time32: return nap((int)a, (int)b, ((const int32_t *)c)[0], ((const int32_t *)c)[1]);
-  case SYS_clock_nanosleep_time64: return nap((int)a, (int)b, ((const int64_t *)c)[0], (int32_t)((const int64_t *)c)[1]);
   case 0xf0005: thread_pointer = a; return 0;     /* __ARM_NR_set_tls */
+#endif
+  case SYS_clock_gettime64: return now((int)a, (int64_t *)b, (int64_t *)b + 1);
+  case SYS_clock_nanosleep_time64: return nap((int)a, (int)b, ((const int64_t *)c)[0], (int32_t)((const int64_t *)c)[1]);
   case SYS_set_tid_address: case SYS_getpid: case SYS_gettid: return 1;
-  case SYS_rt_sigaction: case SYS_rt_sigprocmask: case SYS_futex: case SYS_membarrier: return 0;
+  case SYS_rt_sigaction: case SYS_rt_sigprocmask: case W_FUTEX: case SYS_membarrier: return 0;
   case SYS_tkill: case SYS_kill: case SYS_tgkill: say("panic: aborted\n"); board_exit(134);
   }
-  (void)d; (void)r4;
+  (void)d;
   return -ENOSYS;
 }
+#ifdef __riscv
+/* Where a task goes on after an `ecall`: w_trap made room on its stack for 20
+   words, the last with where to go back to. All is as it was then but a0,
+   the call's result. */
+__attribute__((naked)) void w_call_entry(void) {
+  __asm__ volatile(
+    "sw a0, 0(sp)\n sw a1, 4(sp)\n sw a2, 8(sp)\n sw a3, 12(sp)\n"
+    "sw a4, 16(sp)\n sw a5, 20(sp)\n sw a6, 24(sp)\n sw a7, 28(sp)\n"
+    "sw t0, 32(sp)\n sw t1, 36(sp)\n sw t2, 40(sp)\n sw t3, 44(sp)\n"
+    "sw t4, 48(sp)\n sw t5, 52(sp)\n sw t6, 56(sp)\n sw ra, 60(sp)\n"
+    "mv a0, sp\n"
+    "mv a1, a7\n"
+    "call w_svc_call\n"
+    /* back with an mret, which needs no register for the address; what it
+       says about interrupts is what was so before them being off for it */
+    "csrrci t0, mstatus, 8\n"
+    "andi t0, t0, 8\n"
+    "slli t0, t0, 4\n"
+    "li t1, 0x80\n"
+    "csrc mstatus, t1\n"
+    "li t1, 0x1800\n"
+    "or t0, t0, t1\n"
+    "csrs mstatus, t0\n"
+    "lw t0, 76(sp)\n"
+    "csrw mepc, t0\n"
+    "lw a1, 4(sp)\n lw a2, 8(sp)\n lw a3, 12(sp)\n"
+    "lw a4, 16(sp)\n lw a5, 20(sp)\n lw a6, 24(sp)\n lw a7, 28(sp)\n"
+    "lw t0, 32(sp)\n lw t1, 36(sp)\n lw t2, 40(sp)\n lw t3, 44(sp)\n"
+    "lw t4, 48(sp)\n lw t5, 52(sp)\n lw t6, 56(sp)\n lw ra, 60(sp)\n"
+    "addi sp, sp, 80\n"
+    "mret\n");
+}
+#else
 /* The call's number is in r7 and its first arguments in the frame the
    processor pushed, where the result goes as well. */
 __attribute__((naked)) void SVC_Handler(void) {
   __asm__ volatile(
     "mrs r0, psp\n"
     "mov r1, r7\n"
-    "mov r2, r4\n"
     "push {r0, lr}\n"
     "bl w_svc_call\n"
     "pop {r1, r2}\n"
@@ -230,10 +356,28 @@ __attribute__((naked)) void SVC_Handler(void) {
     "str r0, [r1]\n"
     "bx lr\n");
 }
+#endif
 
 /* ---- faults ---- */
 
-#if __ARM_ARCH < 7
+#ifdef __riscv
+int w_handler_now;   /* the interrupt whose handler runs, and one, or 0 */
+/* One in a trap comes here at once, on the handlers' stack from its start. */
+__attribute__((noreturn, used)) static void w_fault(uint32_t why, uint32_t pc) {
+  uint32_t at = CSR("mtval");
+  if ((why == 5 || why == 7) && in_guard(at)) say("panic: stack overflow");
+  else {
+    say("panic: the processor stopped the program (cause ");
+    say_hex(why);
+    if (why >= 4 && why <= 7) { say(", address "); say_hex(at); }
+    say(", at ");
+    say_hex(pc);
+    say(")");
+  }
+  say(w_handler_now ? ", in an interrupt's handler\n" : "\n");
+  board_exit(1);
+}
+#elif __ARM_ARCH < 7
 /* There is one fault for everything, and nothing says why. When it was a push
    in the guard, the stack ends in it or within what an exception pushes. */
 __attribute__((used)) static void w_fault(uint32_t *f, uint32_t ret) {
@@ -330,12 +474,18 @@ __attribute__((naked)) void Fault_Handler(void) {
     "bx lr\n");
 }
 #endif
+#ifndef __riscv
 void Unexpected_Handler(void) { say("panic: an exception nothing handles\n"); board_exit(1); }
+#endif
 
 /* ---- interrupts ---- */
 
 void w_irq_came(uint32_t n);
+#ifdef __riscv
+static int exception(void) { return w_handler_now; }
+#else
 static uint32_t exception(void) { uint32_t n; __asm__ volatile("mrs %0, ipsr" : "=r"(n)); return n; }
+#endif
 /* A panic in one ends the program: there is no task it belongs to. */
 __attribute__((noreturn)) void w_handler_panic(const char *msg, const char *where) {
   say("panic: "); say(msg); say(", in an interrupt's handler\n  --> "); say(where); say("\n");
@@ -360,10 +510,102 @@ static void spare_give(void *p) {
   if (--spare_live == 0) spare_used = 0;
   else if (b + *b == spare + spare_used) spare_used -= (uint32_t)*b;
 }
+/* none runs inside another: they have one priority */
+#ifndef __riscv
 void Irq_Handler(void) {
-  spare_used = spare_live = 0;   /* none runs inside another: they have one priority */
+  spare_used = spare_live = 0;
   w_irq_came(exception() - 16);
 }
+#else
+static void came(uint32_t n) {
+  spare_used = spare_live = 0;
+  w_handler_now = (int)n + 1;
+  w_irq_came(n);
+  w_handler_now = 0;
+}
+#ifdef LIMEN_BOARD_RP2350
+/* Xh3irq, which is this processor's own: arrays of a bit for each interrupt,
+   16 at a time (MEIEA, those that are on; MEIFA, those a program has made
+   come, until they do), and the next one there is (MEINEXT). */
+void w_board_irq(uint32_t what, uint32_t n) {
+  uint32_t bit = 1u << (16 + n % 16) | n / 16;
+  if (what == 0) CSRS("0xBE0", bit);
+  else if (what == 1) CSRC("0xBE0", bit);
+  else CSRS("0xBE2", bit);
+}
+static void irqs_init(void) {}
+static void irqs_came(void) {
+  for (uint32_t next; !((next = CSR("0xBE4")) >> 31);) came(next >> 2 & 511);
+}
+#else
+/* The PLIC most RISC-V machines have. It has a priority for each interrupt, and
+   0 turns one off: its other switch loses one that is off when its handler
+   ends. A program cannot make one come, so that is done here, with the
+   interrupt processors have to call each other. */
+#define PLIC 0x0C000000
+#define MSIP 0x02000000
+static uint32_t raised[(LIMEN_BOARD_IRQS + 31) / 32];
+void w_board_irq(uint32_t what, uint32_t n) {
+  if (what == 2) raised[n / 32] |= 1u << n % 32;
+  else REG(PLIC + 4 * n) = what == 0;
+  if (REG(PLIC + 4 * n) && raised[n / 32] >> n % 32 & 1) REG(MSIP) = 1;
+}
+static void irqs_init(void) {
+  for (uint32_t n = 1; n < LIMEN_BOARD_IRQS; n++) REG(PLIC + 4 * n) = 0;
+  for (uint32_t k = 0; k * 32 < LIMEN_BOARD_IRQS; k++) REG(PLIC + 0x2000 + 4 * k) = ~0u;
+  REG(PLIC + 0x200000) = 0;
+}
+static void irqs_came(void) {
+  for (uint32_t n; (n = REG(PLIC + 0x200004));) { came(n); REG(PLIC + 0x200004) = n; }
+  if (!REG(MSIP)) return;
+  REG(MSIP) = 0;
+  for (uint32_t n = 0; n < LIMEN_BOARD_IRQS; n++)
+    if (raised[n / 32] >> n % 32 & 1 && REG(PLIC + 4 * n)) { raised[n / 32] &= ~(1u << n % 32); came(n); }
+}
+#endif
+/* What w_trap_entry pushed: ra, t0 to t6 and a0 to a7, then the stack pointer
+   and the address that the task goes on with. */
+void w_trap(uint32_t *f, uint32_t why) {
+  if (why >> 31) irqs_came();
+  else if (why == 11) {
+    f[16] -= 80;
+    ((uint32_t *)f[16])[19] = f[17] + 4;
+    f[17] = (uint32_t)(uintptr_t)w_call_entry;
+  }
+  else w_fault(why, f[17]);
+}
+__attribute__((naked, aligned(4))) void w_trap_entry(void) {
+  __asm__ volatile(
+    "csrrw sp, mscratch, sp\n"
+    "beqz sp, 1f\n"
+    "addi sp, sp, -80\n"
+    "sw ra, 0(sp)\n sw t0, 4(sp)\n sw t1, 8(sp)\n sw t2, 12(sp)\n"
+    "sw t3, 16(sp)\n sw t4, 20(sp)\n sw t5, 24(sp)\n sw t6, 28(sp)\n"
+    "sw a0, 32(sp)\n sw a1, 36(sp)\n sw a2, 40(sp)\n sw a3, 44(sp)\n"
+    "sw a4, 48(sp)\n sw a5, 52(sp)\n sw a6, 56(sp)\n sw a7, 60(sp)\n"
+    "csrrw t0, mscratch, zero\n"
+    "sw t0, 64(sp)\n"
+    "csrr t0, mepc\n"
+    "sw t0, 68(sp)\n"
+    "mv a0, sp\n"
+    "csrr a1, mcause\n"
+    "call w_trap\n"
+    "lw t0, 68(sp)\n"
+    "csrw mepc, t0\n"
+    "addi t0, sp, 80\n"
+    "csrw mscratch, t0\n"
+    "lw ra, 0(sp)\n lw t0, 4(sp)\n lw t1, 8(sp)\n lw t2, 12(sp)\n"
+    "lw t3, 16(sp)\n lw t4, 20(sp)\n lw t5, 24(sp)\n lw t6, 28(sp)\n"
+    "lw a0, 32(sp)\n lw a1, 36(sp)\n lw a2, 40(sp)\n lw a3, 44(sp)\n"
+    "lw a4, 48(sp)\n lw a5, 52(sp)\n lw a6, 56(sp)\n lw a7, 60(sp)\n"
+    "lw sp, 64(sp)\n"
+    "mret\n"
+    "1: la sp, __handler_top\n"
+    "csrr a0, mcause\n"
+    "csrr a1, mepc\n"
+    "call w_fault\n");
+}
+#endif
 
 /* ---- memory ----
    Blocks are multiples of 8 bytes, each with one word before it: its size,
@@ -496,7 +738,13 @@ extern int main(int, char **);
 int __libc_start_main(int (*)(int, char **), int, char **, void (*)(void), void (*)(void), void (*)(void));
 
 /* The program as the kernel would describe it: where its code is, and where
-   the table is that says how to unwind each function (.ARM.exidx). */
+   the table is that says how to unwind each function (.ARM.exidx, and
+   .eh_frame_hdr on RISC-V). */
+#ifdef __riscv
+#define UNWIND PT_GNU_EH_FRAME
+#else
+#define UNWIND PT_ARM_EXIDX
+#endif
 static Elf32_Phdr parts[2];
 #define WORDS 48
 static char *start_words[2 * WORDS + 16], *words[WORDS], *env[WORDS];
@@ -531,7 +779,7 @@ static void split(char *p, int named) {
 __attribute__((noreturn, used)) static void start(void) {
   heap_init();
   parts[0] = (Elf32_Phdr){ .p_type = PT_LOAD, .p_vaddr = (uintptr_t)__flash_start, .p_memsz = (uint32_t)(__flash_end - __flash_start), .p_flags = PF_R | PF_X };
-  parts[1] = (Elf32_Phdr){ .p_type = PT_ARM_EXIDX, .p_vaddr = (uintptr_t)__exidx_start, .p_memsz = (uint32_t)(__exidx_end - __exidx_start), .p_flags = PF_R };
+  parts[1] = (Elf32_Phdr){ .p_type = UNWIND, .p_vaddr = (uintptr_t)__unwind_start, .p_memsz = (uint32_t)(__unwind_end - __unwind_start), .p_flags = PF_R };
   /* argv, a NULL, the environment, a NULL, and what else a kernel says */
   static char built_in[] = LIMEN_BOARD_WORDS;
   words[nwords++] = "limen";
@@ -568,6 +816,31 @@ static void setup(void) {
 __attribute__((noreturn, used)) static void reset(void) {
   memcpy(__data_start, __data_load, (size_t)(__data_end - __data_start));
   memset(__bss_start, 0, (size_t)(__bss_end - __bss_start));
+#ifdef __riscv
+  CSRW("mscratch", __handler_top);
+  guards();
+  setup();
+  board_init();
+  irqs_init();
+  CSRW("mie", 1u << 11 | 1u << 3);
+  CSRS("mstatus", 8);
+  start_time = board_time();
+  start();
+}
+/* The first instruction in flash, where every RISC-V machine here starts.
+   The hart that others wait for has number 0. */
+__attribute__((section(".vectors"), used, naked, noreturn)) void Reset_Handler(void) {
+  __asm__ volatile(
+    "csrci mstatus, 8\n"
+    "csrw mie, zero\n"
+    "la t0, w_trap_entry\n"
+    "csrw mtvec, t0\n"
+    "la sp, __stack_top\n"
+    "call %0\n"
+    : : "i"(reset));
+}
+#else
+  extern void (*const vectors[])(void);
   REG(0xE000ED08) = (uintptr_t)vectors;              /* VTOR */
 #if __ARM_ARCH >= 7
   REG(0xE000ED24) |= 7u << 16;                       /* memory, bus and usage faults have handlers of their own */
@@ -622,6 +895,7 @@ __attribute__((section(".vectors"), used)) void (*const vectors[16 + LIMEN_BOARD
   0, 0, 0, SVC_Handler, Unexpected_Handler, 0, Unexpected_Handler, SysTick_Handler,
   [16 ... 15 + LIMEN_BOARD_IRQS] = Irq_Handler,
 };
+#endif
 
 /* ================ the boards ================ */
 
@@ -629,12 +903,25 @@ __attribute__((section(".vectors"), used)) void (*const vectors[16 + LIMEN_BOARD
 /* ---- played by QEMU, or run by a debugger ----
    The console, the arguments and the exit status go through semihosting:
    `bkpt 0xab` asks the program that runs this one. */
+#ifdef __riscv
+/* (three instructions that make no sense together) */
+static int semi(int op, const void *block) {
+  register int a0 __asm__("a0") = op;
+  register const void *a1 __asm__("a1") = block;
+  __asm__ volatile(
+    ".option push\n\t.option norvc\n\t.balign 16\n\t"
+    "slli x0, x0, 0x1f\n\tebreak\n\tsrai x0, x0, 7\n\t"
+    ".option pop" : "+r"(a0) : "r"(a1) : "memory");
+  return a0;
+}
+#else
 static int semi(int op, const void *block) {
   register int r0 __asm__("r0") = op;
   register const void *r1 __asm__("r1") = block;
   __asm__ volatile("bkpt 0xab" : "+r"(r0) : "r"(r1) : "memory");
   return r0;
 }
+#endif
 static int semi_open(const char *name, uint32_t mode) {
   uint32_t b[3] = { (uintptr_t)name, mode, strlen(name) };
   return semi(0x01, b);
@@ -695,10 +982,15 @@ __attribute__((noreturn)) static void board_exit(int code) {
 #define PLL_DIV (5u << 16 | 2u << 12)               /* 12 MHz x 125 / 5 / 2 = 150 MHz */
 
 /* What the chip's own start-up code looks for in the first 4 KB of flash to
-   know that this is a program, for this chip's Arm cores: an "image
-   definition" of the smallest kind (RP2350 datasheet, 5.9.5.1). */
+   know that this is a program, for this chip's Arm cores or its RISC-V ones:
+   an "image definition" of the smallest kind (RP2350 datasheet, 5.9.5). */
+#ifdef __riscv
+#define IMAGE_TYPE 0x11010142
+#else
+#define IMAGE_TYPE 0x10210142
+#endif
 __attribute__((section(".image_def"), used)) const uint32_t image_def[5] = {
-  0xFFFFDED3, 0x10210142, 0x000001FF, 0x00000000, 0xAB123579,
+  0xFFFFDED3, IMAGE_TYPE, 0x000001FF, 0x00000000, 0xAB123579,
 };
 #else
 #define RESETS 0x4000C000
@@ -785,6 +1077,11 @@ static void board_init(void) {
     REG(PINS + 4 + 8 * pin) = 2;                  /* the pin's function: UART0 */
     REG(PADS + 4 + 4 * pin) = 1u << 6 | 1u << 4 | (pin ? 1u << 3 : 0) | 1u << 1;   /* connected, input on, and a pull-up for what is received */
   }
+#ifdef __riscv
+  REG(0xD00001A4) = 0;                              /* the clock: from 0, with every cycle of clk_sys */
+  REG(MTIME) = 0; REG(MTIME + 4) = 0;
+  REG(0xD00001A4) = 3;
+#endif
 }
 static void uart_put(char c) {
   while (REG(UART + 0x18) & 1u << 5) {}

@@ -3,7 +3,7 @@ device U {
 }
 
 chip C {
-    u: U at 0x100,
+    u: U at 0x2000_0100,
 }
 
 fn poke(u: U) { u.a.write(1) }

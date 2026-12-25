@@ -17,8 +17,8 @@
 // build_wasm). LIMEN_TARGET_CC can name a clang with a WASI sysroot, such
 // as wasi-sdk's: "/opt/wasi-sdk/bin/clang --target=wasm32-wasip1".
 //
-// `qemu-m33`, `rp2350` and `rp2040` are microcontrollers, with no system, and
-// so are the boards limen.toml describes (board.lmn).
+// `qemu-m33`, `qemu-rv32`, `rp2350`, `rp2350-riscv` and `rp2040` are
+// microcontrollers, with no system, and so are the boards limen.toml describes (board.lmn).
 //
 // `ios-simulator` is an app for the iPhone and iPad simulators of Apple's
 // Xcode, whose compiler and SDK it takes (bundle.lmn).
@@ -78,7 +78,7 @@ pub fn named(name: Str, boards: List[board.Board], exec: Exec, env: Env) -> Resu
         return Err("unknown target {name}: the targets are {names(boards).join(", ")}")
     }
     let parts = known.split("-")
-    let (os, arch) = if chip.is_some() { ("bare", "arm32") } else if parts[0] == "ios" { ("ios", "arm64") } else { (parts[0], parts[1]) }
+    let (os, arch) = if chip.is_some() { ("bare", chip.map(|b| b.arch()) ?? "") } else if parts[0] == "ios" { ("ios", "arm64") } else { (parts[0], parts[1]) }
     let libs = env.get("LIMEN_TARGET_LIBS") ?? ""
     let root = if libs == "" { "" } else { libs + "/" + known }
     let t = Target { name: known, os, arch, cc: [], libs: [], root, chosen: true, board: chip }

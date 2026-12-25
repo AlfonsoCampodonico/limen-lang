@@ -3232,7 +3232,7 @@ pub fn build_board(self: Builder, c_text: Str, start: Str, libs: List[Str], b: b
     }
     let waits = waiting(false).any(|f| after_runtime(c_text).contains(f))
     // the linker drops what nothing calls; its script says where the rest goes
-    let flags = [if self.dev { "-O1" } else { "-Os" }, "-g", "-fwrapv", "-ffp-contract=off", "-fexceptions", "-w"] + (if t.chosen { ["-mthread-model", "single"] } else { [] }) + b.flags(grants, here) + (if tests { ["-DLIMEN_BOARD_TEST"] } else { [] }) + (if waits { [] } else { ["-DLIMEN_NO_TASKS"] })
+    let flags = [if self.dev { "-O1" } else { "-Os" }, "-g", "-fwrapv", "-ffp-contract=off", "-fexceptions", "-w"] + (if t.chosen && b.arch() == "arm32" { ["-mthread-model", "single"] } else { [] }) + b.flags(grants, here) + (if tests { ["-DLIMEN_BOARD_TEST"] } else { [] }) + (if waits { [] } else { ["-DLIMEN_NO_TASKS"] })
     let (c_file, start_file, script) = (exe + ".c", exe + ".start.c", exe + ".ld")
     for (path, text) in [(c_file, c_text), (start_file, start), (script, b.linker_script())] {
         fs.write(n.in_fs(path), text).map_error(|e| wrong(path, e))?

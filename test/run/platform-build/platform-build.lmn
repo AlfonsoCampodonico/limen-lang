@@ -58,6 +58,7 @@ fn main(root: Root) {
         Arm64 => "arm64",
         Wasm32 => "wasm32",
         Arm32 => "arm32",
+        Riscv32 => "riscv32",
     }
     root.stdout.print("{arch.len() > 0}")
 }

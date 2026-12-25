@@ -2,7 +2,7 @@
 processor is the Unicorn emulator's (apt install python3-unicorn), and of the
 chip there is just enough to notice a start-up done in the wrong order.
 
-    pico.py PROGRAM.uf2 PROGRAM.elf rp2040|rp2350 [WHAT IS TYPED]
+    pico.py PROGRAM.uf2 PROGRAM.elf rp2040|rp2350|rp2350-riscv [WHAT IS TYPED]
 
 prints what the serial port sends, and then the clock and the baud rate."""
 
@@ -12,10 +12,11 @@ import sys
 
 from unicorn import *
 from unicorn.arm_const import *
+from unicorn.riscv_const import *
 
 uf2, elf, name = sys.argv[1:4]
 typed = bytearray((sys.argv[4] + "\n").encode() if len(sys.argv) > 4 else b"")
-old = name == "rp2040"
+old, riscv = name == "rp2040", name == "rp2350-riscv"
 FLASH, RAM = 0x10000000, 0x20000000
 
 # where the two chips differ
@@ -27,7 +28,7 @@ RESETS, CLOCKS, XOSC, PLL, UART, PINS, PADS = (
 RANDOM = 0x40060000 if old else 0x400F0000
 in_reset = {PINS: 5, PADS: 8, UART: 22, PLL: 12} if old else {PINS: 6, PADS: 9, UART: 26, PLL: 14, RANDOM: 25}
 family, all_resets, pad, off_bits, ram_size = (
-    (0xE48BFF56, 0x01FFFFFF, 0x56, 0x80, 264 << 10) if old else (0xE48BFF59, 0x1FFFFFFF, 0x116, 0x180, 520 << 10)
+    (0xE48BFF56, 0x01FFFFFF, 0x56, 0x80, 264 << 10) if old else (0xE48BFF5A if riscv else 0xE48BFF59, 0x1FFFFFFF, 0x116, 0x180, 520 << 10)
 )
 
 # ---- the file, in flash ----
@@ -39,10 +40,13 @@ for i in range(0, len(data), 512):
     at = head[3] - FLASH
     flash[at : at + 256] = data[i + 32 : i + 288]
 
-cpu = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
-cpu.ctl_set_cpu_model(UC_CPU_ARM_CORTEX_M0 if old else UC_CPU_ARM_CORTEX_M33)
+if riscv:
+    cpu = Uc(UC_ARCH_RISCV, UC_MODE_RISCV32)
+else:
+    cpu = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
+    cpu.ctl_set_cpu_model(UC_CPU_ARM_CORTEX_M0 if old else UC_CPU_ARM_CORTEX_M33)
+    cpu.mem_map(0xE000E000, 0x1000)
 cpu.mem_map(RAM, ram_size)
-cpu.mem_map(0xE000E000, 0x1000)
 
 
 def flash_reads():
@@ -187,8 +191,13 @@ def step(_, at, size, __):
         cpu.mem_write(names["ticks_lo"], struct.pack("<I", ticks))
 
 
-cpu.hook_add(UC_HOOK_INTR, exception)
-cpu.hook_add(UC_HOOK_CODE, step)
+if riscv:
+    import hazard3
+
+    hazard3.add_to(cpu)
+else:
+    cpu.hook_add(UC_HOOK_INTR, exception)
+    cpu.hook_add(UC_HOOK_CODE, step)
 
 # ---- the chip's own start-up code ----
 if old:
@@ -215,14 +224,17 @@ if old:
     cpu.reg_write(SP, entry)
     cpu.reg_write(LR, 0)
 else:
-    assert struct.pack("<5I", 0xFFFFDED3, 0x10210142, 0x1FF, 0, 0xAB123579) in flash[:4096], "the image definition"
+    assert struct.pack("<5I", 0xFFFFDED3, 0x11010142 if riscv else 0x10210142, 0x1FF, 0, 0xAB123579) in flash[:4096], "the image definition"
     flash_reads()
-    stack, entry = struct.unpack("<2I", flash[:8])
-    cpu.reg_write(SP, stack)
+    if riscv:
+        entry = FLASH
+    else:
+        stack, entry = struct.unpack("<2I", flash[:8])
+        cpu.reg_write(SP, stack)
 try:
-    cpu.emu_start(entry | 1, 0, count=100_000_000)
+    cpu.emu_start(entry if riscv else entry | 1, 0, count=100_000_000)
 except UcError as e:
-    print("stopped at %#x: %s" % (cpu.reg_read(PC), e))
+    print("stopped at %#x: %s" % (cpu.reg_read(UC_RISCV_REG_PC if riscv else PC), e))
 dividers = reg(PLL + 0xC)
 hz = 12e6 * reg(PLL + 8) / (dividers >> 16 & 7) / (dividers >> 12 & 7)
 print(sent.decode().replace("\r", ""), end="")

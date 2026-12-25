@@ -20,7 +20,8 @@ pub struct Board {
     pub cpu: Str,
     // "none", "single" or "double"
     pub fpu: Str,
-    // how often the processor's clock ticks in a second, once started
+    // how often the processor's clock ticks in a second, once started (the
+    // machine timer's, on RISC-V)
     pub hz: Int,
     // interrupts, besides the processor's own 16
     pub irqs: Int,
@@ -70,11 +71,17 @@ pub enum Step {
     OnWait(Int, Int, Int),
 }
 
-// Limen's own. QEMU's mps2-an505 is there to test with, so it gets the
-// RP2350's memory.
+// Limen's own. QEMU's mps2-an505 and virt are there to test with, so they get
+// the RP2350's memory.
 pub fn all() -> List[Board] {
     let m33 = Board { name: "qemu-m33", cpu: "cortex-m33", fpu: "single", hz: 20000000, irqs: 124, flash: 0x10000000, flash_size: 4 << 20, ram: 0x38000000, ram_size: 520 << 10, stack: 32 << 10, task_stack: 8 << 10, handler_stack: 4 << 10, uf2: None, qemu: "mps2-an505", console: Host, random: None, setup: [] }
-    [m33, { m33 with name: "rp2350", hz: 150000000, irqs: 52, ram: 0x20000000, uf2: Some(0xe48bff59), qemu: "", console: Chip("RP2350") }, { m33 with name: "rp2040", cpu: "cortex-m0+", fpu: "none", hz: 125000000, irqs: 26, flash_size: 2 << 20, ram: 0x20000000, ram_size: 264 << 10, uf2: Some(0xe48bff56), qemu: "", console: Chip("RP2040") }]
+    let arms = [m33, { m33 with name: "rp2350", hz: 150000000, irqs: 52, ram: 0x20000000, uf2: Some(0xe48bff59), qemu: "", console: Chip("RP2350") }, { m33 with name: "rp2040", cpu: "cortex-m0+", fpu: "none", hz: 125000000, irqs: 26, flash_size: 2 << 20, ram: 0x20000000, ram_size: 264 << 10, uf2: Some(0xe48bff56), qemu: "", console: Chip("RP2040") }]
+    // the RP2350 has two processors of each kind, and a program is for one kind
+    // (a panic there takes more stack: its tables are read by a program for any
+    // processor, not Arm's own short one)
+    let rv32 = { arms[1] with name: "rp2350-riscv", cpu: "rv32imac", fpu: "none", task_stack: 16 << 10, uf2: Some(0xe48bff5a) }
+    // QEMU's `virt` has no flash worth the name, but memory to spare
+    arms + [{ rv32 with name: "qemu-rv32", hz: 10000000, irqs: 96, flash: 0x80000000, ram: 0x80400000, uf2: None, qemu: "virt", console: Host }, rv32]
 }
 
 pub fn named(name: Str, more: List[Board]) -> Option[Board] {
@@ -93,6 +100,11 @@ fn processors() -> List[(Str, Str, Int, List[Str])] {
     ]
 }
 
+// Its processor, as `@arch` names it.
+pub fn arch(self: Board) -> Str {
+    if self.cpu == "rv32imac" { "riscv32" } else { "arm32" }
+}
+
 // How `zig cc` is told to compile for it.
 pub fn compiler(self: Board) -> List[Str] {
     let cpu = processors().find(|p| p.0 == self.cpu).map(|p| p.1) ?? self.cpu
@@ -102,6 +114,9 @@ pub fn compiler(self: Board) -> List[Str] {
         ("cortex-m7", "single") => "-fp64",
         ("cortex-m33", "none") => "-fp_armv8d16sp",
         _ => "",
+    }
+    if self.arch() == "riscv32" {
+        return ["-target", "riscv32-linux-musl", "-mcpu=generic_rv32+m+a+c+zba+zbb+zbs"]
     }
     ["-target", if self.fpu == "none" { "thumb-linux-musleabi" } else { "thumb-linux-musleabihf" }, "-mcpu=" + cpu + less]
 }
@@ -321,12 +336,14 @@ pub fn emulated(self: Board, elf: Str, args: List[Str]) -> Option[List[Str]] {
     if self.qemu == "" {
         return None
     }
-    Some([emulator(), "-M", self.qemu, "-nographic", "-monitor", "none", "-serial", "none", "-semihosting-config", "enable=on,target=native,arg=" + encoded(["limen"] + args), "-kernel", elf])
+    // the guards of its stacks need a newer kind of memory protection
+    let cpu = if self.arch() == "riscv32" { ["-bios", "none", "-cpu", "rv32,smepmp=true"] } else { [] }
+    Some([self.emulator().0, "-M", self.qemu] + cpu + ["-nographic", "-monitor", "none", "-serial", "none", "-semihosting-config", "enable=on,target=native,arg=" + encoded(["limen"] + args), "-kernel", elf])
 }
 
-// The program that plays boards on a computer.
-pub fn emulator() -> Str {
-    "qemu-system-arm"
+// The program that plays it on a computer, and the package apt has it in.
+pub fn emulator(self: Board) -> (Str, Str) {
+    if self.arch() == "riscv32" { ("qemu-system-riscv32", "qemu-system-riscv") } else { ("qemu-system-arm", "qemu-system-arm") }
 }
 
 // The boards it can play, of Limen's own and `more`, for a message.
@@ -377,6 +394,26 @@ fn hex(n: Int) -> Str {
 // their first values in flash, and what RAM is left is the heap, up to the
 // stacks at the end.
 pub fn linker_script(self: Board) -> Str {
+    // how to unwind each function, for a panic
+    let unwind = if self.arch() == "riscv32" {
+        "  .eh_frame_hdr : \{
+    __unwind_start = .;
+    *(.eh_frame_hdr)
+    __unwind_end = .;
+  } > FLASH
+  .eh_frame : \{ KEEP(*(.eh_frame)) } > FLASH
+  .gcc_except_table : \{ *(.gcc_except_table .gcc_except_table.*) . = ALIGN(8); } > FLASH
+"
+    } else {
+        "  .ARM.extab : \{ *(.ARM.extab*) } > FLASH
+  .ARM.exidx : \{
+    __unwind_start = .;
+    *(.ARM.exidx*)
+    __unwind_end = .;
+    . = ALIGN(8);
+  } > FLASH
+"
+    }
     "MEMORY \{
   FLASH (rx) : ORIGIN = {self.flash}, LENGTH = {self.flash_size}
   RAM (rwx) : ORIGIN = {self.ram}, LENGTH = {self.ram_size}
@@ -403,14 +440,7 @@ SECTIONS \{
     KEEP(*(SORT_BY_INIT_PRIORITY(.fini_array.*) .fini_array))
     __fini_array_end = .;
   } > FLASH
-  .ARM.extab : \{ *(.ARM.extab*) } > FLASH
-  .ARM.exidx : \{
-    __exidx_start = .;
-    *(.ARM.exidx*)
-    __exidx_end = .;
-    . = ALIGN(8);
-  } > FLASH
-  __flash_end = .;
+{unwind}  __flash_end = .;
   .data : \{
     __data_start = .;
     *(.data .data.*)

@@ -2856,7 +2856,7 @@ fn visit(mut self: Reached, k: Int) {
 // written alone depends on enums a module cannot reach too.
 fn shared_variants(items: List[ast.Item]) -> Str {
     let mut enums: Map[Str, List[Str]] = map()
-    for v in ["Some", "None", "Ok", "Err", "Denied", "Failed", "Linux", "MacOS", "Wasi", "Bare", "Ios", "X86_64", "Arm64", "Wasm32", "Arm32"] {
+    for v in ["Some", "None", "Ok", "Err", "Denied", "Failed", "Linux", "MacOS", "Wasi", "Bare", "Ios", "X86_64", "Arm64", "Wasm32", "Arm32", "Riscv32"] {
         enums[v] = [""]
     }
     for i in items {
@@ -5121,10 +5121,10 @@ fn emulated_board(cx: Ctx, root: Root, cmd: Str, name: Str, file: Option[Str]) -
 
 // What to say when the emulator that plays `t` is not on the PATH.
 fn no_emulator(root: Root, t: target.Target) -> Option[Str] {
-    let e = board.emulator()
+    let (e, package) = t.board.map(|b| b.emulator()) ?? ("qemu", "qemu")
     match root.exec.run(e, ["--version"]) {
         Ok(_) => None,
-        Err(_) => Some("limen: running a program for {t.name} needs QEMU, and `{e}` is not on the PATH: install it (brew install qemu, or apt install {e})"),
+        Err(_) => Some("limen: running a program for {t.name} needs QEMU, and `{e}` is not on the PATH: install it (brew install qemu, or apt install {package})"),
     }
 }
 
