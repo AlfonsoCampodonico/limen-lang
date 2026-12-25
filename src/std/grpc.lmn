@@ -631,10 +631,16 @@ pub fn raw_handler(methods: List[Raw]) -> fn(http2.Raw, mut http2.Reply) {
             return out.send(415, "text/plain; charset=utf-8", "not a gRPC request\n")
         }
         match raw_answer(methods, r) {
-            Result.Ok(b) => out.send(200, "application/grpc", frame(b).to_str(), [http.Header { name: "grpc-status", value: "0" }]),
+            Result.Ok(b) => out.send(200, "application/grpc", frame(b).to_str(), went_well()),
             Err(st) => out.send(200, "application/grpc", "", trailers_of(st)),
         }
     }
+}
+
+// The trailers of a call that went well, one list for all of them.
+@const
+fn went_well() -> List[http.Header] {
+    [http.Header { name: "grpc-status", value: "0" }]
 }
 
 fn raw_answer(methods: List[Raw], r: http2.Raw) -> Result[Bytes, Status] {
@@ -804,7 +810,15 @@ fn of_http(n: Int) -> Code {
 // length in four bytes, big-endian, and the message.
 pub fn frame(msg: Bytes) -> Bytes {
     let n = msg.len()
-    bytes([0, n >> 24 & 255, n >> 16 & 255, n >> 8 & 255, n & 255]) + msg
+    let mut out = bytes([])
+    out.reserve(n + 5)
+    out.push(0)
+    out.push(n >> 24 & 255)
+    out.push(n >> 16 & 255)
+    out.push(n >> 8 & 255)
+    out.push(n & 255)
+    out.push_all(msg)
+    out
 }
 
 // The one message in a unary response's body, or why the body is not

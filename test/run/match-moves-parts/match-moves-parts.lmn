@@ -1,0 +1,113 @@
+// What `match`, `?` and `let (a, b) =` take out of a value nothing reads
+// afterwards moves out of it, and what they do not read is released.
+
+struct Point { name: Str, tags: List[Str], at: (Str, Int) }
+
+enum Shape { Named(Str, List[Str]), Placed(Point), Empty }
+
+// contains itself, so others may share it
+enum Tree { Leaf(Str), Node(Tree, Str, Tree) }
+
+fn made(n: Int) -> Result[Shape, Str] {
+    match n % 4 {
+        0 => Err("bad {n}"),
+        1 => Ok(Named("s{n}", ["x{n}", "y{n}"])),
+        2 => Ok(Placed(Point { name: "p{n}", tags: ["t{n}"], at: ("a{n}", n) })),
+        _ => Ok(Empty),
+    }
+}
+
+fn read(n: Int) -> Result[Str, Str] {
+    let s = made(n)?
+    match s {
+        Named(name, _) => Ok(name),
+        Placed(Point { tags, at, .. }) => {
+            let mut more = tags
+            more.push("more")
+            let (place, _) = at
+            Ok("{place} {more}")
+        },
+        Empty => Ok("empty"),
+    }
+}
+
+// the whole is read after its parts, so both keep them
+fn both(p: Point) -> Str {
+    let Point { name, tags, .. } = p
+    let mut mine = tags
+    mine.push("mine")
+    "{name} {mine} {p.tags}"
+}
+
+// the same part twice
+fn twice(o: Option[Str]) -> List[Str] {
+    match o {
+        Some(a) as b => [a, b ?? "", a],
+        None => [],
+    }
+}
+
+fn left(t: Tree) -> Str {
+    match t {
+        Leaf(s) => s,
+        Node(l, s, _) => left(l) + s,
+    }
+}
+
+// a panic after the parts have moved, and with some of them left
+fn fails(n: Int) -> Str {
+    let o = catch(|| {
+        match made(n) {
+            Ok(Named(name, tags)) => name + tags[n],
+            Ok(Placed(p)) => {
+                let (place, k) = p.at
+                place + p.tags[k]
+            },
+            Ok(Empty) => "empty",
+            Err(e) => panic(e),
+        }
+    })
+    match o {
+        Ok(s) => s,
+        Err(m) => "panic: {m}",
+    }
+}
+
+struct Holder { now: Point, count: Int, inner: (Point, Int) }
+
+fn point(s: Str) -> Point {
+    Point { name: s + "!", tags: [s, s], at: (s, 1) }
+}
+
+// a value taken out of its place and another put there
+fn swap(mut h: Holder, s: Str) -> Point {
+    let next = point(s)
+    let old = h.now
+    h.now = next
+    h.count = h.count + 1
+    old
+}
+
+fn swap_inner(mut h: Holder, s: Str) -> Str {
+    let next = point(s)
+    let old = h.inner.0
+    h.inner.0 = next
+    old.name
+}
+
+fn main(root: Root) {
+    for n in 0..<8 {
+        root.stdout.print("{read(n)} | {fails(n)}")
+    }
+    let p = point("p")
+    root.stdout.print(both(p))
+    root.stdout.print("{p.tags} {twice(Some("o{p.at.1}"))}")
+    let t = Node(Node(Leaf("a{p.at.1}"), "b", Leaf("c")), "d", Leaf("e"))
+    root.stdout.print("{left(t)} {left(t)}")
+    let mut h = Holder { now: p, count: 0, inner: (p, 2) }
+    let kept = h
+    let old = swap(mut h, "q")
+    let older = swap(mut h, "r")
+    root.stdout.print("{old.name} {older.name} {h.now.name} {h.count} {swap_inner(mut h, "s")} {h.inner.0.name}")
+    root.stdout.print("{kept.now.tags} {kept.inner.0.name}")
+}
