@@ -4248,7 +4248,7 @@ fn check_grants(fs: Fs, place: disk.Place, gs: List[Str]) -> Result[List[Str], S
             },
         }
         if kind == "net" || kind == "listen" {
-            if let Some(why) = package.host_grant_error(v) {
+            if let Some(why) = package.host_grant_error(kind, v) {
                 return Err("{kind} grant {why}")
             }
         } else if kind == "fs" {

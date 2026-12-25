@@ -1353,7 +1353,7 @@ W_RT WIo io_ok_ptr(void *p);
 W_RT WIo io_err(int kind, const char *m);
 W_RT void lower_ascii(char *s);
 W_RT bool parse_entry(const char *entry, char *host, size_t hn, int *port, bool *udp);
-W_RT bool w_entry_error(const char *e, char *m, size_t mn);
+W_RT bool w_entry_error(const char *e, bool listen, char *m, size_t mn);
 W_RT bool net_permits(WCap *n, const char *host, int port);
 W_RT bool net_permits_udp(WCap *n, const char *host, int port);
 W_RT WCap *Cap_net_only(WCap *n, WStr *req_s);

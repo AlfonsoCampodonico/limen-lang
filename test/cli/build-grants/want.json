@@ -417,6 +417,149 @@
       "stdout": "one.invalid allowed\ntwo.invalid:80 allowed\nthree.invalid denied\nhome false\n"
     },
     {
+      "name": "build-grants-names",
+      "run": [
+        "limen",
+        "build",
+        "names.lmn",
+        "--grant",
+        "net=*.invalid",
+        "--grant",
+        "net=*:1"
+      ],
+      "exit": 0,
+      "stdout": "built in: net=*.invalid, net=*:1\n"
+    },
+    {
+      "name": "limen-grants-names None",
+      "run": [
+        "./names"
+      ],
+      "exit": 0,
+      "stdout": "db.shop.invalid:1 allowed\ndb.invalid:2 allowed\n127.0.0.1:1 allowed\n127.0.0.1:2 denied\n127.0.0.1:3 denied\n"
+    },
+    {
+      "name": "limen-grants-names net",
+      "run": [
+        "./names"
+      ],
+      "exit": 0,
+      "stdout": "db.shop.invalid:1 allowed\ndb.invalid:2 allowed\n127.0.0.1:1 allowed\n127.0.0.1:2 denied\n127.0.0.1:3 denied\n",
+      "env": {
+        "LIMEN_GRANTS": "net"
+      }
+    },
+    {
+      "name": "limen-grants-names net=*",
+      "run": [
+        "./names"
+      ],
+      "exit": 0,
+      "stdout": "db.shop.invalid:1 allowed\ndb.invalid:2 allowed\n127.0.0.1:1 allowed\n127.0.0.1:2 denied\n127.0.0.1:3 denied\n",
+      "env": {
+        "LIMEN_GRANTS": "net=*"
+      }
+    },
+    {
+      "name": "limen-grants-names net=*:1",
+      "run": [
+        "./names"
+      ],
+      "exit": 0,
+      "stdout": "db.shop.invalid:1 allowed\ndb.invalid:2 denied\n127.0.0.1:1 allowed\n127.0.0.1:2 denied\n127.0.0.1:3 denied\n",
+      "env": {
+        "LIMEN_GRANTS": "net=*:1"
+      }
+    },
+    {
+      "name": "limen-grants-names net=*:2",
+      "run": [
+        "./names"
+      ],
+      "exit": 0,
+      "stdout": "db.shop.invalid:1 denied\ndb.invalid:2 allowed\n127.0.0.1:1 denied\n127.0.0.1:2 denied\n127.0.0.1:3 denied\n",
+      "env": {
+        "LIMEN_GRANTS": "net=*:2"
+      }
+    },
+    {
+      "name": "limen-grants-names net=*.shop.invalid",
+      "run": [
+        "./names"
+      ],
+      "exit": 0,
+      "stdout": "db.shop.invalid:1 allowed\ndb.invalid:2 denied\n127.0.0.1:1 denied\n127.0.0.1:2 denied\n127.0.0.1:3 denied\n",
+      "env": {
+        "LIMEN_GRANTS": "net=*.shop.invalid"
+      }
+    },
+    {
+      "name": "limen-grants-names net=127.0.0.1",
+      "run": [
+        "./names"
+      ],
+      "exit": 0,
+      "stdout": "db.shop.invalid:1 denied\ndb.invalid:2 denied\n127.0.0.1:1 allowed\n127.0.0.1:2 denied\n127.0.0.1:3 denied\n",
+      "env": {
+        "LIMEN_GRANTS": "net=127.0.0.1"
+      }
+    },
+    {
+      "name": "limen-grants-names net=127.0.0.1:2",
+      "run": [
+        "./names"
+      ],
+      "exit": 0,
+      "stdout": "db.shop.invalid:1 denied\ndb.invalid:2 denied\n127.0.0.1:1 denied\n127.0.0.1:2 denied\n127.0.0.1:3 denied\n",
+      "env": {
+        "LIMEN_GRANTS": "net=127.0.0.1:2"
+      }
+    },
+    {
+      "name": "limen-grants-names net=*.shop.invalid:2",
+      "run": [
+        "./names"
+      ],
+      "exit": 0,
+      "stdout": "db.shop.invalid:1 denied\ndb.invalid:2 denied\n127.0.0.1:1 denied\n127.0.0.1:2 denied\n127.0.0.1:3 denied\n",
+      "env": {
+        "LIMEN_GRANTS": "net=*.shop.invalid:2"
+      }
+    },
+    {
+      "name": "limen-grants-names net=*:1/udp",
+      "run": [
+        "./names"
+      ],
+      "exit": 0,
+      "stdout": "db.shop.invalid:1 denied\ndb.invalid:2 denied\n127.0.0.1:1 denied\n127.0.0.1:2 denied\n127.0.0.1:3 denied\n",
+      "env": {
+        "LIMEN_GRANTS": "net=*:1/udp"
+      }
+    },
+    {
+      "name": "limen-grants-names net=*:2,net=127.0.0.1",
+      "run": [
+        "./names"
+      ],
+      "exit": 0,
+      "stdout": "db.shop.invalid:1 denied\ndb.invalid:2 allowed\n127.0.0.1:1 allowed\n127.0.0.1:2 denied\n127.0.0.1:3 denied\n",
+      "env": {
+        "LIMEN_GRANTS": "net=*:2,net=127.0.0.1"
+      }
+    },
+    {
+      "name": "limen-grants-names none",
+      "run": [
+        "./names"
+      ],
+      "exit": 0,
+      "stdout": "db.shop.invalid:1 denied\ndb.invalid:2 denied\n127.0.0.1:1 denied\n127.0.0.1:2 denied\n127.0.0.1:3 denied\n",
+      "env": {
+        "LIMEN_GRANTS": "none"
+      }
+    },
+    {
       "name": "build-grants-dir",
       "run": [
         "limen",

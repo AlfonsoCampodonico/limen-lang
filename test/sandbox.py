@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """The operating-system sandbox: C code called through `foreign` stays inside
 the grants too, in a program `limen run` starts and in a built binary,
-unless --no-sandbox. Files, UDP ports, programs started, the directories
+unless --no-sandbox. Files, TCP and UDP ports, programs started, the directories
 that stay sealed, Unix sockets, other processes, and on macOS the profile
 cache and the developer directory.
 
   python3 test/sandbox.py LIMEN_EXE
 """
-import os, platform, shutil, socket, subprocess, sys, tempfile
+import os, platform, random, shutil, socket, subprocess, sys, tempfile
 
 limen = os.path.abspath(sys.argv[1]) if os.sep in sys.argv[1] else sys.argv[1]
 here = os.path.dirname(os.path.abspath(__file__))
@@ -161,6 +161,83 @@ else:
         code, o, e = cli(["run", udp, "--grant", "foreign=c"] + flags + ["--"] + (["linux"] if linux else []))
         w = "".join("%d send %s bind %s\n" % (port, str(s).lower(), str(b).lower()) for port, (s, b) in zip([40053, 40054], want))
         ok("sandbox-udp " + " ".join(grants), code == 0 and o == w, "%d %r %r" % (code, o, e))
+
+# TCP the same way: connecting to the ports of net, binding the ones of
+# listen. Linux checks TCP from 6.7 on (Landlock ABI 4), where Multipath TCP
+# would get past it. A program that Exec starts may reach any port.
+tcp = put("sbox/tcp.lmn", """foreign "c" {
+    fn socket(domain: Int32, kind: Int32, proto: Int32) -> Int32
+    fn connect(fd: Int32, addr: Bytes, len: Int32) -> Int32
+    fn bind(fd: Int32, addr: Bytes, len: Int32) -> Int32
+}
+
+fn sockaddr(linux: Bool, port: Int) -> Bytes {
+    let family = if linux { [2, 0] } else { [16, 2] }
+    bytes(family + [port / 256, port % 256, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0])
+}
+
+fn main(root: Root) {
+    let c = root.foreign.only("c")
+    let args = root.args()
+    let linux = args.contains("linux")
+    let multipath: Int32 = if linux { 262 } else { 0 }
+    for a in args {
+        match a.parse_int() {
+            Some(port) => {
+                let out = connect(c, socket(c, 2, 1, 0), sockaddr(linux, port), 16)
+                let many = connect(c, socket(c, 2, 1, multipath), sockaddr(linux, port), 16)
+                let on = bind(c, socket(c, 2, 1, 0), sockaddr(linux, port + 1), 16)
+                root.stdout.print("{out == 0} {many == 0} {on == 0}")
+            },
+            None => {},
+        }
+    }
+}
+""")
+checks_tcp = macos
+if linux:
+    import ctypes
+    checks_tcp = ctypes.CDLL(None).syscall(444, None, 0, 1) >= 4   # the ABI of landlock_create_ruleset
+if not checks_tcp:
+    skipped("sandbox-tcp", "the kernel does not check TCP (Linux does from 6.7 on)")
+else:
+    # two servers, each with the port after its own free to bind, and stay so:
+    # below the ports that systems hand out
+    servers, ports = [], []
+    while len(servers) < 2:
+        a, b = socket.socket(), socket.socket()
+        p = random.randrange(20000, 30000, 10)
+        try:
+            a.bind(("127.0.0.1", p))
+            b.bind(("127.0.0.1", p + 1))
+        except OSError:
+            a.close()
+            continue
+        finally:
+            b.close()
+        a.listen(16)
+        servers.append(a)
+        ports.append(p)
+    p, q = ports
+    yes, no = "true", "false"
+    for grants, want in [(["net=*", "listen=*"], [(yes, yes, yes), (yes, yes, yes)]),
+                         (["net=127.0.0.1:%d" % p], [(yes, None, no), (no, no, no)]),
+                         (["net=*:%d" % p, "net=*.svc:%d" % q], [(yes, None, no), (yes, None, no)]),
+                         (["net=127.0.0.1:%d" % p, "net=*.svc"], [(yes, None, no), (yes, None, no)]),
+                         (["net=127.0.0.1:%d/udp" % p], [(no, no, no), (no, no, no)]),
+                         (["listen=127.0.0.1:%d" % (p + 1)], [(no, no, yes), (no, no, no)]),
+                         (["listen=*:0"], [(no, no, yes if macos else no), (no, no, yes if macos else no)]),
+                         (["net=127.0.0.1:%d" % p, "exec=true"], [(yes, None, yes), (yes, None, yes)]),
+                         (["--no-sandbox"], [(yes, yes, yes), (yes, yes, yes)])]:
+        flags = []
+        for g in grants:
+            flags += [g] if g == "--no-sandbox" else ["--grant", g]
+        code, o, e = cli(["run", tcp, "--grant", "foreign=c"] + flags + ["--", str(p), str(q)] + (["linux"] if linux else []))
+        got = [l.split() for l in o.splitlines()]
+        same = len(got) == 2 and all(len(g) == 3 and all(x is None or x == y for x, y in zip(w, g)) for w, g in zip(want, got))
+        ok("sandbox-tcp " + " ".join(grants), code == 0 and same, "%d %r %r" % (code, o, e))
+    for a in servers:
+        a.close()
 
 # a built binary takes --no-sandbox too
 sbin = os.path.join(tmp, "sbox/prog")
