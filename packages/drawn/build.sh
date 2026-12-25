@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds the Objective-C half into build/, where LIBRARY_PATH has to point:
-#   LIBRARY_PATH=build limen run demo.lmn --grant ui=window --grant foreign=drawn
+#   LIBRARY_PATH=build limen build demo.lmn -o build/demo
 set -e
 cd "$(dirname "$0")"
 [ "$(uname)" = Darwin ] || { echo "drawn: macOS only" >&2; exit 1; }

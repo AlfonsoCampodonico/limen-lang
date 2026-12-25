@@ -194,6 +194,15 @@ enum { E_TICK = 0, E_POINTER, E_DOWN, E_UP, E_WHEEL, E_SIZE, E_LEFT, E_NEXT, E_P
   self.win.title = name_;
   self.win.delegate = self;
   self.win.releasedWhenClosed = NO;
+  // Here, on AppKit's thread: a layer set up on a Limen task's is never put on the screen.
+  layer = [CAMetalLayer layer];
+  layer.device = gpu;
+  layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+  layer.framebufferOnly = YES;
+  layer.opaque = YES;
+  CGColorSpaceRef s = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+  layer.colorspace = s;
+  CGColorSpaceRelease(s);
   DrawnView *v = [[DrawnView alloc] initWithFrame:NSMakeRect(0, 0, want_w, want_h)];
   v.wantsLayer = YES;
   self.win.contentView = v;
@@ -280,14 +289,6 @@ int32_t drawn_open(const char *title, double w, double h, Event event) {
   if (!hooked) return 1;
   @autoreleasepool {
     if (!gpu_start()) return 2;
-    layer = [CAMetalLayer layer];
-    layer.device = gpu;
-    layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-    layer.framebufferOnly = YES;
-    layer.opaque = YES;
-    CGColorSpaceRef s = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    layer.colorspace = s;
-    CGColorSpaceRelease(s);
     name_ = @(title);
   }
   want_w = w; want_h = h; tell = event;

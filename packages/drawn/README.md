@@ -8,8 +8,12 @@ A prototype: macOS only, and it will change.
 
 ```sh
 sh build.sh
-LIBRARY_PATH=build limen run demo.lmn --grant ui=window --grant foreign=drawn
+LIBRARY_PATH=build limen build demo.lmn -o build/demo
+build/demo --grant ui=window --grant foreign=drawn
 ```
+
+Not `limen run`, nor `--dev` or `--quick`: programs built that way have no export table on macOS,
+so the library can't find the hook that gives it the window.
 
 - `drawn.lmn`: elements, layout, springs, and what a frame draws. It needs no window, which is how its tests run.
 - `window.lmn` and `lib/`: the window, the GPU and text, through `foreign`.
