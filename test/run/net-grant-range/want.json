@@ -1,0 +1,15 @@
+{
+  "kind": "out",
+  "file": "net-grant-range.lmn",
+  "grants": [
+    "net=127.0.0.0/30:1",
+    "net=10.42.0.0/16:53/udp",
+    "net=172.16.16.0/20:9/udp",
+    "net=[fd00:1::/48]:53/udp",
+    "listen=127.0.0.0/8:0"
+  ],
+  "args": [],
+  "stdout": "127.0.0.1:1 yes\n127.0.0.1:2 no\n127.0.0.4:1 no\nlocalhost:1 no\n127.1:1 no\n[::1]:1 no\n[::ffff:127.0.0.1]:1 no\nyes no\n10.42.0.0:53 yes\n10.42.255.255:53 yes\n10.43.0.0:53 no\n10.41.255.255:53 no\n10.42.7.7:54 no\n10.42.7:53 no\n010.42.7.7:53 no\n10.42.7.7.svc:53 no\n172.16.16.1:9 yes\n172.16.31.255:9 yes\n172.16.32.0:9 no\n172.16.15.255:9 no\n[fd00:1::7]:53 yes\n[FD00:1:0:ffff::]:53 yes\n[fd00:1:1::]:53 no\n[fd00:2::7]:53 no\n[::]:53 no\ntrue true\nonly 127.0.0.0/30:1 yes\nonly 127.0.0.0/31:1 yes\nonly 127.0.0.1/32:1 yes\nonly 127.0.0.1:1 yes\nonly 127.0.0.0/29:1 no\nonly 127.0.0.0/30 no\nonly 127.0.0.0/30:2 no\nonly 127.0.0.1/30:1 no\nonly 0.0.0.0/0:1 no\nonly *:1 no\nonly * no\nonly [::/0]:1 no\nonly 127.0.0.0/30:1/udp no\nyes no no\nyes no\nyes no no\n",
+  "stderr": "",
+  "exit": 0
+}

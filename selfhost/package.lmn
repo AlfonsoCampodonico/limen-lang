@@ -33,8 +33,10 @@
 // release later than this one (E0327).
 use ast
 use diag
+use hex
 use paths
 use release
+use text
 
 pub struct Manifest {
     pub name: Str,
@@ -801,6 +803,12 @@ fn grant_port_ok(p: Str) -> Bool {
 // limen_rt.c, which a built program asks).
 pub fn host_grant_error(kind: Str, g: Str) -> Option[Str] {
     let host = if g.ends_with("/udp") { g.slice(0, g.len() - 4) } else { g }
+    if let Some(k) = host.index_of("/") {
+        let next = host.slice(k + 1, host.len()).bytes()
+        if next.len() > 0 && text.is_digit(next[0]) {
+            return range_error(host, k).map(|why| "`{g}`: {why}")
+        }
+    }
     if host.contains("/") || (host == "" && g != "") {
         return Some("`{g}`: write HOST, HOST:PORT or *, with /udp after it for UDP")
     }
@@ -818,6 +826,81 @@ pub fn host_grant_error(kind: Str, g: Str) -> Option[Str] {
         return Some("`{g}`: a program listens on an address, or on any with *, not on the end of a name")
     }
     None
+}
+
+// Why `ADDRESS/BITS`, with a port or without, is no range of addresses, if it
+// is not; `slash` is where its `/` is (w_parse_range).
+fn range_error(e: Str, slash: Int) -> Option[Str] {
+    let form = Some("a range of addresses is written 10.42.0.0/16 or [fd00::/48], with :PORT after it for one port")
+    let open = e.starts_with("[")
+    let host = e.slice(if open { 1 } else { 0 }, slash)
+    let v6 = host.contains(":")
+    let Some(address) = if v6 { ipv6_bytes(host) } else if open { None } else { ipv4_bytes(host) } else {
+        return form
+    }
+    let rest = e.slice(slash + 1, e.len())
+    let digits = rest.bytes().take_while(text.is_digit).len()
+    let bits = if digits > 3 { 999 } else { rest.slice(0, digits).parse_int() ?? 999 }
+    if bits > address.len() * 8 || (digits > 1 && rest.starts_with("0")) {
+        return form
+    }
+    let mut end = rest.slice(digits, rest.len())
+    if open {
+        if !end.starts_with("]") {
+            return form
+        }
+        end = end.slice(1, end.len())
+    }
+    if end != "" {
+        if !end.starts_with(":") {
+            return form
+        }
+        if !grant_port_ok(end.slice(1, end.len())) {
+            return Some("a port is a decimal number from 0 to 65535")
+        }
+    }
+    for i in bits..<address.len() * 8 {
+        if (address[i / 8] >> (7 - i % 8)) & 1 == 1 {
+            return Some("a range starts at its first address, with only zeros after the bits that the number counts")
+        }
+    }
+    None
+}
+
+// The four bytes of an IPv4 address written in full, `10.42.0.0`: no parts
+// left out, and no zeros in front (w_ip_bytes).
+fn ipv4_bytes(h: Str) -> Option[List[Int]] {
+    let parts = h.split(".")
+    let fine = |p: Str| p != "" && p.len() <= 3 && p.bytes().all(text.is_digit) && (p == "0" || !p.starts_with("0")) && (p.parse_int() ?? 256) <= 255
+    if parts.len() == 4 && parts.all(fine) { Some(parts.map(|p| p.parse_int() ?? 0)) } else { None }
+}
+
+// The sixteen bytes of an IPv6 address, `fd00::`; not of one that holds an
+// IPv4 address.
+fn ipv6_bytes(h: Str) -> Option[List[Int]] {
+    let halves = h.split("::")
+    let groups = halves.map(|half| if half == "" { [] } else { half.split(":") })
+    let written = groups.flat_map(|g| g)
+    let whole = if halves.len() == 1 { written.len() == 8 } else { halves.len() == 2 && written.len() <= 7 }
+    if !whole || !written.all(|g| g != "" && g.len() <= 4 && g.bytes().all(|c| hex.digit(c) >= 0)) {
+        return None
+    }
+    let mut out: List[Int] = []
+    for (i, half) in groups.with_index() {
+        if i == 1 {
+            for _ in 0..<8 - written.len() {
+                out.push(0)
+                out.push(0)
+            }
+        }
+        for g in half {
+            let n = g.bytes().fold(0, |n, c| n * 16 + hex.digit(c))
+            out.push(n / 256)
+            out.push(n % 256)
+        }
+    }
+    let mapped = out.take(10).all(|b| b == 0) && out[10] == 255 && out[11] == 255
+    if mapped { None } else { Some(out) }
 }
 
 // A host with a `*` in it: `*` alone, or `*.` before the end of a name, whose
